@@ -590,20 +590,26 @@ func (e *Engine) boundedLookupCallers(
 			return res, err
 		}
 		consumeOverlay(ovNonTest)
-		if includeTests && !res.truncated && b.remainingEdges() > 0 {
-			if err := eqc.nativeView.ScanTestCallers(lowerBare, eqc.maskedIDs, nativeCB); err != nil {
-				if ctx.Err() != nil {
-					return res, ctx.Err()
-				}
+		if includeTests && !res.truncated {
+			if b.remainingEdges() == 0 {
+				b.markExhausted("edge_budget")
 				res.truncated = true
-				res.truncReason = "backend_error"
-				res.partialError = err
-				return res, nil
+				res.truncReason = "edge_budget"
+			} else {
+				if err := eqc.nativeView.ScanTestCallers(lowerBare, eqc.maskedIDs, nativeCB); err != nil {
+					if ctx.Err() != nil {
+						return res, ctx.Err()
+					}
+					res.truncated = true
+					res.truncReason = "backend_error"
+					res.partialError = err
+					return res, nil
+				}
+				if err := ctx.Err(); err != nil {
+					return res, err
+				}
+				consumeOverlay(ovTest)
 			}
-			if err := ctx.Err(); err != nil {
-				return res, err
-			}
-			consumeOverlay(ovTest)
 		}
 	} else if eqc != nil && eqc.packedV2 && e.store != nil && e.store.RepoEdges != nil && eqc.view != nil {
 		// 2. Packed V2 secondary index: strictly bounded ID lookup + bounded doc fetch/decode.
@@ -794,11 +800,17 @@ func (e *Engine) boundedLookupCallers(
 			return res, err
 		}
 		consumeOverlay(ovNonTest)
-		if includeTests && b.remainingEdges() > 0 && b.remainingDocs() > 0 && res.truncReason != "backend_error" {
-			if err := consumePackedIDs(testIDs); err != nil {
-				return res, err
+		if includeTests && res.truncReason != "backend_error" {
+			if b.remainingEdges() == 0 {
+				b.markExhausted("edge_budget")
+				res.truncated = true
+				res.truncReason = "edge_budget"
+			} else if b.remainingDocs() > 0 {
+				if err := consumePackedIDs(testIDs); err != nil {
+					return res, err
+				}
+				consumeOverlay(ovTest)
 			}
-			consumeOverlay(ovTest)
 		}
 	} else if eqc != nil && e.store != nil && e.store.RepoEdges != nil && eqc.view != nil {
 		// 3. Legacy V1 RepoEdges index: strictly bounded FindByIndexValueLimit + bounded doc fetch/decode.
@@ -1414,35 +1426,62 @@ func (e *Engine) computeReviewEvidence(
 		line   int
 		route  []ReviewEvidenceRouteStep
 	}
+	type seedBFSState struct {
+		se          seedEntry
+		visitedNode map[string]struct{}
+		frontier    []bfsNode
+	}
 
+	seedStates := make([]seedBFSState, 0, len(allSeeds))
 	for _, se := range allSeeds {
+		seedStates = append(seedStates, seedBFSState{
+			se: se,
+			visitedNode: map[string]struct{}{
+				strings.ToLower(se.seed.Symbol) + "|" + se.seed.Path: {},
+			},
+			frontier: []bfsNode{{
+				symbol: se.seed.Symbol,
+				path:   se.seed.Path,
+			}},
+		})
+	}
+
+	// Level-by-level BFS across all prioritized seeds so every seed expands
+	// hop-1 callers before any single seed consumes budget on hop-2/3.
+	for hop := 1; hop <= opts.maxHops; hop++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if budget.exhausted {
-			ev.Truncated = true
-			addFrontier(ReviewEvidenceFrontierEntry{
-				Symbol: se.seed.Symbol,
-				Path:   se.seed.Path,
-				Hop:    1,
-				Reason: budget.exhaustReason,
-			})
-			continue
-		}
-		ev.Work.SeedsExpanded++
-
-		visitedNode := map[string]struct{}{
-			strings.ToLower(se.seed.Symbol) + "|" + se.seed.Path: {},
-		}
-		frontier := []bfsNode{{
-			symbol: se.seed.Symbol,
-			path:   se.seed.Path,
-		}}
-
-		for hop := 1; hop <= opts.maxHops && len(frontier) > 0; hop++ {
+		anyActive := false
+		for si := range seedStates {
+			st := &seedStates[si]
+			se := st.se
+			if len(st.frontier) == 0 {
+				continue
+			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
+			if budget.exhausted {
+				ev.Truncated = true
+				for _, rem := range st.frontier {
+					addFrontier(ReviewEvidenceFrontierEntry{
+						Symbol: rem.symbol,
+						Path:   rem.path,
+						Line:   rem.line,
+						Hop:    hop,
+						Reason: budget.exhaustReason,
+					})
+				}
+				st.frontier = nil
+				continue
+			}
+			anyActive = true
+			if hop == 1 {
+				ev.Work.SeedsExpanded++
+			}
+			visitedNode := st.visitedNode
+			frontier := st.frontier
 			var nextFrontier []bfsNode
 			for idx, cur := range frontier {
 				if err := ctx.Err(); err != nil {
@@ -1462,9 +1501,35 @@ func (e *Engine) computeReviewEvidence(
 					break
 				}
 
+				origMaxEdges := budget.maxInspectedEdges
+				origExhausted := budget.exhausted
+				origExhaustReason := budget.exhaustReason
+				if len(seedStates) > 1 {
+					remSeeds := 0
+					for sj := si; sj < len(seedStates); sj++ {
+						if len(seedStates[sj].frontier) > 0 {
+							remSeeds++
+						}
+					}
+					if remSeeds > 1 {
+						fairShare := max(1, budget.remainingEdges()/remSeeds)
+						if budget.edgesInspected+fairShare < budget.maxInspectedEdges {
+							budget.maxInspectedEdges = budget.edgesInspected + fairShare
+						}
+					}
+				}
 				callRes, err := e.boundedLookupCallers(ctx, cur.symbol, includeTests, eqc, budget)
+				budget.maxInspectedEdges = origMaxEdges
 				if err != nil {
 					return nil, err
+				}
+				if len(seedStates) > 1 {
+					if budget.exhausted && !origExhausted && budget.exhaustReason == "edge_budget" &&
+						budget.edgesInspected < budget.maxInspectedEdges &&
+						budget.overlayEdgesScanned < budget.maxOverlayEdgesScan {
+						budget.exhausted = false
+						budget.exhaustReason = origExhaustReason
+					}
 				}
 				if callRes.truncated {
 					ev.Truncated = true
@@ -1638,7 +1703,10 @@ func (e *Engine) computeReviewEvidence(
 					}
 				}
 			}
-			frontier = nextFrontier
+			st.frontier = nextFrontier
+		}
+		if !anyActive {
+			break
 		}
 	}
 

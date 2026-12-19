@@ -26,6 +26,28 @@ if str(THIS_DIR) not in sys.path:
 import review_cost  # noqa: E402
 
 SCHEMA_VERSION = "treedb.review_turns.v1"
+SMALL_READ_MAX_LINES = 60
+
+def _infer_requested_lines(tool_name: str, args: Any) -> int | None:
+    if normalize_tool_category(tool_name) != "G" or not isinstance(args, dict):
+        return None
+    paths = args.get("paths")
+    if isinstance(paths, list) and paths:
+        total = 0
+        for item in paths:
+            if not isinstance(item, dict):
+                return None
+            s = _nonneg_int(item.get("start_line"))
+            e = _nonneg_int(item.get("end_line"))
+            if s is None or e is None or s < 1 or e < s:
+                return None
+            total += e - s + 1
+        return total if total > 0 else None
+    s = _nonneg_int(args.get("start_line"))
+    e = _nonneg_int(args.get("end_line"))
+    if s is not None and e is not None and s >= 1 and e >= s:
+        return e - s + 1
+    return None
 
 TOOL_CATEGORY_MAP = {
     "review_context": "R",
@@ -254,6 +276,7 @@ def convert_pi_events(
             args = ev.get("args")
             bw = _infer_batch_width(tool_name, args)
             bounded = _infer_bounded(tool_name, args)
+            req_lines = _infer_requested_lines(tool_name, args)
             if isinstance(call_id, str) and call_id:
                 pending_args[call_id] = (bw, bounded)
             rec: dict[str, Any] = {
@@ -267,6 +290,8 @@ def convert_pi_events(
                 "batch_width": bw,
                 "bounded": bounded,
             }
+            if req_lines is not None:
+                rec["requested_lines"] = req_lines
             ts = _ts_ms(ev.get("timestamp"))
             if ts is not None:
                 rec["timestamp_ms"] = ts
@@ -371,6 +396,8 @@ class _RunAccumulator:
         self.final_turns = 0
         self.single_tool_turns = 0
         self.multi_tool_turns = 0
+        self.small_single_read_turns = 0
+        self.turn_single_small_read = False
         self.rpc_calls = 0
         self.logical_calls = 0
         self.nested_calls = 0
@@ -413,6 +440,8 @@ class _RunAccumulator:
             self.tool_using_turns += 1
             if self.turn_rpc_calls == 1:
                 self.single_tool_turns += 1
+                if self.turn_single_small_read:
+                    self.small_single_read_turns += 1
             else:
                 self.multi_tool_turns += 1
         elif self.active_turn_stop == "stop":
@@ -420,6 +449,7 @@ class _RunAccumulator:
         self.elapsed_tool_union_ms += _union_intervals_ms(self.turn_completed_spans)
         self.turn_completed_spans.clear()
         self.turn_rpc_calls = 0
+        self.turn_single_small_read = False
         self.active_turn_open = False
 
     def handle_event(self, ev: dict[str, Any]) -> None:
@@ -537,6 +567,7 @@ class _RunAccumulator:
                 "tool_category": normalize_tool_category(ev.get("tool_name"), ev.get("tool_category")),
                 "batch_width": _nonneg_int(ev.get("batch_width")) or 1,
                 "bounded": bool(ev.get("bounded", False)),
+                "requested_lines": _nonneg_int(ev.get("requested_lines")),
             }
             if len(self.pending_tools) > self.max_pending_tools:
                 self.max_pending_tools = len(self.pending_tools)
@@ -573,6 +604,14 @@ class _RunAccumulator:
                 rpc_inc = _nonneg_int(ev.get("rpc_calls"))
                 self.rpc_calls += rpc_inc if rpc_inc is not None else 1
                 logical_inc = _nonneg_int(ev.get("logical_calls"))
+                eff_logical = logical_inc if logical_inc is not None else started["batch_width"]
+                req_lines = _nonneg_int(ev.get("requested_lines"))
+                if req_lines is None:
+                    req_lines = started.get("requested_lines")
+                if self.turn_rpc_calls == 1 and cat == "G" and eff_logical == 1 and req_lines is not None and 0 < req_lines <= SMALL_READ_MAX_LINES:
+                    self.turn_single_small_read = True
+                else:
+                    self.turn_single_small_read = False
                 self.logical_calls += logical_inc if logical_inc is not None else started["batch_width"]
 
             if bool(ev.get("bounded", started["bounded"])):
@@ -658,6 +697,7 @@ class _RunAccumulator:
             "final_turns": self.final_turns,
             "single_tool_turns": self.single_tool_turns,
             "multi_tool_turns": self.multi_tool_turns,
+            "small_single_read_turns": self.small_single_read_turns,
             "rpc_calls": self.rpc_calls,
             "logical_calls": self.logical_calls,
             "nested_calls": self.nested_calls,

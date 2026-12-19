@@ -970,3 +970,75 @@ func TestReviewEvidenceCompactWireRelationEncoding(t *testing.T) {
 		t.Fatalf("expected route[0].is_test=true to be preserved, got %+v", r1.Route[0])
 	}
 }
+
+func TestReviewEvidenceDistantEnclosingSignatureAttached(t *testing.T) {
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	resp := search.ReviewContextResponse{
+		Repo: "tree-db/demo",
+		Snapshot: &search.ReviewSnapshot{
+			BaseCommit:     baseSHA,
+			VerifiedCommit: headSHA,
+			Drift:          false,
+		},
+		Evidence: &search.ReviewEvidence{
+			Status: search.ReviewEvidenceStatusComplete,
+			Candidates: []search.ReviewEvidenceCandidate{
+				{
+					Path:               "pkg/long.go",
+					CallerName:         "LongCaller",
+					CalleeName:         "Target",
+					CallLine:           50,
+					CallEndLine:        50,
+					EnclosingStartLine: 10,
+					EnclosingEndLine:   60,
+					Relation:           "former_target_caller",
+					Hop:                1,
+					SeedSymbol:         "Target",
+				},
+			},
+			TotalCandidates: 1,
+			PageSize:        64,
+		},
+	}
+	var sigFetchCalls int
+	fetchFn := func(ctx context.Context, ref string, reqs []search.FileContextRequest) (search.BatchFileContextResponse, error) {
+		drift := false
+		lines := make([]string, 70)
+		for i := range lines {
+			lines[i] = fmt.Sprintf("line %d", i+1)
+		}
+		lines[9] = "func LongCaller(ctx context.Context, opts Options) error {"
+		lines[49] = "\treturn Target(ctx, false)"
+		items := make([]search.FileContextItem, len(reqs))
+		for i, req := range reqs {
+			if req.StartLine == 10 && req.EndLine == 10 {
+				sigFetchCalls++
+				if !req.ExactSource {
+					t.Errorf("expected ExactSource=true on signature fetch, got false")
+				}
+			}
+			items[i] = search.FileContextItem{
+				Path: req.Path, Status: "indexed", StartLine: req.StartLine, EndLine: req.EndLine, TotalLines: len(lines),
+				Content: strings.Join(lines[req.StartLine-1:req.EndLine], "\n"),
+			}
+		}
+		return search.BatchFileContextResponse{Snapshot: &search.SnapshotInfo{VerifiedCommit: ref, Drift: &drift}, Files: items}, nil
+	}
+	got := packReviewEvidencePage(context.Background(), resp, reviewContextParams{View: "evidence", BaseRef: baseSHA, Ref: headSHA}, fetchFn, nil)
+	if got.IsError {
+		t.Fatalf("unexpected error: %s", got.Content[0].Text)
+	}
+	if sigFetchCalls != 1 {
+		t.Fatalf("expected exactly 1 signature fetch call, got %d", sigFetchCalls)
+	}
+	var page struct {
+		Relations []reviewEvidenceRelation `json:"relations"`
+	}
+	if err := json.Unmarshal([]byte(got.Content[0].Text), &page); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(page.Relations) != 1 || page.Relations[0].EnclosingSignature != "func LongCaller(ctx context.Context, opts Options) error {" {
+		t.Fatalf("expected distant enclosing_signature to be attached, got %+v", page.Relations)
+	}
+}

@@ -13,9 +13,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/zeebo/xxh3"
 	"treedb.dev/collections"
 	"treedb.dev/collections/chunking"
-	"github.com/zeebo/xxh3"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
@@ -26,50 +26,50 @@ import (
 // Hit is one normalized search result across repo code/docs, GitHub issues,
 // GitHub PRs, or GitHub comments/reviews.
 type Hit struct {
-	ID               string                        `json:"id,omitempty"`
-	Repo             string                        `json:"repo,omitempty"`
-	Source           string                        `json:"source,omitempty"` // "repo", "issue", "pr", "comment"
-	Rank             int                           `json:"rank"`
-	Score            float64                       `json:"score,omitempty"`
-	ScoreKind        string                        `json:"score_kind,omitempty"`
-	Title            string                        `json:"title,omitempty"`
-	Path             string                        `json:"path,omitempty"`
-	Ext              string                        `json:"ext,omitempty"`
-	Lang             string                        `json:"lang,omitempty"`
-	Heading          string                        `json:"heading,omitempty"`
-	StartLine        int                           `json:"start_line,omitempty"`
-	EndLine          int                           `json:"end_line,omitempty"`
-	StartPage        int                           `json:"start_page,omitempty"`
-	EndPage          int                           `json:"end_page,omitempty"`
-	PageLabel        string                        `json:"page_label,omitempty"`
-	BBox             *extract.BBox                 `json:"bbox,omitempty"`
-	DocTitle         string                        `json:"doc_title,omitempty"`
-	MediaKind        string                        `json:"media_kind,omitempty"`
-	IsReferences     bool                          `json:"is_references,omitempty"`
-	ChunkOrdinal     *int                          `json:"chunk_ordinal,omitempty"`
-	ChunkCount       int                           `json:"chunk_count,omitempty"`
-	Number           int                           `json:"number,omitempty"`
-	State            string                        `json:"state,omitempty"`
-	Author           string                        `json:"author,omitempty"`
-	IsBot            bool                          `json:"is_bot,omitempty"`
-	CommentKind      string                        `json:"comment_kind,omitempty"`
-	ReviewPath       string                        `json:"review_path,omitempty"`
-	ReviewLine       int                           `json:"review_line,omitempty"`
-	Labels           []string                      `json:"labels,omitempty"`
-	URL              string                        `json:"url,omitempty"`
-	UpdatedAt        string                        `json:"updated_at,omitempty"`
-	Snippet          string                        `json:"snippet,omitempty"`
-	Body             string                        `json:"body,omitempty"`
-	Passage          string                        `json:"passage,omitempty"`
-	PassageStartLine int                           `json:"passage_start_line,omitempty"`
-	PassageEndLine   int                           `json:"passage_end_line,omitempty"`
-	Symbol           string                        `json:"symbol,omitempty"`
-	MatchedTerms     []string                      `json:"matched_terms,omitempty"`
-	TextMatches      []collections.HybridTextMatch `json:"text_matches,omitempty"`
-	MatchFields      []string                      `json:"match_fields,omitempty"`
-	MatchLine        int                           `json:"match_line,omitempty"`
-	MatchEndLine     int                           `json:"match_end_line,omitempty"`
-	MatchExcerpt     string                        `json:"match_excerpt,omitempty"`
+	ID                     string                        `json:"id,omitempty"`
+	Repo                   string                        `json:"repo,omitempty"`
+	Source                 string                        `json:"source,omitempty"` // "repo", "issue", "pr", "comment"
+	Rank                   int                           `json:"rank"`
+	Score                  float64                       `json:"score,omitempty"`
+	ScoreKind              string                        `json:"score_kind,omitempty"`
+	Title                  string                        `json:"title,omitempty"`
+	Path                   string                        `json:"path,omitempty"`
+	Ext                    string                        `json:"ext,omitempty"`
+	Lang                   string                        `json:"lang,omitempty"`
+	Heading                string                        `json:"heading,omitempty"`
+	StartLine              int                           `json:"start_line,omitempty"`
+	EndLine                int                           `json:"end_line,omitempty"`
+	StartPage              int                           `json:"start_page,omitempty"`
+	EndPage                int                           `json:"end_page,omitempty"`
+	PageLabel              string                        `json:"page_label,omitempty"`
+	BBox                   *extract.BBox                 `json:"bbox,omitempty"`
+	DocTitle               string                        `json:"doc_title,omitempty"`
+	MediaKind              string                        `json:"media_kind,omitempty"`
+	IsReferences           bool                          `json:"is_references,omitempty"`
+	ChunkOrdinal           *int                          `json:"chunk_ordinal,omitempty"`
+	ChunkCount             int                           `json:"chunk_count,omitempty"`
+	Number                 int                           `json:"number,omitempty"`
+	State                  string                        `json:"state,omitempty"`
+	Author                 string                        `json:"author,omitempty"`
+	IsBot                  bool                          `json:"is_bot,omitempty"`
+	CommentKind            string                        `json:"comment_kind,omitempty"`
+	ReviewPath             string                        `json:"review_path,omitempty"`
+	ReviewLine             int                           `json:"review_line,omitempty"`
+	Labels                 []string                      `json:"labels,omitempty"`
+	URL                    string                        `json:"url,omitempty"`
+	UpdatedAt              string                        `json:"updated_at,omitempty"`
+	Snippet                string                        `json:"snippet,omitempty"`
+	Body                   string                        `json:"body,omitempty"`
+	Passage                string                        `json:"passage,omitempty"`
+	PassageStartLine       int                           `json:"passage_start_line,omitempty"`
+	PassageEndLine         int                           `json:"passage_end_line,omitempty"`
+	Symbol                 string                        `json:"symbol,omitempty"`
+	MatchedTerms           []string                      `json:"matched_terms,omitempty"`
+	TextMatches            []collections.HybridTextMatch `json:"text_matches,omitempty"`
+	MatchFields            []string                      `json:"match_fields,omitempty"`
+	MatchLine              int                           `json:"match_line,omitempty"`
+	MatchEndLine           int                           `json:"match_end_line,omitempty"`
+	MatchExcerpt           string                        `json:"match_excerpt,omitempty"`
 	DuplicatePaths         []string                      `json:"duplicate_paths,omitempty"`
 	OKFType                string                        `json:"okf_type,omitempty"`
 	OKFTrust               string                        `json:"okf_trust,omitempty"`
@@ -1844,6 +1844,12 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			Explain:              true,
 		})
 		if err != nil {
+			if strings.Contains(err.Error(), "text phrase query must be non-empty") {
+				resp.Hits = []Hit{}
+				resp.Notes = append(resp.Notes, "phrase_search requires at least one alphanumeric token; include a surrounding identifier or inspect via get_file_context")
+				resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+				return resp, nil
+			}
 			return resp, err
 		}
 		resp.Notes = appendUniqueNotes(resp.Notes, notes...)
@@ -2676,6 +2682,19 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	}
 
 	resp := Response{Query: opts.Phrase, Mode: "phrase", Snapshot: e.currentSnapshot(), Hits: []Hit{}}
+	allowUnderscore := e.store != nil && e.store.TextAnalyzerFor(col).Analyzer == collections.TextAnalyzerSimple
+	hasIndexableToken := false
+	for _, r := range opts.Phrase {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || (allowUnderscore && r == '_') {
+			hasIndexableToken = true
+			break
+		}
+	}
+	if !hasIndexableToken {
+		resp.Notes = append(resp.Notes, "phrase_search requires at least one alphanumeric token; include a surrounding identifier or inspect via get_file_context")
+		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+		return resp, nil
+	}
 	effSlop := opts.Slop
 	if opts.ExactLiteral {
 		effSlop = 0
@@ -2718,6 +2737,12 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			Explain:              true,
 		})
 		if err != nil {
+			if strings.Contains(err.Error(), "text phrase query must be non-empty") {
+				resp.Hits = []Hit{}
+				resp.Notes = append(resp.Notes, "phrase_search requires at least one alphanumeric token; include a surrounding identifier or inspect via get_file_context")
+				resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+				return resp, nil
+			}
 			return resp, err
 		}
 		if err := doccodec.MaterializeTextResults(col, tResp.Results); err != nil {
@@ -2776,6 +2801,12 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	}
 	hResp, err := searchHybridWithRetry(col, hOpts)
 	if err != nil {
+		if strings.Contains(err.Error(), "text phrase query must be non-empty") {
+			resp.Hits = []Hit{}
+			resp.Notes = append(resp.Notes, "phrase_search requires at least one alphanumeric token; include a surrounding identifier or inspect via get_file_context")
+			resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+			return resp, nil
+		}
 		return resp, err
 	}
 	resp.HybridStats = &hResp.Stats
@@ -4900,19 +4931,19 @@ type repoChunkDoc struct {
 	ChunkParent  string `json:"chunk_parent"`
 	ChunkOrdinal int    `json:"chunk_ordinal"`
 	Meta         struct {
-		TopDir       string        `json:"top_dir"`
-		SubDir       string        `json:"sub_dir"`
-		Ext          string        `json:"ext"`
-		Lang         string        `json:"lang"`
-		StartLine    int           `json:"start_line"`
-		EndLine      int           `json:"end_line"`
-		ChunkCount   int           `json:"chunk_count"`
-		UpdatedAt    int64         `json:"updated_at"`
-		MediaKind    string        `json:"media_kind,omitempty"`
-		StartPage    int           `json:"start_page,omitempty"`
-		EndPage      int           `json:"end_page,omitempty"`
-		PageLabel    string        `json:"page_label,omitempty"`
-		BBox         *extract.BBox `json:"bbox,omitempty"`
+		TopDir            string        `json:"top_dir"`
+		SubDir            string        `json:"sub_dir"`
+		Ext               string        `json:"ext"`
+		Lang              string        `json:"lang"`
+		StartLine         int           `json:"start_line"`
+		EndLine           int           `json:"end_line"`
+		ChunkCount        int           `json:"chunk_count"`
+		UpdatedAt         int64         `json:"updated_at"`
+		MediaKind         string        `json:"media_kind,omitempty"`
+		StartPage         int           `json:"start_page,omitempty"`
+		EndPage           int           `json:"end_page,omitempty"`
+		PageLabel         string        `json:"page_label,omitempty"`
+		BBox              *extract.BBox `json:"bbox,omitempty"`
 		Author            string        `json:"author,omitempty"`
 		IsReferences      bool          `json:"is_references,omitempty"`
 		OKFBundle         string        `json:"okf_bundle,omitempty"`

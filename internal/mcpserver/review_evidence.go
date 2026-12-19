@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
@@ -20,8 +21,8 @@ const (
 	maxEvidenceWireFrontier       = 4
 	evidenceContextBefore         = 2
 	evidenceContextAfter          = 2
-	evidenceMaxEnclosingLookback  = 6
-	evidenceMaxCoalescedWidth     = 40
+	evidenceMaxEnclosingLookback  = 12
+	evidenceMaxCoalescedWidth     = 48
 )
 
 type reviewEvidenceWireArg struct {
@@ -65,6 +66,7 @@ type reviewEvidenceRelation struct {
 	CallEndLine         int                           `json:"call_end_line,omitempty"`
 	EnclosingStartLine  int                           `json:"enclosing_start_line,omitempty"`
 	EnclosingEndLine    int                           `json:"enclosing_end_line,omitempty"`
+	EnclosingSignature  string                        `json:"enclosing_signature,omitempty"`
 	Relation            string                        `json:"relation"`
 	RouteKind           string                        `json:"route_kind,omitempty"`
 	Hop                 int                           `json:"hop"`
@@ -269,7 +271,7 @@ func coalesceEvidenceWindows(
 		})
 	}
 
-	mergeGap := 3
+	mergeGap := 15
 	if useCore {
 		mergeGap = 1
 	}
@@ -301,10 +303,9 @@ func coalesceEvidenceWindows(
 			if len(windows) > 0 && windows[len(windows)-1].path == path && windows[len(windows)-1].groupID == itGroup {
 				prev := &windows[len(windows)-1]
 				newEnd := max(prev.endLine, it.endLine)
-				overlaps := it.startLine <= prev.endLine
 				withinGap := it.startLine <= prev.endLine+mergeGap
 				withinSpan := newEnd-prev.startLine <= maxSourcePageLineDelta
-				withinWidth := overlaps || (newEnd-prev.startLine <= evidenceMaxCoalescedWidth)
+				withinWidth := newEnd-prev.startLine <= evidenceMaxCoalescedWidth
 				if withinGap && withinSpan && withinWidth {
 					prev.endLine = newEnd
 					prev.coreStart = min(prev.coreStart, it.coreStart)
@@ -752,6 +753,13 @@ func packReviewEvidencePage(
 		}
 	}
 
+	type sigKey struct {
+		path string
+		line int
+	}
+	sigCache := make(map[sigKey]string)
+	sigBudgetRemaining := maxEvidenceFilesPerPage
+
 	buildPage := func(end int, useCore bool) (reviewEvidencePage, []int) {
 		wins, r2w := coalesceEvidenceWindows(candidates, spans, start, end, useCore, fullRelToWin)
 		files := make([]reviewEvidenceFile, len(wins))
@@ -916,6 +924,99 @@ func packReviewEvidencePage(
 				Route:               wireRoute,
 				CallSpan:            c.CallSpan,
 				Arguments:           wireArgs,
+			}
+		}
+
+		// Fetch enclosing function signature lines when EnclosingStartLine falls
+		// outside the relation's fetched source window (cached across layout retries
+		// and bounded to maxEvidenceFilesPerPage).
+		if fetchFn != nil {
+			var sigReqs []search.FileContextRequest
+			sigQueued := make(map[sigKey]struct{})
+			for i := range rels {
+				fi := rels[i].FileIndex
+				encLine := candidates[start+i].EnclosingStartLine
+				if encLine <= 0 && len(candidates[start+i].Route) > 0 {
+					encLine = candidates[start+i].Route[0].EnclosingStartLine
+				}
+				if encLine <= 0 || fi < 0 || fi >= len(files) || files[fi].Status != "indexed" {
+					continue
+				}
+				if encLine >= files[fi].StartLine && encLine <= files[fi].EndLine {
+					continue
+				}
+				sk := sigKey{path: rels[i].Path, line: encLine}
+				if _, cached := sigCache[sk]; cached {
+					continue
+				}
+				// Reuse line from already-resolved contextual source window if available.
+				if srcIdx := fullRelToWin[i]; srcIdx >= 0 && srcIdx < len(resolved) {
+					rsrc := resolved[srcIdx]
+					if rsrc.status == "indexed" && encLine >= rsrc.startLine && encLine <= rsrc.endLine {
+						lineTxt, _, _ := sliceVerifiedLines(rsrc.content, rsrc.startLine, rsrc.endLine, encLine, encLine)
+						sigLine := strings.TrimSpace(strings.SplitN(lineTxt, "\n", 2)[0])
+						if len(sigLine) > 200 {
+							cut := 200
+							for cut > 0 && !utf8.RuneStart(sigLine[cut]) {
+								cut--
+							}
+							sigLine = sigLine[:cut]
+						}
+						sigCache[sk] = sigLine
+						continue
+					}
+				}
+				if _, dup := sigQueued[sk]; dup {
+					continue
+				}
+				if len(sigReqs) >= sigBudgetRemaining {
+					break
+				}
+				sigQueued[sk] = struct{}{}
+				sigReqs = append(sigReqs, search.FileContextRequest{
+					Path:        sk.path,
+					StartLine:   sk.line,
+					EndLine:     sk.line,
+					ExactSource: true,
+				})
+			}
+			if len(sigReqs) > 0 {
+				sigBudgetRemaining -= len(sigReqs)
+				for _, req := range sigReqs {
+					sigCache[sigKey{path: req.Path, line: req.StartLine}] = ""
+				}
+				if sigBatch, sigErr := fetchFn(ctx, headSHA, sigReqs); sigErr == nil && sigBatch.Snapshot != nil &&
+					strings.EqualFold(strings.TrimSpace(sigBatch.Snapshot.VerifiedCommit), headSHA) &&
+					(sigBatch.Snapshot.Drift == nil || !*sigBatch.Snapshot.Drift) {
+					for idx, item := range sigBatch.Files {
+						if idx >= len(sigReqs) || item.Status != "indexed" || item.Content == "" {
+							continue
+						}
+						if item.StartLine != sigReqs[idx].StartLine || item.EndLine != sigReqs[idx].EndLine {
+							continue
+						}
+						sigLine := strings.TrimSpace(strings.SplitN(item.Content, "\n", 2)[0])
+						if len(sigLine) > 200 {
+							cut := 200
+							for cut > 0 && !utf8.RuneStart(sigLine[cut]) {
+								cut--
+							}
+							sigLine = sigLine[:cut]
+						}
+						if sigLine != "" {
+							sigCache[sigKey{path: sigReqs[idx].Path, line: sigReqs[idx].StartLine}] = sigLine
+						}
+					}
+				}
+			}
+			for i := range rels {
+				encLine := candidates[start+i].EnclosingStartLine
+				if encLine <= 0 && len(candidates[start+i].Route) > 0 {
+					encLine = candidates[start+i].Route[0].EnclosingStartLine
+				}
+				if sig := sigCache[sigKey{path: rels[i].Path, line: encLine}]; sig != "" {
+					rels[i].EnclosingSignature = sig
+				}
 			}
 		}
 
