@@ -477,6 +477,7 @@ type parsedGoConsumerFile struct {
 	imports         []parsedGoConsumerImport
 	importNames     map[string]struct{} // all non-blank, non-dot local import identifiers
 	localTypes      map[string]struct{}
+	localInterfaces map[string]struct{}
 	typeAliases     map[string]ast.Expr            // type alias name (`type A = T`) -> target type expr
 	typeEmbeds      map[string][]ast.Expr          // struct/interface name -> anonymous embedded type exprs
 	typeMethods     map[string]map[string]bool     // local type name -> declared method names
@@ -505,6 +506,7 @@ type parsedGoConsumerPkg struct {
 	files           []*parsedGoConsumerFile
 	truncated       bool
 	localTypes      map[string]struct{}
+	localInterfaces map[string]struct{}
 	typeAliases     map[string]parsedGoPkgField
 	typeEmbeds      map[string][]parsedGoPkgField
 	typeMethods     map[string]map[string]bool
@@ -533,6 +535,9 @@ func (p *parsedGoConsumerPkg) mergeFile(cf *parsedGoConsumerFile) {
 	p.files = append(p.files, cf)
 	for name := range cf.localTypes {
 		p.localTypes[name] = struct{}{}
+	}
+	for name := range cf.localInterfaces {
+		p.localInterfaces[name] = struct{}{}
 	}
 	for name, typ := range cf.typeAliases {
 		if _, exists := p.typeAliases[name]; !exists {
@@ -605,6 +610,7 @@ func loadGoConsumerPkg(
 	}
 	pkg := &parsedGoConsumerPkg{
 		localTypes:      make(map[string]struct{}),
+		localInterfaces: make(map[string]struct{}),
 		typeAliases:     make(map[string]parsedGoPkgField),
 		typeEmbeds:      make(map[string][]parsedGoPkgField),
 		typeMethods:     make(map[string]map[string]bool),
@@ -779,6 +785,7 @@ func parseGoConsumerFile(root *os.Root, relPath string) *parsedGoConsumerFile {
 		pkgName:         pkgName,
 		importNames:     make(map[string]struct{}, len(file.Imports)),
 		localTypes:      make(map[string]struct{}),
+		localInterfaces: make(map[string]struct{}),
 		typeAliases:     make(map[string]ast.Expr),
 		typeEmbeds:      make(map[string][]ast.Expr),
 		typeMethods:     make(map[string]map[string]bool),
@@ -860,15 +867,18 @@ func parseGoConsumerFile(root *os.Root, relPath string) *parsedGoConsumerFile {
 						if len(embeds) > 0 {
 							cf.typeEmbeds[ts.Name.Name] = embeds
 						}
-					} else if it, ok := ts.Type.(*ast.InterfaceType); ok && it.Methods != nil {
-						var embeds []ast.Expr
-						for _, fld := range it.Methods.List {
-							if len(fld.Names) == 0 && fld.Type != nil {
-								embeds = append(embeds, fld.Type)
+					} else if it, ok := ts.Type.(*ast.InterfaceType); ok {
+						cf.localInterfaces[ts.Name.Name] = struct{}{}
+						if it.Methods != nil {
+							var embeds []ast.Expr
+							for _, fld := range it.Methods.List {
+								if len(fld.Names) == 0 && fld.Type != nil {
+									embeds = append(embeds, fld.Type)
+								}
 							}
-						}
-						if len(embeds) > 0 {
-							cf.typeEmbeds[ts.Name.Name] = embeds
+							if len(embeds) > 0 {
+								cf.typeEmbeds[ts.Name.Name] = embeds
+							}
 						}
 					}
 				}
@@ -1602,9 +1612,11 @@ func resolveGoCallTargetWithPkg(
 		return fctx
 	}
 	localTypes := cf.localTypes
+	localInterfaces := cf.localInterfaces
 	typeMethods := cf.typeMethods
 	if pkg != nil {
 		localTypes = pkg.localTypes
+		localInterfaces = pkg.localInterfaces
 		typeMethods = pkg.typeMethods
 	}
 	targetMethod := strings.TrimSpace(sym.name)
@@ -1693,6 +1705,9 @@ func resolveGoCallTargetWithPkg(
 				}
 			}
 		}
+		if _, isIface := localInterfaces[name]; isIface {
+			return receiverOriginUnknown, true
+		}
 		if sawUnknown {
 			return receiverOriginUnknown, true
 		}
@@ -1700,7 +1715,7 @@ func resolveGoCallTargetWithPkg(
 	}
 	evalTypeIn = func(expr ast.Expr, f *parsedGoConsumerFile) receiverOrigin {
 		fctx := getFileCtx(f)
-		return classifyGoTypeExpr(expr, fctx.localNames, fctx.allImportNames, fctx.hasDotImport, recvType, localTypes, evalAlias, evalEmbeds)
+		return classifyGoTypeExpr(expr, fctx.localNames, fctx.allImportNames, fctx.hasDotImport, recvType, localTypes, localInterfaces, evalAlias, evalEmbeds)
 	}
 	evalType := func(expr ast.Expr) receiverOrigin {
 		return evalTypeIn(expr, cf)
@@ -1730,7 +1745,7 @@ func resolveGoCallTargetWithPkg(
 
 	cfCtx := fileCtxs[cf]
 	evalExpr := func(expr ast.Expr, recvIdent, recvStructName string) receiverOrigin {
-		return classifyGoValueExpr(expr, bindings, cfCtx.localNames, cfCtx.allImportNames, cfCtx.hasDotImport, recvType, localTypes, recvIdent, recvStructName, cf.structFlds, evalStructField, evalAlias, evalEmbeds)
+		return classifyGoValueExpr(expr, bindings, cfCtx.localNames, cfCtx.allImportNames, cfCtx.hasDotImport, recvType, localTypes, localInterfaces, recvIdent, recvStructName, cf.structFlds, evalStructField, evalAlias, evalEmbeds)
 	}
 
 	if pkg != nil {
@@ -1744,7 +1759,7 @@ func resolveGoCallTargetWithPkg(
 				o = evalTypeIn(pv.entry.typ, pv.file)
 			}
 			if o == receiverOriginUnknown && pv.entry.val != nil {
-				o = classifyGoValueExpr(pv.entry.val, bindings, pfCtx.localNames, pfCtx.allImportNames, pfCtx.hasDotImport, recvType, localTypes, "", "", pv.file.structFlds, evalStructField, evalAlias, evalEmbeds)
+				o = classifyGoValueExpr(pv.entry.val, bindings, pfCtx.localNames, pfCtx.allImportNames, pfCtx.hasDotImport, recvType, localTypes, localInterfaces, "", "", pv.file.structFlds, evalStructField, evalAlias, evalEmbeds)
 			}
 			if o != receiverOriginUnknown {
 				bindings[pv.entry.name] = o
@@ -1970,6 +1985,7 @@ func classifyGoTypeExpr(
 	hasDotImport bool,
 	recvType string,
 	localTypes map[string]struct{},
+	localInterfaces map[string]struct{},
 	evalAlias func(name string) (receiverOrigin, bool),
 	evalEmbeds func(name string) (receiverOrigin, bool),
 ) receiverOrigin {
@@ -2008,6 +2024,9 @@ func classifyGoTypeExpr(
 					return o
 				}
 			}
+			if _, isIface := localInterfaces[name]; isIface {
+				return receiverOriginUnknown
+			}
 			if hasDotImport && recvType != "" && name == recvType {
 				if _, local := localTypes[name]; local {
 					return receiverOriginUnknown
@@ -2028,7 +2047,7 @@ func classifyGoTypeExpr(
 			sawUnknown := false
 			for _, fld := range e.Fields.List {
 				if len(fld.Names) == 0 && fld.Type != nil {
-					switch classifyGoTypeExpr(fld.Type, localNames, allImportNames, hasDotImport, recvType, localTypes, evalAlias, evalEmbeds) {
+					switch classifyGoTypeExpr(fld.Type, localNames, allImportNames, hasDotImport, recvType, localTypes, localInterfaces, evalAlias, evalEmbeds) {
 					case receiverOriginProvider:
 						return receiverOriginProvider
 					case receiverOriginUnknown:
@@ -2041,24 +2060,20 @@ func classifyGoTypeExpr(
 			}
 			return receiverOriginOther
 		case *ast.InterfaceType:
+			// An interface's method declarations do not establish its concrete
+			// receiver origin (e.g. a *provider.Client may satisfy it), so keep
+			// it unresolved unless an embedded type resolves directly to provider.
 			if e.Methods == nil {
-				return receiverOriginOther
+				return receiverOriginUnknown
 			}
-			sawUnknown := false
 			for _, fld := range e.Methods.List {
 				if len(fld.Names) == 0 && fld.Type != nil {
-					switch classifyGoTypeExpr(fld.Type, localNames, allImportNames, hasDotImport, recvType, localTypes, evalAlias, evalEmbeds) {
-					case receiverOriginProvider:
+					if classifyGoTypeExpr(fld.Type, localNames, allImportNames, hasDotImport, recvType, localTypes, localInterfaces, evalAlias, evalEmbeds) == receiverOriginProvider {
 						return receiverOriginProvider
-					case receiverOriginUnknown:
-						sawUnknown = true
 					}
 				}
 			}
-			if sawUnknown {
-				return receiverOriginUnknown
-			}
-			return receiverOriginOther
+			return receiverOriginUnknown
 		case *ast.MapType, *ast.ChanType, *ast.ArrayType, *ast.FuncType:
 			return receiverOriginOther
 		default:
@@ -2076,6 +2091,7 @@ func classifyGoValueExpr(
 	hasDotImport bool,
 	recvType string,
 	localTypes map[string]struct{},
+	localInterfaces map[string]struct{},
 	recvIdent, recvStructName string,
 	structFlds map[string]map[string]ast.Expr,
 	evalStructField func(structName, fieldName string) receiverOrigin,
@@ -2093,26 +2109,23 @@ func classifyGoValueExpr(
 			}
 			return receiverOriginUnknown
 		case *ast.CompositeLit:
-			return classifyGoTypeExpr(e.Type, localNames, allImportNames, hasDotImport, recvType, localTypes, evalAlias, evalEmbeds)
+			return classifyGoTypeExpr(e.Type, localNames, allImportNames, hasDotImport, recvType, localTypes, localInterfaces, evalAlias, evalEmbeds)
 		case *ast.CallExpr:
 			switch fn := e.Fun.(type) {
 			case *ast.SelectorExpr:
-				if id, ok := fn.X.(*ast.Ident); ok && id != nil {
-					if _, isProv := localNames[id.Name]; isProv {
-						return receiverOriginProvider
-					}
-					// A function call into another imported package does not establish
-					// its return type (e.g. factory.NewClient() may return *provider.Client).
-					return receiverOriginUnknown
-				}
+				// A function call into another package (including the provider itself)
+				// does not establish its return type without return-type evidence
+				// (e.g. provider.OpenLog() may return *os.File, and factory.NewClient()
+				// may return *provider.Client).
+				return receiverOriginUnknown
 			case *ast.Ident:
 				if fn.Name == "new" && len(e.Args) == 1 {
-					return classifyGoTypeExpr(e.Args[0], localNames, allImportNames, hasDotImport, recvType, localTypes, evalAlias, evalEmbeds)
+					return classifyGoTypeExpr(e.Args[0], localNames, allImportNames, hasDotImport, recvType, localTypes, localInterfaces, evalAlias, evalEmbeds)
 				}
 			}
 			return receiverOriginUnknown
 		case *ast.TypeAssertExpr:
-			return classifyGoTypeExpr(e.Type, localNames, allImportNames, hasDotImport, recvType, localTypes, evalAlias, evalEmbeds)
+			return classifyGoTypeExpr(e.Type, localNames, allImportNames, hasDotImport, recvType, localTypes, localInterfaces, evalAlias, evalEmbeds)
 		case *ast.Ident:
 			if o, ok := bindings[e.Name]; ok {
 				return o
@@ -2126,7 +2139,7 @@ func classifyGoValueExpr(
 					}
 					if flds, ok := structFlds[recvStructName]; ok {
 						if fType, ok := flds[e.Sel.Name]; ok {
-							return classifyGoTypeExpr(fType, localNames, allImportNames, hasDotImport, recvType, localTypes, evalAlias, evalEmbeds)
+							return classifyGoTypeExpr(fType, localNames, allImportNames, hasDotImport, recvType, localTypes, localInterfaces, evalAlias, evalEmbeds)
 						}
 					}
 				}

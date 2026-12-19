@@ -410,7 +410,7 @@ func (c *Client) Close(ctx context.Context) error { return nil }
 
 	// Consumer repo with:
 	// 1. verified receiver param call (client.Close())
-	// 2. verified aliased import factory call (c.Close())
+	// 2. verified aliased import receiver param call (c.Close())
 	// 3. verified struct field receiver call (s.client.Close())
 	// 4. verified vs rejected mixed file (p.Close() kept, o.Close() rejected)
 	// 5. unresolved receiver call where provider is imported (u.Close() -> UnresolvedReceiver=true)
@@ -433,8 +433,7 @@ func UseParam(client *provider.Client) error {
 
 import prov "example.com/provider"
 
-func UseAlias() error {
-	c := prov.NewClient()
+func UseAlias(c *prov.Client) error {
 	return c.Close()
 }
 `)
@@ -778,9 +777,13 @@ func TestFleetImpactTypeAliasesAndExprReceivers(t *testing.T) {
 	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/provider\n\ngo 1.24\n")
 	fleetWriteFile(t, repoProvider, "api.go", `package provider
 
+import "os"
+
 type Client struct{}
 
 func NewClient() *Client { return &Client{} }
+
+func OpenLog() *os.File { return nil }
 
 func (c *Client) Close() error { return nil }
 `)
@@ -790,11 +793,16 @@ func (c *Client) Close() error { return nil }
 
 	fleetWriteFile(t, repoProvider, "api.go", `package provider
 
-import "context"
+import (
+	"context"
+	"os"
+)
 
 type Client struct{}
 
 func NewClient() *Client { return &Client{} }
+
+func OpenLog() *os.File { return nil }
 
 func (c *Client) Close(ctx context.Context) error { return nil }
 `)
@@ -913,7 +921,6 @@ func CloseUnrelatedExpr() error {
 	for _, verified := range []string{
 		"pkgalias/alias_same.go:CloseSameAlias",
 		"pkgalias/alias_cross.go:CloseCrossAlias",
-		"pkgexpr/expr.go:CloseProviderExpr",
 	} {
 		h, ok := byCaller[verified]
 		if !ok {
@@ -927,10 +934,12 @@ func CloseUnrelatedExpr() error {
 		}
 	}
 
-	// Cyclic alias, unknown expression receiver, and un-typed call into another
-	// imported package in a file importing provider must be retained as unresolved.
+	// Cyclic alias, provider factory expression without return-type evidence,
+	// unknown expression receiver, and un-typed call into another imported
+	// package in a file importing provider must be retained as unresolved.
 	for _, unresolved := range []string{
 		"pkgalias/alias_same.go:CloseCycleAlias",
+		"pkgexpr/expr.go:CloseProviderExpr",
 		"pkgexpr/expr.go:CloseOtherExpr",
 		"pkgexpr/expr.go:CloseUnknownExpr",
 	} {
@@ -1132,14 +1141,13 @@ func UseDefaultImportShadowParam(provider *Local) error {
 		byCaller[key] = h
 	}
 
-	// Verified callers: wrapper, nested wrapper, cross-file wrapper, provider-typed shadow param, unshadowed RHS + follow-up.
+	// Verified callers: wrapper, nested wrapper, cross-file wrapper, provider-typed shadow param, unshadowed RHS call.
 	for _, verified := range []string{
 		"pkgwrap/wrapper.go:CloseWrapper:Client.Close",
 		"pkgwrap/wrapper.go:CloseOuter:Client.Close",
 		"pkgwrap/use_cross.go:CloseCrossWrapper:Client.Close",
 		"pkgshadow/shadow.go:UseShadowProviderParam:Client.Close",
 		"pkgshadow/shadow.go:UseUnshadowed:Open",
-		"pkgshadow/shadow.go:UseUnshadowed:Client.Close",
 	} {
 		h, ok := byCaller[verified]
 		if !ok {
@@ -1153,10 +1161,12 @@ func UseDefaultImportShadowParam(provider *Local) error {
 		}
 	}
 
-	// Unresolved callers: cyclic embedded wrapper and shadowed unknown local variable.
+	// Unresolved callers: cyclic embedded wrapper, shadowed unknown local variable,
+	// and follow-up method call on a provider factory return value without return-type evidence.
 	for _, unresolved := range []string{
 		"pkgwrap/wrapper.go:CloseCycleWrapper:Client.Close",
 		"pkgshadow/shadow.go:UseShadowLocalUnknown:Client.Close",
+		"pkgshadow/shadow.go:UseUnshadowed:Client.Close",
 	} {
 		h, ok := byCaller[unresolved]
 		if !ok {
@@ -1191,9 +1201,13 @@ func TestFleetImpactFactoryReturnAndEmbeddedOverride(t *testing.T) {
 	fleetWriteFile(t, repoProvider, "go.mod", "module example.com/provider\n\ngo 1.24\n")
 	fleetWriteFile(t, repoProvider, "api.go", `package provider
 
+import "os"
+
 type Client struct{}
 
 func NewClient() *Client { return &Client{} }
+
+func OpenLog() *os.File { return nil }
 
 func (c *Client) Close() error { return nil }
 `)
@@ -1203,11 +1217,16 @@ func (c *Client) Close() error { return nil }
 
 	fleetWriteFile(t, repoProvider, "api.go", `package provider
 
-import "context"
+import (
+	"context"
+	"os"
+)
 
 type Client struct{}
 
 func NewClient() *Client { return &Client{} }
+
+func OpenLog() *os.File { return nil }
 
 func (c *Client) Close(ctx context.Context) error { return nil }
 `)
@@ -1238,6 +1257,41 @@ func UseFactoryClient() error {
 
 func UseFactoryExpr() error {
 	return factory.NewClient().Close()
+}
+
+func UseProviderOpenLog() error {
+	f := provider.OpenLog()
+	return f.Close()
+}
+`)
+	fleetWriteFile(t, repoConsumer, "pkgiface/use.go", `package pkgiface
+
+import (
+	"io"
+
+	"example.com/provider"
+)
+
+var _ *provider.Client
+
+type LocalCloser interface {
+	Close() error
+}
+
+type EmbeddedIoCloser interface {
+	io.Closer
+}
+
+func UseAnonInterface(c interface{ Close() error }) error {
+	return c.Close()
+}
+
+func UseNamedInterface(c LocalCloser) error {
+	return c.Close()
+}
+
+func UseEmbeddedInterface(c EmbeddedIoCloser) error {
+	return c.Close()
 }
 `)
 	fleetWriteFile(t, repoConsumer, "pkgfactoryother/use.go", `package pkgfactoryother
@@ -1340,10 +1394,15 @@ func (w *SiblingOverrideWrapper) Close() error { return nil }
 		t.Fatalf("expected CloseNonOverride to be verified, got %+v", h)
 	}
 
-	// Factory return values in a file importing provider must be retained as unresolved.
+	// Factory return values (including provider functions without return-type evidence)
+	// and interface receivers in a file importing provider must be retained as unresolved.
 	for _, unresolved := range []string{
 		"pkgfactory/use.go:UseFactoryClient",
 		"pkgfactory/use.go:UseFactoryExpr",
+		"pkgfactory/use.go:UseProviderOpenLog",
+		"pkgiface/use.go:UseAnonInterface",
+		"pkgiface/use.go:UseNamedInterface",
+		"pkgiface/use.go:UseEmbeddedInterface",
 	} {
 		h, ok := byCaller[unresolved]
 		if !ok {
