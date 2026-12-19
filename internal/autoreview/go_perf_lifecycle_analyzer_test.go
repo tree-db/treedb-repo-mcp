@@ -3579,3 +3579,408 @@ func ShortCircuitAndIIFENoOpPreservesCapSafe(n int, b bool) []byte {
 	expectRule("ShortCircuitAndIIFECloseWarns", "ShortCircuitAndIIFENoOpPreservesCapSafe", "resource-leak-early-return", 1)
 	expectNone("ShortCircuitAndIIFENoOpPreservesCapSafe", "")
 }
+
+func TestGoPerfLifecycleAnalyzer_CodexRound11Findings(t *testing.T) {
+	runFixture := func(t *testing.T, rel, src string) (
+		expectRule func(funcName, nextFuncName, rule string, wantCount int),
+		expectRules func(funcName, nextFuncName string, want ...string),
+		expectNone func(funcName, nextFuncName string),
+	) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(src), 0o600); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		spans := collectChangedFuncSpans(dir, []string{rel}, nil, true)
+		diags := analyzeGoResourceLifecycle(spans, nil)
+
+		lineOf := func(substr string) int {
+			t.Helper()
+			for i, ln := range strings.Split(src, "\n") {
+				if strings.Contains(ln, substr) {
+					return i + 1
+				}
+			}
+			t.Fatalf("substring %q not found in fixture", substr)
+			return 0
+		}
+
+		diagsInFunc := func(funcName, nextFuncName string) []StaticDiagnostic {
+			start := lineOf("func " + funcName)
+			end := 1 << 30
+			if nextFuncName != "" {
+				end = lineOf("func " + nextFuncName)
+			}
+			var out []StaticDiagnostic
+			for _, d := range diags {
+				if d.Line >= start && d.Line < end {
+					out = append(out, d)
+				}
+			}
+			return out
+		}
+
+		expectRule = func(funcName, nextFuncName, rule string, wantCount int) {
+			t.Helper()
+			got := diagsInFunc(funcName, nextFuncName)
+			count := 0
+			for _, d := range got {
+				if d.Rule == rule {
+					count++
+				}
+			}
+			if count != wantCount || len(got) != wantCount {
+				t.Errorf("%s: want %d %q diagnostic(s) and 0 others, got: %+v", funcName, wantCount, rule, got)
+			}
+		}
+
+		expectRules = func(funcName, nextFuncName string, want ...string) {
+			t.Helper()
+			got := diagsInFunc(funcName, nextFuncName)
+			wantMap := make(map[string]int)
+			for _, r := range want {
+				wantMap[r]++
+			}
+			gotMap := make(map[string]int)
+			for _, d := range got {
+				gotMap[d.Rule]++
+			}
+			match := len(got) == len(want)
+			for r, c := range wantMap {
+				if gotMap[r] != c {
+					match = false
+				}
+			}
+			if !match {
+				t.Errorf("%s: want rules %v, got: %+v", funcName, want, got)
+			}
+		}
+
+		expectNone = func(funcName, nextFuncName string) {
+			t.Helper()
+			if got := diagsInFunc(funcName, nextFuncName); len(got) != 0 {
+				t.Errorf("%s: expected 0 diagnostics, got: %+v", funcName, got)
+			}
+		}
+		return expectRule, expectRules, expectNone
+	}
+
+	t.Run("IncDecInvalidatesCap", func(t *testing.T) {
+		src := `package p
+
+import "sync"
+
+func IncDecDecrementUintWarns(n uint) {
+	if n > 1024 {
+		return
+	}
+	n--
+	_ = make([]byte, n)
+}
+
+func IncDecIncrementWarns(n int) {
+	if n > 1024 {
+		return
+	}
+	n++
+	_ = make([]byte, n)
+}
+
+func IncDecForPostInvalidatesCapWarns(n uint) {
+	if n > 1024 {
+		return
+	}
+	for i := 0; i < 2; n-- {
+		_ = make([]byte, n)
+	}
+}
+
+func IncDecForPostAfterLoopWarns(n uint) {
+	if n > 1024 {
+		return
+	}
+	for i := 0; i < 1; n++ {
+		_ = i
+	}
+	_ = make([]byte, n)
+}
+
+func IncDecOperandCheckedWhileLockedWarns(mu *sync.Mutex, arr []int, ch chan int) {
+	mu.Lock()
+	arr[func() int {
+		ch <- 1
+		return 0
+	}()]++
+	mu.Unlock()
+}
+
+func IncDecUntaintedSafe() {
+	n := 10
+	n++
+	_ = make([]byte, n)
+}
+`
+		expectRule, _, expectNone := runFixture(t, "round11_incdec.go", src)
+		expectRule("IncDecDecrementUintWarns", "IncDecIncrementWarns", "unbounded-alloc-from-input", 1)
+		expectRule("IncDecIncrementWarns", "IncDecForPostInvalidatesCapWarns", "unbounded-alloc-from-input", 1)
+		expectRule("IncDecForPostInvalidatesCapWarns", "IncDecForPostAfterLoopWarns", "unbounded-alloc-from-input", 1)
+		expectRule("IncDecForPostAfterLoopWarns", "IncDecOperandCheckedWhileLockedWarns", "unbounded-alloc-from-input", 1)
+		expectRule("IncDecOperandCheckedWhileLockedWarns", "IncDecUntaintedSafe", "blocking-op-while-locked", 1)
+		expectNone("IncDecUntaintedSafe", "")
+	})
+
+	t.Run("SwitchFallthrough", func(t *testing.T) {
+		src := `package p
+
+import "sync"
+
+func SwitchFallthroughUnlockSafe(mu *sync.Mutex, n int, ch chan int) {
+	mu.Lock()
+	switch n {
+	case 1:
+		fallthrough
+	default:
+		mu.Unlock()
+	}
+	ch <- 1
+}
+
+func SwitchFallthroughChainUnlockSafe(mu *sync.Mutex, n int, ch chan int) {
+	mu.Lock()
+	switch n {
+	case 1:
+		fallthrough
+	case 2:
+		fallthrough
+	default:
+		mu.Unlock()
+	}
+	ch <- 1
+}
+
+func SwitchFallthroughDefaultFirstSafe(mu *sync.Mutex, n int, ch chan int) {
+	mu.Lock()
+	switch n {
+	default:
+		fallthrough
+	case 1:
+		mu.Unlock()
+	}
+	ch <- 1
+}
+
+func SwitchFallthroughPropagatesLockWarns(mu *sync.Mutex, n int, ch chan int) {
+	switch n {
+	case 1:
+		mu.Lock()
+		fallthrough
+	default:
+		ch <- 1
+	}
+}
+
+func SwitchFallthroughInvalidatesCapWarns(n, x int) {
+	if n > 1024 {
+		return
+	}
+	switch x {
+	case 1:
+		n *= 1000000
+		fallthrough
+	default:
+		_ = make([]byte, n)
+	}
+}
+
+func SwitchFallthroughBreakStillWarns(mu *sync.Mutex, n int, cond bool, ch chan int) {
+	mu.Lock()
+	switch n {
+	case 1:
+		fallthrough
+	default:
+		if cond {
+			break
+		}
+		mu.Unlock()
+	}
+	ch <- 1
+}
+
+func SwitchFallthroughNoDefaultStillWarns(mu *sync.Mutex, n int, ch chan int) {
+	mu.Lock()
+	switch n {
+	case 1:
+		fallthrough
+	case 2:
+		mu.Unlock()
+	}
+	ch <- 1
+}
+`
+		expectRule, expectRules, expectNone := runFixture(t, "round11_fallthrough.go", src)
+		expectNone("SwitchFallthroughUnlockSafe", "SwitchFallthroughChainUnlockSafe")
+		expectNone("SwitchFallthroughChainUnlockSafe", "SwitchFallthroughDefaultFirstSafe")
+		expectNone("SwitchFallthroughDefaultFirstSafe", "SwitchFallthroughPropagatesLockWarns")
+		expectRules("SwitchFallthroughPropagatesLockWarns", "SwitchFallthroughInvalidatesCapWarns", "blocking-op-while-locked", "resource-leak-early-return")
+		expectRule("SwitchFallthroughInvalidatesCapWarns", "SwitchFallthroughBreakStillWarns", "unbounded-alloc-from-input", 1)
+		expectRules("SwitchFallthroughBreakStillWarns", "SwitchFallthroughNoDefaultStillWarns", "blocking-op-while-locked", "resource-leak-early-return")
+		expectRules("SwitchFallthroughNoDefaultStillWarns", "", "blocking-op-while-locked", "resource-leak-early-return")
+	})
+
+	t.Run("IIFEDeferUnlock", func(t *testing.T) {
+		src := `package p
+
+import "sync"
+
+func IIFEDeferUnlockSafe(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	func() {
+		defer mu.Unlock()
+	}()
+	ch <- 1
+}
+
+func IIFEDeferUnlockEarlyReturnAfterSafe(mu *sync.Mutex, cond bool, ch chan int) {
+	mu.Lock()
+	func() {
+		defer mu.Unlock()
+		if cond {
+			return
+		}
+	}()
+	ch <- 1
+}
+
+func IIFEDeferUnlockEarlyReturnBeforeWarns(mu *sync.Mutex, cond bool, ch chan int) {
+	mu.Lock()
+	func() {
+		if cond {
+			return
+		}
+		defer mu.Unlock()
+	}()
+	ch <- 1
+}
+
+func IIFEDeferUnlockConditionalWarns(mu *sync.Mutex, cond bool, ch chan int) {
+	mu.Lock()
+	func() {
+		if cond {
+			defer mu.Unlock()
+		}
+	}()
+	ch <- 1
+}
+
+func IIFEDeferUnlockBothBranchesSafe(mu *sync.Mutex, cond bool, ch chan int) {
+	mu.Lock()
+	func() {
+		if cond {
+			defer mu.Unlock()
+		} else {
+			defer mu.Unlock()
+		}
+	}()
+	ch <- 1
+}
+
+func IIFEDeferUnlockBlocksInsideThenSafeAfter(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	func() {
+		defer mu.Unlock()
+		ch <- 1
+	}()
+	ch <- 1
+}
+
+func IIFEOuterDeferStillBlocksWarns(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	func() {}()
+	ch <- 1
+}
+
+func IIFEDeferShadowedMutexStillWarns(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	func() {
+		mu := &sync.Mutex{}
+		mu.Lock()
+		defer mu.Unlock()
+	}()
+	ch <- 1
+}
+
+func IIFEDeferClosureUnlockSafe(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	func() {
+		defer func() {
+			mu.Unlock()
+		}()
+	}()
+	ch <- 1
+}
+
+func IIFEDeferInsideLoopWarns(mu *sync.Mutex, n int, ch chan int) {
+	mu.Lock()
+	func() {
+		for i := 0; i < n; i++ {
+			defer mu.Unlock()
+		}
+	}()
+	ch <- 1
+}
+
+func IIFEDeferAcquireAndUnlockSafe(mu *sync.Mutex, ch chan int) {
+	func() {
+		mu.Lock()
+		defer mu.Unlock()
+	}()
+	ch <- 1
+}
+
+func IIFEDeferWithOuterDeferAndInnerClosureUnlockSafe(mu *sync.Mutex, ch chan int) {
+	mu.Lock()
+	defer mu.Unlock()
+	func() {
+		defer func() {
+			mu.Unlock()
+		}()
+	}()
+	ch <- 1
+}
+
+func IIFEShortCircuitAndDeferUnlockWarns(mu *sync.Mutex, b bool, ch chan int) {
+	mu.Lock()
+	_ = b && func() bool {
+		defer mu.Unlock()
+		return true
+	}()
+	ch <- 1
+}
+
+func IIFEShortCircuitLHSDeferUnlockSafe(mu *sync.Mutex, b bool, ch chan int) {
+	mu.Lock()
+	_ = func() bool {
+		defer mu.Unlock()
+		return true
+	}() && b
+	ch <- 1
+}
+`
+		expectRule, expectRules, expectNone := runFixture(t, "round11_iife_defer.go", src)
+		expectNone("IIFEDeferUnlockSafe", "IIFEDeferUnlockEarlyReturnAfterSafe")
+		expectNone("IIFEDeferUnlockEarlyReturnAfterSafe", "IIFEDeferUnlockEarlyReturnBeforeWarns")
+		expectRules("IIFEDeferUnlockEarlyReturnBeforeWarns", "IIFEDeferUnlockConditionalWarns", "blocking-op-while-locked", "resource-leak-early-return")
+		expectRules("IIFEDeferUnlockConditionalWarns", "IIFEDeferUnlockBothBranchesSafe", "blocking-op-while-locked", "resource-leak-early-return")
+		expectNone("IIFEDeferUnlockBothBranchesSafe", "IIFEDeferUnlockBlocksInsideThenSafeAfter")
+		expectRule("IIFEDeferUnlockBlocksInsideThenSafeAfter", "IIFEOuterDeferStillBlocksWarns", "blocking-op-while-locked", 1)
+		expectRule("IIFEOuterDeferStillBlocksWarns", "IIFEDeferShadowedMutexStillWarns", "blocking-op-while-locked", 1)
+		expectRules("IIFEDeferShadowedMutexStillWarns", "IIFEDeferClosureUnlockSafe", "blocking-op-while-locked", "blocking-op-while-locked", "resource-leak-early-return")
+		expectNone("IIFEDeferClosureUnlockSafe", "IIFEDeferInsideLoopWarns")
+		expectRules("IIFEDeferInsideLoopWarns", "IIFEDeferAcquireAndUnlockSafe", "blocking-op-while-locked", "resource-leak-early-return")
+		expectNone("IIFEDeferAcquireAndUnlockSafe", "IIFEDeferWithOuterDeferAndInnerClosureUnlockSafe")
+		expectNone("IIFEDeferWithOuterDeferAndInnerClosureUnlockSafe", "IIFEShortCircuitAndDeferUnlockWarns")
+		expectRules("IIFEShortCircuitAndDeferUnlockWarns", "IIFEShortCircuitLHSDeferUnlockSafe", "blocking-op-while-locked", "resource-leak-early-return")
+		expectNone("IIFEShortCircuitLHSDeferUnlockSafe", "")
+	})
+}

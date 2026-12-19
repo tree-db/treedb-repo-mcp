@@ -828,7 +828,7 @@ func analyzeGoResourceLifecycle(changedSpans []goFuncSpan, diffHunks map[string]
 		initLocked := make(map[string]*resourceAcquire)
 		initCapped := make(map[string]bool)
 
-		endHeld, _, _, exits := lc.walkBlock(sp.decl.Body, initHeld, initLocked, initCapped)
+		endHeld, _, _, _, exits := lc.walkBlock(sp.decl.Body, initHeld, initLocked, initCapped, nil)
 		// Flag mutex/resource leaks that fall off the end of the function body
 		// without an explicit return or release.
 		if !exits {
@@ -946,6 +946,28 @@ func cloneStringMap(src map[string]string) map[string]string {
 		dst[k] = v
 	}
 	return dst
+}
+
+func cloneDeferredMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func applyDeferredReleases(held, locked map[string]*resourceAcquire, deferred map[string]string) {
+	for key, relKind := range deferred {
+		if acq, exists := held[key]; exists && acq.releaseKind == relKind {
+			delete(held, key)
+		}
+		if acq, exists := locked[key]; exists && acq.releaseKind == relKind {
+			delete(locked, key)
+		}
+	}
 }
 
 func sortedAcquires(m map[string]*resourceAcquire) []*resourceAcquire {
@@ -1231,11 +1253,12 @@ func (lc *lifecycleChecker) walkBlock(
 	held map[string]*resourceAcquire,
 	locked map[string]*resourceAcquire,
 	capped map[string]bool,
-) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool, bool) {
+	deferred map[string]string,
+) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool, map[string]string, bool) {
 	if block == nil {
-		return held, locked, capped, false
+		return held, locked, capped, deferred, false
 	}
-	return lc.walkStmts(block.List, held, locked, capped, true)
+	return lc.walkStmts(block.List, held, locked, capped, deferred, true)
 }
 
 func (lc *lifecycleChecker) walkStmts(
@@ -1243,10 +1266,11 @@ func (lc *lifecycleChecker) walkStmts(
 	held map[string]*resourceAcquire,
 	locked map[string]*resourceAcquire,
 	capped map[string]bool,
+	deferred map[string]string,
 	restoreOnExit bool,
-) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool, bool) {
-	curHeld, curLocked, curCapped, exits, _ := lc.walkStmtsWithAcq(stmts, held, locked, capped, restoreOnExit)
-	return curHeld, curLocked, curCapped, exits
+) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool, map[string]string, bool) {
+	curHeld, curLocked, curCapped, curDeferred, exits, _ := lc.walkStmtsWithAcq(stmts, held, locked, capped, deferred, restoreOnExit)
+	return curHeld, curLocked, curCapped, curDeferred, exits
 }
 
 func (lc *lifecycleChecker) walkStmtsWithAcq(
@@ -1254,11 +1278,22 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 	held map[string]*resourceAcquire,
 	locked map[string]*resourceAcquire,
 	capped map[string]bool,
+	deferred map[string]string,
 	restoreOnExit bool,
-) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool, bool, *resourceAcquire) {
+) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool, map[string]string, bool, *resourceAcquire) {
 	curHeld := cloneAcquireMap(held)
 	curLocked := cloneAcquireMap(locked)
 	curCapped := cloneBoolMap(capped)
+	curDeferred := cloneDeferredMap(deferred)
+	recordSyncDefer := func(key, relKind string) {
+		if !lc.syncIIFE || key == "" || relKind == "" {
+			return
+		}
+		if curDeferred == nil {
+			curDeferred = make(map[string]string)
+		}
+		curDeferred[key] = relKind
+	}
 	var shadowed map[string]varScopeSnapshot
 	var declaredInBlock map[string]bool
 	saveShadow := func(name string) {
@@ -1331,16 +1366,29 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 			}
 			// Defer protects subsequent returns from leak reports, while keeping
 			// mutexes locked until function exit for blocking-op checks.
+			// Inside a synchronous IIFE, also track registered deferred releases
+			// per path so closure exit applies them before updating caller state.
 			if key, relKind, ok := lc.matchReleaseCall(s.Call); ok {
 				if acq, exists := curHeld[key]; exists && acq.releaseKind == relKind {
 					delete(curHeld, key)
 				}
+				recordSyncDefer(key, relKind)
 			} else if s.Call != nil {
 				if fl, ok := s.Call.Fun.(*ast.FuncLit); ok && fl.Body != nil {
-					for key, relKind := range lc.deferredClosureReleases(fl, curHeld) {
+					candidates := curHeld
+					if lc.syncIIFE && len(curLocked) > 0 {
+						candidates = cloneAcquireMap(curHeld)
+						for k, acq := range curLocked {
+							if _, exists := candidates[k]; !exists {
+								candidates[k] = acq
+							}
+						}
+					}
+					for key, relKind := range lc.deferredClosureReleases(fl, candidates) {
 						if acq, exists := curHeld[key]; exists && acq.releaseKind == relKind {
 							delete(curHeld, key)
 						}
+						recordSyncDefer(key, relKind)
 					}
 				}
 			}
@@ -1355,7 +1403,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 					}
 					lc.quietStillHeld[k] = true
 				}
-				return curHeld, curLocked, curCapped, true, lastAssignAcq
+				return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 			}
 			lc.checkExprsInStmt(s, curHeld, curLocked, curCapped)
 			for _, acq := range sortedAcquires(curHeld) {
@@ -1374,13 +1422,16 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 				lc.emitLeak(acq, stmtLine, "early return")
 			}
 			if lc.syncIIFE {
+				retHeld := cloneAcquireMap(curHeld)
+				retLocked := cloneAcquireMap(curLocked)
+				applyDeferredReleases(retHeld, retLocked, curDeferred)
 				lc.syncReturns = append(lc.syncReturns, branchState{
-					held:   cloneAcquireMap(curHeld),
-					locked: cloneAcquireMap(curLocked),
+					held:   retHeld,
+					locked: retLocked,
 					capped: cloneBoolMap(curCapped),
 				})
 			}
-			return curHeld, curLocked, curCapped, true, lastAssignAcq
+			return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 
 		case *ast.ExprStmt:
 			if key, relKind, ok := lc.matchReleaseCall(asCallExpr(s.X)); ok {
@@ -1450,16 +1501,25 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 			lc.checkExprsInStmt(s, curHeld, curLocked, curCapped)
 			lastAssignAcq = nil
 
+		case *ast.IncDecStmt:
+			lc.checkExprsInStmt(s.X, curHeld, curLocked, curCapped)
+			if !lc.quiet {
+				if id, ok := unwrapParens(s.X).(*ast.Ident); ok && id.Name != "_" && id.Name != "" {
+					delete(curCapped, id.Name)
+				}
+			}
+			lastAssignAcq = nil
+
 		case *ast.IfStmt:
 			var initShadow map[string]varScopeSnapshot
 			if s.Init != nil {
 				initShadow = lc.captureStmtShadow(s.Init, curCapped)
 				var initExits bool
 				var initAcq *resourceAcquire
-				curHeld, curLocked, curCapped, initExits, initAcq = lc.walkStmtsWithAcq([]ast.Stmt{s.Init}, curHeld, curLocked, curCapped, false)
+				curHeld, curLocked, curCapped, curDeferred, initExits, initAcq = lc.walkStmtsWithAcq([]ast.Stmt{s.Init}, curHeld, curLocked, curCapped, curDeferred, false)
 				if initExits {
 					lc.restoreShadow(initShadow, curCapped)
-					return curHeld, curLocked, curCapped, true, lastAssignAcq
+					return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 				}
 				if initAcq != nil {
 					lastAssignAcq = initAcq
@@ -1470,6 +1530,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 			thenHeld := cloneAcquireMap(curHeld)
 			thenLocked := cloneAcquireMap(curLocked)
 			thenCapped := cloneBoolMap(curCapped)
+			thenDeferred := cloneDeferredMap(curDeferred)
 
 			// Skip reporting leak for `f, err := Open(...); if err != nil { return ... }`.
 			if lastAssignAcq != nil && lastAssignAcq.errVarName != "" && isErrNotNilCond(s.Cond, lastAssignAcq.errVarName) {
@@ -1478,21 +1539,22 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 			lc.applyPositiveCapGuards(s.Cond, thenCapped)
 			lc.applyNegativeCapGuards(s.Cond, curCapped, false)
 
-			thenHeld, thenLocked, thenCapped, thenExits := lc.walkBlock(s.Body, thenHeld, thenLocked, thenCapped)
+			thenHeld, thenLocked, thenCapped, thenDeferred, thenExits := lc.walkBlock(s.Body, thenHeld, thenLocked, thenCapped, thenDeferred)
 
 			var (
-				elseHeld   = cloneAcquireMap(curHeld)
-				elseLocked = cloneAcquireMap(curLocked)
-				elseCapped = cloneBoolMap(curCapped)
-				elseExits  bool
+				elseHeld     = cloneAcquireMap(curHeld)
+				elseLocked   = cloneAcquireMap(curLocked)
+				elseCapped   = cloneBoolMap(curCapped)
+				elseDeferred = cloneDeferredMap(curDeferred)
+				elseExits    bool
 			)
 			if s.Else != nil {
 				lc.applyNegativeCapGuards(s.Cond, elseCapped, true)
 				if eb, ok := s.Else.(*ast.BlockStmt); ok {
-					elseHeld, elseLocked, elseCapped, elseExits = lc.walkBlock(eb, elseHeld, elseLocked, elseCapped)
+					elseHeld, elseLocked, elseCapped, elseDeferred, elseExits = lc.walkBlock(eb, elseHeld, elseLocked, elseCapped, elseDeferred)
 				} else {
 					wrap := &ast.BlockStmt{List: []ast.Stmt{s.Else}}
-					elseHeld, elseLocked, elseCapped, elseExits = lc.walkBlock(wrap, elseHeld, elseLocked, elseCapped)
+					elseHeld, elseLocked, elseCapped, elseDeferred, elseExits = lc.walkBlock(wrap, elseHeld, elseLocked, elseCapped, elseDeferred)
 				}
 			}
 
@@ -1500,10 +1562,11 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 			// surviving paths, replace state with the sole surviving branch's state.
 			if thenExits && elseExits {
 				lc.restoreShadow(initShadow, curCapped)
-				return curHeld, curLocked, curCapped, true, lastAssignAcq
+				return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 			} else if thenExits {
 				curHeld = elseHeld
 				curLocked = elseLocked
+				curDeferred = elseDeferred
 				// Propagate early-return upper-bound guard into the continuation:
 				// `if n > max { return err }` guarantees `n` is capped afterwards.
 				if s.Else == nil {
@@ -1513,17 +1576,18 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 			} else if elseExits {
 				curHeld = thenHeld
 				curLocked = thenLocked
+				curDeferred = thenDeferred
 				curCapped = cloneBoolMap(thenCapped)
 			} else if s.Else != nil {
-				curHeld, curLocked, curCapped = mergeBranchStates([]branchState{
-					{held: thenHeld, locked: thenLocked, capped: thenCapped},
-					{held: elseHeld, locked: elseLocked, capped: elseCapped},
+				curHeld, curLocked, curCapped, curDeferred = mergeBranchStates([]branchState{
+					{held: thenHeld, locked: thenLocked, capped: thenCapped, deferred: thenDeferred},
+					{held: elseHeld, locked: elseLocked, capped: elseCapped, deferred: elseDeferred},
 				})
 			} else {
 				// No else branch: merge surviving then path with unchanged incoming state.
-				curHeld, curLocked, curCapped = mergeBranchStates([]branchState{
-					{held: thenHeld, locked: thenLocked, capped: thenCapped},
-					{held: curHeld, locked: curLocked, capped: curCapped},
+				curHeld, curLocked, curCapped, curDeferred = mergeBranchStates([]branchState{
+					{held: thenHeld, locked: thenLocked, capped: thenCapped, deferred: thenDeferred},
+					{held: curHeld, locked: curLocked, capped: curCapped, deferred: curDeferred},
 				})
 			}
 			lc.restoreShadow(initShadow, curCapped)
@@ -1547,12 +1611,13 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 							lc.checkSelectCommBlocking(cc.Comm, curLocked)
 						}
 					}
-					cHeld, cLocked, cCapped, cExits := lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped)
+					cHeld, cLocked, cCapped, cDeferred, cExits := lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped, curDeferred)
 					if !cExits {
 						surviving = append(surviving, branchState{
-							held:   cHeld,
-							locked: cLocked,
-							capped: cCapped,
+							held:     cHeld,
+							locked:   cLocked,
+							capped:   cCapped,
+							deferred: cDeferred,
 						})
 					}
 				}
@@ -1560,9 +1625,9 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 				surviving = append(surviving, frame.breaks...)
 				if sawClause {
 					if len(surviving) == 0 {
-						return curHeld, curLocked, curCapped, true, lastAssignAcq
+						return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 					}
-					curHeld, curLocked, curCapped = mergeBranchStates(surviving)
+					curHeld, curLocked, curCapped, curDeferred = mergeBranchStates(surviving)
 				}
 			}
 			lastAssignAcq = nil
@@ -1572,10 +1637,10 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 			if s.Init != nil {
 				initShadow = lc.captureStmtShadow(s.Init, curCapped)
 				var initExits bool
-				curHeld, curLocked, curCapped, initExits = lc.walkStmts([]ast.Stmt{s.Init}, curHeld, curLocked, curCapped, false)
+				curHeld, curLocked, curCapped, curDeferred, initExits = lc.walkStmts([]ast.Stmt{s.Init}, curHeld, curLocked, curCapped, curDeferred, false)
 				if initExits {
 					lc.restoreShadow(initShadow, curCapped)
-					return curHeld, curLocked, curCapped, true, lastAssignAcq
+					return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 				}
 			}
 			lc.checkExprsInStmt(s.Tag, curHeld, curLocked, curCapped)
@@ -1583,24 +1648,51 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 				frameIdx := lc.pushBreakFrame(labels, false)
 				hasDefault := false
 				var surviving []branchState
+				var pendingFallthrough []branchState
+				clauses := make([]*ast.CaseClause, 0, len(s.Body.List))
 				for _, clause := range s.Body.List {
-					cc, ok := clause.(*ast.CaseClause)
-					if !ok {
-						continue
+					if cc, ok := clause.(*ast.CaseClause); ok {
+						clauses = append(clauses, cc)
 					}
+				}
+				for i, cc := range clauses {
 					if cc.List == nil {
 						hasDefault = true
 					}
 					for _, expr := range cc.List {
 						lc.checkExprsInStmt(expr, curHeld, curLocked, curCapped)
 					}
-					cHeld, cLocked, cCapped, cExits := lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped)
-					if !cExits {
-						surviving = append(surviving, branchState{
-							held:   cHeld,
-							locked: cLocked,
-							capped: cCapped,
+					entryHeld, entryLocked, entryCapped, entryDeferred := curHeld, curLocked, curCapped, curDeferred
+					if len(pendingFallthrough) > 0 {
+						entryStates := make([]branchState, 0, 1+len(pendingFallthrough))
+						entryStates = append(entryStates, branchState{
+							held:     curHeld,
+							locked:   curLocked,
+							capped:   curCapped,
+							deferred: curDeferred,
 						})
+						entryStates = append(entryStates, pendingFallthrough...)
+						pendingFallthrough = nil
+						entryHeld, entryLocked, entryCapped, entryDeferred = mergeBranchStates(entryStates)
+					}
+					body := cc.Body
+					hasFallthrough := false
+					if i+1 < len(clauses) {
+						body, hasFallthrough = stripTrailingFallthrough(body)
+					}
+					cHeld, cLocked, cCapped, cDeferred, cExits := lc.walkBlock(&ast.BlockStmt{List: body}, entryHeld, entryLocked, entryCapped, entryDeferred)
+					if !cExits {
+						st := branchState{
+							held:     cHeld,
+							locked:   cLocked,
+							capped:   cCapped,
+							deferred: cDeferred,
+						}
+						if hasFallthrough {
+							pendingFallthrough = append(pendingFallthrough, st)
+						} else {
+							surviving = append(surviving, st)
+						}
 					}
 				}
 				frame := lc.popBreakFrame(frameIdx)
@@ -1608,16 +1700,17 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 				if !hasDefault {
 					// Without a default clause, the incoming state can bypass every case.
 					surviving = append(surviving, branchState{
-						held:   curHeld,
-						locked: curLocked,
-						capped: curCapped,
+						held:     curHeld,
+						locked:   curLocked,
+						capped:   curCapped,
+						deferred: curDeferred,
 					})
 				}
 				if len(surviving) == 0 {
 					lc.restoreShadow(initShadow, curCapped)
-					return curHeld, curLocked, curCapped, true, lastAssignAcq
+					return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 				}
-				curHeld, curLocked, curCapped = mergeBranchStates(surviving)
+				curHeld, curLocked, curCapped, curDeferred = mergeBranchStates(surviving)
 			}
 			lc.restoreShadow(initShadow, curCapped)
 			lastAssignAcq = nil
@@ -1627,10 +1720,10 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 			if s.Init != nil {
 				scopeShadow = lc.captureStmtShadow(s.Init, curCapped)
 				var initExits bool
-				curHeld, curLocked, curCapped, initExits = lc.walkStmts([]ast.Stmt{s.Init}, curHeld, curLocked, curCapped, false)
+				curHeld, curLocked, curCapped, curDeferred, initExits = lc.walkStmts([]ast.Stmt{s.Init}, curHeld, curLocked, curCapped, curDeferred, false)
 				if initExits {
 					lc.restoreShadow(scopeShadow, curCapped)
-					return curHeld, curLocked, curCapped, true, lastAssignAcq
+					return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 				}
 			}
 			if s.Assign != nil {
@@ -1645,10 +1738,10 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 					}
 				}
 				var assignExits bool
-				curHeld, curLocked, curCapped, assignExits = lc.walkStmts([]ast.Stmt{s.Assign}, curHeld, curLocked, curCapped, false)
+				curHeld, curLocked, curCapped, curDeferred, assignExits = lc.walkStmts([]ast.Stmt{s.Assign}, curHeld, curLocked, curCapped, curDeferred, false)
 				if assignExits {
 					lc.restoreShadow(scopeShadow, curCapped)
-					return curHeld, curLocked, curCapped, true, lastAssignAcq
+					return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 				}
 			}
 			if s.Body != nil {
@@ -1663,12 +1756,13 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 					if cc.List == nil {
 						hasDefault = true
 					}
-					cHeld, cLocked, cCapped, cExits := lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped)
+					cHeld, cLocked, cCapped, cDeferred, cExits := lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped, curDeferred)
 					if !cExits {
 						surviving = append(surviving, branchState{
-							held:   cHeld,
-							locked: cLocked,
-							capped: cCapped,
+							held:     cHeld,
+							locked:   cLocked,
+							capped:   cCapped,
+							deferred: cDeferred,
 						})
 					}
 				}
@@ -1677,16 +1771,17 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 				if !hasDefault {
 					// Without a default clause, the incoming state can bypass every case.
 					surviving = append(surviving, branchState{
-						held:   curHeld,
-						locked: curLocked,
-						capped: curCapped,
+						held:     curHeld,
+						locked:   curLocked,
+						capped:   curCapped,
+						deferred: curDeferred,
 					})
 				}
 				if len(surviving) == 0 {
 					lc.restoreShadow(scopeShadow, curCapped)
-					return curHeld, curLocked, curCapped, true, lastAssignAcq
+					return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 				}
-				curHeld, curLocked, curCapped = mergeBranchStates(surviving)
+				curHeld, curLocked, curCapped, curDeferred = mergeBranchStates(surviving)
 			}
 			lc.restoreShadow(scopeShadow, curCapped)
 			lastAssignAcq = nil
@@ -1713,24 +1808,24 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 			if s.Init != nil {
 				initShadow = lc.captureStmtShadow(s.Init, curCapped)
 				var initExits bool
-				curHeld, curLocked, curCapped, initExits = lc.walkStmts([]ast.Stmt{s.Init}, curHeld, curLocked, curCapped, false)
+				curHeld, curLocked, curCapped, curDeferred, initExits = lc.walkStmts([]ast.Stmt{s.Init}, curHeld, curLocked, curCapped, curDeferred, false)
 				if initExits {
 					lc.restoreShadow(initShadow, curCapped)
-					return curHeld, curLocked, curCapped, true, lastAssignAcq
+					return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 				}
 			}
 			loopCapped := lc.reconcileLoopEntryCapped(labels, s.Body, s.Post, nil, curHeld, curLocked, curCapped)
 			lc.checkExprsInStmt(s.Cond, curHeld, curLocked, loopCapped)
 			frameIdx := lc.pushBreakFrame(labels, true)
-			bodyHeld, bodyLocked, bodyCapped, bodyExits := lc.walkBlock(s.Body, curHeld, curLocked, loopCapped)
+			bodyHeld, bodyLocked, bodyCapped, bodyDeferred, bodyExits := lc.walkBlock(s.Body, curHeld, curLocked, loopCapped, curDeferred)
 			frame := lc.popBreakFrame(frameIdx)
 
 			applyPost := func(st branchState) (branchState, bool) {
 				if s.Post == nil {
 					return st, false
 				}
-				pHeld, pLocked, pCapped, pExits := lc.walkStmts([]ast.Stmt{s.Post}, st.held, st.locked, st.capped, false)
-				return branchState{held: pHeld, locked: pLocked, capped: pCapped}, pExits
+				pHeld, pLocked, pCapped, pDeferred, pExits := lc.walkStmts([]ast.Stmt{s.Post}, st.held, st.locked, st.capped, st.deferred, false)
+				return branchState{held: pHeld, locked: pLocked, capped: pCapped, deferred: pDeferred}, pExits
 			}
 
 			var surviving []branchState
@@ -1740,9 +1835,10 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 				// or after completing the body. Apply s.Post to surviving body
 				// fallthrough and continue paths before merging continuation states.
 				surviving = append(surviving, branchState{
-					held:   curHeld,
-					locked: curLocked,
-					capped: curCapped,
+					held:     curHeld,
+					locked:   curLocked,
+					capped:   curCapped,
+					deferred: curDeferred,
 				})
 				for _, cont := range frame.continues {
 					if postState, postExits := applyPost(cont); !postExits {
@@ -1751,9 +1847,10 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 				}
 				if !bodyExits {
 					if postState, postExits := applyPost(branchState{
-						held:   bodyHeld,
-						locked: bodyLocked,
-						capped: bodyCapped,
+						held:     bodyHeld,
+						locked:   bodyLocked,
+						capped:   bodyCapped,
+						deferred: bodyDeferred,
 					}); !postExits {
 						surviving = append(surviving, postState)
 					}
@@ -1766,17 +1863,18 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 				}
 				if !bodyExits {
 					applyPost(branchState{
-						held:   bodyHeld,
-						locked: bodyLocked,
-						capped: bodyCapped,
+						held:     bodyHeld,
+						locked:   bodyLocked,
+						capped:   bodyCapped,
+						deferred: bodyDeferred,
 					})
 				}
 			}
 			if len(surviving) == 0 {
 				lc.restoreShadow(initShadow, curCapped)
-				return curHeld, curLocked, curCapped, true, lastAssignAcq
+				return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 			}
-			curHeld, curLocked, curCapped = mergeBranchStates(surviving)
+			curHeld, curLocked, curCapped, curDeferred = mergeBranchStates(surviving)
 			lc.restoreShadow(initShadow, curCapped)
 			lastAssignAcq = nil
 
@@ -1788,22 +1886,23 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 			bodyInitCapped := cloneBoolMap(loopCapped)
 			lc.applyRangeBindings(s, bodyInitCapped)
 			frameIdx := lc.pushBreakFrame(labels, true)
-			bodyHeld, bodyLocked, bodyCapped, bodyExits := lc.walkBlock(s.Body, curHeld, curLocked, bodyInitCapped)
+			bodyHeld, bodyLocked, bodyCapped, bodyDeferred, bodyExits := lc.walkBlock(s.Body, curHeld, curLocked, bodyInitCapped, curDeferred)
 			frame := lc.popBreakFrame(frameIdx)
 
 			surviving := []branchState{
-				{held: curHeld, locked: curLocked, capped: curCapped},
+				{held: curHeld, locked: curLocked, capped: curCapped, deferred: curDeferred},
 			}
 			surviving = append(surviving, frame.breaks...)
 			surviving = append(surviving, frame.continues...)
 			if !bodyExits {
 				surviving = append(surviving, branchState{
-					held:   bodyHeld,
-					locked: bodyLocked,
-					capped: bodyCapped,
+					held:     bodyHeld,
+					locked:   bodyLocked,
+					capped:   bodyCapped,
+					deferred: bodyDeferred,
 				})
 			}
-			curHeld, curLocked, curCapped = mergeBranchStates(surviving)
+			curHeld, curLocked, curCapped, curDeferred = mergeBranchStates(surviving)
 			if lc.syncIIFE && len(rangeShadow) > 0 {
 				for i := retStart; i < len(lc.syncReturns); i++ {
 					lc.restoreShadowCappedOnly(rangeShadow, lc.syncReturns[i].capped)
@@ -1816,30 +1915,32 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 			if s.Tok == token.BREAK {
 				if target := lc.findBreakTarget(s.Label, false); target != nil {
 					target.breaks = append(target.breaks, branchState{
-						held:   cloneAcquireMap(curHeld),
-						locked: cloneAcquireMap(curLocked),
-						capped: cloneBoolMap(curCapped),
+						held:     cloneAcquireMap(curHeld),
+						locked:   cloneAcquireMap(curLocked),
+						capped:   cloneBoolMap(curCapped),
+						deferred: cloneDeferredMap(curDeferred),
 					})
 				}
-				return curHeld, curLocked, curCapped, true, lastAssignAcq
+				return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 			}
 			if s.Tok == token.CONTINUE {
 				if target := lc.findBreakTarget(s.Label, true); target != nil {
 					target.continues = append(target.continues, branchState{
-						held:   cloneAcquireMap(curHeld),
-						locked: cloneAcquireMap(curLocked),
-						capped: cloneBoolMap(curCapped),
+						held:     cloneAcquireMap(curHeld),
+						locked:   cloneAcquireMap(curLocked),
+						capped:   cloneBoolMap(curCapped),
+						deferred: cloneDeferredMap(curDeferred),
 					})
 				}
-				return curHeld, curLocked, curCapped, true, lastAssignAcq
+				return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 			}
 			lastAssignAcq = nil
 
 		case *ast.BlockStmt:
-			bHeld, bLocked, bCapped, bExits := lc.walkBlock(s, curHeld, curLocked, curCapped)
-			curHeld, curLocked, curCapped = bHeld, bLocked, bCapped
+			bHeld, bLocked, bCapped, bDeferred, bExits := lc.walkBlock(s, curHeld, curLocked, curCapped, curDeferred)
+			curHeld, curLocked, curCapped, curDeferred = bHeld, bLocked, bCapped, bDeferred
 			if bExits {
-				return curHeld, curLocked, curCapped, true, lastAssignAcq
+				return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 			}
 			lastAssignAcq = nil
 
@@ -1849,7 +1950,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcq(
 		}
 	}
 
-	return curHeld, curLocked, curCapped, false, lastAssignAcq
+	return curHeld, curLocked, curCapped, curDeferred, false, lastAssignAcq
 }
 
 func (lc *lifecycleChecker) reconcileLoopEntryCapped(
@@ -1887,7 +1988,7 @@ func (lc *lifecycleChecker) reconcileLoopEntryCapped(
 			sim.applyRangeBindings(rangeStmt, iterCapped)
 		}
 		frameIdx := sim.pushBreakFrame(labels, true)
-		bHeld, bLocked, bCapped, bExits := sim.walkBlock(body, cloneAcquireMap(held), cloneAcquireMap(locked), iterCapped)
+		bHeld, bLocked, bCapped, _, bExits := sim.walkBlock(body, cloneAcquireMap(held), cloneAcquireMap(locked), iterCapped, nil)
 		frame := sim.popBreakFrame(frameIdx)
 
 		var backEdges []branchState
@@ -1895,7 +1996,7 @@ func (lc *lifecycleChecker) reconcileLoopEntryCapped(
 			if post == nil {
 				return st, false
 			}
-			pHeld, pLocked, pCapped, pExits := sim.walkStmts([]ast.Stmt{post}, st.held, st.locked, st.capped, false)
+			pHeld, pLocked, pCapped, _, pExits := sim.walkStmts([]ast.Stmt{post}, st.held, st.locked, st.capped, nil, false)
 			return branchState{held: pHeld, locked: pLocked, capped: pCapped}, pExits
 		}
 		for _, cont := range frame.continues {
@@ -1911,7 +2012,7 @@ func (lc *lifecycleChecker) reconcileLoopEntryCapped(
 		if len(backEdges) == 0 {
 			return entryCapped
 		}
-		_, _, backCapped := mergeBranchStates(backEdges)
+		_, _, backCapped, _ := mergeBranchStates(backEdges)
 		sim.restoreShadow(simRangeShadow, backCapped)
 		changed := false
 		for k := range entryCapped {
@@ -2329,7 +2430,7 @@ func (lc *lifecycleChecker) deferredClosureReleases(fl *ast.FuncLit, held map[st
 		varBindingID:   cloneIntMap(lc.varBindingID),
 	}
 	sub.bindFuncLitParams(fl.Type, nil)
-	endHeld, _, _, exits := sub.walkBlock(fl.Body, cloneAcquireMap(held), make(map[string]*resourceAcquire), make(map[string]bool))
+	endHeld, _, _, _, exits := sub.walkBlock(fl.Body, cloneAcquireMap(held), make(map[string]*resourceAcquire), make(map[string]bool), nil)
 	if !exits {
 		for k := range endHeld {
 			sub.quietStillHeld[k] = true
@@ -2348,18 +2449,46 @@ func (lc *lifecycleChecker) deferredClosureReleases(fl *ast.FuncLit, held map[st
 	return released
 }
 
-type branchState struct {
-	held   map[string]*resourceAcquire
-	locked map[string]*resourceAcquire
-	capped map[string]bool
+func stripTrailingFallthrough(body []ast.Stmt) ([]ast.Stmt, bool) {
+	lastIdx := len(body) - 1
+	for lastIdx >= 0 {
+		if _, ok := body[lastIdx].(*ast.EmptyStmt); ok {
+			lastIdx--
+			continue
+		}
+		break
+	}
+	if lastIdx < 0 {
+		return body, false
+	}
+	lastStmt := body[lastIdx]
+	for {
+		ls, ok := lastStmt.(*ast.LabeledStmt)
+		if !ok {
+			break
+		}
+		lastStmt = ls.Stmt
+	}
+	if br, ok := lastStmt.(*ast.BranchStmt); ok && br.Tok == token.FALLTHROUGH {
+		return body[:lastIdx], true
+	}
+	return body, false
 }
 
-func mergeBranchStates(states []branchState) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool) {
+type branchState struct {
+	held     map[string]*resourceAcquire
+	locked   map[string]*resourceAcquire
+	capped   map[string]bool
+	deferred map[string]string
+}
+
+func mergeBranchStates(states []branchState) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool, map[string]string) {
 	mergedHeld := make(map[string]*resourceAcquire)
 	mergedLocked := make(map[string]*resourceAcquire)
 	mergedCapped := make(map[string]bool)
+	var mergedDeferred map[string]string
 	if len(states) == 0 {
-		return mergedHeld, mergedLocked, mergedCapped
+		return mergedHeld, mergedLocked, mergedCapped, mergedDeferred
 	}
 	for _, st := range states {
 		for k, v := range st.held {
@@ -2384,7 +2513,25 @@ func mergeBranchStates(states []branchState) (map[string]*resourceAcquire, map[s
 			mergedCapped[k] = true
 		}
 	}
-	return mergedHeld, mergedLocked, mergedCapped
+	for k, kind := range states[0].deferred {
+		if kind == "" {
+			continue
+		}
+		allDeferred := true
+		for _, st := range states[1:] {
+			if st.deferred[k] != kind {
+				allDeferred = false
+				break
+			}
+		}
+		if allDeferred {
+			if mergedDeferred == nil {
+				mergedDeferred = make(map[string]string)
+			}
+			mergedDeferred[k] = kind
+		}
+	}
+	return mergedHeld, mergedLocked, mergedCapped, mergedDeferred
 }
 
 func unwrapParens(expr ast.Expr) ast.Expr {
@@ -2929,7 +3076,7 @@ func (lc *lifecycleChecker) analyzeFuncLitWithState(
 		subHeld = cloneAcquireMap(callerHeld)
 	}
 	subLocked := cloneAcquireMap(callerLocked)
-	endHeld, endLocked, endCapped, exits := sub.walkBlock(fl.Body, subHeld, subLocked, subCapped)
+	endHeld, endLocked, endCapped, endDeferred, exits := sub.walkBlock(fl.Body, subHeld, subLocked, subCapped, nil)
 	var surviving []branchState
 	if !exits {
 		endLine := lc.span.fset.Position(fl.Body.Rbrace).Line
@@ -2940,6 +3087,7 @@ func (lc *lifecycleChecker) analyzeFuncLitWithState(
 			sub.emitLeak(acq, endLine, "function exits")
 		}
 		if sync {
+			applyDeferredReleases(endHeld, endLocked, endDeferred)
 			surviving = append(surviving, branchState{
 				held:   endHeld,
 				locked: endLocked,
@@ -2950,7 +3098,7 @@ func (lc *lifecycleChecker) analyzeFuncLitWithState(
 	if sync {
 		surviving = append(surviving, sub.syncReturns...)
 		if len(surviving) > 0 {
-			mergedHeld, mergedLocked, mergedCapped := mergeBranchStates(surviving)
+			mergedHeld, mergedLocked, mergedCapped, _ := mergeBranchStates(surviving)
 			if callerHeld != nil {
 				for k := range callerHeld {
 					if _, stillHeld := mergedHeld[k]; !stillHeld {
@@ -3021,7 +3169,7 @@ func (lc *lifecycleChecker) checkAllocsInNode(node ast.Node, held, locked map[st
 			rhsLocked := cloneAcquireMap(locked)
 			rhsCapped := cloneBoolMap(capped)
 			lc.checkAllocsInNode(be.Y, rhsHeld, rhsLocked, rhsCapped)
-			mergedHeld, mergedLocked, mergedCapped := mergeBranchStates([]branchState{
+			mergedHeld, mergedLocked, mergedCapped, _ := mergeBranchStates([]branchState{
 				{held: held, locked: locked, capped: capped},
 				{held: rhsHeld, locked: rhsLocked, capped: rhsCapped},
 			})
