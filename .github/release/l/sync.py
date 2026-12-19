@@ -20,7 +20,7 @@ SLOTS = ("mcp-engine", "mcp-ui", "mcp-packaging")
 CHECKS = ("install-idempotent", "four-hooks", "session-routing", "active-reminder",
           "no-idle-broadcast", "no-replayed-direct", "single-armed-direct", "service-removal")
 TARGETS = ("darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64")
-CONTRACT = "6d6056ca56e83a4207d586727388e1d58a9a1dc8b54ab3c804d2f82cb1d0bfe9"
+CONTRACT = "afbddbab883ac5c7a258291c63108cb00e93b21ec8a6bfc8955acdb671491147"
 TAG = r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 SHA = r"[0-9a-f]{40}"
 
