@@ -253,7 +253,11 @@ func (e *Engine) ReviewContext(ctx context.Context, opts ReviewContextOptions) (
 			return ReviewContextResponse{}, errors.New("review_context failed closed: base index changed concurrently during query; retry")
 		}
 		if ciGates, ok, ciErr := e.store.GetCITopology(); ciErr == nil && ok && !ciGates.IsEmpty() {
-			res.CIGates = ciGates
+			if ov == nil || ov.TargetSHA == "" || ov.TargetSHA == ov.BaseSHA {
+				res.CIGates = ciGates
+			} else if out, dErr := gitRunStdoutScrubbed(ctx, repoDir, nil, "diff", "--name-only", ov.BaseSHA, ov.TargetSHA, "--", ".github/workflows"); dErr == nil && len(bytes.TrimSpace(out)) == 0 {
+				res.CIGates = ciGates
+			}
 		}
 		res.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return res, nil
