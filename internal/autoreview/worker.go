@@ -38,20 +38,22 @@ type PRCandidate struct {
 
 // ManagerConfig configures an auto-review Manager.
 type ManagerConfig struct {
-	Store            *Store
-	Config           config.AutoReviewConfig
-	MCPBaseURL       string
-	GitHubToken      string
-	GitHubAPIBase    string
-	GitHubHTTPClient *http.Client
-	TrustedAuthors   []string
-	SkillPrompt      string
-	RepoDirResolver  RepoDirResolver
-	StaticAnalyzers  *AnalyzerRegistry
-	Runner           Runner
-	Poster           Poster
-	QueueSize        int
-	Logf             func(string, ...any)
+	Store             *Store
+	Config            config.AutoReviewConfig
+	MCPBaseURL        string
+	GitHubToken       string
+	GitHubAPIBase     string
+	GitHubHTTPClient  *http.Client
+	TrustedAuthors    []string
+	SkillPrompt       string
+	RepoDirResolver   RepoDirResolver
+	StaticAnalyzers   *AnalyzerRegistry
+	Runner            Runner
+	PassRunnerFactory PassRunnerFactory
+	Pass3Defender     Pass3Defender
+	Poster            Poster
+	QueueSize         int
+	Logf              func(string, ...any)
 }
 
 type pendingReleaseEntry struct {
@@ -131,7 +133,32 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	}
 
 	runner := cfg.Runner
-	if runner == nil {
+	if cfg.Config.EffectivePipelineMode() == config.AutoReviewPipelineMultipass {
+		if runner == nil {
+			runner = &MultiPassRunner{
+				Config:        cfg.Config,
+				SkillPrompt:   cfg.SkillPrompt,
+				MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
+				Timeout:       timeout,
+				RunnerFactory: cfg.PassRunnerFactory,
+				Pass3:         cfg.Pass3Defender,
+				Logf:          cfg.Logf,
+			}
+		} else if _, ok := runner.(reviewV2Runner); !ok {
+			supplied := runner
+			runner = &MultiPassRunner{
+				Config:      cfg.Config,
+				SkillPrompt: cfg.SkillPrompt,
+				MCPBaseURL:  strings.TrimSpace(cfg.MCPBaseURL),
+				Timeout:     timeout,
+				RunnerFactory: func(int, config.PassConfig) Runner {
+					return supplied
+				},
+				Pass3: cfg.Pass3Defender,
+				Logf:  cfg.Logf,
+			}
+		}
+	} else if runner == nil {
 		runner = &CLIRunner{
 			Runner:      cfg.Config.EffectiveRunner(),
 			Bin:         strings.TrimSpace(cfg.Config.RunnerBin),
@@ -725,7 +752,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	runCtx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
 
-	out, err := m.runner.Review(runCtx, ReviewRequest{
+	runReq := ReviewRequest{
 		Repo:           normRepo,
 		RepoDir:        repoDir,
 		PRNumber:       cand.PRNumber,
@@ -743,13 +770,39 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		MCPProfile:     profile,
 		MinSeverity:    minSev,
 		Timeout:        m.timeout,
-	})
+	}
+
+	var (
+		out      ReviewOutput
+		reportV2 *ReviewReportV2
+	)
+	if v2Runner, ok := m.runner.(reviewV2Runner); ok {
+		r2, o, rErr := v2Runner.ReviewV2(runCtx, runReq)
+		out, err = o, rErr
+		if err == nil {
+			reportV2 = &r2
+		}
+	} else {
+		out, err = m.runner.Review(runCtx, runReq)
+	}
 	if err != nil {
 		return handleStepErr(err, out, nil, "")
 	}
 
 	// Enforce citation grounding against head_sha regardless of which Runner was used.
-	verified, dropped, err := VerifyFindingCitations(ctx, repoDir, headNorm, out.Findings, hunks)
+	var (
+		verified []ReviewFinding
+		dropped  int
+	)
+	if reportV2 != nil {
+		var evNotes []string
+		verified, dropped, evNotes, err = VerifyFindingCitationsWithNotes(ctx, repoDir, headNorm, out.Findings, hunks)
+		if err == nil {
+			appendUniqueNotes(&reportV2.DiagnosticNotes, evNotes)
+		}
+	} else {
+		verified, dropped, err = VerifyFindingCitations(ctx, repoDir, headNorm, out.Findings, hunks)
+	}
 	if err != nil {
 		return handleStepErr(err, out, nil, "")
 	}
@@ -758,6 +811,16 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	}
 
 	filtered := FilterFindingsBySeverity(verified, minSev)
+	if reportV2 != nil {
+		var droppedBoundary int
+		filtered, droppedBoundary = capMissingBoundaryTests(filtered, MaxMissingBoundaryTestFindings)
+		if droppedBoundary > 0 {
+			appendUniqueNotes(&reportV2.DiagnosticNotes, []string{
+				fmt.Sprintf("capped %d missing_boundary_test finding(s) to max %d", droppedBoundary, MaxMissingBoundaryTestFindings),
+			})
+		}
+		reportV2.Findings = filtered
+	}
 	effRunner := strings.TrimSpace(out.Runner)
 	if effRunner == "" {
 		effRunner = runnerName
@@ -779,6 +842,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		Summary:     out.Summary,
 		Findings:    filtered,
 		DiffHunks:   hunks,
+		ReportV2:    reportV2,
 	})
 	if err != nil {
 		return handleStepErr(err, out, filtered, postRes.ReportMarkdown)
@@ -828,6 +892,10 @@ const (
 	maxClaimHeartbeatInterval = 30 * time.Second
 	maxPendingReleaseEntries  = 64
 )
+
+type reviewV2Runner interface {
+	ReviewV2(ctx context.Context, req ReviewRequest) (ReviewReportV2, ReviewOutput, error)
+}
 
 // claimLeasePolicy derives a compatible store claim lease timeout and heartbeat
 // interval from the configured runner timeout so the heartbeat interval is

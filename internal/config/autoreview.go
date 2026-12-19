@@ -32,7 +32,11 @@ const (
 	AutoReviewRunnerOpenCode   = "opencode"
 	AutoReviewRunnerCommand    = "command"
 
+	AutoReviewPipelineSingle    = "single"
+	AutoReviewPipelineMultipass = "multipass"
+
 	DefaultAutoReviewMode                  = AutoReviewModeShadow
+	DefaultAutoReviewPipelineMode          = AutoReviewPipelineSingle
 	DefaultAutoReviewPollInterval          = 60 * time.Second
 	DefaultAutoReviewMaxConcurrency        = 2
 	DefaultAutoReviewTimeout               = 8 * time.Minute
@@ -42,11 +46,20 @@ const (
 	DefaultAutoReviewMCPProfile            = "review"
 )
 
+// PassConfig holds the effective (runner, model, effort) settings for one pass
+// of the multi-pass review pipeline.
+type PassConfig struct {
+	Runner string `json:"runner,omitempty"`
+	Model  string `json:"model,omitempty"`
+	Effort string `json:"effort,omitempty"`
+}
+
 // AutoReviewConfig configures the optional allowlisted GitHub PR auto-review
 // subsystem in repos.toml ([auto_review]) or repos.json ("auto_review").
 type AutoReviewConfig struct {
 	Enabled               bool     `json:"enabled,omitempty"`
 	Mode                  string   `json:"mode,omitempty"`
+	PipelineMode          string   `json:"pipeline_mode,omitempty"`
 	Allowlist             []string `json:"allowlist,omitempty"`
 	Denylist              []string `json:"denylist,omitempty"`
 	PollInterval          string   `json:"poll_interval,omitempty"`
@@ -61,6 +74,15 @@ type AutoReviewConfig struct {
 	RunnerPrefixArgs      []string `json:"runner_prefix_args,omitempty"`
 	RunnerModel           string   `json:"runner_model,omitempty"`
 	RunnerArgs            []string `json:"runner_args,omitempty"`
+	Pass1Runner           string   `json:"pass1_runner,omitempty"`
+	Pass1Model            string   `json:"pass1_model,omitempty"`
+	Pass1Effort           string   `json:"pass1_effort,omitempty"`
+	Pass2Runner           string   `json:"pass2_runner,omitempty"`
+	Pass2Model            string   `json:"pass2_model,omitempty"`
+	Pass2Effort           string   `json:"pass2_effort,omitempty"`
+	Pass3Runner           string   `json:"pass3_runner,omitempty"`
+	Pass3Model            string   `json:"pass3_model,omitempty"`
+	Pass3Effort           string   `json:"pass3_effort,omitempty"`
 	MCPProfile            string   `json:"mcp_profile,omitempty"`
 	OrgDiscovery          *bool    `json:"org_discovery,omitempty"`
 	StaticAnalysisEnabled bool     `json:"static_analysis_enabled,omitempty"`
@@ -74,6 +96,7 @@ func (a *AutoReviewConfig) Configured() bool {
 	}
 	return a.Enabled ||
 		strings.TrimSpace(a.Mode) != "" ||
+		strings.TrimSpace(a.PipelineMode) != "" ||
 		len(a.Allowlist) > 0 ||
 		len(a.Denylist) > 0 ||
 		strings.TrimSpace(a.PollInterval) != "" ||
@@ -88,10 +111,66 @@ func (a *AutoReviewConfig) Configured() bool {
 		len(a.RunnerPrefixArgs) > 0 ||
 		strings.TrimSpace(a.RunnerModel) != "" ||
 		len(a.RunnerArgs) > 0 ||
+		strings.TrimSpace(a.Pass1Runner) != "" ||
+		strings.TrimSpace(a.Pass1Model) != "" ||
+		strings.TrimSpace(a.Pass1Effort) != "" ||
+		strings.TrimSpace(a.Pass2Runner) != "" ||
+		strings.TrimSpace(a.Pass2Model) != "" ||
+		strings.TrimSpace(a.Pass2Effort) != "" ||
+		strings.TrimSpace(a.Pass3Runner) != "" ||
+		strings.TrimSpace(a.Pass3Model) != "" ||
+		strings.TrimSpace(a.Pass3Effort) != "" ||
 		strings.TrimSpace(a.MCPProfile) != "" ||
 		a.OrgDiscovery != nil ||
 		a.StaticAnalysisEnabled ||
 		strings.TrimSpace(a.StaticAnalysisTimeout) != ""
+}
+
+// EffectivePipelineMode returns the normalized pipeline mode (default "single").
+func (a *AutoReviewConfig) EffectivePipelineMode() string {
+	if a == nil {
+		return DefaultAutoReviewPipelineMode
+	}
+	m := strings.ToLower(strings.TrimSpace(a.PipelineMode))
+	if m == "" {
+		return DefaultAutoReviewPipelineMode
+	}
+	return m
+}
+
+// EffectivePassConfig returns the effective (runner, model, effort) settings
+// for the requested pass (1, 2, or 3), falling back to top-level Runner and
+// RunnerModel when per-pass overrides are unset.
+func (a *AutoReviewConfig) EffectivePassConfig(pass int) PassConfig {
+	cfg := PassConfig{
+		Runner: a.EffectiveRunner(),
+	}
+	if a == nil {
+		return cfg
+	}
+	cfg.Model = strings.TrimSpace(a.RunnerModel)
+
+	var runner, model, effort string
+	switch pass {
+	case 1:
+		runner, model, effort = a.Pass1Runner, a.Pass1Model, a.Pass1Effort
+	case 2:
+		runner, model, effort = a.Pass2Runner, a.Pass2Model, a.Pass2Effort
+	case 3:
+		runner, model, effort = a.Pass3Runner, a.Pass3Model, a.Pass3Effort
+	default:
+		return cfg
+	}
+	if r := strings.ToLower(strings.TrimSpace(runner)); r != "" {
+		cfg.Runner = r
+	}
+	if m := strings.TrimSpace(model); m != "" {
+		cfg.Model = m
+	}
+	if e := strings.ToLower(strings.TrimSpace(effort)); e != "" {
+		cfg.Effort = e
+	}
+	return cfg
 }
 
 // EffectiveMode returns the normalized auto-review mode (default "shadow").
@@ -263,14 +342,37 @@ func (a *AutoReviewConfig) Validate() error {
 		return fmt.Errorf("invalid mode %q (supported: %q, %q, %q)", a.Mode, AutoReviewModeDryRun, AutoReviewModeShadow, AutoReviewModeComment)
 	}
 
-	switch a.EffectiveRunner() {
-	case AutoReviewRunnerAgy, AutoReviewRunnerClaude, AutoReviewRunnerCodex, AutoReviewRunnerCodexAlpha, AutoReviewRunnerGemini, AutoReviewRunnerOpenCode:
-	case AutoReviewRunnerCommand:
-		if strings.TrimSpace(a.RunnerBin) == "" {
-			return errors.New("runner_bin is required when runner = \"command\"")
-		}
+	switch a.EffectivePipelineMode() {
+	case AutoReviewPipelineSingle, AutoReviewPipelineMultipass:
 	default:
-		return fmt.Errorf("invalid runner %q (supported: %q, %q, %q, %q, %q, %q, %q)", a.Runner, AutoReviewRunnerAgy, AutoReviewRunnerClaude, AutoReviewRunnerCodex, AutoReviewRunnerCodexAlpha, AutoReviewRunnerGemini, AutoReviewRunnerOpenCode, AutoReviewRunnerCommand)
+		return fmt.Errorf("invalid pipeline_mode %q (supported: %q, %q)", a.PipelineMode, AutoReviewPipelineSingle, AutoReviewPipelineMultipass)
+	}
+
+	if err := validateAutoReviewRunner(a.EffectiveRunner(), a.RunnerBin); err != nil {
+		return err
+	}
+	passOverrides := []struct {
+		pass   int
+		runner string
+		effort string
+	}{
+		{pass: 1, runner: a.Pass1Runner, effort: a.Pass1Effort},
+		{pass: 2, runner: a.Pass2Runner, effort: a.Pass2Effort},
+		{pass: 3, runner: a.Pass3Runner, effort: a.Pass3Effort},
+	}
+	for _, po := range passOverrides {
+		if r := strings.ToLower(strings.TrimSpace(po.runner)); r != "" {
+			if err := validateAutoReviewRunner(r, a.RunnerBin); err != nil {
+				return fmt.Errorf("pass%d_runner: %w", po.pass, err)
+			}
+		}
+		if e := strings.ToLower(strings.TrimSpace(po.effort)); e != "" {
+			switch e {
+			case "minimal", "low", "medium", "high", "xhigh", "max":
+			default:
+				return fmt.Errorf("invalid pass%d_effort %q (supported: \"minimal\", \"low\", \"medium\", \"high\", \"xhigh\", \"max\")", po.pass, po.effort)
+			}
+		}
 	}
 
 	switch a.EffectiveMinSeverity() {
@@ -319,6 +421,20 @@ func (a *AutoReviewConfig) Validate() error {
 		return errors.New("allowlist must contain at least one repo pattern when enabled = true")
 	}
 	return nil
+}
+
+func validateAutoReviewRunner(runner, runnerBin string) error {
+	switch runner {
+	case AutoReviewRunnerAgy, AutoReviewRunnerClaude, AutoReviewRunnerCodex, AutoReviewRunnerCodexAlpha, AutoReviewRunnerGemini, AutoReviewRunnerOpenCode:
+		return nil
+	case AutoReviewRunnerCommand:
+		if strings.TrimSpace(runnerBin) == "" {
+			return errors.New("runner_bin is required when runner = \"command\"")
+		}
+		return nil
+	default:
+		return fmt.Errorf("invalid runner %q (supported: %q, %q, %q, %q, %q, %q, %q)", runner, AutoReviewRunnerAgy, AutoReviewRunnerClaude, AutoReviewRunnerCodex, AutoReviewRunnerCodexAlpha, AutoReviewRunnerGemini, AutoReviewRunnerOpenCode, AutoReviewRunnerCommand)
+	}
 }
 
 func validateRepoGlobPattern(norm string) error {
@@ -395,6 +511,8 @@ func decodeAutoReviewConfigJSON(data []byte) (*AutoReviewConfig, error) {
 			a.Enabled, fErr = jsoncodec.Bool(val, dt)
 		case "mode":
 			a.Mode, fErr = jsoncodec.String(val, dt, &scratch)
+		case "pipeline_mode":
+			a.PipelineMode, fErr = jsoncodec.String(val, dt, &scratch)
 		case "allowlist":
 			a.Allowlist, fErr = jsoncodec.StringSlice(val, dt, &scratch)
 		case "denylist":
@@ -423,6 +541,24 @@ func decodeAutoReviewConfigJSON(data []byte) (*AutoReviewConfig, error) {
 			a.RunnerModel, fErr = jsoncodec.String(val, dt, &scratch)
 		case "runner_args":
 			a.RunnerArgs, fErr = jsoncodec.StringSlice(val, dt, &scratch)
+		case "pass1_runner":
+			a.Pass1Runner, fErr = jsoncodec.String(val, dt, &scratch)
+		case "pass1_model":
+			a.Pass1Model, fErr = jsoncodec.String(val, dt, &scratch)
+		case "pass1_effort":
+			a.Pass1Effort, fErr = jsoncodec.String(val, dt, &scratch)
+		case "pass2_runner":
+			a.Pass2Runner, fErr = jsoncodec.String(val, dt, &scratch)
+		case "pass2_model":
+			a.Pass2Model, fErr = jsoncodec.String(val, dt, &scratch)
+		case "pass2_effort":
+			a.Pass2Effort, fErr = jsoncodec.String(val, dt, &scratch)
+		case "pass3_runner":
+			a.Pass3Runner, fErr = jsoncodec.String(val, dt, &scratch)
+		case "pass3_model":
+			a.Pass3Model, fErr = jsoncodec.String(val, dt, &scratch)
+		case "pass3_effort":
+			a.Pass3Effort, fErr = jsoncodec.String(val, dt, &scratch)
 		case "mcp_profile":
 			a.MCPProfile, fErr = jsoncodec.String(val, dt, &scratch)
 		case "org_discovery":
@@ -456,6 +592,12 @@ func setAutoReviewTOMLKey(a *AutoReviewConfig, key, valRaw string) error {
 			return fmt.Errorf("auto_review.mode: %w", err)
 		}
 		a.Mode = v
+	case "pipeline_mode":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.pipeline_mode: %w", err)
+		}
+		a.PipelineMode = v
 	case "allowlist":
 		v, err := parseTOMLStringArray(valRaw)
 		if err != nil {
@@ -540,6 +682,60 @@ func setAutoReviewTOMLKey(a *AutoReviewConfig, key, valRaw string) error {
 			return fmt.Errorf("auto_review.runner_args: %w", err)
 		}
 		a.RunnerArgs = v
+	case "pass1_runner":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.pass1_runner: %w", err)
+		}
+		a.Pass1Runner = v
+	case "pass1_model":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.pass1_model: %w", err)
+		}
+		a.Pass1Model = v
+	case "pass1_effort":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.pass1_effort: %w", err)
+		}
+		a.Pass1Effort = v
+	case "pass2_runner":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.pass2_runner: %w", err)
+		}
+		a.Pass2Runner = v
+	case "pass2_model":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.pass2_model: %w", err)
+		}
+		a.Pass2Model = v
+	case "pass2_effort":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.pass2_effort: %w", err)
+		}
+		a.Pass2Effort = v
+	case "pass3_runner":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.pass3_runner: %w", err)
+		}
+		a.Pass3Runner = v
+	case "pass3_model":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.pass3_model: %w", err)
+		}
+		a.Pass3Model = v
+	case "pass3_effort":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.pass3_effort: %w", err)
+		}
+		a.Pass3Effort = v
 	case "mcp_profile":
 		v, err := parseTOMLString(valRaw)
 		if err != nil {
@@ -574,6 +770,9 @@ func writeAutoReviewTOML(b *strings.Builder, a AutoReviewConfig) {
 	fmt.Fprintf(b, "enabled = %t\n", a.Enabled)
 	if strings.TrimSpace(a.Mode) != "" {
 		fmt.Fprintf(b, "mode = %s\n", strconv.Quote(a.Mode))
+	}
+	if strings.TrimSpace(a.PipelineMode) != "" {
+		fmt.Fprintf(b, "pipeline_mode = %s\n", strconv.Quote(a.PipelineMode))
 	}
 	if len(a.Allowlist) > 0 {
 		fmt.Fprintf(b, "allowlist = %s\n", formatTOMLOrderedStringArray(a.Allowlist))
@@ -616,6 +815,33 @@ func writeAutoReviewTOML(b *strings.Builder, a AutoReviewConfig) {
 	}
 	if len(a.RunnerArgs) > 0 {
 		fmt.Fprintf(b, "runner_args = %s\n", formatTOMLOrderedStringArray(a.RunnerArgs))
+	}
+	if strings.TrimSpace(a.Pass1Runner) != "" {
+		fmt.Fprintf(b, "pass1_runner = %s\n", strconv.Quote(a.Pass1Runner))
+	}
+	if strings.TrimSpace(a.Pass1Model) != "" {
+		fmt.Fprintf(b, "pass1_model = %s\n", strconv.Quote(a.Pass1Model))
+	}
+	if strings.TrimSpace(a.Pass1Effort) != "" {
+		fmt.Fprintf(b, "pass1_effort = %s\n", strconv.Quote(a.Pass1Effort))
+	}
+	if strings.TrimSpace(a.Pass2Runner) != "" {
+		fmt.Fprintf(b, "pass2_runner = %s\n", strconv.Quote(a.Pass2Runner))
+	}
+	if strings.TrimSpace(a.Pass2Model) != "" {
+		fmt.Fprintf(b, "pass2_model = %s\n", strconv.Quote(a.Pass2Model))
+	}
+	if strings.TrimSpace(a.Pass2Effort) != "" {
+		fmt.Fprintf(b, "pass2_effort = %s\n", strconv.Quote(a.Pass2Effort))
+	}
+	if strings.TrimSpace(a.Pass3Runner) != "" {
+		fmt.Fprintf(b, "pass3_runner = %s\n", strconv.Quote(a.Pass3Runner))
+	}
+	if strings.TrimSpace(a.Pass3Model) != "" {
+		fmt.Fprintf(b, "pass3_model = %s\n", strconv.Quote(a.Pass3Model))
+	}
+	if strings.TrimSpace(a.Pass3Effort) != "" {
+		fmt.Fprintf(b, "pass3_effort = %s\n", strconv.Quote(a.Pass3Effort))
 	}
 	if strings.TrimSpace(a.MCPProfile) != "" {
 		fmt.Fprintf(b, "mcp_profile = %s\n", strconv.Quote(a.MCPProfile))
