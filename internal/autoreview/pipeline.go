@@ -256,6 +256,7 @@ func (m *MultiPassRunner) ReviewV2(ctx context.Context, req ReviewRequest) (Revi
 	effModel := p2Out.Model
 	rawOut := p2Out.RawOutput
 
+	matchedInvariants := report.MatchedInvariants
 	if m.Pass3 != nil && len(report.Findings) > 0 {
 		p3Cfg := m.Config.EffectivePassConfig(3)
 		p3Start := time.Now()
@@ -287,6 +288,9 @@ func (m *MultiPassRunner) ReviewV2(ctx context.Context, req ReviewRequest) (Revi
 		report = p3Res.Report
 		if report.SchemaVersion == 0 {
 			report.SchemaVersion = 2
+		}
+		if len(report.MatchedInvariants) == 0 && len(matchedInvariants) > 0 {
+			report.MatchedInvariants = matchedInvariants
 		}
 	}
 
@@ -387,6 +391,9 @@ func (m *MultiPassRunner) Pass2Audit(ctx context.Context, req ReviewRequest, pas
 	}
 	if len(report.PRCIBlindSpots) == 0 && len(pass1.PRCIBlindSpots) > 0 {
 		report.PRCIBlindSpots = append([]string(nil), pass1.PRCIBlindSpots...)
+	}
+	if len(invariants) > 0 {
+		report.MatchedInvariants = append([]TouchedInvariant(nil), invariants...)
 	}
 
 	out := ReviewOutput{
