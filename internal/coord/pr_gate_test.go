@@ -11970,3 +11970,175 @@ func TestPRGateWatcher_PruneDeliveryGenMapLinearWithManyPendingRefs(t *testing.T
 		t.Fatalf("expected adaptive backoff threshold > %d when pinned above limit, got %d", len(w.latestSessionEpoch), w.nextSessionEpochPruneLen)
 	}
 }
+
+func TestWaitForMessages_CancelDuringFlushRollsBackAndInvalidatesPiggyback(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-cdf-0001"
+	msg, err := svc.SendMessage(context.Background(), SendMessageInput{
+		FromAgentID: "sender-cdf", ToAgentID: "agent-cdf", Repo: repo, Subject: "flush-cancel", Body: "body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	// Prime piggyback idle watermark so rollback MUST bump msgSeq for piggyback recovery.
+	_ = svc.PopPiggybackMessagesForSession(context.Background(), "other-agent", "", 1)
+
+	// Hold flushMu so markDeliveredForSessionDetailedCtx blocks in flushManagerOnlyUnlocked
+	// right after persisting the marker under s.lockWrite().
+	svc.flushMu.Lock()
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, wErr := svc.WaitForMessages(ctx1, WaitMessagesOptions{
+			AgentID: "agent-cdf", SessionID: sessID, Repo: repo,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 2 * time.Second,
+		})
+		errCh <- wErr
+	}()
+
+	// Wait until the marker write is persisted (meaning the waiter released s.mu
+	// and is now blocked on flushMu inside flushManagerOnlyUnlocked).
+	deadline := time.Now().Add(2 * time.Second)
+	marked := false
+	for time.Now().Before(deadline) {
+		msgs := svc.ListMessages(context.Background(), MessageListOptions{Repo: repo, Limit: 5})
+		if len(msgs) == 1 {
+			if _, ok := msgs[0].DeliveredBySession[sessID]; ok {
+				marked = true
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !marked {
+		svc.flushMu.Unlock()
+		cancel1()
+		t.Fatal("timed out waiting for marker write before flush")
+	}
+
+	// Cancel while flush is blocked, then release flushMu.
+	cancel1()
+	svc.flushMu.Unlock()
+
+	if wErr := <-errCh; !errors.Is(wErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled when cancelled during flush, got %v", wErr)
+	}
+
+	// Both piggyback and a subsequent WaitForMessages MUST recover the message.
+	piggy := svc.PopPiggybackMessagesForSession(context.Background(), "agent-cdf", sessID, 5)
+	if len(piggy) != 1 || piggy[0].ID != msg.ID {
+		t.Fatalf("expected piggyback to recover rolled-back msg %s, got %+v", msg.ID, piggy)
+	}
+}
+
+func TestRebindSessionPush_AppliesCursorAndUndeliveredBeforeLimit(t *testing.T) {
+	t.Run("undelivered_older_than_50_delivered", func(t *testing.T) {
+		svc, cleanup := openTestCoord(t)
+		defer cleanup()
+
+		const repo = "tree-db/treedb-repo-mcp"
+		const sessID = "session-rbu-0001"
+		const mcpSess = "mcp-rebind-undeliv-001"
+		ctx := context.Background()
+
+		deliverUnread := true
+		sub, unsub, err := svc.SubscribeSessionWithOptions(SubscribeSessionOptions{
+			AgentID:       "",
+			Transport:     "watch",
+			MCPSessionID:  mcpSess,
+			Repo:          repo,
+			DeliverUnread: &deliverUnread,
+		})
+		if err != nil {
+			t.Fatalf("SubscribeSessionWithOptions: %v", err)
+		}
+		defer unsub()
+
+		older, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender-rbu", ToAgentID: "agent-rbu", Repo: repo, Subject: "older-undelivered", Body: "keep",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage older: %v", err)
+		}
+		time.Sleep(time.Millisecond)
+		var delivIDs []string
+		for i := 0; i < 55; i++ {
+			m, sErr := svc.SendMessage(ctx, SendMessageInput{
+				FromAgentID: "sender-rbu", ToAgentID: "agent-rbu", Repo: repo,
+				Subject: "delivered-" + strconv.Itoa(i), Body: "x",
+			})
+			if sErr != nil {
+				t.Fatalf("SendMessage %d: %v", i, sErr)
+			}
+			delivIDs = append(delivIDs, m.ID)
+		}
+		svc.MarkDeliveredForSession(ctx, "agent-rbu", sessID, delivIDs, "piggyback")
+
+		svc.RebindSessionPushVersioned(ctx, mcpSess, "agent-rbu", sessID, "host-a", repo, 1)
+		got := drainSub(sub.Ch)
+		if len(got) != 1 || got[0].ID != older.ID {
+			t.Fatalf("expected rebind replay to recover older undelivered msg %s behind 55 delivered msgs, got %d (%+v)", older.ID, len(got), got)
+		}
+	})
+
+	t.Run("cursor_replays_oldest_chronological_first", func(t *testing.T) {
+		svc, cleanup := openTestCoord(t)
+		defer cleanup()
+
+		const repo = "tree-db/treedb-repo-mcp"
+		const sessID = "session-rbc-0001"
+		const mcpSess = "mcp-rebind-cursor-001"
+		ctx := context.Background()
+
+		seed, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender-rbc", ToAgentID: "agent-rbc", Repo: repo, Subject: "seed", Body: "seed",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage seed: %v", err)
+		}
+		time.Sleep(2 * time.Millisecond)
+
+		deliverUnread := true
+		sub, unsub, err := svc.SubscribeSessionWithOptions(SubscribeSessionOptions{
+			AgentID:       "",
+			Transport:     "watch",
+			MCPSessionID:  mcpSess,
+			Repo:          repo,
+			AfterID:       seed.ID,
+			DeliverUnread: &deliverUnread,
+		})
+		if err != nil {
+			t.Fatalf("SubscribeSessionWithOptions: %v", err)
+		}
+		defer unsub()
+
+		var sent []string
+		for i := 0; i < 55; i++ {
+			m, sErr := svc.SendMessage(ctx, SendMessageInput{
+				FromAgentID: "sender-rbc", ToAgentID: "agent-rbc", Repo: repo,
+				Subject: "msg-" + strconv.Itoa(i), Body: "x",
+			})
+			if sErr != nil {
+				t.Fatalf("SendMessage %d: %v", i, sErr)
+			}
+			sent = append(sent, m.ID)
+			time.Sleep(time.Millisecond)
+		}
+
+		// sub.Ch buffer is 32, so the oldest 32 messages must arrive in ascending order.
+		svc.RebindSessionPushVersioned(ctx, mcpSess, "agent-rbc", sessID, "host-a", repo, 1)
+		got := drainSub(sub.Ch)
+		if len(got) != 32 {
+			t.Fatalf("expected 32 oldest messages buffered in sub.Ch, got %d", len(got))
+		}
+		for i := 0; i < 32; i++ {
+			if got[i].ID != sent[i] {
+				t.Fatalf("position %d: expected oldest msg %s, got %s", i, sent[i], got[i].ID)
+			}
+		}
+	})
+}

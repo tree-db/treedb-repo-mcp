@@ -2040,28 +2040,32 @@ func (s *Service) RebindSessionPushVersioned(ctx context.Context, mcpSessionID, 
 			continue
 		}
 		inbox, err := s.Inbox(ctx, InboxOptions{
-			AgentID:    r.AgentID,
-			SessionID:  r.SessionID,
-			Repo:       r.Repo,
-			ThreadID:   r.ThreadID,
-			Priority:   r.Priority,
-			UnreadOnly: &unreadOnly,
-			Limit:      50,
+			AgentID:         r.AgentID,
+			SessionID:       r.SessionID,
+			Repo:            r.Repo,
+			ThreadID:        r.ThreadID,
+			Priority:        r.Priority,
+			AfterID:         r.AfterID,
+			UnreadOnly:      &unreadOnly,
+			UndeliveredOnly: true,
+			Limit:           50,
 		})
 		if err != nil || len(inbox.Messages) == 0 {
 			continue
 		}
-		s.mu.RLock()
-		canonSess, aliasLowers := s.resolveSessionIdentityLocked(r.AgentID, r.SessionID)
-		s.mu.RUnlock()
 		// Replay oldest-first so the SSE client sees chronological order,
 		// respecting per-subscription AfterID cursor and monotonic BindGen.
-		for i := len(inbox.Messages) - 1; i >= 0; i-- {
-			m := inbox.Messages[i]
-			if r.AfterID != "" && m.ID <= r.AfterID {
-				continue
+		// Inbox returns ascending order when AfterID is set, and descending
+		// order when cursorless.
+		ordered := inbox.Messages
+		if r.AfterID == "" && len(ordered) > 1 {
+			ordered = make([]MessageRecord, len(inbox.Messages))
+			for i, m := range inbox.Messages {
+				ordered[len(inbox.Messages)-1-i] = m
 			}
-			if isDeliveredForIdentity(m, canonSess, aliasLowers) {
+		}
+		for _, m := range ordered {
+			if r.AfterID != "" && m.ID <= r.AfterID {
 				continue
 			}
 			if s.broker.TryDeliverToSubscription(r.MCPSessionLower, r.AgentLower, r.ID, r.BindGen, m) {
@@ -3189,6 +3193,12 @@ func (s *Service) markDeliveredForSessionDetailedCtx(ctx context.Context, agentI
 		// Flush without forcing a full heavy checkpoint on every passive delivery
 		// and without holding s.mu so readers are never stalled.
 		_ = s.flushManagerOnlyUnlocked()
+		if claimOnly && ctx != nil && ctx.Err() != nil && len(claimed) > 0 {
+			s.rollbackDeliveredMarkers(agentID, sessionID, claimed)
+			claimed = nil
+			failed = nil
+			cancelErr = ctx.Err()
+		}
 	}
 	return claimed, failed, complete, cancelErr
 }
@@ -3239,6 +3249,9 @@ func (s *Service) rollbackDeliveredMarkers(agentID, sessionID string, ids map[st
 			if pErr := s.putDoc(s.msgCol, []byte(id), updated); pErr == nil {
 				changed = true
 			}
+		}
+		if changed && s.presence != nil {
+			s.presence.msgSeq.Add(1)
 		}
 	}()
 	if changed {
