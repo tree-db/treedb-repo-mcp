@@ -4395,6 +4395,7 @@ func (w *PRGateWatcher) deliverNotificationItemEx(
 		AgentID              string      `json:"agent_id"`
 		SessionID            string      `json:"session_id,omitempty"`
 		Reasons              []string    `json:"reasons"`
+		ReasonsOmitted       int         `json:"reasons_omitted,omitempty"`
 		Expired              bool        `json:"watch_expired,omitempty"`
 		PendingChecksOmitted int         `json:"pending_checks_omitted,omitempty"`
 		FailedChecksOmitted  int         `json:"failed_checks_omitted,omitempty"`
@@ -4407,17 +4408,22 @@ func (w *PRGateWatcher) deliverNotificationItemEx(
 	if len(stCopy.FailedChecks) > 0 {
 		stCopy.FailedChecks = append([]string(nil), stCopy.FailedChecks...)
 	}
+	var reasonsCopy []string
+	if len(item.reasons) > 0 {
+		reasonsCopy = append([]string(nil), item.reasons...)
+	}
 	payload := prGateNotifyPayload{
 		Event:     "pr_gate_update",
 		Repo:      item.repo,
 		PR:        item.pr,
 		AgentID:   item.sub.AgentID,
 		SessionID: item.sub.SessionID,
-		Reasons:   item.reasons,
+		Reasons:   reasonsCopy,
 		Expired:   item.terminal,
 		State:     stCopy,
 	}
 	const maxNotifyBodyRunes = 16000
+	const maxReasonRunes = 200
 	raw, err := jsoncodec.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -4439,6 +4445,41 @@ func (w *PRGateWatcher) deliverNotificationItemEx(
 			keep := len(payload.State.FailedChecks) - drop
 			payload.State.FailedChecks = payload.State.FailedChecks[:keep]
 			payload.FailedChecksOmitted += drop
+		}
+		raw, err = jsoncodec.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if utf8.RuneCount(raw) > maxNotifyBodyRunes && len(payload.Reasons) > 0 {
+		trimmedAny := false
+		for i, r := range payload.Reasons {
+			if utf8.RuneCountInString(r) > maxReasonRunes {
+				payload.Reasons[i] = trimRunes(r, maxReasonRunes)
+				trimmedAny = true
+			}
+		}
+		if trimmedAny {
+			raw, err = jsoncodec.Marshal(payload)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	keptReasons := payload.Reasons
+	for utf8.RuneCount(raw) > maxNotifyBodyRunes && len(keptReasons) > 0 {
+		drop := len(keptReasons) / 2
+		if drop < 1 {
+			drop = 1
+		}
+		keep := len(keptReasons) - drop
+		keptReasons = keptReasons[:keep]
+		payload.ReasonsOmitted += drop
+		summary := fmt.Sprintf("+%d more reasons", payload.ReasonsOmitted)
+		if len(keptReasons) > 0 {
+			payload.Reasons = append(append([]string(nil), keptReasons...), summary)
+		} else {
+			payload.Reasons = []string{summary}
 		}
 		raw, err = jsoncodec.Marshal(payload)
 		if err != nil {

@@ -11497,3 +11497,61 @@ func TestRebindSessionPush_PreservesThreadAndPriorityFilters(t *testing.T) {
 		t.Fatal("expected TryDeliverToSubscription to reject non-matching priority")
 	}
 }
+
+func TestPRGateWatcher_OversizedReasonsKeepValidJSONAndState(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const head = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+	const sessID = "session-ovr-0001"
+	reasons := make([]string, 300)
+	for i := range reasons {
+		reasons[i] = "failed_check_added:ci/very-long-check-name-" + strconv.Itoa(i) + "-" + strings.Repeat("x", 180)
+	}
+
+	var captured string
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		captured = body
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1125, AgentID: "agent-ovr", SessionID: sessID})
+	w.mu.Lock()
+	entry := w.watches[repo+"#1125"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-ovr", sessionLower: sessID}]
+	items := w.makePendingItems(time.Now(), entry, reasons, PRGateState{
+		Repo:        repo,
+		PR:          1125,
+		State:       "OPEN",
+		HeadSHA:     head,
+		RollupState: "FAILURE",
+	}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+	w.deliverImmediate(ctx, items)
+
+	if captured == "" {
+		t.Fatal("expected notification body captured")
+	}
+	if n := len([]rune(captured)); n > 16000 {
+		t.Fatalf("expected encoded body <= 16000 runes, got %d", n)
+	}
+	var decoded struct {
+		Reasons        []string    `json:"reasons"`
+		ReasonsOmitted int         `json:"reasons_omitted"`
+		State          PRGateState `json:"state"`
+	}
+	if err := json.Unmarshal([]byte(captured), &decoded); err != nil {
+		t.Fatalf("expected valid JSON body, got unmarshal error: %v", err)
+	}
+	if decoded.ReasonsOmitted <= 0 {
+		t.Fatalf("expected reasons_omitted > 0, got %d", decoded.ReasonsOmitted)
+	}
+	if len(decoded.Reasons) == 0 || !strings.Contains(decoded.Reasons[len(decoded.Reasons)-1], "more reasons") {
+		t.Fatalf("expected trailing summary reason, got %+v", decoded.Reasons)
+	}
+	if decoded.State.State != "OPEN" || decoded.State.HeadSHA != head {
+		t.Fatalf("expected state snapshot preserved, got %+v", decoded.State)
+	}
+}
