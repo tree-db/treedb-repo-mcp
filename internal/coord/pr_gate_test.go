@@ -14843,3 +14843,49 @@ func TestClaimMessageForSessionAfter_SameMessageReturnsWaitChOnRollback(t *testi
 	}
 	h3.Commit()
 }
+
+func TestClaimMessageForSessionAfterGen_DetectsRollbackBetweenReadAndClaim(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-sse-rbg"
+	const sessID = "session-sse-rbg-01"
+
+	msg1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: "tree-db/treedb-repo-mcp", Subject: "1", Body: "1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: "tree-db/treedb-repo-mcp", Subject: "2", Body: "2",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg2: %v", err)
+	}
+
+	// Simulate another stream holding msg1 when our replay page was read.
+	c1, h1, _, err := svc.ClaimMessageForSessionAfter(ctx, agentID, sessID, msg1.ID, "", "sse")
+	if err != nil || !c1 || h1 == nil {
+		t.Fatalf("Claim msg1 failed: c=%v h=%v err=%v", c1, h1, err)
+	}
+	genAtRead := svc.DeliveryRollbackGenForSession(agentID, sessID)
+
+	// msg1 rolls back between reading the replay page and claiming msg2.
+	h1.Rollback()
+
+	claimed, h, waitCh, stale, err := svc.ClaimMessageForSessionAfterGen(ctx, agentID, sessID, msg2.ID, "", genAtRead, "sse")
+	if err != nil || !stale || claimed || h != nil || waitCh != nil {
+		t.Fatalf("expected staleSnapshot=true after rollback between read and claim, got claimed=%v h=%v wait=%v stale=%v err=%v", claimed, h, waitCh, stale, err)
+	}
+
+	// Re-reading with the refreshed rollback generation claims restored msg1 cleanly.
+	genRefreshed := svc.DeliveryRollbackGenForSession(agentID, sessID)
+	claimedR, hR, _, staleR, err := svc.ClaimMessageForSessionAfterGen(ctx, agentID, sessID, msg1.ID, "", genRefreshed, "sse")
+	if err != nil || staleR || !claimedR || hR == nil {
+		t.Fatalf("expected refreshed claim of msg1 to succeed, got claimed=%v h=%v stale=%v err=%v", claimedR, hR, staleR, err)
+	}
+	hR.Commit()
+}

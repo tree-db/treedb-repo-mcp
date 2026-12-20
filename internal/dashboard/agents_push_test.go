@@ -1570,3 +1570,187 @@ func (d *dynamicFlushRW) Header() http.Header         { return d.headerFn() }
 func (d *dynamicFlushRW) WriteHeader(code int)        { d.writeHeaderFn(code) }
 func (d *dynamicFlushRW) Write(p []byte) (int, error) { return d.writeFn(p) }
 func (d *dynamicFlushRW) Flush() error                { return d.flushFn() }
+
+func TestHandleMessageStream_ReplaysOldestUnreadPagesWithoutCursor(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-old52"
+	const sessID = "session-sse-old52-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	const total = 52
+	expected := make([]string, 0, total)
+	for i := 0; i < total; i++ {
+		m, err := svc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "sender-old52", ToAgentID: agentID, Repo: repo, Subject: "m", Body: "m",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage %d: %v", i, err)
+		}
+		expected = append(expected, m.ID)
+	}
+
+	rw := &recordingFlushResponseWriter{}
+	sseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo
+	req := httptest.NewRequest(http.MethodGet, url, nil).WithContext(sseCtx)
+
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(rw, req) }()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for len(rw.ids()) < total && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := rw.ids()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE exit")
+	}
+	if len(got) != total {
+		t.Fatalf("expected %d unread events replayed chronologically without cursor, got %d", total, len(got))
+	}
+	for i := range expected {
+		if got[i] != expected[i] {
+			t.Fatalf("event[%d] mismatch: want %s got %s", i, expected[i], got[i])
+		}
+	}
+}
+
+func TestHandleMessageStream_ReconcilesLiveAfterChannelOverflow(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-ovf"
+	const sessID = "session-sse-ovf-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	var mu sync.Mutex
+	header := make(http.Header)
+	var buf strings.Builder
+	flushed := 0
+	blockedOnce := false
+	var eventIDs []string
+	enteredCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+
+	rw := &dynamicFlushRW{
+		headerFn:      func() http.Header { return header },
+		writeHeaderFn: func(int) {},
+		writeFn: func(p []byte) (int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return buf.Write(p)
+		},
+		flushFn: func() error {
+			mu.Lock()
+			flushed++
+			raw := buf.String()
+			shouldBlock := false
+			if strings.Contains(raw, "event: message") {
+				if !blockedOnce {
+					blockedOnce = true
+					shouldBlock = true
+				}
+				var ids []string
+				for _, line := range strings.Split(raw, "\n") {
+					if strings.HasPrefix(line, "id: ") {
+						ids = append(ids, strings.TrimSpace(strings.TrimPrefix(line, "id: ")))
+					}
+				}
+				eventIDs = ids
+			}
+			mu.Unlock()
+			if shouldBlock {
+				close(enteredCh)
+				<-releaseCh
+			}
+			return nil
+		},
+	}
+	getFlushed := func() int { mu.Lock(); defer mu.Unlock(); return flushed }
+	getIDs := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(eventIDs))
+		copy(out, eventIDs)
+		return out
+	}
+
+	sseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&deliver_unread=false"
+	req := httptest.NewRequest(http.MethodGet, url, nil).WithContext(sseCtx)
+
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(rw, req) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for getFlushed() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if getFlushed() == 0 {
+		close(releaseCh)
+		t.Fatal("timed out waiting for connected flush")
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	const total = 40 // exceeds 32-entry sub.Ch buffer
+	expected := make([]string, 0, total)
+	m1, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-ovf", ToAgentID: agentID, Repo: repo, Subject: "m1", Body: "m1",
+	})
+	if err != nil {
+		close(releaseCh)
+		t.Fatalf("SendMessage m1: %v", err)
+	}
+	expected = append(expected, m1.ID)
+
+	select {
+	case <-enteredCh:
+	case <-time.After(2 * time.Second):
+		close(releaseCh)
+		t.Fatal("timed out waiting for stream to block on m1 Flush")
+	}
+
+	// Overflow sub.Ch (buffer=32) while stream is stalled on m1.
+	for i := 1; i < total; i++ {
+		m, mErr := svc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "sender-ovf", ToAgentID: agentID, Repo: repo, Subject: "burst", Body: "burst",
+		})
+		if mErr != nil {
+			close(releaseCh)
+			t.Fatalf("SendMessage %d: %v", i, mErr)
+		}
+		expected = append(expected, m.ID)
+	}
+	close(releaseCh)
+
+	deadline = time.Now().Add(4 * time.Second)
+	for len(getIDs()) < total && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := getIDs()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE exit")
+	}
+	if len(got) != total {
+		t.Fatalf("expected all %d messages delivered without drops after sub.Ch overflow, got %d", total, len(got))
+	}
+	for i := range expected {
+		if got[i] != expected[i] {
+			t.Fatalf("event[%d] mismatch: want %s got %s", i, expected[i], got[i])
+		}
+	}
+}

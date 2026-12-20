@@ -103,7 +103,8 @@ type InboxOptions struct {
 	TaskRef         string `json:"task_ref,omitempty"`
 	ThreadID        string `json:"thread_id,omitempty"`
 	Priority        string `json:"priority,omitempty"`
-	AfterID         string `json:"after_id,omitempty"`
+	AfterID          string `json:"after_id,omitempty"`
+	OldestFirst      bool   `json:"oldest_first,omitempty"`
 	UnreadOnly       *bool  `json:"unread_only,omitempty"` // default true
 	UndeliveredOnly  bool   `json:"undelivered_only,omitempty"`
 	IncludeExpired   bool   `json:"include_expired,omitempty"`
@@ -1604,8 +1605,9 @@ func (s *Service) inboxDetailed(_ context.Context, opts InboxOptions) (InboxResp
 		all = append(all, rec)
 	}
 
+	oldestFirst := opts.OldestFirst || afterID != ""
 	sort.Slice(all, func(i, j int) bool {
-		if afterID != "" {
+		if oldestFirst {
 			if all[i].CreatedAt != all[j].CreatedAt {
 				return all[i].CreatedAt < all[j].CreatedAt
 			}

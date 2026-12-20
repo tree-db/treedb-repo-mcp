@@ -3342,50 +3342,78 @@ func (s *Service) ClaimMessageForSession(ctx context.Context, agentID, sessionID
 	return claimed, handle, err
 }
 
+// DeliveryRollbackGenForSession returns the current rollback generation used to
+// detect whether any competing delivery claim for (agentID, sessionID) rolled
+// back between reading a replay snapshot and claiming a message from it.
+func (s *Service) DeliveryRollbackGenForSession(agentID, sessionID string) uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.deliveryRollbackGen
+}
+
 // ClaimMessageForSessionAfter reserves msgID strictly in memory like
 // ClaimMessageForSession, and prevents cursor advancement past any earlier
 // provisional claim (id < msgID, and id > afterID when afterID != "") for the
 // same identity by returning waitCh != nil with claimed=false.
 func (s *Service) ClaimMessageForSessionAfter(ctx context.Context, agentID, sessionID, msgID, afterID, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, error) {
+	claimed, handle, waitCh, _, err := s.claimMessageForSessionLocked(ctx, agentID, sessionID, msgID, afterID, false, 0, transport)
+	return claimed, handle, waitCh, err
+}
+
+// ClaimMessageForSessionAfterGen reserves msgID strictly in memory like
+// ClaimMessageForSessionAfter, and additionally returns staleSnapshot=true
+// (without reserving) if any competing claim for the same identity rolled back
+// since expectedRollbackGen.
+func (s *Service) ClaimMessageForSessionAfterGen(ctx context.Context, agentID, sessionID, msgID, afterID string, expectedRollbackGen uint64, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, bool, error) {
+	return s.claimMessageForSessionLocked(ctx, agentID, sessionID, msgID, afterID, true, expectedRollbackGen, transport)
+}
+
+func (s *Service) claimMessageForSessionLocked(ctx context.Context, agentID, sessionID, msgID, afterID string, checkRollbackGen bool, expectedRollbackGen uint64, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, bool, error) {
 	if s == nil || s.readOnly || strings.TrimSpace(msgID) == "" {
-		return true, nil, nil, nil
+		return true, nil, nil, false, nil
 	}
 	low := strings.ToLower(strings.TrimSpace(agentID))
 	if low == "" {
-		return true, nil, nil, nil
+		return true, nil, nil, false, nil
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return false, nil, nil, ctx.Err()
+		return false, nil, nil, false, ctx.Err()
 	}
 	unlock := s.lockWrite()
 	defer unlock()
 	if ctx != nil && ctx.Err() != nil {
-		return false, nil, nil, ctx.Err()
+		return false, nil, nil, false, ctx.Err()
 	}
 	if s.closed || s.msgCol == nil {
-		return false, nil, nil, errors.New("coord: coordination service closed")
+		return false, nil, nil, false, errors.New("coord: coordination service closed")
 	}
 	nowUnix := s.now().Unix()
 	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, sessionID)
+	if checkRollbackGen && s.hasTargetRollbackSinceLocked(canonSessionLower, aliasLowers, expectedRollbackGen) {
+		return false, nil, nil, true, nil
+	}
 	if waitCh := s.earlierInFlightClaimWaitChWithEmptyAfterLocked(canonSessionLower, aliasLowers, afterID, msgID, nil, true); waitCh != nil {
-		return false, nil, waitCh, nil
+		return false, nil, waitCh, false, nil
 	}
 	if waitCh := s.inFlightClaimWaitChLocked(msgID, canonSessionLower, aliasLowers); waitCh != nil {
-		return false, nil, waitCh, nil
+		return false, nil, waitCh, false, nil
 	}
 	raw, err := doccodec.GetJSON(s.msgCol, []byte(msgID))
 	if err != nil {
-		return false, nil, nil, err
+		return false, nil, nil, false, err
 	}
 	if len(raw) == 0 {
-		return false, nil, nil, nil
+		return false, nil, nil, false, nil
 	}
 	var rec MessageRecord
 	if DecodeMessageRecord(raw, &rec) != nil {
-		return false, nil, nil, errors.New("coord: failed to decode message record")
+		return false, nil, nil, false, errors.New("coord: failed to decode message record")
 	}
 	if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) || s.isPendingLiveDeliveredLocked(msgID, canonSessionLower, aliasLowers, nowUnix) || !isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
-		return false, nil, nil, nil
+		return false, nil, nil, false, nil
 	}
 	target := claimedDeliveryTarget{agentKey: low}
 	if canonSessionLower != "" {
@@ -3401,7 +3429,7 @@ func (s *Service) ClaimMessageForSessionAfter(ctx context.Context, agentID, sess
 		expiresAt: rec.ExpiresAt,
 		transport: transport,
 		targets:   targets,
-	}, nil, nil
+	}, nil, false, nil
 }
 
 func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, bool) {
