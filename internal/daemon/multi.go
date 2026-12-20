@@ -23,6 +23,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
 	"github.com/tree-db/treedb-repo-mcp/internal/githubauth"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
@@ -3345,6 +3346,19 @@ func (m *MultiDaemon) Serve(ctx context.Context, mcpHandler http.Handler) error 
 
 // ServeWithReady binds listeners first, calls onReady once listening, then blocks until ctx is canceled.
 func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handler, onReady func()) error {
+	if pg, ok := mcpHandler.(interface {
+		StartPRGatePoller(context.Context, coord.PRGateConfig) func()
+	}); ok {
+		prGateCtx, cancelPRGate := context.WithCancel(ctx)
+		waitPRGate := pg.StartPRGatePoller(prGateCtx, coord.PRGateConfig{
+			QuotaObserver: m.autoReviewQuotaGovernor(),
+			Logf:          m.logf,
+		})
+		defer func() {
+			cancelPRGate()
+			waitPRGate()
+		}()
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcpHandler)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {

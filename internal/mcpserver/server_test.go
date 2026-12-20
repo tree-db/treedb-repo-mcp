@@ -1217,8 +1217,8 @@ func TestMCPToolAnnotationsAll27Tools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
-	if len(rawList) >= 30000 {
-		t.Fatalf("expected full 33-tool tools/list < 30000 B, got %d B", len(rawList))
+	if len(rawList) >= 31000 {
+		t.Fatalf("expected full 35-tool tools/list < 31000 B, got %d B", len(rawList))
 	}
 
 	type ann struct {
@@ -1238,8 +1238,8 @@ func TestMCPToolAnnotationsAll27Tools(t *testing.T) {
 	if err := json.Unmarshal(rawList, &parsed); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(parsed.Result.Tools) != 34 {
-		t.Fatalf("expected 34 tools, got %d", len(parsed.Result.Tools))
+	if len(parsed.Result.Tools) != 35 {
+		t.Fatalf("expected 35 tools, got %d", len(parsed.Result.Tools))
 	}
 
 	readOnlyTools := map[string]bool{
@@ -1279,6 +1279,7 @@ func TestMCPToolAnnotationsAll27Tools(t *testing.T) {
 	networkAdminTools := map[string]bool{
 		"sync_now":      true,
 		"register_repo": true,
+		"pr_gate":       true,
 	}
 
 	readOnlyCount := 0

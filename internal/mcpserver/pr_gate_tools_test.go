@@ -1,0 +1,229 @@
+package mcpserver_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
+	"github.com/tree-db/treedb-repo-mcp/internal/mcpserver"
+)
+
+func TestPRGateMCPTool_LifecycleAndSharedQuotaGovernor(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		SocketPath:   filepath.Join(tmp, "multi.sock"),
+		DefaultRepo:  "tree-db/treedb-repo-mcp",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		Defaults: config.RepoSettings{
+			DisableGitHub: &noGH,
+			DisableWatch:  &noWatch,
+		},
+		Repos: []config.RepoEntry{
+			{
+				Name:    "tree-db/treedb-repo-mcp",
+				Path:    repoDir,
+				DataDir: filepath.Join(tmp, "data", "demo"),
+				Pinned:  true,
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+
+	srv, err := mcpserver.NewMultiFromDaemon(md)
+	if err != nil {
+		t.Fatalf("NewMultiFromDaemon: %v", err)
+	}
+	gov := md.GitHubQuotaGovernor()
+	if gov == nil {
+		t.Fatal("expected MultiDaemon.GitHubQuotaGovernor() to be non-nil")
+	}
+	// Seed REST core quota in shared #647 governor so we can verify GraphQL 200
+	// responses do NOT overwrite REST core bucket numbers.
+	coreHdr := http.Header{}
+	coreHdr.Set("X-RateLimit-Resource", "core")
+	coreHdr.Set("X-RateLimit-Limit", "5000")
+	coreHdr.Set("X-RateLimit-Remaining", "4200")
+	coreHdr.Set("X-RateLimit-Reset", "2000000000")
+	gov.Observe(http.StatusOK, coreHdr, "")
+
+	var hits atomic.Int32
+	var force403 atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if force403.Load() {
+			w.Header().Set("Retry-After", "90")
+			w.Header().Set("X-RateLimit-Resource", "graphql")
+			w.Header().Set("X-RateLimit-Limit", "5000")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"secondary rate limit"}`))
+			return
+		}
+		w.Header().Set("X-RateLimit-Resource", "graphql")
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Remaining", "1234")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"rateLimit":{"limit":5000,"remaining":1234,"resetAt":"` + time.Now().UTC().Add(30*time.Minute).Format(time.RFC3339) + `"},"r0":{"p0":{"number":649,"state":"OPEN","headRefOid":"1111111111111111111111111111111111111111","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}}}}`))
+	}))
+	defer ts.Close()
+
+	w := coord.NewPRGateWatcher(md.ControlStore().Coord(), coord.PRGateConfig{
+		Endpoint:      ts.URL + "/graphql",
+		Token:         "test-token",
+		HTTPClient:    ts.Client(),
+		QuotaObserver: gov,
+	})
+	srv.SetPRGateWatcher(w)
+
+	ctx := context.Background()
+	callTool := func(args map[string]any) (string, bool) {
+		t.Helper()
+		req, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "pr_gate",
+				"arguments": args,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := srv.HandleMessage(ctx, req)
+		if err != nil {
+			t.Fatalf("HandleMessage: %v", err)
+		}
+		var resp struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("unmarshal response: %v (%s)", err, string(raw))
+		}
+		if len(resp.Result.Content) == 0 {
+			return "", resp.Result.IsError
+		}
+		return resp.Result.Content[0].Text, resp.Result.IsError
+	}
+
+	txt, isErr := callTool(map[string]any{
+		"action":     "watch",
+		"repo":       "tree-db/treedb-repo-mcp",
+		"pr":         649,
+		"agent_id":   "w-mcp-649",
+		"session_id": "session-pr-gate-0001",
+	})
+	if isErr {
+		t.Fatalf("pr_gate watch failed: %s", txt)
+	}
+	var watchRes coord.PRGateWatchResult
+	if err := json.Unmarshal([]byte(txt), &watchRes); err != nil {
+		t.Fatalf("unmarshal watch result: %v (%s)", err, txt)
+	}
+	if !watchRes.Created || watchRes.WatchAfterID == "" || watchRes.Watch.SubscriberCount != 1 {
+		t.Fatalf("unexpected watch result: %+v", watchRes)
+	}
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	// Verify shared REST core bucket was NOT overwritten by GraphQL remaining=1234.
+	snap, ok := gov.Snapshot()
+	if !ok || snap.CoreRemaining != 4200 {
+		t.Fatalf("expected shared governor REST core remaining=4200 untouched by GraphQL 200, got ok=%v snap=%+v", ok, snap)
+	}
+
+	// Status must not trigger any HTTP call.
+	hitsBeforeStatus := hits.Load()
+	txt, isErr = callTool(map[string]any{
+		"action": "status",
+		"repo":   "tree-db/treedb-repo-mcp",
+		"pr":     649,
+	})
+	if isErr {
+		t.Fatalf("pr_gate status failed: %s", txt)
+	}
+	if hits.Load() != hitsBeforeStatus {
+		t.Fatalf("pr_gate status triggered unexpected HTTP request")
+	}
+	var statusRes coord.PRGateStatusResult
+	if err := json.Unmarshal([]byte(txt), &statusRes); err != nil {
+		t.Fatalf("unmarshal status result: %v", err)
+	}
+	if statusRes.Watch == nil || statusRes.Watch.LastState == nil || statusRes.Watch.LastState.MergeStateStatus != "CLEAN" {
+		t.Fatalf("unexpected status result: %+v", statusRes)
+	}
+
+	// List filtered by agent_id.
+	txt, isErr = callTool(map[string]any{"action": "list", "agent_id": "w-mcp-649"})
+	if isErr {
+		t.Fatalf("pr_gate list failed: %s", txt)
+	}
+	var listRes coord.PRGateStatusResult
+	if err := json.Unmarshal([]byte(txt), &listRes); err != nil || listRes.Count != 1 {
+		t.Fatalf("unexpected list result: err=%v res=%+v", err, listRes)
+	}
+
+	// Secondary 403 propagates hard backoff into the shared #647 GitHubQuotaGovernor.
+	force403.Store(true)
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected error on secondary 403")
+	}
+	if _, limited := gov.BackoffUntil(); !limited {
+		t.Fatal("expected shared #647 GitHubQuotaGovernor.BackoffUntil() to be active after secondary 403")
+	}
+	if snap2, ok := gov.Snapshot(); !ok || snap2.ThrottleState != "rate_limited" || snap2.CoreRemaining != 4200 {
+		t.Fatalf("expected governor rate_limited with core remaining preserved, got ok=%v snap=%+v", ok, snap2)
+	}
+
+	// Unwatch cleans up.
+	txt, isErr = callTool(map[string]any{
+		"action":   "unwatch",
+		"repo":     "tree-db/treedb-repo-mcp",
+		"pr":       649,
+		"agent_id": "w-mcp-649",
+	})
+	if isErr {
+		t.Fatalf("pr_gate unwatch failed: %s", txt)
+	}
+	var unwatchRes coord.PRGateUnwatchResult
+	if err := json.Unmarshal([]byte(txt), &unwatchRes); err != nil || !unwatchRes.Removed || !unwatchRes.WatchExpired {
+		t.Fatalf("unexpected unwatch result: err=%v res=%+v", err, unwatchRes)
+	}
+	_ = autoreview.QuotaReservePercent
+}

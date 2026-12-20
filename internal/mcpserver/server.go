@@ -91,6 +91,8 @@ type Server struct {
 	coordMu             sync.Mutex
 	coord               *coord.Service
 	coordStore          *store.Store
+	prGateMu            sync.Mutex
+	prGate              *coord.PRGateWatcher
 	traceStore          atomic.Pointer[traces.TraceStore]
 	ctrl                SyncController
 	multiMode           bool
@@ -1633,6 +1635,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 
 	case "compute_lease":
 		return s.handleComputeLeaseTool(ctx, args)
+
+	case "pr_gate":
+		return s.handlePRGateTool(ctx, args)
 
 	case "batch_query":
 		return s.handleBatchQuery(ctx, args)
@@ -4688,6 +4693,23 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"include_stale":    map[string]any{"type": "boolean", "description": "Include expired stale leases (default: false)."},
 					"status":           map[string]any{"type": "string", "enum": []string{"open", "active", "pending_ack", "stale", "released", "all"}},
 					"host_pressure":    map[string]any{"type": "object"},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
+			Name:        "pr_gate",
+			Description: "Batched GraphQL PR-gate watcher with agent_message push on transitions.",
+			Annotations: networkAdminAnn,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":     map[string]any{"type": "string", "enum": []string{"watch", "status", "unwatch", "list"}},
+					"repo":       map[string]any{"type": "string"},
+					"pr":         map[string]any{"type": "integer"},
+					"agent_id":   map[string]any{"type": "string"},
+					"session_id": map[string]any{"type": "string"},
+					"ttl_sec":    map[string]any{"type": "integer"},
 				},
 				"required": []string{"action"},
 			},

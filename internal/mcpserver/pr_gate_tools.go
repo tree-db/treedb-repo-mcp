@@ -1,0 +1,196 @@
+package mcpserver
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/buger/jsonparser"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+)
+
+type githubQuotaProvider interface {
+	GitHubQuotaGovernor() *autoreview.GitHubQuotaGovernor
+}
+
+type prGateParams struct {
+	Action    string `json:"action"`
+	Repo      string `json:"repo"`
+	PR        int    `json:"pr"`
+	AgentID   string `json:"agent_id"`
+	SessionID string `json:"session_id"`
+	TTLSec    int64  `json:"ttl_sec"`
+}
+
+func decodePRGateParams(data []byte, out *prGateParams) error {
+	*out = prGateParams{}
+	var scratch []byte
+	return jsoncodec.DecodeObjectStrict(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "action":
+			out.Action, err = jsoncodec.String(val, dt, &scratch)
+		case "repo":
+			out.Repo, err = jsoncodec.String(val, dt, &scratch)
+		case "pr", "number":
+			out.PR, err = jsoncodec.Int(val, dt)
+		case "agent_id":
+			out.AgentID, err = jsoncodec.String(val, dt, &scratch)
+		case "session_id":
+			out.SessionID, err = jsoncodec.String(val, dt, &scratch)
+		case "ttl_sec":
+			out.TTLSec, err = jsoncodec.Int64(val, dt)
+		}
+		return err
+	})
+}
+
+func (s *Server) githubQuotaObserver() coord.GitHubQuotaObserver {
+	if s == nil {
+		return nil
+	}
+	if p, ok := s.dynCtrl.(githubQuotaProvider); ok && p != nil {
+		if gov := p.GitHubQuotaGovernor(); gov != nil {
+			return gov
+		}
+	}
+	if p, ok := s.multiCtrl.(githubQuotaProvider); ok && p != nil {
+		if gov := p.GitHubQuotaGovernor(); gov != nil {
+			return gov
+		}
+	}
+	if p, ok := s.ctrl.(githubQuotaProvider); ok && p != nil {
+		if gov := p.GitHubQuotaGovernor(); gov != nil {
+			return gov
+		}
+	}
+	return nil
+}
+
+// SetPRGateWatcher injects a custom *coord.PRGateWatcher (primarily for tests
+// or custom daemon wiring).
+func (s *Server) SetPRGateWatcher(w *coord.PRGateWatcher) {
+	if s == nil {
+		return
+	}
+	s.prGateMu.Lock()
+	s.prGate = w
+	s.prGateMu.Unlock()
+}
+
+// PRGateWatcher returns the server's active *coord.PRGateWatcher, lazily
+// initializing it against activeCoord and any shared GitHubQuotaGovernor.
+func (s *Server) PRGateWatcher() (*coord.PRGateWatcher, error) {
+	if s == nil {
+		return nil, fmt.Errorf("mcpserver: server is nil")
+	}
+	s.prGateMu.Lock()
+	if s.prGate != nil {
+		w := s.prGate
+		s.prGateMu.Unlock()
+		return w, nil
+	}
+	s.prGateMu.Unlock()
+
+	coordSvc, err := s.activeCoord()
+	if err != nil {
+		return nil, err
+	}
+	cfg := coord.PRGateConfig{
+		QuotaObserver: s.githubQuotaObserver(),
+	}
+	s.prGateMu.Lock()
+	defer s.prGateMu.Unlock()
+	if s.prGate == nil {
+		s.prGate = coord.NewPRGateWatcher(coordSvc, cfg)
+	}
+	return s.prGate, nil
+}
+
+// StartPRGatePoller configures and runs the coalesced batched-GraphQL PR-gate
+// background poller against this server's active coord.Service until ctx is
+// cancelled. Returns a wait function that blocks until the poller exits.
+func (s *Server) StartPRGatePoller(ctx context.Context, cfg coord.PRGateConfig) func() {
+	if s == nil {
+		return func() {}
+	}
+	if cfg.QuotaObserver == nil {
+		cfg.QuotaObserver = s.githubQuotaObserver()
+	}
+	w, err := s.PRGateWatcher()
+	if err != nil || w == nil {
+		return func() {}
+	}
+	w.Configure(cfg)
+	return w.Start(ctx)
+}
+
+func (s *Server) handlePRGateTool(ctx context.Context, args []byte) toolCallResult {
+	var params prGateParams
+	if err := decodePRGateParams(args, &params); err != nil {
+		return errToolResult("invalid arguments for pr_gate: " + err.Error())
+	}
+	w, err := s.PRGateWatcher()
+	if err != nil {
+		return errToolResult(err.Error())
+	}
+	coordSvc, _ := s.activeCoord()
+	meta := agentMetaFromContext(ctx)
+	repo := strings.TrimSpace(params.Repo)
+	if repo != "" {
+		repo = s.canonicalRepoNameLocked(repo)
+	}
+	aid := strings.TrimSpace(params.AgentID)
+	if aid == "" {
+		aid = meta.AgentID
+	}
+	sid := s.resolveEffectiveSessionID(ctx, params.SessionID)
+	action := strings.ToLower(strings.TrimSpace(params.Action))
+	if action == "" {
+		action = "status"
+	}
+
+	switch action {
+	case "watch":
+		res, err := w.Watch(ctx, coord.PRGateWatchInput{
+			Repo:      repo,
+			PR:        params.PR,
+			AgentID:   aid,
+			SessionID: sid,
+			TTLSec:    params.TTLSec,
+		})
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		out := jsonToolResult(res)
+		if coordSvc != nil {
+			appendWatcherOfflineNudgeForClientIfNeeded(&out, coordSvc, s.resolveRequestHarness(ctx, aid), aid, sid, res.WatchAfterID)
+		}
+		return out
+	case "status":
+		res, err := w.Status(repo, params.PR)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+	case "unwatch":
+		res, err := w.Unwatch(ctx, coord.PRGateUnwatchInput{
+			Repo:      repo,
+			PR:        params.PR,
+			AgentID:   aid,
+			SessionID: strings.TrimSpace(params.SessionID),
+		})
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+	case "list":
+		res := w.List(strings.TrimSpace(params.AgentID))
+		return jsonToolResult(res)
+	default:
+		return errToolResult(fmt.Sprintf("unknown pr_gate action %q (want watch, status, unwatch, or list)", params.Action))
+	}
+}
