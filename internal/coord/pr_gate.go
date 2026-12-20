@@ -1872,7 +1872,7 @@ func buildPRGateBatchQuery(targets []prGateTarget) (string, []prGateAliasMap) {
 	var b strings.Builder
 	b.WriteString("query {\n")
 	b.WriteString("  rateLimit { limit remaining resetAt }\n")
-	aliases := make([]prGateAliasMap, 0, len(targets))
+	aliasByKey := make(map[string]prGateAliasMap, len(targets))
 	for _, g := range groups {
 		fmt.Fprintf(&b, "  %s: repository(owner: %q, name: %q) {\n", g.alias, g.owner, g.name)
 		for idx, t := range g.targets {
@@ -1883,15 +1883,19 @@ func buildPRGateBatchQuery(targets []prGateTarget) (string, []prGateAliasMap) {
 			b.WriteString("      reviewThreads(first: 100) { totalCount pageInfo { hasNextPage endCursor } nodes { isResolved isOutdated } }\n")
 			b.WriteString("      comments(last: 30) { totalCount pageInfo { hasPreviousPage startCursor } nodes { id author { login } body createdAt updatedAt } }\n")
 			b.WriteString("    }\n")
-			aliases = append(aliases, prGateAliasMap{
+			aliasByKey[t.key] = prGateAliasMap{
 				repoAlias: g.alias,
 				prAlias:   pa,
 				target:    t,
-			})
+			}
 		}
 		b.WriteString("  }\n")
 	}
 	b.WriteString("}\n")
+	aliases := make([]prGateAliasMap, 0, len(targets))
+	for _, t := range targets {
+		aliases = append(aliases, aliasByKey[t.key])
+	}
 	return b.String(), aliases
 }
 
@@ -3284,14 +3288,21 @@ func parsePRGateCheckContextsConn(val []byte, pendingSet, failedSet map[string]s
 						return nil
 					}
 					checkID := prGateCheckIdentity(typ, nodeID, checkName)
-					if observedSet != nil {
-						observedSet[checkID] = struct{}{}
-					}
 					switch strings.ToUpper(strings.TrimSpace(state)) {
 					case "PENDING", "EXPECTED":
+						if observedSet != nil {
+							observedSet[checkID] = struct{}{}
+						}
 						pendingSet[checkID] = checkName
 					case "FAILURE", "ERROR":
+						if observedSet != nil {
+							observedSet[checkID] = struct{}{}
+						}
 						failedSet[checkID] = checkName
+					case "SUCCESS":
+						if observedSet != nil {
+							observedSet[checkID] = struct{}{}
+						}
 					}
 				default: // CheckRun
 					checkName := strings.TrimSpace(name)
@@ -3299,18 +3310,25 @@ func parsePRGateCheckContextsConn(val []byte, pendingSet, failedSet map[string]s
 						return nil
 					}
 					checkID := prGateCheckIdentity(typ, nodeID, checkName)
-					if observedSet != nil {
-						observedSet[checkID] = struct{}{}
-					}
 					stUpper := strings.ToUpper(strings.TrimSpace(status))
 					cUpper := strings.ToUpper(strings.TrimSpace(conclusion))
 					if stUpper != "" && stUpper != "COMPLETED" {
+						if observedSet != nil {
+							observedSet[checkID] = struct{}{}
+						}
 						pendingSet[checkID] = checkName
 						return nil
 					}
 					switch cUpper {
 					case "FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR":
+						if observedSet != nil {
+							observedSet[checkID] = struct{}{}
+						}
 						failedSet[checkID] = checkName
+					case "SUCCESS", "NEUTRAL", "SKIPPED", "STALE":
+						if observedSet != nil {
+							observedSet[checkID] = struct{}{}
+						}
 					}
 				}
 				return nil
@@ -3769,10 +3787,33 @@ func (w *PRGateWatcher) deliverNotificationItem(
 	}
 	w.mu.Unlock()
 	sendErr := svc.sendPRGateMessageIdempotent(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), &item.msgID, nowOverride, &item.inserted, &item.published)
+	if sendErr == nil {
+		curSvc, curErr := w.activeService()
+		if svc.isClosed() || curErr != nil || curSvc != svc {
+			item.inserted = false
+			item.published = false
+			item.msgID = ""
+			item.deliveredSvc = nil
+			if curErr != nil {
+				return fmt.Errorf("pr_gate: coord service closed or replaced during flush: %w", curErr)
+			}
+			return errors.New("pr_gate: coord service closed or replaced during flush")
+		}
+	}
 	if item.inserted || item.published {
 		item.deliveredSvc = svc
 	}
 	return sendErr
+}
+
+func (s *Service) isClosed() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	return closed
 }
 
 func (s *Service) sendPRGateMessage(

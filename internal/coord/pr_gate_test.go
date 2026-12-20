@@ -6974,3 +6974,204 @@ func TestPRGateWatcher_DuplicateCheckNameOnUnavailablePagePreserved(t *testing.T
 		t.Fatalf("Poll 2 expected ChecksIncomplete=true, got %+v", st2.Watch.LastState)
 	}
 }
+
+func TestPRGateWatcher_SwapDuringFlushRetriesOnReplacementService(t *testing.T) {
+	svcA, cleanupA := openTestCoord(t)
+	defer cleanupA()
+	svcB, cleanupB := openTestCoord(t)
+	defer cleanupB()
+
+	var curMu sync.Mutex
+	curSvc := svcA
+	origFlushA := svcA.flushFn
+	swapped := false
+	svcA.flushFn = func() error {
+		if origFlushA != nil {
+			if err := origFlushA(); err != nil {
+				return err
+			}
+		}
+		if !swapped {
+			swapped = true
+			curMu.Lock()
+			curSvc = svcB
+			curMu.Unlock()
+		}
+		return nil
+	}
+
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		CoordProvider: func() (*Service, error) {
+			curMu.Lock()
+			defer curMu.Unlock()
+			return curSvc, nil
+		},
+	})
+	ctx := context.Background()
+	sub := PRGateSubscriber{AgentID: "agent-swapflush", SessionID: "session-swapflush-0001", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	item := prGatePendingItem{
+		key:        "tree-db/treedb-repo-mcp#1036",
+		repo:       "tree-db/treedb-repo-mcp",
+		pr:         1036,
+		reasons:    []string{"state_changed:MERGED"},
+		reasonsKey: "state_changed:MERGED",
+		state:      PRGateState{Repo: "tree-db/treedb-repo-mcp", PR: 1036, State: "MERGED"},
+		stateSeq:   1,
+		sub:        sub,
+		terminal:   true,
+		expiresAt:  sub.ExpiresAt,
+	}
+
+	// Attempt 1 inserts/publishes/flushes on svcA, but svcA is replaced by svcB during flush.
+	w.deliverImmediate(ctx, []prGatePendingItem{item})
+	inboxB1, err := svcB.Inbox(ctx, InboxOptions{AgentID: sub.AgentID, SessionID: sub.SessionID})
+	if err != nil {
+		t.Fatalf("svcB.Inbox before retry: %v", err)
+	}
+	if inboxB1.UnreadCount != 0 {
+		t.Fatalf("expected 0 messages on svcB before flush retry, got %d", inboxB1.UnreadCount)
+	}
+	w.mu.Lock()
+	pendingCount := len(w.pendingByKey)
+	w.mu.Unlock()
+	if pendingCount != 1 {
+		t.Fatalf("expected item requeued after swap during flush, got pendingCount=%d", pendingCount)
+	}
+
+	// Retry flushes pending notification cleanly onto svcB with reset flags/ID.
+	w.flushPendingNotifications(ctx)
+	inboxB2, err := svcB.Inbox(ctx, InboxOptions{AgentID: sub.AgentID, SessionID: sub.SessionID})
+	if err != nil {
+		t.Fatalf("svcB.Inbox after retry: %v", err)
+	}
+	if inboxB2.UnreadCount != 1 {
+		t.Fatalf("expected 1 message delivered durably to svcB on retry, got %d", inboxB2.UnreadCount)
+	}
+}
+
+func TestPRGateWatcher_CompletedCheckWithNullConclusionPreservesFailure(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	var partial atomic.Bool
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if !partial.Load() {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     1037,
+							"state":      "OPEN",
+							"headRefOid": head,
+							"commits": map[string]any{
+								"nodes": []map[string]any{
+									{
+										"commit": map[string]any{
+											"oid": head,
+											"statusCheckRollup": map[string]any{
+												"state": "FAILURE",
+												"contexts": map[string]any{
+													"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+													"nodes": []map[string]any{
+														{"__typename": "CheckRun", "id": "CR_null_1", "name": "ci/test", "status": "COMPLETED", "conclusion": "FAILURE"},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Poll 2: incomplete pagination AND page 1 reports status=COMPLETED with null conclusion.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1037,
+						"state":      "OPEN",
+						"headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{
+								{
+									"commit": map[string]any{
+										"oid": head,
+										"statusCheckRollup": map[string]any{
+											"state": "FAILURE",
+											"contexts": map[string]any{
+												"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "c-2"},
+												"nodes": []map[string]any{
+													{"__typename": "CheckRun", "id": "CR_null_1", "name": "ci/test", "status": "COMPLETED", "conclusion": nil},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			"errors": []map[string]any{
+				{"message": "checks error", "path": []any{"r0", "p0", "commits"}},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		bodies = append(bodies, body)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1037, AgentID: "agent-nullc", SessionID: "session-nullc-0001"})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	partial.Store(true)
+	_ = w.PollOnce(ctx)
+	for _, b := range bodies {
+		if strings.Contains(b, "failed_check_removed:ci/test") {
+			t.Fatalf("COMPLETED check with null conclusion must not evict prior failure, got %q", b)
+		}
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 1037)
+	if st.Watch == nil || st.Watch.LastState == nil || len(st.Watch.LastState.FailedChecks) != 1 || st.Watch.LastState.FailedChecks[0] != "ci/test" {
+		t.Fatalf("expected prior failure [ci/test] preserved when conclusion is null, got %+v", st.Watch)
+	}
+}
+
+func TestPRGateWatcher_MultiRepoRotationPreservesAliasOrder(t *testing.T) {
+	targets := []prGateTarget{
+		{key: "org/a#2", repo: "org/a", owner: "org", name: "a", pr: 2},
+		{key: "org/b#1", repo: "org/b", owner: "org", name: "b", pr: 1},
+		{key: "org/a#1", repo: "org/a", owner: "org", name: "a", pr: 1},
+	}
+	query, aliases := buildPRGateBatchQuery(targets)
+	if !strings.Contains(query, "repository(owner: \"org\", name: \"a\")") || !strings.Contains(query, "repository(owner: \"org\", name: \"b\")") {
+		t.Fatalf("expected grouped repositories in query, got:\n%s", query)
+	}
+	if len(aliases) != 3 {
+		t.Fatalf("expected 3 aliases, got %d", len(aliases))
+	}
+	want := []string{"org/a#2", "org/b#1", "org/a#1"}
+	for i, wk := range want {
+		if aliases[i].target.key != wk {
+			t.Fatalf("aliases[%d].target.key = %q, want %q (full order: %+v)", i, aliases[i].target.key, wk, aliases)
+		}
+	}
+}
