@@ -5288,6 +5288,67 @@ func ConditionalConstReassignInElseExitingBranchClearsSafe(n uint32, flag bool) 
 	}
 	return make([]byte, n*1000000000)
 }
+
+func SwitchExplicitBreakPreservesTaintWarns(n uint32, flag bool) []byte {
+	m := uint32(10)
+	switch flag {
+	case true:
+		m = n
+		break
+	default:
+		return nil
+	}
+	return make([]byte, m)
+}
+
+func TypeSwitchExplicitBreakPreservesTaintWarns(n uint32, x any) []byte {
+	m := uint32(10)
+	switch x.(type) {
+	case int:
+		m = n
+		break
+	default:
+		return nil
+	}
+	return make([]byte, m)
+}
+
+func SelectExplicitBreakPreservesTaintWarns(n uint32, ch chan int) []byte {
+	m := uint32(10)
+	select {
+	case <-ch:
+		m = n
+		break
+	default:
+		return nil
+	}
+	return make([]byte, m)
+}
+
+func ForPostAssignPreservesTaintWarns(n uint32) []byte {
+	m := uint32(10)
+	for i := 0; i < 1; m = n {
+		i++
+	}
+	return make([]byte, m)
+}
+
+func SyncClosureConstAssignClearsTaintSafe(n uint32) []byte {
+	m := min(n, 1024)
+	func() { m = 10 }()
+	return make([]byte, m*2)
+}
+
+func SyncClosureConditionalAssignPreservesTaintWarns(n uint32, flag bool) []byte {
+	m := min(n, 1024)
+	func() {
+		if flag {
+			m = 10
+			return
+		}
+	}()
+	return make([]byte, m*1000000000)
+}
 `
 		_, expectRule, expectNone := runFixture(t, "issue633_bounded_provenance.go", src)
 		expectRule("BoundedConstDivThenMulWarns", "BoundedConstDivDirectSafe", "unbounded-alloc-from-input", 1)
@@ -5300,6 +5361,12 @@ func ConditionalConstReassignInElseExitingBranchClearsSafe(n uint32, flag bool) 
 		expectRule("ConditionalConstReassignPreservesTaintWarns", "ConditionalConstReassignBothBranchesClearsSafe", "unbounded-alloc-from-input", 1)
 		expectNone("ConditionalConstReassignBothBranchesClearsSafe", "ConditionalConstReassignInExitingBranchPreservesTaintWarns")
 		expectRule("ConditionalConstReassignInExitingBranchPreservesTaintWarns", "ConditionalConstReassignInElseExitingBranchClearsSafe", "unbounded-alloc-from-input", 1)
-		expectNone("ConditionalConstReassignInElseExitingBranchClearsSafe", "")
+		expectNone("ConditionalConstReassignInElseExitingBranchClearsSafe", "SwitchExplicitBreakPreservesTaintWarns")
+		expectRule("SwitchExplicitBreakPreservesTaintWarns", "TypeSwitchExplicitBreakPreservesTaintWarns", "unbounded-alloc-from-input", 1)
+		expectRule("TypeSwitchExplicitBreakPreservesTaintWarns", "SelectExplicitBreakPreservesTaintWarns", "unbounded-alloc-from-input", 1)
+		expectRule("SelectExplicitBreakPreservesTaintWarns", "ForPostAssignPreservesTaintWarns", "unbounded-alloc-from-input", 1)
+		expectRule("ForPostAssignPreservesTaintWarns", "SyncClosureConstAssignClearsTaintSafe", "unbounded-alloc-from-input", 1)
+		expectNone("SyncClosureConstAssignClearsTaintSafe", "SyncClosureConditionalAssignPreservesTaintWarns")
+		expectRule("SyncClosureConditionalAssignPreservesTaintWarns", "", "unbounded-alloc-from-input", 1)
 	})
 }

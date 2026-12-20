@@ -3434,7 +3434,7 @@ func resolveGoCallTargetWithPkg(
 		return findTargetCallPos(node).IsValid()
 	}
 
-	captureCallOrigins := false
+	captureCallOrigins := true
 	var capturedCallOrigins []receiverOrigin
 	recordTargetCallOrigin := func(call *ast.CallExpr) {
 		if !captureCallOrigins || call == nil || edge.Line <= 0 {
@@ -3538,15 +3538,10 @@ func resolveGoCallTargetWithPkg(
 			if s.Body != nil {
 				// Invalidate loop-carried writes from Body itself (e.g. an
 				// assignment after the target call) before walking Body in
-				// order so iteration 2+ writes are never ignored, and record
-				// receiver origins at each matching call position so later
-				// same-line reassignments cannot erase an earlier call or
-				// hide a subsequent provider call.
+				// order so iteration 2+ writes are never ignored. Target call
+				// origins are captured across the full walk in execution order.
 				invalidateOuterWrites(s.Body, make(map[string]bool))
-				prevCapture := captureCallOrigins
-				captureCallOrigins = true
 				ast.Inspect(s.Body, walkNode)
-				captureCallOrigins = prevCapture
 			}
 			return false
 		case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:
