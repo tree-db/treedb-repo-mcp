@@ -228,10 +228,10 @@ func (s *Server) handlePRGateTool(ctx context.Context, args []byte) toolCallResu
 		action = "status"
 	}
 	sid, fromTransport := s.resolveEffectiveSessionIDSource(ctx, params.SessionID)
-	// Respect explicit session_id: "" on unwatch so callers can remove a
-	// sessionless watch even after a later call binds a canonical session.
-	// Otherwise strip only implicit ephemeral mcp_ transport session IDs.
-	if action == "unwatch" && params.HasSessionID && strings.TrimSpace(params.SessionID) == "" {
+	// Respect explicit session_id: "" on both watch and unwatch so callers
+	// target a sessionless watch consistently even after a canonical session is
+	// bound. Otherwise strip only implicit ephemeral mcp_ transport session IDs.
+	if (action == "watch" || action == "unwatch") && params.HasSessionID && strings.TrimSpace(params.SessionID) == "" {
 		sid = ""
 		fromTransport = false
 	} else if fromTransport && strings.HasPrefix(strings.ToLower(sid), "mcp_") {

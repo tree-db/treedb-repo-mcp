@@ -1713,14 +1713,20 @@ func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 			if item.attempts >= maxPRGateNotifyAttempts {
 				return
 			}
-			flushOnlyCount := 0
-			for _, p := range w.pendingMarkerRepairs {
-				if isFlushOnlyRepairItem(p) {
-					flushOnlyCount++
+			// Preserve terminal flush-only repair items so a subsequent store
+			// replacement missing unflushed records can still reinsert them;
+			// the active-service flush itself remains coalesced via
+			// pendingFlushServices.
+			if !item.terminal {
+				flushOnlyCount := 0
+				for _, p := range w.pendingMarkerRepairs {
+					if isFlushOnlyRepairItem(p) && !p.terminal {
+						flushOnlyCount++
+					}
 				}
-			}
-			if flushOnlyCount >= maxPRGatePendingFlushRepairs {
-				return
+				if flushOnlyCount >= maxPRGatePendingFlushRepairs {
+					return
+				}
 			}
 		}
 		if item.attempts >= maxPRGateNotifyAttempts {

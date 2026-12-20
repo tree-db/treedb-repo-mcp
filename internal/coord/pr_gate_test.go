@@ -16610,6 +16610,103 @@ func TestPRGateWatcher_FlushOnlyRepairsCoalescePerService(t *testing.T) {
 	}
 }
 
+func TestPRGateWatcher_TerminalFlushOnlyRepairsSurviveStoreSwap(t *testing.T) {
+	svcA, cleanupA := openTestCoord(t)
+	defer cleanupA()
+	svcB, cleanupB := openTestCoord(t)
+	defer cleanupB()
+
+	var flushCallsA atomic.Int64
+	svcA.flushFn = func() error {
+		flushCallsA.Add(1)
+		return errors.New("persistent flush failure on A")
+	}
+
+	var activeSvc atomic.Pointer[Service]
+	activeSvc.Store(svcA)
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		Endpoint: "http://127.0.0.1:0/graphql",
+		CoordProvider: func() (*Service, error) {
+			return activeSvc.Load(), nil
+		},
+	})
+
+	now := time.Now().UTC()
+	const total = maxPRGatePendingFlushRepairs + 6 // 70 > 64
+	w.mu.Lock()
+	for i := 0; i < total; i++ {
+		pr := 9000 + i
+		w.enqueueRetryItemLocked(prGatePendingItem{
+			key:              "tree-db/treedb-repo-mcp#" + strconv.Itoa(pr),
+			repo:             "tree-db/treedb-repo-mcp",
+			pr:               pr,
+			msgID:            "msg-term-fo-" + strconv.Itoa(i),
+			terminal:         true,
+			inserted:         true,
+			published:        true,
+			markersPersisted: true,
+			flushed:          false,
+			pendingVerify:    false,
+			pendingMarkerRec: nil,
+			deliveredSvc:     svcA,
+			stateSeq:         uint64(i + 1),
+			attempts:         1,
+			expiresAt:        now.Unix() + 3600,
+			sub:              PRGateSubscriber{AgentID: "agent-tfo-" + strconv.Itoa(i), SessionID: "session-tfo-" + strconv.Itoa(i), ExpiresAt: now.Unix() + 3600},
+			reasons:          []string{"state_merged"},
+			state: PRGateState{
+				Repo:  "tree-db/treedb-repo-mcp",
+				PR:    pr,
+				State: "MERGED",
+			},
+		})
+	}
+	retained := len(w.pendingMarkerRepairs)
+	flushSvcs := len(w.pendingFlushServices)
+	w.mu.Unlock()
+
+	if retained != total {
+		t.Fatalf("expected all %d terminal flush-only repairs retained past cap %d, got %d", total, maxPRGatePendingFlushRepairs, retained)
+	}
+	if flushSvcs != 1 {
+		t.Fatalf("expected 1 coalesced flush service entry, got %d", flushSvcs)
+	}
+
+	// Same-service retry must still perform exactly 1 coalesced flush attempt.
+	w.flushPendingNotifications(context.Background())
+	if got := flushCallsA.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 coalesced flush attempt on A, got %d", got)
+	}
+
+	// Swap to empty replacement service B and verify all 70 terminal notifications recover.
+	activeSvc.Store(svcB)
+	svcA.Close()
+	w.flushPendingNotifications(context.Background())
+
+	w.mu.Lock()
+	remaining := len(w.pendingMarkerRepairs)
+	w.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected all terminal flush-only repairs recovered on store B, %d remain", remaining)
+	}
+
+	ctx := context.Background()
+	for i := 0; i < total; i++ {
+		inbox, err := svcB.Inbox(ctx, InboxOptions{
+			AgentID:   "agent-tfo-" + strconv.Itoa(i),
+			SessionID: "session-tfo-" + strconv.Itoa(i),
+			Repo:      "tree-db/treedb-repo-mcp",
+			Limit:     5,
+		})
+		if err != nil {
+			t.Fatalf("Inbox[%d]: %v", i, err)
+		}
+		if len(inbox.Messages) != 1 {
+			t.Fatalf("recipient %d missing recovered terminal notification on store B: got %d messages", i, len(inbox.Messages))
+		}
+	}
+}
+
 func TestPendingLiveDeliveredCap_SharedAcrossPRGateAndDeferredClaims(t *testing.T) {
 	svc, cleanup := openTestCoord(t)
 	defer cleanup()

@@ -1431,3 +1431,131 @@ func TestServeHTTP_PostFlushCancelStillCommitsPiggyback(t *testing.T) {
 		t.Fatalf("expected no duplicate piggyback push after post-flush cancel, got %s", rec2.Body.String())
 	}
 }
+
+func TestPRGateTool_ExplicitEmptySessionIDConsistentForWatchAndUnwatch(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		RepoDir:       tmp,
+		DataDir:       filepath.Join(tmp, "db"),
+		GitHubRepo:    "tree-db/treedb-repo-mcp",
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	srv := mcpserver.New(st, nil)
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-empty-sid"
+	const mcpSess = "mcp_empty_sid_01"
+	const canonSess = "canon-empty-sid-01"
+
+	callTool := func(name string, args map[string]any) (string, bool) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": name, "arguments": args},
+		})
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Mcp-Session-Id", mcpSess)
+		req.Header.Set("X-Agent-Id", agentID)
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s HTTP %d: %s", name, rec.Code, rec.Body.String())
+		}
+		var env struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || len(env.Result.Content) == 0 {
+			t.Fatalf("decode %s envelope: err=%v body=%s", name, err, rec.Body.String())
+		}
+		return env.Result.Content[0].Text, env.Result.IsError
+	}
+
+	// Bind mcpSess -> canonSess.
+	if out, isErr := callTool("agent_activity", map[string]any{
+		"agent_id":   agentID,
+		"session_id": canonSess,
+		"repo":       repo,
+		"status":     "working",
+		"summary":    "Bind canonical session",
+		"heartbeat":  true,
+	}); isErr {
+		t.Fatalf("agent_activity bind failed: %s", out)
+	}
+
+	// 1. Explicit session_id: "" on watch creates a sessionless watch (not canonSess).
+	if out, isErr := callTool("pr_gate", map[string]any{
+		"action":     "watch",
+		"repo":       repo,
+		"pr":         901,
+		"session_id": "",
+	}); isErr {
+		t.Fatalf("pr_gate watch(session_id=\"\") failed: %s", out)
+	}
+	statusOut, isErr := callTool("pr_gate", map[string]any{
+		"action": "status",
+		"repo":   repo,
+		"pr":     901,
+	})
+	if isErr {
+		t.Fatalf("pr_gate status 901 failed: %s", statusOut)
+	}
+	var st901 coord.PRGateStatusResult
+	if err := json.Unmarshal([]byte(statusOut), &st901); err != nil {
+		t.Fatalf("decode status 901: %v (%s)", err, statusOut)
+	}
+	if st901.Watch == nil || len(st901.Watch.Subscribers) != 1 || st901.Watch.Subscribers[0].SessionID != "" {
+		t.Fatalf("expected sessionless subscriber for explicit session_id=\"\", got %+v", st901.Watch)
+	}
+
+	// 2. Explicit session_id: "" on unwatch removes that exact sessionless watch.
+	unwatchOut, isErr := callTool("pr_gate", map[string]any{
+		"action":     "unwatch",
+		"repo":       repo,
+		"pr":         901,
+		"session_id": "",
+	})
+	if isErr {
+		t.Fatalf("pr_gate unwatch(session_id=\"\") failed: %s", unwatchOut)
+	}
+	var unw coord.PRGateUnwatchResult
+	if err := json.Unmarshal([]byte(unwatchOut), &unw); err != nil || !unw.Removed || !unw.WatchExpired {
+		t.Fatalf("expected explicit empty session_id unwatch to remove sessionless watch, err=%v res=%+v", err, unw)
+	}
+
+	// 3. Omitting session_id on watch still infers canonSess from the bound session.
+	if out, isErr := callTool("pr_gate", map[string]any{
+		"action": "watch",
+		"repo":   repo,
+		"pr":     902,
+	}); isErr {
+		t.Fatalf("pr_gate watch(omitted session_id) failed: %s", out)
+	}
+	statusOut2, isErr := callTool("pr_gate", map[string]any{
+		"action": "status",
+		"repo":   repo,
+		"pr":     902,
+	})
+	if isErr {
+		t.Fatalf("pr_gate status 902 failed: %s", statusOut2)
+	}
+	var st902 coord.PRGateStatusResult
+	if err := json.Unmarshal([]byte(statusOut2), &st902); err != nil {
+		t.Fatalf("decode status 902: %v (%s)", err, statusOut2)
+	}
+	if st902.Watch == nil || len(st902.Watch.Subscribers) != 1 || st902.Watch.Subscribers[0].SessionID != canonSess {
+		t.Fatalf("expected inferred canonical session %q when session_id omitted, got %+v", canonSess, st902.Watch)
+	}
+}
