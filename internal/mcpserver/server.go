@@ -1424,7 +1424,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if timeoutSec > 30 {
 				timeoutSec = 30
 			}
-			res, err := coordSvc.WaitForMessages(ctx, coord.WaitMessagesOptions{
+			res, claimHandle, err := coordSvc.WaitForMessagesWithClaim(ctx, coord.WaitMessagesOptions{
 				AgentID:       aid,
 				Repo:          params.Repo,
 				ThreadID:      params.ThreadID,
@@ -1440,7 +1440,20 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if err != nil {
 				return errToolResult(err.Error())
 			}
-			return jsonToolResult(res)
+			if claimHandle != nil {
+				defer claimHandle.Rollback()
+			}
+			if ctx.Err() != nil {
+				return errToolResult(ctx.Err().Error())
+			}
+			toolRes := jsonToolResult(res)
+			if toolRes.IsError {
+				return toolRes
+			}
+			if claimHandle != nil {
+				claimHandle.Commit()
+			}
+			return toolRes
 		default:
 			return errToolResult(fmt.Sprintf("unknown agent_message action %q (want send, inbox, ack, or wait)", params.Action))
 		}

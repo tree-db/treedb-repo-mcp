@@ -2525,12 +2525,26 @@ type WaitMessagesResult struct {
 // blocks on an in-memory subscriber channel (0% CPU) until a message arrives
 // or Timeout elapses.
 func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions) (WaitMessagesResult, error) {
+	res, _, err := s.waitForMessages(ctx, opts, false)
+	return res, err
+}
+
+// WaitForMessagesWithClaim behaves like WaitForMessages except that when
+// opts.MarkDelivered is true it reserves returned messages strictly in memory
+// inside inFlightClaims and returns a DeliveryBatchHandle. Callers must call
+// Commit once the response is confirmed written/encoded, or Rollback on
+// failure/cancellation so undelivered messages are never suppressed.
+func (s *Service) WaitForMessagesWithClaim(ctx context.Context, opts WaitMessagesOptions) (WaitMessagesResult, *DeliveryBatchHandle, error) {
+	return s.waitForMessages(ctx, opts, true)
+}
+
+func (s *Service) waitForMessages(ctx context.Context, opts WaitMessagesOptions, deferCommit bool) (WaitMessagesResult, *DeliveryBatchHandle, error) {
 	if s == nil {
-		return WaitMessagesResult{}, errors.New("coord: service not initialized")
+		return WaitMessagesResult{}, nil, errors.New("coord: service not initialized")
 	}
 	aid := trimRunes(opts.AgentID, 120)
 	if aid == "" {
-		return WaitMessagesResult{}, errors.New("agent_id is required")
+		return WaitMessagesResult{}, nil, errors.New("agent_id is required")
 	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -2568,7 +2582,7 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 		DeferMarkDelivered: opts.MarkDelivered,
 	})
 	if err != nil {
-		return WaitMessagesResult{}, err
+		return WaitMessagesResult{}, nil, err
 	}
 	defer unsub()
 
@@ -2614,12 +2628,13 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 		var rollbackCh <-chan struct{}
 		var rollbackGen uint64
 		for {
+			s.retryPendingClaimRollbacks()
 			rollbackCh, rollbackGen = s.deliveryRollbackSignal()
 			if ctx.Err() != nil {
-				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, ctx.Err()
+				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, nil, ctx.Err()
 			}
 			if !time.Now().Before(deadline) {
-				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil, nil
 			}
 			inbox, inboxComplete, err := s.inboxDetailed(ctx, InboxOptions{
 				AgentID:          aid,
@@ -2637,7 +2652,7 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 				if err == nil {
 					err = errors.New("coord: incomplete inbox read; refusing to advance wait cursor")
 				}
-				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, err
+				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, nil, err
 			}
 			if err != nil || len(inbox.Messages) == 0 {
 				break
@@ -2692,14 +2707,19 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 					}
 				}
 			}
+			var batchHandle *DeliveryBatchHandle
 			if opts.MarkDelivered && !s.readOnly {
 				var claimErr error
 				var inFlightWaitCh <-chan struct{}
 				var staleSnapshot bool
 				filter := s.buildInFlightClaimFilter(opts.Repo, opts.ThreadID, opts.Priority)
-				filtered, inFlightWaitCh, staleSnapshot, claimErr = s.claimDeliveredWithRetryAfterGenFilteredCtx(ctx, aid, opts.SessionID, opts.AfterID, rollbackGen, filter, filtered, transport)
+				if deferCommit {
+					filtered, batchHandle, inFlightWaitCh, staleSnapshot, claimErr = s.reserveBatchForWait(ctx, aid, opts.SessionID, opts.AfterID, rollbackGen, filter, filtered, transport)
+				} else {
+					filtered, inFlightWaitCh, staleSnapshot, claimErr = s.claimDeliveredWithRetryAfterGenFilteredCtx(ctx, aid, opts.SessionID, opts.AfterID, rollbackGen, filter, filtered, transport)
+				}
 				if claimErr != nil {
-					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, claimErr
+					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, nil, claimErr
 				}
 				if staleSnapshot {
 					// A concurrent delivery rollback restored an earlier message after
@@ -2713,11 +2733,11 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 					case <-rollbackCh:
 						continue
 					case <-timer.C:
-						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil, nil
 					case <-s.BrokerClosedCh():
-						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil, nil
 					case <-ctx.Done():
-						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, ctx.Err()
+						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, nil, ctx.Err()
 					}
 				}
 				if len(filtered) == 0 {
@@ -2732,7 +2752,7 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 					AgentID:  aid,
 					Messages: filtered,
 					Pushed:   pushed,
-				}, nil
+				}, batchHandle, nil
 			}
 		}
 
@@ -2750,17 +2770,17 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 				select {
 				case msg, ok = <-sub.Ch:
 					if !ok {
-						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil, nil
 					}
 				case <-rollbackCh:
 					recheckInbox = true
 					continue
 				case <-timer.C:
-					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil, nil
 				case <-s.BrokerClosedCh():
-					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil, nil
 				case <-ctx.Done():
-					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, ctx.Err()
+					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, nil, ctx.Err()
 				}
 			}
 			if !eligible(msg) {
@@ -2815,6 +2835,7 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 				recheckInbox = true
 				continue
 			}
+			var batchHandle *DeliveryBatchHandle
 			if opts.MarkDelivered && !s.readOnly {
 				if s.waitBeforeClaimMsgsFn != nil {
 					s.waitBeforeClaimMsgsFn(msgs)
@@ -2826,9 +2847,13 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 				var inFlightWaitCh <-chan struct{}
 				var staleSnapshot bool
 				filter := s.buildInFlightClaimFilter(opts.Repo, opts.ThreadID, opts.Priority)
-				msgs, inFlightWaitCh, staleSnapshot, claimErr = s.claimDeliveredWithRetryAfterGenFilteredCtx(ctx, aid, opts.SessionID, opts.AfterID, rollbackGen, filter, msgs, transport)
+				if deferCommit {
+					msgs, batchHandle, inFlightWaitCh, staleSnapshot, claimErr = s.reserveBatchForWait(ctx, aid, opts.SessionID, opts.AfterID, rollbackGen, filter, msgs, transport)
+				} else {
+					msgs, inFlightWaitCh, staleSnapshot, claimErr = s.claimDeliveredWithRetryAfterGenFilteredCtx(ctx, aid, opts.SessionID, opts.AfterID, rollbackGen, filter, msgs, transport)
+				}
 				if claimErr != nil {
-					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, claimErr
+					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, nil, claimErr
 				}
 				if staleSnapshot {
 					recheckInbox = true
@@ -2843,11 +2868,11 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 						recheckInbox = true
 						continue
 					case <-timer.C:
-						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil, nil
 					case <-s.BrokerClosedCh():
-						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil, nil
 					case <-ctx.Done():
-						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, ctx.Err()
+						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, nil, ctx.Err()
 					}
 				}
 				if len(msgs) == 0 {
@@ -2861,7 +2886,7 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 				AgentID:  aid,
 				Messages: msgs,
 				Pushed:   true,
-			}, nil
+			}, batchHandle, nil
 		}
 	}
 }
@@ -2897,6 +2922,7 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 	if s == nil {
 		return nil
 	}
+	s.retryPendingClaimRollbacks()
 	aid := trimRunes(agentID, 120)
 	if aid == "" {
 		return nil
@@ -3294,83 +3320,318 @@ func (h *DeliveryClaimHandle) Commit() {
 	}
 }
 
-func (s *Service) commitDeliveredTarget(msgID string, target claimedDeliveryTarget, mode string) bool {
-	if s == nil || s.readOnly || msgID == "" || (target.sessionKey == "" && target.agentKey == "") {
-		return true
+// DeliveryBatchHandle represents an exclusive in-memory provisional delivery
+// reservation for a batch of messages returned by WaitForMessagesWithClaim.
+// Callers must call Commit once the response is confirmed encoded/written, or
+// Rollback on failure/cancellation. Both methods are idempotent.
+type DeliveryBatchHandle struct {
+	mu          sync.Mutex
+	svc         *Service
+	targets     map[string]claimedDeliveryTarget
+	expiresByID map[string]int64
+	transport   string
+	done        bool
+}
+
+// Commit persists durable delivery markers for every message in the batch
+// using the exact target identities reserved at claim time, then releases the
+// in-memory reservations. Any message whose durable write fails is recorded in
+// pendingLiveDelivered before releasing inFlightClaims.
+func (h *DeliveryBatchHandle) Commit() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.done || h.svc == nil || len(h.targets) == 0 {
+		h.done = true
+		h.mu.Unlock()
+		return
+	}
+	h.done = true
+	targets := h.targets
+	expiresByID := h.expiresByID
+	h.targets = nil
+	h.expiresByID = nil
+	svc := h.svc
+	transport := h.transport
+	h.mu.Unlock()
+
+	defer func() {
+		svc.mu.Lock()
+		svc.activeSSEClaims -= len(targets)
+		if svc.activeSSEClaims < 0 {
+			svc.activeSSEClaims = 0
+		}
+		svc.unregisterInFlightClaimsLocked(targets)
+		svc.mu.Unlock()
+	}()
+	failed := svc.commitDeliveredTargets(targets, transport)
+	if len(failed) > 0 {
+		nowUnix := svc.now().Unix()
+		svc.mu.Lock()
+		for id, target := range failed {
+			marker := MessageRecord{
+				ID:        id,
+				ExpiresAt: expiresByID[id],
+			}
+			if target.sessionKey != "" {
+				marker.DeliveredBySession = map[string]int64{target.sessionKey: nowUnix}
+			} else if target.agentKey != "" {
+				marker.DeliveredBy = map[string]int64{target.agentKey: nowUnix}
+			}
+			svc.recordPendingLiveDeliveredLocked(marker)
+		}
+		svc.mu.Unlock()
+	}
+}
+
+// Rollback releases all in-memory provisional reservations in the batch with
+// zero durable writes, restoring eligibility and waking blocked waiters.
+func (h *DeliveryBatchHandle) Rollback() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.done || h.svc == nil || len(h.targets) == 0 {
+		h.done = true
+		h.mu.Unlock()
+		return
+	}
+	h.done = true
+	targets := h.targets
+	h.targets = nil
+	h.expiresByID = nil
+	svc := h.svc
+	h.mu.Unlock()
+
+	var rolledBackTargets []claimedDeliveryTarget
+	for _, t := range targets {
+		if t.sessionKey != "" || t.agentKey != "" {
+			rolledBackTargets = append(rolledBackTargets, t)
+		}
+	}
+	svc.mu.Lock()
+	svc.activeSSEClaims -= len(targets)
+	if svc.activeSSEClaims < 0 {
+		svc.activeSSEClaims = 0
+	}
+	svc.unregisterInFlightClaimsLocked(targets)
+	if len(rolledBackTargets) > 0 {
+		svc.recordTargetRollbackLocked(rolledBackTargets)
+		if svc.presence != nil {
+			svc.presence.msgSeq.Add(1)
+		}
+		if svc.deliveryRollbackCh != nil {
+			close(svc.deliveryRollbackCh)
+			svc.deliveryRollbackCh = make(chan struct{})
+		}
+	}
+	svc.mu.Unlock()
+}
+
+func (s *Service) commitDeliveredTargets(targets map[string]claimedDeliveryTarget, mode string) map[string]claimedDeliveryTarget {
+	if s == nil || s.readOnly || len(targets) == 0 {
+		return nil
+	}
+	var failed map[string]claimedDeliveryTarget
+	markFail := func(id string, target claimedDeliveryTarget) {
+		if failed == nil {
+			failed = make(map[string]claimedDeliveryTarget)
+		}
+		failed[id] = target
 	}
 	changed := false
-	ok := true
 	func() {
 		unlock := s.lockWrite()
 		defer unlock()
 		if s.closed || s.msgCol == nil {
-			ok = false
-			return
-		}
-		raw, err := doccodec.GetJSON(s.msgCol, []byte(msgID))
-		if err != nil {
-			ok = false
-			return
-		}
-		if len(raw) == 0 {
-			return
-		}
-		var rec MessageRecord
-		if DecodeMessageRecord(raw, &rec) != nil {
-			ok = false
+			for id, target := range targets {
+				if target.sessionKey != "" || target.agentKey != "" {
+					markFail(id, target)
+				}
+			}
 			return
 		}
 		nowUnix := s.now().Unix()
-		recChanged := false
-		if target.sessionKey != "" {
-			if rec.DeliveredBySession == nil {
-				rec.DeliveredBySession = make(map[string]int64, 1)
+		for id, target := range targets {
+			if id == "" || (target.sessionKey == "" && target.agentKey == "") {
+				continue
 			}
-			if _, already := rec.DeliveredBySession[target.sessionKey]; !already {
-				rec.DeliveredBySession[target.sessionKey] = nowUnix
-				recChanged = true
+			raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
+			if err != nil {
+				markFail(id, target)
+				continue
 			}
-		} else {
-			if rec.DeliveredBy == nil {
-				rec.DeliveredBy = make(map[string]int64, 1)
+			if len(raw) == 0 {
+				continue
 			}
-			if _, already := rec.DeliveredBy[target.agentKey]; !already {
-				rec.DeliveredBy[target.agentKey] = nowUnix
-				recChanged = true
+			var rec MessageRecord
+			if DecodeMessageRecord(raw, &rec) != nil {
+				markFail(id, target)
+				continue
 			}
-		}
-		if !recChanged {
-			return
-		}
-		rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy, rec.DeliveredBySession)
-		if rec.DeliveryMode == "" || rec.DeliveryMode == "queued" {
-			if mode != "" {
-				rec.DeliveryMode = mode
+			recChanged := false
+			if target.sessionKey != "" {
+				if rec.DeliveredBySession == nil {
+					rec.DeliveredBySession = make(map[string]int64, 1)
+				}
+				if _, already := rec.DeliveredBySession[target.sessionKey]; !already {
+					rec.DeliveredBySession[target.sessionKey] = nowUnix
+					recChanged = true
+				}
 			} else {
-				rec.DeliveryMode = "delivered"
+				if rec.DeliveredBy == nil {
+					rec.DeliveredBy = make(map[string]int64, 1)
+				}
+				if _, already := rec.DeliveredBy[target.agentKey]; !already {
+					rec.DeliveredBy[target.agentKey] = nowUnix
+					recChanged = true
+				}
 			}
+			if !recChanged {
+				continue
+			}
+			rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy, rec.DeliveredBySession)
+			if rec.DeliveryMode == "" || rec.DeliveryMode == "queued" {
+				if mode != "" {
+					rec.DeliveryMode = mode
+				} else {
+					rec.DeliveryMode = "delivered"
+				}
+			}
+			updated, mErr := jsoncodec.Marshal(rec)
+			if mErr != nil {
+				markFail(id, target)
+				continue
+			}
+			var pErr error
+			if s.markDeliveredPutFn != nil {
+				pErr = s.markDeliveredPutFn([]byte(id), updated)
+			} else {
+				pErr = s.putDoc(s.msgCol, []byte(id), updated)
+			}
+			if pErr != nil {
+				markFail(id, target)
+				continue
+			}
+			changed = true
 		}
-		updated, mErr := jsoncodec.Marshal(rec)
-		if mErr != nil {
-			ok = false
-			return
-		}
-		var pErr error
-		if s.markDeliveredPutFn != nil {
-			pErr = s.markDeliveredPutFn([]byte(msgID), updated)
-		} else {
-			pErr = s.putDoc(s.msgCol, []byte(msgID), updated)
-		}
-		if pErr != nil {
-			ok = false
-			return
-		}
-		changed = true
 	}()
 	if changed {
 		_ = s.flushManagerOnlyUnlocked()
 	}
-	return ok
+	return failed
+}
+
+func (s *Service) reserveBatchForWait(ctx context.Context, aid, sessionID, afterID string, expectedRollbackGen uint64, filter inFlightClaimFilter, candidates []MessageRecord, transport string) ([]MessageRecord, *DeliveryBatchHandle, <-chan struct{}, bool, error) {
+	if s == nil || s.readOnly || len(candidates) == 0 {
+		return candidates, nil, nil, false, nil
+	}
+	low := strings.ToLower(strings.TrimSpace(aid))
+	if low == "" {
+		return candidates, nil, nil, false, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, nil, false, ctx.Err()
+	}
+	unlock := s.lockWrite()
+	defer unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, nil, false, ctx.Err()
+	}
+	if s.closed || s.msgCol == nil {
+		return nil, nil, nil, false, errors.New("coord: coordination service closed")
+	}
+	nowUnix := s.now().Unix()
+	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(aid, sessionID)
+	if afterID != "" && s.hasTargetRollbackSinceLocked(canonSessionLower, aliasLowers, expectedRollbackGen) {
+		return nil, nil, nil, true, nil
+	}
+	s.prunePendingLiveDeliveredLocked(nowUnix)
+	var reserved []MessageRecord
+	var reservedTargets map[string]claimedDeliveryTarget
+	var reservedMeta map[string]inFlightClaimEntry
+	var expiresByID map[string]int64
+	var blockedWaitCh <-chan struct{}
+	for _, m := range candidates {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, nil, nil, false, ctx.Err()
+		}
+		if afterID != "" {
+			if waitCh := s.earlierInFlightClaimWaitChFilteredLocked(canonSessionLower, aliasLowers, afterID, m.ID, filter, reservedTargets, false); waitCh != nil {
+				blockedWaitCh = waitCh
+				continue
+			}
+		}
+		if waitCh := s.inFlightClaimWaitChLocked(m.ID, canonSessionLower, aliasLowers); waitCh != nil {
+			blockedWaitCh = waitCh
+			continue
+		}
+		raw, err := doccodec.GetJSON(s.msgCol, []byte(m.ID))
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+		if len(raw) == 0 {
+			continue
+		}
+		var rec MessageRecord
+		if DecodeMessageRecord(raw, &rec) != nil {
+			return nil, nil, nil, false, errors.New("coord: failed to decode message record")
+		}
+		if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) || s.isPendingLiveDeliveredLocked(m.ID, canonSessionLower, aliasLowers, nowUnix) || !isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
+			continue
+		}
+		if len(s.pendingLiveDelivered)+s.activeSSEClaims+len(reservedTargets) >= maxPendingLiveDelivered {
+			return nil, nil, nil, false, fmt.Errorf("coord: pending live-delivery marker cache full (%d); deferring wait delivery claim", maxPendingLiveDelivered)
+		}
+		target := claimedDeliveryTarget{agentKey: low}
+		if canonSessionLower != "" {
+			target = claimedDeliveryTarget{sessionKey: canonSessionLower}
+		}
+		if reservedTargets == nil {
+			reservedTargets = make(map[string]claimedDeliveryTarget, len(candidates))
+			reservedMeta = make(map[string]inFlightClaimEntry, len(candidates))
+			expiresByID = make(map[string]int64, len(candidates))
+		}
+		reservedTargets[m.ID] = target
+		reservedMeta[m.ID] = inFlightClaimEntry{
+			repo:        rec.Repo,
+			threadLower: strings.ToLower(strings.TrimSpace(rec.ThreadID)),
+			priority:    strings.ToLower(strings.TrimSpace(rec.Priority)),
+		}
+		expiresByID[m.ID] = rec.ExpiresAt
+		reserved = append(reserved, m)
+	}
+	if len(reserved) == 0 {
+		return nil, nil, blockedWaitCh, false, nil
+	}
+	if afterID != "" {
+		maxID := reserved[0].ID
+		for _, m := range reserved[1:] {
+			if m.ID > maxID {
+				maxID = m.ID
+			}
+		}
+		if waitCh := s.earlierInFlightClaimWaitChFilteredLocked(canonSessionLower, aliasLowers, afterID, maxID, filter, reservedTargets, false); waitCh != nil {
+			return nil, nil, waitCh, false, nil
+		}
+	}
+	s.activeSSEClaims += len(reservedTargets)
+	s.registerInFlightClaimsWithMetaLocked(reservedTargets, reservedMeta)
+	return reserved, &DeliveryBatchHandle{
+		svc:         s,
+		targets:     reservedTargets,
+		expiresByID: expiresByID,
+		transport:   transport,
+	}, nil, false, nil
+}
+
+func (s *Service) commitDeliveredTarget(msgID string, target claimedDeliveryTarget, mode string) bool {
+	if s == nil || s.readOnly || msgID == "" || (target.sessionKey == "" && target.agentKey == "") {
+		return true
+	}
+	failed := s.commitDeliveredTargets(map[string]claimedDeliveryTarget{msgID: target}, mode)
+	return len(failed) == 0
 }
 
 // Rollback releases an in-memory provisional delivery reservation with zero
@@ -3582,10 +3843,13 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenFilteredCtx(
 	var claimedMeta map[string]inFlightClaimEntry
 	var failed map[string]struct{}
 	type priorClaimDoc struct {
-		id  string
-		raw []byte
+		id     string
+		raw    []byte
+		target claimedDeliveryTarget
+		meta   inFlightClaimEntry
 	}
 	var priors []priorClaimDoc
+	inlineRollbackChanged := false
 	recordFail := func(id string) {
 		complete = false
 		if failed == nil {
@@ -3616,8 +3880,41 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenFilteredCtx(
 			return
 		}
 		rollback := func() {
+			var rolledBackTargets []claimedDeliveryTarget
+			var failedTargets map[string]claimedDeliveryTarget
+			var failedMeta map[string]inFlightClaimEntry
 			for i := len(priors) - 1; i >= 0; i-- {
-				_ = s.putDoc(s.msgCol, []byte(priors[i].id), priors[i].raw)
+				var rErr error
+				if s.rollbackPutFn != nil {
+					rErr = s.rollbackPutFn([]byte(priors[i].id), priors[i].raw)
+				} else {
+					rErr = s.putDoc(s.msgCol, []byte(priors[i].id), priors[i].raw)
+				}
+				if rErr != nil {
+					if failedTargets == nil {
+						failedTargets = make(map[string]claimedDeliveryTarget)
+						failedMeta = make(map[string]inFlightClaimEntry)
+					}
+					failedTargets[priors[i].id] = priors[i].target
+					failedMeta[priors[i].id] = priors[i].meta
+					continue
+				}
+				inlineRollbackChanged = true
+				rolledBackTargets = append(rolledBackTargets, priors[i].target)
+			}
+			if len(failedTargets) > 0 {
+				s.registerInFlightClaimsWithMetaLocked(failedTargets, failedMeta)
+				s.recordPendingClaimRollbacksLocked(failedTargets)
+			}
+			if len(rolledBackTargets) > 0 {
+				s.recordTargetRollbackLocked(rolledBackTargets)
+				if s.presence != nil {
+					s.presence.msgSeq.Add(1)
+				}
+				if s.deliveryRollbackCh != nil {
+					close(s.deliveryRollbackCh)
+					s.deliveryRollbackCh = make(chan struct{})
+				}
 			}
 			priors = nil
 			claimed = nil
@@ -3700,24 +3997,25 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenFilteredCtx(
 					recordFail(id)
 					continue
 				}
+				target := claimedDeliveryTarget{agentKey: low}
+				if canonSessionLower != "" {
+					target = claimedDeliveryTarget{sessionKey: canonSessionLower}
+				}
+				meta := inFlightClaimEntry{
+					repo:        rec.Repo,
+					threadLower: strings.ToLower(strings.TrimSpace(rec.ThreadID)),
+					priority:    strings.ToLower(strings.TrimSpace(rec.Priority)),
+				}
 				if claimOnly && ctx != nil {
 					cp := make([]byte, len(raw))
 					copy(cp, raw)
-					priors = append(priors, priorClaimDoc{id: id, raw: cp})
+					priors = append(priors, priorClaimDoc{id: id, raw: cp, target: target, meta: meta})
 				}
 				changed = true
 				if claimOnly {
 					claimed[id] = struct{}{}
-					if canonSessionLower != "" {
-						claimedTargets[id] = claimedDeliveryTarget{sessionKey: canonSessionLower}
-					} else {
-						claimedTargets[id] = claimedDeliveryTarget{agentKey: low}
-					}
-					claimedMeta[id] = inFlightClaimEntry{
-						repo:        rec.Repo,
-						threadLower: strings.ToLower(strings.TrimSpace(rec.ThreadID)),
-						priority:    strings.ToLower(strings.TrimSpace(rec.Priority)),
-					}
+					claimedTargets[id] = target
+					claimedMeta[id] = meta
 				}
 			}
 		}
@@ -3728,6 +4026,9 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenFilteredCtx(
 			s.registerInFlightClaimsWithMetaLocked(claimedTargets, claimedMeta)
 		}
 	}()
+	if inlineRollbackChanged {
+		_ = s.flushManagerOnlyUnlocked()
+	}
 	if changed {
 		// Flush without forcing a full heavy checkpoint on every passive delivery
 		// and without holding s.mu so readers are never stalled.
@@ -3946,6 +4247,67 @@ func (s *Service) earlierInFlightClaimWaitChFilteredLocked(canonSessionLower str
 	return nil
 }
 
+func (s *Service) recordPendingClaimRollbacksLocked(failed map[string]claimedDeliveryTarget) {
+	if len(failed) == 0 {
+		return
+	}
+	if s.pendingClaimRollbacks == nil {
+		s.pendingClaimRollbacks = make(map[claimedDeliveryTarget]map[string]struct{})
+	}
+	for id, target := range failed {
+		if id == "" || (target.sessionKey == "" && target.agentKey == "") {
+			continue
+		}
+		m := s.pendingClaimRollbacks[target]
+		if m == nil {
+			m = make(map[string]struct{}, 1)
+			s.pendingClaimRollbacks[target] = m
+		}
+		m[id] = struct{}{}
+	}
+}
+
+func (s *Service) clearPendingClaimRollbacksLocked(succeeded map[string]claimedDeliveryTarget) {
+	if len(succeeded) == 0 || len(s.pendingClaimRollbacks) == 0 {
+		return
+	}
+	for id, target := range succeeded {
+		m := s.pendingClaimRollbacks[target]
+		if m == nil {
+			continue
+		}
+		delete(m, id)
+		if len(m) == 0 {
+			delete(s.pendingClaimRollbacks, target)
+		}
+	}
+	if len(s.pendingClaimRollbacks) == 0 {
+		s.pendingClaimRollbacks = nil
+	}
+}
+
+func (s *Service) retryPendingClaimRollbacks() {
+	if s == nil || s.readOnly {
+		return
+	}
+	s.mu.RLock()
+	if s.closed || len(s.pendingClaimRollbacks) == 0 {
+		s.mu.RUnlock()
+		return
+	}
+	pending := make(map[string]claimedDeliveryTarget)
+	for target, ids := range s.pendingClaimRollbacks {
+		for id := range ids {
+			pending[id] = target
+		}
+	}
+	s.mu.RUnlock()
+	if len(pending) == 0 {
+		return
+	}
+	s.rollbackDeliveredTargetsWithUnregister(pending, true)
+}
+
 func (s *Service) rollbackDeliveredTargets(targets map[string]claimedDeliveryTarget) {
 	s.rollbackDeliveredTargetsWithUnregister(targets, false)
 }
@@ -3956,13 +4318,24 @@ func (s *Service) rollbackDeliveredTargetsWithUnregister(targets map[string]clai
 	}
 	changed := false
 	var rolledBackTargets []claimedDeliveryTarget
+	succeeded := make(map[string]claimedDeliveryTarget, len(targets))
+	var failed map[string]claimedDeliveryTarget
+	recordFail := func(id string, target claimedDeliveryTarget) {
+		if failed == nil {
+			failed = make(map[string]claimedDeliveryTarget)
+		}
+		failed[id] = target
+	}
 	func() {
 		unlock := s.lockWrite()
 		defer unlock()
-		if unregister {
-			defer s.unregisterInFlightClaimsLocked(targets)
-		}
 		if s.closed || s.msgCol == nil {
+			for id, target := range targets {
+				if target.sessionKey != "" || target.agentKey != "" {
+					recordFail(id, target)
+				}
+			}
+			s.recordPendingClaimRollbacksLocked(failed)
 			return
 		}
 		for id, target := range targets {
@@ -3970,11 +4343,17 @@ func (s *Service) rollbackDeliveredTargetsWithUnregister(targets map[string]clai
 				continue
 			}
 			raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
-			if err != nil || len(raw) == 0 {
+			if err != nil {
+				recordFail(id, target)
+				continue
+			}
+			if len(raw) == 0 {
+				succeeded[id] = target
 				continue
 			}
 			var rec MessageRecord
 			if DecodeMessageRecord(raw, &rec) != nil {
+				recordFail(id, target)
 				continue
 			}
 			recChanged := false
@@ -3988,17 +4367,37 @@ func (s *Service) rollbackDeliveredTargetsWithUnregister(targets map[string]clai
 				recChanged = true
 			}
 			if !recChanged {
+				succeeded[id] = target
 				continue
 			}
 			rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy, rec.DeliveredBySession)
 			updated, mErr := jsoncodec.Marshal(rec)
 			if mErr != nil {
+				recordFail(id, target)
 				continue
 			}
-			if pErr := s.putDoc(s.msgCol, []byte(id), updated); pErr == nil {
-				changed = true
-				rolledBackTargets = append(rolledBackTargets, target)
+			var pErr error
+			if s.rollbackPutFn != nil {
+				pErr = s.rollbackPutFn([]byte(id), updated)
+			} else {
+				pErr = s.putDoc(s.msgCol, []byte(id), updated)
 			}
+			if pErr != nil {
+				recordFail(id, target)
+				continue
+			}
+			changed = true
+			rolledBackTargets = append(rolledBackTargets, target)
+			succeeded[id] = target
+		}
+		if len(succeeded) > 0 {
+			s.clearPendingClaimRollbacksLocked(succeeded)
+			if unregister {
+				s.unregisterInFlightClaimsLocked(succeeded)
+			}
+		}
+		if len(failed) > 0 {
+			s.recordPendingClaimRollbacksLocked(failed)
 		}
 		if changed {
 			s.recordTargetRollbackLocked(rolledBackTargets)

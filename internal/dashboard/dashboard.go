@@ -1008,6 +1008,31 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = jsoncodec.NewEncoder(w).Encode(v)
 }
 
+func writeJSONChecked(w http.ResponseWriter, status int, v any) bool {
+	raw, err := jsoncodec.Marshal(v)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"failed to encode response"}`))
+		return false
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	if _, err := w.Write(raw); err != nil {
+		return false
+	}
+	if f, ok := w.(interface{ Flush() error }); ok {
+		if err := f.Flush(); err != nil {
+			return false
+		}
+	} else if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	return true
+}
+
 func parseWindowParam(raw string) (string, time.Duration) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "15m":

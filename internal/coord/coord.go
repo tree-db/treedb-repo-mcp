@@ -353,6 +353,7 @@ type Service struct {
 	flushFn              func() error
 	prGatePutMarkerFn    func(key, raw []byte) error
 	markDeliveredPutFn   func(key, raw []byte) error
+	rollbackPutFn        func(key, raw []byte) error
 	waitBeforeClaimFn     func()
 	waitBeforeClaimMsgsFn func([]MessageRecord)
 	waitBeforeLiveRecvFn  func()
@@ -363,6 +364,7 @@ type Service struct {
 	deliveryRollbackGenByTarget map[claimedDeliveryTarget]uint64
 	inFlightClaims              map[claimedDeliveryTarget]map[string]inFlightClaimEntry
 	inFlightWaitCh              map[claimedDeliveryTarget]chan struct{}
+	pendingClaimRollbacks       map[claimedDeliveryTarget]map[string]struct{}
 	activeSSEClaims             int
 	pendingLiveDelivered        map[string]liveDeliveryMarker
 	readOnly             bool
@@ -1501,10 +1503,11 @@ func (s *Service) InboxDetailed(ctx context.Context, opts InboxOptions) (InboxRe
 	return s.inboxDetailed(ctx, opts)
 }
 
-func (s *Service) inboxDetailed(_ context.Context, opts InboxOptions) (InboxResponse, bool, error) {
+func (s *Service) inboxDetailed(ctx context.Context, opts InboxOptions) (InboxResponse, bool, error) {
 	if s == nil {
 		return InboxResponse{}, true, nil
 	}
+	s.retryPendingClaimRollbacks()
 	agentID := trimRunes(opts.AgentID, 120)
 	if agentID == "" {
 		return InboxResponse{}, false, errors.New("agent_id is required for inbox")

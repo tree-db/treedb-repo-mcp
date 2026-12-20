@@ -321,7 +321,8 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 				if (lastEventID != "" && m.ID <= lastEventID) || (minID != "" && m.ID < minID) {
 					continue
 				}
-				wCh, isStale, ok := claimAndWrite(m, rollbackGen, allowAlreadyDelivered)
+				replayThis := allowAlreadyDelivered && m.ID <= cursor
+				wCh, isStale, ok := claimAndWrite(m, rollbackGen, replayThis)
 				if !ok {
 					return false, false
 				}
@@ -517,7 +518,7 @@ func (h *Handler) handleMessageWait(w http.ResponseWriter, r *http.Request) {
 	if sessionID == "" {
 		sessionID = strings.TrimSpace(r.Header.Get("X-Session-Id"))
 	}
-	res, err := coordSvc.WaitForMessages(r.Context(), coord.WaitMessagesOptions{
+	res, claimHandle, err := coordSvc.WaitForMessagesWithClaim(r.Context(), coord.WaitMessagesOptions{
 		AgentID:       agentID,
 		Repo:          h.canonicalRepoFilter(q.Get("repo")),
 		ThreadID:      q.Get("thread_id"),
@@ -537,7 +538,18 @@ func (h *Handler) handleMessageWait(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	if claimHandle != nil {
+		defer claimHandle.Rollback()
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	if !writeJSONChecked(w, http.StatusOK, res) {
+		return
+	}
+	if claimHandle != nil {
+		claimHandle.Commit()
+	}
 }
 
 // Project current active agents with operational presence fields while omitting

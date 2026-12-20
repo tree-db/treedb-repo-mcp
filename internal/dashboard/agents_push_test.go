@@ -2365,3 +2365,187 @@ func TestHandleMessageStream_DrainsPastPageOfClaimedMessages(t *testing.T) {
 		t.Fatalf("expected [%s %s] after draining past 50 claimed/acked messages, got %v", want[0], want[1], got)
 	}
 }
+
+type failingWriteResponseWriter struct {
+	header http.Header
+	status int
+}
+
+func (f *failingWriteResponseWriter) Header() http.Header {
+	if f.header == nil {
+		f.header = make(http.Header)
+	}
+	return f.header
+}
+func (f *failingWriteResponseWriter) WriteHeader(code int) { f.status = code }
+func (f *failingWriteResponseWriter) Write([]byte) (int, error) {
+	return 0, http.ErrAbortHandler
+}
+
+func TestHandleMessageWait_WriteFailureRollsBackClaim(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-wait-fail"
+	const sessID = "session-wait-fail-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	seed, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-wf", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-wf", ToAgentID: agentID, Repo: repo, Subject: "m1", Body: "m1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg: %v", err)
+	}
+
+	url := "/api/messages/wait?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&after_id=" + seed.ID + "&timeout_sec=1&limit=1"
+	fw := &failingWriteResponseWriter{}
+	h.ServeHTTP(fw, httptest.NewRequest(http.MethodGet, url, nil).WithContext(ctx))
+
+	// Because the HTTP write failed, the reservation MUST have rolled back so a
+	// subsequent wait with the exact same cursor still receives msg.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil).WithContext(ctx))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on retry wait, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp coord.WaitMessagesResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal retry wait response: %v", err)
+	}
+	if resp.TimedOut || len(resp.Messages) != 1 || resp.Messages[0].ID != msg.ID {
+		t.Fatalf("expected [%s] recoverable after write failure, got %+v", msg.ID, resp)
+	}
+}
+
+func TestHandleMessageStream_ReconnectDoesNotReplayNewMessageDeliveredDuringDrain(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-bound"
+	const sessID = "session-sse-bound-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	seed, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-bd", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	if _, err := svc.AckMessages(ctx, coord.AckInput{AgentID: agentID, SessionID: sessID, MessageIDs: []string{seed.ID}}); err != nil {
+		t.Fatalf("AckMessages seed: %v", err)
+	}
+
+	const backlog = 52
+	expected := make([]string, 0, backlog)
+	for i := 0; i < backlog; i++ {
+		m, mErr := svc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "sender-bd", ToAgentID: agentID, Repo: repo, Subject: "backlog", Body: "b",
+		})
+		if mErr != nil {
+			t.Fatalf("SendMessage backlog %d: %v", i, mErr)
+		}
+		expected = append(expected, m.ID)
+	}
+
+	var mu sync.Mutex
+	header := make(http.Header)
+	var buf strings.Builder
+	var eventIDs []string
+	blockedOnce := false
+	enteredCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	rw := &dynamicFlushRW{
+		headerFn:      func() http.Header { return header },
+		writeHeaderFn: func(int) {},
+		writeFn: func(p []byte) (int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return buf.Write(p)
+		},
+		flushFn: func() error {
+			mu.Lock()
+			raw := buf.String()
+			shouldBlock := false
+			if strings.Contains(raw, "event: message") {
+				if !blockedOnce {
+					blockedOnce = true
+					shouldBlock = true
+				}
+				var ids []string
+				for _, line := range strings.Split(raw, "\n") {
+					if strings.HasPrefix(line, "id: ") {
+						ids = append(ids, strings.TrimSpace(strings.TrimPrefix(line, "id: ")))
+					}
+				}
+				eventIDs = ids
+			}
+			mu.Unlock()
+			if shouldBlock {
+				close(enteredCh)
+				<-releaseCh
+			}
+			return nil
+		},
+	}
+	getIDs := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(eventIDs))
+		copy(out, eventIDs)
+		return out
+	}
+
+	sseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&after_id=" + seed.ID
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, url, nil).WithContext(sseCtx)) }()
+
+	select {
+	case <-enteredCh:
+	case <-time.After(2 * time.Second):
+		close(releaseCh)
+		t.Fatal("timed out waiting for backlog msg[0] Flush")
+	}
+
+	// Publish a NEW message strictly after the stream connected, and let a
+	// competing consumer durably deliver it (still unacked) while page 1 stalls.
+	newMsg, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-bd", ToAgentID: agentID, Repo: repo, Subject: "new-post-connect", Body: "new",
+	})
+	if err != nil {
+		close(releaseCh)
+		t.Fatalf("SendMessage newMsg: %v", err)
+	}
+	svc.MarkDeliveredForSession(ctx, agentID, sessID, []string{newMsg.ID}, "longpoll")
+	close(releaseCh)
+
+	deadline := time.Now().Add(4 * time.Second)
+	for len(getIDs()) < backlog && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(80 * time.Millisecond)
+	got := getIDs()
+	cancel()
+	<-done
+
+	if len(got) != backlog {
+		t.Fatalf("expected only %d backlog messages (NOT post-connect delivered %s), got %d (last=%v)", backlog, newMsg.ID, len(got), got[len(got)-1])
+	}
+	for _, id := range got {
+		if id == newMsg.ID {
+			t.Fatalf("reconnecting stream MUST NOT replay post-connect message %s already delivered by competing consumer", newMsg.ID)
+		}
+	}
+}

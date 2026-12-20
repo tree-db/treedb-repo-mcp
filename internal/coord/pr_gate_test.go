@@ -15177,3 +15177,99 @@ func TestInFlightClaimBarrier_ScopedByRepoAndThreadFilter(t *testing.T) {
 		t.Fatalf("expected thread-b waiter unblocked by thread-a claim, got res=%+v err=%v", wRes, err)
 	}
 }
+
+func TestRollbackDeliveredTargets_RetriesFailedWriteAndRestoresEligibility(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-rb-retry"
+	const sessID = "session-rb-retry-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	seed, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "m1", Body: "m1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+
+	// (a) Failed rollbackDeliveredTargetsWithUnregister retains target in
+	// inFlightClaims and pendingClaimRollbacks until restoration succeeds.
+	claimed, targets, _, complete, _, _, cErr := svc.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(
+		ctx, agentID, sessID, seed.ID, 0, nil, []string{msg1.ID}, "mcp-wait", true, true,
+	)
+	if cErr != nil || !complete || len(claimed) != 1 {
+		t.Fatalf("markDelivered msg1 failed: claimed=%v complete=%v err=%v", claimed, complete, cErr)
+	}
+	svc.rollbackPutFn = func(key, raw []byte) error {
+		return errors.New("injected rollback write failure")
+	}
+	svc.rollbackDeliveredTargetsWithUnregister(targets, true)
+	svc.mu.RLock()
+	stillInFlight := svc.inFlightClaims[claimedDeliveryTarget{sessionKey: sessID}][msg1.ID].count > 0
+	stillPending := len(svc.pendingClaimRollbacks[claimedDeliveryTarget{sessionKey: sessID}]) > 0
+	svc.mu.RUnlock()
+	if !stillInFlight || !stillPending {
+		t.Fatalf("expected failed rollback retained (inFlight=%v pending=%v)", stillInFlight, stillPending)
+	}
+
+	// Clear injected failure; next WaitForMessages retries rollback and returns msg1.
+	svc.rollbackPutFn = nil
+	res1, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: seed.ID,
+		Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: time.Second,
+	})
+	if err != nil || res1.TimedOut || len(res1.Messages) != 1 || res1.Messages[0].ID != msg1.ID {
+		t.Fatalf("expected msg1 restored and returned after rollback retry, got res=%+v err=%v", res1, err)
+	}
+
+	// (b) Inline cancellation rollback write failure retains pending rollback and recovers.
+	time.Sleep(2 * time.Millisecond)
+	msg2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "m2", Body: "m2",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg2: %v", err)
+	}
+	cancelCtx, cancel := context.WithCancel(ctx)
+	svc.markDeliveredPutFn = func(key, raw []byte) error {
+		cancel()
+		return svc.putDoc(svc.msgCol, key, raw)
+	}
+	svc.rollbackPutFn = func(key, raw []byte) error {
+		return errors.New("injected inline rollback failure")
+	}
+	_, genBeforeInline := svc.deliveryRollbackSignal()
+	_, _, _, _, _, _, inlineErr := svc.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(
+		cancelCtx, agentID, sessID, msg1.ID, genBeforeInline, nil, []string{msg2.ID}, "mcp-wait", true, true,
+	)
+	svc.markDeliveredPutFn = nil
+	if !errors.Is(inlineErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled from inline cancel path, got %v", inlineErr)
+	}
+	svc.mu.RLock()
+	inlineInFlight := svc.inFlightClaims[claimedDeliveryTarget{sessionKey: sessID}][msg2.ID].count > 0
+	inlinePending := len(svc.pendingClaimRollbacks[claimedDeliveryTarget{sessionKey: sessID}]) > 0
+	svc.mu.RUnlock()
+	if !inlineInFlight || !inlinePending {
+		t.Fatalf("expected failed inline rollback retained (inFlight=%v pending=%v)", inlineInFlight, inlinePending)
+	}
+
+	// Clear injected failure; next WaitForMessages recovers and delivers msg2.
+	svc.rollbackPutFn = nil
+	res2, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: msg1.ID,
+		Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: time.Second,
+	})
+	if err != nil || res2.TimedOut || len(res2.Messages) != 1 || res2.Messages[0].ID != msg2.ID {
+		t.Fatalf("expected msg2 restored and returned after inline rollback retry, got res=%+v err=%v", res2, err)
+	}
+}
