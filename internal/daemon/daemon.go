@@ -20,6 +20,7 @@ import (
 	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
 	"github.com/tree-db/treedb-repo-mcp/internal/escompat"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
@@ -2074,6 +2075,18 @@ func (d *Daemon) Serve(ctx context.Context, mcpHandler http.Handler) error {
 // ServeWithReady binds listeners first, invokes onReady (if non-nil) once every
 // listener is accepting connections, then blocks until ctx is canceled.
 func (d *Daemon) ServeWithReady(ctx context.Context, mcpHandler http.Handler, onReady func()) error {
+	if pg, ok := mcpHandler.(interface {
+		StartPRGatePoller(context.Context, coord.PRGateConfig) func()
+	}); ok {
+		prGateCtx, cancelPRGate := context.WithCancel(ctx)
+		waitPRGate := pg.StartPRGatePoller(prGateCtx, coord.PRGateConfig{
+			Logf: log.Printf,
+		})
+		defer func() {
+			cancelPRGate()
+			waitPRGate()
+		}()
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcpHandler)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {

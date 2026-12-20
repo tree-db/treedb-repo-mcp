@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -161,10 +162,24 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "agent_id or session_id query param (or X-Agent-Id / X-Session-Id header) is required"})
 		return
 	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	_, hasErrFlusher := w.(interface{ Flush() error })
+	flusher, hasFlusher := w.(http.Flusher)
+	if !hasFlusher && !hasErrFlusher {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
 		return
+	}
+	flushErr := func() error {
+		if ef, ok := w.(interface{ Flush() error }); ok {
+			return ef.Flush()
+		}
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			if errors.Is(err, http.ErrNotSupported) && flusher != nil {
+				flusher.Flush()
+				return nil
+			}
+			return err
+		}
+		return nil
 	}
 
 	repo := h.canonicalRepoFilter(q.Get("repo"))
@@ -177,8 +192,28 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		transport = "sse"
 	}
 
+	lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if lastEventID == "" {
+		lastEventID = strings.TrimSpace(q.Get("after_id"))
+	}
+	deliverUnread := !strings.EqualFold(q.Get("deliver_unread"), "false")
+	initialCursorReplay := deliverUnread && lastEventID != ""
 	cursor := coordSvc.MessageCursor()
-	sub, unsub, err := coordSvc.SubscribeMessages(agentID, transport, sessionID, host, repo)
+	connectAfterID := ""
+	if !deliverUnread {
+		connectAfterID = cursor
+	}
+	if h.beforeSSESubscribeFn != nil {
+		h.beforeSSESubscribeFn(cursor)
+	}
+	sub, unsub, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
+		AgentID:            agentID,
+		Transport:          transport,
+		SessionID:          sessionID,
+		Host:               host,
+		Repo:               repo,
+		DeferMarkDelivered: true,
+	})
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -199,9 +234,14 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		"connected_at": time.Now().UTC().Format(time.RFC3339),
 	})
 	_, _ = fmt.Fprintf(w, "event: connected\ndata: %s\n\n", string(connPayload))
-	flusher.Flush()
+	if err := flushErr(); err != nil {
+		return
+	}
 
 	writeMsg := func(msg coord.MessageRecord) bool {
+		if r.Context().Err() != nil {
+			return false
+		}
 		raw, mErr := jsoncodec.Marshal(msg)
 		if mErr != nil {
 			return true
@@ -209,38 +249,190 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		if _, wErr := fmt.Fprintf(w, "event: message\nid: %s\ndata: %s\n\n", msg.ID, string(raw)); wErr != nil {
 			return false
 		}
-		flusher.Flush()
-		return true
+		return flushErr() == nil
 	}
 
-	lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
-	if lastEventID == "" {
-		lastEventID = strings.TrimSpace(q.Get("after_id"))
+	liveFloorID := ""
+	waitForSignal := func(ch <-chan struct{}) bool {
+		select {
+		case <-ch:
+			return true
+		case <-coordSvc.BrokerClosedCh():
+			return false
+		case <-r.Context().Done():
+			return false
+		}
 	}
-	if !strings.EqualFold(q.Get("deliver_unread"), "false") {
-		unreadOnly := true
-		if inbox, iErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
-			AgentID:    agentID,
-			SessionID:  sessionID,
-			Repo:       repo,
-			UnreadOnly: &unreadOnly,
-			Limit:      50,
-		}); iErr == nil && len(inbox.Messages) > 0 {
-			var deliveredIDs []string
-			for i := len(inbox.Messages) - 1; i >= 0; i-- {
+	effectiveScanAfter := func() string {
+		if !deliverUnread && connectAfterID > lastEventID {
+			return connectAfterID
+		}
+		return lastEventID
+	}
+	passiveSSE := strings.EqualFold(transport, "mcp-sse")
+	claimAndWrite := func(m coord.MessageRecord, rollbackGen uint64, allowAlreadyDelivered bool) (<-chan struct{}, bool, bool) {
+		if passiveSSE {
+			if !writeMsg(m) {
+				return nil, false, false
+			}
+			if m.ID > lastEventID {
+				lastEventID = m.ID
+			}
+			return nil, false, true
+		}
+		claimed, claimHandle, waitCh, stale, cErr := coordSvc.ClaimMessageForSessionAfterGenReplayForRepo(r.Context(), agentID, sessionID, m.ID, effectiveScanAfter(), repo, rollbackGen, allowAlreadyDelivered, transport)
+		if cErr != nil {
+			return nil, false, false
+		}
+		if stale {
+			return nil, true, true
+		}
+		if waitCh != nil {
+			return waitCh, false, true
+		}
+		if !claimed {
+			return nil, false, true
+		}
+		if !writeMsg(m) {
+			claimHandle.Rollback()
+			return nil, false, false
+		}
+		claimHandle.Commit()
+		if m.ID > lastEventID {
+			lastEventID = m.ID
+		}
+		return nil, false, true
+	}
+	var lastTargetRollbackGen uint64
+	drainInbox := func(minID string, allowAlreadyDelivered bool) (bool, bool) {
+		const pageLimit = 50
+		scanAfterID := effectiveScanAfter()
+		for {
+			unreadOnly := true
+			rollbackGen := coordSvc.DeliveryRollbackGenForSession(agentID, sessionID)
+			lastTargetRollbackGen = rollbackGen
+			beforeID := lastEventID
+			inbox, complete, iErr := coordSvc.InboxDetailed(r.Context(), coord.InboxOptions{
+				AgentID:          agentID,
+				SessionID:        sessionID,
+				Repo:             repo,
+				UnreadOnly:       &unreadOnly,
+				UndeliveredOnly:  !passiveSSE && !allowAlreadyDelivered,
+				IncludeEmptyRepo: true,
+				OldestFirst:      true,
+				SkipUnreadCount:  true,
+				AfterID:          scanAfterID,
+				Limit:            pageLimit,
+			})
+			if iErr != nil || !complete {
+				return true, true
+			}
+			if len(inbox.Messages) == 0 {
+				return true, false
+			}
+			var waitCh <-chan struct{}
+			stale := false
+			for i := 0; i < len(inbox.Messages); i++ {
 				m := inbox.Messages[i]
-				if lastEventID != "" && m.ID <= lastEventID {
+				if (lastEventID != "" && m.ID <= lastEventID) || (minID != "" && m.ID < minID) {
 					continue
 				}
-				if !writeMsg(m) {
-					return
+				replayThis := allowAlreadyDelivered && m.ID <= cursor
+				wCh, isStale, ok := claimAndWrite(m, rollbackGen, replayThis)
+				if !ok {
+					return false, false
 				}
-				deliveredIDs = append(deliveredIDs, m.ID)
+				if isStale {
+					stale = true
+					break
+				}
+				if wCh != nil {
+					waitCh = wCh
+					break
+				}
 			}
-			if len(deliveredIDs) > 0 {
-				coordSvc.MarkDeliveredForSession(r.Context(), agentID, sessionID, deliveredIDs, transport)
+			if stale {
+				scanAfterID = effectiveScanAfter()
+				continue
+			}
+			if waitCh != nil {
+				if !waitForSignal(waitCh) {
+					return false, false
+				}
+				scanAfterID = effectiveScanAfter()
+				continue
+			}
+			pageLastID := inbox.Messages[len(inbox.Messages)-1].ID
+			if len(inbox.Messages) == pageLimit {
+				if lastEventID != "" && lastEventID > beforeID {
+					scanAfterID = effectiveScanAfter()
+					continue
+				}
+				if pageLastID > scanAfterID {
+					scanAfterID = pageLastID
+					continue
+				}
+			}
+			return true, false
+		}
+	}
+	const (
+		minInboxRetryBackoff = 200 * time.Millisecond
+		maxInboxRetryBackoff = 2 * time.Second
+	)
+	var retryTimer *time.Timer
+	var retryCh <-chan time.Time
+	retryBackoff := minInboxRetryBackoff
+	stopRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer = nil
+			retryCh = nil
+		}
+		retryBackoff = minInboxRetryBackoff
+	}
+	defer stopRetry()
+	scheduleRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer.Reset(retryBackoff)
+		} else {
+			retryTimer = time.NewTimer(retryBackoff)
+		}
+		retryCh = retryTimer.C
+		if retryBackoff < maxInboxRetryBackoff {
+			retryBackoff *= 2
+			if retryBackoff > maxInboxRetryBackoff {
+				retryBackoff = maxInboxRetryBackoff
 			}
 		}
+	}
+	runDrain := func(minID string) bool {
+		ok, needsRetry := drainInbox(minID, initialCursorReplay)
+		if !ok {
+			return false
+		}
+		if needsRetry {
+			scheduleRetry()
+		} else {
+			initialCursorReplay = false
+			stopRetry()
+		}
+		return true
+	}
+	rollbackCh := coordSvc.DeliveryRollbackSignal()
+	if !runDrain("") {
+		return
 	}
 
 	ticker := time.NewTicker(25 * time.Second)
@@ -256,14 +448,63 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			if repoLow != "" && msg.Repo != "" && strings.ToLower(h.canonicalRepoFilter(msg.Repo)) != repoLow {
 				continue
 			}
-			if !writeMsg(msg) {
+			if lastEventID != "" && msg.ID <= lastEventID {
+				continue
+			}
+			if !deliverUnread && connectAfterID != "" && msg.ID <= connectAfterID {
+				continue
+			}
+			if !deliverUnread && lastEventID == "" && connectAfterID == "" && (liveFloorID == "" || msg.ID < liveFloorID) {
+				liveFloorID = msg.ID
+			}
+			minID := ""
+			if !deliverUnread && lastEventID == "" && connectAfterID == "" {
+				minID = liveFloorID
+			}
+			if !runDrain(minID) {
+				return
+			}
+		case <-sub.BacklogWakeCh():
+			sub.TakeBacklogPending()
+			minID := ""
+			if !deliverUnread && lastEventID == "" && connectAfterID == "" {
+				minID = liveFloorID
+			}
+			if !runDrain(minID) {
+				return
+			}
+		case <-rollbackCh:
+			rollbackCh = coordSvc.DeliveryRollbackSignal()
+			curTargetRollbackGen := coordSvc.DeliveryRollbackGenForSession(agentID, sessionID)
+			if curTargetRollbackGen == lastTargetRollbackGen {
+				continue
+			}
+			lastTargetRollbackGen = curTargetRollbackGen
+			if deliverUnread || lastEventID != "" || connectAfterID != "" || liveFloorID != "" {
+				minID := ""
+				if !deliverUnread && lastEventID == "" && connectAfterID == "" {
+					minID = liveFloorID
+				}
+				if !runDrain(minID) {
+					return
+				}
+			}
+		case <-retryCh:
+			retryCh = nil
+			minID := ""
+			if !deliverUnread && lastEventID == "" && connectAfterID == "" {
+				minID = liveFloorID
+			}
+			if !runDrain(minID) {
 				return
 			}
 		case <-ticker.C:
 			if _, wErr := fmt.Fprintf(w, ": keepalive %d\n\n", time.Now().UTC().Unix()); wErr != nil {
 				return
 			}
-			flusher.Flush()
+			if flushErr() != nil {
+				return
+			}
 		case <-coordSvc.BrokerClosedCh():
 			return
 		case <-r.Context().Done():
@@ -305,7 +546,7 @@ func (h *Handler) handleMessageWait(w http.ResponseWriter, r *http.Request) {
 	if sessionID == "" {
 		sessionID = strings.TrimSpace(r.Header.Get("X-Session-Id"))
 	}
-	res, err := coordSvc.WaitForMessages(r.Context(), coord.WaitMessagesOptions{
+	res, claimHandle, err := coordSvc.WaitForMessagesWithClaim(r.Context(), coord.WaitMessagesOptions{
 		AgentID:       agentID,
 		Repo:          h.canonicalRepoFilter(q.Get("repo")),
 		ThreadID:      q.Get("thread_id"),
@@ -325,7 +566,18 @@ func (h *Handler) handleMessageWait(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	if claimHandle != nil {
+		defer claimHandle.Rollback()
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	if !writeJSONChecked(w, http.StatusOK, res) {
+		return
+	}
+	if claimHandle != nil {
+		claimHandle.Commit()
+	}
 }
 
 // Project current active agents with operational presence fields while omitting

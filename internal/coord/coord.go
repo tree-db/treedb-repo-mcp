@@ -1,6 +1,7 @@
 package coord
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -66,7 +67,10 @@ type MessageRecord struct {
 	FromSessionLower   string           `json:"from_session_lower,omitempty"`
 	ToAgentID          string           `json:"to_agent_id"`
 	ToLower            string           `json:"to_lower,omitempty"`
+	ToSessionID        string           `json:"to_session_id,omitempty"`
+	ToSessionLower     string           `json:"to_session_lower,omitempty"`
 	Broadcast          bool             `json:"broadcast,omitempty"`
+	RecipientIDKeys    []string         `json:"recipient_id_keys,omitempty"`
 	Subject            string           `json:"subject,omitempty"`
 	Body               string           `json:"body"`
 	Truncated          bool             `json:"truncated,omitempty"`
@@ -95,15 +99,20 @@ type MessageRecord struct {
 
 // InboxOptions filters agent_message(action="inbox").
 type InboxOptions struct {
-	AgentID        string `json:"agent_id"`
-	SessionID      string `json:"session_id,omitempty"`
-	Repo           string `json:"repo,omitempty"`
-	TaskRef        string `json:"task_ref,omitempty"`
-	ThreadID       string `json:"thread_id,omitempty"`
-	Priority       string `json:"priority,omitempty"`
-	UnreadOnly     *bool  `json:"unread_only,omitempty"` // default true
-	IncludeExpired bool   `json:"include_expired,omitempty"`
-	Limit          int    `json:"limit,omitempty"`
+	AgentID         string `json:"agent_id"`
+	SessionID       string `json:"session_id,omitempty"`
+	Repo            string `json:"repo,omitempty"`
+	TaskRef         string `json:"task_ref,omitempty"`
+	ThreadID        string `json:"thread_id,omitempty"`
+	Priority        string `json:"priority,omitempty"`
+	AfterID          string `json:"after_id,omitempty"`
+	OldestFirst      bool   `json:"oldest_first,omitempty"`
+	UnreadOnly       *bool  `json:"unread_only,omitempty"` // default true
+	UndeliveredOnly  bool   `json:"undelivered_only,omitempty"`
+	IncludeExpired   bool   `json:"include_expired,omitempty"`
+	IncludeEmptyRepo bool   `json:"include_empty_repo,omitempty"`
+	SkipUnreadCount  bool   `json:"skip_unread_count,omitempty"`
+	Limit            int    `json:"limit,omitempty"`
 }
 
 // InboxResponse is returned by Inbox.
@@ -115,15 +124,16 @@ type InboxResponse struct {
 
 // MessageListOptions filters ListMessages (owner dashboard / fleet inspection).
 type MessageListOptions struct {
-	AgentID        string
-	Repo           string
-	TaskRef        string
-	ThreadID       string
-	Priority       string
-	Query          string
-	SinceUnix      int64
-	IncludeExpired bool
-	Limit          int
+	AgentID              string
+	Repo                 string
+	TaskRef              string
+	ThreadID             string
+	Priority             string
+	Query                string
+	SinceUnix            int64
+	IncludeExpired       bool
+	ExcludeSessionPinned bool
+	Limit                int
 }
 
 // AckInput marks one or more messages read by AgentID.
@@ -331,15 +341,44 @@ type SessionSummary struct {
 	TurnCount    int      `json:"turn_count"`
 }
 
+const maxPendingLiveDelivered = 4096
+
+type liveDeliveryMarker struct {
+	expiresAt int64
+	byAgent   map[string]int64
+	bySession map[string]int64
+}
+
 // Service implements durable agent messaging, cooperative heartbeat leases,
 // override auditing, and standalone activity tracking on top of TreeDB collections.
 type Service struct {
-	manager  *collections.CollectionManager
-	flushFn  func() error
-	readOnly bool
+	manager              *collections.CollectionManager
+	flushFn              func() error
+	prGatePutMarkerFn    func(key, raw []byte) error
+	markDeliveredPutFn   func(key, raw []byte) error
+	rollbackPutFn        func(key, raw []byte) error
+	flushManagerFn         func() error
+	inboxDecodedCount      atomic.Int64
+	inboxIndexVisitedCount atomic.Int64
+	waitBeforeClaimFn     func()
+	waitBeforeClaimMsgsFn func([]MessageRecord)
+	waitBeforeLiveRecvFn  func()
+	waitAfterInboxFn     func()
+	deliveryRollbackCh          chan struct{}
+	deliveryRollbackGen         uint64
+	deliveryRollbackEvictedGen  uint64
+	deliveryRollbackGenByTarget map[claimedDeliveryTarget]uint64
+	inFlightClaims              map[claimedDeliveryTarget]map[string]inFlightClaimEntry
+	inFlightWaitCh              map[claimedDeliveryTarget]chan struct{}
+	pendingClaimRollbacks       map[claimedDeliveryTarget]map[string]struct{}
+	activeSSEClaims             int
+	pendingLiveDelivered           map[string]liveDeliveryMarker
+	pendingLiveDeliveredRecipients int
+	readOnly             bool
 
-	msgCol           *collections.Collection
-	leaseCol         *collections.Collection
+	msgCol                            *collections.Collection
+	recipientIDKeysBackfillIncomplete atomic.Bool
+	leaseCol                          *collections.Collection
 	turnCol          *collections.Collection
 	presenceCol      *collections.Collection
 	computeHostCol   *collections.Collection
@@ -605,9 +644,11 @@ func (s *Service) ensureCollections() error {
 			Indexes: []collections.IndexDefinition{
 				{Name: "to_agent_id", Field: "to_agent_id", ValueType: collections.IndexValueString},
 				{Name: "to_lower", Field: "to_lower", ValueType: collections.IndexValueString},
+				{Name: "to_session_lower", Field: "to_session_lower", ValueType: collections.IndexValueString},
 				{Name: "from_agent_id", Field: "from_agent_id", ValueType: collections.IndexValueString},
 				{Name: "from_lower", Field: "from_lower", ValueType: collections.IndexValueString},
 				{Name: "broadcast", Field: "broadcast", ValueType: collections.IndexValueBool},
+				{Name: "recipient_id_keys", Field: "recipient_id_keys", ValueType: collections.IndexValueString, MultiKey: true},
 				{Name: "repo", Field: "repo", ValueType: collections.IndexValueString},
 				{Name: "repo_lower", Field: "repo_lower", ValueType: collections.IndexValueString},
 				{Name: "priority", Field: "priority", ValueType: collections.IndexValueString},
@@ -820,6 +861,9 @@ func (s *Service) flushUnlocked() error {
 // flushManagerOnlyUnlocked flushes TreeDB collections without running a full
 // checkpoint callback and without holding s.mu.
 func (s *Service) flushManagerOnlyUnlocked() error {
+	if s != nil && s.flushManagerFn != nil {
+		return s.flushManagerFn()
+	}
 	s.closeMu.RLock()
 	defer s.closeMu.RUnlock()
 	if s.closed || s.manager == nil {
@@ -830,6 +874,11 @@ func (s *Service) flushManagerOnlyUnlocked() error {
 	unlockFence := s.lockWriteFence()
 	defer unlockFence()
 	return s.flushManagerAllWithRetry()
+}
+
+// ReadOnly reports whether the coordination service is backed by a read-only store.
+func (s *Service) ReadOnly() bool {
+	return s != nil && s.readOnly
 }
 
 func newID(prefix string, now time.Time) string {
@@ -1370,6 +1419,9 @@ func messageMatchesIdentity(rec MessageRecord, canonSessionLower string, aliasLo
 		// Suppress self-broadcasts from the same agent or any alias sharing the same canonical session.
 		return !isFromSameIdentity(rec, canonSessionLower, aliasLowers)
 	}
+	if targetSess := strings.ToLower(strings.TrimSpace(rec.ToSessionID)); targetSess != "" {
+		return canonSessionLower != "" && canonSessionLower == targetSess
+	}
 	toLow := strings.ToLower(strings.TrimSpace(rec.ToAgentID))
 	if _, ok := aliasLowers[toLow]; ok {
 		return true
@@ -1378,6 +1430,18 @@ func messageMatchesIdentity(rec MessageRecord, canonSessionLower string, aliasLo
 		return true
 	}
 	return false
+}
+
+// messageMatchesSessionRequest enforces explicit canonical session matching for
+// session-pinned messages (e.g. pr_gate notifications) so sessionless callers
+// sharing an agent_id neither read nor count another session's pinned messages.
+func messageMatchesSessionRequest(rec MessageRecord, explicitReqSess, canonSessionLower string, aliasLowers map[string]struct{}) bool {
+	if targetSess := strings.ToLower(strings.TrimSpace(rec.ToSessionID)); targetSess != "" {
+		if explicitReqSess == "" || explicitReqSess != targetSess {
+			return false
+		}
+	}
+	return messageMatchesIdentity(rec, canonSessionLower, aliasLowers)
 }
 
 func isUnreadForIdentity(rec MessageRecord, canonSessionLower string, aliasLowers map[string]struct{}) bool {
@@ -1440,13 +1504,25 @@ func isUnreadForAgent(rec MessageRecord, agentLower string) bool {
 }
 
 // Inbox returns messages addressed to opts.AgentID (and any canonical session aliases, including broadcasts).
-func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, error) {
+func (s *Service) Inbox(ctx context.Context, opts InboxOptions) (InboxResponse, error) {
+	res, _, err := s.inboxDetailed(ctx, opts)
+	return res, err
+}
+
+// InboxDetailed returns the inbox response together with a completeness flag
+// indicating whether every scanned message record was read and decoded without error.
+func (s *Service) InboxDetailed(ctx context.Context, opts InboxOptions) (InboxResponse, bool, error) {
+	return s.inboxDetailed(ctx, opts)
+}
+
+func (s *Service) inboxDetailed(ctx context.Context, opts InboxOptions) (InboxResponse, bool, error) {
 	if s == nil {
-		return InboxResponse{}, nil
+		return InboxResponse{}, true, nil
 	}
+	s.retryPendingClaimRollbacks()
 	agentID := trimRunes(opts.AgentID, 120)
 	if agentID == "" {
-		return InboxResponse{}, errors.New("agent_id is required for inbox")
+		return InboxResponse{}, false, errors.New("agent_id is required for inbox")
 	}
 	unreadOnly := true
 	if opts.UnreadOnly != nil {
@@ -1463,11 +1539,12 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 	taskLower := strings.ToLower(strings.TrimSpace(opts.TaskRef))
 	threadLower := strings.ToLower(strings.TrimSpace(opts.ThreadID))
 	prioLower := strings.ToLower(strings.TrimSpace(opts.Priority))
+	afterID := strings.TrimSpace(opts.AfterID)
 
 	s.mu.RLock()
 	if s.closed {
 		s.mu.RUnlock()
-		return InboxResponse{AgentID: agentID}, nil
+		return InboxResponse{AgentID: agentID}, false, nil
 	}
 	nowUnix := s.now().Unix()
 	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, opts.SessionID)
@@ -1475,37 +1552,30 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 	var all []MessageRecord
 	unreadTotal := 0
 	var candidates []MessageRecord
-	if ids, ok := s.findMessageIDsForIdentityLocked(aliasLowers, canonSessionLower); ok {
-		candidates, _ = s.loadMessagesByIDsLocked(ids)
-	} else {
-		s.stats.recordFullScan()
-		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
-			var rec MessageRecord
-			if DecodeMessageRecord(doc, &rec) == nil {
-				candidates = append(candidates, rec)
-			}
-			return nil
-		})
+	complete := true
+	oldestFirst := opts.OldestFirst || afterID != ""
+	explicitReqSess := ""
+	if isCanonicalSessionID(opts.SessionID) {
+		explicitReqSess = strings.ToLower(strings.TrimSpace(opts.SessionID))
 	}
-	s.mu.RUnlock()
-	for _, rec := range candidates {
+	matchAndAppend := func(rec MessageRecord, checkPendingInLocked bool) {
 		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
-			continue
+			return
 		}
-		if !messageMatchesIdentity(rec, canonSessionLower, aliasLowers) {
-			continue
+		if !messageMatchesSessionRequest(rec, explicitReqSess, canonSessionLower, aliasLowers) {
+			return
 		}
-		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {
-			continue
+		if len(repoKeys) > 0 && !(opts.IncludeEmptyRepo && strings.TrimSpace(rec.Repo) == "") && !s.repoMatchesKeys(rec.Repo, repoKeys) {
+			return
 		}
 		if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
-			continue
+			return
 		}
 		if threadLower != "" && strings.ToLower(rec.ThreadID) != threadLower {
-			continue
+			return
 		}
 		if prioLower != "" && strings.ToLower(rec.Priority) != prioLower {
-			continue
+			return
 		}
 		unread := isUnreadForIdentity(rec, canonSessionLower, aliasLowers)
 		rec.Unread = unread
@@ -1513,12 +1583,143 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 			unreadTotal++
 		}
 		if unreadOnly && !unread {
-			continue
+			return
+		}
+		if afterID != "" && rec.ID <= afterID {
+			return
+		}
+		if opts.UndeliveredOnly {
+			if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) {
+				return
+			}
+			if checkPendingInLocked && (s.isPendingLiveDeliveredLocked(rec.ID, canonSessionLower, aliasLowers, nowUnix) || s.isInFlightClaimedLocked(rec.ID, canonSessionLower, aliasLowers)) {
+				return
+			}
 		}
 		all = append(all, rec)
 	}
 
+	if opts.SkipUnreadCount && oldestFirst && limit > 0 && s.msgCol != nil && len(aliasLowers)+len(canonSessionLower) > 0 && !s.recipientIDKeysBackfillIncomplete.Load() && collectionHasIndex(s.msgCol, "recipient_id_keys") {
+		if resp, ok, c := s.inboxOldestFirstBoundedLocked(agentID, opts, explicitReqSess, canonSessionLower, aliasLowers, repoKeys, taskLower, threadLower, prioLower, unreadOnly, afterID, nowUnix, limit); ok {
+			s.mu.RUnlock()
+			return resp, c, nil
+		}
+	}
+	if ids, ok := s.findMessageIDsForIdentityLocked(aliasLowers, canonSessionLower); ok {
+		if afterID != "" {
+			filtered := make([][]byte, 0, len(ids))
+			for _, id := range ids {
+				if string(id) <= afterID {
+					continue
+				}
+				filtered = append(filtered, id)
+			}
+			ids = filtered
+		}
+		if opts.SkipUnreadCount && oldestFirst && limit > 0 {
+			// Message IDs are monotonic unix-nano hex strings, so sorting IDs
+			// before decoding lets oldest-first paging stop at limit in O(limit)
+			// instead of decoding the entire remaining backlog.
+			sort.Slice(ids, func(i, j int) bool {
+				return bytes.Compare(ids[i], ids[j]) < 0
+			})
+			if s.msgCol == nil {
+				complete = false
+			} else if len(ids) > 0 {
+				reader, rErr := doccodec.NewReader(s.msgCol)
+				if rErr != nil {
+					complete = false
+				} else {
+					var buf []byte
+					for _, id := range ids {
+						raw, nextBuf, found, gErr := reader.GetIntoJSON(id, buf)
+						buf = nextBuf
+						if gErr != nil {
+							complete = false
+							continue
+						}
+						if !found || len(raw) == 0 {
+							continue
+						}
+						s.inboxDecodedCount.Add(1)
+						var rec MessageRecord
+						if DecodeMessageRecord(raw, &rec) != nil {
+							complete = false
+							continue
+						}
+						matchAndAppend(rec, true)
+						if len(all) >= limit {
+							break
+						}
+					}
+					_ = reader.Close()
+				}
+			}
+			s.mu.RUnlock()
+			sort.Slice(all, func(i, j int) bool {
+				if all[i].CreatedAt != all[j].CreatedAt {
+					return all[i].CreatedAt < all[j].CreatedAt
+				}
+				return all[i].ID < all[j].ID
+			})
+			if len(all) > limit {
+				all = all[:limit]
+			}
+			return InboxResponse{
+				AgentID:     agentID,
+				UnreadCount: unreadTotal,
+				Messages:    all,
+			}, complete, nil
+		}
+		candidates, complete = s.loadMessagesByIDsLocked(ids)
+		s.inboxDecodedCount.Add(int64(len(candidates)))
+	} else {
+		s.stats.recordFullScan()
+		scanErr := forEachDoc(s.msgCol, func(key, doc []byte) error {
+			if afterID != "" && string(key) <= afterID {
+				return nil
+			}
+			s.inboxDecodedCount.Add(1)
+			var rec MessageRecord
+			if DecodeMessageRecord(doc, &rec) != nil {
+				complete = false
+				return nil
+			}
+			candidates = append(candidates, rec)
+			return nil
+		})
+		if scanErr != nil {
+			complete = false
+		}
+	}
+	var pendingDeliveredIDs map[string]struct{}
+	if opts.UndeliveredOnly && (len(s.pendingLiveDelivered) > 0 || len(s.inFlightClaims) > 0) {
+		for _, m := range candidates {
+			if s.isPendingLiveDeliveredLocked(m.ID, canonSessionLower, aliasLowers, nowUnix) || s.isInFlightClaimedLocked(m.ID, canonSessionLower, aliasLowers) {
+				if pendingDeliveredIDs == nil {
+					pendingDeliveredIDs = make(map[string]struct{})
+				}
+				pendingDeliveredIDs[m.ID] = struct{}{}
+			}
+		}
+	}
+	s.mu.RUnlock()
+	for _, rec := range candidates {
+		if opts.UndeliveredOnly {
+			if _, pending := pendingDeliveredIDs[rec.ID]; pending {
+				continue
+			}
+		}
+		matchAndAppend(rec, false)
+	}
+
 	sort.Slice(all, func(i, j int) bool {
+		if oldestFirst {
+			if all[i].CreatedAt != all[j].CreatedAt {
+				return all[i].CreatedAt < all[j].CreatedAt
+			}
+			return all[i].ID < all[j].ID
+		}
 		if all[i].CreatedAt != all[j].CreatedAt {
 			return all[i].CreatedAt > all[j].CreatedAt
 		}
@@ -1531,7 +1732,7 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 		AgentID:     agentID,
 		UnreadCount: unreadTotal,
 		Messages:    all,
-	}, nil
+	}, complete, nil
 }
 
 func (s *Service) countUnreadLocked(agentID string, nowUnix int64) int {
@@ -1539,11 +1740,19 @@ func (s *Service) countUnreadLocked(agentID string, nowUnix int64) int {
 }
 
 func (s *Service) countUnreadForSessionLocked(agentID, sessionID string, nowUnix int64) int {
+	return s.countUnreadForCallerSessionLocked(agentID, sessionID, sessionID, nowUnix)
+}
+
+func (s *Service) countUnreadForCallerSessionLocked(agentID, effectiveSessionID, explicitSessionID string, nowUnix int64) int {
 	agentLower := strings.ToLower(strings.TrimSpace(agentID))
 	if agentLower == "" || s.msgCol == nil {
 		return 0
 	}
-	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, sessionID)
+	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, effectiveSessionID)
+	explicitReqSess := ""
+	if isCanonicalSessionID(explicitSessionID) {
+		explicitReqSess = strings.ToLower(strings.TrimSpace(explicitSessionID))
+	}
 	count := 0
 	var candidates []MessageRecord
 	if ids, ok := s.findMessageIDsForIdentityLocked(aliasLowers, canonSessionLower); ok {
@@ -1562,7 +1771,7 @@ func (s *Service) countUnreadForSessionLocked(agentID, sessionID string, nowUnix
 		if rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
 			continue
 		}
-		if messageMatchesIdentity(rec, canonSessionLower, aliasLowers) && isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
+		if messageMatchesSessionRequest(rec, explicitReqSess, canonSessionLower, aliasLowers) && isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
 			count++
 		}
 	}
@@ -1665,6 +1874,9 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 
 	var out []MessageRecord
 	for _, rec := range candidates {
+		if opts.ExcludeSessionPinned && strings.TrimSpace(rec.ToSessionID) != "" {
+			continue
+		}
 		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
 			continue
 		}
@@ -1749,7 +1961,11 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 			return
 		}
 		nowUnix := s.now().Unix()
-		canonSessionLower, _ := s.resolveSessionIdentityLocked(agentID, in.SessionID)
+		canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, in.SessionID)
+		explicitReqSess := ""
+		if isCanonicalSessionID(in.SessionID) {
+			explicitReqSess = strings.ToLower(strings.TrimSpace(in.SessionID))
+		}
 
 		res = AckResult{AgentID: agentID}
 		for _, id := range ids {
@@ -1765,6 +1981,10 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 			}
 			var rec MessageRecord
 			if dErr := DecodeMessageRecord(raw, &rec); dErr != nil {
+				res.Missing = append(res.Missing, id)
+				continue
+			}
+			if strings.TrimSpace(rec.ToSessionID) != "" && !messageMatchesSessionRequest(rec, explicitReqSess, canonSessionLower, aliasLowers) {
 				res.Missing = append(res.Missing, id)
 				continue
 			}
@@ -1799,7 +2019,11 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 				}
 				changed = true
 			}
+			s.clearPendingLiveDeliveredIdentityLocked(id, canonSessionLower, agentLower)
 			res.Acked = append(res.Acked, id)
+		}
+		if len(s.pendingLiveDelivered) > 0 {
+			s.prunePendingLiveDeliveredLocked(nowUnix)
 		}
 		if changed && s.presence != nil {
 			s.presence.msgSeq.Add(1)
@@ -1987,7 +2211,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 							"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before renewing.",
 							len(conflicts), effRepo,
 						),
-						UnreadMessages: s.countUnreadForSessionLocked(agentID, effSess, nowUnix),
+						UnreadMessages: s.countUnreadForCallerSessionLocked(agentID, effSess, in.SessionID, nowUnix),
 					}
 					return
 				}
@@ -2029,7 +2253,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 					Acquired:       true,
 					Renewed:        true,
 					Lease:          &hydrated,
-					UnreadMessages: s.countUnreadForSessionLocked(agentID, effSess, nowUnix),
+					UnreadMessages: s.countUnreadForCallerSessionLocked(agentID, effSess, in.SessionID, nowUnix),
 				}
 				needFlush = true
 				return
@@ -2306,7 +2530,7 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 					"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before renewing.",
 					len(conflicts), rec.Repo,
 				),
-				UnreadMessages: s.countUnreadForSessionLocked(agentID, effSess, nowUnix),
+				UnreadMessages: s.countUnreadForCallerSessionLocked(agentID, effSess, in.SessionID, nowUnix),
 			}
 			return
 		}
@@ -2352,7 +2576,7 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 			OK:             true,
 			Renewed:        true,
 			Lease:          &hydrated,
-			UnreadMessages: s.countUnreadForSessionLocked(agentID, effSess, nowUnix),
+			UnreadMessages: s.countUnreadForCallerSessionLocked(agentID, effSess, in.SessionID, nowUnix),
 		}
 		needFlush = true
 	}()

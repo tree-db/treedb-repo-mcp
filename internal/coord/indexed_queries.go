@@ -1,7 +1,9 @@
 package coord
 
 import (
+	"encoding/hex"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
@@ -266,6 +268,7 @@ func populateMessageLowerFields(rec *MessageRecord) bool {
 	fl := strings.ToLower(strings.TrimSpace(rec.FromAgentID))
 	fsl := strings.ToLower(strings.TrimSpace(rec.FromSessionID))
 	tl := strings.ToLower(strings.TrimSpace(rec.ToAgentID))
+	tsl := strings.ToLower(strings.TrimSpace(rec.ToSessionID))
 	rl := strings.ToLower(strings.TrimSpace(rec.Repo))
 	thl := strings.ToLower(strings.TrimSpace(rec.ThreadID))
 	if rec.FromLower != fl {
@@ -280,6 +283,10 @@ func populateMessageLowerFields(rec *MessageRecord) bool {
 		rec.ToLower = tl
 		changed = true
 	}
+	if rec.ToSessionLower != tsl {
+		rec.ToSessionLower = tsl
+		changed = true
+	}
 	if rec.RepoLower != rl {
 		rec.RepoLower = rl
 		changed = true
@@ -288,7 +295,36 @@ func populateMessageLowerFields(rec *MessageRecord) bool {
 		rec.ThreadLower = thl
 		changed = true
 	}
+	wantKeys := messageRecipientIDKeys(*rec)
+	if !stringSlicesEqual(rec.RecipientIDKeys, wantKeys) {
+		rec.RecipientIDKeys = wantKeys
+		changed = true
+	}
 	return changed
+}
+
+func recipientIDKeyPrefix(kind, value string) string {
+	if kind == "b" {
+		return "b::"
+	}
+	return kind + ":" + hex.EncodeToString([]byte(value)) + ":"
+}
+
+func messageRecipientIDKeys(rec MessageRecord) []string {
+	if rec.ID == "" {
+		return nil
+	}
+	var keys []string
+	if rec.ToLower != "" {
+		keys = append(keys, recipientIDKeyPrefix("t", rec.ToLower)+rec.ID)
+	}
+	if rec.ToSessionLower != "" {
+		keys = append(keys, recipientIDKeyPrefix("s", rec.ToSessionLower)+rec.ID)
+	}
+	if rec.Broadcast {
+		keys = append(keys, recipientIDKeyPrefix("b", "")+rec.ID)
+	}
+	return keys
 }
 
 func populateLeaseLowerFields(rec *LeaseRecord) bool {
@@ -324,24 +360,66 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 		raw []byte
 	}
 	if s.msgCol != nil {
-		var updates []upd
-		if err := forEachDoc(s.msgCol, func(id, doc []byte) error {
-			var rec MessageRecord
-			if DecodeMessageRecord(doc, &rec) == nil && populateMessageLowerFields(&rec) {
-				if raw, err := jsoncodec.Marshal(rec); err == nil {
-					updates = append(updates, upd{id: append([]byte(nil), id...), raw: raw})
+		const backfillBatchSize = 256
+		reader, rErr := doccodec.NewReader(s.msgCol)
+		if rErr != nil {
+			s.recipientIDKeysBackfillIncomplete.Store(true)
+			return fmt.Errorf("backfill %s reader: %w", ColAgentMessages, rErr)
+		}
+		incomplete := false
+		var afterID []byte
+		for {
+			var updates []upd
+			var lastID []byte
+			more, err := s.msgCol.ScanDocumentsAfterFunc(afterID, backfillBatchSize, func(docRec collections.DocumentRecord) (bool, error) {
+				lastID = append(lastID[:0], docRec.ID...)
+				if len(docRec.Document) == 0 {
+					return true, nil
 				}
+				doc, mErr := reader.JSON(docRec.Document)
+				if mErr != nil {
+					incomplete = true
+					return true, nil
+				}
+				var rec MessageRecord
+				if dErr := DecodeMessageRecord(doc, &rec); dErr != nil {
+					incomplete = true
+					return true, nil
+				}
+				if rec.ID == "" {
+					rec.ID = string(docRec.ID)
+				}
+				if populateMessageLowerFields(&rec) {
+					raw, eErr := jsoncodec.Marshal(rec)
+					if eErr != nil {
+						incomplete = true
+						return true, nil
+					}
+					updates = append(updates, upd{id: append([]byte(nil), docRec.ID...), raw: raw})
+				}
+				return true, nil
+			})
+			if err != nil {
+				_ = reader.Close()
+				s.recipientIDKeysBackfillIncomplete.Store(true)
+				return fmt.Errorf("backfill %s: %w", ColAgentMessages, err)
 			}
-			return nil
-		}); err != nil {
-			return fmt.Errorf("backfill %s: %w", ColAgentMessages, err)
-		}
-		for _, u := range updates {
-			if err := s.putDoc(s.msgCol, u.id, u.raw); err != nil {
-				return err
+			for _, u := range updates {
+				if err := s.putDoc(s.msgCol, u.id, u.raw); err != nil {
+					_ = reader.Close()
+					s.recipientIDKeysBackfillIncomplete.Store(true)
+					return err
+				}
+				changed = true
 			}
-			changed = true
+			updates = nil
+			if !more || len(lastID) == 0 || string(lastID) <= string(afterID) {
+				break
+			}
+			afterID = append(afterID[:0], lastID...)
 		}
+		_ = reader.Close()
+		s.recipientIDKeysBackfillIncomplete.Store(incomplete)
 	}
 	if s.leaseCol != nil {
 		var updates []upd
@@ -525,6 +603,15 @@ func (s *Service) findMessageIDsForIdentityLocked(aliasLowers map[string]struct{
 				sets = append(sets, ids)
 			}
 		}
+		if collectionHasIndex(s.msgCol, "to_session_lower") {
+			ids, err := s.msgCol.FindByIndexValue("to_session_lower", canonSessionLower)
+			if err != nil {
+				return nil, false
+			}
+			if len(ids) > 0 {
+				sets = append(sets, ids)
+			}
+		}
 	}
 	bcast, err := s.msgCol.FindByIndexValue("broadcast", true)
 	if err != nil {
@@ -546,6 +633,215 @@ func (s *Service) findMessageIDsForAgentLocked(agentID string) ([][]byte, bool) 
 		return nil, false
 	}
 	return s.findMessageIDsForIdentityLocked(map[string]struct{}{low: {}}, "")
+}
+
+type messageIndexStream struct {
+	prefix        string
+	lastScannedID string
+	buf           []string
+	pos           int
+	eof           bool
+}
+
+func (s *Service) messageIndexStreamsLocked(aliasLowers map[string]struct{}, canonSessionLower, afterID string) []messageIndexStream {
+	streams := make([]messageIndexStream, 0, len(aliasLowers)+2)
+	for low := range aliasLowers {
+		if low == "" {
+			continue
+		}
+		streams = append(streams, messageIndexStream{prefix: recipientIDKeyPrefix("t", low), lastScannedID: afterID})
+	}
+	if canonSessionLower != "" {
+		if _, dup := aliasLowers[canonSessionLower]; !dup {
+			streams = append(streams, messageIndexStream{prefix: recipientIDKeyPrefix("t", canonSessionLower), lastScannedID: afterID})
+		}
+		streams = append(streams, messageIndexStream{prefix: recipientIDKeyPrefix("s", canonSessionLower), lastScannedID: afterID})
+	}
+	streams = append(streams, messageIndexStream{prefix: recipientIDKeyPrefix("b", ""), lastScannedID: afterID})
+	return streams
+}
+
+func (s *Service) scanRecipientIDKeyChunkLocked(prefix, afterID string, chunkSize int) ([]string, bool, bool) {
+	if s.msgCol == nil {
+		return nil, false, false
+	}
+	lowerVal := prefix
+	if afterID != "" {
+		lowerVal = prefix + afterID
+	}
+	var out []string
+	trunc, err := s.msgCol.ScanIndexRange("recipient_id_keys", collections.IndexRangeOptions{
+		Lower:     collections.IndexRangeBound{Value: lowerVal, Inclusive: false},
+		Upper:     collections.IndexRangeBound{Value: prefix + "~", Inclusive: false},
+		Limit:     chunkSize,
+		BorrowIDs: true,
+	}, func(id []byte) (bool, error) {
+		s.inboxIndexVisitedCount.Add(1)
+		out = append(out, string(id))
+		return true, nil
+	})
+	if err != nil {
+		return nil, false, false
+	}
+	return out, trunc, true
+}
+
+func (s *Service) inboxOldestFirstBoundedLocked(
+	agentID string,
+	opts InboxOptions,
+	explicitReqSess string,
+	canonSessionLower string,
+	aliasLowers map[string]struct{},
+	repoKeys []string,
+	taskLower, threadLower, prioLower string,
+	unreadOnly bool,
+	afterID string,
+	nowUnix int64,
+	limit int,
+) (InboxResponse, bool, bool) {
+	streams := s.messageIndexStreamsLocked(aliasLowers, canonSessionLower, afterID)
+	if len(streams) == 0 {
+		return InboxResponse{}, false, false
+	}
+	reader, rErr := doccodec.NewReader(s.msgCol)
+	if rErr != nil {
+		return InboxResponse{}, false, false
+	}
+	defer func() { _ = reader.Close() }()
+
+	chunkSize := limit * 2
+	if chunkSize < 16 {
+		chunkSize = 16
+	}
+	if chunkSize > 256 {
+		chunkSize = 256
+	}
+
+	var all []MessageRecord
+	unreadTotal := 0
+	complete := true
+	var buf []byte
+	lastYieldedID := ""
+	recordedStats := false
+
+	for len(all) < limit {
+		for i := range streams {
+			if streams[i].eof || streams[i].pos < len(streams[i].buf) {
+				continue
+			}
+			ids, trunc, ok := s.scanRecipientIDKeyChunkLocked(streams[i].prefix, streams[i].lastScannedID, chunkSize)
+			if !ok {
+				return InboxResponse{}, false, false
+			}
+			streams[i].buf = ids
+			streams[i].pos = 0
+			if len(ids) > 0 {
+				streams[i].lastScannedID = ids[len(ids)-1]
+			}
+			if !trunc || len(ids) == 0 {
+				streams[i].eof = true
+			}
+		}
+		if !recordedStats {
+			s.stats.recordIndexed(ColAgentMessages, "recipient_id_keys")
+			recordedStats = true
+		}
+
+		bestIdx := -1
+		bestID := ""
+		for i := range streams {
+			if streams[i].pos >= len(streams[i].buf) {
+				continue
+			}
+			cand := streams[i].buf[streams[i].pos]
+			if bestIdx == -1 || cand < bestID {
+				bestIdx = i
+				bestID = cand
+			}
+		}
+		if bestIdx == -1 {
+			break
+		}
+		streams[bestIdx].pos++
+		if streams[bestIdx].pos >= len(streams[bestIdx].buf) {
+			streams[bestIdx].buf = nil
+			streams[bestIdx].pos = 0
+		}
+
+		if lastYieldedID != "" && bestID == lastYieldedID {
+			continue
+		}
+		lastYieldedID = bestID
+
+		raw, nextBuf, found, gErr := reader.GetIntoJSON([]byte(bestID), buf)
+		buf = nextBuf
+		if gErr != nil {
+			complete = false
+			continue
+		}
+		if !found || len(raw) == 0 {
+			continue
+		}
+		s.inboxDecodedCount.Add(1)
+		var rec MessageRecord
+		if DecodeMessageRecord(raw, &rec) != nil {
+			complete = false
+			continue
+		}
+		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
+			continue
+		}
+		if !messageMatchesSessionRequest(rec, explicitReqSess, canonSessionLower, aliasLowers) {
+			continue
+		}
+		if len(repoKeys) > 0 && !(opts.IncludeEmptyRepo && strings.TrimSpace(rec.Repo) == "") && !s.repoMatchesKeys(rec.Repo, repoKeys) {
+			continue
+		}
+		if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
+			continue
+		}
+		if threadLower != "" && strings.ToLower(rec.ThreadID) != threadLower {
+			continue
+		}
+		if prioLower != "" && strings.ToLower(rec.Priority) != prioLower {
+			continue
+		}
+		unread := isUnreadForIdentity(rec, canonSessionLower, aliasLowers)
+		rec.Unread = unread
+		if unread {
+			unreadTotal++
+		}
+		if unreadOnly && !unread {
+			continue
+		}
+		if afterID != "" && rec.ID <= afterID {
+			continue
+		}
+		if opts.UndeliveredOnly {
+			if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) {
+				continue
+			}
+			if s.isPendingLiveDeliveredLocked(rec.ID, canonSessionLower, aliasLowers, nowUnix) || s.isInFlightClaimedLocked(rec.ID, canonSessionLower, aliasLowers) {
+				continue
+			}
+		}
+		all = append(all, rec)
+	}
+
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].CreatedAt != all[j].CreatedAt {
+			return all[i].CreatedAt < all[j].CreatedAt
+		}
+		return all[i].ID < all[j].ID
+	})
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	return InboxResponse{
+		AgentID:     agentID,
+		UnreadCount: unreadTotal,
+		Messages:    all,
+	}, true, complete
 }
 
 func (s *Service) loadMessagesByIDsLocked(ids [][]byte) ([]MessageRecord, bool) {

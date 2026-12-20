@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/csv"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -87,6 +88,7 @@ type Handler struct {
 
 	slowHTTPThreshold    time.Duration
 	slowHTTPThresholdSet bool
+	beforeSSESubscribeFn func(cursor string)
 	slowLogf             func(string, ...any)
 
 	overviewCache overviewSWRStore
@@ -1006,6 +1008,31 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = jsoncodec.NewEncoder(w).Encode(v)
+}
+
+func writeJSONChecked(w http.ResponseWriter, status int, v any) bool {
+	raw, err := jsoncodec.Marshal(v)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"failed to encode response"}`))
+		return false
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	if _, err := w.Write(raw); err != nil {
+		return false
+	}
+	if f, ok := w.(interface{ Flush() error }); ok {
+		if err := f.Flush(); err != nil {
+			return false
+		}
+	} else if fErr := http.NewResponseController(w).Flush(); fErr != nil && !errors.Is(fErr, http.ErrNotSupported) {
+		return false
+	}
+	return true
 }
 
 func parseWindowParam(raw string) (string, time.Duration) {

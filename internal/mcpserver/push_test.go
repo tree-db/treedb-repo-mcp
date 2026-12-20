@@ -17,6 +17,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
 	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/mcpserver"
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
@@ -1511,5 +1512,815 @@ func TestPiHarnessClassificationAndWatcherOfflineNudge(t *testing.T) {
 	wantFBDefault := fmt.Sprintf("[WATCHER OFFLINE: arm watch_messages.py --agent-id fallback-default-agent --session-id %s --once --no-replay with IsDaemon=true]", piSess)
 	if got := findWatcherNudge(fbDefaultBlocks); got != wantFBDefault {
 		t.Fatalf("fallback default register_turn nudge = %q, want %q", got, wantFBDefault)
+	}
+}
+
+func TestHandleMCPStream_DeferredRebindResumesBeyond32BufferedWithoutOvertake(t *testing.T) {
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-mcp-rebind55"
+	const canonSess = "sess-mcp-rebind55"
+	const mcpSess = "mcp_deferred_rebind55"
+
+	seed, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	// Open deferred-bind GET /mcp SSE stream BEFORE binding agent identity.
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp?repo="+repo+"&after_id="+seed.ID, nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseReq.Header.Set("Mcp-Session-Id", mcpSess)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	sc := bufio.NewScanner(sseResp.Body)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	// Wait for ": connected" comment frame so subscription is registered before bind.
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), ": connected ") {
+			break
+		}
+	}
+
+	var want []string
+	for i := 0; i < 55; i++ {
+		m, sErr := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "sender", ToAgentID: agentID, Repo: repo,
+			Subject: fmt.Sprintf("msg-%02d", i), Body: "backlog",
+		})
+		if sErr != nil {
+			t.Fatalf("SendMessage %d: %v", i, sErr)
+		}
+		want = append(want, m.ID)
+	}
+
+	// Bind session via POST /mcp -> triggers RebindSessionPushVersioned (buffers 32 of 55 + sets backlogPending).
+	bindPayload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "agent_activity",
+			"arguments": map[string]any{
+				"agent_id":   agentID,
+				"session_id": canonSess,
+				"heartbeat":  true,
+				"repo":       repo,
+				"status":     "working",
+				"summary":    "Bind deferred stream",
+			},
+		},
+	})
+	bindReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(bindPayload))
+	bindReq.Header.Set("Content-Type", "application/json")
+	bindReq.Header.Set("Mcp-Session-Id", mcpSess)
+	bindReq.Header.Set("X-Agent-Id", agentID)
+	bindResp, err := http.DefaultClient.Do(bindReq)
+	if err != nil {
+		t.Fatalf("POST /mcp bind: %v", err)
+	}
+	_ = bindResp.Body.Close()
+
+	// Send 56th live message right after rebind; it must NOT overtake #33..#55.
+	live56, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "msg-55", Body: "live",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage live56: %v", err)
+	}
+	want = append(want, live56.ID)
+
+	gotCh := make(chan string, len(want)+8)
+	go func() {
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "id: ") {
+				gotCh <- strings.TrimPrefix(line, "id: ")
+			}
+		}
+		close(gotCh)
+	}()
+
+	var got []string
+	deadline := time.After(6 * time.Second)
+	for len(got) < len(want) {
+		select {
+		case id, ok := <-gotCh:
+			if !ok {
+				t.Fatalf("SSE stream closed early after %d/%d messages", len(got), len(want))
+			}
+			got = append(got, id)
+		case <-deadline:
+			t.Fatalf("timed out after %d/%d messages", len(got), len(want))
+		}
+	}
+	cancelSSE()
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("message[%d]: got %s want %s", i, got[i], want[i])
+		}
+	}
+}
+
+func TestHandleMCPStream_RebindResetsWatermarkForNewIdentity(t *testing.T) {
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const mcpSess = "mcp_rebind_wm_reset"
+
+	// Older unread message for identity B.
+	msgB, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: "agent-wm-b", Repo: repo, Subject: "for-b", Body: "older",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msgB: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	// Newer message for identity A.
+	msgA, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: "agent-wm-a", Repo: repo, Subject: "for-a", Body: "newer",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msgA: %v", err)
+	}
+
+	postBind := func(agentID, sessID string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "agent_activity",
+				"arguments": map[string]any{
+					"agent_id":   agentID,
+					"session_id": sessID,
+					"heartbeat":  true,
+					"repo":       repo,
+					"status":     "working",
+					"summary":    "Bind " + agentID,
+				},
+			},
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Mcp-Session-Id", mcpSess)
+		req.Header.Set("X-Agent-Id", agentID)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST bind %s: %v", agentID, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	postBind("agent-wm-a", "sess-wm-a")
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp?repo="+repo, nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseReq.Header.Set("Mcp-Session-Id", mcpSess)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	gotCh := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "id: ") {
+				gotCh <- strings.TrimPrefix(line, "id: ")
+			}
+		}
+		close(gotCh)
+	}()
+
+	// First receive msgA (setting lastWrittenID = msgA.ID > msgB.ID).
+	select {
+	case id := <-gotCh:
+		if id != msgA.ID {
+			t.Fatalf("expected msgA (%s) first, got %s", msgA.ID, id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for msgA")
+	}
+
+	// Rebind same stream to identity B -> MUST still deliver older msgB!
+	postBind("agent-wm-b", "sess-wm-b")
+	select {
+	case id := <-gotCh:
+		if id != msgB.ID {
+			t.Fatalf("expected older msgB (%s) after rebind to B, got %s", msgB.ID, id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for older msgB (%s) after rebind from A (%s)", msgB.ID, msgA.ID)
+	}
+}
+
+func TestHandleMCPStream_NoReplayFloorPreservedOnFullBufferBacklog(t *testing.T) {
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-nr-floor"
+	const sessID = "sess-nr-floor"
+
+	oldMsg, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "historical", Body: "skip",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage oldMsg: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp?agent_id="+agentID+"&session_id="+sessID+"&repo="+repo+"&deliver_unread=false", nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	sc := bufio.NewScanner(sseResp.Body)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), ": connected ") {
+			break
+		}
+	}
+
+	// Burst 40 new messages (>32 buffer) to trigger full-buffer backlogPending recovery.
+	var wantNew []string
+	for i := 0; i < 40; i++ {
+		m, sErr := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: fmt.Sprintf("new-%02d", i), Body: "keep",
+		})
+		if sErr != nil {
+			t.Fatalf("SendMessage new %d: %v", i, sErr)
+		}
+		wantNew = append(wantNew, m.ID)
+	}
+
+	gotCh := make(chan string, 64)
+	go func() {
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "id: ") {
+				gotCh <- strings.TrimPrefix(line, "id: ")
+			}
+		}
+		close(gotCh)
+	}()
+
+	var got []string
+	deadline := time.After(4 * time.Second)
+	for len(got) < len(wantNew) {
+		select {
+		case id, ok := <-gotCh:
+			if !ok {
+				t.Fatalf("SSE stream closed early after %d/%d messages", len(got), len(wantNew))
+			}
+			if id == oldMsg.ID {
+				t.Fatalf("deliver_unread=false MUST NOT replay historical unread message %s during backlog recovery", oldMsg.ID)
+			}
+			got = append(got, id)
+		case <-deadline:
+			t.Fatalf("timed out after %d/%d new messages", len(got), len(wantNew))
+		}
+	}
+	cancelSSE()
+	for i := range wantNew {
+		if got[i] != wantNew[i] {
+			t.Fatalf("new message[%d]: got %s want %s", i, got[i], wantNew[i])
+		}
+	}
+}
+
+func TestHandleMCPStream_NoReplayFloorPreservedWithExplicitOldCursor(t *testing.T) {
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-nr-cursor"
+	const sessID = "sess-nr-cursor"
+
+	seed, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	between, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "between", Body: "must-skip",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage between: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSSE()
+	url := ts.URL + "/mcp?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&deliver_unread=false&after_id=" + seed.ID
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, url, nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	sc := bufio.NewScanner(sseResp.Body)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), ": connected ") {
+			break
+		}
+	}
+
+	// Burst 40 new messages (>32 buffer) triggering backlogPending recovery with old explicit cursor.
+	var wantNew []string
+	for i := 0; i < 40; i++ {
+		m, sErr := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: fmt.Sprintf("new-%02d", i), Body: "keep",
+		})
+		if sErr != nil {
+			t.Fatalf("SendMessage new %d: %v", i, sErr)
+		}
+		wantNew = append(wantNew, m.ID)
+	}
+
+	gotCh := make(chan string, 64)
+	go func() {
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "id: ") {
+				gotCh <- strings.TrimPrefix(line, "id: ")
+			}
+		}
+		close(gotCh)
+	}()
+
+	var got []string
+	deadline := time.After(4 * time.Second)
+	for len(got) < len(wantNew) {
+		select {
+		case id, ok := <-gotCh:
+			if !ok {
+				t.Fatalf("SSE stream closed early after %d/%d messages", len(got), len(wantNew))
+			}
+			if id == between.ID {
+				t.Fatalf("deliver_unread=false with older explicit cursor MUST NOT replay pre-connect message %s", between.ID)
+			}
+			got = append(got, id)
+		case <-deadline:
+			t.Fatalf("timed out after %d/%d new messages", len(got), len(wantNew))
+		}
+	}
+	cancelSSE()
+	for i := range wantNew {
+		if got[i] != wantNew[i] {
+			t.Fatalf("new message[%d]: got %s want %s", i, got[i], wantNew[i])
+		}
+	}
+}
+
+func TestHandleMCPStream_IncompleteBacklogRetriesWithoutLiveOvertake(t *testing.T) {
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-inc-mcp-sse"
+	const sessID = "sess-inc-mcp-sse"
+
+	msg1, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "m1", Body: "first",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+	msgCol, err := memStore.Manager().OpenCollection(coord.ColAgentMessages)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	origRaw, err := doccodec.GetJSON(msgCol, []byte(msg1.ID))
+	if err != nil || len(origRaw) == 0 {
+		t.Fatalf("GetJSON msg1: len=%d err=%v", len(origRaw), err)
+	}
+	origCopy := append([]byte(nil), origRaw...)
+	corruptRaw := []byte(strings.Replace(string(origRaw), `"subject":"m1"`, `"subject":12345`, 1))
+	if string(corruptRaw) == string(origRaw) {
+		t.Fatalf("failed to corrupt msg1 subject in %s", string(origRaw))
+	}
+	if _, err := doccodec.UpsertJSON(msgCol, []byte(msg1.ID), corruptRaw); err != nil {
+		t.Fatalf("UpsertJSON corrupt msg1: %v", err)
+	}
+
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp?agent_id="+agentID+"&session_id="+sessID+"&repo="+repo, nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	gotCh := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "id: ") {
+				gotCh <- strings.TrimPrefix(line, "id: ")
+			}
+		}
+		close(gotCh)
+	}()
+
+	// Send live msg2 while msg1 is unreadable; msg2 MUST NOT overtake msg1.
+	time.Sleep(30 * time.Millisecond)
+	msg2, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "m2", Body: "second",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg2: %v", err)
+	}
+
+	select {
+	case id := <-gotCh:
+		t.Fatalf("live msg (%s) must NOT overtake incomplete backlog msg1 (%s)", id, msg1.ID)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Restore msg1 -> bounded retry timer recovers [msg1, msg2] strictly in order.
+	if _, err := doccodec.UpsertJSON(msgCol, []byte(msg1.ID), origCopy); err != nil {
+		t.Fatalf("UpsertJSON restore msg1: %v", err)
+	}
+	var got []string
+	deadline := time.After(3 * time.Second)
+	for len(got) < 2 {
+		select {
+		case id, ok := <-gotCh:
+			if !ok {
+				t.Fatalf("SSE stream closed early after %v", got)
+			}
+			got = append(got, id)
+		case <-deadline:
+			t.Fatalf("timed out waiting for recovered [msg1, msg2], got %v", got)
+		}
+	}
+	cancelSSE()
+	if got[0] != msg1.ID || got[1] != msg2.ID {
+		t.Fatalf("expected [%s %s], got %v", msg1.ID, msg2.ID, got)
+	}
+}
+
+func TestHandleMCPStream_RefiningSessionDeliversOlderSessionPinnedMessage(t *testing.T) {
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-refine-pin"
+	const canonSess = "sess-refine-pin-01"
+	const mcpSess = "mcp_refine_pin_01"
+
+	// Create an older session-pinned message (by sending a normal message, then pinning ToSessionID/ToSessionLower + updating recipient_id_keys).
+	pinned, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "pinned-old", Body: "for-canon-sess",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage pinned: %v", err)
+	}
+	msgCol, err := memStore.Manager().OpenCollection(coord.ColAgentMessages)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	pinned.ToSessionID = canonSess
+	pinned.ToSessionLower = canonSess
+	// Also append the session key so recipient_id_keys index finds it under canonSess.
+	pinned.RecipientIDKeys = append(pinned.RecipientIDKeys, "s:"+fmt.Sprintf("%x", []byte(canonSess))+":"+pinned.ID)
+	pinRaw, err := json.Marshal(pinned)
+	if err != nil {
+		t.Fatalf("marshal pinned: %v", err)
+	}
+	if _, err := doccodec.UpsertJSON(msgCol, []byte(pinned.ID), pinRaw); err != nil {
+		t.Fatalf("UpsertJSON pinned: %v", err)
+	}
+
+	time.Sleep(2 * time.Millisecond)
+	// Newer agent-wide message delivered BEFORE session refinement.
+	newer, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "agent-wide-new", Body: "newer",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage newer: %v", err)
+	}
+
+	postBind := func(sessID string) {
+		t.Helper()
+		args := map[string]any{
+			"agent_id":  agentID,
+			"heartbeat": true,
+			"repo":      repo,
+			"status":    "working",
+			"summary":   "Bind " + sessID,
+		}
+		if sessID != "" {
+			args["session_id"] = sessID
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": "agent_activity", "arguments": args},
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Mcp-Session-Id", mcpSess)
+		req.Header.Set("X-Agent-Id", agentID)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST bind %s: %v", sessID, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	// Bind with transport-only mcp_ session first, connect SSE, receive newer agent-wide message.
+	postBind("")
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp?repo="+repo, nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseReq.Header.Set("Mcp-Session-Id", mcpSess)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	gotCh := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "id: ") {
+				gotCh <- strings.TrimPrefix(line, "id: ")
+			}
+		}
+		close(gotCh)
+	}()
+
+	select {
+	case id := <-gotCh:
+		if id != newer.ID {
+			t.Fatalf("expected newer agent-wide msg %s before refine, got %s", newer.ID, id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for newer agent-wide msg")
+	}
+
+	// Now refine to canonical session -> MUST receive older pinned message without duplicating newer.
+	postBind(canonSess)
+	select {
+	case id := <-gotCh:
+		if id != pinned.ID {
+			t.Fatalf("expected older session-pinned msg %s after refine (no duplicate of %s), got %s", pinned.ID, newer.ID, id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for older session-pinned msg %s after refinement", pinned.ID)
+	}
+}
+
+func TestHandleMCPStream_DeferredRebindWakesOnQuietAlreadyDeliveredStream(t *testing.T) {
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-quiet-wake"
+	const canonSess = "sess-quiet-wake-01"
+	const mcpSess = "mcp_quiet_wake_01"
+
+	// Send an unread message and mark it delivered via piggyback so
+	// RebindSessionPushVersioned's UndeliveredOnly read enqueues NOTHING on sub.Ch.
+	msg, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "quiet-unread", Body: "wake-me",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	coordSvc.MarkDeliveredForSession(ctx, agentID, canonSess, []string{msg.ID}, "piggyback")
+
+	// Open deferred-bind GET /mcp SSE stream BEFORE binding agent identity.
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp?repo="+repo, nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseReq.Header.Set("Mcp-Session-Id", mcpSess)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	sc := bufio.NewScanner(sseResp.Body)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), ": connected ") {
+			break
+		}
+	}
+
+	gotCh := make(chan string, 4)
+	go func() {
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "id: ") {
+				gotCh <- strings.TrimPrefix(line, "id: ")
+			}
+		}
+		close(gotCh)
+	}()
+
+	// Bind session via POST /mcp with NO subsequent live publication ->
+	// BacklogWakeCh MUST wake serveMCPSSE and drain the unread message.
+	payload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "agent_activity",
+			"arguments": map[string]any{
+				"agent_id":   agentID,
+				"session_id": canonSess,
+				"heartbeat":  true,
+				"repo":       repo,
+				"status":     "working",
+				"summary":    "Bind quiet stream",
+			},
+		},
+	})
+	bindReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(payload))
+	bindReq.Header.Set("Content-Type", "application/json")
+	bindReq.Header.Set("Mcp-Session-Id", mcpSess)
+	bindReq.Header.Set("X-Agent-Id", agentID)
+	bindResp, err := http.DefaultClient.Do(bindReq)
+	if err != nil {
+		t.Fatalf("POST /mcp bind: %v", err)
+	}
+	_ = bindResp.Body.Close()
+
+	select {
+	case id := <-gotCh:
+		if id != msg.ID {
+			t.Fatalf("expected %s on quiet deferred rebind wake, got %s", msg.ID, id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for BacklogWakeCh to wake quiet stream for %s", msg.ID)
 	}
 }

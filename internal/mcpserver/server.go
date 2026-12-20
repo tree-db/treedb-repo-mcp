@@ -91,6 +91,8 @@ type Server struct {
 	coordMu             sync.Mutex
 	coord               *coord.Service
 	coordStore          *store.Store
+	prGateMu            sync.Mutex
+	prGate              *coord.PRGateWatcher
 	traceStore          atomic.Pointer[traces.TraceStore]
 	ctrl                SyncController
 	multiMode           bool
@@ -595,9 +597,64 @@ type toolCallResult struct {
 	IsError bool          `json:"isError,omitempty"`
 }
 
+type pendingDeliveryCommitKey struct{}
+
+type pendingDeliveryCommitter struct {
+	mu      sync.Mutex
+	handles []*coord.DeliveryBatchHandle
+}
+
+func (p *pendingDeliveryCommitter) Add(h *coord.DeliveryBatchHandle) {
+	if p == nil || h == nil {
+		return
+	}
+	p.mu.Lock()
+	p.handles = append(p.handles, h)
+	p.mu.Unlock()
+}
+
+func (p *pendingDeliveryCommitter) Commit() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	hs := p.handles
+	p.handles = nil
+	p.mu.Unlock()
+	for _, h := range hs {
+		h.Commit()
+	}
+}
+
+func (p *pendingDeliveryCommitter) Rollback() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	hs := p.handles
+	p.handles = nil
+	p.mu.Unlock()
+	for _, h := range hs {
+		h.Rollback()
+	}
+}
+
+func withPendingDeliveryCommitter(ctx context.Context) (context.Context, *pendingDeliveryCommitter) {
+	if existing, ok := ctx.Value(pendingDeliveryCommitKey{}).(*pendingDeliveryCommitter); ok && existing != nil {
+		return ctx, existing
+	}
+	p := &pendingDeliveryCommitter{}
+	return context.WithValue(ctx, pendingDeliveryCommitKey{}, p), p
+}
+
 // HandleMessage processes one JSON-RPC 2.0 request. Returns (nil, nil) for
 // notifications (requests with no "id" field) that require no response.
 func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) {
+	var localCommitter *pendingDeliveryCommitter
+	if existing, _ := ctx.Value(pendingDeliveryCommitKey{}).(*pendingDeliveryCommitter); existing == nil {
+		ctx, localCommitter = withPendingDeliveryCommitter(ctx)
+		defer localCommitter.Rollback()
+	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, nil
@@ -716,7 +773,14 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 		Result:  result,
 		Error:   rErr,
 	}
-	return jsoncodec.Marshal(resp)
+	out, err := jsoncodec.Marshal(resp)
+	if err != nil {
+		return nil, err
+	}
+	if localCommitter != nil && ctx.Err() == nil {
+		localCommitter.Commit()
+	}
+	return out, nil
 }
 
 func (s *Server) serverInstructions() string {
@@ -1313,8 +1377,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 		} else {
 			resp["recent_messages"] = coordSvc.ListMessages(ctx, coord.MessageListOptions{
-				Repo:  params.Repo,
-				Limit: 15,
+				Repo:                 params.Repo,
+				ExcludeSessionPinned: true,
+				Limit:                15,
 			})
 		}
 		return jsonToolResult(resp)
@@ -1421,7 +1486,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if timeoutSec > 30 {
 				timeoutSec = 30
 			}
-			res, err := coordSvc.WaitForMessages(ctx, coord.WaitMessagesOptions{
+			res, claimHandle, err := coordSvc.WaitForMessagesWithClaim(ctx, coord.WaitMessagesOptions{
 				AgentID:       aid,
 				Repo:          params.Repo,
 				ThreadID:      params.ThreadID,
@@ -1437,7 +1502,31 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if err != nil {
 				return errToolResult(err.Error())
 			}
-			return jsonToolResult(res)
+			transferred := false
+			if claimHandle != nil {
+				defer func() {
+					if !transferred {
+						claimHandle.Rollback()
+					}
+				}()
+			}
+			if ctx.Err() != nil {
+				return errToolResult(ctx.Err().Error())
+			}
+			toolRes := jsonToolResult(res)
+			if toolRes.IsError {
+				return toolRes
+			}
+			if claimHandle != nil {
+				if committer, ok := ctx.Value(pendingDeliveryCommitKey{}).(*pendingDeliveryCommitter); ok && committer != nil {
+					committer.Add(claimHandle)
+					transferred = true
+				} else {
+					claimHandle.Commit()
+					transferred = true
+				}
+			}
+			return toolRes
 		default:
 			return errToolResult(fmt.Sprintf("unknown agent_message action %q (want send, inbox, ack, or wait)", params.Action))
 		}
@@ -1633,6 +1722,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 
 	case "compute_lease":
 		return s.handleComputeLeaseTool(ctx, args)
+
+	case "pr_gate":
+		return s.handlePRGateTool(ctx, args)
 
 	case "batch_query":
 		return s.handleBatchQuery(ctx, args)
@@ -3248,6 +3340,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else if sid != "" && aid != "" {
 		s.rebindExistingSessionPushUnlocked(sid, aid, hst)
 	}
+	reqCtx, deliveryCommitter := withPendingDeliveryCommitter(reqCtx)
+	defer deliveryCommitter.Rollback()
 	resp, err := s.HandleMessage(reqCtx, body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -3263,8 +3357,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(resp)
-	_, _ = w.Write([]byte("\n"))
+	if reqCtx.Err() != nil {
+		return
+	}
+	if _, wErr := w.Write(resp); wErr != nil {
+		return
+	}
+	if _, wErr := w.Write([]byte("\n")); wErr != nil {
+		return
+	}
+	if f, ok := w.(interface{ Flush() error }); ok {
+		if fErr := f.Flush(); fErr != nil {
+			return
+		}
+	} else if fErr := http.NewResponseController(w).Flush(); fErr != nil && !errors.Is(fErr, http.ErrNotSupported) {
+		return
+	}
+	deliveryCommitter.Commit()
 }
 
 // ServeStdio serves newline-delimited MCP JSON-RPC directly from in to out.
@@ -3279,16 +3388,25 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 		if len(line) == 0 {
 			continue
 		}
-		resp, err := s.HandleMessage(ctx, line)
+		msgCtx, deliveryCommitter := withPendingDeliveryCommitter(ctx)
+		resp, err := s.HandleMessage(msgCtx, line)
 		if err != nil {
+			deliveryCommitter.Rollback()
 			return err
 		}
 		if len(resp) == 0 {
+			deliveryCommitter.Rollback()
 			continue
 		}
+		if msgCtx.Err() != nil {
+			deliveryCommitter.Rollback()
+			return msgCtx.Err()
+		}
 		if _, err := out.Write(append(resp, '\n')); err != nil {
+			deliveryCommitter.Rollback()
 			return err
 		}
+		deliveryCommitter.Commit()
 	}
 	return scanner.Err()
 }
@@ -4688,6 +4806,23 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"include_stale":    map[string]any{"type": "boolean", "description": "Include expired stale leases (default: false)."},
 					"status":           map[string]any{"type": "string", "enum": []string{"open", "active", "pending_ack", "stale", "released", "all"}},
 					"host_pressure":    map[string]any{"type": "object"},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
+			Name:        "pr_gate",
+			Description: "Batched GraphQL PR-gate watcher with agent_message push on transitions.",
+			Annotations: networkAdminAnn,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":     map[string]any{"type": "string", "enum": []string{"watch", "status", "unwatch", "list"}},
+					"repo":       map[string]any{"type": "string"},
+					"pr":         map[string]any{"type": "integer"},
+					"agent_id":   map[string]any{"type": "string"},
+					"session_id": map[string]any{"type": "string"},
+					"ttl_sec":    map[string]any{"type": "integer"},
 				},
 				"required": []string{"action"},
 			},
