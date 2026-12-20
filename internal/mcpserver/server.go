@@ -1502,8 +1502,13 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if err != nil {
 				return errToolResult(err.Error())
 			}
+			transferred := false
 			if claimHandle != nil {
-				defer claimHandle.Rollback()
+				defer func() {
+					if !transferred {
+						claimHandle.Rollback()
+					}
+				}()
 			}
 			if ctx.Err() != nil {
 				return errToolResult(ctx.Err().Error())
@@ -1515,8 +1520,10 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if claimHandle != nil {
 				if committer, ok := ctx.Value(pendingDeliveryCommitKey{}).(*pendingDeliveryCommitter); ok && committer != nil {
 					committer.Add(claimHandle)
+					transferred = true
 				} else {
 					claimHandle.Commit()
+					transferred = true
 				}
 			}
 			return toolRes

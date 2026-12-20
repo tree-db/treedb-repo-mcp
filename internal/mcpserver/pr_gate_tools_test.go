@@ -1200,4 +1200,51 @@ func TestServeHTTP_AndServeStdio_WaitWriteFailureRollsBackClaim(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), msgID) {
 		t.Fatalf("expected retry MCP wait response to contain %s, got %s", msgID, rec.Body.String())
 	}
+
+	// 5. After successful HTTP wait, the durable delivery marker MUST suppress redelivery.
+	recDup := httptest.NewRecorder()
+	req5 := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(reqBody))
+	req5.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(recDup, req5)
+	if recDup.Code != http.StatusOK {
+		t.Fatalf("expected 200 on duplicate-check HTTP wait, got %d body=%s", recDup.Code, recDup.Body.String())
+	}
+	if strings.Contains(recDup.Body.String(), msgID) || !strings.Contains(recDup.Body.String(), `\"timed_out\":true`) {
+		t.Fatalf("expected msg %s durably committed and NOT redelivered after HTTP wait, got %s", msgID, recDup.Body.String())
+	}
+
+	// 6. Verify successful ServeStdio wait also persists the durable marker and suppresses redelivery.
+	time.Sleep(2 * time.Millisecond)
+	msg2ID := sendViaMCP("m2", "m2")
+	reqBody2, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "agent_message",
+			"arguments": map[string]any{
+				"action":      "wait",
+				"agent_id":    agentID,
+				"session_id":  sessID,
+				"repo":        repo,
+				"after_id":    msgID,
+				"timeout_sec": 1,
+				"limit":       1,
+			},
+		},
+	})
+	var stdioOut bytes.Buffer
+	if err := srv.ServeStdio(ctx, bytes.NewReader(append(append([]byte{}, reqBody2...), '\n')), &stdioOut); err != nil {
+		t.Fatalf("ServeStdio wait msg2: %v", err)
+	}
+	if !strings.Contains(stdioOut.String(), msg2ID) {
+		t.Fatalf("expected ServeStdio wait to deliver %s, got %s", msg2ID, stdioOut.String())
+	}
+	var stdioDup bytes.Buffer
+	if err := srv.ServeStdio(ctx, bytes.NewReader(append(append([]byte{}, reqBody2...), '\n')), &stdioDup); err != nil {
+		t.Fatalf("ServeStdio dup-check msg2: %v", err)
+	}
+	if strings.Contains(stdioDup.String(), msg2ID) || !strings.Contains(stdioDup.String(), `\"timed_out\":true`) {
+		t.Fatalf("expected msg %s durably committed and NOT redelivered after ServeStdio wait, got %s", msg2ID, stdioDup.String())
+	}
 }
