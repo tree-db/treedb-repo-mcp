@@ -3363,22 +3363,25 @@ func resolveGoCallTargetWithPkg(
 		}
 	}
 
-	nodeHasTargetCall := func(node ast.Node) bool {
+	findTargetCallPos := func(node ast.Node) token.Pos {
 		if node == nil || edge.Line <= 0 {
-			return false
+			return token.NoPos
 		}
 		if len(exprRecvs) > 0 {
 			rPos, rEnd := node.Pos(), node.End()
+			earliest := token.NoPos
 			for _, er := range exprRecvs {
 				if er != nil && er.Pos() >= rPos && er.End() <= rEnd {
-					return true
+					if !earliest.IsValid() || er.Pos() < earliest {
+						earliest = er.Pos()
+					}
 				}
 			}
-			return false
+			return earliest
 		}
-		found := false
+		targetPos := token.NoPos
 		ast.Inspect(node, func(n ast.Node) bool {
-			if n == nil || found {
+			if n == nil || targetPos.IsValid() {
 				return false
 			}
 			if cf.fset.PositionFor(n.Pos(), false).Line > edge.Line || cf.fset.PositionFor(n.End(), false).Line < edge.Line {
@@ -3422,15 +3425,22 @@ func resolveGoCallTargetWithPkg(
 					return true
 				}
 			}
-			found = true
+			targetPos = call.Pos()
 			return false
 		})
-		return found
+		return targetPos
+	}
+	nodeHasTargetCall := func(node ast.Node) bool {
+		return findTargetCallPos(node).IsValid()
 	}
 
+	stopPos := token.NoPos
 	var walkNode func(n ast.Node) bool
 	walkNode = func(n ast.Node) bool {
 		if n == nil {
+			return false
+		}
+		if stopPos.IsValid() && n.Pos() > stopPos {
 			return false
 		}
 		startLine := cf.fset.PositionFor(n.Pos(), false).Line
@@ -3480,9 +3490,16 @@ func resolveGoCallTargetWithPkg(
 			if s.Body != nil {
 				// Invalidate loop-carried writes from Body itself (e.g. an
 				// assignment after the target call) before walking Body in
-				// order so iteration 2+ writes are never ignored.
+				// order so iteration 2+ writes are never ignored, and stop at
+				// the target call's token position so same-line trailing writes
+				// do not overwrite the unresolved binding.
 				invalidateOuterWrites(s.Body, make(map[string]bool))
+				prevStop := stopPos
+				if targetPos := findTargetCallPos(s.Body); targetPos.IsValid() && (!stopPos.IsValid() || targetPos < stopPos) {
+					stopPos = targetPos
+				}
 				ast.Inspect(s.Body, walkNode)
+				stopPos = prevStop
 			}
 			return false
 		case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:

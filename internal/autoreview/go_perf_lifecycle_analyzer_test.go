@@ -5198,4 +5198,71 @@ func IfCondParenUnsafeSizeofLeakWarns() error {
 		expectRule("IfCondUnsafeAlignofLeakWarns", "IfCondParenUnsafeSizeofLeakWarns", "resource-leak-early-return", 1)
 		expectRule("IfCondParenUnsafeSizeofLeakWarns", "", "resource-leak-early-return", 1)
 	})
+
+	t.Run("BoundedArithmeticPreservesProvenance", func(t *testing.T) {
+		src := `package p
+
+func BoundedConstDivThenMulWarns(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	const divisor = 2
+	m := n / divisor
+	return make([]byte, m*1000000000)
+}
+
+func BoundedConstDivDirectSafe(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	const divisor = 2
+	m := n / divisor
+	return make([]byte, m)
+}
+
+func BoundedConstShiftThenMulWarns(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	const shift = 1
+	m := n >> shift
+	return make([]byte, m*1000000000)
+}
+
+func BoundedUnaryPlusThenNegWarns(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	m := +n
+	return make([]byte, -m)
+}
+
+func BoundedUnaryPlusDirectSafe(n uint32) []byte {
+	if n > 1024 {
+		return nil
+	}
+	m := +n
+	return make([]byte, m)
+}
+
+func BoundedMinThenMulWarns(n uint32) []byte {
+	m := min(n, 1024)
+	return make([]byte, m*1000000000)
+}
+
+func ReassignedPureConstClearsTaintSafe(n uint32) []byte {
+	m := n
+	m = 10
+	return make([]byte, m*1000000000)
+}
+`
+		_, expectRule, expectNone := runFixture(t, "issue633_bounded_provenance.go", src)
+		expectRule("BoundedConstDivThenMulWarns", "BoundedConstDivDirectSafe", "unbounded-alloc-from-input", 1)
+		expectNone("BoundedConstDivDirectSafe", "BoundedConstShiftThenMulWarns")
+		expectRule("BoundedConstShiftThenMulWarns", "BoundedUnaryPlusThenNegWarns", "unbounded-alloc-from-input", 1)
+		expectRule("BoundedUnaryPlusThenNegWarns", "BoundedUnaryPlusDirectSafe", "unbounded-alloc-from-input", 1)
+		expectNone("BoundedUnaryPlusDirectSafe", "BoundedMinThenMulWarns")
+		expectRule("BoundedMinThenMulWarns", "ReassignedPureConstClearsTaintSafe", "unbounded-alloc-from-input", 1)
+		expectNone("ReassignedPureConstClearsTaintSafe", "")
+	})
 }

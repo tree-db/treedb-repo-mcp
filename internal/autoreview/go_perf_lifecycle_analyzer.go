@@ -1060,6 +1060,7 @@ type bindingUpdate struct {
 	setCapped bool
 	delCapped bool
 	setTaint  bool
+	delTaint  bool
 	taintOrig string
 }
 
@@ -3167,16 +3168,21 @@ func (lc *lifecycleChecker) evalBindingUpdate(id *ast.Ident, rhs ast.Expr, cappe
 	if id == nil || id.Name == "_" || id.Name == "" || rhs == nil {
 		return bindingUpdate{}, false
 	}
-	// Clamping via min(x, cap) clears taint only when at least one operand is bounded.
-	if lc.isMinClampedExpr(rhs, capped) {
-		return bindingUpdate{name: id.Name, setCapped: true}, true
+	u := bindingUpdate{name: id.Name}
+	// Clamping via min(x, cap) or assigning a cap-preserving expression keeps
+	// the destination capped while preserving underlying input provenance so
+	// subsequent enlarging or negating operations still require a bound.
+	if lc.isMinClampedExpr(rhs, capped) || lc.isPreservedCappedExpr(rhs, capped) {
+		u.setCapped = true
+		if origin, isTainted := lc.exprTaintOriginMode(rhs, capped, true); isTainted {
+			u.setTaint = true
+			u.taintOrig = origin
+		} else {
+			u.delTaint = true
+		}
+		return u, true
 	}
-	// Keep destination capped only when the RHS is a pure constant/literal,
-	// a capped/untainted value, or a provably non-enlarging expression.
-	if lc.isPreservedCappedExpr(rhs, capped) {
-		return bindingUpdate{name: id.Name, setCapped: true}, true
-	}
-	u := bindingUpdate{name: id.Name, delCapped: true}
+	u.delCapped = true
 	if origin, isTainted := lc.exprTaintOrigin(rhs, capped); isTainted {
 		u.setTaint = true
 		u.taintOrig = origin
@@ -3187,13 +3193,13 @@ func (lc *lifecycleChecker) evalBindingUpdate(id *ast.Ident, rhs ast.Expr, cappe
 func (lc *lifecycleChecker) applyBindingUpdate(u bindingUpdate, capped map[string]bool) {
 	if u.setCapped {
 		capped[u.name] = true
-		return
+	} else if u.delCapped {
+		delete(capped, u.name)
 	}
 	if u.setTaint {
 		lc.taintedVars[u.name] = u.taintOrig
-	}
-	if u.delCapped {
-		delete(capped, u.name)
+	} else if u.delTaint {
+		delete(lc.taintedVars, u.name)
 	}
 }
 
