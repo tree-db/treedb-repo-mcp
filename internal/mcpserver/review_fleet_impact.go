@@ -3434,13 +3434,58 @@ func resolveGoCallTargetWithPkg(
 		return findTargetCallPos(node).IsValid()
 	}
 
-	stopPos := token.NoPos
+	captureCallOrigins := false
+	var capturedCallOrigins []receiverOrigin
+	recordTargetCallOrigin := func(call *ast.CallExpr) {
+		if !captureCallOrigins || call == nil || edge.Line <= 0 {
+			return
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel == nil || sel.Sel == nil {
+			return
+		}
+		if targetMethod != "" && sel.Sel.Name != targetMethod {
+			return
+		}
+		callLine := cf.fset.PositionFor(call.Pos(), false).Line
+		selLine := cf.fset.PositionFor(sel.Sel.Pos(), false).Line
+		if callLine != edge.Line && selLine != edge.Line {
+			return
+		}
+		if len(exprRecvs) > 0 {
+			for _, er := range exprRecvs {
+				if er != nil && er.Pos() >= sel.X.Pos() && er.End() <= sel.X.End() {
+					capturedCallOrigins = append(capturedCallOrigins, evalExpr(er, recvIdent, recvStructName))
+					return
+				}
+			}
+			return
+		}
+		if prefix == "" {
+			return
+		}
+		rx := sel.X
+		for {
+			p, ok := rx.(*ast.ParenExpr)
+			if !ok || p == nil {
+				break
+			}
+			rx = p.X
+		}
+		id, ok := rx.(*ast.Ident)
+		if !ok || id == nil || id.Name != prefix {
+			return
+		}
+		if o, ok := bindings[identKey(id)]; ok {
+			capturedCallOrigins = append(capturedCallOrigins, o)
+		} else {
+			capturedCallOrigins = append(capturedCallOrigins, receiverOriginUnknown)
+		}
+	}
+
 	var walkNode func(n ast.Node) bool
 	walkNode = func(n ast.Node) bool {
 		if n == nil {
-			return false
-		}
-		if stopPos.IsValid() && n.Pos() > stopPos {
 			return false
 		}
 		startLine := cf.fset.PositionFor(n.Pos(), false).Line
@@ -3448,6 +3493,9 @@ func resolveGoCallTargetWithPkg(
 			return false
 		}
 		switch s := n.(type) {
+		case *ast.CallExpr:
+			recordTargetCallOrigin(s)
+			return true
 		case *ast.ForStmt:
 			endLine := cf.fset.PositionFor(s.End(), false).Line
 			if edge.Line > 0 && endLine < edge.Line {
@@ -3490,16 +3538,15 @@ func resolveGoCallTargetWithPkg(
 			if s.Body != nil {
 				// Invalidate loop-carried writes from Body itself (e.g. an
 				// assignment after the target call) before walking Body in
-				// order so iteration 2+ writes are never ignored, and stop at
-				// the target call's token position so same-line trailing writes
-				// do not overwrite the unresolved binding.
+				// order so iteration 2+ writes are never ignored, and record
+				// receiver origins at each matching call position so later
+				// same-line reassignments cannot erase an earlier call or
+				// hide a subsequent provider call.
 				invalidateOuterWrites(s.Body, make(map[string]bool))
-				prevStop := stopPos
-				if targetPos := findTargetCallPos(s.Body); targetPos.IsValid() && (!stopPos.IsValid() || targetPos < stopPos) {
-					stopPos = targetPos
-				}
+				prevCapture := captureCallOrigins
+				captureCallOrigins = true
 				ast.Inspect(s.Body, walkNode)
-				stopPos = prevStop
+				captureCallOrigins = prevCapture
 			}
 			return false
 		case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:
@@ -3642,6 +3689,22 @@ func resolveGoCallTargetWithPkg(
 		return true
 	}
 	ast.Inspect(enclosing.Body, walkNode)
+
+	if len(capturedCallOrigins) > 0 {
+		sawUnknown := false
+		for _, o := range capturedCallOrigins {
+			switch o {
+			case receiverOriginProvider:
+				return receiverOriginProvider
+			case receiverOriginUnknown:
+				sawUnknown = true
+			}
+		}
+		if sawUnknown {
+			return receiverOriginUnknown
+		}
+		return receiverOriginOther
+	}
 
 	if len(exprRecvs) > 0 {
 		return evalExprRecvs(recvIdent, recvStructName)

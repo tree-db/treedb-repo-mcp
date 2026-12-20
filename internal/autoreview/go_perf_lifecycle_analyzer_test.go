@@ -5255,6 +5255,39 @@ func ReassignedPureConstClearsTaintSafe(n uint32) []byte {
 	m = 10
 	return make([]byte, m*1000000000)
 }
+
+func ConditionalConstReassignPreservesTaintWarns(n uint32, flag bool) []byte {
+	if flag {
+		n = 10
+	}
+	return make([]byte, n)
+}
+
+func ConditionalConstReassignBothBranchesClearsSafe(n uint32, flag bool) []byte {
+	if flag {
+		n = 10
+	} else {
+		n = 20
+	}
+	return make([]byte, n*1000000000)
+}
+
+func ConditionalConstReassignInExitingBranchPreservesTaintWarns(n uint32, flag bool) []byte {
+	if flag {
+		n = 10
+		return nil
+	}
+	return make([]byte, n)
+}
+
+func ConditionalConstReassignInElseExitingBranchClearsSafe(n uint32, flag bool) []byte {
+	if flag {
+		n = 10
+	} else {
+		return nil
+	}
+	return make([]byte, n*1000000000)
+}
 `
 		_, expectRule, expectNone := runFixture(t, "issue633_bounded_provenance.go", src)
 		expectRule("BoundedConstDivThenMulWarns", "BoundedConstDivDirectSafe", "unbounded-alloc-from-input", 1)
@@ -5263,6 +5296,10 @@ func ReassignedPureConstClearsTaintSafe(n uint32) []byte {
 		expectRule("BoundedUnaryPlusThenNegWarns", "BoundedUnaryPlusDirectSafe", "unbounded-alloc-from-input", 1)
 		expectNone("BoundedUnaryPlusDirectSafe", "BoundedMinThenMulWarns")
 		expectRule("BoundedMinThenMulWarns", "ReassignedPureConstClearsTaintSafe", "unbounded-alloc-from-input", 1)
-		expectNone("ReassignedPureConstClearsTaintSafe", "")
+		expectNone("ReassignedPureConstClearsTaintSafe", "ConditionalConstReassignPreservesTaintWarns")
+		expectRule("ConditionalConstReassignPreservesTaintWarns", "ConditionalConstReassignBothBranchesClearsSafe", "unbounded-alloc-from-input", 1)
+		expectNone("ConditionalConstReassignBothBranchesClearsSafe", "ConditionalConstReassignInExitingBranchPreservesTaintWarns")
+		expectRule("ConditionalConstReassignInExitingBranchPreservesTaintWarns", "ConditionalConstReassignInElseExitingBranchClearsSafe", "unbounded-alloc-from-input", 1)
+		expectNone("ConditionalConstReassignInElseExitingBranchClearsSafe", "")
 	})
 }
