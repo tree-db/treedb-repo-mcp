@@ -808,6 +808,12 @@ func (b *pushBroker) RebindSessionVersioned(mcpSessionID, newAgentID, newSession
 		sessionChanged := sub.SessionID != oldSess
 		if wasUnbound || agentChanged || sessionChanged {
 			sub.BindGen++
+			// Mark backlog pending atomically under b.mu.Lock() before any
+			// concurrent PublishWithIdentity can observe the new identity so
+			// live messages cannot overtake deferred replay even when <32 msgs.
+			if sub.DeliverUnread {
+				sub.backlogPending.Store(true)
+			}
 		}
 		// Atomically drain any pre-rebind buffered messages from sub.Ch under
 		// b.mu.Lock() (all senders hold b.mu.RLock()) when a bound stream moves
@@ -2111,7 +2117,7 @@ func (s *Service) RebindSessionPushVersioned(ctx context.Context, mcpSessionID, 
 		if !r.DeliverUnread {
 			continue
 		}
-		inbox, err := s.Inbox(ctx, InboxOptions{
+		inbox, complete, err := s.InboxDetailed(ctx, InboxOptions{
 			AgentID:         r.AgentID,
 			SessionID:       r.SessionID,
 			Repo:            r.Repo,
@@ -2124,7 +2130,11 @@ func (s *Service) RebindSessionPushVersioned(ctx context.Context, mcpSessionID, 
 			UndeliveredOnly: true,
 			Limit:           50,
 		})
-		if err != nil || len(inbox.Messages) == 0 {
+		if err != nil || !complete {
+			s.broker.markSubscriptionBacklogPending(r.MCPSessionLower, r.AgentLower, r.ID, r.BindGen)
+			continue
+		}
+		if len(inbox.Messages) == 0 {
 			continue
 		}
 		ordered := inbox.Messages

@@ -735,6 +735,8 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.WriteHeader(http.StatusOK)
 
+	const maxWrittenIDs = 4096
+	writtenIDs := make(map[string]struct{})
 	lastWrittenID := lastEventID
 	lastWrittenAgent := strings.ToLower(strings.TrimSpace(agentID))
 	lastWrittenSess := strings.ToLower(strings.TrimSpace(sessionID))
@@ -753,15 +755,19 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			lastWrittenAgent = a
 			lastWrittenSess = sess
 			lastWrittenID = lastEventID
+			clear(writtenIDs)
 			return
 		}
 		if sess != lastWrittenSess {
-			// Reset only when switching between two distinct non-empty
-			// non-transport session IDs for the same agent; refining an
-			// unbound or mcp_ transport session to its canonical session must
-			// not rewind lastWrittenID and duplicate message[0].
-			if lastWrittenSess != "" && sess != "" && !strings.HasPrefix(lastWrittenSess, "mcp_") && !strings.HasPrefix(sess, "mcp_") {
-				lastWrittenID = lastEventID
+			// Reset lastWrittenID to the client cursor when session changes so
+			// newly-eligible older session-pinned messages are never skipped.
+			// When refining an empty/mcp_ transport session to its canonical
+			// session, keep writtenIDs so previously emitted agent-wide
+			// messages are not duplicated.
+			isRefine := lastWrittenSess == "" || sess == "" || strings.HasPrefix(lastWrittenSess, "mcp_") || strings.HasPrefix(sess, "mcp_")
+			lastWrittenID = lastEventID
+			if !isRefine {
+				clear(writtenIDs)
 			}
 			lastWrittenSess = sess
 		}
@@ -776,6 +782,9 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	writeNotif := func(msg coord.MessageRecord) bool {
 		floor := effectiveFloor()
 		if floor != "" && msg.ID <= floor {
+			return true
+		}
+		if _, seen := writtenIDs[msg.ID]; seen {
 			return true
 		}
 		level := "info"
@@ -802,6 +811,10 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		if msg.ID > lastWrittenID {
 			lastWrittenID = msg.ID
 		}
+		if len(writtenIDs) >= maxWrittenIDs {
+			clear(writtenIDs)
+		}
+		writtenIDs[msg.ID] = struct{}{}
 		return true
 	}
 
@@ -835,6 +848,12 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			beforeID := lastWrittenID
 			for _, m := range inbox.Messages {
 				if curFloor := effectiveFloor(); curFloor != "" && m.ID <= curFloor {
+					continue
+				}
+				if _, seen := writtenIDs[m.ID]; seen {
+					if m.ID > lastWrittenID {
+						lastWrittenID = m.ID
+					}
 					continue
 				}
 				if !coordSvc.SubscriptionMatchesBindGen(sessionKey, curAgent, sub.ID, curBindGen) {

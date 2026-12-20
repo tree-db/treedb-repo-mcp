@@ -2083,3 +2083,138 @@ func TestHandleMCPStream_IncompleteBacklogRetriesWithoutLiveOvertake(t *testing.
 		t.Fatalf("expected [%s %s], got %v", msg1.ID, msg2.ID, got)
 	}
 }
+
+func TestHandleMCPStream_RefiningSessionDeliversOlderSessionPinnedMessage(t *testing.T) {
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-refine-pin"
+	const canonSess = "sess-refine-pin-01"
+	const mcpSess = "mcp_refine_pin_01"
+
+	// Create an older session-pinned message (by sending a normal message, then pinning ToSessionID/ToSessionLower + updating recipient_id_keys).
+	pinned, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "pinned-old", Body: "for-canon-sess",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage pinned: %v", err)
+	}
+	msgCol, err := memStore.Manager().OpenCollection(coord.ColAgentMessages)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	pinned.ToSessionID = canonSess
+	pinned.ToSessionLower = canonSess
+	// Also append the session key so recipient_id_keys index finds it under canonSess.
+	pinned.RecipientIDKeys = append(pinned.RecipientIDKeys, "s:"+fmt.Sprintf("%x", []byte(canonSess))+":"+pinned.ID)
+	pinRaw, err := json.Marshal(pinned)
+	if err != nil {
+		t.Fatalf("marshal pinned: %v", err)
+	}
+	if _, err := doccodec.UpsertJSON(msgCol, []byte(pinned.ID), pinRaw); err != nil {
+		t.Fatalf("UpsertJSON pinned: %v", err)
+	}
+
+	time.Sleep(2 * time.Millisecond)
+	// Newer agent-wide message delivered BEFORE session refinement.
+	newer, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "agent-wide-new", Body: "newer",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage newer: %v", err)
+	}
+
+	postBind := func(sessID string) {
+		t.Helper()
+		args := map[string]any{
+			"agent_id":  agentID,
+			"heartbeat": true,
+			"repo":      repo,
+			"status":    "working",
+			"summary":   "Bind " + sessID,
+		}
+		if sessID != "" {
+			args["session_id"] = sessID
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": "agent_activity", "arguments": args},
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Mcp-Session-Id", mcpSess)
+		req.Header.Set("X-Agent-Id", agentID)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST bind %s: %v", sessID, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	// Bind with transport-only mcp_ session first, connect SSE, receive newer agent-wide message.
+	postBind("")
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp?repo="+repo, nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseReq.Header.Set("Mcp-Session-Id", mcpSess)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	gotCh := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "id: ") {
+				gotCh <- strings.TrimPrefix(line, "id: ")
+			}
+		}
+		close(gotCh)
+	}()
+
+	select {
+	case id := <-gotCh:
+		if id != newer.ID {
+			t.Fatalf("expected newer agent-wide msg %s before refine, got %s", newer.ID, id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for newer agent-wide msg")
+	}
+
+	// Now refine to canonical session -> MUST receive older pinned message without duplicating newer.
+	postBind(canonSess)
+	select {
+	case id := <-gotCh:
+		if id != pinned.ID {
+			t.Fatalf("expected older session-pinned msg %s after refine (no duplicate of %s), got %s", pinned.ID, newer.ID, id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for older session-pinned msg %s after refinement", pinned.ID)
+	}
+}

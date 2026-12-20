@@ -16713,3 +16713,94 @@ func TestRebindSessionPush_CursorlessReplaysOldestFirstBeyond50(t *testing.T) {
 		t.Fatal("expected HasBacklogPending=true for cursorless >50 unread rebind")
 	}
 }
+
+func TestRebindSessionPush_IncompleteInboxKeepsBacklogPending(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-rb-inc"
+	const sessID = "session-rb-inc-01"
+	const mcpSess = "mcp-rebind-inc-01"
+	ctx := context.Background()
+
+	msg1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "m1", Body: "corrupt-me",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if _, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "m2", Body: "valid-later",
+	}); err != nil {
+		t.Fatalf("SendMessage msg2: %v", err)
+	}
+	// Corrupt msg1 while preserving recipient_id_keys so InboxDetailed reports complete=false.
+	keysJSON, _ := json.Marshal(messageRecipientIDKeys(msg1))
+	svc.mu.Lock()
+	pErr := svc.putDoc(svc.msgCol, []byte(msg1.ID), []byte(`{"id":"`+msg1.ID+`","to_agent_id":"`+agentID+`","to_lower":"`+agentID+`","repo":"`+repo+`","repo_lower":"`+repo+`","recipient_id_keys":`+string(keysJSON)+`,"subject":12345}`))
+	svc.mu.Unlock()
+	if pErr != nil {
+		t.Fatalf("corrupt msg1: %v", pErr)
+	}
+
+	deliverUnread := true
+	sub, unsub, err := svc.SubscribeSessionWithOptions(SubscribeSessionOptions{
+		AgentID:       "",
+		Transport:     "mcp-sse",
+		MCPSessionID:  mcpSess,
+		Repo:          repo,
+		DeliverUnread: &deliverUnread,
+	})
+	if err != nil {
+		t.Fatalf("SubscribeSessionWithOptions: %v", err)
+	}
+	defer unsub()
+
+	svc.RebindSessionPushVersioned(ctx, mcpSess, agentID, sessID, "host-a", repo, 1)
+	if got := drainSub(sub.Ch); len(got) != 0 {
+		t.Fatalf("expected 0 messages enqueued on incomplete inbox read during rebind, got %+v", got)
+	}
+	if !sub.HasBacklogPending() {
+		t.Fatal("expected HasBacklogPending=true when RebindSessionPushVersioned encounters incomplete inbox")
+	}
+}
+
+func TestRebindSessionVersioned_SetsBacklogPendingAtomically(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-rb-atomic"
+	const sessID = "session-rb-atomic-01"
+	const mcpSess = "mcp-rebind-atomic-01"
+	ctx := context.Background()
+
+	deliverUnread := true
+	sub, unsub, err := svc.SubscribeSessionWithOptions(SubscribeSessionOptions{
+		AgentID:       "",
+		Transport:     "mcp-sse",
+		MCPSessionID:  mcpSess,
+		Repo:          repo,
+		DeliverUnread: &deliverUnread,
+	})
+	if err != nil {
+		t.Fatalf("SubscribeSessionWithOptions: %v", err)
+	}
+	defer unsub()
+
+	if _, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "m1", Body: "pre-rebind",
+	}); err != nil {
+		t.Fatalf("SendMessage m1: %v", err)
+	}
+	// Call RebindSessionVersioned directly (simulating gap before replay loop runs).
+	rebound := svc.broker.RebindSessionVersioned(mcpSess, agentID, sessID, "host-a", repo, 1)
+	if len(rebound) != 1 {
+		t.Fatalf("expected 1 rebound sub, got %d", len(rebound))
+	}
+	if !sub.HasBacklogPending() {
+		t.Fatal("expected backlogPending=true set atomically inside RebindSessionVersioned before any live publish")
+	}
+}
