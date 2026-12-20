@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,10 +119,10 @@ func buildSetupQuestionSchema(home, cwd string) setupQuestionSchema {
 			Prompt:      "Opt in to Level-1 local bug reports? (strictly off by default)",
 			Type:        "single",
 			Default:     "off",
-			Description: "No source code, prompts, file paths, repo names, or tokens ever leave your machine. Level-1 only generates a previewable, secret-redacted diagnostic bundle and pre-filled GitHub Issue URL when you run `treedb-repo-mcp bug-report`.",
+			Description: "No source code, prompts, file paths, repo names, or tokens ever leave your machine. Level-1 only generates a previewable, secret-redacted diagnostic bundle and pre-filled GitHub Issue URL via the Level-1 diagnostic command (tracked in #672).",
 			Options: []setupQuestionOption{
 				{Value: "off", Label: "Off (default)", Description: "Do not enable diagnostic bug-report hints.", Default: true},
-				{Value: "local", Label: "Local redacted bundles (Level 1)", Description: "Zero automatic uploads; preview and submit via GitHub Issue URL only. Change anytime with `treedb-repo-mcp feedback off`."},
+				{Value: "local", Label: "Local redacted bundles (Level 1)", Description: "Zero automatic uploads; preview and submit via GitHub Issue URL only. Stored in ~/.config/treedb-mcp/preferences.json."},
 			},
 		},
 		{
@@ -160,17 +162,6 @@ func detectInstalledSetupClients(home string) []string {
 	return detected
 }
 
-func isInteractiveTTY(f *os.File) bool {
-	if f == nil {
-		return false
-	}
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return (info.Mode() & os.ModeCharDevice) != 0
-}
-
 type interactiveSetupAnswers struct {
 	clients          []string
 	directiveProfile string
@@ -179,6 +170,14 @@ type interactiveSetupAnswers struct {
 	bugReports       string
 	openWebsite      bool
 	confirmed        bool
+}
+
+func isValidHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")
 }
 
 func runInteractiveSetupWizard(in io.Reader, out io.Writer, home, regArg string) (interactiveSetupAnswers, error) {
@@ -190,8 +189,13 @@ func runInteractiveSetupWizard(in io.Reader, out io.Writer, home, regArg string)
 			fmt.Fprintf(out, "%s: ", q)
 		}
 		line, err := reader.ReadString('\n')
-		if err != nil && err != io.EOF {
-			return "", err
+		if err != nil {
+			if errors.Is(err, io.EOF) && line == "" {
+				return "", io.EOF
+			}
+			if !errors.Is(err, io.EOF) {
+				return "", err
+			}
 		}
 		ans := strings.TrimSpace(line)
 		if ans == "" {
@@ -279,12 +283,20 @@ func runInteractiveSetupWizard(in io.Reader, out io.Writer, home, regArg string)
 		if err != nil {
 			return ans, err
 		}
-		ans.httpURL = strings.TrimSpace(u)
-		if ans.httpURL != "" {
-			if ok := probeHealthEndpoint(ans.httpURL); ok {
-				fmt.Fprintln(out, "   Verified /health OK.")
-			} else {
-				fmt.Fprintln(out, "   Note: could not reach /health right now (config will still be saved if you confirm).")
+		u = strings.TrimSpace(u)
+		if !isValidHTTPURL(u) {
+			return ans, fmt.Errorf("invalid remote MCP URL %q (expected http(s)://host[:port]/mcp)", u)
+		}
+		ans.httpURL = u
+		if ok := probeHealthEndpoint(ans.httpURL); ok {
+			fmt.Fprintln(out, "   Verified /health OK.")
+		} else {
+			keep, cErr := confirm("   Could not reach /health right now — save this URL anyway?", false)
+			if cErr != nil {
+				return ans, cErr
+			}
+			if !keep {
+				return interactiveSetupAnswers{}, nil
 			}
 		}
 	default:

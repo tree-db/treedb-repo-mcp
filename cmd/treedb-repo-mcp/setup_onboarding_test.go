@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -113,5 +116,39 @@ func TestRunInteractiveSetupWizard_Answers(t *testing.T) {
 	def, err := config.LoadPreferences(filepath.Join(home, "missing-preferences.json"))
 	if err != nil || def.BugReports != "off" {
 		t.Fatalf("expected default bug_reports=off, got %+v err=%v", def, err)
+	}
+}
+
+func TestRunInteractiveSetupWizard_EOFAndRemoteValidation(t *testing.T) {
+	home := t.TempDir()
+	// Create a detected client dir (.claude) so EOF would previously accept defaults and confirm=true.
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if _, err := runInteractiveSetupWizard(strings.NewReader(""), &out, home, "repos.toml"); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected io.EOF on empty stdin with detected client, got %v", err)
+	}
+	if _, err := runInteractiveSetupWizard(strings.NewReader("claude\nsolo\n"), &out, home, "repos.toml"); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected io.EOF mid-wizard, got %v", err)
+	}
+	if _, err := runInteractiveSetupWizard(strings.NewReader("claude\nsolo\n3\n\n"), &out, home, "repos.toml"); err == nil {
+		t.Fatalf("expected error for blank remote URL")
+	}
+	if _, err := runInteractiveSetupWizard(strings.NewReader("claude\nsolo\n3\nnot-a-url\n"), &out, home, "repos.toml"); err == nil {
+		t.Fatalf("expected error for malformed remote URL")
+	}
+
+	// Verify emitIDETemplatesProfile solo omits fleet-only rules.
+	dir := t.TempDir()
+	if err := emitIDETemplatesProfile(dir, "", "solo", false); err != nil {
+		t.Fatalf("emitIDETemplatesProfile solo: %v", err)
+	}
+	claudeMD, err := os.ReadFile(filepath.Join(dir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(claudeMD), "agent_activity") || strings.Contains(string(claudeMD), "compute_lease") {
+		t.Fatalf("emitted solo CLAUDE.md must omit fleet rules:\n%s", string(claudeMD))
 	}
 }

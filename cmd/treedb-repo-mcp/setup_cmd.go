@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -86,26 +88,34 @@ func buildIDEDirectiveProfile(client, httpURL, profile string) string {
 }
 
 func buildCursorRuleTemplate(httpURL string) string {
-	return "---\ndescription: TreeDB MCP commit-exact code search, AST call graph, scoped agent memory, and peer overlap handshake\nalwaysApply: true\n---\n\n" + buildIDEDirective("cursor", httpURL)
+	return buildCursorRuleTemplateProfile(httpURL, "fleet")
+}
+
+func buildCursorRuleTemplateProfile(httpURL, profile string) string {
+	return "---\ndescription: TreeDB MCP commit-exact code search, AST call graph, scoped agent memory, and peer overlap handshake\nalwaysApply: true\n---\n\n" + buildIDEDirectiveProfile("cursor", httpURL, profile)
 }
 
 func emitIDETemplates(dir, httpURL string, dryRun bool) error {
+	return emitIDETemplatesProfile(dir, httpURL, "fleet", dryRun)
+}
+
+func emitIDETemplatesProfile(dir, httpURL, profile string, dryRun bool) error {
 	cursorPath := filepath.Join(dir, ".cursor", "rules", "treedb.mdc")
 	if _, err := os.Stat(cursorPath); os.IsNotExist(err) {
-		if err := ensureCursorRuleContent(cursorPath, buildCursorRuleTemplate(httpURL), dryRun); err != nil {
+		if err := ensureCursorRuleContent(cursorPath, buildCursorRuleTemplateProfile(httpURL, profile), dryRun); err != nil {
 			return err
 		}
 	} else if err != nil {
 		return err
 	} else {
-		if err := ensureDirectiveFile(cursorPath, buildIDEDirective("cursor", httpURL), dryRun); err != nil {
+		if err := ensureDirectiveFile(cursorPath, buildIDEDirectiveProfile("cursor", httpURL, profile), dryRun); err != nil {
 			return err
 		}
 	}
-	if err := ensureDirectiveFile(filepath.Join(dir, "CLAUDE.md"), buildIDEDirective("claude", httpURL), dryRun); err != nil {
+	if err := ensureDirectiveFile(filepath.Join(dir, "CLAUDE.md"), buildIDEDirectiveProfile("claude", httpURL, profile), dryRun); err != nil {
 		return err
 	}
-	if err := ensureDirectiveFile(filepath.Join(dir, "AGENTS.md"), buildIDEDirective("codex", httpURL), dryRun); err != nil {
+	if err := ensureDirectiveFile(filepath.Join(dir, "AGENTS.md"), buildIDEDirectiveProfile("codex", httpURL, profile), dryRun); err != nil {
 		return err
 	}
 	return nil
@@ -157,8 +167,15 @@ func runSetup(args []string) error {
 		}
 	}
 	if emitDir := strings.TrimSpace(*emitTemplatesDir); emitDir != "" {
+		emitProfile := strings.ToLower(strings.TrimSpace(*profileFlag))
+		if emitProfile == "" {
+			emitProfile = "fleet"
+		}
+		if emitProfile != "solo" && emitProfile != "fleet" {
+			return fmt.Errorf("invalid --profile %q (want solo or fleet)", emitProfile)
+		}
 		resolvedEmitDir := config.ExpandHomePath(emitDir)
-		if err := emitIDETemplates(resolvedEmitDir, url, *dryRun); err != nil {
+		if err := emitIDETemplatesProfile(resolvedEmitDir, url, emitProfile, *dryRun); err != nil {
 			return err
 		}
 		if !clientExplicit {
@@ -212,6 +229,10 @@ func runSetup(args []string) error {
 	var clients []string
 	if !*nonInteractive && !*yesFlag && !*dryRun && !clientExplicit && !profileExplicit && url == "" && isInteractiveTTY(os.Stdin) {
 		ans, wErr := runInteractiveSetupWizard(os.Stdin, os.Stdout, home, regArg)
+		if errors.Is(wErr, io.EOF) {
+			fmt.Println("\nSetup cancelled (EOF); no files modified.")
+			return nil
+		}
 		if wErr != nil {
 			return wErr
 		}
@@ -221,6 +242,7 @@ func runSetup(args []string) error {
 		}
 		clients = ans.clients
 		directiveProfile = ans.directiveProfile
+		profileExplicit = true
 		runModePref = ans.runMode
 		if ans.httpURL != "" {
 			url = ans.httpURL
