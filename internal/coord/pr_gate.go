@@ -41,7 +41,6 @@ const (
 	maxPRGateNotifyAttempts  = 10
 
 	minPRGateBackoff         = 30 * time.Second
-	maxPRGateBackoff         = 15 * time.Minute
 	defaultPRGateBackoff     = 60 * time.Second
 	prGateTokenRetryGap      = 60 * time.Second
 	prGateTokenLookupTimeout = 10 * time.Second
@@ -924,6 +923,9 @@ func (w *PRGateWatcher) canPollLocked(now time.Time) bool {
 	if !w.backoffUntil.IsZero() && now.Before(w.backoffUntil) {
 		return false
 	}
+	if w.graphqlObserved && w.graphqlRemaining == 0 && !w.graphqlResetAt.IsZero() && now.Before(w.graphqlResetAt) {
+		return false
+	}
 	if w.cfg.QuotaObserver != nil {
 		if _, limited := w.cfg.QuotaObserver.BackoffUntil(); limited {
 			return false
@@ -935,22 +937,27 @@ func (w *PRGateWatcher) canPollLocked(now time.Time) bool {
 	return true
 }
 
+func (w *PRGateWatcher) applyGraphQLRateLimitLocked(now time.Time, rl prGateRateLimitInfo) {
+	if !rl.observed {
+		return
+	}
+	w.graphqlObserved = true
+	w.graphqlLimit = rl.limit
+	w.graphqlRemaining = rl.remaining
+	w.graphqlResetAt = rl.resetAt
+	if rl.remaining == 0 && !rl.resetAt.IsZero() && now.Before(rl.resetAt) {
+		until := clampPRGateBackoff(now, rl.resetAt.Add(2*time.Second))
+		if until.After(w.backoffUntil) {
+			w.backoffUntil = until
+		}
+	}
+}
+
 func (w *PRGateWatcher) canContinuePagination(rl prGateRateLimitInfo) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	now := w.nowLocked()
-	if rl.observed {
-		w.graphqlObserved = true
-		w.graphqlLimit = rl.limit
-		w.graphqlRemaining = rl.remaining
-		w.graphqlResetAt = rl.resetAt
-		if rl.remaining == 0 && !rl.resetAt.IsZero() && now.Before(rl.resetAt) {
-			until := clampPRGateBackoff(now, rl.resetAt.Add(2*time.Second))
-			if until.After(w.backoffUntil) {
-				w.backoffUntil = until
-			}
-		}
-	}
+	w.applyGraphQLRateLimitLocked(now, rl)
 	return w.canPollLocked(now)
 }
 
@@ -1111,7 +1118,6 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 			sub:        sub,
 			terminal:   terminal,
 			expiresAt:  exp,
-			msgID:      newID("msg", nowUTC),
 		})
 	}
 	return out
@@ -1257,6 +1263,9 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			}
 			errMsg := queryErr.Error()
 			w.mu.Lock()
+			now = w.nowLocked()
+			w.applyGraphQLRateLimitLocked(now, batchRes.rl)
+			stopAfterErr := !w.canPollLocked(now)
 			w.lastError = errMsg
 			for _, t := range chunk {
 				if entry, ok := w.watches[t.key]; ok && entry == t.entry {
@@ -1265,7 +1274,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			}
 			w.mu.Unlock()
 			var rlErr *PRGateRateLimitError
-			if errors.As(queryErr, &rlErr) {
+			if errors.As(queryErr, &rlErr) || stopAfterErr {
 				break
 			}
 			continue
@@ -1276,18 +1285,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		w.mu.Lock()
 		now = w.nowLocked()
 		w.pollCount++
-		if batchRes.rl.observed {
-			w.graphqlObserved = true
-			w.graphqlLimit = batchRes.rl.limit
-			w.graphqlRemaining = batchRes.rl.remaining
-			w.graphqlResetAt = batchRes.rl.resetAt
-			if batchRes.rl.remaining == 0 && !batchRes.rl.resetAt.IsZero() && now.Before(batchRes.rl.resetAt) {
-				until := clampPRGateBackoff(now, batchRes.rl.resetAt.Add(2*time.Second))
-				if until.After(w.backoffUntil) {
-					w.backoffUntil = until
-				}
-			}
-		}
+		w.applyGraphQLRateLimitLocked(now, batchRes.rl)
 		if len(batchRes.failedTargets) > 0 || batchRes.globalErr != "" {
 			hadPartialErr = true
 			for key, msg := range batchRes.failedTargets {
@@ -1471,12 +1469,12 @@ func buildPRGateBatchQuery(targets []prGateTarget) (string, []prGateAliasMap) {
 	return b.String(), aliases
 }
 
+// clampPRGateBackoff enforces a minimum backoff floor while honoring explicit
+// server Retry-After and GraphQL/REST resetAt deadlines (including standard
+// 60-minute GitHub rate-limit windows) without truncating them to 15 minutes.
 func clampPRGateBackoff(now, candidate time.Time) time.Time {
 	if candidate.Before(now.Add(minPRGateBackoff)) {
 		return now.Add(minPRGateBackoff)
-	}
-	if candidate.After(now.Add(maxPRGateBackoff)) {
-		return now.Add(maxPRGateBackoff)
 	}
 	return candidate
 }
@@ -3003,12 +3001,20 @@ func (w *PRGateWatcher) deliverNotificationItem(
 	if item.deliveredSvc != nil && item.deliveredSvc != svc {
 		// Active coord.Service changed (e.g. SwapStore / WAL recovery) after a
 		// previous attempt inserted/published on a different store; reset
-		// per-service flags so the stable msgID is delivered durably to svc.
+		// per-service flags and clear msgID so the retry inserts with a fresh
+		// cursor-ordered ID on svc.
 		item.inserted = false
 		item.published = false
+		item.msgID = ""
 		item.deliveredSvc = nil
 	}
-	sendErr := svc.sendPRGateMessageIdempotent(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), item.msgID, &item.inserted, &item.published)
+	var nowOverride time.Time
+	w.mu.Lock()
+	if w.cfg.NowFn != nil {
+		nowOverride = w.nowLocked()
+	}
+	w.mu.Unlock()
+	sendErr := svc.sendPRGateMessageIdempotent(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), &item.msgID, nowOverride, &item.inserted, &item.published)
 	if item.inserted || item.published {
 		item.deliveredSvc = svc
 	}
@@ -3026,8 +3032,9 @@ func (s *Service) sendPRGateMessage(
 	subject string,
 	body string,
 ) error {
+	var msgID string
 	var inserted, published bool
-	return s.sendPRGateMessageIdempotent(ctx, toAgentID, toSessionID, repo, taskRef, threadID, priority, subject, body, "", &inserted, &published)
+	return s.sendPRGateMessageIdempotent(ctx, toAgentID, toSessionID, repo, taskRef, threadID, priority, subject, body, &msgID, time.Time{}, &inserted, &published)
 }
 
 func (s *Service) sendPRGateMessageIdempotent(
@@ -3040,7 +3047,8 @@ func (s *Service) sendPRGateMessageIdempotent(
 	priority string,
 	subject string,
 	body string,
-	msgID string,
+	msgID *string,
+	nowOverride time.Time,
 	inserted *bool,
 	published *bool,
 ) error {
@@ -3078,11 +3086,18 @@ func (s *Service) sendPRGateMessageIdempotent(
 			return
 		}
 		now := s.now()
+		idNow := now
+		if !nowOverride.IsZero() {
+			idNow = nowOverride
+		}
 		ttl := clampMessageTTL(0)
 		exp := now.Add(time.Duration(ttl) * time.Second)
-		id := strings.TrimSpace(msgID)
+		id := ""
+		if msgID != nil {
+			id = strings.TrimSpace(*msgID)
+		}
 		if id == "" {
-			id = newID("msg", now)
+			id = newID("msg", idNow)
 		}
 		rec := MessageRecord{
 			ID:          id,
@@ -3123,6 +3138,9 @@ func (s *Service) sendPRGateMessageIdempotent(
 			s.msgCount.Add(1)
 			if inserted != nil {
 				*inserted = true
+			}
+			if msgID != nil {
+				*msgID = rec.ID
 			}
 		}
 		if published == nil || !*published {

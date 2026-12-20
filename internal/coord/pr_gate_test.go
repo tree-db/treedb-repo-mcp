@@ -3,6 +3,7 @@ package coord
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -2993,8 +2994,9 @@ func TestPRGateWatcher_RetryAfterServiceSwapDeliversToNewService(t *testing.T) {
 
 	// Attempt 1 inserts+publishes on svcA, then flush fails.
 	w.deliverImmediate(ctx, items)
-	if got := len(drainSub(subA.Ch)); got != 1 {
-		t.Fatalf("expected 1 live push on svcA, got %d", got)
+	msgsA := drainSub(subA.Ch)
+	if len(msgsA) != 1 {
+		t.Fatalf("expected 1 live push on svcA, got %d", len(msgsA))
 	}
 
 	// Swap active coord.Service to svcB before retry.
@@ -3002,7 +3004,8 @@ func TestPRGateWatcher_RetryAfterServiceSwapDeliversToNewService(t *testing.T) {
 	curSvc = svcB
 	curMu.Unlock()
 
-	// Retry MUST detect svcB != svcA, re-insert stable msgID, live-publish, and flush durably on svcB.
+	// Retry MUST detect svcB != svcA, allocate a fresh cursor-ordered msgID,
+	// live-publish, and flush durably on svcB.
 	w.flushPendingNotifications(ctx)
 	if got := len(drainSub(subB.Ch)); got != 1 {
 		t.Fatalf("expected 1 live push on swapped svcB after retry, got %d", got)
@@ -3011,8 +3014,8 @@ func TestPRGateWatcher_RetryAfterServiceSwapDeliversToNewService(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Inbox svcB: %v", err)
 	}
-	if inboxB.UnreadCount != 1 || inboxB.Messages[0].ID != items[0].msgID {
-		t.Fatalf("expected stable msgID=%q persisted in svcB, got %+v", items[0].msgID, inboxB)
+	if inboxB.UnreadCount != 1 || inboxB.Messages[0].ID == "" || inboxB.Messages[0].ID == msgsA[0].ID {
+		t.Fatalf("expected fresh msgID distinct from svcA msgID=%q persisted in svcB, got %+v", msgsA[0].ID, inboxB)
 	}
 }
 
@@ -3041,4 +3044,256 @@ func TestPRGateWatcher_DiffCodexReviewStateIncompleteTransitions(t *testing.T) {
 	if r3 := diffPRGateStates(base, base); len(r3) != 0 {
 		t.Fatalf("expected no transition on identical state, got %+v", r3)
 	}
+}
+
+func TestPRGateWatcher_RetryAfterCursorAdvanceVisibleToWaitForMessages(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var avail atomic.Bool
+	provider := func() (*Service, error) {
+		if !avail.Load() {
+			return nil, errors.New("coord temporarily unavailable")
+		}
+		return svc, nil
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{CoordProvider: provider})
+	ctx := context.Background()
+	_, err := w.Watch(ctx, PRGateWatchInput{
+		Repo:      "tree-db/treedb-repo-mcp",
+		PR:        940,
+		AgentID:   "agent-cursor",
+		SessionID: "session-cursor-0001",
+	})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	now := time.Now().UTC()
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#940"]
+	items := w.makePendingItems(now, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 940, State: "OPEN"}, []PRGateSubscriber{{AgentID: "agent-cursor", SessionID: "session-cursor-0001", ExpiresAt: now.Unix() + 3600}}, false)
+	w.mu.Unlock()
+
+	if items[0].msgID != "" {
+		t.Fatalf("expected msgID to be allocated lazily on first insert, got %q", items[0].msgID)
+	}
+
+	// Attempt 1 fails while service is unavailable.
+	w.deliverImmediate(ctx, items)
+
+	// Another message arrives and advances the subscriber's cursor before retry.
+	time.Sleep(5 * time.Millisecond)
+	adv, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "peer",
+		ToAgentID:   "agent-cursor",
+		Body:        "intervening message",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	// Service recovers and retry inserts with a fresh msgID > adv.ID.
+	time.Sleep(5 * time.Millisecond)
+	avail.Store(true)
+	w.flushPendingNotifications(ctx)
+
+	waitRes, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID:   "agent-cursor",
+		SessionID: "session-cursor-0001",
+		AfterID:   adv.ID,
+		Timeout:   200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("WaitForMessages: %v", err)
+	}
+	if waitRes.TimedOut || len(waitRes.Messages) != 1 || !strings.Contains(waitRes.Messages[0].Body, "rollup_changed:FAILURE") {
+		t.Fatalf("expected retried PR-gate notification after cursor=%s, got %+v", adv.ID, waitRes)
+	}
+}
+
+func TestPRGateWatcher_OversizedSingleChunkExhaustedQuotaStopsNextChunk(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 8, 30, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var hits atomic.Int32
+	hugeBody := strings.Repeat("Q", maxPRGateRespBytes+512)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(curNow.Add(45*time.Minute).Unix(), 10))
+		_, _ = w.Write([]byte(hugeBody))
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+		ChunkSize:  1,
+		NowFn:      nowFn,
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 941, AgentID: "agent-c1", SessionID: "session-c1-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 942, AgentID: "agent-c1", SessionID: "session-c1-0001"})
+
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected error from oversized chunk 0 response")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected chunk 1 skipped after chunk 0 exhausted quota (1 hit), got %d", hits.Load())
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 941)
+	if st.GraphQLRemaining != 0 || st.ThrottleState != "rate_limited" {
+		t.Fatalf("expected remaining=0 and rate_limited after oversized chunk 0, got %+v", st)
+	}
+}
+
+func TestPRGateWatcher_HonorsLongExplicitResetDeadline(t *testing.T) {
+	t.Run("graphql_resetAt_45m", func(t *testing.T) {
+		svc, cleanup := openTestCoord(t)
+		defer cleanup()
+
+		var nowMu sync.Mutex
+		curNow := time.Date(2026, 12, 20, 8, 30, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		}
+
+		var hits atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			nowMu.Lock()
+			resetAt := curNow.Add(45 * time.Minute)
+			nowMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{
+						"limit":     5000,
+						"remaining": 0,
+						"resetAt":   resetAt.Format(time.RFC3339),
+					},
+					"r0": map[string]any{
+						"p0": map[string]any{"number": 943, "state": "OPEN", "headRefOid": "1111111111111111111111111111111111111111"},
+					},
+				},
+			})
+		}))
+		defer ts.Close()
+
+		w := NewPRGateWatcher(svc, PRGateConfig{
+			Endpoint:   ts.URL + "/graphql",
+			Token:      "test-token",
+			HTTPClient: ts.Client(),
+			NowFn:      nowFn,
+		})
+		ctx := context.Background()
+		_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 943, AgentID: "agent-rst", SessionID: "session-rst-0001"})
+
+		if err := w.PollOnce(ctx); err != nil {
+			t.Fatalf("Poll 1: %v", err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected 1 hit on Poll 1, got %d", hits.Load())
+		}
+
+		// Advance +20m (past legacy 15m clamp, still inside 45m reset window).
+		nowMu.Lock()
+		curNow = curNow.Add(20 * time.Minute)
+		nowMu.Unlock()
+		if err := w.PollOnce(ctx); err != nil {
+			t.Fatalf("Poll 2: %v", err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected 0 premature polls at +20m during 45m reset window (1 hit total), got %d", hits.Load())
+		}
+
+		// Advance past 45m window (+26m more = +46m total).
+		nowMu.Lock()
+		curNow = curNow.Add(26 * time.Minute)
+		nowMu.Unlock()
+		if err := w.PollOnce(ctx); err != nil {
+			t.Fatalf("Poll 3: %v", err)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("expected poll to resume after 45m reset window (2 hits total), got %d", hits.Load())
+		}
+	})
+
+	t.Run("retry_after_45m", func(t *testing.T) {
+		svc, cleanup := openTestCoord(t)
+		defer cleanup()
+
+		var nowMu sync.Mutex
+		curNow := time.Date(2026, 12, 20, 8, 30, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		}
+
+		var hits atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if hits.Add(1) == 1 {
+				w.Header().Set("Retry-After", "2700")
+				http.Error(w, "secondary rate limit", http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{"number": 944, "state": "OPEN", "headRefOid": "2222222222222222222222222222222222222222"},
+					},
+				},
+			})
+		}))
+		defer ts.Close()
+
+		w := NewPRGateWatcher(svc, PRGateConfig{
+			Endpoint:   ts.URL + "/graphql",
+			Token:      "test-token",
+			HTTPClient: ts.Client(),
+			NowFn:      nowFn,
+		})
+		ctx := context.Background()
+		_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 944, AgentID: "agent-ra", SessionID: "session-ra-0001"})
+
+		if err := w.PollOnce(ctx); err == nil {
+			t.Fatal("expected rate limit error on Poll 1")
+		}
+
+		// Advance +20m: must still honor Retry-After: 2700 (45m).
+		nowMu.Lock()
+		curNow = curNow.Add(20 * time.Minute)
+		nowMu.Unlock()
+		_ = w.PollOnce(ctx)
+		if hits.Load() != 1 {
+			t.Fatalf("expected 0 premature polls at +20m during Retry-After=45m (1 hit total), got %d", hits.Load())
+		}
+
+		// Advance +26m (total +46m): must resume cleanly.
+		nowMu.Lock()
+		curNow = curNow.Add(26 * time.Minute)
+		nowMu.Unlock()
+		if err := w.PollOnce(ctx); err != nil {
+			t.Fatalf("expected Poll 3 to succeed after Retry-After=45m, got %v", err)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("expected 2 hits after Retry-After expired, got %d", hits.Load())
+		}
+	})
 }
