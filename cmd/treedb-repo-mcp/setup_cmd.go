@@ -141,6 +141,8 @@ func runSetup(args []string) error {
 	yesFlag := fs.Bool("yes", false, "Accept defaults and apply without interactive prompts")
 	bugReportsFlag := fs.String("bug-reports", "", "Bug-report preference: off (default) or local (Level-1 previewable redacted GitHub Issue URL)")
 	runModeFlag := fs.String("run-mode", "", "Run mode to record in preferences: stdio, http_daemon, or remote")
+	uninstallFlag := fs.Bool("uninstall", false, "Remove only TreeDB-managed MCP entries, directive blocks, and managed skills")
+	allowUnreachable := fs.Bool("allow-unreachable", false, "Allow saving an unreachable remote --url without failing the /health check")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -201,6 +203,13 @@ func runSetup(args []string) error {
 	if err != nil || home == "" {
 		return fmt.Errorf("resolve home directory: %w", err)
 	}
+	if *uninstallFlag {
+		clients, uErr := resolveSetupClients(home, *clientSel)
+		if uErr != nil {
+			return uErr
+		}
+		return runSetupUninstall(home, clients, *dryRun)
+	}
 
 	regArg := strings.TrimSpace(*cfgPath)
 	if regArg == "" {
@@ -239,7 +248,7 @@ func runSetup(args []string) error {
 	var openWebsite bool
 
 	var clients []string
-	if !*nonInteractive && !*yesFlag && !*dryRun && !clientExplicit && !profileExplicit && url == "" && isInteractiveTTY(os.Stdin) && isInteractiveTTY(os.Stdout) && os.Getenv("CI") == "" {
+	if !*nonInteractive && !*yesFlag && !*dryRun && !clientExplicit && !profileExplicit && !runModeExplicit && !bugExplicit && url == "" && isInteractiveTTY(os.Stdin) && isInteractiveTTY(os.Stdout) && os.Getenv("CI") == "" {
 		ans, wErr := runInteractiveSetupWizard(os.Stdin, os.Stdout, home, regArg)
 		if errors.Is(wErr, io.EOF) {
 			fmt.Println("\nSetup cancelled (EOF); no files modified.")
@@ -280,6 +289,11 @@ func runSetup(args []string) error {
 	}
 	if url != "" && !isValidHTTPURL(url) {
 		return fmt.Errorf("invalid --url %q (expected http(s)://host[:port]/mcp)", url)
+	}
+	if url != "" && runModePref == "remote" && !*allowUnreachable && !*dryRun {
+		if !probeHealthEndpoint(url) {
+			return fmt.Errorf("remote MCP /health check failed for %s (pass --allow-unreachable to save anyway)", sanitizeDirectiveURL(url))
+		}
 	}
 	directive := buildIDEDirectiveProfile("", url, directiveProfile)
 
@@ -422,7 +436,7 @@ func runSetup(args []string) error {
 		printFirst60SecondsSummary(os.Stdout, regArg, url, runModePref)
 		if openWebsite {
 			target := treedbAgentsSiteURL
-			if url != "" {
+			if runModePref == "remote" && url != "" {
 				if d := deriveEndpointURL(url, "/dashboard"); d != "" {
 					target = d
 				}
