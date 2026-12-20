@@ -345,6 +345,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			return true
 		}
 	}
+	rollbackCh := coordSvc.DeliveryRollbackSignal()
 	if deliverUnread {
 		if !drainInbox("") {
 			return
@@ -376,6 +377,17 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			}
 			if !drainInbox(minID) {
 				return
+			}
+		case <-rollbackCh:
+			rollbackCh = coordSvc.DeliveryRollbackSignal()
+			if deliverUnread || lastEventID != "" || liveFloorID != "" {
+				minID := ""
+				if !deliverUnread && lastEventID == "" {
+					minID = liveFloorID
+				}
+				if !drainInbox(minID) {
+					return
+				}
 			}
 		case <-ticker.C:
 			if _, wErr := fmt.Fprintf(w, ": keepalive %d\n\n", time.Now().UTC().Unix()); wErr != nil {

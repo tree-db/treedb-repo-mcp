@@ -1754,3 +1754,108 @@ func TestHandleMessageStream_ReconcilesLiveAfterChannelOverflow(t *testing.T) {
 		}
 	}
 }
+
+func TestHandleMessageStream_LateSubscriberWakesOnRollbackWithEmptyInitialInbox(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-rbwake"
+	const sessID = "session-sse-rbwake-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	seed, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-rbwake", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	if _, err := svc.AckMessages(ctx, coord.AckInput{AgentID: agentID, SessionID: sessID, MessageIDs: []string{seed.ID}}); err != nil {
+		t.Fatalf("AckMessages seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	bw1 := &blockingFlushResponseWriter{
+		enteredCh:   make(chan struct{}),
+		releaseCh:   make(chan struct{}),
+		blockOnce:   true,
+		failOnFlush: true,
+	}
+	rw2 := &recordingFlushResponseWriter{}
+	ctx1, cancel1 := context.WithCancel(ctx)
+	ctx2, cancel2 := context.WithCancel(ctx)
+	defer cancel1()
+	defer cancel2()
+
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&after_id=" + seed.ID
+	req1 := httptest.NewRequest(http.MethodGet, url, nil).WithContext(ctx1)
+	req2 := httptest.NewRequest(http.MethodGet, url, nil).WithContext(ctx2)
+
+	done1 := make(chan struct{})
+	go func() { defer close(done1); h.ServeHTTP(bw1, req1) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for bw1.flushCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if bw1.flushCount() == 0 {
+		close(bw1.releaseCh)
+		t.Fatal("timed out waiting for stream 1 connected flush")
+	}
+
+	msg1, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-rbwake", ToAgentID: agentID, Repo: repo, Subject: "msg1", Body: "msg1",
+	})
+	if err != nil {
+		close(bw1.releaseCh)
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+	select {
+	case <-bw1.enteredCh:
+	case <-time.After(2 * time.Second):
+		close(bw1.releaseCh)
+		t.Fatal("timed out waiting for stream 1 Flush(msg1)")
+	}
+
+	// Stream 2 connects AFTER msg1 was published and while stream 1 holds msg1.
+	// Its initial UndeliveredOnly inbox is empty, so it enters the live loop.
+	done2 := make(chan struct{})
+	go func() { defer close(done2); h.ServeHTTP(rw2, req2) }()
+	deadline = time.Now().Add(2 * time.Second)
+	for rw2.flushCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if rw2.flushCount() == 0 {
+		close(bw1.releaseCh)
+		t.Fatal("timed out waiting for stream 2 connected flush")
+	}
+	time.Sleep(60 * time.Millisecond)
+	if got := rw2.ids(); len(got) != 0 {
+		close(bw1.releaseCh)
+		t.Fatalf("expected stream 2 initial inbox empty while stream 1 holds msg1, got %v", got)
+	}
+
+	// Stream 1 fails Flush and rolls back msg1 with zero subsequent publications.
+	close(bw1.releaseCh)
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stream 1 exit")
+	}
+
+	// Stream 2 MUST wake on deliveryRollbackCh and deliver msg1.
+	deadline = time.Now().Add(2 * time.Second)
+	for len(rw2.ids()) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := rw2.ids()
+	cancel2()
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stream 2 exit")
+	}
+	if len(got) != 1 || got[0] != msg1.ID {
+		t.Fatalf("expected stream 2 to wake on rollback and deliver [%s], got %v", msg1.ID, got)
+	}
+}

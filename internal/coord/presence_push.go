@@ -3887,6 +3887,14 @@ func (s *Service) hasTargetRollbackSinceLocked(canonSessionLower string, aliasLo
 	return false
 }
 
+// DeliveryRollbackSignal returns a channel closed whenever any provisional
+// delivery claim rolls back. Callers should sample it before reading an inbox
+// snapshot and refresh it after each wakeup.
+func (s *Service) DeliveryRollbackSignal() <-chan struct{} {
+	ch, _ := s.deliveryRollbackSignal()
+	return ch
+}
+
 func (s *Service) deliveryRollbackSignal() (<-chan struct{}, uint64) {
 	if s == nil {
 		return nil, 0
