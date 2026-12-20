@@ -2566,99 +2566,9 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 	unreadOnly := true
 	undeliveredOnly := opts.MarkDelivered && !s.readOnly
 	deadline := time.Now().Add(timeout)
-	var drainedLive []MessageRecord
-	for {
-		if ctx.Err() != nil || !time.Now().Before(deadline) {
-			break
-		}
-		inbox, err := s.Inbox(ctx, InboxOptions{
-			AgentID:         aid,
-			SessionID:       opts.SessionID,
-			Repo:            canonRepo,
-			ThreadID:        opts.ThreadID,
-			Priority:        opts.Priority,
-			AfterID:         opts.AfterID,
-			UnreadOnly:      &unreadOnly,
-			UndeliveredOnly: undeliveredOnly,
-			Limit:           limit,
-		})
-		if err != nil || len(inbox.Messages) == 0 {
-			break
-		}
-		filtered := filterMessagesAfterID(inbox.Messages, opts.AfterID)
-		if len(filtered) == 0 {
-			break
-		}
-		if s.waitAfterInboxFn != nil {
-			s.waitAfterInboxFn()
-		}
-		// Because SubscribeMessages runs before Inbox, a message sent right
-		// after subscribing may already be persisted AND buffered on sub.Ch
-		// (SendMessage holds s.mu across insertDoc + broker.Publish). Drain
-		// sub.Ch non-blockingly so live pushes during setup report Pushed: true
-		// while pre-existing unread mail still reports Pushed: false. Retain
-		// drained messages absent from the snapshot so a lost claim race never
-		// drops them before the blocking receive loop.
-		filteredIDs := make(map[string]struct{}, len(filtered))
-		for _, m := range filtered {
-			filteredIDs[m.ID] = struct{}{}
-		}
-		var pushedIDs map[string]struct{}
-		for {
-			select {
-			case pushedMsg, open := <-sub.Ch:
-				if !open {
-					goto doneDrainInbox
-				}
-				if pushedIDs == nil {
-					pushedIDs = make(map[string]struct{})
-				}
-				pushedIDs[pushedMsg.ID] = struct{}{}
-				if _, inSnap := filteredIDs[pushedMsg.ID]; !inSnap {
-					drainedLive = append(drainedLive, pushedMsg)
-				}
-			default:
-				goto doneDrainInbox
-			}
-		}
-	doneDrainInbox:
-		pushed := false
-		if len(pushedIDs) > 0 {
-			for _, m := range filtered {
-				if _, ok := pushedIDs[m.ID]; ok {
-					pushed = true
-					break
-				}
-			}
-		}
-		if opts.MarkDelivered && !s.readOnly {
-			var claimErr error
-			filtered, claimErr = s.claimDeliveredWithRetryCtx(ctx, aid, opts.SessionID, filtered, transport)
-			if claimErr != nil {
-				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, claimErr
-			}
-			if len(filtered) == 0 {
-				// Another concurrent consumer claimed the returned batch between
-				// Inbox and claim; retry Inbox while before deadline to pick up
-				// any remaining undelivered rows.
-				continue
-			}
-		}
-		if len(filtered) > 0 {
-			return WaitMessagesResult{
-				AgentID:  aid,
-				Messages: filtered,
-				Pushed:   pushed,
-			}, nil
-		}
-	}
-
-	remaining := time.Until(deadline)
-	if remaining < 0 {
-		remaining = 0
-	}
-	timer := time.NewTimer(remaining)
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+	var drainedLive []MessageRecord
 
 	threadLow := strings.ToLower(strings.TrimSpace(opts.ThreadID))
 	prioLow := strings.ToLower(strings.TrimSpace(opts.Priority))
@@ -2691,80 +2601,175 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 	}
 
 	for {
-		var msg MessageRecord
-		if len(drainedLive) > 0 {
-			msg = drainedLive[0]
-			drainedLive = drainedLive[1:]
-		} else {
-			var ok bool
-			select {
-			case msg, ok = <-sub.Ch:
-				if !ok {
-					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
-				}
-			case <-timer.C:
-				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
-			case <-s.BrokerClosedCh():
-				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
-			case <-ctx.Done():
+		for {
+			if ctx.Err() != nil {
 				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, ctx.Err()
 			}
-		}
-		if !eligible(msg) {
-			continue
-		}
-		msgs := []MessageRecord{msg}
-		// Drain any additional immediately queued messages without blocking.
-		for len(msgs) < limit {
-			if len(drainedLive) > 0 {
-				next := drainedLive[0]
-				drainedLive = drainedLive[1:]
-				if eligible(next) {
-					msgs = append(msgs, next)
+			if !time.Now().Before(deadline) {
+				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+			}
+			inbox, err := s.Inbox(ctx, InboxOptions{
+				AgentID:         aid,
+				SessionID:       opts.SessionID,
+				Repo:            canonRepo,
+				ThreadID:        opts.ThreadID,
+				Priority:        opts.Priority,
+				AfterID:         opts.AfterID,
+				UnreadOnly:      &unreadOnly,
+				UndeliveredOnly: undeliveredOnly,
+				Limit:           limit,
+			})
+			if err != nil || len(inbox.Messages) == 0 {
+				break
+			}
+			filtered := filterMessagesAfterID(inbox.Messages, opts.AfterID)
+			if len(filtered) == 0 {
+				break
+			}
+			if s.waitAfterInboxFn != nil {
+				s.waitAfterInboxFn()
+			}
+			// Because SubscribeMessages runs before Inbox, a message sent right
+			// after subscribing may already be persisted AND buffered on sub.Ch
+			// (SendMessage holds s.mu across insertDoc + broker.Publish). Drain
+			// sub.Ch non-blockingly so live pushes during setup report Pushed: true
+			// while pre-existing unread mail still reports Pushed: false. Retain
+			// drained messages absent from the snapshot so a lost claim race never
+			// drops them before the blocking receive loop.
+			filteredIDs := make(map[string]struct{}, len(filtered))
+			for _, m := range filtered {
+				filteredIDs[m.ID] = struct{}{}
+			}
+			var pushedIDs map[string]struct{}
+			for {
+				select {
+				case pushedMsg, open := <-sub.Ch:
+					if !open {
+						goto doneDrainInbox
+					}
+					if pushedIDs == nil {
+						pushedIDs = make(map[string]struct{})
+					}
+					pushedIDs[pushedMsg.ID] = struct{}{}
+					if _, inSnap := filteredIDs[pushedMsg.ID]; !inSnap {
+						drainedLive = append(drainedLive, pushedMsg)
+					}
+				default:
+					goto doneDrainInbox
 				}
+			}
+		doneDrainInbox:
+			pushed := false
+			if len(pushedIDs) > 0 {
+				for _, m := range filtered {
+					if _, ok := pushedIDs[m.ID]; ok {
+						pushed = true
+						break
+					}
+				}
+			}
+			if opts.MarkDelivered && !s.readOnly {
+				var claimErr error
+				filtered, claimErr = s.claimDeliveredWithRetryCtx(ctx, aid, opts.SessionID, filtered, transport)
+				if claimErr != nil {
+					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, claimErr
+				}
+				if len(filtered) == 0 {
+					// Another concurrent consumer claimed the returned batch between
+					// Inbox and claim; retry Inbox while before deadline to pick up
+					// any remaining undelivered rows.
+					continue
+				}
+			}
+			if len(filtered) > 0 {
+				return WaitMessagesResult{
+					AgentID:  aid,
+					Messages: filtered,
+					Pushed:   pushed,
+				}, nil
+			}
+		}
+
+		recheckInbox := false
+		for !recheckInbox {
+			var msg MessageRecord
+			if len(drainedLive) > 0 {
+				msg = drainedLive[0]
+				drainedLive = drainedLive[1:]
+			} else {
+				var ok bool
+				select {
+				case msg, ok = <-sub.Ch:
+					if !ok {
+						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+					}
+				case <-timer.C:
+					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+				case <-s.BrokerClosedCh():
+					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+				case <-ctx.Done():
+					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, ctx.Err()
+				}
+			}
+			if !eligible(msg) {
 				continue
 			}
-			select {
-			case next, ok := <-sub.Ch:
-				if !ok {
+			msgs := []MessageRecord{msg}
+			// Drain any additional immediately queued messages without blocking.
+			for len(msgs) < limit {
+				if len(drainedLive) > 0 {
+					next := drainedLive[0]
+					drainedLive = drainedLive[1:]
+					if eligible(next) {
+						msgs = append(msgs, next)
+					}
+					continue
+				}
+				select {
+				case next, ok := <-sub.Ch:
+					if !ok {
+						goto doneDrain
+					}
+					if selfCheck(next) {
+						continue
+					}
+					if len(repoKeys) > 0 && next.Repo != "" && !s.repoMatchesKeys(next.Repo, repoKeys) {
+						continue
+					}
+					if threadLow != "" && strings.ToLower(next.ThreadID) != threadLow {
+						continue
+					}
+					if prioLow != "" && strings.ToLower(next.Priority) != prioLow {
+						continue
+					}
+					msgs = append(msgs, next)
+				default:
 					goto doneDrain
 				}
-				if selfCheck(next) {
-					continue
-				}
-				if len(repoKeys) > 0 && next.Repo != "" && !s.repoMatchesKeys(next.Repo, repoKeys) {
-					continue
-				}
-				if threadLow != "" && strings.ToLower(next.ThreadID) != threadLow {
-					continue
-				}
-				if prioLow != "" && strings.ToLower(next.Priority) != prioLow {
-					continue
-				}
-				msgs = append(msgs, next)
-			default:
-				goto doneDrain
 			}
+		doneDrain:
+			if opts.MarkDelivered && !s.readOnly {
+				if s.waitBeforeClaimFn != nil {
+					s.waitBeforeClaimFn()
+				}
+				var claimErr error
+				msgs, claimErr = s.claimDeliveredWithRetryCtx(ctx, aid, opts.SessionID, msgs, transport)
+				if claimErr != nil {
+					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, claimErr
+				}
+				if len(msgs) == 0 {
+					// Lost live claim race: recheck durable inbox before blocking
+					// again so arrivals dropped when sub.Ch filled (>32) recover.
+					recheckInbox = true
+					continue
+				}
+			}
+			return WaitMessagesResult{
+				AgentID:  aid,
+				Messages: msgs,
+				Pushed:   true,
+			}, nil
 		}
-	doneDrain:
-		if opts.MarkDelivered && !s.readOnly {
-			if s.waitBeforeClaimFn != nil {
-				s.waitBeforeClaimFn()
-			}
-			var claimErr error
-			msgs, claimErr = s.claimDeliveredWithRetryCtx(ctx, aid, opts.SessionID, msgs, transport)
-			if claimErr != nil {
-				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, claimErr
-			}
-			if len(msgs) == 0 {
-				continue
-			}
-		}
-		return WaitMessagesResult{
-			AgentID:  aid,
-			Messages: msgs,
-			Pushed:   true,
-		}, nil
 	}
 }
 

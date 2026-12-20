@@ -326,6 +326,7 @@ type PRGateWatcher struct {
 	deliveredSeq         map[prGateDeliveryKey]uint64
 	latestSubGen         map[prGateDeliveryKey]uint64
 	latestSessionEpoch   map[prGateDeliveryKey]uint64
+	inFlightTerminalRefs map[prGateDeliveryKey]int
 	stateSeq             uint64
 	subGen               uint64
 	sessEpoch            uint64
@@ -759,14 +760,7 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 				sessionLower: sk.sessionLower,
 			}
 			w.latestSessionEpoch[dk] = w.sessEpoch
-			if len(w.latestSessionEpoch) > maxPRGateWatches*maxPRGateSubsPerWatch {
-				for k := range w.latestSessionEpoch {
-					delete(w.latestSessionEpoch, k)
-					if len(w.latestSessionEpoch) <= maxPRGateWatches*maxPRGateSubsPerWatch/2 {
-						break
-					}
-				}
-			}
+			w.pruneDeliveryGenMapLocked(w.latestSessionEpoch, true)
 		}
 	} else if !subExists {
 		w.subGen++
@@ -780,14 +774,7 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 			sessionLower: "",
 		}
 		w.latestSubGen[dk] = w.subGen
-		if len(w.latestSubGen) > maxPRGateWatches*maxPRGateSubsPerWatch {
-			for k := range w.latestSubGen {
-				delete(w.latestSubGen, k)
-				if len(w.latestSubGen) <= maxPRGateWatches*maxPRGateSubsPerWatch/2 {
-					break
-				}
-			}
-		}
+		w.pruneDeliveryGenMapLocked(w.latestSubGen, false)
 	}
 	entry.subscribers[sk] = PRGateSubscriber{
 		AgentID:      agentID,
@@ -1214,6 +1201,36 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 	if len(items) == 0 {
 		return
 	}
+	var terminalRefKeys []prGateDeliveryKey
+	for i := range items {
+		if items[i].terminal {
+			terminalRefKeys = append(terminalRefKeys, w.deliveryKey(items[i]))
+		}
+	}
+	if len(terminalRefKeys) > 0 {
+		w.mu.Lock()
+		if w.inFlightTerminalRefs == nil {
+			w.inFlightTerminalRefs = make(map[prGateDeliveryKey]int, len(terminalRefKeys))
+		}
+		for _, k := range terminalRefKeys {
+			w.inFlightTerminalRefs[k]++
+		}
+		w.mu.Unlock()
+		defer func() {
+			w.mu.Lock()
+			for _, k := range terminalRefKeys {
+				if n := w.inFlightTerminalRefs[k] - 1; n <= 0 {
+					delete(w.inFlightTerminalRefs, k)
+				} else {
+					w.inFlightTerminalRefs[k] = n
+				}
+			}
+			if len(w.inFlightTerminalRefs) == 0 {
+				w.inFlightTerminalRefs = nil
+			}
+			w.mu.Unlock()
+		}()
+	}
 	type pendingFlushItem struct {
 		item prGatePendingItem
 	}
@@ -1389,6 +1406,52 @@ func (w *PRGateWatcher) isActiveNonterminalSubLocked(item prGatePendingItem) boo
 		return item.subGen == 0 || curGen == item.subGen
 	}
 	return false
+}
+
+func (w *PRGateWatcher) hasDeliveryGenRefLocked(k prGateDeliveryKey, isSession bool) bool {
+	if w.inFlightTerminalRefs[k] > 0 {
+		return true
+	}
+	for _, item := range w.pendingByKey {
+		if item.terminal && w.deliveryKey(item) == k {
+			return true
+		}
+	}
+	for _, item := range w.pendingMarkerRepairs {
+		if item.terminal && w.deliveryKey(item) == k {
+			return true
+		}
+	}
+	if entry, ok := w.watches[k.watchKey]; ok {
+		if isSession {
+			if _, exists := entry.sessionEpochs[k.sessionLower]; exists {
+				return true
+			}
+		} else {
+			sk := prGateSubscriberKey{agentLower: k.agentLower, sessionLower: ""}
+			if _, exists := entry.subGens[sk]; exists {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (w *PRGateWatcher) pruneDeliveryGenMapLocked(m map[prGateDeliveryKey]uint64, isSession bool) {
+	limit := maxPRGateWatches * maxPRGateSubsPerWatch
+	if len(m) <= limit {
+		return
+	}
+	target := limit / 2
+	for k := range m {
+		if len(m) <= target {
+			break
+		}
+		if w.hasDeliveryGenRefLocked(k, isSession) {
+			continue
+		}
+		delete(m, k)
+	}
 }
 
 func (w *PRGateWatcher) isSupersededItem(item prGatePendingItem) bool {

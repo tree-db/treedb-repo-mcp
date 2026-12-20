@@ -11685,3 +11685,158 @@ func TestPRGateWatcher_PendingOverflowNotifiesNewPendingCheck(t *testing.T) {
 		t.Fatalf("expected conservative pending_check_overflow_changed notification under pending overflow, got %+v", bodies)
 	}
 }
+
+func TestWaitForMessages_RechecksInboxAfterLostLiveBurstClaim(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-lbc-0001"
+	ctx := context.Background()
+
+	waiterPaused := make(chan struct{})
+	releaseWaiter := make(chan struct{})
+	var pauseOnce atomic.Bool
+	pauseOnce.Store(true)
+	svc.waitBeforeClaimFn = func() {
+		if pauseOnce.CompareAndSwap(true, false) {
+			close(waiterPaused)
+			<-releaseWaiter
+		}
+	}
+
+	waitDone := make(chan WaitMessagesResult, 1)
+	waitErrCh := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID:       "agent-lbc",
+			SessionID:     sessID,
+			Repo:          repo,
+			Transport:     "mcp-wait",
+			Limit:         32,
+			MarkDelivered: true,
+			Timeout:       2 * time.Second,
+		})
+		waitErrCh <- wErr
+		waitDone <- res
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for svc.broker.StreamCount("agent-lbc") == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if svc.broker.StreamCount("agent-lbc") == 0 {
+		t.Fatal("timed out waiting for WaitForMessages subscriber")
+	}
+
+	// Send 36 messages (>32 sub.Ch buffer) so at least 4 are durable-only.
+	for i := 0; i < 36; i++ {
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender-lbc", ToAgentID: "agent-lbc", Repo: repo,
+			Subject: "burst-" + strconv.Itoa(i), Body: "body",
+		}); err != nil {
+			t.Fatalf("SendMessage %d: %v", i, err)
+		}
+	}
+
+	// Wait until waiter drained the 32 buffered live messages and paused before claiming.
+	<-waiterPaused
+	// Competing consumer claims the 32 newest messages? Actually pop 32 via piggyback
+	// so every buffered live message loses the claim race while 4 remain undelivered!
+	claimed := svc.PopPiggybackMessagesForSession(ctx, "agent-lbc", sessID, 32)
+	if len(claimed) != 32 {
+		t.Fatalf("expected piggyback to claim 32 messages, got %d", len(claimed))
+	}
+
+	close(releaseWaiter)
+	wRes := <-waitDone
+	elapsed := time.Since(start)
+	if wErr := <-waitErrCh; wErr != nil {
+		t.Fatalf("WaitForMessages: %v", wErr)
+	}
+	if wRes.TimedOut || len(wRes.Messages) == 0 {
+		t.Fatalf("expected waiter to recover remaining durable messages after lost live burst claim, got %+v", wRes)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("expected immediate recovery without timing out, took %s", elapsed)
+	}
+}
+
+func TestPRGateWatcher_GenMapPruningPreservesInFlightTerminalSupersession(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-gmp-0001"
+	ctx := context.Background()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var blockOnce atomic.Bool
+	blockOnce.Store(true)
+
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		CoordProvider: func() (*Service, error) {
+			if blockOnce.CompareAndSwap(true, false) {
+				close(entered)
+				<-release
+			}
+			return svc, nil
+		},
+	})
+	if _, err := w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1127, AgentID: "agent-gmp", SessionID: sessID}); err != nil {
+		t.Fatalf("Watch 1: %v", err)
+	}
+	w.mu.Lock()
+	entry := w.watches[repo+"#1127"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-gmp", sessionLower: sessID}]
+	items := w.makePendingItems(time.Now(), entry, []string{"state_changed:CLOSED"}, PRGateState{Repo: repo, PR: 1127, State: "CLOSED"}, []PRGateSubscriber{subInfo}, true)
+	dk := w.deliveryKey(items[0])
+	w.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.deliverImmediate(ctx, items)
+	}()
+
+	// While terminal delivery is in-flight, rewatch then unwatch so the watch is
+	// gone and only latestSessionEpoch[dk] records supersession.
+	<-entered
+	if _, err := w.Unwatch(ctx, PRGateUnwatchInput{Repo: repo, PR: 1127, AgentID: "agent-gmp", SessionID: sessID}); err != nil {
+		t.Fatalf("Unwatch 1: %v", err)
+	}
+	if _, err := w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1127, AgentID: "agent-gmp", SessionID: sessID}); err != nil {
+		t.Fatalf("Watch 2: %v", err)
+	}
+	if _, err := w.Unwatch(ctx, PRGateUnwatchInput{Repo: repo, PR: 1127, AgentID: "agent-gmp", SessionID: sessID}); err != nil {
+		t.Fatalf("Unwatch 2: %v", err)
+	}
+
+	// Overflow latestSessionEpoch and run pruning directly under w.mu.
+	w.mu.Lock()
+	for i := 0; i < maxPRGateWatches*maxPRGateSubsPerWatch+10; i++ {
+		w.latestSessionEpoch[prGateDeliveryKey{
+			watchKey:     "other/repo#" + strconv.Itoa(i),
+			sessionLower: "session-dummy-" + strconv.Itoa(i),
+		}] = uint64(i + 1)
+	}
+	w.pruneDeliveryGenMapLocked(w.latestSessionEpoch, true)
+	_, retained := w.latestSessionEpoch[dk]
+	w.mu.Unlock()
+	if !retained {
+		t.Fatalf("expected latestSessionEpoch[%+v] preserved while terminal delivery is in flight", dk)
+	}
+
+	close(release)
+	<-done
+
+	inb, err := svc.Inbox(ctx, InboxOptions{AgentID: "agent-gmp", SessionID: sessID})
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if inb.UnreadCount != 0 {
+		t.Fatalf("expected obsolete CLOSED notification suppressed after pruning, got %d messages", inb.UnreadCount)
+	}
+}
