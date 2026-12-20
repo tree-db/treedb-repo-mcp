@@ -13571,3 +13571,95 @@ func TestPRGateWatcher_PendingLiveDeliveredExhaustedEntriesRecoverAfterStoreRest
 		t.Fatalf("expected new notification published after cache recovery, got %d pushes", len(pushed))
 	}
 }
+
+func TestPRGateWatcher_WatchAdmissionBackpressureCountsInFlightRetries(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	now := time.Date(2026, 12, 20, 15, 30, 0, 0, time.UTC)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var blockOnce atomic.Bool
+	blockOnce.Store(true)
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		NowFn: func() time.Time { return now },
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, _ string) error {
+		if blockOnce.CompareAndSwap(true, false) {
+			close(entered)
+			<-release
+		}
+		return nil
+	}
+
+	const repo = "tree-db/treedb-repo-mcp"
+	ctx := context.Background()
+
+	// Seed a full retry batch of maxPRGatePendingNotifies unexpired obligations.
+	w.mu.Lock()
+	w.pendingByKey = make(map[prGatePendingKey]prGatePendingItem, maxPRGatePendingNotifies)
+	for i := 0; i < maxPRGatePendingNotifies; i++ {
+		pk := prGatePendingKey{
+			watchKey:     repo + "#" + strconv.Itoa(4000+i),
+			sessionLower: "session-ifb-" + strconv.Itoa(i),
+			terminal:     true,
+		}
+		w.pendingByKey[pk] = prGatePendingItem{
+			key:       pk.watchKey,
+			repo:      repo,
+			pr:        4000 + i,
+			terminal:  true,
+			expiresAt: now.Unix() + 86400,
+			sub: PRGateSubscriber{
+				AgentID:   "agent-ifb-" + strconv.Itoa(i),
+				SessionID: "session-ifb-" + strconv.Itoa(i),
+				ExpiresAt: now.Unix() + 86400,
+			},
+		}
+	}
+	w.mu.Unlock()
+
+	flushDone := make(chan struct{})
+	go func() {
+		defer close(flushDone)
+		w.flushPendingNotifications(ctx)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for retry batch to enter delivery callback")
+	}
+
+	// While the full retry batch is blocked in-flight (maps cleared), Watch MUST
+	// still reject new watches under admission backpressure.
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1999, AgentID: "agent-ifb-new", SessionID: "session-ifb-new-01", TTLSec: 600,
+	}); err == nil || !strings.Contains(err.Error(), "retry limit reached") {
+		close(release)
+		t.Fatalf("expected backpressure error while full retry batch is in-flight, got %v", err)
+	}
+
+	close(release)
+	select {
+	case <-flushDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for flushPendingNotifications to complete")
+	}
+
+	w.mu.Lock()
+	inFlight := w.inFlightRetryCount
+	w.mu.Unlock()
+	if inFlight != 0 {
+		t.Fatalf("expected inFlightRetryCount == 0 after flush completed, got %d", inFlight)
+	}
+
+	// Once the retry batch completes cleanly, new watches are admitted again.
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1999, AgentID: "agent-ifb-new", SessionID: "session-ifb-new-01", TTLSec: 600,
+	}); err != nil {
+		t.Fatalf("expected Watch to succeed after in-flight retries completed, got %v", err)
+	}
+}
