@@ -50,6 +50,7 @@ const (
 )
 
 var errPRGateRespTooLarge = errors.New("pr_gate: github graphql response exceeded size limit")
+var errPRGateUnauthorized = errors.New("pr_gate: github graphql unauthorized")
 
 var (
 	prGateIdentRE       = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -1592,7 +1593,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			}
 			w.mu.Unlock()
 			var rlErr *PRGateRateLimitError
-			if errors.As(queryErr, &rlErr) || stopAfterErr {
+			if errors.As(queryErr, &rlErr) || errors.Is(queryErr, errPRGateUnauthorized) || stopAfterErr {
 				if polledAny && len(chunk) > 0 {
 					stoppedEarly = true
 					resumeKey = chunk[0].key
@@ -2151,6 +2152,9 @@ func (w *PRGateWatcher) executeChunkWithSplit(
 	}
 	mid := len(chunk) / 2
 	left, leftErr := w.executeChunkWithSplit(ctx, endpoint, client, token, gov, chunk[:mid])
+	if errors.Is(leftErr, errPRGateUnauthorized) {
+		return left, leftErr
+	}
 	if !w.canContinuePagination(left.rl) {
 		if left.failedTargets == nil {
 			left.failedTargets = make(map[string]string, len(chunk))
@@ -2271,6 +2275,13 @@ func (w *PRGateWatcher) executeBatchQuery(
 	bodyStr := strings.TrimSpace(string(body))
 	if resp.StatusCode == http.StatusUnauthorized {
 		w.invalidateAutoToken(token)
+		if bodyStr != "" {
+			return prGateBatchResult{rl: rl}, fmt.Errorf("%w: HTTP 401: %s", errPRGateUnauthorized, bodyStr)
+		}
+		if readErr != nil {
+			return prGateBatchResult{rl: rl}, fmt.Errorf("%w: HTTP 401: %v", errPRGateUnauthorized, readErr)
+		}
+		return prGateBatchResult{rl: rl}, fmt.Errorf("%w: HTTP 401", errPRGateUnauthorized)
 	}
 	if readErr != nil {
 		if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, "") {
@@ -2456,6 +2467,9 @@ func (w *PRGateWatcher) executeBatchQuery(
 				if pageErr != nil {
 					states[i].UnresolvedThreadsIncomplete = true
 					res.failedTargets[p.target.key] = pageErr.Error()
+					if errors.Is(pageErr, errPRGateUnauthorized) {
+						return res, pageErr
+					}
 				} else {
 					states[i].UnresolvedThreadsIncomplete = incomplete
 				}
@@ -2487,6 +2501,9 @@ func (w *PRGateWatcher) executeBatchQuery(
 				if pageErr != nil {
 					states[i].ChecksIncomplete = true
 					res.failedTargets[p.target.key] = pageErr.Error()
+					if errors.Is(pageErr, errPRGateUnauthorized) {
+						return res, pageErr
+					}
 				} else {
 					states[i].ChecksIncomplete = p.checksHasUnknown || incomplete
 				}
@@ -2528,6 +2545,9 @@ func (w *PRGateWatcher) executeBatchQuery(
 				if pageErr != nil {
 					states[i].CodexReviewStateIncomplete = true
 					res.failedTargets[p.target.key] = pageErr.Error()
+					if errors.Is(pageErr, errPRGateUnauthorized) {
+						return res, pageErr
+					}
 				} else {
 					states[i].CodexReviewStateIncomplete = incomplete
 					if p.commentsHasTotal {
@@ -2691,6 +2711,13 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 	bodyStr := strings.TrimSpace(string(body))
 	if resp.StatusCode == http.StatusUnauthorized {
 		w.invalidateAutoToken(token)
+		if bodyStr != "" {
+			return nil, rl, fmt.Errorf("%w: HTTP 401: %s", errPRGateUnauthorized, bodyStr)
+		}
+		if readErr != nil {
+			return nil, rl, fmt.Errorf("%w: HTTP 401: %v", errPRGateUnauthorized, readErr)
+		}
+		return nil, rl, fmt.Errorf("%w: HTTP 401", errPRGateUnauthorized)
 	}
 	if readErr != nil {
 		if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, "") {
@@ -3635,7 +3662,7 @@ func parseStructuredCodexReviewState(body string) (commitSHA, state string, ok b
 		return "", "", false
 	}
 	var codeRaw []byte
-	if err := jsoncodec.DecodeObject(payload, func(key, val []byte, dt jsonparser.ValueType) error {
+	if err := jsoncodec.DecodeObjectStrict(payload, func(key, val []byte, dt jsonparser.ValueType) error {
 		if string(key) == "code_review" && dt == jsonparser.Object {
 			codeRaw = jsoncodec.RawValue(val, dt)
 		}
@@ -3648,7 +3675,7 @@ func parseStructuredCodexReviewState(body string) (commitSHA, state string, ok b
 	var hasAny, hasUnresolved *bool
 	var scratch []byte
 	valid := true
-	_ = jsoncodec.DecodeObject(codeRaw, func(key, val []byte, dt jsonparser.ValueType) error {
+	if err := jsoncodec.DecodeObjectStrict(codeRaw, func(key, val []byte, dt jsonparser.ValueType) error {
 		switch string(key) {
 		case "commit_sha":
 			if s, err := jsoncodec.String(val, dt, &scratch); err == nil {
@@ -3686,7 +3713,9 @@ func parseStructuredCodexReviewState(body string) (commitSHA, state string, ok b
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		return "", "", false
+	}
 	if !valid || !prGateHexSHARE.MatchString(commitSHA) {
 		return "", "", false
 	}

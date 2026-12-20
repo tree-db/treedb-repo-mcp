@@ -7715,3 +7715,43 @@ func TestPRGateWatcher_DuplicateCheckNameIDTransitionNotifies(t *testing.T) {
 		t.Fatalf("expected failed_check_removed:build when one duplicate-named check recovers, got %+v", bodies)
 	}
 }
+
+func TestPRGateWatcher_MalformedCodeReviewObjectRejected(t *testing.T) {
+	const head = "1234567890abcdef1234567890abcdef12345678"
+	body := `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":false,"has_unresolved_findings":false,broken}} -->`
+	if sha, st, ok := parseStructuredCodexReviewState(body); ok || sha != "" || st != "" {
+		t.Fatalf("expected malformed code_review object rejected, got sha=%q st=%q ok=%v", sha, st, ok)
+	}
+}
+
+func TestPRGateWatcher_UnauthorizedStopsRemainingChunksImmediately(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"message":"Bad credentials"}`))
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "bad-token",
+		ChunkSize:  1,
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1047, AgentID: "agent-401", SessionID: "session-401-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1048, AgentID: "agent-401", SessionID: "session-401-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1049, AgentID: "agent-401", SessionID: "session-401-0001"})
+
+	err := w.PollOnce(ctx)
+	if !errors.Is(err, errPRGateUnauthorized) {
+		t.Fatalf("expected errPRGateUnauthorized, got %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected HTTP 401 to stop remaining chunks immediately (1 hit), got %d hits", hits.Load())
+	}
+}
