@@ -11840,3 +11840,60 @@ func TestPRGateWatcher_GenMapPruningPreservesInFlightTerminalSupersession(t *tes
 		t.Fatalf("expected obsolete CLOSED notification suppressed after pruning, got %d messages", inb.UnreadCount)
 	}
 }
+
+func TestWaitForMessages_CancelAfterFirstMarkerWriteRollsBack(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-crb-0001"
+
+	m1, err := svc.SendMessage(context.Background(), SendMessageInput{
+		FromAgentID: "sender-crb", ToAgentID: "agent-crb", Repo: repo, Subject: "m1", Body: "body1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage m1: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	m2, err := svc.SendMessage(context.Background(), SendMessageInput{
+		FromAgentID: "sender-crb", ToAgentID: "agent-crb", Repo: repo, Subject: "m2", Body: "body2",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage m2: %v", err)
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	var writes atomic.Int32
+	svc.markDeliveredPutFn = func(key, raw []byte) error {
+		if err := svc.putDoc(svc.msgCol, key, raw); err != nil {
+			return err
+		}
+		if writes.Add(1) == 1 {
+			// Cancel immediately after the first successful marker write.
+			cancel1()
+		}
+		return nil
+	}
+
+	_, err = svc.WaitForMessages(ctx1, WaitMessagesOptions{
+		AgentID: "agent-crb", SessionID: sessID, Repo: repo,
+		Transport: "mcp-wait", Limit: 2, MarkDelivered: true, Timeout: time.Second,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on mid-batch cancel, got %v", err)
+	}
+
+	// Clear test hook and verify another waiter recovers BOTH messages.
+	svc.markDeliveredPutFn = nil
+	res2, err := svc.WaitForMessages(context.Background(), WaitMessagesOptions{
+		AgentID: "agent-crb", SessionID: sessID, Repo: repo,
+		Transport: "mcp-wait", Limit: 2, MarkDelivered: true, Timeout: time.Second,
+	})
+	if err != nil || res2.TimedOut || len(res2.Messages) != 2 {
+		t.Fatalf("expected second waiter to recover both messages [%s, %s] after rollback, got err=%v res=%+v", m1.ID, m2.ID, err, res2)
+	}
+	got := map[string]bool{res2.Messages[0].ID: true, res2.Messages[1].ID: true}
+	if !got[m1.ID] || !got[m2.ID] {
+		t.Fatalf("expected both %s and %s, got %+v", m1.ID, m2.ID, got)
+	}
+}

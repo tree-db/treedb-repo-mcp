@@ -2995,6 +2995,9 @@ func (s *Service) claimDeliveredWithRetryCtx(ctx context.Context, aid, sessionID
 		}
 		claimed2, failed2, complete2, cancelErr2 := s.markDeliveredForSessionDetailedCtx(ctx, aid, sessionID, retryIDs, transport, true)
 		if cancelErr2 != nil {
+			if len(allClaimed) > 0 {
+				s.rollbackDeliveredMarkers(aid, sessionID, allClaimed)
+			}
 			return nil, cancelErr2
 		}
 		for id := range claimed2 {
@@ -3060,6 +3063,11 @@ func (s *Service) markDeliveredForSessionDetailedCtx(ctx context.Context, agentI
 	var cancelErr error
 	var claimed map[string]struct{}
 	var failed map[string]struct{}
+	type priorClaimDoc struct {
+		id  string
+		raw []byte
+	}
+	var priors []priorClaimDoc
 	recordFail := func(id string) {
 		complete = false
 		if failed == nil {
@@ -3083,8 +3091,18 @@ func (s *Service) markDeliveredForSessionDetailedCtx(ctx context.Context, agentI
 		}
 		nowUnix := s.now().Unix()
 		canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, sessionID)
+		rollback := func() {
+			for i := len(priors) - 1; i >= 0; i-- {
+				_ = s.putDoc(s.msgCol, []byte(priors[i].id), priors[i].raw)
+			}
+			priors = nil
+			claimed = nil
+			failed = nil
+			changed = false
+		}
 		for _, id := range messageIDs {
 			if ctx != nil && ctx.Err() != nil {
+				rollback()
 				cancelErr = ctx.Err()
 				return
 			}
@@ -3151,11 +3169,20 @@ func (s *Service) markDeliveredForSessionDetailedCtx(ctx context.Context, agentI
 					recordFail(id)
 					continue
 				}
+				if claimOnly && ctx != nil {
+					cp := make([]byte, len(raw))
+					copy(cp, raw)
+					priors = append(priors, priorClaimDoc{id: id, raw: cp})
+				}
 				changed = true
 				if claimOnly {
 					claimed[id] = struct{}{}
 				}
 			}
+		}
+		if claimOnly && ctx != nil && ctx.Err() != nil && len(priors) > 0 {
+			rollback()
+			cancelErr = ctx.Err()
 		}
 	}()
 	if changed {
@@ -3164,6 +3191,59 @@ func (s *Service) markDeliveredForSessionDetailedCtx(ctx context.Context, agentI
 		_ = s.flushManagerOnlyUnlocked()
 	}
 	return claimed, failed, complete, cancelErr
+}
+
+func (s *Service) rollbackDeliveredMarkers(agentID, sessionID string, ids map[string]struct{}) {
+	if s == nil || s.readOnly || len(ids) == 0 {
+		return
+	}
+	low := strings.ToLower(strings.TrimSpace(agentID))
+	if low == "" {
+		return
+	}
+	changed := false
+	func() {
+		unlock := s.lockWrite()
+		defer unlock()
+		if s.closed || s.msgCol == nil {
+			return
+		}
+		canonSessionLower, _ := s.resolveSessionIdentityLocked(agentID, sessionID)
+		for id := range ids {
+			raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
+			if err != nil || len(raw) == 0 {
+				continue
+			}
+			var rec MessageRecord
+			if DecodeMessageRecord(raw, &rec) != nil {
+				continue
+			}
+			recChanged := false
+			if canonSessionLower != "" {
+				if _, exists := rec.DeliveredBySession[canonSessionLower]; exists {
+					delete(rec.DeliveredBySession, canonSessionLower)
+					recChanged = true
+				}
+			} else if _, exists := rec.DeliveredBy[low]; exists {
+				delete(rec.DeliveredBy, low)
+				recChanged = true
+			}
+			if !recChanged {
+				continue
+			}
+			rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy, rec.DeliveredBySession)
+			updated, mErr := jsoncodec.Marshal(rec)
+			if mErr != nil {
+				continue
+			}
+			if pErr := s.putDoc(s.msgCol, []byte(id), updated); pErr == nil {
+				changed = true
+			}
+		}
+	}()
+	if changed {
+		_ = s.flushManagerOnlyUnlocked()
+	}
 }
 
 func (s *Service) loadPresenceByIDsLocked(ids [][]byte) []AgentPresenceRecord {
