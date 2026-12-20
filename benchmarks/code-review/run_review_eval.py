@@ -914,10 +914,11 @@ def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
     out_tok = out_opt or 0
     think_tok = think_opt or 0
     cache_tok = cache_opt or 0
+    component_sum = in_tok + out_tok
     total_tok = (
-        total_tok_opt if (total_tok_opt is not None and total_tok_opt > 0) else (in_tok + out_tok)
+        total_tok_opt if (total_tok_opt is not None and total_tok_opt > 0) else component_sum
     )
-    if total_tok > MAX_TOKEN_COUNT:
+    if component_sum > MAX_TOKEN_COUNT or total_tok > MAX_TOKEN_COUNT or total_tok < component_sum:
         saw_invalid_usage = True
         in_tok = 0
         out_tok = 0
@@ -1059,7 +1060,7 @@ def _parse_claude_output(stdout: str, wall: float) -> dict[str, Any]:
         "input_tokens": in_tok,
         "output_tokens": out_tok,
         "cost_usd": cost_usd,
-        "usage_unknown": saw_invalid_usage or not (token_usage_known or cost_usage_known),
+        "usage_unknown": not (token_usage_known or cost_usage_known),
         "token_usage_known": token_usage_known,
         "cost_usage_known": cost_usage_known,
         "num_turns": num_turns,

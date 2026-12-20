@@ -258,39 +258,11 @@ def _is_missing_test_golden(golden: dict[str, Any]) -> bool:
     return cat == "test_gap" or lbl == "MISSING_TEST_PREDICTED_FAIL"
 
 
-_KNOWN_CATEGORY_TOKENS: frozenset[str] = frozenset(
-    jg.ALL_CATEGORIES
-    | {
-        "correctness",
-        "logic",
-        "runtime",
-        "defect",
-        "crash",
-        "performance",
-        "latency",
-        "memory",
-        "allocation",
-        "testing",
-        "test",
-        "missing_test",
-        "missing_test_predicted_fail",
-        "missing_boundary_test",
-        "doc",
-        "docs",
-        "documentation",
-        "comment",
-    }
-)
-
-
-def _has_usable_category(raw_cat: str) -> bool:
-    c = raw_cat.strip().lower().replace("-", "_").replace(" ", "_")
-    return bool(c) and c in _KNOWN_CATEGORY_TOKENS
-
-
 def _is_missing_test_finding(finding: dict[str, Any]) -> bool:
     raw_cat = str(finding.get("category") or "")
-    if _has_usable_category(raw_cat):
+    explicit = finding.get("category_explicit")
+    has_explicit = explicit if isinstance(explicit, bool) else jg.has_usable_category(raw_cat)
+    if has_explicit:
         return jg.normalize_category(raw_cat) == "test_gap"
     title = str(finding.get("title") or "").strip().upper()
     expl = str(finding.get("explanation") or "").strip().upper()

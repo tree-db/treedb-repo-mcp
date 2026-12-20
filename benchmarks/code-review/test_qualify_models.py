@@ -23,6 +23,7 @@ CODE_REVIEW_DIR = Path(__file__).resolve().parent
 if str(CODE_REVIEW_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_REVIEW_DIR))
 
+import judge as jg  # noqa: E402
 import prepare_corpus as pc  # noqa: E402
 import qualify_models as qm  # noqa: E402
 import run_review_eval as rre  # noqa: E402
@@ -4584,6 +4585,251 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         p2_whole = rep_whole["scorecard"][0]["pass2"]
         self.assertEqual(p2_whole["pass2_tokens"], 120)
         self.assertEqual(p2_whole["pass2_tokens_measured_trials"], 1)
+
+    def test_pr639_followup_review_fixes(self) -> None:
+        # 1. PRRT_kwDOV7_xSs7GmCn3: AGY cumulative counters validated independently of total_tokens.
+        agy_oversized = json.dumps(
+            {
+                "status": "SUCCESS",
+                "response": "{}",
+                "usage": {
+                    "input_tokens": rre.MAX_TOKEN_COUNT,
+                    "output_tokens": 1,
+                    "total_tokens": 10,
+                },
+            }
+        )
+        parsed_agy_over = rre._parse_agy_output(agy_oversized, 1.0)
+        self.assertFalse(parsed_agy_over["token_usage_known"])
+        self.assertTrue(parsed_agy_over["usage_unknown"])
+        self.assertEqual(parsed_agy_over["input_tokens"], 0)
+        self.assertEqual(parsed_agy_over["output_tokens"], 0)
+        self.assertEqual(parsed_agy_over["total_tokens"], 0)
+
+        agy_understated = json.dumps(
+            {
+                "status": "SUCCESS",
+                "response": "{}",
+                "usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 10},
+            }
+        )
+        parsed_agy_under = rre._parse_agy_output(agy_understated, 1.0)
+        self.assertFalse(parsed_agy_under["token_usage_known"])
+        self.assertTrue(parsed_agy_under["usage_unknown"])
+        self.assertEqual(parsed_agy_under["total_tokens"], 0)
+
+        with tempfile.TemporaryDirectory(prefix="pr639_agy_over_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=2)
+            out_path = td_path / "agy_over.json"
+            calls: list[str] = []
+
+            def run_agy_over(**kw):
+                calls.append(kw["task"]["task_id"])
+                return {
+                    "attempt_id": f"agy-over-{len(calls)}",
+                    "task": kw["task"],
+                    "arm": kw["arm"],
+                    "backend": kw["backend"],
+                    "model": kw["model"],
+                    "ok": True,
+                    "error": "",
+                    "findings": [],
+                    "wall_seconds": 1.0,
+                    "total_tokens": parsed_agy_over["total_tokens"],
+                    "input_tokens": parsed_agy_over["input_tokens"],
+                    "output_tokens": parsed_agy_over["output_tokens"],
+                    "usage_unknown": parsed_agy_over["usage_unknown"],
+                    "token_usage_known": parsed_agy_over["token_usage_known"],
+                    "cost_usage_known": parsed_agy_over["cost_usage_known"],
+                }
+
+            with mock.patch.object(rre, "run_single_trial", side_effect=run_agy_over), redirect_stdout(io.StringIO()):
+                rc_agy = rre.main(
+                    [
+                        "--manifest", str(manifest_path),
+                        "--arms", "arm6_layered_ci_complement",
+                        "--treedb-bin", "",
+                        "--backend", "agy",
+                        "--model", "gemini-pro",
+                        "--max-prs", "2",
+                        "--max-total-tokens", "500000",
+                        "--est-tokens-per-trial", "25000",
+                        "--out", str(out_path),
+                    ]
+                )
+            self.assertEqual(rc_agy, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertEqual(len(calls), 1)
+            saved_agy = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_agy["budget_summary"]["reserved_tokens"], 25000)
+
+        # 2. PRRT_kwDOV7_xSs7GmCn4: Claude malformed tokens with valid USD charge continue under
+        #    cost-only caps (both rc=0 and rc=1 exits) while still stopping under token caps.
+        for returncode, is_error in ((0, False), (1, True)):
+            stdout_payload = json.dumps(
+                {
+                    "is_error": is_error,
+                    "result": "{}" if not is_error else "rate limited",
+                    "usage": {"input_tokens": "９００００", "output_tokens": 10},
+                    "total_cost_usd": 0.05,
+                }
+            )
+            fake_proc = mock.MagicMock()
+            fake_proc.returncode = returncode
+            fake_proc.communicate.return_value = (stdout_payload, "err" if returncode else "")
+            with mock.patch.object(rre, "build_backend_invocation", return_value=(["claude"], Path("."), {})), \
+                 mock.patch.object(rre.subprocess, "Popen", return_value=fake_proc):
+                res_claude = rre.run_backend_cli(
+                    backend="claude",
+                    model="claude-sonnet",
+                    arm="arm0_diff_only",
+                    workdir=Path("."),
+                    prompt="hi",
+                )
+            self.assertEqual(res_claude["ok"], returncode == 0)
+            self.assertFalse(res_claude["token_usage_known"])
+            self.assertTrue(res_claude["cost_usage_known"])
+            self.assertFalse(res_claude["usage_unknown"])
+            self.assertAlmostEqual(res_claude["cost_usd"], 0.05, places=6)
+
+            with tempfile.TemporaryDirectory(prefix=f"pr639_claude_rc{returncode}_") as td:
+                td_path = Path(td)
+                manifest_path = _make_sample_manifest(td_path, count=2)
+                out_cost = td_path / "cost_only.json"
+                out_tok = td_path / "tok_cap.json"
+                calls = []
+
+                def run_claude_bad_tok(**kw):
+                    calls.append(kw["task"]["task_id"])
+                    trial = {
+                        "attempt_id": f"claude-{returncode}-{len(calls)}",
+                        "task": kw["task"],
+                        "arm": kw["arm"],
+                        "backend": kw["backend"],
+                        "model": kw["model"],
+                        "ok": res_claude["ok"],
+                        "error": res_claude.get("error", ""),
+                        "findings": [],
+                        "wall_seconds": 1.0,
+                        "total_tokens": res_claude["total_tokens"],
+                        "input_tokens": res_claude["input_tokens"],
+                        "output_tokens": res_claude["output_tokens"],
+                        "cost_usd": res_claude["cost_usd"],
+                        "token_usage_known": res_claude["token_usage_known"],
+                        "cost_usage_known": res_claude["cost_usage_known"],
+                    }
+                    if res_claude["usage_unknown"]:
+                        trial["usage_unknown"] = True
+                    return trial
+
+                with mock.patch.object(rre, "run_single_trial", side_effect=run_claude_bad_tok), redirect_stdout(io.StringIO()):
+                    rc_cost = rre.main(
+                        [
+                            "--manifest", str(manifest_path),
+                            "--arms", "arm6_layered_ci_complement",
+                            "--treedb-bin", "",
+                            "--backend", "claude",
+                            "--model", "claude-sonnet",
+                            "--max-prs", "2",
+                            "--max-cost-usd", "10.0",
+                            "--out", str(out_cost),
+                        ]
+                    )
+                self.assertEqual(rc_cost, 0)
+                self.assertEqual(len(calls), 2)
+                saved_cost = json.loads(out_cost.read_text(encoding="utf-8"))
+                self.assertEqual(saved_cost["budget_summary"]["unknown_usage_trials"], 0)
+                self.assertAlmostEqual(saved_cost["budget_summary"]["spent_cost_usd"], 0.10, places=6)
+
+                calls.clear()
+                with mock.patch.object(rre, "run_single_trial", side_effect=run_claude_bad_tok), redirect_stdout(io.StringIO()):
+                    rc_tok = rre.main(
+                        [
+                            "--manifest", str(manifest_path),
+                            "--arms", "arm6_layered_ci_complement",
+                            "--treedb-bin", "",
+                            "--backend", "claude",
+                            "--model", "claude-sonnet",
+                            "--max-prs", "2",
+                            "--max-total-tokens", "500000",
+                            "--est-tokens-per-trial", "25000",
+                            "--out", str(out_tok),
+                        ]
+                    )
+                self.assertEqual(rc_tok, rre.BUDGET_STOP_EXIT_CODE)
+                self.assertEqual(len(calls), 1)
+                saved_tok = json.loads(out_tok.read_text(encoding="utf-8"))
+                self.assertEqual(saved_tok["budget_summary"]["unknown_usage_trials"], 1)
+
+        # 3. PRRT_kwDOV7_xSs7GmCn5: missing/unrecognized category survives judge.normalize_findings
+        #    so qualification matching still applies the missing-test title heuristic.
+        normalized = jg.normalize_findings(
+            {
+                "findings": [
+                    {
+                        "file": "pkg/fence.go",
+                        "line": 42,
+                        "title": "Missing regression test for rollover fence counter wraparound",
+                        "explanation": "Add a unit test covering rollover fence counter wraparound.",
+                    },
+                    {
+                        "file": "pkg/fence.go",
+                        "line": 42,
+                        "category": "unrecognized_kind",
+                        "title": "Missing regression test for rollover fence counter wraparound",
+                        "explanation": "Add a unit test covering rollover fence counter wraparound.",
+                    },
+                    {
+                        "file": "pkg/startup.go",
+                        "line": 12,
+                        "category": "bug",
+                        "title": "Missing test database credentials crash startup",
+                        "explanation": "Startup panics when test database credentials are absent.",
+                    },
+                ]
+            }
+        )
+        self.assertEqual(normalized[0]["category"], "bug")
+        self.assertIs(normalized[0]["category_explicit"], False)
+        self.assertEqual(normalized[1]["category"], "bug")
+        self.assertIs(normalized[1]["category_explicit"], False)
+        self.assertEqual(normalized[2]["category"], "bug")
+        self.assertIs(normalized[2]["category_explicit"], True)
+
+        self.assertTrue(qm._is_missing_test_finding(normalized[0]))
+        self.assertTrue(qm._is_missing_test_finding(normalized[1]))
+        self.assertFalse(qm._is_missing_test_finding(normalized[2]))
+
+        # Idempotent re-normalization preserves category_explicit=False.
+        renormalized = jg.normalize_findings({"findings": normalized})
+        self.assertIs(renormalized[0]["category_explicit"], False)
+        self.assertIs(renormalized[2]["category_explicit"], True)
+
+        test_gap_golden = [
+            {
+                "file": "pkg/fence.go",
+                "category": "test_gap",
+                "expected_label": "MISSING_TEST_PREDICTED_FAIL",
+                "comment": "Missing regression test for rollover fence counter wraparound.",
+            }
+        ]
+        matched_omitted, _ = qm._match_goldens_for_trial(test_gap_golden, [normalized[0]])
+        matched_unknown, _ = qm._match_goldens_for_trial(test_gap_golden, [normalized[1]])
+        self.assertEqual(matched_omitted, {0})
+        self.assertEqual(matched_unknown, {0})
+
+        matched_explicit_bug_vs_test, _ = qm._match_goldens_for_trial(
+            [
+                {
+                    "file": "pkg/startup.go",
+                    "category": "test_gap",
+                    "expected_label": "MISSING_TEST_PREDICTED_FAIL",
+                    "comment": "Missing test database credentials crash startup.",
+                }
+            ],
+            [normalized[2]],
+        )
+        self.assertEqual(matched_explicit_bug_vs_test, set())
 
 
 if __name__ == "__main__":
