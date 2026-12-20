@@ -1658,14 +1658,13 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 					}
 					continue
 				}
-				allIncomplete := st.UnresolvedThreadsIncomplete && st.ChecksIncomplete && st.CodexReviewStateIncomplete
-				if !terminal && (st.State == "" || allIncomplete) {
+				if !terminal && st.State == "" {
 					continue
 				}
 				// Preserve prior valid sub-field values when a failed field-level
-				// query left empty/zero nodes. For checks/rollup, only carry over
+				// query left empty/partial nodes. For checks/rollup, only carry over
 				// cached results from the exact same head SHA.
-				if st.UnresolvedThreadsIncomplete && st.UnresolvedThreads == 0 && entry.lastState.UnresolvedThreads > 0 {
+				if st.UnresolvedThreadsIncomplete && entry.lastState.UnresolvedThreads > st.UnresolvedThreads {
 					st.UnresolvedThreads = entry.lastState.UnresolvedThreads
 				}
 				if st.ChecksIncomplete && entry.lastState.HeadSHA != "" && entry.lastState.HeadSHA == st.HeadSHA {
@@ -2361,14 +2360,14 @@ func (w *PRGateWatcher) executeBatchQuery(
 			if pageRL.observed {
 				res.rl = pageRL
 			}
+			states[i].PendingChecks = sortedSetKeys(p.pendingSet)
+			states[i].FailedChecks = sortedSetKeys(p.failedSet)
 			if pageErr != nil {
 				states[i].ChecksIncomplete = true
 				res.failedTargets[p.target.key] = pageErr.Error()
 				continue
 			}
 			states[i].ChecksIncomplete = incomplete
-			states[i].PendingChecks = sortedSetKeys(p.pendingSet)
-			states[i].FailedChecks = sortedSetKeys(p.failedSet)
 		}
 		if p.commentsHasPrev && p.commentsCursor != "" {
 			cache := p.target.commentsCache
@@ -2709,6 +2708,8 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 		var pageOID string
 		var hasNext bool
 		var nextCursor string
+		pagePending := make(map[string]struct{})
+		pageFailed := make(map[string]struct{})
 		_ = jsoncodec.DecodeObject(dataRaw, func(key, val []byte, dt jsonparser.ValueType) error {
 			if string(key) != "repository" || dt != jsonparser.Object {
 				return nil
@@ -2745,7 +2746,7 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 										}
 										_ = jsoncodec.DecodeObject(mv, func(sk, sv []byte, svdt jsonparser.ValueType) error {
 											if string(sk) == "contexts" && svdt == jsonparser.Object {
-												hasNext, nextCursor = parsePRGateCheckContextsConn(sv, pendingSet, failedSet)
+												hasNext, nextCursor = parsePRGateCheckContextsConn(sv, pagePending, pageFailed)
 												decodedConn = true
 											}
 											return nil
@@ -2770,6 +2771,12 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 		}
 		if expectedHeadSHA != "" && pageOID != "" && !strings.EqualFold(pageOID, expectedHeadSHA) {
 			return rl, true, fmt.Errorf("pr_gate: checkContexts head changed during pagination (%s -> %s)", expectedHeadSHA, pageOID)
+		}
+		for k := range pagePending {
+			pendingSet[k] = struct{}{}
+		}
+		for k := range pageFailed {
+			failedSet[k] = struct{}{}
 		}
 		if !hasNext || nextCursor == "" {
 			return rl, false, nil
