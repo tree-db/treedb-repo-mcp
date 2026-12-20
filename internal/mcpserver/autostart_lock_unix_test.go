@@ -222,6 +222,43 @@ func TestOpenDaemonAutoStartLog_RejectsSymlinkFIFOAndTightensPermissions(t *test
 		}
 	})
 
+	t.Run("hard_linked_file_rejected_untouched", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target.txt")
+		const sentinel = "do-not-clobber\n"
+		if err := os.WriteFile(target, []byte(sentinel), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(target, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		logPath := filepath.Join(dir, "daemon.sock.autostart.log")
+		if err := os.Link(target, logPath); err != nil {
+			t.Fatal(err)
+		}
+		f, err := openDaemonAutoStartLog(logPath)
+		if f != nil {
+			_ = f.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), logPath) || !strings.Contains(err.Error(), "hard links") {
+			t.Fatalf("expected hard-link error mentioning %q, got: %v", logPath, err)
+		}
+		got, readErr := os.ReadFile(target)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(got) != sentinel {
+			t.Fatalf("hard-linked target was modified: got %q, want %q", string(got), sentinel)
+		}
+		info, statErr := os.Stat(target)
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("hard-linked target mode changed: got %04o, want 0644", info.Mode().Perm())
+		}
+	})
+
 	t.Run("regular_file_0644_tightened_to_0600_and_truncated", func(t *testing.T) {
 		dir := t.TempDir()
 		logPath := filepath.Join(dir, "daemon.sock.autostart.log")

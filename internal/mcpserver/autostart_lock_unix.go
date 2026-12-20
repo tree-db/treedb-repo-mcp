@@ -39,6 +39,15 @@ func openAutoStartLogFile(logPath string) (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open daemon auto-start log %s: %w", logPath, err)
 	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat daemon auto-start log %s: %w", logPath, err)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+		_ = f.Close()
+		return nil, fmt.Errorf("startup log %s has %d hard links (refusing to truncate)", logPath, st.Nlink)
+	}
 	if err := f.Chmod(0o600); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("chmod daemon auto-start log %s: %w", logPath, err)
