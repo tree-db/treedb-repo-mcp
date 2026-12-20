@@ -54,6 +54,7 @@ type ManagerConfig struct {
 	GuardMemoryWriter     GuardMemoryWriter
 	InvariantMatcher      InvariantMatcher
 	Poster                Poster
+	QuotaGovernor         *GitHubQuotaGovernor
 	RemediationDispatcher RemediationDispatcher
 	RemediationRecipient  string
 	QueueSize             int
@@ -212,6 +213,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 			APIBase:        apiBase,
 			HTTPClient:     cfg.GitHubHTTPClient,
 			TrustedAuthors: append([]string(nil), cfg.TrustedAuthors...),
+			QuotaGovernor:  cfg.QuotaGovernor,
 		}
 	}
 
