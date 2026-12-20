@@ -2325,6 +2325,47 @@ func TestRunStdioProxy_QueuedAutoStartWaitersDoNotBlockNoAutoStartProbes(t *test
 	}
 }
 
+func TestRunStdioProxy_CanceledBeforeLockSkipsStaleLogTail(t *testing.T) {
+	dir, err := os.MkdirTemp("", "tmcp442-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	sockPath := filepath.Join(dir, "daemon.sock")
+	canon := config.CanonicalPath(sockPath)
+	sum := sha256.Sum256([]byte(canon))
+	logPath := filepath.Join(filepath.Dir(canon), filepath.Base(canon)+"-"+hex.EncodeToString(sum[:6])+".autostart.log")
+	const stale = "stale boom from earlier run\n"
+	if err := os.WriteFile(logPath, []byte(stale), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = mcpserver.RunStdioProxyWithProfile(
+		ctx,
+		sockPath,
+		[]string{"-test.run=^TestAutoStartDaemonHelper$"},
+		bytes.NewReader(nil),
+		&bytes.Buffer{},
+		mcpserver.ProfileFull,
+	)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "stale boom") {
+		t.Fatalf("expected pre-launch cancellation not to include stale log output, got: %v", err)
+	}
+	gotLog, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(gotLog) != stale {
+		t.Fatalf("expected stale log untouched on pre-launch cancellation, got: %q", string(gotLog))
+	}
+}
+
 func TestRunStdioProxy_AutoStartTimeoutIncludesLogPathAndOutput(t *testing.T) {
 	dir, err := os.MkdirTemp("", "tmcp442-*")
 	if err != nil {

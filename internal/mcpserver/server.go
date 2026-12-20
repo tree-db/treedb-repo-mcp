@@ -3504,11 +3504,11 @@ func acquireDaemonAutoStartLockWithProbe(
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				prefix = "timed out waiting for auto-started daemon"
 			}
-			return nil, false, formatDaemonAutoStartErr(prefix, sockPath, logPath, nil, ctx.Err())
+			return nil, false, formatDaemonAutoStartPreLaunchErr(prefix, sockPath, logPath, ctx.Err())
 		}
 		if !time.Now().Before(deadline) {
 			_ = f.Close()
-			return nil, false, formatDaemonAutoStartErr("timed out waiting for auto-started daemon", sockPath, logPath, nil, nil)
+			return nil, false, formatDaemonAutoStartPreLaunchErr("timed out waiting for auto-started daemon", sockPath, logPath, nil)
 		}
 
 		// Always probe readiness under LOCK_SH before attempting LOCK_EX,
@@ -3548,7 +3548,7 @@ func acquireDaemonAutoStartLockWithProbe(
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				prefix = "timed out waiting for auto-started daemon"
 			}
-			return nil, false, formatDaemonAutoStartErr(prefix, sockPath, logPath, nil, ctx.Err())
+			return nil, false, formatDaemonAutoStartPreLaunchErr(prefix, sockPath, logPath, ctx.Err())
 		case <-ticker.C:
 		}
 	}
@@ -3602,6 +3602,13 @@ func readLogTail(path string, maxBytes int) string {
 		}
 	}
 	return strings.TrimSpace(string(b))
+}
+
+func formatDaemonAutoStartPreLaunchErr(prefix, sockPath, logPath string, cause error) error {
+	if cause != nil {
+		return fmt.Errorf("%s on %s (%w) (log: %s)", prefix, sockPath, cause, logPath)
+	}
+	return fmt.Errorf("%s on %s (log: %s)", prefix, sockPath, logPath)
 }
 
 func formatDaemonAutoStartErr(prefix, sockPath, logPath string, logOpenErr, cause error) error {
@@ -3677,7 +3684,7 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 	}
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
-		return formatDaemonAutoStartErr("timed out waiting for auto-started daemon", sockPath, logPath, nil, nil)
+		return formatDaemonAutoStartPreLaunchErr("timed out waiting for auto-started daemon", sockPath, logPath, nil)
 	}
 
 	logFile, logOpenErr := openDaemonAutoStartLog(logPath)
