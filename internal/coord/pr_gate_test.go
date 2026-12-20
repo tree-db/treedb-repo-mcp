@@ -13231,3 +13231,119 @@ func TestPRGateWatcher_PendingLiveDeliveredBackpressurePreventsDuplicateEviction
 		t.Fatalf("expected 1 persisted message after retry, got %d", len(msgs))
 	}
 }
+
+func TestPRGateWatcher_StatusContextReplacementIDClearsFailureDuringIncompletePagination(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var pollStep atomic.Int32
+	const sha = "3333333333333333333333333333333333333333"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "$cursor") {
+			// Checks page 2 fails transiently so pagination is incomplete.
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"transient page 2 failure"}`))
+			return
+		}
+		step := pollStep.Load()
+		if step == 1 {
+			// Poll 1 (complete): StatusContext ci/build is FAILURE with node ID SC_old.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"limit": 5000, "remaining": 4999, "resetAt": "2099-01-01T00:00:00Z"},
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number": 1801, "state": "OPEN", "isDraft": false,
+							"mergeable": "MERGEABLE", "mergeStateStatus": "UNSTABLE", "reviewDecision": "APPROVED",
+							"headRefOid": sha, "updatedAt": "2026-12-20T15:20:00Z",
+							"reviewThreads": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": []any{}},
+							"comments":      map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": ""}, "nodes": []any{}},
+							"commits": map[string]any{"nodes": []any{map[string]any{"commit": map[string]any{"oid": sha, "statusCheckRollup": map[string]any{
+								"state": "FAILURE",
+								"contexts": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+									"nodes": []any{
+										map[string]any{"__typename": "StatusContext", "id": "SC_old", "context": "ci/build", "state": "FAILURE"},
+									},
+								},
+							}}}}},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Poll 2 (incomplete page 2): StatusContext ci/build is now SUCCESS with a NEW node ID SC_new.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"rateLimit": map[string]any{"limit": 5000, "remaining": 4998, "resetAt": "2099-01-01T00:00:00Z"},
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1801, "state": "OPEN", "isDraft": false,
+						"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+						"headRefOid": sha, "updatedAt": "2026-12-20T15:20:30Z",
+						"reviewThreads": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": []any{}},
+						"comments":      map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": ""}, "nodes": []any{}},
+						"commits": map[string]any{"nodes": []any{map[string]any{"commit": map[string]any{"oid": sha, "statusCheckRollup": map[string]any{
+							"state": "FAILURE",
+							"contexts": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "cur-p1"},
+								"nodes": []any{
+									map[string]any{"__typename": "StatusContext", "id": "SC_new", "context": "ci/build", "state": "SUCCESS"},
+								},
+							},
+						}}}}},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	var notifyMu sync.Mutex
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint: srv.URL,
+		Token:    "test-token",
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		notifyMu.Lock()
+		bodies = append(bodies, body)
+		notifyMu.Unlock()
+		return nil
+	}
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1801, AgentID: "agent-sc", SessionID: "session-sc-0001", TTLSec: 600,
+	}); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	pollStep.Store(1)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce 1: %v", err)
+	}
+	pollStep.Store(2)
+	_ = w.PollOnce(ctx)
+
+	w.mu.Lock()
+	failed := w.watches[repo+"#1801"].failedChecks
+	w.mu.Unlock()
+	if len(failed) != 0 {
+		t.Fatalf("expected replacement StatusContext SUCCESS (new node ID) to clear prior FAILURE even during incomplete pagination, got failedChecks=%+v", failed)
+	}
+	notifyMu.Lock()
+	joined := strings.Join(bodies, "\n")
+	notifyMu.Unlock()
+	if !strings.Contains(joined, "failed_check_removed:ci/build") {
+		t.Fatalf("expected failed_check_removed:ci/build notification, got %s", joined)
+	}
+}

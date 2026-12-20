@@ -3134,14 +3134,16 @@ type prGateNodePageState struct {
 }
 
 func prGateCheckIdentity(typ, nodeID, checkName string) string {
+	// GitHub assigns a new node ID when a commit status is updated for the same
+	// context name; key StatusContext by its namespaced context name so updates
+	// replace prior failures/pendings even during incomplete pagination.
+	if typ == "StatusContext" {
+		return "StatusContext:" + checkName
+	}
 	if id := strings.TrimSpace(nodeID); id != "" {
 		return id
 	}
-	kind := "CheckRun"
-	if typ == "StatusContext" {
-		kind = "StatusContext"
-	}
-	return kind + ":" + checkName
+	return "CheckRun:" + checkName
 }
 
 const (
