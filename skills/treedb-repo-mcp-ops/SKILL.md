@@ -25,7 +25,7 @@ Do not use this skill for:
 
 - Target local git checkout path (`--repo`) and optional `owner/repo` (`--github-repo`, auto-detected from `origin` if omitted).
 - Persistent TreeDB data directory (`--data-dir`) and optional socket (`--socket`) / HTTP bind (`--http`).
-- Whether GitHub indexing is enabled (requires `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth login`) or disabled (`--no-github`).
+- Whether GitHub indexing/auto-review is enabled: **recommended for `[auto_review]` / org discovery** is a dedicated GitHub App (`[github_auth]` in `repos.toml` with `app_id`, `installation_id`, `private_key_file`/`private_key_env`) + HMAC-SHA256 verified `POST /webhooks/github` (`webhook_secret_env`, exposing only `^/webhooks/github$` publicly); see `docs/github-app-and-webhooks.md`. Otherwise uses `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth login`, or `--no-github` for local-only.
 - Whether semantic embeddings are enabled (`--embed-provider`, `--embed-dims`, plus URL/model/API-key-env for `openai_compat`).
 
 ## Workflow

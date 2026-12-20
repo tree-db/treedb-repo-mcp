@@ -1,0 +1,31 @@
+# Recommended multi-repo configuration for GitHub App authentication + instant webhooks.
+# Full walkthrough: docs/github-app-and-webhooks.md
+
+http_addr = "127.0.0.1:7337"
+
+[github_auth]
+mode = "github_app"
+app_id = 123456
+installation_id = 78901234
+private_key_file = "/path/to/.config/treedb-mcp/github-app.pem"
+# Or provide PEM contents via env var (literal \n escapes supported):
+# private_key_env = "TREEDB_GITHUB_APP_KEY"
+# Optional GitHub Enterprise API origin:
+# api_base = "https://github.example.com/api/v3"
+
+[auto_review]
+enabled = true
+mode = "comment" # "dry_run" | "shadow" | "comment"
+allowlist = ["github.com/your-org/*"]
+poll_interval = "15m" # slow safety-net fallback; webhooks deliver immediately
+webhook_secret_env = "TREEDB_GITHUB_WEBHOOK_SECRET"
+max_concurrency = 2
+timeout = "8m"
+min_severity = "medium"
+mcp_profile = "review"
+org_discovery = true
+
+[defaults]
+git_poll_interval = "60s"
+github_poll_interval = "180s"
+maintain_interval = "5m"

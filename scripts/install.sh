@@ -207,6 +207,11 @@ main() {
     say "  ${target_bin} setup --client codex --url http://127.0.0.1:7337/mcp --codex-bridge --dry-run"
   fi
 
+  say ""
+  say "Optional PR auto-review (recommended production config: GitHub App + HMAC webhooks):"
+  say "  Configure [github_auth] + [auto_review].webhook_secret_env in ~/.config/treedb-mcp/repos.toml"
+  say "  Guide: https://github.com/${REPO}/blob/main/docs/github-app-and-webhooks.md"
+
   case ":${PATH:-}:" in
     *":${INSTALL_DIR}:"*) ;;
     *)

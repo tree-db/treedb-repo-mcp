@@ -115,6 +115,8 @@ treedb-repo-mcp sync --config ~/.config/treedb-mcp/repos.toml
 treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.0.0.1:7337
 ```
 
+For automated PR review (`[auto_review]`) or org discovery, the **recommended configuration** uses a dedicated **GitHub App** (`[github_auth]`, isolated `5,000+` req/hr quota) plus **HMAC-verified webhooks** (`POST /webhooks/github`, `webhook_secret_env`) to avoid sharing your personal `GITHUB_TOKEN` rate limit. See **[`docs/github-app-and-webhooks.md`](docs/github-app-and-webhooks.md)** and the starter template **[`examples/pr-review-demo/repos.github-app.example.toml`](examples/pr-review-demo/repos.github-app.example.toml)**.
+
 ### Single-Repo Quickstart
 
 ```bash
