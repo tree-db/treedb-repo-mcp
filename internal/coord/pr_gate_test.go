@@ -9985,6 +9985,14 @@ func TestPRGateWatcher_WaiterAndPiggybackClaimExclusively(t *testing.T) {
 	const sessID = "session-wpc-0001"
 	ctx := context.Background()
 
+	enteredLiveRecv := make(chan struct{})
+	var liveOnce atomic.Bool
+	liveOnce.Store(true)
+	svc.waitBeforeLiveRecvFn = func() {
+		if liveOnce.CompareAndSwap(true, false) {
+			close(enteredLiveRecv)
+		}
+	}
 	waiterPaused := make(chan struct{})
 	releaseWaiter := make(chan struct{})
 	var pauseOnce atomic.Bool
@@ -10012,12 +10020,10 @@ func TestPRGateWatcher_WaiterAndPiggybackClaimExclusively(t *testing.T) {
 		waitDone <- res
 	}()
 
-	deadline := time.Now().Add(time.Second)
-	for svc.broker.StreamCount("agent-wpc") == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if svc.broker.StreamCount("agent-wpc") == 0 {
-		t.Fatal("timed out waiting for WaitForMessages subscriber")
+	select {
+	case <-enteredLiveRecv:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WaitForMessages to finish initial inbox check")
 	}
 
 	w := NewPRGateWatcher(svc, PRGateConfig{})
@@ -10032,11 +10038,17 @@ func TestPRGateWatcher_WaiterAndPiggybackClaimExclusively(t *testing.T) {
 
 	// Publish update 1; waiter receives it from sub.Ch and pauses before claiming.
 	w.deliverImmediate(ctx, item1)
-	<-waiterPaused
+	select {
+	case <-waiterPaused:
+	case <-time.After(2 * time.Second):
+		close(releaseWaiter)
+		t.Fatal("timed out waiting for waiter to pause before live claim")
+	}
 
 	// Concurrent piggyback claims update 1 while waiter is paused.
 	piggy := svc.PopPiggybackMessagesForSession(ctx, "agent-wpc", sessID, 10)
 	if len(piggy) != 1 {
+		close(releaseWaiter)
 		t.Fatalf("expected piggyback to claim update 1, got %d messages", len(piggy))
 	}
 
@@ -10045,8 +10057,19 @@ func TestPRGateWatcher_WaiterAndPiggybackClaimExclusively(t *testing.T) {
 	close(releaseWaiter)
 	w.deliverImmediate(ctx, item2)
 
-	wRes := <-waitDone
-	if wErr := <-waitErrCh; wErr != nil {
+	var wRes WaitMessagesResult
+	select {
+	case wRes = <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WaitForMessages result")
+	}
+	var wErr error
+	select {
+	case wErr = <-waitErrCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WaitForMessages error")
+	}
+	if wErr != nil {
 		t.Fatalf("WaitForMessages: %v", wErr)
 	}
 	if len(wRes.Messages) != 1 {
@@ -11694,12 +11717,29 @@ func TestWaitForMessages_RechecksInboxAfterLostLiveBurstClaim(t *testing.T) {
 	const sessID = "session-lbc-0001"
 	ctx := context.Background()
 
+	enteredLiveRecv := make(chan struct{})
+	var liveOnce atomic.Bool
+	liveOnce.Store(true)
+	svc.waitBeforeLiveRecvFn = func() {
+		if liveOnce.CompareAndSwap(true, false) {
+			close(enteredLiveRecv)
+		}
+	}
 	waiterPaused := make(chan struct{})
 	releaseWaiter := make(chan struct{})
+	var drainedMu sync.Mutex
+	var drainedIDs []string
 	var pauseOnce atomic.Bool
 	pauseOnce.Store(true)
-	svc.waitBeforeClaimFn = func() {
+	svc.waitBeforeClaimMsgsFn = func(msgs []MessageRecord) {
 		if pauseOnce.CompareAndSwap(true, false) {
+			ids := make([]string, 0, len(msgs))
+			for _, m := range msgs {
+				ids = append(ids, m.ID)
+			}
+			drainedMu.Lock()
+			drainedIDs = ids
+			drainedMu.Unlock()
 			close(waiterPaused)
 			<-releaseWaiter
 		}
@@ -11722,41 +11762,87 @@ func TestWaitForMessages_RechecksInboxAfterLostLiveBurstClaim(t *testing.T) {
 		waitDone <- res
 	}()
 
-	deadline := time.Now().Add(time.Second)
-	for svc.broker.StreamCount("agent-lbc") == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if svc.broker.StreamCount("agent-lbc") == 0 {
-		t.Fatal("timed out waiting for WaitForMessages subscriber")
+	select {
+	case <-enteredLiveRecv:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WaitForMessages to finish initial inbox check")
 	}
 
-	// Send 36 messages (>32 sub.Ch buffer) so at least 4 are durable-only.
+	// Send 1 trigger message to wake the waiter from sub.Ch into the live claim
+	// hook; once paused there, sub.Ch is empty and not being read.
+	if _, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-lbc", ToAgentID: "agent-lbc", Repo: repo,
+		Subject: "trigger", Body: "body",
+	}); err != nil {
+		t.Fatalf("SendMessage trigger: %v", err)
+	}
+
+	select {
+	case <-waiterPaused:
+	case <-time.After(2 * time.Second):
+		close(releaseWaiter)
+		t.Fatal("timed out waiting for waiter to pause before live claim")
+	}
+
+	// While the waiter is paused (not reading sub.Ch), send 36 messages: the
+	// first 32 fill sub.Ch (cap 32) and the last 4 are guaranteed durable-only.
+	burstIDs := make([]string, 0, 36)
 	for i := 0; i < 36; i++ {
-		if _, err := svc.SendMessage(ctx, SendMessageInput{
+		m, err := svc.SendMessage(ctx, SendMessageInput{
 			FromAgentID: "sender-lbc", ToAgentID: "agent-lbc", Repo: repo,
 			Subject: "burst-" + strconv.Itoa(i), Body: "body",
-		}); err != nil {
+		})
+		if err != nil {
+			close(releaseWaiter)
 			t.Fatalf("SendMessage %d: %v", i, err)
 		}
+		burstIDs = append(burstIDs, m.ID)
 	}
 
-	// Wait until waiter drained the 32 buffered live messages and paused before claiming.
-	<-waiterPaused
-	// Competing consumer claims the 32 newest messages? Actually pop 32 via piggyback
-	// so every buffered live message loses the claim race while 4 remain undelivered!
-	claimed := svc.PopPiggybackMessagesForSession(ctx, "agent-lbc", sessID, 32)
-	if len(claimed) != 32 {
-		t.Fatalf("expected piggyback to claim 32 messages, got %d", len(claimed))
+	// Competing consumer claims the exact IDs drained by the waiter plus all 32
+	// buffered burst messages, leaving only the 4 durable-only messages unclaimed.
+	drainedMu.Lock()
+	toClaim := append([]string(nil), drainedIDs...)
+	drainedMu.Unlock()
+	if len(toClaim) == 0 {
+		close(releaseWaiter)
+		t.Fatal("expected waiter to drain at least 1 live message")
+	}
+	toClaim = append(toClaim, burstIDs[:32]...)
+	svc.MarkDeliveredForSession(ctx, "agent-lbc", sessID, toClaim, "piggyback")
+
+	durableOnly := make(map[string]struct{}, 4)
+	for _, id := range burstIDs[32:] {
+		durableOnly[id] = struct{}{}
 	}
 
 	close(releaseWaiter)
-	wRes := <-waitDone
+	var wRes WaitMessagesResult
+	select {
+	case wRes = <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WaitForMessages recovery result")
+	}
 	elapsed := time.Since(start)
-	if wErr := <-waitErrCh; wErr != nil {
+	var wErr error
+	select {
+	case wErr = <-waitErrCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WaitForMessages error")
+	}
+	if wErr != nil {
 		t.Fatalf("WaitForMessages: %v", wErr)
 	}
-	if wRes.TimedOut || len(wRes.Messages) == 0 {
-		t.Fatalf("expected waiter to recover remaining durable messages after lost live burst claim, got %+v", wRes)
+	if wRes.TimedOut || len(wRes.Messages) != len(durableOnly) {
+		t.Fatalf("expected waiter to recover all %d durable-only messages after lost live burst claim, got %+v", len(durableOnly), wRes)
+	}
+	if wRes.Pushed {
+		t.Fatalf("expected durable-only recovery messages to report Pushed=false, got %+v", wRes)
+	}
+	for _, m := range wRes.Messages {
+		if _, ok := durableOnly[m.ID]; !ok {
+			t.Fatalf("expected recovered message %s to be in durable-only set %+v", m.ID, durableOnly)
+		}
 	}
 	if elapsed > time.Second {
 		t.Fatalf("expected immediate recovery without timing out, took %s", elapsed)

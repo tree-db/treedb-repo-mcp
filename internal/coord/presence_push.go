@@ -2701,6 +2701,9 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 				msg = drainedLive[0]
 				drainedLive = drainedLive[1:]
 			} else {
+				if s.waitBeforeLiveRecvFn != nil {
+					s.waitBeforeLiveRecvFn()
+				}
 				var ok bool
 				select {
 				case msg, ok = <-sub.Ch:
@@ -2753,6 +2756,9 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 			}
 		doneDrain:
 			if opts.MarkDelivered && !s.readOnly {
+				if s.waitBeforeClaimMsgsFn != nil {
+					s.waitBeforeClaimMsgsFn(msgs)
+				}
 				if s.waitBeforeClaimFn != nil {
 					s.waitBeforeClaimFn()
 				}
