@@ -14541,3 +14541,77 @@ func TestPRGateWatcher_SecondaryRateLimitClassifiedBeforeTruncation(t *testing.T
 		t.Fatalf("expected primary reset headers stripped for secondary limit past byte 512, got reset=%q rem=%q", gotReset, gotRem)
 	}
 }
+
+func TestWaitForMessages_UnrelatedRollbackDoesNotInvalidateCursorClaim(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	ctx := context.Background()
+
+	seedA, err := svc.SendMessage(ctx, SendMessageInput{FromAgentID: "sender", ToAgentID: "agent-a", Repo: repo, Subject: "sa", Body: "sa"})
+	if err != nil {
+		t.Fatalf("SendMessage seedA: %v", err)
+	}
+	seedB, err := svc.SendMessage(ctx, SendMessageInput{FromAgentID: "sender", ToAgentID: "agent-b", Repo: repo, Subject: "sb", Body: "sb"})
+	if err != nil {
+		t.Fatalf("SendMessage seedB: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msgA, err := svc.SendMessage(ctx, SendMessageInput{FromAgentID: "sender", ToAgentID: "agent-a", Repo: repo, Subject: "a", Body: "a"})
+	if err != nil {
+		t.Fatalf("SendMessage msgA: %v", err)
+	}
+	msgB, err := svc.SendMessage(ctx, SendMessageInput{FromAgentID: "sender", ToAgentID: "agent-b", Repo: repo, Subject: "b", Body: "b"})
+	if err != nil {
+		t.Fatalf("SendMessage msgB: %v", err)
+	}
+
+	// Capture agent-b's rollbackGen before agent-a rolls back.
+	_, genBefore := svc.deliveryRollbackSignal()
+
+	// Agent A claims msgA and rolls back.
+	svc.flushMu.Lock()
+	ctxA, cancelA := context.WithCancel(ctx)
+	errACh := make(chan error, 1)
+	go func() {
+		_, wErr := svc.WaitForMessages(ctxA, WaitMessagesOptions{
+			AgentID: "agent-a", SessionID: "session-a-0001", Repo: repo, AfterID: seedA.ID,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 2 * time.Second,
+		})
+		errACh <- wErr
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		svc.mu.RLock()
+		inFl := svc.inFlightClaims[claimedDeliveryTarget{sessionKey: "session-a-0001"}][msgA.ID] > 0
+		svc.mu.RUnlock()
+		if inFl {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancelA()
+	svc.flushMu.Unlock()
+	if errA := <-errACh; !errors.Is(errA, context.Canceled) {
+		t.Fatalf("expected agent-a context.Canceled, got %v", errA)
+	}
+
+	// Directly verify agent-b's cursor claim with the pre-rollback genBefore is
+	// NOT invalidated by agent-a's rollback (0 spurious retries).
+	claimed, _, _, _, _, stale, cancelErr := svc.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(
+		ctx, "agent-b", "session-b-0001", seedB.ID, genBefore, nil, []string{msgB.ID}, "mcp-wait", true, false,
+	)
+	if cancelErr != nil || stale {
+		t.Fatalf("expected agent-b claim NOT invalidated by unrelated agent-a rollback: stale=%v err=%v", stale, cancelErr)
+	}
+	if _, ok := claimed[msgB.ID]; !ok {
+		t.Fatalf("expected agent-b to claim msgB (%s) on first attempt, got %+v", msgB.ID, claimed)
+	}
+	if _, _, _, staleBarrier := func() (any, any, any, bool) {
+		_, st := svc.checkCursorReturnBarrier("agent-b", "session-b-0001", seedB.ID, genBefore, msgB.ID, nil)
+		return nil, nil, nil, st
+	}(); staleBarrier {
+		t.Fatal("expected checkCursorReturnBarrier NOT stale for unrelated agent-b")
+	}
+}

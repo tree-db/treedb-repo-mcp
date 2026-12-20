@@ -356,9 +356,10 @@ type Service struct {
 	waitBeforeClaimMsgsFn func([]MessageRecord)
 	waitBeforeLiveRecvFn  func()
 	waitAfterInboxFn     func()
-	deliveryRollbackCh   chan struct{}
-	deliveryRollbackGen  uint64
-	inFlightClaims       map[claimedDeliveryTarget]map[string]int
+	deliveryRollbackCh          chan struct{}
+	deliveryRollbackGen         uint64
+	deliveryRollbackGenByTarget map[claimedDeliveryTarget]uint64
+	inFlightClaims              map[claimedDeliveryTarget]map[string]int
 	inFlightWaitCh       map[claimedDeliveryTarget]chan struct{}
 	pendingLiveDelivered map[string]liveDeliveryMarker
 	readOnly             bool

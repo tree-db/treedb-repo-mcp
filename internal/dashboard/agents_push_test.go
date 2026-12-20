@@ -944,3 +944,158 @@ func TestHandleMessageStream_FlushErrorDoesNotMarkDelivered(t *testing.T) {
 		t.Fatalf("expected %s recoverable after SSE Flush error, got %+v", msg.ID, res)
 	}
 }
+
+type blockingFlushResponseWriter struct {
+	mu          sync.Mutex
+	header      http.Header
+	status      int
+	buf         strings.Builder
+	enteredCh   chan struct{}
+	releaseCh   chan struct{}
+	blockOnce   bool
+	failOnFlush bool
+	flushed     int
+}
+
+func (b *blockingFlushResponseWriter) Header() http.Header {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.header == nil {
+		b.header = make(http.Header)
+	}
+	return b.header
+}
+
+func (b *blockingFlushResponseWriter) WriteHeader(code int) {
+	b.mu.Lock()
+	b.status = code
+	b.mu.Unlock()
+}
+
+func (b *blockingFlushResponseWriter) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *blockingFlushResponseWriter) Flush() error {
+	b.mu.Lock()
+	b.flushed++
+	isMsg := strings.Contains(b.buf.String(), "event: message")
+	shouldBlock := isMsg && b.blockOnce
+	if shouldBlock {
+		b.blockOnce = false
+	}
+	fail := isMsg && b.failOnFlush
+	b.mu.Unlock()
+
+	if shouldBlock {
+		close(b.enteredCh)
+		<-b.releaseCh
+	}
+	if fail {
+		return http.ErrAbortHandler
+	}
+	return nil
+}
+
+func (b *blockingFlushResponseWriter) flushCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.flushed
+}
+
+func TestHandleMessageStream_CoordinatesClaimWithCompetingConsumersAndRollback(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-claim"
+	const sessID = "session-sse-claim-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	seed, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-sc", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	if _, err := svc.AckMessages(ctx, coord.AckInput{AgentID: agentID, SessionID: sessID, MessageIDs: []string{seed.ID}}); err != nil {
+		t.Fatalf("AckMessages seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	bw := &blockingFlushResponseWriter{
+		enteredCh:   make(chan struct{}),
+		releaseCh:   make(chan struct{}),
+		blockOnce:   true,
+		failOnFlush: true,
+	}
+	sseCtx, cancelSSE := context.WithCancel(ctx)
+	defer cancelSSE()
+	req := httptest.NewRequest(http.MethodGet, "/api/messages/stream?agent_id="+agentID+"&session_id="+sessID+"&repo="+repo+"&deliver_unread=false", nil).WithContext(sseCtx)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(bw, req)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for bw.flushCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if bw.flushCount() == 0 {
+		close(bw.releaseCh)
+		cancelSSE()
+		t.Fatal("timed out waiting for SSE connected flush")
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	msg, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-sc", ToAgentID: agentID, Repo: repo, Subject: "exclusive", Body: "body",
+	})
+	if err != nil {
+		close(bw.releaseCh)
+		cancelSSE()
+		t.Fatalf("SendMessage msg: %v", err)
+	}
+
+	// Wait until SSE has claimed msg and is blocked inside Flush().
+	select {
+	case <-bw.enteredCh:
+	case <-time.After(2 * time.Second):
+		close(bw.releaseCh)
+		cancelSSE()
+		t.Fatal("timed out waiting for SSE message Flush")
+	}
+
+	// While SSE holds the provisional claim, competing piggyback MUST NOT double-deliver.
+	if piggy := svc.PopPiggybackMessagesForSession(ctx, agentID, sessID, 5); len(piggy) != 0 {
+		close(bw.releaseCh)
+		cancelSSE()
+		t.Fatalf("expected 0 piggyback messages while SSE holds claim, got %+v", piggy)
+	}
+
+	// Release SSE Flush -> Flush returns error -> SSE rolls back claim and exits.
+	close(bw.releaseCh)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		cancelSSE()
+		t.Fatal("timed out waiting for SSE handler to exit after Flush error")
+	}
+
+	// After rollback, cursor-based WaitForMessages MUST recover msg cleanly.
+	res, err := svc.WaitForMessages(ctx, coord.WaitMessagesOptions{
+		AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: seed.ID,
+		Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("WaitForMessages: %v", err)
+	}
+	if res.TimedOut || len(res.Messages) != 1 || res.Messages[0].ID != msg.ID {
+		t.Fatalf("expected msg %s recoverable after SSE claim rollback, got %+v", msg.ID, res)
+	}
+}

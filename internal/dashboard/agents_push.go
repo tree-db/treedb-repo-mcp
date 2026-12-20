@@ -246,25 +246,31 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 	if !strings.EqualFold(q.Get("deliver_unread"), "false") {
 		unreadOnly := true
 		if inbox, iErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
-			AgentID:    agentID,
-			SessionID:  sessionID,
-			Repo:       repo,
-			UnreadOnly: &unreadOnly,
-			Limit:      50,
+			AgentID:          agentID,
+			SessionID:        sessionID,
+			Repo:             repo,
+			UnreadOnly:       &unreadOnly,
+			UndeliveredOnly:  true,
+			IncludeEmptyRepo: true,
+			Limit:            50,
 		}); iErr == nil && len(inbox.Messages) > 0 {
-			var deliveredIDs []string
 			for i := len(inbox.Messages) - 1; i >= 0; i-- {
 				m := inbox.Messages[i]
 				if lastEventID != "" && m.ID <= lastEventID {
 					continue
 				}
-				if !writeMsg(m) {
+				claimed, claimHandle, cErr := coordSvc.ClaimMessageForSession(r.Context(), agentID, sessionID, m.ID, transport)
+				if cErr != nil {
 					return
 				}
-				deliveredIDs = append(deliveredIDs, m.ID)
-			}
-			if len(deliveredIDs) > 0 {
-				coordSvc.MarkDeliveredForSession(r.Context(), agentID, sessionID, deliveredIDs, transport)
+				if !claimed {
+					continue
+				}
+				if !writeMsg(m) {
+					claimHandle.Rollback()
+					return
+				}
+				claimHandle.Commit()
 			}
 		}
 	}
@@ -282,10 +288,18 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			if repoLow != "" && msg.Repo != "" && strings.ToLower(h.canonicalRepoFilter(msg.Repo)) != repoLow {
 				continue
 			}
-			if !writeMsg(msg) {
+			claimed, claimHandle, cErr := coordSvc.ClaimMessageForSession(r.Context(), agentID, sessionID, msg.ID, transport)
+			if cErr != nil {
 				return
 			}
-			coordSvc.MarkDeliveredForSession(r.Context(), agentID, sessionID, []string{msg.ID}, transport)
+			if !claimed {
+				continue
+			}
+			if !writeMsg(msg) {
+				claimHandle.Rollback()
+				return
+			}
+			claimHandle.Commit()
 		case <-ticker.C:
 			if _, wErr := fmt.Fprintf(w, ": keepalive %d\n\n", time.Now().UTC().Unix()); wErr != nil {
 				return
