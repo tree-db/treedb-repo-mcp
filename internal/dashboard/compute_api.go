@@ -274,6 +274,8 @@ func (h *Handler) handleCancelComputeWaiter(w http.ResponseWriter, r *http.Reque
 			req.WaiterID, dErr = jsoncodec.String(val, dt, &scratch)
 		case "agent_id":
 			req.AgentID, dErr = jsoncodec.String(val, dt, &scratch)
+		case "session_id":
+			req.SessionID, dErr = jsoncodec.String(val, dt, &scratch)
 		}
 		return dErr
 	}); err != nil {

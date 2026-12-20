@@ -1560,6 +1560,68 @@ func TestComputeWaitlistDashboardCancelAndMarkup(t *testing.T) {
 		t.Fatalf("expected 0 waiters after cancel, got count=%d list=%+v", snap.WaitlistCount, snap.Waitlist)
 	}
 
+	// Verify session_id propagation on POST /api/compute/waitlist/cancel:
+	// scoped bulk cancellation and cross-session explicit waiter_id conflict.
+	qSessA, err := coordSvc.AcquireComputeLease(ctx, coord.ComputeAcquireInput{
+		HostID:     "host-test",
+		AgentID:    "agy-shared-dash",
+		SessionID:  "sess-dash-a-11111111",
+		Workload:   "go-test-race",
+		Slots:      1,
+		WaitIfBusy: true,
+		TTLSec:     300,
+	})
+	if err != nil || !qSessA.Queued || qSessA.Waiter == nil {
+		t.Fatalf("AcquireComputeLease sessA: queued=%v err=%v", qSessA.Queued, err)
+	}
+	qSessB, err := coordSvc.AcquireComputeLease(ctx, coord.ComputeAcquireInput{
+		HostID:     "host-test",
+		AgentID:    "agy-shared-dash",
+		SessionID:  "sess-dash-b-22222222",
+		Workload:   "go-test-race",
+		Slots:      1,
+		WaitIfBusy: true,
+		TTLSec:     300,
+	})
+	if err != nil || !qSessB.Queued || qSessB.Waiter == nil {
+		t.Fatalf("AcquireComputeLease sessB: queued=%v err=%v", qSessB.Queued, err)
+	}
+
+	// Cross-session explicit waiter_id cancel -> 400 NOT_WAITER_OWNER, both waiters remain.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/compute/waitlist/cancel",
+		strings.NewReader(`{"waiter_id":"`+qSessA.Waiter.WaiterID+`","agent_id":"agy-shared-dash","session_id":"sess-dash-b-22222222"}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "NOT_WAITER_OWNER") {
+		t.Fatalf("cross-session explicit cancel: status=%d body=%s, want 400 NOT_WAITER_OWNER", rec.Code, rec.Body.String())
+	}
+
+	// Scoped bulk cancel for session A -> removes ONLY session A, leaves session B.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/compute/waitlist/cancel",
+		strings.NewReader(`{"agent_id":"agy-shared-dash","session_id":"sess-dash-a-11111111"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("scoped bulk cancel sessA: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	cancelRes = coord.ComputeLeaseResult{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cancelRes); err != nil {
+		t.Fatalf("decode scoped cancel response: %v", err)
+	}
+	if !cancelRes.Cancelled || len(cancelRes.CancelledIDs) != 1 || cancelRes.CancelledIDs[0] != qSessA.Waiter.WaiterID {
+		t.Fatalf("expected only sessA waiter %s cancelled, got %+v", qSessA.Waiter.WaiterID, cancelRes)
+	}
+	snapAfterDash, err := coordSvc.ComputePoolSnapshot(ctx)
+	if err != nil || snapAfterDash.WaitlistCount != 1 || snapAfterDash.Waitlist[0].WaiterID != qSessB.Waiter.WaiterID {
+		t.Fatalf("expected only sessB waiter %s remaining, got err=%v list=%+v", qSessB.Waiter.WaiterID, err, snapAfterDash.Waitlist)
+	}
+
+	// Clean up session B via scoped bulk cancel.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/compute/waitlist/cancel",
+		strings.NewReader(`{"agent_id":"agy-shared-dash","session_id":"sess-dash-b-22222222"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("scoped bulk cancel sessB: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
 	// Verify unified dashboard assets include waitlist UI + pending_ack markers and zero motion.
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))

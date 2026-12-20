@@ -17,6 +17,7 @@ import (
 
 const (
 	DefaultComputeLeaseTTLSec                     = 900     // 15 minutes
+	DefaultComputeUnitLeaseTTLSec                 = 300     // 5 minutes (fast-lane go-test-unit)
 	DefaultComputeAffirmIntervalSec         int64 = 20 * 60 // 1200s = 20 minutes
 	DefaultComputeAffirmGraceSec            int64 = 5 * 60  // 300s = 5 minutes grace window after reminder
 	DefaultComputePressureTTLSec                  = 120     // 2 minutes (in-memory only)
@@ -174,7 +175,7 @@ type ComputeAcquireInput struct {
 	SessionID      string                `json:"session_id,omitempty"`
 	Repo           string                `json:"repo,omitempty"`
 	TaskRef        string                `json:"task_ref,omitempty"`
-	Workload       string                `json:"workload,omitempty"` // go-test-light | go-build | go-test-race | bench | custom
+	Workload       string                `json:"workload,omitempty"` // go-test-unit | go-test-light | go-build | go-test-race | bench | custom
 	Slots          int                   `json:"slots,omitempty"`
 	Exclusive      *bool                 `json:"exclusive,omitempty"`
 	EstMemGB       float64               `json:"est_mem_gb,omitempty"`
@@ -293,11 +294,15 @@ type workloadDefaults struct {
 	Slots      int
 	Exclusive  bool
 	EstMemGB   float64
+	TTLSec     int64
+	FastLane   bool
 	PreferTags []string
 }
 
 func resolveWorkloadDefaults(workload string) workloadDefaults {
 	switch strings.ToLower(strings.TrimSpace(workload)) {
+	case "go-test-unit":
+		return workloadDefaults{Name: "go-test-unit", Slots: 1, EstMemGB: 2.0, TTLSec: DefaultComputeUnitLeaseTTLSec, FastLane: true}
 	case "go-test-light":
 		return workloadDefaults{Name: "go-test-light", Slots: 1, EstMemGB: 1.5}
 	case "go-build":
@@ -709,7 +714,7 @@ func (s *Service) RegisterComputeHost(_ context.Context, in RegisterComputeHostI
 		s.mu.Unlock()
 		return ComputeHostRecord{}, err
 	}
-	var msgs []SendMessageInput
+	var msgs []computeWaitlistNotification
 	if rec.Status == "active" && s.hasWaitersOrPendingAcksLocked() {
 		msgs, _ = s.advanceWaitlistLocked(now)
 	}
@@ -764,7 +769,7 @@ func (s *Service) SetComputeHostStatus(_ context.Context, hostID, status string)
 	if normStatus == "offline" {
 		delete(s.computeProbeHealth, hid)
 	}
-	var msgs []SendMessageInput
+	var msgs []computeWaitlistNotification
 	if normStatus == "active" && s.hasWaitersOrPendingAcksLocked() {
 		msgs, _ = s.advanceWaitlistLocked(now)
 	}
@@ -845,7 +850,7 @@ func (s *Service) ReportComputePressure(_ context.Context, in ComputePressureInp
 	}
 	s.computePressure[hid] = snap
 	delete(s.computeProbeHealth, hid)
-	var msgs []SendMessageInput
+	var msgs []computeWaitlistNotification
 	mutated := false
 	if !s.readOnly && s.hasWaitersOrPendingAcksLocked() {
 		msgs, mutated = s.advanceWaitlistLocked(now)
@@ -913,7 +918,7 @@ func (s *Service) RecordComputeProbeSuccess(_ context.Context, hostID string) {
 	s.mu.Lock()
 	prev, existed := s.computeProbeHealth[hid]
 	delete(s.computeProbeHealth, hid)
-	var msgs []SendMessageInput
+	var msgs []computeWaitlistNotification
 	mutated := false
 	if existed && prev.Unreachable && !s.readOnly && s.hasWaitersOrPendingAcksLocked() {
 		msgs, mutated = s.advanceWaitlistLocked(now)
@@ -1243,6 +1248,31 @@ func exclusiveWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRec
 	return nil
 }
 
+// starvedMultiSlotWaiterBlockingHost returns a queued non-exclusive multi-slot
+// waiter (e.g. 2-slot go-test-race) that matches h and has already waited at
+// least DefaultComputeUnitLeaseTTLSec, so 1-slot fast-lane backfill yields and
+// lets h drain/offer without starving or sniping the aged waiter (including when
+// a blocking lease expires between waitlist sweeps).
+func starvedMultiSlotWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRecord, nowUnix int64) *ComputeWaiterRecord {
+	if h.Status != "active" {
+		return nil
+	}
+	for i := range waiters {
+		w := waiters[i]
+		if w.Exclusive || w.Slots < 2 {
+			continue
+		}
+		if w.CreatedAt <= 0 || nowUnix-w.CreatedAt < DefaultComputeUnitLeaseTTLSec {
+			continue
+		}
+		if !waiterMatchesHostForDrain(w, h) {
+			continue
+		}
+		return &w
+	}
+	return nil
+}
+
 func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []ComputeHostStatus {
 	return s.evaluateHostsWithWaitersLocked(req, now, s.loadComputeWaitersLocked(now))
 }
@@ -1384,8 +1414,12 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 		}
 
 		var blockingExcl *ComputeWaiterRecord
+		var blockingMultiSlot *ComputeWaiterRecord
 		if !reqExclusive && !req.Force {
 			blockingExcl = exclusiveWaiterBlockingHost(waitersAhead, h)
+			if blockingExcl == nil && wd.FastLane && reqSlots == 1 {
+				blockingMultiSlot = starvedMultiSlotWaiterBlockingHost(waitersAhead, h, nowUnix)
+			}
 		}
 
 		explicitlyTargetsHost := reqHostID == h.HostID || containsString(allowHosts, h.HostID)
@@ -1443,6 +1477,9 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 		case blockingExcl != nil:
 			st.Eligible = false
 			st.SkipReason = fmt.Sprintf("draining for queued exclusive waiter %s", blockingExcl.AgentID)
+		case blockingMultiSlot != nil:
+			st.Eligible = false
+			st.SkipReason = fmt.Sprintf("draining for queued multi-slot waiter %s", blockingMultiSlot.AgentID)
 		case !reqExclusive && st.UsedSlots+reqSlots > h.MaxSlots && !req.Force:
 			st.Eligible = false
 			st.SkipReason = fmt.Sprintf("insufficient slots (%d/%d used, need %d)", st.UsedSlots, h.MaxSlots, reqSlots)
@@ -1680,7 +1717,11 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 	}
 	ttl := in.TTLSec
 	if ttl <= 0 {
-		ttl = DefaultComputeLeaseTTLSec
+		if wd.TTLSec > 0 {
+			ttl = wd.TTLSec
+		} else {
+			ttl = DefaultComputeLeaseTTLSec
+		}
 	}
 	if ttl < MinLeaseTTLSec {
 		ttl = MinLeaseTTLSec
@@ -1702,7 +1743,7 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 		s.recordPressureLocked(in.HostPressure, explicitHost, agentID, now)
 	}
 	if in.WaitIfBusy {
-		if existingOffer := s.findMatchingPendingOfferLocked(agentID, wd.Name, explicitHost, allowHosts, denyHosts, in.RequireTags, in.RequireAnyTags, in.AllowCloud, reqSlots, reqExclusive, now); existingOffer != nil {
+		if existingOffer := s.findMatchingPendingOfferLocked(agentID, in.SessionID, wd.Name, explicitHost, allowHosts, denyHosts, in.RequireTags, in.RequireAnyTags, in.AllowCloud, reqSlots, reqExclusive, now); existingOffer != nil {
 			s.mu.Unlock()
 			return ComputeLeaseResult{
 				Acquired: false,
@@ -1817,7 +1858,7 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 	}
 	// Atomically remove any matching queued waiter or expired pending_ack offer
 	// now fulfilled by this direct grant.
-	s.removeMatchingWaitersForGrantLocked(agentID, wd.Name, chosen.Host, reqSlots, reqExclusive, now)
+	s.removeMatchingWaitersForGrantLocked(agentID, in.SessionID, wd.Name, chosen.Host, reqSlots, reqExclusive, now)
 	// Record 20s pending-reservation shadow in memory to prevent thundering herds.
 	if s.computeShadows == nil {
 		s.computeShadows = make(map[string][]computeShadowEntry)
@@ -2069,9 +2110,15 @@ func (s *Service) ReleaseComputeLease(_ context.Context, in ComputeReleaseInput)
 	}
 	rec = hydrateComputeLease(rec, now)
 	aid := strings.TrimSpace(in.AgentID)
-	if !in.Force && (rec.State == "active" || rec.State == "pending_ack") && aid != "" && !strings.EqualFold(aid, rec.HolderAgentID) {
-		s.mu.Unlock()
-		return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease %q is held by %q, not %q", lid, rec.HolderAgentID, aid)
+	if !in.Force && (rec.State == "active" || rec.State == "pending_ack") {
+		if aid != "" && !strings.EqualFold(aid, rec.HolderAgentID) {
+			s.mu.Unlock()
+			return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease %q is held by %q, not %q", lid, rec.HolderAgentID, aid)
+		}
+		if rec.State == "pending_ack" && waiterSessionsConflict(rec.HolderSessionID, in.SessionID) {
+			s.mu.Unlock()
+			return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease offer %q belongs to %q, not %q", lid, rec.HolderAgentID, aid)
+		}
 	}
 	rec.State = "released"
 	rec.AckDeadline = 0
