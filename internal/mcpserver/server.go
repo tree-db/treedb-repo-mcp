@@ -3428,9 +3428,13 @@ func canonicalizeSocketPath(sockPath string) string {
 
 func daemonAutoStartBasePath(sockPath string) string {
 	canon := canonicalizeSocketPath(sockPath)
-	sum := sha256.Sum256([]byte(canon))
+	base := filepath.Base(canon)
+	// Hash only the basename (not the full parent directory) so bind-mount
+	// aliases pointing to the same directory share the exact same sibling lock
+	// and log filenames, while still avoiding extension-stripping collisions.
+	sum := sha256.Sum256([]byte(base))
 	shortHash := hex.EncodeToString(sum[:6])
-	return filepath.Join(filepath.Dir(canon), filepath.Base(canon)+"-"+shortHash)
+	return filepath.Join(filepath.Dir(canon), base+"-"+shortHash)
 }
 
 func daemonAutoStartLogPath(sockPath string) string {

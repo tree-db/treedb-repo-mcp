@@ -501,3 +501,20 @@ func TestEnsureDaemonSocket_LogPathnameSwappedDuringStartupReadsRetainedFD(t *te
 		}
 	})
 }
+
+func TestDaemonAutoStartBasePath_HashesBasenameOnly(t *testing.T) {
+	p1 := daemonAutoStartBasePath("/data/run/daemon.sock")
+	p2 := daemonAutoStartBasePath("/mnt/run/daemon.sock")
+	if filepath.Base(p1) != filepath.Base(p2) {
+		t.Fatalf("expected identical sibling basenames across bind-mount aliases: %q vs %q", filepath.Base(p1), filepath.Base(p2))
+	}
+	if filepath.Dir(p1) != "/data/run" || filepath.Dir(p2) != "/mnt/run" {
+		t.Fatalf("expected sibling paths in each socket's canonical dir: %q, %q", p1, p2)
+	}
+	if daemonAutoStartLockPath("/data/run/daemon.sock") == daemonAutoStartLockPath("/data/run/daemon.alt") {
+		t.Fatal("expected distinct lock paths for different socket basenames")
+	}
+	if filepath.Base(daemonAutoStartLockPath("/data/run/daemon.alpha")) == filepath.Base(daemonAutoStartLockPath("/data/run/daemon.beta")) {
+		t.Fatal("expected distinct lock basenames for sockets sharing a stem")
+	}
+}
