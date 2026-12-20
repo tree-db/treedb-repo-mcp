@@ -244,6 +244,13 @@ type prGateDeliveryKey struct {
 	sessionLower string
 }
 
+type prGatePendingKey struct {
+	watchKey     string
+	agentLower   string
+	sessionLower string
+	terminal     bool
+}
+
 type prGatePendingItem struct {
 	key          string
 	repo         string
@@ -279,31 +286,32 @@ type prGateTarget struct {
 type PRGateWatcher struct {
 	svc *Service
 
-	mu                sync.Mutex
-	cfg               PRGateConfig
-	watches           map[string]*prGateWatchEntry
-	pendingNotifies   []prGatePendingItem
-	deliveredSeq      map[prGateDeliveryKey]uint64
-	stateSeq          uint64
-	subGen            uint64
-	sendNotifyFn      func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error
-	tokenLookupFn     func() string
-	tokenLookupActive bool
-	tokenLookupDone   chan struct{}
-	tokenResolved     bool
-	tokenIsAuto       bool
-	tokenRetryAt      time.Time
-	cachedToken       string
-	backoffUntil      time.Time
-	graphqlObserved   bool
-	graphqlLimit      int
-	graphqlRemaining  int
-	graphqlResetAt    time.Time
-	pollCount         int64
-	rateLimitHits     int64
-	lastPollAt        time.Time
-	lastError         string
-	pollerRunning     bool
+	mu                  sync.Mutex
+	cfg                 PRGateConfig
+	watches             map[string]*prGateWatchEntry
+	pendingByKey        map[prGatePendingKey]prGatePendingItem
+	nextPendingPruneLen int
+	deliveredSeq        map[prGateDeliveryKey]uint64
+	stateSeq            uint64
+	subGen              uint64
+	sendNotifyFn        func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error
+	tokenLookupFn       func() string
+	tokenLookupActive   bool
+	tokenLookupDone     chan struct{}
+	tokenResolved       bool
+	tokenIsAuto         bool
+	tokenRetryAt        time.Time
+	cachedToken         string
+	backoffUntil        time.Time
+	graphqlObserved     bool
+	graphqlLimit        int
+	graphqlRemaining    int
+	graphqlResetAt      time.Time
+	pollCount           int64
+	rateLimitHits       int64
+	lastPollAt          time.Time
+	lastError           string
+	pollerRunning       bool
 }
 
 // NewPRGateWatcher constructs a PRGateWatcher bound to svc.
@@ -669,16 +677,16 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 	entry.expiresAt = maxExp
 	// Synchronize expiration on any queued nonterminal retry for this subscription
 	// unconditionally so renewing with a longer OR shorter TTL updates it.
-	if subExists && len(w.pendingNotifies) > 0 {
-		curGen := entry.subGens[sk]
-		for i := range w.pendingNotifies {
-			item := &w.pendingNotifies[i]
-			if !item.terminal && item.key == key &&
-				strings.EqualFold(item.sub.AgentID, agentID) &&
-				strings.EqualFold(item.sub.SessionID, sessionID) &&
-				(item.subGen == 0 || item.subGen == curGen) {
-				item.expiresAt = exp
-			}
+	if subExists && len(w.pendingByKey) > 0 {
+		pk := prGatePendingKey{
+			watchKey:     key,
+			agentLower:   strings.ToLower(agentID),
+			sessionLower: strings.ToLower(sessionID),
+			terminal:     false,
+		}
+		if item, ok := w.pendingByKey[pk]; ok && (item.subGen == 0 || item.subGen == entry.subGens[sk]) {
+			item.expiresAt = exp
+			w.pendingByKey[pk] = item
 		}
 	}
 	entry.updatedAt = nowUnix
@@ -739,17 +747,21 @@ func (w *PRGateWatcher) Unwatch(_ context.Context, in PRGateUnwatchInput) (PRGat
 	}
 	// Cancel queued nonterminal pending notifications for the removed subscription(s)
 	// while retaining terminal MERGED/CLOSED retry deliveries.
-	if len(w.pendingNotifies) > 0 {
-		kept := w.pendingNotifies[:0]
-		for _, item := range w.pendingNotifies {
-			matchKey := item.key == key && strings.EqualFold(item.sub.AgentID, agentLower) &&
-				(sessionLower == "" || strings.EqualFold(item.sub.SessionID, sessionLower))
-			if matchKey && !item.terminal {
-				continue
+	if len(w.pendingByKey) > 0 {
+		if sessionLower != "" {
+			delete(w.pendingByKey, prGatePendingKey{
+				watchKey:     key,
+				agentLower:   agentLower,
+				sessionLower: sessionLower,
+				terminal:     false,
+			})
+		} else {
+			for pk := range w.pendingByKey {
+				if !pk.terminal && pk.watchKey == key && pk.agentLower == agentLower {
+					delete(w.pendingByKey, pk)
+				}
 			}
-			kept = append(kept, item)
 		}
-		w.pendingNotifies = kept
 	}
 	expired := false
 	if len(entry.subscribers) == 0 {
@@ -1079,20 +1091,40 @@ func (w *PRGateWatcher) markDeliveredLocked(item prGatePendingItem) {
 	}
 }
 
+func (w *PRGateWatcher) pendingKey(item prGatePendingItem) prGatePendingKey {
+	return prGatePendingKey{
+		watchKey:     item.key,
+		agentLower:   strings.ToLower(item.sub.AgentID),
+		sessionLower: strings.ToLower(item.sub.SessionID),
+		terminal:     item.terminal,
+	}
+}
+
 func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 	if !w.isActiveNonterminalSubLocked(item) {
 		return
 	}
-	dk := w.deliveryKey(item)
-	for i, existing := range w.pendingNotifies {
-		if w.deliveryKey(existing) != dk {
-			continue
+	nowUnix := w.nowLocked().Unix()
+	if item.expiresAt <= nowUnix || item.attempts >= maxPRGateNotifyAttempts {
+		return
+	}
+	if w.pendingByKey == nil {
+		w.pendingByKey = make(map[prGatePendingKey]prGatePendingItem)
+	}
+	pk := w.pendingKey(item)
+	if !item.terminal {
+		termKey := pk
+		termKey.terminal = true
+		if term, ok := w.pendingByKey[termKey]; ok && term.stateSeq > item.stateSeq && item.stateSeq > 0 {
+			return
 		}
-		if existing.stateSeq == item.stateSeq && existing.stateSeq > 0 {
+	}
+	if existing, ok := w.pendingByKey[pk]; ok {
+		if existing.stateSeq == item.stateSeq && item.stateSeq > 0 {
 			return
 		}
 		if item.stateSeq > existing.stateSeq {
-			w.pendingNotifies[i] = item
+			w.pendingByKey[pk] = item
 			return
 		}
 		if item.stateSeq < existing.stateSeq {
@@ -1102,33 +1134,25 @@ func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 			return
 		}
 	}
-	if len(w.pendingNotifies) >= maxPRGatePendingNotifies {
-		nowUnix := w.nowLocked().Unix()
-		kept := make([]prGatePendingItem, 0, len(w.pendingNotifies))
-		for _, p := range w.pendingNotifies {
-			if p.expiresAt > nowUnix && p.attempts < maxPRGateNotifyAttempts {
-				kept = append(kept, p)
+	// Periodically sweep only expired/exhausted entries in O(N) without
+	// quadratically rebuilding slices or silently dropping unexpired obligations.
+	pruneAt := w.nextPendingPruneLen
+	if pruneAt < maxPRGatePendingNotifies {
+		pruneAt = maxPRGatePendingNotifies
+	}
+	if len(w.pendingByKey) >= pruneAt {
+		for k, p := range w.pendingByKey {
+			if p.expiresAt <= nowUnix || p.attempts >= maxPRGateNotifyAttempts {
+				delete(w.pendingByKey, k)
 			}
 		}
-		w.pendingNotifies = kept
-	}
-	if len(w.pendingNotifies) >= maxPRGatePendingNotifies {
-		// Evict the oldest nonterminal item first; never silently drop an
-		// unexpired terminal notification because its watch is already deleted.
-		evictIdx := -1
-		for i, p := range w.pendingNotifies {
-			if !p.terminal {
-				evictIdx = i
-				break
-			}
+		next := len(w.pendingByKey) * 2
+		if next < maxPRGatePendingNotifies {
+			next = maxPRGatePendingNotifies
 		}
-		if evictIdx >= 0 {
-			w.pendingNotifies = append(w.pendingNotifies[:evictIdx], w.pendingNotifies[evictIdx+1:]...)
-		} else if !item.terminal {
-			return
-		}
+		w.nextPendingPruneLen = next
 	}
-	w.pendingNotifies = append(w.pendingNotifies, item)
+	w.pendingByKey[pk] = item
 }
 
 func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry, reasons []string, st PRGateState, subs []PRGateSubscriber, terminal bool) []prGatePendingItem {
@@ -1166,13 +1190,13 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 
 func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 	w.mu.Lock()
-	if len(w.pendingNotifies) == 0 {
+	if len(w.pendingByKey) == 0 {
 		w.mu.Unlock()
 		return
 	}
 	nowUnix := w.nowLocked().Unix()
-	batch := make([]prGatePendingItem, 0, len(w.pendingNotifies))
-	for _, item := range w.pendingNotifies {
+	batch := make([]prGatePendingItem, 0, len(w.pendingByKey))
+	for _, item := range w.pendingByKey {
 		if !item.terminal {
 			if entry, ok := w.watches[item.key]; ok {
 				sk := prGateSubscriberKey{
@@ -1191,7 +1215,8 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 		}
 	}
 	w.pruneExpiredLocked(nowUnix)
-	w.pendingNotifies = nil
+	w.pendingByKey = nil
+	w.nextPendingPruneLen = maxPRGatePendingNotifies
 	sendFn := w.sendNotifyFn
 	w.mu.Unlock()
 

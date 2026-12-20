@@ -1874,8 +1874,8 @@ func TestPRGateWatcher_UnwatchCancelsPendingNonterminalAndDropsSuperseded(t *tes
 
 	nowUnix := time.Now().UTC().Unix()
 	w.mu.Lock()
-	w.pendingNotifies = []prGatePendingItem{
-		{
+	w.pendingByKey = map[prGatePendingKey]prGatePendingItem{
+		{watchKey: "tree-db/treedb-repo-mcp#77", agentLower: "agent-u", sessionLower: "session-unwatch-0001", terminal: false}: {
 			key:       "tree-db/treedb-repo-mcp#77",
 			repo:      "tree-db/treedb-repo-mcp",
 			pr:        77,
@@ -1885,7 +1885,7 @@ func TestPRGateWatcher_UnwatchCancelsPendingNonterminalAndDropsSuperseded(t *tes
 			terminal:  false,
 			expiresAt: nowUnix + 3600,
 		},
-		{
+		{watchKey: "tree-db/treedb-repo-mcp#77", agentLower: "agent-u", sessionLower: "session-unwatch-0001", terminal: true}: {
 			key:       "tree-db/treedb-repo-mcp#77",
 			repo:      "tree-db/treedb-repo-mcp",
 			pr:        77,
@@ -1902,7 +1902,10 @@ func TestPRGateWatcher_UnwatchCancelsPendingNonterminalAndDropsSuperseded(t *tes
 		t.Fatalf("Unwatch: %v", err)
 	}
 	w.mu.Lock()
-	rem := append([]prGatePendingItem(nil), w.pendingNotifies...)
+	rem := make([]prGatePendingItem, 0, len(w.pendingByKey))
+	for _, p := range w.pendingByKey {
+		rem = append(rem, p)
+	}
 	w.mu.Unlock()
 	if len(rem) != 1 || !rem[0].terminal {
 		t.Fatalf("expected nonterminal pending notification cancelled and terminal kept, got %+v", rem)
@@ -1918,8 +1921,8 @@ func TestPRGateWatcher_UnwatchCancelsPendingNonterminalAndDropsSuperseded(t *tes
 	w.deliveredSeq = map[prGateDeliveryKey]uint64{
 		{watchKey: "tree-db/treedb-repo-mcp#77", agentLower: "agent-u", sessionLower: "session-unwatch-0001"}: 3,
 	}
-	w.pendingNotifies = []prGatePendingItem{
-		{
+	w.pendingByKey = map[prGatePendingKey]prGatePendingItem{
+		{watchKey: "tree-db/treedb-repo-mcp#77", agentLower: "agent-u", sessionLower: "session-unwatch-0001", terminal: false}: {
 			key:       "tree-db/treedb-repo-mcp#77",
 			repo:      "tree-db/treedb-repo-mcp",
 			pr:        77,
@@ -2259,7 +2262,7 @@ func TestPRGateWatcher_UnwatchDuringDeliveryPreventsReenqueue(t *testing.T) {
 	<-done
 
 	w.mu.Lock()
-	pendingLen := len(w.pendingNotifies)
+	pendingLen := len(w.pendingByKey)
 	w.mu.Unlock()
 	if pendingLen != 0 {
 		t.Fatalf("expected failed nonterminal item NOT re-enqueued after Unwatch during delivery, got %d pending", pendingLen)
@@ -2377,7 +2380,10 @@ func TestPRGateWatcher_RetryQueueReplacesOlderSnapshotWithNewerSeq(t *testing.T)
 	w.enqueueRetryItemLocked(older)
 	w.enqueueRetryItemLocked(newer)
 	w.enqueueRetryItemLocked(older) // must not downgrade newer
-	got := append([]prGatePendingItem(nil), w.pendingNotifies...)
+	got := make([]prGatePendingItem, 0, len(w.pendingByKey))
+	for _, p := range w.pendingByKey {
+		got = append(got, p)
+	}
 	w.mu.Unlock()
 
 	if len(got) != 1 || got[0].state.MergeStateStatus != "CLEAN" || got[0].stateSeq != newer.stateSeq {
@@ -3429,8 +3435,14 @@ func TestPRGateWatcher_ShortenedTTLRenewalExpiresQueuedRetry(t *testing.T) {
 	}
 
 	w.mu.Lock()
-	if len(w.pendingNotifies) != 1 || w.pendingNotifies[0].expiresAt != curNow.Unix()+60 {
-		t.Fatalf("expected queued retry expiresAt shortened to %d, got %+v", curNow.Unix()+60, w.pendingNotifies)
+	pk := prGatePendingKey{
+		watchKey:     "tree-db/treedb-repo-mcp#951",
+		agentLower:   "agent-short",
+		sessionLower: "session-short-0001",
+		terminal:     false,
+	}
+	if p, ok := w.pendingByKey[pk]; !ok || len(w.pendingByKey) != 1 || p.expiresAt != curNow.Unix()+60 {
+		t.Fatalf("expected queued retry expiresAt shortened to %d, got %+v", curNow.Unix()+60, w.pendingByKey)
 	}
 	w.mu.Unlock()
 
@@ -3671,7 +3683,7 @@ func TestPRGateWatcher_600TerminalNotificationsSurviveTransientOutage(t *testing
 	// Attempt 1 fails for all 600 terminal notifications -> ALL 600 must be retained without eviction at 512.
 	w.deliverImmediate(ctx, items)
 	w.mu.Lock()
-	queued := len(w.pendingNotifies)
+	queued := len(w.pendingByKey)
 	w.mu.Unlock()
 	if queued != total {
 		t.Fatalf("expected all %d unexpired terminal retries retained despite cap %d, got %d", total, maxPRGatePendingNotifies, queued)
@@ -3821,5 +3833,58 @@ func TestPRGateWatcher_CommentsCacheSkipsEarlierCommentScanWhenUnchanged(t *test
 	st, _ = w.Status("tree-db/treedb-repo-mcp", 970)
 	if st.Watch == nil || st.Watch.LastState.CodexReviewHeadSHA != headB {
 		t.Fatalf("expected Poll 4 codex review head updated to %s, got %+v", headB, st.Watch)
+	}
+}
+
+func TestPRGateWatcher_600NonterminalNotificationsSurviveTransientOutage(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	var delivered atomic.Int32
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, _ string) error {
+		if shouldFail.Load() {
+			return errors.New("transient store outage")
+		}
+		delivered.Add(1)
+		return nil
+	}
+
+	ctx := context.Background()
+	const total = 600
+	now := time.Now().UTC()
+	var items []prGatePendingItem
+	for i := 0; i < total; i++ {
+		repo := "tree-db/treedb-repo-mcp"
+		pr := 2000 + (i % 100)
+		aid := "agent-nt-" + strconv.Itoa(i)
+		sid := "session-nt-" + strconv.Itoa(i) + "-0001"
+		if _, err := w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: pr, AgentID: aid, SessionID: sid}); err != nil {
+			t.Fatalf("Watch(%d): %v", i, err)
+		}
+		w.mu.Lock()
+		entry := w.watches[strings.ToLower(repo)+"#"+strconv.Itoa(pr)]
+		sub := PRGateSubscriber{AgentID: aid, SessionID: sid, ExpiresAt: now.Unix() + 3600}
+		items = append(items, w.makePendingItems(now, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: pr, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{sub}, false)...)
+		w.mu.Unlock()
+	}
+
+	// Attempt 1 fails for all 600 nonterminal notifications -> ALL 600 must be retained in O(1) map without eviction.
+	w.deliverImmediate(ctx, items)
+	w.mu.Lock()
+	queued := len(w.pendingByKey)
+	w.mu.Unlock()
+	if queued != total {
+		t.Fatalf("expected all %d unexpired nonterminal retries retained without eviction at %d, got %d", total, maxPRGatePendingNotifies, queued)
+	}
+
+	// Store recovers -> flush retries deliver all 600 with 0 lost.
+	shouldFail.Store(false)
+	w.flushPendingNotifications(ctx)
+	if got := int(delivered.Load()); got != total {
+		t.Fatalf("expected all %d nonterminal notifications delivered after recovery, got %d", total, got)
 	}
 }

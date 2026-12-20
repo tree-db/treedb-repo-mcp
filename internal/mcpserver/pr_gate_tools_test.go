@@ -664,3 +664,61 @@ func TestPRGateTool_AliasPrecedenceAndConcurrentAddRepoAliases(t *testing.T) {
 	}
 	<-done
 }
+
+func TestPRGateMCPTool_OmitsEphemeralMCPSessionID(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		RepoDir:    tmp,
+		DataDir:    filepath.Join(tmp, "db"),
+		GitHubRepo: "tree-db/treedb-repo-mcp",
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := mcpserver.New(st, nil)
+
+	req, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "pr_gate",
+			"arguments": map[string]any{
+				"action":   "watch",
+				"repo":     "tree-db/treedb-repo-mcp",
+				"pr":       655,
+				"agent_id": "agent-ephem",
+			},
+		},
+	})
+	httpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(req))
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("X-Agent-Id", "agent-ephem")
+	httpReq.Header.Set("Mcp-Session-Id", "mcp_deadbeef12345678")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httpReq)
+
+	var resp struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Result.IsError || len(resp.Result.Content) == 0 {
+		t.Fatalf("watch with Mcp-Session-Id failed: err=%v raw=%s", err, rec.Body.String())
+	}
+	var watchRes coord.PRGateWatchResult
+	if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &watchRes); err != nil {
+		t.Fatalf("unmarshal watch result: %v", err)
+	}
+	if len(watchRes.Watch.Subscribers) != 1 || watchRes.Watch.Subscribers[0].SessionID != "" {
+		t.Fatalf("expected ephemeral mcp_ session omitted from subscription, got %+v", watchRes.Watch.Subscribers)
+	}
+	if strings.Contains(rec.Body.String(), "--session-id mcp_") {
+		t.Fatalf("expected offline watcher nudge to omit mcp_ session id, got: %s", rec.Body.String())
+	}
+}

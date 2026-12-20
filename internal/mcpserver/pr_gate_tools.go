@@ -212,6 +212,12 @@ func (s *Server) handlePRGateTool(ctx context.Context, args []byte) toolCallResu
 		aid = meta.AgentID
 	}
 	sid := s.resolveEffectiveSessionID(ctx, params.SessionID)
+	// Never pin pr_gate notifications to an ephemeral mcp_ transport session ID:
+	// formatWatcherOfflineNudgeForClient intentionally omits mcp_ IDs from
+	// watch_messages.py commands, so pinning would strand the watcher.
+	if strings.HasPrefix(strings.ToLower(sid), "mcp_") {
+		sid = ""
+	}
 	action := strings.ToLower(strings.TrimSpace(params.Action))
 	if action == "" {
 		action = "status"
