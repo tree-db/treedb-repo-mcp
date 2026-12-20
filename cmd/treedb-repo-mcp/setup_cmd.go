@@ -209,12 +209,15 @@ func runSetup(args []string) error {
 
 	profileExplicit := false
 	bugExplicit := false
+	runModeExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "profile":
 			profileExplicit = true
 		case "bug-reports":
 			bugExplicit = true
+		case "run-mode":
+			runModeExplicit = true
 		}
 	})
 
@@ -269,6 +272,14 @@ func runSetup(args []string) error {
 
 	if directiveProfile != "solo" && directiveProfile != "fleet" {
 		return fmt.Errorf("invalid --profile %q (want solo or fleet)", directiveProfile)
+	}
+	switch runModePref {
+	case "stdio", "http_daemon", "remote":
+	default:
+		return fmt.Errorf("invalid --run-mode %q (want stdio, http_daemon, or remote)", runModePref)
+	}
+	if url != "" && !isValidHTTPURL(url) {
+		return fmt.Errorf("invalid --url %q (expected http(s)://host[:port]/mcp)", url)
 	}
 	directive := buildIDEDirectiveProfile("", url, directiveProfile)
 
@@ -388,16 +399,21 @@ func runSetup(args []string) error {
 	if *dryRun {
 		fmt.Printf("Dry run complete for client(s): %s (no files modified)\n", strings.Join(clients, ", "))
 	} else {
-		if profileExplicit || bugExplicit {
+		if profileExplicit || bugExplicit || runModeExplicit {
 			prefsPath := config.DefaultPreferencesPath()
-			prefs, _ := config.LoadPreferences(prefsPath)
+			prefs, pErr := config.LoadPreferences(prefsPath)
+			if pErr != nil {
+				return pErr
+			}
 			if profileExplicit {
 				prefs.DirectiveProfile = directiveProfile
 			}
 			if bugExplicit {
 				prefs.BugReports = bugReportsPref
 			}
-			prefs.RunMode = runModePref
+			if runModeExplicit || profileExplicit || bugExplicit {
+				prefs.RunMode = runModePref
+			}
 			if err := config.SavePreferences(prefsPath, prefs); err != nil {
 				return err
 			}
@@ -1071,23 +1087,53 @@ func installBundledSkills(skillsDir string, force, dryRun bool) error {
 				}
 				continue
 			}
-			if string(existing) == content {
-				continue
+			if string(existing) != content {
+				if dryRun {
+					fmt.Printf("[dry-run] install skill %s -> %s\n", name, dst)
+				} else {
+					if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+						return err
+					}
+					if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
+						return err
+					}
+					fmt.Printf("  installed skill %s -> %s\n", name, dst)
+				}
+			}
+		} else {
+			if dryRun {
+				fmt.Printf("[dry-run] install skill %s -> %s\n", name, dst)
+			} else {
+				if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+					return err
+				}
+				if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
+					return err
+				}
+				fmt.Printf("  installed skill %s -> %s\n", name, dst)
 			}
 		}
-		if dryRun {
-			fmt.Printf("[dry-run] install skill %s -> %s\n", name, dst)
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
-			return err
-		}
-		fmt.Printf("  installed skill %s -> %s\n", name, dst)
 		for rel, refContent := range skills.BundledSkillReferences()[name] {
 			refDst := filepath.Join(skillsDir, name, filepath.FromSlash(rel))
+			refExisting, rErr := os.ReadFile(refDst)
+			if rErr != nil && !os.IsNotExist(rErr) {
+				return fmt.Errorf("read %s: %w", refDst, rErr)
+			}
+			if rErr == nil && string(refExisting) == refContent {
+				continue
+			}
+			if rErr == nil && !force && !strings.Contains(string(refExisting), skills.ManagedSkillMarker) {
+				if dryRun {
+					fmt.Printf("[dry-run] preserve custom skill reference %s (pass --force-skills to overwrite)\n", refDst)
+				} else {
+					fmt.Printf("  preserved custom skill reference %s (pass --force-skills to overwrite)\n", refDst)
+				}
+				continue
+			}
+			if dryRun {
+				fmt.Printf("[dry-run] install skill reference %s -> %s\n", rel, refDst)
+				continue
+			}
 			if err := os.MkdirAll(filepath.Dir(refDst), 0o755); err != nil {
 				return err
 			}

@@ -194,7 +194,7 @@ main() {
   if [ "$AUTO_SETUP" = "1" ] && [ "$SKIP_EXEC" != "1" ]; then
     say ""
     say "Running treedb-repo-mcp setup (wiring MCP + bundled search & scoped-memory skills + directives)..."
-    "$target_bin" setup || true
+    "$target_bin" setup --non-interactive || true
   else
     say ""
     say "Next — configure MCP + bundled search & scoped-memory skills (recommended):"
