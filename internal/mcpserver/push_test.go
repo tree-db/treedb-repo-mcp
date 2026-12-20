@@ -1649,3 +1649,219 @@ func TestHandleMCPStream_DeferredRebindResumesBeyond32BufferedWithoutOvertake(t 
 		}
 	}
 }
+
+func TestHandleMCPStream_RebindResetsWatermarkForNewIdentity(t *testing.T) {
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const mcpSess = "mcp_rebind_wm_reset"
+
+	// Older unread message for identity B.
+	msgB, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: "agent-wm-b", Repo: repo, Subject: "for-b", Body: "older",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msgB: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	// Newer message for identity A.
+	msgA, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: "agent-wm-a", Repo: repo, Subject: "for-a", Body: "newer",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msgA: %v", err)
+	}
+
+	postBind := func(agentID, sessID string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "agent_activity",
+				"arguments": map[string]any{
+					"agent_id":   agentID,
+					"session_id": sessID,
+					"heartbeat":  true,
+					"repo":       repo,
+					"status":     "working",
+					"summary":    "Bind " + agentID,
+				},
+			},
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Mcp-Session-Id", mcpSess)
+		req.Header.Set("X-Agent-Id", agentID)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST bind %s: %v", agentID, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	postBind("agent-wm-a", "sess-wm-a")
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp?repo="+repo, nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseReq.Header.Set("Mcp-Session-Id", mcpSess)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	gotCh := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "id: ") {
+				gotCh <- strings.TrimPrefix(line, "id: ")
+			}
+		}
+		close(gotCh)
+	}()
+
+	// First receive msgA (setting lastWrittenID = msgA.ID > msgB.ID).
+	select {
+	case id := <-gotCh:
+		if id != msgA.ID {
+			t.Fatalf("expected msgA (%s) first, got %s", msgA.ID, id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for msgA")
+	}
+
+	// Rebind same stream to identity B -> MUST still deliver older msgB!
+	postBind("agent-wm-b", "sess-wm-b")
+	select {
+	case id := <-gotCh:
+		if id != msgB.ID {
+			t.Fatalf("expected older msgB (%s) after rebind to B, got %s", msgB.ID, id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for older msgB (%s) after rebind from A (%s)", msgB.ID, msgA.ID)
+	}
+}
+
+func TestHandleMCPStream_NoReplayFloorPreservedOnFullBufferBacklog(t *testing.T) {
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-nr-floor"
+	const sessID = "sess-nr-floor"
+
+	oldMsg, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "historical", Body: "skip",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage oldMsg: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp?agent_id="+agentID+"&session_id="+sessID+"&repo="+repo+"&deliver_unread=false", nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	sc := bufio.NewScanner(sseResp.Body)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), ": connected ") {
+			break
+		}
+	}
+
+	// Burst 40 new messages (>32 buffer) to trigger full-buffer backlogPending recovery.
+	var wantNew []string
+	for i := 0; i < 40; i++ {
+		m, sErr := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: fmt.Sprintf("new-%02d", i), Body: "keep",
+		})
+		if sErr != nil {
+			t.Fatalf("SendMessage new %d: %v", i, sErr)
+		}
+		wantNew = append(wantNew, m.ID)
+	}
+
+	gotCh := make(chan string, 64)
+	go func() {
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "id: ") {
+				gotCh <- strings.TrimPrefix(line, "id: ")
+			}
+		}
+		close(gotCh)
+	}()
+
+	var got []string
+	deadline := time.After(4 * time.Second)
+	for len(got) < len(wantNew) {
+		select {
+		case id, ok := <-gotCh:
+			if !ok {
+				t.Fatalf("SSE stream closed early after %d/%d messages", len(got), len(wantNew))
+			}
+			if id == oldMsg.ID {
+				t.Fatalf("deliver_unread=false MUST NOT replay historical unread message %s during backlog recovery", oldMsg.ID)
+			}
+			got = append(got, id)
+		case <-deadline:
+			t.Fatalf("timed out after %d/%d new messages", len(got), len(wantNew))
+		}
+	}
+	cancelSSE()
+	for i := range wantNew {
+		if got[i] != wantNew[i] {
+			t.Fatalf("new message[%d]: got %s want %s", i, got[i], wantNew[i])
+		}
+	}
+}

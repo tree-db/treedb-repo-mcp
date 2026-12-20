@@ -707,6 +707,10 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	if lastEventID == "" {
 		lastEventID = strings.TrimSpace(q.Get("after_id"))
 	}
+	connectAfterID := ""
+	if !deliverUnread && lastEventID == "" {
+		connectAfterID = coordSvc.MessageCursor()
+	}
 	sub, unsub, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
 		MCPSessionID:  sessionKey,
 		AgentID:       agentID,
@@ -732,8 +736,24 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 
 	lastWrittenID := lastEventID
+	lastWrittenIdentity := strings.ToLower(strings.TrimSpace(agentID)) + "\x00" + strings.ToLower(strings.TrimSpace(sessionID))
+	syncIdentity := func(curAgent, curSess string) {
+		ident := strings.ToLower(strings.TrimSpace(curAgent)) + "\x00" + strings.ToLower(strings.TrimSpace(curSess))
+		if ident != lastWrittenIdentity {
+			lastWrittenIdentity = ident
+			lastWrittenID = lastEventID
+		}
+	}
+	effectiveFloor := func() string {
+		floor := lastWrittenID
+		if connectAfterID != "" && connectAfterID > floor {
+			floor = connectAfterID
+		}
+		return floor
+	}
 	writeNotif := func(msg coord.MessageRecord) bool {
-		if lastWrittenID != "" && msg.ID <= lastWrittenID {
+		floor := effectiveFloor()
+		if floor != "" && msg.ID <= floor {
 			return true
 		}
 		level := "info"
@@ -771,11 +791,13 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			if !ok || strings.TrimSpace(curAgent) == "" {
 				return true
 			}
+			syncIdentity(curAgent, curSess)
+			floor := effectiveFloor()
 			inbox, complete, iErr := coordSvc.InboxDetailed(r.Context(), coord.InboxOptions{
 				AgentID:          curAgent,
 				SessionID:        curSess,
 				Repo:             curRepo,
-				AfterID:          lastWrittenID,
+				AfterID:          floor,
 				UnreadOnly:       &unreadOnly,
 				IncludeEmptyRepo: true,
 				OldestFirst:      true,
@@ -787,7 +809,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			}
 			beforeID := lastWrittenID
 			for _, m := range inbox.Messages {
-				if lastWrittenID != "" && m.ID <= lastWrittenID {
+				if curFloor := effectiveFloor(); curFloor != "" && m.ID <= curFloor {
 					continue
 				}
 				if !coordSvc.SubscriptionMatchesBindGen(sessionKey, curAgent, sub.ID, curBindGen) {
@@ -867,11 +889,14 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
+			if curAgent, curSess, _, _, ok := coordSvc.SubscriptionSnapshot(sessionKey, agentID, sub.ID); ok && strings.TrimSpace(curAgent) != "" {
+				syncIdentity(curAgent, curSess)
+			}
 			if sub.TakeBacklogPending() {
 				if !drainBacklog() {
 					return
 				}
-				if lastWrittenID != "" && msg.ID <= lastWrittenID {
+				if floor := effectiveFloor(); floor != "" && msg.ID <= floor {
 					continue
 				}
 			}
