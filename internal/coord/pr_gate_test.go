@@ -1279,3 +1279,181 @@ func TestPRGateWatcher_ThreadPageErrorMarksIncomplete(t *testing.T) {
 		t.Fatalf("expected watch last_error to report thread page error, got %q", st.Watch.LastError)
 	}
 }
+
+func TestPRGateWatcher_CoordProviderFollowsStoreSwap(t *testing.T) {
+	svc1, cleanup1 := openTestCoord(t)
+	defer cleanup1()
+	svc2, cleanup2 := openTestCoord(t)
+	defer cleanup2()
+
+	var curMu sync.Mutex
+	curSvc := svc1
+	provider := func() (*Service, error) {
+		curMu.Lock()
+		defer curMu.Unlock()
+		return curSvc, nil
+	}
+
+	var poll atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := poll.Add(1)
+		rollup := "PENDING"
+		if n >= 2 {
+			rollup = "SUCCESS"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     401,
+						"state":      "OPEN",
+						"headRefOid": "1111111111111111111111111111111111111111",
+						"commits": map[string]any{
+							"nodes": []any{
+								map[string]any{
+									"commit": map[string]any{
+										"oid":               "1111111111111111111111111111111111111111",
+										"statusCheckRollup": map[string]any{"state": rollup, "contexts": map[string]any{"nodes": []any{}}},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc1, PRGateConfig{
+		Endpoint:      ts.URL + "/graphql",
+		Token:         "test-token",
+		HTTPClient:    ts.Client(),
+		CoordProvider: provider,
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 401, AgentID: "agent-swap", SessionID: "session-swap-0001"})
+
+	// Poll 1: baseline on svc1.
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+
+	// Simulate store swap to svc2 while existing watch stays registered.
+	curMu.Lock()
+	curSvc = svc2
+	curMu.Unlock()
+
+	sub2, unsub2, err := svc2.SubscribeMessages("agent-swap", "watch", "session-swap-0001", "", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages svc2: %v", err)
+	}
+	defer unsub2()
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	msgs2 := drainSub(sub2.Ch)
+	if len(msgs2) != 1 || !strings.Contains(msgs2[0].Body, "rollup_changed:SUCCESS") {
+		t.Fatalf("expected notification routed to swapped svc2, got %+v", msgs2)
+	}
+	inbox1, err := svc1.Inbox(ctx, InboxOptions{AgentID: "agent-swap", SessionID: "session-swap-0001"})
+	if err != nil {
+		t.Fatalf("Inbox svc1: %v", err)
+	}
+	if inbox1.UnreadCount != 0 {
+		t.Fatalf("expected old svc1 to receive 0 post-swap messages, got %d", inbox1.UnreadCount)
+	}
+}
+
+func TestPRGateWatcher_PaginatesCommentsBackwardForCodexState(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "abcdef0123456789abcdef0123456789abcdef01"
+	var gqlHits atomic.Int32
+	var sawCursor atomic.Value
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit := gqlHits.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Variables map[string]string `json:"variables"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if hit == 1 {
+			// Last 30 comments contain no codex-review-state:v1 marker, and hasPreviousPage=true.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     501,
+							"state":      "OPEN",
+							"headRefOid": head,
+							"comments": map[string]any{
+								"pageInfo": map[string]any{"hasPreviousPage": true, "startCursor": "cmt-cursor-prev"},
+								"nodes": []any{
+									map[string]any{
+										"author":    map[string]any{"login": "someone"},
+										"body":      "LGTM!",
+										"createdAt": "2026-12-20T07:10:00Z",
+										"updatedAt": "2026-12-20T07:10:00Z",
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		sawCursor.Store(req.Variables["cursor"])
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"pullRequest": map[string]any{
+						"comments": map[string]any{
+							"pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": ""},
+							"nodes": []any{
+								map[string]any{
+									"author":    map[string]any{"login": "chatgpt-codex-connector[bot]"},
+									"body":      `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":false,"has_unresolved_findings":false}} -->`,
+									"createdAt": "2026-12-20T06:55:00Z",
+									"updatedAt": "2026-12-20T06:55:00Z",
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 501, AgentID: "agent-codex", SessionID: "session-codex-0001"})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if gqlHits.Load() != 2 {
+		t.Fatalf("expected 2 queries (batch + backward comments page), got %d", gqlHits.Load())
+	}
+	if cur, _ := sawCursor.Load().(string); cur != "cmt-cursor-prev" {
+		t.Fatalf("expected comments cursor=cmt-cursor-prev, got %q", cur)
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 501)
+	if st.Watch == nil || st.Watch.LastState == nil ||
+		st.Watch.LastState.CodexReviewState != "clean" ||
+		st.Watch.LastState.CodexReviewHeadSHA != head ||
+		st.Watch.LastState.CodexReviewStateIncomplete {
+		t.Fatalf("expected codex_review_state=clean from earlier page, got %+v", st.Watch)
+	}
+}

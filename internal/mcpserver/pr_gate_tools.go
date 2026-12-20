@@ -101,6 +101,7 @@ func (s *Server) PRGateWatcher() (*coord.PRGateWatcher, error) {
 	}
 	cfg := coord.PRGateConfig{
 		QuotaObserver: s.githubQuotaObserver(),
+		CoordProvider: s.activeCoord,
 	}
 	s.prGateMu.Lock()
 	defer s.prGateMu.Unlock()
@@ -119,6 +120,9 @@ func (s *Server) StartPRGatePoller(ctx context.Context, cfg coord.PRGateConfig) 
 	}
 	if cfg.QuotaObserver == nil {
 		cfg.QuotaObserver = s.githubQuotaObserver()
+	}
+	if cfg.CoordProvider == nil {
+		cfg.CoordProvider = s.activeCoord
 	}
 	w, err := s.PRGateWatcher()
 	if err != nil || w == nil {

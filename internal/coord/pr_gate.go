@@ -69,6 +69,10 @@ type PRGateConfig struct {
 	ChunkSize     int
 	DefaultTTLSec int64
 	QuotaObserver GitHubQuotaObserver
+	// CoordProvider optionally resolves the current active *coord.Service on
+	// every notification delivery so store swaps / WAL recovery never leave the
+	// watcher pinned to a closed Service.
+	CoordProvider func() (*Service, error)
 	Logf          func(format string, args ...any)
 	NowFn         func() time.Time
 }
@@ -89,6 +93,7 @@ type PRGateState struct {
 	UnresolvedThreadsIncomplete bool     `json:"unresolved_threads_incomplete,omitempty"`
 	CodexReviewState            string   `json:"codex_review_state,omitempty"` // none | running | clean | findings | failed | cumulative_resolved
 	CodexReviewHeadSHA          string   `json:"codex_review_head_sha,omitempty"`
+	CodexReviewStateIncomplete  bool     `json:"codex_review_state_incomplete,omitempty"`
 	URL                         string   `json:"url,omitempty"`
 	UpdatedAt                   string   `json:"updated_at,omitempty"`
 	PolledAt                    string   `json:"polled_at,omitempty"`
@@ -314,12 +319,26 @@ func (w *PRGateWatcher) Configure(cfg PRGateConfig) {
 	if cfg.QuotaObserver != nil {
 		w.cfg.QuotaObserver = cfg.QuotaObserver
 	}
+	if cfg.CoordProvider != nil {
+		w.cfg.CoordProvider = cfg.CoordProvider
+	}
 	if cfg.Logf != nil {
 		w.cfg.Logf = cfg.Logf
 	}
 	if cfg.NowFn != nil {
 		w.cfg.NowFn = cfg.NowFn
 	}
+}
+
+func (w *PRGateWatcher) activeService() (*Service, error) {
+	w.mu.Lock()
+	provider := w.cfg.CoordProvider
+	svc := w.svc
+	w.mu.Unlock()
+	if provider != nil {
+		return provider()
+	}
+	return svc, nil
 }
 
 func (w *PRGateWatcher) nowLocked() time.Time {
@@ -972,7 +991,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 				continue
 			}
 			if _, failed := batchRes.failedTargets[key]; failed {
-				if !entry.hasState && (st.UnresolvedThreadsIncomplete || st.ChecksIncomplete) {
+				if !entry.hasState && (st.UnresolvedThreadsIncomplete || st.ChecksIncomplete || st.CodexReviewStateIncomplete) {
 					st.PolledAt = now.Format(time.RFC3339)
 					st.PolledAtUnix = now.Unix()
 					st.Repo = entry.repo
@@ -981,6 +1000,15 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 					entry.updatedAt = now.Unix()
 				}
 				continue
+			}
+			// Do not falsely transition a known current-head Codex state to "none"
+			// when backward comment pagination could not complete.
+			if st.CodexReviewStateIncomplete && entry.hasState &&
+				entry.lastState.HeadSHA == st.HeadSHA &&
+				entry.lastState.CodexReviewState != "" &&
+				entry.lastState.CodexReviewState != "none" {
+				st.CodexReviewState = entry.lastState.CodexReviewState
+				st.CodexReviewHeadSHA = entry.lastState.CodexReviewHeadSHA
 			}
 			st.PolledAt = now.Format(time.RFC3339)
 			st.PolledAtUnix = now.Unix()
@@ -1079,7 +1107,7 @@ func buildPRGateBatchQuery(targets []prGateTarget) (string, []prGateAliasMap) {
 			b.WriteString("      number state url headRefOid mergeable mergeStateStatus updatedAt\n")
 			b.WriteString("      commits(last: 1) { nodes { commit { oid statusCheckRollup { state contexts(first: 100) { pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } }\n")
 			b.WriteString("      reviewThreads(first: 100) { totalCount pageInfo { hasNextPage endCursor } nodes { isResolved isOutdated } }\n")
-			b.WriteString("      comments(last: 30) { nodes { author { login } body createdAt updatedAt } }\n")
+			b.WriteString("      comments(last: 30) { pageInfo { hasPreviousPage startCursor } nodes { author { login } body createdAt updatedAt } }\n")
 			b.WriteString("    }\n")
 			aliases = append(aliases, prGateAliasMap{
 				repoAlias: g.alias,
@@ -1391,6 +1419,26 @@ func (w *PRGateWatcher) executeBatchQuery(
 			states[i].PendingChecks = sortedSetKeys(p.pendingSet)
 			states[i].FailedChecks = sortedSetKeys(p.failedSet)
 		}
+		if states[i].CodexReviewHeadSHA == "" && p.commentsHasPrev && p.commentsCursor != "" {
+			cState, cHead, pageRL, incomplete, pageErr := w.fetchEarlierCodexReviewComment(ctx, endpoint, client, token, gov, p.target, states[i].HeadSHA, p.commentsCursor)
+			if pageRL.observed {
+				res.rl = pageRL
+			}
+			if pageErr != nil {
+				var rlErr *PRGateRateLimitError
+				if errors.As(pageErr, &rlErr) {
+					return res, pageErr
+				}
+				states[i].CodexReviewStateIncomplete = true
+				res.failedTargets[p.target.key] = pageErr.Error()
+				continue
+			}
+			if cHead != "" {
+				states[i].CodexReviewState = cState
+				states[i].CodexReviewHeadSHA = cHead
+			}
+			states[i].CodexReviewStateIncomplete = incomplete
+		}
 	}
 	for _, a := range aliases {
 		if _, seen := seenKeys[a.target.key]; !seen {
@@ -1404,13 +1452,15 @@ func (w *PRGateWatcher) executeBatchQuery(
 }
 
 type prGateNodePageState struct {
-	target         prGateTarget
-	threadsHasNext bool
-	threadsCursor  string
-	checksHasNext  bool
-	checksCursor   string
-	pendingSet     map[string]struct{}
-	failedSet      map[string]struct{}
+	target          prGateTarget
+	threadsHasNext  bool
+	threadsCursor   string
+	checksHasNext   bool
+	checksCursor    string
+	commentsHasPrev bool
+	commentsCursor  string
+	pendingSet      map[string]struct{}
+	failedSet       map[string]struct{}
 }
 
 func sortedSetKeys(m map[string]struct{}) []string {
@@ -1678,6 +1728,68 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 	return rl, true, nil
 }
 
+func (w *PRGateWatcher) fetchEarlierCodexReviewComment(
+	ctx context.Context,
+	endpoint string,
+	client *http.Client,
+	token string,
+	gov GitHubQuotaObserver,
+	target prGateTarget,
+	headSHA string,
+	startCursor string,
+) (string, string, prGateRateLimitInfo, bool, error) {
+	cursor := startCursor
+	var rl prGateRateLimitInfo
+	query := fmt.Sprintf(
+		"query($cursor: String!) { rateLimit { limit remaining resetAt } repository(owner: %q, name: %q) { pullRequest(number: %d) { comments(last: 30, before: $cursor) { pageInfo { hasPreviousPage startCursor } nodes { author { login } body createdAt updatedAt } } } } }",
+		target.owner, target.name, target.pr,
+	)
+
+	for page := 1; page < maxPRGateThreadPages; page++ {
+		dataRaw, pageRL, err := w.postPRGateGraphQLPage(ctx, endpoint, client, token, gov, query, cursor, "comments")
+		if pageRL.observed {
+			rl = pageRL
+		}
+		if err != nil {
+			return "none", "", rl, true, err
+		}
+		decodedConn := false
+		var pageComments []prGateComment
+		var hasPrev bool
+		var prevCursor string
+		_ = jsoncodec.DecodeObject(dataRaw, func(key, val []byte, dt jsonparser.ValueType) error {
+			if string(key) != "repository" || dt != jsonparser.Object {
+				return nil
+			}
+			_ = jsoncodec.DecodeObject(val, func(rk, rv []byte, rdt jsonparser.ValueType) error {
+				if string(rk) != "pullRequest" || rdt != jsonparser.Object {
+					return nil
+				}
+				_ = jsoncodec.DecodeObject(rv, func(pk, pv []byte, pdt jsonparser.ValueType) error {
+					if string(pk) == "comments" && pdt == jsonparser.Object {
+						pageComments, hasPrev, prevCursor = parsePRGateComments(pv)
+						decodedConn = true
+					}
+					return nil
+				})
+				return nil
+			})
+			return nil
+		})
+		if !decodedConn {
+			return "none", "", rl, true, errors.New("pr_gate: comments page missing comments connection")
+		}
+		if st, head := parseCodexReviewStateFromComments(pageComments, headSHA); head != "" {
+			return st, head, rl, false, nil
+		}
+		if !hasPrev || prevCursor == "" {
+			return "none", "", rl, false, nil
+		}
+		cursor = prevCursor
+	}
+	return "none", "", rl, true, nil
+}
+
 func parsePRGateBatchData(data []byte, aliases []prGateAliasMap) ([]PRGateState, prGateRateLimitInfo, []prGateNodePageState) {
 	var rl prGateRateLimitInfo
 	repoObjects := make(map[string][]byte)
@@ -1795,7 +1907,7 @@ func parsePRGateNode(target prGateTarget, prVal []byte) (PRGateState, prGateNode
 			}
 		case "comments":
 			if dt == jsonparser.Object {
-				comments = parsePRGateComments(val)
+				comments, pages.commentsHasPrev, pages.commentsCursor = parsePRGateComments(val)
 			}
 		}
 		return nil
@@ -2010,47 +2122,69 @@ func parsePRGateUnresolvedThreads(val []byte) (int, bool, string) {
 	return unresolved, hasNextPage, endCursor
 }
 
-func parsePRGateComments(val []byte) []prGateComment {
+func parsePRGateComments(val []byte) ([]prGateComment, bool, string) {
 	var scratch []byte
 	var out []prGateComment
+	hasPrev := false
+	startCursor := ""
 	idx := 0
 	_ = jsoncodec.DecodeObject(val, func(key, v []byte, dt jsonparser.ValueType) error {
-		if string(key) != "nodes" || dt != jsonparser.Array {
-			return nil
-		}
-		_ = jsoncodec.DecodeArray(v, func(node []byte, ndt jsonparser.ValueType) error {
-			if ndt != jsonparser.Object {
+		switch string(key) {
+		case "pageInfo":
+			if dt != jsonparser.Object {
 				return nil
 			}
-			var c prGateComment
-			c.order = idx
-			idx++
-			_ = jsoncodec.DecodeObject(node, func(fk, fv []byte, fdt jsonparser.ValueType) error {
-				switch string(fk) {
-				case "author":
-					if fdt == jsonparser.Object {
-						_ = jsoncodec.DecodeObject(fv, func(ak, av []byte, adt jsonparser.ValueType) error {
-							if string(ak) == "login" {
-								c.author, _ = jsoncodec.String(av, adt, &scratch)
-							}
-							return nil
-						})
+			_ = jsoncodec.DecodeObject(v, func(pk, pv []byte, pdt jsonparser.ValueType) error {
+				switch string(pk) {
+				case "hasPreviousPage":
+					if b, err := jsoncodec.Bool(pv, pdt); err == nil {
+						hasPrev = b
 					}
-				case "body":
-					c.body, _ = jsoncodec.String(fv, fdt, &scratch)
-				case "createdAt":
-					c.createdAt, _ = jsoncodec.String(fv, fdt, &scratch)
-				case "updatedAt":
-					c.updatedAt, _ = jsoncodec.String(fv, fdt, &scratch)
+				case "startCursor":
+					if s, err := jsoncodec.String(pv, pdt, &scratch); err == nil {
+						startCursor = strings.TrimSpace(s)
+					}
 				}
 				return nil
 			})
-			out = append(out, c)
-			return nil
-		})
+		case "nodes":
+			if dt != jsonparser.Array {
+				return nil
+			}
+			_ = jsoncodec.DecodeArray(v, func(node []byte, ndt jsonparser.ValueType) error {
+				if ndt != jsonparser.Object {
+					return nil
+				}
+				var c prGateComment
+				c.order = idx
+				idx++
+				_ = jsoncodec.DecodeObject(node, func(fk, fv []byte, fdt jsonparser.ValueType) error {
+					switch string(fk) {
+					case "author":
+						if fdt == jsonparser.Object {
+							_ = jsoncodec.DecodeObject(fv, func(ak, av []byte, adt jsonparser.ValueType) error {
+								if string(ak) == "login" {
+									c.author, _ = jsoncodec.String(av, adt, &scratch)
+								}
+								return nil
+							})
+						}
+					case "body":
+						c.body, _ = jsoncodec.String(fv, fdt, &scratch)
+					case "createdAt":
+						c.createdAt, _ = jsoncodec.String(fv, fdt, &scratch)
+					case "updatedAt":
+						c.updatedAt, _ = jsoncodec.String(fv, fdt, &scratch)
+					}
+					return nil
+				})
+				out = append(out, c)
+				return nil
+			})
+		}
 		return nil
 	})
-	return out
+	return out, hasPrev, startCursor
 }
 
 func isCodexReviewAuthor(login string) bool {
@@ -2265,10 +2399,14 @@ func (w *PRGateWatcher) deliverNotificationItem(
 	if sendFn != nil {
 		return sendFn(ctx, item.sub, item.repo, taskRef, threadID, prio, subject, string(raw))
 	}
-	if w.svc == nil {
+	svc, err := w.activeService()
+	if err != nil {
+		return err
+	}
+	if svc == nil {
 		return nil
 	}
-	return w.svc.sendPRGateMessage(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw))
+	return svc.sendPRGateMessage(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw))
 }
 
 func (s *Service) sendPRGateMessage(
