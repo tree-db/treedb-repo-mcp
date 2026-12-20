@@ -3,6 +3,8 @@ package mcpserver_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1850,6 +1852,168 @@ func TestRunStdioProxy_ConcurrentFailingStartsPreserveEachDiagnostic(t *testing.
 	}
 	if !seen1 || !seen2 {
 		t.Fatalf("expected both diagnostics to be preserved distinctly (seen1=%v seen2=%v)", seen1, seen2)
+	}
+}
+
+func TestRunStdioProxy_ConcurrentAutoStartSymlinkAlias(t *testing.T) {
+	baseDir, err := os.MkdirTemp("", "tmcp442-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(baseDir) })
+
+	realDir := filepath.Join(baseDir, "real")
+	aliasDir := filepath.Join(baseDir, "alias")
+	spawnDir := filepath.Join(baseDir, "spawns")
+	for _, d := range []string{realDir, spawnDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(realDir, aliasDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	sockReal := filepath.Join(realDir, "daemon.sock")
+	sockAlias := filepath.Join(aliasDir, "daemon.sock")
+	pidFile := filepath.Join(baseDir, "helper.pid")
+
+	t.Setenv("TREEDB_MCP_442_HELPER", "concurrent")
+	t.Setenv("TREEDB_MCP_442_HELPER_SPAWNDIR", spawnDir)
+	t.Setenv("TREEDB_MCP_442_HELPER_SOCK", sockReal)
+	t.Setenv("TREEDB_MCP_442_HELPER_PIDFILE", pidFile)
+	t.Cleanup(func() {
+		b, readErr := os.ReadFile(pidFile)
+		if readErr != nil {
+			return
+		}
+		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil && pid > 0 {
+			if proc, findErr := os.FindProcess(pid); findErr == nil {
+				_ = proc.Signal(syscall.SIGKILL)
+			}
+		}
+	})
+
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	for _, sock := range []string{sockReal, sockAlias} {
+		wg.Add(1)
+		go func(s string) {
+			defer wg.Done()
+			errs <- mcpserver.RunStdioProxyWithProfile(
+				context.Background(),
+				s,
+				[]string{"-test.run=^TestAutoStartDaemonHelper$"},
+				bytes.NewReader(nil),
+				&bytes.Buffer{},
+				mcpserver.ProfileFull,
+			)
+		}(sock)
+	}
+	wg.Wait()
+	close(errs)
+	for callErr := range errs {
+		if callErr != nil {
+			t.Fatalf("concurrent symlink alias RunStdioProxyWithProfile failed: %v", callErr)
+		}
+	}
+
+	spawns, err := filepath.Glob(filepath.Join(spawnDir, "spawn-*.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spawns) != 1 {
+		t.Fatalf("expected exactly 1 daemon spawn across real/symlink paths, got %d (%v)", len(spawns), spawns)
+	}
+	locks, err := filepath.Glob(filepath.Join(realDir, "daemon.sock-*.autostart.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := findAutoStartLogs(t, realDir, "daemon.sock")
+	if len(locks) != 1 || len(logs) != 1 {
+		t.Fatalf("expected exactly 1 shared lock and 1 shared log, got locks=%v logs=%v", locks, logs)
+	}
+}
+
+func TestRunStdioProxy_ConcurrentNoAutoStartProbesReadyDaemon(t *testing.T) {
+	dir, err := os.MkdirTemp("", "tmcp442-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	sockPath := filepath.Join(dir, "daemon.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	// Create the exact sibling lock file for sockPath (initially unlocked).
+	canon := config.CanonicalPath(sockPath)
+	sum := sha256.Sum256([]byte(canon))
+	lockPath := filepath.Join(filepath.Dir(canon), filepath.Base(canon)+"-"+hex.EncodeToString(sum[:6])+".autostart.lock")
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lf.Close() })
+
+	// 16 concurrent --no-autostart probes must succeed using shared LOCK_SH.
+	const n = 16
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	start := time.Now()
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- mcpserver.RunStdioProxyWithProfile(
+				context.Background(),
+				sockPath,
+				nil,
+				bytes.NewReader(nil),
+				&bytes.Buffer{},
+				mcpserver.ProfileFull,
+			)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	if time.Since(start) >= 2*time.Second {
+		t.Fatalf("concurrent --no-autostart probes took too long: %v", time.Since(start))
+	}
+	for callErr := range errs {
+		if callErr != nil {
+			t.Fatalf("concurrent --no-autostart probe failed: %v", callErr)
+		}
+	}
+
+	// While an exclusive startup lock is held, --no-autostart must NOT treat
+	// the socket as ready.
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("lock exclusive: %v", err)
+	}
+	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
+
+	err = mcpserver.RunStdioProxyWithProfile(
+		context.Background(),
+		sockPath,
+		nil,
+		bytes.NewReader(nil),
+		&bytes.Buffer{},
+		mcpserver.ProfileFull,
+	)
+	if err == nil || !strings.Contains(err.Error(), "not listening") {
+		t.Fatalf("expected --no-autostart probe to reject socket while LOCK_EX held, got: %v", err)
 	}
 }
 

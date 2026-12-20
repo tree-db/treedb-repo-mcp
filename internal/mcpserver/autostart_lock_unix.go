@@ -43,20 +43,38 @@ func unlockFlock(f *os.File) {
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 }
 
-// autoStartLockUnlocked opens a distinct open file description for lockPath
-// and reports whether no other OFD currently holds an exclusive flock on it.
-// Missing lock files or unsupported filesystems are treated as unlocked so
-// externally started or legacy daemons remain dialable immediately.
-func autoStartLockUnlocked(lockPath string) bool {
-	f, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+func tryFlockShared(f *os.File) (acquired bool, retryable bool, err error) {
+	if f == nil {
+		return false, false, nil
+	}
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+	if err == nil {
+		return true, false, nil
+	}
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+		return false, true, err
+	}
+	return false, false, err
+}
+
+// withAutoStartReadLock invokes fn while holding a non-blocking shared flock
+// on lockPath so concurrent readiness probes never contend with each other,
+// while any exclusive startup LOCK_EX blocks readiness probes and returns false.
+// Missing lock files or unsupported filesystems invoke fn directly so legacy
+// or externally started daemons remain dialable immediately.
+func withAutoStartReadLock(lockPath string, fn func() bool) bool {
+	f, err := os.OpenFile(lockPath, os.O_RDONLY, 0)
 	if err != nil {
-		return true
+		return fn()
 	}
 	defer f.Close()
-	acquired, retryable, _ := tryFlockExclusive(f)
+	acquired, retryable, _ := tryFlockShared(f)
 	if acquired {
-		unlockFlock(f)
-		return true
+		defer unlockFlock(f)
+		return fn()
 	}
-	return !retryable
+	if retryable {
+		return false
+	}
+	return fn()
 }

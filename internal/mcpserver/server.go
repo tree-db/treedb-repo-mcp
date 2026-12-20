@@ -28,6 +28,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
 	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
@@ -3401,14 +3402,13 @@ const (
 )
 
 func daemonAutoStartBasePath(sockPath string) string {
-	clean := filepath.Clean(sockPath)
-	hashInput := clean
-	if abs, err := filepath.Abs(clean); err == nil {
-		hashInput = abs
+	canon := config.CanonicalPath(sockPath)
+	if canon == "" {
+		canon = filepath.Clean(sockPath)
 	}
-	sum := sha256.Sum256([]byte(hashInput))
+	sum := sha256.Sum256([]byte(canon))
 	shortHash := hex.EncodeToString(sum[:6])
-	return filepath.Join(filepath.Dir(clean), filepath.Base(clean)+"-"+shortHash)
+	return filepath.Join(filepath.Dir(canon), filepath.Base(canon)+"-"+shortHash)
 }
 
 func daemonAutoStartLogPath(sockPath string) string {
@@ -3489,10 +3489,12 @@ func acquireDaemonAutoStartLock(ctx context.Context, lockPath, sockPath, logPath
 }
 
 func daemonReady(sockPath, lockPath string, requireUnlocked bool) bool {
-	if requireUnlocked && !autoStartLockUnlocked(lockPath) {
-		return false
+	if !requireUnlocked {
+		return canDialUnix(sockPath)
 	}
-	return canDialUnix(sockPath)
+	return withAutoStartReadLock(lockPath, func() bool {
+		return canDialUnix(sockPath)
+	})
 }
 
 func releaseDaemonAutoStartLock(f *os.File) {
