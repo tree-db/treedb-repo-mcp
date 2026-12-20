@@ -3346,6 +3346,7 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 	if len(servers) == 0 {
 		return errors.New("multi-daemon: neither socket_path nor http_addr is configured")
 	}
+	DetachAutoStartStartupLog()
 	_ = m.StartAutoReview(ctx)
 	if onReady != nil {
 		onReady()
