@@ -361,7 +361,7 @@ type Service struct {
 	deliveryRollbackGen         uint64
 	deliveryRollbackEvictedGen  uint64
 	deliveryRollbackGenByTarget map[claimedDeliveryTarget]uint64
-	inFlightClaims              map[claimedDeliveryTarget]map[string]int
+	inFlightClaims              map[claimedDeliveryTarget]map[string]inFlightClaimEntry
 	inFlightWaitCh              map[claimedDeliveryTarget]chan struct{}
 	activeSSEClaims             int
 	pendingLiveDelivered        map[string]liveDeliveryMarker

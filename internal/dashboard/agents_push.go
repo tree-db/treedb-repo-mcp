@@ -192,6 +192,27 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		transport = "sse"
 	}
 
+	lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if lastEventID == "" {
+		lastEventID = strings.TrimSpace(q.Get("after_id"))
+	}
+	deliverUnread := !strings.EqualFold(q.Get("deliver_unread"), "false")
+	initialCursorReplay := deliverUnread && lastEventID != ""
+	connectAfterID := ""
+	if !deliverUnread {
+		unreadOnly := true
+		if snap, snapErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
+			AgentID:          agentID,
+			SessionID:        sessionID,
+			Repo:             repo,
+			UnreadOnly:       &unreadOnly,
+			UndeliveredOnly:  true,
+			IncludeEmptyRepo: true,
+			Limit:            1,
+		}); snapErr == nil && len(snap.Messages) > 0 {
+			connectAfterID = snap.Messages[0].ID
+		}
+	}
 	cursor := coordSvc.MessageCursor()
 	sub, unsub, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
 		AgentID:            agentID,
@@ -239,27 +260,6 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		return flushErr() == nil
 	}
 
-	lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
-	if lastEventID == "" {
-		lastEventID = strings.TrimSpace(q.Get("after_id"))
-	}
-	deliverUnread := !strings.EqualFold(q.Get("deliver_unread"), "false")
-	initialCursorReplay := deliverUnread && lastEventID != ""
-	connectAfterID := ""
-	if !deliverUnread {
-		unreadOnly := true
-		if snap, snapErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
-			AgentID:          agentID,
-			SessionID:        sessionID,
-			Repo:             repo,
-			UnreadOnly:       &unreadOnly,
-			UndeliveredOnly:  true,
-			IncludeEmptyRepo: true,
-			Limit:            1,
-		}); snapErr == nil && len(snap.Messages) > 0 {
-			connectAfterID = snap.Messages[0].ID
-		}
-	}
 	liveFloorID := ""
 	waitForSignal := func(ch <-chan struct{}) bool {
 		select {
@@ -278,7 +278,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		return lastEventID
 	}
 	claimAndWrite := func(m coord.MessageRecord, rollbackGen uint64, allowAlreadyDelivered bool) (<-chan struct{}, bool, bool) {
-		claimed, claimHandle, waitCh, stale, cErr := coordSvc.ClaimMessageForSessionAfterGenReplay(r.Context(), agentID, sessionID, m.ID, lastEventID, rollbackGen, allowAlreadyDelivered, transport)
+		claimed, claimHandle, waitCh, stale, cErr := coordSvc.ClaimMessageForSessionAfterGenReplayForRepo(r.Context(), agentID, sessionID, m.ID, lastEventID, repo, rollbackGen, allowAlreadyDelivered, transport)
 		if cErr != nil {
 			return nil, false, false
 		}

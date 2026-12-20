@@ -2094,3 +2094,89 @@ func TestHandleMessageStream_DeliverUnreadFalseHonorsCursorWithoutReplayingExist
 		t.Fatalf("expected only live [%s] with deliver_unread=false, got %v", msg3.ID, got)
 	}
 }
+
+func TestHandleMessageStream_PublishesDuringConnectedFlush(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-connflush"
+	const sessID = "session-sse-connflush-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	// Pre-existing unread message MUST NOT be replayed when deliver_unread=false.
+	if _, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-cf", ToAgentID: agentID, Repo: repo, Subject: "old", Body: "old",
+	}); err != nil {
+		t.Fatalf("SendMessage old: %v", err)
+	}
+
+	var mu sync.Mutex
+	header := make(http.Header)
+	var buf strings.Builder
+	var eventIDs []string
+	var msgDuringConn coord.MessageRecord
+	published := false
+	var pubErr error
+
+	rw := &dynamicFlushRW{
+		headerFn:      func() http.Header { return header },
+		writeHeaderFn: func(int) {},
+		writeFn: func(p []byte) (int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return buf.Write(p)
+		},
+		flushFn: func() error {
+			mu.Lock()
+			raw := buf.String()
+			doPub := !published && strings.Contains(raw, "event: connected")
+			if doPub {
+				published = true
+			}
+			var ids []string
+			for _, line := range strings.Split(raw, "\n") {
+				if strings.HasPrefix(line, "id: ") {
+					ids = append(ids, strings.TrimSpace(strings.TrimPrefix(line, "id: ")))
+				}
+			}
+			eventIDs = ids
+			mu.Unlock()
+			if doPub {
+				// Publish immediately during connected flush with zero sleep.
+				msgDuringConn, pubErr = svc.SendMessage(ctx, coord.SendMessageInput{
+					FromAgentID: "sender-cf", ToAgentID: agentID, Repo: repo, Subject: "during-connected", Body: "live",
+				})
+			}
+			return nil
+		},
+	}
+	getIDs := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(eventIDs))
+		copy(out, eventIDs)
+		return out
+	}
+
+	sseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&deliver_unread=false"
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, url, nil).WithContext(sseCtx)) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(getIDs()) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := getIDs()
+	cancel()
+	<-done
+	if pubErr != nil {
+		t.Fatalf("SendMessage during connected flush: %v", pubErr)
+	}
+	if len(got) != 1 || got[0] != msgDuringConn.ID {
+		t.Fatalf("expected [%s] published during connected flush to be delivered, got %v", msgDuringConn.ID, got)
+	}
+}

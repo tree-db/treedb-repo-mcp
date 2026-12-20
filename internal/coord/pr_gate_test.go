@@ -13993,7 +13993,7 @@ func TestWaitForMessages_PartialFirstPassStaysInFlightUntilRetryCompletes(t *tes
 	inFlight1 := false
 	for time.Now().Before(deadline) {
 		svc.mu.RLock()
-		inFlight1 = svc.inFlightClaims[claimedDeliveryTarget{sessionKey: sessID}][msg1.ID] > 0
+		inFlight1 = svc.inFlightClaims[claimedDeliveryTarget{sessionKey: sessID}][msg1.ID].count > 0
 		svc.mu.RUnlock()
 		if inFlight1 {
 			break
@@ -14037,7 +14037,7 @@ func TestWaitForMessages_PartialFirstPassStaysInFlightUntilRetryCompletes(t *tes
 	svc.markDeliveredPutFn = func(key, raw []byte) error {
 		if string(key) == msg2.ID && retryOnce.CompareAndSwap(true, false) {
 			// Already holds s.lockWrite() (s.mu.Lock()); inspect inFlightClaims directly.
-			if svc.inFlightClaims[claimedDeliveryTarget{sessionKey: sessID}][msg1.ID] > 0 {
+			if svc.inFlightClaims[claimedDeliveryTarget{sessionKey: sessID}][msg1.ID].count > 0 {
 				inFlightDuringRetry.Store(true)
 			}
 			close(retryEntered)
@@ -14153,7 +14153,7 @@ func TestWaitForMessages_CursorBarrierWaitsForCompetingEarlierClaim(t *testing.T
 	bClaimed := false
 	for time.Now().Before(deadline) {
 		svc.mu.RLock()
-		bClaimed = svc.inFlightClaims[claimedDeliveryTarget{sessionKey: sessID}][msgB.ID] > 0 && !failAOnce.Load()
+		bClaimed = svc.inFlightClaims[claimedDeliveryTarget{sessionKey: sessID}][msgB.ID].count > 0 && !failAOnce.Load()
 		svc.mu.RUnlock()
 		if bClaimed {
 			break
@@ -14584,7 +14584,7 @@ func TestWaitForMessages_UnrelatedRollbackDoesNotInvalidateCursorClaim(t *testin
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		svc.mu.RLock()
-		inFl := svc.inFlightClaims[claimedDeliveryTarget{sessionKey: "session-a-0001"}][msgA.ID] > 0
+		inFl := svc.inFlightClaims[claimedDeliveryTarget{sessionKey: "session-a-0001"}][msgA.ID].count > 0
 		svc.mu.RUnlock()
 		if inFl {
 			break
@@ -15123,5 +15123,57 @@ func TestRepairExistingPRGateMarkers_PreservesConcurrentlyAddedSession(t *testin
 	}
 	if rec.DeliveredBySession[sessA] == 0 || rec.DeliveredBySession[sessB] == 0 {
 		t.Fatalf("expected both sessA and sessB persisted, got %+v", rec.DeliveredBySession)
+	}
+}
+
+func TestInFlightClaimBarrier_ScopedByRepoAndThreadFilter(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-scope"
+	const sessID = "session-scope-01"
+
+	msgA, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: "tree-db/repo-a", ThreadID: "thread-a", Subject: "a", Body: "a",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msgA: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msgB, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: "tree-db/repo-b", ThreadID: "thread-b", Subject: "b", Body: "b",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msgB: %v", err)
+	}
+
+	// Stream 1 holds an unresolved provisional claim on earlier msgA (repo-a, thread-a).
+	cA, hA, err := svc.ClaimMessageForSession(ctx, agentID, sessID, msgA.ID, "sse")
+	if err != nil || !cA || hA == nil {
+		t.Fatalf("Claim msgA: c=%v h=%v err=%v", cA, hA, err)
+	}
+	defer hA.Rollback()
+
+	// Consumer filtered strictly to repo-b MUST NOT be blocked by msgA (repo-a).
+	cB, hB, waitB, staleB, err := svc.ClaimMessageForSessionAfterGenReplayForRepo(ctx, agentID, sessID, msgB.ID, "", "tree-db/repo-b", svc.DeliveryRollbackGenForSession(agentID, sessID), false, "sse")
+	if err != nil || staleB || waitB != nil || !cB || hB == nil {
+		t.Fatalf("expected repo-b consumer unblocked by repo-a claim, got c=%v h=%v wait=%v stale=%v err=%v", cB, hB, waitB, staleB, err)
+	}
+	hB.Commit()
+
+	// WaitForMessages filtered strictly to thread-b MUST NOT be blocked by thread-a claim either.
+	msgB2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: "tree-db/repo-a", ThreadID: "thread-b", Subject: "b2", Body: "b2",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msgB2: %v", err)
+	}
+	wRes, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID: agentID, SessionID: sessID, Repo: "tree-db/repo-a", ThreadID: "thread-b",
+		AfterID: "msg_0", Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 200 * time.Millisecond,
+	})
+	if err != nil || wRes.TimedOut || len(wRes.Messages) != 1 || wRes.Messages[0].ID != msgB2.ID {
+		t.Fatalf("expected thread-b waiter unblocked by thread-a claim, got res=%+v err=%v", wRes, err)
 	}
 }

@@ -2696,7 +2696,8 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 				var claimErr error
 				var inFlightWaitCh <-chan struct{}
 				var staleSnapshot bool
-				filtered, inFlightWaitCh, staleSnapshot, claimErr = s.claimDeliveredWithRetryAfterGenCtx(ctx, aid, opts.SessionID, opts.AfterID, rollbackGen, filtered, transport)
+				filter := s.buildInFlightClaimFilter(opts.Repo, opts.ThreadID, opts.Priority)
+				filtered, inFlightWaitCh, staleSnapshot, claimErr = s.claimDeliveredWithRetryAfterGenFilteredCtx(ctx, aid, opts.SessionID, opts.AfterID, rollbackGen, filter, filtered, transport)
 				if claimErr != nil {
 					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, claimErr
 				}
@@ -2824,7 +2825,8 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 				var claimErr error
 				var inFlightWaitCh <-chan struct{}
 				var staleSnapshot bool
-				msgs, inFlightWaitCh, staleSnapshot, claimErr = s.claimDeliveredWithRetryAfterGenCtx(ctx, aid, opts.SessionID, opts.AfterID, rollbackGen, msgs, transport)
+				filter := s.buildInFlightClaimFilter(opts.Repo, opts.ThreadID, opts.Priority)
+				msgs, inFlightWaitCh, staleSnapshot, claimErr = s.claimDeliveredWithRetryAfterGenFilteredCtx(ctx, aid, opts.SessionID, opts.AfterID, rollbackGen, filter, msgs, transport)
 				if claimErr != nil {
 					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, claimErr
 				}
@@ -3066,6 +3068,10 @@ func (s *Service) claimDeliveredWithRetryCtx(ctx context.Context, aid, sessionID
 }
 
 func (s *Service) claimDeliveredWithRetryAfterGenCtx(ctx context.Context, aid, sessionID, afterID string, expectedRollbackGen uint64, candidates []MessageRecord, transport string) ([]MessageRecord, <-chan struct{}, bool, error) {
+	return s.claimDeliveredWithRetryAfterGenFilteredCtx(ctx, aid, sessionID, afterID, expectedRollbackGen, inFlightClaimFilter{}, candidates, transport)
+}
+
+func (s *Service) claimDeliveredWithRetryAfterGenFilteredCtx(ctx context.Context, aid, sessionID, afterID string, expectedRollbackGen uint64, filter inFlightClaimFilter, candidates []MessageRecord, transport string) ([]MessageRecord, <-chan struct{}, bool, error) {
 	if len(candidates) == 0 {
 		return nil, nil, false, nil
 	}
@@ -3086,7 +3092,7 @@ func (s *Service) claimDeliveredWithRetryAfterGenCtx(ctx context.Context, aid, s
 			s.mu.Unlock()
 		}
 	}()
-	claimed, claimedTargets, failed, complete, waitCh, stale, cancelErr := s.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx, aid, sessionID, afterID, expectedRollbackGen, nil, ids, transport, true, true)
+	claimed, claimedTargets, failed, complete, waitCh, stale, cancelErr := s.markDeliveredForSessionDetailedWithTargetsAfterGenFilteredCtx(ctx, aid, sessionID, afterID, expectedRollbackGen, filter, nil, ids, transport, true, true)
 	if cancelErr != nil {
 		return nil, nil, false, cancelErr
 	}
@@ -3112,7 +3118,7 @@ func (s *Service) claimDeliveredWithRetryAfterGenCtx(ctx context.Context, aid, s
 		}
 		// Pass registeredTargets as ownClaims so this caller's own pass-1 claim
 		// does not block its pass-2 retry while still blocking concurrent waiters.
-		claimed2, claimedTargets2, failed2, complete2, waitCh2, stale2, cancelErr2 := s.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx, aid, sessionID, afterID, expectedRollbackGen, registeredTargets, retryIDs, transport, true, true)
+		claimed2, claimedTargets2, failed2, complete2, waitCh2, stale2, cancelErr2 := s.markDeliveredForSessionDetailedWithTargetsAfterGenFilteredCtx(ctx, aid, sessionID, afterID, expectedRollbackGen, filter, registeredTargets, retryIDs, transport, true, true)
 		if cancelErr2 != nil {
 			if len(registeredTargets) > 0 {
 				toRollback := registeredTargets
@@ -3150,7 +3156,7 @@ func (s *Service) claimDeliveredWithRetryAfterGenCtx(ctx context.Context, aid, s
 				maxID = m.ID
 			}
 		}
-		wCh, isStale := s.checkCursorReturnBarrier(aid, sessionID, afterID, expectedRollbackGen, maxID, registeredTargets)
+		wCh, isStale := s.checkCursorReturnBarrierFiltered(aid, sessionID, afterID, expectedRollbackGen, filter, maxID, registeredTargets)
 		if wCh != nil || isStale {
 			if len(registeredTargets) > 0 {
 				toRollback := registeredTargets
@@ -3200,6 +3206,10 @@ func (s *Service) claimDeliveredWithRetryAfterGenCtx(ctx context.Context, aid, s
 }
 
 func (s *Service) checkCursorReturnBarrier(aid, sessionID, afterID string, expectedRollbackGen uint64, maxReturnedID string, ownClaims map[string]claimedDeliveryTarget) (<-chan struct{}, bool) {
+	return s.checkCursorReturnBarrierFiltered(aid, sessionID, afterID, expectedRollbackGen, inFlightClaimFilter{}, maxReturnedID, ownClaims)
+}
+
+func (s *Service) checkCursorReturnBarrierFiltered(aid, sessionID, afterID string, expectedRollbackGen uint64, filter inFlightClaimFilter, maxReturnedID string, ownClaims map[string]claimedDeliveryTarget) (<-chan struct{}, bool) {
 	if afterID == "" || maxReturnedID == "" {
 		return nil, false
 	}
@@ -3212,7 +3222,7 @@ func (s *Service) checkCursorReturnBarrier(aid, sessionID, afterID string, expec
 	if s.hasTargetRollbackSinceLocked(canonSessionLower, aliasLowers, expectedRollbackGen) {
 		return nil, true
 	}
-	if ch := s.earlierInFlightClaimWaitChLocked(canonSessionLower, aliasLowers, afterID, maxReturnedID, ownClaims); ch != nil {
+	if ch := s.earlierInFlightClaimWaitChFilteredLocked(canonSessionLower, aliasLowers, afterID, maxReturnedID, filter, ownClaims, false); ch != nil {
 		return ch, false
 	}
 	return nil, false
@@ -3432,7 +3442,7 @@ func (s *Service) DeliveryRollbackGenForSession(agentID, sessionID string) uint6
 // provisional claim (id < msgID, and id > afterID when afterID != "") for the
 // same identity by returning waitCh != nil with claimed=false.
 func (s *Service) ClaimMessageForSessionAfter(ctx context.Context, agentID, sessionID, msgID, afterID, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, error) {
-	claimed, handle, waitCh, _, err := s.claimMessageForSessionLocked(ctx, agentID, sessionID, msgID, afterID, false, 0, false, transport)
+	claimed, handle, waitCh, _, err := s.claimMessageForSessionLocked(ctx, agentID, sessionID, msgID, afterID, "", false, 0, false, transport)
 	return claimed, handle, waitCh, err
 }
 
@@ -3441,7 +3451,7 @@ func (s *Service) ClaimMessageForSessionAfter(ctx context.Context, agentID, sess
 // (without reserving) if any competing claim for the same identity rolled back
 // since expectedRollbackGen.
 func (s *Service) ClaimMessageForSessionAfterGen(ctx context.Context, agentID, sessionID, msgID, afterID string, expectedRollbackGen uint64, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, bool, error) {
-	return s.claimMessageForSessionLocked(ctx, agentID, sessionID, msgID, afterID, true, expectedRollbackGen, false, transport)
+	return s.claimMessageForSessionLocked(ctx, agentID, sessionID, msgID, afterID, "", true, expectedRollbackGen, false, transport)
 }
 
 // ClaimMessageForSessionAfterGenReplay reserves msgID strictly in memory like
@@ -3450,10 +3460,17 @@ func (s *Service) ClaimMessageForSessionAfterGen(ctx context.Context, agentID, s
 // explicit client cursor reconnects), while still respecting active
 // inFlightClaims and acked/read state.
 func (s *Service) ClaimMessageForSessionAfterGenReplay(ctx context.Context, agentID, sessionID, msgID, afterID string, expectedRollbackGen uint64, allowAlreadyDelivered bool, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, bool, error) {
-	return s.claimMessageForSessionLocked(ctx, agentID, sessionID, msgID, afterID, true, expectedRollbackGen, allowAlreadyDelivered, transport)
+	return s.claimMessageForSessionLocked(ctx, agentID, sessionID, msgID, afterID, "", true, expectedRollbackGen, allowAlreadyDelivered, transport)
 }
 
-func (s *Service) claimMessageForSessionLocked(ctx context.Context, agentID, sessionID, msgID, afterID string, checkRollbackGen bool, expectedRollbackGen uint64, allowAlreadyDelivered bool, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, bool, error) {
+// ClaimMessageForSessionAfterGenReplayForRepo is like
+// ClaimMessageForSessionAfterGenReplay but scopes earlier in-flight ordering
+// barriers to messages eligible for repo (including unscoped messages).
+func (s *Service) ClaimMessageForSessionAfterGenReplayForRepo(ctx context.Context, agentID, sessionID, msgID, afterID, repo string, expectedRollbackGen uint64, allowAlreadyDelivered bool, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, bool, error) {
+	return s.claimMessageForSessionLocked(ctx, agentID, sessionID, msgID, afterID, repo, true, expectedRollbackGen, allowAlreadyDelivered, transport)
+}
+
+func (s *Service) claimMessageForSessionLocked(ctx context.Context, agentID, sessionID, msgID, afterID, repo string, checkRollbackGen bool, expectedRollbackGen uint64, allowAlreadyDelivered bool, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, bool, error) {
 	if s == nil || s.readOnly || strings.TrimSpace(msgID) == "" {
 		return true, nil, nil, false, nil
 	}
@@ -3477,7 +3494,8 @@ func (s *Service) claimMessageForSessionLocked(ctx context.Context, agentID, ses
 	if checkRollbackGen && s.hasTargetRollbackSinceLocked(canonSessionLower, aliasLowers, expectedRollbackGen) {
 		return false, nil, nil, true, nil
 	}
-	if waitCh := s.earlierInFlightClaimWaitChWithEmptyAfterLocked(canonSessionLower, aliasLowers, afterID, msgID, nil, true); waitCh != nil {
+	filter := s.buildInFlightClaimFilter(repo, "", "")
+	if waitCh := s.earlierInFlightClaimWaitChFilteredLocked(canonSessionLower, aliasLowers, afterID, msgID, filter, nil, true); waitCh != nil {
 		return false, nil, waitCh, false, nil
 	}
 	if waitCh := s.inFlightClaimWaitChLocked(msgID, canonSessionLower, aliasLowers); waitCh != nil {
@@ -3509,8 +3527,15 @@ func (s *Service) claimMessageForSessionLocked(ctx context.Context, agentID, ses
 		target = claimedDeliveryTarget{sessionKey: canonSessionLower}
 	}
 	targets := map[string]claimedDeliveryTarget{msgID: target}
+	meta := map[string]inFlightClaimEntry{
+		msgID: {
+			repo:        rec.Repo,
+			threadLower: strings.ToLower(strings.TrimSpace(rec.ThreadID)),
+			priority:    strings.ToLower(strings.TrimSpace(rec.Priority)),
+		},
+	}
 	s.activeSSEClaims++
-	s.registerInFlightClaimsLocked(targets)
+	s.registerInFlightClaimsWithMetaLocked(targets, meta)
 	return true, &DeliveryClaimHandle{
 		svc:       s,
 		msgID:     msgID,
@@ -3536,6 +3561,10 @@ func (s *Service) markDeliveredForSessionDetailedCtx(ctx context.Context, agentI
 }
 
 func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx context.Context, agentID, sessionID, afterID string, expectedRollbackGen uint64, ownClaims map[string]claimedDeliveryTarget, messageIDs []string, mode string, claimOnly, deferUnregister bool) (map[string]struct{}, map[string]claimedDeliveryTarget, map[string]struct{}, bool, <-chan struct{}, bool, error) {
+	return s.markDeliveredForSessionDetailedWithTargetsAfterGenFilteredCtx(ctx, agentID, sessionID, afterID, expectedRollbackGen, inFlightClaimFilter{}, ownClaims, messageIDs, mode, claimOnly, deferUnregister)
+}
+
+func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenFilteredCtx(ctx context.Context, agentID, sessionID, afterID string, expectedRollbackGen uint64, filter inFlightClaimFilter, ownClaims map[string]claimedDeliveryTarget, messageIDs []string, mode string, claimOnly, deferUnregister bool) (map[string]struct{}, map[string]claimedDeliveryTarget, map[string]struct{}, bool, <-chan struct{}, bool, error) {
 	if s == nil || s.readOnly || len(messageIDs) == 0 {
 		return nil, nil, nil, true, nil, false, nil
 	}
@@ -3550,6 +3579,7 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx cont
 	var cancelErr error
 	var claimed map[string]struct{}
 	var claimedTargets map[string]claimedDeliveryTarget
+	var claimedMeta map[string]inFlightClaimEntry
 	var failed map[string]struct{}
 	type priorClaimDoc struct {
 		id  string
@@ -3566,6 +3596,7 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx cont
 	if claimOnly {
 		claimed = make(map[string]struct{}, len(messageIDs))
 		claimedTargets = make(map[string]claimedDeliveryTarget, len(messageIDs))
+		claimedMeta = make(map[string]inFlightClaimEntry, len(messageIDs))
 	}
 	func() {
 		unlock := s.lockWrite()
@@ -3601,7 +3632,7 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx cont
 				return
 			}
 			if claimOnly && afterID != "" {
-				if waitCh := s.earlierInFlightClaimWaitChLocked(canonSessionLower, aliasLowers, afterID, id, ownClaims); waitCh != nil {
+				if waitCh := s.earlierInFlightClaimWaitChFilteredLocked(canonSessionLower, aliasLowers, afterID, id, filter, ownClaims, false); waitCh != nil {
 					blockedWaitCh = waitCh
 					continue
 				}
@@ -3682,6 +3713,11 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx cont
 					} else {
 						claimedTargets[id] = claimedDeliveryTarget{agentKey: low}
 					}
+					claimedMeta[id] = inFlightClaimEntry{
+						repo:        rec.Repo,
+						threadLower: strings.ToLower(strings.TrimSpace(rec.ThreadID)),
+						priority:    strings.ToLower(strings.TrimSpace(rec.Priority)),
+					}
 				}
 			}
 		}
@@ -3689,7 +3725,7 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx cont
 			rollback()
 			cancelErr = ctx.Err()
 		} else if claimOnly && changed && len(claimedTargets) > 0 {
-			s.registerInFlightClaimsLocked(claimedTargets)
+			s.registerInFlightClaimsWithMetaLocked(claimedTargets, claimedMeta)
 		}
 	}()
 	if changed {
@@ -3711,12 +3747,50 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx cont
 	return claimed, claimedTargets, failed, complete, blockedWaitCh, staleSnapshot, cancelErr
 }
 
+type inFlightClaimEntry struct {
+	count       int
+	repo        string
+	threadLower string
+	priority    string
+}
+
+type inFlightClaimFilter struct {
+	repoKeys []string
+	thread   string
+	priority string
+}
+
+func (s *Service) buildInFlightClaimFilter(repo, thread, priority string) inFlightClaimFilter {
+	return inFlightClaimFilter{
+		repoKeys: s.repoMatchKeys(repo),
+		thread:   strings.ToLower(strings.TrimSpace(thread)),
+		priority: strings.ToLower(strings.TrimSpace(priority)),
+	}
+}
+
+func (s *Service) inFlightClaimMatchesFilterLocked(entry inFlightClaimEntry, f inFlightClaimFilter) bool {
+	if len(f.repoKeys) > 0 && strings.TrimSpace(entry.repo) != "" && !s.repoMatchesKeys(entry.repo, f.repoKeys) {
+		return false
+	}
+	if f.thread != "" && entry.threadLower != f.thread {
+		return false
+	}
+	if f.priority != "" && entry.priority != f.priority {
+		return false
+	}
+	return true
+}
+
 func (s *Service) registerInFlightClaimsLocked(targets map[string]claimedDeliveryTarget) {
+	s.registerInFlightClaimsWithMetaLocked(targets, nil)
+}
+
+func (s *Service) registerInFlightClaimsWithMetaLocked(targets map[string]claimedDeliveryTarget, meta map[string]inFlightClaimEntry) {
 	if len(targets) == 0 {
 		return
 	}
 	if s.inFlightClaims == nil {
-		s.inFlightClaims = make(map[claimedDeliveryTarget]map[string]int)
+		s.inFlightClaims = make(map[claimedDeliveryTarget]map[string]inFlightClaimEntry)
 	}
 	for id, target := range targets {
 		if target.sessionKey == "" && target.agentKey == "" {
@@ -3724,10 +3798,19 @@ func (s *Service) registerInFlightClaimsLocked(targets map[string]claimedDeliver
 		}
 		m := s.inFlightClaims[target]
 		if m == nil {
-			m = make(map[string]int, 1)
+			m = make(map[string]inFlightClaimEntry, 1)
 			s.inFlightClaims[target] = m
 		}
-		m[id]++
+		entry := m[id]
+		if entry.count == 0 && meta != nil {
+			if pm, ok := meta[id]; ok {
+				entry.repo = pm.repo
+				entry.threadLower = pm.threadLower
+				entry.priority = pm.priority
+			}
+		}
+		entry.count++
+		m[id] = entry
 	}
 }
 
@@ -3740,10 +3823,12 @@ func (s *Service) unregisterInFlightClaimsLocked(targets map[string]claimedDeliv
 		if m == nil {
 			continue
 		}
-		if c := m[id] - 1; c <= 0 {
+		entry := m[id]
+		if entry.count-1 <= 0 {
 			delete(m, id)
 		} else {
-			m[id] = c
+			entry.count--
+			m[id] = entry
 		}
 		if len(m) == 0 {
 			delete(s.inFlightClaims, target)
@@ -3766,12 +3851,12 @@ func (s *Service) isInFlightClaimedLocked(id, canonSessionLower string, aliasLow
 		return false
 	}
 	if canonSessionLower != "" {
-		if s.inFlightClaims[claimedDeliveryTarget{sessionKey: canonSessionLower}][id] > 0 {
+		if s.inFlightClaims[claimedDeliveryTarget{sessionKey: canonSessionLower}][id].count > 0 {
 			return true
 		}
 	}
 	for low := range aliasLowers {
-		if s.inFlightClaims[claimedDeliveryTarget{agentKey: low}][id] > 0 {
+		if s.inFlightClaims[claimedDeliveryTarget{agentKey: low}][id].count > 0 {
 			return true
 		}
 	}
@@ -3783,7 +3868,7 @@ func (s *Service) inFlightClaimWaitChLocked(id, canonSessionLower string, aliasL
 		return nil
 	}
 	ensureWaitCh := func(target claimedDeliveryTarget) <-chan struct{} {
-		if s.inFlightClaims[target][id] <= 0 {
+		if s.inFlightClaims[target][id].count <= 0 {
 			return nil
 		}
 		if s.inFlightWaitCh == nil {
@@ -3810,22 +3895,28 @@ func (s *Service) inFlightClaimWaitChLocked(id, canonSessionLower string, aliasL
 }
 
 func (s *Service) earlierInFlightClaimWaitChLocked(canonSessionLower string, aliasLowers map[string]struct{}, afterID, candidateID string, ownClaims map[string]claimedDeliveryTarget) <-chan struct{} {
-	return s.earlierInFlightClaimWaitChWithEmptyAfterLocked(canonSessionLower, aliasLowers, afterID, candidateID, ownClaims, false)
+	return s.earlierInFlightClaimWaitChFilteredLocked(canonSessionLower, aliasLowers, afterID, candidateID, inFlightClaimFilter{}, ownClaims, false)
 }
 
-func (s *Service) earlierInFlightClaimWaitChWithEmptyAfterLocked(canonSessionLower string, aliasLowers map[string]struct{}, afterID, candidateID string, ownClaims map[string]claimedDeliveryTarget, checkEmptyAfter bool) <-chan struct{} {
+func (s *Service) earlierInFlightClaimWaitChFilteredLocked(canonSessionLower string, aliasLowers map[string]struct{}, afterID, candidateID string, filter inFlightClaimFilter, ownClaims map[string]claimedDeliveryTarget, checkEmptyAfter bool) <-chan struct{} {
 	if (!checkEmptyAfter && afterID == "") || len(s.inFlightClaims) == 0 {
 		return nil
 	}
 	checkTarget := func(target claimedDeliveryTarget) <-chan struct{} {
-		for id, count := range s.inFlightClaims[target] {
+		for id, entry := range s.inFlightClaims[target] {
+			if entry.count <= 0 {
+				continue
+			}
 			if afterID != "" && id <= afterID {
 				continue
 			}
 			if id >= candidateID {
 				continue
 			}
-			if count == 1 {
+			if !s.inFlightClaimMatchesFilterLocked(entry, filter) {
+				continue
+			}
+			if entry.count == 1 {
 				if ownTarget, isOwn := ownClaims[id]; isOwn && ownTarget == target {
 					continue
 				}
