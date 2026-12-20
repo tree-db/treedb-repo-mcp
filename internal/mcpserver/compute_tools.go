@@ -507,8 +507,9 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 		return jsonToolResult(res)
 	case "cancel_wait":
 		res, err := coordSvc.CancelComputeWait(ctx, coord.ComputeCancelWaitInput{
-			WaiterID: params.WaiterID,
-			AgentID:  aid,
+			WaiterID:  params.WaiterID,
+			AgentID:   aid,
+			SessionID: sid,
 		})
 		if err != nil {
 			return errToolResult(err.Error())

@@ -1839,3 +1839,71 @@ func TestComputeWaitlistOfferRoutingExactAgentAndSessionID(t *testing.T) {
 		}
 	})
 }
+
+func TestComputeCancelWaitSessionIsolation(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 20, 7, 35, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host111", Kind: "lan", OS: "linux", Cores: 16, MemTotalGB: 64, MaxSlots: 2, Tags: []string{"linux"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	held, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "holder-cancel", Workload: "go-test-race",
+	})
+	if err != nil || !held.Acquired {
+		t.Fatalf("holder acquire failed: err=%v res=%+v", err, held)
+	}
+
+	qA, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "shared-cancel", SessionID: "sess-cancel-a-111111",
+		Workload: "go-test-race", WaitIfBusy: true,
+	})
+	if err != nil || !qA.Queued {
+		t.Fatalf("session A queue failed: err=%v res=%+v", err, qA)
+	}
+	qB, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "shared-cancel", SessionID: "sess-cancel-b-222222",
+		Workload: "go-test-race", WaitIfBusy: true,
+	})
+	if err != nil || !qB.Queued {
+		t.Fatalf("session B queue failed: err=%v res=%+v", err, qB)
+	}
+
+	// 1. Explicit waiter_id cancel by sibling canonical session fails with NOT_WAITER_OWNER.
+	if _, err := svc.CancelComputeWait(ctx, ComputeCancelWaitInput{
+		WaiterID: qA.Waiter.WaiterID, AgentID: "shared-cancel", SessionID: "sess-cancel-b-222222",
+	}); err == nil || !strings.Contains(err.Error(), "NOT_WAITER_OWNER") {
+		t.Fatalf("expected NOT_WAITER_OWNER on cross-session explicit cancel_wait, got %v", err)
+	}
+	snap, err := svc.ComputePoolSnapshot(ctx)
+	if err != nil || snap.WaitlistCount != 2 {
+		t.Fatalf("expected both waiters intact after rejected cross-session cancel, got err=%v count=%d", err, snap.WaitlistCount)
+	}
+
+	// 2. Bulk cancel scoped to session A cancels ONLY A's waiter, leaving B intact.
+	resBulkA, err := svc.CancelComputeWait(ctx, ComputeCancelWaitInput{
+		AgentID: "shared-cancel", SessionID: "sess-cancel-a-111111",
+	})
+	if err != nil || !resBulkA.Cancelled || len(resBulkA.CancelledIDs) != 1 || resBulkA.CancelledIDs[0] != qA.Waiter.WaiterID {
+		t.Fatalf("expected bulk cancel to remove only session A waiter %s, got err=%v res=%+v", qA.Waiter.WaiterID, err, resBulkA)
+	}
+	snap, err = svc.ComputePoolSnapshot(ctx)
+	if err != nil || snap.WaitlistCount != 1 || snap.Waitlist[0].WaiterID != qB.Waiter.WaiterID {
+		t.Fatalf("expected only session B waiter %s remaining, got err=%v waitlist=%+v", qB.Waiter.WaiterID, err, snap.Waitlist)
+	}
+
+	// 3. Explicit waiter_id cancel by session B succeeds.
+	resB, err := svc.CancelComputeWait(ctx, ComputeCancelWaitInput{
+		WaiterID: qB.Waiter.WaiterID, AgentID: "shared-cancel", SessionID: "sess-cancel-b-222222",
+	})
+	if err != nil || !resB.Cancelled || len(resB.CancelledIDs) != 1 || resB.CancelledIDs[0] != qB.Waiter.WaiterID {
+		t.Fatalf("expected explicit cancel for session B to succeed, got err=%v res=%+v", err, resB)
+	}
+}

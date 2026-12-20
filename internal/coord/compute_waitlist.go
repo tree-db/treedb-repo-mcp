@@ -75,8 +75,9 @@ type ComputeDeclineInput struct {
 
 // ComputeCancelWaitInput removes one or all waitlist entries for an agent.
 type ComputeCancelWaitInput struct {
-	WaiterID string `json:"waiter_id,omitempty"`
-	AgentID  string `json:"agent_id,omitempty"`
+	WaiterID  string `json:"waiter_id,omitempty"`
+	AgentID   string `json:"agent_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
 }
 
 // ComputeWaitlistSweeperConfig configures the background compute waitlist sweeper.
@@ -1124,7 +1125,7 @@ func (s *Service) CancelComputeWait(ctx context.Context, in ComputeCancelWaitInp
 			s.mu.Unlock()
 			return ComputeLeaseResult{}, err
 		}
-		if aid != "" && !strings.EqualFold(aid, w.AgentID) {
+		if (aid != "" && !strings.EqualFold(aid, w.AgentID)) || waiterSessionsConflict(w.SessionID, in.SessionID) {
 			s.mu.Unlock()
 			return ComputeLeaseResult{}, fmt.Errorf("NOT_WAITER_OWNER: compute waiter %q belongs to %q, not %q", wid, w.AgentID, aid)
 		}
@@ -1136,11 +1137,16 @@ func (s *Service) CancelComputeWait(ctx context.Context, in ComputeCancelWaitInp
 		}
 	} else {
 		all := s.loadAllComputeWaitersRawLocked()
+		sessScope := strings.TrimSpace(in.SessionID)
 		for _, w := range all {
-			if strings.EqualFold(w.AgentID, aid) {
-				if deleted, err := s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID)); err == nil && deleted {
-					cancelled = append(cancelled, w.WaiterID)
-				}
+			if !strings.EqualFold(w.AgentID, aid) {
+				continue
+			}
+			if sessScope != "" && !waiterSessionMatches(w.SessionID, sessScope) {
+				continue
+			}
+			if deleted, err := s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID)); err == nil && deleted {
+				cancelled = append(cancelled, w.WaiterID)
 			}
 		}
 	}
