@@ -3630,3 +3630,196 @@ func TestPRGateWatcher_CountUnreadExcludesPinnedForSessionless(t *testing.T) {
 		t.Fatalf("expected sibling session unread count to exclude another session's pinned message, got %d", got)
 	}
 }
+
+func TestPRGateWatcher_600TerminalNotificationsSurviveTransientOutage(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	var delivered atomic.Int32
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, _ string) error {
+		if shouldFail.Load() {
+			return errors.New("transient store outage")
+		}
+		delivered.Add(1)
+		return nil
+	}
+
+	ctx := context.Background()
+	const total = 600
+	now := time.Now().UTC()
+	var items []prGatePendingItem
+	for i := 0; i < total; i++ {
+		sub := PRGateSubscriber{
+			AgentID:   "agent-term-" + strconv.Itoa(i),
+			SessionID: "session-term-" + strconv.Itoa(i) + "-0001",
+			ExpiresAt: now.Unix() + 3600,
+		}
+		entry := &prGateWatchEntry{
+			key:  "tree-db/treedb-repo-mcp#" + strconv.Itoa(1000+i),
+			repo: "tree-db/treedb-repo-mcp",
+			pr:   1000 + i,
+		}
+		w.mu.Lock()
+		items = append(items, w.makePendingItems(now, entry, []string{"state_changed:MERGED"}, PRGateState{Repo: entry.repo, PR: entry.pr, State: "MERGED"}, []PRGateSubscriber{sub}, true)...)
+		w.mu.Unlock()
+	}
+
+	// Attempt 1 fails for all 600 terminal notifications -> ALL 600 must be retained without eviction at 512.
+	w.deliverImmediate(ctx, items)
+	w.mu.Lock()
+	queued := len(w.pendingNotifies)
+	w.mu.Unlock()
+	if queued != total {
+		t.Fatalf("expected all %d unexpired terminal retries retained despite cap %d, got %d", total, maxPRGatePendingNotifies, queued)
+	}
+
+	// Store recovers -> flush retries deliver all 600 with 0 lost.
+	shouldFail.Store(false)
+	w.flushPendingNotifications(ctx)
+	if got := int(delivered.Load()); got != total {
+		t.Fatalf("expected all %d terminal notifications delivered after recovery, got %d", total, got)
+	}
+}
+
+func TestPRGateWatcher_CommentsCacheSkipsEarlierCommentScanWhenUnchanged(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	headA := "1111111111111111111111111111111111111111"
+	headB := "2222222222222222222222222222222222222222"
+
+	var stateMu sync.Mutex
+	curHead := headA
+	curTotal := 35
+	curUpdated := "2026-12-20T09:00:00Z"
+
+	var batchHits atomic.Int32
+	var pageHits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		stateMu.Lock()
+		head := curHead
+		total := curTotal
+		upd := curUpdated
+		stateMu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "before: $cursor") {
+			pageHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"comments": map[string]any{
+								"pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": ""},
+								"nodes": []map[string]any{
+									{
+										"id":        "c-marker",
+										"author":    map[string]any{"login": "chatgpt-codex-connector[bot]"},
+										"body":      `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":false,"has_unresolved_findings":false}} -->`,
+										"createdAt": "2026-12-20T08:00:00Z",
+										"updatedAt": "2026-12-20T08:00:00Z",
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		batchHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     970,
+						"state":      "OPEN",
+						"headRefOid": head,
+						"updatedAt":  upd,
+						"comments": map[string]any{
+							"totalCount": total,
+							"pageInfo":   map[string]any{"hasPreviousPage": true, "startCursor": "cur-30"},
+							"nodes": []map[string]any{
+								{
+									"id":        "c-latest",
+									"author":    map[string]any{"login": "user"},
+									"body":      "lgtm note",
+									"createdAt": "2026-12-20T08:59:00Z",
+									"updatedAt": "2026-12-20T08:59:00Z",
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 970, AgentID: "agent-cc", SessionID: "session-cc-0001"})
+
+	// Poll 1: fetches batch + earlier comment page.
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	if batchHits.Load() != 1 || pageHits.Load() != 1 {
+		t.Fatalf("expected Poll 1 to issue 1 batch + 1 comment page, got batch=%d page=%d", batchHits.Load(), pageHits.Load())
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 970)
+	if st.Watch == nil || st.Watch.LastState.CodexReviewState != "clean" || st.Watch.LastState.CodexReviewHeadSHA != headA {
+		t.Fatalf("expected Poll 1 codex review state clean@%s, got %+v", headA, st.Watch.LastState)
+	}
+
+	// Poll 2 (unchanged): MUST reuse cache -> 1 batch request, 0 earlier comment page fetches.
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	if batchHits.Load() != 2 || pageHits.Load() != 1 {
+		t.Fatalf("expected Poll 2 to skip earlier comment scan (batch=2, page=1), got batch=%d page=%d", batchHits.Load(), pageHits.Load())
+	}
+	st, _ = w.Status("tree-db/treedb-repo-mcp", 970)
+	if st.Watch == nil || st.Watch.LastState.CodexReviewState != "clean" || st.Watch.LastState.CodexReviewHeadSHA != headA {
+		t.Fatalf("expected cached codex review state preserved on Poll 2, got %+v", st.Watch)
+	}
+
+	// Poll 3 (comment totalCount changes): MUST invalidate cache and re-scan.
+	stateMu.Lock()
+	curTotal = 36
+	stateMu.Unlock()
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 3: %v", err)
+	}
+	if batchHits.Load() != 3 || pageHits.Load() != 2 {
+		t.Fatalf("expected Poll 3 to invalidate cache on totalCount change (batch=3, page=2), got batch=%d page=%d", batchHits.Load(), pageHits.Load())
+	}
+
+	// Poll 4 (head SHA changes): MUST invalidate cache and re-scan.
+	stateMu.Lock()
+	curHead = headB
+	stateMu.Unlock()
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 4: %v", err)
+	}
+	if batchHits.Load() != 4 || pageHits.Load() != 3 {
+		t.Fatalf("expected Poll 4 to invalidate cache on head SHA change (batch=4, page=3), got batch=%d page=%d", batchHits.Load(), pageHits.Load())
+	}
+	st, _ = w.Status("tree-db/treedb-repo-mcp", 970)
+	if st.Watch == nil || st.Watch.LastState.CodexReviewHeadSHA != headB {
+		t.Fatalf("expected Poll 4 codex review head updated to %s, got %+v", headB, st.Watch)
+	}
+}
