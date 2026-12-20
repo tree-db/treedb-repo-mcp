@@ -1661,34 +1661,42 @@ func suppressSealedLeafGenWarnings(rep *telemetry.StorageHygieneReport, suppress
 	if rep == nil || len(suppressedKeys) == 0 {
 		return
 	}
-	suppressedTargets := make(map[string]struct{}, len(suppressedKeys))
+	changed := false
 	for i := range rep.Databases {
 		db := &rep.Databases[i]
 		key := telemetry.StorageHygieneStreakKey(*db)
 		if _, suppress := suppressedKeys[key]; !suppress {
 			continue
 		}
-		suppressedTargets[db.Target] = struct{}{}
 		filtered := make([]telemetry.StorageWarning, 0, len(db.Warnings))
 		for _, w := range db.Warnings {
 			if w.Kind == "sealed_leaf_generations" {
+				changed = true
 				continue
 			}
 			filtered = append(filtered, w)
 		}
 		db.Warnings = filtered
 	}
-	if len(suppressedTargets) == 0 {
+	if !changed {
 		return
 	}
+	// Rebuild aggregate sealed_leaf_generations warnings from the filtered
+	// per-DB entries so distinct databases sharing a display Target cannot
+	// suppress one another's confirmed alerts.
 	filtered := make([]telemetry.StorageWarning, 0, len(rep.Warnings))
 	for _, w := range rep.Warnings {
 		if w.Kind == "sealed_leaf_generations" {
-			if _, suppress := suppressedTargets[w.Target]; suppress {
-				continue
-			}
+			continue
 		}
 		filtered = append(filtered, w)
+	}
+	for _, db := range rep.Databases {
+		for _, w := range db.Warnings {
+			if w.Kind == "sealed_leaf_generations" {
+				filtered = append(filtered, w)
+			}
+		}
 	}
 	rep.Warnings = filtered
 }

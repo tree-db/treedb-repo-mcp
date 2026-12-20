@@ -745,4 +745,37 @@ func TestMultiDaemon_SealedLeafGenerationsDebounce(t *testing.T) {
 	if got := md.CachedStorageWatchdogSummary(telemetry.ProcessResourceHealth{}).WarningCount; got != 0 {
 		t.Fatalf("expected recovery below threshold to clear warning, got %d warnings", got)
 	}
+
+	// 5. Two databases sharing a display Target with distinct DatabaseIDs do not
+	//    suppress one another's confirmed aggregate warning.
+	aux := dbWarn(190)
+	repo := telemetry.DBStorageHygiene{
+		Target:             "traces-db",
+		DatabaseID:         "repo:traces-db",
+		HasLeafVlogCount:   true,
+		SealedLeafLogFiles: 120,
+		Warnings: []telemetry.StorageWarning{{
+			Target:   "traces-db",
+			Kind:     "sealed_leaf_generations",
+			Severity: "critical",
+			Count:    120,
+			Message:  "repo traces-db: leaf_vlog critical",
+		}},
+	}
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{aux}, true)
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{aux}, true)
+	repCollision := telemetry.AggregateStorageHygiene(aux, repo)
+	md.applyWatchdogObservations(repCollision, true, md.BeginWatchdogScan())
+	var leafWarnings int
+	for _, w := range repCollision.Warnings {
+		if w.Kind == "sealed_leaf_generations" {
+			leafWarnings++
+			if w.Count != 190 {
+				t.Fatalf("expected only confirmed aux:traces-db (190) in aggregate warnings, got %+v", repCollision.Warnings)
+			}
+		}
+	}
+	if leafWarnings != 1 {
+		t.Fatalf("expected exactly 1 confirmed sealed_leaf_generations aggregate warning, got %d: %+v", leafWarnings, repCollision.Warnings)
+	}
 }
