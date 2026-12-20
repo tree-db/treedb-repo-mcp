@@ -83,3 +83,33 @@ func TestMultiDaemon_GitHubAppAuth_UsesConfiguredAPIBaseAndDoesNotFallbackToPAT(
 		t.Fatalf("expected error when github_app key is missing; must not fall back to GITHUB_TOKEN")
 	}
 }
+
+func TestMultiDaemon_PRGateConfig_UsesConfiguredAPIBase(t *testing.T) {
+	cases := []struct {
+		name    string
+		apiBase string
+		want    string
+	}{
+		{name: "empty_default", apiBase: "", want: "https://api.github.com/graphql"},
+		{name: "public_github", apiBase: "https://api.github.com", want: "https://api.github.com/graphql"},
+		{name: "public_github_trailing_slash", apiBase: "https://api.github.com/", want: "https://api.github.com/graphql"},
+		{name: "ghes_api_v3", apiBase: "https://ghes.example.com/api/v3", want: "https://ghes.example.com/api/graphql"},
+		{name: "ghes_api_v3_trailing_slash", apiBase: "https://ghes.example.com/api/v3/", want: "https://ghes.example.com/api/graphql"},
+		{name: "custom_origin", apiBase: "http://127.0.0.1:18443", want: "http://127.0.0.1:18443/graphql"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			md := &MultiDaemon{
+				regConfig: config.RegistryConfig{
+					GitHubAuth: &config.GitHubAuthConfig{
+						APIBase: tc.apiBase,
+					},
+				},
+			}
+			cfg := md.prGateConfig()
+			if cfg.Endpoint != tc.want {
+				t.Fatalf("prGateConfig().Endpoint=%q, want %q", cfg.Endpoint, tc.want)
+			}
+		})
+	}
+}

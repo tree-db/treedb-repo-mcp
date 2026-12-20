@@ -3344,27 +3344,43 @@ func (m *MultiDaemon) Serve(ctx context.Context, mcpHandler http.Handler) error 
 	return m.ServeWithReady(ctx, mcpHandler, nil)
 }
 
+func githubGraphQLEndpoint(apiBase string) string {
+	base := strings.TrimRight(strings.TrimSpace(apiBase), "/")
+	if base == "" {
+		return coord.DefaultPRGateGraphQLEndpoint
+	}
+	if strings.HasSuffix(base, "/api/v3") {
+		return strings.TrimSuffix(base, "/api/v3") + "/api/graphql"
+	}
+	return base + "/graphql"
+}
+
+func (m *MultiDaemon) prGateConfig() coord.PRGateConfig {
+	pgCfg := coord.PRGateConfig{
+		Endpoint:      githubGraphQLEndpoint(m.effectiveGitHubAPIBase()),
+		QuotaObserver: m.autoReviewQuotaGovernor(),
+		Logf:          m.logf,
+	}
+	if appProv, isAppMode, appErr := m.resolveGitHubAppProvider(); isAppMode {
+		if appErr != nil {
+			m.logf("[github_auth] error: initialize GitHub App token provider failed (%v); pr_gate polling disabled", appErr)
+			pgCfg.TokenFn = func(context.Context) (string, error) {
+				return "", appErr
+			}
+		} else {
+			pgCfg.TokenFn = appProv.Token
+		}
+	}
+	return pgCfg
+}
+
 // ServeWithReady binds listeners first, calls onReady once listening, then blocks until ctx is canceled.
 func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handler, onReady func()) error {
 	if pg, ok := mcpHandler.(interface {
 		StartPRGatePoller(context.Context, coord.PRGateConfig) func()
 	}); ok {
 		prGateCtx, cancelPRGate := context.WithCancel(ctx)
-		pgCfg := coord.PRGateConfig{
-			QuotaObserver: m.autoReviewQuotaGovernor(),
-			Logf:          m.logf,
-		}
-		if appProv, isAppMode, appErr := m.resolveGitHubAppProvider(); isAppMode {
-			if appErr != nil {
-				m.logf("[github_auth] error: initialize GitHub App token provider failed (%v); pr_gate polling disabled", appErr)
-				pgCfg.TokenFn = func(context.Context) (string, error) {
-					return "", appErr
-				}
-			} else {
-				pgCfg.TokenFn = appProv.Token
-			}
-		}
-		waitPRGate := pg.StartPRGatePoller(prGateCtx, pgCfg)
+		waitPRGate := pg.StartPRGatePoller(prGateCtx, m.prGateConfig())
 		defer func() {
 			cancelPRGate()
 			waitPRGate()
