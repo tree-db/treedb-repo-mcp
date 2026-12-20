@@ -3026,8 +3026,9 @@ func TestPRGateWatcher_RetryAfterServiceSwapDeliversToNewService(t *testing.T) {
 	curSvc = svcB
 	curMu.Unlock()
 
-	// Retry MUST detect svcB != svcA, retain the original msgID so same-DB
-	// replacements stay idempotent, live-publish, and flush durably on svcB.
+	// Retry MUST detect svcB != svcA, allocate a fresh cursor-visible msgID
+	// (since svcB is a separate DB without the old record), live-publish, and
+	// flush durably on svcB. Same-DB preservation is covered separately.
 	w.flushPendingNotifications(ctx)
 	if got := len(drainSub(subB.Ch)); got != 1 {
 		t.Fatalf("expected 1 live push on swapped svcB after retry, got %d", got)
@@ -3036,8 +3037,8 @@ func TestPRGateWatcher_RetryAfterServiceSwapDeliversToNewService(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Inbox svcB: %v", err)
 	}
-	if inboxB.UnreadCount != 1 || inboxB.Messages[0].ID == "" || inboxB.Messages[0].ID != msgsA[0].ID {
-		t.Fatalf("expected retained msgID=%q persisted in svcB, got %+v", msgsA[0].ID, inboxB)
+	if inboxB.UnreadCount != 1 || inboxB.Messages[0].ID == "" || inboxB.Messages[0].ID == msgsA[0].ID {
+		t.Fatalf("expected fresh cursor-visible msgID distinct from svcA msgID=%q persisted in svcB, got %+v", msgsA[0].ID, inboxB)
 	}
 }
 
@@ -11088,5 +11089,160 @@ func TestClaimDeliveredWithRetry_MixedOutcomeWithClosureExcludesCompetingClaim(t
 	}
 	if !gotIDs[msgA.ID] || !gotIDs[msgC.ID] || gotIDs[msgB.ID] || len(got) != 2 {
 		t.Fatalf("expected exactly [A=%s, C=%s] (excluding competing claim B=%s), got %+v", msgA.ID, msgC.ID, msgB.ID, gotIDs)
+	}
+}
+
+func TestPRGateWatcher_FailedOverflowStillNotifiesNewFailure(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "7788990011223344556677889900112233445566"
+	var poll atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		nodes := []map[string]any{
+			{"__typename": "CheckRun", "id": "CR_FO_OLD", "name": "ci/old-fail", "status": "COMPLETED", "conclusion": "FAILURE"},
+		}
+		if poll.Load() == 2 {
+			nodes = append(nodes, map[string]any{
+				"__typename": "CheckRun",
+				"id":         "CR_FO_NEW",
+				"name":       "ci/new-fail",
+				"status":     "COMPLETED",
+				"conclusion": "FAILURE",
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1117, "state": "OPEN", "headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{{
+								"commit": map[string]any{
+									"oid": head,
+									"statusCheckRollup": map[string]any{
+										"state": "FAILURE",
+										"contexts": map[string]any{
+											"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+											"nodes":    nodes,
+										},
+									},
+								},
+							}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		bodies = append(bodies, body)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1117, AgentID: "agent-fof", SessionID: "session-fof-0001"})
+
+	poll.Store(1)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	// Simulate failed-check eviction overflow.
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1117"]
+	entry.evictedFailedOverflow = true
+	w.mu.Unlock()
+
+	poll.Store(2)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	found := false
+	for _, b := range bodies {
+		if strings.Contains(b, "failed_check_overflow_changed") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected conservative failed_check_overflow_changed notification under failed overflow, got %+v", bodies)
+	}
+}
+
+func TestPRGateWatcher_SwappedStoreRetryVisibleAfterAdvancedCursor(t *testing.T) {
+	svcA, cleanupA := openTestCoord(t)
+	defer cleanupA()
+	svcB, cleanupB := openTestCoord(t)
+	defer cleanupB()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-sac-0001"
+	ctx := context.Background()
+
+	// Fail flush on svcA so insert succeeds with an older timestamp ID, flush fails.
+	svcA.flushFn = func() error {
+		return errors.New("injected flush failure on svcA")
+	}
+
+	var curMu sync.Mutex
+	curSvc := svcA
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		CoordProvider: func() (*Service, error) {
+			curMu.Lock()
+			defer curMu.Unlock()
+			return curSvc, nil
+		},
+	})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1118, AgentID: "agent-sac", SessionID: sessID})
+
+	w.mu.Lock()
+	entry := w.watches[repo+"#1118"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-sac", sessionLower: sessID}]
+	items := w.makePendingItems(time.Now(), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1118, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Attempt 1 inserts on svcA (with older ID), flush fails.
+	w.deliverImmediate(ctx, items)
+
+	// Swap to replacement DB svcB (no record for old ID) and insert an intervening
+	// message after a short delay so consumer cursor advances past the old ID.
+	time.Sleep(5 * time.Millisecond)
+	intervening, err := svcB.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-sac", ToAgentID: "agent-sac", Repo: repo, Subject: "intervening", Body: "intervening",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage intervening: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+
+	curMu.Lock()
+	curSvc = svcB
+	curMu.Unlock()
+	w.flushPendingNotifications(ctx)
+
+	// Consumer polling after intervening.ID MUST receive the migrated notification.
+	wRes, err := svcB.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID:       "agent-sac",
+		SessionID:     sessID,
+		Repo:          repo,
+		AfterID:       intervening.ID,
+		Transport:     "mcp-wait",
+		Limit:         1,
+		MarkDelivered: true,
+		Timeout:       500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("WaitForMessages: %v", err)
+	}
+	if wRes.TimedOut || len(wRes.Messages) != 1 || wRes.Messages[0].ID <= intervening.ID {
+		t.Fatalf("expected migrated notification visible after AfterID=%s, got %+v", intervening.ID, wRes)
 	}
 }

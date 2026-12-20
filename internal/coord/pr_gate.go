@@ -1973,6 +1973,21 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 					suppressPendAdd = entry.evictedPendingOverflow
 				}
 				reasons = mergeUniqueReasons(reasons, diffCheckMapsByIDWithEvicted(entry.failedChecks, evF, nextFailed, "failed_check_added:", "failed_check_removed:", incompleteSameHead, suppressFailAdd, obs))
+				if suppressFailAdd {
+					for id := range nextFailed {
+						if id == "" {
+							continue
+						}
+						if _, inPrev := entry.failedChecks[id]; inPrev {
+							continue
+						}
+						if _, inEv := entry.evictedFailed[id]; inEv {
+							continue
+						}
+						reasons = mergeUniqueReasons(reasons, []string{"failed_check_overflow_changed"})
+						break
+					}
+				}
 				reasons = mergeUniqueReasons(reasons, diffCheckMapsByIDWithEvicted(entry.pendingChecks, evP, nextPending, "pending_check_added:", "pending_check_removed:", incompleteSameHead, suppressPendAdd, obs))
 			} else if terminal {
 				reasons = []string{"state_changed:" + st.State}
@@ -4921,6 +4936,10 @@ func (s *Service) sendPRGateMessageIdempotent(
 				}
 				return
 			}
+			// Replacement database does not contain the old record: allocate a
+			// fresh cursor-visible ID for the genuinely new insert so consumers
+			// with an advanced AfterID on the replacement store still receive it.
+			id = newID("msg", idNow)
 		}
 		rec := MessageRecord{
 			ID:          id,
