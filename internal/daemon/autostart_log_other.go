@@ -3,3 +3,5 @@
 package daemon
 
 func detachStartupLogOutput() {}
+
+func releaseInheritedLockFD(_ int) {}

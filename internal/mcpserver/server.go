@@ -3577,8 +3577,13 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 	if err != nil {
 		return err
 	}
+	lockTransferred := false
 	if lockFile != nil {
-		defer releaseDaemonAutoStartLock(lockFile)
+		defer func() {
+			if !lockTransferred {
+				releaseDaemonAutoStartLock(lockFile)
+			}
+		}()
 	}
 	// Re-check socket readiness after acquiring the per-socket startup lock.
 	if canDialUnix(sockPath) {
@@ -3594,6 +3599,7 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 	cmd := exec.Command(exe, autoStartArgs...)
 	cmd.Stdin = nil
 	cmd.Env = append(os.Environ(), daemon.AutoStartStartupLogEnv+"=1")
+	attachedLock := attachAutoStartLockFD(cmd, lockFile)
 	if logFile != nil {
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
@@ -3607,6 +3613,15 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 			return fmt.Errorf("auto-start daemon (log unavailable: %v): %w", logOpenErr, err)
 		}
 		return fmt.Errorf("auto-start daemon (log: %s): %w", logPath, err)
+	}
+	if attachedLock {
+		// Transfer flock ownership to the child via the inherited open file
+		// description (close without LOCK_UN). The kernel keeps the lock held
+		// until the daemon binds its listeners and calls DetachAutoStartStartupLog
+		// (or exits), so a timeout/cancel in this proxy cannot let a second proxy
+		// truncate the startup log or spawn a competing daemon.
+		_ = lockFile.Close()
+		lockTransferred = true
 	}
 	if logFile != nil {
 		// Parent closes its write descriptor immediately after spawn; child inherits its own.

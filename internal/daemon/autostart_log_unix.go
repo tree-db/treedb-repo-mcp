@@ -18,3 +18,8 @@ func detachStartupLogOutput() {
 	_ = unix.Dup2(nullFD, int(os.Stdout.Fd()))
 	_ = unix.Dup2(nullFD, int(os.Stderr.Fd()))
 }
+
+func releaseInheritedLockFD(fd int) {
+	_ = unix.Flock(fd, unix.LOCK_UN)
+	_ = unix.Close(fd)
+}

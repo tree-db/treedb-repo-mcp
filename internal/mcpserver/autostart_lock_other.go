@@ -2,7 +2,14 @@
 
 package mcpserver
 
-import "os"
+import (
+	"os"
+	"os/exec"
+)
+
+func attachAutoStartLockFD(_ *exec.Cmd, _ *os.File) bool {
+	return false
+}
 
 func tryFlockExclusive(_ *os.File) (acquired bool, retryable bool, err error) {
 	return false, false, nil

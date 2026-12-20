@@ -1430,6 +1430,37 @@ func TestAutoStartDaemonHelper(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		_ = ln.Close()
 		os.Exit(0)
+	case "slow_ready":
+		spawnDir := os.Getenv("TREEDB_MCP_442_HELPER_SPAWNDIR")
+		sockPath := os.Getenv("TREEDB_MCP_442_HELPER_SOCK")
+		pidFile := os.Getenv("TREEDB_MCP_442_HELPER_PIDFILE")
+		if spawnDir != "" {
+			_ = os.WriteFile(filepath.Join(spawnDir, fmt.Sprintf("spawn-%d.txt", os.Getpid())), []byte("1"), 0o600)
+		}
+		if pidFile != "" {
+			_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
+		}
+		fmt.Fprintln(os.Stderr, "still booting slow daemon")
+		// Stay unready longer than the first caller's timeout.
+		time.Sleep(650 * time.Millisecond)
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "listen unix: %v\n", err)
+			os.Exit(2)
+		}
+		daemon.DetachAutoStartStartupLog()
+		go func() {
+			for {
+				c, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+		time.Sleep(2 * time.Second)
+		_ = ln.Close()
+		os.Exit(0)
 	default:
 		return
 	}
@@ -1613,6 +1644,90 @@ func TestRunStdioProxy_ConcurrentAutoStartSerializesAndRechecks(t *testing.T) {
 	}
 	if len(spawns) != 1 {
 		t.Fatalf("expected exactly 1 daemon spawn under concurrent startup, got %d (%v)", len(spawns), spawns)
+	}
+}
+
+func TestRunStdioProxy_AutoStartTimeoutThenSecondCallerReusesSingleDaemon(t *testing.T) {
+	dir, err := os.MkdirTemp("", "tmcp442-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	spawnDir := filepath.Join(dir, "spawns")
+	if err := os.MkdirAll(spawnDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(dir, "daemon.sock")
+	pidFile := filepath.Join(dir, "helper.pid")
+
+	t.Setenv("TREEDB_MCP_442_HELPER", "slow_ready")
+	t.Setenv("TREEDB_MCP_442_HELPER_SPAWNDIR", spawnDir)
+	t.Setenv("TREEDB_MCP_442_HELPER_SOCK", sockPath)
+	t.Setenv("TREEDB_MCP_442_HELPER_PIDFILE", pidFile)
+	t.Cleanup(func() {
+		b, readErr := os.ReadFile(pidFile)
+		if readErr != nil {
+			return
+		}
+		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil && pid > 0 {
+			if proc, findErr := os.FindProcess(pid); findErr == nil {
+				_ = proc.Signal(syscall.SIGKILL)
+			}
+		}
+	})
+
+	// First caller times out while the slow daemon is still booting.
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel1()
+	err1 := mcpserver.RunStdioProxyWithProfile(
+		ctx1,
+		sockPath,
+		[]string{"-test.run=^TestAutoStartDaemonHelper$"},
+		bytes.NewReader(nil),
+		&bytes.Buffer{},
+		mcpserver.ProfileFull,
+	)
+	if !errors.Is(err1, context.DeadlineExceeded) {
+		t.Fatalf("expected first caller DeadlineExceeded, got: %v", err1)
+	}
+	if !strings.Contains(err1.Error(), "still booting slow daemon") {
+		t.Fatalf("expected first caller error to include startup log tail, got: %v", err1)
+	}
+
+	// Second caller connects immediately before readiness and must wait on the
+	// inherited startup flock rather than truncating the log or spawning daemon #2.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	err2 := mcpserver.RunStdioProxyWithProfile(
+		ctx2,
+		sockPath,
+		[]string{"-test.run=^TestAutoStartDaemonHelper$"},
+		bytes.NewReader(nil),
+		&bytes.Buffer{},
+		mcpserver.ProfileFull,
+	)
+	if err2 != nil {
+		t.Fatalf("expected second caller to reuse booting daemon, got: %v", err2)
+	}
+
+	spawns, err := filepath.Glob(filepath.Join(spawnDir, "spawn-*.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spawns) != 1 {
+		t.Fatalf("expected exactly 1 daemon spawn across timeout + follow-up caller, got %d (%v)", len(spawns), spawns)
+	}
+	logs := findAutoStartLogs(t, dir, "daemon.sock")
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 autostart log, got %v", logs)
+	}
+	logBytes, err := os.ReadFile(logs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logBytes), "still booting slow daemon") {
+		t.Fatalf("expected startup log to remain intact (not truncated by caller 2), got: %q", string(logBytes))
 	}
 }
 
