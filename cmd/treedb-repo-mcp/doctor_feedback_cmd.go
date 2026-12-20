@@ -535,26 +535,34 @@ func removeJSONMCPServerEntry(path, serverName string, dryRun bool) error {
 	if err != nil {
 		return err
 	}
-	root := map[string]jsoncodec.RawMessage{}
+	root := &orderedJSONObject{}
 	if err := jsoncodec.DecodeObject(raw, func(k, v []byte, dt jsonparser.ValueType) error {
-		root[string(k)] = jsoncodec.RawValue(v, dt)
+		root.set(string(k), jsoncodec.RawValue(v, dt))
 		return nil
 	}); err != nil {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
-	rawServers, ok := root["mcpServers"]
+	rawServersVal, ok := root.get("mcpServers")
 	if !ok {
 		return nil
 	}
-	servers := map[string]jsoncodec.RawMessage{}
+	rawServers, ok := rawServersVal.(jsoncodec.RawMessage)
+	if !ok {
+		return nil
+	}
+	servers := &orderedJSONObject{}
 	if err := jsoncodec.DecodeObject(rawServers, func(k, v []byte, dt jsonparser.ValueType) error {
-		servers[string(k)] = jsoncodec.RawValue(v, dt)
+		servers.set(string(k), jsoncodec.RawValue(v, dt))
 		return nil
 	}); err != nil {
 		return fmt.Errorf("parse %s mcpServers: %w", path, err)
 	}
-	rawEntry, exists := servers[serverName]
+	rawEntryVal, exists := servers.get(serverName)
 	if !exists {
+		return nil
+	}
+	rawEntry, ok := rawEntryVal.(jsoncodec.RawMessage)
+	if !ok {
 		return nil
 	}
 	entryAny, err := jsoncodec.DecodeAny(rawEntry)
@@ -566,12 +574,13 @@ func removeJSONMCPServerEntry(path, serverName string, dryRun bool) error {
 		fmt.Printf("[dry-run] remove %q from %s\n", serverName, path)
 		return nil
 	}
-	delete(servers, serverName)
-	encServers, err := jsoncodec.Marshal(servers)
-	if err != nil {
-		return err
+	filtered := &orderedJSONObject{}
+	for _, f := range servers.fields {
+		if f.Key != serverName {
+			filtered.set(f.Key, f.Value)
+		}
 	}
-	root["mcpServers"] = encServers
+	root.set("mcpServers", filtered)
 	out, err := jsoncodec.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return err

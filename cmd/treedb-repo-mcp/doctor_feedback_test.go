@@ -269,3 +269,28 @@ func TestDoctorMissingRegistryAndUninstallPrecision(t *testing.T) {
 		t.Fatalf("commented managed codex command not removed cleanly:\n%s", string(gotCodex))
 	}
 }
+
+func TestRemoveJSONMCPServerEntry_PreservesOrderedToolExposure(t *testing.T) {
+	dir := t.TempDir()
+	piJSON := filepath.Join(dir, "mcp.json")
+	orig := `{"mcpServers":{"treedb":{"command":"treedb-repo-mcp"},"other":{"toolExposure":{"delete_*":"hidden","*":"direct"},"big":9007199254740993}}}`
+	if err := os.WriteFile(piJSON, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeJSONMCPServerEntry(piJSON, "treedb", false); err != nil {
+		t.Fatal(err)
+	}
+	gotBytes, err := os.ReadFile(piJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotBytes)
+	delIdx := strings.Index(got, `"delete_*"`)
+	starIdx := strings.Index(got, `"*"`)
+	if delIdx < 0 || starIdx < 0 || delIdx > starIdx {
+		t.Fatalf("toolExposure key order changed during uninstall:\n%s", got)
+	}
+	if !strings.Contains(got, "9007199254740993") {
+		t.Fatalf("large integer corrupted:\n%s", got)
+	}
+}
