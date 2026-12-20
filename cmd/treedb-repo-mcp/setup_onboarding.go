@@ -119,10 +119,10 @@ func buildSetupQuestionSchema(home, cwd string) setupQuestionSchema {
 			Prompt:      "Opt in to Level-1 local bug reports? (strictly off by default)",
 			Type:        "single",
 			Default:     "off",
-			Description: "No source code, prompts, file paths, repo names, or tokens ever leave your machine. Level-1 only generates a previewable, secret-redacted diagnostic bundle and pre-filled GitHub Issue URL via the Level-1 diagnostic command (tracked in #672).",
+			Description: "No source code, prompts, file paths, repo names, or tokens ever leave your machine. Level-1 only generates a previewable, secret-redacted diagnostic bundle and pre-filled GitHub Issue URL when you run `treedb-repo-mcp bug-report`.",
 			Options: []setupQuestionOption{
 				{Value: "off", Label: "Off (default)", Description: "Do not enable diagnostic bug-report hints.", Default: true},
-				{Value: "local", Label: "Local redacted bundles (Level 1)", Description: "Zero automatic uploads; preview and submit via GitHub Issue URL only. Stored in ~/.config/treedb-mcp/preferences.json."},
+				{Value: "local", Label: "Local redacted bundles (Level 1)", Description: "Zero automatic uploads; preview and submit via GitHub Issue URL only. Change anytime with `treedb-repo-mcp feedback off`."},
 			},
 		},
 		{
@@ -318,7 +318,13 @@ func runInteractiveSetupWizard(in io.Reader, out io.Writer, home, regArg string)
 		ans.bugReports = "off"
 	}
 
-	openWeb, err := confirm("5) Open https://treedb.ai in your browser?", false)
+	browserTarget := treedbAgentsSiteURL
+	if ans.runMode == "remote" && ans.httpURL != "" {
+		if d := deriveEndpointURL(ans.httpURL, "/dashboard"); d != "" {
+			browserTarget = d
+		}
+	}
+	openWeb, err := confirm("5) Open "+browserTarget+" in your browser?", false)
 	if err != nil {
 		return ans, err
 	}
