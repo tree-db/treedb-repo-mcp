@@ -2632,7 +2632,11 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 			}
 		}
 		if opts.MarkDelivered && !s.readOnly {
-			filtered = s.claimDeliveredWithRetry(aid, opts.SessionID, filtered, transport)
+			var claimErr error
+			filtered, claimErr = s.claimDeliveredWithRetryCtx(ctx, aid, opts.SessionID, filtered, transport)
+			if claimErr != nil {
+				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, claimErr
+			}
 			if len(filtered) == 0 {
 				// Another concurrent consumer claimed the returned batch between
 				// Inbox and claim; retry Inbox while before deadline to pick up
@@ -2747,7 +2751,11 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 			if s.waitBeforeClaimFn != nil {
 				s.waitBeforeClaimFn()
 			}
-			msgs = s.claimDeliveredWithRetry(aid, opts.SessionID, msgs, transport)
+			var claimErr error
+			msgs, claimErr = s.claimDeliveredWithRetryCtx(ctx, aid, opts.SessionID, msgs, transport)
+			if claimErr != nil {
+				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, claimErr
+			}
 			if len(msgs) == 0 {
 				continue
 			}
@@ -2947,15 +2955,26 @@ func (s *Service) MarkDeliveredForSession(_ context.Context, agentID, sessionID 
 }
 
 func (s *Service) claimDeliveredWithRetry(aid, sessionID string, candidates []MessageRecord, transport string) []MessageRecord {
+	msgs, _ := s.claimDeliveredWithRetryCtx(context.Background(), aid, sessionID, candidates, transport)
+	return msgs
+}
+
+func (s *Service) claimDeliveredWithRetryCtx(ctx context.Context, aid, sessionID string, candidates []MessageRecord, transport string) ([]MessageRecord, error) {
 	if len(candidates) == 0 {
-		return nil
+		return nil, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	ids := make([]string, 0, len(candidates))
 	for _, m := range candidates {
 		ids = append(ids, m.ID)
 	}
 	allClaimed := make(map[string]struct{}, len(ids))
-	claimed, failed, complete := s.markDeliveredForSessionDetailed(aid, sessionID, ids, transport, true)
+	claimed, failed, complete, cancelErr := s.markDeliveredForSessionDetailedCtx(ctx, aid, sessionID, ids, transport, true)
+	if cancelErr != nil {
+		return nil, cancelErr
+	}
 	for id := range claimed {
 		allClaimed[id] = struct{}{}
 	}
@@ -2969,7 +2988,10 @@ func (s *Service) claimDeliveredWithRetry(aid, sessionID string, candidates []Me
 				}
 			}
 		}
-		claimed2, failed2, complete2 := s.markDeliveredForSessionDetailed(aid, sessionID, retryIDs, transport, true)
+		claimed2, failed2, complete2, cancelErr2 := s.markDeliveredForSessionDetailedCtx(ctx, aid, sessionID, retryIDs, transport, true)
+		if cancelErr2 != nil {
+			return nil, cancelErr2
+		}
 		for id := range claimed2 {
 			allClaimed[id] = struct{}{}
 		}
@@ -2982,7 +3004,7 @@ func (s *Service) claimDeliveredWithRetry(aid, sessionID string, candidates []Me
 		if len(failed) == 0 {
 			// Service-level failure (e.g. closed or nil msgCol): preserve all
 			// candidates rather than dropping them to timeout.
-			return candidates
+			return candidates, nil
 		}
 		// Preserve both successfully claimed IDs and any unresolved failed IDs,
 		// while skipping confirmed competing-consumer claims.
@@ -2996,10 +3018,10 @@ func (s *Service) claimDeliveredWithRetry(aid, sessionID string, candidates []Me
 				out = append(out, m)
 			}
 		}
-		return out
+		return out, nil
 	}
 	if len(allClaimed) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make([]MessageRecord, 0, len(allClaimed))
 	for _, m := range candidates {
@@ -3007,24 +3029,30 @@ func (s *Service) claimDeliveredWithRetry(aid, sessionID string, candidates []Me
 			out = append(out, m)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, bool) {
-	claimed, _, complete := s.markDeliveredForSessionDetailed(agentID, sessionID, messageIDs, mode, claimOnly)
+	claimed, _, complete, _ := s.markDeliveredForSessionDetailedCtx(context.Background(), agentID, sessionID, messageIDs, mode, claimOnly)
 	return claimed, complete
 }
 
 func (s *Service) markDeliveredForSessionDetailed(agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, map[string]struct{}, bool) {
+	claimed, failed, complete, _ := s.markDeliveredForSessionDetailedCtx(context.Background(), agentID, sessionID, messageIDs, mode, claimOnly)
+	return claimed, failed, complete
+}
+
+func (s *Service) markDeliveredForSessionDetailedCtx(ctx context.Context, agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, map[string]struct{}, bool, error) {
 	if s == nil || s.readOnly || len(messageIDs) == 0 {
-		return nil, nil, true
+		return nil, nil, true, nil
 	}
 	low := strings.ToLower(strings.TrimSpace(agentID))
 	if low == "" {
-		return nil, nil, true
+		return nil, nil, true, nil
 	}
 	changed := false
 	complete := true
+	var cancelErr error
 	var claimed map[string]struct{}
 	var failed map[string]struct{}
 	recordFail := func(id string) {
@@ -3040,6 +3068,10 @@ func (s *Service) markDeliveredForSessionDetailed(agentID, sessionID string, mes
 	func() {
 		unlock := s.lockWrite()
 		defer unlock()
+		if ctx != nil && ctx.Err() != nil {
+			cancelErr = ctx.Err()
+			return
+		}
 		if s.closed || s.msgCol == nil {
 			complete = false
 			return
@@ -3047,6 +3079,10 @@ func (s *Service) markDeliveredForSessionDetailed(agentID, sessionID string, mes
 		nowUnix := s.now().Unix()
 		canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, sessionID)
 		for _, id := range messageIDs {
+			if ctx != nil && ctx.Err() != nil {
+				cancelErr = ctx.Err()
+				return
+			}
 			raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
 			if err != nil {
 				recordFail(id)
@@ -3122,7 +3158,7 @@ func (s *Service) markDeliveredForSessionDetailed(agentID, sessionID string, mes
 		// and without holding s.mu so readers are never stalled.
 		_ = s.flushManagerOnlyUnlocked()
 	}
-	return claimed, failed, complete
+	return claimed, failed, complete, cancelErr
 }
 
 func (s *Service) loadPresenceByIDsLocked(ids [][]byte) []AgentPresenceRecord {

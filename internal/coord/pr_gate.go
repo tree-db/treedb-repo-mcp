@@ -1995,6 +1995,21 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 					}
 				}
 				reasons = mergeUniqueReasons(reasons, diffCheckMapsByIDWithEvicted(entry.pendingChecks, evP, nextPending, "pending_check_added:", "pending_check_removed:", incompleteSameHead, suppressPendAdd, obs))
+				if suppressPendAdd {
+					for id := range nextPending {
+						if id == "" {
+							continue
+						}
+						if _, inPrev := entry.pendingChecks[id]; inPrev {
+							continue
+						}
+						if _, inEv := entry.evictedPending[id]; inEv {
+							continue
+						}
+						reasons = mergeUniqueReasons(reasons, []string{"pending_check_overflow_changed"})
+						break
+					}
+				}
 			} else if terminal {
 				reasons = []string{"state_changed:" + st.State}
 			}

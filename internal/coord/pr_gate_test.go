@@ -11555,3 +11555,133 @@ func TestPRGateWatcher_OversizedReasonsKeepValidJSONAndState(t *testing.T) {
 		t.Fatalf("expected state snapshot preserved, got %+v", decoded.State)
 	}
 }
+
+func TestWaitForMessages_CancelledBeforeClaimLeavesMessageForNextWaiter(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-cbc-0001"
+	msg, err := svc.SendMessage(context.Background(), SendMessageInput{
+		FromAgentID: "sender-cbc", ToAgentID: "agent-cbc", Repo: repo, Subject: "keep-me", Body: "body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	var cancelOnce atomic.Bool
+	cancelOnce.Store(true)
+	svc.waitAfterInboxFn = func() {
+		if cancelOnce.CompareAndSwap(true, false) {
+			cancel1()
+		}
+	}
+
+	_, err = svc.WaitForMessages(ctx1, WaitMessagesOptions{
+		AgentID: "agent-cbc", SessionID: sessID, Repo: repo,
+		Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: time.Second,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from first waiter, got %v", err)
+	}
+
+	// Second waiter MUST still claim and receive the message because the cancelled
+	// waiter checked ctx.Err() under s.lockWrite() before mutating delivery markers.
+	res2, err := svc.WaitForMessages(context.Background(), WaitMessagesOptions{
+		AgentID: "agent-cbc", SessionID: sessID, Repo: repo,
+		Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: time.Second,
+	})
+	if err != nil || res2.TimedOut || len(res2.Messages) != 1 || res2.Messages[0].ID != msg.ID {
+		t.Fatalf("expected second waiter to claim msg %s after first canceled, got err=%v res=%+v", msg.ID, err, res2)
+	}
+}
+
+func TestPRGateWatcher_PendingOverflowNotifiesNewPendingCheck(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "abcdef0123456789abcdef0123456789abcdef01"
+	var poll atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "$cursor") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errors": []map[string]any{{"message": "page 2 failed"}},
+			})
+			return
+		}
+		nodes := []map[string]any{
+			{"__typename": "CheckRun", "id": "CR_PO_OLD", "name": "ci/old-pending", "status": "IN_PROGRESS", "conclusion": ""},
+		}
+		if poll.Load() == 2 {
+			nodes = append(nodes, map[string]any{
+				"__typename": "CheckRun",
+				"id":         "CR_PO_NEW",
+				"name":       "ci/new-pending",
+				"status":     "IN_PROGRESS",
+				"conclusion": "",
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1126, "state": "OPEN", "headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{{
+								"commit": map[string]any{
+									"oid": head,
+									"statusCheckRollup": map[string]any{
+										"state": "PENDING",
+										"contexts": map[string]any{
+											"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "p2"},
+											"nodes":    nodes,
+										},
+									},
+								},
+							}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		bodies = append(bodies, body)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1126, AgentID: "agent-pno", SessionID: "session-pno-0001"})
+
+	poll.Store(1)
+	_ = w.PollOnce(ctx)
+	w.mu.Lock()
+	w.watches["tree-db/treedb-repo-mcp#1126"].evictedPendingOverflow = true
+	w.mu.Unlock()
+
+	poll.Store(2)
+	_ = w.PollOnce(ctx)
+	found := false
+	for _, b := range bodies {
+		if strings.Contains(b, "pending_check_overflow_changed") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected conservative pending_check_overflow_changed notification under pending overflow, got %+v", bodies)
+	}
+}
