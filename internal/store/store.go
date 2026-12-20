@@ -2069,6 +2069,7 @@ func isRetryableMaintainError(err error) bool {
 	return isRetryableVectorIndexRebuildError(err) ||
 		isRetryableColumnAssetGCError(err) ||
 		isRetryableOrderedRootPublishConflict(err) ||
+		errors.Is(err, collections.ErrConcurrentMutation) ||
 		errors.Is(err, backenddb.ErrCompactStorageAuditStale) ||
 		errors.Is(err, backenddb.ErrRecoverableRootSetStale)
 }
