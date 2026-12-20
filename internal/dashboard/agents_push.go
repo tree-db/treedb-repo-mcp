@@ -178,7 +178,14 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cursor := coordSvc.MessageCursor()
-	sub, unsub, err := coordSvc.SubscribeMessages(agentID, transport, sessionID, host, repo)
+	sub, unsub, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
+		AgentID:            agentID,
+		Transport:          transport,
+		SessionID:          sessionID,
+		Host:               host,
+		Repo:               repo,
+		DeferMarkDelivered: true,
+	})
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -202,6 +209,9 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 
 	writeMsg := func(msg coord.MessageRecord) bool {
+		if r.Context().Err() != nil {
+			return false
+		}
 		raw, mErr := jsoncodec.Marshal(msg)
 		if mErr != nil {
 			return true
@@ -259,6 +269,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			if !writeMsg(msg) {
 				return
 			}
+			coordSvc.MarkDeliveredForSession(r.Context(), agentID, sessionID, []string{msg.ID}, transport)
 		case <-ticker.C:
 			if _, wErr := fmt.Fprintf(w, ": keepalive %d\n\n", time.Now().UTC().Unix()); wErr != nil {
 				return

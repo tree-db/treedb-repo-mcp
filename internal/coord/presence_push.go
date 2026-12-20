@@ -459,26 +459,28 @@ type PushSubscription struct {
 	ServerBindSeq    uint64
 	DeliverUnread    bool
 	AfterID          string
-	ThreadID         string
-	Priority         string
-	supersededAgents map[string]struct{}
-	Ch               chan MessageRecord
+	ThreadID           string
+	Priority           string
+	deferMarkDelivered bool
+	supersededAgents   map[string]struct{}
+	Ch                 chan MessageRecord
 }
 
 // SubscribeSessionOptions configures a session-bound live push subscription,
 // including SSE replay controls preserved across deferred identity binding.
 type SubscribeSessionOptions struct {
-	MCPSessionID  string
-	AgentID       string
-	Transport     string
-	SessionID     string
-	Host          string
-	Repo          string
-	DeliverUnread *bool  // nil defaults to true
-	AfterID       string // exclusive cursor (Last-Event-ID / after_id)
-	ThreadID      string // optional exact thread filter (case-insensitive)
-	Priority      string // optional exact priority filter (case-insensitive)
-	ServerBindSeq uint64 // optional monotonic binding sequence from server
+	MCPSessionID       string
+	AgentID            string
+	Transport          string
+	SessionID          string
+	Host               string
+	Repo               string
+	DeliverUnread      *bool  // nil defaults to true
+	AfterID            string // exclusive cursor (Last-Event-ID / after_id)
+	ThreadID           string // optional exact thread filter (case-insensitive)
+	Priority           string // optional exact priority filter (case-insensitive)
+	DeferMarkDelivered bool   // if true, caller marks delivered only after confirmed write
+	ServerBindSeq      uint64 // optional monotonic binding sequence from server
 }
 
 type reboundSubInfo struct {
@@ -589,10 +591,10 @@ func (b *pushBroker) SubscribeSession(mcpSessionID, agentID, transport, sessionI
 }
 
 func (b *pushBroker) SubscribeSessionWithReplay(mcpSessionID, agentID, transport, sessionID, host, repo string, deliverUnread bool, afterID string, serverBindSeq uint64, nowUnix int64) (*PushSubscription, func() (finalAgentID, finalAgentLower, finalSessionID string)) {
-	return b.subscribeSessionWithOptions(mcpSessionID, agentID, transport, sessionID, host, repo, deliverUnread, afterID, "", "", serverBindSeq, nowUnix)
+	return b.subscribeSessionWithOptions(mcpSessionID, agentID, transport, sessionID, host, repo, deliverUnread, afterID, "", "", false, serverBindSeq, nowUnix)
 }
 
-func (b *pushBroker) subscribeSessionWithOptions(mcpSessionID, agentID, transport, sessionID, host, repo string, deliverUnread bool, afterID, threadID, priority string, serverBindSeq uint64, nowUnix int64) (*PushSubscription, func() (finalAgentID, finalAgentLower, finalSessionID string)) {
+func (b *pushBroker) subscribeSessionWithOptions(mcpSessionID, agentID, transport, sessionID, host, repo string, deliverUnread bool, afterID, threadID, priority string, deferMarkDelivered bool, serverBindSeq uint64, nowUnix int64) (*PushSubscription, func() (finalAgentID, finalAgentLower, finalSessionID string)) {
 	trimmedAgent := trimRunes(agentID, 120)
 	agentLow := strings.ToLower(trimmedAgent)
 	trimmedMCPSess := trimRunes(mcpSessionID, 120)
@@ -639,9 +641,10 @@ func (b *pushBroker) subscribeSessionWithOptions(mcpSessionID, agentID, transpor
 		ServerBindSeq:   serverBindSeq,
 		DeliverUnread:   deliverUnread,
 		AfterID:         trimmedAfter,
-		ThreadID:        threadLow,
-		Priority:        prioLow,
-		Ch:              make(chan MessageRecord, 32),
+		ThreadID:           threadLow,
+		Priority:           prioLow,
+		deferMarkDelivered: deferMarkDelivered,
+		Ch:                 make(chan MessageRecord, 32),
 	}
 	if agentLow != "" {
 		m := b.byAgent[agentLow]
@@ -1148,12 +1151,12 @@ func transportSuppressesPiggyback(transport string) bool {
 
 // transportMarksDeliveredOnPublish reports whether delivering to a live
 // subscriber on transport can safely mark the message delivered immediately at
-// publish time. Long-poll waiters (mcp-wait, longpoll) may return fewer
-// messages than buffered (e.g. limit=1 or AfterID), so WaitForMessages marks
-// only actually-returned IDs delivered via MarkDeliveredForSession.
+// publish time. SSE and long-poll transports (sse, mcp-sse, mcp-wait, longpoll)
+// must defer marking delivered until the message is actually written/returned
+// so a disconnect between enqueue and write never loses unread messages.
 func transportMarksDeliveredOnPublish(transport string) bool {
 	switch strings.ToLower(strings.TrimSpace(transport)) {
-	case "mcp-sse", "mcp-wait", "longpoll":
+	case "sse", "mcp-sse", "mcp-wait", "longpoll":
 		return false
 	default:
 		return true
@@ -1259,7 +1262,7 @@ func (b *pushBroker) PublishWithIdentity(
 			if _, exists := acceptedAgents[low]; !exists {
 				acceptedAgents[low] = sub.AgentID
 			}
-			if transportMarksDeliveredOnPublish(sub.Transport) {
+			if !sub.deferMarkDelivered && transportMarksDeliveredOnPublish(sub.Transport) {
 				if isCanonicalSessionID(sub.SessionID) {
 					acceptedSessions[strings.ToLower(strings.TrimSpace(sub.SessionID))] = struct{}{}
 				} else if _, exists := acceptedSessionless[low]; !exists {
@@ -1748,7 +1751,7 @@ func (s *Service) SubscribeSessionWithOptions(opts SubscribeSessionOptions) (*Pu
 	}
 	canonRepo := trimRunes(s.canonicalizeRepo(opts.Repo), 160)
 	now := s.now()
-	sub, rawUnsub := s.broker.subscribeSessionWithOptions(mcpSess, aid, opts.Transport, sid, opts.Host, canonRepo, deliverUnread, opts.AfterID, opts.ThreadID, opts.Priority, opts.ServerBindSeq, now.Unix())
+	sub, rawUnsub := s.broker.subscribeSessionWithOptions(mcpSess, aid, opts.Transport, sid, opts.Host, canonRepo, deliverUnread, opts.AfterID, opts.ThreadID, opts.Priority, opts.DeferMarkDelivered, opts.ServerBindSeq, now.Unix())
 	if aid != "" {
 		if s.presence != nil && isCanonicalSessionID(sid) {
 			s.presence.msgSeq.Add(1)
@@ -3046,7 +3049,15 @@ func (s *Service) claimDeliveredWithRetryAfterGenCtx(ctx context.Context, aid, s
 	}
 	allClaimed := make(map[string]struct{}, len(ids))
 	allClaimedTargets := make(map[string]claimedDeliveryTarget, len(ids))
-	claimed, claimedTargets, failed, complete, waitCh, stale, cancelErr := s.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx, aid, sessionID, afterID, expectedRollbackGen, ids, transport, true)
+	registeredTargets := make(map[string]claimedDeliveryTarget, len(ids))
+	defer func() {
+		if len(registeredTargets) > 0 {
+			s.mu.Lock()
+			s.unregisterInFlightClaimsLocked(registeredTargets)
+			s.mu.Unlock()
+		}
+	}()
+	claimed, claimedTargets, failed, complete, waitCh, stale, cancelErr := s.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx, aid, sessionID, afterID, expectedRollbackGen, nil, ids, transport, true, true)
 	if cancelErr != nil {
 		return nil, nil, false, cancelErr
 	}
@@ -3058,6 +3069,7 @@ func (s *Service) claimDeliveredWithRetryAfterGenCtx(ctx context.Context, aid, s
 	}
 	for id, target := range claimedTargets {
 		allClaimedTargets[id] = target
+		registeredTargets[id] = target
 	}
 	if !complete && waitCh == nil {
 		retryIDs := ids
@@ -3069,10 +3081,14 @@ func (s *Service) claimDeliveredWithRetryAfterGenCtx(ctx context.Context, aid, s
 				}
 			}
 		}
-		claimed2, _, failed2, complete2, waitCh2, stale2, cancelErr2 := s.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx, aid, sessionID, afterID, expectedRollbackGen, retryIDs, transport, true)
+		// Pass registeredTargets as ownClaims so this caller's own pass-1 claim
+		// does not block its pass-2 retry while still blocking concurrent waiters.
+		claimed2, claimedTargets2, failed2, complete2, waitCh2, stale2, cancelErr2 := s.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx, aid, sessionID, afterID, expectedRollbackGen, registeredTargets, retryIDs, transport, true, true)
 		if cancelErr2 != nil {
-			if len(allClaimedTargets) > 0 {
-				s.rollbackDeliveredTargets(allClaimedTargets)
+			if len(registeredTargets) > 0 {
+				toRollback := registeredTargets
+				registeredTargets = nil
+				s.rollbackDeliveredTargetsWithUnregister(toRollback, true)
 			}
 			return nil, nil, false, cancelErr2
 		}
@@ -3081,6 +3097,10 @@ func (s *Service) claimDeliveredWithRetryAfterGenCtx(ctx context.Context, aid, s
 		}
 		for id := range claimed2 {
 			allClaimed[id] = struct{}{}
+		}
+		for id, target := range claimedTargets2 {
+			allClaimedTargets[id] = target
+			registeredTargets[id] = target
 		}
 		if len(failed2) > 0 || complete2 {
 			failed = failed2
@@ -3134,11 +3154,11 @@ func (s *Service) markDeliveredForSessionDetailed(agentID, sessionID string, mes
 }
 
 func (s *Service) markDeliveredForSessionDetailedCtx(ctx context.Context, agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, map[string]struct{}, bool, error) {
-	claimed, _, failed, complete, _, _, cancelErr := s.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx, agentID, sessionID, "", 0, messageIDs, mode, claimOnly)
+	claimed, _, failed, complete, _, _, cancelErr := s.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx, agentID, sessionID, "", 0, nil, messageIDs, mode, claimOnly, false)
 	return claimed, failed, complete, cancelErr
 }
 
-func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx context.Context, agentID, sessionID, afterID string, expectedRollbackGen uint64, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, map[string]claimedDeliveryTarget, map[string]struct{}, bool, <-chan struct{}, bool, error) {
+func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx context.Context, agentID, sessionID, afterID string, expectedRollbackGen uint64, ownClaims map[string]claimedDeliveryTarget, messageIDs []string, mode string, claimOnly, deferUnregister bool) (map[string]struct{}, map[string]claimedDeliveryTarget, map[string]struct{}, bool, <-chan struct{}, bool, error) {
 	if s == nil || s.readOnly || len(messageIDs) == 0 {
 		return nil, nil, nil, true, nil, false, nil
 	}
@@ -3204,7 +3224,7 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx cont
 				return
 			}
 			if claimOnly && afterID != "" {
-				if waitCh := s.earlierInFlightClaimWaitChLocked(canonSessionLower, aliasLowers, afterID, id); waitCh != nil {
+				if waitCh := s.earlierInFlightClaimWaitChLocked(canonSessionLower, aliasLowers, afterID, id, ownClaims); waitCh != nil {
 					blockedWaitCh = waitCh
 					continue
 				}
@@ -3305,7 +3325,7 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx cont
 			claimedTargets = nil
 			failed = nil
 			cancelErr = ctx.Err()
-		} else if claimOnly && len(claimedTargets) > 0 {
+		} else if !deferUnregister && claimOnly && len(claimedTargets) > 0 {
 			s.mu.Lock()
 			s.unregisterInFlightClaimsLocked(claimedTargets)
 			s.mu.Unlock()
@@ -3364,23 +3384,29 @@ func (s *Service) unregisterInFlightClaimsLocked(targets map[string]claimedDeliv
 	}
 }
 
-func (s *Service) earlierInFlightClaimWaitChLocked(canonSessionLower string, aliasLowers map[string]struct{}, afterID, candidateID string) <-chan struct{} {
+func (s *Service) earlierInFlightClaimWaitChLocked(canonSessionLower string, aliasLowers map[string]struct{}, afterID, candidateID string, ownClaims map[string]claimedDeliveryTarget) <-chan struct{} {
 	if afterID == "" || len(s.inFlightClaims) == 0 {
 		return nil
 	}
 	checkTarget := func(target claimedDeliveryTarget) <-chan struct{} {
-		for id := range s.inFlightClaims[target] {
-			if id > afterID && id < candidateID {
-				if s.inFlightWaitCh == nil {
-					s.inFlightWaitCh = make(map[claimedDeliveryTarget]chan struct{})
-				}
-				ch := s.inFlightWaitCh[target]
-				if ch == nil {
-					ch = make(chan struct{})
-					s.inFlightWaitCh[target] = ch
-				}
-				return ch
+		for id, count := range s.inFlightClaims[target] {
+			if id <= afterID || id >= candidateID {
+				continue
 			}
+			if count == 1 {
+				if ownTarget, isOwn := ownClaims[id]; isOwn && ownTarget == target {
+					continue
+				}
+			}
+			if s.inFlightWaitCh == nil {
+				s.inFlightWaitCh = make(map[claimedDeliveryTarget]chan struct{})
+			}
+			ch := s.inFlightWaitCh[target]
+			if ch == nil {
+				ch = make(chan struct{})
+				s.inFlightWaitCh[target] = ch
+			}
+			return ch
 		}
 		return nil
 	}

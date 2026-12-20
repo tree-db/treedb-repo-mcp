@@ -13868,3 +13868,220 @@ func TestWaitForMessages_UnrelatedIdleWaiterDoesNotWakeOnSuccessfulClaim(t *test
 		t.Fatal("timed out waiting for idle waiter cancellation")
 	}
 }
+
+func TestWaitForMessages_SSEDisconnectBeforeWritePreservesCursorRecovery(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-ssed"
+	const sessID = "session-ssed-0001"
+	ctx := context.Background()
+
+	seed, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-ssed", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	// Subscribe with dashboard SSE semantics (DeferMarkDelivered + transport="sse").
+	sub, unsub, err := svc.SubscribeSessionWithOptions(SubscribeSessionOptions{
+		AgentID:            agentID,
+		Transport:          "sse",
+		SessionID:          sessID,
+		Repo:               repo,
+		DeferMarkDelivered: true,
+	})
+	if err != nil {
+		t.Fatalf("SubscribeSessionWithOptions: %v", err)
+	}
+
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-ssed", ToAgentID: agentID, Repo: repo, Subject: "unread-live", Body: "must-recover",
+	})
+	if err != nil {
+		unsub()
+		t.Fatalf("SendMessage msg: %v", err)
+	}
+
+	// Message entered sub.Ch; simulate SSE disconnect BEFORE writing/marking delivered.
+	select {
+	case got := <-sub.Ch:
+		if got.ID != msg.ID {
+			unsub()
+			t.Fatalf("expected %s on sub.Ch, got %s", msg.ID, got.ID)
+		}
+	case <-time.After(2 * time.Second):
+		unsub()
+		t.Fatal("timed out waiting for SSE push enqueue")
+	}
+	unsub()
+
+	// Subsequent cursor-based WaitForMessages MUST recover the unread message.
+	res, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: seed.ID,
+		Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("WaitForMessages: %v", err)
+	}
+	if res.TimedOut || len(res.Messages) != 1 || res.Messages[0].ID != msg.ID {
+		t.Fatalf("expected cursor WaitForMessages to recover %s after SSE disconnect before write, got %+v", msg.ID, res)
+	}
+}
+
+func TestWaitForMessages_PartialFirstPassStaysInFlightUntilRetryCompletes(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-pfp"
+	const sessID = "session-pfp-0001"
+	ctx := context.Background()
+
+	seed, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-pfp", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-pfp", ToAgentID: agentID, Repo: repo, Subject: "m1", Body: "m1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage m1: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-pfp", ToAgentID: agentID, Repo: repo, Subject: "m2", Body: "m2",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage m2: %v", err)
+	}
+
+	// Pass 1 claims msg1, fails transiently on msg2, and blocks in flushManagerOnlyUnlocked
+	// on svc.flushMu. Pass 2 retries msg2 while waiter A's msg1 claim MUST stay
+	// registered in-flight so waiter B (with cursor AfterID=seed.ID) cannot skip msg1.
+	var failMsg2Once atomic.Bool
+	failMsg2Once.Store(true)
+	svc.markDeliveredPutFn = func(key, raw []byte) error {
+		if string(key) == msg2.ID && failMsg2Once.CompareAndSwap(true, false) {
+			return errors.New("transient put failure on msg2")
+		}
+		return svc.putDoc(svc.msgCol, key, raw)
+	}
+
+	svc.flushMu.Lock()
+	ctxA, cancelA := context.WithCancel(ctx)
+	errACh := make(chan error, 1)
+	go func() {
+		_, wErr := svc.WaitForMessages(ctxA, WaitMessagesOptions{
+			AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: seed.ID,
+			Transport: "mcp-wait", Limit: 2, MarkDelivered: true, Timeout: 3 * time.Second,
+		})
+		errACh <- wErr
+	}()
+
+	// Wait until pass 1 registered msg1 in inFlightClaims and blocked on flushMu.
+	deadline := time.Now().Add(2 * time.Second)
+	inFlight1 := false
+	for time.Now().Before(deadline) {
+		svc.mu.RLock()
+		inFlight1 = svc.inFlightClaims[claimedDeliveryTarget{sessionKey: sessID}][msg1.ID] > 0
+		svc.mu.RUnlock()
+		if inFlight1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !inFlight1 {
+		svc.flushMu.Unlock()
+		cancelA()
+		t.Fatal("timed out waiting for pass 1 msg1 in-flight claim before flush")
+	}
+
+	// Start waiter B while A is still in-flight (pass 1 flush).
+	resBCh := make(chan WaitMessagesResult, 1)
+	errBCh := make(chan error, 1)
+	go func() {
+		res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: seed.ID,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 3 * time.Second,
+		})
+		errBCh <- wErr
+		resBCh <- res
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case premature := <-resBCh:
+		svc.flushMu.Unlock()
+		cancelA()
+		t.Fatalf("waiter B skipped past in-flight partial claim msg1 (%s): got %+v", msg1.ID, premature)
+	default:
+	}
+
+	// Swap markDeliveredPutFn to pause pass 2 retry on msg2, then release pass 1's flush.
+	retryEntered := make(chan struct{})
+	releaseRetry := make(chan struct{})
+	var retryOnce atomic.Bool
+	retryOnce.Store(true)
+	var inFlightDuringRetry atomic.Bool
+	svc.mu.Lock()
+	svc.markDeliveredPutFn = func(key, raw []byte) error {
+		if string(key) == msg2.ID && retryOnce.CompareAndSwap(true, false) {
+			// Already holds s.lockWrite() (s.mu.Lock()); inspect inFlightClaims directly.
+			if svc.inFlightClaims[claimedDeliveryTarget{sessionKey: sessID}][msg1.ID] > 0 {
+				inFlightDuringRetry.Store(true)
+			}
+			close(retryEntered)
+			<-releaseRetry
+		}
+		return svc.putDoc(svc.msgCol, key, raw)
+	}
+	svc.mu.Unlock()
+	svc.flushMu.Unlock()
+
+	select {
+	case <-retryEntered:
+	case <-time.After(2 * time.Second):
+		close(releaseRetry)
+		cancelA()
+		t.Fatal("timed out waiting for pass 2 retry put")
+	}
+
+	if !inFlightDuringRetry.Load() {
+		close(releaseRetry)
+		cancelA()
+		t.Fatalf("expected msg1 (%s) to remain in inFlightClaims during pass 2 retry", msg1.ID)
+	}
+
+	// Cancel A during pass 2 -> A rolls back msg1 (and msg2) atomically; B receives msg1.
+	cancelA()
+	close(releaseRetry)
+
+	select {
+	case errA := <-errACh:
+		if !errors.Is(errA, context.Canceled) {
+			t.Fatalf("expected waiter A context.Canceled, got %v", errA)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waiter A")
+	}
+
+	var resB WaitMessagesResult
+	select {
+	case resB = <-resBCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waiter B after retry cancel")
+	}
+	if errB := <-errBCh; errB != nil {
+		t.Fatalf("WaitForMessages B: %v", errB)
+	}
+	if resB.TimedOut || len(resB.Messages) != 1 || resB.Messages[0].ID != msg1.ID {
+		t.Fatalf("expected waiter B to receive rolled-back msg1 (%s), got %+v", msg1.ID, resB)
+	}
+}
