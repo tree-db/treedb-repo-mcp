@@ -441,3 +441,61 @@ func TestPRGateMCPTool_ConcurrentSwapStoreNoRace(t *testing.T) {
 		}
 	}
 }
+
+func TestPRGateMCPTool_HandleMessageConcurrentSwapStoreNoDeadlock(t *testing.T) {
+	openStore := func(name string) *store.Store {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), name)
+		cfg := config.Config{
+			RepoDir:    t.TempDir(),
+			DataDir:    dir,
+			GitHubRepo: "tree-db/treedb-repo-mcp",
+		}
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatalf("store.Open(%s): %v", name, err)
+		}
+		return st
+	}
+
+	srv := mcpserver.New(openStore("init"), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 15; i++ {
+			req, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      i + 1,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name": "pr_gate",
+					"arguments": map[string]any{
+						"action":     "watch",
+						"repo":       "tree-db/treedb-repo-mcp",
+						"pr":         900 + i,
+						"agent_id":   "agent-deadlock",
+						"session_id": "session-deadlock-0001",
+					},
+				},
+			})
+			if _, err := srv.HandleMessage(ctx, req); err != nil {
+				t.Errorf("HandleMessage(%d): %v", i, err)
+				return
+			}
+		}
+	}()
+
+	for i := 0; i < 5; i++ {
+		if err := srv.SwapStore(openStore("swap")); err != nil {
+			t.Fatalf("SwapStore(%d): %v", i, err)
+		}
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("deadlock detected between HandleMessage(pr_gate) and SwapStore")
+	}
+}

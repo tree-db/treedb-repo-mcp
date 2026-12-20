@@ -140,9 +140,10 @@ func (s *Server) resolvePRGateRepo(raw string) string {
 	return trimmed
 }
 
-// PRGateWatcher returns the server's active *coord.PRGateWatcher, lazily
-// initializing it against activeCoord and any shared GitHubQuotaGovernor.
-func (s *Server) PRGateWatcher() (*coord.PRGateWatcher, error) {
+// prGateWatcherLocked returns the server's active *coord.PRGateWatcher while
+// the caller already holds s.runtimeMu.RLock() (e.g. inside dispatchTool),
+// avoiding recursive runtimeMu.RLock() acquisition that deadlocks against SwapStore.
+func (s *Server) prGateWatcherLocked() (*coord.PRGateWatcher, error) {
 	if s == nil {
 		return nil, fmt.Errorf("mcpserver: server is nil")
 	}
@@ -154,7 +155,7 @@ func (s *Server) PRGateWatcher() (*coord.PRGateWatcher, error) {
 	}
 	s.prGateMu.Unlock()
 
-	coordSvc, err := s.activeCoordSafe()
+	coordSvc, err := s.activeCoord()
 	if err != nil {
 		return nil, err
 	}
@@ -168,6 +169,17 @@ func (s *Server) PRGateWatcher() (*coord.PRGateWatcher, error) {
 		s.prGate = coord.NewPRGateWatcher(coordSvc, cfg)
 	}
 	return s.prGate, nil
+}
+
+// PRGateWatcher returns the server's active *coord.PRGateWatcher, lazily
+// initializing it against activeCoord and any shared GitHubQuotaGovernor.
+func (s *Server) PRGateWatcher() (*coord.PRGateWatcher, error) {
+	if s == nil {
+		return nil, fmt.Errorf("mcpserver: server is nil")
+	}
+	s.runtimeMu.RLock()
+	defer s.runtimeMu.RUnlock()
+	return s.prGateWatcherLocked()
 }
 
 // StartPRGatePoller configures and runs the coalesced batched-GraphQL PR-gate
@@ -196,11 +208,13 @@ func (s *Server) handlePRGateTool(ctx context.Context, args []byte) toolCallResu
 	if err := decodePRGateParams(args, &params); err != nil {
 		return errToolResult("invalid arguments for pr_gate: " + err.Error())
 	}
-	w, err := s.PRGateWatcher()
+	// dispatchTool already holds s.runtimeMu.RLock(); call the locked helpers
+	// directly so a concurrent SwapStore waiting for Lock() can never deadlock.
+	w, err := s.prGateWatcherLocked()
 	if err != nil {
 		return errToolResult(err.Error())
 	}
-	coordSvc, _ := s.activeCoordSafe()
+	coordSvc, _ := s.activeCoord()
 	meta := agentMetaFromContext(ctx)
 	repo := strings.TrimSpace(params.Repo)
 	if repo != "" {

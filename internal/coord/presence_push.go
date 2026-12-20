@@ -2640,12 +2640,14 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 		explicitReqSess = strings.ToLower(strings.TrimSpace(sessionID))
 	}
 	var undelivered []MessageRecord
+	skippedSessionPinned := false
 	for _, m := range candidates {
 		if m.ExpiresAt > 0 && nowUnix > m.ExpiresAt {
 			continue
 		}
 		if targetSess := strings.ToLower(strings.TrimSpace(m.ToSessionID)); targetSess != "" {
 			if explicitReqSess == "" || explicitReqSess != targetSess {
+				skippedSessionPinned = true
 				continue
 			}
 		}
@@ -2695,10 +2697,10 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 	// remain AND the read + atomic delivery claim completed without errors.
 	if !hasMore && readComplete && claimComplete {
 		s.presence.piggyMu.Lock()
-		if canonSessionLower != "" {
+		if canonSessionLower != "" && !(explicitReqSess == "" && skippedSessionPinned) {
 			s.presence.setPiggySeqLocked(sessionMarkerKey(canonSessionLower), curSeq)
 		}
-		if canonSessionLower == "" || fastPiggyKey == low {
+		if (canonSessionLower == "" || fastPiggyKey == low) && !skippedSessionPinned {
 			s.presence.setPiggySeqLocked(low, curSeq)
 		}
 		s.presence.piggyMu.Unlock()

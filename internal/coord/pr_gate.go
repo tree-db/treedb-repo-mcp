@@ -249,6 +249,7 @@ type prGateTarget struct {
 	owner string
 	name  string
 	pr    int
+	entry *prGateWatchEntry
 }
 
 // PRGateWatcher coalesces watches for multiple (repo, pr) pairs across agents
@@ -447,6 +448,7 @@ func (w *PRGateWatcher) pruneExpiredLocked(nowUnix int64) {
 		for sk, sub := range entry.subscribers {
 			if sub.ExpiresAt <= nowUnix {
 				delete(entry.subscribers, sk)
+				delete(entry.subGens, sk)
 			}
 		}
 		if len(entry.subscribers) == 0 || entry.expiresAt <= nowUnix {
@@ -1116,6 +1118,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			owner: entry.owner,
 			name:  entry.name,
 			pr:    entry.pr,
+			entry: entry,
 		})
 	}
 	w.mu.Unlock()
@@ -1147,6 +1150,10 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			end = len(targets)
 		}
 		chunk := targets[start:end]
+		targetByKey := make(map[string]*prGateWatchEntry, len(chunk))
+		for _, t := range chunk {
+			targetByKey[t.key] = t.entry
+		}
 		batchRes, queryErr := w.executeBatchQuery(ctx, endpoint, client, token, gov, chunk)
 		if queryErr != nil {
 			hadPartialErr = true
@@ -1157,7 +1164,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			w.mu.Lock()
 			w.lastError = errMsg
 			for _, t := range chunk {
-				if entry, ok := w.watches[t.key]; ok {
+				if entry, ok := w.watches[t.key]; ok && entry == t.entry {
 					entry.lastError = errMsg
 				}
 			}
@@ -1189,7 +1196,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		if len(batchRes.failedTargets) > 0 || batchRes.globalErr != "" {
 			hadPartialErr = true
 			for key, msg := range batchRes.failedTargets {
-				if entry, ok := w.watches[key]; ok {
+				if entry, ok := w.watches[key]; ok && entry == targetByKey[key] {
 					entry.lastError = msg
 				}
 			}
@@ -1214,7 +1221,9 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		for _, st := range batchRes.states {
 			key := strings.ToLower(st.Repo) + "#" + strconv.Itoa(st.PR)
 			entry, ok := w.watches[key]
-			if !ok {
+			// Ignore results for watches that were unwatched and recreated while
+			// the GraphQL request was in flight.
+			if !ok || entry != targetByKey[key] {
 				continue
 			}
 			if _, failed := batchRes.failedTargets[key]; failed {
@@ -1628,6 +1637,10 @@ func (w *PRGateWatcher) executeBatchQuery(
 	// an earlier pagination failure never leaves later truncated connections looking complete.
 	for i := range states {
 		p := pages[i]
+		if p.commitOIDMismatch {
+			states[i].ChecksIncomplete = true
+			res.failedTargets[p.target.key] = "commit oid mismatch against headRefOid on initial page"
+		}
 		if p.threadsHasNext && p.threadsCursor != "" {
 			states[i].UnresolvedThreadsIncomplete = true
 		}
@@ -1723,16 +1736,17 @@ func (w *PRGateWatcher) executeBatchQuery(
 }
 
 type prGateNodePageState struct {
-	target          prGateTarget
-	threadsHasNext  bool
-	threadsCursor   string
-	checksHasNext   bool
-	checksCursor    string
-	commentsHasPrev bool
-	commentsCursor  string
-	comments        []prGateComment
-	pendingSet      map[string]struct{}
-	failedSet       map[string]struct{}
+	target            prGateTarget
+	threadsHasNext    bool
+	threadsCursor     string
+	checksHasNext     bool
+	checksCursor      string
+	commitOIDMismatch bool
+	commentsHasPrev   bool
+	commentsCursor    string
+	comments          []prGateComment
+	pendingSet        map[string]struct{}
+	failedSet         map[string]struct{}
 }
 
 func sortedSetKeys(m map[string]struct{}) []string {
@@ -2174,6 +2188,7 @@ func parsePRGateNode(target prGateTarget, prVal []byte) (PRGateState, prGateNode
 	}
 	var scratch []byte
 	var comments []prGateComment
+	var commitsVal []byte
 	pages := prGateNodePageState{
 		target:     target,
 		pendingSet: make(map[string]struct{}),
@@ -2208,7 +2223,7 @@ func parsePRGateNode(target prGateTarget, prVal []byte) (PRGateState, prGateNode
 			}
 		case "commits":
 			if dt == jsonparser.Object {
-				pages.checksHasNext, pages.checksCursor = parsePRGateCommits(val, &st, pages.pendingSet, pages.failedSet)
+				commitsVal = jsoncodec.RawValue(val, dt)
 			}
 		case "reviewThreads":
 			if dt == jsonparser.Object {
@@ -2223,6 +2238,12 @@ func parsePRGateNode(target prGateTarget, prVal []byte) (PRGateState, prGateNode
 		return nil
 	})
 
+	// Decode commits AFTER headRefOid regardless of JSON key ordering so commit.oid
+	// is always compared against headRefOid.
+	if len(commitsVal) > 0 {
+		pages.checksHasNext, pages.checksCursor, pages.commitOIDMismatch = parsePRGateCommits(commitsVal, &st, pages.pendingSet, pages.failedSet)
+	}
+
 	st.PendingChecks = sortedSetKeys(pages.pendingSet)
 	st.FailedChecks = sortedSetKeys(pages.failedSet)
 	if st.RollupState == "" {
@@ -2235,10 +2256,11 @@ func parsePRGateNode(target prGateTarget, prVal []byte) (PRGateState, prGateNode
 	return st, pages
 }
 
-func parsePRGateCommits(commitsVal []byte, st *PRGateState, pendingSet, failedSet map[string]struct{}) (bool, string) {
+func parsePRGateCommits(commitsVal []byte, st *PRGateState, pendingSet, failedSet map[string]struct{}) (bool, string, bool) {
 	var scratch []byte
 	hasNext := false
 	endCursor := ""
+	oidMismatch := false
 	_ = jsoncodec.DecodeObject(commitsVal, func(key, val []byte, dt jsonparser.ValueType) error {
 		if string(key) != "nodes" || dt != jsonparser.Array {
 			return nil
@@ -2251,28 +2273,43 @@ func parsePRGateCommits(commitsVal []byte, st *PRGateState, pendingSet, failedSe
 				if string(nk) != "commit" || nvdt != jsonparser.Object {
 					return nil
 				}
+				var commitOID string
+				var rollupVal []byte
 				_ = jsoncodec.DecodeObject(nv, func(ck, cv []byte, cvdt jsonparser.ValueType) error {
 					switch string(ck) {
 					case "oid":
-						if st.HeadSHA == "" {
-							if s, err := jsoncodec.String(cv, cvdt, &scratch); err == nil {
-								st.HeadSHA = strings.ToLower(strings.TrimSpace(s))
-							}
+						if s, err := jsoncodec.String(cv, cvdt, &scratch); err == nil {
+							commitOID = strings.ToLower(strings.TrimSpace(s))
 						}
 					case "statusCheckRollup":
 						if cvdt == jsonparser.Object {
-							hasNext, endCursor = parsePRGateRollup(cv, st, pendingSet, failedSet)
+							rollupVal = cv
 						}
 					}
 					return nil
 				})
+				if st.HeadSHA == "" && commitOID != "" {
+					st.HeadSHA = commitOID
+				}
+				if st.HeadSHA != "" && commitOID != "" && !strings.EqualFold(st.HeadSHA, commitOID) {
+					// Initial-page commit oid disagrees with headRefOid; discard
+					// the mismatched rollup instead of attributing checks to the wrong commit.
+					st.ChecksIncomplete = true
+					oidMismatch = true
+					hasNext = false
+					endCursor = ""
+					return nil
+				}
+				if len(rollupVal) > 0 {
+					hasNext, endCursor = parsePRGateRollup(rollupVal, st, pendingSet, failedSet)
+				}
 				return nil
 			})
 			return nil
 		})
 		return nil
 	})
-	return hasNext, endCursor
+	return hasNext, endCursor, oidMismatch
 }
 
 func parsePRGateRollup(rollupVal []byte, st *PRGateState, pendingSet, failedSet map[string]struct{}) (bool, string) {

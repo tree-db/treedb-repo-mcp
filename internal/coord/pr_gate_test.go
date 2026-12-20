@@ -2384,3 +2384,168 @@ func TestPRGateWatcher_RetryQueueReplacesOlderSnapshotWithNewerSeq(t *testing.T)
 		t.Fatalf("expected single retry item with newest CLEAN snapshot, got %+v", got)
 	}
 }
+
+func TestPRGateWatcher_SessionlessPiggybackDoesNotSuppressPinnedMessage(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	sub, unsub, err := svc.SubscribeMessages("piggy-agent", "watch", "session-piggy-0001", "", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+
+	// Persist a session-pinned message (and drain live push so piggyback can deliver it).
+	if err := svc.sendPRGateMessage(ctx, "piggy-agent", "session-piggy-0001", "tree-db/treedb-repo-mcp", "pr:1", "pr-gate:1", "normal", "subj", `{"event":"pr_gate_update"}`); err != nil {
+		t.Fatalf("sendPRGateMessage: %v", err)
+	}
+	// Mark undelivered by simulating a sessionless piggyback call before explicit session connects.
+	// Insert a second pinned message when no live subscriber for session-piggy-0002 is open.
+	_ = drainSub(sub.Ch)
+	if err := svc.sendPRGateMessage(ctx, "piggy-agent", "session-piggy-0002", "tree-db/treedb-repo-mcp", "pr:2", "pr-gate:2", "normal", "subj2", `{"event":"pr_gate_update","pr":2}`); err != nil {
+		t.Fatalf("sendPRGateMessage 2: %v", err)
+	}
+
+	// Sessionless piggyback must NOT receive the pinned message AND must NOT advance the canonical watermark.
+	if got := svc.PopPiggybackMessagesForSession(ctx, "piggy-agent", "", 10); len(got) != 0 {
+		t.Fatalf("expected sessionless piggyback to receive 0 pinned messages, got %d", len(got))
+	}
+
+	// Explicit session-piggy-0002 piggyback must still receive its pinned message!
+	got := svc.PopPiggybackMessagesForSession(ctx, "piggy-agent", "session-piggy-0002", 10)
+	if len(got) != 1 || got[0].ToSessionID != "session-piggy-0002" {
+		t.Fatalf("expected explicit session piggyback to still receive pinned message, got %+v", got)
+	}
+}
+
+func TestPRGateWatcher_IgnoresInFlightResultForReplacedWatch(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     801,
+						"state":      "MERGED",
+						"headRefOid": "1111111111111111111111111111111111111111",
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{Endpoint: ts.URL + "/graphql", Token: "test-token", HTTPClient: ts.Client()})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 801, AgentID: "agent-old", SessionID: "session-old-0001"})
+
+	done := make(chan struct{})
+	go func() {
+		_ = w.PollOnce(ctx)
+		close(done)
+	}()
+
+	<-entered
+	// Replace the watch while the first GraphQL poll is in flight.
+	_, _ = w.Unwatch(ctx, PRGateUnwatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 801, AgentID: "agent-old", SessionID: "session-old-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 801, AgentID: "agent-new", SessionID: "session-new-0001"})
+	close(release)
+	<-done
+
+	// The new watch must NOT have been deleted or populated by the stale in-flight MERGED result.
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 801)
+	if st.Watch == nil || st.Watch.HasState {
+		t.Fatalf("expected replaced watch to remain intact without stale in-flight state, got %+v", st.Watch)
+	}
+}
+
+func TestPRGateWatcher_InitialPageOIDMismatchMarksChecksIncomplete(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     802,
+						"state":      "OPEN",
+						"headRefOid": "1111111111111111111111111111111111111111",
+						"commits": map[string]any{
+							"nodes": []any{
+								map[string]any{
+									"commit": map[string]any{
+										"oid": "9999999999999999999999999999999999999999",
+										"statusCheckRollup": map[string]any{
+											"state": "FAILURE",
+											"contexts": map[string]any{
+												"nodes": []any{
+													map[string]any{"__typename": "CheckRun", "name": "wrong-commit-check", "status": "COMPLETED", "conclusion": "FAILURE"},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{Endpoint: ts.URL + "/graphql", Token: "test-token", HTTPClient: ts.Client()})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 802, AgentID: "agent-init-oid", SessionID: "session-init-oid-01"})
+
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected error on initial-page commit OID mismatch")
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 802)
+	ls := st.Watch.LastState
+	if ls == nil || !ls.ChecksIncomplete || len(ls.FailedChecks) != 0 {
+		t.Fatalf("expected mismatched initial-page rollup discarded and checks_incomplete=true, got %+v", ls)
+	}
+}
+
+func TestPRGateWatcher_PruneExpiredCleansSubGens(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 7, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{NowFn: nowFn})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 803, AgentID: "agent-short", SessionID: "session-short-0001", TTLSec: 60})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 803, AgentID: "agent-long", SessionID: "session-long-0002", TTLSec: 600})
+
+	nowMu.Lock()
+	curNow = curNow.Add(120 * time.Second)
+	nowMu.Unlock()
+
+	_, _ = w.Status("tree-db/treedb-repo-mcp", 803)
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#803"]
+	subCount := len(entry.subscribers)
+	genCount := len(entry.subGens)
+	w.mu.Unlock()
+	if subCount != 1 || genCount != 1 {
+		t.Fatalf("expected expired subGen pruned alongside subscriber, got subs=%d subGens=%d", subCount, genCount)
+	}
+}
