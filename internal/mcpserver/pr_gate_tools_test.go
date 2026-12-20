@@ -722,4 +722,45 @@ func TestPRGateMCPTool_OmitsEphemeralMCPSessionID(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "--session-id mcp_") {
 		t.Fatalf("expected offline watcher nudge to omit mcp_ session id, got: %s", rec.Body.String())
 	}
+
+	// Explicitly supplied args.session_id must be preserved verbatim.
+	reqExplicit, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "pr_gate",
+			"arguments": map[string]any{
+				"action":     "watch",
+				"repo":       "tree-db/treedb-repo-mcp",
+				"pr":         656,
+				"agent_id":   "agent-ephem",
+				"session_id": "mcp_explicit12345678",
+			},
+		},
+	})
+	httpReqExp := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(reqExplicit))
+	httpReqExp.Header.Set("Content-Type", "application/json")
+	httpReqExp.Header.Set("X-Agent-Id", "agent-ephem")
+	recExp := httptest.NewRecorder()
+	srv.ServeHTTP(recExp, httpReqExp)
+
+	var respExp struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recExp.Body.Bytes(), &respExp); err != nil || respExp.Result.IsError || len(respExp.Result.Content) == 0 {
+		t.Fatalf("watch with explicit mcp_ session_id failed: err=%v raw=%s", err, recExp.Body.String())
+	}
+	var watchExp coord.PRGateWatchResult
+	if err := json.Unmarshal([]byte(respExp.Result.Content[0].Text), &watchExp); err != nil {
+		t.Fatalf("unmarshal explicit watch result: %v", err)
+	}
+	if len(watchExp.Watch.Subscribers) != 1 || watchExp.Watch.Subscribers[0].SessionID != "mcp_explicit12345678" {
+		t.Fatalf("expected explicit session_id preserved, got %+v", watchExp.Watch.Subscribers)
+	}
 }

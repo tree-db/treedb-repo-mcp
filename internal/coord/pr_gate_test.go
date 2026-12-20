@@ -4708,3 +4708,126 @@ func TestPRGateWatcher_SharedSessionRetrySurvivesOriginatingAliasUnwatch(t *test
 		t.Fatalf("expected retry delivered via remaining alias-b sharing session, got %d", delivered.Load())
 	}
 }
+
+func TestPRGateWatcher_PrimaryGraphQLExhaustionDoesNotBlockQuotaGovernor(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 9, 48, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	gov := &fakeQuotaObserver{nowFn: nowFn}
+	var secondary atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !secondary.Load() {
+			// Primary GraphQL exhaustion (403 + X-RateLimit-Remaining: 0, no Retry-After / secondary msg).
+			w.Header().Set("X-RateLimit-Resource", "graphql")
+			w.Header().Set("X-RateLimit-Limit", "5000")
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(curNow.Add(15*time.Minute).Unix(), 10))
+			http.Error(w, "API rate limit already exceeded for user", http.StatusForbidden)
+			return
+		}
+		// Secondary/abuse limit MUST notify shared governor.
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "You have exceeded a secondary rate limit.", http.StatusForbidden)
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:      ts.URL + "/graphql",
+		Token:         "test-token",
+		HTTPClient:    ts.Client(),
+		QuotaObserver: gov,
+		NowFn:         nowFn,
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 998, AgentID: "agent-pri", SessionID: "session-pri-0001"})
+
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected error on primary GraphQL exhaustion")
+	}
+	gov.mu.Lock()
+	callsAfterPrimary := gov.observedCalls
+	gov.mu.Unlock()
+	if callsAfterPrimary != 0 {
+		t.Fatalf("expected primary GraphQL exhaustion NOT forwarded to shared REST quota governor, got %d calls", callsAfterPrimary)
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 998)
+	if st.ThrottleState != "rate_limited" {
+		t.Fatalf("expected PRGateWatcher itself rate_limited, got %+v", st)
+	}
+
+	// Advance past primary reset; secondary limit MUST notify shared governor.
+	nowMu.Lock()
+	curNow = curNow.Add(16 * time.Minute)
+	nowMu.Unlock()
+	secondary.Store(true)
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected error on secondary rate limit")
+	}
+	gov.mu.Lock()
+	callsAfterSecondary := gov.observedCalls
+	gov.mu.Unlock()
+	if callsAfterSecondary != 1 {
+		t.Fatalf("expected secondary rate limit forwarded to shared quota governor (1 call), got %d", callsAfterSecondary)
+	}
+}
+
+func TestPRGateWatcher_ExpiredSharedSessionRetryNotRevivedByNewWatch(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 9, 48, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	var delivered atomic.Int32
+
+	w := NewPRGateWatcher(svc, PRGateConfig{NowFn: nowFn})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, _ string) error {
+		if shouldFail.Load() {
+			return errors.New("transient notify failure")
+		}
+		delivered.Add(1)
+		return nil
+	}
+
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 999, AgentID: "alias-a", SessionID: "session-ep-0001", TTLSec: 60})
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#999"]
+	sub := PRGateSubscriber{AgentID: "alias-a", SessionID: "session-ep-0001", ExpiresAt: curNow.Unix() + 60}
+	items := w.makePendingItems(curNow, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 999, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{sub}, false)
+	w.mu.Unlock()
+
+	// Delivery fails -> queued with expiresAt = t0+60 and epoch 1.
+	w.deliverImmediate(ctx, items)
+
+	// Advance past alias-a expiry, then alias-b registers a fresh watch (epoch 2).
+	nowMu.Lock()
+	curNow = curNow.Add(61 * time.Second)
+	nowMu.Unlock()
+	if _, err := w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 999, AgentID: "alias-b", SessionID: "session-ep-0001", TTLSec: 3600}); err != nil {
+		t.Fatalf("Watch alias-b: %v", err)
+	}
+
+	// Recovery flush MUST drop alias-a's expired retry instead of reviving it under alias-b.
+	shouldFail.Store(false)
+	w.flushPendingNotifications(ctx)
+	if delivered.Load() != 0 {
+		t.Fatalf("expected expired shared-session retry dropped without revival, got %d deliveries", delivered.Load())
+	}
+}

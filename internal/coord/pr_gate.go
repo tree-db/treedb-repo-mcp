@@ -233,6 +233,7 @@ type prGateWatchEntry struct {
 	pr               int
 	subscribers      map[prGateSubscriberKey]PRGateSubscriber
 	subGens          map[prGateSubscriberKey]uint64
+	sessionEpochs    map[string]uint64
 	hasState         bool
 	terminalNotified bool
 	lastState        PRGateState
@@ -265,6 +266,7 @@ type prGatePendingItem struct {
 	state        PRGateState
 	stateSeq     uint64
 	subGen       uint64
+	sessionEpoch uint64
 	sub          PRGateSubscriber
 	terminal     bool
 	attempts     int
@@ -299,6 +301,7 @@ type PRGateWatcher struct {
 	deliveredSeq        map[prGateDeliveryKey]uint64
 	stateSeq            uint64
 	subGen              uint64
+	sessEpoch           uint64
 	sendNotifyFn        func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error
 	tokenLookupFn       func() string
 	tokenLookupActive   bool
@@ -575,6 +578,19 @@ func (w *PRGateWatcher) pruneExpiredLocked(nowUnix int64) {
 			delete(w.watches, key)
 			continue
 		}
+		if len(entry.sessionEpochs) > 0 {
+			activeSess := make(map[string]struct{}, len(entry.subscribers))
+			for sk := range entry.subscribers {
+				if sk.sessionLower != "" {
+					activeSess[sk.sessionLower] = struct{}{}
+				}
+			}
+			for sess := range entry.sessionEpochs {
+				if _, ok := activeSess[sess]; !ok {
+					delete(entry.sessionEpochs, sess)
+				}
+			}
+		}
 		var maxExp int64
 		for _, sub := range entry.subscribers {
 			if sub.ExpiresAt > maxExp {
@@ -671,16 +687,17 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 			return PRGateWatchResult{}, fmt.Errorf("pr_gate watch limit reached (%d)", maxPRGateWatches)
 		}
 		entry = &prGateWatchEntry{
-			key:         key,
-			repo:        repo,
-			owner:       owner,
-			name:        name,
-			pr:          in.PR,
-			subscribers: make(map[prGateSubscriberKey]PRGateSubscriber),
-			subGens:     make(map[prGateSubscriberKey]uint64),
-			createdAt:   nowUnix,
-			updatedAt:   nowUnix,
-			expiresAt:   exp,
+			key:           key,
+			repo:          repo,
+			owner:         owner,
+			name:          name,
+			pr:            in.PR,
+			subscribers:   make(map[prGateSubscriberKey]PRGateSubscriber),
+			subGens:       make(map[prGateSubscriberKey]uint64),
+			sessionEpochs: make(map[string]uint64),
+			createdAt:     nowUnix,
+			updatedAt:     nowUnix,
+			expiresAt:     exp,
 		}
 		w.watches[key] = entry
 		created = true
@@ -691,6 +708,22 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 	}
 	if entry.subGens == nil {
 		entry.subGens = make(map[prGateSubscriberKey]uint64)
+	}
+	if entry.sessionEpochs == nil {
+		entry.sessionEpochs = make(map[string]uint64)
+	}
+	if sk.sessionLower != "" {
+		hasActiveSess := false
+		for osk, osub := range entry.subscribers {
+			if osk.sessionLower == sk.sessionLower && osub.ExpiresAt > nowUnix {
+				hasActiveSess = true
+				break
+			}
+		}
+		if !hasActiveSess {
+			w.sessEpoch++
+			entry.sessionEpochs[sk.sessionLower] = w.sessEpoch
+		}
 	}
 	if !subExists {
 		w.subGen++
@@ -1170,8 +1203,11 @@ func (w *PRGateWatcher) isActiveNonterminalSubLocked(item prGatePendingItem) boo
 		}
 	}
 	if sessLow != "" {
+		if item.sessionEpoch > 0 && entry.sessionEpochs[sessLow] != item.sessionEpoch {
+			return false
+		}
 		// A shared canonical-session retry stays eligible while any other
-		// active alias still holds (watchKey, sessionLower).
+		// active alias still holds (watchKey, sessionLower) in the same epoch.
 		for osk := range entry.subscribers {
 			if osk.sessionLower == sessLow && osk != sk {
 				return true
@@ -1314,17 +1350,18 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 			exp = nowUnix + DefaultPRGateTTLSec
 		}
 		out = append(out, prGatePendingItem{
-			key:        entry.key,
-			repo:       entry.repo,
-			pr:         entry.pr,
-			reasons:    append([]string(nil), reasons...),
-			reasonsKey: reasonsKey,
-			state:      st,
-			stateSeq:   seq,
-			subGen:     entry.subGens[sk],
-			sub:        sub,
-			terminal:   terminal,
-			expiresAt:  exp,
+			key:          entry.key,
+			repo:         entry.repo,
+			pr:           entry.pr,
+			reasons:      append([]string(nil), reasons...),
+			reasonsKey:   reasonsKey,
+			state:        st,
+			stateSeq:     seq,
+			subGen:       entry.subGens[sk],
+			sessionEpoch: entry.sessionEpochs[sessLow],
+			sub:          sub,
+			terminal:     terminal,
+			expiresAt:    exp,
 		})
 	}
 	return out
@@ -1339,22 +1376,27 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 	nowUnix := w.nowLocked().Unix()
 	batch := make([]prGatePendingItem, 0, len(w.pendingByKey))
 	for _, item := range w.pendingByKey {
+		if item.expiresAt <= nowUnix || item.attempts >= maxPRGateNotifyAttempts {
+			continue
+		}
 		if !item.terminal {
 			if entry, ok := w.watches[item.key]; ok {
 				sessLow := strings.ToLower(item.sub.SessionID)
 				if sessLow != "" {
-					var maxSubExp int64
-					found := false
-					for osk, osub := range entry.subscribers {
-						if osk.sessionLower == sessLow {
-							found = true
-							if osub.ExpiresAt > maxSubExp {
-								maxSubExp = osub.ExpiresAt
+					if item.sessionEpoch == 0 || entry.sessionEpochs[sessLow] == item.sessionEpoch {
+						var maxSubExp int64
+						found := false
+						for osk, osub := range entry.subscribers {
+							if osk.sessionLower == sessLow {
+								found = true
+								if osub.ExpiresAt > maxSubExp {
+									maxSubExp = osub.ExpiresAt
+								}
 							}
 						}
-					}
-					if found {
-						item.expiresAt = maxSubExp
+						if found {
+							item.expiresAt = maxSubExp
+						}
 					}
 				} else {
 					sk := prGateSubscriberKey{
@@ -1367,7 +1409,7 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 				}
 			}
 		}
-		if item.expiresAt > nowUnix && item.attempts < maxPRGateNotifyAttempts {
+		if item.expiresAt > nowUnix {
 			if item.stateSeq == 0 || w.deliveredSeq[w.deliveryKey(item)] < item.stateSeq {
 				batch = append(batch, item)
 			}
@@ -1805,6 +1847,26 @@ func cloneBackoffHeaders(hdr http.Header) http.Header {
 	return out
 }
 
+func isSecondaryPRGateRateLimit(status int, hdr http.Header, msg string) bool {
+	if status == http.StatusTooManyRequests {
+		return true
+	}
+	if hdr != nil && strings.TrimSpace(hdr.Get("Retry-After")) != "" {
+		return true
+	}
+	low := strings.ToLower(msg)
+	if strings.Contains(low, "secondary rate") || strings.Contains(low, "abuse detection") {
+		return true
+	}
+	// Primary GraphQL quota exhaustion (X-RateLimit-Remaining: 0 without
+	// Retry-After or secondary/abuse message) stays local to PRGateWatcher so
+	// unrelated REST operations with healthy core quota are not blocked.
+	if hdr != nil && strings.TrimSpace(hdr.Get("X-RateLimit-Remaining")) == "0" {
+		return false
+	}
+	return status == http.StatusForbidden && strings.Contains(low, "rate limit")
+}
+
 func (w *PRGateWatcher) recordRateLimit(status int, hdr http.Header, msg string, gov GitHubQuotaObserver) *PRGateRateLimitError {
 	w.mu.Lock()
 	now := w.nowLocked()
@@ -1815,8 +1877,8 @@ func (w *PRGateWatcher) recordRateLimit(status int, hdr http.Header, msg string,
 	w.rateLimitHits++
 	w.lastError = fmt.Sprintf("rate limited (HTTP %d) until %s", status, until.UTC().Format(time.RFC3339))
 	w.mu.Unlock()
-	if gov != nil {
-		// GraphQL secondary/primary rate-limit errors can arrive inside HTTP 200
+	if gov != nil && isSecondaryPRGateRateLimit(status, hdr, msg) {
+		// Secondary/abuse GraphQL rate limits can arrive inside HTTP 200
 		// payloads; normalize to 429 when observing so GitHubQuotaGovernor triggers
 		// shared backoff without touching REST core/search quota buckets.
 		obsStatus := status
