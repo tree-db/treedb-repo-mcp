@@ -1783,5 +1783,59 @@ func TestComputeWaitlistOfferRoutingExactAgentAndSessionID(t *testing.T) {
 		if err != nil || !acc.Accepted {
 			t.Fatalf("expected worker session accept to succeed, got err=%v res=%+v", err, acc)
 		}
+		if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+			LeaseID: pending[0].LeaseID, AgentID: "shared-coord", SessionID: "sess-shared-worker-11",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if pendingParent, _ := svc.ListComputeLeases(ctx, "host111", "shared-coord", "pending_ack"); len(pendingParent) > 0 {
+			if _, err := svc.DeclineComputeLease(ctx, ComputeDeclineInput{
+				LeaseID: pendingParent[0].LeaseID, AgentID: "shared-coord", SessionID: "sess-shared-parent-22",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	// Case C: Sibling session B connects AFTER session A's offer is created.
+	// Because offers always address canonical session_id directly, B's inbox
+	// must NOT see A's offer.
+	t.Run("late sibling session connects after offer", func(t *testing.T) {
+		held, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+			HostID: "host111", AgentID: "holder-c", Workload: "go-test-race",
+		})
+		if err != nil || !held.Acquired {
+			t.Fatalf("holder acquire failed: err=%v res=%+v", err, held)
+		}
+		qA, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+			HostID: "host111", AgentID: "shared-late", SessionID: "sess-late-a-11111111",
+			Workload: "go-test-race", WaitIfBusy: true,
+		})
+		if err != nil || !qA.Queued {
+			t.Fatalf("session A queue failed: err=%v res=%+v", err, qA)
+		}
+		if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+			LeaseID: held.Lease.LeaseID, AgentID: "holder-c",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Sibling session B connects ONLY after A's offer has already been persisted & sent.
+		if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+			AgentID: "shared-late", SessionID: "sess-late-b-22222222", Status: "working",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		inboxA, err := svc.Inbox(ctx, InboxOptions{AgentID: "shared-late", SessionID: "sess-late-a-11111111"})
+		if err != nil || len(inboxA.Messages) != 1 {
+			t.Fatalf("expected 1 inbox message for session A, got err=%v msgs=%+v", err, inboxA.Messages)
+		}
+		if inboxA.Messages[0].ToAgentID != "sess-late-a-11111111" {
+			t.Fatalf("expected ToAgentID=sess-late-a-11111111, got %q", inboxA.Messages[0].ToAgentID)
+		}
+		inboxB, err := svc.Inbox(ctx, InboxOptions{AgentID: "shared-late", SessionID: "sess-late-b-22222222"})
+		if err != nil || len(inboxB.Messages) != 0 {
+			t.Fatalf("expected 0 inbox messages for late sibling session B, got err=%v msgs=%+v", err, inboxB.Messages)
+		}
 	})
 }

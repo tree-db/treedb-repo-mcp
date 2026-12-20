@@ -242,111 +242,17 @@ func waiterSelectorMatches(w ComputeWaiterRecord, explicitHost string, allowHost
 		stringSlicesEqual(normalizeTags(w.RequireAnyTags), reqAnyTags)
 }
 
-// agentSharesCanonicalSessionLocked reports whether another canonical session
-// (distinct from sessionID) is currently observed for agentID across active
-// push subscriptions, presence, waiters, or open compute leases.
-// Caller must hold s.mu.Lock() or s.mu.RLock().
-func (s *Service) agentSharesCanonicalSessionLocked(agentID, sessionID string) bool {
-	agentLow := strings.ToLower(strings.TrimSpace(agentID))
-	sessLow := strings.ToLower(strings.TrimSpace(sessionID))
-	if agentLow == "" || !isCanonicalSessionID(sessLow) {
-		return false
-	}
-	if s.broker != nil {
-		bySess, _ := s.broker.identitySnapshot()
-		for otherSess, agents := range bySess {
-			if otherSess == sessLow {
-				continue
-			}
-			for _, low := range agents {
-				if low == agentLow {
-					return true
-				}
-			}
-		}
-	}
-	if s.presence != nil {
-		s.presence.cacheMu.Lock()
-		if entry, ok := s.presence.cache[agentLow]; ok {
-			otherSess := strings.ToLower(strings.TrimSpace(entry.rec.SessionID))
-			if isCanonicalSessionID(otherSess) && otherSess != sessLow {
-				s.presence.cacheMu.Unlock()
-				return true
-			}
-		}
-		s.presence.cacheMu.Unlock()
-	}
-	if s.presenceCol != nil && !s.closed {
-		if raw, err := doccodec.GetJSON(s.presenceCol, []byte(agentLow)); err == nil && len(raw) > 0 {
-			var rec AgentPresenceRecord
-			if DecodeAgentPresenceRecord(raw, &rec) == nil {
-				otherSess := strings.ToLower(strings.TrimSpace(rec.SessionID))
-				if isCanonicalSessionID(otherSess) && otherSess != sessLow {
-					return true
-				}
-			}
-		}
-	}
-	if s.computeWaiterCol != nil {
-		shared := false
-		_ = forEachDoc(s.computeWaiterCol, func(_, doc []byte) error {
-			var w ComputeWaiterRecord
-			if DecodeComputeWaiterRecord(doc, &w) != nil {
-				return nil
-			}
-			if !strings.EqualFold(strings.TrimSpace(w.AgentID), agentLow) {
-				return nil
-			}
-			otherSess := strings.ToLower(strings.TrimSpace(w.SessionID))
-			if isCanonicalSessionID(otherSess) && otherSess != sessLow {
-				shared = true
-				return errStopScan
-			}
-			return nil
-		})
-		if shared {
-			return true
-		}
-	}
-	if s.computeLeaseCol != nil {
-		shared := false
-		_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
-			var l ComputeLeaseRecord
-			if DecodeComputeLeaseRecord(doc, &l) != nil {
-				return nil
-			}
-			if l.State != "active" && l.State != "pending_ack" {
-				return nil
-			}
-			if !strings.EqualFold(strings.TrimSpace(l.HolderAgentID), agentLow) {
-				return nil
-			}
-			otherSess := strings.ToLower(strings.TrimSpace(l.HolderSessionID))
-			if isCanonicalSessionID(otherSess) && otherSess != sessLow {
-				shared = true
-				return errStopScan
-			}
-			return nil
-		})
-		if shared {
-			return true
-		}
-	}
-	return false
-}
-
 // waiterMessageTargetLocked selects the exact SendMessageInput.ToAgentID for a
-// compute scheduler notification. When agentID is shared across distinct
-// canonical sessions, it targets sessionID directly so SendMessage/pushBroker
-// deliver only to the requesting session without waking sibling sessions.
+// compute scheduler notification. When a canonical session_id is present, it
+// always targets sessionID directly so SendMessage/pushBroker isolate the
+// notification to that session — even if a sibling session sharing agentID
+// connects after the offer is created.
 // Caller must hold s.mu.Lock() or s.mu.RLock().
 func (s *Service) waiterMessageTargetLocked(agentID, sessionID string) string {
-	aid := strings.TrimSpace(agentID)
-	sid := strings.TrimSpace(sessionID)
-	if isCanonicalSessionID(sid) && s.agentSharesCanonicalSessionLocked(aid, sid) {
+	if sid := strings.TrimSpace(sessionID); isCanonicalSessionID(sid) {
 		return sid
 	}
-	return aid
+	return strings.TrimSpace(agentID)
 }
 
 func formatSessionHintFields(sessionID string) (meta, arg string) {
