@@ -626,6 +626,128 @@ func (s *Service) scanMessageIndexEqAfterLocked(indexName string, value any, aft
 	return out, truncated, true
 }
 
+func (s *Service) inboxCursorSeekLocked(
+	agentID string,
+	opts InboxOptions,
+	explicitReqSess string,
+	canonSessionLower string,
+	aliasLowers map[string]struct{},
+	repoKeys []string,
+	taskLower, threadLower, prioLower string,
+	unreadOnly bool,
+	afterID string,
+	nowUnix int64,
+	limit int,
+) (InboxResponse, bool, bool) {
+	if s.msgCol == nil {
+		return InboxResponse{}, false, false
+	}
+	reader, rErr := doccodec.NewReader(s.msgCol)
+	if rErr != nil {
+		return InboxResponse{}, false, false
+	}
+	defer func() { _ = reader.Close() }()
+
+	pageSize := limit * 4
+	if pageSize < 64 {
+		pageSize = 64
+	}
+	if pageSize > 512 {
+		pageSize = 512
+	}
+
+	var all []MessageRecord
+	unreadTotal := 0
+	complete := true
+	curAfterID := []byte(afterID)
+	s.stats.recordIndexed(ColAgentMessages, "primary_cursor")
+
+	for len(all) < limit {
+		var lastID []byte
+		more, err := s.msgCol.ScanDocumentsAfterFunc(curAfterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
+			lastID = append(lastID[:0], rec.ID...)
+			if len(rec.Document) == 0 {
+				return true, nil
+			}
+			doc, mErr := reader.JSON(rec.Document)
+			if mErr != nil {
+				complete = false
+				return true, nil
+			}
+			s.inboxDecodedCount.Add(1)
+			var msg MessageRecord
+			if DecodeMessageRecord(doc, &msg) != nil {
+				complete = false
+				return true, nil
+			}
+			if !opts.IncludeExpired && msg.ExpiresAt > 0 && nowUnix > msg.ExpiresAt {
+				return true, nil
+			}
+			if !messageMatchesSessionRequest(msg, explicitReqSess, canonSessionLower, aliasLowers) {
+				return true, nil
+			}
+			if len(repoKeys) > 0 && !(opts.IncludeEmptyRepo && strings.TrimSpace(msg.Repo) == "") && !s.repoMatchesKeys(msg.Repo, repoKeys) {
+				return true, nil
+			}
+			if taskLower != "" && strings.ToLower(msg.TaskRef) != taskLower {
+				return true, nil
+			}
+			if threadLower != "" && strings.ToLower(msg.ThreadID) != threadLower {
+				return true, nil
+			}
+			if prioLower != "" && strings.ToLower(msg.Priority) != prioLower {
+				return true, nil
+			}
+			unread := isUnreadForIdentity(msg, canonSessionLower, aliasLowers)
+			msg.Unread = unread
+			if unread {
+				unreadTotal++
+			}
+			if unreadOnly && !unread {
+				return true, nil
+			}
+			if msg.ID <= afterID {
+				return true, nil
+			}
+			if opts.UndeliveredOnly {
+				if isDeliveredForIdentity(msg, canonSessionLower, aliasLowers) {
+					return true, nil
+				}
+				if s.isPendingLiveDeliveredLocked(msg.ID, canonSessionLower, aliasLowers, nowUnix) || s.isInFlightClaimedLocked(msg.ID, canonSessionLower, aliasLowers) {
+					return true, nil
+				}
+			}
+			all = append(all, msg)
+			if len(all) >= limit {
+				return false, nil
+			}
+			return true, nil
+		})
+		if err != nil {
+			return InboxResponse{}, false, false
+		}
+		if len(all) >= limit || !more || len(lastID) == 0 || string(lastID) <= string(curAfterID) {
+			break
+		}
+		curAfterID = append(curAfterID[:0], lastID...)
+	}
+
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].CreatedAt != all[j].CreatedAt {
+			return all[i].CreatedAt < all[j].CreatedAt
+		}
+		return all[i].ID < all[j].ID
+	})
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	return InboxResponse{
+		AgentID:     agentID,
+		UnreadCount: unreadTotal,
+		Messages:    all,
+	}, true, complete
+}
+
 func (s *Service) inboxOldestFirstBoundedLocked(
 	agentID string,
 	opts InboxOptions,
@@ -639,6 +761,9 @@ func (s *Service) inboxOldestFirstBoundedLocked(
 	nowUnix int64,
 	limit int,
 ) (InboxResponse, bool, bool) {
+	if afterID != "" && s.msgCol != nil {
+		return s.inboxCursorSeekLocked(agentID, opts, explicitReqSess, canonSessionLower, aliasLowers, repoKeys, taskLower, threadLower, prioLower, unreadOnly, afterID, nowUnix, limit)
+	}
 	initChunk := limit * 2
 	if initChunk < 16 {
 		initChunk = 16

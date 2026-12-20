@@ -724,21 +724,8 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 		if len(w.watches) >= maxPRGateWatches {
 			return PRGateWatchResult{}, fmt.Errorf("pr_gate watch limit reached (%d)", maxPRGateWatches)
 		}
-		if len(w.pendingByKey)+len(w.pendingMarkerRepairs)+w.inFlightRetryCount >= maxPRGatePendingNotifies {
-			for k, p := range w.pendingByKey {
-				if p.expiresAt <= nowUnix || p.attempts >= maxPRGateNotifyAttempts {
-					delete(w.pendingByKey, k)
-				}
-			}
-			for k, p := range w.pendingMarkerRepairs {
-				msgExpired := p.pendingMarkerRec != nil && p.pendingMarkerRec.ExpiresAt > 0 && nowUnix > p.pendingMarkerRec.ExpiresAt
-				if p.attempts >= maxPRGateNotifyAttempts || msgExpired {
-					delete(w.pendingMarkerRepairs, k)
-				}
-			}
-			if len(w.pendingByKey)+len(w.pendingMarkerRepairs)+w.inFlightRetryCount >= maxPRGatePendingNotifies {
-				return PRGateWatchResult{}, fmt.Errorf("pr_gate pending notification retry limit reached (%d); retry after coordination store recovers", maxPRGatePendingNotifies)
-			}
+		if err := w.enforceRetryAdmissionLocked(nowUnix); err != nil {
+			return PRGateWatchResult{}, err
 		}
 		entry = &prGateWatchEntry{
 			key:           key,
@@ -757,8 +744,13 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 		created = true
 	}
 	_, subExists := entry.subscribers[sk]
-	if !subExists && len(entry.subscribers) >= maxPRGateSubsPerWatch {
-		return PRGateWatchResult{}, fmt.Errorf("pr_gate subscriber limit reached for %s (%d)", key, maxPRGateSubsPerWatch)
+	if !subExists {
+		if len(entry.subscribers) >= maxPRGateSubsPerWatch {
+			return PRGateWatchResult{}, fmt.Errorf("pr_gate subscriber limit reached for %s (%d)", key, maxPRGateSubsPerWatch)
+		}
+		if err := w.enforceRetryAdmissionLocked(nowUnix); err != nil {
+			return PRGateWatchResult{}, err
+		}
 	}
 	if entry.subGens == nil {
 		entry.subGens = make(map[prGateSubscriberKey]uint64)
@@ -1269,6 +1261,27 @@ func (w *PRGateWatcher) deliverImmediate(ctx context.Context, items []prGatePend
 	w.deliverNotificationBatch(ctx, items, sendFn, nowUnix, true, false)
 }
 
+func (w *PRGateWatcher) enforceRetryAdmissionLocked(nowUnix int64) error {
+	if len(w.pendingByKey)+len(w.pendingMarkerRepairs)+w.inFlightRetryCount < maxPRGatePendingNotifies {
+		return nil
+	}
+	for k, p := range w.pendingByKey {
+		if p.expiresAt <= nowUnix || p.attempts >= maxPRGateNotifyAttempts {
+			delete(w.pendingByKey, k)
+		}
+	}
+	for k, p := range w.pendingMarkerRepairs {
+		msgExpired := p.pendingMarkerRec != nil && p.pendingMarkerRec.ExpiresAt > 0 && nowUnix > p.pendingMarkerRec.ExpiresAt
+		if p.attempts >= maxPRGateNotifyAttempts || msgExpired {
+			delete(w.pendingMarkerRepairs, k)
+		}
+	}
+	if len(w.pendingByKey)+len(w.pendingMarkerRepairs)+w.inFlightRetryCount >= maxPRGatePendingNotifies {
+		return fmt.Errorf("pr_gate pending notification retry limit reached (%d); retry after coordination store recovers", maxPRGatePendingNotifies)
+	}
+	return nil
+}
+
 func (w *PRGateWatcher) deliverNotificationBatch(
 	ctx context.Context,
 	items []prGatePendingItem,
@@ -1276,9 +1289,9 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 	nowUnix int64,
 	checkTerminalExpiry bool,
 	isRetry bool,
-) {
+) bool {
 	if len(items) == 0 {
-		return
+		return false
 	}
 	var terminalRefKeys []prGateDeliveryKey
 	for i := range items {
@@ -1420,6 +1433,7 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 		}
 		w.mu.Unlock()
 	}
+	return len(failed) > 0
 }
 
 func pendingRecipientAgentLower(agentLower, sessionLower string) string {
@@ -1797,50 +1811,92 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 }
 
 func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
-	w.mu.Lock()
 	var activeRepairIDs map[string]struct{}
-	if len(w.pendingMarkerRepairs) > 0 {
-		activeRepairIDs = make(map[string]struct{}, len(w.pendingMarkerRepairs))
+	for {
+		w.mu.Lock()
 		for id := range w.pendingMarkerRepairs {
+			if activeRepairIDs == nil {
+				activeRepairIDs = make(map[string]struct{}, len(w.pendingMarkerRepairs))
+			}
 			activeRepairIDs[id] = struct{}{}
 		}
-	}
-	hasPending := len(w.pendingByKey) > 0 || len(w.pendingMarkerRepairs) > 0
-	if !hasPending {
-		w.mu.Unlock()
-		if svc, err := w.activeService(); err == nil && svc != nil {
-			svc.retryPendingLiveDelivered(maxPendingLiveDeliveredRetryBatch, nil)
+		if len(w.pendingByKey) == 0 && len(w.pendingMarkerRepairs) == 0 {
+			w.mu.Unlock()
+			break
 		}
-		return
-	}
-	nowUnix := w.nowLocked().Unix()
-	batch := make([]prGatePendingItem, 0, len(w.pendingByKey)+len(w.pendingMarkerRepairs))
-	for _, item := range w.pendingMarkerRepairs {
-		if item.attempts < maxPRGateNotifyAttempts {
-			batch = append(batch, item)
+		nowUnix := w.nowLocked().Unix()
+		capBatch := len(w.pendingByKey) + len(w.pendingMarkerRepairs)
+		if capBatch > maxPRGatePendingNotifies {
+			capBatch = maxPRGatePendingNotifies
 		}
-	}
-	for _, item := range w.pendingByKey {
-		if item.expiresAt <= nowUnix || item.attempts >= maxPRGateNotifyAttempts {
-			continue
-		}
-		w.syncPendingExpiryLocked(&item)
-		if item.expiresAt > nowUnix {
-			delivered := w.deliveredSeq[w.deliveryKey(item)]
-			superseded := item.stateSeq > 0 && ((item.migratedFromSwap && delivered > item.stateSeq) || (!item.migratedFromSwap && delivered >= item.stateSeq))
-			if !superseded {
+		batch := make([]prGatePendingItem, 0, capBatch)
+		// Drain in bounded chunks prioritizing post-publication marker repairs,
+		// then terminal notifications, then non-terminal notifications.
+		for id, item := range w.pendingMarkerRepairs {
+			delete(w.pendingMarkerRepairs, id)
+			if item.attempts < maxPRGateNotifyAttempts {
 				batch = append(batch, item)
+				if len(batch) >= maxPRGatePendingNotifies {
+					break
+				}
 			}
 		}
+		if len(batch) < maxPRGatePendingNotifies {
+			for k, item := range w.pendingByKey {
+				if !item.terminal {
+					continue
+				}
+				delete(w.pendingByKey, k)
+				if item.expiresAt <= nowUnix || item.attempts >= maxPRGateNotifyAttempts {
+					continue
+				}
+				delivered := w.deliveredSeq[w.deliveryKey(item)]
+				superseded := item.stateSeq > 0 && ((item.migratedFromSwap && delivered > item.stateSeq) || (!item.migratedFromSwap && delivered >= item.stateSeq))
+				if !superseded {
+					batch = append(batch, item)
+					if len(batch) >= maxPRGatePendingNotifies {
+						break
+					}
+				}
+			}
+		}
+		if len(batch) < maxPRGatePendingNotifies {
+			for k, item := range w.pendingByKey {
+				delete(w.pendingByKey, k)
+				if item.expiresAt <= nowUnix || item.attempts >= maxPRGateNotifyAttempts {
+					continue
+				}
+				w.syncPendingExpiryLocked(&item)
+				if item.expiresAt > nowUnix {
+					delivered := w.deliveredSeq[w.deliveryKey(item)]
+					superseded := item.stateSeq > 0 && ((item.migratedFromSwap && delivered > item.stateSeq) || (!item.migratedFromSwap && delivered >= item.stateSeq))
+					if !superseded {
+						batch = append(batch, item)
+						if len(batch) >= maxPRGatePendingNotifies {
+							break
+						}
+					}
+				}
+			}
+		}
+		if len(w.pendingByKey) == 0 && len(w.pendingMarkerRepairs) == 0 {
+			w.pruneExpiredLocked(nowUnix)
+			w.pendingByKey = nil
+			w.pendingMarkerRepairs = nil
+			w.nextPendingPruneLen = maxPRGatePendingNotifies
+		}
+		if len(batch) == 0 {
+			w.mu.Unlock()
+			continue
+		}
+		w.inFlightRetryCount += len(batch)
+		sendFn := w.sendNotifyFn
+		w.mu.Unlock()
+		hadFailure := w.deliverNotificationBatch(ctx, batch, sendFn, nowUnix, false, true)
+		if hadFailure || ctx.Err() != nil {
+			break
+		}
 	}
-	w.pruneExpiredLocked(nowUnix)
-	w.pendingByKey = nil
-	w.pendingMarkerRepairs = nil
-	w.inFlightRetryCount += len(batch)
-	w.nextPendingPruneLen = maxPRGatePendingNotifies
-	sendFn := w.sendNotifyFn
-	w.mu.Unlock()
-	w.deliverNotificationBatch(ctx, batch, sendFn, nowUnix, false, true)
 	if svc, err := w.activeService(); err == nil && svc != nil {
 		// Retry only orphaned/exhausted pendingLiveDelivered entries that are not
 		// actively tracked in w.pendingMarkerRepairs.
@@ -4973,9 +5029,9 @@ func (s *Service) retryPendingLiveDelivered(limit int, skipIDs map[string]struct
 		s.prunePendingLiveDelivered()
 		return
 	}
-	repaired := false
+	var repaired []MessageRecord
 	for _, rec := range candidates {
-		exists, err := s.repairExistingPRGateMarkers(rec.ID, rec)
+		exists, err := s.repairExistingPRGateMarkersWithClear(rec.ID, rec, false)
 		if err != nil {
 			// Stop immediately while the coordination store is still failing.
 			break
@@ -4986,10 +5042,17 @@ func (s *Service) retryPendingLiveDelivered(limit int, skipIDs map[string]struct
 			s.mu.Unlock()
 			continue
 		}
-		repaired = true
+		repaired = append(repaired, rec)
 	}
-	if repaired {
-		_ = s.flushUnlocked()
+	if len(repaired) > 0 {
+		if fErr := s.flushUnlocked(); fErr != nil {
+			return
+		}
+		s.mu.Lock()
+		for _, rec := range repaired {
+			s.clearPendingLiveDeliveredMarkersLocked(rec.ID, rec)
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -5101,6 +5164,10 @@ func (s *Service) isPendingLiveDeliveredLocked(msgID, canonSessionLower string, 
 }
 
 func (s *Service) repairExistingPRGateMarkers(msgID string, markers MessageRecord) (bool, error) {
+	return s.repairExistingPRGateMarkersWithClear(msgID, markers, true)
+}
+
+func (s *Service) repairExistingPRGateMarkersWithClear(msgID string, markers MessageRecord, clearOnWrite bool) (bool, error) {
 	if s == nil || msgID == "" {
 		return false, nil
 	}
@@ -5131,7 +5198,9 @@ func (s *Service) repairExistingPRGateMarkers(msgID string, markers MessageRecor
 			err = pErr
 			return
 		}
-		s.clearPendingLiveDeliveredMarkersLocked(msgID, markers)
+		if clearOnWrite {
+			s.clearPendingLiveDeliveredMarkersLocked(msgID, markers)
+		}
 	}()
 	return exists, err
 }

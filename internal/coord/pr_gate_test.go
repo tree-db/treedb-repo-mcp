@@ -15685,3 +15685,232 @@ func TestInboxDetailed_OldestFirstGeometricChunkGrowthNearLinear(t *testing.T) {
 		t.Fatalf("expected near-linear index visits (<2500) with geometric chunk growth, got %d", visited)
 	}
 }
+
+func TestRetryPendingLiveDelivered_RetainsMarkersUntilFlushSucceeds(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-repair-flushfail"
+	const sessID = "session-repair-flushfail-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "s", Body: "b",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	markerRec := msg
+	markerRec.DeliveredBySession = map[string]int64{sessID: svc.now().Unix()}
+	svc.mu.Lock()
+	svc.recordPendingLiveDeliveredLocked(markerRec)
+	svc.mu.Unlock()
+
+	// Keep flushUnlocked failing while the buffered marker write succeeds.
+	origFlush := svc.flushFn
+	svc.flushFn = func() error { return errors.New("injected flush failure") }
+	svc.retryPendingLiveDelivered(10, nil)
+
+	svc.mu.RLock()
+	_, stillPending := svc.pendingLiveDelivered[msg.ID]
+	svc.mu.RUnlock()
+	if !stillPending {
+		t.Fatalf("expected %s retained in pendingLiveDelivered while flushUnlocked fails", msg.ID)
+	}
+	if piggy := svc.PopPiggybackMessagesForSession(ctx, agentID, sessID, 5); len(piggy) != 0 {
+		t.Fatalf("expected 0 piggyback messages while pendingLiveDelivered holds %s, got %+v", msg.ID, piggy)
+	}
+
+	// Recover flush -> retry clears the pending marker cleanly.
+	svc.flushFn = origFlush
+	svc.retryPendingLiveDelivered(10, nil)
+	svc.mu.RLock()
+	_, cleared := svc.pendingLiveDelivered[msg.ID]
+	svc.mu.RUnlock()
+	if cleared {
+		t.Fatalf("expected %s cleared from pendingLiveDelivered after flushUnlocked succeeds", msg.ID)
+	}
+}
+
+func TestInboxDetailed_LateCursorSeeksWithoutRescanningHistory(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-cursor-seek"
+	const sessID = "session-cursor-seek-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	var cursor string
+	for i := 0; i < 400; i++ {
+		m, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "old", Body: "old",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage old %d: %v", i, err)
+		}
+		cursor = m.ID
+	}
+	newIDs := make([]string, 0, 10)
+	for i := 0; i < 10; i++ {
+		m, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "new", Body: "new",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage new %d: %v", i, err)
+		}
+		newIDs = append(newIDs, m.ID)
+	}
+
+	unreadOnly := true
+	svc.inboxIndexVisitedCount.Store(0)
+	svc.inboxDecodedCount.Store(0)
+	p1, complete1, err1 := svc.InboxDetailed(ctx, InboxOptions{
+		AgentID:         agentID,
+		SessionID:       sessID,
+		Repo:            repo,
+		AfterID:         cursor,
+		UnreadOnly:      &unreadOnly,
+		OldestFirst:     true,
+		SkipUnreadCount: true,
+		Limit:           5,
+	})
+	if err1 != nil || !complete1 || len(p1.Messages) != 5 {
+		t.Fatalf("page 1: len=%d complete=%v err=%v", len(p1.Messages), complete1, err1)
+	}
+	if visited := svc.inboxIndexVisitedCount.Load(); visited != 0 {
+		t.Fatalf("expected late cursor page 1 to seek without visiting index entries, got %d", visited)
+	}
+	if decoded := svc.inboxDecodedCount.Load(); decoded != 5 {
+		t.Fatalf("expected late cursor page 1 to decode 5 docs, got %d", decoded)
+	}
+	for i := 0; i < 5; i++ {
+		if p1.Messages[i].ID != newIDs[i] {
+			t.Fatalf("page 1 msg[%d]: got %s want %s", i, p1.Messages[i].ID, newIDs[i])
+		}
+	}
+
+	// Repeated replay page starting after page 1 must also avoid rescanning history.
+	svc.inboxIndexVisitedCount.Store(0)
+	svc.inboxDecodedCount.Store(0)
+	p2, complete2, err2 := svc.InboxDetailed(ctx, InboxOptions{
+		AgentID:         agentID,
+		SessionID:       sessID,
+		Repo:            repo,
+		AfterID:         p1.Messages[len(p1.Messages)-1].ID,
+		UnreadOnly:      &unreadOnly,
+		OldestFirst:     true,
+		SkipUnreadCount: true,
+		Limit:           5,
+	})
+	if err2 != nil || !complete2 || len(p2.Messages) != 5 {
+		t.Fatalf("page 2: len=%d complete=%v err=%v", len(p2.Messages), complete2, err2)
+	}
+	if visited := svc.inboxIndexVisitedCount.Load(); visited != 0 {
+		t.Fatalf("expected late cursor page 2 to seek without visiting index entries, got %d", visited)
+	}
+	if decoded := svc.inboxDecodedCount.Load(); decoded != 5 {
+		t.Fatalf("expected late cursor page 2 to decode 5 docs, got %d", decoded)
+	}
+	for i := 0; i < 5; i++ {
+		if p2.Messages[i].ID != newIDs[5+i] {
+			t.Fatalf("page 2 msg[%d]: got %s want %s", i, p2.Messages[i].ID, newIDs[5+i])
+		}
+	}
+}
+
+func TestPRGateWatcher_RetryCapacityBackpressureOnNewSubscriberAndBoundedFlush(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	now := time.Date(2026, 12, 20, 19, 5, 0, 0, time.UTC)
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint: "http://127.0.0.1:0/graphql",
+		NowFn:    func() time.Time { return now },
+	})
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	var attempts atomic.Int64
+	var delivered atomic.Int64
+	w.sendNotifyFn = func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error {
+		attempts.Add(1)
+		if shouldFail.Load() {
+			return errors.New("coord store unavailable")
+		}
+		delivered.Add(1)
+		return nil
+	}
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const watchCount = 9
+	const subsPerWatch = 64
+	const total = watchCount * subsPerWatch // 576 > maxPRGatePendingNotifies (512)
+	var items []prGatePendingItem
+	for wi := 0; wi < watchCount; wi++ {
+		pr := 5000 + wi
+		var subs []PRGateSubscriber
+		for si := 0; si < subsPerWatch; si++ {
+			aid := "agent-cap-" + strconv.Itoa(wi) + "-" + strconv.Itoa(si)
+			sid := "session-cap-" + strconv.Itoa(wi) + "-" + strconv.Itoa(si) + "-0001"
+			if _, err := w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: pr, AgentID: aid, SessionID: sid, TTLSec: 3600}); err != nil {
+				t.Fatalf("Watch(pr=%d, sub=%d): %v", pr, si, err)
+			}
+			subs = append(subs, PRGateSubscriber{AgentID: aid, SessionID: sid, ExpiresAt: now.Unix() + 3600})
+		}
+		w.mu.Lock()
+		entry := w.watches[strings.ToLower(repo)+"#"+strconv.Itoa(pr)]
+		items = append(items, w.makePendingItems(now, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: pr, State: "OPEN", RollupState: "FAILURE"}, subs, false)...)
+		w.mu.Unlock()
+	}
+
+	// Store outage across 9 existing watches x 64 existing subscribers = 576 failures.
+	w.deliverImmediate(ctx, items)
+	w.mu.Lock()
+	queued := len(w.pendingByKey)
+	w.mu.Unlock()
+	if queued != total {
+		t.Fatalf("expected all %d unexpired obligations retained without silent eviction, got %d", total, queued)
+	}
+
+	// Adding a NEW subscriber to an already-existing watch with <64 subs must be rejected under backpressure.
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 5000, AgentID: "agent-new-over-cap", SessionID: "session-new-over-cap-01", TTLSec: 600,
+	}); err == nil || (!strings.Contains(err.Error(), "retry limit reached") && !strings.Contains(err.Error(), "subscriber limit reached")) {
+		t.Fatalf("expected admission backpressure error on existing watch, got %v", err)
+	}
+	// Verify directly on an existing watch that still has spare subscriber slots (<64).
+	if _, err := w.Unwatch(ctx, PRGateUnwatchInput{
+		Repo: repo, PR: 5000, AgentID: "agent-cap-0-0", SessionID: "session-cap-0-0-0001",
+	}); err != nil {
+		t.Fatalf("Unwatch: %v", err)
+	}
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 5000, AgentID: "agent-new-over-cap", SessionID: "session-new-over-cap-01", TTLSec: 600,
+	}); err == nil || !strings.Contains(err.Error(), "retry limit reached") {
+		t.Fatalf("expected retry limit backpressure when adding new subscriber to existing watch with spare slots, got %v", err)
+	}
+
+	// Renewing an already-existing subscriber on an existing watch MUST still succeed.
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 5000, AgentID: "agent-cap-0-1", SessionID: "session-cap-0-1-0001", TTLSec: 3600,
+	}); err != nil {
+		t.Fatalf("expected renewal of existing subscriber to succeed under backpressure, got %v", err)
+	}
+
+	// While store is still failing, flushPendingNotifications must cap the retry batch at maxPRGatePendingNotifies (512) and stop after chunk 1 fails.
+	attempts.Store(0)
+	w.flushPendingNotifications(ctx)
+	if got := int(attempts.Load()); got > maxPRGatePendingNotifies {
+		t.Fatalf("expected bounded failing flush chunk <= %d attempts, got %d", maxPRGatePendingNotifies, got)
+	}
+
+	// Re-add unwatch'd subscriber after store recovers; one flush drains all chunks (minus the 1 unwatched sub).
+	shouldFail.Store(false)
+	w.flushPendingNotifications(ctx)
+	if got := int(delivered.Load()); got != total-1 {
+		t.Fatalf("expected %d notifications delivered across bounded chunks on recovery, got %d", total-1, got)
+	}
+}
