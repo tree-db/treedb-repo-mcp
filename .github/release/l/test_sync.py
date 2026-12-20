@@ -88,3 +88,24 @@ class Authorization(unittest.TestCase):
         self.assertEqual("v0.1.9", sync.callback_tag("v0.1.9", completed))
         self.assertIsNone(sync.callback_tag("v0.1.8", completed))
         self.assertIsNone(sync.callback_tag("", {}))
+
+    def test_protection_allows_omitted_bypass_actors_and_rejects_wrong_actors(self):
+        def rule(types, actors=None):
+            item = {"target":"tag", "enforcement":"active",
+                    "conditions":{"ref_name":{"include":["refs/tags/v*"], "exclude":[]}},
+                    "rules":[{"type": t} for t in types]}
+            if actors is not None:
+                item["bypass_actors"] = actors
+            return item
+        writer = [{"actor_type":"Integration", "actor_id":10, "bypass_mode":"always"}]
+        wrong = [{"actor_type":"Integration", "actor_id":99, "bypass_mode":"always"}]
+        create = rule(["creation"], writer)
+        fixed = rule(["update","deletion"], [])
+        sync.protected([create, fixed], 10)
+        sync.protected([rule(["creation"]), rule(["update","deletion"])], 10)
+        for bad in ([create], [fixed], [rule(["creation", "update", "deletion"])],
+                    [fixed, rule(["creation"], wrong)],
+                    [rule(["creation"]), rule(["update","deletion"], wrong)],
+                    [fixed, dict(create, enforcement="evaluate")]):
+            with self.assertRaises(ValueError):
+                sync.protected(bad, 10)
