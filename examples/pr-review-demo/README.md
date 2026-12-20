@@ -13,6 +13,7 @@ Self-contained, vendor-neutral demonstration showing how any automated PR review
 | [`generate_demo_repo.py`](./generate_demo_repo.py) | Pure Python 3 stdlib generator that creates a synthetic Go git repo (`main` + feature PR modifying `CalculatePricing` in `pricing/pricing.go` with callers in `checkout/checkout.go`, `invoice/invoice.go`, and `api/handler.go`). |
 | [`run_pr_review_demo.sh`](./run_pr_review_demo.sh) | 1-command end-to-end demo: builds/uses `treedb-repo-mcp`, starts the Streamable HTTP daemon, seeds a `main`-anchored review rule via `memory_retain` (full profile), queries `review_context(base_ref, ref)` via `POST /mcp?profile=review`, asserts all checks, and prints a Markdown PR review report. |
 | [`github-action-example.yml`](./github-action-example.yml) | Drop-in GitHub Actions workflow template calling `review_context` over `POST /mcp?profile=review` on every pull request. |
+| [`repos.github-app.example.toml`](./repos.github-app.example.toml) | Recommended `repos.toml` template for daemon auto-review using a dedicated GitHub App (`[github_auth]`) + HMAC-verified `POST /webhooks/github` (`webhook_secret_env`). See [`docs/github-app-and-webhooks.md`](../../docs/github-app-and-webhooks.md). |
 
 ## Quickstart
 
