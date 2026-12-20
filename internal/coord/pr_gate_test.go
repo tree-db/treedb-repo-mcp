@@ -8473,3 +8473,82 @@ func TestPRGateWatcher_CheckTransitionsAcrossPaginationPagesClearStalePending(t 
 		t.Fatalf("expected only ci/to-fail in FailedChecks, got %+v", ls.FailedChecks)
 	}
 }
+
+func TestPRGateWatcher_RewatchThenUnwatchInvalidatesInFlightTerminalRetry(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-rwu-0001"
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var attempts atomic.Int32
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, _ string) error {
+		if attempts.Add(1) == 1 {
+			close(started)
+			<-release
+			return errors.New("transient error on obsolete CLOSED retry")
+		}
+		return nil
+	}
+
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1090, AgentID: "agent-rwu", SessionID: sessID})
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1090"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-rwu", sessionLower: sessID}]
+	items := w.makePendingItems(time.Now(), entry, []string{"state_changed:CLOSED"}, PRGateState{Repo: repo, PR: 1090, State: "CLOSED"}, []PRGateSubscriber{subInfo}, true)
+	delete(w.watches, "tree-db/treedb-repo-mcp#1090")
+	w.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.deliverImmediate(ctx, items)
+	}()
+
+	<-started
+	// While the CLOSED retry is in flight: rewatch (advances latestSubGen) then unwatch.
+	if _, err := w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1090, AgentID: "agent-rwu", SessionID: sessID}); err != nil {
+		t.Fatalf("rewatch: %v", err)
+	}
+	if _, err := w.Unwatch(ctx, PRGateUnwatchInput{Repo: repo, PR: 1090, AgentID: "agent-rwu", SessionID: sessID}); err != nil {
+		t.Fatalf("unwatch: %v", err)
+	}
+	close(release)
+	<-done
+
+	w.mu.Lock()
+	pending := len(w.pendingByKey)
+	w.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("expected obsolete CLOSED retry dropped after rewatch->unwatch, got pending=%d", pending)
+	}
+	w.flushPendingNotifications(ctx)
+	if attempts.Load() != 1 {
+		t.Fatalf("expected no retry attempt after rewatch->unwatch, got %d attempts", attempts.Load())
+	}
+}
+
+func TestPRGateWatcher_MergeChecksByIDCapsRetainedUnobservedEntries(t *testing.T) {
+	retained := make(map[string]string)
+	for round := 0; round < 20; round++ {
+		cur := make(map[string]string, 40)
+		obs := make(map[string]struct{}, 40)
+		for i := 0; i < 40; i++ {
+			id := "CR_" + strconv.Itoa(round) + "_" + strconv.Itoa(i)
+			cur[id] = "check-" + strconv.Itoa(i)
+			obs[id] = struct{}{}
+		}
+		retained = mergeChecksByIDExcluding(retained, cur, obs)
+		if len(retained) > maxPRGateRetainedChecks {
+			t.Fatalf("round %d: retained %d checks, exceeds cap %d", round, len(retained), maxPRGateRetainedChecks)
+		}
+	}
+	if len(retained) != maxPRGateRetainedChecks {
+		t.Fatalf("expected retained capped at %d, got %d", maxPRGateRetainedChecks, len(retained))
+	}
+}

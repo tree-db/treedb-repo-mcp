@@ -314,6 +314,7 @@ type PRGateWatcher struct {
 	pendingMarkerRepairs map[string]prGatePendingItem
 	nextPendingPruneLen  int
 	deliveredSeq         map[prGateDeliveryKey]uint64
+	latestSubGen         map[prGateDeliveryKey]uint64
 	stateSeq             uint64
 	subGen               uint64
 	sessEpoch            uint64
@@ -743,6 +744,23 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 	if !subExists {
 		w.subGen++
 		entry.subGens[sk] = w.subGen
+		if w.latestSubGen == nil {
+			w.latestSubGen = make(map[prGateDeliveryKey]uint64)
+		}
+		dk := prGateDeliveryKey{
+			watchKey:     key,
+			agentLower:   pendingRecipientAgentLower(sk.agentLower, sk.sessionLower),
+			sessionLower: sk.sessionLower,
+		}
+		w.latestSubGen[dk] = w.subGen
+		if len(w.latestSubGen) > maxPRGateWatches*maxPRGateSubsPerWatch {
+			for k := range w.latestSubGen {
+				delete(w.latestSubGen, k)
+				if len(w.latestSubGen) <= maxPRGateWatches*maxPRGateSubsPerWatch/2 {
+					break
+				}
+			}
+		}
 	}
 	entry.subscribers[sk] = PRGateSubscriber{
 		AgentID:      agentID,
@@ -1218,6 +1236,9 @@ func (w *PRGateWatcher) isActiveNonterminalSubLocked(item prGatePendingItem) boo
 		sessionLower: sessLow,
 	}
 	if item.terminal {
+		if latestGen, exists := w.latestSubGen[w.deliveryKey(item)]; exists && latestGen > item.subGen {
+			return false
+		}
 		if !ok {
 			return true
 		}
@@ -2715,11 +2736,23 @@ func prGateCheckIdentity(typ, nodeID, checkName string) string {
 	return kind + ":" + checkName
 }
 
+const maxPRGateRetainedChecks = 256
+
 func mergeChecksByIDExcluding(prev, cur map[string]string, observed map[string]struct{}) map[string]string {
 	if len(prev) == 0 && len(cur) == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(prev)+len(cur))
+	out := make(map[string]string, len(cur)+min(len(prev), maxPRGateRetainedChecks))
+	// Always keep all freshly decoded checks from the current poll first.
+	for id, name := range cur {
+		if id != "" && name != "" {
+			out[id] = name
+		}
+	}
+	if len(out) >= maxPRGateRetainedChecks {
+		return out
+	}
+	var carryIDs []string
 	for id, name := range prev {
 		if id == "" || name == "" {
 			continue
@@ -2727,12 +2760,18 @@ func mergeChecksByIDExcluding(prev, cur map[string]string, observed map[string]s
 		if _, seen := observed[id]; seen {
 			continue
 		}
-		out[id] = name
-	}
-	for id, name := range cur {
-		if id != "" && name != "" {
-			out[id] = name
+		if _, exists := out[id]; exists {
+			continue
 		}
+		carryIDs = append(carryIDs, id)
+	}
+	sort.Strings(carryIDs)
+	budget := maxPRGateRetainedChecks - len(out)
+	if len(carryIDs) > budget {
+		carryIDs = carryIDs[:budget]
+	}
+	for _, id := range carryIDs {
+		out[id] = prev[id]
 	}
 	if len(out) == 0 {
 		return nil
