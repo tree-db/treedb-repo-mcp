@@ -54,7 +54,7 @@ function effectiveStateTone(state) {
 function leaseStateBadgeClass(state) {
   switch (String(state || '').toLowerCase()) {
     case 'active': return 'badge-ok';
-    case 'stale': return 'badge-warn';
+    case 'stale': return 'badge';
     case 'overridden': return 'badge-info';
     default: return '';
   }
@@ -377,7 +377,10 @@ function renderComputeLeaseRow(ctx, lease, isStale) {
 
   let timingNode;
   if (stale) {
-    timingNode = el('span', { class: 'badge badge-warn tabular' }, `stale ${fmtSec(lease.stale_for_sec)}`);
+    timingNode = el('span', {
+      class: 'badge tabular',
+      title: 'Expired without explicit release; slot already freed. Auto-clears from history after 24h.',
+    }, `abandoned ${fmtSec(lease.stale_for_sec)}`);
   } else if (pendingAck) {
     timingNode = el('span', { class: 'badge badge-info tabular' }, `offer ${fmtSec(lease.ack_in_sec)} left`);
   } else if (Number(lease.affirm_in_sec) > 0) {
@@ -420,7 +423,7 @@ function renderComputeLeaseRow(ctx, lease, isStale) {
             (originSt.ctx || ctx).ui.emitToast?.(err?.message || 'Failed to release stale lease', 'danger');
           }
         },
-      }, 'Release Stale'),
+      }, 'Dismiss'),
     );
   } else if (isConfirming) {
     actionArea = el('div', { class: 'compute-lease-actions inline-confirm' },
@@ -682,7 +685,10 @@ function renderComputePool(ctx, needle) {
     el('span', { class: 'badge tabular' }, `${hosts.length} host${hosts.length === 1 ? '' : 's'}`),
     el('span', { class: 'badge tabular' }, `${usedSlots}/${totalSlots} slots`),
     el('span', { class: 'badge badge-ok tabular' }, `${activeCount} active`),
-    staleCount > 0 ? el('span', { class: 'badge badge-warn tabular' }, `${staleCount} stale`) : null,
+    staleCount > 0 ? el('span', {
+      class: 'badge tabular',
+      title: 'Expired without explicit release; slots already freed. Auto-clears from history after 24h.',
+    }, `${staleCount} abandoned`) : null,
   );
 
   const visibleHosts = hosts.filter((hs) => {
@@ -1053,7 +1059,7 @@ function renderCoopLeaseRow(ctx, lease) {
 
   let timingText;
   if (isStale) {
-    timingText = `stale ${fmtSec(lease.stale_for_sec)}`;
+    timingText = `not closed cleanly · ${fmtSec(lease.stale_for_sec)}`;
   } else if (stateLower === 'active') {
     timingText = `expires in ${fmtSec(lease.expires_in_sec)}`;
   } else if (lease.released_at) {
@@ -1267,7 +1273,7 @@ function renderCoopLeaseRow(ctx, lease) {
               curCtx.ui.emitToast?.(err?.message || `Failed to release ${resKey}`, 'danger');
             }
           },
-        }, isStale ? 'Release Stale' : 'Release'),
+        }, isStale ? 'Dismiss' : 'Release'),
         el('button', {
           type: 'button',
           class: 'btn btn-sm btn-ghost',
@@ -1300,7 +1306,10 @@ function renderCoopLeaseRow(ctx, lease) {
   },
     el('div', { class: 'coop-lease-main' },
       el('div', { class: 'coop-lease-top' },
-        el('span', { class: `badge ${leaseStateBadgeClass(stateLower)}` }, stateLower || 'unknown'),
+        el('span', {
+          class: `badge ${leaseStateBadgeClass(stateLower)}`,
+          title: isStale ? 'Expired without explicit release; lock already freed. Auto-clears after 24h.' : '',
+        }, isStale ? 'abandoned' : (stateLower || 'unknown')),
         el('strong', { class: 'coop-lease-resource mono' }, resKey || '—'),
         lease.repo ? el('span', { class: 'badge' }, lease.repo) : null,
         lease.fence_token ? el('span', { class: 'muted mono tabular' }, `#${lease.fence_token}`) : null,
@@ -1312,7 +1321,10 @@ function renderCoopLeaseRow(ctx, lease) {
       ),
     ),
     el('div', { class: 'coop-lease-timing' },
-      el('span', { class: `badge tabular ${isStale ? 'badge-warn' : ''}` }, timingText),
+      el('span', {
+        class: 'badge tabular',
+        title: isStale ? 'Expired without explicit release; lock already freed. Auto-clears after 24h.' : '',
+      }, timingText),
     ),
     actionsNode,
   );
@@ -1335,7 +1347,7 @@ function renderCoopLeasesPanel(ctx, needle) {
         if (status !== 'stale') st.highlightReleaseAllStale = false;
         void refresh(ctx);
       },
-    }, status),
+    }, status === 'stale' ? 'abandoned' : status),
   );
 
   const holderInput = el('input', {
@@ -1425,12 +1437,15 @@ function renderCoopLeasesPanel(ctx, needle) {
   const leases = Array.isArray(data.leases) ? data.leases : [];
   const staleCount = Number(summary.stale_count ?? leases.filter((l) => l.state === 'stale' || l.is_stale).length);
   const activeCount = Number(summary.active_count ?? 0);
-  const openCount = Number(summary.open_count ?? (activeCount + staleCount));
+  const openCount = activeCount;
 
   clearAndAppend(
     st.els.leasesSummary,
     el('span', { class: 'badge badge-ok tabular' }, `${activeCount} active`),
-    staleCount > 0 ? el('span', { class: 'badge badge-warn tabular' }, `${staleCount} stale`) : null,
+    staleCount > 0 ? el('span', {
+      class: 'badge tabular',
+      title: 'Expired without explicit release; auto-clears from history after 24h.',
+    }, `${staleCount} abandoned`) : null,
     el('span', { class: 'badge tabular' }, `${openCount} open`),
   );
 
@@ -1439,14 +1454,15 @@ function renderCoopLeasesPanel(ctx, needle) {
     actionBtns.push(
       el('button', {
         type: 'button',
-        class: `btn btn-sm ${st.highlightReleaseAllStale ? 'btn-warn-highlight' : 'btn-danger'}`,
+        class: `btn btn-sm ${st.highlightReleaseAllStale ? 'btn-warn-highlight' : 'btn-ghost'}`,
+        title: 'Abandoned leases already expired and auto-clear after 24h. Dismiss now to hide from history.',
         disabled: st.releaseAllBusy,
         dataset: {
           action: 'release-all-stale',
           highlight: st.highlightReleaseAllStale ? 'true' : 'false',
         },
         onClick: () => void runReleaseAllStale(ctx),
-      }, st.releaseAllBusy ? 'Releasing…' : `Release All Stale (${staleCount})`),
+      }, st.releaseAllBusy ? 'Clearing…' : `Clear History (${staleCount})`),
     );
   }
   actionBtns.push(
