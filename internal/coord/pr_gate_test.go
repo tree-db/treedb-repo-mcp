@@ -3451,3 +3451,154 @@ func TestPRGateWatcher_ShortenedTTLRenewalExpiresQueuedRetry(t *testing.T) {
 		t.Fatalf("expected watch pruned during flushPendingNotifications after shortened TTL expired, got %d", remaining)
 	}
 }
+
+type failingBodyReadCloser struct {
+	err error
+}
+
+func (f failingBodyReadCloser) Read(_ []byte) (int, error) { return 0, f.err }
+func (f failingBodyReadCloser) Close() error               { return nil }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func TestPRGateWatcher_Truncated429BodyStillRecordsRateLimit(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 8, 50, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	gov := &fakeQuotaObserver{nowFn: nowFn}
+	var hits atomic.Int32
+	client := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			hdr := make(http.Header)
+			hdr.Set("Retry-After", "1800")
+			hdr.Set("X-RateLimit-Resource", "graphql")
+			hdr.Set("X-RateLimit-Limit", "5000")
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     hdr,
+				Body:       failingBodyReadCloser{err: io.ErrUnexpectedEOF},
+			}, nil
+		}),
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:      "https://example.invalid/graphql",
+		Token:         "test-token",
+		HTTPClient:    client,
+		QuotaObserver: gov,
+		NowFn:         nowFn,
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 960, AgentID: "agent-429eof", SessionID: "session-429eof-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 961, AgentID: "agent-429eof", SessionID: "session-429eof-0001"})
+
+	err := w.PollOnce(ctx)
+	var rlErr *PRGateRateLimitError
+	if !errors.As(err, &rlErr) {
+		t.Fatalf("expected *PRGateRateLimitError even when 429 body read failed, got %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected no recursive split or second request on truncated 429 (1 hit), got %d", hits.Load())
+	}
+	gov.mu.Lock()
+	calls := gov.observedCalls
+	lastStatus := gov.lastStatus
+	gov.mu.Unlock()
+	if calls != 1 || lastStatus != http.StatusTooManyRequests {
+		t.Fatalf("expected governor to observe 429 once, got calls=%d status=%d", calls, lastStatus)
+	}
+	// Verify Retry-After: 1800 (30m) is honored on the next poll at +10m.
+	nowMu.Lock()
+	curNow = curNow.Add(10 * time.Minute)
+	nowMu.Unlock()
+	_ = w.PollOnce(ctx)
+	if hits.Load() != 1 {
+		t.Fatalf("expected backoff active at +10m (1 hit total), got %d", hits.Load())
+	}
+}
+
+func TestPRGateWatcher_MalformedContinuationPreservesQuotaHeaders(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 8, 50, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     962,
+							"state":      "OPEN",
+							"headRefOid": "1111111111111111111111111111111111111111",
+							"reviewThreads": map[string]any{
+								"totalCount": 101,
+								"pageInfo":   map[string]any{"hasNextPage": true, "endCursor": "c1"},
+								"nodes":      []map[string]any{},
+							},
+						},
+						"p1": map[string]any{
+							"number":     963,
+							"state":      "OPEN",
+							"headRefOid": "2222222222222222222222222222222222222222",
+							"reviewThreads": map[string]any{
+								"totalCount": 101,
+								"pageInfo":   map[string]any{"hasNextPage": true, "endCursor": "c2"},
+								"nodes":      []map[string]any{},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Continuation for PR #962 returns malformed JSON with remaining=0 + future reset.
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(curNow.Add(30*time.Minute).Unix(), 10))
+		_, _ = w.Write([]byte("{malformed json"))
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+		NowFn:      nowFn,
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 962, AgentID: "agent-cont", SessionID: "session-cont-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 963, AgentID: "agent-cont", SessionID: "session-cont-0001"})
+
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected partial error from malformed continuation page")
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected PR #963 continuation skipped after malformed PR #962 continuation exhausted quota (2 hits), got %d", hits.Load())
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 962)
+	if st.GraphQLRemaining != 0 || st.ThrottleState != "rate_limited" {
+		t.Fatalf("expected remaining=0 and rate_limited preserved from malformed continuation headers, got %+v", st)
+	}
+}

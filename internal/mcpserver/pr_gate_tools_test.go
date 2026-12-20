@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -497,5 +498,51 @@ func TestPRGateMCPTool_HandleMessageConcurrentSwapStoreNoDeadlock(t *testing.T) 
 	case <-done:
 	case <-ctx.Done():
 		t.Fatal("deadlock detected between HandleMessage(pr_gate) and SwapStore")
+	}
+}
+
+func TestPRGateTool_RejectsWatchOnReadOnlyServer(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		RepoDir:    tmp,
+		DataDir:    filepath.Join(tmp, "db"),
+		GitHubRepo: "tree-db/treedb-repo-mcp",
+	}
+	rw, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open(rw): %v", err)
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatalf("rw.Close: %v", err)
+	}
+	ro, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatalf("store.Open(ro): %v", err)
+	}
+	defer ro.Close()
+
+	srv := mcpserver.New(ro, nil)
+	req, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "pr_gate",
+			"arguments": map[string]any{
+				"action":     "watch",
+				"repo":       "tree-db/treedb-repo-mcp",
+				"pr":         654,
+				"agent_id":   "agent-ro",
+				"session_id": "session-ro-0001",
+			},
+		},
+	})
+	respBytes, err := srv.HandleMessage(context.Background(), req)
+	if err != nil {
+		t.Fatalf("HandleMessage: %v", err)
+	}
+	respStr := string(respBytes)
+	if !strings.Contains(respStr, `"isError":true`) || !strings.Contains(strings.ToLower(respStr), "daemon mode") {
+		t.Fatalf("expected watch rejected on read-only server with daemon mode guidance, got: %s", respStr)
 	}
 }

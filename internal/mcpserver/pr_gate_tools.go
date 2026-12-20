@@ -232,6 +232,9 @@ func (s *Server) handlePRGateTool(ctx context.Context, args []byte) toolCallResu
 
 	switch action {
 	case "watch":
+		if (coordSvc != nil && coordSvc.ReadOnly()) || (coordSvc == nil && s.activeStore() != nil && s.activeStore().ReadOnly()) {
+			return errToolResult("pr_gate watch requires daemon mode with a writable store (read-only stdio servers do not run the PR-gate poller or persist notifications)")
+		}
 		res, err := w.Watch(ctx, coord.PRGateWatchInput{
 			Repo:      repo,
 			PR:        params.PR,

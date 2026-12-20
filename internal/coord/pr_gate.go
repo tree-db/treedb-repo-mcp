@@ -1764,13 +1764,19 @@ func (w *PRGateWatcher) executeBatchQuery(
 	rl := parsePRGateRateLimitHeaders(resp.Header)
 	body, readErr := readPRGateResponseBody(resp.Body, maxPRGateRespBytes)
 	_ = resp.Body.Close()
-	if readErr != nil {
-		return prGateBatchResult{rl: rl}, readErr
-	}
-
 	bodyStr := strings.TrimSpace(string(body))
 	if resp.StatusCode == http.StatusUnauthorized {
 		w.invalidateAutoToken(token)
+	}
+	if readErr != nil {
+		if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, "") {
+			msg := readErr.Error()
+			if bodyStr != "" && !errors.Is(readErr, errPRGateRespTooLarge) {
+				msg = bodyStr
+			}
+			return prGateBatchResult{rl: rl}, w.recordRateLimit(resp.StatusCode, resp.Header, msg, gov)
+		}
+		return prGateBatchResult{rl: rl}, readErr
 	}
 	if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
 		return prGateBatchResult{rl: rl}, w.recordRateLimit(resp.StatusCode, resp.Header, bodyStr, gov)
@@ -2010,12 +2016,19 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 	rl := parsePRGateRateLimitHeaders(resp.Header)
 	body, readErr := readPRGateResponseBody(resp.Body, maxPRGateRespBytes)
 	_ = resp.Body.Close()
-	if readErr != nil {
-		return nil, rl, readErr
-	}
 	bodyStr := strings.TrimSpace(string(body))
 	if resp.StatusCode == http.StatusUnauthorized {
 		w.invalidateAutoToken(token)
+	}
+	if readErr != nil {
+		if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, "") {
+			msg := readErr.Error()
+			if bodyStr != "" && !errors.Is(readErr, errPRGateRespTooLarge) {
+				msg = bodyStr
+			}
+			return nil, rl, w.recordRateLimit(resp.StatusCode, resp.Header, msg, gov)
+		}
+		return nil, rl, readErr
 	}
 	if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
 		return nil, rl, w.recordRateLimit(resp.StatusCode, resp.Header, bodyStr, gov)
@@ -2038,7 +2051,7 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 		}
 		return nil
 	}); err != nil {
-		return nil, prGateRateLimitInfo{}, fmt.Errorf("pr_gate: decode %s page: %w", label, err)
+		return nil, rl, fmt.Errorf("pr_gate: decode %s page: %w", label, err)
 	}
 	var pageRL prGateRateLimitInfo
 	if len(dataRaw) > 0 {

@@ -835,6 +835,11 @@ func (s *Service) flushManagerOnlyUnlocked() error {
 	return s.flushManagerAllWithRetry()
 }
 
+// ReadOnly reports whether the coordination service is backed by a read-only store.
+func (s *Service) ReadOnly() bool {
+	return s != nil && s.readOnly
+}
+
 func newID(prefix string, now time.Time) string {
 	var rnd [4]byte
 	_, _ = rand.Read(rnd[:])
