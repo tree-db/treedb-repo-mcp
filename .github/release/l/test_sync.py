@@ -103,7 +103,8 @@ class Authorization(unittest.TestCase):
         fixed = rule(["update","deletion"], [])
         sync.protected([create, fixed], 10)
         sync.protected([rule(["creation"]), rule(["update","deletion"])], 10)
-        for bad in ([create], [fixed], [fixed, rule(["creation"], wrong)],
+        for bad in ([create], [fixed], [rule(["creation", "update", "deletion"])],
+                    [fixed, rule(["creation"], wrong)],
                     [rule(["creation"]), rule(["update","deletion"], wrong)],
                     [fixed, dict(create, enforcement="evaluate")]):
             with self.assertRaises(ValueError):
