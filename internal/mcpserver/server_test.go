@@ -2217,6 +2217,114 @@ func TestRunStdioProxy_LockOpenFailureFailsClosed(t *testing.T) {
 	})
 }
 
+func TestRunStdioProxy_QueuedAutoStartWaitersDoNotBlockNoAutoStartProbes(t *testing.T) {
+	dir, err := os.MkdirTemp("", "tmcp442-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	spawnDir := filepath.Join(dir, "spawns")
+	if err := os.MkdirAll(spawnDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(dir, "daemon.sock")
+	pidFile := filepath.Join(dir, "helper.pid")
+
+	t.Setenv("TREEDB_MCP_442_HELPER", "concurrent")
+	t.Setenv("TREEDB_MCP_442_HELPER_SPAWNDIR", spawnDir)
+	t.Setenv("TREEDB_MCP_442_HELPER_SOCK", sockPath)
+	t.Setenv("TREEDB_MCP_442_HELPER_PIDFILE", pidFile)
+	t.Cleanup(func() {
+		b, readErr := os.ReadFile(pidFile)
+		if readErr != nil {
+			return
+		}
+		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil && pid > 0 {
+			if proc, findErr := os.FindProcess(pid); findErr == nil {
+				_ = proc.Signal(syscall.SIGKILL)
+			}
+		}
+	})
+
+	// Launch 1 starter + 4 queued auto-start callers concurrently.
+	const autoStartCallers = 5
+	autoErrs := make(chan error, autoStartCallers)
+	var wg sync.WaitGroup
+	for i := 0; i < autoStartCallers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			autoErrs <- mcpserver.RunStdioProxyWithProfile(
+				context.Background(),
+				sockPath,
+				[]string{"-test.run=^TestAutoStartDaemonHelper$"},
+				bytes.NewReader(nil),
+				&bytes.Buffer{},
+				mcpserver.ProfileFull,
+			)
+		}()
+	}
+
+	// Wait until the daemon becomes ready (first --no-autostart probe succeeds),
+	// then fire concurrent --no-autostart probes while queued waiters drain.
+	probeDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(probeDeadline) {
+		probeErr := mcpserver.RunStdioProxyWithProfile(
+			context.Background(),
+			sockPath,
+			nil,
+			bytes.NewReader(nil),
+			&bytes.Buffer{},
+			mcpserver.ProfileFull,
+		)
+		if probeErr == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	const probeCallers = 8
+	probeErrs := make(chan error, probeCallers)
+	for i := 0; i < probeCallers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			probeErrs <- mcpserver.RunStdioProxyWithProfile(
+				context.Background(),
+				sockPath,
+				nil,
+				bytes.NewReader(nil),
+				&bytes.Buffer{},
+				mcpserver.ProfileFull,
+			)
+		}()
+	}
+
+	wg.Wait()
+	close(autoErrs)
+	close(probeErrs)
+
+	for callErr := range autoErrs {
+		if callErr != nil {
+			t.Fatalf("queued auto-start caller failed: %v", callErr)
+		}
+	}
+	for probeErr := range probeErrs {
+		if probeErr != nil {
+			t.Fatalf("concurrent --no-autostart probe blocked by queued waiter: %v", probeErr)
+		}
+	}
+
+	spawns, err := filepath.Glob(filepath.Join(spawnDir, "spawn-*.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spawns) != 1 {
+		t.Fatalf("expected exactly 1 daemon spawn, got %d (%v)", len(spawns), spawns)
+	}
+}
+
 func TestRunStdioProxy_AutoStartTimeoutIncludesLogPathAndOutput(t *testing.T) {
 	dir, err := os.MkdirTemp("", "tmcp442-*")
 	if err != nil {

@@ -3453,24 +3453,24 @@ func openDaemonAutoStartLog(logPath string) (*os.File, error) {
 // startup log before the owning daemon finishes initialization or its starter
 // finishes reading the failure log tail. The lock file is intentionally never
 // unlinked so mutual exclusion holds across concurrent waiters.
-func acquireDaemonAutoStartLock(ctx context.Context, lockPath, sockPath, logPath string, deadline time.Time) (*os.File, error) {
+func acquireDaemonAutoStartLock(ctx context.Context, lockPath, sockPath, logPath string, deadline time.Time) (*os.File, bool, error) {
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return nil, fmt.Errorf("create daemon auto-start lock dir for %s: %w", lockPath, err)
+		return nil, false, fmt.Errorf("create daemon auto-start lock dir for %s: %w", lockPath, err)
 	}
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("open daemon auto-start lock %s: %w", lockPath, err)
+		return nil, false, fmt.Errorf("open daemon auto-start lock %s: %w", lockPath, err)
 	}
 	acquired, retryable, flockErr := tryFlockExclusive(f)
 	if acquired {
-		return f, nil
+		return f, false, nil
 	}
 	if !retryable {
 		_ = f.Close()
 		if isFlockUnsupported(flockErr) {
-			return nil, nil
+			return nil, false, nil
 		}
-		return nil, fmt.Errorf("acquire daemon auto-start lock %s: %w", lockPath, flockErr)
+		return nil, false, fmt.Errorf("acquire daemon auto-start lock %s: %w", lockPath, flockErr)
 	}
 
 	ticker := time.NewTicker(daemonAutoStartLockPollInterval)
@@ -3482,11 +3482,11 @@ func acquireDaemonAutoStartLock(ctx context.Context, lockPath, sockPath, logPath
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				prefix = "timed out waiting for auto-started daemon"
 			}
-			return nil, formatDaemonAutoStartErr(prefix, sockPath, logPath, nil, ctx.Err())
+			return nil, false, formatDaemonAutoStartErr(prefix, sockPath, logPath, nil, ctx.Err())
 		}
 		if !time.Now().Before(deadline) {
 			_ = f.Close()
-			return nil, formatDaemonAutoStartErr("timed out waiting for auto-started daemon", sockPath, logPath, nil, nil)
+			return nil, false, formatDaemonAutoStartErr("timed out waiting for auto-started daemon", sockPath, logPath, nil, nil)
 		}
 		select {
 		case <-ctx.Done():
@@ -3495,21 +3495,33 @@ func acquireDaemonAutoStartLock(ctx context.Context, lockPath, sockPath, logPath
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				prefix = "timed out waiting for auto-started daemon"
 			}
-			return nil, formatDaemonAutoStartErr(prefix, sockPath, logPath, nil, ctx.Err())
+			return nil, false, formatDaemonAutoStartErr(prefix, sockPath, logPath, nil, ctx.Err())
 		case <-ticker.C:
+			// Check readiness under a shared LOCK_SH before attempting LOCK_EX so
+			// queued waiters never transiently block concurrent --no-autostart
+			// probes once the booting daemon releases its startup lock.
+			ready, readyErr := daemonReady(sockPath, lockPath, true)
+			if readyErr != nil {
+				_ = f.Close()
+				return nil, false, readyErr
+			}
+			if ready {
+				_ = f.Close()
+				return nil, true, nil
+			}
 			// Never accept canDialUnix while another OFD holds the startup lock:
 			// MultiDaemon binds the Unix socket before TLS setup finishes, and a
 			// dying child's parent reads the failure log tail before unlocking.
 			acquired, retryable, flockErr = tryFlockExclusive(f)
 			if acquired {
-				return f, nil
+				return f, false, nil
 			}
 			if !retryable {
 				_ = f.Close()
 				if isFlockUnsupported(flockErr) {
-					return nil, nil
+					return nil, false, nil
 				}
-				return nil, fmt.Errorf("acquire daemon auto-start lock %s: %w", lockPath, flockErr)
+				return nil, false, fmt.Errorf("acquire daemon auto-start lock %s: %w", lockPath, flockErr)
 			}
 		}
 	}
@@ -3610,9 +3622,12 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 	logPath := daemonAutoStartLogPath(sockPath)
 	lockPath := daemonAutoStartLockPath(sockPath)
 
-	lockFile, err := acquireDaemonAutoStartLock(ctx, lockPath, sockPath, logPath, deadline)
+	lockFile, alreadyReady, err := acquireDaemonAutoStartLock(ctx, lockPath, sockPath, logPath, deadline)
 	if err != nil {
 		return err
+	}
+	if alreadyReady {
+		return nil
 	}
 	keepLockOnReturn := false
 	if lockFile != nil {
