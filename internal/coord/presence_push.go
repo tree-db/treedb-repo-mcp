@@ -3226,8 +3226,6 @@ func (s *Service) checkCursorReturnBarrier(aid, sessionID, afterID string, expec
 type DeliveryClaimHandle struct {
 	mu        sync.Mutex
 	svc       *Service
-	agentID   string
-	sessionID string
 	msgID     string
 	expiresAt int64
 	transport string
@@ -3236,9 +3234,10 @@ type DeliveryClaimHandle struct {
 }
 
 // Commit persists the durable delivery marker for a provisionally claimed
-// message and then releases its in-memory reservation. If persisting the
-// durable marker fails, the delivery state is retained in pendingLiveDelivered
-// before releasing inFlightClaims so competing consumers do not double-deliver.
+// message using the exact target identity reserved at claim time, and then
+// releases its in-memory reservation. If persisting the durable marker fails,
+// the delivery state is retained in pendingLiveDelivered before releasing
+// inFlightClaims so competing consumers do not double-deliver.
 func (h *DeliveryClaimHandle) Commit() {
 	if h == nil {
 		return
@@ -3253,8 +3252,6 @@ func (h *DeliveryClaimHandle) Commit() {
 	targets := h.targets
 	h.targets = nil
 	svc := h.svc
-	agentID := h.agentID
-	sessionID := h.sessionID
 	msgID := h.msgID
 	expiresAt := h.expiresAt
 	transport := h.transport
@@ -3262,35 +3259,108 @@ func (h *DeliveryClaimHandle) Commit() {
 
 	defer func() {
 		svc.mu.Lock()
+		if svc.activeSSEClaims > 0 {
+			svc.activeSSEClaims--
+		}
 		svc.unregisterInFlightClaimsLocked(targets)
 		svc.mu.Unlock()
 	}()
-	_, _, failed, complete, _, _, _ := svc.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(
-		context.Background(), agentID, sessionID, "", 0, nil, []string{msgID}, transport, false, false,
-	)
-	if !complete || len(failed) > 0 {
+	target := targets[msgID]
+	ok := svc.commitDeliveredTarget(msgID, target, transport)
+	if !ok {
 		nowUnix := svc.now().Unix()
 		marker := MessageRecord{
 			ID:        msgID,
 			ExpiresAt: expiresAt,
 		}
-		for _, target := range targets {
-			if target.sessionKey != "" {
-				if marker.DeliveredBySession == nil {
-					marker.DeliveredBySession = make(map[string]int64, 1)
-				}
-				marker.DeliveredBySession[target.sessionKey] = nowUnix
-			} else if target.agentKey != "" {
-				if marker.DeliveredBy == nil {
-					marker.DeliveredBy = make(map[string]int64, 1)
-				}
-				marker.DeliveredBy[target.agentKey] = nowUnix
-			}
+		if target.sessionKey != "" {
+			marker.DeliveredBySession = map[string]int64{target.sessionKey: nowUnix}
+		} else if target.agentKey != "" {
+			marker.DeliveredBy = map[string]int64{target.agentKey: nowUnix}
 		}
 		svc.mu.Lock()
 		svc.recordPendingLiveDeliveredLocked(marker)
 		svc.mu.Unlock()
 	}
+}
+
+func (s *Service) commitDeliveredTarget(msgID string, target claimedDeliveryTarget, mode string) bool {
+	if s == nil || s.readOnly || msgID == "" || (target.sessionKey == "" && target.agentKey == "") {
+		return true
+	}
+	changed := false
+	ok := true
+	func() {
+		unlock := s.lockWrite()
+		defer unlock()
+		if s.closed || s.msgCol == nil {
+			ok = false
+			return
+		}
+		raw, err := doccodec.GetJSON(s.msgCol, []byte(msgID))
+		if err != nil {
+			ok = false
+			return
+		}
+		if len(raw) == 0 {
+			return
+		}
+		var rec MessageRecord
+		if DecodeMessageRecord(raw, &rec) != nil {
+			ok = false
+			return
+		}
+		nowUnix := s.now().Unix()
+		recChanged := false
+		if target.sessionKey != "" {
+			if rec.DeliveredBySession == nil {
+				rec.DeliveredBySession = make(map[string]int64, 1)
+			}
+			if _, already := rec.DeliveredBySession[target.sessionKey]; !already {
+				rec.DeliveredBySession[target.sessionKey] = nowUnix
+				recChanged = true
+			}
+		} else {
+			if rec.DeliveredBy == nil {
+				rec.DeliveredBy = make(map[string]int64, 1)
+			}
+			if _, already := rec.DeliveredBy[target.agentKey]; !already {
+				rec.DeliveredBy[target.agentKey] = nowUnix
+				recChanged = true
+			}
+		}
+		if !recChanged {
+			return
+		}
+		rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy, rec.DeliveredBySession)
+		if rec.DeliveryMode == "" || rec.DeliveryMode == "queued" {
+			if mode != "" {
+				rec.DeliveryMode = mode
+			} else {
+				rec.DeliveryMode = "delivered"
+			}
+		}
+		updated, mErr := jsoncodec.Marshal(rec)
+		if mErr != nil {
+			ok = false
+			return
+		}
+		var pErr error
+		if s.markDeliveredPutFn != nil {
+			pErr = s.markDeliveredPutFn([]byte(msgID), updated)
+		} else {
+			pErr = s.putDoc(s.msgCol, []byte(msgID), updated)
+		}
+		if pErr != nil {
+			ok = false
+			return
+		}
+		changed = true
+	}()
+	if changed {
+		_ = s.flushManagerOnlyUnlocked()
+	}
+	return ok
 }
 
 // Rollback releases an in-memory provisional delivery reservation with zero
@@ -3318,6 +3388,9 @@ func (h *DeliveryClaimHandle) Rollback() {
 		}
 	}
 	svc.mu.Lock()
+	if svc.activeSSEClaims > 0 {
+		svc.activeSSEClaims--
+	}
 	svc.unregisterInFlightClaimsLocked(targets)
 	if len(rolledBackTargets) > 0 {
 		svc.recordTargetRollbackLocked(rolledBackTargets)
@@ -3415,16 +3488,19 @@ func (s *Service) claimMessageForSessionLocked(ctx context.Context, agentID, ses
 	if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) || s.isPendingLiveDeliveredLocked(msgID, canonSessionLower, aliasLowers, nowUnix) || !isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
 		return false, nil, nil, false, nil
 	}
+	s.prunePendingLiveDeliveredLocked(nowUnix)
+	if len(s.pendingLiveDelivered)+s.activeSSEClaims >= maxPendingLiveDelivered {
+		return false, nil, nil, false, fmt.Errorf("coord: pending live-delivery marker cache full (%d); deferring SSE delivery claim", maxPendingLiveDelivered)
+	}
 	target := claimedDeliveryTarget{agentKey: low}
 	if canonSessionLower != "" {
 		target = claimedDeliveryTarget{sessionKey: canonSessionLower}
 	}
 	targets := map[string]claimedDeliveryTarget{msgID: target}
+	s.activeSSEClaims++
 	s.registerInFlightClaimsLocked(targets)
 	return true, &DeliveryClaimHandle{
 		svc:       s,
-		agentID:   agentID,
-		sessionID: sessionID,
 		msgID:     msgID,
 		expiresAt: rec.ExpiresAt,
 		transport: transport,

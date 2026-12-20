@@ -286,7 +286,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			unreadOnly := true
 			rollbackGen := coordSvc.DeliveryRollbackGenForSession(agentID, sessionID)
 			beforeID := lastEventID
-			inbox, iErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
+			inbox, complete, iErr := coordSvc.InboxDetailed(r.Context(), coord.InboxOptions{
 				AgentID:          agentID,
 				SessionID:        sessionID,
 				Repo:             repo,
@@ -297,7 +297,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 				AfterID:          scanAfterID,
 				Limit:            pageLimit,
 			})
-			if iErr != nil || len(inbox.Messages) == 0 {
+			if iErr != nil || !complete || len(inbox.Messages) == 0 {
 				return true
 			}
 			var waitCh <-chan struct{}

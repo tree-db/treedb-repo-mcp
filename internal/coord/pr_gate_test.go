@@ -14889,3 +14889,119 @@ func TestClaimMessageForSessionAfterGen_DetectsRollbackBetweenReadAndClaim(t *te
 	}
 	hR.Commit()
 }
+
+func TestDeliveryClaimHandle_CommitUsesReservedTargetAfterRebind(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-sse-rebind"
+	const sessA = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
+	const sessB = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"
+
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{AgentID: agentID, SessionID: sessA, Repo: "tree-db/treedb-repo-mcp", Status: "working"}); err != nil {
+		t.Fatalf("TouchPresence sessA: %v", err)
+	}
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: "tree-db/treedb-repo-mcp", Subject: "s", Body: "b",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	// Sessionless claim binds to sessA at claim time.
+	claimed, handle, err := svc.ClaimMessageForSession(ctx, agentID, "", msg.ID, "sse")
+	if err != nil || !claimed || handle == nil {
+		t.Fatalf("ClaimMessageForSession: claimed=%v h=%v err=%v", claimed, handle, err)
+	}
+	// Rebind agent presence to sessB before Commit runs.
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{AgentID: agentID, SessionID: sessB, Repo: "tree-db/treedb-repo-mcp", Status: "working"}); err != nil {
+		t.Fatalf("TouchPresence sessB: %v", err)
+	}
+	handle.Commit()
+
+	raw, err := doccodec.GetJSON(svc.msgCol, []byte(msg.ID))
+	if err != nil || len(raw) == 0 {
+		t.Fatalf("GetJSON: len=%d err=%v", len(raw), err)
+	}
+	var rec MessageRecord
+	if err := DecodeMessageRecord(raw, &rec); err != nil {
+		t.Fatalf("DecodeMessageRecord: %v", err)
+	}
+	if rec.DeliveredBySession[sessA] == 0 {
+		t.Fatalf("expected sessA marker persisted, got %+v", rec.DeliveredBySession)
+	}
+	if rec.DeliveredBySession[sessB] != 0 {
+		t.Fatalf("expected sessB marker untouched, got %+v", rec.DeliveredBySession)
+	}
+}
+
+func TestClaimMessageForSession_EnforcesPendingLiveDeliveredLimitAndRecovers(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-sse-cap"
+	const sessID = "session-sse-cap-01"
+
+	msg1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: "tree-db/treedb-repo-mcp", Subject: "1", Body: "1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+	msg2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: "tree-db/treedb-repo-mcp", Subject: "2", Body: "2",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg2: %v", err)
+	}
+
+	// Pre-fill pendingLiveDelivered to maxPendingLiveDelivered-1 unexpired entries.
+	futureExp := svc.now().Unix() + 3600
+	svc.mu.Lock()
+	svc.pendingLiveDelivered = make(map[string]liveDeliveryMarker, maxPendingLiveDelivered)
+	for i := 0; i < maxPendingLiveDelivered-1; i++ {
+		svc.pendingLiveDelivered["synth_"+strconv.Itoa(i)] = liveDeliveryMarker{
+			expiresAt: futureExp,
+			bySession: map[string]int64{sessID: 1},
+		}
+	}
+	svc.mu.Unlock()
+
+	// msg1 consumes the final slot and fails Commit -> pendingLiveDelivered hits cap.
+	svc.markDeliveredPutFn = func(key, raw []byte) error {
+		return errors.New("injected commit failure")
+	}
+	c1, h1, err := svc.ClaimMessageForSession(ctx, agentID, sessID, msg1.ID, "sse")
+	if err != nil || !c1 || h1 == nil {
+		t.Fatalf("expected msg1 to fill final slot, got c=%v h=%v err=%v", c1, h1, err)
+	}
+	h1.Commit()
+
+	// msg2 MUST be rejected before exceeding maxPendingLiveDelivered.
+	c2, h2, err := svc.ClaimMessageForSession(ctx, agentID, sessID, msg2.ID, "sse")
+	if err == nil || c2 || h2 != nil {
+		t.Fatalf("expected msg2 rejected at cap %d, got c=%v h=%v err=%v", maxPendingLiveDelivered, c2, h2, err)
+	}
+	svc.mu.RLock()
+	gotLen := len(svc.pendingLiveDelivered)
+	svc.mu.RUnlock()
+	if gotLen != maxPendingLiveDelivered {
+		t.Fatalf("expected pendingLiveDelivered capped at %d, got %d", maxPendingLiveDelivered, gotLen)
+	}
+
+	// Recover storage and clear synthetic entries -> msg1 repairs and msg2 succeeds.
+	svc.markDeliveredPutFn = nil
+	svc.mu.Lock()
+	for i := 0; i < maxPendingLiveDelivered-1; i++ {
+		delete(svc.pendingLiveDelivered, "synth_"+strconv.Itoa(i))
+	}
+	svc.mu.Unlock()
+	svc.retryPendingLiveDelivered(10, nil)
+
+	c2r, h2r, err := svc.ClaimMessageForSession(ctx, agentID, sessID, msg2.ID, "sse")
+	if err != nil || !c2r || h2r == nil {
+		t.Fatalf("expected msg2 claim to succeed after recovery, got c=%v h=%v err=%v", c2r, h2r, err)
+	}
+	h2r.Commit()
+}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
@@ -1857,5 +1858,126 @@ func TestHandleMessageStream_LateSubscriberWakesOnRollbackWithEmptyInitialInbox(
 	}
 	if len(got) != 1 || got[0] != msg1.ID {
 		t.Fatalf("expected stream 2 to wake on rollback and deliver [%s], got %v", msg1.ID, got)
+	}
+}
+
+func TestHandleMessageStream_IncompleteInboxDoesNotAdvanceCursor(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "mem"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+	h := NewStandalone(memory.NewService(st), coordSvc)
+
+	msgCol, err := st.Manager().OpenCollection(coord.ColAgentMessages)
+	if err != nil {
+		t.Fatalf("OpenCollection(%s): %v", coord.ColAgentMessages, err)
+	}
+
+	ctx := context.Background()
+	const agentID = "agent-sse-inc"
+	const sessID = "session-sse-inc-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	seed, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-inc", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	if _, err := coordSvc.AckMessages(ctx, coord.AckInput{AgentID: agentID, SessionID: sessID, MessageIDs: []string{seed.ID}}); err != nil {
+		t.Fatalf("AckMessages seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	msg1, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-inc", ToAgentID: agentID, Repo: repo, Subject: "m1", Body: "m1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg2, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-inc", ToAgentID: agentID, Repo: repo, Subject: "m2", Body: "m2",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg2: %v", err)
+	}
+
+	// Corrupt msg1 in storage so InboxDetailed reports complete=false.
+	origRaw, err := doccodec.GetJSON(msgCol, []byte(msg1.ID))
+	if err != nil || len(origRaw) == 0 {
+		t.Fatalf("GetJSON msg1: len=%d err=%v", len(origRaw), err)
+	}
+	origCopy := append([]byte(nil), origRaw...)
+	corruptRaw := []byte(`{"id":"` + msg1.ID + `","to_agent_id":"` + agentID + `","to_lower":"` + agentID + `","subject":12345}`)
+	if _, err := doccodec.UpsertJSON(msgCol, []byte(msg1.ID), corruptRaw); err != nil {
+		t.Fatalf("UpsertJSON corrupt msg1: %v", err)
+	}
+
+	rw := &recordingFlushResponseWriter{}
+	sseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&after_id=" + seed.ID
+	req := httptest.NewRequest(http.MethodGet, url, nil).WithContext(sseCtx)
+
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(rw, req) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for rw.flushCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if rw.flushCount() == 0 {
+		t.Fatal("timed out waiting for SSE connected flush")
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	// Must NOT emit msg2 or advance cursor past unreadable msg1.
+	if got := rw.ids(); len(got) != 0 {
+		t.Fatalf("expected 0 events while inbox is incomplete, got %v", got)
+	}
+
+	// Restore msg1 and send msg3 to wake the live stream.
+	if _, err := doccodec.UpsertJSON(msgCol, []byte(msg1.ID), origCopy); err != nil {
+		t.Fatalf("UpsertJSON restore msg1: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg3, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-inc", ToAgentID: agentID, Repo: repo, Subject: "m3", Body: "m3",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg3: %v", err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for len(rw.ids()) < 3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := rw.ids()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE exit")
+	}
+	want := []string{msg1.ID, msg2.ID, msg3.ID}
+	if len(got) != len(want) {
+		t.Fatalf("expected events %v after recovery, got %v", want, got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("event[%d] mismatch: want %s got %s", i, want[i], got[i])
+		}
 	}
 }

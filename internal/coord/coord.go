@@ -362,8 +362,9 @@ type Service struct {
 	deliveryRollbackEvictedGen  uint64
 	deliveryRollbackGenByTarget map[claimedDeliveryTarget]uint64
 	inFlightClaims              map[claimedDeliveryTarget]map[string]int
-	inFlightWaitCh       map[claimedDeliveryTarget]chan struct{}
-	pendingLiveDelivered map[string]liveDeliveryMarker
+	inFlightWaitCh              map[claimedDeliveryTarget]chan struct{}
+	activeSSEClaims             int
+	pendingLiveDelivered        map[string]liveDeliveryMarker
 	readOnly             bool
 
 	msgCol           *collections.Collection
@@ -1492,6 +1493,12 @@ func isUnreadForAgent(rec MessageRecord, agentLower string) bool {
 func (s *Service) Inbox(ctx context.Context, opts InboxOptions) (InboxResponse, error) {
 	res, _, err := s.inboxDetailed(ctx, opts)
 	return res, err
+}
+
+// InboxDetailed returns the inbox response together with a completeness flag
+// indicating whether every scanned message record was read and decoded without error.
+func (s *Service) InboxDetailed(ctx context.Context, opts InboxOptions) (InboxResponse, bool, error) {
+	return s.inboxDetailed(ctx, opts)
 }
 
 func (s *Service) inboxDetailed(_ context.Context, opts InboxOptions) (InboxResponse, bool, error) {
