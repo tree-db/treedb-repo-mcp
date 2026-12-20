@@ -1249,10 +1249,11 @@ func exclusiveWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRec
 }
 
 // starvedMultiSlotWaiterBlockingHost returns a queued non-exclusive multi-slot
-// waiter (e.g. 2-slot go-test-race) that cannot currently fit on h and has
-// already waited at least DefaultComputeUnitLeaseTTLSec, so 1-slot fast-lane
-// backfill stops admitting new jobs and lets h drain without starving it.
-func starvedMultiSlotWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRecord, usedSlots int, nowUnix int64) *ComputeWaiterRecord {
+// waiter (e.g. 2-slot go-test-race) that matches h and has already waited at
+// least DefaultComputeUnitLeaseTTLSec, so 1-slot fast-lane backfill yields and
+// lets h drain/offer without starving or sniping the aged waiter (including when
+// a blocking lease expires between waitlist sweeps).
+func starvedMultiSlotWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRecord, nowUnix int64) *ComputeWaiterRecord {
 	if h.Status != "active" {
 		return nil
 	}
@@ -1267,9 +1268,7 @@ func starvedMultiSlotWaiterBlockingHost(waiters []ComputeWaiterRecord, h Compute
 		if !waiterMatchesHostForDrain(w, h) {
 			continue
 		}
-		if usedSlots+w.Slots > h.MaxSlots {
-			return &w
-		}
+		return &w
 	}
 	return nil
 }
@@ -1419,7 +1418,7 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 		if !reqExclusive && !req.Force {
 			blockingExcl = exclusiveWaiterBlockingHost(waitersAhead, h)
 			if blockingExcl == nil && wd.FastLane && reqSlots == 1 {
-				blockingMultiSlot = starvedMultiSlotWaiterBlockingHost(waitersAhead, h, st.UsedSlots, nowUnix)
+				blockingMultiSlot = starvedMultiSlotWaiterBlockingHost(waitersAhead, h, nowUnix)
 			}
 		}
 
@@ -2111,9 +2110,15 @@ func (s *Service) ReleaseComputeLease(_ context.Context, in ComputeReleaseInput)
 	}
 	rec = hydrateComputeLease(rec, now)
 	aid := strings.TrimSpace(in.AgentID)
-	if !in.Force && (rec.State == "active" || rec.State == "pending_ack") && aid != "" && !strings.EqualFold(aid, rec.HolderAgentID) {
-		s.mu.Unlock()
-		return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease %q is held by %q, not %q", lid, rec.HolderAgentID, aid)
+	if !in.Force && (rec.State == "active" || rec.State == "pending_ack") {
+		if aid != "" && !strings.EqualFold(aid, rec.HolderAgentID) {
+			s.mu.Unlock()
+			return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease %q is held by %q, not %q", lid, rec.HolderAgentID, aid)
+		}
+		if rec.State == "pending_ack" && waiterSessionsConflict(rec.HolderSessionID, in.SessionID) {
+			s.mu.Unlock()
+			return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease offer %q belongs to %q, not %q", lid, rec.HolderAgentID, aid)
+		}
 	}
 	rec.State = "released"
 	rec.AckDeadline = 0

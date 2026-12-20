@@ -1545,6 +1545,61 @@ func TestComputeWaitlistFastLanePassesMultiSlotRaceWithBoundedBackfill(t *testin
 	}
 }
 
+func TestComputeFastLaneDoesNotSnipeAgedMultiSlotWaiterOnExpiredLease(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 20, 7, 15, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host111", Kind: "lan", OS: "linux", Cores: 16, MemTotalGB: 64, MaxSlots: 2, Tags: []string{"linux"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Single 1-slot lease with 60s TTL occupies 1/2 slots on host111.
+	h1, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "holder-exp", Workload: "go-build", TTLSec: 60,
+	})
+	if err != nil || !h1.Acquired {
+		t.Fatalf("holder acquire failed: err=%v res=%+v", err, h1)
+	}
+
+	// 2-slot go-test-race cannot fit (1/2 used), queues at t=0.
+	qRace, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "race-aged", Workload: "go-test-race", WaitIfBusy: true,
+	})
+	if err != nil || !qRace.Queued || qRace.QueuePosition != 1 {
+		t.Fatalf("expected race-aged queued at pos 1, got err=%v res=%+v", err, qRace)
+	}
+
+	// Advance clock 300s WITHOUT running AdvanceComputeWaitlist:
+	// h1 is now expired (hydrated usedSlots=0) while race-aged has waited >= 300s.
+	now = now.Add(DefaultComputeUnitLeaseTTLSec * time.Second)
+
+	// Direct go-test-unit acquire MUST NOT snipe a slot from race-aged between sweeps.
+	snipe, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "unit-sniper", Workload: "go-test-unit",
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if snipe.Acquired || !strings.Contains(snipe.Reason, "draining for queued multi-slot waiter race-aged") {
+		t.Fatalf("expected direct go-test-unit blocked by aged multi-slot waiter when lease expired between sweeps, got res=%+v", snipe)
+	}
+
+	// Next waitlist sweep immediately offers host111 to race-aged.
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pendingRace, err := svc.ListComputeLeases(ctx, "host111", "race-aged", "pending_ack")
+	if err != nil || len(pendingRace) != 1 || pendingRace[0].Slots != 2 {
+		t.Fatalf("expected race-aged offered host111 on sweep, got err=%v leases=%+v", err, pendingRace)
+	}
+}
+
 func TestComputeWaitlistOfferRoutingExactAgentAndSessionID(t *testing.T) {
 	ctx := context.Background()
 	svc, closeFn := openTestCoord(t)
@@ -1714,6 +1769,12 @@ func TestComputeWaitlistOfferRoutingExactAgentAndSessionID(t *testing.T) {
 			LeaseID: pending[0].LeaseID, AgentID: "shared-coord", SessionID: "sess-shared-parent-22",
 		}); err == nil || !strings.Contains(err.Error(), "NOT_LEASE_HOLDER") {
 			t.Fatalf("expected NOT_LEASE_HOLDER on cross-session decline, got %v", err)
+		}
+		// Cross-session non-forced release on pending_ack must also be rejected.
+		if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+			LeaseID: pending[0].LeaseID, AgentID: "shared-coord", SessionID: "sess-shared-parent-22",
+		}); err == nil || !strings.Contains(err.Error(), "NOT_LEASE_HOLDER") {
+			t.Fatalf("expected NOT_LEASE_HOLDER on cross-session release, got %v", err)
 		}
 		// Exact requesting session accepts cleanly.
 		acc, err := svc.AcceptComputeLease(ctx, ComputeAcceptInput{
