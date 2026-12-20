@@ -445,20 +445,20 @@ type AgentListSummary struct {
 // PushSubscription represents one low-resource live message push stream
 // (SSE, MCP Streamable HTTP SSE, or HTTP long-poll).
 type PushSubscription struct {
-	ID               uint64
-	AgentID          string
-	AgentLower       string
-	MCPSessionID     string
-	MCPSessionLower  string
-	Transport        string // sse | mcp-sse | longpoll | watch
-	SessionID        string
-	Host             string
-	Repo             string
-	ConnectedAt      int64
-	BindGen          uint64
-	ServerBindSeq    uint64
-	DeliverUnread    bool
-	AfterID          string
+	ID                 uint64
+	AgentID            string
+	AgentLower         string
+	MCPSessionID       string
+	MCPSessionLower    string
+	Transport          string // sse | mcp-sse | longpoll | watch
+	SessionID          string
+	Host               string
+	Repo               string
+	ConnectedAt        int64
+	BindGen            uint64
+	ServerBindSeq      uint64
+	DeliverUnread      bool
+	AfterID            string
 	ThreadID           string
 	Priority           string
 	deferMarkDelivered bool
@@ -670,19 +670,19 @@ func (b *pushBroker) subscribeSessionWithOptions(mcpSessionID, agentID, transpor
 	}
 	b.nextID++
 	sub := &PushSubscription{
-		ID:              b.nextID,
-		AgentID:         trimmedAgent,
-		AgentLower:      agentLow,
-		MCPSessionID:    trimmedMCPSess,
-		MCPSessionLower: mcpSessLow,
-		Transport:       transport,
-		SessionID:       trimmedSess,
-		Host:            trimRunes(host, 120),
-		Repo:            trimRunes(repo, 160),
-		ConnectedAt:     nowUnix,
-		ServerBindSeq:   serverBindSeq,
-		DeliverUnread:   deliverUnread,
-		AfterID:         trimmedAfter,
+		ID:                 b.nextID,
+		AgentID:            trimmedAgent,
+		AgentLower:         agentLow,
+		MCPSessionID:       trimmedMCPSess,
+		MCPSessionLower:    mcpSessLow,
+		Transport:          transport,
+		SessionID:          trimmedSess,
+		Host:               trimRunes(host, 120),
+		Repo:               trimRunes(repo, 160),
+		ConnectedAt:        nowUnix,
+		ServerBindSeq:      serverBindSeq,
+		DeliverUnread:      deliverUnread,
+		AfterID:            trimmedAfter,
 		ThreadID:           threadLow,
 		Priority:           prioLow,
 		deferMarkDelivered: deferMarkDelivered,
@@ -1569,8 +1569,9 @@ type presenceCacheEntry struct {
 }
 
 type presenceState struct {
-	cacheMu sync.Mutex
-	cache   map[string]presenceCacheEntry
+	cacheMu           sync.Mutex
+	cache             map[string]presenceCacheEntry
+	sessionLastActive map[string]int64 // bounded by maxPresenceCacheEntries; key = agentLower + "\x00" + sessionLower
 
 	msgSeq        atomic.Uint64
 	lastAutoPrune atomic.Int64
@@ -1580,11 +1581,16 @@ type presenceState struct {
 
 func newPresenceState() *presenceState {
 	p := &presenceState{
-		cache:        make(map[string]presenceCacheEntry),
-		piggyLastSeq: make(map[string]uint64),
+		cache:             make(map[string]presenceCacheEntry),
+		sessionLastActive: make(map[string]int64),
+		piggyLastSeq:      make(map[string]uint64),
 	}
 	p.msgSeq.Store(1)
 	return p
+}
+
+func presenceSessionActivityKey(agentLower, sessionID string) string {
+	return agentLower + "\x00" + strings.ToLower(strings.TrimSpace(sessionID))
 }
 
 func normalizePresenceStatus(raw string) string {
@@ -2528,6 +2534,7 @@ func (p *presenceState) putCacheLocked(low string, entry presenceCacheEntry, now
 		p.cache = make(map[string]presenceCacheEntry)
 	}
 	p.cache[low] = entry
+	p.recordSessionActivityLocked(low, entry.rec, nowUnix)
 	if len(p.cache) <= maxPresenceCacheEntries {
 		return
 	}
@@ -2558,14 +2565,59 @@ func (p *presenceState) putCacheLocked(low string, entry presenceCacheEntry, now
 	}
 }
 
-func (p *presenceState) pruneExpiredCacheLocked(nowUnix int64) {
-	if len(p.cache) == 0 {
+func (p *presenceState) recordSessionActivityLocked(agentLower string, rec AgentPresenceRecord, nowUnix int64) {
+	if agentLower == "" || !isCanonicalSessionID(rec.SessionID) {
 		return
 	}
+	if p.sessionLastActive == nil {
+		p.sessionLastActive = make(map[string]int64)
+	}
+	key := presenceSessionActivityKey(agentLower, rec.SessionID)
+	st := strings.ToLower(strings.TrimSpace(rec.Status))
+	if st != "working" && st != "online" && st != "active" {
+		delete(p.sessionLastActive, key)
+		return
+	}
+	p.sessionLastActive[key] = rec.LastSeenAt
+	if len(p.sessionLastActive) <= maxPresenceCacheEntries {
+		return
+	}
+	cutoff := nowUnix - waiterActivePresenceWindowSec
+	for k, ts := range p.sessionLastActive {
+		if k != key && ts < cutoff {
+			delete(p.sessionLastActive, k)
+		}
+	}
+	for len(p.sessionLastActive) > maxPresenceCacheEntries {
+		oldestKey := ""
+		var oldestAt int64 = 1<<62 - 1
+		for k, ts := range p.sessionLastActive {
+			if k == key {
+				continue
+			}
+			if ts < oldestAt {
+				oldestAt = ts
+				oldestKey = k
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(p.sessionLastActive, oldestKey)
+	}
+}
+
+func (p *presenceState) pruneExpiredCacheLocked(nowUnix int64) {
 	cutoff := nowUnix - presenceCacheTTLSec
 	for k, v := range p.cache {
 		if v.rec.LastSeenAt < cutoff {
 			delete(p.cache, k)
+		}
+	}
+	sessCutoff := nowUnix - waiterActivePresenceWindowSec
+	for k, ts := range p.sessionLastActive {
+		if ts < sessCutoff {
+			delete(p.sessionLastActive, k)
 		}
 	}
 }

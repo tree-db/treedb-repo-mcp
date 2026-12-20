@@ -514,3 +514,150 @@ func TestComputeLocalLeastPreferredAndMultiHostSelectors(t *testing.T) {
 		t.Fatalf("expected LAN host185 to strictly beat local laptop regardless of bias/prefer_tags, got err=%v rec=%+v", err, recTier)
 	}
 }
+
+func TestComputeGoTestUnitFastLaneDefaultsAndSafetyGuards(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 20, 7, 0, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	reserve := 6.0
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host111", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.111",
+		Cores: 16, MemTotalGB: 16, MemReserveGB: &reserve, MaxSlots: 2, Tags: []string{"linux"},
+	}); err != nil {
+		t.Fatalf("register host111: %v", err)
+	}
+
+	// 1. Verify workload defaults (slots=1, est_mem_gb=2, default ttl=300s, non-exclusive, 20m affirm armed).
+	u1, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "unit-1", Workload: "go-test-unit",
+	})
+	if err != nil || !u1.Acquired || u1.Lease == nil {
+		t.Fatalf("acquire go-test-unit u1 failed: err=%v res=%+v", err, u1)
+	}
+	if u1.Lease.Slots != 1 || u1.Lease.EstMemGB != 2.0 || u1.Lease.TTLSec != DefaultComputeUnitLeaseTTLSec || u1.Lease.Exclusive {
+		t.Fatalf("unexpected go-test-unit defaults: %+v", u1.Lease)
+	}
+	if u1.Lease.NextAffirmAt != now.Unix()+DefaultComputeAffirmIntervalSec {
+		t.Fatalf("expected 20m affirm timer armed for go-test-unit, got next_affirm_at=%d want=%d",
+			u1.Lease.NextAffirmAt, now.Unix()+DefaultComputeAffirmIntervalSec)
+	}
+
+	// 2. A 2-slot go-test-race cannot fit (1/2 used), so it queues at pos 1.
+	qRace, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "race-1", Workload: "go-test-race", WaitIfBusy: true,
+	})
+	if err != nil || !qRace.Queued || qRace.QueuePosition != 1 {
+		t.Fatalf("expected go-test-race queued at pos 1, got err=%v res=%+v", err, qRace)
+	}
+
+	// 3. Another 1-slot go-test-unit IS admitted into the free 1-slot gap while go-test-race waits.
+	u2, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "unit-2", Workload: "go-test-unit",
+	})
+	if err != nil || !u2.Acquired || u2.Lease == nil {
+		t.Fatalf("expected go-test-unit admitted into free 1-slot gap, got err=%v res=%+v", err, u2)
+	}
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{LeaseID: u2.Lease.LeaseID, AgentID: "unit-2"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Dynamic mem_reserve_gb still blocks go-test-unit (reserve=6 + need=2 = 8 > avail=7.5).
+	lowAvail := 7.5
+	if _, err := svc.ReportComputePressure(ctx, ComputePressureInput{
+		HostID: "host111", MemAvailGB: &lowAvail, SwapPressure: "normal", Load1: 1.0, TTLSec: 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	blockedMem, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "unit-mem", Workload: "go-test-unit",
+	})
+	if err != nil || blockedMem.Acquired {
+		t.Fatalf("expected go-test-unit blocked by mem_reserve_gb pressure, got err=%v res=%+v", err, blockedMem)
+	}
+	if !strings.Contains(blockedMem.Reason, "mem_avail=") {
+		t.Fatalf("expected mem_avail reason, got %q", blockedMem.Reason)
+	}
+
+	// Clear pressure; advance past DefaultComputeUnitLeaseTTLSec so race-1 hits anti-starvation cap.
+	now = now.Add(DefaultComputeUnitLeaseTTLSec * time.Second)
+	okAvail := 16.0
+	if _, err := svc.ReportComputePressure(ctx, ComputePressureInput{
+		HostID: "host111", MemAvailGB: &okAvail, SwapPressure: "normal", Load1: 1.0, TTLSec: 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.HeartbeatComputeLease(ctx, ComputeHeartbeatInput{LeaseID: u1.Lease.LeaseID, AgentID: "unit-1"}); err != nil {
+		t.Fatal(err)
+	}
+	blockedStarve, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "unit-starve", Workload: "go-test-unit",
+	})
+	if err != nil || blockedStarve.Acquired || !strings.Contains(blockedStarve.Reason, "draining for queued multi-slot waiter race-1") {
+		t.Fatalf("expected anti-starvation guard after 5m wait, got err=%v res=%+v", err, blockedStarve)
+	}
+
+	// Cancel race-1 and release u1 so host111 is free.
+	if _, err := svc.CancelComputeWait(ctx, ComputeCancelWaitInput{WaiterID: qRace.Waiter.WaiterID, AgentID: "race-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{LeaseID: u1.Lease.LeaseID, AgentID: "unit-1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Exclusive active lease blocks go-test-unit.
+	excl, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "bench-holder", Workload: "bench",
+	})
+	if err != nil || !excl.Acquired {
+		t.Fatalf("acquire exclusive bench failed: err=%v res=%+v", err, excl)
+	}
+	blockedExcl, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "unit-excl", Workload: "go-test-unit",
+	})
+	if err != nil || blockedExcl.Acquired || !strings.Contains(blockedExcl.Reason, "exclusive lease held") {
+		t.Fatalf("expected go-test-unit blocked by exclusive lease, got err=%v res=%+v", err, blockedExcl)
+	}
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{LeaseID: excl.Lease.LeaseID, AgentID: "bench-holder"}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(25 * time.Second) // let 20s shadow reservation from bench-holder decay
+
+	// 6. Queued exclusive waiter also blocks go-test-unit while host drains.
+	h1, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "build-holder", Workload: "go-build",
+	})
+	if err != nil || !h1.Acquired {
+		t.Fatalf("acquire build-holder failed: err=%v res=%+v", err, h1)
+	}
+	exclTrue := true
+	qExcl, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "bench-waiter", Workload: "bench", Exclusive: &exclTrue, WaitIfBusy: true,
+	})
+	if err != nil || !qExcl.Queued {
+		t.Fatalf("expected bench-waiter queued, got err=%v res=%+v", err, qExcl)
+	}
+	blockedExclWait, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "unit-drain", Workload: "go-test-unit",
+	})
+	if err != nil || blockedExclWait.Acquired || !strings.Contains(blockedExclWait.Reason, "draining for queued exclusive waiter bench-waiter") {
+		t.Fatalf("expected go-test-unit blocked by queued exclusive waiter, got err=%v res=%+v", err, blockedExclWait)
+	}
+
+	// 7. Static mem_reserve_gb check blocks go-test-unit when reserve + 2 > mem_total.
+	tightReserve := 15.0
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host-tight", Kind: "lan", OS: "linux", Cores: 8, MemTotalGB: 16, MemReserveGB: &tightReserve, MaxSlots: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	blockedStaticMem, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host-tight", AgentID: "unit-static", Workload: "go-test-unit",
+	})
+	if err != nil || blockedStaticMem.Acquired || !strings.Contains(blockedStaticMem.Reason, "exceeds host mem_total") {
+		t.Fatalf("expected go-test-unit blocked by static mem_reserve_gb, got err=%v res=%+v", err, blockedStaticMem)
+	}
+}
