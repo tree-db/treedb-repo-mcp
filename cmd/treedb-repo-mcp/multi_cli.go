@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -363,8 +364,33 @@ func dbDirExists(cfg config.Config) bool {
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		return false
 	}
-	_, err := os.Lstat(cfg.DBDir())
-	return err == nil || !errors.Is(err, os.ErrNotExist)
+	dbDir := filepath.Clean(cfg.DBDir())
+	if _, err := os.Lstat(dbDir); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		// Walk ancestors to catch a dangling symlink at DataDir (or any
+		// intermediate component), which causes Lstat(dbDir) to return ENOENT.
+		for cur := filepath.Dir(dbDir); ; {
+			info, lerr := os.Lstat(cur)
+			if lerr == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					_, serr := os.Stat(cur)
+					return serr != nil
+				}
+				return false
+			}
+			if !errors.Is(lerr, os.ErrNotExist) {
+				return true
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return false
+			}
+			cur = parent
+		}
+	}
+	return true
 }
 
 func buildOfflineMultiStatus(resolved []config.NamedRepoConfig, sockPath, httpAddr string) daemon.MultiStatusReport {

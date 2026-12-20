@@ -520,4 +520,45 @@ func TestBuildOfflineMultiStatus_MissingVsCorruptIndex(t *testing.T) {
 			t.Fatalf("expected dangling status table output to contain %q, got:\n%s", want, danglingOut)
 		}
 	}
+
+	// Dangling DataDir symlink itself -> error (not stale / "store not initialized yet").
+	danglingParentLink := filepath.Join(tmp, "dangling-datadir-link")
+	if err := os.Symlink(filepath.Join(tmp, "nonexistent-datadir"), danglingParentLink); err != nil {
+		t.Fatal(err)
+	}
+	danglingParentRep := buildOfflineMultiStatus([]config.NamedRepoConfig{
+		{
+			Name: "org/dangling-parent",
+			Config: config.Config{
+				RepoDir: danglingRepo,
+				DataDir: danglingParentLink,
+			},
+		},
+	}, "", "")
+	if danglingParentRep.OverallHealth != "error" {
+		t.Fatalf("dangling DataDir OverallHealth = %q, want error", danglingParentRep.OverallHealth)
+	}
+	if len(danglingParentRep.Summaries) != 1 || danglingParentRep.Summaries[0].Health != "error" {
+		t.Fatalf("dangling DataDir summaries = %+v, want single error summary", danglingParentRep.Summaries)
+	}
+	if strings.Contains(danglingParentRep.Summaries[0].HealthReason, "store not initialized yet") {
+		t.Fatalf("dangling DataDir HealthReason must not say store not initialized yet: %q", danglingParentRep.Summaries[0].HealthReason)
+	}
+	if !strings.Contains(danglingParentRep.Summaries[0].HealthReason, "failed to open index") {
+		t.Fatalf("dangling DataDir HealthReason = %q, want 'failed to open index'", danglingParentRep.Summaries[0].HealthReason)
+	}
+
+	// Genuinely absent DataDir under a real existing parent -> stale.
+	absentRep := buildOfflineMultiStatus([]config.NamedRepoConfig{
+		{
+			Name: "org/absent",
+			Config: config.Config{
+				RepoDir: missingRepo,
+				DataDir: filepath.Join(tmp, "missing-nested", "data"),
+			},
+		},
+	}, "", "")
+	if absentRep.OverallHealth != "stale" || len(absentRep.Summaries) != 1 || absentRep.Summaries[0].Health != "stale" {
+		t.Fatalf("absent nested DataDir = %+v, want stale", absentRep.Summaries)
+	}
 }
