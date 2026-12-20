@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -174,4 +175,154 @@ func TestAcquireDaemonAutoStartLock_BusyProbeSkipsExclusiveLockOnReady(t *testin
 		t.Fatalf("expected 1 probe call on cold start, got %d", coldCalls)
 	}
 	releaseDaemonAutoStartLock(coldFile)
+}
+
+func runBoundedErr(t *testing.T, fn func() error) error {
+	t.Helper()
+	ch := make(chan error, 1)
+	go func() {
+		ch <- fn()
+	}()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(1 * time.Second):
+		t.Fatal("operation blocked longer than 1s (possible FIFO hang)")
+		return nil
+	}
+}
+
+func TestOpenDaemonAutoStartLog_RejectsSymlinkFIFOAndTightensPermissions(t *testing.T) {
+	t.Run("symlink_rejected_target_untouched", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target.txt")
+		const sentinel = "do-not-truncate\n"
+		if err := os.WriteFile(target, []byte(sentinel), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		logPath := filepath.Join(dir, "daemon.sock.autostart.log")
+		if err := os.Symlink(target, logPath); err != nil {
+			t.Fatal(err)
+		}
+		f, err := openDaemonAutoStartLog(logPath)
+		if f != nil {
+			_ = f.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), logPath) {
+			t.Fatalf("expected symlink error mentioning %q, got: %v", logPath, err)
+		}
+		got, readErr := os.ReadFile(target)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(got) != sentinel {
+			t.Fatalf("symlink target was modified: got %q, want %q", string(got), sentinel)
+		}
+	})
+
+	t.Run("regular_file_0644_tightened_to_0600_and_truncated", func(t *testing.T) {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, "daemon.sock.autostart.log")
+		if err := os.WriteFile(logPath, []byte("old log contents\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(logPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f, err := openDaemonAutoStartLog(logPath)
+		if err != nil {
+			t.Fatalf("openDaemonAutoStartLog: %v", err)
+		}
+		_ = f.Close()
+		info, err := os.Stat(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected mode 0600, got %04o", info.Mode().Perm())
+		}
+		if info.Size() != 0 {
+			t.Fatalf("expected truncated log (0 bytes), got %d", info.Size())
+		}
+	})
+
+	t.Run("fifo_rejected_without_blocking", func(t *testing.T) {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, "daemon.sock.autostart.log")
+		if err := syscall.Mkfifo(logPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := runBoundedErr(t, func() error {
+			f, openErr := openDaemonAutoStartLog(logPath)
+			if f != nil {
+				_ = f.Close()
+			}
+			return openErr
+		})
+		if err == nil || !strings.Contains(err.Error(), logPath) {
+			t.Fatalf("expected FIFO error mentioning %q, got: %v", logPath, err)
+		}
+	})
+}
+
+func TestAutoStartLock_RejectsFIFOAndSymlinkWithoutBlocking(t *testing.T) {
+	t.Run("fifo", func(t *testing.T) {
+		dir := t.TempDir()
+		lockPath := filepath.Join(dir, "daemon.sock.autostart.lock")
+		if err := syscall.Mkfifo(lockPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		readErr := runBoundedErr(t, func() error {
+			_, _, err := withAutoStartReadLock(lockPath, func() bool { return true })
+			return err
+		})
+		if readErr == nil || !strings.Contains(readErr.Error(), lockPath) {
+			t.Fatalf("expected read-lock FIFO error mentioning %q, got: %v", lockPath, readErr)
+		}
+		acqErr := runBoundedErr(t, func() error {
+			f, _, err := acquireDaemonAutoStartLock(
+				context.Background(),
+				lockPath,
+				filepath.Join(dir, "daemon.sock"),
+				filepath.Join(dir, "daemon.sock.autostart.log"),
+				time.Now().Add(time.Second),
+			)
+			if f != nil {
+				releaseDaemonAutoStartLock(f)
+			}
+			return err
+		})
+		if acqErr == nil || !strings.Contains(acqErr.Error(), lockPath) {
+			t.Fatalf("expected acquire-lock FIFO error mentioning %q, got: %v", lockPath, acqErr)
+		}
+	})
+
+	t.Run("symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target.lock")
+		if err := os.WriteFile(target, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(dir, "daemon.sock.autostart.lock")
+		if err := os.Symlink(target, lockPath); err != nil {
+			t.Fatal(err)
+		}
+		_, _, readErr := withAutoStartReadLock(lockPath, func() bool { return true })
+		if readErr == nil || !strings.Contains(readErr.Error(), lockPath) {
+			t.Fatalf("expected read-lock symlink error mentioning %q, got: %v", lockPath, readErr)
+		}
+		f, _, acqErr := acquireDaemonAutoStartLock(
+			context.Background(),
+			lockPath,
+			filepath.Join(dir, "daemon.sock"),
+			filepath.Join(dir, "daemon.sock.autostart.log"),
+			time.Now().Add(time.Second),
+		)
+		if f != nil {
+			releaseDaemonAutoStartLock(f)
+		}
+		if acqErr == nil || !strings.Contains(acqErr.Error(), lockPath) {
+			t.Fatalf("expected acquire-lock symlink error mentioning %q, got: %v", lockPath, acqErr)
+		}
+	})
 }

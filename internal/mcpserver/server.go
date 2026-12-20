@@ -3445,7 +3445,7 @@ func openDaemonAutoStartLog(logPath string) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
 		return nil, err
 	}
-	return os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	return openAutoStartLogFile(logPath)
 }
 
 // acquireDaemonAutoStartLock serializes auto-start attempts per socket path so
@@ -3490,7 +3490,7 @@ func acquireDaemonAutoStartLockWithProbe(
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, false, fmt.Errorf("create daemon auto-start lock dir for %s: %w", lockPath, err)
 	}
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := openAutoStartLockFile(lockPath, true)
 	if err != nil {
 		return nil, false, fmt.Errorf("open daemon auto-start lock %s: %w", lockPath, err)
 	}
@@ -3582,7 +3582,7 @@ func readLogTail(path string, maxBytes int) string {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || info.Size() <= 0 {
+	if err != nil || info.Size() <= 0 || !info.Mode().IsRegular() {
 		return ""
 	}
 	truncated := false

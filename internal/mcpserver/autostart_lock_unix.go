@@ -5,6 +5,7 @@ package mcpserver
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -12,6 +13,53 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
 )
+
+func openRegularFileNoFollowNonBlock(path string, flag int, perm os.FileMode) (*os.File, error) {
+	f, err := os.OpenFile(path, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, perm)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("not a regular file")
+	}
+	return f, nil
+}
+
+func openAutoStartLogFile(logPath string) (*os.File, error) {
+	f, err := openRegularFileNoFollowNonBlock(logPath, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open daemon auto-start log %s: %w", logPath, err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("chmod daemon auto-start log %s: %w", logPath, err)
+	}
+	if err := f.Truncate(0); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("truncate daemon auto-start log %s: %w", logPath, err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("seek daemon auto-start log %s: %w", logPath, err)
+	}
+	return f, nil
+}
+
+func openAutoStartLockFile(lockPath string, create bool) (*os.File, error) {
+	flag := os.O_RDONLY
+	perm := os.FileMode(0)
+	if create {
+		flag = os.O_CREATE | os.O_RDWR
+		perm = 0o600
+	}
+	return openRegularFileNoFollowNonBlock(lockPath, flag, perm)
+}
 
 func attachAutoStartLockFD(cmd *exec.Cmd, f *os.File) bool {
 	if cmd == nil || f == nil {
@@ -69,7 +117,7 @@ func isFlockUnsupported(err error) bool {
 // not support flock invoke fn directly and report acquired=true so legacy or
 // externally started daemons remain dialable.
 func withAutoStartReadLock(lockPath string, fn func() bool) (acquired bool, ok bool, err error) {
-	f, err := os.OpenFile(lockPath, os.O_RDONLY, 0)
+	f, err := openAutoStartLockFile(lockPath, false)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return false, false, fmt.Errorf("open daemon auto-start lock %s: %w", lockPath, err)
@@ -85,7 +133,7 @@ func withAutoStartReadLock(lockPath string, fn func() bool) (acquired bool, ok b
 			}
 			return false, false, fmt.Errorf("stat daemon auto-start lock %s: %w", lockPath, statErr)
 		}
-		f, err = os.OpenFile(lockPath, os.O_RDONLY, 0)
+		f, err = openAutoStartLockFile(lockPath, false)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return true, true, nil
