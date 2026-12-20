@@ -557,3 +557,80 @@ func TestDaemonAutoStartBasePath_HashesBasenameOnly(t *testing.T) {
 		t.Fatalf("expected daemon.sock and DAEMON.sock locks to share inode (%q vs %q)", lowerLock, upperLock)
 	}
 }
+
+func TestWaitNoAutoStartSocket_TransientBusyThenReady(t *testing.T) {
+	t.Run("transient_busy_then_ready", func(t *testing.T) {
+		calls := 0
+		err := waitNoAutoStartSocket(
+			context.Background(),
+			"/tmp/daemon.sock",
+			"/tmp/.daemon.sock.autostart.lock",
+			500*time.Millisecond,
+			func(_, _ string) (daemonReadinessProbe, error) {
+				calls++
+				if calls < 3 {
+					return daemonProbeBusy, nil
+				}
+				return daemonProbeReady, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("expected nil after transient busy probes, got: %v", err)
+		}
+		if calls != 3 {
+			t.Fatalf("expected 3 probe calls, got %d", calls)
+		}
+	})
+
+	t.Run("not_ready_returns_immediately", func(t *testing.T) {
+		calls := 0
+		err := waitNoAutoStartSocket(
+			context.Background(),
+			"/tmp/daemon.sock",
+			"/tmp/.daemon.sock.autostart.lock",
+			500*time.Millisecond,
+			func(_, _ string) (daemonReadinessProbe, error) {
+				calls++
+				return daemonProbeNotReady, nil
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "not listening") {
+			t.Fatalf("expected not listening error, got: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected 1 probe call, got %d", calls)
+		}
+	})
+
+	t.Run("persistent_busy_times_out_with_not_listening", func(t *testing.T) {
+		err := waitNoAutoStartSocket(
+			context.Background(),
+			"/tmp/daemon.sock",
+			"/tmp/.daemon.sock.autostart.lock",
+			60*time.Millisecond,
+			func(_, _ string) (daemonReadinessProbe, error) {
+				return daemonProbeBusy, nil
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "not listening") {
+			t.Fatalf("expected not listening error after busy timeout, got: %v", err)
+		}
+	})
+
+	t.Run("canceled_while_busy", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		err := waitNoAutoStartSocket(
+			ctx,
+			"/tmp/daemon.sock",
+			"/tmp/.daemon.sock.autostart.lock",
+			500*time.Millisecond,
+			func(_, _ string) (daemonReadinessProbe, error) {
+				cancel()
+				return daemonProbeBusy, nil
+			},
+		)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got: %v", err)
+		}
+	})
+}

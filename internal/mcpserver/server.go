@@ -3398,6 +3398,7 @@ const (
 	daemonAutoStartTimeout          = 15 * time.Second
 	daemonAutoStartPollInterval     = 150 * time.Millisecond
 	daemonAutoStartLockPollInterval = 25 * time.Millisecond
+	daemonNoAutoStartBusyWait       = 500 * time.Millisecond
 	daemonAutoStartLogTailBytes     = 2048
 )
 
@@ -3661,16 +3662,60 @@ func formatDaemonAutoStartErr(prefix, sockPath, logPath string, logFile *os.File
 	return fmt.Errorf("%s on %s (%s)", prefix, sockPath, logNote)
 }
 
+func waitNoAutoStartSocket(
+	ctx context.Context,
+	sockPath, lockPath string,
+	waitTimeout time.Duration,
+	probeFn func(sockPath, lockPath string) (daemonReadinessProbe, error),
+) error {
+	deadline := time.Now().Add(waitTimeout)
+	var ticker *time.Ticker
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
+	for {
+		probe, err := probeFn(sockPath, lockPath)
+		if err != nil {
+			return err
+		}
+		switch probe {
+		case daemonProbeReady:
+			return nil
+		case daemonProbeNotReady:
+			return fmt.Errorf("daemon socket %q is not listening (start `treedb-repo-mcp daemon` first)", sockPath)
+		}
+		// daemonProbeBusy: briefly retry under LOCK_SH so a transient LOCK_EX
+		// recheck on an already-ready daemon does not cause a false failure.
+		if ctx.Err() != nil {
+			return formatDaemonAutoStartPreLaunchErr(daemonAutoStartCtxPrefix(ctx.Err()), sockPath, daemonAutoStartLogPath(sockPath), ctx.Err())
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("daemon socket %q is not listening (start `treedb-repo-mcp daemon` first)", sockPath)
+		}
+		if ticker == nil {
+			ticker = time.NewTicker(daemonAutoStartLockPollInterval)
+		}
+		select {
+		case <-ctx.Done():
+			return formatDaemonAutoStartPreLaunchErr(daemonAutoStartCtxPrefix(ctx.Err()), sockPath, daemonAutoStartLogPath(sockPath), ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
 func ensureDaemonSocket(ctx context.Context, sockPath string, autoStartArgs []string) error {
-	ready, err := daemonReady(sockPath, daemonAutoStartLockPath(sockPath), true)
+	lockPath := daemonAutoStartLockPath(sockPath)
+	if len(autoStartArgs) == 0 {
+		return waitNoAutoStartSocket(ctx, sockPath, lockPath, daemonNoAutoStartBusyWait, probeDaemonReady)
+	}
+	ready, err := daemonReady(sockPath, lockPath, true)
 	if err != nil {
 		return err
 	}
 	if ready {
 		return nil
-	}
-	if len(autoStartArgs) == 0 {
-		return fmt.Errorf("daemon socket %q is not listening (start `treedb-repo-mcp daemon` first)", sockPath)
 	}
 	exe, err := os.Executable()
 	if err != nil {
