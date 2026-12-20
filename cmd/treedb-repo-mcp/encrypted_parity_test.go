@@ -665,11 +665,12 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 		t.Fatalf("expected deduplicated orphan_dir count=2 across repeated orphan_scan timeouts, got %d (%+v)", orphanCount, hDedup.StorageWatchdogWarnings)
 	}
 
-	// Seed critical sealed_leaf_generations + compact_storage_debt + typed-storage
-	// debt warnings for traces-db, then skip leaf scan and compaction plan
-	// (HasLeafVlogCount=false, HasCompactPlan=false): all plan-derived and leaf
-	// alerts must remain visible until fresh observations confirm recovery.
-	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
+	// Seed critical sealed_leaf_generations (2 consecutive scans to confirm past
+	// debounce) + compact_storage_debt + typed-storage debt warnings for
+	// traces-db, then skip leaf scan and compaction plan (HasLeafVlogCount=false,
+	// HasCompactPlan=false): all plan-derived and leaf alerts must remain visible
+	// until fresh observations confirm recovery.
+	tracesObs := []telemetry.DBStorageHygiene{{
 		Target:             "traces-db",
 		DatabaseID:         "aux:traces-db",
 		DBDir:              filepath.Join(tmp, "traces-db"),
@@ -708,7 +709,9 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 				Bytes:    128 << 20,
 			},
 		},
-	}}, false)
+	}}
+	md.RecordWatchdogObservations(tracesObs, false)
+	md.RecordWatchdogObservations(tracesObs, false)
 	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
 		Target:           "traces-db",
 		DatabaseID:       "aux:traces-db",
@@ -752,8 +755,8 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 	}
 
 	// 3c. Publish independently completed leaf census even when dir_scan timed out
-	//     without a compact_storage_plan error.
-	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
+	//     without a compact_storage_plan error (confirmed across 2 scans).
+	dirScanLeafObs := []telemetry.DBStorageHygiene{{
 		Target:             "org/dirscan-timeout",
 		DatabaseID:         "repo:org/dirscan-timeout",
 		DBDir:              filepath.Join(tmp, "dirscan-timeout"),
@@ -766,7 +769,9 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 			Severity: "critical",
 			Count:    92,
 		}},
-	}}, false)
+	}}
+	md.RecordWatchdogObservations(dirScanLeafObs, false)
+	md.RecordWatchdogObservations(dirScanLeafObs, false)
 	hDirScanLeaf := fetchHealth()
 	var sawDirScanLeaf bool
 	for _, w := range hDirScanLeaf.StorageWatchdogWarnings {
