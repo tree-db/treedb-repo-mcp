@@ -232,21 +232,22 @@ type prGateDeliveryKey struct {
 }
 
 type prGatePendingItem struct {
-	key        string
-	repo       string
-	pr         int
-	reasons    []string
-	reasonsKey string
-	state      PRGateState
-	stateSeq   uint64
-	subGen     uint64
-	sub        PRGateSubscriber
-	terminal   bool
-	attempts   int
-	expiresAt  int64
-	msgID      string
-	inserted   bool
-	published  bool
+	key          string
+	repo         string
+	pr           int
+	reasons      []string
+	reasonsKey   string
+	state        PRGateState
+	stateSeq     uint64
+	subGen       uint64
+	sub          PRGateSubscriber
+	terminal     bool
+	attempts     int
+	expiresAt    int64
+	msgID        string
+	inserted     bool
+	published    bool
+	deliveredSvc *Service
 }
 
 type prGateTarget struct {
@@ -1082,7 +1083,9 @@ func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 	w.pendingNotifies = append(w.pendingNotifies, item)
 }
 
-func (w *PRGateWatcher) makePendingItems(nowUnix int64, entry *prGateWatchEntry, reasons []string, st PRGateState, subs []PRGateSubscriber, terminal bool) []prGatePendingItem {
+func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry, reasons []string, st PRGateState, subs []PRGateSubscriber, terminal bool) []prGatePendingItem {
+	nowUTC := now.UTC()
+	nowUnix := nowUTC.Unix()
 	w.stateSeq++
 	seq := w.stateSeq
 	reasonsKey := strings.Join(reasons, "|")
@@ -1108,7 +1111,7 @@ func (w *PRGateWatcher) makePendingItems(nowUnix int64, entry *prGateWatchEntry,
 			sub:        sub,
 			terminal:   terminal,
 			expiresAt:  exp,
-			msgID:      newID("msg", time.Unix(nowUnix, 0).UTC()),
+			msgID:      newID("msg", nowUTC),
 		})
 	}
 	return out
@@ -1381,7 +1384,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 					return strings.ToLower(subs[i].SessionID) < strings.ToLower(subs[j].SessionID)
 				})
 				if len(subs) > 0 {
-					chunkDeliveries = append(chunkDeliveries, w.makePendingItems(now.Unix(), entry, reasons, st, subs, terminal)...)
+					chunkDeliveries = append(chunkDeliveries, w.makePendingItems(now, entry, reasons, st, subs, terminal)...)
 				}
 			}
 			if terminal {
@@ -2902,6 +2905,9 @@ func diffPRGateStates(prev, next PRGateState) []string {
 	if prev.CodexReviewState != next.CodexReviewState || prev.CodexReviewHeadSHA != next.CodexReviewHeadSHA {
 		reasons = append(reasons, "codex_review_state_changed:"+next.CodexReviewState)
 	}
+	if prev.CodexReviewStateIncomplete != next.CodexReviewStateIncomplete {
+		reasons = append(reasons, fmt.Sprintf("codex_review_state_incomplete_changed:%v", next.CodexReviewStateIncomplete))
+	}
 	if prev.Mergeable != next.Mergeable || prev.MergeStateStatus != next.MergeStateStatus {
 		reasons = append(reasons, "merge_state_changed:"+next.MergeStateStatus)
 	}
@@ -2994,7 +3000,19 @@ func (w *PRGateWatcher) deliverNotificationItem(
 	if svc == nil {
 		return nil
 	}
-	return svc.sendPRGateMessageIdempotent(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), item.msgID, &item.inserted, &item.published)
+	if item.deliveredSvc != nil && item.deliveredSvc != svc {
+		// Active coord.Service changed (e.g. SwapStore / WAL recovery) after a
+		// previous attempt inserted/published on a different store; reset
+		// per-service flags so the stable msgID is delivered durably to svc.
+		item.inserted = false
+		item.published = false
+		item.deliveredSvc = nil
+	}
+	sendErr := svc.sendPRGateMessageIdempotent(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), item.msgID, &item.inserted, &item.published)
+	if item.inserted || item.published {
+		item.deliveredSvc = svc
+	}
+	return sendErr
 }
 
 func (s *Service) sendPRGateMessage(

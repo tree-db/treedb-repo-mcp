@@ -2240,7 +2240,8 @@ func TestPRGateWatcher_UnwatchDuringDeliveryPreventsReenqueue(t *testing.T) {
 
 	w.mu.Lock()
 	entry := w.watches["tree-db/treedb-repo-mcp#702"]
-	items := w.makePendingItems(time.Now().UTC().Unix(), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 702, State: "OPEN"}, []PRGateSubscriber{{AgentID: "agent-race", SessionID: "session-race-0001", ExpiresAt: time.Now().UTC().Unix() + 3600}}, false)
+	now := time.Now().UTC()
+	items := w.makePendingItems(now, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 702, State: "OPEN"}, []PRGateSubscriber{{AgentID: "agent-race", SessionID: "session-race-0001", ExpiresAt: now.Unix() + 3600}}, false)
 	w.mu.Unlock()
 
 	done := make(chan struct{})
@@ -2369,8 +2370,9 @@ func TestPRGateWatcher_RetryQueueReplacesOlderSnapshotWithNewerSeq(t *testing.T)
 	w.mu.Lock()
 	entry := w.watches["tree-db/treedb-repo-mcp#704"]
 	sub := PRGateSubscriber{AgentID: "agent-seq", SessionID: "session-seq-0001", ExpiresAt: nowUnix + 3600}
-	older := w.makePendingItems(nowUnix, entry, []string{"merge_state_changed:BLOCKED"}, PRGateState{Repo: entry.repo, PR: 704, MergeStateStatus: "BLOCKED"}, []PRGateSubscriber{sub}, false)[0]
-	newer := w.makePendingItems(nowUnix, entry, []string{"merge_state_changed:CLEAN"}, PRGateState{Repo: entry.repo, PR: 704, MergeStateStatus: "CLEAN"}, []PRGateSubscriber{sub}, false)[0]
+	now := time.Unix(nowUnix, 0).UTC()
+	older := w.makePendingItems(now, entry, []string{"merge_state_changed:BLOCKED"}, PRGateState{Repo: entry.repo, PR: 704, MergeStateStatus: "BLOCKED"}, []PRGateSubscriber{sub}, false)[0]
+	newer := w.makePendingItems(now, entry, []string{"merge_state_changed:CLEAN"}, PRGateState{Repo: entry.repo, PR: 704, MergeStateStatus: "CLEAN"}, []PRGateSubscriber{sub}, false)[0]
 	w.enqueueRetryItemLocked(older)
 	w.enqueueRetryItemLocked(newer)
 	w.enqueueRetryItemLocked(older) // must not downgrade newer
@@ -2655,7 +2657,7 @@ func TestPRGateWatcher_RenewalRefreshesPendingNonterminalRetryExpiry(t *testing.
 
 	w.mu.Lock()
 	entry := w.watches["tree-db/treedb-repo-mcp#901"]
-	items := w.makePendingItems(curNow.Unix(), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 901, State: "OPEN"}, []PRGateSubscriber{{AgentID: "agent-ren", SessionID: "session-ren-0001", ExpiresAt: curNow.Unix() + 60}}, false)
+	items := w.makePendingItems(curNow, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 901, State: "OPEN"}, []PRGateSubscriber{{AgentID: "agent-ren", SessionID: "session-ren-0001", ExpiresAt: curNow.Unix() + 60}}, false)
 	w.mu.Unlock()
 	w.deliverImmediate(ctx, items)
 
@@ -2702,7 +2704,8 @@ func TestPRGateWatcher_IdempotentRetryAfterFlushFailure(t *testing.T) {
 	nowUnix := time.Now().UTC().Unix()
 	w.mu.Lock()
 	entry := w.watches["tree-db/treedb-repo-mcp#910"]
-	items := w.makePendingItems(nowUnix, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 910, State: "OPEN"}, []PRGateSubscriber{{AgentID: "agent-idem", SessionID: "session-idem-0001", ExpiresAt: nowUnix + 3600}}, false)
+	now := time.Unix(nowUnix, 0).UTC()
+	items := w.makePendingItems(now, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 910, State: "OPEN"}, []PRGateSubscriber{{AgentID: "agent-idem", SessionID: "session-idem-0001", ExpiresAt: nowUnix + 3600}}, false)
 	w.mu.Unlock()
 
 	// Attempt 1 inserts + live-publishes, then flush fails -> queued for retry with inserted=true, published=true.
@@ -2878,5 +2881,164 @@ func TestPRGateWatcher_InvalidatesAutoTokenOn401AndRefreshes(t *testing.T) {
 	}
 	if lookups.Load() != 2 {
 		t.Fatalf("expected 2 token lookups (stale -> fresh), got %d", lookups.Load())
+	}
+}
+
+func TestPRGateWatcher_SameSecondTerminalNotificationVisibleToWaitForMessages(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	// Pin both Watch and PollOnce within the exact same wall-clock second (with non-zero nanos).
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 8, 30, 0, 500_000_000, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     930,
+						"state":      "MERGED",
+						"headRefOid": "1111111111111111111111111111111111111111",
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+		NowFn:      nowFn,
+	})
+	ctx := context.Background()
+	watchRes, err := w.Watch(ctx, PRGateWatchInput{
+		Repo:      "tree-db/treedb-repo-mcp",
+		PR:        930,
+		AgentID:   "agent-samesec",
+		SessionID: "session-samesec-0001",
+	})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	// Advance by 10ms (still the exact same second!).
+	nowMu.Lock()
+	curNow = curNow.Add(10 * time.Millisecond)
+	nowMu.Unlock()
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+
+	waitRes, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID:   "agent-samesec",
+		SessionID: "session-samesec-0001",
+		AfterID:   watchRes.WatchAfterID,
+		Timeout:   200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("WaitForMessages: %v", err)
+	}
+	if waitRes.TimedOut || len(waitRes.Messages) != 1 || !strings.Contains(waitRes.Messages[0].Body, "state_changed:MERGED") {
+		t.Fatalf("expected same-second terminal message after watchAfterID=%s, got %+v", watchRes.WatchAfterID, waitRes)
+	}
+}
+
+func TestPRGateWatcher_RetryAfterServiceSwapDeliversToNewService(t *testing.T) {
+	svcA, cleanupA := openTestCoord(t)
+	defer cleanupA()
+	svcB, cleanupB := openTestCoord(t)
+	defer cleanupB()
+
+	// Make flush fail on svcA so insert+publish succeed on A but the retry stays queued.
+	svcA.flushFn = func() error { return io.ErrUnexpectedEOF }
+
+	var curMu sync.Mutex
+	curSvc := svcA
+	provider := func() (*Service, error) {
+		curMu.Lock()
+		defer curMu.Unlock()
+		return curSvc, nil
+	}
+
+	subA, unsubA, err := svcA.SubscribeMessages("agent-swretry", "watch", "session-swretry-0001", "", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages A: %v", err)
+	}
+	defer unsubA()
+	subB, unsubB, err := svcB.SubscribeMessages("agent-swretry", "watch", "session-swretry-0001", "", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages B: %v", err)
+	}
+	defer unsubB()
+
+	w := NewPRGateWatcher(svcA, PRGateConfig{CoordProvider: provider})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 931, AgentID: "agent-swretry", SessionID: "session-swretry-0001"})
+
+	now := time.Now().UTC()
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#931"]
+	items := w.makePendingItems(now, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 931, State: "OPEN"}, []PRGateSubscriber{{AgentID: "agent-swretry", SessionID: "session-swretry-0001", ExpiresAt: now.Unix() + 3600}}, false)
+	w.mu.Unlock()
+
+	// Attempt 1 inserts+publishes on svcA, then flush fails.
+	w.deliverImmediate(ctx, items)
+	if got := len(drainSub(subA.Ch)); got != 1 {
+		t.Fatalf("expected 1 live push on svcA, got %d", got)
+	}
+
+	// Swap active coord.Service to svcB before retry.
+	curMu.Lock()
+	curSvc = svcB
+	curMu.Unlock()
+
+	// Retry MUST detect svcB != svcA, re-insert stable msgID, live-publish, and flush durably on svcB.
+	w.flushPendingNotifications(ctx)
+	if got := len(drainSub(subB.Ch)); got != 1 {
+		t.Fatalf("expected 1 live push on swapped svcB after retry, got %d", got)
+	}
+	inboxB, err := svcB.Inbox(ctx, InboxOptions{AgentID: "agent-swretry", SessionID: "session-swretry-0001"})
+	if err != nil {
+		t.Fatalf("Inbox svcB: %v", err)
+	}
+	if inboxB.UnreadCount != 1 || inboxB.Messages[0].ID != items[0].msgID {
+		t.Fatalf("expected stable msgID=%q persisted in svcB, got %+v", items[0].msgID, inboxB)
+	}
+}
+
+func TestPRGateWatcher_DiffCodexReviewStateIncompleteTransitions(t *testing.T) {
+	base := PRGateState{
+		Repo:                       "tree-db/treedb-repo-mcp",
+		PR:                         932,
+		State:                      "OPEN",
+		HeadSHA:                    "1111111111111111111111111111111111111111",
+		RollupState:                "SUCCESS",
+		CodexReviewState:           "clean",
+		CodexReviewHeadSHA:         "1111111111111111111111111111111111111111",
+		CodexReviewStateIncomplete: false,
+	}
+	incomp := base
+	incomp.CodexReviewStateIncomplete = true
+
+	r1 := diffPRGateStates(base, incomp)
+	if len(r1) != 1 || r1[0] != "codex_review_state_incomplete_changed:true" {
+		t.Fatalf("expected complete->incomplete transition reason, got %+v", r1)
+	}
+	r2 := diffPRGateStates(incomp, base)
+	if len(r2) != 1 || r2[0] != "codex_review_state_incomplete_changed:false" {
+		t.Fatalf("expected incomplete->complete transition reason, got %+v", r2)
+	}
+	if r3 := diffPRGateStates(base, base); len(r3) != 0 {
+		t.Fatalf("expected no transition on identical state, got %+v", r3)
 	}
 }
