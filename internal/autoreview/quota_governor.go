@@ -124,7 +124,12 @@ func (g *GitHubQuotaGovernor) Observe(status int, hdr http.Header, errMsg string
 
 	if isRateLimitResponse(status, hdr, errMsg) {
 		until := parseGitHubRateLimitReset(now, hdr)
-		if until.After(g.backoffUntil) {
+		isSearch := hdr != nil && strings.EqualFold(strings.TrimSpace(hdr.Get("X-RateLimit-Resource")), "search")
+		if isSearch {
+			if until.After(g.searchBackoffUntil) {
+				g.searchBackoffUntil = until
+			}
+		} else if until.After(g.backoffUntil) {
 			g.backoffUntil = until
 		}
 	}
@@ -221,6 +226,12 @@ func (g *GitHubQuotaGovernor) Snapshot() (GitHubQuotaSnapshot, bool) {
 		snap.SearchRemaining = g.search.remaining
 		if !g.search.resetAt.IsZero() {
 			snap.SearchResetAt = g.search.resetAt.UTC().Format(time.RFC3339)
+		}
+	}
+	if !g.searchBackoffUntil.IsZero() && now.Before(g.searchBackoffUntil) {
+		snap.BackoffUntil = g.searchBackoffUntil.UTC().Format(time.RFC3339)
+		if snap.ThrottleState == "normal" {
+			snap.ThrottleState = "search_rate_limited"
 		}
 	}
 	if !g.backoffUntil.IsZero() && now.Before(g.backoffUntil) {
