@@ -551,3 +551,150 @@ func TestMultiDaemon_CollectFleetStorageHygiene_RepeatedCanceledScansBoundAggreg
 		t.Fatalf("unexpected recovered report: %+v", rep)
 	}
 }
+
+func TestMultiDaemon_CollectFleetStorageHygiene_OverlappingScanDoesNotStarveCompletedScan(t *testing.T) {
+	md := newTestMultiDaemonForStorageTrends(t)
+	md.storageHygieneWorkers = 2
+	md.storageHygieneScanTimeout = 2 * time.Second
+
+	aStarted := make(chan struct{})
+	var aStartedCount atomic.Int64
+	allowA1Finish := make(chan struct{})
+	b1Entered := make(chan struct{})
+	bBothEntered := make(chan struct{})
+	var bEnteredCount atomic.Int64
+	releaseB := make(chan struct{})
+	bAllExited := make(chan struct{})
+	var bExitedCount atomic.Int64
+
+	var useScanB atomic.Bool
+	md.storageHygieneTasksHook = func(_ []fleetHygieneScanTask) []fleetHygieneScanTask {
+		if !useScanB.Load() {
+			return []fleetHygieneScanTask{
+				{
+					target:     "org/a1",
+					databaseID: "repo:org/a1",
+					run: func(_, _ context.Context) telemetry.DBStorageHygiene {
+						if aStartedCount.Add(1) == 2 {
+							close(aStarted)
+						}
+						<-allowA1Finish
+						return telemetry.DBStorageHygiene{Target: "org/a1", DatabaseID: "repo:org/a1", TotalBytes: 100}
+					},
+				},
+				{
+					target:     "org/a2",
+					databaseID: "repo:org/a2",
+					run: func(_, _ context.Context) telemetry.DBStorageHygiene {
+						if aStartedCount.Add(1) == 2 {
+							close(aStarted)
+						}
+						// Wait until scan B has actually grabbed the permit released by a1
+						// before returning and letting B grab the second permit too.
+						<-b1Entered
+						return telemetry.DBStorageHygiene{Target: "org/a2", DatabaseID: "repo:org/a2", TotalBytes: 200}
+					},
+				},
+			}
+		}
+		return []fleetHygieneScanTask{
+			{
+				target:     "org/b1",
+				databaseID: "repo:org/b1",
+				run: func(_, _ context.Context) telemetry.DBStorageHygiene {
+					if n := bEnteredCount.Add(1); n == 1 {
+						close(b1Entered)
+					} else if n == 2 {
+						close(bBothEntered)
+					}
+					<-releaseB
+					if bExitedCount.Add(1) == 2 {
+						close(bAllExited)
+					}
+					return telemetry.DBStorageHygiene{Target: "org/b1", DatabaseID: "repo:org/b1"}
+				},
+			},
+			{
+				target:     "org/b2",
+				databaseID: "repo:org/b2",
+				run: func(_, _ context.Context) telemetry.DBStorageHygiene {
+					if n := bEnteredCount.Add(1); n == 1 {
+						close(b1Entered)
+					} else if n == 2 {
+						close(bBothEntered)
+					}
+					<-releaseB
+					if bExitedCount.Add(1) == 2 {
+						close(bAllExited)
+					}
+					return telemetry.DBStorageHygiene{Target: "org/b2", DatabaseID: "repo:org/b2"}
+				},
+			},
+		}
+	}
+
+	type scanResult struct {
+		rep *telemetry.StorageHygieneReport
+		err error
+	}
+	resA := make(chan scanResult, 1)
+	go func() {
+		rep, err := md.CollectFleetStorageHygiene(context.Background())
+		resA <- scanResult{rep: rep, err: err}
+	}()
+	select {
+	case <-aStarted:
+	case <-time.After(2 * time.Second):
+		close(allowA1Finish)
+		close(releaseB)
+		t.Fatal("timed out waiting for scan A tasks to start")
+	}
+
+	// Switch hook and launch scan B while scan A still holds both permits.
+	useScanB.Store(true)
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelB()
+	resB := make(chan error, 1)
+	go func() {
+		_, err := md.CollectFleetStorageHygiene(ctxB)
+		resB <- err
+	}()
+	// Give scan B's workers a moment to queue on the semaphore before releasing a1.
+	time.Sleep(25 * time.Millisecond)
+	close(allowA1Finish)
+
+	// Scan A must complete promptly with both DBs even though scan B steals both
+	// permits as A's inspections finish and stalls inside B1/B2.
+	select {
+	case <-bBothEntered:
+	case <-time.After(2 * time.Second):
+		close(releaseB)
+		t.Fatal("timed out waiting for scan B to acquire both permits from scan A")
+	}
+	select {
+	case out := <-resA:
+		if out.err != nil {
+			close(releaseB)
+			t.Fatalf("expected scan A to succeed despite scan B holding all permits, got %v", out.err)
+		}
+		if len(out.rep.Databases) != 2 || out.rep.TotalBytes != 300 {
+			close(releaseB)
+			t.Fatalf("unexpected scan A report: %+v", out.rep)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(releaseB)
+		t.Fatal("scan A blocked waiting for permits held by scan B after all A tasks were dispatched")
+	}
+
+	cancelB()
+	if err := <-resB; !errors.Is(err, context.Canceled) {
+		close(releaseB)
+		t.Fatalf("expected scan B context.Canceled, got %v", err)
+	}
+	close(releaseB)
+	select {
+	case <-bAllExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for scan B workers to exit")
+	}
+}

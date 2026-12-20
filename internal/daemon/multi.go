@@ -2084,6 +2084,9 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 					}
 				}()
 				for {
+					if dispatchCtx.Err() != nil {
+						return
+					}
 					select {
 					case sem <- struct{}{}:
 					case <-dispatchCtx.Done():
@@ -2098,6 +2101,12 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 						<-sem
 						cancelDispatch()
 						return
+					}
+					if idx == len(tasks)-1 {
+						// Stop workers from trying to reacquire a shared permit after
+						// all tasks are claimed; already-claimed inspections keep
+						// running under scanCtx.
+						cancelDispatch()
 					}
 					dbCtx, dbCancel := context.WithTimeout(scanCtx, perDBTimeout)
 					res := tasks[idx].run(scanCtx, dbCtx)
