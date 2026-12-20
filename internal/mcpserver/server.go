@@ -3582,36 +3582,43 @@ func releaseDaemonAutoStartLock(f *os.File) {
 	_ = f.Close()
 }
 
-func readLogTail(path string, maxBytes int) string {
-	if path == "" || maxBytes <= 0 {
+func readLogTailFromFile(f *os.File, maxBytes int) string {
+	if f == nil || maxBytes <= 0 {
 		return ""
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || info.Size() <= 0 || !info.Mode().IsRegular() {
 		return ""
 	}
+	size := info.Size()
+	readLen := int64(maxBytes)
+	offset := int64(0)
 	truncated := false
-	if info.Size() > int64(maxBytes) {
-		if _, err := f.Seek(info.Size()-int64(maxBytes), io.SeekStart); err != nil {
-			return ""
-		}
+	if size > readLen {
+		offset = size - readLen
 		truncated = true
+	} else {
+		readLen = size
 	}
-	b, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)))
-	if err != nil {
+	buf := make([]byte, readLen)
+	n, err := f.ReadAt(buf, offset)
+	if n <= 0 || (err != nil && !errors.Is(err, io.EOF)) {
 		return ""
 	}
+	buf = buf[:n]
 	if truncated {
-		if nl := bytes.IndexByte(b, '\n'); nl >= 0 && nl < len(b)-1 {
-			b = b[nl+1:]
+		if nl := bytes.IndexByte(buf, '\n'); nl >= 0 && nl < len(buf)-1 {
+			buf = buf[nl+1:]
 		}
 	}
-	return strings.TrimSpace(string(b))
+	return strings.TrimSpace(string(buf))
+}
+
+func daemonAutoStartCtxPrefix(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timed out waiting for auto-started daemon"
+	}
+	return "canceled waiting for auto-started daemon"
 }
 
 func formatDaemonAutoStartPreLaunchErr(prefix, sockPath, logPath string, cause error) error {
@@ -3621,10 +3628,10 @@ func formatDaemonAutoStartPreLaunchErr(prefix, sockPath, logPath string, cause e
 	return fmt.Errorf("%s on %s (log: %s)", prefix, sockPath, logPath)
 }
 
-func formatDaemonAutoStartErr(prefix, sockPath, logPath string, logOpenErr, cause error) error {
+func formatDaemonAutoStartErr(prefix, sockPath, logPath string, logFile *os.File, logOpenErr, cause error) error {
 	tail := ""
 	if logOpenErr == nil {
-		tail = readLogTail(logPath, daemonAutoStartLogTailBytes)
+		tail = readLogTailFromFile(logFile, daemonAutoStartLogTailBytes)
 	}
 	var logNote string
 	if logOpenErr != nil {
@@ -3663,6 +3670,10 @@ func ensureDaemonSocket(ctx context.Context, sockPath string, autoStartArgs []st
 }
 
 func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, autoStartArgs []string, timeout time.Duration) error {
+	return ensureDaemonSocketWithHooks(ctx, sockPath, exe, autoStartArgs, timeout, canDialUnix)
+}
+
+func ensureDaemonSocketWithHooks(ctx context.Context, sockPath, exe string, autoStartArgs []string, timeout time.Duration, dialFn func(string) bool) error {
 	deadline := time.Now().Add(timeout)
 	logPath := daemonAutoStartLogPath(sockPath)
 	lockPath := daemonAutoStartLockPath(sockPath)
@@ -3689,8 +3700,11 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 	}
 	// Re-check socket readiness now that we exclusively hold the startup lock
 	// (no other starter or booting daemon holds it).
-	if canDialUnix(sockPath) {
+	if dialFn(sockPath) {
 		return nil
+	}
+	if ctx.Err() != nil {
+		return formatDaemonAutoStartPreLaunchErr(daemonAutoStartCtxPrefix(ctx.Err()), sockPath, logPath, ctx.Err())
 	}
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
@@ -3698,6 +3712,22 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 	}
 
 	logFile, logOpenErr := openDaemonAutoStartLog(logPath)
+	if logFile != nil {
+		// Retain logFile open until startup resolves so formatDaemonAutoStartErr
+		// reads via ReadAt from this exact inode instead of reopening logPath
+		// (which could have been swapped with a FIFO or another file).
+		defer func() {
+			_ = logFile.Close()
+		}()
+	}
+	// Recheck ctx and deadline after log setup before launching the child.
+	if ctx.Err() != nil {
+		return formatDaemonAutoStartPreLaunchErr(daemonAutoStartCtxPrefix(ctx.Err()), sockPath, logPath, ctx.Err())
+	}
+	remaining = time.Until(deadline)
+	if remaining <= 0 {
+		return formatDaemonAutoStartPreLaunchErr("timed out waiting for auto-started daemon", sockPath, logPath, nil)
+	}
 
 	cmd := exec.Command(exe, autoStartArgs...)
 	cmd.Stdin = nil
@@ -3709,17 +3739,10 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
-		if logFile != nil {
-			_ = logFile.Close()
-		}
 		if logOpenErr != nil {
 			return fmt.Errorf("auto-start daemon (log unavailable: %v): %w", logOpenErr, err)
 		}
 		return fmt.Errorf("auto-start daemon (log: %s): %w", logPath, err)
-	}
-	if logFile != nil {
-		// Parent closes its write descriptor immediately after spawn; child inherits its own.
-		_ = logFile.Close()
 	}
 
 	// Retain lockFile open until the polling loop resolves:
@@ -3751,27 +3774,23 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 				}
 				return nil
 			}
-			prefix := "canceled waiting for auto-started daemon"
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				prefix = "timed out waiting for auto-started daemon"
-			}
-			err := formatDaemonAutoStartErr(prefix, sockPath, logPath, logOpenErr, ctx.Err())
+			err := formatDaemonAutoStartErr(daemonAutoStartCtxPrefix(ctx.Err()), sockPath, logPath, logFile, logOpenErr, ctx.Err())
 			if attachedLock {
 				keepLockOnReturn = true
 			}
 			return err
 		case waitErr := <-exitCh:
-			// The child has already exited, so check canDialUnix directly while
+			// The child has already exited, so check dialFn directly while
 			// still holding LOCK_EX (withAutoStartReadLock would block on our own
 			// exclusive lock). This succeeds if an independent listener came up.
-			if canDialUnix(sockPath) {
+			if dialFn(sockPath) {
 				return nil
 			}
 			prefix := "auto-started daemon exited before listening"
 			if waitErr == nil {
 				prefix = "auto-started daemon exited with status 0 before listening"
 			}
-			return formatDaemonAutoStartErr(prefix, sockPath, logPath, logOpenErr, waitErr)
+			return formatDaemonAutoStartErr(prefix, sockPath, logPath, logFile, logOpenErr, waitErr)
 		case <-deadlineTimer.C:
 			if ready, _ := daemonReady(sockPath, lockPath, attachedLock); ready {
 				if attachedLock {
@@ -3779,7 +3798,7 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 				}
 				return nil
 			}
-			err := formatDaemonAutoStartErr("timed out waiting for auto-started daemon", sockPath, logPath, logOpenErr, nil)
+			err := formatDaemonAutoStartErr("timed out waiting for auto-started daemon", sockPath, logPath, logFile, logOpenErr, nil)
 			if attachedLock {
 				keepLockOnReturn = true
 			}

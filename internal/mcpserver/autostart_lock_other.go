@@ -13,7 +13,7 @@ import (
 var errFlockUnsupported = errors.New("flock not supported on this platform")
 
 func openAutoStartLogFile(logPath string) (*os.File, error) {
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open daemon auto-start log %s: %w", logPath, err)
 	}

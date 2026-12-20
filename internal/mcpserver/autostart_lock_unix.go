@@ -32,7 +32,10 @@ func openRegularFileNoFollowNonBlock(path string, flag int, perm os.FileMode) (*
 }
 
 func openAutoStartLogFile(logPath string) (*os.File, error) {
-	f, err := openRegularFileNoFollowNonBlock(logPath, os.O_CREATE|os.O_WRONLY, 0o600)
+	// Open read-write without O_TRUNC so we can tighten permissions, truncate
+	// once verified regular, and later read the bounded startup tail via ReadAt
+	// from this exact inode even if the pathname is replaced during startup.
+	f, err := openRegularFileNoFollowNonBlock(logPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open daemon auto-start log %s: %w", logPath, err)
 	}

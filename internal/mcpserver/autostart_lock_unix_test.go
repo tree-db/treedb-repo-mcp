@@ -390,3 +390,114 @@ func TestAcquireDaemonAutoStartLock_UnsupportedFlockFailsClosedConcurrently(t *t
 		t.Fatalf("expected startup log untouched when flock is unsupported, got: %q", string(gotLog))
 	}
 }
+
+func TestEnsureDaemonSocket_CanceledDuringReadinessRecheckSkipsSpawnAndTruncate(t *testing.T) {
+	dir, err := os.MkdirTemp("", "tmcp442-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	sockPath := filepath.Join(dir, "daemon.sock")
+	logPath := daemonAutoStartLogPath(sockPath)
+	const existing = "keep-untouched\n"
+	if err := os.WriteFile(logPath, []byte(existing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(dir, "spawned.txt")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Use a harmless non-existent exe check? Better: point to /bin/sh creating sentinel if invoked.
+	err = ensureDaemonSocketWithHooks(
+		ctx,
+		sockPath,
+		"/bin/sh",
+		[]string{"-c", "echo spawned > " + sentinel},
+		2*time.Second,
+		func(string) bool {
+			cancel()
+			return false
+		},
+	)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "keep-untouched") {
+		t.Fatalf("expected pre-launch cancellation not to read stale log, got: %v", err)
+	}
+	if _, statErr := os.Stat(sentinel); !os.IsNotExist(statErr) {
+		t.Fatalf("expected daemon not to be spawned after cancel during readiness recheck, stat err=%v", statErr)
+	}
+	gotLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotLog) != existing {
+		t.Fatalf("expected startup log not to be truncated, got: %q", string(gotLog))
+	}
+}
+
+func TestEnsureDaemonSocket_LogPathnameSwappedDuringStartupReadsRetainedFD(t *testing.T) {
+	t.Run("replaced_with_fifo", func(t *testing.T) {
+		dir, err := os.MkdirTemp("", "tmcp442-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+		sockPath := filepath.Join(dir, "daemon.sock")
+		logPath := daemonAutoStartLogPath(sockPath)
+		script := "echo real-child-diagnostic >&2; rm -f '" + logPath + "'; mkfifo '" + logPath + "'; exit 6"
+
+		err = runBoundedErr(t, func() error {
+			return ensureDaemonSocketWithTimeout(
+				context.Background(),
+				sockPath,
+				"/bin/sh",
+				[]string{"-c", script},
+				2*time.Second,
+			)
+		})
+		if err == nil {
+			t.Fatal("expected child exit error, got nil")
+		}
+		msg := err.Error()
+		for _, want := range []string{"exit status 6", "real-child-diagnostic"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("expected error to contain %q, got: %s", want, msg)
+			}
+		}
+	})
+
+	t.Run("replaced_with_decoy_file", func(t *testing.T) {
+		dir, err := os.MkdirTemp("", "tmcp442-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+		sockPath := filepath.Join(dir, "daemon.sock")
+		logPath := daemonAutoStartLogPath(sockPath)
+		script := "echo real-child-diagnostic >&2; rm -f '" + logPath + "'; echo decoy-from-swapped-file > '" + logPath + "'; exit 6"
+
+		err = ensureDaemonSocketWithTimeout(
+			context.Background(),
+			sockPath,
+			"/bin/sh",
+			[]string{"-c", script},
+			2*time.Second,
+		)
+		if err == nil {
+			t.Fatal("expected child exit error, got nil")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "real-child-diagnostic") {
+			t.Fatalf("expected error to contain original fd diagnostic, got: %s", msg)
+		}
+		if strings.Contains(msg, "decoy-from-swapped-file") {
+			t.Fatalf("expected error not to contain decoy file contents, got: %s", msg)
+		}
+	})
+}
