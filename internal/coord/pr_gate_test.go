@@ -8948,11 +8948,162 @@ func TestPRGateWatcher_RetentionCapEvictionDoesNotEmitPendingCheckRemoved(t *tes
 	}
 	poll.Store(2)
 	_ = w.PollOnce(ctx)
+	poll.Store(3)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 3 (complete recovery): %v", err)
+	}
 
 	for _, b := range bodies {
-		if strings.Contains(b, "pending_check_removed") {
-			t.Fatalf("retention cap eviction must not emit spurious pending_check_removed, got %q", b)
+		if strings.Contains(b, "pending_check_removed") || strings.Contains(b, "pending_check_added") {
+			t.Fatalf("retention cap eviction/recovery must not emit spurious pending check add/remove, got %q", b)
 		}
+	}
+	w.mu.Lock()
+	evictedAfterRecovery := len(w.watches["tree-db/treedb-repo-mcp#1096"].evictedPending)
+	w.mu.Unlock()
+	if evictedAfterRecovery != 0 {
+		t.Fatalf("expected evictedPending cleared after complete recovery, got %d", evictedAfterRecovery)
+	}
+}
+
+func TestPRGateWatcher_RetentionCapRecoveryDistinguishesFailedChecks(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "1357913579135791357913579135791357913579"
+	makeNodes := func(start, end int) []map[string]any {
+		out := make([]map[string]any, 0, end-start)
+		for i := start; i < end; i++ {
+			out = append(out, map[string]any{
+				"__typename": "CheckRun",
+				"id":         "CR_F_" + strconv.Itoa(1000+i),
+				"name":       "ci/fail-" + strconv.Itoa(i),
+				"status":     "COMPLETED",
+				"conclusion": "FAILURE",
+			})
+		}
+		return out
+	}
+
+	var poll atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "$cursor") {
+			if poll.Load() == 2 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"errors": []map[string]any{{"message": "page 2 failed"}},
+				})
+				return
+			}
+			cur, _ := req.Variables["cursor"].(string)
+			start, next, hasNext := 100, "p3", true
+			nodes := makeNodes(start, start+100)
+			if cur == "p3" {
+				start, next, hasNext = 200, "", false
+				nodes = makeNodes(start, start+100)
+				if poll.Load() == 4 {
+					nodes = append(nodes, makeNodes(301, 302)...)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"commits": map[string]any{
+								"nodes": []map[string]any{{
+									"commit": map[string]any{
+										"oid": head,
+										"statusCheckRollup": map[string]any{
+											"contexts": map[string]any{
+												"pageInfo": map[string]any{"hasNextPage": hasNext, "endCursor": next},
+												"nodes":    nodes,
+											},
+										},
+									},
+								}},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1113, "state": "OPEN", "headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{{
+								"commit": map[string]any{
+									"oid": head,
+									"statusCheckRollup": map[string]any{
+										"state": "FAILURE",
+										"contexts": map[string]any{
+											"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "p2"},
+											"nodes":    makeNodes(0, 100),
+										},
+									},
+								},
+							}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		bodies = append(bodies, body)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1113, AgentID: "agent-capf", SessionID: "session-capf-0001"})
+
+	// Poll 1: complete 300 failed checks. Poll 2: incomplete page 1 (evicts 44).
+	// Poll 3: complete recovery with unchanged 300 failed checks -> NO add/remove.
+	poll.Store(1)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	poll.Store(2)
+	_ = w.PollOnce(ctx)
+	poll.Store(3)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 3: %v", err)
+	}
+	for _, b := range bodies {
+		if strings.Contains(b, "failed_check_removed") || strings.Contains(b, "failed_check_added") {
+			t.Fatalf("unchanged retention-cap recovery must not emit spurious failed check add/remove, got %q", b)
+		}
+	}
+
+	// Poll 4: brand-new failing check ci/fail-301 MUST emit failed_check_added:ci/fail-301.
+	poll.Store(4)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 4: %v", err)
+	}
+	foundNew := false
+	for _, b := range bodies {
+		if strings.Contains(b, "failed_check_added:ci/fail-301") {
+			foundNew = true
+			break
+		}
+	}
+	if !foundNew {
+		t.Fatalf("expected genuine new failure failed_check_added:ci/fail-301, got %+v", bodies)
 	}
 }
 

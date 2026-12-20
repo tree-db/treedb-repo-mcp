@@ -250,6 +250,9 @@ type prGateWatchEntry struct {
 	lastState        PRGateState
 	pendingChecks    map[string]string
 	failedChecks     map[string]string
+	evictedPending   map[string]string
+	evictedFailed    map[string]string
+	evictedOverflow  bool
 	codexMarkerMeta  prGateCodexMarkerMeta
 	commentsCache    prGateCommentsCache
 	lastError        string
@@ -1881,14 +1884,20 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			// Preserve prior valid sub-field values whenever a sub-field is
 			// incomplete (from either a GraphQL error or page-cap truncation).
 			// For checks/rollup, only carry over cached values from the same head SHA.
+			var nextEvictedPending map[string]string
+			var nextEvictedFailed map[string]string
+			nextEvictedOverflow := false
+			sameHead := entry.hasState && entry.lastState.HeadSHA != "" && entry.lastState.HeadSHA == st.HeadSHA
 			if entry.hasState {
 				if st.UnresolvedThreadsIncomplete && entry.lastState.UnresolvedThreads > st.UnresolvedThreads {
 					st.UnresolvedThreads = entry.lastState.UnresolvedThreads
 				}
-				if st.ChecksIncomplete && entry.lastState.HeadSHA != "" && entry.lastState.HeadSHA == st.HeadSHA {
+				if st.ChecksIncomplete && sameHead {
 					obs := batchRes.observedChecks[key]
-					nextFailed = mergeChecksByIDExcluding(entry.failedChecks, nextFailed, obs)
-					nextPending = mergeChecksByIDExcluding(entry.pendingChecks, nextPending, obs)
+					var ovF, ovP bool
+					nextFailed, nextEvictedFailed, ovF = mergeChecksByIDExcludingWithEvicted(entry.failedChecks, nextFailed, obs, entry.evictedFailed, entry.evictedOverflow)
+					nextPending, nextEvictedPending, ovP = mergeChecksByIDExcludingWithEvicted(entry.pendingChecks, nextPending, obs, entry.evictedPending, entry.evictedOverflow)
+					nextEvictedOverflow = ovF || ovP
 					st.FailedChecks = sortedMapValues(nextFailed)
 					st.PendingChecks = sortedMapValues(nextPending)
 					if (st.RollupState == "" || st.RollupState == "NONE") &&
@@ -1933,23 +1942,32 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			}
 			var reasons []string
 			if entry.hasState {
-				incompleteSameHead := st.ChecksIncomplete && entry.lastState.HeadSHA != "" && entry.lastState.HeadSHA == st.HeadSHA
+				incompleteSameHead := st.ChecksIncomplete && sameHead
+				hadEvictedSameHead := sameHead && (len(entry.evictedFailed) > 0 || len(entry.evictedPending) > 0 || entry.evictedOverflow)
 				obs := batchRes.observedChecks[key]
 				reasons = diffPRGateStates(entry.lastState, st)
-				if incompleteSameHead {
-					// When incomplete same-head check maps hit maxPRGateRetainedChecks,
-					// do not emit removals for checks dropped solely by the retention cap.
+				if incompleteSameHead || hadEvictedSameHead {
 					filtered := reasons[:0]
 					for _, r := range reasons {
-						if strings.HasPrefix(r, "failed_check_removed:") || strings.HasPrefix(r, "pending_check_removed:") {
+						if incompleteSameHead && (strings.HasPrefix(r, "failed_check_removed:") || strings.HasPrefix(r, "pending_check_removed:")) {
+							continue
+						}
+						if hadEvictedSameHead && (strings.HasPrefix(r, "failed_check_added:") || strings.HasPrefix(r, "pending_check_added:")) {
 							continue
 						}
 						filtered = append(filtered, r)
 					}
 					reasons = filtered
 				}
-				reasons = mergeUniqueReasons(reasons, diffCheckMapsByID(entry.failedChecks, nextFailed, "failed_check_added:", "failed_check_removed:", incompleteSameHead, obs))
-				reasons = mergeUniqueReasons(reasons, diffCheckMapsByID(entry.pendingChecks, nextPending, "pending_check_added:", "pending_check_removed:", incompleteSameHead, obs))
+				var evF, evP map[string]string
+				suppressAdd := false
+				if sameHead {
+					evF = entry.evictedFailed
+					evP = entry.evictedPending
+					suppressAdd = entry.evictedOverflow
+				}
+				reasons = mergeUniqueReasons(reasons, diffCheckMapsByIDWithEvicted(entry.failedChecks, evF, nextFailed, "failed_check_added:", "failed_check_removed:", incompleteSameHead, suppressAdd, obs))
+				reasons = mergeUniqueReasons(reasons, diffCheckMapsByIDWithEvicted(entry.pendingChecks, evP, nextPending, "pending_check_added:", "pending_check_removed:", incompleteSameHead, suppressAdd, obs))
 			} else if terminal {
 				reasons = []string{"state_changed:" + st.State}
 			}
@@ -1980,6 +1998,9 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 					entry.lastState = st
 					entry.pendingChecks = nextPending
 					entry.failedChecks = nextFailed
+					entry.evictedPending = nextEvictedPending
+					entry.evictedFailed = nextEvictedFailed
+					entry.evictedOverflow = nextEvictedOverflow
 					if st.CodexReviewHeadSHA != "" {
 						entry.codexMarkerMeta = newCodexMeta
 					}
@@ -2004,6 +2025,9 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			entry.lastState = st
 			entry.pendingChecks = nextPending
 			entry.failedChecks = nextFailed
+			entry.evictedPending = nextEvictedPending
+			entry.evictedFailed = nextEvictedFailed
+			entry.evictedOverflow = nextEvictedOverflow
 			if st.CodexReviewHeadSHA != "" {
 				entry.codexMarkerMeta = newCodexMeta
 			} else {
@@ -2899,11 +2923,19 @@ func prGateCheckIdentity(typ, nodeID, checkName string) string {
 	return kind + ":" + checkName
 }
 
-const maxPRGateRetainedChecks = 256
+const (
+	maxPRGateRetainedChecks = 256
+	maxPRGateEvictedChecks  = 1024
+)
 
 func mergeChecksByIDExcluding(prev, cur map[string]string, observed map[string]struct{}) map[string]string {
-	if len(prev) == 0 && len(cur) == 0 {
-		return nil
+	out, _, _ := mergeChecksByIDExcludingWithEvicted(prev, cur, observed, nil, false)
+	return out
+}
+
+func mergeChecksByIDExcludingWithEvicted(prev, cur map[string]string, observed map[string]struct{}, prevEvicted map[string]string, prevOverflow bool) (map[string]string, map[string]string, bool) {
+	if len(prev) == 0 && len(cur) == 0 && len(prevEvicted) == 0 && !prevOverflow {
+		return nil, nil, false
 	}
 	out := make(map[string]string, len(cur)+min(len(prev), maxPRGateRetainedChecks))
 	// Always keep all freshly decoded checks from the current poll first.
@@ -2911,9 +2943,6 @@ func mergeChecksByIDExcluding(prev, cur map[string]string, observed map[string]s
 		if id != "" && name != "" {
 			out[id] = name
 		}
-	}
-	if len(out) >= maxPRGateRetainedChecks {
-		return out
 	}
 	var carryIDs []string
 	for id, name := range prev {
@@ -2930,16 +2959,57 @@ func mergeChecksByIDExcluding(prev, cur map[string]string, observed map[string]s
 	}
 	sort.Strings(carryIDs)
 	budget := maxPRGateRetainedChecks - len(out)
-	if len(carryIDs) > budget {
-		carryIDs = carryIDs[:budget]
+	if budget < 0 {
+		budget = 0
 	}
-	for _, id := range carryIDs {
+	keepCount := len(carryIDs)
+	if keepCount > budget {
+		keepCount = budget
+	}
+	for _, id := range carryIDs[:keepCount] {
 		out[id] = prev[id]
 	}
-	if len(out) == 0 {
-		return nil
+	var evicted map[string]string
+	overflow := prevOverflow
+	addEvicted := func(id, name string) {
+		if id == "" || name == "" {
+			return
+		}
+		if _, seen := observed[id]; seen {
+			return
+		}
+		if _, exists := out[id]; exists {
+			return
+		}
+		if evicted == nil {
+			evicted = make(map[string]string)
+		}
+		if _, already := evicted[id]; already {
+			return
+		}
+		if len(evicted) >= maxPRGateEvictedChecks {
+			overflow = true
+			return
+		}
+		evicted[id] = name
 	}
-	return out
+	for _, id := range carryIDs[keepCount:] {
+		addEvicted(id, prev[id])
+	}
+	if len(prevEvicted) > 0 {
+		evIDs := make([]string, 0, len(prevEvicted))
+		for id := range prevEvicted {
+			evIDs = append(evIDs, id)
+		}
+		sort.Strings(evIDs)
+		for _, id := range evIDs {
+			addEvicted(id, prevEvicted[id])
+		}
+	}
+	if len(out) == 0 {
+		out = nil
+	}
+	return out, evicted, overflow
 }
 
 func sortedMapValues(m map[string]string) []string {
@@ -4114,13 +4184,23 @@ func prGateThreadID(repo string, prNumber int) string {
 }
 
 func diffCheckMapsByID(prev, next map[string]string, addedPrefix, removedPrefix string, obsOnly bool, observed map[string]struct{}) []string {
+	return diffCheckMapsByIDWithEvicted(prev, nil, next, addedPrefix, removedPrefix, obsOnly, false, observed)
+}
+
+func diffCheckMapsByIDWithEvicted(prev, evicted, next map[string]string, addedPrefix, removedPrefix string, obsOnly, suppressAdded bool, observed map[string]struct{}) []string {
 	var reasons []string
 	var added, removed []string
-	for id, name := range next {
-		if id == "" || name == "" {
-			continue
-		}
-		if _, ok := prev[id]; !ok {
+	if !suppressAdded {
+		for id, name := range next {
+			if id == "" || name == "" {
+				continue
+			}
+			if _, ok := prev[id]; ok {
+				continue
+			}
+			if _, wasEvicted := evicted[id]; wasEvicted {
+				continue
+			}
 			added = append(added, name)
 		}
 	}
