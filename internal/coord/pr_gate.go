@@ -1624,6 +1624,17 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			}
 			stopAfterChunk = true
 		}
+		if batchRes.unauthorized {
+			stoppedEarly = true
+			if resumeKey == "" {
+				if end < len(targets) {
+					resumeKey = targets[end].key
+				} else if len(chunk) > 0 {
+					resumeKey = chunk[0].key
+				}
+			}
+			stopAfterChunk = true
+		}
 		if len(batchRes.failedTargets) > 0 || batchRes.globalErr != "" {
 			hadPartialErr = true
 			for key, msg := range batchRes.failedTargets {
@@ -2036,6 +2047,7 @@ type prGateBatchResult struct {
 	failedChecks    map[string]map[string]string
 	observedChecks  map[string]map[string]struct{}
 	firstSkippedKey string
+	unauthorized    bool
 	globalErr       string
 }
 
@@ -2152,7 +2164,22 @@ func (w *PRGateWatcher) executeChunkWithSplit(
 	}
 	mid := len(chunk) / 2
 	left, leftErr := w.executeChunkWithSplit(ctx, endpoint, client, token, gov, chunk[:mid])
-	if errors.Is(leftErr, errPRGateUnauthorized) {
+	if errors.Is(leftErr, errPRGateUnauthorized) || left.unauthorized {
+		left.unauthorized = true
+		if len(left.states) > 0 {
+			if left.failedTargets == nil {
+				left.failedTargets = make(map[string]string, len(chunk))
+			}
+			for _, t := range chunk[mid:] {
+				if _, exists := left.failedTargets[t.key]; !exists {
+					left.failedTargets[t.key] = "split chunk skipped: github graphql unauthorized"
+				}
+			}
+			if left.globalErr == "" && leftErr != nil {
+				left.globalErr = leftErr.Error()
+			}
+			return left, nil
+		}
 		return left, leftErr
 	}
 	if !w.canContinuePagination(left.rl) {
@@ -2181,6 +2208,7 @@ func (w *PRGateWatcher) executeChunkWithSplit(
 		failedChecks:    make(map[string]map[string]string, len(left.failedChecks)+len(right.failedChecks)),
 		observedChecks:  make(map[string]map[string]struct{}, len(left.observedChecks)+len(right.observedChecks)),
 		firstSkippedKey: left.firstSkippedKey,
+		unauthorized:    left.unauthorized || right.unauthorized || errors.Is(leftErr, errPRGateUnauthorized) || errors.Is(rightErr, errPRGateUnauthorized),
 		globalErr:       left.globalErr,
 	}
 	for k, v := range left.pendingChecks {
@@ -2235,6 +2263,9 @@ func (w *PRGateWatcher) executeChunkWithSplit(
 	}
 	if rightErr != nil && len(merged.states) == 0 && len(merged.failedTargets) == 0 {
 		return merged, rightErr
+	}
+	if errors.Is(rightErr, errPRGateUnauthorized) && merged.globalErr == "" {
+		merged.globalErr = rightErr.Error()
 	}
 	return merged, nil
 }
@@ -2468,7 +2499,9 @@ func (w *PRGateWatcher) executeBatchQuery(
 					states[i].UnresolvedThreadsIncomplete = true
 					res.failedTargets[p.target.key] = pageErr.Error()
 					if errors.Is(pageErr, errPRGateUnauthorized) {
-						return res, pageErr
+						res.unauthorized = true
+						res.globalErr = pageErr.Error()
+						break
 					}
 				} else {
 					states[i].UnresolvedThreadsIncomplete = incomplete
@@ -2502,7 +2535,9 @@ func (w *PRGateWatcher) executeBatchQuery(
 					states[i].ChecksIncomplete = true
 					res.failedTargets[p.target.key] = pageErr.Error()
 					if errors.Is(pageErr, errPRGateUnauthorized) {
-						return res, pageErr
+						res.unauthorized = true
+						res.globalErr = pageErr.Error()
+						break
 					}
 				} else {
 					states[i].ChecksIncomplete = p.checksHasUnknown || incomplete
@@ -2546,7 +2581,9 @@ func (w *PRGateWatcher) executeBatchQuery(
 					states[i].CodexReviewStateIncomplete = true
 					res.failedTargets[p.target.key] = pageErr.Error()
 					if errors.Is(pageErr, errPRGateUnauthorized) {
-						return res, pageErr
+						res.unauthorized = true
+						res.globalErr = pageErr.Error()
+						break
 					}
 				} else {
 					states[i].CodexReviewStateIncomplete = incomplete

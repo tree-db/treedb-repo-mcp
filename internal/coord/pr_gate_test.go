@@ -7755,3 +7755,126 @@ func TestPRGateWatcher_UnauthorizedStopsRemainingChunksImmediately(t *testing.T)
 		t.Fatalf("expected HTTP 401 to stop remaining chunks immediately (1 hit), got %d hits", hits.Load())
 	}
 }
+
+func TestPRGateWatcher_SplitRightChild401StopsNextChunkAndKeepsLeftState(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "11223344556677889900aabbccddeeff11223344"
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			// Oversized initial chunk [1050, 1051] triggers split.
+			pad := strings.Repeat("x", maxPRGateRespBytes+64)
+			_, _ = w.Write([]byte(`{"data":{"r0":{"p0":{"number":1050,"state":"OPEN","url":"` + pad + `"}}}}`))
+		case 2:
+			// Left child [1050] succeeds with MERGED.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{"number": 1050, "state": "MERGED", "headRefOid": head},
+					},
+				},
+			})
+		case 3:
+			// Right child [1051] returns HTTP 401.
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"Bad credentials"}`))
+		default:
+			t.Errorf("unexpected extra HTTP request #%d after right-child 401", n)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer ts.Close()
+
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		ChunkSize:  2,
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		bodies = append(bodies, body)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1050, AgentID: "agent-s401", SessionID: "session-s401-001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1051, AgentID: "agent-s401", SessionID: "session-s401-001"})
+	// Chunk 2 [1052] MUST NOT be fetched.
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1052, AgentID: "agent-s401", SessionID: "session-s401-001"})
+
+	_ = w.PollOnce(ctx)
+	if hits.Load() != 3 {
+		t.Fatalf("expected exactly 3 requests (oversized, left, right 401), got %d", hits.Load())
+	}
+	if len(bodies) != 1 || !strings.Contains(bodies[0], "state_changed:MERGED") {
+		t.Fatalf("expected left-child MERGED notification preserved despite right-child 401, got %+v", bodies)
+	}
+}
+
+func TestPRGateWatcher_Continuation401DeliversMergedAndStopsNextChunk(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "aabbccddeeff00112233445566778899aabbccdd"
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if strings.Contains(req.Query, "$cursor") {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"Bad credentials"}`))
+			return
+		}
+		if n > 1 {
+			t.Errorf("unexpected extra chunk request #%d after continuation 401", n)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1053, "state": "MERGED", "headRefOid": head,
+						"comments": map[string]any{
+							"totalCount": 40,
+							"pageInfo":   map[string]any{"hasPreviousPage": true, "startCursor": "c-prev"},
+							"nodes":      []any{},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		ChunkSize:  1,
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		bodies = append(bodies, body)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1053, AgentID: "agent-c401", SessionID: "session-c401-001"})
+	// Chunk 2 [1054] MUST NOT be fetched.
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1054, AgentID: "agent-c401", SessionID: "session-c401-001"})
+
+	_ = w.PollOnce(ctx)
+	if hits.Load() != 2 {
+		t.Fatalf("expected exactly 2 requests (chunk 1 batch + comments 401), got %d", hits.Load())
+	}
+	if len(bodies) != 1 || !strings.Contains(bodies[0], "state_changed:MERGED") || !strings.Contains(bodies[0], `"codex_review_state_incomplete":true`) {
+		t.Fatalf("expected MERGED notification with codex_review_state_incomplete=true, got %+v", bodies)
+	}
+}
