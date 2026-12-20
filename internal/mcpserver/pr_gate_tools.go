@@ -218,6 +218,11 @@ func (s *Server) handlePRGateTool(ctx context.Context, args []byte) toolCallResu
 	if aid == "" {
 		aid = meta.AgentID
 	}
+	if aid == "" {
+		if mcpSess := mcpSessionIDFromContext(ctx); mcpSess != "" {
+			aid = strings.TrimSpace(s.lookupSessionAgent(mcpSess).AgentID)
+		}
+	}
 	action := strings.ToLower(strings.TrimSpace(params.Action))
 	if action == "" {
 		action = "status"

@@ -47,6 +47,7 @@ const (
 	defaultPRGateBackoff     = 60 * time.Second
 	prGateTokenRetryGap      = 60 * time.Second
 	prGateTokenLookupTimeout = 10 * time.Second
+	codexMarkerCacheTTL      = 2 * time.Minute
 )
 
 var errPRGateRespTooLarge = errors.New("pr_gate: github graphql response exceeded size limit")
@@ -224,6 +225,7 @@ type prGateCodexMarkerMeta struct {
 
 type prGateCommentsCache struct {
 	valid           bool
+	checkedAt       time.Time
 	headSHA         string
 	prUpdatedAt     string
 	totalCount      int
@@ -2775,7 +2777,12 @@ func (w *PRGateWatcher) executeBatchQuery(
 		}
 		if p.commentsHasPrev && p.commentsCursor != "" && mask&prGateFieldComments == 0 {
 			cache := p.target.commentsCache
+			w.mu.Lock()
+			cacheNow := w.nowLocked()
+			w.mu.Unlock()
+			cacheFresh := !cache.checkedAt.IsZero() && cacheNow.Sub(cache.checkedAt) < codexMarkerCacheTTL
 			if cache.valid &&
+				cacheFresh &&
 				p.commentsHasTotal &&
 				cache.totalCount == p.commentsTotal &&
 				cache.headSHA == states[i].HeadSHA &&
@@ -2819,6 +2826,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 					if p.commentsHasTotal {
 						res.commentsCaches[p.target.key] = prGateCommentsCache{
 							valid:           true,
+							checkedAt:       cacheNow,
 							headSHA:         states[i].HeadSHA,
 							prUpdatedAt:     states[i].UpdatedAt,
 							totalCount:      p.commentsTotal,
@@ -2832,8 +2840,12 @@ func (w *PRGateWatcher) executeBatchQuery(
 				}
 			}
 		} else if p.commentsHasTotal && !states[i].CodexReviewStateIncomplete {
+			w.mu.Lock()
+			cacheNow := w.nowLocked()
+			w.mu.Unlock()
 			res.commentsCaches[p.target.key] = prGateCommentsCache{
 				valid:           true,
+				checkedAt:       cacheNow,
 				headSHA:         states[i].HeadSHA,
 				prUpdatedAt:     states[i].UpdatedAt,
 				totalCount:      p.commentsTotal,

@@ -466,3 +466,74 @@ func TestPRGateMCPTool_FilteredWaiterStillReceivesOfflineNudge(t *testing.T) {
 		}
 	}
 }
+
+func TestPRGateMCPTool_UsesBoundSessionAgentWhenAgentIDOmitted(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		RepoDir:    tmp,
+		DataDir:    filepath.Join(tmp, "db"),
+		GitHubRepo: "tree-db/treedb-repo-mcp",
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := New(st, nil)
+
+	callTool := func(headers map[string]string, tool string, args map[string]any) string {
+		req, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      tool,
+				"arguments": args,
+			},
+		})
+		httpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(req))
+		httpReq.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			httpReq.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httpReq)
+		return rec.Body.String()
+	}
+
+	const mcpSess = "mcp_bound_agent_001"
+	const canonSess = "session-bound-agent-0001"
+	// Bind transport session identity via agent_activity.
+	bindBody := callTool(map[string]string{
+		"Mcp-Session-Id": mcpSess,
+	}, "agent_activity", map[string]any{
+		"agent_id":   "bound-worker",
+		"session_id": canonSess,
+	})
+	if strings.Contains(bindBody, `"isError":true`) {
+		t.Fatalf("agent_activity bind failed: %s", bindBody)
+	}
+
+	// Subsequent pr_gate watch/unwatch carry ONLY Mcp-Session-Id (no X-Agent-Id, no agent_id).
+	watchBody := callTool(map[string]string{
+		"Mcp-Session-Id": mcpSess,
+	}, "pr_gate", map[string]any{
+		"action": "watch",
+		"repo":   "tree-db/treedb-repo-mcp",
+		"pr":     1111,
+	})
+	if strings.Contains(watchBody, `"isError":true`) || !strings.Contains(watchBody, `bound-worker`) {
+		t.Fatalf("expected watch to fall back to transport-bound agent_id, got: %s", watchBody)
+	}
+
+	unwatchBody := callTool(map[string]string{
+		"Mcp-Session-Id": mcpSess,
+	}, "pr_gate", map[string]any{
+		"action": "unwatch",
+		"repo":   "tree-db/treedb-repo-mcp",
+		"pr":     1111,
+	})
+	if strings.Contains(unwatchBody, `"isError":true`) || !strings.Contains(unwatchBody, `\"removed\":true`) {
+		t.Fatalf("expected unwatch to fall back to transport-bound agent_id and remove watch, got: %s", unwatchBody)
+	}
+}

@@ -10247,3 +10247,133 @@ func TestWaitForMessages_LiveClaimWriteFailureReturnsMessageWithoutTimeout(t *te
 		t.Fatalf("expected immediate return without waiting for timeout, took %s", elapsed)
 	}
 }
+
+func TestPRGateWatcher_EarlierCodexMarkerCacheExpiresAndRevalidates(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "abababababababababababababababababababab"
+	const updatedAt = "2026-12-20T13:00:00Z"
+	var earlierState atomic.Value
+	earlierState.Store("clean")
+	var page2Calls atomic.Int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "before:") {
+			page2Calls.Add(1)
+			st := earlierState.Load().(string)
+			body := `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":false,"has_unresolved_findings":false}} -->`
+			if st == "findings" {
+				body = `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":true,"has_unresolved_findings":true}} -->`
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"comments": map[string]any{
+								"pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": "c0"},
+								"nodes": []map[string]any{{
+									"id":        "IC_older",
+									"author":    map[string]any{"login": "chatgpt-codex-connector[bot]"},
+									"updatedAt": updatedAt,
+									"body":      body,
+								}},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Page 1 is strictly unchanged across all polls (same headSHA, updatedAt,
+		// totalCount=31, startCursor, and trailing comment fingerprint).
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1112,
+						"state":      "OPEN",
+						"headRefOid": head,
+						"updatedAt":  updatedAt,
+						"comments": map[string]any{
+							"totalCount": 31,
+							"pageInfo":   map[string]any{"hasPreviousPage": true, "startCursor": "c1"},
+							"nodes": []map[string]any{{
+								"id":        "IC_last",
+								"updatedAt": updatedAt,
+								"body":      "unrelated trailing comment",
+							}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 13, 0, 0, 0, time.UTC)
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		HTTPClient: ts.Client(),
+		NowFn: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		},
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		bodies = append(bodies, body)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1112, AgentID: "agent-cmce", SessionID: "session-cmce-0001"})
+
+	// Poll 1: fetches earlier page and caches "clean".
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce 1: %v", err)
+	}
+	if got := page2Calls.Load(); got != 1 {
+		t.Fatalf("expected 1 backward scan on poll 1, got %d", got)
+	}
+
+	// Poll 2 within TTL: reuses cache without another backward scan.
+	earlierState.Store("findings")
+	nowMu.Lock()
+	curNow = curNow.Add(codexMarkerCacheTTL / 2)
+	nowMu.Unlock()
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce 2: %v", err)
+	}
+	if got := page2Calls.Load(); got != 1 {
+		t.Fatalf("expected cache reuse within TTL (still 1 backward scan), got %d", got)
+	}
+
+	// Poll 3 after TTL expires: rescans despite identical page-1 metadata and emits findings.
+	nowMu.Lock()
+	curNow = curNow.Add(codexMarkerCacheTTL)
+	nowMu.Unlock()
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce 3: %v", err)
+	}
+	if got := page2Calls.Load(); got != 2 {
+		t.Fatalf("expected revalidation backward scan after TTL expiry (2 total), got %d", got)
+	}
+	found := false
+	for _, b := range bodies {
+		if strings.Contains(b, "codex_review_state_changed:findings") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected codex_review_state_changed:findings after cache TTL expiry, got %+v", bodies)
+	}
+}
