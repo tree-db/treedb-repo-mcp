@@ -141,6 +141,19 @@ type GitHubPoster struct {
 	loginResolved  bool
 	rateLimitUntil time.Time
 	nowFn          func() time.Time
+	etagCache      *ETagCache
+}
+
+func (p *GitHubPoster) getETagCache() *ETagCache {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.etagCache == nil {
+		p.etagCache = NewETagCache(0, 0)
+	}
+	return p.etagCache
 }
 
 type reviewMarkerPayload struct {
@@ -802,6 +815,15 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	var cachedBody []byte
+	var hasCachedETag bool
+	if method == http.MethodGet {
+		if etag, body, ok := p.getETagCache().Get(p.Token, rawURL); ok {
+			req.Header.Set("If-None-Match", etag)
+			cachedBody = body
+			hasCachedETag = true
+		}
+	}
 	hasToken := strings.TrimSpace(p.Token) != ""
 	resp, err := p.clientForRequest(hasToken).Do(req)
 	if err != nil {
@@ -812,9 +834,19 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 		return nil, resp.Header, resp.StatusCode, fmt.Errorf("autoreview: github %s %s was redirected to %s", method, sanitizeURLForErr(rawURL), resp.Request.Method)
 	}
 
+	if resp.StatusCode == http.StatusNotModified && hasCachedETag {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return cachedBody, resp.Header, http.StatusOK, nil
+	}
+
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseBytes))
 	if err != nil {
 		return nil, resp.Header, resp.StatusCode, fmt.Errorf("autoreview: read github response: %w", err)
+	}
+	if method == http.MethodGet && resp.StatusCode == http.StatusOK {
+		if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+			p.getETagCache().Put(p.Token, rawURL, etag, respBody)
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := extractGitHubErrorMessage(respBody)

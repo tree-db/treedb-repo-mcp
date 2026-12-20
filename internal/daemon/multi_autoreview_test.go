@@ -210,3 +210,35 @@ func TestMultiDaemon_OrgDiscoveryHydrationAndAutoReviewRun(t *testing.T) {
 	recs, _ := md.AutoReviewStore().List(autoreview.ListFilter{Limit: 10})
 	t.Fatalf("timed out waiting for shadow auto-review completion; runnerCalls=%d recs=%+v", runner.calls.Load(), recs)
 }
+
+func TestMultiDaemon_DoGitHubGET_ETagConditional304(t *testing.T) {
+	var sawIfNoneMatch atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"org-etag-1"` {
+			sawIfNoneMatch.Add(1)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"org-etag-1"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer srv.Close()
+
+	md := &MultiDaemon{
+		autoReviewAPIBase:    srv.URL,
+		autoReviewHTTPClient: srv.Client(),
+	}
+	target := srv.URL + "/search/issues?q=is:pr+is:open+org:tree-db"
+	b1, s1, err := md.doGitHubGET(context.Background(), target)
+	if err != nil || s1 != http.StatusOK || string(b1) != `{"items":[]}` {
+		t.Fatalf("1st doGitHubGET failed: s=%d body=%q err=%v", s1, string(b1), err)
+	}
+	b2, s2, err := md.doGitHubGET(context.Background(), target)
+	if err != nil || s2 != http.StatusOK || string(b2) != `{"items":[]}` {
+		t.Fatalf("2nd doGitHubGET (304) failed: s=%d body=%q err=%v", s2, string(b2), err)
+	}
+	if sawIfNoneMatch.Load() != 1 {
+		t.Fatalf("expected 1 conditional 304 hit, got %d", sawIfNoneMatch.Load())
+	}
+}

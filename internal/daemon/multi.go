@@ -548,6 +548,7 @@ type MultiDaemon struct {
 	autoReviewHTTPClient *http.Client
 	autoReviewRunner     autoreview.Runner
 	autoReviewPoster     autoreview.Poster
+	autoReviewETagCache  *autoreview.ETagCache
 	autoReviewHydrated   map[string]autoReviewHydratedEntry
 
 	nowFn func() time.Time // optional test hook; defaults to time.Now().UTC()
