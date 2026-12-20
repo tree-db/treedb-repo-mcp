@@ -10704,3 +10704,241 @@ func TestWaitForMessages_ContentionBeyondEightLostClaimsReturnsRemaining(t *test
 		t.Fatalf("expected immediate return without waiting for timeout, took %s", elapsed)
 	}
 }
+
+func TestPRGateWatcher_EvictedCheckObservedSucceedingEmitsRemoval(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "9988776655443322110099887766554433221100"
+	const evictedID = "CR_EVICT_001"
+	const evictedName = "ci/evicted-job"
+
+	makePendingNodes := func(prefix string, start, end int) []map[string]any {
+		out := make([]map[string]any, 0, end-start)
+		for i := start; i < end; i++ {
+			out = append(out, map[string]any{
+				"__typename": "CheckRun",
+				"id":         prefix + "_" + strconv.Itoa(1000+i),
+				"name":       "ci/job-" + strconv.Itoa(i),
+				"status":     "IN_PROGRESS",
+				"conclusion": "",
+			})
+		}
+		return out
+	}
+
+	var poll atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "$cursor") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errors": []map[string]any{{"message": "page 2 failed"}},
+			})
+			return
+		}
+		var nodes []map[string]any
+		switch poll.Load() {
+		case 1:
+			// Complete? Use a single page of 257 checks (256 others + evictedID).
+			nodes = append(makePendingNodes("CR_A", 0, 256), map[string]any{
+				"__typename": "CheckRun",
+				"id":         evictedID,
+				"name":       evictedName,
+				"status":     "IN_PROGRESS",
+				"conclusion": "",
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number": 1114, "state": "OPEN", "headRefOid": head,
+							"commits": map[string]any{
+								"nodes": []map[string]any{{
+									"commit": map[string]any{
+										"oid": head,
+										"statusCheckRollup": map[string]any{
+											"state": "PENDING",
+											"contexts": map[string]any{
+												"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+												"nodes":    nodes,
+											},
+										},
+									},
+								}},
+							},
+						},
+					},
+				},
+			})
+			return
+		case 2:
+			// Incomplete poll: 256 fresh pending checks push evictedID into evictedPending.
+			nodes = makePendingNodes("CR_B", 0, 256)
+		case 3:
+			// Still incomplete with unchanged PENDING rollup, but explicitly observes
+			// evictedID transitioning to SUCCESS -> MUST emit pending_check_removed!
+			nodes = []map[string]any{{
+				"__typename": "CheckRun",
+				"id":         evictedID,
+				"name":       evictedName,
+				"status":     "COMPLETED",
+				"conclusion": "SUCCESS",
+			}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1114, "state": "OPEN", "headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{{
+								"commit": map[string]any{
+									"oid": head,
+									"statusCheckRollup": map[string]any{
+										"state": "PENDING",
+										"contexts": map[string]any{
+											"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "p2"},
+											"nodes":    nodes,
+										},
+									},
+								},
+							}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		bodies = append(bodies, body)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1114, AgentID: "agent-evr", SessionID: "session-evr-0001"})
+
+	poll.Store(1)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	poll.Store(2)
+	_ = w.PollOnce(ctx)
+	w.mu.Lock()
+	_, isEvicted := w.watches["tree-db/treedb-repo-mcp#1114"].evictedPending[evictedID]
+	w.mu.Unlock()
+	if !isEvicted {
+		t.Fatalf("expected %s to be tracked in evictedPending after poll 2", evictedID)
+	}
+
+	bodies = nil
+	poll.Store(3)
+	_ = w.PollOnce(ctx)
+	found := false
+	for _, b := range bodies {
+		if strings.Contains(b, "pending_check_removed:"+evictedName) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected pending_check_removed:%s when evicted check succeeded during incomplete poll, got %+v", evictedName, bodies)
+	}
+}
+
+func TestPRGateWatcher_PendingOverflowDoesNotSuppressNewFailedCheck(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "5566778899aabbccddeeff001122334455667788"
+	var poll atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		nodes := []map[string]any{
+			{"__typename": "CheckRun", "id": "CR_FAIL_OLD", "name": "ci/old-fail", "status": "COMPLETED", "conclusion": "FAILURE"},
+		}
+		if poll.Load() == 2 {
+			nodes = append(nodes, map[string]any{
+				"__typename": "CheckRun",
+				"id":         "CR_FAIL_NEW",
+				"name":       "ci/new-fail",
+				"status":     "COMPLETED",
+				"conclusion": "FAILURE",
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1115, "state": "OPEN", "headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{{
+								"commit": map[string]any{
+									"oid": head,
+									"statusCheckRollup": map[string]any{
+										"state": "FAILURE",
+										"contexts": map[string]any{
+											"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+											"nodes":    nodes,
+										},
+									},
+								},
+							}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		bodies = append(bodies, body)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1115, AgentID: "agent-pof", SessionID: "session-pof-0001"})
+
+	// Poll 1: baseline FAILURE rollup with ci/old-fail.
+	poll.Store(1)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	// Simulate pending-only eviction overflow (failed-check history remains complete).
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1115"]
+	entry.evictedPendingOverflow = true
+	w.mu.Unlock()
+
+	// Poll 2: new failed check ci/new-fail appears while rollup stays FAILURE.
+	poll.Store(2)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	found := false
+	for _, b := range bodies {
+		if strings.Contains(b, "failed_check_added:ci/new-fail") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected failed_check_added:ci/new-fail despite pending-only overflow, got %+v", bodies)
+	}
+}

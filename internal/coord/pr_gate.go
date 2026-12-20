@@ -237,28 +237,29 @@ type prGateCommentsCache struct {
 }
 
 type prGateWatchEntry struct {
-	key              string
-	repo             string
-	owner            string
-	name             string
-	pr               int
-	subscribers      map[prGateSubscriberKey]PRGateSubscriber
-	subGens          map[prGateSubscriberKey]uint64
-	sessionEpochs    map[string]uint64
-	hasState         bool
-	terminalNotified bool
-	lastState        PRGateState
-	pendingChecks    map[string]string
-	failedChecks     map[string]string
-	evictedPending   map[string]string
-	evictedFailed    map[string]string
-	evictedOverflow  bool
-	codexMarkerMeta  prGateCodexMarkerMeta
-	commentsCache    prGateCommentsCache
-	lastError        string
-	createdAt        int64
-	updatedAt        int64
-	expiresAt        int64
+	key                    string
+	repo                   string
+	owner                  string
+	name                   string
+	pr                     int
+	subscribers            map[prGateSubscriberKey]PRGateSubscriber
+	subGens                map[prGateSubscriberKey]uint64
+	sessionEpochs          map[string]uint64
+	hasState               bool
+	terminalNotified       bool
+	lastState              PRGateState
+	pendingChecks          map[string]string
+	failedChecks           map[string]string
+	evictedPending         map[string]string
+	evictedFailed          map[string]string
+	evictedPendingOverflow bool
+	evictedFailedOverflow  bool
+	codexMarkerMeta        prGateCodexMarkerMeta
+	commentsCache          prGateCommentsCache
+	lastError              string
+	createdAt              int64
+	updatedAt              int64
+	expiresAt              int64
 }
 
 type prGateDeliveryKey struct {
@@ -1886,7 +1887,8 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			// For checks/rollup, only carry over cached values from the same head SHA.
 			var nextEvictedPending map[string]string
 			var nextEvictedFailed map[string]string
-			nextEvictedOverflow := false
+			nextEvictedPendingOverflow := false
+			nextEvictedFailedOverflow := false
 			sameHead := entry.hasState && entry.lastState.HeadSHA != "" && entry.lastState.HeadSHA == st.HeadSHA
 			if entry.hasState {
 				if st.UnresolvedThreadsIncomplete && entry.lastState.UnresolvedThreads > st.UnresolvedThreads {
@@ -1894,10 +1896,8 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 				}
 				if st.ChecksIncomplete && sameHead {
 					obs := batchRes.observedChecks[key]
-					var ovF, ovP bool
-					nextFailed, nextEvictedFailed, ovF = mergeChecksByIDExcludingWithEvicted(entry.failedChecks, nextFailed, obs, entry.evictedFailed, entry.evictedOverflow)
-					nextPending, nextEvictedPending, ovP = mergeChecksByIDExcludingWithEvicted(entry.pendingChecks, nextPending, obs, entry.evictedPending, entry.evictedOverflow)
-					nextEvictedOverflow = ovF || ovP
+					nextFailed, nextEvictedFailed, nextEvictedFailedOverflow = mergeChecksByIDExcludingWithEvicted(entry.failedChecks, nextFailed, obs, entry.evictedFailed, entry.evictedFailedOverflow)
+					nextPending, nextEvictedPending, nextEvictedPendingOverflow = mergeChecksByIDExcludingWithEvicted(entry.pendingChecks, nextPending, obs, entry.evictedPending, entry.evictedPendingOverflow)
 					st.FailedChecks = sortedMapValues(nextFailed)
 					st.PendingChecks = sortedMapValues(nextPending)
 					if (st.RollupState == "" || st.RollupState == "NONE") &&
@@ -1943,16 +1943,20 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			var reasons []string
 			if entry.hasState {
 				incompleteSameHead := st.ChecksIncomplete && sameHead
-				hadEvictedSameHead := sameHead && (len(entry.evictedFailed) > 0 || len(entry.evictedPending) > 0 || entry.evictedOverflow)
+				hadEvictedFailedSameHead := sameHead && (len(entry.evictedFailed) > 0 || entry.evictedFailedOverflow)
+				hadEvictedPendingSameHead := sameHead && (len(entry.evictedPending) > 0 || entry.evictedPendingOverflow)
 				obs := batchRes.observedChecks[key]
 				reasons = diffPRGateStates(entry.lastState, st)
-				if incompleteSameHead || hadEvictedSameHead {
+				if incompleteSameHead || hadEvictedFailedSameHead || hadEvictedPendingSameHead {
 					filtered := reasons[:0]
 					for _, r := range reasons {
 						if incompleteSameHead && (strings.HasPrefix(r, "failed_check_removed:") || strings.HasPrefix(r, "pending_check_removed:")) {
 							continue
 						}
-						if hadEvictedSameHead && (strings.HasPrefix(r, "failed_check_added:") || strings.HasPrefix(r, "pending_check_added:")) {
+						if hadEvictedFailedSameHead && strings.HasPrefix(r, "failed_check_added:") {
+							continue
+						}
+						if hadEvictedPendingSameHead && strings.HasPrefix(r, "pending_check_added:") {
 							continue
 						}
 						filtered = append(filtered, r)
@@ -1960,14 +1964,16 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 					reasons = filtered
 				}
 				var evF, evP map[string]string
-				suppressAdd := false
+				suppressFailAdd := false
+				suppressPendAdd := false
 				if sameHead {
 					evF = entry.evictedFailed
 					evP = entry.evictedPending
-					suppressAdd = entry.evictedOverflow
+					suppressFailAdd = entry.evictedFailedOverflow
+					suppressPendAdd = entry.evictedPendingOverflow
 				}
-				reasons = mergeUniqueReasons(reasons, diffCheckMapsByIDWithEvicted(entry.failedChecks, evF, nextFailed, "failed_check_added:", "failed_check_removed:", incompleteSameHead, suppressAdd, obs))
-				reasons = mergeUniqueReasons(reasons, diffCheckMapsByIDWithEvicted(entry.pendingChecks, evP, nextPending, "pending_check_added:", "pending_check_removed:", incompleteSameHead, suppressAdd, obs))
+				reasons = mergeUniqueReasons(reasons, diffCheckMapsByIDWithEvicted(entry.failedChecks, evF, nextFailed, "failed_check_added:", "failed_check_removed:", incompleteSameHead, suppressFailAdd, obs))
+				reasons = mergeUniqueReasons(reasons, diffCheckMapsByIDWithEvicted(entry.pendingChecks, evP, nextPending, "pending_check_added:", "pending_check_removed:", incompleteSameHead, suppressPendAdd, obs))
 			} else if terminal {
 				reasons = []string{"state_changed:" + st.State}
 			}
@@ -2000,7 +2006,8 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 					entry.failedChecks = nextFailed
 					entry.evictedPending = nextEvictedPending
 					entry.evictedFailed = nextEvictedFailed
-					entry.evictedOverflow = nextEvictedOverflow
+					entry.evictedPendingOverflow = nextEvictedPendingOverflow
+					entry.evictedFailedOverflow = nextEvictedFailedOverflow
 					if st.CodexReviewHeadSHA != "" {
 						entry.codexMarkerMeta = newCodexMeta
 					}
@@ -2027,7 +2034,8 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			entry.failedChecks = nextFailed
 			entry.evictedPending = nextEvictedPending
 			entry.evictedFailed = nextEvictedFailed
-			entry.evictedOverflow = nextEvictedOverflow
+			entry.evictedPendingOverflow = nextEvictedPendingOverflow
+			entry.evictedFailedOverflow = nextEvictedFailedOverflow
 			if st.CodexReviewHeadSHA != "" {
 				entry.codexMarkerMeta = newCodexMeta
 			} else {
@@ -4206,6 +4214,22 @@ func diffCheckMapsByIDWithEvicted(prev, evicted, next map[string]string, addedPr
 	}
 	for id, name := range prev {
 		if id == "" || name == "" {
+			continue
+		}
+		if _, ok := next[id]; !ok {
+			if obsOnly {
+				if _, seen := observed[id]; !seen {
+					continue
+				}
+			}
+			removed = append(removed, name)
+		}
+	}
+	for id, name := range evicted {
+		if id == "" || name == "" {
+			continue
+		}
+		if _, inPrev := prev[id]; inPrev {
 			continue
 		}
 		if _, ok := next[id]; !ok {
