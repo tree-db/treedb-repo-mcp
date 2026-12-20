@@ -70,10 +70,27 @@ func isFlockUnsupported(err error) bool {
 func withAutoStartReadLock(lockPath string, fn func() bool) (bool, error) {
 	f, err := os.OpenFile(lockPath, os.O_RDONLY, 0)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return fn(), nil
+		if !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("open daemon auto-start lock %s: %w", lockPath, err)
 		}
-		return false, fmt.Errorf("open daemon auto-start lock %s: %w", lockPath, err)
+		if !fn() {
+			return false, nil
+		}
+		// Revalidate if a concurrent starter created the lock file between the
+		// initial ENOENT open and the socket probe.
+		if _, statErr := os.Stat(lockPath); statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return true, nil
+			}
+			return false, fmt.Errorf("stat daemon auto-start lock %s: %w", lockPath, statErr)
+		}
+		f, err = os.OpenFile(lockPath, os.O_RDONLY, 0)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return true, nil
+			}
+			return false, fmt.Errorf("open daemon auto-start lock %s: %w", lockPath, err)
+		}
 	}
 	defer f.Close()
 	acquired, retryable, flockErr := tryFlockShared(f)
