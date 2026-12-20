@@ -9,10 +9,11 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"github.com/buger/jsonparser"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"io"
 	"net/http"
 	"os"
@@ -60,7 +61,7 @@ func SignAppJWT(appID int64, key *rsa.PrivateKey, now time.Time) (string, error)
 		return "", errors.New("githubauth: private key is nil")
 	}
 	headerJSON := `{"alg":"RS256","typ":"JWT"}`
-	payload, err := json.Marshal(struct {
+	payload, err := jsoncodec.Marshal(struct {
 		IAT int64  `json:"iat"`
 		EXP int64  `json:"exp"`
 		ISS string `json:"iss"`
@@ -208,10 +209,20 @@ func (p *AppTokenProvider) Token(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("githubauth: installation token exchange returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var parsed struct {
-		Token     string `json:"token"`
-		ExpiresAt string `json:"expires_at"`
+		Token     string
+		ExpiresAt string
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
+	var scratch []byte
+	if err := jsoncodec.DecodeObject(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "token":
+			parsed.Token, fErr = jsoncodec.String(val, dt, &scratch)
+		case "expires_at":
+			parsed.ExpiresAt, fErr = jsoncodec.String(val, dt, &scratch)
+		}
+		return fErr
+	}); err != nil {
 		return "", fmt.Errorf("githubauth: decode token response: %w", err)
 	}
 	if strings.TrimSpace(parsed.Token) == "" {
