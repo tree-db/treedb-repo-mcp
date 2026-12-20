@@ -1813,9 +1813,11 @@ func (w *PRGateWatcher) pollOnce(ctx context.Context, unbaselinedOnly bool) erro
 	if w == nil {
 		return nil
 	}
-	// Retry any previously failed local notification deliveries even if GitHub
-	// polling is currently backed off or no watches remain.
-	w.flushPendingNotifications(ctx)
+	if !unbaselinedOnly {
+		// Retry any previously failed local notification deliveries even if GitHub
+		// polling is currently backed off or no watches remain.
+		w.flushPendingNotifications(ctx)
+	}
 
 	w.mu.Lock()
 	now := w.nowLocked()
@@ -2401,22 +2403,17 @@ func cloneBackoffHeaders(hdr http.Header, secondary bool) http.Header {
 	if v := strings.TrimSpace(hdr.Get("Retry-After")); v != "" {
 		out.Set("Retry-After", v)
 	}
-	remStr := strings.TrimSpace(hdr.Get("X-RateLimit-Remaining"))
-	remPositive := false
-	if remStr != "" {
-		if n, err := strconv.Atoi(remStr); err == nil && n > 0 {
-			remPositive = true
-		}
-	}
-	// On a secondary/abuse rate limit with positive remaining quota, strip
-	// X-RateLimit-Reset and X-RateLimit-Remaining so neither PRGateWatcher nor
-	// GitHubQuotaGovernor pauses for the full primary reset window.
-	if !(secondary && remPositive) {
+	// On a confirmed secondary/abuse rate limit, always strip
+	// X-RateLimit-Reset and X-RateLimit-Remaining (even when remaining is 0 and
+	// Retry-After is absent) so a GraphQL primary reset deadline never leaks into
+	// shared REST backoff via GitHubQuotaGovernor.Observe. GraphQL primary reset
+	// stays local via applyGraphQLRateLimitLocked.
+	if !secondary {
 		if v := strings.TrimSpace(hdr.Get("X-RateLimit-Reset")); v != "" {
 			out.Set("X-RateLimit-Reset", v)
 		}
-		if remStr != "" {
-			out.Set("X-RateLimit-Remaining", remStr)
+		if v := strings.TrimSpace(hdr.Get("X-RateLimit-Remaining")); v != "" {
+			out.Set("X-RateLimit-Remaining", v)
 		}
 	}
 	// Intentionally omit X-RateLimit-Limit and X-RateLimit-Resource so a GraphQL

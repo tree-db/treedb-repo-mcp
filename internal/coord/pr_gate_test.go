@@ -12511,3 +12511,166 @@ func TestPRGateWatcher_SequentialRegistrationsDoNotRepollBaselinedWatches(t *tes
 		t.Fatalf("expected newly registered PR #1203 to be polled exactly once, got %d", c1203)
 	}
 }
+
+func TestPRGateWatcher_WakeBaselinePollsDoNotExhaustPendingRetries(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		repoObj := make(map[string]any)
+		// Respond with a valid OPEN snapshot for every PR alias in the query.
+		for aliasIdx := 0; aliasIdx < 20; aliasIdx++ {
+			prefix := "p" + strconv.Itoa(aliasIdx) + ": pullRequest(number: "
+			pos := strings.Index(req.Query, prefix)
+			if pos < 0 {
+				continue
+			}
+			rest := req.Query[pos+len(prefix):]
+			end := strings.IndexByte(rest, ')')
+			if end <= 0 {
+				continue
+			}
+			pr, pErr := strconv.Atoi(rest[:end])
+			if pErr != nil {
+				continue
+			}
+			repoObj["p"+strconv.Itoa(aliasIdx)] = map[string]any{
+				"number": pr, "state": "OPEN", "isDraft": false,
+				"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+				"headRefOid": "dddddddddddddddddddddddddddddddddddddddd", "updatedAt": "2026-12-20T15:05:00Z",
+				"reviewThreads": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": []any{}},
+				"comments":      map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": ""}, "nodes": []any{}},
+				"commits":       map[string]any{"nodes": []any{map[string]any{"commit": map[string]any{"oid": "dddddddddddddddddddddddddddddddddddddddd", "statusCheckRollup": map[string]any{"state": "SUCCESS", "contexts": map[string]any{"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": []any{}}}}}}},
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"rateLimit": map[string]any{"limit": 5000, "remaining": 4999, "resetAt": "2099-01-01T00:00:00Z"},
+				"r0":        repoObj,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	var failSend atomic.Bool
+	failSend.Store(true)
+	var sendAttempts atomic.Int32
+	var delivered atomic.Int32
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint: srv.URL,
+		Token:    "test-token",
+		Interval: 30 * time.Second,
+	})
+	w.sendNotifyFn = func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error {
+		sendAttempts.Add(1)
+		if failSend.Load() {
+			return errors.New("transient store outage")
+		}
+		delivered.Add(1)
+		return nil
+	}
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-wpr-0001"
+	ctx, cancel := context.WithCancel(context.Background())
+	waitStop := w.Start(ctx)
+	defer func() {
+		cancel()
+		waitStop()
+	}()
+
+	// Queue a failing terminal notification (attempt 1 of maxPRGateNotifyAttempts).
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1299, AgentID: "agent-wpr", SessionID: sessID, TTLSec: 600,
+	}); err != nil {
+		t.Fatalf("Watch 1299: %v", err)
+	}
+	w.mu.Lock()
+	entry := w.watches[repo+"#1299"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-wpr", sessionLower: sessID}]
+	items := w.makePendingItems(time.Now(), entry, []string{"state_changed:MERGED"}, PRGateState{Repo: repo, PR: 1299, State: "MERGED"}, []PRGateSubscriber{subInfo}, true)
+	w.mu.Unlock()
+	w.deliverImmediate(ctx, items)
+	attemptsBefore := sendAttempts.Load()
+	if attemptsBefore != 1 {
+		t.Fatalf("expected 1 initial failed attempt, got %d", attemptsBefore)
+	}
+
+	// Register 12 sequential new watches while delivery is failing; wake-triggered
+	// baseline polls must NOT burn the pending terminal notification's retries.
+	for pr := 1300; pr < 1312; pr++ {
+		if _, err := w.Watch(ctx, PRGateWatchInput{
+			Repo: repo, PR: pr, AgentID: "agent-wpr", SessionID: sessID, TTLSec: 60,
+		}); err != nil {
+			t.Fatalf("Watch %d: %v", pr, err)
+		}
+		key := repo + "#" + strconv.Itoa(pr)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			w.mu.Lock()
+			e := w.watches[key]
+			done := e != nil && e.hasState
+			w.mu.Unlock()
+			if done {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	if got := sendAttempts.Load(); got != attemptsBefore {
+		t.Fatalf("expected wake-triggered baseline polls not to retry pending terminal notification (want %d attempts, got %d)", attemptsBefore, got)
+	}
+
+	// Once delivery recovers, the next regular PollOnce delivers the terminal notification.
+	failSend.Store(false)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce recovery: %v", err)
+	}
+	if got := delivered.Load(); got != 1 {
+		t.Fatalf("expected original terminal notification to recover on next regular PollOnce, delivered=%d", got)
+	}
+}
+
+func TestPRGateWatcher_SecondaryRateLimitStripsPrimaryResetEvenAtZeroRemaining(t *testing.T) {
+	now := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+	distantReset := now.Add(50 * time.Minute)
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	gov := &fakeQuotaObserver{nowFn: func() time.Time { return now }}
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		QuotaObserver: gov,
+		NowFn:         func() time.Time { return now },
+	})
+
+	hdr := make(http.Header)
+	hdr.Set("X-RateLimit-Remaining", "0")
+	hdr.Set("X-RateLimit-Reset", strconv.FormatInt(distantReset.Unix(), 10))
+	rlErr := w.recordRateLimit(http.StatusForbidden, hdr, "You have exceeded a secondary rate limit.", gov)
+	if rlErr == nil {
+		t.Fatal("expected PRGateRateLimitError")
+	}
+
+	gov.mu.Lock()
+	calls := gov.observedCalls
+	lastStatus := gov.lastStatus
+	gotReset := gov.lastHdr.Get("X-RateLimit-Reset")
+	gotRem := gov.lastHdr.Get("X-RateLimit-Remaining")
+	gov.mu.Unlock()
+	if calls != 1 || lastStatus != http.StatusTooManyRequests {
+		t.Fatalf("expected secondary limit forwarded as 429 once, got calls=%d status=%d", calls, lastStatus)
+	}
+	if gotReset != "" || gotRem != "" {
+		t.Fatalf("expected X-RateLimit-Reset and X-RateLimit-Remaining stripped on secondary limit at remaining=0, got reset=%q rem=%q", gotReset, gotRem)
+	}
+	if !rlErr.ResetAt.Before(now.Add(5 * time.Minute)) {
+		t.Fatalf("expected short secondary backoff without distant primary reset, got %s", rlErr.ResetAt)
+	}
+}
