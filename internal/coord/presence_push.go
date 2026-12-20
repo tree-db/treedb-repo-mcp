@@ -836,9 +836,10 @@ func (b *pushBroker) RebindSessionVersioned(mcpSessionID, newAgentID, newSession
 			// Mark backlog pending atomically under b.mu.Lock() before any
 			// concurrent PublishWithIdentity can observe the new identity so
 			// live messages cannot overtake deferred replay even when <32 msgs.
-			if sub.DeliverUnread {
-				sub.markBacklogPending()
-			}
+			// Also wake live-only (!DeliverUnread) streams because the rebind
+			// below discards pre-rebind buffered messages from sub.Ch; the
+			// stream's connectAfterID floor still excludes historical mail.
+			sub.markBacklogPending()
 		}
 		// Atomically drain any pre-rebind buffered messages from sub.Ch under
 		// b.mu.Lock() (all senders hold b.mu.RLock()) when a bound stream moves

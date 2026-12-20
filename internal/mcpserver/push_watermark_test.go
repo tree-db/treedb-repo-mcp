@@ -414,3 +414,194 @@ func TestHandleMCPStream_LiveOnlyDrainsPostCursorBeforeSubscribe(t *testing.T) {
 	case <-time.After(150 * time.Millisecond):
 	}
 }
+
+func TestHandleMCPStream_DrainBacklogFiltersSupersededAgentOnSameSession(t *testing.T) {
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentA = "agent-sup-a"
+	const agentB = "agent-sup-b"
+	const canonSess = "sess-sup-same-01"
+	const mcpSess = "mcp_sup_same_01"
+
+	postBind := func(aid string) {
+		t.Helper()
+		payload, _ := jsoncodec.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "agent_activity",
+				"arguments": map[string]any{
+					"agent_id":   aid,
+					"session_id": canonSess,
+					"heartbeat":  true,
+					"repo":       repo,
+					"status":     "working",
+					"summary":    "Bind " + aid,
+				},
+			},
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Mcp-Session-Id", mcpSess)
+		req.Header.Set("X-Agent-Id", aid)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST bind %s: %v", aid, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	// Start connected as agentA on canonSess with no prior messages.
+	postBind(agentA)
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp?deliver_unread=false&repo="+repo, nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseReq.Header.Set("Mcp-Session-Id", mcpSess)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	gotCh := make(chan string, 64)
+	connCh := make(chan struct{}, 1)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, ": connected") {
+				select {
+				case connCh <- struct{}{}:
+				default:
+				}
+			}
+			if strings.HasPrefix(line, "id: ") {
+				gotCh <- strings.TrimPrefix(line, "id: ")
+			}
+		}
+		close(gotCh)
+	}()
+	select {
+	case <-connCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SSE connected")
+	}
+
+	// Rebind the same canonical session from agentA -> agentB, then persist
+	// 52 superseded messages addressed to agentA (more than 1 pageLimit=50 page)
+	// followed by 1 message addressed to agentB.
+	superseded := make(map[string]struct{}, 52)
+	postBind(agentB)
+	for i := 0; i < 52; i++ {
+		m, sErr := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "sender", ToAgentID: agentA, Repo: repo, Subject: fmt.Sprintf("sup-%d", i), Body: "skip",
+		})
+		if sErr != nil {
+			t.Fatalf("SendMessage sup-%d: %v", i, sErr)
+		}
+		superseded[m.ID] = struct{}{}
+	}
+	wantB, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentB, Repo: repo, Subject: "for-b", Body: "deliver",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage wantB: %v", err)
+	}
+
+	select {
+	case id := <-gotCh:
+		if _, isSup := superseded[id]; isSup {
+			t.Fatalf("superseded agentA message %s leaked during same-session rebind to agentB", id)
+		}
+		if id != wantB.ID {
+			t.Fatalf("got %s, want agentB message %s", id, wantB.ID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for agentB message %s past 52 superseded messages", wantB.ID)
+	}
+	select {
+	case extra := <-gotCh:
+		t.Fatalf("unexpected extra/superseded message %s", extra)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestLiveOnlyRebindWakesBacklogAfterDiscardingBufferedMessage(t *testing.T) {
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-lo-rebind"
+	const mcpSess = "mcp_lo_rebind_01"
+	const canonSess = "sess-lo-rebind-01"
+
+	deliverUnread := false
+	sub, unsub, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
+		MCPSessionID:  mcpSess,
+		AgentID:       agentID,
+		Transport:     "mcp-sse",
+		SessionID:     mcpSess,
+		Repo:          repo,
+		DeliverUnread: &deliverUnread,
+	})
+	if err != nil {
+		t.Fatalf("SubscribeSessionWithOptions: %v", err)
+	}
+	defer unsub()
+
+	postMsg, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "post", Body: "must-recover",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage post: %v", err)
+	}
+	// Refine mcpSess -> canonSess BEFORE the consumer reads postMsg from sub.Ch.
+	coordSvc.RebindSessionPushVersioned(ctx, mcpSess, agentID, canonSess, "", repo, 1)
+
+	// sub.Ch was drained on session change, so BacklogWakeCh + backlogPending MUST be set.
+	select {
+	case <-sub.BacklogWakeCh():
+	case <-time.After(1 * time.Second):
+		t.Fatalf("expected BacklogWakeCh signalled on live-only session refinement for %s", postMsg.ID)
+	}
+	if !sub.TakeBacklogPending() {
+		t.Fatalf("expected backlogPending=true on live-only session refinement for %s", postMsg.ID)
+	}
+}

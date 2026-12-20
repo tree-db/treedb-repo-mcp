@@ -868,13 +868,24 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	drainBacklog := func() (bool, bool) {
 		const pageLimit = 50
 		unreadOnly := true
+		scanCursor := ""
+		scanAgent := ""
+		scanSess := ""
 		for {
 			curAgent, curSess, curRepo, curBindGen, ok := coordSvc.SubscriptionSnapshot(sessionKey, agentID, sub.ID)
 			if !ok || strings.TrimSpace(curAgent) == "" {
 				return true, false
 			}
 			syncIdentity(curAgent, curSess)
+			if curAgent != scanAgent || curSess != scanSess {
+				scanCursor = ""
+				scanAgent = curAgent
+				scanSess = curSess
+			}
 			floor := effectiveFloor()
+			if scanCursor > floor {
+				floor = scanCursor
+			}
 			inbox, complete, iErr := coordSvc.InboxDetailed(r.Context(), coord.InboxOptions{
 				AgentID:          curAgent,
 				SessionID:        curSess,
@@ -892,10 +903,13 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			if len(inbox.Messages) == 0 {
 				return true, false
 			}
-			beforeID := lastWrittenID
+			beforeCursor := floor
 			for _, m := range inbox.Messages {
 				if curFloor := effectiveFloor(); curFloor != "" && m.ID <= curFloor {
 					continue
+				}
+				if m.ID > scanCursor {
+					scanCursor = m.ID
 				}
 				if alreadyWritten(m) {
 					if m.ID > lastWrittenID {
@@ -906,11 +920,14 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 				if !coordSvc.SubscriptionMatchesBindGen(sessionKey, curAgent, sub.ID, curBindGen) {
 					return true, false
 				}
+				if !coordSvc.SubscriptionAcceptsMessage(sessionKey, curAgent, sub.ID, m) {
+					continue
+				}
 				if !writeNotif(m) {
 					return false, false
 				}
 			}
-			if len(inbox.Messages) < pageLimit || lastWrittenID == beforeID {
+			if len(inbox.Messages) < pageLimit || scanCursor == beforeCursor {
 				return true, false
 			}
 		}
