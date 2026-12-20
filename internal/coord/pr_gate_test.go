@@ -11379,3 +11379,121 @@ func TestPRGateWatcher_LargeHTTPErrorBodyBoundedInStatusAndList(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitForMessages_AdvancingCursorReturnsOldestFirst(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-aco-0001"
+	ctx := context.Background()
+
+	seed, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-aco", ToAgentID: "agent-aco", Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-aco", ToAgentID: "agent-aco", Repo: repo, Subject: "first", Body: "first",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-aco", ToAgentID: "agent-aco", Repo: repo, Subject: "second", Body: "second",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg2: %v", err)
+	}
+
+	res1, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID: "agent-aco", SessionID: sessID, Repo: repo,
+		AfterID: seed.ID, Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: time.Second,
+	})
+	if err != nil || res1.TimedOut || len(res1.Messages) != 1 || res1.Messages[0].ID != msg1.ID {
+		t.Fatalf("wait 1 expected oldest after cursor msg1=%s, got err=%v res=%+v", msg1.ID, err, res1)
+	}
+
+	res2, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID: "agent-aco", SessionID: sessID, Repo: repo,
+		AfterID: res1.Messages[0].ID, Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: time.Second,
+	})
+	if err != nil || res2.TimedOut || len(res2.Messages) != 1 || res2.Messages[0].ID != msg2.ID {
+		t.Fatalf("wait 2 after advancing cursor expected msg2=%s, got err=%v res=%+v", msg2.ID, err, res2)
+	}
+}
+
+func TestRebindSessionPush_PreservesThreadAndPriorityFilters(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-rbt-0001"
+	const mcpSess = "mcp-rebind-filter-001"
+	ctx := context.Background()
+
+	deliverUnread := true
+	sub, unsub, err := svc.SubscribeSessionWithOptions(SubscribeSessionOptions{
+		AgentID:       "",
+		Transport:     "watch",
+		MCPSessionID:  mcpSess,
+		Repo:          repo,
+		ThreadID:      "thread-match",
+		Priority:      "high",
+		DeliverUnread: &deliverUnread,
+	})
+	if err != nil {
+		t.Fatalf("SubscribeSessionWithOptions: %v", err)
+	}
+	defer unsub()
+
+	nonMatchThread, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-rbt", ToAgentID: "agent-rbt", Repo: repo,
+		ThreadID: "thread-other", Priority: "high", Subject: "wrong-thread", Body: "x",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage nonMatchThread: %v", err)
+	}
+	nonMatchPrio, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-rbt", ToAgentID: "agent-rbt", Repo: repo,
+		ThreadID: "thread-match", Priority: "normal", Subject: "wrong-prio", Body: "y",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage nonMatchPrio: %v", err)
+	}
+	matching, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-rbt", ToAgentID: "agent-rbt", Repo: repo,
+		ThreadID: "thread-match", Priority: "high", Subject: "match", Body: "z",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage matching: %v", err)
+	}
+
+	svc.RebindSessionPushVersioned(ctx, mcpSess, "agent-rbt", sessID, "host-a", repo, 1)
+
+	got := drainSub(sub.Ch)
+	if len(got) != 1 || got[0].ID != matching.ID {
+		t.Fatalf("expected rebind replay to deliver only matching msg %s, got %+v", matching.ID, got)
+	}
+
+	// Non-matching messages MUST NOT have been marked delivered to sessID.
+	msgs := svc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 10})
+	for _, m := range msgs {
+		if m.ID == nonMatchThread.ID || m.ID == nonMatchPrio.ID {
+			if _, ok := m.DeliveredBySession[sessID]; ok {
+				t.Fatalf("expected non-matching message %s NOT marked delivered for session %s", m.ID, sessID)
+			}
+		}
+	}
+
+	// Direct TryDeliverToSubscription must also reject non-matching thread/priority.
+	if svc.broker.TryDeliverToSubscription(strings.ToLower(mcpSess), "agent-rbt", sub.ID, sub.BindGen, nonMatchThread) {
+		t.Fatal("expected TryDeliverToSubscription to reject non-matching thread")
+	}
+	if svc.broker.TryDeliverToSubscription(strings.ToLower(mcpSess), "agent-rbt", sub.ID, sub.BindGen, nonMatchPrio) {
+		t.Fatal("expected TryDeliverToSubscription to reject non-matching priority")
+	}
+}

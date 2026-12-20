@@ -492,6 +492,8 @@ type reboundSubInfo struct {
 	Transport       string
 	Host            string
 	Repo            string
+	ThreadID        string
+	Priority        string
 	BindGen         uint64
 	DeliverUnread   bool
 	AfterID         string
@@ -810,6 +812,8 @@ func (b *pushBroker) RebindSessionVersioned(mcpSessionID, newAgentID, newSession
 			Transport:       sub.Transport,
 			Host:            sub.Host,
 			Repo:            sub.Repo,
+			ThreadID:        sub.ThreadID,
+			Priority:        sub.Priority,
 			BindGen:         sub.BindGen,
 			DeliverUnread:   sub.DeliverUnread,
 			AfterID:         sub.AfterID,
@@ -903,6 +907,12 @@ func (b *pushBroker) TryDeliverToSubscription(mcpSessionLower, agentLower string
 		return false
 	}
 	if agentLower != "" && sub.AgentLower != agentLower {
+		return false
+	}
+	if sub.ThreadID != "" && !strings.EqualFold(rec.ThreadID, sub.ThreadID) {
+		return false
+	}
+	if sub.Priority != "" && !strings.EqualFold(rec.Priority, sub.Priority) {
 		return false
 	}
 	select {
@@ -2033,6 +2043,8 @@ func (s *Service) RebindSessionPushVersioned(ctx context.Context, mcpSessionID, 
 			AgentID:    r.AgentID,
 			SessionID:  r.SessionID,
 			Repo:       r.Repo,
+			ThreadID:   r.ThreadID,
+			Priority:   r.Priority,
 			UnreadOnly: &unreadOnly,
 			Limit:      50,
 		})
@@ -2565,6 +2577,7 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 			Repo:            canonRepo,
 			ThreadID:        opts.ThreadID,
 			Priority:        opts.Priority,
+			AfterID:         opts.AfterID,
 			UnreadOnly:      &unreadOnly,
 			UndeliveredOnly: undeliveredOnly,
 			Limit:           limit,

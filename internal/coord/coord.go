@@ -103,6 +103,7 @@ type InboxOptions struct {
 	TaskRef         string `json:"task_ref,omitempty"`
 	ThreadID        string `json:"thread_id,omitempty"`
 	Priority        string `json:"priority,omitempty"`
+	AfterID         string `json:"after_id,omitempty"`
 	UnreadOnly      *bool  `json:"unread_only,omitempty"` // default true
 	UndeliveredOnly bool   `json:"undelivered_only,omitempty"`
 	IncludeExpired  bool   `json:"include_expired,omitempty"`
@@ -1501,6 +1502,7 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 	taskLower := strings.ToLower(strings.TrimSpace(opts.TaskRef))
 	threadLower := strings.ToLower(strings.TrimSpace(opts.ThreadID))
 	prioLower := strings.ToLower(strings.TrimSpace(opts.Priority))
+	afterID := strings.TrimSpace(opts.AfterID)
 
 	s.mu.RLock()
 	if s.closed {
@@ -1568,6 +1570,9 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 		if unreadOnly && !unread {
 			continue
 		}
+		if afterID != "" && rec.ID <= afterID {
+			continue
+		}
 		if opts.UndeliveredOnly {
 			if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) {
 				continue
@@ -1580,6 +1585,12 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 	}
 
 	sort.Slice(all, func(i, j int) bool {
+		if afterID != "" {
+			if all[i].CreatedAt != all[j].CreatedAt {
+				return all[i].CreatedAt < all[j].CreatedAt
+			}
+			return all[i].ID < all[j].ID
+		}
 		if all[i].CreatedAt != all[j].CreatedAt {
 			return all[i].CreatedAt > all[j].CreatedAt
 		}
