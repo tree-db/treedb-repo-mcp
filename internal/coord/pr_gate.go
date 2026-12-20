@@ -288,6 +288,7 @@ type prGatePendingItem struct {
 	published        bool
 	markersPersisted bool
 	flushed          bool
+	migratedFromSwap bool
 	pendingMarkerRec *MessageRecord
 	deliveredSvc     *Service
 }
@@ -1307,7 +1308,7 @@ func (w *PRGateWatcher) isSupersededItem(item prGatePendingItem) bool {
 		// must finish even if a newer notification already advanced deliveredSeq.
 		return false
 	}
-	return w.isSupersededItemWithMode(item, false)
+	return w.isSupersededItemWithMode(item, item.migratedFromSwap)
 }
 
 func (w *PRGateWatcher) isSupersededItemWithMode(item prGatePendingItem, strictlyNewer bool) bool {
@@ -1421,8 +1422,11 @@ func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 	if !w.isActiveNonterminalSubLocked(item) {
 		return
 	}
-	if item.stateSeq > 0 && w.deliveredSeq[w.deliveryKey(item)] >= item.stateSeq {
-		return
+	if item.stateSeq > 0 {
+		delivered := w.deliveredSeq[w.deliveryKey(item)]
+		if (item.migratedFromSwap && delivered > item.stateSeq) || (!item.migratedFromSwap && delivered >= item.stateSeq) {
+			return
+		}
 	}
 	// Reconcile expiresAt against the currently active matching subscription so
 	// a Watch renewal landing while delivery is in flight is preserved.
@@ -1556,7 +1560,9 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 		}
 		w.syncPendingExpiryLocked(&item)
 		if item.expiresAt > nowUnix {
-			if item.stateSeq == 0 || w.deliveredSeq[w.deliveryKey(item)] < item.stateSeq {
+			delivered := w.deliveredSeq[w.deliveryKey(item)]
+			superseded := item.stateSeq > 0 && ((item.migratedFromSwap && delivered > item.stateSeq) || (!item.migratedFromSwap && delivered >= item.stateSeq))
+			if !superseded {
 				batch = append(batch, item)
 			}
 		}
@@ -4252,6 +4258,7 @@ func (w *PRGateWatcher) deliverNotificationItem(
 		item.published = false
 		item.markersPersisted = false
 		item.flushed = false
+		item.migratedFromSwap = true
 		item.pendingMarkerRec = nil
 		item.msgID = ""
 		item.deliveredSvc = nil
@@ -4282,6 +4289,7 @@ func (w *PRGateWatcher) deliverNotificationItem(
 	sendErr := svc.sendPRGateMessageIdempotent(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), &item.msgID, nowOverride, &item.inserted, &item.published, &item.markersPersisted, &item.pendingMarkerRec)
 	if item.inserted || item.published {
 		item.deliveredSvc = svc
+		item.migratedFromSwap = false
 	}
 	if sendErr == nil {
 		item.flushed = true
@@ -4291,6 +4299,7 @@ func (w *PRGateWatcher) deliverNotificationItem(
 			item.published = false
 			item.markersPersisted = false
 			item.flushed = false
+			item.migratedFromSwap = true
 			item.pendingMarkerRec = nil
 			item.msgID = ""
 			item.deliveredSvc = nil

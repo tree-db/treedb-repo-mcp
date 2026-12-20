@@ -1136,6 +1136,20 @@ func transportSuppressesPiggyback(transport string) bool {
 	return !strings.EqualFold(strings.TrimSpace(transport), "mcp-sse")
 }
 
+// transportMarksDeliveredOnPublish reports whether delivering to a live
+// subscriber on transport can safely mark the message delivered immediately at
+// publish time. Long-poll waiters (mcp-wait, longpoll) may return fewer
+// messages than buffered (e.g. limit=1 or AfterID), so WaitForMessages marks
+// only actually-returned IDs delivered via MarkDeliveredForSession.
+func transportMarksDeliveredOnPublish(transport string) bool {
+	switch strings.ToLower(strings.TrimSpace(transport)) {
+	case "mcp-sse", "mcp-wait", "longpoll":
+		return false
+	default:
+		return true
+	}
+}
+
 // PublishWithIdentity fans out rec to all matching live push subscribers across
 // canonical session aliases while suppressing self-broadcasts to the sender's
 // own aliases/session. Returns deduplicated accepted agent IDs (for live-push
@@ -1235,7 +1249,7 @@ func (b *pushBroker) PublishWithIdentity(
 			if _, exists := acceptedAgents[low]; !exists {
 				acceptedAgents[low] = sub.AgentID
 			}
-			if transportSuppressesPiggyback(sub.Transport) {
+			if transportMarksDeliveredOnPublish(sub.Transport) {
 				if isCanonicalSessionID(sub.SessionID) {
 					acceptedSessions[strings.ToLower(strings.TrimSpace(sub.SessionID))] = struct{}{}
 				} else if _, exists := acceptedSessionless[low]; !exists {

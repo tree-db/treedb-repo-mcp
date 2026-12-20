@@ -9260,3 +9260,156 @@ func TestPRGateWatcher_MarkerFailureThenFlushFailureStaysInRepairQueue(t *testin
 		t.Fatalf("expected exactly 1 persisted message, got %d", len(msgs))
 	}
 }
+
+func TestPRGateWatcher_SwapThenInsertFailureOnNewStoreRetriesAndSucceeds(t *testing.T) {
+	svcA, cleanupA := openTestCoord(t)
+	defer cleanupA()
+	svcB, cleanupB := openTestCoord(t)
+	defer cleanupB()
+
+	const sessID = "session-sir-0001"
+	const repo = "tree-db/treedb-repo-mcp"
+	subA, unsubA, err := svcA.SubscribeMessages("agent-sir", "watch", sessID, "", repo)
+	if err != nil {
+		t.Fatalf("svcA.SubscribeMessages: %v", err)
+	}
+	defer unsubA()
+	_ = drainSub(subA.Ch)
+
+	svcA.prGatePutMarkerFn = func(key, raw []byte) error {
+		return errors.New("injected marker failure on store A")
+	}
+
+	var curMu sync.Mutex
+	curSvc := svcA
+	var failStoreB atomic.Bool
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		CoordProvider: func() (*Service, error) {
+			curMu.Lock()
+			defer curMu.Unlock()
+			if curSvc == svcB && failStoreB.Load() {
+				// Simulate transient unavailability/insert failure before insert on store B.
+				return nil, errors.New("store B temporarily unavailable")
+			}
+			return curSvc, nil
+		},
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1101, AgentID: "agent-sir", SessionID: sessID})
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1101"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-sir", sessionLower: sessID}]
+	items := w.makePendingItems(time.Now(), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1101, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Attempt 1 on store A: insert+publish succeed, marker write fails.
+	w.deliverImmediate(ctx, items)
+
+	// Swap to store B; first retry fails before insert (migratedFromSwap must keep it queued).
+	curMu.Lock()
+	curSvc = svcB
+	curMu.Unlock()
+	failStoreB.Store(true)
+	w.flushPendingNotifications(ctx)
+
+	// Store B recovers; second retry MUST deliver cleanly on store B.
+	failStoreB.Store(false)
+	w.flushPendingNotifications(ctx)
+
+	inboxB, err := svcB.Inbox(ctx, InboxOptions{AgentID: "agent-sir", SessionID: sessID})
+	if err != nil {
+		t.Fatalf("svcB.Inbox: %v", err)
+	}
+	if inboxB.UnreadCount != 1 {
+		t.Fatalf("expected migrated notification delivered on store B after transient failure, got %d messages", inboxB.UnreadCount)
+	}
+}
+
+func TestPRGateWatcher_LimitOneWaiterLeavesSecondUpdateForPiggyback(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const sessID = "session-low-0001"
+	const repo = "tree-db/treedb-repo-mcp"
+	ctx := context.Background()
+
+	// Start a limit=1 mcp-wait long-poll waiter on sessID.
+	waitDone := make(chan WaitMessagesResult, 1)
+	waitErrCh := make(chan error, 1)
+	go func() {
+		res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID:       "agent-low",
+			SessionID:     sessID,
+			Repo:          repo,
+			Transport:     "mcp-wait",
+			Limit:         1,
+			MarkDelivered: true,
+			Timeout:       2 * time.Second,
+		})
+		waitErrCh <- wErr
+		waitDone <- res
+	}()
+
+	// Wait until the waiter subscriber is registered on the broker.
+	deadline := time.Now().Add(time.Second)
+	for svc.broker.StreamCount("agent-low") == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if svc.broker.StreamCount("agent-low") == 0 {
+		t.Fatal("timed out waiting for WaitForMessages subscriber")
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1102, AgentID: "agent-low", SessionID: sessID})
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1102"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-low", sessionLower: sessID}]
+	now := time.Now()
+	item1 := w.makePendingItems(now, entry, []string{"rollup_changed:PENDING"}, PRGateState{Repo: repo, PR: 1102, State: "OPEN", RollupState: "PENDING"}, []PRGateSubscriber{subInfo}, false)
+	item2 := w.makePendingItems(now.Add(time.Millisecond), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1102, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Deliver two updates while the limit=1 waiter is active.
+	w.deliverImmediate(ctx, append(item1, item2...))
+
+	wRes := <-waitDone
+	if wErr := <-waitErrCh; wErr != nil {
+		t.Fatalf("WaitForMessages: %v", wErr)
+	}
+	if len(wRes.Messages) != 1 {
+		t.Fatalf("expected limit=1 waiter to return 1 message, got %d", len(wRes.Messages))
+	}
+
+	msgs := svc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 10})
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 persisted messages, got %d", len(msgs))
+	}
+	returnedID := wRes.Messages[0].ID
+	var unreturnedID string
+	for _, m := range msgs {
+		if m.ID == returnedID {
+			if _, ok := m.DeliveredBySession[sessID]; !ok {
+				t.Fatalf("expected returned message %s marked delivered for session %s", m.ID, sessID)
+			}
+			continue
+		}
+		unreturnedID = m.ID
+		if _, ok := m.DeliveredBySession[sessID]; ok {
+			t.Fatalf("expected unreturned message %s NOT prematurely marked delivered for session %s", m.ID, sessID)
+		}
+	}
+
+	piggy := svc.PopPiggybackMessagesForSession(ctx, "agent-low", sessID, 10)
+	foundUnreturned := false
+	for _, pm := range piggy {
+		if pm.ID == unreturnedID {
+			foundUnreturned = true
+			break
+		}
+	}
+	if !foundUnreturned {
+		t.Fatalf("expected unreturned message %s visible to PopPiggybackMessagesForSession, got %+v", unreturnedID, piggy)
+	}
+}
