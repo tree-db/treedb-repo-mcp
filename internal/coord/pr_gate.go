@@ -287,6 +287,7 @@ type prGatePendingItem struct {
 	inserted         bool
 	published        bool
 	markersPersisted bool
+	flushed          bool
 	pendingMarkerRec *MessageRecord
 	deliveredSvc     *Service
 }
@@ -1168,7 +1169,7 @@ func (w *PRGateWatcher) canContinuePagination(rl prGateRateLimitInfo) bool {
 }
 
 func isMarkerRepairItem(item prGatePendingItem) bool {
-	return item.inserted && item.published && !item.markersPersisted && item.msgID != ""
+	return item.inserted && item.published && (!item.markersPersisted || !item.flushed) && item.msgID != ""
 }
 
 func (w *PRGateWatcher) shouldDropNonterminalBeforeSend(item *prGatePendingItem) bool {
@@ -1302,10 +1303,14 @@ func (w *PRGateWatcher) isActiveNonterminalSubLocked(item prGatePendingItem) boo
 
 func (w *PRGateWatcher) isSupersededItem(item prGatePendingItem) bool {
 	if isMarkerRepairItem(item) {
-		// Post-publication marker repairs belong to a specific msgID and must
-		// finish even if a newer notification already advanced deliveredSeq.
+		// Post-publication marker/flush repairs belong to a specific msgID and
+		// must finish even if a newer notification already advanced deliveredSeq.
 		return false
 	}
+	return w.isSupersededItemWithMode(item, false)
+}
+
+func (w *PRGateWatcher) isSupersededItemWithMode(item prGatePendingItem, strictlyNewer bool) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.isActiveNonterminalSubLocked(item) {
@@ -1314,7 +1319,11 @@ func (w *PRGateWatcher) isSupersededItem(item prGatePendingItem) bool {
 	if item.stateSeq == 0 {
 		return false
 	}
-	return w.deliveredSeq[w.deliveryKey(item)] >= item.stateSeq
+	delivered := w.deliveredSeq[w.deliveryKey(item)]
+	if strictlyNewer {
+		return delivered > item.stateSeq
+	}
+	return delivered >= item.stateSeq
 }
 
 func (w *PRGateWatcher) markDeliveredLocked(item prGatePendingItem) {
@@ -4242,14 +4251,16 @@ func (w *PRGateWatcher) deliverNotificationItem(
 		item.inserted = false
 		item.published = false
 		item.markersPersisted = false
+		item.flushed = false
 		item.pendingMarkerRec = nil
 		item.msgID = ""
 		item.deliveredSvc = nil
 		if wasMarkerRepair {
-			// Marker repairs are exempt from expiry/supersession only while
+			// Marker/flush repairs are exempt from expiry/supersession only while
 			// repairing the original store. After a swap, re-evaluate under
-			// normal rules so a stale repair never republishes onto svc.
-			if w.shouldDropNonterminalBeforeSend(item) || w.isSupersededItem(*item) {
+			// normal rules so a stale repair never republishes onto svc, while
+			// ignoring the item's own deliveredSeq watermark (strictlyNewer).
+			if w.shouldDropNonterminalBeforeSend(item) || w.isSupersededItemWithMode(*item, true) {
 				return errPRGateDroppedStale
 			}
 			if item.terminal {
@@ -4273,11 +4284,13 @@ func (w *PRGateWatcher) deliverNotificationItem(
 		item.deliveredSvc = svc
 	}
 	if sendErr == nil {
+		item.flushed = true
 		curSvc, curErr := w.activeService()
 		if svc.isClosed() || (curErr == nil && curSvc != svc) {
 			item.inserted = false
 			item.published = false
 			item.markersPersisted = false
+			item.flushed = false
 			item.pendingMarkerRec = nil
 			item.msgID = ""
 			item.deliveredSvc = nil

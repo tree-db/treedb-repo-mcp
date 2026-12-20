@@ -9110,3 +9110,153 @@ func TestPRGateWatcher_CompletenessRecoveryNotifiesDespiteOtherFieldError(t *tes
 		t.Fatalf("expected checks_incomplete_changed:false notification despite comments error, got %+v", bodies)
 	}
 }
+
+func TestPRGateWatcher_LatestMarkerFailureDeliveredAfterStoreSwap(t *testing.T) {
+	svcA, cleanupA := openTestCoord(t)
+	defer cleanupA()
+	svcB, cleanupB := openTestCoord(t)
+	defer cleanupB()
+
+	const sessID = "session-lmf-0001"
+	const repo = "tree-db/treedb-repo-mcp"
+	subA, unsubA, err := svcA.SubscribeMessages("agent-lmf", "watch", sessID, "", repo)
+	if err != nil {
+		t.Fatalf("svcA.SubscribeMessages: %v", err)
+	}
+	defer unsubA()
+	_ = drainSub(subA.Ch)
+
+	svcA.prGatePutMarkerFn = func(key, raw []byte) error {
+		return errors.New("injected marker failure on store A")
+	}
+
+	var curMu sync.Mutex
+	curSvc := svcA
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		CoordProvider: func() (*Service, error) {
+			curMu.Lock()
+			defer curMu.Unlock()
+			return curSvc, nil
+		},
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1099, AgentID: "agent-lmf", SessionID: sessID})
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1099"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-lmf", sessionLower: sessID}]
+	items := w.makePendingItems(time.Now(), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1099, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Item 1 (latest notification) fails marker persistence on store A;
+	// enqueueRetryItemLocked records deliveredSeq == item.stateSeq.
+	w.deliverImmediate(ctx, items)
+	w.mu.Lock()
+	repairCount := len(w.pendingMarkerRepairs)
+	w.mu.Unlock()
+	if repairCount != 1 {
+		t.Fatalf("expected 1 queued marker repair on store A, got %d", repairCount)
+	}
+
+	// Swap active service to store B with no newer transition delivered.
+	curMu.Lock()
+	curSvc = svcB
+	curMu.Unlock()
+	w.flushPendingNotifications(ctx)
+
+	inboxB, err := svcB.Inbox(ctx, InboxOptions{AgentID: "agent-lmf", SessionID: sessID})
+	if err != nil {
+		t.Fatalf("svcB.Inbox: %v", err)
+	}
+	if inboxB.UnreadCount != 1 {
+		t.Fatalf("expected latest marker-failed notification delivered on store B after swap, got %d messages", inboxB.UnreadCount)
+	}
+}
+
+func TestPRGateWatcher_MarkerFailureThenFlushFailureStaysInRepairQueue(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const sessID = "session-mff-0001"
+	const repo = "tree-db/treedb-repo-mcp"
+	sub, unsub, err := svc.SubscribeMessages("agent-mff", "watch", sessID, "", repo)
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+	_ = drainSub(sub.Ch)
+
+	var markerAttempts atomic.Int32
+	svc.prGatePutMarkerFn = func(key, raw []byte) error {
+		if markerAttempts.Add(1) == 1 {
+			return errors.New("injected marker failure on attempt 1")
+		}
+		return svc.putDoc(svc.msgCol, key, raw)
+	}
+	origFlushFn := svc.flushFn
+	var failFlush atomic.Bool
+	var flushAttempts atomic.Int32
+	svc.flushFn = func() error {
+		flushAttempts.Add(1)
+		if failFlush.Load() {
+			return errors.New("injected flush failure on attempt 2")
+		}
+		if origFlushFn != nil {
+			return origFlushFn()
+		}
+		return svc.flushManagerAllWithRetry()
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1100, AgentID: "agent-mff", SessionID: sessID})
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1100"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-mff", sessionLower: sessID}]
+	items := w.makePendingItems(time.Now(), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1100, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Attempt 1: insert + live publish succeed, marker write fails.
+	w.deliverImmediate(ctx, items)
+	if markerAttempts.Load() != 1 || flushAttempts.Load() != 0 {
+		t.Fatalf("attempt 1: expected marker=1 flush=0, got marker=%d flush=%d", markerAttempts.Load(), flushAttempts.Load())
+	}
+
+	// Attempt 2: marker repair succeeds, flush fails -> MUST stay in pendingMarkerRepairs!
+	failFlush.Store(true)
+	w.flushPendingNotifications(ctx)
+	if markerAttempts.Load() != 2 || flushAttempts.Load() != 1 {
+		t.Fatalf("attempt 2: expected marker=2 flush=1, got marker=%d flush=%d", markerAttempts.Load(), flushAttempts.Load())
+	}
+	w.mu.Lock()
+	repairsAfterFlushFail := len(w.pendingMarkerRepairs)
+	nonRepairsAfterFlushFail := len(w.pendingByKey)
+	var queued prGatePendingItem
+	for _, it := range w.pendingMarkerRepairs {
+		queued = it
+	}
+	w.mu.Unlock()
+	if repairsAfterFlushFail != 1 || nonRepairsAfterFlushFail != 0 || !queued.markersPersisted || queued.flushed {
+		t.Fatalf("expected item retained in pendingMarkerRepairs with markersPersisted=true flushed=false, got repairs=%d nonRepairs=%d item=%+v", repairsAfterFlushFail, nonRepairsAfterFlushFail, queued)
+	}
+
+	// Attempt 3: flush succeeds -> drained cleanly, still 1 message and 1 live push.
+	failFlush.Store(false)
+	w.flushPendingNotifications(ctx)
+	if markerAttempts.Load() != 2 || flushAttempts.Load() != 2 {
+		t.Fatalf("attempt 3: expected marker=2 flush=2, got marker=%d flush=%d", markerAttempts.Load(), flushAttempts.Load())
+	}
+	w.mu.Lock()
+	repairsAfterFlushOK := len(w.pendingMarkerRepairs)
+	w.mu.Unlock()
+	if repairsAfterFlushOK != 0 {
+		t.Fatalf("expected pendingMarkerRepairs drained after flush success, got %d", repairsAfterFlushOK)
+	}
+	if live := drainSub(sub.Ch); len(live) != 1 {
+		t.Fatalf("expected exactly 1 live push across all attempts, got %d", len(live))
+	}
+	if msgs := svc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 10}); len(msgs) != 1 {
+		t.Fatalf("expected exactly 1 persisted message, got %d", len(msgs))
+	}
+}
