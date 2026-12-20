@@ -23,6 +23,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/githubauth"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/releasepack"
@@ -78,16 +79,16 @@ type RepoSummary struct {
 // MultiStatusReport aggregates health, freshness, and full StatusReport snapshots
 // across all repositories managed by a MultiDaemon.
 type MultiStatusReport struct {
-	MultiRepo     bool                    `json:"multi_repo"`
-	SocketPath    string                  `json:"socket_path,omitempty"`
-	HTTPAddr      string                  `json:"http_addr,omitempty"`
-	DefaultRepo   string                  `json:"default_repo,omitempty"`
-	RepoCount     int                     `json:"repo_count"`
-	OverallHealth string                  `json:"overall_health"` // "green", "syncing", "stale", "error"
+	MultiRepo     bool                            `json:"multi_repo"`
+	SocketPath    string                          `json:"socket_path,omitempty"`
+	HTTPAddr      string                          `json:"http_addr,omitempty"`
+	DefaultRepo   string                          `json:"default_repo,omitempty"`
+	RepoCount     int                             `json:"repo_count"`
+	OverallHealth string                          `json:"overall_health"` // "green", "syncing", "stale", "error"
 	BackfillQueue []string                        `json:"backfill_queue,omitempty"`
 	GitHubQuota   *autoreview.GitHubQuotaSnapshot `json:"github_quota,omitempty"`
-	Summaries     []RepoSummary           `json:"summaries"`
-	Repos         map[string]StatusReport `json:"repos"`
+	Summaries     []RepoSummary                   `json:"summaries"`
+	Repos         map[string]StatusReport         `json:"repos"`
 }
 
 // MultiSyncResult aggregates on-demand sync results across one or more mounted repos.
@@ -551,6 +552,7 @@ type MultiDaemon struct {
 	autoReviewPoster     autoreview.Poster
 	autoReviewETagCache  *autoreview.ETagCache
 	autoReviewQuota      *autoreview.GitHubQuotaGovernor
+	githubAppProvider    *githubauth.AppTokenProvider
 	autoReviewHydrated   map[string]autoReviewHydratedEntry
 
 	nowFn func() time.Time // optional test hook; defaults to time.Now().UTC()

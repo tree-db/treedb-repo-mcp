@@ -42,6 +42,7 @@ type ManagerConfig struct {
 	Config                config.AutoReviewConfig
 	MCPBaseURL            string
 	GitHubToken           string
+	GitHubTokenProvider   func(context.Context) (string, error)
 	GitHubAPIBase         string
 	GitHubHTTPClient      *http.Client
 	TrustedAuthors        []string
@@ -210,6 +211,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if poster == nil {
 		poster = &GitHubPoster{
 			Token:          cfg.GitHubToken,
+			TokenProvider:  cfg.GitHubTokenProvider,
 			APIBase:        apiBase,
 			HTTPClient:     cfg.GitHubHTTPClient,
 			TrustedAuthors: append([]string(nil), cfg.TrustedAuthors...),
