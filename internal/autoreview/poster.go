@@ -735,7 +735,13 @@ func (p *GitHubPoster) activeRateLimitUntil() (time.Time, bool) {
 	now := p.now()
 	p.mu.Lock()
 	until := p.rateLimitUntil
+	gov := p.QuotaGovernor
 	p.mu.Unlock()
+	if gov != nil {
+		if govUntil, limited := gov.BackoffUntil(); limited && govUntil.After(until) {
+			until = govUntil
+		}
+	}
 	if !until.IsZero() && now.Before(until) {
 		return until, true
 	}

@@ -86,6 +86,9 @@ func (g *GitHubQuotaGovernor) Observe(status int, hdr http.Header, errMsg string
 			}
 		}
 		if lErr == nil && limit > 0 && rErr == nil && rem >= 0 {
+			if resetAt.IsZero() {
+				resetAt = now.Add(defaultRateLimitGap)
+			}
 			b := quotaBucket{
 				observed:  true,
 				limit:     limit,
@@ -101,7 +104,9 @@ func (g *GitHubQuotaGovernor) Observe(status int, hdr http.Header, errMsg string
 		}
 	}
 
-	if isRateLimitResponse(status, hdr, errMsg) || (g.core.observed && g.core.remaining == 0 && (g.core.resetAt.IsZero() || now.Before(g.core.resetAt))) {
+	coreZero := g.core.observed && g.core.remaining == 0 && now.Before(g.core.resetAt)
+	searchZero := g.search.observed && g.search.remaining == 0 && now.Before(g.search.resetAt)
+	if isRateLimitResponse(status, hdr, errMsg) || coreZero || searchZero {
 		until := parseGitHubRateLimitReset(now, hdr)
 		if until.After(g.backoffUntil) {
 			g.backoffUntil = until
