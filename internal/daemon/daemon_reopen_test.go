@@ -1169,3 +1169,68 @@ func TestDaemonReopenBackoffConcurrentRace(t *testing.T) {
 		t.Fatalf("expected reopenFailures=0 after recovery, got %d", fails)
 	}
 }
+
+func TestDaemonReopenLoopInterruptsStaleBackoffTimerOnReset(t *testing.T) {
+	d, _ := newReopenTestDaemon(t, true)
+	d.reopenCooldown = 40 * time.Millisecond
+	d.reopenMaxCooldown = 5 * time.Second
+
+	var openCalls atomic.Int32
+	d.openStoreFn = func(cfg config.Config, ro bool) (*store.Store, error) {
+		openCalls.Add(1)
+		return store.Open(cfg, ro)
+	}
+
+	// Put daemon in a capped long-backoff state (5s) so runStoreReopenLoop parks on a ~5s timer.
+	d.reopenMu.Lock()
+	d.reopenFailures = 8
+	d.lastReopenAttempt = time.Now()
+	d.reopenMu.Unlock()
+	d.storeNeedsReopen.Store(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		d.runStoreReopenLoop(ctx)
+	}()
+
+	// Give runStoreReopenLoop time to schedule the stale 5s timer.
+	time.Sleep(30 * time.Millisecond)
+
+	// Simulate a successful foreground reopen resetting backoff back to base (40ms).
+	d.reopenMu.Lock()
+	d.lastReopenAttempt = time.Now().Add(-6 * time.Second)
+	d.reopenMu.Unlock()
+	d.syncMu.Lock()
+	err := d.recoverStoreLocked(ctx)
+	d.syncMu.Unlock()
+	if err != nil {
+		t.Fatalf("foreground recoverStoreLocked failed: %v", err)
+	}
+	if openCalls.Load() != 1 {
+		t.Fatalf("expected openCalls=1 after foreground reopen, got %d", openCalls.Load())
+	}
+
+	// Trigger a new pending reopen; the background loop must interrupt the stale 5s timer
+	// and recover promptly on the reset 40ms cooldown (well before 1s).
+	d.storeNeedsReopen.Store(true)
+	d.notifyStoreReopenPending()
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if openCalls.Load() >= 2 && !d.storeNeedsReopen.Load() && d.Store() != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-loopDone
+
+	if openCalls.Load() < 2 || d.storeNeedsReopen.Load() || d.Store() == nil {
+		t.Fatalf("expected stale 5s backoff timer to be interrupted after reset, got openCalls=%d needsReopen=%v store=%v",
+			openCalls.Load(), d.storeNeedsReopen.Load(), d.Store())
+	}
+}

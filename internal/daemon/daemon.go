@@ -697,6 +697,7 @@ func (d *Daemon) recoverStoreLocked(ctx context.Context) error {
 	d.reopenFailures = 0
 	d.reopenMu.Unlock()
 	d.storeNeedsReopen.Store(false)
+	d.notifyStoreReopenPending()
 	d.invalidateStorageCache()
 	d.logf("[daemon] store reopened successfully")
 	d.startVectorWarmup(ctx)
@@ -1706,6 +1707,9 @@ func (d *Daemon) runStoreReopenLoop(ctx context.Context) {
 			case <-ctx.Done():
 				timer.Stop()
 				return
+			case <-d.reopenWakeCh:
+				timer.Stop()
+				continue
 			case <-timer.C:
 			}
 		} else {
