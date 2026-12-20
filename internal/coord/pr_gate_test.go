@@ -2407,9 +2407,27 @@ func TestPRGateWatcher_SessionlessPiggybackDoesNotSuppressPinnedMessage(t *testi
 		t.Fatalf("sendPRGateMessage 2: %v", err)
 	}
 
-	// Sessionless piggyback must NOT receive the pinned message AND must NOT advance the canonical watermark.
+	// Sessionless piggyback must NOT receive the pinned message, must advance its
+	// dedicated sessionless watermark (staying O(1) on idle), AND must NOT advance
+	// the canonical session watermark.
+	curSeq := svc.presence.msgSeq.Load()
 	if got := svc.PopPiggybackMessagesForSession(ctx, "piggy-agent", "", 10); len(got) != 0 {
 		t.Fatalf("expected sessionless piggyback to receive 0 pinned messages, got %d", len(got))
+	}
+	svc.presence.piggyMu.Lock()
+	sesslessSeq := svc.presence.piggyLastSeq["sessionless:piggy-agent"]
+	canonSeq := svc.presence.piggyLastSeq[sessionMarkerKey("session-piggy-0002")]
+	svc.presence.piggyMu.Unlock()
+	if sesslessSeq != curSeq {
+		t.Fatalf("expected sessionless watermark advanced to %d for O(1) idle fast path, got %d", curSeq, sesslessSeq)
+	}
+	if canonSeq >= curSeq {
+		t.Fatalf("expected canonical watermark for session-piggy-0002 (< %d) untouched by sessionless scan, got %d", curSeq, canonSeq)
+	}
+
+	// Second idle sessionless call hits the fast path cleanly.
+	if got := svc.PopPiggybackMessagesForSession(ctx, "piggy-agent", "", 10); len(got) != 0 {
+		t.Fatalf("expected second idle sessionless call to return 0, got %d", len(got))
 	}
 
 	// Explicit session-piggy-0002 piggyback must still receive its pinned message!
@@ -3296,4 +3314,140 @@ func TestPRGateWatcher_HonorsLongExplicitResetDeadline(t *testing.T) {
 			t.Fatalf("expected 2 hits after Retry-After expired, got %d", hits.Load())
 		}
 	})
+}
+
+func TestPRGateWatcher_GraphQLHTTP200RateLimitNotifiesQuotaGovernor(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	curNow := time.Date(2026, 12, 20, 8, 45, 0, 0, time.UTC)
+	gov := &fakeQuotaObserver{nowFn: func() time.Time { return curNow }}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-RateLimit-Resource", "graphql")
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Remaining", "4999")
+		// HTTP 200 OK with GraphQL RATE_LIMITED secondary limit error in body.
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"errors": []map[string]any{
+				{"type": "RATE_LIMITED", "message": "You have exceeded a secondary rate limit."},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:      ts.URL + "/graphql",
+		Token:         "test-token",
+		HTTPClient:    ts.Client(),
+		QuotaObserver: gov,
+		NowFn:         func() time.Time { return curNow },
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 950, AgentID: "agent-200rl", SessionID: "session-200rl-0001"})
+
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected rate limit error for HTTP 200 GraphQL RATE_LIMITED")
+	}
+	gov.mu.Lock()
+	calls := gov.observedCalls
+	lastStatus := gov.lastStatus
+	limitHdr := gov.lastHdr.Get("X-RateLimit-Limit")
+	resHdr := gov.lastHdr.Get("X-RateLimit-Resource")
+	gov.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("expected 1 Observe call on shared governor, got %d", calls)
+	}
+	if lastStatus != http.StatusTooManyRequests {
+		t.Fatalf("expected HTTP 200 GraphQL rate limit normalized to 429 for governor, got %d", lastStatus)
+	}
+	if limitHdr != "" || resHdr != "" {
+		t.Fatalf("expected X-RateLimit-Limit/Resource stripped, got limit=%q resource=%q", limitHdr, resHdr)
+	}
+	if _, limited := gov.BackoffUntil(); !limited {
+		t.Fatal("expected shared quota governor backoff to be active after HTTP 200 GraphQL RATE_LIMITED")
+	}
+}
+
+func TestPRGateWatcher_ShortenedTTLRenewalExpiresQueuedRetry(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 8, 45, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var delivered atomic.Int32
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+
+	w := NewPRGateWatcher(svc, PRGateConfig{NowFn: nowFn})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, _ string) error {
+		if shouldFail.Load() {
+			return errors.New("transient notify failure")
+		}
+		delivered.Add(1)
+		return nil
+	}
+
+	ctx := context.Background()
+	_, err := w.Watch(ctx, PRGateWatchInput{
+		Repo:      "tree-db/treedb-repo-mcp",
+		PR:        951,
+		AgentID:   "agent-short",
+		SessionID: "session-short-0001",
+		TTLSec:    3600,
+	})
+	if err != nil {
+		t.Fatalf("Watch 1: %v", err)
+	}
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#951"]
+	items := w.makePendingItems(curNow, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 951, State: "OPEN"}, []PRGateSubscriber{{AgentID: "agent-short", SessionID: "session-short-0001", ExpiresAt: curNow.Unix() + 3600}}, false)
+	w.mu.Unlock()
+
+	// Attempt 1 fails -> queued with original 3600s deadline.
+	w.deliverImmediate(ctx, items)
+
+	// Renew with a shorter TTL (60s).
+	_, err = w.Watch(ctx, PRGateWatchInput{
+		Repo:      "tree-db/treedb-repo-mcp",
+		PR:        951,
+		AgentID:   "agent-short",
+		SessionID: "session-short-0001",
+		TTLSec:    60,
+	})
+	if err != nil {
+		t.Fatalf("Watch 2 (shorten): %v", err)
+	}
+
+	w.mu.Lock()
+	if len(w.pendingNotifies) != 1 || w.pendingNotifies[0].expiresAt != curNow.Unix()+60 {
+		t.Fatalf("expected queued retry expiresAt shortened to %d, got %+v", curNow.Unix()+60, w.pendingNotifies)
+	}
+	w.mu.Unlock()
+
+	// Advance clock past shortened 60s TTL; delivery MUST be dropped and watch pruned.
+	shouldFail.Store(false)
+	nowMu.Lock()
+	curNow = curNow.Add(61 * time.Second)
+	nowMu.Unlock()
+
+	w.flushPendingNotifications(ctx)
+	if delivered.Load() != 0 {
+		t.Fatalf("expected expired shortened-TTL retry NOT delivered, got %d", delivered.Load())
+	}
+	w.mu.Lock()
+	remaining := len(w.watches)
+	w.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected watch pruned during flushPendingNotifications after shortened TTL expired, got %d", remaining)
+	}
 }

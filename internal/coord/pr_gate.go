@@ -645,11 +645,15 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 		ExpiresAt:    exp,
 		ExpiresAtISO: time.Unix(exp, 0).UTC().Format(time.RFC3339),
 	}
-	if exp > entry.expiresAt {
-		entry.expiresAt = exp
+	var maxExp int64
+	for _, sub := range entry.subscribers {
+		if sub.ExpiresAt > maxExp {
+			maxExp = sub.ExpiresAt
+		}
 	}
-	// Refresh expiration on any queued nonterminal retry for this subscription so
-	// renewing a watch between a failed delivery and retry keeps it alive.
+	entry.expiresAt = maxExp
+	// Synchronize expiration on any queued nonterminal retry for this subscription
+	// unconditionally so renewing with a longer OR shorter TTL updates it.
 	if subExists && len(w.pendingNotifies) > 0 {
 		curGen := entry.subGens[sk]
 		for i := range w.pendingNotifies {
@@ -657,8 +661,7 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 			if !item.terminal && item.key == key &&
 				strings.EqualFold(item.sub.AgentID, agentID) &&
 				strings.EqualFold(item.sub.SessionID, sessionID) &&
-				(item.subGen == 0 || item.subGen == curGen) &&
-				exp > item.expiresAt {
+				(item.subGen == 0 || item.subGen == curGen) {
 				item.expiresAt = exp
 			}
 		}
@@ -1138,7 +1141,7 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 					agentLower:   strings.ToLower(item.sub.AgentID),
 					sessionLower: strings.ToLower(item.sub.SessionID),
 				}
-				if sub, subOK := entry.subscribers[sk]; subOK && (item.subGen == 0 || entry.subGens[sk] == item.subGen) && sub.ExpiresAt > item.expiresAt {
+				if sub, subOK := entry.subscribers[sk]; subOK && (item.subGen == 0 || entry.subGens[sk] == item.subGen) {
 					item.expiresAt = sub.ExpiresAt
 				}
 			}
@@ -1149,6 +1152,7 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 			}
 		}
 	}
+	w.pruneExpiredLocked(nowUnix)
 	w.pendingNotifies = nil
 	sendFn := w.sendNotifyFn
 	w.mu.Unlock()
@@ -1544,7 +1548,14 @@ func (w *PRGateWatcher) recordRateLimit(status int, hdr http.Header, msg string,
 	w.lastError = fmt.Sprintf("rate limited (HTTP %d) until %s", status, until.UTC().Format(time.RFC3339))
 	w.mu.Unlock()
 	if gov != nil {
-		gov.Observe(status, cloneBackoffHeaders(hdr), msg)
+		// GraphQL secondary/primary rate-limit errors can arrive inside HTTP 200
+		// payloads; normalize to 429 when observing so GitHubQuotaGovernor triggers
+		// shared backoff without touching REST core/search quota buckets.
+		obsStatus := status
+		if obsStatus != http.StatusForbidden && obsStatus != http.StatusTooManyRequests {
+			obsStatus = http.StatusTooManyRequests
+		}
+		gov.Observe(obsStatus, cloneBackoffHeaders(hdr), msg)
 	}
 	return &PRGateRateLimitError{
 		Status:  status,

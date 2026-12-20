@@ -2587,11 +2587,16 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 		return nil
 	}
 	low := strings.ToLower(aid)
-	fastPiggyKey := low
+	explicitReqSess := ""
 	if isCanonicalSessionID(sessionID) {
-		fastPiggyKey = sessionMarkerKey(strings.ToLower(strings.TrimSpace(sessionID)))
-	} else if cachedSess := s.cachedCanonicalSessionLower(low); cachedSess != "" {
-		fastPiggyKey = sessionMarkerKey(cachedSess)
+		explicitReqSess = strings.ToLower(strings.TrimSpace(sessionID))
+	}
+	// Keep a dedicated idle fast-path watermark for sessionless callers so they
+	// return in O(1) after skipping session-pinned messages without advancing the
+	// canonical session's watermark (which would hide pinned messages from it).
+	fastPiggyKey := "sessionless:" + low
+	if explicitReqSess != "" {
+		fastPiggyKey = sessionMarkerKey(explicitReqSess)
 	}
 	curSeq := s.presence.msgSeq.Load()
 
@@ -2635,10 +2640,6 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 	}
 	s.mu.RUnlock()
 
-	explicitReqSess := ""
-	if isCanonicalSessionID(sessionID) {
-		explicitReqSess = strings.ToLower(strings.TrimSpace(sessionID))
-	}
 	var undelivered []MessageRecord
 	skippedSessionPinned := false
 	for _, m := range candidates {
@@ -2697,11 +2698,13 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 	// remain AND the read + atomic delivery claim completed without errors.
 	if !hasMore && readComplete && claimComplete {
 		s.presence.piggyMu.Lock()
-		if canonSessionLower != "" && !(explicitReqSess == "" && skippedSessionPinned) {
-			s.presence.setPiggySeqLocked(sessionMarkerKey(canonSessionLower), curSeq)
-		}
-		if (canonSessionLower == "" || fastPiggyKey == low) && !skippedSessionPinned {
-			s.presence.setPiggySeqLocked(low, curSeq)
+		if explicitReqSess != "" {
+			s.presence.setPiggySeqLocked(sessionMarkerKey(explicitReqSess), curSeq)
+		} else {
+			s.presence.setPiggySeqLocked(fastPiggyKey, curSeq)
+			if canonSessionLower != "" && !skippedSessionPinned {
+				s.presence.setPiggySeqLocked(sessionMarkerKey(canonSessionLower), curSeq)
+			}
 		}
 		s.presence.piggyMu.Unlock()
 	}
