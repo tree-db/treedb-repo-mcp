@@ -330,6 +330,7 @@ type PRGateWatcher struct {
 	inFlightRetryCount       int
 	nextPendingPruneLen      int
 	deliveredSeq             map[prGateDeliveryKey]uint64
+	publishedSeq             map[prGateDeliveryKey]uint64
 	latestSubGen             map[prGateDeliveryKey]uint64
 	latestSessionEpoch       map[prGateDeliveryKey]uint64
 	nextSubGenPruneLen       int
@@ -1609,11 +1610,36 @@ func (w *PRGateWatcher) isSupersededItemWithMode(item prGatePendingItem, strictl
 	if item.stateSeq == 0 {
 		return false
 	}
-	delivered := w.deliveredSeq[w.deliveryKey(item)]
+	dk := w.deliveryKey(item)
+	delivered := w.deliveredSeq[dk]
+	if pub := w.publishedSeq[dk]; pub > delivered {
+		delivered = pub
+	}
 	if strictlyNewer {
 		return delivered > item.stateSeq
 	}
 	return delivered >= item.stateSeq
+}
+
+func (w *PRGateWatcher) markPublishedLocked(item prGatePendingItem) {
+	if item.stateSeq == 0 {
+		return
+	}
+	if w.publishedSeq == nil {
+		w.publishedSeq = make(map[prGateDeliveryKey]uint64)
+	}
+	dk := w.deliveryKey(item)
+	if item.stateSeq > w.publishedSeq[dk] {
+		w.publishedSeq[dk] = item.stateSeq
+	}
+	if len(w.publishedSeq) > maxPRGateWatches*maxPRGateSubsPerWatch {
+		for k := range w.publishedSeq {
+			delete(w.publishedSeq, k)
+			if len(w.publishedSeq) <= maxPRGateWatches*maxPRGateSubsPerWatch/2 {
+				break
+			}
+		}
+	}
 }
 
 func (w *PRGateWatcher) markDeliveredLocked(item prGatePendingItem) {
@@ -1893,16 +1919,22 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 			}
 		}
 		if len(stillFailing) > 0 {
-			w.mu.Lock()
-			if w.pendingFlushServices == nil {
-				w.pendingFlushServices = make(map[*Service]struct{}, len(stillFailing))
-			}
+			openFailing := make([]*Service, 0, len(stillFailing))
 			for _, svc := range stillFailing {
 				if !svc.isClosed() {
-					w.pendingFlushServices[svc] = struct{}{}
+					openFailing = append(openFailing, svc)
 				}
 			}
-			w.mu.Unlock()
+			if len(openFailing) > 0 {
+				w.mu.Lock()
+				if w.pendingFlushServices == nil {
+					w.pendingFlushServices = make(map[*Service]struct{}, len(openFailing))
+				}
+				for _, svc := range openFailing {
+					w.pendingFlushServices[svc] = struct{}{}
+				}
+				w.mu.Unlock()
+			}
 		}
 	}
 
@@ -5015,13 +5047,21 @@ func (w *PRGateWatcher) deliverNotificationItemEx(
 			return nil, errPRGateDroppedStale
 		}
 	}
+	onInserted := func() {
+		if item.stateSeq == 0 {
+			return
+		}
+		w.mu.Lock()
+		w.markPublishedLocked(*item)
+		w.mu.Unlock()
+	}
 	var nowOverride time.Time
 	w.mu.Lock()
 	if w.cfg.NowFn != nil {
 		nowOverride = w.nowLocked()
 	}
 	w.mu.Unlock()
-	sendErr := svc.sendPRGateMessageIdempotentChecked(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), &item.msgID, nowOverride, &item.inserted, &item.published, &item.markersPersisted, &item.pendingMarkerRec, deferFlush, stillEligible)
+	sendErr := svc.sendPRGateMessageIdempotentChecked(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), &item.msgID, nowOverride, &item.inserted, &item.published, &item.markersPersisted, &item.pendingMarkerRec, deferFlush, stillEligible, onInserted)
 	if item.inserted || item.published {
 		item.deliveredSvc = svc
 		item.migratedFromSwap = false
@@ -5445,7 +5485,7 @@ func (s *Service) sendPRGateMessageIdempotent(
 ) error {
 	return s.sendPRGateMessageIdempotentChecked(
 		ctx, toAgentID, toSessionID, repo, taskRef, threadID, priority, subject, body,
-		msgID, nowOverride, inserted, published, markersPersisted, pendingMarkerRec, deferFlush, nil,
+		msgID, nowOverride, inserted, published, markersPersisted, pendingMarkerRec, deferFlush, nil, nil,
 	)
 }
 
@@ -5467,6 +5507,7 @@ func (s *Service) sendPRGateMessageIdempotentChecked(
 	pendingMarkerRec **MessageRecord,
 	deferFlush bool,
 	stillEligible func() bool,
+	onInserted func(),
 ) error {
 	defer s.beginMutation()()
 	if s == nil {
@@ -5597,6 +5638,9 @@ func (s *Service) sendPRGateMessageIdempotentChecked(
 				if msgID != nil {
 					*msgID = id
 				}
+				if onInserted != nil {
+					onInserted()
+				}
 				return
 			}
 			// Replacement database does not contain the old record: allocate a
@@ -5655,6 +5699,9 @@ func (s *Service) sendPRGateMessageIdempotentChecked(
 			}
 			if msgID != nil {
 				*msgID = rec.ID
+			}
+			if onInserted != nil {
+				onInserted()
 			}
 		}
 		if published == nil || !*published {

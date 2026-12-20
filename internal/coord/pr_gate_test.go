@@ -16797,6 +16797,189 @@ func TestPRGateWatcher_RevalidatesEligibilityAfterWriteFence(t *testing.T) {
 	}
 }
 
+func TestPRGateWatcher_ConcurrentFlushFailureAndDeliveryNoDeadlock(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const pr = 9102
+	const agentID = "agent-no-abba"
+	const sessID = "session-no-abba-01"
+
+	svc.flushFn = func() error {
+		return errors.New("transient flush failure")
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint: "http://127.0.0.1:0/graphql",
+	})
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: pr, AgentID: agentID, SessionID: sessID, TTLSec: 3600,
+	}); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	key := repo + "#" + strconv.Itoa(pr)
+	w.mu.Lock()
+	entry := w.watches[key]
+	sk := prGateSubscriberKey{agentLower: agentID, sessionLower: sessID}
+	sub := entry.subscribers[sk]
+	subGen := entry.subGens[sk]
+	sessEpoch := entry.sessionEpochs[sk.sessionLower]
+	w.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				w.mu.Lock()
+				if w.pendingFlushServices == nil {
+					w.pendingFlushServices = make(map[*Service]struct{})
+				}
+				w.pendingFlushServices[svc] = struct{}{}
+				w.mu.Unlock()
+				w.flushPendingNotifications(ctx)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				item := prGatePendingItem{
+					key:          key,
+					repo:         repo,
+					pr:           pr,
+					reasons:      []string{"check_failed"},
+					state:        PRGateState{Repo: repo, PR: pr, State: "OPEN"},
+					stateSeq:     uint64(i + 1),
+					subGen:       subGen,
+					sessionEpoch: sessEpoch,
+					sub:          sub,
+					expiresAt:    sub.ExpiresAt,
+				}
+				_, _ = w.deliverNotificationItemEx(ctx, nil, &item, true)
+			}
+		}()
+		wg.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock detected between flushPendingNotifications and deliverNotificationItemEx")
+	}
+}
+
+func TestPRGateWatcher_OlderTransitionDroppedWhileNewerFlushing(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const pr = 9103
+	const agentID = "agent-seq-order"
+	const sessID = "session-seq-order-01"
+
+	flushEntered := make(chan struct{})
+	flushRelease := make(chan struct{})
+	var flushOnce sync.Once
+	svc.flushFn = func() error {
+		flushOnce.Do(func() {
+			close(flushEntered)
+			<-flushRelease
+		})
+		return nil
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint: "http://127.0.0.1:0/graphql",
+	})
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: pr, AgentID: agentID, SessionID: sessID, TTLSec: 3600,
+	}); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	key := repo + "#" + strconv.Itoa(pr)
+	w.mu.Lock()
+	entry := w.watches[key]
+	sk := prGateSubscriberKey{agentLower: agentID, sessionLower: sessID}
+	sub := entry.subscribers[sk]
+	subGen := entry.subGens[sk]
+	sessEpoch := entry.sessionEpochs[sk.sessionLower]
+	w.mu.Unlock()
+
+	itemOld := prGatePendingItem{
+		key:          key,
+		repo:         repo,
+		pr:           pr,
+		reasons:      []string{"old_transition"},
+		state:        PRGateState{Repo: repo, PR: pr, State: "OPEN", HeadSHA: "oldsha"},
+		stateSeq:     1,
+		subGen:       subGen,
+		sessionEpoch: sessEpoch,
+		sub:          sub,
+		expiresAt:    sub.ExpiresAt,
+	}
+	itemNew := prGatePendingItem{
+		key:          key,
+		repo:         repo,
+		pr:           pr,
+		reasons:      []string{"new_transition"},
+		state:        PRGateState{Repo: repo, PR: pr, State: "OPEN", HeadSHA: "newsha"},
+		stateSeq:     2,
+		subGen:       subGen,
+		sessionEpoch: sessEpoch,
+		sub:          sub,
+		expiresAt:    sub.ExpiresAt,
+	}
+
+	batchDone := make(chan struct{})
+	go func() {
+		defer close(batchDone)
+		w.deliverNotificationBatch(ctx, []prGatePendingItem{itemNew}, nil, time.Now().UTC().Unix(), false, false)
+	}()
+
+	select {
+	case <-flushEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for newer transition to enter flush")
+	}
+
+	// Confirm deliveredSeq has NOT yet advanced while flush is blocked.
+	w.mu.Lock()
+	dk := w.deliveryKey(itemNew)
+	deliveredBefore := w.deliveredSeq[dk]
+	w.mu.Unlock()
+	if deliveredBefore != 0 {
+		close(flushRelease)
+		t.Fatalf("expected deliveredSeq=0 while flush blocked, got %d", deliveredBefore)
+	}
+
+	// Older transition MUST be dropped as stale even though newer flush hasn't finished.
+	_, oldErr := w.deliverNotificationItemEx(ctx, nil, &itemOld, true)
+	close(flushRelease)
+	<-batchDone
+
+	if !errors.Is(oldErr, errPRGateDroppedStale) {
+		t.Fatalf("expected older transition dropped with errPRGateDroppedStale while newer transition flushing, got %v", oldErr)
+	}
+
+	inbox, err := svc.Inbox(ctx, InboxOptions{
+		AgentID: agentID, SessionID: sessID, Repo: repo, Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if len(inbox.Messages) != 1 || !strings.Contains(inbox.Messages[0].Body, "newsha") {
+		t.Fatalf("expected only newer transition (newsha) in inbox, got %d messages: %+v", len(inbox.Messages), inbox.Messages)
+	}
+}
+
 func TestPendingLiveDeliveredCap_SharedAcrossPRGateAndDeferredClaims(t *testing.T) {
 	svc, cleanup := openTestCoord(t)
 	defer cleanup()
