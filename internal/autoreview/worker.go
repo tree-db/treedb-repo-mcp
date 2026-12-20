@@ -38,27 +38,29 @@ type PRCandidate struct {
 
 // ManagerConfig configures an auto-review Manager.
 type ManagerConfig struct {
-	Store                 *Store
-	Config                config.AutoReviewConfig
-	MCPBaseURL            string
-	GitHubToken           string
-	GitHubAPIBase         string
-	GitHubHTTPClient      *http.Client
-	TrustedAuthors        []string
-	SkillPrompt           string
-	RepoDirResolver       RepoDirResolver
-	StaticAnalyzers       *AnalyzerRegistry
-	Runner                Runner
-	PassRunnerFactory     PassRunnerFactory
-	Pass3Defender         Pass3Defender
-	GuardMemoryWriter     GuardMemoryWriter
-	InvariantMatcher      InvariantMatcher
-	Poster                Poster
-	QuotaGovernor         *GitHubQuotaGovernor
-	RemediationDispatcher RemediationDispatcher
-	RemediationRecipient  string
-	QueueSize             int
-	Logf                  func(string, ...any)
+	Store                  *Store
+	Config                 config.AutoReviewConfig
+	MCPBaseURL             string
+	GitHubToken            string
+	GitHubTokenProvider    func(context.Context) (string, error)
+	TrustedAuthorsProvider func(context.Context) ([]string, error)
+	GitHubAPIBase          string
+	GitHubHTTPClient       *http.Client
+	TrustedAuthors         []string
+	SkillPrompt            string
+	RepoDirResolver        RepoDirResolver
+	StaticAnalyzers        *AnalyzerRegistry
+	Runner                 Runner
+	PassRunnerFactory      PassRunnerFactory
+	Pass3Defender          Pass3Defender
+	GuardMemoryWriter      GuardMemoryWriter
+	InvariantMatcher       InvariantMatcher
+	Poster                 Poster
+	QuotaGovernor          *GitHubQuotaGovernor
+	RemediationDispatcher  RemediationDispatcher
+	RemediationRecipient   string
+	QueueSize              int
+	Logf                   func(string, ...any)
 }
 
 type pendingReleaseEntry struct {
@@ -209,11 +211,13 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	poster := cfg.Poster
 	if poster == nil {
 		poster = &GitHubPoster{
-			Token:          cfg.GitHubToken,
-			APIBase:        apiBase,
-			HTTPClient:     cfg.GitHubHTTPClient,
-			TrustedAuthors: append([]string(nil), cfg.TrustedAuthors...),
-			QuotaGovernor:  cfg.QuotaGovernor,
+			Token:                  cfg.GitHubToken,
+			TokenProvider:          cfg.GitHubTokenProvider,
+			TrustedAuthorsProvider: cfg.TrustedAuthorsProvider,
+			APIBase:                apiBase,
+			HTTPClient:             cfg.GitHubHTTPClient,
+			TrustedAuthors:         append([]string(nil), cfg.TrustedAuthors...),
+			QuotaGovernor:          cfg.QuotaGovernor,
 		}
 	}
 

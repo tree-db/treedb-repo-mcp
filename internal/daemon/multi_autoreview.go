@@ -19,6 +19,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/githubauth"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
@@ -180,9 +181,26 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 		m.logf("[auto-review] warning: initialize skip_existing_before failed: %v", err)
 	}
 
-	token := resolveAutoReviewGitHubToken()
-	if apiBase == "" {
-		apiBase = autoreview.DefaultGitHubAPIBase
+	apiBase = m.effectiveGitHubAPIBase()
+	var token string
+	var tokenProvider func(context.Context) (string, error)
+	var trustedAuthorsProvider func(context.Context) ([]string, error)
+	appProv, isAppMode, appErr := m.resolveGitHubAppProvider()
+	if isAppMode {
+		if appErr != nil {
+			m.logf("[github_auth] error: initialize GitHub App token provider failed (%v); auto-review disabled", appErr)
+			return appErr
+		}
+		tokenProvider = appProv.Token
+		trustedAuthorsProvider = func(ctx context.Context) ([]string, error) {
+			login, err := appProv.BotLogin(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return []string{login}, nil
+		}
+	} else {
+		token = resolveAutoReviewGitHubToken()
 	}
 
 	guardWriter := autoreview.GuardMemoryWriterFunc(func(wctx context.Context, cand autoreview.GuardMemoryCandidate) error {
@@ -271,20 +289,22 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 	}
 
 	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
-		Store:             st,
-		Config:            cfg,
-		MCPBaseURL:        mcpURL,
-		GitHubToken:       token,
-		GitHubAPIBase:     apiBase,
-		GitHubHTTPClient:  httpClient,
-		SkillPrompt:       skills.CodeReviewSkillMD,
-		RepoDirResolver:   m.resolveAutoReviewRepoDir,
-		GuardMemoryWriter: guardWriter,
-		InvariantMatcher:  invariantMatcher,
-		Runner:            runner,
-		Poster:            poster,
-		QuotaGovernor:     m.autoReviewQuotaGovernor(),
-		Logf:              m.logf,
+		Store:                  st,
+		Config:                 cfg,
+		MCPBaseURL:             mcpURL,
+		GitHubToken:            token,
+		GitHubTokenProvider:    tokenProvider,
+		TrustedAuthorsProvider: trustedAuthorsProvider,
+		GitHubAPIBase:          apiBase,
+		GitHubHTTPClient:       httpClient,
+		SkillPrompt:            skills.CodeReviewSkillMD,
+		RepoDirResolver:        m.resolveAutoReviewRepoDir,
+		GuardMemoryWriter:      guardWriter,
+		InvariantMatcher:       invariantMatcher,
+		Runner:                 runner,
+		Poster:                 poster,
+		QuotaGovernor:          m.autoReviewQuotaGovernor(),
+		Logf:                   m.logf,
 	})
 	if err != nil {
 		m.logf("[auto-review] warning: create manager failed (%v); auto-review disabled", err)
@@ -694,19 +714,70 @@ func candidatePassesFilters(cand autoreview.PRCandidate, cfg config.AutoReviewCo
 	return true
 }
 
-func (m *MultiDaemon) autoReviewAPIClient() (string, *http.Client, string) {
+func (m *MultiDaemon) effectiveGitHubAPIBase() string {
 	m.autoReviewMu.Lock()
-	apiBase := m.autoReviewAPIBase
-	client := m.autoReviewHTTPClient
+	apiBase := strings.TrimSpace(m.autoReviewAPIBase)
 	m.autoReviewMu.Unlock()
+	if apiBase == "" {
+		reg := m.RegistryConfigSnapshot()
+		if reg.GitHubAuth != nil && strings.TrimSpace(reg.GitHubAuth.APIBase) != "" {
+			apiBase = strings.TrimSpace(reg.GitHubAuth.APIBase)
+		}
+	}
 	if apiBase == "" {
 		apiBase = autoreview.DefaultGitHubAPIBase
 	}
-	apiBase = strings.TrimRight(apiBase, "/")
+	return strings.TrimRight(apiBase, "/")
+}
+
+func (m *MultiDaemon) autoReviewAPIClient() (string, *http.Client, string) {
+	m.autoReviewMu.Lock()
+	client := m.autoReviewHTTPClient
+	m.autoReviewMu.Unlock()
+	apiBase := m.effectiveGitHubAPIBase()
 	if client == nil {
 		client = &http.Client{Timeout: 20 * time.Second}
 	}
+	reg := m.RegistryConfigSnapshot()
+	if reg.GitHubAuth != nil && reg.GitHubAuth.EffectiveMode() == config.GitHubAuthModeGitHubApp {
+		return apiBase, client, ""
+	}
 	return apiBase, client, resolveAutoReviewGitHubToken()
+}
+
+func (m *MultiDaemon) resolveGitHubAppProvider() (*githubauth.AppTokenProvider, bool, error) {
+	if m == nil {
+		return nil, false, nil
+	}
+	reg := m.RegistryConfigSnapshot()
+	if reg.GitHubAuth == nil || reg.GitHubAuth.EffectiveMode() != config.GitHubAuthModeGitHubApp {
+		return nil, false, nil
+	}
+	m.autoReviewMu.Lock()
+	existing := m.githubAppProvider
+	httpClient := m.autoReviewHTTPClient
+	m.autoReviewMu.Unlock()
+	if existing != nil {
+		return existing, true, nil
+	}
+	prov, err := githubauth.NewAppTokenProvider(githubauth.AppTokenConfig{
+		AppID:          reg.GitHubAuth.AppID,
+		InstallationID: reg.GitHubAuth.InstallationID,
+		PrivateKeyFile: reg.GitHubAuth.PrivateKeyFile,
+		PrivateKeyEnv:  reg.GitHubAuth.PrivateKeyEnv,
+		APIBase:        m.effectiveGitHubAPIBase(),
+		HTTPClient:     httpClient,
+	})
+	if err != nil {
+		return nil, true, err
+	}
+	m.autoReviewMu.Lock()
+	if m.githubAppProvider == nil {
+		m.githubAppProvider = prov
+	}
+	prov = m.githubAppProvider
+	m.autoReviewMu.Unlock()
+	return prov, true, nil
 }
 
 func (m *MultiDaemon) autoReviewQuotaGovernor() *autoreview.GitHubQuotaGovernor {
@@ -736,6 +807,17 @@ func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, i
 		return nil, http.StatusTooManyRequests, fmt.Errorf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339))
 	}
 	apiBase, baseClient, token := m.autoReviewAPIClient()
+	appProv, isAppMode, appErr := m.resolveGitHubAppProvider()
+	if isAppMode {
+		if appErr != nil {
+			return nil, http.StatusUnauthorized, appErr
+		}
+		appTok, err := appProv.Token(ctx)
+		if err != nil {
+			return nil, http.StatusUnauthorized, err
+		}
+		token = appTok
+	}
 	originU, originErr := url.Parse(apiBase)
 	copied := *baseClient
 	origCheck := baseClient.CheckRedirect
