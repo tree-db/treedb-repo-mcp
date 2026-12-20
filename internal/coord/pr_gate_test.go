@@ -12984,3 +12984,114 @@ func TestPRGateWatcher_OverlappingPollsIgnoreStaleResponse(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitForMessages_RollbackWakesBlockedWaiter(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-rbw"
+	const sessID = "session-rbw-0001"
+	ctx := context.Background()
+
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-rbw", ToAgentID: agentID, Repo: repo, Subject: "rollback-wake", Body: "body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	// Waiter A claims the message and blocks inside flushManagerOnlyUnlocked.
+	svc.flushMu.Lock()
+	ctxA, cancelA := context.WithCancel(ctx)
+	errACh := make(chan error, 1)
+	go func() {
+		_, wErr := svc.WaitForMessages(ctxA, WaitMessagesOptions{
+			AgentID: agentID, SessionID: sessID, Repo: repo,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 2 * time.Second,
+		})
+		errACh <- wErr
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	marked := false
+	for time.Now().Before(deadline) {
+		msgs := svc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 5})
+		if len(msgs) == 1 {
+			if _, ok := msgs[0].DeliveredBySession[sessID]; ok {
+				marked = true
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !marked {
+		svc.flushMu.Unlock()
+		cancelA()
+		t.Fatal("timed out waiting for waiter A to persist claim marker before flush")
+	}
+
+	// Waiter B observes the empty inbox (A's marker hides msg) and enters live wait.
+	waiterBBlocked := make(chan struct{})
+	var bOnce atomic.Bool
+	bOnce.Store(true)
+	svc.waitBeforeLiveRecvFn = func() {
+		if bOnce.CompareAndSwap(true, false) {
+			close(waiterBBlocked)
+		}
+	}
+	resBCh := make(chan WaitMessagesResult, 1)
+	errBCh := make(chan error, 1)
+	startB := time.Now()
+	go func() {
+		res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID: agentID, SessionID: sessID, Repo: repo,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 3 * time.Second,
+		})
+		errBCh <- wErr
+		resBCh <- res
+	}()
+
+	select {
+	case <-waiterBBlocked:
+	case <-time.After(2 * time.Second):
+		svc.flushMu.Unlock()
+		cancelA()
+		t.Fatal("timed out waiting for waiter B to finish empty inbox check")
+	}
+
+	// Cancel waiter A and release flushMu -> A rolls back and MUST wake B immediately.
+	cancelA()
+	svc.flushMu.Unlock()
+
+	select {
+	case errA := <-errACh:
+		if !errors.Is(errA, context.Canceled) {
+			t.Fatalf("expected waiter A context.Canceled, got %v", errA)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waiter A to return")
+	}
+
+	var resB WaitMessagesResult
+	select {
+	case resB = <-resBCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waiter B to wake after rollback")
+	}
+	var errB error
+	select {
+	case errB = <-errBCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waiter B error")
+	}
+	if errB != nil {
+		t.Fatalf("WaitForMessages B: %v", errB)
+	}
+	if resB.TimedOut || len(resB.Messages) != 1 || resB.Messages[0].ID != msg.ID {
+		t.Fatalf("expected waiter B to wake and claim msg %s after rollback, got %+v", msg.ID, resB)
+	}
+	if elapsed := time.Since(startB); elapsed > time.Second {
+		t.Fatalf("expected waiter B to wake promptly after rollback, took %s", elapsed)
+	}
+}

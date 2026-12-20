@@ -2605,6 +2605,7 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 	}
 
 	for {
+		rollbackCh := s.deliveryRollbackSignal()
 		for {
 			if ctx.Err() != nil {
 				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, ctx.Err()
@@ -2710,6 +2711,9 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 					if !ok {
 						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
 					}
+				case <-rollbackCh:
+					recheckInbox = true
+					continue
 				case <-timer.C:
 					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
 				case <-s.BrokerClosedCh():
@@ -3277,13 +3281,38 @@ func (s *Service) rollbackDeliveredTargets(targets map[string]claimedDeliveryTar
 				changed = true
 			}
 		}
-		if changed && s.presence != nil {
-			s.presence.msgSeq.Add(1)
+		if changed {
+			if s.presence != nil {
+				s.presence.msgSeq.Add(1)
+			}
+			if s.deliveryRollbackCh != nil {
+				close(s.deliveryRollbackCh)
+				s.deliveryRollbackCh = make(chan struct{})
+			}
 		}
 	}()
 	if changed {
 		_ = s.flushManagerOnlyUnlocked()
 	}
+}
+
+func (s *Service) deliveryRollbackSignal() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	ch := s.deliveryRollbackCh
+	s.mu.RUnlock()
+	if ch != nil {
+		return ch
+	}
+	s.mu.Lock()
+	if s.deliveryRollbackCh == nil {
+		s.deliveryRollbackCh = make(chan struct{})
+	}
+	ch = s.deliveryRollbackCh
+	s.mu.Unlock()
+	return ch
 }
 
 func (s *Service) loadPresenceByIDsLocked(ids [][]byte) []AgentPresenceRecord {
