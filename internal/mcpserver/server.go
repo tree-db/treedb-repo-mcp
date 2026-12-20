@@ -3401,11 +3401,33 @@ const (
 	daemonAutoStartLogTailBytes     = 2048
 )
 
-func daemonAutoStartBasePath(sockPath string) string {
-	canon := config.CanonicalPath(sockPath)
-	if canon == "" {
-		canon = filepath.Clean(sockPath)
+func canonicalizeSocketPath(sockPath string) string {
+	p := config.CanonicalPath(sockPath)
+	if p == "" {
+		p = filepath.Clean(sockPath)
 	}
+	// Resolve the longest existing ancestor and re-append missing trailing
+	// components without creating directories (keeps --no-autostart read-only).
+	var missing []string
+	cur := p
+	for {
+		if realPath, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				realPath = filepath.Join(realPath, missing[i])
+			}
+			return filepath.Clean(realPath)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return p
+		}
+		missing = append(missing, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func daemonAutoStartBasePath(sockPath string) string {
+	canon := canonicalizeSocketPath(sockPath)
 	sum := sha256.Sum256([]byte(canon))
 	shortHash := hex.EncodeToString(sum[:6])
 	return filepath.Join(filepath.Dir(canon), filepath.Base(canon)+"-"+shortHash)
@@ -3670,10 +3692,10 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 			}
 			return err
 		case waitErr := <-exitCh:
-			if daemonReady(sockPath, lockPath, attachedLock) {
-				if attachedLock {
-					keepLockOnReturn = true
-				}
+			// The child has already exited, so check canDialUnix directly while
+			// still holding LOCK_EX (withAutoStartReadLock would block on our own
+			// exclusive lock). This succeeds if an independent listener came up.
+			if canDialUnix(sockPath) {
 				return nil
 			}
 			prefix := "auto-started daemon exited before listening"

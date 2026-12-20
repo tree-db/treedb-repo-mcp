@@ -1495,6 +1495,10 @@ func TestAutoStartDaemonHelper(t *testing.T) {
 		}
 		fmt.Fprintf(os.Stderr, "diagnostic-from-daemon-%d\n", seq)
 		os.Exit(5)
+	case "sleep_then_fail":
+		time.Sleep(300 * time.Millisecond)
+		fmt.Fprintln(os.Stderr, "exited after independent listener appeared")
+		os.Exit(1)
 	default:
 		return
 	}
@@ -2014,6 +2018,144 @@ func TestRunStdioProxy_ConcurrentNoAutoStartProbesReadyDaemon(t *testing.T) {
 	)
 	if err == nil || !strings.Contains(err.Error(), "not listening") {
 		t.Fatalf("expected --no-autostart probe to reject socket while LOCK_EX held, got: %v", err)
+	}
+}
+
+func TestRunStdioProxy_ExitWithIndependentListenerReturnsNil(t *testing.T) {
+	dir, err := os.MkdirTemp("", "tmcp442-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	sockPath := filepath.Join(dir, "daemon.sock")
+	t.Setenv("TREEDB_MCP_442_HELPER", "sleep_then_fail")
+
+	// Start an independent listener while the spawned helper still holds LOCK_EX
+	// and before it exits.
+	stopListen := make(chan struct{})
+	listenDone := make(chan struct{})
+	go func() {
+		defer close(listenDone)
+		timer := time.NewTimer(100 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-stopListen:
+			return
+		case <-timer.C:
+		}
+		ln, listenErr := net.Listen("unix", sockPath)
+		if listenErr != nil {
+			return
+		}
+		go func() {
+			<-stopListen
+			_ = ln.Close()
+		}()
+		for {
+			c, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		close(stopListen)
+		<-listenDone
+	})
+
+	err = mcpserver.RunStdioProxyWithProfile(
+		context.Background(),
+		sockPath,
+		[]string{"-test.run=^TestAutoStartDaemonHelper$"},
+		bytes.NewReader(nil),
+		&bytes.Buffer{},
+		mcpserver.ProfileFull,
+	)
+	if err != nil {
+		t.Fatalf("expected nil when independent listener is dialable on child exit, got: %v", err)
+	}
+}
+
+func TestRunStdioProxy_ConcurrentAutoStartSymlinkAncestorMissingDir(t *testing.T) {
+	baseDir, err := os.MkdirTemp("", "tmcp442-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(baseDir) })
+
+	realDir := filepath.Join(baseDir, "real")
+	aliasDir := filepath.Join(baseDir, "alias")
+	spawnDir := filepath.Join(baseDir, "spawns")
+	for _, d := range []string{realDir, spawnDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(realDir, aliasDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	// Neither "missing" nor "missing/sub" exists yet.
+	sockReal := filepath.Join(realDir, "missing", "sub", "daemon.sock")
+	sockAlias := filepath.Join(aliasDir, "missing", "sub", "daemon.sock")
+	pidFile := filepath.Join(baseDir, "helper.pid")
+
+	t.Setenv("TREEDB_MCP_442_HELPER", "concurrent")
+	t.Setenv("TREEDB_MCP_442_HELPER_SPAWNDIR", spawnDir)
+	t.Setenv("TREEDB_MCP_442_HELPER_SOCK", sockReal)
+	t.Setenv("TREEDB_MCP_442_HELPER_PIDFILE", pidFile)
+	t.Cleanup(func() {
+		b, readErr := os.ReadFile(pidFile)
+		if readErr != nil {
+			return
+		}
+		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil && pid > 0 {
+			if proc, findErr := os.FindProcess(pid); findErr == nil {
+				_ = proc.Signal(syscall.SIGKILL)
+			}
+		}
+	})
+
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	for _, sock := range []string{sockReal, sockAlias} {
+		wg.Add(1)
+		go func(s string) {
+			defer wg.Done()
+			errs <- mcpserver.RunStdioProxyWithProfile(
+				context.Background(),
+				s,
+				[]string{"-test.run=^TestAutoStartDaemonHelper$"},
+				bytes.NewReader(nil),
+				&bytes.Buffer{},
+				mcpserver.ProfileFull,
+			)
+		}(sock)
+	}
+	wg.Wait()
+	close(errs)
+	for callErr := range errs {
+		if callErr != nil {
+			t.Fatalf("concurrent symlink ancestor RunStdioProxyWithProfile failed: %v", callErr)
+		}
+	}
+
+	spawns, err := filepath.Glob(filepath.Join(spawnDir, "spawn-*.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spawns) != 1 {
+		t.Fatalf("expected exactly 1 daemon spawn across symlink ancestor with missing dirs, got %d (%v)", len(spawns), spawns)
+	}
+	leafDir := filepath.Join(realDir, "missing", "sub")
+	locks, err := filepath.Glob(filepath.Join(leafDir, "daemon.sock-*.autostart.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := findAutoStartLogs(t, leafDir, "daemon.sock")
+	if len(locks) != 1 || len(logs) != 1 {
+		t.Fatalf("expected exactly 1 shared lock and 1 shared log in %s, got locks=%v logs=%v", leafDir, locks, logs)
 	}
 }
 
