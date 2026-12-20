@@ -2,12 +2,16 @@ package daemon
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 )
 
 func TestMultiDaemon_SampleStorageTrend_HourlyThrottlingAndRestartResume(t *testing.T) {
@@ -115,5 +119,292 @@ func TestMultiDaemon_SampleStorageTrend_HourlyThrottlingAndRestartResume(t *test
 	}
 	if hist[2].TotalDiskBytes <= 0 {
 		t.Fatalf("expected TotalDiskBytes > 0, got %d", hist[2].TotalDiskBytes)
+	}
+}
+
+func newTestMultiDaemonForStorageTrends(t *testing.T) *MultiDaemon {
+	t.Helper()
+	tmp := t.TempDir()
+	repoA := filepath.Join(tmp, "repoA")
+	if err := os.MkdirAll(repoA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoA, "README.md"), []byte("# Trend Test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:  "org/alpha",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		Defaults:     config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{{
+			Name:    "org/alpha",
+			Path:    repoA,
+			DataDir: filepath.Join(tmp, "data", "alpha-db"),
+			Pinned:  true,
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, Options{})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	t.Cleanup(func() { _ = md.Close() })
+	return md
+}
+
+func TestMultiDaemon_CollectFleetStorageHygiene_BoundedConcurrencyAndTrendPersistence(t *testing.T) {
+	md := newTestMultiDaemonForStorageTrends(t)
+
+	const extraDBs = 33 // control-db + repo + 33 simulated DBs = 35 DBs (>15s serially at 500ms each)
+	const perDBDelay = 500 * time.Millisecond
+
+	var inFlight atomic.Int64
+	var maxInFlight atomic.Int64
+	recordMax := func(cur int64) {
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				return
+			}
+		}
+	}
+
+	md.storageHygieneTasksHook = func(tasks []fleetHygieneScanTask) []fleetHygieneScanTask {
+		out := append([]fleetHygieneScanTask(nil), tasks...)
+		for i := 0; i < extraDBs; i++ {
+			name := fmt.Sprintf("org/sim-%02d", i)
+			dbID := "repo:" + name
+			out = append(out, fleetHygieneScanTask{
+				target:     name,
+				databaseID: dbID,
+				run: func(_, dbCtx context.Context) telemetry.DBStorageHygiene {
+					cur := inFlight.Add(1)
+					recordMax(cur)
+					defer inFlight.Add(-1)
+
+					timer := time.NewTimer(perDBDelay)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+						return telemetry.DBStorageHygiene{
+							Target:                  name,
+							DatabaseID:              dbID,
+							TotalBytes:              1024,
+							ColumnAssetsBytes:       128,
+							ColumnAssetSegmentFiles: 2,
+						}
+					case <-dbCtx.Done():
+						return telemetry.DBStorageHygiene{
+							Target:     name,
+							DatabaseID: dbID,
+							Errors:     []string{"compact_storage_plan: " + dbCtx.Err().Error()},
+						}
+					}
+				},
+			})
+		}
+		return out
+	}
+
+	start := time.Now()
+	now := time.Now().UTC().Truncate(time.Second)
+	recorded, err := md.sampleStorageTrendIfDue(context.Background(), now)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("sampleStorageTrendIfDue failed (elapsed=%v): %v", elapsed, err)
+	}
+	if !recorded {
+		t.Fatalf("expected storage trend sample to be recorded")
+	}
+	if elapsed >= 15*time.Second {
+		t.Fatalf("expected parallel scan of %d DBs to finish well under old 15s serial timeout, took %v", extraDBs+2, elapsed)
+	}
+	peak := maxInFlight.Load()
+	if peak < 2 || peak > storageTrendDefaultWorkers {
+		t.Fatalf("expected bounded concurrency in [2, %d], got peak=%d", storageTrendDefaultWorkers, peak)
+	}
+
+	hist := md.StorageHistory(30)
+	if len(hist) != 1 {
+		t.Fatalf("expected 1 persisted storage trend sample, got %d", len(hist))
+	}
+	wantTCABytes := int64(extraDBs * 128)
+	wantTCACount := extraDBs * 2
+	if hist[0].TotalTCABytes != wantTCABytes || hist[0].TotalTCACount != wantTCACount {
+		t.Fatalf("unexpected trend TCA totals: got bytes=%d count=%d, want bytes=%d count=%d",
+			hist[0].TotalTCABytes, hist[0].TotalTCACount, wantTCABytes, wantTCACount)
+	}
+	if hist[0].TotalDiskBytes < int64(extraDBs*1024) {
+		t.Fatalf("expected TotalDiskBytes >= %d, got %d", extraDBs*1024, hist[0].TotalDiskBytes)
+	}
+}
+
+func TestMultiDaemon_CollectFleetStorageHygiene_SingleDBTimeoutIsolation(t *testing.T) {
+	md := newTestMultiDaemonForStorageTrends(t)
+	md.storageHygienePerDBTimeout = 200 * time.Millisecond
+	md.storageHygieneScanTimeout = 5 * time.Second
+
+	const healthyDBs = 10
+	md.storageHygieneTasksHook = func(tasks []fleetHygieneScanTask) []fleetHygieneScanTask {
+		out := append([]fleetHygieneScanTask(nil), tasks...)
+		// Stalled DB that waits for its per-DB deadline and reports a compact_storage_plan error
+		// (matching InspectStorageHygieneSnapshot when CompactStoragePlan times out under dbCtx).
+		out = append(out, fleetHygieneScanTask{
+			target:     "org/stalled",
+			databaseID: "repo:org/stalled",
+			run: func(_, dbCtx context.Context) telemetry.DBStorageHygiene {
+				<-dbCtx.Done()
+				return telemetry.DBStorageHygiene{
+					Target:     "org/stalled",
+					DatabaseID: "repo:org/stalled",
+					TotalBytes: 256,
+					Errors:     []string{"compact_storage_plan: " + dbCtx.Err().Error()},
+				}
+			},
+		})
+		for i := 0; i < healthyDBs; i++ {
+			name := fmt.Sprintf("org/healthy-%02d", i)
+			dbID := "repo:" + name
+			out = append(out, fleetHygieneScanTask{
+				target:     name,
+				databaseID: dbID,
+				run: func(_, _ context.Context) telemetry.DBStorageHygiene {
+					time.Sleep(40 * time.Millisecond)
+					return telemetry.DBStorageHygiene{
+						Target:     name,
+						DatabaseID: dbID,
+						TotalBytes: 2048,
+					}
+				},
+			})
+		}
+		return out
+	}
+
+	rep, err := md.CollectFleetStorageHygiene(context.Background())
+	if err != nil {
+		t.Fatalf("CollectFleetStorageHygiene should isolate single-DB timeout, got err: %v", err)
+	}
+	var sawStalled bool
+	var healthyTargets []string
+	var wantHealthy []string
+	for i := 0; i < healthyDBs; i++ {
+		wantHealthy = append(wantHealthy, fmt.Sprintf("org/healthy-%02d", i))
+	}
+	for _, db := range rep.Databases {
+		switch db.Target {
+		case "org/stalled":
+			sawStalled = true
+			if len(db.Errors) != 1 || db.Errors[0] != "compact_storage_plan: context deadline exceeded" {
+				t.Fatalf("expected compact_storage_plan timeout error on stalled DB, got %+v", db.Errors)
+			}
+		case "control-db", "traces-db", "global-memory", "org/alpha":
+			continue
+		default:
+			healthyTargets = append(healthyTargets, db.Target)
+			if len(db.Errors) != 0 {
+				t.Fatalf("unexpected error on healthy DB %s: %+v", db.Target, db.Errors)
+			}
+			if db.TotalBytes != 2048 {
+				t.Fatalf("unexpected TotalBytes on %s: got %d want 2048", db.Target, db.TotalBytes)
+			}
+		}
+	}
+	if !sawStalled || len(healthyTargets) != healthyDBs {
+		t.Fatalf("expected stalled DB + %d healthy DBs, got sawStalled=%v healthyCount=%d", healthyDBs, sawStalled, len(healthyTargets))
+	}
+	for i, want := range wantHealthy {
+		if healthyTargets[i] != want {
+			t.Fatalf("expected deterministic DB order at %d: got %s want %s (all=%v)", i, healthyTargets[i], want, healthyTargets)
+		}
+	}
+}
+
+func TestMultiDaemon_CollectFleetStorageHygiene_CancellationRecordsPartialAndExitsPromptly(t *testing.T) {
+	md := newTestMultiDaemonForStorageTrends(t)
+	md.storageHygieneWorkers = 2
+
+	blockedStarted := make(chan struct{})
+	releaseBlocked := make(chan struct{})
+	defer close(releaseBlocked)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	md.storageHygieneTasksHook = func(_ []fleetHygieneScanTask) []fleetHygieneScanTask {
+		return []fleetHygieneScanTask{
+			{
+				target:     "org/blocked",
+				databaseID: "repo:org/blocked",
+				run: func(_, _ context.Context) telemetry.DBStorageHygiene {
+					close(blockedStarted)
+					// Simulate an uncooperative scan; collectFleetStorageHygiene
+					// must return promptly on ctx.Err() without waiting for releaseBlocked.
+					<-releaseBlocked
+					return telemetry.DBStorageHygiene{
+						Target:     "org/blocked",
+						DatabaseID: "repo:org/blocked",
+					}
+				},
+			},
+			{
+				target:     "org/fast",
+				databaseID: "repo:org/fast",
+				run: func(_, _ context.Context) telemetry.DBStorageHygiene {
+					<-blockedStarted
+					return telemetry.DBStorageHygiene{
+						Target:     "org/fast",
+						DatabaseID: "repo:org/fast",
+						TotalBytes: 4096,
+						Warnings: []telemetry.StorageWarning{{
+							Target:   "org/fast",
+							Kind:     "sealed_leaf_generations",
+							Severity: "warning",
+							Count:    12,
+							Message:  "org/fast: sealed leaf log generations (12 files)",
+						}},
+					}
+				},
+			},
+			{
+				// Runs on the free worker strictly after org/fast has returned
+				// and its completed flag has been recorded under resultsMu.
+				target:     "org/cancel-trigger",
+				databaseID: "repo:org/cancel-trigger",
+				run: func(_, _ context.Context) telemetry.DBStorageHygiene {
+					cancel()
+					<-releaseBlocked
+					return telemetry.DBStorageHygiene{
+						Target:     "org/cancel-trigger",
+						DatabaseID: "repo:org/cancel-trigger",
+					}
+				},
+			},
+		}
+	}
+
+	start := time.Now()
+	rep, err := md.CollectFleetStorageHygiene(ctx)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got rep=%+v err=%v", rep, err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected prompt return on cancellation, took %v", elapsed)
+	}
+
+	summary := md.CachedStorageWatchdogSummary(telemetry.ProcessResourceHealth{})
+	if summary.LastScanAt == "" {
+		t.Fatalf("expected partial watchdog observation to be recorded on cancellation")
+	}
+	if summary.WarningCount != 1 || summary.Warnings[0].Target != "org/fast" {
+		t.Fatalf("expected partial warning for org/fast, got %+v", summary)
 	}
 }

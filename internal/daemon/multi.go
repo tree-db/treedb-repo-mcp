@@ -78,16 +78,16 @@ type RepoSummary struct {
 // MultiStatusReport aggregates health, freshness, and full StatusReport snapshots
 // across all repositories managed by a MultiDaemon.
 type MultiStatusReport struct {
-	MultiRepo     bool                    `json:"multi_repo"`
-	SocketPath    string                  `json:"socket_path,omitempty"`
-	HTTPAddr      string                  `json:"http_addr,omitempty"`
-	DefaultRepo   string                  `json:"default_repo,omitempty"`
-	RepoCount     int                     `json:"repo_count"`
-	OverallHealth string                  `json:"overall_health"` // "green", "syncing", "stale", "error"
+	MultiRepo     bool                            `json:"multi_repo"`
+	SocketPath    string                          `json:"socket_path,omitempty"`
+	HTTPAddr      string                          `json:"http_addr,omitempty"`
+	DefaultRepo   string                          `json:"default_repo,omitempty"`
+	RepoCount     int                             `json:"repo_count"`
+	OverallHealth string                          `json:"overall_health"` // "green", "syncing", "stale", "error"
 	BackfillQueue []string                        `json:"backfill_queue,omitempty"`
 	GitHubQuota   *autoreview.GitHubQuotaSnapshot `json:"github_quota,omitempty"`
-	Summaries     []RepoSummary           `json:"summaries"`
-	Repos         map[string]StatusReport `json:"repos"`
+	Summaries     []RepoSummary                   `json:"summaries"`
+	Repos         map[string]StatusReport         `json:"repos"`
 }
 
 // MultiSyncResult aggregates on-demand sync results across one or more mounted repos.
@@ -521,8 +521,12 @@ type MultiDaemon struct {
 	backfillRequeueDelay time.Duration
 	embedTelemetry       atomic.Pointer[embedTelemetryTracker]
 
-	storageTrendMu   sync.Mutex
-	lastStorageTrend time.Time
+	storageTrendMu             sync.Mutex
+	lastStorageTrend           time.Time
+	storageHygieneScanTimeout  time.Duration                                       // optional test override; defaults to storageTrendScanTimeout
+	storageHygienePerDBTimeout time.Duration                                       // optional test override; defaults to storageTrendPerDBTimeout
+	storageHygieneWorkers      int                                                 // optional test override; defaults to storageTrendDefaultWorkers
+	storageHygieneTasksHook    func([]fleetHygieneScanTask) []fleetHygieneScanTask // optional test hook
 
 	watchdogMu               sync.RWMutex
 	watchdogScanSeq          atomic.Uint64
@@ -1487,12 +1491,22 @@ func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doP
 }
 
 const (
-	storageTrendMinInterval    = time.Hour
-	storageTrendScanTimeout    = 15 * time.Second
-	storageTrendPerDBTimeout   = 4 * time.Second
+	storageTrendMinInterval = time.Hour
+	// Run fleet storage hygiene scans with bounded concurrency so 35-60+ DBs
+	// complete reliably well within the fleet deadline while per-DB timeouts
+	// prevent a single stalled database from starving the rest of the fleet.
+	storageTrendDefaultWorkers = 4
+	storageTrendScanTimeout    = 60 * time.Second
+	storageTrendPerDBTimeout   = 6 * time.Second
 	storageTrendMaxHistoryDays = 30
 	storageTrendMaxSamples     = 720
 )
+
+type fleetHygieneScanTask struct {
+	target     string
+	databaseID string
+	run        func(scanCtx, dbCtx context.Context) telemetry.DBStorageHygiene
+}
 
 // StorageWatchdogSummary is a lightweight, non-blocking snapshot of the latest
 // cached storage hygiene watchdog state merged with live process VMA/FD checks.
@@ -1921,74 +1935,79 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	scanTimeout := m.storageHygieneScanTimeout
+	if scanTimeout <= 0 {
+		scanTimeout = storageTrendScanTimeout
+	}
+	perDBTimeout := m.storageHygienePerDBTimeout
+	if perDBTimeout <= 0 {
+		perDBTimeout = storageTrendPerDBTimeout
+	}
+	workers := m.storageHygieneWorkers
+	if workers <= 0 {
+		workers = storageTrendDefaultWorkers
+	}
+
 	scanSeq := m.BeginWatchdogScan()
-	scanCtx, cancel := context.WithTimeout(ctx, storageTrendScanTimeout)
+	scanCtx, cancel := context.WithTimeout(ctx, scanTimeout)
 	defer cancel()
 
-	withPerDBTimeout := func(fn func(dbCtx context.Context) telemetry.DBStorageHygiene) telemetry.DBStorageHygiene {
-		dbCtx, dbCancel := context.WithTimeout(scanCtx, storageTrendPerDBTimeout)
-		defer dbCancel()
-		return fn(dbCtx)
-	}
-
-	var dbs []telemetry.DBStorageHygiene
-	recordPartial := func() {
-		if len(dbs) > 0 {
-			m.RecordWatchdogObservationsWithSeq(dbs, false, scanSeq)
-		}
-	}
+	var tasks []fleetHygieneScanTask
 	if m.control != nil {
-		dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
-			db := m.control.InspectStorageHygiene(dbCtx)
-			db.DatabaseID = "aux:control-db"
-			return db
-		}))
-	}
-	if scanCtx.Err() != nil {
-		recordPartial()
-		return nil, scanCtx.Err()
+		c := m.control
+		tasks = append(tasks, fleetHygieneScanTask{
+			target:     "control-db",
+			databaseID: "aux:control-db",
+			run: func(_, dbCtx context.Context) telemetry.DBStorageHygiene {
+				db := c.InspectStorageHygiene(dbCtx)
+				db.DatabaseID = "aux:control-db"
+				return db
+			},
+		})
 	}
 	if m.traces != nil {
-		dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
-			// Run CompactStoragePlan under the per-DB budget, then scan sibling
-			// orphan directories under the parent scanCtx so a slow plan does not
-			// skip orphan accounting.
-			db := telemetry.InspectStorageHygieneSnapshot(scanCtx, "traces-db", m.traces.InspectStorageHygiene(dbCtx))
-			db.DatabaseID = "aux:traces-db"
-			return db
-		}))
-	}
-	if scanCtx.Err() != nil {
-		recordPartial()
-		return nil, scanCtx.Err()
+		t := m.traces
+		tasks = append(tasks, fleetHygieneScanTask{
+			target:     "traces-db",
+			databaseID: "aux:traces-db",
+			run: func(parentCtx, dbCtx context.Context) telemetry.DBStorageHygiene {
+				// Run CompactStoragePlan under the per-DB budget, then scan sibling
+				// orphan directories under the parent scanCtx so a slow plan does not
+				// skip orphan accounting.
+				db := telemetry.InspectStorageHygieneSnapshot(parentCtx, "traces-db", t.InspectStorageHygiene(dbCtx))
+				db.DatabaseID = "aux:traces-db"
+				return db
+			},
+		})
 	}
 	if m.globalStore != nil {
-		dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
-			db := telemetry.InspectStorageHygieneSnapshot(scanCtx, "global-memory", m.globalStore.InspectStorageHygiene(dbCtx))
-			db.DatabaseID = "aux:global-memory"
-			return db
-		}))
-	}
-	if scanCtx.Err() != nil {
-		recordPartial()
-		return nil, scanCtx.Err()
+		g := m.globalStore
+		tasks = append(tasks, fleetHygieneScanTask{
+			target:     "global-memory",
+			databaseID: "aux:global-memory",
+			run: func(parentCtx, dbCtx context.Context) telemetry.DBStorageHygiene {
+				db := telemetry.InspectStorageHygieneSnapshot(parentCtx, "global-memory", g.InspectStorageHygiene(dbCtx))
+				db.DatabaseID = "aux:global-memory"
+				return db
+			},
+		})
 	}
 	for _, mr := range m.Repos() {
 		if mr == nil {
 			continue
 		}
-		if scanCtx.Err() != nil {
-			recordPartial()
-			return nil, scanCtx.Err()
-		}
 		if st := mr.ActiveStore(); st != nil {
 			s := st
 			name := mr.Name
-			dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
-				db := telemetry.InspectStorageHygieneSnapshot(scanCtx, name, s.InspectStorageHygiene(dbCtx))
-				db.DatabaseID = "repo:" + name
-				return db
-			}))
+			tasks = append(tasks, fleetHygieneScanTask{
+				target:     name,
+				databaseID: "repo:" + name,
+				run: func(parentCtx, dbCtx context.Context) telemetry.DBStorageHygiene {
+					db := telemetry.InspectStorageHygieneSnapshot(parentCtx, name, s.InspectStorageHygiene(dbCtx))
+					db.DatabaseID = "repo:" + name
+					return db
+				},
+			})
 			continue
 		}
 		cfg := mr.ActiveConfig()
@@ -1996,26 +2015,97 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 			name := mr.Name
 			dataDir := cfg.DataDir
 			dbDir := cfg.DBDir()
-			dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
-				db := telemetry.InspectDirStorageHygieneContext(dbCtx, name, dataDir, dbDir)
-				db.DatabaseID = "repo:" + name
-				return db
-			}))
+			tasks = append(tasks, fleetHygieneScanTask{
+				target:     name,
+				databaseID: "repo:" + name,
+				run: func(_, dbCtx context.Context) telemetry.DBStorageHygiene {
+					db := telemetry.InspectDirStorageHygieneContext(dbCtx, name, dataDir, dbDir)
+					db.DatabaseID = "repo:" + name
+					return db
+				},
+			})
 		}
 	}
+	if m.storageHygieneTasksHook != nil {
+		tasks = m.storageHygieneTasksHook(tasks)
+	}
+
 	if scanCtx.Err() != nil {
-		recordPartial()
 		return nil, scanCtx.Err()
 	}
-	for _, db := range dbs {
+
+	var resultsMu sync.Mutex
+	dbs := make([]telemetry.DBStorageHygiene, len(tasks))
+	completed := make([]bool, len(tasks))
+	collectCompleted := func() []telemetry.DBStorageHygiene {
+		resultsMu.Lock()
+		defer resultsMu.Unlock()
+		out := make([]telemetry.DBStorageHygiene, 0, len(tasks))
+		for i, ok := range completed {
+			if ok {
+				out = append(out, dbs[i])
+			}
+		}
+		return out
+	}
+
+	if len(tasks) > 0 {
+		if workers > len(tasks) {
+			workers = len(tasks)
+		}
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					if scanCtx.Err() != nil {
+						return
+					}
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(tasks) {
+						return
+					}
+					dbCtx, dbCancel := context.WithTimeout(scanCtx, perDBTimeout)
+					res := tasks[idx].run(scanCtx, dbCtx)
+					dbCancel()
+					resultsMu.Lock()
+					dbs[idx] = res
+					completed[idx] = true
+					resultsMu.Unlock()
+				}
+			}()
+		}
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-scanCtx.Done():
+		}
+	}
+
+	orderedDBs := collectCompleted()
+	if scanCtx.Err() != nil {
+		if len(orderedDBs) > 0 {
+			m.RecordWatchdogObservationsWithSeq(orderedDBs, false, scanSeq)
+		}
+		return nil, scanCtx.Err()
+	}
+	for _, db := range orderedDBs {
 		for _, errMsg := range db.Errors {
 			if strings.HasPrefix(errMsg, "dir_scan:") || strings.HasPrefix(errMsg, "orphan_scan:") {
-				recordPartial()
+				if len(orderedDBs) > 0 {
+					m.RecordWatchdogObservationsWithSeq(orderedDBs, false, scanSeq)
+				}
 				return nil, fmt.Errorf("incomplete storage scan for %s: %s", db.Target, errMsg)
 			}
 		}
 	}
-	rep := m.RecordWatchdogObservationsWithSeq(dbs, true, scanSeq)
+	rep := m.RecordWatchdogObservationsWithSeq(orderedDBs, true, scanSeq)
 	return rep, nil
 }
 
