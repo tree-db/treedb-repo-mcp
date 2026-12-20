@@ -266,6 +266,7 @@ func populateMessageLowerFields(rec *MessageRecord) bool {
 	fl := strings.ToLower(strings.TrimSpace(rec.FromAgentID))
 	fsl := strings.ToLower(strings.TrimSpace(rec.FromSessionID))
 	tl := strings.ToLower(strings.TrimSpace(rec.ToAgentID))
+	tsl := strings.ToLower(strings.TrimSpace(rec.ToSessionID))
 	rl := strings.ToLower(strings.TrimSpace(rec.Repo))
 	thl := strings.ToLower(strings.TrimSpace(rec.ThreadID))
 	if rec.FromLower != fl {
@@ -278,6 +279,10 @@ func populateMessageLowerFields(rec *MessageRecord) bool {
 	}
 	if rec.ToLower != tl {
 		rec.ToLower = tl
+		changed = true
+	}
+	if rec.ToSessionLower != tsl {
+		rec.ToSessionLower = tsl
 		changed = true
 	}
 	if rec.RepoLower != rl {
@@ -518,6 +523,15 @@ func (s *Service) findMessageIDsForIdentityLocked(aliasLowers map[string]struct{
 	if canonSessionLower != "" {
 		if _, dup := aliasLowers[canonSessionLower]; !dup {
 			ids, err := s.msgCol.FindByIndexValue("to_lower", canonSessionLower)
+			if err != nil {
+				return nil, false
+			}
+			if len(ids) > 0 {
+				sets = append(sets, ids)
+			}
+		}
+		if collectionHasIndex(s.msgCol, "to_session_lower") {
+			ids, err := s.msgCol.FindByIndexValue("to_session_lower", canonSessionLower)
 			if err != nil {
 				return nil, false
 			}

@@ -67,6 +67,7 @@ type MessageRecord struct {
 	ToAgentID          string           `json:"to_agent_id"`
 	ToLower            string           `json:"to_lower,omitempty"`
 	ToSessionID        string           `json:"to_session_id,omitempty"`
+	ToSessionLower     string           `json:"to_session_lower,omitempty"`
 	Broadcast          bool             `json:"broadcast,omitempty"`
 	Subject            string           `json:"subject,omitempty"`
 	Body               string           `json:"body"`
@@ -606,6 +607,7 @@ func (s *Service) ensureCollections() error {
 			Indexes: []collections.IndexDefinition{
 				{Name: "to_agent_id", Field: "to_agent_id", ValueType: collections.IndexValueString},
 				{Name: "to_lower", Field: "to_lower", ValueType: collections.IndexValueString},
+				{Name: "to_session_lower", Field: "to_session_lower", ValueType: collections.IndexValueString},
 				{Name: "from_agent_id", Field: "from_agent_id", ValueType: collections.IndexValueString},
 				{Name: "from_lower", Field: "from_lower", ValueType: collections.IndexValueString},
 				{Name: "broadcast", Field: "broadcast", ValueType: collections.IndexValueBool},

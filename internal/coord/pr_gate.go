@@ -40,11 +40,14 @@ const (
 	maxPRGatePendingNotifies = 512
 	maxPRGateNotifyAttempts  = 10
 
-	minPRGateBackoff     = 30 * time.Second
-	maxPRGateBackoff     = 15 * time.Minute
-	defaultPRGateBackoff = 60 * time.Second
-	prGateTokenRetryGap  = 60 * time.Second
+	minPRGateBackoff         = 30 * time.Second
+	maxPRGateBackoff         = 15 * time.Minute
+	defaultPRGateBackoff     = 60 * time.Second
+	prGateTokenRetryGap      = 60 * time.Second
+	prGateTokenLookupTimeout = 10 * time.Second
 )
+
+var errPRGateRespTooLarge = errors.New("pr_gate: github graphql response exceeded size limit")
 
 var (
 	prGateIdentRE       = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -258,28 +261,30 @@ type prGateTarget struct {
 type PRGateWatcher struct {
 	svc *Service
 
-	mu               sync.Mutex
-	cfg              PRGateConfig
-	watches          map[string]*prGateWatchEntry
-	pendingNotifies  []prGatePendingItem
-	deliveredSeq     map[prGateDeliveryKey]uint64
-	stateSeq         uint64
-	subGen           uint64
-	sendNotifyFn     func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error
-	tokenLookupFn    func() string
-	tokenResolved    bool
-	tokenRetryAt     time.Time
-	cachedToken      string
-	backoffUntil     time.Time
-	graphqlObserved  bool
-	graphqlLimit     int
-	graphqlRemaining int
-	graphqlResetAt   time.Time
-	pollCount        int64
-	rateLimitHits    int64
-	lastPollAt       time.Time
-	lastError        string
-	pollerRunning    bool
+	mu                sync.Mutex
+	cfg               PRGateConfig
+	watches           map[string]*prGateWatchEntry
+	pendingNotifies   []prGatePendingItem
+	deliveredSeq      map[prGateDeliveryKey]uint64
+	stateSeq          uint64
+	subGen            uint64
+	sendNotifyFn      func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error
+	tokenLookupFn     func() string
+	tokenLookupActive bool
+	tokenLookupDone   chan struct{}
+	tokenResolved     bool
+	tokenRetryAt      time.Time
+	cachedToken       string
+	backoffUntil      time.Time
+	graphqlObserved   bool
+	graphqlLimit      int
+	graphqlRemaining  int
+	graphqlResetAt    time.Time
+	pollCount         int64
+	rateLimitHits     int64
+	lastPollAt        time.Time
+	lastError         string
+	pollerRunning     bool
 }
 
 // NewPRGateWatcher constructs a PRGateWatcher bound to svc.
@@ -366,47 +371,83 @@ func (w *PRGateWatcher) nowLocked() time.Time {
 	return time.Now().UTC()
 }
 
-func (w *PRGateWatcher) resolveTokenLocked() string {
-	if w.tokenResolved && w.cachedToken != "" {
-		return w.cachedToken
-	}
-	now := w.nowLocked()
-	if !w.tokenRetryAt.IsZero() && now.Before(w.tokenRetryAt) {
-		return ""
-	}
-	if tok := strings.TrimSpace(w.cfg.Token); tok != "" {
-		w.cachedToken = tok
-		w.tokenResolved = true
-		w.tokenRetryAt = time.Time{}
+func (w *PRGateWatcher) resolveToken(ctx context.Context) string {
+	for {
+		w.mu.Lock()
+		if w.tokenResolved && w.cachedToken != "" {
+			tok := w.cachedToken
+			w.mu.Unlock()
+			return tok
+		}
+		now := w.nowLocked()
+		if !w.tokenRetryAt.IsZero() && now.Before(w.tokenRetryAt) {
+			w.mu.Unlock()
+			return ""
+		}
+		if tok := strings.TrimSpace(w.cfg.Token); tok != "" {
+			w.cachedToken = tok
+			w.tokenResolved = true
+			w.tokenRetryAt = time.Time{}
+			w.mu.Unlock()
+			return tok
+		}
+		if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" {
+			w.cachedToken = tok
+			w.tokenResolved = true
+			w.tokenRetryAt = time.Time{}
+			w.mu.Unlock()
+			return tok
+		}
+		if tok := strings.TrimSpace(os.Getenv("GH_TOKEN")); tok != "" {
+			w.cachedToken = tok
+			w.tokenResolved = true
+			w.tokenRetryAt = time.Time{}
+			w.mu.Unlock()
+			return tok
+		}
+		if w.tokenLookupActive {
+			done := w.tokenLookupDone
+			w.mu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return ""
+			}
+		}
+		done := make(chan struct{})
+		w.tokenLookupActive = true
+		w.tokenLookupDone = done
+		lookupFn := w.tokenLookupFn
+		w.mu.Unlock()
+
+		var tok string
+		if lookupFn != nil {
+			tok = strings.TrimSpace(lookupFn())
+		} else {
+			lctx, cancel := context.WithTimeout(ctx, prGateTokenLookupTimeout)
+			out, err := exec.CommandContext(lctx, "gh", "auth", "token").Output()
+			cancel()
+			if err == nil {
+				tok = strings.TrimSpace(string(out))
+			}
+		}
+
+		w.mu.Lock()
+		w.tokenLookupActive = false
+		w.tokenLookupDone = nil
+		if tok != "" {
+			w.cachedToken = tok
+			w.tokenResolved = true
+			w.tokenRetryAt = time.Time{}
+		} else {
+			// Do not permanently cache an empty token; retry after cooldown.
+			w.tokenRetryAt = w.nowLocked().Add(prGateTokenRetryGap)
+		}
+		close(done)
+		w.mu.Unlock()
 		return tok
 	}
-	if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" {
-		w.cachedToken = tok
-		w.tokenResolved = true
-		w.tokenRetryAt = time.Time{}
-		return tok
-	}
-	if tok := strings.TrimSpace(os.Getenv("GH_TOKEN")); tok != "" {
-		w.cachedToken = tok
-		w.tokenResolved = true
-		w.tokenRetryAt = time.Time{}
-		return tok
-	}
-	var tok string
-	if w.tokenLookupFn != nil {
-		tok = strings.TrimSpace(w.tokenLookupFn())
-	} else if out, err := exec.Command("gh", "auth", "token").Output(); err == nil {
-		tok = strings.TrimSpace(string(out))
-	}
-	if tok != "" {
-		w.cachedToken = tok
-		w.tokenResolved = true
-		w.tokenRetryAt = time.Time{}
-		return tok
-	}
-	// Do not permanently cache an empty token; retry after cooldown.
-	w.tokenRetryAt = now.Add(prGateTokenRetryGap)
-	return ""
 }
 
 func parsePRGateRepo(repo string) (canonical, owner, name string, err error) {
@@ -582,6 +623,21 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 	}
 	if exp > entry.expiresAt {
 		entry.expiresAt = exp
+	}
+	// Refresh expiration on any queued nonterminal retry for this subscription so
+	// renewing a watch between a failed delivery and retry keeps it alive.
+	if subExists && len(w.pendingNotifies) > 0 {
+		curGen := entry.subGens[sk]
+		for i := range w.pendingNotifies {
+			item := &w.pendingNotifies[i]
+			if !item.terminal && item.key == key &&
+				strings.EqualFold(item.sub.AgentID, agentID) &&
+				strings.EqualFold(item.sub.SessionID, sessionID) &&
+				(item.subGen == 0 || item.subGen == curGen) &&
+				exp > item.expiresAt {
+				item.expiresAt = exp
+			}
+		}
 	}
 	entry.updatedAt = nowUnix
 
@@ -1042,6 +1098,17 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 	nowUnix := w.nowLocked().Unix()
 	batch := make([]prGatePendingItem, 0, len(w.pendingNotifies))
 	for _, item := range w.pendingNotifies {
+		if !item.terminal {
+			if entry, ok := w.watches[item.key]; ok {
+				sk := prGateSubscriberKey{
+					agentLower:   strings.ToLower(item.sub.AgentID),
+					sessionLower: strings.ToLower(item.sub.SessionID),
+				}
+				if sub, subOK := entry.subscribers[sk]; subOK && (item.subGen == 0 || entry.subGens[sk] == item.subGen) && sub.ExpiresAt > item.expiresAt {
+					item.expiresAt = sub.ExpiresAt
+				}
+			}
+		}
 		if item.expiresAt > nowUnix && item.attempts < maxPRGateNotifyAttempts {
 			if item.stateSeq == 0 || w.deliveredSeq[w.deliveryKey(item)] < item.stateSeq {
 				batch = append(batch, item)
@@ -1109,7 +1176,6 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		chunkSize = DefaultPRGateChunkSize
 	}
 	gov := w.cfg.QuotaObserver
-	token := w.resolveTokenLocked()
 	targets := make([]prGateTarget, 0, len(w.watches))
 	for _, entry := range w.watches {
 		targets = append(targets, prGateTarget{
@@ -1123,6 +1189,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 	}
 	w.mu.Unlock()
 
+	token := w.resolveToken(ctx)
 	if token == "" && strings.EqualFold(strings.TrimSpace(endpoint), DefaultPRGateGraphQLEndpoint) {
 		w.mu.Lock()
 		w.lastError = "github token unavailable (set GITHUB_TOKEN, GH_TOKEN, or login with gh)"
@@ -1154,7 +1221,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		for _, t := range chunk {
 			targetByKey[t.key] = t.entry
 		}
-		batchRes, queryErr := w.executeBatchQuery(ctx, endpoint, client, token, gov, chunk)
+		batchRes, queryErr := w.executeChunkWithSplit(ctx, endpoint, client, token, gov, chunk)
 		if queryErr != nil {
 			hadPartialErr = true
 			if firstErr == nil {
@@ -1509,6 +1576,77 @@ func parsePRGateGraphQLErrors(val []byte) []prGateGraphQLError {
 	return out
 }
 
+func readPRGateResponseBody(r io.Reader, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, errPRGateRespTooLarge
+	}
+	return body, nil
+}
+
+func (w *PRGateWatcher) executeChunkWithSplit(
+	ctx context.Context,
+	endpoint string,
+	client *http.Client,
+	token string,
+	gov GitHubQuotaObserver,
+	chunk []prGateTarget,
+) (prGateBatchResult, error) {
+	res, err := w.executeBatchQuery(ctx, endpoint, client, token, gov, chunk)
+	if !errors.Is(err, errPRGateRespTooLarge) || len(chunk) <= 1 {
+		return res, err
+	}
+	mid := len(chunk) / 2
+	left, leftErr := w.executeChunkWithSplit(ctx, endpoint, client, token, gov, chunk[:mid])
+	if !w.canContinuePagination(left.rl) {
+		if leftErr != nil {
+			return left, leftErr
+		}
+		if left.failedTargets == nil {
+			left.failedTargets = make(map[string]string)
+		}
+		for _, t := range chunk[mid:] {
+			left.failedTargets[t.key] = "split chunk skipped: graphql quota exhausted or backoff active"
+		}
+		return left, nil
+	}
+	right, rightErr := w.executeChunkWithSplit(ctx, endpoint, client, token, gov, chunk[mid:])
+	merged := prGateBatchResult{
+		states:        append(left.states, right.states...),
+		rl:            left.rl,
+		failedTargets: make(map[string]string, len(left.failedTargets)+len(right.failedTargets)+1),
+		globalErr:     left.globalErr,
+	}
+	if right.rl.observed {
+		merged.rl = right.rl
+	}
+	for k, v := range left.failedTargets {
+		merged.failedTargets[k] = v
+	}
+	for k, v := range right.failedTargets {
+		merged.failedTargets[k] = v
+	}
+	if leftErr != nil && len(chunk[:mid]) == 1 {
+		merged.failedTargets[chunk[0].key] = leftErr.Error()
+	}
+	if rightErr != nil && len(chunk[mid:]) == 1 {
+		merged.failedTargets[chunk[mid].key] = rightErr.Error()
+	}
+	if merged.globalErr == "" {
+		merged.globalErr = right.globalErr
+	}
+	if leftErr != nil && len(merged.states) == 0 && len(right.states) == 0 && len(merged.failedTargets) == 0 {
+		return merged, leftErr
+	}
+	if rightErr != nil && len(merged.states) == 0 && len(merged.failedTargets) == 0 {
+		return merged, rightErr
+	}
+	return merged, nil
+}
+
 func (w *PRGateWatcher) executeBatchQuery(
 	ctx context.Context,
 	endpoint string,
@@ -1539,7 +1677,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 	if err != nil {
 		return prGateBatchResult{}, err
 	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPRGateRespBytes))
+	body, readErr := readPRGateResponseBody(resp.Body, maxPRGateRespBytes)
 	_ = resp.Body.Close()
 	if readErr != nil {
 		return prGateBatchResult{}, readErr
@@ -1795,7 +1933,7 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 	if err != nil {
 		return nil, prGateRateLimitInfo{}, err
 	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPRGateRespBytes))
+	body, readErr := readPRGateResponseBody(resp.Body, maxPRGateRespBytes)
 	_ = resp.Body.Close()
 	if readErr != nil {
 		return nil, prGateRateLimitInfo{}, readErr

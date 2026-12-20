@@ -2034,10 +2034,8 @@ func TestPRGateWatcher_RetriesEmptyTokenLookupAfterCooldown(t *testing.T) {
 		return "recovered-token"
 	}
 
-	w.mu.Lock()
-	tok1 := w.resolveTokenLocked()
-	tok2 := w.resolveTokenLocked() // within cooldown -> no extra lookup
-	w.mu.Unlock()
+	tok1 := w.resolveToken(context.Background())
+	tok2 := w.resolveToken(context.Background()) // within cooldown -> no extra lookup
 	if tok1 != "" || tok2 != "" || lookups.Load() != 1 {
 		t.Fatalf("expected empty token cached for cooldown (1 lookup), got tok1=%q tok2=%q lookups=%d", tok1, tok2, lookups.Load())
 	}
@@ -2046,10 +2044,8 @@ func TestPRGateWatcher_RetriesEmptyTokenLookupAfterCooldown(t *testing.T) {
 	curNow = curNow.Add(prGateTokenRetryGap + time.Second)
 	nowMu.Unlock()
 
-	w.mu.Lock()
-	tok3 := w.resolveTokenLocked()
-	tok4 := w.resolveTokenLocked() // now cached permanently
-	w.mu.Unlock()
+	tok3 := w.resolveToken(context.Background())
+	tok4 := w.resolveToken(context.Background()) // now cached permanently
 	if tok3 != "recovered-token" || tok4 != "recovered-token" || lookups.Load() != 2 {
 		t.Fatalf("expected recovered token cached after retry (2 lookups), got tok3=%q tok4=%q lookups=%d", tok3, tok4, lookups.Load())
 	}
@@ -2547,5 +2543,134 @@ func TestPRGateWatcher_PruneExpiredCleansSubGens(t *testing.T) {
 	w.mu.Unlock()
 	if subCount != 1 || genCount != 1 {
 		t.Fatalf("expected expired subGen pruned alongside subscriber, got subs=%d subGens=%d", subCount, genCount)
+	}
+}
+
+func TestPRGateWatcher_SplitsOversizedGraphQLResponse(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var hits atomic.Int32
+	hugeBody := strings.Repeat("A", maxPRGateRespBytes+1024)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		has1 := strings.Contains(req.Query, "pullRequest(number: 1)")
+		has2 := strings.Contains(req.Query, "pullRequest(number: 2)")
+		w.Header().Set("Content-Type", "application/json")
+		if has1 && has2 {
+			// Combined chunk exceeds maxPRGateRespBytes.
+			_, _ = w.Write([]byte(hugeBody))
+			return
+		}
+		if has1 {
+			// Single PR #1 itself is oversized.
+			_, _ = w.Write([]byte(hugeBody))
+			return
+		}
+		// Single PR #2 succeeds cleanly.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":           2,
+						"state":            "OPEN",
+						"headRefOid":       "2222222222222222222222222222222222222222",
+						"mergeStateStatus": "CLEAN",
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{Endpoint: ts.URL + "/graphql", Token: "test-token", HTTPClient: ts.Client()})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "agent-big", SessionID: "session-big-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 2, AgentID: "agent-big", SessionID: "session-big-0001"})
+
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected partial error for oversized PR #1")
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("expected 3 queries (batch + split #1 + split #2), got %d", hits.Load())
+	}
+	st1, _ := w.Status("tree-db/treedb-repo-mcp", 1)
+	if st1.Watch == nil || !strings.Contains(st1.Watch.LastError, "size limit") {
+		t.Fatalf("expected PR #1 last_error mentioning size limit, got %+v", st1.Watch)
+	}
+	st2, _ := w.Status("tree-db/treedb-repo-mcp", 2)
+	if st2.Watch == nil || !st2.Watch.HasState || st2.Watch.LastState.MergeStateStatus != "CLEAN" || st2.Watch.LastError != "" {
+		t.Fatalf("expected PR #2 healthy after chunk split, got %+v", st2.Watch)
+	}
+}
+
+func TestPRGateWatcher_SessionPinnedMessageFoundAfterAliasRebind(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	// Send session-pinned message originally addressed to agent-old + session-rebind-0001.
+	if err := svc.sendPRGateMessage(ctx, "agent-old", "session-rebind-0001", "tree-db/treedb-repo-mcp", "pr:9", "pr-gate:9", "normal", "rebound", `{"event":"pr_gate_update","pr":9}`); err != nil {
+		t.Fatalf("sendPRGateMessage: %v", err)
+	}
+	// Later, the same canonical session checks inbox under a brand-new agent alias!
+	inbox, err := svc.Inbox(ctx, InboxOptions{AgentID: "agent-new-alias", SessionID: "session-rebind-0001"})
+	if err != nil {
+		t.Fatalf("Inbox after alias rebind: %v", err)
+	}
+	if inbox.UnreadCount != 1 || len(inbox.Messages) != 1 || inbox.Messages[0].ToSessionID != "session-rebind-0001" {
+		t.Fatalf("expected session-pinned message found via to_session_lower index after alias rebind, got %+v", inbox)
+	}
+}
+
+func TestPRGateWatcher_RenewalRefreshesPendingNonterminalRetryExpiry(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 7, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{NowFn: nowFn})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 901, AgentID: "agent-ren", SessionID: "session-ren-0001", TTLSec: 60})
+
+	var calls atomic.Int32
+	w.sendNotifyFn = func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error {
+		if calls.Add(1) == 1 {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	}
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#901"]
+	items := w.makePendingItems(curNow.Unix(), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 901, State: "OPEN"}, []PRGateSubscriber{{AgentID: "agent-ren", SessionID: "session-ren-0001", ExpiresAt: curNow.Unix() + 60}}, false)
+	w.mu.Unlock()
+	w.deliverImmediate(ctx, items)
+
+	// Renew watch for 600s before the original 60s expires.
+	nowMu.Lock()
+	curNow = curNow.Add(30 * time.Second)
+	nowMu.Unlock()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 901, AgentID: "agent-ren", SessionID: "session-ren-0001", TTLSec: 600})
+
+	// Advance past original 60s expiry (now +90s from start), still well inside renewed TTL.
+	nowMu.Lock()
+	curNow = curNow.Add(60 * time.Second)
+	nowMu.Unlock()
+
+	w.flushPendingNotifications(ctx)
+	if calls.Load() != 2 {
+		t.Fatalf("expected renewed retry to survive past original TTL and deliver (calls=2), got %d", calls.Load())
 	}
 }
