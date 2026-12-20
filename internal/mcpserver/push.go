@@ -244,24 +244,29 @@ func (s *Server) resolveRequestHarness(ctx context.Context, agentID string) stri
 // -> canonical session previously bound to this MCP transport session -> MCP
 // transport session fallback.
 func (s *Server) resolveEffectiveSessionID(ctx context.Context, explicit string) string {
+	sid, _ := s.resolveEffectiveSessionIDSource(ctx, explicit)
+	return sid
+}
+
+func (s *Server) resolveEffectiveSessionIDSource(ctx context.Context, explicit string) (string, bool) {
 	if sid := strings.TrimSpace(explicit); sid != "" {
-		return sid
+		return sid, false
 	}
 	meta := agentMetaFromContext(ctx)
 	mcpSess := mcpSessionIDFromContext(ctx)
 	metaSID := strings.TrimSpace(meta.SessionID)
 	if metaSID != "" && metaSID != mcpSess {
-		return metaSID
+		return metaSID, false
 	}
 	if mcpSess != "" {
 		if bound := strings.TrimSpace(s.lookupSessionAgent(mcpSess).SessionID); bound != "" {
-			return bound
+			return bound, bound == mcpSess
 		}
 	}
 	if metaSID != "" {
-		return metaSID
+		return metaSID, metaSID == mcpSess
 	}
-	return mcpSess
+	return mcpSess, mcpSess != ""
 }
 
 type toolAgentPeek struct {
@@ -437,7 +442,17 @@ func (s *Server) attachPiggybackMessages(ctx context.Context, toolName string, a
 	if s == nil || res == nil || res.IsError {
 		return
 	}
-	agentID, sessionID, host, repo, action := s.resolveCallerAgent(ctx, args)
+	peekArgs := args
+	if toolName == "pr_gate" && len(args) > 0 {
+		var p toolAgentPeek
+		_ = decodeToolAgentPeek(args, &p)
+		if strings.EqualFold(strings.TrimSpace(p.Action), "list") {
+			// pr_gate(action="list") uses agent_id as a subscription filter, not
+			// caller identity; resolve caller strictly from transport metadata.
+			peekArgs = nil
+		}
+	}
+	agentID, sessionID, host, repo, action := s.resolveCallerAgent(ctx, peekArgs)
 	if agentID == "" {
 		return
 	}

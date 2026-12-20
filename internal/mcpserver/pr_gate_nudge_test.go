@@ -204,3 +204,119 @@ func TestPRGateMCPTool_OfflineNudgeChecksWatcherRepoFilter(t *testing.T) {
 		t.Fatalf("expected sibling session watcher to NOT suppress unpinned watch offline nudge, got: %s", recSib.Body.String())
 	}
 }
+
+func TestPRGateMCPTool_ExplicitXSessionHeaderWithMCPPrefixPreserved(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		RepoDir:    tmp,
+		DataDir:    filepath.Join(tmp, "db"),
+		GitHubRepo: "tree-db/treedb-repo-mcp",
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := New(st, nil)
+
+	req, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "pr_gate",
+			"arguments": map[string]any{
+				"action":   "watch",
+				"repo":     "tree-db/treedb-repo-mcp",
+				"pr":       664,
+				"agent_id": "agent-xhdr",
+			},
+		},
+	})
+	httpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(req))
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("X-Agent-Id", "agent-xhdr")
+	httpReq.Header.Set("X-Session-Id", "mcp_session_alpha")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httpReq)
+
+	var resp struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Result.IsError || len(resp.Result.Content) == 0 {
+		t.Fatalf("watch with explicit X-Session-Id failed: err=%v raw=%s", err, rec.Body.String())
+	}
+	var watchRes coord.PRGateWatchResult
+	if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &watchRes); err != nil {
+		t.Fatalf("unmarshal watch result: %v", err)
+	}
+	if len(watchRes.Watch.Subscribers) != 1 || watchRes.Watch.Subscribers[0].SessionID != "mcp_session_alpha" {
+		t.Fatalf("expected explicit X-Session-Id mcp_session_alpha preserved, got %+v", watchRes.Watch.Subscribers)
+	}
+	if !strings.Contains(rec.Body.String(), "--session-id mcp_session_alpha") {
+		t.Fatalf("expected offline nudge to include --session-id mcp_session_alpha, got: %s", rec.Body.String())
+	}
+}
+
+func TestPRGateMCPTool_ListDoesNotAdoptFilterAgentAsCaller(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		RepoDir:    tmp,
+		DataDir:    filepath.Join(tmp, "db"),
+		GitHubRepo: "tree-db/treedb-repo-mcp",
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := New(st, nil)
+
+	coordSvc, err := srv.activeCoord()
+	if err != nil {
+		t.Fatalf("srv.activeCoord: %v", err)
+	}
+	if _, err := coordSvc.SendMessage(context.Background(), coord.SendMessageInput{
+		FromAgentID: "sender-x",
+		ToAgentID:   "other-agent",
+		Repo:        "tree-db/treedb-repo-mcp",
+		Subject:     "private-for-other",
+		Body:        "do not pop on pr_gate list",
+	}); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	req, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "pr_gate",
+			"arguments": map[string]any{
+				"action":   "list",
+				"agent_id": "other-agent",
+			},
+		},
+	})
+	httpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(req))
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Mcp-Session-Id", "mcp_anonymous_list_001")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httpReq)
+
+	if strings.Contains(rec.Body.String(), "private-for-other") {
+		t.Fatalf("pr_gate(list, agent_id=other-agent) must NOT pop other-agent's messages, got: %s", rec.Body.String())
+	}
+	if bound := srv.lookupSessionAgent("mcp_anonymous_list_001"); bound.AgentID != "" {
+		t.Fatalf("pr_gate(list, agent_id=other-agent) must NOT bind transport to other-agent, got %+v", bound)
+	}
+	inbox, err := coordSvc.Inbox(context.Background(), coord.InboxOptions{AgentID: "other-agent"})
+	if err != nil || inbox.UnreadCount != 1 {
+		t.Fatalf("expected other-agent unread message intact, err=%v inbox=%+v", err, inbox)
+	}
+}

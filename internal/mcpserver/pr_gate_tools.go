@@ -216,11 +216,11 @@ func (s *Server) handlePRGateTool(ctx context.Context, args []byte) toolCallResu
 	if aid == "" {
 		aid = meta.AgentID
 	}
-	sid := s.resolveEffectiveSessionID(ctx, params.SessionID)
-	// Strip implicit ephemeral mcp_ transport session IDs (which
-	// formatWatcherOfflineNudgeForClient omits from watch_messages.py commands),
-	// while preserving an explicitly supplied params.SessionID.
-	if strings.TrimSpace(params.SessionID) == "" && strings.HasPrefix(strings.ToLower(sid), "mcp_") {
+	sid, fromTransport := s.resolveEffectiveSessionIDSource(ctx, params.SessionID)
+	// Strip only implicit ephemeral mcp_ transport session IDs, while preserving
+	// explicit params.SessionID, explicit X-Session-Id/X-Conversation-Id headers,
+	// and previously bound canonical sessions.
+	if fromTransport && strings.HasPrefix(strings.ToLower(sid), "mcp_") {
 		sid = ""
 	}
 	action := strings.ToLower(strings.TrimSpace(params.Action))
@@ -245,7 +245,7 @@ func (s *Server) handlePRGateTool(ctx context.Context, args []byte) toolCallResu
 		}
 		out := jsonToolResult(res)
 		if coordSvc != nil {
-			appendPRGateWatcherOfflineNudgeIfNeeded(&out, coordSvc, s.resolveRequestHarness(ctx, aid), aid, sid, repo, res.WatchAfterID, strings.TrimSpace(params.SessionID) != "")
+			appendPRGateWatcherOfflineNudgeIfNeeded(&out, coordSvc, s.resolveRequestHarness(ctx, aid), aid, sid, repo, res.WatchAfterID, !fromTransport)
 		}
 		return out
 	case "status":
