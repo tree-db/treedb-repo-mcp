@@ -10377,3 +10377,179 @@ func TestPRGateWatcher_EarlierCodexMarkerCacheExpiresAndRevalidates(t *testing.T
 		t.Fatalf("expected codex_review_state_changed:findings after cache TTL expiry, got %+v", bodies)
 	}
 }
+
+func TestWaitForMessages_PartialClaimRetryPreservesBothMessages(t *testing.T) {
+	t.Run("inbox_path", func(t *testing.T) {
+		svc, cleanup := openTestCoord(t)
+		defer cleanup()
+
+		const repo = "tree-db/treedb-repo-mcp"
+		const sessID = "session-pcri-0001"
+		ctx := context.Background()
+
+		m1, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender-pcr", ToAgentID: "agent-pcri", Repo: repo, Subject: "m1", Body: "body1",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage m1: %v", err)
+		}
+		time.Sleep(2 * time.Millisecond)
+		m2, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender-pcr", ToAgentID: "agent-pcri", Repo: repo, Subject: "m2", Body: "body2",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage m2: %v", err)
+		}
+
+		// Succeed on first marker write, fail once on the second, succeed on retry.
+		var writes atomic.Int32
+		svc.markDeliveredPutFn = func(key, raw []byte) error {
+			if writes.Add(1) == 2 {
+				return errors.New("transient failure on second message marker")
+			}
+			return svc.putDoc(svc.msgCol, key, raw)
+		}
+
+		res, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID: "agent-pcri", SessionID: sessID, Repo: repo,
+			Transport: "mcp-wait", Limit: 2, MarkDelivered: true, Timeout: 2 * time.Second,
+		})
+		if err != nil || res.TimedOut || len(res.Messages) != 2 {
+			t.Fatalf("expected both messages [%s, %s] preserved across partial claim retry, got err=%v res=%+v", m1.ID, m2.ID, err, res)
+		}
+		got := map[string]bool{res.Messages[0].ID: true, res.Messages[1].ID: true}
+		if !got[m1.ID] || !got[m2.ID] {
+			t.Fatalf("expected both %s and %s, got %+v", m1.ID, m2.ID, got)
+		}
+		if writes.Load() != 3 {
+			t.Fatalf("expected 3 marker writes (A ok, B fail, B retry ok), got %d", writes.Load())
+		}
+	})
+
+	t.Run("live_path", func(t *testing.T) {
+		svc, cleanup := openTestCoord(t)
+		defer cleanup()
+
+		const repo = "tree-db/treedb-repo-mcp"
+		const sessID = "session-pcrl-0001"
+		ctx := context.Background()
+
+		var writes atomic.Int32
+		svc.markDeliveredPutFn = func(key, raw []byte) error {
+			if writes.Add(1) == 2 {
+				return errors.New("transient failure on second live message marker")
+			}
+			return svc.putDoc(svc.msgCol, key, raw)
+		}
+
+		afterInbox := make(chan struct{})
+		releaseWaiter := make(chan struct{})
+		var pauseOnce atomic.Bool
+		pauseOnce.Store(true)
+		svc.waitAfterInboxFn = func() {
+			if pauseOnce.CompareAndSwap(true, false) {
+				close(afterInbox)
+				<-releaseWaiter
+			}
+		}
+
+		// Queue an initial message so the waiter enters waitAfterInboxFn (empty
+		// after piggyback claim), then push two live messages into sub.Ch.
+		seed, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender-pcr", ToAgentID: "agent-pcrl", Repo: repo, Subject: "seed", Body: "seed",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage seed: %v", err)
+		}
+
+		waitDone := make(chan WaitMessagesResult, 1)
+		waitErrCh := make(chan error, 1)
+		go func() {
+			res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+				AgentID: "agent-pcrl", SessionID: sessID, Repo: repo,
+				Transport: "mcp-wait", Limit: 2, MarkDelivered: true, Timeout: 2 * time.Second,
+			})
+			waitErrCh <- wErr
+			waitDone <- res
+		}()
+
+		<-afterInbox
+		// Claim seed via piggyback so inbox claim returns empty and waiter falls
+		// through to the retained live arrivals in drainedLive.
+		if p := svc.PopPiggybackMessagesForSession(ctx, "agent-pcrl", sessID, 1); len(p) != 1 || p[0].ID != seed.ID {
+			t.Fatalf("expected piggyback to claim seed=%s, got %+v", seed.ID, p)
+		}
+		m1, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender-pcr", ToAgentID: "agent-pcrl", Repo: repo, Subject: "live1", Body: "body1",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage m1: %v", err)
+		}
+		m2, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender-pcr", ToAgentID: "agent-pcrl", Repo: repo, Subject: "live2", Body: "body2",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage m2: %v", err)
+		}
+		close(releaseWaiter)
+
+		res := <-waitDone
+		if wErr := <-waitErrCh; wErr != nil {
+			t.Fatalf("WaitForMessages: %v", wErr)
+		}
+		if res.TimedOut || len(res.Messages) != 2 {
+			t.Fatalf("expected both live messages [%s, %s] preserved across partial claim retry, got %+v", m1.ID, m2.ID, res)
+		}
+		got := map[string]bool{res.Messages[0].ID: true, res.Messages[1].ID: true}
+		if !got[m1.ID] || !got[m2.ID] {
+			t.Fatalf("expected both %s and %s, got %+v", m1.ID, m2.ID, got)
+		}
+	})
+}
+
+func TestWaitForMessages_ContentionBeyondEightLostClaimsReturnsRemaining(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-c8l-0001"
+	ctx := context.Background()
+
+	// Seed 10 unread messages so the competing consumer can win 9 consecutive
+	// races before leaving message #10 for the waiter.
+	for i := 0; i < 10; i++ {
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender-c8l", ToAgentID: "agent-c8l", Repo: repo,
+			Subject: "msg-" + strconv.Itoa(i), Body: "body",
+		}); err != nil {
+			t.Fatalf("SendMessage %d: %v", i, err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	var lostRaces atomic.Int32
+	svc.waitAfterInboxFn = func() {
+		if lostRaces.Add(1) <= 9 {
+			_ = svc.PopPiggybackMessagesForSession(ctx, "agent-c8l", sessID, 1)
+		}
+	}
+
+	start := time.Now()
+	res, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID: "agent-c8l", SessionID: sessID, Repo: repo,
+		Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 2 * time.Second,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("WaitForMessages: %v", err)
+	}
+	if res.TimedOut || len(res.Messages) != 1 {
+		t.Fatalf("expected remaining unread message returned after >8 lost claims, got %+v", res)
+	}
+	if lostRaces.Load() < 10 {
+		t.Fatalf("expected at least 10 inbox attempts (9 lost + 1 won), got %d", lostRaces.Load())
+	}
+	if elapsed > time.Second {
+		t.Fatalf("expected immediate return without waiting for timeout, took %s", elapsed)
+	}
+}

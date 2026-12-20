@@ -2553,8 +2553,12 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 
 	unreadOnly := true
 	undeliveredOnly := opts.MarkDelivered && !s.readOnly
+	deadline := time.Now().Add(timeout)
 	var drainedLive []MessageRecord
-	for attempt := 0; attempt < 8; attempt++ {
+	for {
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			break
+		}
 		inbox, err := s.Inbox(ctx, InboxOptions{
 			AgentID:         aid,
 			SessionID:       opts.SessionID,
@@ -2615,35 +2619,13 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 			}
 		}
 		if opts.MarkDelivered && !s.readOnly {
-			ids := make([]string, 0, len(filtered))
-			for _, m := range filtered {
-				ids = append(ids, m.ID)
-			}
-			claimed, complete := s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
-			if !complete {
-				claimed, complete = s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
-			}
-			if !complete {
-				// Storage failure during claim: return selected messages (matching
-				// the pre-claim contract) rather than blocking to timeout.
-				return WaitMessagesResult{
-					AgentID:  aid,
-					Messages: filtered,
-					Pushed:   pushed,
-				}, nil
-			}
-			if len(claimed) == 0 {
+			filtered = s.claimDeliveredWithRetry(aid, opts.SessionID, filtered, transport)
+			if len(filtered) == 0 {
 				// Another concurrent consumer claimed the returned batch between
-				// Inbox and claim; retry Inbox to pick up any older undelivered rows.
+				// Inbox and claim; retry Inbox while before deadline to pick up
+				// any remaining undelivered rows.
 				continue
 			}
-			exclusivelyClaimed := make([]MessageRecord, 0, len(claimed))
-			for _, m := range filtered {
-				if _, ok := claimed[m.ID]; ok {
-					exclusivelyClaimed = append(exclusivelyClaimed, m)
-				}
-			}
-			filtered = exclusivelyClaimed
 		}
 		if len(filtered) > 0 {
 			return WaitMessagesResult{
@@ -2654,7 +2636,11 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 		}
 	}
 
-	timer := time.NewTimer(timeout)
+	remaining := time.Until(deadline)
+	if remaining < 0 {
+		remaining = 0
+	}
+	timer := time.NewTimer(remaining)
 	defer timer.Stop()
 
 	threadLow := strings.ToLower(strings.TrimSpace(opts.ThreadID))
@@ -2748,33 +2734,10 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 			if s.waitBeforeClaimFn != nil {
 				s.waitBeforeClaimFn()
 			}
-			ids := make([]string, 0, len(msgs))
-			for _, m := range msgs {
-				ids = append(ids, m.ID)
-			}
-			claimed, complete := s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
-			if !complete {
-				claimed, complete = s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
-			}
-			if !complete {
-				// Storage failure during claim: return received messages rather
-				// than discarding them from sub.Ch and blocking to timeout.
-				return WaitMessagesResult{
-					AgentID:  aid,
-					Messages: msgs,
-					Pushed:   true,
-				}, nil
-			}
-			if len(claimed) == 0 {
+			msgs = s.claimDeliveredWithRetry(aid, opts.SessionID, msgs, transport)
+			if len(msgs) == 0 {
 				continue
 			}
-			exclusivelyClaimed := make([]MessageRecord, 0, len(claimed))
-			for _, m := range msgs {
-				if _, ok := claimed[m.ID]; ok {
-					exclusivelyClaimed = append(exclusivelyClaimed, m)
-				}
-			}
-			msgs = exclusivelyClaimed
 		}
 		return WaitMessagesResult{
 			AgentID:  aid,
@@ -2970,17 +2933,92 @@ func (s *Service) MarkDeliveredForSession(_ context.Context, agentID, sessionID 
 	_, _ = s.markDeliveredForSessionInternal(agentID, sessionID, messageIDs, mode, false)
 }
 
+func (s *Service) claimDeliveredWithRetry(aid, sessionID string, candidates []MessageRecord, transport string) []MessageRecord {
+	if len(candidates) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(candidates))
+	for _, m := range candidates {
+		ids = append(ids, m.ID)
+	}
+	allClaimed := make(map[string]struct{}, len(ids))
+	claimed, failed, complete := s.markDeliveredForSessionDetailed(aid, sessionID, ids, transport, true)
+	for id := range claimed {
+		allClaimed[id] = struct{}{}
+	}
+	if !complete {
+		retryIDs := ids
+		if len(failed) > 0 {
+			retryIDs = make([]string, 0, len(failed))
+			for _, id := range ids {
+				if _, isFailed := failed[id]; isFailed {
+					retryIDs = append(retryIDs, id)
+				}
+			}
+		}
+		claimed2, failed2, complete2 := s.markDeliveredForSessionDetailed(aid, sessionID, retryIDs, transport, true)
+		for id := range claimed2 {
+			allClaimed[id] = struct{}{}
+		}
+		failed = failed2
+		complete = complete2
+	}
+	if !complete {
+		if len(failed) == 0 {
+			// Service-level failure (e.g. closed or nil msgCol): preserve all
+			// candidates rather than dropping them to timeout.
+			return candidates
+		}
+		// Preserve both successfully claimed IDs and any unresolved failed IDs,
+		// while skipping confirmed competing-consumer claims.
+		out := make([]MessageRecord, 0, len(allClaimed)+len(failed))
+		for _, m := range candidates {
+			if _, ok := allClaimed[m.ID]; ok {
+				out = append(out, m)
+				continue
+			}
+			if _, unresolved := failed[m.ID]; unresolved {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	if len(allClaimed) == 0 {
+		return nil
+	}
+	out := make([]MessageRecord, 0, len(allClaimed))
+	for _, m := range candidates {
+		if _, ok := allClaimed[m.ID]; ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, bool) {
+	claimed, _, complete := s.markDeliveredForSessionDetailed(agentID, sessionID, messageIDs, mode, claimOnly)
+	return claimed, complete
+}
+
+func (s *Service) markDeliveredForSessionDetailed(agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, map[string]struct{}, bool) {
 	if s == nil || s.readOnly || len(messageIDs) == 0 {
-		return nil, true
+		return nil, nil, true
 	}
 	low := strings.ToLower(strings.TrimSpace(agentID))
 	if low == "" {
-		return nil, true
+		return nil, nil, true
 	}
 	changed := false
 	complete := true
 	var claimed map[string]struct{}
+	var failed map[string]struct{}
+	recordFail := func(id string) {
+		complete = false
+		if failed == nil {
+			failed = make(map[string]struct{})
+		}
+		failed[id] = struct{}{}
+	}
 	if claimOnly {
 		claimed = make(map[string]struct{}, len(messageIDs))
 	}
@@ -2996,7 +3034,7 @@ func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, mes
 		for _, id := range messageIDs {
 			raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
 			if err != nil {
-				complete = false
+				recordFail(id)
 				continue
 			}
 			if len(raw) == 0 {
@@ -3004,7 +3042,7 @@ func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, mes
 			}
 			var rec MessageRecord
 			if DecodeMessageRecord(raw, &rec) != nil {
-				complete = false
+				recordFail(id)
 				continue
 			}
 			if claimOnly {
@@ -3044,7 +3082,7 @@ func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, mes
 				}
 				updated, mErr := jsoncodec.Marshal(rec)
 				if mErr != nil {
-					complete = false
+					recordFail(id)
 					continue
 				}
 				var pErr error
@@ -3054,7 +3092,7 @@ func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, mes
 					pErr = s.putDoc(s.msgCol, []byte(id), updated)
 				}
 				if pErr != nil {
-					complete = false
+					recordFail(id)
 					continue
 				}
 				changed = true
@@ -3069,7 +3107,7 @@ func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, mes
 		// and without holding s.mu so readers are never stalled.
 		_ = s.flushManagerOnlyUnlocked()
 	}
-	return claimed, complete
+	return claimed, failed, complete
 }
 
 func (s *Service) loadPresenceByIDsLocked(ids [][]byte) []AgentPresenceRecord {
