@@ -15607,6 +15607,96 @@ func TestValidatePRGateEndpointAuth(t *testing.T) {
 	if called {
 		t.Fatal("HTTP transport must not be invoked for rejected credentialed HTTP endpoint")
 	}
+
+	// Same-host HTTPS -> non-loopback HTTP redirect must fail without forwarding Authorization.
+	var sawDowngradedRequest bool
+	redirectClient := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Scheme == "https" {
+			return &http.Response{
+				StatusCode: http.StatusTemporaryRedirect,
+				Header:     http.Header{"Location": []string{"http://api.github.com/graphql"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    req,
+			}, nil
+		}
+		sawDowngradedRequest = true
+		return nil, errors.New("downgraded HTTP request must not be sent")
+	})}
+	if _, err := w.executeBatchQuery(
+		context.Background(),
+		"https://api.github.com/graphql",
+		redirectClient,
+		"ghp_secret",
+		nil,
+		[]prGateTarget{{key: "owner/repo#1", repo: "owner/repo", owner: "owner", name: "repo", pr: 1}},
+	); err == nil {
+		t.Fatal("expected executeBatchQuery to reject HTTPS->HTTP redirect carrying bearer token")
+	}
+	if _, _, err := w.postPRGateGraphQLPage(
+		context.Background(),
+		"https://api.github.com/graphql",
+		redirectClient,
+		"ghp_secret",
+		nil,
+		"query($cursor: String) { rateLimit { remaining } }",
+		"c1",
+		"checks",
+	); err == nil {
+		t.Fatal("expected postPRGateGraphQLPage to reject HTTPS->HTTP redirect carrying bearer token")
+	}
+	if sawDowngradedRequest {
+		t.Fatal("downgraded non-loopback HTTP redirect must not be executed")
+	}
+}
+
+func TestPRGateWatcher_ExhaustedRetryStopsFailingFlushChunk(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	now := time.Date(2026, 12, 20, 20, 0, 0, 0, time.UTC)
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint: "http://127.0.0.1:0/graphql",
+		NowFn:    func() time.Time { return now },
+	})
+	var attempts atomic.Int64
+	w.sendNotifyFn = func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error {
+		attempts.Add(1)
+		return errors.New("coord store unavailable")
+	}
+
+	const total = maxPRGatePendingNotifies + 64 // 576
+	const repo = "tree-db/treedb-repo-mcp"
+	w.mu.Lock()
+	w.pendingByKey = make(map[prGatePendingKey]prGatePendingItem, total)
+	for i := 0; i < total; i++ {
+		pk := prGatePendingKey{
+			watchKey:     repo + "#" + strconv.Itoa(7000+i),
+			sessionLower: "session-ex-" + strconv.Itoa(i),
+			terminal:     true,
+		}
+		w.pendingByKey[pk] = prGatePendingItem{
+			key:       pk.watchKey,
+			repo:      repo,
+			pr:        7000 + i,
+			terminal:  true,
+			attempts:  maxPRGateNotifyAttempts - 1, // 9: next failure exhausts item
+			expiresAt: now.Unix() + 3600,
+			sub:       PRGateSubscriber{AgentID: "agent-ex-" + strconv.Itoa(i), SessionID: pk.sessionLower, ExpiresAt: now.Unix() + 3600},
+		}
+	}
+	w.mu.Unlock()
+
+	w.flushPendingNotifications(context.Background())
+
+	if got := int(attempts.Load()); got != maxPRGatePendingNotifies {
+		t.Fatalf("expected flushPendingNotifications to stop after first failing exhausted chunk (%d attempts), got %d", maxPRGatePendingNotifies, got)
+	}
+	w.mu.Lock()
+	rem := len(w.pendingByKey)
+	w.mu.Unlock()
+	if rem != total-maxPRGatePendingNotifies {
+		t.Fatalf("expected %d remaining unattempted items (first %d exhausted and dropped), got %d", total-maxPRGatePendingNotifies, maxPRGatePendingNotifies, rem)
+	}
 }
 
 func TestInboxDetailed_OldestFirstRetainsUnconsumedBroadcastBeyondTruncatedDirectStream(t *testing.T) {

@@ -1330,6 +1330,7 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 	flushGroups := make(map[*Service][]*pendingFlushItem)
 	var failed []prGatePendingItem
 	var delivered []prGatePendingItem
+	hadFailure := false
 
 	for i := range items {
 		item := items[i]
@@ -1347,6 +1348,7 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 			if errors.Is(err, errPRGateDroppedStale) {
 				continue
 			}
+			hadFailure = true
 			item.attempts++
 			if item.attempts < maxPRGateNotifyAttempts {
 				failed = append(failed, item)
@@ -1370,6 +1372,7 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 		group := flushGroups[svc]
 		flushErr := svc.flushUnlocked()
 		if flushErr != nil {
+			hadFailure = true
 			for _, g := range group {
 				g.item.attempts++
 				if g.item.attempts < maxPRGateNotifyAttempts {
@@ -1383,6 +1386,7 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 		swappedOrClosed := svc.isClosed() || (curErr == nil && curSvc != svc)
 		for _, g := range group {
 			if swappedOrClosed {
+				hadFailure = true
 				g.item.inserted = false
 				g.item.published = false
 				g.item.markersPersisted = false
@@ -1402,6 +1406,7 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 				// succeeded on svc; keep pendingVerify set so enqueueRetryItemLocked
 				// retains this item in pendingMarkerRepairs even when deliveredSeq
 				// already equals stateSeq from an earlier repair attempt.
+				hadFailure = true
 				g.item.flushed = true
 				g.item.pendingVerify = true
 				g.item.attempts++
@@ -1439,7 +1444,7 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 		}
 		w.mu.Unlock()
 	}
-	return len(failed) > 0
+	return hadFailure
 }
 
 func pendingRecipientAgentLower(agentLower, sessionLower string) string {
@@ -2844,6 +2849,33 @@ func (w *PRGateWatcher) executeChunkWithSplit(
 	return merged, nil
 }
 
+func prGateHTTPClient(base *http.Client, token string) *http.Client {
+	if base == nil {
+		base = &http.Client{Timeout: 30 * time.Second}
+	}
+	if strings.TrimSpace(token) == "" {
+		return base
+	}
+	cloned := *base
+	prev := cloned.CheckRedirect
+	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.Header.Get("Authorization") != "" {
+			if err := validatePRGateEndpointAuth(req.URL.String(), token); err != nil {
+				req.Header.Del("Authorization")
+				return err
+			}
+		}
+		if prev != nil {
+			return prev(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &cloned
+}
+
 func validatePRGateEndpointAuth(endpoint, token string) error {
 	if strings.TrimSpace(token) == "" {
 		return nil
@@ -2897,7 +2929,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
-	resp, err := client.Do(req)
+	resp, err := prGateHTTPClient(client, token).Do(req)
 	if err != nil {
 		return prGateBatchResult{}, err
 	}
@@ -3422,7 +3454,7 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := client.Do(req)
+	resp, err := prGateHTTPClient(client, token).Do(req)
 	if err != nil {
 		return nil, prGateRateLimitInfo{}, err
 	}
