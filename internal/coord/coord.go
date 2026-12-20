@@ -375,6 +375,9 @@ type Service struct {
 	readOnly             bool
 
 	msgCol           *collections.Collection
+	msgIDCacheMu     sync.Mutex
+	msgIDCache       map[msgIDCacheKey][]string
+	msgIDCacheIDs    int
 	leaseCol         *collections.Collection
 	turnCol          *collections.Collection
 	presenceCol      *collections.Collection
@@ -1100,6 +1103,7 @@ func (s *Service) reopenCollectionLocked(col *collections.Collection) *collectio
 	switch name {
 	case ColAgentMessages:
 		s.msgCol = reopened
+		s.invalidateMsgIDCache()
 	case ColAgentLeases:
 		s.leaseCol = reopened
 	case ColCoordTurns:
@@ -1323,6 +1327,7 @@ func (s *Service) sendMessageLocked(in SendMessageInput) (MessageRecord, error) 
 		return MessageRecord{}, fmt.Errorf("coord: insert message: %w", err)
 	}
 	s.msgCount.Add(1)
+	s.recordMsgIDInsertLocked(rec)
 	// Attempt non-blocking live push first and record delivery ONLY for
 	// subscribers whose stream actually accepted the message (respecting repo
 	// filter, canonical session aliases, self-broadcast suppression, and buffer capacity).

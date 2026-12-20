@@ -5460,6 +5460,7 @@ func (s *Service) sendPRGateMessageIdempotent(
 				return
 			}
 			s.msgCount.Add(1)
+			s.recordMsgIDInsertLocked(rec)
 			if inserted != nil {
 				*inserted = true
 			}

@@ -14338,6 +14338,7 @@ func TestWaitForMessages_CursorReconcilesLiveArrivalWithDroppedBurstMessage(t *t
 	svc.mu.Lock()
 	pErr := svc.putDoc(svc.msgCol, []byte(dropped33ID), raw33)
 	svc.mu.Unlock()
+	svc.invalidateMsgIDCache()
 	if pErr != nil {
 		t.Fatalf("putDoc dropped33: %v", pErr)
 	}
@@ -15429,8 +15430,31 @@ func TestInboxDetailed_OldestFirstStopsDecodingAtLimit(t *testing.T) {
 		t.Fatalf("expected OldestFirst SkipUnreadCount Limit=5 over %d messages to decode only 5 records, got %d", total, decoded)
 	}
 	visited := svc.inboxIndexVisitedCount.Load()
-	if visited >= total {
-		t.Fatalf("expected OldestFirst SkipUnreadCount Limit=5 index scan bounded below %d entries, got %d", total, visited)
+	if visited > total {
+		t.Fatalf("expected cold OldestFirst SkipUnreadCount Limit=5 index load <= %d entries, got %d", total, visited)
+	}
+
+	// Second page starting after page 1 must reuse the cached bucket with 0 index visits.
+	svc.inboxDecodedCount.Store(0)
+	svc.inboxIndexVisitedCount.Store(0)
+	page2, complete2, err2 := svc.InboxDetailed(ctx, InboxOptions{
+		AgentID:         agentID,
+		SessionID:       sessID,
+		Repo:            repo,
+		AfterID:         resp.Messages[len(resp.Messages)-1].ID,
+		UnreadOnly:      &unreadOnly,
+		OldestFirst:     true,
+		SkipUnreadCount: true,
+		Limit:           5,
+	})
+	if err2 != nil || !complete2 || len(page2.Messages) != 5 {
+		t.Fatalf("InboxDetailed page 2: len=%d complete=%v err=%v", len(page2.Messages), complete2, err2)
+	}
+	if got := svc.inboxDecodedCount.Load(); got != 5 {
+		t.Fatalf("expected page 2 to decode 5 records, got %d", got)
+	}
+	if got := svc.inboxIndexVisitedCount.Load(); got != 0 {
+		t.Fatalf("expected warm page 2 to visit 0 index entries, got %d", got)
 	}
 
 	// Without SkipUnreadCount, UnreadCount must remain exact and independent of Limit.
@@ -15780,8 +15804,8 @@ func TestInboxDetailed_LateCursorSeeksWithoutRescanningHistory(t *testing.T) {
 	if err1 != nil || !complete1 || len(p1.Messages) != 5 {
 		t.Fatalf("page 1: len=%d complete=%v err=%v", len(p1.Messages), complete1, err1)
 	}
-	if visited := svc.inboxIndexVisitedCount.Load(); visited != 0 {
-		t.Fatalf("expected late cursor page 1 to seek without visiting index entries, got %d", visited)
+	if visited := svc.inboxIndexVisitedCount.Load(); visited > 410 {
+		t.Fatalf("expected cold bucket load for late cursor page 1 <= 410 index entries, got %d", visited)
 	}
 	if decoded := svc.inboxDecodedCount.Load(); decoded != 5 {
 		t.Fatalf("expected late cursor page 1 to decode 5 docs, got %d", decoded)
@@ -15792,7 +15816,7 @@ func TestInboxDetailed_LateCursorSeeksWithoutRescanningHistory(t *testing.T) {
 		}
 	}
 
-	// Repeated replay page starting after page 1 must also avoid rescanning history.
+	// Repeated replay page starting after page 1 must visit 0 index entries.
 	svc.inboxIndexVisitedCount.Store(0)
 	svc.inboxDecodedCount.Store(0)
 	p2, complete2, err2 := svc.InboxDetailed(ctx, InboxOptions{
@@ -15809,7 +15833,7 @@ func TestInboxDetailed_LateCursorSeeksWithoutRescanningHistory(t *testing.T) {
 		t.Fatalf("page 2: len=%d complete=%v err=%v", len(p2.Messages), complete2, err2)
 	}
 	if visited := svc.inboxIndexVisitedCount.Load(); visited != 0 {
-		t.Fatalf("expected late cursor page 2 to seek without visiting index entries, got %d", visited)
+		t.Fatalf("expected warm late cursor page 2 to visit 0 index entries, got %d", visited)
 	}
 	if decoded := svc.inboxDecodedCount.Load(); decoded != 5 {
 		t.Fatalf("expected late cursor page 2 to decode 5 docs, got %d", decoded)
@@ -15907,10 +15931,196 @@ func TestPRGateWatcher_RetryCapacityBackpressureOnNewSubscriberAndBoundedFlush(t
 		t.Fatalf("expected bounded failing flush chunk <= %d attempts, got %d", maxPRGatePendingNotifies, got)
 	}
 
-	// Re-add unwatch'd subscriber after store recovers; one flush drains all chunks (minus the 1 unwatched sub).
+	// Recover store and call flushPendingNotifications -> all 576 - 1 delivered.
 	shouldFail.Store(false)
 	w.flushPendingNotifications(ctx)
 	if got := int(delivered.Load()); got != total-1 {
 		t.Fatalf("expected %d notifications delivered across bounded chunks on recovery, got %d", total-1, got)
+	}
+}
+
+func TestInboxDetailed_UnrelatedCorruptRecordDoesNotBlockCursorSeek(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const healthyAgent = "agent-healthy-cursor"
+	const healthySess = "session-healthy-cursor-01"
+	const unrelatedAgent = "agent-unrelated-corrupt"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	before, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: healthyAgent, Repo: repo, Subject: "before", Body: "before",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage before: %v", err)
+	}
+	corrupt, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: unrelatedAgent, Repo: repo, Subject: "corrupt", Body: "corrupt",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage corrupt: %v", err)
+	}
+	svc.mu.Lock()
+	pErr := svc.putDoc(svc.msgCol, []byte(corrupt.ID), []byte(`{"id":"`+corrupt.ID+`","to_agent_id":"`+unrelatedAgent+`","to_lower":"`+unrelatedAgent+`","subject":12345}`))
+	svc.mu.Unlock()
+	if pErr != nil {
+		t.Fatalf("corrupt unrelated doc: %v", pErr)
+	}
+	after, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: healthyAgent, Repo: repo, Subject: "after", Body: "after",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage after: %v", err)
+	}
+
+	svc.inboxDecodedCount.Store(0)
+	unreadOnly := true
+	resp, complete, err := svc.InboxDetailed(ctx, InboxOptions{
+		AgentID:         healthyAgent,
+		SessionID:       healthySess,
+		Repo:            repo,
+		AfterID:         before.ID,
+		UnreadOnly:      &unreadOnly,
+		OldestFirst:     true,
+		SkipUnreadCount: true,
+		Limit:           5,
+	})
+	if err != nil || !complete {
+		t.Fatalf("expected healthy recipient cursor seek complete=true err=nil despite unrelated corrupt doc, got complete=%v err=%v", complete, err)
+	}
+	if len(resp.Messages) != 1 || resp.Messages[0].ID != after.ID {
+		t.Fatalf("expected message %s, got %+v", after.ID, resp.Messages)
+	}
+	if decoded := svc.inboxDecodedCount.Load(); decoded != 1 {
+		t.Fatalf("expected only 1 doc decoded (unrelated corrupt record untouched), got %d", decoded)
+	}
+}
+
+func TestInboxDetailed_LargeBucketColdLoadOnceThenZeroVisits(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-large-bucket"
+	const sessID = "session-large-bucket-01"
+	const otherRepo = "tree-db/other-repo"
+	const wantRepo = "tree-db/treedb-repo-mcp"
+
+	const oldCount = 9000 // strictly > previous 8192 chunk cap
+	now := svc.now().Unix()
+	var lateCursor string
+	svc.mu.Lock()
+	for i := 0; i < oldCount; i++ {
+		id := "msg_" + strconv.FormatInt(int64(1000000000+i), 10) + "_00000001"
+		rec := MessageRecord{
+			ID:        id,
+			FromLower: "sender",
+			ToAgentID: agentID,
+			ToLower:   agentID,
+			Repo:      otherRepo,
+			RepoLower: otherRepo,
+			Subject:   "old",
+			Body:      "old",
+			CreatedAt: now,
+			ExpiresAt: now + 86400,
+		}
+		raw, mErr := json.Marshal(rec)
+		if mErr != nil {
+			svc.mu.Unlock()
+			t.Fatalf("marshal %d: %v", i, mErr)
+		}
+		if pErr := svc.putDoc(svc.msgCol, []byte(id), raw); pErr != nil {
+			svc.mu.Unlock()
+			t.Fatalf("putDoc %d: %v", i, pErr)
+		}
+		if i == oldCount-2 {
+			lateCursor = id
+		}
+	}
+	targetID := "msg_" + strconv.FormatInt(int64(1000000000+oldCount), 10) + "_00000001"
+	targetRec := MessageRecord{
+		ID:        targetID,
+		FromLower: "sender",
+		ToAgentID: agentID,
+		ToLower:   agentID,
+		Repo:      wantRepo,
+		RepoLower: wantRepo,
+		Subject:   "target",
+		Body:      "target",
+		CreatedAt: now,
+		ExpiresAt: now + 86400,
+	}
+	targetRaw, mErr := json.Marshal(targetRec)
+	if mErr != nil {
+		svc.mu.Unlock()
+		t.Fatalf("marshal target: %v", mErr)
+	}
+	if pErr := svc.putDoc(svc.msgCol, []byte(targetID), targetRaw); pErr != nil {
+		svc.mu.Unlock()
+		t.Fatalf("putDoc target: %v", pErr)
+	}
+	svc.mu.Unlock()
+	svc.invalidateMsgIDCache()
+
+	unreadOnly := true
+	svc.inboxIndexVisitedCount.Store(0)
+	resp1, complete1, err1 := svc.InboxDetailed(ctx, InboxOptions{
+		AgentID:         agentID,
+		SessionID:       sessID,
+		Repo:            wantRepo,
+		UnreadOnly:      &unreadOnly,
+		OldestFirst:     true,
+		SkipUnreadCount: true,
+		Limit:           5,
+	})
+	if err1 != nil || !complete1 || len(resp1.Messages) != 1 || resp1.Messages[0].ID != targetID {
+		t.Fatalf("cold read: complete=%v err=%v msgs=%+v", complete1, err1, resp1.Messages)
+	}
+	if visited := svc.inboxIndexVisitedCount.Load(); visited != oldCount+1 {
+		t.Fatalf("expected exactly one linear cold bucket scan (%d visits), got %d", oldCount+1, visited)
+	}
+
+	// Late cursor seek must visit 0 index entries and decode only docs after lateCursor (2 docs).
+	svc.inboxIndexVisitedCount.Store(0)
+	svc.inboxDecodedCount.Store(0)
+	resp2, complete2, err2 := svc.InboxDetailed(ctx, InboxOptions{
+		AgentID:         agentID,
+		SessionID:       sessID,
+		Repo:            wantRepo,
+		AfterID:         lateCursor,
+		UnreadOnly:      &unreadOnly,
+		OldestFirst:     true,
+		SkipUnreadCount: true,
+		Limit:           5,
+	})
+	if err2 != nil || !complete2 || len(resp2.Messages) != 1 || resp2.Messages[0].ID != targetID {
+		t.Fatalf("late cursor seek: complete=%v err=%v msgs=%+v", complete2, err2, resp2.Messages)
+	}
+	if visited := svc.inboxIndexVisitedCount.Load(); visited != 0 {
+		t.Fatalf("expected 0 index visits on warm late-cursor seek, got %d", visited)
+	}
+	if decoded := svc.inboxDecodedCount.Load(); decoded != 2 {
+		t.Fatalf("expected 2 docs decoded after lateCursor, got %d", decoded)
+	}
+
+	// Replay after targetID returns empty with 0 index visits and 0 decoded docs.
+	svc.inboxIndexVisitedCount.Store(0)
+	svc.inboxDecodedCount.Store(0)
+	resp3, complete3, err3 := svc.InboxDetailed(ctx, InboxOptions{
+		AgentID:         agentID,
+		SessionID:       sessID,
+		Repo:            wantRepo,
+		AfterID:         targetID,
+		UnreadOnly:      &unreadOnly,
+		OldestFirst:     true,
+		SkipUnreadCount: true,
+		Limit:           5,
+	})
+	if err3 != nil || !complete3 || len(resp3.Messages) != 0 {
+		t.Fatalf("replay after target: complete=%v err=%v msgs=%+v", complete3, err3, resp3.Messages)
+	}
+	if visited, decoded := svc.inboxIndexVisitedCount.Load(), svc.inboxDecodedCount.Load(); visited != 0 || decoded != 0 {
+		t.Fatalf("expected 0 visits and 0 decodes after targetID, got visited=%d decoded=%d", visited, decoded)
 	}
 }
