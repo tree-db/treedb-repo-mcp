@@ -149,4 +149,29 @@ func TestAcquireDaemonAutoStartLock_BusyProbeSkipsExclusiveLockOnReady(t *testin
 	if probeCalls != 2 {
 		t.Fatalf("expected 2 probe calls (busy then ready), got %d", probeCalls)
 	}
+
+	// Cold start: unlocked non-ready probe acquires LOCK_EX immediately on first attempt.
+	coldLockPath := filepath.Join(dir, "cold.sock.autostart.lock")
+	coldCalls := 0
+	coldFile, coldReady, err := acquireDaemonAutoStartLockWithProbe(
+		context.Background(),
+		coldLockPath,
+		filepath.Join(dir, "cold.sock"),
+		filepath.Join(dir, "cold.sock.autostart.log"),
+		time.Now().Add(2*time.Second),
+		func(_, _ string) (daemonReadinessProbe, error) {
+			coldCalls++
+			return daemonProbeNotReady, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("cold start unexpected error: %v", err)
+	}
+	if coldReady || coldFile == nil {
+		t.Fatalf("expected cold start to acquire LOCK_EX, got lockFile=%v alreadyReady=%v", coldFile, coldReady)
+	}
+	if coldCalls != 1 {
+		t.Fatalf("expected 1 probe call on cold start, got %d", coldCalls)
+	}
+	releaseDaemonAutoStartLock(coldFile)
 }

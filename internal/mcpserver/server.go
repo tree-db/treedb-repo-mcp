@@ -3494,17 +3494,6 @@ func acquireDaemonAutoStartLockWithProbe(
 	if err != nil {
 		return nil, false, fmt.Errorf("open daemon auto-start lock %s: %w", lockPath, err)
 	}
-	acquired, retryable, flockErr := tryFlockExclusive(f)
-	if acquired {
-		return f, false, nil
-	}
-	if !retryable {
-		_ = f.Close()
-		if isFlockUnsupported(flockErr) {
-			return nil, false, nil
-		}
-		return nil, false, fmt.Errorf("acquire daemon auto-start lock %s: %w", lockPath, flockErr)
-	}
 
 	ticker := time.NewTicker(daemonAutoStartLockPollInterval)
 	defer ticker.Stop()
@@ -3521,35 +3510,25 @@ func acquireDaemonAutoStartLockWithProbe(
 			_ = f.Close()
 			return nil, false, formatDaemonAutoStartErr("timed out waiting for auto-started daemon", sockPath, logPath, nil, nil)
 		}
-		select {
-		case <-ctx.Done():
+
+		// Always probe readiness under LOCK_SH before attempting LOCK_EX,
+		// including on the initial attempt, so a booting daemon releasing
+		// LOCK_EX right after a busy probe can never let a waiter transiently
+		// take LOCK_EX and block --no-autostart clients.
+		probe, probeErr := probeFn(sockPath, lockPath)
+		if probeErr != nil {
 			_ = f.Close()
-			prefix := "canceled waiting for auto-started daemon"
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				prefix = "timed out waiting for auto-started daemon"
-			}
-			return nil, false, formatDaemonAutoStartErr(prefix, sockPath, logPath, nil, ctx.Err())
-		case <-ticker.C:
-			// Distinguish a busy shared-lock probe from an unlocked non-ready
-			// probe: if the booting daemon still held LOCK_EX during our probe,
-			// skip LOCK_EX on this tick so releasing LOCK_EX right afterward
-			// cannot let this waiter transiently block --no-autostart clients.
-			probe, probeErr := probeFn(sockPath, lockPath)
-			if probeErr != nil {
-				_ = f.Close()
-				return nil, false, probeErr
-			}
-			if probe == daemonProbeReady {
-				_ = f.Close()
-				return nil, true, nil
-			}
-			if probe == daemonProbeBusy {
-				continue
-			}
+			return nil, false, probeErr
+		}
+		if probe == daemonProbeReady {
+			_ = f.Close()
+			return nil, true, nil
+		}
+		if probe == daemonProbeNotReady {
 			// Never accept canDialUnix while another OFD holds the startup lock:
 			// MultiDaemon binds the Unix socket before TLS setup finishes, and a
 			// dying child's parent reads the failure log tail before unlocking.
-			acquired, retryable, flockErr = tryFlockExclusive(f)
+			acquired, retryable, flockErr := tryFlockExclusive(f)
 			if acquired {
 				return f, false, nil
 			}
@@ -3560,6 +3539,17 @@ func acquireDaemonAutoStartLockWithProbe(
 				}
 				return nil, false, fmt.Errorf("acquire daemon auto-start lock %s: %w", lockPath, flockErr)
 			}
+		}
+
+		select {
+		case <-ctx.Done():
+			_ = f.Close()
+			prefix := "canceled waiting for auto-started daemon"
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				prefix = "timed out waiting for auto-started daemon"
+			}
+			return nil, false, formatDaemonAutoStartErr(prefix, sockPath, logPath, nil, ctx.Err())
+		case <-ticker.C:
 		}
 	}
 }
