@@ -523,6 +523,8 @@ type MultiDaemon struct {
 
 	storageTrendMu             sync.Mutex
 	lastStorageTrend           time.Time
+	storageHygieneSemMu        sync.Mutex
+	storageHygieneSem          chan struct{}                                       // lazy daemon-scoped limiter; permits held until task returns
 	storageHygieneScanTimeout  time.Duration                                       // optional test override; defaults to storageTrendScanTimeout
 	storageHygienePerDBTimeout time.Duration                                       // optional test override; defaults to storageTrendPerDBTimeout
 	storageHygieneWorkers      int                                                 // optional test override; defaults to storageTrendDefaultWorkers
@@ -1508,6 +1510,18 @@ type fleetHygieneScanTask struct {
 	run        func(scanCtx, dbCtx context.Context) telemetry.DBStorageHygiene
 }
 
+func (m *MultiDaemon) storageHygieneSemaphore(workers int) chan struct{} {
+	if workers <= 0 {
+		workers = storageTrendDefaultWorkers
+	}
+	m.storageHygieneSemMu.Lock()
+	defer m.storageHygieneSemMu.Unlock()
+	if m.storageHygieneSem == nil {
+		m.storageHygieneSem = make(chan struct{}, workers)
+	}
+	return m.storageHygieneSem
+}
+
 // StorageWatchdogSummary is a lightweight, non-blocking snapshot of the latest
 // cached storage hygiene watchdog state merged with live process VMA/FD checks.
 type StorageWatchdogSummary struct {
@@ -2050,21 +2064,39 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 	}
 
 	if len(tasks) > 0 {
-		if workers > len(tasks) {
-			workers = len(tasks)
+		sem := m.storageHygieneSemaphore(workers)
+		spawned := cap(sem)
+		if spawned > len(tasks) {
+			spawned = len(tasks)
 		}
+		dispatchCtx, cancelDispatch := context.WithCancel(scanCtx)
+		defer cancelDispatch()
+
 		var nextIdx atomic.Int64
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := 0; w < workers; w++ {
+		var remaining atomic.Int64
+		remaining.Store(int64(spawned))
+		done := make(chan struct{})
+		for w := 0; w < spawned; w++ {
 			go func() {
-				defer wg.Done()
+				defer func() {
+					if remaining.Add(-1) == 0 {
+						close(done)
+					}
+				}()
 				for {
-					if scanCtx.Err() != nil {
+					select {
+					case sem <- struct{}{}:
+					case <-dispatchCtx.Done():
+						return
+					}
+					if dispatchCtx.Err() != nil {
+						<-sem
 						return
 					}
 					idx := int(nextIdx.Add(1) - 1)
 					if idx >= len(tasks) {
+						<-sem
+						cancelDispatch()
 						return
 					}
 					dbCtx, dbCancel := context.WithTimeout(scanCtx, perDBTimeout)
@@ -2074,14 +2106,10 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 					dbs[idx] = res
 					completed[idx] = true
 					resultsMu.Unlock()
+					<-sem
 				}
 			}()
 		}
-		done := make(chan struct{})
-		go func() {
-			wg.Wait()
-			close(done)
-		}()
 		select {
 		case <-done:
 		case <-scanCtx.Done():

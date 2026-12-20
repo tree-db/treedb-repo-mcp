@@ -408,3 +408,146 @@ func TestMultiDaemon_CollectFleetStorageHygiene_CancellationRecordsPartialAndExi
 		t.Fatalf("expected partial warning for org/fast, got %+v", summary)
 	}
 }
+
+func TestMultiDaemon_CollectFleetStorageHygiene_RepeatedCanceledScansBoundAggregateWorkers(t *testing.T) {
+	md := newTestMultiDaemonForStorageTrends(t)
+	md.storageHygieneWorkers = 2
+	md.storageHygieneScanTimeout = 50 * time.Millisecond
+
+	var active atomic.Int64
+	var maxActive atomic.Int64
+	var enteredTotal atomic.Int64
+	recordMax := func(cur int64) {
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				return
+			}
+		}
+	}
+
+	bothBlocked := make(chan struct{})
+	releaseBlocked := make(chan struct{})
+	var bothOnce atomic.Bool
+	allExited := make(chan struct{})
+	var exited atomic.Int64
+
+	md.storageHygieneTasksHook = func(_ []fleetHygieneScanTask) []fleetHygieneScanTask {
+		return []fleetHygieneScanTask{
+			{
+				target:     "org/stalled-1",
+				databaseID: "repo:org/stalled-1",
+				run: func(_, _ context.Context) telemetry.DBStorageHygiene {
+					cur := active.Add(1)
+					recordMax(cur)
+					if enteredTotal.Add(1) == 2 && bothOnce.CompareAndSwap(false, true) {
+						close(bothBlocked)
+					}
+					<-releaseBlocked
+					active.Add(-1)
+					if exited.Add(1) == 2 {
+						close(allExited)
+					}
+					return telemetry.DBStorageHygiene{Target: "org/stalled-1", DatabaseID: "repo:org/stalled-1"}
+				},
+			},
+			{
+				target:     "org/stalled-2",
+				databaseID: "repo:org/stalled-2",
+				run: func(_, _ context.Context) telemetry.DBStorageHygiene {
+					cur := active.Add(1)
+					recordMax(cur)
+					if enteredTotal.Add(1) == 2 && bothOnce.CompareAndSwap(false, true) {
+						close(bothBlocked)
+					}
+					<-releaseBlocked
+					active.Add(-1)
+					if exited.Add(1) == 2 {
+						close(allExited)
+					}
+					return telemetry.DBStorageHygiene{Target: "org/stalled-2", DatabaseID: "repo:org/stalled-2"}
+				},
+			},
+		}
+	}
+
+	// First scan occupies both daemon-scoped permits and times out promptly.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	scan1Done := make(chan error, 1)
+	go func() {
+		_, err := md.CollectFleetStorageHygiene(ctx1)
+		scan1Done <- err
+	}()
+	select {
+	case <-bothBlocked:
+	case <-time.After(2 * time.Second):
+		close(releaseBlocked)
+		cancel1()
+		t.Fatal("timed out waiting for initial 2 stalled inspections to occupy permits")
+	}
+	cancel1()
+	if err := <-scan1Done; !errors.Is(err, context.Canceled) {
+		close(releaseBlocked)
+		t.Fatalf("expected scan 1 context.Canceled, got %v", err)
+	}
+
+	// Subsequent scans while the first 2 inspections remain blocked must return
+	// promptly without launching additional concurrent inspections.
+	for i := 0; i < 4; i++ {
+		start := time.Now()
+		_, err := md.CollectFleetStorageHygiene(context.Background())
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			close(releaseBlocked)
+			t.Fatalf("scan %d: expected context.DeadlineExceeded, got %v", i+2, err)
+		}
+		if elapsed > time.Second {
+			close(releaseBlocked)
+			t.Fatalf("scan %d: expected prompt deadline return, took %v", i+2, elapsed)
+		}
+	}
+
+	if got := maxActive.Load(); got != 2 {
+		close(releaseBlocked)
+		t.Fatalf("expected aggregate active inspections bounded at 2 across canceled scans, got maxActive=%d", got)
+	}
+	if got := enteredTotal.Load(); got != 2 {
+		close(releaseBlocked)
+		t.Fatalf("expected no additional inspections to enter while permits were held, got enteredTotal=%d", got)
+	}
+
+	// Release blocked workers and confirm permits are cleanly reclaimed.
+	close(releaseBlocked)
+	select {
+	case <-allExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for released stalled inspections to exit")
+	}
+
+	md.storageHygieneScanTimeout = 5 * time.Second
+	md.storageHygieneTasksHook = func(_ []fleetHygieneScanTask) []fleetHygieneScanTask {
+		return []fleetHygieneScanTask{
+			{
+				target:     "org/recovered-1",
+				databaseID: "repo:org/recovered-1",
+				run: func(_, _ context.Context) telemetry.DBStorageHygiene {
+					return telemetry.DBStorageHygiene{Target: "org/recovered-1", DatabaseID: "repo:org/recovered-1", TotalBytes: 123}
+				},
+			},
+			{
+				target:     "org/recovered-2",
+				databaseID: "repo:org/recovered-2",
+				run: func(_, _ context.Context) telemetry.DBStorageHygiene {
+					return telemetry.DBStorageHygiene{Target: "org/recovered-2", DatabaseID: "repo:org/recovered-2", TotalBytes: 456}
+				},
+			},
+		}
+	}
+	rep, err := md.CollectFleetStorageHygiene(context.Background())
+	if err != nil {
+		t.Fatalf("expected scan after permit recovery to succeed, got %v", err)
+	}
+	if len(rep.Databases) != 2 || rep.TotalBytes != 579 {
+		t.Fatalf("unexpected recovered report: %+v", rep)
+	}
+}
