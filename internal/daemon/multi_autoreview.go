@@ -320,13 +320,15 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 		case <-initTimer.C:
 			m.PollAutoReviewOnce(arCtx)
 		}
-		ticker := time.NewTicker(pollInterval)
-		defer ticker.Stop()
+		gov := m.autoReviewQuotaGovernor()
 		for {
+			nextInterval := gov.EffectivePollInterval(pollInterval)
+			timer := time.NewTimer(nextInterval)
 			select {
 			case <-arCtx.Done():
+				timer.Stop()
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				m.PollAutoReviewOnce(arCtx)
 			}
 		}
@@ -564,6 +566,10 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 
 	// 2. Wildcard org discovery via GitHub Search + REST PR SHA hydration.
 	if cfg.EffectiveOrgDiscovery() {
+		if allowed, reason := m.autoReviewQuotaGovernor().AllowBackgroundPoll(); !allowed {
+			m.logf("[auto-review] pausing org discovery: %s", reason)
+			return submitted
+		}
 		orgs := autoreview.ExtractAllowlistOrgs(cfg.Allowlist)
 		for _, org := range orgs {
 			if ctx.Err() != nil {
@@ -702,6 +708,18 @@ func (m *MultiDaemon) autoReviewAPIClient() (string, *http.Client, string) {
 	return apiBase, client, resolveAutoReviewGitHubToken()
 }
 
+func (m *MultiDaemon) autoReviewQuotaGovernor() *autoreview.GitHubQuotaGovernor {
+	if m == nil {
+		return nil
+	}
+	m.autoReviewMu.Lock()
+	defer m.autoReviewMu.Unlock()
+	if m.autoReviewQuota == nil {
+		m.autoReviewQuota = autoreview.NewGitHubQuotaGovernor()
+	}
+	return m.autoReviewQuota
+}
+
 func (m *MultiDaemon) autoReviewETags() *autoreview.ETagCache {
 	m.autoReviewMu.Lock()
 	defer m.autoReviewMu.Unlock()
@@ -712,6 +730,10 @@ func (m *MultiDaemon) autoReviewETags() *autoreview.ETagCache {
 }
 
 func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, int, error) {
+	gov := m.autoReviewQuotaGovernor()
+	if until, limited := gov.BackoffUntil(); limited {
+		return nil, http.StatusTooManyRequests, fmt.Errorf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339))
+	}
 	apiBase, baseClient, token := m.autoReviewAPIClient()
 	originU, originErr := url.Parse(apiBase)
 	copied := *baseClient
@@ -756,6 +778,7 @@ func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, i
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotModified && hasCachedETag {
+		gov.Observe(resp.StatusCode, resp.Header, "")
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return cachedBody, http.StatusOK, nil
 	}
@@ -764,8 +787,10 @@ func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, i
 		return nil, resp.StatusCode, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		gov.Observe(resp.StatusCode, resp.Header, string(body))
 		return body, resp.StatusCode, fmt.Errorf("github GET %s returned HTTP %d", rawURL, resp.StatusCode)
 	}
+	gov.Observe(resp.StatusCode, resp.Header, "")
 	if resp.StatusCode == http.StatusOK {
 		if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
 			etagCache.Put(token, rawURL, etag, body)

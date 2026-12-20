@@ -84,7 +84,8 @@ type MultiStatusReport struct {
 	DefaultRepo   string                  `json:"default_repo,omitempty"`
 	RepoCount     int                     `json:"repo_count"`
 	OverallHealth string                  `json:"overall_health"` // "green", "syncing", "stale", "error"
-	BackfillQueue []string                `json:"backfill_queue,omitempty"`
+	BackfillQueue []string                        `json:"backfill_queue,omitempty"`
+	GitHubQuota   *autoreview.GitHubQuotaSnapshot `json:"github_quota,omitempty"`
 	Summaries     []RepoSummary           `json:"summaries"`
 	Repos         map[string]StatusReport `json:"repos"`
 }
@@ -549,6 +550,7 @@ type MultiDaemon struct {
 	autoReviewRunner     autoreview.Runner
 	autoReviewPoster     autoreview.Poster
 	autoReviewETagCache  *autoreview.ETagCache
+	autoReviewQuota      *autoreview.GitHubQuotaGovernor
 	autoReviewHydrated   map[string]autoReviewHydratedEntry
 
 	nowFn func() time.Time // optional test hook; defaults to time.Now().UTC()
@@ -3153,8 +3155,13 @@ func (m *MultiDaemon) MultiStatusWithQueries24h(q24Map map[string]int) MultiStat
 		}(i, r)
 	}
 	wg.Wait()
+	var ghQuota *autoreview.GitHubQuotaSnapshot
+	if snap, ok := m.autoReviewQuotaGovernor().Snapshot(); ok {
+		ghQuota = &snap
+	}
 	return MultiStatusReport{
 		MultiRepo:     true,
+		GitHubQuota:   ghQuota,
 		SocketPath:    m.socketPath,
 		HTTPAddr:      m.httpAddr,
 		DefaultRepo:   m.DefaultRepo(),
