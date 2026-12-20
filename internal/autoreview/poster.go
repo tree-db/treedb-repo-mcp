@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,11 +48,24 @@ var ErrDedupPaginationExhausted = errors.New("autoreview: github dedup paginatio
 
 // GitHubAPIError represents a non-2xx GitHub REST API response.
 type GitHubAPIError struct {
-	Method     string
-	URL        string
-	StatusCode int
-	Message    string
-	RetryAfter string
+	Method         string
+	URL            string
+	StatusCode     int
+	Message        string
+	RetryAfter     string
+	IsRateLimited  bool
+	RateLimitReset time.Time
+}
+
+// IsGitHubRateLimitError reports whether err represents a GitHub REST API
+// rate-limit response (HTTP 429 or HTTP 403 rate-limit exhaustion) or an active
+// local backoff window, returning the reset deadline if known.
+func IsGitHubRateLimitError(err error) (time.Time, bool) {
+	var apiErr *GitHubAPIError
+	if !errors.As(err, &apiErr) || apiErr == nil || !apiErr.IsRateLimited {
+		return time.Time{}, false
+	}
+	return apiErr.RateLimitReset, true
 }
 
 func (e *GitHubAPIError) Error() string {
@@ -122,9 +136,11 @@ type GitHubPoster struct {
 	UserAgent      string
 	TrustedAuthors []string // optional configured GitHub login(s) trusted to own dedup markers; defaults to GET /user login for Token
 
-	mu            sync.Mutex
-	resolvedLogin string
-	loginResolved bool
+	mu             sync.Mutex
+	resolvedLogin  string
+	loginResolved  bool
+	rateLimitUntil time.Time
+	nowFn          func() time.Time
 }
 
 type reviewMarkerPayload struct {
@@ -685,7 +701,103 @@ func (p *GitHubPoster) clientForRequest(hasToken bool) *http.Client {
 	return &copied
 }
 
+const (
+	minRateLimitBackoff = 15 * time.Second
+	maxRateLimitBackoff = 65 * time.Minute
+	defaultRateLimitGap = 60 * time.Second
+)
+
+func (p *GitHubPoster) now() time.Time {
+	if p != nil && p.nowFn != nil {
+		return p.nowFn()
+	}
+	return time.Now()
+}
+
+func (p *GitHubPoster) activeRateLimitUntil() (time.Time, bool) {
+	if p == nil {
+		return time.Time{}, false
+	}
+	now := p.now()
+	p.mu.Lock()
+	until := p.rateLimitUntil
+	p.mu.Unlock()
+	if !until.IsZero() && now.Before(until) {
+		return until, true
+	}
+	return time.Time{}, false
+}
+
+func parseGitHubRateLimitReset(now time.Time, hdr http.Header) time.Time {
+	if hdr != nil {
+		if ra := strings.TrimSpace(hdr.Get("Retry-After")); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+				return clampRateLimitUntil(now, now.Add(time.Duration(secs)*time.Second))
+			}
+			if t, err := http.ParseTime(ra); err == nil && t.After(now) {
+				return clampRateLimitUntil(now, t)
+			}
+		}
+		if rs := strings.TrimSpace(hdr.Get("X-RateLimit-Reset")); rs != "" {
+			if epoch, err := strconv.ParseInt(rs, 10, 64); err == nil && epoch > 0 {
+				return clampRateLimitUntil(now, time.Unix(epoch, 0).Add(2*time.Second))
+			}
+		}
+	}
+	return now.Add(defaultRateLimitGap)
+}
+
+func clampRateLimitUntil(now, candidate time.Time) time.Time {
+	if candidate.Before(now.Add(minRateLimitBackoff)) {
+		return now.Add(minRateLimitBackoff)
+	}
+	if candidate.After(now.Add(maxRateLimitBackoff)) {
+		return now.Add(maxRateLimitBackoff)
+	}
+	return candidate
+}
+
+func isRateLimitResponse(status int, hdr http.Header, msg string) bool {
+	if status == http.StatusTooManyRequests {
+		return true
+	}
+	if status != http.StatusForbidden {
+		return false
+	}
+	if hdr != nil {
+		if strings.TrimSpace(hdr.Get("X-RateLimit-Remaining")) == "0" {
+			return true
+		}
+		if strings.TrimSpace(hdr.Get("Retry-After")) != "" {
+			return true
+		}
+	}
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "rate limit") || strings.Contains(low, "secondary rate")
+}
+
+func (p *GitHubPoster) recordRateLimit(until time.Time) {
+	if p == nil || until.IsZero() {
+		return
+	}
+	p.mu.Lock()
+	if until.After(p.rateLimitUntil) {
+		p.rateLimitUntil = until
+	}
+	p.mu.Unlock()
+}
+
 func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payload []byte) ([]byte, http.Header, int, error) {
+	if until, limited := p.activeRateLimitUntil(); limited {
+		return nil, nil, http.StatusTooManyRequests, &GitHubAPIError{
+			Method:         method,
+			URL:            sanitizeURLForErr(rawURL),
+			StatusCode:     http.StatusTooManyRequests,
+			IsRateLimited:  true,
+			RateLimitReset: until,
+			Message:        fmt.Sprintf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339)),
+		}
+	}
 	req, err := p.newRequest(ctx, method, rawURL, payload)
 	if err != nil {
 		return nil, nil, 0, err
@@ -705,12 +817,19 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 		return nil, resp.Header, resp.StatusCode, fmt.Errorf("autoreview: read github response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := extractGitHubErrorMessage(respBody)
 		apiErr := &GitHubAPIError{
 			Method:     method,
 			URL:        sanitizeURLForErr(rawURL),
 			StatusCode: resp.StatusCode,
-			Message:    extractGitHubErrorMessage(respBody),
+			Message:    msg,
 			RetryAfter: strings.TrimSpace(resp.Header.Get("Retry-After")),
+		}
+		if isRateLimitResponse(resp.StatusCode, resp.Header, msg) {
+			until := parseGitHubRateLimitReset(p.now(), resp.Header)
+			p.recordRateLimit(until)
+			apiErr.IsRateLimited = true
+			apiErr.RateLimitReset = until
 		}
 		return respBody, resp.Header, resp.StatusCode, apiErr
 	}
