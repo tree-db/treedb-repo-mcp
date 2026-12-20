@@ -7782,12 +7782,12 @@ func TestPRGateWatcher_FilteredWaiterDoesNotMarkDeliveredOrSuppressPiggyback(t *
 	// Wait briefly until the filtered waiter subscription is registered.
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		if svc.HasActiveWatchSubscriberForSession(sessID, repo) {
+		if svc.broker.StreamCount("agent-flt") > 0 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if !svc.HasActiveWatchSubscriberForSession(sessID, repo) {
+	if svc.broker.StreamCount("agent-flt") == 0 {
 		t.Fatal("filtered waiter subscription did not register")
 	}
 

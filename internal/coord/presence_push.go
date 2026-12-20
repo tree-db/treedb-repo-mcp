@@ -587,12 +587,18 @@ func (b *pushBroker) SubscribeSession(mcpSessionID, agentID, transport, sessionI
 }
 
 func (b *pushBroker) SubscribeSessionWithReplay(mcpSessionID, agentID, transport, sessionID, host, repo string, deliverUnread bool, afterID string, serverBindSeq uint64, nowUnix int64) (*PushSubscription, func() (finalAgentID, finalAgentLower, finalSessionID string)) {
+	return b.subscribeSessionWithOptions(mcpSessionID, agentID, transport, sessionID, host, repo, deliverUnread, afterID, "", "", serverBindSeq, nowUnix)
+}
+
+func (b *pushBroker) subscribeSessionWithOptions(mcpSessionID, agentID, transport, sessionID, host, repo string, deliverUnread bool, afterID, threadID, priority string, serverBindSeq uint64, nowUnix int64) (*PushSubscription, func() (finalAgentID, finalAgentLower, finalSessionID string)) {
 	trimmedAgent := trimRunes(agentID, 120)
 	agentLow := strings.ToLower(trimmedAgent)
 	trimmedMCPSess := trimRunes(mcpSessionID, 120)
 	mcpSessLow := strings.ToLower(trimmedMCPSess)
 	trimmedSess := trimRunes(sessionID, 120)
 	trimmedAfter := strings.TrimSpace(afterID)
+	threadLow := strings.ToLower(strings.TrimSpace(threadID))
+	prioLow := strings.ToLower(strings.TrimSpace(priority))
 	if transport == "" {
 		transport = "sse"
 	}
@@ -611,6 +617,8 @@ func (b *pushBroker) SubscribeSessionWithReplay(mcpSessionID, agentID, transport
 			ServerBindSeq:   serverBindSeq,
 			DeliverUnread:   deliverUnread,
 			AfterID:         trimmedAfter,
+			ThreadID:        threadLow,
+			Priority:        prioLow,
 			Ch:              ch,
 		}, func() (string, string, string) { return trimmedAgent, agentLow, trimmedSess }
 	}
@@ -629,6 +637,8 @@ func (b *pushBroker) SubscribeSessionWithReplay(mcpSessionID, agentID, transport
 		ServerBindSeq:   serverBindSeq,
 		DeliverUnread:   deliverUnread,
 		AfterID:         trimmedAfter,
+		ThreadID:        threadLow,
+		Priority:        prioLow,
 		Ch:              make(chan MessageRecord, 32),
 	}
 	if agentLow != "" {
@@ -1353,6 +1363,9 @@ func (b *pushBroker) HasActiveWatchForRepo(agentLower, sessionLower string, alia
 		if sub == nil || !transportSuppressesPiggyback(sub.Transport) {
 			return false
 		}
+		if sub.ThreadID != "" || sub.Priority != "" {
+			return false
+		}
 		if repoLow == "" || strings.TrimSpace(sub.Repo) == "" {
 			return true
 		}
@@ -1711,13 +1724,7 @@ func (s *Service) SubscribeSessionWithOptions(opts SubscribeSessionOptions) (*Pu
 	}
 	canonRepo := trimRunes(s.canonicalizeRepo(opts.Repo), 160)
 	now := s.now()
-	sub, rawUnsub := s.broker.SubscribeSessionWithReplay(mcpSess, aid, opts.Transport, sid, opts.Host, canonRepo, deliverUnread, opts.AfterID, opts.ServerBindSeq, now.Unix())
-	if tLow, pLow := strings.ToLower(strings.TrimSpace(opts.ThreadID)), strings.ToLower(strings.TrimSpace(opts.Priority)); tLow != "" || pLow != "" {
-		s.broker.mu.Lock()
-		sub.ThreadID = tLow
-		sub.Priority = pLow
-		s.broker.mu.Unlock()
-	}
+	sub, rawUnsub := s.broker.subscribeSessionWithOptions(mcpSess, aid, opts.Transport, sid, opts.Host, canonRepo, deliverUnread, opts.AfterID, opts.ThreadID, opts.Priority, opts.ServerBindSeq, now.Unix())
 	if aid != "" {
 		if s.presence != nil && isCanonicalSessionID(sid) {
 			s.presence.msgSeq.Add(1)
@@ -1782,6 +1789,9 @@ func (b *pushBroker) HasActiveWatchForSession(sessionLower, repo string) bool {
 	repoLow := strings.ToLower(strings.TrimSpace(repo))
 	subMatches := func(sub *PushSubscription) bool {
 		if sub == nil || !transportSuppressesPiggyback(sub.Transport) {
+			return false
+		}
+		if sub.ThreadID != "" || sub.Priority != "" {
 			return false
 		}
 		if repoLow == "" || strings.TrimSpace(sub.Repo) == "" {

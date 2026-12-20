@@ -390,3 +390,79 @@ func TestPRGateMCPTool_UnwatchExplicitEmptySessionRemovesSessionlessWatch(t *tes
 		t.Fatalf("expected only canonical session watch remaining, got %+v", stRes.Watch.Subscribers)
 	}
 }
+
+func TestPRGateMCPTool_FilteredWaiterStillReceivesOfflineNudge(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		RepoDir:    tmp,
+		DataDir:    filepath.Join(tmp, "db"),
+		GitHubRepo: "tree-db/treedb-repo-mcp",
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := New(st, nil)
+	coordSvc, err := srv.activeCoord()
+	if err != nil {
+		t.Fatalf("srv.activeCoord: %v", err)
+	}
+
+	// Register a filtered long-poll waiter for an unrelated thread/priority.
+	_, unsubThread, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
+		AgentID:   "agent-fw",
+		Transport: "watch",
+		SessionID: "session-fw-0001",
+		Repo:      "tree-db/treedb-repo-mcp",
+		ThreadID:  "unrelated-thread",
+	})
+	if err != nil {
+		t.Fatalf("SubscribeSessionWithOptions(thread): %v", err)
+	}
+	defer unsubThread()
+
+	_, unsubPrio, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
+		AgentID:   "agent-fwp",
+		Transport: "watch",
+		SessionID: "session-fwp-0001",
+		Repo:      "tree-db/treedb-repo-mcp",
+		Priority:  "urgent",
+	})
+	if err != nil {
+		t.Fatalf("SubscribeSessionWithOptions(priority): %v", err)
+	}
+	defer unsubPrio()
+
+	for _, tc := range []struct {
+		agent string
+		sess  string
+		pr    int
+	}{
+		{agent: "agent-fw", sess: "session-fw-0001", pr: 666},
+		{agent: "agent-fwp", sess: "session-fwp-0001", pr: 667},
+	} {
+		req, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "pr_gate",
+				"arguments": map[string]any{
+					"action":     "watch",
+					"repo":       "tree-db/treedb-repo-mcp",
+					"pr":         tc.pr,
+					"agent_id":   tc.agent,
+					"session_id": tc.sess,
+				},
+			},
+		})
+		httpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(req))
+		httpReq.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httpReq)
+		if !strings.Contains(rec.Body.String(), "WATCHER OFFLINE") {
+			t.Fatalf("expected filtered waiter (%s/%s) to still receive offline nudge, got: %s", tc.agent, tc.sess, rec.Body.String())
+		}
+	}
+}
