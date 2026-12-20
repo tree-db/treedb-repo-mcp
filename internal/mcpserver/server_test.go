@@ -2159,6 +2159,64 @@ func TestRunStdioProxy_ConcurrentAutoStartSymlinkAncestorMissingDir(t *testing.T
 	}
 }
 
+func TestRunStdioProxy_LockOpenFailureFailsClosed(t *testing.T) {
+	runCase := func(t *testing.T, setup func(lockPath string)) {
+		t.Helper()
+		dir, err := os.MkdirTemp("", "tmcp442-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+		sockPath := filepath.Join(dir, "daemon.sock")
+		canon := config.CanonicalPath(sockPath)
+		sum := sha256.Sum256([]byte(canon))
+		lockPath := filepath.Join(filepath.Dir(canon), filepath.Base(canon)+"-"+hex.EncodeToString(sum[:6])+".autostart.lock")
+		setup(lockPath)
+
+		sentinel := filepath.Join(dir, "spawned.txt")
+		t.Setenv("TREEDB_MCP_442_HELPER", "sentinel")
+		t.Setenv("TREEDB_MCP_442_HELPER_SENTINEL", sentinel)
+
+		err = mcpserver.RunStdioProxyWithProfile(
+			context.Background(),
+			sockPath,
+			[]string{"-test.run=^TestAutoStartDaemonHelper$"},
+			bytes.NewReader(nil),
+			&bytes.Buffer{},
+			mcpserver.ProfileFull,
+		)
+		if err == nil {
+			t.Fatalf("expected lock open failure for %s, got nil", lockPath)
+		}
+		if !strings.Contains(err.Error(), lockPath) {
+			t.Fatalf("expected error to mention lock path %q, got: %v", lockPath, err)
+		}
+		if _, statErr := os.Stat(sentinel); !os.IsNotExist(statErr) {
+			t.Fatalf("expected daemon not to be spawned when lock open fails, stat err=%v", statErr)
+		}
+	}
+
+	t.Run("directory_at_lock_path", func(t *testing.T) {
+		runCase(t, func(lockPath string) {
+			if err := os.Mkdir(lockPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	t.Run("read_only_lock_file", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores 0400 write permission check")
+		}
+		runCase(t, func(lockPath string) {
+			if err := os.WriteFile(lockPath, nil, 0o400); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+}
+
 func TestRunStdioProxy_AutoStartTimeoutIncludesLogPathAndOutput(t *testing.T) {
 	dir, err := os.MkdirTemp("", "tmcp442-*")
 	if err != nil {

@@ -4,6 +4,7 @@ package mcpserver
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
@@ -57,24 +58,34 @@ func tryFlockShared(f *os.File) (acquired bool, retryable bool, err error) {
 	return false, false, err
 }
 
+func isFlockUnsupported(err error) bool {
+	return errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS)
+}
+
 // withAutoStartReadLock invokes fn while holding a non-blocking shared flock
 // on lockPath so concurrent readiness probes never contend with each other,
 // while any exclusive startup LOCK_EX blocks readiness probes and returns false.
-// Missing lock files or unsupported filesystems invoke fn directly so legacy
-// or externally started daemons remain dialable immediately.
-func withAutoStartReadLock(lockPath string, fn func() bool) bool {
+// Missing lock files and filesystems that explicitly do not support flock
+// invoke fn directly so legacy or externally started daemons remain dialable.
+func withAutoStartReadLock(lockPath string, fn func() bool) (bool, error) {
 	f, err := os.OpenFile(lockPath, os.O_RDONLY, 0)
 	if err != nil {
-		return fn()
+		if errors.Is(err, os.ErrNotExist) {
+			return fn(), nil
+		}
+		return false, fmt.Errorf("open daemon auto-start lock %s: %w", lockPath, err)
 	}
 	defer f.Close()
-	acquired, retryable, _ := tryFlockShared(f)
+	acquired, retryable, flockErr := tryFlockShared(f)
 	if acquired {
 		defer unlockFlock(f)
-		return fn()
+		return fn(), nil
 	}
 	if retryable {
-		return false
+		return false, nil
 	}
-	return fn()
+	if isFlockUnsupported(flockErr) {
+		return fn(), nil
+	}
+	return false, fmt.Errorf("lock daemon auto-start lock %s: %w", lockPath, flockErr)
 }

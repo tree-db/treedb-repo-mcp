@@ -17,6 +17,10 @@ func tryFlockExclusive(_ *os.File) (acquired bool, retryable bool, err error) {
 
 func unlockFlock(_ *os.File) {}
 
-func withAutoStartReadLock(_ string, fn func() bool) bool {
-	return fn()
+func isFlockUnsupported(_ error) bool {
+	return true
+}
+
+func withAutoStartReadLock(_ string, fn func() bool) (bool, error) {
+	return fn(), nil
 }
