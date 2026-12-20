@@ -4,12 +4,13 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"io"
 	"net/http"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/buger/jsonparser"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
@@ -18,30 +19,92 @@ import (
 const maxGitHubWebhookBodyBytes = 1 << 20 // 1 MiB
 
 type githubWebhookPRPayload struct {
-	Action     string `json:"action"`
-	Number     int    `json:"number"`
-	Repository struct {
-		FullName string `json:"full_name"`
-	} `json:"repository"`
-	PullRequest struct {
-		Number    int    `json:"number"`
-		Title     string `json:"title"`
-		Body      string `json:"body"`
-		HTMLURL   string `json:"html_url"`
-		Draft     bool   `json:"draft"`
-		CreatedAt string `json:"created_at"`
-		UpdatedAt string `json:"updated_at"`
-		Head      struct {
-			SHA string `json:"sha"`
-		} `json:"head"`
-		Base struct {
-			SHA string `json:"sha"`
-		} `json:"base"`
-		User struct {
-			Login string `json:"login"`
-			Type  string `json:"type"`
-		} `json:"user"`
-	} `json:"pull_request"`
+	Action   string
+	Number   int
+	RepoFull string
+	PRNumber int
+	Title    string
+	Body     string
+	HTMLURL  string
+	Draft    bool
+	Created  string
+	Updated  string
+	HeadSHA  string
+	BaseSHA  string
+	Author   string
+	UserType string
+}
+
+func decodeGitHubWebhookPRPayload(body []byte) (githubWebhookPRPayload, error) {
+	var p githubWebhookPRPayload
+	var scratch []byte
+	err := jsoncodec.DecodeObject(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "action":
+			p.Action, fErr = jsoncodec.String(val, dt, &scratch)
+		case "number":
+			p.Number, fErr = jsoncodec.Int(val, dt)
+		case "repository":
+			if dt == jsonparser.Object {
+				if fullName, gErr := jsonparser.GetString(val, "full_name"); gErr == nil {
+					p.RepoFull = fullName
+				}
+			}
+		case "pull_request":
+			if dt == jsonparser.Object {
+				fErr = jsoncodec.DecodeObject(val, func(pk, pv []byte, pdt jsonparser.ValueType) error {
+					var pErr error
+					switch string(pk) {
+					case "number":
+						p.PRNumber, pErr = jsoncodec.Int(pv, pdt)
+					case "title":
+						p.Title, pErr = jsoncodec.String(pv, pdt, &scratch)
+					case "body":
+						if pdt != jsonparser.Null {
+							p.Body, pErr = jsoncodec.String(pv, pdt, &scratch)
+						}
+					case "html_url":
+						p.HTMLURL, pErr = jsoncodec.String(pv, pdt, &scratch)
+					case "draft":
+						p.Draft, pErr = jsoncodec.Bool(pv, pdt)
+					case "created_at":
+						if pdt != jsonparser.Null {
+							p.Created, pErr = jsoncodec.String(pv, pdt, &scratch)
+						}
+					case "updated_at":
+						if pdt != jsonparser.Null {
+							p.Updated, pErr = jsoncodec.String(pv, pdt, &scratch)
+						}
+					case "head":
+						if pdt == jsonparser.Object {
+							if sha, gErr := jsonparser.GetString(pv, "sha"); gErr == nil {
+								p.HeadSHA = sha
+							}
+						}
+					case "base":
+						if pdt == jsonparser.Object {
+							if sha, gErr := jsonparser.GetString(pv, "sha"); gErr == nil {
+								p.BaseSHA = sha
+							}
+						}
+					case "user":
+						if pdt == jsonparser.Object {
+							if login, gErr := jsonparser.GetString(pv, "login"); gErr == nil {
+								p.Author = login
+							}
+							if utype, gErr := jsonparser.GetString(pv, "type"); gErr == nil {
+								p.UserType = utype
+							}
+						}
+					}
+					return pErr
+				})
+			}
+		}
+		return fErr
+	})
+	return p, err
 }
 
 func verifyGitHubWebhookSignature(secret string, body []byte, sigHeader string) bool {
@@ -123,8 +186,8 @@ func (m *MultiDaemon) handleGitHubWebhook(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	var payload githubWebhookPRPayload
-	if err := json.Unmarshal(body, &payload); err != nil {
+	payload, err := decodeGitHubWebhookPRPayload(body)
+	if err != nil {
 		writeWebhookJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid pull_request JSON payload"})
 		return
 	}
@@ -133,13 +196,13 @@ func (m *MultiDaemon) handleGitHubWebhook(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	normRepo := autoreview.NormalizeRepoPattern(payload.Repository.FullName)
+	normRepo := autoreview.NormalizeRepoPattern(payload.RepoFull)
 	prNumber := payload.Number
 	if prNumber <= 0 {
-		prNumber = payload.PullRequest.Number
+		prNumber = payload.PRNumber
 	}
-	headSHA := strings.TrimSpace(payload.PullRequest.Head.SHA)
-	baseSHA := strings.TrimSpace(payload.PullRequest.Base.SHA)
+	headSHA := strings.TrimSpace(payload.HeadSHA)
+	baseSHA := strings.TrimSpace(payload.BaseSHA)
 	if normRepo == "" || !strings.Contains(normRepo, "/") || prNumber <= 0 || headSHA == "" {
 		writeWebhookJSON(w, http.StatusBadRequest, map[string]string{"error": "pull_request payload missing repo, number, or head.sha"})
 		return
@@ -150,8 +213,8 @@ func (m *MultiDaemon) handleGitHubWebhook(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	author := strings.TrimSpace(payload.PullRequest.User.Login)
-	isBot := strings.EqualFold(strings.TrimSpace(payload.PullRequest.User.Type), "Bot") ||
+	author := strings.TrimSpace(payload.Author)
+	isBot := strings.EqualFold(strings.TrimSpace(payload.UserType), "Bot") ||
 		strings.HasSuffix(strings.ToLower(author), "[bot]")
 
 	cand := autoreview.PRCandidate{
@@ -159,17 +222,17 @@ func (m *MultiDaemon) handleGitHubWebhook(w http.ResponseWriter, r *http.Request
 		PRNumber: prNumber,
 		BaseSHA:  baseSHA,
 		HeadSHA:  headSHA,
-		PRTitle:  strings.TrimSpace(payload.PullRequest.Title),
-		PRBody:   payload.PullRequest.Body,
+		PRTitle:  strings.TrimSpace(payload.Title),
+		PRBody:   payload.Body,
 		PRAuthor: author,
-		PRURL:    strings.TrimSpace(payload.PullRequest.HTMLURL),
-		IsDraft:  payload.PullRequest.Draft,
+		PRURL:    strings.TrimSpace(payload.HTMLURL),
+		IsDraft:  payload.Draft,
 		IsBot:    isBot,
 	}
-	if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(payload.PullRequest.CreatedAt)); err == nil {
+	if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(payload.Created)); err == nil {
 		cand.CreatedAt = ts
 	}
-	if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(payload.PullRequest.UpdatedAt)); err == nil {
+	if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(payload.Updated)); err == nil {
 		cand.UpdatedAt = ts
 	}
 
