@@ -1391,6 +1391,18 @@ func messageMatchesIdentity(rec MessageRecord, canonSessionLower string, aliasLo
 	return false
 }
 
+// messageMatchesSessionRequest enforces explicit canonical session matching for
+// session-pinned messages (e.g. pr_gate notifications) so sessionless callers
+// sharing an agent_id neither read nor count another session's pinned messages.
+func messageMatchesSessionRequest(rec MessageRecord, explicitReqSess, canonSessionLower string, aliasLowers map[string]struct{}) bool {
+	if targetSess := strings.ToLower(strings.TrimSpace(rec.ToSessionID)); targetSess != "" {
+		if explicitReqSess == "" || explicitReqSess != targetSess {
+			return false
+		}
+	}
+	return messageMatchesIdentity(rec, canonSessionLower, aliasLowers)
+}
+
 func isUnreadForIdentity(rec MessageRecord, canonSessionLower string, aliasLowers map[string]struct{}) bool {
 	if len(aliasLowers) == 0 && canonSessionLower == "" {
 		return rec.AckCount == 0
@@ -1507,12 +1519,7 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
 			continue
 		}
-		if targetSess := strings.ToLower(strings.TrimSpace(rec.ToSessionID)); targetSess != "" {
-			if explicitReqSess == "" || explicitReqSess != targetSess {
-				continue
-			}
-		}
-		if !messageMatchesIdentity(rec, canonSessionLower, aliasLowers) {
+		if !messageMatchesSessionRequest(rec, explicitReqSess, canonSessionLower, aliasLowers) {
 			continue
 		}
 		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {
@@ -1564,6 +1571,10 @@ func (s *Service) countUnreadForSessionLocked(agentID, sessionID string, nowUnix
 		return 0
 	}
 	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, sessionID)
+	explicitReqSess := ""
+	if isCanonicalSessionID(sessionID) {
+		explicitReqSess = strings.ToLower(strings.TrimSpace(sessionID))
+	}
 	count := 0
 	var candidates []MessageRecord
 	if ids, ok := s.findMessageIDsForIdentityLocked(aliasLowers, canonSessionLower); ok {
@@ -1582,7 +1593,7 @@ func (s *Service) countUnreadForSessionLocked(agentID, sessionID string, nowUnix
 		if rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
 			continue
 		}
-		if messageMatchesIdentity(rec, canonSessionLower, aliasLowers) && isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
+		if messageMatchesSessionRequest(rec, explicitReqSess, canonSessionLower, aliasLowers) && isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
 			count++
 		}
 	}

@@ -546,3 +546,121 @@ func TestPRGateTool_RejectsWatchOnReadOnlyServer(t *testing.T) {
 		t.Fatalf("expected watch rejected on read-only server with daemon mode guidance, got: %s", respStr)
 	}
 }
+
+func TestPRGateTool_AliasPrecedenceAndConcurrentAddRepoAliases(t *testing.T) {
+	tmp := t.TempDir()
+	repoA := filepath.Join(tmp, "repoA")
+	repoB := filepath.Join(tmp, "repoB")
+	for _, d := range []string{repoA, repoB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		SocketPath:   filepath.Join(tmp, "multi.sock"),
+		DefaultRepo:  "org/repo-a",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		Defaults:     config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{
+			{
+				Name:       "org/repo-a",
+				GitHubRepo: "gh-a/repo-a",
+				Aliases:    []string{"org/repo-b", "shared-alias"},
+				Path:       repoA,
+				DataDir:    filepath.Join(tmp, "data", "a"),
+				Pinned:     true,
+			},
+			{
+				Name:       "org/repo-b",
+				GitHubRepo: "gh-b/repo-b",
+				Aliases:    []string{"shared-alias"},
+				Path:       repoB,
+				DataDir:    filepath.Join(tmp, "data", "b"),
+				Pinned:     true,
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+	srv, err := mcpserver.NewMultiFromDaemon(md)
+	if err != nil {
+		t.Fatalf("NewMultiFromDaemon: %v", err)
+	}
+
+	callWatch := func(repo string, pr int) (coord.PRGateWatchResult, bool, string) {
+		req, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      pr,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "pr_gate",
+				"arguments": map[string]any{
+					"action":     "watch",
+					"repo":       repo,
+					"pr":         pr,
+					"agent_id":   "agent-prec",
+					"session_id": "session-prec-0001",
+				},
+			},
+		})
+		raw, err := srv.HandleMessage(context.Background(), req)
+		if err != nil {
+			return coord.PRGateWatchResult{}, true, err.Error()
+		}
+		var resp struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		_ = json.Unmarshal(raw, &resp)
+		if resp.Result.IsError || len(resp.Result.Content) == 0 {
+			return coord.PRGateWatchResult{}, true, string(raw)
+		}
+		var res coord.PRGateWatchResult
+		_ = json.Unmarshal([]byte(resp.Result.Content[0].Text), &res)
+		return res, false, ""
+	}
+
+	// 1. Primary name "org/repo-b" beats repo-a's alias "org/repo-b".
+	res, isErr, msg := callWatch("org/repo-b", 10)
+	if isErr || res.Watch.Repo != "gh-b/repo-b" {
+		t.Fatalf("expected primary name org/repo-b -> gh-b/repo-b, got isErr=%v repo=%q msg=%s", isErr, res.Watch.Repo, msg)
+	}
+
+	// 2. Ambiguous alias "shared-alias" must NOT resolve to either repo.
+	if res, isErr, _ := callWatch("shared-alias", 11); !isErr {
+		t.Fatalf("expected ambiguous alias rejected, got %+v", res)
+	}
+
+	// 3. Concurrent AddRepoAliases + pr_gate watch under -race.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			_ = md.AddRepoAliases("org/repo-a", []string{"race-alias-a"})
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		_, _, _ = callWatch("race-alias-a", 100+i)
+	}
+	<-done
+}

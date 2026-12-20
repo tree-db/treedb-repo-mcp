@@ -3602,3 +3602,31 @@ func TestPRGateWatcher_MalformedContinuationPreservesQuotaHeaders(t *testing.T) 
 		t.Fatalf("expected remaining=0 and rate_limited preserved from malformed continuation headers, got %+v", st)
 	}
 }
+
+func TestPRGateWatcher_CountUnreadExcludesPinnedForSessionless(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	sub, unsub, err := svc.SubscribeMessages("lease-agent", "watch", "session-lease-0001", "", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+	_ = drainSub(sub.Ch)
+
+	if err := svc.sendPRGateMessage(ctx, "lease-agent", "session-lease-0001", "tree-db/treedb-repo-mcp", "pr:964", "pr-gate:964", "normal", "subj", `{"event":"pr_gate_update"}`); err != nil {
+		t.Fatalf("sendPRGateMessage: %v", err)
+	}
+
+	nowUnix := time.Now().UTC().Unix()
+	if got := svc.countUnreadForSessionLocked("lease-agent", "", nowUnix); got != 0 {
+		t.Fatalf("expected sessionless unread count to exclude session-pinned pr_gate message, got %d", got)
+	}
+	if got := svc.countUnreadForSessionLocked("lease-agent", "session-lease-0001", nowUnix); got != 1 {
+		t.Fatalf("expected explicit session unread count to include its pinned pr_gate message, got %d", got)
+	}
+	if got := svc.countUnreadForSessionLocked("lease-agent", "session-lease-0002", nowUnix); got != 0 {
+		t.Fatalf("expected sibling session unread count to exclude another session's pinned message, got %d", got)
+	}
+}

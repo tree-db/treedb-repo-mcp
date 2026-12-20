@@ -102,30 +102,17 @@ func (s *Server) resolvePRGateRepo(raw string) string {
 		return trimmed
 	}
 	if s.dynCtrl != nil {
+		// Delegate canonical/alias precedence and ambiguity rejection to
+		// MultiDaemon.CanonicalRepoName (locked) without reading mr.Aliases directly.
 		canon := s.dynCtrl.CanonicalRepoName(trimmed)
 		for _, mr := range s.dynCtrl.Repos() {
-			if mr == nil {
+			if mr == nil || !strings.EqualFold(mr.Name, canon) {
 				continue
 			}
-			gh := ""
-			if mr.Store != nil {
-				gh = strings.TrimSpace(mr.Store.Config().GitHubRepo)
+			if gh := strings.TrimSpace(mr.ActiveConfig().GitHubRepo); gh != "" {
+				return gh
 			}
-			matched := strings.EqualFold(mr.Name, canon) || strings.EqualFold(mr.Name, trimmed) || (gh != "" && strings.EqualFold(gh, trimmed))
-			if !matched {
-				for _, al := range mr.Aliases {
-					if strings.EqualFold(strings.TrimSpace(al), trimmed) {
-						matched = true
-						break
-					}
-				}
-			}
-			if matched {
-				if gh != "" {
-					return gh
-				}
-				return mr.Name
-			}
+			return mr.Name
 		}
 		return canon
 	}
