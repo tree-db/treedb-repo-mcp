@@ -89,7 +89,7 @@ type computeLeaseParams struct {
 	SessionID      string                      `json:"session_id"`
 	Repo           string                      `json:"repo"`
 	TaskRef        string                      `json:"task_ref"`
-	Workload       string                      `json:"workload"`
+	Workload       string                      `json:"workload"` // go-test-unit (slots=1, est_mem_gb=2, default ttl=300s fast-lane) | go-test-light | go-build | go-test-race | bench | custom
 	Slots          int                         `json:"slots"`
 	Exclusive      *bool                       `json:"exclusive"`
 	EstMemGB       float64                     `json:"est_mem_gb"`

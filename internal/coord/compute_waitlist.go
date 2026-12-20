@@ -224,6 +224,16 @@ func (s *Service) isAgentActiveOnlineLocked(agentID string, nowUnix int64) bool 
 	return false
 }
 
+func waiterSessionMatches(existingSess, reqSess string) bool {
+	return strings.EqualFold(strings.TrimSpace(existingSess), strings.TrimSpace(reqSess))
+}
+
+func waiterSessionsConflict(existingSess, reqSess string) bool {
+	return isCanonicalSessionID(existingSess) &&
+		isCanonicalSessionID(reqSess) &&
+		!strings.EqualFold(strings.TrimSpace(existingSess), strings.TrimSpace(reqSess))
+}
+
 func waiterSelectorMatches(w ComputeWaiterRecord, explicitHost string, allowHosts, denyHosts, reqTags, reqAnyTags []string) bool {
 	return normalizeHostID(w.HostID) == explicitHost &&
 		stringSlicesEqual(normalizeHostIDs(w.HostIDs), allowHosts) &&
@@ -232,11 +242,126 @@ func waiterSelectorMatches(w ComputeWaiterRecord, explicitHost string, allowHost
 		stringSlicesEqual(normalizeTags(w.RequireAnyTags), reqAnyTags)
 }
 
+// agentSharesCanonicalSessionLocked reports whether another canonical session
+// (distinct from sessionID) is currently observed for agentID across active
+// push subscriptions, presence, waiters, or open compute leases.
+// Caller must hold s.mu.Lock() or s.mu.RLock().
+func (s *Service) agentSharesCanonicalSessionLocked(agentID, sessionID string) bool {
+	agentLow := strings.ToLower(strings.TrimSpace(agentID))
+	sessLow := strings.ToLower(strings.TrimSpace(sessionID))
+	if agentLow == "" || !isCanonicalSessionID(sessLow) {
+		return false
+	}
+	if s.broker != nil {
+		bySess, _ := s.broker.identitySnapshot()
+		for otherSess, agents := range bySess {
+			if otherSess == sessLow {
+				continue
+			}
+			for _, low := range agents {
+				if low == agentLow {
+					return true
+				}
+			}
+		}
+	}
+	if s.presence != nil {
+		s.presence.cacheMu.Lock()
+		if entry, ok := s.presence.cache[agentLow]; ok {
+			otherSess := strings.ToLower(strings.TrimSpace(entry.rec.SessionID))
+			if isCanonicalSessionID(otherSess) && otherSess != sessLow {
+				s.presence.cacheMu.Unlock()
+				return true
+			}
+		}
+		s.presence.cacheMu.Unlock()
+	}
+	if s.presenceCol != nil && !s.closed {
+		if raw, err := doccodec.GetJSON(s.presenceCol, []byte(agentLow)); err == nil && len(raw) > 0 {
+			var rec AgentPresenceRecord
+			if DecodeAgentPresenceRecord(raw, &rec) == nil {
+				otherSess := strings.ToLower(strings.TrimSpace(rec.SessionID))
+				if isCanonicalSessionID(otherSess) && otherSess != sessLow {
+					return true
+				}
+			}
+		}
+	}
+	if s.computeWaiterCol != nil {
+		shared := false
+		_ = forEachDoc(s.computeWaiterCol, func(_, doc []byte) error {
+			var w ComputeWaiterRecord
+			if DecodeComputeWaiterRecord(doc, &w) != nil {
+				return nil
+			}
+			if !strings.EqualFold(strings.TrimSpace(w.AgentID), agentLow) {
+				return nil
+			}
+			otherSess := strings.ToLower(strings.TrimSpace(w.SessionID))
+			if isCanonicalSessionID(otherSess) && otherSess != sessLow {
+				shared = true
+				return errStopScan
+			}
+			return nil
+		})
+		if shared {
+			return true
+		}
+	}
+	if s.computeLeaseCol != nil {
+		shared := false
+		_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
+			var l ComputeLeaseRecord
+			if DecodeComputeLeaseRecord(doc, &l) != nil {
+				return nil
+			}
+			if l.State != "active" && l.State != "pending_ack" {
+				return nil
+			}
+			if !strings.EqualFold(strings.TrimSpace(l.HolderAgentID), agentLow) {
+				return nil
+			}
+			otherSess := strings.ToLower(strings.TrimSpace(l.HolderSessionID))
+			if isCanonicalSessionID(otherSess) && otherSess != sessLow {
+				shared = true
+				return errStopScan
+			}
+			return nil
+		})
+		if shared {
+			return true
+		}
+	}
+	return false
+}
+
+// waiterMessageTargetLocked selects the exact SendMessageInput.ToAgentID for a
+// compute scheduler notification. When agentID is shared across distinct
+// canonical sessions, it targets sessionID directly so SendMessage/pushBroker
+// deliver only to the requesting session without waking sibling sessions.
+// Caller must hold s.mu.Lock() or s.mu.RLock().
+func (s *Service) waiterMessageTargetLocked(agentID, sessionID string) string {
+	aid := strings.TrimSpace(agentID)
+	sid := strings.TrimSpace(sessionID)
+	if isCanonicalSessionID(sid) && s.agentSharesCanonicalSessionLocked(aid, sid) {
+		return sid
+	}
+	return aid
+}
+
+func formatSessionHintFields(sessionID string) (meta, arg string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return "", ""
+	}
+	return " session_id=" + sid, fmt.Sprintf(", session_id=%q", sid)
+}
+
 // findMatchingPendingOfferLocked returns an existing live pending_ack offer
 // matching (agent_id, workload, host/tag selector) so wait_if_busy retries do
 // not create duplicate waitlist entries after an offer has already been issued.
 // Caller must hold s.mu.Lock() or s.mu.RLock().
-func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost string, allowHosts, denyHosts, reqTags, reqAnyTags []string, allowCloud bool, reqSlots int, reqExclusive bool, now time.Time) *ComputeLeaseRecord {
+func (s *Service) findMatchingPendingOfferLocked(agentID, sessionID, workload, explicitHost string, allowHosts, denyHosts, reqTags, reqAnyTags []string, allowCloud bool, reqSlots int, reqExclusive bool, now time.Time) *ComputeLeaseRecord {
 	nowUnix := now.Unix()
 	leases := s.loadComputeLeasesLocked(now)
 	hosts := s.loadComputeHostsLocked()
@@ -253,6 +378,9 @@ func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost
 			continue
 		}
 		if !strings.EqualFold(l.HolderAgentID, agentID) || !strings.EqualFold(l.Workload, workload) {
+			continue
+		}
+		if !waiterSessionMatches(l.HolderSessionID, sessionID) {
 			continue
 		}
 		if l.Exclusive != reqExclusive || (!reqExclusive && l.Slots < reqSlots) {
@@ -299,7 +427,7 @@ func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost
 // offers for (agentID, workload) whose persisted waiter selector matches the
 // incoming retry selector, so the sweeper cannot later requeue the old
 // WaiterMeta alongside this newly queued waiter. Caller must hold s.mu.Lock().
-func (s *Service) removeExpiredMatchingOffersForSelectorLocked(agentID, workload, explicitHost string, allowHosts, denyHosts, reqTags, reqAnyTags []string, now time.Time) {
+func (s *Service) removeExpiredMatchingOffersForSelectorLocked(agentID, sessionID, workload, explicitHost string, allowHosts, denyHosts, reqTags, reqAnyTags []string, now time.Time) {
 	if s.computeLeaseCol == nil {
 		return
 	}
@@ -310,6 +438,9 @@ func (s *Service) removeExpiredMatchingOffersForSelectorLocked(agentID, workload
 			continue
 		}
 		if !strings.EqualFold(l.HolderAgentID, agentID) || !strings.EqualFold(l.Workload, workload) {
+			continue
+		}
+		if !waiterSessionMatches(l.HolderSessionID, sessionID) {
 			continue
 		}
 		if l.WaiterMeta != nil {
@@ -339,11 +470,14 @@ func grantSatisfiesWaiterResources(w ComputeWaiterRecord, grantedSlots int, gran
 // chosenHost. Waiters for other hosts, excluded hosts, unsatisfied tags, or
 // larger/exclusive resource requirements remain queued.
 // Caller must hold s.mu.Lock().
-func (s *Service) removeMatchingWaitersForGrantLocked(agentID, workload string, chosenHost ComputeHostRecord, grantedSlots int, grantedExclusive bool, now time.Time) {
+func (s *Service) removeMatchingWaitersForGrantLocked(agentID, sessionID, workload string, chosenHost ComputeHostRecord, grantedSlots int, grantedExclusive bool, now time.Time) {
 	if s.computeWaiterCol != nil {
 		all := s.loadAllComputeWaitersRawLocked()
 		for _, w := range all {
 			if !strings.EqualFold(w.AgentID, agentID) || !strings.EqualFold(w.Workload, workload) {
+				continue
+			}
+			if !waiterSessionMatches(w.SessionID, sessionID) {
 				continue
 			}
 			if !waiterSelectorMatchesHost(w, chosenHost) || !grantSatisfiesWaiterResources(w, grantedSlots, grantedExclusive) {
@@ -360,6 +494,9 @@ func (s *Service) removeMatchingWaitersForGrantLocked(agentID, workload string, 
 				continue
 			}
 			if !strings.EqualFold(l.HolderAgentID, agentID) || !strings.EqualFold(l.Workload, workload) {
+				continue
+			}
+			if !waiterSessionMatches(l.HolderSessionID, sessionID) {
 				continue
 			}
 			if l.WaiterMeta != nil {
@@ -395,13 +532,14 @@ func (s *Service) enqueueComputeWaiterLocked(in ComputeAcquireInput, wd workload
 
 	// Reconcile any matching expired pending_ack offers so a subsequent sweep
 	// cannot requeue the old WaiterMeta alongside this newly queued waiter.
-	s.removeExpiredMatchingOffersForSelectorLocked(agentID, wd.Name, explicitHost, allowHosts, denyHosts, reqTags, reqAnyTags, now)
+	s.removeExpiredMatchingOffersForSelectorLocked(agentID, in.SessionID, wd.Name, explicitHost, allowHosts, denyHosts, reqTags, reqAnyTags, now)
 
 	existing := s.loadComputeWaitersLocked(now)
 	var rec ComputeWaiterRecord
 	found := false
 	for _, w := range existing {
 		if strings.EqualFold(w.AgentID, agentID) &&
+			waiterSessionMatches(w.SessionID, in.SessionID) &&
 			strings.EqualFold(w.Workload, wd.Name) &&
 			waiterSelectorMatches(w, explicitHost, allowHosts, denyHosts, reqTags, reqAnyTags) {
 			rec = w
@@ -522,7 +660,7 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 			}
 			msgs = append(msgs, SendMessageInput{
 				FromAgentID: computeSchedulerAgentID,
-				ToAgentID:   l.HolderAgentID,
+				ToAgentID:   s.waiterMessageTargetLocked(l.HolderAgentID, l.HolderSessionID),
 				Priority:    "high",
 				Repo:        l.Repo,
 				TaskRef:     l.TaskRef,
@@ -567,7 +705,7 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 			}
 			msgs = append(msgs, SendMessageInput{
 				FromAgentID: computeSchedulerAgentID,
-				ToAgentID:   l.HolderAgentID,
+				ToAgentID:   s.waiterMessageTargetLocked(l.HolderAgentID, l.HolderSessionID),
 				Priority:    "high",
 				Repo:        l.Repo,
 				TaskRef:     l.TaskRef,
@@ -656,7 +794,7 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 				}
 				msgs = append(msgs, SendMessageInput{
 					FromAgentID: computeSchedulerAgentID,
-					ToAgentID:   l.HolderAgentID,
+					ToAgentID:   s.waiterMessageTargetLocked(l.HolderAgentID, l.HolderSessionID),
 					Priority:    "normal",
 					Repo:        l.Repo,
 					TaskRef:     l.TaskRef,
@@ -675,7 +813,7 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 		}
 		msgs = append(msgs, SendMessageInput{
 			FromAgentID: computeSchedulerAgentID,
-			ToAgentID:   l.HolderAgentID,
+			ToAgentID:   s.waiterMessageTargetLocked(l.HolderAgentID, l.HolderSessionID),
 			Priority:    "normal",
 			Repo:        l.Repo,
 			TaskRef:     l.TaskRef,
@@ -715,7 +853,7 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 					}
 					msgs = append(msgs, SendMessageInput{
 						FromAgentID: computeSchedulerAgentID,
-						ToAgentID:   w.AgentID,
+						ToAgentID:   s.waiterMessageTargetLocked(w.AgentID, w.SessionID),
 						Priority:    "high",
 						Repo:        w.Repo,
 						TaskRef:     w.TaskRef,
@@ -802,21 +940,22 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 		_, _ = s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID))
 		mutated = true
 
+		sessMeta, sessArg := formatSessionHintFields(w.SessionID)
 		msgs = append(msgs, SendMessageInput{
 			FromAgentID: computeSchedulerAgentID,
-			ToAgentID:   w.AgentID,
+			ToAgentID:   s.waiterMessageTargetLocked(w.AgentID, w.SessionID),
 			Priority:    "high",
 			Repo:        w.Repo,
 			TaskRef:     w.TaskRef,
 			Subject:     fmt.Sprintf("Compute lease offer ready on %s (accept within %ds)", chosen.Host.HostID, DefaultComputeAckTimeoutSec),
 			Body: fmt.Sprintf("A compute slot is reserved for you until %s.\n"+
-				"lease_id=%s host_id=%s ssh_target=%s recommended_go_p=%d workload=%s slots=%d ack_deadline_iso=%s\n"+
-				"Accept within %ds: compute_lease(action=\"accept\", lease_id=%q, agent_id=%q)\n"+
-				"Or decline immediately: compute_lease(action=\"decline\", lease_id=%q, agent_id=%q)",
+				"lease_id=%s host_id=%s ssh_target=%s recommended_go_p=%d workload=%s slots=%d ack_deadline_iso=%s agent_id=%s%s\n"+
+				"Accept within %ds: compute_lease(action=\"accept\", lease_id=%q, agent_id=%q%s)\n"+
+				"Or decline immediately: compute_lease(action=\"decline\", lease_id=%q, agent_id=%q%s)",
 				ackDeadlineISO,
-				rec.LeaseID, chosen.Host.HostID, chosen.Host.SSHTarget, chosen.RecommendedGoP, w.Workload, w.Slots, ackDeadlineISO,
-				DefaultComputeAckTimeoutSec, rec.LeaseID, w.AgentID,
-				rec.LeaseID, w.AgentID),
+				rec.LeaseID, chosen.Host.HostID, chosen.Host.SSHTarget, chosen.RecommendedGoP, w.Workload, w.Slots, ackDeadlineISO, w.AgentID, sessMeta,
+				DefaultComputeAckTimeoutSec, rec.LeaseID, w.AgentID, sessArg,
+				rec.LeaseID, w.AgentID, sessArg),
 		})
 	}
 
@@ -890,7 +1029,7 @@ func (s *Service) AcceptComputeLease(_ context.Context, in ComputeAcceptInput) (
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q is in state %q, expected pending_ack", lid, rec.State)
 	}
-	if !strings.EqualFold(aid, rec.HolderAgentID) {
+	if !strings.EqualFold(aid, rec.HolderAgentID) || waiterSessionsConflict(rec.HolderSessionID, in.SessionID) {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease offer %q belongs to %q, not %q", lid, rec.HolderAgentID, aid)
 	}
@@ -1026,7 +1165,7 @@ func (s *Service) DeclineComputeLease(ctx context.Context, in ComputeDeclineInpu
 		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q is in state %q, expected pending_ack", lid, rec.State)
 	}
 	aid := strings.TrimSpace(in.AgentID)
-	if aid != "" && !strings.EqualFold(aid, rec.HolderAgentID) {
+	if (aid != "" && !strings.EqualFold(aid, rec.HolderAgentID)) || waiterSessionsConflict(rec.HolderSessionID, in.SessionID) {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease offer %q belongs to %q, not %q", lid, rec.HolderAgentID, aid)
 	}
