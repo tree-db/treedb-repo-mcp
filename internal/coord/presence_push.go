@@ -2646,6 +2646,7 @@ func (s *Service) waitForMessages(ctx context.Context, opts WaitMessagesOptions,
 				UnreadOnly:       &unreadOnly,
 				UndeliveredOnly:  undeliveredOnly,
 				IncludeEmptyRepo: true,
+				SkipUnreadCount:  true,
 				Limit:            limit,
 			})
 			if opts.AfterID != "" && (err != nil || !inboxComplete) {
@@ -4356,15 +4357,23 @@ func (s *Service) retryPendingClaimRollbacks() {
 		}
 		// Atomically claim ownership of all pending rollback entries under
 		// the write lock so two concurrent callers can never retry the same
-		// rollback and undo a newer consumer's claim.
-		pending := make(map[string]claimedDeliveryTarget)
-		for target, ids := range s.pendingClaimRollbacks {
+		// rollback and undo a newer consumer's claim. Process each recipient
+		// target separately so duplicate message IDs (e.g. broadcasts) never
+		// overwrite one another.
+		pending := s.pendingClaimRollbacks
+		s.pendingClaimRollbacks = nil
+		for target, ids := range pending {
+			if len(ids) == 0 {
+				continue
+			}
+			batch := make(map[string]claimedDeliveryTarget, len(ids))
 			for id := range ids {
-				pending[id] = target
+				batch[id] = target
+			}
+			if s.rollbackDeliveredTargetsLocked(batch, true) {
+				changed = true
 			}
 		}
-		s.pendingClaimRollbacks = nil
-		changed = s.rollbackDeliveredTargetsLocked(pending, true)
 	}()
 	if changed {
 		_ = s.flushManagerOnlyUnlocked()

@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -2780,6 +2782,30 @@ func (w *PRGateWatcher) executeChunkWithSplit(
 	return merged, nil
 }
 
+func validatePRGateEndpointAuth(endpoint, token string) error {
+	if strings.TrimSpace(token) == "" {
+		return nil
+	}
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil {
+		return fmt.Errorf("invalid PR gate endpoint %q: %w", endpoint, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "https" {
+		return nil
+	}
+	if scheme == "http" {
+		host := strings.TrimSpace(u.Hostname())
+		if strings.EqualFold(host, "localhost") {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("refusing to send bearer token over non-HTTPS endpoint %q", endpoint)
+}
+
 func (w *PRGateWatcher) executeBatchQuery(
 	ctx context.Context,
 	endpoint string,
@@ -2803,6 +2829,9 @@ func (w *PRGateWatcher) executeBatchQuery(
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "treedb-repo-mcp")
 	if token != "" {
+		if err := validatePRGateEndpointAuth(endpoint, token); err != nil {
+			return prGateBatchResult{}, err
+		}
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
@@ -3326,6 +3355,9 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "treedb-repo-mcp")
 	if token != "" {
+		if err := validatePRGateEndpointAuth(endpoint, token); err != nil {
+			return nil, prGateRateLimitInfo{}, err
+		}
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := client.Do(req)

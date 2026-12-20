@@ -110,6 +110,7 @@ type InboxOptions struct {
 	UndeliveredOnly  bool   `json:"undelivered_only,omitempty"`
 	IncludeExpired   bool   `json:"include_expired,omitempty"`
 	IncludeEmptyRepo bool   `json:"include_empty_repo,omitempty"`
+	SkipUnreadCount  bool   `json:"skip_unread_count,omitempty"`
 	Limit            int    `json:"limit,omitempty"`
 }
 
@@ -1594,7 +1595,7 @@ func (s *Service) inboxDetailed(ctx context.Context, opts InboxOptions) (InboxRe
 		all = append(all, rec)
 	}
 
-	if oldestFirst && limit > 0 && s.msgCol != nil && len(aliasLowers)+len(canonSessionLower) > 0 && (!s.readOnly || (collectionHasIndex(s.msgCol, "to_lower") && collectionHasIndex(s.msgCol, "broadcast"))) {
+	if opts.SkipUnreadCount && oldestFirst && limit > 0 && s.msgCol != nil && len(aliasLowers)+len(canonSessionLower) > 0 && (!s.readOnly || (collectionHasIndex(s.msgCol, "to_lower") && collectionHasIndex(s.msgCol, "broadcast"))) {
 		if resp, ok, c := s.inboxOldestFirstBoundedLocked(agentID, opts, explicitReqSess, canonSessionLower, aliasLowers, repoKeys, taskLower, threadLower, prioLower, unreadOnly, afterID, nowUnix, limit); ok {
 			s.mu.RUnlock()
 			return resp, c, nil
@@ -1611,7 +1612,7 @@ func (s *Service) inboxDetailed(ctx context.Context, opts InboxOptions) (InboxRe
 			}
 			ids = filtered
 		}
-		if oldestFirst && limit > 0 {
+		if opts.SkipUnreadCount && oldestFirst && limit > 0 {
 			// Message IDs are monotonic unix-nano hex strings, so sorting IDs
 			// before decoding lets oldest-first paging stop at limit in O(limit)
 			// instead of decoding the entire remaining backlog.

@@ -308,6 +308,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 				UndeliveredOnly:  !allowAlreadyDelivered,
 				IncludeEmptyRepo: true,
 				OldestFirst:      true,
+				SkipUnreadCount:  true,
 				AfterID:          scanAfterID,
 				Limit:            pageLimit,
 			})

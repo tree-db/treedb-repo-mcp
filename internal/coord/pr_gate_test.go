@@ -15413,22 +15413,275 @@ func TestInboxDetailed_OldestFirstStopsDecodingAtLimit(t *testing.T) {
 	svc.inboxIndexVisitedCount.Store(0)
 	unreadOnly := true
 	resp, complete, err := svc.InboxDetailed(ctx, InboxOptions{
+		AgentID:         agentID,
+		SessionID:       sessID,
+		Repo:            repo,
+		UnreadOnly:      &unreadOnly,
+		OldestFirst:     true,
+		SkipUnreadCount: true,
+		Limit:           5,
+	})
+	if err != nil || !complete || len(resp.Messages) != 5 {
+		t.Fatalf("InboxDetailed (SkipUnreadCount): len=%d complete=%v err=%v", len(resp.Messages), complete, err)
+	}
+	decoded := svc.inboxDecodedCount.Load()
+	if decoded != 5 {
+		t.Fatalf("expected OldestFirst SkipUnreadCount Limit=5 over %d messages to decode only 5 records, got %d", total, decoded)
+	}
+	visited := svc.inboxIndexVisitedCount.Load()
+	if visited >= total {
+		t.Fatalf("expected OldestFirst SkipUnreadCount Limit=5 index scan bounded below %d entries, got %d", total, visited)
+	}
+
+	// Without SkipUnreadCount, UnreadCount must remain exact and independent of Limit.
+	fullResp, fullComplete, fullErr := svc.InboxDetailed(ctx, InboxOptions{
 		AgentID:     agentID,
 		SessionID:   sessID,
 		Repo:        repo,
 		UnreadOnly:  &unreadOnly,
 		OldestFirst: true,
-		Limit:       5,
+		Limit:       1,
+	})
+	if fullErr != nil || !fullComplete || len(fullResp.Messages) != 1 {
+		t.Fatalf("InboxDetailed (exact count): len=%d complete=%v err=%v", len(fullResp.Messages), fullComplete, fullErr)
+	}
+	if fullResp.UnreadCount != total {
+		t.Fatalf("expected UnreadCount=%d independent of Limit=1, got %d", total, fullResp.UnreadCount)
+	}
+}
+
+func TestRetryPendingClaimRollbacks_PreservesPerRecipientBroadcastTargets(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentA = "agent-rb-bcast-a"
+	const sessA = "session-rb-bcast-a-01"
+	const agentB = "agent-rb-bcast-b"
+	const sessB = "session-rb-bcast-b-01"
+
+	bcast, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: "all", Repo: repo, Subject: "bcast", Body: "bcast",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage bcast: %v", err)
+	}
+
+	claimedA, targetsA, _, completeA, _, _, errA := svc.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(
+		ctx, agentA, sessA, "", 0, nil, []string{bcast.ID}, "mcp-wait", true, true,
+	)
+	if errA != nil || !completeA || len(claimedA) != 1 {
+		t.Fatalf("claim A failed: claimed=%v complete=%v err=%v", claimedA, completeA, errA)
+	}
+	claimedB, targetsB, _, completeB, _, _, errB := svc.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(
+		ctx, agentB, sessB, "", 0, nil, []string{bcast.ID}, "mcp-wait", true, true,
+	)
+	if errB != nil || !completeB || len(claimedB) != 1 {
+		t.Fatalf("claim B failed: claimed=%v complete=%v err=%v", claimedB, completeB, errB)
+	}
+
+	svc.rollbackPutFn = func(key, raw []byte) error {
+		return errors.New("injected rollback failure")
+	}
+	svc.rollbackDeliveredTargetsWithUnregister(targetsA, true)
+	svc.rollbackDeliveredTargetsWithUnregister(targetsB, true)
+
+	svc.mu.RLock()
+	pendingA := len(svc.pendingClaimRollbacks[claimedDeliveryTarget{sessionKey: sessA}])
+	pendingB := len(svc.pendingClaimRollbacks[claimedDeliveryTarget{sessionKey: sessB}])
+	svc.mu.RUnlock()
+	if pendingA != 1 || pendingB != 1 {
+		t.Fatalf("expected both recipients queued in pendingClaimRollbacks, got A=%d B=%d", pendingA, pendingB)
+	}
+
+	svc.rollbackPutFn = nil
+	resA, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID: agentA, SessionID: sessA, Repo: repo,
+		Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: time.Second,
+	})
+	if err != nil || resA.TimedOut || len(resA.Messages) != 1 || resA.Messages[0].ID != bcast.ID {
+		t.Fatalf("expected recipient A to receive broadcast after rollback retry, got res=%+v err=%v", resA, err)
+	}
+	resB, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID: agentB, SessionID: sessB, Repo: repo,
+		Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: time.Second,
+	})
+	if err != nil || resB.TimedOut || len(resB.Messages) != 1 || resB.Messages[0].ID != bcast.ID {
+		t.Fatalf("expected recipient B to receive broadcast after rollback retry, got res=%+v err=%v", resB, err)
+	}
+
+	svc.mu.RLock()
+	remPending := len(svc.pendingClaimRollbacks)
+	remA := svc.inFlightClaims[claimedDeliveryTarget{sessionKey: sessA}][bcast.ID].count
+	remB := svc.inFlightClaims[claimedDeliveryTarget{sessionKey: sessB}][bcast.ID].count
+	svc.mu.RUnlock()
+	if remPending != 0 || remA != 0 || remB != 0 {
+		t.Fatalf("expected pending rollbacks and in-flight claims cleared, got pending=%d remA=%d remB=%d", remPending, remA, remB)
+	}
+}
+
+func TestValidatePRGateEndpointAuth(t *testing.T) {
+	cases := []struct {
+		name     string
+		endpoint string
+		token    string
+		wantErr  bool
+	}{
+		{"https with token", "https://api.github.com/graphql", "ghp_secret", false},
+		{"https enterprise with token", "https://ghe.example.com/api/graphql", "ghp_secret", false},
+		{"http 127.0.0.1 with token", "http://127.0.0.1:8080/graphql", "ghp_secret", false},
+		{"http localhost with token", "http://localhost:8080/graphql", "ghp_secret", false},
+		{"http ipv6 loopback with token", "http://[::1]:8080/graphql", "ghp_secret", false},
+		{"http remote anonymous", "http://example.com/graphql", "", false},
+		{"http remote with token", "http://example.com/graphql", "ghp_secret", true},
+		{"http ip with token", "http://192.168.1.10:8080/graphql", "ghp_secret", true},
+		{"ftp with token", "ftp://api.github.com/graphql", "ghp_secret", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validatePRGateEndpointAuth(tc.endpoint, tc.token)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for endpoint=%q token_set=%v", tc.endpoint, tc.token != "")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error for endpoint=%q token_set=%v: %v", tc.endpoint, tc.token != "", err)
+			}
+		})
+	}
+
+	// Verify both request paths reject credentialed non-loopback HTTP before calling HTTP transport.
+	w := &PRGateWatcher{}
+	called := false
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		called = true
+		return nil, errors.New("should not be called")
+	})}
+	if _, err := w.executeBatchQuery(
+		context.Background(),
+		"http://example.com/graphql",
+		client,
+		"ghp_secret",
+		nil,
+		[]prGateTarget{{key: "owner/repo#1", repo: "owner/repo", owner: "owner", name: "repo", pr: 1}},
+	); err == nil {
+		t.Fatal("expected executeBatchQuery to reject credentialed non-loopback HTTP endpoint")
+	}
+	if _, _, err := w.postPRGateGraphQLPage(
+		context.Background(),
+		"http://example.com/graphql",
+		client,
+		"ghp_secret",
+		nil,
+		"query($cursor: String) { rateLimit { remaining } }",
+		"c1",
+		"checks",
+	); err == nil {
+		t.Fatal("expected postPRGateGraphQLPage to reject credentialed non-loopback HTTP endpoint")
+	}
+	if called {
+		t.Fatal("HTTP transport must not be invoked for rejected credentialed HTTP endpoint")
+	}
+}
+
+func TestInboxDetailed_OldestFirstRetainsUnconsumedBroadcastBeyondTruncatedDirectStream(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-bcast-retain"
+	const sessID = "session-bcast-retain-01"
+	const otherRepo = "tree-db/other-repo"
+	const wantRepo = "tree-db/treedb-repo-mcp"
+
+	for i := 0; i < 101; i++ {
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender", ToAgentID: agentID, Repo: otherRepo, Subject: "old", Body: "old",
+		}); err != nil {
+			t.Fatalf("SendMessage direct %d: %v", i, err)
+		}
+	}
+	bcast, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: "all", Repo: wantRepo, Subject: "bcast", Body: "bcast",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage bcast: %v", err)
+	}
+
+	unreadOnly := true
+	resp, complete, err := svc.InboxDetailed(ctx, InboxOptions{
+		AgentID:          agentID,
+		SessionID:        sessID,
+		Repo:             wantRepo,
+		UnreadOnly:       &unreadOnly,
+		OldestFirst:      true,
+		SkipUnreadCount:  true,
+		IncludeEmptyRepo: true,
+		Limit:            50,
+	})
+	if err != nil || !complete {
+		t.Fatalf("InboxDetailed: complete=%v err=%v", complete, err)
+	}
+	if len(resp.Messages) != 1 || resp.Messages[0].ID != bcast.ID {
+		t.Fatalf("expected broadcast %s retained beyond truncated direct stream, got %+v", bcast.ID, resp.Messages)
+	}
+}
+
+func TestInboxDetailed_OldestFirstGeometricChunkGrowthNearLinear(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-geo-chunk"
+	const sessID = "session-geo-chunk-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	const filtered = 500
+	for i := 0; i < filtered; i++ {
+		m, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "old", Body: "old",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage old %d: %v", i, err)
+		}
+		if _, err := svc.AckMessages(ctx, AckInput{AgentID: agentID, SessionID: sessID, MessageID: m.ID}); err != nil {
+			t.Fatalf("AckMessages old %d: %v", i, err)
+		}
+	}
+	wantIDs := make([]string, 0, 5)
+	for i := 0; i < 5; i++ {
+		m, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "new", Body: "new",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage new %d: %v", i, err)
+		}
+		wantIDs = append(wantIDs, m.ID)
+	}
+
+	svc.inboxIndexVisitedCount.Store(0)
+	unreadOnly := true
+	resp, complete, err := svc.InboxDetailed(ctx, InboxOptions{
+		AgentID:         agentID,
+		SessionID:       sessID,
+		Repo:            repo,
+		UnreadOnly:      &unreadOnly,
+		OldestFirst:     true,
+		SkipUnreadCount: true,
+		Limit:           5,
 	})
 	if err != nil || !complete || len(resp.Messages) != 5 {
 		t.Fatalf("InboxDetailed: len=%d complete=%v err=%v", len(resp.Messages), complete, err)
 	}
-	decoded := svc.inboxDecodedCount.Load()
-	if decoded != 5 {
-		t.Fatalf("expected OldestFirst Limit=5 over %d messages to decode only 5 records, got %d", total, decoded)
+	for i, want := range wantIDs {
+		if resp.Messages[i].ID != want {
+			t.Fatalf("msg[%d]: got %s want %s", i, resp.Messages[i].ID, want)
+		}
 	}
 	visited := svc.inboxIndexVisitedCount.Load()
-	if visited >= total {
-		t.Fatalf("expected OldestFirst Limit=5 index scan bounded below %d entries, got %d", total, visited)
+	// With fixed chunk=16 over 505 items, quadratic rescanning visits >8,000 entries.
+	// With geometric doubling (16, 32, 64, 128, 256, 512), it visits ~1,417 entries.
+	if visited > 2500 {
+		t.Fatalf("expected near-linear index visits (<2500) with geometric chunk growth, got %d", visited)
 	}
 }

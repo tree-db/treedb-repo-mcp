@@ -565,28 +565,34 @@ func (s *Service) findMessageIDsForAgentLocked(agentID string) ([][]byte, bool) 
 }
 
 type messageIndexStream struct {
-	indexName string
-	value     any
-	exhausted bool
+	indexName     string
+	value         any
+	buf           [][]byte
+	pos           int
+	lastScannedID string
+	nextChunk     int
+	eof           bool
 }
 
-func (s *Service) messageIndexStreamsLocked(aliasLowers map[string]struct{}, canonSessionLower string) []messageIndexStream {
+const maxMessageIndexStreamChunk = 8192
+
+func (s *Service) messageIndexStreamsLocked(aliasLowers map[string]struct{}, canonSessionLower string, afterID string, initChunk int) []messageIndexStream {
 	streams := make([]messageIndexStream, 0, len(aliasLowers)+2)
 	for low := range aliasLowers {
 		if low == "" {
 			continue
 		}
-		streams = append(streams, messageIndexStream{indexName: "to_lower", value: low})
+		streams = append(streams, messageIndexStream{indexName: "to_lower", value: low, lastScannedID: afterID, nextChunk: initChunk})
 	}
 	if canonSessionLower != "" {
 		if _, dup := aliasLowers[canonSessionLower]; !dup {
-			streams = append(streams, messageIndexStream{indexName: "to_lower", value: canonSessionLower})
+			streams = append(streams, messageIndexStream{indexName: "to_lower", value: canonSessionLower, lastScannedID: afterID, nextChunk: initChunk})
 		}
 		if collectionHasIndex(s.msgCol, "to_session_lower") {
-			streams = append(streams, messageIndexStream{indexName: "to_session_lower", value: canonSessionLower})
+			streams = append(streams, messageIndexStream{indexName: "to_session_lower", value: canonSessionLower, lastScannedID: afterID, nextChunk: initChunk})
 		}
 	}
-	streams = append(streams, messageIndexStream{indexName: "broadcast", value: true})
+	streams = append(streams, messageIndexStream{indexName: "broadcast", value: true, lastScannedID: afterID, nextChunk: initChunk})
 	return streams
 }
 
@@ -633,7 +639,14 @@ func (s *Service) inboxOldestFirstBoundedLocked(
 	nowUnix int64,
 	limit int,
 ) (InboxResponse, bool, bool) {
-	streams := s.messageIndexStreamsLocked(aliasLowers, canonSessionLower)
+	initChunk := limit * 2
+	if initChunk < 16 {
+		initChunk = 16
+	}
+	if initChunk > maxMessageIndexStreamChunk {
+		initChunk = maxMessageIndexStreamChunk
+	}
+	streams := s.messageIndexStreamsLocked(aliasLowers, canonSessionLower, afterID, initChunk)
 	if len(streams) == 0 {
 		return InboxResponse{}, false, false
 	}
@@ -643,125 +656,128 @@ func (s *Service) inboxOldestFirstBoundedLocked(
 	}
 	defer func() { _ = reader.Close() }()
 
-	chunkSize := limit * 2
-	if chunkSize < 16 {
-		chunkSize = 16
-	}
-	if chunkSize > 128 {
-		chunkSize = 128
-	}
-
 	var all []MessageRecord
 	unreadTotal := 0
 	complete := true
-	curAfterID := afterID
 	var buf []byte
-	seen := make(map[string]struct{}, chunkSize)
+	lastYieldedID := ""
 	recordedStats := false
 
 	for len(all) < limit {
-		var batchSets [][][]byte
-		minTruncLast := ""
-		anyTruncated := false
+		// Refill only streams whose local buffer is empty and not yet at EOF.
+		// Other streams retain their unconsumed buffered IDs across refills so
+		// items beyond another stream's chunk boundary are never dropped.
 		for i := range streams {
-			if streams[i].exhausted {
+			if streams[i].eof || streams[i].pos < len(streams[i].buf) {
 				continue
 			}
-			ids, trunc, ok := s.scanMessageIndexEqAfterLocked(streams[i].indexName, streams[i].value, curAfterID, chunkSize)
+			ids, trunc, ok := s.scanMessageIndexEqAfterLocked(streams[i].indexName, streams[i].value, streams[i].lastScannedID, streams[i].nextChunk)
 			if !ok {
 				return InboxResponse{}, false, false
 			}
-			if !trunc {
-				streams[i].exhausted = true
-			} else if len(ids) > 0 {
-				anyTruncated = true
-				lastID := string(ids[len(ids)-1])
-				if minTruncLast == "" || lastID < minTruncLast {
-					minTruncLast = lastID
-				}
-			}
+			streams[i].buf = ids
+			streams[i].pos = 0
 			if len(ids) > 0 {
-				batchSets = append(batchSets, ids)
+				streams[i].lastScannedID = string(ids[len(ids)-1])
+			}
+			if !trunc {
+				streams[i].eof = true
+			} else {
+				next := streams[i].nextChunk * 2
+				if next > maxMessageIndexStreamChunk {
+					next = maxMessageIndexStreamChunk
+				}
+				streams[i].nextChunk = next
 			}
 		}
 		if !recordedStats {
 			s.stats.recordIndexed(ColAgentMessages, "to_lower", "broadcast")
 			recordedStats = true
 		}
-		merged := unionIDSets(batchSets...)
-		sort.Slice(merged, func(i, j int) bool {
-			return bytes.Compare(merged[i], merged[j]) < 0
-		})
-		for _, id := range merged {
-			idStr := string(id)
-			if anyTruncated && minTruncLast != "" && idStr > minTruncLast {
-				break
-			}
-			if _, dup := seen[idStr]; dup {
+
+		// K-way merge: pick the lexicographically smallest head across all
+		// streams that still have buffered IDs. Because every non-EOF stream
+		// is guaranteed non-empty here, yielded IDs are monotonically non-decreasing.
+		bestIdx := -1
+		var bestID []byte
+		for i := range streams {
+			if streams[i].pos >= len(streams[i].buf) {
 				continue
 			}
-			seen[idStr] = struct{}{}
-			raw, nextBuf, found, gErr := reader.GetIntoJSON(id, buf)
-			buf = nextBuf
-			if gErr != nil {
-				complete = false
-				continue
-			}
-			if !found || len(raw) == 0 {
-				continue
-			}
-			s.inboxDecodedCount.Add(1)
-			var rec MessageRecord
-			if DecodeMessageRecord(raw, &rec) != nil {
-				complete = false
-				continue
-			}
-			if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
-				continue
-			}
-			if !messageMatchesSessionRequest(rec, explicitReqSess, canonSessionLower, aliasLowers) {
-				continue
-			}
-			if len(repoKeys) > 0 && !(opts.IncludeEmptyRepo && strings.TrimSpace(rec.Repo) == "") && !s.repoMatchesKeys(rec.Repo, repoKeys) {
-				continue
-			}
-			if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
-				continue
-			}
-			if threadLower != "" && strings.ToLower(rec.ThreadID) != threadLower {
-				continue
-			}
-			if prioLower != "" && strings.ToLower(rec.Priority) != prioLower {
-				continue
-			}
-			unread := isUnreadForIdentity(rec, canonSessionLower, aliasLowers)
-			rec.Unread = unread
-			if unread {
-				unreadTotal++
-			}
-			if unreadOnly && !unread {
-				continue
-			}
-			if afterID != "" && rec.ID <= afterID {
-				continue
-			}
-			if opts.UndeliveredOnly {
-				if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) {
-					continue
-				}
-				if s.isPendingLiveDeliveredLocked(rec.ID, canonSessionLower, aliasLowers, nowUnix) || s.isInFlightClaimedLocked(rec.ID, canonSessionLower, aliasLowers) {
-					continue
-				}
-			}
-			all = append(all, rec)
-			if len(all) >= limit {
-				break
+			cand := streams[i].buf[streams[i].pos]
+			if bestIdx == -1 || bytes.Compare(cand, bestID) < 0 {
+				bestIdx = i
+				bestID = cand
 			}
 		}
-		if len(all) >= limit || !anyTruncated || minTruncLast == "" || minTruncLast <= curAfterID {
+		if bestIdx == -1 {
 			break
 		}
-		curAfterID = minTruncLast
+		streams[bestIdx].pos++
+		if streams[bestIdx].pos >= len(streams[bestIdx].buf) {
+			streams[bestIdx].buf = nil
+			streams[bestIdx].pos = 0
+		}
+
+		idStr := string(bestID)
+		if lastYieldedID != "" && idStr == lastYieldedID {
+			continue
+		}
+		lastYieldedID = idStr
+
+		raw, nextBuf, found, gErr := reader.GetIntoJSON(bestID, buf)
+		buf = nextBuf
+		if gErr != nil {
+			complete = false
+			continue
+		}
+		if !found || len(raw) == 0 {
+			continue
+		}
+		s.inboxDecodedCount.Add(1)
+		var rec MessageRecord
+		if DecodeMessageRecord(raw, &rec) != nil {
+			complete = false
+			continue
+		}
+		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
+			continue
+		}
+		if !messageMatchesSessionRequest(rec, explicitReqSess, canonSessionLower, aliasLowers) {
+			continue
+		}
+		if len(repoKeys) > 0 && !(opts.IncludeEmptyRepo && strings.TrimSpace(rec.Repo) == "") && !s.repoMatchesKeys(rec.Repo, repoKeys) {
+			continue
+		}
+		if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
+			continue
+		}
+		if threadLower != "" && strings.ToLower(rec.ThreadID) != threadLower {
+			continue
+		}
+		if prioLower != "" && strings.ToLower(rec.Priority) != prioLower {
+			continue
+		}
+		unread := isUnreadForIdentity(rec, canonSessionLower, aliasLowers)
+		rec.Unread = unread
+		if unread {
+			unreadTotal++
+		}
+		if unreadOnly && !unread {
+			continue
+		}
+		if afterID != "" && rec.ID <= afterID {
+			continue
+		}
+		if opts.UndeliveredOnly {
+			if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) {
+				continue
+			}
+			if s.isPendingLiveDeliveredLocked(rec.ID, canonSessionLower, aliasLowers, nowUnix) || s.isInFlightClaimedLocked(rec.ID, canonSessionLower, aliasLowers) {
+				continue
+			}
+		}
+		all = append(all, rec)
 	}
 
 	sort.Slice(all, func(i, j int) bool {
