@@ -2218,3 +2218,109 @@ func TestHandleMCPStream_RefiningSessionDeliversOlderSessionPinnedMessage(t *tes
 		t.Fatalf("timed out waiting for older session-pinned msg %s after refinement", pinned.ID)
 	}
 }
+
+func TestHandleMCPStream_DeferredRebindWakesOnQuietAlreadyDeliveredStream(t *testing.T) {
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-quiet-wake"
+	const canonSess = "sess-quiet-wake-01"
+	const mcpSess = "mcp_quiet_wake_01"
+
+	// Send an unread message and mark it delivered via piggyback so
+	// RebindSessionPushVersioned's UndeliveredOnly read enqueues NOTHING on sub.Ch.
+	msg, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "quiet-unread", Body: "wake-me",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	coordSvc.MarkDeliveredForSession(ctx, agentID, canonSess, []string{msg.ID}, "piggyback")
+
+	// Open deferred-bind GET /mcp SSE stream BEFORE binding agent identity.
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp?repo="+repo, nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseReq.Header.Set("Mcp-Session-Id", mcpSess)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	sc := bufio.NewScanner(sseResp.Body)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), ": connected ") {
+			break
+		}
+	}
+
+	gotCh := make(chan string, 4)
+	go func() {
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "id: ") {
+				gotCh <- strings.TrimPrefix(line, "id: ")
+			}
+		}
+		close(gotCh)
+	}()
+
+	// Bind session via POST /mcp with NO subsequent live publication ->
+	// BacklogWakeCh MUST wake serveMCPSSE and drain the unread message.
+	payload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "agent_activity",
+			"arguments": map[string]any{
+				"agent_id":   agentID,
+				"session_id": canonSess,
+				"heartbeat":  true,
+				"repo":       repo,
+				"status":     "working",
+				"summary":    "Bind quiet stream",
+			},
+		},
+	})
+	bindReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(payload))
+	bindReq.Header.Set("Content-Type", "application/json")
+	bindReq.Header.Set("Mcp-Session-Id", mcpSess)
+	bindReq.Header.Set("X-Agent-Id", agentID)
+	bindResp, err := http.DefaultClient.Do(bindReq)
+	if err != nil {
+		t.Fatalf("POST /mcp bind: %v", err)
+	}
+	_ = bindResp.Body.Close()
+
+	select {
+	case id := <-gotCh:
+		if id != msg.ID {
+			t.Fatalf("expected %s on quiet deferred rebind wake, got %s", msg.ID, id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for BacklogWakeCh to wake quiet stream for %s", msg.ID)
+	}
+}

@@ -1013,6 +1013,11 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			if !writeNotif(msg) {
 				return
 			}
+		case <-sub.BacklogWakeCh():
+			sub.TakeBacklogPending()
+			if !runDrain() {
+				return
+			}
 		case <-retryCh:
 			retryCh = nil
 			if !runDrain() {

@@ -464,7 +464,31 @@ type PushSubscription struct {
 	deferMarkDelivered bool
 	supersededAgents   map[string]struct{}
 	backlogPending     atomic.Bool
+	backlogWakeCh      chan struct{}
 	Ch                 chan MessageRecord
+}
+
+func (s *PushSubscription) markBacklogPending() {
+	if s == nil {
+		return
+	}
+	s.backlogPending.Store(true)
+	if s.backlogWakeCh != nil {
+		select {
+		case s.backlogWakeCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// BacklogWakeCh returns a coalesced signal channel notified whenever
+// backlogPending transitions true so passive SSE loops wake immediately even
+// when no live message is enqueued on Ch.
+func (s *PushSubscription) BacklogWakeCh() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.backlogWakeCh
 }
 
 // HasBacklogPending reports whether a deferred replay page or full-channel
@@ -662,6 +686,7 @@ func (b *pushBroker) subscribeSessionWithOptions(mcpSessionID, agentID, transpor
 		ThreadID:           threadLow,
 		Priority:           prioLow,
 		deferMarkDelivered: deferMarkDelivered,
+		backlogWakeCh:      make(chan struct{}, 1),
 		Ch:                 make(chan MessageRecord, 32),
 	}
 	if agentLow != "" {
@@ -812,7 +837,7 @@ func (b *pushBroker) RebindSessionVersioned(mcpSessionID, newAgentID, newSession
 			// concurrent PublishWithIdentity can observe the new identity so
 			// live messages cannot overtake deferred replay even when <32 msgs.
 			if sub.DeliverUnread {
-				sub.backlogPending.Store(true)
+				sub.markBacklogPending()
 			}
 		}
 		// Atomically drain any pre-rebind buffered messages from sub.Ch under
@@ -946,7 +971,7 @@ func (b *pushBroker) TryDeliverToSubscription(mcpSessionLower, agentLower string
 	case sub.Ch <- rec:
 		return true
 	default:
-		sub.backlogPending.Store(true)
+		sub.markBacklogPending()
 		return false
 	}
 }
@@ -968,7 +993,7 @@ func (b *pushBroker) markSubscriptionBacklogPending(mcpSessionLower, agentLower 
 		sub = b.byAgent[agentLower][subID]
 	}
 	if sub != nil && sub.BindGen == expectedBindGen {
-		sub.backlogPending.Store(true)
+		sub.markBacklogPending()
 	}
 }
 
@@ -1318,7 +1343,7 @@ func (b *pushBroker) PublishWithIdentity(
 			}
 		default:
 			// Subscriber buffer full; do not mark delivered so piggyback/catch-up recovers it.
-			sub.backlogPending.Store(true)
+			sub.markBacklogPending()
 		}
 	}
 
