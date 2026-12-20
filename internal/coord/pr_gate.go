@@ -611,7 +611,10 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 	if isBroadcastTarget(agentID) {
 		return PRGateWatchResult{}, fmt.Errorf("agent_id %q cannot be a broadcast target", agentID)
 	}
-	sessionID := trimRunes(in.SessionID, 120)
+	sessionID := strings.TrimSpace(in.SessionID)
+	if n := utf8.RuneCountInString(sessionID); n > 120 {
+		return PRGateWatchResult{}, fmt.Errorf("session_id exceeds maximum length of 120 characters (got %d)", n)
+	}
 	if sessionID != "" && !isCanonicalSessionID(sessionID) {
 		return PRGateWatchResult{}, fmt.Errorf("session_id %q must be a canonical session ID (>= 8 chars, non-placeholder)", sessionID)
 	}
@@ -690,6 +693,16 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 			w.pendingByKey[pk] = item
 		}
 	}
+	// Drop any stale queued terminal retry for this exact subscriber so a
+	// failed CLOSED delivery from an earlier watch cannot fire after rewatch.
+	if len(w.pendingByKey) > 0 {
+		delete(w.pendingByKey, prGatePendingKey{
+			watchKey:     key,
+			agentLower:   sk.agentLower,
+			sessionLower: sk.sessionLower,
+			terminal:     true,
+		})
+	}
 	entry.updatedAt = nowUnix
 
 	return PRGateWatchResult{
@@ -718,7 +731,11 @@ func (w *PRGateWatcher) Unwatch(_ context.Context, in PRGateUnwatchInput) (PRGat
 		return PRGateUnwatchResult{}, errors.New("agent_id is required")
 	}
 	agentLower := strings.ToLower(agentID)
-	sessionLower := strings.ToLower(trimRunes(in.SessionID, 120))
+	rawSession := strings.TrimSpace(in.SessionID)
+	if n := utf8.RuneCountInString(rawSession); n > 120 {
+		return PRGateUnwatchResult{}, fmt.Errorf("session_id exceeds maximum length of 120 characters (got %d)", n)
+	}
+	sessionLower := strings.ToLower(rawSession)
 	key := prGateKey(owner, name, in.PR)
 
 	w.mu.Lock()
@@ -1457,7 +1474,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			}
 			entry.lastState = st
 			entry.hasState = true
-			if cc, ok := batchRes.commentsCaches[key]; ok && cc.valid && !st.CodexReviewStateIncomplete {
+			if cc, ok := batchRes.commentsCaches[key]; ok && cc.valid {
 				entry.commentsCache = cc
 			}
 			entry.updatedAt = now.Unix()
@@ -2024,7 +2041,6 @@ func (w *PRGateWatcher) executeBatchQuery(
 		if p.commentsHasPrev && p.commentsCursor != "" {
 			cache := p.target.commentsCache
 			if cache.valid &&
-				!cache.codexIncomplete &&
 				p.commentsHasTotal &&
 				cache.totalCount == p.commentsTotal &&
 				cache.headSHA == states[i].HeadSHA &&
@@ -2034,7 +2050,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 					states[i].CodexReviewState = cache.codexState
 					states[i].CodexReviewHeadSHA = cache.codexHeadSHA
 				}
-				states[i].CodexReviewStateIncomplete = false
+				states[i].CodexReviewStateIncomplete = cache.codexIncomplete
 				res.commentsCaches[p.target.key] = cache
 				continue
 			}
@@ -2059,7 +2075,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 				states[i].CodexReviewHeadSHA = cHead
 			}
 			states[i].CodexReviewStateIncomplete = incomplete
-			if !incomplete && p.commentsHasTotal {
+			if p.commentsHasTotal {
 				res.commentsCaches[p.target.key] = prGateCommentsCache{
 					valid:           true,
 					headSHA:         states[i].HeadSHA,
@@ -2068,7 +2084,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 					fingerprint:     p.commentsFP,
 					codexState:      states[i].CodexReviewState,
 					codexHeadSHA:    states[i].CodexReviewHeadSHA,
-					codexIncomplete: false,
+					codexIncomplete: incomplete,
 				}
 			}
 		} else if p.commentsHasTotal && !states[i].CodexReviewStateIncomplete {

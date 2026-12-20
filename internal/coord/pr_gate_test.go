@@ -4067,3 +4067,167 @@ func TestPRGateWatcher_DiffChecksBidirectional(t *testing.T) {
 		t.Fatalf("expected no transition on identical checks, got %+v", r4)
 	}
 }
+
+func TestPRGateWatcher_RejectsOverlongSessionID(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	ctx := context.Background()
+	prefix := strings.Repeat("a", 120)
+	sid1 := prefix + "1"
+	sid2 := prefix + "2"
+
+	for _, sid := range []string{sid1, sid2} {
+		if _, err := w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 990, AgentID: "agent-len", SessionID: sid}); err == nil {
+			t.Fatalf("expected Watch to reject 121-char session_id %q", sid)
+		}
+		if _, err := w.Unwatch(ctx, PRGateUnwatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 990, AgentID: "agent-len", SessionID: sid}); err == nil {
+			t.Fatalf("expected Unwatch to reject 121-char session_id %q", sid)
+		}
+	}
+}
+
+func TestPRGateWatcher_RewatchDropsStaleQueuedTerminalRetry(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	var delivered []string
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	w.sendNotifyFn = func(_ context.Context, sub PRGateSubscriber, _, _, _, _, _, body string) error {
+		if shouldFail.Load() {
+			return errors.New("transient store error")
+		}
+		delivered = append(delivered, sub.SessionID+":"+body)
+		return nil
+	}
+
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 991, AgentID: "agent-rw", SessionID: "session-rw-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 991, AgentID: "agent-rw", SessionID: "session-rw-0002"})
+
+	now := time.Now().UTC()
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#991"]
+	subs := []PRGateSubscriber{
+		{AgentID: "agent-rw", SessionID: "session-rw-0001", ExpiresAt: now.Unix() + 3600},
+		{AgentID: "agent-rw", SessionID: "session-rw-0002", ExpiresAt: now.Unix() + 3600},
+	}
+	items := w.makePendingItems(now, entry, []string{"state_changed:CLOSED"}, PRGateState{Repo: entry.repo, PR: 991, State: "CLOSED"}, subs, true)
+	delete(w.watches, "tree-db/treedb-repo-mcp#991")
+	w.mu.Unlock()
+
+	// Both CLOSED deliveries fail -> queued as terminal retries.
+	w.deliverImmediate(ctx, items)
+
+	// Rewatch ONLY session-rw-0001 (e.g. PR reopened).
+	if _, err := w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 991, AgentID: "agent-rw", SessionID: "session-rw-0001"}); err != nil {
+		t.Fatalf("rewatch: %v", err)
+	}
+
+	// Recovery flush: session-rw-0001 MUST NOT receive stale CLOSED, while session-rw-0002 still does.
+	shouldFail.Store(false)
+	w.flushPendingNotifications(ctx)
+	if len(delivered) != 1 || !strings.HasPrefix(delivered[0], "session-rw-0002:") {
+		t.Fatalf("expected only non-rewatched session-rw-0002 to receive stale CLOSED retry, got %+v", delivered)
+	}
+}
+
+func TestPRGateWatcher_CommentsCacheStoresPageCapTruncation(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	head := "3333333333333333333333333333333333333333"
+	var batchHits atomic.Int32
+	var pageHits atomic.Int32
+	var curPage int
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "before: $cursor") {
+			pageHits.Add(1)
+			curPage++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"comments": map[string]any{
+								"pageInfo": map[string]any{"hasPreviousPage": true, "startCursor": "cur-" + strconv.Itoa(curPage)},
+								"nodes":    []map[string]any{},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		batchHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     992,
+						"state":      "OPEN",
+						"headRefOid": head,
+						"updatedAt":  "2026-12-20T09:25:00Z",
+						"comments": map[string]any{
+							"totalCount": 500,
+							"pageInfo":   map[string]any{"hasPreviousPage": true, "startCursor": "cur-0"},
+							"nodes": []map[string]any{
+								{
+									"id":        "c-top",
+									"author":    map[string]any{"login": "user"},
+									"body":      "hello",
+									"createdAt": "2026-12-20T09:24:00Z",
+									"updatedAt": "2026-12-20T09:24:00Z",
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 992, AgentID: "agent-cap", SessionID: "session-cap-0001"})
+
+	// Poll 1: hits page cap (maxPRGateThreadPages-1 follow-up requests), caches with incomplete=true.
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	wantPages := int32(maxPRGateThreadPages - 1)
+	if batchHits.Load() != 1 || pageHits.Load() != wantPages {
+		t.Fatalf("expected Poll 1 batch=1 page=%d, got batch=%d page=%d", wantPages, batchHits.Load(), pageHits.Load())
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 992)
+	if st.Watch == nil || !st.Watch.LastState.CodexReviewStateIncomplete {
+		t.Fatalf("expected CodexReviewStateIncomplete=true after page-cap truncation, got %+v", st.Watch)
+	}
+
+	// Poll 2 (unchanged): MUST skip rescanning while preserving CodexReviewStateIncomplete=true.
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	if batchHits.Load() != 2 || pageHits.Load() != wantPages {
+		t.Fatalf("expected Poll 2 to reuse page-cap cache (batch=2, page=%d), got batch=%d page=%d", wantPages, batchHits.Load(), pageHits.Load())
+	}
+	st, _ = w.Status("tree-db/treedb-repo-mcp", 992)
+	if st.Watch == nil || !st.Watch.LastState.CodexReviewStateIncomplete {
+		t.Fatalf("expected CodexReviewStateIncomplete=true preserved on cached Poll 2, got %+v", st.Watch)
+	}
+}
