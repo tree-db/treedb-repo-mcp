@@ -976,9 +976,13 @@ function renderLiveFleet(ctx) {
       : null;
 
     if (visible.length === 0) {
-      const repoCount = Number(ctx.state.overview?.repos?.total_count ?? ctx.state.overview?.repos?.count ?? 0);
-      const traceCount = Number(ctx.state.overview?.traces?.total_count ?? ctx.state.overview?.traces?.count ?? 0);
-      const onboardingCard = (tree.length === 0 && repoCount <= 1 && traceCount === 0)
+      const ov = ctx.state.overview;
+      const hasOverview = ov != null && typeof ov === 'object' && typeof ov.repo_count === 'number';
+      const repoCount = hasOverview ? ov.repo_count : -1;
+      const totalAgents = hasOverview
+        ? Number(ov.agents?.total_count ?? ov.agents?.active_total_count ?? ov.agents?.active_count ?? 0)
+        : -1;
+      const onboardingCard = (hasOverview && tree.length === 0 && repoCount <= 1 && totalAgents === 0)
         ? el('div', { class: 'card onboarding-checklist', role: 'region', 'aria-label': 'Getting started with TreeDB' },
             el('h3', { class: 'card-title' }, 'Getting started with TreeDB'),
             el('ol', { class: 'onboarding-steps' },

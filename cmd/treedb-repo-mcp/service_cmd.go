@@ -101,7 +101,7 @@ func runServiceCommand(args []string) error {
 	}
 	fs := flag.NewFlagSet("service "+sub, flag.ContinueOnError)
 	cfgPath := fs.String("config", config.DefaultRegistryPath(), "Path to multi-repo registry file")
-	httpAddr := fs.String("http", "127.0.0.1:7337", "HTTP/dashboard bind address (empty for Unix socket only)")
+	httpAddr := fs.String("http", "", "Optional HTTP/dashboard bind address override (empty preserves repos.toml http_addr)")
 	envFile := fs.String("env-file", "", "Optional 0600 env file sourced at daemon startup (secrets are never inlined)")
 	dryRun := fs.Bool("dry-run", false, "Print generated service definition without writing files")
 	if err := fs.Parse(subArgs); err != nil {
@@ -132,10 +132,16 @@ func runServiceCommand(args []string) error {
 				return fmt.Errorf("resolve treedb-repo-mcp binary path: %w", err)
 			}
 		}
-		resolvedCfg := config.ExpandHomePath(*cfgPath)
+		resolvedCfg, err := resolveAbsoluteServicePath(*cfgPath)
+		if err != nil {
+			return fmt.Errorf("resolve --config path: %w", err)
+		}
 		resolvedEnv := ""
 		if strings.TrimSpace(*envFile) != "" {
-			resolvedEnv = config.ExpandHomePath(*envFile)
+			resolvedEnv, err = resolveAbsoluteServicePath(*envFile)
+			if err != nil {
+				return fmt.Errorf("resolve --env-file path: %w", err)
+			}
 		}
 		var content string
 		if runtime.GOOS == "darwin" {
@@ -164,16 +170,32 @@ func runServiceCommand(args []string) error {
 
 	case "uninstall", "remove":
 		if *dryRun {
-			fmt.Printf("[dry-run] would remove %s\n", svcPath)
+			fmt.Printf("[dry-run] would deactivate and remove %s\n", svcPath)
 			return nil
+		}
+		if runtime.GOOS == "darwin" {
+			_ = exec.Command("launchctl", "unload", "-w", svcPath).Run()
+		} else {
+			_ = exec.Command("systemctl", "--user", "disable", "--now", systemdUnitName).Run()
 		}
 		if err := os.Remove(svcPath); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		fmt.Printf("Removed user login service %s\n", svcPath)
+		if runtime.GOOS != "darwin" {
+			_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+		}
+		fmt.Printf("Deactivated and removed user login service %s\n", svcPath)
 		return nil
 
 	default:
 		return fmt.Errorf("usage: treedb-repo-mcp service [status|install|uninstall] [--config path] [--http addr] [--env-file path] [--dry-run]")
 	}
+}
+
+func resolveAbsoluteServicePath(raw string) (string, error) {
+	expanded := config.ExpandHomePath(strings.TrimSpace(raw))
+	if expanded == "" {
+		return "", nil
+	}
+	return filepath.Abs(expanded)
 }

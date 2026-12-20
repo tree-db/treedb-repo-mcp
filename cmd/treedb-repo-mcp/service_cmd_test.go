@@ -25,3 +25,13 @@ func TestRenderServiceDefinitions_NoInlineSecretsAndProperEscaping(t *testing.T)
 		t.Fatalf("plist missing runtime env-file wrapper:\n%s", plist)
 	}
 }
+
+func TestResolveAbsoluteServicePath_ResolvesRelative(t *testing.T) {
+	abs, err := resolveAbsoluteServicePath("./repos.toml")
+	if err != nil {
+		t.Fatalf("resolveAbsoluteServicePath: %v", err)
+	}
+	if !strings.HasPrefix(abs, "/") {
+		t.Fatalf("expected absolute path, got %q", abs)
+	}
+}
