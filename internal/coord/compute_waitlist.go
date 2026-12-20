@@ -204,6 +204,25 @@ func (s *Service) isAgentActiveOnlineLocked(agentID, sessionID string, nowUnix i
 	}
 	sessTrim := strings.TrimSpace(sessionID)
 	requireSess := isCanonicalSessionID(sessTrim)
+	if requireSess {
+		sessLow := strings.ToLower(sessTrim)
+		if s.presence != nil {
+			s.presence.cacheMu.Lock()
+			ts := s.presence.sessionLastActive[presenceSessionActivityKey(aidLow, sessLow)]
+			s.presence.cacheMu.Unlock()
+			if ts > 0 && nowUnix-ts <= waiterActivePresenceWindowSec {
+				return true
+			}
+		}
+		if s.broker != nil {
+			bySess, _ := s.broker.identitySnapshot()
+			for _, low := range bySess[sessLow] {
+				if low == aidLow {
+					return true
+				}
+			}
+		}
+	}
 	if s.presenceCol != nil {
 		active := false
 		_ = forEachDoc(s.presenceCol, func(_, raw []byte) error {

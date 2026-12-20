@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -35,7 +36,7 @@ func IsCanonicalSessionID(sid string) bool {
 
 func isCanonicalSessionID(sid string) bool {
 	s := strings.TrimSpace(sid)
-	if len(s) < 8 {
+	if len(s) < 8 || utf8.RuneCountInString(s) > 120 {
 		return false
 	}
 	// Avoid merging generic placeholder or reserved broadcast session IDs.

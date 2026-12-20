@@ -1844,10 +1844,11 @@ func TestComputeWaitlistOfferRoutingExactAgentAndSessionID(t *testing.T) {
 		}
 	})
 
-	// Case D: Reserved broadcast names are rejected by isCanonicalSessionID and
-	// never broadcast-delivered to unrelated bystanders.
+	// Case D: Reserved broadcast names and >120-rune session IDs are rejected by
+	// isCanonicalSessionID so waiter and notification identities never disagree or broadcast.
 	t.Run("reserved broadcast session_id never broadcasts", func(t *testing.T) {
-		for _, reserved := range []string{"broadcast", "BROADCAST", "all", "*"} {
+		overlong := strings.Repeat("s", 121)
+		for _, reserved := range []string{"broadcast", "BROADCAST", "all", "*", overlong} {
 			if isCanonicalSessionID(reserved) {
 				t.Fatalf("expected isCanonicalSessionID(%q)=false", reserved)
 			}
@@ -2017,6 +2018,58 @@ func TestComputeWaitlistAckTimeout_OfflineSessionNotRevivedByOnlineSibling(t *te
 	inboxB, err := svc.Inbox(ctx, InboxOptions{AgentID: "shared-presence", SessionID: "sess-sibling-online-22"})
 	if err != nil || len(inboxB.Messages) != 0 {
 		t.Fatalf("expected 0 messages in sibling B inbox, got err=%v msgs=%+v", err, inboxB.Messages)
+	}
+
+	// Now verify active session A is NOT evicted when sibling B heartbeats AFTER A
+	// (overwriting the single presenceCol row keyed by agent_id).
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID: "shared-presence", SessionID: "sess-active-a-333333", Status: "working",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID: "shared-presence", SessionID: "sess-sibling-online-22", Status: "working",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	held2, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "holder-pres-2", Workload: "go-test-race",
+	})
+	if err != nil || !held2.Acquired {
+		t.Fatalf("holder2 acquire failed: err=%v res=%+v", err, held2)
+	}
+	qActiveA, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "shared-presence", SessionID: "sess-active-a-333333",
+		Workload: "go-test-race", WaitIfBusy: true,
+	})
+	if err != nil || !qActiveA.Queued {
+		t.Fatalf("active session A queue failed: err=%v res=%+v", err, qActiveA)
+	}
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: held2.Lease.LeaseID, AgentID: "holder-pres-2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Active session A misses its first offer while sibling B was the latest TouchPresence caller.
+	now = now.Add(61 * time.Second)
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// A MUST be requeued (missed_acks=1) rather than dropped!
+	snap, err = svc.ComputePoolSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.WaitlistCount != 1 || snap.Waitlist[0].WaiterID != qActiveA.Waiter.WaiterID || snap.Waitlist[0].MissedAcks != 1 {
+		t.Fatalf("expected active session A requeued with missed_acks=1 despite sibling B overwriting presenceCol, got waitlist=%+v", snap.Waitlist)
+	}
+	// Next sweep re-offers host111 to active session A.
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pendingActiveA, err := svc.ListComputeLeases(ctx, "host111", "shared-presence", "pending_ack")
+	if err != nil || len(pendingActiveA) != 1 || pendingActiveA[0].HolderSessionID != "sess-active-a-333333" || pendingActiveA[0].WaiterMeta == nil || pendingActiveA[0].WaiterMeta.MissedAcks != 1 {
+		t.Fatalf("expected active session A re-offered with missed_acks=1, got err=%v leases=%+v", err, pendingActiveA)
 	}
 }
 
