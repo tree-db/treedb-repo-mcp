@@ -1151,12 +1151,13 @@ func transportSuppressesPiggyback(transport string) bool {
 
 // transportMarksDeliveredOnPublish reports whether delivering to a live
 // subscriber on transport can safely mark the message delivered immediately at
-// publish time. SSE and long-poll transports (sse, mcp-sse, mcp-wait, longpoll)
-// must defer marking delivered until the message is actually written/returned
-// so a disconnect between enqueue and write never loses unread messages.
+// publish time. Long-poll waiters (mcp-wait, longpoll) and mcp-sse defer
+// marking delivered until the message is actually returned; dashboard SSE
+// explicitly sets SubscribeSessionOptions.DeferMarkDelivered = true so marking
+// happens strictly after Flush succeeds.
 func transportMarksDeliveredOnPublish(transport string) bool {
 	switch strings.ToLower(strings.TrimSpace(transport)) {
-	case "sse", "mcp-sse", "mcp-wait", "longpoll":
+	case "mcp-sse", "mcp-wait", "longpoll":
 		return false
 	default:
 		return true

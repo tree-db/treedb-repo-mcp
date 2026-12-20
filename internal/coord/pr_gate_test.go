@@ -11748,7 +11748,6 @@ func TestWaitForMessages_RechecksInboxAfterLostLiveBurstClaim(t *testing.T) {
 
 	waitDone := make(chan WaitMessagesResult, 1)
 	waitErrCh := make(chan error, 1)
-	start := time.Now()
 	go func() {
 		res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
 			AgentID:       "agent-lbc",
@@ -11817,6 +11816,9 @@ func TestWaitForMessages_RechecksInboxAfterLostLiveBurstClaim(t *testing.T) {
 		durableOnly[id] = struct{}{}
 	}
 
+	// Measure recovery latency strictly after releasing the paused waiter,
+	// excluding the 37 setup SendMessage writes and 33-doc MarkDelivered flush.
+	recoveryStart := time.Now()
 	close(releaseWaiter)
 	var wRes WaitMessagesResult
 	select {
@@ -11824,7 +11826,7 @@ func TestWaitForMessages_RechecksInboxAfterLostLiveBurstClaim(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for WaitForMessages recovery result")
 	}
-	elapsed := time.Since(start)
+	elapsed := time.Since(recoveryStart)
 	var wErr error
 	select {
 	case wErr = <-waitErrCh:
