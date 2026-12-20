@@ -642,8 +642,13 @@ func formatPiggybackPush(agentID string, msgs []coord.MessageRecord) string {
 // stream so compatible agents receive zero-polling JSON-RPC 2.0
 // notifications/message frames the instant a user or peer sends a message.
 // mcpSSEMaxWrittenIDs caps the per-stream writtenIDs dedup set (variable for
-// boundary unit tests); agent-wide replay dedup also tracks an O(1) watermark.
+// boundary unit tests); unpinned replay dedup also tracks per-recipient O(1)
+// watermarks.
 var mcpSSEMaxWrittenIDs = 4096
+
+// mcpSSEBeforeSubscribeFn is an optional test hook invoked after capturing
+// connectAfterID and before registering the broker subscription.
+var mcpSSEBeforeSubscribeFn func(cursor string)
 
 func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	s.runtimeMu.RLock()
@@ -715,6 +720,9 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	if !deliverUnread {
 		connectAfterID = coordSvc.MessageCursor()
 	}
+	if mcpSSEBeforeSubscribeFn != nil {
+		mcpSSEBeforeSubscribeFn(connectAfterID)
+	}
 	sub, unsub, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
 		MCPSessionID:  sessionKey,
 		AgentID:       agentID,
@@ -740,13 +748,28 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 
 	writtenIDs := make(map[string]struct{})
-	agentWideWatermark := ""
+	watermarkByRecipient := make(map[string]string)
 	isSessionPinned := func(msg coord.MessageRecord) bool {
 		return strings.TrimSpace(msg.ToSessionID) != "" || strings.TrimSpace(msg.ToSessionLower) != ""
 	}
+	recipientWatermarkKey := func(msg coord.MessageRecord) string {
+		if msg.Broadcast {
+			return "*"
+		}
+		to := strings.ToLower(strings.TrimSpace(msg.ToLower))
+		if to == "" {
+			to = strings.ToLower(strings.TrimSpace(msg.ToAgentID))
+		}
+		if to == "" || to == "*" {
+			return "*"
+		}
+		return to
+	}
 	alreadyWritten := func(msg coord.MessageRecord) bool {
-		if !isSessionPinned(msg) && agentWideWatermark != "" && msg.ID <= agentWideWatermark {
-			return true
+		if !isSessionPinned(msg) {
+			if wm := watermarkByRecipient[recipientWatermarkKey(msg)]; wm != "" && msg.ID <= wm {
+				return true
+			}
 		}
 		_, seen := writtenIDs[msg.ID]
 		return seen
@@ -769,7 +792,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			lastWrittenAgent = a
 			lastWrittenSess = sess
 			lastWrittenID = lastEventID
-			agentWideWatermark = ""
+			clear(watermarkByRecipient)
 			clear(writtenIDs)
 			return
 		}
@@ -777,13 +800,14 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			// Reset lastWrittenID to the client cursor when session changes so
 			// newly-eligible older session-pinned messages are never skipped.
 			// When refining an empty/mcp_ transport session to its canonical
-			// session, keep both agentWideWatermark (O(1), survives writtenIDs
-			// wraparound) and writtenIDs so previously emitted messages are
-			// not duplicated.
+			// session, keep both watermarkByRecipient (O(1) per recipient,
+			// survives writtenIDs wraparound without suppressing newly-eligible
+			// alias/session-ID messages) and writtenIDs so previously emitted
+			// messages are not duplicated.
 			isRefine := lastWrittenSess == "" || sess == "" || strings.HasPrefix(lastWrittenSess, "mcp_") || strings.HasPrefix(sess, "mcp_")
 			lastWrittenID = lastEventID
 			if !isRefine {
-				agentWideWatermark = ""
+				clear(watermarkByRecipient)
 				clear(writtenIDs)
 			}
 			lastWrittenSess = sess
@@ -828,8 +852,11 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		if msg.ID > lastWrittenID {
 			lastWrittenID = msg.ID
 		}
-		if !isSessionPinned(msg) && msg.ID > agentWideWatermark {
-			agentWideWatermark = msg.ID
+		if !isSessionPinned(msg) {
+			rk := recipientWatermarkKey(msg)
+			if msg.ID > watermarkByRecipient[rk] {
+				watermarkByRecipient[rk] = msg.ID
+			}
 		}
 		if len(writtenIDs) >= mcpSSEMaxWrittenIDs {
 			clear(writtenIDs)
@@ -971,10 +998,12 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 				coordSvc.RebindSessionPushVersioned(r.Context(), sessionKey, strings.TrimSpace(latest.AgentID), rebindSess, rebindHost, repo, latest.BindSeq)
 			}
 		}
-		// Only replay initial unread mail if sub is still at its initial BindGen (0)
+		// Only run the initial durable drain if sub is still at its initial BindGen (0)
 		// for agentID; validate under broker lock before each write so a concurrent
-		// rebind cannot leak or mis-deliver superseded agent mail.
-		if deliverUnread && coordSvc.SubscriptionMatchesBindGen(sessionKey, agentID, sub.ID, 0) {
+		// rebind cannot leak or mis-deliver superseded agent mail. For live-only
+		// streams (!deliverUnread), effectiveFloor() already enforces connectAfterID
+		// so only post-cursor messages missed before subscription registration drain.
+		if coordSvc.SubscriptionMatchesBindGen(sessionKey, agentID, sub.ID, 0) {
 			if !runDrain() {
 				return
 			}
