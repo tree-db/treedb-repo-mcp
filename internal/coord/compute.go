@@ -714,7 +714,7 @@ func (s *Service) RegisterComputeHost(_ context.Context, in RegisterComputeHostI
 		s.mu.Unlock()
 		return ComputeHostRecord{}, err
 	}
-	var msgs []SendMessageInput
+	var msgs []computeWaitlistNotification
 	if rec.Status == "active" && s.hasWaitersOrPendingAcksLocked() {
 		msgs, _ = s.advanceWaitlistLocked(now)
 	}
@@ -769,7 +769,7 @@ func (s *Service) SetComputeHostStatus(_ context.Context, hostID, status string)
 	if normStatus == "offline" {
 		delete(s.computeProbeHealth, hid)
 	}
-	var msgs []SendMessageInput
+	var msgs []computeWaitlistNotification
 	if normStatus == "active" && s.hasWaitersOrPendingAcksLocked() {
 		msgs, _ = s.advanceWaitlistLocked(now)
 	}
@@ -850,7 +850,7 @@ func (s *Service) ReportComputePressure(_ context.Context, in ComputePressureInp
 	}
 	s.computePressure[hid] = snap
 	delete(s.computeProbeHealth, hid)
-	var msgs []SendMessageInput
+	var msgs []computeWaitlistNotification
 	mutated := false
 	if !s.readOnly && s.hasWaitersOrPendingAcksLocked() {
 		msgs, mutated = s.advanceWaitlistLocked(now)
@@ -918,7 +918,7 @@ func (s *Service) RecordComputeProbeSuccess(_ context.Context, hostID string) {
 	s.mu.Lock()
 	prev, existed := s.computeProbeHealth[hid]
 	delete(s.computeProbeHealth, hid)
-	var msgs []SendMessageInput
+	var msgs []computeWaitlistNotification
 	mutated := false
 	if existed && prev.Unreachable && !s.readOnly && s.hasWaitersOrPendingAcksLocked() {
 		msgs, mutated = s.advanceWaitlistLocked(now)

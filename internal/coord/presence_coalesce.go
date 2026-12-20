@@ -38,8 +38,11 @@ func isCanonicalSessionID(sid string) bool {
 	if len(s) < 8 {
 		return false
 	}
-	// Avoid merging generic placeholder session IDs.
+	// Avoid merging generic placeholder or reserved broadcast session IDs.
 	low := strings.ToLower(s)
+	if isBroadcastTarget(low) {
+		return false
+	}
 	switch low {
 	case "default", "unknown", "none", "local", "session", "session-1", "sess-1":
 		return false

@@ -1738,8 +1738,12 @@ func TestComputeWaitlistOfferRoutingExactAgentAndSessionID(t *testing.T) {
 		if len(parentMsgs) != 0 {
 			t.Fatalf("expected 0 live push offers for parent session, got %d: %+v", len(parentMsgs), parentMsgs)
 		}
-		if workerMsgs[0].ToAgentID != "sess-shared-worker-11" {
-			t.Fatalf("expected ToAgentID=sess-shared-worker-11 for shared agent routing, got %q", workerMsgs[0].ToAgentID)
+		if workerMsgs[0].ToAgentID != "shared-coord" || workerMsgs[0].ToSessionID != "sess-shared-worker-11" {
+			t.Fatalf("expected ToAgentID=shared-coord ToSessionID=sess-shared-worker-11 for shared agent routing, got ToAgentID=%q ToSessionID=%q",
+				workerMsgs[0].ToAgentID, workerMsgs[0].ToSessionID)
+		}
+		if workerMsgs[0].Broadcast {
+			t.Fatalf("expected Broadcast=false on session-pinned offer, got %+v", workerMsgs[0])
 		}
 		if !strings.Contains(workerMsgs[0].Body, "agent_id=shared-coord") || !strings.Contains(workerMsgs[0].Body, "session_id=sess-shared-worker-11") {
 			t.Fatalf("offer body missing exact agent_id/session_id: %s", workerMsgs[0].Body)
@@ -1830,14 +1834,190 @@ func TestComputeWaitlistOfferRoutingExactAgentAndSessionID(t *testing.T) {
 		if err != nil || len(inboxA.Messages) != 1 {
 			t.Fatalf("expected 1 inbox message for session A, got err=%v msgs=%+v", err, inboxA.Messages)
 		}
-		if inboxA.Messages[0].ToAgentID != "sess-late-a-11111111" {
-			t.Fatalf("expected ToAgentID=sess-late-a-11111111, got %q", inboxA.Messages[0].ToAgentID)
+		if inboxA.Messages[0].ToAgentID != "shared-late" || inboxA.Messages[0].ToSessionID != "sess-late-a-11111111" {
+			t.Fatalf("expected ToAgentID=shared-late ToSessionID=sess-late-a-11111111, got ToAgentID=%q ToSessionID=%q",
+				inboxA.Messages[0].ToAgentID, inboxA.Messages[0].ToSessionID)
 		}
 		inboxB, err := svc.Inbox(ctx, InboxOptions{AgentID: "shared-late", SessionID: "sess-late-b-22222222"})
 		if err != nil || len(inboxB.Messages) != 0 {
 			t.Fatalf("expected 0 inbox messages for late sibling session B, got err=%v msgs=%+v", err, inboxB.Messages)
 		}
 	})
+
+	// Case D: Reserved broadcast names are rejected by isCanonicalSessionID and
+	// never broadcast-delivered to unrelated bystanders.
+	t.Run("reserved broadcast session_id never broadcasts", func(t *testing.T) {
+		for _, reserved := range []string{"broadcast", "BROADCAST", "all", "*"} {
+			if isCanonicalSessionID(reserved) {
+				t.Fatalf("expected isCanonicalSessionID(%q)=false", reserved)
+			}
+		}
+		// Reset host111 cleanly before Case D.
+		if pending, _ := svc.ListComputeLeases(ctx, "host111", "", "pending_ack"); len(pending) > 0 {
+			_, _ = svc.ReleaseComputeLease(ctx, ComputeReleaseInput{LeaseID: pending[0].LeaseID, Force: true})
+		}
+
+		bystanderSub, bystanderUnsub, err := svc.SubscribeMessages("bystander-bcast", "watch", "sess-bystander-99999", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer bystanderUnsub()
+
+		held, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+			HostID: "host111", AgentID: "holder-d", Workload: "go-test-race",
+		})
+		if err != nil || !held.Acquired {
+			t.Fatalf("holder acquire failed: err=%v res=%+v", err, held)
+		}
+		q, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+			HostID: "host111", AgentID: "worker-bcast-sess", SessionID: "broadcast",
+			Workload: "go-test-race", WaitIfBusy: true,
+		})
+		if err != nil || !q.Queued {
+			t.Fatalf("queue failed: err=%v res=%+v", err, q)
+		}
+		if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+			LeaseID: held.Lease.LeaseID, AgentID: "holder-d",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := drainCh(bystanderSub.Ch); len(got) != 0 {
+			t.Fatalf("expected 0 live push messages for bystander, got %d: %+v", len(got), got)
+		}
+		inboxBystander, err := svc.Inbox(ctx, InboxOptions{AgentID: "bystander-bcast", SessionID: "sess-bystander-99999"})
+		if err != nil || len(inboxBystander.Messages) != 0 {
+			t.Fatalf("expected 0 inbox messages for bystander, got err=%v msgs=%+v", err, inboxBystander.Messages)
+		}
+		inboxReq, err := svc.Inbox(ctx, InboxOptions{AgentID: "worker-bcast-sess"})
+		if err != nil || len(inboxReq.Messages) != 1 || inboxReq.Messages[0].Broadcast || inboxReq.Messages[0].ToAgentID != "worker-bcast-sess" || inboxReq.Messages[0].ToSessionID != "" {
+			t.Fatalf("expected non-broadcast fallback offer to worker-bcast-sess, got err=%v msgs=%+v", err, inboxReq.Messages)
+		}
+		if pending, _ := svc.ListComputeLeases(ctx, "host111", "worker-bcast-sess", "pending_ack"); len(pending) > 0 {
+			_, _ = svc.ReleaseComputeLease(ctx, ComputeReleaseInput{LeaseID: pending[0].LeaseID, Force: true})
+		}
+	})
+
+	// Case E: A canonical session_id equal to another agent's agent_id must NOT
+	// deliver to that unrelated agent.
+	t.Run("session_id colliding with another agent_id does not cross-deliver", func(t *testing.T) {
+		const collidingID = "other-agent-123456"
+		otherSub, otherUnsub, err := svc.SubscribeMessages(collidingID, "watch", "sess-other-own-88888", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer otherUnsub()
+		reqSub, reqUnsub, err := svc.SubscribeMessages("worker-collider", "watch", collidingID, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reqUnsub()
+
+		held, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+			HostID: "host111", AgentID: "holder-e", Workload: "go-test-race",
+		})
+		if err != nil || !held.Acquired {
+			t.Fatalf("holder acquire failed: err=%v res=%+v", err, held)
+		}
+		q, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+			HostID: "host111", AgentID: "worker-collider", SessionID: collidingID,
+			Workload: "go-test-race", WaitIfBusy: true,
+		})
+		if err != nil || !q.Queued {
+			t.Fatalf("queue failed: err=%v res=%+v", err, q)
+		}
+		if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+			LeaseID: held.Lease.LeaseID, AgentID: "holder-e",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		reqMsgs := drainCh(reqSub.Ch)
+		otherMsgs := drainCh(otherSub.Ch)
+		if len(reqMsgs) != 1 || reqMsgs[0].ToAgentID != "worker-collider" || reqMsgs[0].ToSessionID != collidingID {
+			t.Fatalf("expected 1 offer to worker-collider/%s, got %+v", collidingID, reqMsgs)
+		}
+		if len(otherMsgs) != 0 {
+			t.Fatalf("expected 0 live push messages for unrelated agent %s, got %+v", collidingID, otherMsgs)
+		}
+		inboxOther, err := svc.Inbox(ctx, InboxOptions{AgentID: collidingID, SessionID: "sess-other-own-88888"})
+		if err != nil || len(inboxOther.Messages) != 0 {
+			t.Fatalf("expected 0 inbox messages for unrelated agent %s, got err=%v msgs=%+v", collidingID, err, inboxOther.Messages)
+		}
+		inboxReq, err := svc.Inbox(ctx, InboxOptions{AgentID: "worker-collider", SessionID: collidingID})
+		if err != nil || len(inboxReq.Messages) != 1 || inboxReq.Messages[0].ToSessionID != collidingID {
+			t.Fatalf("expected 1 inbox message for worker-collider/%s, got err=%v msgs=%+v", collidingID, err, inboxReq.Messages)
+		}
+	})
+}
+
+func TestComputeWaitlistAckTimeout_OfflineSessionNotRevivedByOnlineSibling(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host111", Kind: "lan", OS: "linux", Cores: 16, MemTotalGB: 64, MaxSlots: 2, Tags: []string{"linux"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Session A starts idle/offline while sibling session B sharing the same agent_id is working.
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID: "shared-presence", SessionID: "sess-sibling-online-22", Status: "working",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	held, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "holder-pres", Workload: "go-test-race",
+	})
+	if err != nil || !held.Acquired {
+		t.Fatalf("holder acquire failed: err=%v res=%+v", err, held)
+	}
+	qA, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "shared-presence", SessionID: "sess-offline-a-111111",
+		Workload: "go-test-race", WaitIfBusy: true,
+	})
+	if err != nil || !qA.Queued {
+		t.Fatalf("session A queue failed: err=%v res=%+v", err, qA)
+	}
+
+	// Release holder -> session A receives pending_ack offer.
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: held.Lease.LeaseID, AgentID: "holder-pres",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pendingA, err := svc.ListComputeLeases(ctx, "host111", "shared-presence", "pending_ack")
+	if err != nil || len(pendingA) != 1 || pendingA[0].HolderSessionID != "sess-offline-a-111111" {
+		t.Fatalf("expected pending_ack offer for session A, got err=%v leases=%+v", err, pendingA)
+	}
+
+	// Offer times out after 61s; sibling B is STILL working, but A has no active presence.
+	// A MUST be dropped from the waitlist rather than requeued!
+	now = now.Add(61 * time.Second)
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := svc.ComputePoolSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.WaitlistCount != 0 {
+		t.Fatalf("expected offline session A dropped instead of revived by online sibling B, got waitlist=%+v", snap.Waitlist)
+	}
+	// Verify drop message was pinned to session A and did NOT leak to sibling B.
+	inboxA, err := svc.Inbox(ctx, InboxOptions{AgentID: "shared-presence", SessionID: "sess-offline-a-111111"})
+	if err != nil || len(inboxA.Messages) < 2 {
+		t.Fatalf("expected offer + expired drop messages in session A inbox, got err=%v msgs=%+v", err, inboxA.Messages)
+	}
+	inboxB, err := svc.Inbox(ctx, InboxOptions{AgentID: "shared-presence", SessionID: "sess-sibling-online-22"})
+	if err != nil || len(inboxB.Messages) != 0 {
+		t.Fatalf("expected 0 messages in sibling B inbox, got err=%v msgs=%+v", err, inboxB.Messages)
+	}
 }
 
 func TestComputeCancelWaitSessionIsolation(t *testing.T) {
