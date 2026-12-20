@@ -78,16 +78,16 @@ type RepoSummary struct {
 // MultiStatusReport aggregates health, freshness, and full StatusReport snapshots
 // across all repositories managed by a MultiDaemon.
 type MultiStatusReport struct {
-	MultiRepo     bool                    `json:"multi_repo"`
-	SocketPath    string                  `json:"socket_path,omitempty"`
-	HTTPAddr      string                  `json:"http_addr,omitempty"`
-	DefaultRepo   string                  `json:"default_repo,omitempty"`
-	RepoCount     int                     `json:"repo_count"`
-	OverallHealth string                  `json:"overall_health"` // "green", "syncing", "stale", "error"
+	MultiRepo     bool                            `json:"multi_repo"`
+	SocketPath    string                          `json:"socket_path,omitempty"`
+	HTTPAddr      string                          `json:"http_addr,omitempty"`
+	DefaultRepo   string                          `json:"default_repo,omitempty"`
+	RepoCount     int                             `json:"repo_count"`
+	OverallHealth string                          `json:"overall_health"` // "green", "syncing", "stale", "error"
 	BackfillQueue []string                        `json:"backfill_queue,omitempty"`
 	GitHubQuota   *autoreview.GitHubQuotaSnapshot `json:"github_quota,omitempty"`
-	Summaries     []RepoSummary           `json:"summaries"`
-	Repos         map[string]StatusReport `json:"repos"`
+	Summaries     []RepoSummary                   `json:"summaries"`
+	Repos         map[string]StatusReport         `json:"repos"`
 }
 
 // MultiSyncResult aggregates on-demand sync results across one or more mounted repos.
@@ -3258,6 +3258,7 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 		}
 		_ = jsoncodec.NewEncoder(w).Encode(m.MultiStatus())
 	})
+	mux.HandleFunc("/webhooks/github", m.handleGitHubWebhook)
 	if m.otlpHandler != nil {
 		mux.Handle("/v1/traces", m.otlpHandler)
 		mux.Handle("/v1/logs", m.otlpHandler)
