@@ -153,7 +153,7 @@ func (m *MultiDaemon) handleGitHubWebhook(w http.ResponseWriter, r *http.Request
 		writeWebhookJSON(w, http.StatusNotFound, map[string]string{"error": "github webhook receiver is disabled"})
 		return
 	}
-	secret := strings.TrimSpace(os.Getenv(secretEnv))
+	secret := os.Getenv(secretEnv)
 	if secret == "" {
 		writeWebhookJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "github webhook secret env var is empty"})
 		return
@@ -236,7 +236,16 @@ func (m *MultiDaemon) handleGitHubWebhook(w http.ResponseWriter, r *http.Request
 		cand.UpdatedAt = ts
 	}
 
-	if (cfg.EffectiveSkipDrafts() && cand.IsDraft) || (cfg.EffectiveSkipBots() && cand.IsBot) {
+	var skipBefore time.Time
+	if cfg.SkipExistingBefore != "" || m.AutoReviewStore() != nil {
+		sb, sbErr := m.effectiveAutoReviewSkipBefore(cfg)
+		if sbErr != nil {
+			writeWebhookJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "auto-review cutoff unavailable"})
+			return
+		}
+		skipBefore = sb
+	}
+	if !candidatePassesFilters(cand, cfg, skipBefore) {
 		writeWebhookJSON(w, http.StatusOK, map[string]any{"ok": true, "ignored": true, "reason": "filtered", "repo": normRepo, "pr": prNumber})
 		return
 	}

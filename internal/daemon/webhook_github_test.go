@@ -187,3 +187,76 @@ func TestHandleGitHubWebhook(t *testing.T) {
 		}
 	})
 }
+
+func TestHandleGitHubWebhook_CutoffAndWhitespaceSecret(t *testing.T) {
+	const secretEnv = "TREEDB_TEST_GH_WEBHOOK_SECRET_WS"
+	const secretVal = "  secret-with-spaces  "
+	t.Setenv(secretEnv, secretVal)
+
+	arCfg := config.AutoReviewConfig{
+		Enabled:            true,
+		Mode:               config.AutoReviewModeShadow,
+		Allowlist:          []string{"tree-db/*"},
+		WebhookSecretEnv:   secretEnv,
+		SkipExistingBefore: "2026-06-01T00:00:00Z",
+	}
+	store, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("autoreview.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
+		Store:           store,
+		Config:          arCfg,
+		RepoDirResolver: func(context.Context, string) (string, error) { return t.TempDir(), nil },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	md := &MultiDaemon{
+		regConfig: config.RegistryConfig{
+			AutoReview: &arCfg,
+		},
+		autoReviewStore: store,
+		autoReviewMgr:   mgr,
+	}
+
+	makeBody := func(number int, sha, updatedAt string) []byte {
+		b, _ := json.Marshal(map[string]any{
+			"action":     "opened",
+			"number":     number,
+			"repository": map[string]any{"full_name": "tree-db/treedb-repo-mcp"},
+			"pull_request": map[string]any{
+				"number":     number,
+				"title":      "Test PR",
+				"updated_at": updatedAt,
+				"head":       map[string]any{"sha": sha},
+				"base":       map[string]any{"sha": "2222222222222222222222222222222222222222"},
+				"user":       map[string]any{"login": "mikers", "type": "User"},
+			},
+		})
+		return b
+	}
+
+	// Historical PR predating skip_existing_before is ignored (200), signed with whitespace secret.
+	oldBody := makeBody(100, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "2026-05-01T00:00:00Z")
+	reqOld := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewReader(oldBody))
+	reqOld.Header.Set("X-GitHub-Event", "pull_request")
+	reqOld.Header.Set("X-Hub-Signature-256", signWebhookPayload(secretVal, oldBody))
+	recOld := httptest.NewRecorder()
+	md.handleGitHubWebhook(recOld, reqOld)
+	if recOld.Code != http.StatusOK {
+		t.Fatalf("old PR got status %d, want 200 (ignored): %s", recOld.Code, recOld.Body.String())
+	}
+
+	// Fresh PR after skip_existing_before is queued (202), proving whitespace secret verified cleanly.
+	newBody := makeBody(101, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "2026-06-15T00:00:00Z")
+	reqNew := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewReader(newBody))
+	reqNew.Header.Set("X-GitHub-Event", "pull_request")
+	reqNew.Header.Set("X-Hub-Signature-256", signWebhookPayload(secretVal, newBody))
+	recNew := httptest.NewRecorder()
+	md.handleGitHubWebhook(recNew, reqNew)
+	if recNew.Code != http.StatusAccepted {
+		t.Fatalf("new PR got status %d, want 202: %s", recNew.Code, recNew.Body.String())
+	}
+}
