@@ -3393,6 +3393,81 @@ func RunStdioProxyWithProfile(ctx context.Context, sockPath string, autoStartArg
 	return scanner.Err()
 }
 
+const (
+	daemonAutoStartTimeout      = 15 * time.Second
+	daemonAutoStartPollInterval = 150 * time.Millisecond
+	daemonAutoStartLogTailBytes = 2048
+)
+
+func daemonAutoStartLogPath(sockPath string) string {
+	if ext := filepath.Ext(sockPath); ext != "" {
+		return strings.TrimSuffix(sockPath, ext) + "-autostart.log"
+	}
+	return sockPath + "-autostart.log"
+}
+
+func openDaemonAutoStartLog(logPath string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+}
+
+func readLogTail(path string, maxBytes int) string {
+	if path == "" || maxBytes <= 0 {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() <= 0 {
+		return ""
+	}
+	truncated := false
+	if info.Size() > int64(maxBytes) {
+		if _, err := f.Seek(info.Size()-int64(maxBytes), io.SeekStart); err != nil {
+			return ""
+		}
+		truncated = true
+	}
+	b, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)))
+	if err != nil {
+		return ""
+	}
+	if truncated {
+		if nl := bytes.IndexByte(b, '\n'); nl >= 0 && nl < len(b)-1 {
+			b = b[nl+1:]
+		}
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func formatDaemonAutoStartErr(prefix, sockPath, logPath string, logOpenErr, cause error) error {
+	tail := ""
+	if logOpenErr == nil {
+		tail = readLogTail(logPath, daemonAutoStartLogTailBytes)
+	}
+	var logNote string
+	if logOpenErr != nil {
+		logNote = fmt.Sprintf("log unavailable: %v", logOpenErr)
+	} else {
+		logNote = fmt.Sprintf("log: %s", logPath)
+	}
+	if cause != nil {
+		if tail != "" {
+			return fmt.Errorf("%s on %s (%w): %s (%s)", prefix, sockPath, cause, tail, logNote)
+		}
+		return fmt.Errorf("%s on %s (%w) (%s)", prefix, sockPath, cause, logNote)
+	}
+	if tail != "" {
+		return fmt.Errorf("%s on %s: %s (%s)", prefix, sockPath, tail, logNote)
+	}
+	return fmt.Errorf("%s on %s (%s)", prefix, sockPath, logNote)
+}
+
 func ensureDaemonSocket(ctx context.Context, sockPath string, autoStartArgs []string) error {
 	if canDialUnix(sockPath) {
 		return nil
@@ -3404,27 +3479,75 @@ func ensureDaemonSocket(ctx context.Context, sockPath string, autoStartArgs []st
 	if err != nil {
 		return fmt.Errorf("resolve executable for daemon auto-start: %w", err)
 	}
+	return ensureDaemonSocketWithTimeout(ctx, sockPath, exe, autoStartArgs, daemonAutoStartTimeout)
+}
+
+func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, autoStartArgs []string, timeout time.Duration) error {
+	logPath := daemonAutoStartLogPath(sockPath)
+	logFile, logOpenErr := openDaemonAutoStartLog(logPath)
+
 	cmd := exec.Command(exe, autoStartArgs...)
 	cmd.Stdin = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
+	if logFile != nil {
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("auto-start daemon: %w", err)
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		if logOpenErr != nil {
+			return fmt.Errorf("auto-start daemon (log unavailable: %v): %w", logOpenErr, err)
+		}
+		return fmt.Errorf("auto-start daemon (log: %s): %w", logPath, err)
 	}
-	_ = cmd.Process.Release()
+	if logFile != nil {
+		// Parent closes its write descriptor immediately after spawn; child inherits its own.
+		_ = logFile.Close()
+	}
 
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	// Reap asynchronously so early daemon exit aborts polling immediately.
+	// Do not call cmd.Process.Release() once cmd.Wait() is running; with
+	// Setsid set, a healthy daemon survives proxy exit and is reparented to PID 1.
+	exitCh := make(chan error, 1)
+	go func() {
+		exitCh <- cmd.Wait()
+	}()
+
+	pollTicker := time.NewTicker(daemonAutoStartPollInterval)
+	defer pollTicker.Stop()
+	deadlineTimer := time.NewTimer(timeout)
+	defer deadlineTimer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			prefix := "canceled waiting for auto-started daemon"
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				prefix = "timed out waiting for auto-started daemon"
+			}
+			return formatDaemonAutoStartErr(prefix, sockPath, logPath, logOpenErr, ctx.Err())
+		case waitErr := <-exitCh:
+			if canDialUnix(sockPath) {
+				return nil
+			}
+			prefix := "auto-started daemon exited before listening"
+			if waitErr == nil {
+				prefix = "auto-started daemon exited with status 0 before listening"
+			}
+			return formatDaemonAutoStartErr(prefix, sockPath, logPath, logOpenErr, waitErr)
+		case <-deadlineTimer.C:
+			if canDialUnix(sockPath) {
+				return nil
+			}
+			return formatDaemonAutoStartErr("timed out waiting for auto-started daemon", sockPath, logPath, logOpenErr, nil)
+		case <-pollTicker.C:
+			if canDialUnix(sockPath) {
+				return nil
+			}
 		}
-		if canDialUnix(sockPath) {
-			return nil
-		}
-		time.Sleep(150 * time.Millisecond)
 	}
-	return fmt.Errorf("timed out waiting for auto-started daemon on %s", sockPath)
 }
 
 func canDialUnix(sockPath string) bool {
