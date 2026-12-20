@@ -1248,3 +1248,105 @@ func TestServeHTTP_AndServeStdio_WaitWriteFailureRollsBackClaim(t *testing.T) {
 		t.Fatalf("expected msg %s durably committed and NOT redelivered after ServeStdio wait, got %s", msg2ID, stdioDup.String())
 	}
 }
+
+func TestServeHTTP_PiggybackWriteFailureRollsBackClaim(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		RepoDir:       tmp,
+		DataDir:       filepath.Join(tmp, "db"),
+		GitHubRepo:    "tree-db/treedb-repo-mcp",
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := mcpserver.New(st, nil)
+
+	const agentID = "agent-mcp-pgfail"
+	const sessID = "session-mcp-pgfail-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	sendBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "agent_message",
+			"arguments": map[string]any{
+				"action":        "send",
+				"from_agent_id": "sender-pg",
+				"to_agent_id":   agentID,
+				"repo":          repo,
+				"subject":       "pg",
+				"body":          "piggyback",
+			},
+		},
+	})
+	recSend := httptest.NewRecorder()
+	reqSend := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(sendBody))
+	reqSend.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(recSend, reqSend)
+	if recSend.Code != http.StatusOK {
+		t.Fatalf("send failed: status=%d body=%s", recSend.Code, recSend.Body.String())
+	}
+	var env struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recSend.Body.Bytes(), &env); err != nil || len(env.Result.Content) == 0 {
+		t.Fatalf("decode send envelope: err=%v body=%s", err, recSend.Body.String())
+	}
+	var sent coord.MessageRecord
+	if err := json.Unmarshal([]byte(env.Result.Content[0].Text), &sent); err != nil {
+		t.Fatalf("decode sent message: err=%v text=%s", err, env.Result.Content[0].Text)
+	}
+
+	// Trigger piggyback via list_repos on a failing HTTP response writer.
+	pgBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "agent_activity",
+			"arguments": map[string]any{
+				"agent_id":   agentID,
+				"session_id": sessID,
+			},
+		},
+	})
+	fw := &failingMCPHTTPWriter{failWrite: true}
+	reqPG := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(pgBody))
+	reqPG.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(fw, reqPG)
+
+	// Because the HTTP write failed, the piggyback claim AND watermark MUST roll back
+	// so a subsequent explicit wait STILL receives the message.
+	waitBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "agent_message",
+			"arguments": map[string]any{
+				"action":      "wait",
+				"agent_id":    agentID,
+				"session_id":  sessID,
+				"repo":        repo,
+				"timeout_sec": 1,
+				"limit":       1,
+			},
+		},
+	})
+	recWait := httptest.NewRecorder()
+	reqWait := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(waitBody))
+	reqWait.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(recWait, reqWait)
+	if recWait.Code != http.StatusOK || !strings.Contains(recWait.Body.String(), sent.ID) {
+		t.Fatalf("expected msg %s recoverable in wait after piggyback write failure, status=%d body=%s", sent.ID, recWait.Code, recWait.Body.String())
+	}
+}

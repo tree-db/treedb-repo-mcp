@@ -355,8 +355,9 @@ type Service struct {
 	prGatePutMarkerFn    func(key, raw []byte) error
 	markDeliveredPutFn   func(key, raw []byte) error
 	rollbackPutFn        func(key, raw []byte) error
-	flushManagerFn       func() error
-	inboxDecodedCount    atomic.Int64
+	flushManagerFn         func() error
+	inboxDecodedCount      atomic.Int64
+	inboxIndexVisitedCount atomic.Int64
 	waitBeforeClaimFn     func()
 	waitBeforeClaimMsgsFn func([]MessageRecord)
 	waitBeforeLiveRecvFn  func()
@@ -1593,6 +1594,12 @@ func (s *Service) inboxDetailed(ctx context.Context, opts InboxOptions) (InboxRe
 		all = append(all, rec)
 	}
 
+	if oldestFirst && limit > 0 && s.msgCol != nil && len(aliasLowers)+len(canonSessionLower) > 0 && (!s.readOnly || (collectionHasIndex(s.msgCol, "to_lower") && collectionHasIndex(s.msgCol, "broadcast"))) {
+		if resp, ok, c := s.inboxOldestFirstBoundedLocked(agentID, opts, explicitReqSess, canonSessionLower, aliasLowers, repoKeys, taskLower, threadLower, prioLower, unreadOnly, afterID, nowUnix, limit); ok {
+			s.mu.RUnlock()
+			return resp, c, nil
+		}
+	}
 	if ids, ok := s.findMessageIDsForIdentityLocked(aliasLowers, canonSessionLower); ok {
 		if afterID != "" {
 			filtered := make([][]byte, 0, len(ids))

@@ -1,7 +1,9 @@
 package coord
 
 import (
+	"bytes"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
@@ -560,6 +562,222 @@ func (s *Service) findMessageIDsForAgentLocked(agentID string) ([][]byte, bool) 
 		return nil, false
 	}
 	return s.findMessageIDsForIdentityLocked(map[string]struct{}{low: {}}, "")
+}
+
+type messageIndexStream struct {
+	indexName string
+	value     any
+	exhausted bool
+}
+
+func (s *Service) messageIndexStreamsLocked(aliasLowers map[string]struct{}, canonSessionLower string) []messageIndexStream {
+	streams := make([]messageIndexStream, 0, len(aliasLowers)+2)
+	for low := range aliasLowers {
+		if low == "" {
+			continue
+		}
+		streams = append(streams, messageIndexStream{indexName: "to_lower", value: low})
+	}
+	if canonSessionLower != "" {
+		if _, dup := aliasLowers[canonSessionLower]; !dup {
+			streams = append(streams, messageIndexStream{indexName: "to_lower", value: canonSessionLower})
+		}
+		if collectionHasIndex(s.msgCol, "to_session_lower") {
+			streams = append(streams, messageIndexStream{indexName: "to_session_lower", value: canonSessionLower})
+		}
+	}
+	streams = append(streams, messageIndexStream{indexName: "broadcast", value: true})
+	return streams
+}
+
+func (s *Service) scanMessageIndexEqAfterLocked(indexName string, value any, afterID string, maxMatches int) ([][]byte, bool, bool) {
+	if s.msgCol == nil {
+		return nil, false, false
+	}
+	var out [][]byte
+	truncated := false
+	_, err := s.msgCol.ScanIndexRange(indexName, collections.IndexRangeOptions{
+		Lower:     collections.IndexRangeBound{Value: value, Inclusive: true},
+		Upper:     collections.IndexRangeBound{Value: value, Inclusive: true},
+		BorrowIDs: true,
+	}, func(id []byte) (bool, error) {
+		s.inboxIndexVisitedCount.Add(1)
+		if afterID != "" && string(id) <= afterID {
+			return true, nil
+		}
+		cp := make([]byte, len(id))
+		copy(cp, id)
+		out = append(out, cp)
+		if maxMatches > 0 && len(out) >= maxMatches {
+			truncated = true
+			return false, nil
+		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, false, false
+	}
+	return out, truncated, true
+}
+
+func (s *Service) inboxOldestFirstBoundedLocked(
+	agentID string,
+	opts InboxOptions,
+	explicitReqSess string,
+	canonSessionLower string,
+	aliasLowers map[string]struct{},
+	repoKeys []string,
+	taskLower, threadLower, prioLower string,
+	unreadOnly bool,
+	afterID string,
+	nowUnix int64,
+	limit int,
+) (InboxResponse, bool, bool) {
+	streams := s.messageIndexStreamsLocked(aliasLowers, canonSessionLower)
+	if len(streams) == 0 {
+		return InboxResponse{}, false, false
+	}
+	reader, rErr := doccodec.NewReader(s.msgCol)
+	if rErr != nil {
+		return InboxResponse{}, false, false
+	}
+	defer func() { _ = reader.Close() }()
+
+	chunkSize := limit * 2
+	if chunkSize < 16 {
+		chunkSize = 16
+	}
+	if chunkSize > 128 {
+		chunkSize = 128
+	}
+
+	var all []MessageRecord
+	unreadTotal := 0
+	complete := true
+	curAfterID := afterID
+	var buf []byte
+	seen := make(map[string]struct{}, chunkSize)
+	recordedStats := false
+
+	for len(all) < limit {
+		var batchSets [][][]byte
+		minTruncLast := ""
+		anyTruncated := false
+		for i := range streams {
+			if streams[i].exhausted {
+				continue
+			}
+			ids, trunc, ok := s.scanMessageIndexEqAfterLocked(streams[i].indexName, streams[i].value, curAfterID, chunkSize)
+			if !ok {
+				return InboxResponse{}, false, false
+			}
+			if !trunc {
+				streams[i].exhausted = true
+			} else if len(ids) > 0 {
+				anyTruncated = true
+				lastID := string(ids[len(ids)-1])
+				if minTruncLast == "" || lastID < minTruncLast {
+					minTruncLast = lastID
+				}
+			}
+			if len(ids) > 0 {
+				batchSets = append(batchSets, ids)
+			}
+		}
+		if !recordedStats {
+			s.stats.recordIndexed(ColAgentMessages, "to_lower", "broadcast")
+			recordedStats = true
+		}
+		merged := unionIDSets(batchSets...)
+		sort.Slice(merged, func(i, j int) bool {
+			return bytes.Compare(merged[i], merged[j]) < 0
+		})
+		for _, id := range merged {
+			idStr := string(id)
+			if anyTruncated && minTruncLast != "" && idStr > minTruncLast {
+				break
+			}
+			if _, dup := seen[idStr]; dup {
+				continue
+			}
+			seen[idStr] = struct{}{}
+			raw, nextBuf, found, gErr := reader.GetIntoJSON(id, buf)
+			buf = nextBuf
+			if gErr != nil {
+				complete = false
+				continue
+			}
+			if !found || len(raw) == 0 {
+				continue
+			}
+			s.inboxDecodedCount.Add(1)
+			var rec MessageRecord
+			if DecodeMessageRecord(raw, &rec) != nil {
+				complete = false
+				continue
+			}
+			if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
+				continue
+			}
+			if !messageMatchesSessionRequest(rec, explicitReqSess, canonSessionLower, aliasLowers) {
+				continue
+			}
+			if len(repoKeys) > 0 && !(opts.IncludeEmptyRepo && strings.TrimSpace(rec.Repo) == "") && !s.repoMatchesKeys(rec.Repo, repoKeys) {
+				continue
+			}
+			if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
+				continue
+			}
+			if threadLower != "" && strings.ToLower(rec.ThreadID) != threadLower {
+				continue
+			}
+			if prioLower != "" && strings.ToLower(rec.Priority) != prioLower {
+				continue
+			}
+			unread := isUnreadForIdentity(rec, canonSessionLower, aliasLowers)
+			rec.Unread = unread
+			if unread {
+				unreadTotal++
+			}
+			if unreadOnly && !unread {
+				continue
+			}
+			if afterID != "" && rec.ID <= afterID {
+				continue
+			}
+			if opts.UndeliveredOnly {
+				if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) {
+					continue
+				}
+				if s.isPendingLiveDeliveredLocked(rec.ID, canonSessionLower, aliasLowers, nowUnix) || s.isInFlightClaimedLocked(rec.ID, canonSessionLower, aliasLowers) {
+					continue
+				}
+			}
+			all = append(all, rec)
+			if len(all) >= limit {
+				break
+			}
+		}
+		if len(all) >= limit || !anyTruncated || minTruncLast == "" || minTruncLast <= curAfterID {
+			break
+		}
+		curAfterID = minTruncLast
+	}
+
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].CreatedAt != all[j].CreatedAt {
+			return all[i].CreatedAt < all[j].CreatedAt
+		}
+		return all[i].ID < all[j].ID
+	})
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	return InboxResponse{
+		AgentID:     agentID,
+		UnreadCount: unreadTotal,
+		Messages:    all,
+	}, true, complete
 }
 
 func (s *Service) loadMessagesByIDsLocked(ids [][]byte) ([]MessageRecord, bool) {

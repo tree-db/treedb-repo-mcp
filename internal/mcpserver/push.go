@@ -490,14 +490,34 @@ func (s *Server) attachPiggybackMessages(ctx context.Context, toolName string, a
 	if toolName == "agent_activity" {
 		return
 	}
-	msgs := coordSvc.PopPiggybackMessagesForSession(ctx, agentID, sessionID, 5)
+	msgs, claimHandle := coordSvc.PopPiggybackMessagesForSessionWithClaim(ctx, agentID, sessionID, 5)
 	if len(msgs) == 0 {
+		if claimHandle != nil {
+			claimHandle.Rollback()
+		}
 		return
+	}
+	transferred := false
+	if claimHandle != nil {
+		defer func() {
+			if !transferred {
+				claimHandle.Rollback()
+			}
+		}()
 	}
 	res.Content = append(res.Content, toolContent{
 		Type: "text",
 		Text: formatPiggybackPush(agentID, msgs),
 	})
+	if claimHandle != nil {
+		if committer, ok := ctx.Value(pendingDeliveryCommitKey{}).(*pendingDeliveryCommitter); ok && committer != nil {
+			committer.Add(claimHandle)
+			transferred = true
+		} else {
+			claimHandle.Commit()
+			transferred = true
+		}
+	}
 }
 
 func formatWatcherOfflineNudge(agentID, sessionID string) string {

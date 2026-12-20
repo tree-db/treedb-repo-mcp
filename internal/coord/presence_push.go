@@ -2919,13 +2919,27 @@ func (s *Service) PopPiggybackMessages(ctx context.Context, agentID string, limi
 // "session:"+canonSessionLower when canonical so switching aliases mid-session
 // neither re-scans nor drops messages.
 func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, sessionID string, limit int) []MessageRecord {
+	msgs, _ := s.popPiggybackMessagesForSession(ctx, agentID, sessionID, limit, false)
+	return msgs
+}
+
+// PopPiggybackMessagesForSessionWithClaim behaves like
+// PopPiggybackMessagesForSession except that it reserves returned messages
+// strictly in memory and returns a DeliveryBatchHandle so transports (HTTP/stdio)
+// can commit markers and advance piggyLastSeq only after the response write
+// succeeds, or roll back on write/flush failure.
+func (s *Service) PopPiggybackMessagesForSessionWithClaim(ctx context.Context, agentID, sessionID string, limit int) ([]MessageRecord, *DeliveryBatchHandle) {
+	return s.popPiggybackMessagesForSession(ctx, agentID, sessionID, limit, true)
+}
+
+func (s *Service) popPiggybackMessagesForSession(ctx context.Context, agentID, sessionID string, limit int, deferCommit bool) ([]MessageRecord, *DeliveryBatchHandle) {
 	if s == nil {
-		return nil
+		return nil, nil
 	}
 	s.retryPendingClaimRollbacks()
 	aid := trimRunes(agentID, 120)
 	if aid == "" {
-		return nil
+		return nil, nil
 	}
 	low := strings.ToLower(aid)
 	explicitReqSess := ""
@@ -2945,7 +2959,7 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 	lastSeq := s.presence.piggyLastSeq[fastPiggyKey]
 	s.presence.piggyMu.Unlock()
 	if lastSeq == curSeq {
-		return nil
+		return nil, nil
 	}
 
 	if limit <= 0 {
@@ -2957,7 +2971,7 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 	s.mu.RLock()
 	if s.closed {
 		s.mu.RUnlock()
-		return nil
+		return nil, nil
 	}
 	nowUnix := s.now().Unix()
 	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(aid, sessionID)
@@ -3028,30 +3042,8 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 		undelivered = undelivered[:limit]
 	}
 	claimComplete := true
-	if len(undelivered) > 0 && !s.readOnly {
-		ids := make([]string, 0, len(undelivered))
-		for _, m := range undelivered {
-			ids = append(ids, m.ID)
-		}
-		effSess := sessionID
-		if effSess == "" && canonSessionLower != "" {
-			effSess = canonSessionLower
-		}
-		claimed, ok := s.markDeliveredForSessionInternal(aid, effSess, ids, "piggyback", true)
-		claimComplete = ok
-		if len(claimed) < len(undelivered) {
-			filtered := undelivered[:0]
-			for _, m := range undelivered {
-				if _, won := claimed[m.ID]; won {
-					filtered = append(filtered, m)
-				}
-			}
-			undelivered = filtered
-		}
-	}
-	// Advance bounded piggyLastSeq to curSeq only when no undelivered messages
-	// remain AND the read + atomic delivery claim completed without errors.
-	if !hasMore && readComplete && claimComplete {
+	var batchHandle *DeliveryBatchHandle
+	advancePiggyWatermark := func() {
 		s.presence.piggyMu.Lock()
 		if explicitReqSess != "" {
 			s.presence.setPiggySeqLocked(sessionMarkerKey(explicitReqSess), curSeq)
@@ -3063,7 +3055,50 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 		}
 		s.presence.piggyMu.Unlock()
 	}
-	return undelivered
+	if len(undelivered) > 0 && !s.readOnly {
+		effSess := sessionID
+		if effSess == "" && canonSessionLower != "" {
+			effSess = canonSessionLower
+		}
+		if deferCommit {
+			var rErr error
+			undelivered, batchHandle, _, _, rErr = s.reserveBatchForWait(ctx, aid, effSess, "", 0, inFlightClaimFilter{}, undelivered, "piggyback")
+			if rErr != nil {
+				claimComplete = false
+				undelivered = nil
+				batchHandle = nil
+			}
+		} else {
+			ids := make([]string, 0, len(undelivered))
+			for _, m := range undelivered {
+				ids = append(ids, m.ID)
+			}
+			claimed, ok := s.markDeliveredForSessionInternal(aid, effSess, ids, "piggyback", true)
+			claimComplete = ok
+			if len(claimed) < len(undelivered) {
+				filtered := undelivered[:0]
+				for _, m := range undelivered {
+					if _, won := claimed[m.ID]; won {
+						filtered = append(filtered, m)
+					}
+				}
+				undelivered = filtered
+			}
+		}
+	}
+	// Advance bounded piggyLastSeq to curSeq only when no undelivered messages
+	// remain AND the read + delivery claim completed without errors. When
+	// deferCommit is true and a handle is returned, defer advancing the
+	// watermark until Commit() succeeds so a failed transport write never hides
+	// rolled-back messages behind piggyLastSeq.
+	if !hasMore && readComplete && claimComplete {
+		if batchHandle != nil {
+			batchHandle.onCommit = advancePiggyWatermark
+		} else {
+			advancePiggyWatermark()
+		}
+	}
+	return undelivered, batchHandle
 }
 
 // MarkDelivered records that messageIDs were pushed/delivered to agentID
@@ -3330,6 +3365,7 @@ type DeliveryBatchHandle struct {
 	targets     map[string]claimedDeliveryTarget
 	expiresByID map[string]int64
 	transport   string
+	onCommit    func()
 	done        bool
 }
 
@@ -3350,8 +3386,10 @@ func (h *DeliveryBatchHandle) Commit() {
 	h.done = true
 	targets := h.targets
 	expiresByID := h.expiresByID
+	onCommit := h.onCommit
 	h.targets = nil
 	h.expiresByID = nil
+	h.onCommit = nil
 	svc := h.svc
 	transport := h.transport
 	h.mu.Unlock()
@@ -3382,6 +3420,9 @@ func (h *DeliveryBatchHandle) Commit() {
 			svc.recordPendingLiveDeliveredLocked(marker)
 		}
 		svc.mu.Unlock()
+	}
+	if onCommit != nil {
+		onCommit()
 	}
 }
 

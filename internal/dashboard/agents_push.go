@@ -203,6 +203,9 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 	if !deliverUnread {
 		connectAfterID = cursor
 	}
+	if h.beforeSSESubscribeFn != nil {
+		h.beforeSSESubscribeFn(cursor)
+	}
 	sub, unsub, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
 		AgentID:            agentID,
 		Transport:          transport,
@@ -415,10 +418,8 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	rollbackCh := coordSvc.DeliveryRollbackSignal()
-	if deliverUnread {
-		if !runDrain("") {
-			return
-		}
+	if !runDrain("") {
+		return
 	}
 
 	ticker := time.NewTicker(25 * time.Second)

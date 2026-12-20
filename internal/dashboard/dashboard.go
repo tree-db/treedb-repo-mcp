@@ -88,6 +88,7 @@ type Handler struct {
 
 	slowHTTPThreshold    time.Duration
 	slowHTTPThresholdSet bool
+	beforeSSESubscribeFn func(cursor string)
 	slowLogf             func(string, ...any)
 
 	overviewCache overviewSWRStore

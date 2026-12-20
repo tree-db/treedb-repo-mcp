@@ -2665,3 +2665,51 @@ func TestHandleMessageStream_LiveOnlyUnblockedByPreConnectionClaim(t *testing.T)
 		t.Fatalf("expected live-only stream to deliver [%s] despite pre-connection claim, got %v", live.ID, got)
 	}
 }
+
+func TestHandleMessageStream_LiveOnlyClosesGapBetweenCursorAndSubscribe(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-gap"
+	const sessID = "session-sse-gap-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	// Pre-existing message strictly before cursor MUST NOT be replayed.
+	if _, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-gap", ToAgentID: agentID, Repo: repo, Subject: "old", Body: "old",
+	}); err != nil {
+		t.Fatalf("SendMessage old: %v", err)
+	}
+
+	var gapMsg coord.MessageRecord
+	var gapErr error
+	h.beforeSSESubscribeFn = func(string) {
+		// Persisted & published strictly between cursor capture and broker subscription.
+		gapMsg, gapErr = svc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "sender-gap", ToAgentID: agentID, Repo: repo, Subject: "gap", Body: "gap",
+		})
+	}
+
+	rw := &recordingFlushResponseWriter{}
+	sseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&deliver_unread=false"
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, url, nil).WithContext(sseCtx)) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(rw.ids()) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := rw.ids()
+	cancel()
+	<-done
+	if gapErr != nil {
+		t.Fatalf("SendMessage gap: %v", gapErr)
+	}
+	if len(got) != 1 || got[0] != gapMsg.ID {
+		t.Fatalf("expected live-only stream to capture gap message [%s] with no subsequent traffic, got %v", gapMsg.ID, got)
+	}
+}

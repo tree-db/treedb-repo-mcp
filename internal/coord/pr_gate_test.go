@@ -15410,6 +15410,7 @@ func TestInboxDetailed_OldestFirstStopsDecodingAtLimit(t *testing.T) {
 	}
 
 	svc.inboxDecodedCount.Store(0)
+	svc.inboxIndexVisitedCount.Store(0)
 	unreadOnly := true
 	resp, complete, err := svc.InboxDetailed(ctx, InboxOptions{
 		AgentID:     agentID,
@@ -15425,5 +15426,9 @@ func TestInboxDetailed_OldestFirstStopsDecodingAtLimit(t *testing.T) {
 	decoded := svc.inboxDecodedCount.Load()
 	if decoded != 5 {
 		t.Fatalf("expected OldestFirst Limit=5 over %d messages to decode only 5 records, got %d", total, decoded)
+	}
+	visited := svc.inboxIndexVisitedCount.Load()
+	if visited >= total {
+		t.Fatalf("expected OldestFirst Limit=5 index scan bounded below %d entries, got %d", total, visited)
 	}
 }
