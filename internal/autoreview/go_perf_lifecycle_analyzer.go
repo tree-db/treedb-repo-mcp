@@ -935,6 +935,18 @@ func cloneBoolMap(src map[string]bool) map[string]bool {
 	return dst
 }
 
+func mergeTaintMaps(maps ...map[string]string) map[string]string {
+	merged := make(map[string]string)
+	for _, m := range maps {
+		for k, v := range m {
+			if _, exists := merged[k]; !exists {
+				merged[k] = v
+			}
+		}
+	}
+	return merged
+}
+
 func replaceAcquireMap(dst, src map[string]*resourceAcquire) {
 	if dst == nil {
 		return
@@ -1060,6 +1072,7 @@ type bindingUpdate struct {
 	setCapped bool
 	delCapped bool
 	setTaint  bool
+	delTaint  bool
 	taintOrig string
 }
 
@@ -1233,6 +1246,20 @@ func (lc *lifecycleChecker) applyRangeBindings(s *ast.RangeStmt, capped map[stri
 			lc.bindNewVar(name)
 		}
 	}
+}
+
+func restoreShadowTaint(shadow map[string]varScopeSnapshot, taint map[string]string) map[string]string {
+	for name, snap := range shadow {
+		if snap.hadTaint {
+			if taint == nil {
+				taint = make(map[string]string)
+			}
+			taint[name] = snap.taintVal
+		} else if taint != nil {
+			delete(taint, name)
+		}
+	}
+	return taint
 }
 
 func (lc *lifecycleChecker) restoreShadowCappedOnly(shadow map[string]varScopeSnapshot, capped map[string]bool) {
@@ -1417,6 +1444,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 			if lc.syncIIFE && len(shadowed) > 0 {
 				for i := retStart; i < len(lc.syncReturns); i++ {
 					lc.restoreShadowCappedOnly(shadowed, lc.syncReturns[i].capped)
+					lc.syncReturns[i].taint = restoreShadowTaint(shadowed, lc.syncReturns[i].taint)
 				}
 			}
 			lc.restoreShadow(shadowed, curCapped)
@@ -1519,6 +1547,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 					held:   retHeld,
 					locked: retLocked,
 					capped: cloneBoolMap(curCapped),
+					taint:  cloneStringMap(lc.taintedVars),
 				})
 			}
 			return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
@@ -1625,6 +1654,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 			thenLocked := cloneAcquireMap(curLocked)
 			thenCapped := cloneBoolMap(curCapped)
 			thenDeferred := cloneDeferredMap(curDeferred)
+			baseTaint := cloneStringMap(lc.taintedVars)
 			lc.releaseFromCondForBranch(s.Cond, true, thenHeld, thenLocked)
 
 			// Skip reporting leak for `f, err := Open(...); if err != nil { return ... }`.
@@ -1635,6 +1665,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 			lc.applyNegativeCapGuards(s.Cond, curCapped, false)
 
 			thenHeld, thenLocked, thenCapped, thenDeferred, thenExits := lc.walkBlock(s.Body, thenHeld, thenLocked, thenCapped, thenDeferred)
+			thenTaint := cloneStringMap(lc.taintedVars)
 
 			var (
 				elseHeld     = cloneAcquireMap(curHeld)
@@ -1643,6 +1674,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 				elseDeferred = cloneDeferredMap(curDeferred)
 				elseExits    bool
 			)
+			lc.taintedVars = cloneStringMap(baseTaint)
 			lc.releaseFromCondForBranch(s.Cond, false, elseHeld, elseLocked)
 			if s.Else != nil {
 				lc.applyNegativeCapGuards(s.Cond, elseCapped, true)
@@ -1653,13 +1685,16 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 					elseHeld, elseLocked, elseCapped, elseDeferred, elseExits = lc.walkBlock(wrap, elseHeld, elseLocked, elseCapped, elseDeferred)
 				}
 			}
+			elseTaint := cloneStringMap(lc.taintedVars)
 
 			// If a branch explicitly unlocked a lock or invalidated a cap on all
 			// surviving paths, replace state with the sole surviving branch's state.
 			if thenExits && elseExits {
+				lc.taintedVars = baseTaint
 				lc.restoreShadow(initShadow, curCapped)
 				return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 			} else if thenExits {
+				lc.taintedVars = elseTaint
 				curHeld = elseHeld
 				curLocked = elseLocked
 				curDeferred = elseDeferred
@@ -1670,17 +1705,20 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 				}
 				curCapped = cloneBoolMap(elseCapped)
 			} else if elseExits {
+				lc.taintedVars = thenTaint
 				curHeld = thenHeld
 				curLocked = thenLocked
 				curDeferred = thenDeferred
 				curCapped = cloneBoolMap(thenCapped)
 			} else if s.Else != nil {
+				lc.taintedVars = mergeTaintMaps(thenTaint, elseTaint)
 				curHeld, curLocked, curCapped, curDeferred = mergeBranchStates([]branchState{
 					{held: thenHeld, locked: thenLocked, capped: thenCapped, deferred: thenDeferred},
 					{held: elseHeld, locked: elseLocked, capped: elseCapped, deferred: elseDeferred},
 				})
 			} else {
 				// No else branch: merge surviving then path with false-condition state.
+				lc.taintedVars = mergeTaintMaps(thenTaint, elseTaint)
 				curHeld, curLocked, curCapped, curDeferred = mergeBranchStates([]branchState{
 					{held: thenHeld, locked: thenLocked, capped: thenCapped, deferred: thenDeferred},
 					{held: elseHeld, locked: elseLocked, capped: elseCapped, deferred: elseDeferred},
@@ -1712,12 +1750,15 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 				}
 				// Pass 2: analyze blocking checks, receive assignments, and clause
 				// bodies starting from clones of the shared post-operand state.
+				commonTaint := cloneStringMap(lc.taintedVars)
 				var surviving []branchState
+				var survivingTaints []map[string]string
 				for _, cc := range clauses {
 					clauseHeld := cloneAcquireMap(commonHeld)
 					clauseLocked := cloneAcquireMap(commonLocked)
 					clauseCapped := cloneBoolMap(commonCapped)
 					clauseDeferred := cloneDeferredMap(commonDeferred)
+					lc.taintedVars = cloneStringMap(commonTaint)
 					var commShadow map[string]varScopeSnapshot
 					var commDeclared map[string]bool
 					if cc.Comm != nil {
@@ -1735,10 +1776,12 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 						if lc.syncIIFE {
 							for i := clauseRetStart; i < len(lc.syncReturns); i++ {
 								lc.restoreShadowCappedOnly(commShadow, lc.syncReturns[i].capped)
+								lc.syncReturns[i].taint = restoreShadowTaint(commShadow, lc.syncReturns[i].taint)
 							}
 						}
 						for i := breakStart; i < len(lc.breakStack[frameIdx].breaks); i++ {
 							lc.restoreShadowCappedOnly(commShadow, lc.breakStack[frameIdx].breaks[i].capped)
+							lc.breakStack[frameIdx].breaks[i].taint = restoreShadowTaint(commShadow, lc.breakStack[frameIdx].breaks[i].taint)
 						}
 						lc.restoreShadow(commShadow, cCapped)
 					}
@@ -1749,15 +1792,23 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 							capped:   cCapped,
 							deferred: cDeferred,
 						})
+						survivingTaints = append(survivingTaints, cloneStringMap(lc.taintedVars))
 					}
 				}
 				frame := lc.popBreakFrame(frameIdx)
 				surviving = append(surviving, frame.breaks...)
+				for _, b := range frame.breaks {
+					survivingTaints = append(survivingTaints, b.taint)
+				}
 				if len(clauses) > 0 {
 					if len(surviving) == 0 {
+						lc.taintedVars = commonTaint
 						return commonHeld, commonLocked, commonCapped, commonDeferred, true, lastAssignAcq
 					}
+					lc.taintedVars = mergeTaintMaps(survivingTaints...)
 					curHeld, curLocked, curCapped, curDeferred = mergeBranchStates(surviving)
+				} else {
+					lc.taintedVars = commonTaint
 				}
 			}
 			lastAssignAcq = nil
@@ -1777,8 +1828,11 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 			if s.Body != nil {
 				frameIdx := lc.pushBreakFrame(labels, false)
 				hasDefault := false
+				baseTaint := cloneStringMap(lc.taintedVars)
 				var surviving []branchState
+				var survivingTaints []map[string]string
 				var pendingFallthrough []branchState
+				var pendingFallthroughTaints []map[string]string
 				clauses := make([]*ast.CaseClause, 0, len(s.Body.List))
 				for _, clause := range s.Body.List {
 					if cc, ok := clause.(*ast.CaseClause); ok {
@@ -1789,6 +1843,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 					if cc.List == nil {
 						hasDefault = true
 					}
+					lc.taintedVars = cloneStringMap(baseTaint)
 					for _, expr := range cc.List {
 						lc.checkExprsInStmt(expr, curHeld, curLocked, curCapped)
 					}
@@ -1804,6 +1859,11 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 						entryStates = append(entryStates, pendingFallthrough...)
 						pendingFallthrough = nil
 						entryHeld, entryLocked, entryCapped, entryDeferred = mergeBranchStates(entryStates)
+						entryTaints := make([]map[string]string, 0, 1+len(pendingFallthroughTaints))
+						entryTaints = append(entryTaints, baseTaint)
+						entryTaints = append(entryTaints, pendingFallthroughTaints...)
+						pendingFallthroughTaints = nil
+						lc.taintedVars = mergeTaintMaps(entryTaints...)
 					}
 					body := cc.Body
 					hasFallthrough := false
@@ -1820,13 +1880,18 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 						}
 						if hasFallthrough {
 							pendingFallthrough = append(pendingFallthrough, st)
+							pendingFallthroughTaints = append(pendingFallthroughTaints, cloneStringMap(lc.taintedVars))
 						} else {
 							surviving = append(surviving, st)
+							survivingTaints = append(survivingTaints, cloneStringMap(lc.taintedVars))
 						}
 					}
 				}
 				frame := lc.popBreakFrame(frameIdx)
 				surviving = append(surviving, frame.breaks...)
+				for _, b := range frame.breaks {
+					survivingTaints = append(survivingTaints, b.taint)
+				}
 				if !hasDefault {
 					// Without a default clause, the incoming state can bypass every case.
 					surviving = append(surviving, branchState{
@@ -1835,11 +1900,14 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 						capped:   curCapped,
 						deferred: curDeferred,
 					})
+					survivingTaints = append(survivingTaints, baseTaint)
 				}
 				if len(surviving) == 0 {
+					lc.taintedVars = baseTaint
 					lc.restoreShadow(initShadow, curCapped)
 					return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 				}
+				lc.taintedVars = mergeTaintMaps(survivingTaints...)
 				curHeld, curLocked, curCapped, curDeferred = mergeBranchStates(surviving)
 			}
 			lc.restoreShadow(initShadow, curCapped)
@@ -1877,7 +1945,9 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 			if s.Body != nil {
 				frameIdx := lc.pushBreakFrame(labels, false)
 				hasDefault := false
+				baseTaint := cloneStringMap(lc.taintedVars)
 				var surviving []branchState
+				var survivingTaints []map[string]string
 				for _, clause := range s.Body.List {
 					cc, ok := clause.(*ast.CaseClause)
 					if !ok {
@@ -1886,6 +1956,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 					if cc.List == nil {
 						hasDefault = true
 					}
+					lc.taintedVars = cloneStringMap(baseTaint)
 					cHeld, cLocked, cCapped, cDeferred, cExits := lc.walkBlock(&ast.BlockStmt{List: cc.Body}, curHeld, curLocked, curCapped, curDeferred)
 					if !cExits {
 						surviving = append(surviving, branchState{
@@ -1894,10 +1965,14 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 							capped:   cCapped,
 							deferred: cDeferred,
 						})
+						survivingTaints = append(survivingTaints, cloneStringMap(lc.taintedVars))
 					}
 				}
 				frame := lc.popBreakFrame(frameIdx)
 				surviving = append(surviving, frame.breaks...)
+				for _, b := range frame.breaks {
+					survivingTaints = append(survivingTaints, b.taint)
+				}
 				if !hasDefault {
 					// Without a default clause, the incoming state can bypass every case.
 					surviving = append(surviving, branchState{
@@ -1906,11 +1981,14 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 						capped:   curCapped,
 						deferred: curDeferred,
 					})
+					survivingTaints = append(survivingTaints, baseTaint)
 				}
 				if len(surviving) == 0 {
+					lc.taintedVars = baseTaint
 					lc.restoreShadow(scopeShadow, curCapped)
 					return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 				}
+				lc.taintedVars = mergeTaintMaps(survivingTaints...)
 				curHeld, curLocked, curCapped, curDeferred = mergeBranchStates(surviving)
 			}
 			lc.restoreShadow(scopeShadow, curCapped)
@@ -1944,22 +2022,29 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 					return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 				}
 			}
+			baseTaint := cloneStringMap(lc.taintedVars)
 			loopCapped := lc.reconcileLoopEntryCapped(labels, s.Body, s.Post, nil, curHeld, curLocked, curCapped)
 			lc.checkExprsInStmt(s.Cond, curHeld, curLocked, loopCapped)
 			frameIdx := lc.pushBreakFrame(labels, true)
 			bodyHeld, bodyLocked, bodyCapped, bodyDeferred, bodyExits := lc.walkBlock(s.Body, curHeld, curLocked, loopCapped, curDeferred)
+			bodyTaint := cloneStringMap(lc.taintedVars)
 			frame := lc.popBreakFrame(frameIdx)
 
 			applyPost := func(st branchState) (branchState, bool) {
+				lc.taintedVars = cloneStringMap(st.taint)
 				if s.Post == nil {
 					return st, false
 				}
 				pHeld, pLocked, pCapped, pDeferred, pExits := lc.walkStmts([]ast.Stmt{s.Post}, st.held, st.locked, st.capped, st.deferred, false)
-				return branchState{held: pHeld, locked: pLocked, capped: pCapped, deferred: pDeferred}, pExits
+				return branchState{held: pHeld, locked: pLocked, capped: pCapped, deferred: pDeferred, taint: cloneStringMap(lc.taintedVars)}, pExits
 			}
 
 			var surviving []branchState
+			var survivingTaints []map[string]string
 			surviving = append(surviving, frame.breaks...)
+			for _, b := range frame.breaks {
+				survivingTaints = append(survivingTaints, b.taint)
+			}
 			if s.Cond != nil {
 				// Conditional loops may exit after zero iterations, after a continue,
 				// or after completing the body. Apply s.Post to surviving body
@@ -1969,10 +2054,13 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 					locked:   curLocked,
 					capped:   curCapped,
 					deferred: curDeferred,
+					taint:    baseTaint,
 				})
+				survivingTaints = append(survivingTaints, baseTaint)
 				for _, cont := range frame.continues {
 					if postState, postExits := applyPost(cont); !postExits {
 						surviving = append(surviving, postState)
+						survivingTaints = append(survivingTaints, postState.taint)
 					}
 				}
 				if !bodyExits {
@@ -1981,8 +2069,10 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 						locked:   bodyLocked,
 						capped:   bodyCapped,
 						deferred: bodyDeferred,
+						taint:    bodyTaint,
 					}); !postExits {
 						surviving = append(surviving, postState)
+						survivingTaints = append(survivingTaints, postState.taint)
 					}
 				}
 			} else if s.Post != nil {
@@ -1997,13 +2087,16 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 						locked:   bodyLocked,
 						capped:   bodyCapped,
 						deferred: bodyDeferred,
+						taint:    bodyTaint,
 					})
 				}
 			}
 			if len(surviving) == 0 {
+				lc.taintedVars = baseTaint
 				lc.restoreShadow(initShadow, curCapped)
 				return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
 			}
+			lc.taintedVars = mergeTaintMaps(survivingTaints...)
 			curHeld, curLocked, curCapped, curDeferred = mergeBranchStates(surviving)
 			lc.restoreShadow(initShadow, curCapped)
 			lastAssignAcq = nil
@@ -2012,30 +2105,43 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 			lc.checkExprsInStmt(s.X, curHeld, curLocked, curCapped)
 			rangeShadow := lc.captureRangeShadow(s, curCapped)
 			retStart := len(lc.syncReturns)
+			baseTaint := cloneStringMap(lc.taintedVars)
 			loopCapped := lc.reconcileLoopEntryCapped(labels, s.Body, nil, s, curHeld, curLocked, curCapped)
 			bodyInitCapped := cloneBoolMap(loopCapped)
 			lc.applyRangeBindings(s, bodyInitCapped)
 			frameIdx := lc.pushBreakFrame(labels, true)
 			bodyHeld, bodyLocked, bodyCapped, bodyDeferred, bodyExits := lc.walkBlock(s.Body, curHeld, curLocked, bodyInitCapped, curDeferred)
+			bodyTaint := cloneStringMap(lc.taintedVars)
 			frame := lc.popBreakFrame(frameIdx)
 
 			surviving := []branchState{
 				{held: curHeld, locked: curLocked, capped: curCapped, deferred: curDeferred},
 			}
+			survivingTaints := []map[string]string{baseTaint}
 			surviving = append(surviving, frame.breaks...)
+			for _, b := range frame.breaks {
+				survivingTaints = append(survivingTaints, b.taint)
+			}
 			surviving = append(surviving, frame.continues...)
+			for _, c := range frame.continues {
+				survivingTaints = append(survivingTaints, c.taint)
+			}
 			if !bodyExits {
 				surviving = append(surviving, branchState{
 					held:     bodyHeld,
 					locked:   bodyLocked,
 					capped:   bodyCapped,
 					deferred: bodyDeferred,
+					taint:    bodyTaint,
 				})
+				survivingTaints = append(survivingTaints, bodyTaint)
 			}
+			lc.taintedVars = mergeTaintMaps(survivingTaints...)
 			curHeld, curLocked, curCapped, curDeferred = mergeBranchStates(surviving)
 			if lc.syncIIFE && len(rangeShadow) > 0 {
 				for i := retStart; i < len(lc.syncReturns); i++ {
 					lc.restoreShadowCappedOnly(rangeShadow, lc.syncReturns[i].capped)
+					lc.syncReturns[i].taint = restoreShadowTaint(rangeShadow, lc.syncReturns[i].taint)
 				}
 			}
 			lc.restoreShadow(rangeShadow, curCapped)
@@ -2049,6 +2155,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 						locked:   cloneAcquireMap(curLocked),
 						capped:   cloneBoolMap(curCapped),
 						deferred: cloneDeferredMap(curDeferred),
+						taint:    cloneStringMap(lc.taintedVars),
 					})
 				}
 				return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
@@ -2060,6 +2167,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 						locked:   cloneAcquireMap(curLocked),
 						capped:   cloneBoolMap(curCapped),
 						deferred: cloneDeferredMap(curDeferred),
+						taint:    cloneStringMap(lc.taintedVars),
 					})
 				}
 				return curHeld, curLocked, curCapped, curDeferred, true, lastAssignAcq
@@ -2886,6 +2994,7 @@ type branchState struct {
 	locked   map[string]*resourceAcquire
 	capped   map[string]bool
 	deferred map[string]string
+	taint    map[string]string
 }
 
 func mergeBranchStates(states []branchState) (map[string]*resourceAcquire, map[string]*resourceAcquire, map[string]bool, map[string]string) {
@@ -3167,16 +3276,21 @@ func (lc *lifecycleChecker) evalBindingUpdate(id *ast.Ident, rhs ast.Expr, cappe
 	if id == nil || id.Name == "_" || id.Name == "" || rhs == nil {
 		return bindingUpdate{}, false
 	}
-	// Clamping via min(x, cap) clears taint only when at least one operand is bounded.
-	if lc.isMinClampedExpr(rhs, capped) {
-		return bindingUpdate{name: id.Name, setCapped: true}, true
+	u := bindingUpdate{name: id.Name}
+	// Clamping via min(x, cap) or assigning a cap-preserving expression keeps
+	// the destination capped while preserving underlying input provenance so
+	// subsequent enlarging or negating operations still require a bound.
+	if lc.isMinClampedExpr(rhs, capped) || lc.isPreservedCappedExpr(rhs, capped) {
+		u.setCapped = true
+		if origin, isTainted := lc.exprTaintOriginMode(rhs, capped, true); isTainted {
+			u.setTaint = true
+			u.taintOrig = origin
+		} else {
+			u.delTaint = true
+		}
+		return u, true
 	}
-	// Keep destination capped only when the RHS is a pure constant/literal,
-	// a capped/untainted value, or a provably non-enlarging expression.
-	if lc.isPreservedCappedExpr(rhs, capped) {
-		return bindingUpdate{name: id.Name, setCapped: true}, true
-	}
-	u := bindingUpdate{name: id.Name, delCapped: true}
+	u.delCapped = true
 	if origin, isTainted := lc.exprTaintOrigin(rhs, capped); isTainted {
 		u.setTaint = true
 		u.taintOrig = origin
@@ -3187,13 +3301,13 @@ func (lc *lifecycleChecker) evalBindingUpdate(id *ast.Ident, rhs ast.Expr, cappe
 func (lc *lifecycleChecker) applyBindingUpdate(u bindingUpdate, capped map[string]bool) {
 	if u.setCapped {
 		capped[u.name] = true
-		return
+	} else if u.delCapped {
+		delete(capped, u.name)
 	}
 	if u.setTaint {
 		lc.taintedVars[u.name] = u.taintOrig
-	}
-	if u.delCapped {
-		delete(capped, u.name)
+	} else if u.delTaint {
+		delete(lc.taintedVars, u.name)
 	}
 }
 
@@ -3235,7 +3349,12 @@ func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[st
 					continue
 				}
 			}
-			updates = append(updates, bindingUpdate{name: id.Name, delCapped: true})
+			u := bindingUpdate{name: id.Name, delCapped: true}
+			if origin, isTainted := lc.exprTaintOrigin(rhs, capped); isTainted {
+				u.setTaint = true
+				u.taintOrig = origin
+			}
+			updates = append(updates, u)
 			continue
 		}
 		if u, ok := lc.evalBindingUpdate(id, rhs, capped); ok {
@@ -3553,6 +3672,7 @@ func (lc *lifecycleChecker) analyzeFuncLitWithState(
 				held:   endHeld,
 				locked: endLocked,
 				capped: endCapped,
+				taint:  cloneStringMap(sub.taintedVars),
 			})
 		}
 	}
@@ -3560,6 +3680,11 @@ func (lc *lifecycleChecker) analyzeFuncLitWithState(
 		surviving = append(surviving, sub.syncReturns...)
 		if len(surviving) > 0 {
 			mergedHeld, mergedLocked, mergedCapped, _ := mergeBranchStates(surviving)
+			survivingTaints := make([]map[string]string, 0, len(surviving))
+			for _, st := range surviving {
+				survivingTaints = append(survivingTaints, st.taint)
+			}
+			mergedTaint := mergeTaintMaps(survivingTaints...)
 			if callerHeld != nil {
 				for k := range callerHeld {
 					if _, stillHeld := mergedHeld[k]; !stillHeld {
@@ -3598,7 +3723,15 @@ func (lc *lifecycleChecker) analyzeFuncLitWithState(
 					}
 				}
 			}
-			for k, orig := range sub.taintedVars {
+			for k := range lc.taintedVars {
+				if shadowedParams[k] {
+					continue
+				}
+				if _, still := mergedTaint[k]; !still {
+					delete(lc.taintedVars, k)
+				}
+			}
+			for k, orig := range mergedTaint {
 				if shadowedParams[k] {
 					continue
 				}
