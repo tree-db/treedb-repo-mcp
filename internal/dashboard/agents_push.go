@@ -279,7 +279,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil, false, true
 	}
-	drainInbox := func(minID string) bool {
+	drainInbox := func(minID string) (bool, bool) {
 		const pageLimit = 50
 		scanAfterID := lastEventID
 		for {
@@ -297,8 +297,11 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 				AfterID:          scanAfterID,
 				Limit:            pageLimit,
 			})
-			if iErr != nil || !complete || len(inbox.Messages) == 0 {
-				return true
+			if iErr != nil || !complete {
+				return true, true
+			}
+			if len(inbox.Messages) == 0 {
+				return true, false
 			}
 			var waitCh <-chan struct{}
 			stale := false
@@ -309,7 +312,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 				}
 				wCh, isStale, ok := claimAndWrite(m, rollbackGen)
 				if !ok {
-					return false
+					return false, false
 				}
 				if isStale {
 					stale = true
@@ -326,7 +329,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			}
 			if waitCh != nil {
 				if !waitForSignal(waitCh) {
-					return false
+					return false, false
 				}
 				scanAfterID = lastEventID
 				continue
@@ -342,12 +345,65 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
-			return true
+			return true, false
 		}
+	}
+	const (
+		minInboxRetryBackoff = 200 * time.Millisecond
+		maxInboxRetryBackoff = 2 * time.Second
+	)
+	var retryTimer *time.Timer
+	var retryCh <-chan time.Time
+	retryBackoff := minInboxRetryBackoff
+	stopRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer = nil
+			retryCh = nil
+		}
+		retryBackoff = minInboxRetryBackoff
+	}
+	defer stopRetry()
+	scheduleRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer.Reset(retryBackoff)
+		} else {
+			retryTimer = time.NewTimer(retryBackoff)
+		}
+		retryCh = retryTimer.C
+		if retryBackoff < maxInboxRetryBackoff {
+			retryBackoff *= 2
+			if retryBackoff > maxInboxRetryBackoff {
+				retryBackoff = maxInboxRetryBackoff
+			}
+		}
+	}
+	runDrain := func(minID string) bool {
+		ok, needsRetry := drainInbox(minID)
+		if !ok {
+			return false
+		}
+		if needsRetry {
+			scheduleRetry()
+		} else {
+			stopRetry()
+		}
+		return true
 	}
 	rollbackCh := coordSvc.DeliveryRollbackSignal()
 	if deliverUnread {
-		if !drainInbox("") {
+		if !runDrain("") {
 			return
 		}
 	}
@@ -375,7 +431,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			if !deliverUnread && lastEventID == "" {
 				minID = liveFloorID
 			}
-			if !drainInbox(minID) {
+			if !runDrain(minID) {
 				return
 			}
 		case <-rollbackCh:
@@ -385,9 +441,18 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 				if !deliverUnread && lastEventID == "" {
 					minID = liveFloorID
 				}
-				if !drainInbox(minID) {
+				if !runDrain(minID) {
 					return
 				}
+			}
+		case <-retryCh:
+			retryCh = nil
+			minID := ""
+			if !deliverUnread && lastEventID == "" {
+				minID = liveFloorID
+			}
+			if !runDrain(minID) {
+				return
 			}
 		case <-ticker.C:
 			if _, wErr := fmt.Fprintf(w, ": keepalive %d\n\n", time.Now().UTC().Unix()); wErr != nil {

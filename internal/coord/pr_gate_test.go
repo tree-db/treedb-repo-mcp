@@ -15005,3 +15005,56 @@ func TestClaimMessageForSession_EnforcesPendingLiveDeliveredLimitAndRecovers(t *
 	}
 	h2r.Commit()
 }
+
+func TestInboxDetailed_IgnoresCorruptRecordBeforeAfterID(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-hist-corrupt"
+	const sessID = "session-hist-corrupt-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	oldMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "old", Body: "old",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage oldMsg: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	cursor, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "cursor", Body: "cursor",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage cursor: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	valid, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "valid", Body: "valid",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage valid: %v", err)
+	}
+
+	// Corrupt historical record strictly before cursor.ID.
+	svc.mu.Lock()
+	pErr := svc.putDoc(svc.msgCol, []byte(oldMsg.ID), []byte(`{"id":"`+oldMsg.ID+`","to_agent_id":"`+agentID+`","to_lower":"`+agentID+`","to_session_id":"`+sessID+`","to_session_lower":"`+sessID+`","subject":12345}`))
+	svc.mu.Unlock()
+	if pErr != nil {
+		t.Fatalf("putDoc corrupt oldMsg: %v", pErr)
+	}
+
+	unreadOnly := true
+	resp, complete, err := svc.InboxDetailed(ctx, InboxOptions{
+		AgentID: agentID, SessionID: sessID, Repo: repo, UnreadOnly: &unreadOnly, AfterID: cursor.ID, Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("InboxDetailed: %v", err)
+	}
+	if !complete {
+		t.Fatal("expected complete=true when corrupt record is strictly before AfterID")
+	}
+	if len(resp.Messages) != 1 || resp.Messages[0].ID != valid.ID {
+		t.Fatalf("expected [%s], got %+v", valid.ID, resp.Messages)
+	}
+}

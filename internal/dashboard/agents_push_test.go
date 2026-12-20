@@ -1948,20 +1948,13 @@ func TestHandleMessageStream_IncompleteInboxDoesNotAdvanceCursor(t *testing.T) {
 		t.Fatalf("expected 0 events while inbox is incomplete, got %v", got)
 	}
 
-	// Restore msg1 and send msg3 to wake the live stream.
+	// Restore msg1 WITHOUT sending any third message; bounded retry timer MUST recover [msg1, msg2].
 	if _, err := doccodec.UpsertJSON(msgCol, []byte(msg1.ID), origCopy); err != nil {
 		t.Fatalf("UpsertJSON restore msg1: %v", err)
 	}
-	time.Sleep(2 * time.Millisecond)
-	msg3, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
-		FromAgentID: "sender-inc", ToAgentID: agentID, Repo: repo, Subject: "m3", Body: "m3",
-	})
-	if err != nil {
-		t.Fatalf("SendMessage msg3: %v", err)
-	}
 
 	deadline = time.Now().Add(2 * time.Second)
-	for len(rw.ids()) < 3 && time.Now().Before(deadline) {
+	for len(rw.ids()) < 2 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	got := rw.ids()
@@ -1971,9 +1964,9 @@ func TestHandleMessageStream_IncompleteInboxDoesNotAdvanceCursor(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for SSE exit")
 	}
-	want := []string{msg1.ID, msg2.ID, msg3.ID}
+	want := []string{msg1.ID, msg2.ID}
 	if len(got) != len(want) {
-		t.Fatalf("expected events %v after recovery, got %v", want, got)
+		t.Fatalf("expected events %v after automatic retry recovery (no new message), got %v", want, got)
 	}
 	for i := range want {
 		if got[i] != want[i] {

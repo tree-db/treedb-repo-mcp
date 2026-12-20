@@ -1539,10 +1539,23 @@ func (s *Service) inboxDetailed(_ context.Context, opts InboxOptions) (InboxResp
 	var candidates []MessageRecord
 	complete := true
 	if ids, ok := s.findMessageIDsForIdentityLocked(aliasLowers, canonSessionLower); ok {
+		if afterID != "" {
+			filtered := make([][]byte, 0, len(ids))
+			for _, id := range ids {
+				if string(id) <= afterID {
+					continue
+				}
+				filtered = append(filtered, id)
+			}
+			ids = filtered
+		}
 		candidates, complete = s.loadMessagesByIDsLocked(ids)
 	} else {
 		s.stats.recordFullScan()
-		scanErr := forEachDoc(s.msgCol, func(_, doc []byte) error {
+		scanErr := forEachDoc(s.msgCol, func(key, doc []byte) error {
+			if afterID != "" && string(key) <= afterID {
+				return nil
+			}
 			var rec MessageRecord
 			if DecodeMessageRecord(doc, &rec) != nil {
 				complete = false
