@@ -58,18 +58,40 @@ CROSS_FILE_HINTS = (
 )
 
 
+_CATEGORY_ALIASES: dict[str, str] = {
+    "correctness": "bug",
+    "logic": "bug",
+    "runtime": "bug",
+    "defect": "bug",
+    "crash": "bug",
+    "performance": "perf",
+    "latency": "perf",
+    "memory": "perf",
+    "allocation": "perf",
+    "testing": "test_gap",
+    "test": "test_gap",
+    "missing_test": "test_gap",
+    "missing_test_predicted_fail": "test_gap",
+    "missing_boundary_test": "test_gap",
+    "doc": "doc_defect",
+    "docs": "doc_defect",
+    "documentation": "doc_defect",
+    "comment": "doc_defect",
+}
+
+
+def has_usable_category(raw: str) -> bool:
+    """Return True when `raw` matches a known canonical category or alias."""
+    c = (raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return bool(c) and (c in ALL_CATEGORIES or c in _CATEGORY_ALIASES)
+
+
 def normalize_category(raw: str) -> str:
     c = (raw or "").strip().lower().replace("-", "_").replace(" ", "_")
     if c in ALL_CATEGORIES:
         return c
-    if c in {"correctness", "logic", "runtime", "defect", "crash"}:
-        return "bug"
-    if c in {"performance", "latency", "memory", "allocation"}:
-        return "perf"
-    if c in {"testing", "test", "missing_test", "missing_test_predicted_fail", "missing_boundary_test"}:
-        return "test_gap"
-    if c in {"doc", "docs", "documentation", "comment"}:
-        return "doc_defect"
+    if c in _CATEGORY_ALIASES:
+        return _CATEGORY_ALIASES[c]
     return "bug"
 
 
@@ -170,12 +192,18 @@ def normalize_findings(payload: dict[str, Any]) -> list[dict[str, Any]]:
         ev_syms = item.get("evidence_symbols")
         if not isinstance(ev_syms, list):
             ev_syms = []
+        raw_cat = str(item.get("category") or "")
+        if isinstance(item.get("category_explicit"), bool):
+            cat_explicit = item["category_explicit"]
+        else:
+            cat_explicit = has_usable_category(raw_cat)
         out.append(
             {
                 "file": fpath,
                 "line": max(0, line),
                 "severity": normalize_severity(str(item.get("severity") or "medium")),
-                "category": normalize_category(str(item.get("category") or "bug")),
+                "category": normalize_category(raw_cat),
+                "category_explicit": cat_explicit,
                 "title": title,
                 "explanation": expl,
                 "evidence_symbols": [str(s) for s in ev_syms if s],
