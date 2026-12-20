@@ -117,15 +117,16 @@ type InboxResponse struct {
 
 // MessageListOptions filters ListMessages (owner dashboard / fleet inspection).
 type MessageListOptions struct {
-	AgentID        string
-	Repo           string
-	TaskRef        string
-	ThreadID       string
-	Priority       string
-	Query          string
-	SinceUnix      int64
-	IncludeExpired bool
-	Limit          int
+	AgentID              string
+	Repo                 string
+	TaskRef              string
+	ThreadID             string
+	Priority             string
+	Query                string
+	SinceUnix            int64
+	IncludeExpired       bool
+	ExcludeSessionPinned bool
+	Limit                int
 }
 
 // AckInput marks one or more messages read by AgentID.
@@ -1700,6 +1701,9 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 
 	var out []MessageRecord
 	for _, rec := range candidates {
+		if opts.ExcludeSessionPinned && strings.TrimSpace(rec.ToSessionID) != "" {
+			continue
+		}
 		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
 			continue
 		}

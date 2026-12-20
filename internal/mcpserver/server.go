@@ -1315,8 +1315,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 		} else {
 			resp["recent_messages"] = coordSvc.ListMessages(ctx, coord.MessageListOptions{
-				Repo:  params.Repo,
-				Limit: 15,
+				Repo:                 params.Repo,
+				ExcludeSessionPinned: true,
+				Limit:                15,
 			})
 		}
 		return jsonToolResult(resp)

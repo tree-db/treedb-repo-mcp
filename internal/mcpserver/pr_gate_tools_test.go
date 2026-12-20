@@ -855,3 +855,117 @@ func TestPRGatePoller_StartsWhenCoordInitiallyUnavailableAndRecovers(t *testing.
 	}
 	t.Fatalf("expected recovered poller to deliver MERGED notification (hits=%d)", hits.Load())
 }
+
+func TestAgentActivity_AnonymousExcludesSessionPinnedMessages(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		RepoDir:    tmp,
+		DataDir:    filepath.Join(tmp, "db"),
+		GitHubRepo: "tree-db/treedb-repo-mcp",
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	srv := mcpserver.New(st, nil)
+	ctx := context.Background()
+
+	// Send one unpinned normal message.
+	sendReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "agent_message",
+			"arguments": map[string]any{
+				"action":        "send",
+				"from_agent_id": "sender-pub",
+				"to_agent_id":   "target-pub",
+				"repo":          "tree-db/treedb-repo-mcp",
+				"subject":       "public-note",
+				"body":          "visible to anonymous activity",
+			},
+		},
+	})
+	if raw, _ := srv.HandleMessage(ctx, sendReq); strings.Contains(string(raw), `"isError":true`) {
+		t.Fatalf("agent_message send failed: %s", string(raw))
+	}
+
+	// Deliver one session-pinned pr_gate notification via PRGateWatcher.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{"number": 658, "state": "MERGED", "headRefOid": "2222222222222222222222222222222222222222"},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	watcher, err := srv.PRGateWatcher()
+	if err != nil {
+		t.Fatalf("PRGateWatcher: %v", err)
+	}
+	watcher.Configure(coord.PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	if _, err := watcher.Watch(ctx, coord.PRGateWatchInput{
+		Repo:      "tree-db/treedb-repo-mcp",
+		PR:        658,
+		AgentID:   "target-priv",
+		SessionID: "session-priv-0001",
+	}); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	if err := watcher.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+
+	// Anonymous agent_activity (no agent_id, no session_id) must exclude the session-pinned notification.
+	actReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "agent_activity",
+			"arguments": map[string]any{"repo": "tree-db/treedb-repo-mcp"},
+		},
+	})
+	actRaw, _ := srv.HandleMessage(ctx, actReq)
+	var actRPC struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(actRaw, &actRPC); err != nil || actRPC.Result.IsError || len(actRPC.Result.Content) == 0 {
+		t.Fatalf("agent_activity failed: err=%v raw=%s", err, string(actRaw))
+	}
+	var actPayload struct {
+		RecentMessages []coord.MessageRecord `json:"recent_messages"`
+	}
+	if err := json.Unmarshal([]byte(actRPC.Result.Content[0].Text), &actPayload); err != nil {
+		t.Fatalf("unmarshal agent_activity: %v", err)
+	}
+	if len(actPayload.RecentMessages) != 1 || actPayload.RecentMessages[0].Subject != "public-note" {
+		t.Fatalf("expected only unpinned public-note in anonymous agent_activity, got %+v", actPayload.RecentMessages)
+	}
+
+	// Dashboard ListMessages (ExcludeSessionPinned=false) must still retain both.
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	all := coordSvc.ListMessages(ctx, coord.MessageListOptions{Repo: "tree-db/treedb-repo-mcp", Limit: 15})
+	if len(all) != 2 {
+		t.Fatalf("expected dashboard ListMessages to still return 2 messages, got %d (%+v)", len(all), all)
+	}
+}

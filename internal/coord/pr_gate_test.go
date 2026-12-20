@@ -6847,3 +6847,130 @@ func TestPRGateWatcher_PageCapTruncationUnionsChecksAndKeepsMaxThreads(t *testin
 		t.Fatalf("expected prior counts/checks/rollup preserved on page-cap truncation, got %+v", st.Watch)
 	}
 }
+
+func TestPRGateWatcher_DuplicateCheckNameOnUnavailablePagePreserved(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "dddddddddddddddddddddddddddddddddddddddd"
+	var failPage2 atomic.Bool
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string `json:"query"`
+			Variables struct {
+				Cursor string `json:"cursor"`
+			} `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+
+		if strings.Contains(req.Query, "$cursor") {
+			if failPage2.Load() {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"errors": []map[string]any{{"message": "boom on page 2"}},
+				})
+				return
+			}
+			// Page 2 has a distinct CheckRun node also named "build" that is FAILURE.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"commits": map[string]any{
+								"nodes": []map[string]any{
+									{
+										"commit": map[string]any{
+											"oid": head,
+											"statusCheckRollup": map[string]any{
+												"contexts": map[string]any{
+													"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+													"nodes": []map[string]any{
+														{"__typename": "CheckRun", "id": "CR_build_2", "name": "build", "status": "COMPLETED", "conclusion": "FAILURE"},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+
+		// Page 1 has a distinct CheckRun node named "build" that is SUCCESS.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1035,
+						"state":      "OPEN",
+						"headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{
+								{
+									"commit": map[string]any{
+										"oid": head,
+										"statusCheckRollup": map[string]any{
+											"state": "FAILURE",
+											"contexts": map[string]any{
+												"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "c-2"},
+												"nodes": []map[string]any{
+													{"__typename": "CheckRun", "id": "CR_build_1", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		bodies = append(bodies, body)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1035, AgentID: "agent-dup", SessionID: "session-dup-0001"})
+
+	// Poll 1: complete scan sees CR_build_1 (SUCCESS) and CR_build_2 (FAILURE).
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	st1, _ := w.Status("tree-db/treedb-repo-mcp", 1035)
+	if st1.Watch == nil || st1.Watch.LastState == nil || len(st1.Watch.LastState.FailedChecks) != 1 || st1.Watch.LastState.FailedChecks[0] != "build" {
+		t.Fatalf("Poll 1 expected FailedChecks=[build], got %+v", st1.Watch)
+	}
+
+	// Poll 2: page 1 sees CR_build_1 (SUCCESS), page 2 fails. CR_build_2 (FAILURE) must be preserved!
+	failPage2.Store(true)
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatalf("expected partial error on Poll 2")
+	}
+	for _, b := range bodies {
+		if strings.Contains(b, "failed_check_removed:build") {
+			t.Fatalf("duplicate check name on unavailable page 2 must not be evicted by page 1 SUCCESS, got %q", b)
+		}
+	}
+	st2, _ := w.Status("tree-db/treedb-repo-mcp", 1035)
+	if st2.Watch == nil || st2.Watch.LastState == nil || len(st2.Watch.LastState.FailedChecks) != 1 || st2.Watch.LastState.FailedChecks[0] != "build" {
+		t.Fatalf("Poll 2 expected cached failure [build] preserved, got %+v", st2.Watch)
+	}
+	if !st2.Watch.LastState.ChecksIncomplete {
+		t.Fatalf("Poll 2 expected ChecksIncomplete=true, got %+v", st2.Watch.LastState)
+	}
+}
