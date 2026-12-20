@@ -816,10 +816,12 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 		return nil, nil, 0, err
 	}
 	var cachedBody []byte
+	var cachedLink string
 	var hasCachedETag bool
 	if method == http.MethodGet {
-		if etag, body, ok := p.getETagCache().Get(p.Token, rawURL); ok {
+		if etag, link, body, ok := p.getETagCache().GetWithLink(p.Token, rawURL); ok {
 			req.Header.Set("If-None-Match", etag)
+			cachedLink = link
 			cachedBody = body
 			hasCachedETag = true
 		}
@@ -836,7 +838,14 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 
 	if resp.StatusCode == http.StatusNotModified && hasCachedETag {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return cachedBody, resp.Header, http.StatusOK, nil
+		hdr := resp.Header.Clone()
+		if hdr == nil {
+			hdr = make(http.Header)
+		}
+		if hdr.Get("Link") == "" && cachedLink != "" {
+			hdr.Set("Link", cachedLink)
+		}
+		return cachedBody, hdr, http.StatusOK, nil
 	}
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseBytes))
@@ -845,7 +854,7 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 	}
 	if method == http.MethodGet && resp.StatusCode == http.StatusOK {
 		if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
-			p.getETagCache().Put(p.Token, rawURL, etag, respBody)
+			p.getETagCache().PutWithLink(p.Token, rawURL, etag, resp.Header.Get("Link"), respBody)
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

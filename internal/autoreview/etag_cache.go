@@ -16,6 +16,7 @@ const (
 type etagEntry struct {
 	key  string
 	etag string
+	link string
 	body []byte
 }
 
@@ -57,33 +58,45 @@ func etagCacheKey(token, rawURL string) string {
 	return scope + "|" + rawURL
 }
 
-// Get returns the cached ETag and a defensive copy of the cached response body
-// for (token, rawURL), promoting the entry to most-recently-used.
+// Get returns the cached ETag and a defensive copy of the cached response body.
 func (c *ETagCache) Get(token, rawURL string) (string, []byte, bool) {
+	etag, _, body, ok := c.GetWithLink(token, rawURL)
+	return etag, body, ok
+}
+
+// GetWithLink returns the cached ETag, Link pagination header, and a defensive
+// copy of the cached response body for (token, rawURL).
+func (c *ETagCache) GetWithLink(token, rawURL string) (string, string, []byte, bool) {
 	if c == nil || rawURL == "" {
-		return "", nil, false
+		return "", "", nil, false
 	}
 	key := etagCacheKey(token, rawURL)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	elem, ok := c.entries[key]
 	if !ok {
-		return "", nil, false
+		return "", "", nil, false
 	}
 	c.lru.MoveToFront(elem)
 	ent := elem.Value.(*etagEntry)
 	copied := make([]byte, len(ent.body))
 	copy(copied, ent.body)
-	return ent.etag, copied, true
+	return ent.etag, ent.link, copied, true
 }
 
-// Put stores (etag, body) for (token, rawURL) if etag is non-empty and body
-// fits within maxEntryBytes, evicting the least-recently-used entry if full.
+// Put stores (etag, body) for (token, rawURL).
 func (c *ETagCache) Put(token, rawURL, etag string, body []byte) {
+	c.PutWithLink(token, rawURL, etag, "", body)
+}
+
+// PutWithLink stores (etag, link, body) for (token, rawURL) if etag is non-empty
+// and body fits within maxEntryBytes, evicting the LRU entry when full.
+func (c *ETagCache) PutWithLink(token, rawURL, etag, link string, body []byte) {
 	if c == nil || rawURL == "" {
 		return
 	}
 	etag = strings.TrimSpace(etag)
+	link = strings.TrimSpace(link)
 	if etag == "" || len(body) > c.maxEntryBytes {
 		return
 	}
@@ -96,6 +109,7 @@ func (c *ETagCache) Put(token, rawURL, etag string, body []byte) {
 	if elem, ok := c.entries[key]; ok {
 		ent := elem.Value.(*etagEntry)
 		ent.etag = etag
+		ent.link = link
 		ent.body = copied
 		c.lru.MoveToFront(elem)
 		return
@@ -109,6 +123,6 @@ func (c *ETagCache) Put(token, rawURL, etag string, body []byte) {
 		delete(c.entries, old.key)
 		c.lru.Remove(back)
 	}
-	elem := c.lru.PushFront(&etagEntry{key: key, etag: etag, body: copied})
+	elem := c.lru.PushFront(&etagEntry{key: key, etag: etag, link: link, body: copied})
 	c.entries[key] = elem
 }
