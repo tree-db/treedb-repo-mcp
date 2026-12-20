@@ -728,7 +728,8 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 				}
 			}
 			for k, p := range w.pendingMarkerRepairs {
-				if p.expiresAt <= nowUnix || p.attempts >= maxPRGateNotifyAttempts {
+				msgExpired := p.pendingMarkerRec != nil && p.pendingMarkerRec.ExpiresAt > 0 && nowUnix > p.pendingMarkerRec.ExpiresAt
+				if p.attempts >= maxPRGateNotifyAttempts || msgExpired {
 					delete(w.pendingMarkerRepairs, k)
 				}
 			}
@@ -4846,22 +4847,6 @@ func (s *Service) recordPendingLiveDeliveredLocked(rec MessageRecord) {
 		}
 	}
 	s.pendingLiveDelivered[rec.ID] = entry
-	for len(s.pendingLiveDelivered) > maxPendingLiveDelivered {
-		var oldestID string
-		var oldestExp int64
-		first := true
-		for id, m := range s.pendingLiveDelivered {
-			if first || m.expiresAt < oldestExp {
-				oldestID = id
-				oldestExp = m.expiresAt
-				first = false
-			}
-		}
-		if oldestID == "" {
-			break
-		}
-		delete(s.pendingLiveDelivered, oldestID)
-	}
 }
 
 func (s *Service) prunePendingLiveDelivered() {
@@ -5191,6 +5176,11 @@ func (s *Service) sendPRGateMessageIdempotent(
 			// fresh cursor-visible ID for the genuinely new insert so consumers
 			// with an advanced AfterID on the replacement store still receive it.
 			id = newID("msg", idNow)
+		}
+		s.prunePendingLiveDeliveredLocked(now.Unix())
+		if len(s.pendingLiveDelivered) >= maxPendingLiveDelivered {
+			err = fmt.Errorf("coord: pending live-delivery marker cache full (%d); deferring new pr_gate publication", maxPendingLiveDelivered)
+			return
 		}
 		rec := MessageRecord{
 			ID:          id,

@@ -12840,8 +12840,8 @@ func TestPRGateWatcher_WatchAdmissionBackpressureAtRetryCap(t *testing.T) {
 		}
 	}
 	w.pendingMarkerRepairs = map[string]prGatePendingItem{
-		"msg-repair-1": {msgID: "msg-repair-1", expiresAt: now.Unix() + 86400},
-		"msg-repair-2": {msgID: "msg-repair-2", expiresAt: now.Unix() + 86400},
+		"msg-repair-1": {msgID: "msg-repair-1", expiresAt: now.Unix() + 86400, pendingMarkerRec: &MessageRecord{ID: "msg-repair-1", ExpiresAt: now.Unix() + 86400}},
+		"msg-repair-2": {msgID: "msg-repair-2", expiresAt: now.Unix() + 86400, pendingMarkerRec: &MessageRecord{ID: "msg-repair-2", ExpiresAt: now.Unix() + 86400}},
 	}
 	w.mu.Unlock()
 
@@ -12865,10 +12865,10 @@ func TestPRGateWatcher_WatchAdmissionBackpressureAtRetryCap(t *testing.T) {
 		t.Fatalf("expected renewal of existing watch to succeed under backpressure, got %v", err)
 	}
 
-	// Expiring one marker repair frees admission capacity after pruning.
+	// Expiring one underlying marker-repair message frees admission capacity after pruning.
 	w.mu.Lock()
 	mr := w.pendingMarkerRepairs["msg-repair-1"]
-	mr.expiresAt = now.Unix() - 1
+	mr.pendingMarkerRec.ExpiresAt = now.Unix() - 1
 	w.pendingMarkerRepairs["msg-repair-1"] = mr
 	w.mu.Unlock()
 	if _, err := w.Watch(ctx, PRGateWatchInput{
@@ -13093,5 +13093,141 @@ func TestWaitForMessages_RollbackWakesBlockedWaiter(t *testing.T) {
 	}
 	if elapsed := time.Since(startB); elapsed > time.Second {
 		t.Fatalf("expected waiter B to wake promptly after rollback, took %s", elapsed)
+	}
+}
+
+func TestPRGateWatcher_WatchRetrySweepPreservesExpiredSubMarkerRepair(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	now := time.Date(2026, 12, 20, 15, 15, 0, 0, time.UTC)
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		NowFn: func() time.Time { return now },
+	})
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+
+	w.mu.Lock()
+	w.pendingByKey = make(map[prGatePendingKey]prGatePendingItem, maxPRGatePendingNotifies)
+	for i := 0; i < maxPRGatePendingNotifies-1; i++ {
+		pk := prGatePendingKey{
+			watchKey:     repo + "#" + strconv.Itoa(3000+i),
+			sessionLower: "session-mr-" + strconv.Itoa(i),
+			terminal:     true,
+		}
+		w.pendingByKey[pk] = prGatePendingItem{
+			key:       pk.watchKey,
+			terminal:  true,
+			expiresAt: now.Unix() + 86400,
+		}
+	}
+	// Subscription TTL has already expired (expiresAt < now), while the published
+	// message itself is still unexpired (pendingMarkerRec.ExpiresAt > now).
+	w.pendingMarkerRepairs = map[string]prGatePendingItem{
+		"msg-sub-expired": {
+			msgID:     "msg-sub-expired",
+			expiresAt: now.Unix() - 60,
+			attempts:  1,
+			pendingMarkerRec: &MessageRecord{
+				ID:        "msg-sub-expired",
+				ExpiresAt: now.Unix() + 86400,
+			},
+		},
+	}
+	w.mu.Unlock()
+
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1700, AgentID: "agent-mr", SessionID: "session-mr-0001", TTLSec: 600,
+	}); err == nil || !strings.Contains(err.Error(), "retry limit reached") {
+		t.Fatalf("expected backpressure error preserving expired-sub marker repair, got %v", err)
+	}
+	w.mu.Lock()
+	_, preserved := w.pendingMarkerRepairs["msg-sub-expired"]
+	w.mu.Unlock()
+	if !preserved {
+		t.Fatal("expected Watch retry-cap sweep to preserve published marker repair after subscription TTL expired")
+	}
+}
+
+func TestPRGateWatcher_PendingLiveDeliveredBackpressurePreventsDuplicateEviction(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	now := time.Date(2026, 12, 20, 15, 16, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-pld-0001"
+	ctx := context.Background()
+
+	sub, unsub, err := svc.SubscribeMessages("agent-pld", "watch", sessID, "", repo)
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+	_ = drainSub(sub.Ch)
+
+	// Saturate pendingLiveDelivered with maxPendingLiveDelivered unexpired entries.
+	svc.mu.Lock()
+	for i := 0; i < maxPendingLiveDelivered; i++ {
+		id := "msg-live-" + strconv.Itoa(i)
+		svc.recordPendingLiveDeliveredLocked(MessageRecord{
+			ID:                 id,
+			ExpiresAt:          now.Unix() + 3600,
+			DeliveredBySession: map[string]int64{sessID: now.Unix()},
+		})
+	}
+	// Adding one more unexpired entry MUST NOT evict any existing unexpired entry.
+	svc.recordPendingLiveDeliveredLocked(MessageRecord{
+		ID:                 "msg-live-extra",
+		ExpiresAt:          now.Unix() + 3600,
+		DeliveredBySession: map[string]int64{sessID: now.Unix()},
+	})
+	gotLen := len(svc.pendingLiveDelivered)
+	_, keptFirst := svc.pendingLiveDelivered["msg-live-0"]
+	svc.mu.Unlock()
+	if gotLen != maxPendingLiveDelivered+1 || !keptFirst {
+		t.Fatalf("expected no eviction of unexpired live-delivery evidence: len=%d keptFirst=%v", gotLen, keptFirst)
+	}
+
+	// New pr_gate publication MUST defer cleanly without inserting or pushing.
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		NowFn: func() time.Time { return now },
+	})
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1701, AgentID: "agent-pld", SessionID: sessID, TTLSec: 600,
+	}); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	w.mu.Lock()
+	entry := w.watches[repo+"#1701"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-pld", sessionLower: sessID}]
+	items := w.makePendingItems(now, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1701, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	w.deliverImmediate(ctx, items)
+	if pushed := drainSub(sub.Ch); len(pushed) != 0 {
+		t.Fatalf("expected 0 live pushes while pendingLiveDelivered saturated, got %d", len(pushed))
+	}
+	if msgs := svc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 5}); len(msgs) != 0 {
+		t.Fatalf("expected 0 inserted messages while pendingLiveDelivered saturated, got %d", len(msgs))
+	}
+	w.mu.Lock()
+	queued := len(w.pendingByKey)
+	w.mu.Unlock()
+	if queued != 1 {
+		t.Fatalf("expected deferred notification queued in pendingByKey for retry, got %d", queued)
+	}
+
+	// Once pendingLiveDelivered drains (repairs complete), the retry publishes exactly once.
+	svc.mu.Lock()
+	svc.pendingLiveDelivered = nil
+	svc.mu.Unlock()
+	w.flushPendingNotifications(ctx)
+	if pushed := drainSub(sub.Ch); len(pushed) != 1 {
+		t.Fatalf("expected 1 live push after pendingLiveDelivered drained, got %d", len(pushed))
+	}
+	if msgs := svc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 5}); len(msgs) != 1 {
+		t.Fatalf("expected 1 persisted message after retry, got %d", len(msgs))
 	}
 }
