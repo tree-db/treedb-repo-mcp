@@ -1680,8 +1680,9 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 					st.UnresolvedThreads = entry.lastState.UnresolvedThreads
 				}
 				if st.ChecksIncomplete && entry.lastState.HeadSHA != "" && entry.lastState.HeadSHA == st.HeadSHA {
-					st.FailedChecks = unionSortedChecks(entry.lastState.FailedChecks, st.FailedChecks)
-					st.PendingChecks = unionSortedChecks(entry.lastState.PendingChecks, st.PendingChecks)
+					obs := batchRes.observedChecks[key]
+					st.FailedChecks = unionSortedChecksExcluding(entry.lastState.FailedChecks, st.FailedChecks, obs)
+					st.PendingChecks = unionSortedChecksExcluding(entry.lastState.PendingChecks, st.PendingChecks, obs)
 					if (st.RollupState == "" || st.RollupState == "NONE") &&
 						entry.lastState.RollupState != "" && entry.lastState.RollupState != "NONE" {
 						st.RollupState = entry.lastState.RollupState
@@ -2005,6 +2006,7 @@ type prGateBatchResult struct {
 	failedTargets   map[string]string
 	commentsCaches  map[string]prGateCommentsCache
 	codexMarkers    map[string]prGateCodexMarkerMeta
+	observedChecks  map[string]map[string]struct{}
 	firstSkippedKey string
 	globalErr       string
 }
@@ -2144,8 +2146,15 @@ func (w *PRGateWatcher) executeChunkWithSplit(
 		failedTargets:   make(map[string]string, len(left.failedTargets)+len(right.failedTargets)+len(chunk)),
 		commentsCaches:  make(map[string]prGateCommentsCache, len(left.commentsCaches)+len(right.commentsCaches)),
 		codexMarkers:    make(map[string]prGateCodexMarkerMeta, len(left.codexMarkers)+len(right.codexMarkers)),
+		observedChecks:  make(map[string]map[string]struct{}, len(left.observedChecks)+len(right.observedChecks)),
 		firstSkippedKey: left.firstSkippedKey,
 		globalErr:       left.globalErr,
+	}
+	for k, v := range left.observedChecks {
+		merged.observedChecks[k] = v
+	}
+	for k, v := range right.observedChecks {
+		merged.observedChecks[k] = v
 	}
 	for k, v := range left.codexMarkers {
 		merged.codexMarkers[k] = v
@@ -2262,6 +2271,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 		failedTargets:  make(map[string]string),
 		commentsCaches: make(map[string]prGateCommentsCache),
 		codexMarkers:   make(map[string]prGateCodexMarkerMeta),
+		observedChecks: make(map[string]map[string]struct{}),
 	}
 	const (
 		prGateFieldThreads uint8 = 1 << iota
@@ -2362,53 +2372,57 @@ func (w *PRGateWatcher) executeBatchQuery(
 	for i := range states {
 		p := pages[i]
 		seenKeys[p.target.key] = struct{}{}
-		if _, failed := res.failedTargets[p.target.key]; failed {
-			continue
+		if len(p.observedSet) > 0 {
+			res.observedChecks[p.target.key] = p.observedSet
 		}
-		if p.threadsHasNext && p.threadsCursor != "" {
+		mask := failedFields[p.target.key]
+		if p.threadsHasNext && p.threadsCursor != "" && mask&prGateFieldThreads == 0 {
 			if !w.canContinuePagination(res.rl) {
 				states[i].UnresolvedThreadsIncomplete = true
 				res.failedTargets[p.target.key] = "pagination stopped: graphql quota exhausted or backoff active"
 				if res.firstSkippedKey == "" {
 					res.firstSkippedKey = p.target.key
 				}
-				continue
+			} else {
+				extra, pageRL, incomplete, pageErr := w.fetchRemainingReviewThreads(ctx, endpoint, client, token, gov, p.target, p.threadsCursor)
+				if pageRL.observed {
+					res.rl = pageRL
+				}
+				states[i].UnresolvedThreads += extra
+				if pageErr != nil {
+					states[i].UnresolvedThreadsIncomplete = true
+					res.failedTargets[p.target.key] = pageErr.Error()
+				} else {
+					states[i].UnresolvedThreadsIncomplete = incomplete
+				}
 			}
-			extra, pageRL, incomplete, pageErr := w.fetchRemainingReviewThreads(ctx, endpoint, client, token, gov, p.target, p.threadsCursor)
-			if pageRL.observed {
-				res.rl = pageRL
-			}
-			states[i].UnresolvedThreads += extra
-			if pageErr != nil {
-				states[i].UnresolvedThreadsIncomplete = true
-				res.failedTargets[p.target.key] = pageErr.Error()
-				continue
-			}
-			states[i].UnresolvedThreadsIncomplete = incomplete
 		}
-		if p.checksHasNext && p.checksCursor != "" {
+		if p.checksHasNext && p.checksCursor != "" && mask&prGateFieldChecks == 0 && !p.commitOIDMismatch {
 			if !w.canContinuePagination(res.rl) {
 				states[i].ChecksIncomplete = true
 				res.failedTargets[p.target.key] = "pagination stopped: graphql quota exhausted or backoff active"
 				if res.firstSkippedKey == "" {
 					res.firstSkippedKey = p.target.key
 				}
-				continue
+			} else {
+				pageRL, incomplete, pageErr := w.fetchRemainingCheckContexts(ctx, endpoint, client, token, gov, p.target, states[i].HeadSHA, p.checksCursor, p.pendingSet, p.failedSet, p.observedSet)
+				if pageRL.observed {
+					res.rl = pageRL
+				}
+				if len(p.observedSet) > 0 {
+					res.observedChecks[p.target.key] = p.observedSet
+				}
+				states[i].PendingChecks = sortedSetKeys(p.pendingSet)
+				states[i].FailedChecks = sortedSetKeys(p.failedSet)
+				if pageErr != nil {
+					states[i].ChecksIncomplete = true
+					res.failedTargets[p.target.key] = pageErr.Error()
+				} else {
+					states[i].ChecksIncomplete = incomplete
+				}
 			}
-			pageRL, incomplete, pageErr := w.fetchRemainingCheckContexts(ctx, endpoint, client, token, gov, p.target, states[i].HeadSHA, p.checksCursor, p.pendingSet, p.failedSet)
-			if pageRL.observed {
-				res.rl = pageRL
-			}
-			states[i].PendingChecks = sortedSetKeys(p.pendingSet)
-			states[i].FailedChecks = sortedSetKeys(p.failedSet)
-			if pageErr != nil {
-				states[i].ChecksIncomplete = true
-				res.failedTargets[p.target.key] = pageErr.Error()
-				continue
-			}
-			states[i].ChecksIncomplete = incomplete
 		}
-		if p.commentsHasPrev && p.commentsCursor != "" {
+		if p.commentsHasPrev && p.commentsCursor != "" && mask&prGateFieldComments == 0 {
 			cache := p.target.commentsCache
 			if cache.valid &&
 				p.commentsHasTotal &&
@@ -2423,44 +2437,42 @@ func (w *PRGateWatcher) executeBatchQuery(
 				}
 				states[i].CodexReviewStateIncomplete = cache.codexIncomplete
 				res.commentsCaches[p.target.key] = cache
-				continue
-			}
-			if !w.canContinuePagination(res.rl) {
+			} else if !w.canContinuePagination(res.rl) {
 				states[i].CodexReviewStateIncomplete = true
 				res.failedTargets[p.target.key] = "pagination stopped: graphql quota exhausted or backoff active"
 				if res.firstSkippedKey == "" {
 					res.firstSkippedKey = p.target.key
 				}
-				continue
-			}
-			cState, cHead, cMeta, pageRL, incomplete, pageErr := w.fetchEarlierCodexReviewComment(
-				ctx, endpoint, client, token, gov, p.target, states[i].HeadSHA, p.commentsCursor, p.comments,
-			)
-			if pageRL.observed {
-				res.rl = pageRL
-			}
-			if cHead != "" {
-				states[i].CodexReviewState = cState
-				states[i].CodexReviewHeadSHA = cHead
-				res.codexMarkers[p.target.key] = cMeta
-			}
-			if pageErr != nil {
-				states[i].CodexReviewStateIncomplete = true
-				res.failedTargets[p.target.key] = pageErr.Error()
-				continue
-			}
-			states[i].CodexReviewStateIncomplete = incomplete
-			if p.commentsHasTotal {
-				res.commentsCaches[p.target.key] = prGateCommentsCache{
-					valid:           true,
-					headSHA:         states[i].HeadSHA,
-					prUpdatedAt:     states[i].UpdatedAt,
-					totalCount:      p.commentsTotal,
-					fingerprint:     p.commentsFP,
-					codexState:      states[i].CodexReviewState,
-					codexHeadSHA:    states[i].CodexReviewHeadSHA,
-					codexMarkerMeta: res.codexMarkers[p.target.key],
-					codexIncomplete: incomplete,
+			} else {
+				cState, cHead, cMeta, pageRL, incomplete, pageErr := w.fetchEarlierCodexReviewComment(
+					ctx, endpoint, client, token, gov, p.target, states[i].HeadSHA, p.commentsCursor, p.comments,
+				)
+				if pageRL.observed {
+					res.rl = pageRL
+				}
+				if cHead != "" {
+					states[i].CodexReviewState = cState
+					states[i].CodexReviewHeadSHA = cHead
+					res.codexMarkers[p.target.key] = cMeta
+				}
+				if pageErr != nil {
+					states[i].CodexReviewStateIncomplete = true
+					res.failedTargets[p.target.key] = pageErr.Error()
+				} else {
+					states[i].CodexReviewStateIncomplete = incomplete
+					if p.commentsHasTotal {
+						res.commentsCaches[p.target.key] = prGateCommentsCache{
+							valid:           true,
+							headSHA:         states[i].HeadSHA,
+							prUpdatedAt:     states[i].UpdatedAt,
+							totalCount:      p.commentsTotal,
+							fingerprint:     p.commentsFP,
+							codexState:      states[i].CodexReviewState,
+							codexHeadSHA:    states[i].CodexReviewHeadSHA,
+							codexMarkerMeta: res.codexMarkers[p.target.key],
+							codexIncomplete: incomplete,
+						}
+					}
 				}
 			}
 		} else if p.commentsHasTotal && !states[i].CodexReviewStateIncomplete {
@@ -2504,19 +2516,24 @@ type prGateNodePageState struct {
 	codexMarkerMeta   prGateCodexMarkerMeta
 	pendingSet        map[string]struct{}
 	failedSet         map[string]struct{}
+	observedSet       map[string]struct{}
 }
 
-func unionSortedChecks(a, b []string) []string {
-	if len(a) == 0 && len(b) == 0 {
+func unionSortedChecksExcluding(prev, cur []string, observed map[string]struct{}) []string {
+	if len(prev) == 0 && len(cur) == 0 {
 		return nil
 	}
-	m := make(map[string]struct{}, len(a)+len(b))
-	for _, s := range a {
-		if s != "" {
-			m[s] = struct{}{}
+	m := make(map[string]struct{}, len(prev)+len(cur))
+	for _, s := range prev {
+		if s == "" {
+			continue
 		}
+		if _, seen := observed[s]; seen {
+			continue
+		}
+		m[s] = struct{}{}
 	}
-	for _, s := range b {
+	for _, s := range cur {
 		if s != "" {
 			m[s] = struct{}{}
 		}
@@ -2728,6 +2745,7 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 	startCursor string,
 	pendingSet map[string]struct{},
 	failedSet map[string]struct{},
+	observedSet map[string]struct{},
 ) (prGateRateLimitInfo, bool, error) {
 	cursor := startCursor
 	var rl prGateRateLimitInfo
@@ -2754,6 +2772,7 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 		var nextCursor string
 		pagePending := make(map[string]struct{})
 		pageFailed := make(map[string]struct{})
+		pageObserved := make(map[string]struct{})
 		_ = jsoncodec.DecodeObject(dataRaw, func(key, val []byte, dt jsonparser.ValueType) error {
 			if string(key) != "repository" || dt != jsonparser.Object {
 				return nil
@@ -2790,7 +2809,7 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 										}
 										_ = jsoncodec.DecodeObject(mv, func(sk, sv []byte, svdt jsonparser.ValueType) error {
 											if string(sk) == "contexts" && svdt == jsonparser.Object {
-												hasNext, nextCursor = parsePRGateCheckContextsConn(sv, pagePending, pageFailed)
+												hasNext, nextCursor = parsePRGateCheckContextsConn(sv, pagePending, pageFailed, pageObserved)
 												decodedConn = true
 											}
 											return nil
@@ -2821,6 +2840,9 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 		}
 		for k := range pageFailed {
 			failedSet[k] = struct{}{}
+		}
+		for k := range pageObserved {
+			observedSet[k] = struct{}{}
 		}
 		if !hasNext || nextCursor == "" {
 			return rl, false, nil
@@ -2988,9 +3010,10 @@ func parsePRGateNode(target prGateTarget, prVal []byte) (PRGateState, prGateNode
 	var comments []prGateComment
 	var commitsVal []byte
 	pages := prGateNodePageState{
-		target:     target,
-		pendingSet: make(map[string]struct{}),
-		failedSet:  make(map[string]struct{}),
+		target:      target,
+		pendingSet:  make(map[string]struct{}),
+		failedSet:   make(map[string]struct{}),
+		observedSet: make(map[string]struct{}),
 	}
 
 	_ = jsoncodec.DecodeObject(prVal, func(key, val []byte, dt jsonparser.ValueType) error {
@@ -3042,7 +3065,7 @@ func parsePRGateNode(target prGateTarget, prVal []byte) (PRGateState, prGateNode
 	// Decode commits AFTER headRefOid regardless of JSON key ordering so commit.oid
 	// is always compared against headRefOid.
 	if len(commitsVal) > 0 {
-		pages.checksHasNext, pages.checksCursor, pages.commitOIDMismatch = parsePRGateCommits(commitsVal, &st, pages.pendingSet, pages.failedSet)
+		pages.checksHasNext, pages.checksCursor, pages.commitOIDMismatch = parsePRGateCommits(commitsVal, &st, pages.pendingSet, pages.failedSet, pages.observedSet)
 	}
 
 	st.PendingChecks = sortedSetKeys(pages.pendingSet)
@@ -3058,7 +3081,7 @@ func parsePRGateNode(target prGateTarget, prVal []byte) (PRGateState, prGateNode
 	return st, pages
 }
 
-func parsePRGateCommits(commitsVal []byte, st *PRGateState, pendingSet, failedSet map[string]struct{}) (bool, string, bool) {
+func parsePRGateCommits(commitsVal []byte, st *PRGateState, pendingSet, failedSet, observedSet map[string]struct{}) (bool, string, bool) {
 	var scratch []byte
 	hasNext := false
 	endCursor := ""
@@ -3103,7 +3126,7 @@ func parsePRGateCommits(commitsVal []byte, st *PRGateState, pendingSet, failedSe
 					return nil
 				}
 				if len(rollupVal) > 0 {
-					hasNext, endCursor = parsePRGateRollup(rollupVal, st, pendingSet, failedSet)
+					hasNext, endCursor = parsePRGateRollup(rollupVal, st, pendingSet, failedSet, observedSet)
 				}
 				return nil
 			})
@@ -3114,7 +3137,7 @@ func parsePRGateCommits(commitsVal []byte, st *PRGateState, pendingSet, failedSe
 	return hasNext, endCursor, oidMismatch
 }
 
-func parsePRGateRollup(rollupVal []byte, st *PRGateState, pendingSet, failedSet map[string]struct{}) (bool, string) {
+func parsePRGateRollup(rollupVal []byte, st *PRGateState, pendingSet, failedSet, observedSet map[string]struct{}) (bool, string) {
 	var scratch []byte
 	hasNext := false
 	endCursor := ""
@@ -3126,7 +3149,7 @@ func parsePRGateRollup(rollupVal []byte, st *PRGateState, pendingSet, failedSet 
 			}
 		case "contexts":
 			if dt == jsonparser.Object {
-				hasNext, endCursor = parsePRGateCheckContextsConn(val, pendingSet, failedSet)
+				hasNext, endCursor = parsePRGateCheckContextsConn(val, pendingSet, failedSet, observedSet)
 			}
 		}
 		return nil
@@ -3134,7 +3157,7 @@ func parsePRGateRollup(rollupVal []byte, st *PRGateState, pendingSet, failedSet 
 	return hasNext, endCursor
 }
 
-func parsePRGateCheckContextsConn(val []byte, pendingSet, failedSet map[string]struct{}) (bool, string) {
+func parsePRGateCheckContextsConn(val []byte, pendingSet, failedSet, observedSet map[string]struct{}) (bool, string) {
 	var scratch []byte
 	hasNext := false
 	endCursor := ""
@@ -3189,6 +3212,9 @@ func parsePRGateCheckContextsConn(val []byte, pendingSet, failedSet map[string]s
 					if checkName == "" {
 						return nil
 					}
+					if observedSet != nil {
+						observedSet[checkName] = struct{}{}
+					}
 					switch strings.ToUpper(strings.TrimSpace(state)) {
 					case "PENDING", "EXPECTED":
 						pendingSet[checkName] = struct{}{}
@@ -3199,6 +3225,9 @@ func parsePRGateCheckContextsConn(val []byte, pendingSet, failedSet map[string]s
 					checkName := strings.TrimSpace(name)
 					if checkName == "" {
 						return nil
+					}
+					if observedSet != nil {
+						observedSet[checkName] = struct{}{}
 					}
 					stUpper := strings.ToUpper(strings.TrimSpace(status))
 					cUpper := strings.ToUpper(strings.TrimSpace(conclusion))

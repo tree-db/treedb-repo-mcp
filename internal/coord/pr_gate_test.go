@@ -6402,6 +6402,220 @@ func TestPRGateWatcher_IncompleteCommentScanDoesNotRevertNewerMarker(t *testing.
 	}
 }
 
+func TestPRGateWatcher_IndependentConnectionPaginatesDespiteOtherFieldError(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	head := "1212121212121212121212121212121212121212"
+	var checkPageFetched atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "after: $cursor") {
+			checkPageFetched.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"commits": map[string]any{
+								"nodes": []map[string]any{
+									{
+										"commit": map[string]any{
+											"oid": head,
+											"statusCheckRollup": map[string]any{
+												"contexts": map[string]any{
+													"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+													"nodes": []map[string]any{
+														{"__typename": "CheckRun", "name": "ci/page2-fail", "status": "COMPLETED", "conclusion": "FAILURE"},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// reviewThreads errored, while commits has a healthy continuation page!
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"errors": []map[string]any{
+				{"message": "reviewThreads failed", "path": []string{"r0", "p0", "reviewThreads"}},
+			},
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":        1040,
+						"state":         "OPEN",
+						"headRefOid":    head,
+						"reviewThreads": nil,
+						"commits": map[string]any{
+							"nodes": []map[string]any{
+								{
+									"commit": map[string]any{
+										"oid": head,
+										"statusCheckRollup": map[string]any{
+											"state": "FAILURE",
+											"contexts": map[string]any{
+												"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "ck-1"},
+												"nodes":    []any{},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1040, AgentID: "agent-ind", SessionID: "session-ind-0001"})
+	_ = w.PollOnce(ctx)
+
+	if !checkPageFetched.Load() {
+		t.Fatal("expected healthy commits continuation page fetched despite reviewThreads field error")
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 1040)
+	if st.Watch == nil || st.Watch.LastState == nil || !st.Watch.LastState.UnresolvedThreadsIncomplete || st.Watch.LastState.ChecksIncomplete {
+		t.Fatalf("expected threads incomplete and checks complete, got %+v", st.Watch)
+	}
+	if len(st.Watch.LastState.FailedChecks) != 1 || st.Watch.LastState.FailedChecks[0] != "ci/page2-fail" {
+		t.Fatalf("expected ci/page2-fail reported from healthy commits page 2, got %+v", st.Watch.LastState.FailedChecks)
+	}
+}
+
+func TestPRGateWatcher_ObservedChecksOnPage1NotRestoredAsStalePending(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	head := "3434343434343434343434343434343434343434"
+	var poll2 atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "after: $cursor") {
+			http.Error(w, "check page 2 boom", http.StatusInternalServerError)
+			return
+		}
+		if !poll2.Load() {
+			// Poll 1: ci/p-to-ok and ci/p-to-fail are PENDING; ci/unseen-fail is FAILURE.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     1041,
+							"state":      "OPEN",
+							"headRefOid": head,
+							"commits": map[string]any{
+								"nodes": []map[string]any{
+									{
+										"commit": map[string]any{
+											"oid": head,
+											"statusCheckRollup": map[string]any{
+												"state": "FAILURE",
+												"contexts": map[string]any{
+													"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+													"nodes": []map[string]any{
+														{"__typename": "CheckRun", "name": "ci/p-to-ok", "status": "IN_PROGRESS", "conclusion": ""},
+														{"__typename": "CheckRun", "name": "ci/p-to-fail", "status": "IN_PROGRESS", "conclusion": ""},
+														{"__typename": "CheckRun", "name": "ci/unseen-fail", "status": "COMPLETED", "conclusion": "FAILURE"},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Poll 2: page 1 observes ci/p-to-ok -> SUCCESS and ci/p-to-fail -> FAILURE; page 2 fails (hiding ci/unseen-fail).
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1041,
+						"state":      "OPEN",
+						"headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{
+								{
+									"commit": map[string]any{
+										"oid": head,
+										"statusCheckRollup": map[string]any{
+											"state": "FAILURE",
+											"contexts": map[string]any{
+												"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "ck-1"},
+												"nodes": []map[string]any{
+													{"__typename": "CheckRun", "name": "ci/p-to-ok", "status": "COMPLETED", "conclusion": "SUCCESS"},
+													{"__typename": "CheckRun", "name": "ci/p-to-fail", "status": "COMPLETED", "conclusion": "FAILURE"},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1041, AgentID: "agent-obs", SessionID: "session-obs-0001"})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	poll2.Store(true)
+	_ = w.PollOnce(ctx)
+
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 1041)
+	if st.Watch == nil || st.Watch.LastState == nil {
+		t.Fatalf("missing lastState: %+v", st.Watch)
+	}
+	ls := st.Watch.LastState
+	if !ls.ChecksIncomplete {
+		t.Fatalf("expected checks_incomplete=true, got %+v", ls)
+	}
+	if len(ls.PendingChecks) != 0 {
+		t.Fatalf("expected observed PENDING->SUCCESS/FAILURE checks NOT restored as stale pending, got %+v", ls.PendingChecks)
+	}
+	if len(ls.FailedChecks) != 2 || ls.FailedChecks[0] != "ci/p-to-fail" || ls.FailedChecks[1] != "ci/unseen-fail" {
+		t.Fatalf("expected failed checks [ci/p-to-fail ci/unseen-fail], got %+v", ls.FailedChecks)
+	}
+}
+
 func TestPRGateWatcher_ConsecutiveIncompleteCommentScansKeepNewerMarker(t *testing.T) {
 	svc, cleanup := openTestCoord(t)
 	defer cleanup()
