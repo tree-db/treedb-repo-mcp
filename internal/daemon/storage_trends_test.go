@@ -365,10 +365,10 @@ func TestMultiDaemon_CollectFleetStorageHygiene_CancellationRecordsPartialAndExi
 						TotalBytes: 4096,
 						Warnings: []telemetry.StorageWarning{{
 							Target:   "org/fast",
-							Kind:     "sealed_leaf_generations",
+							Kind:     "compact_storage_debt",
 							Severity: "warning",
 							Count:    12,
-							Message:  "org/fast: sealed leaf log generations (12 files)",
+							Message:  "org/fast: compact storage debt (12 segments)",
 						}},
 					}
 				},
@@ -696,5 +696,86 @@ func TestMultiDaemon_CollectFleetStorageHygiene_OverlappingScanDoesNotStarveComp
 	case <-bAllExited:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for scan B workers to exit")
+	}
+}
+
+func TestMultiDaemon_SealedLeafGenerationsDebounce(t *testing.T) {
+	md := newTestMultiDaemonForStorageTrends(t)
+	dbWarn := func(files int) telemetry.DBStorageHygiene {
+		db := telemetry.DBStorageHygiene{
+			Target:             "traces-db",
+			DatabaseID:         "aux:traces-db",
+			HasLeafVlogCount:   true,
+			SealedLeafLogFiles: files,
+		}
+		if files >= telemetry.StorageCritSealedLeafLogFiles {
+			db.Warnings = []telemetry.StorageWarning{{
+				Target:   "traces-db",
+				Kind:     "sealed_leaf_generations",
+				Severity: "critical",
+				Count:    files,
+				Message:  "traces-db: leaf_vlog critical",
+			}}
+		}
+		return db
+	}
+
+	// 1. Single transient spike (e.g. immediately after pruning) is suppressed.
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{dbWarn(190)}, true)
+	if got := md.CachedStorageWatchdogSummary(telemetry.ProcessResourceHealth{}).WarningCount; got != 0 {
+		t.Fatalf("expected transient single-scan sealed_leaf_generations spike to be suppressed, got %d warnings", got)
+	}
+
+	// 2. Recovery below threshold resets the streak.
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{dbWarn(31)}, true)
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{dbWarn(190)}, true)
+	if got := md.CachedStorageWatchdogSummary(telemetry.ProcessResourceHealth{}).WarningCount; got != 0 {
+		t.Fatalf("expected streak reset after recovery so next single spike is suppressed, got %d warnings", got)
+	}
+
+	// 3. Persistent spike across 2 consecutive scans emits critical warning.
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{dbWarn(190)}, true)
+	sum := md.CachedStorageWatchdogSummary(telemetry.ProcessResourceHealth{})
+	if sum.WarningCount != 1 || sum.Warnings[0].Kind != "sealed_leaf_generations" || sum.Warnings[0].Severity != "critical" {
+		t.Fatalf("expected persistent 2-scan sealed_leaf_generations critical warning, got %+v", sum)
+	}
+
+	// 4. Subsequent recovery clears immediately.
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{dbWarn(31)}, true)
+	if got := md.CachedStorageWatchdogSummary(telemetry.ProcessResourceHealth{}).WarningCount; got != 0 {
+		t.Fatalf("expected recovery below threshold to clear warning, got %d warnings", got)
+	}
+
+	// 5. Two databases sharing a display Target with distinct DatabaseIDs do not
+	//    suppress one another's confirmed aggregate warning.
+	aux := dbWarn(190)
+	repo := telemetry.DBStorageHygiene{
+		Target:             "traces-db",
+		DatabaseID:         "repo:traces-db",
+		HasLeafVlogCount:   true,
+		SealedLeafLogFiles: 120,
+		Warnings: []telemetry.StorageWarning{{
+			Target:   "traces-db",
+			Kind:     "sealed_leaf_generations",
+			Severity: "critical",
+			Count:    120,
+			Message:  "repo traces-db: leaf_vlog critical",
+		}},
+	}
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{aux}, true)
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{aux}, true)
+	repCollision := telemetry.AggregateStorageHygiene(aux, repo)
+	md.applyWatchdogObservations(repCollision, true, md.BeginWatchdogScan())
+	var leafWarnings int
+	for _, w := range repCollision.Warnings {
+		if w.Kind == "sealed_leaf_generations" {
+			leafWarnings++
+			if w.Count != 190 {
+				t.Fatalf("expected only confirmed aux:traces-db (190) in aggregate warnings, got %+v", repCollision.Warnings)
+			}
+		}
+	}
+	if leafWarnings != 1 {
+		t.Fatalf("expected exactly 1 confirmed sealed_leaf_generations aggregate warning, got %d: %+v", leafWarnings, repCollision.Warnings)
 	}
 }

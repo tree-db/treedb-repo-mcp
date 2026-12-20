@@ -535,6 +535,7 @@ type MultiDaemon struct {
 	watchdogScanSeq          atomic.Uint64
 	lastWatchdogSeq          uint64
 	planErrorStreaks         map[string]int
+	sealedLeafGenStreaks     map[string]int
 	lastWatchdogReportAt     string
 	lastWatchdogWarningsByDB map[string][]telemetry.StorageWarning
 	processLimitsFn          func() telemetry.ProcessResourceHealth // optional test hook; defaults to telemetry.CurrentProcessResourceLimits
@@ -1645,6 +1646,61 @@ func hasColumnAssetGCError(db telemetry.DBStorageHygiene) bool {
 	return false
 }
 
+const sealedLeafGenAlertConfirmScans = 2
+
+func hasSealedLeafGenWarning(db telemetry.DBStorageHygiene) bool {
+	for _, w := range db.Warnings {
+		if w.Kind == "sealed_leaf_generations" {
+			return true
+		}
+	}
+	return false
+}
+
+func suppressSealedLeafGenWarnings(rep *telemetry.StorageHygieneReport, suppressedKeys map[string]struct{}) {
+	if rep == nil || len(suppressedKeys) == 0 {
+		return
+	}
+	changed := false
+	for i := range rep.Databases {
+		db := &rep.Databases[i]
+		key := telemetry.StorageHygieneStreakKey(*db)
+		if _, suppress := suppressedKeys[key]; !suppress {
+			continue
+		}
+		filtered := make([]telemetry.StorageWarning, 0, len(db.Warnings))
+		for _, w := range db.Warnings {
+			if w.Kind == "sealed_leaf_generations" {
+				changed = true
+				continue
+			}
+			filtered = append(filtered, w)
+		}
+		db.Warnings = filtered
+	}
+	if !changed {
+		return
+	}
+	// Rebuild aggregate sealed_leaf_generations warnings from the filtered
+	// per-DB entries so distinct databases sharing a display Target cannot
+	// suppress one another's confirmed alerts.
+	filtered := make([]telemetry.StorageWarning, 0, len(rep.Warnings))
+	for _, w := range rep.Warnings {
+		if w.Kind == "sealed_leaf_generations" {
+			continue
+		}
+		filtered = append(filtered, w)
+	}
+	for _, db := range rep.Databases {
+		for _, w := range db.Warnings {
+			if w.Kind == "sealed_leaf_generations" {
+				filtered = append(filtered, w)
+			}
+		}
+	}
+	rep.Warnings = filtered
+}
+
 func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemetry.DBStorageHygiene) []telemetry.StorageWarning {
 	fresh := make([]telemetry.StorageWarning, 0, len(db.Warnings))
 	seenByKey := make(map[string]struct{}, len(db.Warnings))
@@ -1787,6 +1843,45 @@ func (m *MultiDaemon) applyWatchdogObservations(rep *telemetry.StorageHygieneRep
 		streaksCopy[k] = v
 	}
 	telemetry.ApplyConsecutivePlanErrorWarnings(rep, streaksCopy, rep.GeneratedAt)
+
+	// Debounce transient sealed_leaf_generations spikes (e.g. immediately after
+	// a prune burst before background compaction drains leaf_vlog) so alerts
+	// only surface when elevated across consecutive scans.
+	nextLeafStreaks := make(map[string]int, len(m.sealedLeafGenStreaks)+len(rep.Databases))
+	if !complete {
+		for k, v := range m.sealedLeafGenStreaks {
+			if v > 0 {
+				nextLeafStreaks[k] = v
+			}
+		}
+	}
+	suppressedLeafKeys := make(map[string]struct{})
+	for _, db := range rep.Databases {
+		key := telemetry.StorageHygieneStreakKey(db)
+		if key == "" {
+			continue
+		}
+		if hasSealedLeafGenWarning(db) {
+			n := m.sealedLeafGenStreaks[key] + 1
+			nextLeafStreaks[key] = n
+			if n < sealedLeafGenAlertConfirmScans {
+				suppressedLeafKeys[key] = struct{}{}
+			}
+			continue
+		}
+		if db.HasLeafVlogCount {
+			delete(nextLeafStreaks, key)
+			continue
+		}
+		if prev := m.sealedLeafGenStreaks[key]; prev > 0 {
+			nextLeafStreaks[key] = prev
+			if prev < sealedLeafGenAlertConfirmScans {
+				suppressedLeafKeys[key] = struct{}{}
+			}
+		}
+	}
+	m.sealedLeafGenStreaks = nextLeafStreaks
+	suppressSealedLeafGenWarnings(rep, suppressedLeafKeys)
 
 	if complete {
 		nextByDB := make(map[string][]telemetry.StorageWarning, len(rep.Databases))
