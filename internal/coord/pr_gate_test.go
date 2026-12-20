@@ -547,7 +547,7 @@ func TestPRGateWatcher_Secondary403And429BackoffNoRESTFallback(t *testing.T) {
 	obsRes := gov.lastHdr.Get("X-RateLimit-Resource")
 	obsLim := gov.lastHdr.Get("X-RateLimit-Limit")
 	gov.mu.Unlock()
-	if obsCalls != 1 || obsStatus != http.StatusForbidden || obsRes != "" || obsLim != "" {
+	if obsCalls != 1 || obsStatus != http.StatusTooManyRequests || obsRes != "" || obsLim != "" {
 		t.Fatalf("unexpected governor observe call: calls=%d status=%d resource=%q limit=%q", obsCalls, obsStatus, obsRes, obsLim)
 	}
 

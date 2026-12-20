@@ -763,6 +763,9 @@ func TestPRGateMCPTool_OmitsEphemeralMCPSessionID(t *testing.T) {
 	if len(watchExp.Watch.Subscribers) != 1 || watchExp.Watch.Subscribers[0].SessionID != "mcp_explicit12345678" {
 		t.Fatalf("expected explicit session_id preserved, got %+v", watchExp.Watch.Subscribers)
 	}
+	if !strings.Contains(recExp.Body.String(), "--session-id mcp_explicit12345678") {
+		t.Fatalf("expected offline watcher nudge to include explicitly supplied mcp_ session_id, got: %s", recExp.Body.String())
+	}
 }
 
 func TestPRGatePoller_StartsWhenCoordInitiallyUnavailableAndRecovers(t *testing.T) {
@@ -967,5 +970,86 @@ func TestAgentActivity_AnonymousExcludesSessionPinnedMessages(t *testing.T) {
 	all := coordSvc.ListMessages(ctx, coord.MessageListOptions{Repo: "tree-db/treedb-repo-mcp", Limit: 15})
 	if len(all) != 2 {
 		t.Fatalf("expected dashboard ListMessages to still return 2 messages, got %d (%+v)", len(all), all)
+	}
+}
+
+func TestPRGateMCPTool_Primary403And429DoNotPauseGovernorAnd403AbuseDoes(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		RepoDir:    tmp,
+		DataDir:    filepath.Join(tmp, "db"),
+		GitHubRepo: "tree-db/treedb-repo-mcp",
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		status    int
+		headers   map[string]string
+		body      string
+		wantPause bool
+	}{
+		{
+			name:      "primary_403_remaining_zero",
+			status:    http.StatusForbidden,
+			headers:   map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1893456000"},
+			body:      `{"message":"API rate limit exceeded"}`,
+			wantPause: false,
+		},
+		{
+			name:      "primary_429_remaining_zero",
+			status:    http.StatusTooManyRequests,
+			headers:   map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1893456000"},
+			body:      `{"message":"API rate limit exceeded"}`,
+			wantPause: false,
+		},
+		{
+			name:      "secondary_403_abuse_detection",
+			status:    http.StatusForbidden,
+			headers:   nil,
+			body:      `{"message":"You have triggered an abuse detection mechanism"}`,
+			wantPause: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gov := autoreview.NewGitHubQuotaGovernor()
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for k, v := range tc.headers {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer ts.Close()
+
+			watcher := coord.NewPRGateWatcher(coordSvc, coord.PRGateConfig{
+				Endpoint:      ts.URL + "/graphql",
+				Token:         "test-token",
+				HTTPClient:    ts.Client(),
+				QuotaObserver: gov,
+			})
+			ctx := context.Background()
+			_, _ = watcher.Watch(ctx, coord.PRGateWatchInput{
+				Repo:      "tree-db/treedb-repo-mcp",
+				PR:        660,
+				AgentID:   "agent-gov",
+				SessionID: "session-gov-0001",
+			})
+			if err := watcher.PollOnce(ctx); err == nil {
+				t.Fatalf("expected rate-limit error for %s", tc.name)
+			}
+			_, paused := gov.BackoffUntil()
+			if paused != tc.wantPause {
+				t.Fatalf("%s: gov.BackoffUntil() paused=%v, want %v", tc.name, paused, tc.wantPause)
+			}
+		})
 	}
 }

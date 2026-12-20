@@ -1,0 +1,73 @@
+package mcpserver
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
+)
+
+func TestPRGateMCPTool_OfflineNudgeChecksExactSession(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		RepoDir:    tmp,
+		DataDir:    filepath.Join(tmp, "db"),
+		GitHubRepo: "tree-db/treedb-repo-mcp",
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := New(st, nil)
+
+	coordSvc, err := srv.activeCoord()
+	if err != nil {
+		t.Fatalf("srv.activeCoord: %v", err)
+	}
+	_, unsub, err := coordSvc.SubscribeMessages("agent-sibn", "watch", "session-sib-a-0001", "", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+
+	callWatch := func(sessID string) string {
+		req, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "pr_gate",
+				"arguments": map[string]any{
+					"action":     "watch",
+					"repo":       "tree-db/treedb-repo-mcp",
+					"pr":         659,
+					"agent_id":   "agent-sibn",
+					"session_id": sessID,
+				},
+			},
+		})
+		httpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(req))
+		httpReq.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httpReq)
+		return rec.Body.String()
+	}
+
+	// Session A has an active watcher -> no offline nudge.
+	respA := callWatch("session-sib-a-0001")
+	if strings.Contains(respA, "WATCHER OFFLINE") {
+		t.Fatalf("expected session A with active watcher to suppress offline nudge, got: %s", respA)
+	}
+	// Session B shares agent_id but has NO watcher -> must still receive offline nudge.
+	respB := callWatch("session-sib-b-0001")
+	if !strings.Contains(respB, "WATCHER OFFLINE") || !strings.Contains(respB, "--session-id session-sib-b-0001") {
+		t.Fatalf("expected session B without active watcher to receive offline nudge, got: %s", respB)
+	}
+}

@@ -1971,9 +1971,6 @@ func cloneBackoffHeaders(hdr http.Header) http.Header {
 }
 
 func isSecondaryPRGateRateLimit(status int, hdr http.Header, msg string) bool {
-	if status == http.StatusTooManyRequests {
-		return true
-	}
 	if hdr != nil && strings.TrimSpace(hdr.Get("Retry-After")) != "" {
 		return true
 	}
@@ -1986,6 +1983,9 @@ func isSecondaryPRGateRateLimit(status int, hdr http.Header, msg string) bool {
 	// unrelated REST operations with healthy core quota are not blocked.
 	if hdr != nil && strings.TrimSpace(hdr.Get("X-RateLimit-Remaining")) == "0" {
 		return false
+	}
+	if status == http.StatusTooManyRequests {
+		return true
 	}
 	return status == http.StatusForbidden && strings.Contains(low, "rate limit")
 }
@@ -2001,14 +2001,11 @@ func (w *PRGateWatcher) recordRateLimit(status int, hdr http.Header, msg string,
 	w.lastError = fmt.Sprintf("rate limited (HTTP %d) until %s", status, until.UTC().Format(time.RFC3339))
 	w.mu.Unlock()
 	if gov != nil && isSecondaryPRGateRateLimit(status, hdr, msg) {
-		// Secondary/abuse GraphQL rate limits can arrive inside HTTP 200
-		// payloads; normalize to 429 when observing so GitHubQuotaGovernor triggers
-		// shared backoff without touching REST core/search quota buckets.
-		obsStatus := status
-		if obsStatus != http.StatusForbidden && obsStatus != http.StatusTooManyRequests {
-			obsStatus = http.StatusTooManyRequests
-		}
-		gov.Observe(obsStatus, cloneBackoffHeaders(hdr), msg)
+		// Always normalize confirmed secondary/abuse GraphQL rate limits to 429
+		// when observing so GitHubQuotaGovernor triggers shared backoff (even for
+		// HTTP 403 "abuse detection" responses without Retry-After/remaining=0)
+		// without touching REST core/search quota buckets.
+		gov.Observe(http.StatusTooManyRequests, cloneBackoffHeaders(hdr), msg)
 	}
 	return &PRGateRateLimitError{
 		Status:  status,

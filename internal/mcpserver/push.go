@@ -494,13 +494,18 @@ func formatWatcherOfflineNudgeWithCursor(agentID, sessionID, afterID string) str
 }
 
 func formatWatcherOfflineNudgeForClient(client, agentID, sessionID, afterID string) string {
+	return formatWatcherOfflineNudgeForClientEx(client, agentID, sessionID, afterID, false)
+}
+
+func formatWatcherOfflineNudgeForClientEx(client, agentID, sessionID, afterID string, includeExplicitSession bool) string {
 	aid := strings.TrimSpace(agentID)
 	sid := strings.TrimSpace(sessionID)
 	after := strings.TrimSpace(afterID)
+	includeSID := sid != "" && (includeExplicitSession || !strings.HasPrefix(strings.ToLower(sid), "mcp_"))
 	var b strings.Builder
 	if strings.EqualFold(strings.TrimSpace(client), "pi") {
 		fmt.Fprintf(&b, "[WATCHER OFFLINE: install @snissn/pi-treedb for native Pi SSE push wakeups, or run watch_messages.py --agent-id %s", aid)
-		if sid != "" && !strings.HasPrefix(strings.ToLower(sid), "mcp_") {
+		if includeSID {
 			fmt.Fprintf(&b, " --session-id %s", sid)
 		}
 		b.WriteString(" --once --no-replay")
@@ -511,7 +516,7 @@ func formatWatcherOfflineNudgeForClient(client, agentID, sessionID, afterID stri
 		return b.String()
 	}
 	fmt.Fprintf(&b, "[WATCHER OFFLINE: arm watch_messages.py --agent-id %s", aid)
-	if sid != "" && !strings.HasPrefix(strings.ToLower(sid), "mcp_") {
+	if includeSID {
 		fmt.Fprintf(&b, " --session-id %s", sid)
 	}
 	b.WriteString(" --once --no-replay")
@@ -520,6 +525,28 @@ func formatWatcherOfflineNudgeForClient(client, agentID, sessionID, afterID stri
 	}
 	b.WriteString(" with IsDaemon=true]")
 	return b.String()
+}
+
+func appendPRGateWatcherOfflineNudgeIfNeeded(res *toolCallResult, coordSvc *coord.Service, client, agentID, sessionID, afterID string, explicitSession bool) {
+	if res == nil || res.IsError || coordSvc == nil {
+		return
+	}
+	aid := strings.TrimSpace(agentID)
+	sid := strings.TrimSpace(sessionID)
+	if aid == "" {
+		return
+	}
+	if sid != "" {
+		if coordSvc.HasActiveWatchSubscriberForSession(sid) {
+			return
+		}
+	} else if coordSvc.HasActiveWatchSubscriber(aid, "") {
+		return
+	}
+	res.Content = append(res.Content, toolContent{
+		Type: "text",
+		Text: formatWatcherOfflineNudgeForClientEx(client, aid, sid, afterID, explicitSession),
+	})
 }
 
 func appendWatcherOfflineNudgeIfNeeded(res *toolCallResult, coordSvc *coord.Service, agentID, sessionID string) {

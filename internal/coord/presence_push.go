@@ -1724,6 +1724,51 @@ func (s *Service) HasSessionPush(sessionID string) bool {
 	return s.broker.SessionStreamCount(sessionID) > 0
 }
 
+// HasActiveWatchForSession reports whether at least one live active-consumer
+// push subscription is bound to sessionLower.
+func (b *pushBroker) HasActiveWatchForSession(sessionLower string) bool {
+	if b == nil {
+		return false
+	}
+	sessLow := strings.ToLower(strings.TrimSpace(sessionLower))
+	if sessLow == "" {
+		return false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return false
+	}
+	for _, sub := range b.bySession[sessLow] {
+		if sub != nil && transportSuppressesPiggyback(sub.Transport) {
+			return true
+		}
+	}
+	for _, subs := range b.byAgent {
+		for _, sub := range subs {
+			if sub != nil && transportSuppressesPiggyback(sub.Transport) &&
+				strings.ToLower(strings.TrimSpace(sub.SessionID)) == sessLow {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasActiveWatchSubscriberForSession reports whether at least one live
+// active-consumer push subscription is bound to sessionID (exact session match,
+// never satisfied by a sibling session sharing only the same agent_id).
+func (s *Service) HasActiveWatchSubscriberForSession(sessionID string) bool {
+	if s == nil || s.broker == nil {
+		return false
+	}
+	sessLow := strings.ToLower(strings.TrimSpace(sessionID))
+	if sessLow == "" {
+		return false
+	}
+	return s.broker.HasActiveWatchForSession(sessLow)
+}
+
 // HasActiveWatchSubscriber reports whether at least one live active-consumer
 // push subscription (watch, sse, longpoll — NOT passive mcp-sse) is connected
 // for agentID, sessionID, or any canonical session alias.
