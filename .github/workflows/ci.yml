@@ -11,29 +11,89 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
+  test-shard:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [cmd, mcpserver, daemon, rest]
     env:
       GOPROXY: https://proxy.golang.org,direct
+      GOWORK: "off"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.3"
+          cache: true
       - name: Test Codex bridge lifecycle
+        if: matrix.shard == 'rest'
         run: python3 -B -m unittest discover -s cmd/treedb-repo-mcp/codexbridge
 
       - name: Test release asset publication
+        if: matrix.shard == 'rest'
         run: python3 -B -m unittest discover -s scripts -p "test_release*.py"
 
-      - name: Vet and Test
+      - name: Vet and Test (shard ${{ matrix.shard }})
+        shell: bash
         run: |
-          if [ -f go.mod ]; then
-            go vet ./...
-            go test -race ./...
-          else
+          if [ ! -f go.mod ]; then
             echo "Bootstrap repo without go.mod yet"
+            exit 0
+          fi
+
+          if [ "${{ matrix.shard }}" = "rest" ]; then
+            go vet ./...
+          fi
+
+          module_path="$(go list -m)"
+          pkg_list="$(go list ./...)"
+
+          declare -a shard_pkgs=()
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
+            rel=".${pkg#"$module_path"}"
+            case "$rel" in
+              ./cmd/treedb-repo-mcp)
+                owner="cmd"
+                ;;
+              ./internal/mcpserver|./internal/search|./internal/dashboard|./internal/escompat)
+                owner="mcpserver"
+                ;;
+              ./internal/daemon|./internal/store|./internal/traces|./internal/memory|./internal/coord)
+                owner="daemon"
+                ;;
+              *)
+                owner="rest"
+                ;;
+            esac
+            if [ "$owner" = "${{ matrix.shard }}" ]; then
+              shard_pkgs+=("$rel")
+            fi
+          done <<< "$pkg_list"
+
+          if [ "${#shard_pkgs[@]}" -eq 0 ]; then
+            echo "Shard '${{ matrix.shard }}' matched zero packages" >&2
+            exit 1
+          fi
+
+          echo "Shard '${{ matrix.shard }}' running ${#shard_pkgs[@]} package(s):"
+          printf '  %s\n' "${shard_pkgs[@]}"
+          go test -race "${shard_pkgs[@]}"
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [test-shard]
+    if: always()
+    steps:
+      - name: Check shard results
+        run: |
+          echo "test-shard result: ${{ needs.test-shard.result }}"
+          if [ "${{ needs.test-shard.result }}" != "success" ]; then
+            echo "One or more test shards failed or were cancelled" >&2
+            exit 1
           fi
 
   pi-treedb:
