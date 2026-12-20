@@ -553,6 +553,12 @@ func runCLI(args []string) int {
 	switch cmd {
 	case "setup":
 		err = runSetup(args)
+	case "doctor":
+		err = runDoctor(args)
+	case "bug-report":
+		err = runBugReport(args)
+	case "feedback":
+		err = runFeedback(args)
 	case "sync":
 		err = runSync(args)
 	case "daemon":

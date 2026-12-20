@@ -130,6 +130,7 @@ func runSetup(args []string) error {
 	nonInteractive := fs.Bool("non-interactive", false, "Never prompt on stdin (for scripts, CI, and agent installs after asking the user)")
 	yesFlag := fs.Bool("yes", false, "Accept defaults and apply without interactive prompts")
 	bugReportsFlag := fs.String("bug-reports", "", "Bug-report preference: off (default) or local (Level-1 previewable redacted GitHub Issue URL)")
+	uninstallFlag := fs.Bool("uninstall", false, "Remove only TreeDB-managed MCP entries, directive blocks, and managed skills")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -178,6 +179,13 @@ func runSetup(args []string) error {
 	if *printQuestions {
 		cwd, _ := os.Getwd()
 		return printSetupQuestionsJSON(os.Stdout, home, cwd)
+	}
+	if *uninstallFlag {
+		clients, uErr := resolveSetupClients(home, *clientSel)
+		if uErr != nil {
+			return uErr
+		}
+		return runSetupUninstall(home, clients, *dryRun)
 	}
 
 	regArg := strings.TrimSpace(*cfgPath)
