@@ -70,6 +70,7 @@ type MessageRecord struct {
 	ToSessionID        string           `json:"to_session_id,omitempty"`
 	ToSessionLower     string           `json:"to_session_lower,omitempty"`
 	Broadcast          bool             `json:"broadcast,omitempty"`
+	RecipientIDKeys    []string         `json:"recipient_id_keys,omitempty"`
 	Subject            string           `json:"subject,omitempty"`
 	Body               string           `json:"body"`
 	Truncated          bool             `json:"truncated,omitempty"`
@@ -375,9 +376,6 @@ type Service struct {
 	readOnly             bool
 
 	msgCol           *collections.Collection
-	msgIDCacheMu     sync.Mutex
-	msgIDCache       map[msgIDCacheKey][]string
-	msgIDCacheIDs    int
 	leaseCol         *collections.Collection
 	turnCol          *collections.Collection
 	presenceCol      *collections.Collection
@@ -648,6 +646,7 @@ func (s *Service) ensureCollections() error {
 				{Name: "from_agent_id", Field: "from_agent_id", ValueType: collections.IndexValueString},
 				{Name: "from_lower", Field: "from_lower", ValueType: collections.IndexValueString},
 				{Name: "broadcast", Field: "broadcast", ValueType: collections.IndexValueBool},
+				{Name: "recipient_id_keys", Field: "recipient_id_keys", ValueType: collections.IndexValueString, MultiKey: true},
 				{Name: "repo", Field: "repo", ValueType: collections.IndexValueString},
 				{Name: "repo_lower", Field: "repo_lower", ValueType: collections.IndexValueString},
 				{Name: "priority", Field: "priority", ValueType: collections.IndexValueString},
@@ -1103,7 +1102,6 @@ func (s *Service) reopenCollectionLocked(col *collections.Collection) *collectio
 	switch name {
 	case ColAgentMessages:
 		s.msgCol = reopened
-		s.invalidateMsgIDCache()
 	case ColAgentLeases:
 		s.leaseCol = reopened
 	case ColCoordTurns:
@@ -1327,7 +1325,6 @@ func (s *Service) sendMessageLocked(in SendMessageInput) (MessageRecord, error) 
 		return MessageRecord{}, fmt.Errorf("coord: insert message: %w", err)
 	}
 	s.msgCount.Add(1)
-	s.recordMsgIDInsertLocked(rec)
 	// Attempt non-blocking live push first and record delivery ONLY for
 	// subscribers whose stream actually accepted the message (respecting repo
 	// filter, canonical session aliases, self-broadcast suppression, and buffer capacity).
@@ -1600,7 +1597,7 @@ func (s *Service) inboxDetailed(ctx context.Context, opts InboxOptions) (InboxRe
 		all = append(all, rec)
 	}
 
-	if opts.SkipUnreadCount && oldestFirst && limit > 0 && s.msgCol != nil && len(aliasLowers)+len(canonSessionLower) > 0 && (!s.readOnly || (collectionHasIndex(s.msgCol, "to_lower") && collectionHasIndex(s.msgCol, "broadcast"))) {
+	if opts.SkipUnreadCount && oldestFirst && limit > 0 && s.msgCol != nil && len(aliasLowers)+len(canonSessionLower) > 0 && collectionHasIndex(s.msgCol, "recipient_id_keys") {
 		if resp, ok, c := s.inboxOldestFirstBoundedLocked(agentID, opts, explicitReqSess, canonSessionLower, aliasLowers, repoKeys, taskLower, threadLower, prioLower, unreadOnly, afterID, nowUnix, limit); ok {
 			s.mu.RUnlock()
 			return resp, c, nil

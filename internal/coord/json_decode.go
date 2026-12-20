@@ -72,6 +72,8 @@ func DecodeMessageRecord(data []byte, rec *MessageRecord) error {
 			rec.ToSessionLower, err = jsoncodec.String(val, dt, &scratch)
 		case "broadcast":
 			rec.Broadcast, err = jsoncodec.Bool(val, dt)
+		case "recipient_id_keys":
+			rec.RecipientIDKeys, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "subject":
 			rec.Subject, err = jsoncodec.String(val, dt, &scratch)
 		case "body":

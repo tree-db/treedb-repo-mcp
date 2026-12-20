@@ -1,6 +1,7 @@
 package coord
 
 import (
+	"encoding/hex"
 	"fmt"
 	"sort"
 	"strings"
@@ -294,7 +295,36 @@ func populateMessageLowerFields(rec *MessageRecord) bool {
 		rec.ThreadLower = thl
 		changed = true
 	}
+	wantKeys := messageRecipientIDKeys(*rec)
+	if !stringSlicesEqual(rec.RecipientIDKeys, wantKeys) {
+		rec.RecipientIDKeys = wantKeys
+		changed = true
+	}
 	return changed
+}
+
+func recipientIDKeyPrefix(kind, value string) string {
+	if kind == "b" {
+		return "b::"
+	}
+	return kind + ":" + hex.EncodeToString([]byte(value)) + ":"
+}
+
+func messageRecipientIDKeys(rec MessageRecord) []string {
+	if rec.ID == "" {
+		return nil
+	}
+	var keys []string
+	if rec.ToLower != "" {
+		keys = append(keys, recipientIDKeyPrefix("t", rec.ToLower)+rec.ID)
+	}
+	if rec.ToSessionLower != "" {
+		keys = append(keys, recipientIDKeyPrefix("s", rec.ToSessionLower)+rec.ID)
+	}
+	if rec.Broadcast {
+		keys = append(keys, recipientIDKeyPrefix("b", "")+rec.ID)
+	}
+	return keys
 }
 
 func populateLeaseLowerFields(rec *LeaseRecord) bool {
@@ -333,9 +363,14 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 		var updates []upd
 		if err := forEachDoc(s.msgCol, func(id, doc []byte) error {
 			var rec MessageRecord
-			if DecodeMessageRecord(doc, &rec) == nil && populateMessageLowerFields(&rec) {
-				if raw, err := jsoncodec.Marshal(rec); err == nil {
-					updates = append(updates, upd{id: append([]byte(nil), id...), raw: raw})
+			if DecodeMessageRecord(doc, &rec) == nil {
+				if rec.ID == "" {
+					rec.ID = string(id)
+				}
+				if populateMessageLowerFields(&rec) {
+					if raw, err := jsoncodec.Marshal(rec); err == nil {
+						updates = append(updates, upd{id: append([]byte(nil), id...), raw: raw})
+					}
 				}
 			}
 			return nil
@@ -347,9 +382,6 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 				return err
 			}
 			changed = true
-		}
-		if len(updates) > 0 {
-			s.invalidateMsgIDCache()
 		}
 	}
 	if s.leaseCol != nil {
@@ -566,172 +598,55 @@ func (s *Service) findMessageIDsForAgentLocked(agentID string) ([][]byte, bool) 
 	return s.findMessageIDsForIdentityLocked(map[string]struct{}{low: {}}, "")
 }
 
-type msgIDCacheKey struct {
-	indexName string
-	value     string
-}
-
-const (
-	maxMsgIDCacheBuckets = 4096
-	maxMsgIDCacheEntries = 262144
-)
-
-func (s *Service) invalidateMsgIDCache() {
-	if s == nil {
-		return
-	}
-	s.msgIDCacheMu.Lock()
-	s.msgIDCache = nil
-	s.msgIDCacheIDs = 0
-	s.msgIDCacheMu.Unlock()
-}
-
-func (s *Service) insertMsgIDCacheEntryLocked(key msgIDCacheKey, id string) {
-	if id == "" {
-		return
-	}
-	ids, ok := s.msgIDCache[key]
-	if !ok {
-		return
-	}
-	n := len(ids)
-	if n == 0 || id > ids[n-1] {
-		s.msgIDCache[key] = append(ids, id)
-		s.msgIDCacheIDs++
-		return
-	}
-	idx := sort.SearchStrings(ids, id)
-	if idx < n && ids[idx] == id {
-		return
-	}
-	ids = append(ids, "")
-	copy(ids[idx+1:], ids[idx:])
-	ids[idx] = id
-	s.msgIDCache[key] = ids
-	s.msgIDCacheIDs++
-}
-
-func (s *Service) recordMsgIDInsertLocked(rec MessageRecord) {
-	if s == nil || rec.ID == "" {
-		return
-	}
-	s.msgIDCacheMu.Lock()
-	defer s.msgIDCacheMu.Unlock()
-	if len(s.msgIDCache) == 0 {
-		return
-	}
-	if rec.ToLower != "" {
-		s.insertMsgIDCacheEntryLocked(msgIDCacheKey{indexName: "to_lower", value: rec.ToLower}, rec.ID)
-	}
-	if rec.ToSessionLower != "" {
-		s.insertMsgIDCacheEntryLocked(msgIDCacheKey{indexName: "to_session_lower", value: rec.ToSessionLower}, rec.ID)
-	}
-	if rec.Broadcast {
-		s.insertMsgIDCacheEntryLocked(msgIDCacheKey{indexName: "broadcast", value: "true"}, rec.ID)
-	}
-}
-
-func (s *Service) getOrLoadMsgIDBucket(indexName string, value any) ([]string, bool) {
-	if s == nil || s.msgCol == nil {
-		return nil, false
-	}
-	var keyVal string
-	switch v := value.(type) {
-	case string:
-		keyVal = v
-	case bool:
-		if v {
-			keyVal = "true"
-		} else {
-			keyVal = "false"
-		}
-	default:
-		keyVal = fmt.Sprint(v)
-	}
-	key := msgIDCacheKey{indexName: indexName, value: keyVal}
-
-	s.msgIDCacheMu.Lock()
-	if ids, ok := s.msgIDCache[key]; ok {
-		s.msgIDCacheMu.Unlock()
-		return ids, true
-	}
-	s.msgIDCacheMu.Unlock()
-
-	var ids []string
-	outOfOrder := false
-	prev := ""
-	_, err := s.msgCol.ScanIndexRange(indexName, collections.IndexRangeOptions{
-		Lower:     collections.IndexRangeBound{Value: value, Inclusive: true},
-		Upper:     collections.IndexRangeBound{Value: value, Inclusive: true},
-		BorrowIDs: true,
-	}, func(id []byte) (bool, error) {
-		s.inboxIndexVisitedCount.Add(1)
-		idStr := string(id)
-		if prev != "" && idStr < prev {
-			outOfOrder = true
-		}
-		if idStr == prev && prev != "" {
-			return true, nil
-		}
-		ids = append(ids, idStr)
-		prev = idStr
-		return true, nil
-	})
-	if err != nil {
-		return nil, false
-	}
-	if outOfOrder && len(ids) > 1 {
-		sort.Strings(ids)
-		w := 1
-		for i := 1; i < len(ids); i++ {
-			if ids[i] != ids[w-1] {
-				ids[w] = ids[i]
-				w++
-			}
-		}
-		ids = ids[:w]
-	}
-
-	s.msgIDCacheMu.Lock()
-	if s.msgIDCache == nil || len(s.msgIDCache) >= maxMsgIDCacheBuckets || s.msgIDCacheIDs+len(ids) > maxMsgIDCacheEntries {
-		s.msgIDCache = make(map[msgIDCacheKey][]string)
-		s.msgIDCacheIDs = 0
-	}
-	if existing, ok := s.msgIDCache[key]; ok {
-		s.msgIDCacheMu.Unlock()
-		return existing, true
-	}
-	s.msgIDCache[key] = ids
-	s.msgIDCacheIDs += len(ids)
-	s.msgIDCacheMu.Unlock()
-	return ids, true
-}
-
 type messageIndexStream struct {
-	indexName string
-	value     any
-	ids       []string
-	pos       int
+	prefix        string
+	lastScannedID string
+	buf           []string
+	pos           int
+	eof           bool
 }
 
-func (s *Service) messageIndexStreamsLocked(aliasLowers map[string]struct{}, canonSessionLower string) []messageIndexStream {
+func (s *Service) messageIndexStreamsLocked(aliasLowers map[string]struct{}, canonSessionLower, afterID string) []messageIndexStream {
 	streams := make([]messageIndexStream, 0, len(aliasLowers)+2)
 	for low := range aliasLowers {
 		if low == "" {
 			continue
 		}
-		streams = append(streams, messageIndexStream{indexName: "to_lower", value: low})
+		streams = append(streams, messageIndexStream{prefix: recipientIDKeyPrefix("t", low), lastScannedID: afterID})
 	}
 	if canonSessionLower != "" {
 		if _, dup := aliasLowers[canonSessionLower]; !dup {
-			streams = append(streams, messageIndexStream{indexName: "to_lower", value: canonSessionLower})
+			streams = append(streams, messageIndexStream{prefix: recipientIDKeyPrefix("t", canonSessionLower), lastScannedID: afterID})
 		}
-		if collectionHasIndex(s.msgCol, "to_session_lower") {
-			streams = append(streams, messageIndexStream{indexName: "to_session_lower", value: canonSessionLower})
-		}
+		streams = append(streams, messageIndexStream{prefix: recipientIDKeyPrefix("s", canonSessionLower), lastScannedID: afterID})
 	}
-	streams = append(streams, messageIndexStream{indexName: "broadcast", value: true})
+	streams = append(streams, messageIndexStream{prefix: recipientIDKeyPrefix("b", ""), lastScannedID: afterID})
 	return streams
+}
+
+func (s *Service) scanRecipientIDKeyChunkLocked(prefix, afterID string, chunkSize int) ([]string, bool, bool) {
+	if s.msgCol == nil {
+		return nil, false, false
+	}
+	lowerVal := prefix
+	if afterID != "" {
+		lowerVal = prefix + afterID
+	}
+	var out []string
+	trunc, err := s.msgCol.ScanIndexRange("recipient_id_keys", collections.IndexRangeOptions{
+		Lower:     collections.IndexRangeBound{Value: lowerVal, Inclusive: false},
+		Upper:     collections.IndexRangeBound{Value: prefix + "~", Inclusive: false},
+		Limit:     chunkSize,
+		BorrowIDs: true,
+	}, func(id []byte) (bool, error) {
+		s.inboxIndexVisitedCount.Add(1)
+		out = append(out, string(id))
+		return true, nil
+	})
+	if err != nil {
+		return nil, false, false
+	}
+	return out, trunc, true
 }
 
 func (s *Service) inboxOldestFirstBoundedLocked(
@@ -747,44 +662,61 @@ func (s *Service) inboxOldestFirstBoundedLocked(
 	nowUnix int64,
 	limit int,
 ) (InboxResponse, bool, bool) {
-	streams := s.messageIndexStreamsLocked(aliasLowers, canonSessionLower)
+	streams := s.messageIndexStreamsLocked(aliasLowers, canonSessionLower, afterID)
 	if len(streams) == 0 {
 		return InboxResponse{}, false, false
 	}
-	for i := range streams {
-		ids, ok := s.getOrLoadMsgIDBucket(streams[i].indexName, streams[i].value)
-		if !ok {
-			return InboxResponse{}, false, false
-		}
-		pos := 0
-		if afterID != "" {
-			pos = sort.Search(len(ids), func(j int) bool { return ids[j] > afterID })
-		}
-		streams[i].ids = ids
-		streams[i].pos = pos
-	}
-	s.stats.recordIndexed(ColAgentMessages, "to_lower", "broadcast")
-
 	reader, rErr := doccodec.NewReader(s.msgCol)
 	if rErr != nil {
 		return InboxResponse{}, false, false
 	}
 	defer func() { _ = reader.Close() }()
 
+	chunkSize := limit * 2
+	if chunkSize < 16 {
+		chunkSize = 16
+	}
+	if chunkSize > 256 {
+		chunkSize = 256
+	}
+
 	var all []MessageRecord
 	unreadTotal := 0
 	complete := true
 	var buf []byte
 	lastYieldedID := ""
+	recordedStats := false
 
 	for len(all) < limit {
+		for i := range streams {
+			if streams[i].eof || streams[i].pos < len(streams[i].buf) {
+				continue
+			}
+			ids, trunc, ok := s.scanRecipientIDKeyChunkLocked(streams[i].prefix, streams[i].lastScannedID, chunkSize)
+			if !ok {
+				return InboxResponse{}, false, false
+			}
+			streams[i].buf = ids
+			streams[i].pos = 0
+			if len(ids) > 0 {
+				streams[i].lastScannedID = ids[len(ids)-1]
+			}
+			if !trunc || len(ids) == 0 {
+				streams[i].eof = true
+			}
+		}
+		if !recordedStats {
+			s.stats.recordIndexed(ColAgentMessages, "recipient_id_keys")
+			recordedStats = true
+		}
+
 		bestIdx := -1
 		bestID := ""
 		for i := range streams {
-			if streams[i].pos >= len(streams[i].ids) {
+			if streams[i].pos >= len(streams[i].buf) {
 				continue
 			}
-			cand := streams[i].ids[streams[i].pos]
+			cand := streams[i].buf[streams[i].pos]
 			if bestIdx == -1 || cand < bestID {
 				bestIdx = i
 				bestID = cand
@@ -794,6 +726,10 @@ func (s *Service) inboxOldestFirstBoundedLocked(
 			break
 		}
 		streams[bestIdx].pos++
+		if streams[bestIdx].pos >= len(streams[bestIdx].buf) {
+			streams[bestIdx].buf = nil
+			streams[bestIdx].pos = 0
+		}
 
 		if lastYieldedID != "" && bestID == lastYieldedID {
 			continue

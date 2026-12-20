@@ -1920,7 +1920,10 @@ func TestHandleMessageStream_IncompleteInboxDoesNotAdvanceCursor(t *testing.T) {
 		t.Fatalf("GetJSON msg1: len=%d err=%v", len(origRaw), err)
 	}
 	origCopy := append([]byte(nil), origRaw...)
-	corruptRaw := []byte(`{"id":"` + msg1.ID + `","to_agent_id":"` + agentID + `","to_lower":"` + agentID + `","subject":12345}`)
+	corruptRaw := []byte(strings.Replace(string(origRaw), `"subject":"m1"`, `"subject":12345`, 1))
+	if string(corruptRaw) == string(origRaw) {
+		t.Fatalf("failed to corrupt msg1 subject in %s", string(origRaw))
+	}
 	if _, err := doccodec.UpsertJSON(msgCol, []byte(msg1.ID), corruptRaw); err != nil {
 		t.Fatalf("UpsertJSON corrupt msg1: %v", err)
 	}

@@ -1413,6 +1413,12 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 			}
 			g.item.flushed = true
 			g.item.pendingVerify = false
+			if g.item.msgID != "" && g.item.pendingMarkerRec != nil {
+				svc.mu.Lock()
+				svc.clearPendingLiveDeliveredMarkersLocked(g.item.msgID, *g.item.pendingMarkerRec)
+				svc.mu.Unlock()
+				g.item.pendingMarkerRec = nil
+			}
 			delivered = append(delivered, g.item)
 		}
 	}
@@ -5313,9 +5319,8 @@ func (s *Service) sendPRGateMessageIdempotent(
 					markerErr = pErr
 					return
 				}
-				s.clearPendingLiveDeliveredLocked((**pendingMarkerRec).ID)
+				s.recordPendingLiveDeliveredLocked(**pendingMarkerRec)
 				*markersPersisted = true
-				*pendingMarkerRec = nil
 			}()
 			if markerErr != nil {
 				return markerErr
@@ -5326,7 +5331,17 @@ func (s *Service) sendPRGateMessageIdempotent(
 		}
 		// Retry only the durable flush after insert, live publish, and marker
 		// persistence have already succeeded.
-		return s.flushUnlocked()
+		if fErr := s.flushUnlocked(); fErr != nil {
+			return fErr
+		}
+		if pendingMarkerRec != nil && *pendingMarkerRec != nil {
+			rec := **pendingMarkerRec
+			s.mu.Lock()
+			s.clearPendingLiveDeliveredMarkersLocked(rec.ID, rec)
+			s.mu.Unlock()
+			*pendingMarkerRec = nil
+		}
+		return nil
 	}
 	to := trimRunes(toAgentID, 120)
 	if to == "" {
@@ -5342,6 +5357,7 @@ func (s *Service) sendPRGateMessageIdempotent(
 	}
 
 	var err error
+	var flushedMarkerRec *MessageRecord
 	func() {
 		unlock := s.lockWrite()
 		defer unlock()
@@ -5394,7 +5410,9 @@ func (s *Service) sendPRGateMessageIdempotent(
 						err = pErr
 						return
 					}
-					s.clearPendingLiveDeliveredLocked(id)
+					s.recordPendingLiveDeliveredLocked(**pendingMarkerRec)
+					recCopy := **pendingMarkerRec
+					flushedMarkerRec = &recCopy
 				}
 				if inserted != nil {
 					*inserted = true
@@ -5404,9 +5422,6 @@ func (s *Service) sendPRGateMessageIdempotent(
 				}
 				if markersPersisted != nil {
 					*markersPersisted = true
-				}
-				if pendingMarkerRec != nil {
-					*pendingMarkerRec = nil
 				}
 				if msgID != nil {
 					*msgID = id
@@ -5460,7 +5475,6 @@ func (s *Service) sendPRGateMessageIdempotent(
 				return
 			}
 			s.msgCount.Add(1)
-			s.recordMsgIDInsertLocked(rec)
 			if inserted != nil {
 				*inserted = true
 			}
@@ -5517,12 +5531,11 @@ func (s *Service) sendPRGateMessageIdempotent(
 						err = pErr
 						return
 					}
-					s.clearPendingLiveDeliveredLocked(rec.ID)
+					s.recordPendingLiveDeliveredLocked(rec)
+					recCopy := rec
+					flushedMarkerRec = &recCopy
 					if markersPersisted != nil {
 						*markersPersisted = true
-					}
-					if pendingMarkerRec != nil {
-						*pendingMarkerRec = nil
 					}
 					return
 				}
@@ -5547,5 +5560,20 @@ func (s *Service) sendPRGateMessageIdempotent(
 	if deferFlush {
 		return nil
 	}
-	return s.flushUnlocked()
+	if fErr := s.flushUnlocked(); fErr != nil {
+		return fErr
+	}
+	if flushedMarkerRec == nil && pendingMarkerRec != nil && *pendingMarkerRec != nil {
+		recCopy := **pendingMarkerRec
+		flushedMarkerRec = &recCopy
+	}
+	if flushedMarkerRec != nil {
+		s.mu.Lock()
+		s.clearPendingLiveDeliveredMarkersLocked(flushedMarkerRec.ID, *flushedMarkerRec)
+		s.mu.Unlock()
+		if pendingMarkerRec != nil {
+			*pendingMarkerRec = nil
+		}
+	}
+	return nil
 }
