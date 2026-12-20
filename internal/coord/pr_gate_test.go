@@ -5406,3 +5406,169 @@ func TestPRGateWatcher_MergedWithFieldLevelReviewThreadsErrorPreservesCountAndFl
 		t.Fatalf("expected preserved unresolved_threads=2, got %q", gotBody)
 	}
 }
+
+func TestPRGateWatcher_NonterminalHeadChangeNotifiesDespiteIsolatedFieldError(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	headA := "1111111111111111111111111111111111111111"
+	headB := "2222222222222222222222222222222222222222"
+	var advanced atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if !advanced.Load() {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     1013,
+							"state":      "OPEN",
+							"headRefOid": headA,
+							"reviewThreads": map[string]any{
+								"totalCount": 1,
+								"nodes":      []map[string]any{{"isResolved": false}},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"errors": []map[string]any{
+				{"message": "reviewThreads timeout", "path": []string{"r0", "p0", "reviewThreads"}},
+			},
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":        1013,
+						"state":         "OPEN",
+						"headRefOid":    headB,
+						"reviewThreads": nil,
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var gotBody string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		gotBody = body
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1013, AgentID: "agent-ntf", SessionID: "session-ntf-0001"})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	advanced.Store(true)
+	_ = w.PollOnce(ctx)
+
+	if !strings.Contains(gotBody, "head_sha_changed") || !strings.Contains(gotBody, `"unresolved_threads_incomplete":true`) {
+		t.Fatalf("expected head_sha_changed notification with unresolved_threads_incomplete=true, got %q", gotBody)
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 1013)
+	if st.Watch == nil || st.Watch.LastError == "" {
+		t.Fatalf("expected watch last_error retained on partial error, got %+v", st.Watch)
+	}
+}
+
+func TestPRGateWatcher_IncompleteCommitsOnNewHeadDoesNotInheritOldChecks(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	headA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	headB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	var mergedB atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if !mergedB.Load() {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     1014,
+							"state":      "OPEN",
+							"headRefOid": headA,
+							"commits": map[string]any{
+								"nodes": []map[string]any{
+									{
+										"commit": map[string]any{
+											"oid": headA,
+											"statusCheckRollup": map[string]any{
+												"state": "FAILURE",
+												"contexts": map[string]any{
+													"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+													"nodes": []map[string]any{
+														{"__typename": "CheckRun", "name": "ci/old-fail", "status": "COMPLETED", "conclusion": "FAILURE"},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Poll 2: PR is MERGED on new headB with failing commits field.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"errors": []map[string]any{
+				{"message": "commits timeout", "path": []string{"r0", "p0", "commits"}},
+			},
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1014,
+						"state":      "MERGED",
+						"headRefOid": headB,
+						"commits":    nil,
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var gotBody string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		gotBody = body
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1014, AgentID: "agent-chk", SessionID: "session-chk-0001"})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	mergedB.Store(true)
+	_ = w.PollOnce(ctx)
+
+	if !strings.Contains(gotBody, "state_changed:MERGED") || !strings.Contains(gotBody, `"checks_incomplete":true`) {
+		t.Fatalf("expected MERGED with checks_incomplete=true, got %q", gotBody)
+	}
+	var payload struct {
+		State PRGateState `json:"state"`
+	}
+	if err := json.Unmarshal([]byte(gotBody), &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v (%s)", err, gotBody)
+	}
+	if payload.State.HeadSHA != headB || payload.State.RollupState != "NONE" || len(payload.State.FailedChecks) != 0 || len(payload.State.PendingChecks) != 0 || !payload.State.ChecksIncomplete {
+		t.Fatalf("must NOT inherit headA's failed check/rollup onto headB state, got %+v", payload.State)
+	}
+}

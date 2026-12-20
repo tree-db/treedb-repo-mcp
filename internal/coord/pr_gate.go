@@ -1645,7 +1645,8 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 				continue
 			}
 			terminal := st.State == "MERGED" || st.State == "CLOSED"
-			if _, failed := batchRes.failedTargets[key]; failed {
+			_, targetFailed := batchRes.failedTargets[key]
+			if targetFailed {
 				if !entry.hasState {
 					if st.UnresolvedThreadsIncomplete || st.ChecksIncomplete || st.CodexReviewStateIncomplete {
 						st.PolledAt = now.Format(time.RFC3339)
@@ -1657,15 +1658,18 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 					}
 					continue
 				}
-				if !terminal {
+				allIncomplete := st.UnresolvedThreadsIncomplete && st.ChecksIncomplete && st.CodexReviewStateIncomplete
+				if !terminal && (st.State == "" || allIncomplete) {
 					continue
 				}
 				// Preserve prior valid sub-field values when a failed field-level
-				// query left empty/zero nodes on a definitive terminal transition.
+				// query left empty/zero nodes. For checks/rollup, only carry over
+				// cached results from the exact same head SHA.
 				if st.UnresolvedThreadsIncomplete && st.UnresolvedThreads == 0 && entry.lastState.UnresolvedThreads > 0 {
 					st.UnresolvedThreads = entry.lastState.UnresolvedThreads
 				}
-				if st.ChecksIncomplete && len(st.FailedChecks) == 0 && len(st.PendingChecks) == 0 &&
+				if st.ChecksIncomplete && entry.lastState.HeadSHA != "" && entry.lastState.HeadSHA == st.HeadSHA &&
+					len(st.FailedChecks) == 0 && len(st.PendingChecks) == 0 &&
 					(len(entry.lastState.FailedChecks) > 0 || len(entry.lastState.PendingChecks) > 0) {
 					st.FailedChecks = append([]string(nil), entry.lastState.FailedChecks...)
 					st.PendingChecks = append([]string(nil), entry.lastState.PendingChecks...)
@@ -1687,12 +1691,36 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			st.PolledAt = now.Format(time.RFC3339)
 			st.PolledAtUnix = now.Unix()
 			st.Repo = entry.repo
-			entry.lastError = ""
+			if !targetFailed {
+				entry.lastError = ""
+			}
 			var reasons []string
 			if entry.hasState {
 				reasons = diffPRGateStates(entry.lastState, st)
 			} else if terminal {
 				reasons = []string{"state_changed:" + st.State}
+			}
+			if targetFailed && !terminal {
+				hasSubstantive := false
+				for _, r := range reasons {
+					if strings.HasPrefix(r, "state_changed:") ||
+						strings.HasPrefix(r, "head_sha_changed") ||
+						strings.HasPrefix(r, "rollup_changed:") ||
+						strings.HasPrefix(r, "failed_check_") ||
+						strings.HasPrefix(r, "pending_check_") ||
+						strings.HasPrefix(r, "codex_review_state_changed:") ||
+						strings.HasPrefix(r, "merge_state_changed:") {
+						hasSubstantive = true
+						break
+					}
+					if strings.HasPrefix(r, "unresolved_threads_changed:") && entry.lastState.UnresolvedThreads != st.UnresolvedThreads {
+						hasSubstantive = true
+						break
+					}
+				}
+				if !hasSubstantive {
+					continue
+				}
 			}
 			if terminal && !entry.terminalNotified {
 				want := "state_changed:" + st.State
