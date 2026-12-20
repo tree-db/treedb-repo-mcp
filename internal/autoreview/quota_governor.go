@@ -46,7 +46,8 @@ type GitHubQuotaGovernor struct {
 	mu           sync.Mutex
 	core         quotaBucket
 	search       quotaBucket
-	backoffUntil time.Time
+	backoffUntil       time.Time
+	searchBackoffUntil time.Time
 	nowFn        func() time.Time
 }
 
@@ -106,10 +107,15 @@ func (g *GitHubQuotaGovernor) Observe(status int, hdr http.Header, errMsg string
 				b.remaining = dst.remaining
 			}
 			*dst = b
-			// Proactively back off using this exhausted bucket's own reset deadline.
+			// Proactively back off using this exhausted bucket's own reset deadline,
+			// scoped to its resource so search exhaustion never blocks core review posts.
 			if b.remaining == 0 && now.Before(b.resetAt) {
 				until := clampRateLimitUntil(now, b.resetAt.Add(2*time.Second))
-				if until.After(g.backoffUntil) {
+				if resource == "search" {
+					if until.After(g.searchBackoffUntil) {
+						g.searchBackoffUntil = until
+					}
+				} else if until.After(g.backoffUntil) {
 					g.backoffUntil = until
 				}
 			}
@@ -152,6 +158,9 @@ func (g *GitHubQuotaGovernor) AllowBackgroundPoll() (bool, string) {
 
 	if !g.backoffUntil.IsZero() && now.Before(g.backoffUntil) {
 		return false, fmt.Sprintf("rate_limited until %s", g.backoffUntil.UTC().Format(time.RFC3339))
+	}
+	if !g.searchBackoffUntil.IsZero() && now.Before(g.searchBackoffUntil) {
+		return false, fmt.Sprintf("search_rate_limited until %s", g.searchBackoffUntil.UTC().Format(time.RFC3339))
 	}
 	if g.core.observed && g.core.limit > 0 && (g.core.resetAt.IsZero() || now.Before(g.core.resetAt)) {
 		if g.core.remaining*100 <= g.core.limit*QuotaReservePercent {
