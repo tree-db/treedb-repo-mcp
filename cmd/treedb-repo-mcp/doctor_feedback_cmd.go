@@ -140,7 +140,7 @@ func buildDoctorReport(home, cfgPath string) doctorReport {
 	// 4. Registry config
 	resolvedCfg := config.ExpandHomePath(cfgPath)
 	reg, regErr := config.LoadRegistry(resolvedCfg)
-	if os.IsNotExist(regErr) {
+	if errors.Is(regErr, os.ErrNotExist) {
 		add(doctorCheck{
 			Name:        "registry",
 			Status:      "warn",
@@ -535,26 +535,30 @@ func removeJSONMCPServerEntry(path, serverName string, dryRun bool) error {
 	if err != nil {
 		return err
 	}
-	root := map[string]any{}
+	root := map[string]jsoncodec.RawMessage{}
 	if err := jsoncodec.DecodeObject(raw, func(k, v []byte, dt jsonparser.ValueType) error {
-		val, dErr := jsoncodec.DecodeAnyValue(v, dt)
-		if dErr != nil {
-			return dErr
-		}
-		root[string(k)] = val
+		root[string(k)] = jsoncodec.RawValue(v, dt)
 		return nil
 	}); err != nil {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
-	servers, ok := root["mcpServers"].(map[string]any)
+	rawServers, ok := root["mcpServers"]
 	if !ok {
 		return nil
 	}
-	entry, exists := servers[serverName]
+	servers := map[string]jsoncodec.RawMessage{}
+	if err := jsoncodec.DecodeObject(rawServers, func(k, v []byte, dt jsonparser.ValueType) error {
+		servers[string(k)] = jsoncodec.RawValue(v, dt)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("parse %s mcpServers: %w", path, err)
+	}
+	rawEntry, exists := servers[serverName]
 	if !exists {
 		return nil
 	}
-	if !isManagedTreeDBServerEntry(entry) {
+	entryAny, err := jsoncodec.DecodeAny(rawEntry)
+	if err != nil || !isManagedTreeDBServerEntry(entryAny) {
 		fmt.Printf("  preserved custom mcpServers.%s in %s\n", serverName, path)
 		return nil
 	}
@@ -563,7 +567,11 @@ func removeJSONMCPServerEntry(path, serverName string, dryRun bool) error {
 		return nil
 	}
 	delete(servers, serverName)
-	root["mcpServers"] = servers
+	encServers, err := jsoncodec.Marshal(servers)
+	if err != nil {
+		return err
+	}
+	root["mcpServers"] = encServers
 	out, err := jsoncodec.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return err
@@ -635,21 +643,17 @@ func isManagedCodexTOMLSection(sectionLines []string) bool {
 			continue
 		}
 		key := strings.TrimSpace(line[:idx])
-		val := strings.TrimSpace(line[idx+1:])
-		if key == "command" {
-			if unq := strings.Trim(val, "\"'"); unq != "" {
-				base := strings.ToLower(filepath.Base(strings.TrimSpace(unq)))
-				if base == "treedb-repo-mcp" || base == "treedb-repo-mcp.exe" {
-					return true
-				}
+		val := parseTOMLQuotedValue(line[idx+1:])
+		if key == "command" && val != "" {
+			base := strings.ToLower(filepath.Base(strings.TrimSpace(val)))
+			if base == "treedb-repo-mcp" || base == "treedb-repo-mcp.exe" {
+				return true
 			}
 		}
-		if key == "url" {
-			if unq := strings.Trim(val, "\"'"); unq != "" {
-				if u, err := url.Parse(strings.TrimSpace(unq)); err == nil && u.Host != "" && strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/mcp") {
-					if strings.Contains(strings.ToLower(u.Host), "treedb") || u.Port() == "7337" {
-						return true
-					}
+		if key == "url" && val != "" {
+			if u, err := url.Parse(strings.TrimSpace(val)); err == nil && u.Host != "" && strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/mcp") {
+				if strings.Contains(strings.ToLower(u.Host), "treedb") || u.Port() == "7337" {
+					return true
 				}
 			}
 		}
@@ -787,4 +791,34 @@ func writePrivateFileAtomic(path string, data []byte) error {
 		return err
 	}
 	return nil
+}
+
+func parseTOMLQuotedValue(raw string) string {
+	trim := strings.TrimSpace(raw)
+	if len(trim) < 2 {
+		return ""
+	}
+	q := trim[0]
+	if q != '"' && q != '\'' {
+		return ""
+	}
+	var b strings.Builder
+	esc := false
+	for i := 1; i < len(trim); i++ {
+		c := trim[i]
+		if q == '"' && esc {
+			b.WriteByte(c)
+			esc = false
+			continue
+		}
+		if q == '"' && c == '\\' {
+			esc = true
+			continue
+		}
+		if c == q {
+			return b.String()
+		}
+		b.WriteByte(c)
+	}
+	return ""
 }

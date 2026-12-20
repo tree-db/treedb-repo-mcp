@@ -232,3 +232,40 @@ func TestRemoveCodexTOML_ArrayOfTablesAndWritePrivate(t *testing.T) {
 		t.Fatalf("repo name leaked into bundle:\n%s", bundle)
 	}
 }
+
+func TestDoctorMissingRegistryAndUninstallPrecision(t *testing.T) {
+	home := t.TempDir()
+	// 1. Missing registry must be WARN (not FAIL) even though LoadRegistry wraps os.ErrNotExist.
+	rep := buildDoctorReport(home, filepath.Join(home, "does-not-exist.toml"))
+	if rep.HasFailures {
+		t.Fatalf("missing registry should not fail doctor: %+v", rep)
+	}
+
+	// 2. Large integer in unrelated JSON setting must survive uninstall verbatim (no float64 rounding).
+	claudeJSON := filepath.Join(home, ".claude.json")
+	orig := `{"bigId":9007199254740993,"mcpServers":{"treedb":{"command":"treedb-repo-mcp"},"keep":{"command":"x"}}}`
+	if err := os.WriteFile(claudeJSON, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeJSONMCPServerEntry(claudeJSON, "treedb", false); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(claudeJSON)
+	if !strings.Contains(string(got), "9007199254740993") {
+		t.Fatalf("unrelated 64-bit integer corrupted during uninstall:\n%s", string(got))
+	}
+
+	// 3. Managed Codex command with inline comment must still be recognized and removed.
+	codexTOML := filepath.Join(home, "config.toml")
+	src := "[mcp_servers.treedb]\ncommand = \"treedb-repo-mcp\" # local server\n\n[mcp_servers.keep]\ncommand = \"keep\"\n"
+	if err := os.WriteFile(codexTOML, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeCodexTOMLMCPSection(codexTOML, "treedb", false); err != nil {
+		t.Fatal(err)
+	}
+	gotCodex, _ := os.ReadFile(codexTOML)
+	if strings.Contains(string(gotCodex), "[mcp_servers.treedb]") || !strings.Contains(string(gotCodex), "[mcp_servers.keep]") {
+		t.Fatalf("commented managed codex command not removed cleanly:\n%s", string(gotCodex))
+	}
+}
