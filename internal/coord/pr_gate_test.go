@@ -14615,3 +14615,139 @@ func TestWaitForMessages_UnrelatedRollbackDoesNotInvalidateCursorClaim(t *testin
 		t.Fatal("expected checkCursorReturnBarrier NOT stale for unrelated agent-b")
 	}
 }
+
+func TestClaimMessageForSession_UncommittedRemainsUnreadAfterReopen(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "db")
+	openAt := func() (*Service, func()) {
+		opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		opts.BackgroundIndexVacuumInterval = -1
+		backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			t.Fatalf("open treedb: %v", err)
+		}
+		mgr := collections.NewCollectionManager(backend)
+		svc, err := OpenOnManager(mgr, func() error {
+			if err := mgr.FlushAll(); err != nil {
+				return err
+			}
+			return backend.Checkpoint()
+		}, false)
+		if err != nil {
+			_ = mgr.Close()
+			_ = closeFn()
+			t.Fatalf("OpenOnManager: %v", err)
+		}
+		return svc, func() {
+			_ = mgr.FlushAll()
+			_ = backend.Checkpoint()
+			_ = mgr.Close()
+			_ = closeFn()
+		}
+	}
+
+	ctx := context.Background()
+	svc1, close1 := openAt()
+	msg, err := svc1.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: "agent-sse", Repo: "tree-db/treedb-repo-mcp", Subject: "s", Body: "b",
+	})
+	if err != nil {
+		close1()
+		t.Fatalf("SendMessage: %v", err)
+	}
+	claimed, handle, err := svc1.ClaimMessageForSession(ctx, "agent-sse", "session-sse-01", msg.ID, "sse")
+	if err != nil || !claimed || handle == nil {
+		close1()
+		t.Fatalf("ClaimMessageForSession: claimed=%v handle=%v err=%v", claimed, handle, err)
+	}
+
+	// While reserved in memory, competing consumers MUST skip it.
+	if piggy := svc1.PopPiggybackMessagesForSession(ctx, "agent-sse", "session-sse-01", 5); len(piggy) != 0 {
+		close1()
+		t.Fatalf("expected 0 piggyback messages while reserved, got %+v", piggy)
+	}
+	inboxUndeliv, err := svc1.Inbox(ctx, InboxOptions{AgentID: "agent-sse", SessionID: "session-sse-01", UndeliveredOnly: true, Limit: 5})
+	if err != nil {
+		close1()
+		t.Fatalf("Inbox: %v", err)
+	}
+	if len(inboxUndeliv.Messages) != 0 {
+		close1()
+		t.Fatalf("expected 0 undelivered inbox messages while reserved, got %+v", inboxUndeliv.Messages)
+	}
+	if wRes, wErr := svc1.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID: "agent-sse", SessionID: "session-sse-01", Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 60 * time.Millisecond,
+	}); wErr != nil || !wRes.TimedOut || len(wRes.Messages) != 0 {
+		close1()
+		t.Fatalf("expected WaitForMessages timeout while reserved, got res=%+v err=%v", wRes, wErr)
+	}
+
+	// Simulate crash/reopen with uncommitted reservation (do NOT call Commit).
+	close1()
+	svc2, close2 := openAt()
+	defer close2()
+
+	raw, err := doccodec.GetJSON(svc2.msgCol, []byte(msg.ID))
+	if err != nil || len(raw) == 0 {
+		t.Fatalf("GetJSON after reopen: len=%d err=%v", len(raw), err)
+	}
+	var rec MessageRecord
+	if err := DecodeMessageRecord(raw, &rec); err != nil {
+		t.Fatalf("DecodeMessageRecord: %v", err)
+	}
+	if rec.DeliveredCount != 0 || len(rec.DeliveredBy) != 0 || len(rec.DeliveredBySession) != 0 {
+		t.Fatalf("expected zero durable delivery markers after uncommitted reopen, got count=%d by=%v bySess=%v", rec.DeliveredCount, rec.DeliveredBy, rec.DeliveredBySession)
+	}
+	inboxAfter, err := svc2.Inbox(ctx, InboxOptions{AgentID: "agent-sse", SessionID: "session-sse-01", UndeliveredOnly: true, Limit: 5})
+	if err != nil || len(inboxAfter.Messages) != 1 || inboxAfter.Messages[0].ID != msg.ID || !inboxAfter.Messages[0].Unread {
+		t.Fatalf("expected msg %s unread & undelivered after reopen, got %+v err=%v", msg.ID, inboxAfter.Messages, err)
+	}
+
+	// Verify Commit persists the durable marker and Rollback on a second msg writes nothing.
+	claimed2, handle2, err := svc2.ClaimMessageForSession(ctx, "agent-sse", "session-sse-01", msg.ID, "sse")
+	if err != nil || !claimed2 || handle2 == nil {
+		t.Fatalf("re-claim after reopen: claimed=%v handle=%v err=%v", claimed2, handle2, err)
+	}
+	handle2.Commit()
+	handle2.Rollback() // idempotent no-op after Commit
+	raw2, err := doccodec.GetJSON(svc2.msgCol, []byte(msg.ID))
+	if err != nil {
+		t.Fatalf("GetJSON after Commit: %v", err)
+	}
+	var rec2 MessageRecord
+	if err := DecodeMessageRecord(raw2, &rec2); err != nil {
+		t.Fatalf("DecodeMessageRecord after Commit: %v", err)
+	}
+	if rec2.DeliveredCount != 1 || rec2.DeliveredBySession["session-sse-01"] == 0 {
+		t.Fatalf("expected durable delivery marker after Commit, got count=%d bySess=%v", rec2.DeliveredCount, rec2.DeliveredBySession)
+	}
+}
+
+func TestDeliveryRollbackGenByTarget_BoundedEviction(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+
+	expectedBefore := svc.deliveryRollbackGen
+	for i := 0; i < maxDeliveryRollbackGenTargets+5; i++ {
+		t := claimedDeliveryTarget{sessionKey: "session-evict-" + strconv.Itoa(i)}
+		svc.recordTargetRollbackLocked([]claimedDeliveryTarget{t})
+	}
+	if len(svc.deliveryRollbackGenByTarget) > maxDeliveryRollbackGenTargets {
+		t.Fatalf("expected deliveryRollbackGenByTarget bounded to %d, got %d", maxDeliveryRollbackGenTargets, len(svc.deliveryRollbackGenByTarget))
+	}
+	if svc.deliveryRollbackEvictedGen == 0 {
+		t.Fatal("expected deliveryRollbackEvictedGen > 0 after exceeding cap")
+	}
+	// An evicted target checked against its pre-eviction generation MUST still report rollback.
+	if !svc.hasTargetRollbackSinceLocked("session-evict-0", nil, expectedBefore) {
+		t.Fatal("expected hasTargetRollbackSinceLocked=true for evicted target")
+	}
+	// A caller whose expectedGen is at the latest generation MUST NOT report rollback.
+	if svc.hasTargetRollbackSinceLocked("session-evict-0", nil, svc.deliveryRollbackGen) {
+		t.Fatal("expected hasTargetRollbackSinceLocked=false when expectedGen == current gen")
+	}
+}

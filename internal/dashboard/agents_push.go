@@ -243,35 +243,98 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 	if lastEventID == "" {
 		lastEventID = strings.TrimSpace(q.Get("after_id"))
 	}
-	if !strings.EqualFold(q.Get("deliver_unread"), "false") {
-		unreadOnly := true
-		if inbox, iErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
-			AgentID:          agentID,
-			SessionID:        sessionID,
-			Repo:             repo,
-			UnreadOnly:       &unreadOnly,
-			UndeliveredOnly:  true,
-			IncludeEmptyRepo: true,
-			Limit:            50,
-		}); iErr == nil && len(inbox.Messages) > 0 {
-			for i := len(inbox.Messages) - 1; i >= 0; i-- {
-				m := inbox.Messages[i]
-				if lastEventID != "" && m.ID <= lastEventID {
-					continue
-				}
-				claimed, claimHandle, cErr := coordSvc.ClaimMessageForSession(r.Context(), agentID, sessionID, m.ID, transport)
-				if cErr != nil {
-					return
-				}
-				if !claimed {
-					continue
-				}
-				if !writeMsg(m) {
-					claimHandle.Rollback()
-					return
-				}
-				claimHandle.Commit()
+	deliverUnread := !strings.EqualFold(q.Get("deliver_unread"), "false")
+	missedLiveID := ""
+	waitForSignal := func(ch <-chan struct{}) bool {
+		select {
+		case <-ch:
+			return true
+		case <-coordSvc.BrokerClosedCh():
+			return false
+		case <-r.Context().Done():
+			return false
+		}
+	}
+	claimAndWrite := func(m coord.MessageRecord) (bool, <-chan struct{}, bool) {
+		claimed, claimHandle, waitCh, cErr := coordSvc.ClaimMessageForSessionAfter(r.Context(), agentID, sessionID, m.ID, lastEventID, transport)
+		if cErr != nil {
+			return false, nil, false
+		}
+		if waitCh != nil {
+			return false, waitCh, true
+		}
+		if !claimed {
+			return false, nil, true
+		}
+		if !writeMsg(m) {
+			claimHandle.Rollback()
+			return false, nil, false
+		}
+		claimHandle.Commit()
+		if m.ID > lastEventID {
+			lastEventID = m.ID
+		}
+		return true, nil, true
+	}
+	drainInbox := func(minID string) bool {
+		for {
+			unreadOnly := true
+			inbox, iErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
+				AgentID:          agentID,
+				SessionID:        sessionID,
+				Repo:             repo,
+				UnreadOnly:       &unreadOnly,
+				UndeliveredOnly:  true,
+				IncludeEmptyRepo: true,
+				AfterID:          lastEventID,
+				Limit:            50,
+			})
+			if iErr != nil || len(inbox.Messages) == 0 {
+				return true
 			}
+			var waitCh <-chan struct{}
+			if lastEventID != "" {
+				for i := 0; i < len(inbox.Messages); i++ {
+					m := inbox.Messages[i]
+					if m.ID <= lastEventID || (minID != "" && m.ID < minID) {
+						continue
+					}
+					_, wCh, ok := claimAndWrite(m)
+					if !ok {
+						return false
+					}
+					if wCh != nil {
+						waitCh = wCh
+						break
+					}
+				}
+			} else {
+				for i := len(inbox.Messages) - 1; i >= 0; i-- {
+					m := inbox.Messages[i]
+					if minID != "" && m.ID < minID {
+						continue
+					}
+					_, wCh, ok := claimAndWrite(m)
+					if !ok {
+						return false
+					}
+					if wCh != nil {
+						waitCh = wCh
+						break
+					}
+				}
+			}
+			if waitCh == nil {
+				return true
+			}
+			if !waitForSignal(waitCh) {
+				return false
+			}
+		}
+	}
+	if deliverUnread {
+		if !drainInbox("") {
+			return
 		}
 	}
 
@@ -288,18 +351,34 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			if repoLow != "" && msg.Repo != "" && strings.ToLower(h.canonicalRepoFilter(msg.Repo)) != repoLow {
 				continue
 			}
-			claimed, claimHandle, cErr := coordSvc.ClaimMessageForSession(r.Context(), agentID, sessionID, msg.ID, transport)
-			if cErr != nil {
-				return
-			}
-			if !claimed {
+			if lastEventID != "" && msg.ID <= lastEventID {
 				continue
 			}
-			if !writeMsg(msg) {
-				claimHandle.Rollback()
+			wrote, waitCh, ok := claimAndWrite(msg)
+			if !ok {
 				return
 			}
-			claimHandle.Commit()
+			if waitCh != nil {
+				if !waitForSignal(waitCh) {
+					return
+				}
+				minID := ""
+				if !deliverUnread && lastEventID == "" {
+					if missedLiveID != "" && missedLiveID < msg.ID {
+						minID = missedLiveID
+					} else {
+						minID = msg.ID
+					}
+				}
+				if !drainInbox(minID) {
+					return
+				}
+				missedLiveID = ""
+				continue
+			}
+			if !wrote && (missedLiveID == "" || msg.ID < missedLiveID) {
+				missedLiveID = msg.ID
+			}
 		case <-ticker.C:
 			if _, wErr := fmt.Fprintf(w, ": keepalive %d\n\n", time.Now().UTC().Unix()); wErr != nil {
 				return

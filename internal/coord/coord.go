@@ -358,6 +358,7 @@ type Service struct {
 	waitAfterInboxFn     func()
 	deliveryRollbackCh          chan struct{}
 	deliveryRollbackGen         uint64
+	deliveryRollbackEvictedGen  uint64
 	deliveryRollbackGenByTarget map[claimedDeliveryTarget]uint64
 	inFlightClaims              map[claimedDeliveryTarget]map[string]int
 	inFlightWaitCh       map[claimedDeliveryTarget]chan struct{}
@@ -1547,9 +1548,9 @@ func (s *Service) inboxDetailed(_ context.Context, opts InboxOptions) (InboxResp
 		}
 	}
 	var pendingDeliveredIDs map[string]struct{}
-	if opts.UndeliveredOnly && len(s.pendingLiveDelivered) > 0 {
+	if opts.UndeliveredOnly && (len(s.pendingLiveDelivered) > 0 || len(s.inFlightClaims) > 0) {
 		for _, m := range candidates {
-			if s.isPendingLiveDeliveredLocked(m.ID, canonSessionLower, aliasLowers, nowUnix) {
+			if s.isPendingLiveDeliveredLocked(m.ID, canonSessionLower, aliasLowers, nowUnix) || s.isInFlightClaimedLocked(m.ID, canonSessionLower, aliasLowers) {
 				if pendingDeliveredIDs == nil {
 					pendingDeliveredIDs = make(map[string]struct{})
 				}

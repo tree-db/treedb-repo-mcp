@@ -2952,9 +2952,9 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 		}
 	}
 	var pendingDeliveredIDs map[string]struct{}
-	if len(s.pendingLiveDelivered) > 0 {
+	if len(s.pendingLiveDelivered) > 0 || len(s.inFlightClaims) > 0 {
 		for _, m := range candidates {
-			if s.isPendingLiveDeliveredLocked(m.ID, canonSessionLower, aliasLowers, nowUnix) {
+			if s.isPendingLiveDeliveredLocked(m.ID, canonSessionLower, aliasLowers, nowUnix) || s.isInFlightClaimedLocked(m.ID, canonSessionLower, aliasLowers) {
 				if pendingDeliveredIDs == nil {
 					pendingDeliveredIDs = make(map[string]struct{})
 				}
@@ -3218,19 +3218,24 @@ func (s *Service) checkCursorReturnBarrier(aid, sessionID, afterID string, expec
 	return nil, false
 }
 
-// DeliveryClaimHandle represents an exclusive provisional delivery claim held
-// while a streaming transport (such as SSE) writes and flushes a message.
+// DeliveryClaimHandle represents an exclusive in-memory provisional delivery
+// reservation held while a streaming transport (such as SSE) writes and flushes
+// a message. No durable delivery marker is written until Commit is called.
 // Callers must call either Commit (after confirmed write+flush) or Rollback
 // (on write/flush error or disconnect). Both methods are idempotent.
 type DeliveryClaimHandle struct {
-	mu      sync.Mutex
-	svc     *Service
-	targets map[string]claimedDeliveryTarget
-	done    bool
+	mu        sync.Mutex
+	svc       *Service
+	agentID   string
+	sessionID string
+	msgID     string
+	transport string
+	targets   map[string]claimedDeliveryTarget
+	done      bool
 }
 
-// Commit finalizes an in-flight delivery claim after the transport confirms
-// write and flush succeeded.
+// Commit persists the durable delivery marker for a provisionally claimed
+// message and then releases its in-memory reservation.
 func (h *DeliveryClaimHandle) Commit() {
 	if h == nil {
 		return
@@ -3245,15 +3250,24 @@ func (h *DeliveryClaimHandle) Commit() {
 	targets := h.targets
 	h.targets = nil
 	svc := h.svc
+	agentID := h.agentID
+	sessionID := h.sessionID
+	msgID := h.msgID
+	transport := h.transport
 	h.mu.Unlock()
 
-	svc.mu.Lock()
-	svc.unregisterInFlightClaimsLocked(targets)
-	svc.mu.Unlock()
+	defer func() {
+		svc.mu.Lock()
+		svc.unregisterInFlightClaimsLocked(targets)
+		svc.mu.Unlock()
+	}()
+	_, _, _, _, _, _, _ = svc.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(
+		context.Background(), agentID, sessionID, "", 0, nil, []string{msgID}, transport, false, false,
+	)
 }
 
-// Rollback reverts an in-flight delivery claim if writing or flushing failed,
-// restoring eligibility and waking any blocked waiters.
+// Rollback releases an in-memory provisional delivery reservation with zero
+// durable writes, restoring eligibility and waking any blocked waiters.
 func (h *DeliveryClaimHandle) Rollback() {
 	if h == nil {
 		return
@@ -3270,34 +3284,96 @@ func (h *DeliveryClaimHandle) Rollback() {
 	svc := h.svc
 	h.mu.Unlock()
 
-	svc.rollbackDeliveredTargetsWithUnregister(targets, true)
+	var rolledBackTargets []claimedDeliveryTarget
+	for _, t := range targets {
+		if t.sessionKey != "" || t.agentKey != "" {
+			rolledBackTargets = append(rolledBackTargets, t)
+		}
+	}
+	svc.mu.Lock()
+	svc.unregisterInFlightClaimsLocked(targets)
+	if len(rolledBackTargets) > 0 {
+		svc.recordTargetRollbackLocked(rolledBackTargets)
+		if svc.presence != nil {
+			svc.presence.msgSeq.Add(1)
+		}
+		if svc.deliveryRollbackCh != nil {
+			close(svc.deliveryRollbackCh)
+			svc.deliveryRollbackCh = make(chan struct{})
+		}
+	}
+	svc.mu.Unlock()
 }
 
-// ClaimMessageForSession atomically claims msgID for exclusive delivery by
-// (agentID, sessionID) and keeps it registered in inFlightClaims until Commit
-// or Rollback is called on the returned handle. Returns claimed=false, nil, nil
-// if another consumer already claimed, delivered, or acknowledged msgID.
+// ClaimMessageForSession atomically reserves msgID strictly in memory inside
+// inFlightClaims for exclusive delivery by (agentID, sessionID). No durable
+// delivery marker is written until Commit is called on the returned handle.
+// Returns claimed=false, nil, nil if another consumer already reserved,
+// delivered, or acknowledged msgID.
 func (s *Service) ClaimMessageForSession(ctx context.Context, agentID, sessionID, msgID, transport string) (bool, *DeliveryClaimHandle, error) {
+	claimed, handle, _, err := s.ClaimMessageForSessionAfter(ctx, agentID, sessionID, msgID, "", transport)
+	return claimed, handle, err
+}
+
+// ClaimMessageForSessionAfter reserves msgID strictly in memory like
+// ClaimMessageForSession, and prevents cursor advancement past any earlier
+// provisional claim (id < msgID, and id > afterID when afterID != "") for the
+// same identity by returning waitCh != nil with claimed=false.
+func (s *Service) ClaimMessageForSessionAfter(ctx context.Context, agentID, sessionID, msgID, afterID, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, error) {
 	if s == nil || s.readOnly || strings.TrimSpace(msgID) == "" {
-		return true, nil, nil
+		return true, nil, nil, nil
 	}
-	claimed, claimedTargets, _, complete, _, _, cancelErr := s.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx, agentID, sessionID, "", 0, nil, []string{msgID}, transport, true, true)
-	if cancelErr != nil {
-		return false, nil, cancelErr
+	low := strings.ToLower(strings.TrimSpace(agentID))
+	if low == "" {
+		return true, nil, nil, nil
 	}
-	if !complete {
-		if len(claimedTargets) > 0 {
-			s.rollbackDeliveredTargetsWithUnregister(claimedTargets, true)
-		}
-		return false, nil, errors.New("coord: failed to claim message for delivery")
+	if ctx != nil && ctx.Err() != nil {
+		return false, nil, nil, ctx.Err()
 	}
-	if _, ok := claimed[msgID]; !ok || len(claimedTargets) == 0 {
-		return false, nil, nil
+	unlock := s.lockWrite()
+	defer unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return false, nil, nil, ctx.Err()
 	}
+	if s.closed || s.msgCol == nil {
+		return false, nil, nil, errors.New("coord: coordination service closed")
+	}
+	nowUnix := s.now().Unix()
+	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, sessionID)
+	if waitCh := s.earlierInFlightClaimWaitChWithEmptyAfterLocked(canonSessionLower, aliasLowers, afterID, msgID, nil, true); waitCh != nil {
+		return false, nil, waitCh, nil
+	}
+	if s.isInFlightClaimedLocked(msgID, canonSessionLower, aliasLowers) {
+		return false, nil, nil, nil
+	}
+	raw, err := doccodec.GetJSON(s.msgCol, []byte(msgID))
+	if err != nil {
+		return false, nil, nil, err
+	}
+	if len(raw) == 0 {
+		return false, nil, nil, nil
+	}
+	var rec MessageRecord
+	if DecodeMessageRecord(raw, &rec) != nil {
+		return false, nil, nil, errors.New("coord: failed to decode message record")
+	}
+	if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) || s.isPendingLiveDeliveredLocked(msgID, canonSessionLower, aliasLowers, nowUnix) || !isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
+		return false, nil, nil, nil
+	}
+	target := claimedDeliveryTarget{agentKey: low}
+	if canonSessionLower != "" {
+		target = claimedDeliveryTarget{sessionKey: canonSessionLower}
+	}
+	targets := map[string]claimedDeliveryTarget{msgID: target}
+	s.registerInFlightClaimsLocked(targets)
 	return true, &DeliveryClaimHandle{
-		svc:     s,
-		targets: claimedTargets,
-	}, nil
+		svc:       s,
+		agentID:   agentID,
+		sessionID: sessionID,
+		msgID:     msgID,
+		transport: transport,
+		targets:   targets,
+	}, nil, nil
 }
 
 func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, bool) {
@@ -3403,7 +3479,7 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterGenCtx(ctx cont
 				// Atomic delivery claim: skip any message already delivered,
 				// pending live-delivery marker repair, or acked by another
 				// concurrent consumer of this identity.
-				if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) || s.isPendingLiveDeliveredLocked(id, canonSessionLower, aliasLowers, nowUnix) || !isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
+				if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) || s.isPendingLiveDeliveredLocked(id, canonSessionLower, aliasLowers, nowUnix) || s.isInFlightClaimedLocked(id, canonSessionLower, aliasLowers) || !isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
 					continue
 				}
 			}
@@ -3541,13 +3617,37 @@ func (s *Service) unregisterInFlightClaimsLocked(targets map[string]claimedDeliv
 	}
 }
 
+func (s *Service) isInFlightClaimedLocked(id, canonSessionLower string, aliasLowers map[string]struct{}) bool {
+	if len(s.inFlightClaims) == 0 {
+		return false
+	}
+	if canonSessionLower != "" {
+		if s.inFlightClaims[claimedDeliveryTarget{sessionKey: canonSessionLower}][id] > 0 {
+			return true
+		}
+	}
+	for low := range aliasLowers {
+		if s.inFlightClaims[claimedDeliveryTarget{agentKey: low}][id] > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) earlierInFlightClaimWaitChLocked(canonSessionLower string, aliasLowers map[string]struct{}, afterID, candidateID string, ownClaims map[string]claimedDeliveryTarget) <-chan struct{} {
-	if afterID == "" || len(s.inFlightClaims) == 0 {
+	return s.earlierInFlightClaimWaitChWithEmptyAfterLocked(canonSessionLower, aliasLowers, afterID, candidateID, ownClaims, false)
+}
+
+func (s *Service) earlierInFlightClaimWaitChWithEmptyAfterLocked(canonSessionLower string, aliasLowers map[string]struct{}, afterID, candidateID string, ownClaims map[string]claimedDeliveryTarget, checkEmptyAfter bool) <-chan struct{} {
+	if (!checkEmptyAfter && afterID == "") || len(s.inFlightClaims) == 0 {
 		return nil
 	}
 	checkTarget := func(target claimedDeliveryTarget) <-chan struct{} {
 		for id, count := range s.inFlightClaims[target] {
-			if id <= afterID || id >= candidateID {
+			if afterID != "" && id <= afterID {
+				continue
+			}
+			if id >= candidateID {
 				continue
 			}
 			if count == 1 {
@@ -3635,13 +3735,7 @@ func (s *Service) rollbackDeliveredTargetsWithUnregister(targets map[string]clai
 			}
 		}
 		if changed {
-			s.deliveryRollbackGen++
-			if s.deliveryRollbackGenByTarget == nil {
-				s.deliveryRollbackGenByTarget = make(map[claimedDeliveryTarget]uint64, len(rolledBackTargets))
-			}
-			for _, t := range rolledBackTargets {
-				s.deliveryRollbackGenByTarget[t] = s.deliveryRollbackGen
-			}
+			s.recordTargetRollbackLocked(rolledBackTargets)
 			if s.presence != nil {
 				s.presence.msgSeq.Add(1)
 			}
@@ -3656,8 +3750,41 @@ func (s *Service) rollbackDeliveredTargetsWithUnregister(targets map[string]clai
 	}
 }
 
+const maxDeliveryRollbackGenTargets = 4096
+
+func (s *Service) recordTargetRollbackLocked(targets []claimedDeliveryTarget) {
+	s.deliveryRollbackGen++
+	if len(targets) == 0 {
+		return
+	}
+	if s.deliveryRollbackGenByTarget == nil {
+		s.deliveryRollbackGenByTarget = make(map[claimedDeliveryTarget]uint64, len(targets))
+	}
+	for _, t := range targets {
+		if _, exists := s.deliveryRollbackGenByTarget[t]; !exists && len(s.deliveryRollbackGenByTarget) >= maxDeliveryRollbackGenTargets {
+			var maxGen uint64
+			for _, g := range s.deliveryRollbackGenByTarget {
+				if g > maxGen {
+					maxGen = g
+				}
+			}
+			if maxGen > s.deliveryRollbackEvictedGen {
+				s.deliveryRollbackEvictedGen = maxGen
+			}
+			clear(s.deliveryRollbackGenByTarget)
+		}
+		s.deliveryRollbackGenByTarget[t] = s.deliveryRollbackGen
+	}
+}
+
 func (s *Service) hasTargetRollbackSinceLocked(canonSessionLower string, aliasLowers map[string]struct{}, expectedGen uint64) bool {
-	if s.deliveryRollbackGen == expectedGen || len(s.deliveryRollbackGenByTarget) == 0 {
+	if s.deliveryRollbackGen == expectedGen {
+		return false
+	}
+	if s.deliveryRollbackEvictedGen > expectedGen {
+		return true
+	}
+	if len(s.deliveryRollbackGenByTarget) == 0 {
 		return false
 	}
 	if canonSessionLower != "" {

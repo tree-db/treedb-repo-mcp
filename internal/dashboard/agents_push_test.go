@@ -1099,3 +1099,187 @@ func TestHandleMessageStream_CoordinatesClaimWithCompetingConsumersAndRollback(t
 		t.Fatalf("expected msg %s recoverable after SSE claim rollback, got %+v", msg.ID, res)
 	}
 }
+
+type recordingFlushResponseWriter struct {
+	mu      sync.Mutex
+	header  http.Header
+	status  int
+	buf     strings.Builder
+	flushed int
+	eventIDs []string
+}
+
+func (r *recordingFlushResponseWriter) Header() http.Header {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.header == nil {
+		r.header = make(http.Header)
+	}
+	return r.header
+}
+
+func (r *recordingFlushResponseWriter) WriteHeader(code int) {
+	r.mu.Lock()
+	r.status = code
+	r.mu.Unlock()
+}
+
+func (r *recordingFlushResponseWriter) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.buf.Write(p)
+}
+
+func (r *recordingFlushResponseWriter) Flush() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.flushed++
+	var ids []string
+	for _, line := range strings.Split(r.buf.String(), "\n") {
+		if strings.HasPrefix(line, "id: ") {
+			ids = append(ids, strings.TrimSpace(strings.TrimPrefix(line, "id: ")))
+		}
+	}
+	r.eventIDs = ids
+	return nil
+}
+
+func (r *recordingFlushResponseWriter) flushCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.flushed
+}
+
+func (r *recordingFlushResponseWriter) ids() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, len(r.eventIDs))
+	copy(out, r.eventIDs)
+	return out
+}
+
+func TestHandleMessageStream_TwoStreamsWaitOnProvisionalClaimAndDoNotSkipRollback(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-two"
+	const sessID = "session-sse-two-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	seed, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-two", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	if _, err := svc.AckMessages(ctx, coord.AckInput{AgentID: agentID, SessionID: sessID, MessageIDs: []string{seed.ID}}); err != nil {
+		t.Fatalf("AckMessages seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	bw1 := &blockingFlushResponseWriter{
+		enteredCh:   make(chan struct{}),
+		releaseCh:   make(chan struct{}),
+		blockOnce:   true,
+		failOnFlush: true,
+	}
+	rw2 := &recordingFlushResponseWriter{}
+	ctx1, cancel1 := context.WithCancel(ctx)
+	ctx2, cancel2 := context.WithCancel(ctx)
+	defer cancel1()
+	defer cancel2()
+
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&deliver_unread=false&after_id=" + seed.ID
+	req1 := httptest.NewRequest(http.MethodGet, url, nil).WithContext(ctx1)
+	req2 := httptest.NewRequest(http.MethodGet, url, nil).WithContext(ctx2)
+
+	done1 := make(chan struct{})
+	go func() { defer close(done1); h.ServeHTTP(bw1, req1) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for bw1.flushCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if bw1.flushCount() == 0 {
+		close(bw1.releaseCh)
+		cancel1()
+		t.Fatal("timed out waiting for stream 1 connected flush")
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	// Send msgA; stream 1 deterministically claims msgA and blocks inside Flush().
+	msgA, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-two", ToAgentID: agentID, Repo: repo, Subject: "A", Body: "A",
+	})
+	if err != nil {
+		close(bw1.releaseCh)
+		t.Fatalf("SendMessage msgA: %v", err)
+	}
+	select {
+	case <-bw1.enteredCh:
+	case <-time.After(2 * time.Second):
+		close(bw1.releaseCh)
+		t.Fatal("timed out waiting for stream 1 to enter Flush for msgA")
+	}
+
+	// Connect stream 2 while stream 1 holds the provisional claim on msgA.
+	done2 := make(chan struct{})
+	go func() { defer close(done2); h.ServeHTTP(rw2, req2) }()
+	deadline = time.Now().Add(2 * time.Second)
+	for rw2.flushCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if rw2.flushCount() == 0 {
+		close(bw1.releaseCh)
+		cancel2()
+		t.Fatal("timed out waiting for stream 2 connected flush")
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	// Send msgB while stream 1 still holds provisional claim on msgA.
+	time.Sleep(2 * time.Millisecond)
+	msgB, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-two", ToAgentID: agentID, Repo: repo, Subject: "B", Body: "B",
+	})
+	if err != nil {
+		close(bw1.releaseCh)
+		t.Fatalf("SendMessage msgB: %v", err)
+	}
+	if msgB.ID <= msgA.ID {
+		close(bw1.releaseCh)
+		t.Fatalf("expected msgB.ID (%s) > msgA.ID (%s)", msgB.ID, msgA.ID)
+	}
+
+	// Stream 2 MUST NOT emit msgB while stream 1 holds msgA.
+	time.Sleep(100 * time.Millisecond)
+	if got := rw2.ids(); len(got) != 0 {
+		close(bw1.releaseCh)
+		t.Fatalf("expected stream 2 to wait on msgA before emitting msgB, got %v", got)
+	}
+
+	// Release stream 1 -> Flush fails -> rolls back provisional claim on msgA.
+	close(bw1.releaseCh)
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stream 1 exit")
+	}
+
+	// Stream 2 MUST recover and emit msgA BEFORE msgB.
+	deadline = time.Now().Add(2 * time.Second)
+	for len(rw2.ids()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := rw2.ids()
+	cancel2()
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stream 2 exit")
+	}
+	if len(got) != 2 || got[0] != msgA.ID || got[1] != msgB.ID {
+		t.Fatalf("expected stream 2 events [%s %s], got %v", msgA.ID, msgB.ID, got)
+	}
+}
