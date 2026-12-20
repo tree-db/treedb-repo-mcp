@@ -2675,9 +2675,22 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 			}
 			if opts.MarkDelivered && !s.readOnly {
 				var claimErr error
-				filtered, claimErr = s.claimDeliveredWithRetryCtx(ctx, aid, opts.SessionID, filtered, transport)
+				var blockedByInFlight bool
+				filtered, blockedByInFlight, claimErr = s.claimDeliveredWithRetryAfterCtx(ctx, aid, opts.SessionID, opts.AfterID, filtered, transport)
 				if claimErr != nil {
 					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, claimErr
+				}
+				if blockedByInFlight {
+					select {
+					case <-rollbackCh:
+						continue
+					case <-timer.C:
+						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+					case <-s.BrokerClosedCh():
+						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+					case <-ctx.Done():
+						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, ctx.Err()
+					}
 				}
 				if len(filtered) == 0 {
 					// Another concurrent consumer claimed the returned batch between
@@ -2767,9 +2780,23 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 					s.waitBeforeClaimFn()
 				}
 				var claimErr error
-				msgs, claimErr = s.claimDeliveredWithRetryCtx(ctx, aid, opts.SessionID, msgs, transport)
+				var blockedByInFlight bool
+				msgs, blockedByInFlight, claimErr = s.claimDeliveredWithRetryAfterCtx(ctx, aid, opts.SessionID, opts.AfterID, msgs, transport)
 				if claimErr != nil {
 					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, claimErr
+				}
+				if blockedByInFlight {
+					select {
+					case <-rollbackCh:
+						recheckInbox = true
+						continue
+					case <-timer.C:
+						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+					case <-s.BrokerClosedCh():
+						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+					case <-ctx.Done():
+						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, ctx.Err()
+					}
 				}
 				if len(msgs) == 0 {
 					// Lost live claim race: recheck durable inbox before blocking
@@ -2984,11 +3011,16 @@ type claimedDeliveryTarget struct {
 }
 
 func (s *Service) claimDeliveredWithRetryCtx(ctx context.Context, aid, sessionID string, candidates []MessageRecord, transport string) ([]MessageRecord, error) {
+	msgs, _, err := s.claimDeliveredWithRetryAfterCtx(ctx, aid, sessionID, "", candidates, transport)
+	return msgs, err
+}
+
+func (s *Service) claimDeliveredWithRetryAfterCtx(ctx context.Context, aid, sessionID, afterID string, candidates []MessageRecord, transport string) ([]MessageRecord, bool, error) {
 	if len(candidates) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
+		return nil, false, ctx.Err()
 	}
 	ids := make([]string, 0, len(candidates))
 	for _, m := range candidates {
@@ -2996,9 +3028,9 @@ func (s *Service) claimDeliveredWithRetryCtx(ctx context.Context, aid, sessionID
 	}
 	allClaimed := make(map[string]struct{}, len(ids))
 	allClaimedTargets := make(map[string]claimedDeliveryTarget, len(ids))
-	claimed, claimedTargets, failed, complete, cancelErr := s.markDeliveredForSessionDetailedWithTargetsCtx(ctx, aid, sessionID, ids, transport, true)
+	claimed, claimedTargets, failed, complete, blocked, cancelErr := s.markDeliveredForSessionDetailedWithTargetsAfterCtx(ctx, aid, sessionID, afterID, ids, transport, true)
 	if cancelErr != nil {
-		return nil, cancelErr
+		return nil, false, cancelErr
 	}
 	for id := range claimed {
 		allClaimed[id] = struct{}{}
@@ -3006,7 +3038,7 @@ func (s *Service) claimDeliveredWithRetryCtx(ctx context.Context, aid, sessionID
 	for id, target := range claimedTargets {
 		allClaimedTargets[id] = target
 	}
-	if !complete {
+	if !complete && !blocked {
 		retryIDs := ids
 		if len(failed) > 0 {
 			retryIDs = make([]string, 0, len(failed))
@@ -3016,12 +3048,12 @@ func (s *Service) claimDeliveredWithRetryCtx(ctx context.Context, aid, sessionID
 				}
 			}
 		}
-		claimed2, _, failed2, complete2, cancelErr2 := s.markDeliveredForSessionDetailedWithTargetsCtx(ctx, aid, sessionID, retryIDs, transport, true)
+		claimed2, _, failed2, complete2, blocked2, cancelErr2 := s.markDeliveredForSessionDetailedWithTargetsAfterCtx(ctx, aid, sessionID, afterID, retryIDs, transport, true)
 		if cancelErr2 != nil {
 			if len(allClaimedTargets) > 0 {
 				s.rollbackDeliveredTargets(allClaimedTargets)
 			}
-			return nil, cancelErr2
+			return nil, false, cancelErr2
 		}
 		for id := range claimed2 {
 			allClaimed[id] = struct{}{}
@@ -3030,12 +3062,16 @@ func (s *Service) claimDeliveredWithRetryCtx(ctx context.Context, aid, sessionID
 			failed = failed2
 		}
 		complete = complete2
+		blocked = blocked2
+	}
+	if blocked && len(allClaimed) == 0 {
+		return nil, true, nil
 	}
 	if !complete {
 		if len(failed) == 0 {
 			// Service-level failure (e.g. closed or nil msgCol): preserve all
 			// candidates rather than dropping them to timeout.
-			return candidates, nil
+			return candidates, false, nil
 		}
 		// Preserve both successfully claimed IDs and any unresolved failed IDs,
 		// while skipping confirmed competing-consumer claims.
@@ -3049,10 +3085,10 @@ func (s *Service) claimDeliveredWithRetryCtx(ctx context.Context, aid, sessionID
 				out = append(out, m)
 			}
 		}
-		return out, nil
+		return out, false, nil
 	}
 	if len(allClaimed) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	out := make([]MessageRecord, 0, len(allClaimed))
 	for _, m := range candidates {
@@ -3060,7 +3096,7 @@ func (s *Service) claimDeliveredWithRetryCtx(ctx context.Context, aid, sessionID
 			out = append(out, m)
 		}
 	}
-	return out, nil
+	return out, false, nil
 }
 
 func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, bool) {
@@ -3074,20 +3110,21 @@ func (s *Service) markDeliveredForSessionDetailed(agentID, sessionID string, mes
 }
 
 func (s *Service) markDeliveredForSessionDetailedCtx(ctx context.Context, agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, map[string]struct{}, bool, error) {
-	claimed, _, failed, complete, cancelErr := s.markDeliveredForSessionDetailedWithTargetsCtx(ctx, agentID, sessionID, messageIDs, mode, claimOnly)
+	claimed, _, failed, complete, _, cancelErr := s.markDeliveredForSessionDetailedWithTargetsAfterCtx(ctx, agentID, sessionID, "", messageIDs, mode, claimOnly)
 	return claimed, failed, complete, cancelErr
 }
 
-func (s *Service) markDeliveredForSessionDetailedWithTargetsCtx(ctx context.Context, agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, map[string]claimedDeliveryTarget, map[string]struct{}, bool, error) {
+func (s *Service) markDeliveredForSessionDetailedWithTargetsAfterCtx(ctx context.Context, agentID, sessionID, afterID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, map[string]claimedDeliveryTarget, map[string]struct{}, bool, bool, error) {
 	if s == nil || s.readOnly || len(messageIDs) == 0 {
-		return nil, nil, nil, true, nil
+		return nil, nil, nil, true, false, nil
 	}
 	low := strings.ToLower(strings.TrimSpace(agentID))
 	if low == "" {
-		return nil, nil, nil, true, nil
+		return nil, nil, nil, true, false, nil
 	}
 	changed := false
 	complete := true
+	blockedByInFlight := false
 	var cancelErr error
 	var claimed map[string]struct{}
 	var claimedTargets map[string]claimedDeliveryTarget
@@ -3136,6 +3173,10 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsCtx(ctx context.Cont
 				rollback()
 				cancelErr = ctx.Err()
 				return
+			}
+			if claimOnly && afterID != "" && s.hasEarlierInFlightClaimLocked(canonSessionLower, aliasLowers, afterID, id) {
+				blockedByInFlight = true
+				continue
 			}
 			raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
 			if err != nil {
@@ -3219,6 +3260,8 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsCtx(ctx context.Cont
 		if claimOnly && ctx != nil && ctx.Err() != nil && len(priors) > 0 {
 			rollback()
 			cancelErr = ctx.Err()
+		} else if claimOnly && changed && len(claimedTargets) > 0 {
+			s.registerInFlightClaimsLocked(claimedTargets)
 		}
 	}()
 	if changed {
@@ -3226,17 +3269,97 @@ func (s *Service) markDeliveredForSessionDetailedWithTargetsCtx(ctx context.Cont
 		// and without holding s.mu so readers are never stalled.
 		_ = s.flushManagerOnlyUnlocked()
 		if claimOnly && ctx != nil && ctx.Err() != nil && len(claimedTargets) > 0 {
-			s.rollbackDeliveredTargets(claimedTargets)
+			s.rollbackDeliveredTargetsWithUnregister(claimedTargets, true)
 			claimed = nil
 			claimedTargets = nil
 			failed = nil
 			cancelErr = ctx.Err()
+		} else if claimOnly && len(claimedTargets) > 0 {
+			s.mu.Lock()
+			s.unregisterInFlightClaimsLocked(claimedTargets)
+			s.mu.Unlock()
 		}
 	}
-	return claimed, claimedTargets, failed, complete, cancelErr
+	return claimed, claimedTargets, failed, complete, blockedByInFlight, cancelErr
+}
+
+func (s *Service) registerInFlightClaimsLocked(targets map[string]claimedDeliveryTarget) {
+	if len(targets) == 0 {
+		return
+	}
+	if s.inFlightClaims == nil {
+		s.inFlightClaims = make(map[claimedDeliveryTarget]map[string]int)
+	}
+	for id, target := range targets {
+		if target.sessionKey == "" && target.agentKey == "" {
+			continue
+		}
+		m := s.inFlightClaims[target]
+		if m == nil {
+			m = make(map[string]int, 1)
+			s.inFlightClaims[target] = m
+		}
+		m[id]++
+	}
+}
+
+func (s *Service) unregisterInFlightClaimsLocked(targets map[string]claimedDeliveryTarget) {
+	if len(targets) == 0 || len(s.inFlightClaims) == 0 {
+		return
+	}
+	for id, target := range targets {
+		m := s.inFlightClaims[target]
+		if m == nil {
+			continue
+		}
+		if c := m[id] - 1; c <= 0 {
+			delete(m, id)
+		} else {
+			m[id] = c
+		}
+		if len(m) == 0 {
+			delete(s.inFlightClaims, target)
+		}
+	}
+	if len(s.inFlightClaims) == 0 {
+		s.inFlightClaims = nil
+	}
+	if s.deliveryRollbackCh != nil {
+		close(s.deliveryRollbackCh)
+		s.deliveryRollbackCh = make(chan struct{})
+	}
+}
+
+func (s *Service) hasEarlierInFlightClaimLocked(canonSessionLower string, aliasLowers map[string]struct{}, afterID, candidateID string) bool {
+	if afterID == "" || len(s.inFlightClaims) == 0 {
+		return false
+	}
+	checkMap := func(m map[string]int) bool {
+		for id := range m {
+			if id > afterID && id < candidateID {
+				return true
+			}
+		}
+		return false
+	}
+	if canonSessionLower != "" {
+		if checkMap(s.inFlightClaims[claimedDeliveryTarget{sessionKey: canonSessionLower}]) {
+			return true
+		}
+	}
+	for low := range aliasLowers {
+		if checkMap(s.inFlightClaims[claimedDeliveryTarget{agentKey: low}]) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) rollbackDeliveredTargets(targets map[string]claimedDeliveryTarget) {
+	s.rollbackDeliveredTargetsWithUnregister(targets, false)
+}
+
+func (s *Service) rollbackDeliveredTargetsWithUnregister(targets map[string]claimedDeliveryTarget, unregister bool) {
 	if s == nil || s.readOnly || len(targets) == 0 {
 		return
 	}
@@ -3244,6 +3367,9 @@ func (s *Service) rollbackDeliveredTargets(targets map[string]claimedDeliveryTar
 	func() {
 		unlock := s.lockWrite()
 		defer unlock()
+		if unregister {
+			defer s.unregisterInFlightClaimsLocked(targets)
+		}
 		if s.closed || s.msgCol == nil {
 			return
 		}
@@ -3285,7 +3411,7 @@ func (s *Service) rollbackDeliveredTargets(targets map[string]claimedDeliveryTar
 			if s.presence != nil {
 				s.presence.msgSeq.Add(1)
 			}
-			if s.deliveryRollbackCh != nil {
+			if !unregister && s.deliveryRollbackCh != nil {
 				close(s.deliveryRollbackCh)
 				s.deliveryRollbackCh = make(chan struct{})
 			}

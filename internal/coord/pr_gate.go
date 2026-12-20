@@ -1788,8 +1788,19 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 
 func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 	w.mu.Lock()
-	if len(w.pendingByKey) == 0 && len(w.pendingMarkerRepairs) == 0 {
+	var activeRepairIDs map[string]struct{}
+	if len(w.pendingMarkerRepairs) > 0 {
+		activeRepairIDs = make(map[string]struct{}, len(w.pendingMarkerRepairs))
+		for id := range w.pendingMarkerRepairs {
+			activeRepairIDs[id] = struct{}{}
+		}
+	}
+	hasPending := len(w.pendingByKey) > 0 || len(w.pendingMarkerRepairs) > 0
+	if !hasPending {
 		w.mu.Unlock()
+		if svc, err := w.activeService(); err == nil && svc != nil {
+			svc.retryPendingLiveDelivered(maxPendingLiveDeliveredRetryBatch, nil)
+		}
 		return
 	}
 	nowUnix := w.nowLocked().Unix()
@@ -1819,6 +1830,19 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 	sendFn := w.sendNotifyFn
 	w.mu.Unlock()
 	w.deliverNotificationBatch(ctx, batch, sendFn, nowUnix, false)
+	if svc, err := w.activeService(); err == nil && svc != nil {
+		// Retry only orphaned/exhausted pendingLiveDelivered entries that are not
+		// actively tracked in w.pendingMarkerRepairs.
+		w.mu.Lock()
+		for id := range w.pendingMarkerRepairs {
+			if activeRepairIDs == nil {
+				activeRepairIDs = make(map[string]struct{})
+			}
+			activeRepairIDs[id] = struct{}{}
+		}
+		w.mu.Unlock()
+		svc.retryPendingLiveDelivered(maxPendingLiveDeliveredRetryBatch, activeRepairIDs)
+	}
 }
 
 // PollOnce executes one coalesced GraphQL poll cycle across all currently
@@ -4849,6 +4873,76 @@ func (s *Service) recordPendingLiveDeliveredLocked(rec MessageRecord) {
 		}
 	}
 	s.pendingLiveDelivered[rec.ID] = entry
+}
+
+const maxPendingLiveDeliveredRetryBatch = 64
+
+func (s *Service) retryPendingLiveDelivered(limit int, skipIDs map[string]struct{}) {
+	if s == nil || s.readOnly || limit <= 0 {
+		return
+	}
+	s.mu.RLock()
+	if s.closed || len(s.pendingLiveDelivered) == 0 {
+		s.mu.RUnlock()
+		return
+	}
+	nowUnix := s.now().Unix()
+	capN := limit
+	if len(s.pendingLiveDelivered) < capN {
+		capN = len(s.pendingLiveDelivered)
+	}
+	candidates := make([]MessageRecord, 0, capN)
+	for id, entry := range s.pendingLiveDelivered {
+		if _, skip := skipIDs[id]; skip {
+			continue
+		}
+		if entry.expiresAt > 0 && nowUnix > entry.expiresAt {
+			continue
+		}
+		rec := MessageRecord{
+			ID:        id,
+			ExpiresAt: entry.expiresAt,
+		}
+		if len(entry.byAgent) > 0 {
+			rec.DeliveredBy = make(map[string]int64, len(entry.byAgent))
+			for k, ts := range entry.byAgent {
+				rec.DeliveredBy[k] = ts
+			}
+		}
+		if len(entry.bySession) > 0 {
+			rec.DeliveredBySession = make(map[string]int64, len(entry.bySession))
+			for k, ts := range entry.bySession {
+				rec.DeliveredBySession[k] = ts
+			}
+		}
+		candidates = append(candidates, rec)
+		if len(candidates) >= limit {
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if len(candidates) == 0 {
+		s.prunePendingLiveDelivered()
+		return
+	}
+	repaired := false
+	for _, rec := range candidates {
+		exists, err := s.repairExistingPRGateMarkers(rec.ID, rec)
+		if err != nil {
+			// Stop immediately while the coordination store is still failing.
+			break
+		}
+		if !exists {
+			s.mu.Lock()
+			s.clearPendingLiveDeliveredLocked(rec.ID)
+			s.mu.Unlock()
+			continue
+		}
+		repaired = true
+	}
+	if repaired {
+		_ = s.flushUnlocked()
+	}
 }
 
 func (s *Service) prunePendingLiveDelivered() {

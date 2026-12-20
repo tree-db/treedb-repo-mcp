@@ -13347,3 +13347,227 @@ func TestPRGateWatcher_StatusContextReplacementIDClearsFailureDuringIncompletePa
 		t.Fatalf("expected failed_check_removed:ci/build notification, got %s", joined)
 	}
 }
+
+func TestWaitForMessages_CursorWaiterDoesNotSkipRolledBackEarlierClaim(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-cur"
+	const sessID = "session-cur-0001"
+	ctx := context.Background()
+
+	seed, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-cur", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-cur", ToAgentID: agentID, Repo: repo, Subject: "first", Body: "first",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-cur", ToAgentID: agentID, Repo: repo, Subject: "second", Body: "second",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg2: %v", err)
+	}
+	_ = msg2
+
+	// Waiter A claims msg1 and blocks in flushManagerOnlyUnlocked.
+	svc.flushMu.Lock()
+	ctxA, cancelA := context.WithCancel(ctx)
+	errACh := make(chan error, 1)
+	go func() {
+		_, wErr := svc.WaitForMessages(ctxA, WaitMessagesOptions{
+			AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: seed.ID,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 2 * time.Second,
+		})
+		errACh <- wErr
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	marked1 := false
+	for time.Now().Before(deadline) {
+		msgs := svc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 5})
+		for _, m := range msgs {
+			if m.ID == msg1.ID {
+				if _, ok := m.DeliveredBySession[sessID]; ok {
+					marked1 = true
+					break
+				}
+			}
+		}
+		if marked1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !marked1 {
+		svc.flushMu.Unlock()
+		cancelA()
+		t.Fatal("timed out waiting for waiter A to claim msg1 before flush")
+	}
+
+	// Waiter B runs concurrently with the same cursor (AfterID=seed.ID, limit=1).
+	// It MUST NOT skip past msg1 to claim msg2 while A's claim can still roll back.
+	resBCh := make(chan WaitMessagesResult, 1)
+	errBCh := make(chan error, 1)
+	go func() {
+		res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: seed.ID,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 3 * time.Second,
+		})
+		errBCh <- wErr
+		resBCh <- res
+	}()
+
+	// Give B a moment to hit Inbox + block on A's provisional in-flight claim.
+	time.Sleep(60 * time.Millisecond)
+	select {
+	case premature := <-resBCh:
+		svc.flushMu.Unlock()
+		cancelA()
+		t.Fatalf("waiter B advanced cursor past in-flight claim msg1 (%s): got %+v", msg1.ID, premature)
+	default:
+	}
+
+	// Cancel A during flush and release flushMu -> A rolls back msg1 and B MUST receive msg1.
+	cancelA()
+	svc.flushMu.Unlock()
+
+	select {
+	case errA := <-errACh:
+		if !errors.Is(errA, context.Canceled) {
+			t.Fatalf("expected waiter A context.Canceled, got %v", errA)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waiter A")
+	}
+
+	var resB WaitMessagesResult
+	select {
+	case resB = <-resBCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waiter B after rollback")
+	}
+	if errB := <-errBCh; errB != nil {
+		t.Fatalf("WaitForMessages B: %v", errB)
+	}
+	if resB.TimedOut || len(resB.Messages) != 1 || resB.Messages[0].ID != msg1.ID {
+		t.Fatalf("expected waiter B to receive rolled-back msg1 (%s), got %+v", msg1.ID, resB)
+	}
+}
+
+func TestPRGateWatcher_PendingLiveDeliveredExhaustedEntriesRecoverAfterStoreRestored(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	now := time.Date(2026, 12, 20, 15, 23, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-rec-0001"
+	ctx := context.Background()
+
+	// Create a real persisted message whose marker write fails initially.
+	persisted, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-rec", ToAgentID: "agent-rec", Repo: repo, Subject: "exhausted-marker", Body: "body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	// Saturate pendingLiveDelivered with maxPendingLiveDelivered unexpired real
+	// persisted messages (simulating exhausted marker retries whose TTL is 7d away).
+	svc.mu.Lock()
+	svc.recordPendingLiveDeliveredLocked(MessageRecord{
+		ID:                 persisted.ID,
+		ExpiresAt:          now.Unix() + 7*86400,
+		DeliveredBySession: map[string]int64{sessID: now.Unix()},
+	})
+	for i := 0; i < maxPendingLiveDelivered-1; i++ {
+		id := "msg-exh-" + strconv.Itoa(i)
+		raw, mErr := json.Marshal(MessageRecord{
+			ID:          id,
+			FromAgentID: "sender-rec",
+			ToAgentID:   "agent-rec",
+			ToSessionID: sessID,
+			Repo:        repo,
+			Subject:     "exh",
+			Body:        "body",
+			CreatedAt:   now.Unix(),
+			ExpiresAt:   now.Unix() + 7*86400,
+		})
+		if mErr != nil {
+			svc.mu.Unlock()
+			t.Fatalf("marshal msg %d: %v", i, mErr)
+		}
+		if pErr := svc.putDoc(svc.msgCol, []byte(id), raw); pErr != nil {
+			svc.mu.Unlock()
+			t.Fatalf("putDoc msg %d: %v", i, pErr)
+		}
+		svc.recordPendingLiveDeliveredLocked(MessageRecord{
+			ID:                 id,
+			ExpiresAt:          now.Unix() + 7*86400,
+			DeliveredBySession: map[string]int64{sessID: now.Unix()},
+		})
+	}
+	svc.mu.Unlock()
+
+	sub, unsub, err := svc.SubscribeMessages("agent-rec", "watch", sessID, "", repo)
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+	_ = drainSub(sub.Ch)
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		NowFn: func() time.Time { return now },
+	})
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1901, AgentID: "agent-rec", SessionID: sessID, TTLSec: 600,
+	}); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	// While marker writes still fail, a regular flush stops immediately and keeps the cache full.
+	svc.prGatePutMarkerFn = func(key, raw []byte) error {
+		return errors.New("still failing")
+	}
+	w.flushPendingNotifications(ctx)
+	svc.mu.RLock()
+	stillFull := len(svc.pendingLiveDelivered)
+	svc.mu.RUnlock()
+	if stillFull < maxPendingLiveDelivered {
+		t.Fatalf("expected cache to remain full while writes still fail, got %d", stillFull)
+	}
+
+	// Once store writes recover (without advancing past message TTL), regular
+	// flushPendingNotifications drains a bounded batch, persists durable markers
+	// for existing messages, and restores capacity for new notifications.
+	svc.prGatePutMarkerFn = nil
+	w.flushPendingNotifications(ctx)
+	svc.mu.RLock()
+	afterDrain := len(svc.pendingLiveDelivered)
+	svc.mu.RUnlock()
+	if afterDrain >= maxPendingLiveDelivered {
+		t.Fatalf("expected pendingLiveDelivered to drain below %d after store recovery, got %d", maxPendingLiveDelivered, afterDrain)
+	}
+
+	// Confirm a new PR-gate notification now publishes cleanly.
+	w.mu.Lock()
+	entry := w.watches[repo+"#1901"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-rec", sessionLower: sessID}]
+	items := w.makePendingItems(now, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1901, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+	w.deliverImmediate(ctx, items)
+	if pushed := drainSub(sub.Ch); len(pushed) != 1 {
+		t.Fatalf("expected new notification published after cache recovery, got %d pushes", len(pushed))
+	}
+}
