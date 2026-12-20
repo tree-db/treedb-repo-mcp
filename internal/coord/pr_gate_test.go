@@ -7,12 +7,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	treedb "treedb.dev"
+	"treedb.dev/collections"
 )
 
 type fakeQuotaObserver struct {
@@ -3022,8 +3026,8 @@ func TestPRGateWatcher_RetryAfterServiceSwapDeliversToNewService(t *testing.T) {
 	curSvc = svcB
 	curMu.Unlock()
 
-	// Retry MUST detect svcB != svcA, allocate a fresh cursor-ordered msgID,
-	// live-publish, and flush durably on svcB.
+	// Retry MUST detect svcB != svcA, retain the original msgID so same-DB
+	// replacements stay idempotent, live-publish, and flush durably on svcB.
 	w.flushPendingNotifications(ctx)
 	if got := len(drainSub(subB.Ch)); got != 1 {
 		t.Fatalf("expected 1 live push on swapped svcB after retry, got %d", got)
@@ -3032,8 +3036,8 @@ func TestPRGateWatcher_RetryAfterServiceSwapDeliversToNewService(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Inbox svcB: %v", err)
 	}
-	if inboxB.UnreadCount != 1 || inboxB.Messages[0].ID == "" || inboxB.Messages[0].ID == msgsA[0].ID {
-		t.Fatalf("expected fresh msgID distinct from svcA msgID=%q persisted in svcB, got %+v", msgsA[0].ID, inboxB)
+	if inboxB.UnreadCount != 1 || inboxB.Messages[0].ID == "" || inboxB.Messages[0].ID != msgsA[0].ID {
+		t.Fatalf("expected retained msgID=%q persisted in svcB, got %+v", msgsA[0].ID, inboxB)
 	}
 }
 
@@ -9530,5 +9534,206 @@ func TestPRGateWatcher_BatchedFlushOncePerService(t *testing.T) {
 		if inb.UnreadCount != 1 {
 			t.Fatalf("expected 1 unread message for %s, got %d", s.agent, inb.UnreadCount)
 		}
+	}
+}
+
+func TestPRGateWatcher_SwapToSameDatabasePreservesMsgIDWithoutDuplicate(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open treedb: %v", err)
+	}
+	defer func() { _ = closeFn() }()
+	mgr := collections.NewCollectionManager(backend)
+	flushDB := func() error {
+		if err := mgr.FlushAll(); err != nil {
+			return err
+		}
+		return backend.Checkpoint()
+	}
+	svcA, err := OpenOnManager(mgr, flushDB, false)
+	if err != nil {
+		t.Fatalf("OpenOnManager svcA: %v", err)
+	}
+	defer svcA.Close()
+	svcB, err := OpenOnManager(mgr, flushDB, false)
+	if err != nil {
+		t.Fatalf("OpenOnManager svcB: %v", err)
+	}
+	defer svcB.Close()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-sdb-0001"
+	var curMu sync.Mutex
+	curSvc := svcA
+	var swapped atomic.Bool
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		CoordProvider: func() (*Service, error) {
+			curMu.Lock()
+			defer curMu.Unlock()
+			return curSvc, nil
+		},
+	})
+	origFlushFn := svcA.flushFn
+	svcA.flushFn = func() error {
+		// Flush durably onto the shared persistent DB, then simulate svcA being
+		// replaced by svcB backed by the exact same database.
+		if err := origFlushFn(); err != nil {
+			return err
+		}
+		if swapped.CompareAndSwap(false, true) {
+			curMu.Lock()
+			curSvc = svcB
+			curMu.Unlock()
+		}
+		return nil
+	}
+
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1105, AgentID: "agent-sdb", SessionID: sessID})
+	w.mu.Lock()
+	entry := w.watches[repo+"#1105"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-sdb", sessionLower: sessID}]
+	items := w.makePendingItems(time.Now(), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1105, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Attempt 1 flushes durably to dbDir and swaps to svcB (same dbDir).
+	w.deliverImmediate(ctx, items)
+	// Retry on svcB MUST recognize the retained msgID already exists and NOT duplicate it.
+	w.flushPendingNotifications(ctx)
+
+	curMu.Lock()
+	finalSvc := curSvc
+	curMu.Unlock()
+	msgs := finalSvc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 10})
+	if len(msgs) != 1 {
+		t.Fatalf("expected exactly 1 persisted message after same-DB service replacement, got %d", len(msgs))
+	}
+}
+
+func TestPRGateWatcher_RevalidatesSubscriptionAfterBlockingCoordProvider(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-rvc-0001"
+
+	providerEntered := make(chan struct{})
+	providerRelease := make(chan struct{})
+	var blockOnce atomic.Bool
+	blockOnce.Store(true)
+
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		CoordProvider: func() (*Service, error) {
+			if blockOnce.CompareAndSwap(true, false) {
+				close(providerEntered)
+				<-providerRelease
+			}
+			return svc, nil
+		},
+	})
+
+	ctx := context.Background()
+	if _, err := w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1106, AgentID: "agent-rvc", SessionID: sessID}); err != nil {
+		t.Fatalf("Watch 1: %v", err)
+	}
+	w.mu.Lock()
+	entry := w.watches[repo+"#1106"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-rvc", sessionLower: sessID}]
+	items := w.makePendingItems(time.Now(), entry, []string{"state_changed:CLOSED"}, PRGateState{Repo: repo, PR: 1106, State: "CLOSED"}, []PRGateSubscriber{subInfo}, true)
+	w.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.deliverImmediate(ctx, items)
+	}()
+
+	// Wait until deliverNotificationItemEx is blocked inside CoordProvider, then
+	// replace the subscription (simulating reopen + rewatch while provider blocked).
+	<-providerEntered
+	if _, err := w.Unwatch(ctx, PRGateUnwatchInput{Repo: repo, PR: 1106, AgentID: "agent-rvc", SessionID: sessID}); err != nil {
+		t.Fatalf("Unwatch: %v", err)
+	}
+	if _, err := w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1106, AgentID: "agent-rvc", SessionID: sessID}); err != nil {
+		t.Fatalf("Watch 2: %v", err)
+	}
+	close(providerRelease)
+	<-done
+
+	inb, err := svc.Inbox(ctx, InboxOptions{AgentID: "agent-rvc", SessionID: sessID})
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if inb.UnreadCount != 0 {
+		t.Fatalf("expected obsolete CLOSED notification dropped after rewatch during blocked CoordProvider, got %d messages", inb.UnreadCount)
+	}
+}
+
+func TestPRGateWatcher_PersistentMarkerFailurePrunesPendingOnExpiry(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 13, 0, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-pmf-0001"
+	ctx := context.Background()
+
+	sub, unsub, err := svc.SubscribeMessages("agent-pmf", "watch", sessID, "", repo)
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+	_ = drainSub(sub.Ch)
+
+	var markerAttempts atomic.Int32
+	svc.prGatePutMarkerFn = func(key, raw []byte) error {
+		markerAttempts.Add(1)
+		return errors.New("persistent marker failure")
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		NowFn: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		},
+	})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1107, AgentID: "agent-pmf", SessionID: sessID})
+	w.mu.Lock()
+	entry := w.watches[repo+"#1107"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-pmf", sessionLower: sessID}]
+	items := w.makePendingItems(curNow, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1107, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Attempt 1 inserts + publishes + fails marker write.
+	w.deliverImmediate(ctx, items)
+	// Advance past message TTL (default 7 days) and exhaust remaining retries.
+	nowMu.Lock()
+	curNow = curNow.Add(8 * 24 * time.Hour)
+	nowMu.Unlock()
+	for i := 0; i < maxPRGateNotifyAttempts; i++ {
+		w.flushPendingNotifications(ctx)
+	}
+
+	if got := markerAttempts.Load(); got != int32(maxPRGateNotifyAttempts) {
+		t.Fatalf("expected %d marker attempts through retry exhaustion, got %d", maxPRGateNotifyAttempts, got)
+	}
+	svc.mu.RLock()
+	pendingLen := len(svc.pendingLiveDelivered)
+	svc.mu.RUnlock()
+	if pendingLen != 0 {
+		t.Fatalf("expected expired pendingLiveDelivered entry pruned after retry exhaustion, got %d", pendingLen)
 	}
 }

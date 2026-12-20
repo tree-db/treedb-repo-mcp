@@ -334,7 +334,10 @@ type SessionSummary struct {
 	TurnCount    int      `json:"turn_count"`
 }
 
+const maxPendingLiveDelivered = 4096
+
 type liveDeliveryMarker struct {
+	expiresAt int64
 	byAgent   map[string]int64
 	bySession map[string]int64
 }
@@ -1855,6 +1858,9 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 			}
 			s.clearPendingLiveDeliveredIdentityLocked(id, canonSessionLower, agentLower)
 			res.Acked = append(res.Acked, id)
+		}
+		if len(s.pendingLiveDelivered) > 0 {
+			s.prunePendingLiveDeliveredLocked(nowUnix)
 		}
 		if changed && s.presence != nil {
 			s.presence.msgSeq.Add(1)

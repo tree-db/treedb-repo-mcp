@@ -1233,6 +1233,8 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 			item.attempts++
 			if item.attempts < maxPRGateNotifyAttempts {
 				failed = append(failed, item)
+			} else if isMarkerRepairItem(item) && item.deliveredSvc != nil {
+				item.deliveredSvc.prunePendingLiveDelivered()
 			}
 			w.logf("[pr-gate] notify %s (session=%s) attempt %d failed: %v", item.sub.AgentID, item.sub.SessionID, item.attempts, err)
 			continue
@@ -1270,7 +1272,6 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 				g.item.flushed = false
 				g.item.migratedFromSwap = true
 				g.item.pendingMarkerRec = nil
-				g.item.msgID = ""
 				g.item.deliveredSvc = nil
 				g.item.attempts++
 				if g.item.attempts < maxPRGateNotifyAttempts {
@@ -4304,34 +4305,32 @@ func (w *PRGateWatcher) deliverNotificationItemEx(
 		return nil, nil
 	}
 	if item.deliveredSvc != nil && item.deliveredSvc != svc {
-		wasMarkerRepair := isMarkerRepairItem(*item)
 		// Active coord.Service changed (e.g. SwapStore / WAL recovery) after a
 		// previous attempt inserted/published on a different store; reset
-		// per-service flags and clear msgID so any non-superseded retry inserts
-		// cleanly on svc.
+		// per-service flags while retaining item.msgID so if svc is backed by
+		// the same persisted database, sendPRGateMessageIdempotent finds the
+		// existing record and avoids inserting or publishing a duplicate.
 		item.inserted = false
 		item.published = false
 		item.markersPersisted = false
 		item.flushed = false
 		item.migratedFromSwap = true
 		item.pendingMarkerRec = nil
-		item.msgID = ""
 		item.deliveredSvc = nil
-		if wasMarkerRepair {
-			// Marker/flush repairs are exempt from expiry/supersession only while
-			// repairing the original store. After a swap, re-evaluate under
-			// normal rules so a stale repair never republishes onto svc, while
-			// ignoring the item's own deliveredSeq watermark (strictlyNewer).
-			if w.shouldDropNonterminalBeforeSend(item) || w.isSupersededItemWithMode(*item, true) {
+	}
+	// Revalidate expiry and subscription generation after activeService() may
+	// have blocked, before committing a new delivery (or republishing after a
+	// service swap). Repairs continuing on the original store stay exempt.
+	if !isMarkerRepairItem(*item) {
+		if w.shouldDropNonterminalBeforeSend(item) || w.isSupersededItem(*item) {
+			return nil, errPRGateDroppedStale
+		}
+		if item.terminal && item.expiresAt > 0 {
+			w.mu.Lock()
+			expired := item.expiresAt <= w.nowLocked().Unix()
+			w.mu.Unlock()
+			if expired {
 				return nil, errPRGateDroppedStale
-			}
-			if item.terminal {
-				w.mu.Lock()
-				expired := item.expiresAt <= w.nowLocked().Unix()
-				w.mu.Unlock()
-				if expired {
-					return nil, errPRGateDroppedStale
-				}
 			}
 		}
 	}
@@ -4356,7 +4355,6 @@ func (w *PRGateWatcher) deliverNotificationItemEx(
 			item.flushed = false
 			item.migratedFromSwap = true
 			item.pendingMarkerRec = nil
-			item.msgID = ""
 			item.deliveredSvc = nil
 			if curErr != nil {
 				return nil, fmt.Errorf("pr_gate: coord service closed or replaced during flush: %w", curErr)
@@ -4404,10 +4402,14 @@ func (s *Service) recordPendingLiveDeliveredLocked(rec MessageRecord) {
 	if rec.ID == "" || (len(rec.DeliveredBy) == 0 && len(rec.DeliveredBySession) == 0) {
 		return
 	}
+	s.prunePendingLiveDeliveredLocked(s.now().Unix())
 	if s.pendingLiveDelivered == nil {
 		s.pendingLiveDelivered = make(map[string]liveDeliveryMarker)
 	}
 	entry := s.pendingLiveDelivered[rec.ID]
+	if rec.ExpiresAt > entry.expiresAt {
+		entry.expiresAt = rec.ExpiresAt
+	}
 	if len(rec.DeliveredBy) > 0 {
 		if entry.byAgent == nil {
 			entry.byAgent = make(map[string]int64, len(rec.DeliveredBy))
@@ -4425,6 +4427,47 @@ func (s *Service) recordPendingLiveDeliveredLocked(rec MessageRecord) {
 		}
 	}
 	s.pendingLiveDelivered[rec.ID] = entry
+	for len(s.pendingLiveDelivered) > maxPendingLiveDelivered {
+		var oldestID string
+		var oldestExp int64
+		first := true
+		for id, m := range s.pendingLiveDelivered {
+			if first || m.expiresAt < oldestExp {
+				oldestID = id
+				oldestExp = m.expiresAt
+				first = false
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(s.pendingLiveDelivered, oldestID)
+	}
+}
+
+func (s *Service) prunePendingLiveDelivered() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if !s.closed && len(s.pendingLiveDelivered) > 0 {
+		s.prunePendingLiveDeliveredLocked(s.now().Unix())
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) prunePendingLiveDeliveredLocked(nowUnix int64) {
+	if len(s.pendingLiveDelivered) == 0 {
+		return
+	}
+	for id, entry := range s.pendingLiveDelivered {
+		if entry.expiresAt > 0 && nowUnix > entry.expiresAt {
+			delete(s.pendingLiveDelivered, id)
+		}
+	}
+	if len(s.pendingLiveDelivered) == 0 {
+		s.pendingLiveDelivered = nil
+	}
 }
 
 func (s *Service) clearPendingLiveDeliveredLocked(msgID string) {
@@ -4457,12 +4500,15 @@ func (s *Service) clearPendingLiveDeliveredIdentityLocked(msgID, canonSessionLow
 	s.pendingLiveDelivered[msgID] = entry
 }
 
-func (s *Service) isPendingLiveDeliveredLocked(msgID, canonSessionLower string, aliasLowers map[string]struct{}) bool {
+func (s *Service) isPendingLiveDeliveredLocked(msgID, canonSessionLower string, aliasLowers map[string]struct{}, nowUnix int64) bool {
 	if len(s.pendingLiveDelivered) == 0 {
 		return false
 	}
 	entry, ok := s.pendingLiveDelivered[msgID]
 	if !ok {
+		return false
+	}
+	if entry.expiresAt > 0 && nowUnix > entry.expiresAt {
 		return false
 	}
 	if canonSessionLower != "" {
@@ -4630,11 +4676,41 @@ func (s *Service) sendPRGateMessageIdempotent(
 		ttl := clampMessageTTL(0)
 		exp := now.Add(time.Duration(ttl) * time.Second)
 		id := ""
+		hadExplicitID := false
 		if msgID != nil {
 			id = strings.TrimSpace(*msgID)
+			hadExplicitID = id != ""
 		}
 		if id == "" {
 			id = newID("msg", idNow)
+		}
+		if hadExplicitID && (inserted == nil || !*inserted) {
+			existing, gErr := doccodec.GetJSON(s.msgCol, []byte(id))
+			if gErr != nil {
+				err = fmt.Errorf("coord: check existing pr_gate message %q: %w", id, gErr)
+				return
+			}
+			if len(existing) > 0 {
+				// Message was already persisted under the same ID on the underlying
+				// database before a Service replacement; avoid duplicate insert or
+				// live push.
+				if inserted != nil {
+					*inserted = true
+				}
+				if published != nil {
+					*published = true
+				}
+				if markersPersisted != nil {
+					*markersPersisted = true
+				}
+				if pendingMarkerRec != nil {
+					*pendingMarkerRec = nil
+				}
+				if msgID != nil {
+					*msgID = id
+				}
+				return
+			}
 		}
 		rec := MessageRecord{
 			ID:          id,

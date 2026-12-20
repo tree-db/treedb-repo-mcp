@@ -2783,7 +2783,7 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 	var pendingDeliveredIDs map[string]struct{}
 	if len(s.pendingLiveDelivered) > 0 {
 		for _, m := range candidates {
-			if s.isPendingLiveDeliveredLocked(m.ID, canonSessionLower, aliasLowers) {
+			if s.isPendingLiveDeliveredLocked(m.ID, canonSessionLower, aliasLowers, nowUnix) {
 				if pendingDeliveredIDs == nil {
 					pendingDeliveredIDs = make(map[string]struct{})
 				}
