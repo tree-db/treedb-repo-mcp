@@ -1866,9 +1866,23 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			}
 			var reasons []string
 			if entry.hasState {
+				incompleteSameHead := st.ChecksIncomplete && entry.lastState.HeadSHA != "" && entry.lastState.HeadSHA == st.HeadSHA
+				obs := batchRes.observedChecks[key]
 				reasons = diffPRGateStates(entry.lastState, st)
-				reasons = mergeUniqueReasons(reasons, diffCheckMapsByID(entry.failedChecks, nextFailed, "failed_check_added:", "failed_check_removed:"))
-				reasons = mergeUniqueReasons(reasons, diffCheckMapsByID(entry.pendingChecks, nextPending, "pending_check_added:", "pending_check_removed:"))
+				if incompleteSameHead {
+					// When incomplete same-head check maps hit maxPRGateRetainedChecks,
+					// do not emit removals for checks dropped solely by the retention cap.
+					filtered := reasons[:0]
+					for _, r := range reasons {
+						if strings.HasPrefix(r, "failed_check_removed:") || strings.HasPrefix(r, "pending_check_removed:") {
+							continue
+						}
+						filtered = append(filtered, r)
+					}
+					reasons = filtered
+				}
+				reasons = mergeUniqueReasons(reasons, diffCheckMapsByID(entry.failedChecks, nextFailed, "failed_check_added:", "failed_check_removed:", incompleteSameHead, obs))
+				reasons = mergeUniqueReasons(reasons, diffCheckMapsByID(entry.pendingChecks, nextPending, "pending_check_added:", "pending_check_removed:", incompleteSameHead, obs))
 			} else if terminal {
 				reasons = []string{"state_changed:" + st.State}
 			}
@@ -3993,7 +4007,27 @@ func parseCodexReviewStateFromCommentsMeta(comments []prGateComment, headSHA str
 	return bestState, bestHead, prGateCodexMarkerMeta{updatedAt: bestTS, id: bestID}
 }
 
-func diffCheckMapsByID(prev, next map[string]string, addedPrefix, removedPrefix string) []string {
+func prGateThreadID(repo string, prNumber int) string {
+	repoLow := strings.ToLower(strings.TrimSpace(repo))
+	full := fmt.Sprintf("pr-gate:%s#%d", repoLow, prNumber)
+	if utf8.RuneCountInString(full) <= 120 {
+		return full
+	}
+	sum := sha256.Sum256([]byte(repoLow))
+	suffix := fmt.Sprintf("-%s#%d", hex.EncodeToString(sum[:])[:12], prNumber)
+	const prefix = "pr-gate:"
+	maxRepoRunes := 120 - utf8.RuneCountInString(prefix) - utf8.RuneCountInString(suffix)
+	if maxRepoRunes < 0 {
+		maxRepoRunes = 0
+	}
+	shortRepo := repoLow
+	if utf8.RuneCountInString(shortRepo) > maxRepoRunes {
+		shortRepo = trimRunes(shortRepo, maxRepoRunes)
+	}
+	return prefix + shortRepo + suffix
+}
+
+func diffCheckMapsByID(prev, next map[string]string, addedPrefix, removedPrefix string, obsOnly bool, observed map[string]struct{}) []string {
 	var reasons []string
 	var added, removed []string
 	for id, name := range next {
@@ -4009,6 +4043,11 @@ func diffCheckMapsByID(prev, next map[string]string, addedPrefix, removedPrefix 
 			continue
 		}
 		if _, ok := next[id]; !ok {
+			if obsOnly {
+				if _, seen := observed[id]; !seen {
+					continue
+				}
+			}
 			removed = append(removed, name)
 		}
 	}
@@ -4116,7 +4155,7 @@ func (w *PRGateWatcher) deliverNotificationItem(
 		}
 	}
 	taskRef := fmt.Sprintf("pr:%s#%d", item.repo, item.pr)
-	threadID := fmt.Sprintf("pr-gate:%s#%d", strings.ToLower(item.repo), item.pr)
+	threadID := prGateThreadID(item.repo, item.pr)
 	subject := fmt.Sprintf("pr_gate_update: %s#%d (%s)", item.repo, item.pr, strings.Join(item.reasons, ", "))
 	type prGateNotifyPayload struct {
 		Event                string      `json:"event"`

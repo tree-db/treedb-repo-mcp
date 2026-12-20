@@ -8836,3 +8836,139 @@ func TestPRGateWatcher_SecondaryRateLimitWithPositiveRemainingIgnoresPrimaryRese
 		})
 	}
 }
+
+func TestPRGateWatcher_RetentionCapEvictionDoesNotEmitPendingCheckRemoved(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "2468ace02468ace02468ace02468ace02468ace0"
+	makeNodes := func(start, end int) []map[string]any {
+		out := make([]map[string]any, 0, end-start)
+		for i := start; i < end; i++ {
+			out = append(out, map[string]any{
+				"__typename": "CheckRun",
+				"id":         "CR_" + strconv.Itoa(1000+i),
+				"name":       "ci/job-" + strconv.Itoa(i),
+				"status":     "IN_PROGRESS",
+				"conclusion": "",
+			})
+		}
+		return out
+	}
+
+	var poll atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "$cursor") {
+			if poll.Load() == 2 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"errors": []map[string]any{{"message": "page 2 failed"}},
+				})
+				return
+			}
+			cur, _ := req.Variables["cursor"].(string)
+			start, next, hasNext := 100, "p3", true
+			if cur == "p3" {
+				start, next, hasNext = 200, "", false
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"commits": map[string]any{
+								"nodes": []map[string]any{{
+									"commit": map[string]any{
+										"oid": head,
+										"statusCheckRollup": map[string]any{
+											"contexts": map[string]any{
+												"pageInfo": map[string]any{"hasNextPage": hasNext, "endCursor": next},
+												"nodes":    makeNodes(start, start+100),
+											},
+										},
+									},
+								}},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1096, "state": "OPEN", "headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{{
+								"commit": map[string]any{
+									"oid": head,
+									"statusCheckRollup": map[string]any{
+										"state": "PENDING",
+										"contexts": map[string]any{
+											"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "p2"},
+											"nodes":    makeNodes(0, 100),
+										},
+									},
+								},
+							}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		bodies = append(bodies, body)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1096, AgentID: "agent-cap300", SessionID: "session-cap300-01"})
+
+	poll.Store(1)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	poll.Store(2)
+	_ = w.PollOnce(ctx)
+
+	for _, b := range bodies {
+		if strings.Contains(b, "pending_check_removed") {
+			t.Fatalf("retention cap eviction must not emit spurious pending_check_removed, got %q", b)
+		}
+	}
+}
+
+func TestPRGateWatcher_ThreadIDBoundedAndDistinctForLongRepo(t *testing.T) {
+	longRepo := "org-name/" + strings.Repeat("r", 111) // 120 chars total
+	if len(longRepo) != 120 {
+		t.Fatalf("expected 120-char repo slug, got %d", len(longRepo))
+	}
+	t1 := prGateThreadID(longRepo, 101)
+	t2 := prGateThreadID(longRepo, 102)
+	if len([]rune(t1)) > 120 || len([]rune(t2)) > 120 {
+		t.Fatalf("expected thread IDs <= 120 runes, got %d (%q) and %d (%q)", len([]rune(t1)), t1, len([]rune(t2)), t2)
+	}
+	if t1 == t2 {
+		t.Fatalf("expected distinct thread IDs for PR 101 and 102, both got %q", t1)
+	}
+	if !strings.HasSuffix(t1, "#101") || !strings.HasSuffix(t2, "#102") {
+		t.Fatalf("expected thread IDs to preserve PR numbers, got %q and %q", t1, t2)
+	}
+	if short := prGateThreadID("tree-db/treedb-repo-mcp", 654); short != "pr-gate:tree-db/treedb-repo-mcp#654" {
+		t.Fatalf("expected exact short thread ID, got %q", short)
+	}
+}
