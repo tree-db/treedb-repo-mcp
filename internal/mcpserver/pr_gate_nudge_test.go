@@ -320,3 +320,73 @@ func TestPRGateMCPTool_ListDoesNotAdoptFilterAgentAsCaller(t *testing.T) {
 		t.Fatalf("expected other-agent unread message intact, err=%v inbox=%+v", err, inbox)
 	}
 }
+
+func TestPRGateMCPTool_UnwatchExplicitEmptySessionRemovesSessionlessWatch(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		RepoDir:    tmp,
+		DataDir:    filepath.Join(tmp, "db"),
+		GitHubRepo: "tree-db/treedb-repo-mcp",
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := New(st, nil)
+
+	post := func(headers map[string]string, args map[string]any) string {
+		req, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "pr_gate",
+				"arguments": args,
+			},
+		})
+		httpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(req))
+		httpReq.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			httpReq.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httpReq)
+		return rec.Body.String()
+	}
+
+	// 1. Register a sessionless watch.
+	post(map[string]string{"Mcp-Session-Id": "mcp_unw_0001"}, map[string]any{
+		"action":   "watch",
+		"repo":     "tree-db/treedb-repo-mcp",
+		"pr":       665,
+		"agent_id": "agent-unw",
+	})
+	// 2. Bind the transport to a canonical session via a subsequent watch on the same PR.
+	post(map[string]string{"Mcp-Session-Id": "mcp_unw_0001", "X-Session-Id": "session-unw-canon"}, map[string]any{
+		"action":   "watch",
+		"repo":     "tree-db/treedb-repo-mcp",
+		"pr":       665,
+		"agent_id": "agent-unw",
+	})
+	// 3. Unwatch with explicit session_id: "" MUST remove ONLY the sessionless watch.
+	post(map[string]string{"Mcp-Session-Id": "mcp_unw_0001", "X-Session-Id": "session-unw-canon"}, map[string]any{
+		"action":     "unwatch",
+		"repo":       "tree-db/treedb-repo-mcp",
+		"pr":         665,
+		"agent_id":   "agent-unw",
+		"session_id": "",
+	})
+
+	w, err := srv.PRGateWatcher()
+	if err != nil {
+		t.Fatalf("PRGateWatcher: %v", err)
+	}
+	stRes, err := w.Status("tree-db/treedb-repo-mcp", 665)
+	if err != nil || stRes.Watch == nil {
+		t.Fatalf("Status after explicit empty unwatch: err=%v res=%+v", err, stRes)
+	}
+	if len(stRes.Watch.Subscribers) != 1 || stRes.Watch.Subscribers[0].SessionID != "session-unw-canon" {
+		t.Fatalf("expected only canonical session watch remaining, got %+v", stRes.Watch.Subscribers)
+	}
+}

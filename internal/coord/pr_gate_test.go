@@ -7756,6 +7756,63 @@ func TestPRGateWatcher_UnauthorizedStopsRemainingChunksImmediately(t *testing.T)
 	}
 }
 
+func TestPRGateWatcher_FilteredWaiterDoesNotMarkDeliveredOrSuppressPiggyback(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const sessID = "session-flt-0001"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	// Start a long-poll waiter filtered to thread_id="other".
+	waitDone := make(chan WaitMessagesResult, 1)
+	go func() {
+		res, _ := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID:   "agent-flt",
+			SessionID: sessID,
+			Repo:      repo,
+			ThreadID:  "other",
+			Timeout:   250 * time.Millisecond,
+		})
+		waitDone <- res
+	}()
+
+	// Wait briefly until the filtered waiter subscription is registered.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if svc.HasActiveWatchSubscriberForSession(sessID, repo) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !svc.HasActiveWatchSubscriberForSession(sessID, repo) {
+		t.Fatal("filtered waiter subscription did not register")
+	}
+
+	if err := svc.sendPRGateMessage(ctx, "agent-flt", sessID, repo, "pr:1070", "pr-gate:1070", "normal", "PR #1070 merged", `{"event":"pr_gate_update"}`); err != nil {
+		t.Fatalf("sendPRGateMessage: %v", err)
+	}
+	cancel()
+	waitRes := <-waitDone
+	if len(waitRes.Messages) != 0 {
+		t.Fatalf("expected thread_id=other waiter to ignore pr-gate:1070, got %+v", waitRes.Messages)
+	}
+
+	msgs := svc.ListMessages(context.Background(), MessageListOptions{Repo: repo, Limit: 10})
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 persisted message, got %d", len(msgs))
+	}
+	if msgs[0].DeliveredBySession[strings.ToLower(sessID)] != 0 {
+		t.Fatalf("expected DeliveredBySession NOT set for filtered waiter, got %+v", msgs[0].DeliveredBySession)
+	}
+	piggy := svc.PopPiggybackMessagesForSession(context.Background(), "agent-flt", sessID, 10)
+	if len(piggy) != 1 || piggy[0].ThreadID != "pr-gate:1070" {
+		t.Fatalf("expected PopPiggybackMessagesForSession to still deliver filtered message, got %+v", piggy)
+	}
+}
+
 func TestPRGateWatcher_SplitRightChild401StopsNextChunkAndKeepsLeftState(t *testing.T) {
 	svc, cleanup := openTestCoord(t)
 	defer cleanup()

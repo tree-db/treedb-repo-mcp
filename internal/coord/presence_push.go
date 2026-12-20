@@ -459,6 +459,8 @@ type PushSubscription struct {
 	ServerBindSeq    uint64
 	DeliverUnread    bool
 	AfterID          string
+	ThreadID         string
+	Priority         string
 	supersededAgents map[string]struct{}
 	Ch               chan MessageRecord
 }
@@ -474,6 +476,8 @@ type SubscribeSessionOptions struct {
 	Repo          string
 	DeliverUnread *bool  // nil defaults to true
 	AfterID       string // exclusive cursor (Last-Event-ID / after_id)
+	ThreadID      string // optional exact thread filter (case-insensitive)
+	Priority      string // optional exact priority filter (case-insensitive)
 	ServerBindSeq uint64 // optional monotonic binding sequence from server
 }
 
@@ -1210,6 +1214,12 @@ func (b *pushBroker) PublishWithIdentity(
 		if !subMatchesRepo(sub) {
 			return
 		}
+		if sub.ThreadID != "" && !strings.EqualFold(rec.ThreadID, sub.ThreadID) {
+			return
+		}
+		if sub.Priority != "" && !strings.EqualFold(rec.Priority, sub.Priority) {
+			return
+		}
 		select {
 		case sub.Ch <- rec:
 			if _, exists := acceptedAgents[low]; !exists {
@@ -1702,6 +1712,12 @@ func (s *Service) SubscribeSessionWithOptions(opts SubscribeSessionOptions) (*Pu
 	canonRepo := trimRunes(s.canonicalizeRepo(opts.Repo), 160)
 	now := s.now()
 	sub, rawUnsub := s.broker.SubscribeSessionWithReplay(mcpSess, aid, opts.Transport, sid, opts.Host, canonRepo, deliverUnread, opts.AfterID, opts.ServerBindSeq, now.Unix())
+	if tLow, pLow := strings.ToLower(strings.TrimSpace(opts.ThreadID)), strings.ToLower(strings.TrimSpace(opts.Priority)); tLow != "" || pLow != "" {
+		s.broker.mu.Lock()
+		sub.ThreadID = tLow
+		sub.Priority = pLow
+		s.broker.mu.Unlock()
+	}
 	if aid != "" {
 		if s.presence != nil && isCanonicalSessionID(sid) {
 			s.presence.msgSeq.Add(1)
@@ -2495,7 +2511,17 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 	repoKeys := s.repoMatchKeys(opts.Repo)
 
 	// Subscribe BEFORE checking inbox so no message published during the check is lost.
-	sub, unsub, err := s.SubscribeMessages(aid, transport, opts.SessionID, opts.Host, canonRepo)
+	// Pass ThreadID/Priority filters so PublishWithIdentity does not mark a
+	// filtered-out message as delivered to this session.
+	sub, unsub, err := s.SubscribeSessionWithOptions(SubscribeSessionOptions{
+		AgentID:   aid,
+		Transport: transport,
+		SessionID: opts.SessionID,
+		Host:      opts.Host,
+		Repo:      canonRepo,
+		ThreadID:  opts.ThreadID,
+		Priority:  opts.Priority,
+	})
 	if err != nil {
 		return WaitMessagesResult{}, err
 	}

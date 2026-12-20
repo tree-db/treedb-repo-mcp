@@ -18,12 +18,13 @@ type githubQuotaProvider interface {
 }
 
 type prGateParams struct {
-	Action    string `json:"action"`
-	Repo      string `json:"repo"`
-	PR        int    `json:"pr"`
-	AgentID   string `json:"agent_id"`
-	SessionID string `json:"session_id"`
-	TTLSec    int64  `json:"ttl_sec"`
+	Action       string `json:"action"`
+	Repo         string `json:"repo"`
+	PR           int    `json:"pr"`
+	AgentID      string `json:"agent_id"`
+	SessionID    string `json:"session_id"`
+	HasSessionID bool   `json:"-"`
+	TTLSec       int64  `json:"ttl_sec"`
 }
 
 func decodePRGateParams(data []byte, out *prGateParams) error {
@@ -47,6 +48,7 @@ func decodePRGateParams(data []byte, out *prGateParams) error {
 			out.AgentID, err = jsoncodec.String(val, dt, &scratch)
 		case "session_id":
 			out.SessionID, err = jsoncodec.String(val, dt, &scratch)
+			out.HasSessionID = true
 		case "ttl_sec":
 			out.TTLSec, err = jsoncodec.Int64(val, dt)
 		}
@@ -216,16 +218,19 @@ func (s *Server) handlePRGateTool(ctx context.Context, args []byte) toolCallResu
 	if aid == "" {
 		aid = meta.AgentID
 	}
-	sid, fromTransport := s.resolveEffectiveSessionIDSource(ctx, params.SessionID)
-	// Strip only implicit ephemeral mcp_ transport session IDs, while preserving
-	// explicit params.SessionID, explicit X-Session-Id/X-Conversation-Id headers,
-	// and previously bound canonical sessions.
-	if fromTransport && strings.HasPrefix(strings.ToLower(sid), "mcp_") {
-		sid = ""
-	}
 	action := strings.ToLower(strings.TrimSpace(params.Action))
 	if action == "" {
 		action = "status"
+	}
+	sid, fromTransport := s.resolveEffectiveSessionIDSource(ctx, params.SessionID)
+	// Respect explicit session_id: "" on unwatch so callers can remove a
+	// sessionless watch even after a later call binds a canonical session.
+	// Otherwise strip only implicit ephemeral mcp_ transport session IDs.
+	if action == "unwatch" && params.HasSessionID && strings.TrimSpace(params.SessionID) == "" {
+		sid = ""
+		fromTransport = false
+	} else if fromTransport && strings.HasPrefix(strings.ToLower(sid), "mcp_") {
+		sid = ""
 	}
 
 	switch action {
