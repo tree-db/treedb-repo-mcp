@@ -14751,3 +14751,95 @@ func TestDeliveryRollbackGenByTarget_BoundedEviction(t *testing.T) {
 		t.Fatal("expected hasTargetRollbackSinceLocked=false when expectedGen == current gen")
 	}
 }
+
+func TestClaimMessageForSession_CommitFailureRetainsPendingLiveDelivered(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: "agent-sse-cf", Repo: "tree-db/treedb-repo-mcp", Subject: "s", Body: "b",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	claimed, handle, err := svc.ClaimMessageForSession(ctx, "agent-sse-cf", "session-sse-cf-01", msg.ID, "sse")
+	if err != nil || !claimed || handle == nil {
+		t.Fatalf("ClaimMessageForSession: claimed=%v handle=%v err=%v", claimed, handle, err)
+	}
+
+	svc.markDeliveredPutFn = func(key, raw []byte) error {
+		return errors.New("injected durable marker write failure")
+	}
+	handle.Commit()
+
+	// Competing consumers MUST NOT double-deliver after Commit failure.
+	if piggy := svc.PopPiggybackMessagesForSession(ctx, "agent-sse-cf", "session-sse-cf-01", 5); len(piggy) != 0 {
+		t.Fatalf("expected 0 piggyback messages after failed Commit, got %+v", piggy)
+	}
+	if wRes, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID: "agent-sse-cf", SessionID: "session-sse-cf-01", Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 60 * time.Millisecond,
+	}); wErr != nil || !wRes.TimedOut || len(wRes.Messages) != 0 {
+		t.Fatalf("expected WaitForMessages timeout after failed Commit, got res=%+v err=%v", wRes, wErr)
+	}
+
+	svc.mu.RLock()
+	_, kept := svc.pendingLiveDelivered[msg.ID]
+	svc.mu.RUnlock()
+	if !kept {
+		t.Fatalf("expected %s retained in pendingLiveDelivered after Commit write failure", msg.ID)
+	}
+
+	// Clearing the injected failure lets retryPendingLiveDelivered persist the marker.
+	svc.markDeliveredPutFn = nil
+	svc.retryPendingLiveDelivered(10, nil)
+	svc.mu.RLock()
+	_, stillPending := svc.pendingLiveDelivered[msg.ID]
+	svc.mu.RUnlock()
+	if stillPending {
+		t.Fatalf("expected %s cleared from pendingLiveDelivered after retry succeeds", msg.ID)
+	}
+	raw, err := doccodec.GetJSON(svc.msgCol, []byte(msg.ID))
+	if err != nil || len(raw) == 0 {
+		t.Fatalf("GetJSON after repair: len=%d err=%v", len(raw), err)
+	}
+	var rec MessageRecord
+	if err := DecodeMessageRecord(raw, &rec); err != nil {
+		t.Fatalf("DecodeMessageRecord: %v", err)
+	}
+	if rec.DeliveredBySession["session-sse-cf-01"] == 0 {
+		t.Fatalf("expected durable delivery marker persisted after repair, got %+v", rec.DeliveredBySession)
+	}
+}
+
+func TestClaimMessageForSessionAfter_SameMessageReturnsWaitChOnRollback(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: "agent-sse-same-id", Repo: "tree-db/treedb-repo-mcp", Subject: "s", Body: "b",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	claimed1, h1, wait1, err := svc.ClaimMessageForSessionAfter(ctx, "agent-sse-same-id", "session-sse-same-id", msg.ID, "", "sse")
+	if err != nil || !claimed1 || h1 == nil || wait1 != nil {
+		t.Fatalf("first claim failed: claimed=%v h=%v wait=%v err=%v", claimed1, h1, wait1, err)
+	}
+	claimed2, h2, wait2, err := svc.ClaimMessageForSessionAfter(ctx, "agent-sse-same-id", "session-sse-same-id", msg.ID, "", "sse")
+	if err != nil || claimed2 || h2 != nil || wait2 == nil {
+		t.Fatalf("expected waitCh on same-message contention, got claimed=%v h=%v wait=%v err=%v", claimed2, h2, wait2, err)
+	}
+	h1.Rollback()
+	select {
+	case <-wait2:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for same-message waitCh to close on Rollback")
+	}
+	claimed3, h3, wait3, err := svc.ClaimMessageForSessionAfter(ctx, "agent-sse-same-id", "session-sse-same-id", msg.ID, "", "sse")
+	if err != nil || !claimed3 || h3 == nil || wait3 != nil {
+		t.Fatalf("expected re-claim success after Rollback, got claimed=%v h=%v wait=%v err=%v", claimed3, h3, wait3, err)
+	}
+	h3.Commit()
+}

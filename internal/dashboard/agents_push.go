@@ -277,8 +277,10 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		return true, nil, true
 	}
 	drainInbox := func(minID string) bool {
+		const pageLimit = 50
 		for {
 			unreadOnly := true
+			beforeID := lastEventID
 			inbox, iErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
 				AgentID:          agentID,
 				SessionID:        sessionID,
@@ -286,17 +288,17 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 				UnreadOnly:       &unreadOnly,
 				UndeliveredOnly:  true,
 				IncludeEmptyRepo: true,
-				AfterID:          lastEventID,
-				Limit:            50,
+				AfterID:          beforeID,
+				Limit:            pageLimit,
 			})
 			if iErr != nil || len(inbox.Messages) == 0 {
 				return true
 			}
 			var waitCh <-chan struct{}
-			if lastEventID != "" {
+			if beforeID != "" {
 				for i := 0; i < len(inbox.Messages); i++ {
 					m := inbox.Messages[i]
-					if m.ID <= lastEventID || (minID != "" && m.ID < minID) {
+					if m.ID <= beforeID || (minID != "" && m.ID < minID) {
 						continue
 					}
 					_, wCh, ok := claimAndWrite(m)
@@ -324,12 +326,16 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			if waitCh == nil {
-				return true
+			if waitCh != nil {
+				if !waitForSignal(waitCh) {
+					return false
+				}
+				continue
 			}
-			if !waitForSignal(waitCh) {
-				return false
+			if len(inbox.Messages) == pageLimit && lastEventID != "" && lastEventID > beforeID {
+				continue
 			}
+			return true
 		}
 	}
 	if deliverUnread {

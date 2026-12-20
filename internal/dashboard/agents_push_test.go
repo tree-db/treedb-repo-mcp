@@ -1283,3 +1283,290 @@ func TestHandleMessageStream_TwoStreamsWaitOnProvisionalClaimAndDoNotSkipRollbac
 		t.Fatalf("expected stream 2 events [%s %s], got %v", msgA.ID, msgB.ID, got)
 	}
 }
+
+func TestHandleMessageStream_DrainsAllCursorReplayPagesBeforeLive(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-52"
+	const sessID = "session-sse-52-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	seed, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-52", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	if _, err := svc.AckMessages(ctx, coord.AckInput{AgentID: agentID, SessionID: sessID, MessageIDs: []string{seed.ID}}); err != nil {
+		t.Fatalf("AckMessages seed: %v", err)
+	}
+
+	const replayCount = 52
+	expected := make([]string, 0, replayCount+1)
+	for i := 0; i < replayCount; i++ {
+		m, mErr := svc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "sender-52", ToAgentID: agentID, Repo: repo, Subject: "replay", Body: "replay",
+		})
+		if mErr != nil {
+			t.Fatalf("SendMessage replay %d: %v", i, mErr)
+		}
+		expected = append(expected, m.ID)
+	}
+
+	rw := &recordingFlushResponseWriter{}
+	sseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&after_id=" + seed.ID
+	req := httptest.NewRequest(http.MethodGet, url, nil).WithContext(sseCtx)
+
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(rw, req) }()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for len(rw.ids()) < replayCount && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := rw.ids(); len(got) != replayCount {
+		cancel()
+		t.Fatalf("expected %d replayed events before live, got %d", replayCount, len(got))
+	}
+
+	live, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-52", ToAgentID: agentID, Repo: repo, Subject: "live", Body: "live",
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("SendMessage live: %v", err)
+	}
+	expected = append(expected, live.ID)
+
+	deadline = time.Now().Add(2 * time.Second)
+	for len(rw.ids()) < len(expected) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := rw.ids()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE exit")
+	}
+	if len(got) != len(expected) {
+		t.Fatalf("expected %d events (52 replay + 1 live), got %d", len(expected), len(got))
+	}
+	for i := range expected {
+		if got[i] != expected[i] {
+			t.Fatalf("event[%d] mismatch: want %s got %s", i, expected[i], got[i])
+		}
+	}
+}
+
+func TestHandleMessageStream_SameMessageRollbackWakesCompetingStream(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-same"
+	const sessID = "session-sse-same-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	seed, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-same", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	if _, err := svc.AckMessages(ctx, coord.AckInput{AgentID: agentID, SessionID: sessID, MessageIDs: []string{seed.ID}}); err != nil {
+		t.Fatalf("AckMessages seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	type streamWriter struct {
+		mu        sync.Mutex
+		header    http.Header
+		buf       strings.Builder
+		flushed   int
+		eventIDs  []string
+		onFirst   func() bool // returns true if this writer should block and fail
+		enteredCh chan struct{}
+		releaseCh chan struct{}
+		blocked   bool
+		fail      bool
+	}
+	newSW := func(onFirst func() bool) *streamWriter {
+		return &streamWriter{
+			onFirst:   onFirst,
+			enteredCh: make(chan struct{}),
+			releaseCh: make(chan struct{}),
+		}
+	}
+	getIDs := func(sw *streamWriter) []string {
+		sw.mu.Lock()
+		defer sw.mu.Unlock()
+		out := make([]string, len(sw.eventIDs))
+		copy(out, sw.eventIDs)
+		return out
+	}
+	getFlushed := func(sw *streamWriter) int {
+		sw.mu.Lock()
+		defer sw.mu.Unlock()
+		return sw.flushed
+	}
+
+	var firstOnce sync.Once
+	winnerCh := make(chan int, 1)
+	sws := make([]*streamWriter, 2)
+	for idx := 0; idx < 2; idx++ {
+		i := idx
+		sws[i] = newSW(func() bool {
+			picked := false
+			firstOnce.Do(func() {
+				picked = true
+				winnerCh <- i
+			})
+			return picked
+		})
+	}
+
+	// Satisfy http.ResponseWriter + Flush() error using local wrapper methods.
+	makeRW := func(sw *streamWriter) http.ResponseWriter {
+		return &dynamicFlushRW{
+			headerFn: func() http.Header {
+				sw.mu.Lock()
+				defer sw.mu.Unlock()
+				if sw.header == nil {
+					sw.header = make(http.Header)
+				}
+				return sw.header
+			},
+			writeHeaderFn: func(int) {},
+			writeFn: func(p []byte) (int, error) {
+				sw.mu.Lock()
+				defer sw.mu.Unlock()
+				return sw.buf.Write(p)
+			},
+			flushFn: func() error {
+				sw.mu.Lock()
+				sw.flushed++
+				raw := sw.buf.String()
+				isMsg := strings.Contains(raw, "event: message")
+				shouldBlock := false
+				shouldFail := false
+				if isMsg {
+					if !sw.blocked && sw.onFirst() {
+						sw.blocked = true
+						sw.fail = true
+						shouldBlock = true
+					}
+					shouldFail = sw.fail
+					if !shouldFail {
+						var ids []string
+						for _, line := range strings.Split(raw, "\n") {
+							if strings.HasPrefix(line, "id: ") {
+								ids = append(ids, strings.TrimSpace(strings.TrimPrefix(line, "id: ")))
+							}
+						}
+						sw.eventIDs = ids
+					}
+				}
+				sw.mu.Unlock()
+				if shouldBlock {
+					close(sw.enteredCh)
+					<-sw.releaseCh
+				}
+				if shouldFail {
+					return http.ErrAbortHandler
+				}
+				return nil
+			},
+		}
+	}
+
+	ctxs := make([]context.Context, 2)
+	cancels := make([]context.CancelFunc, 2)
+	dones := make([]chan struct{}, 2)
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&after_id=" + seed.ID
+	for i := 0; i < 2; i++ {
+		ctxs[i], cancels[i] = context.WithCancel(ctx)
+		defer cancels[i]()
+		dones[i] = make(chan struct{})
+		req := httptest.NewRequest(http.MethodGet, url, nil).WithContext(ctxs[i])
+		rw := makeRW(sws[i])
+		go func(idx int, r *http.Request, w http.ResponseWriter) {
+			defer close(dones[idx])
+			h.ServeHTTP(w, r)
+		}(i, req, rw)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for (getFlushed(sws[0]) == 0 || getFlushed(sws[1]) == 0) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if getFlushed(sws[0]) == 0 || getFlushed(sws[1]) == 0 {
+		t.Fatalf("timed out waiting for connected flushes: %d, %d", getFlushed(sws[0]), getFlushed(sws[1]))
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	msg1, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-same", ToAgentID: agentID, Repo: repo, Subject: "msg1", Body: "msg1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+
+	var holder int
+	select {
+	case holder = <-winnerCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for either stream to claim msg1")
+	}
+	waiter := 1 - holder
+	<-sws[holder].enteredCh
+
+	// Give the competing stream time to observe msg1 and block on waitCh.
+	time.Sleep(80 * time.Millisecond)
+	if got := getIDs(sws[waiter]); len(got) != 0 {
+		close(sws[holder].releaseCh)
+		t.Fatalf("expected waiter stream to block while holder holds msg1, got %v", got)
+	}
+
+	// Release holder -> Flush fails -> rolls back msg1 with NO subsequent message sent.
+	close(sws[holder].releaseCh)
+	select {
+	case <-dones[holder]:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for holder stream exit")
+	}
+
+	// Waiter MUST wake on msg1's rollback and deliver msg1 even without another message arriving.
+	deadline = time.Now().Add(2 * time.Second)
+	for len(getIDs(sws[waiter])) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := getIDs(sws[waiter])
+	cancels[waiter]()
+	select {
+	case <-dones[waiter]:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waiter stream exit")
+	}
+	if len(got) != 1 || got[0] != msg1.ID {
+		t.Fatalf("expected waiter stream to wake and deliver [%s] after rollback, got %v", msg1.ID, got)
+	}
+}
+
+type dynamicFlushRW struct {
+	headerFn      func() http.Header
+	writeHeaderFn func(int)
+	writeFn       func([]byte) (int, error)
+	flushFn       func() error
+}
+
+func (d *dynamicFlushRW) Header() http.Header         { return d.headerFn() }
+func (d *dynamicFlushRW) WriteHeader(code int)        { d.writeHeaderFn(code) }
+func (d *dynamicFlushRW) Write(p []byte) (int, error) { return d.writeFn(p) }
+func (d *dynamicFlushRW) Flush() error                { return d.flushFn() }
