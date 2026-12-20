@@ -641,6 +641,10 @@ func formatPiggybackPush(agentID string, msgs []coord.MessageRecord) string {
 // serveMCPSSE implements MCP Streamable HTTP GET /mcp Server-Sent Events push
 // stream so compatible agents receive zero-polling JSON-RPC 2.0
 // notifications/message frames the instant a user or peer sends a message.
+// mcpSSEMaxWrittenIDs caps the per-stream writtenIDs dedup set (variable for
+// boundary unit tests); agent-wide replay dedup also tracks an O(1) watermark.
+var mcpSSEMaxWrittenIDs = 4096
+
 func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	s.runtimeMu.RLock()
 	coordSvc, err := s.activeCoord()
@@ -735,8 +739,18 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.WriteHeader(http.StatusOK)
 
-	const maxWrittenIDs = 4096
 	writtenIDs := make(map[string]struct{})
+	agentWideWatermark := ""
+	isSessionPinned := func(msg coord.MessageRecord) bool {
+		return strings.TrimSpace(msg.ToSessionID) != "" || strings.TrimSpace(msg.ToSessionLower) != ""
+	}
+	alreadyWritten := func(msg coord.MessageRecord) bool {
+		if !isSessionPinned(msg) && agentWideWatermark != "" && msg.ID <= agentWideWatermark {
+			return true
+		}
+		_, seen := writtenIDs[msg.ID]
+		return seen
+	}
 	lastWrittenID := lastEventID
 	lastWrittenAgent := strings.ToLower(strings.TrimSpace(agentID))
 	lastWrittenSess := strings.ToLower(strings.TrimSpace(sessionID))
@@ -755,6 +769,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			lastWrittenAgent = a
 			lastWrittenSess = sess
 			lastWrittenID = lastEventID
+			agentWideWatermark = ""
 			clear(writtenIDs)
 			return
 		}
@@ -762,11 +777,13 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			// Reset lastWrittenID to the client cursor when session changes so
 			// newly-eligible older session-pinned messages are never skipped.
 			// When refining an empty/mcp_ transport session to its canonical
-			// session, keep writtenIDs so previously emitted agent-wide
-			// messages are not duplicated.
+			// session, keep both agentWideWatermark (O(1), survives writtenIDs
+			// wraparound) and writtenIDs so previously emitted messages are
+			// not duplicated.
 			isRefine := lastWrittenSess == "" || sess == "" || strings.HasPrefix(lastWrittenSess, "mcp_") || strings.HasPrefix(sess, "mcp_")
 			lastWrittenID = lastEventID
 			if !isRefine {
+				agentWideWatermark = ""
 				clear(writtenIDs)
 			}
 			lastWrittenSess = sess
@@ -784,7 +801,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		if floor != "" && msg.ID <= floor {
 			return true
 		}
-		if _, seen := writtenIDs[msg.ID]; seen {
+		if alreadyWritten(msg) {
 			return true
 		}
 		level := "info"
@@ -811,7 +828,10 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		if msg.ID > lastWrittenID {
 			lastWrittenID = msg.ID
 		}
-		if len(writtenIDs) >= maxWrittenIDs {
+		if !isSessionPinned(msg) && msg.ID > agentWideWatermark {
+			agentWideWatermark = msg.ID
+		}
+		if len(writtenIDs) >= mcpSSEMaxWrittenIDs {
 			clear(writtenIDs)
 		}
 		writtenIDs[msg.ID] = struct{}{}
@@ -850,7 +870,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 				if curFloor := effectiveFloor(); curFloor != "" && m.ID <= curFloor {
 					continue
 				}
-				if _, seen := writtenIDs[m.ID]; seen {
+				if alreadyWritten(m) {
 					if m.ID > lastWrittenID {
 						lastWrittenID = m.ID
 					}

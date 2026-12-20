@@ -1,0 +1,176 @@
+package mcpserver
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/memory"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
+)
+
+func TestHandleMCPStream_AgentWideWatermarkSurvivesWrittenIDsWraparound(t *testing.T) {
+	origCap := mcpSSEMaxWrittenIDs
+	mcpSSEMaxWrittenIDs = 2
+	defer func() { mcpSSEMaxWrittenIDs = origCap }()
+
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-wm-wrap"
+	const canonSess = "sess-wm-wrap-01"
+	const mcpSess = "mcp_wm_wrap_01"
+
+	// Older session-pinned message (must still be delivered after refinement).
+	pinned, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "pinned-old", Body: "deliver-after-refine",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage pinned: %v", err)
+	}
+	msgCol, err := memStore.Manager().OpenCollection(coord.ColAgentMessages)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	pinned.ToSessionID = canonSess
+	pinned.ToSessionLower = canonSess
+	pinned.RecipientIDKeys = append(pinned.RecipientIDKeys, "s:"+fmt.Sprintf("%x", []byte(canonSess))+":"+pinned.ID)
+	pinRaw, err := jsoncodec.Marshal(pinned)
+	if err != nil {
+		t.Fatalf("marshal pinned: %v", err)
+	}
+	if _, err := doccodec.UpsertJSON(msgCol, []byte(pinned.ID), pinRaw); err != nil {
+		t.Fatalf("UpsertJSON pinned: %v", err)
+	}
+
+	// Send 4 agent-wide messages (> mcpSSEMaxWrittenIDs=2) so writtenIDs wraps around.
+	agentWideIDs := make(map[string]struct{}, 4)
+	var agentWideOrder []string
+	for i := 0; i < 4; i++ {
+		time.Sleep(2 * time.Millisecond)
+		m, sErr := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: fmt.Sprintf("aw-%d", i), Body: "once",
+		})
+		if sErr != nil {
+			t.Fatalf("SendMessage aw-%d: %v", i, sErr)
+		}
+		agentWideIDs[m.ID] = struct{}{}
+		agentWideOrder = append(agentWideOrder, m.ID)
+	}
+
+	postBind := func(sessID string) {
+		t.Helper()
+		args := map[string]any{
+			"agent_id":  agentID,
+			"heartbeat": true,
+			"repo":      repo,
+			"status":    "working",
+			"summary":   "Bind " + sessID,
+		}
+		if sessID != "" {
+			args["session_id"] = sessID
+		}
+		payload, _ := jsoncodec.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": "agent_activity", "arguments": args},
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Mcp-Session-Id", mcpSess)
+		req.Header.Set("X-Agent-Id", agentID)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST bind %s: %v", sessID, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	postBind("")
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp?repo="+repo, nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseReq.Header.Set("Mcp-Session-Id", mcpSess)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	gotCh := make(chan string, 16)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "id: ") {
+				gotCh <- strings.TrimPrefix(line, "id: ")
+			}
+		}
+		close(gotCh)
+	}()
+
+	// Receive all 4 agent-wide messages (clearing writtenIDs on wraparound).
+	for i := 0; i < 4; i++ {
+		select {
+		case id := <-gotCh:
+			if id != agentWideOrder[i] {
+				t.Fatalf("agent-wide[%d]: got %s want %s", i, id, agentWideOrder[i])
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for agent-wide[%d]", i)
+		}
+	}
+
+	// Refine mcp_ transport session to canonical session:
+	// - older session-pinned message MUST arrive
+	// - none of the 4 already-emitted agent-wide messages may be replayed!
+	postBind(canonSess)
+	select {
+	case id := <-gotCh:
+		if _, dup := agentWideIDs[id]; dup {
+			t.Fatalf("agent-wide message %s was replayed after writtenIDs wraparound during refinement", id)
+		}
+		if id != pinned.ID {
+			t.Fatalf("expected older session-pinned msg %s after refinement, got %s", pinned.ID, id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for older session-pinned msg %s after refinement", pinned.ID)
+	}
+	select {
+	case extra := <-gotCh:
+		t.Fatalf("unexpected duplicate/extra message after refinement: %s", extra)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
