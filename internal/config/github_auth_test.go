@@ -52,4 +52,13 @@ func TestExampleGitHubAppTOML_ParsesAndValidates(t *testing.T) {
 	if err := reg.AutoReview.Validate(); err != nil {
 		t.Fatalf("AutoReview.Validate: %v", err)
 	}
+	if !reg.AllowRepoAdmin {
+		t.Fatalf("expected allow_repo_admin = true for org_discovery auto-mount")
+	}
+	if reg.AutoReview.Runner == "" {
+		t.Fatalf("expected explicit auto_review.runner in starter template")
+	}
+	if _, _, _, err := ResolveRepoConfigs(reg, "/tmp/repos.toml"); err != nil {
+		t.Fatalf("ResolveRepoConfigs: %v", err)
+	}
 }

@@ -2,6 +2,8 @@
 # Full walkthrough: docs/github-app-and-webhooks.md
 
 http_addr = "127.0.0.1:7337"
+# Required for org_discovery = true to auto-mount repos not already listed in [[repos]].
+allow_repo_admin = true
 
 [github_auth]
 mode = "github_app"
@@ -22,6 +24,10 @@ webhook_secret_env = "TREEDB_GITHUB_WEBHOOK_SECRET"
 max_concurrency = 2
 timeout = "8m"
 min_severity = "medium"
+# Explicit runner CLI (must be installed & authenticated on the daemon host).
+# Supported: agy (default), claude, codex, codex-alpha, gemini, opencode, command.
+runner = "codex-alpha"
+runner_model = "gpt-6.3-astra"
 mcp_profile = "review"
 org_discovery = true
 
@@ -29,3 +35,9 @@ org_discovery = true
 git_poll_interval = "60s"
 github_poll_interval = "180s"
 maintain_interval = "5m"
+
+# At least one [[repos]] entry is required before starting the daemon.
+[[repos]]
+name = "your-org/your-repo"
+path = "/path/to/your-repo"
+github_repo = "your-org/your-repo"

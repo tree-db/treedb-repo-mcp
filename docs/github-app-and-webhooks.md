@@ -26,9 +26,9 @@ When running `treedb-repo-mcp` in daemon mode with `[auto_review]` or GitHub org
      - **Secret:** output of `openssl rand -hex 32` (save this exact value for `TREEDB_GITHUB_WEBHOOK_SECRET`)
    - **Repository permissions:**
      - **Contents:** `Read-only`
-     - **Issues:** `Read and write` *(required for `GET/POST /issues/{pr}/comments` on zero-finding summaries and deduplication)*
-     - **Pull requests:** `Read and write` *(required for `GET/POST /pulls/{pr}/reviews` and PR hydration)*
+     - **Pull requests:** `Read and write` *(required for PR hydration and `GET/POST /pulls/{pr}/reviews` as well as PR `GET/POST /issues/{pr}/comments` summaries/deduplication)*
      - **Metadata:** `Read-only` *(auto-selected)*
+     - **Issues:** leave at `No access` for PR-only review *(enable `Read-only` only if you also use this App to index standalone GitHub issues)*
      - Leave all other repository, organization, account, and enterprise permissions at `No access`.
    - **Subscribe to events:**
      - Check **Pull request**
@@ -88,6 +88,10 @@ If you use Caddy, nginx, or Tailscale Funnel, forward only `POST /webhooks/githu
 Add `[github_auth]` and `webhook_secret_env` to `~/.config/treedb-mcp/repos.toml` (or start from [`examples/pr-review-demo/repos.github-app.example.toml`](../examples/pr-review-demo/repos.github-app.example.toml)):
 
 ```toml
+http_addr = "127.0.0.1:7337"
+# Required if org_discovery = true should auto-mount repositories not already listed below:
+allow_repo_admin = true
+
 [github_auth]
 mode = "github_app"
 app_id = 123456
@@ -107,9 +111,21 @@ webhook_secret_env = "TREEDB_GITHUB_WEBHOOK_SECRET"
 max_concurrency = 2
 timeout = "8m"
 min_severity = "medium"
+# Explicit review runner CLI (default is "agy"; supported: agy, claude, codex, codex-alpha, gemini, opencode, command).
+# Install and authenticate your chosen runner CLI on the daemon host before enabling comment/shadow mode.
+runner = "codex-alpha"
+runner_model = "gpt-6.3-astra"
 mcp_profile = "review"
 org_discovery = true
+
+# At least one [[repos]] entry is required for daemon startup (or add one via `treedb-repo-mcp repo add <path>`).
+[[repos]]
+name = "your-org/your-repo"
+path = "/path/to/your-repo"
+github_repo = "your-org/your-repo"
 ```
+
+> **Review runner prerequisite:** The daemon spawns the configured `auto_review.runner` subprocess (`agy` by default; also `claude`, `codex`, `codex-alpha`, `gemini`, `opencode`, or `command`) to run each PR review. Install and authenticate that CLI on the daemon host before enabling `mode = "comment"` or `"shadow"` — webhook delivery and `github_quota` telemetry can pass even if the runner CLI is missing.
 
 ### `[github_auth]` Reference
 
@@ -176,3 +192,6 @@ exec treedb-repo-mcp daemon \
    curl -sf http://127.0.0.1:7337/status | jq .github_quota
    ```
    Confirm `core_limit` reflects your App installation (typically `5000`–`15000`, e.g. `5450`) and `throttle_state` is `"normal"`.
+
+3. **Verify an actual review runs end-to-end:**
+   Open or push to a non-draft PR on a repo in `allowlist` (or run in `mode = "shadow"` first), then confirm the daemon logs `[webhook/github] queued ...` and a completed review (no runner binary/auth error), and that `treedb-autoreview[bot]` posts the review comment on GitHub (in `comment` mode).
