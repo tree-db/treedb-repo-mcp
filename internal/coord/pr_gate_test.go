@@ -12314,3 +12314,114 @@ func TestPRGateWatcher_StartWakesForNewWatchUnderDoubledInterval(t *testing.T) {
 		t.Fatalf("expected exactly 1 coalesced wake poll, got %d", got)
 	}
 }
+
+func TestPRGateWatcher_SequentialRegistrationsDoNotRepollBaselinedWatches(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var mu sync.Mutex
+	prPollCounts := make(map[int]int)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		has1202 := strings.Contains(req.Query, "number: 1202")
+		has1203 := strings.Contains(req.Query, "number: 1203")
+		repoObj := make(map[string]any)
+		aliasIdx := 0
+		mu.Lock()
+		if has1202 {
+			prPollCounts[1202]++
+			repoObj["p"+strconv.Itoa(aliasIdx)] = map[string]any{
+				"number": 1202, "state": "OPEN", "isDraft": false,
+				"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+				"headRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "updatedAt": "2026-12-20T15:00:00Z",
+				"reviewThreads": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": []any{}},
+				"comments":      map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": ""}, "nodes": []any{}},
+				"commits":       map[string]any{"nodes": []any{map[string]any{"commit": map[string]any{"oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "statusCheckRollup": map[string]any{"state": "SUCCESS", "contexts": map[string]any{"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": []any{}}}}}}},
+			}
+			aliasIdx++
+		}
+		if has1203 {
+			prPollCounts[1203]++
+			repoObj["p"+strconv.Itoa(aliasIdx)] = map[string]any{
+				"number": 1203, "state": "OPEN", "isDraft": false,
+				"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+				"headRefOid": "cccccccccccccccccccccccccccccccccccccccc", "updatedAt": "2026-12-20T15:00:00Z",
+				"reviewThreads": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": []any{}},
+				"comments":      map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": ""}, "nodes": []any{}},
+				"commits":       map[string]any{"nodes": []any{map[string]any{"commit": map[string]any{"oid": "cccccccccccccccccccccccccccccccccccccccc", "statusCheckRollup": map[string]any{"state": "SUCCESS", "contexts": map[string]any{"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": []any{}}}}}}},
+			}
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"rateLimit": map[string]any{"limit": 5000, "remaining": 4999, "resetAt": "2099-01-01T00:00:00Z"},
+				"r0":        repoObj,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	gov := &doubledQuotaObserver{fakeQuotaObserver: &fakeQuotaObserver{}}
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:      srv.URL,
+		Token:         "test-token",
+		Interval:      30 * time.Second,
+		QuotaObserver: gov,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	waitStop := w.Start(ctx)
+	defer func() {
+		cancel()
+		waitStop()
+	}()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	waitBaselined := func(pr int) {
+		t.Helper()
+		key := repo + "#" + strconv.Itoa(pr)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			w.mu.Lock()
+			entry := w.watches[key]
+			done := entry != nil && entry.hasState
+			w.mu.Unlock()
+			if done {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for PR #%d baseline under doubled 60s interval", pr)
+	}
+
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1202, AgentID: "agent-seq", SessionID: "session-seq-0001", TTLSec: 60,
+	}); err != nil {
+		t.Fatalf("Watch 1202: %v", err)
+	}
+	waitBaselined(1202)
+
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1203, AgentID: "agent-seq", SessionID: "session-seq-0001", TTLSec: 60,
+	}); err != nil {
+		t.Fatalf("Watch 1203: %v", err)
+	}
+	waitBaselined(1203)
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	c1202 := prPollCounts[1202]
+	c1203 := prPollCounts[1203]
+	mu.Unlock()
+	if c1202 != 1 {
+		t.Fatalf("expected already-baselined PR #1202 to be polled exactly once (not re-polled on PR #1203 wake), got %d", c1202)
+	}
+	if c1203 != 1 {
+		t.Fatalf("expected newly registered PR #1203 to be polled exactly once, got %d", c1203)
+	}
+}

@@ -1123,10 +1123,17 @@ func (w *PRGateWatcher) Start(ctx context.Context) func() {
 			w.pollerRunning = false
 			w.mu.Unlock()
 		}()
-		for {
-			waitDur := baseInterval
+		effectiveInterval := func() time.Duration {
 			if gov != nil {
-				waitDur = gov.EffectivePollInterval(baseInterval)
+				return gov.EffectivePollInterval(baseInterval)
+			}
+			return baseInterval
+		}
+		nextPoll := time.Now().Add(effectiveInterval())
+		for {
+			waitDur := time.Until(nextPoll)
+			if waitDur < 0 {
+				waitDur = 0
 			}
 			timer := time.NewTimer(waitDur)
 			woke := false
@@ -1146,13 +1153,17 @@ func (w *PRGateWatcher) Start(ctx context.Context) func() {
 				w.mu.Lock()
 				shouldPoll := w.hasUnbaselinedWatchLocked(w.nowLocked().Unix())
 				w.mu.Unlock()
-				if !shouldPoll {
-					continue
+				if shouldPoll {
+					if err := w.pollOnce(ctx, true); err != nil && logf != nil && ctx.Err() == nil {
+						logf("[pr-gate] poll warning: %v", err)
+					}
 				}
+				continue
 			}
-			if err := w.PollOnce(ctx); err != nil && logf != nil && ctx.Err() == nil {
+			if err := w.pollOnce(ctx, false); err != nil && logf != nil && ctx.Err() == nil {
 				logf("[pr-gate] poll warning: %v", err)
 			}
+			nextPoll = time.Now().Add(effectiveInterval())
 		}
 	}()
 	return wg.Wait
@@ -1795,6 +1806,10 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 // watched (repo, pr) pairs, chunked only when len(watches) > ChunkSize.
 // It NEVER falls back to REST endpoints.
 func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
+	return w.pollOnce(ctx, false)
+}
+
+func (w *PRGateWatcher) pollOnce(ctx context.Context, unbaselinedOnly bool) error {
 	if w == nil {
 		return nil
 	}
@@ -1820,9 +1835,15 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		chunkSize = DefaultPRGateChunkSize
 	}
 	gov := w.cfg.QuotaObserver
-	nextPollKey := w.nextPollKey
+	nextPollKey := ""
+	if !unbaselinedOnly {
+		nextPollKey = w.nextPollKey
+	}
 	targets := make([]prGateTarget, 0, len(w.watches))
 	for _, entry := range w.watches {
+		if unbaselinedOnly && entry.hasState {
+			continue
+		}
 		targets = append(targets, prGateTarget{
 			key:           entry.key,
 			repo:          entry.repo,
@@ -1832,6 +1853,10 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			entry:         entry,
 			commentsCache: entry.commentsCache,
 		})
+	}
+	if len(targets) == 0 {
+		w.mu.Unlock()
+		return nil
 	}
 	w.mu.Unlock()
 
@@ -2238,10 +2263,12 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 	}
 
 	w.mu.Lock()
-	if stoppedEarly {
-		w.nextPollKey = resumeKey
-	} else {
-		w.nextPollKey = ""
+	if !unbaselinedOnly {
+		if stoppedEarly {
+			w.nextPollKey = resumeKey
+		} else {
+			w.nextPollKey = ""
+		}
 	}
 	if !polledAny && firstErr != nil {
 		w.lastError = truncatePRGateError(firstErr.Error())
