@@ -141,8 +141,8 @@ func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
 		"method":  "tools/list",
 	})
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 34 {
-		t.Fatalf("expected 34 MCP tools, got %d", len(tools))
+	if len(tools) != 35 {
+		t.Fatalf("expected 35 MCP tools, got %d", len(tools))
 	}
 	foundCodeGraph := false
 	for _, rawTool := range tools {
