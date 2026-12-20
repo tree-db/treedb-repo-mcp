@@ -129,13 +129,15 @@ type Poster interface {
 
 // GitHubPoster implements Poster against the GitHub REST API.
 type GitHubPoster struct {
-	Token          string
-	APIBase        string
-	HTTPClient     *http.Client
-	MaxPages       int
-	UserAgent      string
-	TrustedAuthors []string // optional configured GitHub login(s) trusted to own dedup markers; defaults to GET /user login for Token
-	QuotaGovernor  *GitHubQuotaGovernor
+	Token                  string
+	TokenProvider          func(context.Context) (string, error)
+	TrustedAuthorsProvider func(context.Context) ([]string, error)
+	APIBase                string
+	HTTPClient             *http.Client
+	MaxPages               int
+	UserAgent              string
+	TrustedAuthors         []string // optional configured GitHub login(s) trusted to own dedup markers; defaults to GET /user login for Token
+	QuotaGovernor          *GitHubQuotaGovernor
 
 	mu             sync.Mutex
 	resolvedLogin  string
@@ -655,7 +657,21 @@ func (p *GitHubPoster) userAgent() string {
 	return "treedb-repo-mcp-autoreview"
 }
 
-func (p *GitHubPoster) newRequest(ctx context.Context, method, rawURL string, body []byte) (*http.Request, error) {
+func (p *GitHubPoster) resolveToken(ctx context.Context) (string, error) {
+	if p != nil && p.TokenProvider != nil {
+		tok, err := p.TokenProvider(ctx)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(tok), nil
+	}
+	if p == nil {
+		return "", nil
+	}
+	return strings.TrimSpace(p.Token), nil
+}
+
+func (p *GitHubPoster) newRequest(ctx context.Context, method, rawURL string, body []byte, token string) (*http.Request, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
@@ -670,7 +686,7 @@ func (p *GitHubPoster) newRequest(ctx context.Context, method, rawURL string, bo
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if tok := strings.TrimSpace(p.Token); tok != "" {
+	if tok := strings.TrimSpace(token); tok != "" {
 		if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
 			return nil, fmt.Errorf("autoreview: refusing to transmit GitHub token over non-HTTPS URL %q", sanitizeURLForErr(rawURL))
 		}
@@ -818,7 +834,11 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 			Message:        fmt.Sprintf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339)),
 		}
 	}
-	req, err := p.newRequest(ctx, method, rawURL, payload)
+	tok, err := p.resolveToken(ctx)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("autoreview: resolve github token: %w", err)
+	}
+	req, err := p.newRequest(ctx, method, rawURL, payload, tok)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -826,14 +846,14 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 	var cachedLink string
 	var hasCachedETag bool
 	if method == http.MethodGet {
-		if etag, link, body, ok := p.getETagCache().GetWithLink(p.Token, rawURL); ok {
+		if etag, link, body, ok := p.getETagCache().GetWithLink(tok, rawURL); ok {
 			req.Header.Set("If-None-Match", etag)
 			cachedLink = link
 			cachedBody = body
 			hasCachedETag = true
 		}
 	}
-	hasToken := strings.TrimSpace(p.Token) != ""
+	hasToken := tok != ""
 	resp, err := p.clientForRequest(hasToken).Do(req)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("autoreview: github %s %s: %w", method, sanitizeURLForErr(rawURL), err)
@@ -864,7 +884,7 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 	}
 	if method == http.MethodGet && resp.StatusCode == http.StatusOK {
 		if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
-			p.getETagCache().PutWithLink(p.Token, rawURL, etag, resp.Header.Get("Link"), respBody)
+			p.getETagCache().PutWithLink(tok, rawURL, etag, resp.Header.Get("Link"), respBody)
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -983,6 +1003,22 @@ func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin str
 		if len(set) > 0 {
 			return set, nil
 		}
+	}
+	if p.TrustedAuthorsProvider != nil {
+		authors, err := p.TrustedAuthorsProvider(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrUntrustedPosterIdentity, err)
+		}
+		set := make(map[string]struct{}, len(authors))
+		for _, author := range authors {
+			if norm := strings.ToLower(strings.TrimSpace(author)); norm != "" {
+				set[norm] = struct{}{}
+			}
+		}
+		if len(set) == 0 {
+			return nil, fmt.Errorf("%w: trusted authors provider returned empty list", ErrUntrustedPosterIdentity)
+		}
+		return set, nil
 	}
 	if strings.TrimSpace(p.Token) == "" {
 		return nil, ErrUntrustedPosterIdentity

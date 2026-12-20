@@ -122,6 +122,7 @@ type RegistryConfig struct {
 	MaxConcurrentMaintenance int               `json:"max_concurrent_maintenance,omitempty"`
 	LexicalFirstBackfill     *bool             `json:"lexical_first_backfill,omitempty"`
 	TLS                      *TLSConfig        `json:"tls,omitempty"`
+	GitHubAuth               *GitHubAuthConfig `json:"github_auth,omitempty"`
 	AutoReview               *AutoReviewConfig `json:"auto_review,omitempty"`
 	Defaults                 RepoSettings      `json:"defaults,omitempty"`
 	Repos                    []RepoEntry       `json:"repos"`
@@ -578,6 +579,14 @@ func decodeRegistryConfigJSON(raw []byte, reg *RegistryConfig) error {
 				reg.TLS, err = decodeTLSConfigJSON(val)
 			} else {
 				err = fmt.Errorf("expected tls object, got %s", dt)
+			}
+		case "github_auth":
+			if dt == jsonparser.Null {
+				reg.GitHubAuth = nil
+			} else if dt == jsonparser.Object {
+				reg.GitHubAuth, err = decodeGitHubAuthConfigJSON(val)
+			} else {
+				err = fmt.Errorf("expected github_auth object, got %s", dt)
 			}
 		case "auto_review":
 			if dt == jsonparser.Null {
@@ -1309,6 +1318,11 @@ func ParseRegistryTOML(src string) (RegistryConfig, error) {
 				if reg.TLS == nil {
 					reg.TLS = &TLSConfig{}
 				}
+			case "github_auth":
+				section = "github_auth"
+				if reg.GitHubAuth == nil {
+					reg.GitHubAuth = &GitHubAuthConfig{}
+				}
 			case "auto_review":
 				section = "auto_review"
 				if reg.AutoReview == nil {
@@ -1371,6 +1385,10 @@ func ParseRegistryTOML(src string) (RegistryConfig, error) {
 			}
 		case "tls":
 			if err := setTLSTOMLKey(reg.TLS, key, valRaw); err != nil {
+				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+		case "github_auth":
+			if err := setGitHubAuthTOMLKey(reg.GitHubAuth, key, valRaw); err != nil {
 				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
 			}
 		case "auto_review":
@@ -2046,6 +2064,13 @@ func FormatRegistryTOML(reg RegistryConfig) string {
 		}
 		b.WriteString("[tls]\n")
 		writeTLSTOML(&b, *reg.TLS)
+	}
+	if reg.GitHubAuth != nil {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString("[github_auth]\n")
+		writeGitHubAuthTOML(&b, *reg.GitHubAuth)
 	}
 	if reg.AutoReview != nil {
 		if b.Len() > 0 {

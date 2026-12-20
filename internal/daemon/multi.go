@@ -23,6 +23,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/githubauth"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/releasepack"
@@ -557,6 +558,7 @@ type MultiDaemon struct {
 	autoReviewPoster     autoreview.Poster
 	autoReviewETagCache  *autoreview.ETagCache
 	autoReviewQuota      *autoreview.GitHubQuotaGovernor
+	githubAppProvider    *githubauth.AppTokenProvider
 	autoReviewHydrated   map[string]autoReviewHydratedEntry
 
 	nowFn func() time.Time // optional test hook; defaults to time.Now().UTC()
