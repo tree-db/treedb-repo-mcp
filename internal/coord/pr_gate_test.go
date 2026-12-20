@@ -6167,3 +6167,246 @@ func TestPRGateWatcher_CheckContextsBuffersPagesAndExcludesHeadMismatch(t *testi
 		}
 	})
 }
+
+func TestPRGateWatcher_StatusReflectsIncompletenessWhenNotificationSuppressed(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	head := "6666666666666666666666666666666666666666"
+	var errPoll atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if errPoll.Load() {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errors": []map[string]any{
+					{"message": "threads error", "path": []string{"r0", "p0", "reviewThreads"}},
+				},
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":        1030,
+							"state":         "OPEN",
+							"headRefOid":    head,
+							"reviewThreads": nil,
+						},
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1030,
+						"state":      "OPEN",
+						"headRefOid": head,
+						"reviewThreads": map[string]any{
+							"totalCount": 2,
+							"nodes":      []map[string]any{{"isResolved": false}, {"isResolved": false}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var sent atomic.Int32
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, _ string) error {
+		sent.Add(1)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1030, AgentID: "agent-stinc", SessionID: "session-stinc-0001"})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	errPoll.Store(true)
+	_ = w.PollOnce(ctx)
+
+	if sent.Load() != 0 {
+		t.Fatalf("expected 0 notifications when gate values unchanged, got %d", sent.Load())
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 1030)
+	if st.Watch == nil || st.Watch.LastState == nil || !st.Watch.LastState.UnresolvedThreadsIncomplete || st.Watch.LastState.UnresolvedThreads != 2 || st.Watch.LastError == "" {
+		t.Fatalf("expected status to show UnresolvedThreadsIncomplete=true with count=2 and LastError, got %+v", st.Watch)
+	}
+}
+
+func TestPRGateWatcher_ReviewThreadsPage2CountKeptWhenPage3Fails(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	head := "7777777777777777777777777777777777777777"
+	var pageCall atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "after: $cursor") {
+			if pageCall.Add(1) == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"pullRequest": map[string]any{
+								"reviewThreads": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "t-2"},
+									"nodes":    []map[string]any{{"isResolved": false}, {"isResolved": false}, {"isResolved": false}},
+								},
+							},
+						},
+					},
+				})
+				return
+			}
+			http.Error(w, "threads page 3 boom", http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1031,
+						"state":      "OPEN",
+						"headRefOid": head,
+						"reviewThreads": map[string]any{
+							"totalCount": 5,
+							"pageInfo":   map[string]any{"hasNextPage": true, "endCursor": "t-1"},
+							"nodes":      []any{},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1031, AgentID: "agent-tp", SessionID: "session-tp-0001"})
+	_ = w.PollOnce(ctx)
+
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 1031)
+	if st.Watch == nil || st.Watch.LastState == nil || st.Watch.LastState.UnresolvedThreads != 3 || !st.Watch.LastState.UnresolvedThreadsIncomplete {
+		t.Fatalf("expected UnresolvedThreads=3 preserved with incomplete=true, got %+v", st.Watch)
+	}
+}
+
+func TestPRGateWatcher_IncompleteCommentScanDoesNotRevertNewerMarker(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	head := "8888888888888888888888888888888888888888"
+	var poll atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "before: $cursor") {
+			if poll.Load() == 1 {
+				// Poll 1 completes cleanly: earlier page has newer edited "clean" marker.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"pullRequest": map[string]any{
+								"comments": map[string]any{
+									"pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": ""},
+									"nodes": []map[string]any{
+										{
+											"id":        "c-new",
+											"author":    map[string]any{"login": "chatgpt-codex-connector[bot]"},
+											"body":      `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":false,"has_unresolved_findings":false}} -->`,
+											"createdAt": "2026-12-20T09:00:00Z",
+											"updatedAt": "2026-12-20T10:20:00Z",
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+				return
+			}
+			// Poll 2 earlier page fails.
+			http.Error(w, "comments page 2 boom", http.StatusInternalServerError)
+			return
+		}
+		// Page 1 has an OLDER "findings" marker (updatedAt 10:00:00Z < 10:20:00Z).
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1032,
+						"state":      "OPEN",
+						"headRefOid": head,
+						"comments": map[string]any{
+							"totalCount": 50 + int(poll.Load()),
+							"pageInfo":   map[string]any{"hasPreviousPage": true, "startCursor": "cur-1"},
+							"nodes": []map[string]any{
+								{
+									"id":        "c-old",
+									"author":    map[string]any{"login": "chatgpt-codex-connector[bot]"},
+									"body":      `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":true,"has_unresolved_findings":true}} -->`,
+									"createdAt": "2026-12-20T10:00:00Z",
+									"updatedAt": "2026-12-20T10:00:00Z",
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var sent atomic.Int32
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, _ string) error {
+		sent.Add(1)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1032, AgentID: "agent-mk", SessionID: "session-mk-0001"})
+
+	// Poll 1: picks newer "clean" marker (10:20:00Z) from page 2.
+	poll.Store(1)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	st1, _ := w.Status("tree-db/treedb-repo-mcp", 1032)
+	if st1.Watch == nil || st1.Watch.LastState == nil || st1.Watch.LastState.CodexReviewState != "clean" {
+		t.Fatalf("expected Poll 1 clean marker, got %+v", st1.Watch)
+	}
+
+	// Poll 2: incomplete scan sees only older "findings" marker (10:00:00Z) -> MUST keep "clean" and emit 0 notifications!
+	poll.Store(2)
+	_ = w.PollOnce(ctx)
+	if sent.Load() != 0 {
+		t.Fatalf("expected no bogus transition reverting newer clean marker, got %d notifications", sent.Load())
+	}
+	st2, _ := w.Status("tree-db/treedb-repo-mcp", 1032)
+	if st2.Watch == nil || st2.Watch.LastState == nil || st2.Watch.LastState.CodexReviewState != "clean" || !st2.Watch.LastState.CodexReviewStateIncomplete {
+		t.Fatalf("expected clean marker retained with codex_review_state_incomplete=true, got %+v", st2.Watch)
+	}
+}

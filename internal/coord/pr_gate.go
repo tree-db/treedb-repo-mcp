@@ -214,6 +214,11 @@ type prGateSubscriberKey struct {
 	sessionLower string
 }
 
+type prGateCodexMarkerMeta struct {
+	updatedAt string
+	id        string
+}
+
 type prGateCommentsCache struct {
 	valid           bool
 	headSHA         string
@@ -222,6 +227,7 @@ type prGateCommentsCache struct {
 	fingerprint     string
 	codexState      string
 	codexHeadSHA    string
+	codexMarkerMeta prGateCodexMarkerMeta
 	codexIncomplete bool
 }
 
@@ -237,6 +243,7 @@ type prGateWatchEntry struct {
 	hasState         bool
 	terminalNotified bool
 	lastState        PRGateState
+	codexMarkerMeta  prGateCodexMarkerMeta
 	commentsCache    prGateCommentsCache
 	lastError        string
 	createdAt        int64
@@ -1676,15 +1683,26 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 					}
 				}
 			}
-			// Do not falsely transition a known current-head Codex state to "none"
-			// when backward comment pagination found zero matching current-head markers;
-			// preserve any newer matching marker actually returned on page 0+.
-			if st.CodexReviewStateIncomplete && st.CodexReviewHeadSHA == "" && entry.hasState &&
+			// Do not falsely revert a known current-head Codex state to "none" or
+			// to an older marker when backward comment pagination is incomplete.
+			newCodexMeta := batchRes.codexMarkers[key]
+			if st.CodexReviewStateIncomplete && entry.hasState &&
 				entry.lastState.HeadSHA == st.HeadSHA &&
 				entry.lastState.CodexReviewState != "" &&
 				entry.lastState.CodexReviewState != "none" {
-				st.CodexReviewState = entry.lastState.CodexReviewState
-				st.CodexReviewHeadSHA = entry.lastState.CodexReviewHeadSHA
+				prevMeta := entry.codexMarkerMeta
+				keepPrev := st.CodexReviewHeadSHA == ""
+				if !keepPrev && prevMeta.updatedAt != "" {
+					if newCodexMeta.updatedAt == "" || newCodexMeta.updatedAt < prevMeta.updatedAt ||
+						(newCodexMeta.updatedAt == prevMeta.updatedAt && prevMeta.id != "" && newCodexMeta.id != "" && newCodexMeta.id < prevMeta.id) {
+						keepPrev = true
+					}
+				}
+				if keepPrev {
+					st.CodexReviewState = entry.lastState.CodexReviewState
+					st.CodexReviewHeadSHA = entry.lastState.CodexReviewHeadSHA
+					newCodexMeta = prevMeta
+				}
 			}
 			st.PolledAt = now.Format(time.RFC3339)
 			st.PolledAtUnix = now.Unix()
@@ -1717,6 +1735,11 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 					}
 				}
 				if !hasSubstantive {
+					entry.lastState = st
+					if st.CodexReviewHeadSHA != "" {
+						entry.codexMarkerMeta = newCodexMeta
+					}
+					entry.updatedAt = now.Unix()
 					continue
 				}
 			}
@@ -1735,6 +1758,11 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 				entry.terminalNotified = true
 			}
 			entry.lastState = st
+			if st.CodexReviewHeadSHA != "" {
+				entry.codexMarkerMeta = newCodexMeta
+			} else {
+				entry.codexMarkerMeta = prGateCodexMarkerMeta{}
+			}
 			entry.hasState = true
 			if cc, ok := batchRes.commentsCaches[key]; ok && cc.valid {
 				entry.commentsCache = cc
@@ -1971,6 +1999,7 @@ type prGateBatchResult struct {
 	rl              prGateRateLimitInfo
 	failedTargets   map[string]string
 	commentsCaches  map[string]prGateCommentsCache
+	codexMarkers    map[string]prGateCodexMarkerMeta
 	firstSkippedKey string
 	globalErr       string
 }
@@ -2109,8 +2138,15 @@ func (w *PRGateWatcher) executeChunkWithSplit(
 		rl:              left.rl,
 		failedTargets:   make(map[string]string, len(left.failedTargets)+len(right.failedTargets)+len(chunk)),
 		commentsCaches:  make(map[string]prGateCommentsCache, len(left.commentsCaches)+len(right.commentsCaches)),
+		codexMarkers:    make(map[string]prGateCodexMarkerMeta, len(left.codexMarkers)+len(right.codexMarkers)),
 		firstSkippedKey: left.firstSkippedKey,
 		globalErr:       left.globalErr,
+	}
+	for k, v := range left.codexMarkers {
+		merged.codexMarkers[k] = v
+	}
+	for k, v := range right.codexMarkers {
+		merged.codexMarkers[k] = v
 	}
 	if merged.firstSkippedKey == "" {
 		merged.firstSkippedKey = right.firstSkippedKey
@@ -2220,6 +2256,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 		rl:             rl,
 		failedTargets:  make(map[string]string),
 		commentsCaches: make(map[string]prGateCommentsCache),
+		codexMarkers:   make(map[string]prGateCodexMarkerMeta),
 	}
 	const (
 		prGateFieldThreads uint8 = 1 << iota
@@ -2289,6 +2326,9 @@ func (w *PRGateWatcher) executeBatchQuery(
 	// an earlier pagination failure never leaves later truncated connections looking complete.
 	for i := range states {
 		p := pages[i]
+		if states[i].CodexReviewHeadSHA != "" {
+			res.codexMarkers[p.target.key] = p.codexMarkerMeta
+		}
 		if mask := failedFields[p.target.key]; mask != 0 {
 			if mask&prGateFieldThreads != 0 {
 				states[i].UnresolvedThreadsIncomplete = true
@@ -2333,18 +2373,12 @@ func (w *PRGateWatcher) executeBatchQuery(
 			if pageRL.observed {
 				res.rl = pageRL
 			}
+			states[i].UnresolvedThreads += extra
 			if pageErr != nil {
-				var rlErr *PRGateRateLimitError
-				if errors.As(pageErr, &rlErr) {
-					states[i].UnresolvedThreadsIncomplete = true
-					res.failedTargets[p.target.key] = pageErr.Error()
-					continue
-				}
 				states[i].UnresolvedThreadsIncomplete = true
 				res.failedTargets[p.target.key] = pageErr.Error()
 				continue
 			}
-			states[i].UnresolvedThreads += extra
 			states[i].UnresolvedThreadsIncomplete = incomplete
 		}
 		if p.checksHasNext && p.checksCursor != "" {
@@ -2380,6 +2414,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 				if cache.codexHeadSHA != "" {
 					states[i].CodexReviewState = cache.codexState
 					states[i].CodexReviewHeadSHA = cache.codexHeadSHA
+					res.codexMarkers[p.target.key] = cache.codexMarkerMeta
 				}
 				states[i].CodexReviewStateIncomplete = cache.codexIncomplete
 				res.commentsCaches[p.target.key] = cache
@@ -2393,7 +2428,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 				}
 				continue
 			}
-			cState, cHead, pageRL, incomplete, pageErr := w.fetchEarlierCodexReviewComment(
+			cState, cHead, cMeta, pageRL, incomplete, pageErr := w.fetchEarlierCodexReviewComment(
 				ctx, endpoint, client, token, gov, p.target, states[i].HeadSHA, p.commentsCursor, p.comments,
 			)
 			if pageRL.observed {
@@ -2402,6 +2437,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 			if cHead != "" {
 				states[i].CodexReviewState = cState
 				states[i].CodexReviewHeadSHA = cHead
+				res.codexMarkers[p.target.key] = cMeta
 			}
 			if pageErr != nil {
 				states[i].CodexReviewStateIncomplete = true
@@ -2418,6 +2454,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 					fingerprint:     p.commentsFP,
 					codexState:      states[i].CodexReviewState,
 					codexHeadSHA:    states[i].CodexReviewHeadSHA,
+					codexMarkerMeta: res.codexMarkers[p.target.key],
 					codexIncomplete: incomplete,
 				}
 			}
@@ -2430,6 +2467,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 				fingerprint:     p.commentsFP,
 				codexState:      states[i].CodexReviewState,
 				codexHeadSHA:    states[i].CodexReviewHeadSHA,
+				codexMarkerMeta: res.codexMarkers[p.target.key],
 				codexIncomplete: false,
 			}
 		}
@@ -2458,6 +2496,7 @@ type prGateNodePageState struct {
 	commentsTotal     int
 	commentsFP        string
 	comments          []prGateComment
+	codexMarkerMeta   prGateCodexMarkerMeta
 	pendingSet        map[string]struct{}
 	failedSet         map[string]struct{}
 }
@@ -2796,7 +2835,7 @@ func (w *PRGateWatcher) fetchEarlierCodexReviewComment(
 	headSHA string,
 	startCursor string,
 	initialComments []prGateComment,
-) (string, string, prGateRateLimitInfo, bool, error) {
+) (string, string, prGateCodexMarkerMeta, prGateRateLimitInfo, bool, error) {
 	allComments := make([]prGateComment, 0, len(initialComments))
 	// Give page 0 comments higher tie-break order than older pages walked backward.
 	baseOrder := maxPRGateThreadPages * 100
@@ -2807,22 +2846,22 @@ func (w *PRGateWatcher) fetchEarlierCodexReviewComment(
 	cursor := startCursor
 	var rl prGateRateLimitInfo
 	query := fmt.Sprintf(
-		"query($cursor: String!) { rateLimit { limit remaining resetAt } repository(owner: %q, name: %q) { pullRequest(number: %d) { comments(last: 30, before: $cursor) { pageInfo { hasPreviousPage startCursor } nodes { author { login } body createdAt updatedAt } } } } }",
+		"query($cursor: String!) { rateLimit { limit remaining resetAt } repository(owner: %q, name: %q) { pullRequest(number: %d) { comments(last: 30, before: $cursor) { pageInfo { hasPreviousPage startCursor } nodes { id author { login } body createdAt updatedAt } } } } }",
 		target.owner, target.name, target.pr,
 	)
 
 	for page := 1; page < maxPRGateThreadPages; page++ {
 		if page > 1 && !w.canContinuePagination(rl) {
-			bestState, bestHead := parseCodexReviewStateFromComments(allComments, headSHA)
-			return bestState, bestHead, rl, true, errors.New("pr_gate: comments pagination stopped due to quota exhaustion or backoff")
+			bestState, bestHead, bestMeta := parseCodexReviewStateFromCommentsMeta(allComments, headSHA)
+			return bestState, bestHead, bestMeta, rl, true, errors.New("pr_gate: comments pagination stopped due to quota exhaustion or backoff")
 		}
 		dataRaw, pageRL, err := w.postPRGateGraphQLPage(ctx, endpoint, client, token, gov, query, cursor, "comments")
 		if pageRL.observed {
 			rl = pageRL
 		}
 		if err != nil {
-			bestState, bestHead := parseCodexReviewStateFromComments(allComments, headSHA)
-			return bestState, bestHead, rl, true, err
+			bestState, bestHead, bestMeta := parseCodexReviewStateFromCommentsMeta(allComments, headSHA)
+			return bestState, bestHead, bestMeta, rl, true, err
 		}
 		decodedConn := false
 		var pageComments []prGateComment
@@ -2848,8 +2887,8 @@ func (w *PRGateWatcher) fetchEarlierCodexReviewComment(
 			return nil
 		})
 		if !decodedConn {
-			bestState, bestHead := parseCodexReviewStateFromComments(allComments, headSHA)
-			return bestState, bestHead, rl, true, errors.New("pr_gate: comments page missing comments connection")
+			bestState, bestHead, bestMeta := parseCodexReviewStateFromCommentsMeta(allComments, headSHA)
+			return bestState, bestHead, bestMeta, rl, true, errors.New("pr_gate: comments page missing comments connection")
 		}
 		pageBase := (maxPRGateThreadPages - page) * 100
 		for _, c := range pageComments {
@@ -2857,13 +2896,13 @@ func (w *PRGateWatcher) fetchEarlierCodexReviewComment(
 			allComments = append(allComments, c)
 		}
 		if !hasPrev || prevCursor == "" {
-			bestState, bestHead := parseCodexReviewStateFromComments(allComments, headSHA)
-			return bestState, bestHead, rl, false, nil
+			bestState, bestHead, bestMeta := parseCodexReviewStateFromCommentsMeta(allComments, headSHA)
+			return bestState, bestHead, bestMeta, rl, false, nil
 		}
 		cursor = prevCursor
 	}
-	bestState, bestHead := parseCodexReviewStateFromComments(allComments, headSHA)
-	return bestState, bestHead, rl, true, nil
+	bestState, bestHead, bestMeta := parseCodexReviewStateFromCommentsMeta(allComments, headSHA)
+	return bestState, bestHead, bestMeta, rl, true, nil
 }
 
 func parsePRGateBatchData(data []byte, aliases []prGateAliasMap) ([]PRGateState, prGateRateLimitInfo, []prGateNodePageState) {
@@ -3007,9 +3046,10 @@ func parsePRGateNode(target prGateTarget, prVal []byte) (PRGateState, prGateNode
 		st.RollupState = "NONE"
 	}
 
-	codexState, codexHead := parseCodexReviewStateFromComments(comments, st.HeadSHA)
+	codexState, codexHead, codexMeta := parseCodexReviewStateFromCommentsMeta(comments, st.HeadSHA)
 	st.CodexReviewState = codexState
 	st.CodexReviewHeadSHA = codexHead
+	pages.codexMarkerMeta = codexMeta
 	return st, pages
 }
 
@@ -3420,10 +3460,16 @@ func parseStructuredCodexReviewState(body string) (commitSHA, state string, ok b
 }
 
 func parseCodexReviewStateFromComments(comments []prGateComment, headSHA string) (state, reviewHead string) {
+	st, hd, _ := parseCodexReviewStateFromCommentsMeta(comments, headSHA)
+	return st, hd
+}
+
+func parseCodexReviewStateFromCommentsMeta(comments []prGateComment, headSHA string) (state, reviewHead string, meta prGateCodexMarkerMeta) {
 	wantHead := strings.ToLower(strings.TrimSpace(headSHA))
 	bestState := "none"
 	bestHead := ""
 	bestTS := ""
+	bestID := ""
 	bestOrder := -1
 	for _, c := range comments {
 		if !strings.Contains(c.body, "codex-review-state:v1") {
@@ -3443,14 +3489,15 @@ func parseCodexReviewStateFromComments(comments []prGateComment, headSHA string)
 		if ts == "" {
 			ts = strings.TrimSpace(c.createdAt)
 		}
-		if bestOrder < 0 || ts > bestTS || (ts == bestTS && c.order > bestOrder) {
+		if bestOrder < 0 || ts > bestTS || (ts == bestTS && (c.order > bestOrder || (c.order == bestOrder && c.id > bestID))) {
 			bestState = st
 			bestHead = sha
 			bestTS = ts
+			bestID = c.id
 			bestOrder = c.order
 		}
 	}
-	return bestState, bestHead
+	return bestState, bestHead, prGateCodexMarkerMeta{updatedAt: bestTS, id: bestID}
 }
 
 func firstCheckSetDiff(prev, next []string, addedPrefix, removedPrefix string) []string {
