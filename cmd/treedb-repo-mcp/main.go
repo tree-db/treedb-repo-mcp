@@ -559,6 +559,8 @@ func runCLI(args []string) int {
 		err = runBugReport(args)
 	case "feedback":
 		err = runFeedback(args)
+	case "service":
+		err = runServiceCommand(args)
 	case "sync":
 		err = runSync(args)
 	case "daemon":
