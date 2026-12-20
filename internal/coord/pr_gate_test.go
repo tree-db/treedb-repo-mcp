@@ -890,3 +890,392 @@ func TestPRGateWatcher_PaginatesReviewThreadsWhenHasNextPage(t *testing.T) {
 		t.Fatalf("expected #102 unresolved_threads=1 complete, got %+v", st102.Watch.LastState)
 	}
 }
+
+func TestPRGateWatcher_PartialGraphQLErrorsPreserveState(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var poll atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := poll.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":           101,
+							"state":            "OPEN",
+							"headRefOid":       "1111111111111111111111111111111111111111",
+							"mergeStateStatus": "CLEAN",
+							"reviewThreads":    map[string]any{"nodes": []any{map[string]any{"isResolved": false}, map[string]any{"isResolved": false}}},
+						},
+						"p1": map[string]any{
+							"number":           102,
+							"state":            "OPEN",
+							"headRefOid":       "2222222222222222222222222222222222222222",
+							"mergeStateStatus": "CLEAN",
+							"reviewThreads":    map[string]any{"nodes": []any{}},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Poll 2: PR 101 has a partial GraphQL error on reviewThreads (returning empty nodes);
+		// PR 102 is healthy and advances to mergeStateStatus=BLOCKED.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"errors": []any{
+				map[string]any{
+					"message": "timeout resolving reviewThreads",
+					"path":    []string{"r0", "p0", "reviewThreads"},
+				},
+			},
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":           101,
+						"state":            "OPEN",
+						"headRefOid":       "1111111111111111111111111111111111111111",
+						"mergeStateStatus": "CLEAN",
+						"reviewThreads":    nil,
+					},
+					"p1": map[string]any{
+						"number":           102,
+						"state":            "OPEN",
+						"headRefOid":       "2222222222222222222222222222222222222222",
+						"mergeStateStatus": "BLOCKED",
+						"reviewThreads":    map[string]any{"nodes": []any{}},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	sub, unsub, err := svc.SubscribeMessages("agent-partial", "watch", "session-part-0001", "", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 101, AgentID: "agent-partial", SessionID: "session-part-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 102, AgentID: "agent-partial", SessionID: "session-part-0001"})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	_ = drainSub(sub.Ch)
+
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected partial GraphQL error on Poll 2")
+	}
+
+	// PR 101 must retain its prior valid unresolved_threads=2 and surface last_error.
+	st101, _ := w.Status("tree-db/treedb-repo-mcp", 101)
+	if st101.Watch == nil || st101.Watch.LastState == nil || st101.Watch.LastState.UnresolvedThreads != 2 {
+		t.Fatalf("expected #101 prior unresolved_threads=2 preserved, got %+v", st101.Watch)
+	}
+	if !strings.Contains(st101.Watch.LastError, "timeout resolving reviewThreads") {
+		t.Fatalf("expected #101 last_error populated, got %q", st101.Watch.LastError)
+	}
+	// PR 102 must still advance cleanly and emit 1 notification (none for #101).
+	st102, _ := w.Status("tree-db/treedb-repo-mcp", 102)
+	if st102.Watch == nil || st102.Watch.LastState == nil || st102.Watch.LastState.MergeStateStatus != "BLOCKED" || st102.Watch.LastError != "" {
+		t.Fatalf("expected #102 updated cleanly to BLOCKED, got %+v", st102.Watch)
+	}
+	msgs := drainSub(sub.Ch)
+	if len(msgs) != 1 || !strings.Contains(msgs[0].Body, `"pr":102`) {
+		t.Fatalf("expected exactly 1 transition message for #102 only, got %+v", msgs)
+	}
+	if !strings.Contains(st101.LastError, "timeout resolving reviewThreads") {
+		t.Fatalf("expected top-level status last_error set, got %q", st101.LastError)
+	}
+}
+
+func TestPRGateWatcher_StopsChunkLoopOnQuotaExhaustion(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 7, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		// Chunk 0 reports remaining=0 with future resetAt.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"rateLimit": map[string]any{
+					"limit":     5000,
+					"remaining": 0,
+					"resetAt":   curNow.Add(15 * time.Minute).Format(time.RFC3339),
+				},
+				"r0": map[string]any{
+					"p0": map[string]any{"number": 1, "state": "OPEN", "headRefOid": "1111111111111111111111111111111111111111"},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+		ChunkSize:  1,
+		NowFn:      nowFn,
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "agent-q", SessionID: "session-quota-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 2, AgentID: "agent-q", SessionID: "session-quota-0001"})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected chunk loop to stop after chunk 0 exhausted quota (1 request), got %d", got)
+	}
+}
+
+func TestPRGateWatcher_RetriesFailedNotificationWithoutDroppingTerminalWatch(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var state atomic.Value
+	state.Store("MERGED")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     99,
+						"state":      state.Load().(string),
+						"headRefOid": "1111111111111111111111111111111111111111",
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	var attempts atomic.Int32
+	var delivered atomic.Int32
+	w.sendNotifyFn = func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error {
+		if attempts.Add(1) == 1 {
+			return io.ErrUnexpectedEOF // transient store failure on first attempt
+		}
+		delivered.Add(1)
+		return nil
+	}
+
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 99, AgentID: "agent-retry", SessionID: "session-retry-0001"})
+
+	// Poll 1: PR #99 is MERGED (watch expires), first delivery attempt fails -> retained in pending queue.
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	if delivered.Load() != 0 || attempts.Load() != 1 {
+		t.Fatalf("expected 1 failed attempt and 0 delivered, got attempts=%d delivered=%d", attempts.Load(), delivered.Load())
+	}
+
+	// Poll 2: even with 0 active watches left, pending terminal notification retries and delivers cleanly.
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	if delivered.Load() != 1 || attempts.Load() != 2 {
+		t.Fatalf("expected retry to succeed (attempts=2, delivered=1), got attempts=%d delivered=%d", attempts.Load(), delivered.Load())
+	}
+
+	// Poll 3: already delivered -> no duplicate retry.
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 3: %v", err)
+	}
+	if delivered.Load() != 1 || attempts.Load() != 2 {
+		t.Fatalf("expected no duplicate retry after delivery, got attempts=%d delivered=%d", attempts.Load(), delivered.Load())
+	}
+}
+
+func TestPRGateWatcher_PaginatesCheckContextsWhenHasNextPage(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var gqlHits atomic.Int32
+	var sawCursor atomic.Value
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit := gqlHits.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Variables map[string]string `json:"variables"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if hit == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     201,
+							"state":      "OPEN",
+							"headRefOid": "1111111111111111111111111111111111111111",
+							"commits": map[string]any{
+								"nodes": []any{
+									map[string]any{
+										"commit": map[string]any{
+											"oid": "1111111111111111111111111111111111111111",
+											"statusCheckRollup": map[string]any{
+												"state": "FAILURE",
+												"contexts": map[string]any{
+													"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "chk-cursor-2"},
+													"nodes": []any{
+														map[string]any{"__typename": "CheckRun", "name": "check-page-1-ok", "status": "COMPLETED", "conclusion": "SUCCESS"},
+														map[string]any{"__typename": "CheckRun", "name": "check-page-1-fail", "status": "COMPLETED", "conclusion": "FAILURE"},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		sawCursor.Store(req.Variables["cursor"])
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"pullRequest": map[string]any{
+						"commits": map[string]any{
+							"nodes": []any{
+								map[string]any{
+									"commit": map[string]any{
+										"statusCheckRollup": map[string]any{
+											"contexts": map[string]any{
+												"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+												"nodes": []any{
+													map[string]any{"__typename": "CheckRun", "name": "check-page-2-fail", "status": "COMPLETED", "conclusion": "FAILURE"},
+													map[string]any{"__typename": "StatusContext", "context": "ci/page-2-pending", "state": "PENDING"},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 201, AgentID: "agent-c", SessionID: "session-chk-0001"})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if gqlHits.Load() != 2 {
+		t.Fatalf("expected 2 queries (batch + checkContexts page 2), got %d", gqlHits.Load())
+	}
+	if cur, _ := sawCursor.Load().(string); cur != "chk-cursor-2" {
+		t.Fatalf("expected check cursor=chk-cursor-2, got %q", cur)
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 201)
+	ls := st.Watch.LastState
+	if ls == nil || ls.ChecksIncomplete {
+		t.Fatalf("expected complete paginated checks, got %+v", ls)
+	}
+	if len(ls.FailedChecks) != 2 || ls.FailedChecks[0] != "check-page-1-fail" || ls.FailedChecks[1] != "check-page-2-fail" {
+		t.Fatalf("unexpected FailedChecks: %+v", ls.FailedChecks)
+	}
+	if len(ls.PendingChecks) != 1 || ls.PendingChecks[0] != "ci/page-2-pending" {
+		t.Fatalf("unexpected PendingChecks: %+v", ls.PendingChecks)
+	}
+}
+
+func TestPRGateWatcher_ThreadPageErrorMarksIncomplete(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var gqlHits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit := gqlHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if hit == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     301,
+							"state":      "OPEN",
+							"headRefOid": "1111111111111111111111111111111111111111",
+							"reviewThreads": map[string]any{
+								"totalCount": 120,
+								"pageInfo":   map[string]any{"hasNextPage": true, "endCursor": "t-cursor-2"},
+								"nodes":      []any{map[string]any{"isResolved": true}},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Partial GraphQL error with populated rateLimit and null repository.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"errors": []any{map[string]any{"message": "thread page unavailable"}},
+			"data": map[string]any{
+				"rateLimit":  map[string]any{"limit": 5000, "remaining": 4900, "resetAt": time.Now().UTC().Add(30 * time.Minute).Format(time.RFC3339)},
+				"repository": nil,
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 301, AgentID: "agent-t", SessionID: "session-tpage-0001"})
+
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected error when follow-up reviewThreads page fails with partial GraphQL error")
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 301)
+	if st.Watch == nil || st.Watch.LastState == nil || !st.Watch.LastState.UnresolvedThreadsIncomplete {
+		t.Fatalf("expected unresolved_threads_incomplete=true when follow-up page fails, got %+v", st.Watch)
+	}
+	if !strings.Contains(st.Watch.LastError, "thread page unavailable") {
+		t.Fatalf("expected watch last_error to report thread page error, got %q", st.Watch.LastError)
+	}
+}
