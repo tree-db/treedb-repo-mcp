@@ -288,6 +288,7 @@ type prGatePendingItem struct {
 	published        bool
 	markersPersisted bool
 	flushed          bool
+	pendingVerify    bool
 	migratedFromSwap bool
 	pendingMarkerRec *MessageRecord
 	deliveredSvc     *Service
@@ -1170,7 +1171,7 @@ func (w *PRGateWatcher) canContinuePagination(rl prGateRateLimitInfo) bool {
 }
 
 func isMarkerRepairItem(item prGatePendingItem) bool {
-	return item.inserted && item.published && (!item.markersPersisted || !item.flushed) && item.msgID != ""
+	return item.inserted && item.published && (!item.markersPersisted || !item.flushed || item.pendingVerify) && item.msgID != ""
 }
 
 func (w *PRGateWatcher) shouldDropNonterminalBeforeSend(item *prGatePendingItem) bool {
@@ -1270,6 +1271,7 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 				g.item.published = false
 				g.item.markersPersisted = false
 				g.item.flushed = false
+				g.item.pendingVerify = false
 				g.item.migratedFromSwap = true
 				g.item.deliveredSvc = nil
 				g.item.attempts++
@@ -1281,9 +1283,11 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 			}
 			if curErr != nil {
 				// Transient provider error after insert/publish/markers/flush all
-				// succeeded on svc; preserve deliveredSvc/msgID/flags so retry does
-				// not duplicate the message on svc while still detecting a real swap.
+				// succeeded on svc; keep pendingVerify set so enqueueRetryItemLocked
+				// retains this item in pendingMarkerRepairs even when deliveredSeq
+				// already equals stateSeq from an earlier repair attempt.
 				g.item.flushed = true
+				g.item.pendingVerify = true
 				g.item.attempts++
 				if g.item.attempts < maxPRGateNotifyAttempts {
 					failed = append(failed, g.item)
@@ -1292,6 +1296,7 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 				continue
 			}
 			g.item.flushed = true
+			g.item.pendingVerify = false
 			delivered = append(delivered, g.item)
 		}
 	}
@@ -4315,6 +4320,7 @@ func (w *PRGateWatcher) deliverNotificationItemEx(
 		item.published = false
 		item.markersPersisted = false
 		item.flushed = false
+		item.pendingVerify = false
 		item.migratedFromSwap = true
 		item.deliveredSvc = nil
 	}

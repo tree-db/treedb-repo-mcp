@@ -349,6 +349,7 @@ type Service struct {
 	manager              *collections.CollectionManager
 	flushFn              func() error
 	prGatePutMarkerFn    func(key, raw []byte) error
+	markDeliveredPutFn   func(key, raw []byte) error
 	waitBeforeClaimFn    func()
 	waitAfterInboxFn     func()
 	pendingLiveDelivered map[string]liveDeliveryMarker

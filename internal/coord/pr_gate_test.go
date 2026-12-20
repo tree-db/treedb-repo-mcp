@@ -10108,3 +10108,142 @@ func TestWaitForMessages_RetainsLiveArrivalWhenInboxClaimLosesRace(t *testing.T)
 		t.Fatalf("expected immediate return without waiting for timeout, took %s", elapsed)
 	}
 }
+
+func TestPRGateWatcher_PostRepairTransientProviderErrorMigratesToReplacementStore(t *testing.T) {
+	svcA, cleanupA := openTestCoord(t)
+	defer cleanupA()
+	svcB, cleanupB := openTestCoord(t)
+	defer cleanupB()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-prv-0001"
+
+	origFlushA := svcA.flushFn
+	var failFlushOnce atomic.Bool
+	failFlushOnce.Store(true)
+	svcA.flushFn = func() error {
+		if failFlushOnce.CompareAndSwap(true, false) {
+			return errors.New("injected initial flush failure on svcA")
+		}
+		if origFlushA != nil {
+			return origFlushA()
+		}
+		return svcA.flushManagerAllWithRetry()
+	}
+
+	var curMu sync.Mutex
+	curSvc := svcA
+	var transientErr atomic.Bool
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		CoordProvider: func() (*Service, error) {
+			curMu.Lock()
+			defer curMu.Unlock()
+			if transientErr.CompareAndSwap(true, false) {
+				return nil, errors.New("transient post-repair provider failure")
+			}
+			return curSvc, nil
+		},
+	})
+
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1110, AgentID: "agent-prv", SessionID: sessID})
+	w.mu.Lock()
+	entry := w.watches[repo+"#1110"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-prv", sessionLower: sessID}]
+	items := w.makePendingItems(time.Now(), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1110, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Attempt 1: insert + publish succeed on svcA, flush fails (deliveredSeq == stateSeq).
+	w.deliverImmediate(ctx, items)
+
+	// Attempt 2: repair flush succeeds on svcA, post-flush activeService() fails transiently.
+	// pendingVerify MUST keep the item in pendingMarkerRepairs!
+	transientErr.Store(true)
+	w.flushPendingNotifications(ctx)
+	w.mu.Lock()
+	repairs := len(w.pendingMarkerRepairs)
+	w.mu.Unlock()
+	if repairs != 1 {
+		t.Fatalf("expected item retained in pendingMarkerRepairs for post-repair verification, got %d", repairs)
+	}
+
+	// Attempt 3: provider now returns replacement store svcB -> MUST migrate and deliver!
+	curMu.Lock()
+	curSvc = svcB
+	curMu.Unlock()
+	w.flushPendingNotifications(ctx)
+
+	inbB, err := svcB.Inbox(ctx, InboxOptions{AgentID: "agent-prv", SessionID: sessID})
+	if err != nil {
+		t.Fatalf("svcB.Inbox: %v", err)
+	}
+	if inbB.UnreadCount != 1 {
+		t.Fatalf("expected notification migrated and delivered on svcB, got %d messages", inbB.UnreadCount)
+	}
+}
+
+func TestWaitForMessages_LiveClaimWriteFailureReturnsMessageWithoutTimeout(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-lcf-0001"
+	ctx := context.Background()
+
+	var putAttempts atomic.Int32
+	svc.markDeliveredPutFn = func(key, raw []byte) error {
+		putAttempts.Add(1)
+		return errors.New("injected claim marker write failure")
+	}
+
+	waitDone := make(chan WaitMessagesResult, 1)
+	waitErrCh := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID:       "agent-lcf",
+			SessionID:     sessID,
+			Repo:          repo,
+			Transport:     "mcp-wait",
+			Limit:         1,
+			MarkDelivered: true,
+			Timeout:       2 * time.Second,
+		})
+		waitErrCh <- wErr
+		waitDone <- res
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for svc.broker.StreamCount("agent-lcf") == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if svc.broker.StreamCount("agent-lcf") == 0 {
+		t.Fatal("timed out waiting for WaitForMessages subscriber")
+	}
+
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-lcf",
+		ToAgentID:   "agent-lcf",
+		Repo:        repo,
+		Subject:     "live write fail",
+		Body:        "must still be returned",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	wRes := <-waitDone
+	elapsed := time.Since(start)
+	if wErr := <-waitErrCh; wErr != nil {
+		t.Fatalf("WaitForMessages: %v", wErr)
+	}
+	if wRes.TimedOut || len(wRes.Messages) != 1 || wRes.Messages[0].ID != msg.ID {
+		t.Fatalf("expected live message %s returned despite claim write failure, got %+v", msg.ID, wRes)
+	}
+	if putAttempts.Load() < 2 {
+		t.Fatalf("expected bounded retry of incomplete claim, got %d attempt(s)", putAttempts.Load())
+	}
+	if elapsed > time.Second {
+		t.Fatalf("expected immediate return without waiting for timeout, took %s", elapsed)
+	}
+}

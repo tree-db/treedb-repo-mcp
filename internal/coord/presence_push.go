@@ -2619,7 +2619,19 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 			for _, m := range filtered {
 				ids = append(ids, m.ID)
 			}
-			claimed, _ := s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
+			claimed, complete := s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
+			if !complete {
+				claimed, complete = s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
+			}
+			if !complete {
+				// Storage failure during claim: return selected messages (matching
+				// the pre-claim contract) rather than blocking to timeout.
+				return WaitMessagesResult{
+					AgentID:  aid,
+					Messages: filtered,
+					Pushed:   pushed,
+				}, nil
+			}
 			if len(claimed) == 0 {
 				// Another concurrent consumer claimed the returned batch between
 				// Inbox and claim; retry Inbox to pick up any older undelivered rows.
@@ -2740,7 +2752,19 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 			for _, m := range msgs {
 				ids = append(ids, m.ID)
 			}
-			claimed, _ := s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
+			claimed, complete := s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
+			if !complete {
+				claimed, complete = s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
+			}
+			if !complete {
+				// Storage failure during claim: return received messages rather
+				// than discarding them from sub.Ch and blocking to timeout.
+				return WaitMessagesResult{
+					AgentID:  aid,
+					Messages: msgs,
+					Pushed:   true,
+				}, nil
+			}
 			if len(claimed) == 0 {
 				continue
 			}
@@ -3023,7 +3047,13 @@ func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, mes
 					complete = false
 					continue
 				}
-				if pErr := s.putDoc(s.msgCol, []byte(id), updated); pErr != nil {
+				var pErr error
+				if s.markDeliveredPutFn != nil {
+					pErr = s.markDeliveredPutFn([]byte(id), updated)
+				} else {
+					pErr = s.putDoc(s.msgCol, []byte(id), updated)
+				}
+				if pErr != nil {
 					complete = false
 					continue
 				}
