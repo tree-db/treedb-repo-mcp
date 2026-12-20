@@ -14212,3 +14212,165 @@ func TestWaitForMessages_CursorBarrierWaitsForCompetingEarlierClaim(t *testing.T
 		t.Fatalf("expected waiter 1 to receive restored msgA (%s) first without skipping, got %+v", msgA.ID, res1)
 	}
 }
+
+func TestWaitForMessages_WatchTransportDefersMarkerUntilClaim(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-wtd"
+	const sessID = "session-wtd-0001"
+	ctx := context.Background()
+
+	enteredLiveRecv := make(chan struct{})
+	var liveOnce atomic.Bool
+	liveOnce.Store(true)
+	svc.waitBeforeLiveRecvFn = func() {
+		if liveOnce.CompareAndSwap(true, false) {
+			close(enteredLiveRecv)
+		}
+	}
+
+	resCh := make(chan WaitMessagesResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID: agentID, SessionID: sessID, Repo: repo,
+			Transport: "watch", Limit: 1, MarkDelivered: true, Timeout: 2 * time.Second,
+		})
+		errCh <- wErr
+		resCh <- res
+	}()
+
+	select {
+	case <-enteredLiveRecv:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watch-transport WaitForMessages to enter live receive")
+	}
+
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-wtd", ToAgentID: agentID, Repo: repo, Subject: "live-watch", Body: "body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	var res WaitMessagesResult
+	select {
+	case res = <-resCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watch-transport WaitForMessages result")
+	}
+	if wErr := <-errCh; wErr != nil {
+		t.Fatalf("WaitForMessages: %v", wErr)
+	}
+	if res.TimedOut || !res.Pushed || len(res.Messages) != 1 || res.Messages[0].ID != msg.ID {
+		t.Fatalf("expected watch-transport WaitForMessages to claim and return live msg %s (Pushed=true), got %+v", msg.ID, res)
+	}
+}
+
+func TestWaitForMessages_CursorReconcilesLiveArrivalWithDroppedBurstMessage(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-cdb"
+	const sessID = "session-cdb-0001"
+	ctx := context.Background()
+
+	seed, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-cdb", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	// Synchronize a cursor-based WaitForMessages right after its empty initial
+	// Inbox check (about to block on sub.Ch).
+	enteredLiveRecv := make(chan struct{})
+	var liveOnce atomic.Bool
+	liveOnce.Store(true)
+	svc.waitBeforeLiveRecvFn = func() {
+		if liveOnce.CompareAndSwap(true, false) {
+			close(enteredLiveRecv)
+		}
+	}
+
+	resCh := make(chan WaitMessagesResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: seed.ID,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 2 * time.Second,
+		})
+		errCh <- wErr
+		resCh <- res
+	}()
+
+	select {
+	case <-enteredLiveRecv:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cursor WaitForMessages to enter live receive")
+	}
+
+	// Persist dropped message #33 directly in TreeDB (simulating it being dropped
+	// when sub.Ch was full), then send #34 live onto sub.Ch.
+	now := time.Now().UTC()
+	dropped33ID := newID("msg", now)
+	dropped33Rec := MessageRecord{
+		ID:          dropped33ID,
+		FromAgentID: "sender-cdb",
+		ToAgentID:   agentID,
+		ToSessionID: sessID,
+		Repo:        repo,
+		Subject:     "dropped-33",
+		Body:        "dropped-when-buffer-full",
+		CreatedAt:   now.Unix(),
+		ExpiresAt:   now.Add(24 * time.Hour).Unix(),
+	}
+	dropped33Rec.RepoLower = strings.ToLower(repo)
+	populateMessageLowerFields(&dropped33Rec)
+	raw33, mErr := json.Marshal(dropped33Rec)
+	if mErr != nil {
+		t.Fatalf("marshal dropped33: %v", mErr)
+	}
+	svc.mu.Lock()
+	pErr := svc.putDoc(svc.msgCol, []byte(dropped33ID), raw33)
+	svc.mu.Unlock()
+	if pErr != nil {
+		t.Fatalf("putDoc dropped33: %v", pErr)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	live34, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-cdb", ToAgentID: agentID, Repo: repo, Subject: "live-34", Body: "live-34",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage live34: %v", err)
+	}
+
+	// Waiter wakes on live #34 from sub.Ch, MUST reconcile against the ordered
+	// durable inbox instead of claiming #34, and return dropped #33 first!
+	var got1 WaitMessagesResult
+	select {
+	case got1 = <-resCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WaitForMessages result")
+	}
+	if wErr := <-errCh; wErr != nil {
+		t.Fatalf("WaitForMessages 1: %v", wErr)
+	}
+	if got1.TimedOut || len(got1.Messages) != 1 || got1.Messages[0].ID != dropped33ID {
+		t.Fatalf("expected dropped #33 (%s) before live #34 (%s), got %+v", dropped33ID, live34.ID, got1)
+	}
+
+	// Advancing the cursor to #33 then returns live #34.
+	got2, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: dropped33ID,
+		Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: time.Second,
+	})
+	if err != nil || got2.TimedOut || len(got2.Messages) != 1 || got2.Messages[0].ID != live34.ID {
+		t.Fatalf("expected live #34 (%s) after #33, got err=%v res=%+v", live34.ID, err, got2)
+	}
+}

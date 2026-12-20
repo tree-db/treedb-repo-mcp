@@ -2558,13 +2558,14 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 	// Pass ThreadID/Priority filters so PublishWithIdentity does not mark a
 	// filtered-out message as delivered to this session.
 	sub, unsub, err := s.SubscribeSessionWithOptions(SubscribeSessionOptions{
-		AgentID:   aid,
-		Transport: transport,
-		SessionID: opts.SessionID,
-		Host:      opts.Host,
-		Repo:      canonRepo,
-		ThreadID:  opts.ThreadID,
-		Priority:  opts.Priority,
+		AgentID:            aid,
+		Transport:          transport,
+		SessionID:          opts.SessionID,
+		Host:               opts.Host,
+		Repo:               canonRepo,
+		ThreadID:           opts.ThreadID,
+		Priority:           opts.Priority,
+		DeferMarkDelivered: opts.MarkDelivered,
 	})
 	if err != nil {
 		return WaitMessagesResult{}, err
@@ -2577,6 +2578,7 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	var drainedLive []MessageRecord
+	var livePushedIDs map[string]struct{}
 
 	threadLow := strings.ToLower(strings.TrimSpace(opts.ThreadID))
 	prioLow := strings.ToLower(strings.TrimSpace(opts.Priority))
@@ -2671,9 +2673,13 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 			}
 		doneDrainInbox:
 			pushed := false
-			if len(pushedIDs) > 0 {
+			if len(pushedIDs) > 0 || len(livePushedIDs) > 0 {
 				for _, m := range filtered {
 					if _, ok := pushedIDs[m.ID]; ok {
+						pushed = true
+						break
+					}
+					if _, ok := livePushedIDs[m.ID]; ok {
 						pushed = true
 						break
 					}
@@ -2786,6 +2792,21 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 				}
 			}
 		doneDrain:
+			if opts.AfterID != "" {
+				// For cursor-based waits, reconcile live arrivals against the
+				// ordered durable inbox before claiming so intermediate messages
+				// dropped during a full sub.Ch burst can never be skipped.
+				if livePushedIDs == nil {
+					livePushedIDs = make(map[string]struct{}, len(msgs))
+				}
+				for _, m := range msgs {
+					if len(livePushedIDs) < 256 {
+						livePushedIDs[m.ID] = struct{}{}
+					}
+				}
+				recheckInbox = true
+				continue
+			}
 			if opts.MarkDelivered && !s.readOnly {
 				if s.waitBeforeClaimMsgsFn != nil {
 					s.waitBeforeClaimMsgsFn(msgs)
