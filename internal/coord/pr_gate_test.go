@@ -12142,3 +12142,175 @@ func TestRebindSessionPush_AppliesCursorAndUndeliveredBeforeLimit(t *testing.T) 
 		}
 	})
 }
+
+func TestWaitForMessages_CancelDuringFlushRollsBackOriginalSessionAfterRebind(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-reb"
+	const sessA = "session-reb-aaaa"
+	const sessB = "session-reb-bbbb"
+	ctx := context.Background()
+
+	// Bind agent-reb to session A initially.
+	svc.TouchPresencePassive(TouchPresenceInput{AgentID: agentID, SessionID: sessA, Status: "online"})
+
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-reb", ToAgentID: agentID, Repo: repo, Subject: "rebind-flush-cancel", Body: "body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	// Pre-populate a delivery marker for session B so we verify rollback does
+	// NOT touch session B after the agent rebinds from session A to session B.
+	svc.MarkDeliveredForSession(ctx, agentID, sessB, []string{msg.ID}, "piggyback")
+
+	svc.flushMu.Lock()
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, wErr := svc.WaitForMessages(ctx1, WaitMessagesOptions{
+			AgentID: agentID, Repo: repo,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 2 * time.Second,
+		})
+		errCh <- wErr
+	}()
+
+	// Wait until sessionless WaitForMessages has claimed the message under sessA
+	// and is now blocked inside flushManagerOnlyUnlocked on flushMu.
+	deadline := time.Now().Add(2 * time.Second)
+	markedA := false
+	for time.Now().Before(deadline) {
+		msgs := svc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 5})
+		if len(msgs) == 1 {
+			if _, ok := msgs[0].DeliveredBySession[sessA]; ok {
+				markedA = true
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !markedA {
+		svc.flushMu.Unlock()
+		cancel1()
+		t.Fatal("timed out waiting for claim marker under session A before flush")
+	}
+
+	// Simulate another presence update rebinding agent-reb from sessA to sessB
+	// while the flush is blocked.
+	svc.presence.cacheMu.Lock()
+	entry := svc.presence.cache[agentID]
+	entry.rec.SessionID = sessB
+	svc.presence.cache[agentID] = entry
+	svc.presence.cacheMu.Unlock()
+
+	cancel1()
+	svc.flushMu.Unlock()
+
+	if wErr := <-errCh; !errors.Is(wErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled when cancelled during flush, got %v", wErr)
+	}
+
+	msgs := svc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 5})
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(msgs))
+	}
+	if _, ok := msgs[0].DeliveredBySession[sessA]; ok {
+		t.Fatalf("expected session A claim marker rolled back, got %+v", msgs[0].DeliveredBySession)
+	}
+	if _, ok := msgs[0].DeliveredBySession[sessB]; !ok {
+		t.Fatalf("expected session B delivery marker untouched, got %+v", msgs[0].DeliveredBySession)
+	}
+}
+
+type doubledQuotaObserver struct {
+	*fakeQuotaObserver
+}
+
+func (d *doubledQuotaObserver) EffectivePollInterval(base time.Duration) time.Duration {
+	return 2 * base
+}
+
+func TestPRGateWatcher_StartWakesForNewWatchUnderDoubledInterval(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var pollCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pollCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"data": {
+				"rateLimit": {"limit": 5000, "remaining": 4999, "resetAt": "2099-01-01T00:00:00Z"},
+				"r0": {
+					"p0": {
+						"number": 1201,
+						"state": "OPEN",
+						"isDraft": false,
+						"mergeable": "MERGEABLE",
+						"mergeStateStatus": "CLEAN",
+						"reviewDecision": "APPROVED",
+						"headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+						"updatedAt": "2026-12-20T14:50:00Z",
+						"reviewThreads": {"totalCount": 0, "pageInfo": {"hasNextPage": false, "endCursor": ""}, "nodes": []},
+						"comments": {"totalCount": 0, "pageInfo": {"hasPreviousPage": false, "startCursor": ""}, "nodes": []},
+						"commits": {"nodes": [{"commit": {"oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "statusCheckRollup": {"state": "SUCCESS", "contexts": {"pageInfo": {"hasNextPage": false, "endCursor": ""}, "nodes": []}}}}]}
+					}
+				}
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	gov := &doubledQuotaObserver{fakeQuotaObserver: &fakeQuotaObserver{}}
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:      srv.URL,
+		Token:         "test-token",
+		Interval:      30 * time.Second,
+		QuotaObserver: gov,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	waitStop := w.Start(ctx)
+	defer func() {
+		cancel()
+		waitStop()
+	}()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1201, AgentID: "agent-wake", SessionID: "session-wake-0001", TTLSec: 60,
+	}); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	baselined := false
+	for time.Now().Before(deadline) {
+		w.mu.Lock()
+		entry := w.watches[repo+"#1201"]
+		if entry != nil && entry.hasState {
+			baselined = true
+		}
+		w.mu.Unlock()
+		if baselined {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !baselined {
+		t.Fatalf("expected 60s watch to wake poller and establish baseline well before doubled 60s interval (pollCalls=%d)", pollCalls.Load())
+	}
+
+	// Renewing an already-baselined watch must NOT trigger a spin poll.
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1201, AgentID: "agent-wake", SessionID: "session-wake-0001", TTLSec: 60,
+	}); err != nil {
+		t.Fatalf("Watch renew: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := pollCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 coalesced wake poll, got %d", got)
+	}
+}

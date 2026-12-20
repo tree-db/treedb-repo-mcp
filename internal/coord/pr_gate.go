@@ -351,6 +351,7 @@ type PRGateWatcher struct {
 	lastPollAt               time.Time
 	lastError                string
 	pollerRunning            bool
+	wakeCh                   chan struct{}
 }
 
 // NewPRGateWatcher constructs a PRGateWatcher bound to svc.
@@ -358,6 +359,7 @@ func NewPRGateWatcher(svc *Service, cfg PRGateConfig) *PRGateWatcher {
 	w := &PRGateWatcher{
 		svc:     svc,
 		watches: make(map[string]*prGateWatchEntry),
+		wakeCh:  make(chan struct{}, 1),
 	}
 	w.Configure(cfg)
 	return w
@@ -830,6 +832,9 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 		})
 	}
 	entry.updatedAt = nowUnix
+	if created && !entry.hasState && w.canPollLocked(now) {
+		w.wakePollerLocked()
+	}
 
 	return PRGateWatchResult{
 		Watch:         snapshotWatchEntry(entry),
@@ -1066,6 +1071,25 @@ func (w *PRGateWatcher) List(agentID string) PRGateStatusResult {
 	return res
 }
 
+func (w *PRGateWatcher) wakePollerLocked() {
+	if w.wakeCh == nil {
+		w.wakeCh = make(chan struct{}, 1)
+	}
+	select {
+	case w.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *PRGateWatcher) hasUnbaselinedWatchLocked(nowUnix int64) bool {
+	for _, entry := range w.watches {
+		if !entry.hasState && entry.expiresAt > nowUnix {
+			return true
+		}
+	}
+	return false
+}
+
 // Start runs the coalesced background GraphQL poller until ctx is cancelled.
 // It returns a wait function that blocks until the poller goroutine exits.
 func (w *PRGateWatcher) Start(ctx context.Context) func() {
@@ -1077,6 +1101,10 @@ func (w *PRGateWatcher) Start(ctx context.Context) func() {
 		w.mu.Unlock()
 		return func() {}
 	}
+	if w.wakeCh == nil {
+		w.wakeCh = make(chan struct{}, 1)
+	}
+	wakeCh := w.wakeCh
 	w.pollerRunning = true
 	baseInterval := w.cfg.Interval
 	if baseInterval <= 0 {
@@ -1101,11 +1129,26 @@ func (w *PRGateWatcher) Start(ctx context.Context) func() {
 				waitDur = gov.EffectivePollInterval(baseInterval)
 			}
 			timer := time.NewTimer(waitDur)
+			woke := false
 			select {
 			case <-ctx.Done():
 				timer.Stop()
 				return
 			case <-timer.C:
+			case <-wakeCh:
+				timer.Stop()
+				woke = true
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if woke {
+				w.mu.Lock()
+				shouldPoll := w.hasUnbaselinedWatchLocked(w.nowLocked().Unix())
+				w.mu.Unlock()
+				if !shouldPoll {
+					continue
+				}
 			}
 			if err := w.PollOnce(ctx); err != nil && logf != nil && ctx.Err() == nil {
 				logf("[pr-gate] poll warning: %v", err)

@@ -2968,6 +2968,11 @@ func (s *Service) claimDeliveredWithRetry(aid, sessionID string, candidates []Me
 	return msgs
 }
 
+type claimedDeliveryTarget struct {
+	sessionKey string
+	agentKey   string
+}
+
 func (s *Service) claimDeliveredWithRetryCtx(ctx context.Context, aid, sessionID string, candidates []MessageRecord, transport string) ([]MessageRecord, error) {
 	if len(candidates) == 0 {
 		return nil, nil
@@ -2980,12 +2985,16 @@ func (s *Service) claimDeliveredWithRetryCtx(ctx context.Context, aid, sessionID
 		ids = append(ids, m.ID)
 	}
 	allClaimed := make(map[string]struct{}, len(ids))
-	claimed, failed, complete, cancelErr := s.markDeliveredForSessionDetailedCtx(ctx, aid, sessionID, ids, transport, true)
+	allClaimedTargets := make(map[string]claimedDeliveryTarget, len(ids))
+	claimed, claimedTargets, failed, complete, cancelErr := s.markDeliveredForSessionDetailedWithTargetsCtx(ctx, aid, sessionID, ids, transport, true)
 	if cancelErr != nil {
 		return nil, cancelErr
 	}
 	for id := range claimed {
 		allClaimed[id] = struct{}{}
+	}
+	for id, target := range claimedTargets {
+		allClaimedTargets[id] = target
 	}
 	if !complete {
 		retryIDs := ids
@@ -2997,10 +3006,10 @@ func (s *Service) claimDeliveredWithRetryCtx(ctx context.Context, aid, sessionID
 				}
 			}
 		}
-		claimed2, failed2, complete2, cancelErr2 := s.markDeliveredForSessionDetailedCtx(ctx, aid, sessionID, retryIDs, transport, true)
+		claimed2, _, failed2, complete2, cancelErr2 := s.markDeliveredForSessionDetailedWithTargetsCtx(ctx, aid, sessionID, retryIDs, transport, true)
 		if cancelErr2 != nil {
-			if len(allClaimed) > 0 {
-				s.rollbackDeliveredMarkers(aid, sessionID, allClaimed)
+			if len(allClaimedTargets) > 0 {
+				s.rollbackDeliveredTargets(allClaimedTargets)
 			}
 			return nil, cancelErr2
 		}
@@ -3055,17 +3064,23 @@ func (s *Service) markDeliveredForSessionDetailed(agentID, sessionID string, mes
 }
 
 func (s *Service) markDeliveredForSessionDetailedCtx(ctx context.Context, agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, map[string]struct{}, bool, error) {
+	claimed, _, failed, complete, cancelErr := s.markDeliveredForSessionDetailedWithTargetsCtx(ctx, agentID, sessionID, messageIDs, mode, claimOnly)
+	return claimed, failed, complete, cancelErr
+}
+
+func (s *Service) markDeliveredForSessionDetailedWithTargetsCtx(ctx context.Context, agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, map[string]claimedDeliveryTarget, map[string]struct{}, bool, error) {
 	if s == nil || s.readOnly || len(messageIDs) == 0 {
-		return nil, nil, true, nil
+		return nil, nil, nil, true, nil
 	}
 	low := strings.ToLower(strings.TrimSpace(agentID))
 	if low == "" {
-		return nil, nil, true, nil
+		return nil, nil, nil, true, nil
 	}
 	changed := false
 	complete := true
 	var cancelErr error
 	var claimed map[string]struct{}
+	var claimedTargets map[string]claimedDeliveryTarget
 	var failed map[string]struct{}
 	type priorClaimDoc struct {
 		id  string
@@ -3081,6 +3096,7 @@ func (s *Service) markDeliveredForSessionDetailedCtx(ctx context.Context, agentI
 	}
 	if claimOnly {
 		claimed = make(map[string]struct{}, len(messageIDs))
+		claimedTargets = make(map[string]claimedDeliveryTarget, len(messageIDs))
 	}
 	func() {
 		unlock := s.lockWrite()
@@ -3101,6 +3117,7 @@ func (s *Service) markDeliveredForSessionDetailedCtx(ctx context.Context, agentI
 			}
 			priors = nil
 			claimed = nil
+			claimedTargets = nil
 			failed = nil
 			changed = false
 		}
@@ -3181,6 +3198,11 @@ func (s *Service) markDeliveredForSessionDetailedCtx(ctx context.Context, agentI
 				changed = true
 				if claimOnly {
 					claimed[id] = struct{}{}
+					if canonSessionLower != "" {
+						claimedTargets[id] = claimedDeliveryTarget{sessionKey: canonSessionLower}
+					} else {
+						claimedTargets[id] = claimedDeliveryTarget{agentKey: low}
+					}
 				}
 			}
 		}
@@ -3193,22 +3215,19 @@ func (s *Service) markDeliveredForSessionDetailedCtx(ctx context.Context, agentI
 		// Flush without forcing a full heavy checkpoint on every passive delivery
 		// and without holding s.mu so readers are never stalled.
 		_ = s.flushManagerOnlyUnlocked()
-		if claimOnly && ctx != nil && ctx.Err() != nil && len(claimed) > 0 {
-			s.rollbackDeliveredMarkers(agentID, sessionID, claimed)
+		if claimOnly && ctx != nil && ctx.Err() != nil && len(claimedTargets) > 0 {
+			s.rollbackDeliveredTargets(claimedTargets)
 			claimed = nil
+			claimedTargets = nil
 			failed = nil
 			cancelErr = ctx.Err()
 		}
 	}
-	return claimed, failed, complete, cancelErr
+	return claimed, claimedTargets, failed, complete, cancelErr
 }
 
-func (s *Service) rollbackDeliveredMarkers(agentID, sessionID string, ids map[string]struct{}) {
-	if s == nil || s.readOnly || len(ids) == 0 {
-		return
-	}
-	low := strings.ToLower(strings.TrimSpace(agentID))
-	if low == "" {
+func (s *Service) rollbackDeliveredTargets(targets map[string]claimedDeliveryTarget) {
+	if s == nil || s.readOnly || len(targets) == 0 {
 		return
 	}
 	changed := false
@@ -3218,8 +3237,10 @@ func (s *Service) rollbackDeliveredMarkers(agentID, sessionID string, ids map[st
 		if s.closed || s.msgCol == nil {
 			return
 		}
-		canonSessionLower, _ := s.resolveSessionIdentityLocked(agentID, sessionID)
-		for id := range ids {
+		for id, target := range targets {
+			if target.sessionKey == "" && target.agentKey == "" {
+				continue
+			}
 			raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
 			if err != nil || len(raw) == 0 {
 				continue
@@ -3229,13 +3250,13 @@ func (s *Service) rollbackDeliveredMarkers(agentID, sessionID string, ids map[st
 				continue
 			}
 			recChanged := false
-			if canonSessionLower != "" {
-				if _, exists := rec.DeliveredBySession[canonSessionLower]; exists {
-					delete(rec.DeliveredBySession, canonSessionLower)
+			if target.sessionKey != "" {
+				if _, exists := rec.DeliveredBySession[target.sessionKey]; exists {
+					delete(rec.DeliveredBySession, target.sessionKey)
 					recChanged = true
 				}
-			} else if _, exists := rec.DeliveredBy[low]; exists {
-				delete(rec.DeliveredBy, low)
+			} else if _, exists := rec.DeliveredBy[target.agentKey]; exists {
+				delete(rec.DeliveredBy, target.agentKey)
 				recChanged = true
 			}
 			if !recChanged {
