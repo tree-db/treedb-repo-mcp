@@ -9965,3 +9965,146 @@ func TestWaitForMessages_SkipsDeliveredBeforeLimit(t *testing.T) {
 		t.Fatalf("expected immediate return without waiting for timeout, took %s", elapsed)
 	}
 }
+
+func TestWaitForMessages_ConsecutiveLimitOneWithoutAck(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-cl1-0001"
+	ctx := context.Background()
+
+	msg1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-cl1",
+		ToAgentID:   "agent-cl1",
+		Repo:        repo,
+		Subject:     "older",
+		Body:        "older body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-cl1",
+		ToAgentID:   "agent-cl1",
+		Repo:        repo,
+		Subject:     "newer",
+		Body:        "newer body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg2: %v", err)
+	}
+
+	// Two consecutive limit=1 waits without acknowledging MUST return newest then older.
+	res1, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID:       "agent-cl1",
+		SessionID:     sessID,
+		Repo:          repo,
+		Transport:     "mcp-wait",
+		Limit:         1,
+		MarkDelivered: true,
+		Timeout:       2 * time.Second,
+	})
+	if err != nil || res1.TimedOut || len(res1.Messages) != 1 || res1.Messages[0].ID != msg2.ID {
+		t.Fatalf("wait 1 expected newest msg2=%s, got err=%v res=%+v", msg2.ID, err, res1)
+	}
+	res2, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID:       "agent-cl1",
+		SessionID:     sessID,
+		Repo:          repo,
+		Transport:     "mcp-wait",
+		Limit:         1,
+		MarkDelivered: true,
+		Timeout:       2 * time.Second,
+	})
+	if err != nil || res2.TimedOut || len(res2.Messages) != 1 || res2.Messages[0].ID != msg1.ID {
+		t.Fatalf("wait 2 expected older msg1=%s, got err=%v res=%+v", msg1.ID, err, res2)
+	}
+}
+
+func TestWaitForMessages_RetainsLiveArrivalWhenInboxClaimLosesRace(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-rla-0001"
+	ctx := context.Background()
+
+	// Pre-existing unread message in inbox snapshot.
+	msg1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-rla",
+		ToAgentID:   "agent-rla",
+		Repo:        repo,
+		Subject:     "snapshot",
+		Body:        "snapshot body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+
+	afterInbox := make(chan struct{})
+	releaseWaiter := make(chan struct{})
+	var pauseOnce atomic.Bool
+	pauseOnce.Store(true)
+	svc.waitAfterInboxFn = func() {
+		if pauseOnce.CompareAndSwap(true, false) {
+			close(afterInbox)
+			<-releaseWaiter
+		}
+	}
+
+	waitDone := make(chan WaitMessagesResult, 1)
+	waitErrCh := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID:       "agent-rla",
+			SessionID:     sessID,
+			Repo:          repo,
+			Transport:     "mcp-wait",
+			Limit:         1,
+			MarkDelivered: true,
+			Timeout:       2 * time.Second,
+		})
+		waitErrCh <- wErr
+		waitDone <- res
+	}()
+
+	// Pause right after Inbox snapshot (which saw msg1) and before sub.Ch drain.
+	<-afterInbox
+	// Deliver msg2 live into sub.Ch while msg1 is claimed via piggyback so the
+	// initial inbox snapshot loses its claim race.
+	msg2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-rla",
+		ToAgentID:   "agent-rla",
+		Repo:        repo,
+		Subject:     "live arrival",
+		Body:        "live arrival body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg2: %v", err)
+	}
+	piggy := svc.PopPiggybackMessagesForSession(ctx, "agent-rla", sessID, 1)
+	if len(piggy) == 0 {
+		t.Fatal("expected piggyback to claim a message during paused waiter")
+	}
+	claimedByPiggy := piggy[0].ID
+	wantByWaiter := msg2.ID
+	if claimedByPiggy == msg2.ID {
+		wantByWaiter = msg1.ID
+	}
+
+	close(releaseWaiter)
+	wRes := <-waitDone
+	elapsed := time.Since(start)
+	if wErr := <-waitErrCh; wErr != nil {
+		t.Fatalf("WaitForMessages: %v", wErr)
+	}
+	if wRes.TimedOut || len(wRes.Messages) != 1 || wRes.Messages[0].ID != wantByWaiter {
+		t.Fatalf("expected waiter to return %s without timing out (piggy claimed %s), got %+v", wantByWaiter, claimedByPiggy, wRes)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("expected immediate return without waiting for timeout, took %s", elapsed)
+	}
+}

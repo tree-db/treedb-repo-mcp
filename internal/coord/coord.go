@@ -350,6 +350,7 @@ type Service struct {
 	flushFn              func() error
 	prGatePutMarkerFn    func(key, raw []byte) error
 	waitBeforeClaimFn    func()
+	waitAfterInboxFn     func()
 	pendingLiveDelivered map[string]liveDeliveryMarker
 	readOnly             bool
 

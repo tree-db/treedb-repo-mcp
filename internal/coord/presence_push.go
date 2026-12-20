@@ -2553,6 +2553,7 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 
 	unreadOnly := true
 	undeliveredOnly := opts.MarkDelivered && !s.readOnly
+	var drainedLive []MessageRecord
 	for attempt := 0; attempt < 8; attempt++ {
 		inbox, err := s.Inbox(ctx, InboxOptions{
 			AgentID:         aid,
@@ -2571,11 +2572,20 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 		if len(filtered) == 0 {
 			break
 		}
+		if s.waitAfterInboxFn != nil {
+			s.waitAfterInboxFn()
+		}
 		// Because SubscribeMessages runs before Inbox, a message sent right
 		// after subscribing may already be persisted AND buffered on sub.Ch
 		// (SendMessage holds s.mu across insertDoc + broker.Publish). Drain
 		// sub.Ch non-blockingly so live pushes during setup report Pushed: true
-		// while pre-existing unread mail still reports Pushed: false.
+		// while pre-existing unread mail still reports Pushed: false. Retain
+		// drained messages absent from the snapshot so a lost claim race never
+		// drops them before the blocking receive loop.
+		filteredIDs := make(map[string]struct{}, len(filtered))
+		for _, m := range filtered {
+			filteredIDs[m.ID] = struct{}{}
+		}
 		var pushedIDs map[string]struct{}
 		for {
 			select {
@@ -2587,6 +2597,9 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 					pushedIDs = make(map[string]struct{})
 				}
 				pushedIDs[pushedMsg.ID] = struct{}{}
+				if _, inSnap := filteredIDs[pushedMsg.ID]; !inSnap {
+					drainedLive = append(drainedLive, pushedMsg)
+				}
 			default:
 				goto doneDrainInbox
 			}
@@ -2643,86 +2656,107 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 		s.mu.RUnlock()
 		return isFromSameIdentity(msg, canonSess, aliasLowers)
 	}
+	eligible := func(msg MessageRecord) bool {
+		if selfCheck(msg) {
+			return false
+		}
+		if len(repoKeys) > 0 && msg.Repo != "" && !s.repoMatchesKeys(msg.Repo, repoKeys) {
+			return false
+		}
+		if threadLow != "" && strings.ToLower(msg.ThreadID) != threadLow {
+			return false
+		}
+		if prioLow != "" && strings.ToLower(msg.Priority) != prioLow {
+			return false
+		}
+		if opts.AfterID != "" && msg.ID <= opts.AfterID {
+			return false
+		}
+		return true
+	}
 
 	for {
-		select {
-		case msg, ok := <-sub.Ch:
-			if !ok {
+		var msg MessageRecord
+		if len(drainedLive) > 0 {
+			msg = drainedLive[0]
+			drainedLive = drainedLive[1:]
+		} else {
+			var ok bool
+			select {
+			case msg, ok = <-sub.Ch:
+				if !ok {
+					return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+				}
+			case <-timer.C:
 				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+			case <-s.BrokerClosedCh():
+				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
+			case <-ctx.Done():
+				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, ctx.Err()
 			}
-			if selfCheck(msg) {
-				continue
-			}
-			if len(repoKeys) > 0 && msg.Repo != "" && !s.repoMatchesKeys(msg.Repo, repoKeys) {
-				continue
-			}
-			if threadLow != "" && strings.ToLower(msg.ThreadID) != threadLow {
-				continue
-			}
-			if prioLow != "" && strings.ToLower(msg.Priority) != prioLow {
-				continue
-			}
-			if opts.AfterID != "" && msg.ID <= opts.AfterID {
-				continue
-			}
-			msgs := []MessageRecord{msg}
-			// Drain any additional immediately queued messages without blocking.
-			for len(msgs) < limit {
-				select {
-				case next, ok := <-sub.Ch:
-					if !ok {
-						goto doneDrain
-					}
-					if selfCheck(next) {
-						continue
-					}
-					if len(repoKeys) > 0 && next.Repo != "" && !s.repoMatchesKeys(next.Repo, repoKeys) {
-						continue
-					}
-					if threadLow != "" && strings.ToLower(next.ThreadID) != threadLow {
-						continue
-					}
-					if prioLow != "" && strings.ToLower(next.Priority) != prioLow {
-						continue
-					}
+		}
+		if !eligible(msg) {
+			continue
+		}
+		msgs := []MessageRecord{msg}
+		// Drain any additional immediately queued messages without blocking.
+		for len(msgs) < limit {
+			if len(drainedLive) > 0 {
+				next := drainedLive[0]
+				drainedLive = drainedLive[1:]
+				if eligible(next) {
 					msgs = append(msgs, next)
-				default:
+				}
+				continue
+			}
+			select {
+			case next, ok := <-sub.Ch:
+				if !ok {
 					goto doneDrain
 				}
-			}
-		doneDrain:
-			if opts.MarkDelivered && !s.readOnly {
-				if s.waitBeforeClaimFn != nil {
-					s.waitBeforeClaimFn()
-				}
-				ids := make([]string, 0, len(msgs))
-				for _, m := range msgs {
-					ids = append(ids, m.ID)
-				}
-				claimed, _ := s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
-				if len(claimed) == 0 {
+				if selfCheck(next) {
 					continue
 				}
-				exclusivelyClaimed := make([]MessageRecord, 0, len(claimed))
-				for _, m := range msgs {
-					if _, ok := claimed[m.ID]; ok {
-						exclusivelyClaimed = append(exclusivelyClaimed, m)
-					}
+				if len(repoKeys) > 0 && next.Repo != "" && !s.repoMatchesKeys(next.Repo, repoKeys) {
+					continue
 				}
-				msgs = exclusivelyClaimed
+				if threadLow != "" && strings.ToLower(next.ThreadID) != threadLow {
+					continue
+				}
+				if prioLow != "" && strings.ToLower(next.Priority) != prioLow {
+					continue
+				}
+				msgs = append(msgs, next)
+			default:
+				goto doneDrain
 			}
-			return WaitMessagesResult{
-				AgentID:  aid,
-				Messages: msgs,
-				Pushed:   true,
-			}, nil
-		case <-timer.C:
-			return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
-		case <-s.BrokerClosedCh():
-			return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
-		case <-ctx.Done():
-			return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, ctx.Err()
 		}
+	doneDrain:
+		if opts.MarkDelivered && !s.readOnly {
+			if s.waitBeforeClaimFn != nil {
+				s.waitBeforeClaimFn()
+			}
+			ids := make([]string, 0, len(msgs))
+			for _, m := range msgs {
+				ids = append(ids, m.ID)
+			}
+			claimed, _ := s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
+			if len(claimed) == 0 {
+				continue
+			}
+			exclusivelyClaimed := make([]MessageRecord, 0, len(claimed))
+			for _, m := range msgs {
+				if _, ok := claimed[m.ID]; ok {
+					exclusivelyClaimed = append(exclusivelyClaimed, m)
+				}
+			}
+			msgs = exclusivelyClaimed
+		}
+		return WaitMessagesResult{
+			AgentID:  aid,
+			Messages: msgs,
+			Pushed:   true,
+		}, nil
 	}
 }
 
