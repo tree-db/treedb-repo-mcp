@@ -2960,7 +2960,9 @@ func (s *Service) claimDeliveredWithRetry(aid, sessionID string, candidates []Me
 		for id := range claimed2 {
 			allClaimed[id] = struct{}{}
 		}
-		failed = failed2
+		if len(failed2) > 0 || complete2 {
+			failed = failed2
+		}
 		complete = complete2
 	}
 	if !complete {

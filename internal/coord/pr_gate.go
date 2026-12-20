@@ -4425,6 +4425,38 @@ func (w *PRGateWatcher) deliverNotificationItemEx(
 		return nil, nil
 	}
 	if item.deliveredSvc != nil && item.deliveredSvc != svc {
+		// If this retry carries unpersisted live-delivery markers for a specific
+		// msgID, check whether that record already exists on svc (same-DB
+		// replacement) and repair its markers BEFORE applying supersession rules
+		// to new inserts or publications.
+		if item.msgID != "" && item.pendingMarkerRec != nil {
+			exists, repairErr := svc.repairExistingPRGateMarkers(item.msgID, *item.pendingMarkerRec)
+			if repairErr != nil {
+				if exists {
+					item.inserted = true
+					item.published = true
+					item.markersPersisted = false
+					item.deliveredSvc = svc
+					item.migratedFromSwap = false
+				}
+				return svc, repairErr
+			}
+			if exists {
+				item.inserted = true
+				item.published = true
+				item.markersPersisted = true
+				item.pendingMarkerRec = nil
+				item.deliveredSvc = svc
+				item.migratedFromSwap = false
+				if !deferFlush {
+					if fErr := svc.flushUnlocked(); fErr != nil {
+						return svc, fErr
+					}
+					item.flushed = true
+				}
+				return svc, nil
+			}
+		}
 		// Active coord.Service changed (e.g. SwapStore / WAL recovery) after a
 		// previous attempt inserted/published on a different store; reset
 		// per-service flags while retaining item.msgID and item.pendingMarkerRec
@@ -4643,6 +4675,42 @@ func (s *Service) isPendingLiveDeliveredLocked(msgID, canonSessionLower string, 
 		}
 	}
 	return false
+}
+
+func (s *Service) repairExistingPRGateMarkers(msgID string, markers MessageRecord) (bool, error) {
+	if s == nil || msgID == "" {
+		return false, nil
+	}
+	if s.readOnly {
+		return false, errors.New("coord: store is read-only")
+	}
+	defer s.beginMutation()()
+	exists := false
+	var err error
+	func() {
+		unlock := s.lockWrite()
+		defer unlock()
+		if s.closed || s.msgCol == nil {
+			err = errors.New("coord: service closed")
+			return
+		}
+		raw, gErr := doccodec.GetJSON(s.msgCol, []byte(msgID))
+		if gErr != nil {
+			err = fmt.Errorf("coord: check existing pr_gate message %q: %w", msgID, gErr)
+			return
+		}
+		if len(raw) == 0 {
+			return
+		}
+		exists = true
+		if pErr := s.persistPRGateLiveMarkersLocked(markers); pErr != nil {
+			s.recordPendingLiveDeliveredLocked(markers)
+			err = pErr
+			return
+		}
+		s.clearPendingLiveDeliveredLocked(msgID)
+	}()
+	return exists, err
 }
 
 func (s *Service) persistPRGateLiveMarkersLocked(markers MessageRecord) error {

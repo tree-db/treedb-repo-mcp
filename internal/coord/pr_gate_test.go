@@ -10942,3 +10942,151 @@ func TestPRGateWatcher_PendingOverflowDoesNotSuppressNewFailedCheck(t *testing.T
 		t.Fatalf("expected failed_check_added:ci/new-fail despite pending-only overflow, got %+v", bodies)
 	}
 }
+
+func TestPRGateWatcher_SupersededMarkerFailureSameDatabaseSwapRepairsMarkers(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open treedb: %v", err)
+	}
+	defer func() { _ = closeFn() }()
+	mgr := collections.NewCollectionManager(backend)
+	flushDB := func() error {
+		if err := mgr.FlushAll(); err != nil {
+			return err
+		}
+		return backend.Checkpoint()
+	}
+	svcA, err := OpenOnManager(mgr, flushDB, false)
+	if err != nil {
+		t.Fatalf("OpenOnManager svcA: %v", err)
+	}
+	defer svcA.Close()
+	svcB, err := OpenOnManager(mgr, flushDB, false)
+	if err != nil {
+		t.Fatalf("OpenOnManager svcB: %v", err)
+	}
+	defer svcB.Close()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-sms-0001"
+	subA, unsubA, err := svcA.SubscribeMessages("agent-sms", "watch", sessID, "", repo)
+	if err != nil {
+		t.Fatalf("svcA.SubscribeMessages: %v", err)
+	}
+	defer unsubA()
+	_ = drainSub(subA.Ch)
+
+	var failMarker atomic.Bool
+	failMarker.Store(true)
+	svcA.prGatePutMarkerFn = func(key, raw []byte) error {
+		if failMarker.Load() {
+			return errors.New("injected marker failure on item 1")
+		}
+		return svcA.putDoc(svcA.msgCol, key, raw)
+	}
+
+	var curMu sync.Mutex
+	curSvc := svcA
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		CoordProvider: func() (*Service, error) {
+			curMu.Lock()
+			defer curMu.Unlock()
+			return curSvc, nil
+		},
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1116, AgentID: "agent-sms", SessionID: sessID})
+
+	w.mu.Lock()
+	entry := w.watches[repo+"#1116"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-sms", sessionLower: sessID}]
+	now := time.Now()
+	item1 := w.makePendingItems(now, entry, []string{"rollup_changed:PENDING"}, PRGateState{Repo: repo, PR: 1116, State: "OPEN", RollupState: "PENDING"}, []PRGateSubscriber{subInfo}, false)
+	item2 := w.makePendingItems(now.Add(time.Millisecond), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1116, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Item 1: live push succeeds, marker write fails on svcA.
+	w.deliverImmediate(ctx, item1)
+	live1 := drainSub(subA.Ch)
+	if len(live1) != 1 {
+		t.Fatalf("expected 1 live push for item 1, got %d", len(live1))
+	}
+
+	// Item 2 (newer transition) succeeds completely on svcA, advancing deliveredSeq past item 1.
+	failMarker.Store(false)
+	w.deliverImmediate(ctx, item2)
+	_ = drainSub(subA.Ch)
+
+	// Swap to svcB backed by the exact same DB (empty pendingLiveDelivered).
+	curMu.Lock()
+	curSvc = svcB
+	curMu.Unlock()
+
+	// Retry MUST still repair item 1's markers on the existing DB record even
+	// though item 2 already superseded it, preventing duplicate piggyback delivery.
+	w.flushPendingNotifications(ctx)
+
+	if piggy := svcB.PopPiggybackMessagesForSession(ctx, "agent-sms", sessID, 10); len(piggy) != 0 {
+		t.Fatalf("expected 0 duplicate piggyback messages on svcB after superseded same-DB marker repair, got %+v", piggy)
+	}
+	msgs := svcB.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 10})
+	if len(msgs) != 2 {
+		t.Fatalf("expected exactly 2 persisted messages (no duplicate insert), got %d", len(msgs))
+	}
+	for _, m := range msgs {
+		if _, ok := m.DeliveredBySession[sessID]; !ok {
+			t.Fatalf("expected DeliveredBySession[%q] persisted on message %s, got %+v", sessID, m.ID, m.DeliveredBySession)
+		}
+	}
+}
+
+func TestClaimDeliveredWithRetry_MixedOutcomeWithClosureExcludesCompetingClaim(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-moc-0001"
+	ctx := context.Background()
+
+	mk := func(subj string) MessageRecord {
+		m, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender-moc", ToAgentID: "agent-moc", Repo: repo, Subject: subj, Body: subj,
+		})
+		if err != nil {
+			t.Fatalf("SendMessage %s: %v", subj, err)
+		}
+		time.Sleep(time.Millisecond)
+		return m
+	}
+	msgA := mk("A-claimed")
+	msgB := mk("B-competing")
+	msgC := mk("C-fail-then-close")
+
+	// Pre-claim B for the same canonical session (simulating competing consumer).
+	svc.MarkDeliveredForSession(ctx, "agent-moc", sessID, []string{msgB.ID}, "piggyback")
+
+	// Fail write on C, then close the service before retry runs so the retry
+	// returns complete=false with no failed IDs.
+	svc.markDeliveredPutFn = func(key, raw []byte) error {
+		if string(key) == msgC.ID {
+			// markDeliveredForSessionDetailed already holds s.lockWrite().
+			svc.closed = true
+			return errors.New("injected write failure on C before close")
+		}
+		return svc.putDoc(svc.msgCol, key, raw)
+	}
+
+	got := svc.claimDeliveredWithRetry("agent-moc", sessID, []MessageRecord{msgA, msgB, msgC}, "mcp-wait")
+	gotIDs := make(map[string]bool, len(got))
+	for _, m := range got {
+		gotIDs[m.ID] = true
+	}
+	if !gotIDs[msgA.ID] || !gotIDs[msgC.ID] || gotIDs[msgB.ID] || len(got) != 2 {
+		t.Fatalf("expected exactly [A=%s, C=%s] (excluding competing claim B=%s), got %+v", msgA.ID, msgC.ID, msgB.ID, gotIDs)
+	}
+}
