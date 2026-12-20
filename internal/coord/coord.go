@@ -375,8 +375,9 @@ type Service struct {
 	pendingLiveDelivered        map[string]liveDeliveryMarker
 	readOnly             bool
 
-	msgCol           *collections.Collection
-	leaseCol         *collections.Collection
+	msgCol                            *collections.Collection
+	recipientIDKeysBackfillIncomplete atomic.Bool
+	leaseCol                          *collections.Collection
 	turnCol          *collections.Collection
 	presenceCol      *collections.Collection
 	computeHostCol   *collections.Collection
@@ -1597,7 +1598,7 @@ func (s *Service) inboxDetailed(ctx context.Context, opts InboxOptions) (InboxRe
 		all = append(all, rec)
 	}
 
-	if opts.SkipUnreadCount && oldestFirst && limit > 0 && s.msgCol != nil && len(aliasLowers)+len(canonSessionLower) > 0 && collectionHasIndex(s.msgCol, "recipient_id_keys") {
+	if opts.SkipUnreadCount && oldestFirst && limit > 0 && s.msgCol != nil && len(aliasLowers)+len(canonSessionLower) > 0 && !s.recipientIDKeysBackfillIncomplete.Load() && collectionHasIndex(s.msgCol, "recipient_id_keys") {
 		if resp, ok, c := s.inboxOldestFirstBoundedLocked(agentID, opts, explicitReqSess, canonSessionLower, aliasLowers, repoKeys, taskLower, threadLower, prioLower, unreadOnly, afterID, nowUnix, limit); ok {
 			s.mu.RUnlock()
 			return resp, c, nil

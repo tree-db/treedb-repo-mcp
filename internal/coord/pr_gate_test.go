@@ -16345,3 +16345,159 @@ func TestWaitForMessages_RollbackDoesNotWakeUnrelatedRecipient(t *testing.T) {
 		t.Fatal("timed out waiting for waiter B to exit")
 	}
 }
+
+func TestBackfillRecipientIDKeys_BatchedMigrationOverMultiplePages(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-bf-batch"
+	const sessID = "session-bf-batch-01"
+	const repo = "tree-db/treedb-repo-mcp"
+	const total = 320 // > backfillBatchSize (256)
+
+	now := svc.now().Unix()
+	wantIDs := make([]string, 0, total)
+	svc.mu.Lock()
+	for i := 0; i < total; i++ {
+		id := "msg_" + strconv.FormatInt(int64(2000000000+i), 10) + "_00000001"
+		wantIDs = append(wantIDs, id)
+		// Legacy message doc lacking recipient_id_keys.
+		rec := MessageRecord{
+			ID:        id,
+			FromLower: "sender",
+			ToAgentID: agentID,
+			ToLower:   agentID,
+			Repo:      repo,
+			RepoLower: repo,
+			Subject:   "legacy",
+			Body:      "legacy",
+			CreatedAt: now,
+			ExpiresAt: now + 86400,
+		}
+		raw, mErr := json.Marshal(rec)
+		if mErr != nil {
+			svc.mu.Unlock()
+			t.Fatalf("marshal %d: %v", i, mErr)
+		}
+		if pErr := svc.putDoc(svc.msgCol, []byte(id), raw); pErr != nil {
+			svc.mu.Unlock()
+			t.Fatalf("putDoc %d: %v", i, pErr)
+		}
+	}
+	svc.mu.Unlock()
+
+	svc.mu.Lock()
+	bfErr := svc.backfillNormalizedFieldsLocked()
+	svc.mu.Unlock()
+	if bfErr != nil {
+		t.Fatalf("backfillNormalizedFieldsLocked: %v", bfErr)
+	}
+	if svc.recipientIDKeysBackfillIncomplete.Load() {
+		t.Fatal("expected clean batched backfill to clear recipientIDKeysBackfillIncomplete")
+	}
+
+	var gotIDs []string
+	afterID := ""
+	unreadOnly := true
+	for {
+		resp, complete, err := svc.InboxDetailed(ctx, InboxOptions{
+			AgentID:         agentID,
+			SessionID:       sessID,
+			Repo:            repo,
+			AfterID:         afterID,
+			UnreadOnly:      &unreadOnly,
+			OldestFirst:     true,
+			SkipUnreadCount: true,
+			Limit:           100,
+		})
+		if err != nil || !complete {
+			t.Fatalf("InboxDetailed: complete=%v err=%v", complete, err)
+		}
+		if len(resp.Messages) == 0 {
+			break
+		}
+		for _, m := range resp.Messages {
+			gotIDs = append(gotIDs, m.ID)
+		}
+		afterID = resp.Messages[len(resp.Messages)-1].ID
+	}
+	if len(gotIDs) != total {
+		t.Fatalf("expected all %d backfilled messages returned, got %d", total, len(gotIDs))
+	}
+	for i := range wantIDs {
+		if gotIDs[i] != wantIDs[i] {
+			t.Fatalf("msg[%d]: got %s want %s", i, gotIDs[i], wantIDs[i])
+		}
+	}
+}
+
+func TestBackfillRecipientIDKeys_MalformedLegacyRecordFallsBackWithoutSkipping(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-bf-bad"
+	const sessID = "session-bf-bad-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	now := svc.now().Unix()
+	badID := "msg_3000000001_00000001"
+	goodID := "msg_3000000002_00000001"
+	badRaw := []byte(`{"id":"` + badID + `","to_agent_id":"` + agentID + `","to_lower":"` + agentID + `","repo":"` + repo + `","repo_lower":"` + repo + `","subject":12345}`)
+	goodRec := MessageRecord{
+		ID:        goodID,
+		FromLower: "sender",
+		ToAgentID: agentID,
+		ToLower:   agentID,
+		Repo:      repo,
+		RepoLower: repo,
+		Subject:   "good",
+		Body:      "good",
+		CreatedAt: now,
+		ExpiresAt: now + 86400,
+	}
+	goodRaw, mErr := json.Marshal(goodRec)
+	if mErr != nil {
+		t.Fatalf("marshal good: %v", mErr)
+	}
+
+	svc.mu.Lock()
+	if pErr := svc.putDoc(svc.msgCol, []byte(badID), badRaw); pErr != nil {
+		svc.mu.Unlock()
+		t.Fatalf("putDoc bad: %v", pErr)
+	}
+	if pErr := svc.putDoc(svc.msgCol, []byte(goodID), goodRaw); pErr != nil {
+		svc.mu.Unlock()
+		t.Fatalf("putDoc good: %v", pErr)
+	}
+	bfErr := svc.backfillNormalizedFieldsLocked()
+	svc.mu.Unlock()
+	if bfErr != nil {
+		t.Fatalf("backfillNormalizedFieldsLocked: %v", bfErr)
+	}
+	if !svc.recipientIDKeysBackfillIncomplete.Load() {
+		t.Fatal("expected malformed legacy record to set recipientIDKeysBackfillIncomplete=true")
+	}
+
+	// Must fall back to legacy scan, report complete=false, and still return the valid message.
+	unreadOnly := true
+	resp, complete, err := svc.InboxDetailed(ctx, InboxOptions{
+		AgentID:         agentID,
+		SessionID:       sessID,
+		Repo:            repo,
+		UnreadOnly:      &unreadOnly,
+		OldestFirst:     true,
+		SkipUnreadCount: true,
+		Limit:           10,
+	})
+	if err != nil {
+		t.Fatalf("InboxDetailed: %v", err)
+	}
+	if complete {
+		t.Fatal("expected complete=false when malformed legacy record triggered fallback scan")
+	}
+	if len(resp.Messages) != 1 || resp.Messages[0].ID != goodID {
+		t.Fatalf("expected valid message %s returned, got %+v", goodID, resp.Messages)
+	}
+}

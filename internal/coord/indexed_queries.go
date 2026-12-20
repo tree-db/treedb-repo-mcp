@@ -360,29 +360,66 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 		raw []byte
 	}
 	if s.msgCol != nil {
-		var updates []upd
-		if err := forEachDoc(s.msgCol, func(id, doc []byte) error {
-			var rec MessageRecord
-			if DecodeMessageRecord(doc, &rec) == nil {
+		const backfillBatchSize = 256
+		reader, rErr := doccodec.NewReader(s.msgCol)
+		if rErr != nil {
+			s.recipientIDKeysBackfillIncomplete.Store(true)
+			return fmt.Errorf("backfill %s reader: %w", ColAgentMessages, rErr)
+		}
+		incomplete := false
+		var afterID []byte
+		for {
+			var updates []upd
+			var lastID []byte
+			more, err := s.msgCol.ScanDocumentsAfterFunc(afterID, backfillBatchSize, func(docRec collections.DocumentRecord) (bool, error) {
+				lastID = append(lastID[:0], docRec.ID...)
+				if len(docRec.Document) == 0 {
+					return true, nil
+				}
+				doc, mErr := reader.JSON(docRec.Document)
+				if mErr != nil {
+					incomplete = true
+					return true, nil
+				}
+				var rec MessageRecord
+				if dErr := DecodeMessageRecord(doc, &rec); dErr != nil {
+					incomplete = true
+					return true, nil
+				}
 				if rec.ID == "" {
-					rec.ID = string(id)
+					rec.ID = string(docRec.ID)
 				}
 				if populateMessageLowerFields(&rec) {
-					if raw, err := jsoncodec.Marshal(rec); err == nil {
-						updates = append(updates, upd{id: append([]byte(nil), id...), raw: raw})
+					raw, eErr := jsoncodec.Marshal(rec)
+					if eErr != nil {
+						incomplete = true
+						return true, nil
 					}
+					updates = append(updates, upd{id: append([]byte(nil), docRec.ID...), raw: raw})
 				}
+				return true, nil
+			})
+			if err != nil {
+				_ = reader.Close()
+				s.recipientIDKeysBackfillIncomplete.Store(true)
+				return fmt.Errorf("backfill %s: %w", ColAgentMessages, err)
 			}
-			return nil
-		}); err != nil {
-			return fmt.Errorf("backfill %s: %w", ColAgentMessages, err)
-		}
-		for _, u := range updates {
-			if err := s.putDoc(s.msgCol, u.id, u.raw); err != nil {
-				return err
+			for _, u := range updates {
+				if err := s.putDoc(s.msgCol, u.id, u.raw); err != nil {
+					_ = reader.Close()
+					s.recipientIDKeysBackfillIncomplete.Store(true)
+					return err
+				}
+				changed = true
 			}
-			changed = true
+			updates = nil
+			if !more || len(lastID) == 0 || string(lastID) <= string(afterID) {
+				break
+			}
+			afterID = append(afterID[:0], lastID...)
 		}
+		_ = reader.Close()
+		s.recipientIDKeysBackfillIncomplete.Store(incomplete)
 	}
 	if s.leaseCol != nil {
 		var updates []upd
