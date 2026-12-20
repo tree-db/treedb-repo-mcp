@@ -463,7 +463,25 @@ type PushSubscription struct {
 	Priority           string
 	deferMarkDelivered bool
 	supersededAgents   map[string]struct{}
+	backlogPending     atomic.Bool
 	Ch                 chan MessageRecord
+}
+
+// HasBacklogPending reports whether a deferred replay page or full-channel
+// drop left unread messages in TreeDB that must be drained in order.
+func (s *PushSubscription) HasBacklogPending() bool {
+	if s == nil {
+		return false
+	}
+	return s.backlogPending.Load()
+}
+
+// TakeBacklogPending atomically reads and clears backlogPending.
+func (s *PushSubscription) TakeBacklogPending() bool {
+	if s == nil {
+		return false
+	}
+	return s.backlogPending.Swap(false)
 }
 
 // SubscribeSessionOptions configures a session-bound live push subscription,
@@ -922,7 +940,29 @@ func (b *pushBroker) TryDeliverToSubscription(mcpSessionLower, agentLower string
 	case sub.Ch <- rec:
 		return true
 	default:
+		sub.backlogPending.Store(true)
 		return false
+	}
+}
+
+func (b *pushBroker) markSubscriptionBacklogPending(mcpSessionLower, agentLower string, subID, expectedBindGen uint64) {
+	if b == nil || subID == 0 {
+		return
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return
+	}
+	var sub *PushSubscription
+	if mcpSessionLower != "" {
+		sub = b.bySession[mcpSessionLower][subID]
+	}
+	if sub == nil && agentLower != "" {
+		sub = b.byAgent[agentLower][subID]
+	}
+	if sub != nil && sub.BindGen == expectedBindGen {
+		sub.backlogPending.Store(true)
 	}
 }
 
@@ -1272,6 +1312,7 @@ func (b *pushBroker) PublishWithIdentity(
 			}
 		default:
 			// Subscriber buffer full; do not mark delivered so piggyback/catch-up recovers it.
+			sub.backlogPending.Store(true)
 		}
 	}
 
@@ -1892,6 +1933,33 @@ func (s *Service) HasActiveWatchSubscriber(agentID, sessionID string) bool {
 	return s.HasActiveWatchSubscriberForRepo(agentID, sessionID, "")
 }
 
+// SubscriptionSnapshot returns the current bound identity, repo filter, and
+// BindGen for a live subscription so callers draining durable backlog stay
+// strictly aligned with concurrent RebindSession calls.
+func (s *Service) SubscriptionSnapshot(mcpSessionID, agentID string, subID uint64) (curAgent, curSess, curRepo string, bindGen uint64, ok bool) {
+	if s == nil || s.broker == nil || subID == 0 {
+		return "", "", "", 0, false
+	}
+	mcpLow := strings.ToLower(strings.TrimSpace(mcpSessionID))
+	agentLow := strings.ToLower(strings.TrimSpace(agentID))
+	s.broker.mu.RLock()
+	defer s.broker.mu.RUnlock()
+	if s.broker.closed {
+		return "", "", "", 0, false
+	}
+	var sub *PushSubscription
+	if mcpLow != "" {
+		sub = s.broker.bySession[mcpLow][subID]
+	}
+	if sub == nil && agentLow != "" {
+		sub = s.broker.byAgent[agentLow][subID]
+	}
+	if sub == nil {
+		return "", "", "", 0, false
+	}
+	return sub.AgentID, sub.SessionID, sub.Repo, sub.BindGen, true
+}
+
 // SubscriptionMatchesBindGen reports whether the live push subscription subID
 // still belongs to agentID at expectedBindGen (i.e., has not been concurrently
 // rebound or closed).
@@ -2077,7 +2145,12 @@ func (s *Service) RebindSessionPushVersioned(ctx context.Context, mcpSessionID, 
 					seenDelivered[m.ID] = struct{}{}
 					deliveredIDs = append(deliveredIDs, m.ID)
 				}
+			} else {
+				break
 			}
+		}
+		if len(inbox.Messages) >= 50 {
+			s.broker.markSubscriptionBacklogPending(r.MCPSessionLower, r.AgentLower, r.ID, r.BindGen)
 		}
 	}
 	if len(deliveredIDs) > 0 && !s.readOnly && transportSuppressesPiggyback(effTransport) {

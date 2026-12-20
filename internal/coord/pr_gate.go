@@ -326,6 +326,7 @@ type PRGateWatcher struct {
 	watches                  map[string]*prGateWatchEntry
 	pendingByKey             map[prGatePendingKey]prGatePendingItem
 	pendingMarkerRepairs     map[string]prGatePendingItem
+	pendingFlushServices     map[*Service]struct{}
 	inFlightRetryCount       int
 	nextPendingPruneLen      int
 	deliveredSeq             map[prGateDeliveryKey]uint64
@@ -1238,6 +1239,14 @@ func isMarkerRepairItem(item prGatePendingItem) bool {
 	return item.inserted && item.published && (!item.markersPersisted || !item.flushed || item.pendingVerify) && item.msgID != ""
 }
 
+const (
+	maxPRGatePendingFlushRepairs = 64
+)
+
+func isFlushOnlyRepairItem(item prGatePendingItem) bool {
+	return item.inserted && item.published && item.markersPersisted && !item.flushed && !item.pendingVerify && item.pendingMarkerRec == nil && item.msgID != ""
+}
+
 func (w *PRGateWatcher) shouldDropNonterminalBeforeSend(item *prGatePendingItem) bool {
 	if item.terminal || isMarkerRepairItem(*item) {
 		return false
@@ -1688,8 +1697,32 @@ func (w *PRGateWatcher) syncPendingExpiryLocked(item *prGatePendingItem) {
 func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 	if isMarkerRepairItem(item) {
 		// Live publication already succeeded: advance deliveredSeq and drop any
-		// older unpublished retries while keeping this repair in pendingMarkerRepairs.
+		// older unpublished retries. Coalesce pure flush-only obligations to a
+		// single entry per Service and strictly cap retained flush-only items
+		// (used only for swap/post-repair verification) so persistent flush
+		// outages cannot grow pendingMarkerRepairs unboundedly or starve
+		// terminal retries.
 		w.markDeliveredLocked(item)
+		if isFlushOnlyRepairItem(item) {
+			if item.deliveredSvc != nil {
+				if w.pendingFlushServices == nil {
+					w.pendingFlushServices = make(map[*Service]struct{})
+				}
+				w.pendingFlushServices[item.deliveredSvc] = struct{}{}
+			}
+			if item.attempts >= maxPRGateNotifyAttempts {
+				return
+			}
+			flushOnlyCount := 0
+			for _, p := range w.pendingMarkerRepairs {
+				if isFlushOnlyRepairItem(p) {
+					flushOnlyCount++
+				}
+			}
+			if flushOnlyCount >= maxPRGatePendingFlushRepairs {
+				return
+			}
+		}
 		if item.attempts >= maxPRGateNotifyAttempts {
 			return
 		}
@@ -1822,6 +1855,51 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 }
 
 func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
+	// Attempt any coalesced flush-only obligations once per Service before
+	// draining bounded retry chunks so persistent flush failures never queue
+	// or retry one item per message ID.
+	w.mu.Lock()
+	var flushSvcs []*Service
+	if len(w.pendingFlushServices) > 0 {
+		flushSvcs = make([]*Service, 0, len(w.pendingFlushServices))
+		for svc := range w.pendingFlushServices {
+			flushSvcs = append(flushSvcs, svc)
+		}
+		w.pendingFlushServices = nil
+	}
+	w.mu.Unlock()
+	var failedFlushSvcs map[*Service]struct{}
+	if len(flushSvcs) > 0 {
+		var stillFailing []*Service
+		for _, svc := range flushSvcs {
+			if svc == nil || svc.isClosed() {
+				continue
+			}
+			if fErr := svc.flushUnlocked(); fErr != nil {
+				curSvc, curErr := w.activeService()
+				if curErr == nil && curSvc == svc && !svc.isClosed() {
+					stillFailing = append(stillFailing, svc)
+					if failedFlushSvcs == nil {
+						failedFlushSvcs = make(map[*Service]struct{})
+					}
+					failedFlushSvcs[svc] = struct{}{}
+				}
+			}
+		}
+		if len(stillFailing) > 0 {
+			w.mu.Lock()
+			if w.pendingFlushServices == nil {
+				w.pendingFlushServices = make(map[*Service]struct{}, len(stillFailing))
+			}
+			for _, svc := range stillFailing {
+				if !svc.isClosed() {
+					w.pendingFlushServices[svc] = struct{}{}
+				}
+			}
+			w.mu.Unlock()
+		}
+	}
+
 	var activeRepairIDs map[string]struct{}
 	for {
 		w.mu.Lock()
@@ -1843,7 +1921,16 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 		batch := make([]prGatePendingItem, 0, capBatch)
 		// Drain in bounded chunks prioritizing post-publication marker repairs,
 		// then terminal notifications, then non-terminal notifications.
+		// Skip flush-only items whose Service just failed its coalesced flush so
+		// they never waste per-item retries or starve terminal notifications.
+		skippedFlushOnly := false
 		for id, item := range w.pendingMarkerRepairs {
+			if isFlushOnlyRepairItem(item) {
+				if _, skip := failedFlushSvcs[item.deliveredSvc]; skip {
+					skippedFlushOnly = true
+					continue
+				}
+			}
 			delete(w.pendingMarkerRepairs, id)
 			if item.attempts < maxPRGateNotifyAttempts {
 				batch = append(batch, item)
@@ -1898,6 +1985,9 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 		}
 		if len(batch) == 0 {
 			w.mu.Unlock()
+			if skippedFlushOnly {
+				break
+			}
 			continue
 		}
 		w.inFlightRetryCount += len(batch)

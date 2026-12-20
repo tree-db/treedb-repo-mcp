@@ -731,7 +731,11 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.WriteHeader(http.StatusOK)
 
+	lastWrittenID := lastEventID
 	writeNotif := func(msg coord.MessageRecord) bool {
+		if lastWrittenID != "" && msg.ID <= lastWrittenID {
+			return true
+		}
 		level := "info"
 		if msg.Priority == "urgent" || msg.Priority == "high" {
 			level = "warning"
@@ -753,7 +757,50 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		flusher.Flush()
+		if msg.ID > lastWrittenID {
+			lastWrittenID = msg.ID
+		}
 		return true
+	}
+
+	drainBacklog := func() bool {
+		const pageLimit = 50
+		unreadOnly := true
+		for {
+			curAgent, curSess, curRepo, curBindGen, ok := coordSvc.SubscriptionSnapshot(sessionKey, agentID, sub.ID)
+			if !ok || strings.TrimSpace(curAgent) == "" {
+				return true
+			}
+			inbox, complete, iErr := coordSvc.InboxDetailed(r.Context(), coord.InboxOptions{
+				AgentID:          curAgent,
+				SessionID:        curSess,
+				Repo:             curRepo,
+				AfterID:          lastWrittenID,
+				UnreadOnly:       &unreadOnly,
+				IncludeEmptyRepo: true,
+				OldestFirst:      true,
+				SkipUnreadCount:  true,
+				Limit:            pageLimit,
+			})
+			if iErr != nil || !complete || len(inbox.Messages) == 0 {
+				return true
+			}
+			beforeID := lastWrittenID
+			for _, m := range inbox.Messages {
+				if lastWrittenID != "" && m.ID <= lastWrittenID {
+					continue
+				}
+				if !coordSvc.SubscriptionMatchesBindGen(sessionKey, curAgent, sub.ID, curBindGen) {
+					return true
+				}
+				if !writeNotif(m) {
+					return false
+				}
+			}
+			if len(inbox.Messages) < pageLimit || lastWrittenID == beforeID {
+				return true
+			}
+		}
 	}
 
 	if agentID != "" {
@@ -785,30 +832,8 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		// for agentID; validate under broker lock before each write so a concurrent
 		// rebind cannot leak or mis-deliver superseded agent mail.
 		if deliverUnread && coordSvc.SubscriptionMatchesBindGen(sessionKey, agentID, sub.ID, 0) {
-			unreadOnly := true
-			if inbox, iErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
-				AgentID:    agentID,
-				SessionID:  sessionID,
-				Repo:       repo,
-				UnreadOnly: &unreadOnly,
-				Limit:      50,
-			}); iErr == nil && len(inbox.Messages) > 0 {
-				// Deliver oldest-first on catch-up replay. Do NOT stamp
-				// DeliveredBySession for passive mcp-sse notifications/message
-				// frames so unread mail still piggybacks on the agent's next
-				// MCP tool call.
-				for i := len(inbox.Messages) - 1; i >= 0; i-- {
-					m := inbox.Messages[i]
-					if lastEventID != "" && m.ID <= lastEventID {
-						continue
-					}
-					if !coordSvc.SubscriptionMatchesBindGen(sessionKey, agentID, sub.ID, 0) {
-						break
-					}
-					if !writeNotif(m) {
-						return
-					}
-				}
+			if !drainBacklog() {
+				return
 			}
 		}
 	} else if mcpSess != "" {
@@ -826,6 +851,11 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			coordSvc.RebindSessionPushVersioned(r.Context(), sessionKey, strings.TrimSpace(bound.AgentID), rebindSess, rebindHost, repo, bound.BindSeq)
 		}
 	}
+	if sub.TakeBacklogPending() {
+		if !drainBacklog() {
+			return
+		}
+	}
 
 	ticker := time.NewTicker(25 * time.Second)
 	defer ticker.Stop()
@@ -836,6 +866,14 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		case msg, open := <-sub.Ch:
 			if !open {
 				return
+			}
+			if sub.TakeBacklogPending() {
+				if !drainBacklog() {
+					return
+				}
+				if lastWrittenID != "" && msg.ID <= lastWrittenID {
+					continue
+				}
 			}
 			if !coordSvc.SubscriptionAcceptsMessage(sessionKey, agentID, sub.ID, msg) {
 				continue

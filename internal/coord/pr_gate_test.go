@@ -12218,7 +12218,8 @@ func TestRebindSessionPush_AppliesCursorAndUndeliveredBeforeLimit(t *testing.T) 
 			time.Sleep(time.Millisecond)
 		}
 
-		// sub.Ch buffer is 32, so the oldest 32 messages must arrive in ascending order.
+		// sub.Ch buffer is 32, so the oldest 32 messages must arrive in ascending order
+		// and backlogPending must be set so the consumer resumes through #55.
 		svc.RebindSessionPushVersioned(ctx, mcpSess, "agent-rbc", sessID, "host-a", repo, 1)
 		got := drainSub(sub.Ch)
 		if len(got) != 32 {
@@ -12227,6 +12228,40 @@ func TestRebindSessionPush_AppliesCursorAndUndeliveredBeforeLimit(t *testing.T) 
 		for i := 0; i < 32; i++ {
 			if got[i].ID != sent[i] {
 				t.Fatalf("position %d: expected oldest msg %s, got %s", i, sent[i], got[i].ID)
+			}
+		}
+		if !sub.HasBacklogPending() {
+			t.Fatal("expected HasBacklogPending=true when rebind replay exceeded 32-entry buffer")
+		}
+		// Sending a newer live message must NOT overtake the remaining backlog when drained.
+		live56, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender-rbc", ToAgentID: "agent-rbc", Repo: repo, Subject: "msg-55", Body: "live",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage live56: %v", err)
+		}
+		sent = append(sent, live56.ID)
+		lastID := got[len(got)-1].ID
+		unreadOnly := true
+		for sub.TakeBacklogPending() || lastID != live56.ID {
+			page, complete, iErr := svc.InboxDetailed(ctx, InboxOptions{
+				AgentID: "agent-rbc", SessionID: sessID, Repo: repo, AfterID: lastID,
+				UnreadOnly: &unreadOnly, OldestFirst: true, SkipUnreadCount: true, Limit: 50,
+			})
+			if iErr != nil || !complete || len(page.Messages) == 0 {
+				t.Fatalf("drain backlog after %s: complete=%v len=%d err=%v", lastID, complete, len(page.Messages), iErr)
+			}
+			for _, m := range page.Messages {
+				got = append(got, m)
+				lastID = m.ID
+			}
+		}
+		if len(got) != len(sent) {
+			t.Fatalf("expected all %d messages in order, got %d", len(sent), len(got))
+		}
+		for i := range sent {
+			if got[i].ID != sent[i] {
+				t.Fatalf("full replay position %d: want %s got %s", i, sent[i], got[i].ID)
 			}
 		}
 	})
@@ -16499,5 +16534,78 @@ func TestBackfillRecipientIDKeys_MalformedLegacyRecordFallsBackWithoutSkipping(t
 	}
 	if len(resp.Messages) != 1 || resp.Messages[0].ID != goodID {
 		t.Fatalf("expected valid message %s returned, got %+v", goodID, resp.Messages)
+	}
+}
+
+func TestPRGateWatcher_FlushOnlyRepairsCoalescePerService(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var flushCalls atomic.Int64
+	var failFlush atomic.Bool
+	failFlush.Store(true)
+	svc.flushFn = func() error {
+		flushCalls.Add(1)
+		if failFlush.Load() {
+			return errors.New("persistent flush failure")
+		}
+		return nil
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint: "http://127.0.0.1:0/graphql",
+	})
+	now := time.Now().UTC()
+	const total = maxPRGatePendingNotifies + 64 // 576 > 512
+
+	w.mu.Lock()
+	for i := 0; i < total; i++ {
+		w.enqueueRetryItemLocked(prGatePendingItem{
+			key:              "tree-db/treedb-repo-mcp#" + strconv.Itoa(8000+i),
+			repo:             "tree-db/treedb-repo-mcp",
+			pr:               8000 + i,
+			msgID:            "msg-flush-only-" + strconv.Itoa(i),
+			inserted:         true,
+			published:        true,
+			markersPersisted: true,
+			flushed:          false,
+			pendingVerify:    false,
+			pendingMarkerRec: nil,
+			deliveredSvc:     svc,
+			stateSeq:         uint64(i + 1),
+			attempts:         1,
+			expiresAt:        now.Unix() + 3600,
+			sub:              PRGateSubscriber{AgentID: "agent-fo-" + strconv.Itoa(i), SessionID: "session-fo-" + strconv.Itoa(i), ExpiresAt: now.Unix() + 3600},
+		})
+	}
+	repairsLen := len(w.pendingMarkerRepairs)
+	flushSvcsLen := len(w.pendingFlushServices)
+	w.mu.Unlock()
+
+	if repairsLen > maxPRGatePendingFlushRepairs || flushSvcsLen != 1 {
+		t.Fatalf("expected flush-only obligations coalesced to 1 service with <=%d pendingMarkerRepairs, got repairs=%d flushSvcs=%d", maxPRGatePendingFlushRepairs, repairsLen, flushSvcsLen)
+	}
+
+	w.flushPendingNotifications(context.Background())
+	if got := flushCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 coalesced flush attempt during persistent outage, got %d", got)
+	}
+	w.mu.Lock()
+	stillPending := len(w.pendingFlushServices)
+	w.mu.Unlock()
+	if stillPending != 1 {
+		t.Fatalf("expected coalesced flush obligation retained on failure, got %d", stillPending)
+	}
+
+	failFlush.Store(false)
+	w.flushPendingNotifications(context.Background())
+	if got := flushCalls.Load(); got < 2 {
+		t.Fatalf("expected recovery flush attempt (total >=2), got %d", got)
+	}
+	w.mu.Lock()
+	afterOK := len(w.pendingFlushServices)
+	w.mu.Unlock()
+	if afterOK != 0 {
+		t.Fatalf("expected coalesced flush obligation cleared after success, got %d", afterOK)
 	}
 }

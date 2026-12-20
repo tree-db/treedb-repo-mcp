@@ -1513,3 +1513,139 @@ func TestPiHarnessClassificationAndWatcherOfflineNudge(t *testing.T) {
 		t.Fatalf("fallback default register_turn nudge = %q, want %q", got, wantFBDefault)
 	}
 }
+
+func TestHandleMCPStream_DeferredRebindResumesBeyond32BufferedWithoutOvertake(t *testing.T) {
+	memStore, err := store.Open(config.Config{
+		RepoDir:       t.TempDir(),
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer memStore.Close()
+	coordSvc, err := coord.OpenOnManager(memStore.Manager(), nil, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(memStore, memory.NewService(memStore), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-mcp-rebind55"
+	const canonSess = "sess-mcp-rebind55"
+	const mcpSess = "mcp_deferred_rebind55"
+
+	seed, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	// Open deferred-bind GET /mcp SSE stream BEFORE binding agent identity.
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp?repo="+repo+"&after_id="+seed.ID, nil)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseReq.Header.Set("Mcp-Session-Id", mcpSess)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /mcp SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	sc := bufio.NewScanner(sseResp.Body)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	// Wait for ": connected" comment frame so subscription is registered before bind.
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), ": connected ") {
+			break
+		}
+	}
+
+	var want []string
+	for i := 0; i < 55; i++ {
+		m, sErr := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "sender", ToAgentID: agentID, Repo: repo,
+			Subject: fmt.Sprintf("msg-%02d", i), Body: "backlog",
+		})
+		if sErr != nil {
+			t.Fatalf("SendMessage %d: %v", i, sErr)
+		}
+		want = append(want, m.ID)
+	}
+
+	// Bind session via POST /mcp -> triggers RebindSessionPushVersioned (buffers 32 of 55 + sets backlogPending).
+	bindPayload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "agent_activity",
+			"arguments": map[string]any{
+				"agent_id":   agentID,
+				"session_id": canonSess,
+				"heartbeat":  true,
+				"repo":       repo,
+				"status":     "working",
+				"summary":    "Bind deferred stream",
+			},
+		},
+	})
+	bindReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(bindPayload))
+	bindReq.Header.Set("Content-Type", "application/json")
+	bindReq.Header.Set("Mcp-Session-Id", mcpSess)
+	bindReq.Header.Set("X-Agent-Id", agentID)
+	bindResp, err := http.DefaultClient.Do(bindReq)
+	if err != nil {
+		t.Fatalf("POST /mcp bind: %v", err)
+	}
+	_ = bindResp.Body.Close()
+
+	// Send 56th live message right after rebind; it must NOT overtake #33..#55.
+	live56, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "msg-55", Body: "live",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage live56: %v", err)
+	}
+	want = append(want, live56.ID)
+
+	gotCh := make(chan string, len(want)+8)
+	go func() {
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "id: ") {
+				gotCh <- strings.TrimPrefix(line, "id: ")
+			}
+		}
+		close(gotCh)
+	}()
+
+	var got []string
+	deadline := time.After(6 * time.Second)
+	for len(got) < len(want) {
+		select {
+		case id, ok := <-gotCh:
+			if !ok {
+				t.Fatalf("SSE stream closed early after %d/%d messages", len(got), len(want))
+			}
+			got = append(got, id)
+		case <-deadline:
+			t.Fatalf("timed out after %d/%d messages", len(got), len(want))
+		}
+	}
+	cancelSSE()
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("message[%d]: got %s want %s", i, got[i], want[i])
+		}
+	}
+}
