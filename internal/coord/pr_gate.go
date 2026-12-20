@@ -752,19 +752,22 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 			sessionLower: sk.sessionLower,
 			terminal:     false,
 		}
-		if item, ok := w.pendingByKey[pk]; ok && (item.subGen == 0 || item.subGen == entry.subGens[sk]) {
+		if item, ok := w.pendingByKey[pk]; ok {
 			if sk.sessionLower != "" {
-				var maxSubExp int64
-				for osk, osub := range entry.subscribers {
-					if osk.sessionLower == sk.sessionLower && osub.ExpiresAt > maxSubExp {
-						maxSubExp = osub.ExpiresAt
+				if item.sessionEpoch == 0 || item.sessionEpoch == entry.sessionEpochs[sk.sessionLower] {
+					var maxSubExp int64
+					for osk, osub := range entry.subscribers {
+						if osk.sessionLower == sk.sessionLower && osub.ExpiresAt > maxSubExp {
+							maxSubExp = osub.ExpiresAt
+						}
 					}
+					item.expiresAt = maxSubExp
+					w.pendingByKey[pk] = item
 				}
-				item.expiresAt = maxSubExp
-			} else {
+			} else if item.subGen == 0 || item.subGen == entry.subGens[sk] {
 				item.expiresAt = exp
+				w.pendingByKey[pk] = item
 			}
-			w.pendingByKey[pk] = item
 		}
 	}
 	// Drop any stale queued terminal retry for this exact subscriber so a

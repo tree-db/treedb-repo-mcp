@@ -1566,14 +1566,18 @@ func (s *Service) countUnreadLocked(agentID string, nowUnix int64) int {
 }
 
 func (s *Service) countUnreadForSessionLocked(agentID, sessionID string, nowUnix int64) int {
+	return s.countUnreadForCallerSessionLocked(agentID, sessionID, sessionID, nowUnix)
+}
+
+func (s *Service) countUnreadForCallerSessionLocked(agentID, effectiveSessionID, explicitSessionID string, nowUnix int64) int {
 	agentLower := strings.ToLower(strings.TrimSpace(agentID))
 	if agentLower == "" || s.msgCol == nil {
 		return 0
 	}
-	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, sessionID)
+	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, effectiveSessionID)
 	explicitReqSess := ""
-	if isCanonicalSessionID(sessionID) {
-		explicitReqSess = strings.ToLower(strings.TrimSpace(sessionID))
+	if isCanonicalSessionID(explicitSessionID) {
+		explicitReqSess = strings.ToLower(strings.TrimSpace(explicitSessionID))
 	}
 	count := 0
 	var candidates []MessageRecord
@@ -2026,7 +2030,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 							"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before renewing.",
 							len(conflicts), effRepo,
 						),
-						UnreadMessages: s.countUnreadForSessionLocked(agentID, effSess, nowUnix),
+						UnreadMessages: s.countUnreadForCallerSessionLocked(agentID, effSess, in.SessionID, nowUnix),
 					}
 					return
 				}
@@ -2068,7 +2072,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 					Acquired:       true,
 					Renewed:        true,
 					Lease:          &hydrated,
-					UnreadMessages: s.countUnreadForSessionLocked(agentID, effSess, nowUnix),
+					UnreadMessages: s.countUnreadForCallerSessionLocked(agentID, effSess, in.SessionID, nowUnix),
 				}
 				needFlush = true
 				return
@@ -2345,7 +2349,7 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 					"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before renewing.",
 					len(conflicts), rec.Repo,
 				),
-				UnreadMessages: s.countUnreadForSessionLocked(agentID, effSess, nowUnix),
+				UnreadMessages: s.countUnreadForCallerSessionLocked(agentID, effSess, in.SessionID, nowUnix),
 			}
 			return
 		}
@@ -2391,7 +2395,7 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 			OK:             true,
 			Renewed:        true,
 			Lease:          &hydrated,
-			UnreadMessages: s.countUnreadForSessionLocked(agentID, effSess, nowUnix),
+			UnreadMessages: s.countUnreadForCallerSessionLocked(agentID, effSess, in.SessionID, nowUnix),
 		}
 		needFlush = true
 	}()

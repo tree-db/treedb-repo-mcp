@@ -4831,3 +4831,129 @@ func TestPRGateWatcher_ExpiredSharedSessionRetryNotRevivedByNewWatch(t *testing.
 		t.Fatalf("expected expired shared-session retry dropped without revival, got %d deliveries", delivered.Load())
 	}
 }
+
+func TestPRGateWatcher_SiblingAliasRenewalExtendsQueuedRetry(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 9, 55, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	var delivered atomic.Int32
+
+	w := NewPRGateWatcher(svc, PRGateConfig{NowFn: nowFn})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, _ string) error {
+		if shouldFail.Load() {
+			return errors.New("transient notify failure")
+		}
+		delivered.Add(1)
+		return nil
+	}
+
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1001, AgentID: "alias-a", SessionID: "session-sibren-0001", TTLSec: 60})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1001, AgentID: "alias-b", SessionID: "session-sibren-0001", TTLSec: 60})
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1001"]
+	subs := []PRGateSubscriber{
+		{AgentID: "alias-a", SessionID: "session-sibren-0001", ExpiresAt: curNow.Unix() + 60},
+		{AgentID: "alias-b", SessionID: "session-sibren-0001", ExpiresAt: curNow.Unix() + 60},
+	}
+	items := w.makePendingItems(curNow, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 1001, State: "OPEN", RollupState: "FAILURE"}, subs, false)
+	w.mu.Unlock()
+
+	w.deliverImmediate(ctx, items)
+
+	// Renew sibling alias-b with a much longer TTL (3600s) before alias-a's original 60s TTL expires.
+	if _, err := w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1001, AgentID: "alias-b", SessionID: "session-sibren-0001", TTLSec: 3600}); err != nil {
+		t.Fatalf("Watch alias-b renew: %v", err)
+	}
+
+	// Advance past alias-a's original 60s TTL; queued retry MUST still deliver via renewed alias-b.
+	shouldFail.Store(false)
+	nowMu.Lock()
+	curNow = curNow.Add(120 * time.Second)
+	nowMu.Unlock()
+
+	w.flushPendingNotifications(ctx)
+	if delivered.Load() != 1 {
+		t.Fatalf("expected queued retry extended by sibling alias-b renewal to deliver, got %d", delivered.Load())
+	}
+}
+
+func TestPRGateWatcher_LeaseSessionlessDoesNotInheritPinnedUnreadCount(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	sub, unsub, err := svc.SubscribeMessages("lease-inh", "watch", "session-inh-0001", "", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+	_ = drainSub(sub.Ch)
+
+	acq, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:  "res:inh",
+		Repo:      "tree-db/treedb-repo-mcp",
+		AgentID:   "lease-inh",
+		SessionID: "session-inh-0001",
+		TTLSec:    300,
+	})
+	if err != nil || !acq.Acquired {
+		t.Fatalf("AcquireLease: err=%v res=%+v", err, acq)
+	}
+
+	if err := svc.sendPRGateMessage(ctx, "lease-inh", "session-inh-0001", "tree-db/treedb-repo-mcp", "pr:1002", "pr-gate:1002", "normal", "subj", `{"event":"pr_gate_update"}`); err != nil {
+		t.Fatalf("sendPRGateMessage: %v", err)
+	}
+
+	// Sessionless AcquireLease renewal MUST NOT inherit HolderSessionID's pinned unread count.
+	ren, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource: "res:inh",
+		Repo:     "tree-db/treedb-repo-mcp",
+		AgentID:  "lease-inh",
+		TTLSec:   300,
+	})
+	if err != nil || !ren.Renewed {
+		t.Fatalf("AcquireLease renew: err=%v res=%+v", err, ren)
+	}
+	if ren.UnreadMessages != 0 {
+		t.Fatalf("expected sessionless AcquireLease renewal UnreadMessages=0, got %d", ren.UnreadMessages)
+	}
+
+	// Sessionless HeartbeatLease MUST NOT inherit HolderSessionID's pinned unread count.
+	hb, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		Resource: "res:inh",
+		AgentID:  "lease-inh",
+		TTLSec:   300,
+	})
+	if err != nil || !hb.Renewed {
+		t.Fatalf("HeartbeatLease: err=%v res=%+v", err, hb)
+	}
+	if hb.UnreadMessages != 0 {
+		t.Fatalf("expected sessionless HeartbeatLease UnreadMessages=0, got %d", hb.UnreadMessages)
+	}
+
+	// Explicit matching session MUST still see the pinned unread message.
+	hbExp, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		Resource:  "res:inh",
+		AgentID:   "lease-inh",
+		SessionID: "session-inh-0001",
+		TTLSec:    300,
+	})
+	if err != nil || !hbExp.Renewed {
+		t.Fatalf("HeartbeatLease explicit: err=%v res=%+v", err, hbExp)
+	}
+	if hbExp.UnreadMessages != 1 {
+		t.Fatalf("expected explicit session HeartbeatLease UnreadMessages=1, got %d", hbExp.UnreadMessages)
+	}
+}
