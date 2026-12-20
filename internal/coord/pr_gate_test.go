@@ -16582,8 +16582,8 @@ func TestPRGateWatcher_FlushOnlyRepairsCoalescePerService(t *testing.T) {
 	flushSvcsLen := len(w.pendingFlushServices)
 	w.mu.Unlock()
 
-	if repairsLen > maxPRGatePendingNotifies || flushSvcsLen != 1 {
-		t.Fatalf("expected flush-only obligations coalesced to 1 service with <=%d pendingMarkerRepairs, got repairs=%d flushSvcs=%d", maxPRGatePendingNotifies, repairsLen, flushSvcsLen)
+	if repairsLen != total || flushSvcsLen != 1 {
+		t.Fatalf("expected all %d distinct flush-only obligations retained and coalesced to 1 service, got repairs=%d flushSvcs=%d", total, repairsLen, flushSvcsLen)
 	}
 
 	w.flushPendingNotifications(context.Background())
@@ -17004,7 +17004,7 @@ func TestPRGateWatcher_NonterminalFlushOnlyRepairsSurviveStoreSwap(t *testing.T)
 	ctx := context.Background()
 	now := time.Now().UTC()
 	const repo = "tree-db/treedb-repo-mcp"
-	const total = 70 // > previous 64-item cap
+	const total = maxPRGatePendingNotifies + 64 // 576 > maxPRGatePendingNotifies
 
 	w.mu.Lock()
 	for i := 0; i < total; i++ {

@@ -1737,13 +1737,13 @@ func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 			}
 			// Coalesce nonterminal flush-only repairs by delivery key so
 			// repeated transitions for the same subscription never duplicate,
-			// and retain up to maxPRGatePendingNotifies so a store replacement
-			// before flush succeeds recovers them. Active-service flushes stay
-			// coalesced to 1 attempt per Service via pendingFlushServices.
+			// retaining every distinct subscription's latest unflushed item
+			// (bounded by enforceRetryAdmissionLocked on new watch admission)
+			// so a store replacement recovers all of them. Active-service
+			// flushes stay coalesced to 1 attempt per Service via
+			// pendingFlushServices.
 			if !item.terminal {
 				pk := w.pendingKey(item)
-				replaced := false
-				totalFlushOnly := 0
 				for id, p := range w.pendingMarkerRepairs {
 					if !isFlushOnlyRepairItem(p) || p.terminal {
 						continue
@@ -1751,16 +1751,11 @@ func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 					if w.pendingKey(p) == pk {
 						if item.stateSeq >= p.stateSeq {
 							delete(w.pendingMarkerRepairs, id)
-							replaced = true
 						} else {
 							return
 						}
-						continue
+						break
 					}
-					totalFlushOnly++
-				}
-				if !replaced && totalFlushOnly >= maxPRGatePendingNotifies {
-					return
 				}
 			}
 		}
