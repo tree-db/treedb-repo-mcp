@@ -1376,7 +1376,11 @@ func TestMCPToolAnnotationsAll27Tools(t *testing.T) {
 func TestAutoStartDaemonHelper(t *testing.T) {
 	switch os.Getenv("TREEDB_MCP_442_HELPER") {
 	case "exit3":
-		fmt.Fprintln(os.Stderr, "boom: index corrupt")
+		msg := os.Getenv("TREEDB_MCP_442_HELPER_MSG")
+		if msg == "" {
+			msg = "boom: index corrupt"
+		}
+		fmt.Fprintln(os.Stderr, msg)
 		os.Exit(3)
 	case "timeout":
 		if pidFile := os.Getenv("TREEDB_MCP_442_HELPER_PIDFILE"); pidFile != "" {
@@ -1390,9 +1394,54 @@ func TestAutoStartDaemonHelper(t *testing.T) {
 			_ = os.WriteFile(p, []byte("spawned"), 0o600)
 		}
 		os.Exit(0)
+	case "concurrent":
+		spawnDir := os.Getenv("TREEDB_MCP_442_HELPER_SPAWNDIR")
+		sockPath := os.Getenv("TREEDB_MCP_442_HELPER_SOCK")
+		pidFile := os.Getenv("TREEDB_MCP_442_HELPER_PIDFILE")
+		if spawnDir != "" {
+			_ = os.WriteFile(filepath.Join(spawnDir, fmt.Sprintf("spawn-%d.txt", os.Getpid())), []byte("1"), 0o600)
+		}
+		lockFile := filepath.Join(spawnDir, "store.lock")
+		lf, err := os.OpenFile(lockFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "store lock busy: %v\n", err)
+			os.Exit(1)
+		}
+		_ = lf.Close()
+		if pidFile != "" {
+			_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
+		}
+		// Simulate opening the store before binding the Unix socket.
+		time.Sleep(300 * time.Millisecond)
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "listen unix: %v\n", err)
+			os.Exit(2)
+		}
+		go func() {
+			for {
+				c, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+		time.Sleep(2 * time.Second)
+		_ = ln.Close()
+		os.Exit(0)
 	default:
 		return
 	}
+}
+
+func findAutoStartLogs(t *testing.T, dir, sockBase string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, sockBase+"-*.autostart.log"))
+	if err != nil {
+		t.Fatalf("glob logs for %s: %v", sockBase, err)
+	}
+	return matches
 }
 
 func TestRunStdioProxy_AutoStartFailsFastWithLogTail(t *testing.T) {
@@ -1403,7 +1452,6 @@ func TestRunStdioProxy_AutoStartFailsFastWithLogTail(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 
 	sockPath := filepath.Join(dir, "daemon.sock")
-	wantLogPath := filepath.Join(dir, "daemon-autostart.log")
 	t.Setenv("TREEDB_MCP_442_HELPER", "exit3")
 
 	start := time.Now()
@@ -1422,18 +1470,149 @@ func TestRunStdioProxy_AutoStartFailsFastWithLogTail(t *testing.T) {
 	if elapsed >= 2*time.Second {
 		t.Fatalf("expected fast failure (<2s), took %v (err: %v)", elapsed, err)
 	}
+	logs := findAutoStartLogs(t, dir, "daemon.sock")
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 autostart log for daemon.sock, got %v", logs)
+	}
 	msg := err.Error()
-	for _, want := range []string{"boom: index corrupt", "exit status 3", wantLogPath} {
+	for _, want := range []string{"boom: index corrupt", "exit status 3", logs[0]} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("expected error to contain %q, got: %s", want, msg)
 		}
 	}
-	logBytes, readErr := os.ReadFile(wantLogPath)
+	logBytes, readErr := os.ReadFile(logs[0])
 	if readErr != nil {
-		t.Fatalf("expected log file %s to exist: %v", wantLogPath, readErr)
+		t.Fatalf("expected log file %s to exist: %v", logs[0], readErr)
 	}
 	if !strings.Contains(string(logBytes), "boom: index corrupt") {
 		t.Fatalf("expected log file to contain daemon stderr, got: %q", string(logBytes))
+	}
+}
+
+func TestRunStdioProxy_AutoStartDistinctLogsForSameStem(t *testing.T) {
+	dir, err := os.MkdirTemp("", "tmcp442-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	sockA := filepath.Join(dir, "daemon.alpha")
+	sockB := filepath.Join(dir, "daemon.beta")
+	t.Setenv("TREEDB_MCP_442_HELPER", "exit3")
+
+	t.Setenv("TREEDB_MCP_442_HELPER_MSG", "alpha-only-error")
+	errA := mcpserver.RunStdioProxyWithProfile(
+		context.Background(),
+		sockA,
+		[]string{"-test.run=^TestAutoStartDaemonHelper$"},
+		bytes.NewReader(nil),
+		&bytes.Buffer{},
+		mcpserver.ProfileFull,
+	)
+	if errA == nil {
+		t.Fatal("expected error for daemon.alpha")
+	}
+
+	t.Setenv("TREEDB_MCP_442_HELPER_MSG", "beta-only-error")
+	errB := mcpserver.RunStdioProxyWithProfile(
+		context.Background(),
+		sockB,
+		[]string{"-test.run=^TestAutoStartDaemonHelper$"},
+		bytes.NewReader(nil),
+		&bytes.Buffer{},
+		mcpserver.ProfileFull,
+	)
+	if errB == nil {
+		t.Fatal("expected error for daemon.beta")
+	}
+
+	logsA := findAutoStartLogs(t, dir, "daemon.alpha")
+	logsB := findAutoStartLogs(t, dir, "daemon.beta")
+	if len(logsA) != 1 || len(logsB) != 1 {
+		t.Fatalf("expected 1 log each, got alpha=%v beta=%v", logsA, logsB)
+	}
+	if logsA[0] == logsB[0] {
+		t.Fatalf("expected distinct log paths for daemon.alpha and daemon.beta, both got %s", logsA[0])
+	}
+	if !strings.Contains(errA.Error(), logsA[0]) || !strings.Contains(errB.Error(), logsB[0]) {
+		t.Fatalf("errors did not reference respective logs: errA=%v errB=%v", errA, errB)
+	}
+	contentA, err := os.ReadFile(logsA[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	contentB, err := os.ReadFile(logsB[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(contentA), "alpha-only-error") || strings.Contains(string(contentA), "beta-only-error") {
+		t.Fatalf("daemon.alpha log corrupted/truncated: %q", string(contentA))
+	}
+	if !strings.Contains(string(contentB), "beta-only-error") || strings.Contains(string(contentB), "alpha-only-error") {
+		t.Fatalf("daemon.beta log corrupted/truncated: %q", string(contentB))
+	}
+}
+
+func TestRunStdioProxy_ConcurrentAutoStartSerializesAndRechecks(t *testing.T) {
+	dir, err := os.MkdirTemp("", "tmcp442-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	spawnDir := filepath.Join(dir, "spawns")
+	if err := os.MkdirAll(spawnDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(dir, "daemon.sock")
+	pidFile := filepath.Join(dir, "helper.pid")
+
+	t.Setenv("TREEDB_MCP_442_HELPER", "concurrent")
+	t.Setenv("TREEDB_MCP_442_HELPER_SPAWNDIR", spawnDir)
+	t.Setenv("TREEDB_MCP_442_HELPER_SOCK", sockPath)
+	t.Setenv("TREEDB_MCP_442_HELPER_PIDFILE", pidFile)
+	t.Cleanup(func() {
+		b, readErr := os.ReadFile(pidFile)
+		if readErr != nil {
+			return
+		}
+		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil && pid > 0 {
+			if proc, findErr := os.FindProcess(pid); findErr == nil {
+				_ = proc.Signal(syscall.SIGKILL)
+			}
+		}
+	})
+
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- mcpserver.RunStdioProxyWithProfile(
+				context.Background(),
+				sockPath,
+				[]string{"-test.run=^TestAutoStartDaemonHelper$"},
+				bytes.NewReader(nil),
+				&bytes.Buffer{},
+				mcpserver.ProfileFull,
+			)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for callErr := range errs {
+		if callErr != nil {
+			t.Fatalf("concurrent RunStdioProxyWithProfile failed: %v", callErr)
+		}
+	}
+
+	spawns, err := filepath.Glob(filepath.Join(spawnDir, "spawn-*.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spawns) != 1 {
+		t.Fatalf("expected exactly 1 daemon spawn under concurrent startup, got %d (%v)", len(spawns), spawns)
 	}
 }
 
@@ -1445,7 +1624,6 @@ func TestRunStdioProxy_AutoStartTimeoutIncludesLogPathAndOutput(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 
 	sockPath := filepath.Join(dir, "daemon.sock")
-	wantLogPath := filepath.Join(dir, "daemon-autostart.log")
 	pidFile := filepath.Join(dir, "helper.pid")
 	t.Setenv("TREEDB_MCP_442_HELPER", "timeout")
 	t.Setenv("TREEDB_MCP_442_HELPER_PIDFILE", pidFile)
@@ -1477,8 +1655,12 @@ func TestRunStdioProxy_AutoStartTimeoutIncludesLogPathAndOutput(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded error, got: %v", err)
 	}
+	logs := findAutoStartLogs(t, dir, "daemon.sock")
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 autostart log for daemon.sock, got %v", logs)
+	}
 	msg := err.Error()
-	for _, want := range []string{wantLogPath, "still booting daemon"} {
+	for _, want := range []string{logs[0], "still booting daemon"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("expected timeout error to contain %q, got: %s", want, msg)
 		}
@@ -1493,7 +1675,6 @@ func TestRunStdioProxy_AlreadyListeningSkipsSpawnAndLog(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 
 	sockPath := filepath.Join(dir, "daemon.sock")
-	wantLogPath := filepath.Join(dir, "daemon-autostart.log")
 	sentinel := filepath.Join(dir, "spawned.txt")
 
 	ln, err := net.Listen("unix", sockPath)
@@ -1519,7 +1700,7 @@ func TestRunStdioProxy_AlreadyListeningSkipsSpawnAndLog(t *testing.T) {
 	if _, statErr := os.Stat(sentinel); !os.IsNotExist(statErr) {
 		t.Fatalf("expected helper not to be spawned, stat err=%v", statErr)
 	}
-	if _, statErr := os.Stat(wantLogPath); !os.IsNotExist(statErr) {
-		t.Fatalf("expected log file not to be created when daemon already listening, stat err=%v", statErr)
+	if logs := findAutoStartLogs(t, dir, "daemon.sock"); len(logs) != 0 {
+		t.Fatalf("expected no log file to be created when daemon already listening, got %v", logs)
 	}
 }
