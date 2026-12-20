@@ -94,7 +94,7 @@ def _extract_valid_defender_counts(
     Returns `(None, None)` if any present count is malformed or contradicts
     `draft_findings`, `is_clean`, or `len(findings)`.
     """
-    if p3.get("defender_skipped") is not None and not isinstance(p3.get("defender_skipped"), bool):
+    if "defender_skipped" in p3 and not isinstance(p3["defender_skipped"], bool):
         return None, None
     if p3.get("defender_skipped") is True:
         # Defender was skipped: reject any contradictory draft/count telemetry;
@@ -259,12 +259,15 @@ def _is_missing_test_golden(golden: dict[str, Any]) -> bool:
 
 
 def _is_missing_test_finding(finding: dict[str, Any]) -> bool:
-    cat = str(finding.get("category") or "").strip().upper()
+    raw_cat = str(finding.get("category") or "")
+    explicit = finding.get("category_explicit")
+    has_explicit = explicit if isinstance(explicit, bool) else jg.has_usable_category(raw_cat)
+    if has_explicit:
+        return jg.normalize_category(raw_cat) == "test_gap"
     title = str(finding.get("title") or "").strip().upper()
     expl = str(finding.get("explanation") or "").strip().upper()
     return (
-        cat in ("TEST_GAP", "MISSING_TEST_PREDICTED_FAIL", "MISSING_BOUNDARY_TEST")
-        or "MISSING_TEST_PREDICTED_FAIL" in title
+        "MISSING_TEST_PREDICTED_FAIL" in title
         or "MISSING_TEST_PREDICTED_FAIL" in expl
         or "MISSING REGRESSION TEST" in title
         or "MISSING TEST" in title
@@ -637,8 +640,54 @@ def _merge_prior_charge_onto_trial(trial: dict[str, Any], prior: dict[str, Any])
     p_cost = float(prior.get("budget_charged_cost_usd") or 0) if _is_finite_number(prior.get("budget_charged_cost_usd")) else 0.0
     t_cost = float(trial.get("budget_charged_cost_usd") or trial.get("cost_usd") or 0) if _is_finite_number(trial.get("budget_charged_cost_usd") or trial.get("cost_usd")) else 0.0
     if p_cost > t_cost:
-        merged["budget_charged_cost_usd"] = round(p_cost, 6)
+        merged["budget_charged_cost_usd"] = p_cost
     return merged
+
+
+def _trial_identity_tuple(rec: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Return experiment identity fields used to avoid mixing superseded cross-revision successes."""
+    effort = str(rec.get("reasoning_effort") or rec.get("effort") or "default").strip() or "default"
+    return (
+        str(rec.get("prompt_fp") or ""),
+        effort,
+        str(rec.get("runner_bin") or ""),
+        str(rec.get("treedb_bin_fp") or ""),
+    )
+
+
+def _trial_slot_key(rec: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Return `(model, effort, arm, task_id)` grouping key for a trial record."""
+    raw_task = rec.get("task") if isinstance(rec.get("task"), dict) else {}
+    model = str(rec.get("model") or "unknown").strip() or "unknown"
+    effort = str(rec.get("reasoning_effort") or rec.get("effort") or "default").strip() or "default"
+    arm = str(rec.get("arm") or "").strip()
+    tid = str(raw_task.get("task_id") or rec.get("task_id") or "").strip()
+    return (model, effort, arm, tid)
+
+
+def _build_active_identities_by_slot(
+    trials: Sequence[dict[str, Any]],
+    superseded_ids: set[str],
+) -> dict[tuple[str, str, str, str], set[tuple[str, str, str, str]]]:
+    """Index non-superseded trial identities by `(model, effort, arm, task_id)`."""
+    active: dict[tuple[str, str, str, str], set[tuple[str, str, str, str]]] = defaultdict(set)
+    for t in trials:
+        aid = str(t.get("attempt_id") or "").strip()
+        if aid and aid in superseded_ids:
+            continue
+        active[_trial_slot_key(t)].add(_trial_identity_tuple(t))
+    return active
+
+
+def _can_restore_superseded_ok(
+    trial: dict[str, Any],
+    active_by_slot: dict[tuple[str, str, str, str], set[tuple[str, str, str, str]]],
+) -> bool:
+    """Restore a superseded `ok=True` trial only if no active trial for the same slot has a conflicting identity."""
+    active_ids = active_by_slot.get(_trial_slot_key(trial))
+    if not active_ids:
+        return True
+    return _trial_identity_tuple(trial) in active_ids
 
 
 def reconcile_checkpoint_payloads(
@@ -734,6 +783,10 @@ def reconcile_checkpoint_payloads(
         if str(p.get("attempt_id") or "").strip()
     }
 
+    active_by_slot = _build_active_identities_by_slot(
+        [t for tlist in per_payload_trials for t in tlist],
+        superseded_ids,
+    )
     reconciled_trials: list[dict[str, Any]] = []
     seen_trial_ids: set[str] = set()
     kept_ok_attempt_ids: set[str] = set()
@@ -744,7 +797,7 @@ def reconcile_checkpoint_payloads(
                 if aid in seen_trial_ids:
                     continue
                 if aid in superseded_ids:
-                    if not bool(t.get("ok")):
+                    if not bool(t.get("ok")) or not _can_restore_superseded_ok(t, active_by_slot):
                         continue
                     # Preserve full successful trial evidence when a later checkpoint carries only its charge.
                     t = _merge_prior_charge_onto_trial(t, prior_by_attempt_id[aid])
@@ -799,6 +852,7 @@ def score_qualification_trials(
         if str(p.get("attempt_id") or "").strip()
     }
 
+    active_by_slot = _build_active_identities_by_slot(trials, superseded_attempt_ids)
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     seen_trial_attempt_ids: set[str] = set()
     kept_ok_attempt_ids: set[str] = set()
@@ -808,7 +862,7 @@ def score_qualification_trials(
             if aid in seen_trial_attempt_ids:
                 continue
             if aid in superseded_attempt_ids:
-                if not bool(t.get("ok")):
+                if not bool(t.get("ok")) or not _can_restore_superseded_ok(t, active_by_slot):
                     continue
                 t = _merge_prior_charge_onto_trial(t, prior_by_attempt_id[aid])
                 kept_ok_attempt_ids.add(aid)
@@ -989,7 +1043,7 @@ def score_qualification_trials(
 
             p2 = tr.get("pass2") if isinstance(tr.get("pass2"), dict) else None
             p2_tok = p2.get("tokens") if p2 is not None else None
-            if _is_finite_number(p2_tok) and p2_tok > 0:
+            if _is_valid_nonneg_int(p2_tok) and int(p2_tok) > 0:
                 pass2_tokens_list.append(int(p2_tok))
 
             if is_clean:
