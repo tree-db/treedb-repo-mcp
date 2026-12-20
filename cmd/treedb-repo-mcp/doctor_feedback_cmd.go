@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
@@ -204,7 +206,7 @@ func buildDoctorReport(home, cfgPath string) doctorReport {
 		}
 	}
 
-	// 6. Optional HTTP daemon /health + github_quota probe
+	// 6. Optional HTTP daemon /health probe
 	if addr := strings.TrimSpace(reg.HTTPAddr); addr != "" {
 		probeHost := addr
 		if strings.HasPrefix(probeHost, "0.0.0.0:") {
@@ -271,19 +273,21 @@ var (
 	redactTokenRe = regexp.MustCompile(`(?i)\b(ghp_[A-Za-z0-9_]{10,}|gho_[A-Za-z0-9_]{10,}|ghs_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{12,}|bearer\s+[A-Za-z0-9._-]+)\b`)
 	redactPEMRe   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	redactEmailRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	redactHomeRe  = regexp.MustCompile(`(/Users/[^/\s]+|/home/[^/\s]+)`)
+	redactPathRe  = regexp.MustCompile(`(/(Users|home|tmp|var|opt|mnt)/[^\s"':,]+|[A-Za-z]:\\[^\s"':,]+)`)
 )
 
-// redactDiagnosticText strips secrets, PEM blocks, emails, and user home paths
-// before any diagnostic bundle is printed or placed into a GitHub Issue URL.
+// redactDiagnosticText strips secrets, PEM blocks, emails, and local file paths
+// before any diagnostic bundle or title is printed or placed into a GitHub Issue URL.
 func redactDiagnosticText(in string) string {
 	out := redactPEMRe.ReplaceAllString(in, "[REDACTED_PRIVATE_KEY]")
 	out = redactTokenRe.ReplaceAllString(out, "[REDACTED_TOKEN]")
 	out = redactEmailRe.ReplaceAllString(out, "[REDACTED_EMAIL]")
-	out = redactHomeRe.ReplaceAllString(out, "<HOME>")
+	out = redactPathRe.ReplaceAllString(out, "<PATH>")
 	return out
 }
 
+// buildBugReportBundle emits strictly allowlisted anonymized status fields —
+// never raw executable paths, raw registry errors, repo names, or private keys.
 func buildBugReportBundle(home, cfgPath, note string) string {
 	rep := buildDoctorReport(home, cfgPath)
 	var b strings.Builder
@@ -296,31 +300,64 @@ func buildBugReportBundle(home, cfgPath, note string) string {
 	}
 	fmt.Fprintf(&b, "\n### Anonymized Doctor Checks\n")
 	for _, c := range rep.Checks {
-		// Never emit full registry paths or repo names.
-		summary := redactDiagnosticText(c.Summary)
-		if c.Name == "registry" {
-			summary = strings.Split(summary, " in ")[0]
+		fmt.Fprintf(&b, "- [%s] `%s`\n", strings.ToUpper(c.Status), c.Name)
+	}
+	if reg, err := config.LoadRegistry(config.ExpandHomePath(cfgPath)); err == nil {
+		mode := "token"
+		if reg.GitHubAuth != nil {
+			mode = reg.GitHubAuth.EffectiveMode()
 		}
-		fmt.Fprintf(&b, "- [%s] `%s`: %s\n", strings.ToUpper(c.Status), c.Name, summary)
+		fmt.Fprintf(&b, "\n### Anonymized Config Summary\n")
+		fmt.Fprintf(&b, "- Registered repo count: `%d`\n", len(reg.Repos))
+		fmt.Fprintf(&b, "- GitHub auth mode: `%s`\n", mode)
+		fmt.Fprintf(&b, "- HTTP listener configured: `%t`\n", strings.TrimSpace(reg.HTTPAddr) != "")
 	}
 	return redactDiagnosticText(b.String())
 }
 
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
+}
+
 func buildGitHubIssueURL(title, body string) string {
 	const maxURLLen = 7000
-	q := url.Values{}
-	q.Set("title", title)
-	q.Set("body", body)
-	full := "https://github.com/tree-db/treedb-repo-mcp/issues/new?" + q.Encode()
-	if len(full) <= maxURLLen {
+	const base = "https://github.com/tree-db/treedb-repo-mcp/issues/new?"
+	safeTitle := truncateUTF8(redactDiagnosticText(strings.TrimSpace(title)), 120)
+	if safeTitle == "" {
+		safeTitle = "Bug report: treedb-repo-mcp"
+	}
+	safeBody := redactDiagnosticText(body)
+
+	encode := func(t, b string) string {
+		q := url.Values{}
+		q.Set("title", t)
+		q.Set("body", b)
+		return base + q.Encode()
+	}
+	if full := encode(safeTitle, safeBody); len(full) <= maxURLLen {
 		return full
 	}
-	truncated := body
-	if len(truncated) > 2500 {
-		truncated = truncated[:2500] + "\n\n_(truncated to fit URL limit; paste full bundle from --out)_"
+	const suffix = "\n\n_(truncated to fit URL limit; paste full bundle from --out)_"
+	lo, hi := 0, len(safeBody)
+	best := encode(safeTitle, suffix)
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		cand := truncateUTF8(safeBody, mid) + suffix
+		u := encode(safeTitle, cand)
+		if len(u) <= maxURLLen {
+			best = u
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
 	}
-	q.Set("body", truncated)
-	return "https://github.com/tree-db/treedb-repo-mcp/issues/new?" + q.Encode()
+	return best
 }
 
 func runBugReport(args []string) error {
@@ -388,6 +425,7 @@ func removeManagedDirectiveBlock(path string, dryRun bool) error {
 
 func removeManagedSkills(skillsDir string, dryRun bool) error {
 	bundled := skills.BundledSkills()
+	var errs []error
 	for name := range bundled {
 		dst := filepath.Join(skillsDir, name, "SKILL.md")
 		raw, err := os.ReadFile(dst)
@@ -395,7 +433,8 @@ func removeManagedSkills(skillsDir string, dryRun bool) error {
 			continue
 		}
 		if err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if !strings.Contains(string(raw), skills.ManagedSkillMarker) {
 			fmt.Printf("  preserved custom skill %s\n", dst)
@@ -405,10 +444,33 @@ func removeManagedSkills(skillsDir string, dryRun bool) error {
 			fmt.Printf("[dry-run] remove managed skill %s\n", dst)
 			continue
 		}
-		_ = os.Remove(dst)
+		if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+		for rel := range skills.BundledSkillReferences()[name] {
+			refDst := filepath.Join(skillsDir, name, filepath.FromSlash(rel))
+			if err := os.Remove(refDst); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, err)
+			}
+			_ = os.Remove(filepath.Dir(refDst))
+		}
 		_ = os.Remove(filepath.Dir(dst))
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+func isManagedTreeDBServerEntry(val any) bool {
+	m, ok := val.(map[string]any)
+	if !ok {
+		return false
+	}
+	if cmd, ok := m["command"].(string); ok {
+		base := strings.ToLower(filepath.Base(strings.TrimSpace(cmd)))
+		if base == "treedb-repo-mcp" || base == "treedb-repo-mcp.exe" {
+			return true
+		}
+	}
+	return false
 }
 
 func removeJSONMCPServerEntry(path, serverName string, dryRun bool) error {
@@ -419,11 +481,8 @@ func removeJSONMCPServerEntry(path, serverName string, dryRun bool) error {
 	if err != nil {
 		return err
 	}
-	var root map[string]any
+	root := map[string]any{}
 	if err := jsoncodec.DecodeObject(raw, func(k, v []byte, dt jsonparser.ValueType) error {
-		if root == nil {
-			root = map[string]any{}
-		}
 		val, dErr := jsoncodec.DecodeAnyValue(v, dt)
 		if dErr != nil {
 			return dErr
@@ -431,13 +490,18 @@ func removeJSONMCPServerEntry(path, serverName string, dryRun bool) error {
 		root[string(k)] = val
 		return nil
 	}); err != nil {
-		return nil
+		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	servers, ok := root["mcpServers"].(map[string]any)
 	if !ok {
 		return nil
 	}
-	if _, exists := servers[serverName]; !exists {
+	entry, exists := servers[serverName]
+	if !exists {
+		return nil
+	}
+	if !isManagedTreeDBServerEntry(entry) {
+		fmt.Printf("  preserved custom mcpServers.%s in %s\n", serverName, path)
 		return nil
 	}
 	if dryRun {
@@ -454,29 +518,80 @@ func removeJSONMCPServerEntry(path, serverName string, dryRun bool) error {
 	return writeFileAtomic(path, out, 0o644)
 }
 
+func removeCodexTOMLMCPSection(path, sectionName string, dryRun bool) error {
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	header := "[mcp_servers." + sectionName + "]"
+	lines := strings.Split(string(raw), "\n")
+	var out []string
+	skipping := false
+	removed := false
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "[") && strings.HasSuffix(trim, "]") {
+			if trim == header {
+				skipping = true
+				removed = true
+				continue
+			}
+			skipping = false
+		}
+		if !skipping {
+			out = append(out, line)
+		}
+	}
+	if !removed {
+		return nil
+	}
+	if dryRun {
+		fmt.Printf("[dry-run] remove %s from %s\n", header, path)
+		return nil
+	}
+	res := strings.TrimSpace(strings.Join(out, "\n"))
+	if res != "" {
+		res += "\n"
+	}
+	return writeFileAtomic(path, []byte(res), 0o644)
+}
+
 func runSetupUninstall(home string, clients []string, dryRun bool) error {
+	var errs []error
+	record := func(err error) {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
 	for _, c := range clients {
 		switch c {
 		case "antigravity":
-			_ = removeJSONMCPServerEntry(filepath.Join(home, ".gemini", "config", "mcp_config.json"), "treedb", dryRun)
-			_ = removeManagedDirectiveBlock(filepath.Join(home, ".gemini", "GEMINI.md"), dryRun)
-			_ = removeManagedSkills(filepath.Join(home, ".gemini", "skills"), dryRun)
+			record(removeJSONMCPServerEntry(filepath.Join(home, ".gemini", "config", "mcp_config.json"), "treedb", dryRun))
+			record(removeManagedDirectiveBlock(filepath.Join(home, ".gemini", "GEMINI.md"), dryRun))
+			record(removeManagedSkills(filepath.Join(home, ".gemini", "skills"), dryRun))
 		case "claude":
-			_ = removeJSONMCPServerEntry(filepath.Join(home, ".claude.json"), "treedb", dryRun)
-			_ = removeManagedDirectiveBlock(filepath.Join(home, ".claude", "CLAUDE.md"), dryRun)
-			_ = removeManagedSkills(filepath.Join(home, ".claude", "skills"), dryRun)
+			record(removeJSONMCPServerEntry(filepath.Join(home, ".claude.json"), "treedb", dryRun))
+			record(removeManagedDirectiveBlock(filepath.Join(home, ".claude", "CLAUDE.md"), dryRun))
+			record(removeManagedSkills(filepath.Join(home, ".claude", "skills"), dryRun))
 		case "codex":
-			_ = removeManagedDirectiveBlock(filepath.Join(home, ".codex", "AGENTS.md"), dryRun)
-			_ = removeManagedSkills(filepath.Join(home, ".codex", "skills"), dryRun)
+			record(removeCodexTOMLMCPSection(filepath.Join(home, ".codex", "config.toml"), "treedb", dryRun))
+			record(removeManagedDirectiveBlock(filepath.Join(home, ".codex", "AGENTS.md"), dryRun))
+			record(removeManagedSkills(filepath.Join(home, ".codex", "skills"), dryRun))
 		case "cursor":
-			_ = removeJSONMCPServerEntry(filepath.Join(home, ".cursor", "mcp.json"), "treedb", dryRun)
-			_ = removeManagedDirectiveBlock(filepath.Join(home, ".cursor", "rules", "treedb.mdc"), dryRun)
+			record(removeJSONMCPServerEntry(filepath.Join(home, ".cursor", "mcp.json"), "treedb", dryRun))
+			record(removeManagedDirectiveBlock(filepath.Join(home, ".cursor", "rules", "treedb.mdc"), dryRun))
 		case "pi":
 			piDir := resolvePiAgentDir(home)
-			_ = removeJSONMCPServerEntry(filepath.Join(piDir, "mcp.json"), "treedb", dryRun)
-			_ = removeManagedDirectiveBlock(filepath.Join(piDir, "AGENTS.md"), dryRun)
-			_ = removeManagedSkills(filepath.Join(piDir, "skills"), dryRun)
+			record(removeJSONMCPServerEntry(filepath.Join(piDir, "mcp.json"), "treedb", dryRun))
+			record(removeManagedDirectiveBlock(filepath.Join(piDir, "AGENTS.md"), dryRun))
+			record(removeManagedSkills(filepath.Join(piDir, "skills"), dryRun))
 		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("uninstall completed with errors: %w", err)
 	}
 	if dryRun {
 		fmt.Printf("Dry run complete: would remove TreeDB-managed entries for client(s): %s\n", strings.Join(clients, ", "))

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +32,7 @@ func TestRedactDiagnosticText_StripsAllSensitiveData(t *testing.T) {
 		"alice@example.com",
 		"/Users/alice",
 		"/home/bob",
+		"secret-repo",
 		"MIIEowIBAAKCAQE",
 	} {
 		if strings.Contains(got, leaked) {
@@ -62,12 +64,20 @@ func TestBuildDoctorAndBugReport_AndURLCap(t *testing.T) {
 		}
 	}
 
-	longURL := buildGitHubIssueURL("Test", strings.Repeat("x", 20000))
+	// Title redaction + strict encoded URL cap including percent-encoding & Unicode.
+	longURL := buildGitHubIssueURL("Error for alice@example.com "+strings.Repeat("T", 500), strings.Repeat("%🔥", 5000))
 	if !strings.HasPrefix(longURL, "https://github.com/tree-db/treedb-repo-mcp/issues/new?") {
 		t.Fatalf("unexpected issue URL prefix: %s", longURL[:80])
 	}
 	if len(longURL) > 7000 {
-		t.Fatalf("expected URL capped <= 7000 bytes, got %d", len(longURL))
+		t.Fatalf("expected encoded URL capped <= 7000 bytes, got %d", len(longURL))
+	}
+	parsed, err := url.Parse(longURL)
+	if err != nil {
+		t.Fatalf("parse issue URL: %v", err)
+	}
+	if strings.Contains(parsed.Query().Get("title"), "alice@example.com") {
+		t.Fatalf("issue URL title leaked email: %s", parsed.Query().Get("title"))
 	}
 }
 
@@ -79,11 +89,21 @@ func TestSetupUninstall_PreservesCustomConfigAndSkills(t *testing.T) {
 	if err := os.WriteFile(claudeJSON, []byte(`{"mcpServers":{"treedb":{"command":"treedb-repo-mcp"},"other":{"command":"foo"}}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Seed CLAUDE.md with user note + managed directive block.
-	claudeMD := filepath.Join(home, ".claude", "CLAUDE.md")
-	if err := os.MkdirAll(filepath.Dir(claudeMD), 0o755); err != nil {
+	// Seed Cursor config with a CUSTOM server named treedb (must be preserved!).
+	cursorJSON := filepath.Join(home, ".cursor", "mcp.json")
+	_ = os.MkdirAll(filepath.Dir(cursorJSON), 0o755)
+	if err := os.WriteFile(cursorJSON, []byte(`{"mcpServers":{"treedb":{"command":"my-custom-server"}}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Seed Codex config.toml with [mcp_servers.treedb] + unrelated section.
+	codexTOML := filepath.Join(home, ".codex", "config.toml")
+	_ = os.MkdirAll(filepath.Dir(codexTOML), 0o755)
+	if err := os.WriteFile(codexTOML, []byte("[mcp_servers.treedb]\ncommand = \"treedb-repo-mcp\"\n\n[mcp_servers.other]\ncommand = \"bar\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Seed CLAUDE.md with user note + managed directive block.
+	claudeMD := filepath.Join(home, ".claude", "CLAUDE.md")
+	_ = os.MkdirAll(filepath.Dir(claudeMD), 0o755)
 	if err := os.WriteFile(claudeMD, []byte("# My Custom Rules\n\n"+buildIDEDirectiveProfile("claude", "", "solo")), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -95,13 +115,21 @@ func TestSetupUninstall_PreservesCustomConfigAndSkills(t *testing.T) {
 	_ = os.WriteFile(managedSkill, []byte(skills.SearchSkillMD), 0o644)
 	_ = os.WriteFile(customSkill, []byte("# My custom memory skill without marker\n"), 0o644)
 
-	if err := runSetupUninstall(home, []string{"claude"}, false); err != nil {
+	if err := runSetupUninstall(home, []string{"claude", "cursor", "codex"}, false); err != nil {
 		t.Fatalf("runSetupUninstall: %v", err)
 	}
 
 	gotJSON, _ := os.ReadFile(claudeJSON)
 	if strings.Contains(string(gotJSON), `"treedb"`) || !strings.Contains(string(gotJSON), `"other"`) {
 		t.Fatalf("unexpected claude.json after uninstall:\n%s", string(gotJSON))
+	}
+	gotCursor, _ := os.ReadFile(cursorJSON)
+	if !strings.Contains(string(gotCursor), `"my-custom-server"`) {
+		t.Fatalf("custom cursor server named treedb was removed:\n%s", string(gotCursor))
+	}
+	gotCodex, _ := os.ReadFile(codexTOML)
+	if strings.Contains(string(gotCodex), "[mcp_servers.treedb]") || !strings.Contains(string(gotCodex), "[mcp_servers.other]") {
+		t.Fatalf("unexpected codex config.toml after uninstall:\n%s", string(gotCodex))
 	}
 	gotMD, _ := os.ReadFile(claudeMD)
 	if !strings.Contains(string(gotMD), "# My Custom Rules") || strings.Contains(string(gotMD), setupDirectiveStart) {

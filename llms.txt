@@ -20,8 +20,8 @@ Pairing `treedb-repo-mcp` with its search and scoped-memory skills is critical (
    - **Level-1 bug reports opt-in (default: `off`):** Clearly state that no source code, prompts, file paths, repo names, or tokens ever leave the machine; Level-1 only generates a previewable redacted bundle + pre-filled GitHub Issue URL when the user runs `treedb-repo-mcp bug-report` (change anytime with `treedb-repo-mcp feedback off`).
 3. **Preview → apply explicitly** *(pass the exact same `--client`, `--profile`, `--bug-reports`, and optional `--url` flags to both commands; omit `--url` for local stdio, pass `--url http://127.0.0.1:7337/mcp` for local HTTP daemon, or the user's shared server URL for remote)*:
    ```sh
-   treedb-repo-mcp setup --dry-run --non-interactive --profile <solo|fleet> --run-mode <stdio|http_daemon|remote> --bug-reports <off|local> --client <selected> [--url <http://.../mcp>]
-   treedb-repo-mcp setup --non-interactive --profile <solo|fleet> --run-mode <stdio|http_daemon|remote> --bug-reports <off|local> --client <selected> [--url <http://.../mcp>]
+   treedb-repo-mcp setup --dry-run --non-interactive --profile <solo|fleet> --run-mode <stdio|http_daemon|remote> --bug-reports <off|local> --client <selected> [--url <http://.../mcp> --verify-health]
+   treedb-repo-mcp setup --non-interactive --profile <solo|fleet> --run-mode <stdio|http_daemon|remote> --bug-reports <off|local> --client <selected> [--url <http://.../mcp> --verify-health]
    ```
 4. **Register, verify, and run a "First 60 Seconds" payoff query** *(skip local `repo add`/`sync` when connecting to an existing remote shared server; start `treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.0.0.1:7337` if local HTTP daemon mode was chosen)*:
    ```sh

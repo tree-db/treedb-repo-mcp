@@ -142,7 +142,7 @@ func runSetup(args []string) error {
 	bugReportsFlag := fs.String("bug-reports", "", "Bug-report preference: off (default) or local (Level-1 previewable redacted GitHub Issue URL)")
 	runModeFlag := fs.String("run-mode", "", "Run mode to record in preferences: stdio, http_daemon, or remote")
 	uninstallFlag := fs.Bool("uninstall", false, "Remove only TreeDB-managed MCP entries, directive blocks, and managed skills")
-	allowUnreachable := fs.Bool("allow-unreachable", false, "Allow saving an unreachable remote --url without failing the /health check")
+	verifyHealth := fs.Bool("verify-health", false, "Verify remote --url /health before writing client configs")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -290,9 +290,9 @@ func runSetup(args []string) error {
 	if url != "" && !isValidHTTPURL(url) {
 		return fmt.Errorf("invalid --url %q (expected http(s)://host[:port]/mcp)", url)
 	}
-	if url != "" && runModePref == "remote" && !*allowUnreachable && !*dryRun {
+	if url != "" && *verifyHealth && !*dryRun {
 		if !probeHealthEndpoint(url) {
-			return fmt.Errorf("remote MCP /health check failed for %s (pass --allow-unreachable to save anyway)", sanitizeDirectiveURL(url))
+			return fmt.Errorf("remote MCP /health check failed for %s (omit --verify-health to save anyway)", sanitizeDirectiveURL(url))
 		}
 	}
 	directive := buildIDEDirectiveProfile("", url, directiveProfile)
