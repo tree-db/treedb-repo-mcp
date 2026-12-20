@@ -745,7 +745,7 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 	entry.expiresAt = maxExp
 	// Synchronize expiration on any queued nonterminal retry for this subscription
 	// unconditionally so renewing with a longer OR shorter TTL updates it.
-	if subExists && len(w.pendingByKey) > 0 {
+	if len(w.pendingByKey) > 0 && (subExists || sk.sessionLower != "") {
 		pk := prGatePendingKey{
 			watchKey:     key,
 			agentLower:   pendingRecipientAgentLower(sk.agentLower, sk.sessionLower),
@@ -1590,6 +1590,12 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		if batchRes.firstSkippedKey != "" {
 			stoppedEarly = true
 			resumeKey = batchRes.firstSkippedKey
+			// If quota ran out before making progress past the very first target
+			// in this cycle (e.g. ChunkSize=1 and PR 0 needed pagination), advance
+			// to the next watch key so subsequent watches are not starved.
+			if start == 0 && len(targets) > 1 && resumeKey == targets[0].key {
+				resumeKey = targets[1].key
+			}
 			stopAfterChunk = true
 		}
 		if len(batchRes.failedTargets) > 0 || batchRes.globalErr != "" {

@@ -764,3 +764,94 @@ func TestPRGateMCPTool_OmitsEphemeralMCPSessionID(t *testing.T) {
 		t.Fatalf("expected explicit session_id preserved, got %+v", watchExp.Watch.Subscribers)
 	}
 }
+
+func TestPRGatePoller_StartsWhenCoordInitiallyUnavailableAndRecovers(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		RepoDir:    tmp,
+		DataDir:    filepath.Join(tmp, "db"),
+		GitHubRepo: "tree-db/treedb-repo-mcp",
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	var ready atomic.Bool
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{"number": 657, "state": "MERGED", "headRefOid": "1111111111111111111111111111111111111111"},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	// Create a Server with nil store/coord initially to simulate unavailable coord at startup.
+	var closedSrv mcpserver.Server
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Resolve coord via provider that fails until ready=true.
+	var recoveredCoord *coord.Service
+	coordProvider := func() (*coord.Service, error) {
+		if !ready.Load() {
+			return nil, os.ErrNotExist
+		}
+		return recoveredCoord, nil
+	}
+
+	wait := closedSrv.StartPRGatePoller(ctx, coord.PRGateConfig{
+		Endpoint:      ts.URL + "/graphql",
+		Token:         "test-token",
+		HTTPClient:    ts.Client(),
+		Interval:      20 * time.Millisecond,
+		CoordProvider: coordProvider,
+	})
+	defer func() {
+		cancel()
+		wait()
+	}()
+
+	w, err := closedSrv.PRGateWatcher()
+	if err != nil || w == nil {
+		t.Fatalf("expected PRGateWatcher initialized even when coord unavailable at startup, err=%v w=%v", err, w)
+	}
+	status, err := w.Status("", 0)
+	if err != nil || !status.PollerRunning {
+		t.Fatalf("expected poller running despite initial coord unavailability, err=%v status=%+v", err, status)
+	}
+
+	// Recover coord service and register a watch; poller must poll and deliver cleanly.
+	svc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	recoveredCoord = svc
+	ready.Store(true)
+
+	if _, err := w.Watch(ctx, coord.PRGateWatchInput{
+		Repo:      "tree-db/treedb-repo-mcp",
+		PR:        657,
+		AgentID:   "agent-rec",
+		SessionID: "session-rec-0001",
+	}); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		inbox, err := svc.Inbox(ctx, coord.InboxOptions{AgentID: "agent-rec", SessionID: "session-rec-0001"})
+		if err == nil && inbox.UnreadCount == 1 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected recovered poller to deliver MERGED notification (hits=%d)", hits.Load())
+}

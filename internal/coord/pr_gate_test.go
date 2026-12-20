@@ -4957,3 +4957,145 @@ func TestPRGateWatcher_LeaseSessionlessDoesNotInheritPinnedUnreadCount(t *testin
 		t.Fatalf("expected explicit session HeartbeatLease UnreadMessages=1, got %d", hbExp.UnreadMessages)
 	}
 }
+
+func TestPRGateWatcher_NewSiblingAliasJoinsExtendsQueuedRetry(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 9, 58, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	var delivered atomic.Int32
+
+	w := NewPRGateWatcher(svc, PRGateConfig{NowFn: nowFn})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, _ string) error {
+		if shouldFail.Load() {
+			return errors.New("transient notify failure")
+		}
+		delivered.Add(1)
+		return nil
+	}
+
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1003, AgentID: "alias-a", SessionID: "session-join-0001", TTLSec: 60})
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1003"]
+	subA := PRGateSubscriber{AgentID: "alias-a", SessionID: "session-join-0001", ExpiresAt: curNow.Unix() + 60}
+	items := w.makePendingItems(curNow, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 1003, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subA}, false)
+	w.mu.Unlock()
+
+	w.deliverImmediate(ctx, items)
+
+	// Brand-new alias-b joins the active session with a longer TTL before alias-a expires.
+	if _, err := w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1003, AgentID: "alias-b", SessionID: "session-join-0001", TTLSec: 3600}); err != nil {
+		t.Fatalf("Watch alias-b join: %v", err)
+	}
+
+	// Advance past alias-a's original 60s TTL; retry MUST still deliver via alias-b.
+	shouldFail.Store(false)
+	nowMu.Lock()
+	curNow = curNow.Add(120 * time.Second)
+	nowMu.Unlock()
+
+	w.flushPendingNotifications(ctx)
+	if delivered.Load() != 1 {
+		t.Fatalf("expected queued retry extended when new sibling alias-b joined, got %d", delivered.Load())
+	}
+}
+
+func TestPRGateWatcher_ChunkSize1Target0PaginationQuotaAdvancesToNextWatch(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 9, 58, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var orderMu sync.Mutex
+	var order []int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		prNum := 1
+		if strings.Contains(req.Query, "pullRequest(number: 2)") {
+			prNum = 2
+		}
+		orderMu.Lock()
+		order = append(order, prNum)
+		orderMu.Unlock()
+
+		nowMu.Lock()
+		resetAt := curNow.Add(10 * time.Minute)
+		nowMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		// Exhaust quota on the very first request; PR #1 needs pagination so it cannot complete in 1 req.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"rateLimit": map[string]any{"limit": 5000, "remaining": 0, "resetAt": resetAt.Format(time.RFC3339)},
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     prNum,
+						"state":      "OPEN",
+						"headRefOid": "1111111111111111111111111111111111111111",
+						"reviewThreads": map[string]any{
+							"totalCount": 101,
+							"pageInfo":   map[string]any{"hasNextPage": prNum == 1, "endCursor": "c1"},
+							"nodes":      []map[string]any{},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+		ChunkSize:  1,
+		NowFn:      nowFn,
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "agent-st", SessionID: "session-st-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 2, AgentID: "agent-st", SessionID: "session-st-0001"})
+
+	// Cycle 1: PR #1 exhausts quota before pagination -> nextPollKey MUST advance to PR #2!
+	_ = w.PollOnce(ctx)
+	w.mu.Lock()
+	nextKey := w.nextPollKey
+	w.mu.Unlock()
+	if nextKey != "tree-db/treedb-repo-mcp#2" {
+		t.Fatalf("expected nextPollKey advanced past starved PR #1 to PR #2, got %q", nextKey)
+	}
+
+	// Cycle 2: PR #2 gets polled instead of starving forever behind PR #1.
+	nowMu.Lock()
+	curNow = curNow.Add(11 * time.Minute)
+	nowMu.Unlock()
+	orderMu.Lock()
+	order = nil
+	orderMu.Unlock()
+	_ = w.PollOnce(ctx)
+	orderMu.Lock()
+	got := append([]int(nil), order...)
+	orderMu.Unlock()
+	if len(got) == 0 || got[0] != 2 {
+		t.Fatalf("expected recovery cycle to poll PR #2 first, got %v", got)
+	}
+}

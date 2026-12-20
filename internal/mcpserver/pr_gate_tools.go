@@ -182,11 +182,16 @@ func (s *Server) StartPRGatePoller(ctx context.Context, cfg coord.PRGateConfig) 
 	if cfg.CoordProvider == nil {
 		cfg.CoordProvider = s.activeCoordSafe
 	}
-	w, err := s.PRGateWatcher()
-	if err != nil || w == nil {
-		return func() {}
+	s.prGateMu.Lock()
+	if s.prGate == nil {
+		// Initialize independently of immediate coord availability so the poller,
+		// quota governor, and TokenFn stay active across transient startup failures.
+		s.prGate = coord.NewPRGateWatcher(nil, cfg)
+	} else {
+		s.prGate.Configure(cfg)
 	}
-	w.Configure(cfg)
+	w := s.prGate
+	s.prGateMu.Unlock()
 	return w.Start(ctx)
 }
 
