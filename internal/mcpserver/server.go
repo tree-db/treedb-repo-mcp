@@ -3453,7 +3453,40 @@ func openDaemonAutoStartLog(logPath string) (*os.File, error) {
 // startup log before the owning daemon finishes initialization or its starter
 // finishes reading the failure log tail. The lock file is intentionally never
 // unlinked so mutual exclusion holds across concurrent waiters.
+type daemonReadinessProbe int
+
+const (
+	daemonProbeBusy daemonReadinessProbe = iota
+	daemonProbeNotReady
+	daemonProbeReady
+)
+
+func probeDaemonReady(sockPath, lockPath string) (daemonReadinessProbe, error) {
+	acquired, ok, err := withAutoStartReadLock(lockPath, func() bool {
+		return canDialUnix(sockPath)
+	})
+	if err != nil {
+		return daemonProbeBusy, err
+	}
+	if !acquired {
+		return daemonProbeBusy, nil
+	}
+	if ok {
+		return daemonProbeReady, nil
+	}
+	return daemonProbeNotReady, nil
+}
+
 func acquireDaemonAutoStartLock(ctx context.Context, lockPath, sockPath, logPath string, deadline time.Time) (*os.File, bool, error) {
+	return acquireDaemonAutoStartLockWithProbe(ctx, lockPath, sockPath, logPath, deadline, probeDaemonReady)
+}
+
+func acquireDaemonAutoStartLockWithProbe(
+	ctx context.Context,
+	lockPath, sockPath, logPath string,
+	deadline time.Time,
+	probeFn func(sockPath, lockPath string) (daemonReadinessProbe, error),
+) (*os.File, bool, error) {
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, false, fmt.Errorf("create daemon auto-start lock dir for %s: %w", lockPath, err)
 	}
@@ -3497,17 +3530,21 @@ func acquireDaemonAutoStartLock(ctx context.Context, lockPath, sockPath, logPath
 			}
 			return nil, false, formatDaemonAutoStartErr(prefix, sockPath, logPath, nil, ctx.Err())
 		case <-ticker.C:
-			// Check readiness under a shared LOCK_SH before attempting LOCK_EX so
-			// queued waiters never transiently block concurrent --no-autostart
-			// probes once the booting daemon releases its startup lock.
-			ready, readyErr := daemonReady(sockPath, lockPath, true)
-			if readyErr != nil {
+			// Distinguish a busy shared-lock probe from an unlocked non-ready
+			// probe: if the booting daemon still held LOCK_EX during our probe,
+			// skip LOCK_EX on this tick so releasing LOCK_EX right afterward
+			// cannot let this waiter transiently block --no-autostart clients.
+			probe, probeErr := probeFn(sockPath, lockPath)
+			if probeErr != nil {
 				_ = f.Close()
-				return nil, false, readyErr
+				return nil, false, probeErr
 			}
-			if ready {
+			if probe == daemonProbeReady {
 				_ = f.Close()
 				return nil, true, nil
+			}
+			if probe == daemonProbeBusy {
+				continue
 			}
 			// Never accept canDialUnix while another OFD holds the startup lock:
 			// MultiDaemon binds the Unix socket before TLS setup finishes, and a
@@ -3531,9 +3568,10 @@ func daemonReady(sockPath, lockPath string, requireUnlocked bool) (bool, error) 
 	if !requireUnlocked {
 		return canDialUnix(sockPath), nil
 	}
-	return withAutoStartReadLock(lockPath, func() bool {
+	_, ok, err := withAutoStartReadLock(lockPath, func() bool {
 		return canDialUnix(sockPath)
 	})
+	return ok, err
 }
 
 func releaseDaemonAutoStartLock(f *os.File) {

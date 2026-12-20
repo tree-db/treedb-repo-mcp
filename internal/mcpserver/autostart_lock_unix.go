@@ -64,45 +64,46 @@ func isFlockUnsupported(err error) bool {
 
 // withAutoStartReadLock invokes fn while holding a non-blocking shared flock
 // on lockPath so concurrent readiness probes never contend with each other,
-// while any exclusive startup LOCK_EX blocks readiness probes and returns false.
-// Missing lock files and filesystems that explicitly do not support flock
-// invoke fn directly so legacy or externally started daemons remain dialable.
-func withAutoStartReadLock(lockPath string, fn func() bool) (bool, error) {
+// while any exclusive startup LOCK_EX blocks readiness probes and returns
+// (false, false, nil). Missing lock files and filesystems that explicitly do
+// not support flock invoke fn directly and report acquired=true so legacy or
+// externally started daemons remain dialable.
+func withAutoStartReadLock(lockPath string, fn func() bool) (acquired bool, ok bool, err error) {
 	f, err := os.OpenFile(lockPath, os.O_RDONLY, 0)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			return false, fmt.Errorf("open daemon auto-start lock %s: %w", lockPath, err)
+			return false, false, fmt.Errorf("open daemon auto-start lock %s: %w", lockPath, err)
 		}
 		if !fn() {
-			return false, nil
+			return true, false, nil
 		}
 		// Revalidate if a concurrent starter created the lock file between the
 		// initial ENOENT open and the socket probe.
 		if _, statErr := os.Stat(lockPath); statErr != nil {
 			if errors.Is(statErr, os.ErrNotExist) {
-				return true, nil
+				return true, true, nil
 			}
-			return false, fmt.Errorf("stat daemon auto-start lock %s: %w", lockPath, statErr)
+			return false, false, fmt.Errorf("stat daemon auto-start lock %s: %w", lockPath, statErr)
 		}
 		f, err = os.OpenFile(lockPath, os.O_RDONLY, 0)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return true, nil
+				return true, true, nil
 			}
-			return false, fmt.Errorf("open daemon auto-start lock %s: %w", lockPath, err)
+			return false, false, fmt.Errorf("open daemon auto-start lock %s: %w", lockPath, err)
 		}
 	}
 	defer f.Close()
-	acquired, retryable, flockErr := tryFlockShared(f)
-	if acquired {
+	got, retryable, flockErr := tryFlockShared(f)
+	if got {
 		defer unlockFlock(f)
-		return fn(), nil
+		return true, fn(), nil
 	}
 	if retryable {
-		return false, nil
+		return false, false, nil
 	}
 	if isFlockUnsupported(flockErr) {
-		return fn(), nil
+		return true, fn(), nil
 	}
-	return false, fmt.Errorf("lock daemon auto-start lock %s: %w", lockPath, flockErr)
+	return false, false, fmt.Errorf("lock daemon auto-start lock %s: %w", lockPath, flockErr)
 }

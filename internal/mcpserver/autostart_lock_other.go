@@ -21,6 +21,6 @@ func isFlockUnsupported(_ error) bool {
 	return true
 }
 
-func withAutoStartReadLock(_ string, fn func() bool) (bool, error) {
-	return fn(), nil
+func withAutoStartReadLock(_ string, fn func() bool) (bool, bool, error) {
+	return true, fn(), nil
 }
