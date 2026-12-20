@@ -140,6 +140,7 @@ func runSetup(args []string) error {
 	nonInteractive := fs.Bool("non-interactive", false, "Never prompt on stdin (for scripts, CI, and agent installs after asking the user)")
 	yesFlag := fs.Bool("yes", false, "Accept defaults and apply without interactive prompts")
 	bugReportsFlag := fs.String("bug-reports", "", "Bug-report preference: off (default) or local (Level-1 previewable redacted GitHub Issue URL)")
+	runModeFlag := fs.String("run-mode", "", "Run mode to record in preferences: stdio, http_daemon, or remote")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -151,6 +152,14 @@ func runSetup(args []string) error {
 		}
 	})
 
+	if *printQuestions {
+		home, hErr := os.UserHomeDir()
+		if hErr != nil || home == "" {
+			return fmt.Errorf("resolve home directory: %w", hErr)
+		}
+		cwd, _ := os.Getwd()
+		return printSetupQuestionsJSON(os.Stdout, home, cwd)
+	}
 	url := strings.TrimSpace(*httpURL)
 	if *bridge || *removeBridge {
 		if *bridge && *removeBridge || *clientSel != "codex" || *emitTemplatesDir != "" {
@@ -192,10 +201,6 @@ func runSetup(args []string) error {
 	if err != nil || home == "" {
 		return fmt.Errorf("resolve home directory: %w", err)
 	}
-	if *printQuestions {
-		cwd, _ := os.Getwd()
-		return printSetupQuestionsJSON(os.Stdout, home, cwd)
-	}
 
 	regArg := strings.TrimSpace(*cfgPath)
 	if regArg == "" {
@@ -220,14 +225,18 @@ func runSetup(args []string) error {
 		directiveProfile = "fleet"
 	}
 	bugReportsPref := strings.ToLower(strings.TrimSpace(*bugReportsFlag))
-	runModePref := "stdio"
-	if url != "" {
-		runModePref = "remote"
+	runModePref := strings.ToLower(strings.TrimSpace(*runModeFlag))
+	if runModePref == "" {
+		if url != "" {
+			runModePref = "remote"
+		} else {
+			runModePref = "stdio"
+		}
 	}
 	var openWebsite bool
 
 	var clients []string
-	if !*nonInteractive && !*yesFlag && !*dryRun && !clientExplicit && !profileExplicit && url == "" && isInteractiveTTY(os.Stdin) {
+	if !*nonInteractive && !*yesFlag && !*dryRun && !clientExplicit && !profileExplicit && url == "" && isInteractiveTTY(os.Stdin) && isInteractiveTTY(os.Stdout) && os.Getenv("CI") == "" {
 		ans, wErr := runInteractiveSetupWizard(os.Stdin, os.Stdout, home, regArg)
 		if errors.Is(wErr, io.EOF) {
 			fmt.Println("\nSetup cancelled (EOF); no files modified.")
@@ -394,11 +403,13 @@ func runSetup(args []string) error {
 			}
 		}
 		fmt.Printf("Configured TreeDB MCP for client(s): %s\n", strings.Join(clients, ", "))
-		printFirst60SecondsSummary(os.Stdout, regArg, url)
+		printFirst60SecondsSummary(os.Stdout, regArg, url, runModePref)
 		if openWebsite {
 			target := treedbAgentsSiteURL
 			if url != "" {
-				target = strings.TrimSuffix(strings.TrimRight(url, "/"), "/mcp") + "/dashboard"
+				if d := deriveEndpointURL(url, "/dashboard"); d != "" {
+					target = d
+				}
 			}
 			_ = openURLInBrowser(target)
 		}
@@ -1075,6 +1086,15 @@ func installBundledSkills(skillsDir string, force, dryRun bool) error {
 			return err
 		}
 		fmt.Printf("  installed skill %s -> %s\n", name, dst)
+		for rel, refContent := range skills.BundledSkillReferences()[name] {
+			refDst := filepath.Join(skillsDir, name, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(refDst), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(refDst, []byte(refContent), 0o644); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

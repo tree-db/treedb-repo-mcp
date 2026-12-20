@@ -152,3 +152,15 @@ func TestRunInteractiveSetupWizard_EOFAndRemoteValidation(t *testing.T) {
 		t.Fatalf("emitted solo CLAUDE.md must omit fleet rules:\n%s", string(claudeMD))
 	}
 }
+
+func TestDeriveEndpointURL_StripsCredentialsAndQuery(t *testing.T) {
+	got := deriveEndpointURL("https://user:secret@example.com:7337/mcp?token=abc#frag", "/dashboard")
+	want := "https://example.com:7337/dashboard"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	health := deriveEndpointURL("https://user:secret@example.com:7337/mcp?token=abc#frag", "/health")
+	if health != "https://example.com:7337/health" {
+		t.Fatalf("got health=%q, want https://example.com:7337/health", health)
+	}
+}

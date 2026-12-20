@@ -328,8 +328,26 @@ func runInteractiveSetupWizard(in io.Reader, out io.Writer, home, regArg string)
 	return ans, nil
 }
 
+func deriveEndpointURL(rawMCPURL, suffix string) string {
+	u, err := url.Parse(strings.TrimSpace(rawMCPURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	trimmedPath := strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/mcp")
+	u.Path = trimmedPath + suffix
+	return u.String()
+}
+
 func probeHealthEndpoint(mcpURL string) bool {
-	healthURL := strings.TrimSuffix(strings.TrimRight(mcpURL, "/"), "/mcp") + "/health"
+	healthURL := deriveEndpointURL(mcpURL, "/health")
+	if healthURL == "" {
+		return false
+	}
 	client := &http.Client{Timeout: 2 * time.Second}
 	resp, err := client.Get(healthURL)
 	if err != nil {
@@ -362,20 +380,25 @@ func printSetupQuestionsJSON(w io.Writer, home, cwd string) error {
 	return err
 }
 
-func printFirst60SecondsSummary(w io.Writer, cfgPath, httpURL string) {
+func printFirst60SecondsSummary(w io.Writer, cfgPath, httpURL, runMode string) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "First 60 Seconds — try TreeDB:")
-	if httpURL == "" {
-		resolved := config.ExpandHomePath(cfgPath)
+	resolved := config.ExpandHomePath(cfgPath)
+	if httpURL == "" || runMode == "http_daemon" {
 		if _, err := os.Stat(resolved); os.IsNotExist(err) {
 			fmt.Fprintln(w, "  1. treedb-repo-mcp repo add \"$(pwd)\"")
 			fmt.Fprintln(w, "  2. treedb-repo-mcp sync")
+			if runMode == "http_daemon" {
+				fmt.Fprintf(w, "  3. treedb-repo-mcp daemon --config %s --http 127.0.0.1:7337\n", cfgPath)
+			}
 		} else {
 			fmt.Fprintln(w, "  1. treedb-repo-mcp repos status")
 		}
-	} else {
-		dashURL := strings.TrimSuffix(strings.TrimRight(httpURL, "/"), "/mcp") + "/dashboard"
-		fmt.Fprintf(w, "  Dashboard: %s\n", dashURL)
+	}
+	if httpURL != "" {
+		if dashURL := deriveEndpointURL(httpURL, "/dashboard"); dashURL != "" {
+			fmt.Fprintf(w, "  Dashboard: %s\n", dashURL)
+		}
 	}
 	fmt.Fprintln(w, "  Try asking your coding agent:")
 	fmt.Fprintln(w, "    - \"Use treedb to find the main entry point and trace its callers.\"")
