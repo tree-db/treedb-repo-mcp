@@ -8728,3 +8728,111 @@ func TestPRGateWatcher_SharedSessionSiblingUnwatchDoesNotSupersedeTerminalOrNont
 		}
 	})
 }
+
+func TestPRGateWatcher_NewerPublishedMarkerFailureDropsOlderUnpublishedRetry(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-npf-0001"
+	sub, unsub, err := svc.SubscribeMessages("agent-npf", "watch", sessID, "", repo)
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+	_ = drainSub(sub.Ch)
+
+	var failFlush atomic.Bool
+	failFlush.Store(true)
+	origFlush := svc.flushFn
+	svc.flushFn = func() error {
+		if failFlush.Load() {
+			return errors.New("pre-publish outage")
+		}
+		if origFlush != nil {
+			return origFlush()
+		}
+		return nil
+	}
+	var failMarkers atomic.Bool
+	svc.prGatePutMarkerFn = func(key, raw []byte) error {
+		if failMarkers.Load() {
+			return errors.New("marker write failure")
+		}
+		return svc.putDoc(svc.msgCol, key, raw)
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1095, AgentID: "agent-npf", SessionID: sessID})
+
+	w.mu.Lock()
+	entry := w.watches[repo+"#1095"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-npf", sessionLower: sessID}]
+	now := time.Now()
+	older := w.makePendingItems(now, entry, []string{"rollup_changed:PENDING"}, PRGateState{Repo: repo, PR: 1095, State: "OPEN", RollupState: "PENDING"}, []PRGateSubscriber{subInfo}, false)
+	newer := w.makePendingItems(now.Add(time.Millisecond), entry, []string{"rollup_changed:SUCCESS"}, PRGateState{Repo: repo, PR: 1095, State: "OPEN", RollupState: "SUCCESS"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Older item fails before publishing (flush error simulated via readOnly toggle).
+	svc.readOnly = true
+	w.deliverImmediate(ctx, older)
+	svc.readOnly = false
+
+	// Newer item inserts + live-publishes, then fails marker persistence.
+	failFlush.Store(false)
+	failMarkers.Store(true)
+	w.deliverImmediate(ctx, newer)
+
+	w.mu.Lock()
+	pendingNonRepair := len(w.pendingByKey)
+	pendingRepairs := len(w.pendingMarkerRepairs)
+	w.mu.Unlock()
+	if pendingNonRepair != 0 || pendingRepairs != 1 {
+		t.Fatalf("expected older unpublished retry dropped and newer marker repair kept, got pendingByKey=%d pendingMarkerRepairs=%d", pendingNonRepair, pendingRepairs)
+	}
+
+	// Flush must ONLY repair the newer message's markers and NOT publish the older one.
+	failMarkers.Store(false)
+	w.flushPendingNotifications(ctx)
+	msgs := svc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 10})
+	if len(msgs) != 1 || !strings.Contains(msgs[0].Body, "SUCCESS") {
+		t.Fatalf("expected only newer SUCCESS message persisted, got %+v", msgs)
+	}
+	if msgs[0].DeliveredBySession[sessID] == 0 {
+		t.Fatalf("expected newer message live markers repaired, got %+v", msgs[0])
+	}
+}
+
+func TestPRGateWatcher_SecondaryRateLimitWithPositiveRemainingIgnoresPrimaryReset(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	baseNow := time.Date(2026, 12, 20, 12, 30, 0, 0, time.UTC)
+	farReset := baseNow.Add(50 * time.Minute)
+	gov := &fakeQuotaObserver{nowFn: func() time.Time { return baseNow }}
+
+	for _, status := range []int{http.StatusForbidden, http.StatusTooManyRequests} {
+		t.Run("status_"+strconv.Itoa(status), func(t *testing.T) {
+			hdr := make(http.Header)
+			hdr.Set("X-RateLimit-Remaining", "4999")
+			hdr.Set("X-RateLimit-Reset", strconv.FormatInt(farReset.Unix(), 10))
+			w := NewPRGateWatcher(svc, PRGateConfig{
+				QuotaObserver: gov,
+				NowFn:         func() time.Time { return baseNow },
+			})
+			rlErr := w.recordRateLimit(status, hdr, "You have exceeded a secondary rate limit", gov)
+			maxExpected := baseNow.Add(defaultPRGateBackoff + 5*time.Second)
+			if rlErr.ResetAt.After(maxExpected) {
+				t.Fatalf("expected short fallback backoff (<= %s), got %s (used 50m primary reset!)", maxExpected, rlErr.ResetAt)
+			}
+			gov.mu.Lock()
+			gotResetHdr := gov.lastHdr.Get("X-RateLimit-Reset")
+			gotRemHdr := gov.lastHdr.Get("X-RateLimit-Remaining")
+			gov.mu.Unlock()
+			if gotResetHdr != "" || gotRemHdr != "" {
+				t.Fatalf("expected primary reset/remaining headers stripped for secondary limit, got reset=%q rem=%q", gotResetHdr, gotRemHdr)
+			}
+		})
+	}
+}

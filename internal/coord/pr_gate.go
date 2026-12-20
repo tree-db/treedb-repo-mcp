@@ -1328,6 +1328,17 @@ func (w *PRGateWatcher) markDeliveredLocked(item prGatePendingItem) {
 	if item.stateSeq > w.deliveredSeq[dk] {
 		w.deliveredSeq[dk] = item.stateSeq
 	}
+	for _, term := range []bool{false, true} {
+		pk := prGatePendingKey{
+			watchKey:     dk.watchKey,
+			agentLower:   dk.agentLower,
+			sessionLower: dk.sessionLower,
+			terminal:     term,
+		}
+		if existing, ok := w.pendingByKey[pk]; ok && existing.stateSeq > 0 && existing.stateSeq <= item.stateSeq {
+			delete(w.pendingByKey, pk)
+		}
+	}
 	if len(w.deliveredSeq) > maxPRGateWatches*maxPRGateSubsPerWatch {
 		for k := range w.deliveredSeq {
 			delete(w.deliveredSeq, k)
@@ -1386,6 +1397,9 @@ func (w *PRGateWatcher) syncPendingExpiryLocked(item *prGatePendingItem) {
 
 func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 	if isMarkerRepairItem(item) {
+		// Live publication already succeeded: advance deliveredSeq and drop any
+		// older unpublished retries while keeping this repair in pendingMarkerRepairs.
+		w.markDeliveredLocked(item)
 		if item.attempts >= maxPRGateNotifyAttempts {
 			return
 		}
@@ -1396,6 +1410,9 @@ func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 		return
 	}
 	if !w.isActiveNonterminalSubLocked(item) {
+		return
+	}
+	if item.stateSeq > 0 && w.deliveredSeq[w.deliveryKey(item)] >= item.stateSeq {
 		return
 	}
 	// Reconcile expiresAt against the currently active matching subscription so
@@ -2072,14 +2089,30 @@ func isPRGateRateLimitResponse(status int, hdr http.Header, body string) bool {
 	return strings.Contains(low, "rate limit") || strings.Contains(low, "secondary rate") || strings.Contains(low, "abuse detection")
 }
 
-func cloneBackoffHeaders(hdr http.Header) http.Header {
+func cloneBackoffHeaders(hdr http.Header, secondary bool) http.Header {
 	if hdr == nil {
 		return nil
 	}
 	out := make(http.Header)
-	for _, k := range []string{"Retry-After", "X-RateLimit-Reset", "X-RateLimit-Remaining"} {
-		if v := strings.TrimSpace(hdr.Get(k)); v != "" {
-			out.Set(k, v)
+	if v := strings.TrimSpace(hdr.Get("Retry-After")); v != "" {
+		out.Set("Retry-After", v)
+	}
+	remStr := strings.TrimSpace(hdr.Get("X-RateLimit-Remaining"))
+	remPositive := false
+	if remStr != "" {
+		if n, err := strconv.Atoi(remStr); err == nil && n > 0 {
+			remPositive = true
+		}
+	}
+	// On a secondary/abuse rate limit with positive remaining quota, strip
+	// X-RateLimit-Reset and X-RateLimit-Remaining so neither PRGateWatcher nor
+	// GitHubQuotaGovernor pauses for the full primary reset window.
+	if !(secondary && remPositive) {
+		if v := strings.TrimSpace(hdr.Get("X-RateLimit-Reset")); v != "" {
+			out.Set("X-RateLimit-Reset", v)
+		}
+		if remStr != "" {
+			out.Set("X-RateLimit-Remaining", remStr)
 		}
 	}
 	// Intentionally omit X-RateLimit-Limit and X-RateLimit-Resource so a GraphQL
@@ -2109,21 +2142,26 @@ func isSecondaryPRGateRateLimit(status int, hdr http.Header, msg string) bool {
 }
 
 func (w *PRGateWatcher) recordRateLimit(status int, hdr http.Header, msg string, gov GitHubQuotaObserver) *PRGateRateLimitError {
+	secondary := isSecondaryPRGateRateLimit(status, hdr, msg)
+	effHdr := hdr
+	if secondary {
+		effHdr = cloneBackoffHeaders(hdr, true)
+	}
 	w.mu.Lock()
 	now := w.nowLocked()
-	until := parsePRGateBackoffUntil(now, hdr)
+	until := parsePRGateBackoffUntil(now, effHdr)
 	if until.After(w.backoffUntil) {
 		w.backoffUntil = until
 	}
 	w.rateLimitHits++
 	w.lastError = fmt.Sprintf("rate limited (HTTP %d) until %s", status, until.UTC().Format(time.RFC3339))
 	w.mu.Unlock()
-	if gov != nil && isSecondaryPRGateRateLimit(status, hdr, msg) {
+	if gov != nil && secondary {
 		// Always normalize confirmed secondary/abuse GraphQL rate limits to 429
 		// when observing so GitHubQuotaGovernor triggers shared backoff (even for
 		// HTTP 403 "abuse detection" responses without Retry-After/remaining=0)
 		// without touching REST core/search quota buckets.
-		gov.Observe(http.StatusTooManyRequests, cloneBackoffHeaders(hdr), msg)
+		gov.Observe(http.StatusTooManyRequests, effHdr, msg)
 	}
 	return &PRGateRateLimitError{
 		Status:  status,
