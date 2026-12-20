@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -928,4 +930,242 @@ func TestDaemonVectorWarmupLifecycleAndCancellation(t *testing.T) {
 			t.Fatalf("Daemon.Close: %v", err)
 		}
 	})
+}
+
+func TestDaemonReopenBackoffDelay(t *testing.T) {
+	cases := []struct {
+		name     string
+		base     time.Duration
+		max      time.Duration
+		failures int64
+		want     time.Duration
+	}{
+		{name: "zero_failures", base: defaultReopenCooldown, max: defaultMaxReopenCooldown, failures: 0, want: 5 * time.Second},
+		{name: "failure_1", base: defaultReopenCooldown, max: defaultMaxReopenCooldown, failures: 1, want: 5 * time.Second},
+		{name: "failure_2", base: defaultReopenCooldown, max: defaultMaxReopenCooldown, failures: 2, want: 10 * time.Second},
+		{name: "failure_3", base: defaultReopenCooldown, max: defaultMaxReopenCooldown, failures: 3, want: 20 * time.Second},
+		{name: "failure_4", base: defaultReopenCooldown, max: defaultMaxReopenCooldown, failures: 4, want: 40 * time.Second},
+		{name: "failure_5", base: defaultReopenCooldown, max: defaultMaxReopenCooldown, failures: 5, want: 80 * time.Second},
+		{name: "failure_6", base: defaultReopenCooldown, max: defaultMaxReopenCooldown, failures: 6, want: 160 * time.Second},
+		{name: "failure_7_capped", base: defaultReopenCooldown, max: defaultMaxReopenCooldown, failures: 7, want: 5 * time.Minute},
+		{name: "failure_100_capped", base: defaultReopenCooldown, max: defaultMaxReopenCooldown, failures: 100, want: 5 * time.Minute},
+		{name: "max_int64_no_overflow", base: defaultReopenCooldown, max: defaultMaxReopenCooldown, failures: math.MaxInt64, want: 5 * time.Minute},
+		{name: "disabled", base: 0, max: defaultMaxReopenCooldown, failures: 5, want: 0},
+		{name: "max_below_base", base: 10 * time.Minute, max: 5 * time.Minute, failures: 3, want: 10 * time.Minute},
+		{name: "odd_max_cap", base: 50 * time.Millisecond, max: 301 * time.Millisecond, failures: 4, want: 301 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &Daemon{
+				reopenCooldown:    tc.base,
+				reopenMaxCooldown: tc.max,
+			}
+			if got := d.reopenBackoffDelay(tc.failures); got != tc.want {
+				t.Fatalf("reopenBackoffDelay(%d) = %s, want %s", tc.failures, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDaemonAutoReopenExponentialBackoffAndReset(t *testing.T) {
+	d, _ := newReopenTestDaemon(t, true)
+	ctx := context.Background()
+
+	var mu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC)
+	d.nowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return curNow
+	}
+	advance := func(delta time.Duration) {
+		mu.Lock()
+		curNow = curNow.Add(delta)
+		mu.Unlock()
+	}
+
+	var openCalls atomic.Int32
+	var shouldFail atomic.Bool
+	var openDuration atomic.Int64
+	shouldFail.Store(true)
+	d.openStoreFn = func(cfg config.Config, ro bool) (*store.Store, error) {
+		openCalls.Add(1)
+		if dur := time.Duration(openDuration.Load()); dur > 0 {
+			advance(dur)
+		}
+		if shouldFail.Load() {
+			return nil, errors.New("injected wal replay failure")
+		}
+		return store.Open(cfg, ro)
+	}
+
+	var failSync atomic.Bool
+	failSync.Store(true)
+	d.syncRepoFn = func(ctx context.Context, st *store.Store, opts ingest.RepoSyncOptions) (ingest.RepoSyncStats, error) {
+		if failSync.Swap(false) {
+			return ingest.RepoSyncStats{}, errors.New("collectionwal: recovery required; reopen required")
+		}
+		return ingest.SyncRepo(ctx, st, opts)
+	}
+
+	wantBackoffs := []time.Duration{
+		5 * time.Second,
+		10 * time.Second,
+		20 * time.Second,
+		40 * time.Second,
+		80 * time.Second,
+		160 * time.Second,
+		5 * time.Minute,
+		5 * time.Minute,
+	}
+
+	for i, wantWait := range wantBackoffs {
+		failNum := i + 1
+		var err error
+		if i == 0 {
+			_, err = d.TriggerSync(ctx, true, false, false)
+		} else {
+			d.syncMu.Lock()
+			err = d.ensureStoreOpenLocked(ctx)
+			d.syncMu.Unlock()
+		}
+		if err == nil || !strings.Contains(err.Error(), "injected wal replay failure") {
+			t.Fatalf("failure %d: expected injected failure, got %v", failNum, err)
+		}
+		wantFailTag := fmt.Sprintf("failure %d", failNum)
+		if !strings.Contains(err.Error(), wantFailTag) || !strings.Contains(err.Error(), wantWait.String()) {
+			t.Fatalf("failure %d: expected error to contain %q and %q, got %v", failNum, wantFailTag, wantWait.String(), err)
+		}
+		if gotCalls := int(openCalls.Load()); gotCalls != failNum {
+			t.Fatalf("failure %d: expected openCalls=%d, got %d", failNum, failNum, gotCalls)
+		}
+		if gotWait := d.nextReopenLoopWait(); gotWait != wantWait {
+			t.Fatalf("failure %d: nextReopenLoopWait() = %s, want %s", failNum, gotWait, wantWait)
+		}
+
+		// Just before backoff expires, reopen must be suppressed.
+		advance(wantWait - time.Second)
+		d.syncMu.Lock()
+		cdErr := d.ensureStoreOpenLocked(ctx)
+		d.syncMu.Unlock()
+		if cdErr == nil || !strings.Contains(cdErr.Error(), "store reopen cooldown active") || !strings.Contains(cdErr.Error(), wantFailTag) {
+			t.Fatalf("failure %d: expected cooldown error containing %q, got %v", failNum, wantFailTag, cdErr)
+		}
+		if gotCalls := int(openCalls.Load()); gotCalls != failNum {
+			t.Fatalf("failure %d: reopen was not suppressed during backoff (openCalls=%d)", failNum, gotCalls)
+		}
+		if gotWait := d.nextReopenLoopWait(); gotWait != time.Second {
+			t.Fatalf("failure %d: remaining nextReopenLoopWait() = %s, want 1s", failNum, gotWait)
+		}
+		advance(time.Second)
+	}
+
+	// Simulate a slow failed replay (15s): backoff must measure from failure completion time.
+	openDuration.Store(int64(15 * time.Second))
+	d.syncMu.Lock()
+	slowErr := d.ensureStoreOpenLocked(ctx)
+	d.syncMu.Unlock()
+	openDuration.Store(0)
+	if slowErr == nil || !strings.Contains(slowErr.Error(), "failure 9") {
+		t.Fatalf("expected slow failure 9 error, got %v", slowErr)
+	}
+	if gotWait := d.nextReopenLoopWait(); gotWait != 5*time.Minute {
+		t.Fatalf("expected full 5m cooldown after slow failure completion, got %s", gotWait)
+	}
+	advance(5*time.Minute - time.Second)
+	d.syncMu.Lock()
+	stillCoolingErr := d.ensureStoreOpenLocked(ctx)
+	d.syncMu.Unlock()
+	if stillCoolingErr == nil || !strings.Contains(stillCoolingErr.Error(), "cooldown") {
+		t.Fatalf("expected cooldown still active 1s before completion+5m, got %v", stillCoolingErr)
+	}
+	advance(time.Second)
+
+	// Successful reopen resets failure count back to 0.
+	shouldFail.Store(false)
+	d.syncMu.Lock()
+	okErr := d.ensureStoreOpenLocked(ctx)
+	d.syncMu.Unlock()
+	if okErr != nil {
+		t.Fatalf("expected successful reopen after backoff, got %v", okErr)
+	}
+	d.reopenMu.Lock()
+	failsAfterSuccess := d.reopenFailures
+	d.reopenMu.Unlock()
+	if failsAfterSuccess != 0 || d.storeNeedsReopen.Load() || d.Store() == nil {
+		t.Fatalf("expected reopen state reset after success, got fails=%d needs=%v store=%v",
+			failsAfterSuccess, d.storeNeedsReopen.Load(), d.Store())
+	}
+
+	// Next failure after the initial base cooldown must restart at failure 1 (5s), not 5m.
+	advance(5 * time.Second)
+	shouldFail.Store(true)
+	failSync.Store(true)
+	_, resetErr := d.TriggerSync(ctx, true, false, false)
+	if resetErr == nil || !strings.Contains(resetErr.Error(), "failure 1") || !strings.Contains(resetErr.Error(), "5s") {
+		t.Fatalf("expected backoff reset to failure 1 (5s) after prior success, got %v", resetErr)
+	}
+	if gotWait := d.nextReopenLoopWait(); gotWait != 5*time.Second {
+		t.Fatalf("expected nextReopenLoopWait()=5s after reset, got %s", gotWait)
+	}
+}
+
+func TestDaemonReopenBackoffConcurrentRace(t *testing.T) {
+	d, _ := newReopenTestDaemon(t, true)
+	d.reopenCooldown = 10 * time.Millisecond
+	d.reopenMaxCooldown = 40 * time.Millisecond
+
+	var openCalls atomic.Int32
+	d.openStoreFn = func(cfg config.Config, ro bool) (*store.Store, error) {
+		if openCalls.Add(1) <= 3 {
+			return nil, errors.New("transient reopen failure")
+		}
+		return store.Open(cfg, ro)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		d.runStoreReopenLoop(ctx)
+	}()
+
+	d.storeNeedsReopen.Store(true)
+	d.notifyStoreReopenPending()
+
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_ = d.nextReopenLoopWait()
+				d.recoverPendingStoreReopen(ctx)
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !d.storeNeedsReopen.Load() && d.Store() != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	wg.Wait()
+
+	if d.storeNeedsReopen.Load() || d.Store() == nil {
+		t.Fatalf("expected eventual recovery under concurrent access, openCalls=%d needsReopen=%v store=%v",
+			openCalls.Load(), d.storeNeedsReopen.Load(), d.Store())
+	}
+	d.reopenMu.Lock()
+	fails := d.reopenFailures
+	d.reopenMu.Unlock()
+	if fails != 0 {
+		t.Fatalf("expected reopenFailures=0 after recovery, got %d", fails)
+	}
 }
