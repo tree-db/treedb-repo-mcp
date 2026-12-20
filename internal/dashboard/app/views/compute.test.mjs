@@ -611,7 +611,7 @@ test('compute module exports required metadata and renders all 3 panels via sing
   assert.match(poolText, /worker-bench/);
   assert.match(poolText, /affirm/i);
   assert.match(poolText, /ghost-agent/);
-  assert.match(poolText, /Release Stale/);
+  assert.match(poolText, /Dismiss/);
 
   computeView.unmount(ctx);
 });
@@ -871,7 +871,7 @@ test('Cooperative Leases: Release All Stale iterates via override release_only:t
 
   const releaseAllBtn = root.querySelector('button[data-action="release-all-stale"]');
   assert.ok(releaseAllBtn, 'expected Release All Stale button');
-  assert.match(releaseAllBtn.textContent, /Release All Stale \(2\)/);
+  assert.match(releaseAllBtn.textContent, /Retire Abandoned \(2\)/);
 
   releaseAllBtn.click();
   await flushMicrotasks();

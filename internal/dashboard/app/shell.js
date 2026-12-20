@@ -227,13 +227,6 @@ function initShell() {
     // Header health pill & triage strip
     const alerts = [];
     const staleLeases = Number(leases.stale_count || 0);
-    if (staleLeases > 0) {
-      alerts.push({
-        tone: 'warn',
-        text: `${staleLeases} stale lease${staleLeases === 1 ? '' : 's'}`,
-        action: () => store.navigate('compute', { params: { status: 'stale' }, anchor: 'leasesPanel' }),
-      });
-    }
     if (storageAlerts.length > 0) {
       alerts.push({
         tone: 'danger',
@@ -304,10 +297,10 @@ function initShell() {
         {
           label: 'Leases',
           value: String(leases.active_count || 0),
-          hint: staleLeases > 0 ? `${staleLeases} stale · click to clean` : 'healthy',
+          hint: staleLeases > 0 ? `${staleLeases} abandoned (24h) · auto-freed` : 'healthy',
           view: 'compute',
           params: staleLeases > 0 ? { status: 'stale' } : {},
-          tone: staleLeases > 0 ? 'warn' : 'ok',
+          tone: staleLeases > 0 ? 'neutral' : 'ok',
         },
         {
           label: 'Messages',
