@@ -3363,22 +3363,25 @@ func resolveGoCallTargetWithPkg(
 		}
 	}
 
-	nodeHasTargetCall := func(node ast.Node) bool {
+	findTargetCallPos := func(node ast.Node) token.Pos {
 		if node == nil || edge.Line <= 0 {
-			return false
+			return token.NoPos
 		}
 		if len(exprRecvs) > 0 {
 			rPos, rEnd := node.Pos(), node.End()
+			earliest := token.NoPos
 			for _, er := range exprRecvs {
 				if er != nil && er.Pos() >= rPos && er.End() <= rEnd {
-					return true
+					if !earliest.IsValid() || er.Pos() < earliest {
+						earliest = er.Pos()
+					}
 				}
 			}
-			return false
+			return earliest
 		}
-		found := false
+		targetPos := token.NoPos
 		ast.Inspect(node, func(n ast.Node) bool {
-			if n == nil || found {
+			if n == nil || targetPos.IsValid() {
 				return false
 			}
 			if cf.fset.PositionFor(n.Pos(), false).Line > edge.Line || cf.fset.PositionFor(n.End(), false).Line < edge.Line {
@@ -3422,10 +3425,62 @@ func resolveGoCallTargetWithPkg(
 					return true
 				}
 			}
-			found = true
+			targetPos = call.Pos()
 			return false
 		})
-		return found
+		return targetPos
+	}
+	nodeHasTargetCall := func(node ast.Node) bool {
+		return findTargetCallPos(node).IsValid()
+	}
+
+	captureCallOrigins := true
+	var capturedCallOrigins []receiverOrigin
+	recordTargetCallOrigin := func(call *ast.CallExpr) {
+		if !captureCallOrigins || call == nil || edge.Line <= 0 {
+			return
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel == nil || sel.Sel == nil {
+			return
+		}
+		if targetMethod != "" && sel.Sel.Name != targetMethod {
+			return
+		}
+		callLine := cf.fset.PositionFor(call.Pos(), false).Line
+		selLine := cf.fset.PositionFor(sel.Sel.Pos(), false).Line
+		if callLine != edge.Line && selLine != edge.Line {
+			return
+		}
+		if len(exprRecvs) > 0 {
+			for _, er := range exprRecvs {
+				if er != nil && er.Pos() >= sel.X.Pos() && er.End() <= sel.X.End() {
+					capturedCallOrigins = append(capturedCallOrigins, evalExpr(er, recvIdent, recvStructName))
+					return
+				}
+			}
+			return
+		}
+		if prefix == "" {
+			return
+		}
+		rx := sel.X
+		for {
+			p, ok := rx.(*ast.ParenExpr)
+			if !ok || p == nil {
+				break
+			}
+			rx = p.X
+		}
+		id, ok := rx.(*ast.Ident)
+		if !ok || id == nil || id.Name != prefix {
+			return
+		}
+		if o, ok := bindings[identKey(id)]; ok {
+			capturedCallOrigins = append(capturedCallOrigins, o)
+		} else {
+			capturedCallOrigins = append(capturedCallOrigins, receiverOriginUnknown)
+		}
 	}
 
 	var walkNode func(n ast.Node) bool
@@ -3438,6 +3493,9 @@ func resolveGoCallTargetWithPkg(
 			return false
 		}
 		switch s := n.(type) {
+		case *ast.CallExpr:
+			recordTargetCallOrigin(s)
+			return true
 		case *ast.ForStmt:
 			endLine := cf.fset.PositionFor(s.End(), false).Line
 			if edge.Line > 0 && endLine < edge.Line {
@@ -3446,11 +3504,15 @@ func resolveGoCallTargetWithPkg(
 			}
 			// Walk ForStmt in Go execution order rather than AST field order:
 			// Init runs once, Cond before each iteration, Body before Post.
+			// When a matching call also appears in Body on the same line, keep
+			// walking so subsequent calls in Body are captured too.
+			bodyHasTarget := s.Body != nil && nodeHasTargetCall(s.Body)
 			if s.Init != nil && nodeHasTargetCall(s.Init) {
 				ast.Inspect(s.Init, walkNode)
-				return false
-			}
-			if s.Init != nil {
+				if !bodyHasTarget && (s.Cond == nil || !nodeHasTargetCall(s.Cond)) && (s.Post == nil || !nodeHasTargetCall(s.Post)) {
+					return false
+				}
+			} else if s.Init != nil {
 				ast.Inspect(s.Init, walkNode)
 			}
 			if s.Cond != nil && nodeHasTargetCall(s.Cond) {
@@ -3459,18 +3521,20 @@ func resolveGoCallTargetWithPkg(
 				invalidateOuterWrites(s.Body, make(map[string]bool))
 				invalidateOuterWrites(s.Post, make(map[string]bool))
 				ast.Inspect(s.Cond, walkNode)
-				return false
-			}
-			if s.Cond != nil {
+				if !bodyHasTarget && (s.Post == nil || !nodeHasTargetCall(s.Post)) {
+					return false
+				}
+			} else if s.Cond != nil {
 				ast.Inspect(s.Cond, walkNode)
 			}
 			if s.Post != nil && nodeHasTargetCall(s.Post) {
 				invalidateOuterWrites(s.Body, make(map[string]bool))
 				invalidateOuterWrites(s.Post, make(map[string]bool))
 				ast.Inspect(s.Post, walkNode)
-				return false
-			}
-			if s.Post != nil {
+				if !bodyHasTarget {
+					return false
+				}
+			} else if s.Post != nil {
 				// Defer Post assignments when resolving Body calls: on the
 				// first iteration Body runs before Post, while on subsequent
 				// iterations Post writes may apply. Mark modified unpinned
@@ -3480,7 +3544,8 @@ func resolveGoCallTargetWithPkg(
 			if s.Body != nil {
 				// Invalidate loop-carried writes from Body itself (e.g. an
 				// assignment after the target call) before walking Body in
-				// order so iteration 2+ writes are never ignored.
+				// order so iteration 2+ writes are never ignored. Target call
+				// origins are captured across the full walk in execution order.
 				invalidateOuterWrites(s.Body, make(map[string]bool))
 				ast.Inspect(s.Body, walkNode)
 			}
@@ -3625,6 +3690,22 @@ func resolveGoCallTargetWithPkg(
 		return true
 	}
 	ast.Inspect(enclosing.Body, walkNode)
+
+	if len(capturedCallOrigins) > 0 {
+		sawUnknown := false
+		for _, o := range capturedCallOrigins {
+			switch o {
+			case receiverOriginProvider:
+				return receiverOriginProvider
+			case receiverOriginUnknown:
+				sawUnknown = true
+			}
+		}
+		if sawUnknown {
+			return receiverOriginUnknown
+		}
+		return receiverOriginOther
+	}
 
 	if len(exprRecvs) > 0 {
 		return evalExprRecvs(recvIdent, recvStructName)
