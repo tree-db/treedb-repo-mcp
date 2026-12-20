@@ -337,9 +337,10 @@ type SessionSummary struct {
 // Service implements durable agent messaging, cooperative heartbeat leases,
 // override auditing, and standalone activity tracking on top of TreeDB collections.
 type Service struct {
-	manager  *collections.CollectionManager
-	flushFn  func() error
-	readOnly bool
+	manager           *collections.CollectionManager
+	flushFn           func() error
+	prGatePutMarkerFn func(key, raw []byte) error
+	readOnly          bool
 
 	msgCol           *collections.Collection
 	leaseCol         *collections.Collection

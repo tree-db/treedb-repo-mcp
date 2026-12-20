@@ -7561,3 +7561,76 @@ func TestPRGateWatcher_EqualTimestampIncompleteScanPrefersSevereStateRegardlessO
 		t.Fatalf("expected CodexReviewStateIncomplete=true, got %+v", st.Watch.LastState)
 	}
 }
+
+func TestPRGateWatcher_MarkerUpdateFailureRetriesWithoutDoublePublish(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	sub, unsub, err := svc.SubscribeMessages("agent-muf", "watch", "session-muf-0001", "", "tree-db/treedb-repo-mcp")
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+	_ = drainSub(sub.Ch)
+
+	var markerAttempts atomic.Int32
+	svc.prGatePutMarkerFn = func(key, raw []byte) error {
+		if markerAttempts.Add(1) == 1 {
+			return errors.New("injected marker upsert failure")
+		}
+		return svc.putDoc(svc.msgCol, key, raw)
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	ctx := context.Background()
+	subInfo := PRGateSubscriber{AgentID: "agent-muf", SessionID: "session-muf-0001", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	item := prGatePendingItem{
+		key:        "tree-db/treedb-repo-mcp#1045",
+		repo:       "tree-db/treedb-repo-mcp",
+		pr:         1045,
+		reasons:    []string{"state_changed:MERGED"},
+		reasonsKey: "state_changed:MERGED",
+		state:      PRGateState{Repo: "tree-db/treedb-repo-mcp", PR: 1045, State: "MERGED"},
+		stateSeq:   1,
+		sub:        subInfo,
+		terminal:   true,
+		expiresAt:  subInfo.ExpiresAt,
+	}
+
+	// Attempt 1: insert + live publish succeed, marker upsert fails.
+	w.deliverImmediate(ctx, []prGatePendingItem{item})
+	if markerAttempts.Load() != 1 {
+		t.Fatalf("expected 1 marker attempt on initial delivery, got %d", markerAttempts.Load())
+	}
+	live1 := drainSub(sub.Ch)
+	if len(live1) != 1 {
+		t.Fatalf("expected 1 live push on attempt 1, got %d", len(live1))
+	}
+	w.mu.Lock()
+	var queued prGatePendingItem
+	for _, it := range w.pendingByKey {
+		queued = it
+	}
+	pendingLen := len(w.pendingByKey)
+	w.mu.Unlock()
+	if pendingLen != 1 || !queued.inserted || !queued.published || queued.markersPersisted || queued.pendingMarkerRec == nil {
+		t.Fatalf("expected queued retry with inserted=true published=true markersPersisted=false pendingMarkerRec!=nil, got len=%d item=%+v", pendingLen, queued)
+	}
+
+	// Attempt 2: retry repairs live markers WITHOUT republishing.
+	w.flushPendingNotifications(ctx)
+	if markerAttempts.Load() != 2 {
+		t.Fatalf("expected 2nd marker attempt on retry, got %d", markerAttempts.Load())
+	}
+	live2 := drainSub(sub.Ch)
+	if len(live2) != 0 {
+		t.Fatalf("expected 0 duplicate live pushes on marker-repair retry, got %d", len(live2))
+	}
+	msgs := svc.ListMessages(ctx, MessageListOptions{Repo: "tree-db/treedb-repo-mcp", Limit: 10})
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 persisted message (no duplicate insert), got %d", len(msgs))
+	}
+	if msgs[0].DeliveryMode != "live_push" || msgs[0].DeliveredCount == 0 || msgs[0].PushedLiveCount == 0 {
+		t.Fatalf("expected repaired live delivery markers persisted, got %+v", msgs[0])
+	}
+}

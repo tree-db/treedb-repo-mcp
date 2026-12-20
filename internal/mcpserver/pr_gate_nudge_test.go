@@ -71,3 +71,63 @@ func TestPRGateMCPTool_OfflineNudgeChecksExactSession(t *testing.T) {
 		t.Fatalf("expected session B without active watcher to receive offline nudge, got: %s", respB)
 	}
 }
+
+func TestPRGateMCPTool_OfflineNudgeChecksWatcherRepoFilter(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		RepoDir:    tmp,
+		DataDir:    filepath.Join(tmp, "db"),
+		GitHubRepo: "tree-db/repo-a",
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := New(st, nil)
+
+	coordSvc, err := srv.activeCoord()
+	if err != nil {
+		t.Fatalf("srv.activeCoord: %v", err)
+	}
+	// Subscribe same session strictly to repo A.
+	_, unsub, err := coordSvc.SubscribeMessages("agent-rf", "watch", "session-rf-00001", "", "tree-db/repo-a")
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+
+	callWatch := func(repo string) string {
+		req, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "pr_gate",
+				"arguments": map[string]any{
+					"action":     "watch",
+					"repo":       repo,
+					"pr":         661,
+					"agent_id":   "agent-rf",
+					"session_id": "session-rf-00001",
+				},
+			},
+		})
+		httpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(req))
+		httpReq.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httpReq)
+		return rec.Body.String()
+	}
+
+	// Repo A matches watcher filter -> no offline nudge.
+	respA := callWatch("tree-db/repo-a")
+	if strings.Contains(respA, "WATCHER OFFLINE") {
+		t.Fatalf("expected repo A watcher to suppress offline nudge on repo A, got: %s", respA)
+	}
+	// Repo B does NOT match repo A watcher filter -> must still receive offline nudge.
+	respB := callWatch("tree-db/repo-b")
+	if !strings.Contains(respB, "WATCHER OFFLINE") || !strings.Contains(respB, "--session-id session-rf-00001") {
+		t.Fatalf("expected repo A watcher to NOT suppress offline nudge on repo B, got: %s", respB)
+	}
+}

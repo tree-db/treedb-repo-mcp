@@ -527,7 +527,7 @@ func formatWatcherOfflineNudgeForClientEx(client, agentID, sessionID, afterID st
 	return b.String()
 }
 
-func appendPRGateWatcherOfflineNudgeIfNeeded(res *toolCallResult, coordSvc *coord.Service, client, agentID, sessionID, afterID string, explicitSession bool) {
+func appendPRGateWatcherOfflineNudgeIfNeeded(res *toolCallResult, coordSvc *coord.Service, client, agentID, sessionID, repo, afterID string, explicitSession bool) {
 	if res == nil || res.IsError || coordSvc == nil {
 		return
 	}
@@ -537,7 +537,7 @@ func appendPRGateWatcherOfflineNudgeIfNeeded(res *toolCallResult, coordSvc *coor
 		return
 	}
 	if sid != "" {
-		if coordSvc.HasActiveWatchSubscriberForSession(sid) {
+		if coordSvc.HasActiveWatchSubscriberForSession(sid, repo) {
 			return
 		}
 	} else if coordSvc.HasActiveWatchSubscriber(aid, "") {

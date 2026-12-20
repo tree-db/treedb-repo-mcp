@@ -245,7 +245,7 @@ func (s *Server) handlePRGateTool(ctx context.Context, args []byte) toolCallResu
 		}
 		out := jsonToolResult(res)
 		if coordSvc != nil {
-			appendPRGateWatcherOfflineNudgeIfNeeded(&out, coordSvc, s.resolveRequestHarness(ctx, aid), aid, sid, res.WatchAfterID, strings.TrimSpace(params.SessionID) != "")
+			appendPRGateWatcherOfflineNudgeIfNeeded(&out, coordSvc, s.resolveRequestHarness(ctx, aid), aid, sid, repo, res.WatchAfterID, strings.TrimSpace(params.SessionID) != "")
 		}
 		return out
 	case "status":

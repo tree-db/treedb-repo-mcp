@@ -267,23 +267,25 @@ type prGatePendingKey struct {
 }
 
 type prGatePendingItem struct {
-	key          string
-	repo         string
-	pr           int
-	reasons      []string
-	reasonsKey   string
-	state        PRGateState
-	stateSeq     uint64
-	subGen       uint64
-	sessionEpoch uint64
-	sub          PRGateSubscriber
-	terminal     bool
-	attempts     int
-	expiresAt    int64
-	msgID        string
-	inserted     bool
-	published    bool
-	deliveredSvc *Service
+	key              string
+	repo             string
+	pr               int
+	reasons          []string
+	reasonsKey       string
+	state            PRGateState
+	stateSeq         uint64
+	subGen           uint64
+	sessionEpoch     uint64
+	sub              PRGateSubscriber
+	terminal         bool
+	attempts         int
+	expiresAt        int64
+	msgID            string
+	inserted         bool
+	published        bool
+	markersPersisted bool
+	pendingMarkerRec *MessageRecord
+	deliveredSvc     *Service
 }
 
 type prGateTarget struct {
@@ -3902,6 +3904,8 @@ func (w *PRGateWatcher) deliverNotificationItem(
 		// cursor-ordered ID on svc.
 		item.inserted = false
 		item.published = false
+		item.markersPersisted = false
+		item.pendingMarkerRec = nil
 		item.msgID = ""
 		item.deliveredSvc = nil
 	}
@@ -3911,12 +3915,14 @@ func (w *PRGateWatcher) deliverNotificationItem(
 		nowOverride = w.nowLocked()
 	}
 	w.mu.Unlock()
-	sendErr := svc.sendPRGateMessageIdempotent(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), &item.msgID, nowOverride, &item.inserted, &item.published)
+	sendErr := svc.sendPRGateMessageIdempotent(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), &item.msgID, nowOverride, &item.inserted, &item.published, &item.markersPersisted, &item.pendingMarkerRec)
 	if sendErr == nil {
 		curSvc, curErr := w.activeService()
 		if svc.isClosed() || curErr != nil || curSvc != svc {
 			item.inserted = false
 			item.published = false
+			item.markersPersisted = false
+			item.pendingMarkerRec = nil
 			item.msgID = ""
 			item.deliveredSvc = nil
 			if curErr != nil {
@@ -3953,8 +3959,26 @@ func (s *Service) sendPRGateMessage(
 	body string,
 ) error {
 	var msgID string
-	var inserted, published bool
-	return s.sendPRGateMessageIdempotent(ctx, toAgentID, toSessionID, repo, taskRef, threadID, priority, subject, body, &msgID, time.Time{}, &inserted, &published)
+	var inserted, published, markersPersisted bool
+	var pendingMarkerRec *MessageRecord
+	return s.sendPRGateMessageIdempotent(ctx, toAgentID, toSessionID, repo, taskRef, threadID, priority, subject, body, &msgID, time.Time{}, &inserted, &published, &markersPersisted, &pendingMarkerRec)
+}
+
+func (s *Service) persistPRGateLiveMarkersLocked(rec MessageRecord) error {
+	updated, uErr := jsoncodec.Marshal(rec)
+	if uErr != nil {
+		return fmt.Errorf("coord: marshal pr_gate live markers: %w", uErr)
+	}
+	if s.prGatePutMarkerFn != nil {
+		if pErr := s.prGatePutMarkerFn([]byte(rec.ID), updated); pErr != nil {
+			return fmt.Errorf("coord: persist pr_gate live markers: %w", pErr)
+		}
+		return nil
+	}
+	if pErr := s.putDoc(s.msgCol, []byte(rec.ID), updated); pErr != nil {
+		return fmt.Errorf("coord: persist pr_gate live markers: %w", pErr)
+	}
+	return nil
 }
 
 func (s *Service) sendPRGateMessageIdempotent(
@@ -3971,6 +3995,8 @@ func (s *Service) sendPRGateMessageIdempotent(
 	nowOverride time.Time,
 	inserted *bool,
 	published *bool,
+	markersPersisted *bool,
+	pendingMarkerRec **MessageRecord,
 ) error {
 	defer s.beginMutation()()
 	if s == nil {
@@ -3980,8 +4006,28 @@ func (s *Service) sendPRGateMessageIdempotent(
 		return errors.New("coord: store is read-only")
 	}
 	if inserted != nil && published != nil && *inserted && *published {
-		// Retry only the durable flush after an earlier attempt already inserted
-		// and live-published the message, preventing duplicate messages or pushes.
+		if markersPersisted != nil && !*markersPersisted && pendingMarkerRec != nil && *pendingMarkerRec != nil {
+			var markerErr error
+			func() {
+				unlock := s.lockWrite()
+				defer unlock()
+				if s.closed {
+					markerErr = errors.New("coord: service closed")
+					return
+				}
+				if pErr := s.persistPRGateLiveMarkersLocked(**pendingMarkerRec); pErr != nil {
+					markerErr = pErr
+					return
+				}
+				*markersPersisted = true
+				*pendingMarkerRec = nil
+			}()
+			if markerErr != nil {
+				return markerErr
+			}
+		}
+		// Retry only the durable flush after insert, live publish, and marker
+		// persistence have already succeeded.
 		return s.flushUnlocked()
 	}
 	to := trimRunes(toAgentID, 120)
@@ -4097,9 +4143,27 @@ func (s *Service) sendPRGateMessageIdempotent(
 						}
 					}
 					rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy, rec.DeliveredBySession)
-					if updated, uErr := jsoncodec.Marshal(rec); uErr == nil {
-						_ = s.putDoc(s.msgCol, []byte(rec.ID), updated)
+					if s.presence != nil {
+						s.presence.msgSeq.Add(1)
 					}
+					if published != nil {
+						*published = true
+					}
+					if pendingMarkerRec != nil {
+						recCopy := rec
+						*pendingMarkerRec = &recCopy
+					}
+					if pErr := s.persistPRGateLiveMarkersLocked(rec); pErr != nil {
+						err = pErr
+						return
+					}
+					if markersPersisted != nil {
+						*markersPersisted = true
+					}
+					if pendingMarkerRec != nil {
+						*pendingMarkerRec = nil
+					}
+					return
 				}
 			}
 			if s.presence != nil {
@@ -4107,6 +4171,9 @@ func (s *Service) sendPRGateMessageIdempotent(
 			}
 			if published != nil {
 				*published = true
+			}
+			if markersPersisted != nil {
+				*markersPersisted = true
 			}
 		}
 	}()

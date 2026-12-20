@@ -1725,8 +1725,8 @@ func (s *Service) HasSessionPush(sessionID string) bool {
 }
 
 // HasActiveWatchForSession reports whether at least one live active-consumer
-// push subscription is bound to sessionLower.
-func (b *pushBroker) HasActiveWatchForSession(sessionLower string) bool {
+// push subscription is bound to sessionLower and its repo filter accepts repo.
+func (b *pushBroker) HasActiveWatchForSession(sessionLower, repo string) bool {
 	if b == nil {
 		return false
 	}
@@ -1734,19 +1734,29 @@ func (b *pushBroker) HasActiveWatchForSession(sessionLower string) bool {
 	if sessLow == "" {
 		return false
 	}
+	repoLow := strings.ToLower(strings.TrimSpace(repo))
+	subMatches := func(sub *PushSubscription) bool {
+		if sub == nil || !transportSuppressesPiggyback(sub.Transport) {
+			return false
+		}
+		if repoLow == "" || strings.TrimSpace(sub.Repo) == "" {
+			return true
+		}
+		return strings.ToLower(strings.TrimSpace(sub.Repo)) == repoLow
+	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if b.closed {
 		return false
 	}
 	for _, sub := range b.bySession[sessLow] {
-		if sub != nil && transportSuppressesPiggyback(sub.Transport) {
+		if subMatches(sub) {
 			return true
 		}
 	}
 	for _, subs := range b.byAgent {
 		for _, sub := range subs {
-			if sub != nil && transportSuppressesPiggyback(sub.Transport) &&
+			if subMatches(sub) &&
 				strings.ToLower(strings.TrimSpace(sub.SessionID)) == sessLow {
 				return true
 			}
@@ -1757,8 +1767,9 @@ func (b *pushBroker) HasActiveWatchForSession(sessionLower string) bool {
 
 // HasActiveWatchSubscriberForSession reports whether at least one live
 // active-consumer push subscription is bound to sessionID (exact session match,
-// never satisfied by a sibling session sharing only the same agent_id).
-func (s *Service) HasActiveWatchSubscriberForSession(sessionID string) bool {
+// never satisfied by a sibling session sharing only the same agent_id) and its
+// repository filter accepts repo.
+func (s *Service) HasActiveWatchSubscriberForSession(sessionID, repo string) bool {
 	if s == nil || s.broker == nil {
 		return false
 	}
@@ -1766,7 +1777,7 @@ func (s *Service) HasActiveWatchSubscriberForSession(sessionID string) bool {
 	if sessLow == "" {
 		return false
 	}
-	return s.broker.HasActiveWatchForSession(sessLow)
+	return s.broker.HasActiveWatchForSession(sessLow, s.canonicalizeRepo(repo))
 }
 
 // HasActiveWatchSubscriber reports whether at least one live active-consumer
