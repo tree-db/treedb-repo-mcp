@@ -1248,6 +1248,20 @@ func (lc *lifecycleChecker) applyRangeBindings(s *ast.RangeStmt, capped map[stri
 	}
 }
 
+func restoreShadowTaint(shadow map[string]varScopeSnapshot, taint map[string]string) map[string]string {
+	for name, snap := range shadow {
+		if snap.hadTaint {
+			if taint == nil {
+				taint = make(map[string]string)
+			}
+			taint[name] = snap.taintVal
+		} else if taint != nil {
+			delete(taint, name)
+		}
+	}
+	return taint
+}
+
 func (lc *lifecycleChecker) restoreShadowCappedOnly(shadow map[string]varScopeSnapshot, capped map[string]bool) {
 	if capped == nil {
 		return
@@ -1430,6 +1444,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 			if lc.syncIIFE && len(shadowed) > 0 {
 				for i := retStart; i < len(lc.syncReturns); i++ {
 					lc.restoreShadowCappedOnly(shadowed, lc.syncReturns[i].capped)
+					lc.syncReturns[i].taint = restoreShadowTaint(shadowed, lc.syncReturns[i].taint)
 				}
 			}
 			lc.restoreShadow(shadowed, curCapped)
@@ -1761,10 +1776,12 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 						if lc.syncIIFE {
 							for i := clauseRetStart; i < len(lc.syncReturns); i++ {
 								lc.restoreShadowCappedOnly(commShadow, lc.syncReturns[i].capped)
+								lc.syncReturns[i].taint = restoreShadowTaint(commShadow, lc.syncReturns[i].taint)
 							}
 						}
 						for i := breakStart; i < len(lc.breakStack[frameIdx].breaks); i++ {
 							lc.restoreShadowCappedOnly(commShadow, lc.breakStack[frameIdx].breaks[i].capped)
+							lc.breakStack[frameIdx].breaks[i].taint = restoreShadowTaint(commShadow, lc.breakStack[frameIdx].breaks[i].taint)
 						}
 						lc.restoreShadow(commShadow, cCapped)
 					}
@@ -1826,11 +1843,11 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 					if cc.List == nil {
 						hasDefault = true
 					}
+					lc.taintedVars = cloneStringMap(baseTaint)
 					for _, expr := range cc.List {
 						lc.checkExprsInStmt(expr, curHeld, curLocked, curCapped)
 					}
 					entryHeld, entryLocked, entryCapped, entryDeferred := curHeld, curLocked, curCapped, curDeferred
-					lc.taintedVars = cloneStringMap(baseTaint)
 					if len(pendingFallthrough) > 0 {
 						entryStates := make([]branchState, 0, 1+len(pendingFallthrough))
 						entryStates = append(entryStates, branchState{
@@ -2124,6 +2141,7 @@ func (lc *lifecycleChecker) walkStmtsWithAcqDeclared(
 			if lc.syncIIFE && len(rangeShadow) > 0 {
 				for i := retStart; i < len(lc.syncReturns); i++ {
 					lc.restoreShadowCappedOnly(rangeShadow, lc.syncReturns[i].capped)
+					lc.syncReturns[i].taint = restoreShadowTaint(rangeShadow, lc.syncReturns[i].taint)
 				}
 			}
 			lc.restoreShadow(rangeShadow, curCapped)
@@ -3331,7 +3349,12 @@ func (lc *lifecycleChecker) recordAssignTaints(as *ast.AssignStmt, capped map[st
 					continue
 				}
 			}
-			updates = append(updates, bindingUpdate{name: id.Name, delCapped: true})
+			u := bindingUpdate{name: id.Name, delCapped: true}
+			if origin, isTainted := lc.exprTaintOrigin(rhs, capped); isTainted {
+				u.setTaint = true
+				u.taintOrig = origin
+			}
+			updates = append(updates, u)
 			continue
 		}
 		if u, ok := lc.evalBindingUpdate(id, rhs, capped); ok {

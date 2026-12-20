@@ -3589,6 +3589,11 @@ func UseForBodyLocalThenSameLineProviderAfterLoop(p *provider.Client) {
 	var c io.Closer = &Local{}
 	for i := 0; i < 2; i++ { c.Close() }; c = p; c.Close()
 }
+
+func UseForInitLocalThenSameLineBodyProvider(p *provider.Client, flag bool) {
+	var c io.Closer = &Local{}
+	for _ = c.Close(); flag; { c = p; c.Close(); break }
+}
 `
 		fleetWriteFile(t, consumerRootDir, "use.go", src)
 		consumerRoot, err := os.OpenRoot(consumerRootDir)
@@ -3641,6 +3646,7 @@ func UseForBodyLocalThenSameLineProviderAfterLoop(p *provider.Client) {
 			{"UseForBodySingleLineMultipleCallsTrailingAssign", "for i := 0; i < 2; i++ { c.Close(); c = &Local{}; c.Close() }", fleetEdgeUnresolvedReceiver},
 			{"UseForBodySingleLineLocalThenProvider", "for i := 0; i < 2; i++ { c = &Local{}; c.Close(); c = p; c.Close() }", fleetEdgeVerified},
 			{"UseForBodyLocalThenSameLineProviderAfterLoop", "for i := 0; i < 2; i++ { c.Close() }; c = p; c.Close()", fleetEdgeVerified},
+			{"UseForInitLocalThenSameLineBodyProvider", "for _ = c.Close(); flag; { c = p; c.Close(); break }", fleetEdgeVerified},
 		}
 
 		lines := strings.Split(src, "\n")

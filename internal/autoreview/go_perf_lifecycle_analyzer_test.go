@@ -5349,6 +5349,29 @@ func SyncClosureConditionalAssignPreservesTaintWarns(n uint32, flag bool) []byte
 	}()
 	return make([]byte, m*1000000000)
 }
+
+func SyncClosureShadowedReturnPreservesOuterTaintWarns(n uint32) []byte {
+	func() {
+		n := uint32(10)
+		_ = n
+		return
+	}()
+	return make([]byte, n)
+}
+
+func SwitchCaseExprResetsTaintWarns(n uint32, flag bool) {
+	switch {
+	case flag:
+		n = 10
+	case len(make([]byte, n)) > 0:
+	}
+}
+
+func CompoundAssignPropagatesRHSTaintWarns(n, size uint32) []byte {
+	n = 0
+	n += size
+	return make([]byte, n)
+}
 `
 		_, expectRule, expectNone := runFixture(t, "issue633_bounded_provenance.go", src)
 		expectRule("BoundedConstDivThenMulWarns", "BoundedConstDivDirectSafe", "unbounded-alloc-from-input", 1)
@@ -5367,6 +5390,9 @@ func SyncClosureConditionalAssignPreservesTaintWarns(n uint32, flag bool) []byte
 		expectRule("SelectExplicitBreakPreservesTaintWarns", "ForPostAssignPreservesTaintWarns", "unbounded-alloc-from-input", 1)
 		expectRule("ForPostAssignPreservesTaintWarns", "SyncClosureConstAssignClearsTaintSafe", "unbounded-alloc-from-input", 1)
 		expectNone("SyncClosureConstAssignClearsTaintSafe", "SyncClosureConditionalAssignPreservesTaintWarns")
-		expectRule("SyncClosureConditionalAssignPreservesTaintWarns", "", "unbounded-alloc-from-input", 1)
+		expectRule("SyncClosureConditionalAssignPreservesTaintWarns", "SyncClosureShadowedReturnPreservesOuterTaintWarns", "unbounded-alloc-from-input", 1)
+		expectRule("SyncClosureShadowedReturnPreservesOuterTaintWarns", "SwitchCaseExprResetsTaintWarns", "unbounded-alloc-from-input", 1)
+		expectRule("SwitchCaseExprResetsTaintWarns", "CompoundAssignPropagatesRHSTaintWarns", "unbounded-alloc-from-input", 1)
+		expectRule("CompoundAssignPropagatesRHSTaintWarns", "", "unbounded-alloc-from-input", 1)
 	})
 }

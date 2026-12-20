@@ -3504,11 +3504,15 @@ func resolveGoCallTargetWithPkg(
 			}
 			// Walk ForStmt in Go execution order rather than AST field order:
 			// Init runs once, Cond before each iteration, Body before Post.
+			// When a matching call also appears in Body on the same line, keep
+			// walking so subsequent calls in Body are captured too.
+			bodyHasTarget := s.Body != nil && nodeHasTargetCall(s.Body)
 			if s.Init != nil && nodeHasTargetCall(s.Init) {
 				ast.Inspect(s.Init, walkNode)
-				return false
-			}
-			if s.Init != nil {
+				if !bodyHasTarget && (s.Cond == nil || !nodeHasTargetCall(s.Cond)) && (s.Post == nil || !nodeHasTargetCall(s.Post)) {
+					return false
+				}
+			} else if s.Init != nil {
 				ast.Inspect(s.Init, walkNode)
 			}
 			if s.Cond != nil && nodeHasTargetCall(s.Cond) {
@@ -3517,18 +3521,20 @@ func resolveGoCallTargetWithPkg(
 				invalidateOuterWrites(s.Body, make(map[string]bool))
 				invalidateOuterWrites(s.Post, make(map[string]bool))
 				ast.Inspect(s.Cond, walkNode)
-				return false
-			}
-			if s.Cond != nil {
+				if !bodyHasTarget && (s.Post == nil || !nodeHasTargetCall(s.Post)) {
+					return false
+				}
+			} else if s.Cond != nil {
 				ast.Inspect(s.Cond, walkNode)
 			}
 			if s.Post != nil && nodeHasTargetCall(s.Post) {
 				invalidateOuterWrites(s.Body, make(map[string]bool))
 				invalidateOuterWrites(s.Post, make(map[string]bool))
 				ast.Inspect(s.Post, walkNode)
-				return false
-			}
-			if s.Post != nil {
+				if !bodyHasTarget {
+					return false
+				}
+			} else if s.Post != nil {
 				// Defer Post assignments when resolving Body calls: on the
 				// first iteration Body runs before Post, while on subsequent
 				// iterations Post writes may apply. Mark modified unpinned
