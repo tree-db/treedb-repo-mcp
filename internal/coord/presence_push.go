@@ -2599,13 +2599,26 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 				for _, m := range filtered {
 					ids = append(ids, m.ID)
 				}
-				s.MarkDeliveredForSession(ctx, aid, opts.SessionID, ids, transport)
+				claimed, _ := s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
+				if len(claimed) == 0 {
+					filtered = nil
+				} else {
+					exclusivelyClaimed := make([]MessageRecord, 0, len(claimed))
+					for _, m := range filtered {
+						if _, ok := claimed[m.ID]; ok {
+							exclusivelyClaimed = append(exclusivelyClaimed, m)
+						}
+					}
+					filtered = exclusivelyClaimed
+				}
 			}
-			return WaitMessagesResult{
-				AgentID:  aid,
-				Messages: filtered,
-				Pushed:   pushed,
-			}, nil
+			if len(filtered) > 0 {
+				return WaitMessagesResult{
+					AgentID:  aid,
+					Messages: filtered,
+					Pushed:   pushed,
+				}, nil
+			}
 		}
 	}
 
@@ -2672,11 +2685,24 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 			}
 		doneDrain:
 			if opts.MarkDelivered && !s.readOnly {
+				if s.waitBeforeClaimFn != nil {
+					s.waitBeforeClaimFn()
+				}
 				ids := make([]string, 0, len(msgs))
 				for _, m := range msgs {
 					ids = append(ids, m.ID)
 				}
-				s.MarkDeliveredForSession(ctx, aid, opts.SessionID, ids, transport)
+				claimed, _ := s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
+				if len(claimed) == 0 {
+					continue
+				}
+				exclusivelyClaimed := make([]MessageRecord, 0, len(claimed))
+				for _, m := range msgs {
+					if _, ok := claimed[m.ID]; ok {
+						exclusivelyClaimed = append(exclusivelyClaimed, m)
+					}
+				}
+				msgs = exclusivelyClaimed
 			}
 			return WaitMessagesResult{
 				AgentID:  aid,
@@ -2917,9 +2943,10 @@ func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, mes
 				continue
 			}
 			if claimOnly {
-				// Atomic piggyback claim: skip any message already delivered or
-				// acked by another concurrent alias of this identity.
-				if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) || !isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
+				// Atomic delivery claim: skip any message already delivered,
+				// pending live-delivery marker repair, or acked by another
+				// concurrent consumer of this identity.
+				if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) || s.isPendingLiveDeliveredLocked(id, canonSessionLower, aliasLowers, nowUnix) || !isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
 					continue
 				}
 			}

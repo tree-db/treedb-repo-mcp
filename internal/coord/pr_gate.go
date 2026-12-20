@@ -1271,7 +1271,6 @@ func (w *PRGateWatcher) deliverNotificationBatch(
 				g.item.markersPersisted = false
 				g.item.flushed = false
 				g.item.migratedFromSwap = true
-				g.item.pendingMarkerRec = nil
 				g.item.deliveredSvc = nil
 				g.item.attempts++
 				if g.item.attempts < maxPRGateNotifyAttempts {
@@ -4307,15 +4306,16 @@ func (w *PRGateWatcher) deliverNotificationItemEx(
 	if item.deliveredSvc != nil && item.deliveredSvc != svc {
 		// Active coord.Service changed (e.g. SwapStore / WAL recovery) after a
 		// previous attempt inserted/published on a different store; reset
-		// per-service flags while retaining item.msgID so if svc is backed by
-		// the same persisted database, sendPRGateMessageIdempotent finds the
-		// existing record and avoids inserting or publishing a duplicate.
+		// per-service flags while retaining item.msgID and item.pendingMarkerRec
+		// so if svc is backed by the same persisted database,
+		// sendPRGateMessageIdempotent finds the existing record, merges any
+		// unpersisted live-delivery markers, and avoids inserting or publishing
+		// a duplicate.
 		item.inserted = false
 		item.published = false
 		item.markersPersisted = false
 		item.flushed = false
 		item.migratedFromSwap = true
-		item.pendingMarkerRec = nil
 		item.deliveredSvc = nil
 	}
 	// Revalidate expiry and subscription generation after activeService() may
@@ -4354,7 +4354,6 @@ func (w *PRGateWatcher) deliverNotificationItemEx(
 			item.markersPersisted = false
 			item.flushed = false
 			item.migratedFromSwap = true
-			item.pendingMarkerRec = nil
 			item.deliveredSvc = nil
 			if curErr != nil {
 				return nil, fmt.Errorf("pr_gate: coord service closed or replaced during flush: %w", curErr)
@@ -4692,8 +4691,29 @@ func (s *Service) sendPRGateMessageIdempotent(
 			}
 			if len(existing) > 0 {
 				// Message was already persisted under the same ID on the underlying
-				// database before a Service replacement; avoid duplicate insert or
-				// live push.
+				// database before a Service replacement; merge any pending live
+				// delivery markers carried across the swap before declaring complete,
+				// and avoid duplicate insert or live push.
+				if pendingMarkerRec != nil && *pendingMarkerRec != nil {
+					if pErr := s.persistPRGateLiveMarkersLocked(**pendingMarkerRec); pErr != nil {
+						s.recordPendingLiveDeliveredLocked(**pendingMarkerRec)
+						if inserted != nil {
+							*inserted = true
+						}
+						if published != nil {
+							*published = true
+						}
+						if markersPersisted != nil {
+							*markersPersisted = false
+						}
+						if msgID != nil {
+							*msgID = id
+						}
+						err = pErr
+						return
+					}
+					s.clearPendingLiveDeliveredLocked(id)
+				}
 				if inserted != nil {
 					*inserted = true
 				}
@@ -4820,6 +4840,9 @@ func (s *Service) sendPRGateMessageIdempotent(
 			}
 			if published != nil {
 				*published = true
+			}
+			if pendingMarkerRec != nil {
+				*pendingMarkerRec = nil
 			}
 			if markersPersisted != nil {
 				*markersPersisted = true

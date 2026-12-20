@@ -348,6 +348,7 @@ type Service struct {
 	manager              *collections.CollectionManager
 	flushFn              func() error
 	prGatePutMarkerFn    func(key, raw []byte) error
+	waitBeforeClaimFn    func()
 	pendingLiveDelivered map[string]liveDeliveryMarker
 	readOnly             bool
 

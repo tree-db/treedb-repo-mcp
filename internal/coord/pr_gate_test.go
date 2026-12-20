@@ -9737,3 +9737,170 @@ func TestPRGateWatcher_PersistentMarkerFailurePrunesPendingOnExpiry(t *testing.T
 		t.Fatalf("expected expired pendingLiveDelivered entry pruned after retry exhaustion, got %d", pendingLen)
 	}
 }
+
+func TestPRGateWatcher_MarkerFailureSameDatabaseSwapRepairsMarkersWithoutDuplicate(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open treedb: %v", err)
+	}
+	defer func() { _ = closeFn() }()
+	mgr := collections.NewCollectionManager(backend)
+	flushDB := func() error {
+		if err := mgr.FlushAll(); err != nil {
+			return err
+		}
+		return backend.Checkpoint()
+	}
+	svcA, err := OpenOnManager(mgr, flushDB, false)
+	if err != nil {
+		t.Fatalf("OpenOnManager svcA: %v", err)
+	}
+	defer svcA.Close()
+	svcB, err := OpenOnManager(mgr, flushDB, false)
+	if err != nil {
+		t.Fatalf("OpenOnManager svcB: %v", err)
+	}
+	defer svcB.Close()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-msd-0001"
+	subA, unsubA, err := svcA.SubscribeMessages("agent-msd", "watch", sessID, "", repo)
+	if err != nil {
+		t.Fatalf("svcA.SubscribeMessages: %v", err)
+	}
+	defer unsubA()
+	_ = drainSub(subA.Ch)
+
+	svcA.prGatePutMarkerFn = func(key, raw []byte) error {
+		return errors.New("injected marker failure on store A")
+	}
+
+	var curMu sync.Mutex
+	curSvc := svcA
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		CoordProvider: func() (*Service, error) {
+			curMu.Lock()
+			defer curMu.Unlock()
+			return curSvc, nil
+		},
+	})
+
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1108, AgentID: "agent-msd", SessionID: sessID})
+	w.mu.Lock()
+	entry := w.watches[repo+"#1108"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-msd", sessionLower: sessID}]
+	items := w.makePendingItems(time.Now(), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1108, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Attempt 1 on svcA: insert + live push succeed, marker write fails.
+	w.deliverImmediate(ctx, items)
+	if live := drainSub(subA.Ch); len(live) != 1 {
+		t.Fatalf("expected 1 live push on svcA, got %d", len(live))
+	}
+
+	// Swap to svcB backed by the exact same database (svcB has empty pendingLiveDelivered).
+	curMu.Lock()
+	curSvc = svcB
+	curMu.Unlock()
+
+	// Retry on svcB MUST merge the retained pendingMarkerRec into the existing
+	// record without inserting or publishing a duplicate.
+	w.flushPendingNotifications(ctx)
+
+	if piggy := svcB.PopPiggybackMessagesForSession(ctx, "agent-msd", sessID, 10); len(piggy) != 0 {
+		t.Fatalf("expected 0 duplicate piggyback messages on svcB after marker repair, got %+v", piggy)
+	}
+	msgs := svcB.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 10})
+	if len(msgs) != 1 {
+		t.Fatalf("expected exactly 1 persisted message on svcB, got %d", len(msgs))
+	}
+	if _, ok := msgs[0].DeliveredBySession[sessID]; !ok {
+		t.Fatalf("expected DeliveredBySession[%q] repaired on svcB, got %+v", sessID, msgs[0].DeliveredBySession)
+	}
+}
+
+func TestPRGateWatcher_WaiterAndPiggybackClaimExclusively(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-wpc-0001"
+	ctx := context.Background()
+
+	waiterPaused := make(chan struct{})
+	releaseWaiter := make(chan struct{})
+	var pauseOnce atomic.Bool
+	pauseOnce.Store(true)
+	svc.waitBeforeClaimFn = func() {
+		if pauseOnce.CompareAndSwap(true, false) {
+			close(waiterPaused)
+			<-releaseWaiter
+		}
+	}
+
+	waitDone := make(chan WaitMessagesResult, 1)
+	waitErrCh := make(chan error, 1)
+	go func() {
+		res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID:       "agent-wpc",
+			SessionID:     sessID,
+			Repo:          repo,
+			Transport:     "mcp-wait",
+			Limit:         1,
+			MarkDelivered: true,
+			Timeout:       2 * time.Second,
+		})
+		waitErrCh <- wErr
+		waitDone <- res
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for svc.broker.StreamCount("agent-wpc") == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if svc.broker.StreamCount("agent-wpc") == 0 {
+		t.Fatal("timed out waiting for WaitForMessages subscriber")
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1109, AgentID: "agent-wpc", SessionID: sessID})
+	w.mu.Lock()
+	entry := w.watches[repo+"#1109"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-wpc", sessionLower: sessID}]
+	now := time.Now()
+	item1 := w.makePendingItems(now, entry, []string{"rollup_changed:PENDING"}, PRGateState{Repo: repo, PR: 1109, State: "OPEN", RollupState: "PENDING"}, []PRGateSubscriber{subInfo}, false)
+	item2 := w.makePendingItems(now.Add(time.Millisecond), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1109, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Publish update 1; waiter receives it from sub.Ch and pauses before claiming.
+	w.deliverImmediate(ctx, item1)
+	<-waiterPaused
+
+	// Concurrent piggyback claims update 1 while waiter is paused.
+	piggy := svc.PopPiggybackMessagesForSession(ctx, "agent-wpc", sessID, 10)
+	if len(piggy) != 1 {
+		t.Fatalf("expected piggyback to claim update 1, got %d messages", len(piggy))
+	}
+
+	// Resume waiter and publish update 2; waiter MUST skip already-claimed update 1
+	// and exclusively claim/return update 2.
+	close(releaseWaiter)
+	w.deliverImmediate(ctx, item2)
+
+	wRes := <-waitDone
+	if wErr := <-waitErrCh; wErr != nil {
+		t.Fatalf("WaitForMessages: %v", wErr)
+	}
+	if len(wRes.Messages) != 1 {
+		t.Fatalf("expected WaitForMessages to return 1 message (update 2), got %+v", wRes.Messages)
+	}
+	if wRes.Messages[0].ID == piggy[0].ID {
+		t.Fatalf("WaitForMessages duplicated piggyback-claimed message %s", piggy[0].ID)
+	}
+}
