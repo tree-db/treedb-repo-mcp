@@ -108,6 +108,7 @@ type AppTokenProvider struct {
 	mu        sync.Mutex
 	token     string
 	expiresAt time.Time
+	cachedBot string
 }
 
 // NewAppTokenProvider validates cfg, loads/parses the RSA private key if needed,
@@ -237,4 +238,65 @@ func (p *AppTokenProvider) Token(ctx context.Context) (string, error) {
 	p.token = strings.TrimSpace(parsed.Token)
 	p.expiresAt = exp
 	return p.token, nil
+}
+
+// BotLogin resolves and caches the GitHub App's bot login ("<slug>[bot]") by
+// calling GET /app authenticated with an App JWT.
+func (p *AppTokenProvider) BotLogin(ctx context.Context) (string, error) {
+	if p == nil {
+		return "", errors.New("githubauth: nil AppTokenProvider")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cachedBot != "" {
+		return p.cachedBot, nil
+	}
+	now := time.Now().UTC()
+	if p.nowFn != nil {
+		now = p.nowFn().UTC()
+	}
+	jwtToken, err := SignAppJWT(p.appID, p.key, now)
+	if err != nil {
+		return "", err
+	}
+	endpoint := p.apiBase + "/app"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", fmt.Errorf("githubauth: build /app request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Authorization", "Bearer "+jwtToken)
+	req.Header.Set("User-Agent", "treedb-repo-mcp")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("githubauth: GET /app: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("githubauth: read /app response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("githubauth: GET /app returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var slug string
+	var scratch []byte
+	if err := jsoncodec.DecodeObject(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		if string(key) == "slug" {
+			var fErr error
+			slug, fErr = jsoncodec.String(val, dt, &scratch)
+			return fErr
+		}
+		return nil
+	}); err != nil {
+		return "", fmt.Errorf("githubauth: decode /app response: %w", err)
+	}
+	slug = strings.ToLower(strings.TrimSpace(slug))
+	if slug == "" {
+		return "", errors.New("githubauth: GET /app response missing slug")
+	}
+	p.cachedBot = slug + "[bot]"
+	return p.cachedBot, nil
 }

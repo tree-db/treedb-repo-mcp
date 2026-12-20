@@ -112,3 +112,54 @@ func TestAppTokenProvider_SignCacheRefreshAndPKCS8(t *testing.T) {
 		t.Fatalf("expected proactive refresh to ghs_test_token_2 (exchanges=2), got tok=%q exchanges=%d err=%v", tok2, exchanges.Load(), err)
 	}
 }
+
+func TestAppTokenProvider_BotLogin(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(priv),
+	})
+
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Method != http.MethodGet || r.URL.Path != "/app" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"slug":"TreeDB-Reviewer"}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("TEST_GH_APP_KEY_BOT", string(pemBytes))
+	prov, err := NewAppTokenProvider(AppTokenConfig{
+		AppID:          12345,
+		InstallationID: 67890,
+		PrivateKeyEnv:  "TEST_GH_APP_KEY_BOT",
+		APIBase:        srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewAppTokenProvider: %v", err)
+	}
+	got, err := prov.BotLogin(context.Background())
+	if err != nil {
+		t.Fatalf("BotLogin: %v", err)
+	}
+	if got != "treedb-reviewer[bot]" {
+		t.Fatalf("got BotLogin=%q, want treedb-reviewer[bot]", got)
+	}
+	// Cached on second call
+	got2, err := prov.BotLogin(context.Background())
+	if err != nil || got2 != got || calls != 1 {
+		t.Fatalf("expected cached BotLogin with 1 call, got (%q, %v, calls=%d)", got2, err, calls)
+	}
+}

@@ -129,14 +129,15 @@ type Poster interface {
 
 // GitHubPoster implements Poster against the GitHub REST API.
 type GitHubPoster struct {
-	Token          string
-	TokenProvider  func(context.Context) (string, error)
-	APIBase        string
-	HTTPClient     *http.Client
-	MaxPages       int
-	UserAgent      string
-	TrustedAuthors []string // optional configured GitHub login(s) trusted to own dedup markers; defaults to GET /user login for Token
-	QuotaGovernor  *GitHubQuotaGovernor
+	Token                  string
+	TokenProvider          func(context.Context) (string, error)
+	TrustedAuthorsProvider func(context.Context) ([]string, error)
+	APIBase                string
+	HTTPClient             *http.Client
+	MaxPages               int
+	UserAgent              string
+	TrustedAuthors         []string // optional configured GitHub login(s) trusted to own dedup markers; defaults to GET /user login for Token
+	QuotaGovernor          *GitHubQuotaGovernor
 
 	mu             sync.Mutex
 	resolvedLogin  string
@@ -1002,6 +1003,22 @@ func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin str
 		if len(set) > 0 {
 			return set, nil
 		}
+	}
+	if p.TrustedAuthorsProvider != nil {
+		authors, err := p.TrustedAuthorsProvider(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrUntrustedPosterIdentity, err)
+		}
+		set := make(map[string]struct{}, len(authors))
+		for _, author := range authors {
+			if norm := strings.ToLower(strings.TrimSpace(author)); norm != "" {
+				set[norm] = struct{}{}
+			}
+		}
+		if len(set) == 0 {
+			return nil, fmt.Errorf("%w: trusted authors provider returned empty list", ErrUntrustedPosterIdentity)
+		}
+		return set, nil
 	}
 	if strings.TrimSpace(p.Token) == "" {
 		return nil, ErrUntrustedPosterIdentity
