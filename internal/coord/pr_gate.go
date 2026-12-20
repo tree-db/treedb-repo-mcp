@@ -155,10 +155,11 @@ type PRGateWatchResult struct {
 // PRGateUnwatchInput removes a subscriber from (repo, pr). If SessionID is empty,
 // all subscriptions for AgentID on that PR are removed.
 type PRGateUnwatchInput struct {
-	Repo      string `json:"repo"`
-	PR        int    `json:"pr"`
-	AgentID   string `json:"agent_id"`
-	SessionID string `json:"session_id,omitempty"`
+	Repo        string `json:"repo"`
+	PR          int    `json:"pr"`
+	AgentID     string `json:"agent_id"`
+	SessionID   string `json:"session_id,omitempty"`
+	AllSessions bool   `json:"all_sessions,omitempty"`
 }
 
 // PRGateUnwatchResult is returned by PRGateWatcher.Unwatch.
@@ -714,8 +715,8 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 	if subExists && len(w.pendingByKey) > 0 {
 		pk := prGatePendingKey{
 			watchKey:     key,
-			agentLower:   strings.ToLower(agentID),
-			sessionLower: strings.ToLower(sessionID),
+			agentLower:   pendingRecipientAgentLower(sk.agentLower, sk.sessionLower),
+			sessionLower: sk.sessionLower,
 			terminal:     false,
 		}
 		if item, ok := w.pendingByKey[pk]; ok && (item.subGen == 0 || item.subGen == entry.subGens[sk]) {
@@ -728,7 +729,7 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 	if len(w.pendingByKey) > 0 {
 		delete(w.pendingByKey, prGatePendingKey{
 			watchKey:     key,
-			agentLower:   sk.agentLower,
+			agentLower:   pendingRecipientAgentLower(sk.agentLower, sk.sessionLower),
 			sessionLower: sk.sessionLower,
 			terminal:     true,
 		})
@@ -777,7 +778,7 @@ func (w *PRGateWatcher) Unwatch(_ context.Context, in PRGateUnwatchInput) (PRGat
 		return PRGateUnwatchResult{Key: key, Removed: false, WatchExpired: true, Remaining: 0}, nil
 	}
 	removed := false
-	if sessionLower == "" {
+	if in.AllSessions {
 		for sk := range entry.subscribers {
 			if sk.agentLower == agentLower {
 				delete(entry.subscribers, sk)
@@ -794,20 +795,51 @@ func (w *PRGateWatcher) Unwatch(_ context.Context, in PRGateUnwatchInput) (PRGat
 		}
 	}
 	// Cancel queued nonterminal pending notifications for the removed subscription(s)
-	// while retaining terminal MERGED/CLOSED retry deliveries.
+	// while retaining terminal MERGED/CLOSED retry deliveries (and keeping shared
+	// canonical-session notifications alive if another alias still subscribes).
 	if len(w.pendingByKey) > 0 {
-		if sessionLower != "" {
-			delete(w.pendingByKey, prGatePendingKey{
-				watchKey:     key,
-				agentLower:   agentLower,
-				sessionLower: sessionLower,
-				terminal:     false,
-			})
-		} else {
-			for pk := range w.pendingByKey {
-				if !pk.terminal && pk.watchKey == key && pk.agentLower == agentLower {
+		if in.AllSessions {
+			for pk, item := range w.pendingByKey {
+				if pk.terminal || pk.watchKey != key {
+					continue
+				}
+				if pk.sessionLower == "" {
+					if pk.agentLower == agentLower {
+						delete(w.pendingByKey, pk)
+					}
+					continue
+				}
+				if !strings.EqualFold(item.sub.AgentID, agentLower) {
+					continue
+				}
+				stillWatched := false
+				for sk := range entry.subscribers {
+					if sk.sessionLower == pk.sessionLower {
+						stillWatched = true
+						break
+					}
+				}
+				if !stillWatched {
 					delete(w.pendingByKey, pk)
 				}
+			}
+		} else {
+			stillWatched := false
+			if sessionLower != "" {
+				for sk := range entry.subscribers {
+					if sk.sessionLower == sessionLower {
+						stillWatched = true
+						break
+					}
+				}
+			}
+			if !stillWatched {
+				delete(w.pendingByKey, prGatePendingKey{
+					watchKey:     key,
+					agentLower:   pendingRecipientAgentLower(agentLower, sessionLower),
+					sessionLower: sessionLower,
+					terminal:     false,
+				})
 			}
 		}
 	}
@@ -1079,11 +1111,19 @@ func (w *PRGateWatcher) deliverImmediate(ctx context.Context, items []prGatePend
 	}
 }
 
+func pendingRecipientAgentLower(agentLower, sessionLower string) string {
+	if sessionLower != "" {
+		return ""
+	}
+	return agentLower
+}
+
 func (w *PRGateWatcher) deliveryKey(item prGatePendingItem) prGateDeliveryKey {
+	sessLow := strings.ToLower(item.sub.SessionID)
 	return prGateDeliveryKey{
 		watchKey:     item.key,
-		agentLower:   strings.ToLower(item.sub.AgentID),
-		sessionLower: strings.ToLower(item.sub.SessionID),
+		agentLower:   pendingRecipientAgentLower(strings.ToLower(item.sub.AgentID), sessLow),
+		sessionLower: sessLow,
 	}
 }
 
@@ -1150,10 +1190,11 @@ func (w *PRGateWatcher) markDeliveredLocked(item prGatePendingItem) {
 }
 
 func (w *PRGateWatcher) pendingKey(item prGatePendingItem) prGatePendingKey {
+	sessLow := strings.ToLower(item.sub.SessionID)
 	return prGatePendingKey{
 		watchKey:     item.key,
-		agentLower:   strings.ToLower(item.sub.AgentID),
-		sessionLower: strings.ToLower(item.sub.SessionID),
+		agentLower:   pendingRecipientAgentLower(strings.ToLower(item.sub.AgentID), sessLow),
+		sessionLower: sessLow,
 		terminal:     item.terminal,
 	}
 }
@@ -1220,10 +1261,18 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 	seq := w.stateSeq
 	reasonsKey := strings.Join(reasons, "|")
 	out := make([]prGatePendingItem, 0, len(subs))
+	seenSess := make(map[string]struct{}, len(subs))
 	for _, sub := range subs {
+		sessLow := strings.ToLower(strings.TrimSpace(sub.SessionID))
+		if sessLow != "" {
+			if _, dup := seenSess[sessLow]; dup {
+				continue
+			}
+			seenSess[sessLow] = struct{}{}
+		}
 		sk := prGateSubscriberKey{
 			agentLower:   strings.ToLower(sub.AgentID),
-			sessionLower: strings.ToLower(sub.SessionID),
+			sessionLower: sessLow,
 		}
 		exp := sub.ExpiresAt
 		if terminal && exp < nowUnix+DefaultPRGateTTLSec {
@@ -1436,10 +1485,16 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		polledAny = true
 
 		var chunkDeliveries []prGatePendingItem
+		stopAfterChunk := false
 		w.mu.Lock()
 		now = w.nowLocked()
 		w.pollCount++
 		w.applyGraphQLRateLimitLocked(now, batchRes.rl)
+		if batchRes.firstSkippedKey != "" {
+			stoppedEarly = true
+			resumeKey = batchRes.firstSkippedKey
+			stopAfterChunk = true
+		}
 		if len(batchRes.failedTargets) > 0 || batchRes.globalErr != "" {
 			hadPartialErr = true
 			for key, msg := range batchRes.failedTargets {
@@ -1552,6 +1607,9 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		// batches (>512 notifications) never evict undelivered items before their
 		// first attempt; only failed deliveries enter the bounded retry queue.
 		w.deliverImmediate(ctx, chunkDeliveries)
+		if stopAfterChunk {
+			break
+		}
 	}
 
 	w.mu.Lock()
@@ -1729,11 +1787,12 @@ type prGateGraphQLError struct {
 }
 
 type prGateBatchResult struct {
-	states         []PRGateState
-	rl             prGateRateLimitInfo
-	failedTargets  map[string]string
-	commentsCaches map[string]prGateCommentsCache
-	globalErr      string
+	states          []PRGateState
+	rl              prGateRateLimitInfo
+	failedTargets   map[string]string
+	commentsCaches  map[string]prGateCommentsCache
+	firstSkippedKey string
+	globalErr       string
 }
 
 func parsePRGateGraphQLErrors(val []byte) []prGateGraphQLError {
@@ -1844,6 +1903,7 @@ func (w *PRGateWatcher) executeChunkWithSplit(
 		for _, t := range chunk {
 			res.failedTargets[t.key] = "split chunk skipped: graphql quota exhausted or backoff active"
 		}
+		res.firstSkippedKey = chunk[0].key
 		return res, nil
 	}
 	mid := len(chunk) / 2
@@ -1858,15 +1918,22 @@ func (w *PRGateWatcher) executeChunkWithSplit(
 				left.failedTargets[t.key] = "split chunk skipped: graphql quota exhausted or backoff active"
 			}
 		}
+		if left.firstSkippedKey == "" {
+			left.firstSkippedKey = chunk[mid].key
+		}
 		return left, nil
 	}
 	right, rightErr := w.executeChunkWithSplit(ctx, endpoint, client, token, gov, chunk[mid:])
 	merged := prGateBatchResult{
-		states:         append(left.states, right.states...),
-		rl:             left.rl,
-		failedTargets:  make(map[string]string, len(left.failedTargets)+len(right.failedTargets)+len(chunk)),
-		commentsCaches: make(map[string]prGateCommentsCache, len(left.commentsCaches)+len(right.commentsCaches)),
-		globalErr:      left.globalErr,
+		states:          append(left.states, right.states...),
+		rl:              left.rl,
+		failedTargets:   make(map[string]string, len(left.failedTargets)+len(right.failedTargets)+len(chunk)),
+		commentsCaches:  make(map[string]prGateCommentsCache, len(left.commentsCaches)+len(right.commentsCaches)),
+		firstSkippedKey: left.firstSkippedKey,
+		globalErr:       left.globalErr,
+	}
+	if merged.firstSkippedKey == "" {
+		merged.firstSkippedKey = right.firstSkippedKey
 	}
 	for k, v := range left.commentsCaches {
 		merged.commentsCaches[k] = v

@@ -216,10 +216,11 @@ func TestPRGateMCPTool_LifecycleAndSharedQuotaGovernor(t *testing.T) {
 
 	// Unwatch cleans up.
 	txt, isErr = callTool(map[string]any{
-		"action":   "unwatch",
-		"repo":     "tree-db/treedb-repo-mcp",
-		"pr":       649,
-		"agent_id": "w-mcp-649",
+		"action":     "unwatch",
+		"repo":       "tree-db/treedb-repo-mcp",
+		"pr":         649,
+		"agent_id":   "w-mcp-649",
+		"session_id": "session-pr-gate-0001",
 	})
 	if isErr {
 		t.Fatalf("pr_gate unwatch failed: %s", txt)

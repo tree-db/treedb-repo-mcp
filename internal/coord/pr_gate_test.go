@@ -1875,7 +1875,7 @@ func TestPRGateWatcher_UnwatchCancelsPendingNonterminalAndDropsSuperseded(t *tes
 	nowUnix := time.Now().UTC().Unix()
 	w.mu.Lock()
 	w.pendingByKey = map[prGatePendingKey]prGatePendingItem{
-		{watchKey: "tree-db/treedb-repo-mcp#77", agentLower: "agent-u", sessionLower: "session-unwatch-0001", terminal: false}: {
+		{watchKey: "tree-db/treedb-repo-mcp#77", agentLower: "", sessionLower: "session-unwatch-0001", terminal: false}: {
 			key:       "tree-db/treedb-repo-mcp#77",
 			repo:      "tree-db/treedb-repo-mcp",
 			pr:        77,
@@ -1885,7 +1885,7 @@ func TestPRGateWatcher_UnwatchCancelsPendingNonterminalAndDropsSuperseded(t *tes
 			terminal:  false,
 			expiresAt: nowUnix + 3600,
 		},
-		{watchKey: "tree-db/treedb-repo-mcp#77", agentLower: "agent-u", sessionLower: "session-unwatch-0001", terminal: true}: {
+		{watchKey: "tree-db/treedb-repo-mcp#77", agentLower: "", sessionLower: "session-unwatch-0001", terminal: true}: {
 			key:       "tree-db/treedb-repo-mcp#77",
 			repo:      "tree-db/treedb-repo-mcp",
 			pr:        77,
@@ -1919,10 +1919,10 @@ func TestPRGateWatcher_UnwatchCancelsPendingNonterminalAndDropsSuperseded(t *tes
 	}
 	w.mu.Lock()
 	w.deliveredSeq = map[prGateDeliveryKey]uint64{
-		{watchKey: "tree-db/treedb-repo-mcp#77", agentLower: "agent-u", sessionLower: "session-unwatch-0001"}: 3,
+		{watchKey: "tree-db/treedb-repo-mcp#77", agentLower: "", sessionLower: "session-unwatch-0001"}: 3,
 	}
 	w.pendingByKey = map[prGatePendingKey]prGatePendingItem{
-		{watchKey: "tree-db/treedb-repo-mcp#77", agentLower: "agent-u", sessionLower: "session-unwatch-0001", terminal: false}: {
+		{watchKey: "tree-db/treedb-repo-mcp#77", agentLower: "", sessionLower: "session-unwatch-0001", terminal: false}: {
 			key:       "tree-db/treedb-repo-mcp#77",
 			repo:      "tree-db/treedb-repo-mcp",
 			pr:        77,
@@ -3437,7 +3437,7 @@ func TestPRGateWatcher_ShortenedTTLRenewalExpiresQueuedRetry(t *testing.T) {
 	w.mu.Lock()
 	pk := prGatePendingKey{
 		watchKey:     "tree-db/treedb-repo-mcp#951",
-		agentLower:   "agent-short",
+		agentLower:   "",
 		sessionLower: "session-short-0001",
 		terminal:     false,
 	}
@@ -4346,8 +4346,8 @@ func TestPRGateWatcher_InFlightTerminalRetryDroppedOnConcurrentRewatch(t *testin
 	<-done
 
 	w.mu.Lock()
-	pk1 := prGatePendingKey{watchKey: "tree-db/treedb-repo-mcp#994", agentLower: "agent-inf", sessionLower: "session-inf-0001", terminal: true}
-	pk2 := prGatePendingKey{watchKey: "tree-db/treedb-repo-mcp#994", agentLower: "agent-inf", sessionLower: "session-inf-0002", terminal: true}
+	pk1 := prGatePendingKey{watchKey: "tree-db/treedb-repo-mcp#994", agentLower: "", sessionLower: "session-inf-0001", terminal: true}
+	pk2 := prGatePendingKey{watchKey: "tree-db/treedb-repo-mcp#994", agentLower: "", sessionLower: "session-inf-0002", terminal: true}
 	_, has1 := w.pendingByKey[pk1]
 	_, has2 := w.pendingByKey[pk2]
 	w.mu.Unlock()
@@ -4356,5 +4356,177 @@ func TestPRGateWatcher_InFlightTerminalRetryDroppedOnConcurrentRewatch(t *testin
 	}
 	if !has2 {
 		t.Fatalf("expected terminal retry for non-rewatched session-inf-0002 retained")
+	}
+}
+
+func TestPRGateWatcher_UnwatchSessionlessDoesNotRemoveCanonicalSiblings(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 995, AgentID: "agent-mix"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 995, AgentID: "agent-mix", SessionID: "session-mix-0001"})
+
+	// Sessionless unwatch (AllSessions=false) removes ONLY the sessionless subscription.
+	u1, err := w.Unwatch(ctx, PRGateUnwatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 995, AgentID: "agent-mix"})
+	if err != nil || !u1.Removed || u1.Remaining != 1 || u1.WatchExpired {
+		t.Fatalf("expected only sessionless sub removed (remaining=1), got err=%v res=%+v", err, u1)
+	}
+	// AllSessions=true removes remaining canonical-session subscription(s).
+	u2, err := w.Unwatch(ctx, PRGateUnwatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 995, AgentID: "agent-mix", AllSessions: true})
+	if err != nil || !u2.Removed || u2.Remaining != 0 || !u2.WatchExpired {
+		t.Fatalf("expected AllSessions unwatch to remove remaining sub, got err=%v res=%+v", err, u2)
+	}
+}
+
+func TestPRGateWatcher_DuplicateAliasesSharingSessionReceiveOneNotification(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var unresolved atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		nodes := []map[string]any{}
+		if unresolved.Load() > 0 {
+			nodes = append(nodes, map[string]any{"isResolved": false})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     996,
+						"state":      "OPEN",
+						"headRefOid": "1111111111111111111111111111111111111111",
+						"reviewThreads": map[string]any{
+							"totalCount": len(nodes),
+							"nodes":      nodes,
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var sent atomic.Int32
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, _ string) error {
+		sent.Add(1)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 996, AgentID: "alias-one", SessionID: "session-dup-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 996, AgentID: "alias-two", SessionID: "session-dup-0001"})
+
+	// Poll 1 establishes baseline; Poll 2 triggers transition -> exactly 1 notification.
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	unresolved.Store(1)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	if sent.Load() != 1 {
+		t.Fatalf("expected 1 deduplicated notification for two aliases sharing one canonical session, got %d", sent.Load())
+	}
+}
+
+func TestPRGateWatcher_OversizedSplitRightSkippedSetsNextPollKey(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 9, 35, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	hugeBody := strings.Repeat("X", maxPRGateRespBytes+512)
+	var orderMu sync.Mutex
+	var pollOrder []string
+	var phase atomic.Int32 // 1 = initial oversized split, 2 = recovery
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		count := strings.Count(req.Query, ": pullRequest(number:")
+		w.Header().Set("Content-Type", "application/json")
+		if count == 2 && phase.Load() == 1 {
+			_, _ = w.Write([]byte(hugeBody))
+			return
+		}
+		prNum := 1
+		if strings.Contains(req.Query, "pullRequest(number: 2)") {
+			prNum = 2
+		}
+		orderMu.Lock()
+		pollOrder = append(pollOrder, strconv.Itoa(prNum))
+		orderMu.Unlock()
+
+		nowMu.Lock()
+		resetAt := curNow.Add(10 * time.Minute)
+		nowMu.Unlock()
+		rem := 4999
+		if phase.Load() == 1 && prNum == 1 {
+			rem = 0 // left child exhausts quota so right child (PR #2) is skipped
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"rateLimit": map[string]any{"limit": 5000, "remaining": rem, "resetAt": resetAt.Format(time.RFC3339)},
+				"r0": map[string]any{
+					"p0": map[string]any{"number": prNum, "state": "OPEN", "headRefOid": "1111111111111111111111111111111111111111"},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+		ChunkSize:  10,
+		NowFn:      nowFn,
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "agent-spl", SessionID: "session-spl-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 2, AgentID: "agent-spl", SessionID: "session-spl-0001"})
+
+	phase.Store(1)
+	_ = w.PollOnce(ctx)
+	w.mu.Lock()
+	nextKey := w.nextPollKey
+	w.mu.Unlock()
+	if nextKey != "tree-db/treedb-repo-mcp#2" {
+		t.Fatalf("expected nextPollKey set to skipped right child #2, got %q", nextKey)
+	}
+
+	// Advance past quota reset and use ChunkSize=1 in recovery to observe exact start order.
+	nowMu.Lock()
+	curNow = curNow.Add(11 * time.Minute)
+	nowMu.Unlock()
+	orderMu.Lock()
+	pollOrder = nil
+	orderMu.Unlock()
+	w.Configure(PRGateConfig{ChunkSize: 1})
+	phase.Store(2)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	orderMu.Lock()
+	got := append([]string(nil), pollOrder...)
+	orderMu.Unlock()
+	if len(got) != 2 || got[0] != "2" || got[1] != "1" {
+		t.Fatalf("expected recovery poll to start at skipped right child [2 1], got %v", got)
 	}
 }
