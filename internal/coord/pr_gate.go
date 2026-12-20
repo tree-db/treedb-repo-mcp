@@ -1130,6 +1130,18 @@ func (w *PRGateWatcher) canContinuePagination(rl prGateRateLimitInfo) bool {
 	return w.canPollLocked(now)
 }
 
+func (w *PRGateWatcher) shouldDropNonterminalBeforeSend(item *prGatePendingItem) bool {
+	if item.terminal {
+		return false
+	}
+	w.mu.Lock()
+	curNow := w.nowLocked().Unix()
+	w.syncPendingExpiryLocked(item)
+	expired := item.expiresAt <= curNow
+	w.mu.Unlock()
+	return expired
+}
+
 func (w *PRGateWatcher) deliverImmediate(ctx context.Context, items []prGatePendingItem) {
 	if len(items) == 0 {
 		return
@@ -1142,7 +1154,10 @@ func (w *PRGateWatcher) deliverImmediate(ctx context.Context, items []prGatePend
 	var failed []prGatePendingItem
 	var delivered []prGatePendingItem
 	for _, item := range items {
-		if item.expiresAt <= nowUnix {
+		if item.terminal && item.expiresAt <= nowUnix {
+			continue
+		}
+		if w.shouldDropNonterminalBeforeSend(&item) {
 			continue
 		}
 		if w.isSupersededItem(item) {
@@ -1450,6 +1465,9 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 	var retry []prGatePendingItem
 	var delivered []prGatePendingItem
 	for _, item := range batch {
+		if w.shouldDropNonterminalBeforeSend(&item) {
+			continue
+		}
 		if w.isSupersededItem(item) {
 			continue
 		}
@@ -2432,6 +2450,16 @@ func (w *PRGateWatcher) executeBatchQuery(
 	// an earlier pagination failure never leaves later truncated connections looking complete.
 	for i := range states {
 		p := pages[i]
+		seenKeys[p.target.key] = struct{}{}
+		if len(p.pendingSet) > 0 {
+			res.pendingChecks[p.target.key] = p.pendingSet
+		}
+		if len(p.failedSet) > 0 {
+			res.failedChecks[p.target.key] = p.failedSet
+		}
+		if len(p.observedSet) > 0 {
+			res.observedChecks[p.target.key] = p.observedSet
+		}
 		if states[i].CodexReviewHeadSHA != "" {
 			res.codexMarkers[p.target.key] = p.codexMarkerMeta
 		}
@@ -2471,16 +2499,6 @@ func (w *PRGateWatcher) executeBatchQuery(
 	}
 	for i := range states {
 		p := pages[i]
-		seenKeys[p.target.key] = struct{}{}
-		if len(p.pendingSet) > 0 {
-			res.pendingChecks[p.target.key] = p.pendingSet
-		}
-		if len(p.failedSet) > 0 {
-			res.failedChecks[p.target.key] = p.failedSet
-		}
-		if len(p.observedSet) > 0 {
-			res.observedChecks[p.target.key] = p.observedSet
-		}
 		mask := failedFields[p.target.key]
 		if p.threadsHasNext && p.threadsCursor != "" && mask&prGateFieldThreads == 0 {
 			if !w.canContinuePagination(res.rl) {

@@ -7878,3 +7878,141 @@ func TestPRGateWatcher_Continuation401DeliversMergedAndStopsNextChunk(t *testing
 		t.Fatalf("expected MERGED notification with codex_review_state_incomplete=true, got %+v", bodies)
 	}
 }
+
+func TestPRGateWatcher_Continuation401PreservesSecondPRCheckMaps(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "9988776655443322110099887766554433221100"
+	var poll atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "$cursor") {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"Bad credentials"}`))
+			return
+		}
+		pr1Comments := map[string]any{
+			"totalCount": 1,
+			"pageInfo":   map[string]any{"hasPreviousPage": false, "startCursor": ""},
+			"nodes":      []any{},
+		}
+		if poll.Load() == 2 {
+			// Poll 2: PR 1 triggers comments continuation that returns 401.
+			pr1Comments = map[string]any{
+				"totalCount": 40,
+				"pageInfo":   map[string]any{"hasPreviousPage": true, "startCursor": "c-prev"},
+				"nodes":      []any{},
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1055, "state": "OPEN", "headRefOid": head,
+						"comments": pr1Comments,
+					},
+					"p1": map[string]any{
+						"number": 1056, "state": "OPEN", "headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{{
+								"commit": map[string]any{
+									"oid": head,
+									"statusCheckRollup": map[string]any{
+										"state": "FAILURE",
+										"contexts": map[string]any{
+											"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+											"nodes": []map[string]any{
+												{"__typename": "CheckRun", "id": "CR_p2_fail", "name": "ci/keep", "status": "COMPLETED", "conclusion": "FAILURE"},
+											},
+										},
+									},
+								},
+							}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		ChunkSize:  10,
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		bodies = append(bodies, body)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1055, AgentID: "agent-c2", SessionID: "session-c2-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1056, AgentID: "agent-c2", SessionID: "session-c2-0001"})
+
+	poll.Store(1)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	poll.Store(2)
+	_ = w.PollOnce(ctx)
+
+	for _, b := range bodies {
+		if strings.Contains(b, "failed_check_removed") {
+			t.Fatalf("PR 2 with unchanged failing check must not emit failed_check_removed on PR 1 continuation 401, got %q", b)
+		}
+	}
+	st2, _ := w.Status("tree-db/treedb-repo-mcp", 1056)
+	if st2.Watch == nil || st2.Watch.LastState == nil || len(st2.Watch.LastState.FailedChecks) != 1 || st2.Watch.LastState.FailedChecks[0] != "ci/keep" {
+		t.Fatalf("expected PR 2 failing check [ci/keep] preserved, got %+v", st2.Watch)
+	}
+}
+
+func TestPRGateWatcher_DropsExpiredNonterminalSubscriberMidBatch(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 11, 30, 0, 0, time.UTC)
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		NowFn: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		},
+	})
+	var delivered []string
+	w.sendNotifyFn = func(_ context.Context, sub PRGateSubscriber, _, _, _, _, _, _ string) error {
+		delivered = append(delivered, sub.AgentID)
+		if sub.AgentID == "sub-1" {
+			// Advance fake clock past sub-2's TTL while delivering sub-1.
+			nowMu.Lock()
+			curNow = curNow.Add(120 * time.Second)
+			nowMu.Unlock()
+		}
+		return nil
+	}
+
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1057, AgentID: "sub-1", SessionID: "session-mid-0001", TTLSec: 600})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1057, AgentID: "sub-2", SessionID: "session-mid-0002", TTLSec: 60})
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1057"]
+	items := w.makePendingItems(curNow, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 1057, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{
+		entry.subscribers[prGateSubscriberKey{agentLower: "sub-1", sessionLower: "session-mid-0001"}],
+		entry.subscribers[prGateSubscriberKey{agentLower: "sub-2", sessionLower: "session-mid-0002"}],
+	}, false)
+	w.mu.Unlock()
+
+	w.deliverImmediate(ctx, items)
+	if len(delivered) != 1 || delivered[0] != "sub-1" {
+		t.Fatalf("expected only sub-1 delivered and expired sub-2 skipped mid-batch, got %+v", delivered)
+	}
+}
