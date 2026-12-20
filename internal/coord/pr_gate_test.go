@@ -16582,8 +16582,8 @@ func TestPRGateWatcher_FlushOnlyRepairsCoalescePerService(t *testing.T) {
 	flushSvcsLen := len(w.pendingFlushServices)
 	w.mu.Unlock()
 
-	if repairsLen > maxPRGatePendingFlushRepairs || flushSvcsLen != 1 {
-		t.Fatalf("expected flush-only obligations coalesced to 1 service with <=%d pendingMarkerRepairs, got repairs=%d flushSvcs=%d", maxPRGatePendingFlushRepairs, repairsLen, flushSvcsLen)
+	if repairsLen > maxPRGatePendingNotifies || flushSvcsLen != 1 {
+		t.Fatalf("expected flush-only obligations coalesced to 1 service with <=%d pendingMarkerRepairs, got repairs=%d flushSvcs=%d", maxPRGatePendingNotifies, repairsLen, flushSvcsLen)
 	}
 
 	w.flushPendingNotifications(context.Background())
@@ -16632,7 +16632,7 @@ func TestPRGateWatcher_TerminalFlushOnlyRepairsSurviveStoreSwap(t *testing.T) {
 	})
 
 	now := time.Now().UTC()
-	const total = maxPRGatePendingFlushRepairs + 6 // 70 > 64
+	const total = 70 // > previous 64-item cap
 	w.mu.Lock()
 	for i := 0; i < total; i++ {
 		pr := 9000 + i
@@ -16666,7 +16666,7 @@ func TestPRGateWatcher_TerminalFlushOnlyRepairsSurviveStoreSwap(t *testing.T) {
 	w.mu.Unlock()
 
 	if retained != total {
-		t.Fatalf("expected all %d terminal flush-only repairs retained past cap %d, got %d", total, maxPRGatePendingFlushRepairs, retained)
+		t.Fatalf("expected all %d terminal flush-only repairs retained, got %d", total, retained)
 	}
 	if flushSvcs != 1 {
 		t.Fatalf("expected 1 coalesced flush service entry, got %d", flushSvcs)
@@ -16977,6 +16977,186 @@ func TestPRGateWatcher_OlderTransitionDroppedWhileNewerFlushing(t *testing.T) {
 	}
 	if len(inbox.Messages) != 1 || !strings.Contains(inbox.Messages[0].Body, "newsha") {
 		t.Fatalf("expected only newer transition (newsha) in inbox, got %d messages: %+v", len(inbox.Messages), inbox.Messages)
+	}
+}
+
+func TestPRGateWatcher_NonterminalFlushOnlyRepairsSurviveStoreSwap(t *testing.T) {
+	svcA, cleanupA := openTestCoord(t)
+	defer cleanupA()
+	svcB, cleanupB := openTestCoord(t)
+	defer cleanupB()
+
+	var flushCallsA atomic.Int64
+	svcA.flushFn = func() error {
+		flushCallsA.Add(1)
+		return errors.New("persistent flush failure on A")
+	}
+
+	var activeSvc atomic.Pointer[Service]
+	activeSvc.Store(svcA)
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		Endpoint: "http://127.0.0.1:0/graphql",
+		CoordProvider: func() (*Service, error) {
+			return activeSvc.Load(), nil
+		},
+	})
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	const repo = "tree-db/treedb-repo-mcp"
+	const total = 70 // > previous 64-item cap
+
+	w.mu.Lock()
+	for i := 0; i < total; i++ {
+		pr := 9500 + i
+		agentID := "agent-ntfo-" + strconv.Itoa(i)
+		sessID := "session-ntfo-" + strconv.Itoa(i)
+		key := repo + "#" + strconv.Itoa(pr)
+		sub := PRGateSubscriber{AgentID: agentID, SessionID: sessID, ExpiresAt: now.Unix() + 3600}
+		sk := prGateSubscriberKey{agentLower: agentID, sessionLower: sessID}
+		w.watches[key] = &prGateWatchEntry{
+			key:           key,
+			repo:          repo,
+			pr:            pr,
+			subscribers:   map[prGateSubscriberKey]PRGateSubscriber{sk: sub},
+			sessionEpochs: map[string]uint64{sessID: 1},
+			createdAt:     now.Unix(),
+			updatedAt:     now.Unix(),
+			expiresAt:     now.Unix() + 3600,
+		}
+		w.enqueueRetryItemLocked(prGatePendingItem{
+			key:              key,
+			repo:             repo,
+			pr:               pr,
+			msgID:            "msg-nt-fo-" + strconv.Itoa(i),
+			terminal:         false,
+			inserted:         true,
+			published:        true,
+			markersPersisted: true,
+			flushed:          false,
+			pendingVerify:    false,
+			pendingMarkerRec: nil,
+			deliveredSvc:     svcA,
+			stateSeq:         uint64(i + 1),
+			sessionEpoch:     1,
+			attempts:         1,
+			expiresAt:        now.Unix() + 3600,
+			sub:              sub,
+			reasons:          []string{"check_failed"},
+			state:            PRGateState{Repo: repo, PR: pr, State: "OPEN"},
+		})
+	}
+	retained := len(w.pendingMarkerRepairs)
+	flushSvcs := len(w.pendingFlushServices)
+	w.mu.Unlock()
+
+	if retained != total {
+		t.Fatalf("expected all %d nonterminal flush-only repairs retained, got %d", total, retained)
+	}
+	if flushSvcs != 1 {
+		t.Fatalf("expected 1 coalesced flush service entry, got %d", flushSvcs)
+	}
+
+	// Active-service flush remains coalesced to 1 attempt.
+	w.flushPendingNotifications(ctx)
+	if got := flushCallsA.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 coalesced flush attempt on A, got %d", got)
+	}
+
+	// Swap to empty store B and verify all 70 nonterminal notifications recover.
+	activeSvc.Store(svcB)
+	svcA.Close()
+	w.flushPendingNotifications(ctx)
+
+	for i := 0; i < total; i++ {
+		inbox, err := svcB.Inbox(ctx, InboxOptions{
+			AgentID:   "agent-ntfo-" + strconv.Itoa(i),
+			SessionID: "session-ntfo-" + strconv.Itoa(i),
+			Repo:      repo,
+			Limit:     5,
+		})
+		if err != nil {
+			t.Fatalf("Inbox[%d]: %v", i, err)
+		}
+		if len(inbox.Messages) != 1 {
+			t.Fatalf("recipient %d missing recovered nonterminal notification on store B: got %d messages", i, len(inbox.Messages))
+		}
+	}
+}
+
+func TestPRGateWatcher_NilCoordServiceRetriesInsteadOfDropping(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var activeSvc atomic.Pointer[Service]
+	activeSvc.Store(nil)
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		Endpoint: "http://127.0.0.1:0/graphql",
+		CoordProvider: func() (*Service, error) {
+			return activeSvc.Load(), nil
+		},
+	})
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const pr = 9601
+	const agentID = "agent-nil-svc"
+	const sessID = "session-nil-svc-01"
+
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: pr, AgentID: agentID, SessionID: sessID, TTLSec: 3600,
+	}); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	key := repo + "#" + strconv.Itoa(pr)
+	w.mu.Lock()
+	entry := w.watches[key]
+	sk := prGateSubscriberKey{agentLower: agentID, sessionLower: sessID}
+	sub := entry.subscribers[sk]
+	item := prGatePendingItem{
+		key:          key,
+		repo:         repo,
+		pr:           pr,
+		terminal:     true,
+		reasons:      []string{"state_merged"},
+		state:        PRGateState{Repo: repo, PR: pr, State: "MERGED"},
+		stateSeq:     1,
+		subGen:       entry.subGens[sk],
+		sessionEpoch: entry.sessionEpochs[sk.sessionLower],
+		sub:          sub,
+		expiresAt:    sub.ExpiresAt,
+	}
+	w.mu.Unlock()
+
+	// Provider returns (nil, nil): delivery MUST fail retryably and NOT advance deliveredSeq.
+	if hadErr := w.deliverNotificationBatch(ctx, []prGatePendingItem{item}, nil, time.Now().UTC().Unix(), false, false); !hadErr {
+		t.Fatal("expected retryable failure when CoordProvider returns (nil, nil)")
+	}
+	w.mu.Lock()
+	dk := w.deliveryKey(item)
+	delivered := w.deliveredSeq[dk]
+	pending := len(w.pendingByKey)
+	w.mu.Unlock()
+	if delivered != 0 {
+		t.Fatalf("expected deliveredSeq=0 after nil coord service, got %d", delivered)
+	}
+	if pending != 1 {
+		t.Fatalf("expected notification queued for retry after nil coord service, got %d", pending)
+	}
+
+	// Supply a writable service and verify retry delivers the notification.
+	activeSvc.Store(svc)
+	w.flushPendingNotifications(ctx)
+
+	inbox, err := svc.Inbox(ctx, InboxOptions{
+		AgentID: agentID, SessionID: sessID, Repo: repo, Limit: 5,
+	})
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if len(inbox.Messages) != 1 {
+		t.Fatalf("expected notification delivered after coord service became available, got %d messages", len(inbox.Messages))
 	}
 }
 

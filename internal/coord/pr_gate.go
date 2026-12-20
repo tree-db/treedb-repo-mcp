@@ -1240,10 +1240,6 @@ func isMarkerRepairItem(item prGatePendingItem) bool {
 	return item.inserted && item.published && (!item.markersPersisted || !item.flushed || item.pendingVerify) && item.msgID != ""
 }
 
-const (
-	maxPRGatePendingFlushRepairs = 64
-)
-
 func isFlushOnlyRepairItem(item prGatePendingItem) bool {
 	return item.inserted && item.published && item.markersPersisted && !item.flushed && !item.pendingVerify && item.pendingMarkerRec == nil && item.msgID != ""
 }
@@ -1739,18 +1735,31 @@ func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 			if item.attempts >= maxPRGateNotifyAttempts {
 				return
 			}
-			// Preserve terminal flush-only repair items so a subsequent store
-			// replacement missing unflushed records can still reinsert them;
-			// the active-service flush itself remains coalesced via
-			// pendingFlushServices.
+			// Coalesce nonterminal flush-only repairs by delivery key so
+			// repeated transitions for the same subscription never duplicate,
+			// and retain up to maxPRGatePendingNotifies so a store replacement
+			// before flush succeeds recovers them. Active-service flushes stay
+			// coalesced to 1 attempt per Service via pendingFlushServices.
 			if !item.terminal {
-				flushOnlyCount := 0
-				for _, p := range w.pendingMarkerRepairs {
-					if isFlushOnlyRepairItem(p) && !p.terminal {
-						flushOnlyCount++
+				pk := w.pendingKey(item)
+				replaced := false
+				totalFlushOnly := 0
+				for id, p := range w.pendingMarkerRepairs {
+					if !isFlushOnlyRepairItem(p) || p.terminal {
+						continue
 					}
+					if w.pendingKey(p) == pk {
+						if item.stateSeq >= p.stateSeq {
+							delete(w.pendingMarkerRepairs, id)
+							replaced = true
+						} else {
+							return
+						}
+						continue
+					}
+					totalFlushOnly++
 				}
-				if flushOnlyCount >= maxPRGatePendingFlushRepairs {
+				if !replaced && totalFlushOnly >= maxPRGatePendingNotifies {
 					return
 				}
 			}
@@ -4985,7 +4994,7 @@ func (w *PRGateWatcher) deliverNotificationItemEx(
 		return nil, err
 	}
 	if svc == nil {
-		return nil, nil
+		return nil, errors.New("coord service unavailable")
 	}
 	if item.deliveredSvc != nil && item.deliveredSvc != svc {
 		// If this retry carries unpersisted live-delivery markers for a specific
