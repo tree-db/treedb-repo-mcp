@@ -2069,6 +2069,7 @@ func (d *Daemon) ServeWithReady(ctx context.Context, mcpHandler http.Handler, on
 	if len(servers) == 0 {
 		return errors.New("daemon: neither socket_path nor http_addr is configured")
 	}
+	DetachAutoStartStartupLog()
 	if onReady != nil {
 		onReady()
 	}

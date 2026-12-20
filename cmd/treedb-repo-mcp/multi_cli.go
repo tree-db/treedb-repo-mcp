@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -359,6 +360,39 @@ func runReposStatus(args []string) error {
 	return nil
 }
 
+func dbDirExists(cfg config.Config) bool {
+	if strings.TrimSpace(cfg.DataDir) == "" {
+		return false
+	}
+	dbDir := filepath.Clean(cfg.DBDir())
+	if _, err := os.Lstat(dbDir); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		// Walk ancestors to catch a dangling symlink at DataDir (or any
+		// intermediate component), which causes Lstat(dbDir) to return ENOENT.
+		for cur := filepath.Dir(dbDir); ; {
+			info, lerr := os.Lstat(cur)
+			if lerr == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					_, serr := os.Stat(cur)
+					return serr != nil
+				}
+				return false
+			}
+			if !errors.Is(lerr, os.ErrNotExist) {
+				return true
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return false
+			}
+			cur = parent
+		}
+	}
+	return true
+}
+
 func buildOfflineMultiStatus(resolved []config.NamedRepoConfig, sockPath, httpAddr string) daemon.MultiStatusReport {
 	summaries := make([]daemon.RepoSummary, 0, len(resolved))
 	reposMap := make(map[string]daemon.StatusReport, len(resolved))
@@ -368,14 +402,20 @@ func buildOfflineMultiStatus(resolved []config.NamedRepoConfig, sockPath, httpAd
 	for _, item := range resolved {
 		st, err := store.Open(item.Config, true)
 		if err != nil {
+			health := "stale"
+			reason := "store not initialized yet (" + err.Error() + ")"
+			if dbDirExists(item.Config) {
+				health = "error"
+				reason = "failed to open index: " + err.Error()
+			}
 			sm := daemon.RepoSummary{
 				Name:         item.Name,
 				RepoDir:      item.Config.RepoDir,
 				GitHubRepo:   item.Config.GitHubRepo,
 				HeadSHA:      ingest.GitHeadSHA(item.Config.RepoDir),
 				WatcherState: "stopped",
-				Health:       "stale",
-				HealthReason: "store not initialized yet (" + err.Error() + ")",
+				Health:       health,
+				HealthReason: reason,
 			}
 			summaries = append(summaries, sm)
 			if order[sm.Health] > order[overall] {
@@ -418,6 +458,7 @@ func printMultiStatusTable(rep daemon.MultiStatusReport, live bool) {
 	fmt.Println()
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "REPO\tHEALTH\tHEAD\tINDEXED\tLAG\tWATCH\tFILES\tSYMBOLS\tDISK(MiB)")
+	hasErrors := false
 	for _, s := range rep.Summaries {
 		lagStr := fmt.Sprintf("%d", s.LagCommits)
 		if s.LagUnknown {
@@ -434,8 +475,20 @@ func printMultiStatusTable(rep daemon.MultiStatusReport, live bool) {
 			s.SymbolCount,
 			s.DiskMiB,
 		)
+		if s.Health == "error" && strings.TrimSpace(s.HealthReason) != "" {
+			hasErrors = true
+		}
 	}
 	_ = tw.Flush()
+	if hasErrors {
+		fmt.Println()
+		fmt.Println("Errors:")
+		for _, s := range rep.Summaries {
+			if s.Health == "error" && strings.TrimSpace(s.HealthReason) != "" {
+				fmt.Printf("  %s: %s\n", s.Name, s.HealthReason)
+			}
+		}
+	}
 }
 
 func shortCommit(sha string) string {
