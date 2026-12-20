@@ -536,6 +536,7 @@ Commands:
 }
 
 func main() {
+	daemon.AdoptAutoStartLockFD()
 	os.Exit(runCLI(os.Args[1:]))
 }
 

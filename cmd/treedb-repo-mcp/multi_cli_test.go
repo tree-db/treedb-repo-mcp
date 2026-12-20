@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -369,5 +370,195 @@ func TestDashboardCommandOnOffStatus(t *testing.T) {
 	}
 	if reg.Repos[0].ChunkSizeRunes != 2000 {
 		t.Fatalf("dashboard off modified repo chunk_size_runes: %d", reg.Repos[0].ChunkSizeRunes)
+	}
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = orig }()
+
+	fn()
+	_ = w.Close()
+	out, readErr := io.ReadAll(r)
+	_ = r.Close()
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	return string(out)
+}
+
+func TestBuildOfflineMultiStatus_MissingVsCorruptIndex(t *testing.T) {
+	tmp := t.TempDir()
+	missingRepo := filepath.Join(tmp, "missing-repo")
+	corruptRepo := filepath.Join(tmp, "corrupt-repo")
+	if err := os.MkdirAll(missingRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(corruptRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	missingDataDir := filepath.Join(tmp, "missing-data")
+	corruptDataDir := filepath.Join(tmp, "corrupt-data")
+	corruptDBDir := filepath.Join(corruptDataDir, "treedb")
+	if err := os.MkdirAll(corruptDBDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDBDir, "index.db"), []byte("not-a-valid-treedb-index"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Uninitialized repo only -> stale + "store not initialized yet", no Errors section.
+	missingOnly := []config.NamedRepoConfig{
+		{
+			Name: "org/missing",
+			Config: config.Config{
+				RepoDir: missingRepo,
+				DataDir: missingDataDir,
+			},
+		},
+	}
+	missingRep := buildOfflineMultiStatus(missingOnly, "", "")
+	if missingRep.OverallHealth != "stale" {
+		t.Fatalf("missing-only OverallHealth = %q, want stale", missingRep.OverallHealth)
+	}
+	if len(missingRep.Summaries) != 1 || missingRep.Summaries[0].Health != "stale" {
+		t.Fatalf("missing-only summaries = %+v, want single stale summary", missingRep.Summaries)
+	}
+	if !strings.Contains(missingRep.Summaries[0].HealthReason, "store not initialized yet") {
+		t.Fatalf("missing-only HealthReason = %q, want 'store not initialized yet'", missingRep.Summaries[0].HealthReason)
+	}
+	missingTable := captureStdout(t, func() {
+		printMultiStatusTable(missingRep, false)
+	})
+	if strings.Contains(missingTable, "Errors:") {
+		t.Fatalf("expected stale-only table to omit Errors section, got:\n%s", missingTable)
+	}
+
+	// Existing corrupted index -> error + OverallHealth=error + no "store not initialized yet".
+	mixed := []config.NamedRepoConfig{
+		missingOnly[0],
+		{
+			Name: "org/corrupt",
+			Config: config.Config{
+				RepoDir: corruptRepo,
+				DataDir: corruptDataDir,
+			},
+		},
+	}
+	rep := buildOfflineMultiStatus(mixed, "", "")
+	if rep.OverallHealth != "error" {
+		t.Fatalf("mixed OverallHealth = %q, want error", rep.OverallHealth)
+	}
+	if len(rep.Summaries) != 2 {
+		t.Fatalf("mixed Summaries len = %d, want 2", len(rep.Summaries))
+	}
+	corruptSm := rep.Summaries[1]
+	if corruptSm.Health != "error" {
+		t.Fatalf("corrupt Health = %q, want error (reason: %q)", corruptSm.Health, corruptSm.HealthReason)
+	}
+	if strings.Contains(corruptSm.HealthReason, "store not initialized yet") {
+		t.Fatalf("corrupt HealthReason must not say store not initialized yet: %q", corruptSm.HealthReason)
+	}
+	if !strings.Contains(corruptSm.HealthReason, "failed to open index") {
+		t.Fatalf("corrupt HealthReason = %q, want 'failed to open index'", corruptSm.HealthReason)
+	}
+
+	tableOut := captureStdout(t, func() {
+		printMultiStatusTable(rep, false)
+	})
+	for _, want := range []string{"overall=error", "org/corrupt", "error", "Errors:", "failed to open index"} {
+		if !strings.Contains(tableOut, want) {
+			t.Fatalf("expected status table output to contain %q, got:\n%s", want, tableOut)
+		}
+	}
+
+	// Dangling DataDir/treedb symlink -> error (not stale / "store not initialized yet").
+	danglingRepo := filepath.Join(tmp, "dangling-repo")
+	if err := os.MkdirAll(danglingRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	danglingDataDir := filepath.Join(tmp, "dangling-data")
+	if err := os.MkdirAll(danglingDataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(tmp, "nonexistent-target"), filepath.Join(danglingDataDir, "treedb")); err != nil {
+		t.Fatal(err)
+	}
+	danglingRep := buildOfflineMultiStatus([]config.NamedRepoConfig{
+		{
+			Name: "org/dangling",
+			Config: config.Config{
+				RepoDir: danglingRepo,
+				DataDir: danglingDataDir,
+			},
+		},
+	}, "", "")
+	if danglingRep.OverallHealth != "error" {
+		t.Fatalf("dangling OverallHealth = %q, want error", danglingRep.OverallHealth)
+	}
+	if len(danglingRep.Summaries) != 1 || danglingRep.Summaries[0].Health != "error" {
+		t.Fatalf("dangling summaries = %+v, want single error summary", danglingRep.Summaries)
+	}
+	if strings.Contains(danglingRep.Summaries[0].HealthReason, "store not initialized yet") {
+		t.Fatalf("dangling HealthReason must not say store not initialized yet: %q", danglingRep.Summaries[0].HealthReason)
+	}
+	if !strings.Contains(danglingRep.Summaries[0].HealthReason, "failed to open index") {
+		t.Fatalf("dangling HealthReason = %q, want 'failed to open index'", danglingRep.Summaries[0].HealthReason)
+	}
+	danglingOut := captureStdout(t, func() {
+		printMultiStatusTable(danglingRep, false)
+	})
+	for _, want := range []string{"overall=error", "org/dangling", "error", "Errors:", "failed to open index"} {
+		if !strings.Contains(danglingOut, want) {
+			t.Fatalf("expected dangling status table output to contain %q, got:\n%s", want, danglingOut)
+		}
+	}
+
+	// Dangling DataDir symlink itself -> error (not stale / "store not initialized yet").
+	danglingParentLink := filepath.Join(tmp, "dangling-datadir-link")
+	if err := os.Symlink(filepath.Join(tmp, "nonexistent-datadir"), danglingParentLink); err != nil {
+		t.Fatal(err)
+	}
+	danglingParentRep := buildOfflineMultiStatus([]config.NamedRepoConfig{
+		{
+			Name: "org/dangling-parent",
+			Config: config.Config{
+				RepoDir: danglingRepo,
+				DataDir: danglingParentLink,
+			},
+		},
+	}, "", "")
+	if danglingParentRep.OverallHealth != "error" {
+		t.Fatalf("dangling DataDir OverallHealth = %q, want error", danglingParentRep.OverallHealth)
+	}
+	if len(danglingParentRep.Summaries) != 1 || danglingParentRep.Summaries[0].Health != "error" {
+		t.Fatalf("dangling DataDir summaries = %+v, want single error summary", danglingParentRep.Summaries)
+	}
+	if strings.Contains(danglingParentRep.Summaries[0].HealthReason, "store not initialized yet") {
+		t.Fatalf("dangling DataDir HealthReason must not say store not initialized yet: %q", danglingParentRep.Summaries[0].HealthReason)
+	}
+	if !strings.Contains(danglingParentRep.Summaries[0].HealthReason, "failed to open index") {
+		t.Fatalf("dangling DataDir HealthReason = %q, want 'failed to open index'", danglingParentRep.Summaries[0].HealthReason)
+	}
+
+	// Genuinely absent DataDir under a real existing parent -> stale.
+	absentRep := buildOfflineMultiStatus([]config.NamedRepoConfig{
+		{
+			Name: "org/absent",
+			Config: config.Config{
+				RepoDir: missingRepo,
+				DataDir: filepath.Join(tmp, "missing-nested", "data"),
+			},
+		},
+	}, "", "")
+	if absentRep.OverallHealth != "stale" || len(absentRep.Summaries) != 1 || absentRep.Summaries[0].Health != "stale" {
+		t.Fatalf("absent nested DataDir = %+v, want stale", absentRep.Summaries)
 	}
 }
