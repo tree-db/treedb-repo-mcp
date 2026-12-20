@@ -7365,3 +7365,199 @@ func TestPRGateWatcher_BodyRateLimitResetAtHonoredOnGraphQLRateLimitedError(t *t
 		t.Fatalf("expected no premature poll at +20m before body resetAt (+45m), got %d hits", hits.Load())
 	}
 }
+
+func TestPRGateWatcher_InitialPageMissingCursorMarksIncompleteWithoutContinuation(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "abababababababababababababababababababab"
+	for _, tc := range []struct {
+		name string
+		pr   int
+		body func() map[string]any
+		want func(*PRGateState) bool
+	}{
+		{
+			name: "reviewThreads",
+			pr:   1041,
+			body: func() map[string]any {
+				return map[string]any{
+					"number": 1041, "state": "OPEN", "headRefOid": head,
+					"reviewThreads": map[string]any{
+						"totalCount": 120,
+						"pageInfo":   map[string]any{"hasNextPage": true, "endCursor": ""},
+						"nodes":      []map[string]any{{"isResolved": false}},
+					},
+				}
+			},
+			want: func(s *PRGateState) bool { return s.UnresolvedThreadsIncomplete },
+		},
+		{
+			name: "checkContexts",
+			pr:   1042,
+			body: func() map[string]any {
+				return map[string]any{
+					"number": 1042, "state": "OPEN", "headRefOid": head,
+					"commits": map[string]any{
+						"nodes": []map[string]any{{
+							"commit": map[string]any{
+								"oid": head,
+								"statusCheckRollup": map[string]any{
+									"state": "SUCCESS",
+									"contexts": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": true, "endCursor": ""},
+										"nodes":    []any{},
+									},
+								},
+							},
+						}},
+					},
+				}
+			},
+			want: func(s *PRGateState) bool { return s.ChecksIncomplete },
+		},
+		{
+			name: "comments",
+			pr:   1043,
+			body: func() map[string]any {
+				return map[string]any{
+					"number": 1043, "state": "OPEN", "headRefOid": head,
+					"comments": map[string]any{
+						"totalCount": 50,
+						"pageInfo":   map[string]any{"hasPreviousPage": true, "startCursor": ""},
+						"nodes":      []any{},
+					},
+				}
+			},
+			want: func(s *PRGateState) bool { return s.CodexReviewStateIncomplete },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{"r0": map[string]any{"p0": tc.body()}},
+				})
+			}))
+			defer ts.Close()
+
+			w := NewPRGateWatcher(svc, PRGateConfig{
+				Endpoint:   ts.URL + "/graphql",
+				Token:      "test-token",
+				HTTPClient: ts.Client(),
+			})
+			ctx := context.Background()
+			_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: tc.pr, AgentID: "agent-mc", SessionID: "session-mc-00001"})
+			if err := w.PollOnce(ctx); err == nil {
+				t.Fatalf("expected missing cursor error for %s", tc.name)
+			}
+			if hits.Load() != 1 {
+				t.Fatalf("expected 1 batch hit and 0 continuations for %s, got %d", tc.name, hits.Load())
+			}
+			st, _ := w.Status("tree-db/treedb-repo-mcp", tc.pr)
+			if st.Watch == nil || st.Watch.LastState == nil || !tc.want(st.Watch.LastState) {
+				t.Fatalf("expected incomplete flag set for %s, got %+v", tc.name, st.Watch)
+			}
+			if !strings.Contains(st.Watch.LastError, "missing pagination cursor") {
+				t.Fatalf("expected LastError mentioning missing pagination cursor for %s, got %q", tc.name, st.Watch.LastError)
+			}
+		})
+	}
+}
+
+func TestPRGateWatcher_EqualTimestampIncompleteScanPrefersSevereStateRegardlessOfID(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+	const sameTS = "2026-12-20T10:55:00Z"
+	var poll atomic.Int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "$cursor") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errors": []map[string]any{{"message": "comment page failed"}},
+			})
+			return
+		}
+		if poll.Load() == 1 {
+			// Poll 1: complete scan sees "clean" with lexicographically LARGER GraphQL ID.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number": 1044, "state": "OPEN", "headRefOid": head,
+							"comments": map[string]any{
+								"totalCount": 1,
+								"pageInfo":   map[string]any{"hasPreviousPage": false, "startCursor": ""},
+								"nodes": []map[string]any{{
+									"id":        "IC_zzz_clean",
+									"author":    map[string]any{"login": "chatgpt-codex-connector[bot]"},
+									"body":      `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":false,"has_unresolved_findings":false}} -->`,
+									"createdAt": sameTS,
+									"updatedAt": sameTS,
+								}},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Poll 2: incomplete scan sees "findings" with same updatedAt and SMALLER GraphQL ID.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1044, "state": "OPEN", "headRefOid": head,
+						"comments": map[string]any{
+							"totalCount": 31,
+							"pageInfo":   map[string]any{"hasPreviousPage": true, "startCursor": "c-prev"},
+							"nodes": []map[string]any{{
+								"id":        "IC_aaa_findings",
+								"author":    map[string]any{"login": "chatgpt-codex-connector[bot]"},
+								"body":      `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":true,"has_unresolved_findings":true}} -->`,
+								"createdAt": sameTS,
+								"updatedAt": sameTS,
+							}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1044, AgentID: "agent-eqts", SessionID: "session-eqts-001"})
+
+	poll.Store(1)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	poll.Store(2)
+	_ = w.PollOnce(ctx)
+
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 1044)
+	if st.Watch == nil || st.Watch.LastState == nil {
+		t.Fatalf("expected watch state, got %+v", st.Watch)
+	}
+	if st.Watch.LastState.CodexReviewState != "findings" {
+		t.Fatalf("expected equal-timestamp incomplete scan to prefer more severe 'findings' regardless of ID, got %q", st.Watch.LastState.CodexReviewState)
+	}
+	if !st.Watch.LastState.CodexReviewStateIncomplete {
+		t.Fatalf("expected CodexReviewStateIncomplete=true, got %+v", st.Watch.LastState)
+	}
+}

@@ -1707,9 +1707,16 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 				prevMeta := entry.codexMarkerMeta
 				keepPrev := st.CodexReviewHeadSHA == ""
 				if !keepPrev && prevMeta.updatedAt != "" {
-					if newCodexMeta.updatedAt == "" || newCodexMeta.updatedAt < prevMeta.updatedAt ||
-						(newCodexMeta.updatedAt == prevMeta.updatedAt && prevMeta.id != "" && newCodexMeta.id != "" && newCodexMeta.id < prevMeta.id) {
+					switch {
+					case newCodexMeta.updatedAt == "" || newCodexMeta.updatedAt < prevMeta.updatedAt:
 						keepPrev = true
+					case newCodexMeta.updatedAt == prevMeta.updatedAt && newCodexMeta.id != prevMeta.id:
+						// Opaque GraphQL node IDs do not imply recency; on equal
+						// timestamps conservatively prefer the more severe state
+						// and otherwise retain prev.
+						if codexReviewStateSeverity(st.CodexReviewState) <= codexReviewStateSeverity(entry.lastState.CodexReviewState) {
+							keepPrev = true
+						}
 					}
 				}
 				if keepPrev {
@@ -2399,14 +2406,23 @@ func (w *PRGateWatcher) executeBatchQuery(
 			states[i].ChecksIncomplete = true
 			res.failedTargets[p.target.key] = "commit oid mismatch against headRefOid on initial page"
 		}
-		if p.threadsHasNext && p.threadsCursor != "" {
+		if p.threadsHasNext {
 			states[i].UnresolvedThreadsIncomplete = true
+			if p.threadsCursor == "" {
+				res.failedTargets[p.target.key] = "reviewThreads: missing pagination cursor"
+			}
 		}
-		if p.checksHasNext && p.checksCursor != "" {
+		if p.checksHasNext {
 			states[i].ChecksIncomplete = true
+			if p.checksCursor == "" {
+				res.failedTargets[p.target.key] = "checkContexts: missing pagination cursor"
+			}
 		}
-		if p.commentsHasPrev && p.commentsCursor != "" {
+		if p.commentsHasPrev {
 			states[i].CodexReviewStateIncomplete = true
+			if p.commentsCursor == "" {
+				res.failedTargets[p.target.key] = "comments: missing pagination cursor"
+			}
 		}
 	}
 	for i := range states {
@@ -3318,6 +3334,23 @@ func parsePRGateRollup(rollupVal []byte, st *PRGateState, pendingSet, failedSet 
 		return nil
 	})
 	return hasNext, endCursor, hasUnknown
+}
+
+func codexReviewStateSeverity(state string) int {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "findings", "changes_requested":
+		return 5
+	case "failed":
+		return 4
+	case "running":
+		return 3
+	case "cumulative_resolved":
+		return 2
+	case "clean":
+		return 1
+	default:
+		return 0
+	}
 }
 
 func parsePRGateCheckContextsConn(val []byte, pendingSet, failedSet map[string]string, observedSet map[string]struct{}) (bool, string, bool) {
