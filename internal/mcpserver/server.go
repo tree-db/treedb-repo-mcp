@@ -3373,9 +3373,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else if fErr := http.NewResponseController(w).Flush(); fErr != nil && !errors.Is(fErr, http.ErrNotSupported) {
 		return
 	}
-	if reqCtx.Err() != nil {
-		return
-	}
 	deliveryCommitter.Commit()
 }
 

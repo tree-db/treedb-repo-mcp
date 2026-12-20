@@ -1059,6 +1059,7 @@ type failingMCPHTTPWriter struct {
 	status     int
 	failWrite  bool
 	failFlush  bool
+	onFlush    func()
 	buf        bytes.Buffer
 }
 
@@ -1079,6 +1080,9 @@ func (f *failingMCPHTTPWriter) Flush() {}
 func (f *failingMCPHTTPWriter) FlushError() error {
 	if f.failFlush {
 		return http.ErrAbortHandler
+	}
+	if f.onFlush != nil {
+		f.onFlush()
 	}
 	return nil
 }
@@ -1348,5 +1352,82 @@ func TestServeHTTP_PiggybackWriteFailureRollsBackClaim(t *testing.T) {
 	srv.ServeHTTP(recWait, reqWait)
 	if recWait.Code != http.StatusOK || !strings.Contains(recWait.Body.String(), sent.ID) {
 		t.Fatalf("expected msg %s recoverable in wait after piggyback write failure, status=%d body=%s", sent.ID, recWait.Code, recWait.Body.String())
+	}
+}
+
+func TestServeHTTP_PostFlushCancelStillCommitsPiggyback(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		RepoDir:       tmp,
+		DataDir:       filepath.Join(tmp, "db"),
+		GitHubRepo:    "tree-db/treedb-repo-mcp",
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	srv := mcpserver.New(st, nil)
+	const agentID = "agent-postflush-piggy"
+	const sessID = "sess-postflush-piggy"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	sendBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "agent_message",
+			"arguments": map[string]any{
+				"action":        "send",
+				"from_agent_id": "owner",
+				"to_agent_id":   agentID,
+				"repo":          repo,
+				"subject":       "once",
+				"body":          "deliver exactly once",
+			},
+		},
+	})
+	recSend := httptest.NewRecorder()
+	reqSend := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(sendBody))
+	reqSend.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(recSend, reqSend)
+	if recSend.Code != http.StatusOK {
+		t.Fatalf("send status=%d body=%s", recSend.Code, recSend.Body.String())
+	}
+
+	pgBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "memory_recall",
+			"arguments": map[string]any{
+				"query": "once",
+			},
+		},
+	})
+	reqCtx, cancel := context.WithCancel(context.Background())
+	fw := &failingMCPHTTPWriter{onFlush: cancel}
+	req1 := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(pgBody)).WithContext(reqCtx)
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("X-Agent-Id", agentID)
+	req1.Header.Set("Mcp-Session-Id", sessID)
+	srv.ServeHTTP(fw, req1)
+	if !strings.Contains(fw.buf.String(), "[TREEDB PUSH:") {
+		t.Fatalf("expected first response to carry piggyback push, got %s", fw.buf.String())
+	}
+
+	// Because Write + Flush succeeded before ctx cancellation, the second call MUST NOT duplicate it.
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(pgBody))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("X-Agent-Id", agentID)
+	req2.Header.Set("Mcp-Session-Id", sessID)
+	srv.ServeHTTP(rec2, req2)
+	if strings.Contains(rec2.Body.String(), "[TREEDB PUSH:") {
+		t.Fatalf("expected no duplicate piggyback push after post-flush cancel, got %s", rec2.Body.String())
 	}
 }
