@@ -1780,7 +1780,11 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 			return
 		}
 		nowUnix := s.now().Unix()
-		canonSessionLower, _ := s.resolveSessionIdentityLocked(agentID, in.SessionID)
+		canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, in.SessionID)
+		explicitReqSess := ""
+		if isCanonicalSessionID(in.SessionID) {
+			explicitReqSess = strings.ToLower(strings.TrimSpace(in.SessionID))
+		}
 
 		res = AckResult{AgentID: agentID}
 		for _, id := range ids {
@@ -1796,6 +1800,10 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 			}
 			var rec MessageRecord
 			if dErr := DecodeMessageRecord(raw, &rec); dErr != nil {
+				res.Missing = append(res.Missing, id)
+				continue
+			}
+			if strings.TrimSpace(rec.ToSessionID) != "" && !messageMatchesSessionRequest(rec, explicitReqSess, canonSessionLower, aliasLowers) {
 				res.Missing = append(res.Missing, id)
 				continue
 			}

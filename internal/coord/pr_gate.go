@@ -309,6 +309,7 @@ type PRGateWatcher struct {
 	graphqlResetAt      time.Time
 	pollCount           int64
 	rateLimitHits       int64
+	nextPollKey         string
 	lastPollAt          time.Time
 	lastError           string
 	pollerRunning       bool
@@ -1277,6 +1278,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		chunkSize = DefaultPRGateChunkSize
 	}
 	gov := w.cfg.QuotaObserver
+	nextPollKey := w.nextPollKey
 	targets := make([]prGateTarget, 0, len(w.watches))
 	for _, entry := range w.watches {
 		targets = append(targets, prGateTarget{
@@ -1300,10 +1302,24 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 	}
 
 	sort.Slice(targets, func(i, j int) bool { return targets[i].key < targets[j].key })
+	if nextPollKey != "" && len(targets) > 1 {
+		rot := 0
+		for i, t := range targets {
+			if t.key >= nextPollKey {
+				rot = i
+				break
+			}
+		}
+		if rot > 0 {
+			targets = append(targets[rot:], targets[:rot]...)
+		}
+	}
 
 	var firstErr error
 	polledAny := false
 	hadPartialErr := false
+	stoppedEarly := false
+	resumeKey := ""
 
 	for start := 0; start < len(targets); start += chunkSize {
 		if start > 0 {
@@ -1311,6 +1327,8 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			canContinue := w.canPollLocked(w.nowLocked())
 			w.mu.Unlock()
 			if !canContinue {
+				stoppedEarly = true
+				resumeKey = targets[start].key
 				break
 			}
 		}
@@ -1343,6 +1361,10 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			w.mu.Unlock()
 			var rlErr *PRGateRateLimitError
 			if errors.As(queryErr, &rlErr) || stopAfterErr {
+				if end < len(targets) {
+					stoppedEarly = true
+					resumeKey = targets[end].key
+				}
 				break
 			}
 			continue
@@ -1468,11 +1490,16 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		w.deliverImmediate(ctx, chunkDeliveries)
 	}
 
-	if !polledAny && firstErr != nil {
-		w.mu.Lock()
-		w.lastError = firstErr.Error()
-		w.mu.Unlock()
+	w.mu.Lock()
+	if stoppedEarly {
+		w.nextPollKey = resumeKey
+	} else {
+		w.nextPollKey = ""
 	}
+	if !polledAny && firstErr != nil {
+		w.lastError = firstErr.Error()
+	}
+	w.mu.Unlock()
 
 	return firstErr
 }
@@ -3050,6 +3077,34 @@ func parseCodexReviewStateFromComments(comments []prGateComment, headSHA string)
 	return bestState, bestHead
 }
 
+func firstCheckSetDiff(prev, next []string, addedPrefix, removedPrefix string) []string {
+	if len(prev) == 0 && len(next) == 0 {
+		return nil
+	}
+	prevSet := make(map[string]struct{}, len(prev))
+	for _, s := range prev {
+		prevSet[s] = struct{}{}
+	}
+	nextSet := make(map[string]struct{}, len(next))
+	for _, s := range next {
+		nextSet[s] = struct{}{}
+	}
+	var out []string
+	for _, s := range next {
+		if _, ok := prevSet[s]; !ok {
+			out = append(out, addedPrefix+s)
+			break
+		}
+	}
+	for _, s := range prev {
+		if _, ok := nextSet[s]; !ok {
+			out = append(out, removedPrefix+s)
+			break
+		}
+	}
+	return out
+}
+
 func diffPRGateStates(prev, next PRGateState) []string {
 	var reasons []string
 	if prev.State != next.State {
@@ -3061,18 +3116,8 @@ func diffPRGateStates(prev, next PRGateState) []string {
 	if prev.RollupState != next.RollupState {
 		reasons = append(reasons, "rollup_changed:"+next.RollupState)
 	}
-	if len(next.FailedChecks) > 0 {
-		prevFailed := make(map[string]struct{}, len(prev.FailedChecks))
-		for _, f := range prev.FailedChecks {
-			prevFailed[f] = struct{}{}
-		}
-		for _, f := range next.FailedChecks {
-			if _, ok := prevFailed[f]; !ok {
-				reasons = append(reasons, "failed_check_added:"+f)
-				break
-			}
-		}
-	}
+	reasons = append(reasons, firstCheckSetDiff(prev.FailedChecks, next.FailedChecks, "failed_check_added:", "failed_check_removed:")...)
+	reasons = append(reasons, firstCheckSetDiff(prev.PendingChecks, next.PendingChecks, "pending_check_added:", "pending_check_removed:")...)
 	if prev.ChecksIncomplete != next.ChecksIncomplete {
 		reasons = append(reasons, fmt.Sprintf("checks_incomplete_changed:%v", next.ChecksIncomplete))
 	}

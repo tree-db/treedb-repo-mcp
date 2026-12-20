@@ -3888,3 +3888,182 @@ func TestPRGateWatcher_600NonterminalNotificationsSurviveTransientOutage(t *test
 		t.Fatalf("expected all %d nonterminal notifications delivered after recovery, got %d", total, got)
 	}
 }
+
+func TestPRGateWatcher_AckMessagesRejectsSessionlessAndSiblingSession(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	sub, unsub, err := svc.SubscribeMessages("ack-agent", "watch", "session-ack-0001", "", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+	_ = drainSub(sub.Ch)
+
+	if err := svc.sendPRGateMessage(ctx, "ack-agent", "session-ack-0001", "tree-db/treedb-repo-mcp", "pr:980", "pr-gate:980", "normal", "subj", `{"event":"pr_gate_update"}`); err != nil {
+		t.Fatalf("sendPRGateMessage: %v", err)
+	}
+	inbox, err := svc.Inbox(ctx, InboxOptions{AgentID: "ack-agent", SessionID: "session-ack-0001"})
+	if err != nil || len(inbox.Messages) != 1 {
+		t.Fatalf("expected 1 pinned message, err=%v inbox=%+v", err, inbox)
+	}
+	msgID := inbox.Messages[0].ID
+
+	// Sessionless caller must NOT ack the pinned message.
+	r1, err := svc.AckMessages(ctx, AckInput{AgentID: "ack-agent", MessageID: msgID})
+	if err != nil || len(r1.Acked) != 0 || len(r1.Missing) != 1 {
+		t.Fatalf("expected sessionless ack rejected, err=%v res=%+v", err, r1)
+	}
+	// Sibling session sharing agent_id must NOT ack the pinned message.
+	r2, err := svc.AckMessages(ctx, AckInput{AgentID: "ack-agent", SessionID: "session-ack-0002", MessageID: msgID})
+	if err != nil || len(r2.Acked) != 0 || len(r2.Missing) != 1 {
+		t.Fatalf("expected sibling session ack rejected, err=%v res=%+v", err, r2)
+	}
+	// Message MUST remain unread for its target session.
+	inboxAfter, _ := svc.Inbox(ctx, InboxOptions{AgentID: "ack-agent", SessionID: "session-ack-0001"})
+	if inboxAfter.UnreadCount != 1 {
+		t.Fatalf("expected target session message still unread, got %+v", inboxAfter)
+	}
+	// Exact target session acks cleanly.
+	r3, err := svc.AckMessages(ctx, AckInput{AgentID: "ack-agent", SessionID: "session-ack-0001", MessageID: msgID})
+	if err != nil || len(r3.Acked) != 1 || r3.Acked[0] != msgID {
+		t.Fatalf("expected target session ack to succeed, err=%v res=%+v", err, r3)
+	}
+}
+
+func TestPRGateWatcher_PollOnceRotatesCursorAcrossQuotaExhaustion(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 9, 20, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var orderMu sync.Mutex
+	var order []int
+	exhaustFirst := true
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		prNum := 0
+		for _, n := range []int{1, 2} {
+			if strings.Contains(req.Query, "pullRequest(number: "+strconv.Itoa(n)+")") {
+				prNum = n
+				break
+			}
+		}
+		orderMu.Lock()
+		order = append(order, prNum)
+		exhaust := exhaustFirst
+		if exhaustFirst {
+			exhaustFirst = false
+		}
+		orderMu.Unlock()
+
+		nowMu.Lock()
+		resetAt := curNow.Add(10 * time.Minute)
+		nowMu.Unlock()
+		rem := 4999
+		if exhaust {
+			rem = 0
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"rateLimit": map[string]any{"limit": 5000, "remaining": rem, "resetAt": resetAt.Format(time.RFC3339)},
+				"r0": map[string]any{
+					"p0": map[string]any{"number": prNum, "state": "OPEN", "headRefOid": "1111111111111111111111111111111111111111"},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+		ChunkSize:  1,
+		NowFn:      nowFn,
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "agent-rot", SessionID: "session-rot-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 2, AgentID: "agent-rot", SessionID: "session-rot-0001"})
+
+	// Cycle 1: polls PR #1, exhausts quota, stops before PR #2 -> nextPollKey = #2.
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	orderMu.Lock()
+	if len(order) != 1 || order[0] != 1 {
+		t.Fatalf("expected Poll 1 order [1], got %v", order)
+	}
+	order = nil
+	orderMu.Unlock()
+
+	// Advance past quota reset window.
+	nowMu.Lock()
+	curNow = curNow.Add(11 * time.Minute)
+	nowMu.Unlock()
+
+	// Cycle 2: MUST start with PR #2, then wrap to PR #1!
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	orderMu.Lock()
+	gotOrder := append([]int(nil), order...)
+	orderMu.Unlock()
+	if len(gotOrder) != 2 || gotOrder[0] != 2 || gotOrder[1] != 1 {
+		t.Fatalf("expected recovery Poll 2 order [2 1], got %v", gotOrder)
+	}
+}
+
+func TestPRGateWatcher_DiffChecksBidirectional(t *testing.T) {
+	base := PRGateState{
+		Repo:          "tree-db/treedb-repo-mcp",
+		PR:            981,
+		State:         "OPEN",
+		HeadSHA:       "1111111111111111111111111111111111111111",
+		RollupState:   "FAILURE",
+		FailedChecks:  []string{"ci/lint", "ci/test"},
+		PendingChecks: []string{"ci/bench"},
+	}
+
+	// Failed check recovered while aggregate rollup stays FAILURE.
+	recovered := base
+	recovered.FailedChecks = []string{"ci/test"}
+	r1 := diffPRGateStates(base, recovered)
+	if len(r1) != 1 || r1[0] != "failed_check_removed:ci/lint" {
+		t.Fatalf("expected failed_check_removed:ci/lint, got %+v", r1)
+	}
+
+	// Pending check added while aggregate rollup stays unchanged.
+	pendAdded := base
+	pendAdded.PendingChecks = []string{"ci/bench", "ci/e2e"}
+	r2 := diffPRGateStates(base, pendAdded)
+	if len(r2) != 1 || r2[0] != "pending_check_added:ci/e2e" {
+		t.Fatalf("expected pending_check_added:ci/e2e, got %+v", r2)
+	}
+
+	// Pending check removed while aggregate rollup stays unchanged.
+	pendRemoved := base
+	pendRemoved.PendingChecks = nil
+	r3 := diffPRGateStates(base, pendRemoved)
+	if len(r3) != 1 || r3[0] != "pending_check_removed:ci/bench" {
+		t.Fatalf("expected pending_check_removed:ci/bench, got %+v", r3)
+	}
+
+	// Identical checks emit nothing.
+	if r4 := diffPRGateStates(base, base); len(r4) != 0 {
+		t.Fatalf("expected no transition on identical checks, got %+v", r4)
+	}
+}
