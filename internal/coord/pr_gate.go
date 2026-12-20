@@ -247,6 +247,7 @@ type prGateWatchEntry struct {
 	subGens                map[prGateSubscriberKey]uint64
 	sessionEpochs          map[string]uint64
 	hasState               bool
+	initialPollAttempted   bool
 	terminalNotified       bool
 	lastState              PRGateState
 	pendingChecks          map[string]string
@@ -1083,7 +1084,7 @@ func (w *PRGateWatcher) wakePollerLocked() {
 
 func (w *PRGateWatcher) hasUnbaselinedWatchLocked(nowUnix int64) bool {
 	for _, entry := range w.watches {
-		if !entry.hasState && entry.expiresAt > nowUnix {
+		if !entry.hasState && !entry.initialPollAttempted && entry.expiresAt > nowUnix {
 			return true
 		}
 	}
@@ -1843,7 +1844,7 @@ func (w *PRGateWatcher) pollOnce(ctx context.Context, unbaselinedOnly bool) erro
 	}
 	targets := make([]prGateTarget, 0, len(w.watches))
 	for _, entry := range w.watches {
-		if unbaselinedOnly && entry.hasState {
+		if unbaselinedOnly && (entry.hasState || entry.initialPollAttempted) {
 			continue
 		}
 		targets = append(targets, prGateTarget{
@@ -1914,9 +1915,14 @@ func (w *PRGateWatcher) pollOnce(ctx context.Context, unbaselinedOnly bool) erro
 		}
 		chunk := targets[start:end]
 		targetByKey := make(map[string]*prGateWatchEntry, len(chunk))
+		w.mu.Lock()
 		for _, t := range chunk {
 			targetByKey[t.key] = t.entry
+			if entry, ok := w.watches[t.key]; ok && entry == t.entry {
+				entry.initialPollAttempted = true
+			}
 		}
+		w.mu.Unlock()
 		batchRes, queryErr := w.executeChunkWithSplit(ctx, endpoint, client, token, gov, chunk)
 		if queryErr != nil {
 			hadPartialErr = true

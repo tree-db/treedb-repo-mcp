@@ -12674,3 +12674,134 @@ func TestPRGateWatcher_SecondaryRateLimitStripsPrimaryResetEvenAtZeroRemaining(t
 		t.Fatalf("expected short secondary backoff without distant primary reset, got %s", rlErr.ResetAt)
 	}
 }
+
+func TestPRGateWatcher_FailedBaselineNotRepolledOnSubsequentWake(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var mu sync.Mutex
+	prPollCounts := make(map[int]int)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		has1401 := strings.Contains(req.Query, "number: 1401")
+		has1402 := strings.Contains(req.Query, "number: 1402")
+		mu.Lock()
+		if has1401 {
+			prPollCounts[1401]++
+		}
+		if has1402 {
+			prPollCounts[1402]++
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if has1401 {
+			// Persistent GraphQL NOT_FOUND error: PR #1401 never acquires hasState.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"limit": 5000, "remaining": 4999, "resetAt": "2099-01-01T00:00:00Z"},
+					"r0":        map[string]any{"p0": nil},
+				},
+				"errors": []any{
+					map[string]any{"type": "NOT_FOUND", "path": []any{"r0", "p0"}, "message": "Could not resolve to a PullRequest with the number of 1401."},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"rateLimit": map[string]any{"limit": 5000, "remaining": 4999, "resetAt": "2099-01-01T00:00:00Z"},
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1402, "state": "OPEN", "isDraft": false,
+						"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+						"headRefOid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "updatedAt": "2026-12-20T15:08:00Z",
+						"reviewThreads": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": []any{}},
+						"comments":      map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": ""}, "nodes": []any{}},
+						"commits":       map[string]any{"nodes": []any{map[string]any{"commit": map[string]any{"oid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "statusCheckRollup": map[string]any{"state": "SUCCESS", "contexts": map[string]any{"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": []any{}}}}}}},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	gov := &doubledQuotaObserver{fakeQuotaObserver: &fakeQuotaObserver{}}
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:      srv.URL,
+		Token:         "test-token",
+		Interval:      30 * time.Second,
+		QuotaObserver: gov,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	waitStop := w.Start(ctx)
+	defer func() {
+		cancel()
+		waitStop()
+	}()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1401, AgentID: "agent-fb", SessionID: "session-fb-0001", TTLSec: 60,
+	}); err != nil {
+		t.Fatalf("Watch 1401: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	attempted1401 := false
+	for time.Now().Before(deadline) {
+		w.mu.Lock()
+		e := w.watches[repo+"#1401"]
+		if e != nil && e.initialPollAttempted && e.lastError != "" && !e.hasState {
+			attempted1401 = true
+		}
+		w.mu.Unlock()
+		if attempted1401 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !attempted1401 {
+		t.Fatal("timed out waiting for initial failed baseline attempt on PR #1401")
+	}
+
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1402, AgentID: "agent-fb", SessionID: "session-fb-0001", TTLSec: 60,
+	}); err != nil {
+		t.Fatalf("Watch 1402: %v", err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	baselined1402 := false
+	for time.Now().Before(deadline) {
+		w.mu.Lock()
+		e := w.watches[repo+"#1402"]
+		if e != nil && e.hasState {
+			baselined1402 = true
+		}
+		w.mu.Unlock()
+		if baselined1402 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !baselined1402 {
+		t.Fatal("timed out waiting for baseline on PR #1402")
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	c1401 := prPollCounts[1401]
+	c1402 := prPollCounts[1402]
+	mu.Unlock()
+	if c1401 != 1 {
+		t.Fatalf("expected failed baseline PR #1401 not to be re-polled on PR #1402 wake, got %d polls", c1401)
+	}
+	if c1402 != 1 {
+		t.Fatalf("expected PR #1402 polled once on wake, got %d polls", c1402)
+	}
+}
