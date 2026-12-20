@@ -448,6 +448,27 @@ func TestPRGateWatcher_TransitionsEmitOnceAndTargetExactSession(t *testing.T) {
 	if len(drainSub(subA1.Ch)) != 1 || len(drainSub(subB.Ch)) != 1 || len(drainSub(subA2.Ch)) != 0 {
 		t.Fatal("expected 1 transition message each for A1 and B, 0 for A2")
 	}
+
+	// Verify persisted inbox isolation: sibling session A2 sharing agent_id "alpha" must see 0 messages.
+	inboxA1, err := svc.Inbox(ctx, InboxOptions{AgentID: "alpha", SessionID: "session-alpha-1111"})
+	if err != nil {
+		t.Fatalf("Inbox A1: %v", err)
+	}
+	if inboxA1.UnreadCount != 2 {
+		t.Fatalf("expected 2 unread messages for A1, got %d (%+v)", inboxA1.UnreadCount, inboxA1.Messages)
+	}
+	for _, m := range inboxA1.Messages {
+		if m.ToSessionID != "session-alpha-1111" {
+			t.Fatalf("expected ToSessionID=session-alpha-1111, got %q", m.ToSessionID)
+		}
+	}
+	inboxA2, err := svc.Inbox(ctx, InboxOptions{AgentID: "alpha", SessionID: "session-alpha-2222"})
+	if err != nil {
+		t.Fatalf("Inbox A2: %v", err)
+	}
+	if inboxA2.UnreadCount != 0 || len(inboxA2.Messages) != 0 {
+		t.Fatalf("expected 0 inbox messages for unsubscribed sibling session A2, got unread=%d msgs=%+v", inboxA2.UnreadCount, inboxA2.Messages)
+	}
 }
 
 func TestPRGateWatcher_Secondary403And429BackoffNoRESTFallback(t *testing.T) {
@@ -754,5 +775,118 @@ func TestParseCodexReviewStateFromComments(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPRGateWatcher_PaginatesReviewThreadsWhenHasNextPage(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var gqlHits atomic.Int32
+	var sawCursor atomic.Value
+	var sawFollowUpPR atomic.Value
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit := gqlHits.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query     string            `json:"query"`
+			Variables map[string]string `json:"variables"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+
+		if hit == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     101,
+							"state":      "OPEN",
+							"headRefOid": "1111111111111111111111111111111111111111",
+							"reviewThreads": map[string]any{
+								"totalCount": 7,
+								"pageInfo":   map[string]any{"hasNextPage": true, "endCursor": "cursor-page-2"},
+								"nodes": []any{
+									map[string]any{"isResolved": false},
+									map[string]any{"isResolved": true},
+									map[string]any{"isResolved": false},
+								},
+							},
+						},
+						"p1": map[string]any{
+							"number":     102,
+							"state":      "OPEN",
+							"headRefOid": "2222222222222222222222222222222222222222",
+							"reviewThreads": map[string]any{
+								"totalCount": 1,
+								"pageInfo":   map[string]any{"hasNextPage": false, "endCursor": ""},
+								"nodes":      []any{map[string]any{"isResolved": false}},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+
+		sawCursor.Store(req.Variables["cursor"])
+		sawFollowUpPR.Store(req.Query)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"pullRequest": map[string]any{
+						"reviewThreads": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []any{
+								map[string]any{"isResolved": false},
+								map[string]any{"isResolved": true},
+								map[string]any{"isResolved": false},
+								map[string]any{"isResolved": false},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 101, AgentID: "agent-a", SessionID: "session-page-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 102, AgentID: "agent-a", SessionID: "session-page-0001"})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if got := gqlHits.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 GraphQL queries (1 batch + 1 follow-up for #101 only), got %d", got)
+	}
+	if cur, _ := sawCursor.Load().(string); cur != "cursor-page-2" {
+		t.Fatalf("expected follow-up cursor=cursor-page-2, got %q", cur)
+	}
+	if q, _ := sawFollowUpPR.Load().(string); !strings.Contains(q, "pullRequest(number: 101)") {
+		t.Fatalf("expected follow-up query for PR 101, got %q", q)
+	}
+
+	st101, err := w.Status("tree-db/treedb-repo-mcp", 101)
+	if err != nil || st101.Watch == nil || st101.Watch.LastState == nil {
+		t.Fatalf("unexpected status for #101: err=%v st=%+v", err, st101)
+	}
+	if st101.Watch.LastState.UnresolvedThreads != 5 || st101.Watch.LastState.UnresolvedThreadsIncomplete {
+		t.Fatalf("expected #101 unresolved_threads=5 complete, got %+v", st101.Watch.LastState)
+	}
+
+	st102, err := w.Status("tree-db/treedb-repo-mcp", 102)
+	if err != nil || st102.Watch == nil || st102.Watch.LastState == nil {
+		t.Fatalf("unexpected status for #102: err=%v st=%+v", err, st102)
+	}
+	if st102.Watch.LastState.UnresolvedThreads != 1 || st102.Watch.LastState.UnresolvedThreadsIncomplete {
+		t.Fatalf("expected #102 unresolved_threads=1 complete, got %+v", st102.Watch.LastState)
 	}
 }

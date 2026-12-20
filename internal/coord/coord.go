@@ -66,6 +66,7 @@ type MessageRecord struct {
 	FromSessionLower   string           `json:"from_session_lower,omitempty"`
 	ToAgentID          string           `json:"to_agent_id"`
 	ToLower            string           `json:"to_lower,omitempty"`
+	ToSessionID        string           `json:"to_session_id,omitempty"`
 	Broadcast          bool             `json:"broadcast,omitempty"`
 	Subject            string           `json:"subject,omitempty"`
 	Body               string           `json:"body"`
@@ -1369,6 +1370,14 @@ func messageMatchesIdentity(rec MessageRecord, canonSessionLower string, aliasLo
 	if rec.Broadcast || isBroadcastTarget(rec.ToAgentID) {
 		// Suppress self-broadcasts from the same agent or any alias sharing the same canonical session.
 		return !isFromSameIdentity(rec, canonSessionLower, aliasLowers)
+	}
+	if targetSess := strings.ToLower(strings.TrimSpace(rec.ToSessionID)); targetSess != "" && isCanonicalSessionID(targetSess) {
+		if canonSessionLower != "" && canonSessionLower != targetSess {
+			return false
+		}
+		if canonSessionLower != "" && canonSessionLower == targetSess {
+			return true
+		}
 	}
 	toLow := strings.ToLower(strings.TrimSpace(rec.ToAgentID))
 	if _, ok := aliasLowers[toLow]; ok {

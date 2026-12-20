@@ -35,6 +35,7 @@ const (
 	maxPRGateWatches      = 256
 	maxPRGateSubsPerWatch = 64
 	maxPRGateRespBytes    = 8 * 1024 * 1024
+	maxPRGateThreadPages  = 10
 
 	minPRGateBackoff     = 30 * time.Second
 	maxPRGateBackoff     = 15 * time.Minute
@@ -72,22 +73,23 @@ type PRGateConfig struct {
 
 // PRGateState is the normalized PR-gate snapshot cached and pushed on transitions.
 type PRGateState struct {
-	Repo               string   `json:"repo"`
-	PR                 int      `json:"pr"`
-	State              string   `json:"state"` // OPEN | MERGED | CLOSED
-	HeadSHA            string   `json:"head_sha,omitempty"`
-	Mergeable          string   `json:"mergeable,omitempty"`
-	MergeStateStatus   string   `json:"merge_state_status,omitempty"`
-	RollupState        string   `json:"rollup_state,omitempty"`
-	PendingChecks      []string `json:"pending_checks,omitempty"`
-	FailedChecks       []string `json:"failed_checks,omitempty"`
-	UnresolvedThreads  int      `json:"unresolved_threads"`
-	CodexReviewState   string   `json:"codex_review_state,omitempty"` // none | running | clean | findings | failed | cumulative_resolved
-	CodexReviewHeadSHA string   `json:"codex_review_head_sha,omitempty"`
-	URL                string   `json:"url,omitempty"`
-	UpdatedAt          string   `json:"updated_at,omitempty"`
-	PolledAt           string   `json:"polled_at,omitempty"`
-	PolledAtUnix       int64    `json:"polled_at_unix,omitempty"`
+	Repo                        string   `json:"repo"`
+	PR                          int      `json:"pr"`
+	State                       string   `json:"state"` // OPEN | MERGED | CLOSED
+	HeadSHA                     string   `json:"head_sha,omitempty"`
+	Mergeable                   string   `json:"mergeable,omitempty"`
+	MergeStateStatus            string   `json:"merge_state_status,omitempty"`
+	RollupState                 string   `json:"rollup_state,omitempty"`
+	PendingChecks               []string `json:"pending_checks,omitempty"`
+	FailedChecks                []string `json:"failed_checks,omitempty"`
+	UnresolvedThreads           int      `json:"unresolved_threads"`
+	UnresolvedThreadsIncomplete bool     `json:"unresolved_threads_incomplete,omitempty"`
+	CodexReviewState            string   `json:"codex_review_state,omitempty"` // none | running | clean | findings | failed | cumulative_resolved
+	CodexReviewHeadSHA          string   `json:"codex_review_head_sha,omitempty"`
+	URL                         string   `json:"url,omitempty"`
+	UpdatedAt                   string   `json:"updated_at,omitempty"`
+	PolledAt                    string   `json:"polled_at,omitempty"`
+	PolledAtUnix                int64    `json:"polled_at_unix,omitempty"`
 }
 
 // PRGateSubscriber represents one (agent_id, session_id) watch subscription.
@@ -946,7 +948,7 @@ func buildPRGateBatchQuery(targets []prGateTarget) (string, []prGateAliasMap) {
 			fmt.Fprintf(&b, "    %s: pullRequest(number: %d) {\n", pa, t.pr)
 			b.WriteString("      number state url headRefOid mergeable mergeStateStatus updatedAt\n")
 			b.WriteString("      commits(last: 1) { nodes { commit { oid statusCheckRollup { state contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } }\n")
-			b.WriteString("      reviewThreads(first: 100) { totalCount nodes { isResolved isOutdated } }\n")
+			b.WriteString("      reviewThreads(first: 100) { totalCount pageInfo { hasNextPage endCursor } nodes { isResolved isOutdated } }\n")
 			b.WriteString("      comments(last: 30) { nodes { author { login } body createdAt updatedAt } }\n")
 			b.WriteString("    }\n")
 			aliases = append(aliases, prGateAliasMap{
@@ -1150,14 +1152,188 @@ func (w *PRGateWatcher) executeBatchQuery(
 		return nil, rl, errors.New("pr_gate: github graphql response missing data object")
 	}
 
-	states, bodyRL := parsePRGateBatchData(dataRaw, aliases)
+	states, bodyRL, threadPages := parsePRGateBatchData(dataRaw, aliases)
 	if bodyRL.observed {
 		rl = bodyRL
+	}
+	for i := range states {
+		tp := threadPages[i]
+		if !tp.hasNextPage || tp.endCursor == "" {
+			continue
+		}
+		extra, pageRL, incomplete, pageErr := w.fetchRemainingReviewThreads(ctx, endpoint, client, token, gov, tp.target, tp.endCursor)
+		if pageRL.observed {
+			rl = pageRL
+		}
+		if pageErr != nil {
+			var rlErr *PRGateRateLimitError
+			if errors.As(pageErr, &rlErr) {
+				return nil, rl, pageErr
+			}
+			states[i].UnresolvedThreadsIncomplete = true
+			continue
+		}
+		states[i].UnresolvedThreads += extra
+		states[i].UnresolvedThreadsIncomplete = incomplete
 	}
 	return states, rl, nil
 }
 
-func parsePRGateBatchData(data []byte, aliases []prGateAliasMap) ([]PRGateState, prGateRateLimitInfo) {
+type prGateThreadPageState struct {
+	target      prGateTarget
+	hasNextPage bool
+	endCursor   string
+}
+
+func (w *PRGateWatcher) fetchRemainingReviewThreads(
+	ctx context.Context,
+	endpoint string,
+	client *http.Client,
+	token string,
+	gov GitHubQuotaObserver,
+	target prGateTarget,
+	startCursor string,
+) (int, prGateRateLimitInfo, bool, error) {
+	extra := 0
+	cursor := startCursor
+	var rl prGateRateLimitInfo
+	query := fmt.Sprintf(
+		"query($cursor: String!) { rateLimit { limit remaining resetAt } repository(owner: %q, name: %q) { pullRequest(number: %d) { reviewThreads(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { isResolved } } } } }",
+		target.owner, target.name, target.pr,
+	)
+
+	for page := 1; page < maxPRGateThreadPages; page++ {
+		payload, err := jsoncodec.Marshal(struct {
+			Query     string            `json:"query"`
+			Variables map[string]string `json:"variables"`
+		}{
+			Query:     query,
+			Variables: map[string]string{"cursor": cursor},
+		})
+		if err != nil {
+			return extra, rl, true, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return extra, rl, true, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "treedb-repo-mcp")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return extra, rl, true, err
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPRGateRespBytes))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return extra, rl, true, readErr
+		}
+		bodyStr := strings.TrimSpace(string(body))
+		if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
+			return extra, rl, true, w.recordRateLimit(resp.StatusCode, resp.Header, bodyStr, gov)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return extra, rl, true, fmt.Errorf("pr_gate: reviewThreads page HTTP %d: %s", resp.StatusCode, bodyStr)
+		}
+		var dataRaw []byte
+		var errMsg, errType string
+		var scratch []byte
+		if err := jsoncodec.DecodeObject(body, func(key, val []byte, dt jsonparser.ValueType) error {
+			switch string(key) {
+			case "data":
+				if dt == jsonparser.Object {
+					dataRaw = jsoncodec.RawValue(val, dt)
+				}
+			case "errors":
+				if dt == jsonparser.Array {
+					_ = jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
+						if edt != jsonparser.Object || errMsg != "" {
+							return nil
+						}
+						_ = jsoncodec.DecodeObject(elem, func(ek, ev []byte, evt jsonparser.ValueType) error {
+							switch string(ek) {
+							case "message":
+								errMsg, _ = jsoncodec.String(ev, evt, &scratch)
+							case "type":
+								errType, _ = jsoncodec.String(ev, evt, &scratch)
+							}
+							return nil
+						})
+						return nil
+					})
+				}
+			}
+			return nil
+		}); err != nil {
+			return extra, rl, true, fmt.Errorf("pr_gate: decode reviewThreads page: %w", err)
+		}
+		if errMsg != "" {
+			low := strings.ToLower(errMsg)
+			if strings.EqualFold(errType, "RATE_LIMITED") || strings.Contains(low, "rate limit") || strings.Contains(low, "secondary rate") {
+				return extra, rl, true, w.recordRateLimit(resp.StatusCode, resp.Header, errMsg, gov)
+			}
+			if len(dataRaw) == 0 {
+				return extra, rl, true, fmt.Errorf("pr_gate: reviewThreads page error: %s", errMsg)
+			}
+		}
+		var pageUnresolved int
+		var hasNext bool
+		var nextCursor string
+		_ = jsoncodec.DecodeObject(dataRaw, func(key, val []byte, dt jsonparser.ValueType) error {
+			switch string(key) {
+			case "rateLimit":
+				if dt == jsonparser.Object {
+					_ = jsoncodec.DecodeObject(val, func(rk, rv []byte, rdt jsonparser.ValueType) error {
+						switch string(rk) {
+						case "limit":
+							if n, err := jsoncodec.Int(rv, rdt); err == nil {
+								rl.limit = n
+							}
+						case "remaining":
+							if n, err := jsoncodec.Int(rv, rdt); err == nil {
+								rl.remaining = n
+								rl.observed = true
+							}
+						case "resetAt":
+							if t, err := jsoncodec.DecodeTime(rv, rdt); err == nil {
+								rl.resetAt = t.UTC()
+							}
+						}
+						return nil
+					})
+				}
+			case "repository":
+				if dt == jsonparser.Object {
+					_ = jsoncodec.DecodeObject(val, func(rk, rv []byte, rdt jsonparser.ValueType) error {
+						if string(rk) != "pullRequest" || rdt != jsonparser.Object {
+							return nil
+						}
+						_ = jsoncodec.DecodeObject(rv, func(pk, pv []byte, pdt jsonparser.ValueType) error {
+							if string(pk) == "reviewThreads" && pdt == jsonparser.Object {
+								pageUnresolved, hasNext, nextCursor = parsePRGateUnresolvedThreads(pv)
+							}
+							return nil
+						})
+						return nil
+					})
+				}
+			}
+			return nil
+		})
+		extra += pageUnresolved
+		if !hasNext || nextCursor == "" {
+			return extra, rl, false, nil
+		}
+		cursor = nextCursor
+	}
+	return extra, rl, true, nil
+}
+
+func parsePRGateBatchData(data []byte, aliases []prGateAliasMap) ([]PRGateState, prGateRateLimitInfo, []prGateThreadPageState) {
 	var rl prGateRateLimitInfo
 	repoObjects := make(map[string][]byte)
 	var scratch []byte
@@ -1193,6 +1369,7 @@ func parsePRGateBatchData(data []byte, aliases []prGateAliasMap) ([]PRGateState,
 	_ = scratch
 
 	out := make([]PRGateState, 0, len(aliases))
+	threadPages := make([]prGateThreadPageState, 0, len(aliases))
 	for _, a := range aliases {
 		repoVal, ok := repoObjects[a.repoAlias]
 		if !ok {
@@ -1208,9 +1385,15 @@ func parsePRGateBatchData(data []byte, aliases []prGateAliasMap) ([]PRGateState,
 		if len(prVal) == 0 {
 			continue
 		}
-		out = append(out, parsePRGateNode(a.target.repo, a.target.pr, prVal))
+		st, hasNext, endCursor := parsePRGateNode(a.target.repo, a.target.pr, prVal)
+		out = append(out, st)
+		threadPages = append(threadPages, prGateThreadPageState{
+			target:      a.target,
+			hasNextPage: hasNext,
+			endCursor:   endCursor,
+		})
 	}
-	return out, rl
+	return out, rl, threadPages
 }
 
 type prGateComment struct {
@@ -1221,7 +1404,7 @@ type prGateComment struct {
 	order     int
 }
 
-func parsePRGateNode(repo string, pr int, prVal []byte) PRGateState {
+func parsePRGateNode(repo string, pr int, prVal []byte) (PRGateState, bool, string) {
 	st := PRGateState{
 		Repo:             repo,
 		PR:               pr,
@@ -1229,6 +1412,8 @@ func parsePRGateNode(repo string, pr int, prVal []byte) PRGateState {
 	}
 	var scratch []byte
 	var comments []prGateComment
+	var hasNextThreads bool
+	var endThreadCursor string
 	pendingSet := make(map[string]struct{})
 	failedSet := make(map[string]struct{})
 
@@ -1264,7 +1449,7 @@ func parsePRGateNode(repo string, pr int, prVal []byte) PRGateState {
 			}
 		case "reviewThreads":
 			if dt == jsonparser.Object {
-				st.UnresolvedThreads = parsePRGateUnresolvedThreads(val)
+				st.UnresolvedThreads, hasNextThreads, endThreadCursor = parsePRGateUnresolvedThreads(val)
 			}
 		case "comments":
 			if dt == jsonparser.Object {
@@ -1295,7 +1480,7 @@ func parsePRGateNode(repo string, pr int, prVal []byte) PRGateState {
 	codexState, codexHead := parseCodexReviewStateFromComments(comments, st.HeadSHA)
 	st.CodexReviewState = codexState
 	st.CodexReviewHeadSHA = codexHead
-	return st
+	return st, hasNextThreads, endThreadCursor
 }
 
 func parsePRGateCommits(commitsVal []byte, st *PRGateState, pendingSet, failedSet map[string]struct{}) {
@@ -1410,33 +1595,56 @@ func parsePRGateRollup(rollupVal []byte, st *PRGateState, pendingSet, failedSet 
 	})
 }
 
-func parsePRGateUnresolvedThreads(val []byte) int {
+func parsePRGateUnresolvedThreads(val []byte) (int, bool, string) {
 	unresolved := 0
+	hasNextPage := false
+	endCursor := ""
+	var scratch []byte
 	_ = jsoncodec.DecodeObject(val, func(key, v []byte, dt jsonparser.ValueType) error {
-		if string(key) != "nodes" || dt != jsonparser.Array {
-			return nil
-		}
-		_ = jsoncodec.DecodeArray(v, func(node []byte, ndt jsonparser.ValueType) error {
-			if ndt != jsonparser.Object {
+		switch string(key) {
+		case "pageInfo":
+			if dt != jsonparser.Object {
 				return nil
 			}
-			isResolved := false
-			_ = jsoncodec.DecodeObject(node, func(fk, fv []byte, fdt jsonparser.ValueType) error {
-				if string(fk) == "isResolved" {
-					if b, err := jsoncodec.Bool(fv, fdt); err == nil {
-						isResolved = b
+			_ = jsoncodec.DecodeObject(v, func(pk, pv []byte, pdt jsonparser.ValueType) error {
+				switch string(pk) {
+				case "hasNextPage":
+					if b, err := jsoncodec.Bool(pv, pdt); err == nil {
+						hasNextPage = b
+					}
+				case "endCursor":
+					if s, err := jsoncodec.String(pv, pdt, &scratch); err == nil {
+						endCursor = strings.TrimSpace(s)
 					}
 				}
 				return nil
 			})
-			if !isResolved {
-				unresolved++
+		case "nodes":
+			if dt != jsonparser.Array {
+				return nil
 			}
-			return nil
-		})
+			_ = jsoncodec.DecodeArray(v, func(node []byte, ndt jsonparser.ValueType) error {
+				if ndt != jsonparser.Object {
+					return nil
+				}
+				isResolved := false
+				_ = jsoncodec.DecodeObject(node, func(fk, fv []byte, fdt jsonparser.ValueType) error {
+					if string(fk) == "isResolved" {
+						if b, err := jsoncodec.Bool(fv, fdt); err == nil {
+							isResolved = b
+						}
+					}
+					return nil
+				})
+				if !isResolved {
+					unresolved++
+				}
+				return nil
+			})
+		}
 		return nil
 	})
-	return unresolved
+	return unresolved, hasNextPage, endCursor
 }
 
 func parsePRGateComments(val []byte) []prGateComment {
@@ -1634,7 +1842,7 @@ func diffPRGateStates(prev, next PRGateState) []string {
 			}
 		}
 	}
-	if prev.UnresolvedThreads != next.UnresolvedThreads {
+	if prev.UnresolvedThreads != next.UnresolvedThreads || prev.UnresolvedThreadsIncomplete != next.UnresolvedThreadsIncomplete {
 		reasons = append(reasons, fmt.Sprintf("unresolved_threads_changed:%d->%d", prev.UnresolvedThreads, next.UnresolvedThreads))
 	}
 	if prev.CodexReviewState != next.CodexReviewState || prev.CodexReviewHeadSHA != next.CodexReviewHeadSHA {
@@ -1741,6 +1949,7 @@ func (s *Service) sendPRGateMessage(
 			ID:          newID("msg", now),
 			FromAgentID: prGateSenderAgentID,
 			ToAgentID:   to,
+			ToSessionID: trimRunes(toSessionID, 120),
 			Subject:     subj,
 			Body:        trimmedBody,
 			Truncated:   bodyTruncated,
