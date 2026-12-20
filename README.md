@@ -413,7 +413,7 @@ Portable agent skills embedded in the binary and stored under `skills/` (compati
 - [`skills/treedb-repo-mcp-ops`](skills/treedb-repo-mcp-ops/SKILL.md) — Installation, indexing, optional semantic embeddings, MCP client wiring, daemon supervision, and safe store regeneration.
 
 ```bash
-treedb-repo-mcp setup   # installs MCP config + both search & memory skills + client directives automatically
+treedb-repo-mcp setup   # installs MCP config + bundled search, memory, and ops skills + client directives automatically
 ```
 
 ## License

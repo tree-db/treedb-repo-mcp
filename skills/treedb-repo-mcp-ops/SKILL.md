@@ -2,6 +2,7 @@
 name: treedb-repo-mcp-ops
 description: Install, configure, deploy, upgrade, safely regenerate, and maintain a treedb-repo-mcp server for any GitHub repository. Use when building the binary, running initial or cache-accelerated sync, enabling optional semantic vector embeddings, wiring MCP clients (Antigravity, Claude, Codex, Cursor), supervising the daemon, or troubleshooting storage, fsnotify, or GitHub sync issues.
 ---
+<!-- treedb-managed-skill: treedb-repo-mcp-ops v1 -->
 
 # TreeDB Repo MCP Operations
 
@@ -11,7 +12,7 @@ Use this skill to install, configure, operate, upgrade, and maintain `treedb-rep
 
 Use this skill when:
 
-- cloning, building, or upgrading `snissn/treedb-repo-mcp`;
+- cloning, building, or upgrading `tree-db/treedb-repo-mcp`;
 - indexing a new repository (with or without GitHub issues/PRs/comments, and with or without embeddings);
 - running the realtime sync daemon (`fsnotify` + default-on safe remote git fast-forward poller + GitHub poller + Unix socket / Streamable HTTP) and connecting MCP clients;
 - upgrading the binary or TreeDB format with an atomic zero-data-loss DB regeneration;
@@ -28,12 +29,27 @@ Do not use this skill for:
 - Whether GitHub indexing/auto-review is enabled: **recommended for `[auto_review]` / org discovery** is a dedicated GitHub App (`[github_auth]` in `repos.toml` with `app_id`, `installation_id`, `private_key_file`/`private_key_env`) + HMAC-SHA256 verified `POST /webhooks/github` (`webhook_secret_env`, exposing only `^/webhooks/github$` publicly); see `docs/github-app-and-webhooks.md`. Otherwise uses `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth login`, or `--no-github` for local-only.
 - Whether semantic embeddings are enabled (`--embed-provider`, `--embed-dims`, plus URL/model/API-key-env for `openai_compat`).
 
+
+## Interactive New-User Onboarding (Ask Before Mutating Global Configs)
+
+When a user asks you to install or set up `treedb-repo-mcp`, follow **Discover → Ask Once → Preview → Apply → Verify** using the exact canonical questions from `treedb-repo-mcp setup --print-questions`:
+
+1. **Discover (read-only):** Check whether `treedb-repo-mcp` is installed, detect client directories (`~/.claude`, `~/.codex`, `~/.cursor`, `~/.gemini`, `~/.pi`), check if `cwd` is a git repo, and note OS/arch (e.g. `darwin/arm64`).
+2. **Ask once (1 compact turn):** Present the options (and let the user reply `"defaults"` for the safe solo baseline):
+   - **Clients & directive profile:** Which editors to configure, and **solo** (lean default) vs. **fleet** (multi-agent coordination, leases, compute pool, traces).
+   - **Run mode:** (a) **Local on-demand** over private Unix socket (recommended for solo laptops), (b) **Local HTTP daemon + `/dashboard`** (`127.0.0.1:7337`), or (c) **Connect to an existing shared server URL**.
+   - **Optional extras** (mention briefly, keep collapsed): Apple Silicon local Metal embeddings (~168 MB download, `darwin/arm64` only), PR auto-review (`docs/github-app-and-webhooks.md`), local PDF/doc corpora, or OTLP traces.
+   - **Website & dashboard preview:** Share `https://treedb.ai` and `https://treedb.dev` (plus `/dashboard` if HTTP enabled) and ask before opening a browser.
+   - **Bug reporting opt-in (default: Off):** Explain clearly that Level-1 bug reporting (tracked in #672) will generate a local, secret-redacted diagnostic bundle and pre-filled GitHub Issue URL (zero source code, prompts, paths, repo names, or tokens; nothing sent automatically). Ask whether to keep **off** or enable **local**.
+3. **Preview → apply explicitly:** Run `treedb-repo-mcp setup --dry-run ...` first so the user sees exact files to change, then apply with explicit `--non-interactive --profile <solo|fleet> --bug-reports <off|local> --client <...>`.
+4. **Verify + First 60 Seconds:** If a repo was registered, run one real `find_symbol` / `search_code` check and share 3 starter prompts tailored to the repo, plus how to inspect or adjust `~/.config/treedb-mcp/preferences.json`.
+
 ## Workflow
 
 ### 1. Build from source (Go 1.26+)
 
 ```sh
-git clone https://github.com/snissn/treedb-repo-mcp.git
+git clone https://github.com/tree-db/treedb-repo-mcp.git
 cd treedb-repo-mcp
 ! grep -q '^replace' go.mod
 go vet ./...
