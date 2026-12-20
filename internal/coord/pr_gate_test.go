@@ -2327,7 +2327,7 @@ func TestPRGateWatcher_IncompleteCommentScanKeepsPage0CurrentHeadMarker(t *testi
 				"repository": map[string]any{
 					"pullRequest": map[string]any{
 						"comments": map[string]any{
-							"pageInfo": map[string]any{"hasPreviousPage": true, "startCursor": "prev-more"},
+							"pageInfo": map[string]any{"hasPreviousPage": true, "startCursor": "prev-" + strconv.Itoa(int(n))},
 							"nodes":    []any{},
 						},
 					},
@@ -7173,5 +7173,195 @@ func TestPRGateWatcher_MultiRepoRotationPreservesAliasOrder(t *testing.T) {
 		if aliases[i].target.key != wk {
 			t.Fatalf("aliases[%d].target.key = %q, want %q (full order: %+v)", i, aliases[i].target.key, wk, aliases)
 		}
+	}
+}
+
+func TestPRGateWatcher_SinglePageCompletedNullConclusionMarksChecksIncomplete(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "ffffffffffffffffffffffffffffffffffffffff"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1038,
+						"state":      "OPEN",
+						"headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{
+								{
+									"commit": map[string]any{
+										"oid": head,
+										"statusCheckRollup": map[string]any{
+											"state": "SUCCESS",
+											"contexts": map[string]any{
+												"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+												"nodes": []map[string]any{
+													{"__typename": "CheckRun", "id": "CR_u1", "name": "ci/null", "status": "COMPLETED", "conclusion": nil},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1038, AgentID: "agent-u1", SessionID: "session-u1-00001"})
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 1038)
+	if st.Watch == nil || st.Watch.LastState == nil || !st.Watch.LastState.ChecksIncomplete {
+		t.Fatalf("expected ChecksIncomplete=true for single-page COMPLETED check with null conclusion, got %+v", st.Watch)
+	}
+}
+
+func TestPRGateWatcher_PaginationRejectsRepeatedAndEmptyCursors(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	for _, tc := range []struct {
+		name       string
+		hasNext    bool
+		nextCursor string
+	}{
+		{name: "repeated", hasNext: true, nextCursor: "t-1"},
+		{name: "empty", hasNext: true, nextCursor: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pageHits atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Query string `json:"query"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				w.Header().Set("Content-Type", "application/json")
+				if strings.Contains(req.Query, "$cursor") {
+					pageHits.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{
+								"pullRequest": map[string]any{
+									"reviewThreads": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": tc.hasNext, "endCursor": tc.nextCursor},
+										"nodes":    []map[string]any{{"isResolved": false}},
+									},
+								},
+							},
+						},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"r0": map[string]any{
+							"p0": map[string]any{
+								"number":     1039,
+								"state":      "OPEN",
+								"headRefOid": "1212121212121212121212121212121212121212",
+								"reviewThreads": map[string]any{
+									"totalCount": 200,
+									"pageInfo":   map[string]any{"hasNextPage": true, "endCursor": "t-1"},
+									"nodes":      []map[string]any{{"isResolved": false}},
+								},
+							},
+						},
+					},
+				})
+			}))
+			defer ts.Close()
+
+			w := NewPRGateWatcher(svc, PRGateConfig{
+				Endpoint:   ts.URL + "/graphql",
+				Token:      "test-token",
+				HTTPClient: ts.Client(),
+			})
+			ctx := context.Background()
+			_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1039, AgentID: "agent-cur", SessionID: "session-cur-0001"})
+			if err := w.PollOnce(ctx); err == nil {
+				t.Fatalf("expected pagination error for %s cursor", tc.name)
+			}
+			if pageHits.Load() != 1 {
+				t.Fatalf("expected pagination to stop after 1 follow-up page on %s cursor, got %d hits", tc.name, pageHits.Load())
+			}
+			st, _ := w.Status("tree-db/treedb-repo-mcp", 1039)
+			if st.Watch == nil || st.Watch.LastState == nil || !st.Watch.LastState.UnresolvedThreadsIncomplete {
+				t.Fatalf("expected UnresolvedThreadsIncomplete=true for %s cursor, got %+v", tc.name, st.Watch)
+			}
+		})
+	}
+}
+
+func TestPRGateWatcher_BodyRateLimitResetAtHonoredOnGraphQLRateLimitedError(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	baseNow := time.Date(2026, 12, 20, 10, 50, 0, 0, time.UTC)
+	resetAt := baseNow.Add(45 * time.Minute)
+	var hits atomic.Int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		// HTTP 200, NO rate-limit HTTP headers; resetAt is ONLY in data.rateLimit.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"rateLimit": map[string]any{
+					"limit":     5000,
+					"remaining": 0,
+					"resetAt":   resetAt.Format(time.RFC3339),
+				},
+			},
+			"errors": []map[string]any{
+				{"type": "RATE_LIMITED", "message": "API rate limit already exceeded"},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var nowMu sync.Mutex
+	curNow := baseNow
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+		NowFn: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		},
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1040, AgentID: "agent-brl", SessionID: "session-brl-0001"})
+
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatalf("expected rate-limit error on poll 1")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 hit on poll 1, got %d", hits.Load())
+	}
+
+	// At +20m (well before body resetAt +45m), polling MUST stay backed off.
+	nowMu.Lock()
+	curNow = baseNow.Add(20 * time.Minute)
+	nowMu.Unlock()
+	_ = w.PollOnce(ctx)
+	if hits.Load() != 1 {
+		t.Fatalf("expected no premature poll at +20m before body resetAt (+45m), got %d hits", hits.Load())
 	}
 }

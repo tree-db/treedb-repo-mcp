@@ -2307,6 +2307,11 @@ func (w *PRGateWatcher) executeBatchQuery(
 		failedChecks:   make(map[string]map[string]string),
 		observedChecks: make(map[string]map[string]struct{}),
 	}
+	if len(dataRaw) > 0 {
+		if bodyRL := parsePRGateRateLimitFromData(dataRaw); bodyRL.observed {
+			res.rl = bodyRL
+		}
+	}
 	const (
 		prGateFieldThreads uint8 = 1 << iota
 		prGateFieldChecks
@@ -2317,7 +2322,8 @@ func (w *PRGateWatcher) executeBatchQuery(
 	for _, ge := range gqlErrors {
 		low := strings.ToLower(ge.message)
 		if strings.EqualFold(ge.errType, "RATE_LIMITED") || strings.Contains(low, "rate limit") || strings.Contains(low, "secondary rate") {
-			return res, w.recordRateLimit(resp.StatusCode, resp.Header, ge.message, gov)
+			hdr := headersWithResetAt(resp.Header, res.rl.resetAt)
+			return res, w.recordRateLimit(resp.StatusCode, hdr, ge.message, gov)
 		}
 		if len(ge.path) >= 2 {
 			ra, pa := ge.path[0], ge.path[1]
@@ -2464,7 +2470,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 					states[i].ChecksIncomplete = true
 					res.failedTargets[p.target.key] = pageErr.Error()
 				} else {
-					states[i].ChecksIncomplete = incomplete
+					states[i].ChecksIncomplete = p.checksHasUnknown || incomplete
 				}
 			}
 		}
@@ -2552,6 +2558,7 @@ type prGateNodePageState struct {
 	threadsCursor     string
 	checksHasNext     bool
 	checksCursor      string
+	checksHasUnknown  bool
 	commitOIDMismatch bool
 	commentsHasPrev   bool
 	commentsCursor    string
@@ -2700,39 +2707,14 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 	}); err != nil {
 		return nil, rl, fmt.Errorf("pr_gate: decode %s page: %w", label, err)
 	}
-	var pageRL prGateRateLimitInfo
-	if len(dataRaw) > 0 {
-		_ = jsoncodec.DecodeObject(dataRaw, func(key, val []byte, dt jsonparser.ValueType) error {
-			if string(key) == "rateLimit" && dt == jsonparser.Object {
-				_ = jsoncodec.DecodeObject(val, func(rk, rv []byte, rdt jsonparser.ValueType) error {
-					switch string(rk) {
-					case "limit":
-						if n, err := jsoncodec.Int(rv, rdt); err == nil {
-							pageRL.limit = n
-						}
-					case "remaining":
-						if n, err := jsoncodec.Int(rv, rdt); err == nil {
-							pageRL.remaining = n
-							pageRL.observed = true
-						}
-					case "resetAt":
-						if t, err := jsoncodec.DecodeTime(rv, rdt); err == nil {
-							pageRL.resetAt = t.UTC()
-						}
-					}
-					return nil
-				})
-			}
-			return nil
-		})
-	}
-	if pageRL.observed {
+	if pageRL := parsePRGateRateLimitFromData(dataRaw); pageRL.observed {
 		rl = pageRL
 	}
 	for _, ge := range gqlErrors {
 		low := strings.ToLower(ge.message)
 		if strings.EqualFold(ge.errType, "RATE_LIMITED") || strings.Contains(low, "rate limit") || strings.Contains(low, "secondary rate") {
-			return nil, rl, w.recordRateLimit(resp.StatusCode, resp.Header, ge.message, gov)
+			hdr := headersWithResetAt(resp.Header, rl.resetAt)
+			return nil, rl, w.recordRateLimit(resp.StatusCode, hdr, ge.message, gov)
 		}
 	}
 	if len(gqlErrors) > 0 {
@@ -2742,6 +2724,54 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 		return nil, rl, fmt.Errorf("pr_gate: %s page missing data object", label)
 	}
 	return dataRaw, rl, nil
+}
+
+func headersWithResetAt(hdr http.Header, resetAt time.Time) http.Header {
+	if resetAt.IsZero() {
+		return hdr
+	}
+	if hdr != nil && (strings.TrimSpace(hdr.Get("Retry-After")) != "" || strings.TrimSpace(hdr.Get("X-RateLimit-Reset")) != "") {
+		return hdr
+	}
+	cloned := make(http.Header, len(hdr)+1)
+	for k, v := range hdr {
+		cp := make([]string, len(v))
+		copy(cp, v)
+		cloned[k] = cp
+	}
+	cloned.Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+	return cloned
+}
+
+func parsePRGateRateLimitFromData(dataRaw []byte) prGateRateLimitInfo {
+	var rl prGateRateLimitInfo
+	if len(dataRaw) == 0 {
+		return rl
+	}
+	_ = jsoncodec.DecodeObject(dataRaw, func(key, val []byte, dt jsonparser.ValueType) error {
+		if string(key) == "rateLimit" && dt == jsonparser.Object {
+			_ = jsoncodec.DecodeObject(val, func(rk, rv []byte, rdt jsonparser.ValueType) error {
+				switch string(rk) {
+				case "limit":
+					if n, err := jsoncodec.Int(rv, rdt); err == nil {
+						rl.limit = n
+					}
+				case "remaining":
+					if n, err := jsoncodec.Int(rv, rdt); err == nil {
+						rl.remaining = n
+						rl.observed = true
+					}
+				case "resetAt":
+					if t, err := jsoncodec.DecodeTime(rv, rdt); err == nil {
+						rl.resetAt = t.UTC()
+					}
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	return rl
 }
 
 func (w *PRGateWatcher) fetchRemainingReviewThreads(
@@ -2755,6 +2785,7 @@ func (w *PRGateWatcher) fetchRemainingReviewThreads(
 ) (int, prGateRateLimitInfo, bool, error) {
 	extra := 0
 	cursor := startCursor
+	seenCursors := make(map[string]struct{})
 	var rl prGateRateLimitInfo
 	query := fmt.Sprintf(
 		"query($cursor: String!) { rateLimit { limit remaining resetAt } repository(owner: %q, name: %q) { pullRequest(number: %d) { reviewThreads(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { isResolved } } } } }",
@@ -2762,6 +2793,13 @@ func (w *PRGateWatcher) fetchRemainingReviewThreads(
 	)
 
 	for page := 1; page < maxPRGateThreadPages; page++ {
+		if cursor == "" {
+			return extra, rl, true, errors.New("pr_gate: reviewThreads pagination encountered empty cursor")
+		}
+		if _, dup := seenCursors[cursor]; dup {
+			return extra, rl, true, errors.New("pr_gate: reviewThreads pagination encountered repeated cursor")
+		}
+		seenCursors[cursor] = struct{}{}
 		if page > 1 && !w.canContinuePagination(rl) {
 			return extra, rl, true, errors.New("pr_gate: reviewThreads pagination stopped due to quota exhaustion or backoff")
 		}
@@ -2799,8 +2837,14 @@ func (w *PRGateWatcher) fetchRemainingReviewThreads(
 			return extra, rl, true, errors.New("pr_gate: reviewThreads page missing reviewThreads connection")
 		}
 		extra += pageUnresolved
-		if !hasNext || nextCursor == "" {
+		if !hasNext {
 			return extra, rl, false, nil
+		}
+		if nextCursor == "" {
+			return extra, rl, true, errors.New("pr_gate: reviewThreads pagination returned hasNextPage with empty cursor")
+		}
+		if _, dup := seenCursors[nextCursor]; dup {
+			return extra, rl, true, errors.New("pr_gate: reviewThreads pagination returned repeated cursor")
 		}
 		cursor = nextCursor
 	}
@@ -2828,7 +2872,16 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 		target.owner, target.name, target.pr,
 	)
 
+	seenCursors := make(map[string]struct{})
+	hasUnknown := false
 	for page := 1; page < maxPRGateThreadPages; page++ {
+		if cursor == "" {
+			return rl, true, errors.New("pr_gate: checkContexts pagination encountered empty cursor")
+		}
+		if _, dup := seenCursors[cursor]; dup {
+			return rl, true, errors.New("pr_gate: checkContexts pagination encountered repeated cursor")
+		}
+		seenCursors[cursor] = struct{}{}
 		if page > 1 && !w.canContinuePagination(rl) {
 			return rl, true, errors.New("pr_gate: checkContexts pagination stopped due to quota exhaustion or backoff")
 		}
@@ -2843,6 +2896,7 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 		var pageOID string
 		var hasNext bool
 		var nextCursor string
+		var pageHasUnknown bool
 		pagePending := make(map[string]string)
 		pageFailed := make(map[string]string)
 		pageObserved := make(map[string]struct{})
@@ -2882,7 +2936,7 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 										}
 										_ = jsoncodec.DecodeObject(mv, func(sk, sv []byte, svdt jsonparser.ValueType) error {
 											if string(sk) == "contexts" && svdt == jsonparser.Object {
-												hasNext, nextCursor = parsePRGateCheckContextsConn(sv, pagePending, pageFailed, pageObserved)
+												hasNext, nextCursor, pageHasUnknown = parsePRGateCheckContextsConn(sv, pagePending, pageFailed, pageObserved)
 												decodedConn = true
 											}
 											return nil
@@ -2917,8 +2971,17 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 		for k := range pageObserved {
 			observedSet[k] = struct{}{}
 		}
-		if !hasNext || nextCursor == "" {
-			return rl, false, nil
+		if pageHasUnknown {
+			hasUnknown = true
+		}
+		if !hasNext {
+			return rl, hasUnknown, nil
+		}
+		if nextCursor == "" {
+			return rl, true, errors.New("pr_gate: checkContexts pagination returned hasNextPage with empty cursor")
+		}
+		if _, dup := seenCursors[nextCursor]; dup {
+			return rl, true, errors.New("pr_gate: checkContexts pagination returned repeated cursor")
 		}
 		cursor = nextCursor
 	}
@@ -2950,7 +3013,17 @@ func (w *PRGateWatcher) fetchEarlierCodexReviewComment(
 		target.owner, target.name, target.pr,
 	)
 
+	seenCursors := make(map[string]struct{})
 	for page := 1; page < maxPRGateThreadPages; page++ {
+		if cursor == "" {
+			bestState, bestHead, bestMeta := parseCodexReviewStateFromCommentsMeta(allComments, headSHA)
+			return bestState, bestHead, bestMeta, rl, true, errors.New("pr_gate: comments pagination encountered empty cursor")
+		}
+		if _, dup := seenCursors[cursor]; dup {
+			bestState, bestHead, bestMeta := parseCodexReviewStateFromCommentsMeta(allComments, headSHA)
+			return bestState, bestHead, bestMeta, rl, true, errors.New("pr_gate: comments pagination encountered repeated cursor")
+		}
+		seenCursors[cursor] = struct{}{}
 		if page > 1 && !w.canContinuePagination(rl) {
 			bestState, bestHead, bestMeta := parseCodexReviewStateFromCommentsMeta(allComments, headSHA)
 			return bestState, bestHead, bestMeta, rl, true, errors.New("pr_gate: comments pagination stopped due to quota exhaustion or backoff")
@@ -2995,9 +3068,17 @@ func (w *PRGateWatcher) fetchEarlierCodexReviewComment(
 			c.order += pageBase
 			allComments = append(allComments, c)
 		}
-		if !hasPrev || prevCursor == "" {
+		if !hasPrev {
 			bestState, bestHead, bestMeta := parseCodexReviewStateFromCommentsMeta(allComments, headSHA)
 			return bestState, bestHead, bestMeta, rl, false, nil
+		}
+		if prevCursor == "" {
+			bestState, bestHead, bestMeta := parseCodexReviewStateFromCommentsMeta(allComments, headSHA)
+			return bestState, bestHead, bestMeta, rl, true, errors.New("pr_gate: comments pagination returned hasPreviousPage with empty cursor")
+		}
+		if _, dup := seenCursors[prevCursor]; dup {
+			bestState, bestHead, bestMeta := parseCodexReviewStateFromCommentsMeta(allComments, headSHA)
+			return bestState, bestHead, bestMeta, rl, true, errors.New("pr_gate: comments pagination returned repeated cursor")
 		}
 		cursor = prevCursor
 	}
@@ -3138,7 +3219,7 @@ func parsePRGateNode(target prGateTarget, prVal []byte) (PRGateState, prGateNode
 	// Decode commits AFTER headRefOid regardless of JSON key ordering so commit.oid
 	// is always compared against headRefOid.
 	if len(commitsVal) > 0 {
-		pages.checksHasNext, pages.checksCursor, pages.commitOIDMismatch = parsePRGateCommits(commitsVal, &st, pages.pendingSet, pages.failedSet, pages.observedSet)
+		pages.checksHasNext, pages.checksCursor, pages.commitOIDMismatch, pages.checksHasUnknown = parsePRGateCommits(commitsVal, &st, pages.pendingSet, pages.failedSet, pages.observedSet)
 	}
 
 	st.PendingChecks = sortedMapValues(pages.pendingSet)
@@ -3154,11 +3235,12 @@ func parsePRGateNode(target prGateTarget, prVal []byte) (PRGateState, prGateNode
 	return st, pages
 }
 
-func parsePRGateCommits(commitsVal []byte, st *PRGateState, pendingSet, failedSet map[string]string, observedSet map[string]struct{}) (bool, string, bool) {
+func parsePRGateCommits(commitsVal []byte, st *PRGateState, pendingSet, failedSet map[string]string, observedSet map[string]struct{}) (bool, string, bool, bool) {
 	var scratch []byte
 	hasNext := false
 	endCursor := ""
 	oidMismatch := false
+	hasUnknown := false
 	_ = jsoncodec.DecodeObject(commitsVal, func(key, val []byte, dt jsonparser.ValueType) error {
 		if string(key) != "nodes" || dt != jsonparser.Array {
 			return nil
@@ -3199,7 +3281,11 @@ func parsePRGateCommits(commitsVal []byte, st *PRGateState, pendingSet, failedSe
 					return nil
 				}
 				if len(rollupVal) > 0 {
-					hasNext, endCursor = parsePRGateRollup(rollupVal, st, pendingSet, failedSet, observedSet)
+					var rollupUnknown bool
+					hasNext, endCursor, rollupUnknown = parsePRGateRollup(rollupVal, st, pendingSet, failedSet, observedSet)
+					if rollupUnknown {
+						hasUnknown = true
+					}
 				}
 				return nil
 			})
@@ -3207,13 +3293,14 @@ func parsePRGateCommits(commitsVal []byte, st *PRGateState, pendingSet, failedSe
 		})
 		return nil
 	})
-	return hasNext, endCursor, oidMismatch
+	return hasNext, endCursor, oidMismatch, hasUnknown
 }
 
-func parsePRGateRollup(rollupVal []byte, st *PRGateState, pendingSet, failedSet map[string]string, observedSet map[string]struct{}) (bool, string) {
+func parsePRGateRollup(rollupVal []byte, st *PRGateState, pendingSet, failedSet map[string]string, observedSet map[string]struct{}) (bool, string, bool) {
 	var scratch []byte
 	hasNext := false
 	endCursor := ""
+	hasUnknown := false
 	_ = jsoncodec.DecodeObject(rollupVal, func(key, val []byte, dt jsonparser.ValueType) error {
 		switch string(key) {
 		case "state":
@@ -3222,18 +3309,22 @@ func parsePRGateRollup(rollupVal []byte, st *PRGateState, pendingSet, failedSet 
 			}
 		case "contexts":
 			if dt == jsonparser.Object {
-				hasNext, endCursor = parsePRGateCheckContextsConn(val, pendingSet, failedSet, observedSet)
+				hasNext, endCursor, hasUnknown = parsePRGateCheckContextsConn(val, pendingSet, failedSet, observedSet)
+				if hasUnknown {
+					st.ChecksIncomplete = true
+				}
 			}
 		}
 		return nil
 	})
-	return hasNext, endCursor
+	return hasNext, endCursor, hasUnknown
 }
 
-func parsePRGateCheckContextsConn(val []byte, pendingSet, failedSet map[string]string, observedSet map[string]struct{}) (bool, string) {
+func parsePRGateCheckContextsConn(val []byte, pendingSet, failedSet map[string]string, observedSet map[string]struct{}) (bool, string, bool) {
 	var scratch []byte
 	hasNext := false
 	endCursor := ""
+	hasUnknown := false
 	_ = jsoncodec.DecodeObject(val, func(ck, cv []byte, cvdt jsonparser.ValueType) error {
 		switch string(ck) {
 		case "pageInfo":
@@ -3303,6 +3394,8 @@ func parsePRGateCheckContextsConn(val []byte, pendingSet, failedSet map[string]s
 						if observedSet != nil {
 							observedSet[checkID] = struct{}{}
 						}
+					default:
+						hasUnknown = true
 					}
 				default: // CheckRun
 					checkName := strings.TrimSpace(name)
@@ -3329,6 +3422,8 @@ func parsePRGateCheckContextsConn(val []byte, pendingSet, failedSet map[string]s
 						if observedSet != nil {
 							observedSet[checkID] = struct{}{}
 						}
+					default:
+						hasUnknown = true
 					}
 				}
 				return nil
@@ -3336,7 +3431,7 @@ func parsePRGateCheckContextsConn(val []byte, pendingSet, failedSet map[string]s
 		}
 		return nil
 	})
-	return hasNext, endCursor
+	return hasNext, endCursor, hasUnknown
 }
 
 func parsePRGateUnresolvedThreads(val []byte) (int, bool, string) {
