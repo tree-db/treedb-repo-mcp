@@ -326,6 +326,7 @@ type PRGateWatcher struct {
 	watches                  map[string]*prGateWatchEntry
 	pendingByKey             map[prGatePendingKey]prGatePendingItem
 	pendingMarkerRepairs     map[string]prGatePendingItem
+	pendingFlushRepairByKey  map[prGatePendingKey]string
 	pendingFlushServices     map[*Service]struct{}
 	inFlightRetryCount       int
 	nextPendingPruneLen      int
@@ -1279,7 +1280,7 @@ func (w *PRGateWatcher) enforceRetryAdmissionLocked(nowUnix int64) error {
 	for k, p := range w.pendingMarkerRepairs {
 		msgExpired := p.pendingMarkerRec != nil && p.pendingMarkerRec.ExpiresAt > 0 && nowUnix > p.pendingMarkerRec.ExpiresAt
 		if p.attempts >= maxPRGateNotifyAttempts || msgExpired {
-			delete(w.pendingMarkerRepairs, k)
+			w.deletePendingMarkerRepairLocked(k)
 		}
 	}
 	if len(w.pendingByKey)+len(w.pendingMarkerRepairs)+w.inFlightRetryCount >= maxPRGatePendingNotifies {
@@ -1735,26 +1736,25 @@ func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 			if item.attempts >= maxPRGateNotifyAttempts {
 				return
 			}
-			// Coalesce nonterminal flush-only repairs by delivery key so
-			// repeated transitions for the same subscription never duplicate,
-			// retaining every distinct subscription's latest unflushed item
-			// (bounded by enforceRetryAdmissionLocked on new watch admission)
-			// so a store replacement recovers all of them. Active-service
-			// flushes stay coalesced to 1 attempt per Service via
-			// pendingFlushServices.
+			// Coalesce nonterminal flush-only repairs in O(1) by delivery key
+			// via pendingFlushRepairByKey so repeated transitions for the same
+			// subscription never duplicate, retaining every distinct
+			// subscription's latest unflushed item (bounded by
+			// enforceRetryAdmissionLocked on new watch admission) so a store
+			// replacement recovers all of them. Active-service flushes stay
+			// coalesced to 1 attempt per Service via pendingFlushServices.
 			if !item.terminal {
 				pk := w.pendingKey(item)
-				for id, p := range w.pendingMarkerRepairs {
-					if !isFlushOnlyRepairItem(p) || p.terminal {
-						continue
-					}
-					if w.pendingKey(p) == pk {
-						if item.stateSeq >= p.stateSeq {
-							delete(w.pendingMarkerRepairs, id)
-						} else {
+				if oldID, exists := w.pendingFlushRepairByKey[pk]; exists {
+					if old, ok := w.pendingMarkerRepairs[oldID]; ok && isFlushOnlyRepairItem(old) && !old.terminal {
+						if item.stateSeq < old.stateSeq {
 							return
 						}
-						break
+						if oldID != item.msgID {
+							w.deletePendingMarkerRepairLocked(oldID)
+						}
+					} else {
+						delete(w.pendingFlushRepairByKey, pk)
 					}
 				}
 			}
@@ -1765,7 +1765,14 @@ func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 		if w.pendingMarkerRepairs == nil {
 			w.pendingMarkerRepairs = make(map[string]prGatePendingItem)
 		}
+		w.deletePendingMarkerRepairLocked(item.msgID)
 		w.pendingMarkerRepairs[item.msgID] = item
+		if isFlushOnlyRepairItem(item) && !item.terminal {
+			if w.pendingFlushRepairByKey == nil {
+				w.pendingFlushRepairByKey = make(map[prGatePendingKey]string)
+			}
+			w.pendingFlushRepairByKey[w.pendingKey(item)] = item.msgID
+		}
 		return
 	}
 	if !w.isActiveNonterminalSubLocked(item) {
@@ -1890,6 +1897,21 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 	return out
 }
 
+func (w *PRGateWatcher) deletePendingMarkerRepairLocked(msgID string) {
+	if len(w.pendingMarkerRepairs) == 0 {
+		return
+	}
+	if p, ok := w.pendingMarkerRepairs[msgID]; ok {
+		if isFlushOnlyRepairItem(p) && !p.terminal {
+			pk := w.pendingKey(p)
+			if curID, exists := w.pendingFlushRepairByKey[pk]; exists && curID == msgID {
+				delete(w.pendingFlushRepairByKey, pk)
+			}
+		}
+		delete(w.pendingMarkerRepairs, msgID)
+	}
+}
+
 func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 	// Attempt any coalesced flush-only obligations once per Service before
 	// draining bounded retry chunks so persistent flush failures never queue
@@ -1973,7 +1995,7 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 					continue
 				}
 			}
-			delete(w.pendingMarkerRepairs, id)
+			w.deletePendingMarkerRepairLocked(id)
 			if item.attempts < maxPRGateNotifyAttempts {
 				batch = append(batch, item)
 				if len(batch) >= maxPRGatePendingNotifies {
@@ -2023,6 +2045,7 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 			w.pruneExpiredLocked(nowUnix)
 			w.pendingByKey = nil
 			w.pendingMarkerRepairs = nil
+			w.pendingFlushRepairByKey = nil
 			w.nextPendingPruneLen = maxPRGatePendingNotifies
 		}
 		if len(batch) == 0 {
@@ -5139,6 +5162,9 @@ func (s *Service) recordPendingLiveDeliveredLocked(rec MessageRecord) {
 			entry.byAgent = make(map[string]int64, len(rec.DeliveredBy))
 		}
 		for k, ts := range rec.DeliveredBy {
+			if _, exists := entry.byAgent[k]; !exists {
+				s.pendingLiveDeliveredRecipients++
+			}
 			entry.byAgent[k] = ts
 		}
 	}
@@ -5147,6 +5173,9 @@ func (s *Service) recordPendingLiveDeliveredLocked(rec MessageRecord) {
 			entry.bySession = make(map[string]int64, len(rec.DeliveredBySession))
 		}
 		for k, ts := range rec.DeliveredBySession {
+			if _, exists := entry.bySession[k]; !exists {
+				s.pendingLiveDeliveredRecipients++
+			}
 			entry.bySession[k] = ts
 		}
 	}
@@ -5242,7 +5271,8 @@ func (s *Service) prunePendingLiveDelivered() {
 }
 
 func (s *Service) pendingLiveDeliveryCapacityFullLocked(extra int) bool {
-	return len(s.pendingLiveDelivered)+s.activeSSEClaims+extra >= maxPendingLiveDelivered
+	return len(s.pendingLiveDelivered)+s.activeSSEClaims+extra >= maxPendingLiveDelivered ||
+		s.pendingLiveDeliveredRecipients+s.activeSSEClaims+extra >= maxPendingLiveDelivered
 }
 
 func (s *Service) prunePendingLiveDeliveredLocked(nowUnix int64) {
@@ -5251,11 +5281,16 @@ func (s *Service) prunePendingLiveDeliveredLocked(nowUnix int64) {
 	}
 	for id, entry := range s.pendingLiveDelivered {
 		if entry.expiresAt > 0 && nowUnix > entry.expiresAt {
+			s.pendingLiveDeliveredRecipients -= len(entry.byAgent) + len(entry.bySession)
 			delete(s.pendingLiveDelivered, id)
 		}
 	}
+	if s.pendingLiveDeliveredRecipients < 0 {
+		s.pendingLiveDeliveredRecipients = 0
+	}
 	if len(s.pendingLiveDelivered) == 0 {
 		s.pendingLiveDelivered = nil
+		s.pendingLiveDeliveredRecipients = 0
 	}
 }
 
@@ -5263,9 +5298,16 @@ func (s *Service) clearPendingLiveDeliveredLocked(msgID string) {
 	if len(s.pendingLiveDelivered) == 0 {
 		return
 	}
-	delete(s.pendingLiveDelivered, msgID)
+	if entry, ok := s.pendingLiveDelivered[msgID]; ok {
+		s.pendingLiveDeliveredRecipients -= len(entry.byAgent) + len(entry.bySession)
+		if s.pendingLiveDeliveredRecipients < 0 {
+			s.pendingLiveDeliveredRecipients = 0
+		}
+		delete(s.pendingLiveDelivered, msgID)
+	}
 	if len(s.pendingLiveDelivered) == 0 {
 		s.pendingLiveDelivered = nil
+		s.pendingLiveDeliveredRecipients = 0
 	}
 }
 
@@ -5280,17 +5322,23 @@ func (s *Service) clearPendingLiveDeliveredMarkersLocked(msgID string, cleared M
 	for k, ts := range cleared.DeliveredBy {
 		if entryTs, exists := entry.byAgent[k]; exists && entryTs <= ts {
 			delete(entry.byAgent, k)
+			s.pendingLiveDeliveredRecipients--
 		}
 	}
 	for k, ts := range cleared.DeliveredBySession {
 		if entryTs, exists := entry.bySession[k]; exists && entryTs <= ts {
 			delete(entry.bySession, k)
+			s.pendingLiveDeliveredRecipients--
 		}
+	}
+	if s.pendingLiveDeliveredRecipients < 0 {
+		s.pendingLiveDeliveredRecipients = 0
 	}
 	if len(entry.byAgent) == 0 && len(entry.bySession) == 0 {
 		delete(s.pendingLiveDelivered, msgID)
 		if len(s.pendingLiveDelivered) == 0 {
 			s.pendingLiveDelivered = nil
+			s.pendingLiveDeliveredRecipients = 0
 		}
 		return
 	}
@@ -5306,9 +5354,18 @@ func (s *Service) clearPendingLiveDeliveredIdentityLocked(msgID, canonSessionLow
 		return
 	}
 	if canonSessionLower != "" {
-		delete(entry.bySession, canonSessionLower)
+		if _, exists := entry.bySession[canonSessionLower]; exists {
+			delete(entry.bySession, canonSessionLower)
+			s.pendingLiveDeliveredRecipients--
+		}
 	} else if agentLower != "" {
-		delete(entry.byAgent, agentLower)
+		if _, exists := entry.byAgent[agentLower]; exists {
+			delete(entry.byAgent, agentLower)
+			s.pendingLiveDeliveredRecipients--
+		}
+	}
+	if s.pendingLiveDeliveredRecipients < 0 {
+		s.pendingLiveDeliveredRecipients = 0
 	}
 	if len(entry.byAgent) == 0 && len(entry.bySession) == 0 {
 		s.clearPendingLiveDeliveredLocked(msgID)

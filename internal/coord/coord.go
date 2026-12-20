@@ -372,7 +372,8 @@ type Service struct {
 	inFlightWaitCh              map[claimedDeliveryTarget]chan struct{}
 	pendingClaimRollbacks       map[claimedDeliveryTarget]map[string]struct{}
 	activeSSEClaims             int
-	pendingLiveDelivered        map[string]liveDeliveryMarker
+	pendingLiveDelivered           map[string]liveDeliveryMarker
+	pendingLiveDeliveredRecipients int
 	readOnly             bool
 
 	msgCol                            *collections.Collection

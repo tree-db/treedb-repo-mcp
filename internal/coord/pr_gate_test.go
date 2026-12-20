@@ -13260,6 +13260,7 @@ func TestPRGateWatcher_PendingLiveDeliveredBackpressurePreventsDuplicateEviction
 	// Once pendingLiveDelivered drains (repairs complete), the retry publishes exactly once.
 	svc.mu.Lock()
 	svc.pendingLiveDelivered = nil
+	svc.pendingLiveDeliveredRecipients = 0
 	svc.mu.Unlock()
 	w.flushPendingNotifications(ctx)
 	if pushed := drainSub(sub.Ch); len(pushed) != 1 {
@@ -17209,6 +17210,126 @@ func TestReserveBatchAndClaim_SkipsExpiredMessageBetweenSnapshotAndReserve(t *te
 	}
 	if claimed {
 		t.Fatal("expected ClaimMessageForSession to skip expired message")
+	}
+}
+
+func TestPRGateWatcher_FlushOnlyRepairByKeyO1Coalescing(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint: "http://127.0.0.1:0/graphql",
+	})
+	now := time.Now().UTC()
+	const repo = "tree-db/treedb-repo-mcp"
+	const total = 1200
+
+	w.mu.Lock()
+	for i := 0; i < total; i++ {
+		pr := 10000 + i
+		agentID := "agent-o1-" + strconv.Itoa(i)
+		sessID := "session-o1-" + strconv.Itoa(i)
+		key := repo + "#" + strconv.Itoa(pr)
+		sub := PRGateSubscriber{AgentID: agentID, SessionID: sessID, ExpiresAt: now.Unix() + 3600}
+		// Enqueue an older and newer flush-only repair for the same delivery key.
+		for seq := uint64(1); seq <= 2; seq++ {
+			w.enqueueRetryItemLocked(prGatePendingItem{
+				key:              key,
+				repo:             repo,
+				pr:               pr,
+				msgID:            "msg-o1-" + strconv.Itoa(i) + "-" + strconv.Itoa(int(seq)),
+				terminal:         false,
+				inserted:         true,
+				published:        true,
+				markersPersisted: true,
+				flushed:          false,
+				deliveredSvc:     svc,
+				stateSeq:         seq,
+				attempts:         1,
+				expiresAt:        now.Unix() + 3600,
+				sub:              sub,
+			})
+		}
+	}
+	repairsLen := len(w.pendingMarkerRepairs)
+	indexLen := len(w.pendingFlushRepairByKey)
+	// Confirm an older stateSeq does NOT replace the newer entry.
+	dupSub := PRGateSubscriber{AgentID: "agent-o1-0", SessionID: "session-o1-0", ExpiresAt: now.Unix() + 3600}
+	w.enqueueRetryItemLocked(prGatePendingItem{
+		key:              repo + "#10000",
+		repo:             repo,
+		pr:               10000,
+		msgID:            "msg-o1-0-stale",
+		terminal:         false,
+		inserted:         true,
+		published:        true,
+		markersPersisted: true,
+		flushed:          false,
+		deliveredSvc:     svc,
+		stateSeq:         1,
+		attempts:         1,
+		expiresAt:        now.Unix() + 3600,
+		sub:              dupSub,
+	})
+	_, hasNew := w.pendingMarkerRepairs["msg-o1-0-2"]
+	_, hasStale := w.pendingMarkerRepairs["msg-o1-0-stale"]
+	w.deletePendingMarkerRepairLocked("msg-o1-0-2")
+	afterDelIndexLen := len(w.pendingFlushRepairByKey)
+	w.mu.Unlock()
+
+	if repairsLen != total || indexLen != total {
+		t.Fatalf("expected %d coalesced flush-only repairs and %d index entries, got repairs=%d index=%d", total, total, repairsLen, indexLen)
+	}
+	if !hasNew || hasStale {
+		t.Fatalf("expected newer seq=2 retained and stale seq=1 ignored: hasNew=%v hasStale=%v", hasNew, hasStale)
+	}
+	if afterDelIndexLen != total-1 {
+		t.Fatalf("expected secondary index entry removed on delete, got %d want %d", afterDelIndexLen, total-1)
+	}
+}
+
+func TestPendingLiveDeliveredCap_BoundsBroadcastRecipientMarkers(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	now := svc.now().Unix()
+	const bcastID = "msg-bcast-cap-01"
+
+	svc.mu.Lock()
+	for i := 0; i < maxPendingLiveDelivered; i++ {
+		if svc.pendingLiveDeliveryCapacityFullLocked(0) {
+			break
+		}
+		sess := "sess-bc-" + strconv.Itoa(i)
+		svc.recordPendingLiveDeliveredLocked(MessageRecord{
+			ID:                 bcastID,
+			ExpiresAt:          now + 3600,
+			DeliveredBySession: map[string]int64{sess: now},
+		})
+	}
+	msgCount := len(svc.pendingLiveDelivered)
+	recipCount := svc.pendingLiveDeliveredRecipients
+	full := svc.pendingLiveDeliveryCapacityFullLocked(0)
+	// Clearing one recipient frees capacity immediately.
+	svc.clearPendingLiveDeliveredIdentityLocked(bcastID, "sess-bc-0", "")
+	recipAfterOne := svc.pendingLiveDeliveredRecipients
+	fullAfterOne := svc.pendingLiveDeliveryCapacityFullLocked(0)
+	// Clearing the entire message zeroes both counters.
+	svc.clearPendingLiveDeliveredLocked(bcastID)
+	recipAfterAll := svc.pendingLiveDeliveredRecipients
+	svc.mu.Unlock()
+
+	if msgCount != 1 {
+		t.Fatalf("expected single broadcast message entry, got %d", msgCount)
+	}
+	if recipCount != maxPendingLiveDelivered || !full {
+		t.Fatalf("expected recipient count %d to saturate cap (full=%v), got recip=%d", maxPendingLiveDelivered, full, recipCount)
+	}
+	if recipAfterOne != maxPendingLiveDelivered-1 || fullAfterOne {
+		t.Fatalf("expected clearing 1 recipient to decrement to %d and free cap, got recip=%d full=%v", maxPendingLiveDelivered-1, recipAfterOne, fullAfterOne)
+	}
+	if recipAfterAll != 0 {
+		t.Fatalf("expected recipient counter zeroed after clear, got %d", recipAfterAll)
 	}
 }
 
