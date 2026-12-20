@@ -3385,6 +3385,7 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 		}
 		_ = jsoncodec.NewEncoder(w).Encode(m.MultiStatus())
 	})
+	mux.HandleFunc("/webhooks/github", m.handleGitHubWebhook)
 	if m.otlpHandler != nil {
 		mux.Handle("/v1/traces", m.otlpHandler)
 		mux.Handle("/v1/logs", m.otlpHandler)

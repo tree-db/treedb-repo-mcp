@@ -88,6 +88,7 @@ type AutoReviewConfig struct {
 	StaticAnalysisEnabled bool     `json:"static_analysis_enabled,omitempty"`
 	StaticAnalysisTimeout string   `json:"static_analysis_timeout,omitempty"`
 	RetainDefenderGuards  *bool    `json:"retain_defender_guards,omitempty"`
+	WebhookSecretEnv      string   `json:"webhook_secret_env,omitempty"`
 }
 
 // Configured reports whether any [auto_review] field is populated.
@@ -125,7 +126,8 @@ func (a *AutoReviewConfig) Configured() bool {
 		a.OrgDiscovery != nil ||
 		a.StaticAnalysisEnabled ||
 		strings.TrimSpace(a.StaticAnalysisTimeout) != "" ||
-		a.RetainDefenderGuards != nil
+		a.RetainDefenderGuards != nil ||
+		strings.TrimSpace(a.WebhookSecretEnv) != ""
 }
 
 // EffectivePipelineMode returns the normalized pipeline mode (default "single").
@@ -584,6 +586,8 @@ func decodeAutoReviewConfigJSON(data []byte) (*AutoReviewConfig, error) {
 			a.StaticAnalysisTimeout, fErr = jsoncodec.String(val, dt, &scratch)
 		case "retain_defender_guards":
 			a.RetainDefenderGuards, fErr = jsoncodec.BoolPtr(val, dt)
+		case "webhook_secret_env":
+			a.WebhookSecretEnv, fErr = jsoncodec.String(val, dt, &scratch)
 		default:
 			fErr = fmt.Errorf("unknown auto_review key %q", string(key))
 		}
@@ -783,6 +787,12 @@ func setAutoReviewTOMLKey(a *AutoReviewConfig, key, valRaw string) error {
 			return fmt.Errorf("auto_review.retain_defender_guards: %w", err)
 		}
 		a.RetainDefenderGuards = &v
+	case "webhook_secret_env":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.webhook_secret_env: %w", err)
+		}
+		a.WebhookSecretEnv = strings.TrimSpace(v)
 	default:
 		return fmt.Errorf("unknown auto_review key %q", key)
 	}
@@ -880,5 +890,8 @@ func writeAutoReviewTOML(b *strings.Builder, a AutoReviewConfig) {
 	}
 	if a.RetainDefenderGuards != nil {
 		fmt.Fprintf(b, "retain_defender_guards = %t\n", *a.RetainDefenderGuards)
+	}
+	if strings.TrimSpace(a.WebhookSecretEnv) != "" {
+		fmt.Fprintf(b, "webhook_secret_env = %s\n", strconv.Quote(strings.TrimSpace(a.WebhookSecretEnv)))
 	}
 }
