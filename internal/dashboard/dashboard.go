@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/csv"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -1027,8 +1028,8 @@ func writeJSONChecked(w http.ResponseWriter, status int, v any) bool {
 		if err := f.Flush(); err != nil {
 			return false
 		}
-	} else if f, ok := w.(http.Flusher); ok {
-		f.Flush()
+	} else if fErr := http.NewResponseController(w).Flush(); fErr != nil && !errors.Is(fErr, http.ErrNotSupported) {
+		return false
 	}
 	return true
 }

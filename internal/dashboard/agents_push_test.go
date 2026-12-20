@@ -2549,3 +2549,119 @@ func TestHandleMessageStream_ReconnectDoesNotReplayNewMessageDeliveredDuringDrai
 		}
 	}
 }
+
+type flushErrorOnlyWriter struct {
+	header http.Header
+	status int
+	buf    bytes.Buffer
+}
+
+func (f *flushErrorOnlyWriter) Header() http.Header {
+	if f.header == nil {
+		f.header = make(http.Header)
+	}
+	return f.header
+}
+func (f *flushErrorOnlyWriter) WriteHeader(code int)        { f.status = code }
+func (f *flushErrorOnlyWriter) Write(p []byte) (int, error) { return f.buf.Write(p) }
+func (f *flushErrorOnlyWriter) Flush()                      {}
+func (f *flushErrorOnlyWriter) FlushError() error           { return http.ErrAbortHandler }
+
+func TestHandleMessageWait_FlushErrorRollsBackClaim(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-wait-ferr"
+	const sessID = "session-wait-ferr-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	seed, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-fe", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-fe", ToAgentID: agentID, Repo: repo, Subject: "m1", Body: "m1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg: %v", err)
+	}
+
+	url := "/api/messages/wait?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&after_id=" + seed.ID + "&timeout_sec=1&limit=1"
+	fw := &flushErrorOnlyWriter{}
+	h.ServeHTTP(fw, httptest.NewRequest(http.MethodGet, url, nil).WithContext(ctx))
+
+	// Write succeeded, FlushError failed -> claim MUST roll back cleanly.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil).WithContext(ctx))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on retry wait, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp coord.WaitMessagesResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal retry wait response: %v", err)
+	}
+	if resp.TimedOut || len(resp.Messages) != 1 || resp.Messages[0].ID != msg.ID {
+		t.Fatalf("expected [%s] recoverable after FlushError failure, got %+v", msg.ID, resp)
+	}
+}
+
+func TestHandleMessageStream_LiveOnlyUnblockedByPreConnectionClaim(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-preclaim"
+	const sessID = "session-sse-preclaim-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	preExisting, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-pc", ToAgentID: agentID, Repo: repo, Subject: "pre", Body: "pre",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage preExisting: %v", err)
+	}
+	claimed, handle, err := svc.ClaimMessageForSession(ctx, agentID, sessID, preExisting.ID, "sse")
+	if err != nil || !claimed || handle == nil {
+		t.Fatalf("ClaimMessageForSession preExisting: c=%v h=%v err=%v", claimed, handle, err)
+	}
+	defer handle.Rollback()
+
+	rw := &recordingFlushResponseWriter{}
+	sseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&deliver_unread=false"
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, url, nil).WithContext(sseCtx)) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for rw.flushCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if rw.flushCount() == 0 {
+		t.Fatal("timed out waiting for SSE connected flush")
+	}
+
+	// Send live message while preExisting claim remains outstanding.
+	live, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-pc", ToAgentID: agentID, Repo: repo, Subject: "live", Body: "live",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage live: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for len(rw.ids()) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := rw.ids()
+	cancel()
+	<-done
+	if len(got) != 1 || got[0] != live.ID {
+		t.Fatalf("expected live-only stream to deliver [%s] despite pre-connection claim, got %v", live.ID, got)
+	}
+}

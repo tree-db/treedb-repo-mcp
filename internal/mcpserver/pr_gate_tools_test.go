@@ -1053,3 +1053,151 @@ func TestPRGateMCPTool_Primary403And429DoNotPauseGovernorAnd403AbuseDoes(t *test
 		})
 	}
 }
+
+type failingMCPHTTPWriter struct {
+	header     http.Header
+	status     int
+	failWrite  bool
+	failFlush  bool
+	buf        bytes.Buffer
+}
+
+func (f *failingMCPHTTPWriter) Header() http.Header {
+	if f.header == nil {
+		f.header = make(http.Header)
+	}
+	return f.header
+}
+func (f *failingMCPHTTPWriter) WriteHeader(code int) { f.status = code }
+func (f *failingMCPHTTPWriter) Write(p []byte) (int, error) {
+	if f.failWrite {
+		return 0, http.ErrAbortHandler
+	}
+	return f.buf.Write(p)
+}
+func (f *failingMCPHTTPWriter) Flush() {}
+func (f *failingMCPHTTPWriter) FlushError() error {
+	if f.failFlush {
+		return http.ErrAbortHandler
+	}
+	return nil
+}
+
+type failingStdioWriter struct{}
+
+func (failingStdioWriter) Write([]byte) (int, error) { return 0, http.ErrAbortHandler }
+
+func TestServeHTTP_AndServeStdio_WaitWriteFailureRollsBackClaim(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		RepoDir:       tmp,
+		DataDir:       filepath.Join(tmp, "db"),
+		GitHubRepo:    "tree-db/treedb-repo-mcp",
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	srv := mcpserver.New(st, nil)
+
+	ctx := context.Background()
+	const agentID = "agent-mcp-wf"
+	const sessID = "session-mcp-wf-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	sendViaMCP := func(subject, body string) string {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "agent_message",
+				"arguments": map[string]any{
+					"action":        "send",
+					"from_agent_id": "sender-mwf",
+					"to_agent_id":   agentID,
+					"repo":          repo,
+					"subject":       subject,
+					"body":          body,
+				},
+			},
+		})
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("sendViaMCP status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var env struct {
+			Result struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || len(env.Result.Content) == 0 {
+			t.Fatalf("decode sendViaMCP envelope: err=%v body=%s", err, rec.Body.String())
+		}
+		var sent coord.MessageRecord
+		if err := json.Unmarshal([]byte(env.Result.Content[0].Text), &sent); err != nil {
+			t.Fatalf("decode sent message: err=%v text=%s", err, env.Result.Content[0].Text)
+		}
+		return sent.ID
+	}
+
+	seedID := sendViaMCP("seed", "seed")
+	time.Sleep(2 * time.Millisecond)
+	msgID := sendViaMCP("m1", "m1")
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "agent_message",
+			"arguments": map[string]any{
+				"action":      "wait",
+				"agent_id":    agentID,
+				"session_id":  sessID,
+				"repo":        repo,
+				"after_id":    seedID,
+				"timeout_sec": 1,
+				"limit":       1,
+			},
+		},
+	})
+
+	// 1. HTTP Write failure rolls back claim.
+	fwWrite := &failingMCPHTTPWriter{failWrite: true}
+	req1 := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(reqBody))
+	req1.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(fwWrite, req1)
+
+	// 2. HTTP FlushError failure rolls back claim.
+	fwFlush := &failingMCPHTTPWriter{failFlush: true}
+	req2 := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(reqBody))
+	req2.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(fwFlush, req2)
+
+	// 3. Stdio write failure rolls back claim.
+	if err := srv.ServeStdio(ctx, bytes.NewReader(append(append([]byte{}, reqBody...), '\n')), failingStdioWriter{}); err == nil {
+		t.Fatal("expected ServeStdio write error")
+	}
+
+	// 4. Subsequent successful HTTP wait with the exact same cursor MUST receive msg.
+	rec := httptest.NewRecorder()
+	req4 := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(reqBody))
+	req4.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(rec, req4)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on retry MCP wait, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), msgID) {
+		t.Fatalf("expected retry MCP wait response to contain %s, got %s", msgID, rec.Body.String())
+	}
+}

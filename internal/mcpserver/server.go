@@ -597,9 +597,64 @@ type toolCallResult struct {
 	IsError bool          `json:"isError,omitempty"`
 }
 
+type pendingDeliveryCommitKey struct{}
+
+type pendingDeliveryCommitter struct {
+	mu      sync.Mutex
+	handles []*coord.DeliveryBatchHandle
+}
+
+func (p *pendingDeliveryCommitter) Add(h *coord.DeliveryBatchHandle) {
+	if p == nil || h == nil {
+		return
+	}
+	p.mu.Lock()
+	p.handles = append(p.handles, h)
+	p.mu.Unlock()
+}
+
+func (p *pendingDeliveryCommitter) Commit() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	hs := p.handles
+	p.handles = nil
+	p.mu.Unlock()
+	for _, h := range hs {
+		h.Commit()
+	}
+}
+
+func (p *pendingDeliveryCommitter) Rollback() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	hs := p.handles
+	p.handles = nil
+	p.mu.Unlock()
+	for _, h := range hs {
+		h.Rollback()
+	}
+}
+
+func withPendingDeliveryCommitter(ctx context.Context) (context.Context, *pendingDeliveryCommitter) {
+	if existing, ok := ctx.Value(pendingDeliveryCommitKey{}).(*pendingDeliveryCommitter); ok && existing != nil {
+		return ctx, existing
+	}
+	p := &pendingDeliveryCommitter{}
+	return context.WithValue(ctx, pendingDeliveryCommitKey{}, p), p
+}
+
 // HandleMessage processes one JSON-RPC 2.0 request. Returns (nil, nil) for
 // notifications (requests with no "id" field) that require no response.
 func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) {
+	var localCommitter *pendingDeliveryCommitter
+	if existing, _ := ctx.Value(pendingDeliveryCommitKey{}).(*pendingDeliveryCommitter); existing == nil {
+		ctx, localCommitter = withPendingDeliveryCommitter(ctx)
+		defer localCommitter.Rollback()
+	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, nil
@@ -718,7 +773,14 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 		Result:  result,
 		Error:   rErr,
 	}
-	return jsoncodec.Marshal(resp)
+	out, err := jsoncodec.Marshal(resp)
+	if err != nil {
+		return nil, err
+	}
+	if localCommitter != nil && ctx.Err() == nil {
+		localCommitter.Commit()
+	}
+	return out, nil
 }
 
 func (s *Server) serverInstructions() string {
@@ -1451,7 +1513,11 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				return toolRes
 			}
 			if claimHandle != nil {
-				claimHandle.Commit()
+				if committer, ok := ctx.Value(pendingDeliveryCommitKey{}).(*pendingDeliveryCommitter); ok && committer != nil {
+					committer.Add(claimHandle)
+				} else {
+					claimHandle.Commit()
+				}
 			}
 			return toolRes
 		default:
@@ -3267,6 +3333,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else if sid != "" && aid != "" {
 		s.rebindExistingSessionPushUnlocked(sid, aid, hst)
 	}
+	reqCtx, deliveryCommitter := withPendingDeliveryCommitter(reqCtx)
+	defer deliveryCommitter.Rollback()
 	resp, err := s.HandleMessage(reqCtx, body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -3282,8 +3350,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(resp)
-	_, _ = w.Write([]byte("\n"))
+	if reqCtx.Err() != nil {
+		return
+	}
+	if _, wErr := w.Write(resp); wErr != nil {
+		return
+	}
+	if _, wErr := w.Write([]byte("\n")); wErr != nil {
+		return
+	}
+	if f, ok := w.(interface{ Flush() error }); ok {
+		if fErr := f.Flush(); fErr != nil {
+			return
+		}
+	} else if fErr := http.NewResponseController(w).Flush(); fErr != nil && !errors.Is(fErr, http.ErrNotSupported) {
+		return
+	}
+	if reqCtx.Err() != nil {
+		return
+	}
+	deliveryCommitter.Commit()
 }
 
 // ServeStdio serves newline-delimited MCP JSON-RPC directly from in to out.
@@ -3298,16 +3384,25 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 		if len(line) == 0 {
 			continue
 		}
-		resp, err := s.HandleMessage(ctx, line)
+		msgCtx, deliveryCommitter := withPendingDeliveryCommitter(ctx)
+		resp, err := s.HandleMessage(msgCtx, line)
 		if err != nil {
+			deliveryCommitter.Rollback()
 			return err
 		}
 		if len(resp) == 0 {
+			deliveryCommitter.Rollback()
 			continue
 		}
+		if msgCtx.Err() != nil {
+			deliveryCommitter.Rollback()
+			return msgCtx.Err()
+		}
 		if _, err := out.Write(append(resp, '\n')); err != nil {
+			deliveryCommitter.Rollback()
 			return err
 		}
+		deliveryCommitter.Commit()
 	}
 	return scanner.Err()
 }

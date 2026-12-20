@@ -267,7 +267,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		return lastEventID
 	}
 	claimAndWrite := func(m coord.MessageRecord, rollbackGen uint64, allowAlreadyDelivered bool) (<-chan struct{}, bool, bool) {
-		claimed, claimHandle, waitCh, stale, cErr := coordSvc.ClaimMessageForSessionAfterGenReplayForRepo(r.Context(), agentID, sessionID, m.ID, lastEventID, repo, rollbackGen, allowAlreadyDelivered, transport)
+		claimed, claimHandle, waitCh, stale, cErr := coordSvc.ClaimMessageForSessionAfterGenReplayForRepo(r.Context(), agentID, sessionID, m.ID, effectiveScanAfter(), repo, rollbackGen, allowAlreadyDelivered, transport)
 		if cErr != nil {
 			return nil, false, false
 		}
