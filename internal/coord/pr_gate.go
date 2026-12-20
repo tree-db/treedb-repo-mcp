@@ -1137,7 +1137,7 @@ func (w *PRGateWatcher) deliverImmediate(ctx context.Context, items []prGatePend
 		}
 		if err := w.deliverNotificationItem(ctx, sendFn, &item); err != nil {
 			item.attempts++
-			if item.attempts < maxPRGateNotifyAttempts && item.expiresAt > nowUnix {
+			if item.attempts < maxPRGateNotifyAttempts {
 				failed = append(failed, item)
 			}
 			w.logf("[pr-gate] notify %s (session=%s) attempt %d failed: %v", item.sub.AgentID, item.sub.SessionID, item.attempts, err)
@@ -1263,10 +1263,49 @@ func (w *PRGateWatcher) pendingKey(item prGatePendingItem) prGatePendingKey {
 	}
 }
 
+func (w *PRGateWatcher) syncPendingExpiryLocked(item *prGatePendingItem) {
+	if item.terminal {
+		return
+	}
+	entry, ok := w.watches[item.key]
+	if !ok {
+		return
+	}
+	sessLow := strings.ToLower(item.sub.SessionID)
+	if sessLow != "" {
+		if item.sessionEpoch == 0 || entry.sessionEpochs[sessLow] == item.sessionEpoch {
+			var maxSubExp int64
+			found := false
+			for osk, osub := range entry.subscribers {
+				if osk.sessionLower == sessLow {
+					found = true
+					if osub.ExpiresAt > maxSubExp {
+						maxSubExp = osub.ExpiresAt
+					}
+				}
+			}
+			if found {
+				item.expiresAt = maxSubExp
+			}
+		}
+		return
+	}
+	sk := prGateSubscriberKey{
+		agentLower:   strings.ToLower(item.sub.AgentID),
+		sessionLower: "",
+	}
+	if sub, subOK := entry.subscribers[sk]; subOK && (item.subGen == 0 || entry.subGens[sk] == item.subGen) {
+		item.expiresAt = sub.ExpiresAt
+	}
+}
+
 func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 	if !w.isActiveNonterminalSubLocked(item) {
 		return
 	}
+	// Reconcile expiresAt against the currently active matching subscription so
+	// a Watch renewal landing while delivery is in flight is preserved.
+	w.syncPendingExpiryLocked(&item)
 	nowUnix := w.nowLocked().Unix()
 	if item.expiresAt <= nowUnix || item.attempts >= maxPRGateNotifyAttempts {
 		return
@@ -1382,36 +1421,7 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 		if item.expiresAt <= nowUnix || item.attempts >= maxPRGateNotifyAttempts {
 			continue
 		}
-		if !item.terminal {
-			if entry, ok := w.watches[item.key]; ok {
-				sessLow := strings.ToLower(item.sub.SessionID)
-				if sessLow != "" {
-					if item.sessionEpoch == 0 || entry.sessionEpochs[sessLow] == item.sessionEpoch {
-						var maxSubExp int64
-						found := false
-						for osk, osub := range entry.subscribers {
-							if osk.sessionLower == sessLow {
-								found = true
-								if osub.ExpiresAt > maxSubExp {
-									maxSubExp = osub.ExpiresAt
-								}
-							}
-						}
-						if found {
-							item.expiresAt = maxSubExp
-						}
-					}
-				} else {
-					sk := prGateSubscriberKey{
-						agentLower:   strings.ToLower(item.sub.AgentID),
-						sessionLower: "",
-					}
-					if sub, subOK := entry.subscribers[sk]; subOK && (item.subGen == 0 || entry.subGens[sk] == item.subGen) {
-						item.expiresAt = sub.ExpiresAt
-					}
-				}
-			}
-		}
+		w.syncPendingExpiryLocked(&item)
 		if item.expiresAt > nowUnix {
 			if item.stateSeq == 0 || w.deliveredSeq[w.deliveryKey(item)] < item.stateSeq {
 				batch = append(batch, item)
@@ -1432,7 +1442,7 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 		}
 		if err := w.deliverNotificationItem(ctx, sendFn, &item); err != nil {
 			item.attempts++
-			if item.attempts < maxPRGateNotifyAttempts && item.expiresAt > nowUnix {
+			if item.attempts < maxPRGateNotifyAttempts {
 				retry = append(retry, item)
 			}
 			w.logf("[pr-gate] notify %s (session=%s) attempt %d failed: %v", item.sub.AgentID, item.sub.SessionID, item.attempts, err)
@@ -1649,6 +1659,19 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 				}
 				if !terminal {
 					continue
+				}
+				// Preserve prior valid sub-field values when a failed field-level
+				// query left empty/zero nodes on a definitive terminal transition.
+				if st.UnresolvedThreadsIncomplete && st.UnresolvedThreads == 0 && entry.lastState.UnresolvedThreads > 0 {
+					st.UnresolvedThreads = entry.lastState.UnresolvedThreads
+				}
+				if st.ChecksIncomplete && len(st.FailedChecks) == 0 && len(st.PendingChecks) == 0 &&
+					(len(entry.lastState.FailedChecks) > 0 || len(entry.lastState.PendingChecks) > 0) {
+					st.FailedChecks = append([]string(nil), entry.lastState.FailedChecks...)
+					st.PendingChecks = append([]string(nil), entry.lastState.PendingChecks...)
+					if st.RollupState == "" || st.RollupState == "NONE" {
+						st.RollupState = entry.lastState.RollupState
+					}
 				}
 			}
 			// Do not falsely transition a known current-head Codex state to "none"
@@ -2172,6 +2195,13 @@ func (w *PRGateWatcher) executeBatchQuery(
 		failedTargets:  make(map[string]string),
 		commentsCaches: make(map[string]prGateCommentsCache),
 	}
+	const (
+		prGateFieldThreads uint8 = 1 << iota
+		prGateFieldChecks
+		prGateFieldComments
+		prGateFieldAll = prGateFieldThreads | prGateFieldChecks | prGateFieldComments
+	)
+	failedFields := make(map[string]uint8)
 	for _, ge := range gqlErrors {
 		low := strings.ToLower(ge.message)
 		if strings.EqualFold(ge.errType, "RATE_LIMITED") || strings.Contains(low, "rate limit") || strings.Contains(low, "secondary rate") {
@@ -2179,9 +2209,21 @@ func (w *PRGateWatcher) executeBatchQuery(
 		}
 		if len(ge.path) >= 2 {
 			ra, pa := ge.path[0], ge.path[1]
+			fieldMask := prGateFieldAll
+			if len(ge.path) >= 3 {
+				switch ge.path[2] {
+				case "reviewThreads":
+					fieldMask = prGateFieldThreads
+				case "comments":
+					fieldMask = prGateFieldComments
+				case "commits", "statusCheckRollup":
+					fieldMask = prGateFieldChecks
+				}
+			}
 			for _, a := range aliases {
 				if a.repoAlias == ra && a.prAlias == pa {
 					res.failedTargets[a.target.key] = ge.message
+					failedFields[a.target.key] |= fieldMask
 				}
 			}
 		} else if len(ge.path) == 1 {
@@ -2190,6 +2232,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 			for _, a := range aliases {
 				if a.repoAlias == ra {
 					res.failedTargets[a.target.key] = ge.message
+					failedFields[a.target.key] |= prGateFieldAll
 					matched = true
 				}
 			}
@@ -2220,6 +2263,17 @@ func (w *PRGateWatcher) executeBatchQuery(
 	// an earlier pagination failure never leaves later truncated connections looking complete.
 	for i := range states {
 		p := pages[i]
+		if mask := failedFields[p.target.key]; mask != 0 {
+			if mask&prGateFieldThreads != 0 {
+				states[i].UnresolvedThreadsIncomplete = true
+			}
+			if mask&prGateFieldChecks != 0 {
+				states[i].ChecksIncomplete = true
+			}
+			if mask&prGateFieldComments != 0 {
+				states[i].CodexReviewStateIncomplete = true
+			}
+		}
 		if p.commitOIDMismatch {
 			states[i].ChecksIncomplete = true
 			res.failedTargets[p.target.key] = "commit oid mismatch against headRefOid on initial page"

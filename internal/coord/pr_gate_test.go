@@ -5260,3 +5260,149 @@ func TestPRGateWatcher_ExistingOpenWatchNotifiesMergedDespiteCommentPaginationFa
 		t.Fatalf("expected watch deleted after terminal MERGED notification, got %d", w.List("").Count)
 	}
 }
+
+func TestPRGateWatcher_InFlightDeliveryRenewalExtendsRetryTTL(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 10, 8, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	var delivered atomic.Int32
+
+	w := NewPRGateWatcher(svc, PRGateConfig{NowFn: nowFn})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, _ string) error {
+		if shouldFail.Load() {
+			select {
+			case <-entered:
+			default:
+				close(entered)
+			}
+			<-release
+			return errors.New("transient notify failure")
+		}
+		delivered.Add(1)
+		return nil
+	}
+
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1011, AgentID: "agent-ir", SessionID: "session-ir-0001", TTLSec: 60})
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1011"]
+	sub := PRGateSubscriber{AgentID: "agent-ir", SessionID: "session-ir-0001", ExpiresAt: curNow.Unix() + 60}
+	items := w.makePendingItems(curNow, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 1011, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{sub}, false)
+	w.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.deliverImmediate(ctx, items)
+	}()
+	<-entered
+
+	// Renew watch TTL to 3600s while delivery is in flight; original 60s expires before failure returns!
+	if _, err := w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1011, AgentID: "agent-ir", SessionID: "session-ir-0001", TTLSec: 3600}); err != nil {
+		t.Fatalf("Watch renew: %v", err)
+	}
+	nowMu.Lock()
+	curNow = curNow.Add(61 * time.Second)
+	nowMu.Unlock()
+	close(release)
+	<-done
+
+	// enqueueRetryItemLocked MUST reconcile expiresAt against the renewed 3600s sub and retain the retry!
+	shouldFail.Store(false)
+	w.flushPendingNotifications(ctx)
+	if delivered.Load() != 1 {
+		t.Fatalf("expected retry preserved by in-flight Watch renewal to deliver, got %d", delivered.Load())
+	}
+}
+
+func TestPRGateWatcher_MergedWithFieldLevelReviewThreadsErrorPreservesCountAndFlagsIncomplete(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var merged atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if !merged.Load() {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     1012,
+							"state":      "OPEN",
+							"headRefOid": "1111111111111111111111111111111111111111",
+							"reviewThreads": map[string]any{
+								"totalCount": 2,
+								"nodes":      []map[string]any{{"isResolved": false}, {"isResolved": false}},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Poll 2: PR is MERGED, but reviewThreads returned a field-level GraphQL error with empty nodes.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"errors": []map[string]any{
+				{"message": "reviewThreads temporarily failed", "path": []string{"r0", "p0", "reviewThreads"}},
+			},
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":        1012,
+						"state":         "MERGED",
+						"headRefOid":    "1111111111111111111111111111111111111111",
+						"reviewThreads": nil,
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var gotBody string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		gotBody = body
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1012, AgentID: "agent-fl", SessionID: "session-fl-0001"})
+
+	// Poll 1: establishes OPEN baseline with 2 unresolved threads.
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	// Poll 2: MERGED with field-level reviewThreads error -> MUST emit MERGED with unresolved_threads_incomplete=true,
+	// unresolved_threads=2, and NO bogus unresolved_threads_changed:2->0.
+	merged.Store(true)
+	_ = w.PollOnce(ctx)
+	if !strings.Contains(gotBody, "state_changed:MERGED") {
+		t.Fatalf("expected state_changed:MERGED, got %q", gotBody)
+	}
+	if !strings.Contains(gotBody, `"unresolved_threads_incomplete":true`) {
+		t.Fatalf("expected unresolved_threads_incomplete=true, got %q", gotBody)
+	}
+	if strings.Contains(gotBody, "unresolved_threads_changed:2->0") {
+		t.Fatalf("must not emit bogus unresolved_threads_changed:2->0, got %q", gotBody)
+	}
+	if !strings.Contains(gotBody, `"unresolved_threads":2`) {
+		t.Fatalf("expected preserved unresolved_threads=2, got %q", gotBody)
+	}
+}
