@@ -727,23 +727,52 @@ def build_backend_invocation(
     raise ValueError(f"unsupported backend: {backend}")
 
 
-def _parse_nonneg_int(val: Any) -> int | None:
+MAX_TOKEN_COUNT = 10**12  # Safe upper bound well below float64 exact integer precision (2**53) and pricing overflow.
+
+
+def _parse_nonneg_int(val: Any, *, max_value: int | None = MAX_TOKEN_COUNT) -> int | None:
     if isinstance(val, bool) or val is None:
         return None
     if isinstance(val, int):
-        return val if val >= 0 else None
+        if val < 0:
+            return None
+        if max_value is not None and val > max_value:
+            return None
+        return val
     if isinstance(val, float):
         if math.isfinite(val) and val >= 0.0 and val.is_integer():
+            if max_value is not None and val > float(max_value):
+                return None
             return int(val)
         return None
     if isinstance(val, str):
         s = val.strip()
         if s.isascii() and s.isdigit():
+            stripped = s.lstrip("0") or "0"
+            if max_value is not None and len(stripped) > len(str(max_value)):
+                return None
             try:
-                return int(s)
+                parsed = int(stripped)
             except (ValueError, OverflowError):
                 return None
+            if max_value is not None and parsed > max_value:
+                return None
+            return parsed
     return None
+
+
+def _parse_optional_token_counter(usage: dict[str, Any], key: str) -> tuple[int | None, bool]:
+    """Return `(value_or_none, is_invalid)` for a token counter field in `usage`.
+
+    Distinguishes absent/null counters `(None, False)` from present-but-malformed
+    or out-of-range counters `(None, True)`.
+    """
+    if key not in usage or usage[key] is None:
+        return None, False
+    parsed = _parse_nonneg_int(usage[key], max_value=MAX_TOKEN_COUNT)
+    if parsed is None:
+        return None, True
+    return parsed, False
 
 
 def _parse_nonneg_float(val: Any) -> float | None:
@@ -875,15 +904,25 @@ def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
 
     raw_usage = outer.get("usage")
     usage = raw_usage if isinstance(raw_usage, dict) else {}
-    in_tok = _parse_nonneg_int(usage.get("input_tokens")) or 0
-    out_tok = _parse_nonneg_int(usage.get("output_tokens")) or 0
-    think_tok = _parse_nonneg_int(usage.get("thinking_tokens")) or 0
-    cache_tok = _parse_nonneg_int(usage.get("cache_read_tokens")) or 0
-    total_tok_opt = _parse_nonneg_int(usage.get("total_tokens"))
+    in_opt, in_bad = _parse_optional_token_counter(usage, "input_tokens")
+    out_opt, out_bad = _parse_optional_token_counter(usage, "output_tokens")
+    think_opt, think_bad = _parse_optional_token_counter(usage, "thinking_tokens")
+    cache_opt, cache_bad = _parse_optional_token_counter(usage, "cache_read_tokens")
+    total_tok_opt, total_bad = _parse_optional_token_counter(usage, "total_tokens")
+    saw_invalid_usage = in_bad or out_bad or think_bad or cache_bad or total_bad
+    in_tok = in_opt or 0
+    out_tok = out_opt or 0
+    think_tok = think_opt or 0
+    cache_tok = cache_opt or 0
     total_tok = (
         total_tok_opt if (total_tok_opt is not None and total_tok_opt > 0) else (in_tok + out_tok)
     )
-    token_usage_known = isinstance(raw_usage, dict) and total_tok > 0
+    if total_tok > MAX_TOKEN_COUNT:
+        saw_invalid_usage = True
+        in_tok = 0
+        out_tok = 0
+        total_tok = 0
+    token_usage_known = isinstance(raw_usage, dict) and not saw_invalid_usage and total_tok > 0
     ok_status = outer.get("status") == "SUCCESS"
     dur_sec = _parse_nonneg_float(outer.get("duration_seconds"))
     num_turns = _parse_nonneg_int(outer.get("num_turns")) or 1
@@ -990,14 +1029,20 @@ def _parse_claude_output(stdout: str, wall: float) -> dict[str, Any]:
 
     raw_usage = outer.get("usage")
     usage = raw_usage if isinstance(raw_usage, dict) else {}
-    in_tok = (
-        (_parse_nonneg_int(usage.get("input_tokens")) or 0)
-        + (_parse_nonneg_int(usage.get("cache_creation_input_tokens")) or 0)
-        + (_parse_nonneg_int(usage.get("cache_read_input_tokens")) or 0)
-    )
-    out_tok = _parse_nonneg_int(usage.get("output_tokens")) or 0
+    in_base, in_base_bad = _parse_optional_token_counter(usage, "input_tokens")
+    cache_create, cache_create_bad = _parse_optional_token_counter(usage, "cache_creation_input_tokens")
+    cache_read, cache_read_bad = _parse_optional_token_counter(usage, "cache_read_input_tokens")
+    out_opt, out_bad = _parse_optional_token_counter(usage, "output_tokens")
+    saw_invalid_usage = in_base_bad or cache_create_bad or cache_read_bad or out_bad
+    in_tok = (in_base or 0) + (cache_create or 0) + (cache_read or 0)
+    out_tok = out_opt or 0
     total_tok = in_tok + out_tok
-    token_usage_known = isinstance(raw_usage, dict) and total_tok > 0
+    if in_tok > MAX_TOKEN_COUNT or total_tok > MAX_TOKEN_COUNT:
+        saw_invalid_usage = True
+        in_tok = 0
+        out_tok = 0
+        total_tok = 0
+    token_usage_known = isinstance(raw_usage, dict) and not saw_invalid_usage and total_tok > 0
     cost_opt = _parse_nonneg_float(outer.get("total_cost_usd"))
     cost_usd = cost_opt if cost_opt is not None else 0.0
     cost_usage_known = cost_opt is not None and cost_opt > 0.0
@@ -1014,7 +1059,7 @@ def _parse_claude_output(stdout: str, wall: float) -> dict[str, Any]:
         "input_tokens": in_tok,
         "output_tokens": out_tok,
         "cost_usd": cost_usd,
-        "usage_unknown": not (token_usage_known or cost_usage_known),
+        "usage_unknown": saw_invalid_usage or not (token_usage_known or cost_usage_known),
         "token_usage_known": token_usage_known,
         "cost_usage_known": cost_usage_known,
         "num_turns": num_turns,
@@ -1048,6 +1093,7 @@ def _parse_codex_output(stdout: str, wall: float) -> dict[str, Any]:
     cached_tok = 0
     turns = 0
     saw_turn_completed_usage = False
+    saw_invalid_usage = False
     turn_failed_err = ""
     stream_err = ""
 
@@ -1077,14 +1123,18 @@ def _parse_codex_output(stdout: str, wall: float) -> dict[str, Any]:
             turns += 1
             raw_usage = ev.get("usage")
             if isinstance(raw_usage, dict):
-                in_opt = _parse_nonneg_int(raw_usage.get("input_tokens"))
-                out_opt = _parse_nonneg_int(raw_usage.get("output_tokens"))
-                cache_opt = _parse_nonneg_int(raw_usage.get("cached_input_tokens"))
+                in_opt, in_bad = _parse_optional_token_counter(raw_usage, "input_tokens")
+                out_opt, out_bad = _parse_optional_token_counter(raw_usage, "output_tokens")
+                cache_opt, cache_bad = _parse_optional_token_counter(raw_usage, "cached_input_tokens")
+                if in_bad or out_bad or cache_bad:
+                    saw_invalid_usage = True
                 if in_opt is not None or out_opt is not None:
                     saw_turn_completed_usage = True
                 in_tok += in_opt or 0
                 out_tok += out_opt or 0
                 cached_tok += cache_opt or 0
+                if in_tok > MAX_TOKEN_COUNT or out_tok > MAX_TOKEN_COUNT or (in_tok + out_tok) > MAX_TOKEN_COUNT:
+                    saw_invalid_usage = True
         elif ev_type in ("turn.failed", "error"):
             err_obj = ev.get("error")
             if isinstance(err_obj, dict) and err_obj.get("message"):
@@ -1104,7 +1154,13 @@ def _parse_codex_output(stdout: str, wall: float) -> dict[str, Any]:
     local_cnt = len(tool_calls) - mcp_cnt
     final_err = turn_failed_err or stream_err
     total_tok = in_tok + out_tok
-    token_usage_known = saw_turn_completed_usage and total_tok > 0
+    if in_tok > MAX_TOKEN_COUNT or out_tok > MAX_TOKEN_COUNT or total_tok > MAX_TOKEN_COUNT:
+        saw_invalid_usage = True
+        in_tok = 0
+        out_tok = 0
+        cached_tok = 0
+        total_tok = 0
+    token_usage_known = saw_turn_completed_usage and not saw_invalid_usage and total_tok > 0
     if final_err:
         return {
             "ok": False,
@@ -1224,7 +1280,18 @@ def run_backend_cli(
             parsed_cost = _parse_nonneg_float(parsed_err.get("cost_usd"))
             has_tok = (parsed_tok or 0) > 0
             has_cost = (parsed_cost or 0.0) > 0.0
-            has_usage = has_tok or (backend == "claude" and has_cost)
+            tok_known = (
+                bool(parsed_err["token_usage_known"]) and has_tok
+                if "token_usage_known" in parsed_err
+                else has_tok
+            )
+            cost_known = (
+                bool(parsed_err["cost_usage_known"]) and has_cost
+                if "cost_usage_known" in parsed_err
+                else (backend == "claude" and has_cost)
+            )
+            has_usage = tok_known or (backend == "claude" and cost_known)
+            usage_unknown = bool(parsed_err.get("usage_unknown")) or not has_usage
             detail = parsed_err.get("error") or stderr[-400:]
             return {
                 **parsed_err,
@@ -1232,9 +1299,9 @@ def run_backend_cli(
                 "error": f"{backend} rc={proc.returncode}: {detail}",
                 "raw_text": stdout,
                 "wall_seconds": round(wall, 2),
-                "usage_unknown": not has_usage,
-                "token_usage_known": bool(parsed_err.get("token_usage_known", has_tok)),
-                "cost_usage_known": bool(parsed_err.get("cost_usage_known", backend == "claude" and has_cost)),
+                "usage_unknown": usage_unknown,
+                "token_usage_known": tok_known,
+                "cost_usage_known": cost_known,
             }
 
         if backend == "agy":
@@ -1949,10 +2016,13 @@ def main(argv: list[str] | None = None) -> int:
 
     # Account for previously loaded prior_budget_charges under the active quota before appending new ones.
     for entry in prior_budget_charges:
+        p_tok_known, p_cost_known = _trial_usage_known_flags(entry)
         p_tok, p_cost, p_needs_stop = _trial_budget_charge(entry, str(entry.get("arm") or ""))
         cached_tokens += p_tok
         cached_cost_usd += p_cost
         if p_needs_stop:
+            entry.setdefault("token_usage_known", p_tok_known)
+            entry.setdefault("cost_usage_known", p_cost_known)
             entry["budget_charged_tokens"] = p_tok
             entry["budget_charged_cost_usd"] = float(p_cost)
             entry["usage_unknown"] = True
@@ -1972,6 +2042,7 @@ def main(argv: list[str] | None = None) -> int:
                 aid = str(prev_trial.get("attempt_id") or "").strip()
                 if aid and aid in seen_prior_attempt_ids:
                     continue
+                p_tok_known, p_cost_known = _trial_usage_known_flags(prev_trial)
                 p_tok, p_cost, p_needs_stop = _trial_budget_charge(prev_trial, arm_name)
                 if p_tok > 0 or p_cost > 0 or p_needs_stop:
                     p_entry: dict[str, Any] = {
@@ -1983,13 +2054,23 @@ def main(argv: list[str] | None = None) -> int:
                         "budget_charged_tokens": p_tok,
                         "budget_charged_cost_usd": float(p_cost),
                         "usage_unknown": bool(prev_trial.get("usage_unknown")) or p_needs_stop,
+                        "token_usage_known": (
+                            bool(prev_trial["token_usage_known"])
+                            if "token_usage_known" in prev_trial
+                            else p_tok_known
+                        ),
+                        "cost_usage_known": (
+                            bool(prev_trial["cost_usage_known"])
+                            if "cost_usage_known" in prev_trial
+                            else p_cost_known
+                        ),
                         "superseded": True,
                         "error": str(prev_trial.get("error") or ""),
                     }
-                    if "token_usage_known" in prev_trial:
-                        p_entry["token_usage_known"] = bool(prev_trial["token_usage_known"])
-                    if "cost_usage_known" in prev_trial:
-                        p_entry["cost_usage_known"] = bool(prev_trial["cost_usage_known"])
+                    for id_key in ("prompt_fp", "model", "reasoning_effort", "runner_bin", "treedb_bin_fp"):
+                        id_val = prev_trial.get(id_key)
+                        if id_val:
+                            p_entry[id_key] = str(id_val)
                     if aid:
                         seen_prior_attempt_ids.add(aid)
                     prior_budget_charges.append(p_entry)

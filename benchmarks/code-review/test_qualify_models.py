@@ -9,7 +9,9 @@ from __future__ import annotations
 import copy
 import io
 import json
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -3473,10 +3475,33 @@ class TestQualifyModelsScorecard(unittest.TestCase):
                     )
                 self.assertEqual(rc_ok, 0)
 
-        # 8. PRRT_kwDOV7_xSs7Gjhgj: guard numeric conversions against unicode digits & overflow.
+        # 8. PRRT_kwDOV7_xSs7Gjhgj / PRRT_kwDOV7_xSs7GkFqJ: guard numeric conversions against
+        #    unicode digits & overflow independently of PYTHONINTMAXSTRDIGITS.
         self.assertIsNone(rre._parse_nonneg_int("¹"))
+        self.assertIsNone(rre._parse_nonneg_int("9" * 400))
         self.assertIsNone(rre._parse_nonneg_int("9" * 5000))
+        self.assertIsNone(rre._parse_nonneg_int(10**400))
         self.assertEqual(rre._parse_nonneg_int("123"), 123)
+        self.assertEqual(rre._parse_nonneg_int("0" * 5000 + "123"), 123)
+        env_no_limit = dict(os.environ, PYTHONINTMAXSTRDIGITS="0")
+        sub_check = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; sys.path.insert(0, %r); import run_review_eval as rre; "
+                    "assert rre._parse_nonneg_int('9' * 5000) is None; "
+                    "assert rre._parse_nonneg_int('9' * 400) is None; "
+                    "assert rre._parse_nonneg_int('123') == 123"
+                )
+                % str(CODE_REVIEW_DIR),
+            ],
+            env=env_no_limit,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(sub_check.returncode, 0, msg=sub_check.stderr)
         self.assertIsNone(rre._parse_nonneg_float(10**400))
         self.assertEqual(rre._parse_nonneg_float("1.25"), 1.25)
 
@@ -3969,6 +3994,596 @@ class TestQualifyModelsScorecard(unittest.TestCase):
                 )
             self.assertEqual(rc_long, 0)
             self.assertTrue(long_out.exists())
+
+    def test_issue_630_remaining_parser_and_scorer_edge_cases(self) -> None:
+        # 1. PRRT_kwDOV7_xSs7GkNzl: present-but-malformed token counter alongside valid counter
+        #    must yield unknown usage (including on nonzero backend exit) and stop under quota.
+        mixed_codex_stdout = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "item.completed",
+                        "item": {"type": "agent_message", "text": '{"summary":"ok","findings":[]}'},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "turn.completed",
+                        "usage": {"input_tokens": "９００００", "output_tokens": 10},
+                    }
+                ),
+            ]
+        )
+        parsed_codex = rre._parse_codex_output(mixed_codex_stdout, 1.0)
+        self.assertFalse(parsed_codex["token_usage_known"])
+        self.assertTrue(parsed_codex["usage_unknown"])
+
+        class MixedExitProc:
+            returncode = 1
+
+            def communicate(self, timeout=None):
+                return (mixed_codex_stdout, "boom")
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 1
+
+        with mock.patch.object(rre.subprocess, "Popen", return_value=MixedExitProc()):
+            res_mixed = rre.run_backend_cli(
+                backend="codex", model="gpt-5", arm="arm0_diff_only", workdir=Path("."), prompt="hi"
+            )
+        self.assertFalse(res_mixed["ok"])
+        self.assertFalse(res_mixed["token_usage_known"])
+        self.assertTrue(res_mixed["usage_unknown"])
+
+        # Same check for agy and claude mixed valid/invalid counters.
+        agy_mixed = json.dumps(
+            {
+                "status": "SUCCESS",
+                "response": "{}",
+                "usage": {"input_tokens": "９００００", "output_tokens": 10, "total_tokens": 10},
+            }
+        )
+        parsed_agy = rre._parse_agy_output(agy_mixed, 1.0)
+        self.assertFalse(parsed_agy["token_usage_known"])
+        self.assertTrue(parsed_agy["usage_unknown"])
+
+        claude_mixed = json.dumps(
+            {
+                "is_error": False,
+                "result": "{}",
+                "usage": {"input_tokens": "９００００", "output_tokens": 10},
+                "total_cost_usd": 0.0,
+            }
+        )
+        parsed_claude = rre._parse_claude_output(claude_mixed, 1.0)
+        self.assertFalse(parsed_claude["token_usage_known"])
+        self.assertTrue(parsed_claude["usage_unknown"])
+
+        # Under active quota, a mixed invalid-counter trial must reserve and stop before task 2.
+        with tempfile.TemporaryDirectory(prefix="issue630_mixed_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=2)
+            out_path = td_path / "mixed.json"
+            calls: list[str] = []
+
+            def run_mixed(**kw):
+                calls.append(kw["task"]["task_id"])
+                return {
+                    "attempt_id": f"att-{len(calls)}",
+                    "task": kw["task"],
+                    "arm": kw["arm"],
+                    "backend": kw["backend"],
+                    "model": kw["model"],
+                    "ok": False,
+                    "error": "rc=1",
+                    "findings": [],
+                    "wall_seconds": 1.0,
+                    "total_tokens": parsed_codex["total_tokens"],
+                    "input_tokens": parsed_codex["input_tokens"],
+                    "output_tokens": parsed_codex["output_tokens"],
+                    "usage_unknown": parsed_codex["usage_unknown"],
+                    "token_usage_known": parsed_codex["token_usage_known"],
+                    "cost_usage_known": parsed_codex["cost_usage_known"],
+                }
+
+            with mock.patch.object(rre, "run_single_trial", side_effect=run_mixed), redirect_stdout(io.StringIO()):
+                rc = rre.main(
+                    [
+                        "--manifest", str(manifest_path),
+                        "--arms", "arm6_layered_ci_complement",
+                        "--treedb-bin", "",
+                        "--backend", "codex",
+                        "--model", "gpt-5",
+                        "--max-prs", "2",
+                        "--max-total-tokens", "500000",
+                        "--est-tokens-per-trial", "25000",
+                        "--out", str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertEqual(len(calls), 1)
+            saved = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["budget_summary"]["reserved_tokens"], 25000)
+
+        # 2. PRRT_kwDOV7_xSs7GkNzn / PRRT_kwDOV7_xSs7GkXmJ: 400-digit ASCII input_tokens must not
+        #    overflow estimate_trial_cost_usd and must persist an unknown-usage checkpoint.
+        huge_codex_stdout = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "item.completed",
+                        "item": {"type": "agent_message", "text": '{"summary":"ok","findings":[]}'},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "turn.completed",
+                        "usage": {"input_tokens": "9" * 400, "output_tokens": 10},
+                    }
+                ),
+            ]
+        )
+        parsed_huge = rre._parse_codex_output(huge_codex_stdout, 1.0)
+        self.assertFalse(parsed_huge["token_usage_known"])
+        self.assertTrue(parsed_huge["usage_unknown"])
+        self.assertEqual(parsed_huge["input_tokens"], 0)
+        # Also verify oversized raw int fails closed.
+        parsed_huge_int = rre._parse_agy_output(
+            json.dumps({"status": "SUCCESS", "response": "{}", "usage": {"input_tokens": 10**400, "output_tokens": 5}}),
+            1.0,
+        )
+        self.assertFalse(parsed_huge_int["token_usage_known"])
+        self.assertTrue(parsed_huge_int["usage_unknown"])
+
+        with tempfile.TemporaryDirectory(prefix="issue630_huge400_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=2)
+            out_path = td_path / "huge400.json"
+
+            def run_huge(**kw):
+                return {
+                    "attempt_id": "att-huge-400",
+                    "task": kw["task"],
+                    "arm": kw["arm"],
+                    "backend": kw["backend"],
+                    "model": kw["model"],
+                    "ok": True,
+                    "error": "",
+                    "findings": [],
+                    "wall_seconds": 1.0,
+                    "total_tokens": parsed_huge["total_tokens"],
+                    "input_tokens": parsed_huge["input_tokens"],
+                    "output_tokens": parsed_huge["output_tokens"],
+                    "usage_unknown": parsed_huge["usage_unknown"],
+                    "token_usage_known": parsed_huge["token_usage_known"],
+                    "cost_usage_known": parsed_huge["cost_usage_known"],
+                }
+
+            with mock.patch.object(rre, "run_single_trial", side_effect=run_huge), redirect_stdout(io.StringIO()):
+                rc_huge = rre.main(
+                    [
+                        "--manifest", str(manifest_path),
+                        "--arms", "arm6_layered_ci_complement",
+                        "--treedb-bin", "",
+                        "--backend", "codex",
+                        "--model", "gpt-5",
+                        "--max-prs", "2",
+                        "--max-cost-usd", "5.0",
+                        "--est-tokens-per-trial", "20000",
+                        "--out", str(out_path),
+                    ]
+                )
+            self.assertEqual(rc_huge, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertTrue(out_path.exists())
+            saved_huge = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_huge["budget_summary"]["unknown_usage_trials"], 1)
+            self.assertEqual(saved_huge["budget_summary"]["reserved_tokens"], 20000)
+
+        # 3. PRRT_kwDOV7_xSs7GkXmI: legacy cost-only prior charge keeps cost_usage_known=True
+        #    when switching from --max-total-tokens to --max-cost-usd across two resumes.
+        with tempfile.TemporaryDirectory(prefix="issue630_cost_only_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=1)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            out_path = td_path / "cost_only.json"
+            out_path.write_text(
+                json.dumps(
+                    {
+                        "run_id": "r0",
+                        "manifest": str(manifest_path),
+                        "backend": "claude",
+                        "model": "claude-sonnet",
+                        "prior_budget_charges": [
+                            {
+                                "attempt_id": "legacy-cost-1",
+                                "arm": "arm6_layered_ci_complement",
+                                "task_id": manifest["tasks"][0]["task_id"],
+                                "ok": False,
+                                "budget_charged_tokens": 0,
+                                "budget_charged_cost_usd": 0.30,
+                                "usage_unknown": False,
+                            }
+                        ],
+                        "arms": {"arm6_layered_ci_complement": []},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            calls: list[str] = []
+
+            def succeed_claude(**kw):
+                calls.append(kw["task"]["task_id"])
+                return {
+                    "attempt_id": "att-ok-2",
+                    "task": kw["task"],
+                    "arm": kw["arm"],
+                    "backend": kw["backend"],
+                    "model": kw["model"],
+                    "prompt_fp": rre.prompt_template_fingerprint(kw["arm"]),
+                    "ok": True,
+                    "error": "",
+                    "findings": [],
+                    "wall_seconds": 1.0,
+                    "total_tokens": 1000,
+                    "input_tokens": 800,
+                    "output_tokens": 200,
+                    "cost_usd": 0.05,
+                    "token_usage_known": True,
+                    "cost_usage_known": True,
+                }
+
+            # Resume 1 with token cap stops and records inferred usage-known flags.
+            with mock.patch.object(rre, "run_single_trial", side_effect=succeed_claude), redirect_stdout(io.StringIO()):
+                rc_tok = rre.main(
+                    [
+                        "--manifest", str(manifest_path),
+                        "--arms", "arm6_layered_ci_complement",
+                        "--treedb-bin", "",
+                        "--backend", "claude",
+                        "--model", "claude-sonnet",
+                        "--max-total-tokens", "200000",
+                        "--est-tokens-per-trial", "50000",
+                        "--resume",
+                        "--out", str(out_path),
+                    ]
+                )
+            self.assertEqual(rc_tok, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertEqual(calls, [])
+            cp1 = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertIs(cp1["prior_budget_charges"][0]["token_usage_known"], False)
+            self.assertIs(cp1["prior_budget_charges"][0]["cost_usage_known"], True)
+
+            # Resume 2 with cost-only cap must proceed using the recorded $0.30 charge.
+            with mock.patch.object(rre, "run_single_trial", side_effect=succeed_claude), redirect_stdout(io.StringIO()):
+                rc_cost = rre.main(
+                    [
+                        "--manifest", str(manifest_path),
+                        "--arms", "arm6_layered_ci_complement",
+                        "--treedb-bin", "",
+                        "--backend", "claude",
+                        "--model", "claude-sonnet",
+                        "--max-cost-usd", "10",
+                        "--resume",
+                        "--out", str(out_path),
+                    ]
+                )
+            self.assertEqual(rc_cost, 0)
+            self.assertEqual(calls, [manifest["tasks"][0]["task_id"]])
+            cp2 = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(cp2["budget_summary"]["cached_cost_usd"], 0.30, places=6)
+
+            # Same guarantee when a legacy cost-only *trial* in arms is moved into prior_budget_charges.
+            out_trial = td_path / "cost_only_trial.json"
+            out_trial.write_text(
+                json.dumps(
+                    {
+                        "run_id": "r-trial-0",
+                        "manifest": str(manifest_path),
+                        "backend": "claude",
+                        "model": "claude-sonnet",
+                        "arms": {
+                            "arm6_layered_ci_complement": [
+                                {
+                                    "attempt_id": "legacy-trial-cost-1",
+                                    "run_id": "r-trial-0",
+                                    "arm": "arm6_layered_ci_complement",
+                                    "backend": "claude",
+                                    "model": "claude-sonnet",
+                                    "task": manifest["tasks"][0],
+                                    "ok": False,
+                                    "total_tokens": 0,
+                                    "cost_usd": 0.30,
+                                    "usage_unknown": False,
+                                    "findings": [],
+                                }
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            calls.clear()
+            with mock.patch.object(rre, "run_single_trial", side_effect=succeed_claude), redirect_stdout(io.StringIO()):
+                rc_t1 = rre.main(
+                    [
+                        "--manifest", str(manifest_path),
+                        "--arms", "arm6_layered_ci_complement",
+                        "--treedb-bin", "",
+                        "--backend", "claude",
+                        "--model", "claude-sonnet",
+                        "--max-total-tokens", "200000",
+                        "--est-tokens-per-trial", "50000",
+                        "--resume",
+                        "--out", str(out_trial),
+                    ]
+                )
+            self.assertEqual(rc_t1, rre.BUDGET_STOP_EXIT_CODE)
+            self.assertEqual(calls, [])
+            cpt1 = json.loads(out_trial.read_text(encoding="utf-8"))
+            self.assertIs(cpt1["prior_budget_charges"][0]["token_usage_known"], False)
+            self.assertIs(cpt1["prior_budget_charges"][0]["cost_usage_known"], True)
+            with mock.patch.object(rre, "run_single_trial", side_effect=succeed_claude), redirect_stdout(io.StringIO()):
+                rc_t2 = rre.main(
+                    [
+                        "--manifest", str(manifest_path),
+                        "--arms", "arm6_layered_ci_complement",
+                        "--treedb-bin", "",
+                        "--backend", "claude",
+                        "--model", "claude-sonnet",
+                        "--max-cost-usd", "10",
+                        "--resume",
+                        "--out", str(out_trial),
+                    ]
+                )
+            self.assertEqual(rc_t2, 0)
+            self.assertEqual(calls, [manifest["tasks"][0]["task_id"]])
+            cpt2 = json.loads(out_trial.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(cpt2["budget_summary"]["cached_cost_usd"], 0.30, places=6)
+
+        # 4. PRRT_kwDOV7_xSs7GkFpw: reject explicit defender_skipped: null while allowing omitted key.
+        fp_null, tp_null = qm._extract_valid_defender_counts(
+            {"defender_skipped": None, "false_positive_drafts": 1, "false_positive_kept": 0},
+            is_clean=True,
+            findings_count=0,
+        )
+        self.assertIsNone(fp_null)
+        self.assertIsNone(tp_null)
+        fp_omit, _ = qm._extract_valid_defender_counts(
+            {"false_positive_drafts": 1, "false_positive_kept": 0},
+            is_clean=True,
+            findings_count=0,
+        )
+        self.assertEqual(fp_omit, (1, 0))
+
+        # 5. PRRT_kwDOV7_xSs7GkFp1: title wording must not override an explicit production category.
+        self.assertFalse(
+            qm._is_missing_test_finding(
+                {
+                    "category": "bug",
+                    "title": "Missing test database credentials crash startup",
+                    "explanation": "Startup panics when test database credentials are absent.",
+                }
+            )
+        )
+        self.assertTrue(
+            qm._is_missing_test_finding(
+                {
+                    "category": "",
+                    "title": "Missing regression test for rollover fence",
+                    "explanation": "No test covers this.",
+                }
+            )
+        )
+        self.assertTrue(
+            qm._is_missing_test_finding(
+                {
+                    "category": "test_gap",
+                    "title": "Unrelated title",
+                    "explanation": "Add unit test.",
+                }
+            )
+        )
+        matched_prod, _ = qm._match_goldens_for_trial(
+            [
+                {
+                    "file": "app/startup.go",
+                    "category": "bug",
+                    "comment": "Missing test database credentials crash startup during initialization.",
+                }
+            ],
+            [
+                {
+                    "file": "app/startup.go",
+                    "category": "bug",
+                    "title": "Missing test database credentials crash startup",
+                    "explanation": "Startup crashes when test database credentials are missing during initialization.",
+                }
+            ],
+        )
+        self.assertEqual(matched_prod, {0})
+
+        # 6. PRRT_kwDOV7_xSs7GkFp3: keep original precision when merging prior charge.
+        merged_t = qm._merge_prior_charge_onto_trial(
+            {"attempt_id": "a1", "cost_usd": 0.01, "total_tokens": 100},
+            {"attempt_id": "a1", "budget_charged_cost_usd": 0.0100501, "budget_charged_tokens": 100},
+        )
+        self.assertEqual(merged_t["budget_charged_cost_usd"], 0.0100501)
+        self.assertEqual(round(merged_t["budget_charged_cost_usd"], 4), 0.0101)
+
+        # 7. PRRT_kwDOV7_xSs7GkFp7: superseded clean success with stale prompt_fp must NOT be
+        #    mixed into current-prompt metrics, while keeping its budget charge.
+        qual_manifest = json.loads((pc.DEFAULT_MANIFESTS_DIR / "qualify_n8.json").read_text(encoding="utf-8"))
+        clean_task = next(t for t in qual_manifest["tasks"] if t["is_clean"])
+        cp_old = {
+            "run_id": "run-old",
+            "model": "cand-x",
+            "reasoning_effort": "medium",
+            "arms": {
+                "arm6_layered_ci_complement": [
+                    {
+                        "attempt_id": "ok-old-prompt",
+                        "run_id": "run-old",
+                        "task": clean_task,
+                        "prompt_fp": "fp-v1",
+                        "ok": True,
+                        "wall_seconds": 1.0,
+                        "total_tokens": 5000,
+                        "cost_usd": 0.05,
+                        "findings": [],
+                    }
+                ]
+            },
+        }
+        cp_new = {
+            "run_id": "run-new",
+            "resumed_from_run_id": "run-old",
+            "model": "cand-x",
+            "reasoning_effort": "medium",
+            "prior_budget_charges": [
+                {
+                    "attempt_id": "ok-old-prompt",
+                    "run_id": "run-old",
+                    "arm": "arm6_layered_ci_complement",
+                    "task_id": clean_task["task_id"],
+                    "prompt_fp": "fp-v1",
+                    "ok": True,
+                    "budget_charged_tokens": 5000,
+                    "budget_charged_cost_usd": 0.05,
+                }
+            ],
+            "arms": {
+                "arm6_layered_ci_complement": [
+                    {
+                        "attempt_id": "ok-new-prompt",
+                        "run_id": "run-new",
+                        "task": clean_task,
+                        "prompt_fp": "fp-v2",
+                        "ok": True,
+                        "wall_seconds": 1.0,
+                        "total_tokens": 6000,
+                        "cost_usd": 0.06,
+                        "findings": [{"title": "FP", "file": "a.go", "explanation": "bad"}],
+                    }
+                ]
+            },
+        }
+        rec_trials, rec_priors = qm.reconcile_checkpoint_payloads([cp_old, cp_new])
+        self.assertEqual([t["attempt_id"] for t in rec_trials], ["ok-new-prompt"])
+        self.assertEqual([p["attempt_id"] for p in rec_priors], ["ok-old-prompt"])
+        rep_fp = qm.score_qualification_trials(rec_trials, manifest=qual_manifest, prior_budget_charges=rec_priors)
+        self.assertEqual(rep_fp["scorecard"][0]["pass3"]["clean_pr_total"], 1)
+        self.assertEqual(rep_fp["scorecard"][0]["pass3"]["clean_pr_fp_rate"], 1.0)
+        self.assertEqual(rep_fp["budget_summary"]["total_tokens"], 11000)
+
+        # Also verify run_review_eval persists prompt_fp on superseded prior_budget_charges entries.
+        with tempfile.TemporaryDirectory(prefix="issue630_prompt_fp_") as td:
+            td_path = Path(td)
+            manifest_path = _make_sample_manifest(td_path, count=1)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            out_path = td_path / "pfp.json"
+            out_path.write_text(
+                json.dumps(
+                    {
+                        "run_id": "r-prev",
+                        "manifest": str(manifest_path),
+                        "backend": "claude",
+                        "model": "claude-sonnet",
+                        "arms": {
+                            "arm6_layered_ci_complement": [
+                                {
+                                    "attempt_id": "old-att",
+                                    "run_id": "r-prev",
+                                    "arm": "arm6_layered_ci_complement",
+                                    "backend": "claude",
+                                    "model": "claude-sonnet",
+                                    "prompt_fp": "stale-prompt-fp",
+                                    "task": manifest["tasks"][0],
+                                    "ok": True,
+                                    "total_tokens": 1000,
+                                    "cost_usd": 0.01,
+                                    "findings": [],
+                                }
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(rre, "run_single_trial", side_effect=lambda **kw: {
+                "attempt_id": "new-att",
+                "task": kw["task"],
+                "arm": kw["arm"],
+                "backend": kw["backend"],
+                "model": kw["model"],
+                "prompt_fp": rre.prompt_template_fingerprint(kw["arm"]),
+                "ok": True,
+                "error": "",
+                "findings": [],
+                "wall_seconds": 1.0,
+                "total_tokens": 500,
+                "cost_usd": 0.01,
+                "token_usage_known": True,
+                "cost_usage_known": True,
+            }), redirect_stdout(io.StringIO()):
+                rc_pfp = rre.main(
+                    [
+                        "--manifest", str(manifest_path),
+                        "--arms", "arm6_layered_ci_complement",
+                        "--treedb-bin", "",
+                        "--backend", "claude",
+                        "--model", "claude-sonnet",
+                        "--resume",
+                        "--out", str(out_path),
+                    ]
+                )
+            self.assertEqual(rc_pfp, 0)
+            saved_pfp = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_pfp["prior_budget_charges"][0]["prompt_fp"], "stale-prompt-fp")
+
+        # 8. PRRT_kwDOV7_xSs7GkFp_: fractional pass2.tokens (e.g. 0.5) must be treated as unmeasured.
+        rep_frac = qm.score_qualification_trials(
+            [
+                {
+                    "model": "m-frac",
+                    "reasoning_effort": "medium",
+                    "arm": "arm6_layered_ci_complement",
+                    "task": clean_task,
+                    "ok": True,
+                    "wall_seconds": 1.0,
+                    "total_tokens": 1000,
+                    "cost_usd": 0.01,
+                    "findings": [],
+                    "pass2": {"tokens": 0.5},
+                }
+            ],
+            manifest=qual_manifest,
+        )
+        p2_frac = rep_frac["scorecard"][0]["pass2"]
+        self.assertIsNone(p2_frac["pass2_tokens"])
+        self.assertEqual(p2_frac["pass2_tokens_measured_trials"], 0)
+        rep_whole = qm.score_qualification_trials(
+            [
+                {
+                    "model": "m-whole",
+                    "reasoning_effort": "medium",
+                    "arm": "arm6_layered_ci_complement",
+                    "task": clean_task,
+                    "ok": True,
+                    "wall_seconds": 1.0,
+                    "total_tokens": 1000,
+                    "cost_usd": 0.01,
+                    "findings": [],
+                    "pass2": {"tokens": 120.0},
+                }
+            ],
+            manifest=qual_manifest,
+        )
+        p2_whole = rep_whole["scorecard"][0]["pass2"]
+        self.assertEqual(p2_whole["pass2_tokens"], 120)
+        self.assertEqual(p2_whole["pass2_tokens_measured_trials"], 1)
 
 
 if __name__ == "__main__":
