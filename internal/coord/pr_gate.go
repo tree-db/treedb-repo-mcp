@@ -205,18 +205,19 @@ type prGateSubscriberKey struct {
 }
 
 type prGateWatchEntry struct {
-	key         string
-	repo        string
-	owner       string
-	name        string
-	pr          int
-	subscribers map[prGateSubscriberKey]PRGateSubscriber
-	hasState    bool
-	lastState   PRGateState
-	lastError   string
-	createdAt   int64
-	updatedAt   int64
-	expiresAt   int64
+	key              string
+	repo             string
+	owner            string
+	name             string
+	pr               int
+	subscribers      map[prGateSubscriberKey]PRGateSubscriber
+	hasState         bool
+	terminalNotified bool
+	lastState        PRGateState
+	lastError        string
+	createdAt        int64
+	updatedAt        int64
+	expiresAt        int64
 }
 
 type prGateDeliveryKey struct {
@@ -1194,6 +1195,20 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 				reasons = diffPRGateStates(entry.lastState, st)
 			} else if terminal {
 				reasons = []string{"state_changed:" + st.State}
+			}
+			if terminal && !entry.terminalNotified {
+				want := "state_changed:" + st.State
+				hasReason := false
+				for _, r := range reasons {
+					if r == want {
+						hasReason = true
+						break
+					}
+				}
+				if !hasReason {
+					reasons = append([]string{want}, reasons...)
+				}
+				entry.terminalNotified = true
 			}
 			entry.lastState = st
 			entry.hasState = true

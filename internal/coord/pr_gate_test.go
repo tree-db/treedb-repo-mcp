@@ -2054,3 +2054,94 @@ func TestPRGateWatcher_RetriesEmptyTokenLookupAfterCooldown(t *testing.T) {
 		t.Fatalf("expected recovered token cached after retry (2 lookups), got tok3=%q tok4=%q lookups=%d", tok3, tok4, lookups.Load())
 	}
 }
+
+func TestPRGateWatcher_MergedWatchNotifiesAfterIncompleteFirstPoll(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var hit atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hit.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			// Poll 1: PR is already MERGED, comments indicate an earlier page.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     601,
+							"state":      "MERGED",
+							"headRefOid": "1111111111111111111111111111111111111111",
+							"comments": map[string]any{
+								"pageInfo": map[string]any{"hasPreviousPage": true, "startCursor": "c-prev"},
+								"nodes":    []any{},
+							},
+						},
+					},
+				},
+			})
+		case 2:
+			// Poll 1 continuation page fails -> watch remains active with incomplete state and no notification.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errors": []any{map[string]any{"message": "comment page failed"}},
+				"data":   map[string]any{"repository": nil},
+			})
+		default:
+			// Poll 2 recovers cleanly: MERGED, no earlier pages, no Codex marker.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     601,
+							"state":      "MERGED",
+							"headRefOid": "1111111111111111111111111111111111111111",
+							"comments": map[string]any{
+								"pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": ""},
+								"nodes":    []any{},
+							},
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer ts.Close()
+
+	sub, unsub, err := svc.SubscribeMessages("agent-term", "watch", "session-term-0001", "", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 601, AgentID: "agent-term", SessionID: "session-term-0001"})
+
+	// Poll 1 fails on comment page -> watch must stay alive and emit 0 notifications yet.
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected partial error on Poll 1")
+	}
+	if w.List("").Count != 1 {
+		t.Fatalf("expected watch to remain active after incomplete MERGED poll, got %d", w.List("").Count)
+	}
+	if got := len(drainSub(sub.Ch)); got != 0 {
+		t.Fatalf("expected 0 notifications on incomplete first poll, got %d", got)
+	}
+
+	// Poll 2 recovers cleanly -> must emit terminal state_changed:MERGED and then remove the watch.
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	msgs := drainSub(sub.Ch)
+	if len(msgs) != 1 || !strings.Contains(msgs[0].Body, "state_changed:MERGED") || !strings.Contains(msgs[0].Body, `"watch_expired":true`) {
+		t.Fatalf("expected 1 terminal MERGED notification on recovery, got %+v", msgs)
+	}
+	if w.List("").Count != 0 {
+		t.Fatalf("expected watch removed after terminal notification, got %d", w.List("").Count)
+	}
+}
