@@ -184,8 +184,9 @@ func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols
 }
 
 const (
-	defaultReopenCooldown  = 5 * time.Second
-	defaultStorageCacheTTL = 30 * time.Second
+	defaultReopenCooldown    = 5 * time.Second
+	defaultMaxReopenCooldown = 5 * time.Minute
+	defaultStorageCacheTTL   = 30 * time.Second
 )
 
 type daemonRuntime struct {
@@ -212,9 +213,12 @@ type Daemon struct {
 	maintainFn      func(context.Context, *store.Store, bool, bool) (collections.TextIndexMaintenanceManagerStats, error)
 
 	reopenCooldown    time.Duration
+	reopenMaxCooldown time.Duration
 	nowFn             func() time.Time
 	openStoreFn       func(config.Config, bool) (*store.Store, error)
-	lastReopenAttempt time.Time // protected by syncMu
+	reopenMu          sync.Mutex // leaf lock protecting lastReopenAttempt and reopenFailures
+	lastReopenAttempt time.Time
+	reopenFailures    int64
 	storeNeedsReopen  atomic.Bool
 	reopenWakeCh      chan struct{}
 
@@ -327,17 +331,18 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 			engine: eng,
 			mem:    memSvc,
 		},
-		ghClient:         ghClient,
-		logf:             logf,
-		syncRepoFn:       ingest.SyncRepo,
-		maintainSem:      opts.MaintainSem,
-		reopenCooldown:   defaultReopenCooldown,
-		nowFn:            time.Now,
-		openStoreFn:      openDaemonStore,
-		reopenWakeCh:     make(chan struct{}, 1),
-		startedAt:        time.Now().UTC(),
-		ghPollIntervalFn: opts.GitHubPollIntervalFn,
-		ghPollWakeCh:     make(chan struct{}, 1),
+		ghClient:          ghClient,
+		logf:              logf,
+		syncRepoFn:        ingest.SyncRepo,
+		maintainSem:       opts.MaintainSem,
+		reopenCooldown:    defaultReopenCooldown,
+		reopenMaxCooldown: defaultMaxReopenCooldown,
+		nowFn:             time.Now,
+		openStoreFn:       openDaemonStore,
+		reopenWakeCh:      make(chan struct{}, 1),
+		startedAt:         time.Now().UTC(),
+		ghPollIntervalFn:  opts.GitHubPollIntervalFn,
+		ghPollWakeCh:      make(chan struct{}, 1),
 	}
 	if len(cfg.Aliases) > 0 {
 		cp := append([]string(nil), cfg.Aliases...)
@@ -559,9 +564,54 @@ func (d *Daemon) notifyStoreReopenPending() {
 	}
 }
 
+func (d *Daemon) reopenBackoffDelay(failures int64) time.Duration {
+	base := d.reopenCooldown
+	if base <= 0 {
+		return 0
+	}
+	maxDelay := d.reopenMaxCooldown
+	if maxDelay <= 0 {
+		maxDelay = defaultMaxReopenCooldown
+	}
+	if maxDelay < base {
+		return base
+	}
+	delay := base
+	for i := int64(1); i < failures; i++ {
+		if delay >= maxDelay || maxDelay-delay <= delay {
+			return maxDelay
+		}
+		delay *= 2
+	}
+	return delay
+}
+
+func (d *Daemon) nextReopenLoopWait() time.Duration {
+	if d.reopenCooldown <= 0 {
+		return 50 * time.Millisecond
+	}
+	d.reopenMu.Lock()
+	last := d.lastReopenAttempt
+	fails := d.reopenFailures
+	d.reopenMu.Unlock()
+	cooldown := d.reopenBackoffDelay(fails)
+	if cooldown <= 0 {
+		return 50 * time.Millisecond
+	}
+	if !last.IsZero() {
+		if elapsed := d.now().Sub(last); elapsed >= 0 {
+			if elapsed >= cooldown {
+				return 0
+			}
+			return cooldown - elapsed
+		}
+	}
+	return cooldown
+}
+
 // recoverStoreLocked closes the active TreeDB store (releasing its exclusive
 // LOCK) and reopens it read-write while holding d.syncMu, enforcing a bounded
-// cooldown between reopen attempts.
+// exponential backoff cooldown across repeated reopen failures.
 func (d *Daemon) recoverStoreLocked(ctx context.Context) error {
 	d.storeNeedsReopen.Store(true)
 	if ctx != nil && ctx.Err() != nil {
@@ -569,13 +619,24 @@ func (d *Daemon) recoverStoreLocked(ctx context.Context) error {
 		return ctx.Err()
 	}
 	now := d.now()
-	if d.reopenCooldown > 0 && !d.lastReopenAttempt.IsZero() {
-		if elapsed := now.Sub(d.lastReopenAttempt); elapsed >= 0 && elapsed < d.reopenCooldown {
+	d.reopenMu.Lock()
+	last := d.lastReopenAttempt
+	fails := d.reopenFailures
+	d.reopenMu.Unlock()
+	cooldown := d.reopenBackoffDelay(fails)
+	if cooldown > 0 && !last.IsZero() {
+		if elapsed := now.Sub(last); elapsed >= 0 && elapsed < cooldown {
 			d.notifyStoreReopenPending()
-			return fmt.Errorf("store reopen cooldown active (%s remaining)", (d.reopenCooldown - elapsed).Round(time.Millisecond))
+			remaining := (cooldown - elapsed).Round(time.Millisecond)
+			if fails > 0 {
+				return fmt.Errorf("store reopen cooldown active (%s remaining, failure %d)", remaining, fails)
+			}
+			return fmt.Errorf("store reopen cooldown active (%s remaining)", remaining)
 		}
 	}
+	d.reopenMu.Lock()
 	d.lastReopenAttempt = now
+	d.reopenMu.Unlock()
 
 	d.storeMu.Lock()
 	if d.closed {
@@ -600,9 +661,18 @@ func (d *Daemon) recoverStoreLocked(ctx context.Context) error {
 
 	newStore, openErr := d.openStore(d.Config(), false)
 	if openErr != nil {
+		d.reopenMu.Lock()
+		d.reopenFailures++
+		fails := d.reopenFailures
+		d.lastReopenAttempt = d.now()
+		d.reopenMu.Unlock()
+		nextCooldown := d.reopenBackoffDelay(fails)
 		d.storeNeedsReopen.Store(true)
 		d.notifyStoreReopenPending()
 		d.invalidateStorageCache()
+		if nextCooldown > 0 {
+			return fmt.Errorf("reopen store (failure %d, next retry in %s): %w", fails, nextCooldown.Round(time.Millisecond), openErr)
+		}
 		return fmt.Errorf("reopen store: %w", openErr)
 	}
 
@@ -623,7 +693,11 @@ func (d *Daemon) recoverStoreLocked(ctx context.Context) error {
 	}
 	d.storeMu.Unlock()
 
+	d.reopenMu.Lock()
+	d.reopenFailures = 0
+	d.reopenMu.Unlock()
 	d.storeNeedsReopen.Store(false)
+	d.notifyStoreReopenPending()
 	d.invalidateStorageCache()
 	d.logf("[daemon] store reopened successfully")
 	d.startVectorWarmup(ctx)
@@ -1626,16 +1700,25 @@ func (d *Daemon) runStoreReopenLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		wait := d.reopenCooldown
-		if wait <= 0 {
-			wait = 50 * time.Millisecond
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+		wait := d.nextReopenLoopWait()
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-d.reopenWakeCh:
+				timer.Stop()
+				continue
+			case <-timer.C:
+			}
+		} else {
+			d.storeMu.RLock()
+			closed := d.closed
+			d.storeMu.RUnlock()
+			if closed {
+				return
+			}
 		}
 		d.recoverPendingStoreReopen(ctx)
 	}
