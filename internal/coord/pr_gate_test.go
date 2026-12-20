@@ -8316,3 +8316,160 @@ func TestPRGateWatcher_ParseBatchDataSinglePassPreservesRotatedOrder(t *testing.
 		}
 	}
 }
+
+func TestPRGateWatcher_StaleMarkerRepairDroppedAfterStoreSwap(t *testing.T) {
+	svcA, cleanupA := openTestCoord(t)
+	defer cleanupA()
+	svcB, cleanupB := openTestCoord(t)
+	defer cleanupB()
+
+	const sessID = "session-smr-0001"
+	const repo = "tree-db/treedb-repo-mcp"
+	subA, unsubA, err := svcA.SubscribeMessages("agent-smr", "watch", sessID, "", repo)
+	if err != nil {
+		t.Fatalf("svcA.SubscribeMessages: %v", err)
+	}
+	defer unsubA()
+	_ = drainSub(subA.Ch)
+
+	var failMarkers atomic.Bool
+	failMarkers.Store(true)
+	svcA.prGatePutMarkerFn = func(key, raw []byte) error {
+		if failMarkers.Load() {
+			return errors.New("injected marker failure on store A")
+		}
+		return svcA.putDoc(svcA.msgCol, key, raw)
+	}
+
+	var curMu sync.Mutex
+	curSvc := svcA
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		CoordProvider: func() (*Service, error) {
+			curMu.Lock()
+			defer curMu.Unlock()
+			return curSvc, nil
+		},
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1085, AgentID: "agent-smr", SessionID: sessID})
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1085"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-smr", sessionLower: sessID}]
+	now := time.Now()
+	item1 := w.makePendingItems(now, entry, []string{"rollup_changed:PENDING"}, PRGateState{Repo: repo, PR: 1085, State: "OPEN", RollupState: "PENDING"}, []PRGateSubscriber{subInfo}, false)
+	item2 := w.makePendingItems(now.Add(time.Millisecond), entry, []string{"rollup_changed:SUCCESS"}, PRGateState{Repo: repo, PR: 1085, State: "OPEN", RollupState: "SUCCESS"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Item 1 fails marker persistence on store A; item 2 succeeds completely on store A.
+	w.deliverImmediate(ctx, item1)
+	failMarkers.Store(false)
+	w.deliverImmediate(ctx, item2)
+
+	// Swap active service to store B, then flush pending marker repairs.
+	// Item 1 is now superseded by item 2's deliveredSeq and MUST NOT republish on store B.
+	curMu.Lock()
+	curSvc = svcB
+	curMu.Unlock()
+	w.flushPendingNotifications(ctx)
+
+	inboxB, err := svcB.Inbox(ctx, InboxOptions{AgentID: "agent-smr", SessionID: sessID})
+	if err != nil {
+		t.Fatalf("svcB.Inbox: %v", err)
+	}
+	if inboxB.UnreadCount != 0 {
+		t.Fatalf("expected stale marker repair NOT republished on store B after swap, got %d messages", inboxB.UnreadCount)
+	}
+}
+
+func TestPRGateWatcher_CheckTransitionsAcrossPaginationPagesClearStalePending(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "13579bdf13579bdf13579bdf13579bdf13579bdf"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "$cursor") {
+			// Page 2 supersedes BOTH checks seen as PENDING on page 1.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"commits": map[string]any{
+								"nodes": []map[string]any{{
+									"commit": map[string]any{
+										"oid": head,
+										"statusCheckRollup": map[string]any{
+											"contexts": map[string]any{
+												"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+												"nodes": []map[string]any{
+													{"__typename": "CheckRun", "id": "CR_to_ok", "name": "ci/to-ok", "status": "COMPLETED", "conclusion": "SUCCESS"},
+													{"__typename": "CheckRun", "id": "CR_to_fail", "name": "ci/to-fail", "status": "COMPLETED", "conclusion": "FAILURE"},
+												},
+											},
+										},
+									},
+								}},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Page 1 reports both checks as IN_PROGRESS (pending).
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1086, "state": "OPEN", "headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{{
+								"commit": map[string]any{
+									"oid": head,
+									"statusCheckRollup": map[string]any{
+										"state": "FAILURE",
+										"contexts": map[string]any{
+											"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "c-2"},
+											"nodes": []map[string]any{
+												{"__typename": "CheckRun", "id": "CR_to_ok", "name": "ci/to-ok", "status": "IN_PROGRESS", "conclusion": ""},
+												{"__typename": "CheckRun", "id": "CR_to_fail", "name": "ci/to-fail", "status": "IN_PROGRESS", "conclusion": ""},
+											},
+										},
+									},
+								},
+							}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1086, AgentID: "agent-cp", SessionID: "session-cp-0001"})
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 1086)
+	if st.Watch == nil || st.Watch.LastState == nil {
+		t.Fatalf("expected watch state, got %+v", st.Watch)
+	}
+	ls := st.Watch.LastState
+	if len(ls.PendingChecks) != 0 {
+		t.Fatalf("expected no stale pending checks after page 2 transitions, got %+v", ls.PendingChecks)
+	}
+	if len(ls.FailedChecks) != 1 || ls.FailedChecks[0] != "ci/to-fail" {
+		t.Fatalf("expected only ci/to-fail in FailedChecks, got %+v", ls.FailedChecks)
+	}
+}

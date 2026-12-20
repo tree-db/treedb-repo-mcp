@@ -51,6 +51,7 @@ const (
 
 var errPRGateRespTooLarge = errors.New("pr_gate: github graphql response exceeded size limit")
 var errPRGateUnauthorized = errors.New("pr_gate: github graphql unauthorized")
+var errPRGateDroppedStale = errors.New("pr_gate: dropped stale notification")
 
 var (
 	prGateIdentRE       = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -1169,6 +1170,9 @@ func (w *PRGateWatcher) deliverImmediate(ctx context.Context, items []prGatePend
 			continue
 		}
 		if err := w.deliverNotificationItem(ctx, sendFn, &item); err != nil {
+			if errors.Is(err, errPRGateDroppedStale) {
+				continue
+			}
 			item.attempts++
 			if item.attempts < maxPRGateNotifyAttempts {
 				failed = append(failed, item)
@@ -1498,6 +1502,9 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 			continue
 		}
 		if err := w.deliverNotificationItem(ctx, sendFn, &item); err != nil {
+			if errors.Is(err, errPRGateDroppedStale) {
+				continue
+			}
 			item.attempts++
 			if item.attempts < maxPRGateNotifyAttempts {
 				retry = append(retry, item)
@@ -3096,14 +3103,16 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 		if expectedHeadSHA != "" && pageOID != "" && !strings.EqualFold(pageOID, expectedHeadSHA) {
 			return rl, true, fmt.Errorf("pr_gate: checkContexts head changed during pagination (%s -> %s)", expectedHeadSHA, pageOID)
 		}
+		for k := range pageObserved {
+			delete(pendingSet, k)
+			delete(failedSet, k)
+			observedSet[k] = struct{}{}
+		}
 		for k, v := range pagePending {
 			pendingSet[k] = v
 		}
 		for k, v := range pageFailed {
 			failedSet[k] = v
-		}
-		for k := range pageObserved {
-			observedSet[k] = struct{}{}
 		}
 		if pageHasUnknown {
 			hasUnknown = true
@@ -4071,16 +4080,33 @@ func (w *PRGateWatcher) deliverNotificationItem(
 		return nil
 	}
 	if item.deliveredSvc != nil && item.deliveredSvc != svc {
+		wasMarkerRepair := isMarkerRepairItem(*item)
 		// Active coord.Service changed (e.g. SwapStore / WAL recovery) after a
 		// previous attempt inserted/published on a different store; reset
-		// per-service flags and clear msgID so the retry inserts with a fresh
-		// cursor-ordered ID on svc.
+		// per-service flags and clear msgID so any non-superseded retry inserts
+		// cleanly on svc.
 		item.inserted = false
 		item.published = false
 		item.markersPersisted = false
 		item.pendingMarkerRec = nil
 		item.msgID = ""
 		item.deliveredSvc = nil
+		if wasMarkerRepair {
+			// Marker repairs are exempt from expiry/supersession only while
+			// repairing the original store. After a swap, re-evaluate under
+			// normal rules so a stale repair never republishes onto svc.
+			if w.shouldDropNonterminalBeforeSend(item) || w.isSupersededItem(*item) {
+				return errPRGateDroppedStale
+			}
+			if item.terminal {
+				w.mu.Lock()
+				expired := item.expiresAt <= w.nowLocked().Unix()
+				w.mu.Unlock()
+				if expired {
+					return errPRGateDroppedStale
+				}
+			}
+		}
 	}
 	var nowOverride time.Time
 	w.mu.Lock()
