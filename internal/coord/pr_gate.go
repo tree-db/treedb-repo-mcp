@@ -317,38 +317,40 @@ type prGateTarget struct {
 type PRGateWatcher struct {
 	svc *Service
 
-	mu                   sync.Mutex
-	cfg                  PRGateConfig
-	watches              map[string]*prGateWatchEntry
-	pendingByKey         map[prGatePendingKey]prGatePendingItem
-	pendingMarkerRepairs map[string]prGatePendingItem
-	nextPendingPruneLen  int
-	deliveredSeq         map[prGateDeliveryKey]uint64
-	latestSubGen         map[prGateDeliveryKey]uint64
-	latestSessionEpoch   map[prGateDeliveryKey]uint64
-	inFlightTerminalRefs map[prGateDeliveryKey]int
-	stateSeq             uint64
-	subGen               uint64
-	sessEpoch            uint64
-	sendNotifyFn         func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error
-	tokenLookupFn        func() string
-	tokenLookupActive    bool
-	tokenLookupDone      chan struct{}
-	tokenResolved        bool
-	tokenIsAuto          bool
-	tokenRetryAt         time.Time
-	cachedToken          string
-	backoffUntil         time.Time
-	graphqlObserved      bool
-	graphqlLimit         int
-	graphqlRemaining     int
-	graphqlResetAt       time.Time
-	pollCount            int64
-	rateLimitHits        int64
-	nextPollKey          string
-	lastPollAt           time.Time
-	lastError            string
-	pollerRunning        bool
+	mu                       sync.Mutex
+	cfg                      PRGateConfig
+	watches                  map[string]*prGateWatchEntry
+	pendingByKey             map[prGatePendingKey]prGatePendingItem
+	pendingMarkerRepairs     map[string]prGatePendingItem
+	nextPendingPruneLen      int
+	deliveredSeq             map[prGateDeliveryKey]uint64
+	latestSubGen             map[prGateDeliveryKey]uint64
+	latestSessionEpoch       map[prGateDeliveryKey]uint64
+	nextSubGenPruneLen       int
+	nextSessionEpochPruneLen int
+	inFlightTerminalRefs     map[prGateDeliveryKey]int
+	stateSeq                 uint64
+	subGen                   uint64
+	sessEpoch                uint64
+	sendNotifyFn             func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error
+	tokenLookupFn            func() string
+	tokenLookupActive        bool
+	tokenLookupDone          chan struct{}
+	tokenResolved            bool
+	tokenIsAuto              bool
+	tokenRetryAt             time.Time
+	cachedToken              string
+	backoffUntil             time.Time
+	graphqlObserved          bool
+	graphqlLimit             int
+	graphqlRemaining         int
+	graphqlResetAt           time.Time
+	pollCount                int64
+	rateLimitHits            int64
+	nextPollKey              string
+	lastPollAt               time.Time
+	lastError                string
+	pollerRunning            bool
 }
 
 // NewPRGateWatcher constructs a PRGateWatcher bound to svc.
@@ -1408,49 +1410,67 @@ func (w *PRGateWatcher) isActiveNonterminalSubLocked(item prGatePendingItem) boo
 	return false
 }
 
-func (w *PRGateWatcher) hasDeliveryGenRefLocked(k prGateDeliveryKey, isSession bool) bool {
-	if w.inFlightTerminalRefs[k] > 0 {
-		return true
+func (w *PRGateWatcher) pruneDeliveryGenMapLocked(m map[prGateDeliveryKey]uint64, isSession bool) {
+	limit := maxPRGateWatches * maxPRGateSubsPerWatch
+	var nextThreshold *int
+	if isSession {
+		nextThreshold = &w.nextSessionEpochPruneLen
+	} else {
+		nextThreshold = &w.nextSubGenPruneLen
+	}
+	threshold := limit
+	if *nextThreshold > threshold {
+		threshold = *nextThreshold
+	}
+	if len(m) <= threshold {
+		return
+	}
+	refs := make(map[prGateDeliveryKey]struct{}, len(w.inFlightTerminalRefs)+len(w.pendingByKey)+len(w.pendingMarkerRepairs))
+	for k, n := range w.inFlightTerminalRefs {
+		if n > 0 {
+			refs[k] = struct{}{}
+		}
 	}
 	for _, item := range w.pendingByKey {
-		if item.terminal && w.deliveryKey(item) == k {
-			return true
+		if item.terminal {
+			refs[w.deliveryKey(item)] = struct{}{}
 		}
 	}
 	for _, item := range w.pendingMarkerRepairs {
-		if item.terminal && w.deliveryKey(item) == k {
-			return true
+		if item.terminal {
+			refs[w.deliveryKey(item)] = struct{}{}
 		}
-	}
-	if entry, ok := w.watches[k.watchKey]; ok {
-		if isSession {
-			if _, exists := entry.sessionEpochs[k.sessionLower]; exists {
-				return true
-			}
-		} else {
-			sk := prGateSubscriberKey{agentLower: k.agentLower, sessionLower: ""}
-			if _, exists := entry.subGens[sk]; exists {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (w *PRGateWatcher) pruneDeliveryGenMapLocked(m map[prGateDeliveryKey]uint64, isSession bool) {
-	limit := maxPRGateWatches * maxPRGateSubsPerWatch
-	if len(m) <= limit {
-		return
 	}
 	target := limit / 2
 	for k := range m {
 		if len(m) <= target {
 			break
 		}
-		if w.hasDeliveryGenRefLocked(k, isSession) {
+		if _, ref := refs[k]; ref {
 			continue
 		}
+		if entry, ok := w.watches[k.watchKey]; ok {
+			if isSession {
+				if _, exists := entry.sessionEpochs[k.sessionLower]; exists {
+					continue
+				}
+			} else {
+				sk := prGateSubscriberKey{agentLower: k.agentLower, sessionLower: ""}
+				if _, exists := entry.subGens[sk]; exists {
+					continue
+				}
+			}
+		}
 		delete(m, k)
+	}
+	if len(m) <= limit {
+		*nextThreshold = limit
+	} else {
+		step := len(m) / 8
+		if step < 128 {
+			step = 128
+		}
+		*nextThreshold = len(m) + step
 	}
 }
 

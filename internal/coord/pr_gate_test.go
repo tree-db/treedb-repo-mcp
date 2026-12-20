@@ -11897,3 +11897,76 @@ func TestWaitForMessages_CancelAfterFirstMarkerWriteRollsBack(t *testing.T) {
 		t.Fatalf("expected both %s and %s, got %+v", m1.ID, m2.ID, got)
 	}
 }
+
+func TestPRGateWatcher_PruneDeliveryGenMapLinearWithManyPendingRefs(t *testing.T) {
+	w := NewPRGateWatcher(nil, PRGateConfig{})
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	limit := maxPRGateWatches * maxPRGateSubsPerWatch
+	w.latestSessionEpoch = make(map[prGateDeliveryKey]uint64, limit+200)
+	w.pendingByKey = make(map[prGatePendingKey]prGatePendingItem, 10000)
+	w.pendingMarkerRepairs = make(map[string]prGatePendingItem, 1000)
+
+	// Populate limit+200 generation keys; pin the first 10,000 via pendingByKey
+	// and the next 1,000 via pendingMarkerRepairs so pruning runs with high fan-out.
+	for i := 0; i < limit+200; i++ {
+		wk := "org/repo#" + strconv.Itoa(i)
+		sess := "session-lin-" + strconv.Itoa(i)
+		dk := prGateDeliveryKey{watchKey: wk, sessionLower: sess}
+		w.latestSessionEpoch[dk] = uint64(i + 1)
+		if i < 10000 {
+			pk := prGatePendingKey{watchKey: wk, sessionLower: sess, terminal: true}
+			w.pendingByKey[pk] = prGatePendingItem{
+				key:      wk,
+				sub:      PRGateSubscriber{SessionID: sess},
+				terminal: true,
+			}
+		} else if i < 11000 {
+			msgID := "msg_rep_" + strconv.Itoa(i)
+			w.pendingMarkerRepairs[msgID] = prGatePendingItem{
+				key:      wk,
+				sub:      PRGateSubscriber{SessionID: sess},
+				terminal: true,
+				msgID:    msgID,
+			}
+		}
+	}
+
+	start := time.Now()
+	w.pruneDeliveryGenMapLocked(w.latestSessionEpoch, true)
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("expected linear O(N) prune pass with 11k pending refs, took %s", elapsed)
+	}
+	if len(w.latestSessionEpoch) != 11000 {
+		t.Fatalf("expected exactly 11000 referenced generation keys retained, got %d", len(w.latestSessionEpoch))
+	}
+	// Verify referenced entries survived and unreferenced entries were dropped.
+	pinnedPending := prGateDeliveryKey{watchKey: "org/repo#0", sessionLower: "session-lin-0"}
+	if _, ok := w.latestSessionEpoch[pinnedPending]; !ok {
+		t.Fatal("expected pendingByKey-referenced generation key retained")
+	}
+	pinnedRepair := prGateDeliveryKey{watchKey: "org/repo#10500", sessionLower: "session-lin-10500"}
+	if _, ok := w.latestSessionEpoch[pinnedRepair]; !ok {
+		t.Fatal("expected pendingMarkerRepairs-referenced generation key retained")
+	}
+	// Next trigger threshold should reset to limit once len <= limit.
+	if w.nextSessionEpochPruneLen != limit {
+		t.Fatalf("expected nextSessionEpochPruneLen reset to %d, got %d", limit, w.nextSessionEpochPruneLen)
+	}
+
+	// Also verify backoff threshold when all entries are pinned above limit.
+	w.inFlightTerminalRefs = make(map[prGateDeliveryKey]int, limit)
+	for i := 0; i < limit+50; i++ {
+		wk := "org/repo#" + strconv.Itoa(i)
+		sess := "session-lin-" + strconv.Itoa(i)
+		dk := prGateDeliveryKey{watchKey: wk, sessionLower: sess}
+		w.latestSessionEpoch[dk] = uint64(i + 1)
+		w.inFlightTerminalRefs[dk] = 1
+	}
+	w.pruneDeliveryGenMapLocked(w.latestSessionEpoch, true)
+	if w.nextSessionEpochPruneLen <= len(w.latestSessionEpoch) {
+		t.Fatalf("expected adaptive backoff threshold > %d when pinned above limit, got %d", len(w.latestSessionEpoch), w.nextSessionEpochPruneLen)
+	}
+}
