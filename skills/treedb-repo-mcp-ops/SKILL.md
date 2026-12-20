@@ -40,9 +40,9 @@ When a user asks you to install or set up `treedb-repo-mcp`, follow **Discover â
    - **Run mode:** (a) **Local on-demand** over private Unix socket (recommended for solo laptops), (b) **Local HTTP daemon + `/dashboard`** (`127.0.0.1:7337`), or (c) **Connect to an existing shared server URL**.
    - **Optional extras** (mention briefly, keep collapsed): Apple Silicon local Metal embeddings (~168 MB download, `darwin/arm64` only), PR auto-review (`docs/github-app-and-webhooks.md`), local PDF/doc corpora, or OTLP traces.
    - **Website & dashboard preview:** Share `https://treedb.ai` and `https://treedb.dev` (plus `/dashboard` if HTTP enabled) and ask before opening a browser.
-   - **Bug reporting opt-in (default: Off):** Explain clearly that Level-1 bug reporting (tracked in #672) will generate a local, secret-redacted diagnostic bundle and pre-filled GitHub Issue URL (zero source code, prompts, paths, repo names, or tokens; nothing sent automatically). Ask whether to keep **off** or enable **local**.
+   - **Bug reporting opt-in (default: Off):** Explain clearly that Level-1 `treedb-repo-mcp bug-report` generates a local, secret-redacted diagnostic bundle and pre-filled GitHub Issue URL (zero source code, prompts, paths, repo names, or tokens; nothing sent automatically). Ask whether to keep **off** or enable **local**.
 3. **Preview â†’ apply explicitly:** Run `treedb-repo-mcp setup --dry-run ...` first so the user sees exact files to change, then apply with explicit `--non-interactive --profile <solo|fleet> --bug-reports <off|local> --client <...>`.
-4. **Verify + First 60 Seconds:** If a repo was registered, run one real `find_symbol` / `search_code` check and share 3 starter prompts tailored to the repo, plus how to inspect or adjust `~/.config/treedb-mcp/preferences.json`.
+4. **Verify + First 60 Seconds:** If a repo was registered, run one real `find_symbol` / `search_code` check and share 3 starter prompts tailored to the repo, plus `treedb-repo-mcp doctor`, `feedback off`, and `setup --uninstall` reminders.
 
 ## Workflow
 
