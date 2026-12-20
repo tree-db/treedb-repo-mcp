@@ -3487,6 +3487,16 @@ func acquireDaemonAutoStartLockWithProbe(
 	deadline time.Time,
 	probeFn func(sockPath, lockPath string) (daemonReadinessProbe, error),
 ) (*os.File, bool, error) {
+	return acquireDaemonAutoStartLockWithHooks(ctx, lockPath, sockPath, logPath, deadline, probeFn, tryFlockExclusive)
+}
+
+func acquireDaemonAutoStartLockWithHooks(
+	ctx context.Context,
+	lockPath, sockPath, logPath string,
+	deadline time.Time,
+	probeFn func(sockPath, lockPath string) (daemonReadinessProbe, error),
+	tryLockExFn func(f *os.File) (acquired bool, retryable bool, err error),
+) (*os.File, bool, error) {
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, false, fmt.Errorf("create daemon auto-start lock dir for %s: %w", lockPath, err)
 	}
@@ -3528,15 +3538,15 @@ func acquireDaemonAutoStartLockWithProbe(
 			// Never accept canDialUnix while another OFD holds the startup lock:
 			// MultiDaemon binds the Unix socket before TLS setup finishes, and a
 			// dying child's parent reads the failure log tail before unlocking.
-			acquired, retryable, flockErr := tryFlockExclusive(f)
+			acquired, retryable, flockErr := tryLockExFn(f)
 			if acquired {
 				return f, false, nil
 			}
 			if !retryable {
 				_ = f.Close()
-				if isFlockUnsupported(flockErr) {
-					return nil, false, nil
-				}
+				// Fail closed rather than proceeding without startup serialization,
+				// which would allow concurrent callers to truncate the shared log
+				// or bypass the inherited readiness lock.
 				return nil, false, fmt.Errorf("acquire daemon auto-start lock %s: %w", lockPath, flockErr)
 			}
 		}

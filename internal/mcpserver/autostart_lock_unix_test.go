@@ -4,9 +4,11 @@ package mcpserver
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -325,4 +327,66 @@ func TestAutoStartLock_RejectsFIFOAndSymlinkWithoutBlocking(t *testing.T) {
 			t.Fatalf("expected acquire-lock symlink error mentioning %q, got: %v", lockPath, acqErr)
 		}
 	})
+}
+
+func TestAcquireDaemonAutoStartLock_UnsupportedFlockFailsClosedConcurrently(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "daemon.sock.autostart.lock")
+	sockPath := filepath.Join(dir, "daemon.sock")
+	logPath := filepath.Join(dir, "daemon.sock.autostart.log")
+	const existing = "existing-log-must-not-be-truncated\n"
+	if err := os.WriteFile(logPath, []byte(existing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const callers = 2
+	errs := make(chan error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			f, alreadyReady, err := acquireDaemonAutoStartLockWithHooks(
+				context.Background(),
+				lockPath,
+				sockPath,
+				logPath,
+				time.Now().Add(time.Second),
+				func(_, _ string) (daemonReadinessProbe, error) {
+					return daemonProbeNotReady, nil
+				},
+				func(_ *os.File) (bool, bool, error) {
+					return false, false, syscall.EOPNOTSUPP
+				},
+			)
+			if f != nil {
+				releaseDaemonAutoStartLock(f)
+			}
+			if alreadyReady {
+				t.Errorf("expected alreadyReady=false on unsupported flock")
+			}
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err == nil {
+			t.Fatal("expected error when flock is unsupported, got nil")
+		}
+		if !errors.Is(err, syscall.EOPNOTSUPP) {
+			t.Fatalf("expected EOPNOTSUPP error, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), lockPath) {
+			t.Fatalf("expected error to mention lock path %q, got: %v", lockPath, err)
+		}
+	}
+	gotLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotLog) != existing {
+		t.Fatalf("expected startup log untouched when flock is unsupported, got: %q", string(gotLog))
+	}
 }

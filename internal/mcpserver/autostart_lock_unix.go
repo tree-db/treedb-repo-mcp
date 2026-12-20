@@ -106,16 +106,6 @@ func tryFlockShared(f *os.File) (acquired bool, retryable bool, err error) {
 	return false, false, err
 }
 
-func isFlockUnsupported(err error) bool {
-	return errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS)
-}
-
-// withAutoStartReadLock invokes fn while holding a non-blocking shared flock
-// on lockPath so concurrent readiness probes never contend with each other,
-// while any exclusive startup LOCK_EX blocks readiness probes and returns
-// (false, false, nil). Missing lock files and filesystems that explicitly do
-// not support flock invoke fn directly and report acquired=true so legacy or
-// externally started daemons remain dialable.
 func withAutoStartReadLock(lockPath string, fn func() bool) (acquired bool, ok bool, err error) {
 	f, err := openAutoStartLockFile(lockPath, false)
 	if err != nil {
@@ -149,9 +139,6 @@ func withAutoStartReadLock(lockPath string, fn func() bool) (acquired bool, ok b
 	}
 	if retryable {
 		return false, false, nil
-	}
-	if isFlockUnsupported(flockErr) {
-		return true, fn(), nil
 	}
 	return false, false, fmt.Errorf("lock daemon auto-start lock %s: %w", lockPath, flockErr)
 }

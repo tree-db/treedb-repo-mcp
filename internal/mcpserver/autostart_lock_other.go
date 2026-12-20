@@ -3,11 +3,14 @@
 package mcpserver
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 )
+
+var errFlockUnsupported = errors.New("flock not supported on this platform")
 
 func openAutoStartLogFile(logPath string) (*os.File, error) {
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY, 0o600)
@@ -66,15 +69,11 @@ func attachAutoStartLockFD(_ *exec.Cmd, _ *os.File) bool {
 }
 
 func tryFlockExclusive(_ *os.File) (acquired bool, retryable bool, err error) {
-	return false, false, nil
+	return false, false, errFlockUnsupported
 }
 
 func unlockFlock(_ *os.File) {}
 
-func isFlockUnsupported(_ error) bool {
-	return true
-}
-
-func withAutoStartReadLock(_ string, fn func() bool) (bool, bool, error) {
-	return true, fn(), nil
+func withAutoStartReadLock(_ string, _ func() bool) (bool, bool, error) {
+	return false, false, errFlockUnsupported
 }
