@@ -95,18 +95,28 @@ func (g *GitHubQuotaGovernor) Observe(status int, hdr http.Header, errMsg string
 				remaining: rem,
 				resetAt:   resetAt,
 			}
-			switch resource {
-			case "search":
-				g.search = b
-			default:
-				g.core = b
+			var dst *quotaBucket
+			if resource == "search" {
+				dst = &g.search
+			} else {
+				dst = &g.core
+			}
+			// Guard against out-of-order concurrent responses within the same reset window.
+			if dst.observed && dst.resetAt.Equal(b.resetAt) && b.remaining > dst.remaining {
+				b.remaining = dst.remaining
+			}
+			*dst = b
+			// Proactively back off using this exhausted bucket's own reset deadline.
+			if b.remaining == 0 && now.Before(b.resetAt) {
+				until := clampRateLimitUntil(now, b.resetAt.Add(2*time.Second))
+				if until.After(g.backoffUntil) {
+					g.backoffUntil = until
+				}
 			}
 		}
 	}
 
-	coreZero := g.core.observed && g.core.remaining == 0 && now.Before(g.core.resetAt)
-	searchZero := g.search.observed && g.search.remaining == 0 && now.Before(g.search.resetAt)
-	if isRateLimitResponse(status, hdr, errMsg) || coreZero || searchZero {
+	if isRateLimitResponse(status, hdr, errMsg) {
 		until := parseGitHubRateLimitReset(now, hdr)
 		if until.After(g.backoffUntil) {
 			g.backoffUntil = until
