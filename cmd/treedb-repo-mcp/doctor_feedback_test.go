@@ -142,3 +142,54 @@ func TestSetupUninstall_PreservesCustomConfigAndSkills(t *testing.T) {
 		t.Fatalf("expected custom skill preserved: %v", err)
 	}
 }
+
+func TestRemoveCodexTOML_OwnershipAndInlineComments(t *testing.T) {
+	dir := t.TempDir()
+	// 1. Managed [mcp_servers.treedb] followed by section with inline comment must keep the next section.
+	p1 := filepath.Join(dir, "config1.toml")
+	src1 := "[mcp_servers.treedb]\ncommand = \"treedb-repo-mcp\"\n\n[mcp_servers.other] # user comment\ncommand = \"keep\"\n"
+	if err := os.WriteFile(p1, []byte(src1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeCodexTOMLMCPSection(p1, "treedb", false); err != nil {
+		t.Fatal(err)
+	}
+	got1, _ := os.ReadFile(p1)
+	if strings.Contains(string(got1), "[mcp_servers.treedb]") || !strings.Contains(string(got1), "[mcp_servers.other] # user comment") {
+		t.Fatalf("inline-commented next section lost:\n%s", string(got1))
+	}
+
+	// 2. Custom [mcp_servers.treedb] must be preserved untouched.
+	p2 := filepath.Join(dir, "config2.toml")
+	src2 := "[mcp_servers.treedb]\ncommand = \"my-custom-binary\"\n"
+	if err := os.WriteFile(p2, []byte(src2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeCodexTOMLMCPSection(p2, "treedb", false); err != nil {
+		t.Fatal(err)
+	}
+	got2, _ := os.ReadFile(p2)
+	if !strings.Contains(string(got2), "my-custom-binary") {
+		t.Fatalf("custom codex treedb section was deleted:\n%s", string(got2))
+	}
+}
+
+func TestDoctor_ReportsMissingGitHubAppPrivateKeyEnv(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, "repos.toml")
+	if err := config.SaveRegistry(cfgPath, config.RegistryConfig{
+		GitHubAuth: &config.GitHubAuthConfig{
+			Mode:           config.GitHubAuthModeGitHubApp,
+			AppID:          123,
+			InstallationID: 456,
+			PrivateKeyEnv:  "MISSING_TREEDB_APP_KEY_ENV",
+		},
+		Repos: []config.RepoEntry{{Name: "a/b", Path: home}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep := buildDoctorReport(home, cfgPath)
+	if !rep.HasFailures {
+		t.Fatalf("expected failure for missing private_key_env, got %+v", rep)
+	}
+}

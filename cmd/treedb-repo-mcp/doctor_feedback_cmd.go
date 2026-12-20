@@ -184,6 +184,13 @@ func buildDoctorReport(home, cfgPath string) doctorReport {
 			} else {
 				add(doctorCheck{Name: "github_auth", Status: "ok", Summary: fmt.Sprintf("github_app (app_id=%d, installation_id=%d)", reg.GitHubAuth.AppID, reg.GitHubAuth.InstallationID)})
 			}
+		} else if os.Getenv(strings.TrimSpace(reg.GitHubAuth.PrivateKeyEnv)) == "" {
+			add(doctorCheck{
+				Name:        "github_auth",
+				Status:      "fail",
+				Summary:     fmt.Sprintf("private_key_env %s is unset or empty", strings.TrimSpace(reg.GitHubAuth.PrivateKeyEnv)),
+				Remediation: fmt.Sprintf("Export %s before starting the daemon", strings.TrimSpace(reg.GitHubAuth.PrivateKeyEnv)),
+			})
 		} else {
 			add(doctorCheck{Name: "github_auth", Status: "ok", Summary: fmt.Sprintf("github_app via env %s", reg.GitHubAuth.PrivateKeyEnv)})
 		}
@@ -374,7 +381,11 @@ func runBugReport(args []string) error {
 	fmt.Println("=== Redacted Level-1 Diagnostic Bundle (nothing sent automatically) ===")
 	fmt.Println(bundle)
 	if p := strings.TrimSpace(*outFile); p != "" {
-		if err := os.WriteFile(config.ExpandHomePath(p), []byte(bundle), 0o600); err != nil {
+		resolvedOut := config.ExpandHomePath(p)
+		if err := writeFileAtomic(resolvedOut, []byte(bundle), 0o600); err != nil {
+			return err
+		}
+		if err := os.Chmod(resolvedOut, 0o600); err != nil {
 			return err
 		}
 		fmt.Printf("\nSaved redacted bundle to %s (mode 0600)\n", p)
@@ -447,8 +458,20 @@ func removeManagedSkills(skillsDir string, dryRun bool) error {
 		if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
 			errs = append(errs, err)
 		}
-		for rel := range skills.BundledSkillReferences()[name] {
+		for rel, refContent := range skills.BundledSkillReferences()[name] {
 			refDst := filepath.Join(skillsDir, name, filepath.FromSlash(rel))
+			refRaw, rErr := os.ReadFile(refDst)
+			if os.IsNotExist(rErr) {
+				continue
+			}
+			if rErr != nil {
+				errs = append(errs, rErr)
+				continue
+			}
+			if string(refRaw) != refContent && !strings.Contains(string(refRaw), skills.ManagedSkillMarker) {
+				fmt.Printf("  preserved custom skill reference %s\n", refDst)
+				continue
+			}
 			if err := os.Remove(refDst); err != nil && !os.IsNotExist(err) {
 				errs = append(errs, err)
 			}
@@ -468,6 +491,13 @@ func isManagedTreeDBServerEntry(val any) bool {
 		base := strings.ToLower(filepath.Base(strings.TrimSpace(cmd)))
 		if base == "treedb-repo-mcp" || base == "treedb-repo-mcp.exe" {
 			return true
+		}
+	}
+	if rawURL, ok := m["url"].(string); ok {
+		if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil && u.Host != "" {
+			if strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/mcp") {
+				return true
+			}
 		}
 	}
 	return false
@@ -518,6 +548,25 @@ func removeJSONMCPServerEntry(path, serverName string, dryRun bool) error {
 	return writeFileAtomic(path, out, 0o644)
 }
 
+func stripTOMLHeaderLine(line string) (string, bool) {
+	trim := strings.TrimSpace(line)
+	if !strings.HasPrefix(trim, "[") {
+		return "", false
+	}
+	if end := strings.IndexByte(trim, ']'); end > 0 {
+		after := strings.TrimSpace(trim[end+1:])
+		if after == "" || strings.HasPrefix(after, "#") {
+			return strings.TrimSpace(trim[:end+1]), true
+		}
+	}
+	return "", false
+}
+
+func isManagedCodexTOMLSection(sectionLines []string) bool {
+	joined := strings.ToLower(strings.Join(sectionLines, "\n"))
+	return strings.Contains(joined, "treedb-repo-mcp") || strings.Contains(joined, "/mcp")
+}
+
 func removeCodexTOMLMCPSection(path, sectionName string, dryRun bool) error {
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
@@ -529,22 +578,38 @@ func removeCodexTOMLMCPSection(path, sectionName string, dryRun bool) error {
 	header := "[mcp_servers." + sectionName + "]"
 	lines := strings.Split(string(raw), "\n")
 	var out []string
-	skipping := false
+	var pending []string
+	inTarget := false
 	removed := false
+	flushPending := func() {
+		if !inTarget {
+			return
+		}
+		if isManagedCodexTOMLSection(pending) {
+			removed = true
+		} else {
+			fmt.Printf("  preserved custom %s in %s\n", header, path)
+			out = append(out, pending...)
+		}
+		pending = nil
+		inTarget = false
+	}
 	for _, line := range lines {
-		trim := strings.TrimSpace(line)
-		if strings.HasPrefix(trim, "[") && strings.HasSuffix(trim, "]") {
-			if trim == header {
-				skipping = true
-				removed = true
+		if hdr, ok := stripTOMLHeaderLine(line); ok {
+			flushPending()
+			if hdr == header {
+				inTarget = true
+				pending = append(pending, line)
 				continue
 			}
-			skipping = false
 		}
-		if !skipping {
+		if inTarget {
+			pending = append(pending, line)
+		} else {
 			out = append(out, line)
 		}
 	}
+	flushPending()
 	if !removed {
 		return nil
 	}
