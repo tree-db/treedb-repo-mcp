@@ -13663,3 +13663,208 @@ func TestPRGateWatcher_WatchAdmissionBackpressureCountsInFlightRetries(t *testin
 		t.Fatalf("expected Watch to succeed after in-flight retries completed, got %v", err)
 	}
 }
+
+func TestWaitForMessages_RevalidatesInboxSnapshotAfterRollback(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-rsr"
+	const sessID = "session-rsr-0001"
+	ctx := context.Background()
+
+	seed, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-rsr", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-rsr", ToAgentID: agentID, Repo: repo, Subject: "first", Body: "first",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-rsr", ToAgentID: agentID, Repo: repo, Subject: "second", Body: "second",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg2: %v", err)
+	}
+	_ = msg2
+
+	// Waiter A claims msg1 and blocks inside flushManagerOnlyUnlocked.
+	svc.flushMu.Lock()
+	ctxA, cancelA := context.WithCancel(ctx)
+	errACh := make(chan error, 1)
+	go func() {
+		_, wErr := svc.WaitForMessages(ctxA, WaitMessagesOptions{
+			AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: seed.ID,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 2 * time.Second,
+		})
+		errACh <- wErr
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	marked1 := false
+	for time.Now().Before(deadline) {
+		for _, m := range svc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 5}) {
+			if m.ID == msg1.ID {
+				if _, ok := m.DeliveredBySession[sessID]; ok {
+					marked1 = true
+					break
+				}
+			}
+		}
+		if marked1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !marked1 {
+		svc.flushMu.Unlock()
+		cancelA()
+		t.Fatal("timed out waiting for waiter A to claim msg1 before flush")
+	}
+
+	// Pause waiter B right after its Inbox snapshot read msg2 (skipping A's
+	// provisional claim on msg1), until waiter A finishes rolling back msg1.
+	bReadSnapshot := make(chan struct{})
+	releaseB := make(chan struct{})
+	var bOnce atomic.Bool
+	bOnce.Store(true)
+	svc.waitAfterInboxFn = func() {
+		if bOnce.CompareAndSwap(true, false) {
+			close(bReadSnapshot)
+			<-releaseB
+		}
+	}
+
+	resBCh := make(chan WaitMessagesResult, 1)
+	errBCh := make(chan error, 1)
+	go func() {
+		res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: seed.ID,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 3 * time.Second,
+		})
+		errBCh <- wErr
+		resBCh <- res
+	}()
+
+	select {
+	case <-bReadSnapshot:
+	case <-time.After(2 * time.Second):
+		svc.flushMu.Unlock()
+		cancelA()
+		close(releaseB)
+		t.Fatal("timed out waiting for waiter B to read stale inbox snapshot")
+	}
+
+	// Complete waiter A's rollback BEFORE releasing waiter B into its claim call.
+	cancelA()
+	svc.flushMu.Unlock()
+	select {
+	case errA := <-errACh:
+		if !errors.Is(errA, context.Canceled) {
+			close(releaseB)
+			t.Fatalf("expected waiter A context.Canceled, got %v", errA)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseB)
+		t.Fatal("timed out waiting for waiter A rollback")
+	}
+
+	// Waiter B MUST detect deliveryRollbackGen changed, skip claiming msg2,
+	// re-read Inbox, and return restored msg1.
+	close(releaseB)
+	var resB WaitMessagesResult
+	select {
+	case resB = <-resBCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waiter B result")
+	}
+	if errB := <-errBCh; errB != nil {
+		t.Fatalf("WaitForMessages B: %v", errB)
+	}
+	if resB.TimedOut || len(resB.Messages) != 1 || resB.Messages[0].ID != msg1.ID {
+		t.Fatalf("expected waiter B to re-read Inbox after rollback and return msg1 (%s), got %+v", msg1.ID, resB)
+	}
+}
+
+func TestWaitForMessages_UnrelatedIdleWaiterDoesNotWakeOnSuccessfulClaim(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	ctx := context.Background()
+
+	// Capture rollback signal before idle waiter blocks.
+	idleRollbackCh, idleGen := svc.deliveryRollbackSignal()
+
+	idleEntered := make(chan struct{})
+	var idleOnce atomic.Bool
+	idleOnce.Store(true)
+	svc.waitBeforeLiveRecvFn = func() {
+		if idleOnce.CompareAndSwap(true, false) {
+			close(idleEntered)
+		}
+	}
+
+	idleDone := make(chan WaitMessagesResult, 1)
+	idleErrCh := make(chan error, 1)
+	idleCtx, cancelIdle := context.WithCancel(ctx)
+	defer cancelIdle()
+	go func() {
+		res, wErr := svc.WaitForMessages(idleCtx, WaitMessagesOptions{
+			AgentID: "agent-idle", SessionID: "session-idle-0001", Repo: repo,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 2 * time.Second,
+		})
+		idleErrCh <- wErr
+		idleDone <- res
+	}()
+
+	select {
+	case <-idleEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for idle waiter to block on live receive")
+	}
+
+	// Unrelated agent Y sends and successfully claims 3 messages.
+	for i := 0; i < 3; i++ {
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender-y", ToAgentID: "agent-y", Repo: repo,
+			Subject: "y-" + strconv.Itoa(i), Body: "body",
+		}); err != nil {
+			t.Fatalf("SendMessage y-%d: %v", i, err)
+		}
+		res, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID: "agent-y", SessionID: "session-y-0001", Repo: repo,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: time.Second,
+		})
+		if err != nil || len(res.Messages) != 1 {
+			t.Fatalf("WaitForMessages y-%d: err=%v res=%+v", i, err, res)
+		}
+	}
+
+	// Verify the service-wide rollback channel was NOT closed and rollbackGen did
+	// NOT advance on unrelated successful claims (0 spurious wakeups/rechecks).
+	select {
+	case <-idleRollbackCh:
+		t.Fatal("deliveryRollbackCh must not close on successful delivery claim")
+	default:
+	}
+	_, curGen := svc.deliveryRollbackSignal()
+	if curGen != idleGen {
+		t.Fatalf("expected deliveryRollbackGen unchanged (%d), got %d", idleGen, curGen)
+	}
+
+	// Also verify the idle waiter did not re-enter waitBeforeLiveRecvFn.
+	cancelIdle()
+	select {
+	case <-idleDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for idle waiter cancellation")
+	}
+}
