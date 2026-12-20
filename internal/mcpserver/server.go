@@ -3427,45 +3427,42 @@ func openDaemonAutoStartLog(logPath string) (*os.File, error) {
 }
 
 // acquireDaemonAutoStartLock serializes auto-start attempts per socket path so
-// concurrent MCP clients do not race opening the store before the first daemon
-// binds the Unix socket. The lock file is intentionally never unlinked so
-// mutual exclusion holds across concurrent waiters.
-func acquireDaemonAutoStartLock(ctx context.Context, lockPath, sockPath, logPath string, deadline time.Time) (*os.File, bool, error) {
+// concurrent MCP clients do not race opening the store or truncating the
+// startup log before the owning daemon finishes initialization or its starter
+// finishes reading the failure log tail. The lock file is intentionally never
+// unlinked so mutual exclusion holds across concurrent waiters.
+func acquireDaemonAutoStartLock(ctx context.Context, lockPath, sockPath, logPath string, deadline time.Time) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return nil, false, nil
+		return nil, nil
 	}
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, false, nil
+		return nil, nil
 	}
 	acquired, retryable, flockErr := tryFlockExclusive(f)
 	if acquired {
-		return f, false, nil
+		return f, nil
 	}
 	if !retryable {
 		_ = f.Close()
-		return nil, false, nil
+		return nil, nil
 	}
 	_ = flockErr
 
 	ticker := time.NewTicker(daemonAutoStartLockPollInterval)
 	defer ticker.Stop()
 	for {
-		if canDialUnix(sockPath) {
-			_ = f.Close()
-			return nil, true, nil
-		}
 		if ctx.Err() != nil {
 			_ = f.Close()
 			prefix := "canceled waiting for auto-started daemon"
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				prefix = "timed out waiting for auto-started daemon"
 			}
-			return nil, false, formatDaemonAutoStartErr(prefix, sockPath, logPath, nil, ctx.Err())
+			return nil, formatDaemonAutoStartErr(prefix, sockPath, logPath, nil, ctx.Err())
 		}
 		if !time.Now().Before(deadline) {
 			_ = f.Close()
-			return nil, false, formatDaemonAutoStartErr("timed out waiting for auto-started daemon", sockPath, logPath, nil, nil)
+			return nil, formatDaemonAutoStartErr("timed out waiting for auto-started daemon", sockPath, logPath, nil, nil)
 		}
 		select {
 		case <-ctx.Done():
@@ -3474,18 +3471,28 @@ func acquireDaemonAutoStartLock(ctx context.Context, lockPath, sockPath, logPath
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				prefix = "timed out waiting for auto-started daemon"
 			}
-			return nil, false, formatDaemonAutoStartErr(prefix, sockPath, logPath, nil, ctx.Err())
+			return nil, formatDaemonAutoStartErr(prefix, sockPath, logPath, nil, ctx.Err())
 		case <-ticker.C:
+			// Never accept canDialUnix while another OFD holds the startup lock:
+			// MultiDaemon binds the Unix socket before TLS setup finishes, and a
+			// dying child's parent reads the failure log tail before unlocking.
 			acquired, retryable, _ = tryFlockExclusive(f)
 			if acquired {
-				return f, false, nil
+				return f, nil
 			}
 			if !retryable {
 				_ = f.Close()
-				return nil, false, nil
+				return nil, nil
 			}
 		}
 	}
+}
+
+func daemonReady(sockPath, lockPath string, requireUnlocked bool) bool {
+	if requireUnlocked && !autoStartLockUnlocked(lockPath) {
+		return false
+	}
+	return canDialUnix(sockPath)
 }
 
 func releaseDaemonAutoStartLock(f *os.File) {
@@ -3552,7 +3559,7 @@ func formatDaemonAutoStartErr(prefix, sockPath, logPath string, logOpenErr, caus
 }
 
 func ensureDaemonSocket(ctx context.Context, sockPath string, autoStartArgs []string) error {
-	if canDialUnix(sockPath) {
+	if daemonReady(sockPath, daemonAutoStartLockPath(sockPath), true) {
 		return nil
 	}
 	if len(autoStartArgs) == 0 {
@@ -3570,22 +3577,25 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 	logPath := daemonAutoStartLogPath(sockPath)
 	lockPath := daemonAutoStartLockPath(sockPath)
 
-	lockFile, alreadyListening, err := acquireDaemonAutoStartLock(ctx, lockPath, sockPath, logPath, deadline)
-	if alreadyListening {
-		return nil
-	}
+	lockFile, err := acquireDaemonAutoStartLock(ctx, lockPath, sockPath, logPath, deadline)
 	if err != nil {
 		return err
 	}
-	lockTransferred := false
+	keepLockOnReturn := false
 	if lockFile != nil {
 		defer func() {
-			if !lockTransferred {
-				releaseDaemonAutoStartLock(lockFile)
+			if keepLockOnReturn {
+				// Close parent's fd WITHOUT LOCK_UN so the still-booting child's
+				// inherited OFD keeps the flock held until DetachAutoStartStartupLog
+				// unlocks it or the child exits (or on success, after child unlocked).
+				_ = lockFile.Close()
+				return
 			}
+			releaseDaemonAutoStartLock(lockFile)
 		}()
 	}
-	// Re-check socket readiness after acquiring the per-socket startup lock.
+	// Re-check socket readiness now that we exclusively hold the startup lock
+	// (no other starter or booting daemon holds it).
 	if canDialUnix(sockPath) {
 		return nil
 	}
@@ -3614,20 +3624,18 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 		}
 		return fmt.Errorf("auto-start daemon (log: %s): %w", logPath, err)
 	}
-	if attachedLock {
-		// Transfer flock ownership to the child via the inherited open file
-		// description (close without LOCK_UN). The kernel keeps the lock held
-		// until the daemon binds its listeners and calls DetachAutoStartStartupLog
-		// (or exits), so a timeout/cancel in this proxy cannot let a second proxy
-		// truncate the startup log or spawn a competing daemon.
-		_ = lockFile.Close()
-		lockTransferred = true
-	}
 	if logFile != nil {
 		// Parent closes its write descriptor immediately after spawn; child inherits its own.
 		_ = logFile.Close()
 	}
 
+	// Retain lockFile open until the polling loop resolves:
+	// - On early exit: parent's OFD keeps LOCK_EX held while reading the log tail,
+	//   then defer calls LOCK_UN + Close() so waiting callers cannot truncate it early.
+	// - On timeout/cancel: defer closes parent's fd WITHOUT LOCK_UN so the running
+	//   child keeps LOCK_EX until it calls DetachAutoStartStartupLog() or exits.
+	// - On ready: daemonReady only returns true once the child has unlocked OFD
+	//   (via DetachAutoStartStartupLog) AND the socket is dialable.
 	// Reap asynchronously so early daemon exit aborts polling immediately.
 	// Do not call cmd.Process.Release() once cmd.Wait() is running; with
 	// Setsid set, a healthy daemon survives proxy exit and is reparented to PID 1.
@@ -3644,13 +3652,26 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 	for {
 		select {
 		case <-ctx.Done():
+			if daemonReady(sockPath, lockPath, attachedLock) {
+				if attachedLock {
+					keepLockOnReturn = true
+				}
+				return nil
+			}
 			prefix := "canceled waiting for auto-started daemon"
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				prefix = "timed out waiting for auto-started daemon"
 			}
-			return formatDaemonAutoStartErr(prefix, sockPath, logPath, logOpenErr, ctx.Err())
+			err := formatDaemonAutoStartErr(prefix, sockPath, logPath, logOpenErr, ctx.Err())
+			if attachedLock {
+				keepLockOnReturn = true
+			}
+			return err
 		case waitErr := <-exitCh:
-			if canDialUnix(sockPath) {
+			if daemonReady(sockPath, lockPath, attachedLock) {
+				if attachedLock {
+					keepLockOnReturn = true
+				}
 				return nil
 			}
 			prefix := "auto-started daemon exited before listening"
@@ -3659,12 +3680,22 @@ func ensureDaemonSocketWithTimeout(ctx context.Context, sockPath, exe string, au
 			}
 			return formatDaemonAutoStartErr(prefix, sockPath, logPath, logOpenErr, waitErr)
 		case <-deadlineTimer.C:
-			if canDialUnix(sockPath) {
+			if daemonReady(sockPath, lockPath, attachedLock) {
+				if attachedLock {
+					keepLockOnReturn = true
+				}
 				return nil
 			}
-			return formatDaemonAutoStartErr("timed out waiting for auto-started daemon", sockPath, logPath, logOpenErr, nil)
+			err := formatDaemonAutoStartErr("timed out waiting for auto-started daemon", sockPath, logPath, logOpenErr, nil)
+			if attachedLock {
+				keepLockOnReturn = true
+			}
+			return err
 		case <-pollTicker.C:
-			if canDialUnix(sockPath) {
+			if daemonReady(sockPath, lockPath, attachedLock) {
+				if attachedLock {
+					keepLockOnReturn = true
+				}
 				return nil
 			}
 		}

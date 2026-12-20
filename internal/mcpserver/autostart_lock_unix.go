@@ -42,3 +42,21 @@ func unlockFlock(f *os.File) {
 	}
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 }
+
+// autoStartLockUnlocked opens a distinct open file description for lockPath
+// and reports whether no other OFD currently holds an exclusive flock on it.
+// Missing lock files or unsupported filesystems are treated as unlocked so
+// externally started or legacy daemons remain dialable immediately.
+func autoStartLockUnlocked(lockPath string) bool {
+	f, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	acquired, retryable, _ := tryFlockExclusive(f)
+	if acquired {
+		unlockFlock(f)
+		return true
+	}
+	return !retryable
+}

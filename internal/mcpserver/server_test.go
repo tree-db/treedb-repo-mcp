@@ -1418,6 +1418,7 @@ func TestAutoStartDaemonHelper(t *testing.T) {
 			fmt.Fprintf(os.Stderr, "listen unix: %v\n", err)
 			os.Exit(2)
 		}
+		daemon.DetachAutoStartStartupLog()
 		go func() {
 			for {
 				c, acceptErr := ln.Accept()
@@ -1461,6 +1462,37 @@ func TestAutoStartDaemonHelper(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		_ = ln.Close()
 		os.Exit(0)
+	case "bind_then_fail":
+		sockPath := os.Getenv("TREEDB_MCP_442_HELPER_SOCK")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "listen unix: %v\n", err)
+			os.Exit(2)
+		}
+		defer ln.Close()
+		// Keep the startup flock held while socket is dialable (simulating
+		// MultiDaemon binding unix before TLS setup fails), then exit without unlocking.
+		time.Sleep(300 * time.Millisecond)
+		fmt.Fprintln(os.Stderr, "tls config invalid")
+		os.Exit(4)
+	case "fail_counter":
+		spawnDir := os.Getenv("TREEDB_MCP_442_HELPER_SPAWNDIR")
+		seq := 0
+		for i := 1; i <= 10; i++ {
+			f, err := os.OpenFile(filepath.Join(spawnDir, fmt.Sprintf("seq-%d.txt", i)), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err == nil {
+				_ = f.Close()
+				seq = i
+				break
+			}
+		}
+		if seq == 1 {
+			time.Sleep(200 * time.Millisecond)
+		} else {
+			time.Sleep(50 * time.Millisecond)
+		}
+		fmt.Fprintf(os.Stderr, "diagnostic-from-daemon-%d\n", seq)
+		os.Exit(5)
 	default:
 		return
 	}
@@ -1728,6 +1760,96 @@ func TestRunStdioProxy_AutoStartTimeoutThenSecondCallerReusesSingleDaemon(t *tes
 	}
 	if !strings.Contains(string(logBytes), "still booting slow daemon") {
 		t.Fatalf("expected startup log to remain intact (not truncated by caller 2), got: %q", string(logBytes))
+	}
+}
+
+func TestRunStdioProxy_BindsSocketThenFailsBeforeUnlock(t *testing.T) {
+	dir, err := os.MkdirTemp("", "tmcp442-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	sockPath := filepath.Join(dir, "daemon.sock")
+	t.Setenv("TREEDB_MCP_442_HELPER", "bind_then_fail")
+	t.Setenv("TREEDB_MCP_442_HELPER_SOCK", sockPath)
+
+	err = mcpserver.RunStdioProxyWithProfile(
+		context.Background(),
+		sockPath,
+		[]string{"-test.run=^TestAutoStartDaemonHelper$"},
+		bytes.NewReader(nil),
+		&bytes.Buffer{},
+		mcpserver.ProfileFull,
+	)
+	if err == nil {
+		t.Fatal("expected failure when daemon binds socket while holding startup lock and exits before unlock")
+	}
+	msg := err.Error()
+	for _, want := range []string{"exit status 4", "tls config invalid"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected error to contain %q, got: %s", want, msg)
+		}
+	}
+}
+
+func TestRunStdioProxy_ConcurrentFailingStartsPreserveEachDiagnostic(t *testing.T) {
+	dir, err := os.MkdirTemp("", "tmcp442-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	spawnDir := filepath.Join(dir, "spawns")
+	if err := os.MkdirAll(spawnDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(dir, "daemon.sock")
+	t.Setenv("TREEDB_MCP_442_HELPER", "fail_counter")
+	t.Setenv("TREEDB_MCP_442_HELPER_SPAWNDIR", spawnDir)
+
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- mcpserver.RunStdioProxyWithProfile(
+				context.Background(),
+				sockPath,
+				[]string{"-test.run=^TestAutoStartDaemonHelper$"},
+				bytes.NewReader(nil),
+				&bytes.Buffer{},
+				mcpserver.ProfileFull,
+			)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	var seen1, seen2 bool
+	for callErr := range errs {
+		if callErr == nil {
+			t.Fatal("expected both concurrent failing starts to return errors")
+		}
+		msg := callErr.Error()
+		if !strings.Contains(msg, "exit status 5") {
+			t.Fatalf("expected exit status 5, got: %s", msg)
+		}
+		has1 := strings.Contains(msg, "diagnostic-from-daemon-1")
+		has2 := strings.Contains(msg, "diagnostic-from-daemon-2")
+		if has1 == has2 {
+			t.Fatalf("expected error to contain exactly one daemon's diagnostic, got: %s", msg)
+		}
+		if has1 {
+			seen1 = true
+		}
+		if has2 {
+			seen2 = true
+		}
+	}
+	if !seen1 || !seen2 {
+		t.Fatalf("expected both diagnostics to be preserved distinctly (seen1=%v seen2=%v)", seen1, seen2)
 	}
 }
 
