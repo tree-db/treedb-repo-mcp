@@ -1273,7 +1273,7 @@ function renderCoopLeaseRow(ctx, lease) {
               curCtx.ui.emitToast?.(err?.message || `Failed to release ${resKey}`, 'danger');
             }
           },
-        }, isStale ? 'Dismiss' : 'Release'),
+        }, isStale ? 'Retire' : 'Release'),
         el('button', {
           type: 'button',
           class: 'btn btn-sm btn-ghost',
@@ -1455,14 +1455,14 @@ function renderCoopLeasesPanel(ctx, needle) {
       el('button', {
         type: 'button',
         class: `btn btn-sm ${st.highlightReleaseAllStale ? 'btn-warn-highlight' : 'btn-ghost'}`,
-        title: 'Abandoned leases already expired and auto-clear after 24h. Dismiss now to hide from history.',
+        title: 'Explicitly retires abandoned leases via audited override (notifies previous holder). They otherwise auto-clear after 24h without action.',
         disabled: st.releaseAllBusy,
         dataset: {
           action: 'release-all-stale',
           highlight: st.highlightReleaseAllStale ? 'true' : 'false',
         },
         onClick: () => void runReleaseAllStale(ctx),
-      }, st.releaseAllBusy ? 'Clearing…' : `Clear History (${staleCount})`),
+      }, st.releaseAllBusy ? 'Retiring…' : `Retire Abandoned (${staleCount})`),
     );
   }
   actionBtns.push(
@@ -1478,21 +1478,31 @@ function renderCoopLeasesPanel(ctx, needle) {
   );
   clearAndAppend(st.els.leasesActions, actionBtns);
 
-  const visible = leases.filter((l) =>
+  const filteredByStatus = st.leaseStatus === 'open'
+    ? leases.filter((l) => String(l.state || '').toLowerCase() !== 'stale' && !l.is_stale)
+    : leases;
+
+  const visible = filteredByStatus.filter((l) =>
     matchesNeedle(needle, [
       l.resource, l.repo, l.holder_agent_id, l.branch, l.task_ref, l.summary, l.state, l.lease_id, l.holder_host,
     ]),
   );
 
-  if (leases.length === 0) {
-    clearAndAppend(st.els.leasesBody, emptyState(`No ${st.leaseStatus} cooperative leases`, 'Agents claim cooperative heartbeat leases to prevent conflicting edits.'));
+  if (filteredByStatus.length === 0) {
+    const emptyTitle = st.leaseStatus === 'stale'
+      ? 'No abandoned cooperative leases'
+      : `No ${st.leaseStatus} cooperative leases`;
+    const emptyHint = st.leaseStatus === 'open' && staleCount > 0
+      ? `${staleCount} abandoned lease${staleCount === 1 ? '' : 's'} excluded from open (auto-clears after 24h). View the abandoned tab to inspect.`
+      : 'Agents claim cooperative heartbeat leases to prevent conflicting edits.';
+    clearAndAppend(st.els.leasesBody, emptyState(emptyTitle, emptyHint));
   } else if (visible.length === 0) {
     clearAndAppend(st.els.leasesBody, emptyState('No matching cooperative leases', `No leases matched "${st.search}".`));
   } else {
     clearAndAppend(st.els.leasesBody, el('div', { class: 'coop-leases-list' }, visible.map((l) => renderCoopLeaseRow(ctx, l))));
   }
 
-  return { shown: visible.length, total: leases.length };
+  return { shown: visible.length, total: filteredByStatus.length };
 }
 
 function renderAll(ctx) {

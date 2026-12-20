@@ -871,7 +871,7 @@ test('Cooperative Leases: Release All Stale iterates via override release_only:t
 
   const releaseAllBtn = root.querySelector('button[data-action="release-all-stale"]');
   assert.ok(releaseAllBtn, 'expected Release All Stale button');
-  assert.match(releaseAllBtn.textContent, /Clear History \(2\)/);
+  assert.match(releaseAllBtn.textContent, /Retire Abandoned \(2\)/);
 
   releaseAllBtn.click();
   await flushMicrotasks();
