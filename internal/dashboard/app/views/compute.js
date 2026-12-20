@@ -379,7 +379,7 @@ function renderComputeLeaseRow(ctx, lease, isStale) {
   if (stale) {
     timingNode = el('span', {
       class: 'badge tabular',
-      title: 'Expired without explicit release; slot already freed. Auto-clears from history after 24h.',
+      title: 'Expired or missed affirmation; slot already freed. Auto-clears during maintenance 24h after original expiry.',
     }, `abandoned ${fmtSec(lease.stale_for_sec)}`);
   } else if (pendingAck) {
     timingNode = el('span', { class: 'badge badge-info tabular' }, `offer ${fmtSec(lease.ack_in_sec)} left`);
@@ -687,7 +687,7 @@ function renderComputePool(ctx, needle) {
     el('span', { class: 'badge badge-ok tabular' }, `${activeCount} active`),
     staleCount > 0 ? el('span', {
       class: 'badge tabular',
-      title: 'Expired without explicit release; slots already freed. Auto-clears from history after 24h.',
+      title: 'Expired or missed affirmation; slots already freed. Auto-clears during maintenance 24h after original expiry.',
     }, `${staleCount} abandoned`) : null,
   );
 
