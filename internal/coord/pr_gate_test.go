@@ -14374,3 +14374,170 @@ func TestWaitForMessages_CursorReconcilesLiveArrivalWithDroppedBurstMessage(t *t
 		t.Fatalf("expected live #34 (%s) after #33, got err=%v res=%+v", live34.ID, err, got2)
 	}
 }
+
+func TestWaitForMessages_CursorReconciliationIncludesEmptyRepoMessage(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-er"
+	const sessID = "session-er-0001"
+	ctx := context.Background()
+
+	seed, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-er", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	enteredLiveRecv := make(chan struct{})
+	var liveOnce atomic.Bool
+	liveOnce.Store(true)
+	svc.waitBeforeLiveRecvFn = func() {
+		if liveOnce.CompareAndSwap(true, false) {
+			close(enteredLiveRecv)
+		}
+	}
+
+	resCh := make(chan WaitMessagesResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: seed.ID,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 2 * time.Second,
+		})
+		errCh <- wErr
+		resCh <- res
+	}()
+
+	select {
+	case <-enteredLiveRecv:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for repo-filtered cursor WaitForMessages")
+	}
+
+	// Send a repo-independent (Repo: "") message while WaitForMessages filters by repo.
+	unscoped, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-er", ToAgentID: agentID, Repo: "", Subject: "global", Body: "must-deliver",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage unscoped: %v", err)
+	}
+
+	var res WaitMessagesResult
+	select {
+	case res = <-resCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for unscoped message delivery")
+	}
+	if wErr := <-errCh; wErr != nil {
+		t.Fatalf("WaitForMessages: %v", wErr)
+	}
+	if res.TimedOut || len(res.Messages) != 1 || res.Messages[0].ID != unscoped.ID {
+		t.Fatalf("expected unscoped msg %s delivered during repo-filtered cursor reconciliation, got %+v", unscoped.ID, res)
+	}
+}
+
+func TestWaitForMessages_CursorWaitRefusesAdvanceOnIncompleteInboxRead(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-inc"
+	const sessID = "session-inc-0001"
+	ctx := context.Background()
+
+	seed, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-inc", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	// Send an earlier message, then corrupt its stored JSON so decode fails.
+	corrupt, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-inc", ToAgentID: agentID, Repo: repo, Subject: "corrupt", Body: "bad",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage corrupt: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	later, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-inc", ToAgentID: agentID, Repo: repo, Subject: "later", Body: "readable",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage later: %v", err)
+	}
+	svc.mu.Lock()
+	pErr := svc.putDoc(svc.msgCol, []byte(corrupt.ID), []byte(`{"id":"`+corrupt.ID+`","to_agent_id":"`+agentID+`","to_lower":"`+agentID+`","to_session_id":"`+sessID+`","to_session_lower":"`+sessID+`","subject":12345}`))
+	svc.mu.Unlock()
+	if pErr != nil {
+		t.Fatalf("corrupt putDoc: %v", pErr)
+	}
+
+	// Cursor-based WaitForMessages MUST return an error and MUST NOT claim later.
+	if _, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: seed.ID,
+		Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: time.Second,
+	}); err == nil || !strings.Contains(err.Error(), "incomplete inbox read") {
+		t.Fatalf("expected incomplete inbox read error, got %v", err)
+	}
+
+	msgs := svc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 10})
+	for _, m := range msgs {
+		if m.ID == later.ID {
+			if _, claimed := m.DeliveredBySession[sessID]; claimed {
+				t.Fatalf("later message %s must NOT be claimed when earlier record failed to decode", later.ID)
+			}
+		}
+	}
+}
+
+func TestPRGateWatcher_SecondaryRateLimitClassifiedBeforeTruncation(t *testing.T) {
+	now := time.Date(2026, 12, 20, 16, 33, 0, 0, time.UTC)
+	distantReset := now.Add(50 * time.Minute)
+	longPrefix := strings.Repeat("x", 600)
+	body := `{"message":"` + longPrefix + ` You have exceeded a secondary rate limit."}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(distantReset.Unix(), 10))
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	gov := &fakeQuotaObserver{nowFn: func() time.Time { return now }}
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:      srv.URL,
+		Token:         "test-token",
+		QuotaObserver: gov,
+		NowFn:         func() time.Time { return now },
+	})
+	ctx := context.Background()
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: "tree-db/treedb-repo-mcp", PR: 1998, AgentID: "agent-sec", SessionID: "session-sec-0001", TTLSec: 600,
+	}); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	_ = w.PollOnce(ctx)
+	gov.mu.Lock()
+	calls := gov.observedCalls
+	lastStatus := gov.lastStatus
+	gotReset := gov.lastHdr.Get("X-RateLimit-Reset")
+	gotRem := gov.lastHdr.Get("X-RateLimit-Remaining")
+	gov.mu.Unlock()
+	if calls != 1 || lastStatus != http.StatusTooManyRequests {
+		t.Fatalf("expected secondary limit past byte 512 classified before truncation and forwarded as 429, got calls=%d status=%d", calls, lastStatus)
+	}
+	if gotReset != "" || gotRem != "" {
+		t.Fatalf("expected primary reset headers stripped for secondary limit past byte 512, got reset=%q rem=%q", gotReset, gotRem)
+	}
+}

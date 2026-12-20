@@ -104,10 +104,11 @@ type InboxOptions struct {
 	ThreadID        string `json:"thread_id,omitempty"`
 	Priority        string `json:"priority,omitempty"`
 	AfterID         string `json:"after_id,omitempty"`
-	UnreadOnly      *bool  `json:"unread_only,omitempty"` // default true
-	UndeliveredOnly bool   `json:"undelivered_only,omitempty"`
-	IncludeExpired  bool   `json:"include_expired,omitempty"`
-	Limit           int    `json:"limit,omitempty"`
+	UnreadOnly       *bool  `json:"unread_only,omitempty"` // default true
+	UndeliveredOnly  bool   `json:"undelivered_only,omitempty"`
+	IncludeExpired   bool   `json:"include_expired,omitempty"`
+	IncludeEmptyRepo bool   `json:"include_empty_repo,omitempty"`
+	Limit            int    `json:"limit,omitempty"`
 }
 
 // InboxResponse is returned by Inbox.
@@ -1485,13 +1486,18 @@ func isUnreadForAgent(rec MessageRecord, agentLower string) bool {
 }
 
 // Inbox returns messages addressed to opts.AgentID (and any canonical session aliases, including broadcasts).
-func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, error) {
+func (s *Service) Inbox(ctx context.Context, opts InboxOptions) (InboxResponse, error) {
+	res, _, err := s.inboxDetailed(ctx, opts)
+	return res, err
+}
+
+func (s *Service) inboxDetailed(_ context.Context, opts InboxOptions) (InboxResponse, bool, error) {
 	if s == nil {
-		return InboxResponse{}, nil
+		return InboxResponse{}, true, nil
 	}
 	agentID := trimRunes(opts.AgentID, 120)
 	if agentID == "" {
-		return InboxResponse{}, errors.New("agent_id is required for inbox")
+		return InboxResponse{}, false, errors.New("agent_id is required for inbox")
 	}
 	unreadOnly := true
 	if opts.UnreadOnly != nil {
@@ -1513,7 +1519,7 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 	s.mu.RLock()
 	if s.closed {
 		s.mu.RUnlock()
-		return InboxResponse{AgentID: agentID}, nil
+		return InboxResponse{AgentID: agentID}, false, nil
 	}
 	nowUnix := s.now().Unix()
 	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, opts.SessionID)
@@ -1521,17 +1527,23 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 	var all []MessageRecord
 	unreadTotal := 0
 	var candidates []MessageRecord
+	complete := true
 	if ids, ok := s.findMessageIDsForIdentityLocked(aliasLowers, canonSessionLower); ok {
-		candidates, _ = s.loadMessagesByIDsLocked(ids)
+		candidates, complete = s.loadMessagesByIDsLocked(ids)
 	} else {
 		s.stats.recordFullScan()
-		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
+		scanErr := forEachDoc(s.msgCol, func(_, doc []byte) error {
 			var rec MessageRecord
-			if DecodeMessageRecord(doc, &rec) == nil {
-				candidates = append(candidates, rec)
+			if DecodeMessageRecord(doc, &rec) != nil {
+				complete = false
+				return nil
 			}
+			candidates = append(candidates, rec)
 			return nil
 		})
+		if scanErr != nil {
+			complete = false
+		}
 	}
 	var pendingDeliveredIDs map[string]struct{}
 	if opts.UndeliveredOnly && len(s.pendingLiveDelivered) > 0 {
@@ -1556,7 +1568,7 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 		if !messageMatchesSessionRequest(rec, explicitReqSess, canonSessionLower, aliasLowers) {
 			continue
 		}
-		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {
+		if len(repoKeys) > 0 && !(opts.IncludeEmptyRepo && strings.TrimSpace(rec.Repo) == "") && !s.repoMatchesKeys(rec.Repo, repoKeys) {
 			continue
 		}
 		if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
@@ -1609,7 +1621,7 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 		AgentID:     agentID,
 		UnreadCount: unreadTotal,
 		Messages:    all,
-	}, nil
+	}, complete, nil
 }
 
 func (s *Service) countUnreadLocked(agentID string, nowUnix int64) int {

@@ -2621,17 +2621,24 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 			if !time.Now().Before(deadline) {
 				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
 			}
-			inbox, err := s.Inbox(ctx, InboxOptions{
-				AgentID:         aid,
-				SessionID:       opts.SessionID,
-				Repo:            canonRepo,
-				ThreadID:        opts.ThreadID,
-				Priority:        opts.Priority,
-				AfterID:         opts.AfterID,
-				UnreadOnly:      &unreadOnly,
-				UndeliveredOnly: undeliveredOnly,
-				Limit:           limit,
+			inbox, inboxComplete, err := s.inboxDetailed(ctx, InboxOptions{
+				AgentID:          aid,
+				SessionID:        opts.SessionID,
+				Repo:             canonRepo,
+				ThreadID:         opts.ThreadID,
+				Priority:         opts.Priority,
+				AfterID:          opts.AfterID,
+				UnreadOnly:       &unreadOnly,
+				UndeliveredOnly:  undeliveredOnly,
+				IncludeEmptyRepo: true,
+				Limit:            limit,
 			})
+			if opts.AfterID != "" && (err != nil || !inboxComplete) {
+				if err == nil {
+					err = errors.New("coord: incomplete inbox read; refusing to advance wait cursor")
+				}
+				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, err
+			}
 			if err != nil || len(inbox.Messages) == 0 {
 				break
 			}

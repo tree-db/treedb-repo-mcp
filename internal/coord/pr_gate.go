@@ -2506,7 +2506,10 @@ func isSecondaryPRGateRateLimit(status int, hdr http.Header, msg string) bool {
 }
 
 func (w *PRGateWatcher) recordRateLimit(status int, hdr http.Header, msg string, gov GitHubQuotaObserver) *PRGateRateLimitError {
-	secondary := isSecondaryPRGateRateLimit(status, hdr, msg)
+	return w.recordRateLimitWithClass(status, hdr, msg, isSecondaryPRGateRateLimit(status, hdr, msg), gov)
+}
+
+func (w *PRGateWatcher) recordRateLimitWithClass(status int, hdr http.Header, msg string, secondary bool, gov GitHubQuotaObserver) *PRGateRateLimitError {
 	effHdr := hdr
 	if secondary {
 		effHdr = cloneBackoffHeaders(hdr, true)
@@ -2823,18 +2826,20 @@ func (w *PRGateWatcher) executeBatchQuery(
 	}
 	if readErr != nil {
 		if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
+			secondary := isSecondaryPRGateRateLimit(resp.StatusCode, resp.Header, bodyStr)
 			msg := readErr.Error()
 			if bodyStr != "" && !errors.Is(readErr, errPRGateRespTooLarge) {
 				msg = truncatePRGateError(bodyStr)
-			} else if isSecondaryPRGateRateLimit(resp.StatusCode, resp.Header, bodyStr) {
+			} else if secondary {
 				msg = "secondary rate limit: " + readErr.Error()
 			}
-			return prGateBatchResult{rl: rl}, w.recordRateLimit(resp.StatusCode, resp.Header, msg, gov)
+			return prGateBatchResult{rl: rl}, w.recordRateLimitWithClass(resp.StatusCode, resp.Header, msg, secondary, gov)
 		}
 		return prGateBatchResult{rl: rl}, readErr
 	}
 	if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
-		return prGateBatchResult{rl: rl}, w.recordRateLimit(resp.StatusCode, resp.Header, truncatePRGateError(bodyStr), gov)
+		secondary := isSecondaryPRGateRateLimit(resp.StatusCode, resp.Header, bodyStr)
+		return prGateBatchResult{rl: rl}, w.recordRateLimitWithClass(resp.StatusCode, resp.Header, truncatePRGateError(bodyStr), secondary, gov)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return prGateBatchResult{rl: rl}, fmt.Errorf("pr_gate: github graphql HTTP %d: %s", resp.StatusCode, truncatePRGateError(bodyStr))
@@ -3343,18 +3348,20 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 	}
 	if readErr != nil {
 		if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
+			secondary := isSecondaryPRGateRateLimit(resp.StatusCode, resp.Header, bodyStr)
 			msg := readErr.Error()
 			if bodyStr != "" && !errors.Is(readErr, errPRGateRespTooLarge) {
 				msg = truncatePRGateError(bodyStr)
-			} else if isSecondaryPRGateRateLimit(resp.StatusCode, resp.Header, bodyStr) {
+			} else if secondary {
 				msg = "secondary rate limit: " + readErr.Error()
 			}
-			return nil, rl, w.recordRateLimit(resp.StatusCode, resp.Header, msg, gov)
+			return nil, rl, w.recordRateLimitWithClass(resp.StatusCode, resp.Header, msg, secondary, gov)
 		}
 		return nil, rl, readErr
 	}
 	if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
-		return nil, rl, w.recordRateLimit(resp.StatusCode, resp.Header, truncatePRGateError(bodyStr), gov)
+		secondary := isSecondaryPRGateRateLimit(resp.StatusCode, resp.Header, bodyStr)
+		return nil, rl, w.recordRateLimitWithClass(resp.StatusCode, resp.Header, truncatePRGateError(bodyStr), secondary, gov)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, rl, fmt.Errorf("pr_gate: %s page HTTP %d: %s", label, resp.StatusCode, truncatePRGateError(bodyStr))
