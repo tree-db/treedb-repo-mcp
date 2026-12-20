@@ -306,34 +306,35 @@ type prGateTarget struct {
 type PRGateWatcher struct {
 	svc *Service
 
-	mu                  sync.Mutex
-	cfg                 PRGateConfig
-	watches             map[string]*prGateWatchEntry
-	pendingByKey        map[prGatePendingKey]prGatePendingItem
-	nextPendingPruneLen int
-	deliveredSeq        map[prGateDeliveryKey]uint64
-	stateSeq            uint64
-	subGen              uint64
-	sessEpoch           uint64
-	sendNotifyFn        func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error
-	tokenLookupFn       func() string
-	tokenLookupActive   bool
-	tokenLookupDone     chan struct{}
-	tokenResolved       bool
-	tokenIsAuto         bool
-	tokenRetryAt        time.Time
-	cachedToken         string
-	backoffUntil        time.Time
-	graphqlObserved     bool
-	graphqlLimit        int
-	graphqlRemaining    int
-	graphqlResetAt      time.Time
-	pollCount           int64
-	rateLimitHits       int64
-	nextPollKey         string
-	lastPollAt          time.Time
-	lastError           string
-	pollerRunning       bool
+	mu                   sync.Mutex
+	cfg                  PRGateConfig
+	watches              map[string]*prGateWatchEntry
+	pendingByKey         map[prGatePendingKey]prGatePendingItem
+	pendingMarkerRepairs map[string]prGatePendingItem
+	nextPendingPruneLen  int
+	deliveredSeq         map[prGateDeliveryKey]uint64
+	stateSeq             uint64
+	subGen               uint64
+	sessEpoch            uint64
+	sendNotifyFn         func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error
+	tokenLookupFn        func() string
+	tokenLookupActive    bool
+	tokenLookupDone      chan struct{}
+	tokenResolved        bool
+	tokenIsAuto          bool
+	tokenRetryAt         time.Time
+	cachedToken          string
+	backoffUntil         time.Time
+	graphqlObserved      bool
+	graphqlLimit         int
+	graphqlRemaining     int
+	graphqlResetAt       time.Time
+	pollCount            int64
+	rateLimitHits        int64
+	nextPollKey          string
+	lastPollAt           time.Time
+	lastError            string
+	pollerRunning        bool
 }
 
 // NewPRGateWatcher constructs a PRGateWatcher bound to svc.
@@ -1130,8 +1131,12 @@ func (w *PRGateWatcher) canContinuePagination(rl prGateRateLimitInfo) bool {
 	return w.canPollLocked(now)
 }
 
+func isMarkerRepairItem(item prGatePendingItem) bool {
+	return item.inserted && item.published && !item.markersPersisted && item.msgID != ""
+}
+
 func (w *PRGateWatcher) shouldDropNonterminalBeforeSend(item *prGatePendingItem) bool {
-	if item.terminal {
+	if item.terminal || isMarkerRepairItem(*item) {
 		return false
 	}
 	w.mu.Lock()
@@ -1154,7 +1159,7 @@ func (w *PRGateWatcher) deliverImmediate(ctx context.Context, items []prGatePend
 	var failed []prGatePendingItem
 	var delivered []prGatePendingItem
 	for _, item := range items {
-		if item.terminal && item.expiresAt <= nowUnix {
+		if item.terminal && !isMarkerRepairItem(item) && item.expiresAt <= nowUnix {
 			continue
 		}
 		if w.shouldDropNonterminalBeforeSend(&item) {
@@ -1249,6 +1254,11 @@ func (w *PRGateWatcher) isActiveNonterminalSubLocked(item prGatePendingItem) boo
 }
 
 func (w *PRGateWatcher) isSupersededItem(item prGatePendingItem) bool {
+	if isMarkerRepairItem(item) {
+		// Post-publication marker repairs belong to a specific msgID and must
+		// finish even if a newer notification already advanced deliveredSeq.
+		return false
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.isActiveNonterminalSubLocked(item) {
@@ -1328,6 +1338,16 @@ func (w *PRGateWatcher) syncPendingExpiryLocked(item *prGatePendingItem) {
 }
 
 func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
+	if isMarkerRepairItem(item) {
+		if item.attempts >= maxPRGateNotifyAttempts {
+			return
+		}
+		if w.pendingMarkerRepairs == nil {
+			w.pendingMarkerRepairs = make(map[string]prGatePendingItem)
+		}
+		w.pendingMarkerRepairs[item.msgID] = item
+		return
+	}
 	if !w.isActiveNonterminalSubLocked(item) {
 		return
 	}
@@ -1439,12 +1459,17 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 
 func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 	w.mu.Lock()
-	if len(w.pendingByKey) == 0 {
+	if len(w.pendingByKey) == 0 && len(w.pendingMarkerRepairs) == 0 {
 		w.mu.Unlock()
 		return
 	}
 	nowUnix := w.nowLocked().Unix()
-	batch := make([]prGatePendingItem, 0, len(w.pendingByKey))
+	batch := make([]prGatePendingItem, 0, len(w.pendingByKey)+len(w.pendingMarkerRepairs))
+	for _, item := range w.pendingMarkerRepairs {
+		if item.attempts < maxPRGateNotifyAttempts {
+			batch = append(batch, item)
+		}
+	}
 	for _, item := range w.pendingByKey {
 		if item.expiresAt <= nowUnix || item.attempts >= maxPRGateNotifyAttempts {
 			continue
@@ -1458,6 +1483,7 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 	}
 	w.pruneExpiredLocked(nowUnix)
 	w.pendingByKey = nil
+	w.pendingMarkerRepairs = nil
 	w.nextPendingPruneLen = maxPRGatePendingNotifies
 	sendFn := w.sendNotifyFn
 	w.mu.Unlock()
@@ -3229,20 +3255,25 @@ func parsePRGateBatchData(data []byte, aliases []prGateAliasMap) ([]PRGateState,
 	})
 	_ = scratch
 
-	out := make([]PRGateState, 0, len(aliases))
-	pages := make([]prGateNodePageState, 0, len(aliases))
-	for _, a := range aliases {
-		repoVal, ok := repoObjects[a.repoAlias]
-		if !ok {
-			continue
-		}
-		var prVal []byte
+	// Decode each repository object once into prAlias -> raw JSON so parsing N
+	// PRs in the same repo is O(N) instead of O(N^2), while preserving the
+	// caller's rotated aliases order.
+	prObjects := make(map[string]map[string][]byte, len(repoObjects))
+	for ra, repoVal := range repoObjects {
+		prs := make(map[string][]byte)
 		_ = jsoncodec.DecodeObject(repoVal, func(key, val []byte, dt jsonparser.ValueType) error {
-			if string(key) == a.prAlias && dt == jsonparser.Object {
-				prVal = val
+			if dt == jsonparser.Object {
+				prs[string(key)] = val
 			}
 			return nil
 		})
+		prObjects[ra] = prs
+	}
+
+	out := make([]PRGateState, 0, len(aliases))
+	pages := make([]prGateNodePageState, 0, len(aliases))
+	for _, a := range aliases {
+		prVal := prObjects[a.repoAlias][a.prAlias]
 		if len(prVal) == 0 {
 			continue
 		}

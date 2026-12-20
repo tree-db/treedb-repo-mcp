@@ -7608,10 +7608,10 @@ func TestPRGateWatcher_MarkerUpdateFailureRetriesWithoutDoublePublish(t *testing
 	}
 	w.mu.Lock()
 	var queued prGatePendingItem
-	for _, it := range w.pendingByKey {
+	for _, it := range w.pendingMarkerRepairs {
 		queued = it
 	}
-	pendingLen := len(w.pendingByKey)
+	pendingLen := len(w.pendingMarkerRepairs)
 	w.mu.Unlock()
 	if pendingLen != 1 || !queued.inserted || !queued.published || queued.markersPersisted || queued.pendingMarkerRec == nil {
 		t.Fatalf("expected queued retry with inserted=true published=true markersPersisted=false pendingMarkerRec!=nil, got len=%d item=%+v", pendingLen, queued)
@@ -8229,5 +8229,90 @@ func TestPRGateWatcher_Truncated403SecondaryBodyStillTriggersBackoffAndGovernor(
 	gov.mu.Unlock()
 	if calls != 1 || obsStatus != http.StatusTooManyRequests {
 		t.Fatalf("expected shared governor observed with 429 once, got calls=%d status=%d", calls, obsStatus)
+	}
+}
+
+func TestPRGateWatcher_ConsecutiveMarkerFailuresSurviveNewerDeliveredTransition(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const sessID = "session-cmf-0001"
+	const repo = "tree-db/treedb-repo-mcp"
+	sub, unsub, err := svc.SubscribeMessages("agent-cmf", "watch", sessID, "", repo)
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+	_ = drainSub(sub.Ch)
+
+	var failMarkers atomic.Bool
+	failMarkers.Store(true)
+	svc.prGatePutMarkerFn = func(key, raw []byte) error {
+		if failMarkers.Load() {
+			return errors.New("injected marker outage")
+		}
+		return svc.putDoc(svc.msgCol, key, raw)
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1080, AgentID: "agent-cmf", SessionID: sessID})
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1080"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-cmf", sessionLower: sessID}]
+	now := time.Now()
+	item1 := w.makePendingItems(now, entry, []string{"rollup_changed:PENDING"}, PRGateState{Repo: repo, PR: 1080, State: "OPEN", RollupState: "PENDING"}, []PRGateSubscriber{subInfo}, false)
+	item2 := w.makePendingItems(now.Add(time.Millisecond), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1080, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	item3 := w.makePendingItems(now.Add(2*time.Millisecond), entry, []string{"rollup_changed:SUCCESS"}, PRGateState{Repo: repo, PR: 1080, State: "OPEN", RollupState: "SUCCESS"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Items 1 and 2 fail marker persistence; both must be retained independently.
+	w.deliverImmediate(ctx, item1)
+	w.deliverImmediate(ctx, item2)
+	// Item 3 succeeds completely and advances deliveredSeq past items 1 and 2.
+	failMarkers.Store(false)
+	w.deliverImmediate(ctx, item3)
+
+	// Flush must still repair BOTH older items without being suppressed by item 3's deliveredSeq.
+	w.flushPendingNotifications(ctx)
+
+	msgs := svc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 10})
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 persisted messages, got %d", len(msgs))
+	}
+	for _, m := range msgs {
+		if m.DeliveredBySession[sessID] == 0 {
+			t.Fatalf("expected DeliveredBySession persisted for repaired msg %s, got %+v", m.ID, m)
+		}
+	}
+}
+
+func TestPRGateWatcher_ParseBatchDataSinglePassPreservesRotatedOrder(t *testing.T) {
+	raw := []byte(`{
+		"rateLimit": {"limit": 5000, "remaining": 4999, "resetAt": "2026-12-20T13:00:00Z"},
+		"r0": {
+			"p0": {"number": 10, "state": "OPEN", "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			"p1": {"number": 11, "state": "OPEN", "headRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+			"p2": {"number": 12, "state": "OPEN", "headRefOid": "cccccccccccccccccccccccccccccccccccccccc"}
+		}
+	}`)
+	aliases := []prGateAliasMap{
+		{repoAlias: "r0", prAlias: "p2", target: prGateTarget{key: "org/repo#12", repo: "org/repo", owner: "org", name: "repo", pr: 12}},
+		{repoAlias: "r0", prAlias: "p0", target: prGateTarget{key: "org/repo#10", repo: "org/repo", owner: "org", name: "repo", pr: 10}},
+		{repoAlias: "r0", prAlias: "p1", target: prGateTarget{key: "org/repo#11", repo: "org/repo", owner: "org", name: "repo", pr: 11}},
+	}
+	states, rl, pages := parsePRGateBatchData(raw, aliases)
+	if !rl.observed || rl.remaining != 4999 {
+		t.Fatalf("expected rateLimit remaining=4999, got %+v", rl)
+	}
+	wantPRs := []int{12, 10, 11}
+	if len(states) != len(wantPRs) || len(pages) != len(wantPRs) {
+		t.Fatalf("expected %d states/pages, got %d/%d", len(wantPRs), len(states), len(pages))
+	}
+	for i, wp := range wantPRs {
+		if states[i].PR != wp || pages[i].target.pr != wp {
+			t.Fatalf("index %d: got state.PR=%d page.PR=%d, want %d", i, states[i].PR, pages[i].target.pr, wp)
+		}
 	}
 }
