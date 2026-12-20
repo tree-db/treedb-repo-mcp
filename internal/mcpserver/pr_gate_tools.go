@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/buger/jsonparser"
@@ -36,7 +37,12 @@ func decodePRGateParams(data []byte, out *prGateParams) error {
 		case "repo":
 			out.Repo, err = jsoncodec.String(val, dt, &scratch)
 		case "pr", "number":
-			out.PR, err = jsoncodec.Int(val, dt)
+			var n int64
+			n, err = jsoncodec.Int64(val, dt)
+			if err == nil && (n <= 0 || n > math.MaxInt32) {
+				return fmt.Errorf("invalid pr %d (must be in 1..%d)", n, math.MaxInt32)
+			}
+			out.PR = int(n)
 		case "agent_id":
 			out.AgentID, err = jsoncodec.String(val, dt, &scratch)
 		case "session_id":
@@ -81,6 +87,59 @@ func (s *Server) SetPRGateWatcher(w *coord.PRGateWatcher) {
 	s.prGateMu.Unlock()
 }
 
+func (s *Server) activeCoordSafe() (*coord.Service, error) {
+	if s == nil {
+		return nil, fmt.Errorf("mcpserver: server is nil")
+	}
+	s.runtimeMu.RLock()
+	defer s.runtimeMu.RUnlock()
+	return s.activeCoord()
+}
+
+func (s *Server) resolvePRGateRepo(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || s == nil {
+		return trimmed
+	}
+	if s.dynCtrl != nil {
+		canon := s.dynCtrl.CanonicalRepoName(trimmed)
+		for _, mr := range s.dynCtrl.Repos() {
+			if mr == nil {
+				continue
+			}
+			gh := ""
+			if mr.Store != nil {
+				gh = strings.TrimSpace(mr.Store.Config().GitHubRepo)
+			}
+			matched := strings.EqualFold(mr.Name, canon) || strings.EqualFold(mr.Name, trimmed) || (gh != "" && strings.EqualFold(gh, trimmed))
+			if !matched {
+				for _, al := range mr.Aliases {
+					if strings.EqualFold(strings.TrimSpace(al), trimmed) {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				if gh != "" {
+					return gh
+				}
+				return mr.Name
+			}
+		}
+		return canon
+	}
+	if _, entry := canonicalRepoFromEntries(s.loadStaticRepoEntries(), trimmed); entry != nil {
+		if gh := strings.TrimSpace(entry.GitHubRepo); gh != "" {
+			return gh
+		}
+		if entry.Name != "" {
+			return entry.Name
+		}
+	}
+	return trimmed
+}
+
 // PRGateWatcher returns the server's active *coord.PRGateWatcher, lazily
 // initializing it against activeCoord and any shared GitHubQuotaGovernor.
 func (s *Server) PRGateWatcher() (*coord.PRGateWatcher, error) {
@@ -95,13 +154,13 @@ func (s *Server) PRGateWatcher() (*coord.PRGateWatcher, error) {
 	}
 	s.prGateMu.Unlock()
 
-	coordSvc, err := s.activeCoord()
+	coordSvc, err := s.activeCoordSafe()
 	if err != nil {
 		return nil, err
 	}
 	cfg := coord.PRGateConfig{
 		QuotaObserver: s.githubQuotaObserver(),
-		CoordProvider: s.activeCoord,
+		CoordProvider: s.activeCoordSafe,
 	}
 	s.prGateMu.Lock()
 	defer s.prGateMu.Unlock()
@@ -122,7 +181,7 @@ func (s *Server) StartPRGatePoller(ctx context.Context, cfg coord.PRGateConfig) 
 		cfg.QuotaObserver = s.githubQuotaObserver()
 	}
 	if cfg.CoordProvider == nil {
-		cfg.CoordProvider = s.activeCoord
+		cfg.CoordProvider = s.activeCoordSafe
 	}
 	w, err := s.PRGateWatcher()
 	if err != nil || w == nil {
@@ -141,11 +200,11 @@ func (s *Server) handlePRGateTool(ctx context.Context, args []byte) toolCallResu
 	if err != nil {
 		return errToolResult(err.Error())
 	}
-	coordSvc, _ := s.activeCoord()
+	coordSvc, _ := s.activeCoordSafe()
 	meta := agentMetaFromContext(ctx)
 	repo := strings.TrimSpace(params.Repo)
 	if repo != "" {
-		repo = s.canonicalRepoNameLocked(repo)
+		repo = s.resolvePRGateRepo(repo)
 	}
 	aid := strings.TrimSpace(params.AgentID)
 	if aid == "" {

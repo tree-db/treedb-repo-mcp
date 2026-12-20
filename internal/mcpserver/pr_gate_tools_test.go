@@ -17,6 +17,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
 	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
 	"github.com/tree-db/treedb-repo-mcp/internal/mcpserver"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 func TestPRGateMCPTool_LifecycleAndSharedQuotaGovernor(t *testing.T) {
@@ -277,4 +278,166 @@ func TestPRGateMCPTool_LifecycleAndSharedQuotaGovernor(t *testing.T) {
 		}
 	}
 	_ = autoreview.QuotaReservePercent
+}
+
+func TestPRGateMCPTool_ResolvesAliasToGitHubRepoSlug(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		SocketPath:   filepath.Join(tmp, "multi.sock"),
+		DefaultRepo:  "local-alias",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		Defaults:     config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{
+			{
+				Name:       "local-alias",
+				GitHubRepo: "tree-db/treedb-repo-mcp",
+				Aliases:    []string{"my-mcp"},
+				Path:       repoDir,
+				DataDir:    filepath.Join(tmp, "data", "alias"),
+				Pinned:     true,
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+	srv, err := mcpserver.NewMultiFromDaemon(md)
+	if err != nil {
+		t.Fatalf("NewMultiFromDaemon: %v", err)
+	}
+
+	req, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "pr_gate",
+			"arguments": map[string]any{
+				"action":     "watch",
+				"repo":       "my-mcp",
+				"pr":         649,
+				"agent_id":   "agent-alias",
+				"session_id": "session-alias-0001",
+			},
+		},
+	})
+	raw, err := srv.HandleMessage(context.Background(), req)
+	if err != nil {
+		t.Fatalf("HandleMessage: %v", err)
+	}
+	var resp struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil || resp.Result.IsError || len(resp.Result.Content) == 0 {
+		t.Fatalf("watch alias failed: err=%v raw=%s", err, string(raw))
+	}
+	var watchRes coord.PRGateWatchResult
+	if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &watchRes); err != nil {
+		t.Fatalf("unmarshal watch result: %v", err)
+	}
+	if watchRes.Watch.Repo != "tree-db/treedb-repo-mcp" {
+		t.Fatalf("expected alias resolved to GitHubRepo slug tree-db/treedb-repo-mcp, got %q", watchRes.Watch.Repo)
+	}
+
+	// Reject PR > math.MaxInt32 at MCP decoder layer.
+	badReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "pr_gate",
+			"arguments": map[string]any{"action": "watch", "repo": "tree-db/treedb-repo-mcp", "pr": int64(1) << 31, "agent_id": "agent-alias"},
+		},
+	})
+	badRaw, err := srv.HandleMessage(context.Background(), badReq)
+	if err != nil {
+		t.Fatalf("HandleMessage bad pr: %v", err)
+	}
+	var badResp struct {
+		Result struct {
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(badRaw, &badResp); err != nil || !badResp.Result.IsError {
+		t.Fatalf("expected MCP error for pr > MaxInt32, got err=%v raw=%s", err, string(badRaw))
+	}
+}
+
+func TestPRGateMCPTool_ConcurrentSwapStoreNoRace(t *testing.T) {
+	openStore := func(name string) *store.Store {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), name)
+		cfg := config.Config{
+			RepoDir:    t.TempDir(),
+			DataDir:    dir,
+			GitHubRepo: "tree-db/treedb-repo-mcp",
+		}
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatalf("store.Open(%s): %v", name, err)
+		}
+		return st
+	}
+
+	st1 := openStore("st1")
+	srv := mcpserver.New(st1, nil)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"r0":{"p0":{"number":649,"state":"MERGED","headRefOid":"1111111111111111111111111111111111111111"}}}}`))
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	wait := srv.StartPRGatePoller(ctx, coord.PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+		Interval:   5 * time.Millisecond,
+	})
+	defer func() {
+		cancel()
+		wait()
+	}()
+
+	w, err := srv.PRGateWatcher()
+	if err != nil {
+		t.Fatalf("PRGateWatcher: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		_, _ = w.Watch(ctx, coord.PRGateWatchInput{
+			Repo:      "tree-db/treedb-repo-mcp",
+			PR:        649 + i,
+			AgentID:   "agent-swap-race",
+			SessionID: "session-swap-race-0001",
+		})
+		_ = w.PollOnce(ctx)
+		next := openStore("next")
+		if err := srv.SwapStore(next); err != nil {
+			t.Fatalf("SwapStore(%d): %v", i, err)
+		}
+	}
 }

@@ -2145,3 +2145,242 @@ func TestPRGateWatcher_MergedWatchNotifiesAfterIncompleteFirstPoll(t *testing.T)
 		t.Fatalf("expected watch removed after terminal notification, got %d", w.List("").Count)
 	}
 }
+
+func TestPRGateWatcher_RejectsPRBeyondInt32(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	if _, err := w.Watch(context.Background(), PRGateWatchInput{
+		Repo:      "tree-db/treedb-repo-mcp",
+		PR:        1 << 31,
+		AgentID:   "agent-int",
+		SessionID: "session-int-0001",
+	}); err == nil {
+		t.Fatal("expected PR > math.MaxInt32 to be rejected")
+	}
+}
+
+func TestPRGateWatcher_MultiplePaginatedConnectionsKeepIncompleteFlagsOnFirstFailure(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var hit atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hit.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     701,
+							"state":      "OPEN",
+							"headRefOid": "1111111111111111111111111111111111111111",
+							"reviewThreads": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "t-2"},
+								"nodes":    []any{map[string]any{"isResolved": false}},
+							},
+							"commits": map[string]any{
+								"nodes": []any{
+									map[string]any{
+										"commit": map[string]any{
+											"oid": "1111111111111111111111111111111111111111",
+											"statusCheckRollup": map[string]any{
+												"state": "PENDING",
+												"contexts": map[string]any{
+													"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "c-2"},
+													"nodes":    []any{},
+												},
+											},
+										},
+									},
+								},
+							},
+							"comments": map[string]any{
+								"pageInfo": map[string]any{"hasPreviousPage": true, "startCursor": "m-prev"},
+								"nodes":    []any{},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// reviewThreads continuation fails immediately.
+		http.Error(w, "threads boom", http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{Endpoint: ts.URL + "/graphql", Token: "test-token", HTTPClient: ts.Client()})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 701, AgentID: "agent-multi", SessionID: "session-multi-0001"})
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected error from failed threads continuation page")
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 701)
+	ls := st.Watch.LastState
+	if ls == nil || !ls.UnresolvedThreadsIncomplete || !ls.ChecksIncomplete || !ls.CodexReviewStateIncomplete {
+		t.Fatalf("expected all 3 truncated connections marked incomplete, got %+v", ls)
+	}
+}
+
+func TestPRGateWatcher_UnwatchDuringDeliveryPreventsReenqueue(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 702, AgentID: "agent-race", SessionID: "session-race-0001"})
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	w.sendNotifyFn = func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error {
+		close(started)
+		<-release
+		return io.ErrUnexpectedEOF
+	}
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#702"]
+	items := w.makePendingItems(time.Now().UTC().Unix(), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 702, State: "OPEN"}, []PRGateSubscriber{{AgentID: "agent-race", SessionID: "session-race-0001", ExpiresAt: time.Now().UTC().Unix() + 3600}}, false)
+	w.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		w.deliverImmediate(ctx, items)
+		close(done)
+	}()
+
+	<-started
+	if _, err := w.Unwatch(ctx, PRGateUnwatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 702, AgentID: "agent-race", SessionID: "session-race-0001"}); err != nil {
+		t.Fatalf("Unwatch: %v", err)
+	}
+	close(release)
+	<-done
+
+	w.mu.Lock()
+	pendingLen := len(w.pendingNotifies)
+	w.mu.Unlock()
+	if pendingLen != 0 {
+		t.Fatalf("expected failed nonterminal item NOT re-enqueued after Unwatch during delivery, got %d pending", pendingLen)
+	}
+}
+
+func TestPRGateWatcher_IncompleteCommentScanKeepsPage0CurrentHeadMarker(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "abcdef0123456789abcdef0123456789abcdef01"
+	var hit atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hit.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			// Poll 1: baseline clean.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     703,
+							"state":      "OPEN",
+							"headRefOid": head,
+							"comments": map[string]any{
+								"pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": ""},
+								"nodes": []any{
+									map[string]any{
+										"author":    map[string]any{"login": "chatgpt-codex-connector[bot]"},
+										"body":      `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":false,"has_unresolved_findings":false}} -->`,
+										"createdAt": "2026-12-20T07:00:00Z",
+										"updatedAt": "2026-12-20T07:00:00Z",
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		if n == 2 {
+			// Poll 2 page 0: NEWER findings marker on page 0 + >10 pages remaining.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     703,
+							"state":      "OPEN",
+							"headRefOid": head,
+							"comments": map[string]any{
+								"pageInfo": map[string]any{"hasPreviousPage": true, "startCursor": "prev-1"},
+								"nodes": []any{
+									map[string]any{
+										"author":    map[string]any{"login": "chatgpt-codex-connector[bot]"},
+										"body":      `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":true,"has_unresolved_findings":true}} -->`,
+										"createdAt": "2026-12-20T07:10:00Z",
+										"updatedAt": "2026-12-20T07:10:00Z",
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Keep returning hasPreviousPage=true past maxPRGateThreadPages.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"pullRequest": map[string]any{
+						"comments": map[string]any{
+							"pageInfo": map[string]any{"hasPreviousPage": true, "startCursor": "prev-more"},
+							"nodes":    []any{},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{Endpoint: ts.URL + "/graphql", Token: "test-token", HTTPClient: ts.Client()})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 703, AgentID: "agent-cap", SessionID: "session-cap-0001"})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 703)
+	if st.Watch == nil || st.Watch.LastState == nil || st.Watch.LastState.CodexReviewState != "findings" || !st.Watch.LastState.CodexReviewStateIncomplete {
+		t.Fatalf("expected newer page 0 findings marker preserved with codex_review_state_incomplete=true, got %+v", st.Watch)
+	}
+}
+
+func TestPRGateWatcher_RetryQueueReplacesOlderSnapshotWithNewerSeq(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 704, AgentID: "agent-seq", SessionID: "session-seq-0001"})
+
+	nowUnix := time.Now().UTC().Unix()
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#704"]
+	sub := PRGateSubscriber{AgentID: "agent-seq", SessionID: "session-seq-0001", ExpiresAt: nowUnix + 3600}
+	older := w.makePendingItems(nowUnix, entry, []string{"merge_state_changed:BLOCKED"}, PRGateState{Repo: entry.repo, PR: 704, MergeStateStatus: "BLOCKED"}, []PRGateSubscriber{sub}, false)[0]
+	newer := w.makePendingItems(nowUnix, entry, []string{"merge_state_changed:CLEAN"}, PRGateState{Repo: entry.repo, PR: 704, MergeStateStatus: "CLEAN"}, []PRGateSubscriber{sub}, false)[0]
+	w.enqueueRetryItemLocked(older)
+	w.enqueueRetryItemLocked(newer)
+	w.enqueueRetryItemLocked(older) // must not downgrade newer
+	got := append([]prGatePendingItem(nil), w.pendingNotifies...)
+	w.mu.Unlock()
+
+	if len(got) != 1 || got[0].state.MergeStateStatus != "CLEAN" || got[0].stateSeq != newer.stateSeq {
+		t.Fatalf("expected single retry item with newest CLEAN snapshot, got %+v", got)
+	}
+}

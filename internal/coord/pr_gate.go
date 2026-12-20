@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -211,6 +212,7 @@ type prGateWatchEntry struct {
 	name             string
 	pr               int
 	subscribers      map[prGateSubscriberKey]PRGateSubscriber
+	subGens          map[prGateSubscriberKey]uint64
 	hasState         bool
 	terminalNotified bool
 	lastState        PRGateState
@@ -234,6 +236,7 @@ type prGatePendingItem struct {
 	reasonsKey string
 	state      PRGateState
 	stateSeq   uint64
+	subGen     uint64
 	sub        PRGateSubscriber
 	terminal   bool
 	attempts   int
@@ -260,6 +263,7 @@ type PRGateWatcher struct {
 	pendingNotifies  []prGatePendingItem
 	deliveredSeq     map[prGateDeliveryKey]uint64
 	stateSeq         uint64
+	subGen           uint64
 	sendNotifyFn     func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error
 	tokenLookupFn    func() string
 	tokenResolved    bool
@@ -506,8 +510,8 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 	if err != nil {
 		return PRGateWatchResult{}, err
 	}
-	if in.PR <= 0 {
-		return PRGateWatchResult{}, fmt.Errorf("invalid pr %d (must be > 0)", in.PR)
+	if in.PR <= 0 || in.PR > math.MaxInt32 {
+		return PRGateWatchResult{}, fmt.Errorf("invalid pr %d (must be in 1..%d)", in.PR, math.MaxInt32)
 	}
 	agentID := trimRunes(in.AgentID, 120)
 	if agentID == "" {
@@ -548,6 +552,7 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 			name:        name,
 			pr:          in.PR,
 			subscribers: make(map[prGateSubscriberKey]PRGateSubscriber),
+			subGens:     make(map[prGateSubscriberKey]uint64),
 			createdAt:   nowUnix,
 			updatedAt:   nowUnix,
 			expiresAt:   exp,
@@ -555,8 +560,16 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 		w.watches[key] = entry
 		created = true
 	}
-	if _, subExists := entry.subscribers[sk]; !subExists && len(entry.subscribers) >= maxPRGateSubsPerWatch {
+	_, subExists := entry.subscribers[sk]
+	if !subExists && len(entry.subscribers) >= maxPRGateSubsPerWatch {
 		return PRGateWatchResult{}, fmt.Errorf("pr_gate subscriber limit reached for %s (%d)", key, maxPRGateSubsPerWatch)
+	}
+	if entry.subGens == nil {
+		entry.subGens = make(map[prGateSubscriberKey]uint64)
+	}
+	if !subExists {
+		w.subGen++
+		entry.subGens[sk] = w.subGen
 	}
 	entry.subscribers[sk] = PRGateSubscriber{
 		AgentID:      agentID,
@@ -612,6 +625,7 @@ func (w *PRGateWatcher) Unwatch(_ context.Context, in PRGateUnwatchInput) (PRGat
 		for sk := range entry.subscribers {
 			if sk.agentLower == agentLower {
 				delete(entry.subscribers, sk)
+				delete(entry.subGens, sk)
 				removed = true
 			}
 		}
@@ -619,6 +633,7 @@ func (w *PRGateWatcher) Unwatch(_ context.Context, in PRGateUnwatchInput) (PRGat
 		sk := prGateSubscriberKey{agentLower: agentLower, sessionLower: sessionLower}
 		if _, exists := entry.subscribers[sk]; exists {
 			delete(entry.subscribers, sk)
+			delete(entry.subGens, sk)
 			removed = true
 		}
 	}
@@ -904,12 +919,34 @@ func (w *PRGateWatcher) deliveryKey(item prGatePendingItem) prGateDeliveryKey {
 	}
 }
 
+func (w *PRGateWatcher) isActiveNonterminalSubLocked(item prGatePendingItem) bool {
+	if item.terminal {
+		return true
+	}
+	entry, ok := w.watches[item.key]
+	if !ok {
+		return false
+	}
+	sk := prGateSubscriberKey{
+		agentLower:   strings.ToLower(item.sub.AgentID),
+		sessionLower: strings.ToLower(item.sub.SessionID),
+	}
+	curGen, ok := entry.subGens[sk]
+	if !ok {
+		return false
+	}
+	return item.subGen == 0 || curGen == item.subGen
+}
+
 func (w *PRGateWatcher) isSupersededItem(item prGatePendingItem) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.isActiveNonterminalSubLocked(item) {
+		return true
+	}
 	if item.stateSeq == 0 {
 		return false
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	return w.deliveredSeq[w.deliveryKey(item)] >= item.stateSeq
 }
 
@@ -935,12 +972,25 @@ func (w *PRGateWatcher) markDeliveredLocked(item prGatePendingItem) {
 }
 
 func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
-	for _, existing := range w.pendingNotifies {
-		if existing.key == item.key &&
-			strings.EqualFold(existing.sub.AgentID, item.sub.AgentID) &&
-			strings.EqualFold(existing.sub.SessionID, item.sub.SessionID) &&
-			existing.state.HeadSHA == item.state.HeadSHA &&
-			existing.reasonsKey == item.reasonsKey {
+	if !w.isActiveNonterminalSubLocked(item) {
+		return
+	}
+	dk := w.deliveryKey(item)
+	for i, existing := range w.pendingNotifies {
+		if w.deliveryKey(existing) != dk {
+			continue
+		}
+		if existing.stateSeq == item.stateSeq && existing.stateSeq > 0 {
+			return
+		}
+		if item.stateSeq > existing.stateSeq {
+			w.pendingNotifies[i] = item
+			return
+		}
+		if item.stateSeq < existing.stateSeq {
+			return
+		}
+		if existing.state.HeadSHA == item.state.HeadSHA && existing.reasonsKey == item.reasonsKey {
 			return
 		}
 	}
@@ -956,6 +1006,10 @@ func (w *PRGateWatcher) makePendingItems(nowUnix int64, entry *prGateWatchEntry,
 	reasonsKey := strings.Join(reasons, "|")
 	out := make([]prGatePendingItem, 0, len(subs))
 	for _, sub := range subs {
+		sk := prGateSubscriberKey{
+			agentLower:   strings.ToLower(sub.AgentID),
+			sessionLower: strings.ToLower(sub.SessionID),
+		}
 		exp := sub.ExpiresAt
 		if terminal && exp < nowUnix+DefaultPRGateTTLSec {
 			exp = nowUnix + DefaultPRGateTTLSec
@@ -968,6 +1022,7 @@ func (w *PRGateWatcher) makePendingItems(nowUnix int64, entry *prGateWatchEntry,
 			reasonsKey: reasonsKey,
 			state:      st,
 			stateSeq:   seq,
+			subGen:     entry.subGens[sk],
 			sub:        sub,
 			terminal:   terminal,
 			expiresAt:  exp,
@@ -1016,11 +1071,8 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 		for _, item := range delivered {
 			w.markDeliveredLocked(item)
 		}
-		if len(retry) > 0 {
-			w.pendingNotifies = append(retry, w.pendingNotifies...)
-			if len(w.pendingNotifies) > maxPRGatePendingNotifies {
-				w.pendingNotifies = append([]prGatePendingItem(nil), w.pendingNotifies[len(w.pendingNotifies)-maxPRGatePendingNotifies:]...)
-			}
+		for _, item := range retry {
+			w.enqueueRetryItemLocked(item)
 		}
 		w.mu.Unlock()
 	}
@@ -1177,8 +1229,9 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 				continue
 			}
 			// Do not falsely transition a known current-head Codex state to "none"
-			// when backward comment pagination could not complete.
-			if st.CodexReviewStateIncomplete && entry.hasState &&
+			// when backward comment pagination found zero matching current-head markers;
+			// preserve any newer matching marker actually returned on page 0+.
+			if st.CodexReviewStateIncomplete && st.CodexReviewHeadSHA == "" && entry.hasState &&
 				entry.lastState.HeadSHA == st.HeadSHA &&
 				entry.lastState.CodexReviewState != "" &&
 				entry.lastState.CodexReviewState != "none" {
@@ -1571,6 +1624,20 @@ func (w *PRGateWatcher) executeBatchQuery(
 		res.rl = bodyRL
 	}
 	seenKeys := make(map[string]struct{}, len(states))
+	// Initialize incompleteness flags up front from each connection's pageInfo so
+	// an earlier pagination failure never leaves later truncated connections looking complete.
+	for i := range states {
+		p := pages[i]
+		if p.threadsHasNext && p.threadsCursor != "" {
+			states[i].UnresolvedThreadsIncomplete = true
+		}
+		if p.checksHasNext && p.checksCursor != "" {
+			states[i].ChecksIncomplete = true
+		}
+		if p.commentsHasPrev && p.commentsCursor != "" {
+			states[i].CodexReviewStateIncomplete = true
+		}
+	}
 	for i := range states {
 		p := pages[i]
 		seenKeys[p.target.key] = struct{}{}
