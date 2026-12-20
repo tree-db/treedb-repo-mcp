@@ -3350,10 +3350,21 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 		StartPRGatePoller(context.Context, coord.PRGateConfig) func()
 	}); ok {
 		prGateCtx, cancelPRGate := context.WithCancel(ctx)
-		waitPRGate := pg.StartPRGatePoller(prGateCtx, coord.PRGateConfig{
+		pgCfg := coord.PRGateConfig{
 			QuotaObserver: m.autoReviewQuotaGovernor(),
 			Logf:          m.logf,
-		})
+		}
+		if appProv, isAppMode, appErr := m.resolveGitHubAppProvider(); isAppMode {
+			if appErr != nil {
+				m.logf("[github_auth] error: initialize GitHub App token provider failed (%v); pr_gate polling disabled", appErr)
+				pgCfg.TokenFn = func(context.Context) (string, error) {
+					return "", appErr
+				}
+			} else {
+				pgCfg.TokenFn = appProv.Token
+			}
+		}
+		waitPRGate := pg.StartPRGatePoller(prGateCtx, pgCfg)
 		defer func() {
 			cancelPRGate()
 			waitPRGate()

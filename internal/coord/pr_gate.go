@@ -68,8 +68,12 @@ type GitHubQuotaObserver interface {
 
 // PRGateConfig configures a PRGateWatcher.
 type PRGateConfig struct {
-	Endpoint      string
-	Token         string
+	Endpoint string
+	Token    string
+	// TokenFn optionally supplies a dynamic token (e.g. GitHub App installation
+	// token). When set, resolveToken calls TokenFn directly and returns its error
+	// with NO fallback to GITHUB_TOKEN, GH_TOKEN, or gh auth token.
+	TokenFn       func(context.Context) (string, error)
 	HTTPClient    *http.Client
 	Interval      time.Duration
 	ChunkSize     int
@@ -367,6 +371,13 @@ func (w *PRGateWatcher) Configure(cfg PRGateConfig) {
 	if w.cfg.DefaultTTLSec <= 0 {
 		w.cfg.DefaultTTLSec = DefaultPRGateTTLSec
 	}
+	if cfg.TokenFn != nil {
+		w.cfg.TokenFn = cfg.TokenFn
+		w.cachedToken = ""
+		w.tokenResolved = false
+		w.tokenIsAuto = false
+		w.tokenRetryAt = time.Time{}
+	}
 	if cfg.QuotaObserver != nil {
 		w.cfg.QuotaObserver = cfg.QuotaObserver
 	}
@@ -400,17 +411,36 @@ func (w *PRGateWatcher) nowLocked() time.Time {
 }
 
 func (w *PRGateWatcher) resolveToken(ctx context.Context) string {
+	tok, _ := w.resolveTokenWithErr(ctx)
+	return tok
+}
+
+func (w *PRGateWatcher) resolveTokenWithErr(ctx context.Context) (string, error) {
+	w.mu.Lock()
+	tokFn := w.cfg.TokenFn
+	w.mu.Unlock()
+	if tokFn != nil {
+		tok, err := tokFn(ctx)
+		if err != nil {
+			return "", err
+		}
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return "", errors.New("github token provider returned empty token")
+		}
+		return tok, nil
+	}
 	for {
 		w.mu.Lock()
 		if w.tokenResolved && w.cachedToken != "" {
 			tok := w.cachedToken
 			w.mu.Unlock()
-			return tok
+			return tok, nil
 		}
 		now := w.nowLocked()
 		if !w.tokenRetryAt.IsZero() && now.Before(w.tokenRetryAt) {
 			w.mu.Unlock()
-			return ""
+			return "", nil
 		}
 		if tok := strings.TrimSpace(w.cfg.Token); tok != "" {
 			w.cachedToken = tok
@@ -418,7 +448,7 @@ func (w *PRGateWatcher) resolveToken(ctx context.Context) string {
 			w.tokenIsAuto = false
 			w.tokenRetryAt = time.Time{}
 			w.mu.Unlock()
-			return tok
+			return tok, nil
 		}
 		if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" {
 			w.cachedToken = tok
@@ -426,7 +456,7 @@ func (w *PRGateWatcher) resolveToken(ctx context.Context) string {
 			w.tokenIsAuto = false
 			w.tokenRetryAt = time.Time{}
 			w.mu.Unlock()
-			return tok
+			return tok, nil
 		}
 		if tok := strings.TrimSpace(os.Getenv("GH_TOKEN")); tok != "" {
 			w.cachedToken = tok
@@ -434,7 +464,7 @@ func (w *PRGateWatcher) resolveToken(ctx context.Context) string {
 			w.tokenIsAuto = false
 			w.tokenRetryAt = time.Time{}
 			w.mu.Unlock()
-			return tok
+			return tok, nil
 		}
 		if w.tokenLookupActive {
 			done := w.tokenLookupDone
@@ -443,7 +473,7 @@ func (w *PRGateWatcher) resolveToken(ctx context.Context) string {
 			case <-done:
 				continue
 			case <-ctx.Done():
-				return ""
+				return "", ctx.Err()
 			}
 		}
 		done := make(chan struct{})
@@ -479,7 +509,7 @@ func (w *PRGateWatcher) resolveToken(ctx context.Context) string {
 		}
 		close(done)
 		w.mu.Unlock()
-		return tok
+		return tok, nil
 	}
 }
 
@@ -1058,10 +1088,20 @@ func (w *PRGateWatcher) deliveryKey(item prGatePendingItem) prGateDeliveryKey {
 }
 
 func (w *PRGateWatcher) isActiveNonterminalSubLocked(item prGatePendingItem) bool {
+	entry, ok := w.watches[item.key]
 	if item.terminal {
+		if !ok {
+			return true
+		}
+		sk := prGateSubscriberKey{
+			agentLower:   strings.ToLower(item.sub.AgentID),
+			sessionLower: strings.ToLower(item.sub.SessionID),
+		}
+		if curGen, exists := entry.subGens[sk]; exists && curGen > item.subGen {
+			return false
+		}
 		return true
 	}
-	entry, ok := w.watches[item.key]
 	if !ok {
 		return false
 	}
@@ -1310,7 +1350,14 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 	}
 	w.mu.Unlock()
 
-	token := w.resolveToken(ctx)
+	token, tokErr := w.resolveTokenWithErr(ctx)
+	if tokErr != nil {
+		errMsg := fmt.Sprintf("pr_gate: github token provider error: %v", tokErr)
+		w.mu.Lock()
+		w.lastError = errMsg
+		w.mu.Unlock()
+		return errors.New(errMsg)
+	}
 	if token == "" && strings.EqualFold(strings.TrimSpace(endpoint), DefaultPRGateGraphQLEndpoint) {
 		w.mu.Lock()
 		w.lastError = "github token unavailable (set GITHUB_TOKEN, GH_TOKEN, or login with gh)"

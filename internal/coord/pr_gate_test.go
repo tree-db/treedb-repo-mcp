@@ -4231,3 +4231,130 @@ func TestPRGateWatcher_CommentsCacheStoresPageCapTruncation(t *testing.T) {
 		t.Fatalf("expected CodexReviewStateIncomplete=true preserved on cached Poll 2, got %+v", st.Watch)
 	}
 }
+
+func TestPRGateWatcher_TokenFnNoEnvFallback(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	t.Setenv("GITHUB_TOKEN", "ambient-env-token-must-not-be-used")
+	t.Setenv("GH_TOKEN", "ambient-gh-token-must-not-be-used")
+
+	var sawAuth atomic.Value
+	sawAuth.Store("")
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		sawAuth.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{"number": 993, "state": "OPEN", "headRefOid": "1111111111111111111111111111111111111111"},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var failTok atomic.Bool
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		HTTPClient: ts.Client(),
+		TokenFn: func(context.Context) (string, error) {
+			if failTok.Load() {
+				return "", errors.New("app installation token error")
+			}
+			return "ghs_app_install_tok", nil
+		},
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 993, AgentID: "agent-app", SessionID: "session-app-0001"})
+
+	// 1. TokenFn succeeds -> uses installation token, NOT ambient env token.
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	if got := sawAuth.Load().(string); got != "Bearer ghs_app_install_tok" {
+		t.Fatalf("expected Authorization Bearer ghs_app_install_tok, got %q", got)
+	}
+
+	// 2. TokenFn fails -> returns error, makes 0 HTTP requests, NEVER falls back to env tokens.
+	failTok.Store(true)
+	if err := w.PollOnce(ctx); err == nil || !strings.Contains(err.Error(), "app installation token error") {
+		t.Fatalf("expected TokenFn error propagated without env fallback, got %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected no HTTP request when TokenFn failed (1 hit total), got %d", hits.Load())
+	}
+}
+
+func TestPRGateWatcher_InFlightTerminalRetryDroppedOnConcurrentRewatch(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 994, AgentID: "agent-inf", SessionID: "session-inf-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 994, AgentID: "agent-inf", SessionID: "session-inf-0002"})
+
+	now := time.Now().UTC()
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#994"]
+	subs := []PRGateSubscriber{
+		{AgentID: "agent-inf", SessionID: "session-inf-0001", ExpiresAt: now.Unix() + 3600},
+		{AgentID: "agent-inf", SessionID: "session-inf-0002", ExpiresAt: now.Unix() + 3600},
+	}
+	items := w.makePendingItems(now, entry, []string{"state_changed:CLOSED"}, PRGateState{Repo: entry.repo, PR: 994, State: "CLOSED"}, subs, true)
+	for _, it := range items {
+		w.enqueueRetryItemLocked(it)
+	}
+	delete(w.watches, "tree-db/treedb-repo-mcp#994")
+	w.mu.Unlock()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var delivered []string
+	var mu sync.Mutex
+	w.sendNotifyFn = func(_ context.Context, sub PRGateSubscriber, _, _, _, _, _, _ string) error {
+		if sub.SessionID == "session-inf-0002" {
+			select {
+			case <-entered:
+			default:
+				close(entered)
+			}
+			<-release
+		}
+		mu.Lock()
+		delivered = append(delivered, sub.SessionID)
+		mu.Unlock()
+		return errors.New("transient error")
+	}
+
+	// Start flushPendingNotifications; it extracts both terminal items before releasing w.mu.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.flushPendingNotifications(ctx)
+	}()
+	<-entered
+
+	// Concurrent rewatch of session-inf-0001 creates a newer subGen while flush is in flight.
+	if _, err := w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 994, AgentID: "agent-inf", SessionID: "session-inf-0001"}); err != nil {
+		t.Fatalf("rewatch: %v", err)
+	}
+	close(release)
+	<-done
+
+	w.mu.Lock()
+	pk1 := prGatePendingKey{watchKey: "tree-db/treedb-repo-mcp#994", agentLower: "agent-inf", sessionLower: "session-inf-0001", terminal: true}
+	pk2 := prGatePendingKey{watchKey: "tree-db/treedb-repo-mcp#994", agentLower: "agent-inf", sessionLower: "session-inf-0002", terminal: true}
+	_, has1 := w.pendingByKey[pk1]
+	_, has2 := w.pendingByKey[pk2]
+	w.mu.Unlock()
+	if has1 {
+		t.Fatalf("expected stale terminal retry for rewatched session-inf-0001 dropped, still queued")
+	}
+	if !has2 {
+		t.Fatalf("expected terminal retry for non-rewatched session-inf-0002 retained")
+	}
+}
