@@ -464,6 +464,15 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			if !runDrain(minID) {
 				return
 			}
+		case <-sub.BacklogWakeCh():
+			sub.TakeBacklogPending()
+			minID := ""
+			if !deliverUnread && lastEventID == "" && connectAfterID == "" {
+				minID = liveFloorID
+			}
+			if !runDrain(minID) {
+				return
+			}
 		case <-rollbackCh:
 			rollbackCh = coordSvc.DeliveryRollbackSignal()
 			curTargetRollbackGen := coordSvc.DeliveryRollbackGenForSession(agentID, sessionID)

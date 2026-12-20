@@ -16707,6 +16707,96 @@ func TestPRGateWatcher_TerminalFlushOnlyRepairsSurviveStoreSwap(t *testing.T) {
 	}
 }
 
+func TestPRGateWatcher_RevalidatesEligibilityAfterWriteFence(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const pr = 9101
+	const agentID = "agent-wf-reval"
+	const sessID = "session-wf-reval-01"
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint: "http://127.0.0.1:0/graphql",
+	})
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: pr, AgentID: agentID, SessionID: sessID, TTLSec: 3600,
+	}); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	key := repo + "#" + strconv.Itoa(pr)
+	w.mu.Lock()
+	entry := w.watches[key]
+	sk := prGateSubscriberKey{agentLower: agentID, sessionLower: sessID}
+	sub := entry.subscribers[sk]
+	subGen := entry.subGens[sk]
+	sessEpoch := entry.sessionEpochs[sk.sessionLower]
+	item := prGatePendingItem{
+		key:          key,
+		repo:         repo,
+		pr:           pr,
+		reasons:      []string{"check_failed"},
+		state:        PRGateState{Repo: repo, PR: pr, State: "OPEN"},
+		stateSeq:     1,
+		subGen:       subGen,
+		sessionEpoch: sessEpoch,
+		sub:          sub,
+		expiresAt:    sub.ExpiresAt,
+	}
+	w.mu.Unlock()
+
+	// Hold the coordination write lock so sendPRGateMessageIdempotentChecked
+	// blocks after the pre-send eligibility check passes.
+	unlock := svc.lockWrite()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := w.deliverNotificationItemEx(ctx, nil, &item, false)
+		errCh <- err
+	}()
+
+	// Wait until the delivery goroutine passes the pre-send check and blocks
+	// on s.lockWrite() inside sendPRGateMessageIdempotentChecked.
+	time.Sleep(40 * time.Millisecond)
+
+	// Unwatch and re-watch with a new session epoch while blocked on the write fence.
+	if _, err := w.Unwatch(ctx, PRGateUnwatchInput{
+		Repo: repo, PR: pr, AgentID: agentID, SessionID: sessID,
+	}); err != nil {
+		unlock()
+		t.Fatalf("Unwatch: %v", err)
+	}
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: pr, AgentID: agentID, SessionID: sessID, TTLSec: 3600,
+	}); err != nil {
+		unlock()
+		t.Fatalf("re-Watch: %v", err)
+	}
+
+	unlock()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, errPRGateDroppedStale) {
+			t.Fatalf("expected errPRGateDroppedStale after unwatch/rewatch during write-lock wait, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for deliverNotificationItemEx")
+	}
+
+	inbox, err := svc.Inbox(ctx, InboxOptions{
+		AgentID: agentID, SessionID: sessID, Repo: repo, Limit: 5,
+	})
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if len(inbox.Messages) != 0 {
+		t.Fatalf("expected stale notification dropped without insert/publish, got %d messages", len(inbox.Messages))
+	}
+}
+
 func TestPendingLiveDeliveredCap_SharedAcrossPRGateAndDeferredClaims(t *testing.T) {
 	svc, cleanup := openTestCoord(t)
 	defer cleanup()

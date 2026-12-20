@@ -2763,3 +2763,103 @@ func TestHandleMessageStream_PassiveMCPSSEDoesNotMarkDelivered(t *testing.T) {
 		t.Fatalf("expected passive mcp-sse to leave gap message %s undelivered, got %+v", gapMsg.ID, inbox.Messages)
 	}
 }
+
+func TestHandleMessageStream_BacklogWakeAfterSnapshotOverflow(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-bwake"
+	const sessID = "session-sse-bwake-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	const chCap = 32
+	var mu sync.Mutex
+	header := make(http.Header)
+	var buf strings.Builder
+	sent32 := false
+	sent33 := false
+	var msg33 coord.MessageRecord
+	var sendErr error
+
+	rw := &dynamicFlushRW{
+		headerFn:      func() http.Header { return header },
+		writeHeaderFn: func(int) {},
+		writeFn: func(p []byte) (int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return buf.Write(p)
+		},
+		flushFn: func() error {
+			mu.Lock()
+			raw := buf.String()
+			doSend32 := !sent32 && strings.Contains(raw, "event: connected")
+			if doSend32 {
+				sent32 = true
+			}
+			doSend33 := sent32 && !sent33 && strings.Contains(raw, "event: message")
+			if doSend33 {
+				sent33 = true
+			}
+			mu.Unlock()
+			if doSend32 {
+				// Fill sub.Ch (cap=32) before initial runDrain("") snapshots the inbox.
+				for i := 0; i < chCap; i++ {
+					if _, err := svc.SendMessage(ctx, coord.SendMessageInput{
+						FromAgentID: "sender-bwake", ToAgentID: agentID, Repo: repo, Subject: "m", Body: "fill",
+					}); err != nil {
+						mu.Lock()
+						if sendErr == nil {
+							sendErr = err
+						}
+						mu.Unlock()
+						return nil
+					}
+				}
+			}
+			if doSend33 {
+				// Dropped because sub.Ch holds all 32 pre-snapshot messages; sets backlogPending + wakes BacklogWakeCh.
+				m, err := svc.SendMessage(ctx, coord.SendMessageInput{
+					FromAgentID: "sender-bwake", ToAgentID: agentID, Repo: repo, Subject: "m33", Body: "overflow",
+				})
+				mu.Lock()
+				msg33 = m
+				if sendErr == nil {
+					sendErr = err
+				}
+				mu.Unlock()
+			}
+			return nil
+		},
+	}
+
+	sseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, url, nil).WithContext(sseCtx)) }()
+
+	seenMsg33 := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return msg33.ID != "" && strings.Contains(buf.String(), "id: "+msg33.ID)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for !seenMsg33() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got33 := seenMsg33()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE exit")
+	}
+	if sendErr != nil {
+		t.Fatalf("SendMessage failed: %v", sendErr)
+	}
+	if !got33 {
+		t.Fatalf("expected 33rd overflow message %s to arrive via BacklogWakeCh without further traffic", msg33.ID)
+	}
+}

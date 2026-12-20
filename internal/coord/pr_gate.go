@@ -5006,17 +5006,13 @@ func (w *PRGateWatcher) deliverNotificationItemEx(
 	// Revalidate expiry and subscription generation after activeService() may
 	// have blocked, before committing a new delivery (or republishing after a
 	// service swap). Repairs continuing on the original store stay exempt.
+	var stillEligible func() bool
 	if !isMarkerRepairItem(*item) {
-		if w.shouldDropNonterminalBeforeSend(item) || w.isSupersededItem(*item) {
-			return nil, errPRGateDroppedStale
+		stillEligible = func() bool {
+			return w.isDeliveryItemEligible(item)
 		}
-		if item.terminal && item.expiresAt > 0 {
-			w.mu.Lock()
-			expired := item.expiresAt <= w.nowLocked().Unix()
-			w.mu.Unlock()
-			if expired {
-				return nil, errPRGateDroppedStale
-			}
+		if !stillEligible() {
+			return nil, errPRGateDroppedStale
 		}
 	}
 	var nowOverride time.Time
@@ -5025,7 +5021,7 @@ func (w *PRGateWatcher) deliverNotificationItemEx(
 		nowOverride = w.nowLocked()
 	}
 	w.mu.Unlock()
-	sendErr := svc.sendPRGateMessageIdempotent(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), &item.msgID, nowOverride, &item.inserted, &item.published, &item.markersPersisted, &item.pendingMarkerRec, deferFlush)
+	sendErr := svc.sendPRGateMessageIdempotentChecked(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), &item.msgID, nowOverride, &item.inserted, &item.published, &item.markersPersisted, &item.pendingMarkerRec, deferFlush, stillEligible)
 	if item.inserted || item.published {
 		item.deliveredSvc = svc
 		item.migratedFromSwap = false
@@ -5411,7 +5407,49 @@ func (s *Service) persistPRGateLiveMarkersLocked(markers MessageRecord) error {
 	return nil
 }
 
+func (w *PRGateWatcher) isDeliveryItemEligible(item *prGatePendingItem) bool {
+	if isMarkerRepairItem(*item) {
+		return true
+	}
+	if w.shouldDropNonterminalBeforeSend(item) || w.isSupersededItem(*item) {
+		return false
+	}
+	if item.terminal && item.expiresAt > 0 {
+		w.mu.Lock()
+		expired := item.expiresAt <= w.nowLocked().Unix()
+		w.mu.Unlock()
+		if expired {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) sendPRGateMessageIdempotent(
+	ctx context.Context,
+	toAgentID string,
+	toSessionID string,
+	repo string,
+	taskRef string,
+	threadID string,
+	priority string,
+	subject string,
+	body string,
+	msgID *string,
+	nowOverride time.Time,
+	inserted *bool,
+	published *bool,
+	markersPersisted *bool,
+	pendingMarkerRec **MessageRecord,
+	deferFlush bool,
+) error {
+	return s.sendPRGateMessageIdempotentChecked(
+		ctx, toAgentID, toSessionID, repo, taskRef, threadID, priority, subject, body,
+		msgID, nowOverride, inserted, published, markersPersisted, pendingMarkerRec, deferFlush, nil,
+	)
+}
+
+func (s *Service) sendPRGateMessageIdempotentChecked(
 	_ context.Context,
 	toAgentID string,
 	toSessionID string,
@@ -5428,6 +5466,7 @@ func (s *Service) sendPRGateMessageIdempotent(
 	markersPersisted *bool,
 	pendingMarkerRec **MessageRecord,
 	deferFlush bool,
+	stillEligible func() bool,
 ) error {
 	defer s.beginMutation()()
 	if s == nil {
@@ -5564,6 +5603,10 @@ func (s *Service) sendPRGateMessageIdempotent(
 			// fresh cursor-visible ID for the genuinely new insert so consumers
 			// with an advanced AfterID on the replacement store still receive it.
 			id = newID("msg", idNow)
+		}
+		if stillEligible != nil && !stillEligible() {
+			err = errPRGateDroppedStale
+			return
 		}
 		s.prunePendingLiveDeliveredLocked(now.Unix())
 		if s.pendingLiveDeliveryCapacityFullLocked(0) {
