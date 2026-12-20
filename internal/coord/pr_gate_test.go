@@ -1801,3 +1801,256 @@ func TestPRGateWatcher_BoundsOversizedCheckListsInNotificationJSON(t *testing.T)
 		t.Fatalf("expected omitted check counts on bounded payload, got pending_omitted=%d failed_omitted=%d", parsed.PendingChecksOmitted, parsed.FailedChecksOmitted)
 	}
 }
+
+func TestPRGateWatcher_RejectsBroadcastAndNonCanonicalSession(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	ctx := context.Background()
+	for _, bad := range []PRGateWatchInput{
+		{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "*", SessionID: "session-valid-0001"},
+		{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "all", SessionID: "session-valid-0001"},
+		{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "broadcast", SessionID: "session-valid-0001"},
+		{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "agent-a", SessionID: "short"},
+		{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "agent-a", SessionID: "default"},
+	} {
+		if _, err := w.Watch(ctx, bad); err == nil {
+			t.Fatalf("expected Watch(%+v) to fail validation", bad)
+		}
+	}
+}
+
+func TestPRGateWatcher_SessionPinnedMessageExcludesSessionlessSibling(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	subCanon, unsubCanon, err := svc.SubscribeMessages("shared-agent", "watch", "session-canon-0001", "", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages canon: %v", err)
+	}
+	defer unsubCanon()
+	subLess, unsubLess, err := svc.SubscribeMessages("shared-agent", "watch", "", "", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages sessionless: %v", err)
+	}
+	defer unsubLess()
+
+	if err := svc.sendPRGateMessage(ctx, "shared-agent", "session-canon-0001", "tree-db/treedb-repo-mcp", "pr:tree-db/treedb-repo-mcp#1", "pr-gate:1", "normal", "subj", `{"event":"pr_gate_update"}`); err != nil {
+		t.Fatalf("sendPRGateMessage: %v", err)
+	}
+	if got := len(drainSub(subCanon.Ch)); got != 1 {
+		t.Fatalf("expected canonical session subscriber to receive 1 live push, got %d", got)
+	}
+	if got := len(drainSub(subLess.Ch)); got != 0 {
+		t.Fatalf("expected sessionless sibling sharing agent_id to receive 0 live pushes, got %d", got)
+	}
+	inboxLess, err := svc.Inbox(ctx, InboxOptions{AgentID: "shared-agent", SessionID: ""})
+	if err != nil {
+		t.Fatalf("Inbox sessionless: %v", err)
+	}
+	if inboxLess.UnreadCount != 0 {
+		t.Fatalf("expected sessionless sibling inbox to see 0 messages, got %d", inboxLess.UnreadCount)
+	}
+	inboxCanon, err := svc.Inbox(ctx, InboxOptions{AgentID: "shared-agent", SessionID: "session-canon-0001"})
+	if err != nil {
+		t.Fatalf("Inbox canon: %v", err)
+	}
+	if inboxCanon.UnreadCount != 1 {
+		t.Fatalf("expected canonical session inbox to see 1 message, got %d", inboxCanon.UnreadCount)
+	}
+}
+
+func TestPRGateWatcher_UnwatchCancelsPendingNonterminalAndDropsSuperseded(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 77, AgentID: "agent-u", SessionID: "session-unwatch-0001"})
+
+	nowUnix := time.Now().UTC().Unix()
+	w.mu.Lock()
+	w.pendingNotifies = []prGatePendingItem{
+		{
+			key:       "tree-db/treedb-repo-mcp#77",
+			repo:      "tree-db/treedb-repo-mcp",
+			pr:        77,
+			reasons:   []string{"rollup_changed:PENDING"},
+			stateSeq:  1,
+			sub:       PRGateSubscriber{AgentID: "agent-u", SessionID: "session-unwatch-0001", ExpiresAt: nowUnix + 3600},
+			terminal:  false,
+			expiresAt: nowUnix + 3600,
+		},
+		{
+			key:       "tree-db/treedb-repo-mcp#77",
+			repo:      "tree-db/treedb-repo-mcp",
+			pr:        77,
+			reasons:   []string{"state_changed:MERGED"},
+			stateSeq:  2,
+			sub:       PRGateSubscriber{AgentID: "agent-u", SessionID: "session-unwatch-0001", ExpiresAt: nowUnix + 3600},
+			terminal:  true,
+			expiresAt: nowUnix + 3600,
+		},
+	}
+	w.mu.Unlock()
+
+	if _, err := w.Unwatch(ctx, PRGateUnwatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 77, AgentID: "agent-u", SessionID: "session-unwatch-0001"}); err != nil {
+		t.Fatalf("Unwatch: %v", err)
+	}
+	w.mu.Lock()
+	rem := append([]prGatePendingItem(nil), w.pendingNotifies...)
+	w.mu.Unlock()
+	if len(rem) != 1 || !rem[0].terminal {
+		t.Fatalf("expected nonterminal pending notification cancelled and terminal kept, got %+v", rem)
+	}
+
+	// Verify superseded retry (stateSeq=1 when stateSeq=3 already delivered) is skipped.
+	var calls atomic.Int32
+	w.sendNotifyFn = func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error {
+		calls.Add(1)
+		return nil
+	}
+	w.mu.Lock()
+	w.deliveredSeq = map[prGateDeliveryKey]uint64{
+		{watchKey: "tree-db/treedb-repo-mcp#77", agentLower: "agent-u", sessionLower: "session-unwatch-0001"}: 3,
+	}
+	w.pendingNotifies = []prGatePendingItem{
+		{
+			key:       "tree-db/treedb-repo-mcp#77",
+			repo:      "tree-db/treedb-repo-mcp",
+			pr:        77,
+			reasons:   []string{"rollup_changed:FAILURE"},
+			stateSeq:  1,
+			sub:       PRGateSubscriber{AgentID: "agent-u", SessionID: "session-unwatch-0001", ExpiresAt: nowUnix + 3600},
+			terminal:  false,
+			expiresAt: nowUnix + 3600,
+		},
+	}
+	w.mu.Unlock()
+	w.flushPendingNotifications(ctx)
+	if calls.Load() != 0 {
+		t.Fatalf("expected superseded pending item to be dropped, got %d delivery calls", calls.Load())
+	}
+}
+
+func TestPRGateWatcher_CodexMarkerPicksNewestUpdatedAtAcrossPages(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "abcdef0123456789abcdef0123456789abcdef01"
+	var hit atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hit.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			// Page 0 has an OLDER same-head marker (findings @ 07:00Z) and hasPreviousPage=true.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     502,
+							"state":      "OPEN",
+							"headRefOid": head,
+							"comments": map[string]any{
+								"pageInfo": map[string]any{"hasPreviousPage": true, "startCursor": "prev-1"},
+								"nodes": []any{
+									map[string]any{
+										"author":    map[string]any{"login": "chatgpt-codex-connector[bot]"},
+										"body":      `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":true,"has_unresolved_findings":true}} -->`,
+										"createdAt": "2026-12-20T07:00:00Z",
+										"updatedAt": "2026-12-20T07:00:00Z",
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Page 1 has the edited-in-place NEWER same-head marker (clean @ 07:15Z).
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"pullRequest": map[string]any{
+						"comments": map[string]any{
+							"pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": ""},
+							"nodes": []any{
+								map[string]any{
+									"author":    map[string]any{"login": "chatgpt-codex-connector[bot]"},
+									"body":      `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":false,"has_unresolved_findings":false}} -->`,
+									"createdAt": "2026-12-20T06:40:00Z",
+									"updatedAt": "2026-12-20T07:15:00Z",
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 502, AgentID: "agent-cx", SessionID: "session-cx-0001"})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 502)
+	if st.Watch == nil || st.Watch.LastState == nil || st.Watch.LastState.CodexReviewState != "clean" {
+		t.Fatalf("expected newest updatedAt marker (clean) across pages, got %+v", st.Watch)
+	}
+}
+
+func TestPRGateWatcher_RetriesEmptyTokenLookupAfterCooldown(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 7, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "")
+
+	var lookups atomic.Int32
+	w := NewPRGateWatcher(svc, PRGateConfig{NowFn: nowFn})
+	w.tokenLookupFn = func() string {
+		if lookups.Add(1) == 1 {
+			return ""
+		}
+		return "recovered-token"
+	}
+
+	w.mu.Lock()
+	tok1 := w.resolveTokenLocked()
+	tok2 := w.resolveTokenLocked() // within cooldown -> no extra lookup
+	w.mu.Unlock()
+	if tok1 != "" || tok2 != "" || lookups.Load() != 1 {
+		t.Fatalf("expected empty token cached for cooldown (1 lookup), got tok1=%q tok2=%q lookups=%d", tok1, tok2, lookups.Load())
+	}
+
+	nowMu.Lock()
+	curNow = curNow.Add(prGateTokenRetryGap + time.Second)
+	nowMu.Unlock()
+
+	w.mu.Lock()
+	tok3 := w.resolveTokenLocked()
+	tok4 := w.resolveTokenLocked() // now cached permanently
+	w.mu.Unlock()
+	if tok3 != "recovered-token" || tok4 != "recovered-token" || lookups.Load() != 2 {
+		t.Fatalf("expected recovered token cached after retry (2 lookups), got tok3=%q tok4=%q lookups=%d", tok3, tok4, lookups.Load())
+	}
+}

@@ -1237,6 +1237,7 @@ func (b *pushBroker) PublishWithIdentity(
 			}
 		}
 	} else {
+		explicitSess := strings.ToLower(strings.TrimSpace(rec.ToSessionID))
 		for low, subs := range b.byAgent {
 			isAlias := low == toLow
 			if !isAlias && len(targetAliases) > 0 {
@@ -1245,6 +1246,15 @@ func (b *pushBroker) PublishWithIdentity(
 			for _, sub := range subs {
 				subSess := strings.ToLower(strings.TrimSpace(sub.SessionID))
 				subCanon := isCanonicalSessionID(subSess)
+				if explicitSess != "" {
+					// When the message pins an explicit destination session, require an
+					// exact canonical session match; never fall back to the shared agent alias.
+					if !subCanon || subSess != explicitSess {
+						continue
+					}
+					trySend(low, sub)
+					continue
+				}
 				if effTargetSess != "" && subCanon && subSess != effTargetSess {
 					continue
 				}
@@ -1768,6 +1778,9 @@ func (s *Service) SubscriptionAcceptsMessage(mcpSessionID, agentID string, subID
 	s.mu.RUnlock()
 	if msg.Broadcast || isBroadcastTarget(msg.ToAgentID) {
 		return !isFromSameIdentity(msg, canonSess, aliasLowers)
+	}
+	if targetSess := strings.ToLower(strings.TrimSpace(msg.ToSessionID)); targetSess != "" {
+		return isCanonicalSessionID(curSessID) && strings.ToLower(strings.TrimSpace(curSessID)) == targetSess
 	}
 	toLow := strings.ToLower(strings.TrimSpace(msg.ToAgentID))
 	if toLow == curAgentLow {
@@ -2622,10 +2635,19 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 	}
 	s.mu.RUnlock()
 
+	explicitReqSess := ""
+	if isCanonicalSessionID(sessionID) {
+		explicitReqSess = strings.ToLower(strings.TrimSpace(sessionID))
+	}
 	var undelivered []MessageRecord
 	for _, m := range candidates {
 		if m.ExpiresAt > 0 && nowUnix > m.ExpiresAt {
 			continue
+		}
+		if targetSess := strings.ToLower(strings.TrimSpace(m.ToSessionID)); targetSess != "" {
+			if explicitReqSess == "" || explicitReqSess != targetSess {
+				continue
+			}
 		}
 		if !messageMatchesIdentity(m, canonSessionLower, aliasLowers) || !isUnreadForIdentity(m, canonSessionLower, aliasLowers) {
 			continue

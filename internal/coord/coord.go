@@ -1371,13 +1371,8 @@ func messageMatchesIdentity(rec MessageRecord, canonSessionLower string, aliasLo
 		// Suppress self-broadcasts from the same agent or any alias sharing the same canonical session.
 		return !isFromSameIdentity(rec, canonSessionLower, aliasLowers)
 	}
-	if targetSess := strings.ToLower(strings.TrimSpace(rec.ToSessionID)); targetSess != "" && isCanonicalSessionID(targetSess) {
-		if canonSessionLower != "" && canonSessionLower != targetSess {
-			return false
-		}
-		if canonSessionLower != "" && canonSessionLower == targetSess {
-			return true
-		}
+	if targetSess := strings.ToLower(strings.TrimSpace(rec.ToSessionID)); targetSess != "" {
+		return canonSessionLower != "" && canonSessionLower == targetSess
 	}
 	toLow := strings.ToLower(strings.TrimSpace(rec.ToAgentID))
 	if _, ok := aliasLowers[toLow]; ok {
@@ -1497,9 +1492,18 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 		})
 	}
 	s.mu.RUnlock()
+	explicitReqSess := ""
+	if isCanonicalSessionID(opts.SessionID) {
+		explicitReqSess = strings.ToLower(strings.TrimSpace(opts.SessionID))
+	}
 	for _, rec := range candidates {
 		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
 			continue
+		}
+		if targetSess := strings.ToLower(strings.TrimSpace(rec.ToSessionID)); targetSess != "" {
+			if explicitReqSess == "" || explicitReqSess != targetSess {
+				continue
+			}
 		}
 		if !messageMatchesIdentity(rec, canonSessionLower, aliasLowers) {
 			continue

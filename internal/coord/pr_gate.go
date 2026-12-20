@@ -42,6 +42,7 @@ const (
 	minPRGateBackoff     = 30 * time.Second
 	maxPRGateBackoff     = 15 * time.Minute
 	defaultPRGateBackoff = 60 * time.Second
+	prGateTokenRetryGap  = 60 * time.Second
 )
 
 var (
@@ -218,6 +219,12 @@ type prGateWatchEntry struct {
 	expiresAt   int64
 }
 
+type prGateDeliveryKey struct {
+	watchKey     string
+	agentLower   string
+	sessionLower string
+}
+
 type prGatePendingItem struct {
 	key        string
 	repo       string
@@ -225,6 +232,7 @@ type prGatePendingItem struct {
 	reasons    []string
 	reasonsKey string
 	state      PRGateState
+	stateSeq   uint64
 	sub        PRGateSubscriber
 	terminal   bool
 	attempts   int
@@ -249,8 +257,12 @@ type PRGateWatcher struct {
 	cfg              PRGateConfig
 	watches          map[string]*prGateWatchEntry
 	pendingNotifies  []prGatePendingItem
+	deliveredSeq     map[prGateDeliveryKey]uint64
+	stateSeq         uint64
 	sendNotifyFn     func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error
+	tokenLookupFn    func() string
 	tokenResolved    bool
+	tokenRetryAt     time.Time
 	cachedToken      string
 	backoffUntil     time.Time
 	graphqlObserved  bool
@@ -349,29 +361,46 @@ func (w *PRGateWatcher) nowLocked() time.Time {
 }
 
 func (w *PRGateWatcher) resolveTokenLocked() string {
-	if w.tokenResolved {
+	if w.tokenResolved && w.cachedToken != "" {
 		return w.cachedToken
+	}
+	now := w.nowLocked()
+	if !w.tokenRetryAt.IsZero() && now.Before(w.tokenRetryAt) {
+		return ""
 	}
 	if tok := strings.TrimSpace(w.cfg.Token); tok != "" {
 		w.cachedToken = tok
 		w.tokenResolved = true
+		w.tokenRetryAt = time.Time{}
 		return tok
 	}
 	if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" {
 		w.cachedToken = tok
 		w.tokenResolved = true
+		w.tokenRetryAt = time.Time{}
 		return tok
 	}
 	if tok := strings.TrimSpace(os.Getenv("GH_TOKEN")); tok != "" {
 		w.cachedToken = tok
 		w.tokenResolved = true
+		w.tokenRetryAt = time.Time{}
 		return tok
 	}
-	w.tokenResolved = true
-	if out, err := exec.Command("gh", "auth", "token").Output(); err == nil {
-		w.cachedToken = strings.TrimSpace(string(out))
+	var tok string
+	if w.tokenLookupFn != nil {
+		tok = strings.TrimSpace(w.tokenLookupFn())
+	} else if out, err := exec.Command("gh", "auth", "token").Output(); err == nil {
+		tok = strings.TrimSpace(string(out))
 	}
-	return w.cachedToken
+	if tok != "" {
+		w.cachedToken = tok
+		w.tokenResolved = true
+		w.tokenRetryAt = time.Time{}
+		return tok
+	}
+	// Do not permanently cache an empty token; retry after cooldown.
+	w.tokenRetryAt = now.Add(prGateTokenRetryGap)
+	return ""
 }
 
 func parsePRGateRepo(repo string) (canonical, owner, name string, err error) {
@@ -483,7 +512,13 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 	if agentID == "" {
 		return PRGateWatchResult{}, errors.New("agent_id is required")
 	}
+	if isBroadcastTarget(agentID) {
+		return PRGateWatchResult{}, fmt.Errorf("agent_id %q cannot be a broadcast target", agentID)
+	}
 	sessionID := trimRunes(in.SessionID, 120)
+	if sessionID != "" && !isCanonicalSessionID(sessionID) {
+		return PRGateWatchResult{}, fmt.Errorf("session_id %q must be a canonical session ID (>= 8 chars, non-placeholder)", sessionID)
+	}
 	key := prGateKey(owner, name, in.PR)
 	sk := prGateSubscriberKey{
 		agentLower:   strings.ToLower(agentID),
@@ -585,6 +620,20 @@ func (w *PRGateWatcher) Unwatch(_ context.Context, in PRGateUnwatchInput) (PRGat
 			delete(entry.subscribers, sk)
 			removed = true
 		}
+	}
+	// Cancel queued nonterminal pending notifications for the removed subscription(s)
+	// while retaining terminal MERGED/CLOSED retry deliveries.
+	if len(w.pendingNotifies) > 0 {
+		kept := w.pendingNotifies[:0]
+		for _, item := range w.pendingNotifies {
+			matchKey := item.key == key && strings.EqualFold(item.sub.AgentID, agentLower) &&
+				(sessionLower == "" || strings.EqualFold(item.sub.SessionID, sessionLower))
+			if matchKey && !item.terminal {
+				continue
+			}
+			kept = append(kept, item)
+		}
+		w.pendingNotifies = kept
 	}
 	expired := false
 	if len(entry.subscribers) == 0 {
@@ -816,8 +865,12 @@ func (w *PRGateWatcher) deliverImmediate(ctx context.Context, items []prGatePend
 	w.mu.Unlock()
 
 	var failed []prGatePendingItem
+	var delivered []prGatePendingItem
 	for _, item := range items {
 		if item.expiresAt <= nowUnix {
+			continue
+		}
+		if w.isSupersededItem(item) {
 			continue
 		}
 		if err := w.deliverNotificationItem(ctx, sendFn, item); err != nil {
@@ -826,14 +879,57 @@ func (w *PRGateWatcher) deliverImmediate(ctx context.Context, items []prGatePend
 				failed = append(failed, item)
 			}
 			w.logf("[pr-gate] notify %s (session=%s) attempt %d failed: %v", item.sub.AgentID, item.sub.SessionID, item.attempts, err)
+			continue
 		}
+		delivered = append(delivered, item)
 	}
-	if len(failed) > 0 {
+	if len(delivered) > 0 || len(failed) > 0 {
 		w.mu.Lock()
+		for _, item := range delivered {
+			w.markDeliveredLocked(item)
+		}
 		for _, item := range failed {
 			w.enqueueRetryItemLocked(item)
 		}
 		w.mu.Unlock()
+	}
+}
+
+func (w *PRGateWatcher) deliveryKey(item prGatePendingItem) prGateDeliveryKey {
+	return prGateDeliveryKey{
+		watchKey:     item.key,
+		agentLower:   strings.ToLower(item.sub.AgentID),
+		sessionLower: strings.ToLower(item.sub.SessionID),
+	}
+}
+
+func (w *PRGateWatcher) isSupersededItem(item prGatePendingItem) bool {
+	if item.stateSeq == 0 {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.deliveredSeq[w.deliveryKey(item)] >= item.stateSeq
+}
+
+func (w *PRGateWatcher) markDeliveredLocked(item prGatePendingItem) {
+	if item.stateSeq == 0 {
+		return
+	}
+	if w.deliveredSeq == nil {
+		w.deliveredSeq = make(map[prGateDeliveryKey]uint64)
+	}
+	dk := w.deliveryKey(item)
+	if item.stateSeq > w.deliveredSeq[dk] {
+		w.deliveredSeq[dk] = item.stateSeq
+	}
+	if len(w.deliveredSeq) > maxPRGateWatches*maxPRGateSubsPerWatch {
+		for k := range w.deliveredSeq {
+			delete(w.deliveredSeq, k)
+			if len(w.deliveredSeq) <= maxPRGateWatches*maxPRGateSubsPerWatch/2 {
+				break
+			}
+		}
 	}
 }
 
@@ -854,6 +950,8 @@ func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
 }
 
 func (w *PRGateWatcher) makePendingItems(nowUnix int64, entry *prGateWatchEntry, reasons []string, st PRGateState, subs []PRGateSubscriber, terminal bool) []prGatePendingItem {
+	w.stateSeq++
+	seq := w.stateSeq
 	reasonsKey := strings.Join(reasons, "|")
 	out := make([]prGatePendingItem, 0, len(subs))
 	for _, sub := range subs {
@@ -868,6 +966,7 @@ func (w *PRGateWatcher) makePendingItems(nowUnix int64, entry *prGateWatchEntry,
 			reasons:    append([]string(nil), reasons...),
 			reasonsKey: reasonsKey,
 			state:      st,
+			stateSeq:   seq,
 			sub:        sub,
 			terminal:   terminal,
 			expiresAt:  exp,
@@ -886,7 +985,9 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 	batch := make([]prGatePendingItem, 0, len(w.pendingNotifies))
 	for _, item := range w.pendingNotifies {
 		if item.expiresAt > nowUnix && item.attempts < maxPRGateNotifyAttempts {
-			batch = append(batch, item)
+			if item.stateSeq == 0 || w.deliveredSeq[w.deliveryKey(item)] < item.stateSeq {
+				batch = append(batch, item)
+			}
 		}
 	}
 	w.pendingNotifies = nil
@@ -894,20 +995,31 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 	w.mu.Unlock()
 
 	var retry []prGatePendingItem
+	var delivered []prGatePendingItem
 	for _, item := range batch {
+		if w.isSupersededItem(item) {
+			continue
+		}
 		if err := w.deliverNotificationItem(ctx, sendFn, item); err != nil {
 			item.attempts++
 			if item.attempts < maxPRGateNotifyAttempts && item.expiresAt > nowUnix {
 				retry = append(retry, item)
 			}
 			w.logf("[pr-gate] notify %s (session=%s) attempt %d failed: %v", item.sub.AgentID, item.sub.SessionID, item.attempts, err)
+			continue
 		}
+		delivered = append(delivered, item)
 	}
-	if len(retry) > 0 {
+	if len(delivered) > 0 || len(retry) > 0 {
 		w.mu.Lock()
-		w.pendingNotifies = append(retry, w.pendingNotifies...)
-		if len(w.pendingNotifies) > maxPRGatePendingNotifies {
-			w.pendingNotifies = append([]prGatePendingItem(nil), w.pendingNotifies[len(w.pendingNotifies)-maxPRGatePendingNotifies:]...)
+		for _, item := range delivered {
+			w.markDeliveredLocked(item)
+		}
+		if len(retry) > 0 {
+			w.pendingNotifies = append(retry, w.pendingNotifies...)
+			if len(w.pendingNotifies) > maxPRGatePendingNotifies {
+				w.pendingNotifies = append([]prGatePendingItem(nil), w.pendingNotifies[len(w.pendingNotifies)-maxPRGatePendingNotifies:]...)
+			}
 		}
 		w.mu.Unlock()
 	}
@@ -1493,13 +1605,15 @@ func (w *PRGateWatcher) executeBatchQuery(
 			states[i].PendingChecks = sortedSetKeys(p.pendingSet)
 			states[i].FailedChecks = sortedSetKeys(p.failedSet)
 		}
-		if states[i].CodexReviewHeadSHA == "" && p.commentsHasPrev && p.commentsCursor != "" {
+		if p.commentsHasPrev && p.commentsCursor != "" {
 			if !w.canContinuePagination(res.rl) {
 				states[i].CodexReviewStateIncomplete = true
 				res.failedTargets[p.target.key] = "pagination stopped: graphql quota exhausted or backoff active"
 				continue
 			}
-			cState, cHead, pageRL, incomplete, pageErr := w.fetchEarlierCodexReviewComment(ctx, endpoint, client, token, gov, p.target, states[i].HeadSHA, p.commentsCursor)
+			cState, cHead, pageRL, incomplete, pageErr := w.fetchEarlierCodexReviewComment(
+				ctx, endpoint, client, token, gov, p.target, states[i].HeadSHA, p.commentsCursor, p.comments,
+			)
 			if pageRL.observed {
 				res.rl = pageRL
 			}
@@ -1534,6 +1648,7 @@ type prGateNodePageState struct {
 	checksCursor    string
 	commentsHasPrev bool
 	commentsCursor  string
+	comments        []prGateComment
 	pendingSet      map[string]struct{}
 	failedSet       map[string]struct{}
 }
@@ -1831,7 +1946,15 @@ func (w *PRGateWatcher) fetchEarlierCodexReviewComment(
 	target prGateTarget,
 	headSHA string,
 	startCursor string,
+	initialComments []prGateComment,
 ) (string, string, prGateRateLimitInfo, bool, error) {
+	allComments := make([]prGateComment, 0, len(initialComments))
+	// Give page 0 comments higher tie-break order than older pages walked backward.
+	baseOrder := maxPRGateThreadPages * 100
+	for _, c := range initialComments {
+		c.order += baseOrder
+		allComments = append(allComments, c)
+	}
 	cursor := startCursor
 	var rl prGateRateLimitInfo
 	query := fmt.Sprintf(
@@ -1841,14 +1964,16 @@ func (w *PRGateWatcher) fetchEarlierCodexReviewComment(
 
 	for page := 1; page < maxPRGateThreadPages; page++ {
 		if page > 1 && !w.canContinuePagination(rl) {
-			return "none", "", rl, true, errors.New("pr_gate: comments pagination stopped due to quota exhaustion or backoff")
+			bestState, bestHead := parseCodexReviewStateFromComments(allComments, headSHA)
+			return bestState, bestHead, rl, true, errors.New("pr_gate: comments pagination stopped due to quota exhaustion or backoff")
 		}
 		dataRaw, pageRL, err := w.postPRGateGraphQLPage(ctx, endpoint, client, token, gov, query, cursor, "comments")
 		if pageRL.observed {
 			rl = pageRL
 		}
 		if err != nil {
-			return "none", "", rl, true, err
+			bestState, bestHead := parseCodexReviewStateFromComments(allComments, headSHA)
+			return bestState, bestHead, rl, true, err
 		}
 		decodedConn := false
 		var pageComments []prGateComment
@@ -1874,17 +1999,22 @@ func (w *PRGateWatcher) fetchEarlierCodexReviewComment(
 			return nil
 		})
 		if !decodedConn {
-			return "none", "", rl, true, errors.New("pr_gate: comments page missing comments connection")
+			bestState, bestHead := parseCodexReviewStateFromComments(allComments, headSHA)
+			return bestState, bestHead, rl, true, errors.New("pr_gate: comments page missing comments connection")
 		}
-		if st, head := parseCodexReviewStateFromComments(pageComments, headSHA); head != "" {
-			return st, head, rl, false, nil
+		pageBase := (maxPRGateThreadPages - page) * 100
+		for _, c := range pageComments {
+			c.order += pageBase
+			allComments = append(allComments, c)
 		}
 		if !hasPrev || prevCursor == "" {
-			return "none", "", rl, false, nil
+			bestState, bestHead := parseCodexReviewStateFromComments(allComments, headSHA)
+			return bestState, bestHead, rl, false, nil
 		}
 		cursor = prevCursor
 	}
-	return "none", "", rl, true, nil
+	bestState, bestHead := parseCodexReviewStateFromComments(allComments, headSHA)
+	return bestState, bestHead, rl, true, nil
 }
 
 func parsePRGateBatchData(data []byte, aliases []prGateAliasMap) ([]PRGateState, prGateRateLimitInfo, []prGateNodePageState) {
@@ -2005,6 +2135,7 @@ func parsePRGateNode(target prGateTarget, prVal []byte) (PRGateState, prGateNode
 		case "comments":
 			if dt == jsonparser.Object {
 				comments, pages.commentsHasPrev, pages.commentsCursor = parsePRGateComments(val)
+				pages.comments = comments
 			}
 		}
 		return nil

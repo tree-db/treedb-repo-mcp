@@ -1,6 +1,7 @@
 package mcpserver_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -224,6 +225,56 @@ func TestPRGateMCPTool_LifecycleAndSharedQuotaGovernor(t *testing.T) {
 	var unwatchRes coord.PRGateUnwatchResult
 	if err := json.Unmarshal([]byte(txt), &unwatchRes); err != nil || !unwatchRes.Removed || !unwatchRes.WatchExpired {
 		t.Fatalf("unexpected unwatch result: err=%v res=%+v", err, unwatchRes)
+	}
+
+	// Verify effective session scoping on unwatch prevents one bound MCP session
+	// from cancelling a sibling session sharing the same agent_id.
+	callToolWithHeaders := func(hdrs map[string]string, args map[string]any) (string, bool) {
+		t.Helper()
+		req, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": "pr_gate", "arguments": args},
+		})
+		httpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(req))
+		httpReq.Header.Set("Content-Type", "application/json")
+		for k, v := range hdrs {
+			httpReq.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httpReq)
+		var resp struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v (%s)", err, rec.Body.String())
+		}
+		if len(resp.Result.Content) == 0 {
+			return "", resp.Result.IsError
+		}
+		return resp.Result.Content[0].Text, resp.Result.IsError
+	}
+	h1 := map[string]string{"X-Agent-Id": "shared-mcp-agent", "X-Session-Id": "session-mcp-sib-0001"}
+	h2 := map[string]string{"X-Agent-Id": "shared-mcp-agent", "X-Session-Id": "session-mcp-sib-0002"}
+	if out, isErr := callToolWithHeaders(h1, map[string]any{"action": "watch", "repo": "tree-db/treedb-repo-mcp", "pr": 650}); isErr {
+		t.Fatalf("watch h1 failed: %s", out)
+	}
+	if out, isErr := callToolWithHeaders(h2, map[string]any{"action": "watch", "repo": "tree-db/treedb-repo-mcp", "pr": 650}); isErr {
+		t.Fatalf("watch h2 failed: %s", out)
+	}
+	if out, isErr := callToolWithHeaders(h1, map[string]any{"action": "unwatch", "repo": "tree-db/treedb-repo-mcp", "pr": 650}); isErr {
+		t.Fatalf("unwatch h1 failed: %s", out)
+	} else {
+		var u coord.PRGateUnwatchResult
+		if err := json.Unmarshal([]byte(out), &u); err != nil || !u.Removed || u.Remaining != 1 || u.WatchExpired {
+			t.Fatalf("expected unwatch h1 to remove only session 1 (remaining=1), got err=%v res=%+v", err, u)
+		}
 	}
 	_ = autoreview.QuotaReservePercent
 }

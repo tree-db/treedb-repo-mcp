@@ -185,7 +185,7 @@ func (s *Server) handlePRGateTool(ctx context.Context, args []byte) toolCallResu
 			Repo:      repo,
 			PR:        params.PR,
 			AgentID:   aid,
-			SessionID: strings.TrimSpace(params.SessionID),
+			SessionID: sid,
 		})
 		if err != nil {
 			return errToolResult(err.Error())
