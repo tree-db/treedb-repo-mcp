@@ -171,6 +171,21 @@ func TestIsRetryableMaintainError_OrderedRootPublishConflict(t *testing.T) {
 			err:  errors.Join(baseChangedErr, context.Canceled),
 			want: false,
 		},
+		{
+			name: "ErrConcurrentMutation retries",
+			err:  fmt.Errorf("collections: %w: concurrent root modification detected for collection=\"code_graph_adj\"", collections.ErrConcurrentMutation),
+			want: true,
+		},
+		{
+			name: "ErrConcurrentMutation joined with ErrCommitAmbiguous blocks retry",
+			err:  errors.Join(collections.ErrConcurrentMutation, collections.ErrCommitAmbiguous),
+			want: false,
+		},
+		{
+			name: "ErrConcurrentMutation joined with ErrRecoveryRequired blocks retry",
+			err:  errors.Join(collections.ErrConcurrentMutation, backenddb.ErrRecoveryRequired),
+			want: false,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
