@@ -736,12 +736,34 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 
 	lastWrittenID := lastEventID
-	lastWrittenIdentity := strings.ToLower(strings.TrimSpace(agentID)) + "\x00" + strings.ToLower(strings.TrimSpace(sessionID))
+	lastWrittenAgent := strings.ToLower(strings.TrimSpace(agentID))
+	lastWrittenSess := strings.ToLower(strings.TrimSpace(sessionID))
 	syncIdentity := func(curAgent, curSess string) {
-		ident := strings.ToLower(strings.TrimSpace(curAgent)) + "\x00" + strings.ToLower(strings.TrimSpace(curSess))
-		if ident != lastWrittenIdentity {
-			lastWrittenIdentity = ident
+		a := strings.ToLower(strings.TrimSpace(curAgent))
+		sess := strings.ToLower(strings.TrimSpace(curSess))
+		if a == "" {
+			return
+		}
+		if lastWrittenAgent == "" {
+			lastWrittenAgent = a
+			lastWrittenSess = sess
+			return
+		}
+		if a != lastWrittenAgent {
+			lastWrittenAgent = a
+			lastWrittenSess = sess
 			lastWrittenID = lastEventID
+			return
+		}
+		if sess != lastWrittenSess {
+			// Reset only when switching between two distinct non-empty
+			// non-transport session IDs for the same agent; refining an
+			// unbound or mcp_ transport session to its canonical session must
+			// not rewind lastWrittenID and duplicate message[0].
+			if lastWrittenSess != "" && sess != "" && !strings.HasPrefix(lastWrittenSess, "mcp_") && !strings.HasPrefix(sess, "mcp_") {
+				lastWrittenID = lastEventID
+			}
+			lastWrittenSess = sess
 		}
 	}
 	effectiveFloor := func() string {
