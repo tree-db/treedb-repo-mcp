@@ -130,4 +130,38 @@ func TestPRGateMCPTool_OfflineNudgeChecksWatcherRepoFilter(t *testing.T) {
 	if !strings.Contains(respB, "WATCHER OFFLINE") || !strings.Contains(respB, "--session-id session-rf-00001") {
 		t.Fatalf("expected repo A watcher to NOT suppress offline nudge on repo B, got: %s", respB)
 	}
+
+	// Also verify sessionless watcher repo filter check.
+	_, unsubSL, err := coordSvc.SubscribeMessages("agent-rf-sl", "watch", "", "", "tree-db/repo-a")
+	if err != nil {
+		t.Fatalf("SubscribeMessages sessionless: %v", err)
+	}
+	defer unsubSL()
+	callWatchSL := func(repo string) string {
+		req, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "pr_gate",
+				"arguments": map[string]any{
+					"action":   "watch",
+					"repo":     repo,
+					"pr":       662,
+					"agent_id": "agent-rf-sl",
+				},
+			},
+		})
+		httpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(req))
+		httpReq.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httpReq)
+		return rec.Body.String()
+	}
+	if respSLA := callWatchSL("tree-db/repo-a"); strings.Contains(respSLA, "WATCHER OFFLINE") {
+		t.Fatalf("expected sessionless repo A watcher to suppress offline nudge on repo A, got: %s", respSLA)
+	}
+	if respSLB := callWatchSL("tree-db/repo-b"); !strings.Contains(respSLB, "WATCHER OFFLINE") {
+		t.Fatalf("expected sessionless repo A watcher to NOT suppress offline nudge on repo B, got: %s", respSLB)
+	}
 }

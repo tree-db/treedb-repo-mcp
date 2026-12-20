@@ -1320,19 +1320,37 @@ func (b *pushBroker) SessionStreamCount(mcpSessionLower string) int {
 // subscription (watch, sse, longpoll — NOT passive mcp-sse) is connected for
 // agentLower, any alias in aliases, or sessionLower.
 func (b *pushBroker) HasActiveWatch(agentLower, sessionLower string, aliases map[string]struct{}) bool {
+	return b.HasActiveWatchForRepo(agentLower, sessionLower, aliases, "")
+}
+
+// HasActiveWatchForRepo reports whether at least one live active-consumer
+// push subscription (watch, sse, longpoll — NOT passive mcp-sse) is connected
+// for agentLower, any alias in aliases, or sessionLower and its repo filter
+// accepts repo.
+func (b *pushBroker) HasActiveWatchForRepo(agentLower, sessionLower string, aliases map[string]struct{}, repo string) bool {
 	if b == nil {
 		return false
 	}
 	agentLow := strings.ToLower(strings.TrimSpace(agentLower))
 	sessLow := strings.ToLower(strings.TrimSpace(sessionLower))
+	repoLow := strings.ToLower(strings.TrimSpace(repo))
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if b.closed {
 		return false
 	}
+	subMatchesRepo := func(sub *PushSubscription) bool {
+		if sub == nil || !transportSuppressesPiggyback(sub.Transport) {
+			return false
+		}
+		if repoLow == "" || strings.TrimSpace(sub.Repo) == "" {
+			return true
+		}
+		return strings.ToLower(strings.TrimSpace(sub.Repo)) == repoLow
+	}
 	hasWatchIn := func(subs map[uint64]*PushSubscription) bool {
 		for _, sub := range subs {
-			if sub != nil && transportSuppressesPiggyback(sub.Transport) {
+			if subMatchesRepo(sub) {
 				return true
 			}
 		}
@@ -1353,7 +1371,7 @@ func (b *pushBroker) HasActiveWatch(agentLower, sessionLower string, aliases map
 		}
 		for _, subs := range b.byAgent {
 			for _, sub := range subs {
-				if sub != nil && transportSuppressesPiggyback(sub.Transport) &&
+				if subMatchesRepo(sub) &&
 					strings.ToLower(strings.TrimSpace(sub.SessionID)) == sessLow {
 					return true
 				}
@@ -1780,10 +1798,10 @@ func (s *Service) HasActiveWatchSubscriberForSession(sessionID, repo string) boo
 	return s.broker.HasActiveWatchForSession(sessLow, s.canonicalizeRepo(repo))
 }
 
-// HasActiveWatchSubscriber reports whether at least one live active-consumer
-// push subscription (watch, sse, longpoll — NOT passive mcp-sse) is connected
-// for agentID, sessionID, or any canonical session alias.
-func (s *Service) HasActiveWatchSubscriber(agentID, sessionID string) bool {
+// HasActiveWatchSubscriberForRepo reports whether at least one live
+// active-consumer push subscription is connected for agentID, sessionID, or
+// any canonical session alias and its repository filter accepts repo.
+func (s *Service) HasActiveWatchSubscriberForRepo(agentID, sessionID, repo string) bool {
 	if s == nil || s.broker == nil {
 		return false
 	}
@@ -1799,7 +1817,14 @@ func (s *Service) HasActiveWatchSubscriber(agentID, sessionID string) bool {
 	if effSess == "" {
 		effSess = sessLow
 	}
-	return s.broker.HasActiveWatch(agentLow, effSess, aliases)
+	return s.broker.HasActiveWatchForRepo(agentLow, effSess, aliases, s.canonicalizeRepo(repo))
+}
+
+// HasActiveWatchSubscriber reports whether at least one live active-consumer
+// push subscription (watch, sse, longpoll — NOT passive mcp-sse) is connected
+// for agentID, sessionID, or any canonical session alias.
+func (s *Service) HasActiveWatchSubscriber(agentID, sessionID string) bool {
+	return s.HasActiveWatchSubscriberForRepo(agentID, sessionID, "")
 }
 
 // SubscriptionMatchesBindGen reports whether the live push subscription subID

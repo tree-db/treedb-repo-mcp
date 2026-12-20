@@ -7617,7 +7617,17 @@ func TestPRGateWatcher_MarkerUpdateFailureRetriesWithoutDoublePublish(t *testing
 		t.Fatalf("expected queued retry with inserted=true published=true markersPersisted=false pendingMarkerRec!=nil, got len=%d item=%+v", pendingLen, queued)
 	}
 
-	// Attempt 2: retry repairs live markers WITHOUT republishing.
+	// Acknowledge the message between attempts; retry merging live markers MUST preserve ack state.
+	ackRes, err := svc.AckMessages(ctx, AckInput{
+		AgentID:   "agent-muf",
+		SessionID: "session-muf-0001",
+		MessageID: live1[0].ID,
+	})
+	if err != nil || len(ackRes.Acked) != 1 {
+		t.Fatalf("AckMessages between attempts failed: err=%v res=%+v", err, ackRes)
+	}
+
+	// Attempt 2: retry repairs live markers WITHOUT republishing or clobbering ack.
 	w.flushPendingNotifications(ctx)
 	if markerAttempts.Load() != 2 {
 		t.Fatalf("expected 2nd marker attempt on retry, got %d", markerAttempts.Load())
@@ -7632,5 +7642,76 @@ func TestPRGateWatcher_MarkerUpdateFailureRetriesWithoutDoublePublish(t *testing
 	}
 	if msgs[0].DeliveryMode != "live_push" || msgs[0].DeliveredCount == 0 || msgs[0].PushedLiveCount == 0 {
 		t.Fatalf("expected repaired live delivery markers persisted, got %+v", msgs[0])
+	}
+	if msgs[0].AckCount == 0 || msgs[0].AckBySession["session-muf-0001"] == 0 {
+		t.Fatalf("expected ack written between attempts to survive marker merge, got %+v", msgs[0])
+	}
+}
+
+func TestPRGateWatcher_DuplicateCheckNameIDTransitionNotifies(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "efefefefefefefefefefefefefefefefefefefef"
+	var poll atomic.Int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		nodes := []map[string]any{
+			{"__typename": "CheckRun", "id": "CR_build_1", "name": "build", "status": "COMPLETED", "conclusion": "FAILURE"},
+			{"__typename": "CheckRun", "id": "CR_build_2", "name": "build", "status": "COMPLETED", "conclusion": "FAILURE"},
+		}
+		if poll.Load() == 2 {
+			nodes[1]["conclusion"] = "SUCCESS"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1046, "state": "OPEN", "headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{{
+								"commit": map[string]any{
+									"oid": head,
+									"statusCheckRollup": map[string]any{
+										"state": "FAILURE",
+										"contexts": map[string]any{
+											"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+											"nodes":    nodes,
+										},
+									},
+								},
+							}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		bodies = append(bodies, body)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1046, AgentID: "agent-did", SessionID: "session-did-0001"})
+
+	poll.Store(1)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	poll.Store(2)
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	if len(bodies) != 1 || !strings.Contains(bodies[0], "failed_check_removed:build") {
+		t.Fatalf("expected failed_check_removed:build when one duplicate-named check recovers, got %+v", bodies)
 	}
 }

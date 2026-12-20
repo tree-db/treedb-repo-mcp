@@ -540,7 +540,7 @@ func appendPRGateWatcherOfflineNudgeIfNeeded(res *toolCallResult, coordSvc *coor
 		if coordSvc.HasActiveWatchSubscriberForSession(sid, repo) {
 			return
 		}
-	} else if coordSvc.HasActiveWatchSubscriber(aid, "") {
+	} else if coordSvc.HasActiveWatchSubscriberForRepo(aid, "", repo) {
 		return
 	}
 	res.Content = append(res.Content, toolContent{

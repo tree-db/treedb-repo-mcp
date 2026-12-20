@@ -22,6 +22,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 )
@@ -1736,6 +1737,8 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			var reasons []string
 			if entry.hasState {
 				reasons = diffPRGateStates(entry.lastState, st)
+				reasons = mergeUniqueReasons(reasons, diffCheckMapsByID(entry.failedChecks, nextFailed, "failed_check_added:", "failed_check_removed:"))
+				reasons = mergeUniqueReasons(reasons, diffCheckMapsByID(entry.pendingChecks, nextPending, "pending_check_added:", "pending_check_removed:"))
 			} else if terminal {
 				reasons = []string{"state_changed:" + st.State}
 			}
@@ -3752,6 +3755,53 @@ func parseCodexReviewStateFromCommentsMeta(comments []prGateComment, headSHA str
 	return bestState, bestHead, prGateCodexMarkerMeta{updatedAt: bestTS, id: bestID}
 }
 
+func diffCheckMapsByID(prev, next map[string]string, addedPrefix, removedPrefix string) []string {
+	var reasons []string
+	var added, removed []string
+	for id, name := range next {
+		if id == "" || name == "" {
+			continue
+		}
+		if _, ok := prev[id]; !ok {
+			added = append(added, name)
+		}
+	}
+	for id, name := range prev {
+		if id == "" || name == "" {
+			continue
+		}
+		if _, ok := next[id]; !ok {
+			removed = append(removed, name)
+		}
+	}
+	sort.Strings(added)
+	sort.Strings(removed)
+	if len(added) > 0 {
+		reasons = append(reasons, addedPrefix+added[0])
+	}
+	if len(removed) > 0 {
+		reasons = append(reasons, removedPrefix+removed[0])
+	}
+	return reasons
+}
+
+func mergeUniqueReasons(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[string]struct{}, len(base))
+	for _, r := range base {
+		seen[r] = struct{}{}
+	}
+	for _, r := range extra {
+		if _, ok := seen[r]; !ok {
+			seen[r] = struct{}{}
+			base = append(base, r)
+		}
+	}
+	return base
+}
+
 func firstCheckSetDiff(prev, next []string, addedPrefix, removedPrefix string) []string {
 	if len(prev) == 0 && len(next) == 0 {
 		return nil
@@ -3964,18 +4014,69 @@ func (s *Service) sendPRGateMessage(
 	return s.sendPRGateMessageIdempotent(ctx, toAgentID, toSessionID, repo, taskRef, threadID, priority, subject, body, &msgID, time.Time{}, &inserted, &published, &markersPersisted, &pendingMarkerRec)
 }
 
-func (s *Service) persistPRGateLiveMarkersLocked(rec MessageRecord) error {
-	updated, uErr := jsoncodec.Marshal(rec)
+func (s *Service) persistPRGateLiveMarkersLocked(markers MessageRecord) error {
+	target := markers
+	// Reload the current record under the write lock and merge only live-delivery
+	// markers so concurrent AckBy/AckBySession/AckCount updates are never clobbered.
+	raw, gErr := doccodec.GetJSON(s.msgCol, []byte(markers.ID))
+	if gErr != nil {
+		return fmt.Errorf("coord: read pr_gate message %q for marker merge: %w", markers.ID, gErr)
+	}
+	if len(raw) > 0 {
+		var current MessageRecord
+		if dErr := DecodeMessageRecord(raw, &current); dErr != nil {
+			return fmt.Errorf("coord: decode pr_gate message %q for marker merge: %w", markers.ID, dErr)
+		}
+		if len(markers.PushedLiveTo) > 0 {
+			seen := make(map[string]struct{}, len(current.PushedLiveTo)+len(markers.PushedLiveTo))
+			for _, v := range current.PushedLiveTo {
+				seen[strings.ToLower(v)] = struct{}{}
+			}
+			for _, v := range markers.PushedLiveTo {
+				if _, ok := seen[strings.ToLower(v)]; !ok {
+					seen[strings.ToLower(v)] = struct{}{}
+					current.PushedLiveTo = append(current.PushedLiveTo, v)
+				}
+			}
+			current.PushedLiveCount = len(current.PushedLiveTo)
+		}
+		if markers.DeliveryMode != "" {
+			current.DeliveryMode = markers.DeliveryMode
+		}
+		if len(markers.DeliveredBy) > 0 {
+			if current.DeliveredBy == nil {
+				current.DeliveredBy = make(map[string]int64, len(markers.DeliveredBy))
+			}
+			for k, ts := range markers.DeliveredBy {
+				if _, exists := current.DeliveredBy[k]; !exists {
+					current.DeliveredBy[k] = ts
+				}
+			}
+		}
+		if len(markers.DeliveredBySession) > 0 {
+			if current.DeliveredBySession == nil {
+				current.DeliveredBySession = make(map[string]int64, len(markers.DeliveredBySession))
+			}
+			for k, ts := range markers.DeliveredBySession {
+				if _, exists := current.DeliveredBySession[k]; !exists {
+					current.DeliveredBySession[k] = ts
+				}
+			}
+		}
+		current.DeliveredCount = countIdentityMarkers(current.DeliveredBy, current.DeliveredBySession)
+		target = current
+	}
+	updated, uErr := jsoncodec.Marshal(target)
 	if uErr != nil {
 		return fmt.Errorf("coord: marshal pr_gate live markers: %w", uErr)
 	}
 	if s.prGatePutMarkerFn != nil {
-		if pErr := s.prGatePutMarkerFn([]byte(rec.ID), updated); pErr != nil {
+		if pErr := s.prGatePutMarkerFn([]byte(target.ID), updated); pErr != nil {
 			return fmt.Errorf("coord: persist pr_gate live markers: %w", pErr)
 		}
 		return nil
 	}
-	if pErr := s.putDoc(s.msgCol, []byte(rec.ID), updated); pErr != nil {
+	if pErr := s.putDoc(s.msgCol, []byte(target.ID), updated); pErr != nil {
 		return fmt.Errorf("coord: persist pr_gate live markers: %w", pErr)
 	}
 	return nil
