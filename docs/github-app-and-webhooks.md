@@ -2,7 +2,7 @@
 
 When running `treedb-repo-mcp` in daemon mode with `[auto_review]` or GitHub organization discovery, authenticating with a dedicated **GitHub App** and enabling **HMAC-verified webhooks** (`POST /webhooks/github`) is the recommended production configuration:
 
-- **Isolated rate-limit budget:** Uses a dedicated GitHub App installation quota (`5,000+` core req/hr, scaling with org size) instead of sharing your personal `GITHUB_TOKEN` / `gh` CLI quota.
+- **Isolated auto-review rate-limit budget:** Auto-review REST discovery, PR hydration, deduplication, and review posting use a dedicated GitHub App installation quota (`5,000+` core req/hr, scaling with org size) instead of sharing your personal `GITHUB_TOKEN` / `gh` CLI quota. *(Note: repository GitHub issue/PR search indexing uses `ingest.NewGitHubClient`, which reads `GITHUB_TOKEN`/`GH_TOKEN`/`gh auth token` separately; set `disable_github = true` per repo or in `[defaults]` for an App-only deployment.)*
 - **Scoped identity & fail-closed security:** Mints short-lived RS256-signed installation tokens in memory (cached with a 5-minute refresh margin, PKCS#1 or PKCS#8 PEM keys) and resolves `<app-slug>[bot]` via `GET /app` for comment-mode deduplication — failing closed instead of falling back to personal credentials.
 - **Instant triggers with minimal polling:** Receives GitHub `pull_request` webhooks (`opened`, `synchronize`, `reopened`, `ready_for_review`) with zero extra REST calls for PR hydration, letting you slow `poll_interval` down to a safety-net fallback (e.g. `"15m"`–`"30m"`).
 - **Built-in quota protection:** Combines token-isolated LRU ETag caching (`304 Not Modified` responses do not consume core quota) with a process-wide quota governor (`throttled_2x` at `<= 40%` remaining, `reserve_paused` at `<= 15%` remaining), exposed live under `github_quota` on `GET /status`.
@@ -28,7 +28,7 @@ When running `treedb-repo-mcp` in daemon mode with `[auto_review]` or GitHub org
      - **Contents:** `Read-only`
      - **Pull requests:** `Read and write` *(required for PR hydration and `GET/POST /pulls/{pr}/reviews` as well as PR `GET/POST /issues/{pr}/comments` summaries/deduplication)*
      - **Metadata:** `Read-only` *(auto-selected)*
-     - **Issues:** leave at `No access` for PR-only review *(enable `Read-only` only if you also use this App to index standalone GitHub issues)*
+     - **Issues:** leave at `No access` *(the repo GitHub indexer reads `GITHUB_TOKEN`/`GH_TOKEN`/`gh auth token` separately, not `[github_auth]`; use `disable_github = true` on repos if running App-only without issue indexing)*
      - Leave all other repository, organization, account, and enterprise permissions at `No access`.
    - **Subscribe to events:**
      - Check **Pull request**
@@ -126,6 +126,8 @@ github_repo = "your-org/your-repo"
 ```
 
 > **Review runner prerequisite:** The daemon spawns the configured `auto_review.runner` subprocess (`agy` by default; also `claude`, `codex`, `codex-alpha`, `gemini`, `opencode`, or `command`) to run each PR review. Install and authenticate that CLI on the daemon host before enabling `mode = "comment"` or `"shadow"` — webhook delivery and `github_quota` telemetry can pass even if the runner CLI is missing.
+
+> **Private repository Git prerequisite:** `[github_auth]` supplies installation tokens to **REST API clients** (org discovery, PR hydration, deduplication, and posting). Repository cloning (`ensureGitHubMirrorClone`) and PR-head fetches (`FetchPRHead`) run `gh`/`git` subprocesses using the daemon account's ambient Git credentials — configure non-interactive SSH keys or a Git credential helper (e.g. `gh auth setup-git`) under the daemon user when reviewing private repositories. Otherwise webhook verification and `github_quota` telemetry can succeed while reviews fail during source preparation.
 
 ### `[github_auth]` Reference
 
