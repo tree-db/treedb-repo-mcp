@@ -2107,11 +2107,11 @@ func parsePRGateGraphQLErrors(val []byte) []prGateGraphQLError {
 
 func readPRGateResponseBody(r io.Reader, limit int64) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err != nil {
-		return nil, err
-	}
 	if int64(len(body)) > limit {
-		return nil, errPRGateRespTooLarge
+		return body[:limit], errPRGateRespTooLarge
+	}
+	if err != nil {
+		return body, err
 	}
 	return body, nil
 }
@@ -2273,6 +2273,10 @@ func (w *PRGateWatcher) executeChunkWithSplit(
 	}
 	recordMissingChildTargets(chunk[:mid], left, leftErr, merged.failedTargets)
 	recordMissingChildTargets(chunk[mid:], right, rightErr, merged.failedTargets)
+	var rlErr *PRGateRateLimitError
+	if merged.firstSkippedKey == "" && errors.As(rightErr, &rlErr) {
+		merged.firstSkippedKey = chunk[mid].key
+	}
 	if merged.globalErr == "" {
 		merged.globalErr = right.globalErr
 	}
@@ -2333,10 +2337,12 @@ func (w *PRGateWatcher) executeBatchQuery(
 		return prGateBatchResult{rl: rl}, fmt.Errorf("%w: HTTP 401", errPRGateUnauthorized)
 	}
 	if readErr != nil {
-		if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, "") {
+		if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
 			msg := readErr.Error()
 			if bodyStr != "" && !errors.Is(readErr, errPRGateRespTooLarge) {
 				msg = bodyStr
+			} else if isSecondaryPRGateRateLimit(resp.StatusCode, resp.Header, bodyStr) {
+				msg = "secondary rate limit: " + readErr.Error()
 			}
 			return prGateBatchResult{rl: rl}, w.recordRateLimit(resp.StatusCode, resp.Header, msg, gov)
 		}
@@ -2775,10 +2781,12 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 		return nil, rl, fmt.Errorf("%w: HTTP 401", errPRGateUnauthorized)
 	}
 	if readErr != nil {
-		if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, "") {
+		if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
 			msg := readErr.Error()
 			if bodyStr != "" && !errors.Is(readErr, errPRGateRespTooLarge) {
 				msg = bodyStr
+			} else if isSecondaryPRGateRateLimit(resp.StatusCode, resp.Header, bodyStr) {
+				msg = "secondary rate limit: " + readErr.Error()
 			}
 			return nil, rl, w.recordRateLimit(resp.StatusCode, resp.Header, msg, gov)
 		}

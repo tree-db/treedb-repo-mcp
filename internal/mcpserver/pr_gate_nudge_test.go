@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
@@ -163,5 +165,42 @@ func TestPRGateMCPTool_OfflineNudgeChecksWatcherRepoFilter(t *testing.T) {
 	}
 	if respSLB := callWatchSL("tree-db/repo-b"); !strings.Contains(respSLB, "WATCHER OFFLINE") {
 		t.Fatalf("expected sessionless repo A watcher to NOT suppress offline nudge on repo B, got: %s", respSLB)
+	}
+
+	// Sibling session B having a watcher on the same agent_id must NOT suppress
+	// session A's offline nudge when agent-rf-sib resolves to session A.
+	_, unsubSib, err := coordSvc.SubscribeMessages("agent-rf-sib", "watch", "session-rf-sib-b", "", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages sibling: %v", err)
+	}
+	defer unsubSib()
+	if _, err := coordSvc.TouchPresence(context.Background(), coord.TouchPresenceInput{
+		AgentID:   "agent-rf-sib",
+		SessionID: "session-rf-sib-a",
+		Status:    "working",
+		Summary:   "session A active",
+	}); err != nil {
+		t.Fatalf("TouchPresence session A: %v", err)
+	}
+	reqSib, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "pr_gate",
+			"arguments": map[string]any{
+				"action":   "watch",
+				"repo":     "tree-db/repo-a",
+				"pr":       663,
+				"agent_id": "agent-rf-sib",
+			},
+		},
+	})
+	httpReqSib := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(reqSib))
+	httpReqSib.Header.Set("Content-Type", "application/json")
+	recSib := httptest.NewRecorder()
+	srv.ServeHTTP(recSib, httpReqSib)
+	if !strings.Contains(recSib.Body.String(), "WATCHER OFFLINE") {
+		t.Fatalf("expected sibling session watcher to NOT suppress unpinned watch offline nudge, got: %s", recSib.Body.String())
 	}
 }

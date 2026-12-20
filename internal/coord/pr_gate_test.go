@@ -8016,3 +8016,161 @@ func TestPRGateWatcher_DropsExpiredNonterminalSubscriberMidBatch(t *testing.T) {
 		t.Fatalf("expected only sub-1 delivered and expired sub-2 skipped mid-batch, got %+v", delivered)
 	}
 }
+
+type prGateTruncatedBodyReader struct {
+	data []byte
+	sent bool
+}
+
+func (r *prGateTruncatedBodyReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		n := copy(p, r.data)
+		return n, io.ErrUnexpectedEOF
+	}
+	return 0, io.ErrUnexpectedEOF
+}
+
+func (r *prGateTruncatedBodyReader) Close() error { return nil }
+
+type prGateTruncatedTransport struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+func (rt *prGateTruncatedTransport) RoundTrip(_ *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: rt.status,
+		Header:     rt.header.Clone(),
+		Body:       &prGateTruncatedBodyReader{data: rt.body},
+	}, nil
+}
+
+func TestPRGateWatcher_SplitRightChild429ResumesAtRightChild(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "556677889900aabbccddeeff1122334455667788"
+	var phase atomic.Int32
+	var seenQueries []string
+	var qMu sync.Mutex
+	var hits atomic.Int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		qMu.Lock()
+		seenQueries = append(seenQueries, req.Query)
+		qMu.Unlock()
+		n := hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if phase.Load() == 1 {
+			switch n {
+			case 1:
+				pad := strings.Repeat("x", maxPRGateRespBytes+64)
+				_, _ = w.Write([]byte(`{"data":{"r0":{"p0":{"number":1060,"state":"OPEN","url":"` + pad + `"}}}}`))
+			case 2:
+				// Left child [1060] succeeds.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{"r0": map[string]any{"p0": map[string]any{"number": 1060, "state": "OPEN", "headRefOid": head}}},
+				})
+			case 3:
+				// Right child [1061] hits HTTP 429.
+				w.Header().Set("Retry-After", "60")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"message":"secondary rate limit"}`))
+			}
+			return
+		}
+		// Recovery poll must start at PR 1061 (chunk[mid].key).
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"r0": map[string]any{"p0": map[string]any{"number": 1061, "state": "OPEN", "headRefOid": head}}},
+		})
+	}))
+	defer ts.Close()
+
+	baseNow := time.Date(2026, 12, 20, 11, 35, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	curNow := baseNow
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		ChunkSize:  2,
+		HTTPClient: ts.Client(),
+		NowFn: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		},
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1060, AgentID: "agent-r429", SessionID: "session-r429-001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1061, AgentID: "agent-r429", SessionID: "session-r429-001"})
+
+	phase.Store(1)
+	_ = w.PollOnce(ctx)
+	w.mu.Lock()
+	gotResume := w.nextPollKey
+	w.mu.Unlock()
+	if gotResume != "tree-db/treedb-repo-mcp#1061" {
+		t.Fatalf("expected nextPollKey=tree-db/treedb-repo-mcp#1061 after right-child 429, got %q", gotResume)
+	}
+
+	phase.Store(2)
+	nowMu.Lock()
+	curNow = baseNow.Add(2 * time.Minute)
+	nowMu.Unlock()
+	_ = w.PollOnce(ctx)
+	qMu.Lock()
+	recoveryQ := ""
+	if len(seenQueries) >= 4 {
+		recoveryQ = seenQueries[3]
+	}
+	qMu.Unlock()
+	if !strings.Contains(recoveryQ, "pullRequest(number: 1061)") {
+		t.Fatalf("expected recovery poll to start at PR 1061, got query:\n%s", recoveryQ)
+	}
+}
+
+func TestPRGateWatcher_Truncated403SecondaryBodyStillTriggersBackoffAndGovernor(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	baseNow := time.Date(2026, 12, 20, 11, 36, 0, 0, time.UTC)
+	gov := &fakeQuotaObserver{nowFn: func() time.Time { return baseNow }}
+	hdr := make(http.Header)
+	hdr.Set("X-RateLimit-Remaining", "4500")
+	client := &http.Client{
+		Transport: &prGateTruncatedTransport{
+			status: http.StatusForbidden,
+			header: hdr,
+			body:   []byte(`{"message":"You have exceeded a secondary rate limit`),
+		},
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:      "https://example.invalid/graphql",
+		Token:         "tok",
+		HTTPClient:    client,
+		QuotaObserver: gov,
+		NowFn:         func() time.Time { return baseNow },
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1062, AgentID: "agent-t403", SessionID: "session-t403-001"})
+
+	err := w.PollOnce(ctx)
+	var rlErr *PRGateRateLimitError
+	if !errors.As(err, &rlErr) {
+		t.Fatalf("expected PRGateRateLimitError from truncated 403 secondary rate limit body, got %v", err)
+	}
+	gov.mu.Lock()
+	calls := gov.observedCalls
+	obsStatus := gov.lastStatus
+	gov.mu.Unlock()
+	if calls != 1 || obsStatus != http.StatusTooManyRequests {
+		t.Fatalf("expected shared governor observed with 429 once, got calls=%d status=%d", calls, obsStatus)
+	}
+}

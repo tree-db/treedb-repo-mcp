@@ -1348,26 +1348,19 @@ func (b *pushBroker) HasActiveWatchForRepo(agentLower, sessionLower string, alia
 		}
 		return strings.ToLower(strings.TrimSpace(sub.Repo)) == repoLow
 	}
-	hasWatchIn := func(subs map[uint64]*PushSubscription) bool {
-		for _, sub := range subs {
+	// When a canonical session is resolved, require a live watch bound to that
+	// exact session; otherwise only accept unpinned (sessionless) watches so a
+	// sibling session's watcher never suppresses another session's offline nudge.
+	if sessLow != "" {
+		for _, sub := range b.bySession[sessLow] {
 			if subMatchesRepo(sub) {
 				return true
 			}
 		}
-		return false
-	}
-	if agentLow != "" && hasWatchIn(b.byAgent[agentLow]) {
-		return true
-	}
-	for al := range aliases {
-		alLow := strings.ToLower(strings.TrimSpace(al))
-		if alLow != "" && hasWatchIn(b.byAgent[alLow]) {
-			return true
-		}
-	}
-	if sessLow != "" {
-		if hasWatchIn(b.bySession[sessLow]) || hasWatchIn(b.byAgent[sessLow]) {
-			return true
+		for _, sub := range b.byAgent[sessLow] {
+			if subMatchesRepo(sub) {
+				return true
+			}
 		}
 		for _, subs := range b.byAgent {
 			for _, sub := range subs {
@@ -1376,6 +1369,24 @@ func (b *pushBroker) HasActiveWatchForRepo(agentLower, sessionLower string, alia
 					return true
 				}
 			}
+		}
+		return false
+	}
+	hasUnpinnedWatchIn := func(subs map[uint64]*PushSubscription) bool {
+		for _, sub := range subs {
+			if subMatchesRepo(sub) && strings.TrimSpace(sub.SessionID) == "" {
+				return true
+			}
+		}
+		return false
+	}
+	if agentLow != "" && hasUnpinnedWatchIn(b.byAgent[agentLow]) {
+		return true
+	}
+	for al := range aliases {
+		alLow := strings.ToLower(strings.TrimSpace(al))
+		if alLow != "" && hasUnpinnedWatchIn(b.byAgent[alLow]) {
+			return true
 		}
 	}
 	return false
