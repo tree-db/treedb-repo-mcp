@@ -244,6 +244,9 @@ type prGatePendingItem struct {
 	terminal   bool
 	attempts   int
 	expiresAt  int64
+	msgID      string
+	inserted   bool
+	published  bool
 }
 
 type prGateTarget struct {
@@ -273,6 +276,7 @@ type PRGateWatcher struct {
 	tokenLookupActive bool
 	tokenLookupDone   chan struct{}
 	tokenResolved     bool
+	tokenIsAuto       bool
 	tokenRetryAt      time.Time
 	cachedToken       string
 	backoffUntil      time.Time
@@ -387,6 +391,7 @@ func (w *PRGateWatcher) resolveToken(ctx context.Context) string {
 		if tok := strings.TrimSpace(w.cfg.Token); tok != "" {
 			w.cachedToken = tok
 			w.tokenResolved = true
+			w.tokenIsAuto = false
 			w.tokenRetryAt = time.Time{}
 			w.mu.Unlock()
 			return tok
@@ -394,6 +399,7 @@ func (w *PRGateWatcher) resolveToken(ctx context.Context) string {
 		if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" {
 			w.cachedToken = tok
 			w.tokenResolved = true
+			w.tokenIsAuto = false
 			w.tokenRetryAt = time.Time{}
 			w.mu.Unlock()
 			return tok
@@ -401,6 +407,7 @@ func (w *PRGateWatcher) resolveToken(ctx context.Context) string {
 		if tok := strings.TrimSpace(os.Getenv("GH_TOKEN")); tok != "" {
 			w.cachedToken = tok
 			w.tokenResolved = true
+			w.tokenIsAuto = false
 			w.tokenRetryAt = time.Time{}
 			w.mu.Unlock()
 			return tok
@@ -439,15 +446,32 @@ func (w *PRGateWatcher) resolveToken(ctx context.Context) string {
 		if tok != "" {
 			w.cachedToken = tok
 			w.tokenResolved = true
+			w.tokenIsAuto = true
 			w.tokenRetryAt = time.Time{}
 		} else {
 			// Do not permanently cache an empty token; retry after cooldown.
+			w.tokenIsAuto = false
 			w.tokenRetryAt = w.nowLocked().Add(prGateTokenRetryGap)
 		}
 		close(done)
 		w.mu.Unlock()
 		return tok
 	}
+}
+
+func (w *PRGateWatcher) invalidateAutoToken(failedToken string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.tokenIsAuto {
+		return
+	}
+	if failedToken != "" && w.cachedToken != failedToken {
+		return
+	}
+	w.cachedToken = ""
+	w.tokenResolved = false
+	w.tokenIsAuto = false
+	w.tokenRetryAt = w.nowLocked().Add(prGateTokenRetryGap)
 }
 
 func parsePRGateRepo(repo string) (canonical, owner, name string, err error) {
@@ -947,7 +971,7 @@ func (w *PRGateWatcher) deliverImmediate(ctx context.Context, items []prGatePend
 		if w.isSupersededItem(item) {
 			continue
 		}
-		if err := w.deliverNotificationItem(ctx, sendFn, item); err != nil {
+		if err := w.deliverNotificationItem(ctx, sendFn, &item); err != nil {
 			item.attempts++
 			if item.attempts < maxPRGateNotifyAttempts && item.expiresAt > nowUnix {
 				failed = append(failed, item)
@@ -1084,6 +1108,7 @@ func (w *PRGateWatcher) makePendingItems(nowUnix int64, entry *prGateWatchEntry,
 			sub:        sub,
 			terminal:   terminal,
 			expiresAt:  exp,
+			msgID:      newID("msg", time.Unix(nowUnix, 0).UTC()),
 		})
 	}
 	return out
@@ -1125,7 +1150,7 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 		if w.isSupersededItem(item) {
 			continue
 		}
-		if err := w.deliverNotificationItem(ctx, sendFn, item); err != nil {
+		if err := w.deliverNotificationItem(ctx, sendFn, &item); err != nil {
 			item.attempts++
 			if item.attempts < maxPRGateNotifyAttempts && item.expiresAt > nowUnix {
 				retry = append(retry, item)
@@ -1587,6 +1612,48 @@ func readPRGateResponseBody(r io.Reader, limit int64) ([]byte, error) {
 	return body, nil
 }
 
+func parsePRGateRateLimitHeaders(hdr http.Header) prGateRateLimitInfo {
+	var rl prGateRateLimitInfo
+	if hdr == nil {
+		return rl
+	}
+	if l, err := strconv.Atoi(strings.TrimSpace(hdr.Get("X-RateLimit-Limit"))); err == nil && l > 0 {
+		rl.limit = l
+	}
+	if rem, err := strconv.Atoi(strings.TrimSpace(hdr.Get("X-RateLimit-Remaining"))); err == nil && rem >= 0 {
+		rl.remaining = rem
+		rl.observed = true
+	}
+	if rs := strings.TrimSpace(hdr.Get("X-RateLimit-Reset")); rs != "" {
+		if epoch, err := strconv.ParseInt(rs, 10, 64); err == nil && epoch > 0 {
+			rl.resetAt = time.Unix(epoch, 0).UTC()
+		}
+	}
+	return rl
+}
+
+func recordMissingChildTargets(chunk []prGateTarget, child prGateBatchResult, childErr error, dst map[string]string) {
+	if childErr == nil {
+		return
+	}
+	succeeded := make(map[string]struct{}, len(child.states))
+	for _, st := range child.states {
+		k := strings.ToLower(st.Repo) + "#" + strconv.Itoa(st.PR)
+		if _, failed := child.failedTargets[k]; !failed {
+			succeeded[k] = struct{}{}
+		}
+	}
+	msg := childErr.Error()
+	for _, t := range chunk {
+		if _, ok := succeeded[t.key]; ok {
+			continue
+		}
+		if _, exists := dst[t.key]; !exists {
+			dst[t.key] = msg
+		}
+	}
+}
+
 func (w *PRGateWatcher) executeChunkWithSplit(
 	ctx context.Context,
 	endpoint string,
@@ -1599,17 +1666,26 @@ func (w *PRGateWatcher) executeChunkWithSplit(
 	if !errors.Is(err, errPRGateRespTooLarge) || len(chunk) <= 1 {
 		return res, err
 	}
+	if !w.canContinuePagination(res.rl) {
+		if res.failedTargets == nil {
+			res.failedTargets = make(map[string]string, len(chunk))
+		}
+		for _, t := range chunk {
+			res.failedTargets[t.key] = "split chunk skipped: graphql quota exhausted or backoff active"
+		}
+		return res, nil
+	}
 	mid := len(chunk) / 2
 	left, leftErr := w.executeChunkWithSplit(ctx, endpoint, client, token, gov, chunk[:mid])
 	if !w.canContinuePagination(left.rl) {
-		if leftErr != nil {
-			return left, leftErr
-		}
 		if left.failedTargets == nil {
-			left.failedTargets = make(map[string]string)
+			left.failedTargets = make(map[string]string, len(chunk))
 		}
+		recordMissingChildTargets(chunk[:mid], left, leftErr, left.failedTargets)
 		for _, t := range chunk[mid:] {
-			left.failedTargets[t.key] = "split chunk skipped: graphql quota exhausted or backoff active"
+			if _, exists := left.failedTargets[t.key]; !exists {
+				left.failedTargets[t.key] = "split chunk skipped: graphql quota exhausted or backoff active"
+			}
 		}
 		return left, nil
 	}
@@ -1617,7 +1693,7 @@ func (w *PRGateWatcher) executeChunkWithSplit(
 	merged := prGateBatchResult{
 		states:        append(left.states, right.states...),
 		rl:            left.rl,
-		failedTargets: make(map[string]string, len(left.failedTargets)+len(right.failedTargets)+1),
+		failedTargets: make(map[string]string, len(left.failedTargets)+len(right.failedTargets)+len(chunk)),
 		globalErr:     left.globalErr,
 	}
 	if right.rl.observed {
@@ -1629,16 +1705,12 @@ func (w *PRGateWatcher) executeChunkWithSplit(
 	for k, v := range right.failedTargets {
 		merged.failedTargets[k] = v
 	}
-	if leftErr != nil && len(chunk[:mid]) == 1 {
-		merged.failedTargets[chunk[0].key] = leftErr.Error()
-	}
-	if rightErr != nil && len(chunk[mid:]) == 1 {
-		merged.failedTargets[chunk[mid].key] = rightErr.Error()
-	}
+	recordMissingChildTargets(chunk[:mid], left, leftErr, merged.failedTargets)
+	recordMissingChildTargets(chunk[mid:], right, rightErr, merged.failedTargets)
 	if merged.globalErr == "" {
 		merged.globalErr = right.globalErr
 	}
-	if leftErr != nil && len(merged.states) == 0 && len(right.states) == 0 && len(merged.failedTargets) == 0 {
+	if leftErr != nil && len(merged.states) == 0 && len(merged.failedTargets) == 0 {
 		return merged, leftErr
 	}
 	if rightErr != nil && len(merged.states) == 0 && len(merged.failedTargets) == 0 {
@@ -1677,27 +1749,17 @@ func (w *PRGateWatcher) executeBatchQuery(
 	if err != nil {
 		return prGateBatchResult{}, err
 	}
+	rl := parsePRGateRateLimitHeaders(resp.Header)
 	body, readErr := readPRGateResponseBody(resp.Body, maxPRGateRespBytes)
 	_ = resp.Body.Close()
 	if readErr != nil {
-		return prGateBatchResult{}, readErr
-	}
-
-	var rl prGateRateLimitInfo
-	if l, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("X-RateLimit-Limit"))); err == nil && l > 0 {
-		rl.limit = l
-	}
-	if rem, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining"))); err == nil && rem >= 0 {
-		rl.remaining = rem
-		rl.observed = true
-	}
-	if rs := strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset")); rs != "" {
-		if epoch, err := strconv.ParseInt(rs, 10, 64); err == nil && epoch > 0 {
-			rl.resetAt = time.Unix(epoch, 0).UTC()
-		}
+		return prGateBatchResult{rl: rl}, readErr
 	}
 
 	bodyStr := strings.TrimSpace(string(body))
+	if resp.StatusCode == http.StatusUnauthorized {
+		w.invalidateAutoToken(token)
+	}
 	if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
 		return prGateBatchResult{rl: rl}, w.recordRateLimit(resp.StatusCode, resp.Header, bodyStr, gov)
 	}
@@ -1933,17 +1995,21 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 	if err != nil {
 		return nil, prGateRateLimitInfo{}, err
 	}
+	rl := parsePRGateRateLimitHeaders(resp.Header)
 	body, readErr := readPRGateResponseBody(resp.Body, maxPRGateRespBytes)
 	_ = resp.Body.Close()
 	if readErr != nil {
-		return nil, prGateRateLimitInfo{}, readErr
+		return nil, rl, readErr
 	}
 	bodyStr := strings.TrimSpace(string(body))
+	if resp.StatusCode == http.StatusUnauthorized {
+		w.invalidateAutoToken(token)
+	}
 	if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
-		return nil, prGateRateLimitInfo{}, w.recordRateLimit(resp.StatusCode, resp.Header, bodyStr, gov)
+		return nil, rl, w.recordRateLimit(resp.StatusCode, resp.Header, bodyStr, gov)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, prGateRateLimitInfo{}, fmt.Errorf("pr_gate: %s page HTTP %d: %s", label, resp.StatusCode, bodyStr)
+		return nil, rl, fmt.Errorf("pr_gate: %s page HTTP %d: %s", label, resp.StatusCode, bodyStr)
 	}
 	var dataRaw []byte
 	var gqlErrors []prGateGraphQLError
@@ -1962,7 +2028,7 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 	}); err != nil {
 		return nil, prGateRateLimitInfo{}, fmt.Errorf("pr_gate: decode %s page: %w", label, err)
 	}
-	var rl prGateRateLimitInfo
+	var pageRL prGateRateLimitInfo
 	if len(dataRaw) > 0 {
 		_ = jsoncodec.DecodeObject(dataRaw, func(key, val []byte, dt jsonparser.ValueType) error {
 			if string(key) == "rateLimit" && dt == jsonparser.Object {
@@ -1970,16 +2036,16 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 					switch string(rk) {
 					case "limit":
 						if n, err := jsoncodec.Int(rv, rdt); err == nil {
-							rl.limit = n
+							pageRL.limit = n
 						}
 					case "remaining":
 						if n, err := jsoncodec.Int(rv, rdt); err == nil {
-							rl.remaining = n
-							rl.observed = true
+							pageRL.remaining = n
+							pageRL.observed = true
 						}
 					case "resetAt":
 						if t, err := jsoncodec.DecodeTime(rv, rdt); err == nil {
-							rl.resetAt = t.UTC()
+							pageRL.resetAt = t.UTC()
 						}
 					}
 					return nil
@@ -1987,6 +2053,9 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 			}
 			return nil
 		})
+	}
+	if pageRL.observed {
+		rl = pageRL
 	}
 	for _, ge := range gqlErrors {
 		low := strings.ToLower(ge.message)
@@ -2842,7 +2911,7 @@ func diffPRGateStates(prev, next PRGateState) []string {
 func (w *PRGateWatcher) deliverNotificationItem(
 	ctx context.Context,
 	sendFn func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error,
-	item prGatePendingItem,
+	item *prGatePendingItem,
 ) error {
 	prio := "normal"
 	if item.terminal || item.state.RollupState == "FAILURE" || item.state.RollupState == "ERROR" {
@@ -2925,11 +2994,11 @@ func (w *PRGateWatcher) deliverNotificationItem(
 	if svc == nil {
 		return nil
 	}
-	return svc.sendPRGateMessage(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw))
+	return svc.sendPRGateMessageIdempotent(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), item.msgID, &item.inserted, &item.published)
 }
 
 func (s *Service) sendPRGateMessage(
-	_ context.Context,
+	ctx context.Context,
 	toAgentID string,
 	toSessionID string,
 	repo string,
@@ -2939,12 +3008,35 @@ func (s *Service) sendPRGateMessage(
 	subject string,
 	body string,
 ) error {
+	var inserted, published bool
+	return s.sendPRGateMessageIdempotent(ctx, toAgentID, toSessionID, repo, taskRef, threadID, priority, subject, body, "", &inserted, &published)
+}
+
+func (s *Service) sendPRGateMessageIdempotent(
+	_ context.Context,
+	toAgentID string,
+	toSessionID string,
+	repo string,
+	taskRef string,
+	threadID string,
+	priority string,
+	subject string,
+	body string,
+	msgID string,
+	inserted *bool,
+	published *bool,
+) error {
 	defer s.beginMutation()()
 	if s == nil {
 		return errors.New("coord: service not initialized")
 	}
 	if s.readOnly {
 		return errors.New("coord: store is read-only")
+	}
+	if inserted != nil && published != nil && *inserted && *published {
+		// Retry only the durable flush after an earlier attempt already inserted
+		// and live-published the message, preventing duplicate messages or pushes.
+		return s.flushUnlocked()
 	}
 	to := trimRunes(toAgentID, 120)
 	if to == "" {
@@ -2970,8 +3062,12 @@ func (s *Service) sendPRGateMessage(
 		now := s.now()
 		ttl := clampMessageTTL(0)
 		exp := now.Add(time.Duration(ttl) * time.Second)
+		id := strings.TrimSpace(msgID)
+		if id == "" {
+			id = newID("msg", now)
+		}
 		rec := MessageRecord{
-			ID:          newID("msg", now),
+			ID:          id,
 			FromAgentID: prGateSenderAgentID,
 			ToAgentID:   to,
 			ToSessionID: trimRunes(toSessionID, 120),
@@ -2996,56 +3092,66 @@ func (s *Service) sendPRGateMessage(
 		}
 		populateMessageLowerFields(&rec)
 
-		raw, mErr := jsoncodec.Marshal(rec)
-		if mErr != nil {
-			err = mErr
-			return
-		}
-		if _, iErr := s.insertDoc(s.msgCol, []byte(rec.ID), raw); iErr != nil {
-			err = fmt.Errorf("coord: insert pr_gate message: %w", iErr)
-			return
-		}
-		s.msgCount.Add(1)
-		if s.broker != nil {
-			targetSessLow := ""
-			if isCanonicalSessionID(toSessionID) {
-				targetSessLow = strings.ToLower(strings.TrimSpace(toSessionID))
-			} else {
-				targetSessLow, _ = s.resolveSessionIdentityLocked(to, "")
+		if inserted == nil || !*inserted {
+			raw, mErr := jsoncodec.Marshal(rec)
+			if mErr != nil {
+				err = mErr
+				return
 			}
-			// Pass nil targetAliases when an explicit canonical session is given so
-			// live push targets that exact (agent_id, session_id) without spilling
-			// to sibling sessions sharing the same agent_id.
-			var targetAliases map[string]struct{}
-			if !isCanonicalSessionID(toSessionID) {
-				_, targetAliases = s.resolveSessionIdentityLocked(to, "")
+			if _, iErr := s.insertDoc(s.msgCol, []byte(rec.ID), raw); iErr != nil {
+				err = fmt.Errorf("coord: insert pr_gate message: %w", iErr)
+				return
 			}
-			if accepted, acceptedSessionless, acceptedSessions := s.broker.PublishWithIdentity(rec, "", nil, targetSessLow, targetAliases); len(accepted) > 0 {
-				rec.PushedLiveTo = accepted
-				rec.PushedLiveCount = len(accepted)
-				rec.DeliveryMode = "live_push"
-				if len(acceptedSessionless) > 0 {
-					rec.DeliveredBy = make(map[string]int64, len(acceptedSessionless))
-					for _, target := range acceptedSessionless {
-						rec.DeliveredBy[strings.ToLower(target)] = now.Unix()
-					}
+			s.msgCount.Add(1)
+			if inserted != nil {
+				*inserted = true
+			}
+		}
+		if published == nil || !*published {
+			if s.broker != nil {
+				targetSessLow := ""
+				if isCanonicalSessionID(toSessionID) {
+					targetSessLow = strings.ToLower(strings.TrimSpace(toSessionID))
+				} else {
+					targetSessLow, _ = s.resolveSessionIdentityLocked(to, "")
 				}
-				if len(acceptedSessions) > 0 {
-					rec.DeliveredBySession = make(map[string]int64, len(acceptedSessions))
-					for _, sessLow := range acceptedSessions {
-						if sessLow != "" {
-							rec.DeliveredBySession[sessLow] = now.Unix()
+				// Pass nil targetAliases when an explicit canonical session is given so
+				// live push targets that exact (agent_id, session_id) without spilling
+				// to sibling sessions sharing the same agent_id.
+				var targetAliases map[string]struct{}
+				if !isCanonicalSessionID(toSessionID) {
+					_, targetAliases = s.resolveSessionIdentityLocked(to, "")
+				}
+				if accepted, acceptedSessionless, acceptedSessions := s.broker.PublishWithIdentity(rec, "", nil, targetSessLow, targetAliases); len(accepted) > 0 {
+					rec.PushedLiveTo = accepted
+					rec.PushedLiveCount = len(accepted)
+					rec.DeliveryMode = "live_push"
+					if len(acceptedSessionless) > 0 {
+						rec.DeliveredBy = make(map[string]int64, len(acceptedSessionless))
+						for _, target := range acceptedSessionless {
+							rec.DeliveredBy[strings.ToLower(target)] = now.Unix()
 						}
 					}
-				}
-				rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy, rec.DeliveredBySession)
-				if updated, uErr := jsoncodec.Marshal(rec); uErr == nil {
-					_ = s.putDoc(s.msgCol, []byte(rec.ID), updated)
+					if len(acceptedSessions) > 0 {
+						rec.DeliveredBySession = make(map[string]int64, len(acceptedSessions))
+						for _, sessLow := range acceptedSessions {
+							if sessLow != "" {
+								rec.DeliveredBySession[sessLow] = now.Unix()
+							}
+						}
+					}
+					rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy, rec.DeliveredBySession)
+					if updated, uErr := jsoncodec.Marshal(rec); uErr == nil {
+						_ = s.putDoc(s.msgCol, []byte(rec.ID), updated)
+					}
 				}
 			}
-		}
-		if s.presence != nil {
-			s.presence.msgSeq.Add(1)
+			if s.presence != nil {
+				s.presence.msgSeq.Add(1)
+			}
+			if published != nil {
+				*published = true
+			}
 		}
 	}()
 	if err != nil {

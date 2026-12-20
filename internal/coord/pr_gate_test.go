@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1782,7 +1783,7 @@ func TestPRGateWatcher_BoundsOversizedCheckListsInNotificationJSON(t *testing.T)
 		},
 	}
 
-	if err := w.deliverNotificationItem(context.Background(), w.sendNotifyFn, item); err != nil {
+	if err := w.deliverNotificationItem(context.Background(), w.sendNotifyFn, &item); err != nil {
 		t.Fatalf("deliverNotificationItem: %v", err)
 	}
 	if len([]rune(capturedBody)) > 16000 {
@@ -2672,5 +2673,210 @@ func TestPRGateWatcher_RenewalRefreshesPendingNonterminalRetryExpiry(t *testing.
 	w.flushPendingNotifications(ctx)
 	if calls.Load() != 2 {
 		t.Fatalf("expected renewed retry to survive past original TTL and deliver (calls=2), got %d", calls.Load())
+	}
+}
+
+func TestPRGateWatcher_IdempotentRetryAfterFlushFailure(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	origFlush := svc.flushFn
+	var flushCalls atomic.Int32
+	svc.flushFn = func() error {
+		if flushCalls.Add(1) == 1 {
+			return io.ErrUnexpectedEOF
+		}
+		return origFlush()
+	}
+
+	sub, unsub, err := svc.SubscribeMessages("agent-idem", "watch", "session-idem-0001", "", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 910, AgentID: "agent-idem", SessionID: "session-idem-0001"})
+
+	nowUnix := time.Now().UTC().Unix()
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#910"]
+	items := w.makePendingItems(nowUnix, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 910, State: "OPEN"}, []PRGateSubscriber{{AgentID: "agent-idem", SessionID: "session-idem-0001", ExpiresAt: nowUnix + 3600}}, false)
+	w.mu.Unlock()
+
+	// Attempt 1 inserts + live-publishes, then flush fails -> queued for retry with inserted=true, published=true.
+	w.deliverImmediate(ctx, items)
+	if got := len(drainSub(sub.Ch)); got != 1 {
+		t.Fatalf("expected 1 live push on attempt 1, got %d", got)
+	}
+
+	// Attempt 2 retries only flush -> must NOT duplicate message or live push!
+	w.flushPendingNotifications(ctx)
+	if got := len(drainSub(sub.Ch)); got != 0 {
+		t.Fatalf("expected 0 duplicate live pushes on retry, got %d", got)
+	}
+	inbox, err := svc.Inbox(ctx, InboxOptions{AgentID: "agent-idem", SessionID: "session-idem-0001"})
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if inbox.UnreadCount != 1 {
+		t.Fatalf("expected exactly 1 persisted message after idempotent retry, got %d", inbox.UnreadCount)
+	}
+}
+
+func TestPRGateWatcher_SplitMultiPRChildMarksAllMissingTargets(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	hugeBody := strings.Repeat("A", maxPRGateRespBytes+1024)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		count := strings.Count(req.Query, ": pullRequest(number:")
+		w.Header().Set("Content-Type", "application/json")
+		if count == 4 {
+			_, _ = w.Write([]byte(hugeBody))
+			return
+		}
+		// Left child (2 PRs: #1, #2) fails with 500 -> both #1 and #2 must be marked failed.
+		if strings.Contains(req.Query, "pullRequest(number: 1)") {
+			http.Error(w, "left boom", http.StatusInternalServerError)
+			return
+		}
+		// Right child (2 PRs: #3, #4) succeeds cleanly.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{"number": 3, "state": "OPEN", "headRefOid": "3333333333333333333333333333333333333333"},
+					"p1": map[string]any{"number": 4, "state": "OPEN", "headRefOid": "4444444444444444444444444444444444444444"},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{Endpoint: ts.URL + "/graphql", Token: "test-token", HTTPClient: ts.Client()})
+	ctx := context.Background()
+	for pr := 1; pr <= 4; pr++ {
+		_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: pr, AgentID: "agent-sp", SessionID: "session-sp-0001"})
+	}
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected partial error for failed multi-PR split child")
+	}
+	for _, pr := range []int{1, 2} {
+		st, _ := w.Status("tree-db/treedb-repo-mcp", pr)
+		if st.Watch == nil || !strings.Contains(st.Watch.LastError, "left boom") {
+			t.Fatalf("expected failed multi-PR child watch #%d to expose left boom, got %+v", pr, st.Watch)
+		}
+	}
+	for _, pr := range []int{3, 4} {
+		st, _ := w.Status("tree-db/treedb-repo-mcp", pr)
+		if st.Watch == nil || !st.Watch.HasState || st.Watch.LastError != "" {
+			t.Fatalf("expected healthy sibling watch #%d updated cleanly, got %+v", pr, st.Watch)
+		}
+	}
+}
+
+func TestPRGateWatcher_OversizedResponsePreservesQuotaHeadersAndStopsSplit(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var hits atomic.Int32
+	hugeBody := strings.Repeat("Z", maxPRGateRespBytes+512)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(curNow.Add(10*time.Minute).Unix(), 10))
+		_, _ = w.Write([]byte(hugeBody))
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{Endpoint: ts.URL + "/graphql", Token: "test-token", HTTPClient: ts.Client(), NowFn: nowFn})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "agent-hdr", SessionID: "session-hdr-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 2, AgentID: "agent-hdr", SessionID: "session-hdr-0001"})
+
+	_ = w.PollOnce(ctx)
+	if hits.Load() != 1 {
+		t.Fatalf("expected split aborted immediately when oversized response headers showed remaining=0 (1 hit), got %d", hits.Load())
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 1)
+	if st.GraphQLRemaining != 0 || st.ThrottleState != "rate_limited" {
+		t.Fatalf("expected remaining=0 and rate_limited preserved from oversized response headers, got %+v", st)
+	}
+}
+
+func TestPRGateWatcher_InvalidatesAutoTokenOn401AndRefreshes(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "")
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var lookups atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer stale-tok" {
+			http.Error(w, "Bad credentials", http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer fresh-tok" {
+			http.Error(w, "unexpected token", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{"number": 920, "state": "OPEN", "headRefOid": "1111111111111111111111111111111111111111"},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{Endpoint: ts.URL + "/graphql", HTTPClient: ts.Client(), NowFn: nowFn})
+	w.tokenLookupFn = func() string {
+		if lookups.Add(1) == 1 {
+			return "stale-tok"
+		}
+		return "fresh-tok"
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 920, AgentID: "agent-tok", SessionID: "session-tok-0001"})
+
+	// Poll 1: auto-discovered stale-tok returns 401 -> cleared with retry cooldown.
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected 401 error on stale auto token")
+	}
+	// Advance past cooldown -> re-discovers fresh-tok and succeeds cleanly!
+	nowMu.Lock()
+	curNow = curNow.Add(prGateTokenRetryGap + time.Second)
+	nowMu.Unlock()
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("expected Poll 2 to recover with refreshed auto token, got %v", err)
+	}
+	if lookups.Load() != 2 {
+		t.Fatalf("expected 2 token lookups (stale -> fresh), got %d", lookups.Load())
 	}
 }
