@@ -5099,3 +5099,164 @@ func TestPRGateWatcher_ChunkSize1Target0PaginationQuotaAdvancesToNextWatch(t *te
 		t.Fatalf("expected recovery cycle to poll PR #2 first, got %v", got)
 	}
 }
+
+func TestPRGateWatcher_Chunk2RateLimitResumesAtChunk2(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 10, 2, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var orderMu sync.Mutex
+	var order []int
+	var rateLimitPR2 atomic.Bool
+	rateLimitPR2.Store(true)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		prNum := 1
+		if strings.Contains(req.Query, "pullRequest(number: 2)") {
+			prNum = 2
+		}
+		orderMu.Lock()
+		order = append(order, prNum)
+		orderMu.Unlock()
+
+		if prNum == 2 && rateLimitPR2.Load() {
+			rateLimitPR2.Store(false)
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, "secondary rate limit", http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{"number": prNum, "state": "OPEN", "headRefOid": "1111111111111111111111111111111111111111"},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+		ChunkSize:  1,
+		NowFn:      nowFn,
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "agent-c2", SessionID: "session-c2-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 2, AgentID: "agent-c2", SessionID: "session-c2-0001"})
+
+	// Cycle 1: chunk 1 (PR #1) succeeds; chunk 2 (PR #2) hits 429 -> nextPollKey MUST be PR #2.
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected 429 error on chunk 2")
+	}
+	w.mu.Lock()
+	nextKey := w.nextPollKey
+	w.mu.Unlock()
+	if nextKey != "tree-db/treedb-repo-mcp#2" {
+		t.Fatalf("expected nextPollKey set to rate-limited chunk 2 (#2), got %q", nextKey)
+	}
+
+	// Recovery cycle: starts at PR #2, then wraps to PR #1.
+	nowMu.Lock()
+	curNow = curNow.Add(65 * time.Second)
+	nowMu.Unlock()
+	orderMu.Lock()
+	order = nil
+	orderMu.Unlock()
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	orderMu.Lock()
+	got := append([]int(nil), order...)
+	orderMu.Unlock()
+	if len(got) != 2 || got[0] != 2 || got[1] != 1 {
+		t.Fatalf("expected recovery poll order [2 1], got %v", got)
+	}
+}
+
+func TestPRGateWatcher_ExistingOpenWatchNotifiesMergedDespiteCommentPaginationFailure(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var merged atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "before: $cursor") {
+			http.Error(w, "comments backend boom", http.StatusInternalServerError)
+			return
+		}
+		if !merged.Load() {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{"number": 1010, "state": "OPEN", "headRefOid": "1111111111111111111111111111111111111111"},
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1010,
+						"state":      "MERGED",
+						"headRefOid": "1111111111111111111111111111111111111111",
+						"comments": map[string]any{
+							"totalCount": 50,
+							"pageInfo":   map[string]any{"hasPreviousPage": true, "startCursor": "c-prev"},
+							"nodes":      []any{},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var gotBody string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		gotBody = body
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1010, AgentID: "agent-mf", SessionID: "session-mf-0001"})
+
+	// Poll 1: establishes OPEN baseline.
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	// Poll 2: PR is MERGED, comment pagination fails -> MUST still notify MERGED with CodexReviewStateIncomplete=true!
+	merged.Store(true)
+	_ = w.PollOnce(ctx)
+	if !strings.Contains(gotBody, "state_changed:MERGED") || !strings.Contains(gotBody, `"codex_review_state_incomplete":true`) {
+		t.Fatalf("expected MERGED notification with codex_review_state_incomplete=true, got %q", gotBody)
+	}
+	if w.List("").Count != 0 {
+		t.Fatalf("expected watch deleted after terminal MERGED notification, got %d", w.List("").Count)
+	}
+}

@@ -1571,7 +1571,10 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			w.mu.Unlock()
 			var rlErr *PRGateRateLimitError
 			if errors.As(queryErr, &rlErr) || stopAfterErr {
-				if end < len(targets) {
+				if polledAny && len(chunk) > 0 {
+					stoppedEarly = true
+					resumeKey = chunk[0].key
+				} else if end < len(targets) {
 					stoppedEarly = true
 					resumeKey = targets[end].key
 				}
@@ -1631,16 +1634,22 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			if !ok || entry != targetByKey[key] {
 				continue
 			}
+			terminal := st.State == "MERGED" || st.State == "CLOSED"
 			if _, failed := batchRes.failedTargets[key]; failed {
-				if !entry.hasState && (st.UnresolvedThreadsIncomplete || st.ChecksIncomplete || st.CodexReviewStateIncomplete) {
-					st.PolledAt = now.Format(time.RFC3339)
-					st.PolledAtUnix = now.Unix()
-					st.Repo = entry.repo
-					entry.lastState = st
-					entry.hasState = true
-					entry.updatedAt = now.Unix()
+				if !entry.hasState {
+					if st.UnresolvedThreadsIncomplete || st.ChecksIncomplete || st.CodexReviewStateIncomplete {
+						st.PolledAt = now.Format(time.RFC3339)
+						st.PolledAtUnix = now.Unix()
+						st.Repo = entry.repo
+						entry.lastState = st
+						entry.hasState = true
+						entry.updatedAt = now.Unix()
+					}
+					continue
 				}
-				continue
+				if !terminal {
+					continue
+				}
 			}
 			// Do not falsely transition a known current-head Codex state to "none"
 			// when backward comment pagination found zero matching current-head markers;
@@ -1656,7 +1665,6 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			st.PolledAtUnix = now.Unix()
 			st.Repo = entry.repo
 			entry.lastError = ""
-			terminal := st.State == "MERGED" || st.State == "CLOSED"
 			var reasons []string
 			if entry.hasState {
 				reasons = diffPRGateStates(entry.lastState, st)
