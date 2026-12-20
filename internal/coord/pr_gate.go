@@ -787,31 +787,81 @@ func (w *PRGateWatcher) canPollLocked(now time.Time) bool {
 	return true
 }
 
-func (w *PRGateWatcher) enqueuePendingLocked(nowUnix int64, entry *prGateWatchEntry, reasons []string, st PRGateState, subs []PRGateSubscriber, terminal bool) {
-	reasonsKey := strings.Join(reasons, "|")
-	for _, sub := range subs {
-		dup := false
-		for _, existing := range w.pendingNotifies {
-			if existing.key == entry.key &&
-				strings.EqualFold(existing.sub.AgentID, sub.AgentID) &&
-				strings.EqualFold(existing.sub.SessionID, sub.SessionID) &&
-				existing.state.HeadSHA == st.HeadSHA &&
-				existing.reasonsKey == reasonsKey {
-				dup = true
-				break
+func (w *PRGateWatcher) canContinuePagination(rl prGateRateLimitInfo) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	now := w.nowLocked()
+	if rl.observed {
+		w.graphqlObserved = true
+		w.graphqlLimit = rl.limit
+		w.graphqlRemaining = rl.remaining
+		w.graphqlResetAt = rl.resetAt
+		if rl.remaining == 0 && !rl.resetAt.IsZero() && now.Before(rl.resetAt) {
+			until := clampPRGateBackoff(now, rl.resetAt.Add(2*time.Second))
+			if until.After(w.backoffUntil) {
+				w.backoffUntil = until
 			}
 		}
-		if dup {
+	}
+	return w.canPollLocked(now)
+}
+
+func (w *PRGateWatcher) deliverImmediate(ctx context.Context, items []prGatePendingItem) {
+	if len(items) == 0 {
+		return
+	}
+	w.mu.Lock()
+	sendFn := w.sendNotifyFn
+	nowUnix := w.nowLocked().Unix()
+	w.mu.Unlock()
+
+	var failed []prGatePendingItem
+	for _, item := range items {
+		if item.expiresAt <= nowUnix {
 			continue
 		}
-		if len(w.pendingNotifies) >= maxPRGatePendingNotifies {
-			w.pendingNotifies = append([]prGatePendingItem(nil), w.pendingNotifies[1:]...)
+		if err := w.deliverNotificationItem(ctx, sendFn, item); err != nil {
+			item.attempts++
+			if item.attempts < maxPRGateNotifyAttempts && item.expiresAt > nowUnix {
+				failed = append(failed, item)
+			}
+			w.logf("[pr-gate] notify %s (session=%s) attempt %d failed: %v", item.sub.AgentID, item.sub.SessionID, item.attempts, err)
 		}
+	}
+	if len(failed) > 0 {
+		w.mu.Lock()
+		for _, item := range failed {
+			w.enqueueRetryItemLocked(item)
+		}
+		w.mu.Unlock()
+	}
+}
+
+func (w *PRGateWatcher) enqueueRetryItemLocked(item prGatePendingItem) {
+	for _, existing := range w.pendingNotifies {
+		if existing.key == item.key &&
+			strings.EqualFold(existing.sub.AgentID, item.sub.AgentID) &&
+			strings.EqualFold(existing.sub.SessionID, item.sub.SessionID) &&
+			existing.state.HeadSHA == item.state.HeadSHA &&
+			existing.reasonsKey == item.reasonsKey {
+			return
+		}
+	}
+	if len(w.pendingNotifies) >= maxPRGatePendingNotifies {
+		w.pendingNotifies = append([]prGatePendingItem(nil), w.pendingNotifies[1:]...)
+	}
+	w.pendingNotifies = append(w.pendingNotifies, item)
+}
+
+func (w *PRGateWatcher) makePendingItems(nowUnix int64, entry *prGateWatchEntry, reasons []string, st PRGateState, subs []PRGateSubscriber, terminal bool) []prGatePendingItem {
+	reasonsKey := strings.Join(reasons, "|")
+	out := make([]prGatePendingItem, 0, len(subs))
+	for _, sub := range subs {
 		exp := sub.ExpiresAt
 		if terminal && exp < nowUnix+DefaultPRGateTTLSec {
 			exp = nowUnix + DefaultPRGateTTLSec
 		}
-		w.pendingNotifies = append(w.pendingNotifies, prGatePendingItem{
+		out = append(out, prGatePendingItem{
 			key:        entry.key,
 			repo:       entry.repo,
 			pr:         entry.pr,
@@ -823,6 +873,7 @@ func (w *PRGateWatcher) enqueuePendingLocked(nowUnix int64, entry *prGateWatchEn
 			expiresAt:  exp,
 		})
 	}
+	return out
 }
 
 func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
@@ -933,9 +984,19 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		chunk := targets[start:end]
 		batchRes, queryErr := w.executeBatchQuery(ctx, endpoint, client, token, gov, chunk)
 		if queryErr != nil {
+			hadPartialErr = true
 			if firstErr == nil {
 				firstErr = queryErr
 			}
+			errMsg := queryErr.Error()
+			w.mu.Lock()
+			w.lastError = errMsg
+			for _, t := range chunk {
+				if entry, ok := w.watches[t.key]; ok {
+					entry.lastError = errMsg
+				}
+			}
+			w.mu.Unlock()
 			var rlErr *PRGateRateLimitError
 			if errors.As(queryErr, &rlErr) {
 				break
@@ -944,6 +1005,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		}
 		polledAny = true
 
+		var chunkDeliveries []prGatePendingItem
 		w.mu.Lock()
 		now = w.nowLocked()
 		w.pollCount++
@@ -1038,7 +1100,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 					return strings.ToLower(subs[i].SessionID) < strings.ToLower(subs[j].SessionID)
 				})
 				if len(subs) > 0 {
-					w.enqueuePendingLocked(now.Unix(), entry, reasons, st, subs, terminal)
+					chunkDeliveries = append(chunkDeliveries, w.makePendingItems(now.Unix(), entry, reasons, st, subs, terminal)...)
 				}
 			}
 			if terminal {
@@ -1046,6 +1108,11 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			}
 		}
 		w.mu.Unlock()
+
+		// Deliver this chunk's notifications immediately outside w.mu so large
+		// batches (>512 notifications) never evict undelivered items before their
+		// first attempt; only failed deliveries enter the bounded retry queue.
+		w.deliverImmediate(ctx, chunkDeliveries)
 	}
 
 	if !polledAny && firstErr != nil {
@@ -1054,7 +1121,6 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		w.mu.Unlock()
 	}
 
-	w.flushPendingNotifications(ctx)
 	return firstErr
 }
 
@@ -1385,6 +1451,11 @@ func (w *PRGateWatcher) executeBatchQuery(
 			continue
 		}
 		if p.threadsHasNext && p.threadsCursor != "" {
+			if !w.canContinuePagination(res.rl) {
+				states[i].UnresolvedThreadsIncomplete = true
+				res.failedTargets[p.target.key] = "pagination stopped: graphql quota exhausted or backoff active"
+				continue
+			}
 			extra, pageRL, incomplete, pageErr := w.fetchRemainingReviewThreads(ctx, endpoint, client, token, gov, p.target, p.threadsCursor)
 			if pageRL.observed {
 				res.rl = pageRL
@@ -1392,7 +1463,9 @@ func (w *PRGateWatcher) executeBatchQuery(
 			if pageErr != nil {
 				var rlErr *PRGateRateLimitError
 				if errors.As(pageErr, &rlErr) {
-					return res, pageErr
+					states[i].UnresolvedThreadsIncomplete = true
+					res.failedTargets[p.target.key] = pageErr.Error()
+					continue
 				}
 				states[i].UnresolvedThreadsIncomplete = true
 				res.failedTargets[p.target.key] = pageErr.Error()
@@ -1402,15 +1475,16 @@ func (w *PRGateWatcher) executeBatchQuery(
 			states[i].UnresolvedThreadsIncomplete = incomplete
 		}
 		if p.checksHasNext && p.checksCursor != "" {
-			pageRL, incomplete, pageErr := w.fetchRemainingCheckContexts(ctx, endpoint, client, token, gov, p.target, p.checksCursor, p.pendingSet, p.failedSet)
+			if !w.canContinuePagination(res.rl) {
+				states[i].ChecksIncomplete = true
+				res.failedTargets[p.target.key] = "pagination stopped: graphql quota exhausted or backoff active"
+				continue
+			}
+			pageRL, incomplete, pageErr := w.fetchRemainingCheckContexts(ctx, endpoint, client, token, gov, p.target, states[i].HeadSHA, p.checksCursor, p.pendingSet, p.failedSet)
 			if pageRL.observed {
 				res.rl = pageRL
 			}
 			if pageErr != nil {
-				var rlErr *PRGateRateLimitError
-				if errors.As(pageErr, &rlErr) {
-					return res, pageErr
-				}
 				states[i].ChecksIncomplete = true
 				res.failedTargets[p.target.key] = pageErr.Error()
 				continue
@@ -1420,15 +1494,16 @@ func (w *PRGateWatcher) executeBatchQuery(
 			states[i].FailedChecks = sortedSetKeys(p.failedSet)
 		}
 		if states[i].CodexReviewHeadSHA == "" && p.commentsHasPrev && p.commentsCursor != "" {
+			if !w.canContinuePagination(res.rl) {
+				states[i].CodexReviewStateIncomplete = true
+				res.failedTargets[p.target.key] = "pagination stopped: graphql quota exhausted or backoff active"
+				continue
+			}
 			cState, cHead, pageRL, incomplete, pageErr := w.fetchEarlierCodexReviewComment(ctx, endpoint, client, token, gov, p.target, states[i].HeadSHA, p.commentsCursor)
 			if pageRL.observed {
 				res.rl = pageRL
 			}
 			if pageErr != nil {
-				var rlErr *PRGateRateLimitError
-				if errors.As(pageErr, &rlErr) {
-					return res, pageErr
-				}
 				states[i].CodexReviewStateIncomplete = true
 				res.failedTargets[p.target.key] = pageErr.Error()
 				continue
@@ -1597,6 +1672,9 @@ func (w *PRGateWatcher) fetchRemainingReviewThreads(
 	)
 
 	for page := 1; page < maxPRGateThreadPages; page++ {
+		if page > 1 && !w.canContinuePagination(rl) {
+			return extra, rl, true, errors.New("pr_gate: reviewThreads pagination stopped due to quota exhaustion or backoff")
+		}
 		dataRaw, pageRL, err := w.postPRGateGraphQLPage(ctx, endpoint, client, token, gov, query, cursor, "reviewThreads")
 		if pageRL.observed {
 			rl = pageRL
@@ -1646,18 +1724,23 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 	token string,
 	gov GitHubQuotaObserver,
 	target prGateTarget,
+	expectedHeadSHA string,
 	startCursor string,
 	pendingSet map[string]struct{},
 	failedSet map[string]struct{},
 ) (prGateRateLimitInfo, bool, error) {
 	cursor := startCursor
 	var rl prGateRateLimitInfo
+	var scratch []byte
 	query := fmt.Sprintf(
-		"query($cursor: String!) { rateLimit { limit remaining resetAt } repository(owner: %q, name: %q) { pullRequest(number: %d) { commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } } } } }",
+		"query($cursor: String!) { rateLimit { limit remaining resetAt } repository(owner: %q, name: %q) { pullRequest(number: %d) { commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } } } } }",
 		target.owner, target.name, target.pr,
 	)
 
 	for page := 1; page < maxPRGateThreadPages; page++ {
+		if page > 1 && !w.canContinuePagination(rl) {
+			return rl, true, errors.New("pr_gate: checkContexts pagination stopped due to quota exhaustion or backoff")
+		}
 		dataRaw, pageRL, err := w.postPRGateGraphQLPage(ctx, endpoint, client, token, gov, query, cursor, "checkContexts")
 		if pageRL.observed {
 			rl = pageRL
@@ -1666,6 +1749,7 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 			return rl, true, err
 		}
 		decodedConn := false
+		var pageOID string
 		var hasNext bool
 		var nextCursor string
 		_ = jsoncodec.DecodeObject(dataRaw, func(key, val []byte, dt jsonparser.ValueType) error {
@@ -1693,16 +1777,23 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 									return nil
 								}
 								_ = jsoncodec.DecodeObject(nv, func(mk, mv []byte, mvdt jsonparser.ValueType) error {
-									if string(mk) != "statusCheckRollup" || mvdt != jsonparser.Object {
-										return nil
-									}
-									_ = jsoncodec.DecodeObject(mv, func(sk, sv []byte, svdt jsonparser.ValueType) error {
-										if string(sk) == "contexts" && svdt == jsonparser.Object {
-											hasNext, nextCursor = parsePRGateCheckContextsConn(sv, pendingSet, failedSet)
-											decodedConn = true
+									switch string(mk) {
+									case "oid":
+										if s, err := jsoncodec.String(mv, mvdt, &scratch); err == nil {
+											pageOID = strings.ToLower(strings.TrimSpace(s))
 										}
-										return nil
-									})
+									case "statusCheckRollup":
+										if mvdt != jsonparser.Object {
+											return nil
+										}
+										_ = jsoncodec.DecodeObject(mv, func(sk, sv []byte, svdt jsonparser.ValueType) error {
+											if string(sk) == "contexts" && svdt == jsonparser.Object {
+												hasNext, nextCursor = parsePRGateCheckContextsConn(sv, pendingSet, failedSet)
+												decodedConn = true
+											}
+											return nil
+										})
+									}
 									return nil
 								})
 								return nil
@@ -1719,6 +1810,9 @@ func (w *PRGateWatcher) fetchRemainingCheckContexts(
 		})
 		if !decodedConn {
 			return rl, true, errors.New("pr_gate: checkContexts page missing statusCheckRollup.contexts connection")
+		}
+		if expectedHeadSHA != "" && pageOID != "" && !strings.EqualFold(pageOID, expectedHeadSHA) {
+			return rl, true, fmt.Errorf("pr_gate: checkContexts head changed during pagination (%s -> %s)", expectedHeadSHA, pageOID)
 		}
 		if !hasNext || nextCursor == "" {
 			return rl, false, nil
@@ -1746,6 +1840,9 @@ func (w *PRGateWatcher) fetchEarlierCodexReviewComment(
 	)
 
 	for page := 1; page < maxPRGateThreadPages; page++ {
+		if page > 1 && !w.canContinuePagination(rl) {
+			return "none", "", rl, true, errors.New("pr_gate: comments pagination stopped due to quota exhaustion or backoff")
+		}
 		dataRaw, pageRL, err := w.postPRGateGraphQLPage(ctx, endpoint, client, token, gov, query, cursor, "comments")
 		if pageRL.observed {
 			rl = pageRL
@@ -2373,16 +2470,26 @@ func (w *PRGateWatcher) deliverNotificationItem(
 	taskRef := fmt.Sprintf("pr:%s#%d", item.repo, item.pr)
 	threadID := fmt.Sprintf("pr-gate:%s#%d", strings.ToLower(item.repo), item.pr)
 	subject := fmt.Sprintf("pr_gate_update: %s#%d (%s)", item.repo, item.pr, strings.Join(item.reasons, ", "))
-	payload := struct {
-		Event     string      `json:"event"`
-		Repo      string      `json:"repo"`
-		PR        int         `json:"pr"`
-		AgentID   string      `json:"agent_id"`
-		SessionID string      `json:"session_id,omitempty"`
-		Reasons   []string    `json:"reasons"`
-		Expired   bool        `json:"watch_expired,omitempty"`
-		State     PRGateState `json:"state"`
-	}{
+	type prGateNotifyPayload struct {
+		Event                string      `json:"event"`
+		Repo                 string      `json:"repo"`
+		PR                   int         `json:"pr"`
+		AgentID              string      `json:"agent_id"`
+		SessionID            string      `json:"session_id,omitempty"`
+		Reasons              []string    `json:"reasons"`
+		Expired              bool        `json:"watch_expired,omitempty"`
+		PendingChecksOmitted int         `json:"pending_checks_omitted,omitempty"`
+		FailedChecksOmitted  int         `json:"failed_checks_omitted,omitempty"`
+		State                PRGateState `json:"state"`
+	}
+	stCopy := item.state
+	if len(stCopy.PendingChecks) > 0 {
+		stCopy.PendingChecks = append([]string(nil), stCopy.PendingChecks...)
+	}
+	if len(stCopy.FailedChecks) > 0 {
+		stCopy.FailedChecks = append([]string(nil), stCopy.FailedChecks...)
+	}
+	payload := prGateNotifyPayload{
 		Event:     "pr_gate_update",
 		Repo:      item.repo,
 		PR:        item.pr,
@@ -2390,11 +2497,35 @@ func (w *PRGateWatcher) deliverNotificationItem(
 		SessionID: item.sub.SessionID,
 		Reasons:   item.reasons,
 		Expired:   item.terminal,
-		State:     item.state,
+		State:     stCopy,
 	}
+	const maxNotifyBodyRunes = 16000
 	raw, err := jsoncodec.Marshal(payload)
 	if err != nil {
 		return err
+	}
+	for utf8.RuneCount(raw) > maxNotifyBodyRunes && (len(payload.State.FailedChecks) > 0 || len(payload.State.PendingChecks) > 0) {
+		if len(payload.State.PendingChecks) >= len(payload.State.FailedChecks) && len(payload.State.PendingChecks) > 0 {
+			drop := len(payload.State.PendingChecks) / 2
+			if drop < 1 {
+				drop = 1
+			}
+			keep := len(payload.State.PendingChecks) - drop
+			payload.State.PendingChecks = payload.State.PendingChecks[:keep]
+			payload.PendingChecksOmitted += drop
+		} else if len(payload.State.FailedChecks) > 0 {
+			drop := len(payload.State.FailedChecks) / 2
+			if drop < 1 {
+				drop = 1
+			}
+			keep := len(payload.State.FailedChecks) - drop
+			payload.State.FailedChecks = payload.State.FailedChecks[:keep]
+			payload.FailedChecksOmitted += drop
+		}
+		raw, err = jsoncodec.Marshal(payload)
+		if err != nil {
+			return err
+		}
 	}
 	if sendFn != nil {
 		return sendFn(ctx, item.sub, item.repo, taskRef, threadID, prio, subject, string(raw))

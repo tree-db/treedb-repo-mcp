@@ -1457,3 +1457,347 @@ func TestPRGateWatcher_PaginatesCommentsBackwardForCodexState(t *testing.T) {
 		t.Fatalf("expected codex_review_state=clean from earlier page, got %+v", st.Watch)
 	}
 }
+
+func TestPRGateWatcher_Delivers600SimultaneousNotificationsNoEviction(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		repoObj := map[string]any{}
+		for _, line := range strings.Split(req.Query, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.Contains(line, ": pullRequest(number: ") {
+				continue
+			}
+			alias := strings.TrimSpace(strings.SplitN(line, ":", 2)[0])
+			numStr := strings.SplitN(strings.SplitN(line, "number: ", 2)[1], ")", 2)[0]
+			var num int
+			for _, ch := range numStr {
+				if ch >= '0' && ch <= '9' {
+					num = num*10 + int(ch-'0')
+				}
+			}
+			repoObj[alias] = map[string]any{
+				"number":     num,
+				"state":      "MERGED",
+				"headRefOid": "1111111111111111111111111111111111111111",
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"r0": repoObj}})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+		ChunkSize:  30,
+	})
+	var delivered atomic.Int32
+	w.sendNotifyFn = func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error {
+		delivered.Add(1)
+		return nil
+	}
+
+	ctx := context.Background()
+	// 200 PRs x 3 subscribers = 600 simultaneous terminal deliveries (>512 retry queue cap).
+	for pr := 1; pr <= 200; pr++ {
+		for s := 1; s <= 3; s++ {
+			if _, err := w.Watch(ctx, PRGateWatchInput{
+				Repo:      "tree-db/treedb-repo-mcp",
+				PR:        pr,
+				AgentID:   "agent-bulk",
+				SessionID: "session-bulk-000" + string(rune('0'+s)),
+			}); err != nil {
+				t.Fatalf("Watch(pr=%d, s=%d): %v", pr, s, err)
+			}
+		}
+	}
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if got := delivered.Load(); got != 600 {
+		t.Fatalf("expected all 600 simultaneous terminal notifications delivered without eviction, got %d", got)
+	}
+}
+
+func TestPRGateWatcher_RejectsCheckContextPaginationOnHeadChange(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var gqlHits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit := gqlHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if hit == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     211,
+							"state":      "OPEN",
+							"headRefOid": "1111111111111111111111111111111111111111",
+							"commits": map[string]any{
+								"nodes": []any{
+									map[string]any{
+										"commit": map[string]any{
+											"oid": "1111111111111111111111111111111111111111",
+											"statusCheckRollup": map[string]any{
+												"state": "FAILURE",
+												"contexts": map[string]any{
+													"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "chk-cursor-2"},
+													"nodes": []any{
+														map[string]any{"__typename": "CheckRun", "name": "fail-old", "status": "COMPLETED", "conclusion": "FAILURE"},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Simulate force-push changing head oid between page 1 and page 2.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"pullRequest": map[string]any{
+						"commits": map[string]any{
+							"nodes": []any{
+								map[string]any{
+									"commit": map[string]any{
+										"oid": "9999999999999999999999999999999999999999",
+										"statusCheckRollup": map[string]any{
+											"contexts": map[string]any{
+												"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+												"nodes": []any{
+													map[string]any{"__typename": "CheckRun", "name": "fail-new", "status": "COMPLETED", "conclusion": "FAILURE"},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 211, AgentID: "agent-oid", SessionID: "session-oid-0001"})
+
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected error when checkContexts head oid changes mid-pagination")
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 211)
+	if st.Watch == nil || st.Watch.LastState == nil || !st.Watch.LastState.ChecksIncomplete {
+		t.Fatalf("expected checks_incomplete=true on head oid mismatch, got %+v", st.Watch)
+	}
+	if !strings.Contains(st.Watch.LastError, "head changed during pagination") {
+		t.Fatalf("expected head-change error on watch, got %q", st.Watch.LastError)
+	}
+}
+
+func TestPRGateWatcher_StopsContinuationPaginationOnQuotaExhaustion(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 7, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var gqlHits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gqlHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		// Batch query itself reports remaining=0 with future resetAt while PR #1 has hasNextPage=true.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"rateLimit": map[string]any{
+					"limit":     5000,
+					"remaining": 0,
+					"resetAt":   curNow.Add(15 * time.Minute).Format(time.RFC3339),
+				},
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1,
+						"state":      "OPEN",
+						"headRefOid": "1111111111111111111111111111111111111111",
+						"reviewThreads": map[string]any{
+							"totalCount": 120,
+							"pageInfo":   map[string]any{"hasNextPage": true, "endCursor": "c2"},
+							"nodes":      []any{map[string]any{"isResolved": false}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+		NowFn:      nowFn,
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "agent-cont", SessionID: "session-cont-0001"})
+
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected partial error when continuation pagination stopped on quota exhaustion")
+	}
+	if got := gqlHits.Load(); got != 1 {
+		t.Fatalf("expected continuation pagination to stop without extra request (1 hit), got %d", got)
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 1)
+	if st.Watch == nil || st.Watch.LastState == nil || !st.Watch.LastState.UnresolvedThreadsIncomplete {
+		t.Fatalf("expected unresolved_threads_incomplete=true when pagination stopped for quota, got %+v", st.Watch)
+	}
+}
+
+func TestPRGateWatcher_ChunkFailureRecordedOnBothOrderings(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failChunk int32
+	}{
+		{name: "fail_then_succeed", failChunk: 1},
+		{name: "succeed_then_fail", failChunk: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, cleanup := openTestCoord(t)
+			defer cleanup()
+
+			var hit atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := hit.Add(1)
+				if n == tc.failChunk {
+					http.Error(w, "upstream boom", http.StatusInternalServerError)
+					return
+				}
+				prNum := 1
+				if n == 2 {
+					prNum = 2
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"r0": map[string]any{
+							"p0": map[string]any{
+								"number":     prNum,
+								"state":      "OPEN",
+								"headRefOid": "1111111111111111111111111111111111111111",
+							},
+						},
+					},
+				})
+			}))
+			defer ts.Close()
+
+			w := NewPRGateWatcher(svc, PRGateConfig{
+				Endpoint:   ts.URL + "/graphql",
+				Token:      "test-token",
+				HTTPClient: ts.Client(),
+				ChunkSize:  1,
+			})
+			ctx := context.Background()
+			_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "agent-ord", SessionID: "session-ord-0001"})
+			_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 2, AgentID: "agent-ord", SessionID: "session-ord-0001"})
+
+			if err := w.PollOnce(ctx); err == nil {
+				t.Fatal("expected error from failed chunk")
+			}
+			failedPR, okPR := 1, 2
+			if tc.failChunk == 2 {
+				failedPR, okPR = 2, 1
+			}
+			stFail, _ := w.Status("tree-db/treedb-repo-mcp", failedPR)
+			stOK, _ := w.Status("tree-db/treedb-repo-mcp", okPR)
+			if stFail.LastError == "" {
+				t.Fatal("expected top-level status last_error populated")
+			}
+			if stFail.Watch == nil || stFail.Watch.LastError == "" {
+				t.Fatalf("expected failed chunk watch #%d to expose last_error, got %+v", failedPR, stFail.Watch)
+			}
+			if stOK.Watch == nil || !stOK.Watch.HasState || stOK.Watch.LastError != "" {
+				t.Fatalf("expected healthy chunk watch #%d updated with empty last_error, got %+v", okPR, stOK.Watch)
+			}
+		})
+	}
+}
+
+func TestPRGateWatcher_BoundsOversizedCheckListsInNotificationJSON(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var capturedBody string
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	w.sendNotifyFn = func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error {
+		capturedBody = body
+		return nil
+	}
+
+	failed := make([]string, 0, 1000)
+	pending := make([]string, 0, 1000)
+	for i := 0; i < 1000; i++ {
+		failed = append(failed, "very-long-failing-ci-check-name-padding-"+strings.Repeat("x", 20))
+		pending = append(pending, "very-long-pending-ci-check-name-padding-"+strings.Repeat("y", 20))
+	}
+	item := prGatePendingItem{
+		key:     "tree-db/treedb-repo-mcp#999",
+		repo:    "tree-db/treedb-repo-mcp",
+		pr:      999,
+		reasons: []string{"rollup_changed:FAILURE"},
+		sub:     PRGateSubscriber{AgentID: "agent-big", SessionID: "session-big-0001"},
+		state: PRGateState{
+			Repo:          "tree-db/treedb-repo-mcp",
+			PR:            999,
+			State:         "OPEN",
+			RollupState:   "FAILURE",
+			FailedChecks:  failed,
+			PendingChecks: pending,
+		},
+	}
+
+	if err := w.deliverNotificationItem(context.Background(), w.sendNotifyFn, item); err != nil {
+		t.Fatalf("deliverNotificationItem: %v", err)
+	}
+	if len([]rune(capturedBody)) > 16000 {
+		t.Fatalf("expected notification body <= 16000 runes, got %d", len([]rune(capturedBody)))
+	}
+	var parsed struct {
+		Event                string      `json:"event"`
+		PendingChecksOmitted int         `json:"pending_checks_omitted"`
+		FailedChecksOmitted  int         `json:"failed_checks_omitted"`
+		State                PRGateState `json:"state"`
+	}
+	if err := json.Unmarshal([]byte(capturedBody), &parsed); err != nil {
+		t.Fatalf("oversized notification body must remain valid JSON: %v", err)
+	}
+	if parsed.Event != "pr_gate_update" || (parsed.PendingChecksOmitted == 0 && parsed.FailedChecksOmitted == 0) {
+		t.Fatalf("expected omitted check counts on bounded payload, got pending_omitted=%d failed_omitted=%d", parsed.PendingChecksOmitted, parsed.FailedChecksOmitted)
+	}
+}
