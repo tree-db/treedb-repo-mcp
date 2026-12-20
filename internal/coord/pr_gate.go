@@ -248,6 +248,7 @@ type prGateWatchEntry struct {
 	sessionEpochs          map[string]uint64
 	hasState               bool
 	initialPollAttempted   bool
+	lastAppliedPollGen     uint64
 	terminalNotified       bool
 	lastState              PRGateState
 	pendingChecks          map[string]string
@@ -331,6 +332,7 @@ type PRGateWatcher struct {
 	nextSessionEpochPruneLen int
 	inFlightTerminalRefs     map[prGateDeliveryKey]int
 	stateSeq                 uint64
+	nextPollReqGen           uint64
 	subGen                   uint64
 	sessEpoch                uint64
 	sendNotifyFn             func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error
@@ -718,6 +720,21 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 	if !exists {
 		if len(w.watches) >= maxPRGateWatches {
 			return PRGateWatchResult{}, fmt.Errorf("pr_gate watch limit reached (%d)", maxPRGateWatches)
+		}
+		if len(w.pendingByKey)+len(w.pendingMarkerRepairs) >= maxPRGatePendingNotifies {
+			for k, p := range w.pendingByKey {
+				if p.expiresAt <= nowUnix || p.attempts >= maxPRGateNotifyAttempts {
+					delete(w.pendingByKey, k)
+				}
+			}
+			for k, p := range w.pendingMarkerRepairs {
+				if p.expiresAt <= nowUnix || p.attempts >= maxPRGateNotifyAttempts {
+					delete(w.pendingMarkerRepairs, k)
+				}
+			}
+			if len(w.pendingByKey)+len(w.pendingMarkerRepairs) >= maxPRGatePendingNotifies {
+				return PRGateWatchResult{}, fmt.Errorf("pr_gate pending notification retry limit reached (%d); retry after coordination store recovers", maxPRGatePendingNotifies)
+			}
 		}
 		entry = &prGateWatchEntry{
 			key:           key,
@@ -1916,6 +1933,8 @@ func (w *PRGateWatcher) pollOnce(ctx context.Context, unbaselinedOnly bool) erro
 		chunk := targets[start:end]
 		targetByKey := make(map[string]*prGateWatchEntry, len(chunk))
 		w.mu.Lock()
+		w.nextPollReqGen++
+		reqGen := w.nextPollReqGen
 		for _, t := range chunk {
 			targetByKey[t.key] = t.entry
 			if entry, ok := w.watches[t.key]; ok && entry == t.entry {
@@ -1936,7 +1955,7 @@ func (w *PRGateWatcher) pollOnce(ctx context.Context, unbaselinedOnly bool) erro
 			stopAfterErr := !w.canPollLocked(now)
 			w.lastError = errMsg
 			for _, t := range chunk {
-				if entry, ok := w.watches[t.key]; ok && entry == t.entry {
+				if entry, ok := w.watches[t.key]; ok && entry == t.entry && reqGen >= entry.lastAppliedPollGen {
 					entry.lastError = errMsg
 				}
 			}
@@ -1987,7 +2006,7 @@ func (w *PRGateWatcher) pollOnce(ctx context.Context, unbaselinedOnly bool) erro
 		if len(batchRes.failedTargets) > 0 || batchRes.globalErr != "" {
 			hadPartialErr = true
 			for key, msg := range batchRes.failedTargets {
-				if entry, ok := w.watches[key]; ok && entry == targetByKey[key] {
+				if entry, ok := w.watches[key]; ok && entry == targetByKey[key] && reqGen >= entry.lastAppliedPollGen {
 					entry.lastError = truncatePRGateError(msg)
 				}
 			}
@@ -2013,8 +2032,9 @@ func (w *PRGateWatcher) pollOnce(ctx context.Context, unbaselinedOnly bool) erro
 			key := strings.ToLower(st.Repo) + "#" + strconv.Itoa(st.PR)
 			entry, ok := w.watches[key]
 			// Ignore results for watches that were unwatched and recreated while
-			// the GraphQL request was in flight.
-			if !ok || entry != targetByKey[key] {
+			// the GraphQL request was in flight, or stale responses older than
+			// a newer poll cycle already applied to this watch.
+			if !ok || entry != targetByKey[key] || reqGen <= entry.lastAppliedPollGen {
 				continue
 			}
 			// Preserve any valid comment pagination cache even if an unrelated
@@ -2039,6 +2059,7 @@ func (w *PRGateWatcher) pollOnce(ctx context.Context, unbaselinedOnly bool) erro
 							entry.codexMarkerMeta = batchRes.codexMarkers[key]
 						}
 						entry.hasState = true
+						entry.lastAppliedPollGen = reqGen
 						entry.updatedAt = now.Unix()
 					}
 					continue
@@ -2206,6 +2227,7 @@ func (w *PRGateWatcher) pollOnce(ctx context.Context, unbaselinedOnly bool) erro
 					if st.CodexReviewHeadSHA != "" {
 						entry.codexMarkerMeta = newCodexMeta
 					}
+					entry.lastAppliedPollGen = reqGen
 					entry.updatedAt = now.Unix()
 					continue
 				}
@@ -2237,6 +2259,7 @@ func (w *PRGateWatcher) pollOnce(ctx context.Context, unbaselinedOnly bool) erro
 				entry.codexMarkerMeta = prGateCodexMarkerMeta{}
 			}
 			entry.hasState = true
+			entry.lastAppliedPollGen = reqGen
 			entry.updatedAt = now.Unix()
 			if len(reasons) > 0 {
 				subs := make([]PRGateSubscriber, 0, len(entry.subscribers))

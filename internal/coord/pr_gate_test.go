@@ -12805,3 +12805,182 @@ func TestPRGateWatcher_FailedBaselineNotRepolledOnSubsequentWake(t *testing.T) {
 		t.Fatalf("expected PR #1402 polled once on wake, got %d polls", c1402)
 	}
 }
+
+func TestPRGateWatcher_WatchAdmissionBackpressureAtRetryCap(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	now := time.Date(2026, 12, 20, 15, 10, 0, 0, time.UTC)
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		NowFn: func() time.Time { return now },
+	})
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+
+	// Register one existing watch that we will renew while backpressured.
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1500, AgentID: "agent-bp", SessionID: "session-bp-0001", TTLSec: 600,
+	}); err != nil {
+		t.Fatalf("Watch existing 1500: %v", err)
+	}
+
+	// Fill combined retry capacity (pendingByKey + pendingMarkerRepairs) to maxPRGatePendingNotifies.
+	w.mu.Lock()
+	w.pendingByKey = make(map[prGatePendingKey]prGatePendingItem, maxPRGatePendingNotifies-2)
+	for i := 0; i < maxPRGatePendingNotifies-2; i++ {
+		pk := prGatePendingKey{
+			watchKey:     repo + "#" + strconv.Itoa(2000+i),
+			sessionLower: "session-bp-" + strconv.Itoa(i),
+			terminal:     true,
+		}
+		w.pendingByKey[pk] = prGatePendingItem{
+			key:       pk.watchKey,
+			terminal:  true,
+			expiresAt: now.Unix() + 86400,
+		}
+	}
+	w.pendingMarkerRepairs = map[string]prGatePendingItem{
+		"msg-repair-1": {msgID: "msg-repair-1", expiresAt: now.Unix() + 86400},
+		"msg-repair-2": {msgID: "msg-repair-2", expiresAt: now.Unix() + 86400},
+	}
+	w.mu.Unlock()
+
+	// New watch MUST be rejected without evicting existing pending obligations.
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1501, AgentID: "agent-bp", SessionID: "session-bp-0001", TTLSec: 600,
+	}); err == nil || !strings.Contains(err.Error(), "retry limit reached") {
+		t.Fatalf("expected backpressure error at combined retry cap, got %v", err)
+	}
+	w.mu.Lock()
+	combined := len(w.pendingByKey) + len(w.pendingMarkerRepairs)
+	w.mu.Unlock()
+	if combined != maxPRGatePendingNotifies {
+		t.Fatalf("expected all %d existing obligations preserved without eviction, got %d", maxPRGatePendingNotifies, combined)
+	}
+
+	// Renewing an already-existing watch MUST still succeed while backpressured.
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1500, AgentID: "agent-bp", SessionID: "session-bp-0001", TTLSec: 900,
+	}); err != nil {
+		t.Fatalf("expected renewal of existing watch to succeed under backpressure, got %v", err)
+	}
+
+	// Expiring one marker repair frees admission capacity after pruning.
+	w.mu.Lock()
+	mr := w.pendingMarkerRepairs["msg-repair-1"]
+	mr.expiresAt = now.Unix() - 1
+	w.pendingMarkerRepairs["msg-repair-1"] = mr
+	w.mu.Unlock()
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1501, AgentID: "agent-bp", SessionID: "session-bp-0001", TTLSec: 600,
+	}); err != nil {
+		t.Fatalf("expected new watch to succeed once an expired obligation is pruned, got %v", err)
+	}
+}
+
+func TestPRGateWatcher_OverlappingPollsIgnoreStaleResponse(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	poll1Entered := make(chan struct{})
+	releasePoll1 := make(chan struct{})
+	var reqNum atomic.Int32
+
+	const shaOld = "1111111111111111111111111111111111111111"
+	const shaNew = "2222222222222222222222222222222222222222"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqNum.Add(1)
+		sha := shaNew
+		rollup := "FAILURE"
+		if n == 1 {
+			sha = shaOld
+			rollup = "PENDING"
+			close(poll1Entered)
+			<-releasePoll1
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"rateLimit": map[string]any{"limit": 5000, "remaining": 4999, "resetAt": "2099-01-01T00:00:00Z"},
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1601, "state": "OPEN", "isDraft": false,
+						"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+						"headRefOid": sha, "updatedAt": "2026-12-20T15:10:00Z",
+						"reviewThreads": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": []any{}},
+						"comments":      map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": ""}, "nodes": []any{}},
+						"commits":       map[string]any{"nodes": []any{map[string]any{"commit": map[string]any{"oid": sha, "statusCheckRollup": map[string]any{"state": rollup, "contexts": map[string]any{"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": []any{}}}}}}},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	var notifyMu sync.Mutex
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint: srv.URL,
+		Token:    "test-token",
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		notifyMu.Lock()
+		bodies = append(bodies, body)
+		notifyMu.Unlock()
+		return nil
+	}
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	if _, err := w.Watch(ctx, PRGateWatchInput{
+		Repo: repo, PR: 1601, AgentID: "agent-ovl", SessionID: "session-ovl-0001", TTLSec: 600,
+	}); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	poll1Done := make(chan error, 1)
+	go func() {
+		poll1Done <- w.PollOnce(ctx)
+	}()
+
+	select {
+	case <-poll1Entered:
+	case <-time.After(2 * time.Second):
+		close(releasePoll1)
+		t.Fatal("timed out waiting for poll 1 to enter handler")
+	}
+
+	// Poll 2 completes first with newer head shaNew / FAILURE.
+	if err := w.PollOnce(ctx); err != nil {
+		close(releasePoll1)
+		t.Fatalf("PollOnce 2: %v", err)
+	}
+
+	// Release Poll 1 which returns older head shaOld / PENDING.
+	close(releasePoll1)
+	select {
+	case err := <-poll1Done:
+		if err != nil {
+			t.Fatalf("PollOnce 1: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for poll 1 to finish")
+	}
+
+	w.mu.Lock()
+	gotState := w.watches[repo+"#1601"].lastState
+	w.mu.Unlock()
+	if gotState.HeadSHA != shaNew || gotState.RollupState != "FAILURE" {
+		t.Fatalf("stale poll 1 overwrote newer state: got head=%s rollup=%s, want head=%s rollup=FAILURE", gotState.HeadSHA, gotState.RollupState, shaNew)
+	}
+
+	notifyMu.Lock()
+	gotBodies := append([]string(nil), bodies...)
+	notifyMu.Unlock()
+	for _, b := range gotBodies {
+		if strings.Contains(b, shaOld) {
+			t.Fatalf("stale poll 1 emitted reverse transition notification: %s", b)
+		}
+	}
+}
