@@ -1895,11 +1895,16 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 						strings.HasPrefix(r, "failed_check_") ||
 						strings.HasPrefix(r, "pending_check_") ||
 						strings.HasPrefix(r, "codex_review_state_changed:") ||
-						strings.HasPrefix(r, "merge_state_changed:") {
+						strings.HasPrefix(r, "merge_state_changed:") ||
+						r == "checks_incomplete_changed:false" ||
+						r == "unresolved_threads_incomplete_changed:false" ||
+						r == "codex_review_state_incomplete_changed:false" {
 						hasSubstantive = true
 						break
 					}
-					if strings.HasPrefix(r, "unresolved_threads_changed:") && entry.lastState.UnresolvedThreads != st.UnresolvedThreads {
+					if strings.HasPrefix(r, "unresolved_threads_changed:") &&
+						(entry.lastState.UnresolvedThreads != st.UnresolvedThreads ||
+							(entry.lastState.UnresolvedThreadsIncomplete && !st.UnresolvedThreadsIncomplete)) {
 						hasSubstantive = true
 						break
 					}
@@ -2532,7 +2537,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 	for _, ge := range gqlErrors {
 		low := strings.ToLower(ge.message)
 		if strings.EqualFold(ge.errType, "RATE_LIMITED") || strings.Contains(low, "rate limit") || strings.Contains(low, "secondary rate") {
-			hdr := headersWithResetAt(resp.Header, res.rl.resetAt)
+			hdr := headersWithRateLimit(resp.Header, res.rl)
 			return res, w.recordRateLimit(resp.StatusCode, hdr, ge.message, gov)
 		}
 		if len(ge.path) >= 2 {
@@ -2974,7 +2979,7 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 	for _, ge := range gqlErrors {
 		low := strings.ToLower(ge.message)
 		if strings.EqualFold(ge.errType, "RATE_LIMITED") || strings.Contains(low, "rate limit") || strings.Contains(low, "secondary rate") {
-			hdr := headersWithResetAt(resp.Header, rl.resetAt)
+			hdr := headersWithRateLimit(resp.Header, rl)
 			return nil, rl, w.recordRateLimit(resp.StatusCode, hdr, ge.message, gov)
 		}
 	}
@@ -2987,20 +2992,24 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 	return dataRaw, rl, nil
 }
 
-func headersWithResetAt(hdr http.Header, resetAt time.Time) http.Header {
-	if resetAt.IsZero() {
+func headersWithRateLimit(hdr http.Header, rl prGateRateLimitInfo) http.Header {
+	needReset := !rl.resetAt.IsZero() && (hdr == nil || (strings.TrimSpace(hdr.Get("Retry-After")) == "" && strings.TrimSpace(hdr.Get("X-RateLimit-Reset")) == ""))
+	needRem := rl.observed && (hdr == nil || strings.TrimSpace(hdr.Get("X-RateLimit-Remaining")) == "")
+	if !needReset && !needRem {
 		return hdr
 	}
-	if hdr != nil && (strings.TrimSpace(hdr.Get("Retry-After")) != "" || strings.TrimSpace(hdr.Get("X-RateLimit-Reset")) != "") {
-		return hdr
-	}
-	cloned := make(http.Header, len(hdr)+1)
+	cloned := make(http.Header, len(hdr)+2)
 	for k, v := range hdr {
 		cp := make([]string, len(v))
 		copy(cp, v)
 		cloned[k] = cp
 	}
-	cloned.Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+	if needReset {
+		cloned.Set("X-RateLimit-Reset", strconv.FormatInt(rl.resetAt.Unix(), 10))
+	}
+	if needRem {
+		cloned.Set("X-RateLimit-Remaining", strconv.Itoa(rl.remaining))
+	}
 	return cloned
 }
 

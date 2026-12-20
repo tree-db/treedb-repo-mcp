@@ -8972,3 +8972,141 @@ func TestPRGateWatcher_ThreadIDBoundedAndDistinctForLongRepo(t *testing.T) {
 		t.Fatalf("expected exact short thread ID, got %q", short)
 	}
 }
+
+func TestPRGateWatcher_BodySecondaryRateLimitWithPositiveRemainingUsesShortBackoff(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	baseNow := time.Date(2026, 12, 20, 12, 40, 0, 0, time.UTC)
+	farReset := baseNow.Add(50 * time.Minute)
+	gov := &fakeQuotaObserver{nowFn: func() time.Time { return baseNow }}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// HTTP 200 with NO rate-limit HTTP headers; remaining=4999 and resetAt=+50m are ONLY in data.rateLimit.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"rateLimit": map[string]any{
+					"limit":     5000,
+					"remaining": 4999,
+					"resetAt":   farReset.Format(time.RFC3339),
+				},
+			},
+			"errors": []map[string]any{
+				{"type": "RATE_LIMITED", "message": "You have exceeded a secondary rate limit"},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:      ts.URL + "/graphql",
+		Token:         "tok",
+		HTTPClient:    ts.Client(),
+		QuotaObserver: gov,
+		NowFn:         func() time.Time { return baseNow },
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1097, AgentID: "agent-bsr", SessionID: "session-bsr-0001"})
+
+	err := w.PollOnce(ctx)
+	var rlErr *PRGateRateLimitError
+	if !errors.As(err, &rlErr) {
+		t.Fatalf("expected PRGateRateLimitError, got %v", err)
+	}
+	maxExpected := baseNow.Add(defaultPRGateBackoff + 5*time.Second)
+	if rlErr.ResetAt.After(maxExpected) {
+		t.Fatalf("expected short fallback backoff (<= %s), got %s (used 50m body resetAt!)", maxExpected, rlErr.ResetAt)
+	}
+	gov.mu.Lock()
+	gotResetHdr := gov.lastHdr.Get("X-RateLimit-Reset")
+	gotRemHdr := gov.lastHdr.Get("X-RateLimit-Remaining")
+	gov.mu.Unlock()
+	if gotResetHdr != "" || gotRemHdr != "" {
+		t.Fatalf("expected primary reset/remaining stripped on body secondary limit, got reset=%q rem=%q", gotResetHdr, gotRemHdr)
+	}
+}
+
+func TestPRGateWatcher_CompletenessRecoveryNotifiesDespiteOtherFieldError(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "fedcba9876543210fedcba9876543210fedcba98"
+	var poll atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if poll.Load() == 1 {
+			// Poll 1: checks incomplete (field error on commits).
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errors": []map[string]any{
+					{"message": "commits error", "path": []string{"r0", "p0", "commits"}},
+				},
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number": 1098, "state": "OPEN", "headRefOid": head,
+						},
+					},
+				},
+			})
+			return
+		}
+		// Poll 2: checks recover to complete while unrelated comments field errors!
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"errors": []map[string]any{
+				{"message": "comments error", "path": []string{"r0", "p0", "comments"}},
+			},
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number": 1098, "state": "OPEN", "headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{{
+								"commit": map[string]any{
+									"oid": head,
+									"statusCheckRollup": map[string]any{
+										"state": "NONE",
+										"contexts": map[string]any{
+											"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+											"nodes":    []any{},
+										},
+									},
+								},
+							}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var bodies []string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		bodies = append(bodies, body)
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1098, AgentID: "agent-cr", SessionID: "session-cr-00001"})
+
+	poll.Store(1)
+	_ = w.PollOnce(ctx)
+	poll.Store(2)
+	_ = w.PollOnce(ctx)
+
+	found := false
+	for _, b := range bodies {
+		if strings.Contains(b, "checks_incomplete_changed:false") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected checks_incomplete_changed:false notification despite comments error, got %+v", bodies)
+	}
+}
