@@ -15273,3 +15273,157 @@ func TestRollbackDeliveredTargets_RetriesFailedWriteAndRestoresEligibility(t *te
 		t.Fatalf("expected msg2 restored and returned after inline rollback retry, got res=%+v err=%v", res2, err)
 	}
 }
+
+func TestRetryPendingClaimRollbacks_ConcurrentDoesNotUndoNewerClaim(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-rb-conc"
+	const sessID = "session-rb-conc-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "m1", Body: "m1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	claimed, targets, _, complete, _, _, err := svc.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(
+		ctx, agentID, sessID, "", 0, nil, []string{msg.ID}, "mcp-wait", true, true,
+	)
+	if err != nil || !complete || len(claimed) != 1 {
+		t.Fatalf("markDelivered: c=%v complete=%v err=%v", claimed, complete, err)
+	}
+	svc.rollbackPutFn = func(key, raw []byte) error { return errors.New("fail once") }
+	svc.rollbackDeliveredTargetsWithUnregister(targets, true)
+
+	// Two concurrent retryPendingClaimRollbacks calls must execute rollback ONCE.
+	var calls atomic.Int32
+	svc.rollbackPutFn = func(key, raw []byte) error {
+		calls.Add(1)
+		return svc.putDoc(svc.msgCol, key, raw)
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			svc.retryPendingClaimRollbacks()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 rollback write across concurrent retries, got %d", got)
+	}
+
+	// Reclaim by a newer consumer; another retryPendingClaimRollbacks call must NOT undo it.
+	svc.rollbackPutFn = func(key, raw []byte) error {
+		calls.Add(1)
+		return svc.putDoc(svc.msgCol, key, raw)
+	}
+	cNew, hNew, err := svc.ClaimMessageForSession(ctx, agentID, sessID, msg.ID, "sse")
+	if err != nil || !cNew || hNew == nil {
+		t.Fatalf("reclaim failed: c=%v h=%v err=%v", cNew, hNew, err)
+	}
+	hNew.Commit()
+	svc.retryPendingClaimRollbacks()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected stale retry NOT to touch newer claim (calls=%d)", got)
+	}
+	raw, err := doccodec.GetJSON(svc.msgCol, []byte(msg.ID))
+	if err != nil {
+		t.Fatalf("GetJSON: %v", err)
+	}
+	var rec MessageRecord
+	if err := DecodeMessageRecord(raw, &rec); err != nil {
+		t.Fatalf("DecodeMessageRecord: %v", err)
+	}
+	if rec.DeliveredBySession[sessID] == 0 {
+		t.Fatalf("expected newer claim marker intact, got %+v", rec.DeliveredBySession)
+	}
+}
+
+func TestCommitDeliveredTargets_RetainsPendingOnFlushFailure(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-commit-flushfail"
+	const sessID = "session-commit-flushfail-01"
+
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: "tree-db/treedb-repo-mcp", Subject: "s", Body: "b",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	claimed, handle, err := svc.ClaimMessageForSession(ctx, agentID, sessID, msg.ID, "sse")
+	if err != nil || !claimed || handle == nil {
+		t.Fatalf("ClaimMessageForSession: c=%v h=%v err=%v", claimed, handle, err)
+	}
+
+	// Put succeeds, but flush fails -> marker MUST be retained in pendingLiveDelivered.
+	svc.flushManagerFn = func() error { return errors.New("injected flush failure") }
+	handle.Commit()
+
+	svc.mu.RLock()
+	_, kept := svc.pendingLiveDelivered[msg.ID]
+	svc.mu.RUnlock()
+	if !kept {
+		t.Fatalf("expected %s retained in pendingLiveDelivered after flush failure", msg.ID)
+	}
+	if piggy := svc.PopPiggybackMessagesForSession(ctx, agentID, sessID, 5); len(piggy) != 0 {
+		t.Fatalf("expected 0 piggyback messages while pendingLiveDelivered holds %s, got %+v", msg.ID, piggy)
+	}
+
+	// Clearing flush failure lets retryPendingLiveDelivered persist and clear cleanly.
+	svc.flushManagerFn = nil
+	svc.retryPendingLiveDelivered(10, nil)
+	svc.mu.RLock()
+	_, stillPending := svc.pendingLiveDelivered[msg.ID]
+	svc.mu.RUnlock()
+	if stillPending {
+		t.Fatalf("expected %s cleared from pendingLiveDelivered after flush recovery", msg.ID)
+	}
+}
+
+func TestInboxDetailed_OldestFirstStopsDecodingAtLimit(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-inbox-bound"
+	const sessID = "session-inbox-bound-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	const total = 120
+	for i := 0; i < total; i++ {
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "m", Body: "m",
+		}); err != nil {
+			t.Fatalf("SendMessage %d: %v", i, err)
+		}
+	}
+
+	svc.inboxDecodedCount.Store(0)
+	unreadOnly := true
+	resp, complete, err := svc.InboxDetailed(ctx, InboxOptions{
+		AgentID:     agentID,
+		SessionID:   sessID,
+		Repo:        repo,
+		UnreadOnly:  &unreadOnly,
+		OldestFirst: true,
+		Limit:       5,
+	})
+	if err != nil || !complete || len(resp.Messages) != 5 {
+		t.Fatalf("InboxDetailed: len=%d complete=%v err=%v", len(resp.Messages), complete, err)
+	}
+	decoded := svc.inboxDecodedCount.Load()
+	if decoded != 5 {
+		t.Fatalf("expected OldestFirst Limit=5 over %d messages to decode only 5 records, got %d", total, decoded)
+	}
+}

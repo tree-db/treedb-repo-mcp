@@ -1,6 +1,7 @@
 package coord
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -354,6 +355,8 @@ type Service struct {
 	prGatePutMarkerFn    func(key, raw []byte) error
 	markDeliveredPutFn   func(key, raw []byte) error
 	rollbackPutFn        func(key, raw []byte) error
+	flushManagerFn       func() error
+	inboxDecodedCount    atomic.Int64
 	waitBeforeClaimFn     func()
 	waitBeforeClaimMsgsFn func([]MessageRecord)
 	waitBeforeLiveRecvFn  func()
@@ -852,6 +855,9 @@ func (s *Service) flushUnlocked() error {
 // flushManagerOnlyUnlocked flushes TreeDB collections without running a full
 // checkpoint callback and without holding s.mu.
 func (s *Service) flushManagerOnlyUnlocked() error {
+	if s != nil && s.flushManagerFn != nil {
+		return s.flushManagerFn()
+	}
 	s.closeMu.RLock()
 	defer s.closeMu.RUnlock()
 	if s.closed || s.manager == nil {
@@ -1541,6 +1547,52 @@ func (s *Service) inboxDetailed(ctx context.Context, opts InboxOptions) (InboxRe
 	unreadTotal := 0
 	var candidates []MessageRecord
 	complete := true
+	oldestFirst := opts.OldestFirst || afterID != ""
+	explicitReqSess := ""
+	if isCanonicalSessionID(opts.SessionID) {
+		explicitReqSess = strings.ToLower(strings.TrimSpace(opts.SessionID))
+	}
+	matchAndAppend := func(rec MessageRecord, checkPendingInLocked bool) {
+		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
+			return
+		}
+		if !messageMatchesSessionRequest(rec, explicitReqSess, canonSessionLower, aliasLowers) {
+			return
+		}
+		if len(repoKeys) > 0 && !(opts.IncludeEmptyRepo && strings.TrimSpace(rec.Repo) == "") && !s.repoMatchesKeys(rec.Repo, repoKeys) {
+			return
+		}
+		if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
+			return
+		}
+		if threadLower != "" && strings.ToLower(rec.ThreadID) != threadLower {
+			return
+		}
+		if prioLower != "" && strings.ToLower(rec.Priority) != prioLower {
+			return
+		}
+		unread := isUnreadForIdentity(rec, canonSessionLower, aliasLowers)
+		rec.Unread = unread
+		if unread {
+			unreadTotal++
+		}
+		if unreadOnly && !unread {
+			return
+		}
+		if afterID != "" && rec.ID <= afterID {
+			return
+		}
+		if opts.UndeliveredOnly {
+			if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) {
+				return
+			}
+			if checkPendingInLocked && (s.isPendingLiveDeliveredLocked(rec.ID, canonSessionLower, aliasLowers, nowUnix) || s.isInFlightClaimedLocked(rec.ID, canonSessionLower, aliasLowers)) {
+				return
+			}
+		}
+		all = append(all, rec)
+	}
+
 	if ids, ok := s.findMessageIDsForIdentityLocked(aliasLowers, canonSessionLower); ok {
 		if afterID != "" {
 			filtered := make([][]byte, 0, len(ids))
@@ -1552,13 +1604,70 @@ func (s *Service) inboxDetailed(ctx context.Context, opts InboxOptions) (InboxRe
 			}
 			ids = filtered
 		}
+		if oldestFirst && limit > 0 {
+			// Message IDs are monotonic unix-nano hex strings, so sorting IDs
+			// before decoding lets oldest-first paging stop at limit in O(limit)
+			// instead of decoding the entire remaining backlog.
+			sort.Slice(ids, func(i, j int) bool {
+				return bytes.Compare(ids[i], ids[j]) < 0
+			})
+			if s.msgCol == nil {
+				complete = false
+			} else if len(ids) > 0 {
+				reader, rErr := doccodec.NewReader(s.msgCol)
+				if rErr != nil {
+					complete = false
+				} else {
+					var buf []byte
+					for _, id := range ids {
+						raw, nextBuf, found, gErr := reader.GetIntoJSON(id, buf)
+						buf = nextBuf
+						if gErr != nil {
+							complete = false
+							continue
+						}
+						if !found || len(raw) == 0 {
+							continue
+						}
+						s.inboxDecodedCount.Add(1)
+						var rec MessageRecord
+						if DecodeMessageRecord(raw, &rec) != nil {
+							complete = false
+							continue
+						}
+						matchAndAppend(rec, true)
+						if len(all) >= limit {
+							break
+						}
+					}
+					_ = reader.Close()
+				}
+			}
+			s.mu.RUnlock()
+			sort.Slice(all, func(i, j int) bool {
+				if all[i].CreatedAt != all[j].CreatedAt {
+					return all[i].CreatedAt < all[j].CreatedAt
+				}
+				return all[i].ID < all[j].ID
+			})
+			if len(all) > limit {
+				all = all[:limit]
+			}
+			return InboxResponse{
+				AgentID:     agentID,
+				UnreadCount: unreadTotal,
+				Messages:    all,
+			}, complete, nil
+		}
 		candidates, complete = s.loadMessagesByIDsLocked(ids)
+		s.inboxDecodedCount.Add(int64(len(candidates)))
 	} else {
 		s.stats.recordFullScan()
 		scanErr := forEachDoc(s.msgCol, func(key, doc []byte) error {
 			if afterID != "" && string(key) <= afterID {
 				return nil
 			}
+			s.inboxDecodedCount.Add(1)
 			var rec MessageRecord
 			if DecodeMessageRecord(doc, &rec) != nil {
 				complete = false
@@ -1583,52 +1692,15 @@ func (s *Service) inboxDetailed(ctx context.Context, opts InboxOptions) (InboxRe
 		}
 	}
 	s.mu.RUnlock()
-	explicitReqSess := ""
-	if isCanonicalSessionID(opts.SessionID) {
-		explicitReqSess = strings.ToLower(strings.TrimSpace(opts.SessionID))
-	}
 	for _, rec := range candidates {
-		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
-			continue
-		}
-		if !messageMatchesSessionRequest(rec, explicitReqSess, canonSessionLower, aliasLowers) {
-			continue
-		}
-		if len(repoKeys) > 0 && !(opts.IncludeEmptyRepo && strings.TrimSpace(rec.Repo) == "") && !s.repoMatchesKeys(rec.Repo, repoKeys) {
-			continue
-		}
-		if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
-			continue
-		}
-		if threadLower != "" && strings.ToLower(rec.ThreadID) != threadLower {
-			continue
-		}
-		if prioLower != "" && strings.ToLower(rec.Priority) != prioLower {
-			continue
-		}
-		unread := isUnreadForIdentity(rec, canonSessionLower, aliasLowers)
-		rec.Unread = unread
-		if unread {
-			unreadTotal++
-		}
-		if unreadOnly && !unread {
-			continue
-		}
-		if afterID != "" && rec.ID <= afterID {
-			continue
-		}
 		if opts.UndeliveredOnly {
-			if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) {
-				continue
-			}
 			if _, pending := pendingDeliveredIDs[rec.ID]; pending {
 				continue
 			}
 		}
-		all = append(all, rec)
+		matchAndAppend(rec, false)
 	}
 
-	oldestFirst := opts.OldestFirst || afterID != ""
 	sort.Slice(all, func(i, j int) bool {
 		if oldestFirst {
 			if all[i].CreatedAt != all[j].CreatedAt {

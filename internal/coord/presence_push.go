@@ -3440,6 +3440,7 @@ func (s *Service) commitDeliveredTargets(targets map[string]claimedDeliveryTarge
 		}
 		failed[id] = target
 	}
+	var changedTargets map[string]claimedDeliveryTarget
 	changed := false
 	func() {
 		unlock := s.lockWrite()
@@ -3514,11 +3515,19 @@ func (s *Service) commitDeliveredTargets(targets map[string]claimedDeliveryTarge
 				markFail(id, target)
 				continue
 			}
+			if changedTargets == nil {
+				changedTargets = make(map[string]claimedDeliveryTarget)
+			}
+			changedTargets[id] = target
 			changed = true
 		}
 	}()
 	if changed {
-		_ = s.flushManagerOnlyUnlocked()
+		if fErr := s.flushManagerOnlyUnlocked(); fErr != nil {
+			for id, target := range changedTargets {
+				markFail(id, target)
+			}
+		}
 	}
 	return failed
 }
@@ -4290,22 +4299,35 @@ func (s *Service) retryPendingClaimRollbacks() {
 	if s == nil || s.readOnly {
 		return
 	}
+	// Fast O(1) bailout on the healthy path without touching writeFence.
 	s.mu.RLock()
-	if s.closed || len(s.pendingClaimRollbacks) == 0 {
-		s.mu.RUnlock()
-		return
-	}
-	pending := make(map[string]claimedDeliveryTarget)
-	for target, ids := range s.pendingClaimRollbacks {
-		for id := range ids {
-			pending[id] = target
-		}
-	}
+	empty := s.closed || len(s.pendingClaimRollbacks) == 0
 	s.mu.RUnlock()
-	if len(pending) == 0 {
+	if empty {
 		return
 	}
-	s.rollbackDeliveredTargetsWithUnregister(pending, true)
+	changed := false
+	func() {
+		unlock := s.lockWrite()
+		defer unlock()
+		if s.closed || len(s.pendingClaimRollbacks) == 0 {
+			return
+		}
+		// Atomically claim ownership of all pending rollback entries under
+		// the write lock so two concurrent callers can never retry the same
+		// rollback and undo a newer consumer's claim.
+		pending := make(map[string]claimedDeliveryTarget)
+		for target, ids := range s.pendingClaimRollbacks {
+			for id := range ids {
+				pending[id] = target
+			}
+		}
+		s.pendingClaimRollbacks = nil
+		changed = s.rollbackDeliveredTargetsLocked(pending, true)
+	}()
+	if changed {
+		_ = s.flushManagerOnlyUnlocked()
+	}
 }
 
 func (s *Service) rollbackDeliveredTargets(targets map[string]claimedDeliveryTarget) {
@@ -4317,6 +4339,18 @@ func (s *Service) rollbackDeliveredTargetsWithUnregister(targets map[string]clai
 		return
 	}
 	changed := false
+	func() {
+		unlock := s.lockWrite()
+		defer unlock()
+		changed = s.rollbackDeliveredTargetsLocked(targets, unregister)
+	}()
+	if changed {
+		_ = s.flushManagerOnlyUnlocked()
+	}
+}
+
+func (s *Service) rollbackDeliveredTargetsLocked(targets map[string]claimedDeliveryTarget, unregister bool) bool {
+	changed := false
 	var rolledBackTargets []claimedDeliveryTarget
 	succeeded := make(map[string]claimedDeliveryTarget, len(targets))
 	var failed map[string]claimedDeliveryTarget
@@ -4326,93 +4360,87 @@ func (s *Service) rollbackDeliveredTargetsWithUnregister(targets map[string]clai
 		}
 		failed[id] = target
 	}
-	func() {
-		unlock := s.lockWrite()
-		defer unlock()
-		if s.closed || s.msgCol == nil {
-			for id, target := range targets {
-				if target.sessionKey != "" || target.agentKey != "" {
-					recordFail(id, target)
-				}
-			}
-			s.recordPendingClaimRollbacksLocked(failed)
-			return
-		}
+	if s.closed || s.msgCol == nil {
 		for id, target := range targets {
-			if target.sessionKey == "" && target.agentKey == "" {
-				continue
-			}
-			raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
-			if err != nil {
+			if target.sessionKey != "" || target.agentKey != "" {
 				recordFail(id, target)
-				continue
 			}
-			if len(raw) == 0 {
-				succeeded[id] = target
-				continue
-			}
-			var rec MessageRecord
-			if DecodeMessageRecord(raw, &rec) != nil {
-				recordFail(id, target)
-				continue
-			}
-			recChanged := false
-			if target.sessionKey != "" {
-				if _, exists := rec.DeliveredBySession[target.sessionKey]; exists {
-					delete(rec.DeliveredBySession, target.sessionKey)
-					recChanged = true
-				}
-			} else if _, exists := rec.DeliveredBy[target.agentKey]; exists {
-				delete(rec.DeliveredBy, target.agentKey)
+		}
+		s.recordPendingClaimRollbacksLocked(failed)
+		return false
+	}
+	for id, target := range targets {
+		if target.sessionKey == "" && target.agentKey == "" {
+			continue
+		}
+		raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
+		if err != nil {
+			recordFail(id, target)
+			continue
+		}
+		if len(raw) == 0 {
+			succeeded[id] = target
+			continue
+		}
+		var rec MessageRecord
+		if DecodeMessageRecord(raw, &rec) != nil {
+			recordFail(id, target)
+			continue
+		}
+		recChanged := false
+		if target.sessionKey != "" {
+			if _, exists := rec.DeliveredBySession[target.sessionKey]; exists {
+				delete(rec.DeliveredBySession, target.sessionKey)
 				recChanged = true
 			}
-			if !recChanged {
-				succeeded[id] = target
-				continue
-			}
-			rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy, rec.DeliveredBySession)
-			updated, mErr := jsoncodec.Marshal(rec)
-			if mErr != nil {
-				recordFail(id, target)
-				continue
-			}
-			var pErr error
-			if s.rollbackPutFn != nil {
-				pErr = s.rollbackPutFn([]byte(id), updated)
-			} else {
-				pErr = s.putDoc(s.msgCol, []byte(id), updated)
-			}
-			if pErr != nil {
-				recordFail(id, target)
-				continue
-			}
-			changed = true
-			rolledBackTargets = append(rolledBackTargets, target)
+		} else if _, exists := rec.DeliveredBy[target.agentKey]; exists {
+			delete(rec.DeliveredBy, target.agentKey)
+			recChanged = true
+		}
+		if !recChanged {
 			succeeded[id] = target
+			continue
 		}
-		if len(succeeded) > 0 {
-			s.clearPendingClaimRollbacksLocked(succeeded)
-			if unregister {
-				s.unregisterInFlightClaimsLocked(succeeded)
-			}
+		rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy, rec.DeliveredBySession)
+		updated, mErr := jsoncodec.Marshal(rec)
+		if mErr != nil {
+			recordFail(id, target)
+			continue
 		}
-		if len(failed) > 0 {
-			s.recordPendingClaimRollbacksLocked(failed)
+		var pErr error
+		if s.rollbackPutFn != nil {
+			pErr = s.rollbackPutFn([]byte(id), updated)
+		} else {
+			pErr = s.putDoc(s.msgCol, []byte(id), updated)
 		}
-		if changed {
-			s.recordTargetRollbackLocked(rolledBackTargets)
-			if s.presence != nil {
-				s.presence.msgSeq.Add(1)
-			}
-			if s.deliveryRollbackCh != nil {
-				close(s.deliveryRollbackCh)
-				s.deliveryRollbackCh = make(chan struct{})
-			}
+		if pErr != nil {
+			recordFail(id, target)
+			continue
 		}
-	}()
-	if changed {
-		_ = s.flushManagerOnlyUnlocked()
+		changed = true
+		rolledBackTargets = append(rolledBackTargets, target)
+		succeeded[id] = target
 	}
+	if len(succeeded) > 0 {
+		s.clearPendingClaimRollbacksLocked(succeeded)
+		if unregister {
+			s.unregisterInFlightClaimsLocked(succeeded)
+		}
+	}
+	if len(failed) > 0 {
+		s.recordPendingClaimRollbacksLocked(failed)
+	}
+	if changed {
+		s.recordTargetRollbackLocked(rolledBackTargets)
+		if s.presence != nil {
+			s.presence.msgSeq.Add(1)
+		}
+		if s.deliveryRollbackCh != nil {
+			close(s.deliveryRollbackCh)
+			s.deliveryRollbackCh = make(chan struct{})
+		}
+	}
+	return changed
 }
 
 const maxDeliveryRollbackGenTargets = 4096
