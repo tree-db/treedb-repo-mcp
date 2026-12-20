@@ -11246,3 +11246,136 @@ func TestPRGateWatcher_SwappedStoreRetryVisibleAfterAdvancedCursor(t *testing.T)
 		t.Fatalf("expected migrated notification visible after AfterID=%s, got %+v", intervening.ID, wRes)
 	}
 }
+
+func TestPRGateWatcher_PreservesCommentCacheDuringPartialChecksFailure(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const head = "3344556677889900aabbccddeeff001122334455"
+	const updatedAt = "2026-12-20T14:00:00Z"
+	var backwardCalls atomic.Int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "before:") {
+			backwardCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"comments": map[string]any{
+								"pageInfo": map[string]any{"hasPreviousPage": false, "startCursor": "c0"},
+								"nodes": []map[string]any{{
+									"id":        "IC_older",
+									"author":    map[string]any{"login": "chatgpt-codex-connector[bot]"},
+									"updatedAt": updatedAt,
+									"body":      `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":false,"has_unresolved_findings":false}} -->`,
+								}},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Persistent field-level error on commits, while comments pagination succeeds cleanly.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"errors": []map[string]any{
+				{"message": "persistent commits error", "path": []string{"r0", "p0", "commits"}},
+			},
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1119,
+						"state":      "OPEN",
+						"headRefOid": head,
+						"updatedAt":  updatedAt,
+						"comments": map[string]any{
+							"totalCount": 31,
+							"pageInfo":   map[string]any{"hasPreviousPage": true, "startCursor": "c1"},
+							"nodes": []map[string]any{{
+								"id":        "IC_last",
+								"updatedAt": updatedAt,
+								"body":      "unrelated trailing comment",
+							}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	baseNow := time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		HTTPClient: ts.Client(),
+		NowFn:      func() time.Time { return baseNow },
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1119, AgentID: "agent-pcp", SessionID: "session-pcp-0001"})
+
+	// Poll 1 (initial partial snapshot) populates commentsCache via backward scan.
+	_ = w.PollOnce(ctx)
+	if got := backwardCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 backward comment scan on poll 1, got %d", got)
+	}
+	// Poll 2 (persistent checks error, non-substantive) MUST reuse cached comment scan.
+	_ = w.PollOnce(ctx)
+	if got := backwardCalls.Load(); got != 1 {
+		t.Fatalf("expected commentsCache preserved across partial checks failure (still 1 scan), got %d", got)
+	}
+}
+
+func TestPRGateWatcher_LargeHTTPErrorBodyBoundedInStatusAndList(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	hugeBody := strings.Repeat("upstream-502-error\n", 10000) // ~190 KiB
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, hugeBody)
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	for pr := 1120; pr < 1125; pr++ {
+		if _, err := w.Watch(ctx, PRGateWatchInput{
+			Repo:      "tree-db/treedb-repo-mcp",
+			PR:        pr,
+			AgentID:   "agent-leb",
+			SessionID: "session-leb-0001",
+		}); err != nil {
+			t.Fatalf("Watch %d: %v", pr, err)
+		}
+	}
+
+	_ = w.PollOnce(ctx)
+
+	listRes := w.List("")
+	raw, err := json.Marshal(listRes)
+	if err != nil {
+		t.Fatalf("json.Marshal listRes: %v", err)
+	}
+	if len(raw) > 8192 {
+		t.Fatalf("expected bounded serialized List response for 5 watches after large HTTP error, got %d bytes", len(raw))
+	}
+	for _, watch := range listRes.Watches {
+		if len(watch.LastError) > maxPRGateErrorBytes {
+			t.Fatalf("watch #%d LastError exceeds %d bytes: got %d (%q)", watch.PR, maxPRGateErrorBytes, len(watch.LastError), watch.LastError)
+		}
+		if strings.ContainsAny(watch.LastError, "\n\r") {
+			t.Fatalf("expected whitespace-normalized LastError, got %q", watch.LastError)
+		}
+	}
+}

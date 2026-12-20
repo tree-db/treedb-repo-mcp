@@ -42,6 +42,7 @@ const (
 	maxPRGateThreadPages     = 10
 	maxPRGatePendingNotifies = 512
 	maxPRGateNotifyAttempts  = 10
+	maxPRGateErrorBytes      = 512
 
 	minPRGateBackoff         = 30 * time.Second
 	defaultPRGateBackoff     = 60 * time.Second
@@ -1769,7 +1770,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			if firstErr == nil {
 				firstErr = queryErr
 			}
-			errMsg := queryErr.Error()
+			errMsg := truncatePRGateError(queryErr.Error())
 			w.mu.Lock()
 			now = w.nowLocked()
 			w.applyGraphQLRateLimitLocked(now, batchRes.rl)
@@ -1828,18 +1829,18 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			hadPartialErr = true
 			for key, msg := range batchRes.failedTargets {
 				if entry, ok := w.watches[key]; ok && entry == targetByKey[key] {
-					entry.lastError = msg
+					entry.lastError = truncatePRGateError(msg)
 				}
 			}
 			if batchRes.globalErr != "" {
-				w.lastError = batchRes.globalErr
+				w.lastError = truncatePRGateError(batchRes.globalErr)
 			} else {
 				keys := make([]string, 0, len(batchRes.failedTargets))
 				for k := range batchRes.failedTargets {
 					keys = append(keys, k)
 				}
 				sort.Strings(keys)
-				w.lastError = fmt.Sprintf("partial graphql error on %s: %s", keys[0], batchRes.failedTargets[keys[0]])
+				w.lastError = truncatePRGateError(fmt.Sprintf("partial graphql error on %s: %s", keys[0], batchRes.failedTargets[keys[0]]))
 			}
 			if firstErr == nil {
 				firstErr = errors.New(w.lastError)
@@ -1856,6 +1857,11 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			// the GraphQL request was in flight.
 			if !ok || entry != targetByKey[key] {
 				continue
+			}
+			// Preserve any valid comment pagination cache even if an unrelated
+			// sub-field failed and we return early below.
+			if cc, ok := batchRes.commentsCaches[key]; ok && cc.valid {
+				entry.commentsCache = cc
 			}
 			terminal := st.State == "MERGED" || st.State == "CLOSED"
 			nextPending := batchRes.pendingChecks[key]
@@ -2057,9 +2063,6 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 				entry.codexMarkerMeta = prGateCodexMarkerMeta{}
 			}
 			entry.hasState = true
-			if cc, ok := batchRes.commentsCaches[key]; ok && cc.valid {
-				entry.commentsCache = cc
-			}
 			entry.updatedAt = now.Unix()
 			if len(reasons) > 0 {
 				subs := make([]PRGateSubscriber, 0, len(entry.subscribers))
@@ -2100,7 +2103,7 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 		w.nextPollKey = ""
 	}
 	if !polledAny && firstErr != nil {
-		w.lastError = firstErr.Error()
+		w.lastError = truncatePRGateError(firstErr.Error())
 	}
 	w.mu.Unlock()
 
@@ -2583,7 +2586,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 	if resp.StatusCode == http.StatusUnauthorized {
 		w.invalidateAutoToken(token)
 		if bodyStr != "" {
-			return prGateBatchResult{rl: rl}, fmt.Errorf("%w: HTTP 401: %s", errPRGateUnauthorized, bodyStr)
+			return prGateBatchResult{rl: rl}, fmt.Errorf("%w: HTTP 401: %s", errPRGateUnauthorized, truncatePRGateError(bodyStr))
 		}
 		if readErr != nil {
 			return prGateBatchResult{rl: rl}, fmt.Errorf("%w: HTTP 401: %v", errPRGateUnauthorized, readErr)
@@ -2594,7 +2597,7 @@ func (w *PRGateWatcher) executeBatchQuery(
 		if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
 			msg := readErr.Error()
 			if bodyStr != "" && !errors.Is(readErr, errPRGateRespTooLarge) {
-				msg = bodyStr
+				msg = truncatePRGateError(bodyStr)
 			} else if isSecondaryPRGateRateLimit(resp.StatusCode, resp.Header, bodyStr) {
 				msg = "secondary rate limit: " + readErr.Error()
 			}
@@ -2603,10 +2606,10 @@ func (w *PRGateWatcher) executeBatchQuery(
 		return prGateBatchResult{rl: rl}, readErr
 	}
 	if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
-		return prGateBatchResult{rl: rl}, w.recordRateLimit(resp.StatusCode, resp.Header, bodyStr, gov)
+		return prGateBatchResult{rl: rl}, w.recordRateLimit(resp.StatusCode, resp.Header, truncatePRGateError(bodyStr), gov)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return prGateBatchResult{rl: rl}, fmt.Errorf("pr_gate: github graphql HTTP %d: %s", resp.StatusCode, bodyStr)
+		return prGateBatchResult{rl: rl}, fmt.Errorf("pr_gate: github graphql HTTP %d: %s", resp.StatusCode, truncatePRGateError(bodyStr))
 	}
 
 	var dataRaw []byte
@@ -3101,7 +3104,7 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 	if resp.StatusCode == http.StatusUnauthorized {
 		w.invalidateAutoToken(token)
 		if bodyStr != "" {
-			return nil, rl, fmt.Errorf("%w: HTTP 401: %s", errPRGateUnauthorized, bodyStr)
+			return nil, rl, fmt.Errorf("%w: HTTP 401: %s", errPRGateUnauthorized, truncatePRGateError(bodyStr))
 		}
 		if readErr != nil {
 			return nil, rl, fmt.Errorf("%w: HTTP 401: %v", errPRGateUnauthorized, readErr)
@@ -3112,7 +3115,7 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 		if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
 			msg := readErr.Error()
 			if bodyStr != "" && !errors.Is(readErr, errPRGateRespTooLarge) {
-				msg = bodyStr
+				msg = truncatePRGateError(bodyStr)
 			} else if isSecondaryPRGateRateLimit(resp.StatusCode, resp.Header, bodyStr) {
 				msg = "secondary rate limit: " + readErr.Error()
 			}
@@ -3121,10 +3124,10 @@ func (w *PRGateWatcher) postPRGateGraphQLPage(
 		return nil, rl, readErr
 	}
 	if isPRGateRateLimitResponse(resp.StatusCode, resp.Header, bodyStr) {
-		return nil, rl, w.recordRateLimit(resp.StatusCode, resp.Header, bodyStr, gov)
+		return nil, rl, w.recordRateLimit(resp.StatusCode, resp.Header, truncatePRGateError(bodyStr), gov)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, rl, fmt.Errorf("pr_gate: %s page HTTP %d: %s", label, resp.StatusCode, bodyStr)
+		return nil, rl, fmt.Errorf("pr_gate: %s page HTTP %d: %s", label, resp.StatusCode, truncatePRGateError(bodyStr))
 	}
 	var dataRaw []byte
 	var gqlErrors []prGateGraphQLError
@@ -4184,6 +4187,19 @@ func parseCodexReviewStateFromCommentsMeta(comments []prGateComment, headSHA str
 		}
 	}
 	return bestState, bestHead, prGateCodexMarkerMeta{updatedAt: bestTS, id: bestID}
+}
+
+func truncatePRGateError(msg string) string {
+	s := strings.Join(strings.Fields(msg), " ")
+	if len(s) <= maxPRGateErrorBytes {
+		return s
+	}
+	const suffix = "...(truncated)"
+	cut := maxPRGateErrorBytes - len(suffix)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + suffix
 }
 
 func prGateThreadID(repo string, prNumber int) string {
