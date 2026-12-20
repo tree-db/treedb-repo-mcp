@@ -1192,7 +1192,7 @@ func TestHandleMessageStream_TwoStreamsWaitOnProvisionalClaimAndDoNotSkipRollbac
 	defer cancel1()
 	defer cancel2()
 
-	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&deliver_unread=false&after_id=" + seed.ID
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&after_id=" + seed.ID
 	req1 := httptest.NewRequest(http.MethodGet, url, nil).WithContext(ctx1)
 	req2 := httptest.NewRequest(http.MethodGet, url, nil).WithContext(ctx2)
 
@@ -2178,5 +2178,190 @@ func TestHandleMessageStream_PublishesDuringConnectedFlush(t *testing.T) {
 	}
 	if len(got) != 1 || got[0] != msgDuringConn.ID {
 		t.Fatalf("expected [%s] published during connected flush to be delivered, got %v", msgDuringConn.ID, got)
+	}
+}
+
+func TestHandleMessageStream_LiveOnlyDoesNotReplayRolledBackPreExistingClaim(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-liveonly-rb"
+	const sessID = "session-sse-liveonly-rb-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	preExisting, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-lo", ToAgentID: agentID, Repo: repo, Subject: "pre-existing", Body: "pre",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage preExisting: %v", err)
+	}
+	claimed, handle, err := svc.ClaimMessageForSession(ctx, agentID, sessID, preExisting.ID, "sse")
+	if err != nil || !claimed || handle == nil {
+		t.Fatalf("ClaimMessageForSession: c=%v h=%v err=%v", claimed, handle, err)
+	}
+
+	rw := &recordingFlushResponseWriter{}
+	sseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&deliver_unread=false"
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, url, nil).WithContext(sseCtx)) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for rw.flushCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if rw.flushCount() == 0 {
+		handle.Rollback()
+		t.Fatal("timed out waiting for SSE connected flush")
+	}
+
+	// Roll back the pre-existing claim after the live-only stream connected.
+	handle.Rollback()
+	time.Sleep(60 * time.Millisecond)
+	if got := rw.ids(); len(got) != 0 {
+		cancel()
+		<-done
+		t.Fatalf("expected live-only stream NOT to replay rolled-back pre-existing %s, got %v", preExisting.ID, got)
+	}
+
+	// Subsequent live message MUST still be delivered.
+	live, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-lo", ToAgentID: agentID, Repo: repo, Subject: "live", Body: "live",
+	})
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("SendMessage live: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for len(rw.ids()) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := rw.ids()
+	cancel()
+	<-done
+	if len(got) != 1 || got[0] != live.ID {
+		t.Fatalf("expected only live [%s], got %v", live.ID, got)
+	}
+}
+
+func TestHandleMessageStream_DrainsPastPageOfClaimedMessages(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-skip50"
+	const sessID = "session-sse-skip50-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	seed, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-s50", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	if _, err := svc.AckMessages(ctx, coord.AckInput{AgentID: agentID, SessionID: sessID, MessageIDs: []string{seed.ID}}); err != nil {
+		t.Fatalf("AckMessages seed: %v", err)
+	}
+
+	const total = 52
+	msgs := make([]coord.MessageRecord, 0, total)
+	for i := 0; i < total; i++ {
+		m, mErr := svc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "sender-s50", ToAgentID: agentID, Repo: repo, Subject: "m", Body: "m",
+		})
+		if mErr != nil {
+			t.Fatalf("SendMessage %d: %v", i, mErr)
+		}
+		msgs = append(msgs, m)
+	}
+
+	var mu sync.Mutex
+	header := make(http.Header)
+	var buf strings.Builder
+	var eventIDs []string
+	blockedOnce := false
+	enteredCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+
+	rw := &dynamicFlushRW{
+		headerFn:      func() http.Header { return header },
+		writeHeaderFn: func(int) {},
+		writeFn: func(p []byte) (int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return buf.Write(p)
+		},
+		flushFn: func() error {
+			mu.Lock()
+			raw := buf.String()
+			shouldBlock := false
+			if strings.Contains(raw, "event: message") {
+				if !blockedOnce {
+					blockedOnce = true
+					shouldBlock = true
+				}
+				var ids []string
+				for _, line := range strings.Split(raw, "\n") {
+					if strings.HasPrefix(line, "id: ") {
+						ids = append(ids, strings.TrimSpace(strings.TrimPrefix(line, "id: ")))
+					}
+				}
+				eventIDs = ids
+			}
+			mu.Unlock()
+			if shouldBlock {
+				close(enteredCh)
+				<-releaseCh
+			}
+			return nil
+		},
+	}
+	getIDs := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(eventIDs))
+		copy(out, eventIDs)
+		return out
+	}
+
+	sseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&after_id=" + seed.ID
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, url, nil).WithContext(sseCtx)) }()
+
+	select {
+	case <-enteredCh:
+	case <-time.After(2 * time.Second):
+		close(releaseCh)
+		t.Fatal("timed out waiting for Flush of first message")
+	}
+
+	// Competing consumer acks msgs[1..50] while msgs[0] is blocked in Flush().
+	ackIDs := make([]string, 0, 50)
+	for i := 1; i <= 50; i++ {
+		ackIDs = append(ackIDs, msgs[i].ID)
+	}
+	if _, err := svc.AckMessages(ctx, coord.AckInput{AgentID: agentID, SessionID: sessID, MessageIDs: ackIDs}); err != nil {
+		close(releaseCh)
+		t.Fatalf("AckMessages competing batch: %v", err)
+	}
+	close(releaseCh)
+
+	deadline := time.Now().Add(4 * time.Second)
+	for len(getIDs()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := getIDs()
+	cancel()
+	<-done
+	want := []string{msgs[0].ID, msgs[51].ID}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("expected [%s %s] after draining past 50 claimed/acked messages, got %v", want[0], want[1], got)
 	}
 }

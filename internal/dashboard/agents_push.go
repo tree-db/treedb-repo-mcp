@@ -198,22 +198,11 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 	}
 	deliverUnread := !strings.EqualFold(q.Get("deliver_unread"), "false")
 	initialCursorReplay := deliverUnread && lastEventID != ""
+	cursor := coordSvc.MessageCursor()
 	connectAfterID := ""
 	if !deliverUnread {
-		unreadOnly := true
-		if snap, snapErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
-			AgentID:          agentID,
-			SessionID:        sessionID,
-			Repo:             repo,
-			UnreadOnly:       &unreadOnly,
-			UndeliveredOnly:  true,
-			IncludeEmptyRepo: true,
-			Limit:            1,
-		}); snapErr == nil && len(snap.Messages) > 0 {
-			connectAfterID = snap.Messages[0].ID
-		}
+		connectAfterID = cursor
 	}
-	cursor := coordSvc.MessageCursor()
 	sub, unsub, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
 		AgentID:            agentID,
 		Transport:          transport,
@@ -362,7 +351,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 					scanAfterID = effectiveScanAfter()
 					continue
 				}
-				if minID != "" && pageLastID > scanAfterID {
+				if pageLastID > scanAfterID {
 					scanAfterID = pageLastID
 					continue
 				}
