@@ -81,3 +81,22 @@ func TestGitHubQuotaGovernor_AdaptiveStatesAndReserveFloor(t *testing.T) {
 		t.Fatal("expected backoff cleared after reset")
 	}
 }
+
+func TestGitHubQuotaGovernor_ZeroRemainingOn200ActivatesBackoff(t *testing.T) {
+	now := time.Date(2026, 12, 20, 3, 0, 0, 0, time.UTC)
+	resetAt := now.Add(10 * time.Minute)
+	gov := NewGitHubQuotaGovernor()
+	gov.nowFn = func() time.Time { return now }
+
+	h := make(http.Header)
+	h.Set("X-RateLimit-Resource", "core")
+	h.Set("X-RateLimit-Limit", "5000")
+	h.Set("X-RateLimit-Remaining", "0")
+	h.Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+	gov.Observe(http.StatusOK, h, "")
+
+	until, limited := gov.BackoffUntil()
+	if !limited || !until.Equal(resetAt.Add(2*time.Second)) {
+		t.Fatalf("expected proactive backoff on 200 remaining=0, got limited=%v until=%v", limited, until)
+	}
+}

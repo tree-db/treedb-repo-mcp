@@ -283,6 +283,7 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 		InvariantMatcher:  invariantMatcher,
 		Runner:            runner,
 		Poster:            poster,
+		QuotaGovernor:     m.autoReviewQuotaGovernor(),
 		Logf:              m.logf,
 	})
 	if err != nil {
@@ -814,8 +815,13 @@ func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg co
 	}
 	var hits []searchHit
 	seenHit := make(map[string]struct{}, 64)
+	gov := m.autoReviewQuotaGovernor()
 	for page := 1; page <= maxPages; page++ {
 		if ctx.Err() != nil {
+			break
+		}
+		if allowed, reason := gov.AllowBackgroundPoll(); !allowed {
+			m.logf("[auto-review] stopping org discovery (%s) page %d: %s", org, page, reason)
 			break
 		}
 		searchURL := fmt.Sprintf("%s/search/issues?q=%s&sort=updated&order=desc&per_page=%d&page=%d", apiBase, q, perPage, page)
@@ -897,6 +903,10 @@ func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg co
 			}
 		}
 		if !fromCache {
+			if allowed, reason := gov.AllowBackgroundPoll(); !allowed {
+				m.logf("[auto-review] stopping org discovery (%s) hydration: %s", org, reason)
+				break
+			}
 			var err error
 			cand, _, err = m.hydrateGitHubPR(ctx, h.repo, h.prNumber)
 			if err != nil {
