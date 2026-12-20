@@ -1668,12 +1668,11 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 				if st.UnresolvedThreadsIncomplete && st.UnresolvedThreads == 0 && entry.lastState.UnresolvedThreads > 0 {
 					st.UnresolvedThreads = entry.lastState.UnresolvedThreads
 				}
-				if st.ChecksIncomplete && entry.lastState.HeadSHA != "" && entry.lastState.HeadSHA == st.HeadSHA &&
-					len(st.FailedChecks) == 0 && len(st.PendingChecks) == 0 &&
-					(len(entry.lastState.FailedChecks) > 0 || len(entry.lastState.PendingChecks) > 0) {
-					st.FailedChecks = append([]string(nil), entry.lastState.FailedChecks...)
-					st.PendingChecks = append([]string(nil), entry.lastState.PendingChecks...)
-					if st.RollupState == "" || st.RollupState == "NONE" {
+				if st.ChecksIncomplete && entry.lastState.HeadSHA != "" && entry.lastState.HeadSHA == st.HeadSHA {
+					st.FailedChecks = unionSortedChecks(entry.lastState.FailedChecks, st.FailedChecks)
+					st.PendingChecks = unionSortedChecks(entry.lastState.PendingChecks, st.PendingChecks)
+					if (st.RollupState == "" || st.RollupState == "NONE") &&
+						entry.lastState.RollupState != "" && entry.lastState.RollupState != "NONE" {
 						st.RollupState = entry.lastState.RollupState
 					}
 				}
@@ -2401,14 +2400,14 @@ func (w *PRGateWatcher) executeBatchQuery(
 			if pageRL.observed {
 				res.rl = pageRL
 			}
+			if cHead != "" {
+				states[i].CodexReviewState = cState
+				states[i].CodexReviewHeadSHA = cHead
+			}
 			if pageErr != nil {
 				states[i].CodexReviewStateIncomplete = true
 				res.failedTargets[p.target.key] = pageErr.Error()
 				continue
-			}
-			if cHead != "" {
-				states[i].CodexReviewState = cState
-				states[i].CodexReviewHeadSHA = cHead
 			}
 			states[i].CodexReviewStateIncomplete = incomplete
 			if p.commentsHasTotal {
@@ -2462,6 +2461,24 @@ type prGateNodePageState struct {
 	comments          []prGateComment
 	pendingSet        map[string]struct{}
 	failedSet         map[string]struct{}
+}
+
+func unionSortedChecks(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	m := make(map[string]struct{}, len(a)+len(b))
+	for _, s := range a {
+		if s != "" {
+			m[s] = struct{}{}
+		}
+	}
+	for _, s := range b {
+		if s != "" {
+			m[s] = struct{}{}
+		}
+	}
+	return sortedSetKeys(m)
 }
 
 func sortedSetKeys(m map[string]struct{}) []string {

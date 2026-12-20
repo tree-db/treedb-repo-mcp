@@ -5572,3 +5572,273 @@ func TestPRGateWatcher_IncompleteCommitsOnNewHeadDoesNotInheritOldChecks(t *test
 		t.Fatalf("must NOT inherit headA's failed check/rollup onto headB state, got %+v", payload.State)
 	}
 }
+
+func TestPRGateWatcher_PartialChecksPageUnionsPriorSameHeadChecks(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	head := "cccccccccccccccccccccccccccccccccccccccc"
+	var partial atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "after: $cursor") {
+			http.Error(w, "check page 2 boom", http.StatusInternalServerError)
+			return
+		}
+		if !partial.Load() {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     1015,
+							"state":      "OPEN",
+							"headRefOid": head,
+							"commits": map[string]any{
+								"nodes": []map[string]any{
+									{
+										"commit": map[string]any{
+											"oid": head,
+											"statusCheckRollup": map[string]any{
+												"state": "FAILURE",
+												"contexts": map[string]any{
+													"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+													"nodes": []map[string]any{
+														{"__typename": "CheckRun", "name": "ci/known-fail", "status": "COMPLETED", "conclusion": "FAILURE"},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		// Poll 2: page 1 has a pending check (ci/new-pend), page 2 fails where ci/known-fail lived.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1015,
+						"state":      "OPEN",
+						"headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{
+								{
+									"commit": map[string]any{
+										"oid": head,
+										"statusCheckRollup": map[string]any{
+											"state": "PENDING",
+											"contexts": map[string]any{
+												"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "ck-1"},
+												"nodes": []map[string]any{
+													{"__typename": "CheckRun", "name": "ci/new-pend", "status": "IN_PROGRESS", "conclusion": ""},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var gotBody string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		gotBody = body
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1015, AgentID: "agent-un", SessionID: "session-un-0001"})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	partial.Store(true)
+	_ = w.PollOnce(ctx)
+
+	if strings.Contains(gotBody, "failed_check_removed") {
+		t.Fatalf("must NOT emit false failed_check_removed on partial check page failure, got %q", gotBody)
+	}
+	if !strings.Contains(gotBody, "pending_check_added:ci/new-pend") || !strings.Contains(gotBody, `"ci/known-fail"`) || !strings.Contains(gotBody, `"checks_incomplete":true`) {
+		t.Fatalf("expected unioned checks with ci/known-fail + ci/new-pend and checks_incomplete=true, got %q", gotBody)
+	}
+}
+
+func TestPRGateWatcher_EarlierCommentMarkerAppliedDespiteLaterPageError(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	head := "dddddddddddddddddddddddddddddddddddddddd"
+	var call atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "before: $cursor") {
+			if call.Add(1) == 1 {
+				// Earlier page 1 contains valid findings marker and indicates another earlier page.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"pullRequest": map[string]any{
+								"comments": map[string]any{
+									"pageInfo": map[string]any{"hasPreviousPage": true, "startCursor": "cur-2"},
+									"nodes": []map[string]any{
+										{
+											"id":        "c-f",
+											"author":    map[string]any{"login": "chatgpt-codex-connector[bot]"},
+											"body":      `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"` + head + `","status":"completed","has_any_findings":true,"has_unresolved_findings":true}} -->`,
+											"createdAt": "2026-12-20T10:00:00Z",
+											"updatedAt": "2026-12-20T10:00:00Z",
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+				return
+			}
+			// Earlier page 2 fails.
+			http.Error(w, "comments page 2 boom", http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1016,
+						"state":      "OPEN",
+						"headRefOid": head,
+						"comments": map[string]any{
+							"totalCount": 90,
+							"pageInfo":   map[string]any{"hasPreviousPage": true, "startCursor": "cur-1"},
+							"nodes":      []any{},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1016, AgentID: "agent-cm", SessionID: "session-cm-0001"})
+
+	if err := w.PollOnce(ctx); err == nil {
+		t.Fatal("expected partial error when comment page 2 failed")
+	}
+	st, _ := w.Status("tree-db/treedb-repo-mcp", 1016)
+	if st.Watch == nil || st.Watch.LastState == nil || st.Watch.LastState.CodexReviewState != "findings" || !st.Watch.LastState.CodexReviewStateIncomplete {
+		t.Fatalf("expected findings marker preserved alongside codex_review_state_incomplete=true, got %+v", st.Watch)
+	}
+}
+
+func TestPRGateWatcher_SuccessRollupPreservedOnFieldErrorWithEmptyChecks(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	head := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	var errPoll atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if errPoll.Load() {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errors": []map[string]any{
+					{"message": "commits transient error", "path": []string{"r0", "p0", "commits"}},
+				},
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{
+							"number":     1017,
+							"state":      "MERGED",
+							"headRefOid": head,
+							"commits":    nil,
+						},
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1017,
+						"state":      "OPEN",
+						"headRefOid": head,
+						"commits": map[string]any{
+							"nodes": []map[string]any{
+								{
+									"commit": map[string]any{
+										"oid": head,
+										"statusCheckRollup": map[string]any{
+											"state": "SUCCESS",
+											"contexts": map[string]any{
+												"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+												"nodes":    []any{},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var gotBody string
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, body string) error {
+		gotBody = body
+		return nil
+	}
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1017, AgentID: "agent-sr", SessionID: "session-sr-0001"})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	errPoll.Store(true)
+	_ = w.PollOnce(ctx)
+
+	if strings.Contains(gotBody, "rollup_changed:") {
+		t.Fatalf("must NOT emit spurious rollup_changed when preserving same-head SUCCESS rollup, got %q", gotBody)
+	}
+	if !strings.Contains(gotBody, `"rollup_state":"SUCCESS"`) || !strings.Contains(gotBody, `"checks_incomplete":true`) {
+		t.Fatalf("expected SUCCESS rollup preserved with checks_incomplete=true, got %q", gotBody)
+	}
+}
