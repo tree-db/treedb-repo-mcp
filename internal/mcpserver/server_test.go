@@ -3,8 +3,6 @@ package mcpserver_test
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1506,7 +1504,7 @@ func TestAutoStartDaemonHelper(t *testing.T) {
 
 func findAutoStartLogs(t *testing.T, dir, sockBase string) []string {
 	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(dir, sockBase+"-*.autostart.log"))
+	matches, err := filepath.Glob(filepath.Join(dir, "."+sockBase+".autostart.log"))
 	if err != nil {
 		t.Fatalf("glob logs for %s: %v", sockBase, err)
 	}
@@ -1928,7 +1926,7 @@ func TestRunStdioProxy_ConcurrentAutoStartSymlinkAlias(t *testing.T) {
 	if len(spawns) != 1 {
 		t.Fatalf("expected exactly 1 daemon spawn across real/symlink paths, got %d (%v)", len(spawns), spawns)
 	}
-	locks, err := filepath.Glob(filepath.Join(realDir, "daemon.sock-*.autostart.lock"))
+	locks, err := filepath.Glob(filepath.Join(realDir, ".daemon.sock.autostart.lock"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1963,9 +1961,7 @@ func TestRunStdioProxy_ConcurrentNoAutoStartProbesReadyDaemon(t *testing.T) {
 
 	// Create the exact sibling lock file for sockPath (initially unlocked).
 	canon := config.CanonicalPath(sockPath)
-	base := filepath.Base(canon)
-	sum := sha256.Sum256([]byte(base))
-	lockPath := filepath.Join(filepath.Dir(canon), base+"-"+hex.EncodeToString(sum[:6])+".autostart.lock")
+	lockPath := filepath.Join(filepath.Dir(canon), "."+filepath.Base(canon)+".autostart.lock")
 	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -2150,7 +2146,7 @@ func TestRunStdioProxy_ConcurrentAutoStartSymlinkAncestorMissingDir(t *testing.T
 		t.Fatalf("expected exactly 1 daemon spawn across symlink ancestor with missing dirs, got %d (%v)", len(spawns), spawns)
 	}
 	leafDir := filepath.Join(realDir, "missing", "sub")
-	locks, err := filepath.Glob(filepath.Join(leafDir, "daemon.sock-*.autostart.lock"))
+	locks, err := filepath.Glob(filepath.Join(leafDir, ".daemon.sock.autostart.lock"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2171,9 +2167,7 @@ func TestRunStdioProxy_LockOpenFailureFailsClosed(t *testing.T) {
 
 		sockPath := filepath.Join(dir, "daemon.sock")
 		canon := config.CanonicalPath(sockPath)
-		base := filepath.Base(canon)
-		sum := sha256.Sum256([]byte(base))
-		lockPath := filepath.Join(filepath.Dir(canon), base+"-"+hex.EncodeToString(sum[:6])+".autostart.lock")
+		lockPath := filepath.Join(filepath.Dir(canon), "."+filepath.Base(canon)+".autostart.lock")
 		setup(lockPath)
 
 		sentinel := filepath.Join(dir, "spawned.txt")
@@ -2336,9 +2330,7 @@ func TestRunStdioProxy_CanceledBeforeLockSkipsStaleLogTail(t *testing.T) {
 
 	sockPath := filepath.Join(dir, "daemon.sock")
 	canon := config.CanonicalPath(sockPath)
-	base := filepath.Base(canon)
-	sum := sha256.Sum256([]byte(base))
-	logPath := filepath.Join(filepath.Dir(canon), base+"-"+hex.EncodeToString(sum[:6])+".autostart.log")
+	logPath := filepath.Join(filepath.Dir(canon), "."+filepath.Base(canon)+".autostart.log")
 	const stale = "stale boom from earlier run\n"
 	if err := os.WriteFile(logPath, []byte(stale), 0o600); err != nil {
 		t.Fatal(err)

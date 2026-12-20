@@ -505,8 +505,8 @@ func TestEnsureDaemonSocket_LogPathnameSwappedDuringStartupReadsRetainedFD(t *te
 func TestDaemonAutoStartBasePath_HashesBasenameOnly(t *testing.T) {
 	p1 := daemonAutoStartBasePath("/data/run/daemon.sock")
 	p2 := daemonAutoStartBasePath("/mnt/run/daemon.sock")
-	if filepath.Base(p1) != filepath.Base(p2) {
-		t.Fatalf("expected identical sibling basenames across bind-mount aliases: %q vs %q", filepath.Base(p1), filepath.Base(p2))
+	if filepath.Base(p1) != filepath.Base(p2) || filepath.Base(p1) != ".daemon.sock" {
+		t.Fatalf("expected identical unhashed sibling basenames across bind-mount aliases: %q vs %q", filepath.Base(p1), filepath.Base(p2))
 	}
 	if filepath.Dir(p1) != "/data/run" || filepath.Dir(p2) != "/mnt/run" {
 		t.Fatalf("expected sibling paths in each socket's canonical dir: %q, %q", p1, p2)
@@ -516,5 +516,44 @@ func TestDaemonAutoStartBasePath_HashesBasenameOnly(t *testing.T) {
 	}
 	if filepath.Base(daemonAutoStartLockPath("/data/run/daemon.alpha")) == filepath.Base(daemonAutoStartLockPath("/data/run/daemon.beta")) {
 		t.Fatal("expected distinct lock basenames for sockets sharing a stem")
+	}
+
+	// Long basenames (>239 bytes) fall back to a case-folded hash within NAME_MAX=255.
+	longLower := "/data/run/" + strings.Repeat("a", 245) + ".sock"
+	longUpper := "/data/run/" + strings.Repeat("A", 245) + ".sock"
+	lockLower := daemonAutoStartLockPath(longLower)
+	lockUpper := daemonAutoStartLockPath(longUpper)
+	if lockLower != lockUpper {
+		t.Fatalf("expected case-folded hash match for long basenames: %q vs %q", lockLower, lockUpper)
+	}
+	if len(filepath.Base(lockLower)) > 255 {
+		t.Fatalf("expected lock basename <= 255 bytes, got %d", len(filepath.Base(lockLower)))
+	}
+
+	// On case-insensitive filesystems (e.g. default macOS APFS), daemon.sock and
+	// DAEMON.sock must resolve to the exact same lock and log inode.
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "caseprobe")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "CASEPROBE")); err != nil {
+		return // case-sensitive filesystem
+	}
+	lowerLock := daemonAutoStartLockPath(filepath.Join(dir, "daemon.sock"))
+	upperLock := daemonAutoStartLockPath(filepath.Join(dir, "DAEMON.sock"))
+	if err := os.WriteFile(lowerLock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi1, err := os.Stat(lowerLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi2, err := os.Stat(upperLock)
+	if err != nil {
+		t.Fatalf("expected case-insensitive lock alias to exist: %v", err)
+	}
+	if !os.SameFile(fi1, fi2) {
+		t.Fatalf("expected daemon.sock and DAEMON.sock locks to share inode (%q vs %q)", lowerLock, upperLock)
 	}
 }
