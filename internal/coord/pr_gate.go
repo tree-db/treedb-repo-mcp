@@ -720,7 +720,17 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 			terminal:     false,
 		}
 		if item, ok := w.pendingByKey[pk]; ok && (item.subGen == 0 || item.subGen == entry.subGens[sk]) {
-			item.expiresAt = exp
+			if sk.sessionLower != "" {
+				var maxSubExp int64
+				for osk, osub := range entry.subscribers {
+					if osk.sessionLower == sk.sessionLower && osub.ExpiresAt > maxSubExp {
+						maxSubExp = osub.ExpiresAt
+					}
+				}
+				item.expiresAt = maxSubExp
+			} else {
+				item.expiresAt = exp
+			}
 			w.pendingByKey[pk] = item
 		}
 	}
@@ -1129,13 +1139,22 @@ func (w *PRGateWatcher) deliveryKey(item prGatePendingItem) prGateDeliveryKey {
 
 func (w *PRGateWatcher) isActiveNonterminalSubLocked(item prGatePendingItem) bool {
 	entry, ok := w.watches[item.key]
+	sessLow := strings.ToLower(item.sub.SessionID)
+	sk := prGateSubscriberKey{
+		agentLower:   strings.ToLower(item.sub.AgentID),
+		sessionLower: sessLow,
+	}
 	if item.terminal {
 		if !ok {
 			return true
 		}
-		sk := prGateSubscriberKey{
-			agentLower:   strings.ToLower(item.sub.AgentID),
-			sessionLower: strings.ToLower(item.sub.SessionID),
+		if sessLow != "" {
+			for osk, curGen := range entry.subGens {
+				if osk.sessionLower == sessLow && curGen > item.subGen {
+					return false
+				}
+			}
+			return true
 		}
 		if curGen, exists := entry.subGens[sk]; exists && curGen > item.subGen {
 			return false
@@ -1145,15 +1164,21 @@ func (w *PRGateWatcher) isActiveNonterminalSubLocked(item prGatePendingItem) boo
 	if !ok {
 		return false
 	}
-	sk := prGateSubscriberKey{
-		agentLower:   strings.ToLower(item.sub.AgentID),
-		sessionLower: strings.ToLower(item.sub.SessionID),
+	if curGen, exists := entry.subGens[sk]; exists {
+		if item.subGen == 0 || curGen == item.subGen {
+			return true
+		}
 	}
-	curGen, ok := entry.subGens[sk]
-	if !ok {
-		return false
+	if sessLow != "" {
+		// A shared canonical-session retry stays eligible while any other
+		// active alias still holds (watchKey, sessionLower).
+		for osk := range entry.subscribers {
+			if osk.sessionLower == sessLow && osk != sk {
+				return true
+			}
+		}
 	}
-	return item.subGen == 0 || curGen == item.subGen
+	return false
 }
 
 func (w *PRGateWatcher) isSupersededItem(item prGatePendingItem) bool {
@@ -1261,6 +1286,13 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 	seq := w.stateSeq
 	reasonsKey := strings.Join(reasons, "|")
 	out := make([]prGatePendingItem, 0, len(subs))
+	maxExpBySess := make(map[string]int64, len(subs))
+	for _, sub := range subs {
+		sessLow := strings.ToLower(strings.TrimSpace(sub.SessionID))
+		if sessLow != "" && sub.ExpiresAt > maxExpBySess[sessLow] {
+			maxExpBySess[sessLow] = sub.ExpiresAt
+		}
+	}
 	seenSess := make(map[string]struct{}, len(subs))
 	for _, sub := range subs {
 		sessLow := strings.ToLower(strings.TrimSpace(sub.SessionID))
@@ -1275,6 +1307,9 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 			sessionLower: sessLow,
 		}
 		exp := sub.ExpiresAt
+		if sessLow != "" && maxExpBySess[sessLow] > exp {
+			exp = maxExpBySess[sessLow]
+		}
 		if terminal && exp < nowUnix+DefaultPRGateTTLSec {
 			exp = nowUnix + DefaultPRGateTTLSec
 		}
@@ -1306,12 +1341,29 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 	for _, item := range w.pendingByKey {
 		if !item.terminal {
 			if entry, ok := w.watches[item.key]; ok {
-				sk := prGateSubscriberKey{
-					agentLower:   strings.ToLower(item.sub.AgentID),
-					sessionLower: strings.ToLower(item.sub.SessionID),
-				}
-				if sub, subOK := entry.subscribers[sk]; subOK && (item.subGen == 0 || entry.subGens[sk] == item.subGen) {
-					item.expiresAt = sub.ExpiresAt
+				sessLow := strings.ToLower(item.sub.SessionID)
+				if sessLow != "" {
+					var maxSubExp int64
+					found := false
+					for osk, osub := range entry.subscribers {
+						if osk.sessionLower == sessLow {
+							found = true
+							if osub.ExpiresAt > maxSubExp {
+								maxSubExp = osub.ExpiresAt
+							}
+						}
+					}
+					if found {
+						item.expiresAt = maxSubExp
+					}
+				} else {
+					sk := prGateSubscriberKey{
+						agentLower:   strings.ToLower(item.sub.AgentID),
+						sessionLower: "",
+					}
+					if sub, subOK := entry.subscribers[sk]; subOK && (item.subGen == 0 || entry.subGens[sk] == item.subGen) {
+						item.expiresAt = sub.ExpiresAt
+					}
 				}
 			}
 		}
@@ -2113,6 +2165,9 @@ func (w *PRGateWatcher) executeBatchQuery(
 			if !w.canContinuePagination(res.rl) {
 				states[i].UnresolvedThreadsIncomplete = true
 				res.failedTargets[p.target.key] = "pagination stopped: graphql quota exhausted or backoff active"
+				if res.firstSkippedKey == "" {
+					res.firstSkippedKey = p.target.key
+				}
 				continue
 			}
 			extra, pageRL, incomplete, pageErr := w.fetchRemainingReviewThreads(ctx, endpoint, client, token, gov, p.target, p.threadsCursor)
@@ -2137,6 +2192,9 @@ func (w *PRGateWatcher) executeBatchQuery(
 			if !w.canContinuePagination(res.rl) {
 				states[i].ChecksIncomplete = true
 				res.failedTargets[p.target.key] = "pagination stopped: graphql quota exhausted or backoff active"
+				if res.firstSkippedKey == "" {
+					res.firstSkippedKey = p.target.key
+				}
 				continue
 			}
 			pageRL, incomplete, pageErr := w.fetchRemainingCheckContexts(ctx, endpoint, client, token, gov, p.target, states[i].HeadSHA, p.checksCursor, p.pendingSet, p.failedSet)
@@ -2171,6 +2229,9 @@ func (w *PRGateWatcher) executeBatchQuery(
 			if !w.canContinuePagination(res.rl) {
 				states[i].CodexReviewStateIncomplete = true
 				res.failedTargets[p.target.key] = "pagination stopped: graphql quota exhausted or backoff active"
+				if res.firstSkippedKey == "" {
+					res.firstSkippedKey = p.target.key
+				}
 				continue
 			}
 			cState, cHead, pageRL, incomplete, pageErr := w.fetchEarlierCodexReviewComment(

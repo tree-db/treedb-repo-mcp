@@ -4530,3 +4530,181 @@ func TestPRGateWatcher_OversizedSplitRightSkippedSetsNextPollKey(t *testing.T) {
 		t.Fatalf("expected recovery poll to start at skipped right child [2 1], got %v", got)
 	}
 }
+
+func TestPRGateWatcher_PaginationQuotaStopSetsNextPollKey(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 20, 9, 43, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var orderMu sync.Mutex
+	var order []int
+	var phase atomic.Int32
+	phase.Store(1)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		nowMu.Lock()
+		resetAt := curNow.Add(10 * time.Minute)
+		nowMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "after: $cursor") {
+			// PR #1 continuation exhausts quota so PR #2 pagination is skipped.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"limit": 5000, "remaining": 0, "resetAt": resetAt.Format(time.RFC3339)},
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"reviewThreads": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+								"nodes":    []map[string]any{},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		if phase.Load() == 2 {
+			prNum := 1
+			if strings.Contains(req.Query, "pullRequest(number: 2)") {
+				prNum = 2
+			}
+			orderMu.Lock()
+			order = append(order, prNum)
+			orderMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"limit": 5000, "remaining": 4999, "resetAt": resetAt.Format(time.RFC3339)},
+					"r0": map[string]any{
+						"p0": map[string]any{"number": prNum, "state": "OPEN", "headRefOid": "1111111111111111111111111111111111111111"},
+					},
+				},
+			})
+			return
+		}
+		// Phase 1 batch: both PR #1 and PR #2 have paginated reviewThreads.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"rateLimit": map[string]any{"limit": 5000, "remaining": 4999, "resetAt": resetAt.Format(time.RFC3339)},
+				"r0": map[string]any{
+					"p0": map[string]any{
+						"number":     1,
+						"state":      "OPEN",
+						"headRefOid": "1111111111111111111111111111111111111111",
+						"reviewThreads": map[string]any{
+							"totalCount": 101,
+							"pageInfo":   map[string]any{"hasNextPage": true, "endCursor": "c1"},
+							"nodes":      []map[string]any{},
+						},
+					},
+					"p1": map[string]any{
+						"number":     2,
+						"state":      "OPEN",
+						"headRefOid": "2222222222222222222222222222222222222222",
+						"reviewThreads": map[string]any{
+							"totalCount": 101,
+							"pageInfo":   map[string]any{"hasNextPage": true, "endCursor": "c2"},
+							"nodes":      []map[string]any{},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "test-token",
+		HTTPClient: ts.Client(),
+		ChunkSize:  10,
+		NowFn:      nowFn,
+	})
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 1, AgentID: "agent-pg", SessionID: "session-pg-0001"})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 2, AgentID: "agent-pg", SessionID: "session-pg-0001"})
+
+	_ = w.PollOnce(ctx)
+	w.mu.Lock()
+	nextKey := w.nextPollKey
+	w.mu.Unlock()
+	if nextKey != "tree-db/treedb-repo-mcp#2" {
+		t.Fatalf("expected nextPollKey set to skipped paginated PR #2, got %q", nextKey)
+	}
+
+	nowMu.Lock()
+	curNow = curNow.Add(11 * time.Minute)
+	nowMu.Unlock()
+	phase.Store(2)
+	w.Configure(PRGateConfig{ChunkSize: 1})
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	orderMu.Lock()
+	got := append([]int(nil), order...)
+	orderMu.Unlock()
+	if len(got) != 2 || got[0] != 2 || got[1] != 1 {
+		t.Fatalf("expected recovery poll order [2 1], got %v", got)
+	}
+}
+
+func TestPRGateWatcher_SharedSessionRetrySurvivesOriginatingAliasUnwatch(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	var delivered atomic.Int32
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, _ string) error {
+		if shouldFail.Load() {
+			return errors.New("transient notify failure")
+		}
+		delivered.Add(1)
+		return nil
+	}
+
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 997, AgentID: "alias-a", SessionID: "session-shared-0001", TTLSec: 600})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 997, AgentID: "alias-b", SessionID: "session-shared-0001", TTLSec: 3600})
+
+	now := time.Now().UTC()
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#997"]
+	subs := []PRGateSubscriber{
+		{AgentID: "alias-a", SessionID: "session-shared-0001", ExpiresAt: now.Unix() + 600},
+		{AgentID: "alias-b", SessionID: "session-shared-0001", ExpiresAt: now.Unix() + 3600},
+	}
+	items := w.makePendingItems(now, entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: entry.repo, PR: 997, State: "OPEN", RollupState: "FAILURE"}, subs, false)
+	w.mu.Unlock()
+	if len(items) != 1 || items[0].expiresAt != now.Unix()+3600 {
+		t.Fatalf("expected 1 deduplicated item with max expiresAt (+3600), got %+v", items)
+	}
+
+	// Attempt 1 fails -> queued.
+	w.deliverImmediate(ctx, items)
+
+	// Originating alias-a unwatches while alias-b still shares session-shared-0001.
+	if _, err := w.Unwatch(ctx, PRGateUnwatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 997, AgentID: "alias-a", SessionID: "session-shared-0001"}); err != nil {
+		t.Fatalf("Unwatch alias-a: %v", err)
+	}
+
+	// Recovery flush MUST still deliver to session-shared-0001 via alias-b!
+	shouldFail.Store(false)
+	w.flushPendingNotifications(ctx)
+	if delivered.Load() != 1 {
+		t.Fatalf("expected retry delivered via remaining alias-b sharing session, got %d", delivered.Load())
+	}
+}
