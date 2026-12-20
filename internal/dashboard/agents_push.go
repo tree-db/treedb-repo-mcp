@@ -317,7 +317,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 				SessionID:        sessionID,
 				Repo:             repo,
 				UnreadOnly:       &unreadOnly,
-				UndeliveredOnly:  !allowAlreadyDelivered,
+				UndeliveredOnly:  !passiveSSE && !allowAlreadyDelivered,
 				IncludeEmptyRepo: true,
 				OldestFirst:      true,
 				SkipUnreadCount:  true,

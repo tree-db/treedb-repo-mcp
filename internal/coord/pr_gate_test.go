@@ -17160,6 +17160,58 @@ func TestPRGateWatcher_NilCoordServiceRetriesInsteadOfDropping(t *testing.T) {
 	}
 }
 
+func TestReserveBatchAndClaim_SkipsExpiredMessageBetweenSnapshotAndReserve(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-exp-race"
+	const sessID = "session-exp-race-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-exp", ToAgentID: agentID, Repo: repo, Subject: "exp", Body: "expires-before-reserve",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	// Simulate message expiring on disk right between inbox snapshot and reservation.
+	expired := msg
+	expired.ExpiresAt = time.Now().UTC().Unix() - 10
+	raw, err := json.Marshal(expired)
+	if err != nil {
+		t.Fatalf("marshal expired: %v", err)
+	}
+	if _, err := doccodec.UpsertJSON(svc.msgCol, []byte(msg.ID), raw); err != nil {
+		t.Fatalf("UpsertJSON expired: %v", err)
+	}
+
+	// 1. reserveBatchForWait must skip the expired record.
+	reserved, handle, _, _, err := svc.reserveBatchForWait(ctx, agentID, sessID, "", 0, inFlightClaimFilter{}, []MessageRecord{msg}, "mcp-wait")
+	if err != nil {
+		t.Fatalf("reserveBatchForWait: %v", err)
+	}
+	if handle != nil {
+		handle.Rollback()
+	}
+	if len(reserved) != 0 {
+		t.Fatalf("expected reserveBatchForWait to skip expired message, got %d", len(reserved))
+	}
+
+	// 2. ClaimMessageForSession (claimMessageForSessionLocked) must skip the expired record.
+	claimed, claimHandle, err := svc.ClaimMessageForSession(ctx, agentID, sessID, msg.ID, "sse")
+	if err != nil {
+		t.Fatalf("ClaimMessageForSession: %v", err)
+	}
+	if claimHandle != nil {
+		claimHandle.Rollback()
+	}
+	if claimed {
+		t.Fatal("expected ClaimMessageForSession to skip expired message")
+	}
+}
+
 func TestPendingLiveDeliveredCap_SharedAcrossPRGateAndDeferredClaims(t *testing.T) {
 	svc, cleanup := openTestCoord(t)
 	defer cleanup()

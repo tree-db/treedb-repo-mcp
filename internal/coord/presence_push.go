@@ -3740,6 +3740,9 @@ func (s *Service) reserveBatchForWait(ctx context.Context, aid, sessionID, after
 		if DecodeMessageRecord(raw, &rec) != nil {
 			return nil, nil, nil, false, errors.New("coord: failed to decode message record")
 		}
+		if rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
+			continue
+		}
 		if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) || s.isPendingLiveDeliveredLocked(m.ID, canonSessionLower, aliasLowers, nowUnix) || !isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
 			continue
 		}
@@ -3947,6 +3950,9 @@ func (s *Service) claimMessageForSessionLocked(ctx context.Context, agentID, ses
 	var rec MessageRecord
 	if DecodeMessageRecord(raw, &rec) != nil {
 		return false, nil, nil, false, errors.New("coord: failed to decode message record")
+	}
+	if rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
+		return false, nil, nil, false, nil
 	}
 	if !isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
 		return false, nil, nil, false, nil

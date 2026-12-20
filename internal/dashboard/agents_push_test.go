@@ -2863,3 +2863,46 @@ func TestHandleMessageStream_BacklogWakeAfterSnapshotOverflow(t *testing.T) {
 		t.Fatalf("expected 33rd overflow message %s to arrive via BacklogWakeCh without further traffic", msg33.ID)
 	}
 }
+
+func TestHandleMessageStream_PassiveMCPSSEReplaysAlreadyDeliveredMessage(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-passive-indep"
+	const sessID = "session-passive-indep-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	msg, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-indep", ToAgentID: agentID, Repo: repo, Subject: "once", Body: "deliver-to-passive-too",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	// Active consumer claims and commits delivery BEFORE passive mcp-sse drains.
+	claimed, handle, err := svc.ClaimMessageForSession(ctx, agentID, sessID, msg.ID, "mcp-wait")
+	if err != nil || !claimed {
+		t.Fatalf("ClaimMessageForSession: claimed=%v err=%v", claimed, err)
+	}
+	handle.Commit()
+
+	rw := &recordingFlushResponseWriter{}
+	sseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&transport=mcp-sse"
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, url, nil).WithContext(sseCtx)) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(rw.ids()) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := rw.ids()
+	cancel()
+	<-done
+
+	if len(got) != 1 || got[0] != msg.ID {
+		t.Fatalf("expected passive mcp-sse to still emit already-delivered message [%s], got %v", msg.ID, got)
+	}
+}
