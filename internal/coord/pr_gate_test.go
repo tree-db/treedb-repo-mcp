@@ -9904,3 +9904,64 @@ func TestPRGateWatcher_WaiterAndPiggybackClaimExclusively(t *testing.T) {
 		t.Fatalf("WaitForMessages duplicated piggyback-claimed message %s", piggy[0].ID)
 	}
 }
+
+func TestWaitForMessages_SkipsDeliveredBeforeLimit(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-sdl-0001"
+	ctx := context.Background()
+
+	// Send two unread messages (older msg1, newer msg2) with no live waiters.
+	msg1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-sdl",
+		ToAgentID:   "agent-sdl",
+		Repo:        repo,
+		Subject:     "older",
+		Body:        "older body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-sdl",
+		ToAgentID:   "agent-sdl",
+		Repo:        repo,
+		Subject:     "newer",
+		Body:        "newer body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg2: %v", err)
+	}
+
+	// Deliver ONLY the newer message (msg2) via piggyback (leaving msg1 undelivered, both unread).
+	piggy := svc.PopPiggybackMessagesForSession(ctx, "agent-sdl", sessID, 1)
+	if len(piggy) != 1 || piggy[0].ID != msg2.ID {
+		t.Fatalf("expected piggyback(limit=1) to deliver newer msg2=%s, got %+v", msg2.ID, piggy)
+	}
+
+	// WaitForMessages(limit=1) MUST exclude delivered msg2 before applying limit
+	// and immediately return older undelivered msg1 without blocking to timeout.
+	start := time.Now()
+	wRes, err := svc.WaitForMessages(ctx, WaitMessagesOptions{
+		AgentID:       "agent-sdl",
+		SessionID:     sessID,
+		Repo:          repo,
+		Transport:     "mcp-wait",
+		Limit:         1,
+		MarkDelivered: true,
+		Timeout:       2 * time.Second,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("WaitForMessages: %v", err)
+	}
+	if wRes.TimedOut || len(wRes.Messages) != 1 || wRes.Messages[0].ID != msg1.ID {
+		t.Fatalf("expected immediate return of older undelivered msg1=%s, got %+v", msg1.ID, wRes)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("expected immediate return without waiting for timeout, took %s", elapsed)
+	}
+}

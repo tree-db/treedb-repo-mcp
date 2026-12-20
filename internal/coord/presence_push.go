@@ -2552,73 +2552,80 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 	defer unsub()
 
 	unreadOnly := true
-	inbox, err := s.Inbox(ctx, InboxOptions{
-		AgentID:    aid,
-		SessionID:  opts.SessionID,
-		Repo:       canonRepo,
-		ThreadID:   opts.ThreadID,
-		Priority:   opts.Priority,
-		UnreadOnly: &unreadOnly,
-		Limit:      limit,
-	})
-	if err == nil && len(inbox.Messages) > 0 {
+	undeliveredOnly := opts.MarkDelivered && !s.readOnly
+	for attempt := 0; attempt < 8; attempt++ {
+		inbox, err := s.Inbox(ctx, InboxOptions{
+			AgentID:         aid,
+			SessionID:       opts.SessionID,
+			Repo:            canonRepo,
+			ThreadID:        opts.ThreadID,
+			Priority:        opts.Priority,
+			UnreadOnly:      &unreadOnly,
+			UndeliveredOnly: undeliveredOnly,
+			Limit:           limit,
+		})
+		if err != nil || len(inbox.Messages) == 0 {
+			break
+		}
 		filtered := filterMessagesAfterID(inbox.Messages, opts.AfterID)
-		if len(filtered) > 0 {
-			// Because SubscribeMessages runs before Inbox, a message sent right
-			// after subscribing may already be persisted AND buffered on sub.Ch
-			// (SendMessage holds s.mu across insertDoc + broker.Publish). Drain
-			// sub.Ch non-blockingly so live pushes during setup report Pushed: true
-			// while pre-existing unread mail still reports Pushed: false.
-			var pushedIDs map[string]struct{}
-			for {
-				select {
-				case pushedMsg, open := <-sub.Ch:
-					if !open {
-						goto doneDrainInbox
-					}
-					if pushedIDs == nil {
-						pushedIDs = make(map[string]struct{})
-					}
-					pushedIDs[pushedMsg.ID] = struct{}{}
-				default:
+		if len(filtered) == 0 {
+			break
+		}
+		// Because SubscribeMessages runs before Inbox, a message sent right
+		// after subscribing may already be persisted AND buffered on sub.Ch
+		// (SendMessage holds s.mu across insertDoc + broker.Publish). Drain
+		// sub.Ch non-blockingly so live pushes during setup report Pushed: true
+		// while pre-existing unread mail still reports Pushed: false.
+		var pushedIDs map[string]struct{}
+		for {
+			select {
+			case pushedMsg, open := <-sub.Ch:
+				if !open {
 					goto doneDrainInbox
 				}
+				if pushedIDs == nil {
+					pushedIDs = make(map[string]struct{})
+				}
+				pushedIDs[pushedMsg.ID] = struct{}{}
+			default:
+				goto doneDrainInbox
 			}
-		doneDrainInbox:
-			pushed := false
-			if len(pushedIDs) > 0 {
-				for _, m := range filtered {
-					if _, ok := pushedIDs[m.ID]; ok {
-						pushed = true
-						break
-					}
+		}
+	doneDrainInbox:
+		pushed := false
+		if len(pushedIDs) > 0 {
+			for _, m := range filtered {
+				if _, ok := pushedIDs[m.ID]; ok {
+					pushed = true
+					break
 				}
 			}
-			if opts.MarkDelivered && !s.readOnly {
-				ids := make([]string, 0, len(filtered))
-				for _, m := range filtered {
-					ids = append(ids, m.ID)
-				}
-				claimed, _ := s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
-				if len(claimed) == 0 {
-					filtered = nil
-				} else {
-					exclusivelyClaimed := make([]MessageRecord, 0, len(claimed))
-					for _, m := range filtered {
-						if _, ok := claimed[m.ID]; ok {
-							exclusivelyClaimed = append(exclusivelyClaimed, m)
-						}
-					}
-					filtered = exclusivelyClaimed
+		}
+		if opts.MarkDelivered && !s.readOnly {
+			ids := make([]string, 0, len(filtered))
+			for _, m := range filtered {
+				ids = append(ids, m.ID)
+			}
+			claimed, _ := s.markDeliveredForSessionInternal(aid, opts.SessionID, ids, transport, true)
+			if len(claimed) == 0 {
+				// Another concurrent consumer claimed the returned batch between
+				// Inbox and claim; retry Inbox to pick up any older undelivered rows.
+				continue
+			}
+			exclusivelyClaimed := make([]MessageRecord, 0, len(claimed))
+			for _, m := range filtered {
+				if _, ok := claimed[m.ID]; ok {
+					exclusivelyClaimed = append(exclusivelyClaimed, m)
 				}
 			}
-			if len(filtered) > 0 {
-				return WaitMessagesResult{
-					AgentID:  aid,
-					Messages: filtered,
-					Pushed:   pushed,
-				}, nil
-			}
+			filtered = exclusivelyClaimed
+		}
+		if len(filtered) > 0 {
+			return WaitMessagesResult{
+				AgentID:  aid,
+				Messages: filtered,
+				Pushed:   pushed,
+			}, nil
 		}
 	}
 

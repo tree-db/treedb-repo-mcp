@@ -97,15 +97,16 @@ type MessageRecord struct {
 
 // InboxOptions filters agent_message(action="inbox").
 type InboxOptions struct {
-	AgentID        string `json:"agent_id"`
-	SessionID      string `json:"session_id,omitempty"`
-	Repo           string `json:"repo,omitempty"`
-	TaskRef        string `json:"task_ref,omitempty"`
-	ThreadID       string `json:"thread_id,omitempty"`
-	Priority       string `json:"priority,omitempty"`
-	UnreadOnly     *bool  `json:"unread_only,omitempty"` // default true
-	IncludeExpired bool   `json:"include_expired,omitempty"`
-	Limit          int    `json:"limit,omitempty"`
+	AgentID         string `json:"agent_id"`
+	SessionID       string `json:"session_id,omitempty"`
+	Repo            string `json:"repo,omitempty"`
+	TaskRef         string `json:"task_ref,omitempty"`
+	ThreadID        string `json:"thread_id,omitempty"`
+	Priority        string `json:"priority,omitempty"`
+	UnreadOnly      *bool  `json:"unread_only,omitempty"` // default true
+	UndeliveredOnly bool   `json:"undelivered_only,omitempty"`
+	IncludeExpired  bool   `json:"include_expired,omitempty"`
+	Limit           int    `json:"limit,omitempty"`
 }
 
 // InboxResponse is returned by Inbox.
@@ -1522,6 +1523,17 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 			return nil
 		})
 	}
+	var pendingDeliveredIDs map[string]struct{}
+	if opts.UndeliveredOnly && len(s.pendingLiveDelivered) > 0 {
+		for _, m := range candidates {
+			if s.isPendingLiveDeliveredLocked(m.ID, canonSessionLower, aliasLowers, nowUnix) {
+				if pendingDeliveredIDs == nil {
+					pendingDeliveredIDs = make(map[string]struct{})
+				}
+				pendingDeliveredIDs[m.ID] = struct{}{}
+			}
+		}
+	}
 	s.mu.RUnlock()
 	explicitReqSess := ""
 	if isCanonicalSessionID(opts.SessionID) {
@@ -1553,6 +1565,14 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 		}
 		if unreadOnly && !unread {
 			continue
+		}
+		if opts.UndeliveredOnly {
+			if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) {
+				continue
+			}
+			if _, pending := pendingDeliveredIDs[rec.ID]; pending {
+				continue
+			}
 		}
 		all = append(all, rec)
 	}
