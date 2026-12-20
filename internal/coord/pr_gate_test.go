@@ -2547,8 +2547,10 @@ func TestPRGateWatcher_PruneExpiredCleansSubGens(t *testing.T) {
 
 	w := NewPRGateWatcher(svc, PRGateConfig{NowFn: nowFn})
 	ctx := context.Background()
-	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 803, AgentID: "agent-short", SessionID: "session-short-0001", TTLSec: 60})
-	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 803, AgentID: "agent-long", SessionID: "session-long-0002", TTLSec: 600})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 803, AgentID: "agent-short", TTLSec: 60})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 803, AgentID: "agent-long", TTLSec: 600})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 803, AgentID: "agent-ss", SessionID: "session-short-0001", TTLSec: 60})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: "tree-db/treedb-repo-mcp", PR: 803, AgentID: "agent-sl", SessionID: "session-long-0002", TTLSec: 600})
 
 	nowMu.Lock()
 	curNow = curNow.Add(120 * time.Second)
@@ -2559,9 +2561,10 @@ func TestPRGateWatcher_PruneExpiredCleansSubGens(t *testing.T) {
 	entry := w.watches["tree-db/treedb-repo-mcp#803"]
 	subCount := len(entry.subscribers)
 	genCount := len(entry.subGens)
+	epochCount := len(entry.sessionEpochs)
 	w.mu.Unlock()
-	if subCount != 1 || genCount != 1 {
-		t.Fatalf("expected expired subGen pruned alongside subscriber, got subs=%d subGens=%d", subCount, genCount)
+	if subCount != 2 || genCount != 1 || epochCount != 1 {
+		t.Fatalf("expected expired subGen and sessionEpoch pruned alongside subscribers, got subs=%d subGens=%d sessionEpochs=%d", subCount, genCount, epochCount)
 	}
 }
 
@@ -8640,4 +8643,88 @@ func TestPRGateWatcher_TransientPostFlushProviderErrorDoesNotDuplicate(t *testin
 	if inbox.UnreadCount != 1 {
 		t.Fatalf("expected exactly 1 message persisted on svcA after transient post-flush provider error, got %d", inbox.UnreadCount)
 	}
+}
+
+func TestPRGateWatcher_SharedSessionSiblingUnwatchDoesNotSupersedeTerminalOrNonterminal(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-epu-0001"
+	const head = "cafebabecafebabecafebabecafebabecafebabe"
+
+	t.Run("terminal_merge_after_sibling_unwatch", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"r0": map[string]any{
+						"p0": map[string]any{"number": 1093, "state": "MERGED", "headRefOid": head},
+					},
+				},
+			})
+		}))
+		defer ts.Close()
+
+		var delivered int
+		w := NewPRGateWatcher(svc, PRGateConfig{
+			Endpoint:   ts.URL + "/graphql",
+			Token:      "tok",
+			HTTPClient: ts.Client(),
+		})
+		w.sendNotifyFn = func(_ context.Context, sub PRGateSubscriber, _, _, _, _, _, body string) error {
+			if sub.SessionID == sessID && strings.Contains(body, "state_changed:MERGED") {
+				delivered++
+			}
+			return nil
+		}
+
+		ctx := context.Background()
+		_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1093, AgentID: "alias-a", SessionID: sessID})
+		_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1093, AgentID: "alias-b", SessionID: sessID})
+		if _, err := w.Unwatch(ctx, PRGateUnwatchInput{Repo: repo, PR: 1093, AgentID: "alias-b", SessionID: sessID}); err != nil {
+			t.Fatalf("Unwatch alias-b: %v", err)
+		}
+		if err := w.PollOnce(ctx); err != nil {
+			t.Fatalf("PollOnce: %v", err)
+		}
+		if delivered != 1 {
+			t.Fatalf("expected session S to receive MERGED after sibling alias-b unwatched, got %d", delivered)
+		}
+	})
+
+	t.Run("nonterminal_retry_after_sibling_unwatch", func(t *testing.T) {
+		var shouldFail atomic.Bool
+		shouldFail.Store(true)
+		var delivered atomic.Int32
+		w := NewPRGateWatcher(svc, PRGateConfig{})
+		w.sendNotifyFn = func(_ context.Context, _ PRGateSubscriber, _, _, _, _, _, _ string) error {
+			if shouldFail.Load() {
+				return errors.New("transient notify error")
+			}
+			delivered.Add(1)
+			return nil
+		}
+
+		ctx := context.Background()
+		_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1094, AgentID: "alias-a", SessionID: sessID})
+		_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1094, AgentID: "alias-b", SessionID: sessID})
+
+		w.mu.Lock()
+		entry := w.watches[repo+"#1094"]
+		subA := entry.subscribers[prGateSubscriberKey{agentLower: "alias-a", sessionLower: sessID}]
+		subB := entry.subscribers[prGateSubscriberKey{agentLower: "alias-b", sessionLower: sessID}]
+		items := w.makePendingItems(time.Now(), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1094, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subA, subB}, false)
+		w.mu.Unlock()
+
+		w.deliverImmediate(ctx, items)
+		if _, err := w.Unwatch(ctx, PRGateUnwatchInput{Repo: repo, PR: 1094, AgentID: "alias-b", SessionID: sessID}); err != nil {
+			t.Fatalf("Unwatch alias-b: %v", err)
+		}
+		shouldFail.Store(false)
+		w.flushPendingNotifications(ctx)
+		if delivered.Load() != 1 {
+			t.Fatalf("expected nonterminal retry to deliver to session S after sibling alias-b unwatched, got %d", delivered.Load())
+		}
+	})
 }

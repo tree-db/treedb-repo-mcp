@@ -315,6 +315,7 @@ type PRGateWatcher struct {
 	nextPendingPruneLen  int
 	deliveredSeq         map[prGateDeliveryKey]uint64
 	latestSubGen         map[prGateDeliveryKey]uint64
+	latestSessionEpoch   map[prGateDeliveryKey]uint64
 	stateSeq             uint64
 	subGen               uint64
 	sessEpoch            uint64
@@ -739,9 +740,25 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 		if !hasActiveSess {
 			w.sessEpoch++
 			entry.sessionEpochs[sk.sessionLower] = w.sessEpoch
+			if w.latestSessionEpoch == nil {
+				w.latestSessionEpoch = make(map[prGateDeliveryKey]uint64)
+			}
+			dk := prGateDeliveryKey{
+				watchKey:     key,
+				agentLower:   "",
+				sessionLower: sk.sessionLower,
+			}
+			w.latestSessionEpoch[dk] = w.sessEpoch
+			if len(w.latestSessionEpoch) > maxPRGateWatches*maxPRGateSubsPerWatch {
+				for k := range w.latestSessionEpoch {
+					delete(w.latestSessionEpoch, k)
+					if len(w.latestSessionEpoch) <= maxPRGateWatches*maxPRGateSubsPerWatch/2 {
+						break
+					}
+				}
+			}
 		}
-	}
-	if !subExists {
+	} else if !subExists {
 		w.subGen++
 		entry.subGens[sk] = w.subGen
 		if w.latestSubGen == nil {
@@ -749,8 +766,8 @@ func (w *PRGateWatcher) Watch(_ context.Context, in PRGateWatchInput) (PRGateWat
 		}
 		dk := prGateDeliveryKey{
 			watchKey:     key,
-			agentLower:   pendingRecipientAgentLower(sk.agentLower, sk.sessionLower),
-			sessionLower: sk.sessionLower,
+			agentLower:   sk.agentLower,
+			sessionLower: "",
 		}
 		w.latestSubGen[dk] = w.subGen
 		if len(w.latestSubGen) > maxPRGateWatches*maxPRGateSubsPerWatch {
@@ -1235,19 +1252,38 @@ func (w *PRGateWatcher) isActiveNonterminalSubLocked(item prGatePendingItem) boo
 		agentLower:   strings.ToLower(item.sub.AgentID),
 		sessionLower: sessLow,
 	}
+	if sessLow != "" {
+		// Canonical-session subscriptions are tracked strictly by sessionEpoch
+		// (incremented only on 0->1 active subscribers) so sibling aliases
+		// joining, renewing, or leaving never supersede the session's items.
+		if item.terminal {
+			if latestEpoch, exists := w.latestSessionEpoch[w.deliveryKey(item)]; exists && latestEpoch > item.sessionEpoch {
+				return false
+			}
+			if ok && entry.sessionEpochs[sessLow] > item.sessionEpoch {
+				return false
+			}
+			return true
+		}
+		if !ok {
+			return false
+		}
+		if item.sessionEpoch > 0 && entry.sessionEpochs[sessLow] != item.sessionEpoch {
+			return false
+		}
+		for osk := range entry.subscribers {
+			if osk.sessionLower == sessLow {
+				return true
+			}
+		}
+		return false
+	}
+	// Sessionless subscriptions are tracked strictly by per-alias subGen.
 	if item.terminal {
 		if latestGen, exists := w.latestSubGen[w.deliveryKey(item)]; exists && latestGen > item.subGen {
 			return false
 		}
 		if !ok {
-			return true
-		}
-		if sessLow != "" {
-			for osk, curGen := range entry.subGens {
-				if osk.sessionLower == sessLow && curGen > item.subGen {
-					return false
-				}
-			}
 			return true
 		}
 		if curGen, exists := entry.subGens[sk]; exists && curGen > item.subGen {
@@ -1259,21 +1295,7 @@ func (w *PRGateWatcher) isActiveNonterminalSubLocked(item prGatePendingItem) boo
 		return false
 	}
 	if curGen, exists := entry.subGens[sk]; exists {
-		if item.subGen == 0 || curGen == item.subGen {
-			return true
-		}
-	}
-	if sessLow != "" {
-		if item.sessionEpoch > 0 && entry.sessionEpochs[sessLow] != item.sessionEpoch {
-			return false
-		}
-		// A shared canonical-session retry stays eligible while any other
-		// active alias still holds (watchKey, sessionLower) in the same epoch.
-		for osk := range entry.subscribers {
-			if osk.sessionLower == sessLow && osk != sk {
-				return true
-			}
-		}
+		return item.subGen == 0 || curGen == item.subGen
 	}
 	return false
 }
@@ -1438,20 +1460,10 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 	reasonsKey := strings.Join(reasons, "|")
 	out := make([]prGatePendingItem, 0, len(subs))
 	maxExpBySess := make(map[string]int64, len(subs))
-	maxGenBySess := make(map[string]uint64, len(subs))
 	for _, sub := range subs {
 		sessLow := strings.ToLower(strings.TrimSpace(sub.SessionID))
-		if sessLow != "" {
-			if sub.ExpiresAt > maxExpBySess[sessLow] {
-				maxExpBySess[sessLow] = sub.ExpiresAt
-			}
-			sk := prGateSubscriberKey{
-				agentLower:   strings.ToLower(sub.AgentID),
-				sessionLower: sessLow,
-			}
-			if g := entry.subGens[sk]; g > maxGenBySess[sessLow] {
-				maxGenBySess[sessLow] = g
-			}
+		if sessLow != "" && sub.ExpiresAt > maxExpBySess[sessLow] {
+			maxExpBySess[sessLow] = sub.ExpiresAt
 		}
 	}
 	seenSess := make(map[string]struct{}, len(subs))
@@ -1467,9 +1479,12 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 			agentLower:   strings.ToLower(sub.AgentID),
 			sessionLower: sessLow,
 		}
-		itemGen := entry.subGens[sk]
-		if sessLow != "" && maxGenBySess[sessLow] > itemGen {
-			itemGen = maxGenBySess[sessLow]
+		var itemGen uint64
+		var itemEpoch uint64
+		if sessLow != "" {
+			itemEpoch = entry.sessionEpochs[sessLow]
+		} else {
+			itemGen = entry.subGens[sk]
 		}
 		exp := sub.ExpiresAt
 		if sessLow != "" && maxExpBySess[sessLow] > exp {
@@ -1487,7 +1502,7 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 			state:        st,
 			stateSeq:     seq,
 			subGen:       itemGen,
-			sessionEpoch: entry.sessionEpochs[sessLow],
+			sessionEpoch: itemEpoch,
 			sub:          sub,
 			terminal:     terminal,
 			expiresAt:    exp,
