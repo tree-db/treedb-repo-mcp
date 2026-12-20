@@ -8552,3 +8552,92 @@ func TestPRGateWatcher_MergeChecksByIDCapsRetainedUnobservedEntries(t *testing.T
 		t.Fatalf("expected retained capped at %d, got %d", maxPRGateRetainedChecks, len(retained))
 	}
 }
+
+func TestPRGateWatcher_SharedSessionSecondAliasDoesNotSupersedeTerminalMerge(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-ss2-0001"
+	const head = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"r0": map[string]any{
+					"p0": map[string]any{"number": 1091, "state": "MERGED", "headRefOid": head},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var delivered int
+	w := NewPRGateWatcher(svc, PRGateConfig{
+		Endpoint:   ts.URL + "/graphql",
+		Token:      "tok",
+		HTTPClient: ts.Client(),
+	})
+	w.sendNotifyFn = func(_ context.Context, sub PRGateSubscriber, _, _, _, _, _, body string) error {
+		if sub.SessionID == sessID && strings.Contains(body, "state_changed:MERGED") {
+			delivered++
+		}
+		return nil
+	}
+
+	ctx := context.Background()
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1091, AgentID: "alias-a", SessionID: sessID})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1091, AgentID: "alias-b", SessionID: sessID})
+
+	if err := w.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if delivered != 1 {
+		t.Fatalf("expected 1 MERGED notification delivered to shared session, got %d", delivered)
+	}
+}
+
+func TestPRGateWatcher_TransientPostFlushProviderErrorDoesNotDuplicate(t *testing.T) {
+	svcA, cleanupA := openTestCoord(t)
+	defer cleanupA()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const sessID = "session-tpf-0001"
+	var calls atomic.Int32
+	w := NewPRGateWatcher(nil, PRGateConfig{
+		CoordProvider: func() (*Service, error) {
+			n := calls.Add(1)
+			if n == 2 {
+				return nil, errors.New("transient coord provider blip")
+			}
+			return svcA, nil
+		},
+	})
+	ctx := context.Background()
+	sub := PRGateSubscriber{AgentID: "agent-tpf", SessionID: sessID, ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	item := prGatePendingItem{
+		key:        repo + "#1092",
+		repo:       repo,
+		pr:         1092,
+		reasons:    []string{"state_changed:MERGED"},
+		reasonsKey: "state_changed:MERGED",
+		state:      PRGateState{Repo: repo, PR: 1092, State: "MERGED"},
+		stateSeq:   1,
+		sub:        sub,
+		terminal:   true,
+		expiresAt:  sub.ExpiresAt,
+	}
+
+	// Call 1 returns svcA (insert+publish+markers+flush succeed), call 2 returns transient error.
+	w.deliverImmediate(ctx, []prGatePendingItem{item})
+	// Retry (call 3+) returns svcA again -> must NOT insert/publish a duplicate message.
+	w.flushPendingNotifications(ctx)
+
+	inbox, err := svcA.Inbox(ctx, InboxOptions{AgentID: "agent-tpf", SessionID: sessID})
+	if err != nil {
+		t.Fatalf("svcA.Inbox: %v", err)
+	}
+	if inbox.UnreadCount != 1 {
+		t.Fatalf("expected exactly 1 message persisted on svcA after transient post-flush provider error, got %d", inbox.UnreadCount)
+	}
+}

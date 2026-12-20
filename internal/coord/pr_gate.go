@@ -1438,10 +1438,20 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 	reasonsKey := strings.Join(reasons, "|")
 	out := make([]prGatePendingItem, 0, len(subs))
 	maxExpBySess := make(map[string]int64, len(subs))
+	maxGenBySess := make(map[string]uint64, len(subs))
 	for _, sub := range subs {
 		sessLow := strings.ToLower(strings.TrimSpace(sub.SessionID))
-		if sessLow != "" && sub.ExpiresAt > maxExpBySess[sessLow] {
-			maxExpBySess[sessLow] = sub.ExpiresAt
+		if sessLow != "" {
+			if sub.ExpiresAt > maxExpBySess[sessLow] {
+				maxExpBySess[sessLow] = sub.ExpiresAt
+			}
+			sk := prGateSubscriberKey{
+				agentLower:   strings.ToLower(sub.AgentID),
+				sessionLower: sessLow,
+			}
+			if g := entry.subGens[sk]; g > maxGenBySess[sessLow] {
+				maxGenBySess[sessLow] = g
+			}
 		}
 	}
 	seenSess := make(map[string]struct{}, len(subs))
@@ -1456,6 +1466,10 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 		sk := prGateSubscriberKey{
 			agentLower:   strings.ToLower(sub.AgentID),
 			sessionLower: sessLow,
+		}
+		itemGen := entry.subGens[sk]
+		if sessLow != "" && maxGenBySess[sessLow] > itemGen {
+			itemGen = maxGenBySess[sessLow]
 		}
 		exp := sub.ExpiresAt
 		if sessLow != "" && maxExpBySess[sessLow] > exp {
@@ -1472,7 +1486,7 @@ func (w *PRGateWatcher) makePendingItems(now time.Time, entry *prGateWatchEntry,
 			reasonsKey:   reasonsKey,
 			state:        st,
 			stateSeq:     seq,
-			subGen:       entry.subGens[sk],
+			subGen:       itemGen,
 			sessionEpoch: entry.sessionEpochs[sessLow],
 			sub:          sub,
 			terminal:     terminal,
@@ -4154,9 +4168,12 @@ func (w *PRGateWatcher) deliverNotificationItem(
 	}
 	w.mu.Unlock()
 	sendErr := svc.sendPRGateMessageIdempotent(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), &item.msgID, nowOverride, &item.inserted, &item.published, &item.markersPersisted, &item.pendingMarkerRec)
+	if item.inserted || item.published {
+		item.deliveredSvc = svc
+	}
 	if sendErr == nil {
 		curSvc, curErr := w.activeService()
-		if svc.isClosed() || curErr != nil || curSvc != svc {
+		if svc.isClosed() || (curErr == nil && curSvc != svc) {
 			item.inserted = false
 			item.published = false
 			item.markersPersisted = false
@@ -4168,9 +4185,12 @@ func (w *PRGateWatcher) deliverNotificationItem(
 			}
 			return errors.New("pr_gate: coord service closed or replaced during flush")
 		}
-	}
-	if item.inserted || item.published {
-		item.deliveredSvc = svc
+		if curErr != nil {
+			// Transient provider error after insert/publish/markers/flush all
+			// succeeded on svc; preserve deliveredSvc/msgID/flags so retry does
+			// not duplicate the message on svc while still detecting a real swap.
+			return fmt.Errorf("pr_gate: verify active coord service after flush: %w", curErr)
+		}
 	}
 	return sendErr
 }
