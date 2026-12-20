@@ -2780,6 +2780,17 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 			readComplete = false
 		}
 	}
+	var pendingDeliveredIDs map[string]struct{}
+	if len(s.pendingLiveDelivered) > 0 {
+		for _, m := range candidates {
+			if s.isPendingLiveDeliveredLocked(m.ID, canonSessionLower, aliasLowers) {
+				if pendingDeliveredIDs == nil {
+					pendingDeliveredIDs = make(map[string]struct{})
+				}
+				pendingDeliveredIDs[m.ID] = struct{}{}
+			}
+		}
+	}
 	s.mu.RUnlock()
 
 	var undelivered []MessageRecord
@@ -2798,6 +2809,9 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 			continue
 		}
 		if isDeliveredForIdentity(m, canonSessionLower, aliasLowers) {
+			continue
+		}
+		if _, pending := pendingDeliveredIDs[m.ID]; pending {
 			continue
 		}
 		m.Unread = true

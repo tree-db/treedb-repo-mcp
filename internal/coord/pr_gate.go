@@ -1193,11 +1193,30 @@ func (w *PRGateWatcher) deliverImmediate(ctx context.Context, items []prGatePend
 	sendFn := w.sendNotifyFn
 	nowUnix := w.nowLocked().Unix()
 	w.mu.Unlock()
+	w.deliverNotificationBatch(ctx, items, sendFn, nowUnix, true)
+}
 
+func (w *PRGateWatcher) deliverNotificationBatch(
+	ctx context.Context,
+	items []prGatePendingItem,
+	sendFn func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error,
+	nowUnix int64,
+	checkTerminalExpiry bool,
+) {
+	if len(items) == 0 {
+		return
+	}
+	type pendingFlushItem struct {
+		item prGatePendingItem
+	}
+	var flushOrder []*Service
+	flushGroups := make(map[*Service][]*pendingFlushItem)
 	var failed []prGatePendingItem
 	var delivered []prGatePendingItem
-	for _, item := range items {
-		if item.terminal && !isMarkerRepairItem(item) && item.expiresAt <= nowUnix {
+
+	for i := range items {
+		item := items[i]
+		if checkTerminalExpiry && item.terminal && !isMarkerRepairItem(item) && item.expiresAt <= nowUnix {
 			continue
 		}
 		if w.shouldDropNonterminalBeforeSend(&item) {
@@ -1206,7 +1225,8 @@ func (w *PRGateWatcher) deliverImmediate(ctx context.Context, items []prGatePend
 		if w.isSupersededItem(item) {
 			continue
 		}
-		if err := w.deliverNotificationItem(ctx, sendFn, &item); err != nil {
+		svc, err := w.deliverNotificationItemEx(ctx, sendFn, &item, true)
+		if err != nil {
 			if errors.Is(err, errPRGateDroppedStale) {
 				continue
 			}
@@ -1217,8 +1237,65 @@ func (w *PRGateWatcher) deliverImmediate(ctx context.Context, items []prGatePend
 			w.logf("[pr-gate] notify %s (session=%s) attempt %d failed: %v", item.sub.AgentID, item.sub.SessionID, item.attempts, err)
 			continue
 		}
-		delivered = append(delivered, item)
+		if sendFn != nil || svc == nil {
+			delivered = append(delivered, item)
+			continue
+		}
+		if _, exists := flushGroups[svc]; !exists {
+			flushOrder = append(flushOrder, svc)
+		}
+		flushGroups[svc] = append(flushGroups[svc], &pendingFlushItem{item: item})
 	}
+
+	for _, svc := range flushOrder {
+		group := flushGroups[svc]
+		flushErr := svc.flushUnlocked()
+		if flushErr != nil {
+			for _, g := range group {
+				g.item.attempts++
+				if g.item.attempts < maxPRGateNotifyAttempts {
+					failed = append(failed, g.item)
+				}
+				w.logf("[pr-gate] flush %s (session=%s) attempt %d failed: %v", g.item.sub.AgentID, g.item.sub.SessionID, g.item.attempts, flushErr)
+			}
+			continue
+		}
+		curSvc, curErr := w.activeService()
+		swappedOrClosed := svc.isClosed() || (curErr == nil && curSvc != svc)
+		for _, g := range group {
+			if swappedOrClosed {
+				g.item.inserted = false
+				g.item.published = false
+				g.item.markersPersisted = false
+				g.item.flushed = false
+				g.item.migratedFromSwap = true
+				g.item.pendingMarkerRec = nil
+				g.item.msgID = ""
+				g.item.deliveredSvc = nil
+				g.item.attempts++
+				if g.item.attempts < maxPRGateNotifyAttempts {
+					failed = append(failed, g.item)
+				}
+				w.logf("[pr-gate] coord service closed or replaced during flush for %s (session=%s) attempt %d", g.item.sub.AgentID, g.item.sub.SessionID, g.item.attempts)
+				continue
+			}
+			if curErr != nil {
+				// Transient provider error after insert/publish/markers/flush all
+				// succeeded on svc; preserve deliveredSvc/msgID/flags so retry does
+				// not duplicate the message on svc while still detecting a real swap.
+				g.item.flushed = true
+				g.item.attempts++
+				if g.item.attempts < maxPRGateNotifyAttempts {
+					failed = append(failed, g.item)
+				}
+				w.logf("[pr-gate] verify active coord service after flush for %s (session=%s) attempt %d failed: %v", g.item.sub.AgentID, g.item.sub.SessionID, g.item.attempts, curErr)
+				continue
+			}
+			g.item.flushed = true
+			delivered = append(delivered, g.item)
+		}
+	}
+
 	if len(delivered) > 0 || len(failed) > 0 {
 		w.mu.Lock()
 		for _, item := range delivered {
@@ -1573,39 +1650,7 @@ func (w *PRGateWatcher) flushPendingNotifications(ctx context.Context) {
 	w.nextPendingPruneLen = maxPRGatePendingNotifies
 	sendFn := w.sendNotifyFn
 	w.mu.Unlock()
-
-	var retry []prGatePendingItem
-	var delivered []prGatePendingItem
-	for _, item := range batch {
-		if w.shouldDropNonterminalBeforeSend(&item) {
-			continue
-		}
-		if w.isSupersededItem(item) {
-			continue
-		}
-		if err := w.deliverNotificationItem(ctx, sendFn, &item); err != nil {
-			if errors.Is(err, errPRGateDroppedStale) {
-				continue
-			}
-			item.attempts++
-			if item.attempts < maxPRGateNotifyAttempts {
-				retry = append(retry, item)
-			}
-			w.logf("[pr-gate] notify %s (session=%s) attempt %d failed: %v", item.sub.AgentID, item.sub.SessionID, item.attempts, err)
-			continue
-		}
-		delivered = append(delivered, item)
-	}
-	if len(delivered) > 0 || len(retry) > 0 {
-		w.mu.Lock()
-		for _, item := range delivered {
-			w.markDeliveredLocked(item)
-		}
-		for _, item := range retry {
-			w.enqueueRetryItemLocked(item)
-		}
-		w.mu.Unlock()
-	}
+	w.deliverNotificationBatch(ctx, batch, sendFn, nowUnix, false)
 }
 
 // PollOnce executes one coalesced GraphQL poll cycle across all currently
@@ -4167,6 +4212,16 @@ func (w *PRGateWatcher) deliverNotificationItem(
 	sendFn func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error,
 	item *prGatePendingItem,
 ) error {
+	_, err := w.deliverNotificationItemEx(ctx, sendFn, item, false)
+	return err
+}
+
+func (w *PRGateWatcher) deliverNotificationItemEx(
+	ctx context.Context,
+	sendFn func(ctx context.Context, sub PRGateSubscriber, repo, taskRef, threadID, priority, subject, body string) error,
+	item *prGatePendingItem,
+	deferFlush bool,
+) (*Service, error) {
 	prio := "normal"
 	if item.terminal || item.state.RollupState == "FAILURE" || item.state.RollupState == "ERROR" {
 		prio = "high"
@@ -4213,7 +4268,7 @@ func (w *PRGateWatcher) deliverNotificationItem(
 	const maxNotifyBodyRunes = 16000
 	raw, err := jsoncodec.Marshal(payload)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for utf8.RuneCount(raw) > maxNotifyBodyRunes && (len(payload.State.FailedChecks) > 0 || len(payload.State.PendingChecks) > 0) {
 		if len(payload.State.PendingChecks) >= len(payload.State.FailedChecks) && len(payload.State.PendingChecks) > 0 {
@@ -4235,18 +4290,18 @@ func (w *PRGateWatcher) deliverNotificationItem(
 		}
 		raw, err = jsoncodec.Marshal(payload)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if sendFn != nil {
-		return sendFn(ctx, item.sub, item.repo, taskRef, threadID, prio, subject, string(raw))
+		return nil, sendFn(ctx, item.sub, item.repo, taskRef, threadID, prio, subject, string(raw))
 	}
 	svc, err := w.activeService()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if svc == nil {
-		return nil
+		return nil, nil
 	}
 	if item.deliveredSvc != nil && item.deliveredSvc != svc {
 		wasMarkerRepair := isMarkerRepairItem(*item)
@@ -4268,14 +4323,14 @@ func (w *PRGateWatcher) deliverNotificationItem(
 			// normal rules so a stale repair never republishes onto svc, while
 			// ignoring the item's own deliveredSeq watermark (strictlyNewer).
 			if w.shouldDropNonterminalBeforeSend(item) || w.isSupersededItemWithMode(*item, true) {
-				return errPRGateDroppedStale
+				return nil, errPRGateDroppedStale
 			}
 			if item.terminal {
 				w.mu.Lock()
 				expired := item.expiresAt <= w.nowLocked().Unix()
 				w.mu.Unlock()
 				if expired {
-					return errPRGateDroppedStale
+					return nil, errPRGateDroppedStale
 				}
 			}
 		}
@@ -4286,12 +4341,12 @@ func (w *PRGateWatcher) deliverNotificationItem(
 		nowOverride = w.nowLocked()
 	}
 	w.mu.Unlock()
-	sendErr := svc.sendPRGateMessageIdempotent(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), &item.msgID, nowOverride, &item.inserted, &item.published, &item.markersPersisted, &item.pendingMarkerRec)
+	sendErr := svc.sendPRGateMessageIdempotent(ctx, item.sub.AgentID, item.sub.SessionID, item.repo, taskRef, threadID, prio, subject, string(raw), &item.msgID, nowOverride, &item.inserted, &item.published, &item.markersPersisted, &item.pendingMarkerRec, deferFlush)
 	if item.inserted || item.published {
 		item.deliveredSvc = svc
 		item.migratedFromSwap = false
 	}
-	if sendErr == nil {
+	if sendErr == nil && !deferFlush {
 		item.flushed = true
 		curSvc, curErr := w.activeService()
 		if svc.isClosed() || (curErr == nil && curSvc != svc) {
@@ -4304,18 +4359,18 @@ func (w *PRGateWatcher) deliverNotificationItem(
 			item.msgID = ""
 			item.deliveredSvc = nil
 			if curErr != nil {
-				return fmt.Errorf("pr_gate: coord service closed or replaced during flush: %w", curErr)
+				return nil, fmt.Errorf("pr_gate: coord service closed or replaced during flush: %w", curErr)
 			}
-			return errors.New("pr_gate: coord service closed or replaced during flush")
+			return nil, errors.New("pr_gate: coord service closed or replaced during flush")
 		}
 		if curErr != nil {
 			// Transient provider error after insert/publish/markers/flush all
 			// succeeded on svc; preserve deliveredSvc/msgID/flags so retry does
 			// not duplicate the message on svc while still detecting a real swap.
-			return fmt.Errorf("pr_gate: verify active coord service after flush: %w", curErr)
+			return nil, fmt.Errorf("pr_gate: verify active coord service after flush: %w", curErr)
 		}
 	}
-	return sendErr
+	return svc, sendErr
 }
 
 func (s *Service) isClosed() bool {
@@ -4342,7 +4397,85 @@ func (s *Service) sendPRGateMessage(
 	var msgID string
 	var inserted, published, markersPersisted bool
 	var pendingMarkerRec *MessageRecord
-	return s.sendPRGateMessageIdempotent(ctx, toAgentID, toSessionID, repo, taskRef, threadID, priority, subject, body, &msgID, time.Time{}, &inserted, &published, &markersPersisted, &pendingMarkerRec)
+	return s.sendPRGateMessageIdempotent(ctx, toAgentID, toSessionID, repo, taskRef, threadID, priority, subject, body, &msgID, time.Time{}, &inserted, &published, &markersPersisted, &pendingMarkerRec, false)
+}
+
+func (s *Service) recordPendingLiveDeliveredLocked(rec MessageRecord) {
+	if rec.ID == "" || (len(rec.DeliveredBy) == 0 && len(rec.DeliveredBySession) == 0) {
+		return
+	}
+	if s.pendingLiveDelivered == nil {
+		s.pendingLiveDelivered = make(map[string]liveDeliveryMarker)
+	}
+	entry := s.pendingLiveDelivered[rec.ID]
+	if len(rec.DeliveredBy) > 0 {
+		if entry.byAgent == nil {
+			entry.byAgent = make(map[string]int64, len(rec.DeliveredBy))
+		}
+		for k, ts := range rec.DeliveredBy {
+			entry.byAgent[k] = ts
+		}
+	}
+	if len(rec.DeliveredBySession) > 0 {
+		if entry.bySession == nil {
+			entry.bySession = make(map[string]int64, len(rec.DeliveredBySession))
+		}
+		for k, ts := range rec.DeliveredBySession {
+			entry.bySession[k] = ts
+		}
+	}
+	s.pendingLiveDelivered[rec.ID] = entry
+}
+
+func (s *Service) clearPendingLiveDeliveredLocked(msgID string) {
+	if len(s.pendingLiveDelivered) == 0 {
+		return
+	}
+	delete(s.pendingLiveDelivered, msgID)
+	if len(s.pendingLiveDelivered) == 0 {
+		s.pendingLiveDelivered = nil
+	}
+}
+
+func (s *Service) clearPendingLiveDeliveredIdentityLocked(msgID, canonSessionLower, agentLower string) {
+	if len(s.pendingLiveDelivered) == 0 {
+		return
+	}
+	entry, ok := s.pendingLiveDelivered[msgID]
+	if !ok {
+		return
+	}
+	if canonSessionLower != "" {
+		delete(entry.bySession, canonSessionLower)
+	} else if agentLower != "" {
+		delete(entry.byAgent, agentLower)
+	}
+	if len(entry.byAgent) == 0 && len(entry.bySession) == 0 {
+		s.clearPendingLiveDeliveredLocked(msgID)
+		return
+	}
+	s.pendingLiveDelivered[msgID] = entry
+}
+
+func (s *Service) isPendingLiveDeliveredLocked(msgID, canonSessionLower string, aliasLowers map[string]struct{}) bool {
+	if len(s.pendingLiveDelivered) == 0 {
+		return false
+	}
+	entry, ok := s.pendingLiveDelivered[msgID]
+	if !ok {
+		return false
+	}
+	if canonSessionLower != "" {
+		if _, found := entry.bySession[canonSessionLower]; found {
+			return true
+		}
+	}
+	for low := range aliasLowers {
+		if _, found := entry.byAgent[low]; found {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) persistPRGateLiveMarkersLocked(markers MessageRecord) error {
@@ -4429,6 +4562,7 @@ func (s *Service) sendPRGateMessageIdempotent(
 	published *bool,
 	markersPersisted *bool,
 	pendingMarkerRec **MessageRecord,
+	deferFlush bool,
 ) error {
 	defer s.beginMutation()()
 	if s == nil {
@@ -4448,15 +4582,20 @@ func (s *Service) sendPRGateMessageIdempotent(
 					return
 				}
 				if pErr := s.persistPRGateLiveMarkersLocked(**pendingMarkerRec); pErr != nil {
+					s.recordPendingLiveDeliveredLocked(**pendingMarkerRec)
 					markerErr = pErr
 					return
 				}
+				s.clearPendingLiveDeliveredLocked((**pendingMarkerRec).ID)
 				*markersPersisted = true
 				*pendingMarkerRec = nil
 			}()
 			if markerErr != nil {
 				return markerErr
 			}
+		}
+		if deferFlush {
+			return nil
 		}
 		// Retry only the durable flush after insert, live publish, and marker
 		// persistence have already succeeded.
@@ -4586,9 +4725,11 @@ func (s *Service) sendPRGateMessageIdempotent(
 						*pendingMarkerRec = &recCopy
 					}
 					if pErr := s.persistPRGateLiveMarkersLocked(rec); pErr != nil {
+						s.recordPendingLiveDeliveredLocked(rec)
 						err = pErr
 						return
 					}
+					s.clearPendingLiveDeliveredLocked(rec.ID)
 					if markersPersisted != nil {
 						*markersPersisted = true
 					}
@@ -4611,6 +4752,9 @@ func (s *Service) sendPRGateMessageIdempotent(
 	}()
 	if err != nil {
 		return err
+	}
+	if deferFlush {
+		return nil
 	}
 	return s.flushUnlocked()
 }

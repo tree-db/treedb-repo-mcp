@@ -334,13 +334,19 @@ type SessionSummary struct {
 	TurnCount    int      `json:"turn_count"`
 }
 
+type liveDeliveryMarker struct {
+	byAgent   map[string]int64
+	bySession map[string]int64
+}
+
 // Service implements durable agent messaging, cooperative heartbeat leases,
 // override auditing, and standalone activity tracking on top of TreeDB collections.
 type Service struct {
-	manager           *collections.CollectionManager
-	flushFn           func() error
-	prGatePutMarkerFn func(key, raw []byte) error
-	readOnly          bool
+	manager              *collections.CollectionManager
+	flushFn              func() error
+	prGatePutMarkerFn    func(key, raw []byte) error
+	pendingLiveDelivered map[string]liveDeliveryMarker
+	readOnly             bool
 
 	msgCol           *collections.Collection
 	leaseCol         *collections.Collection
@@ -1847,6 +1853,7 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 				}
 				changed = true
 			}
+			s.clearPendingLiveDeliveredIdentityLocked(id, canonSessionLower, agentLower)
 			res.Acked = append(res.Acked, id)
 		}
 		if changed && s.presence != nil {

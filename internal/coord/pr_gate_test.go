@@ -9413,3 +9413,122 @@ func TestPRGateWatcher_LimitOneWaiterLeavesSecondUpdateForPiggyback(t *testing.T
 		t.Fatalf("expected unreturned message %s visible to PopPiggybackMessagesForSession, got %+v", unreturnedID, piggy)
 	}
 }
+
+func TestPRGateWatcher_MarkerFailureSuppressesDuplicatePiggyback(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const sessID = "session-pdp-0001"
+	const repo = "tree-db/treedb-repo-mcp"
+	ctx := context.Background()
+
+	sub, unsub, err := svc.SubscribeMessages("agent-pdp", "watch", sessID, "", repo)
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+	_ = drainSub(sub.Ch)
+
+	var failMarker atomic.Bool
+	failMarker.Store(true)
+	svc.prGatePutMarkerFn = func(key, raw []byte) error {
+		if failMarker.Load() {
+			return errors.New("injected marker failure")
+		}
+		return svc.putDoc(svc.msgCol, key, raw)
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	_, _ = w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1103, AgentID: "agent-pdp", SessionID: sessID})
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1103"]
+	subInfo := entry.subscribers[prGateSubscriberKey{agentLower: "agent-pdp", sessionLower: sessID}]
+	items := w.makePendingItems(time.Now(), entry, []string{"rollup_changed:FAILURE"}, PRGateState{Repo: repo, PR: 1103, State: "OPEN", RollupState: "FAILURE"}, []PRGateSubscriber{subInfo}, false)
+	w.mu.Unlock()
+
+	// Deliver: live push succeeds, persisted marker write fails.
+	w.deliverImmediate(ctx, items)
+	if live := drainSub(sub.Ch); len(live) != 1 {
+		t.Fatalf("expected 1 live push delivery, got %d", len(live))
+	}
+
+	// Piggyback before repair retry MUST NOT emit a duplicate.
+	if piggy := svc.PopPiggybackMessagesForSession(ctx, "agent-pdp", sessID, 10); len(piggy) != 0 {
+		t.Fatalf("expected 0 duplicate piggyback messages while live marker write pending, got %+v", piggy)
+	}
+
+	// Once repair persists markers, pendingLiveDelivered is cleared and stored marker is present.
+	failMarker.Store(false)
+	w.flushPendingNotifications(ctx)
+	svc.mu.RLock()
+	pendingLen := len(svc.pendingLiveDelivered)
+	svc.mu.RUnlock()
+	if pendingLen != 0 {
+		t.Fatalf("expected pendingLiveDelivered cleared after marker repair, got %d", pendingLen)
+	}
+	msgs := svc.ListMessages(ctx, MessageListOptions{Repo: repo, Limit: 10})
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 persisted message, got %d", len(msgs))
+	}
+	if _, ok := msgs[0].DeliveredBySession[sessID]; !ok {
+		t.Fatalf("expected DeliveredBySession[%q] persisted after repair, got %+v", sessID, msgs[0].DeliveredBySession)
+	}
+}
+
+func TestPRGateWatcher_BatchedFlushOncePerService(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	ctx := context.Background()
+
+	origFlushFn := svc.flushFn
+	var flushCount atomic.Int32
+	svc.flushFn = func() error {
+		flushCount.Add(1)
+		if origFlushFn != nil {
+			return origFlushFn()
+		}
+		return svc.flushManagerAllWithRetry()
+	}
+
+	w := NewPRGateWatcher(svc, PRGateConfig{})
+	subs := []struct {
+		agent string
+		sess  string
+	}{
+		{"agent-bf-1", "session-bf-0001"},
+		{"agent-bf-2", "session-bf-0002"},
+		{"agent-bf-3", "session-bf-0003"},
+	}
+	for _, s := range subs {
+		if _, err := w.Watch(ctx, PRGateWatchInput{Repo: repo, PR: 1104, AgentID: s.agent, SessionID: s.sess}); err != nil {
+			t.Fatalf("Watch %s: %v", s.agent, err)
+		}
+	}
+
+	w.mu.Lock()
+	entry := w.watches["tree-db/treedb-repo-mcp#1104"]
+	var targets []PRGateSubscriber
+	for _, s := range subs {
+		targets = append(targets, entry.subscribers[prGateSubscriberKey{agentLower: s.agent, sessionLower: s.sess}])
+	}
+	items := w.makePendingItems(time.Now(), entry, []string{"rollup_changed:SUCCESS"}, PRGateState{Repo: repo, PR: 1104, State: "OPEN", RollupState: "SUCCESS"}, targets, false)
+	w.mu.Unlock()
+
+	w.deliverImmediate(ctx, items)
+
+	if got := flushCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 batched flushUnlocked call for 3 recipients on same service, got %d", got)
+	}
+	for _, s := range subs {
+		inb, err := svc.Inbox(ctx, InboxOptions{AgentID: s.agent, SessionID: s.sess})
+		if err != nil {
+			t.Fatalf("Inbox %s: %v", s.agent, err)
+		}
+		if inb.UnreadCount != 1 {
+			t.Fatalf("expected 1 unread message for %s, got %d", s.agent, inb.UnreadCount)
+		}
+	}
+}
