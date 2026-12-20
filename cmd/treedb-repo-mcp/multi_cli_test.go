@@ -478,4 +478,46 @@ func TestBuildOfflineMultiStatus_MissingVsCorruptIndex(t *testing.T) {
 			t.Fatalf("expected status table output to contain %q, got:\n%s", want, tableOut)
 		}
 	}
+
+	// Dangling DataDir/treedb symlink -> error (not stale / "store not initialized yet").
+	danglingRepo := filepath.Join(tmp, "dangling-repo")
+	if err := os.MkdirAll(danglingRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	danglingDataDir := filepath.Join(tmp, "dangling-data")
+	if err := os.MkdirAll(danglingDataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(tmp, "nonexistent-target"), filepath.Join(danglingDataDir, "treedb")); err != nil {
+		t.Fatal(err)
+	}
+	danglingRep := buildOfflineMultiStatus([]config.NamedRepoConfig{
+		{
+			Name: "org/dangling",
+			Config: config.Config{
+				RepoDir: danglingRepo,
+				DataDir: danglingDataDir,
+			},
+		},
+	}, "", "")
+	if danglingRep.OverallHealth != "error" {
+		t.Fatalf("dangling OverallHealth = %q, want error", danglingRep.OverallHealth)
+	}
+	if len(danglingRep.Summaries) != 1 || danglingRep.Summaries[0].Health != "error" {
+		t.Fatalf("dangling summaries = %+v, want single error summary", danglingRep.Summaries)
+	}
+	if strings.Contains(danglingRep.Summaries[0].HealthReason, "store not initialized yet") {
+		t.Fatalf("dangling HealthReason must not say store not initialized yet: %q", danglingRep.Summaries[0].HealthReason)
+	}
+	if !strings.Contains(danglingRep.Summaries[0].HealthReason, "failed to open index") {
+		t.Fatalf("dangling HealthReason = %q, want 'failed to open index'", danglingRep.Summaries[0].HealthReason)
+	}
+	danglingOut := captureStdout(t, func() {
+		printMultiStatusTable(danglingRep, false)
+	})
+	for _, want := range []string{"overall=error", "org/dangling", "error", "Errors:", "failed to open index"} {
+		if !strings.Contains(danglingOut, want) {
+			t.Fatalf("expected dangling status table output to contain %q, got:\n%s", want, danglingOut)
+		}
+	}
 }

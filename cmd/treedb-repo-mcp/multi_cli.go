@@ -363,7 +363,7 @@ func dbDirExists(cfg config.Config) bool {
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		return false
 	}
-	_, err := os.Stat(cfg.DBDir())
+	_, err := os.Lstat(cfg.DBDir())
 	return err == nil || !errors.Is(err, os.ErrNotExist)
 }
 
