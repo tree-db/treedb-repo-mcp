@@ -702,6 +702,15 @@ func (m *MultiDaemon) autoReviewAPIClient() (string, *http.Client, string) {
 	return apiBase, client, resolveAutoReviewGitHubToken()
 }
 
+func (m *MultiDaemon) autoReviewETags() *autoreview.ETagCache {
+	m.autoReviewMu.Lock()
+	defer m.autoReviewMu.Unlock()
+	if m.autoReviewETagCache == nil {
+		m.autoReviewETagCache = autoreview.NewETagCache(0, 0)
+	}
+	return m.autoReviewETagCache
+}
+
 func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, int, error) {
 	apiBase, baseClient, token := m.autoReviewAPIClient()
 	originU, originErr := url.Parse(apiBase)
@@ -733,17 +742,34 @@ func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, i
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	etagCache := m.autoReviewETags()
+	var cachedBody []byte
+	var hasCachedETag bool
+	if etag, prevBody, ok := etagCache.Get(token, rawURL); ok {
+		req.Header.Set("If-None-Match", etag)
+		cachedBody = prevBody
+		hasCachedETag = true
+	}
 	resp, err := copied.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotModified && hasCachedETag {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return cachedBody, http.StatusOK, nil
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAutoReviewGitHubRespBytes))
 	if err != nil {
 		return nil, resp.StatusCode, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return body, resp.StatusCode, fmt.Errorf("github GET %s returned HTTP %d", rawURL, resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusOK {
+		if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+			etagCache.Put(token, rawURL, etag, body)
+		}
 	}
 	return body, resp.StatusCode, nil
 }
