@@ -1654,12 +1654,15 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 			terminal := st.State == "MERGED" || st.State == "CLOSED"
 			_, targetFailed := batchRes.failedTargets[key]
 			if targetFailed {
-				if !entry.hasState {
+				if !entry.hasState && !terminal {
 					if st.UnresolvedThreadsIncomplete || st.ChecksIncomplete || st.CodexReviewStateIncomplete {
 						st.PolledAt = now.Format(time.RFC3339)
 						st.PolledAtUnix = now.Unix()
 						st.Repo = entry.repo
 						entry.lastState = st
+						if st.CodexReviewHeadSHA != "" {
+							entry.codexMarkerMeta = batchRes.codexMarkers[key]
+						}
 						entry.hasState = true
 						entry.updatedAt = now.Unix()
 					}
@@ -1668,9 +1671,11 @@ func (w *PRGateWatcher) PollOnce(ctx context.Context) error {
 				if !terminal && st.State == "" {
 					continue
 				}
-				// Preserve prior valid sub-field values when a failed field-level
-				// query left empty/partial nodes. For checks/rollup, only carry over
-				// cached results from the exact same head SHA.
+			}
+			// Preserve prior valid sub-field values whenever a sub-field is
+			// incomplete (from either a GraphQL error or page-cap truncation).
+			// For checks/rollup, only carry over cached values from the same head SHA.
+			if entry.hasState {
 				if st.UnresolvedThreadsIncomplete && entry.lastState.UnresolvedThreads > st.UnresolvedThreads {
 					st.UnresolvedThreads = entry.lastState.UnresolvedThreads
 				}
