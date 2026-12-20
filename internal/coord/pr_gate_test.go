@@ -16279,3 +16279,69 @@ func TestSendPRGateMessageIdempotent_RetainsMarkersUntilFlushSucceeds(t *testing
 		t.Fatalf("expected %s cleared from pendingLiveDelivered after flushUnlocked succeeds", msgID)
 	}
 }
+
+func TestWaitForMessages_RollbackDoesNotWakeUnrelatedRecipient(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentA = "agent-rb-scope-a"
+	const sessA = "session-rb-scope-a-01"
+	const agentB = "agent-rb-scope-b"
+	const sessB = "session-rb-scope-b-01"
+
+	bReady := make(chan struct{})
+	var bReadyOnce sync.Once
+	svc.waitBeforeLiveRecvFn = func() {
+		bReadyOnce.Do(func() { close(bReady) })
+	}
+
+	bCtx, bCancel := context.WithCancel(ctx)
+	defer bCancel()
+	bDone := make(chan error, 1)
+	go func() {
+		_, err := svc.WaitForMessages(bCtx, WaitMessagesOptions{
+			AgentID: agentB, SessionID: sessB, Repo: repo,
+			Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: 5 * time.Second,
+		})
+		bDone <- err
+	}()
+	select {
+	case <-bReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for unrelated waiter B to enter live receive")
+	}
+
+	// Capture B's baseline message-inbox query count (excluding agent_presence lookups).
+	time.Sleep(15 * time.Millisecond)
+	queriesBefore := svc.stats.snapshot().PerIndexHits[ColAgentMessages+".recipient_id_keys"]
+
+	// Send, claim, and roll back a message for recipient A (unrelated to B).
+	msgA, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentA, Repo: repo, Subject: "a", Body: "a",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage A: %v", err)
+	}
+	claimedA, targetsA, _, completeA, _, _, errA := svc.markDeliveredForSessionDetailedWithTargetsAfterGenCtx(
+		ctx, agentA, sessA, "", 0, nil, []string{msgA.ID}, "mcp-wait", true, true,
+	)
+	if errA != nil || !completeA || len(claimedA) != 1 {
+		t.Fatalf("claim A: claimed=%v complete=%v err=%v", claimedA, completeA, errA)
+	}
+	svc.rollbackDeliveredTargetsWithUnregister(targetsA, true)
+
+	// Wait briefly to confirm B ignored A's rollback wakeup without rescanning its inbox.
+	time.Sleep(60 * time.Millisecond)
+	queriesAfter := svc.stats.snapshot().PerIndexHits[ColAgentMessages+".recipient_id_keys"]
+	if queriesAfter != queriesBefore {
+		t.Fatalf("expected unrelated recipient B NOT to rescan inbox on A's rollback (before=%d after=%d)", queriesBefore, queriesAfter)
+	}
+	bCancel()
+	select {
+	case <-bDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waiter B to exit")
+	}
+}

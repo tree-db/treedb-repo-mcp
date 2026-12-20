@@ -2627,9 +2627,11 @@ func (s *Service) waitForMessages(ctx context.Context, opts WaitMessagesOptions,
 	for {
 		var rollbackCh <-chan struct{}
 		var rollbackGen uint64
+		var targetRollbackGen uint64
 		for {
 			s.retryPendingClaimRollbacks()
 			rollbackCh, rollbackGen = s.deliveryRollbackSignal()
+			targetRollbackGen = s.DeliveryRollbackGenForSession(aid, opts.SessionID)
 			if ctx.Err() != nil {
 				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}}, nil, ctx.Err()
 			}
@@ -2774,6 +2776,14 @@ func (s *Service) waitForMessages(ctx context.Context, opts WaitMessagesOptions,
 						return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil, nil
 					}
 				case <-rollbackCh:
+					newCh, newGen := s.deliveryRollbackSignal()
+					rollbackCh = newCh
+					rollbackGen = newGen
+					newTargetGen := s.DeliveryRollbackGenForSession(aid, opts.SessionID)
+					if newTargetGen == targetRollbackGen {
+						continue
+					}
+					targetRollbackGen = newTargetGen
 					recheckInbox = true
 					continue
 				case <-timer.C:
@@ -3737,16 +3747,29 @@ func (s *Service) ClaimMessageForSession(ctx context.Context, agentID, sessionID
 	return claimed, handle, err
 }
 
-// DeliveryRollbackGenForSession returns the current rollback generation used to
-// detect whether any competing delivery claim for (agentID, sessionID) rolled
-// back between reading a replay snapshot and claiming a message from it.
+// DeliveryRollbackGenForSession returns the current target-scoped rollback
+// generation used to detect whether any competing delivery claim for
+// (agentID, sessionID) rolled back between reading a replay snapshot and
+// claiming a message from it (or since the previous rollback wakeup check).
 func (s *Service) DeliveryRollbackGenForSession(agentID, sessionID string) uint64 {
 	if s == nil {
 		return 0
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.deliveryRollbackGen
+	canonSess, aliasLowers := s.resolveSessionIdentityLocked(agentID, sessionID)
+	gen := s.deliveryRollbackEvictedGen
+	if canonSess != "" {
+		if g := s.deliveryRollbackGenByTarget[claimedDeliveryTarget{sessionKey: canonSess}]; g > gen {
+			gen = g
+		}
+	}
+	for low := range aliasLowers {
+		if g := s.deliveryRollbackGenByTarget[claimedDeliveryTarget{agentKey: low}]; g > gen {
+			gen = g
+		}
+	}
+	return gen
 }
 
 // ClaimMessageForSessionAfter reserves msgID strictly in memory like

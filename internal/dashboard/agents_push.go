@@ -269,7 +269,17 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		}
 		return lastEventID
 	}
+	passiveSSE := strings.EqualFold(transport, "mcp-sse")
 	claimAndWrite := func(m coord.MessageRecord, rollbackGen uint64, allowAlreadyDelivered bool) (<-chan struct{}, bool, bool) {
+		if passiveSSE {
+			if !writeMsg(m) {
+				return nil, false, false
+			}
+			if m.ID > lastEventID {
+				lastEventID = m.ID
+			}
+			return nil, false, true
+		}
 		claimed, claimHandle, waitCh, stale, cErr := coordSvc.ClaimMessageForSessionAfterGenReplayForRepo(r.Context(), agentID, sessionID, m.ID, effectiveScanAfter(), repo, rollbackGen, allowAlreadyDelivered, transport)
 		if cErr != nil {
 			return nil, false, false
@@ -293,12 +303,14 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil, false, true
 	}
+	var lastTargetRollbackGen uint64
 	drainInbox := func(minID string, allowAlreadyDelivered bool) (bool, bool) {
 		const pageLimit = 50
 		scanAfterID := effectiveScanAfter()
 		for {
 			unreadOnly := true
 			rollbackGen := coordSvc.DeliveryRollbackGenForSession(agentID, sessionID)
+			lastTargetRollbackGen = rollbackGen
 			beforeID := lastEventID
 			inbox, complete, iErr := coordSvc.InboxDetailed(r.Context(), coord.InboxOptions{
 				AgentID:          agentID,
@@ -454,6 +466,11 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			}
 		case <-rollbackCh:
 			rollbackCh = coordSvc.DeliveryRollbackSignal()
+			curTargetRollbackGen := coordSvc.DeliveryRollbackGenForSession(agentID, sessionID)
+			if curTargetRollbackGen == lastTargetRollbackGen {
+				continue
+			}
+			lastTargetRollbackGen = curTargetRollbackGen
 			if deliverUnread || lastEventID != "" || connectAfterID != "" || liveFloorID != "" {
 				minID := ""
 				if !deliverUnread && lastEventID == "" && connectAfterID == "" {

@@ -2716,3 +2716,50 @@ func TestHandleMessageStream_LiveOnlyClosesGapBetweenCursorAndSubscribe(t *testi
 		t.Fatalf("expected live-only stream to capture gap message [%s] with no subsequent traffic, got %v", gapMsg.ID, got)
 	}
 }
+
+func TestHandleMessageStream_PassiveMCPSSEDoesNotMarkDelivered(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-passive-sse"
+	const sessID = "session-passive-sse-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	var gapMsg coord.MessageRecord
+	var gapErr error
+	h.beforeSSESubscribeFn = func(string) {
+		gapMsg, gapErr = svc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "sender-gap", ToAgentID: agentID, Repo: repo, Subject: "gap", Body: "gap",
+		})
+	}
+
+	rw := &recordingFlushResponseWriter{}
+	sseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&transport=mcp-sse&deliver_unread=false"
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, url, nil).WithContext(sseCtx)) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(rw.ids()) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if gapErr != nil {
+		t.Fatalf("SendMessage gap: %v", gapErr)
+	}
+	// Even if passive mcp-sse wrote the gap message, it MUST NOT mark it delivered.
+	unreadOnly := true
+	inbox, err := svc.Inbox(ctx, coord.InboxOptions{
+		AgentID: agentID, SessionID: sessID, Repo: repo, UnreadOnly: &unreadOnly, UndeliveredOnly: true, Limit: 5,
+	})
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if len(inbox.Messages) != 1 || inbox.Messages[0].ID != gapMsg.ID || inbox.Messages[0].DeliveredCount != 0 {
+		t.Fatalf("expected passive mcp-sse to leave gap message %s undelivered, got %+v", gapMsg.ID, inbox.Messages)
+	}
+}
