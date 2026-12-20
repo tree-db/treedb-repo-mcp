@@ -3111,6 +3111,27 @@ func (s *Service) claimDeliveredWithRetryAfterGenCtx(ctx context.Context, aid, s
 	if waitCh != nil && len(allClaimed) == 0 {
 		return nil, waitCh, false, nil
 	}
+	checkBarrier := func(batch []MessageRecord) (<-chan struct{}, bool) {
+		if afterID == "" || len(batch) == 0 {
+			return nil, false
+		}
+		maxID := batch[0].ID
+		for _, m := range batch[1:] {
+			if m.ID > maxID {
+				maxID = m.ID
+			}
+		}
+		wCh, isStale := s.checkCursorReturnBarrier(aid, sessionID, afterID, expectedRollbackGen, maxID, registeredTargets)
+		if wCh != nil || isStale {
+			if len(registeredTargets) > 0 {
+				toRollback := registeredTargets
+				registeredTargets = nil
+				s.rollbackDeliveredTargetsWithUnregister(toRollback, true)
+			}
+			return wCh, isStale
+		}
+		return nil, false
+	}
 	if !complete {
 		if len(failed) == 0 {
 			// Service-level failure (e.g. closed or nil msgCol): preserve all
@@ -3129,6 +3150,9 @@ func (s *Service) claimDeliveredWithRetryAfterGenCtx(ctx context.Context, aid, s
 				out = append(out, m)
 			}
 		}
+		if wCh, isStale := checkBarrier(out); wCh != nil || isStale {
+			return nil, wCh, isStale, nil
+		}
 		return out, nil, false, nil
 	}
 	if len(allClaimed) == 0 {
@@ -3140,7 +3164,29 @@ func (s *Service) claimDeliveredWithRetryAfterGenCtx(ctx context.Context, aid, s
 			out = append(out, m)
 		}
 	}
+	if wCh, isStale := checkBarrier(out); wCh != nil || isStale {
+		return nil, wCh, isStale, nil
+	}
 	return out, nil, false, nil
+}
+
+func (s *Service) checkCursorReturnBarrier(aid, sessionID, afterID string, expectedRollbackGen uint64, maxReturnedID string, ownClaims map[string]claimedDeliveryTarget) (<-chan struct{}, bool) {
+	if afterID == "" || maxReturnedID == "" {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, false
+	}
+	if s.deliveryRollbackGen != expectedRollbackGen {
+		return nil, true
+	}
+	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(aid, sessionID)
+	if ch := s.earlierInFlightClaimWaitChLocked(canonSessionLower, aliasLowers, afterID, maxReturnedID, ownClaims); ch != nil {
+		return ch, false
+	}
+	return nil, false
 }
 
 func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, bool) {

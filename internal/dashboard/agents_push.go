@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -161,10 +162,24 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "agent_id or session_id query param (or X-Agent-Id / X-Session-Id header) is required"})
 		return
 	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	_, hasErrFlusher := w.(interface{ Flush() error })
+	flusher, hasFlusher := w.(http.Flusher)
+	if !hasFlusher && !hasErrFlusher {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
 		return
+	}
+	flushErr := func() error {
+		if ef, ok := w.(interface{ Flush() error }); ok {
+			return ef.Flush()
+		}
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			if errors.Is(err, http.ErrNotSupported) && flusher != nil {
+				flusher.Flush()
+				return nil
+			}
+			return err
+		}
+		return nil
 	}
 
 	repo := h.canonicalRepoFilter(q.Get("repo"))
@@ -206,7 +221,9 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		"connected_at": time.Now().UTC().Format(time.RFC3339),
 	})
 	_, _ = fmt.Fprintf(w, "event: connected\ndata: %s\n\n", string(connPayload))
-	flusher.Flush()
+	if err := flushErr(); err != nil {
+		return
+	}
 
 	writeMsg := func(msg coord.MessageRecord) bool {
 		if r.Context().Err() != nil {
@@ -219,8 +236,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		if _, wErr := fmt.Fprintf(w, "event: message\nid: %s\ndata: %s\n\n", msg.ID, string(raw)); wErr != nil {
 			return false
 		}
-		flusher.Flush()
-		return true
+		return flushErr() == nil
 	}
 
 	lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
@@ -274,7 +290,9 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			if _, wErr := fmt.Fprintf(w, ": keepalive %d\n\n", time.Now().UTC().Unix()); wErr != nil {
 				return
 			}
-			flusher.Flush()
+			if flushErr() != nil {
+				return
+			}
 		case <-coordSvc.BrokerClosedCh():
 			return
 		case <-r.Context().Done():

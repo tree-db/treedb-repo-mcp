@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 )
@@ -14083,5 +14084,129 @@ func TestWaitForMessages_PartialFirstPassStaysInFlightUntilRetryCompletes(t *tes
 	}
 	if resB.TimedOut || len(resB.Messages) != 1 || resB.Messages[0].ID != msg1.ID {
 		t.Fatalf("expected waiter B to receive rolled-back msg1 (%s), got %+v", msg1.ID, resB)
+	}
+}
+
+func TestWaitForMessages_CursorBarrierWaitsForCompetingEarlierClaim(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-cbar"
+	const sessID = "session-cbar-0001"
+	ctx := context.Background()
+
+	seed, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-cbar", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msgA, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-cbar", ToAgentID: agentID, Repo: repo, Subject: "A", Body: "A",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage A: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msgB, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender-cbar", ToAgentID: agentID, Repo: repo, Subject: "B", Body: "B",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage B: %v", err)
+	}
+
+	// Waiter 1 fails msgA on pass 1 and claims msgB, then blocks on flushMu.
+	// While Waiter 1 is in flush, Waiter 2 claims msgA and blocks on flushMu.
+	// When flushMu is released for Waiter 1 ONLY (simulated via hook / second
+	// flush), Waiter 1 retries msgA, skips it (Waiter 2 holds its provisional
+	// claim), and MUST hit the cursor return barrier, roll back msgB, and wait
+	// until Waiter 2 cancels during flush — then Waiter 1 receives msgA!
+	var failAOnce atomic.Bool
+	failAOnce.Store(true)
+	svc.markDeliveredPutFn = func(key, raw []byte) error {
+		if string(key) == msgA.ID && failAOnce.CompareAndSwap(true, false) {
+			return errors.New("transient pass-1 failure on A")
+		}
+		return svc.putDoc(svc.msgCol, key, raw)
+	}
+
+	// Directly invoke Waiter 1's claim while Waiter 2 holds an in-flight claim
+	// on msgA (proving Waiter 1 rolls back msgB and returns waitCh instead of B).
+	svc.flushMu.Lock()
+	res1Ch := make(chan WaitMessagesResult, 1)
+	err1Ch := make(chan error, 1)
+	go func() {
+		res, wErr := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: seed.ID,
+			Transport: "mcp-wait", Limit: 2, MarkDelivered: true, Timeout: 3 * time.Second,
+		})
+		err1Ch <- wErr
+		res1Ch <- res
+	}()
+
+	// Wait until Waiter 1 has provisionally claimed msgB (and failed msgA).
+	deadline := time.Now().Add(2 * time.Second)
+	bClaimed := false
+	for time.Now().Before(deadline) {
+		svc.mu.RLock()
+		bClaimed = svc.inFlightClaims[claimedDeliveryTarget{sessionKey: sessID}][msgB.ID] > 0 && !failAOnce.Load()
+		svc.mu.RUnlock()
+		if bClaimed {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !bClaimed {
+		svc.flushMu.Unlock()
+		t.Fatal("timed out waiting for waiter 1 to fail A and claim B")
+	}
+
+	// Simulate competing Waiter 2 provisionally claiming msgA while its flush
+	// is still in-flight (reversible).
+	aTarget := map[string]claimedDeliveryTarget{
+		msgA.ID: {sessionKey: sessID},
+	}
+	svc.mu.Lock()
+	rawA, _ := doccodec.GetJSON(svc.msgCol, []byte(msgA.ID))
+	var recA MessageRecord
+	_ = DecodeMessageRecord(rawA, &recA)
+	if recA.DeliveredBySession == nil {
+		recA.DeliveredBySession = make(map[string]int64)
+	}
+	recA.DeliveredBySession[sessID] = time.Now().Unix()
+	recA.DeliveredCount = countIdentityMarkers(recA.DeliveredBy, recA.DeliveredBySession)
+	updA, _ := json.Marshal(recA)
+	_ = svc.putDoc(svc.msgCol, []byte(msgA.ID), updA)
+	svc.registerInFlightClaimsLocked(aTarget)
+	svc.mu.Unlock()
+
+	// Release Waiter 1's flush; Waiter 1 retries A (sees Waiter 2's marker),
+	// prepares to return [B], hits checkCursorReturnBarrier (A is still in-flight!),
+	// rolls back B, and waits on Waiter 2's inFlightWaitCh instead of returning B!
+	svc.flushMu.Unlock()
+	time.Sleep(60 * time.Millisecond)
+	select {
+	case premature := <-res1Ch:
+		svc.rollbackDeliveredTargetsWithUnregister(aTarget, true)
+		t.Fatalf("waiter 1 returned B past reversible competing claim on A (%s): got %+v", msgA.ID, premature)
+	default:
+	}
+
+	// Competing Waiter 2 cancels during flush -> rolls back A and wakes Waiter 1.
+	svc.rollbackDeliveredTargetsWithUnregister(aTarget, true)
+
+	var res1 WaitMessagesResult
+	select {
+	case res1 = <-res1Ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waiter 1 after competing claim rollback")
+	}
+	if err1 := <-err1Ch; err1 != nil {
+		t.Fatalf("WaitForMessages 1: %v", err1)
+	}
+	if res1.TimedOut || len(res1.Messages) == 0 || res1.Messages[0].ID != msgA.ID {
+		t.Fatalf("expected waiter 1 to receive restored msgA (%s) first without skipping, got %+v", msgA.ID, res1)
 	}
 }

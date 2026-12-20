@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -823,5 +824,123 @@ func TestCurrentAgents_IncludesActiveSubagentLinksAndSkipsHistory(t *testing.T) 
 	}
 	if !foundParent {
 		t.Fatalf("parent-coord missing from /api/agents?view=now: %+v", payload.Agents)
+	}
+}
+
+type failMsgFlushResponseWriter struct {
+	mu          sync.Mutex
+	header      http.Header
+	status      int
+	buf         strings.Builder
+	failOnFlush bool
+	flushed     int
+}
+
+func (f *failMsgFlushResponseWriter) Header() http.Header {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.header == nil {
+		f.header = make(http.Header)
+	}
+	return f.header
+}
+
+func (f *failMsgFlushResponseWriter) WriteHeader(code int) {
+	f.mu.Lock()
+	f.status = code
+	f.mu.Unlock()
+}
+
+func (f *failMsgFlushResponseWriter) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.buf.Write(p)
+}
+
+func (f *failMsgFlushResponseWriter) Flush() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.flushed++
+	if f.failOnFlush && strings.Contains(f.buf.String(), "event: message") {
+		return http.ErrAbortHandler
+	}
+	return nil
+}
+
+func (f *failMsgFlushResponseWriter) flushCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.flushed
+}
+
+func TestHandleMessageStream_FlushErrorDoesNotMarkDelivered(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-fl"
+	const sessID = "session-sse-fl-0001"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	seed, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-sse", ToAgentID: agentID, Repo: repo, Subject: "seed", Body: "seed",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage seed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+
+	sseCtx, cancelSSE := context.WithCancel(ctx)
+	defer cancelSSE()
+	req := httptest.NewRequest(http.MethodGet, "/api/messages/stream?agent_id="+agentID+"&session_id="+sessID+"&repo="+repo+"&deliver_unread=false", nil).WithContext(sseCtx)
+	fw := &failMsgFlushResponseWriter{failOnFlush: true}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(fw, req)
+	}()
+
+	// Wait until handleMessageStream subscribes and flushes the connected event.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if fw.flushCount() > 0 {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			cancelSSE()
+			t.Fatal("timed out waiting for SSE connected flush")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Give handleMessageStream a tick to enter its select loop.
+	time.Sleep(20 * time.Millisecond)
+
+	msg, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-sse", ToAgentID: agentID, Repo: repo, Subject: "flush-fail", Body: "must-recover",
+	})
+	if err != nil {
+		cancelSSE()
+		t.Fatalf("SendMessage msg: %v", err)
+	}
+
+	// handleMessageStream accepts Write, fails Flush(), and MUST return without marking delivered.
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		cancelSSE()
+		t.Fatal("timed out waiting for handleMessageStream to exit on Flush error")
+	}
+
+	res, err := svc.WaitForMessages(ctx, coord.WaitMessagesOptions{
+		AgentID: agentID, SessionID: sessID, Repo: repo, AfterID: seed.ID,
+		Transport: "mcp-wait", Limit: 1, MarkDelivered: true, Timeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("WaitForMessages: %v", err)
+	}
+	if res.TimedOut || len(res.Messages) != 1 || res.Messages[0].ID != msg.ID {
+		t.Fatalf("expected %s recoverable after SSE Flush error, got %+v", msg.ID, res)
 	}
 }
