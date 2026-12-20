@@ -244,24 +244,29 @@ func (s *Server) resolveRequestHarness(ctx context.Context, agentID string) stri
 // -> canonical session previously bound to this MCP transport session -> MCP
 // transport session fallback.
 func (s *Server) resolveEffectiveSessionID(ctx context.Context, explicit string) string {
+	sid, _ := s.resolveEffectiveSessionIDSource(ctx, explicit)
+	return sid
+}
+
+func (s *Server) resolveEffectiveSessionIDSource(ctx context.Context, explicit string) (string, bool) {
 	if sid := strings.TrimSpace(explicit); sid != "" {
-		return sid
+		return sid, false
 	}
 	meta := agentMetaFromContext(ctx)
 	mcpSess := mcpSessionIDFromContext(ctx)
 	metaSID := strings.TrimSpace(meta.SessionID)
 	if metaSID != "" && metaSID != mcpSess {
-		return metaSID
+		return metaSID, false
 	}
 	if mcpSess != "" {
 		if bound := strings.TrimSpace(s.lookupSessionAgent(mcpSess).SessionID); bound != "" {
-			return bound
+			return bound, bound == mcpSess
 		}
 	}
 	if metaSID != "" {
-		return metaSID
+		return metaSID, metaSID == mcpSess
 	}
-	return mcpSess
+	return mcpSess, mcpSess != ""
 }
 
 type toolAgentPeek struct {
@@ -437,7 +442,17 @@ func (s *Server) attachPiggybackMessages(ctx context.Context, toolName string, a
 	if s == nil || res == nil || res.IsError {
 		return
 	}
-	agentID, sessionID, host, repo, action := s.resolveCallerAgent(ctx, args)
+	peekArgs := args
+	if toolName == "pr_gate" && len(args) > 0 {
+		var p toolAgentPeek
+		_ = decodeToolAgentPeek(args, &p)
+		if strings.EqualFold(strings.TrimSpace(p.Action), "list") {
+			// pr_gate(action="list") uses agent_id as a subscription filter, not
+			// caller identity; resolve caller strictly from transport metadata.
+			peekArgs = nil
+		}
+	}
+	agentID, sessionID, host, repo, action := s.resolveCallerAgent(ctx, peekArgs)
 	if agentID == "" {
 		return
 	}
@@ -475,14 +490,34 @@ func (s *Server) attachPiggybackMessages(ctx context.Context, toolName string, a
 	if toolName == "agent_activity" {
 		return
 	}
-	msgs := coordSvc.PopPiggybackMessagesForSession(ctx, agentID, sessionID, 5)
+	msgs, claimHandle := coordSvc.PopPiggybackMessagesForSessionWithClaim(ctx, agentID, sessionID, 5)
 	if len(msgs) == 0 {
+		if claimHandle != nil {
+			claimHandle.Rollback()
+		}
 		return
+	}
+	transferred := false
+	if claimHandle != nil {
+		defer func() {
+			if !transferred {
+				claimHandle.Rollback()
+			}
+		}()
 	}
 	res.Content = append(res.Content, toolContent{
 		Type: "text",
 		Text: formatPiggybackPush(agentID, msgs),
 	})
+	if claimHandle != nil {
+		if committer, ok := ctx.Value(pendingDeliveryCommitKey{}).(*pendingDeliveryCommitter); ok && committer != nil {
+			committer.Add(claimHandle)
+			transferred = true
+		} else {
+			claimHandle.Commit()
+			transferred = true
+		}
+	}
 }
 
 func formatWatcherOfflineNudge(agentID, sessionID string) string {
@@ -494,13 +529,18 @@ func formatWatcherOfflineNudgeWithCursor(agentID, sessionID, afterID string) str
 }
 
 func formatWatcherOfflineNudgeForClient(client, agentID, sessionID, afterID string) string {
+	return formatWatcherOfflineNudgeForClientEx(client, agentID, sessionID, afterID, false)
+}
+
+func formatWatcherOfflineNudgeForClientEx(client, agentID, sessionID, afterID string, includeExplicitSession bool) string {
 	aid := strings.TrimSpace(agentID)
 	sid := strings.TrimSpace(sessionID)
 	after := strings.TrimSpace(afterID)
+	includeSID := sid != "" && (includeExplicitSession || !strings.HasPrefix(strings.ToLower(sid), "mcp_"))
 	var b strings.Builder
 	if strings.EqualFold(strings.TrimSpace(client), "pi") {
 		fmt.Fprintf(&b, "[WATCHER OFFLINE: install @snissn/pi-treedb for native Pi SSE push wakeups, or run watch_messages.py --agent-id %s", aid)
-		if sid != "" && !strings.HasPrefix(strings.ToLower(sid), "mcp_") {
+		if includeSID {
 			fmt.Fprintf(&b, " --session-id %s", sid)
 		}
 		b.WriteString(" --once --no-replay")
@@ -511,7 +551,7 @@ func formatWatcherOfflineNudgeForClient(client, agentID, sessionID, afterID stri
 		return b.String()
 	}
 	fmt.Fprintf(&b, "[WATCHER OFFLINE: arm watch_messages.py --agent-id %s", aid)
-	if sid != "" && !strings.HasPrefix(strings.ToLower(sid), "mcp_") {
+	if includeSID {
 		fmt.Fprintf(&b, " --session-id %s", sid)
 	}
 	b.WriteString(" --once --no-replay")
@@ -520,6 +560,28 @@ func formatWatcherOfflineNudgeForClient(client, agentID, sessionID, afterID stri
 	}
 	b.WriteString(" with IsDaemon=true]")
 	return b.String()
+}
+
+func appendPRGateWatcherOfflineNudgeIfNeeded(res *toolCallResult, coordSvc *coord.Service, client, agentID, sessionID, repo, afterID string, explicitSession bool) {
+	if res == nil || res.IsError || coordSvc == nil {
+		return
+	}
+	aid := strings.TrimSpace(agentID)
+	sid := strings.TrimSpace(sessionID)
+	if aid == "" {
+		return
+	}
+	if sid != "" {
+		if coordSvc.HasActiveWatchSubscriberForSession(sid, repo) {
+			return
+		}
+	} else if coordSvc.HasActiveWatchSubscriberForRepo(aid, "", repo) {
+		return
+	}
+	res.Content = append(res.Content, toolContent{
+		Type: "text",
+		Text: formatWatcherOfflineNudgeForClientEx(client, aid, sid, afterID, explicitSession),
+	})
 }
 
 func appendWatcherOfflineNudgeIfNeeded(res *toolCallResult, coordSvc *coord.Service, agentID, sessionID string) {
@@ -579,6 +641,15 @@ func formatPiggybackPush(agentID string, msgs []coord.MessageRecord) string {
 // serveMCPSSE implements MCP Streamable HTTP GET /mcp Server-Sent Events push
 // stream so compatible agents receive zero-polling JSON-RPC 2.0
 // notifications/message frames the instant a user or peer sends a message.
+// mcpSSEMaxWrittenIDs caps the per-stream writtenIDs dedup set (variable for
+// boundary unit tests); unpinned replay dedup also tracks per-recipient O(1)
+// watermarks.
+var mcpSSEMaxWrittenIDs = 4096
+
+// mcpSSEBeforeSubscribeFn is an optional test hook invoked after capturing
+// connectAfterID and before registering the broker subscription.
+var mcpSSEBeforeSubscribeFn func(cursor string)
+
 func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	s.runtimeMu.RLock()
 	coordSvc, err := s.activeCoord()
@@ -645,6 +716,13 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	if lastEventID == "" {
 		lastEventID = strings.TrimSpace(q.Get("after_id"))
 	}
+	connectAfterID := ""
+	if !deliverUnread {
+		connectAfterID = coordSvc.MessageCursor()
+	}
+	if mcpSSEBeforeSubscribeFn != nil {
+		mcpSSEBeforeSubscribeFn(connectAfterID)
+	}
 	sub, unsub, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
 		MCPSessionID:  sessionKey,
 		AgentID:       agentID,
@@ -669,7 +747,87 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.WriteHeader(http.StatusOK)
 
+	writtenIDs := make(map[string]struct{})
+	watermarkByRecipient := make(map[string]string)
+	isSessionPinned := func(msg coord.MessageRecord) bool {
+		return strings.TrimSpace(msg.ToSessionID) != "" || strings.TrimSpace(msg.ToSessionLower) != ""
+	}
+	recipientWatermarkKey := func(msg coord.MessageRecord) string {
+		if msg.Broadcast {
+			return "*"
+		}
+		to := strings.ToLower(strings.TrimSpace(msg.ToLower))
+		if to == "" {
+			to = strings.ToLower(strings.TrimSpace(msg.ToAgentID))
+		}
+		if to == "" || to == "*" {
+			return "*"
+		}
+		return to
+	}
+	alreadyWritten := func(msg coord.MessageRecord) bool {
+		if !isSessionPinned(msg) {
+			if wm := watermarkByRecipient[recipientWatermarkKey(msg)]; wm != "" && msg.ID <= wm {
+				return true
+			}
+		}
+		_, seen := writtenIDs[msg.ID]
+		return seen
+	}
+	lastWrittenID := lastEventID
+	lastWrittenAgent := strings.ToLower(strings.TrimSpace(agentID))
+	lastWrittenSess := strings.ToLower(strings.TrimSpace(sessionID))
+	syncIdentity := func(curAgent, curSess string) {
+		a := strings.ToLower(strings.TrimSpace(curAgent))
+		sess := strings.ToLower(strings.TrimSpace(curSess))
+		if a == "" {
+			return
+		}
+		if lastWrittenAgent == "" {
+			lastWrittenAgent = a
+			lastWrittenSess = sess
+			return
+		}
+		if a != lastWrittenAgent {
+			lastWrittenAgent = a
+			lastWrittenSess = sess
+			lastWrittenID = lastEventID
+			clear(watermarkByRecipient)
+			clear(writtenIDs)
+			return
+		}
+		if sess != lastWrittenSess {
+			// Reset lastWrittenID to the client cursor when session changes so
+			// newly-eligible older session-pinned messages are never skipped.
+			// When refining an empty/mcp_ transport session to its canonical
+			// session, keep both watermarkByRecipient (O(1) per recipient,
+			// survives writtenIDs wraparound without suppressing newly-eligible
+			// alias/session-ID messages) and writtenIDs so previously emitted
+			// messages are not duplicated.
+			isRefine := lastWrittenSess == "" || sess == "" || strings.HasPrefix(lastWrittenSess, "mcp_") || strings.HasPrefix(sess, "mcp_")
+			lastWrittenID = lastEventID
+			if !isRefine {
+				clear(watermarkByRecipient)
+				clear(writtenIDs)
+			}
+			lastWrittenSess = sess
+		}
+	}
+	effectiveFloor := func() string {
+		floor := lastWrittenID
+		if connectAfterID != "" && connectAfterID > floor {
+			floor = connectAfterID
+		}
+		return floor
+	}
 	writeNotif := func(msg coord.MessageRecord) bool {
+		floor := effectiveFloor()
+		if floor != "" && msg.ID <= floor {
+			return true
+		}
+		if alreadyWritten(msg) {
+			return true
+		}
 		level := "info"
 		if msg.Priority == "urgent" || msg.Priority == "high" {
 			level = "warning"
@@ -691,6 +849,144 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		flusher.Flush()
+		if msg.ID > lastWrittenID {
+			lastWrittenID = msg.ID
+		}
+		if !isSessionPinned(msg) {
+			rk := recipientWatermarkKey(msg)
+			if msg.ID > watermarkByRecipient[rk] {
+				watermarkByRecipient[rk] = msg.ID
+			}
+		}
+		if len(writtenIDs) >= mcpSSEMaxWrittenIDs {
+			clear(writtenIDs)
+		}
+		writtenIDs[msg.ID] = struct{}{}
+		return true
+	}
+
+	drainBacklog := func() (bool, bool) {
+		const pageLimit = 50
+		unreadOnly := true
+		scanCursor := ""
+		scanAgent := ""
+		scanSess := ""
+		for {
+			curAgent, curSess, curRepo, curBindGen, ok := coordSvc.SubscriptionSnapshot(sessionKey, agentID, sub.ID)
+			if !ok || strings.TrimSpace(curAgent) == "" {
+				return true, false
+			}
+			syncIdentity(curAgent, curSess)
+			if curAgent != scanAgent || curSess != scanSess {
+				scanCursor = ""
+				scanAgent = curAgent
+				scanSess = curSess
+			}
+			floor := effectiveFloor()
+			if scanCursor > floor {
+				floor = scanCursor
+			}
+			inbox, complete, iErr := coordSvc.InboxDetailed(r.Context(), coord.InboxOptions{
+				AgentID:          curAgent,
+				SessionID:        curSess,
+				Repo:             curRepo,
+				AfterID:          floor,
+				UnreadOnly:       &unreadOnly,
+				IncludeEmptyRepo: true,
+				OldestFirst:      true,
+				SkipUnreadCount:  true,
+				Limit:            pageLimit,
+			})
+			if iErr != nil || !complete {
+				return true, true
+			}
+			if len(inbox.Messages) == 0 {
+				return true, false
+			}
+			beforeCursor := floor
+			for _, m := range inbox.Messages {
+				if curFloor := effectiveFloor(); curFloor != "" && m.ID <= curFloor {
+					continue
+				}
+				if m.ID > scanCursor {
+					scanCursor = m.ID
+				}
+				if alreadyWritten(m) {
+					if m.ID > lastWrittenID {
+						lastWrittenID = m.ID
+					}
+					continue
+				}
+				if !coordSvc.SubscriptionMatchesBindGen(sessionKey, curAgent, sub.ID, curBindGen) {
+					return true, false
+				}
+				if !coordSvc.SubscriptionAcceptsMessage(sessionKey, curAgent, sub.ID, m) {
+					continue
+				}
+				if !writeNotif(m) {
+					return false, false
+				}
+			}
+			if len(inbox.Messages) < pageLimit || scanCursor == beforeCursor {
+				return true, false
+			}
+		}
+	}
+
+	const (
+		minBacklogRetryBackoff = 200 * time.Millisecond
+		maxBacklogRetryBackoff = 2 * time.Second
+	)
+	var retryTimer *time.Timer
+	var retryCh <-chan time.Time
+	retryBackoff := minBacklogRetryBackoff
+	backlogRetryPending := false
+	stopRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer = nil
+			retryCh = nil
+		}
+		retryBackoff = minBacklogRetryBackoff
+	}
+	defer stopRetry()
+	scheduleRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer.Reset(retryBackoff)
+		} else {
+			retryTimer = time.NewTimer(retryBackoff)
+		}
+		retryCh = retryTimer.C
+		if retryBackoff < maxBacklogRetryBackoff {
+			retryBackoff *= 2
+			if retryBackoff > maxBacklogRetryBackoff {
+				retryBackoff = maxBacklogRetryBackoff
+			}
+		}
+	}
+	runDrain := func() bool {
+		ok, needsRetry := drainBacklog()
+		if !ok {
+			return false
+		}
+		if needsRetry {
+			backlogRetryPending = true
+			scheduleRetry()
+		} else {
+			backlogRetryPending = false
+			stopRetry()
+		}
 		return true
 	}
 
@@ -719,34 +1015,14 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 				coordSvc.RebindSessionPushVersioned(r.Context(), sessionKey, strings.TrimSpace(latest.AgentID), rebindSess, rebindHost, repo, latest.BindSeq)
 			}
 		}
-		// Only replay initial unread mail if sub is still at its initial BindGen (0)
+		// Only run the initial durable drain if sub is still at its initial BindGen (0)
 		// for agentID; validate under broker lock before each write so a concurrent
-		// rebind cannot leak or mis-deliver superseded agent mail.
-		if deliverUnread && coordSvc.SubscriptionMatchesBindGen(sessionKey, agentID, sub.ID, 0) {
-			unreadOnly := true
-			if inbox, iErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
-				AgentID:    agentID,
-				SessionID:  sessionID,
-				Repo:       repo,
-				UnreadOnly: &unreadOnly,
-				Limit:      50,
-			}); iErr == nil && len(inbox.Messages) > 0 {
-				// Deliver oldest-first on catch-up replay. Do NOT stamp
-				// DeliveredBySession for passive mcp-sse notifications/message
-				// frames so unread mail still piggybacks on the agent's next
-				// MCP tool call.
-				for i := len(inbox.Messages) - 1; i >= 0; i-- {
-					m := inbox.Messages[i]
-					if lastEventID != "" && m.ID <= lastEventID {
-						continue
-					}
-					if !coordSvc.SubscriptionMatchesBindGen(sessionKey, agentID, sub.ID, 0) {
-						break
-					}
-					if !writeNotif(m) {
-						return
-					}
-				}
+		// rebind cannot leak or mis-deliver superseded agent mail. For live-only
+		// streams (!deliverUnread), effectiveFloor() already enforces connectAfterID
+		// so only post-cursor messages missed before subscription registration drain.
+		if coordSvc.SubscriptionMatchesBindGen(sessionKey, agentID, sub.ID, 0) {
+			if !runDrain() {
+				return
 			}
 		}
 	} else if mcpSess != "" {
@@ -764,6 +1040,11 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			coordSvc.RebindSessionPushVersioned(r.Context(), sessionKey, strings.TrimSpace(bound.AgentID), rebindSess, rebindHost, repo, bound.BindSeq)
 		}
 	}
+	if sub.TakeBacklogPending() {
+		if !runDrain() {
+			return
+		}
+	}
 
 	ticker := time.NewTicker(25 * time.Second)
 	defer ticker.Stop()
@@ -775,6 +1056,20 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
+			if curAgent, curSess, _, _, ok := coordSvc.SubscriptionSnapshot(sessionKey, agentID, sub.ID); ok && strings.TrimSpace(curAgent) != "" {
+				syncIdentity(curAgent, curSess)
+			}
+			if sub.TakeBacklogPending() || backlogRetryPending {
+				if !runDrain() {
+					return
+				}
+				if backlogRetryPending {
+					continue
+				}
+				if floor := effectiveFloor(); floor != "" && msg.ID <= floor {
+					continue
+				}
+			}
 			if !coordSvc.SubscriptionAcceptsMessage(sessionKey, agentID, sub.ID, msg) {
 				continue
 			}
@@ -782,6 +1077,16 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if !writeNotif(msg) {
+				return
+			}
+		case <-sub.BacklogWakeCh():
+			sub.TakeBacklogPending()
+			if !runDrain() {
+				return
+			}
+		case <-retryCh:
+			retryCh = nil
+			if !runDrain() {
 				return
 			}
 		case <-ticker.C:

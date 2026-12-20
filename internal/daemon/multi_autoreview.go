@@ -780,6 +780,12 @@ func (m *MultiDaemon) resolveGitHubAppProvider() (*githubauth.AppTokenProvider, 
 	return prov, true, nil
 }
 
+// GitHubQuotaGovernor returns the daemon's process-wide adaptive GitHub quota
+// governor so background pollers (such as pr_gate) share rate-limit backoff.
+func (m *MultiDaemon) GitHubQuotaGovernor() *autoreview.GitHubQuotaGovernor {
+	return m.autoReviewQuotaGovernor()
+}
+
 func (m *MultiDaemon) autoReviewQuotaGovernor() *autoreview.GitHubQuotaGovernor {
 	if m == nil {
 		return nil
