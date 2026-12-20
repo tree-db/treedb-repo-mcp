@@ -15058,3 +15058,70 @@ func TestInboxDetailed_IgnoresCorruptRecordBeforeAfterID(t *testing.T) {
 		t.Fatalf("expected [%s], got %+v", valid.ID, resp.Messages)
 	}
 }
+
+func TestRepairExistingPRGateMarkers_PreservesConcurrentlyAddedSession(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: "all", Repo: "tree-db/treedb-repo-mcp", Subject: "bc", Body: "bc",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	const sessA = "aaaaaaaa-0000-4000-8000-aaaaaaaaaaaa"
+	const sessB = "bbbbbbbb-0000-4000-8000-bbbbbbbbbbbb"
+	nowUnix := svc.now().Unix()
+
+	// Seed session A in pendingLiveDelivered, then snapshot A while adding session B
+	// concurrently before repairExistingPRGateMarkers finishes for A.
+	snapshotA := MessageRecord{
+		ID:                 msg.ID,
+		ExpiresAt:          msg.ExpiresAt,
+		DeliveredBySession: map[string]int64{sessA: nowUnix},
+	}
+	svc.mu.Lock()
+	svc.recordPendingLiveDeliveredLocked(snapshotA)
+	svc.recordPendingLiveDeliveredLocked(MessageRecord{
+		ID:                 msg.ID,
+		ExpiresAt:          msg.ExpiresAt,
+		DeliveredBySession: map[string]int64{sessB: nowUnix + 1},
+	})
+	svc.mu.Unlock()
+
+	if exists, rErr := svc.repairExistingPRGateMarkers(msg.ID, snapshotA); rErr != nil || !exists {
+		t.Fatalf("repairExistingPRGateMarkers(snapshotA): exists=%v err=%v", exists, rErr)
+	}
+
+	// Session B MUST remain in pendingLiveDelivered after repairing only snapshot A.
+	svc.mu.RLock()
+	entry, stillPresent := svc.pendingLiveDelivered[msg.ID]
+	_, hasA := entry.bySession[sessA]
+	_, hasB := entry.bySession[sessB]
+	svc.mu.RUnlock()
+	if !stillPresent || hasA || !hasB {
+		t.Fatalf("expected only sessB retained after repairing snapshotA, got present=%v hasA=%v hasB=%v", stillPresent, hasA, hasB)
+	}
+
+	// Subsequent retryPendingLiveDelivered persists sessB and clears the entry.
+	svc.retryPendingLiveDelivered(10, nil)
+	svc.mu.RLock()
+	_, remaining := svc.pendingLiveDelivered[msg.ID]
+	svc.mu.RUnlock()
+	if remaining {
+		t.Fatalf("expected pendingLiveDelivered[%s] cleared after repairing sessB", msg.ID)
+	}
+	raw, err := doccodec.GetJSON(svc.msgCol, []byte(msg.ID))
+	if err != nil {
+		t.Fatalf("GetJSON: %v", err)
+	}
+	var rec MessageRecord
+	if err := DecodeMessageRecord(raw, &rec); err != nil {
+		t.Fatalf("DecodeMessageRecord: %v", err)
+	}
+	if rec.DeliveredBySession[sessA] == 0 || rec.DeliveredBySession[sessB] == 0 {
+		t.Fatalf("expected both sessA and sessB persisted, got %+v", rec.DeliveredBySession)
+	}
+}

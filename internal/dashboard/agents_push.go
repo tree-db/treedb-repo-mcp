@@ -244,6 +244,22 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		lastEventID = strings.TrimSpace(q.Get("after_id"))
 	}
 	deliverUnread := !strings.EqualFold(q.Get("deliver_unread"), "false")
+	initialCursorReplay := deliverUnread && lastEventID != ""
+	connectAfterID := ""
+	if !deliverUnread {
+		unreadOnly := true
+		if snap, snapErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
+			AgentID:          agentID,
+			SessionID:        sessionID,
+			Repo:             repo,
+			UnreadOnly:       &unreadOnly,
+			UndeliveredOnly:  true,
+			IncludeEmptyRepo: true,
+			Limit:            1,
+		}); snapErr == nil && len(snap.Messages) > 0 {
+			connectAfterID = snap.Messages[0].ID
+		}
+	}
 	liveFloorID := ""
 	waitForSignal := func(ch <-chan struct{}) bool {
 		select {
@@ -255,8 +271,14 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 	}
-	claimAndWrite := func(m coord.MessageRecord, rollbackGen uint64) (<-chan struct{}, bool, bool) {
-		claimed, claimHandle, waitCh, stale, cErr := coordSvc.ClaimMessageForSessionAfterGen(r.Context(), agentID, sessionID, m.ID, lastEventID, rollbackGen, transport)
+	effectiveScanAfter := func() string {
+		if !deliverUnread && connectAfterID > lastEventID {
+			return connectAfterID
+		}
+		return lastEventID
+	}
+	claimAndWrite := func(m coord.MessageRecord, rollbackGen uint64, allowAlreadyDelivered bool) (<-chan struct{}, bool, bool) {
+		claimed, claimHandle, waitCh, stale, cErr := coordSvc.ClaimMessageForSessionAfterGenReplay(r.Context(), agentID, sessionID, m.ID, lastEventID, rollbackGen, allowAlreadyDelivered, transport)
 		if cErr != nil {
 			return nil, false, false
 		}
@@ -279,9 +301,9 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil, false, true
 	}
-	drainInbox := func(minID string) (bool, bool) {
+	drainInbox := func(minID string, allowAlreadyDelivered bool) (bool, bool) {
 		const pageLimit = 50
-		scanAfterID := lastEventID
+		scanAfterID := effectiveScanAfter()
 		for {
 			unreadOnly := true
 			rollbackGen := coordSvc.DeliveryRollbackGenForSession(agentID, sessionID)
@@ -291,7 +313,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 				SessionID:        sessionID,
 				Repo:             repo,
 				UnreadOnly:       &unreadOnly,
-				UndeliveredOnly:  true,
+				UndeliveredOnly:  !allowAlreadyDelivered,
 				IncludeEmptyRepo: true,
 				OldestFirst:      true,
 				AfterID:          scanAfterID,
@@ -310,7 +332,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 				if (lastEventID != "" && m.ID <= lastEventID) || (minID != "" && m.ID < minID) {
 					continue
 				}
-				wCh, isStale, ok := claimAndWrite(m, rollbackGen)
+				wCh, isStale, ok := claimAndWrite(m, rollbackGen, allowAlreadyDelivered)
 				if !ok {
 					return false, false
 				}
@@ -324,20 +346,20 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if stale {
-				scanAfterID = lastEventID
+				scanAfterID = effectiveScanAfter()
 				continue
 			}
 			if waitCh != nil {
 				if !waitForSignal(waitCh) {
 					return false, false
 				}
-				scanAfterID = lastEventID
+				scanAfterID = effectiveScanAfter()
 				continue
 			}
 			pageLastID := inbox.Messages[len(inbox.Messages)-1].ID
 			if len(inbox.Messages) == pageLimit {
 				if lastEventID != "" && lastEventID > beforeID {
-					scanAfterID = lastEventID
+					scanAfterID = effectiveScanAfter()
 					continue
 				}
 				if minID != "" && pageLastID > scanAfterID {
@@ -390,13 +412,14 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	runDrain := func(minID string) bool {
-		ok, needsRetry := drainInbox(minID)
+		ok, needsRetry := drainInbox(minID, initialCursorReplay)
 		if !ok {
 			return false
 		}
 		if needsRetry {
 			scheduleRetry()
 		} else {
+			initialCursorReplay = false
 			stopRetry()
 		}
 		return true
@@ -424,11 +447,14 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			if lastEventID != "" && msg.ID <= lastEventID {
 				continue
 			}
-			if !deliverUnread && lastEventID == "" && (liveFloorID == "" || msg.ID < liveFloorID) {
+			if !deliverUnread && connectAfterID != "" && msg.ID <= connectAfterID {
+				continue
+			}
+			if !deliverUnread && lastEventID == "" && connectAfterID == "" && (liveFloorID == "" || msg.ID < liveFloorID) {
 				liveFloorID = msg.ID
 			}
 			minID := ""
-			if !deliverUnread && lastEventID == "" {
+			if !deliverUnread && lastEventID == "" && connectAfterID == "" {
 				minID = liveFloorID
 			}
 			if !runDrain(minID) {
@@ -436,9 +462,9 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			}
 		case <-rollbackCh:
 			rollbackCh = coordSvc.DeliveryRollbackSignal()
-			if deliverUnread || lastEventID != "" || liveFloorID != "" {
+			if deliverUnread || lastEventID != "" || connectAfterID != "" || liveFloorID != "" {
 				minID := ""
-				if !deliverUnread && lastEventID == "" {
+				if !deliverUnread && lastEventID == "" && connectAfterID == "" {
 					minID = liveFloorID
 				}
 				if !runDrain(minID) {
@@ -448,7 +474,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 		case <-retryCh:
 			retryCh = nil
 			minID := ""
-			if !deliverUnread && lastEventID == "" {
+			if !deliverUnread && lastEventID == "" && connectAfterID == "" {
 				minID = liveFloorID
 			}
 			if !runDrain(minID) {

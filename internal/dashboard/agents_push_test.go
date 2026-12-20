@@ -1974,3 +1974,123 @@ func TestHandleMessageStream_IncompleteInboxDoesNotAdvanceCursor(t *testing.T) {
 		}
 	}
 }
+
+func TestHandleMessageStream_ReplaysUnackedMessageOnReconnectWithEarlierCursor(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-replay"
+	const sessID = "session-sse-replay-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	msg1, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-rp", ToAgentID: agentID, Repo: repo, Subject: "m1", Body: "m1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+	if _, err := svc.AckMessages(ctx, coord.AckInput{AgentID: agentID, SessionID: sessID, MessageIDs: []string{msg1.ID}}); err != nil {
+		t.Fatalf("AckMessages msg1: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	msg2, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-rp", ToAgentID: agentID, Repo: repo, Subject: "m2", Body: "m2",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg2: %v", err)
+	}
+
+	// Stream 1 delivers and commits msg2, but client fails to process and does NOT ack.
+	rw1 := &recordingFlushResponseWriter{}
+	ctx1, cancel1 := context.WithCancel(ctx)
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&after_id=" + msg1.ID
+	done1 := make(chan struct{})
+	go func() { defer close(done1); h.ServeHTTP(rw1, httptest.NewRequest(http.MethodGet, url, nil).WithContext(ctx1)) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(rw1.ids()) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel1()
+	<-done1
+	if got1 := rw1.ids(); len(got1) != 1 || got1[0] != msg2.ID {
+		t.Fatalf("expected stream 1 to deliver [%s], got %v", msg2.ID, got1)
+	}
+
+	// Client reconnects with cursor msg1 (before msg2); unacked msg2 MUST be replayed.
+	rw2 := &recordingFlushResponseWriter{}
+	ctx2, cancel2 := context.WithCancel(ctx)
+	done2 := make(chan struct{})
+	go func() { defer close(done2); h.ServeHTTP(rw2, httptest.NewRequest(http.MethodGet, url, nil).WithContext(ctx2)) }()
+	deadline = time.Now().Add(2 * time.Second)
+	for len(rw2.ids()) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel2()
+	<-done2
+	if got2 := rw2.ids(); len(got2) != 1 || got2[0] != msg2.ID {
+		t.Fatalf("expected reconnect stream 2 to replay unacked [%s], got %v", msg2.ID, got2)
+	}
+}
+
+func TestHandleMessageStream_DeliverUnreadFalseHonorsCursorWithoutReplayingExisting(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	const agentID = "agent-sse-noreplay"
+	const sessID = "session-sse-noreplay-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	msg1, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-nr", ToAgentID: agentID, Repo: repo, Subject: "m1", Body: "m1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg1: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	// Pre-existing unread message newer than after_id=msg1.
+	_, err = svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-nr", ToAgentID: agentID, Repo: repo, Subject: "m2-existing", Body: "m2",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg2: %v", err)
+	}
+
+	rw := &recordingFlushResponseWriter{}
+	sseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := "/api/messages/stream?agent_id=" + agentID + "&session_id=" + sessID + "&repo=" + repo + "&deliver_unread=false&after_id=" + msg1.ID
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, url, nil).WithContext(sseCtx)) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for rw.flushCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if rw.flushCount() == 0 {
+		t.Fatal("timed out waiting for SSE connected flush")
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	// Send live msg3 after connect; only msg3 should be delivered (NOT pre-existing msg2).
+	msg3, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "sender-nr", ToAgentID: agentID, Repo: repo, Subject: "m3-live", Body: "m3",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage msg3: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for len(rw.ids()) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	got := rw.ids()
+	cancel()
+	<-done
+	if len(got) != 1 || got[0] != msg3.ID {
+		t.Fatalf("expected only live [%s] with deliver_unread=false, got %v", msg3.ID, got)
+	}
+}

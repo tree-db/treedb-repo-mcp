@@ -4996,6 +4996,34 @@ func (s *Service) clearPendingLiveDeliveredLocked(msgID string) {
 	}
 }
 
+func (s *Service) clearPendingLiveDeliveredMarkersLocked(msgID string, cleared MessageRecord) {
+	if len(s.pendingLiveDelivered) == 0 || msgID == "" {
+		return
+	}
+	entry, ok := s.pendingLiveDelivered[msgID]
+	if !ok {
+		return
+	}
+	for k, ts := range cleared.DeliveredBy {
+		if entryTs, exists := entry.byAgent[k]; exists && entryTs <= ts {
+			delete(entry.byAgent, k)
+		}
+	}
+	for k, ts := range cleared.DeliveredBySession {
+		if entryTs, exists := entry.bySession[k]; exists && entryTs <= ts {
+			delete(entry.bySession, k)
+		}
+	}
+	if len(entry.byAgent) == 0 && len(entry.bySession) == 0 {
+		delete(s.pendingLiveDelivered, msgID)
+		if len(s.pendingLiveDelivered) == 0 {
+			s.pendingLiveDelivered = nil
+		}
+		return
+	}
+	s.pendingLiveDelivered[msgID] = entry
+}
+
 func (s *Service) clearPendingLiveDeliveredIdentityLocked(msgID, canonSessionLower, agentLower string) {
 	if len(s.pendingLiveDelivered) == 0 {
 		return
@@ -5071,7 +5099,7 @@ func (s *Service) repairExistingPRGateMarkers(msgID string, markers MessageRecor
 			err = pErr
 			return
 		}
-		s.clearPendingLiveDeliveredLocked(msgID)
+		s.clearPendingLiveDeliveredMarkersLocked(msgID, markers)
 	}()
 	return exists, err
 }

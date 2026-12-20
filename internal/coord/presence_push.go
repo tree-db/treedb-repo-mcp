@@ -3432,7 +3432,7 @@ func (s *Service) DeliveryRollbackGenForSession(agentID, sessionID string) uint6
 // provisional claim (id < msgID, and id > afterID when afterID != "") for the
 // same identity by returning waitCh != nil with claimed=false.
 func (s *Service) ClaimMessageForSessionAfter(ctx context.Context, agentID, sessionID, msgID, afterID, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, error) {
-	claimed, handle, waitCh, _, err := s.claimMessageForSessionLocked(ctx, agentID, sessionID, msgID, afterID, false, 0, transport)
+	claimed, handle, waitCh, _, err := s.claimMessageForSessionLocked(ctx, agentID, sessionID, msgID, afterID, false, 0, false, transport)
 	return claimed, handle, waitCh, err
 }
 
@@ -3441,10 +3441,19 @@ func (s *Service) ClaimMessageForSessionAfter(ctx context.Context, agentID, sess
 // (without reserving) if any competing claim for the same identity rolled back
 // since expectedRollbackGen.
 func (s *Service) ClaimMessageForSessionAfterGen(ctx context.Context, agentID, sessionID, msgID, afterID string, expectedRollbackGen uint64, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, bool, error) {
-	return s.claimMessageForSessionLocked(ctx, agentID, sessionID, msgID, afterID, true, expectedRollbackGen, transport)
+	return s.claimMessageForSessionLocked(ctx, agentID, sessionID, msgID, afterID, true, expectedRollbackGen, false, transport)
 }
 
-func (s *Service) claimMessageForSessionLocked(ctx context.Context, agentID, sessionID, msgID, afterID string, checkRollbackGen bool, expectedRollbackGen uint64, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, bool, error) {
+// ClaimMessageForSessionAfterGenReplay reserves msgID strictly in memory like
+// ClaimMessageForSessionAfterGen, and when allowAlreadyDelivered is true
+// permits replaying unread messages that were previously delivered (for
+// explicit client cursor reconnects), while still respecting active
+// inFlightClaims and acked/read state.
+func (s *Service) ClaimMessageForSessionAfterGenReplay(ctx context.Context, agentID, sessionID, msgID, afterID string, expectedRollbackGen uint64, allowAlreadyDelivered bool, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, bool, error) {
+	return s.claimMessageForSessionLocked(ctx, agentID, sessionID, msgID, afterID, true, expectedRollbackGen, allowAlreadyDelivered, transport)
+}
+
+func (s *Service) claimMessageForSessionLocked(ctx context.Context, agentID, sessionID, msgID, afterID string, checkRollbackGen bool, expectedRollbackGen uint64, allowAlreadyDelivered bool, transport string) (bool, *DeliveryClaimHandle, <-chan struct{}, bool, error) {
 	if s == nil || s.readOnly || strings.TrimSpace(msgID) == "" {
 		return true, nil, nil, false, nil
 	}
@@ -3485,7 +3494,10 @@ func (s *Service) claimMessageForSessionLocked(ctx context.Context, agentID, ses
 	if DecodeMessageRecord(raw, &rec) != nil {
 		return false, nil, nil, false, errors.New("coord: failed to decode message record")
 	}
-	if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) || s.isPendingLiveDeliveredLocked(msgID, canonSessionLower, aliasLowers, nowUnix) || !isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
+	if !isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
+		return false, nil, nil, false, nil
+	}
+	if !allowAlreadyDelivered && (isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) || s.isPendingLiveDeliveredLocked(msgID, canonSessionLower, aliasLowers, nowUnix)) {
 		return false, nil, nil, false, nil
 	}
 	s.prunePendingLiveDeliveredLocked(nowUnix)
