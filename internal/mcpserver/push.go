@@ -708,7 +708,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		lastEventID = strings.TrimSpace(q.Get("after_id"))
 	}
 	connectAfterID := ""
-	if !deliverUnread && lastEventID == "" {
+	if !deliverUnread {
 		connectAfterID = coordSvc.MessageCursor()
 	}
 	sub, unsub, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
@@ -805,13 +805,13 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 
-	drainBacklog := func() bool {
+	drainBacklog := func() (bool, bool) {
 		const pageLimit = 50
 		unreadOnly := true
 		for {
 			curAgent, curSess, curRepo, curBindGen, ok := coordSvc.SubscriptionSnapshot(sessionKey, agentID, sub.ID)
 			if !ok || strings.TrimSpace(curAgent) == "" {
-				return true
+				return true, false
 			}
 			syncIdentity(curAgent, curSess)
 			floor := effectiveFloor()
@@ -826,8 +826,11 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 				SkipUnreadCount:  true,
 				Limit:            pageLimit,
 			})
-			if iErr != nil || !complete || len(inbox.Messages) == 0 {
-				return true
+			if iErr != nil || !complete {
+				return true, true
+			}
+			if len(inbox.Messages) == 0 {
+				return true, false
 			}
 			beforeID := lastWrittenID
 			for _, m := range inbox.Messages {
@@ -835,16 +838,73 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				if !coordSvc.SubscriptionMatchesBindGen(sessionKey, curAgent, sub.ID, curBindGen) {
-					return true
+					return true, false
 				}
 				if !writeNotif(m) {
-					return false
+					return false, false
 				}
 			}
 			if len(inbox.Messages) < pageLimit || lastWrittenID == beforeID {
-				return true
+				return true, false
 			}
 		}
+	}
+
+	const (
+		minBacklogRetryBackoff = 200 * time.Millisecond
+		maxBacklogRetryBackoff = 2 * time.Second
+	)
+	var retryTimer *time.Timer
+	var retryCh <-chan time.Time
+	retryBackoff := minBacklogRetryBackoff
+	backlogRetryPending := false
+	stopRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer = nil
+			retryCh = nil
+		}
+		retryBackoff = minBacklogRetryBackoff
+	}
+	defer stopRetry()
+	scheduleRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer.Reset(retryBackoff)
+		} else {
+			retryTimer = time.NewTimer(retryBackoff)
+		}
+		retryCh = retryTimer.C
+		if retryBackoff < maxBacklogRetryBackoff {
+			retryBackoff *= 2
+			if retryBackoff > maxBacklogRetryBackoff {
+				retryBackoff = maxBacklogRetryBackoff
+			}
+		}
+	}
+	runDrain := func() bool {
+		ok, needsRetry := drainBacklog()
+		if !ok {
+			return false
+		}
+		if needsRetry {
+			backlogRetryPending = true
+			scheduleRetry()
+		} else {
+			backlogRetryPending = false
+			stopRetry()
+		}
+		return true
 	}
 
 	if agentID != "" {
@@ -876,7 +936,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		// for agentID; validate under broker lock before each write so a concurrent
 		// rebind cannot leak or mis-deliver superseded agent mail.
 		if deliverUnread && coordSvc.SubscriptionMatchesBindGen(sessionKey, agentID, sub.ID, 0) {
-			if !drainBacklog() {
+			if !runDrain() {
 				return
 			}
 		}
@@ -896,7 +956,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if sub.TakeBacklogPending() {
-		if !drainBacklog() {
+		if !runDrain() {
 			return
 		}
 	}
@@ -914,9 +974,12 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			if curAgent, curSess, _, _, ok := coordSvc.SubscriptionSnapshot(sessionKey, agentID, sub.ID); ok && strings.TrimSpace(curAgent) != "" {
 				syncIdentity(curAgent, curSess)
 			}
-			if sub.TakeBacklogPending() {
-				if !drainBacklog() {
+			if sub.TakeBacklogPending() || backlogRetryPending {
+				if !runDrain() {
 					return
+				}
+				if backlogRetryPending {
+					continue
 				}
 				if floor := effectiveFloor(); floor != "" && msg.ID <= floor {
 					continue
@@ -929,6 +992,11 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if !writeNotif(msg) {
+				return
+			}
+		case <-retryCh:
+			retryCh = nil
+			if !runDrain() {
 				return
 			}
 		case <-ticker.C:

@@ -2118,6 +2118,8 @@ func (s *Service) RebindSessionPushVersioned(ctx context.Context, mcpSessionID, 
 			ThreadID:        r.ThreadID,
 			Priority:        r.Priority,
 			AfterID:         r.AfterID,
+			OldestFirst:     true,
+			SkipUnreadCount: true,
 			UnreadOnly:      &unreadOnly,
 			UndeliveredOnly: true,
 			Limit:           50,
@@ -2125,17 +2127,7 @@ func (s *Service) RebindSessionPushVersioned(ctx context.Context, mcpSessionID, 
 		if err != nil || len(inbox.Messages) == 0 {
 			continue
 		}
-		// Replay oldest-first so the SSE client sees chronological order,
-		// respecting per-subscription AfterID cursor and monotonic BindGen.
-		// Inbox returns ascending order when AfterID is set, and descending
-		// order when cursorless.
 		ordered := inbox.Messages
-		if r.AfterID == "" && len(ordered) > 1 {
-			ordered = make([]MessageRecord, len(inbox.Messages))
-			for i, m := range inbox.Messages {
-				ordered[len(inbox.Messages)-1-i] = m
-			}
-		}
 		for _, m := range ordered {
 			if r.AfterID != "" && m.ID <= r.AfterID {
 				continue

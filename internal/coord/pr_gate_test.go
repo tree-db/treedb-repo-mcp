@@ -16663,3 +16663,53 @@ func TestPendingLiveDeliveredCap_SharedAcrossPRGateAndDeferredClaims(t *testing.
 		t.Fatalf("expected PR-gate publication to succeed after releasing active claim, got %v", err)
 	}
 }
+
+func TestRebindSessionPush_CursorlessReplaysOldestFirstBeyond50(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	const repo = "tree-db/treedb-repo-mcp"
+	const agentID = "agent-rb-nocursor"
+	const sessID = "session-rb-nocursor-01"
+	const mcpSess = "mcp-rebind-nocursor-01"
+	ctx := context.Background()
+
+	deliverUnread := true
+	sub, unsub, err := svc.SubscribeSessionWithOptions(SubscribeSessionOptions{
+		AgentID:       "",
+		Transport:     "watch",
+		MCPSessionID:  mcpSess,
+		Repo:          repo,
+		DeliverUnread: &deliverUnread,
+	})
+	if err != nil {
+		t.Fatalf("SubscribeSessionWithOptions: %v", err)
+	}
+	defer unsub()
+
+	var sent []string
+	for i := 0; i < 55; i++ {
+		m, sErr := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "sender-rbn", ToAgentID: agentID, Repo: repo,
+			Subject: "msg-" + strconv.Itoa(i), Body: "x",
+		})
+		if sErr != nil {
+			t.Fatalf("SendMessage %d: %v", i, sErr)
+		}
+		sent = append(sent, m.ID)
+	}
+
+	svc.RebindSessionPushVersioned(ctx, mcpSess, agentID, sessID, "host-a", repo, 1)
+	got := drainSub(sub.Ch)
+	if len(got) != 32 {
+		t.Fatalf("expected 32 oldest messages buffered on cursorless rebind, got %d", len(got))
+	}
+	for i := 0; i < 32; i++ {
+		if got[i].ID != sent[i] {
+			t.Fatalf("position %d: expected oldest msg %s, got %s", i, sent[i], got[i].ID)
+		}
+	}
+	if !sub.HasBacklogPending() {
+		t.Fatal("expected HasBacklogPending=true for cursorless >50 unread rebind")
+	}
+}
