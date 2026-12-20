@@ -983,18 +983,17 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 		if err = ctx.Err(); err != nil {
 			return stats, err
 		}
-		if err = s.manager.FlushAll(); err != nil {
-			return collections.TextIndexMaintenanceManagerStats{}, err
-		}
-		opts := collections.TextIndexMaintenanceOptions{
-			Force:                             force,
-			RunStorageCompaction:              compact,
-			RunStorageCompactionOnStorageDebt: compact,
-			StorageCompactionOptions:          defaultStorageCompactionOptions(),
-		}
-		stats, err = s.manager.MaintainTextIndexes(ctx, opts)
-		if err == nil {
-			break
+		if err = s.manager.FlushAll(); err == nil {
+			opts := collections.TextIndexMaintenanceOptions{
+				Force:                             force,
+				RunStorageCompaction:              compact,
+				RunStorageCompactionOnStorageDebt: compact,
+				StorageCompactionOptions:          defaultStorageCompactionOptions(),
+			}
+			stats, err = s.manager.MaintainTextIndexes(ctx, opts)
+			if err == nil {
+				break
+			}
 		}
 		if !isRetryableMaintainError(err) || attempt+1 >= maxMaintainAttempts {
 			return stats, err
@@ -2069,7 +2068,6 @@ func isRetryableMaintainError(err error) bool {
 	return isRetryableVectorIndexRebuildError(err) ||
 		isRetryableColumnAssetGCError(err) ||
 		isRetryableOrderedRootPublishConflict(err) ||
-		errors.Is(err, collections.ErrConcurrentMutation) ||
 		errors.Is(err, backenddb.ErrCompactStorageAuditStale) ||
 		errors.Is(err, backenddb.ErrRecoverableRootSetStale)
 }
