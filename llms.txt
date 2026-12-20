@@ -84,6 +84,8 @@ treedb-repo-mcp sync --config ~/.config/treedb-mcp/repos.toml
 treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.0.0.1:7337
 ```
 
+Recommended for `[auto_review]` / org discovery: dedicated GitHub App (`[github_auth]`) + HMAC-SHA256 verified `POST /webhooks/github` (`webhook_secret_env`), exposing only `^/webhooks/github$` over HTTPS. Full setup guide: `docs/github-app-and-webhooks.md` (`examples/pr-review-demo/repos.github-app.example.toml`).
+
 ## MCP Client Configuration
 
 ### Antigravity (`~/.gemini/config/mcp_config.json`) / Cursor (`~/.cursor/mcp.json`) / Claude Desktop (Stdio, Multi-Repo Auto-Start)
