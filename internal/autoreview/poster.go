@@ -135,6 +135,7 @@ type GitHubPoster struct {
 	MaxPages       int
 	UserAgent      string
 	TrustedAuthors []string // optional configured GitHub login(s) trusted to own dedup markers; defaults to GET /user login for Token
+	QuotaGovernor  *GitHubQuotaGovernor
 
 	mu             sync.Mutex
 	resolvedLogin  string
@@ -734,7 +735,13 @@ func (p *GitHubPoster) activeRateLimitUntil() (time.Time, bool) {
 	now := p.now()
 	p.mu.Lock()
 	until := p.rateLimitUntil
+	gov := p.QuotaGovernor
 	p.mu.Unlock()
+	if gov != nil {
+		if govUntil, limited := gov.BackoffUntil(); limited && govUntil.After(until) {
+			until = govUntil
+		}
+	}
 	if !until.IsZero() && now.Before(until) {
 		return until, true
 	}
@@ -836,6 +843,9 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 		return nil, resp.Header, resp.StatusCode, fmt.Errorf("autoreview: github %s %s was redirected to %s", method, sanitizeURLForErr(rawURL), resp.Request.Method)
 	}
 
+	if p.QuotaGovernor != nil {
+		p.QuotaGovernor.Observe(resp.StatusCode, resp.Header, "")
+	}
 	if resp.StatusCode == http.StatusNotModified && hasCachedETag {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		hdr := resp.Header.Clone()
@@ -865,6 +875,9 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 			StatusCode: resp.StatusCode,
 			Message:    msg,
 			RetryAfter: strings.TrimSpace(resp.Header.Get("Retry-After")),
+		}
+		if p.QuotaGovernor != nil {
+			p.QuotaGovernor.Observe(resp.StatusCode, resp.Header, msg)
 		}
 		if isRateLimitResponse(resp.StatusCode, resp.Header, msg) {
 			until := parseGitHubRateLimitReset(p.now(), resp.Header)
