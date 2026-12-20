@@ -5195,6 +5195,10 @@ func (s *Service) prunePendingLiveDelivered() {
 	s.mu.Unlock()
 }
 
+func (s *Service) pendingLiveDeliveryCapacityFullLocked(extra int) bool {
+	return len(s.pendingLiveDelivered)+s.activeSSEClaims+extra >= maxPendingLiveDelivered
+}
+
 func (s *Service) prunePendingLiveDeliveredLocked(nowUnix int64) {
 	if len(s.pendingLiveDelivered) == 0 {
 		return
@@ -5556,7 +5560,7 @@ func (s *Service) sendPRGateMessageIdempotent(
 			id = newID("msg", idNow)
 		}
 		s.prunePendingLiveDeliveredLocked(now.Unix())
-		if len(s.pendingLiveDelivered) >= maxPendingLiveDelivered {
+		if s.pendingLiveDeliveryCapacityFullLocked(0) {
 			err = fmt.Errorf("coord: pending live-delivery marker cache full (%d); deferring new pr_gate publication", maxPendingLiveDelivered)
 			return
 		}

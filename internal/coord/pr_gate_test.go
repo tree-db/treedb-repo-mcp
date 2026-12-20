@@ -16609,3 +16609,57 @@ func TestPRGateWatcher_FlushOnlyRepairsCoalescePerService(t *testing.T) {
 		t.Fatalf("expected coalesced flush obligation cleared after success, got %d", afterOK)
 	}
 }
+
+func TestPendingLiveDeliveredCap_SharedAcrossPRGateAndDeferredClaims(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const agentID = "agent-cap-shared"
+	const sessID = "session-cap-shared-01"
+	const repo = "tree-db/treedb-repo-mcp"
+
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "sender", ToAgentID: agentID, Repo: repo, Subject: "m", Body: "m",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	// Fill 4095 pendingLiveDelivered entries + 1 active SSE claim = 4096 cap.
+	exp := svc.now().Unix() + 3600
+	svc.mu.Lock()
+	svc.pendingLiveDelivered = make(map[string]liveDeliveryMarker, maxPendingLiveDelivered-1)
+	for i := 0; i < maxPendingLiveDelivered-1; i++ {
+		id := "msg-pend-" + strconv.Itoa(i)
+		svc.pendingLiveDelivered[id] = liveDeliveryMarker{expiresAt: exp}
+	}
+	svc.mu.Unlock()
+
+	claimed, handle, cErr := svc.ClaimMessageForSession(ctx, agentID, sessID, msg.ID, "sse")
+	if cErr != nil || !claimed || handle == nil {
+		t.Fatalf("expected 4096th slot claim to succeed, got claimed=%v err=%v", claimed, cErr)
+	}
+	defer handle.Rollback()
+
+	// Now 4095 pending + 1 activeSSEClaim == 4096 -> PR-gate publication MUST be deferred.
+	var inserted, published, markersPersisted bool
+	var pgMsgID string
+	var pendingMarkerRec *MessageRecord
+	pgErr := svc.sendPRGateMessageIdempotent(
+		ctx, agentID, sessID, repo, "task", "pr-gate:cap#1", "high", "s", "b",
+		&pgMsgID, time.Time{}, &inserted, &published, &markersPersisted, &pendingMarkerRec, false,
+	)
+	if pgErr == nil || !strings.Contains(pgErr.Error(), "marker cache full") {
+		t.Fatalf("expected PR-gate publication rejected at combined 4096 cap, got %v", pgErr)
+	}
+
+	// Releasing the active SSE claim frees the 4096th slot -> PR-gate publication succeeds.
+	handle.Rollback()
+	if err := svc.sendPRGateMessageIdempotent(
+		ctx, agentID, sessID, repo, "task", "pr-gate:cap#1", "high", "s", "b",
+		&pgMsgID, time.Time{}, &inserted, &published, &markersPersisted, &pendingMarkerRec, false,
+	); err != nil {
+		t.Fatalf("expected PR-gate publication to succeed after releasing active claim, got %v", err)
+	}
+}

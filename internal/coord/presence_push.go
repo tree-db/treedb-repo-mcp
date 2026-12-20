@@ -3715,7 +3715,7 @@ func (s *Service) reserveBatchForWait(ctx context.Context, aid, sessionID, after
 		if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) || s.isPendingLiveDeliveredLocked(m.ID, canonSessionLower, aliasLowers, nowUnix) || !isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
 			continue
 		}
-		if len(s.pendingLiveDelivered)+s.activeSSEClaims+len(reservedTargets) >= maxPendingLiveDelivered {
+		if s.pendingLiveDeliveryCapacityFullLocked(len(reservedTargets)) {
 			return nil, nil, nil, false, fmt.Errorf("coord: pending live-delivery marker cache full (%d); deferring wait delivery claim", maxPendingLiveDelivered)
 		}
 		target := claimedDeliveryTarget{agentKey: low}
@@ -3927,7 +3927,7 @@ func (s *Service) claimMessageForSessionLocked(ctx context.Context, agentID, ses
 		return false, nil, nil, false, nil
 	}
 	s.prunePendingLiveDeliveredLocked(nowUnix)
-	if len(s.pendingLiveDelivered)+s.activeSSEClaims >= maxPendingLiveDelivered {
+	if s.pendingLiveDeliveryCapacityFullLocked(0) {
 		return false, nil, nil, false, fmt.Errorf("coord: pending live-delivery marker cache full (%d); deferring SSE delivery claim", maxPendingLiveDelivered)
 	}
 	target := claimedDeliveryTarget{agentKey: low}
