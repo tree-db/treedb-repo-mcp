@@ -193,3 +193,42 @@ func TestDoctor_ReportsMissingGitHubAppPrivateKeyEnv(t *testing.T) {
 		t.Fatalf("expected failure for missing private_key_env, got %+v", rep)
 	}
 }
+
+func TestRemoveCodexTOML_ArrayOfTablesAndWritePrivate(t *testing.T) {
+	dir := t.TempDir()
+	// Array-of-tables [[skills.config]] immediately after [mcp_servers.treedb] must be preserved!
+	p := filepath.Join(dir, "config.toml")
+	src := "[mcp_servers.treedb]\ncommand = \"treedb-repo-mcp\"\n\n[[skills.config]]\nname = \"keep-me\"\n"
+	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeCodexTOMLMCPSection(p, "treedb", false); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(p)
+	if strings.Contains(string(got), "[mcp_servers.treedb]") || !strings.Contains(string(got), "[[skills.config]]") || !strings.Contains(string(got), "keep-me") {
+		t.Fatalf("array-of-tables lost:\n%s", string(got))
+	}
+
+	// writePrivateFileAtomic must overwrite an existing 0644 file with 0600 atomically.
+	out := filepath.Join(dir, "report.md")
+	if err := os.WriteFile(out, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFileAtomic(out, []byte("secret-redacted")); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("got mode %o, want 0600", info.Mode().Perm())
+	}
+
+	// Configured repo name redaction in free text.
+	bundle := buildBugReportBundleWithRepos(dir, filepath.Join(dir, "missing.toml"), "failed on acme/top-secret", []string{"acme/top-secret"})
+	if strings.Contains(bundle, "acme/top-secret") {
+		t.Fatalf("repo name leaked into bundle:\n%s", bundle)
+	}
+}

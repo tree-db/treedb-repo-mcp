@@ -295,7 +295,22 @@ func redactDiagnosticText(in string) string {
 
 // buildBugReportBundle emits strictly allowlisted anonymized status fields —
 // never raw executable paths, raw registry errors, repo names, or private keys.
+func redactRepoNames(in string, repoNames []string) string {
+	out := redactDiagnosticText(in)
+	for _, name := range repoNames {
+		if name == "" || strings.EqualFold(name, "tree-db/treedb-repo-mcp") {
+			continue
+		}
+		out = strings.ReplaceAll(out, name, "[REDACTED_REPO]")
+	}
+	return out
+}
+
 func buildBugReportBundle(home, cfgPath, note string) string {
+	return buildBugReportBundleWithRepos(home, cfgPath, note, nil)
+}
+
+func buildBugReportBundleWithRepos(home, cfgPath, note string, repoNames []string) string {
 	rep := buildDoctorReport(home, cfgPath)
 	var b strings.Builder
 	fmt.Fprintf(&b, "### Environment\n")
@@ -303,7 +318,7 @@ func buildBugReportBundle(home, cfgPath, note string) string {
 	fmt.Fprintf(&b, "- OS/Arch: `%s`\n", rep.OSArch)
 	fmt.Fprintf(&b, "- Overall doctor status: `%s`\n", rep.Overall)
 	if strings.TrimSpace(note) != "" {
-		fmt.Fprintf(&b, "\n### User Summary\n%s\n", redactDiagnosticText(strings.TrimSpace(note)))
+		fmt.Fprintf(&b, "\n### User Summary\n%s\n", redactRepoNames(strings.TrimSpace(note), repoNames))
 	}
 	fmt.Fprintf(&b, "\n### Anonymized Doctor Checks\n")
 	for _, c := range rep.Checks {
@@ -377,20 +392,28 @@ func runBugReport(args []string) error {
 		return err
 	}
 	home, _ := os.UserHomeDir()
-	bundle := buildBugReportBundle(home, *cfgPath, *note)
+	var repoNames []string
+	if reg, rErr := config.LoadRegistry(config.ExpandHomePath(*cfgPath)); rErr == nil {
+		for _, r := range reg.Repos {
+			if n := strings.TrimSpace(r.Name); n != "" {
+				repoNames = append(repoNames, n)
+			}
+			if g := strings.TrimSpace(r.GitHubRepo); g != "" {
+				repoNames = append(repoNames, g)
+			}
+		}
+	}
+	bundle := buildBugReportBundleWithRepos(home, *cfgPath, *note, repoNames)
 	fmt.Println("=== Redacted Level-1 Diagnostic Bundle (nothing sent automatically) ===")
 	fmt.Println(bundle)
 	if p := strings.TrimSpace(*outFile); p != "" {
 		resolvedOut := config.ExpandHomePath(p)
-		if err := writeFileAtomic(resolvedOut, []byte(bundle), 0o600); err != nil {
-			return err
-		}
-		if err := os.Chmod(resolvedOut, 0o600); err != nil {
+		if err := writePrivateFileAtomic(resolvedOut, []byte(bundle)); err != nil {
 			return err
 		}
 		fmt.Printf("\nSaved redacted bundle to %s (mode 0600)\n", p)
 	}
-	fmt.Printf("\nPre-filled GitHub Issue URL (review before submitting):\n%s\n", buildGitHubIssueURL(*title, bundle))
+	fmt.Printf("\nPre-filled GitHub Issue URL (review before submitting):\n%s\n", buildGitHubIssueURL(redactRepoNames(*title, repoNames), bundle))
 	return nil
 }
 
@@ -495,7 +518,8 @@ func isManagedTreeDBServerEntry(val any) bool {
 	}
 	if rawURL, ok := m["url"].(string); ok {
 		if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil && u.Host != "" {
-			if strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/mcp") {
+			if strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/mcp") &&
+				(strings.Contains(strings.ToLower(u.Host), "treedb") || u.Port() == "7337") {
 				return true
 			}
 		}
@@ -553,18 +577,84 @@ func stripTOMLHeaderLine(line string) (string, bool) {
 	if !strings.HasPrefix(trim, "[") {
 		return "", false
 	}
-	if end := strings.IndexByte(trim, ']'); end > 0 {
-		after := strings.TrimSpace(trim[end+1:])
-		if after == "" || strings.HasPrefix(after, "#") {
-			return strings.TrimSpace(trim[:end+1]), true
+	isArray := strings.HasPrefix(trim, "[[")
+	closeTok := "]"
+	if isArray {
+		closeTok = "]]"
+	}
+	start := len(closeTok)
+	inSingle, inDouble, escaped := false, false, false
+	for i := start; i < len(trim); i++ {
+		c := trim[i]
+		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case ']':
+			if strings.HasPrefix(trim[i:], closeTok) {
+				after := strings.TrimSpace(trim[i+len(closeTok):])
+				if after == "" || strings.HasPrefix(after, "#") {
+					return strings.TrimSpace(trim[:i+len(closeTok)]), true
+				}
+				return "", false
+			}
 		}
 	}
 	return "", false
 }
 
 func isManagedCodexTOMLSection(sectionLines []string) bool {
-	joined := strings.ToLower(strings.Join(sectionLines, "\n"))
-	return strings.Contains(joined, "treedb-repo-mcp") || strings.Contains(joined, "/mcp")
+	for _, raw := range sectionLines[1:] {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		idx := strings.IndexByte(line, '=')
+		if idx <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:idx])
+		val := strings.TrimSpace(line[idx+1:])
+		if key == "command" {
+			if unq := strings.Trim(val, "\"'"); unq != "" {
+				base := strings.ToLower(filepath.Base(strings.TrimSpace(unq)))
+				if base == "treedb-repo-mcp" || base == "treedb-repo-mcp.exe" {
+					return true
+				}
+			}
+		}
+		if key == "url" {
+			if unq := strings.Trim(val, "\"'"); unq != "" {
+				if u, err := url.Parse(strings.TrimSpace(unq)); err == nil && u.Host != "" && strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/mcp") {
+					if strings.Contains(strings.ToLower(u.Host), "treedb") || u.Port() == "7337" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func removeCodexTOMLMCPSection(path, sectionName string, dryRun bool) error {
@@ -662,6 +752,39 @@ func runSetupUninstall(home string, clients []string, dryRun bool) error {
 		fmt.Printf("Dry run complete: would remove TreeDB-managed entries for client(s): %s\n", strings.Join(clients, ", "))
 	} else {
 		fmt.Printf("Removed TreeDB-managed entries for client(s): %s (custom configs and skills preserved)\n", strings.Join(clients, ", "))
+	}
+	return nil
+}
+
+func writePrivateFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".treedb-report-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
 	}
 	return nil
 }
