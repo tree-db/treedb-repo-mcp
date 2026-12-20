@@ -2,27 +2,36 @@
 
 > Compressed copy-on-write B+Tree engine (Memtable + Command WAL + Dictionary-ZSTD outer leaves + compressed secondary, lexical text, and HNSW vector indexes + multi-node Raft + Mongo gateway) and commit-exact Model Context Protocol (MCP) server (`v0.16.0`) for multi-repository code search, local PDF & rich-document corpora, AST call & citation graphs, GitHub history, and scoped code-linked agent memory.
 
-## Agent Self-Install Playbook (Run All 4 Steps — Do Not Skip Skills/Directive)
+## Agent Self-Install Playbook (Discover → Ask Once → Preview → Apply → Verify)
 
-Pairing `treedb-repo-mcp` with its search and scoped-memory skills is critical (in our benchmarks, adding the skills/directive lifted ORCA-Bench RCA from `65.2%` to `87.0%` and SWE-bench Verified from `50.0%` to `75.0%` vs. raw MCP alone). Always run all 4 steps:
+Pairing `treedb-repo-mcp` with its search and scoped-memory skills is critical (in our benchmarks, adding the skills/directive lifted ORCA-Bench RCA from `65.2%` to `87.0%` and SWE-bench Verified from `50.0%` to `75.0%` vs. raw MCP alone). **Always ask the user before modifying global client configs** (unless the user explicitly requests unattended/CI defaults):
 
-```sh
-# 1. Install the static binary (SHA-256 verified)
-curl -fsSL https://treedb.dev/install.sh | sh
+1. **Install & discover (read-only):**
+   ```sh
+   curl -fsSL https://treedb.dev/install.sh | sh
+   treedb-repo-mcp setup --print-questions
+   ```
+2. **Ask the user once (1 compact turn — let them reply `"defaults"` for the safe solo baseline):**
+   Present the questions returned by `setup --print-questions`:
+   - **Clients & instruction profile:** Which detected editors to configure, and **`solo`** *(lean default)* vs. **`fleet`** *(multi-agent coordination, leases, compute pool, trace rules)*.
+   - **Run mode / daemon:** **Local on-demand** *(recommended for solo laptops — private Unix socket, no background service)*, **Local HTTP daemon + `/dashboard`** (`127.0.0.1:7337`), or **Connect to an existing shared server URL**.
+   - **Optional extras** *(mention briefly)*: Apple Silicon local Metal embeddings (`darwin/arm64` only, ~168 MB), PR auto-review GitHub App + HMAC webhooks (`docs/github-app-and-webhooks.md`), PDF/doc corpora, or OTLP traces.
+   - **Website & dashboard preview:** Share `https://treedb.ai` and `https://treedb.dev` (plus `/dashboard` if HTTP enabled) and ask before opening a browser.
+   - **Level-1 bug reports opt-in (default: `off`):** Clearly state that no source code, prompts, file paths, repo names, or tokens ever leave the machine; Level-1 only generates a previewable redacted bundle + pre-filled GitHub Issue URL via the planned Level-1 diagnostic command (`#672`; stored in `~/.config/treedb-mcp/preferences.json`).
+3. **Preview → apply explicitly** *(pass the exact same `--client`, `--profile`, `--bug-reports`, and optional `--url` flags to both commands; omit `--url` for local stdio, pass `--url http://127.0.0.1:7337/mcp` for local HTTP daemon, or the user's shared server URL for remote)*:
+   ```sh
+   treedb-repo-mcp setup --dry-run --non-interactive --profile <solo|fleet> --run-mode <stdio|http_daemon|remote> --bug-reports <off|local> --client <selected> [--url <http://.../mcp>]
+   treedb-repo-mcp setup --non-interactive --profile <solo|fleet> --run-mode <stdio|http_daemon|remote> --bug-reports <off|local> --client <selected> [--url <http://.../mcp>]
+   ```
+4. **Register, verify, and run a "First 60 Seconds" payoff query** *(skip local `repo add`/`sync` when connecting to an existing remote shared server; start `treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.0.0.1:7337` if local HTTP daemon mode was chosen)*:
+   ```sh
+   treedb-repo-mcp repo add "$(pwd)"
+   treedb-repo-mcp sync
+   treedb-repo-mcp repos status
+   ```
+   Show one real `find_symbol` / `search_code` hit and 3 starter prompts tailored to the repo.
 
-# 2. Wire MCP config + install bundled skills (treedb-repo-mcp-search & treedb-agent-memory)
-#    + write client directive (CLAUDE.md / AGENTS.md / GEMINI.md / .cursor/rules/treedb.mdc / ~/.pi/agent/AGENTS.md)
-treedb-repo-mcp setup
-
-# 3. Register and index the current workspace
-treedb-repo-mcp repo add "$(pwd)"
-treedb-repo-mcp sync
-
-# 4. Verify green health and zero commit lag
-treedb-repo-mcp repos status
-```
-
-*(Non-interactive 1-liner: `TREEDB_MCP_AUTO_SETUP=1 sh -c "$(curl -fsSL https://treedb.dev/install.sh)" && treedb-repo-mcp repo add "$(pwd)" && treedb-repo-mcp sync`.)*
+*(Explicitly unattended/CI defaults only: `TREEDB_MCP_AUTO_SETUP=1 sh -c "$(curl -fsSL https://treedb.dev/install.sh)" && treedb-repo-mcp repo add "$(pwd)" && treedb-repo-mcp sync` — keeps bug reports `off` and never opens a browser.)*
 
 ## Install TreeDB for Agents (`treedb-repo-mcp`)
 
