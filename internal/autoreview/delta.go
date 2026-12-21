@@ -535,7 +535,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	if len(trimmed) == 0 {
 		return nil, false
 	}
-	if trimmed[0] == '{' && jsoncodec.Valid(trimmed) {
+	if (trimmed[0] == '{' || trimmed[0] == '[') && jsoncodec.Valid(trimmed) {
 		return trimmed, true
 	}
 
@@ -566,10 +566,12 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 			break
 		}
 		cand := bytes.TrimSpace([]byte(text[bodyStart : bodyStart+closeRel]))
-		if len(cand) > 0 && cand[0] == '{' && jsoncodec.Valid(cand) {
+		if len(cand) > 0 && (cand[0] == '{' || cand[0] == '[') && jsoncodec.Valid(cand) {
 			validFenced = append(validFenced, span{start: bodyStart, end: bodyStart + closeRel})
-			if _, err := decodeFindingDeltaPayload(cand); err == nil {
-				return cand, true
+			if cand[0] == '{' {
+				if _, err := decodeFindingDeltaPayload(cand); err == nil {
+					return cand, true
+				}
 			}
 			if firstFenced == nil {
 				firstFenced = cand
@@ -583,9 +585,11 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	confirmedOffsets := findAllSubsliceOffsets(trimmed, []byte(`"review_confirmed"`), 128)
 	const maxBraceDepth = 512
 	openStack := make([]int, 0, 32)
+	bracketStack := make([]int, 0, 16)
 	var (
 		withConfirmed []span
 		topSpans      []span
+		arraySpans    []span
 		otherTop      []span
 		inString      bool
 		escaped       bool
@@ -616,6 +620,27 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 				openStack[len(openStack)-1] = i
 			} else {
 				openStack = append(openStack, i)
+			}
+		case '[':
+			if len(bracketStack) >= maxBraceDepth {
+				copy(bracketStack, bracketStack[1:])
+				bracketStack[len(bracketStack)-1] = i
+			} else {
+				bracketStack = append(bracketStack, i)
+			}
+		case ']':
+			if len(bracketStack) == 0 {
+				continue
+			}
+			start := bracketStack[len(bracketStack)-1]
+			bracketStack = bracketStack[:len(bracketStack)-1]
+			if len(bracketStack) == 0 && len(openStack) == 0 {
+				if len(arraySpans) >= maxJSONExtractCandidates {
+					copy(arraySpans, arraySpans[1:])
+					arraySpans[len(arraySpans)-1] = span{start: start, end: i + 1}
+				} else {
+					arraySpans = append(arraySpans, span{start: start, end: i + 1})
+				}
 			}
 		case '}':
 			if len(openStack) == 0 {
@@ -671,17 +696,30 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		return ok
 	}
 
-	// Track syntactically valid top-level objects so nested objects inside a
-	// schema-invalid enclosing JSON object cannot bypass delta validation.
-	var validTop []span
+	// Track syntactically valid top-level objects and arrays so nested objects
+	// inside a schema-invalid enclosing object or JSON array cannot bypass validation.
+	var (
+		validTop    []span
+		validArrays []span
+	)
 	for _, ts := range topSpans {
 		if tryValidate(ts) {
 			validTop = append(validTop, ts)
 		}
 	}
+	for _, as := range arraySpans {
+		if tryValidate(as) {
+			validArrays = append(validArrays, as)
+		}
+	}
 	isInsideValidEnclosing := func(s span) bool {
 		for _, enc := range validFenced {
 			if s.start >= enc.start && s.end <= enc.end {
+				return true
+			}
+		}
+		for _, enc := range validArrays {
+			if s.start > enc.start && s.end < enc.end {
 				return true
 			}
 		}
@@ -712,6 +750,9 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	var otherFallback []byte
 	for i := len(otherTop) - 1; i >= 0; i-- {
 		s := otherTop[i]
+		if isInsideValidEnclosing(s) {
+			continue
+		}
 		cand := trimmed[s.start:s.end]
 		if tryValidate(s) {
 			if _, err := decodeFindingDeltaPayload(cand); err == nil {
