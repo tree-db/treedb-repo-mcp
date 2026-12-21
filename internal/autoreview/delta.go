@@ -634,13 +634,11 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 			}
 			start := bracketStack[len(bracketStack)-1]
 			bracketStack = bracketStack[:len(bracketStack)-1]
-			if len(bracketStack) == 0 && len(openStack) == 0 {
-				if len(arraySpans) >= maxJSONExtractCandidates {
-					copy(arraySpans, arraySpans[1:])
-					arraySpans[len(arraySpans)-1] = span{start: start, end: i + 1}
-				} else {
-					arraySpans = append(arraySpans, span{start: start, end: i + 1})
-				}
+			if len(arraySpans) >= maxJSONExtractCandidates {
+				copy(arraySpans, arraySpans[1:])
+				arraySpans[len(arraySpans)-1] = span{start: start, end: i + 1}
+			} else {
+				arraySpans = append(arraySpans, span{start: start, end: i + 1})
 			}
 		case '}':
 			if len(openStack) == 0 {
