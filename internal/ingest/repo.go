@@ -112,7 +112,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	}
 	var stats RepoSyncStats
 	stats.HeadSHA = gitHeadSHA(cfg.RepoDir)
-	cleanBefore := stats.HeadSHA != "" && gitWorkingTreeClean(cfg.RepoDir)
+	cleanBefore := stats.HeadSHA != "" && gitWorkingTreeClean(ctx, cfg.RepoDir, opts.Logf)
 
 	repoRoot, err := openRepoRoot(cfg.RepoDir)
 	if err != nil {
@@ -227,7 +227,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	}
 	var workingTreeClean *bool
 	if stats.HeadSHA != "" {
-		cleanAfter := cleanBefore && gitHeadSHA(cfg.RepoDir) == stats.HeadSHA && gitWorkingTreeClean(cfg.RepoDir)
+		cleanAfter := cleanBefore && gitHeadSHA(cfg.RepoDir) == stats.HeadSHA && gitWorkingTreeClean(ctx, cfg.RepoDir, opts.Logf)
 		workingTreeClean = &cleanAfter
 	}
 	prevCaptionCount := 0
@@ -332,7 +332,16 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 
 	var stats RepoSyncStats
 	stats.HeadSHA = gitHeadSHA(cfg.RepoDir)
-	cleanBefore := stats.HeadSHA != "" && gitWorkingTreeClean(cfg.RepoDir)
+	cleanBefore := stats.HeadSHA != "" && gitWorkingTreeClean(ctx, cfg.RepoDir, opts.Logf)
+	// Capture prior watermark before deleteRepoFiles/syncFileList call invalidateRepoBaseClean.
+	priorState, hasPriorState, _ := st.GetSyncState("repo")
+	priorHead := priorState.HeadSHA
+	var priorClean *bool
+	if priorState.WorkingTreeClean != nil {
+		v := *priorState.WorkingTreeClean
+		priorClean = &v
+	}
+	priorBaseInvalidated := priorState.BaseInvalidated
 
 	existing := make(map[string]RepoFileMeta, len(relPaths))
 	var toIndex []string
@@ -460,22 +469,30 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 	}
 	if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 {
 		prev, _, _ := st.GetSyncState("repo")
-		prevHead := prev.HeadSHA
 		prev.GitHubRepo = cfg.GitHubRepo
 		prev.RepoDir = cfg.RepoDir
 		prev.SourceKind = cfg.ResolvedSourceKind()
 		prev.HeadSHA = stats.HeadSHA
 		if stats.HeadSHA != "" {
 			// Incremental path-only sync preserves clean status only if the prior
-			// full sync was clean at the exact same HEAD and the tree is clean before & after.
+			// sync was clean (and not invalidated) at the exact same HEAD and the
+			// tree is clean before & after.
 			cleanAfter := cleanBefore &&
-				prevHead == stats.HeadSHA &&
-				prev.WorkingTreeClean != nil && *prev.WorkingTreeClean &&
+				hasPriorState &&
+				!priorBaseInvalidated &&
+				priorHead == stats.HeadSHA &&
+				priorClean != nil && *priorClean &&
 				gitHeadSHA(cfg.RepoDir) == stats.HeadSHA &&
-				gitWorkingTreeClean(cfg.RepoDir)
+				gitWorkingTreeClean(ctx, cfg.RepoDir, opts.Logf)
 			prev.WorkingTreeClean = &cleanAfter
+			if cleanAfter {
+				prev.BaseInvalidated = false
+			} else {
+				prev.BaseInvalidated = priorBaseInvalidated
+			}
 		} else {
 			prev.WorkingTreeClean = nil
+			prev.BaseInvalidated = false
 		}
 		prev.SyncedAt = time.Now().UTC()
 		if useEmbeddings {
@@ -2663,11 +2680,12 @@ func invalidateRepoBaseClean(st *store.Store) error {
 	if err != nil || !ok {
 		return nil
 	}
-	if rec.WorkingTreeClean != nil && !*rec.WorkingTreeClean {
+	if rec.BaseInvalidated && rec.WorkingTreeClean != nil && !*rec.WorkingTreeClean {
 		return nil
 	}
 	dirty := false
 	rec.WorkingTreeClean = &dirty
+	rec.BaseInvalidated = true
 	rec.SyncedAt = time.Now().UTC()
 	return st.PutSyncState("repo", rec)
 }
@@ -3509,18 +3527,66 @@ func buildDefaultPageOCR(cfg config.Config) extract.PageOCR {
 	}
 }
 
+func scrubbedGitStatusEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToUpper(k) {
+		case "GIT_DIR",
+			"GIT_WORK_TREE",
+			"GIT_INDEX_FILE",
+			"GIT_OBJECT_DIRECTORY",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_COMMON_DIR",
+			"GIT_SUPER_PREFIX",
+			"GIT_PREFIX",
+			"GIT_NAMESPACE",
+			"GIT_CONFIG",
+			"GIT_CONFIG_PARAMETERS",
+			"GIT_CONFIG_COUNT":
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "GIT_TERMINAL_PROMPT=0")
+	return out
+}
+
 // gitWorkingTreeClean reports true iff repoDir is a git working tree with zero
 // staged, unstaged, or untracked (non-ignored) changes.
-func gitWorkingTreeClean(repoDir string) bool {
+func gitWorkingTreeClean(ctx context.Context, repoDir string, logf func(string, ...any)) bool {
 	if strings.TrimSpace(repoDir) == "" {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "status", "--porcelain=v1", "-z")
-	out, err := cmd.Output()
-	if err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > defaultGitLocalTimeout {
+		runCtx, cancel = context.WithTimeout(ctx, defaultGitLocalTimeout)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(runCtx, "git", "--no-optional-locks", "-C", repoDir, "status", "--porcelain=v1", "-z")
+	configureGitCommand(cmd)
+	cmd.Env = scrubbedGitStatusEnv()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if logf != nil {
+			msg := strings.TrimSpace(stderr.String())
+			if msg != "" {
+				logf("warning: git status clean check failed for %s: %v (%s)", repoDir, err, msg)
+			} else {
+				logf("warning: git status clean check failed for %s: %v", repoDir, err)
+			}
+		}
 		return false
 	}
-	return len(out) == 0
+	return stdout.Len() == 0
 }

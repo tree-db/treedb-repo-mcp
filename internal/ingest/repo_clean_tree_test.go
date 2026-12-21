@@ -1,0 +1,163 @@
+package ingest
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
+)
+
+func runGitCleanTest(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(scrubbedGitStatusEnv(),
+		"GIT_AUTHOR_NAME=Tester",
+		"GIT_AUTHOR_EMAIL=tester@example.com",
+		"GIT_COMMITTER_NAME=Tester",
+		"GIT_COMMITTER_EMAIL=tester@example.com",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+}
+
+func TestSyncRepoPathsCleanTreeAndInvalidationSemantics(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "a.go"), []byte("package demo\nfunc A() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "b.go"), []byte("package demo\nfunc B() int { return 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "add", ".")
+	runGitCleanTest(t, repoDir, "commit", "-m", "initial")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 1. Clean full sync sets WorkingTreeClean=true and BaseInvalidated=false.
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	rec, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok || rec.WorkingTreeClean == nil || !*rec.WorkingTreeClean || rec.BaseInvalidated {
+		t.Fatalf("expected clean non-invalidated state after SyncRepo, got ok=%v err=%v rec=%+v", ok, err, rec)
+	}
+	baseSHA := rec.HeadSHA
+
+	// 2. Clean SyncRepoPaths that mutates/re-indexes a tracked file at the SAME HEAD
+	// must NOT self-clobber WorkingTreeClean to false via invalidateRepoBaseClean.
+	if _, err := st.RepoFilesMeta.DeleteBatch([][]byte{[]byte(store.EncodeParentID("a.go"))}); err != nil {
+		t.Fatalf("delete repo_files_meta a.go: %v", err)
+	}
+	stats, err := SyncRepoPaths(ctx, st, []string{"a.go"}, RepoSyncOptions{SkipEmbeddings: true})
+	if err != nil {
+		t.Fatalf("SyncRepoPaths clean reindex: %v", err)
+	}
+	if stats.FilesIndexed != 1 {
+		t.Fatalf("expected FilesIndexed=1 for clean reindex, got %+v", stats)
+	}
+	rec, ok, err = st.GetSyncState("repo")
+	if err != nil || !ok || rec.HeadSHA != baseSHA || rec.WorkingTreeClean == nil || !*rec.WorkingTreeClean || rec.BaseInvalidated {
+		t.Fatalf("expected clean SyncRepoPaths at same HEAD to preserve WorkingTreeClean=true BaseInvalidated=false, got ok=%v err=%v rec=%+v", ok, err, rec)
+	}
+
+	// 3. invalidateRepoBaseClean sets WorkingTreeClean=false and BaseInvalidated=true even if already false.
+	dirty := false
+	rec.WorkingTreeClean = &dirty
+	rec.BaseInvalidated = false
+	if err := st.PutSyncState("repo", rec); err != nil {
+		t.Fatalf("PutSyncState dirty: %v", err)
+	}
+	if err := invalidateRepoBaseClean(st); err != nil {
+		t.Fatalf("invalidateRepoBaseClean: %v", err)
+	}
+	rec, _, err = st.GetSyncState("repo")
+	if err != nil || rec.WorkingTreeClean == nil || *rec.WorkingTreeClean || !rec.BaseInvalidated {
+		t.Fatalf("expected WorkingTreeClean=false BaseInvalidated=true after invalidateRepoBaseClean, got err=%v rec=%+v", err, rec)
+	}
+
+	// 4. SyncRepoPaths MUST preserve BaseInvalidated=true when prior full sync was invalidated.
+	if _, err := st.RepoFilesMeta.DeleteBatch([][]byte{[]byte(store.EncodeParentID("a.go"))}); err != nil {
+		t.Fatalf("delete repo_files_meta a.go: %v", err)
+	}
+	if _, err := SyncRepoPaths(ctx, st, []string{"a.go"}, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("SyncRepoPaths after invalidation: %v", err)
+	}
+	rec, _, err = st.GetSyncState("repo")
+	if err != nil || rec.WorkingTreeClean == nil || *rec.WorkingTreeClean || !rec.BaseInvalidated {
+		t.Fatalf("expected SyncRepoPaths to stay invalidated until full SyncRepo, got err=%v rec=%+v", err, rec)
+	}
+
+	// 5. Full SyncRepo clears BaseInvalidated and restores WorkingTreeClean=true.
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("SyncRepo restore: %v", err)
+	}
+	rec, _, err = st.GetSyncState("repo")
+	if err != nil || rec.WorkingTreeClean == nil || !*rec.WorkingTreeClean || rec.BaseInvalidated {
+		t.Fatalf("expected SyncRepo to clear BaseInvalidated, got err=%v rec=%+v", err, rec)
+	}
+
+	// 6. Truly dirty working tree synced via SyncRepoPaths sets WorkingTreeClean=false and BaseInvalidated=false.
+	if err := os.WriteFile(filepath.Join(repoDir, "a.go"), []byte("package demo\nfunc A() int { return 99 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SyncRepoPaths(ctx, st, []string{"a.go"}, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("SyncRepoPaths dirty: %v", err)
+	}
+	rec, _, err = st.GetSyncState("repo")
+	if err != nil || rec.WorkingTreeClean == nil || *rec.WorkingTreeClean || rec.BaseInvalidated {
+		t.Fatalf("expected dirty SyncRepoPaths to record WorkingTreeClean=false BaseInvalidated=false, got err=%v rec=%+v", err, rec)
+	}
+
+	// 7. New clean commit synced ONLY via SyncRepoPaths fails closed (HEAD changed).
+	runGitCleanTest(t, repoDir, "add", "a.go")
+	runGitCleanTest(t, repoDir, "commit", "-m", "update a")
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("SyncRepo clean commit: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "b.go"), []byte("package demo\nfunc B() int { return 3 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "add", "b.go")
+	runGitCleanTest(t, repoDir, "commit", "-m", "update b")
+	if _, err := SyncRepoPaths(ctx, st, []string{"b.go"}, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("SyncRepoPaths new HEAD: %v", err)
+	}
+	rec, _, err = st.GetSyncState("repo")
+	if err != nil || rec.WorkingTreeClean == nil || *rec.WorkingTreeClean || rec.BaseInvalidated {
+		t.Fatalf("expected SyncRepoPaths across HEAD change to fail closed with WorkingTreeClean=false BaseInvalidated=false, got err=%v rec=%+v", err, rec)
+	}
+
+	// 8. gitWorkingTreeClean ignores poisoned GIT_DIR/GIT_WORK_TREE and respects context cancellation.
+	t.Setenv("GIT_DIR", filepath.Join(tmp, "nonexistent.git"))
+	t.Setenv("GIT_WORK_TREE", filepath.Join(tmp, "nonexistent-wt"))
+	if !gitWorkingTreeClean(ctx, repoDir, nil) {
+		t.Fatal("expected gitWorkingTreeClean to ignore poisoned GIT_DIR/GIT_WORK_TREE on clean repo")
+	}
+	canceledCtx, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancel()
+	if gitWorkingTreeClean(canceledCtx, repoDir, nil) {
+		t.Fatal("expected gitWorkingTreeClean to fail closed on expired context")
+	}
+}
