@@ -783,7 +783,28 @@ func runRawCLIPrompt(ctx context.Context, r *CLIRunner, req ReviewRequest, promp
 		return passInvokeResult{}, fmt.Errorf("autoreview: %s runner failed: %w", kind, runErr)
 	}
 
-	res, err := extractRawRunnerEnvelope(stdout.buf.Bytes())
+	var res passInvokeResult
+	if kind == config.AutoReviewRunnerPi {
+		tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes())
+		if !isPi {
+			return passInvokeResult{}, fmt.Errorf("autoreview: parse %s runner output: stream contained no Pi events", kind)
+		}
+		if piErr != nil {
+			return passInvokeResult{}, fmt.Errorf("autoreview: parse %s runner output: %w", kind, piErr)
+		}
+		if strings.TrimSpace(tel.LastAssistantText) == "" {
+			return passInvokeResult{}, fmt.Errorf("autoreview: parse %s runner output: pi stream contained no assistant text output", kind)
+		}
+		res = passInvokeResult{
+			rawText:      strings.TrimSpace(tel.LastAssistantText),
+			inputTokens:  tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens,
+			outputTokens: tel.OutputTokens + tel.ReasoningTokens,
+			durationMs:   tel.DurationMs,
+			model:        tel.Model,
+		}
+	} else {
+		res, err = extractRawRunnerEnvelope(stdout.buf.Bytes())
+	}
 	if err != nil {
 		return passInvokeResult{}, fmt.Errorf("autoreview: parse %s runner output: %w", kind, err)
 	}
@@ -805,20 +826,22 @@ func extractRawRunnerEnvelope(raw []byte) (passInvokeResult, error) {
 		return passInvokeResult{}, errors.New("empty runner output")
 	}
 
-	if tel, isPi, err := parsePiJSONStream(trimmed); isPi {
-		if err != nil {
-			return passInvokeResult{}, err
+	if !hasGenericResultEnvelope(trimmed) {
+		if tel, isPi, err := parsePiJSONStream(trimmed); isPi {
+			if err != nil {
+				return passInvokeResult{}, err
+			}
+			if strings.TrimSpace(tel.LastAssistantText) == "" {
+				return passInvokeResult{}, errors.New("pi stream contained no assistant text output")
+			}
+			return passInvokeResult{
+				rawText:      strings.TrimSpace(tel.LastAssistantText),
+				inputTokens:  tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens,
+				outputTokens: tel.OutputTokens + tel.ReasoningTokens,
+				durationMs:   tel.DurationMs,
+				model:        tel.Model,
+			}, nil
 		}
-		if strings.TrimSpace(tel.LastAssistantText) == "" {
-			return passInvokeResult{}, errors.New("pi stream contained no assistant text output")
-		}
-		return passInvokeResult{
-			rawText:      strings.TrimSpace(tel.LastAssistantText),
-			inputTokens:  tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens,
-			outputTokens: tel.OutputTokens + tel.ReasoningTokens,
-			durationMs:   tel.DurationMs,
-			model:        tel.Model,
-		}, nil
 	}
 
 	if jsoncodec.Valid(trimmed) && trimmed[0] == '{' {

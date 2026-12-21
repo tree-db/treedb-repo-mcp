@@ -631,7 +631,16 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 		return ReviewOutput{}, fmt.Errorf("autoreview: %s runner failed: %w", kind, runErr)
 	}
 
-	out, err := ParseRunnerOutput(stdout.buf.Bytes())
+	var out ReviewOutput
+	if kind == config.AutoReviewRunnerPi {
+		piOut, _, isPi, piErr := parsePiJSONOutput(stdout.buf.Bytes())
+		if !isPi {
+			return ReviewOutput{}, fmt.Errorf("autoreview: parse %s runner output: stream contained no Pi events", kind)
+		}
+		out, err = piOut, piErr
+	} else {
+		out, err = ParseRunnerOutput(stdout.buf.Bytes())
+	}
 	if err != nil {
 		return ReviewOutput{}, fmt.Errorf("autoreview: parse %s runner output: %w", kind, err)
 	}
@@ -776,9 +785,12 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 		}
 	}
 
-	// 1b. Parse Pi --mode json NDJSON streams before generic NDJSON handling.
-	if out, _, isPi, err := parsePiJSONOutput(trimmed); isPi {
-		return out, err
+	// 1b. Parse Pi --mode json NDJSON streams before generic NDJSON handling,
+	// unless an explicit generic result envelope is present.
+	if !hasGenericResultEnvelope(trimmed) {
+		if out, _, isPi, err := parsePiJSONOutput(trimmed); isPi {
+			return out, err
+		}
 	}
 
 	// 2. Parse stream-json NDJSON lines (agy event=="result", claude type=="result",

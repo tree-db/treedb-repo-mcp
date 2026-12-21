@@ -661,7 +661,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 			// currently configured modes so dry_run/shadow never promotes to comment
 			// and comment never overrides a subsequent downgrade to shadow/dry_run.
 			if !hasExplicitMode && strings.TrimSpace(existing.Mode) != "" {
-				mode = moreRestrictiveReviewMode(mode, existing.Mode)
+				mode = MoreRestrictiveReviewMode(mode, existing.Mode)
 			}
 			// Fall through to preflight marker check and TryClaim(AllowRetryFailed: true).
 		} else {
@@ -743,7 +743,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 
 	if outcome.PreviousFailed != nil && !hasExplicitMode && strings.TrimSpace(outcome.PreviousFailed.Mode) != "" {
 		// Re-sync mode in case another caller/race reclaimed between pre-read and TryClaim.
-		mode = moreRestrictiveReviewMode(mode, outcome.PreviousFailed.Mode)
+		mode = MoreRestrictiveReviewMode(mode, outcome.PreviousFailed.Mode)
 	}
 
 	releaseCanceledClaim := func(cErr error) (ReviewRecord, error) {
@@ -1072,7 +1072,9 @@ func reviewModeRank(mode string) int {
 	}
 }
 
-func moreRestrictiveReviewMode(a, b string) string {
+// MoreRestrictiveReviewMode returns the more restrictive of review modes a and b
+// (dry_run < shadow < comment).
+func MoreRestrictiveReviewMode(a, b string) string {
 	normA := strings.ToLower(strings.TrimSpace(a))
 	normB := strings.ToLower(strings.TrimSpace(b))
 	if normA == "" {

@@ -367,16 +367,19 @@ func TestMultiDaemon_TriggerAutoReview_OmitsDefaultModeOverride(t *testing.T) {
 		t.Fatalf("MarkResult: %v", err)
 	}
 
-	// Trigger without modeOverride -> RunOnce would preserve dry_run rather than
-	// treating cfg.EffectiveMode() ("comment") as an explicit override.
-	_, statusCode, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 77, "")
+	// Trigger without modeOverride -> response reports the effective retry mode (dry_run),
+	// and stored record retains dry_run.
+	queuedRec, statusCode, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 77, "")
 	if err != nil || statusCode != http.StatusAccepted {
 		t.Fatalf("TriggerAutoReview: status=%d err=%v", statusCode, err)
 	}
-	// Duplicate submit with explicit "comment" would still report retainedMode="comment"
-	// from TrySubmit, whereas our empty cand.Mode leaves retainedMode="comment" (effective)
-	// ONLY for the queued response label while RunOnce sees cand.Mode=="".
-	// Confirm the queued record in Store was NOT overwritten to comment during TriggerAutoReview.
+	if queuedRec.Mode != config.AutoReviewModeDryRun {
+		t.Fatalf("expected queued response mode=dry_run, got %q", queuedRec.Mode)
+	}
+	dupRec, dupStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 77, "")
+	if err != nil || dupStatus != http.StatusAccepted || dupRec.Mode != config.AutoReviewModeDryRun {
+		t.Fatalf("expected duplicate response mode=dry_run status=202, got status=%d mode=%q err=%v", dupStatus, dupRec.Mode, err)
+	}
 	got, found, err := st.Get(outcome.Record.ID)
 	if err != nil || !found || got.Mode != config.AutoReviewModeDryRun {
 		t.Fatalf("expected stored record to retain mode=dry_run, found=%v rec=%+v err=%v", found, got, err)

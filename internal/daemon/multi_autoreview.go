@@ -644,10 +644,17 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	if mode == "" {
 		mode = cfg.EffectiveMode()
 	}
+	var prevRetryMode string
 	recID := autoreview.ReviewRecordID(normRepo, prNumber, cand.HeadSHA)
 	if st := m.AutoReviewStore(); st != nil && recID != "" {
-		if existing, ok, gErr := st.Get(recID); gErr == nil && ok && m.autoReviewShouldSkipPoll(cand, cfg) {
-			return existing, http.StatusOK, nil
+		if existing, ok, gErr := st.Get(recID); gErr == nil && ok {
+			if m.autoReviewShouldSkipPoll(cand, cfg) {
+				return existing, http.StatusOK, nil
+			}
+			if explicitMode == "" && autoreview.IsRetryableFailedRecord(existing, time.Now().UTC()) && strings.TrimSpace(existing.Mode) != "" {
+				prevRetryMode = existing.Mode
+				mode = autoreview.MoreRestrictiveReviewMode(mode, prevRetryMode)
+			}
 		}
 	}
 	cand.Mode = explicitMode
@@ -660,7 +667,11 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	case autoreview.SubmitDuplicate:
 		statusLabel = "already_queued"
 		if retainedMode != "" {
-			mode = retainedMode
+			if prevRetryMode != "" {
+				mode = autoreview.MoreRestrictiveReviewMode(retainedMode, prevRetryMode)
+			} else {
+				mode = retainedMode
+			}
 		}
 	case autoreview.SubmitQueueFull:
 		return autoreview.ReviewRecord{}, http.StatusTooManyRequests, errors.New("auto-review queue is full; retry later")

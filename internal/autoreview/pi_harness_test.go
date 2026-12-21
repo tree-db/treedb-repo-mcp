@@ -668,6 +668,32 @@ sleep 5
 		t.Fatalf("expected extractRawRunnerEnvelope to accept valid summary after successful tool call, got: %v", err)
 	}
 
+	// Mixed stream containing a message_end followed by an authoritative generic
+	// type="result" envelope MUST honor the generic result envelope.
+	mixedResultStream := []byte(strings.Join([]string{
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Provisional clean.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+		`{"type":"result","is_error":true,"result":"authoritative failure"}`,
+	}, "\n"))
+	if _, err := ParseRunnerOutput(mixedResultStream); err == nil || !strings.Contains(err.Error(), "authoritative failure") {
+		t.Fatalf("expected ParseRunnerOutput to honor authoritative result envelope, got: %v", err)
+	}
+	if _, err := extractRawRunnerEnvelope(mixedResultStream); err == nil || !strings.Contains(err.Error(), "authoritative failure") {
+		t.Fatalf("expected extractRawRunnerEnvelope to honor authoritative result envelope, got: %v", err)
+	}
+
+	// Two structured assistant messages where the first reports MCP outage and the
+	// second returns a clean review with 0 successful TreeDB calls must fail loudly.
+	twoStructuredOutage := []byte(strings.Join([]string{
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"MCP tools were unavailable.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Clean.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+	}, "\n"))
+	if _, err := ParseRunnerOutput(twoStructuredOutage); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for earlier structured outage summary, got: %v", err)
+	}
+	if _, err := extractRawRunnerEnvelope(twoStructuredOutage); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for earlier structured outage summary, got: %v", err)
+	}
+
 	// Outage reported in an earlier assistant message followed by a clean JSON review
 	// with no subsequent successful TreeDB tool call must still fail loudly.
 	earlierOutage := []byte(strings.Join([]string{

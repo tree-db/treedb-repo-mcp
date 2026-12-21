@@ -326,6 +326,36 @@ func claimsMCPUnavailable(text string) bool {
 	return false
 }
 
+// hasGenericResultEnvelope reports whether raw NDJSON contains an explicit
+// generic result envelope (event=="result" or type=="result"), which takes
+// precedence over Pi auto-detection in shared parsers.
+func hasGenericResultEnvelope(raw []byte) bool {
+	var scratch []byte
+	for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte{'\n'}) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' || !jsoncodec.Valid(line) {
+			continue
+		}
+		var ev, typ string
+		_ = jsoncodec.DecodeObject(line, func(key, val []byte, dt jsonparser.ValueType) error {
+			if dt != jsonparser.String {
+				return nil
+			}
+			switch string(key) {
+			case "event":
+				ev, _ = jsoncodec.String(val, dt, &scratch)
+			case "type":
+				typ, _ = jsoncodec.String(val, dt, &scratch)
+			}
+			return nil
+		})
+		if ev == "result" || typ == "result" {
+			return true
+		}
+	}
+	return false
+}
+
 // parsePiJSONStream inspects raw NDJSON bytes for Pi --mode json events.
 // Returns isPi=false when the stream contains no Pi event records.
 func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
@@ -346,6 +376,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	msgTreeDBToolCallCount := 0
 	hasToolExecEvents := false
 	sawMCPOutageReport := false
+	sawStructuredOutageSummary := false
 	var scratch []byte
 
 	for _, line := range bytes.Split(trimmed, []byte{'\n'}) {
@@ -434,6 +465,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 					if textHasUnstructuredMCPOutage(text) {
 						sawMCPOutageReport = true
 					}
+					if textHasStructuredOutageSummary(text) {
+						sawStructuredOutageSummary = true
+					}
 				}
 				tel.StopReason = normStop
 				tel.ErrorMessage = strings.TrimSpace(errMsg)
@@ -485,6 +519,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 					if typ == "tool_execution_end" && !isErr {
 						succeededTreeDBIDs[toolCallID] = struct{}{}
 						sawMCPOutageReport = false
+						sawStructuredOutageSummary = false
 					}
 				}
 			} else if typ == "tool_execution_start" {
@@ -500,6 +535,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				if !isErr && isTreeDBMCPToolName(toolName) {
 					anonTreeDBSuccessCount++
 					sawMCPOutageReport = false
+					sawStructuredOutageSummary = false
 				}
 			}
 			if typ == "tool_execution_end" && isErr {
@@ -541,6 +577,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	}
 	if sawMCPOutageReport {
 		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with no subsequent successful treedb tool call", ErrRetryableRunner)
+	}
+	if sawStructuredOutageSummary && tel.TreeDBToolSuccessCount == 0 {
+		return tel, true, fmt.Errorf("%w: pi summary reported MCP tools unavailable with 0 successful treedb tool calls", ErrRetryableRunner)
 	}
 	if tel.TreeDBToolSuccessCount == 0 && textLooksUnstructuredMCPOutage(tel.LastAssistantText) {
 		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with 0 successful treedb tool calls", ErrRetryableRunner)
@@ -648,6 +687,31 @@ func textHasUnstructuredMCPOutage(text string) bool {
 		return claimsMCPUnavailable(prose)
 	}
 	return claimsMCPUnavailable(trimmed)
+}
+
+func textHasStructuredOutageSummary(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	extracted, ok := extractJSONObjectFromText([]byte(trimmed))
+	if !ok {
+		return false
+	}
+	if out, err := decodeReviewPayload(extracted); err == nil {
+		return claimsMCPUnavailable(out.Summary)
+	}
+	var summary string
+	var scratch []byte
+	if jsoncodec.DecodeObject(extracted, func(k, v []byte, dt jsonparser.ValueType) error {
+		if string(k) == "summary" && dt == jsonparser.String {
+			summary, _ = jsoncodec.String(v, dt, &scratch)
+		}
+		return nil
+	}) == nil && strings.TrimSpace(summary) != "" {
+		return claimsMCPUnavailable(summary)
+	}
+	return false
 }
 
 // textLooksUnstructuredMCPOutage checks claimsMCPUnavailable on prose outside
