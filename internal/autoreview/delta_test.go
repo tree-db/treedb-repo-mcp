@@ -469,6 +469,9 @@ func TestParseFindingDelta(t *testing.T) {
 
 func TestBuildDeltaFollowUpPrompt(t *testing.T) {
 	confirm := BuildDeltaFollowUpPrompt(FollowUpConfirm, "owner/repo", "abc123", "f1: a.go:10 [high] Bug")
+	if got := strings.Count(confirm, `"severity": "critical|high|medium|low"`); got != 2 {
+		t.Fatalf("expected critical|high|medium|low severity schema for both add and update (count=2), got %d:\n%s", got, confirm)
+	}
 	for _, want := range []string{"owner/repo", "abc123", "Stage: confirm", "f1: a.go:10 [high] Bug", `"add"`, `"update"`, `"remove"`, `"review_confirmed"`} {
 		if !strings.Contains(confirm, want) {
 			t.Fatalf("confirm prompt missing %q:\n%s", want, confirm)

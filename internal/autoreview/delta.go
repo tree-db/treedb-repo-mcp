@@ -1093,8 +1093,8 @@ func BuildDeltaFollowUpPrompt(stage FollowUpStage, repo, ref, index string) stri
 
 	b.WriteString("Respond with ONLY a single valid JSON object matching this delta schema (no prose, no unchanged findings):\n")
 	b.WriteString("{\n")
-	b.WriteString(`  "add": [{"path": "...", "line": 1, "end_line": 1, "severity": "high|medium|low", "category": "...", "title": "...", "body": "...", "suggestion": "..."}],` + "\n")
-	b.WriteString(`  "update": [{"id": "f1", "severity": "...", "line": 1, "end_line": 1, "title": "...", "body": "...", "suggestion": "..."}],` + "\n")
+	b.WriteString(`  "add": [{"path": "...", "line": 1, "end_line": 1, "severity": "critical|high|medium|low", "category": "...", "title": "...", "body": "...", "suggestion": "..."}],` + "\n")
+	b.WriteString(`  "update": [{"id": "f1", "severity": "critical|high|medium|low", "line": 1, "end_line": 1, "title": "...", "body": "...", "suggestion": "..."}],` + "\n")
 	b.WriteString(`  "remove": [{"id": "f1", "reason": "..."}],` + "\n")
 	b.WriteString(`  "review_confirmed": true,` + "\n")
 	b.WriteString(`  "summary": "optional updated summary"` + "\n")
