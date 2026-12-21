@@ -692,6 +692,9 @@ max_followup_rounds = 2
 	if err := (&AutoReviewConfig{Runner: AutoReviewRunnerPi, MaxFollowupRounds: -1}).Validate(); err == nil {
 		t.Fatal("expected error for negative max_followup_rounds")
 	}
+	if err := (&AutoReviewConfig{Runner: AutoReviewRunnerPi, PipelineMode: AutoReviewPipelineMultipass, MaxFollowupRounds: 1}).Validate(); err == nil {
+		t.Fatal("expected error for max_followup_rounds with pipeline_mode=multipass")
+	}
 	if !(&AutoReviewConfig{RunnerProvider: "openrouter"}).Configured() {
 		t.Fatal("expected Configured() = true when runner_provider is set")
 	}

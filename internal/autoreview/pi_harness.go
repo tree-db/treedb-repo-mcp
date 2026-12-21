@@ -466,11 +466,14 @@ func detectPiMCPFailure(text string) string {
 }
 
 var mcpOutageRegexes = []*regexp.Regexp{
-	regexp.MustCompile(`\bno\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\b`),
-	regexp.MustCompile(`\bwithout\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\b`),
-	regexp.MustCompile(`\b(?:treedb\s+)?mcp(?:\s+(?:tools?|server))?(?:\s+\w+){0,2}\s+(?:unavailable|not\s+available|unreachable|disconnected)\b`),
+	regexp.MustCompile(`\bno\s+(?:access\s+to\s+(?:the\s+)?)?(?:treedb\s+)?mcp(?:\s+(?:tools?|server))?\b`),
+	regexp.MustCompile(`\bwithout\s+(?:access\s+to\s+(?:the\s+)?)?(?:treedb\s+)?mcp(?:\s+(?:tools?|server))?\b`),
+	regexp.MustCompile(`\b(?:treedb\s+)?mcp(?:\s+(?:tools?|server))?(?:\s+\w+){0,2}\s+(?:unavailable|not\s+available|unreachable|disconnected|inaccessible|offline)\b`),
 	regexp.MustCompile(`\btreedb\s+mcp\b(?:\s+\w+){0,2}\s+failed\s+to\s+connect\b`),
-	regexp.MustCompile(`\b(?:(?:unable|failed)\s+to|cannot|could\s+not)\s+(?:access|connect\s+to|reach)\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
+	regexp.MustCompile(`\b(?:(?:unable|failed)\s+to|cannot|could\s+not|(?:was|were|is|are)\s+not\s+able\s+to)\s+(?:access|connect\s+to|reach|use)\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
+	regexp.MustCompile(`\b(?:do|did)\s+not\s+have\s+(?:access\s+to|any)\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
+	regexp.MustCompile(`\b(?:have|had)\s+no\s+access\s+to\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
+	regexp.MustCompile(`\b(?:lack|lacking|missing)\s+access\s+to\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
 }
 
 var mcpApostropheReplacer = strings.NewReplacer("\u2019", "'", "\u2018", "'")

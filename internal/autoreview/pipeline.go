@@ -629,7 +629,6 @@ func NewPassCLIRunner(base config.AutoReviewConfig, pass int, skillPrompt, mcpBa
 		r.Provider = strings.TrimSpace(base.RunnerProvider)
 		r.Effort = strings.TrimSpace(base.RunnerEffort)
 		r.Extension = strings.TrimSpace(base.RunnerExtension)
-		r.MaxFollowupRounds = base.MaxFollowupRounds
 	}
 	if eff := strings.TrimSpace(passCfg.Effort); eff != "" {
 		r.Effort = eff

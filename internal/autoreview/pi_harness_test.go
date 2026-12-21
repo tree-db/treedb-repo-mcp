@@ -397,6 +397,8 @@ func TestParseRunnerOutput_PiJSON_TokensAndMCPFailures(t *testing.T) {
 		"MCP is unreachable.",
 		"I couldn't access TreeDB MCP.",
 		"The MCP tools aren\u2019t available.",
+		"I don't have access to TreeDB MCP tools, so I could not verify the changes.",
+		"I had no access to the MCP server.",
 	} {
 		unavailStream := fmt.Sprintf(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%q}],"stopReason":"stop"}}`,
 			fmt.Sprintf(`{"summary":%q,"findings":[]}`, outageSummary))
@@ -405,6 +407,9 @@ func TestParseRunnerOutput_PiJSON_TokensAndMCPFailures(t *testing.T) {
 		}
 		if _, err := extractRawRunnerEnvelope([]byte(unavailStream)); !errors.Is(err, ErrRetryableRunner) {
 			t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for %q, got: %v", outageSummary, err)
+		}
+		if _, ok := extractGracefulPiPartialOutput([]byte(unavailStream), context.DeadlineExceeded); ok {
+			t.Fatalf("expected deadline recovery to reject outage summary %q", outageSummary)
 		}
 	}
 

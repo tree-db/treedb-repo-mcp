@@ -385,6 +385,9 @@ func (a *AutoReviewConfig) Validate() error {
 	if a.MaxFollowupRounds < 0 {
 		return fmt.Errorf("max_followup_rounds must be >= 0, got %d", a.MaxFollowupRounds)
 	}
+	if a.MaxFollowupRounds > 0 && a.EffectivePipelineMode() == AutoReviewPipelineMultipass {
+		return errors.New("max_followup_rounds is only supported when pipeline_mode = \"single\"")
+	}
 	passOverrides := []struct {
 		pass   int
 		runner string
