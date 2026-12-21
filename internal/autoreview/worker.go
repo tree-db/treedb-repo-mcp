@@ -653,7 +653,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 				return existing, nil
 			}
 			isExistingStaleRunning = true
-		} else if isRetryableFailedRecord(existing, m.store.now()) {
+		} else if IsRetryableFailedRecord(existing, m.store.now()) {
 			// Fall through to preflight marker check and TryClaim(AllowRetryFailed: true).
 		} else {
 			if existing.Status == StatusFailed && existing.StaleReclaimed && mode == config.AutoReviewModeComment {
@@ -1045,7 +1045,9 @@ func infraRetryBackoff(attempt int) time.Duration {
 	}
 }
 
-func isRetryableFailedRecord(rec ReviewRecord, now time.Time) bool {
+// IsRetryableFailedRecord reports whether rec is a persisted retryable failed
+// review whose backoff window has elapsed and retry budget remains available.
+func IsRetryableFailedRecord(rec ReviewRecord, now time.Time) bool {
 	return rec.Status == StatusFailed &&
 		!rec.StaleReclaimed &&
 		rec.RetryCount <= maxInfraRetries &&

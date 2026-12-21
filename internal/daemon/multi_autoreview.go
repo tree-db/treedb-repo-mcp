@@ -1058,8 +1058,9 @@ func (m *MultiDaemon) autoReviewShouldSkipPoll(cand autoreview.PRCandidate, cfg 
 		}
 		return true
 	case autoreview.StatusFailed:
-		// Allow stale-reclaimed failed records through to worker reconciliation.
-		if rec.StaleReclaimed {
+		// Allow stale-reclaimed failed records through to worker reconciliation,
+		// and allow due bounded infrastructure retries through to TryClaim.
+		if rec.StaleReclaimed || autoreview.IsRetryableFailedRecord(rec, time.Now().UTC()) {
 			return false
 		}
 		return true

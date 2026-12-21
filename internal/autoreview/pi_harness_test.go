@@ -382,6 +382,25 @@ func TestParseRunnerOutput_PiJSON_TokensAndMCPFailures(t *testing.T) {
 	if _, err := ParseRunnerOutput([]byte(failedOnlyStream)); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected ErrRetryableRunner when only attempted treedb tool call errored and summary claims unavailable, got: %v", err)
 	}
+
+	// Common MCP transport failures (e.g. ECONNREFUSED, connection reset) must fail loudly
+	// even when the assistant emits an otherwise clean summary and empty findings.
+	for _, transportErr := range []string{
+		"dial tcp 127.0.0.1:7337: connect: connection refused",
+		"read tcp 127.0.0.1:51234->127.0.0.1:7337: read: connection reset by peer",
+	} {
+		trStream := strings.Join([]string{
+			`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
+			fmt.Sprintf(`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":%q}]}}`, transportErr),
+			`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Clean.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+		}, "\n")
+		if _, err := ParseRunnerOutput([]byte(trStream)); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for %q, got: %v", transportErr, err)
+		}
+		if _, err := extractRawRunnerEnvelope([]byte(trStream)); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for %q, got: %v", transportErr, err)
+		}
+	}
 }
 
 func TestPiHarness_NonZeroExitPreservesStructuredFailure(t *testing.T) {
@@ -430,13 +449,18 @@ func TestPiHarness_GracefulPartialRecoveryOnTimeout(t *testing.T) {
 		t.Fatalf("write auth.json: %v", err)
 	}
 
+	fx := newTestGitFixture(t, 44)
+	if err := FetchPRHead(context.Background(), fx.MirrorDir, 44, fx.BaseSHA, fx.HeadSHA); err != nil {
+		t.Fatalf("FetchPRHead: %v", err)
+	}
+
 	fakePi := filepath.Join(tmp, "fake-pi-slow")
 	script := `#!/bin/sh
 cat >/dev/null
 cat <<'EOF'
 {"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}
 {"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}
-{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","content":[{"type":"text","text":"{\"summary\":\"Partial review complete.\",\"findings\":[]}"}],"usage":{"input":100,"output":20},"stopReason":"stop"}}
+{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","content":[{"type":"text","text":"{\"summary\":\"Partial review complete.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"medium\",\"title\":\"Sample\",\"body\":\"Valid finding at head.\"}]}"}],"usage":{"input":100,"output":20},"stopReason":"stop"}}
 EOF
 sleep 5
 `
@@ -449,11 +473,20 @@ sleep 5
 		RealHome: realHome,
 		Timeout:  300 * time.Millisecond,
 	}
-	out, err := r.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 1})
+	// Match Manager.RunOnce: parent context shares the same deadline as r.Timeout.
+	runCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	out, err := r.Review(runCtx, ReviewRequest{
+		Repo:     "tree-db/demo",
+		RepoDir:  fx.MirrorDir,
+		PRNumber: 44,
+		BaseSHA:  fx.BaseSHA,
+		HeadSHA:  fx.HeadSHA,
+	})
 	if err != nil {
-		t.Fatalf("expected graceful partial recovery on timeout, got: %v", err)
+		t.Fatalf("expected graceful partial recovery on timeout with real repo & finding, got: %v", err)
 	}
-	if out.Summary != "Partial review complete." || out.InputTokens != 100 {
+	if out.Summary != "Partial review complete." || out.InputTokens != 100 || len(out.Findings) != 1 || out.Findings[0].Path != "added.go" {
 		t.Fatalf("unexpected recovered output: %+v", out)
 	}
 
@@ -546,7 +579,7 @@ func TestManager_BoundedInfraFailureRetryability(t *testing.T) {
 	}
 
 	// 1b. Persisted RetryAfter > 0 governs retryability even without substring keywords.
-	if !isRetryableFailedRecord(ReviewRecord{Status: StatusFailed, RetryCount: 1, RetryAfter: baseTime.Unix(), Error: "opaque error with no keywords"}, baseTime) {
+	if !IsRetryableFailedRecord(ReviewRecord{Status: StatusFailed, RetryCount: 1, RetryAfter: baseTime.Unix(), Error: "opaque error with no keywords"}, baseTime) {
 		t.Fatal("expected persisted RetryAfter > 0 record to remain retryable regardless of error text")
 	}
 

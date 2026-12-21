@@ -598,7 +598,12 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 					partial.DurationMs = elapsedMs
 				}
 				if strings.TrimSpace(req.RepoDir) != "" && IsValidCommitSHA(req.HeadSHA) {
-					verified, dropped, vErr := VerifyFindingCitations(ctx, req.RepoDir, req.HeadSHA, partial.Findings, req.DiffHunks)
+					if errors.Is(ctx.Err(), context.Canceled) {
+						return ReviewOutput{}, ctx.Err()
+					}
+					verifyCtx, verifyCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+					verified, dropped, vErr := VerifyFindingCitations(verifyCtx, req.RepoDir, req.HeadSHA, partial.Findings, req.DiffHunks)
+					verifyCancel()
 					if vErr != nil {
 						return ReviewOutput{}, fmt.Errorf("autoreview: verify citations: %w", vErr)
 					}

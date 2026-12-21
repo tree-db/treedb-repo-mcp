@@ -715,6 +715,22 @@ func IsRetryableInfraError(err error) bool {
 		"timeout",
 		"deadline exceeded",
 		"executable file not found",
+		"econnrefused",
+		"connection refused",
+		"econnreset",
+		"connection reset",
+		"epipe",
+		"broken pipe",
+		"ehostunreach",
+		"enetunreach",
+		"network is unreachable",
+		"etimedout",
+		"eai_again",
+		"unexpected eof",
+		"stream eof",
+		"socket hang up",
+		"transport closed",
+		"stream closed",
 	} {
 		if strings.Contains(low, needle) {
 			return true

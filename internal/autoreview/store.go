@@ -658,7 +658,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 				return nil
 			}
 		}
-		if existing.Status == StatusFailed && opts.AllowRetryFailed && isRetryableFailedRecord(existing, now) {
+		if existing.Status == StatusFailed && opts.AllowRetryFailed && IsRetryableFailedRecord(existing, now) {
 			prevRunningPayload = append([]byte(nil), raw...)
 			existing.Status = StatusRunning
 			existing.BaseSHA = strings.ToLower(strings.TrimSpace(opts.BaseSHA))

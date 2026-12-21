@@ -242,3 +242,70 @@ func TestMultiDaemon_DoGitHubGET_ETagConditional304(t *testing.T) {
 		t.Fatalf("expected 1 conditional 304 hit, got %d", sawIfNoneMatch.Load())
 	}
 }
+
+func TestMultiDaemon_AutoReviewShouldSkipPoll_InfraRetryBackoff(t *testing.T) {
+	st, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	md := &MultiDaemon{autoReviewStore: st}
+	cfg := config.AutoReviewConfig{Enabled: true, Allowlist: []string{"tree-db/*"}}
+	headSHA := strings.Repeat("a", 40)
+	baseSHA := strings.Repeat("b", 40)
+	cand := autoreview.PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 99,
+		BaseSHA:  baseSHA,
+		HeadSHA:  headSHA,
+	}
+
+	outcome, err := st.TryClaim(cand.Repo, cand.PRNumber, cand.HeadSHA, autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeShadow,
+		Runner:  config.AutoReviewRunnerPi,
+	})
+	if err != nil || !outcome.Claimed {
+		t.Fatalf("TryClaim: claimed=%v err=%v", outcome.Claimed, err)
+	}
+
+	// Future RetryAfter must be skipped by daemon admission check.
+	if _, err := st.MarkResult(outcome.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Error:      "autoreview: retryable runner error: opaque disconnect",
+		RetryCount: 1,
+		RetryAfter: time.Now().UTC().Add(10 * time.Minute).Unix(),
+	}); err != nil {
+		t.Fatalf("MarkResult future: %v", err)
+	}
+	if !md.autoReviewShouldSkipPoll(cand, cfg) {
+		t.Fatal("expected autoReviewShouldSkipPoll=true before RetryAfter expires")
+	}
+
+	// Elapsed RetryAfter must be admitted for retry.
+	if _, err := st.MarkResult(outcome.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Error:      "autoreview: retryable runner error: opaque disconnect",
+		RetryCount: 1,
+		RetryAfter: time.Now().UTC().Add(-5 * time.Second).Unix(),
+	}); err != nil {
+		t.Fatalf("MarkResult due: %v", err)
+	}
+	if md.autoReviewShouldSkipPoll(cand, cfg) {
+		t.Fatal("expected autoReviewShouldSkipPoll=false once RetryAfter has elapsed")
+	}
+
+	// Terminal failed record (RetryAfter == 0) must stay skipped.
+	if _, err := st.MarkResult(outcome.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Error:      "exhausted",
+		RetryCount: 3,
+		RetryAfter: 0,
+	}); err != nil {
+		t.Fatalf("MarkResult terminal: %v", err)
+	}
+	if !md.autoReviewShouldSkipPoll(cand, cfg) {
+		t.Fatal("expected autoReviewShouldSkipPoll=true for terminal exhausted failure")
+	}
+}
