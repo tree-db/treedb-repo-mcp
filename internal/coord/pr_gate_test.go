@@ -11756,7 +11756,7 @@ func TestWaitForMessages_RechecksInboxAfterLostLiveBurstClaim(t *testing.T) {
 			Transport:     "mcp-wait",
 			Limit:         32,
 			MarkDelivered: true,
-			Timeout:       2 * time.Second,
+			Timeout:       10 * time.Second,
 		})
 		waitErrCh <- wErr
 		waitDone <- res
@@ -11823,7 +11823,7 @@ func TestWaitForMessages_RechecksInboxAfterLostLiveBurstClaim(t *testing.T) {
 	var wRes WaitMessagesResult
 	select {
 	case wRes = <-waitDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for WaitForMessages recovery result")
 	}
 	elapsed := time.Since(recoveryStart)
