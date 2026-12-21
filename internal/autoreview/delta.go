@@ -792,6 +792,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	var (
 		bestValid      = lastValidFenced
 		bestValidStart = -1
+		bestValidEnd   = lastValidFencedEnd
 		fallbackValid  []byte
 	)
 	if lastValidFenced != nil {
@@ -812,6 +813,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 				if bestValid == nil || c.start >= bestValidStart {
 					bestValid = cand
 					bestValidStart = c.start
+					bestValidEnd = c.end
 				}
 				break
 			}
@@ -835,6 +837,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 				if bestValid == nil || c.start >= bestValidStart {
 					bestValid = cand
 					bestValidStart = c.start
+					bestValidEnd = c.end
 				}
 				break
 			}
@@ -844,6 +847,9 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		}
 	}
 	if bestValid != nil {
+		if hasTrailingDeltaKey(trimmed[bestValidEnd:]) {
+			return nil, false
+		}
 		return bestValid, true
 	}
 	if fallbackValid != nil {
@@ -856,6 +862,30 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		return otherFallback, true
 	}
 	return nil, false
+}
+
+func hasTrailingDeltaKey(tail []byte) bool {
+	for _, needle := range [][]byte{[]byte(`"review_confirmed"`), []byte(`"review\u005fconfirmed"`)} {
+		for pos := 0; pos <= len(tail)-len(needle); {
+			rel := bytes.Index(tail[pos:], needle)
+			if rel < 0 {
+				break
+			}
+			idx := pos + rel
+			pos = idx + len(needle)
+			if idx > 0 && tail[idx-1] == '\\' {
+				continue
+			}
+			j := pos
+			for j < len(tail) && (tail[j] == ' ' || tail[j] == '\t' || tail[j] == '\r' || tail[j] == '\n') {
+				j++
+			}
+			if j < len(tail) && tail[j] == ':' {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func hasTopLevelReviewConfirmedKey(data []byte) bool {
