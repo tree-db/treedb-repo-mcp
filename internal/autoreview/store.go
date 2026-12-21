@@ -118,6 +118,7 @@ type ClaimOutcome struct {
 	Claimed        bool
 	StaleReclaimed bool
 	Record         ReviewRecord
+	PreviousFailed *ReviewRecord
 }
 
 // ResultUpdate supplies terminal or progress updates for MarkResult.
@@ -659,6 +660,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 			}
 		}
 		if existing.Status == StatusFailed && opts.AllowRetryFailed && IsRetryableFailedRecord(existing, now) {
+			prevCopy := existing
 			prevRunningPayload = append([]byte(nil), raw...)
 			existing.Status = StatusRunning
 			existing.BaseSHA = strings.ToLower(strings.TrimSpace(opts.BaseSHA))
@@ -691,8 +693,9 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 			reclaimedRetry = true
 			reclaimedRec = existing
 			outcome = ClaimOutcome{
-				Claimed: true,
-				Record:  existing,
+				Claimed:        true,
+				Record:         existing,
+				PreviousFailed: &prevCopy,
 			}
 			return nil
 		}

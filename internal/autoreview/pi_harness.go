@@ -44,6 +44,7 @@ type PiTelemetry struct {
 	ToolCallCount          int
 	TreeDBToolCallCount    int
 	TreeDBToolSuccessCount int
+	PendingToolCalls       int
 	LastAssistantText      string
 	StopReason             string
 	ErrorMessage           string
@@ -330,9 +331,11 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	seenToolIDs := make(map[string]struct{})
 	seenTreeDBIDs := make(map[string]struct{})
 	succeededTreeDBIDs := make(map[string]struct{})
+	pendingToolIDs := make(map[string]struct{})
 	anonToolExecCount := 0
 	anonTreeDBExecCount := 0
 	anonTreeDBSuccessCount := 0
+	anonPendingDelta := 0
 	msgToolCallCount := 0
 	msgTreeDBToolCallCount := 0
 	hasToolExecEvents := false
@@ -460,6 +463,11 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 			})
 			if toolCallID != "" {
 				seenToolIDs[toolCallID] = struct{}{}
+				if typ == "tool_execution_start" {
+					pendingToolIDs[toolCallID] = struct{}{}
+				} else if typ == "tool_execution_end" {
+					delete(pendingToolIDs, toolCallID)
+				}
 				if isTreeDBMCPToolName(toolName) {
 					seenTreeDBIDs[toolCallID] = struct{}{}
 					if typ == "tool_execution_end" && !isErr {
@@ -468,11 +476,17 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				}
 			} else if typ == "tool_execution_start" {
 				anonToolExecCount++
+				anonPendingDelta++
 				if isTreeDBMCPToolName(toolName) {
 					anonTreeDBExecCount++
 				}
-			} else if typ == "tool_execution_end" && !isErr && isTreeDBMCPToolName(toolName) {
-				anonTreeDBSuccessCount++
+			} else if typ == "tool_execution_end" {
+				if anonPendingDelta > 0 {
+					anonPendingDelta--
+				}
+				if !isErr && isTreeDBMCPToolName(toolName) {
+					anonTreeDBSuccessCount++
+				}
 			}
 			if typ == "tool_execution_end" && isErr {
 				reason := detectPiMCPFailure(resText)
@@ -494,6 +508,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 		tel.ToolCallCount = len(seenToolIDs) + anonToolExecCount
 		tel.TreeDBToolCallCount = len(seenTreeDBIDs) + anonTreeDBExecCount
 		tel.TreeDBToolSuccessCount = len(succeededTreeDBIDs) + anonTreeDBSuccessCount
+		tel.PendingToolCalls = len(pendingToolIDs) + anonPendingDelta
 		if tel.ToolCallCount < msgToolCallCount {
 			tel.ToolCallCount = msgToolCallCount
 		}
@@ -565,16 +580,22 @@ func extractPiStructuredFailure(raw []byte) error {
 }
 
 // extractGracefulPiPartialOutput attempts to recover a valid review JSON object
-// emitted by Pi before a deadline timeout when no MCP failures occurred.
+// emitted by a completed Pi assistant turn before a deadline timeout when no
+// MCP failures occurred and no tool calls remain unfinished.
 func extractGracefulPiPartialOutput(raw []byte, runCtxErr error) (ReviewOutput, bool) {
 	if !errors.Is(runCtxErr, context.DeadlineExceeded) {
 		return ReviewOutput{}, false
 	}
 	out, tel, isPi, err := parsePiJSONOutput(raw)
-	if !isPi || err != nil || tel.MCPFailureReason != "" {
+	if !isPi || err != nil || tel.MCPFailureReason != "" || tel.PendingToolCalls > 0 {
 		return ReviewOutput{}, false
 	}
-	return out, true
+	switch tel.StopReason {
+	case "stop", "end_turn":
+		return out, true
+	default:
+		return ReviewOutput{}, false
+	}
 }
 
 func extractPiAssistantContent(val []byte, dt jsonparser.ValueType) (text string, toolCalls, treeDBCalls int) {

@@ -498,6 +498,15 @@ sleep 5
 	if _, ok := extractGracefulPiPartialOutput(mcpFailRaw, context.DeadlineExceeded); ok {
 		t.Fatal("must not recover partial output when an MCP failure occurred")
 	}
+
+	// Provisional JSON emitted with stopReason="toolUse" followed by an unfinished tool call MUST NOT recover.
+	provisionalRaw := []byte(strings.Join([]string{
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Provisional clean\",\"findings\":[]}"}],"stopReason":"toolUse"}}`,
+		`{"type":"tool_execution_start","toolCallId":"t_hang","toolName":"mcp__treedb__get_file_context"}`,
+	}, "\n"))
+	if _, ok := extractGracefulPiPartialOutput(provisionalRaw, context.DeadlineExceeded); ok {
+		t.Fatal("must not recover provisional output when stopReason=toolUse or a tool call is still pending")
+	}
 }
 
 func TestIsRetryableInfraError(t *testing.T) {
@@ -637,4 +646,112 @@ func TestManager_BoundedInfraFailureRetryability(t *testing.T) {
 	if atomic.LoadInt32(&exhaustCalls) != maxInfraRetries+1 {
 		t.Fatalf("expected %d attempts total (initial + %d retries), got %d", maxInfraRetries+1, maxInfraRetries, exhaustCalls)
 	}
+}
+
+func TestManager_RetryPreservesModeAndCancellationRestoresRetryHistory(t *testing.T) {
+	ctx := context.Background()
+	fx := newTestGitFixture(t, 45)
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	baseTime := time.Date(2026, 12, 21, 14, 0, 0, 0, time.UTC)
+	curTime := baseTime
+	store.nowFn = func() time.Time { return curTime }
+
+	var postCalls int32
+	fakePost := &piCapturePoster{onPost: func(req PostRequest) {
+		if req.Mode == config.AutoReviewModeComment {
+			atomic.AddInt32(&postCalls, 1)
+		}
+	}}
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: store,
+		Config: config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeComment,
+			Allowlist: []string{"tree-db/*"},
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster:          fakePost,
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			return ReviewOutput{}, fmt.Errorf("%w: transient drop", ErrRetryableRunner)
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// 1. Manual dry_run attempt fails transiently -> RetryCount=1, Mode=dry_run.
+	rec1, err := mgr.RunOnce(ctx, PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 45,
+		BaseSHA:  fx.BaseSHA,
+		HeadSHA:  fx.HeadSHA,
+		Mode:     config.AutoReviewModeDryRun,
+	})
+	if !errors.Is(err, ErrRetryableRunner) || rec1.Mode != config.AutoReviewModeDryRun || rec1.RetryCount != 1 {
+		t.Fatalf("expected dry_run retryable failure (count=1), got rec=%+v err=%v", rec1, err)
+	}
+
+	// 2. Background retry (empty Mode) gets canceled -> must RESTORE previous failed record with RetryCount=1 & Mode=dry_run.
+	curTime = time.Unix(rec1.RetryAfter+1, 0).UTC()
+	cancelCtx, cancel := context.WithCancel(ctx)
+	mgr.runner = fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+		cancel()
+		return ReviewOutput{}, context.Canceled
+	})
+	if _, err := mgr.RunOnce(cancelCtx, PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 45,
+		BaseSHA:  fx.BaseSHA,
+		HeadSHA:  fx.HeadSHA,
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
+	}
+	restored, found, err := store.Get(rec1.ID)
+	if err != nil || !found {
+		t.Fatalf("expected restored record in store, found=%v err=%v", found, err)
+	}
+	if restored.Status != StatusFailed || restored.RetryCount != 1 || restored.RetryAfter != rec1.RetryAfter || restored.Mode != config.AutoReviewModeDryRun {
+		t.Fatalf("expected restored failed dry_run record with RetryCount=1, got: %+v", restored)
+	}
+
+	// 3. Subsequent background retry (empty Mode on comment-mode manager) must stay dry_run and never post to GitHub.
+	mgr.runner = fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+		return ReviewOutput{Summary: "Completed in dry_run."}, nil
+	})
+	rec3, err := mgr.RunOnce(ctx, PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 45,
+		BaseSHA:  fx.BaseSHA,
+		HeadSHA:  fx.HeadSHA,
+	})
+	if err != nil {
+		t.Fatalf("expected retry completion, got: %v", err)
+	}
+	if rec3.Status != StatusDryRun || rec3.Mode != config.AutoReviewModeDryRun {
+		t.Fatalf("expected automatic retry to preserve dry_run mode, got: %+v", rec3)
+	}
+	if atomic.LoadInt32(&postCalls) != 0 {
+		t.Fatalf("expected 0 comment-mode posts for retried dry_run review, got %d", postCalls)
+	}
+}
+
+type piCapturePoster struct {
+	onPost func(PostRequest)
+}
+
+func (p *piCapturePoster) HasPostedReview(context.Context, string, int, string) (bool, error) {
+	return false, nil
+}
+
+func (p *piCapturePoster) PostReview(_ context.Context, req PostRequest) (PostResult, error) {
+	if p.onPost != nil {
+		p.onPost(req)
+	}
+	return PostResult{ReportMarkdown: "ok"}, nil
 }
