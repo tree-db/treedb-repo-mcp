@@ -395,6 +395,8 @@ func TestParseRunnerOutput_PiJSON_TokensAndMCPFailures(t *testing.T) {
 		"I could not connect to the TreeDB MCP server.",
 		"MCP was unavailable, so I could not verify the changes.",
 		"MCP is unreachable.",
+		"I couldn't access TreeDB MCP.",
+		"The MCP tools aren\u2019t available.",
 	} {
 		unavailStream := fmt.Sprintf(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%q}],"stopReason":"stop"}}`,
 			fmt.Sprintf(`{"summary":%q,"findings":[]}`, outageSummary))
@@ -710,6 +712,43 @@ esac
 	}
 	if _, err := rFUFail.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 47}); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected ErrRetryableRunner when follow-up emits MCP failure then times out, got: %v", err)
+	}
+
+	// Follow-up that emits an unclassified TreeDB tool error ("internal error") with 0 successes
+	// and then hangs past deadline MUST also fail loudly.
+	counter5 := filepath.Join(tmp, "calls5.txt")
+	fakePiFUUnclassified := filepath.Join(tmp, "fake-pi-fu-unclassified")
+	fuUnclassScript := fmt.Sprintf(`#!/bin/sh
+n=0
+if [ -f %q ]; then
+  n=$(cat %q)
+fi
+n=$((n + 1))
+echo "$n" > %q
+cat >/dev/null
+case "$n" in
+  1)
+    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Initial.\",\"findings\":[]}"}],"stopReason":"stop"}}'
+    ;;
+  2)
+    echo '{"type":"tool_execution_start","toolCallId":"tu","toolName":"mcp__treedb__get_file_context"}'
+    echo '{"type":"tool_execution_end","toolCallId":"tu","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"internal error"}]}}'
+    sleep 5
+    ;;
+esac
+`, counter5, counter5, counter5)
+	if err := os.WriteFile(fakePiFUUnclassified, []byte(fuUnclassScript), 0o755); err != nil {
+		t.Fatalf("write fake-pi-fu-unclassified: %v", err)
+	}
+	rFUUnclass := &CLIRunner{
+		Runner:            config.AutoReviewRunnerPi,
+		Bin:               fakePiFUUnclassified,
+		MaxFollowupRounds: 1,
+		RealHome:          realHome,
+		Timeout:           300 * time.Millisecond,
+	}
+	if _, err := rFUUnclass.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 48}); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ErrRetryableRunner when follow-up emits unclassified TreeDB error then times out, got: %v", err)
 	}
 }
 

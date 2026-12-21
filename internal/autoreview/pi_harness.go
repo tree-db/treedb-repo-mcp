@@ -52,6 +52,7 @@ type PiTelemetry struct {
 	StopReason                  string
 	ErrorMessage                string
 	MCPFailureReason            string
+	ConfirmedFailure            bool
 }
 
 // piHarness adapts the Pi Coding Agent CLI (1.10.0+) to CLIRunner with a fully
@@ -248,10 +249,7 @@ func runPiFollowUpRounds(
 				return ReviewOutput{}, ctx.Err()
 			}
 			if tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes()); isPi && piErr != nil {
-				if !errors.Is(runCtx.Err(), context.DeadlineExceeded) ||
-					tel.MCPFailureReason != "" ||
-					tel.StopReason == "error" ||
-					tel.StopReason == "aborted" {
+				if !errors.Is(runCtx.Err(), context.DeadlineExceeded) || tel.ConfirmedFailure {
 					return ReviewOutput{}, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, piErr)
 				}
 			}
@@ -475,8 +473,21 @@ var mcpOutageRegexes = []*regexp.Regexp{
 	regexp.MustCompile(`\b(?:(?:unable|failed)\s+to|cannot|could\s+not)\s+(?:access|connect\s+to|reach)\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
 }
 
+var mcpApostropheReplacer = strings.NewReplacer("\u2019", "'", "\u2018", "'")
+
+var mcpContractionReplacer = strings.NewReplacer(
+	"couldn't", "could not",
+	"can't", "cannot",
+	"aren't", "are not",
+	"isn't", "is not",
+	"wasn't", "was not",
+	"weren't", "were not",
+	"don't", "do not",
+	"didn't", "did not",
+)
+
 func claimsMCPUnavailable(text string) bool {
-	low := strings.ToLower(strings.TrimSpace(text))
+	low := mcpContractionReplacer.Replace(mcpApostropheReplacer.Replace(strings.ToLower(strings.TrimSpace(text))))
 	if low == "" {
 		return false
 	}
@@ -746,24 +757,31 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	}
 
 	if tel.MCPFailureReason != "" {
+		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: pi MCP tool failed: %s", ErrRetryableRunner, truncateErrSnippet(tel.MCPFailureReason, 300))
 	}
 	if tel.TreeDBToolSuccessCount == 0 && treeDBToolErrorCount > 0 {
+		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: %d treedb MCP tool call(s) failed with 0 successful calls", ErrRetryableRunner, treeDBToolErrorCount)
 	}
 	if unresolvedTreeDBFailure != "" && sawStructuredOutageSummary {
+		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: unresolved treedb MCP tool failure with outage summary: %s", ErrRetryableRunner, truncateErrSnippet(unresolvedTreeDBFailure, 300))
 	}
 	if sawMCPOutageReport {
+		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with no subsequent successful treedb tool call", ErrRetryableRunner)
 	}
 	if sawStructuredOutageSummary && tel.TreeDBToolSuccessCount == 0 {
+		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: pi summary reported MCP tools unavailable with 0 successful treedb tool calls", ErrRetryableRunner)
 	}
 	if tel.TreeDBToolSuccessCount == 0 && textLooksUnstructuredMCPOutage(tel.LastAssistantText) {
+		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with 0 successful treedb tool calls", ErrRetryableRunner)
 	}
 	if tel.StopReason == "error" || tel.StopReason == "aborted" {
+		tel.ConfirmedFailure = true
 		msg := tel.ErrorMessage
 		if msg == "" {
 			msg = fmt.Sprintf("pi stream stopped with reason %q", tel.StopReason)
