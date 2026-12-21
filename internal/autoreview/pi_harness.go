@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/buger/jsonparser"
 
@@ -131,6 +132,176 @@ func (piHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpURL stri
 		},
 		CleanupDir: tempDir,
 	}, nil
+}
+
+func (piHarness) buildFollowUpCommand(r *CLIRunner, tempDir, prompt string) harnessCommand {
+	bin := strings.TrimSpace(r.Bin)
+	if bin == "" {
+		bin = "pi"
+	}
+	args := append([]string(nil), r.PrefixArgs...)
+	if provider := strings.TrimSpace(r.Provider); provider != "" {
+		args = append(args, "--provider", provider)
+	}
+	if model := strings.TrimSpace(r.Model); model != "" {
+		args = append(args, "--model", model)
+	}
+	if effort := strings.ToLower(strings.TrimSpace(r.Effort)); effort != "" {
+		args = append(args, "--thinking", effort)
+	}
+	args = append(args,
+		"--agent-dir", tempDir,
+		"--print",
+		"--no-builtin-tools",
+		"--no-skills",
+		"--no-context-files",
+		"--no-prompt-templates",
+		"--no-themes",
+		"--no-extensions",
+		"-e", "builtin:mcp",
+	)
+	if ext := strings.TrimSpace(r.Extension); ext != "" {
+		args = append(args, "-e", ext)
+	}
+	args = append(args,
+		"--mode", "json",
+		"--session", filepath.Join(tempDir, "review.jsonl"),
+	)
+	args = append(args, r.Args...)
+	return harnessCommand{
+		Bin:       bin,
+		Args:      args,
+		StdinData: []byte(prompt),
+		ExtraEnv: map[string]string{
+			"PI_CODING_AGENT_DIR":     tempDir,
+			"TREEDB_PI_AUTO_MEMORY":   "0",
+			"TREEDB_PI_AUTO_PRESENCE": "0",
+			"TREEDB_PI_PUSH":          "0",
+		},
+	}
+}
+
+// runPiFollowUpRounds executes up to 2 bounded delta follow-up rounds
+// (FollowUpConfirm then FollowUpCrossFile — never Stage 3) against the same
+// isolated tempDir and session file, updating out via FindingAccumulator.
+func runPiFollowUpRounds(
+	ctx context.Context,
+	runCtx context.Context,
+	r *CLIRunner,
+	req ReviewRequest,
+	env []string,
+	tempDir string,
+	out ReviewOutput,
+	initialToolCalls int,
+) (ReviewOutput, error) {
+	stages := []FollowUpStage{FollowUpConfirm, FollowUpCrossFile}
+	maxRounds := r.MaxFollowupRounds
+	if maxRounds > len(stages) {
+		maxRounds = len(stages)
+	}
+	if maxRounds <= 0 || tempDir == "" {
+		return out, nil
+	}
+
+	acc := NewFindingAccumulator(out.Findings)
+	totalToolCalls := initialToolCalls
+	policy := DefaultFollowUpPolicy()
+	policy.MaxRounds = maxRounds
+	// Preserve caller's existing ReviewOutput fields on empty follow-up or deadline.
+	for round := 1; round <= maxRounds; round++ {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return ReviewOutput{}, ctx.Err()
+		}
+		if runCtx.Err() != nil {
+			if r.Logf != nil {
+				r.Logf("autoreview: skipping pi follow-up round %d (%s): %v", round, stages[round-1], runCtx.Err())
+			}
+			break
+		}
+
+		stage := stages[round-1]
+		prompt := BuildDeltaFollowUpPrompt(stage, req.Repo, req.HeadSHA, acc.CompactIndex())
+		fuCmd := (piHarness{}).buildFollowUpCommand(r, tempDir, prompt)
+
+		start := time.Now()
+		cmd := exec.CommandContext(runCtx, fuCmd.Bin, fuCmd.Args...)
+		cmd.Env = env
+		if strings.TrimSpace(req.RepoDir) != "" {
+			cmd.Dir = req.RepoDir
+		}
+		cmd.Stdin = bytes.NewReader(fuCmd.StdinData)
+		configureProcessGroup(cmd)
+
+		stdout := &limitedBuffer{limit: maxRunnerStdoutBytes}
+		stderr := &limitedBuffer{limit: maxRunnerStderrBytes}
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+
+		runErr := cmd.Run()
+		elapsedMs := time.Since(start).Milliseconds()
+
+		if ovErr := extractPiStdoutOverflowError(stdout.truncated); ovErr != nil {
+			return ReviewOutput{}, ovErr
+		}
+		if runErr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return ReviewOutput{}, ctx.Err()
+			}
+			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+				if r.Logf != nil {
+					r.Logf("autoreview: pi follow-up round %d (%s) timed out; keeping accumulated findings", round, stage)
+				}
+				break
+			}
+			if structErr := extractPiStructuredFailure(stdout.buf.Bytes()); structErr != nil {
+				return ReviewOutput{}, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, structErr)
+			}
+			if r.Logf != nil {
+				r.Logf("autoreview: pi follow-up round %d (%s) exited %v; keeping accumulated findings", round, stage, runErr)
+			}
+			break
+		}
+
+		tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes())
+		if !isPi {
+			if r.Logf != nil {
+				r.Logf("autoreview: pi follow-up round %d (%s) emitted no Pi events; keeping accumulated findings", round, stage)
+			}
+			break
+		}
+		if piErr != nil {
+			return ReviewOutput{}, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, piErr)
+		}
+
+		out.InputTokens += tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens
+		out.OutputTokens += tel.OutputTokens + tel.ReasoningTokens
+		if tel.DurationMs > 0 {
+			out.DurationMs += tel.DurationMs
+		} else {
+			out.DurationMs += elapsedMs
+		}
+		if tel.Model != "" {
+			out.Model = tel.Model
+		}
+		totalToolCalls += tel.ToolCallCount
+
+		delta, dErr := ParseFindingDelta([]byte(tel.LastAssistantText))
+		if dErr != nil {
+			if r.Logf != nil {
+				r.Logf("autoreview: pi follow-up round %d (%s) delta parse warning: %v; keeping accumulated findings", round, stage, dErr)
+			}
+			break
+		}
+		acc.Apply(delta)
+		out.Findings = acc.Findings()
+		if s := strings.TrimSpace(acc.Summary()); s != "" {
+			out.Summary = s
+		}
+		if policy.ShouldStop(round, delta, totalToolCalls) {
+			break
+		}
+	}
+	return out, nil
 }
 
 func (r *CLIRunner) preparePiTempAgentDir(mcpURL string, baseEnv []string) (string, error) {

@@ -631,13 +631,17 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 		return ReviewOutput{}, fmt.Errorf("autoreview: %s runner failed: %w", kind, runErr)
 	}
 
-	var out ReviewOutput
+	var (
+		out         ReviewOutput
+		piToolCalls int
+	)
 	if kind == config.AutoReviewRunnerPi {
-		piOut, _, isPi, piErr := parsePiJSONOutput(stdout.buf.Bytes())
+		piOut, piTel, isPi, piErr := parsePiJSONOutput(stdout.buf.Bytes())
 		if !isPi {
 			return ReviewOutput{}, fmt.Errorf("autoreview: parse %s runner output: stream contained no Pi events", kind)
 		}
 		out, err = piOut, piErr
+		piToolCalls = piTel.ToolCallCount
 	} else {
 		out, err = ParseRunnerOutput(stdout.buf.Bytes())
 	}
@@ -650,6 +654,12 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 	}
 	if out.DurationMs <= 0 {
 		out.DurationMs = elapsedMs
+	}
+	if kind == config.AutoReviewRunnerPi && r.MaxFollowupRounds > 0 {
+		out, err = runPiFollowUpRounds(ctx, runCtx, r, req, env, hCmd.CleanupDir, out, piToolCalls)
+		if err != nil {
+			return ReviewOutput{}, err
+		}
 	}
 
 	// Verify every finding's (path, line) against actual head_sha files when RepoDir is available.

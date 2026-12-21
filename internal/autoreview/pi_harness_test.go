@@ -480,6 +480,148 @@ exit 1
 	}
 }
 
+func TestPiHarness_TwoStageDeltaFollowUp(t *testing.T) {
+	tmp := t.TempDir()
+	realHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(filepath.Join(realHome, ".pi", "agent"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realHome, ".pi", "agent", "auth.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write auth.json: %v", err)
+	}
+
+	counterFile := filepath.Join(tmp, "calls.txt")
+	logFile := filepath.Join(tmp, "log.txt")
+	fakePi := filepath.Join(tmp, "fake-pi-followup")
+	script := fmt.Sprintf(`#!/bin/sh
+n=0
+if [ -f %q ]; then
+  n=$(cat %q)
+fi
+n=$((n + 1))
+echo "$n" > %q
+prompt=$(cat)
+{
+  echo "=== CALL $n ==="
+  echo "ARGS=$*"
+  echo "$prompt"
+} >> %q
+case "$n" in
+  1)
+    cat <<'EOF'
+{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}
+{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}
+{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","durationMs":100,"content":[{"type":"text","text":"{\"summary\":\"Initial review.\",\"findings\":[{\"path\":\"bad.go\",\"line\":1,\"severity\":\"low\",\"title\":\"False pos\",\"body\":\"bogus\"},{\"path\":\"real.go\",\"line\":10,\"severity\":\"medium\",\"title\":\"Real bug\",\"body\":\"needs fix\"}]}"}],"usage":{"input":100,"output":20},"stopReason":"stop"}}
+EOF
+    ;;
+  2)
+    cat <<'EOF'
+{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__get_file_context"}
+{"type":"tool_execution_end","toolCallId":"t2","toolName":"mcp__treedb__get_file_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}
+{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","durationMs":150,"content":[{"type":"text","text":"{\"remove\":[{\"id\":\"f1\",\"reason\":\"disproved\"}],\"update\":[{\"id\":\"f2\",\"severity\":\"high\"}],\"review_confirmed\":false}"}],"usage":{"input":200,"output":30},"stopReason":"stop"}}
+EOF
+    ;;
+  3)
+    cat <<'EOF'
+{"type":"tool_execution_start","toolCallId":"t3","toolName":"mcp__treedb__code_graph"}
+{"type":"tool_execution_end","toolCallId":"t3","toolName":"mcp__treedb__code_graph","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}
+{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","durationMs":200,"content":[{"type":"text","text":"{\"add\":[{\"path\":\"caller.go\",\"line\":42,\"severity\":\"high\",\"title\":\"Caller mismatch\",\"body\":\"breaks contract\"}],\"review_confirmed\":true,\"summary\":\"Confirmed and cross-checked.\"}"}],"usage":{"input":300,"output":40},"stopReason":"stop"}}
+EOF
+    ;;
+esac
+`, counterFile, counterFile, counterFile, logFile)
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-pi-followup: %v", err)
+	}
+
+	// Pass MaxFollowupRounds=3 to prove Stage 3 NEVER runs (capped to confirm + cross_file).
+	r := &CLIRunner{
+		Runner:            config.AutoReviewRunnerPi,
+		Bin:               fakePi,
+		Model:             "gpt-5.4",
+		MaxFollowupRounds: 3,
+		RealHome:          realHome,
+		Timeout:           10 * time.Second,
+	}
+	out, err := r.Review(context.Background(), ReviewRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 693,
+		BaseSHA:  strings.Repeat("1", 40),
+		HeadSHA:  strings.Repeat("2", 40),
+		Diff:     "diff --git a/real.go b/real.go\n",
+	})
+	if err != nil {
+		t.Fatalf("two-stage pi Review failed: %v", err)
+	}
+	if out.Summary != "Confirmed and cross-checked." {
+		t.Fatalf("unexpected summary: %q", out.Summary)
+	}
+	if len(out.Findings) != 2 {
+		t.Fatalf("expected 2 findings [f2(high), f3], got %+v", out.Findings)
+	}
+	if out.Findings[0].Path != "real.go" || out.Findings[0].Severity != "high" {
+		t.Fatalf("expected updated real.go high finding, got %+v", out.Findings[0])
+	}
+	if out.Findings[1].Path != "caller.go" || out.Findings[1].Line != 42 {
+		t.Fatalf("expected added caller.go:42 finding, got %+v", out.Findings[1])
+	}
+	if out.InputTokens != 600 || out.OutputTokens != 90 || out.DurationMs != 450 {
+		t.Fatalf("expected summed telemetry (600, 90, 450), got (%d, %d, %d)", out.InputTokens, out.OutputTokens, out.DurationMs)
+	}
+	rawCalls, _ := os.ReadFile(counterFile)
+	if strings.TrimSpace(string(rawCalls)) != "3" {
+		t.Fatalf("expected exactly 3 calls (initial + confirm + cross_file, no Stage 3), got %q", strings.TrimSpace(string(rawCalls)))
+	}
+	rawLog, _ := os.ReadFile(logFile)
+	for _, want := range []string{"Stage: confirm", "Stage: cross_file", "review.jsonl", "bad.go", "real.go"} {
+		if !strings.Contains(string(rawLog), want) {
+			t.Fatalf("follow-up log missing %q", want)
+		}
+	}
+
+	// Verify early stop when Stage 1 returns review_confirmed=true (skips Stage 2).
+	counter2 := filepath.Join(tmp, "calls2.txt")
+	fakePiEarly := filepath.Join(tmp, "fake-pi-early")
+	earlyScript := fmt.Sprintf(`#!/bin/sh
+n=0
+if [ -f %q ]; then
+  n=$(cat %q)
+fi
+n=$((n + 1))
+echo "$n" > %q
+cat >/dev/null
+case "$n" in
+  1)
+    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Clean initial.\",\"findings\":[]}"}],"stopReason":"stop"}}'
+    ;;
+  2)
+    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"review_confirmed\":true,\"summary\":\"Confirmed clean.\"}"}],"stopReason":"stop"}}'
+    ;;
+esac
+`, counter2, counter2, counter2)
+	if err := os.WriteFile(fakePiEarly, []byte(earlyScript), 0o755); err != nil {
+		t.Fatalf("write fake-pi-early: %v", err)
+	}
+	rEarly := &CLIRunner{
+		Runner:            config.AutoReviewRunnerPi,
+		Bin:               fakePiEarly,
+		MaxFollowupRounds: 2,
+		RealHome:          realHome,
+		Timeout:           10 * time.Second,
+	}
+	earlyOut, err := rEarly.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 694})
+	if err != nil {
+		t.Fatalf("early-stop pi Review failed: %v", err)
+	}
+	if earlyOut.Summary != "Confirmed clean." {
+		t.Fatalf("unexpected early-stop summary: %q", earlyOut.Summary)
+	}
+	rawCalls2, _ := os.ReadFile(counter2)
+	if strings.TrimSpace(string(rawCalls2)) != "2" {
+		t.Fatalf("expected early stop after 2 calls (initial + confirm), got %q", strings.TrimSpace(string(rawCalls2)))
+	}
+}
+
 func TestPiHarness_GracefulPartialRecoveryOnTimeout(t *testing.T) {
 	tmp := t.TempDir()
 	realHome := filepath.Join(tmp, "home")
