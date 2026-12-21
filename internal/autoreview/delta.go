@@ -552,11 +552,14 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		end   int
 	}
 
-	// Check markdown code fences first, preferring objects declaring review_confirmed.
+	// Scan markdown code fences, retaining the final schema-valid delta so an
+	// earlier fenced example never shadows a later fenced or unfenced result.
 	text := string(trimmed)
 	var (
-		firstFenced []byte
-		validFenced []span
+		firstFenced        []byte
+		lastValidFenced    []byte
+		lastValidFencedEnd int
+		validFenced        []span
 	)
 	for searchFrom := 0; searchFrom < len(text); {
 		idx := strings.Index(text[searchFrom:], "```")
@@ -578,7 +581,8 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 			validFenced = append(validFenced, span{start: bodyStart, end: bodyStart + closeRel})
 			if cand[0] == '{' {
 				if _, err := decodeFindingDeltaPayload(cand); err == nil {
-					return cand, true
+					lastValidFenced = cand
+					lastValidFencedEnd = bodyStart + closeRel
 				}
 			}
 			if firstFenced == nil {
@@ -793,6 +797,9 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		if tryValidate(c.span) {
 			validObjects = append(validObjects, c.span)
 			if _, err := decodeFindingDeltaPayload(cand); err == nil {
+				if lastValidFenced != nil && c.start < lastValidFencedEnd {
+					return lastValidFenced, true
+				}
 				return cand, true
 			}
 			if fallbackValid == nil {
@@ -809,12 +816,18 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		cand := trimmed[c.start:c.end]
 		if tryValidate(c.span) {
 			if _, err := decodeFindingDeltaPayload(cand); err == nil {
+				if lastValidFenced != nil && c.start < lastValidFencedEnd {
+					return lastValidFenced, true
+				}
 				return cand, true
 			}
 			if otherFallback == nil {
 				otherFallback = cand
 			}
 		}
+	}
+	if lastValidFenced != nil {
+		return lastValidFenced, true
 	}
 	if fallbackValid != nil {
 		return fallbackValid, true

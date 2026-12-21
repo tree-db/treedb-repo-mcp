@@ -373,6 +373,37 @@ func TestParseFindingDelta(t *testing.T) {
 		}
 	})
 
+	t.Run("final delta wins over earlier valid fenced example", func(t *testing.T) {
+		cases := []struct {
+			name string
+			raw  string
+		}{
+			{
+				name: "fenced example then fenced delta",
+				raw:  "Example:\n```json\n{\"review_confirmed\":true}\n```\nFinal:\n```json\n{\"remove\":[{\"id\":\"f1\",\"reason\":\"fixed\"}],\"review_confirmed\":false}\n```\n",
+			},
+			{
+				name: "fenced example then unfenced delta",
+				raw:  "Example:\n```json\n{\"review_confirmed\":true}\n```\nFinal: {\"remove\":[{\"id\":\"f1\",\"reason\":\"fixed\"}],\"review_confirmed\":false}",
+			},
+			{
+				name: "valid fenced delta ignores trailing unrelated fence",
+				raw:  "Result:\n```json\n{\"remove\":[{\"id\":\"f1\",\"reason\":\"fixed\"}],\"review_confirmed\":false}\n```\nNotes:\n```json\n{\"note\":\"ignore\"}\n```\n",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				d, err := ParseFindingDelta([]byte(tc.raw))
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if d.ReviewConfirmed || len(d.Remove) != 1 || d.Remove[0].ID != "f1" {
+					t.Fatalf("unexpected delta: %+v", d)
+				}
+			})
+		}
+	})
+
 	t.Run("prose wrapped json ignores unrelated json object", func(t *testing.T) {
 		raw := []byte("Notes: {\"review_confirmed\":false,\"add\":[]} and trailing {\"note\":\"ignore\"}")
 		d, err := ParseFindingDelta(raw)
