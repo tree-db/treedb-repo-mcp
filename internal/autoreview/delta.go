@@ -320,6 +320,9 @@ func applyFindingPatch(f *ReviewFinding, p FindingPatch) (bool, string) {
 	if !changed {
 		return false, ""
 	}
+	if normalizeRepoRelPath(strings.TrimSpace(next.Path)) != normalizeRepoRelPath(strings.TrimSpace(f.Path)) || next.Line != f.Line {
+		next.InDiffHunk = false
+	}
 	*f = next
 	return true, ""
 }

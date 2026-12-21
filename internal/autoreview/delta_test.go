@@ -280,6 +280,35 @@ func TestFindingAccumulator_LineRangeInvariantsAndIndexSanitization(t *testing.T
 	if got := zero.Entries(); len(got) != 1 || got[0].ID != "f1" {
 		t.Fatalf("unexpected zero-value accumulator entries: %+v", got)
 	}
+
+	// Relocating an in-hunk finding clears stale InDiffHunk; non-location patches preserve it.
+	reloc := NewFindingAccumulator([]ReviewFinding{
+		{Path: "a.go", Line: 10, Severity: "high", Title: "Moved", Body: "orig", InDiffHunk: true},
+		{Path: "b.go", Line: 20, Severity: "high", Title: "BodyOnly", Body: "orig", InDiffHunk: true},
+		{Path: "c.go", Line: 30, Severity: "high", Title: "PathMoved", Body: "orig", InDiffHunk: true},
+		{Path: "d.go", Line: 40, Severity: "high", Title: "SameNormPath", Body: "orig", InDiffHunk: true},
+	})
+	reloc.Apply(FindingDelta{
+		Update: []FindingPatch{
+			{ID: "f1", Line: intPtr(15)},
+			{ID: "f2", Body: strPtr("refined")},
+			{ID: "f3", Path: strPtr("other/c.go")},
+			{ID: "f4", Path: strPtr("./d.go")},
+		},
+	})
+	re := reloc.Entries()
+	if re[0].InDiffHunk {
+		t.Fatalf("expected InDiffHunk cleared after line move, got %+v", re[0])
+	}
+	if !re[1].InDiffHunk {
+		t.Fatalf("expected InDiffHunk preserved after body-only patch, got %+v", re[1])
+	}
+	if re[2].InDiffHunk {
+		t.Fatalf("expected InDiffHunk cleared after path move, got %+v", re[2])
+	}
+	if !re[3].InDiffHunk {
+		t.Fatalf("expected InDiffHunk preserved for equivalent normalized path, got %+v", re[3])
+	}
 }
 
 func TestParseFindingDelta(t *testing.T) {
