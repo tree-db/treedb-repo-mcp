@@ -360,7 +360,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 			}
 			return nil
 		})
-		if !isPiEventType(typ) {
+		if !isPiEventType(typ) || !hasPiEventShape(line, typ) {
 			continue
 		}
 		isPi = true
@@ -431,7 +431,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				if strings.TrimSpace(text) != "" {
 					tel.LastAssistantText = text
 					tel.LastAssistantTextStopReason = normStop
-					if textLooksUnstructuredMCPOutage(text) {
+					if textHasUnstructuredMCPOutage(text) {
 						sawMCPOutageReport = true
 					}
 				}
@@ -504,7 +504,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 			}
 			if typ == "tool_execution_end" && isErr {
 				reason := detectPiMCPFailure(resText)
-				if reason == "" && isTreeDBMCPToolName(toolName) && IsRetryableInfraError(errors.New(resText)) {
+				if reason == "" && isTreeDBMCPToolName(toolName) && (IsRetryableInfraError(errors.New(resText)) || claimsMCPUnavailable(resText)) {
 					reason = strings.TrimSpace(resText)
 				}
 				if reason != "" && tel.MCPFailureReason == "" {
@@ -599,10 +599,60 @@ func parsePiJSONOutput(raw []byte) (ReviewOutput, PiTelemetry, bool, error) {
 	return out, tel, true, nil
 }
 
-// textLooksUnstructuredMCPOutage checks claimsMCPUnavailable only when text is
-// NOT a structured review JSON payload (avoiding false positives from finding
-// titles/bodies such as "registers no MCP tools when configuration is empty").
-// Structured JSON summaries are checked after decoding in parsePiJSONOutput.
+func hasPiEventShape(line []byte, typ string) bool {
+	var hasMsgObj, hasRoleStr, hasToolKey, hasIsErrBool bool
+	_ = jsoncodec.DecodeObject(line, func(key, _ []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "message":
+			if dt == jsonparser.Object {
+				hasMsgObj = true
+			}
+		case "role":
+			if dt == jsonparser.String {
+				hasRoleStr = true
+			}
+		case "toolName", "tool_name", "toolCallId", "tool_call_id":
+			if dt == jsonparser.String {
+				hasToolKey = true
+			}
+		case "isError", "is_error":
+			if dt == jsonparser.Boolean {
+				hasIsErrBool = true
+			}
+		}
+		return nil
+	})
+	switch typ {
+	case "message_end":
+		return hasMsgObj || hasRoleStr
+	case "tool_execution_start":
+		return hasToolKey
+	case "tool_execution_end":
+		return hasToolKey || hasIsErrBool
+	default:
+		return false
+	}
+}
+
+// textHasUnstructuredMCPOutage checks claimsMCPUnavailable strictly on prose
+// outside any extracted review JSON object (ignoring structured JSON summaries
+// and finding bodies so a valid review mentioning "no MCP tools" after a
+// successful tool call never triggers a false outage).
+func textHasUnstructuredMCPOutage(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	if extracted, ok := extractJSONObjectFromText([]byte(trimmed)); ok {
+		prose := strings.TrimSpace(strings.Replace(trimmed, string(extracted), " ", 1))
+		return claimsMCPUnavailable(prose)
+	}
+	return claimsMCPUnavailable(trimmed)
+}
+
+// textLooksUnstructuredMCPOutage checks claimsMCPUnavailable on prose outside
+// extracted review JSON and on the decoded summary (never finding bodies).
+// Callers gate this on TreeDBToolSuccessCount == 0.
 func textLooksUnstructuredMCPOutage(text string) bool {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {

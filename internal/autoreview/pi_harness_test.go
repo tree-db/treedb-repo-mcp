@@ -627,6 +627,47 @@ sleep 5
 		t.Fatalf("expected extractRawRunnerEnvelope to accept generic turn_start+result stream, got env=%+v err=%v", lifeEnv, err)
 	}
 
+	// Generic bare message_end/tool_execution_end records followed by a conventional
+	// type="result" envelope must NOT be hijacked as Pi streams.
+	for _, genericLine := range []string{`{"type":"message_end"}`, `{"type":"tool_execution_end"}`} {
+		genericStream := []byte(genericLine + "\n" + `{"type":"result","result":"{\"summary\":\"Generic overlap ok.\",\"findings\":[]}"}`)
+		gOut, err := ParseRunnerOutput(genericStream)
+		if err != nil || gOut.Summary != "Generic overlap ok." {
+			t.Fatalf("expected generic %s+result to parse via generic envelope, got out=%+v err=%v", genericLine, gOut, err)
+		}
+		gEnv, err := extractRawRunnerEnvelope(genericStream)
+		if err != nil || !strings.Contains(gEnv.rawText, "Generic overlap ok.") {
+			t.Fatalf("expected extractRawRunnerEnvelope to accept %s+result, got env=%+v err=%v", genericLine, gEnv, err)
+		}
+	}
+
+	// Failed TreeDB tool result with explicit "MCP server is unavailable" followed by
+	// a clean JSON review must fail loudly with ErrRetryableRunner.
+	mcpServerUnavailTool := []byte(strings.Join([]string{
+		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"MCP server is unavailable"}]}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Clean.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+	}, "\n"))
+	if _, err := ParseRunnerOutput(mcpServerUnavailTool); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for explicit MCP server outage tool result, got: %v", err)
+	}
+	if _, err := extractRawRunnerEnvelope(mcpServerUnavailTool); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for explicit MCP server outage tool result, got: %v", err)
+	}
+
+	// Valid summary mentioning "no MCP tools" AFTER a successful TreeDB tool call must succeed.
+	validSummaryAfterSuccess := []byte(strings.Join([]string{
+		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"The fallback registers no MCP tools when configuration is empty.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+	}, "\n"))
+	if sOut, err := ParseRunnerOutput(validSummaryAfterSuccess); err != nil || !strings.Contains(sOut.Summary, "no MCP tools") {
+		t.Fatalf("expected valid summary after successful tool call to pass, got out=%+v err=%v", sOut, err)
+	}
+	if _, err := extractRawRunnerEnvelope(validSummaryAfterSuccess); err != nil {
+		t.Fatalf("expected extractRawRunnerEnvelope to accept valid summary after successful tool call, got: %v", err)
+	}
+
 	// Outage reported in an earlier assistant message followed by a clean JSON review
 	// with no subsequent successful TreeDB tool call must still fail loudly.
 	earlierOutage := []byte(strings.Join([]string{
