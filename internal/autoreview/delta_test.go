@@ -309,6 +309,19 @@ func TestFindingAccumulator_LineRangeInvariantsAndIndexSanitization(t *testing.T
 	if !re[3].InDiffHunk {
 		t.Fatalf("expected InDiffHunk preserved for equivalent normalized path, got %+v", re[3])
 	}
+
+	// Invalid non-empty severity values must preserve existing severity on update
+	// and be rejected on add with warnings.
+	sevStats := reloc.Apply(FindingDelta{
+		Update: []FindingPatch{{ID: "f1", Severity: strPtr("urgent"), Title: strPtr("should not apply")}},
+		Add:    []ReviewFinding{{Path: "e.go", Line: 1, Severity: "urgent", Title: "BadSev", Body: "bad"}},
+	})
+	if sevStats.Updated != 0 || sevStats.Added != 0 || len(sevStats.Warnings) != 2 {
+		t.Fatalf("expected invalid severities rejected with 2 warnings, got %+v", sevStats)
+	}
+	if got := reloc.Entries()[0]; got.Severity != "high" || got.Title != "Moved" {
+		t.Fatalf("invalid severity patch mutated high-severity finding: %+v", got)
+	}
 }
 
 func TestParseFindingDelta(t *testing.T) {
@@ -453,6 +466,8 @@ func TestParseFindingDelta(t *testing.T) {
 			{"update missing id", `{"update":[{"severity":"low"}],"review_confirmed":true}`},
 			{"update negative line", `{"update":[{"id":"f1","line":-3}],"review_confirmed":true}`},
 			{"update inverted range", `{"update":[{"id":"f1","line":10,"end_line":5}],"review_confirmed":true}`},
+			{"add invalid severity", `{"add":[{"path":"a.go","line":1,"severity":"urgent"}],"review_confirmed":true}`},
+			{"update invalid severity", `{"update":[{"id":"f1","severity":"urgent"}],"review_confirmed":true}`},
 			{"remove missing id", `{"remove":[{"reason":"nope"}],"review_confirmed":true}`},
 			{"remove wrong type", `{"remove":["f1"],"review_confirmed":true}`},
 			{"summary wrong type", `{"summary":123,"review_confirmed":true}`},

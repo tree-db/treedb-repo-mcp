@@ -210,6 +210,10 @@ func (a *FindingAccumulator) Apply(delta FindingDelta) ApplyStats {
 			stats.Warnings = append(stats.Warnings, fmt.Sprintf("skipped add with invalid line range %d-%d for path %q", f.Line, f.EndLine, f.Path))
 			continue
 		}
+		if f.Severity != "" && SeverityRank(f.Severity) == 0 {
+			stats.Warnings = append(stats.Warnings, fmt.Sprintf("skipped add with invalid severity %q for path %q", f.Severity, f.Path))
+			continue
+		}
 		key := makeFindingDedupeKey(f)
 		if a.activeKeys[key] > 0 {
 			stats.Deduplicated++
@@ -289,6 +293,9 @@ func applyFindingPatch(f *ReviewFinding, p FindingPatch) (bool, string) {
 	}
 	if p.Severity != nil {
 		if v := normalizeFindingSeverity(*p.Severity); v != "" {
+			if SeverityRank(v) == 0 {
+				return false, fmt.Sprintf("rejected invalid severity %q for finding %q", *p.Severity, strings.TrimSpace(p.ID))
+			}
 			next.Severity = v
 			changed = true
 		}
@@ -877,7 +884,11 @@ func decodeFindingDeltaPayload(data []byte) (FindingDelta, error) {
 				if f.Line > 0 && f.EndLine > 0 && f.EndLine < f.Line {
 					return fmt.Errorf("autoreview: add line range %d-%d is inverted", f.Line, f.EndLine)
 				}
-				items = append(items, normalizeReviewFindingFields(f))
+				f = normalizeReviewFindingFields(f)
+				if f.Severity != "" && SeverityRank(f.Severity) == 0 {
+					return fmt.Errorf("autoreview: invalid add.severity %q (expected critical|high|medium|low)", f.Severity)
+				}
+				items = append(items, f)
 				return nil
 			})
 			if fErr == nil {
@@ -1008,6 +1019,11 @@ func decodeFindingPatchJSON(data []byte, out *FindingPatch) error {
 	}
 	if out.Line != nil && *out.Line > 0 && out.EndLine != nil && *out.EndLine > 0 && *out.EndLine < *out.Line {
 		return fmt.Errorf("autoreview: update line range %d-%d is inverted", *out.Line, *out.EndLine)
+	}
+	if out.Severity != nil {
+		if v := normalizeFindingSeverity(*out.Severity); v != "" && SeverityRank(v) == 0 {
+			return fmt.Errorf("autoreview: invalid update.severity %q (expected critical|high|medium|low)", *out.Severity)
+		}
 	}
 	return nil
 }
