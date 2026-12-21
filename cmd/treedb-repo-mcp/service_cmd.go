@@ -111,6 +111,9 @@ func isServiceNotLoadedMessage(goos, out string) bool {
 			strings.Contains(low, "no such process") ||
 			strings.Contains(low, "not loaded")
 	}
+	if strings.Contains(low, "failed to connect to bus") || strings.Contains(low, "failed to connect to scope") {
+		return false
+	}
 	return strings.Contains(low, "not loaded") ||
 		strings.Contains(low, "does not exist") ||
 		strings.Contains(low, "not found") ||

@@ -97,7 +97,22 @@ func TestDeactivateAndRemoveService_PreservesOnFailureAndIsIdempotent(t *testing
 		t.Fatalf("expected repeated uninstall to succeed, got %v", err)
 	}
 
-	// 4. daemon-reload failure is surfaced.
+	// 4. Bus connection failure preserves the file and returns disable error.
+	if err := os.WriteFile(svcPath, []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	serviceExecRunner = func(name string, args ...string) ([]byte, error) {
+		return []byte("Failed to connect to bus: No such file or directory"), fmt.Errorf("exit 1")
+	}
+	err := deactivateAndRemoveService("linux", svcPath)
+	if err == nil || !strings.Contains(err.Error(), "disable --now failed") {
+		t.Fatalf("expected disable failure on bus error, got %v", err)
+	}
+	if _, statErr := os.Stat(svcPath); statErr != nil {
+		t.Fatalf("expected service file preserved on bus error, got %v", statErr)
+	}
+
+	// 5. daemon-reload failure is surfaced.
 	serviceExecRunner = func(name string, args ...string) ([]byte, error) {
 		if len(args) >= 2 && args[1] == "daemon-reload" {
 			return []byte("reload failed"), fmt.Errorf("exit 1")
