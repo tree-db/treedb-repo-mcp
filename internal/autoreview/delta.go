@@ -580,7 +580,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		if len(cand) > 0 && (cand[0] == '{' || cand[0] == '[') && jsoncodec.Valid(cand) {
 			validFenced = append(validFenced, span{start: bodyStart, end: bodyStart + closeRel})
 			if cand[0] == '{' {
-				if _, err := decodeFindingDeltaPayload(cand); err == nil {
+				if _, err := decodeFindingDeltaPayload(cand); err == nil || hasTopLevelReviewConfirmedKey(cand) {
 					lastValidFenced = cand
 					lastValidFencedEnd = bodyStart + closeRel
 				}
@@ -808,7 +808,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		cand := trimmed[c.start:c.end]
 		if tryValidate(c.span) {
 			validObjects = append(validObjects, c.span)
-			if _, err := decodeFindingDeltaPayload(cand); err == nil {
+			if _, err := decodeFindingDeltaPayload(cand); err == nil || hasTopLevelReviewConfirmedKey(cand) {
 				if bestValid == nil || c.start >= bestValidStart {
 					bestValid = cand
 					bestValidStart = c.start
@@ -831,7 +831,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		}
 		cand := trimmed[c.start:c.end]
 		if tryValidate(c.span) {
-			if _, err := decodeFindingDeltaPayload(cand); err == nil {
+			if _, err := decodeFindingDeltaPayload(cand); err == nil || hasTopLevelReviewConfirmedKey(cand) {
 				if bestValid == nil || c.start >= bestValidStart {
 					bestValid = cand
 					bestValidStart = c.start
@@ -856,6 +856,17 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		return otherFallback, true
 	}
 	return nil, false
+}
+
+func hasTopLevelReviewConfirmedKey(data []byte) bool {
+	found := false
+	_ = jsoncodec.DecodeObject(data, func(key, _ []byte, _ jsonparser.ValueType) error {
+		if string(key) == "review_confirmed" {
+			found = true
+		}
+		return nil
+	})
+	return found
 }
 
 func decodeFindingDeltaPayload(data []byte) (FindingDelta, error) {
