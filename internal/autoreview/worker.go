@@ -813,6 +813,10 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		if IsRetryableInfraError(stepErr) && retryCount < maxInfraRetries {
 			retryCount++
 			retryAfter = m.store.now().Add(infraRetryBackoff(retryCount)).Unix()
+			var ghErr *GitHubAPIError
+			if errors.As(stepErr, &ghErr) && ghErr.IsRateLimited && !ghErr.RateLimitReset.IsZero() && ghErr.RateLimitReset.Unix() > retryAfter {
+				retryAfter = ghErr.RateLimitReset.Unix()
+			}
 		}
 		rec, mErr := m.store.MarkResult(recID, ResultUpdate{
 			Status:         StatusFailed,

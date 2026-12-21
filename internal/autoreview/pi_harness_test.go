@@ -942,6 +942,48 @@ sleep 5
 		}
 	}
 
+	// Mixed result order: get_file_context failing with an unclassified error MUST NOT be
+	// cleared by an unrelated review_context succeeding (in either completion order).
+	for _, tc := range []struct {
+		name  string
+		lines []string
+	}{
+		{
+			name: "fail-then-unrelated-success",
+			lines: []string{
+				`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__get_file_context"}`,
+				`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"internal error"}]}}`,
+				`{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__review_context"}`,
+				`{"type":"tool_execution_end","toolCallId":"t2","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}`,
+				`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"MCP tools were unavailable.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+			},
+		},
+		{
+			name: "unrelated-success-then-fail",
+			lines: []string{
+				`{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__review_context"}`,
+				`{"type":"tool_execution_end","toolCallId":"t2","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}`,
+				`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__get_file_context"}`,
+				`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"internal error"}]}}`,
+				`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"MCP tools were unavailable.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+			},
+		},
+	} {
+		raw := []byte(strings.Join(tc.lines, "\n"))
+		if _, err := ParseRunnerOutput(raw); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("%s: expected ParseRunnerOutput ErrRetryableRunner, got: %v", tc.name, err)
+		}
+		if _, err := extractRawRunnerEnvelope(raw); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("%s: expected extractRawRunnerEnvelope ErrRetryableRunner, got: %v", tc.name, err)
+		}
+	}
+
+	// Legitimate zero-tool review summary describing code ("registers no MCP tools") must pass.
+	legitZeroToolSummary := []byte(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"The fallback registers no MCP tools when configuration is empty.\",\"findings\":[]}"}],"stopReason":"stop"}}`)
+	if lOut, err := ParseRunnerOutput(legitZeroToolSummary); err != nil || !strings.Contains(lOut.Summary, "no MCP tools") {
+		t.Fatalf("expected legitimate zero-tool summary to pass, got out=%+v err=%v", lOut, err)
+	}
+
 	// Earlier successful TreeDB call followed by HTTP 500 / fetch failed and an
 	// outage summary with empty findings must fail loudly in both parsers.
 	for _, laterErr := range []string{"HTTP 500 Internal Server Error", "fetch failed"} {
@@ -1112,6 +1154,12 @@ func TestIsRetryableInfraError(t *testing.T) {
 	}
 	if IsRetryableInfraError(&os.PathError{Op: "open", Path: "/tmp/other.txt", Err: os.ErrNotExist}) {
 		t.Error("expected non-exec *os.PathError ErrNotExist to stay non-retryable")
+	}
+	if !IsRetryableInfraError(&GitHubAPIError{StatusCode: 403, IsRateLimited: true, Message: "forbidden"}) {
+		t.Error("expected header-classified HTTP 403 GitHubAPIError with IsRateLimited=true to be retryable")
+	}
+	if IsRetryableInfraError(&GitHubAPIError{StatusCode: 403, IsRateLimited: false, Message: "forbidden"}) {
+		t.Error("expected non-rate-limited HTTP 403 GitHubAPIError to stay non-retryable")
 	}
 	nonRetryable := []error{
 		nil,
