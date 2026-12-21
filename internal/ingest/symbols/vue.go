@@ -219,6 +219,19 @@ func scanVueScriptBlocks(src []byte) []vueScriptBlock {
 		}
 		pos := i + rel
 
+		// Inside <template>, Vue mustache interpolations ({{ ... }}) can contain
+		// unspaced comparisons like {{ count<limit }} that must not be parsed as tags.
+		if templateDepth > 0 {
+			if interpRel := bytes.Index(src[i:pos], []byte("{{")); interpRel >= 0 {
+				endInterp, ok := skipVueInterpolation(src, i+interpRel+2)
+				if !ok {
+					break
+				}
+				i = endInterp
+				continue
+			}
+		}
+
 		// HTML comment: <!-- ... -->
 		if bytes.HasPrefix(src[pos:], []byte("<!--")) {
 			endRel := bytes.Index(src[pos+4:], []byte("-->"))
@@ -334,18 +347,54 @@ func scanVueScriptBlocks(src []byte) []vueScriptBlock {
 			continue
 		}
 
-		// Any other top-level opening tag: skip past its quoted attributes.
+		// Any other top-level SFC custom block (e.g. <i18n>, <docs>): skip its
+		// entire body through its matching closing tag so text inside custom blocks
+		// cannot spoof <script> or alter <template> nesting depth.
 		if pos+1 < len(src) && ((src[pos+1] >= 'a' && src[pos+1] <= 'z') || (src[pos+1] >= 'A' && src[pos+1] <= 'Z')) {
 			j := pos + 1
 			for j < len(src) && !isTagNameBoundary(src[j]) {
 				j++
 			}
-			if endPos, _, _, _, ok := parseHTMLOpenTag(src, j); ok {
-				i = endPos
+			tagName := string(src[pos+1 : j])
+			if endPos, selfClosing, _, _, ok := parseHTMLOpenTag(src, j); ok {
+				if selfClosing {
+					i = endPos
+					continue
+				}
+				_, afterEnd, closed := findRawTextCloseTag(src, endPos, tagName)
+				if !closed {
+					break
+				}
+				i = afterEnd
 				continue
 			}
 		}
 		i = pos + 1
 	}
 	return blocks
+}
+
+func skipVueInterpolation(src []byte, start int) (int, bool) {
+	var quote byte
+	for i := start; i < len(src); i++ {
+		c := src[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(src) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' || c == '`' {
+			quote = c
+			continue
+		}
+		if c == '}' && i+1 < len(src) && src[i+1] == '}' {
+			return i + 2, true
+		}
+	}
+	return 0, false
 }

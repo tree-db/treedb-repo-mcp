@@ -258,3 +258,48 @@ func TestExtract_Vue_NoScriptAndIgnoredBlocks(t *testing.T) {
 		})
 	}
 }
+
+func TestExtract_Vue_InterpolationComparisonAndCustomBlock(t *testing.T) {
+	t.Run("interpolation unspaced less-than does not hide script", func(t *testing.T) {
+		src := strings.Join([]string{
+			`<template>`,                                       // 1
+			`  <span>{{ count<limit }}</span>`,                 // 2
+			`  <span>{{ a<b ? "{{ok}}" : "no" }}</span>`,       // 3
+			`</template>`,                                      // 4
+			`<script setup lang="ts">`,                         // 5
+			`export function realFn(): number { return 1 }`,    // 6
+			`</script>`,                                        // 7
+		}, "\n")
+		syms, err := Extract("", "src/Interp.vue", []byte(src))
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		fn := findSym(t, syms, "realFn")
+		if fn.StartLine != 6 || fn.EndLine != 6 {
+			t.Fatalf("unexpected realFn: %+v", fn)
+		}
+	})
+
+	t.Run("custom block body skipped before script extraction", func(t *testing.T) {
+		src := strings.Join([]string{
+			`<i18n>{"en":{"example":"<script>function fake() {}</script>"}}</i18n>`, // 1
+			`<docs><template>unclosed inside docs</docs>`,                            // 2
+			`<script setup lang="ts">`,                                               // 3
+			`export function genuineFn(): void {}`,                                   // 4
+			`</script>`,                                                              // 5
+		}, "\n")
+		syms, err := Extract("", "src/CustomBlock.vue", []byte(src))
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		for _, s := range syms {
+			if s.Name == "fake" {
+				t.Fatalf("expected fake symbol inside <i18n> to be ignored, got %+v", s)
+			}
+		}
+		fn := findSym(t, syms, "genuineFn")
+		if fn.StartLine != 4 || fn.EndLine != 4 {
+			t.Fatalf("unexpected genuineFn: %+v", fn)
+		}
+	})
+}
