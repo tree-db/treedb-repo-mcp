@@ -382,6 +382,17 @@ func TestParseFindingDelta(t *testing.T) {
 		}
 	})
 
+	t.Run("unmatched prose brace still recovers valid delta", func(t *testing.T) {
+		raw := []byte(`Note { {"review_confirmed":true}`)
+		d, err := ParseFindingDelta(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !d.ReviewConfirmed || !d.IsEmpty() {
+			t.Fatalf("unexpected delta after unmatched prose brace: %+v", d)
+		}
+	})
+
 	t.Run("validation errors", func(t *testing.T) {
 		cases := []struct {
 			name string
@@ -390,6 +401,8 @@ func TestParseFindingDelta(t *testing.T) {
 			{"empty", "   "},
 			{"no json", "all good, no findings"},
 			{"missing review_confirmed", `{"add":[]}`},
+			{"fenced misplaced nested review_confirmed", "```json\n{\"remove\":[{\"id\":\"f1\",\"review_confirmed\":true}]}\n```"},
+			{"prose misplaced nested review_confirmed", "Result: {\"remove\":[{\"id\":\"f1\",\"review_confirmed\":true}]} done"},
 			{"review_confirmed wrong type", `{"review_confirmed":"yes"}`},
 			{"add wrong type", `{"add":{},"review_confirmed":true}`},
 			{"add negative line", `{"add":[{"path":"a.go","line":-3}],"review_confirmed":true}`},

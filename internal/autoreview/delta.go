@@ -539,9 +539,17 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		return trimmed, true
 	}
 
+	type span struct {
+		start int
+		end   int
+	}
+
 	// Check markdown code fences first, preferring objects declaring review_confirmed.
 	text := string(trimmed)
-	var firstFenced []byte
+	var (
+		firstFenced []byte
+		validFenced []span
+	)
 	for searchFrom := 0; searchFrom < len(text); {
 		idx := strings.Index(text[searchFrom:], "```")
 		if idx < 0 {
@@ -559,6 +567,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		}
 		cand := bytes.TrimSpace([]byte(text[bodyStart : bodyStart+closeRel]))
 		if len(cand) > 0 && cand[0] == '{' && jsoncodec.Valid(cand) {
+			validFenced = append(validFenced, span{start: bodyStart, end: bodyStart + closeRel})
 			if _, err := decodeFindingDeltaPayload(cand); err == nil {
 				return cand, true
 			}
@@ -574,12 +583,9 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	confirmedOffsets := findAllSubsliceOffsets(trimmed, []byte(`"review_confirmed"`), 128)
 	const maxBraceDepth = 512
 	openStack := make([]int, 0, 32)
-	type span struct {
-		start int
-		end   int
-	}
 	var (
 		withConfirmed []span
+		topSpans      []span
 		otherTop      []span
 		inString      bool
 		escaped       bool
@@ -617,6 +623,15 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 			}
 			start := openStack[len(openStack)-1]
 			openStack = openStack[:len(openStack)-1]
+			isTop := len(openStack) == 0
+			if isTop {
+				if len(topSpans) >= maxJSONExtractCandidates {
+					copy(topSpans, topSpans[1:])
+					topSpans[len(topSpans)-1] = span{start: start, end: i + 1}
+				} else {
+					topSpans = append(topSpans, span{start: start, end: i + 1})
+				}
+			}
 			if hasOffsetInRange(confirmedOffsets, start, i+1) {
 				if len(withConfirmed) >= maxJSONExtractCandidates {
 					copy(withConfirmed, withConfirmed[1:])
@@ -624,7 +639,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 				} else {
 					withConfirmed = append(withConfirmed, span{start: start, end: i + 1})
 				}
-			} else if len(openStack) == 0 {
+			} else if isTop {
 				if len(otherTop) >= maxJSONExtractCandidates {
 					copy(otherTop, otherTop[1:])
 					otherTop[len(otherTop)-1] = span{start: start, end: i + 1}
@@ -636,22 +651,56 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	}
 
 	smallValidatedBytes := 0
-	tryValidate := func(cand []byte) bool {
+	validatedCache := make(map[span]bool, len(topSpans))
+	tryValidate := func(s span) bool {
+		if ok, seen := validatedCache[s]; seen {
+			return ok
+		}
+		cand := trimmed[s.start:s.end]
 		if len(cand) == 0 || len(cand) > maxJSONExtractValidationBytes {
+			validatedCache[s] = false
 			return false
 		}
 		if smallValidatedBytes+len(cand) > maxJSONExtractValidationBytes {
+			validatedCache[s] = false
 			return false
 		}
 		smallValidatedBytes += len(cand)
-		return jsoncodec.Valid(cand)
+		ok := jsoncodec.Valid(cand)
+		validatedCache[s] = ok
+		return ok
+	}
+
+	// Track syntactically valid top-level objects so nested objects inside a
+	// schema-invalid enclosing JSON object cannot bypass delta validation.
+	var validTop []span
+	for _, ts := range topSpans {
+		if tryValidate(ts) {
+			validTop = append(validTop, ts)
+		}
+	}
+	isInsideValidEnclosing := func(s span) bool {
+		for _, enc := range validFenced {
+			if s.start >= enc.start && s.end <= enc.end {
+				return true
+			}
+		}
+		for _, enc := range validTop {
+			if s.start > enc.start && s.end < enc.end {
+				return true
+			}
+		}
+		return false
 	}
 
 	var fallbackValid []byte
 	for i := len(withConfirmed) - 1; i >= 0; i-- {
 		s := withConfirmed[i]
+		if isInsideValidEnclosing(s) {
+			continue
+		}
 		cand := trimmed[s.start:s.end]
-		if tryValidate(cand) {
+		if tryValidate(s) {
 			if _, err := decodeFindingDeltaPayload(cand); err == nil {
 				return cand, true
 			}
@@ -664,7 +713,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	for i := len(otherTop) - 1; i >= 0; i-- {
 		s := otherTop[i]
 		cand := trimmed[s.start:s.end]
-		if tryValidate(cand) {
+		if tryValidate(s) {
 			if _, err := decodeFindingDeltaPayload(cand); err == nil {
 				return cand, true
 			}
