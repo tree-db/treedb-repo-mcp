@@ -803,6 +803,22 @@ func extractRawRunnerEnvelope(raw []byte) (passInvokeResult, error) {
 		return passInvokeResult{}, errors.New("empty runner output")
 	}
 
+	if tel, isPi, err := parsePiJSONStream(trimmed); isPi {
+		if err != nil {
+			return passInvokeResult{}, err
+		}
+		if strings.TrimSpace(tel.LastAssistantText) == "" {
+			return passInvokeResult{}, errors.New("pi stream contained no assistant text output")
+		}
+		return passInvokeResult{
+			rawText:      strings.TrimSpace(tel.LastAssistantText),
+			inputTokens:  tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens,
+			outputTokens: tel.OutputTokens + tel.ReasoningTokens,
+			durationMs:   tel.DurationMs,
+			model:        tel.Model,
+		}, nil
+	}
+
 	if jsoncodec.Valid(trimmed) && trimmed[0] == '{' {
 		env, err := decodeEnvelopeMeta(trimmed)
 		if err != nil {
@@ -837,22 +853,6 @@ func extractRawRunnerEnvelope(raw []byte) (passInvokeResult, error) {
 			outputTokens: env.outputTokens,
 			durationMs:   env.durationMs,
 			model:        env.model,
-		}, nil
-	}
-
-	if tel, isPi, err := parsePiJSONStream(trimmed); isPi {
-		if err != nil {
-			return passInvokeResult{}, err
-		}
-		if strings.TrimSpace(tel.LastAssistantText) == "" {
-			return passInvokeResult{}, errors.New("pi stream contained no assistant text output")
-		}
-		return passInvokeResult{
-			rawText:      strings.TrimSpace(tel.LastAssistantText),
-			inputTokens:  tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens,
-			outputTokens: tel.OutputTokens + tel.ReasoningTokens,
-			durationMs:   tel.DurationMs,
-			model:        tel.Model,
 		}, nil
 	}
 

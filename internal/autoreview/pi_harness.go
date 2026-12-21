@@ -34,21 +34,22 @@ type piMCPConfigFile struct {
 // PiTelemetry captures structured metrics extracted from Pi's --mode json
 // NDJSON event stream.
 type PiTelemetry struct {
-	InputTokens            int64
-	OutputTokens           int64
-	CacheReadTokens        int64
-	CacheWriteTokens       int64
-	ReasoningTokens        int64
-	DurationMs             int64
-	Model                  string
-	ToolCallCount          int
-	TreeDBToolCallCount    int
-	TreeDBToolSuccessCount int
-	PendingToolCalls       int
-	LastAssistantText      string
-	StopReason             string
-	ErrorMessage           string
-	MCPFailureReason       string
+	InputTokens                 int64
+	OutputTokens                int64
+	CacheReadTokens             int64
+	CacheWriteTokens            int64
+	ReasoningTokens             int64
+	DurationMs                  int64
+	Model                       string
+	ToolCallCount               int
+	TreeDBToolCallCount         int
+	TreeDBToolSuccessCount      int
+	PendingToolCalls            int
+	LastAssistantText           string
+	LastAssistantTextStopReason string
+	StopReason                  string
+	ErrorMessage                string
+	MCPFailureReason            string
 }
 
 // piHarness adapts the Pi Coding Agent CLI (1.10.0+) to CLIRunner with a fully
@@ -302,19 +303,21 @@ func claimsMCPUnavailable(text string) bool {
 		"without mcp tools",
 		"mcp server unavailable",
 		"mcp server is unavailable",
+		"mcp server is unreachable",
+		"treedb mcp unavailable",
+		"treedb mcp is unavailable",
+		"treedb mcp is unreachable",
+		"treedb mcp failed to connect",
+		"treedb mcp disconnected",
+		"failed to connect to treedb mcp",
+		"failed to connect to mcp",
 		"unable to access mcp",
 		"cannot access mcp",
+		"could not access mcp",
 	}
 	for _, p := range directPhrases {
 		if strings.Contains(low, p) {
 			return true
-		}
-	}
-	if strings.Contains(low, "treedb") && strings.Contains(low, "mcp") {
-		for _, w := range []string{"unavailable", "not available", "missing", "unreachable", "failed to connect", "disconnected"} {
-			if strings.Contains(low, w) {
-				return true
-			}
 		}
 	}
 	return false
@@ -414,6 +417,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				return nil
 			})
 			if strings.EqualFold(role, "assistant") {
+				normStop := strings.ToLower(strings.TrimSpace(stopReason))
 				if model != "" {
 					tel.Model = model
 				}
@@ -422,8 +426,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				}
 				if strings.TrimSpace(text) != "" {
 					tel.LastAssistantText = text
+					tel.LastAssistantTextStopReason = normStop
 				}
-				tel.StopReason = strings.ToLower(strings.TrimSpace(stopReason))
+				tel.StopReason = normStop
 				tel.ErrorMessage = strings.TrimSpace(errMsg)
 				msgToolCallCount += tcCount
 				msgTreeDBToolCallCount += tdbCount
@@ -540,6 +545,12 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	if tel.StopReason != "" && tel.StopReason != "stop" && tel.StopReason != "end_turn" {
 		return tel, true, fmt.Errorf("%w: pi stream ended with non-terminal stop reason %q", ErrRetryableRunner, tel.StopReason)
 	}
+	if strings.TrimSpace(tel.LastAssistantText) != "" &&
+		tel.LastAssistantTextStopReason != "" &&
+		tel.LastAssistantTextStopReason != "stop" &&
+		tel.LastAssistantTextStopReason != "end_turn" {
+		return tel, true, fmt.Errorf("%w: retained assistant output came from non-terminal turn %q", ErrRetryableRunner, tel.LastAssistantTextStopReason)
+	}
 	return tel, true, nil
 }
 
@@ -598,6 +609,9 @@ func extractGracefulPiPartialOutput(raw []byte, runCtxErr error) (ReviewOutput, 
 	}
 	switch tel.StopReason {
 	case "stop", "end_turn":
+		if tel.LastAssistantTextStopReason != "stop" && tel.LastAssistantTextStopReason != "end_turn" {
+			return ReviewOutput{}, false
+		}
 		return out, true
 	default:
 		return ReviewOutput{}, false

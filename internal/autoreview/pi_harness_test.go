@@ -521,6 +521,42 @@ sleep 5
 	if !lb.truncated || lb.buf.String() != "1234" {
 		t.Fatalf("expected limitedBuffer truncated=true and buf=%q, got truncated=%v buf=%q", "1234", lb.truncated, lb.buf.String())
 	}
+
+	// Provisional JSON from a toolUse turn followed by a completed tool call and an
+	// empty terminal stop turn MUST be rejected (text and stopReason must come from same turn).
+	mismatchedTurnRaw := []byte(strings.Join([]string{
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Provisional clean\",\"findings\":[]}"}],"stopReason":"toolUse"}}`,
+		`{"type":"tool_execution_start","toolCallId":"t_done","toolName":"mcp__treedb__get_file_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t_done","toolName":"mcp__treedb__get_file_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}`,
+	}, "\n"))
+	if _, err := ParseRunnerOutput(mismatchedTurnRaw); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ParseRunnerOutput to reject mismatched text/stopReason turns, got: %v", err)
+	}
+	if _, err := extractRawRunnerEnvelope(mismatchedTurnRaw); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected extractRawRunnerEnvelope to reject mismatched text/stopReason turns, got: %v", err)
+	}
+	if _, ok := extractGracefulPiPartialOutput(mismatchedTurnRaw, context.DeadlineExceeded); ok {
+		t.Fatal("must not recover provisional output followed by empty terminal stop turn")
+	}
+
+	// Valid zero-tool review mentioning "TreeDB MCP validation is missing" must NOT be flagged as MCP outage.
+	validMissingFinding := []byte(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"One issue found.\",\"findings\":[{\"path\":\"a.go\",\"line\":1,\"severity\":\"medium\",\"title\":\"Validation\",\"body\":\"TreeDB MCP validation is missing on this input.\"}]}"}],"stopReason":"stop"}}`)
+	missingOut, err := ParseRunnerOutput(validMissingFinding)
+	if err != nil || len(missingOut.Findings) != 1 {
+		t.Fatalf("expected valid missing-validation finding to pass, got out=%+v err=%v", missingOut, err)
+	}
+
+	// Single-event Pi message_end streams must be unwrapped in extractRawRunnerEnvelope (both success and error).
+	singleOK := []byte(`{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","content":[{"type":"text","text":"{\"findings\":[]}"}],"stopReason":"stop"}}`)
+	envOK, err := extractRawRunnerEnvelope(singleOK)
+	if err != nil || envOK.rawText != `{"findings":[]}` || envOK.model != "gpt-5.4" {
+		t.Fatalf("unexpected single-event extractRawRunnerEnvelope ok: res=%+v err=%v", envOK, err)
+	}
+	singleErr := []byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"provider reset"}}`)
+	if _, err := extractRawRunnerEnvelope(singleErr); !errors.Is(err, ErrRetryableRunner) || !strings.Contains(err.Error(), "provider reset") {
+		t.Fatalf("expected ErrRetryableRunner for single-event error in extractRawRunnerEnvelope, got: %v", err)
+	}
 }
 
 func TestIsRetryableInfraError(t *testing.T) {
