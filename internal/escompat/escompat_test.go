@@ -1336,30 +1336,7 @@ func TestMappedArrayFieldRangeDedup(t *testing.T) {
 }
 
 func TestMappedKeywordTermAndNumericRangeBoolFilter(t *testing.T) {
-	// Scalar/range collection catalog index mutations (PUT /_mapping creating
-	// es_idx_latency_ms) are currently rejected under command_wal_v2; see
-	// https://github.com/tree-db/treedb/issues/860.
-	repoDir := t.TempDir()
-	dataDir := t.TempDir()
-	cfg, err := config.DefaultConfig(repoDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.DataDir = dataDir
-	cfg.DisableGitHub = true
-	cfg.DisableWatch = true
-	cfg.EnableESCompat = true
-	cfg.EnableESWrite = true
-	cfg.DurabilityProfile = config.DurabilityProfileNoWALFast
-	st, err := store.Open(cfg, false)
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
-		t.Fatalf("SyncRepo: %v", err)
-	}
-	eng := search.NewEngine(st)
+	st, eng, cfg := setupTestRepoStore(t, false)
 	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
 
 	// Create index with keyword + nested dotted properties mapping.

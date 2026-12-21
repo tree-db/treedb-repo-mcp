@@ -358,7 +358,9 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 		// - auto (default): uses ProfileCommandWALDurable for new stores and
 		//   whenever embeddings are enabled (required by column_store); preserves
 		//   persisted ProfileNoWALFast when reopening an existing lexical/memory
-		//   store without embeddings.
+		//   store without embeddings, and uses ProfileNoWALFast for fresh
+		//   ES-write lexical stores until scalar/range catalog index mutations
+		//   are supported under command_wal_v2 (tree-db/treedb#860).
 		// - command_wal_durable: forces WAL-on ProfileCommandWALDurable.
 		// - no_wal_fast: forces ProfileNoWALFast (fails closed if embeddings are
 		//   enabled or if reopening a persisted ProfileCommandWALDurable store).
@@ -379,6 +381,10 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 		default:
 			profile = treedb.ProfileCommandWALDurable
 			if !cfg.Embedding.Enabled() && hasPersisted && string(persisted) == string(treedb.ProfileNoWALFast) {
+				profile = treedb.ProfileNoWALFast
+			} else if !cfg.Embedding.Enabled() && cfg.EnableESCompat && cfg.EnableESWrite {
+				// Dynamic ES scalar/range catalog indexes (PUT /_mapping -> CreateIndex)
+				// are rejected under command_wal_v2 until tree-db/treedb#860 lands.
 				profile = treedb.ProfileNoWALFast
 			}
 		}
