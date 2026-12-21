@@ -74,7 +74,10 @@ In multi-repo daemon mode, calling `register_repo(github_repo="owner/repo")` on 
    treedb-repo-mcp fetch "${GITHUB_REPOSITORY}@${TAG}" --into "$DATA_DIR" --yes --allow-fingerprint-mismatch=false
    ```
    (passing `GITHUB_TOKEN` and matching `--embed-preset` / `--embed-dims` / `--embed-url` when non-lexical). If bootstrap fails (first run, 404, or embedding fingerprint changed), any partial `$DATA_DIR` is wiped cleanly before proceeding to a cold `pack --sync`.
-3. **Incremental diff + deterministic physical pack:** `treedb-repo-mcp pack --sync` diffs `indexed_sha..HEAD`, runs `Maintain` + `Checkpoint` to produce a WAL-excluded portable physical TreeDB directory, and packages it into:
+3. **Incremental diff + deterministic physical pack:** `treedb-repo-mcp pack --sync` diffs `indexed_sha..HEAD`, runs `Maintain` + `Checkpoint` to produce a WAL-excluded portable physical TreeDB directory, closes the store, and runs `treedb.PrepareSnapshot` (`treedb.dev >= v0.1.24`) via `releasepack.PrepareAndPackPhysicalStore` before staging artifacts atomically into `--out`. For `--sync=false`:
+   - With `--checkpoint=true` (default), `pack` clones the borrowed source under a shared read lock, rebinds and SHA-256-verifies the private copy, runs `Maintain` + `Checkpoint` + `PrepareSnapshot` on the private copy without modifying the source or its `LOCK`, and deletes the private copy on all exits.
+   - With `--checkpoint=false`, `pack` verifies the source in place under a shared read lock (requiring an existing regular `LOCK` file), checks that the metadata cut did not change, and fails closed if consolidation is required on a sparse layout with more than 4 segment files. Clean `command_wal_durable` stores likewise use verification-only preparation under the same small-layout bound.
+   The verified cut is packaged into:
    - `treedb-index-<shortsha>.tar.zst` (deterministic streaming zstd tar archive)
    - `treedb-index-manifest.json` (format/schema metadata, per-file SHA-256 inventory, archive SHA-256, and embedding fingerprint)
    - `treedb-index.sha256` (standard SHA-256 checksum sidecar)

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"treedb.dev/objstore"
+
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
@@ -36,7 +38,7 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 	tag := fs.String("tag", "", "Optional release tag label recorded in the manifest (e.g. treedb-index-latest)")
 	archiveSuffix := fs.String("archive-suffix", "", "Optional immutable generation suffix appended before .tar.zst (e.g. r12345-1 for same-SHA CI reruns)")
 	builtAtRaw := fs.String("built-at", "", "Optional RFC 3339 UTC timestamp recorded in the manifest (defaults deterministically to max source file mtime)")
-	doCheckpoint := fs.Bool("checkpoint", true, "Run Maintain + Checkpoint on an existing store before packing (applies when --sync=false; default: true)")
+	doCheckpoint := fs.Bool("checkpoint", true, "Maintain and checkpoint a private copy before packing (applies when --sync=false). False verifies the source and allows small sparse layouts up to four segment files")
 	includeGitHub := fs.Bool("include-github", false, "When --sync is set, also sync GitHub issues/PRs/comments (default: false)")
 	emitRemoteLayout := fs.Bool("emit-remote-layout", false, "Also emit tiny index-only archive (treedb-index-meta-*.tar.zst) and per-segment .log assets for HTTP Range queries")
 	if err := fs.Parse(args); err != nil {
@@ -57,6 +59,7 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 	}
 
 	var packOpts releasepack.PackOptions
+	var borrowedInventory *objstore.SnapshotInventory
 	packOpts.OutDir = outPath
 	packOpts.SchemaVersion = store.SchemaVersion
 	packOpts.TreeDBRepoMCPVersion = mcpserver.ServerVersion
@@ -185,6 +188,17 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 			return err
 		}
 
+		if *doCheckpoint {
+			privateDataDir, cleanup, err := releasepack.CloneBorrowedPhysicalStore(ctx, absDataDir, outPath)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+			cfg.DataDir = privateDataDir
+		} else if err := releasepack.RequireBorrowedSourceLock(absDataDir); err != nil {
+			return err
+		}
+
 		st, err := store.Open(cfg, !*doCheckpoint)
 		if err != nil {
 			return err
@@ -202,6 +216,14 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 		}
 		ghRec, _, _ := st.GetSyncState("github")
 		analyzerSpec := st.TextAnalyzerFor(st.RepoChunks)
+		if !*doCheckpoint {
+			inventory, err := objstore.CaptureSnapshotInventory(ctx, cfg.DBDir())
+			if err != nil {
+				_ = st.Close()
+				return fmt.Errorf("capture borrowed snapshot metadata cut: %w", err)
+			}
+			borrowedInventory = &inventory
+		}
 		if err := st.Close(); err != nil {
 			return fmt.Errorf("close store: %w", err)
 		}
@@ -225,7 +247,7 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 			}
 		}
 
-		packOpts.DataDir = absDataDir
+		packOpts.DataDir = cfg.DataDir
 		packOpts.Repo = repoSlug
 		packOpts.SourceKind = sourceKind
 		packOpts.IndexedSHA = strings.TrimSpace(rec.HeadSHA)
@@ -241,10 +263,12 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 		packOpts.TextAnalyzerFingerprint = store.TextAnalyzerFingerprintFor(analyzerSpec.Analyzer, analyzerSpec.Options)
 	}
 
-	res, err := releasepack.PackPhysicalStore(ctx, packOpts)
+	res, prep, err := releasepack.PrepareAndPackPhysicalStore(ctx, packOpts, borrowedInventory)
 	if err != nil {
 		return err
 	}
+	fmt.Fprintf(stderr, "[pack] snapshot value logs %d -> %d, leaf logs %d -> %d, rewritten=%t %s\n",
+		prep.Before.ValueFiles, prep.After.ValueFiles, prep.Before.LeafFiles, prep.After.LeafFiles, prep.Rewritten, prep.SkipReason)
 
 	enc := jsoncodec.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
