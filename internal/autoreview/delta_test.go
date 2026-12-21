@@ -398,6 +398,10 @@ func TestParseFindingDelta(t *testing.T) {
 				name: "fenced example then escaped-key delta",
 				raw:  "Example:\n```json\n{\"review_confirmed\":true}\n```\nFinal: {\"review\\u005fconfirmed\":false,\"remove\":[{\"id\":\"f1\"}]}",
 			},
+			{
+				name: "example then isolated prose double quote then final delta",
+				raw:  `Example: {"review_confirmed":true} The delimiter is '"'. Final: {"review_confirmed":false,"remove":[{"id":"f1"}]}`,
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

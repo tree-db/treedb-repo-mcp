@@ -710,7 +710,9 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		}
 		switch c {
 		case '"':
-			inString = true
+			if len(openStack) > 0 || len(bracketStack) > 0 {
+				inString = true
+			}
 		case '{':
 			if len(openStack) >= maxBraceDepth {
 				copy(openStack, openStack[1:])
