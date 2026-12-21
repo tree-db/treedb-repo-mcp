@@ -1072,10 +1072,17 @@ sleep 5
 		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for outage summary after earlier success, got: %v", err)
 	}
 
-	// Legitimate zero-tool review summary describing code ("registers no MCP tools") must pass.
-	legitZeroToolSummary := []byte(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"The fallback registers no MCP tools when configuration is empty.\",\"findings\":[]}"}],"stopReason":"stop"}}`)
-	if lOut, err := ParseRunnerOutput(legitZeroToolSummary); err != nil || !strings.Contains(lOut.Summary, "no MCP tools") {
-		t.Fatalf("expected legitimate zero-tool summary to pass, got out=%+v err=%v", lOut, err)
+	// Legitimate zero-tool review summaries describing code or stating tools weren't needed must pass.
+	for _, benign := range []string{
+		"The fallback registers no MCP tools when configuration is empty.",
+		"No MCP tools were needed because the complete diff was supplied.",
+		"No MCP tools were missing.",
+	} {
+		raw := []byte(fmt.Sprintf(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%q}],"stopReason":"stop"}}`,
+			fmt.Sprintf(`{"summary":%q,"findings":[]}`, benign)))
+		if lOut, err := ParseRunnerOutput(raw); err != nil || lOut.Summary != benign {
+			t.Fatalf("expected benign summary %q to pass, got out=%+v err=%v", benign, lOut, err)
+		}
 	}
 
 	// Earlier successful TreeDB call followed by HTTP 500 / fetch failed and an
@@ -1251,6 +1258,12 @@ func TestIsRetryableInfraError(t *testing.T) {
 	}
 	if !IsRetryableInfraError(errors.New("fetch PR #1: The requested URL returned error: 503")) {
 		t.Error("expected git HTTP 503 error to be retryable")
+	}
+	// Wrapped FetchPRHead base-fetch error must remain retryable.
+	wrappedBaseErr := fmt.Errorf("autoreview: base commit %s not available locally: %w (fetch failed: %w)",
+		strings.Repeat("a", 40), errors.New("exit status 128"), errors.New("The requested URL returned error: 503"))
+	if !IsRetryableInfraError(wrappedBaseErr) {
+		t.Error("expected wrapped FetchPRHead transient base-fetch error to be retryable")
 	}
 	if IsRetryableInfraError(errors.New("fetch PR #1: The requested URL returned error: 404")) {
 		t.Error("expected git HTTP 404 error to stay non-retryable")

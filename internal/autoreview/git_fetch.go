@@ -199,8 +199,11 @@ func FetchPRHead(ctx context.Context, repoDir string, prNumber int, baseSHA, hea
 
 	if _, err := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); err != nil {
 		// Best-effort direct fetch of baseSHA (validated 40-char hex).
-		_, _ = runGitCommand(ctx, repoDir, "fetch", "--no-tags", "origin", baseNorm)
+		_, fetchErr := runGitCommand(ctx, repoDir, "fetch", "--no-tags", "origin", baseNorm)
 		if _, vErr := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr != nil {
+			if fetchErr != nil {
+				return fmt.Errorf("autoreview: base commit %s not available locally: %w (fetch failed: %w)", baseNorm, vErr, fetchErr)
+			}
 			return fmt.Errorf("autoreview: base commit %s not available locally: %w", baseNorm, vErr)
 		}
 	}

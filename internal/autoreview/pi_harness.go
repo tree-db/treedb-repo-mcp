@@ -475,8 +475,7 @@ func detectPiMCPFailure(text string) string {
 var mcpOutageRegexes = []*regexp.Regexp{
 	regexp.MustCompile(`\bno\s+access\s+to\s+(?:the\s+)?(?:treedb\s+)?mcp(?:\s+(?:tools?|server))?\b`),
 	regexp.MustCompile(`\bwithout\s+access\s+to\s+(?:the\s+)?(?:treedb\s+)?mcp(?:\s+(?:tools?|server))?\b`),
-	regexp.MustCompile(`(?:^|[.!?]\s+)(?:no|without)\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\b`),
-	regexp.MustCompile(`\bno\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\s+(?:are|were|available|configured|present|found|loaded|connected|enabled)\b`),
+	regexp.MustCompile(`\bno\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\s+(?:(?:are|were|was|is)\s+)?(?:available|configured|present|found|loaded|connected|enabled)\b`),
 	regexp.MustCompile(`\b(?:with\s+no|without)\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\s+(?:available|configured|present|found|loaded|connected|enabled)\b`),
 	regexp.MustCompile(`\b(?:treedb\s+)?mcp(?:\s+(?:tools?|server))?(?:\s+\w+){0,2}\s+(?:unavailable|not\s+available|unreachable|disconnected|inaccessible|offline)\b`),
 	regexp.MustCompile(`\btreedb\s+mcp\b(?:\s+\w+){0,2}\s+failed\s+to\s+connect\b`),
