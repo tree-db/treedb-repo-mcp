@@ -407,6 +407,8 @@ func TestParseFindingDelta(t *testing.T) {
 			{"prose-wrapped array", `Result: [{"remove":[{"id":"f1"}],"review_confirmed":false},{"review_confirmed":true}] done`},
 			{"unmatched prose brace before array", `Note { Result: [{"remove":[{"id":"f1"}],"review_confirmed":false},{"review_confirmed":true}]`},
 			{"unmatched prose bracket before array", `Note [ [{"review_confirmed":true}]`},
+			{"unmatched prose brace before wrapper with nested review_confirmed", `Note { Result: {"metadata":{"review_confirmed":true}}`},
+			{"unmatched prose brace before wrapper followed by unrelated objects", `Note { Result: {"metadata":{"review_confirmed":true}} ` + strings.Repeat(`{"x":1} `, 40)},
 			{"fenced misplaced nested review_confirmed", "```json\n{\"remove\":[{\"id\":\"f1\",\"review_confirmed\":true}]}\n```"},
 			{"prose misplaced nested review_confirmed", "Result: {\"remove\":[{\"id\":\"f1\",\"review_confirmed\":true}]} done"},
 			{"review_confirmed wrong type", `{"review_confirmed":"yes"}`},

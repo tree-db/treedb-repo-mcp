@@ -588,7 +588,6 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	bracketStack := make([]int, 0, 16)
 	var (
 		withConfirmed []span
-		topSpans      []span
 		arraySpans    []span
 		otherTop      []span
 		inString      bool
@@ -647,14 +646,6 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 			start := openStack[len(openStack)-1]
 			openStack = openStack[:len(openStack)-1]
 			isTop := len(openStack) == 0
-			if isTop {
-				if len(topSpans) >= maxJSONExtractCandidates {
-					copy(topSpans, topSpans[1:])
-					topSpans[len(topSpans)-1] = span{start: start, end: i + 1}
-				} else {
-					topSpans = append(topSpans, span{start: start, end: i + 1})
-				}
-			}
 			if hasOffsetInRange(confirmedOffsets, start, i+1) {
 				if len(withConfirmed) >= maxJSONExtractCandidates {
 					copy(withConfirmed, withConfirmed[1:])
@@ -674,7 +665,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	}
 
 	smallValidatedBytes := 0
-	validatedCache := make(map[span]bool, len(topSpans))
+	validatedCache := make(map[span]bool, len(withConfirmed))
 	tryValidate := func(s span) bool {
 		if ok, seen := validatedCache[s]; seen {
 			return ok
@@ -694,17 +685,16 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		return ok
 	}
 
-	// Track syntactically valid top-level objects and arrays so nested objects
-	// inside a schema-invalid enclosing object or JSON array cannot bypass validation.
+	// Track syntactically valid enclosing objects and arrays independently of
+	// absolute brace depth so nested objects inside a schema-invalid wrapper
+	// object or JSON array cannot bypass validation even after unmatched prose braces.
+	// Any valid object enclosing a withConfirmed candidate also contains
+	// "review_confirmed" and closes after it, so reverse traversal visits the
+	// outer wrapper before any nested candidate and avoids eviction by unrelated {}.
 	var (
-		validTop    []span
-		validArrays []span
+		validObjects []span
+		validArrays  []span
 	)
-	for _, ts := range topSpans {
-		if tryValidate(ts) {
-			validTop = append(validTop, ts)
-		}
-	}
 	for _, as := range arraySpans {
 		if tryValidate(as) {
 			validArrays = append(validArrays, as)
@@ -721,7 +711,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 				return true
 			}
 		}
-		for _, enc := range validTop {
+		for _, enc := range validObjects {
 			if s.start > enc.start && s.end < enc.end {
 				return true
 			}
@@ -737,6 +727,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		}
 		cand := trimmed[s.start:s.end]
 		if tryValidate(s) {
+			validObjects = append(validObjects, s)
 			if _, err := decodeFindingDeltaPayload(cand); err == nil {
 				return cand, true
 			}
