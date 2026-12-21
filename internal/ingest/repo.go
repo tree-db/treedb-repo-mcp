@@ -2907,6 +2907,7 @@ func GitHeadSHA(repoDir string) string {
 func listRepoFiles(repoDir string) ([]string, error) {
 	// Prefer git ls-files (tracked + non-ignored untracked) to respect .gitignore.
 	cmd := exec.Command("git", "-C", repoDir, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	cmd.Env = scrubbedGitEnv()
 	out, err := cmd.Output()
 	if err == nil {
 		parts := bytes.Split(out, []byte{0})
@@ -3167,6 +3168,7 @@ func gitIgnoredPaths(repoDir string, relPaths []string) map[string]bool {
 		stdin.WriteByte(0)
 	}
 	cmd := exec.Command("git", "-C", repoDir, "check-ignore", "-z", "--stdin")
+	cmd.Env = scrubbedGitEnv()
 	cmd.Stdin = &stdin
 	raw, err := cmd.Output()
 	if err != nil && len(raw) == 0 {
@@ -3527,7 +3529,7 @@ func buildDefaultPageOCR(cfg config.Config) extract.PageOCR {
 	}
 }
 
-func scrubbedGitStatusEnv() []string {
+func scrubbedGitEnv() []string {
 	env := os.Environ()
 	out := make([]string, 0, len(env)+1)
 	for _, kv := range env {
@@ -3571,9 +3573,9 @@ func gitWorkingTreeClean(ctx context.Context, repoDir string, logf func(string, 
 		runCtx, cancel = context.WithTimeout(ctx, defaultGitLocalTimeout)
 		defer cancel()
 	}
-	cmd := exec.CommandContext(runCtx, "git", "--no-optional-locks", "-C", repoDir, "status", "--porcelain=v1", "-z")
+	cmd := exec.CommandContext(runCtx, "git", "--no-optional-locks", "-C", repoDir, "status", "--porcelain=v1", "-z", "--untracked-files=normal")
 	configureGitCommand(cmd)
-	cmd.Env = scrubbedGitStatusEnv()
+	cmd.Env = scrubbedGitEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

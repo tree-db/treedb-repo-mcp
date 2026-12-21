@@ -100,4 +100,65 @@ func TestCommitPinnedOverlayDistinguishesInvalidatedSyncFromDirtyTree(t *testing
 	if _, err := eng.SearchCode(ctx, search.CodeOptions{Query: "clean_marker", Ref: baseSHA}); err != nil {
 		t.Fatalf("restored SearchCode failed: %v", err)
 	}
+
+	// Untracked file with status.showUntrackedFiles=no must still fail closed on pinned queries after SyncRepoPaths.
+	runGitCommit(t, repoDir, "config", "status.showUntrackedFiles", "no")
+	if err := os.WriteFile(filepath.Join(repoDir, "untracked_leak.go"), []byte("package demo\nfunc Leak() string { return \"untracked_secret_token\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepoPaths(ctx, st, []string{"untracked_leak.go"}, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepoPaths untracked_leak.go: %v", err)
+	}
+	if _, err := eng.SearchCode(ctx, search.CodeOptions{Query: "untracked_secret_token", Ref: baseSHA}); err == nil {
+		t.Fatal("expected commit-pinned SearchCode to fail closed after SyncRepoPaths indexed untracked file with status.showUntrackedFiles=no")
+	}
+}
+
+func TestCommitPinnedOverlayExcludesIgnoredFileUnderPoisonedGitEnv(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("ignored_secret.go\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package demo\nfunc Hello() string { return \"clean_tracked_marker\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base")
+	baseSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "ignored_secret.go"), []byte("package demo\nfunc Secret() string { return \"poisoned_ignored_marker\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_DIR", filepath.Join(tmp, "nonexistent.git"))
+	t.Setenv("GIT_WORK_TREE", filepath.Join(tmp, "nonexistent-wt"))
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+	res, err := eng.SearchCode(ctx, search.CodeOptions{Query: "poisoned_ignored_marker", Ref: baseSHA})
+	if err != nil {
+		t.Fatalf("pinned SearchCode failed: %v", err)
+	}
+	if len(res.Hits) != 0 {
+		t.Fatalf("expected 0 hits for ignored file under poisoned GIT_DIR/GIT_WORK_TREE, got %+v", res.Hits)
+	}
 }

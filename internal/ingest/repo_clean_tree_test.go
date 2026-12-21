@@ -15,7 +15,7 @@ import (
 func runGitCleanTest(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(scrubbedGitStatusEnv(),
+	cmd.Env = append(scrubbedGitEnv(),
 		"GIT_AUTHOR_NAME=Tester",
 		"GIT_AUTHOR_EMAIL=tester@example.com",
 		"GIT_COMMITTER_NAME=Tester",
@@ -159,5 +159,125 @@ func TestSyncRepoPathsCleanTreeAndInvalidationSemantics(t *testing.T) {
 	defer cancel()
 	if gitWorkingTreeClean(canceledCtx, repoDir, nil) {
 		t.Fatal("expected gitWorkingTreeClean to fail closed on expired context")
+	}
+}
+
+func TestSyncRepoRespectsGitignoreUnderPoisonedGitEnv(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("ignored.go\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "tracked.go"), []byte("package demo\nfunc Tracked() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "add", ".")
+	runGitCleanTest(t, repoDir, "commit", "-m", "initial")
+
+	// Write a git-ignored Go file containing code that must never be indexed.
+	if err := os.WriteFile(filepath.Join(repoDir, "ignored.go"), []byte("package demo\nfunc IgnoredSecret() int { return 999 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Poison GIT_DIR/GIT_WORK_TREE so any unscrubbed git helper fails or falls back to WalkDir.
+	t.Setenv("GIT_DIR", filepath.Join(tmp, "nonexistent.git"))
+	t.Setenv("GIT_WORK_TREE", filepath.Join(tmp, "nonexistent-wt"))
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	rec, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok || rec.WorkingTreeClean == nil || !*rec.WorkingTreeClean {
+		t.Fatalf("expected clean state with only ignored.go untracked, got ok=%v err=%v rec=%+v", ok, err, rec)
+	}
+	meta, err := loadAllRepoFileMeta(st)
+	if err != nil {
+		t.Fatalf("loadAllRepoFileMeta: %v", err)
+	}
+	if _, leaked := meta["ignored.go"]; leaked {
+		t.Fatalf("git-ignored ignored.go must not be indexed under poisoned GIT_DIR/GIT_WORK_TREE")
+	}
+	if _, found := meta["tracked.go"]; !found {
+		t.Fatalf("expected tracked.go to be indexed, got keys=%v", meta)
+	}
+
+	// Incremental SyncRepoPaths must also scrub env for git check-ignore.
+	stats, err := SyncRepoPaths(ctx, st, []string{"ignored.go"}, RepoSyncOptions{SkipEmbeddings: true})
+	if err != nil {
+		t.Fatalf("SyncRepoPaths ignored.go: %v", err)
+	}
+	if stats.FilesIndexed != 0 {
+		t.Fatalf("expected FilesIndexed=0 for ignored.go under poisoned env, got %+v", stats)
+	}
+}
+
+func TestSyncRepoPathsDetectsUntrackedWhenShowUntrackedFilesNo(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "init", "-b", "main")
+	runGitCleanTest(t, repoDir, "config", "status.showUntrackedFiles", "no")
+	if err := os.WriteFile(filepath.Join(repoDir, "tracked.go"), []byte("package demo\nfunc Tracked() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "add", ".")
+	runGitCleanTest(t, repoDir, "commit", "-m", "initial")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	rec, _, err := st.GetSyncState("repo")
+	if err != nil || rec.WorkingTreeClean == nil || !*rec.WorkingTreeClean {
+		t.Fatalf("expected clean state before untracked file, got err=%v rec=%+v", err, rec)
+	}
+
+	if err := os.WriteFile(filepath.Join(repoDir, "untracked.go"), []byte("package demo\nfunc UntrackedLeak() int { return 42 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if gitWorkingTreeClean(ctx, repoDir, nil) {
+		t.Fatal("expected gitWorkingTreeClean=false with untracked.go even when status.showUntrackedFiles=no")
+	}
+	stats, err := SyncRepoPaths(ctx, st, []string{"untracked.go"}, RepoSyncOptions{SkipEmbeddings: true})
+	if err != nil {
+		t.Fatalf("SyncRepoPaths untracked.go: %v", err)
+	}
+	if stats.FilesIndexed != 1 {
+		t.Fatalf("expected untracked.go to be indexed, got %+v", stats)
+	}
+	rec, _, err = st.GetSyncState("repo")
+	if err != nil || rec.WorkingTreeClean == nil || *rec.WorkingTreeClean || rec.BaseInvalidated {
+		t.Fatalf("expected WorkingTreeClean=false BaseInvalidated=false after indexing untracked file, got err=%v rec=%+v", err, rec)
 	}
 }

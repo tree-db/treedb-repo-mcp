@@ -40,7 +40,9 @@ func ResolveGitHeadFast(ctx context.Context, repoDir string) (string, bool) {
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(runCtx, "git", "-C", dir, "rev-parse", "--verify", "HEAD^{commit}").Output()
+	cmd := exec.CommandContext(runCtx, "git", "-C", dir, "rev-parse", "--verify", "HEAD^{commit}")
+	cmd.Env = scrubbedGitEnv()
+	out, err := cmd.Output()
 	if err != nil {
 		return "", false
 	}
