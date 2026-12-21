@@ -385,12 +385,20 @@ func TestParseRunnerOutput_PiJSON_TokensAndMCPFailures(t *testing.T) {
 		}
 	}
 
-	// 0 treedb tool calls + summary claiming MCP unavailable must fail loudly.
-	unavailStream := strings.Join([]string{
-		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"MCP tools were unavailable so no defects could be verified.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
-	}, "\n")
-	if _, err := ParseRunnerOutput([]byte(unavailStream)); !errors.Is(err, ErrRetryableRunner) {
-		t.Fatalf("expected ErrRetryableRunner when 0 treedb calls and summary claims MCP unavailable, got: %v", err)
+	// 0 treedb tool calls + summary claiming MCP unavailable (including intervening words) must fail loudly.
+	for _, outageSummary := range []string{
+		"MCP tools were unavailable so no defects could be verified.",
+		"No TreeDB MCP tools were available, so I could not verify the changes.",
+		"The MCP server was unavailable.",
+	} {
+		unavailStream := fmt.Sprintf(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%q}],"stopReason":"stop"}}`,
+			fmt.Sprintf(`{"summary":%q,"findings":[]}`, outageSummary))
+		if _, err := ParseRunnerOutput([]byte(unavailStream)); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for %q, got: %v", outageSummary, err)
+		}
+		if _, err := extractRawRunnerEnvelope([]byte(unavailStream)); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for %q, got: %v", outageSummary, err)
+		}
 	}
 
 	// Transient HTTP 503 TreeDB tool error followed by an empty review must fail loudly.

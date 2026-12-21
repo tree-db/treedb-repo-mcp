@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/buger/jsonparser"
@@ -290,36 +291,21 @@ func detectPiMCPFailure(text string) string {
 	return ""
 }
 
+var mcpOutageRegexes = []*regexp.Regexp{
+	regexp.MustCompile(`\bno\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\b`),
+	regexp.MustCompile(`\bwithout\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\b`),
+	regexp.MustCompile(`\b(?:treedb\s+)?mcp\s+(?:tools?|server)\b(?:\s+\w+){0,2}\s+(?:unavailable|not\s+available|unreachable|disconnected)\b`),
+	regexp.MustCompile(`\btreedb\s+mcp\b(?:\s+\w+){0,2}\s+(?:unavailable|not\s+available|unreachable|disconnected|failed\s+to\s+connect)\b`),
+	regexp.MustCompile(`\b(?:unable|cannot|could\s+not|failed)\s+to\s+(?:access|connect\s+to|reach)\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
+}
+
 func claimsMCPUnavailable(text string) bool {
 	low := strings.ToLower(strings.TrimSpace(text))
 	if low == "" {
 		return false
 	}
-	directPhrases := []string{
-		"mcp tools unavailable",
-		"mcp tools are unavailable",
-		"mcp tools were unavailable",
-		"mcp tools not available",
-		"mcp tools are not available",
-		"mcp tools were not available",
-		"no mcp tools",
-		"without mcp tools",
-		"mcp server unavailable",
-		"mcp server is unavailable",
-		"mcp server is unreachable",
-		"treedb mcp unavailable",
-		"treedb mcp is unavailable",
-		"treedb mcp is unreachable",
-		"treedb mcp failed to connect",
-		"treedb mcp disconnected",
-		"failed to connect to treedb mcp",
-		"failed to connect to mcp",
-		"unable to access mcp",
-		"cannot access mcp",
-		"could not access mcp",
-	}
-	for _, p := range directPhrases {
-		if strings.Contains(low, p) {
+	for _, re := range mcpOutageRegexes {
+		if re.MatchString(low) {
 			return true
 		}
 	}
