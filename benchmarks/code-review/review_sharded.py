@@ -76,7 +76,7 @@ def fetch_changed_prod_files(mcp_url: str, repo: str, base_sha: str, head_sha: s
                 except json.JSONDecodeError:
                     continue
         if body_obj.get("error"):
-            raise RuntimeError(f"review_context JSON-RPC error at offset {offset}: {body_obj[error]}")
+            raise RuntimeError(f"review_context JSON-RPC error at offset {offset}: {body_obj['error']}")
         result = body_obj.get("result")
         if not isinstance(result, dict) or result.get("isError"):
             raise RuntimeError(f"review_context tool error at offset {offset}: {result}")

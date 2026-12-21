@@ -1,3 +1,4 @@
+import { ReviewCoverage } from "../src/review-coverage.js";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -4286,4 +4287,51 @@ test("phase C: batch paths validation reports all bad indices with rename hints 
   });
   assert.equal(itemOutline.toolCallResult?.block, true);
   assert.match(itemOutline.toolCallResult?.reason ?? "", /path index 1.*"outline"/i);
+});
+
+
+test("review_context(view=hunks) seeds verified coverage and soft turn-budget nudge fires at 12 reads", async (t) => {
+  const h = evidenceReviewHarness(t);
+
+  // 1. view="hunks" seeds verified coverage just like view="evidence".
+  const hk = await h.callEvidence({ view: "hunks" });
+  h.result(hk, {
+    ...evidenceResponse([evidenceFile(10, 25, "pkg/changed.go")]),
+    view: "hunks",
+  });
+  const afterHunks = await h.callRead({ path: "pkg/changed.go", start_line: 10, end_line: 40 });
+  assert.deepEqual([afterHunks.input.start_line, afterHunks.input.end_line], [26, 40]);
+
+  // 2. Soft turn-budget nudge fires at the 12th verified source read without blocking.
+  let sawBudgetNotice = false;
+  for (let i = 1; i <= 12; i++) {
+    const req = await h.callRead({ path: `pkg/f${i}.go`, start_line: 1, end_line: 20 });
+    const res = h.result(req, { ...coverageResponse(coverageFile(1, 20, `pkg/f${i}.go`)), ref: evidenceHeadSHA, snapshot: { repo: "org/repo", verified_commit: evidenceHeadSHA, drift: false } });
+    if (i < 12) {
+      assert.equal(res, undefined, `unexpected notice on read ${i}`);
+    } else {
+      assert.ok(res && Array.isArray(res.content), "expected budget notice on 12th read");
+      const joined = res.content.map((c: { text?: string }) => c.text ?? "").join("\n");
+      assert.match(joined, /\[TreeDB review budget\] 12 source-read calls used/i);
+      sawBudgetNotice = true;
+    }
+  }
+  assert.equal(sawBudgetNotice, true);
+});
+
+test("ReviewCoverage.observe returns false on drifted, malformed, or unavailable responses without advancing read budget", () => {
+  const cov = new ReviewCoverage();
+  const sid = "sess-neg";
+  const gen = cov.enterSession(sid);
+  const ref = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const req = { repo: "org/repo", ref, requests: [{ path: "pkg/a.go", start: 1, end: 2 }], omitted: [], maxBytes: 16384, defaultedMaxBytes: false, generation: gen };
+  assert.equal(cov.observe(req, sid, undefined), false);
+  assert.equal(cov.observe(req, sid, { repo: "org/repo", snapshot: { drift: true, verified_commit: ref }, files: [] }), false);
+  assert.equal(cov.observe(req, sid, { repo: "org/repo", snapshot: { drift: false, verified_commit: ref }, files: [{ path: "pkg/a.go", status: "unavailable" }] }), false);
+  const ok = cov.observe(req, sid, {
+    repo: "org/repo",
+    snapshot: { drift: false, verified_commit: ref },
+    files: [{ path: "pkg/a.go", status: "indexed", start_line: 1, end_line: 2, total_lines: 2, content: "a\nb" }],
+  });
+  assert.equal(ok, true);
 });

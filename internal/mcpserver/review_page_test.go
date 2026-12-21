@@ -176,7 +176,7 @@ func TestReviewPageResult_OutlineSurfacesDeterministicSignalsWithinBudget(t *tes
 		},
 		CIGates: &store.CITopologySummary{
 			SchemaVersion: 1,
-			Workflows:     []store.CIWorkflowSummary{{Name: "CI", }},
+			Workflows:     []store.CIWorkflowSummary{{Name: "CI"}},
 		},
 		MissingCoChanges: []store.CoChangeHint{
 			{File: "pkg/b.go", TriggeredBy: "pkg/a.go", CoChangeCount: 8, FileCount: 9, Probability: 0.89},
