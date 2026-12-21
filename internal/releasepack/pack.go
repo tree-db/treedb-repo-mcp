@@ -14,12 +14,14 @@ import (
 	"path"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/tree-db/compress/zstd"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/objstore"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
@@ -35,22 +37,22 @@ type PackOptions struct {
 	OutDir string
 
 	// Metadata recorded in treedb-index-manifest.json.
-	SchemaVersion        int
-	TreeDBRepoMCPVersion string
-	GoMapModuleVersion   string // auto-detected from runtime/debug.ReadBuildInfo when empty
-	Repo                 string
-	SourceKind           string
-	GitRef               string
-	Tag                  string
-	IndexedSHA           string
-	ArchiveSuffix        string    // optional generation suffix (e.g. r<run_id>-<attempt>) for immutable same-SHA reruns
-	BuiltAt              time.Time // defaults deterministically to max source file mtime (UTC second) when zero
-	FilesIndexed         int
-	ChunksIndexed        int
-	SymbolsIndexed       int
-	EmbedPreset          string
-	EmbedProvider        string
-	EmbedModel           string
+	SchemaVersion           int
+	TreeDBRepoMCPVersion    string
+	GoMapModuleVersion      string // auto-detected from runtime/debug.ReadBuildInfo when empty
+	Repo                    string
+	SourceKind              string
+	GitRef                  string
+	Tag                     string
+	IndexedSHA              string
+	ArchiveSuffix           string    // optional generation suffix (e.g. r<run_id>-<attempt>) for immutable same-SHA reruns
+	BuiltAt                 time.Time // defaults deterministically to max source file mtime (UTC second) when zero
+	FilesIndexed            int
+	ChunksIndexed           int
+	SymbolsIndexed          int
+	EmbedPreset             string
+	EmbedProvider           string
+	EmbedModel              string
 	EmbedDims               int
 	EmbedFingerprint        string
 	TextAnalyzer            string
@@ -72,12 +74,233 @@ type PackResult struct {
 	RemoteSegmentPaths     []string `json:"remote_segment_paths,omitempty"`
 }
 
+func packDBDir(opts PackOptions) (string, error) {
+	if dbDir := strings.TrimSpace(opts.DBDir); dbDir != "" {
+		return dbDir, nil
+	}
+	if dataDir := strings.TrimSpace(opts.DataDir); dataDir != "" {
+		return filepath.Join(dataDir, "treedb"), nil
+	}
+	return "", errors.New("releasepack: DataDir or DBDir is required")
+}
+
+const verifyOnlySmallLayoutFiles = 4
+
+func checkVerifyOnlyLayout(prep backenddb.SnapshotPreparation) error {
+	files := prep.Before.ValueFiles + prep.Before.LeafFiles
+	if prep.NeedsRewrite && files > verifyOnlySmallLayoutFiles {
+		return fmt.Errorf("releasepack: snapshot requires consolidation (%d value logs and %d leaf logs). Verification-only packing accepts up to %d sparse-layout logs", prep.Before.ValueFiles, prep.Before.LeafFiles, verifyOnlySmallLayoutFiles)
+	}
+	return nil
+}
+
+// PrepareAndPackPhysicalStore stages every artifact from one verified cut.
+// For an owned closed store, pass nil and resolve metadata before closing it.
+// For a borrowed store, pass the inventory from the caller's shared read lock.
+// The borrowed source is verified again without writing and must still match.
+func PrepareAndPackPhysicalStore(ctx context.Context, opts PackOptions, borrowedInventory *objstore.SnapshotInventory) (PackResult, backenddb.SnapshotPreparation, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var staged PackResult
+	var prep backenddb.SnapshotPreparation
+	dbDir, err := packDBDir(opts)
+	if err != nil {
+		return staged, prep, err
+	}
+	outDir := strings.TrimSpace(opts.OutDir)
+	if outDir == "" {
+		return staged, prep, errors.New("releasepack: OutDir is required")
+	}
+	if err := rejectOutDirInsideDBDir(dbDir, outDir); err != nil {
+		return staged, prep, err
+	}
+	commandWAL, err := backenddb.CommandWALRequiredFeatureEnabled(dbDir)
+	if err != nil {
+		return staged, prep, fmt.Errorf("releasepack: read snapshot format: %w", err)
+	}
+	verifyOnly := borrowedInventory != nil || commandWAL
+	policy := backenddb.SnapshotPolicy{
+		VerifyOnly:     verifyOnly,
+		ReadOnlySource: borrowedInventory != nil,
+		Stage: func(ctx context.Context, prep backenddb.SnapshotPreparation) error {
+			if verifyOnly {
+				if err := checkVerifyOnlyLayout(prep); err != nil {
+					return err
+				}
+			}
+			inventory, err := objstore.CaptureSnapshotInventory(ctx, dbDir)
+			if err != nil {
+				return fmt.Errorf("releasepack: capture prepared inventory: %w", err)
+			}
+			if borrowedInventory != nil && (inventory.SchemaVersion != borrowedInventory.SchemaVersion || !slices.Equal(inventory.Files, borrowedInventory.Files)) {
+				return errors.New("releasepack: borrowed snapshot changed after reading metadata; stop its writer and retry")
+			}
+			staged, err = packPhysicalStore(ctx, opts, &inventory)
+			return err
+		},
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return staged, prep, fmt.Errorf("releasepack: create out dir %q: %w", outDir, err)
+	}
+	stageDir, err := os.MkdirTemp(outDir, ".treedb-pack-stage-*")
+	if err != nil {
+		return staged, prep, fmt.Errorf("releasepack: create private stage: %w", err)
+	}
+	defer os.RemoveAll(stageDir)
+	opts.OutDir = stageDir
+	prep, err = backenddb.PrepareSnapshot(ctx, dbDir, policy)
+	if err != nil {
+		return PackResult{}, prep, fmt.Errorf("releasepack: prepare snapshot: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return PackResult{}, prep, err
+	}
+	return promotePreparedPack(outDir, staged, prep)
+}
+
+func promotePreparedPack(outDir string, staged PackResult, prep backenddb.SnapshotPreparation) (PackResult, backenddb.SnapshotPreparation, error) {
+	commits := make([]stagedCommit, 0, 4+len(staged.RemoteSegmentPaths))
+	move := func(p *string) {
+		dst := filepath.Join(outDir, filepath.Base(*p))
+		commits = append(commits, stagedCommit{tmpPath: *p, dstPath: dst})
+		*p = dst
+	}
+	move(&staged.ArchivePath)
+	for i := range staged.RemoteSegmentPaths {
+		move(&staged.RemoteSegmentPaths[i])
+	}
+	if staged.RemoteIndexArchivePath != "" {
+		move(&staged.RemoteIndexArchivePath)
+	}
+	move(&staged.ChecksumPath)
+	move(&staged.ManifestPath)
+	if err := commitStagedFiles(outDir, commits); err != nil {
+		return PackResult{}, prep, err
+	}
+	return staged, prep, nil
+}
+
+// CloneBorrowedPhysicalStore captures a borrowed database under a non-writing
+// shared lock and rebinds the byte-checked, unpublished copy for local use.
+// The returned cleanup must run after the caller closes and stages the copy.
+func CloneBorrowedPhysicalStore(ctx context.Context, dataDir, outDir string) (string, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dbDir := filepath.Join(dataDir, "treedb")
+	if err := rejectOutDirInsideDBDir(dbDir, outDir); err != nil {
+		return "", nil, err
+	}
+	if err := RequireBorrowedSourceLock(dataDir); err != nil {
+		return "", nil, err
+	}
+	tmpDataDir, err := os.MkdirTemp("", "treedb-pack-source-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("releasepack: create private snapshot copy: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDataDir) }
+	tmpDBDir := filepath.Join(tmpDataDir, "treedb")
+	_, err = backenddb.PrepareSnapshot(ctx, dbDir, backenddb.SnapshotPolicy{
+		VerifyOnly:     true,
+		ReadOnlySource: true,
+		Stage: func(ctx context.Context, _ backenddb.SnapshotPreparation) error {
+			inventory, err := objstore.CaptureSnapshotInventory(ctx, dbDir)
+			if err != nil {
+				return err
+			}
+			source, err := os.OpenRoot(dbDir)
+			if err != nil {
+				return err
+			}
+			defer source.Close()
+			buf := make([]byte, 256<<10)
+			for _, file := range inventory.Files {
+				if err := copySnapshotFile(ctx, source, tmpDBDir, file, buf); err != nil {
+					return fmt.Errorf("copy snapshot file %q: %w", file.Path, err)
+				}
+			}
+			return nil
+		},
+	})
+	if err == nil {
+		err = backenddb.RebindDurableRootSnapshotLayoutWithContextV1(ctx, tmpDBDir, "")
+	}
+	if err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("releasepack: prepare borrowed snapshot copy: %w", err)
+	}
+	return tmpDataDir, cleanup, nil
+}
+
+// RequireBorrowedSourceLock checks that this source has the lock file needed
+// for a portable read under shared custody.
+func RequireBorrowedSourceLock(dataDir string) error {
+	lockPath := filepath.Join(dataDir, "treedb", "LOCK")
+	if lock, err := os.Lstat(lockPath); err != nil || !lock.Mode().IsRegular() {
+		return fmt.Errorf("releasepack: borrowed database requires an existing regular LOCK file at %q; open and close the store before borrowing it", lockPath)
+	}
+	return nil
+}
+
+type packFileReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r packFileReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+func copySnapshotFile(ctx context.Context, source *os.Root, dstDir string, spec objstore.SnapshotFile, buf []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	rel := filepath.FromSlash(spec.Path)
+	in, err := source.Open(rel)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != spec.Bytes {
+		return errors.New("snapshot source changed type or size after inventory")
+	}
+	dst := filepath.Join(dstDir, rel)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	hash := sha256.New()
+	size, copyErr := io.CopyBuffer(io.MultiWriter(out, hash), packFileReader{ctx: ctx, r: in}, buf)
+	if err := errors.Join(copyErr, out.Close()); err != nil {
+		return err
+	}
+	if size != spec.Bytes || hex.EncodeToString(hash.Sum(nil)) != spec.SHA256 {
+		return errors.New("snapshot source bytes changed after inventory")
+	}
+	return os.Chtimes(dst, info.ModTime(), info.ModTime())
+}
+
 // PackPhysicalStore packages a closed, checkpointed physical TreeDB directory
 // (<data-dir>/treedb/) into a deterministic streaming zstd tar archive
 // (treedb-index-<shortsha>.tar.zst) alongside treedb-index-manifest.json and
 // treedb-index.sha256. Ephemeral files (wal/, LOCK, INIT.LOCK, *.tmp, *.lock)
 // and symlinks/non-regular files are excluded.
 func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error) {
+	return packPhysicalStore(ctx, opts, nil)
+}
+
+func packPhysicalStore(ctx context.Context, opts PackOptions, inventory *objstore.SnapshotInventory) (PackResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -85,13 +308,9 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 		return PackResult{}, err
 	}
 
-	dbDir := strings.TrimSpace(opts.DBDir)
-	if dbDir == "" {
-		dataDir := strings.TrimSpace(opts.DataDir)
-		if dataDir == "" {
-			return PackResult{}, errors.New("releasepack: DataDir or DBDir is required")
-		}
-		dbDir = filepath.Join(dataDir, "treedb")
+	dbDir, err := packDBDir(opts)
+	if err != nil {
+		return PackResult{}, err
 	}
 	outDir := strings.TrimSpace(opts.OutDir)
 	if outDir == "" {
@@ -152,59 +371,16 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 	var maxSourceModTime time.Time
 	hasIndexDB := false
 
-	walkErr := filepath.WalkDir(dbDir, func(p string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return wErr
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(dbDir, p)
-		if err != nil {
-			return err
-		}
-		relSlash := filepath.ToSlash(rel)
-		if relSlash == "." || relSlash == "" {
-			return nil
-		}
-		// Never follow symlinks or pack non-regular special files.
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		if d.IsDir() {
-			if isExcludedDBPath(relSlash, true) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if isExcludedDBPath(relSlash, false) {
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-
-		fi, err := d.Info()
-		if err != nil {
-			return fmt.Errorf("stat %s: %w", relSlash, err)
-		}
-		if !fi.Mode().IsRegular() {
-			return nil
-		}
-		if mt := fi.ModTime().UTC().Truncate(time.Second); mt.After(maxSourceModTime) {
+	addSource := func(absPath, relSlash string, modTime time.Time, size int64, sumHex string) {
+		if mt := modTime.UTC().Truncate(time.Second); mt.After(maxSourceModTime) {
 			maxSourceModTime = mt
-		}
-
-		size, sumHex, err := hashRegularFile(p, copyBuf)
-		if err != nil {
-			return fmt.Errorf("hash %s: %w", relSlash, err)
 		}
 		archPath := "treedb/" + relSlash
 		if archPath == "treedb/index.db" {
 			hasIndexDB = true
 		}
 		sources = append(sources, sourceFile{
-			absPath:     p,
+			absPath:     absPath,
 			archivePath: archPath,
 			entry: FileEntry{
 				Path:   archPath,
@@ -213,17 +389,86 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 			},
 		})
 		unpackedBytes += size
-
 		for dir := path.Dir(archPath); dir != "." && dir != "/" && dir != ""; dir = path.Dir(dir) {
 			dirSet[dir] = struct{}{}
 			if dir == "treedb" {
 				break
 			}
 		}
-		return nil
-	})
-	if walkErr != nil {
-		return PackResult{}, fmt.Errorf("releasepack: scan db dir %q: %w", dbDir, walkErr)
+	}
+
+	if inventory == nil {
+		walkErr := filepath.WalkDir(dbDir, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				return wErr
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(dbDir, p)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
+			if relSlash == "." || relSlash == "" {
+				return nil
+			}
+			// Never follow symlinks or pack non-regular special files.
+			if d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			if d.IsDir() {
+				if isExcludedDBPath(relSlash, true) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if isExcludedDBPath(relSlash, false) {
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+
+			fi, err := d.Info()
+			if err != nil {
+				return fmt.Errorf("stat %s: %w", relSlash, err)
+			}
+			if !fi.Mode().IsRegular() {
+				return nil
+			}
+
+			size, sumHex, err := hashRegularFile(p, copyBuf)
+			if err != nil {
+				return fmt.Errorf("hash %s: %w", relSlash, err)
+			}
+			addSource(p, relSlash, fi.ModTime(), size, sumHex)
+			return nil
+		})
+		if walkErr != nil {
+			return PackResult{}, fmt.Errorf("releasepack: scan db dir %q: %w", dbDir, walkErr)
+		}
+	} else {
+		if err := inventory.CheckLimits(0, 0); err != nil {
+			return PackResult{}, fmt.Errorf("releasepack: invalid snapshot inventory: %w", err)
+		}
+		for _, file := range inventory.Files {
+			if err := ctx.Err(); err != nil {
+				return PackResult{}, err
+			}
+			if isExcludedDBPath(file.Path, false) {
+				return PackResult{}, fmt.Errorf("releasepack: inventory includes forbidden snapshot path %q", file.Path)
+			}
+			p := filepath.Join(dbDir, filepath.FromSlash(file.Path))
+			fi, err := os.Lstat(p)
+			if err != nil {
+				return PackResult{}, fmt.Errorf("releasepack: stat snapshot file %q: %w", file.Path, err)
+			}
+			if !fi.Mode().IsRegular() || fi.Size() != file.Bytes {
+				return PackResult{}, fmt.Errorf("releasepack: snapshot file %q changed type or size after inventory", file.Path)
+			}
+			addSource(p, file.Path, fi.ModTime(), file.Bytes, file.SHA256)
+		}
 	}
 	if len(sources) == 0 {
 		return PackResult{}, fmt.Errorf("releasepack: no durable files found under %q", dbDir)
@@ -271,7 +516,7 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 
 	textAnalyzer := strings.TrimSpace(opts.TextAnalyzer)
 	textAnalyzerFingerprint := strings.TrimSpace(opts.TextAnalyzerFingerprint)
-	if textAnalyzer == "" && strings.TrimSpace(opts.DataDir) != "" {
+	if textAnalyzer == "" && inventory == nil && strings.TrimSpace(opts.DataDir) != "" {
 		if st, err := store.Open(config.Config{
 			DataDir:       strings.TrimSpace(opts.DataDir),
 			DisableGitHub: true,
