@@ -146,6 +146,7 @@ func (a *FindingAccumulator) Apply(delta FindingDelta) ApplyStats {
 	if a == nil {
 		return stats
 	}
+	a.ensureInit()
 
 	// 1. Apply removals first so a replacement added in the same delta is not
 	//    falsely deduplicated against a removed entry, and same-delta updates to
@@ -188,7 +189,11 @@ func (a *FindingAccumulator) Apply(delta FindingDelta) ApplyStats {
 			continue
 		}
 		oldKey := makeFindingDedupeKey(a.entries[idx].finding)
-		if applyFindingPatch(&a.entries[idx].finding, patch) {
+		changed, warn := applyFindingPatch(&a.entries[idx].finding, patch)
+		if warn != "" {
+			stats.Warnings = append(stats.Warnings, warn)
+		}
+		if changed {
 			newKey := makeFindingDedupeKey(a.entries[idx].finding)
 			if newKey != oldKey {
 				a.decrementActiveKey(oldKey)
@@ -201,6 +206,10 @@ func (a *FindingAccumulator) Apply(delta FindingDelta) ApplyStats {
 	// 3. Apply additions with monotonic IDs and exact active deduplication.
 	for _, raw := range delta.Add {
 		f := normalizeReviewFindingFields(cloneReviewFinding(raw))
+		if f.Line < 0 || f.EndLine < 0 || (f.Line > 0 && f.EndLine > 0 && f.EndLine < f.Line) {
+			stats.Warnings = append(stats.Warnings, fmt.Sprintf("skipped add with invalid line range %d-%d for path %q", f.Line, f.EndLine, f.Path))
+			continue
+		}
 		key := makeFindingDedupeKey(f)
 		if a.activeKeys[key] > 0 {
 			stats.Deduplicated++
@@ -227,6 +236,18 @@ func (a *FindingAccumulator) Apply(delta FindingDelta) ApplyStats {
 	return stats
 }
 
+func (a *FindingAccumulator) ensureInit() {
+	if a.byID == nil {
+		a.byID = make(map[string]int)
+	}
+	if a.activeKeys == nil {
+		a.activeKeys = make(map[findingDedupeKey]int)
+	}
+	if a.nextID < 1 {
+		a.nextID = 1
+	}
+}
+
 func (a *FindingAccumulator) decrementActiveKey(key findingDedupeKey) {
 	if n := a.activeKeys[key]; n <= 1 {
 		delete(a.activeKeys, key)
@@ -235,53 +256,72 @@ func (a *FindingAccumulator) decrementActiveKey(key findingDedupeKey) {
 	}
 }
 
-func applyFindingPatch(f *ReviewFinding, p FindingPatch) bool {
+func applyFindingPatch(f *ReviewFinding, p FindingPatch) (bool, string) {
+	next := *f
 	changed := false
+	hasLine := p.Line != nil && *p.Line > 0
+	hasEndLine := p.EndLine != nil && *p.EndLine > 0
+	if hasLine || hasEndLine {
+		newLine := next.Line
+		newEndLine := next.EndLine
+		if hasLine {
+			newLine = *p.Line
+		}
+		if hasEndLine {
+			newEndLine = *p.EndLine
+		} else if hasLine && newEndLine > 0 && newEndLine < newLine {
+			// Moving start line past the old end_line without supplying a new
+			// end_line clears the stale end_line instead of leaving an inverted range.
+			newEndLine = 0
+		}
+		if newLine > 0 && newEndLine > 0 && newEndLine < newLine {
+			return false, fmt.Sprintf("rejected inverted line range %d-%d for finding %q", newLine, newEndLine, strings.TrimSpace(p.ID))
+		}
+		next.Line = newLine
+		next.EndLine = newEndLine
+		changed = true
+	}
 	if p.Path != nil {
 		if v := strings.TrimSpace(*p.Path); v != "" {
-			f.Path = v
+			next.Path = v
 			changed = true
 		}
 	}
-	if p.Line != nil && *p.Line > 0 {
-		f.Line = *p.Line
-		changed = true
-	}
-	if p.EndLine != nil && *p.EndLine > 0 {
-		f.EndLine = *p.EndLine
-		changed = true
-	}
 	if p.Severity != nil {
 		if v := normalizeFindingSeverity(*p.Severity); v != "" {
-			f.Severity = v
+			next.Severity = v
 			changed = true
 		}
 	}
 	if p.Category != nil {
 		if v := strings.TrimSpace(*p.Category); v != "" {
-			f.Category = v
+			next.Category = v
 			changed = true
 		}
 	}
 	if p.Title != nil {
 		if v := strings.TrimSpace(*p.Title); v != "" {
-			f.Title = v
+			next.Title = v
 			changed = true
 		}
 	}
 	if p.Body != nil {
 		if v := strings.TrimSpace(*p.Body); v != "" {
-			f.Body = v
+			next.Body = v
 			changed = true
 		}
 	}
 	if p.Suggestion != nil {
 		if v := strings.TrimSpace(*p.Suggestion); v != "" {
-			f.Suggestion = v
+			next.Suggestion = v
 			changed = true
 		}
 	}
-	return changed
+	if !changed {
+		return false, ""
+	}
+	*f = next
+	return true, ""
 }
 
 // Entries returns all active (non-removed) findings with their stable IDs in
@@ -349,7 +389,7 @@ func (a *FindingAccumulator) CompactIndex() string {
 			continue
 		}
 		f := entry.finding
-		loc := normalizeRepoRelPath(strings.TrimSpace(f.Path))
+		loc := sanitizeIndexField(normalizeRepoRelPath(strings.TrimSpace(f.Path)))
 		if loc == "" {
 			loc = "<unknown>"
 		}
@@ -357,10 +397,10 @@ func (a *FindingAccumulator) CompactIndex() string {
 			loc = fmt.Sprintf("%s:%d", loc, f.Line)
 		}
 		var b strings.Builder
-		b.WriteString(entry.id)
+		b.WriteString(sanitizeIndexField(entry.id))
 		b.WriteString(": ")
 		b.WriteString(loc)
-		if sev := normalizeFindingSeverity(f.Severity); sev != "" {
+		if sev := sanitizeIndexField(normalizeFindingSeverity(f.Severity)); sev != "" {
 			b.WriteString(" [")
 			b.WriteString(sev)
 			b.WriteByte(']')
@@ -384,10 +424,10 @@ func compactFindingLabel(f ReviewFinding) string {
 }
 
 func collapseSingleLine(s string, maxRunes int) string {
-	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
 		s = s[:idx]
 	}
-	s = strings.TrimSpace(s)
+	s = sanitizeIndexField(strings.TrimSpace(s))
 	if maxRunes <= 0 {
 		return s
 	}
@@ -399,6 +439,28 @@ func collapseSingleLine(s string, maxRunes int) string {
 		return string(runes[:maxRunes])
 	}
 	return string(runes[:maxRunes-3]) + "..."
+}
+
+func sanitizeIndexField(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteByte(' ')
+		default:
+			if r < 0x20 || r == 0x7f {
+				b.WriteByte(' ')
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	return b.String()
 }
 
 type accumulatorSnapshot struct {
@@ -595,18 +657,27 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 			}
 		}
 	}
+	var otherFallback []byte
+	for i := len(otherTop) - 1; i >= 0; i-- {
+		s := otherTop[i]
+		cand := trimmed[s.start:s.end]
+		if tryValidate(cand) {
+			if _, err := decodeFindingDeltaPayload(cand); err == nil {
+				return cand, true
+			}
+			if otherFallback == nil {
+				otherFallback = cand
+			}
+		}
+	}
 	if fallbackValid != nil {
 		return fallbackValid, true
 	}
 	if firstFenced != nil {
 		return firstFenced, true
 	}
-	for i := len(otherTop) - 1; i >= 0; i-- {
-		s := otherTop[i]
-		cand := trimmed[s.start:s.end]
-		if tryValidate(cand) {
-			return cand, true
-		}
+	if otherFallback != nil {
+		return otherFallback, true
 	}
 	return nil, false
 }
@@ -664,6 +735,9 @@ func decodeFindingDeltaPayload(data []byte) (FindingDelta, error) {
 				}
 				if f.EndLine < 0 {
 					return fmt.Errorf("autoreview: add.end_line must be >= 0, got %d", f.EndLine)
+				}
+				if f.Line > 0 && f.EndLine > 0 && f.EndLine < f.Line {
+					return fmt.Errorf("autoreview: add line range %d-%d is inverted", f.Line, f.EndLine)
 				}
 				items = append(items, normalizeReviewFindingFields(f))
 				return nil
@@ -793,6 +867,9 @@ func decodeFindingPatchJSON(data []byte, out *FindingPatch) error {
 	}
 	if out.ID == "" {
 		return errors.New(`autoreview: update entry must include non-empty "id"`)
+	}
+	if out.Line != nil && *out.Line > 0 && out.EndLine != nil && *out.EndLine > 0 && *out.EndLine < *out.Line {
+		return fmt.Errorf("autoreview: update line range %d-%d is inverted", *out.Line, *out.EndLine)
 	}
 	return nil
 }
