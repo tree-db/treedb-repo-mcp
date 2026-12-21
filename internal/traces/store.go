@@ -75,8 +75,6 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 	profile := treedb.ProfileCommandWALDurable
 	if opts.DisableColumnar && (!hasPersisted || string(persisted) != string(treedb.ProfileCommandWALDurable)) {
 		profile = treedb.ProfileNoWALFast
-	} else if hasPersisted && string(persisted) == string(treedb.ProfileNoWALFast) {
-		profile = treedb.ProfileNoWALFast
 	}
 
 	tdbOpts := buildTraceStoreTreeDBOptions(profile, dbDir, opts)

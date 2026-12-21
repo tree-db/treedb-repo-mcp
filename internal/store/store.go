@@ -355,11 +355,13 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 		// are wired (compressing outer B+tree leaves in leaf_vlog while keeping
 		// index.db small with internal B+tree nodes, and storing values > 512 B in
 		// value_vlog).
-		// - auto (default): lexical-only uses ProfileNoWALFast unless the store
-		//   already persisted ProfileCommandWALDurable; embedding/vector mode
-		//   always uses ProfileCommandWALDurable (required by column_store).
-		// - command_wal_durable: forces WAL-on ProfileCommandWALDurable even in
-		//   lexical-only mode.
+		// - auto (default): uses ProfileCommandWALDurable for new stores and
+		//   whenever embeddings are enabled (required by column_store); preserves
+		//   persisted ProfileNoWALFast when reopening an existing lexical/memory
+		//   store without embeddings, and uses ProfileNoWALFast for fresh
+		//   ES-write lexical stores until scalar/range catalog index mutations
+		//   are supported under command_wal_v2 (tree-db/treedb#860).
+		// - command_wal_durable: forces WAL-on ProfileCommandWALDurable.
 		// - no_wal_fast: forces ProfileNoWALFast (fails closed if embeddings are
 		//   enabled or if reopening a persisted ProfileCommandWALDurable store).
 		// MaintainTextIndexes runs uniformly across both durability profiles.
@@ -377,11 +379,13 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 			}
 			profile = treedb.ProfileNoWALFast
 		default:
-			profile = treedb.ProfileNoWALFast
-			if cfg.Embedding.Enabled() {
-				profile = treedb.ProfileCommandWALDurable
-			} else if hasPersisted && string(persisted) == string(treedb.ProfileCommandWALDurable) {
-				profile = treedb.ProfileCommandWALDurable
+			profile = treedb.ProfileCommandWALDurable
+			if !cfg.Embedding.Enabled() && hasPersisted && string(persisted) == string(treedb.ProfileNoWALFast) {
+				profile = treedb.ProfileNoWALFast
+			} else if !hasPersisted && !cfg.Embedding.Enabled() && cfg.EnableESCompat && cfg.EnableESWrite {
+				// Dynamic ES scalar/range catalog indexes (PUT /_mapping -> CreateIndex)
+				// are rejected under command_wal_v2 until tree-db/treedb#860 lands.
+				profile = treedb.ProfileNoWALFast
 			}
 		}
 		durabilityProfile = profile

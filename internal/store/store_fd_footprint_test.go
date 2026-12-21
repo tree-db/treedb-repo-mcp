@@ -55,13 +55,14 @@ func readOuterLeavesInValueLogFormatFlag(t *testing.T, dbDir string) bool {
 
 func TestStoreMaintainBoundedFDsAndFootprint(t *testing.T) {
 	profiles := []struct {
-		name           string
-		embedding      config.EmbeddingConfig
-		maxVlogFDs     int
-		maxLeafVlogFDs int
-		maxTotalDBFDs  int // 0 skips total-DB cap when vector column_assets open additional asset files
+		name              string
+		durabilityProfile string
+		embedding         config.EmbeddingConfig
+		maxVlogFDs        int
+		maxLeafVlogFDs    int
+		maxTotalDBFDs     int // 0 skips total-DB cap when vector column_assets open additional asset files
 	}{
-		{name: "NoWALFast", maxVlogFDs: 96, maxLeafVlogFDs: 64, maxTotalDBFDs: 160},
+		{name: "NoWALFast", durabilityProfile: config.DurabilityProfileNoWALFast, maxVlogFDs: 96, maxLeafVlogFDs: 64, maxTotalDBFDs: 160},
 		{
 			name: "CommandWALDurable",
 			embedding: config.EmbeddingConfig{
@@ -84,6 +85,7 @@ func TestStoreMaintainBoundedFDsAndFootprint(t *testing.T) {
 			}
 			cfg.DataDir = filepath.Join(t.TempDir(), "data-"+tc.name)
 			cfg.DisableGitHub = true
+			cfg.DurabilityProfile = tc.durabilityProfile
 			cfg.Embedding = tc.embedding
 
 			st, err := store.Open(cfg, false)

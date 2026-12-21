@@ -3,6 +3,7 @@ package traces
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -207,6 +208,21 @@ func TestOpenTraceStore_EnablesTreeDBSelfMaintenance(t *testing.T) {
 	bgStats := store.ExtractBGCompactStats(ts.backend)
 	if bgStats["treedb.bg_storage_compact.enabled"] != "true" {
 		t.Fatalf("OpenTraceStore bg_storage_compact.enabled = %q, want %q", bgStats["treedb.bg_storage_compact.enabled"], "true")
+	}
+}
+
+func TestOpenTraceStore_RejectsLegacyNoWALWithoutDisableColumnar(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "legacy-nowal-traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})
+	if err != nil {
+		t.Fatalf("OpenTraceStore DisableColumnar: %v", err)
+	}
+	if err := ts.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if ts2, err := OpenTraceStore(dir, TraceStoreOptions{}); err == nil {
+		_ = ts2.Close()
+		t.Fatalf("expected reopening persisted no_wal_fast traces-db with default options to fail closed")
 	}
 }
 
