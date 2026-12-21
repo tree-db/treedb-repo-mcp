@@ -371,6 +371,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	anonToolExecCount := 0
 	anonTreeDBExecCount := 0
 	anonTreeDBSuccessCount := 0
+	treeDBToolErrorCount := 0
 	anonPendingDelta := 0
 	msgToolCallCount := 0
 	msgTreeDBToolCallCount := 0
@@ -539,6 +540,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				}
 			}
 			if typ == "tool_execution_end" && isErr {
+				if isTreeDBMCPToolName(toolName) {
+					treeDBToolErrorCount++
+				}
 				reason := detectPiMCPFailure(resText)
 				if reason == "" && isTreeDBMCPToolName(toolName) && (IsRetryableInfraError(errors.New(resText)) || claimsMCPUnavailable(resText)) {
 					reason = strings.TrimSpace(resText)
@@ -574,6 +578,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 
 	if tel.MCPFailureReason != "" {
 		return tel, true, fmt.Errorf("%w: pi MCP tool failed: %s", ErrRetryableRunner, truncateErrSnippet(tel.MCPFailureReason, 300))
+	}
+	if tel.TreeDBToolSuccessCount == 0 && treeDBToolErrorCount > 0 {
+		return tel, true, fmt.Errorf("%w: %d treedb MCP tool call(s) failed with 0 successful calls", ErrRetryableRunner, treeDBToolErrorCount)
 	}
 	if sawMCPOutageReport {
 		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with no subsequent successful treedb tool call", ErrRetryableRunner)

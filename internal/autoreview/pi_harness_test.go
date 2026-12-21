@@ -641,6 +641,22 @@ sleep 5
 		}
 	}
 
+	// Failed TreeDB tool result with unrecognized error wording (e.g. HTTP 500, fetch failed)
+	// and 0 successful calls must fail loudly instead of accepting an empty review.
+	for _, unknownErr := range []string{"HTTP 500 Internal Server Error", "fetch failed"} {
+		stream := []byte(strings.Join([]string{
+			`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
+			fmt.Sprintf(`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":%q}]}}`, unknownErr),
+			`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Clean.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+		}, "\n"))
+		if _, err := ParseRunnerOutput(stream); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for %q with 0 successes, got: %v", unknownErr, err)
+		}
+		if _, err := extractRawRunnerEnvelope(stream); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for %q with 0 successes, got: %v", unknownErr, err)
+		}
+	}
+
 	// Failed TreeDB tool result with explicit "MCP server is unavailable" followed by
 	// a clean JSON review must fail loudly with ErrRetryableRunner.
 	mcpServerUnavailTool := []byte(strings.Join([]string{

@@ -489,6 +489,13 @@ const (
 // fresh enqueues from duplicates (returning the retained mode), queue exhaustion,
 // closed manager, or invalid inputs.
 func (m *Manager) TrySubmit(cand PRCandidate) (SubmitResult, string) {
+	return m.TrySubmitWithDisplayMode(cand, "")
+}
+
+// TrySubmitWithDisplayMode behaves like TrySubmit while recording displayMode
+// (if non-empty) as the retained effective mode returned to duplicate callers.
+// cand.Mode itself is preserved unchanged for RunOnce.
+func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string) (SubmitResult, string) {
 	if m == nil {
 		return SubmitClosed, ""
 	}
@@ -497,7 +504,10 @@ func (m *Manager) TrySubmit(cand PRCandidate) (SubmitResult, string) {
 		return SubmitInvalid, ""
 	}
 	recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
-	effMode := strings.ToLower(strings.TrimSpace(cand.Mode))
+	effMode := strings.ToLower(strings.TrimSpace(displayMode))
+	if effMode == "" {
+		effMode = strings.ToLower(strings.TrimSpace(cand.Mode))
+	}
 	if effMode == "" {
 		effMode = m.cfg.EffectiveMode()
 	}

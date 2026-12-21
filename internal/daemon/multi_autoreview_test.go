@@ -380,6 +380,44 @@ func TestMultiDaemon_TriggerAutoReview_OmitsDefaultModeOverride(t *testing.T) {
 	if err != nil || dupStatus != http.StatusAccepted || dupRec.Mode != config.AutoReviewModeDryRun {
 		t.Fatalf("expected duplicate response mode=dry_run status=202, got status=%d mode=%q err=%v", dupStatus, dupRec.Mode, err)
 	}
+	dupExplicit, dupExplicitStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 77, config.AutoReviewModeComment)
+	if err != nil || dupExplicitStatus != http.StatusAccepted || dupExplicit.Mode != config.AutoReviewModeDryRun {
+		t.Fatalf("expected implicit-first retained mode=dry_run on explicit dup, got status=%d mode=%q err=%v", dupExplicitStatus, dupExplicit.Mode, err)
+	}
+
+	// Explicit-first comment trigger on a due dry_run failure retains "comment" for subsequent implicit duplicates.
+	headSHA2 := strings.Repeat("3", 40)
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"title":"t","body":"b","html_url":"https://github.com/tree-db/demo/pull/78","state":"open","draft":false,"user":{"login":"dev","type":"User"},"base":{"sha":%q},"head":{"sha":%q}}`, baseSHA, headSHA2)
+	}))
+	defer srv2.Close()
+	md.autoReviewAPIBase = srv2.URL
+	outcome2, err := st.TryClaim("tree-db/demo", 78, headSHA2, autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeDryRun,
+		Runner:  config.AutoReviewRunnerPi,
+	})
+	if err != nil || !outcome2.Claimed {
+		t.Fatalf("TryClaim #78: claimed=%v err=%v", outcome2.Claimed, err)
+	}
+	if _, err := st.MarkResult(outcome2.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Mode:       config.AutoReviewModeDryRun,
+		Error:      "autoreview: retryable runner error: transient",
+		RetryCount: 1,
+		RetryAfter: time.Now().UTC().Add(-5 * time.Second).Unix(),
+	}); err != nil {
+		t.Fatalf("MarkResult #78: %v", err)
+	}
+	expRec, expStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 78, config.AutoReviewModeComment)
+	if err != nil || expStatus != http.StatusAccepted || expRec.Mode != config.AutoReviewModeComment {
+		t.Fatalf("expected explicit-first queued mode=comment status=202, got status=%d mode=%q err=%v", expStatus, expRec.Mode, err)
+	}
+	impDupRec, impDupStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 78, "")
+	if err != nil || impDupStatus != http.StatusAccepted || impDupRec.Mode != config.AutoReviewModeComment {
+		t.Fatalf("expected explicit-first retained mode=comment on implicit dup, got status=%d mode=%q err=%v", impDupStatus, impDupRec.Mode, err)
+	}
 	got, found, err := st.Get(outcome.Record.ID)
 	if err != nil || !found || got.Mode != config.AutoReviewModeDryRun {
 		t.Fatalf("expected stored record to retain mode=dry_run, found=%v rec=%+v err=%v", found, got, err)
