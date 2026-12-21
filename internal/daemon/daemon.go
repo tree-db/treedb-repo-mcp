@@ -297,6 +297,12 @@ func (d *Daemon) githubSyncAllowed() bool {
 	return githubSyncAllowedForConfig(d.cfg)
 }
 
+// GitHubSyncAllowed reports whether GitHub polling and on-demand GitHub sync
+// are enabled for this daemon.
+func (d *Daemon) GitHubSyncAllowed() bool {
+	return d.githubSyncAllowed()
+}
+
 // New creates a Daemon bound to an already-opened RW Store.
 func New(st *store.Store, opts Options) (*Daemon, error) {
 	if st == nil {
