@@ -566,6 +566,33 @@ sleep 5
 		t.Fatalf("expected extractRawRunnerEnvelope to accept generic session+result stream, got env=%+v err=%v", genEnv, err)
 	}
 
+	// Assistant toolCall block with NO tool_execution_end result and an outage summary
+	// must NOT count as a successful TreeDB call.
+	unexecutedToolCall := []byte(strings.Join([]string{
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","name":"mcp__treedb__review_context"}],"stopReason":"toolUse"}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"MCP tools were unavailable.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+	}, "\n"))
+	if _, err := ParseRunnerOutput(unexecutedToolCall); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for unexecuted toolCall + outage summary, got: %v", err)
+	}
+	if _, err := extractRawRunnerEnvelope(unexecutedToolCall); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for unexecuted toolCall + outage summary, got: %v", err)
+	}
+
+	// Outage warning in prose surrounding raw or fenced review JSON must fail loudly.
+	for _, assistantText := range []string{
+		"MCP tools were unavailable.\n{\"summary\":\"No findings.\",\"findings\":[]}",
+		"MCP tools were unavailable.\n```json\n{\"summary\":\"No findings.\",\"findings\":[]}\n```",
+	} {
+		rawStream := []byte(fmt.Sprintf(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%q}],"stopReason":"stop"}}`, assistantText))
+		if _, err := ParseRunnerOutput(rawStream); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for surrounding outage prose %q, got: %v", assistantText, err)
+		}
+		if _, err := extractRawRunnerEnvelope(rawStream); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for surrounding outage prose %q, got: %v", assistantText, err)
+		}
+	}
+
 	// Valid zero-tool review whose finding body literally says "no MCP tools" must NOT
 	// be rejected as an MCP outage.
 	noMCPToolsFinding := []byte(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"One issue found.\",\"findings\":[{\"path\":\"a.go\",\"line\":1,\"severity\":\"medium\",\"title\":\"Fallback\",\"body\":\"The fallback registers no MCP tools when configuration is empty.\"}]}"}],"stopReason":"stop"}}`)
@@ -629,6 +656,15 @@ func TestIsRetryableInfraError(t *testing.T) {
 		if !IsRetryableInfraError(err) {
 			t.Errorf("expected retryable: %v", err)
 		}
+	}
+	if !IsRetryableInfraError(errors.New("fork/exec /opt/pi/bin/pi: no such file or directory")) {
+		t.Error("expected missing absolute runner_bin fork/exec ENOENT to be retryable")
+	}
+	if !IsRetryableInfraError(&os.PathError{Op: "fork/exec", Path: "/opt/pi/bin/pi", Err: os.ErrNotExist}) {
+		t.Error("expected *os.PathError fork/exec ErrNotExist to be retryable")
+	}
+	if IsRetryableInfraError(&os.PathError{Op: "open", Path: "/tmp/other.txt", Err: os.ErrNotExist}) {
+		t.Error("expected non-exec *os.PathError ErrNotExist to stay non-retryable")
 	}
 	nonRetryable := []error{
 		nil,

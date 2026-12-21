@@ -523,7 +523,8 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	} else {
 		tel.ToolCallCount = msgToolCallCount
 		tel.TreeDBToolCallCount = msgTreeDBToolCallCount
-		tel.TreeDBToolSuccessCount = msgTreeDBToolCallCount
+		// Attempted toolCall blocks without tool_execution_end(isError=false) are NOT proven successes.
+		tel.TreeDBToolSuccessCount = 0
 	}
 
 	if tel.MCPFailureReason != "" {
@@ -596,6 +597,10 @@ func textLooksUnstructuredMCPOutage(text string) bool {
 		return false
 	}
 	if extracted, ok := extractJSONObjectFromText([]byte(trimmed)); ok {
+		prose := strings.TrimSpace(strings.Replace(trimmed, string(extracted), " ", 1))
+		if claimsMCPUnavailable(prose) {
+			return true
+		}
 		if out, err := decodeReviewPayload(extracted); err == nil {
 			return claimsMCPUnavailable(out.Summary)
 		}
@@ -609,6 +614,7 @@ func textLooksUnstructuredMCPOutage(text string) bool {
 		}) == nil && strings.TrimSpace(summary) != "" {
 			return claimsMCPUnavailable(summary)
 		}
+		return false
 	}
 	return claimsMCPUnavailable(trimmed)
 }
@@ -771,7 +777,14 @@ func IsRetryableInfraError(err error) bool {
 	if errors.Is(err, ErrRetryableRunner) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, exec.ErrNotFound) {
 		return true
 	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr.Op == "fork/exec" && errors.Is(pathErr.Err, os.ErrNotExist) {
+		return true
+	}
 	low := strings.ToLower(err.Error())
+	if strings.Contains(low, "fork/exec ") && strings.Contains(low, "no such file or directory") {
+		return true
+	}
 	for _, needle := range []string{
 		"retryable runner error",
 		"mcp tools unavailable",
