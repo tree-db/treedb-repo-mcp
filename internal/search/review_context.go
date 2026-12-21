@@ -1185,8 +1185,8 @@ func (e *Engine) resolveReviewOverlay(ctx context.Context, cfg config.Config, re
 	if !ok || baseSHA == "" {
 		return nil, errors.New("commit-pinned ref failed closed: repository has no indexed git head_sha (run sync first)")
 	}
-	if rec.WorkingTreeClean == nil || !*rec.WorkingTreeClean {
-		return nil, fmt.Errorf("commit-pinned ref failed closed: base index at %s was not synced from a clean git working tree (commit or stash changes and run sync first)", baseSHA[:min(12, len(baseSHA))])
+	if err := validateOverlayBaseClean(rec, baseSHA); err != nil {
+		return nil, err
 	}
 	targetSHA, err := gitResolveCommitSHAScrubbed(ctx, repoDir, ref)
 	if err != nil {
