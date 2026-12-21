@@ -28,6 +28,21 @@ type ghRefreshCall struct {
 	waiters atomic.Int64
 }
 
+type githubSyncAllowedProvider interface {
+	GitHubSyncAllowed() bool
+}
+
+func githubSyncDisabledNote(t RepoTarget) (string, bool) {
+	p, ok := t.Ctrl.(githubSyncAllowedProvider)
+	if !ok || p.GitHubSyncAllowed() {
+		return "", false
+	}
+	if t.Store != nil && t.Store.Config().DisableGitHub {
+		return "github polling/indexing is disabled (disable_github = true)", true
+	}
+	return "github polling/indexing is disabled", true
+}
+
 func decodeListGitHubOpenMeta(data []byte, sel *repoSelector, maxAgeSec *int64) error {
 	*sel = repoSelector{}
 	*maxAgeSec = 0
@@ -208,9 +223,21 @@ func (s *Server) handleListGitHubOpen(ctx context.Context, args jsoncodec.RawMes
 	var staleTargets []staleTarget
 	var refreshNotes []string
 	notedRepos := make(map[string]struct{})
+	for _, t := range initialTargets {
+		if note, disabled := githubSyncDisabledNote(t); disabled {
+			if multiTarget && t.Name != "" {
+				note = fmt.Sprintf("[%s] %s", t.Name, note)
+			}
+			refreshNotes = append(refreshNotes, note)
+			notedRepos[canonicalGHRefreshKey(t.Name)] = struct{}{}
+		}
+	}
 	if maxAgeSec > 0 {
 		for _, t := range initialTargets {
 			if t.Store == nil {
+				continue
+			}
+			if _, disabled := notedRepos[canonicalGHRefreshKey(t.Name)]; disabled {
 				continue
 			}
 			rec, ok, stErr := t.Store.GetSyncState("github")
@@ -311,6 +338,14 @@ func (s *Server) handleListGitHubOpen(ctx context.Context, args jsoncodec.RawMes
 			}
 			key := canonicalGHRefreshKey(t.Name)
 			if _, alreadyNoted := notedRepos[key]; alreadyNoted {
+				continue
+			}
+			if note, disabled := githubSyncDisabledNote(t); disabled {
+				if multiFinal && t.Name != "" {
+					note = fmt.Sprintf("[%s] %s", t.Name, note)
+				}
+				refreshNotes = append(refreshNotes, note)
+				notedRepos[key] = struct{}{}
 				continue
 			}
 			rec, ok, stErr := t.Store.GetSyncState("github")
