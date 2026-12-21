@@ -221,13 +221,16 @@ func scanVueScriptBlocks(src []byte) []vueScriptBlock {
 
 		// Inside <template>, Vue mustache interpolations ({{ ... }}) can contain
 		// unspaced comparisons like {{ count<limit }} that must not be parsed as tags.
+		// If no closing }} is found (e.g. literal text under v-pre), advance past {{
+		// rather than aborting so subsequent <script> blocks are still indexed.
 		if templateDepth > 0 {
 			if interpRel := bytes.Index(src[i:pos], []byte("{{")); interpRel >= 0 {
-				endInterp, ok := skipVueInterpolation(src, i+interpRel+2)
-				if !ok {
-					break
+				interpStart := i + interpRel + 2
+				if endInterp, ok := skipVueInterpolation(src, interpStart); ok {
+					i = endInterp
+				} else {
+					i = interpStart
 				}
-				i = endInterp
 				continue
 			}
 		}
@@ -271,6 +274,22 @@ func scanVueScriptBlocks(src []byte) []vueScriptBlock {
 					templateDepth++
 				}
 				i = endPos
+				continue
+			}
+			if matchTagPrefixFold(src, pos, "<textarea") {
+				endPos, selfClosing, _, _, ok := parseHTMLOpenTag(src, pos+len("<textarea"))
+				if !ok {
+					break
+				}
+				if selfClosing {
+					i = endPos
+					continue
+				}
+				_, afterEnd, closed := findRawTextCloseTag(src, endPos, "textarea")
+				if !closed {
+					break
+				}
+				i = afterEnd
 				continue
 			}
 			// Advance past opening tag attributes safely when a tag name starts at pos+1.

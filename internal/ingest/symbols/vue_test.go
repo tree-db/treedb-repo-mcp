@@ -304,4 +304,24 @@ func TestExtract_Vue_InterpolationComparisonAndCustomBlock(t *testing.T) {
 			t.Fatalf("unexpected genuineFn: %+v", fn)
 		}
 	})
+
+	t.Run("v-pre lone braces and textarea raw text do not hide script", func(t *testing.T) {
+		src := strings.Join([]string{
+			`<template>`,                                       // 1
+			`  <div v-pre>{{</div>`,                            // 2
+			`  <textarea><template></textarea>`,                // 3
+			`</template>`,                                      // 4
+			`<script setup lang="ts">`,                         // 5
+			`export function afterVPre(): void {}`,             // 6
+			`</script>`,                                        // 7
+		}, "\n")
+		syms, err := Extract("", "src/VPre.vue", []byte(src))
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		fn := findSym(t, syms, "afterVPre")
+		if fn.StartLine != 6 || fn.EndLine != 6 {
+			t.Fatalf("unexpected afterVPre: %+v", fn)
+		}
+	})
 }
