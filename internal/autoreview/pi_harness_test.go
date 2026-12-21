@@ -1058,6 +1058,20 @@ sleep 5
 		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for same-tool mixed result, got: %v", err)
 	}
 
+	// Earlier successful TreeDB call (no tool error) followed by an explicit outage summary
+	// must fail loudly unless a subsequent TreeDB call establishes recovery.
+	outageAfterSuccess := []byte(strings.Join([]string{
+		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"I could not access TreeDB MCP, so I could not verify the changes.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+	}, "\n"))
+	if _, err := ParseRunnerOutput(outageAfterSuccess); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for outage summary after earlier success, got: %v", err)
+	}
+	if _, err := extractRawRunnerEnvelope(outageAfterSuccess); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for outage summary after earlier success, got: %v", err)
+	}
+
 	// Legitimate zero-tool review summary describing code ("registers no MCP tools") must pass.
 	legitZeroToolSummary := []byte(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"The fallback registers no MCP tools when configuration is empty.\",\"findings\":[]}"}],"stopReason":"stop"}}`)
 	if lOut, err := ParseRunnerOutput(legitZeroToolSummary); err != nil || !strings.Contains(lOut.Summary, "no MCP tools") {
@@ -1234,6 +1248,12 @@ func TestIsRetryableInfraError(t *testing.T) {
 	}
 	if IsRetryableInfraError(&os.PathError{Op: "open", Path: "/tmp/other.txt", Err: os.ErrNotExist}) {
 		t.Error("expected non-exec *os.PathError ErrNotExist to stay non-retryable")
+	}
+	if !IsRetryableInfraError(errors.New("fetch PR #1: The requested URL returned error: 503")) {
+		t.Error("expected git HTTP 503 error to be retryable")
+	}
+	if IsRetryableInfraError(errors.New("fetch PR #1: The requested URL returned error: 404")) {
+		t.Error("expected git HTTP 404 error to stay non-retryable")
 	}
 	if !IsRetryableInfraError(&GitHubAPIError{StatusCode: 403, IsRateLimited: true, Message: "forbidden"}) {
 		t.Error("expected header-classified HTTP 403 GitHubAPIError with IsRateLimited=true to be retryable")

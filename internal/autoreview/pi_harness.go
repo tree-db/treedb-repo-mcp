@@ -787,9 +787,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with no subsequent successful treedb tool call", ErrRetryableRunner)
 	}
-	if sawStructuredOutageSummary && tel.TreeDBToolSuccessCount == 0 {
+	if sawStructuredOutageSummary {
 		tel.ConfirmedFailure = true
-		return tel, true, fmt.Errorf("%w: pi summary reported MCP tools unavailable with 0 successful treedb tool calls", ErrRetryableRunner)
+		return tel, true, fmt.Errorf("%w: pi summary reported MCP tools unavailable with no subsequent successful treedb tool call", ErrRetryableRunner)
 	}
 	if tel.TreeDBToolSuccessCount == 0 && textLooksUnstructuredMCPOutage(tel.LastAssistantText) {
 		tel.ConfirmedFailure = true
@@ -1106,6 +1106,8 @@ func decodePiUsageObject(data []byte) (input, output, cacheRead, cacheWrite, rea
 	return input, output, cacheRead, cacheWrite, reasoning
 }
 
+var gitRetryableHTTPRe = regexp.MustCompile(`\bthe requested url returned error:\s*(?:429|500|502|503|504)\b`)
+
 // IsRetryableInfraError reports whether err represents a transient runner,
 // MCP, network, timeout, or missing-binary failure eligible for bounded retry.
 func IsRetryableInfraError(err error) bool {
@@ -1124,6 +1126,9 @@ func IsRetryableInfraError(err error) bool {
 		return true
 	}
 	low := strings.ToLower(err.Error())
+	if gitRetryableHTTPRe.MatchString(low) {
+		return true
+	}
 	if strings.Contains(low, "fork/exec ") && strings.Contains(low, "no such file or directory") {
 		return true
 	}
