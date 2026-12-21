@@ -382,7 +382,7 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 			profile = treedb.ProfileCommandWALDurable
 			if !cfg.Embedding.Enabled() && hasPersisted && string(persisted) == string(treedb.ProfileNoWALFast) {
 				profile = treedb.ProfileNoWALFast
-			} else if !cfg.Embedding.Enabled() && cfg.EnableESCompat && cfg.EnableESWrite {
+			} else if !hasPersisted && !cfg.Embedding.Enabled() && cfg.EnableESCompat && cfg.EnableESWrite {
 				// Dynamic ES scalar/range catalog indexes (PUT /_mapping -> CreateIndex)
 				// are rejected under command_wal_v2 until tree-db/treedb#860 lands.
 				profile = treedb.ProfileNoWALFast
