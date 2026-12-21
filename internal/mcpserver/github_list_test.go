@@ -1081,3 +1081,138 @@ func TestMCPListGitHubOpenNoSyncControllerAndPostRefreshStaleNotes(t *testing.T)
 		t.Fatalf("did not expect stale note for freshly refreshed snissn/multi-a, got notes=%v", multiResp.Notes)
 	}
 }
+
+type fakeGHDisabledCtrl struct {
+	fakeGHRefreshCtrl
+	allowed bool
+}
+
+func (f *fakeGHDisabledCtrl) GitHubSyncAllowed() bool {
+	return f.allowed
+}
+
+func TestMCPListGitHubOpenDisableGitHubNoteAndNoFalseRefresh(t *testing.T) {
+	// Part A: real MultiDaemon with disable_github = true (matches live host185 #651 repro).
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# Frontier\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	disableGH := true
+	disableWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:  "tree-db/frontier-math",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		Defaults:     config.RepoSettings{DisableGitHub: &disableGH, DisableWatch: &disableWatch},
+		Repos: []config.RepoEntry{{
+			Name:       "tree-db/frontier-math",
+			GitHubRepo: "tree-db/frontier-math",
+			Path:       repoDir,
+			DataDir:    filepath.Join(tmp, "repo-db"),
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	srv, err := NewMultiFromDaemon(md)
+	if err != nil {
+		t.Fatalf("NewMultiFromDaemon: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{name: "without max_age_sec", args: map[string]any{"repo": "tree-db/frontier-math"}},
+		{name: "with max_age_sec", args: map[string]any{"repo": "tree-db/frontier-math", "max_age_sec": 60}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			txt, isErr := callToolJSON(t, srv, "list_github_open", tc.args)
+			if isErr {
+				t.Fatalf("list_github_open error: %s", txt)
+			}
+			var resp search.GitHubOpenResponse
+			if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if resp.Refreshed {
+				t.Fatalf("expected refreshed=false when disable_github=true, got %+v", resp)
+			}
+			joined := strings.Join(resp.Notes, "\n")
+			if !strings.Contains(joined, "disable_github = true") {
+				t.Fatalf("expected explicit disable_github = true note, got %v", resp.Notes)
+			}
+			if strings.Contains(joined, "github cache still unsynced") {
+				t.Fatalf("did not expect misleading unsynced note when disable_github=true, got %v", resp.Notes)
+			}
+		})
+	}
+
+	// Part B: multi-repo fan-out skips TriggerSync on disabled target while refreshing enabled target.
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	stEnabled := openSeededGHStore(t, "org/enabled", time.Now().UTC().Add(-120*time.Second), []ingest.GitHubItem{{
+		Kind:      "issue",
+		NodeID:    "EN_1",
+		Number:    1,
+		Title:     "Enabled issue",
+		Body:      "Body",
+		State:     "open",
+		Author:    "alice",
+		CreatedAt: base,
+		UpdatedAt: base,
+	}})
+	stDisabled := openSeededGHStore(t, "org/disabled", time.Time{}, nil)
+	ctrlEnabled := &fakeGHRefreshCtrl{
+		onSync: func(context.Context) error {
+			return stEnabled.PutSyncState("github", store.SyncStateRecord{
+				SchemaVersion: store.SchemaVersion,
+				GitHubRepo:    "org/enabled",
+				IssuesCount:   1,
+				SyncedAt:      time.Now().UTC(),
+			})
+		},
+	}
+	ctrlDisabled := &fakeGHDisabledCtrl{allowed: false}
+	multiSrv, err := NewMulti([]RepoTarget{
+		{Name: "org/enabled", Store: stEnabled, Ctrl: ctrlEnabled},
+		{Name: "org/disabled", Store: stDisabled, Ctrl: ctrlDisabled},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+	txt, isErr := callToolJSON(t, multiSrv, "list_github_open", map[string]any{"max_age_sec": 30})
+	if isErr {
+		t.Fatalf("multi list_github_open error: %s", txt)
+	}
+	var multiResp search.GitHubOpenResponse
+	if err := json.Unmarshal([]byte(txt), &multiResp); err != nil {
+		t.Fatal(err)
+	}
+	if ctrlEnabled.calls.Load() != 1 {
+		t.Fatalf("expected enabled repo refreshed once, got %d", ctrlEnabled.calls.Load())
+	}
+	if ctrlDisabled.calls.Load() != 0 {
+		t.Fatalf("expected disabled repo TriggerSync skipped, got %d calls", ctrlDisabled.calls.Load())
+	}
+	joined := strings.Join(multiResp.Notes, "\n")
+	if !strings.Contains(joined, "[org/disabled] github polling/indexing is disabled (disable_github = true)") {
+		t.Fatalf("expected prefixed disable_github note, got %v", multiResp.Notes)
+	}
+	if strings.Contains(joined, "github cache still unsynced") {
+		t.Fatalf("did not expect misleading unsynced note for disabled repo, got %v", multiResp.Notes)
+	}
+}

@@ -2854,6 +2854,22 @@ func CompactStorageDebtBytes(d backenddb.CompactStorageDebt) int64 {
 	return total
 }
 
+// UnknownColumnSegmentInfo describes one unknown column-asset segment returned
+// by a detailed ColumnAssetGC dry-run reachability plan.
+type UnknownColumnSegmentInfo struct {
+	FileID       uint32 `json:"file_id,omitempty"`
+	Path         string `json:"path,omitempty"`
+	UnknownBytes int64  `json:"unknown_bytes,omitempty"`
+}
+
+// IncompleteColumnReachabilityDetail describes one collection whose dry-run
+// ColumnAssetGC reachability plan was incomplete.
+type IncompleteColumnReachabilityDetail struct {
+	Collection      string                     `json:"collection"`
+	UnknownSegments int                        `json:"unknown_segments,omitempty"`
+	Segments        []UnknownColumnSegmentInfo `json:"segments,omitempty"`
+}
+
 // StorageHygieneSnapshot captures live on-disk size breakdown, column-asset
 // segment health, and TreeDB CompactStoragePlan debt for one Store.
 type StorageHygieneSnapshot struct {
@@ -2869,6 +2885,7 @@ type StorageHygieneSnapshot struct {
 	ReclaimableColumnBytes       int64                                              `json:"reclaimable_column_bytes"`
 	UnknownColumnSegments        int                                                `json:"unknown_column_segments,omitempty"`
 	IncompleteColumnReachability int                                                `json:"incomplete_column_reachability,omitempty"`
+	IncompleteColumnDetails      []IncompleteColumnReachabilityDetail               `json:"incomplete_column_details,omitempty"`
 	HasCompactPlan               bool                                               `json:"has_compact_plan"`
 	HasCompactDebt               bool                                               `json:"has_compact_debt,omitempty"`
 	CompactPlanMetadataFastPath  bool                                               `json:"compact_plan_metadata_fast_path,omitempty"`
@@ -2979,6 +2996,37 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 		snap.UnknownColumnSegments += dry.Plan.Segments.Unknown
 		if !dry.Plan.Complete {
 			snap.IncompleteColumnReachability++
+			detail := IncompleteColumnReachabilityDetail{
+				Collection:      col.Meta().Name,
+				UnknownSegments: dry.Plan.Segments.Unknown,
+			}
+			if dry.Plan.Segments.Unknown > 0 && ctx.Err() == nil {
+				if detailed, dErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true, SegmentDetails: true}); dErr == nil {
+					const maxUnknownSegmentDetails = 32
+					var segs []UnknownColumnSegmentInfo
+					for _, entry := range detailed.Plan.SegmentEntries {
+						if entry.Status != collections.ColumnAssetReachabilitySegmentUnknown {
+							continue
+						}
+						segs = append(segs, UnknownColumnSegmentInfo{
+							FileID:       entry.FileID,
+							Path:         entry.Path,
+							UnknownBytes: entry.UnknownBytes,
+						})
+					}
+					sort.Slice(segs, func(i, j int) bool {
+						if segs[i].Path != segs[j].Path {
+							return segs[i].Path < segs[j].Path
+						}
+						return segs[i].FileID < segs[j].FileID
+					})
+					if len(segs) > maxUnknownSegmentDetails {
+						segs = segs[:maxUnknownSegmentDetails]
+					}
+					detail.Segments = segs
+				}
+			}
+			snap.IncompleteColumnDetails = append(snap.IncompleteColumnDetails, detail)
 		}
 	}
 

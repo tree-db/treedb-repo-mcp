@@ -353,6 +353,7 @@ type DBStorageHygiene struct {
 	ReclaimableColumnBytes       int64                                              `json:"reclaimable_column_bytes"`
 	UnknownColumnSegments        int                                                `json:"unknown_column_segments,omitempty"`
 	IncompleteColumnReachability int                                                `json:"incomplete_column_reachability,omitempty"`
+	IncompleteColumnDetails      []store.IncompleteColumnReachabilityDetail         `json:"incomplete_column_details,omitempty"`
 	HasCompactPlan               bool                                               `json:"has_compact_plan,omitempty"`
 	CompactPlanMetadataFastPath  bool                                               `json:"compact_plan_metadata_fast_path,omitempty"`
 	HasColumnAssetGC             bool                                               `json:"has_column_asset_gc,omitempty"`
@@ -595,6 +596,67 @@ func formatBytesMiB(n int64) string {
 	return fmt.Sprintf("%d B", n)
 }
 
+func formatIncompleteColumnDetails(details []store.IncompleteColumnReachabilityDetail) string {
+	if len(details) == 0 {
+		return ""
+	}
+	sorted := make([]store.IncompleteColumnReachabilityDetail, len(details))
+	copy(sorted, details)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].Collection < sorted[j].Collection
+	})
+
+	const maxShownSegs = 8
+	parts := make([]string, 0, len(sorted))
+	for _, d := range sorted {
+		col := strings.TrimSpace(d.Collection)
+		if col == "" {
+			col = "<unknown>"
+		}
+		if len(d.Segments) == 0 {
+			if d.UnknownSegments > 0 {
+				parts = append(parts, fmt.Sprintf("%s (%d unknown)", col, d.UnknownSegments))
+			} else {
+				parts = append(parts, col)
+			}
+			continue
+		}
+		labels := make([]string, 0, len(d.Segments))
+		for _, seg := range d.Segments {
+			switch {
+			case strings.TrimSpace(seg.Path) != "":
+				labels = append(labels, seg.Path)
+			case seg.FileID > 0:
+				labels = append(labels, fmt.Sprintf("id=%d", seg.FileID))
+			}
+		}
+		if len(labels) == 0 {
+			if d.UnknownSegments > 0 {
+				parts = append(parts, fmt.Sprintf("%s (%d unknown)", col, d.UnknownSegments))
+			} else {
+				parts = append(parts, col)
+			}
+			continue
+		}
+		sort.Strings(labels)
+		totalCount := len(labels)
+		if d.UnknownSegments > totalCount {
+			totalCount = d.UnknownSegments
+		}
+		if len(labels) > maxShownSegs {
+			rem := totalCount - maxShownSegs
+			labels = append(labels[:maxShownSegs], fmt.Sprintf("+%d more", rem))
+		} else if totalCount > len(labels) {
+			labels = append(labels, fmt.Sprintf("+%d more", totalCount-len(labels)))
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", col, strings.Join(labels, ", ")))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " [" + strings.Join(parts, "; ") + "]"
+}
+
 func evaluateDBStorageWarnings(db *DBStorageHygiene) {
 	if db == nil {
 		return
@@ -660,12 +722,13 @@ func evaluateDBStorageWarnings(db *DBStorageHygiene) {
 
 	if db.UnknownColumnSegments > 0 || db.IncompleteColumnReachability > 0 {
 		count := db.UnknownColumnSegments
+		detailSuffix := formatIncompleteColumnDetails(db.IncompleteColumnDetails)
 		var msg string
 		if db.UnknownColumnSegments > 0 {
-			msg = fmt.Sprintf("%s: column_assets reachability incomplete across %d collection(s) (%d unknown segment(s)); ColumnAssetGC is fail-closed until evacuated", db.Target, db.IncompleteColumnReachability, db.UnknownColumnSegments)
+			msg = fmt.Sprintf("%s: column_assets reachability incomplete across %d collection(s) (%d unknown segment(s))%s; ColumnAssetGC is fail-closed until evacuated", db.Target, db.IncompleteColumnReachability, db.UnknownColumnSegments, detailSuffix)
 		} else {
 			count = db.IncompleteColumnReachability
-			msg = fmt.Sprintf("%s: column_assets reachability incomplete across %d collection(s) (missing/uncertain/out-of-bounds refs or unconvertible pins); ColumnAssetGC is fail-closed", db.Target, db.IncompleteColumnReachability)
+			msg = fmt.Sprintf("%s: column_assets reachability incomplete across %d collection(s) (missing/uncertain/out-of-bounds refs or unconvertible pins)%s; ColumnAssetGC is fail-closed", db.Target, db.IncompleteColumnReachability, detailSuffix)
 		}
 		db.Warnings = append(db.Warnings, StorageWarning{
 			Target:   db.Target,
@@ -923,6 +986,7 @@ func InspectStorageHygieneSnapshot(ctx context.Context, target string, snap stor
 		ReclaimableColumnBytes:       snap.ReclaimableColumnBytes,
 		UnknownColumnSegments:        snap.UnknownColumnSegments,
 		IncompleteColumnReachability: snap.IncompleteColumnReachability,
+		IncompleteColumnDetails:      snap.IncompleteColumnDetails,
 		HasCompactPlan:               snap.HasCompactPlan && snap.CompactPlanError == "",
 		CompactPlanMetadataFastPath:  snap.CompactPlanMetadataFastPath,
 		HasColumnAssetGC:             snap.ScanError == "" && snap.ColumnAssetGCError == "" && (snap.HasCompactPlan || snap.CompactPlanError != ""),

@@ -340,6 +340,88 @@ func TestEvaluateDBStorageWarnings_CriticalOnIncompleteColumnReachability(t *tes
 	}
 }
 
+func TestEvaluateDBStorageWarnings_ColumnReachabilityIncludesCollectionAndSegmentDetails(t *testing.T) {
+	// Case 1: unknown segment with full path and FileID-only fallback, sorted by collection.
+	db := DBStorageHygiene{
+		Target:                       "tree-db/treedb",
+		DBDir:                        "/tmp/treedb/treedb",
+		UnknownColumnSegments:        2,
+		IncompleteColumnReachability: 2,
+		IncompleteColumnDetails: []store.IncompleteColumnReachabilityDetail{
+			{
+				Collection:      "gh_items",
+				UnknownSegments: 1,
+				Segments: []store.UnknownColumnSegmentInfo{
+					{FileID: 7, UnknownBytes: 128},
+				},
+			},
+			{
+				Collection:      "agent_memories",
+				UnknownSegments: 1,
+				Segments: []store.UnknownColumnSegmentInfo{
+					{FileID: 1, Path: "/tmp/treedb/treedb/column_assets/segment-000001.tca", UnknownBytes: 64},
+				},
+			},
+		},
+	}
+	evaluateDBStorageWarnings(&db)
+	var msg string
+	for _, w := range db.Warnings {
+		if w.Kind == "column_reachability_incomplete" {
+			msg = w.Message
+		}
+	}
+	wantSub := "[agent_memories: /tmp/treedb/treedb/column_assets/segment-000001.tca; gh_items: id=7]"
+	if !strings.Contains(msg, wantSub) {
+		t.Fatalf("warning message %q missing expected detail %q", msg, wantSub)
+	}
+
+	// Case 2: truncation when > 8 unknown segments exist in one collection.
+	segs := make([]store.UnknownColumnSegmentInfo, 10)
+	for i := range segs {
+		segs[i] = store.UnknownColumnSegmentInfo{FileID: uint32(i + 1)}
+	}
+	dbMany := DBStorageHygiene{
+		Target:                       "tree-db/many",
+		DBDir:                        "/tmp/many/treedb",
+		UnknownColumnSegments:        10,
+		IncompleteColumnReachability: 1,
+		IncompleteColumnDetails: []store.IncompleteColumnReachabilityDetail{
+			{Collection: "repo_chunks", UnknownSegments: 10, Segments: segs},
+		},
+	}
+	evaluateDBStorageWarnings(&dbMany)
+	msg = ""
+	for _, w := range dbMany.Warnings {
+		if w.Kind == "column_reachability_incomplete" {
+			msg = w.Message
+		}
+	}
+	if !strings.Contains(msg, "repo_chunks:") || !strings.Contains(msg, "+2 more") {
+		t.Fatalf("expected truncated detail for 10 segments, got %q", msg)
+	}
+
+	// Case 3: incomplete reachability without unknown segments still names collection.
+	snap := store.StorageHygieneSnapshot{
+		DataDir:                      t.TempDir(),
+		DBDir:                        filepath.Join(t.TempDir(), "db"),
+		IncompleteColumnReachability: 1,
+		IncompleteColumnDetails: []store.IncompleteColumnReachabilityDetail{
+			{Collection: "gh_comments"},
+		},
+	}
+	rep := InspectStorageHygieneSnapshot(context.Background(), "org/repo", snap)
+	msg = ""
+	for _, w := range rep.Warnings {
+		if w.Kind == "column_reachability_incomplete" {
+			msg = w.Message
+		}
+	}
+	if !strings.Contains(msg, "[gh_comments]") {
+		t.Fatalf("expected collection name propagated via InspectStorageHygieneSnapshot, got %q", msg)
+	}
+}
+
 func TestInspectStorageHygieneSnapshot_PreservesScanErrorAndPartialSizes(t *testing.T) {
 	tmp := t.TempDir()
 	snap := store.StorageHygieneSnapshot{
