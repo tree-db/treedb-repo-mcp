@@ -728,6 +728,20 @@ def build_backend_invocation(
 
 
 MAX_TOKEN_COUNT = 10**12  # Safe upper bound well below float64 exact integer precision (2**53) and pricing overflow.
+_MAX_SAFE_JSON_INT_DIGITS = 4000  # Stay below Python 3.11+ default 4300-digit int conversion limit.
+
+
+def _parse_json_int(raw: str) -> Any:
+    stripped = raw.lstrip("-").lstrip("0") or "0"
+    if len(stripped) > _MAX_SAFE_JSON_INT_DIGITS:
+        # Preserve oversized unquoted integers as strings so `_parse_optional_token_counter`
+        # treats them as invalid/unknown usage instead of raising ValueError inside json.loads.
+        return raw
+    return int(raw)
+
+
+def _loads_backend_json(text: str) -> Any:
+    return json.loads(text, parse_int=_parse_json_int)
 
 
 def _parse_nonneg_int(val: Any, *, max_value: int | None = MAX_TOKEN_COUNT) -> int | None:
@@ -830,7 +844,7 @@ def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
     outer: dict[str, Any] | None = None
     if len(lines) == 1:
         try:
-            obj = json.loads(lines[0])
+            obj = _loads_backend_json(lines[0])
             if isinstance(obj, dict):
                 outer = obj.get("result") if obj.get("event") == "result" and isinstance(obj.get("result"), dict) else obj
         except json.JSONDecodeError as exc:
@@ -849,7 +863,7 @@ def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
     else:
         for ln in lines:
             try:
-                ev = json.loads(ln)
+                ev = _loads_backend_json(ln)
             except json.JSONDecodeError:
                 continue
             if not isinstance(ev, dict):
@@ -969,7 +983,7 @@ def _parse_claude_output(stdout: str, wall: float) -> dict[str, Any]:
     outer: dict[str, Any] | None = None
     if len(lines) == 1:
         try:
-            obj = json.loads(lines[0])
+            obj = _loads_backend_json(lines[0])
             if isinstance(obj, dict):
                 outer = obj
         except json.JSONDecodeError as exc:
@@ -988,7 +1002,7 @@ def _parse_claude_output(stdout: str, wall: float) -> dict[str, Any]:
     else:
         for ln in lines:
             try:
-                ev = json.loads(ln)
+                ev = _loads_backend_json(ln)
             except json.JSONDecodeError:
                 continue
             if not isinstance(ev, dict):
@@ -1100,7 +1114,7 @@ def _parse_codex_output(stdout: str, wall: float) -> dict[str, Any]:
 
     for ln in lines:
         try:
-            ev = json.loads(ln)
+            ev = _loads_backend_json(ln)
         except json.JSONDecodeError:
             continue
         if not isinstance(ev, dict):

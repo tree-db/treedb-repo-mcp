@@ -4831,6 +4831,23 @@ class TestQualifyModelsScorecard(unittest.TestCase):
         )
         self.assertEqual(matched_explicit_bug_vs_test, set())
 
+    def test_trial_identity_tuple_includes_backend(self) -> None:
+        base = {
+            "model": "gpt-6.3-astra",
+            "reasoning_effort": "medium",
+            "arm": "arm4_treedb_review_v2",
+            "task_id": "t1",
+            "prompt_fp": "pfp1",
+            "runner_bin": "codex",
+            "treedb_bin_fp": "bfp1",
+        }
+        a = dict(base, backend="codex")
+        b = dict(base, backend="codex-alpha")
+        self.assertNotEqual(qm._trial_identity_tuple(a), qm._trial_identity_tuple(b))
+        active_by_slot = qm._build_active_identities_by_slot([b], set())
+        self.assertFalse(qm._can_restore_superseded_ok(a, active_by_slot))
+        self.assertTrue(qm._can_restore_superseded_ok(dict(b), active_by_slot))
+
 
 if __name__ == "__main__":
     unittest.main()
