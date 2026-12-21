@@ -636,7 +636,7 @@ func TestTraceQuery_BackfillsLegacyMissingStartNsDesc(t *testing.T) {
 	}
 
 	// Reopen: OpenTraceStore must backfill start_ns_desc for pre-existing legacy docs.
-	reopened, err := OpenTraceStore(dir, TraceStoreOptions{})
+	reopened, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})
 	if err != nil {
 		t.Fatalf("OpenTraceStore reopen: %v", err)
 	}
@@ -680,7 +680,7 @@ func TestTraceQuery_BackfillsLegacyMissingStartNsDesc(t *testing.T) {
 	if err := reopened.Close(); err != nil {
 		t.Fatalf("Close reopened: %v", err)
 	}
-	reopened2, err := OpenTraceStore(dir, TraceStoreOptions{})
+	reopened2, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})
 	if err != nil {
 		t.Fatalf("OpenTraceStore second reopen: %v", err)
 	}

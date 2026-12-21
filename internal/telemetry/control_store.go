@@ -260,7 +260,15 @@ func OpenControlStore(dir string) (*ControlStore, error) {
 	if err := os.MkdirAll(dbDir, 0o755); err != nil {
 		return nil, fmt.Errorf("telemetry: create dir: %w", err)
 	}
-	opts := buildControlStoreTreeDBOptions(dbDir)
+	persisted, hasPersisted, err := backenddb.LoadPersistedDurabilityProfile(dbDir)
+	if err != nil {
+		return nil, fmt.Errorf("telemetry: load durability profile %q: %w", dbDir, err)
+	}
+	profile := treedb.ProfileCommandWALDurable
+	if hasPersisted && string(persisted) == string(treedb.ProfileNoWALFast) {
+		profile = treedb.ProfileNoWALFast
+	}
+	opts := buildControlStoreTreeDBOptionsForProfile(profile, dbDir)
 
 	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
 	if err != nil {
@@ -292,7 +300,11 @@ func OpenControlStore(dir string) (*ControlStore, error) {
 }
 
 func buildControlStoreTreeDBOptions(dbDir string) treedb.Options {
-	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	return buildControlStoreTreeDBOptionsForProfile(treedb.ProfileCommandWALDurable, dbDir)
+}
+
+func buildControlStoreTreeDBOptionsForProfile(profile treedb.Profile, dbDir string) treedb.Options {
+	opts := treedb.OptionsForSemantic(profile, dbDir)
 	opts.IndexOuterLeavesInValueLog = true
 	opts.ValueLog.PointerThreshold = 512
 	return opts

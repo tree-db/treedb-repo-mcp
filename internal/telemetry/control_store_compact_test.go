@@ -883,7 +883,7 @@ func TestControlStore_CompactIfNeeded_SettlesRetiringFallbackLeafGeneration(t *t
 
 func TestOpenControlStore_EnablesTreeDBSelfMaintenance(t *testing.T) {
 	dbDir := t.TempDir()
-	defaults := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	defaults := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, dbDir)
 	opts := buildControlStoreTreeDBOptions(dbDir)
 	if opts.BackgroundCheckpointInterval != defaults.BackgroundCheckpointInterval {
 		t.Fatalf("control-db BackgroundCheckpointInterval = %v, want profile default %v", opts.BackgroundCheckpointInterval, defaults.BackgroundCheckpointInterval)
@@ -934,11 +934,17 @@ func TestOpenControlStore_EnablesTreeDBSelfMaintenance(t *testing.T) {
 		t.Fatalf("treedb.bg_storage_compact.enabled = %q, want %q", snap["treedb.bg_storage_compact.enabled"], "true")
 	}
 
-	cs, err := OpenControlStore(t.TempDir())
+	csDir := t.TempDir()
+	cs, err := OpenControlStore(csDir)
 	if err != nil {
 		t.Fatalf("OpenControlStore: %v", err)
 	}
 	defer func() { _ = cs.Close() }()
+
+	persisted, hasPersisted, err := backenddb.LoadPersistedDurabilityProfile(filepath.Join(csDir, "db"))
+	if err != nil || !hasPersisted || string(persisted) != string(treedb.ProfileCommandWALDurable) {
+		t.Fatalf("control-db persisted profile = %q (ok=%v err=%v), want %q", persisted, hasPersisted, err, treedb.ProfileCommandWALDurable)
+	}
 
 	bgStats := store.ExtractBGCompactStats(cs.backend)
 	if bgStats["treedb.bg_storage_compact.enabled"] != "true" {

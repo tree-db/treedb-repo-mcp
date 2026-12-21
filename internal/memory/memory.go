@@ -1711,7 +1711,17 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 						hOpts.ScalarFilter = f
 						hOpts.ScalarFilterStrategy = doccodec.HybridScalarFilterStrategy(s.store.AgentMemories)
 					}
-					hResp, err := s.store.AgentMemories.SearchHybrid(hOpts)
+					var hResp collections.HybridSearchResponse
+					var err error
+					for attempt := 0; attempt < 3; attempt++ {
+						if err := ctx.Err(); err != nil {
+							return RecallResponse{}, err
+						}
+						hResp, err = s.store.AgentMemories.SearchHybrid(hOpts)
+						if err == nil || !errors.Is(err, collections.ErrHybridSearchStaleIndex) {
+							break
+						}
+					}
 					if err != nil {
 						return RecallResponse{}, fmt.Errorf("search agent_memories: %w", err)
 					}

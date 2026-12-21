@@ -394,7 +394,7 @@ func TestMaintainPurgesOversizedDocMapBlockTombstones(t *testing.T) {
 	}()
 
 	if st.HasEmbedder() {
-		t.Fatalf("expected lexical-only ProfileNoWALFast store without embedder")
+		t.Fatalf("expected lexical-only store without embedder")
 	}
 
 	const (
@@ -1302,6 +1302,49 @@ func TestDurabilityProfileExplicitCommandWALDurableAndValidation(t *testing.T) {
 		_ = stBad.Close()
 		t.Fatalf("expected error for no_wal_fast with embeddings enabled")
 	}
+
+	// 6. Auto defaults fresh lexical-only stores to ProfileCommandWALDurable.
+	cfgDefault := cfg
+	cfgDefault.DataDir = filepath.Join(t.TempDir(), "data-auto-default-wal")
+	cfgDefault.DurabilityProfile = config.DurabilityProfileAuto
+	stDefault, err := store.Open(cfgDefault, false)
+	if err != nil {
+		t.Fatalf("open auto default lexical store: %v", err)
+	}
+	persistedDefault, okDefault, err := backenddb.LoadPersistedDurabilityProfile(cfgDefault.DBDir())
+	if err != nil || !okDefault || string(persistedDefault) != string(treedb.ProfileCommandWALDurable) {
+		_ = stDefault.Close()
+		t.Fatalf("expected auto default to persist ProfileCommandWALDurable, got profile=%q ok=%v err=%v", persistedDefault, okDefault, err)
+	}
+	if err := stDefault.Close(); err != nil {
+		t.Fatalf("close auto default store: %v", err)
+	}
+
+	// 7. Reopening a persisted ProfileNoWALFast lexical-only store with auto preserves ProfileNoWALFast.
+	cfgLegacy := cfg
+	cfgLegacy.DataDir = filepath.Join(t.TempDir(), "data-legacy-nowal")
+	cfgLegacy.DurabilityProfile = config.DurabilityProfileNoWALFast
+	stLegacy, err := store.Open(cfgLegacy, false)
+	if err != nil {
+		t.Fatalf("open explicit no_wal_fast store: %v", err)
+	}
+	if err := stLegacy.Close(); err != nil {
+		t.Fatalf("close explicit no_wal_fast store: %v", err)
+	}
+	cfgLegacyAuto := cfgLegacy
+	cfgLegacyAuto.DurabilityProfile = config.DurabilityProfileAuto
+	stLegacyAuto, err := store.Open(cfgLegacyAuto, false)
+	if err != nil {
+		t.Fatalf("reopen persisted no_wal_fast store with auto: %v", err)
+	}
+	persistedLegacy, okLegacy, err := backenddb.LoadPersistedDurabilityProfile(cfgLegacy.DBDir())
+	if err != nil || !okLegacy || string(persistedLegacy) != string(treedb.ProfileNoWALFast) {
+		_ = stLegacyAuto.Close()
+		t.Fatalf("expected auto reopen to preserve ProfileNoWALFast, got profile=%q ok=%v err=%v", persistedLegacy, okLegacy, err)
+	}
+	if err := stLegacyAuto.Close(); err != nil {
+		t.Fatalf("close reopened legacy no_wal_fast store: %v", err)
+	}
 }
 
 func allGoroutineStacks() string {
@@ -1550,6 +1593,9 @@ func Helper() {}
 	}
 	cfg.DataDir = filepath.Join(t.TempDir(), "data-edges-v1-v2")
 	cfg.DisableGitHub = true
+	// Use explicit no_wal_fast because step 2 mutates catalog indexes via
+	// DropAllIndexes to synthesize a legacy v1 repo_edges schema.
+	cfg.DurabilityProfile = config.DurabilityProfileNoWALFast
 
 	// 1. Create store, verify ColRepoEdges is registered in CollectionName, and sync once.
 	st, err := store.Open(cfg, false)
