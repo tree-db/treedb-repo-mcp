@@ -460,6 +460,17 @@ func TestParseFindingDelta(t *testing.T) {
 		}
 	})
 
+	t.Run("trailing unrelated json after valid delta still accepted", func(t *testing.T) {
+		raw := []byte(`{"review_confirmed":true} Trailing: {"note":"ignore","add":"none"}`)
+		d, err := ParseFindingDelta(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !d.ReviewConfirmed || !d.IsEmpty() {
+			t.Fatalf("unexpected delta with trailing unrelated json: %+v", d)
+		}
+	})
+
 	t.Run("trailing prose mentioning review_confirmed without colon", func(t *testing.T) {
 		raw := []byte(`{"review_confirmed":true}` + "\nNote: \"review_confirmed\" is set.")
 		d, err := ParseFindingDelta(raw)
@@ -522,6 +533,9 @@ func TestParseFindingDelta(t *testing.T) {
 			{"truncated final delta after valid example", `Example: {"review_confirmed":true} Final: {"review_confirmed":false,"remove":[{"id":"f1"`},
 			{"truncated final delta after valid fenced example", "Example:\n```json\n{\"review_confirmed\":true}\n```\nFinal: {\"review_confirmed\":false,"},
 			{"truncated escaped-key final delta after valid example", `Example: {"review_confirmed":true} Final: {"review\u005fconfirmed":false,`},
+			{"truncated unfenced final delta before review_confirmed", `Example: {"review_confirmed":true} Final: {"remove":[{"id":"f1"}],`},
+			{"truncated fenced final delta before review_confirmed", "Example:\n```json\n{\"review_confirmed\":true}\n```\nFinal:\n```json\n{\"add\":[{\"path\":\"a.go\",\"line\":1}],\n```"},
+			{"truncated unfenced final delta after add colon", `Example: {"review_confirmed":true} Final: {"add":`},
 			{"fenced multi-element array", "```json\n[{\"remove\":[{\"id\":\"f1\"}],\"review_confirmed\":false},{\"review_confirmed\":true}]\n```"},
 			{"prose-wrapped array", `Result: [{"remove":[{"id":"f1"}],"review_confirmed":false},{"review_confirmed":true}] done`},
 			{"prose-wrapped array followed by unrelated arrays", `Result: [{"review_confirmed":true,"remove":[{"id":"f1"}]}] ` + strings.Repeat(`[] `, 40)},

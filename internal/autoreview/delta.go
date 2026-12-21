@@ -865,14 +865,24 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 }
 
 func hasTrailingDeltaKey(tail []byte) bool {
-	for _, needle := range [][]byte{[]byte(`"review_confirmed"`), []byte(`"review\u005fconfirmed"`)} {
-		for pos := 0; pos <= len(tail)-len(needle); {
-			rel := bytes.Index(tail[pos:], needle)
+	specs := []struct {
+		needle       []byte
+		requireArray bool
+	}{
+		{needle: []byte(`"review_confirmed"`)},
+		{needle: []byte(`"review\u005fconfirmed"`)},
+		{needle: []byte(`"add"`), requireArray: true},
+		{needle: []byte(`"update"`), requireArray: true},
+		{needle: []byte(`"remove"`), requireArray: true},
+	}
+	for _, spec := range specs {
+		for pos := 0; pos <= len(tail)-len(spec.needle); {
+			rel := bytes.Index(tail[pos:], spec.needle)
 			if rel < 0 {
 				break
 			}
 			idx := pos + rel
-			pos = idx + len(needle)
+			pos = idx + len(spec.needle)
 			if idx > 0 && tail[idx-1] == '\\' {
 				continue
 			}
@@ -880,7 +890,17 @@ func hasTrailingDeltaKey(tail []byte) bool {
 			for j < len(tail) && (tail[j] == ' ' || tail[j] == '\t' || tail[j] == '\r' || tail[j] == '\n') {
 				j++
 			}
-			if j < len(tail) && tail[j] == ':' {
+			if j >= len(tail) || tail[j] != ':' {
+				continue
+			}
+			if !spec.requireArray {
+				return true
+			}
+			k := j + 1
+			for k < len(tail) && (tail[k] == ' ' || tail[k] == '\t' || tail[k] == '\r' || tail[k] == '\n') {
+				k++
+			}
+			if k == len(tail) || tail[k] == '[' {
 				return true
 			}
 		}
