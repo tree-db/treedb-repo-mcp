@@ -247,14 +247,19 @@ func runPiFollowUpRounds(
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return ReviewOutput{}, ctx.Err()
 			}
+			if tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes()); isPi && piErr != nil {
+				if !errors.Is(runCtx.Err(), context.DeadlineExceeded) ||
+					tel.MCPFailureReason != "" ||
+					tel.StopReason == "error" ||
+					tel.StopReason == "aborted" {
+					return ReviewOutput{}, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, piErr)
+				}
+			}
 			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 				if r.Logf != nil {
 					r.Logf("autoreview: pi follow-up round %d (%s) timed out; keeping accumulated findings", round, stage)
 				}
 				break
-			}
-			if structErr := extractPiStructuredFailure(stdout.buf.Bytes()); structErr != nil {
-				return ReviewOutput{}, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, structErr)
 			}
 			if r.Logf != nil {
 				r.Logf("autoreview: pi follow-up round %d (%s) exited %v; keeping accumulated findings", round, stage, runErr)
@@ -465,8 +470,8 @@ func detectPiMCPFailure(text string) string {
 var mcpOutageRegexes = []*regexp.Regexp{
 	regexp.MustCompile(`\bno\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\b`),
 	regexp.MustCompile(`\bwithout\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\b`),
-	regexp.MustCompile(`\b(?:treedb\s+)?mcp\s+(?:tools?|server)\b(?:\s+\w+){0,2}\s+(?:unavailable|not\s+available|unreachable|disconnected)\b`),
-	regexp.MustCompile(`\btreedb\s+mcp\b(?:\s+\w+){0,2}\s+(?:unavailable|not\s+available|unreachable|disconnected|failed\s+to\s+connect)\b`),
+	regexp.MustCompile(`\b(?:treedb\s+)?mcp(?:\s+(?:tools?|server))?(?:\s+\w+){0,2}\s+(?:unavailable|not\s+available|unreachable|disconnected)\b`),
+	regexp.MustCompile(`\btreedb\s+mcp\b(?:\s+\w+){0,2}\s+failed\s+to\s+connect\b`),
 	regexp.MustCompile(`\b(?:(?:unable|failed)\s+to|cannot|could\s+not)\s+(?:access|connect\s+to|reach)\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
 }
 

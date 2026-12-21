@@ -393,6 +393,8 @@ func TestParseRunnerOutput_PiJSON_TokensAndMCPFailures(t *testing.T) {
 		"I cannot access TreeDB MCP.",
 		"I could not reach the MCP server.",
 		"I could not connect to the TreeDB MCP server.",
+		"MCP was unavailable, so I could not verify the changes.",
+		"MCP is unreachable.",
 	} {
 		unavailStream := fmt.Sprintf(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%q}],"stopReason":"stop"}}`,
 			fmt.Sprintf(`{"summary":%q,"findings":[]}`, outageSummary))
@@ -672,6 +674,42 @@ esac
 	}
 	if len(hangOut.Findings) != 1 || hangOut.Findings[0].Path != "added.go" {
 		t.Fatalf("expected verified added.go finding after follow-up deadline, got: %+v", hangOut.Findings)
+	}
+
+	// Follow-up that emits a failed TreeDB MCP tool event and then hangs past deadline MUST fail loudly.
+	counter4 := filepath.Join(tmp, "calls4.txt")
+	fakePiFUMCPFail := filepath.Join(tmp, "fake-pi-fu-mcp-fail")
+	fuFailScript := fmt.Sprintf(`#!/bin/sh
+n=0
+if [ -f %q ]; then
+  n=$(cat %q)
+fi
+n=$((n + 1))
+echo "$n" > %q
+cat >/dev/null
+case "$n" in
+  1)
+    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Initial.\",\"findings\":[]}"}],"stopReason":"stop"}}'
+    ;;
+  2)
+    echo '{"type":"tool_execution_start","toolCallId":"tf","toolName":"mcp__treedb__get_file_context"}'
+    echo '{"type":"tool_execution_end","toolCallId":"tf","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"HTTP 503 Service Unavailable"}]}}'
+    sleep 5
+    ;;
+esac
+`, counter4, counter4, counter4)
+	if err := os.WriteFile(fakePiFUMCPFail, []byte(fuFailScript), 0o755); err != nil {
+		t.Fatalf("write fake-pi-fu-mcp-fail: %v", err)
+	}
+	rFUFail := &CLIRunner{
+		Runner:            config.AutoReviewRunnerPi,
+		Bin:               fakePiFUMCPFail,
+		MaxFollowupRounds: 1,
+		RealHome:          realHome,
+		Timeout:           300 * time.Millisecond,
+	}
+	if _, err := rFUFail.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 47}); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ErrRetryableRunner when follow-up emits MCP failure then times out, got: %v", err)
 	}
 }
 
