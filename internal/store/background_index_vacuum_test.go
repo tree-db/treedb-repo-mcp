@@ -12,12 +12,37 @@ import (
 )
 
 func TestBuildRWTreeDBOptionsBackgroundIndexVacuumInterval(t *testing.T) {
-	daemonOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, true, false)
-	if daemonOpts.BackgroundIndexVacuumInterval != 5*time.Minute {
-		t.Fatalf("daemon BackgroundIndexVacuumInterval = %v, want %v", daemonOpts.BackgroundIndexVacuumInterval, 5*time.Minute)
-	}
-	if daemonOpts.BackgroundStorageCompactionInterval != 0 {
-		t.Fatalf("daemon BackgroundStorageCompactionInterval = %v, want 0 (TreeDB default)", daemonOpts.BackgroundStorageCompactionInterval)
+	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable, treedb.ProfileNoWALFast} {
+		dbDir := t.TempDir()
+		defaults := treedb.OptionsForSemantic(profile, dbDir)
+		daemonOpts := buildRWTreeDBOptions(profile, dbDir, false, true, false)
+		if daemonOpts.BackgroundCheckpointInterval != defaults.BackgroundCheckpointInterval {
+			t.Fatalf("%s daemon BackgroundCheckpointInterval = %v, want profile default %v", profile, daemonOpts.BackgroundCheckpointInterval, defaults.BackgroundCheckpointInterval)
+		}
+		if daemonOpts.BackgroundCheckpointInterval == -1 {
+			t.Fatalf("%s daemon BackgroundCheckpointInterval = -1 (disabled), want profile default", profile)
+		}
+		if daemonOpts.BackgroundCheckpointIdleDuration != defaults.BackgroundCheckpointIdleDuration {
+			t.Fatalf("%s daemon BackgroundCheckpointIdleDuration = %v, want profile default %v", profile, daemonOpts.BackgroundCheckpointIdleDuration, defaults.BackgroundCheckpointIdleDuration)
+		}
+		if daemonOpts.BackgroundCheckpointIdleDuration == -1 {
+			t.Fatalf("%s daemon BackgroundCheckpointIdleDuration = -1 (disabled), want profile default", profile)
+		}
+		if daemonOpts.BackgroundIndexVacuumInterval != defaults.BackgroundIndexVacuumInterval {
+			t.Fatalf("%s daemon BackgroundIndexVacuumInterval = %v, want profile default %v", profile, daemonOpts.BackgroundIndexVacuumInterval, defaults.BackgroundIndexVacuumInterval)
+		}
+		if daemonOpts.BackgroundIndexVacuumInterval == 5*time.Minute {
+			t.Fatalf("%s daemon BackgroundIndexVacuumInterval = 5m (legacy override), want profile default", profile)
+		}
+		if daemonOpts.BackgroundStorageCompactionInterval != defaults.BackgroundStorageCompactionInterval {
+			t.Fatalf("%s daemon BackgroundStorageCompactionInterval = %v, want profile default %v", profile, daemonOpts.BackgroundStorageCompactionInterval, defaults.BackgroundStorageCompactionInterval)
+		}
+		if daemonOpts.ValueLog.Generational.Policy != defaults.ValueLog.Generational.Policy {
+			t.Fatalf("%s daemon ValueLog.Generational.Policy = %v, want profile default %v", profile, daemonOpts.ValueLog.Generational.Policy, defaults.ValueLog.Generational.Policy)
+		}
+		if daemonOpts.ValueLog.Generational.Policy == treedb.ValueLogGenerationOff {
+			t.Fatalf("%s daemon ValueLog.Generational.Policy = ValueLogGenerationOff, want profile default", profile)
+		}
 	}
 
 	oneShotOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, false, false)
@@ -33,12 +58,14 @@ func TestBuildRWTreeDBOptionsBackgroundIndexVacuumInterval(t *testing.T) {
 		t.Fatalf("bulkSync BackgroundStorageCompactionInterval = %v, want -1", bulkOpts.BackgroundStorageCompactionInterval)
 	}
 
-	lowMemOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, true, true)
-	if lowMemOpts.BackgroundIndexVacuumInterval != 5*time.Minute {
-		t.Fatalf("lowMemoryCache daemon BackgroundIndexVacuumInterval = %v, want %v", lowMemOpts.BackgroundIndexVacuumInterval, 5*time.Minute)
+	lowMemDir := t.TempDir()
+	lowMemDefaults := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, lowMemDir)
+	lowMemOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, lowMemDir, false, true, true)
+	if lowMemOpts.BackgroundIndexVacuumInterval != lowMemDefaults.BackgroundIndexVacuumInterval {
+		t.Fatalf("lowMemoryCache daemon BackgroundIndexVacuumInterval = %v, want profile default %v", lowMemOpts.BackgroundIndexVacuumInterval, lowMemDefaults.BackgroundIndexVacuumInterval)
 	}
-	if lowMemOpts.BackgroundStorageCompactionInterval != 0 {
-		t.Fatalf("lowMemoryCache daemon BackgroundStorageCompactionInterval = %v, want 0 (TreeDB default)", lowMemOpts.BackgroundStorageCompactionInterval)
+	if lowMemOpts.BackgroundStorageCompactionInterval != lowMemDefaults.BackgroundStorageCompactionInterval {
+		t.Fatalf("lowMemoryCache daemon BackgroundStorageCompactionInterval = %v, want profile default %v", lowMemOpts.BackgroundStorageCompactionInterval, lowMemDefaults.BackgroundStorageCompactionInterval)
 	}
 	if lowMemOpts.LeafPageReadCacheEntries != 8192 ||
 		lowMemOpts.ValueLog.GroupedFrameCacheEntries != 1024 ||
