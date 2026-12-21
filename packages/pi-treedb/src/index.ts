@@ -1032,6 +1032,8 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     // -----------------------------------------------------------------------
     pi.on("session_start", async (event, ctx) => {
       reviewCoverage?.clear();
+      cachedReviewDossier = undefined;
+      cachedReviewTargetKey = undefined;
       lastUiContext = ctx;
       if (event.reason && event.reason !== "startup") {
         memoryCache.invalidate();
@@ -1599,14 +1601,15 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
             const nextKey = `${nextTarget.repo}@${nextTarget.baseRef}..${nextTarget.headRef}`;
             if (nextKey !== cachedReviewTargetKey) {
               reviewCoverage?.clear();
-              cachedReviewTargetKey = nextKey;
-              cachedReviewDossier = await pregatherReviewDossier({
+              const dossier = await pregatherReviewDossier({
                 client: lastPresenceClient,
                 target: nextTarget,
                 reviewCoverage,
                 sessionId: resolveSessionId(ctx),
                 signal: AbortSignal.timeout(5000),
               });
+              cachedReviewDossier = dossier;
+              cachedReviewTargetKey = dossier ? nextKey : undefined;
             }
           }
         }
@@ -1635,6 +1638,8 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
 
       const client = getBackgroundClient(ctx, git);
       if (!client) {
+        cachedReviewDossier = undefined;
+        cachedReviewTargetKey = undefined;
         memoryCache.markEmpty();
         return appendSystemContext(event.systemPrompt, cachedSessionTag);
       }
@@ -1662,14 +1667,17 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
           : undefined;
         const reviewTarget = extractReviewTarget(promptText, presenceRepo);
         if (reviewTarget) {
-          cachedReviewTargetKey = `${reviewTarget.repo}@${reviewTarget.baseRef}..${reviewTarget.headRef}`;
-          cachedReviewDossier = await pregatherReviewDossier({
+          const dossier = await pregatherReviewDossier({
             client,
             target: reviewTarget,
             reviewCoverage,
             sessionId: resolveSessionId(ctx),
             signal: AbortSignal.timeout(5000),
           });
+          cachedReviewDossier = dossier;
+          cachedReviewTargetKey = dossier
+            ? `${reviewTarget.repo}@${reviewTarget.baseRef}..${reviewTarget.headRef}`
+            : undefined;
         }
       }
 

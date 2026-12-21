@@ -45,8 +45,20 @@ export function extractReviewTarget(
       if (shas.length >= 2) break;
     }
     if (shas.length < 2) return undefined;
-    baseRef = shas[0]!;
-    headRef = shas[1]!;
+    if (baseLabeled && !headLabeled) {
+      const other = shas.find((s) => s !== baseLabeled);
+      if (!other) return undefined;
+      baseRef = baseLabeled;
+      headRef = other;
+    } else if (headLabeled && !baseLabeled) {
+      const other = shas.find((s) => s !== headLabeled);
+      if (!other) return undefined;
+      baseRef = other;
+      headRef = headLabeled;
+    } else {
+      baseRef = shas[0]!;
+      headRef = shas[1]!;
+    }
   }
 
   const repoMatch = REPO_SLUG_RE.exec(prompt);
@@ -102,6 +114,22 @@ function collectIndexedSpans(obj: Record<string, unknown> | undefined): CoveredS
   return spans;
 }
 
+function remapEvidenceRelations(
+  list: unknown,
+  indexMap: Map<number, number>,
+): unknown {
+  if (!Array.isArray(list)) return list;
+  return list.map((item) => {
+    if (!isRecord(item) || typeof item.file_index !== "number") return item;
+    const mapped = indexMap.get(item.file_index);
+    if (mapped !== undefined) {
+      return mapped === item.file_index ? item : { ...item, file_index: mapped };
+    }
+    const { file_index: _dropped, ...rest } = item;
+    return { ...rest, covered_in: "hunks" };
+  });
+}
+
 function compactEvidencePayload(
   evidenceObj: Record<string, unknown> | undefined,
   rawText: string | undefined,
@@ -109,15 +137,24 @@ function compactEvidencePayload(
 ): string | undefined {
   if (!evidenceObj || !rawText) return undefined;
   const files = Array.isArray(evidenceObj.files) ? evidenceObj.files : [];
-  const keptFiles = files.filter((raw) => {
-    if (!isRecord(raw) || raw.status !== "indexed") return true;
-    if (typeof raw.path !== "string" || typeof raw.start_line !== "number" || typeof raw.end_line !== "number") {
-      return true;
+  const keptFiles: unknown[] = [];
+  const indexMap = new Map<number, number>();
+  for (let i = 0; i < files.length; i++) {
+    const raw = files[i];
+    const coveredByHunk =
+      isRecord(raw) &&
+      raw.status === "indexed" &&
+      typeof raw.path === "string" &&
+      typeof raw.start_line === "number" &&
+      typeof raw.end_line === "number" &&
+      hunkSpans.some(
+        (h) => h.path === raw.path && h.start <= (raw.start_line as number) && h.end >= (raw.end_line as number),
+      );
+    if (!coveredByHunk) {
+      indexMap.set(i, keptFiles.length);
+      keptFiles.push(raw);
     }
-    return !hunkSpans.some(
-      (h) => h.path === raw.path && h.start <= (raw.start_line as number) && h.end >= (raw.end_line as number),
-    );
-  });
+  }
 
   const hasRelations =
     (Array.isArray(evidenceObj.relations) && evidenceObj.relations.length > 0) ||
@@ -133,7 +170,34 @@ function compactEvidencePayload(
   if (keptFiles.length === files.length) {
     return rawText;
   }
-  return JSON.stringify({ ...evidenceObj, files: keptFiles });
+  const compacted: Record<string, unknown> = {
+    ...evidenceObj,
+    files: keptFiles,
+  };
+  if (Array.isArray(evidenceObj.relations)) {
+    compacted.relations = remapEvidenceRelations(evidenceObj.relations, indexMap);
+  }
+  if (Array.isArray(evidenceObj.callers)) {
+    compacted.callers = remapEvidenceRelations(evidenceObj.callers, indexMap);
+  }
+  if (Array.isArray(evidenceObj.wrappers)) {
+    compacted.wrappers = remapEvidenceRelations(evidenceObj.wrappers, indexMap);
+  }
+  if (isRecord(evidenceObj.evidence)) {
+    compacted.evidence = {
+      ...evidenceObj.evidence,
+      ...(Array.isArray(evidenceObj.evidence.relations)
+        ? { relations: remapEvidenceRelations(evidenceObj.evidence.relations, indexMap) }
+        : {}),
+      ...(Array.isArray(evidenceObj.evidence.callers)
+        ? { callers: remapEvidenceRelations(evidenceObj.evidence.callers, indexMap) }
+        : {}),
+      ...(Array.isArray(evidenceObj.evidence.wrappers)
+        ? { wrappers: remapEvidenceRelations(evidenceObj.evidence.wrappers, indexMap) }
+        : {}),
+    };
+  }
+  return JSON.stringify(compacted);
 }
 
 /**
@@ -202,16 +266,23 @@ export async function pregatherReviewDossier(
     }
   }
 
+  const buildIntro = (views: string[]): string => {
+    const skipClause = views.length > 0
+      ? `Do NOT re-call review_context(view=${views.join("/")}) at offset 0 (you may still fetch omitted or paginated views).`
+      : "";
+    return `TreeDB deterministically pre-gathered verified review data below (delivered lines are already credited in review coverage). ${skipClause} Start immediately by analyzing candidate defects, batching only missing source reads via get_file_context(paths=[...]), and stop immediately once every changed hunk is verified.`;
+  };
   const header = `<treedb-review-dossier repo="${target.repo}" base_ref="${target.baseRef}" head_ref="${target.headRef}">`;
-  const reservedIntro = 380;
-  let used = header.length + reservedIntro + 32;
+  const footer = "</treedb-review-dossier>";
+  const worstCaseIntro = buildIntro(["\"outline\"", "\"hunks\"", "\"evidence\""]);
+  let used = header.length + 1 + worstCaseIntro.length + 1 + footer.length;
   const bodySections: string[] = [];
   const appendSection = (tag: string, body: string | undefined): boolean => {
     if (!body) return false;
     const block = `<${tag}>\n${body}\n</${tag}>`;
-    if (used + block.length + 2 > maxChars) return false;
+    if (used + block.length + 1 > maxChars) return false;
     bodySections.push(block);
-    used += block.length + 2;
+    used += block.length + 1;
     return true;
   };
 
@@ -231,11 +302,8 @@ export async function pregatherReviewDossier(
   if (includedOutline) deliveredViews.push("\"outline\"");
   if (includedHunks1) deliveredViews.push("\"hunks\"");
   if (includedEvidence) deliveredViews.push("\"evidence\"");
-  const skipClause = deliveredViews.length > 0
-    ? `Do NOT re-call review_context(view=${deliveredViews.join("/")}) at offset 0 (you may still fetch omitted or paginated views).`
-    : "";
-  const intro = `TreeDB deterministically pre-gathered verified review data below (delivered lines are already credited in review coverage). ${skipClause} Start immediately by analyzing candidate defects, batching only missing source reads via get_file_context(paths=[...]), and stop immediately once every changed hunk is verified.`;
-  const sections: string[] = [header, intro, ...bodySections, "</treedb-review-dossier>"];
+  const intro = buildIntro(deliveredViews);
+  const sections: string[] = [header, intro, ...bodySections, footer];
 
   // Pre-credit ONLY verified hunks & evidence sections that actually fit in the dossier.
   if (reviewCoverage) {

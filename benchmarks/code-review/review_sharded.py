@@ -94,7 +94,7 @@ def fetch_changed_prod_files(mcp_url: str, repo: str, base_sha: str, head_sha: s
             raise RuntimeError(f"review_context snapshot verification failed at offset {offset}: {snap}")
         for cf in outline.get("changed_files") or []:
             path = cf.get("path", "")
-            if path and path not in seen and cf.get("status") != "D" and not cf.get("binary") and not _is_test_path(path):
+            if path and path not in seen and not cf.get("binary") and not _is_test_path(path):
                 seen.add(path)
                 files.append(path)
         next_off = outline.get("next_offset")
