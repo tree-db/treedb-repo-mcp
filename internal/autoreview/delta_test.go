@@ -403,6 +403,8 @@ func TestParseFindingDelta(t *testing.T) {
 			{"missing review_confirmed", `{"add":[]}`},
 			{"direct single-element array", `[{"review_confirmed":true}]`},
 			{"direct multi-element array with final confirmed", `[{"remove":[{"id":"f1"}],"review_confirmed":false},{"review_confirmed":true}]`},
+			{"truncated array containing confirmed delta", `[{"review_confirmed":true},`},
+			{"truncated wrapper object containing confirmed delta", `{"metadata":{"review_confirmed":true}`},
 			{"fenced multi-element array", "```json\n[{\"remove\":[{\"id\":\"f1\"}],\"review_confirmed\":false},{\"review_confirmed\":true}]\n```"},
 			{"prose-wrapped array", `Result: [{"remove":[{"id":"f1"}],"review_confirmed":false},{"review_confirmed":true}] done`},
 			{"prose-wrapped array followed by unrelated arrays", `Result: [{"review_confirmed":true,"remove":[{"id":"f1"}]}] ` + strings.Repeat(`[] `, 40)},

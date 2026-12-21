@@ -535,8 +535,11 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	if len(trimmed) == 0 {
 		return nil, false
 	}
-	if (trimmed[0] == '{' || trimmed[0] == '[') && jsoncodec.Valid(trimmed) {
-		return trimmed, true
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		if jsoncodec.Valid(trimmed) {
+			return trimmed, true
+		}
+		return nil, false
 	}
 
 	type span struct {
