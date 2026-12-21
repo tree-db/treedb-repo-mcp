@@ -18,6 +18,11 @@ const (
 	systemdUnitName     = "treedb-repo-mcp.service"
 )
 
+// serviceExecRunner allows unit tests to stub launchctl / systemctl calls.
+var serviceExecRunner = func(name string, args ...string) ([]byte, error) {
+	return exec.Command(name, args...).CombinedOutput()
+}
+
 func serviceFilePath(goos, home string) string {
 	switch goos {
 	case "darwin":
@@ -25,6 +30,12 @@ func serviceFilePath(goos, home string) string {
 	default:
 		return filepath.Join(home, ".config", "systemd", "user", systemdUnitName)
 	}
+}
+
+// escapeSystemdSpecifiers escapes literal % characters as %% so systemd does
+// not treat path segments (e.g. %Q, %h) as unit specifiers.
+func escapeSystemdSpecifiers(s string) string {
+	return strings.ReplaceAll(s, "%", "%%")
 }
 
 func renderSystemdUserUnit(binPath, cfgPath, httpAddr, envFile string) string {
@@ -39,7 +50,7 @@ func renderSystemdUserUnit(binPath, cfgPath, httpAddr, envFile string) string {
 	b.WriteString("[Service]\n")
 	b.WriteString("Type=simple\n")
 	if strings.TrimSpace(envFile) != "" {
-		fmt.Fprintf(&b, "EnvironmentFile=-%s\n", strings.TrimSpace(envFile))
+		fmt.Fprintf(&b, "EnvironmentFile=-%s\n", escapeSystemdSpecifiers(strings.TrimSpace(envFile)))
 	}
 	fmt.Fprintf(&b, "ExecStart=%s\n", strings.Join(execArgs, " "))
 	b.WriteString("Restart=on-failure\n")
@@ -50,6 +61,7 @@ func renderSystemdUserUnit(binPath, cfgPath, httpAddr, envFile string) string {
 }
 
 func quoteSystemdArg(s string) string {
+	s = escapeSystemdSpecifiers(s)
 	if !strings.ContainsAny(s, " \t\"\\") {
 		return s
 	}
@@ -90,6 +102,48 @@ func renderLaunchdPlist(binPath, cfgPath, httpAddr, envFile, logPath string) str
 	}
 	b.WriteString("</dict></plist>\n")
 	return b.String()
+}
+
+func isServiceNotLoadedMessage(goos, out string) bool {
+	low := strings.ToLower(out)
+	if goos == "darwin" {
+		return strings.Contains(low, "could not find specified service") ||
+			strings.Contains(low, "no such process") ||
+			strings.Contains(low, "not loaded")
+	}
+	if strings.Contains(low, "failed to connect to bus") || strings.Contains(low, "failed to connect to scope") {
+		return false
+	}
+	return strings.Contains(low, "not loaded") ||
+		strings.Contains(low, "does not exist") ||
+		strings.Contains(low, "not found") ||
+		strings.Contains(low, "no such file or directory")
+}
+
+func deactivateAndRemoveService(goos, svcPath string) error {
+	if goos == "darwin" {
+		if out, err := serviceExecRunner("launchctl", "unload", "-w", svcPath); err != nil {
+			if !isServiceNotLoadedMessage(goos, string(out)) {
+				return fmt.Errorf("launchctl unload failed (service file preserved at %s): %w: %s", svcPath, err, strings.TrimSpace(string(out)))
+			}
+		}
+		if err := os.Remove(svcPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if out, err := serviceExecRunner("systemctl", "--user", "disable", "--now", systemdUnitName); err != nil {
+		if !isServiceNotLoadedMessage(goos, string(out)) {
+			return fmt.Errorf("systemctl --user disable --now failed (service file preserved at %s): %w: %s", svcPath, err, strings.TrimSpace(string(out)))
+		}
+	}
+	if err := os.Remove(svcPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if out, err := serviceExecRunner("systemctl", "--user", "daemon-reload"); err != nil {
+		return fmt.Errorf("service file removed, but systemctl --user daemon-reload failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 func runServiceCommand(args []string) error {
@@ -173,16 +227,8 @@ func runServiceCommand(args []string) error {
 			fmt.Printf("[dry-run] would deactivate and remove %s\n", svcPath)
 			return nil
 		}
-		if runtime.GOOS == "darwin" {
-			_ = exec.Command("launchctl", "unload", "-w", svcPath).Run()
-		} else {
-			_ = exec.Command("systemctl", "--user", "disable", "--now", systemdUnitName).Run()
-		}
-		if err := os.Remove(svcPath); err != nil && !os.IsNotExist(err) {
+		if err := deactivateAndRemoveService(runtime.GOOS, svcPath); err != nil {
 			return err
-		}
-		if runtime.GOOS != "darwin" {
-			_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
 		}
 		fmt.Printf("Deactivated and removed user login service %s\n", svcPath)
 		return nil
