@@ -925,3 +925,47 @@ test('buildAgentTree sorts roots by operational urgency (blocked/stale -> workin
   assert.deepEqual(ids.slice(0, 2).sort(), ['failed-1', 'stale-1']);
   assert.deepEqual(ids.slice(2), ['work-1', 'wait-1', 'idle-1']);
 });
+
+test("first-run onboarding checklist requires loaded overview, zero history, and syncs registry config", async () => {
+  const restore = installFakeDOM();
+  try {
+    const run = async (overview) => {
+      const { ctx } = createFakeCtx({
+        onGet: async () => ({ agents: [], summary: {} }),
+      });
+      ctx.state.overview = overview;
+      agentsView.mount(ctx);
+      await agentsView.refresh(ctx);
+      const text = ctx.root.textContent || "";
+      agentsView.unmount(ctx);
+      return text;
+    };
+
+    const freshText = await run({
+      repo_count: 1,
+      agents: { active_total_count: 0, inactive_count: 0 },
+      activity: { turns_window: 0, sessions_count: 0, queries_window: 0 },
+    });
+    assert.match(freshText, /Getting started with TreeDB/);
+    assert.match(freshText, /sync --config ~\/\.config\/treedb-mcp\/repos\.toml/);
+
+    const histText = await run({
+      repo_count: 1,
+      agents: { active_total_count: 0, inactive_count: 3 },
+      activity: { turns_window: 0, sessions_count: 0, queries_window: 0 },
+    });
+    assert.doesNotMatch(histText, /Getting started with TreeDB/);
+
+    const queryText = await run({
+      repo_count: 1,
+      agents: { active_total_count: 0, inactive_count: 0 },
+      activity: { turns_window: 0, sessions_count: 0, queries_window: 12 },
+    });
+    assert.doesNotMatch(queryText, /Getting started with TreeDB/);
+
+    const unloadedText = await run(null);
+    assert.doesNotMatch(unloadedText, /Getting started with TreeDB/);
+  } finally {
+    restore();
+  }
+});
