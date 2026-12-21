@@ -1,6 +1,7 @@
 package autoreview
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -850,17 +851,21 @@ sleep 5
 	}
 
 	// Timeout test with a valid review followed by >16 MiB output overflow MUST reject recovery.
+	overflowDataPath := filepath.Join(tmp, "overflow.bin")
+	if err := os.WriteFile(overflowDataPath, bytes.Repeat([]byte("x"), 17*1024*1024), 0o600); err != nil {
+		t.Fatalf("write overflow.bin: %v", err)
+	}
 	fakePiOverflow := filepath.Join(tmp, "fake-pi-overflow")
-	overflowScript := `#!/bin/sh
+	overflowScript := fmt.Sprintf(`#!/bin/sh
 cat >/dev/null
 cat <<'EOF'
 {"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}
 {"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}
 {"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","content":[{"type":"text","text":"{\"summary\":\"Partial review complete.\",\"findings\":[]}"}],"usage":{"input":100,"output":20},"stopReason":"stop"}}
 EOF
-dd if=/dev/zero bs=1048576 count=17 2>/dev/null | tr '\0' 'x'
+cat %q
 sleep 5
-`
+`, overflowDataPath)
 	if err := os.WriteFile(fakePiOverflow, []byte(overflowScript), 0o755); err != nil {
 		t.Fatalf("write fake-pi-overflow: %v", err)
 	}
@@ -868,7 +873,7 @@ sleep 5
 		Runner:   config.AutoReviewRunnerPi,
 		Bin:      fakePiOverflow,
 		RealHome: realHome,
-		Timeout:  300 * time.Millisecond,
+		Timeout:  2 * time.Second,
 	}
 	if _, err := rOverflow.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 44}); !errors.Is(err, ErrRetryableRunner) || !strings.Contains(err.Error(), "exceeded") {
 		t.Fatalf("expected overflow ErrRetryableRunner before timeout recovery, got: %v", err)
