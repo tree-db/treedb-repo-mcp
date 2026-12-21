@@ -644,10 +644,11 @@ def _merge_prior_charge_onto_trial(trial: dict[str, Any], prior: dict[str, Any])
     return merged
 
 
-def _trial_identity_tuple(rec: dict[str, Any]) -> tuple[str, str, str, str]:
+def _trial_identity_tuple(rec: dict[str, Any]) -> tuple[str, str, str, str, str]:
     """Return experiment identity fields used to avoid mixing superseded cross-revision successes."""
     effort = str(rec.get("reasoning_effort") or rec.get("effort") or "default").strip() or "default"
     return (
+        str(rec.get("backend") or "").strip(),
         str(rec.get("prompt_fp") or ""),
         effort,
         str(rec.get("runner_bin") or ""),
@@ -668,9 +669,9 @@ def _trial_slot_key(rec: dict[str, Any]) -> tuple[str, str, str, str]:
 def _build_active_identities_by_slot(
     trials: Sequence[dict[str, Any]],
     superseded_ids: set[str],
-) -> dict[tuple[str, str, str, str], set[tuple[str, str, str, str]]]:
+) -> dict[tuple[str, str, str, str], set[tuple[str, str, str, str, str]]]:
     """Index non-superseded trial identities by `(model, effort, arm, task_id)`."""
-    active: dict[tuple[str, str, str, str], set[tuple[str, str, str, str]]] = defaultdict(set)
+    active: dict[tuple[str, str, str, str], set[tuple[str, str, str, str, str]]] = defaultdict(set)
     for t in trials:
         aid = str(t.get("attempt_id") or "").strip()
         if aid and aid in superseded_ids:
@@ -681,7 +682,7 @@ def _build_active_identities_by_slot(
 
 def _can_restore_superseded_ok(
     trial: dict[str, Any],
-    active_by_slot: dict[tuple[str, str, str, str], set[tuple[str, str, str, str]]],
+    active_by_slot: dict[tuple[str, str, str, str], set[tuple[str, str, str, str, str]]],
 ) -> bool:
     """Restore a superseded `ok=True` trial only if no active trial for the same slot has a conflicting identity."""
     active_ids = active_by_slot.get(_trial_slot_key(trial))
