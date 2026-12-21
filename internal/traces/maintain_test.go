@@ -211,7 +211,7 @@ func TestOpenTraceStore_EnablesTreeDBSelfMaintenance(t *testing.T) {
 	}
 }
 
-func TestOpenTraceStore_RejectsLegacyNoWALWithoutDisableColumnar(t *testing.T) {
+func TestOpenTraceStore_PreservesPersistedNoWALFast(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "legacy-nowal-traces-db")
 	ts, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})
 	if err != nil {
@@ -220,10 +220,11 @@ func TestOpenTraceStore_RejectsLegacyNoWALWithoutDisableColumnar(t *testing.T) {
 	if err := ts.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if ts2, err := OpenTraceStore(dir, TraceStoreOptions{}); err == nil {
-		_ = ts2.Close()
-		t.Fatalf("expected reopening persisted no_wal_fast traces-db with default options to fail closed")
+	ts2, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("expected reopening persisted no_wal_fast traces-db to preserve profile, got: %v", err)
 	}
+	_ = ts2.Close()
 }
 
 func TestTraceStore_CompactIfNeeded_DoesNotBlockConcurrentWriteSpans(t *testing.T) {
