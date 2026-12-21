@@ -536,6 +536,8 @@ func TestParseFindingDelta(t *testing.T) {
 			{"truncated unfenced final delta before review_confirmed", `Example: {"review_confirmed":true} Final: {"remove":[{"id":"f1"}],`},
 			{"truncated fenced final delta before review_confirmed", "Example:\n```json\n{\"review_confirmed\":true}\n```\nFinal:\n```json\n{\"add\":[{\"path\":\"a.go\",\"line\":1}],\n```"},
 			{"truncated unfenced final delta after add colon", `Example: {"review_confirmed":true} Final: {"add":`},
+			{"truncated unfenced summary-first final delta", `Example: {"review_confirmed":true} Final: {"summary":"Still investigating",`},
+			{"truncated fenced summary-first final delta", "Example:\n```json\n{\"review_confirmed\":true}\n```\nFinal:\n```json\n{\"summary\":\"Still investigating\",\n```"},
 			{"fenced multi-element array", "```json\n[{\"remove\":[{\"id\":\"f1\"}],\"review_confirmed\":false},{\"review_confirmed\":true}]\n```"},
 			{"prose-wrapped array", `Result: [{"remove":[{"id":"f1"}],"review_confirmed":false},{"review_confirmed":true}] done`},
 			{"prose-wrapped array followed by unrelated arrays", `Result: [{"review_confirmed":true,"remove":[{"id":"f1"}]}] ` + strings.Repeat(`[] `, 40)},

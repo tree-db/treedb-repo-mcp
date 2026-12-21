@@ -866,14 +866,16 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 
 func hasTrailingDeltaKey(tail []byte) bool {
 	specs := []struct {
-		needle       []byte
-		requireArray bool
+		needle        []byte
+		requireArray  bool
+		requireString bool
 	}{
 		{needle: []byte(`"review_confirmed"`)},
 		{needle: []byte(`"review\u005fconfirmed"`)},
 		{needle: []byte(`"add"`), requireArray: true},
 		{needle: []byte(`"update"`), requireArray: true},
 		{needle: []byte(`"remove"`), requireArray: true},
+		{needle: []byte(`"summary"`), requireString: true},
 	}
 	for _, spec := range specs {
 		for pos := 0; pos <= len(tail)-len(spec.needle); {
@@ -893,14 +895,14 @@ func hasTrailingDeltaKey(tail []byte) bool {
 			if j >= len(tail) || tail[j] != ':' {
 				continue
 			}
-			if !spec.requireArray {
+			if !spec.requireArray && !spec.requireString {
 				return true
 			}
 			k := j + 1
 			for k < len(tail) && (tail[k] == ' ' || tail[k] == '\t' || tail[k] == '\r' || tail[k] == '\n') {
 				k++
 			}
-			if k == len(tail) || tail[k] == '[' {
+			if k == len(tail) || (spec.requireArray && tail[k] == '[') || (spec.requireString && tail[k] == '"') {
 				return true
 			}
 		}
