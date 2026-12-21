@@ -324,4 +324,23 @@ func TestExtract_Vue_InterpolationComparisonAndCustomBlock(t *testing.T) {
 			t.Fatalf("unexpected afterVPre: %+v", fn)
 		}
 	})
+
+	t.Run("non-HTML template preprocessor skipped as raw text", func(t *testing.T) {
+		src := strings.Join([]string{
+			`<template lang="pug">`,                             // 1
+			`span(v-if="count<limit") Hello`,                    // 2
+			`</template>`,                                       // 3
+			`<script setup lang="ts">`,                          // 4
+			`export function afterPug(): void {}`,               // 5
+			`</script>`,                                         // 6
+		}, "\n")
+		syms, err := Extract("", "src/Pug.vue", []byte(src))
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		fn := findSym(t, syms, "afterPug")
+		if fn.StartLine != 5 || fn.EndLine != 5 {
+			t.Fatalf("unexpected afterPug: %+v", fn)
+		}
+	})
 }

@@ -307,15 +307,26 @@ func scanVueScriptBlocks(src []byte) []vueScriptBlock {
 			continue
 		}
 
-		// Top-level <template>.
+		// Top-level <template>. Non-HTML preprocessor templates (e.g. lang="pug")
+		// must be skipped as raw text so expressions like count<limit cannot consume </template>.
 		if matchTagPrefixFold(src, pos, "<template") {
-			endPos, selfClosing, _, _, ok := parseHTMLOpenTag(src, pos+len("<template"))
+			endPos, selfClosing, langAttr, _, ok := parseHTMLOpenTag(src, pos+len("<template"))
 			if !ok {
 				break
 			}
-			if !selfClosing {
-				templateDepth++
+			if selfClosing {
+				i = endPos
+				continue
 			}
+			if lang := strings.ToLower(strings.TrimSpace(langAttr)); lang != "" && lang != "html" {
+				_, afterEnd, closed := findRawTextCloseTag(src, endPos, "template")
+				if !closed {
+					break
+				}
+				i = afterEnd
+				continue
+			}
+			templateDepth++
 			i = endPos
 			continue
 		}
