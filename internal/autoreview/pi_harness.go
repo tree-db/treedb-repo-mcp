@@ -46,6 +46,7 @@ type PiTelemetry struct {
 	ToolCallCount               int
 	TreeDBToolCallCount         int
 	TreeDBToolSuccessCount      int
+	TreeDBToolErrorCount        int
 	PendingToolCalls            int
 	LastAssistantText           string
 	LastAssistantTextStopReason string
@@ -295,10 +296,16 @@ func runPiFollowUpRounds(
 			}
 			break
 		}
-		acc.Apply(delta)
+		stats := acc.Apply(delta)
 		out.Findings = acc.Findings()
-		if s := strings.TrimSpace(acc.Summary()); s != "" {
-			out.Summary = s
+		if ds := strings.TrimSpace(delta.Summary); ds != "" {
+			out.Summary = ds
+		} else if stats.Added > 0 || stats.Updated > 0 || stats.Removed > 0 {
+			if len(out.Findings) == 0 {
+				out.Summary = "No actionable defects found."
+			} else {
+				out.Summary = fmt.Sprintf("Review found %d actionable finding(s).", len(out.Findings))
+			}
 		}
 		if policy.ShouldStop(round, delta, totalToolCalls) {
 			break
@@ -749,6 +756,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 		tel.ToolCallCount = len(seenToolIDs) + anonToolExecCount
 		tel.TreeDBToolCallCount = len(seenTreeDBIDs) + anonTreeDBExecCount
 		tel.TreeDBToolSuccessCount = len(succeededTreeDBIDs) + anonTreeDBSuccessCount
+		tel.TreeDBToolErrorCount = treeDBToolErrorCount
 		tel.PendingToolCalls = len(pendingToolIDs) + anonPendingDelta
 		if tel.ToolCallCount < msgToolCallCount {
 			tel.ToolCallCount = msgToolCallCount
@@ -977,7 +985,7 @@ func extractGracefulPiPartialOutput(raw []byte, runCtxErr error) (ReviewOutput, 
 		return ReviewOutput{}, false
 	}
 	out, tel, isPi, err := parsePiJSONOutput(raw)
-	if !isPi || err != nil || tel.MCPFailureReason != "" || tel.PendingToolCalls > 0 {
+	if !isPi || err != nil || tel.MCPFailureReason != "" || tel.TreeDBToolErrorCount > 0 || tel.PendingToolCalls > 0 {
 		return ReviewOutput{}, false
 	}
 	switch tel.StopReason {

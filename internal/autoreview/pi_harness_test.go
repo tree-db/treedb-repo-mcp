@@ -719,6 +719,47 @@ esac
 		t.Fatalf("expected ErrRetryableRunner when follow-up emits MCP failure then times out, got: %v", err)
 	}
 
+	// Verify follow-up summary regeneration when findings change without a replacement summary
+	// (removing the only finding, and adding a finding to an initially clean review).
+	for _, tc := range []struct {
+		name        string
+		round1      string
+		round2      string
+		wantSummary string
+		wantCount   int
+	}{
+		{
+			name:        "remove-only-finding",
+			round1:      `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Found one bug.\",\"findings\":[{\"path\":\"a.go\",\"line\":1,\"severity\":\"high\",\"title\":\"Bug\",\"body\":\"desc\"}]}"}],"stopReason":"stop"}}`,
+			round2:      `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"remove\":[{\"id\":\"f1\",\"reason\":\"disproved\"}],\"review_confirmed\":true}"}],"stopReason":"stop"}}`,
+			wantSummary: "No actionable defects found.",
+			wantCount:   0,
+		},
+		{
+			name:        "add-to-clean",
+			round1:      `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Initial clean.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+			round2:      `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"add\":[{\"path\":\"b.go\",\"line\":2,\"severity\":\"high\",\"title\":\"Bug\",\"body\":\"desc\"}],\"review_confirmed\":true}"}],"stopReason":"stop"}}`,
+			wantSummary: "Review found 1 actionable finding(s).",
+			wantCount:   1,
+		},
+	} {
+		cnt := filepath.Join(tmp, "cnt-"+tc.name+".txt")
+		bin := filepath.Join(tmp, "fake-pi-"+tc.name)
+		sc := fmt.Sprintf("#!/bin/sh\nn=0\n[ -f %q ] && n=$(cat %q)\nn=$((n+1))\necho $n > %q\ncat >/dev/null\nif [ $n -eq 1 ]; then\ncat <<'EOF'\n%s\nEOF\nelse\ncat <<'EOF'\n%s\nEOF\nfi\n",
+			cnt, cnt, cnt, tc.round1, tc.round2)
+		if err := os.WriteFile(bin, []byte(sc), 0o755); err != nil {
+			t.Fatalf("write %s: %v", tc.name, err)
+		}
+		rr := &CLIRunner{Runner: config.AutoReviewRunnerPi, Bin: bin, MaxFollowupRounds: 1, RealHome: realHome, Timeout: 5 * time.Second}
+		gotOut, err := rr.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 49})
+		if err != nil {
+			t.Fatalf("%s: Review failed: %v", tc.name, err)
+		}
+		if gotOut.Summary != tc.wantSummary || len(gotOut.Findings) != tc.wantCount {
+			t.Fatalf("%s: got summary=%q count=%d, want summary=%q count=%d", tc.name, gotOut.Summary, len(gotOut.Findings), tc.wantSummary, tc.wantCount)
+		}
+	}
+
 	// Follow-up that emits an unclassified TreeDB tool error ("internal error") with 0 successes
 	// and then hangs past deadline MUST also fail loudly.
 	counter5 := filepath.Join(tmp, "calls5.txt")
@@ -831,6 +872,19 @@ sleep 5
 	}
 	if _, err := rOverflow.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 44}); !errors.Is(err, ErrRetryableRunner) || !strings.Contains(err.Error(), "exceeded") {
 		t.Fatalf("expected overflow ErrRetryableRunner before timeout recovery, got: %v", err)
+	}
+
+	// Mixed successful + unclassified failed TreeDB tool call with neutral clean summary
+	// MUST NOT be recovered on deadline.
+	mixedTimeoutRaw := []byte(strings.Join([]string{
+		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}`,
+		`{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__get_file_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t2","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"internal error"}]}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Clean.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+	}, "\n"))
+	if _, ok := extractGracefulPiPartialOutput(mixedTimeoutRaw, context.DeadlineExceeded); ok {
+		t.Fatal("must not recover partial output on deadline when any TreeDB tool call errored")
 	}
 
 	// MCP failure MUST NOT be masked by timeout recovery.
