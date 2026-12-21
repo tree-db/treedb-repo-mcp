@@ -787,9 +787,19 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		return false
 	}
 
-	var fallbackValid []byte
+	var (
+		bestValid      = lastValidFenced
+		bestValidStart = -1
+		fallbackValid  []byte
+	)
+	if lastValidFenced != nil {
+		bestValidStart = lastValidFencedEnd
+	}
 	for i := len(withConfirmed) - 1; i >= 0; i-- {
 		c := withConfirmed[i]
+		if c.start < bestValidStart {
+			break
+		}
 		if isInsideValidEnclosing(c) {
 			continue
 		}
@@ -797,10 +807,11 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		if tryValidate(c.span) {
 			validObjects = append(validObjects, c.span)
 			if _, err := decodeFindingDeltaPayload(cand); err == nil {
-				if lastValidFenced != nil && c.start < lastValidFencedEnd {
-					return lastValidFenced, true
+				if bestValid == nil || c.start >= bestValidStart {
+					bestValid = cand
+					bestValidStart = c.start
 				}
-				return cand, true
+				break
 			}
 			if fallbackValid == nil {
 				fallbackValid = cand
@@ -810,24 +821,28 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	var otherFallback []byte
 	for i := len(otherTop) - 1; i >= 0; i-- {
 		c := otherTop[i]
+		if c.start < bestValidStart {
+			break
+		}
 		if isInsideValidEnclosing(c) {
 			continue
 		}
 		cand := trimmed[c.start:c.end]
 		if tryValidate(c.span) {
 			if _, err := decodeFindingDeltaPayload(cand); err == nil {
-				if lastValidFenced != nil && c.start < lastValidFencedEnd {
-					return lastValidFenced, true
+				if bestValid == nil || c.start >= bestValidStart {
+					bestValid = cand
+					bestValidStart = c.start
 				}
-				return cand, true
+				break
 			}
 			if otherFallback == nil {
 				otherFallback = cand
 			}
 		}
 	}
-	if lastValidFenced != nil {
-		return lastValidFenced, true
+	if bestValid != nil {
+		return bestValid, true
 	}
 	if fallbackValid != nil {
 		return fallbackValid, true

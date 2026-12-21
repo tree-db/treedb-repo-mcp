@@ -390,6 +390,14 @@ func TestParseFindingDelta(t *testing.T) {
 				name: "valid fenced delta ignores trailing unrelated fence",
 				raw:  "Result:\n```json\n{\"remove\":[{\"id\":\"f1\",\"reason\":\"fixed\"}],\"review_confirmed\":false}\n```\nNotes:\n```json\n{\"note\":\"ignore\"}\n```\n",
 			},
+			{
+				name: "literal example then escaped-key delta",
+				raw:  `Example: {"review_confirmed":true} Final: {"review\u005fconfirmed":false,"remove":[{"id":"f1"}]}`,
+			},
+			{
+				name: "fenced example then escaped-key delta",
+				raw:  "Example:\n```json\n{\"review_confirmed\":true}\n```\nFinal: {\"review\\u005fconfirmed\":false,\"remove\":[{\"id\":\"f1\"}]}",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
