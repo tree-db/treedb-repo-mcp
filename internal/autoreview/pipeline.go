@@ -777,6 +777,10 @@ func runRawCLIPrompt(ctx context.Context, r *CLIRunner, req ReviewRequest, promp
 		return passInvokeResult{}, fmt.Errorf("autoreview: %s runner failed: %w", kind, runErr)
 	}
 
+	if kind == config.AutoReviewRunnerPi && stdout.truncated {
+		return passInvokeResult{}, fmt.Errorf("%w: pi stdout exceeded %d byte capture limit", ErrRetryableRunner, maxRunnerStdoutBytes)
+	}
+
 	res, err := extractRawRunnerEnvelope(stdout.buf.Bytes())
 	if err != nil {
 		return passInvokeResult{}, fmt.Errorf("autoreview: parse %s runner output: %w", kind, err)

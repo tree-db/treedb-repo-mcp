@@ -499,13 +499,27 @@ sleep 5
 		t.Fatal("must not recover partial output when an MCP failure occurred")
 	}
 
-	// Provisional JSON emitted with stopReason="toolUse" followed by an unfinished tool call MUST NOT recover.
+	// Provisional JSON emitted with stopReason="toolUse" followed by an unfinished tool call MUST NOT recover
+	// or be accepted as a completed review by either ParseRunnerOutput or extractRawRunnerEnvelope.
 	provisionalRaw := []byte(strings.Join([]string{
 		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Provisional clean\",\"findings\":[]}"}],"stopReason":"toolUse"}}`,
 		`{"type":"tool_execution_start","toolCallId":"t_hang","toolName":"mcp__treedb__get_file_context"}`,
 	}, "\n"))
 	if _, ok := extractGracefulPiPartialOutput(provisionalRaw, context.DeadlineExceeded); ok {
 		t.Fatal("must not recover provisional output when stopReason=toolUse or a tool call is still pending")
+	}
+	if _, err := ParseRunnerOutput(provisionalRaw); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ParseRunnerOutput to reject provisional toolUse/pending stream, got: %v", err)
+	}
+	if _, err := extractRawRunnerEnvelope(provisionalRaw); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected extractRawRunnerEnvelope to reject provisional toolUse/pending stream, got: %v", err)
+	}
+
+	// Verify limitedBuffer flags stdout overflow explicitly.
+	lb := &limitedBuffer{limit: 4}
+	_, _ = lb.Write([]byte("123456"))
+	if !lb.truncated || lb.buf.String() != "1234" {
+		t.Fatalf("expected limitedBuffer truncated=true and buf=%q, got truncated=%v buf=%q", "1234", lb.truncated, lb.buf.String())
 	}
 }
 
@@ -738,6 +752,61 @@ func TestManager_RetryPreservesModeAndCancellationRestoresRetryHistory(t *testin
 	}
 	if atomic.LoadInt32(&postCalls) != 0 {
 		t.Fatalf("expected 0 comment-mode posts for retried dry_run review, got %d", postCalls)
+	}
+
+	// 4. Persisted comment-mode failure retried under downgraded shadow or dry_run config
+	// must adopt the more restrictive current mode and never publish to GitHub.
+	for idx, tc := range []struct {
+		cfgMode    string
+		wantStatus string
+	}{
+		{cfgMode: config.AutoReviewModeShadow, wantStatus: StatusShadow},
+		{cfgMode: config.AutoReviewModeDryRun, wantStatus: StatusDryRun},
+	} {
+		fxDowngrade := newTestGitFixture(t, 50+idx)
+		var dgPosts int32
+		dgPoster := &piCapturePoster{onPost: func(req PostRequest) {
+			if req.Mode == config.AutoReviewModeComment {
+				atomic.AddInt32(&dgPosts, 1)
+			}
+		}}
+		dgMgr, err := NewManager(ManagerConfig{
+			Store: store,
+			Config: config.AutoReviewConfig{
+				Enabled:   true,
+				Mode:      config.AutoReviewModeComment,
+				Allowlist: []string{"tree-db/*"},
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxDowngrade.MirrorDir, nil },
+			Poster:          dgPoster,
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				return ReviewOutput{}, fmt.Errorf("%w: transient drop", ErrRetryableRunner)
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewManager downgrade %s: %v", tc.cfgMode, err)
+		}
+		cand := PRCandidate{Repo: "tree-db/demo", PRNumber: 50 + idx, BaseSHA: fxDowngrade.BaseSHA, HeadSHA: fxDowngrade.HeadSHA}
+		failRec, err := dgMgr.RunOnce(ctx, cand)
+		if !errors.Is(err, ErrRetryableRunner) || failRec.Mode != config.AutoReviewModeComment {
+			t.Fatalf("expected initial comment failure for %s case, got rec=%+v err=%v", tc.cfgMode, failRec, err)
+		}
+
+		curTime = time.Unix(failRec.RetryAfter+1, 0).UTC()
+		dgMgr.cfg.Mode = tc.cfgMode
+		dgMgr.runner = fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			return ReviewOutput{Summary: "Completed after downgrade."}, nil
+		})
+		resRec, err := dgMgr.RunOnce(ctx, cand)
+		if err != nil {
+			t.Fatalf("retry under %s failed: %v", tc.cfgMode, err)
+		}
+		if resRec.Mode != tc.cfgMode || resRec.Status != tc.wantStatus {
+			t.Fatalf("expected downgraded mode=%q status=%q, got mode=%q status=%q", tc.cfgMode, tc.wantStatus, resRec.Mode, resRec.Status)
+		}
+		if atomic.LoadInt32(&dgPosts) != 0 {
+			t.Fatalf("expected 0 comment-mode posts after downgrade to %s, got %d", tc.cfgMode, dgPosts)
+		}
 	}
 }
 

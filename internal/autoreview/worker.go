@@ -657,10 +657,11 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 			}
 			isExistingStaleRunning = true
 		} else if IsRetryableFailedRecord(existing, m.store.now()) {
-			// Preserve the failed record's original mode on automatic retries so a
-			// transient dry_run/shadow failure never promotes to comment mode.
+			// On automatic retries, pick the more restrictive of the persisted and
+			// currently configured modes so dry_run/shadow never promotes to comment
+			// and comment never overrides a subsequent downgrade to shadow/dry_run.
 			if !hasExplicitMode && strings.TrimSpace(existing.Mode) != "" {
-				mode = strings.ToLower(strings.TrimSpace(existing.Mode))
+				mode = moreRestrictiveReviewMode(mode, existing.Mode)
 			}
 			// Fall through to preflight marker check and TryClaim(AllowRetryFailed: true).
 		} else {
@@ -742,7 +743,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 
 	if outcome.PreviousFailed != nil && !hasExplicitMode && strings.TrimSpace(outcome.PreviousFailed.Mode) != "" {
 		// Re-sync mode in case another caller/race reclaimed between pre-read and TryClaim.
-		mode = strings.ToLower(strings.TrimSpace(outcome.PreviousFailed.Mode))
+		mode = moreRestrictiveReviewMode(mode, outcome.PreviousFailed.Mode)
 	}
 
 	releaseCanceledClaim := func(cErr error) (ReviewRecord, error) {
@@ -1056,6 +1057,34 @@ func infraRetryBackoff(attempt int) time.Duration {
 	default:
 		return 10 * time.Minute
 	}
+}
+
+func reviewModeRank(mode string) int {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case config.AutoReviewModeDryRun:
+		return 0
+	case config.AutoReviewModeShadow:
+		return 1
+	case config.AutoReviewModeComment:
+		return 2
+	default:
+		return 0
+	}
+}
+
+func moreRestrictiveReviewMode(a, b string) string {
+	normA := strings.ToLower(strings.TrimSpace(a))
+	normB := strings.ToLower(strings.TrimSpace(b))
+	if normA == "" {
+		return normB
+	}
+	if normB == "" {
+		return normA
+	}
+	if reviewModeRank(normB) < reviewModeRank(normA) {
+		return normB
+	}
+	return normA
 }
 
 // IsRetryableFailedRecord reports whether rec is a persisted retryable failed

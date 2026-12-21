@@ -534,6 +534,12 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 		}
 		return tel, true, fmt.Errorf("%w: %s", ErrRetryableRunner, truncateErrSnippet(msg, 300))
 	}
+	if tel.PendingToolCalls > 0 {
+		return tel, true, fmt.Errorf("%w: pi stream ended with %d pending tool call(s)", ErrRetryableRunner, tel.PendingToolCalls)
+	}
+	if tel.StopReason != "" && tel.StopReason != "stop" && tel.StopReason != "end_turn" {
+		return tel, true, fmt.Errorf("%w: pi stream ended with non-terminal stop reason %q", ErrRetryableRunner, tel.StopReason)
+	}
 	return tel, true, nil
 }
 

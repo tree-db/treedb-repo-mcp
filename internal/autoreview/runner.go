@@ -625,6 +625,10 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 		return ReviewOutput{}, fmt.Errorf("autoreview: %s runner failed: %w", kind, runErr)
 	}
 
+	if kind == config.AutoReviewRunnerPi && stdout.truncated {
+		return ReviewOutput{}, fmt.Errorf("%w: pi stdout exceeded %d byte capture limit", ErrRetryableRunner, maxRunnerStdoutBytes)
+	}
+
 	out, err := ParseRunnerOutput(stdout.buf.Bytes())
 	if err != nil {
 		return ReviewOutput{}, fmt.Errorf("autoreview: parse %s runner output: %w", kind, err)
