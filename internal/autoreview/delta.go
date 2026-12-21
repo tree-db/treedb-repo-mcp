@@ -503,9 +503,6 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		}
 		searchFrom = bodyStart + closeRel + 3
 	}
-	if firstFenced != nil {
-		return firstFenced, true
-	}
 
 	// Bounded single-pass stack-based balanced {...} scan preferring objects
 	// containing "review_confirmed".
@@ -601,6 +598,9 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	if fallbackValid != nil {
 		return fallbackValid, true
 	}
+	if firstFenced != nil {
+		return firstFenced, true
+	}
 	for i := len(otherTop) - 1; i >= 0; i-- {
 		s := otherTop[i]
 		cand := trimmed[s.start:s.end]
@@ -658,6 +658,12 @@ func decodeFindingDeltaPayload(data []byte) (FindingDelta, error) {
 				var f ReviewFinding
 				if dErr := decodeReviewFindingJSON(elem, &f); dErr != nil {
 					return dErr
+				}
+				if f.Line < 0 {
+					return fmt.Errorf("autoreview: add.line must be >= 0, got %d", f.Line)
+				}
+				if f.EndLine < 0 {
+					return fmt.Errorf("autoreview: add.end_line must be >= 0, got %d", f.EndLine)
 				}
 				items = append(items, normalizeReviewFindingFields(f))
 				return nil

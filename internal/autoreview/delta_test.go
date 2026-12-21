@@ -264,6 +264,17 @@ func TestParseFindingDelta(t *testing.T) {
 		}
 	})
 
+	t.Run("unrelated fenced json does not block valid unfenced delta", func(t *testing.T) {
+		raw := []byte("Context:\n```json\n{\"note\":\"checked\"}\n```\nResult: {\"review_confirmed\":true,\"remove\":[{\"id\":\"f1\",\"reason\":\"ok\"}]}")
+		d, err := ParseFindingDelta(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !d.ReviewConfirmed || len(d.Remove) != 1 || d.Remove[0].ID != "f1" {
+			t.Fatalf("unexpected delta after unrelated fence: %+v", d)
+		}
+	})
+
 	t.Run("validation errors", func(t *testing.T) {
 		cases := []struct {
 			name string
@@ -274,6 +285,8 @@ func TestParseFindingDelta(t *testing.T) {
 			{"missing review_confirmed", `{"add":[]}`},
 			{"review_confirmed wrong type", `{"review_confirmed":"yes"}`},
 			{"add wrong type", `{"add":{},"review_confirmed":true}`},
+			{"add negative line", `{"add":[{"path":"a.go","line":-3}],"review_confirmed":true}`},
+			{"add negative end_line", `{"add":[{"path":"a.go","line":1,"end_line":-5}],"review_confirmed":true}`},
 			{"update missing id", `{"update":[{"severity":"low"}],"review_confirmed":true}`},
 			{"update negative line", `{"update":[{"id":"f1","line":-3}],"review_confirmed":true}`},
 			{"remove missing id", `{"remove":[{"reason":"nope"}],"review_confirmed":true}`},
