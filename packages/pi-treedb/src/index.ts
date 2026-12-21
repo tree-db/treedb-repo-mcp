@@ -35,6 +35,7 @@ import {
   type ReviewEvidenceRead,
   type ReviewRead,
 } from "./review-coverage.js";
+import { extractReviewTarget, pregatherReviewDossier } from "./review-pregather.js";
 import {
   classifyPushDelivery,
   formatPushMessage,
@@ -524,10 +525,12 @@ function appendSystemContext(
   basePrompt: string,
   sessionTag?: string,
   memoryBlock?: string,
+  reviewDossier?: string,
 ): { systemPrompt: string } | undefined {
   const parts: string[] = [];
   if (sessionTag) parts.push(sessionTag);
   if (memoryBlock) parts.push(memoryBlock);
+  if (reviewDossier) parts.push(reviewDossier);
   if (parts.length === 0) return undefined;
   return { systemPrompt: `${basePrompt}\n\n${parts.join("\n")}` };
 }
@@ -581,7 +584,12 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     const reviewReuseEnabled = process.env.TREEDB_REVIEW_REUSE === "1";
     const reviewBoundRangesEnabled =
       reviewReuseEnabled && process.env.TREEDB_REVIEW_BOUND_RANGES === "1";
+    const reviewPregatherEnabled =
+      process.env.TREEDB_REVIEW_PREGATHER === "1" ||
+      (reviewReuseEnabled && process.env.TREEDB_REVIEW_PREGATHER !== "0");
     const reviewCoverage = reviewReuseEnabled ? new ReviewCoverage() : undefined;
+    let cachedReviewDossier: string | undefined;
+    let cachedReviewTargetKey: string | undefined;
     const gitResolver = opts.gitResolver ?? resolveGitContext;
     const piHost = hostname();
 
@@ -1475,6 +1483,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const reviewRead = pending?.reviewRead;
       let reuseNotice: string | undefined;
       let oversizedLineNotice: string | undefined;
+      let budgetNotice: string | undefined;
       if (mcpToolName === "get_file_context" && !event.parentToolCallId) {
         if (reviewRead) {
           const details = event.details as { fullOutputPath?: unknown } | undefined;
@@ -1482,7 +1491,10 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
             !event.isError && !details?.fullOutputPath && event.content.length === 1 &&
             event.content[0]?.type === "text" && responseBytes <= reviewRead.maxBytes
           ) {
-            reviewCoverage?.observe(reviewRead, resolveSessionId(ctx), tryParseObject(text));
+            const sid = resolveSessionId(ctx);
+            if (reviewCoverage?.observe(reviewRead, sid, tryParseObject(text))) {
+              budgetNotice = reviewCoverage.recordSourceRead(reviewRead.generation, sid);
+            }
           }
           if (reviewRead.omitted.length > 0) {
             reuseNotice = `TreeDB review reuse omitted previously visible ${reviewRead.omitted.join(", ")} (path numbers are 1-based in this request). Follow any continuation using the narrowed range. To reread, request only omitted lines with max_bytes or disable reuse.`;
@@ -1542,6 +1554,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const extraNotices: Array<{ type: "text"; text: string }> = [];
       if (reuseNotice) extraNotices.push({ type: "text", text: reuseNotice });
       if (oversizedLineNotice) extraNotices.push({ type: "text", text: oversizedLineNotice });
+      if (budgetNotice) extraNotices.push({ type: "text", text: budgetNotice });
       if (extraNotices.length > 0) {
         return {
           content: [...event.content, ...extraNotices],
@@ -1577,7 +1590,27 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         );
         if (discoveredMcp && !discoveredMcp.enabled) return undefined;
         const cachedMemories = isAutoMemoryRecall() ? memoryCache.getCached() : undefined;
-        return appendSystemContext(event.systemPrompt, cachedSessionTag, cachedMemories);
+        if (reviewPregatherEnabled && lastPresenceClient) {
+          const promptText = typeof (event as { prompt?: unknown }).prompt === "string"
+            ? (event as { prompt: string }).prompt
+            : undefined;
+          const nextTarget = extractReviewTarget(promptText, lastPresenceRepo);
+          if (nextTarget) {
+            const nextKey = `${nextTarget.repo}@${nextTarget.baseRef}..${nextTarget.headRef}`;
+            if (nextKey !== cachedReviewTargetKey) {
+              reviewCoverage?.clear();
+              cachedReviewTargetKey = nextKey;
+              cachedReviewDossier = await pregatherReviewDossier({
+                client: lastPresenceClient,
+                target: nextTarget,
+                reviewCoverage,
+                sessionId: resolveSessionId(ctx),
+                signal: AbortSignal.timeout(5000),
+              });
+            }
+          }
+        }
+        return appendSystemContext(event.systemPrompt, cachedSessionTag, cachedMemories, cachedReviewDossier);
       }
 
       const hookSignal = AbortSignal.timeout(3000);
@@ -1621,16 +1654,35 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       lastPresenceBranch = workspaceMatchesTarget ? git?.branch : undefined;
       void emitTurnPresence(client, "working", presenceRepo, lastPresenceBranch, lastPresenceModel);
 
+      cachedReviewDossier = undefined;
+      cachedReviewTargetKey = undefined;
+      if (reviewPregatherEnabled) {
+        const promptText = typeof (event as { prompt?: unknown }).prompt === "string"
+          ? (event as { prompt: string }).prompt
+          : undefined;
+        const reviewTarget = extractReviewTarget(promptText, presenceRepo);
+        if (reviewTarget) {
+          cachedReviewTargetKey = `${reviewTarget.repo}@${reviewTarget.baseRef}..${reviewTarget.headRef}`;
+          cachedReviewDossier = await pregatherReviewDossier({
+            client,
+            target: reviewTarget,
+            reviewCoverage,
+            sessionId: resolveSessionId(ctx),
+            signal: AbortSignal.timeout(5000),
+          });
+        }
+      }
+
       if (!isAutoMemoryRecall()) {
         memoryCache.markEmpty();
-        return appendSystemContext(event.systemPrompt, cachedSessionTag);
+        return appendSystemContext(event.systemPrompt, cachedSessionTag, undefined, cachedReviewDossier);
       }
 
       // Require a workspace match (or explicit TREEDB_MCP_REPO override) before implicit
       // memory recall so unrelated project memories never leak into an unmatched workspace.
       if (!envRepo && !targetInfo.workspaceMatched) {
         memoryCache.markEmpty();
-        return appendSystemContext(event.systemPrompt, cachedSessionTag);
+        return appendSystemContext(event.systemPrompt, cachedSessionTag, undefined, cachedReviewDossier);
       }
 
       const allowPinRef = isAutoPinRef() && workspaceMatchesTarget;
@@ -1643,9 +1695,9 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         workspaceMatchesTarget,
         maxChars: opts.maxMemoryChars,
         maxItems: opts.maxMemoryItems,
-        signal: hookSignal,
+        signal: AbortSignal.timeout(3000),
       });
-      return appendSystemContext(event.systemPrompt, cachedSessionTag, block);
+      return appendSystemContext(event.systemPrompt, cachedSessionTag, block, cachedReviewDossier);
     });
 
     pi.on("agent_end", async (_event, ctx) => {
@@ -1665,9 +1717,15 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       );
     });
 
-    pi.on("session_tree", () => reviewCoverage?.clear());
+    pi.on("session_tree", () => {
+      reviewCoverage?.clear();
+      cachedReviewDossier = undefined;
+      cachedReviewTargetKey = undefined;
+    });
 
     pi.on("session_compact", () => {
+      cachedReviewDossier = undefined;
+      cachedReviewTargetKey = undefined;
       reviewCoverage?.clear();
       memoryCache.invalidate();
       cachedSessionTag = undefined;

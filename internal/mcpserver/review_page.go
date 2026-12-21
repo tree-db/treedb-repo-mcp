@@ -70,14 +70,14 @@ type reviewCounts struct {
 }
 
 type reviewPage struct {
-	Repo           string                       `json:"repo,omitempty"`
-	Snapshot       *search.ReviewSnapshot       `json:"snapshot"`
-	View           string                       `json:"view"`
-	Counts         reviewCounts                 `json:"counts"`
-	Offset         int                          `json:"offset"`
-	NextOffset     int                          `json:"next_offset,omitempty"`
-	PageToken      string                       `json:"page_token,omitempty"`
-	ChangedFiles   []search.ChangedFileSummary  `json:"changed_files,omitempty"`
+	Repo              string                       `json:"repo,omitempty"`
+	Snapshot          *search.ReviewSnapshot       `json:"snapshot"`
+	View              string                       `json:"view"`
+	Counts            reviewCounts                 `json:"counts"`
+	Offset            int                          `json:"offset"`
+	NextOffset        int                          `json:"next_offset,omitempty"`
+	PageToken         string                       `json:"page_token,omitempty"`
+	ChangedFiles      []search.ChangedFileSummary  `json:"changed_files,omitempty"`
 	ChangedSymbols    []search.ChangedSymbolDelta  `json:"changed_symbols,omitempty"`
 	PackageGraphDelta *search.PackageGraphDelta    `json:"package_graph_delta,omitempty"`
 	Impact            *search.ReviewImpact         `json:"impact,omitempty"`
