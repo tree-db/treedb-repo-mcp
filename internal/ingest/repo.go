@@ -467,23 +467,26 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 			}
 		}
 	}
-	if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 {
-		prev, _, _ := st.GetSyncState("repo")
+	prev, hasPrev, _ := st.GetSyncState("repo")
+	didInvalidate := hasPrev && prev.BaseInvalidated && !priorBaseInvalidated
+	if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || didInvalidate {
 		prev.GitHubRepo = cfg.GitHubRepo
 		prev.RepoDir = cfg.RepoDir
 		prev.SourceKind = cfg.ResolvedSourceKind()
 		prev.HeadSHA = stats.HeadSHA
 		if stats.HeadSHA != "" {
 			// Incremental path-only sync preserves clean status only if the prior
-			// sync was clean (and not invalidated) at the exact same HEAD and the
-			// tree is clean before & after.
+			// sync was clean (and not invalidated) at the exact same HEAD, the
+			// tree is clean before & after, and every mutated/indexed path is
+			// verified directly against HEAD (defeating assume-unchanged/skip-worktree).
 			cleanAfter := cleanBefore &&
 				hasPriorState &&
 				!priorBaseInvalidated &&
 				priorHead == stats.HeadSHA &&
 				priorClean != nil && *priorClean &&
 				gitHeadSHA(cfg.RepoDir) == stats.HeadSHA &&
-				gitWorkingTreeClean(ctx, cfg.RepoDir, opts.Logf)
+				gitWorkingTreeClean(ctx, cfg.RepoDir, opts.Logf) &&
+				gitPathsMatchHead(ctx, cfg.RepoDir, stats.HeadSHA, toIndex, toDelete, existing, opts.Logf)
 			prev.WorkingTreeClean = &cleanAfter
 			if cleanAfter {
 				prev.BaseInvalidated = false
@@ -3591,4 +3594,85 @@ func gitWorkingTreeClean(ctx context.Context, repoDir string, logf func(string, 
 		return false
 	}
 	return stdout.Len() == 0
+}
+
+const maxCleanVerifyPaths = 64
+
+// gitPathsMatchHead verifies that every path in toIndex matches the blob bytes
+// at headSHA (by SHA-256) and every path in toDelete is absent from headSHA.
+// Fails closed on any git error, timeout, missing metadata, or excessive path count.
+func gitPathsMatchHead(
+	ctx context.Context,
+	repoDir string,
+	headSHA string,
+	toIndex []string,
+	toDelete []string,
+	meta map[string]RepoFileMeta,
+	logf func(string, ...any),
+) bool {
+	if strings.TrimSpace(repoDir) == "" || strings.TrimSpace(headSHA) == "" {
+		return false
+	}
+	if len(toIndex)+len(toDelete) > maxCleanVerifyPaths {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	env := scrubbedGitEnv()
+	for _, p := range toIndex {
+		m, ok := meta[p]
+		if !ok || m.SHA256 == "" {
+			return false
+		}
+		runCtx, cancel := context.WithTimeout(ctx, defaultGitLocalTimeout)
+		cmd := exec.CommandContext(runCtx, "git", "--no-optional-locks", "-C", repoDir, "cat-file", "blob", headSHA+":./"+p)
+		configureGitCommand(cmd)
+		cmd.Env = env
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			cancel()
+			return false
+		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			cancel()
+			return false
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, stdout)
+		waitErr := cmd.Wait()
+		cancel()
+		if copyErr != nil || waitErr != nil {
+			if logf != nil {
+				logf("warning: git head blob check failed for %s: %v", p, waitErr)
+			}
+			return false
+		}
+		if hex.EncodeToString(h.Sum(nil)) != m.SHA256 {
+			return false
+		}
+	}
+	for _, p := range toDelete {
+		runCtx, cancel := context.WithTimeout(ctx, defaultGitLocalTimeout)
+		cmd := exec.CommandContext(runCtx, "git", "--no-optional-locks", "-C", repoDir, "ls-tree", "--name-only", "-z", headSHA, "--", p)
+		configureGitCommand(cmd)
+		cmd.Env = env
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		cancel()
+		if err != nil {
+			if logf != nil {
+				logf("warning: git head delete check failed for %s: %v", p, err)
+			}
+			return false
+		}
+		if stdout.Len() != 0 {
+			return false
+		}
+	}
+	return true
 }

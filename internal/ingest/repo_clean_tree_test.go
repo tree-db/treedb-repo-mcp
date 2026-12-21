@@ -9,8 +9,17 @@ import (
 	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest/extract"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
+
+type corruptPDFExtractor struct{}
+
+func (corruptPDFExtractor) Name() string    { return "corrupt-test" }
+func (corruptPDFExtractor) Version() string { return "1" }
+func (corruptPDFExtractor) Extract(context.Context, string, extract.ExtractOptions) (*extract.ExtractedDoc, error) {
+	return &extract.ExtractedDoc{ExtractionQuality: "corrupt_pdf"}, extract.ErrCorruptPDF
+}
 
 func runGitCleanTest(t *testing.T, dir string, args ...string) {
 	t.Helper()
@@ -279,5 +288,107 @@ func TestSyncRepoPathsDetectsUntrackedWhenShowUntrackedFilesNo(t *testing.T) {
 	rec, _, err = st.GetSyncState("repo")
 	if err != nil || rec.WorkingTreeClean == nil || *rec.WorkingTreeClean || rec.BaseInvalidated {
 		t.Fatalf("expected WorkingTreeClean=false BaseInvalidated=false after indexing untracked file, got err=%v rec=%+v", err, rec)
+	}
+}
+
+func TestSyncRepoPathsRejectsAssumeUnchangedModification(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "tracked.go"), []byte("package demo\nfunc Tracked() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "add", ".")
+	runGitCleanTest(t, repoDir, "commit", "-m", "initial")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	runGitCleanTest(t, repoDir, "update-index", "--assume-unchanged", "tracked.go")
+	if err := os.WriteFile(filepath.Join(repoDir, "tracked.go"), []byte("package demo\nfunc Tracked() int { return 777 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := SyncRepoPaths(ctx, st, []string{"tracked.go"}, RepoSyncOptions{SkipEmbeddings: true})
+	if err != nil {
+		t.Fatalf("SyncRepoPaths assume-unchanged: %v", err)
+	}
+	if stats.FilesIndexed != 1 {
+		t.Fatalf("expected FilesIndexed=1, got %+v", stats)
+	}
+	rec, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok || rec.WorkingTreeClean == nil || *rec.WorkingTreeClean || rec.BaseInvalidated {
+		t.Fatalf("expected WorkingTreeClean=false BaseInvalidated=false for assume-unchanged edit, got ok=%v err=%v rec=%+v", ok, err, rec)
+	}
+}
+
+func TestSyncRepoPathsFinalizesMetadataOnlyInvalidation(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package demo\nfunc Main() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "add", ".")
+	runGitCleanTest(t, repoDir, "commit", "-m", "initial")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.IndexPDFs = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Add a brand-new corrupt PDF: submitBatch invalidates the base to write
+	// its zero-chunk metadata record, with FilesIndexed=0 and FilesDeleted=0.
+	if err := os.WriteFile(filepath.Join(repoDir, "bad.pdf"), []byte("not a valid pdf"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := SyncRepoPaths(ctx, st, []string{"bad.pdf"}, RepoSyncOptions{
+		SkipEmbeddings: true,
+		PDFExtractor:   corruptPDFExtractor{},
+	})
+	if err != nil {
+		t.Fatalf("SyncRepoPaths corrupt pdf: %v", err)
+	}
+	if stats.FilesIndexed != 0 || stats.FilesDeleted != 0 {
+		t.Fatalf("expected zero searchable-file delta for new corrupt pdf, got %+v", stats)
+	}
+	rec, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok || rec.BaseInvalidated {
+		t.Fatalf("expected BaseInvalidated=false after successful metadata-only SyncRepoPaths, got ok=%v err=%v rec=%+v", ok, err, rec)
+	}
+	if rec.WorkingTreeClean == nil || *rec.WorkingTreeClean {
+		t.Fatalf("expected WorkingTreeClean=false for untracked corrupt pdf, got rec=%+v", rec)
 	}
 }
