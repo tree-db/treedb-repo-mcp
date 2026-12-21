@@ -265,17 +265,19 @@ func TestExtract_Vue_InterpolationComparisonAndCustomBlock(t *testing.T) {
 			`<template>`,                                       // 1
 			`  <span>{{ count<limit }}</span>`,                 // 2
 			`  <span>{{ a<b ? "{{ok}}" : "no" }}</span>`,       // 3
-			`</template>`,                                      // 4
-			`<script setup lang="ts">`,                         // 5
-			`export function realFn(): number { return 1 }`,    // 6
-			`</script>`,                                        // 7
+			`  <span>{{ /"/.test(val) && /["']/.test(x) }}</span>`, // 4
+			`  <span>{{ a / b + c / d }}</span>`,               // 5
+			`</template>`,                                      // 6
+			`<script setup lang="ts">`,                         // 7
+			`export function realFn(): number { return 1 }`,    // 8
+			`</script>`,                                        // 9
 		}, "\n")
 		syms, err := Extract("", "src/Interp.vue", []byte(src))
 		if err != nil {
 			t.Fatalf("Extract: %v", err)
 		}
 		fn := findSym(t, syms, "realFn")
-		if fn.StartLine != 6 || fn.EndLine != 6 {
+		if fn.StartLine != 8 || fn.EndLine != 8 {
 			t.Fatalf("unexpected realFn: %+v", fn)
 		}
 	})

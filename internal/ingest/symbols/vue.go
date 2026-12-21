@@ -376,6 +376,9 @@ func scanVueScriptBlocks(src []byte) []vueScriptBlock {
 
 func skipVueInterpolation(src []byte, start int) (int, bool) {
 	var quote byte
+	inRegex := false
+	inRegexClass := false
+	canStartRegex := true
 	for i := start; i < len(src); i++ {
 		c := src[i]
 		if quote != 0 {
@@ -385,6 +388,26 @@ func skipVueInterpolation(src []byte, start int) (int, bool) {
 			}
 			if c == quote {
 				quote = 0
+				canStartRegex = false
+			}
+			continue
+		}
+		if inRegex {
+			if c == '\\' && i+1 < len(src) {
+				i++
+				continue
+			}
+			if c == '[' {
+				inRegexClass = true
+				continue
+			}
+			if c == ']' {
+				inRegexClass = false
+				continue
+			}
+			if c == '/' && !inRegexClass {
+				inRegex = false
+				canStartRegex = false
 			}
 			continue
 		}
@@ -392,8 +415,37 @@ func skipVueInterpolation(src []byte, start int) (int, bool) {
 			quote = c
 			continue
 		}
+		if c == '/' && canStartRegex {
+			// Skip line/block comments or start a JS regex literal.
+			if i+1 < len(src) && src[i+1] == '/' {
+				i += 2
+				for i < len(src) && src[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			if i+1 < len(src) && src[i+1] == '*' {
+				i += 2
+				for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+					i++
+				}
+				i++
+				continue
+			}
+			inRegex = true
+			inRegexClass = false
+			continue
+		}
 		if c == '}' && i+1 < len(src) && src[i+1] == '}' {
 			return i + 2, true
+		}
+		switch {
+		case isHTMLSpace(c):
+			// Preserve canStartRegex across whitespace.
+		case c == ')' || c == ']' || c == '}' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$':
+			canStartRegex = false
+		default:
+			canStartRegex = true
 		}
 	}
 	return 0, false
