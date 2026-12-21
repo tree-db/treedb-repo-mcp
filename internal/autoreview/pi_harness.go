@@ -162,7 +162,10 @@ func (r *CLIRunner) preparePiTempAgentDir(mcpURL string, baseEnv []string) (stri
 	// proper-lockfile on the resolved target path across concurrent workers.
 	if authExists {
 		target := authSrc
-		if resolved, err := filepath.EvalSymlinks(authSrc); err == nil && resolved != "" {
+		if abs, err := filepath.Abs(authSrc); err == nil && abs != "" {
+			target = abs
+		}
+		if resolved, err := filepath.EvalSymlinks(target); err == nil && resolved != "" {
 			target = resolved
 		}
 		if err := os.Symlink(target, filepath.Join(tempDir, "auth.json")); err != nil {
@@ -252,7 +255,7 @@ func hasPiAPIKeyForProvider(provider string, env []string) bool {
 
 func isPiEventType(typ string) bool {
 	switch typ {
-	case "message_end", "tool_execution_start", "tool_execution_end", "agent_end", "agent_start", "turn_start", "turn_end":
+	case "message_end", "tool_execution_start", "tool_execution_end":
 		return true
 	default:
 		return false
@@ -342,6 +345,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	msgToolCallCount := 0
 	msgTreeDBToolCallCount := 0
 	hasToolExecEvents := false
+	sawMCPOutageReport := false
 	var scratch []byte
 
 	for _, line := range bytes.Split(trimmed, []byte{'\n'}) {
@@ -427,6 +431,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				if strings.TrimSpace(text) != "" {
 					tel.LastAssistantText = text
 					tel.LastAssistantTextStopReason = normStop
+					if textLooksUnstructuredMCPOutage(text) {
+						sawMCPOutageReport = true
+					}
 				}
 				tel.StopReason = normStop
 				tel.ErrorMessage = strings.TrimSpace(errMsg)
@@ -477,6 +484,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 					seenTreeDBIDs[toolCallID] = struct{}{}
 					if typ == "tool_execution_end" && !isErr {
 						succeededTreeDBIDs[toolCallID] = struct{}{}
+						sawMCPOutageReport = false
 					}
 				}
 			} else if typ == "tool_execution_start" {
@@ -491,6 +499,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				}
 				if !isErr && isTreeDBMCPToolName(toolName) {
 					anonTreeDBSuccessCount++
+					sawMCPOutageReport = false
 				}
 			}
 			if typ == "tool_execution_end" && isErr {
@@ -529,6 +538,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 
 	if tel.MCPFailureReason != "" {
 		return tel, true, fmt.Errorf("%w: pi MCP tool failed: %s", ErrRetryableRunner, truncateErrSnippet(tel.MCPFailureReason, 300))
+	}
+	if sawMCPOutageReport {
+		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with no subsequent successful treedb tool call", ErrRetryableRunner)
 	}
 	if tel.TreeDBToolSuccessCount == 0 && textLooksUnstructuredMCPOutage(tel.LastAssistantText) {
 		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with 0 successful treedb tool calls", ErrRetryableRunner)

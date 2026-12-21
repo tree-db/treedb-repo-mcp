@@ -152,6 +152,39 @@ func TestPiHarness_IsolatedAgentDir_AuthSymlink_AndFlags(t *testing.T) {
 	if sliceContainsExact(sessionCmd.Args, "--no-session") {
 		t.Fatalf("did not expect --no-session when MaxFollowupRounds > 0, got args=%v", sessionCmd.Args)
 	}
+
+	// Verify relative PI_CODING_AGENT_DIR resolves auth.json symlink to an absolute path.
+	cwdParent := t.TempDir()
+	relAgentDir := "rel-pi-agent"
+	absRelAgentDir := filepath.Join(cwdParent, relAgentDir)
+	if err := os.MkdirAll(absRelAgentDir, 0o700); err != nil {
+		t.Fatalf("mkdir relAgentDir: %v", err)
+	}
+	const wantAuth = `{"openai-codex":{"access":"rel-tok"}}`
+	if err := os.WriteFile(filepath.Join(absRelAgentDir, "auth.json"), []byte(wantAuth), 0o600); err != nil {
+		t.Fatalf("write rel auth.json: %v", err)
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(cwdParent); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	relCmd, err := h.BuildCommand(&CLIRunner{
+		Runner:   config.AutoReviewRunnerPi,
+		Provider: "openai-codex",
+		Env:      []string{"PI_CODING_AGENT_DIR=" + relAgentDir},
+	}, ReviewRequest{}, "rel prompt", "http://127.0.0.1:7337/mcp?profile=review")
+	if err != nil {
+		t.Fatalf("BuildCommand relative PI_CODING_AGENT_DIR: %v", err)
+	}
+	defer os.RemoveAll(relCmd.CleanupDir)
+	gotRelAuth, err := os.ReadFile(filepath.Join(relCmd.CleanupDir, "auth.json"))
+	if err != nil || string(gotRelAuth) != wantAuth {
+		t.Fatalf("expected symlinked relative auth.json content %q, got %q err=%v", wantAuth, string(gotRelAuth), err)
+	}
 }
 
 func TestPiHarness_AuthValidation(t *testing.T) {
@@ -577,6 +610,34 @@ sleep 5
 	}
 	if _, err := extractRawRunnerEnvelope(unexecutedToolCall); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for unexecuted toolCall + outage summary, got: %v", err)
+	}
+
+	// Generic lifecycle events (e.g. turn_start) followed by a conventional type="result"
+	// envelope must NOT be claimed as a Pi stream.
+	genericLifecycleResult := []byte(strings.Join([]string{
+		`{"type":"turn_start"}`,
+		`{"type":"result","result":"{\"summary\":\"Generic lifecycle ok.\",\"findings\":[]}"}`,
+	}, "\n"))
+	lifeOut, err := ParseRunnerOutput(genericLifecycleResult)
+	if err != nil || lifeOut.Summary != "Generic lifecycle ok." {
+		t.Fatalf("expected generic turn_start+result stream to parse via generic envelope, got out=%+v err=%v", lifeOut, err)
+	}
+	lifeEnv, err := extractRawRunnerEnvelope(genericLifecycleResult)
+	if err != nil || !strings.Contains(lifeEnv.rawText, "Generic lifecycle ok.") {
+		t.Fatalf("expected extractRawRunnerEnvelope to accept generic turn_start+result stream, got env=%+v err=%v", lifeEnv, err)
+	}
+
+	// Outage reported in an earlier assistant message followed by a clean JSON review
+	// with no subsequent successful TreeDB tool call must still fail loudly.
+	earlierOutage := []byte(strings.Join([]string{
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"MCP tools were unavailable."}],"stopReason":"stop"}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Clean.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+	}, "\n"))
+	if _, err := ParseRunnerOutput(earlierOutage); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for earlier outage report, got: %v", err)
+	}
+	if _, err := extractRawRunnerEnvelope(earlierOutage); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for earlier outage report, got: %v", err)
 	}
 
 	// Outage warning in prose surrounding raw or fenced review JSON must fail loudly.
