@@ -535,11 +535,8 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	if len(trimmed) == 0 {
 		return nil, false
 	}
-	if trimmed[0] == '{' || trimmed[0] == '[' {
-		if jsoncodec.Valid(trimmed) {
-			return trimmed, true
-		}
-		return nil, false
+	if (trimmed[0] == '{' || trimmed[0] == '[') && jsoncodec.Valid(trimmed) {
+		return trimmed, true
 	}
 
 	type span struct {
@@ -606,13 +603,28 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 
 	type candidate struct {
 		span
-		insideValidArray bool
+		insideEnclosing bool
+	}
+
+	prevNonWS := func(idx int) int {
+		for j := idx - 1; j >= 0; j-- {
+			switch trimmed[j] {
+			case ' ', '\t', '\r', '\n':
+				continue
+			default:
+				return j
+			}
+		}
+		return -1
+	}
+	isJSONValueEnd := func(b byte) bool {
+		return b == '}' || b == ']' || b == '"' || (b >= '0' && b <= '9') || b == 'e' || b == 'l'
 	}
 
 	// Bounded single-pass stack-based balanced {...} scan preferring objects
-	// containing "review_confirmed". Track array containment directly on retained
-	// candidates when a closing ']' completes an enclosing array so trailing
-	// unrelated [] spans cannot evict array boundaries independently.
+	// containing "review_confirmed". Track array and unclosed JSON container
+	// containment directly on retained candidates so trailing unrelated [] spans
+	// cannot evict array boundaries and truncated containers cannot leak nested deltas.
 	confirmedOffsets := findAllSubsliceOffsets(trimmed, []byte(`"review_confirmed"`), 128)
 	const maxBraceDepth = 512
 	openStack := make([]int, 0, 32)
@@ -623,9 +635,35 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		inString      bool
 		escaped       bool
 	)
+	isInsideUnclosedJSONContainer := func(start int) bool {
+		if len(openStack) == 0 && len(bracketStack) == 0 {
+			return false
+		}
+		p := prevNonWS(start)
+		if p < 0 {
+			return false
+		}
+		if len(openStack) > 0 && trimmed[p] == ':' {
+			if q := prevNonWS(p); q >= 0 && trimmed[q] == '"' {
+				return true
+			}
+		}
+		if len(bracketStack) > 0 {
+			bStart := bracketStack[len(bracketStack)-1]
+			if p == bStart {
+				return true
+			}
+			if p > bStart && trimmed[p] == ',' {
+				if q := prevNonWS(p); q >= 0 && isJSONValueEnd(trimmed[q]) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	markEnclosedInArray := func(as span, cands []candidate, arrayChecked, arrayValid *bool) {
 		for j := len(cands) - 1; j >= 0; j-- {
-			if cands[j].insideValidArray {
+			if cands[j].insideEnclosing {
 				continue
 			}
 			if cands[j].start <= as.start || cands[j].end >= as.end {
@@ -638,7 +676,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 			if !*arrayValid {
 				return
 			}
-			cands[j].insideValidArray = true
+			cands[j].insideEnclosing = true
 		}
 	}
 	for i := 0; i < len(trimmed); i++ {
@@ -694,19 +732,20 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 			start := openStack[len(openStack)-1]
 			openStack = openStack[:len(openStack)-1]
 			isTop := len(openStack) == 0
+			inside := isInsideUnclosedJSONContainer(start)
 			if hasOffsetInRange(confirmedOffsets, start, i+1) {
 				if len(withConfirmed) >= maxJSONExtractCandidates {
 					copy(withConfirmed, withConfirmed[1:])
-					withConfirmed[len(withConfirmed)-1] = candidate{span: span{start: start, end: i + 1}}
+					withConfirmed[len(withConfirmed)-1] = candidate{span: span{start: start, end: i + 1}, insideEnclosing: inside}
 				} else {
-					withConfirmed = append(withConfirmed, candidate{span: span{start: start, end: i + 1}})
+					withConfirmed = append(withConfirmed, candidate{span: span{start: start, end: i + 1}, insideEnclosing: inside})
 				}
 			} else if isTop {
 				if len(otherTop) >= maxJSONExtractCandidates {
 					copy(otherTop, otherTop[1:])
-					otherTop[len(otherTop)-1] = candidate{span: span{start: start, end: i + 1}}
+					otherTop[len(otherTop)-1] = candidate{span: span{start: start, end: i + 1}, insideEnclosing: inside}
 				} else {
-					otherTop = append(otherTop, candidate{span: span{start: start, end: i + 1}})
+					otherTop = append(otherTop, candidate{span: span{start: start, end: i + 1}, insideEnclosing: inside})
 				}
 			}
 		}
@@ -720,7 +759,7 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	// nested candidate and avoids eviction by unrelated {}.
 	var validObjects []span
 	isInsideValidEnclosing := func(c candidate) bool {
-		if c.insideValidArray {
+		if c.insideEnclosing {
 			return true
 		}
 		for _, enc := range validFenced {

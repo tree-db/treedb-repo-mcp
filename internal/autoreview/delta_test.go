@@ -393,6 +393,32 @@ func TestParseFindingDelta(t *testing.T) {
 		}
 	})
 
+	t.Run("trailing prose after valid delta", func(t *testing.T) {
+		raw := []byte("{\"review_confirmed\":true}\nVerification complete.")
+		d, err := ParseFindingDelta(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !d.ReviewConfirmed || !d.IsEmpty() {
+			t.Fatalf("unexpected delta with trailing prose: %+v", d)
+		}
+	})
+
+	t.Run("bracket-prefixed prose before valid delta", func(t *testing.T) {
+		for _, raw := range []string{
+			`[Note] {"review_confirmed":true}`,
+			`Note [see line 12: {"review_confirmed":true}`,
+		} {
+			d, err := ParseFindingDelta([]byte(raw))
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", raw, err)
+			}
+			if !d.ReviewConfirmed || !d.IsEmpty() {
+				t.Fatalf("unexpected delta for %q: %+v", raw, d)
+			}
+		}
+	})
+
 	t.Run("validation errors", func(t *testing.T) {
 		cases := []struct {
 			name string
@@ -405,6 +431,11 @@ func TestParseFindingDelta(t *testing.T) {
 			{"direct multi-element array with final confirmed", `[{"remove":[{"id":"f1"}],"review_confirmed":false},{"review_confirmed":true}]`},
 			{"truncated array containing confirmed delta", `[{"review_confirmed":true},`},
 			{"truncated wrapper object containing confirmed delta", `{"metadata":{"review_confirmed":true}`},
+			{"truncated prose-wrapped array containing confirmed delta", `Result: [{"remove":[{"id":"f1"}],"review_confirmed":true},`},
+			{"truncated prose-wrapped array after element", `Result: [{"a":1},{"review_confirmed":true},`},
+			{"truncated fenced array containing confirmed delta", "```json\n[{\"remove\":[{\"id\":\"f1\"}],\"review_confirmed\":true},\n```"},
+			{"truncated prose-wrapped object containing confirmed delta", `Result: {"metadata":{"review_confirmed":true}`},
+			{"truncated fenced object containing confirmed delta", "```json\n{\"metadata\":{\"review_confirmed\":true}\n```"},
 			{"fenced multi-element array", "```json\n[{\"remove\":[{\"id\":\"f1\"}],\"review_confirmed\":false},{\"review_confirmed\":true}]\n```"},
 			{"prose-wrapped array", `Result: [{"remove":[{"id":"f1"}],"review_confirmed":false},{"review_confirmed":true}] done`},
 			{"prose-wrapped array followed by unrelated arrays", `Result: [{"review_confirmed":true,"remove":[{"id":"f1"}]}] ` + strings.Repeat(`[] `, 40)},
