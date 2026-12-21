@@ -978,6 +978,32 @@ sleep 5
 		}
 	}
 
+	// Affirmative availability prose surrounding valid review JSON must NOT trigger outage detection.
+	affirmativeStream := []byte(strings.Join([]string{
+		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Verified with MCP tools available and with TreeDB MCP tools enabled.\n{\"summary\":\"Clean.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+	}, "\n"))
+	if aOut, err := ParseRunnerOutput(affirmativeStream); err != nil || aOut.Summary != "Clean." {
+		t.Fatalf("expected affirmative MCP availability prose to pass, got out=%+v err=%v", aOut, err)
+	}
+
+	// Parallel invocations of the SAME tool (get_file_context): one fails with an
+	// unclassified internal error and the other succeeds afterward -> order-independent failure.
+	sameToolMixed := []byte(strings.Join([]string{
+		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__get_file_context"}`,
+		`{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__get_file_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"internal error"}]}}`,
+		`{"type":"tool_execution_end","toolCallId":"t2","toolName":"mcp__treedb__get_file_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"MCP tools were unavailable.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+	}, "\n"))
+	if _, err := ParseRunnerOutput(sameToolMixed); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for same-tool mixed result, got: %v", err)
+	}
+	if _, err := extractRawRunnerEnvelope(sameToolMixed); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for same-tool mixed result, got: %v", err)
+	}
+
 	// Legitimate zero-tool review summary describing code ("registers no MCP tools") must pass.
 	legitZeroToolSummary := []byte(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"The fallback registers no MCP tools when configuration is empty.\",\"findings\":[]}"}],"stopReason":"stop"}}`)
 	if lOut, err := ParseRunnerOutput(legitZeroToolSummary); err != nil || !strings.Contains(lOut.Summary, "no MCP tools") {

@@ -470,7 +470,7 @@ var mcpOutageRegexes = []*regexp.Regexp{
 	regexp.MustCompile(`\bwithout\s+access\s+to\s+(?:the\s+)?(?:treedb\s+)?mcp(?:\s+(?:tools?|server))?\b`),
 	regexp.MustCompile(`(?:^|[.!?]\s+)(?:no|without)\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\b`),
 	regexp.MustCompile(`\bno\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\s+(?:are|were|available|configured|present|found|loaded|connected|enabled)\b`),
-	regexp.MustCompile(`\b(?:with|without)\s+(?:no\s+)?(?:treedb\s+)?mcp\s+(?:tools?|server)\s+(?:available|configured|present|found|loaded|connected|enabled)\b`),
+	regexp.MustCompile(`\b(?:with\s+no|without)\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\s+(?:available|configured|present|found|loaded|connected|enabled)\b`),
 	regexp.MustCompile(`\b(?:treedb\s+)?mcp(?:\s+(?:tools?|server))?(?:\s+\w+){0,2}\s+(?:unavailable|not\s+available|unreachable|disconnected|inaccessible|offline)\b`),
 	regexp.MustCompile(`\btreedb\s+mcp\b(?:\s+\w+){0,2}\s+failed\s+to\s+connect\b`),
 	regexp.MustCompile(`\b(?:(?:unable|failed)\s+to|cannot|could\s+not|(?:was|were|is|are)\s+not\s+able\s+to)\s+(?:access|connect\s+to|reach|use)\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
@@ -551,7 +551,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	anonTreeDBExecCount := 0
 	anonTreeDBSuccessCount := 0
 	treeDBToolErrorCount := 0
-	unresolvedTreeDBFailures := make(map[string]string)
+	firstTreeDBError := ""
 	anonPendingDelta := 0
 	msgToolCallCount := 0
 	msgTreeDBToolCallCount := 0
@@ -701,7 +701,6 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 						succeededTreeDBIDs[toolCallID] = struct{}{}
 						sawMCPOutageReport = false
 						sawStructuredOutageSummary = false
-						delete(unresolvedTreeDBFailures, strings.ToLower(strings.TrimSpace(toolName)))
 					}
 				}
 			} else if typ == "tool_execution_start" {
@@ -718,17 +717,18 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 					anonTreeDBSuccessCount++
 					sawMCPOutageReport = false
 					sawStructuredOutageSummary = false
-					delete(unresolvedTreeDBFailures, strings.ToLower(strings.TrimSpace(toolName)))
 				}
 			}
 			if typ == "tool_execution_end" && isErr {
 				if isTreeDBMCPToolName(toolName) {
 					treeDBToolErrorCount++
-					errMsg := strings.TrimSpace(resText)
-					if errMsg == "" {
-						errMsg = "treedb tool execution failed"
+					if firstTreeDBError == "" {
+						errMsg := strings.TrimSpace(resText)
+						if errMsg == "" {
+							errMsg = "treedb tool execution failed"
+						}
+						firstTreeDBError = errMsg
 					}
-					unresolvedTreeDBFailures[strings.ToLower(strings.TrimSpace(toolName))] = errMsg
 				}
 				reason := detectPiMCPFailure(resText)
 				if reason == "" && isTreeDBMCPToolName(toolName) && (IsRetryableInfraError(errors.New(resText)) || claimsMCPUnavailable(resText)) {
@@ -771,14 +771,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: %d treedb MCP tool call(s) failed with 0 successful calls", ErrRetryableRunner, treeDBToolErrorCount)
 	}
-	if len(unresolvedTreeDBFailures) > 0 && sawStructuredOutageSummary {
-		firstErr := ""
-		for _, msg := range unresolvedTreeDBFailures {
-			firstErr = msg
-			break
-		}
+	if treeDBToolErrorCount > 0 && sawStructuredOutageSummary {
 		tel.ConfirmedFailure = true
-		return tel, true, fmt.Errorf("%w: unresolved treedb MCP tool failure with outage summary: %s", ErrRetryableRunner, truncateErrSnippet(firstErr, 300))
+		return tel, true, fmt.Errorf("%w: treedb MCP tool failure with outage summary: %s", ErrRetryableRunner, truncateErrSnippet(firstTreeDBError, 300))
 	}
 	if sawMCPOutageReport {
 		tel.ConfirmedFailure = true
