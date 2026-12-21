@@ -902,7 +902,11 @@ func hasTrailingDeltaKey(tail []byte) bool {
 			for k < len(tail) && (tail[k] == ' ' || tail[k] == '\t' || tail[k] == '\r' || tail[k] == '\n') {
 				k++
 			}
-			if k == len(tail) || (spec.requireArray && tail[k] == '[') || (spec.requireString && tail[k] == '"') {
+			if k == len(tail) ||
+				bytes.HasPrefix(tail[k:], []byte("```")) ||
+				tail[k] == '}' || tail[k] == ']' || tail[k] == ',' ||
+				(spec.requireArray && tail[k] == '[') ||
+				(spec.requireString && tail[k] == '"') {
 				return true
 			}
 		}
