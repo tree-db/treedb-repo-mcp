@@ -112,7 +112,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	}
 	var stats RepoSyncStats
 	stats.HeadSHA = gitHeadSHA(cfg.RepoDir)
-	cleanBefore := stats.HeadSHA != "" && gitWorkingTreeClean(cfg.RepoDir)
+	cleanBefore := stats.HeadSHA != "" && gitWorkingTreeClean(ctx, cfg.RepoDir, opts.Logf)
 
 	repoRoot, err := openRepoRoot(cfg.RepoDir)
 	if err != nil {
@@ -227,7 +227,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	}
 	var workingTreeClean *bool
 	if stats.HeadSHA != "" {
-		cleanAfter := cleanBefore && gitHeadSHA(cfg.RepoDir) == stats.HeadSHA && gitWorkingTreeClean(cfg.RepoDir)
+		cleanAfter := cleanBefore && gitHeadSHA(cfg.RepoDir) == stats.HeadSHA && gitWorkingTreeClean(ctx, cfg.RepoDir, opts.Logf)
 		workingTreeClean = &cleanAfter
 	}
 	prevCaptionCount := 0
@@ -332,7 +332,16 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 
 	var stats RepoSyncStats
 	stats.HeadSHA = gitHeadSHA(cfg.RepoDir)
-	cleanBefore := stats.HeadSHA != "" && gitWorkingTreeClean(cfg.RepoDir)
+	cleanBefore := stats.HeadSHA != "" && gitWorkingTreeClean(ctx, cfg.RepoDir, opts.Logf)
+	// Capture prior watermark before deleteRepoFiles/syncFileList call invalidateRepoBaseClean.
+	priorState, hasPriorState, _ := st.GetSyncState("repo")
+	priorHead := priorState.HeadSHA
+	var priorClean *bool
+	if priorState.WorkingTreeClean != nil {
+		v := *priorState.WorkingTreeClean
+		priorClean = &v
+	}
+	priorBaseInvalidated := priorState.BaseInvalidated
 
 	existing := make(map[string]RepoFileMeta, len(relPaths))
 	var toIndex []string
@@ -458,24 +467,35 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 			}
 		}
 	}
-	if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 {
-		prev, _, _ := st.GetSyncState("repo")
-		prevHead := prev.HeadSHA
+	prev, hasPrev, _ := st.GetSyncState("repo")
+	didInvalidate := hasPrev && prev.BaseInvalidated && !priorBaseInvalidated
+	if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || didInvalidate {
 		prev.GitHubRepo = cfg.GitHubRepo
 		prev.RepoDir = cfg.RepoDir
 		prev.SourceKind = cfg.ResolvedSourceKind()
 		prev.HeadSHA = stats.HeadSHA
 		if stats.HeadSHA != "" {
 			// Incremental path-only sync preserves clean status only if the prior
-			// full sync was clean at the exact same HEAD and the tree is clean before & after.
+			// sync was clean (and not invalidated) at the exact same HEAD, the
+			// tree is clean before & after, and every mutated/indexed path is
+			// verified directly against HEAD (defeating assume-unchanged/skip-worktree).
 			cleanAfter := cleanBefore &&
-				prevHead == stats.HeadSHA &&
-				prev.WorkingTreeClean != nil && *prev.WorkingTreeClean &&
+				hasPriorState &&
+				!priorBaseInvalidated &&
+				priorHead == stats.HeadSHA &&
+				priorClean != nil && *priorClean &&
 				gitHeadSHA(cfg.RepoDir) == stats.HeadSHA &&
-				gitWorkingTreeClean(cfg.RepoDir)
+				gitWorkingTreeClean(ctx, cfg.RepoDir, opts.Logf) &&
+				gitPathsMatchHead(ctx, cfg.RepoDir, stats.HeadSHA, toIndex, toDelete, existing, opts.Logf)
 			prev.WorkingTreeClean = &cleanAfter
+			if cleanAfter {
+				prev.BaseInvalidated = false
+			} else {
+				prev.BaseInvalidated = priorBaseInvalidated
+			}
 		} else {
 			prev.WorkingTreeClean = nil
+			prev.BaseInvalidated = false
 		}
 		prev.SyncedAt = time.Now().UTC()
 		if useEmbeddings {
@@ -2663,11 +2683,12 @@ func invalidateRepoBaseClean(st *store.Store) error {
 	if err != nil || !ok {
 		return nil
 	}
-	if rec.WorkingTreeClean != nil && !*rec.WorkingTreeClean {
+	if rec.BaseInvalidated && rec.WorkingTreeClean != nil && !*rec.WorkingTreeClean {
 		return nil
 	}
 	dirty := false
 	rec.WorkingTreeClean = &dirty
+	rec.BaseInvalidated = true
 	rec.SyncedAt = time.Now().UTC()
 	return st.PutSyncState("repo", rec)
 }
@@ -2889,6 +2910,7 @@ func GitHeadSHA(repoDir string) string {
 func listRepoFiles(repoDir string) ([]string, error) {
 	// Prefer git ls-files (tracked + non-ignored untracked) to respect .gitignore.
 	cmd := exec.Command("git", "-C", repoDir, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	cmd.Env = scrubbedGitEnv()
 	out, err := cmd.Output()
 	if err == nil {
 		parts := bytes.Split(out, []byte{0})
@@ -3149,6 +3171,7 @@ func gitIgnoredPaths(repoDir string, relPaths []string) map[string]bool {
 		stdin.WriteByte(0)
 	}
 	cmd := exec.Command("git", "-C", repoDir, "check-ignore", "-z", "--stdin")
+	cmd.Env = scrubbedGitEnv()
 	cmd.Stdin = &stdin
 	raw, err := cmd.Output()
 	if err != nil && len(raw) == 0 {
@@ -3509,18 +3532,147 @@ func buildDefaultPageOCR(cfg config.Config) extract.PageOCR {
 	}
 }
 
+func scrubbedGitEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToUpper(k) {
+		case "GIT_DIR",
+			"GIT_WORK_TREE",
+			"GIT_INDEX_FILE",
+			"GIT_OBJECT_DIRECTORY",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_COMMON_DIR",
+			"GIT_SUPER_PREFIX",
+			"GIT_PREFIX",
+			"GIT_NAMESPACE",
+			"GIT_CONFIG",
+			"GIT_CONFIG_PARAMETERS",
+			"GIT_CONFIG_COUNT":
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "GIT_TERMINAL_PROMPT=0")
+	return out
+}
+
 // gitWorkingTreeClean reports true iff repoDir is a git working tree with zero
 // staged, unstaged, or untracked (non-ignored) changes.
-func gitWorkingTreeClean(repoDir string) bool {
+func gitWorkingTreeClean(ctx context.Context, repoDir string, logf func(string, ...any)) bool {
 	if strings.TrimSpace(repoDir) == "" {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "status", "--porcelain=v1", "-z")
-	out, err := cmd.Output()
-	if err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > defaultGitLocalTimeout {
+		runCtx, cancel = context.WithTimeout(ctx, defaultGitLocalTimeout)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(runCtx, "git", "--no-replace-objects", "--no-optional-locks", "-C", repoDir, "status", "--porcelain=v1", "-z", "--untracked-files=normal")
+	configureGitCommand(cmd)
+	cmd.Env = scrubbedGitEnv()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if logf != nil {
+			msg := strings.TrimSpace(stderr.String())
+			if msg != "" {
+				logf("warning: git status clean check failed for %s: %v (%s)", repoDir, err, msg)
+			} else {
+				logf("warning: git status clean check failed for %s: %v", repoDir, err)
+			}
+		}
 		return false
 	}
-	return len(out) == 0
+	return stdout.Len() == 0
+}
+
+const maxCleanVerifyPaths = 64
+
+// gitPathsMatchHead verifies that every path in toIndex matches the blob bytes
+// at headSHA (by SHA-256) and every path in toDelete is absent from headSHA.
+// Fails closed on any git error, timeout, missing metadata, or excessive path count.
+func gitPathsMatchHead(
+	ctx context.Context,
+	repoDir string,
+	headSHA string,
+	toIndex []string,
+	toDelete []string,
+	meta map[string]RepoFileMeta,
+	logf func(string, ...any),
+) bool {
+	if strings.TrimSpace(repoDir) == "" || strings.TrimSpace(headSHA) == "" {
+		return false
+	}
+	if len(toIndex)+len(toDelete) > maxCleanVerifyPaths {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	env := scrubbedGitEnv()
+	for _, p := range toIndex {
+		m, ok := meta[p]
+		if !ok || m.SHA256 == "" {
+			return false
+		}
+		runCtx, cancel := context.WithTimeout(ctx, defaultGitLocalTimeout)
+		cmd := exec.CommandContext(runCtx, "git", "--no-replace-objects", "--no-optional-locks", "-C", repoDir, "cat-file", "blob", headSHA+":./"+p)
+		configureGitCommand(cmd)
+		cmd.Env = env
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			cancel()
+			return false
+		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			cancel()
+			return false
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, stdout)
+		waitErr := cmd.Wait()
+		cancel()
+		if copyErr != nil || waitErr != nil {
+			if logf != nil {
+				logf("warning: git head blob check failed for %s: %v", p, waitErr)
+			}
+			return false
+		}
+		if hex.EncodeToString(h.Sum(nil)) != m.SHA256 {
+			return false
+		}
+	}
+	for _, p := range toDelete {
+		runCtx, cancel := context.WithTimeout(ctx, defaultGitLocalTimeout)
+		cmd := exec.CommandContext(runCtx, "git", "--no-replace-objects", "--literal-pathspecs", "--no-optional-locks", "-C", repoDir, "ls-tree", "--name-only", "-z", headSHA, "--", p)
+		configureGitCommand(cmd)
+		cmd.Env = env
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		cancel()
+		if err != nil {
+			if logf != nil {
+				logf("warning: git head delete check failed for %s: %v", p, err)
+			}
+			return false
+		}
+		if stdout.Len() != 0 {
+			return false
+		}
+	}
+	return true
 }

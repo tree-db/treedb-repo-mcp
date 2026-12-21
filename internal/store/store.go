@@ -163,6 +163,7 @@ type SyncStateRecord struct {
 	SourceKind             string    `json:"source_kind,omitempty"`
 	HeadSHA                string    `json:"head_sha,omitempty"`
 	WorkingTreeClean       *bool     `json:"working_tree_clean,omitempty"`
+	BaseInvalidated        bool      `json:"base_invalidated,omitempty"`
 	FilesIndexed           int       `json:"files_indexed,omitempty"`
 	ChunksIndexed          int       `json:"chunks_indexed,omitempty"`
 	SymbolsIndexed         int       `json:"symbols_indexed,omitempty"`
@@ -2463,6 +2464,8 @@ func DecodeSyncStateRecord(raw []byte, rec *SyncStateRecord) error {
 			rec.HeadSHA, err = jsoncodec.String(val, dt, &scratch)
 		case "working_tree_clean":
 			rec.WorkingTreeClean, err = jsoncodec.BoolPtr(val, dt)
+		case "base_invalidated":
+			rec.BaseInvalidated, err = jsoncodec.Bool(val, dt)
 		case "files_indexed":
 			rec.FilesIndexed, err = jsoncodec.Int(val, dt)
 		case "chunks_indexed":
@@ -2590,6 +2593,7 @@ func SyncStateEqualExceptSyncedAt(a, b SyncStateRecord) bool {
 		a.SourceKind == b.SourceKind &&
 		a.HeadSHA == b.HeadSHA &&
 		wtEq &&
+		a.BaseInvalidated == b.BaseInvalidated &&
 		a.FilesIndexed == b.FilesIndexed &&
 		a.ChunksIndexed == b.ChunksIndexed &&
 		a.SymbolsIndexed == b.SymbolsIndexed &&

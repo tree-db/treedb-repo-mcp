@@ -416,7 +416,18 @@ func (e *Engine) verifyOverlayBaseStable(ov *commitOverlay) bool {
 	if !rec.SyncedAt.Equal(ov.BaseSyncedAt) {
 		return false
 	}
-	return rec.WorkingTreeClean != nil && *rec.WorkingTreeClean
+	return !rec.BaseInvalidated && rec.WorkingTreeClean != nil && *rec.WorkingTreeClean
+}
+
+func validateOverlayBaseClean(rec store.SyncStateRecord, baseSHA string) error {
+	short := baseSHA[:min(12, len(baseSHA))]
+	if rec.BaseInvalidated {
+		return fmt.Errorf("commit-pinned ref failed closed: base index at %s is invalidated by an in-progress or interrupted sync (wait for sync to finish or run sync again)", short)
+	}
+	if rec.WorkingTreeClean == nil || !*rec.WorkingTreeClean {
+		return fmt.Errorf("commit-pinned ref failed closed: base index at %s was not synced from a clean git working tree (commit or stash changes and run sync first)", short)
+	}
+	return nil
 }
 
 // resolveCommitOverlay verifies ref against the repository and returns either
@@ -448,8 +459,8 @@ func (e *Engine) resolveCommitOverlay(ctx context.Context, ref string) (*commitO
 	if !ok || baseSHA == "" {
 		return nil, errors.New("commit-pinned ref failed closed: repository has no indexed git head_sha (run sync first)")
 	}
-	if rec.WorkingTreeClean == nil || !*rec.WorkingTreeClean {
-		return nil, fmt.Errorf("commit-pinned ref failed closed: base index at %s was not synced from a clean git working tree (commit or stash changes and run sync first)", baseSHA[:min(12, len(baseSHA))])
+	if err := validateOverlayBaseClean(rec, baseSHA); err != nil {
+		return nil, err
 	}
 	targetSHA, err := gitResolveCommitSHA(ctx, repoDir, ref)
 	if err != nil {
