@@ -206,6 +206,7 @@ func (a *FindingAccumulator) Apply(delta FindingDelta) ApplyStats {
 	// 3. Apply additions with monotonic IDs and exact active deduplication.
 	for _, raw := range delta.Add {
 		f := normalizeReviewFindingFields(cloneReviewFinding(raw))
+		f.InDiffHunk = false
 		if f.Line < 0 || f.EndLine < 0 || (f.Line > 0 && f.EndLine > 0 && f.EndLine < f.Line) {
 			stats.Warnings = append(stats.Warnings, fmt.Sprintf("skipped add with invalid line range %d-%d for path %q", f.Line, f.EndLine, f.Path))
 			continue
@@ -885,6 +886,7 @@ func decodeFindingDeltaPayload(data []byte) (FindingDelta, error) {
 					return fmt.Errorf("autoreview: add line range %d-%d is inverted", f.Line, f.EndLine)
 				}
 				f = normalizeReviewFindingFields(f)
+				f.InDiffHunk = false
 				if f.Severity != "" && SeverityRank(f.Severity) == 0 {
 					return fmt.Errorf("autoreview: invalid add.severity %q (expected critical|high|medium|low)", f.Severity)
 				}

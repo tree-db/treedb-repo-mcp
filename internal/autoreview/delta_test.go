@@ -322,12 +322,23 @@ func TestFindingAccumulator_LineRangeInvariantsAndIndexSanitization(t *testing.T
 	if got := reloc.Entries()[0]; got.Severity != "high" || got.Title != "Moved" {
 		t.Fatalf("invalid severity patch mutated high-severity finding: %+v", got)
 	}
+
+	// Delta additions must never retain caller- or model-supplied InDiffHunk flags.
+	addStats := reloc.Apply(FindingDelta{
+		Add: []ReviewFinding{{Path: "f.go", Line: 1, Severity: "medium", Title: "Added", Body: "body", InDiffHunk: true}},
+	})
+	if addStats.Added != 1 {
+		t.Fatalf("expected 1 added finding, got %+v", addStats)
+	}
+	if got := reloc.Entries(); got[len(got)-1].InDiffHunk {
+		t.Fatalf("expected InDiffHunk cleared on added finding, got %+v", got[len(got)-1])
+	}
 }
 
 func TestParseFindingDelta(t *testing.T) {
 	t.Run("direct json", func(t *testing.T) {
 		raw := []byte(`{
-			"add": [{"path": " a.go ", "line": 7, "severity": "HIGH", "title": " Bug ", "body": " Desc "}],
+			"add": [{"path": " a.go ", "line": 7, "severity": "HIGH", "title": " Bug ", "body": " Desc ", "in_diff_hunk": true}],
 			"update": [{"id": " f1 ", "severity": "medium", "end_line": null}],
 			"remove": [{"id": "f2", "reason": "false positive"}],
 			"review_confirmed": true,
@@ -340,8 +351,8 @@ func TestParseFindingDelta(t *testing.T) {
 		if !d.ReviewConfirmed || d.Summary != "done" {
 			t.Fatalf("unexpected delta header: %+v", d)
 		}
-		if len(d.Add) != 1 || d.Add[0].Path != "a.go" || d.Add[0].Severity != "high" || d.Add[0].Title != "Bug" {
-			t.Fatalf("unexpected add: %+v", d.Add)
+		if len(d.Add) != 1 || d.Add[0].Path != "a.go" || d.Add[0].Severity != "high" || d.Add[0].Title != "Bug" || d.Add[0].InDiffHunk {
+			t.Fatalf("unexpected add (expected InDiffHunk cleared): %+v", d.Add)
 		}
 		if len(d.Update) != 1 || d.Update[0].ID != "f1" || d.Update[0].Severity == nil || *d.Update[0].Severity != "medium" || d.Update[0].EndLine != nil {
 			t.Fatalf("unexpected update: %+v", d.Update)
