@@ -761,6 +761,12 @@ func runRawCLIPrompt(ctx context.Context, r *CLIRunner, req ReviewRequest, promp
 	runErr := cmd.Run()
 	elapsedMs := time.Since(start).Milliseconds()
 
+	if kind == config.AutoReviewRunnerPi {
+		if ovErr := extractPiStdoutOverflowError(stdout.truncated); ovErr != nil {
+			return passInvokeResult{}, ovErr
+		}
+	}
+
 	if runErr != nil {
 		if kind == config.AutoReviewRunnerPi {
 			if structErr := extractPiStructuredFailure(stdout.buf.Bytes()); structErr != nil {
@@ -775,10 +781,6 @@ func runRawCLIPrompt(ctx context.Context, r *CLIRunner, req ReviewRequest, promp
 			return passInvokeResult{}, fmt.Errorf("autoreview: %s runner failed: %w: %s", kind, runErr, truncateErrSnippet(errText, 512))
 		}
 		return passInvokeResult{}, fmt.Errorf("autoreview: %s runner failed: %w", kind, runErr)
-	}
-
-	if kind == config.AutoReviewRunnerPi && stdout.truncated {
-		return passInvokeResult{}, fmt.Errorf("%w: pi stdout exceeded %d byte capture limit", ErrRetryableRunner, maxRunnerStdoutBytes)
 	}
 
 	res, err := extractRawRunnerEnvelope(stdout.buf.Bytes())

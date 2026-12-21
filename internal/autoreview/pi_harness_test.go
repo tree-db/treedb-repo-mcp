@@ -490,6 +490,31 @@ sleep 5
 		t.Fatalf("unexpected recovered output: %+v", out)
 	}
 
+	// Timeout test with a valid review followed by >16 MiB output overflow MUST reject recovery.
+	fakePiOverflow := filepath.Join(tmp, "fake-pi-overflow")
+	overflowScript := `#!/bin/sh
+cat >/dev/null
+cat <<'EOF'
+{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}
+{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}
+{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","content":[{"type":"text","text":"{\"summary\":\"Partial review complete.\",\"findings\":[]}"}],"usage":{"input":100,"output":20},"stopReason":"stop"}}
+EOF
+dd if=/dev/zero bs=1048576 count=17 2>/dev/null | tr '\0' 'x'
+sleep 5
+`
+	if err := os.WriteFile(fakePiOverflow, []byte(overflowScript), 0o755); err != nil {
+		t.Fatalf("write fake-pi-overflow: %v", err)
+	}
+	rOverflow := &CLIRunner{
+		Runner:   config.AutoReviewRunnerPi,
+		Bin:      fakePiOverflow,
+		RealHome: realHome,
+		Timeout:  300 * time.Millisecond,
+	}
+	if _, err := rOverflow.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 44}); !errors.Is(err, ErrRetryableRunner) || !strings.Contains(err.Error(), "exceeded") {
+		t.Fatalf("expected overflow ErrRetryableRunner before timeout recovery, got: %v", err)
+	}
+
 	// MCP failure MUST NOT be masked by timeout recovery.
 	mcpFailRaw := []byte(strings.Join([]string{
 		`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"failed closed"}]}}`,
@@ -515,11 +540,41 @@ sleep 5
 		t.Fatalf("expected extractRawRunnerEnvelope to reject provisional toolUse/pending stream, got: %v", err)
 	}
 
-	// Verify limitedBuffer flags stdout overflow explicitly.
+	// Verify limitedBuffer flags stdout overflow explicitly and extractPiStdoutOverflowError
+	// rejects truncated Pi streams before partial-output recovery.
 	lb := &limitedBuffer{limit: 4}
 	_, _ = lb.Write([]byte("123456"))
 	if !lb.truncated || lb.buf.String() != "1234" {
 		t.Fatalf("expected limitedBuffer truncated=true and buf=%q, got truncated=%v buf=%q", "1234", lb.truncated, lb.buf.String())
+	}
+	if ovErr := extractPiStdoutOverflowError(lb.truncated); !errors.Is(ovErr, ErrRetryableRunner) {
+		t.Fatalf("expected ErrRetryableRunner for truncated Pi stdout, got: %v", ovErr)
+	}
+
+	// Generic type="session" metadata followed by a conventional type="result" envelope
+	// must NOT be claimed as a Pi stream.
+	genericSessionResult := []byte(strings.Join([]string{
+		`{"type":"session","id":"s1"}`,
+		`{"type":"result","result":"{\"summary\":\"Generic ok.\",\"findings\":[]}"}`,
+	}, "\n"))
+	genOut, err := ParseRunnerOutput(genericSessionResult)
+	if err != nil || genOut.Summary != "Generic ok." {
+		t.Fatalf("expected generic session+result stream to parse via generic envelope, got out=%+v err=%v", genOut, err)
+	}
+	genEnv, err := extractRawRunnerEnvelope(genericSessionResult)
+	if err != nil || !strings.Contains(genEnv.rawText, "Generic ok.") {
+		t.Fatalf("expected extractRawRunnerEnvelope to accept generic session+result stream, got env=%+v err=%v", genEnv, err)
+	}
+
+	// Valid zero-tool review whose finding body literally says "no MCP tools" must NOT
+	// be rejected as an MCP outage.
+	noMCPToolsFinding := []byte(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"One issue found.\",\"findings\":[{\"path\":\"a.go\",\"line\":1,\"severity\":\"medium\",\"title\":\"Fallback\",\"body\":\"The fallback registers no MCP tools when configuration is empty.\"}]}"}],"stopReason":"stop"}}`)
+	noMCPOut, err := ParseRunnerOutput(noMCPToolsFinding)
+	if err != nil || len(noMCPOut.Findings) != 1 {
+		t.Fatalf("expected finding mentioning 'no MCP tools' to pass ParseRunnerOutput, got out=%+v err=%v", noMCPOut, err)
+	}
+	if _, err := extractRawRunnerEnvelope(noMCPToolsFinding); err != nil {
+		t.Fatalf("expected finding mentioning 'no MCP tools' to pass extractRawRunnerEnvelope, got: %v", err)
 	}
 
 	// Provisional JSON from a toolUse turn followed by a completed tool call and an

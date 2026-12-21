@@ -639,7 +639,8 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 		}
 		return autoreview.ReviewRecord{}, http.StatusBadGateway, err
 	}
-	mode := strings.ToLower(strings.TrimSpace(modeOverride))
+	explicitMode := strings.ToLower(strings.TrimSpace(modeOverride))
+	mode := explicitMode
 	if mode == "" {
 		mode = cfg.EffectiveMode()
 	}
@@ -649,7 +650,7 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 			return existing, http.StatusOK, nil
 		}
 	}
-	cand.Mode = mode
+	cand.Mode = explicitMode
 	cand.Force = true
 	statusLabel := "queued"
 	subRes, retainedMode := mgr.TrySubmit(cand)

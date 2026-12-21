@@ -252,7 +252,7 @@ func hasPiAPIKeyForProvider(provider string, env []string) bool {
 
 func isPiEventType(typ string) bool {
 	switch typ {
-	case "message_end", "tool_execution_start", "tool_execution_end", "agent_end", "agent_start", "turn_start", "turn_end", "session":
+	case "message_end", "tool_execution_start", "tool_execution_end", "agent_end", "agent_start", "turn_start", "turn_end":
 		return true
 	default:
 		return false
@@ -529,7 +529,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	if tel.MCPFailureReason != "" {
 		return tel, true, fmt.Errorf("%w: pi MCP tool failed: %s", ErrRetryableRunner, truncateErrSnippet(tel.MCPFailureReason, 300))
 	}
-	if tel.TreeDBToolSuccessCount == 0 && claimsMCPUnavailable(tel.LastAssistantText) {
+	if tel.TreeDBToolSuccessCount == 0 && textLooksUnstructuredMCPOutage(tel.LastAssistantText) {
 		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with 0 successful treedb tool calls", ErrRetryableRunner)
 	}
 	if tel.StopReason == "error" || tel.StopReason == "aborted" {
@@ -584,6 +584,43 @@ func parsePiJSONOutput(raw []byte) (ReviewOutput, PiTelemetry, bool, error) {
 	out.Model = tel.Model
 	out.RawOutput = string(bytes.TrimSpace(raw))
 	return out, tel, true, nil
+}
+
+// textLooksUnstructuredMCPOutage checks claimsMCPUnavailable only when text is
+// NOT a structured review JSON payload (avoiding false positives from finding
+// titles/bodies such as "registers no MCP tools when configuration is empty").
+// Structured JSON summaries are checked after decoding in parsePiJSONOutput.
+func textLooksUnstructuredMCPOutage(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	if extracted, ok := extractJSONObjectFromText([]byte(trimmed)); ok {
+		if out, err := decodeReviewPayload(extracted); err == nil {
+			return claimsMCPUnavailable(out.Summary)
+		}
+		var summary string
+		var scratch []byte
+		if jsoncodec.DecodeObject(extracted, func(k, v []byte, dt jsonparser.ValueType) error {
+			if string(k) == "summary" && dt == jsonparser.String {
+				summary, _ = jsoncodec.String(v, dt, &scratch)
+			}
+			return nil
+		}) == nil && strings.TrimSpace(summary) != "" {
+			return claimsMCPUnavailable(summary)
+		}
+	}
+	return claimsMCPUnavailable(trimmed)
+}
+
+// extractPiStdoutOverflowError returns a retryable error when Pi stdout
+// exceeded the capture buffer limit (checked before both failure parsing and
+// deadline partial-output recovery).
+func extractPiStdoutOverflowError(truncated bool) error {
+	if !truncated {
+		return nil
+	}
+	return fmt.Errorf("%w: pi stdout exceeded %d byte capture limit", ErrRetryableRunner, maxRunnerStdoutBytes)
 }
 
 // extractPiStructuredFailure inspects stdout from a nonzero-exit Pi run and

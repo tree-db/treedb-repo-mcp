@@ -309,3 +309,76 @@ func TestMultiDaemon_AutoReviewShouldSkipPoll_InfraRetryBackoff(t *testing.T) {
 		t.Fatal("expected autoReviewShouldSkipPoll=true for terminal exhausted failure")
 	}
 }
+
+func TestMultiDaemon_TriggerAutoReview_OmitsDefaultModeOverride(t *testing.T) {
+	st, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	baseSHA := strings.Repeat("1", 40)
+	headSHA := strings.Repeat("2", 40)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"title":"t","body":"b","html_url":"https://github.com/tree-db/demo/pull/77","state":"open","draft":false,"user":{"login":"dev","type":"User"},"base":{"sha":%q},"head":{"sha":%q}}`, baseSHA, headSHA)
+	}))
+	defer srv.Close()
+
+	cfg := config.AutoReviewConfig{
+		Enabled:   true,
+		Mode:      config.AutoReviewModeComment,
+		Allowlist: []string{"tree-db/*"},
+	}
+	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
+		Store:           st,
+		Config:          cfg,
+		RepoDirResolver: func(context.Context, string) (string, error) { return "", nil },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	md := &MultiDaemon{
+		regConfig:            config.RegistryConfig{AutoReview: &cfg},
+		autoReviewStore:      st,
+		autoReviewMgr:        mgr,
+		autoReviewAPIBase:    srv.URL,
+		autoReviewHTTPClient: srv.Client(),
+	}
+
+	// Pre-seed a due failed dry_run record.
+	outcome, err := st.TryClaim("tree-db/demo", 77, headSHA, autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeDryRun,
+		Runner:  config.AutoReviewRunnerPi,
+	})
+	if err != nil || !outcome.Claimed {
+		t.Fatalf("TryClaim: claimed=%v err=%v", outcome.Claimed, err)
+	}
+	if _, err := st.MarkResult(outcome.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Mode:       config.AutoReviewModeDryRun,
+		Error:      "autoreview: retryable runner error: transient",
+		RetryCount: 1,
+		RetryAfter: time.Now().UTC().Add(-5 * time.Second).Unix(),
+	}); err != nil {
+		t.Fatalf("MarkResult: %v", err)
+	}
+
+	// Trigger without modeOverride -> RunOnce would preserve dry_run rather than
+	// treating cfg.EffectiveMode() ("comment") as an explicit override.
+	_, statusCode, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 77, "")
+	if err != nil || statusCode != http.StatusAccepted {
+		t.Fatalf("TriggerAutoReview: status=%d err=%v", statusCode, err)
+	}
+	// Duplicate submit with explicit "comment" would still report retainedMode="comment"
+	// from TrySubmit, whereas our empty cand.Mode leaves retainedMode="comment" (effective)
+	// ONLY for the queued response label while RunOnce sees cand.Mode=="".
+	// Confirm the queued record in Store was NOT overwritten to comment during TriggerAutoReview.
+	got, found, err := st.Get(outcome.Record.ID)
+	if err != nil || !found || got.Mode != config.AutoReviewModeDryRun {
+		t.Fatalf("expected stored record to retain mode=dry_run, found=%v rec=%+v err=%v", found, got, err)
+	}
+}
