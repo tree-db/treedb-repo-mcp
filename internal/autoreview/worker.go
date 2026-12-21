@@ -1050,8 +1050,7 @@ func isRetryableFailedRecord(rec ReviewRecord, now time.Time) bool {
 		!rec.StaleReclaimed &&
 		rec.RetryCount <= maxInfraRetries &&
 		rec.RetryAfter > 0 &&
-		now.Unix() >= rec.RetryAfter &&
-		IsRetryableInfraError(errors.New(rec.Error))
+		now.Unix() >= rec.RetryAfter
 }
 
 type reviewV2Runner interface {

@@ -359,6 +359,65 @@ func TestParseRunnerOutput_PiJSON_TokensAndMCPFailures(t *testing.T) {
 	if _, err := ParseRunnerOutput([]byte(unavailStream)); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected ErrRetryableRunner when 0 treedb calls and summary claims MCP unavailable, got: %v", err)
 	}
+
+	// Transient HTTP 503 TreeDB tool error followed by an empty review must fail loudly.
+	http503Stream := strings.Join([]string{
+		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"HTTP 503 Service Unavailable"}]}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Clean.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+	}, "\n")
+	if _, err := ParseRunnerOutput([]byte(http503Stream)); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ErrRetryableRunner on TreeDB HTTP 503 tool error, got: %v", err)
+	}
+	if _, err := extractRawRunnerEnvelope([]byte(http503Stream)); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner on TreeDB HTTP 503 tool error, got: %v", err)
+	}
+
+	// Non-retryable TreeDB error with assistant claiming MCP unavailable still fails (0 successful calls).
+	failedOnlyStream := strings.Join([]string{
+		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"internal error"}]}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"MCP tools were unavailable.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+	}, "\n")
+	if _, err := ParseRunnerOutput([]byte(failedOnlyStream)); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ErrRetryableRunner when only attempted treedb tool call errored and summary claims unavailable, got: %v", err)
+	}
+}
+
+func TestPiHarness_NonZeroExitPreservesStructuredFailure(t *testing.T) {
+	tmp := t.TempDir()
+	realHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(filepath.Join(realHome, ".pi", "agent"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realHome, ".pi", "agent", "auth.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write auth.json: %v", err)
+	}
+
+	fakePi := filepath.Join(tmp, "fake-pi-err")
+	script := `#!/bin/sh
+cat >/dev/null
+cat <<'EOF'
+{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"upstream socket reset"}}
+EOF
+exit 1
+`
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-pi-err: %v", err)
+	}
+
+	r := &CLIRunner{
+		Runner:   config.AutoReviewRunnerPi,
+		Bin:      fakePi,
+		RealHome: realHome,
+		Timeout:  5 * time.Second,
+	}
+	if _, err := r.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 2}); !errors.Is(err, ErrRetryableRunner) || !strings.Contains(err.Error(), "upstream socket reset") {
+		t.Fatalf("expected Review ErrRetryableRunner with upstream socket reset, got: %v", err)
+	}
+	if _, err := runRawCLIPrompt(context.Background(), r, ReviewRequest{Repo: "tree-db/demo", PRNumber: 2}, "prompt"); !errors.Is(err, ErrRetryableRunner) || !strings.Contains(err.Error(), "upstream socket reset") {
+		t.Fatalf("expected runRawCLIPrompt ErrRetryableRunner with upstream socket reset, got: %v", err)
+	}
 }
 
 func TestPiHarness_GracefulPartialRecoveryOnTimeout(t *testing.T) {
@@ -461,7 +520,7 @@ func TestManager_BoundedInfraFailureRetryability(t *testing.T) {
 		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
 			n := atomic.AddInt32(&calls, 1)
 			if n == 1 {
-				return ReviewOutput{}, fmt.Errorf("%w: MCP failed closed", ErrRetryableRunner)
+				return ReviewOutput{}, fmt.Errorf("%w: opaque transient provider disconnect", ErrRetryableRunner)
 			}
 			return ReviewOutput{Summary: "Recovered on retry."}, nil
 		}),
@@ -484,6 +543,11 @@ func TestManager_BoundedInfraFailureRetryability(t *testing.T) {
 	}
 	if rec1.Status != StatusFailed || rec1.RetryCount != 1 || rec1.RetryAfter <= baseTime.Unix() {
 		t.Fatalf("unexpected retryable failure record: %+v", rec1)
+	}
+
+	// 1b. Persisted RetryAfter > 0 governs retryability even without substring keywords.
+	if !isRetryableFailedRecord(ReviewRecord{Status: StatusFailed, RetryCount: 1, RetryAfter: baseTime.Unix(), Error: "opaque error with no keywords"}, baseTime) {
+		t.Fatal("expected persisted RetryAfter > 0 record to remain retryable regardless of error text")
 	}
 
 	// 2. Immediate re-call before backoff expires must NOT re-run runner.

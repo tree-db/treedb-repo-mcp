@@ -762,6 +762,11 @@ func runRawCLIPrompt(ctx context.Context, r *CLIRunner, req ReviewRequest, promp
 	elapsedMs := time.Since(start).Milliseconds()
 
 	if runErr != nil {
+		if kind == config.AutoReviewRunnerPi {
+			if structErr := extractPiStructuredFailure(stdout.buf.Bytes()); structErr != nil {
+				return passInvokeResult{}, fmt.Errorf("autoreview: pi runner failed: %w", structErr)
+			}
+		}
 		errText := strings.TrimSpace(stderr.String())
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			return passInvokeResult{}, fmt.Errorf("autoreview: %s runner timed out after %s: %w", kind, timeout, runCtx.Err())

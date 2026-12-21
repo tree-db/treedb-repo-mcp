@@ -34,19 +34,20 @@ type piMCPConfigFile struct {
 // PiTelemetry captures structured metrics extracted from Pi's --mode json
 // NDJSON event stream.
 type PiTelemetry struct {
-	InputTokens         int64
-	OutputTokens        int64
-	CacheReadTokens     int64
-	CacheWriteTokens    int64
-	ReasoningTokens     int64
-	DurationMs          int64
-	Model               string
-	ToolCallCount       int
-	TreeDBToolCallCount int
-	LastAssistantText   string
-	StopReason          string
-	ErrorMessage        string
-	MCPFailureReason    string
+	InputTokens            int64
+	OutputTokens           int64
+	CacheReadTokens        int64
+	CacheWriteTokens       int64
+	ReasoningTokens        int64
+	DurationMs             int64
+	Model                  string
+	ToolCallCount          int
+	TreeDBToolCallCount    int
+	TreeDBToolSuccessCount int
+	LastAssistantText      string
+	StopReason             string
+	ErrorMessage           string
+	MCPFailureReason       string
 }
 
 // piHarness adapts the Pi Coding Agent CLI (1.10.0+) to CLIRunner with a fully
@@ -271,6 +272,8 @@ func detectPiMCPFailure(text string) string {
 	}
 	low := strings.ToLower(trimmed)
 	for _, needle := range []string{
+		"retryable runner error",
+		"mcp tools unavailable",
 		"failed closed",
 		"clean git working tree",
 		"invalidated by an in-progress",
@@ -326,8 +329,10 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 
 	seenToolIDs := make(map[string]struct{})
 	seenTreeDBIDs := make(map[string]struct{})
+	succeededTreeDBIDs := make(map[string]struct{})
 	anonToolExecCount := 0
 	anonTreeDBExecCount := 0
+	anonTreeDBSuccessCount := 0
 	msgToolCallCount := 0
 	msgTreeDBToolCallCount := 0
 	hasToolExecEvents := false
@@ -457,15 +462,24 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				seenToolIDs[toolCallID] = struct{}{}
 				if isTreeDBMCPToolName(toolName) {
 					seenTreeDBIDs[toolCallID] = struct{}{}
+					if typ == "tool_execution_end" && !isErr {
+						succeededTreeDBIDs[toolCallID] = struct{}{}
+					}
 				}
 			} else if typ == "tool_execution_start" {
 				anonToolExecCount++
 				if isTreeDBMCPToolName(toolName) {
 					anonTreeDBExecCount++
 				}
+			} else if typ == "tool_execution_end" && !isErr && isTreeDBMCPToolName(toolName) {
+				anonTreeDBSuccessCount++
 			}
 			if typ == "tool_execution_end" && isErr {
-				if reason := detectPiMCPFailure(resText); reason != "" && tel.MCPFailureReason == "" {
+				reason := detectPiMCPFailure(resText)
+				if reason == "" && isTreeDBMCPToolName(toolName) && IsRetryableInfraError(errors.New(resText)) {
+					reason = strings.TrimSpace(resText)
+				}
+				if reason != "" && tel.MCPFailureReason == "" {
 					tel.MCPFailureReason = reason
 				}
 			}
@@ -479,6 +493,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	if hasToolExecEvents {
 		tel.ToolCallCount = len(seenToolIDs) + anonToolExecCount
 		tel.TreeDBToolCallCount = len(seenTreeDBIDs) + anonTreeDBExecCount
+		tel.TreeDBToolSuccessCount = len(succeededTreeDBIDs) + anonTreeDBSuccessCount
 		if tel.ToolCallCount < msgToolCallCount {
 			tel.ToolCallCount = msgToolCallCount
 		}
@@ -488,13 +503,14 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	} else {
 		tel.ToolCallCount = msgToolCallCount
 		tel.TreeDBToolCallCount = msgTreeDBToolCallCount
+		tel.TreeDBToolSuccessCount = msgTreeDBToolCallCount
 	}
 
 	if tel.MCPFailureReason != "" {
 		return tel, true, fmt.Errorf("%w: pi MCP tool failed: %s", ErrRetryableRunner, truncateErrSnippet(tel.MCPFailureReason, 300))
 	}
-	if tel.TreeDBToolCallCount == 0 && claimsMCPUnavailable(tel.LastAssistantText) {
-		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with 0 treedb tool calls", ErrRetryableRunner)
+	if tel.TreeDBToolSuccessCount == 0 && claimsMCPUnavailable(tel.LastAssistantText) {
+		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with 0 successful treedb tool calls", ErrRetryableRunner)
 	}
 	if tel.StopReason == "error" || tel.StopReason == "aborted" {
 		msg := tel.ErrorMessage
@@ -527,8 +543,8 @@ func parsePiJSONOutput(raw []byte) (ReviewOutput, PiTelemetry, bool, error) {
 	if err != nil {
 		return ReviewOutput{}, tel, true, err
 	}
-	if tel.TreeDBToolCallCount == 0 && claimsMCPUnavailable(out.Summary) {
-		return ReviewOutput{}, tel, true, fmt.Errorf("%w: pi summary reported MCP tools unavailable with 0 treedb tool calls", ErrRetryableRunner)
+	if tel.TreeDBToolSuccessCount == 0 && claimsMCPUnavailable(out.Summary) {
+		return ReviewOutput{}, tel, true, fmt.Errorf("%w: pi summary reported MCP tools unavailable with 0 successful treedb tool calls", ErrRetryableRunner)
 	}
 	out.InputTokens = tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens
 	out.OutputTokens = tel.OutputTokens + tel.ReasoningTokens
@@ -536,6 +552,16 @@ func parsePiJSONOutput(raw []byte) (ReviewOutput, PiTelemetry, bool, error) {
 	out.Model = tel.Model
 	out.RawOutput = string(bytes.TrimSpace(raw))
 	return out, tel, true, nil
+}
+
+// extractPiStructuredFailure inspects stdout from a nonzero-exit Pi run and
+// returns its structured failure error (preserving ErrRetryableRunner) if any.
+func extractPiStructuredFailure(raw []byte) error {
+	_, isPi, err := parsePiJSONStream(raw)
+	if isPi && err != nil {
+		return err
+	}
+	return nil
 }
 
 // extractGracefulPiPartialOutput attempts to recover a valid review JSON object
@@ -669,6 +695,8 @@ func IsRetryableInfraError(err error) bool {
 	}
 	low := strings.ToLower(err.Error())
 	for _, needle := range []string{
+		"retryable runner error",
+		"mcp tools unavailable",
 		"failed closed",
 		"clean git working tree",
 		"invalidated by an in-progress",

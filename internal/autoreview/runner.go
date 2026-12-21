@@ -583,6 +583,9 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 
 	if runErr != nil {
 		if kind == config.AutoReviewRunnerPi {
+			if structErr := extractPiStructuredFailure(stdout.buf.Bytes()); structErr != nil {
+				return ReviewOutput{}, fmt.Errorf("autoreview: pi runner failed: %w", structErr)
+			}
 			if partial, ok := extractGracefulPiPartialOutput(stdout.buf.Bytes(), runCtx.Err()); ok {
 				if r.Logf != nil {
 					r.Logf("autoreview: pi runner timed out after %s; recovered valid partial JSON output", timeout)
