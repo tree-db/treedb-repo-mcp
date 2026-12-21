@@ -657,6 +657,24 @@ sleep 5
 		}
 	}
 
+	// Earlier successful TreeDB call followed by HTTP 500 / fetch failed and an
+	// outage summary with empty findings must fail loudly in both parsers.
+	for _, laterErr := range []string{"HTTP 500 Internal Server Error", "fetch failed"} {
+		mixedStream := []byte(strings.Join([]string{
+			`{"type":"tool_execution_start","toolCallId":"t_ok","toolName":"mcp__treedb__review_context"}`,
+			`{"type":"tool_execution_end","toolCallId":"t_ok","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}`,
+			`{"type":"tool_execution_start","toolCallId":"t_fail","toolName":"mcp__treedb__get_file_context"}`,
+			fmt.Sprintf(`{"type":"tool_execution_end","toolCallId":"t_fail","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":%q}]}}`, laterErr),
+			`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"MCP tools were unavailable.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+		}, "\n"))
+		if _, err := ParseRunnerOutput(mixedStream); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for mixed success + %q, got: %v", laterErr, err)
+		}
+		if _, err := extractRawRunnerEnvelope(mixedStream); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for mixed success + %q, got: %v", laterErr, err)
+		}
+	}
+
 	// Failed TreeDB tool result with explicit "MCP server is unavailable" followed by
 	// a clean JSON review must fail loudly with ErrRetryableRunner.
 	mcpServerUnavailTool := []byte(strings.Join([]string{

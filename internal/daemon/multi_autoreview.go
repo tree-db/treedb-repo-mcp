@@ -544,7 +544,7 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 				if m.autoReviewShouldSkipPoll(cand, cfg) {
 					continue
 				}
-				if mgr.Submit(cand) {
+				if res, _ := mgr.TrySubmitWithDisplayMode(cand, m.resolveBackgroundDisplayMode(cand, cfg)); res == autoreview.SubmitQueued {
 					submitted++
 				}
 			}
@@ -605,7 +605,7 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 				if m.autoReviewShouldSkipPoll(cand, cfg) {
 					continue
 				}
-				if mgr.Submit(cand) {
+				if res, _ := mgr.TrySubmitWithDisplayMode(cand, m.resolveBackgroundDisplayMode(cand, cfg)); res == autoreview.SubmitQueued {
 					submitted++
 				}
 			}
@@ -1028,6 +1028,19 @@ func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg co
 		out = append(out, cand)
 	}
 	return out, nil
+}
+
+func (m *MultiDaemon) resolveBackgroundDisplayMode(cand autoreview.PRCandidate, cfg config.AutoReviewConfig) string {
+	mode := cfg.EffectiveMode()
+	if st := m.AutoReviewStore(); st != nil {
+		recID := autoreview.ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
+		if existing, ok, err := st.Get(recID); err == nil && ok &&
+			autoreview.IsRetryableFailedRecord(existing, time.Now().UTC()) &&
+			strings.TrimSpace(existing.Mode) != "" {
+			return autoreview.MoreRestrictiveReviewMode(mode, existing.Mode)
+		}
+	}
+	return mode
 }
 
 func (m *MultiDaemon) autoReviewShouldSkipPoll(cand autoreview.PRCandidate, cfg config.AutoReviewConfig) bool {

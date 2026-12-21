@@ -422,4 +422,39 @@ func TestMultiDaemon_TriggerAutoReview_OmitsDefaultModeOverride(t *testing.T) {
 	if err != nil || !found || got.Mode != config.AutoReviewModeDryRun {
 		t.Fatalf("expected stored record to retain mode=dry_run, found=%v rec=%+v err=%v", found, got, err)
 	}
+
+	// Background-first submission of a due dry_run failure under comment-mode config
+	// must record dry_run as the retained display mode for subsequent duplicate triggers.
+	headSHA3 := strings.Repeat("4", 40)
+	srv3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"title":"t","body":"b","html_url":"https://github.com/tree-db/demo/pull/79","state":"open","draft":false,"user":{"login":"dev","type":"User"},"base":{"sha":%q},"head":{"sha":%q}}`, baseSHA, headSHA3)
+	}))
+	defer srv3.Close()
+	md.autoReviewAPIBase = srv3.URL
+	cand3 := autoreview.PRCandidate{Repo: "tree-db/demo", PRNumber: 79, BaseSHA: baseSHA, HeadSHA: headSHA3}
+	outcome3, err := st.TryClaim(cand3.Repo, cand3.PRNumber, cand3.HeadSHA, autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeDryRun,
+		Runner:  config.AutoReviewRunnerPi,
+	})
+	if err != nil || !outcome3.Claimed {
+		t.Fatalf("TryClaim #79: claimed=%v err=%v", outcome3.Claimed, err)
+	}
+	if _, err := st.MarkResult(outcome3.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Mode:       config.AutoReviewModeDryRun,
+		Error:      "autoreview: retryable runner error: transient",
+		RetryCount: 1,
+		RetryAfter: time.Now().UTC().Add(-5 * time.Second).Unix(),
+	}); err != nil {
+		t.Fatalf("MarkResult #79: %v", err)
+	}
+	if res, _ := mgr.TrySubmitWithDisplayMode(cand3, md.resolveBackgroundDisplayMode(cand3, cfg)); res != autoreview.SubmitQueued {
+		t.Fatalf("expected background submit queued, got %q", res)
+	}
+	bgDupRec, bgDupStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 79, config.AutoReviewModeComment)
+	if err != nil || bgDupStatus != http.StatusAccepted || bgDupRec.Mode != config.AutoReviewModeDryRun {
+		t.Fatalf("expected background-first retained mode=dry_run on dup trigger, got status=%d mode=%q err=%v", bgDupStatus, bgDupRec.Mode, err)
+	}
 }

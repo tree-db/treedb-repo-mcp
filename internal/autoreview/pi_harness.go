@@ -372,6 +372,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	anonTreeDBExecCount := 0
 	anonTreeDBSuccessCount := 0
 	treeDBToolErrorCount := 0
+	unresolvedTreeDBFailure := ""
 	anonPendingDelta := 0
 	msgToolCallCount := 0
 	msgTreeDBToolCallCount := 0
@@ -521,6 +522,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 						succeededTreeDBIDs[toolCallID] = struct{}{}
 						sawMCPOutageReport = false
 						sawStructuredOutageSummary = false
+						unresolvedTreeDBFailure = ""
 					}
 				}
 			} else if typ == "tool_execution_start" {
@@ -537,11 +539,16 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 					anonTreeDBSuccessCount++
 					sawMCPOutageReport = false
 					sawStructuredOutageSummary = false
+					unresolvedTreeDBFailure = ""
 				}
 			}
 			if typ == "tool_execution_end" && isErr {
 				if isTreeDBMCPToolName(toolName) {
 					treeDBToolErrorCount++
+					unresolvedTreeDBFailure = strings.TrimSpace(resText)
+					if unresolvedTreeDBFailure == "" {
+						unresolvedTreeDBFailure = "treedb tool execution failed"
+					}
 				}
 				reason := detectPiMCPFailure(resText)
 				if reason == "" && isTreeDBMCPToolName(toolName) && (IsRetryableInfraError(errors.New(resText)) || claimsMCPUnavailable(resText)) {
@@ -581,6 +588,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	}
 	if tel.TreeDBToolSuccessCount == 0 && treeDBToolErrorCount > 0 {
 		return tel, true, fmt.Errorf("%w: %d treedb MCP tool call(s) failed with 0 successful calls", ErrRetryableRunner, treeDBToolErrorCount)
+	}
+	if unresolvedTreeDBFailure != "" && sawStructuredOutageSummary {
+		return tel, true, fmt.Errorf("%w: unresolved treedb MCP tool failure with outage summary: %s", ErrRetryableRunner, truncateErrSnippet(unresolvedTreeDBFailure, 300))
 	}
 	if sawMCPOutageReport {
 		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with no subsequent successful treedb tool call", ErrRetryableRunner)
@@ -927,6 +937,10 @@ func IsRetryableInfraError(err error) bool {
 		"http 503",
 		"503 service unavailable",
 		"status 503",
+		"http 500",
+		"500 internal server error",
+		"status 500",
+		"fetch failed",
 		"http 502",
 		"502 bad gateway",
 		"status 502",

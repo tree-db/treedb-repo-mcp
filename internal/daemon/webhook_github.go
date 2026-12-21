@@ -260,7 +260,7 @@ func (m *MultiDaemon) handleGitHubWebhook(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	subRes, _ := mgr.TrySubmit(cand)
+	subRes, _ := mgr.TrySubmitWithDisplayMode(cand, m.resolveBackgroundDisplayMode(cand, cfg))
 	switch subRes {
 	case autoreview.SubmitQueued:
 		if m.logf != nil {
