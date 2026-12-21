@@ -405,6 +405,7 @@ func TestParseFindingDelta(t *testing.T) {
 			{"direct multi-element array with final confirmed", `[{"remove":[{"id":"f1"}],"review_confirmed":false},{"review_confirmed":true}]`},
 			{"fenced multi-element array", "```json\n[{\"remove\":[{\"id\":\"f1\"}],\"review_confirmed\":false},{\"review_confirmed\":true}]\n```"},
 			{"prose-wrapped array", `Result: [{"remove":[{"id":"f1"}],"review_confirmed":false},{"review_confirmed":true}] done`},
+			{"prose-wrapped array followed by unrelated arrays", `Result: [{"review_confirmed":true,"remove":[{"id":"f1"}]}] ` + strings.Repeat(`[] `, 40)},
 			{"unmatched prose brace before array", `Note { Result: [{"remove":[{"id":"f1"}],"review_confirmed":false},{"review_confirmed":true}]`},
 			{"unmatched prose bracket before array", `Note [ [{"review_confirmed":true}]`},
 			{"unmatched prose brace before wrapper with nested review_confirmed", `Note { Result: {"metadata":{"review_confirmed":true}}`},

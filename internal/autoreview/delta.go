@@ -580,19 +580,64 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 		searchFrom = bodyStart + closeRel + 3
 	}
 
+	smallValidatedBytes := 0
+	validatedCache := make(map[span]bool)
+	tryValidate := func(s span) bool {
+		if ok, seen := validatedCache[s]; seen {
+			return ok
+		}
+		cand := trimmed[s.start:s.end]
+		if len(cand) == 0 || len(cand) > maxJSONExtractValidationBytes {
+			validatedCache[s] = false
+			return false
+		}
+		if smallValidatedBytes+len(cand) > maxJSONExtractValidationBytes {
+			validatedCache[s] = false
+			return false
+		}
+		smallValidatedBytes += len(cand)
+		ok := jsoncodec.Valid(cand)
+		validatedCache[s] = ok
+		return ok
+	}
+
+	type candidate struct {
+		span
+		insideValidArray bool
+	}
+
 	// Bounded single-pass stack-based balanced {...} scan preferring objects
-	// containing "review_confirmed".
+	// containing "review_confirmed". Track array containment directly on retained
+	// candidates when a closing ']' completes an enclosing array so trailing
+	// unrelated [] spans cannot evict array boundaries independently.
 	confirmedOffsets := findAllSubsliceOffsets(trimmed, []byte(`"review_confirmed"`), 128)
 	const maxBraceDepth = 512
 	openStack := make([]int, 0, 32)
 	bracketStack := make([]int, 0, 16)
 	var (
-		withConfirmed []span
-		arraySpans    []span
-		otherTop      []span
+		withConfirmed []candidate
+		otherTop      []candidate
 		inString      bool
 		escaped       bool
 	)
+	markEnclosedInArray := func(as span, cands []candidate, arrayChecked, arrayValid *bool) {
+		for j := len(cands) - 1; j >= 0; j-- {
+			if cands[j].insideValidArray {
+				continue
+			}
+			if cands[j].start <= as.start || cands[j].end >= as.end {
+				continue
+			}
+			if !*arrayChecked {
+				*arrayChecked = true
+				*arrayValid = tryValidate(as)
+			}
+			if !*arrayValid {
+				return
+			}
+			cands[j].insideValidArray = true
+		}
+	}
 	for i := 0; i < len(trimmed); i++ {
 		c := trimmed[i]
 		if escaped {
@@ -633,11 +678,11 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 			}
 			start := bracketStack[len(bracketStack)-1]
 			bracketStack = bracketStack[:len(bracketStack)-1]
-			if len(arraySpans) >= maxJSONExtractCandidates {
-				copy(arraySpans, arraySpans[1:])
-				arraySpans[len(arraySpans)-1] = span{start: start, end: i + 1}
-			} else {
-				arraySpans = append(arraySpans, span{start: start, end: i + 1})
+			as := span{start: start, end: i + 1}
+			var arrayChecked, arrayValid bool
+			markEnclosedInArray(as, withConfirmed, &arrayChecked, &arrayValid)
+			if !arrayChecked || arrayValid {
+				markEnclosedInArray(as, otherTop, &arrayChecked, &arrayValid)
 			}
 		case '}':
 			if len(openStack) == 0 {
@@ -649,70 +694,39 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 			if hasOffsetInRange(confirmedOffsets, start, i+1) {
 				if len(withConfirmed) >= maxJSONExtractCandidates {
 					copy(withConfirmed, withConfirmed[1:])
-					withConfirmed[len(withConfirmed)-1] = span{start: start, end: i + 1}
+					withConfirmed[len(withConfirmed)-1] = candidate{span: span{start: start, end: i + 1}}
 				} else {
-					withConfirmed = append(withConfirmed, span{start: start, end: i + 1})
+					withConfirmed = append(withConfirmed, candidate{span: span{start: start, end: i + 1}})
 				}
 			} else if isTop {
 				if len(otherTop) >= maxJSONExtractCandidates {
 					copy(otherTop, otherTop[1:])
-					otherTop[len(otherTop)-1] = span{start: start, end: i + 1}
+					otherTop[len(otherTop)-1] = candidate{span: span{start: start, end: i + 1}}
 				} else {
-					otherTop = append(otherTop, span{start: start, end: i + 1})
+					otherTop = append(otherTop, candidate{span: span{start: start, end: i + 1}})
 				}
 			}
 		}
 	}
 
-	smallValidatedBytes := 0
-	validatedCache := make(map[span]bool, len(withConfirmed))
-	tryValidate := func(s span) bool {
-		if ok, seen := validatedCache[s]; seen {
-			return ok
+	// Track syntactically valid enclosing objects independently of absolute brace
+	// depth so nested objects inside a schema-invalid wrapper object cannot
+	// bypass validation even after unmatched prose braces. Any valid object
+	// enclosing a withConfirmed candidate also contains "review_confirmed" and
+	// closes after it, so reverse traversal visits the outer wrapper before any
+	// nested candidate and avoids eviction by unrelated {}.
+	var validObjects []span
+	isInsideValidEnclosing := func(c candidate) bool {
+		if c.insideValidArray {
+			return true
 		}
-		cand := trimmed[s.start:s.end]
-		if len(cand) == 0 || len(cand) > maxJSONExtractValidationBytes {
-			validatedCache[s] = false
-			return false
-		}
-		if smallValidatedBytes+len(cand) > maxJSONExtractValidationBytes {
-			validatedCache[s] = false
-			return false
-		}
-		smallValidatedBytes += len(cand)
-		ok := jsoncodec.Valid(cand)
-		validatedCache[s] = ok
-		return ok
-	}
-
-	// Track syntactically valid enclosing objects and arrays independently of
-	// absolute brace depth so nested objects inside a schema-invalid wrapper
-	// object or JSON array cannot bypass validation even after unmatched prose braces.
-	// Any valid object enclosing a withConfirmed candidate also contains
-	// "review_confirmed" and closes after it, so reverse traversal visits the
-	// outer wrapper before any nested candidate and avoids eviction by unrelated {}.
-	var (
-		validObjects []span
-		validArrays  []span
-	)
-	for _, as := range arraySpans {
-		if tryValidate(as) {
-			validArrays = append(validArrays, as)
-		}
-	}
-	isInsideValidEnclosing := func(s span) bool {
 		for _, enc := range validFenced {
-			if s.start >= enc.start && s.end <= enc.end {
-				return true
-			}
-		}
-		for _, enc := range validArrays {
-			if s.start > enc.start && s.end < enc.end {
+			if c.start >= enc.start && c.end <= enc.end {
 				return true
 			}
 		}
 		for _, enc := range validObjects {
-			if s.start > enc.start && s.end < enc.end {
+			if c.start > enc.start && c.end < enc.end {
 				return true
 			}
 		}
@@ -721,13 +735,13 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 
 	var fallbackValid []byte
 	for i := len(withConfirmed) - 1; i >= 0; i-- {
-		s := withConfirmed[i]
-		if isInsideValidEnclosing(s) {
+		c := withConfirmed[i]
+		if isInsideValidEnclosing(c) {
 			continue
 		}
-		cand := trimmed[s.start:s.end]
-		if tryValidate(s) {
-			validObjects = append(validObjects, s)
+		cand := trimmed[c.start:c.end]
+		if tryValidate(c.span) {
+			validObjects = append(validObjects, c.span)
 			if _, err := decodeFindingDeltaPayload(cand); err == nil {
 				return cand, true
 			}
@@ -738,12 +752,12 @@ func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	}
 	var otherFallback []byte
 	for i := len(otherTop) - 1; i >= 0; i-- {
-		s := otherTop[i]
-		if isInsideValidEnclosing(s) {
+		c := otherTop[i]
+		if isInsideValidEnclosing(c) {
 			continue
 		}
-		cand := trimmed[s.start:s.end]
-		if tryValidate(s) {
+		cand := trimmed[c.start:c.end]
+		if tryValidate(c.span) {
 			if _, err := decodeFindingDeltaPayload(cand); err == nil {
 				return cand, true
 			}
