@@ -392,3 +392,100 @@ func TestSyncRepoPathsFinalizesMetadataOnlyInvalidation(t *testing.T) {
 		t.Fatalf("expected WorkingTreeClean=false for untracked corrupt pdf, got rec=%+v", rec)
 	}
 }
+
+func TestSyncRepoPathsRejectsReplaceObjectMismatch(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "tracked.go"), []byte("package demo\nfunc Tracked() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "add", ".")
+	runGitCleanTest(t, repoDir, "commit", "-m", "original")
+	origSHA := gitHeadSHA(repoDir)
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Create a replacement commit with different content for tracked.go and pin it via git replace.
+	runGitCleanTest(t, repoDir, "checkout", "-b", "alt")
+	if err := os.WriteFile(filepath.Join(repoDir, "tracked.go"), []byte("package demo\nfunc Tracked() int { return 888 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "add", "tracked.go")
+	runGitCleanTest(t, repoDir, "commit", "-m", "replacement")
+	replSHA := gitHeadSHA(repoDir)
+	runGitCleanTest(t, repoDir, "checkout", "main")
+	runGitCleanTest(t, repoDir, "replace", origSHA, replSHA)
+	// Refresh index and working tree from HEAD via git replace so status is clean
+	// while disk bytes match replSHA (888) instead of unreplaced origSHA (1).
+	runGitCleanTest(t, repoDir, "read-tree", "--reset", "-u", "HEAD")
+
+	if _, err := SyncRepoPaths(ctx, st, []string{"tracked.go"}, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("SyncRepoPaths with replace object: %v", err)
+	}
+	rec, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok || rec.WorkingTreeClean == nil || *rec.WorkingTreeClean {
+		t.Fatalf("expected WorkingTreeClean=false when tracked.go matches a replace object instead of HEAD, got ok=%v err=%v rec=%+v", ok, err, rec)
+	}
+}
+
+func TestSyncRepoPathsRejectsAssumeUnchangedColonFilenameDelete(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "init", "-b", "main")
+	colonName := ":colon.go"
+	if err := os.WriteFile(filepath.Join(repoDir, colonName), []byte("package demo\nfunc Colon() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCleanTest(t, repoDir, "--literal-pathspecs", "add", "--", colonName)
+	runGitCleanTest(t, repoDir, "commit", "-m", "add colon file")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	runGitCleanTest(t, repoDir, "update-index", "--assume-unchanged", "--", colonName)
+	if err := os.Remove(filepath.Join(repoDir, colonName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SyncRepoPaths(ctx, st, []string{colonName}, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("SyncRepoPaths colon delete: %v", err)
+	}
+	rec, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok || rec.WorkingTreeClean == nil || *rec.WorkingTreeClean {
+		t.Fatalf("expected WorkingTreeClean=false after assume-unchanged delete of %s, got ok=%v err=%v rec=%+v", colonName, ok, err, rec)
+	}
+}

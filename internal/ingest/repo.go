@@ -3576,7 +3576,7 @@ func gitWorkingTreeClean(ctx context.Context, repoDir string, logf func(string, 
 		runCtx, cancel = context.WithTimeout(ctx, defaultGitLocalTimeout)
 		defer cancel()
 	}
-	cmd := exec.CommandContext(runCtx, "git", "--no-optional-locks", "-C", repoDir, "status", "--porcelain=v1", "-z", "--untracked-files=normal")
+	cmd := exec.CommandContext(runCtx, "git", "--no-replace-objects", "--no-optional-locks", "-C", repoDir, "status", "--porcelain=v1", "-z", "--untracked-files=normal")
 	configureGitCommand(cmd)
 	cmd.Env = scrubbedGitEnv()
 	var stdout, stderr bytes.Buffer
@@ -3626,7 +3626,7 @@ func gitPathsMatchHead(
 			return false
 		}
 		runCtx, cancel := context.WithTimeout(ctx, defaultGitLocalTimeout)
-		cmd := exec.CommandContext(runCtx, "git", "--no-optional-locks", "-C", repoDir, "cat-file", "blob", headSHA+":./"+p)
+		cmd := exec.CommandContext(runCtx, "git", "--no-replace-objects", "--no-optional-locks", "-C", repoDir, "cat-file", "blob", headSHA+":./"+p)
 		configureGitCommand(cmd)
 		cmd.Env = env
 		stdout, err := cmd.StdoutPipe()
@@ -3656,7 +3656,7 @@ func gitPathsMatchHead(
 	}
 	for _, p := range toDelete {
 		runCtx, cancel := context.WithTimeout(ctx, defaultGitLocalTimeout)
-		cmd := exec.CommandContext(runCtx, "git", "--no-optional-locks", "-C", repoDir, "ls-tree", "--name-only", "-z", headSHA, "--", p)
+		cmd := exec.CommandContext(runCtx, "git", "--no-replace-objects", "--literal-pathspecs", "--no-optional-locks", "-C", repoDir, "ls-tree", "--name-only", "-z", headSHA, "--", p)
 		configureGitCommand(cmd)
 		cmd.Env = env
 		var stdout, stderr bytes.Buffer
