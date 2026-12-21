@@ -1315,10 +1315,10 @@ func allGoroutineStacks() string {
 	}
 }
 
-func TestStoreDisablesBackgroundVlogGeneration(t *testing.T) {
+func TestStorePreservesDefaultVlogGenerationPolicy(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	dataDir := filepath.Join(t.TempDir(), "data-no-vlog-gen")
+	dataDir := filepath.Join(t.TempDir(), "data-default-vlog-gen")
 
 	cfg, err := config.DefaultConfig(repoDir)
 	if err != nil {
@@ -1332,9 +1332,9 @@ func TestStoreDisablesBackgroundVlogGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	if stacks := allGoroutineStacks(); strings.Contains(stacks, "vlogGenerationLoop") {
+	if stacks := allGoroutineStacks(); !strings.Contains(stacks, "vlogGenerationLoop") {
 		_ = st.Close()
-		t.Fatalf("expected ValueLogGenerationOff to prevent spawning vlogGenerationLoop goroutine")
+		t.Fatalf("expected default TreeDB generational policy to spawn vlogGenerationLoop goroutine")
 	}
 
 	body := strings.Repeat("alpha beta gamma delta epsilon ", 64)
@@ -1372,9 +1372,8 @@ func TestStoreDisablesBackgroundVlogGeneration(t *testing.T) {
 		t.Fatalf("close store: %v", err)
 	}
 
-	// Pre-seed a stale rewrite_stage_pending state file (the exact precondition of
-	// snissn/gomap#5942) and verify reopening neither spawns vlogGenerationLoop nor
-	// enters deferred maintenance retry spin loops.
+	// Pre-seed a stale rewrite_stage_pending state file (snissn/gomap#5942) and
+	// verify reopening with default generational policy succeeds and closes cleanly.
 	statePath := filepath.Join(cfg.DBDir(), "vlog_generation_state.json")
 	staleState := `{"rewrite_source_file_ids":["1"],"rewrite_stage_pending":true,"rewrite_stage_observed_unix_nano":1}`
 	if err := os.WriteFile(statePath, []byte(staleState), 0o600); err != nil {
@@ -1386,18 +1385,8 @@ func TestStoreDisablesBackgroundVlogGeneration(t *testing.T) {
 		t.Fatalf("reopen store with stale vlog_generation_state.json: %v", err)
 	}
 	time.Sleep(150 * time.Millisecond)
-	stacks := allGoroutineStacks()
 	if err := st2.Close(); err != nil {
 		t.Fatalf("close reopened store: %v", err)
-	}
-	for _, forbidden := range []string{
-		"vlogGenerationLoop",
-		"startVlogGenerationDeferredMaintenance",
-		"runVlogGenerationMaintenanceRetries",
-	} {
-		if strings.Contains(stacks, forbidden) {
-			t.Fatalf("expected reopened store with ValueLogGenerationOff not to run %s", forbidden)
-		}
 	}
 }
 

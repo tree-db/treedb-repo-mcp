@@ -47,10 +47,11 @@ const (
 	// freshly created databases (< 1 MiB reclaimable).
 	StorageWarnCompactBloatMinDeadBytes int64 = 1 << 20
 	// StorageWarnTypedStorageLiveParts and StorageWarnTypedStorageMutationParts
-	// avoid noisy part-fragmentation warnings from normal 2-4 part churn between
-	// 5-minute maintenance ticks while still alerting when compaction stalls.
-	StorageWarnTypedStorageLiveParts     = 6
-	StorageWarnTypedStorageMutationParts = 4
+	// align with TreeDB's default typed-storage compaction threshold
+	// (collections.DefaultTypedStorageCompactPartThreshold) so normal part churn
+	// below TreeDB's compaction trigger does not emit noisy warnings.
+	StorageWarnTypedStorageLiveParts     = collections.DefaultTypedStorageCompactPartThreshold
+	StorageWarnTypedStorageMutationParts = collections.DefaultTypedStorageCompactPartThreshold
 
 	// StorageWarnVMACount and StorageWarnVMARatio alert when Linux
 	// /proc/self/maps VMA mappings approach vm.max_map_count.
@@ -764,7 +765,7 @@ func evaluateDBStorageWarnings(db *DBStorageHygiene) {
 				continue
 			}
 			if ts.RemainingPartCompactionDebt &&
-				(ts.LivePartsBefore >= StorageWarnTypedStorageLiveParts || ts.MutationPartsBefore >= StorageWarnTypedStorageMutationParts) {
+				(ts.LivePartsBefore > StorageWarnTypedStorageLiveParts || ts.MutationPartsBefore > StorageWarnTypedStorageMutationParts) {
 				db.Warnings = append(db.Warnings, StorageWarning{
 					Target:   db.Target,
 					Kind:     "typed_storage_part_fragmentation",

@@ -882,7 +882,33 @@ func TestControlStore_CompactIfNeeded_SettlesRetiringFallbackLeafGeneration(t *t
 }
 
 func TestOpenControlStore_EnablesTreeDBSelfMaintenance(t *testing.T) {
-	opts := buildControlStoreTreeDBOptions(t.TempDir())
+	dbDir := t.TempDir()
+	defaults := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	opts := buildControlStoreTreeDBOptions(dbDir)
+	if opts.BackgroundCheckpointInterval != defaults.BackgroundCheckpointInterval {
+		t.Fatalf("control-db BackgroundCheckpointInterval = %v, want profile default %v", opts.BackgroundCheckpointInterval, defaults.BackgroundCheckpointInterval)
+	}
+	if opts.BackgroundCheckpointInterval == -1 {
+		t.Fatalf("control-db BackgroundCheckpointInterval = -1 (disabled), want profile default")
+	}
+	if opts.BackgroundCheckpointIdleDuration != defaults.BackgroundCheckpointIdleDuration {
+		t.Fatalf("control-db BackgroundCheckpointIdleDuration = %v, want profile default %v", opts.BackgroundCheckpointIdleDuration, defaults.BackgroundCheckpointIdleDuration)
+	}
+	if opts.BackgroundCheckpointIdleDuration == -1 {
+		t.Fatalf("control-db BackgroundCheckpointIdleDuration = -1 (disabled), want profile default")
+	}
+	if opts.BackgroundIndexVacuumInterval != defaults.BackgroundIndexVacuumInterval {
+		t.Fatalf("control-db BackgroundIndexVacuumInterval = %v, want profile default %v", opts.BackgroundIndexVacuumInterval, defaults.BackgroundIndexVacuumInterval)
+	}
+	if opts.BackgroundIndexVacuumInterval == 5*time.Minute {
+		t.Fatalf("control-db BackgroundIndexVacuumInterval = 5m (legacy override), want profile default")
+	}
+	if opts.ValueLog.Generational.Policy != defaults.ValueLog.Generational.Policy {
+		t.Fatalf("control-db ValueLog.Generational.Policy = %v, want profile default %v", opts.ValueLog.Generational.Policy, defaults.ValueLog.Generational.Policy)
+	}
+	if opts.ValueLog.Generational.Policy == treedb.ValueLogGenerationOff {
+		t.Fatalf("control-db ValueLog.Generational.Policy = ValueLogGenerationOff, want profile default")
+	}
 	if opts.BackgroundIndexVacuumInterval < 0 {
 		t.Fatalf("control-db BackgroundIndexVacuumInterval = %v, want >= 0 (enabled)", opts.BackgroundIndexVacuumInterval)
 	}

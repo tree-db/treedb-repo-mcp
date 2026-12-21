@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/collections"
+
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
@@ -193,6 +195,64 @@ func TestStorageHygiene_ThresholdsForHNSWPinningAndCompactDebt(t *testing.T) {
 	evaluateDBStorageWarnings(&absDebtDB)
 	if len(absDebtDB.Warnings) != 1 || absDebtDB.Warnings[0].Kind != "compact_storage_debt" {
 		t.Fatalf("expected compact_storage_debt warning for >=512 MiB debt, got %+v", absDebtDB.Warnings)
+	}
+}
+
+func TestStorageHygiene_TypedStoragePartThresholdMatchesTreeDBDefault(t *testing.T) {
+	def := collections.DefaultTypedStorageCompactPartThreshold
+	if def <= 0 {
+		t.Fatalf("DefaultTypedStorageCompactPartThreshold = %d, want > 0", def)
+	}
+
+	atThreshold := DBStorageHygiene{
+		Target: "tree-db/treedb",
+		DBDir:  "/tmp/treedb",
+		TypedStorageDebt: map[string]collections.TypedStorageCompactionStats{
+			"gh_comments": {
+				Enabled:                     true,
+				LivePartsBefore:             def,
+				MutationPartsBefore:         def,
+				RemainingPartCompactionDebt: true,
+			},
+		},
+	}
+	evaluateDBStorageWarnings(&atThreshold)
+	if len(atThreshold.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings at TreeDB threshold %d, got %+v", def, atThreshold.Warnings)
+	}
+
+	aboveLive := DBStorageHygiene{
+		Target: "tree-db/treedb",
+		DBDir:  "/tmp/treedb",
+		TypedStorageDebt: map[string]collections.TypedStorageCompactionStats{
+			"gh_comments": {
+				Enabled:                     true,
+				LivePartsBefore:             def + 1,
+				MutationPartsBefore:         3,
+				RemainingPartCompactionDebt: true,
+			},
+		},
+	}
+	evaluateDBStorageWarnings(&aboveLive)
+	if len(aboveLive.Warnings) != 1 || aboveLive.Warnings[0].Kind != "typed_storage_part_fragmentation" {
+		t.Fatalf("expected typed_storage_part_fragmentation warning above live threshold %d, got %+v", def, aboveLive.Warnings)
+	}
+
+	aboveMut := DBStorageHygiene{
+		Target: "tree-db/treedb",
+		DBDir:  "/tmp/treedb",
+		TypedStorageDebt: map[string]collections.TypedStorageCompactionStats{
+			"gh_items": {
+				Enabled:                     true,
+				LivePartsBefore:             def,
+				MutationPartsBefore:         def + 1,
+				RemainingPartCompactionDebt: true,
+			},
+		},
+	}
+	evaluateDBStorageWarnings(&aboveMut)
+	if len(aboveMut.Warnings) != 1 || aboveMut.Warnings[0].Kind != "typed_storage_part_fragmentation" {
+		t.Fatalf("expected typed_storage_part_fragmentation warning above mutation threshold %d, got %+v", def, aboveMut.Warnings)
 	}
 }
 
