@@ -9,9 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"treedb.dev/objstore"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
@@ -191,6 +194,25 @@ func TestCLIPackNoSyncDoesNotProbeCWDOrCreateEmptyDB(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	const sourceLock = "borrowed-lock-contents\n"
+	lockPath := filepath.Join(cfg.DBDir(), "LOCK")
+	if err := os.WriteFile(lockPath, []byte(sourceLock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	borrowed, err := objstore.CaptureSnapshotInventory(ctx, cfg.DBDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		gotLock, err := os.ReadFile(lockPath)
+		if err != nil || string(gotLock) != sourceLock {
+			t.Errorf("borrowed LOCK contents changed: %q (%v)", gotLock, err)
+		}
+		current, err := objstore.CaptureSnapshotInventory(ctx, cfg.DBDir())
+		if err != nil || !reflect.DeepEqual(current, borrowed) {
+			t.Errorf("borrowed database files changed after packing: %v", err)
+		}
+	})
 
 	// Move process CWD into an empty directory with NO .git folder.
 	nonGitDir := t.TempDir()
