@@ -89,6 +89,8 @@ type ReviewRecord struct {
 	DurationMs      int64           `json:"duration_ms,omitempty"`
 	Error           string          `json:"error,omitempty"`
 	StaleReclaimed  bool            `json:"stale_reclaimed,omitempty"`
+	RetryCount      int             `json:"retry_count,omitempty"`
+	RetryAfter      int64           `json:"retry_after,omitempty"`
 	CreatedAt       int64           `json:"created_at"`
 	CreatedAtISO    string          `json:"created_at_iso"`
 	UpdatedAt       int64           `json:"updated_at"`
@@ -99,15 +101,16 @@ type ReviewRecord struct {
 
 // ClaimOptions supplies optional metadata and timeout settings for TryClaim.
 type ClaimOptions struct {
-	BaseSHA  string
-	PRTitle  string
-	PRAuthor string
-	PRURL    string
-	Mode     string
-	Runner   string
-	Model    string
-	Timeout  time.Duration // defaults to config.DefaultAutoReviewTimeout (8m) if <= 0
-	Now      time.Time     // defaults to current UTC time if zero
+	BaseSHA          string
+	PRTitle          string
+	PRAuthor         string
+	PRURL            string
+	Mode             string
+	Runner           string
+	Model            string
+	Timeout          time.Duration // defaults to config.DefaultAutoReviewTimeout (8m) if <= 0
+	Now              time.Time     // defaults to current UTC time if zero
+	AllowRetryFailed bool
 }
 
 // ClaimOutcome reports the result of an atomic TryClaim call.
@@ -136,6 +139,8 @@ type ResultUpdate struct {
 	DurationMs      int64
 	Error           string
 	StaleReclaimed  bool
+	RetryCount      int
+	RetryAfter      int64
 	Now             time.Time
 }
 
@@ -613,6 +618,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 		claimedNew         bool
 		claimedRec         ReviewRecord
 		reclaimedStale     bool
+		reclaimedRetry     bool
 		reclaimedRec       ReviewRecord
 		prevRunningPayload []byte
 		err                error
@@ -651,6 +657,44 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 				}
 				return nil
 			}
+		}
+		if existing.Status == StatusFailed && opts.AllowRetryFailed && isRetryableFailedRecord(existing, now) {
+			prevRunningPayload = append([]byte(nil), raw...)
+			existing.Status = StatusRunning
+			existing.BaseSHA = strings.ToLower(strings.TrimSpace(opts.BaseSHA))
+			if m := strings.ToLower(strings.TrimSpace(opts.Mode)); m != "" {
+				existing.Mode = m
+			}
+			if r := strings.ToLower(strings.TrimSpace(opts.Runner)); r != "" {
+				existing.Runner = r
+			}
+			if mdl := strings.TrimSpace(opts.Model); mdl != "" {
+				existing.Model = mdl
+			}
+			existing.Error = ""
+			existing.RetryAfter = 0
+			existing.StaleReclaimed = false
+			existing.CreatedAt = nowUnix
+			existing.CreatedAtISO = nowISO
+			existing.UpdatedAt = nowUnix
+			existing.UpdatedAtISO = nowISO
+			existing.CompletedAt = 0
+			existing.CompletedAtISO = ""
+			payload, mErr := jsoncodec.Marshal(existing)
+			if mErr != nil {
+				return fmt.Errorf("autoreview: encode retried record %q: %w", id, mErr)
+			}
+			if uErr := upsertJSONWithRetry(s.reviewsCol, []byte(id), payload); uErr != nil {
+				return fmt.Errorf("autoreview: persist retried record %q: %w", id, uErr)
+			}
+			needFlush = true
+			reclaimedRetry = true
+			reclaimedRec = existing
+			outcome = ClaimOutcome{
+				Claimed: true,
+				Record:  existing,
+			}
+			return nil
 		}
 		outcome = ClaimOutcome{
 			Claimed:        false,
@@ -739,6 +783,19 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 							cur.CreatedAtISO == claimedRec.CreatedAtISO &&
 							cur.UpdatedAtISO == claimedRec.UpdatedAtISO {
 							_ = deleteDocumentWithRetry(s.reviewsCol, []byte(id))
+						}
+					}
+				}
+				unlock()
+			} else if reclaimedRetry && len(prevRunningPayload) > 0 {
+				unlock := s.lockWriteHoldingClose()
+				if !s.closed {
+					if raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(id)); gErr == nil && len(raw) > 0 {
+						var cur ReviewRecord
+						if decodeReviewRecordJSON(raw, &cur) == nil &&
+							cur.Status == StatusRunning &&
+							cur.UpdatedAtISO == reclaimedRec.UpdatedAtISO {
+							_ = upsertJSONWithRetry(s.reviewsCol, []byte(id), prevRunningPayload)
 						}
 					}
 				}
@@ -850,6 +907,8 @@ func (s *Store) MarkResult(id string, update ResultUpdate) (ReviewRecord, error)
 		rec.DurationMs = update.DurationMs
 		rec.Error = update.Error
 		rec.StaleReclaimed = update.StaleReclaimed
+		rec.RetryCount = update.RetryCount
+		rec.RetryAfter = update.RetryAfter
 		rec.UpdatedAt = nowUnix
 		rec.UpdatedAtISO = nowISO
 		if status == StatusRunning {
@@ -1410,6 +1469,10 @@ func decodeReviewRecordJSON(data []byte, out *ReviewRecord) error {
 			out.Error, err = jsoncodec.String(val, dt, &scratch)
 		case "stale_reclaimed":
 			out.StaleReclaimed, err = jsoncodec.Bool(val, dt)
+		case "retry_count":
+			out.RetryCount, err = jsoncodec.Int(val, dt)
+		case "retry_after":
+			out.RetryAfter, err = jsoncodec.Int64(val, dt)
 		case "created_at":
 			out.CreatedAt, err = jsoncodec.Int64(val, dt)
 		case "created_at_iso":

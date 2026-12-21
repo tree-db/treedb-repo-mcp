@@ -195,16 +195,20 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		}
 	} else if runner == nil {
 		runner = &CLIRunner{
-			Runner:      cfg.Config.EffectiveRunner(),
-			Bin:         strings.TrimSpace(cfg.Config.RunnerBin),
-			PrefixArgs:  append([]string(nil), cfg.Config.RunnerPrefixArgs...),
-			Model:       strings.TrimSpace(cfg.Config.RunnerModel),
-			Args:        append([]string(nil), cfg.Config.RunnerArgs...),
-			MCPBaseURL:  strings.TrimSpace(cfg.MCPBaseURL),
-			MCPProfile:  cfg.Config.EffectiveMCPProfile(),
-			SkillPrompt: cfg.SkillPrompt,
-			Timeout:     timeout,
-			Logf:        cfg.Logf,
+			Runner:            cfg.Config.EffectiveRunner(),
+			Bin:               strings.TrimSpace(cfg.Config.RunnerBin),
+			PrefixArgs:        append([]string(nil), cfg.Config.RunnerPrefixArgs...),
+			Provider:          strings.TrimSpace(cfg.Config.RunnerProvider),
+			Model:             strings.TrimSpace(cfg.Config.RunnerModel),
+			Effort:            strings.TrimSpace(cfg.Config.RunnerEffort),
+			Extension:         strings.TrimSpace(cfg.Config.RunnerExtension),
+			MaxFollowupRounds: cfg.Config.MaxFollowupRounds,
+			Args:              append([]string(nil), cfg.Config.RunnerArgs...),
+			MCPBaseURL:        strings.TrimSpace(cfg.MCPBaseURL),
+			MCPProfile:        cfg.Config.EffectiveMCPProfile(),
+			SkillPrompt:       cfg.SkillPrompt,
+			Timeout:           timeout,
+			Logf:              cfg.Logf,
 		}
 	}
 
@@ -649,6 +653,8 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 				return existing, nil
 			}
 			isExistingStaleRunning = true
+		} else if isRetryableFailedRecord(existing, m.store.now()) {
+			// Fall through to preflight marker check and TryClaim(AllowRetryFailed: true).
 		} else {
 			if existing.Status == StatusFailed && existing.StaleReclaimed && mode == config.AutoReviewModeComment {
 				posted, pErr := m.poster.HasPostedReview(ctx, normRepo, cand.PRNumber, headNorm)
@@ -688,14 +694,15 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	}
 
 	outcome, err := m.store.TryClaim(normRepo, cand.PRNumber, headNorm, ClaimOptions{
-		BaseSHA:  baseNorm,
-		PRTitle:  cand.PRTitle,
-		PRAuthor: cand.PRAuthor,
-		PRURL:    cand.PRURL,
-		Mode:     mode,
-		Runner:   runnerName,
-		Model:    modelName,
-		Timeout:  leaseTimeout,
+		BaseSHA:          baseNorm,
+		PRTitle:          cand.PRTitle,
+		PRAuthor:         cand.PRAuthor,
+		PRURL:            cand.PRURL,
+		Mode:             mode,
+		Runner:           runnerName,
+		Model:            modelName,
+		Timeout:          leaseTimeout,
+		AllowRetryFailed: true,
 	})
 	if err != nil {
 		return ReviewRecord{}, err
@@ -777,6 +784,12 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		if mdl == "" {
 			mdl = modelName
 		}
+		retryCount := outcome.Record.RetryCount
+		var retryAfter int64
+		if IsRetryableInfraError(stepErr) && retryCount < maxInfraRetries {
+			retryCount++
+			retryAfter = m.store.now().Add(infraRetryBackoff(retryCount)).Unix()
+		}
 		rec, mErr := m.store.MarkResult(recID, ResultUpdate{
 			Status:         StatusFailed,
 			Mode:           mode,
@@ -790,6 +803,8 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 			OutputTokens:   out.OutputTokens,
 			DurationMs:     durMs,
 			Error:          stepErr.Error(),
+			RetryCount:     retryCount,
+			RetryAfter:     retryAfter,
 		})
 		if mErr != nil {
 			return outcome.Record, fmt.Errorf("%w (also failed to persist failure state: %v)", stepErr, mErr)
@@ -1016,7 +1031,28 @@ const (
 	minClaimLeaseTimeout      = 150 * time.Millisecond
 	maxClaimHeartbeatInterval = 30 * time.Second
 	maxPendingReleaseEntries  = 64
+	maxInfraRetries           = 3
 )
+
+func infraRetryBackoff(attempt int) time.Duration {
+	switch attempt {
+	case 1:
+		return 30 * time.Second
+	case 2:
+		return 2 * time.Minute
+	default:
+		return 10 * time.Minute
+	}
+}
+
+func isRetryableFailedRecord(rec ReviewRecord, now time.Time) bool {
+	return rec.Status == StatusFailed &&
+		!rec.StaleReclaimed &&
+		rec.RetryCount <= maxInfraRetries &&
+		rec.RetryAfter > 0 &&
+		now.Unix() >= rec.RetryAfter &&
+		IsRetryableInfraError(errors.New(rec.Error))
+}
 
 type reviewV2Runner interface {
 	ReviewV2(ctx context.Context, req ReviewRequest) (ReviewReportV2, ReviewOutput, error)

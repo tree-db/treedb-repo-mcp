@@ -30,6 +30,7 @@ const (
 	AutoReviewRunnerCodexAlpha = "codex-alpha"
 	AutoReviewRunnerGemini     = "gemini"
 	AutoReviewRunnerOpenCode   = "opencode"
+	AutoReviewRunnerPi         = "pi"
 	AutoReviewRunnerCommand    = "command"
 
 	AutoReviewPipelineSingle    = "single"
@@ -72,8 +73,12 @@ type AutoReviewConfig struct {
 	Runner                string   `json:"runner,omitempty"`
 	RunnerBin             string   `json:"runner_bin,omitempty"`
 	RunnerPrefixArgs      []string `json:"runner_prefix_args,omitempty"`
+	RunnerProvider        string   `json:"runner_provider,omitempty"`
 	RunnerModel           string   `json:"runner_model,omitempty"`
+	RunnerEffort          string   `json:"runner_effort,omitempty"`
+	RunnerExtension       string   `json:"runner_extension,omitempty"`
 	RunnerArgs            []string `json:"runner_args,omitempty"`
+	MaxFollowupRounds     int      `json:"max_followup_rounds,omitempty"`
 	Pass1Runner           string   `json:"pass1_runner,omitempty"`
 	Pass1Model            string   `json:"pass1_model,omitempty"`
 	Pass1Effort           string   `json:"pass1_effort,omitempty"`
@@ -111,8 +116,12 @@ func (a *AutoReviewConfig) Configured() bool {
 		strings.TrimSpace(a.Runner) != "" ||
 		strings.TrimSpace(a.RunnerBin) != "" ||
 		len(a.RunnerPrefixArgs) > 0 ||
+		strings.TrimSpace(a.RunnerProvider) != "" ||
 		strings.TrimSpace(a.RunnerModel) != "" ||
+		strings.TrimSpace(a.RunnerEffort) != "" ||
+		strings.TrimSpace(a.RunnerExtension) != "" ||
 		len(a.RunnerArgs) > 0 ||
+		a.MaxFollowupRounds != 0 ||
 		strings.TrimSpace(a.Pass1Runner) != "" ||
 		strings.TrimSpace(a.Pass1Model) != "" ||
 		strings.TrimSpace(a.Pass1Effort) != "" ||
@@ -368,6 +377,14 @@ func (a *AutoReviewConfig) Validate() error {
 	if err := validateAutoReviewRunner(a.EffectiveRunner(), a.RunnerBin); err != nil {
 		return err
 	}
+	if e := strings.ToLower(strings.TrimSpace(a.RunnerEffort)); e != "" {
+		if err := validateAutoReviewEffort("runner_effort", e); err != nil {
+			return err
+		}
+	}
+	if a.MaxFollowupRounds < 0 {
+		return fmt.Errorf("max_followup_rounds must be >= 0, got %d", a.MaxFollowupRounds)
+	}
 	passOverrides := []struct {
 		pass   int
 		runner string
@@ -384,10 +401,8 @@ func (a *AutoReviewConfig) Validate() error {
 			}
 		}
 		if e := strings.ToLower(strings.TrimSpace(po.effort)); e != "" {
-			switch e {
-			case "minimal", "low", "medium", "high", "xhigh", "max":
-			default:
-				return fmt.Errorf("invalid pass%d_effort %q (supported: \"minimal\", \"low\", \"medium\", \"high\", \"xhigh\", \"max\")", po.pass, po.effort)
+			if err := validateAutoReviewEffort(fmt.Sprintf("pass%d_effort", po.pass), e); err != nil {
+				return err
 			}
 		}
 	}
@@ -440,9 +455,18 @@ func (a *AutoReviewConfig) Validate() error {
 	return nil
 }
 
+func validateAutoReviewEffort(field, effort string) error {
+	switch effort {
+	case "minimal", "low", "medium", "high", "xhigh", "max":
+		return nil
+	default:
+		return fmt.Errorf("invalid %s %q (supported: \"minimal\", \"low\", \"medium\", \"high\", \"xhigh\", \"max\")", field, effort)
+	}
+}
+
 func validateAutoReviewRunner(runner, runnerBin string) error {
 	switch runner {
-	case AutoReviewRunnerAgy, AutoReviewRunnerClaude, AutoReviewRunnerCodex, AutoReviewRunnerCodexAlpha, AutoReviewRunnerGemini, AutoReviewRunnerOpenCode:
+	case AutoReviewRunnerAgy, AutoReviewRunnerClaude, AutoReviewRunnerCodex, AutoReviewRunnerCodexAlpha, AutoReviewRunnerGemini, AutoReviewRunnerOpenCode, AutoReviewRunnerPi:
 		return nil
 	case AutoReviewRunnerCommand:
 		if strings.TrimSpace(runnerBin) == "" {
@@ -450,7 +474,7 @@ func validateAutoReviewRunner(runner, runnerBin string) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("invalid runner %q (supported: %q, %q, %q, %q, %q, %q, %q)", runner, AutoReviewRunnerAgy, AutoReviewRunnerClaude, AutoReviewRunnerCodex, AutoReviewRunnerCodexAlpha, AutoReviewRunnerGemini, AutoReviewRunnerOpenCode, AutoReviewRunnerCommand)
+		return fmt.Errorf("invalid runner %q (supported: %q, %q, %q, %q, %q, %q, %q, %q)", runner, AutoReviewRunnerAgy, AutoReviewRunnerClaude, AutoReviewRunnerCodex, AutoReviewRunnerCodexAlpha, AutoReviewRunnerGemini, AutoReviewRunnerOpenCode, AutoReviewRunnerPi, AutoReviewRunnerCommand)
 	}
 }
 
@@ -554,10 +578,18 @@ func decodeAutoReviewConfigJSON(data []byte) (*AutoReviewConfig, error) {
 			a.RunnerBin, fErr = jsoncodec.String(val, dt, &scratch)
 		case "runner_prefix_args":
 			a.RunnerPrefixArgs, fErr = jsoncodec.StringSlice(val, dt, &scratch)
+		case "runner_provider":
+			a.RunnerProvider, fErr = jsoncodec.String(val, dt, &scratch)
 		case "runner_model":
 			a.RunnerModel, fErr = jsoncodec.String(val, dt, &scratch)
+		case "runner_effort":
+			a.RunnerEffort, fErr = jsoncodec.String(val, dt, &scratch)
+		case "runner_extension":
+			a.RunnerExtension, fErr = jsoncodec.String(val, dt, &scratch)
 		case "runner_args":
 			a.RunnerArgs, fErr = jsoncodec.StringSlice(val, dt, &scratch)
+		case "max_followup_rounds":
+			a.MaxFollowupRounds, fErr = jsoncodec.Int(val, dt)
 		case "pass1_runner":
 			a.Pass1Runner, fErr = jsoncodec.String(val, dt, &scratch)
 		case "pass1_model":
@@ -691,18 +723,42 @@ func setAutoReviewTOMLKey(a *AutoReviewConfig, key, valRaw string) error {
 			return fmt.Errorf("auto_review.runner_prefix_args: %w", err)
 		}
 		a.RunnerPrefixArgs = v
+	case "runner_provider":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.runner_provider: %w", err)
+		}
+		a.RunnerProvider = v
 	case "runner_model":
 		v, err := parseTOMLString(valRaw)
 		if err != nil {
 			return fmt.Errorf("auto_review.runner_model: %w", err)
 		}
 		a.RunnerModel = v
+	case "runner_effort":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.runner_effort: %w", err)
+		}
+		a.RunnerEffort = v
+	case "runner_extension":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.runner_extension: %w", err)
+		}
+		a.RunnerExtension = v
 	case "runner_args":
 		v, err := parseTOMLStringArray(valRaw)
 		if err != nil {
 			return fmt.Errorf("auto_review.runner_args: %w", err)
 		}
 		a.RunnerArgs = v
+	case "max_followup_rounds":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.max_followup_rounds: %w", err)
+		}
+		a.MaxFollowupRounds = int(v)
 	case "pass1_runner":
 		v, err := parseTOMLString(valRaw)
 		if err != nil {
@@ -843,11 +899,23 @@ func writeAutoReviewTOML(b *strings.Builder, a AutoReviewConfig) {
 	if len(a.RunnerPrefixArgs) > 0 {
 		fmt.Fprintf(b, "runner_prefix_args = %s\n", formatTOMLOrderedStringArray(a.RunnerPrefixArgs))
 	}
+	if strings.TrimSpace(a.RunnerProvider) != "" {
+		fmt.Fprintf(b, "runner_provider = %s\n", strconv.Quote(a.RunnerProvider))
+	}
 	if strings.TrimSpace(a.RunnerModel) != "" {
 		fmt.Fprintf(b, "runner_model = %s\n", strconv.Quote(a.RunnerModel))
 	}
+	if strings.TrimSpace(a.RunnerEffort) != "" {
+		fmt.Fprintf(b, "runner_effort = %s\n", strconv.Quote(a.RunnerEffort))
+	}
+	if strings.TrimSpace(a.RunnerExtension) != "" {
+		fmt.Fprintf(b, "runner_extension = %s\n", strconv.Quote(a.RunnerExtension))
+	}
 	if len(a.RunnerArgs) > 0 {
 		fmt.Fprintf(b, "runner_args = %s\n", formatTOMLOrderedStringArray(a.RunnerArgs))
+	}
+	if a.MaxFollowupRounds > 0 {
+		fmt.Fprintf(b, "max_followup_rounds = %d\n", a.MaxFollowupRounds)
 	}
 	if strings.TrimSpace(a.Pass1Runner) != "" {
 		fmt.Fprintf(b, "pass1_runner = %s\n", strconv.Quote(a.Pass1Runner))

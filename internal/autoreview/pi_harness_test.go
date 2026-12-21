@@ -1,0 +1,543 @@
+package autoreview
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+)
+
+func TestPiHarness_IsolatedAgentDir_AuthSymlink_AndFlags(t *testing.T) {
+	realHome := t.TempDir()
+	realAgentDir := filepath.Join(realHome, ".pi", "agent")
+	if err := os.MkdirAll(realAgentDir, 0o700); err != nil {
+		t.Fatalf("mkdir realAgentDir: %v", err)
+	}
+	authPath := filepath.Join(realAgentDir, "auth.json")
+	if err := os.WriteFile(authPath, []byte(`{"openai-codex":{"access":"tok"}}`), 0o600); err != nil {
+		t.Fatalf("write auth.json: %v", err)
+	}
+
+	h, ok := LookupHarness(config.AutoReviewRunnerPi)
+	if !ok {
+		t.Fatal("missing pi harness in registry")
+	}
+
+	cmd, err := h.BuildCommand(&CLIRunner{
+		Runner:        config.AutoReviewRunnerPi,
+		Provider:      "openai-codex",
+		Model:         "gpt-5.4",
+		Effort:        "high",
+		Extension:     "/opt/pi-treedb/dist/index.js",
+		MCPAuthHeader: "Bearer test-tok",
+		RealHome:      realHome,
+		Env:           []string{"PATH=/usr/bin:/bin", "HOME=" + realHome},
+	}, ReviewRequest{}, "review this prompt", "http://127.0.0.1:7337/mcp?profile=review")
+	if err != nil {
+		t.Fatalf("BuildCommand: %v", err)
+	}
+	defer func() {
+		_ = os.RemoveAll(cmd.CleanupDir)
+		// CleanupDir removal must NOT delete the symlinked auth.json target.
+		if _, statErr := os.Stat(authPath); statErr != nil {
+			t.Fatalf("real auth.json missing after cleanup: %v", statErr)
+		}
+	}()
+
+	if cmd.Bin != "pi" {
+		t.Fatalf("expected default bin 'pi', got %q", cmd.Bin)
+	}
+	if string(cmd.StdinData) != "review this prompt" {
+		t.Fatalf("expected prompt via stdin, got %q", string(cmd.StdinData))
+	}
+	if cmd.ExtraEnv["PI_CODING_AGENT_DIR"] != cmd.CleanupDir {
+		t.Fatalf("expected PI_CODING_AGENT_DIR=%q, got %q", cmd.CleanupDir, cmd.ExtraEnv["PI_CODING_AGENT_DIR"])
+	}
+	for _, k := range []string{"TREEDB_PI_AUTO_MEMORY", "TREEDB_PI_AUTO_PRESENCE", "TREEDB_PI_PUSH"} {
+		if cmd.ExtraEnv[k] != "0" {
+			t.Fatalf("expected %s=0, got %q", k, cmd.ExtraEnv[k])
+		}
+	}
+
+	joinedArgs := strings.Join(cmd.Args, "\n")
+	for _, want := range []string{
+		"--provider\nopenai-codex",
+		"--model\ngpt-5.4",
+		"--thinking\nhigh",
+		"--agent-dir\n" + cmd.CleanupDir,
+		"--print",
+		"--no-builtin-tools",
+		"--no-skills",
+		"--no-context-files",
+		"--no-prompt-templates",
+		"--no-themes",
+		"--no-extensions",
+		"-e\nbuiltin:mcp",
+		"-e\n/opt/pi-treedb/dist/index.js",
+		"--mode\njson",
+		"--no-session",
+	} {
+		if !strings.Contains(joinedArgs, want) {
+			t.Fatalf("pi args missing %q;\nfull:\n%s", want, joinedArgs)
+		}
+	}
+
+	// Verify auth.json is a symlink to the real target (never a copy).
+	linkPath := filepath.Join(cmd.CleanupDir, "auth.json")
+	fi, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatalf("lstat auth.json: %v", err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected auth.json to be a symlink, got mode %v", fi.Mode())
+	}
+	resolvedTarget, err := filepath.EvalSymlinks(linkPath)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(linkPath): %v", err)
+	}
+	expectedTarget, _ := filepath.EvalSymlinks(authPath)
+	if resolvedTarget != expectedTarget {
+		t.Fatalf("auth.json symlink target = %q, want %q", resolvedTarget, expectedTarget)
+	}
+
+	// Verify settings.json is empty JSON object.
+	settingsRaw, err := os.ReadFile(filepath.Join(cmd.CleanupDir, "settings.json"))
+	if err != nil {
+		t.Fatalf("read settings.json: %v", err)
+	}
+	if strings.TrimSpace(string(settingsRaw)) != "{}" {
+		t.Fatalf("expected empty settings.json, got %q", string(settingsRaw))
+	}
+
+	// Verify mcp.json configures direct exposure and Authorization header.
+	mcpRaw, err := os.ReadFile(filepath.Join(cmd.CleanupDir, "mcp.json"))
+	if err != nil {
+		t.Fatalf("read mcp.json: %v", err)
+	}
+	mcpStr := string(mcpRaw)
+	for _, want := range []string{
+		`"url":"http://127.0.0.1:7337/mcp?profile=review"`,
+		`"exposure":"direct"`,
+		`"Authorization":"Bearer test-tok"`,
+	} {
+		if !strings.Contains(mcpStr, want) {
+			t.Fatalf("mcp.json missing %q; got:\n%s", want, mcpStr)
+		}
+	}
+
+	// Verify followup rounds use a temp session file inside CleanupDir.
+	sessionCmd, err := h.BuildCommand(&CLIRunner{
+		Runner:            config.AutoReviewRunnerPi,
+		Provider:          "openai-codex",
+		MaxFollowupRounds: 2,
+		RealHome:          realHome,
+		Env:               []string{"PATH=/usr/bin:/bin"},
+	}, ReviewRequest{}, "followup prompt", "http://127.0.0.1:7337/mcp?profile=review")
+	if err != nil {
+		t.Fatalf("BuildCommand session: %v", err)
+	}
+	defer os.RemoveAll(sessionCmd.CleanupDir)
+	wantSession := filepath.Join(sessionCmd.CleanupDir, "review.jsonl")
+	if !strings.Contains(strings.Join(sessionCmd.Args, "\n"), "--session\n"+wantSession) {
+		t.Fatalf("expected --session %s, got args=%v", wantSession, sessionCmd.Args)
+	}
+	if sliceContainsExact(sessionCmd.Args, "--no-session") {
+		t.Fatalf("did not expect --no-session when MaxFollowupRounds > 0, got args=%v", sessionCmd.Args)
+	}
+}
+
+func TestPiHarness_AuthValidation(t *testing.T) {
+	h, _ := LookupHarness(config.AutoReviewRunnerPi)
+	emptyHome := t.TempDir()
+
+	// OAuth provider (openai-codex) must fail clearly when auth.json is absent,
+	// even if OPENAI_API_KEY is set.
+	_, err := h.BuildCommand(&CLIRunner{
+		Runner:   config.AutoReviewRunnerPi,
+		Provider: "openai-codex",
+		RealHome: emptyHome,
+		Env:      []string{"OPENAI_API_KEY=sk-test"},
+	}, ReviewRequest{}, "p", "http://127.0.0.1:7337/mcp")
+	if err == nil || !strings.Contains(err.Error(), "auth.json") {
+		t.Fatalf("expected auth.json error for openai-codex without auth.json, got: %v", err)
+	}
+
+	// API-key provider (openrouter) works without auth.json when OPENROUTER_API_KEY is set.
+	cmd, err := h.BuildCommand(&CLIRunner{
+		Runner:   config.AutoReviewRunnerPi,
+		Provider: "openrouter",
+		RealHome: emptyHome,
+		Env:      []string{"OPENROUTER_API_KEY=or-test"},
+	}, ReviewRequest{}, "p", "http://127.0.0.1:7337/mcp")
+	if err != nil {
+		t.Fatalf("expected openrouter with OPENROUTER_API_KEY to succeed, got: %v", err)
+	}
+	_ = os.RemoveAll(cmd.CleanupDir)
+
+	// Missing both auth.json and provider API key fails clearly.
+	_, err = h.BuildCommand(&CLIRunner{
+		Runner:   config.AutoReviewRunnerPi,
+		Provider: "mistral",
+		RealHome: emptyHome,
+		Env:      []string{"OPENAI_API_KEY=sk-wrong-provider"},
+	}, ReviewRequest{}, "p", "http://127.0.0.1:7337/mcp")
+	if err == nil || !strings.Contains(err.Error(), "auth.json") {
+		t.Fatalf("expected auth.json error for mistral without key or auth.json, got: %v", err)
+	}
+}
+
+func TestPiHarness_EndToEnd_EnvScrub_AndStdinDelivery(t *testing.T) {
+	tmp := t.TempDir()
+	realHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(filepath.Join(realHome, ".pi", "agent"), 0o700); err != nil {
+		t.Fatalf("mkdir .pi/agent: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realHome, ".pi", "agent", "auth.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write auth.json: %v", err)
+	}
+
+	inspectPath := filepath.Join(tmp, "inspect.txt")
+	stdinPath := filepath.Join(tmp, "stdin.txt")
+	fakePi := filepath.Join(tmp, "fake-pi")
+	script := fmt.Sprintf(`#!/bin/sh
+cat > %q
+{
+  echo "PI_CODING_AGENT_DIR=${PI_CODING_AGENT_DIR:-<unset>}"
+  echo "TREEDB_PI_AUTO_MEMORY=${TREEDB_PI_AUTO_MEMORY:-<unset>}"
+  echo "TREEDB_PI_AUTO_PRESENCE=${TREEDB_PI_AUTO_PRESENCE:-<unset>}"
+  echo "TREEDB_PI_PUSH=${TREEDB_PI_PUSH:-<unset>}"
+  echo "OPENAI_API_KEY=${OPENAI_API_KEY:-<unset>}"
+  echo "OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-<unset>}"
+  echo "ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-<unset>}"
+  echo "MISTRAL_API_KEY=${MISTRAL_API_KEY:-<unset>}"
+  echo "GEMINI_API_KEY=${GEMINI_API_KEY:-<unset>}"
+  echo "XAI_API_KEY=${XAI_API_KEY:-<unset>}"
+  echo "GITHUB_TOKEN=${GITHUB_TOKEN:-<unset>}"
+  echo "SSH_AUTH_SOCK=${SSH_AUTH_SOCK:-<unset>}"
+  for a in "$@"; do
+    printf 'ARG=%%s\n' "$a"
+  done
+} > %q
+cat <<'EOF'
+{"type":"session","id":"s1"}
+{"type":"tool_execution_start","toolCallId":"tc_1","toolName":"mcp__treedb__review_context"}
+{"type":"tool_execution_end","toolCallId":"tc_1","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}
+{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","durationMs":1250,"content":[{"type":"text","text":"{\"summary\":\"Pi review clean.\",\"findings\":[]}"}],"usage":{"input":1000,"output":50,"cacheRead":200,"cacheWrite":100,"reasoning":25},"stopReason":"stop"}}
+EOF
+`, stdinPath, inspectPath)
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-pi: %v", err)
+	}
+
+	r := &CLIRunner{
+		Runner:     config.AutoReviewRunnerPi,
+		Bin:        fakePi,
+		Provider:   "openai-codex",
+		Model:      "gpt-5.4",
+		Effort:     "medium",
+		MCPBaseURL: "http://127.0.0.1:7337/mcp",
+		MCPProfile: "review",
+		RealHome:   realHome,
+		Env: []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=" + realHome,
+			"OPENAI_API_KEY=ok-openai",
+			"OPENROUTER_API_KEY=ok-or",
+			"ANTHROPIC_API_KEY=ok-ant",
+			"MISTRAL_API_KEY=ok-mis",
+			"GEMINI_API_KEY=ok-gem",
+			"XAI_API_KEY=ok-xai",
+			"GITHUB_TOKEN=ghp_never",
+			"SSH_AUTH_SOCK=/tmp/never.sock",
+		},
+		Timeout: 15 * time.Second,
+	}
+
+	out, err := r.Review(context.Background(), ReviewRequest{
+		Repo:     "tree-db/treedb-repo-mcp",
+		PRNumber: 693,
+		BaseSHA:  "1111111111111111111111111111111111111111",
+		HeadSHA:  "2222222222222222222222222222222222222222",
+		Diff:     "diff --git a/a.go b/a.go\n",
+	})
+	if err != nil {
+		t.Fatalf("pi Review failed: %v", err)
+	}
+	if out.Summary != "Pi review clean." || len(out.Findings) != 0 {
+		t.Fatalf("unexpected output: %+v", out)
+	}
+	if out.Runner != config.AutoReviewRunnerPi || out.Model != "gpt-5.4" {
+		t.Fatalf("unexpected runner/model: %+v", out)
+	}
+	if out.InputTokens != 1300 || out.OutputTokens != 75 || out.DurationMs != 1250 {
+		t.Fatalf("unexpected telemetry: in=%d out=%d dur=%d", out.InputTokens, out.OutputTokens, out.DurationMs)
+	}
+
+	stdinData, err := os.ReadFile(stdinPath)
+	if err != nil {
+		t.Fatalf("read stdin: %v", err)
+	}
+	if !strings.Contains(string(stdinData), "diff --git a/a.go b/a.go") {
+		t.Fatalf("expected diff delivered via stdin, got:\n%s", stdinData)
+	}
+
+	inspectRaw, err := os.ReadFile(inspectPath)
+	if err != nil {
+		t.Fatalf("read inspect: %v", err)
+	}
+	inspect := string(inspectRaw)
+	for _, want := range []string{
+		"TREEDB_PI_AUTO_MEMORY=0",
+		"TREEDB_PI_AUTO_PRESENCE=0",
+		"TREEDB_PI_PUSH=0",
+		"OPENAI_API_KEY=ok-openai",
+		"OPENROUTER_API_KEY=ok-or",
+		"ANTHROPIC_API_KEY=ok-ant",
+		"MISTRAL_API_KEY=ok-mis",
+		"GEMINI_API_KEY=ok-gem",
+		"XAI_API_KEY=ok-xai",
+		"GITHUB_TOKEN=<unset>",
+		"SSH_AUTH_SOCK=<unset>",
+	} {
+		if !strings.Contains(inspect, want) {
+			t.Fatalf("inspect missing %q;\nfull:\n%s", want, inspect)
+		}
+	}
+}
+
+func TestParseRunnerOutput_PiJSON_TokensAndMCPFailures(t *testing.T) {
+	// Multi-turn usage accumulation across assistant message_end events.
+	okStream := strings.Join([]string{
+		`{"type":"session","id":"s1"}`,
+		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"outline"}]}}`,
+		`{"type":"message_end","message":{"role":"assistant","model":"claude-sonnet-4","durationMs":400,"content":[{"type":"toolCall","name":"mcp__treedb__review_context"}],"usage":{"input":300,"output":20,"cacheRead":100,"cacheWrite":50,"reasoning":10},"stopReason":"toolUse"}}`,
+		`{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__get_file_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t2","toolName":"mcp__treedb__get_file_context","isError":false,"result":{"content":[{"type":"text","text":"code"}]}}`,
+		`{"type":"message_end","message":{"role":"assistant","model":"claude-sonnet-4","durationMs":600,"content":[{"type":"text","text":"{\"summary\":\"Looks good.\",\"findings\":[]}"}],"usage":{"input":500,"output":40,"cacheRead":200,"cacheWrite":0,"reasoning":15},"stopReason":"stop"}}`,
+	}, "\n")
+	out, tel, isPi, err := parsePiJSONOutput([]byte(okStream))
+	if err != nil || !isPi {
+		t.Fatalf("parsePiJSONOutput failed: isPi=%v err=%v", isPi, err)
+	}
+	if tel.ToolCallCount != 2 || tel.TreeDBToolCallCount != 2 {
+		t.Fatalf("expected 2 treedb tool calls, got total=%d treedb=%d", tel.ToolCallCount, tel.TreeDBToolCallCount)
+	}
+	if out.InputTokens != 1150 || out.OutputTokens != 85 || out.DurationMs != 1000 || out.Model != "claude-sonnet-4" {
+		t.Fatalf("unexpected accumulated telemetry: %+v", out)
+	}
+
+	// MCP tool failure texts must fail loudly with ErrRetryableRunner.
+	for _, errMsg := range []string{
+		"commit-pinned read failed closed",
+		"repository requires a clean git working tree",
+		"index invalidated by an in-progress sync",
+	} {
+		failStream := strings.Join([]string{
+			`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__get_file_context"}`,
+			fmt.Sprintf(`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":%q}]}}`, errMsg),
+			`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Clean.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+		}, "\n")
+		_, err := ParseRunnerOutput([]byte(failStream))
+		if !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected ErrRetryableRunner for %q, got: %v", errMsg, err)
+		}
+	}
+
+	// 0 treedb tool calls + summary claiming MCP unavailable must fail loudly.
+	unavailStream := strings.Join([]string{
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"MCP tools were unavailable so no defects could be verified.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+	}, "\n")
+	if _, err := ParseRunnerOutput([]byte(unavailStream)); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ErrRetryableRunner when 0 treedb calls and summary claims MCP unavailable, got: %v", err)
+	}
+}
+
+func TestPiHarness_GracefulPartialRecoveryOnTimeout(t *testing.T) {
+	tmp := t.TempDir()
+	realHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(filepath.Join(realHome, ".pi", "agent"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realHome, ".pi", "agent", "auth.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write auth.json: %v", err)
+	}
+
+	fakePi := filepath.Join(tmp, "fake-pi-slow")
+	script := `#!/bin/sh
+cat >/dev/null
+cat <<'EOF'
+{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}
+{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}
+{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","content":[{"type":"text","text":"{\"summary\":\"Partial review complete.\",\"findings\":[]}"}],"usage":{"input":100,"output":20},"stopReason":"stop"}}
+EOF
+sleep 5
+`
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-pi-slow: %v", err)
+	}
+	r := &CLIRunner{
+		Runner:   config.AutoReviewRunnerPi,
+		Bin:      fakePi,
+		RealHome: realHome,
+		Timeout:  300 * time.Millisecond,
+	}
+	out, err := r.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 1})
+	if err != nil {
+		t.Fatalf("expected graceful partial recovery on timeout, got: %v", err)
+	}
+	if out.Summary != "Partial review complete." || out.InputTokens != 100 {
+		t.Fatalf("unexpected recovered output: %+v", out)
+	}
+
+	// MCP failure MUST NOT be masked by timeout recovery.
+	mcpFailRaw := []byte(strings.Join([]string{
+		`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"failed closed"}]}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Partial\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+	}, "\n"))
+	if _, ok := extractGracefulPiPartialOutput(mcpFailRaw, context.DeadlineExceeded); ok {
+		t.Fatal("must not recover partial output when an MCP failure occurred")
+	}
+}
+
+func TestIsRetryableInfraError(t *testing.T) {
+	retryable := []error{
+		fmt.Errorf("wrap: %w", ErrRetryableRunner),
+		context.DeadlineExceeded,
+		exec.ErrNotFound,
+		errors.New("tree read failed closed"),
+		errors.New("requires a clean git working tree"),
+		errors.New("index invalidated by an in-progress sync"),
+		errors.New("HTTP 503 Service Unavailable"),
+		errors.New("request timed out after 8m"),
+	}
+	for _, err := range retryable {
+		if !IsRetryableInfraError(err) {
+			t.Errorf("expected retryable: %v", err)
+		}
+	}
+	nonRetryable := []error{
+		nil,
+		errors.New("invalid JSON schema in model output"),
+		errors.New("permission denied: repository not in allowlist"),
+	}
+	for _, err := range nonRetryable {
+		if IsRetryableInfraError(err) {
+			t.Errorf("expected non-retryable: %v", err)
+		}
+	}
+}
+
+func TestManager_BoundedInfraFailureRetryability(t *testing.T) {
+	ctx := context.Background()
+	fx := newTestGitFixture(t, 42)
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	baseTime := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	curTime := baseTime
+	store.nowFn = func() time.Time { return curTime }
+
+	var calls int32
+	mgr, err := NewManager(ManagerConfig{
+		Store: store,
+		Config: config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeShadow,
+			Allowlist: []string{"tree-db/*"},
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			n := atomic.AddInt32(&calls, 1)
+			if n == 1 {
+				return ReviewOutput{}, fmt.Errorf("%w: MCP failed closed", ErrRetryableRunner)
+			}
+			return ReviewOutput{Summary: "Recovered on retry."}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	cand := PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 42,
+		BaseSHA:  fx.BaseSHA,
+		HeadSHA:  fx.HeadSHA,
+	}
+
+	// 1. First failure records StatusFailed with RetryCount=1 and future RetryAfter.
+	rec1, err := mgr.RunOnce(ctx, cand)
+	if !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ErrRetryableRunner on attempt 1, got: %v", err)
+	}
+	if rec1.Status != StatusFailed || rec1.RetryCount != 1 || rec1.RetryAfter <= baseTime.Unix() {
+		t.Fatalf("unexpected retryable failure record: %+v", rec1)
+	}
+
+	// 2. Immediate re-call before backoff expires must NOT re-run runner.
+	rec2, err := mgr.RunOnce(ctx, cand)
+	if err != nil || rec2.Status != StatusFailed || atomic.LoadInt32(&calls) != 1 {
+		t.Fatalf("expected backoff hold (calls=1), got calls=%d rec=%+v err=%v", calls, rec2, err)
+	}
+
+	// 3. After backoff expires, re-claim succeeds and completes cleanly.
+	curTime = time.Unix(rec1.RetryAfter+1, 0).UTC()
+	rec3, err := mgr.RunOnce(ctx, cand)
+	if err != nil {
+		t.Fatalf("expected retry success, got: %v", err)
+	}
+	if rec3.Status != StatusShadow || rec3.Summary != "Recovered on retry." || rec3.RetryAfter != 0 {
+		t.Fatalf("unexpected recovered record: %+v", rec3)
+	}
+	if atomic.LoadInt32(&calls) != 2 {
+		t.Fatalf("expected 2 total runner calls, got %d", calls)
+	}
+
+	// 4. Exhausting maxInfraRetries keeps the record permanently terminal.
+	fx2 := newTestGitFixture(t, 43)
+	var exhaustCalls int32
+	mgrExhaust, err := NewManager(ManagerConfig{
+		Store: store,
+		Config: config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeShadow,
+			Allowlist: []string{"tree-db/*"},
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx2.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			atomic.AddInt32(&exhaustCalls, 1)
+			return ReviewOutput{}, errors.New("HTTP 503 Service Unavailable")
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewManager exhaust: %v", err)
+	}
+	cand2 := PRCandidate{Repo: "tree-db/demo", PRNumber: 43, BaseSHA: fx2.BaseSHA, HeadSHA: fx2.HeadSHA}
+	var lastRec ReviewRecord
+	for i := 0; i <= maxInfraRetries; i++ {
+		lastRec, _ = mgrExhaust.RunOnce(ctx, cand2)
+		if lastRec.RetryAfter > 0 {
+			curTime = time.Unix(lastRec.RetryAfter+1, 0).UTC()
+		}
+	}
+	if lastRec.Status != StatusFailed || lastRec.RetryCount != maxInfraRetries || lastRec.RetryAfter != 0 {
+		t.Fatalf("expected exhausted terminal record, got: %+v", lastRec)
+	}
+	curTime = curTime.Add(24 * time.Hour)
+	_, _ = mgrExhaust.RunOnce(ctx, cand2)
+	if atomic.LoadInt32(&exhaustCalls) != maxInfraRetries+1 {
+		t.Fatalf("expected %d attempts total (initial + %d retries), got %d", maxInfraRetries+1, maxInfraRetries, exhaustCalls)
+	}
+}

@@ -23,6 +23,7 @@ func TestSupportedHarnesses_RegistryComplete(t *testing.T) {
 		config.AutoReviewRunnerCommand,
 		config.AutoReviewRunnerGemini,
 		config.AutoReviewRunnerOpenCode,
+		config.AutoReviewRunnerPi,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("SupportedHarnesses() = %v, want %v", got, want)

@@ -625,6 +625,15 @@ func NewPassCLIRunner(base config.AutoReviewConfig, pass int, skillPrompt, mcpBa
 		Timeout:     timeout,
 		Logf:        logf,
 	}
+	if passCfg.Runner == baseRunner || passCfg.Runner == config.AutoReviewRunnerPi {
+		r.Provider = strings.TrimSpace(base.RunnerProvider)
+		r.Effort = strings.TrimSpace(base.RunnerEffort)
+		r.Extension = strings.TrimSpace(base.RunnerExtension)
+		r.MaxFollowupRounds = base.MaxFollowupRounds
+	}
+	if eff := strings.TrimSpace(passCfg.Effort); eff != "" {
+		r.Effort = eff
+	}
 	if passCfg.Runner == baseRunner {
 		r.Bin = strings.TrimSpace(base.RunnerBin)
 		r.PrefixArgs = append([]string(nil), base.RunnerPrefixArgs...)
@@ -819,6 +828,22 @@ func extractRawRunnerEnvelope(raw []byte) (passInvokeResult, error) {
 			outputTokens: env.outputTokens,
 			durationMs:   env.durationMs,
 			model:        env.model,
+		}, nil
+	}
+
+	if tel, isPi, err := parsePiJSONStream(trimmed); isPi {
+		if err != nil {
+			return passInvokeResult{}, err
+		}
+		if strings.TrimSpace(tel.LastAssistantText) == "" {
+			return passInvokeResult{}, errors.New("pi stream contained no assistant text output")
+		}
+		return passInvokeResult{
+			rawText:      strings.TrimSpace(tel.LastAssistantText),
+			inputTokens:  tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens,
+			outputTokens: tel.OutputTokens + tel.ReasoningTokens,
+			durationMs:   tel.DurationMs,
+			model:        tel.Model,
 		}, nil
 	}
 
