@@ -86,6 +86,8 @@ func ExtractWithEdges(lang, path string, src []byte) ([]Symbol, []Edge, error) {
 		syms, edges, err = extractGoWithEdges(path, src)
 	case "c", "cpp", "rust", "python", "typescript", "javascript", "java":
 		syms, edges, err = extractTreeSitterWithEdges(norm, path, src)
+	case "vue":
+		syms, edges, err = extractVueWithEdges(path, src)
 	default:
 		return nil, nil, nil
 	}
@@ -113,6 +115,8 @@ func normalizeLang(lang, path string) string {
 		return "javascript"
 	case "java":
 		return "java"
+	case "vue":
+		return "vue"
 	}
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".go":
@@ -131,6 +135,8 @@ func normalizeLang(lang, path string) string {
 		return "javascript"
 	case ".java":
 		return "java"
+	case ".vue":
+		return "vue"
 	default:
 		return ""
 	}
