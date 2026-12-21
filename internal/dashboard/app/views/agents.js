@@ -979,14 +979,17 @@ function renderLiveFleet(ctx) {
       const ov = ctx.state.overview;
       const hasOverview = ov != null && typeof ov === 'object' && typeof ov.repo_count === 'number';
       const repoCount = hasOverview ? ov.repo_count : -1;
-      const totalAgents = hasOverview
-        ? Number(ov.agents?.total_count ?? ov.agents?.active_total_count ?? ov.agents?.active_count ?? 0)
-        : -1;
-      const onboardingCard = (hasOverview && tree.length === 0 && repoCount <= 1 && totalAgents === 0)
+      const activeAgents = hasOverview ? Number(ov.agents?.active_total_count ?? 0) : -1;
+      const inactiveAgents = hasOverview ? Number(ov.agents?.inactive_count ?? 0) : -1;
+      const turnsWindow = hasOverview ? Number(ov.activity?.turns_window ?? 0) : -1;
+      const sessionsCount = hasOverview ? Number(ov.activity?.sessions_count ?? 0) : -1;
+      const queriesWindow = hasOverview ? Number(ov.activity?.queries_window ?? 0) : -1;
+      const hasHistory = activeAgents > 0 || inactiveAgents > 0 || turnsWindow > 0 || sessionsCount > 0 || queriesWindow > 0;
+      const onboardingCard = (hasOverview && tree.length === 0 && repoCount <= 1 && !hasHistory)
         ? el('div', { class: 'card onboarding-checklist', role: 'region', 'aria-label': 'Getting started with TreeDB' },
             el('h3', { class: 'card-title' }, 'Getting started with TreeDB'),
             el('ol', { class: 'onboarding-steps' },
-              el('li', null, 'Index a repository: ', el('code', null, 'treedb-repo-mcp repo add "$(pwd)" && treedb-repo-mcp sync')),
+              el('li', null, 'Index a repository: ', el('code', null, 'treedb-repo-mcp repo add "$(pwd)" && treedb-repo-mcp sync --config ~/.config/treedb-mcp/repos.toml')),
               el('li', null, 'Connect your editor: ', el('code', null, 'treedb-repo-mcp setup')),
               el('li', null, 'Verify health or share a redacted bug report: ', el('code', null, 'treedb-repo-mcp doctor'), ' / ', el('code', null, 'treedb-repo-mcp bug-report')),
             ),
