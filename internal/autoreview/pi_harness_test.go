@@ -390,6 +390,9 @@ func TestParseRunnerOutput_PiJSON_TokensAndMCPFailures(t *testing.T) {
 		"MCP tools were unavailable so no defects could be verified.",
 		"No TreeDB MCP tools were available, so I could not verify the changes.",
 		"The MCP server was unavailable.",
+		"I cannot access TreeDB MCP.",
+		"I could not reach the MCP server.",
+		"I could not connect to the TreeDB MCP server.",
 	} {
 		unavailStream := fmt.Sprintf(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%q}],"stopReason":"stop"}}`,
 			fmt.Sprintf(`{"summary":%q,"findings":[]}`, outageSummary))
@@ -619,6 +622,56 @@ esac
 	rawCalls2, _ := os.ReadFile(counter2)
 	if strings.TrimSpace(string(rawCalls2)) != "2" {
 		t.Fatalf("expected early stop after 2 calls (initial + confirm), got %q", strings.TrimSpace(string(rawCalls2)))
+	}
+
+	// Verify follow-up deadline preserves and verifies accumulated findings using a live bounded context.
+	fx := newTestGitFixture(t, 46)
+	if err := FetchPRHead(context.Background(), fx.MirrorDir, 46, fx.BaseSHA, fx.HeadSHA); err != nil {
+		t.Fatalf("FetchPRHead: %v", err)
+	}
+	counter3 := filepath.Join(tmp, "calls3.txt")
+	fakePiHangFU := filepath.Join(tmp, "fake-pi-hang-fu")
+	hangScript := fmt.Sprintf(`#!/bin/sh
+n=0
+if [ -f %q ]; then
+  n=$(cat %q)
+fi
+n=$((n + 1))
+echo "$n" > %q
+cat >/dev/null
+case "$n" in
+  1)
+    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Initial valid finding.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"medium\",\"title\":\"Sample\",\"body\":\"Valid finding at head.\"}]}"}],"stopReason":"stop"}}'
+    ;;
+  2)
+    sleep 5
+    ;;
+esac
+`, counter3, counter3, counter3)
+	if err := os.WriteFile(fakePiHangFU, []byte(hangScript), 0o755); err != nil {
+		t.Fatalf("write fake-pi-hang-fu: %v", err)
+	}
+	rHang := &CLIRunner{
+		Runner:            config.AutoReviewRunnerPi,
+		Bin:               fakePiHangFU,
+		MaxFollowupRounds: 1,
+		RealHome:          realHome,
+		Timeout:           300 * time.Millisecond,
+	}
+	hangCtx, hangCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer hangCancel()
+	hangOut, err := rHang.Review(hangCtx, ReviewRequest{
+		Repo:     "tree-db/demo",
+		RepoDir:  fx.MirrorDir,
+		PRNumber: 46,
+		BaseSHA:  fx.BaseSHA,
+		HeadSHA:  fx.HeadSHA,
+	})
+	if err != nil {
+		t.Fatalf("expected follow-up deadline to keep & verify initial finding, got: %v", err)
+	}
+	if len(hangOut.Findings) != 1 || hangOut.Findings[0].Path != "added.go" {
+		t.Fatalf("expected verified added.go finding after follow-up deadline, got: %+v", hangOut.Findings)
 	}
 }
 

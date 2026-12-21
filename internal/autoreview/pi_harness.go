@@ -467,7 +467,7 @@ var mcpOutageRegexes = []*regexp.Regexp{
 	regexp.MustCompile(`\bwithout\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\b`),
 	regexp.MustCompile(`\b(?:treedb\s+)?mcp\s+(?:tools?|server)\b(?:\s+\w+){0,2}\s+(?:unavailable|not\s+available|unreachable|disconnected)\b`),
 	regexp.MustCompile(`\btreedb\s+mcp\b(?:\s+\w+){0,2}\s+(?:unavailable|not\s+available|unreachable|disconnected|failed\s+to\s+connect)\b`),
-	regexp.MustCompile(`\b(?:unable|cannot|could\s+not|failed)\s+to\s+(?:access|connect\s+to|reach)\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
+	regexp.MustCompile(`\b(?:(?:unable|failed)\s+to|cannot|could\s+not)\s+(?:access|connect\s+to|reach)\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
 }
 
 func claimsMCPUnavailable(text string) bool {

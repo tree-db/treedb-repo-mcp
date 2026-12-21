@@ -664,7 +664,16 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 
 	// Verify every finding's (path, line) against actual head_sha files when RepoDir is available.
 	if strings.TrimSpace(req.RepoDir) != "" && IsValidCommitSHA(req.HeadSHA) {
-		verified, dropped, vErr := VerifyFindingCitations(ctx, req.RepoDir, req.HeadSHA, out.Findings, req.DiffHunks)
+		verifyCtx := ctx
+		var verifyCancel context.CancelFunc
+		if kind == config.AutoReviewRunnerPi && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return ReviewOutput{}, ctx.Err()
+			}
+			verifyCtx, verifyCancel = context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer verifyCancel()
+		}
+		verified, dropped, vErr := VerifyFindingCitations(verifyCtx, req.RepoDir, req.HeadSHA, out.Findings, req.DiffHunks)
 		if vErr != nil {
 			return ReviewOutput{}, fmt.Errorf("autoreview: verify citations: %w", vErr)
 		}
