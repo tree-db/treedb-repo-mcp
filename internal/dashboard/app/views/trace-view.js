@@ -187,6 +187,7 @@ function renderTraceBody(ctx, model) {
         win,
         scrollTop: model.scrollTop,
         onKey: model.onKey,
+        onKeyUp: model.onKeyUp,
       }),
       selected
         ? renderSpanInspector(ctx, selected, model.detail, selectedRow)
@@ -196,7 +197,7 @@ function renderTraceBody(ctx, model) {
 }
 
 // model: { traceId, tree, rows, loading, error, selectedSpanId, collapsed, query, zoomId,
-//   scrollTop, detail, onRetry, onKey, onFind, onFindKey, transcript }
+//   scrollTop, detail, onRetry, onKey, onKeyUp, onFind, onFindKey, transcript }
 // transcript is set when that tab is open, and replaces the rows and the inspector.
 export function renderTracePanel(ctx, model) {
   const { el } = ctx.ui;

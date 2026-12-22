@@ -1429,6 +1429,7 @@ function renderTracePage(ctx) {
       },
     },
     onKey: (ev) => handleRowKey(ctx, ev),
+    onKeyUp: () => { if (st.spanSettleTimer) settleSoon(ctx, SPAN_SETTLE_MS); },
     onFind: (ev) => findInTrace(ev.target.value),
     onFindKey: (ev) => {
       if (ev.key !== 'Enter') return;
@@ -1473,26 +1474,25 @@ function goToMatch(ctx, step) {
 // Holding an arrow key passes many spans. Load one and record it in the URL only
 // once the keys stop.
 const SPAN_SETTLE_MS = 200;
+// Longer than the pause before a held key starts to repeat. It also ends a move whose
+// key release was missed, for example because the window lost focus.
+const KEY_HELD_MS = 1500;
 
 function handleRowKey(ctx, ev) {
   if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
   // The focused row can differ from the selected one, whose row may be hidden.
   const at = ev.target?.dataset?.spanId || st.selectedSpanId || '';
   const action = keyAction(st.traceRows, st.traceCollapsed, at, ev.key);
-  if (!action) return;
+  if (!action) {
+    if (ev.repeat && st.spanSettleTimer) settleSoon(ctx, KEY_HELD_MS); // held at the end of the list
+    return;
+  }
   ev.preventDefault();
   if (action.collapse) st.traceCollapsed.add(action.collapse);
   if (action.expand) st.traceCollapsed.delete(action.expand);
   if (action.select) {
-    clearTimeout(st.spanSettleTimer);
     st.selectedSpanId = action.select;
-    const stateRef = st;
-    st.spanSettleTimer = setTimeout(() => {
-      if (st !== stateRef || !st.mounted) return;
-      st.spanSettleTimer = null;
-      rememberSpan(ctx, st.selectedSpanId);
-      if (st.activeSub === 'traces') renderActiveTab(ctx);
-    }, SPAN_SETTLE_MS);
+    settleSoon(ctx, KEY_HELD_MS);
   }
   renderActiveTab(ctx);
   const id = action.select || at;
@@ -1500,10 +1500,24 @@ function handleRowKey(ctx, ev) {
   st.bodyEl.querySelector(`.waterfall-row[data-span-id="${CSS.escape(id)}"]`)?.focus?.({ preventScroll: true });
 }
 
+// Load the span and record it in the URL once the keys have been still for a moment.
+function settleSoon(ctx, delay) {
+  clearTimeout(st.spanSettleTimer);
+  const stateRef = st;
+  st.spanSettleTimer = setTimeout(() => {
+    if (st !== stateRef || !st.mounted) return;
+    st.spanSettleTimer = null;
+    rememberSpan(ctx, st.selectedSpanId);
+    if (st.activeSub === 'traces') renderActiveTab(ctx);
+  }, delay);
+}
+
 function stopSettling() {
   clearTimeout(st.spanSettleTimer);
   st.spanSettleTimer = null;
 }
+
+const FROM_SESSION = 'Taken from the agent registered for this session. The filters match only what the trace itself recorded.';
 
 function renderTracesTab(ctx) {
   // With tracing off, fall through to the setup notice instead of an empty trace.
@@ -1733,8 +1747,8 @@ function renderTracesTab(ctx) {
                   }, title || tr.root_op_name || tid || '—'),
                   el('div', { class: 'muted mono text-xs' }, [title && tr.root_op_name, tid].filter(Boolean).join(' · ')),
                 ),
-                el('td', null, [tr.agent_id, tr.client].filter(Boolean).join(' · ') || '—'),
-                el('td', { class: 'mono' }, [tr.model, tr.repo].filter(Boolean).join(' · ') || '—'),
+                el('td', { title: !tr.agent_id && tr.session_agent_id ? FROM_SESSION : null }, [tr.agent_id || tr.session_agent_id, tr.client].filter(Boolean).join(' · ') || '—'),
+                el('td', { class: 'mono', title: !tr.repo && tr.session_repo ? FROM_SESSION : null }, [tr.model, tr.repo || tr.session_repo].filter(Boolean).join(' · ') || '—'),
                 el('td', { class: 'num tabular' }, String(tr.span_count || 0)),
                 el('td', { class: 'num tabular' }, fmtTokens(totalTok)),
                 el('td', { class: 'num tabular' }, fmtDur(tr.duration_ms)),

@@ -28,6 +28,7 @@ func TestSetCostSource(t *testing.T) {
 		source string
 	}{
 		"reported cost wins":              {SpanRecord{Client: "agy", Model: "gemini-helium", InputTokens: m, CostUSD: 9}, 9, costReported},
+		"reported free is not estimated":  {SpanRecord{Client: "agy", Model: "gemini-helium", StartNs: now, InputTokens: m, CostSource: costReported}, 0, costReported},
 		"agy input excludes cached":       {SpanRecord{Client: "agy", Model: "gemini-helium-high", StartNs: now, InputTokens: m, CacheReadTokens: 2 * m, OutputTokens: m}, 1.50 + 0.15 + 7.50, costEstimated},
 		"codex input includes cached":     {codex(200_000, 150_000, 10_000, ""), 0.05*2 + 0.15*0.10 + 0.01*10, costEstimated},
 		"codex cache writes":              {codex(200_000, 100_000, 0, `{"cache_write_token_count":50000}`), 0.05*2 + 0.1*0.10 + 0.05*2.50, costEstimated},
