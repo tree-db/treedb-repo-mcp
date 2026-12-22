@@ -1019,7 +1019,8 @@ function renderSessionDrawer(ctx) {
     if (calls.length === 0) {
       body = emptyState('No calls recorded for this session');
     } else {
-      body = el('div', tableArea('Calls in this session'),
+      const cut = calls.length >= 200; // as many as the server sends
+      body = [cut ? el('p', { class: 'muted' }, `The newest ${calls.length} calls.`) : null, el('div', tableArea('Calls in this session'),
         el('table', { class: 'data-table calls-table' },
           el('thead', null,
             el('tr', null,
@@ -1063,7 +1064,7 @@ function renderSessionDrawer(ctx) {
             }),
           ),
         ),
-      );
+      )];
     }
   }
 

@@ -1148,7 +1148,7 @@ func (c *ControlStore) ListToolCallSessions(now time.Time, window time.Duration,
 	return sessions
 }
 
-// ListSessionCalls returns all tool calls for sessionID sorted chronologically
+// ListSessionCalls returns the newest tool calls for sessionID sorted chronologically
 // (oldest-first) using TreeDB's mcp_events.session_id index for direct sessions
 // or a bounded created_at range scan for implicit stateless buckets.
 func (c *ControlStore) ListSessionCalls(sessionID string, limit int) ([]EventRecord, error) {
@@ -1224,7 +1224,7 @@ func (c *ControlStore) ListSessionCalls(sessionID string, limit int) ([]EventRec
 		return out[i].ID < out[j].ID
 	})
 	if len(out) > limit {
-		out = out[:limit]
+		out = out[len(out)-limit:]
 	}
 	if out == nil {
 		out = []EventRecord{}
