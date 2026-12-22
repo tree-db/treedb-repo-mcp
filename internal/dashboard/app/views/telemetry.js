@@ -8,7 +8,7 @@ import {
 } from './trace-rows.js';
 import { cleanAgentTitle } from './agents.js';
 import { matchLabel, renderTracePanel, revealInspector } from './trace-view.js';
-import { MAX_INNER_STEPS, firstWindow, moveWindow, shownSteps, stepText, transcriptSteps } from './transcript.js';
+import { MAX_INNER_STEPS, firstWindow, moveWindow, shownSteps, stepText, transcriptSteps, withMergedText } from './transcript.js';
 
 export { flattenSpanTree } from './trace-rows.js';
 export { fmtCost };
@@ -1193,6 +1193,18 @@ function spanDetail(ctx) {
   return { loading: !st.spanRequest.error, error: st.spanRequest.error, onRetry: () => void loadSpan(ctx, id, true) };
 }
 
+// A row's stored span, and any earlier event merged into it.
+async function fetchRowSpans(ctx, id) {
+  const mergedIds = st.traceRows.find((row) => row.id === id)?.mergedIds || [];
+  const base = `/api/traces/${encodeURIComponent(st.activeTraceId)}/spans/`;
+  const [span, ...merged] = await Promise.all([id, ...mergedIds].map(async (spanId) => {
+    const data = await ctx.api.get(base + encodeURIComponent(spanId));
+    if (!data?.span) throw new Error('Span details unavailable');
+    return data.span;
+  }));
+  return { span, merged };
+}
+
 async function loadSpan(ctx, id, redraw = false) {
   const stateRef = st;
   const request = { id, error: '' };
@@ -1207,15 +1219,9 @@ async function loadSpan(ctx, id, redraw = false) {
   st.spanRequest = request;
   if (redraw) renderActiveTab(ctx);
   try {
-    const mergedIds = st.traceRows.find((row) => row.id === id)?.mergedIds || [];
-    const base = `/api/traces/${encodeURIComponent(st.activeTraceId)}/spans/`;
-    const [span, ...merged] = await Promise.all([id, ...mergedIds].map(async (spanId) => {
-      const data = await ctx.api.get(base + encodeURIComponent(spanId));
-      if (!data?.span) throw new Error('Span details unavailable');
-      return data.span;
-    }));
+    const loaded = await fetchRowSpans(ctx, id);
     if (!current()) return;
-    st.spanCache.set(id, { span, merged });
+    st.spanCache.set(id, loaded);
     if (st.spanCache.size > SPAN_CACHE_MAX) st.spanCache.delete(st.spanCache.keys().next().value);
   } catch (err) {
     if (!current()) return;
@@ -1272,8 +1278,8 @@ async function loadStep(ctx, t, id) {
   t.loading.add(id);
   let result;
   try {
-    const data = await ctx.api.get(`/api/traces/${encodeURIComponent(st.activeTraceId)}/spans/${encodeURIComponent(id)}`);
-    result = data?.span ? { span: data.span } : { error: 'Step text unavailable' };
+    const { span, merged } = await fetchRowSpans(ctx, id);
+    result = { span: withMergedText(span, merged) };
   } catch (err) {
     result = { error: err?.message || 'Failed to load this step' };
   }

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { diffLineKind, looksLikeDiff, plainText, renderInline, renderRich, safeLink } from './rich-text.js';
 import { flattenSpanTree } from './trace-rows.js';
-import { MAX_INNER_STEPS, firstWindow, missingText, moveWindow, shownSteps, stepParts, stepText, transcriptSteps } from './transcript.js';
+import { MAX_INNER_STEPS, firstWindow, missingText, moveWindow, shownSteps, stepParts, stepText, transcriptSteps, withMergedText } from './transcript.js';
 
 // Builds plain objects, so a test sees exactly which elements and attributes are made.
 const el = (tag, attrs, ...children) => ({ tag, attrs: attrs || {}, children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) });
@@ -80,6 +80,13 @@ test('steps keep their order, and work inside a tool is grouped under it', () =>
   assert.deepEqual(shownSteps(steps, win, new Set(['t'])).map((s) => s.id), ['a', 't', 'sub', 'subtool', 't2']);
   assert.deepEqual(firstWindow(steps, 'subtool'), { start: 2, end: 6 });
   assert.deepEqual(firstWindow(steps, 'gone'), { start: 0, end: 6 });
+});
+
+test('a step keeps text that only its merged event has', () => {
+  const result = { client: 'claude-code', output_text: 'claude_code.tool_result', tool_result_text: 'done' };
+  const decision = { output_text: 'claude_code.tool_decision', tool_args_json: '{"command":"ls"}', tool_result_text: 'other' };
+  assert.equal(stepText('tool', withMergedText(result, [decision])), 'Arguments:\n{\n  "command": "ls"\n}\n\nResult:\ndone');
+  assert.deepEqual(withMergedText(result, []), result);
 });
 
 test('a long subagent call is paged like the transcript itself', () => {

@@ -71,6 +71,16 @@ export function shownSteps(steps, win, open) {
 // Claude Code repeats its event name as the text of the event. That is not content.
 const content = (v) => (/^claude_code\.[a-z_]+$/.test(String(v || '').trim()) ? '' : String(v || ''));
 
+// A step can stand for two stored events. Text that only the earlier one has is kept.
+export function withMergedText(span, merged) {
+  const out = { ...span };
+  for (const key of ['tool_args_json', 'tool_result_text', 'input_text', 'output_text', 'error_message']) {
+    const text = content(out[key]) ? '' : merged.map((other) => content(other[key])).find(Boolean);
+    if (text) out[key] = text;
+  }
+  return out;
+}
+
 // The text of a step, in the order it is read.
 export function stepParts(role, span) {
   const parts = [];
