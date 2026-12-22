@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 
 	"github.com/buger/jsonparser"
@@ -63,43 +64,74 @@ func (e *Engine) PullRequestsSince(ctx context.Context, since int64, maxItems in
 	col := e.store.GHItems
 
 	// A long body is stored in several chunks, "pr:12#0", "pr:12#1" and so on, which
-	// follow each other in both indexes. The scans stop at the limit, so that a repo
-	// with a long history costs no more.
-	chunks := make(map[int][][]byte)
-	seen := make(map[string]bool)
-	var order []int // the open ones, then the others, newest first
+	// follow each other in both indexes. Only what fits into the limit is kept while
+	// the indexes are read.
+	type candidate struct {
+		number int
+		chunks [][]byte
+	}
+	var order []candidate // the open ones, then the others, newest first
+	isOpen := make(map[int]bool)
 	truncated := false
-	add := func(id []byte) (bool, error) {
+	open := collections.IndexRangeBound{Value: "open", Inclusive: true}
+	_, err := col.ScanIndexRange("state", collections.IndexRangeOptions{Lower: open, Upper: open, BorrowIDs: true}, func(id []byte) (bool, error) {
 		number := pullRequestOfChunk(id)
-		if number == 0 || seen[string(id)] {
+		if number == 0 {
 			return true, ctx.Err()
 		}
-		if chunks[number] == nil {
-			if len(order) == maxItems {
+		if n := len(order); n == 0 || order[n-1].number != number {
+			if n == maxItems {
 				truncated = true
 				return false, nil
 			}
-			order = append(order, number)
+			order = append(order, candidate{number: number})
+			isOpen[number] = true
 		}
-		seen[string(id)] = true
-		chunks[number] = append(chunks[number], bytes.Clone(id))
+		last := &order[len(order)-1]
+		last.chunks = append(last.chunks, bytes.Clone(id))
 		return true, nil
-	}
-	open := collections.IndexRangeBound{Value: "open", Inclusive: true}
-	_, err := col.ScanIndexRange("state", collections.IndexRangeOptions{Lower: open, Upper: open, BorrowIDs: true}, add)
-	if err == nil && !truncated {
-		_, err = col.ScanIndexRange("updated_at", collections.IndexRangeOptions{
-			Lower: collections.IndexRangeBound{Value: since, Inclusive: true},
-			Upper: collections.IndexRangeBound{Unbounded: true},
-			Desc:  true, BorrowIDs: true,
-		}, add)
-	}
+	})
 	if err != nil {
 		return res, err
 	}
+	if !truncated {
+		// The index can only be read from the oldest on, so the oldest are dropped.
+		room := maxItems - len(order)
+		var recent []candidate
+		_, err = col.ScanIndexRange("updated_at", collections.IndexRangeOptions{
+			Lower:     collections.IndexRangeBound{Value: since, Inclusive: true},
+			Upper:     collections.IndexRangeBound{Unbounded: true},
+			BorrowIDs: true,
+		}, func(id []byte) (bool, error) {
+			number := pullRequestOfChunk(id)
+			if number == 0 || isOpen[number] {
+				return true, ctx.Err()
+			}
+			if room == 0 {
+				truncated = true
+				return false, nil
+			}
+			if n := len(recent); n == 0 || recent[n-1].number != number {
+				if n == room {
+					truncated = true
+					recent[0] = candidate{}
+					recent = recent[1:]
+				}
+				recent = append(recent, candidate{number: number})
+			}
+			last := &recent[len(recent)-1]
+			last.chunks = append(last.chunks, bytes.Clone(id))
+			return true, ctx.Err()
+		})
+		if err != nil {
+			return res, err
+		}
+		slices.Reverse(recent)
+		order = append(order, recent...)
+	}
 	var ids [][]byte
-	for _, number := range order {
-		ids = append(ids, chunks[number]...)
+	for _, c := range order {
+		ids = append(ids, c.chunks...)
 	}
 	fetched, _, err := fetchProjectedDocs(ctx, col, ids)
 	if err != nil {
@@ -123,7 +155,7 @@ func (e *Engine) PullRequestsSince(ctx context.Context, since int64, maxItems in
 	}
 	if truncated {
 		res.CompleteSince = math.MaxInt64 // not even all open ones
-		if last := byNumber[order[len(order)-1]]; last != nil && last.State != "open" {
+		if last := byNumber[order[len(order)-1].number]; last != nil && last.State != "open" {
 			res.CompleteSince = last.UpdatedAt + 1
 		}
 	}

@@ -67,6 +67,18 @@ func TestPullRequestsSince(t *testing.T) {
 	if err != nil || numbers(list) != "1 3 " || list.CompleteSince != day(9).Unix()+1 {
 		t.Errorf("limit: %s %d %v", numbers(list), list.CompleteSince, err)
 	}
+	list, err = engine.PullRequestsSince(ctx, 0, 3)
+	if err != nil || numbers(list) != "1 3 5 " || list.CompleteSince != day(8).Unix()+1 {
+		t.Errorf("the oldest are left out: %s %d %v", numbers(list), list.CompleteSince, err)
+	}
+	list, err = engine.PullRequestsSince(ctx, 0, 1)
+	if err != nil || numbers(list) != "1 " || list.CompleteSince != math.MaxInt64 {
+		t.Errorf("only room for the open one: %s %d %v", numbers(list), list.CompleteSince, err)
+	}
+	list, err = engine.PullRequestsSince(ctx, 0, 5)
+	if err != nil || numbers(list) != "1 3 5 4 2 " || list.CompleteSince != 0 {
+		t.Errorf("all fit exactly: %s %d %v", numbers(list), list.CompleteSince, err)
+	}
 	for _, limit := range []int{0, -1} {
 		if list, err = engine.PullRequestsSince(ctx, 0, limit); err != nil || len(list.Items) != 0 || list.CompleteSince != math.MaxInt64 {
 			t.Errorf("no room at all: %+v %v", list, err)
