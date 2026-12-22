@@ -1872,10 +1872,9 @@ function selectSpan(ctx, spanId) {
 
 // Selecting a span needs no page refresh, so only the address bar changes.
 function rememberSpan(ctx, spanId) {
-  if (!ctx.state) return;
+  if (!ctx.state || ctx.ui.setTraceParams?.(st.activeTraceId, { span_id: spanId }) === false) return;
   st.urlSpanId = spanId;
   ctx.state.params = { ...(ctx.state.params || {}), span_id: spanId };
-  ctx.ui.setParams?.(ctx.state.params);
 }
 
 function leaveTrace(ctx) {

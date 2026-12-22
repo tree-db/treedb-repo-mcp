@@ -259,7 +259,7 @@ test('trace links survive a round trip, and the menu marks Traces or Telemetry',
   assert.deepEqual(navTarget('telemetry', { view: 'telemetry', subview: 'health' }), { view: 'telemetry', subview: 'health' });
 });
 
-test('store restore notifies once, setParams never asks for a refetch, standalone falls back', () => {
+test('store restore notifies once, setTraceParams never asks for a refetch, standalone falls back', () => {
   const store = createStore(parseRoute('/dashboard', '', ''));
   const seen = [];
   store.subscribe((_st, changed) => seen.push(Object.keys(changed)));
@@ -267,7 +267,8 @@ test('store restore notifies once, setParams never asks for a refetch, standalon
   assert.equal(seen.length, 1);
   assert.ok(seen[0].includes('view') && seen[0].includes('params'));
 
-  store.setParams({ trace_id: 't1', span_id: 's1' });
+  assert.equal(store.setTraceParams('t0', { span_id: 's9' }), false, 'a page showing another trace is ignored');
+  assert.equal(store.setTraceParams('t1', { span_id: 's1' }), true);
   assert.deepEqual(seen[1], ['urlParams']);
   assert.equal(store.getState().params.span_id, 's1');
 
@@ -276,6 +277,10 @@ test('store restore notifies once, setParams never asks for a refetch, standalon
   assert.equal(store.getState().params.span_id, 's0');
   store.restore(parseRoute('/dashboard', '?view=telemetry&subview=traces&trace_id=t2&span_id=s0', ''));
   assert.ok(seen[3].includes('params'), 'another trace does');
+
+  store.navigate('agents');
+  assert.equal(store.setTraceParams('t2', { span_id: 's1' }), false, 'so is a page the user has left');
+  assert.deepEqual(store.getState().params, {});
 
   store.setOverview({ mode: 'memory-serve' });
   store.restore(parseRoute('/dashboard', '?view=telemetry&subview=traces&trace_id=t1', ''));
