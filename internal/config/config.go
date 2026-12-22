@@ -539,48 +539,51 @@ func (e EmbeddingConfig) OptionsMapForBaseURL(baseURL string) map[string]string 
 
 // Config configures indexing, realtime sync, and MCP serving for one repository.
 type Config struct {
-	RepoDir               string          `json:"repo_dir"`
-	GitHubRepo            string          `json:"github_repo"` // owner/name; auto-detected from origin if empty
-	Aliases               []string        `json:"aliases,omitempty"`
-	DataDir               string          `json:"data_dir"`    // persistent TreeDB + gh-cache dir
-	SocketPath            string          `json:"socket_path"` // per-repo daemon Unix socket
-	HTTPAddr              string          `json:"http_addr"`   // optional Streamable HTTP bind addr
-	MaxFileBytes          int64           `json:"max_file_bytes"`
-	ChunkSizeRunes        int             `json:"chunk_size_runes"`
-	ChunkOverlapRunes     int             `json:"chunk_overlap_runes"`
-	WatchDebounce         time.Duration   `json:"watch_debounce"`
-	GitPollInterval       time.Duration   `json:"git_poll_interval,omitempty"`
-	GitRemote             string          `json:"git_remote,omitempty"`
-	GitBranch             string          `json:"git_branch,omitempty"`
-	GitHubPollInterval    time.Duration   `json:"github_poll_interval"`
-	MaintainInterval      time.Duration   `json:"maintain_interval"`
-	DisableGitHub         bool            `json:"disable_github"`
-	DisableWatch          bool            `json:"disable_watch"`
-	IncludeExtensions     []string        `json:"include_extensions,omitempty"`
-	ExcludeExtensions     []string        `json:"exclude_extensions,omitempty"`
-	BotLogins             []string        `json:"bot_logins,omitempty"`
-	DurabilityProfile     string          `json:"durability_profile,omitempty"`
-	PackTag               string          `json:"pack_tag,omitempty"`
-	PackSource            string          `json:"pack_source,omitempty"`
-	SourceKind            string          `json:"source_kind,omitempty"`
-	IndexPDFs             bool            `json:"index_pdfs,omitempty"`
-	IndexPDFsOverride     *bool           `json:"index_pdfs_override,omitempty"`
-	IndexRichDocs         bool            `json:"index_rich_docs,omitempty"`
-	IndexRichDocsOverride *bool           `json:"index_rich_docs_override,omitempty"`
-	MaxDocBytes           int64           `json:"max_doc_bytes,omitempty"`
-	PDFExtractor          string          `json:"pdf_extractor,omitempty"`
-	PDFOCR                string          `json:"pdf_ocr,omitempty"`
-	PDFOCRCmd             string          `json:"pdf_ocr_cmd,omitempty"`
-	PDFOCRConcurrency     int             `json:"pdf_ocr_concurrency,omitempty"`
-	PDFOCRMaxPages        int             `json:"pdf_ocr_max_pages,omitempty"`
-	PDFOCRTimeout         time.Duration   `json:"pdf_ocr_timeout,omitempty"`
-	PDFMaxPages           int             `json:"pdf_max_pages,omitempty"`
-	PDFMaxExtractedBytes  int64           `json:"pdf_max_extracted_bytes,omitempty"`
-	PDFChunkSizeRunes     int             `json:"pdf_chunk_size_runes,omitempty"`
-	PDFChunkOverlapRunes  int             `json:"pdf_chunk_overlap_runes,omitempty"`
-	EnableESCompat        bool            `json:"enable_es_compat,omitempty"`
-	EnableESWrite         bool            `json:"enable_es_write,omitempty"`
-	Embedding             EmbeddingConfig `json:"embedding,omitempty"`
+	RepoDir                   string          `json:"repo_dir"`
+	GitHubRepo                string          `json:"github_repo"` // owner/name; auto-detected from origin if empty
+	Aliases                   []string        `json:"aliases,omitempty"`
+	DataDir                   string          `json:"data_dir"`    // persistent TreeDB + gh-cache dir
+	SocketPath                string          `json:"socket_path"` // per-repo daemon Unix socket
+	HTTPAddr                  string          `json:"http_addr"`   // optional Streamable HTTP bind addr
+	MaxFileBytes              int64           `json:"max_file_bytes"`
+	ChunkSizeRunes            int             `json:"chunk_size_runes"`
+	ChunkOverlapRunes         int             `json:"chunk_overlap_runes"`
+	WatchDebounce             time.Duration   `json:"watch_debounce"`
+	GitPollInterval           time.Duration   `json:"git_poll_interval,omitempty"`
+	GitRemote                 string          `json:"git_remote,omitempty"`
+	GitBranch                 string          `json:"git_branch,omitempty"`
+	GitHubPollInterval        time.Duration   `json:"github_poll_interval"`
+	MaintainInterval          time.Duration   `json:"maintain_interval"`
+	DisableGitHub             bool            `json:"disable_github"`
+	DisableWatch              bool            `json:"disable_watch"`
+	IncludeExtensions         []string        `json:"include_extensions,omitempty"`
+	ExcludeExtensions         []string        `json:"exclude_extensions,omitempty"`
+	BotLogins                 []string        `json:"bot_logins,omitempty"`
+	DurabilityProfile         string          `json:"durability_profile,omitempty"`
+	PackTag                   string          `json:"pack_tag,omitempty"`
+	PackSource                string          `json:"pack_source,omitempty"`
+	SourceKind                string          `json:"source_kind,omitempty"`
+	IndexPDFs                 bool            `json:"index_pdfs,omitempty"`
+	IndexPDFsOverride         *bool           `json:"index_pdfs_override,omitempty"`
+	IndexRichDocs             bool            `json:"index_rich_docs,omitempty"`
+	IndexRichDocsOverride     *bool           `json:"index_rich_docs_override,omitempty"`
+	MaxDocBytes               int64           `json:"max_doc_bytes,omitempty"`
+	PDFExtractor              string          `json:"pdf_extractor,omitempty"`
+	PDFOCR                    string          `json:"pdf_ocr,omitempty"`
+	PDFOCRCmd                 string          `json:"pdf_ocr_cmd,omitempty"`
+	PDFOCRConcurrency         int             `json:"pdf_ocr_concurrency,omitempty"`
+	PDFOCRMaxPages            int             `json:"pdf_ocr_max_pages,omitempty"`
+	PDFOCRTimeout             time.Duration   `json:"pdf_ocr_timeout,omitempty"`
+	PDFMaxPages               int             `json:"pdf_max_pages,omitempty"`
+	PDFMaxExtractedBytes      int64           `json:"pdf_max_extracted_bytes,omitempty"`
+	PDFChunkSizeRunes         int             `json:"pdf_chunk_size_runes,omitempty"`
+	PDFChunkOverlapRunes      int             `json:"pdf_chunk_overlap_runes,omitempty"`
+	EnableESCompat            bool            `json:"enable_es_compat,omitempty"`
+	EnableESWrite             bool            `json:"enable_es_write,omitempty"`
+	LeafPageReadCacheEntries  int             `json:"leaf_page_read_cache_entries,omitempty"`
+	GroupedFrameCacheEntries  int             `json:"grouped_frame_cache_entries,omitempty"`
+	GroupedFrameCacheMaxBytes int64           `json:"grouped_frame_cache_max_bytes,omitempty"`
+	Embedding                 EmbeddingConfig `json:"embedding,omitempty"`
 }
 
 // DefaultPackCacheDir returns the default local cache directory for fetched
