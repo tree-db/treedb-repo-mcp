@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { axisMax, change, fillSteps, runs } from './chart.js';
-import { attentionItems, allClear, beforePeriod, comparable, costRows, coverage, MEASURES, newErrors, periodFor, previousPeriod } from './home.js';
+import { attentionItems, allClear, beforePeriod, comparable, costRows, coverage, errorsChecked, MEASURES, newErrors, periodFor, previousPeriod } from './home.js';
 
 const H = 3_600_000;
 const at = (hour) => new Date(hour * H).toISOString();
@@ -52,10 +52,10 @@ test('changes are compared with a complete period of the same length', () => {
   assert.deepEqual(change(150, 100), { direction: 'up', text: '▲ 50%' });
   assert.deepEqual(change(0, 100), { direction: 'down', text: '▼ 100%' });
   assert.equal(change(2500, 100).text, '▲ 25×');
-  assert.deepEqual(previousPeriod({ complete: true, covered_from: at(100), covered_to: at(124) }), { since: at(76), until: new Date(100 * H - 1).toISOString() });
+  assert.deepEqual(previousPeriod({ complete: true, covered_from: at(100), covered_to: at(124) }), { since: at(76), until: '1970-01-05T03:59:59.999999999Z' });
   assert.equal(previousPeriod({ complete: false, covered_from: at(100), covered_to: at(124) }), null);
   assert.equal(previousPeriod({ complete: true }), null);
-  assert.deepEqual(beforePeriod({ since: at(1000) }), { since: at(280), until: new Date(1000 * H - 1).toISOString() });
+  assert.deepEqual(beforePeriod({ since: at(1000) }), { since: at(280), until: '1970-02-11T15:59:59.999999999Z' });
   const previous = { complete: true, total_spans: 5 };
   assert.equal(comparable(previous, { total_spans: 1 }), previous);
   assert.equal(comparable(previous, { total_spans: 0 }), null, 'recording started during that period');
@@ -99,6 +99,12 @@ test('an answer that covers less than the period says so', () => {
 });
 
 test('a failed check is not an all-clear', () => {
+  const current = { complete: true, error_spans: 3 };
+  assert.equal(errorsChecked(null, null), false);
+  assert.equal(errorsChecked(current, null), false, 'errors without a period to compare with');
+  assert.equal(errorsChecked(current, { complete: true }), true);
+  assert.equal(errorsChecked({ complete: true, error_spans: 0 }, null), true, 'no errors at all');
+  assert.equal(errorsChecked({ complete: false, error_spans: 0 }, null), false, 'older errors can be missing');
   assert.equal(allClear([]), 'Nothing needs attention.');
   assert.equal(allClear(['agents', 'storage']), 'Could not check agents and storage.');
 });
