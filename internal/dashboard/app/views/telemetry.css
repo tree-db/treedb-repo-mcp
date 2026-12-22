@@ -382,6 +382,15 @@ table.data-table tbody tr.row-selected {
   border-color: var(--accent-secondary);
 }
 
+/* The message gives way; only a name wider than the button wraps. */
+.trace-error-chip > .badge {
+  flex-shrink: 0;
+  box-sizing: border-box;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .trace-error-msg {
   font-size: 0.78rem;
   color: var(--muted);
