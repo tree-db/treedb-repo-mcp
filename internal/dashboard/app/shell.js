@@ -7,6 +7,7 @@ import {
   isViewVisibleInMode,
   navTarget,
   parseRoute,
+  viewHeading,
 } from './state.js';
 import {
   batch,
@@ -46,6 +47,7 @@ function initShell() {
   const store = createStore(initialRoute);
 
   const viewRoot = document.getElementById('viewRoot');
+  const viewHeadingEl = document.getElementById('viewHeading');
   const primaryNav = document.getElementById('primaryNav');
   const modeBadge = document.getElementById('modeBadge');
   const headerHealthPill = document.getElementById('headerHealthPill');
@@ -137,7 +139,9 @@ function initShell() {
   function syncChromeFromState(st) {
     const standalone = st.mode === 'memory-serve';
     if (modeBadge) modeBadge.textContent = standalone ? 'Memory & Coordination' : 'Control Plane';
-    document.title = `${activeModule?.title || 'Control Plane'} · TreeDB.ai`;
+    const heading = viewHeading(st);
+    if (viewHeadingEl) viewHeadingEl.textContent = heading;
+    document.title = `${heading} · TreeDB.ai`;
 
     // Nav links (keep href in sync with current scope for Cmd/Ctrl-click new tabs)
     if (primaryNav) {

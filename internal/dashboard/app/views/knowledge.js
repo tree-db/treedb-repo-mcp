@@ -2,6 +2,8 @@
 // Sub-tab 1: Evergreen Knowledge Base & [STALE CODE] Drift Explorer (#memoryPanel)
 // Sub-tab 2: Unified Activity Log (#turnsSection)
 
+import { tableArea } from '../components.js';
+
 const KB_PAGE_SIZE = 25;
 const LOG_PAGE_SIZE = 30;
 
@@ -628,15 +630,15 @@ function createViewInstance() {
       tbody.appendChild(el('tr', null, titleCell, scopeCell, kindCell, verCell, actionsCell));
     }
 
-    const tableWrap = el('div', { class: 'table-wrap' },
+    const tableWrap = el('div', tableArea('Knowledge entries'),
       el('table', { class: 'data-table kb-table' },
         el('thead', null,
           el('tr', null,
-            el('th', { class: 'kb-col-title' }, 'Knowledge Entry'),
-            el('th', { class: 'kb-col-scope' }, 'Scope'),
-            el('th', { class: 'kb-col-kind' }, 'Kind / Tier'),
-            el('th', { class: 'kb-col-ver' }, 'Verification'),
-            el('th', { class: 'kb-col-actions' }, 'Actions'),
+            el('th', { scope: 'col', class: 'kb-col-title' }, 'Knowledge Entry'),
+            el('th', { scope: 'col', class: 'kb-col-scope' }, 'Scope'),
+            el('th', { scope: 'col', class: 'kb-col-kind' }, 'Kind / Tier'),
+            el('th', { scope: 'col', class: 'kb-col-ver' }, 'Verification'),
+            el('th', { scope: 'col', class: 'kb-col-actions' }, 'Actions'),
           ),
         ),
         tbody,
@@ -765,16 +767,16 @@ function createViewInstance() {
       tbody.appendChild(el('tr', null, timeCell, typeCell, agentCell, repoCell, statusCell, summaryCell));
     }
 
-    const tableWrap = el('div', { class: 'table-wrap' },
+    const tableWrap = el('div', tableArea('Activity log'),
       el('table', { class: 'data-table log-table' },
         el('thead', null,
           el('tr', null,
-            el('th', { class: 'log-col-time' }, 'Time'),
-            el('th', { class: 'log-col-type' }, 'Type'),
-            el('th', { class: 'log-col-agent' }, 'Agent'),
-            el('th', { class: 'log-col-repo' }, 'Repo / Branch / Task'),
-            el('th', { class: 'log-col-status' }, 'Status'),
-            el('th', { class: 'log-col-summary' }, 'Summary & Next Action'),
+            el('th', { scope: 'col', class: 'log-col-time' }, 'Time'),
+            el('th', { scope: 'col', class: 'log-col-type' }, 'Type'),
+            el('th', { scope: 'col', class: 'log-col-agent' }, 'Agent'),
+            el('th', { scope: 'col', class: 'log-col-repo' }, 'Repo / Branch / Task'),
+            el('th', { scope: 'col', class: 'log-col-status' }, 'Status'),
+            el('th', { scope: 'col', class: 'log-col-summary' }, 'Summary & Next Action'),
           ),
         ),
         tbody,

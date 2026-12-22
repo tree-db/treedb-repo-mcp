@@ -1,3 +1,5 @@
+import { tableArea } from '../components.js';
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const SAFE_REPO_SLUG = /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i;
 const SAFE_TRACE_ID = /^[0-9a-f]{16,64}$/i;
@@ -104,7 +106,7 @@ function flushDisposers() {
   // so shell editPauseDepth decrements cleanly on Enter-submit rerenders.
   try {
     const active = typeof document !== 'undefined' ? document.activeElement : null;
-    if (active && state.bodyEl && state.bodyEl.contains?.(active) && typeof active.blur === 'function') {
+    if (/^(INPUT|SELECT|TEXTAREA)$/.test(active?.tagName) && state.bodyEl && state.bodyEl.contains?.(active) && typeof active.blur === 'function') {
       active.blur();
     }
   } catch {}
@@ -706,7 +708,7 @@ function renderRepositoriesSubview(ctx) {
       }
     }
 
-    tableContent = el('div', { class: 'table-wrap' },
+    tableContent = el('div', tableArea('Repositories'),
       el('table', { class: 'data-table repos-table' },
         el('colgroup', null,
           el('col', { class: 'col-repo' }),
@@ -718,12 +720,12 @@ function renderRepositoriesSubview(ctx) {
         ),
         el('thead', null,
           el('tr', null,
-            el('th', null, 'Repository'),
-            el('th', null, 'Index / Sync'),
-            el('th', { class: 'num' }, 'Size / Symbols'),
-            el('th', { class: 'num' }, 'Queries'),
-            el('th', null, 'Retention'),
-            el('th', null, 'Actions'),
+            el('th', { scope: 'col' }, 'Repository'),
+            el('th', { scope: 'col' }, 'Index / Sync'),
+            el('th', { scope: 'col', class: 'num' }, 'Size / Symbols'),
+            el('th', { scope: 'col', class: 'num' }, 'Queries'),
+            el('th', { scope: 'col' }, 'Retention'),
+            el('th', { scope: 'col' }, 'Actions'),
           ),
         ),
         el('tbody', null, rows),
@@ -842,6 +844,7 @@ function renderAutoReviewsSubview(ctx) {
   // Filters + Trigger Manual Review toggle
   const repoFilterInput = el('input', {
     id: 'autoReviewRepoFilter',
+    'aria-label': 'Filter reviews by repository',
     class: 'repos-review-repo-input',
     type: 'text',
     placeholder: 'owner/repo',
@@ -854,6 +857,7 @@ function renderAutoReviewsSubview(ctx) {
 
   const statusFilterSelect = el('select', {
     id: 'autoReviewStatusFilter',
+    'aria-label': 'Filter reviews by status',
     onChange: (ev) => {
       state.reviewStatusFilter = String(ev.target.value || '').trim();
       void refresh(ctx);
@@ -974,16 +978,16 @@ function renderAutoReviewsSubview(ctx) {
 
   const rollups = Array.isArray(data.rollups?.by_runner_model) ? data.rollups.by_runner_model : [];
   const rollupSection = rollups.length > 0
-    ? el('div', { class: 'table-wrap repos-rollups-wrap', id: 'autoReviewRollups' },
+    ? el('div', { ...tableArea('Review totals'), class: 'table-wrap repos-rollups-wrap', id: 'autoReviewRollups' },
         el('table', { class: 'data-table reviews-rollups-table' },
           el('thead', null,
             el('tr', null,
-              el('th', null, 'Runner / Provider / Model'),
-              el('th', { class: 'num' }, 'Runs'),
-              el('th', { class: 'num' }, 'Success'),
-              el('th', { class: 'num' }, 'Findings / PR'),
-              el('th', { class: 'num' }, 'Tokens'),
-              el('th', { class: 'num' }, 'Avg Duration'),
+              el('th', { scope: 'col' }, 'Runner / Provider / Model'),
+              el('th', { scope: 'col', class: 'num' }, 'Runs'),
+              el('th', { scope: 'col', class: 'num' }, 'Success'),
+              el('th', { scope: 'col', class: 'num' }, 'Findings / PR'),
+              el('th', { scope: 'col', class: 'num' }, 'Tokens'),
+              el('th', { scope: 'col', class: 'num' }, 'Avg Duration'),
             ),
           ),
           el('tbody', null, rollups.map((g) => {
@@ -1100,7 +1104,7 @@ function renderAutoReviewsSubview(ctx) {
       );
     });
 
-    tableContent = el('div', { class: 'table-wrap' },
+    tableContent = el('div', tableArea('Auto reviews'),
       el('table', { class: 'data-table reviews-table' },
         el('colgroup', null,
           el('col', { class: 'col-pr' }),
@@ -1114,14 +1118,14 @@ function renderAutoReviewsSubview(ctx) {
         ),
         el('thead', null,
           el('tr', null,
-            el('th', null, 'Repo / PR'),
-            el('th', null, 'Head SHA'),
-            el('th', null, 'Mode'),
-            el('th', null, 'Status'),
-            el('th', { class: 'num' }, 'Findings'),
-            el('th', null, 'Runner / Model'),
-            el('th', { class: 'num' }, 'Tokens / Duration'),
-            el('th', null, 'Updated'),
+            el('th', { scope: 'col' }, 'Repo / PR'),
+            el('th', { scope: 'col' }, 'Head SHA'),
+            el('th', { scope: 'col' }, 'Mode'),
+            el('th', { scope: 'col' }, 'Status'),
+            el('th', { scope: 'col', class: 'num' }, 'Findings'),
+            el('th', { scope: 'col' }, 'Runner / Model'),
+            el('th', { scope: 'col', class: 'num' }, 'Tokens / Duration'),
+            el('th', { scope: 'col' }, 'Updated'),
           ),
         ),
         el('tbody', null, rows),
@@ -1221,16 +1225,16 @@ function renderEmbeddingSection(ctx, dashData, query) {
   );
 
   const recentTable = recent.length > 0
-    ? el('div', { class: 'table-wrap' },
+    ? el('div', tableArea('Recent embedding jobs'),
         el('table', { class: 'data-table embed-recent-table' },
           el('thead', null,
             el('tr', null,
-              el('th', null, 'Repository'),
-              el('th', null, 'Stage'),
-              el('th', { class: 'num' }, 'Chunks'),
-              el('th', { class: 'num' }, 'Duration'),
-              el('th', { class: 'num' }, 'Avg ch/s'),
-              el('th', null, 'Completed'),
+              el('th', { scope: 'col' }, 'Repository'),
+              el('th', { scope: 'col' }, 'Stage'),
+              el('th', { scope: 'col', class: 'num' }, 'Chunks'),
+              el('th', { scope: 'col', class: 'num' }, 'Duration'),
+              el('th', { scope: 'col', class: 'num' }, 'Avg ch/s'),
+              el('th', { scope: 'col' }, 'Completed'),
             ),
           ),
           el('tbody', null, recent.map((r) =>
@@ -1354,16 +1358,16 @@ function renderStorageHygieneSection(ctx, dashData, schemaData, query) {
     : allDbs;
 
   const dbTable = dbs.length > 0
-    ? el('div', { class: 'table-wrap' },
+    ? el('div', tableArea('Storage by repository'),
         el('table', { class: 'data-table storage-table' },
           el('thead', null,
             el('tr', null,
-              el('th', null, 'Database'),
-              el('th', { class: 'num' }, 'Total'),
-              el('th', null, 'Index / Leaf / Value / Assets'),
-              el('th', { class: 'num' }, 'Reclaimable'),
-              el('th', null, 'Auto-Compact'),
-              el('th', null, 'Warnings'),
+              el('th', { scope: 'col' }, 'Database'),
+              el('th', { scope: 'col', class: 'num' }, 'Total'),
+              el('th', { scope: 'col' }, 'Index / Leaf / Value / Assets'),
+              el('th', { scope: 'col', class: 'num' }, 'Reclaimable'),
+              el('th', { scope: 'col' }, 'Auto-Compact'),
+              el('th', { scope: 'col' }, 'Warnings'),
             ),
           ),
           el('tbody', null, dbs.map((db) => {
@@ -1460,15 +1464,15 @@ function renderSchemaPanel(ctx, schemaData, query) {
   }, state.schemaRefreshing ? 'Refreshing…' : 'Refresh Index Stats');
 
   const tableContent = cols.length > 0
-    ? el('div', { class: 'table-wrap' },
+    ? el('div', tableArea('Database schemas'),
         el('table', { class: 'data-table schema-table' },
           el('thead', null,
             el('tr', null,
-              el('th', null, 'Collection'),
-              el('th', null, 'Format'),
-              el('th', { class: 'num' }, 'Docs'),
-              el('th', null, 'Secondary Indexes'),
-              el('th', null, 'Text Indexes'),
+              el('th', { scope: 'col' }, 'Collection'),
+              el('th', { scope: 'col' }, 'Format'),
+              el('th', { scope: 'col', class: 'num' }, 'Docs'),
+              el('th', { scope: 'col' }, 'Secondary Indexes'),
+              el('th', { scope: 'col' }, 'Text Indexes'),
             ),
           ),
           el('tbody', null, cols.map((c) => {

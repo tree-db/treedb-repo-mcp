@@ -1,3 +1,4 @@
+import { tableArea } from '../components.js';
 import { isSubOK } from '../api.js';
 
 const PAGE_SIZE = 30;
@@ -560,7 +561,7 @@ function renderFeed(ctx) {
     );
   });
 
-  const tableWrap = el('div', { class: 'table-wrap' },
+  const tableWrap = el('div', tableArea('Messages'),
     el('table', { class: 'data-table messages-table' },
       el('colgroup', null,
         el('col', { class: 'col-time' }),
@@ -572,12 +573,12 @@ function renderFeed(ctx) {
       ),
       el('thead', null,
         el('tr', null,
-          el('th', null, 'Time'),
-          el('th', null, 'From → To'),
-          el('th', null, 'Priority & Scope'),
-          el('th', null, 'Subject & Preview'),
-          el('th', null, 'Delivery & Acks'),
-          el('th', null, 'Actions'),
+          el('th', { scope: 'col' }, 'Time'),
+          el('th', { scope: 'col' }, 'From → To'),
+          el('th', { scope: 'col' }, 'Priority & Scope'),
+          el('th', { scope: 'col' }, 'Subject & Preview'),
+          el('th', { scope: 'col' }, 'Delivery & Acks'),
+          el('th', { scope: 'col' }, 'Actions'),
         ),
       ),
       el('tbody', null, rows),

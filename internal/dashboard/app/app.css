@@ -308,7 +308,7 @@ nav.view-switch.app-nav a.app-nav-link[aria-current="page"] {
   text-decoration: none;
 }
 .kpi-label {
-  font: 600 0.72rem/1.1 var(--font-code);
+  font: 600 0.75rem/1.1 var(--font-code);
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--secondary);
@@ -433,7 +433,7 @@ nav.view-switch.app-nav a.app-nav-link[aria-current="page"] {
   border: 1px solid var(--line);
   background: var(--raised);
   color: var(--copy);
-  font: 600 0.74rem/1.3 var(--font-code);
+  font: 600 0.75rem/1.3 var(--font-code);
   white-space: nowrap;
 }
 .badge-ok { border-color: var(--control); color: var(--accent-text); background: var(--ok-bg); }
@@ -572,7 +572,7 @@ input[type="checkbox"] {
   margin-top: 10px;
 }
 .def-grid dt {
-  font: 600 0.72rem/1.2 var(--font-code);
+  font: 600 0.75rem/1.2 var(--font-code);
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--secondary);
@@ -589,6 +589,17 @@ input[type="checkbox"] {
 
 /* Clean Data Tables (inherits studio.css hairline border-top & tabular figures) */
 .table-wrap { width: 100%; overflow-x: auto; }
+/* Drawn inside, so a panel that hides overflow cannot cut it off. */
+.table-wrap:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 table.data-table {
   width: 100%;
   border-collapse: collapse;
@@ -599,7 +610,7 @@ table.data-table {
 table.data-table th {
   text-align: left;
   padding: 9px 10px;
-  font: 600 0.74rem/1.2 var(--font-code);
+  font: 600 0.75rem/1.2 var(--font-code);
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--secondary);

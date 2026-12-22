@@ -58,6 +58,28 @@ export function el(tag, attrs = null, ...children) {
   return node;
 }
 
+// Attributes for a table's scroll area. Keyboard users can focus it and scroll with
+// the arrow keys. The label names it, and must be unique within a view.
+export function tableArea(label) {
+  return { class: 'table-wrap', role: 'region', tabindex: '0', 'aria-label': label };
+}
+
+// Views rebuild their tables on refresh. This keeps each table's sideways scroll
+// and keyboard focus.
+function keepTableAreas(container, replace) {
+  const areas = () => [...(container.querySelectorAll?.('.table-wrap') || [])];
+  const before = areas()
+    .map((node) => ({ label: node.getAttribute('aria-label'), left: node.scrollLeft || 0, focused: node === document.activeElement }))
+    .filter((a) => a.left > 0 || a.focused);
+  replace();
+  if (!before.length) return;
+  for (const node of areas()) {
+    const old = before.find((a) => a.label === node.getAttribute('aria-label'));
+    if (old?.left) node.scrollLeft = old.left;
+    if (old?.focused) node.focus({ preventScroll: true });
+  }
+}
+
 export function clearAndAppend(container, ...nodes) {
   const flat = [];
   for (const item of nodes.flat(Infinity)) {
@@ -68,7 +90,7 @@ export function clearAndAppend(container, ...nodes) {
       flat.push(item);
     }
   }
-  container.replaceChildren(...flat);
+  keepTableAreas(container, () => container.replaceChildren(...flat));
   return container;
 }
 

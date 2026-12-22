@@ -252,7 +252,7 @@ table.data-table tbody tr.row-selected {
 }
 
 .inspector-label {
-  font: 600 0.72rem/1.2 var(--font-code);
+  font: 600 0.75rem/1.2 var(--font-code);
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--muted);
