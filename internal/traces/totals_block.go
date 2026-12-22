@@ -457,10 +457,15 @@ func decodeTotalsBlock(raw []byte, startNs, untilNs int64) (*totalsBlock, error)
 func (f *spanScanFilter) matchesRow(row *totalsRow) bool {
 	untimed := *f
 	untimed.sinceNs, untimed.untilNs = 0, 0
-	return untimed.matchesStructured(&SpanRecord{
-		TenantID: row.key.tenant, Repo: row.key.repo, Client: row.key.client,
-		Model: row.key.model, AgentID: row.key.agent, ACLGroups: row.aclGroups,
-	})
+	var rec SpanRecord
+	row.describe(&rec)
+	return untimed.matchesStructured(&rec)
+}
+
+// describe sets the fields that all spans of a row share.
+func (row *totalsRow) describe(rec *SpanRecord) {
+	rec.TenantID, rec.Repo, rec.Client = row.key.tenant, row.key.repo, row.key.client
+	rec.Model, rec.AgentID, rec.ACLGroups = row.key.model, row.key.agent, row.aclGroups
 }
 
 // latencyHistogram counts durations by bucket.

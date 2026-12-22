@@ -6,35 +6,64 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"testing"
 	"time"
 )
 
-// issueBenchSpans makes spans of 200 agents over 30 days. One in five is an error,
-// in one of 3,000 groups, and few groups have most of the errors.
+// issueBenchSpans makes traces of 10 spans over 30 days, from 240 agents in 15 repos
+// with 6 clients, 8 models, 4 tenants and 8 access groups. One span in 20 is an
+// error, in one of 3,000 groups, and few groups have most of the errors.
 func issueBenchSpans(r *rand.Rand, zipf *rand.Zipf, from, n int, until time.Time) []SpanRecord {
-	spans := randomSpans(r, from, n, until, 30*24*time.Hour)
+	spans := make([]SpanRecord, n)
+	var trace SpanRecord
 	for i := range spans {
-		spans[i].AgentID = fmt.Sprintf("agent-%d", r.IntN(200))
-		if spans[i].ErrorMessage != "" {
-			spans[i].ErrorMessage = "failed: " + letterWord(int(zipf.Uint64()))
+		if i%10 == 0 {
+			agent := r.IntN(240)
+			trace = SpanRecord{
+				TraceID: fmt.Sprintf("trace-%d", (from+i)/10), AgentID: fmt.Sprintf("agent-%d", agent),
+				Repo: fmt.Sprintf("org/repo-%d", (agent+r.IntN(2))%15), Client: fmt.Sprintf("client-%d", agent%6),
+				Model: fmt.Sprintf("model-%d", r.IntN(8)), TenantID: fmt.Sprintf("tenant-%d", agent%4),
+				ACLGroups: []string{fmt.Sprintf("team-%d", agent%8)}, StartNs: until.UnixNano() - r.Int64N(30*24*hourNs),
+			}
 		}
+		sp := trace
+		sp.SpanID, sp.Status = fmt.Sprintf("span-%d", from+i), "ok"
+		sp.StartNs = min(until.UnixNano(), sp.StartNs+int64(i%10)*int64(time.Second))
+		sp.DurationMs, sp.InputTokens, sp.OutputTokens, sp.CostUSD = 1+r.Int64N(60_000), r.Int64N(5000), r.Int64N(900), r.Float64()
+		if r.IntN(20) == 0 {
+			sp.Status, sp.ErrorType = "error", pick(r, "timeout", "rate_limit", "invalid_argument")
+			sp.ErrorMessage = "failed: " + letterWord(int(zipf.Uint64()))
+		}
+		spans[i] = sp
 	}
 	return spans
 }
 
 // BenchmarkIssues times the list and one issue with 50,000 spans, or as many as in
-// TREEDB_ISSUES_BENCH_SPANS.
+// TREEDB_ISSUES_BENCH_SPANS. With TREEDB_ISSUES_BENCH_DIR the store stays, and a
+// second run with the same TREEDB_ISSUES_BENCH_UNTIL (RFC 3339) uses it again.
 func BenchmarkIssues(b *testing.B) {
 	ctx := context.Background()
 	total := 50_000
 	if n, err := strconv.Atoi(os.Getenv("TREEDB_ISSUES_BENCH_SPANS")); err == nil {
 		total = n
 	}
-	until := time.Now()
-	ts := openTotalsStore(b, b.TempDir(), TraceStoreOptions{})
+	dir, until := os.Getenv("TREEDB_ISSUES_BENCH_DIR"), time.Now()
+	if dir == "" {
+		dir = filepath.Join(b.TempDir(), "db")
+	} else {
+		var err error
+		if until, err = time.Parse(time.RFC3339, os.Getenv("TREEDB_ISSUES_BENCH_UNTIL")); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(dir); err == nil {
+		total = 0 // it has its spans
+	}
+	ts := openTotalsStore(b, dir, TraceStoreOptions{})
 	r := rand.New(rand.NewPCG(761, 2))
 	zipf := rand.NewZipf(r, 1.2, 8, 2999)
 	const batch = 2000
@@ -60,8 +89,8 @@ func BenchmarkIssues(b *testing.B) {
 		scope *SecurityContext
 	}{
 		{"24h", 1, nil}, {"7d", 7, nil}, {"30d", 30, nil},
-		{"24h_tenant", 1, &SecurityContext{TenantID: "tenant-a"}},
-		{"30d_tenant", 30, &SecurityContext{TenantID: "tenant-a"}},
+		{"24h_tenant", 1, &SecurityContext{TenantID: "tenant-1"}},
+		{"30d_tenant", 30, &SecurityContext{TenantID: "tenant-1"}},
 		{"24h_redacted", 1, &SecurityContext{RedactPayloads: true}},
 	} {
 		q := IssueQuery{RollupQuery: RollupQuery{SinceNs: since(tc.days), UntilNs: until.UnixNano(), Scope: tc.scope}}

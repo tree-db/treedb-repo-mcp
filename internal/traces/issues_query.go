@@ -201,15 +201,16 @@ func (s *TraceStore) computeIssues(ctx context.Context, q *IssueQuery, only uint
 		return e.group
 	}
 	newest := make(map[uint64]int64)
-	eachError(read.blocks, &scoped, &counted, func(_ *totalsBlock, e *totalsError, counts bool) {
-		if group := groupOf(e); !counts {
-			return
+	errs := visibleErrors(read.blocks, &scoped, &counted)
+	for _, e := range errs {
+		if group := groupOf(e.totalsError); !e.counts {
+			continue
 		} else if group == 0 {
 			period.Other += e.count
 		} else if only == 0 || group == only {
 			newest[group] = max(newest[group], e.newestNs)
 		}
-	})
+	}
 	// As in rollups, only the newest groups are kept apart.
 	groups := make([]uint64, 0, len(newest))
 	for g := range newest {
@@ -223,30 +224,30 @@ func (s *TraceStore) computeIssues(ctx context.Context, q *IssueQuery, only uint
 		accs[g] = &issueAcc{types: make(map[string]int, 1), trend: make([]int64, len(period.Steps)),
 			names: [3]map[string]int64{make(map[string]int64), make(map[string]int64), make(map[string]int64)}}
 	}
-	eachError(read.blocks, &scoped, &counted, func(b *totalsBlock, e *totalsError, counts bool) {
-		group := groupOf(e)
+	for _, e := range errs {
+		group := groupOf(e.totalsError)
 		acc := accs[group]
 		if acc == nil {
-			if counts && group != 0 && only == 0 {
+			if e.counts && group != 0 && only == 0 {
 				period.Other += e.count
 			}
-			return
+			continue
 		}
 		acc.widen(e.oldestNs, e.newestNs)
-		if !counts {
-			return
+		if !e.counts {
+			continue
 		}
 		acc.count += e.count
 		acc.newest = max(acc.newest, e.newestNs)
 		acc.types[e.errorType] += int(e.count)
-		acc.trend[b.startNs/step-firstStep] += e.count
+		acc.trend[e.hour/step-firstStep] += e.count
 		for i, name := range [3]string{e.row.key.agent, e.row.key.repo, e.row.key.client} {
 			acc.names[i][name] += e.count
 		}
 		if only != 0 {
 			acc.newestStarts = append(acc.newestStarts, e.newestNs)
 		}
-	})
+	}
 
 	// What is known from before the period.
 	everything := s.seesEverySpan(ctx, q.Scope) && !redact
@@ -309,9 +310,29 @@ func (s *TraceStore) computeIssues(ctx context.Context, q *IssueQuery, only uint
 	return period, issues, f, nil
 }
 
-// eachError visits the error rows that pass scoped. counts says whether a row
-// passes counted, too.
-func eachError(blocks []*totalsBlock, scoped, counted *spanScanFilter, visit func(b *totalsBlock, e *totalsError, counts bool)) {
+// visibleError is an error row that the caller may see.
+type visibleError struct {
+	*totalsError
+	hour   int64 // start of its block, ns
+	counts bool  // it passes the filters of the query, too
+}
+
+// visibleErrors returns the error rows that pass scoped. A nil counted passes none.
+func visibleErrors(blocks []*totalsBlock, scoped, counted *spanScanFilter) []visibleError {
+	// One copy for all rows: there can be many, and these are large.
+	var rec SpanRecord
+	inScope := *scoped
+	inScope.sinceNs, inScope.untilNs = 0, 0
+	var filter spanScanFilter
+	if counted != nil {
+		filter = *counted
+		filter.sinceNs, filter.untilNs = 0, 0
+	}
+	total := 0
+	for _, b := range blocks {
+		total += len(b.errs)
+	}
+	out := make([]visibleError, 0, total)
 	for _, b := range blocks {
 		var row *totalsRow // the error rows of one row follow each other
 		var visible, counts bool
@@ -319,14 +340,16 @@ func eachError(blocks []*totalsBlock, scoped, counted *spanScanFilter, visit fun
 			e := &b.errs[i]
 			if e.row != row {
 				row = e.row
-				visible = scoped.matchesRow(row)
-				counts = visible && counted.matchesRow(row)
+				row.describe(&rec)
+				visible = inScope.matchesStructured(&rec)
+				counts = visible && counted != nil && filter.matchesStructured(&rec)
 			}
 			if visible {
-				visit(b, e, counts)
+				out = append(out, visibleError{e, b.startNs, counts})
 			}
 		}
 	}
+	return out
 }
 
 // widenFromBlocks looks for older errors of the groups in accs, in the blocks from
@@ -341,11 +364,11 @@ func (s *TraceStore) widenFromBlocks(ctx context.Context, scoped *spanScanFilter
 	if err != nil {
 		return false, err
 	}
-	eachError(blocks, scoped, scoped, func(_ *totalsBlock, e *totalsError, _ bool) {
-		if acc := accs[groupOf(e)]; acc != nil {
+	for _, e := range visibleErrors(blocks, scoped, nil) {
+		if acc := accs[groupOf(e.totalsError)]; acc != nil {
 			acc.First = min(acc.First, e.oldestNs)
 		}
-	})
+	}
 	gapEnd := coveredFrom
 	for i := len(blocks) - 1; i >= 0 && blocks[i].untilNs >= gapEnd; i-- {
 		gapEnd = blocks[i].startNs
