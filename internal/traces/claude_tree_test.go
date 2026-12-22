@@ -46,7 +46,7 @@ func claudeFixture() []SpanRecord {
 		claudeLog("h1s", 11, at("hook_execution_start", "secret-prompt-1", "hook_name", "PreToolUse:Bash"), nil),
 		claudeLog("h1e", 13, at("hook_execution_complete", "secret-prompt-1", "hook_name", "PreToolUse:Bash"), nil),
 		claudeLog("api1", 14, at("claude_code.api_request", "secret-prompt-1"), func(sp *SpanRecord) {
-			sp.OpName, sp.Model, sp.InputTokens, sp.OutputTokens, sp.CostUSD = "chat", "model-x", 100, 20, 0.25
+			sp.OpName, sp.Model, sp.InputTokens, sp.OutputTokens, sp.CostUSD, sp.DurationMs = "chat", "model-x", 100, 20, 0.25, 1000
 		}),
 		claudeLog("t1d", 15, at("tool_decision", "secret-prompt-1", "tool_use_id", "secret-tool-1", "decision", "accept"), tool("Bash", 0, "ok")),
 		claudeLog("t1r", 18, at("tool_result", "secret-prompt-1", "tool_use_id", "secret-tool-1"), tool("Bash", 2500, "error")),
@@ -143,8 +143,11 @@ func TestGetTraceTurns_GroupsClaudeSession(t *testing.T) {
 
 	call := byID["log-t1r"]
 	if call.Decision != "accept" || !slices.Equal(call.MergedSpanIDs, []string{"log-t1d"}) ||
-		call.Span.DurationMs != 2500 || call.Span.Status != "error" || call.Span.StartNs != 15*int64(time.Second) {
-		t.Fatalf("merged tool call: %+v", call)
+		call.Span.DurationMs != 2500 || call.Span.Status != "error" || call.Span.StartNs != 15_500*int64(time.Millisecond) {
+		t.Fatalf("a merged tool call must end when its result was logged: %+v", call)
+	}
+	if api := byID["log-api1"].Span; api.StartNs != 13*int64(time.Second) {
+		t.Fatalf("a model call must end when it was logged: %+v", api)
 	}
 	if got := byID["log-t2d"].Decision; got != "reject" {
 		t.Fatalf("a refused call must show its decision, got %q", got)
@@ -191,6 +194,21 @@ func TestGetTraceTurns_RedactedCallerGetsShapeOnly(t *testing.T) {
 	}
 	if _, found, err := ts.GetTraceTurns(ctx, "sess-1", &SecurityContext{TenantID: "tenant-b"}); err != nil || found {
 		t.Fatalf("other tenant: found=%v err=%v", found, err)
+	}
+}
+
+func TestGetTraceTurns_KeepsUnnamedHooksApart(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		claudeLog("start", 1, map[string]string{"event.name": "hook_execution_start", "prompt.id": "p"}, nil),
+		claudeLog("end", 9, map[string]string{"event.name": "hook_execution_complete", "prompt.id": "p"}, nil),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tree, found, err := ts.GetTraceTurns(ctx, "sess-1", nil)
+	if got, want := outline(mustTree(t, tree, found, err).Roots), "Turn 1[Hooks (2)[start end]]"; got != want {
+		t.Fatalf("got %s, want %s", got, want)
 	}
 }
 
