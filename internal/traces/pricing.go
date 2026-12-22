@@ -128,20 +128,21 @@ func estimateCost(sp *SpanRecord) (float64, bool) {
 			written = attrs.codexCacheWrite
 		}
 		fresh -= read + written
-	case claudeClient:
-		if written > 0 {
-			if !attrs.hasClaudeLongTTL {
-				return 0, false
-			}
-			writtenLong = attrs.claudeLongWrite
-			written -= writtenLong
-		}
-	case "agy", "pi":
+	case claudeClient, "agy", "pi":
 		// Their input count leaves cached tokens out.
 	default:
 		if read+written > 0 {
 			return 0, false // it is not known whether input includes them
 		}
+	}
+	if written > 0 && price.rates.cacheWriteLong > 0 && sp.Client != "codex" {
+		// This model charges more for a long lifetime, and not every client says
+		// which one it used.
+		if !attrs.hasClaudeLongTTL {
+			return 0, false
+		}
+		writtenLong = attrs.claudeLongWrite
+		written -= writtenLong
 	}
 	if fresh < 0 || written < 0 || writtenLong < 0 {
 		return 0, false

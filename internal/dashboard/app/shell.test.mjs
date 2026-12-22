@@ -271,6 +271,12 @@ test('store restore notifies once, setParams never asks for a refetch, standalon
   assert.deepEqual(seen[1], ['urlParams']);
   assert.equal(store.getState().params.span_id, 's1');
 
+  store.restore(parseRoute('/dashboard', '?view=telemetry&subview=traces&trace_id=t1&span_id=s0', ''));
+  assert.deepEqual(seen[2], ['spanParam'], 'another span of the open trace needs no refetch');
+  assert.equal(store.getState().params.span_id, 's0');
+  store.restore(parseRoute('/dashboard', '?view=telemetry&subview=traces&trace_id=t2&span_id=s0', ''));
+  assert.ok(seen[3].includes('params'), 'another trace does');
+
   store.setOverview({ mode: 'memory-serve' });
   store.restore(parseRoute('/dashboard', '?view=telemetry&subview=traces&trace_id=t1', ''));
   assert.equal(store.getState().view, 'agents');
