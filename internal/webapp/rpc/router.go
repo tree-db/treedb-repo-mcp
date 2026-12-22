@@ -128,6 +128,7 @@ type Router struct {
 	mu              sync.RWMutex
 	mux             *http.ServeMux
 	routes          []RouteMeta
+	routeByPattern  map[string]RouteMeta
 	maxBodyBytes    int64
 	requestIDHeader string
 	requestIDFunc   RequestIDFunc
@@ -157,12 +158,33 @@ func NewRouter(opts RouterOptions) *Router {
 	}
 	return &Router{
 		mux:             http.NewServeMux(),
+		routeByPattern:  make(map[string]RouteMeta),
 		maxBodyBytes:    maxBody,
 		requestIDHeader: reqIDHeader,
 		requestIDFunc:   reqIDFunc,
 		authFunc:        opts.AuthFunc,
 		telemetryFunc:   opts.TelemetryFunc,
 	}
+}
+
+// HasAuthFunc reports whether the router has an AuthFunc configured.
+func (r *Router) HasAuthFunc() bool {
+	return r != nil && r.authFunc != nil
+}
+
+// MatchRoute returns the RouteMeta for the route selected by r for req.
+func (r *Router) MatchRoute(req *http.Request) (RouteMeta, bool) {
+	if r == nil || req == nil {
+		return RouteMeta{}, false
+	}
+	_, pattern := r.mux.Handler(req)
+	if pattern == "" {
+		return RouteMeta{}, false
+	}
+	r.mu.RLock()
+	meta, ok := r.routeByPattern[pattern]
+	r.mu.RUnlock()
+	return meta, ok
 }
 
 // Routes returns a copy of all registered route metadata in registration order.
@@ -237,11 +259,16 @@ func Handle[Req, Resp any](
 		meta.Name = deriveMethodName(meta.Method, meta.Path)
 	}
 
+	pattern := meta.Method + " " + meta.Path
+
 	r.mu.Lock()
 	r.routes = append(r.routes, meta)
+	if r.routeByPattern == nil {
+		r.routeByPattern = make(map[string]RouteMeta)
+	}
+	r.routeByPattern[pattern] = meta
 	r.mu.Unlock()
 
-	pattern := meta.Method + " " + meta.Path
 	r.mux.HandleFunc(pattern, func(w http.ResponseWriter, req *http.Request) {
 		// 1. Request-ID middleware
 		reqID := r.assignRequestID(w, req)

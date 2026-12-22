@@ -21,6 +21,7 @@ type TopicExtractor func(r *http.Request) []string
 type SSEOptions struct {
 	ExtractPrincipal  PrincipalExtractor
 	ExtractTopics     TopicExtractor
+	OnSubscribed      func(r *http.Request, principal Principal) error
 	HeartbeatInterval time.Duration
 	RetryInterval     time.Duration
 	OnError           func(w http.ResponseWriter, r *http.Request, status int, err error)
@@ -106,6 +107,13 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unsub()
+
+	if h.opts.OnSubscribed != nil {
+		if err := h.opts.OnSubscribed(r, principal); err != nil {
+			h.opts.OnError(w, r, http.StatusUnauthorized, err)
+			return
+		}
+	}
 
 	hdr := w.Header()
 	hdr.Set("Content-Type", "text/event-stream")
