@@ -76,7 +76,8 @@ function controlKey(node) {
 
 const rowKeys = (node) => [...(node.closest('tr')?.querySelectorAll(CONTROLS) || [node])].map(controlKey).filter(Boolean);
 
-// How to find a control again. marks are the keys that only its row has.
+// How to find a control again. marks are the keys that only its row has; the row
+// must still have all of them, as another row can share one of them later.
 function describeControl(area, node) {
   const all = [...area.querySelectorAll(CONTROLS)].map(controlKey);
   return { key: controlKey(node), marks: rowKeys(node).filter((k) => all.indexOf(k) === all.lastIndexOf(k)) };
@@ -85,14 +86,22 @@ function describeControl(area, node) {
 // The same control in the rebuilt table, or null unless exactly one fits. A
 // neighbour would do something else on the next key press.
 function findControl(area, { key, marks }) {
-  if (!key) return null;
-  const found = [...area.querySelectorAll(CONTROLS)].filter((node) => controlKey(node) === key && rowKeys(node).some((k) => marks.includes(k)));
+  if (!key || !marks.length) return null;
+  const found = [...area.querySelectorAll(CONTROLS)].filter((node) => controlKey(node) === key && marks.every((k) => rowKeys(node).includes(k)));
   return found.length === 1 ? found[0] : null;
+}
+
+// Whether a control is in the window and not under the page header, which scrolls
+// away on phones.
+function onScreen(node) {
+  const { top, bottom } = node.getBoundingClientRect();
+  const header = document.querySelector('.app-header')?.getBoundingClientRect().bottom || 0;
+  return bottom > Math.max(0, header) && top < globalThis.innerHeight;
 }
 
 // Views rebuild their tables on refresh. This keeps each table's sideways scroll
 // and keyboard focus. Focus goes to the table when its control
-// cannot be found again.
+// cannot be found again. New rows must not push a focused control out of view.
 function keepTableAreas(container, replace) {
   const areas = () => [...(container.querySelectorAll?.('.table-wrap') || [])];
   const active = document.activeElement;
@@ -104,6 +113,7 @@ function keepTableAreas(container, replace) {
         left: node.scrollLeft || 0,
         focused: node === active || inside,
         control: inside ? describeControl(node, active) : null,
+        seen: inside && onScreen(active),
       };
     })
     .filter((a) => a.left > 0 || a.focused);
@@ -112,7 +122,10 @@ function keepTableAreas(container, replace) {
   for (const node of areas()) {
     const old = before.find((a) => a.label === node.getAttribute('aria-label'));
     if (old?.left) node.scrollLeft = old.left;
-    if (old?.focused) ((old.control && findControl(node, old.control)) || node).focus({ preventScroll: true });
+    if (!old?.focused) continue;
+    const control = old.control && findControl(node, old.control);
+    (control || node).focus({ preventScroll: true });
+    if (control && old.seen && !onScreen(control)) control.scrollIntoView({ block: 'nearest' });
   }
 }
 
