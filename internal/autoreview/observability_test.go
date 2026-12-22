@@ -228,6 +228,51 @@ fi
 	if failOut.InputTokens != 155 || failOut.OutputTokens != 35 || failOut.CacheReadTokens != 15 || failOut.ReasoningTokens != 5 || failOut.Turns != 2 || failOut.FollowupRounds != 0 {
 		t.Fatalf("expected failed follow-up billable usage accumulated without incrementing FollowupRounds, got %+v", failOut)
 	}
+
+	// Verify failed initial Pi run preserves billable usage too.
+	fakePiFailInit := filepath.Join(tmp, "fake-pi-fail-init")
+	failInitScript := `#!/bin/sh
+cat >/dev/null
+echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-6.2-sol","stopReason":"error","errorMessage":"HTTP 503","usage":{"input":70,"output":12,"cacheRead":8,"reasoning":3},"content":[]}}'
+exit 1
+`
+	if err := os.WriteFile(fakePiFailInit, []byte(failInitScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rFailInit := &CLIRunner{
+		Runner:   config.AutoReviewRunnerPi,
+		Bin:      fakePiFailInit,
+		Provider: "openai-codex",
+		Model:    "gpt-6.2-sol",
+		RealHome: realHome,
+		Timeout:  5 * time.Second,
+	}
+	initFailOut, initErr := rFailInit.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 79, TraceID: traceID})
+	if initErr == nil {
+		t.Fatalf("expected error from failed initial Pi run")
+	}
+	if initFailOut.InputTokens != 78 || initFailOut.OutputTokens != 15 || initFailOut.CacheReadTokens != 8 || initFailOut.ReasoningTokens != 3 || initFailOut.Turns != 1 {
+		t.Fatalf("expected failed initial Pi billable usage preserved, got %+v", initFailOut)
+	}
+
+	// Verify non-Pi runner never publishes TraceID even when TraceStore != nil.
+	fakeCmd := filepath.Join(tmp, "fake-cmd")
+	if err := os.WriteFile(fakeCmd, []byte("#!/bin/sh\ncat >/dev/null\necho '{\"summary\":\"ok\",\"findings\":[]}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rNonPi := &CLIRunner{
+		Runner:     config.AutoReviewRunnerCommand,
+		Bin:        fakeCmd,
+		TraceStore: ts,
+		Timeout:    5 * time.Second,
+	}
+	nonPiOut, npErr := rNonPi.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 80, TraceID: traceID})
+	if npErr != nil {
+		t.Fatalf("non-pi Review failed: %v", npErr)
+	}
+	if nonPiOut.TraceID != "" {
+		t.Fatalf("expected empty TraceID for non-Pi runner that wrote no spans, got %q", nonPiOut.TraceID)
+	}
 }
 
 func TestStore_Summarize_UncappedOver500AndRollups(t *testing.T) {

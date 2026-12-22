@@ -185,6 +185,33 @@ func (piHarness) buildFollowUpCommand(r *CLIRunner, tempDir, prompt string) harn
 	}
 }
 
+type piPendingTrace struct {
+	round  int
+	start  time.Time
+	prompt string
+	raw    []byte
+}
+
+func applyPiTelemetry(out *ReviewOutput, tel PiTelemetry, isPi bool, elapsedMs int64) {
+	if out == nil || !isPi {
+		return
+	}
+	out.Turns += tel.Turns
+	out.ToolCalls += tel.ToolCallCount
+	out.CacheReadTokens += tel.CacheReadTokens
+	out.ReasoningTokens += tel.ReasoningTokens
+	out.InputTokens += tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens
+	out.OutputTokens += tel.OutputTokens + tel.ReasoningTokens
+	if tel.DurationMs > 0 {
+		out.DurationMs += tel.DurationMs
+	} else if elapsedMs > 0 {
+		out.DurationMs += elapsedMs
+	}
+	if tel.Model != "" {
+		out.Model = tel.Model
+	}
+}
+
 // runPiFollowUpRounds executes up to 2 bounded delta follow-up rounds
 // (FollowUpConfirm then FollowUpCrossFile — never Stage 3) against the same
 // isolated tempDir and session file, updating out via FindingAccumulator.
@@ -197,6 +224,7 @@ func runPiFollowUpRounds(
 	tempDir string,
 	out ReviewOutput,
 	initialToolCalls int,
+	pendingTraces *[]piPendingTrace,
 ) (ReviewOutput, error) {
 	stages := []FollowUpStage{FollowUpConfirm, FollowUpCrossFile}
 	maxRounds := r.MaxFollowupRounds
@@ -244,26 +272,23 @@ func runPiFollowUpRounds(
 		runErr := cmd.Run()
 		elapsedMs := time.Since(start).Milliseconds()
 
-		r.persistPiTraceSpans(ctx, req, out.TraceID, round, start, prompt, stdout.buf.Bytes())
+		// Capture trace payload now and flush after deadline-bound review work
+		// so a slow TraceStore never steals budget from subsequent follow-up rounds.
+		if pendingTraces != nil && r.TraceStore != nil && stdout.buf.Len() > 0 {
+			rawCopy := append([]byte(nil), stdout.buf.Bytes()...)
+			*pendingTraces = append(*pendingTraces, piPendingTrace{
+				round:  round,
+				start:  start,
+				prompt: prompt,
+				raw:    rawCopy,
+			})
+		}
 
 		// Parse captured Pi events once and accumulate available billable usage
 		// before branching on exit error, structured error, or deadline timeout.
 		tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes())
+		applyPiTelemetry(&out, tel, isPi, elapsedMs)
 		if isPi {
-			out.Turns += tel.Turns
-			out.ToolCalls += tel.ToolCallCount
-			out.CacheReadTokens += tel.CacheReadTokens
-			out.ReasoningTokens += tel.ReasoningTokens
-			out.InputTokens += tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens
-			out.OutputTokens += tel.OutputTokens + tel.ReasoningTokens
-			if tel.DurationMs > 0 {
-				out.DurationMs += tel.DurationMs
-			} else {
-				out.DurationMs += elapsedMs
-			}
-			if tel.Model != "" {
-				out.Model = tel.Model
-			}
 			totalToolCalls += tel.ToolCallCount
 		}
 
@@ -374,7 +399,7 @@ func (r *CLIRunner) persistPiTraceSpans(ctx context.Context, req ReviewRequest, 
 	return wRes.Accepted > 0
 }
 
-func (r *CLIRunner) persistPiReviewRootSpan(ctx context.Context, req ReviewRequest, traceID string, start time.Time, out ReviewOutput, retErr error) bool {
+func (r *CLIRunner) persistPiReviewRootSpan(ctx context.Context, req ReviewRequest, traceID string, start, end time.Time, out ReviewOutput, retErr error) bool {
 	if r == nil || r.TraceStore == nil || strings.TrimSpace(traceID) == "" {
 		return false
 	}
@@ -386,10 +411,10 @@ func (r *CLIRunner) persistPiReviewRootSpan(ctx context.Context, req ReviewReque
 	} else {
 		sessionID = normTID
 	}
-	durMs := out.DurationMs
-	if durMs <= 0 {
-		durMs = time.Since(start).Milliseconds()
-	}
+	// Use wall-clock review duration captured before trace flushing so the
+	// synthetic root always encompasses shell startup, tool waits, gaps, and
+	// citation verification rather than ending before child spans.
+	durMs := end.Sub(start).Milliseconds()
 	if durMs < 0 {
 		durMs = 0
 	}
