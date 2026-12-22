@@ -21,6 +21,7 @@ const (
 	claudeEventPrefix  = "claude_code."
 	claudeDecision     = "tool_decision"
 	claudeResult       = "tool_result"
+	claudeRequest      = "api_request"
 	claudeHookStart    = "hook_execution_start"
 	claudeHookComplete = "hook_execution_complete"
 )
@@ -125,7 +126,7 @@ func mergeClaudePairs(nodes []*SpanNode, events []claudeEvent, members []int, re
 		switch ev := &events[i]; {
 		case ev.name == claudeDecision && ev.toolUseID != "":
 			decisions[ev.toolUseID] = append(decisions[ev.toolUseID], i)
-		case ev.name == claudeHookStart:
+		case ev.name == claudeHookStart && ev.hook != "":
 			starts[ev.hook] = append(starts[ev.hook], i)
 		}
 	}
@@ -138,7 +139,7 @@ func mergeClaudePairs(nodes []*SpanNode, events []claudeEvent, members []int, re
 		switch {
 		case ev.name == claudeResult && ev.toolUseID != "":
 			waiting, key = decisions, ev.toolUseID
-		case ev.name == claudeHookComplete:
+		case ev.name == claudeHookComplete && ev.hook != "":
 			waiting, key = starts, ev.hook
 		default:
 			continue
@@ -156,7 +157,9 @@ func mergeClaudePairs(nodes []*SpanNode, events []claudeEvent, members []int, re
 		if ev.name == claudeHookComplete {
 			n.Span.DurationMs = (n.Span.StartNs - nodes[first].Span.StartNs) / int64(time.Millisecond)
 		}
-		n.Span.StartNs = nodes[first].Span.StartNs
+		if ev.name == claudeHookComplete || n.Span.DurationMs <= 0 {
+			n.Span.StartNs = nodes[first].Span.StartNs
+		}
 		if !redacted {
 			n.Decision = events[first].decision
 		}
@@ -167,6 +170,11 @@ func mergeClaudePairs(nodes []*SpanNode, events []claudeEvent, members []int, re
 			continue
 		}
 		ev, n := &events[i], nodes[i]
+		if (ev.name == claudeResult || ev.name == claudeRequest) && n.Span.DurationMs > 0 {
+			// Logged when the work ended, so it began that much earlier. The wait
+			// between a tool's approval and its start is not part of its time.
+			n.Span.StartNs -= n.Span.DurationMs * int64(time.Millisecond)
+		}
 		if ev.name == claudeDecision && !redacted {
 			n.Decision = ev.decision // no result, as when the call was refused
 		}
