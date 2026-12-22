@@ -137,8 +137,9 @@ function partialDataNote(roll, list) {
   }
   if (list?.has_more) {
     notes.push(`The list shows the newest ${list.traces?.length || 0} matching traces. Older ones exist.`);
-  } else if (list?.truncated) {
-    notes.push('Partial list: older matching traces may be missing.');
+  }
+  if (list?.truncated) {
+    notes.push('Partial list: the scan stopped early, so traces may be missing and row totals may be low.');
   }
   return notes.join(' ');
 }
