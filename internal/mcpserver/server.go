@@ -94,6 +94,8 @@ type Server struct {
 	prGateMu            sync.Mutex
 	prGate              *coord.PRGateWatcher
 	traceStore          atomic.Pointer[traces.TraceStore]
+	traceIdentDropped   atomic.Int64
+	traceQueueDropped   atomic.Int64
 	ctrl                SyncController
 	multiMode           bool
 	memoryOnly          bool
@@ -1045,29 +1047,71 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 		var spanIDBytes [8]byte
 		_, _ = rand.Read(spanIDBytes[:])
 		spanID := hex.EncodeToString(spanIDBytes[:])
-		wCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		_, _ = ts.WriteSpans(wCtx, []traces.SpanRecord{{
-			TraceID:        reqMeta.TraceID,
+		// Enqueue non-blockingly onto traces-db's bounded background ingest
+		// queue so slow traces-db maintenance, pruning, or checkpoints can
+		// never stall live MCP tool calls. Preserve exact identifiers (never
+		// truncate IDs that are matched verbatim by trace queries); drop the
+		// span if total identifier bytes exceed the admission bound, and clone
+		// all admitted strings off oversized backing allocations.
+		const maxMCPSpanIdentBytes = 4096
+		if len(sessionID)+len(agentID)+len(host)+len(repo)+len(model)+len(name) > maxMCPSpanIdentBytes {
+			if n := s.traceIdentDropped.Add(1); n == 1 || n%100 == 0 {
+				if s.slowLogf != nil {
+					s.slowLogf("[traces] dropped MCP span due to oversized identifiers (total=%d tool=%q)", n, name)
+				}
+			}
+			return
+		}
+		_, dropped, enqErr := ts.EnqueueAsync([]traces.SpanRecord{{
+			TraceID:        strings.Clone(reqMeta.TraceID),
 			SpanID:         spanID,
-			ParentSpanID:   reqMeta.ParentSpanID,
-			SessionID:      sessionID,
-			AgentID:        agentID,
+			ParentSpanID:   strings.Clone(reqMeta.ParentSpanID),
+			SessionID:      strings.Clone(sessionID),
+			AgentID:        strings.Clone(agentID),
 			Client:         "treedb-mcp",
-			Host:           host,
-			Repo:           repo,
+			Host:           strings.Clone(host),
+			Repo:           strings.Clone(repo),
 			OpName:         "execute_tool",
-			Model:          model,
-			ToolName:       name,
+			Model:          strings.Clone(model),
+			ToolName:       strings.Clone(name),
 			Status:         status,
 			ErrorType:      errType,
 			StartNs:        startNs,
 			DurationMs:     dur.Milliseconds(),
-			ToolArgsJSON:   telemetry.SanitizeJSONPayload(args, 4096),
-			ToolResultText: telemetry.SanitizeTextPreview(respText, 4096),
-			ErrorMessage:   errMsg,
+			ToolArgsJSON:   boundUTF8BytesClone(telemetry.SanitizeJSONPayload(args, 4096), 4096),
+			ToolResultText: boundUTF8BytesClone(telemetry.SanitizeTextPreview(respText, 4096), 4096),
+			ErrorMessage:   boundedSpanErrorPreview(errMsg, 4096),
 		}})
-		cancel()
+		if dropped > 0 || enqErr != nil {
+			total := s.traceQueueDropped.Add(int64(max(dropped, 1)))
+			if total == 1 || total%100 == 0 {
+				if s.slowLogf != nil {
+					s.slowLogf("[traces] dropped MCP span(s) on enqueue (total=%d dropped=%d err=%v tool=%q)", total, dropped, enqErr, name)
+				}
+			}
+		}
 	}
+}
+
+func boundUTF8BytesClone(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return strings.Clone(s)
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.Clone(s[:cut])
+}
+
+func boundedSpanErrorPreview(raw string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	return boundUTF8BytesClone(telemetry.SanitizeTextPreview(raw, maxBytes), maxBytes)
 }
 
 func isValidNonZeroHexID(s string, wantLen int) bool {

@@ -27,11 +27,13 @@ var (
 
 // IngestQueueOptions configures the bounded async TraceStore write queue.
 type IngestQueueOptions struct {
-	Capacity      int
-	BatchSize     int
-	FlushInterval time.Duration
-	DropOnFull    bool
-	Logf          func(format string, args ...any)
+	Capacity          int
+	BatchSize         int
+	FlushInterval     time.Duration
+	FlushTimeout      time.Duration // optional per-flush WriteSpans deadline (0 = none)
+	DropOnFull        bool
+	IsolateSpanErrors bool // reject individual failing spans (encrypt/marshal) while inserting valid siblings
+	Logf              func(format string, args ...any)
 }
 
 func (o IngestQueueOptions) withDefaults() IngestQueueOptions {
@@ -52,12 +54,13 @@ func (o IngestQueueOptions) withDefaults() IngestQueueOptions {
 
 // IngestQueueStats is a point-in-time snapshot of IngestQueue counters.
 type IngestQueueStats struct {
-	EnqueuedSpans int64 `json:"enqueued_spans"`
-	FlushedSpans  int64 `json:"flushed_spans"`
-	DroppedSpans  int64 `json:"dropped_spans"`
-	FailedSpans   int64 `json:"failed_spans"`
-	QueueDepth    int64 `json:"queue_depth"`
-	Capacity      int   `json:"capacity"`
+	EnqueuedSpans       int64 `json:"enqueued_spans"`
+	FlushedSpans        int64 `json:"flushed_spans"`
+	DroppedSpans        int64 `json:"dropped_spans"`
+	FailedSpans         int64 `json:"failed_spans"`
+	ClosedRejectedSpans int64 `json:"closed_rejected_spans,omitempty"`
+	QueueDepth          int64 `json:"queue_depth"`
+	Capacity            int   `json:"capacity"`
 }
 
 // IngestQueue buffers incoming SpanRecords in a strictly bounded channel and
@@ -71,6 +74,9 @@ type IngestQueue struct {
 	ch     chan SpanRecord
 	done   chan struct{}
 
+	workerCtx    context.Context
+	cancelWorker context.CancelFunc
+
 	enqueued atomic.Int64
 	flushed  atomic.Int64
 	dropped  atomic.Int64
@@ -81,11 +87,14 @@ type IngestQueue struct {
 // NewIngestQueue starts a bounded async batching writer goroutine for store.
 func NewIngestQueue(store *TraceStore, opts IngestQueueOptions) *IngestQueue {
 	opts = opts.withDefaults()
+	workerCtx, cancelWorker := context.WithCancel(context.Background())
 	q := &IngestQueue{
-		store: store,
-		opts:  opts,
-		ch:    make(chan SpanRecord, opts.Capacity),
-		done:  make(chan struct{}),
+		store:        store,
+		opts:         opts,
+		ch:           make(chan SpanRecord, opts.Capacity),
+		done:         make(chan struct{}),
+		workerCtx:    workerCtx,
+		cancelWorker: cancelWorker,
 	}
 	go q.run()
 	return q
@@ -182,8 +191,21 @@ func (q *IngestQueue) Enqueue(spans []SpanRecord) (enqueued int, dropped int, er
 	return enqueued, dropped, nil
 }
 
+// Abort cancels the background worker context so any in-flight WriteSpans
+// blocked on a context-aware lock or cipher exits promptly. Unlike Shutdown,
+// which stops accepting new writes and waits up to ctx without aborting the
+// worker, Abort is intended for final teardown after a drain timeout.
+func (q *IngestQueue) Abort() {
+	if q == nil {
+		return
+	}
+	q.cancelWorker()
+}
+
 // Shutdown stops accepting new writes, flushes all buffered spans to TraceStore,
 // and waits for the background worker goroutine to exit (or ctx cancellation).
+// A caller timeout stops waiting without aborting the worker so a subsequent
+// teardown call can still finish draining already-acknowledged spans.
 // Shutdown is safe to call multiple times.
 func (q *IngestQueue) Shutdown(ctx context.Context) error {
 	if q == nil {
@@ -232,6 +254,7 @@ func dedupeBatchInPlace(batch []SpanRecord, seen map[spanBatchKey]int) []SpanRec
 
 func (q *IngestQueue) run() {
 	defer close(q.done)
+	defer q.cancelWorker()
 
 	batch := make([]SpanRecord, 0, q.opts.BatchSize)
 	seen := make(map[spanBatchKey]int, q.opts.BatchSize)
@@ -263,12 +286,22 @@ func (q *IngestQueue) run() {
 		rawLen := len(batch)
 		deduped := dedupeBatchInPlace(batch, seen)
 		if q.store != nil {
-			res, err := q.store.WriteSpans(context.Background(), deduped)
+			flushCtx := q.workerCtx
+			var cancelFlush context.CancelFunc
+			if q.opts.FlushTimeout > 0 {
+				flushCtx, cancelFlush = context.WithTimeout(q.workerCtx, q.opts.FlushTimeout)
+			}
+			res, err := q.store.writeSpans(flushCtx, deduped, q.opts.IsolateSpanErrors)
+			if cancelFlush != nil {
+				cancelFlush()
+			}
 			if err != nil {
 				q.failed.Add(int64(len(deduped) - res.Accepted))
 				if q.opts.Logf != nil {
 					q.opts.Logf("[traces/queue] WriteSpans batch (%d) error: %v", len(deduped), err)
 				}
+			} else if res.Rejected > 0 {
+				q.failed.Add(int64(res.Rejected))
 			}
 			if res.Accepted > 0 {
 				q.flushed.Add(int64(res.Accepted))

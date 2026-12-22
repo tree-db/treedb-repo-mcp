@@ -2206,7 +2206,13 @@ type memorySummary struct {
 	UnverifiedCount       int `json:"unverified_count"`
 	VerifiedCount         int `json:"verified_count"`
 	InjectionFlaggedCount int `json:"injection_flagged_count"`
+	// Truncated means a store returned as many memories as it was asked for, so
+	// there may be more and the counts above are minimums.
+	Truncated bool `json:"truncated,omitempty"`
 }
+
+// memoryRecallPerStore caps how many memories one store returns to the dashboard.
+const memoryRecallPerStore = 100
 
 func (h *Handler) resolveMemoryService(repo string) (*memory.Service, string, error) {
 	if h.md == nil {
@@ -2270,6 +2276,7 @@ func (h *Handler) collectMemories(
 	}
 
 	results := make([][]memory.MemoryView, len(targets))
+	partial := make([]bool, len(targets))
 	opts := memory.RecallOptions{
 		Query:              strings.TrimSpace(query),
 		Mode:               "lexical",
@@ -2277,12 +2284,12 @@ func (h *Handler) collectMemories(
 		VerificationStatus: strings.TrimSpace(verFilter),
 		IncludeInactive:    includeInactive,
 		ExcludeHandoffs:    strings.TrimSpace(tierFilter) == "",
-		TopK:               100,
+		TopK:               memoryRecallPerStore,
 	}
 	if len(targets) <= 1 {
 		for i, t := range targets {
 			if rec, err := t.svc.Recall(ctx, opts); err == nil {
-				results[i] = rec.Memories
+				results[i], partial[i] = rec.Memories, rec.TextWindowFull
 			}
 		}
 	} else {
@@ -2293,7 +2300,7 @@ func (h *Handler) collectMemories(
 			go func() {
 				defer wg.Done()
 				if rec, err := t.svc.Recall(ctx, opts); err == nil {
-					results[i] = rec.Memories
+					results[i], partial[i] = rec.Memories, rec.TextWindowFull
 				}
 			}()
 		}
@@ -2303,6 +2310,9 @@ func (h *Handler) collectMemories(
 	var all []memory.MemoryView
 	var sum memorySummary
 	for i, t := range targets {
+		if partial[i] || len(results[i]) >= memoryRecallPerStore {
+			sum.Truncated = true
+		}
 		for _, mv := range results[i] {
 			mv.Repo = t.name
 			sum.Total++
@@ -3234,6 +3244,7 @@ func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
 			"cost_usd":            0,
 			"p50_latency_ms":      0,
 			"p95_latency_ms":      0,
+			"latency_samples":     0,
 			"top_errors":          []traces.ErrorGroup{},
 			"truncated":           false,
 		})
@@ -3270,6 +3281,7 @@ func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
 		"cost_usd":            roll.CostUSD,
 		"p50_latency_ms":      roll.P50LatencyMs,
 		"p95_latency_ms":      roll.P95LatencyMs,
+		"latency_samples":     roll.LatencySamples,
 		"top_errors":          roll.TopErrors,
 		"truncated":           roll.Truncated,
 		"columnar_agg_used":   roll.ColumnarAggUsed,
