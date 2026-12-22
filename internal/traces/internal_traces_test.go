@@ -142,6 +142,73 @@ func TestListTraces_FilterDoesNotHideWork(t *testing.T) {
 	}
 }
 
+// The mark needs every span of the trace, so a scan that stopped early leaves it out.
+func TestListTraces_PartlyReadTraceIsNotMarked(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+	failed := plumbing("mixed", 1, 10)
+	failed.Status = "error"
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{failed, plumbing("mixed", 0, 20)}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ts.ListTraces(ctx, ListTracesQuery{MaxScanSpans: 1})
+	if err != nil || !res.Truncated || len(res.Traces) != 1 || res.Traces[0].Internal {
+		t.Fatalf("got %+v err=%v, want one unmarked trace of a truncated list", res, err)
+	}
+}
+
+// Older versions stored prompt events as log_event.
+func TestListTraces_OldPromptEventIsWork(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+	event := func(trace, attrs string) SpanRecord {
+		sp := plumbing(trace, 0, 10)
+		sp.OpName, sp.AttributesJSON = "log_event", attrs
+		return sp
+	}
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		event("prompt", `{"event.name":"claude_code.user_prompt","prompt_length":"5"}`),
+		event("other", `{"event.name":"claude_code.plugin_loaded","note":"user_prompt"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ts.ListTraces(ctx, ListTracesQuery{HideInternal: true})
+	if err != nil || !reflect.DeepEqual(traceIDs(res.Traces), []string{"prompt"}) {
+		t.Fatalf("got %+v err=%v, want the prompt", res.Traces, err)
+	}
+}
+
+// Engine RLS looks spans up in another way. The answer and the limit are the same.
+func TestFindSpanIDs_EngineRLS(t *testing.T) {
+	ctx := context.Background()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{EnableEngineRLS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+	var spans []SpanRecord
+	for i := range 6 {
+		sp := plumbing("shared", i, int64(10+i))
+		sp.TenantID = []string{"tenant-a", "tenant-b"}[i%2]
+		spans = append(spans, sp)
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		scope      *SecurityContext
+		limit, ids int
+		more       bool
+	}{{nil, 4, 4, true}, {nil, 6, 6, false}, {&SecurityContext{TenantID: "tenant-a"}, 2, 2, true}, {&SecurityContext{TenantID: "tenant-a"}, 3, 3, false}} {
+		ts.mu.RLock()
+		ids, more, err := ts.findSpanIDsLocked(ts.rlsScopeContext(ctx, compileScope(tc.scope)), ts.spansCollection(), "trace_id", "shared", tc.limit)
+		ts.mu.RUnlock()
+		if err != nil || len(ids) != tc.ids || more != tc.more {
+			t.Errorf("%+v: %d ids more=%v err=%v", tc, len(ids), more, err)
+		}
+	}
+}
+
 // Checking stops when the page is full, so the total is then only a lower bound.
 func TestListTraces_TotalSaysWhenPartial(t *testing.T) {
 	ctx := context.Background()
