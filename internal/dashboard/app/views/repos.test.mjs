@@ -556,8 +556,16 @@ test('Repositories sub-tab renders OCR status (running/sleeping), doc_outlines_c
   const removeBtn = h.root.querySelector('[data-action="remove-repo"]');
   assert.ok(removeBtn, 'missing Remove button');
   removeBtn.click();
-  const confirmBox = h.root.querySelector('.remove-confirm-bar');
+  let confirmBox = h.root.querySelector('.remove-confirm-bar');
   assert.ok(confirmBox, 'inline remove confirmation should open');
+  // A refresh keeps the choices. Opening the question again starts without them.
+  confirmBox.querySelector('[data-field="delete_data"]').checked = true;
+  await reposView.refresh(h.ctx);
+  confirmBox = h.root.querySelector('.remove-confirm-bar');
+  assert.equal(confirmBox.querySelector('[data-field="delete_data"]').checked, true);
+  for (let i = 0; i < 2; i++) h.root.querySelector('[data-action="remove-repo"]').click();
+  confirmBox = h.root.querySelector('.remove-confirm-bar');
+  assert.equal(confirmBox.querySelector('[data-field="delete_data"]').checked, false);
   confirmBox.querySelector('[data-field="force"]').checked = true;
   confirmBox.querySelector('[data-field="delete_data"]').checked = false;
   confirmBox.querySelector('[data-action="confirm-remove"]').click();
