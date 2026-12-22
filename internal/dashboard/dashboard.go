@@ -1024,6 +1024,13 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleTraceRollups(w, r)
 
+	case "/api/traces/timeseries":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleTraceTimeseries(w, r)
+
 	default:
 		if strings.HasPrefix(r.URL.Path, "/api/traces/") {
 			if r.Method != http.MethodGet {
@@ -3274,27 +3281,10 @@ func (h *Handler) handleGetTraceSpan(w http.ResponseWriter, r *http.Request, tra
 }
 
 func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	winLabel, winDur, ok := parseTraceWindowParam(q.Get("window"))
+	query, winLabel, ok := h.parseRollupQuery(w, r)
 	if !ok {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid window parameter (expected 1h|24h|7d|30d)"})
 		return
 	}
-	sinceNs, err := parseTraceTimestampParam(q.Get("since"))
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid since parameter (expected unix seconds or RFC3339)"})
-		return
-	}
-	untilNs, err := parseTraceTimestampParam(q.Get("until"))
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid until parameter (expected unix seconds or RFC3339)"})
-		return
-	}
-	if sinceNs > 0 && untilNs > 0 && sinceNs > untilNs {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "since must be <= until"})
-		return
-	}
-
 	ts := h.traceStoreRef()
 	if ts == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -3319,22 +3309,12 @@ func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	roll, err := ts.ComputeRollups(r.Context(), traces.RollupQuery{
-		Window:    winDur,
-		SinceNs:   sinceNs,
-		UntilNs:   untilNs,
-		Repo:      h.canonicalRepoFilter(q.Get("repo")),
-		Client:    strings.TrimSpace(q.Get("client")),
-		Model:     strings.TrimSpace(q.Get("model")),
-		AgentID:   strings.TrimSpace(q.Get("agent_id")),
-		SessionID: strings.TrimSpace(q.Get("session_id")),
-		Scope:     h.traceScopeForRequest(r),
-	})
+	roll, err := ts.ComputeRollups(r.Context(), query)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	body := map[string]any{
 		"enabled":             true,
 		"window":              winLabel,
 		"total_spans":         roll.TotalSpans,
@@ -3356,5 +3336,78 @@ func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
 		"doc_fetches":         roll.DocFetches,
 		"execution_path":      roll.ExecutionPath,
 		"metric_paths":        roll.MetricPaths,
-	})
+		"latency_error_pct":   roll.LatencyErrorPct,
+		"covered_to":          roll.CoveredTo,
+		"complete":            roll.Complete,
+	}
+	if roll.CostEstimated {
+		body["cost_estimated"] = true
+	}
+	if roll.CoveredFrom != "" {
+		body["covered_from"] = roll.CoveredFrom
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+// parseRollupQuery reads the parameters that rollups and time series share. It
+// answers a bad request itself and then returns ok=false.
+func (h *Handler) parseRollupQuery(w http.ResponseWriter, r *http.Request) (query traces.RollupQuery, window string, ok bool) {
+	q := r.URL.Query()
+	fail := func(msg string) (traces.RollupQuery, string, bool) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+		return traces.RollupQuery{}, "", false
+	}
+	winLabel, winDur, ok := parseTraceWindowParam(q.Get("window"))
+	if !ok {
+		return fail("invalid window parameter (expected 1h|24h|7d|30d)")
+	}
+	sinceNs, err := parseTraceTimestampParam(q.Get("since"))
+	if err != nil {
+		return fail("invalid since parameter (expected unix seconds or RFC3339)")
+	}
+	untilNs, err := parseTraceTimestampParam(q.Get("until"))
+	if err != nil {
+		return fail("invalid until parameter (expected unix seconds or RFC3339)")
+	}
+	if sinceNs > 0 && untilNs > 0 && sinceNs > untilNs {
+		return fail("since must be <= until")
+	}
+	return traces.RollupQuery{
+		Window:    winDur,
+		AlignHour: true,
+		SinceNs:   sinceNs,
+		UntilNs:   untilNs,
+		Repo:      h.canonicalRepoFilter(q.Get("repo")),
+		Client:    strings.TrimSpace(q.Get("client")),
+		Model:     strings.TrimSpace(q.Get("model")),
+		AgentID:   strings.TrimSpace(q.Get("agent_id")),
+		SessionID: strings.TrimSpace(q.Get("session_id")),
+		Scope:     h.traceScopeForRequest(r),
+	}, winLabel, true
+}
+
+func (h *Handler) handleTraceTimeseries(w http.ResponseWriter, r *http.Request) {
+	query, _, ok := h.parseRollupQuery(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	ts := h.traceStoreRef()
+	if ts == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "step": q.Get("step"), "group_by": q.Get("group_by"), "series": []traces.TimeseriesSeries{}})
+		return
+	}
+	res, err := ts.ComputeTimeseries(r.Context(), traces.TimeseriesQuery{RollupQuery: query, Step: q.Get("step"), GroupBy: q.Get("group_by")})
+	if errors.Is(err, traces.ErrInvalidQuery) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Enabled bool `json:"enabled"`
+		traces.Timeseries
+	}{true, res})
 }
