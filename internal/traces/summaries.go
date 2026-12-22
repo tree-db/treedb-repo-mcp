@@ -605,7 +605,7 @@ func (s *TraceStore) flushSummaries(ctx context.Context) error {
 }
 
 func (s *TraceStore) flushSummariesLocked(ctx context.Context) error {
-	if err := s.lockWrite(ctx); err != nil {
+	if err := s.lockWriteOp(ctx, "summaries:flush"); err != nil {
 		return err
 	}
 	defer s.unlockWrite()
@@ -954,7 +954,7 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 	// Fence any in-flight WriteSpans that checked summariesActive() and got a
 	// nil plan before StartSummaries set inUse=true so it commits before we scan,
 	// and flush any buffered changes (replacing a stuck collection in no_wal_fast).
-	if err := s.lockWrite(ctx); err != nil {
+	if err := s.lockWriteOp(ctx, "summaries:backfill_start"); err != nil {
 		return err
 	}
 	flushErr := s.flushSummaries(ctx)
@@ -1008,7 +1008,7 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 		if len(flushIDs) == 0 {
 			return nil
 		}
-		if err := s.lockWrite(ctx); err != nil {
+		if err := s.lockWriteOp(ctx, fmt.Sprintf("summaries:backfill_batch(%d)", len(flushIDs))); err != nil {
 			return err
 		}
 		defer s.unlockWrite()
@@ -1152,7 +1152,7 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 		// the worker immediately re-runs backfillAllSummaries and reads fall back.
 		s.wakeSummaries()
 	}
-	if err := s.lockWrite(ctx); err != nil {
+	if err := s.lockWriteOp(ctx, "summaries:backfill_finish"); err != nil {
 		return err
 	}
 	if s.summaries.resetGen.Load() != startResetGen {
@@ -1188,7 +1188,7 @@ func (s *TraceStore) clearSummaryRows(ctx context.Context, startResetGen uint64)
 			return err
 		}
 		var delIDs [][]byte
-		if err := s.lockWrite(ctx); err != nil {
+		if err := s.lockWriteOp(ctx, "summaries:clear"); err != nil {
 			return err
 		}
 		if s.summaries.resetGen.Load() != startResetGen {
@@ -1236,7 +1236,7 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 			return err
 		}
 		var traceIDs []string
-		if err := s.lockWrite(ctx); err != nil {
+		if err := s.lockWriteOp(ctx, "summaries:drain_dirty"); err != nil {
 			return err
 		}
 		startResetGen := s.summaries.resetGen.Load()
@@ -1317,7 +1317,7 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) error {
 	// Register an active rebuild entry under writeSem only for the duration of
 	// this unlocked scan so heap usage stays bounded to active rebuilds.
-	if err := s.lockWrite(ctx); err != nil {
+	if err := s.lockWriteOp(ctx, "summaries:rebuild_register"); err != nil {
 		return err
 	}
 	ar := s.summaries.activeRebuilds[traceID]
@@ -1328,7 +1328,7 @@ func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) e
 	ar.refs++
 	s.unlockWrite()
 	releaseActive := func() (dirty bool) {
-		_ = s.lockWrite(context.Background())
+		_ = s.lockWriteOp(context.Background(), "summaries:rebuild_unregister")
 		dirty = ar.dirty
 		ar.refs--
 		if ar.refs == 0 {
@@ -1428,7 +1428,7 @@ func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) e
 		return err
 	}
 
-	if err := s.lockWrite(ctx); err != nil {
+	if err := s.lockWriteOp(ctx, "summaries:rebuild_commit"); err != nil {
 		releaseActive()
 		return err
 	}
