@@ -314,6 +314,7 @@ type spanScanFilter struct {
 type scanCoverage struct {
 	spans  int   // spans checked, without those the caller may not see
 	lastNs int64 // start of the last span read
+	hidden bool  // the caller may not see that span
 }
 
 func (f *spanScanFilter) matchesStructured(rec *SpanRecord) bool {
@@ -791,9 +792,14 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 			if scanTruncated && coverage.lastNs > 0 {
 				// More spans can have the time of the last one, so the next page
 				// starts with that time, unless this page did not get past it.
-				stopped := coverage.lastNs + 1
+				stopped, past := coverage.lastNs+1, coverage.lastNs
+				if coverage.hidden {
+					// Do not tell the caller the time of a span of others.
+					past -= past % int64(time.Second)
+					stopped = past + int64(time.Second)
+				}
 				if f.untilNs > 0 && stopped > f.untilNs {
-					stopped = coverage.lastNs
+					stopped = past
 				}
 				resumeNs = max(resumeNs, stopped)
 			}
@@ -1441,8 +1447,8 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, false); err != nil {
 				return false, err
 			}
-			coverage.lastNs = rec.StartNs
-			if !f.scope.allows(&rec) {
+			coverage.lastNs, coverage.hidden = rec.StartNs, !f.scope.allows(&rec)
+			if coverage.hidden {
 				return true, nil
 			}
 			if coverage.spans >= textBudget {

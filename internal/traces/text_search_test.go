@@ -292,6 +292,32 @@ func TestListTraces_TextSearchScopedBudget(t *testing.T) {
 			t.Errorf("%s: %d traces, %+v err=%v", name, len(res.Traces), res.Search, err)
 		}
 	}
+
+	// So many that one search does not get past them. The next page does, and the
+	// answer does not tell when exactly one of them was.
+	for i := range DefaultMaxScanSpans {
+		spans = append(spans, SpanRecord{TraceID: fmt.Sprintf("more%d", i), SpanID: "s", OpName: "chat", Status: "ok", Repo: "org/b", TenantID: "tenant-b", StartNs: now + int64(time.Minute) + int64(i)*12345678 + 7, InputText: "scopedword"})
+	}
+	for len(spans) > 0 {
+		n := min(len(spans), 1000)
+		if _, err := ts.WriteSpans(ctx, spans[:n]); err != nil {
+			t.Fatal(err)
+		}
+		spans = spans[n:]
+	}
+	q := ListTracesQuery{Query: "scopedword", Scope: &SecurityContext{AllowedRepos: []string{"org/a"}}}
+	res, err := ts.ListTraces(ctx, q)
+	if err != nil || len(res.Traces) != 0 || res.Search.RecentSpans != 0 || res.Search.OlderUntil == "" {
+		t.Fatalf("first page: %d traces, %+v err=%v", len(res.Traces), res.Search, err)
+	}
+	until, err := time.Parse(time.RFC3339Nano, res.Search.OlderUntil)
+	if err != nil || (until.UnixNano()+1)%int64(time.Second) != 0 {
+		t.Fatalf("older_until %q shows the time of a hidden span, err=%v", res.Search.OlderUntil, err)
+	}
+	q.UntilNs = until.UnixNano()
+	if res, err = ts.ListTraces(ctx, q); err != nil || len(res.Traces) != 1 || res.Traces[0].TraceID != "mine" {
+		t.Fatalf("second page: %d traces, %+v err=%v", len(res.Traces), res.Search, err)
+	}
 }
 
 func TestSearchInfoOlderPage(t *testing.T) {
