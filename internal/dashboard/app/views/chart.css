@@ -7,6 +7,8 @@
 .chart-bar, .chart-dot { fill: var(--accent-secondary); }
 .chart-bar.is-so-far { opacity: 0.55; }
 .chart-line { stroke: var(--accent-secondary); stroke-width: 2; stroke-linecap: round; }
+.chart-line.is-so-far { stroke-dasharray: 1 4; }
+.chart-dot.is-so-far { opacity: 0.55; }
 .chart-cursor {
   position: absolute;
   inset-block: 0;

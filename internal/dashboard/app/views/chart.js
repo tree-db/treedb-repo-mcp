@@ -84,9 +84,9 @@ function drawMarks(steps, max, bars) {
     return marks;
   }
   for (const [a, b] of runs(steps, true)) {
-    if (a === b) marks.push(shape('circle', { class: 'chart-dot', cx: mid(a), cy: y(steps[a].value), r: 3 }));
+    if (a === b) marks.push(shape('circle', { class: steps[a].soFar ? 'chart-dot is-so-far' : 'chart-dot', cx: mid(a), cy: y(steps[a].value), r: 3 }));
     for (let i = a; i < b; i += 1) {
-      marks.push(shape('line', { class: 'chart-line', x1: mid(i), x2: mid(i + 1), y1: y(steps[i].value), y2: y(steps[i + 1].value) }));
+      marks.push(shape('line', { class: steps[i + 1].soFar ? 'chart-line is-so-far' : 'chart-line', x1: mid(i), x2: mid(i + 1), y1: y(steps[i].value), y2: y(steps[i + 1].value) }));
     }
   }
   return marks;
