@@ -1,8 +1,11 @@
 import {
   VALID_VIEWS,
+  activeNavId,
   buildURL,
   createStore,
+  historyMode,
   isViewVisibleInMode,
+  navTarget,
   parseRoute,
 } from './state.js';
 import {
@@ -72,6 +75,8 @@ function initShell() {
   let viewLoaded = false;
   let manualFreshPending = false;
   let editPauseDepth = 0;
+  let syncedState = null;
+  let restoringHistory = false;
 
   function emitToast(message, tone = 'info') {
     if (!toastRegion || !message) return;
@@ -129,7 +134,7 @@ function initShell() {
     syncStatus.title = lastElapsedMs > 0 ? `Updated ${local} · ${Math.round(lastElapsedMs)}ms` : `Updated ${local}`;
   }
 
-  function syncChromeFromState(st) {
+  function syncChromeFromState(st, changed = {}) {
     const standalone = st.mode === 'memory-serve';
     if (modeBadge) modeBadge.textContent = standalone ? 'Memory & Coordination' : 'Control Plane';
     document.title = `${activeModule?.title || 'Control Plane'} · TreeDB.ai`;
@@ -137,17 +142,10 @@ function initShell() {
     // Nav links (keep href in sync with current scope for Cmd/Ctrl-click new tabs)
     if (primaryNav) {
       for (const a of primaryNav.querySelectorAll('.app-nav-link')) {
-        const v = a.dataset.view;
-        const hidden = !isViewVisibleInMode(v, st.mode);
-        a.hidden = hidden;
-        a.href = buildURL(location.pathname, {
-          ...st,
-          view: v,
-          subview: v === st.view ? st.subview : '',
-          anchor: '',
-          params: {},
-        });
-        if (v === st.view) {
+        const dest = navTarget(a.dataset.view, st);
+        a.hidden = !isViewVisibleInMode(dest.view, st.mode);
+        a.href = buildURL(location.pathname, { ...st, ...dest, anchor: '', params: {} });
+        if (a.dataset.view === activeNavId(st)) {
           a.setAttribute('aria-current', 'page');
           if (primaryNav && typeof primaryNav.scrollLeft === 'number' && typeof a.offsetLeft === 'number') {
             const left = a.offsetLeft;
@@ -200,8 +198,13 @@ function initShell() {
     // URL sync
     const targetURL = buildURL(location.pathname, st);
     if (location.pathname + location.search + location.hash !== targetURL) {
-      history.replaceState(null, '', targetURL);
+      // Learning the server's mode can move the page off a hidden view. That is not a step to go Back to.
+      const automatic = restoringHistory || 'overview' in changed;
+      const mode = automatic ? 'replace' : historyMode(syncedState, st);
+      if (mode === 'push') history.pushState(null, '', targetURL);
+      else history.replaceState(null, '', targetURL);
     }
+    syncedState = st;
   }
 
   function populateRepoDropdown(overview) {
@@ -378,6 +381,7 @@ function initShell() {
         setSearchSummary,
         setSubview: (sub) => store.setSubview(sub),
         navigate: (v, opts) => store.navigate(v, opts),
+        setTraceParams: (traceId, patch) => store.setTraceParams(traceId, patch),
         refreshOverview: () => refreshOverview(activeController?.signal),
         pauseAutoRefreshWhileEditing,
       },
@@ -474,13 +478,16 @@ function initShell() {
   });
 
   store.subscribe((st, changed) => {
-    syncChromeFromState(st);
-    if ('view' in changed) {
+    syncChromeFromState(st, changed);
+    if ('spanParam' in changed && activeModule?.id === st.view && activeModule.onSpanChange) {
+      // The open trace already holds every span, so nothing needs to be fetched.
+      activeModule.onSpanChange(buildCtx());
+    } else if ('view' in changed) {
       renderTriageAndKPIs(st.overview);
       viewChangedPending = true;
       activeController?.abort();
       void poll.runNow();
-    } else if ('subview' in changed || 'repo' in changed || 'window' in changed || 'params' in changed) {
+    } else if ('subview' in changed || 'repo' in changed || 'window' in changed || 'params' in changed || 'spanParam' in changed) {
       activeController?.abort();
       void poll.runNow();
     } else if ('search' in changed) {
@@ -496,9 +503,20 @@ function initShell() {
       const link = ev.target.closest?.('.app-nav-link');
       if (!link || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
       ev.preventDefault();
-      store.navigate(link.dataset.view);
+      const dest = navTarget(link.dataset.view, store.getState());
+      store.navigate(dest.view, { subview: dest.subview });
     });
   }
+
+  // Back and Forward: the URL is already right, so follow it without adding a step.
+  window.addEventListener('popstate', () => {
+    restoringHistory = true;
+    try {
+      store.restore(parseRoute(location.pathname, location.search, location.hash));
+    } finally {
+      restoringHistory = false;
+    }
+  });
 
   // Live-sync toggle & manual refresh (bypasses /api/overview 3s SWR cache)
   autoRefreshToggle?.addEventListener('click', () => store.toggleAutoRefresh());

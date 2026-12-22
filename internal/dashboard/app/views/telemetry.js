@@ -1178,7 +1178,7 @@ function renderTracePage(ctx) {
     loading: st.traceTreeLoading,
     error: st.traceTreeError,
     selectedSpanId: st.selectedSpanId,
-    onRetry: () => void loadTraceTree(ctx, st.activeTraceId),
+    onRetry: () => void loadTraceTree(ctx, st.activeTraceId, st.selectedSpanId),
   }));
 
   const list = st.bodyEl.querySelector('.waterfall-list');
@@ -1594,14 +1594,14 @@ function showTraceHeading() {
   if (top < 0 || top > globalThis.innerHeight / 2) panel.scrollIntoView({ block: 'start' });
 }
 
-async function loadTraceTree(ctx, traceId) {
+async function loadTraceTree(ctx, traceId, spanId = '') {
   const stateRef = st;
   const gen = ++st.traceDetailGen;
   st.activeTraceId = traceId;
   st.traceTreeLoading = true;
   st.traceTreeError = '';
   st.traceTreeData = null;
-  st.selectedSpanId = '';
+  st.selectedSpanId = spanId;
   st.traceScrollTop = 0;
   renderActiveTab(ctx);
   showTraceHeading();
@@ -1611,6 +1611,8 @@ async function loadTraceTree(ctx, traceId) {
     st.traceTreeData = data;
     st.traceTreeLoading = false;
     renderActiveTab(ctx);
+    // Back or Forward may have chosen another span while this loaded.
+    if (st.selectedSpanId) scrollRowIntoView(st.bodyEl, st.selectedSpanId);
     showTraceHeading();
   } catch (err) {
     if (st !== stateRef || !st.mounted || gen !== st.traceDetailGen || st.activeTraceId !== traceId) return;
@@ -1663,19 +1665,30 @@ function applyDeepLinkParams(ctx) {
   const sid = String(ctx.state?.params?.session_id || '').trim();
   const aid = String(ctx.state?.params?.agent_id || '').trim();
   const tid = String(ctx.state?.params?.trace_id || '').trim();
+  const spanId = String(ctx.state?.params?.span_id || '').trim();
   const sig = `${sid}|${aid}`;
   if ((sid || aid) && sig !== st.deepLinkSig) {
     st.deepLinkSig = sig;
     st.deepLinkActive = { ...st.deepLinkActive, session_id: sid, agent_id: aid };
     st.tracesFilters.session_id = sid;
     st.tracesFilters.agent_id = aid;
+  } else if (!sid && !aid && st.deepLinkSig) {
+    // The link's agent or session left the URL. Keep a filter the user has typed over it.
+    for (const key of ['session_id', 'agent_id']) {
+      if (st.tracesFilters[key] === st.deepLinkActive[key]) st.tracesFilters[key] = '';
+    }
+    st.deepLinkSig = '';
+    st.deepLinkActive = { ...st.deepLinkActive, session_id: '', agent_id: '' };
   }
   if (tid && tid !== st.deepLinkTraceId) {
     if (st.activeSub === 'traces' && st.bodyEl) {
       st.deepLinkTraceId = tid;
       st.deepLinkActive = { ...st.deepLinkActive, trace_id: tid };
-      void loadTraceTree(ctx, tid);
+      void loadTraceTree(ctx, tid, spanId);
     }
+  } else if (tid && spanId !== st.selectedSpanId) {
+    // Back or Forward between spans of the open trace.
+    showSpan(ctx, spanId);
   } else if (!tid && st.deepLinkTraceId) {
     closeTrace();
   }
@@ -1683,12 +1696,29 @@ function applyDeepLinkParams(ctx) {
 
 // The URL's trace_id decides which trace is open. These two change the URL only.
 function openTrace(ctx, traceId) {
-  ctx.ui.navigate('telemetry', { subview: 'traces', params: { ...(ctx.state?.params || {}), trace_id: traceId } });
+  const params = { ...(ctx.state?.params || {}), trace_id: traceId };
+  delete params.span_id;
+  ctx.ui.navigate('telemetry', { subview: 'traces', params });
+}
+
+function showSpan(ctx, spanId) {
+  st.selectedSpanId = spanId;
+  if (st.activeSub !== 'traces' || !st.bodyEl) return;
+  renderActiveTab(ctx);
+  if (spanId) scrollRowIntoView(st.bodyEl, spanId);
+  revealInspector(st.bodyEl);
+}
+
+// Selecting a span needs no request, so only the address bar changes.
+function rememberSpan(ctx, spanId) {
+  if (!ctx.state || ctx.ui.setTraceParams?.(st.activeTraceId, { span_id: spanId }) === false) return;
+  ctx.state.params = { ...(ctx.state.params || {}), span_id: spanId };
 }
 
 function leaveTrace(ctx) {
   const params = { ...(ctx.state?.params || {}) };
   delete params.trace_id;
+  delete params.span_id;
   ctx.ui.navigate('telemetry', { subview: 'traces', params });
 }
 
@@ -1712,6 +1742,7 @@ function clearTraceDeepLinkParams(ctx) {
   delete nextParams.agent_id;
   delete nextParams.session_id;
   delete nextParams.trace_id;
+  delete nextParams.span_id;
   if (typeof ctx.ui?.navigate === 'function') {
     ctx.ui.navigate('telemetry', { subview: 'traces', params: nextParams });
   }
@@ -1901,10 +1932,8 @@ function handleDelegatedClick(ev) {
   // Shortcut -> select that span and bring its row into view
   const jumpBtn = target.closest('[data-jump-span]');
   if (jumpBtn && jumpBtn.dataset.jumpSpan) {
-    st.selectedSpanId = jumpBtn.dataset.jumpSpan;
-    renderActiveTab(ctx);
-    scrollRowIntoView(st.bodyEl, st.selectedSpanId);
-    revealInspector(st.bodyEl);
+    showSpan(ctx, jumpBtn.dataset.jumpSpan);
+    rememberSpan(ctx, st.selectedSpanId);
     return;
   }
 
@@ -1914,6 +1943,7 @@ function handleDelegatedClick(ev) {
     st.selectedSpanId = spanBtn.dataset.spanId;
     renderActiveTab(ctx);
     revealInspector(st.bodyEl);
+    rememberSpan(ctx, st.selectedSpanId);
     return;
   }
 
@@ -1959,6 +1989,9 @@ export default {
 
   async refresh(ctx, signal) {
     st.ctx = ctx;
+    // A refresh reads the current search, so a delayed search from before it is out of date.
+    clearTimeout(st.searchTimer);
+    st.searchTimer = null;
     if (isStandaloneMode(ctx)) {
       renderStandaloneNotice(ctx);
       return;
@@ -1998,6 +2031,11 @@ export default {
     if (nextSub === 'traces') {
       await loadTraces(ctx, signal);
     }
+  },
+
+  onSpanChange(ctx) {
+    st.ctx = ctx;
+    if (!isStandaloneMode(ctx)) applyDeepLinkParams(ctx);
   },
 
   onSearch(ctx, _q) {
