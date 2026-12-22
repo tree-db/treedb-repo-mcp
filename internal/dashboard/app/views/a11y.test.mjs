@@ -104,8 +104,11 @@ test('a refresh keeps the focus on the same control of the same row', () => {
     clearAndAppend(box, new Fake('DIV', {}, [call('a')]));
     area.children[0].children[1].scrollTop = 200;
     area.children[0].children[1].focus();
-    clearAndAppend(box, new Fake('DIV', {}, [call('new'), call('a')]));
-    assert.equal(document.activeElement, area.children[1].children[1]);
+    const calls = new Fake('DIV', {}, [call('new'), call('A')]);
+    Object.assign(calls.children[1].children[1], { scrollHeight: 900, clientHeight: 280 });
+    clearAndAppend(box, calls);
+    assert.equal(document.activeElement, area.children[1].children[1], 'also when only the case of the name changed');
+    assert.deepEqual(area.all().filter((n) => n.tagName === 'PRE').map((n) => n.tabIndex), [undefined, undefined, undefined, 0]);
     assert.deepEqual(area.all().filter((n) => n.tagName === 'PRE').map((n) => n.scrollTop), [0, 0, 0, 200]);
 
     // A control that is disabled now cannot have the focus.
