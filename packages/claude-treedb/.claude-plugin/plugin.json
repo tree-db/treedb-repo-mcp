@@ -1,0 +1,30 @@
+{
+  "name": "treedb",
+  "version": "0.1.0",
+  "description": "Connects Claude Code to a treedb-repo-mcp server: search tools, skills, dashboard presence and live peer messages.",
+  "author": { "name": "TreeDB" },
+  "homepage": "https://treedb.ai",
+  "repository": "https://github.com/tree-db/treedb-repo-mcp",
+  "keywords": ["mcp", "code-search", "agent-memory", "multi-agent"],
+  "userConfig": {
+    "server_url": {
+      "type": "string",
+      "title": "TreeDB MCP URL",
+      "description": "HTTP endpoint of your treedb-repo-mcp server, ending in /mcp",
+      "default": "http://127.0.0.1:7337/mcp",
+      "required": true
+    },
+    "presence": {
+      "type": "boolean",
+      "title": "Show this session on the TreeDB dashboard",
+      "description": "Sends session ID, host, repository, branch, status, model, last tool name and token totals. Never prompts or tool arguments. Turning this off also turns off peer messages.",
+      "default": true
+    },
+    "peer_messages": {
+      "type": "boolean",
+      "title": "Receive peer messages while a session is open",
+      "description": "Requires presence, because the server lists every listening session. Each delivered message can start a Claude turn, which uses tokens.",
+      "default": true
+    }
+  }
+}
