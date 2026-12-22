@@ -17,6 +17,12 @@ test('findShortcuts picks the first error, the slowest step and the costliest sp
   assert.deepEqual(findShortcuts(flat), { error: 'slow', slowest: 'slow', costliest: 'second' });
 });
 
+test('the slowest step is never a parent, even below the indent limit', () => {
+  let deep = node('leaf', { duration_ms: 10 });
+  for (let i = 0; i < 40; i += 1) deep = node(`p${i}`, { duration_ms: 1000 + i }, [deep]);
+  assert.equal(findShortcuts(flattenSpanTree([deep])).slowest, 'leaf');
+});
+
 test('findShortcuts returns nulls when nothing stands out', () => {
   const none = { error: null, slowest: null, costliest: null };
   assert.deepEqual(findShortcuts([]), none);
