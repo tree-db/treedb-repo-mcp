@@ -847,3 +847,286 @@ func TestWebAppStreamRevocationDisconnectsOpenStream(t *testing.T) {
 	}
 	waitClosed("disabled alice", disableEOF)
 }
+
+func TestWebAppRPCLatePrivateRouteAndFalseAuthFlag(t *testing.T) {
+	type msgResp struct {
+		OK bool `json:"ok"`
+	}
+
+	// 1. Register a private route AFTER MountWebApp on a router that initially had only public routes.
+	router := rpc.NewRouter(rpc.RouterOptions{})
+	rpc.Handle(router, http.MethodGet, "/public", func(context.Context, rpc.Empty) (msgResp, error) {
+		return msgResp{OK: true}, nil
+	}, rpc.WithPublic(), rpc.WithName("public"))
+
+	store := auth.NewMemoryStore()
+	mw := auth.NewMiddleware(auth.MiddlewareConfig{Store: store, InsecureAllowHTTP: true})
+	mux := http.NewServeMux()
+	MountWebApp(mux, WebAppConfig{
+		AuthStore:      store,
+		AuthMiddleware: mw,
+		RPCRouter:      router,
+	})
+
+	rpc.Handle(router, http.MethodGet, "/late-private", func(context.Context, rpc.Empty) (msgResp, error) {
+		return msgResp{OK: true}, nil
+	}, rpc.WithName("late_private"))
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	pubResp, err := http.Get(srv.URL + "/api/v2/rpc/public")
+	if err != nil {
+		t.Fatalf("GET public: %v", err)
+	}
+	pubResp.Body.Close()
+	if pubResp.StatusCode != http.StatusOK {
+		t.Fatalf("public status=%d want 200", pubResp.StatusCode)
+	}
+
+	lateResp, err := http.Get(srv.URL + "/api/v2/rpc/late-private")
+	if err != nil {
+		t.Fatalf("GET late-private: %v", err)
+	}
+	lateResp.Body.Close()
+	if lateResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("late-private status=%d want 401", lateResp.StatusCode)
+	}
+
+	// 2. RPCAuthConfigured=true without an actual AuthFunc on RPCRouter must NOT skip the fallback guard.
+	noAuthRouter := rpc.NewRouter(rpc.RouterOptions{})
+	rpc.Handle(noAuthRouter, http.MethodGet, "/private", func(context.Context, rpc.Empty) (msgResp, error) {
+		return msgResp{OK: true}, nil
+	}, rpc.WithName("private"))
+
+	guardedMux := http.NewServeMux()
+	MountWebApp(guardedMux, WebAppConfig{
+		AuthStore:         store,
+		AuthMiddleware:    mw,
+		RPCRouter:         noAuthRouter,
+		RPCAuthConfigured: true,
+	})
+	guardedSrv := httptest.NewServer(guardedMux)
+	defer guardedSrv.Close()
+
+	resp, err := http.Get(guardedSrv.URL + "/api/v2/rpc/private")
+	if err != nil {
+		t.Fatalf("GET private (false RPCAuthConfigured): %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("private status=%d want 401 when RPCRouter has no AuthFunc", resp.StatusCode)
+	}
+}
+
+func TestWebAppStreamCustomSubjectUsesCanonicalRevocationKey(t *testing.T) {
+	now := time.Now().UTC()
+	store := auth.NewMemoryStore()
+	mw := auth.NewMiddleware(auth.MiddlewareConfig{
+		Store:             store,
+		InsecureAllowHTTP: true,
+	})
+
+	alice, err := store.CreateUser(auth.User{
+		Email:          "alice@acme.test",
+		DisplayName:    "Alice",
+		TenantID:       "acme",
+		Provider:       "local",
+		ProviderUserID: "alice-1",
+		Role:           auth.RoleViewer,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	})
+	if err != nil {
+		t.Fatalf("create alice: %v", err)
+	}
+	raw, err := auth.GenerateOpaqueToken(32)
+	if err != nil {
+		t.Fatalf("gen token: %v", err)
+	}
+	csrf, err := auth.GenerateOpaqueToken(16)
+	if err != nil {
+		t.Fatalf("gen csrf: %v", err)
+	}
+	if _, err := store.CreateSession(auth.Session{
+		UserID:    alice.ID,
+		TokenHash: auth.HashToken(raw),
+		CSRFToken: csrf,
+		CreatedAt: now,
+		ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	cookie := &http.Cookie{Name: auth.DefaultSessionCookieName, Value: raw, Path: "/"}
+
+	var gotFilterSubject string
+	var gotCanonicalSubject string
+	hub := push.NewHub(push.Config{
+		Filter: func(p push.Principal, ev push.Event) bool {
+			gotCanonicalSubject = p.Subject
+			gotFilterSubject = p.Attrs["filter_subject"]
+			return push.TenantRLSFilter(p, ev)
+		},
+		HeartbeatInterval: 10 * time.Second,
+		RetryInterval:     time.Second,
+	})
+	defer hub.Close()
+
+	mux := http.NewServeMux()
+	MountWebApp(mux, WebAppConfig{
+		AuthStore:              store,
+		AuthMiddleware:         mw,
+		PushHub:                hub,
+		StreamPolicy:           StreamPolicyProtected,
+		StreamFilterConfigured: true,
+		SSEOptions: &push.SSEOptions{
+			ExtractPrincipal: func(r *http.Request) (push.Principal, error) {
+				p, _ := auth.PrincipalFromContext(r.Context())
+				return push.Principal{
+					Subject: "custom-alias-subject",
+					Tenant:  p.TenantID,
+				}, nil
+			},
+		},
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v2/stream", nil)
+	req.AddCookie(cookie)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("stream status=%d want 200", resp.StatusCode)
+	}
+	eofCh := make(chan struct{})
+	go func() {
+		defer close(eofCh)
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+	}()
+
+	hub.Publish(push.Event{Type: "ping", Tenant: "acme", Data: []byte(`{"ok":true}`)})
+
+	// Logout must disconnect the stream even though ExtractPrincipal returned a custom subject.
+	logoutReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/auth/logout", nil)
+	logoutReq.AddCookie(cookie)
+	logoutReq.Header.Set(auth.DefaultCSRFHeaderName, csrf)
+	logoutResp, err := srv.Client().Do(logoutReq)
+	if err != nil {
+		t.Fatalf("logout: %v", err)
+	}
+	logoutResp.Body.Close()
+	if logoutResp.StatusCode != http.StatusOK {
+		t.Fatalf("logout status=%d want 200", logoutResp.StatusCode)
+	}
+	select {
+	case <-eofCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected custom-subject stream to disconnect on canonical session revocation")
+	}
+
+	if gotFilterSubject != "custom-alias-subject" {
+		t.Fatalf("expected filter_subject=custom-alias-subject, got %q", gotFilterSubject)
+	}
+	if !strings.Contains(gotCanonicalSubject, alice.ID+":session:") {
+		t.Fatalf("expected canonical subject containing %s:session:, got %q", alice.ID, gotCanonicalSubject)
+	}
+}
+
+func TestWebAppStreamRevocationRaceBetweenAuthAndSubscribe(t *testing.T) {
+	now := time.Now().UTC()
+	store := auth.NewMemoryStore()
+	mw := auth.NewMiddleware(auth.MiddlewareConfig{
+		Store:             store,
+		InsecureAllowHTTP: true,
+	})
+	hub := push.NewHub(push.Config{
+		Filter:            push.TenantRLSFilter,
+		HeartbeatInterval: 10 * time.Second,
+		RetryInterval:     time.Second,
+	})
+	defer hub.Close()
+
+	adminUser, err := store.CreateUser(auth.User{
+		Email:          "admin@acme.test",
+		DisplayName:    "Admin",
+		TenantID:       "acme",
+		Provider:       "local",
+		ProviderUserID: "admin-1",
+		Role:           auth.RoleAdmin,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	})
+	if err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+	raw, err := auth.GenerateOpaqueToken(32)
+	if err != nil {
+		t.Fatalf("gen token: %v", err)
+	}
+	csrf, err := auth.GenerateOpaqueToken(16)
+	if err != nil {
+		t.Fatalf("gen csrf: %v", err)
+	}
+	if _, err := store.CreateSession(auth.Session{
+		UserID:    adminUser.ID,
+		TokenHash: auth.HashToken(raw),
+		CSRFToken: csrf,
+		CreatedAt: now,
+		ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	cookie := &http.Cookie{Name: auth.DefaultSessionCookieName, Value: raw, Path: "/"}
+
+	var srvURL string
+	mux := http.NewServeMux()
+	MountWebApp(mux, WebAppConfig{
+		AuthStore:              store,
+		AuthMiddleware:         mw,
+		PushHub:                hub,
+		StreamPolicy:           StreamPolicyProtected,
+		StreamFilterConfigured: true,
+		SSEOptions: &push.SSEOptions{
+			ExtractPrincipal: func(r *http.Request) (push.Principal, error) {
+				p, _ := auth.PrincipalFromContext(r.Context())
+				// Simulate revocation occurring after auth succeeded and before subscribing.
+				logoutReq, _ := http.NewRequest(http.MethodPost, srvURL+"/auth/logout", nil)
+				logoutReq.AddCookie(cookie)
+				logoutReq.Header.Set(auth.DefaultCSRFHeaderName, csrf)
+				resp, err := http.DefaultClient.Do(logoutReq)
+				if err != nil {
+					return push.Principal{}, err
+				}
+				resp.Body.Close()
+				return push.Principal{
+					Subject: StreamSubjectForPrincipal(p),
+					Tenant:  p.TenantID,
+				}, nil
+			},
+		},
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	srvURL = srv.URL
+
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v2/stream", nil)
+	req.AddCookie(cookie)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET stream: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("stream revoked between auth and subscribe status=%d want 401", resp.StatusCode)
+	}
+	if active := hub.Stats().ActiveSubscribers; active != 0 {
+		t.Fatalf("expected 0 active subscribers after rejected race, got %d", active)
+	}
+}

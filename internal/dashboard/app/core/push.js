@@ -31,6 +31,7 @@ export function createSSEParser({ initialLastEventId = '', onEvent, onRetry } = 
   let lastEventId = initialLastEventId || '';
   let hasPendingId = false;
   let pendingId = '';
+  let skipNextLF = false;
 
   function dispatch() {
     if (hasPendingId) {
@@ -97,9 +98,18 @@ export function createSSEParser({ initialLastEventId = '', onEvent, onRetry } = 
 
   function feed(chunk) {
     if (!chunk) return;
-    buffer += chunk;
-    // Normalize CRLF and standalone CR when complete, keeping a trailing '\r'
-    // in buffer in case the next chunk begins with '\n'.
+    let start = 0;
+    if (skipNextLF) {
+      skipNextLF = false;
+      if (chunk[0] === '\n') {
+        start = 1;
+      }
+    }
+    if (start >= chunk.length) return;
+    buffer += start > 0 ? chunk.slice(start) : chunk;
+    // Process trailing '\r' immediately as a line ending and skip a single
+    // optional leading '\n' from the next chunk so CR-terminated events
+    // dispatch without stalling at chunk boundaries or EOF.
     let idx = 0;
     while (idx < buffer.length) {
       const nl = buffer.indexOf('\n', idx);
@@ -110,12 +120,13 @@ export function createSSEParser({ initialLastEventId = '', onEvent, onRetry } = 
         end = nl;
         skip = 1;
       } else if (cr !== -1) {
-        if (cr === buffer.length - 1) {
-          // Wait for next chunk to distinguish \r vs \r\n.
-          break;
-        }
         end = cr;
-        skip = buffer[cr + 1] === '\n' ? 2 : 1;
+        if (cr === buffer.length - 1) {
+          skipNextLF = true;
+          skip = 1;
+        } else {
+          skip = buffer[cr + 1] === '\n' ? 2 : 1;
+        }
       } else {
         break;
       }
@@ -135,6 +146,7 @@ export function createSSEParser({ initialLastEventId = '', onEvent, onRetry } = 
     hasData = false;
     hasPendingId = false;
     pendingId = '';
+    skipNextLF = false;
   }
 
   return {

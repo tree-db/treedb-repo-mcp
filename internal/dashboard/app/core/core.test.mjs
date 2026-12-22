@@ -264,6 +264,36 @@ test('createSSEParser handles partial chunks, multiline data, comments, CRLF, an
   assert.equal(parser.getLastEventId(), '42');
 });
 
+test('createSSEParser dispatches CR-terminated events immediately across chunk boundaries and skips one optional LF', () => {
+  const events = [];
+  const parser = createSSEParser({ onEvent: (evt) => events.push(evt) });
+
+  // Standalone CR-terminated event at chunk boundary dispatches immediately before any next chunk.
+  parser.feed('id: cr-1\rdata: alpha\r');
+  assert.equal(events.length, 0);
+  parser.feed('\r');
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0], { id: 'cr-1', event: 'message', data: 'alpha' });
+
+  // Next chunk starting with '\n' skips only that single LF (part of the prior CRLF).
+  parser.feed('\ndata: beta\r\n');
+  assert.equal(events.length, 1);
+  parser.feed('\r');
+  assert.equal(events.length, 2);
+  assert.deepEqual(events[1], { id: 'cr-1', event: 'message', data: 'beta' });
+
+  // Trailing '\r' followed by '\n\n' skips the first '\n' and dispatches on the second '\n'.
+  parser.feed('\ndata: gamma\r');
+  parser.feed('\n\n');
+  assert.equal(events.length, 3);
+  assert.deepEqual(events[2], { id: 'cr-1', event: 'message', data: 'gamma' });
+
+  // Trailing CR-only event at EOF without any LF dispatches immediately.
+  parser.feed('data: eof-cr\r\r');
+  assert.equal(events.length, 4);
+  assert.deepEqual(events[3], { id: 'cr-1', event: 'message', data: 'eof-cr' });
+});
+
 test('computeBackoffMs applies bounded exponential growth', () => {
   assert.equal(computeBackoffMs(0, { baseMs: 500, maxMs: 5000 }), 500);
   assert.equal(computeBackoffMs(1, { baseMs: 500, maxMs: 5000 }), 1000);

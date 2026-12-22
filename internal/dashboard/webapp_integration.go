@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -154,21 +155,71 @@ func StreamSubjectForPrincipal(p auth.Principal) string {
 	return userID
 }
 
+type streamRevSnapshotKey struct{}
+
+type streamRevSnapshot struct {
+	userID  string
+	subject string
+	userGen uint64
+	subjGen uint64
+}
+
+func normalizeStreamSubject(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
 type streamSubjectRegistry struct {
-	mu     sync.Mutex
-	byUser map[string]map[string]int
+	mu      sync.Mutex
+	byUser  map[string]map[string]int
+	userGen map[string]uint64
+	subjGen map[string]uint64
 }
 
 func newStreamSubjectRegistry() *streamSubjectRegistry {
 	return &streamSubjectRegistry{
-		byUser: make(map[string]map[string]int),
+		byUser:  make(map[string]map[string]int),
+		userGen: make(map[string]uint64),
+		subjGen: make(map[string]uint64),
 	}
+}
+
+func (r *streamSubjectRegistry) snapshot(userID, subject string) streamRevSnapshot {
+	u := strings.TrimSpace(userID)
+	s := normalizeStreamSubject(subject)
+	if r == nil {
+		return streamRevSnapshot{userID: u, subject: s}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return streamRevSnapshot{
+		userID:  u,
+		subject: s,
+		userGen: r.userGen[u],
+		subjGen: r.subjGen[s],
+	}
+}
+
+func (r *streamSubjectRegistry) isRevoked(snap streamRevSnapshot) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if snap.userID != "" && r.userGen[snap.userID] != snap.userGen {
+		return true
+	}
+	if snap.subject != "" && r.subjGen[snap.subject] != snap.subjGen {
+		return true
+	}
+	return false
 }
 
 func (r *streamSubjectRegistry) add(userID, subject string) {
 	if r == nil || userID == "" || subject == "" {
 		return
 	}
+	userID = strings.TrimSpace(userID)
+	subject = normalizeStreamSubject(subject)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	m := r.byUser[userID]
@@ -183,6 +234,8 @@ func (r *streamSubjectRegistry) remove(userID, subject string) {
 	if r == nil || userID == "" || subject == "" {
 		return
 	}
+	userID = strings.TrimSpace(userID)
+	subject = normalizeStreamSubject(subject)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	m := r.byUser[userID]
@@ -200,9 +253,6 @@ func (r *streamSubjectRegistry) remove(userID, subject string) {
 }
 
 func (r *streamSubjectRegistry) disconnectUser(hub *push.Hub, userID string) int {
-	if hub == nil {
-		return 0
-	}
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
 		return 0
@@ -210,15 +260,43 @@ func (r *streamSubjectRegistry) disconnectUser(hub *push.Hub, userID string) int
 	var subjects []string
 	if r != nil {
 		r.mu.Lock()
+		r.userGen[userID]++
 		for subj := range r.byUser[userID] {
 			subjects = append(subjects, subj)
+			r.subjGen[subj]++
 		}
 		r.mu.Unlock()
 	}
+	if hub == nil {
+		return 0
+	}
 	total := hub.DisconnectSubject(userID)
 	for _, subj := range subjects {
-		if subj != userID {
+		if subj != normalizeStreamSubject(userID) {
 			total += hub.DisconnectSubject(subj)
+		}
+	}
+	return total
+}
+
+func (r *streamSubjectRegistry) disconnectSubjects(hub *push.Hub, subjects ...string) int {
+	if r != nil {
+		r.mu.Lock()
+		for _, subj := range subjects {
+			norm := normalizeStreamSubject(subj)
+			if norm != "" {
+				r.subjGen[norm]++
+			}
+		}
+		r.mu.Unlock()
+	}
+	if hub == nil {
+		return 0
+	}
+	total := 0
+	for _, subj := range subjects {
+		if norm := normalizeStreamSubject(subj); norm != "" {
+			total += hub.DisconnectSubject(norm)
 		}
 	}
 	return total
@@ -313,31 +391,31 @@ func (s *revokingAuthStore) RevokeGrant(id string) error {
 }
 
 func (s *revokingAuthStore) disconnectSession(userID, sessionID string) {
-	if s.hub == nil {
-		return
-	}
 	userID = strings.TrimSpace(userID)
 	sessionID = strings.TrimSpace(sessionID)
-	if sessionID != "" {
-		if userID != "" {
-			s.hub.DisconnectSubject(userID + ":session:" + sessionID)
-		}
-		s.hub.DisconnectSubject("session:" + sessionID)
+	if sessionID == "" {
+		return
 	}
+	var subjects []string
+	if userID != "" {
+		subjects = append(subjects, userID+":session:"+sessionID)
+	}
+	subjects = append(subjects, "session:"+sessionID)
+	s.registry.disconnectSubjects(s.hub, subjects...)
 }
 
 func (s *revokingAuthStore) disconnectToken(userID, tokenID string) {
-	if s.hub == nil {
-		return
-	}
 	userID = strings.TrimSpace(userID)
 	tokenID = strings.TrimSpace(tokenID)
-	if tokenID != "" {
-		if userID != "" {
-			s.hub.DisconnectSubject(userID + ":token:" + tokenID)
-		}
-		s.hub.DisconnectSubject("token:" + tokenID)
+	if tokenID == "" {
+		return
 	}
+	var subjects []string
+	if userID != "" {
+		subjects = append(subjects, userID+":token:"+tokenID)
+	}
+	subjects = append(subjects, "token:"+tokenID)
+	s.registry.disconnectSubjects(s.hub, subjects...)
 }
 
 // MountWebApp registers the configured internal/webapp handlers onto mux:
@@ -436,25 +514,53 @@ func buildStreamHandler(cfg WebAppConfig, mw *auth.Middleware, registry *streamS
 					},
 				}, nil
 			}
-		} else if opts.ExtractPrincipal != nil && registry != nil {
+		} else if opts.ExtractPrincipal != nil {
 			inner := opts.ExtractPrincipal
 			opts.ExtractPrincipal = func(r *http.Request) (push.Principal, error) {
 				pp, err := inner(r)
 				if err != nil {
 					return pp, err
 				}
-				if p, ok := auth.PrincipalFromContext(r.Context()); ok && pp.Subject == "" {
-					pp.Subject = StreamSubjectForPrincipal(p)
+				if p, ok := auth.PrincipalFromContext(r.Context()); ok {
+					canonical := StreamSubjectForPrincipal(p)
+					if canonical != "" && pp.Subject != canonical {
+						if pp.Subject != "" {
+							attrs := make(map[string]string, len(pp.Attrs)+1)
+							for k, v := range pp.Attrs {
+								attrs[k] = v
+							}
+							attrs["filter_subject"] = pp.Subject
+							pp.Attrs = attrs
+						}
+						pp.Subject = canonical
+					}
+				}
+				if snap, ok := r.Context().Value(streamRevSnapshotKey{}).(streamRevSnapshot); ok && registry.isRevoked(snap) {
+					return push.Principal{}, errors.New("session revoked")
 				}
 				return pp, nil
+			}
+		}
+		if registry != nil {
+			prevOnSubscribed := opts.OnSubscribed
+			opts.OnSubscribed = func(r *http.Request, pp push.Principal) error {
+				if snap, ok := r.Context().Value(streamRevSnapshotKey{}).(streamRevSnapshot); ok && registry.isRevoked(snap) {
+					return errors.New("session revoked")
+				}
+				if prevOnSubscribed != nil {
+					return prevOnSubscribed(r, pp)
+				}
+				return nil
 			}
 		}
 		sseHandler := push.NewSSEHandler(cfg.PushHub, opts)
 		streamHandler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if p, ok := auth.PrincipalFromContext(r.Context()); ok && registry != nil {
 				subj := StreamSubjectForPrincipal(p)
+				snap := registry.snapshot(p.UserID, subj)
 				registry.add(p.UserID, subj)
 				defer registry.remove(p.UserID, subj)
+				r = r.WithContext(context.WithValue(r.Context(), streamRevSnapshotKey{}, snap))
 			}
 			sseHandler.ServeHTTP(w, r)
 		}))
@@ -470,47 +576,54 @@ func buildStreamHandler(cfg WebAppConfig, mw *auth.Middleware, registry *streamS
 
 func buildRPCHandler(cfg WebAppConfig, mw *auth.Middleware) (http.Handler, []rpc.RouteMeta, bool) {
 	allRoutes := cfg.RPCRouter.Routes()
-	hasNonPublic := false
-	for _, r := range allRoutes {
-		if !r.Public {
-			hasNonPublic = true
-			break
-		}
-	}
 
-	if !hasNonPublic || cfg.RPCAuthConfigured {
+	// Only skip the fallback middleware guard if the router itself actually
+	// enforces an AuthFunc.
+	if cfg.RPCAuthConfigured && cfg.RPCRouter.HasAuthFunc() {
 		return cfg.RPCRouter, allRoutes, true
 	}
 
-	// No AuthFunc declared on RPCRouter: register EVERY route pattern from
-	// RPCRouter in the policy dispatch mux so an overlapping public wildcard
-	// can never shadow a more specific non-public route and forward it to
-	// RPCRouter unauthenticated. Non-public routes without AuthMiddleware fail
-	// closed with 404.
-	policyMux := http.NewServeMux()
+	// Bind authorization directly to the route selected live by RPCRouter so
+	// routes registered after MountWebApp and overlapping wildcards cannot
+	// bypass authentication.
+	var authWrapped http.Handler
+	if mw != nil {
+		authWrapped = mw.Authenticate(cfg.RPCRouter)
+	}
+	dispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		meta, ok := cfg.RPCRouter.MatchRoute(r)
+		if !ok {
+			if authWrapped != nil {
+				authWrapped.ServeHTTP(w, r)
+				return
+			}
+			http.NotFound(w, r)
+			return
+		}
+		if meta.Public {
+			cfg.RPCRouter.ServeHTTP(w, r)
+			return
+		}
+		if authWrapped != nil {
+			authWrapped.ServeHTTP(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	if mw != nil {
+		return dispatch, allRoutes, true
+	}
 	var mounted []rpc.RouteMeta
 	for _, r := range allRoutes {
-		pattern := r.Method + " " + r.Path
-		switch {
-		case r.Public:
-			policyMux.Handle(pattern, cfg.RPCRouter)
+		if r.Public {
 			mounted = append(mounted, r)
-		case mw != nil:
-			policyMux.Handle(pattern, mw.Authenticate(cfg.RPCRouter))
-			mounted = append(mounted, r)
-		default:
-			policyMux.Handle(pattern, http.NotFoundHandler())
 		}
-	}
-	if mw != nil {
-		policyMux.Handle("/", mw.Authenticate(cfg.RPCRouter))
-		return policyMux, mounted, true
 	}
 	if len(mounted) == 0 {
 		return nil, nil, false
 	}
-	policyMux.Handle("/", http.NotFoundHandler())
-	return policyMux, mounted, true
+	return dispatch, mounted, true
 }
 
 func buildWebAppMeta(cfg WebAppConfig, mw *auth.Middleware, pushEnabled, rpcEnabled bool, mountedRoutes []rpc.RouteMeta) WebAppMeta {
