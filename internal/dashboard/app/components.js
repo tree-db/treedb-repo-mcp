@@ -58,6 +58,89 @@ export function el(tag, attrs = null, ...children) {
   return node;
 }
 
+// Attributes for a table's scroll area. Keyboard users can focus it and scroll with
+// the arrow keys. The label names it, and must be unique within a view.
+export function tableArea(label) {
+  return { class: 'table-wrap', role: 'region', tabindex: '0', 'aria-label': label };
+}
+
+const CONTROLS = 'button, a, input, select, summary, pre'; // a long payload scrolls, so it can have the focus
+
+// What a control does and to what, from its data attributes or link. Empty when
+// they do not say. Its text is no help: it can change on use, or be the same in every row.
+function controlKey(node) {
+  const data = { ...node.dataset };
+  const href = node.getAttribute('href') || '';
+  return href || Object.keys(data).length ? JSON.stringify([node.tagName, data, href]) : '';
+}
+
+// Where a control is: the data-row of its row, which names what the row is about,
+// and what the control does. Empty without both. The server groups names without regard
+// to case, so their case can change.
+function controlPlace(node) {
+  const row = node.closest('tr')?.dataset.row;
+  const key = controlKey(node);
+  return row && key ? JSON.stringify([row, key]).toLowerCase() : '';
+}
+
+// The control at that place in the rebuilt table, or null unless exactly one fits. A
+// neighbour would do something else on the next key press.
+function findControl(area, place) {
+  const found = place ? [...area.querySelectorAll(CONTROLS)].filter((node) => controlPlace(node) === place) : [];
+  return found.length === 1 ? found[0] : null;
+}
+
+// Whether a control can be seen: inside its table's scroll area, in the window, and
+// not under the page header, which scrolls away on phones.
+function onScreen(node, area) {
+  const { top, bottom, left, right } = node.getBoundingClientRect();
+  const box = area.getBoundingClientRect();
+  const header = document.querySelector('.app-header')?.getBoundingClientRect().bottom || 0;
+  return bottom > Math.max(0, header) && top < globalThis.innerHeight && right > box.left && left < box.right;
+}
+
+// Views rebuild their tables on refresh. This keeps each table's sideways scroll, how
+// far the payloads in it were scrolled, and keyboard focus. Focus goes to the table when
+// its control cannot be found again, and to the container when the table is gone too.
+// What had the focus must not end up out of view because of the redraw.
+function keepTableAreas(container, replace) {
+  const areas = () => [...(container.querySelectorAll?.('.table-wrap') || [])];
+  const active = document.activeElement;
+  const held = active && active !== container && container.contains?.(active);
+  const seen = held && onScreen(active, active.closest('.table-wrap') || container);
+  const focus = (node, area) => {
+    node.focus({ preventScroll: true });
+    if (document.activeElement !== node) return false; // it is disabled
+    if (seen && !onScreen(node, area)) node.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    return true;
+  };
+  const before = areas()
+    .map((node) => ({
+      label: node.getAttribute('aria-label'),
+      left: node.scrollLeft || 0,
+      focused: held && node.contains(active),
+      place: held && node.contains(active) ? controlPlace(active) : '',
+      payloads: new Map([...node.querySelectorAll('pre')].filter((p) => p.scrollTop > 0 && controlPlace(p)).map((p) => [controlPlace(p), p.scrollTop])),
+    }))
+    .filter((a) => a.left > 0 || a.focused || a.payloads.size);
+  replace();
+  for (const node of areas()) {
+    // Not every browser lets the keyboard reach an element because it scrolls.
+    for (const p of node.querySelectorAll('pre')) if (p.scrollHeight > p.clientHeight) p.tabIndex = 0;
+    const old = before.find((a) => a.label === node.getAttribute('aria-label'));
+    if (!old) continue;
+    if (old.left) node.scrollLeft = old.left;
+    for (const p of old.payloads.size ? node.querySelectorAll('pre') : []) p.scrollTop = old.payloads.get(controlPlace(p)) || 0;
+    if (!old.focused) continue;
+    const control = findControl(node, old.place);
+    if (!control || !focus(control, node)) focus(node, node);
+  }
+  if (held && !container.contains(document.activeElement)) {
+    if (container.getAttribute('tabindex') === null) container.tabIndex = -1;
+    focus(container, container);
+  }
+}
+
 export function clearAndAppend(container, ...nodes) {
   const flat = [];
   for (const item of nodes.flat(Infinity)) {
@@ -68,7 +151,7 @@ export function clearAndAppend(container, ...nodes) {
       flat.push(item);
     }
   }
-  container.replaceChildren(...flat);
+  keepTableAreas(container, () => container.replaceChildren(...flat));
   return container;
 }
 

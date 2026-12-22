@@ -1354,6 +1354,7 @@ function renderCoopLeasesPanel(ctx, needle) {
     type: 'text',
     class: 'lease-filter-input',
     placeholder: 'Filter holder…',
+    'aria-label': 'Filter leases by holder',
     value: st.leaseHolder,
   });
   holderInput.addEventListener('change', () => {
@@ -1365,6 +1366,7 @@ function renderCoopLeasesPanel(ctx, needle) {
     type: 'text',
     class: 'lease-filter-input',
     placeholder: 'Filter repo…',
+    'aria-label': 'Filter leases by repository',
     value: st.leaseRepo,
   });
   repoInput.addEventListener('change', () => {

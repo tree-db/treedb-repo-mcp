@@ -179,15 +179,16 @@
 }
 
 /* Fixed-Layout Table Column Widths */
+.calls-table { min-width: 1180px; }
 .calls-table .col-time { width: 88px; }
-.calls-table .col-tool { width: 145px; }
+.calls-table .col-tool { width: 172px; }
 .calls-table .col-repo { width: 155px; }
 .calls-table .col-query { width: auto; }
 .calls-table .col-client { width: 150px; }
 .calls-table .col-hits { width: 58px; }
 .calls-table .col-tokens { width: 74px; }
 .calls-table .col-lat { width: 78px; }
-.calls-table .col-status { width: 92px; }
+.calls-table .col-status { width: 140px; }
 
 .health-table .col-desc { width: 28%; }
 
@@ -252,7 +253,7 @@ table.data-table tbody tr.row-selected {
 }
 
 .inspector-label {
-  font: 600 0.72rem/1.2 var(--font-code);
+  font: 600 0.75rem/1.2 var(--font-code);
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--muted);

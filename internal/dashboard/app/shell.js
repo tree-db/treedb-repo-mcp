@@ -7,6 +7,7 @@ import {
   isViewVisibleInMode,
   navTarget,
   parseRoute,
+  viewHeading,
 } from './state.js';
 import {
   batch,
@@ -46,6 +47,7 @@ function initShell() {
   const store = createStore(initialRoute);
 
   const viewRoot = document.getElementById('viewRoot');
+  const viewHeadingEl = document.getElementById('viewHeading');
   const primaryNav = document.getElementById('primaryNav');
   const modeBadge = document.getElementById('modeBadge');
   const headerHealthPill = document.getElementById('headerHealthPill');
@@ -73,6 +75,9 @@ function initShell() {
   let lastElapsedMs = 0;
   let refreshPhase = 'idle';
   let viewLoaded = false;
+  let anchorPending = true;
+  let anchorShown = false; // the page went to the section, and nobody has scrolled since
+  let rendered = false; // the view shows what the address asks for
   let manualFreshPending = false;
   let editPauseDepth = 0;
   let syncedState = null;
@@ -137,7 +142,9 @@ function initShell() {
   function syncChromeFromState(st, changed = {}) {
     const standalone = st.mode === 'memory-serve';
     if (modeBadge) modeBadge.textContent = standalone ? 'Memory & Coordination' : 'Control Plane';
-    document.title = `${activeModule?.title || 'Control Plane'} · TreeDB.ai`;
+    const heading = viewHeading(st);
+    if (viewHeadingEl) viewHeadingEl.textContent = heading;
+    document.title = `${heading} · TreeDB.ai`;
 
     // Nav links (keep href in sync with current scope for Cmd/Ctrl-click new tabs)
     if (primaryNav) {
@@ -234,7 +241,7 @@ function initShell() {
     const activity = overview.activity || {};
     const staleLeases = Number(leases.stale_count || 0);
     const model = headerModel(overview, store.getState().view);
-    const openAlert = () => store.navigate('repos', { subview: 'storage', anchor: 'storageHygieneSection' });
+    const openAlert = () => navigate('repos', { subview: 'storage', anchor: 'storageHygieneSection' });
 
     if (headerHealthPill) {
       const { pill } = model;
@@ -248,7 +255,7 @@ function initShell() {
         headerHealthPill.onclick = (ev) => {
           if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
           ev.preventDefault();
-          store.navigate(dest.view, { subview: dest.subview, anchor: dest.anchor });
+          navigate(dest.view, { subview: dest.subview, anchor: dest.anchor });
         };
       }
     }
@@ -339,7 +346,7 @@ function initShell() {
           onClick: (ev) => {
             if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
             ev.preventDefault();
-            store.navigate(k.view, { subview: k.subview || '', anchor: k.anchor || '', params: k.params || {} });
+            navigate(k.view, { subview: k.subview || '', anchor: k.anchor || '', params: k.params || {} });
           },
         },
           el('span', { class: 'kpi-label' }, k.label),
@@ -380,12 +387,29 @@ function initShell() {
         emitToast,
         setSearchSummary,
         setSubview: (sub) => store.setSubview(sub),
-        navigate: (v, opts) => store.navigate(v, opts),
+        navigate,
         setTraceParams: (traceId, patch) => store.setTraceParams(traceId, patch),
         refreshOverview: () => refreshOverview(activeController?.signal),
         pauseAutoRefreshWhileEditing,
       },
     };
+  }
+
+  // Go to the section that the address names, once it is there. Neither a later refresh
+  // nor a late one may pull back somebody who has scrolled.
+  function scrollToAnchor() {
+    const { anchor } = store.getState();
+    const target = anchorPending && rendered && anchor && document.getElementById(anchor);
+    if (!target || !target.getClientRects().length) return; // not there yet, or in a hidden tab
+    anchorPending = false;
+    anchorShown = true;
+    target.scrollIntoView({ block: 'start' });
+  }
+
+  function navigate(view, opts) {
+    anchorPending = true;
+    store.navigate(view, opts);
+    scrollToAnchor();
   }
 
   async function activateAndRefresh(isViewChange = false) {
@@ -424,12 +448,13 @@ function initShell() {
       if (controller.signal.aborted) return;
       const useFresh = manualFreshPending;
       manualFreshPending = false;
-      await Promise.all([
-        refreshOverview(controller.signal, useFresh),
-        activeModule && typeof activeModule.refresh === 'function'
-          ? activeModule.refresh(buildCtx(), controller.signal)
-          : Promise.resolve(),
-      ]);
+      const refreshView = async () => {
+        await activeModule?.refresh?.(buildCtx(), controller.signal);
+        if (controller.signal.aborted) return;
+        rendered = true;
+        scrollToAnchor();
+      };
+      await Promise.all([refreshOverview(controller.signal, useFresh), refreshView()]);
 
       if (controller.signal.aborted) return;
       viewLoaded = true;
@@ -437,12 +462,6 @@ function initShell() {
       lastElapsedMs = performance.now() - started;
       refreshPhase = 'idle';
       updateSyncLabel();
-
-      const anchor = store.getState().anchor;
-      if (anchor) {
-        const target = document.getElementById(anchor);
-        if (target) target.scrollIntoView({ block: 'start' });
-      }
     } catch (err) {
       if (controller.signal.aborted) return;
       refreshPhase = 'error';
@@ -457,6 +476,7 @@ function initShell() {
           try { activeModule.unmount(buildCtx()); } catch {}
         }
         activeModule = null;
+        anchorPending ||= anchorShown; // the section is gone again
         clearAndAppend(viewRoot, components.errorState(err?.message || 'Request failed', () => poll.runNow()));
       }
     } finally {
@@ -485,9 +505,11 @@ function initShell() {
     } else if ('view' in changed) {
       renderTriageAndKPIs(st.overview);
       viewChangedPending = true;
+      rendered = false;
       activeController?.abort();
       void poll.runNow();
     } else if ('subview' in changed || 'repo' in changed || 'window' in changed || 'params' in changed || 'spanParam' in changed) {
+      rendered = false;
       activeController?.abort();
       void poll.runNow();
     } else if ('search' in changed) {
@@ -495,6 +517,19 @@ function initShell() {
         activeModule.onSearch(buildCtx(), st.search);
       }
     }
+    if ('anchor' in changed) {
+      anchorPending = true;
+      scrollToAnchor();
+    }
+  });
+  const stopAnchor = () => { anchorPending = false; anchorShown = false; };
+  window.addEventListener('wheel', stopAnchor, { passive: true });
+  window.addEventListener('touchmove', stopAnchor, { passive: true });
+  window.addEventListener('keydown', (ev) => {
+    // Only keys that scroll the page: not in a field, and Space not on a button.
+    if (ev.defaultPrevented || ev.target.closest?.('input, textarea, select')) return;
+    if (ev.key === ' ' && ev.target.closest?.('button, summary')) return;
+    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(ev.key)) stopAnchor();
   });
 
   // Wire primary nav clicks (SPA transitions; allow Cmd/Ctrl-click new tab)

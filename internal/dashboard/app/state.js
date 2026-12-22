@@ -1,5 +1,20 @@
 export const VALID_VIEWS = ['agents', 'compute', 'messages', 'knowledge', 'repos', 'telemetry'];
 export const STANDALONE_HIDDEN_VIEWS = new Set(['repos', 'telemetry']);
+const VIEW_HEADINGS = {
+  agents: 'Agents',
+  traces: 'Traces',
+  compute: 'Compute & Leases',
+  messages: 'Messages',
+  knowledge: 'Knowledge',
+  repos: 'Repos',
+  telemetry: 'Telemetry',
+};
+
+// The page heading that screen readers announce for the current view.
+export function viewHeading(state) {
+  return VIEW_HEADINGS[activeNavId(state)] || 'Control Plane';
+}
+
 export const VALID_WINDOWS = new Set(['15m', '1h', '24h', '7d', '30d', 'all']);
 
 // Maps every legacy operations tab hash and section anchor to { view, subview?, anchor? }.
