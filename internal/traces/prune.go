@@ -85,7 +85,8 @@ func (s *TraceStore) findIDsByStartNsRange(ctx context.Context, bypassCtx contex
 //   - Tier 1 (RawPayloadTTL, default 14d): strips heavy payload fields
 //     (input_text, output_text, tool_args_json, tool_result_text, error_message,
 //     attributes_json) on spans older than RawPayloadTTL while preserving typed
-//     metadata/error_type/token/cost fields for long-term rollups.
+//     metadata/error_type/token/cost fields for long-term rollups. A plain error
+//     message leaves its group fingerprint behind in error_group.
 //   - Tier 2 (MetadataTTL, default 90d): deletes expired SpanRecord documents
 //     older than MetadataTTL.
 //
@@ -151,6 +152,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 				return res, rErr
 			}
 			delIDs = delIDs[:0]
+			changed := make(totalsChange)
 			var chunkErr error
 			for _, id := range expiredIDs[off:end] {
 				if cErr := ctx.Err(); cErr != nil {
@@ -175,8 +177,12 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					continue
 				}
 				delIDs = append(delIDs, id)
+				changed.note(startNs)
 			}
 			_ = reader.Close()
+			if chunkErr == nil {
+				chunkErr = s.removeTotals(ctx, changed)
+			}
 			var n int
 			if chunkErr == nil && len(delIDs) > 0 {
 				if s.opts.EnableEngineRLS {
@@ -250,6 +256,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						s.unlockWrite()
 						return res, rErr
 					}
+					changed := make(totalsChange)
 					var chunkErr error
 					for scanned := 0; idx < len(candidateIDs) && scanned < pruneStripScanChunk && len(updIDs) < pruneStripUpdateChunk; idx, scanned = idx+1, scanned+1 {
 						if err := ctx.Err(); err != nil {
@@ -278,6 +285,10 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						if !hasStrippablePayload(&rec) {
 							continue
 						}
+						group := rec.errorGroup()
+						if keepErrorGroup && rec.PayloadEncAlg == "" && rec.ErrorMessage != "" && isErrorSpan(&rec) {
+							rec.ErrorGroup = fingerprint(group)
+						}
 						rec.InputText = ""
 						rec.OutputText = ""
 						rec.ToolArgsJSON = ""
@@ -288,6 +299,9 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						rec.PayloadKeyID = ""
 						rec.PayloadStripped = true
 						rec.StartNsDesc = startNsDesc(rec.StartNs)
+						if isErrorSpan(&rec) && rec.errorGroup() != group {
+							changed.note(rec.StartNs)
+						}
 
 						raw, mErr := marshalSpanForStorage(&rec)
 						if mErr != nil {
@@ -300,6 +314,9 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						updDocs = append(updDocs, raw)
 					}
 					_ = reader.Close()
+					if chunkErr == nil {
+						chunkErr = s.removeTotals(ctx, changed)
+					}
 					if chunkErr == nil && len(updIDs) > 0 {
 						if uErr := doccodec.UpdateBatchJSONContext(bypassCtx, col, updIDs, updDocs); uErr != nil {
 							chunkErr = fmt.Errorf("traces: prune tier-1 update: %w", uErr)
@@ -664,6 +681,9 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 			if reopened, rErr := s.manager.OpenCollection(ColSpans); rErr == nil && reopened != nil {
 				s.applyEngineRLSPolicy(reopened)
 				s.setSpansCollection(reopened)
+			}
+			if s.totals.col.Load() != nil {
+				_ = s.openTotals() // a failed reopen is retried by withTotals
 			}
 		}
 		if recheckPlan && ctx.Err() == nil {
