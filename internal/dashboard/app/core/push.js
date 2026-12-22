@@ -1,0 +1,342 @@
+// Reusable auto-reconnecting SSE client with Last-Event-ID cursor tracking
+// and exponential backoff (Framework B Layer 4).
+
+/**
+ * Compute bounded exponential backoff delay in milliseconds.
+ */
+export function computeBackoffMs(attempt, {
+  baseMs = 500,
+  maxMs = 30000,
+  jitter = 0,
+  random = Math.random,
+} = {}) {
+  const exp = Math.max(0, Number(attempt) || 0);
+  const raw = Math.min(maxMs, baseMs * Math.pow(2, exp));
+  if (!jitter || jitter <= 0) return Math.round(raw);
+  const spread = raw * Math.min(1, jitter);
+  const factor = (random() * 2 - 1) * spread;
+  return Math.max(0, Math.round(raw + factor));
+}
+
+/**
+ * Incremental Server-Sent Events parser matching the WHATWG EventSource format.
+ * Handles CRLF/LF/CR line endings, multi-line data fields, comments, retry hints,
+ * and persistent Last-Event-ID cursor tracking across chunk boundaries.
+ */
+export function createSSEParser({ initialLastEventId = '', onEvent, onRetry } = {}) {
+  let buffer = '';
+  let eventType = '';
+  let dataLines = [];
+  let hasData = false;
+  let lastEventId = initialLastEventId || '';
+  let hasPendingId = false;
+  let pendingId = '';
+
+  function dispatch() {
+    if (hasPendingId) {
+      lastEventId = pendingId;
+      hasPendingId = false;
+      pendingId = '';
+    }
+    if (!hasData) {
+      eventType = '';
+      dataLines = [];
+      return;
+    }
+    const evt = {
+      id: lastEventId,
+      event: eventType || 'message',
+      data: dataLines.join('\n'),
+    };
+    eventType = '';
+    dataLines = [];
+    hasData = false;
+    if (typeof onEvent === 'function') {
+      onEvent(evt);
+    }
+  }
+
+  function processLine(line) {
+    if (line === '') {
+      dispatch();
+      return;
+    }
+    if (line.startsWith(':')) {
+      return; // comment / heartbeat
+    }
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? '' : line.slice(colon + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+
+    switch (field) {
+      case 'event':
+        eventType = value;
+        break;
+      case 'data':
+        dataLines.push(value);
+        hasData = true;
+        break;
+      case 'id':
+        if (!value.includes('\0')) {
+          pendingId = value;
+          hasPendingId = true;
+        }
+        break;
+      case 'retry': {
+        if (/^\d+$/.test(value)) {
+          const ms = Number(value);
+          if (typeof onRetry === 'function') onRetry(ms);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  function feed(chunk) {
+    if (!chunk) return;
+    buffer += chunk;
+    // Normalize CRLF and standalone CR when complete, keeping a trailing '\r'
+    // in buffer in case the next chunk begins with '\n'.
+    let idx = 0;
+    while (idx < buffer.length) {
+      const nl = buffer.indexOf('\n', idx);
+      const cr = buffer.indexOf('\r', idx);
+      let end = -1;
+      let skip = 1;
+      if (nl !== -1 && (cr === -1 || nl < cr)) {
+        end = nl;
+        skip = 1;
+      } else if (cr !== -1) {
+        if (cr === buffer.length - 1) {
+          // Wait for next chunk to distinguish \r vs \r\n.
+          break;
+        }
+        end = cr;
+        skip = buffer[cr + 1] === '\n' ? 2 : 1;
+      } else {
+        break;
+      }
+      const line = buffer.slice(idx, end);
+      processLine(line);
+      idx = end + skip;
+    }
+    if (idx > 0) {
+      buffer = buffer.slice(idx);
+    }
+  }
+
+  function reset() {
+    buffer = '';
+    eventType = '';
+    dataLines = [];
+    hasData = false;
+    hasPendingId = false;
+    pendingId = '';
+  }
+
+  return {
+    feed,
+    reset,
+    getLastEventId: () => lastEventId,
+  };
+}
+
+/**
+ * Create an auto-reconnecting SSE push client using fetch streaming so it works
+ * in both browsers and Node.js, supports Last-Event-ID headers, and closes cleanly.
+ */
+export function createPushClient({
+  url,
+  headers = {},
+  credentials = 'same-origin',
+  fetchImpl = globalThis.fetch,
+  initialLastEventId = '',
+  baseBackoffMs = 500,
+  maxBackoffMs = 30000,
+  jitter = 0,
+  maxRetries = Infinity,
+  random = Math.random,
+  setTimeoutImpl = globalThis.setTimeout,
+  clearTimeoutImpl = globalThis.clearTimeout,
+  onEvent = null,
+  onStatus = null,
+  onError = null,
+} = {}) {
+  let status = 'idle'; // 'idle' | 'connecting' | 'open' | 'reconnecting' | 'closed'
+  let lastEventId = initialLastEventId || '';
+  let attempt = 0;
+  let lastError = null;
+  let retryOverrideMs = null;
+  let active = false;
+  let controller = null;
+  let reconnectTimer = null;
+
+  function setStatus(next, err = null) {
+    status = next;
+    lastError = err;
+    if (typeof onStatus === 'function') {
+      try {
+        onStatus(next, { lastEventId, attempt, error: err });
+      } catch {
+        // Isolate subscriber errors.
+      }
+    }
+  }
+
+  function clearReconnectTimer() {
+    if (reconnectTimer !== null) {
+      clearTimeoutImpl(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+
+  function scheduleReconnect(err) {
+    if (!active) return;
+    if (attempt >= maxRetries) {
+      active = false;
+      setStatus('closed', err || lastError);
+      return;
+    }
+    const delay = retryOverrideMs !== null
+      ? retryOverrideMs
+      : computeBackoffMs(attempt, {
+        baseMs: baseBackoffMs,
+        maxMs: maxBackoffMs,
+        jitter,
+        random,
+      });
+    attempt += 1;
+    setStatus('reconnecting', err || null);
+    reconnectTimer = setTimeoutImpl(() => {
+      reconnectTimer = null;
+      if (active) {
+        void connectOnce();
+      }
+    }, delay);
+  }
+
+  async function connectOnce() {
+    if (!active) return;
+    controller = new AbortController();
+    setStatus(attempt > 0 ? 'reconnecting' : 'connecting', null);
+
+    const reqHeaders = {
+      Accept: 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      ...headers,
+    };
+    if (lastEventId) {
+      reqHeaders['Last-Event-ID'] = lastEventId;
+    }
+
+    const parser = createSSEParser({
+      initialLastEventId: lastEventId,
+      onRetry: (ms) => {
+        retryOverrideMs = ms;
+      },
+      onEvent: (evt) => {
+        lastEventId = parser.getLastEventId();
+        if (typeof onEvent === 'function') {
+          try {
+            onEvent(evt);
+          } catch {
+            // Isolate subscriber errors so stream reading continues.
+          }
+        }
+      },
+    });
+
+    let reader = null;
+    try {
+      const resp = await fetchImpl(url, {
+        method: 'GET',
+        credentials,
+        cache: 'no-store',
+        signal: controller.signal,
+        headers: reqHeaders,
+      });
+      if (!active) return;
+      if (!resp.ok) {
+        const httpErr = new Error(`SSE HTTP ${resp.status}`);
+        httpErr.status = resp.status;
+        if (typeof onError === 'function') onError(httpErr);
+        scheduleReconnect(httpErr);
+        return;
+      }
+
+      attempt = 0;
+      setStatus('open', null);
+
+      if (!resp.body || typeof resp.body.getReader !== 'function') {
+        const text = await resp.text();
+        if (!active) return;
+        parser.feed(text);
+        lastEventId = parser.getLastEventId();
+        scheduleReconnect(null);
+        return;
+      }
+
+      reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      while (active) {
+        const { value, done } = await reader.read();
+        if (!active) break;
+        if (done) break;
+        parser.feed(decoder.decode(value, { stream: true }));
+        lastEventId = parser.getLastEventId();
+      }
+      const tail = decoder.decode();
+      if (tail) {
+        parser.feed(tail);
+        lastEventId = parser.getLastEventId();
+      }
+      if (active) {
+        scheduleReconnect(null);
+      }
+    } catch (err) {
+      if (!active || controller?.signal?.aborted) return;
+      if (typeof onError === 'function') onError(err);
+      scheduleReconnect(err);
+    } finally {
+      if (reader) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancel errors on already-closed streams.
+        }
+      }
+      controller = null;
+    }
+  }
+
+  function start() {
+    if (active) return;
+    active = true;
+    clearReconnectTimer();
+    void connectOnce();
+  }
+
+  function close() {
+    active = false;
+    clearReconnectTimer();
+    if (controller) {
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors.
+      }
+      controller = null;
+    }
+    setStatus('closed', null);
+  }
+
+  return {
+    start,
+    close,
+    getLastEventId: () => lastEventId,
+    getState: () => ({ status, lastEventId, attempt, error: lastError }),
+  };
+}
