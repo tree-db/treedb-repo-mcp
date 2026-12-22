@@ -8,7 +8,8 @@
 #
 # Design guarantees:
 #   - 0 LLM tokens, 0 agent behavior change (always returns {}, or {"decision":""}
-#     for Stop on clients other than Claude Code).
+#     for Stop on clients other than Claude Code). The optional Codex bridge below
+#     is the one exception.
 #   - Non-blocking (<15ms): immediately prints hook JSON and detaches HTTP POST in
 #     the background with closed stdio + tight curl timeouts (0.4s connect / 0.8s max).
 #   - Local throttling (default 45s) for repeated working/PostToolUse events so
@@ -22,6 +23,12 @@
 #   - Secret-safe: never transmits raw user prompts or tool arguments; only sends
 #     structural metadata (agent_id, session_id, host, client, repo, branch, status, last_tool).
 #
+# Optional Codex bridge: if ~/.codex/treedb-bridge/hook.py exists, Codex events run
+# `python3 hook.py <event> <payload file>` and its stdout becomes the hook reply, so a
+# local notifier can tell Codex about waiting messages. It runs before the hook
+# returns, so keep it fast. The payload can contain prompt text and is deleted
+# afterwards. If the bridge fails or prints nothing, the normal reply is used.
+#
 # Configuration via env:
 #   TREEDB_MCP_URL           Base server URL (default: http://127.0.0.1:7337)
 #   TREEDB_HOOK_CLIENT       Optional client label override ("antigravity", "codex", "claude-code")
@@ -32,24 +39,44 @@
 
 EVENT_HINT="${TREEDB_HOOK_EVENT:-}"
 
-# Always satisfy hook stdout contract immediately (before any work).
+# Satisfy the hook stdout contract immediately (before any work), unless the Codex
+# bridge supplies the reply.
 # Claude Code only accepts "block" as a decision, so it always gets an empty object.
 IS_CLAUDE=0
 case "${TREEDB_HOOK_CLIENT:-}" in
   claude*) IS_CLAUDE=1 ;;
   "") [ -z "${CLAUDE_CODE_SESSION_ID:-}" ] || IS_CLAUDE=1 ;;
 esac
-if [ "$EVENT_HINT" = Stop ] && [ "$IS_CLAUDE" = 0 ]; then
-  printf '{"decision":""}\n'
-else
-  printf '{}\n'
+reply() {
+  if [ "$EVENT_HINT" = Stop ] && [ "$IS_CLAUDE" = 0 ]; then
+    printf '{"decision":""}\n'
+  else
+    printf '{}\n'
+  fi
+}
+BRIDGE=""
+if [ "${TREEDB_HOOK_CLIENT:-}" = codex ] && [ -f "${HOME:-}/.codex/treedb-bridge/hook.py" ]; then
+  BRIDGE="$HOME/.codex/treedb-bridge/hook.py"
 fi
+[ -n "$BRIDGE" ] || reply
 
 # Capture stdin to a short-lived temp file so large PostToolUse payloads never
 # hit shell ARG_MAX limits and the background worker can read after parent exits.
 TMP_PAYLOAD=$(mktemp "${TMPDIR:-/tmp}/treedb-hook-payload.XXXXXX" 2>/dev/null || true)
 if [ -n "$TMP_PAYLOAD" ]; then
   cat >"$TMP_PAYLOAD" 2>/dev/null || true
+fi
+
+if [ -n "$BRIDGE" ]; then
+  BRIDGE_REPLY=""
+  if [ -n "$TMP_PAYLOAD" ]; then
+    BRIDGE_REPLY=$(python3 "$BRIDGE" "$EVENT_HINT" "$TMP_PAYLOAD" 2>/dev/null </dev/null) || BRIDGE_REPLY=""
+  fi
+  if [ -n "$BRIDGE_REPLY" ]; then
+    printf '%s\n' "$BRIDGE_REPLY"
+  else
+    reply
+  fi
 fi
 
 URL="${TREEDB_MCP_URL:-http://127.0.0.1:7337}"

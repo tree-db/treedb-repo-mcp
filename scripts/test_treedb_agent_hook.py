@@ -148,6 +148,24 @@ class HookTest(unittest.TestCase):
         self.assertEqual(self.posts[-1]["token_input_total"], 80)
         self.assertEqual(self.posts[-1]["llm_calls"], 2)
 
+    def test_codex_bridge_supplies_the_reply_for_codex_only(self):
+        bridge = self.dir / ".codex" / "treedb-bridge" / "hook.py"
+        bridge.parent.mkdir(parents=True)
+        bridge.write_text(
+            "import json, sys\n"
+            "print(json.dumps([sys.argv[1], json.load(open(sys.argv[2]))['prompt']]))\n"
+        )
+        self.assertEqual(self.run_hook("UserPromptSubmit", client="codex", prompt="hi"), '["UserPromptSubmit", "hi"]')
+        self.assertEqual(self.posts[-1]["status"], "working")
+        self.assertNotIn("hi", self.posts[-1].values())
+        self.assertEqual(self.run_hook("UserPromptSubmit", prompt="hi"), "{}")
+
+        for body in ("print('partial'); raise SystemExit(1)", ""):
+            with self.subTest(bridge=body):
+                bridge.write_text(body)
+                self.assertEqual(self.run_hook("PostToolUse", client="codex"), "{}")
+                self.assertEqual(self.run_hook("Stop", client="codex"), '{"decision":""}')
+
     def test_antigravity_fully_idle_is_unchanged(self):
         self.run_hook("Stop", client="antigravity", fullyIdle=False)
         self.run_hook("Stop", client="antigravity", fullyIdle=True)
