@@ -574,6 +574,7 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 		sp.SpanID = sid
 		sp.StartNsDesc = startNsDesc(sp.StartNs)
 
+		setCostSource(&sp)
 		if sanitizeSpanPayloads(&sp, s.opts.MaxPayloadBytes) {
 			res.Redacted++
 		}

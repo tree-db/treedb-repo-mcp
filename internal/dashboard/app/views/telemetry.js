@@ -1403,7 +1403,7 @@ function renderTracesTab(ctx) {
         el('strong', { class: 'trace-kpi-val tabular' }, `${fmtTokens(roll.input_tokens)} / ${fmtTokens(roll.output_tokens)}`),
       ),
       el('div', { class: 'trace-kpi-item' },
-        el('span', { class: 'kpi-label' }, 'Cache Hit / Cost'),
+        el('span', { class: 'kpi-label' }, 'Cache Hit / Cost (incl. estimates)'),
         el('strong', { class: 'trace-kpi-val tabular', title: costTitle(roll.cost_usd) }, `${fmtPct(roll.cache_hit_pct)} · ${fmtCost(roll.cost_usd)}`),
       ),
     ));
@@ -1541,7 +1541,7 @@ function renderTracesTab(ctx) {
                 el('td', { class: 'num tabular' }, String(tr.span_count || 0)),
                 el('td', { class: 'num tabular' }, fmtTokens(totalTok)),
                 el('td', { class: 'num tabular' }, fmtDur(tr.duration_ms)),
-                el('td', { class: 'num tabular', title: costTitle(tr.cost_usd) }, fmtCost(tr.cost_usd)),
+                el('td', { class: 'num tabular', title: costTitle(tr.cost_usd, tr.cost_estimated) }, fmtCost(tr.cost_usd, tr.cost_estimated)),
                 el('td', null,
                   tr.status === 'error' || Number(tr.error_count || 0) > 0
                     ? el('span', { class: 'badge badge-danger' }, tr.error_type || `${tr.error_count || 1} err`)

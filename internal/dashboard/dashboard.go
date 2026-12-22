@@ -3214,6 +3214,7 @@ func (h *Handler) handleGetTraceTree(w http.ResponseWriter, r *http.Request, tra
 		"cache_read_tokens":   tree.CacheReadTokens,
 		"cache_create_tokens": tree.CacheCreateTokens,
 		"cost_usd":            tree.CostUSD,
+		"cost_estimated":      tree.CostEstimated,
 		"error_count":         tree.ErrorCount,
 		"has_cycles":          tree.HasCycles,
 	})

@@ -1217,6 +1217,8 @@ test('fmtCost shows a dash when no cost was reported', () => {
   }
   assert.equal(fmtCost(18.28), '$18.280');
   assert.equal(fmtCost(0.0042), '$0.0042');
+  assert.equal(fmtCost(1.23, true), '~$1.230');
+  assert.equal(fmtCost(0, true), '—');
 });
 
 test('Traces tab says when totals or the list are partial', async () => {
@@ -1487,8 +1489,8 @@ test('trace rows show their title, and internals are hidden until asked for', as
       calls.push(path);
       return path.startsWith('/api/traces?')
         ? { enabled: true, traces: [
-          { trace_id: 't-1', title: '<b>Search ranking</b>', root_op_name: 'chat' },
-          { trace_id: 't-2', root_op_name: 'chat' },
+          { trace_id: 't-1', title: '<b>Search ranking</b>', root_op_name: 'chat', cost_usd: 1.5, cost_estimated: true },
+          { trace_id: 't-2', root_op_name: 'chat', cost_usd: 2 },
           { trace_id: 't-3' },
         ] }
         : { enabled: true };
@@ -1498,6 +1500,9 @@ test('trace rows show their title, and internals are hidden until asked for', as
   await telemetryView.refresh(ctx);
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(ctx.root.querySelectorAll('[data-trace-id]').map((n) => n.textContent), ['Search ranking', 'chat', 't-3']);
+  const costs = ctx.root.querySelectorAll('td').filter((n) => /^~?\$/.test(n.textContent));
+  assert.deepEqual(costs.map((n) => n.textContent), ['~$1.500', '$2.000']);
+  assert.match(costs[0].getAttribute('title'), /Estimated/);
   const lists = () => calls.filter((p) => p.startsWith('/api/traces?'));
   assert.match(lists().at(-1), /include_internal=0/);
 

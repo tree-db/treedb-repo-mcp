@@ -167,6 +167,7 @@ type TraceSummary struct {
 	CacheReadTokens   int64    `json:"cache_read_tokens,omitempty"`
 	CacheCreateTokens int64    `json:"cache_create_tokens,omitempty"`
 	CostUSD           float64  `json:"cost_usd,omitempty"`
+	CostEstimated     bool     `json:"cost_estimated,omitempty"` // any part is estimated
 	Tools             []string `json:"tools,omitempty"`
 	// Internal marks client plumbing: no model, tokens, errors, chat or tool
 	// call in any matching span. It is never set for a text search, which sees
@@ -221,6 +222,7 @@ type TraceTree struct {
 	CacheReadTokens   int64       `json:"cache_read_tokens,omitempty"`
 	CacheCreateTokens int64       `json:"cache_create_tokens,omitempty"`
 	CostUSD           float64     `json:"cost_usd,omitempty"`
+	CostEstimated     bool        `json:"cost_estimated,omitempty"` // any part is estimated
 	ErrorCount        int         `json:"error_count,omitempty"`
 	HasCycles         bool        `json:"has_cycles,omitempty"`
 }
@@ -511,6 +513,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		acc.sum.CacheReadTokens += rec.CacheReadTokens
 		acc.sum.CacheCreateTokens += rec.CacheCreateTokens
 		acc.sum.CostUSD += rec.CostUSD
+		acc.sum.CostEstimated = acc.sum.CostEstimated || rec.CostSource == costEstimated
 		if rec.ToolName != "" {
 			if acc.toolSeen == nil {
 				acc.toolSeen = make(map[string]struct{}, 4)
@@ -948,6 +951,7 @@ func (s *TraceStore) readTraceTree(ctx context.Context, traceID string, scope *S
 		tree.CacheReadTokens += sp.CacheReadTokens
 		tree.CacheCreateTokens += sp.CacheCreateTokens
 		tree.CostUSD += sp.CostUSD
+		tree.CostEstimated = tree.CostEstimated || sp.CostSource == costEstimated
 		if strings.EqualFold(sp.Status, "error") || sp.ErrorType != "" {
 			tree.ErrorCount++
 		}
@@ -1630,6 +1634,8 @@ func decodeSpanMetadataWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte)
 			rec.CacheCreateTokens, err = jsoncodec.Int64(val, dt)
 		case "cost_usd":
 			rec.CostUSD, err = jsoncodec.Float64(val, dt)
+		case "cost_source":
+			rec.CostSource, err = jsoncodec.String(val, dt, scratch)
 		case "payload_truncated":
 			rec.PayloadTruncated, err = jsoncodec.Bool(val, dt)
 		case "payload_stripped":
