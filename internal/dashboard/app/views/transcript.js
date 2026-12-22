@@ -11,6 +11,7 @@ const MAX_STEPS = 200; // drawn at once, with those inside opened tool calls
 export const MAX_INNER_STEPS = 60; // drawn at once inside one tool call
 const MAX_OUTER_STEPS = MAX_STEPS - MAX_INNER_STEPS; // so that one call can always be open
 const CLIP = 6000;
+const MAX_ARGS = 200; // more than this are shown as one block of text
 
 const ROLE_NAMES = { user: 'User', agent: 'Agent', tool: 'Tool', result: 'Tool output', system: 'System', error: 'Error' };
 
@@ -136,10 +137,12 @@ export function stepText(role, span) {
   return stepParts(role, span).map((p) => (p.label ? `${p.label}:\n${prettyPayload(p.text)}` : p.text)).join('\n\n');
 }
 
-function renderArgs(el, text) {
+export function renderArgs(el, text) {
   let args = null;
   try { args = JSON.parse(text); } catch { /* shown as text below */ }
-  if (!args || typeof args !== 'object' || Array.isArray(args)) return el('pre', { class: 'json-pre' }, plainText(text));
+  if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length > MAX_ARGS) {
+    return el('pre', { class: 'json-pre' }, plainText(text));
+  }
   // One entry per argument keeps line breaks in commands and edits readable.
   return el('dl', { class: 'step-args' }, Object.entries(args).map(([key, value]) => [
     el('dt', null, key),
