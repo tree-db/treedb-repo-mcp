@@ -110,6 +110,11 @@ var ConservativeStopWords = []string{
 	"at", "it", "its", "an", "have", "has", "had", "will", "would",
 }
 
+type repoVectorPolicyStamp struct {
+	liveDocs    uint64
+	manifestGen uint64
+}
+
 // Store owns the TreeDB database handle, collection handles, and optional
 // embedder for one repository.
 type Store struct {
@@ -142,6 +147,7 @@ type Store struct {
 	nativeReachGen       atomic.Uint64
 	maintainMu           sync.Mutex
 	leafPackUnsupported  atomic.Bool
+	repoVectorHealthy    atomic.Pointer[repoVectorPolicyStamp]
 
 	RepoChunks    *collections.Collection
 	RepoSymbols   *collections.Collection
@@ -818,8 +824,14 @@ func (s *Store) InsertBatchWithVectors(col *collections.Collection, ids, retaine
 		return fmt.Errorf("store: InsertBatchWithVectors id/doc count mismatch (%d vs %d)", len(ids), len(retainedDocs))
 	}
 	if !s.HasEmbedder() {
+		if col != nil && col == s.RepoChunks {
+			s.InvalidateRepoVectorPolicyCache()
+		}
 		_, err := doccodec.InsertBatchJSON(col, ids, retainedDocs)
 		return err
+	}
+	if col != nil && col == s.RepoChunks {
+		s.InvalidateRepoVectorPolicyCache()
 	}
 	if len(vecs) == 0 {
 		// Lexical-first Stage 1 on a vector-enabled ColumnStore collection:
@@ -1893,6 +1905,54 @@ func (s *Store) ensureCollections() error {
 	return nil
 }
 
+// RepoChunksManifestGeneration returns the active ColumnStore manifest
+// generation for col, or 0 when column storage or an active manifest is absent.
+func RepoChunksManifestGeneration(col *collections.Collection) uint64 {
+	if col == nil {
+		return 0
+	}
+	cs := col.Meta().Options.ColumnStore
+	if cs == nil || !cs.Enabled || cs.ActiveManifest == nil {
+		return 0
+	}
+	return cs.ActiveManifest.Generation
+}
+
+// InvalidateRepoVectorPolicyCache clears the cached healthy status stamp for
+// RepoChunks so the next zero-delta SyncRepo/SyncRepoPaths checks VectorIndexStatus.
+func (s *Store) InvalidateRepoVectorPolicyCache() {
+	if s == nil {
+		return
+	}
+	s.repoVectorHealthy.Store(nil)
+}
+
+// MarkRepoVectorPolicyHealthy records that RepoChunks passed the vector rebuild
+// policy check at liveDocs and the current ColumnStore manifest generation.
+func (s *Store) MarkRepoVectorPolicyHealthy(liveDocs uint64) {
+	if s == nil || s.RepoChunks == nil {
+		return
+	}
+	s.repoVectorHealthy.Store(&repoVectorPolicyStamp{
+		liveDocs:    liveDocs,
+		manifestGen: RepoChunksManifestGeneration(s.RepoChunks),
+	})
+}
+
+// IsRepoVectorPolicyHealthy reports whether RepoChunks already passed the
+// vector rebuild policy check with the same liveDocs and manifest generation
+// and no intervening invalidation.
+func (s *Store) IsRepoVectorPolicyHealthy(liveDocs uint64) bool {
+	if s == nil || s.RepoChunks == nil {
+		return false
+	}
+	stamp := s.repoVectorHealthy.Load()
+	if stamp == nil {
+		return false
+	}
+	return stamp.liveDocs == liveDocs && stamp.manifestGen == RepoChunksManifestGeneration(s.RepoChunks)
+}
+
 // CollectionLiveDocsForVectorPolicy returns the live document count for col to
 // feed into ShouldRebuildVectorIndex. It prefers an exact ready non-fail-closed
 // TextIndexStatus count (setting definitelyEmpty=true only when TextIndexStatus
@@ -2033,13 +2093,17 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 	}
 	flushDur := time.Since(flushStart)
 	var (
-		gcCols      []*collections.Collection
-		rebuiltAny  bool
-		statusDur   time.Duration
-		rebuildDur  time.Duration
-		fallbackDur time.Duration
-		gcDur       time.Duration
-		reasons     []string
+		gcCols             []*collections.Collection
+		rebuiltAny         bool
+		statusDur          time.Duration
+		rebuildDur         time.Duration
+		fallbackDur        time.Duration
+		gcDur              time.Duration
+		reasons            []string
+		repoChunksChecked  bool
+		repoChunksRebuilt  bool
+		repoChunksLiveDocs uint64
+		repoChunksReason   string
 	)
 	emitLog := func(resErr error) {
 		if logf == nil {
@@ -2059,6 +2123,9 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 	}
 	for _, col := range cols {
 		if err := ctx.Err(); err != nil {
+			if col == s.RepoChunks {
+				s.InvalidateRepoVectorPolicyCache()
+			}
 			emitLog(err)
 			return err
 		}
@@ -2070,6 +2137,9 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 		// already short-circuit empty collections via TextIndexStatus, and gomap's
 		// per_granule_alpha quantized asset builder rejects 0-row scalar alpha parts.
 		if definitelyEmpty {
+			if col == s.RepoChunks {
+				s.InvalidateRepoVectorPolicyCache()
+			}
 			// Release any cached prepared search handles (O(1) no-op if empty) and,
 			// if a previously populated collection has an active column manifest,
 			// allow dry-run-gated ColumnAssetGC to reclaim superseded segments.
@@ -2094,8 +2164,17 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 			rebuiltAny = true
 		}
 		if err != nil {
+			if col == s.RepoChunks {
+				s.InvalidateRepoVectorPolicyCache()
+			}
 			emitLog(err)
 			return fmt.Errorf("rebuild vector index on %s: %w", col.Meta().Name, err)
+		}
+		if col == s.RepoChunks {
+			repoChunksChecked = true
+			repoChunksRebuilt = rebuilt
+			repoChunksLiveDocs = liveDocs
+			repoChunksReason = reason
 		}
 		if col.Meta().Options.ColumnStore != nil && col.Meta().Options.ColumnStore.Enabled {
 			if rebuilt {
@@ -2110,11 +2189,33 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 			}
 		}
 	}
+	updateRepoVectorHealthy := func() {
+		if !repoChunksChecked {
+			return
+		}
+		if strings.HasPrefix(repoChunksReason, "status_err(") || repoChunksReason == "empty_after_retry" {
+			s.InvalidateRepoVectorPolicyCache()
+			return
+		}
+		if repoChunksRebuilt {
+			if liveDocs, definitelyEmpty := CollectionLiveDocsForVectorPolicy(s.RepoChunks); !definitelyEmpty {
+				s.MarkRepoVectorPolicyHealthy(liveDocs)
+			} else {
+				s.InvalidateRepoVectorPolicyCache()
+			}
+			return
+		}
+		s.MarkRepoVectorPolicyHealthy(repoChunksLiveDocs)
+	}
 	if len(gcCols) == 0 {
+		updateRepoVectorHealthy()
 		emitLog(nil)
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
+		if repoChunksChecked {
+			s.InvalidateRepoVectorPolicyCache()
+		}
 		emitLog(err)
 		return err
 	}
@@ -2123,6 +2224,9 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 	// leaves at most one active graph generation on disk.
 	fallbackStart := time.Now()
 	if err := gcCols[0].AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		if repoChunksChecked {
+			s.InvalidateRepoVectorPolicyCache()
+		}
 		fallbackDur = time.Since(fallbackStart)
 		emitLog(err)
 		return fmt.Errorf("advance column asset durable fallback: %w", err)
@@ -2131,6 +2235,9 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 	gcStart := time.Now()
 	for _, col := range gcCols {
 		if err := ctx.Err(); err != nil {
+			if repoChunksChecked {
+				s.InvalidateRepoVectorPolicyCache()
+			}
 			gcDur = time.Since(gcStart)
 			emitLog(err)
 			return err
@@ -2139,17 +2246,24 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 		// quantized mmap views) before running ColumnAssetGC so stale generation
 		// assets are not pinned against reclamation.
 		if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+			if repoChunksChecked {
+				s.InvalidateRepoVectorPolicyCache()
+			}
 			gcDur = time.Since(gcStart)
 			emitLog(err)
 			return fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
 		}
 		if err := s.gcColumnAssets(ctx, col); err != nil {
+			if repoChunksChecked {
+				s.InvalidateRepoVectorPolicyCache()
+			}
 			gcDur = time.Since(gcStart)
 			emitLog(err)
 			return fmt.Errorf("column asset gc on %s: %w", col.Meta().Name, err)
 		}
 	}
 	gcDur = time.Since(gcStart)
+	updateRepoVectorHealthy()
 	emitLog(nil)
 	return nil
 }
