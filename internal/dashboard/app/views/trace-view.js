@@ -4,6 +4,12 @@
 import { costTitle, fmtCost, prettyPayload } from './telemetry-format.js';
 import { createSpanList, findSpans, hasChildren, timeWindow } from './trace-rows.js';
 
+// A cost of zero that the client reported is a fact. Without a source, zero means unknown.
+export function spanCost(span) {
+  if (span.cost_usd) return fmtCost(span.cost_usd, span.cost_source === 'estimated');
+  return span.cost_source === 'reported' ? '$0.00' : '';
+}
+
 // Span IDs worth jumping to, or null when nothing qualifies. "Slowest" looks only
 // at spans with no children, because a parent always outlasts the work inside it.
 export function findShortcuts(flat) {
@@ -61,7 +67,7 @@ function renderSpanInspector(ctx, listed, detail, { label, decision }) {
     { label: 'Status', value: span.status || 'ok' },
     { label: 'Duration', value: fmtDur(span.duration_ms) },
     { label: 'Tokens', value: (span.input_tokens || span.output_tokens) ? `${fmtTokens(span.input_tokens)} in / ${fmtTokens(span.output_tokens)} out` : '' },
-    { label: span.cost_source === 'estimated' ? 'Cost (estimate)' : 'Cost', value: span.cost_usd ? fmtCost(span.cost_usd, span.cost_source === 'estimated') : '' },
+    { label: span.cost_source === 'estimated' ? 'Cost (estimate)' : 'Cost', value: spanCost(span) },
   ];
 
   const blocksOf = (source) => [
