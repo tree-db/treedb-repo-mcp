@@ -222,7 +222,7 @@ function installFakeDOM() {
     }
 
     focus() { document.activeElement = this; }
-    getBoundingClientRect() { return { top: 0, bottom: 20 }; }
+    getBoundingClientRect() { return { top: 0, bottom: 20, left: 0, right: 40 }; }
     scrollIntoView() {}
     closest(selector) {
       let cur = this;
