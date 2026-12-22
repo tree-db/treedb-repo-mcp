@@ -12,12 +12,20 @@ export function shortWork(text, maxLen = 96) {
   return (sp >= Math.floor(maxLen * 0.6) ? cut.slice(0, sp) : cut) + '…';
 }
 
+// Session titles can hold raw prompt markup. Keep only the words a person wrote.
+export function cleanAgentTitle(text) {
+  return shortWork(String(text || '')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?(?:<\/ADDITIONAL_METADATA>|$)/gi, ' ')
+    .replace(/<\/?[a-z_][^<>]*>/gi, ' ')
+    .replace(/<\/?[a-z_][\w-]*$/i, ' '));
+}
+
 export function headlineForAgent(agent) {
   if (!agent || typeof agent !== 'object') return 'Agent';
   return (
     String(agent.lane || '').trim() ||
     shortWork(agent.current_work) ||
-    String(agent.display_name || '').trim() ||
+    cleanAgentTitle(agent.display_name) ||
     String(agent.agent_id || '').trim() ||
     'Agent'
   );
@@ -32,14 +40,24 @@ export function shortModel(model) {
     .replace(/-\d{8}$/, '');
 }
 
-export function formatTransportBadge(agent) {
+function transportName(agent) {
   const transports = Array.isArray(agent?.push_transports)
     ? agent.push_transports.map((t) => String(t || '').toLowerCase())
     : [];
   if (agent?.watch_connected || transports.includes('watch')) return 'live · watch';
   if (agent?.push_connected || transports.includes('sse') || agent?.delivery_channel === 'live_push') return 'live · sse';
-  if (agent?.delivery_channel === 'piggyback') return 'piggyback';
   return 'piggyback';
+}
+
+export function formatTransportBadge(agent) {
+  return transportName(agent).startsWith('live') ? 'Live' : 'On next call';
+}
+
+function transportTitle(agent) {
+  const name = transportName(agent);
+  return name.startsWith('live')
+    ? `Messages reach this agent right away (${name})`
+    : `Messages arrive with this agent's next tool call (${name})`;
 }
 
 export function hasFollowUps(agent) {
@@ -193,6 +211,7 @@ export function matchesAgentSearch(agent, query) {
     cls.bucket,
     cls.label,
     transport,
+    transportName(agent),
     ...(Array.isArray(agent.next_steps) ? agent.next_steps : []),
   ];
   const hay = fields.filter(Boolean).join(' ').toLowerCase();
@@ -586,8 +605,13 @@ function renderAgentCard(ctx, node) {
       : `${agent.active_lease_count} lease${agent.active_lease_count === 1 ? '' : 's'}`;
     metaItems.push(makeBadge(ctx.ui, leaseLabel, stale > 0 ? 'warn' : ''));
   }
-  const transportTone = transport.startsWith('live') ? 'ok' : '';
-  metaItems.push(makeBadge(ctx.ui, transport, transportTone));
+  metaItems.push(el('span', {
+    class: transport === 'Live' ? 'badge badge-ok' : 'badge',
+    title: transportTitle(agent),
+  }, transport));
+  if (agent.last_tool) {
+    metaItems.push(el('span', { class: 'meta-item mono', title: 'Last tool used' }, `Last: ${agent.last_tool}`));
+  }
   if (agent.last_seen_at || agent.last_seen_iso) {
     const ts = agent.last_seen_at || agent.last_seen_iso;
     metaItems.push(

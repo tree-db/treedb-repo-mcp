@@ -11,6 +11,7 @@ import agentsView, {
   buildLiveAgentsURL,
   classifyAgent,
   filterCheckpoints,
+  cleanAgentTitle,
   formatTransportBadge,
   headlineForAgent,
   matchesAgentSearch,
@@ -361,9 +362,18 @@ test('classifyAgent, headlineForAgent, shortModel, and formatTransportBadge deri
   assert.equal(shortModel('claude-sonnet-4-5-20250929'), 'sonnet-4-5');
   assert.equal(shortModel('gpt-5.4'), 'gpt-5.4');
 
-  assert.equal(formatTransportBadge({ watch_connected: true }), 'live · watch');
-  assert.equal(formatTransportBadge({ push_connected: true, push_transports: ['sse'] }), 'live · sse');
-  assert.equal(formatTransportBadge({ delivery_channel: 'piggyback' }), 'piggyback');
+  assert.equal(formatTransportBadge({ watch_connected: true }), 'Live');
+  assert.equal(formatTransportBadge({ push_connected: true, push_transports: ['sse'] }), 'Live');
+  assert.equal(formatTransportBadge({ delivery_channel: 'piggyback' }), 'On next call');
+  assert.equal(formatTransportBadge({}), 'On next call');
+});
+
+test('cleanAgentTitle removes prompt markup and headlineForAgent falls back to the agent ID', () => {
+  assert.equal(cleanAgentTitle('<USER_REQUEST> hi </USER_REQUEST> <ADDITIONAL_METADATA> The cur…'), 'hi');
+  assert.equal(cleanAgentTitle('<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA> Fix the <b>cache</b>'), 'Fix the cache');
+  assert.equal(cleanAgentTitle('Keep a < b and 3 > 2'), 'Keep a < b and 3 > 2');
+  assert.equal(cleanAgentTitle('Fix cache <ADDITIONAL_META'), 'Fix cache');
+  assert.equal(headlineForAgent({ display_name: '<ADDITIONAL_METADATA> only metadata', agent_id: 'a1' }), 'a1');
 });
 
 test('buildAgentTree nests active subagents under parent and prevents duplicate top-level cards', () => {
@@ -419,10 +429,12 @@ test('matchesAgentSearch covers all required agent fields and derived states', (
   for (const term of [
     'worker-469', 'Dash Worker', 'treedb-repo-mcp', 'Wave 3A', 'Building agents',
     'structured measurements', 'PR #480', '#469', 'feat/dash-d4', 'host185',
-    'sonnet', 'implementer', 'working', 'watch',
+    'sonnet', 'implementer', 'working', 'watch', 'live',
   ]) {
     assert.equal(matchesAgentSearch(agent, term), true, `expected match for ${term}`);
   }
+  assert.equal(matchesAgentSearch({ agent_id: 'a1' }, 'piggyback'), true);
+  assert.equal(matchesAgentSearch({ agent_id: 'a1', push_connected: true }, 'sse'), true);
   assert.equal(matchesAgentSearch(agent, 'nonexistent-xyz'), false);
 });
 
@@ -453,6 +465,7 @@ test('Live Fleet first paint fetches ONLY /api/agents?view=now&limit=300 and ren
         model: 'gpt-5.4',
         status: 'working',
         watch_connected: true,
+        last_tool: 'search_code',
         active_lease_count: 2,
         stale_lease_count: 1,
         token_total: 1500000,
@@ -496,7 +509,8 @@ test('Live Fleet first paint fetches ONLY /api/agents?view=now&limit=300 and ren
     assert.match(text, /87% cache/);
     assert.match(text, /1\.5M/);
     assert.match(text, /2 leases/);
-    assert.match(text, /live · watch/);
+    assert.match(text, /Live/);
+    assert.match(text, /Last: search_code/);
     assert.match(text, /1 active subagent/);
 
     // Noisy labels must NOT appear in inline card metadata
