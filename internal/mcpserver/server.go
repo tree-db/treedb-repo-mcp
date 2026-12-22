@@ -369,6 +369,8 @@ type requestAgentMeta struct {
 	Harness            string
 	UserAgent          string
 	Model              string
+	TraceID            string
+	ParentSpanID       string
 	BindSeq            uint64
 }
 
@@ -850,20 +852,21 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args jsoncodec.R
 	}
 	elapsed := time.Since(start)
 	s.maybeLogSlowMCP(name, args, res, elapsed)
-	s.recordToolTelemetry(ctx, name, args, res, elapsed)
+	s.recordToolTelemetry(ctx, name, args, res, start, elapsed)
 	s.attachPiggybackMessages(ctx, name, args, &res)
 	return res
 }
 
-func (s *Server) recordToolTelemetry(ctx context.Context, name string, args jsoncodec.RawMessage, res toolCallResult, dur time.Duration) {
-	if s.dynCtrl == nil {
-		return
-	}
-	cs := s.dynCtrl.ControlStore()
-	if cs == nil {
-		return
-	}
+func (s *Server) recordToolTelemetry(ctx context.Context, name string, args jsoncodec.RawMessage, res toolCallResult, start time.Time, dur time.Duration) {
 	reqMeta := agentMetaFromContext(ctx)
+	var cs *telemetry.ControlStore
+	if s.dynCtrl != nil {
+		cs = s.dynCtrl.ControlStore()
+	}
+	ts := s.activeTraceStore()
+	if cs == nil && (ts == nil || reqMeta.TraceID == "") {
+		return
+	}
 	meta := reqMeta
 	mcpSess := mcpSessionIDFromContext(ctx)
 	var bound requestAgentMeta
@@ -996,36 +999,147 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 	}
 
 	reqBytes := len(args)
-	_ = cs.RecordEvent(telemetry.EventInput{
-		Tool:               name,
-		Repo:               repo,
-		Repos:              canonRepos,
-		AgentID:            agentID,
-		SessionID:          sessionID,
-		TransportSessionID: transportSess,
-		Host:               host,
-		ClientName:         meta.ClientName,
-		ClientVersion:      meta.ClientVersion,
-		Harness:            harness,
-		UserAgent:          meta.UserAgent,
-		Model:              model,
-		Mode:               actualMode,
-		QueryPreview:       queryPreview,
-		ArgsSanitized:      telemetry.SanitizeJSONPayload(args, 768),
-		ResponsePreview:    telemetry.SanitizeTextPreview(respText, 512),
-		RequestBytes:       reqBytes,
-		ResponseBytes:      respBytes,
-		EstReqTokens:       telemetry.EstimateTokens(reqBytes),
-		EstRespTokens:      telemetry.EstimateTokens(respBytes),
-		LatencyMs:          dur.Milliseconds(),
-		Hits:               hits,
-		ZeroHits:           isSearchTool && !res.IsError && hits == 0,
-		Truncated:          truncated,
-		FallbackNote:       fallbackNote,
-		IsError:            res.IsError,
-		ErrorType:          telemetry.ClassifyErrorType(errMsg),
-		ErrorMsg:           errMsg,
-	})
+	if cs != nil {
+		_ = cs.RecordEvent(telemetry.EventInput{
+			Tool:               name,
+			Repo:               repo,
+			Repos:              canonRepos,
+			AgentID:            agentID,
+			SessionID:          sessionID,
+			TransportSessionID: transportSess,
+			Host:               host,
+			ClientName:         meta.ClientName,
+			ClientVersion:      meta.ClientVersion,
+			Harness:            harness,
+			UserAgent:          meta.UserAgent,
+			Model:              model,
+			Mode:               actualMode,
+			QueryPreview:       queryPreview,
+			ArgsSanitized:      telemetry.SanitizeJSONPayload(args, 768),
+			ResponsePreview:    telemetry.SanitizeTextPreview(respText, 512),
+			RequestBytes:       reqBytes,
+			ResponseBytes:      respBytes,
+			EstReqTokens:       telemetry.EstimateTokens(reqBytes),
+			EstRespTokens:      telemetry.EstimateTokens(respBytes),
+			LatencyMs:          dur.Milliseconds(),
+			Hits:               hits,
+			ZeroHits:           isSearchTool && !res.IsError && hits == 0,
+			Truncated:          truncated,
+			FallbackNote:       fallbackNote,
+			IsError:            res.IsError,
+			ErrorType:          telemetry.ClassifyErrorType(errMsg),
+			ErrorMsg:           errMsg,
+		})
+	}
+	if reqMeta.TraceID != "" && ts != nil {
+		startNs := start.UTC().UnixNano()
+		if startNs <= 0 {
+			startNs = time.Now().UTC().UnixNano() - dur.Nanoseconds()
+		}
+		status := "ok"
+		errType := ""
+		if res.IsError {
+			status = "error"
+			errType = telemetry.ClassifyErrorType(errMsg)
+		}
+		var spanIDBytes [8]byte
+		_, _ = rand.Read(spanIDBytes[:])
+		spanID := hex.EncodeToString(spanIDBytes[:])
+		wCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		_, _ = ts.WriteSpans(wCtx, []traces.SpanRecord{{
+			TraceID:        reqMeta.TraceID,
+			SpanID:         spanID,
+			ParentSpanID:   reqMeta.ParentSpanID,
+			SessionID:      sessionID,
+			AgentID:        agentID,
+			Client:         "treedb-mcp",
+			Host:           host,
+			Repo:           repo,
+			OpName:         "execute_tool",
+			Model:          model,
+			ToolName:       name,
+			Status:         status,
+			ErrorType:      errType,
+			StartNs:        startNs,
+			DurationMs:     dur.Milliseconds(),
+			ToolArgsJSON:   telemetry.SanitizeJSONPayload(args, 4096),
+			ToolResultText: telemetry.SanitizeTextPreview(respText, 4096),
+			ErrorMessage:   errMsg,
+		}})
+		cancel()
+	}
+}
+
+func isValidNonZeroHexID(s string, wantLen int) bool {
+	if len(s) != wantLen {
+		return false
+	}
+	allZero := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+		if !isHex {
+			return false
+		}
+		if c != '0' {
+			allZero = false
+		}
+	}
+	return !allZero
+}
+
+func isLowerHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseTraceparentHeader(raw string) (traceID, parentSpanID string, ok bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "", "", false
+	}
+	parts := strings.Split(s, "-")
+	if len(parts) < 4 {
+		return "", "", false
+	}
+	ver, tid, pid, flags := parts[0], parts[1], parts[2], parts[3]
+	if len(ver) != 2 || !isLowerHex(ver) || ver == "ff" {
+		return "", "", false
+	}
+	if ver == "00" && len(parts) != 4 {
+		return "", "", false
+	}
+	if !isValidNonZeroHexID(tid, 32) || !isValidNonZeroHexID(pid, 16) {
+		return "", "", false
+	}
+	if len(flags) != 2 || !isLowerHex(flags) {
+		return "", "", false
+	}
+	return tid, pid, true
+}
+
+func parseIncomingTraceCorrelation(rawTraceID, rawTraceparent string) (traceID, parentSpanID string) {
+	explicit := strings.ToLower(strings.TrimSpace(rawTraceID))
+	tpTrace, tpParent, tpOK := parseTraceparentHeader(rawTraceparent)
+	if isValidNonZeroHexID(explicit, 32) {
+		traceID = explicit
+		if tpOK && tpTrace == explicit {
+			parentSpanID = tpParent
+		}
+		return traceID, parentSpanID
+	}
+	if tpOK {
+		return tpTrace, tpParent
+	}
+	return "", ""
 }
 
 func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsoncodec.RawMessage) toolCallResult {
@@ -3244,7 +3358,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, X-Agent-Id, X-Session-Id, X-Conversation-Id, X-Agent-Host, X-Client-Name, X-Client-Version, X-Harness, X-Model, X-TreeDB-Code-Only, X-TreeDB-Profile")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, X-Agent-Id, X-Session-Id, X-Conversation-Id, X-Agent-Host, X-Client-Name, X-Client-Version, X-Harness, X-Model, X-TreeDB-Code-Only, X-TreeDB-Profile, X-TreeDB-Trace-ID, traceparent")
 		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -3323,6 +3437,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ua := strings.TrimSpace(r.Header.Get("User-Agent"))
 	harness := strings.TrimSpace(r.Header.Get("X-Harness"))
 	model := strings.TrimSpace(r.Header.Get("X-Model"))
+	traceID, parentSpanID := parseIncomingTraceCorrelation(r.Header.Get("X-TreeDB-Trace-ID"), r.Header.Get("traceparent"))
 	meta := requestAgentMeta{
 		AgentID:            aid,
 		SessionID:          sid,
@@ -3333,6 +3448,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Harness:            harness,
 		UserAgent:          ua,
 		Model:              model,
+		TraceID:            traceID,
+		ParentSpanID:       parentSpanID,
 	}
 	reqCtx = context.WithValue(reqCtx, reqMetaContextKey{}, meta)
 	if mcpSess != "" {

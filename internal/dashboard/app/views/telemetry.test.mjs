@@ -1128,3 +1128,37 @@ test('Call Log renders honest bounded-list caption when all 100 rows are reveale
 
   telemetryView.unmount(ctx);
 });
+
+test('Traces subview auto-loads trace waterfall when trace_id deep-link param is present', async () => {
+  const tid = '0123456789abcdef0123456789abcdef';
+  const calls = [];
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: tid } },
+    responder: (path) => {
+      calls.push(path);
+      if (path.startsWith('/api/traces/rollups')) return { total_spans: 0 };
+      if (path === `/api/traces/${tid}`) {
+        return {
+          trace_id: tid,
+          roots: [
+            {
+              span: { span_id: 'sp-root', trace_id: tid, op_name: 'chat', duration_ms: 100, status: 'ok' },
+              children: [],
+            },
+          ],
+        };
+      }
+      if (path.startsWith('/api/traces')) return { traces: [] };
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.ok(calls.includes(`/api/traces/${tid}`), `expected /api/traces/${tid} fetch, got ${calls.join(', ')}`);
+  assert.equal(ctx.root.querySelectorAll('[data-span-id="sp-root"]').length, 1);
+
+  telemetryView.unmount(ctx);
+});

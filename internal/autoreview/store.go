@@ -75,9 +75,15 @@ type ReviewRecord struct {
 	Mode            string          `json:"mode,omitempty"`
 	Status          string          `json:"status"`
 	Runner          string          `json:"runner,omitempty"`
+	Provider        string          `json:"provider,omitempty"`
 	Model           string          `json:"model,omitempty"`
+	Effort          string          `json:"effort,omitempty"`
+	FollowupRounds  int             `json:"followup_rounds,omitempty"`
+	Turns           int             `json:"turns,omitempty"`
+	ToolCalls       int             `json:"tool_calls,omitempty"`
 	FindingsCount   int             `json:"findings_count,omitempty"`
 	InlineCount     int             `json:"inline_count,omitempty"`
+	RemovedCount    int             `json:"removed_count,omitempty"`
 	Findings        []ReviewFinding `json:"findings,omitempty"`
 	Summary         string          `json:"summary,omitempty"`
 	ReportMarkdown  string          `json:"report_markdown,omitempty"`
@@ -86,7 +92,10 @@ type ReviewRecord struct {
 	GitHubCommentID int64           `json:"github_comment_id,omitempty"`
 	InputTokens     int64           `json:"input_tokens,omitempty"`
 	OutputTokens    int64           `json:"output_tokens,omitempty"`
+	CacheReadTokens int64           `json:"cache_read_tokens,omitempty"`
+	ReasoningTokens int64           `json:"reasoning_tokens,omitempty"`
 	DurationMs      int64           `json:"duration_ms,omitempty"`
+	TraceID         string          `json:"trace_id,omitempty"`
 	Error           string          `json:"error,omitempty"`
 	StaleReclaimed  bool            `json:"stale_reclaimed,omitempty"`
 	RetryCount      int             `json:"retry_count,omitempty"`
@@ -107,7 +116,10 @@ type ClaimOptions struct {
 	PRURL            string
 	Mode             string
 	Runner           string
+	Provider         string
 	Model            string
+	Effort           string
+	TraceID          string
 	Timeout          time.Duration // defaults to config.DefaultAutoReviewTimeout (8m) if <= 0
 	Now              time.Time     // defaults to current UTC time if zero
 	AllowRetryFailed bool
@@ -126,9 +138,15 @@ type ResultUpdate struct {
 	Status          string
 	Mode            string
 	Runner          string
+	Provider        string
 	Model           string
+	Effort          string
+	FollowupRounds  int
+	Turns           int
+	ToolCalls       int
 	FindingsCount   int
 	InlineCount     int
+	RemovedCount    int
 	Findings        []ReviewFinding
 	Summary         string
 	ReportMarkdown  string
@@ -137,7 +155,10 @@ type ResultUpdate struct {
 	GitHubCommentID int64
 	InputTokens     int64
 	OutputTokens    int64
+	CacheReadTokens int64
+	ReasoningTokens int64
 	DurationMs      int64
+	TraceID         string
 	Error           string
 	StaleReclaimed  bool
 	RetryCount      int
@@ -670,9 +691,29 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 			if r := strings.ToLower(strings.TrimSpace(opts.Runner)); r != "" {
 				existing.Runner = r
 			}
+			existing.Provider = strings.TrimSpace(opts.Provider)
 			if mdl := strings.TrimSpace(opts.Model); mdl != "" {
 				existing.Model = mdl
 			}
+			existing.Effort = strings.ToLower(strings.TrimSpace(opts.Effort))
+			existing.TraceID = strings.ToLower(strings.TrimSpace(opts.TraceID))
+			existing.FollowupRounds = 0
+			existing.Turns = 0
+			existing.ToolCalls = 0
+			existing.FindingsCount = 0
+			existing.InlineCount = 0
+			existing.RemovedCount = 0
+			existing.Findings = nil
+			existing.Summary = ""
+			existing.ReportMarkdown = ""
+			existing.PostedURL = ""
+			existing.GitHubReviewID = 0
+			existing.GitHubCommentID = 0
+			existing.InputTokens = 0
+			existing.OutputTokens = 0
+			existing.CacheReadTokens = 0
+			existing.ReasoningTokens = 0
+			existing.DurationMs = 0
 			existing.Error = ""
 			existing.RetryAfter = 0
 			existing.StaleReclaimed = false
@@ -738,7 +779,10 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 				Mode:         strings.ToLower(strings.TrimSpace(opts.Mode)),
 				Status:       StatusRunning,
 				Runner:       strings.ToLower(strings.TrimSpace(opts.Runner)),
+				Provider:     strings.TrimSpace(opts.Provider),
 				Model:        strings.TrimSpace(opts.Model),
+				Effort:       strings.ToLower(strings.TrimSpace(opts.Effort)),
+				TraceID:      strings.ToLower(strings.TrimSpace(opts.TraceID)),
 				CreatedAt:    nowUnix,
 				CreatedAtISO: nowISO,
 				UpdatedAt:    nowUnix,
@@ -891,9 +935,24 @@ func (s *Store) MarkResult(id string, update ResultUpdate) (ReviewRecord, error)
 		if r := strings.ToLower(strings.TrimSpace(update.Runner)); r != "" {
 			rec.Runner = r
 		}
+		if p := strings.TrimSpace(update.Provider); p != "" {
+			rec.Provider = p
+		}
 		if m := strings.TrimSpace(update.Model); m != "" {
 			rec.Model = m
 		}
+		if eff := strings.ToLower(strings.TrimSpace(update.Effort)); eff != "" {
+			rec.Effort = eff
+		}
+		if status != StatusRunning {
+			rec.TraceID = strings.ToLower(strings.TrimSpace(update.TraceID))
+		} else if tid := strings.ToLower(strings.TrimSpace(update.TraceID)); tid != "" {
+			rec.TraceID = tid
+		}
+		rec.FollowupRounds = update.FollowupRounds
+		rec.Turns = update.Turns
+		rec.ToolCalls = update.ToolCalls
+		rec.RemovedCount = update.RemovedCount
 		rec.Findings = append([]ReviewFinding(nil), update.Findings...)
 		rec.FindingsCount = update.FindingsCount
 		if rec.FindingsCount == 0 && len(rec.Findings) > 0 {
@@ -907,6 +966,8 @@ func (s *Store) MarkResult(id string, update ResultUpdate) (ReviewRecord, error)
 		rec.GitHubCommentID = update.GitHubCommentID
 		rec.InputTokens = update.InputTokens
 		rec.OutputTokens = update.OutputTokens
+		rec.CacheReadTokens = update.CacheReadTokens
+		rec.ReasoningTokens = update.ReasoningTokens
 		rec.DurationMs = update.DurationMs
 		rec.Error = update.Error
 		rec.StaleReclaimed = update.StaleReclaimed
@@ -1110,6 +1171,291 @@ func (s *Store) List(filter ListFilter) ([]ReviewRecord, error) {
 		out[i] = items[i].rec
 	}
 	return out, nil
+}
+
+// ReviewCounts aggregates status counts across matching auto-review records.
+type ReviewCounts struct {
+	Total         int `json:"total"`
+	Running       int `json:"running"`
+	Shadow        int `json:"shadow"`
+	DryRun        int `json:"dry_run"`
+	Completed     int `json:"completed"`
+	Skipped       int `json:"skipped"`
+	Failed        int `json:"failed"`
+	TotalFindings int `json:"total_findings"`
+}
+
+// RunnerModelRollup aggregates reliability, finding yield, and token usage
+// for one (runner, provider, model, effort) combination.
+type RunnerModelRollup struct {
+	Runner               string  `json:"runner"`
+	Provider             string  `json:"provider,omitempty"`
+	Model                string  `json:"model,omitempty"`
+	Effort               string  `json:"effort,omitempty"`
+	Total                int     `json:"total"`
+	Running              int     `json:"running"`
+	Completed            int     `json:"completed"`
+	Shadow               int     `json:"shadow"`
+	DryRun               int     `json:"dry_run"`
+	Skipped              int     `json:"skipped"`
+	Failed               int     `json:"failed"`
+	Succeeded            int     `json:"succeeded"`
+	SuccessRate          float64 `json:"success_rate"`
+	UniquePRs            int     `json:"unique_prs"`
+	TotalFindings        int     `json:"total_findings"`
+	FindingsPerPR        float64 `json:"findings_per_pr"`
+	TotalRemoved         int     `json:"total_removed"`
+	TotalTurns           int     `json:"total_turns"`
+	TotalToolCalls       int     `json:"total_tool_calls"`
+	TotalFollowupRounds  int     `json:"total_followup_rounds"`
+	TotalInputTokens     int64   `json:"total_input_tokens"`
+	TotalOutputTokens    int64   `json:"total_output_tokens"`
+	TotalCacheReadTokens int64   `json:"total_cache_read_tokens"`
+	TotalReasoningTokens int64   `json:"total_reasoning_tokens"`
+	AvgDurationMs        int64   `json:"avg_duration_ms"`
+}
+
+// ReviewSummary holds uncapped global counts and per-(runner,provider,model,effort)
+// rollups computed over all records matching a ListFilter.
+type ReviewSummary struct {
+	Counts        ReviewCounts        `json:"counts"`
+	ByRunnerModel []RunnerModelRollup `json:"by_runner_model"`
+}
+
+// Summarize computes uncapped counts and per-runner/per-model rollups across
+// all matching ReviewRecords (ignoring filter.Limit).
+func (s *Store) Summarize(filter ListFilter) (ReviewSummary, error) {
+	if s == nil {
+		return ReviewSummary{}, ErrStoreClosed
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.mgrMu != nil {
+		s.mgrMu.RLock()
+		defer s.mgrMu.RUnlock()
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return ReviewSummary{}, ErrStoreClosed
+	}
+
+	wantRepoRaw := strings.TrimSpace(filter.Repo)
+	wantRepo := NormalizeRepoPattern(wantRepoRaw)
+	if wantRepoRaw != "" && wantRepo == "" {
+		return ReviewSummary{}, fmt.Errorf("autoreview: invalid repo filter %q", filter.Repo)
+	}
+	wantStatus := strings.ToLower(strings.TrimSpace(filter.Status))
+	wantSHA := strings.ToLower(strings.TrimSpace(filter.HeadSHA))
+
+	matches := func(rec ReviewRecord) bool {
+		if wantRepo != "" && NormalizeRepoPattern(rec.Repo) != wantRepo {
+			return false
+		}
+		if filter.PRNumber > 0 && rec.PRNumber != filter.PRNumber {
+			return false
+		}
+		if wantSHA != "" && strings.ToLower(strings.TrimSpace(rec.HeadSHA)) != wantSHA {
+			return false
+		}
+		if wantStatus != "" && strings.ToLower(strings.TrimSpace(rec.Status)) != wantStatus {
+			return false
+		}
+		if filter.SinceUnix > 0 && rec.CreatedAt < filter.SinceUnix {
+			return false
+		}
+		return true
+	}
+
+	type rollupKey struct {
+		runner, provider, model, effort string
+	}
+	type prKey struct {
+		repo string
+		pr   int
+	}
+	type rollupAcc struct {
+		rollup   RunnerModelRollup
+		prs      map[prKey]struct{}
+		durSum   int64
+		durCount int64
+	}
+
+	var counts ReviewCounts
+	groups := make(map[rollupKey]*rollupAcc)
+
+	consume := func(rec ReviewRecord) {
+		if !matches(rec) {
+			return
+		}
+		counts.Total++
+		counts.TotalFindings += rec.FindingsCount
+		switch rec.Status {
+		case StatusRunning:
+			counts.Running++
+		case StatusShadow:
+			counts.Shadow++
+		case StatusDryRun:
+			counts.DryRun++
+		case StatusCompleted:
+			counts.Completed++
+		case StatusSkipped, StatusSkippedAlreadyPosted:
+			counts.Skipped++
+		case StatusFailed:
+			counts.Failed++
+		}
+
+		rk := rollupKey{
+			runner:   strings.ToLower(strings.TrimSpace(rec.Runner)),
+			provider: strings.TrimSpace(rec.Provider),
+			model:    strings.TrimSpace(rec.Model),
+			effort:   strings.ToLower(strings.TrimSpace(rec.Effort)),
+		}
+		acc, ok := groups[rk]
+		if !ok {
+			acc = &rollupAcc{
+				rollup: RunnerModelRollup{
+					Runner:   rk.runner,
+					Provider: rk.provider,
+					Model:    rk.model,
+					Effort:   rk.effort,
+				},
+				prs: make(map[prKey]struct{}),
+			}
+			groups[rk] = acc
+		}
+		r := &acc.rollup
+		r.Total++
+		r.TotalFindings += rec.FindingsCount
+		r.TotalRemoved += rec.RemovedCount
+		r.TotalTurns += rec.Turns
+		r.TotalToolCalls += rec.ToolCalls
+		r.TotalFollowupRounds += rec.FollowupRounds
+		r.TotalInputTokens += rec.InputTokens
+		r.TotalOutputTokens += rec.OutputTokens
+		r.TotalCacheReadTokens += rec.CacheReadTokens
+		r.TotalReasoningTokens += rec.ReasoningTokens
+		if rec.PRNumber > 0 {
+			acc.prs[prKey{repo: NormalizeRepoPattern(rec.Repo), pr: rec.PRNumber}] = struct{}{}
+		}
+		if rec.DurationMs > 0 {
+			acc.durSum += rec.DurationMs
+			acc.durCount++
+		}
+		switch rec.Status {
+		case StatusRunning:
+			r.Running++
+		case StatusCompleted:
+			r.Completed++
+			r.Succeeded++
+		case StatusShadow:
+			r.Shadow++
+			r.Succeeded++
+		case StatusDryRun:
+			r.DryRun++
+			r.Succeeded++
+		case StatusSkipped, StatusSkippedAlreadyPosted:
+			r.Skipped++
+		case StatusFailed:
+			r.Failed++
+		}
+	}
+
+	var idSets [][][]byte
+	if wantRepo != "" {
+		if ids, err := s.reviewsCol.FindByIndexValue("repo", wantRepo); err == nil {
+			idSets = append(idSets, ids)
+		}
+	}
+	if wantStatus != "" {
+		if ids, err := s.reviewsCol.FindByIndexValue("status", wantStatus); err == nil {
+			idSets = append(idSets, ids)
+		}
+	}
+	if filter.SinceUnix > 0 {
+		if ids, _, err := s.reviewsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: filter.SinceUnix, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+		}); err == nil {
+			idSets = append(idSets, ids)
+		}
+	}
+
+	if len(idSets) > 0 {
+		candidateIDs := intersectIDs(idSets)
+		if len(candidateIDs) > 0 {
+			reader, err := doccodec.NewReader(s.reviewsCol)
+			if err != nil {
+				return ReviewSummary{}, fmt.Errorf("autoreview: open reader: %w", err)
+			}
+			defer func() { _ = reader.Close() }()
+			var buf []byte
+			for _, id := range candidateIDs {
+				raw, nextBuf, found, gErr := reader.GetIntoJSON(id, buf)
+				buf = nextBuf
+				if gErr != nil {
+					if errors.Is(gErr, collections.ErrNotFound) {
+						continue
+					}
+					return ReviewSummary{}, fmt.Errorf("autoreview: read record %q: %w", string(id), gErr)
+				}
+				if !found || len(raw) == 0 {
+					continue
+				}
+				var rec ReviewRecord
+				if dErr := decodeReviewRecordJSON(raw, &rec); dErr != nil {
+					return ReviewSummary{}, fmt.Errorf("autoreview: decode record %q: %w", string(id), dErr)
+				}
+				consume(rec)
+			}
+		}
+	} else {
+		if err := doccodec.ForEachJSON(s.reviewsCol, 4096, func(id, raw []byte) error {
+			var rec ReviewRecord
+			if dErr := decodeReviewRecordJSON(raw, &rec); dErr != nil {
+				return fmt.Errorf("autoreview: decode record %q: %w", string(id), dErr)
+			}
+			consume(rec)
+			return nil
+		}); err != nil {
+			return ReviewSummary{}, fmt.Errorf("autoreview: scan records: %w", err)
+		}
+	}
+
+	rollups := make([]RunnerModelRollup, 0, len(groups))
+	for _, acc := range groups {
+		r := acc.rollup
+		r.UniquePRs = len(acc.prs)
+		if denom := r.Succeeded + r.Failed; denom > 0 {
+			r.SuccessRate = float64(r.Succeeded) / float64(denom)
+		}
+		if r.UniquePRs > 0 {
+			r.FindingsPerPR = float64(r.TotalFindings) / float64(r.UniquePRs)
+		}
+		if acc.durCount > 0 {
+			r.AvgDurationMs = acc.durSum / acc.durCount
+		}
+		rollups = append(rollups, r)
+	}
+	sort.Slice(rollups, func(i, j int) bool {
+		if rollups[i].Total != rollups[j].Total {
+			return rollups[i].Total > rollups[j].Total
+		}
+		if rollups[i].Runner != rollups[j].Runner {
+			return rollups[i].Runner < rollups[j].Runner
+		}
+		if rollups[i].Provider != rollups[j].Provider {
+			return rollups[i].Provider < rollups[j].Provider
+		}
+		if rollups[i].Model != rollups[j].Model {
+			return rollups[i].Model < rollups[j].Model
+		}
+		return rollups[i].Effort < rollups[j].Effort
+	})
+	return ReviewSummary{
+		Counts:        counts,
+		ByRunnerModel: rollups,
+	}, nil
 }
 
 // EnsureSkipBefore persists a single auto_review_meta watermark record on first
@@ -1424,12 +1770,24 @@ func decodeReviewRecordJSON(data []byte, out *ReviewRecord) error {
 			out.Status, err = jsoncodec.String(val, dt, &scratch)
 		case "runner":
 			out.Runner, err = jsoncodec.String(val, dt, &scratch)
+		case "provider":
+			out.Provider, err = jsoncodec.String(val, dt, &scratch)
 		case "model":
 			out.Model, err = jsoncodec.String(val, dt, &scratch)
+		case "effort":
+			out.Effort, err = jsoncodec.String(val, dt, &scratch)
+		case "followup_rounds":
+			out.FollowupRounds, err = jsoncodec.Int(val, dt)
+		case "turns":
+			out.Turns, err = jsoncodec.Int(val, dt)
+		case "tool_calls":
+			out.ToolCalls, err = jsoncodec.Int(val, dt)
 		case "findings_count":
 			out.FindingsCount, err = jsoncodec.Int(val, dt)
 		case "inline_count":
 			out.InlineCount, err = jsoncodec.Int(val, dt)
+		case "removed_count":
+			out.RemovedCount, err = jsoncodec.Int(val, dt)
 		case "findings":
 			if dt == jsonparser.Null {
 				out.Findings = nil
@@ -1466,8 +1824,14 @@ func decodeReviewRecordJSON(data []byte, out *ReviewRecord) error {
 			out.InputTokens, err = jsoncodec.Int64(val, dt)
 		case "output_tokens":
 			out.OutputTokens, err = jsoncodec.Int64(val, dt)
+		case "cache_read_tokens":
+			out.CacheReadTokens, err = jsoncodec.Int64(val, dt)
+		case "reasoning_tokens":
+			out.ReasoningTokens, err = jsoncodec.Int64(val, dt)
 		case "duration_ms":
 			out.DurationMs, err = jsoncodec.Int64(val, dt)
+		case "trace_id":
+			out.TraceID, err = jsoncodec.String(val, dt, &scratch)
 		case "error":
 			out.Error, err = jsoncodec.String(val, dt, &scratch)
 		case "stale_reclaimed":
