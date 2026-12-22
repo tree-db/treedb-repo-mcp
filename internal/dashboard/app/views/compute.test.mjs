@@ -711,6 +711,8 @@ test('FIFO Waitlist cancels queued waiters via /api/compute/waitlist/cancel and 
 
   const waitlistEl = root.querySelector('#computeWaitlistPanel');
   const text = waitlistEl.textContent;
+  assert.match(text, /Waiting for a host/);
+  assert.doesNotMatch(text, /FIFO/);
   assert.match(text, /worker-alpha/);
   assert.match(text, /wait-001/);
   assert.match(text, /auto/);
