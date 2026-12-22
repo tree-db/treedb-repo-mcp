@@ -135,7 +135,7 @@ export function attentionItems({ agents, alerts, errors }) {
       kind: g.certain ? 'New error' : 'Error not in the last top 10',
       name: g.error_type || 'error',
       detail: `${count(g.count)}×${g.sample_message ? ` ${g.sample_message}` : ''}`,
-      to: { view: 'telemetry', subview: 'traces', params: g.sample_trace_id ? { trace_id: g.sample_trace_id } : {} },
+      to: { view: 'issues', params: { issue: g.fingerprint } },
     });
   }
   return items;
@@ -154,8 +154,9 @@ function tracePath(route, state, params) {
 
 let view = null; // what is on the page
 
-// to.window overrides the time window of the page.
-function link(ctx, to, attrs, ...children) {
+// A link to another place of the dashboard. It keeps the repo and the time window;
+// to.window overrides the window.
+export function link(ctx, to, attrs, ...children) {
   const sp = new URLSearchParams({ view: to.view, ...(to.subview ? { subview: to.subview } : {}), ...to.params });
   if (ctx.state.repo) sp.set('repo', ctx.state.repo);
   const window = to.window || ctx.state.window;
@@ -166,7 +167,7 @@ function link(ctx, to, attrs, ...children) {
     onClick: (ev) => {
       if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
       ev.preventDefault();
-      view?.ctx.ui.navigate(to.view, { subview: to.subview || '', anchor: to.anchor || '', params: to.params || {}, window: to.window });
+      ctx.ui.navigate(to.view, { subview: to.subview || '', anchor: to.anchor || '', params: to.params || {}, window: to.window });
     },
   }, ...children);
 }

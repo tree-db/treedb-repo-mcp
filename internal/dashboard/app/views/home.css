@@ -1,3 +1,5 @@
+@import 'chart.css';
+
 .home-note { margin: 0 0 12px; color: var(--secondary); }
 .home-body.is-stale { opacity: 0.55; }
 .home-cards {
@@ -20,49 +22,6 @@
 .home-delta.is-worse { color: var(--danger-text); }
 .home-body .panel-title { margin: 0 0 12px; }
 .home-clear { margin: 0; color: var(--secondary); }
-
-.chart-top { display: block; min-height: 1.2rem; font-size: 0.75rem; color: var(--secondary); }
-.chart-plot { position: relative; height: 120px; cursor: crosshair; }
-.chart-plot:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
-.chart-svg { display: block; width: 100%; overflow: hidden; }
-.chart-grid { stroke: var(--line-color); stroke-width: 1; }
-.chart-gap { fill: color-mix(in srgb, var(--text) 9%, transparent); }
-.chart-bar, .chart-dot { fill: var(--accent-secondary); }
-.chart-bar.is-so-far { opacity: 0.55; }
-.chart-line { stroke: var(--accent-secondary); stroke-width: 2; stroke-linecap: round; }
-.chart-line.is-so-far { stroke-dasharray: 1 4; }
-.chart-dot.is-so-far { opacity: 0.55; }
-.chart-cursor {
-  position: absolute;
-  inset-block: 0;
-  width: 1px;
-  background: var(--secondary);
-  pointer-events: none;
-}
-.chart-tip {
-  position: absolute;
-  z-index: 2;
-  bottom: calc(100% + 4px);
-  display: grid;
-  padding: 7px 10px;
-  border: 1px solid var(--line-color);
-  border-radius: 8px;
-  background: var(--raised);
-  color: var(--copy);
-  font-size: 0.8rem;
-  white-space: nowrap;
-  pointer-events: none;
-}
-.chart-axis {
-  display: flex;
-  justify-content: space-between;
-  margin-top: 6px;
-  font-size: 0.75rem;
-  color: var(--secondary);
-}
-.chart-data { margin-top: 8px; font-size: 0.82rem; }
-.chart-data > summary { width: fit-content; color: var(--secondary); cursor: pointer; }
-.chart-table { max-height: 240px; margin-top: 6px; overflow: auto; }
 
 .attention-rows, .cost-rows { list-style: none; margin: 0; padding: 0; }
 .attention-rows li {
@@ -108,7 +67,5 @@
 }
 
 @media (forced-colors: active) {
-  .chart-bar, .chart-dot { fill: CanvasText; }
-  .chart-line { stroke: CanvasText; }
   .cost-bar { background: CanvasText; }
 }

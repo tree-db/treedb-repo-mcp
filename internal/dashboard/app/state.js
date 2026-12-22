@@ -1,10 +1,11 @@
-export const VALID_VIEWS = ['home', 'agents', 'runs', 'compute', 'messages', 'knowledge', 'repos', 'telemetry'];
-export const STANDALONE_HIDDEN_VIEWS = new Set(['home', 'repos', 'telemetry']);
+export const VALID_VIEWS = ['home', 'agents', 'runs', 'compute', 'messages', 'knowledge', 'repos', 'telemetry', 'issues'];
+export const STANDALONE_HIDDEN_VIEWS = new Set(['home', 'repos', 'telemetry', 'issues']);
 const VIEW_HEADINGS = {
   home: 'Overview',
   agents: 'Agents',
   runs: 'Runs',
   traces: 'Traces',
+  issues: 'Errors',
   compute: 'Compute & Leases',
   messages: 'Messages',
   knowledge: 'Knowledge',
@@ -124,7 +125,7 @@ export function navTarget(id, state) {
 // Moving to another place adds a Back step. Changing a filter does not.
 export function historyMode(previous, next) {
   if (!previous) return 'replace';
-  const place = (s) => [s.view, s.subview, s.params?.trace_id, s.params?.span_id].map((v) => v || '').join('\n');
+  const place = (s) => [s.view, s.subview, s.params?.trace_id, s.params?.span_id, s.params?.issue].map((v) => v || '').join('\n');
   return place(previous) === place(next) ? 'replace' : 'push';
 }
 

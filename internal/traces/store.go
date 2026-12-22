@@ -40,6 +40,7 @@ type TraceStore struct {
 	bm25Enabled     bool
 	durableLog      bool // one ordered log covers all collections
 	totals          hourlyTotals
+	issues          issueTimes
 	summaries       traceSummaries
 
 	closeMu      sync.Mutex    // serializes Close() across async queue drain and DB teardown
@@ -130,7 +131,7 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 			return nil, fmt.Errorf("traces: drop collection %q: %w", ColTraceSummaries, err)
 		}
 	}
-	if err := ts.openTotals(); err != nil {
+	if err := errors.Join(ts.openTotals(), ts.openIssues()); err != nil {
 		_ = ts.Close()
 		return nil, err
 	}

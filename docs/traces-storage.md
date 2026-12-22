@@ -27,7 +27,7 @@ treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.0.0.1
 ```
 
 - **Ingest endpoints:** `POST /v1/traces` and `POST /v1/logs` (`application/json` and `application/x-protobuf`, optional `Content-Encoding: gzip`, 16 MiB decompressed cap); `POST /v1/metrics` returns deterministic `200 OK` `{}`.
-- **Query & Dashboard APIs:** `GET /api/traces` (add `include_internal=0` to leave out client traces with no model, tokens, errors, chat or tool call), `GET /api/traces/{trace_id}` (add `payloads=0` to leave out payload text, and `view=turns` to group a flat Claude Code session by prompt), `GET /api/traces/{trace_id}/spans/{span_id}`, `GET /api/traces/rollups?window=1h|24h|7d|30d`, `GET /api/traces/timeseries?window=7d&step=hour|day` (see [Hourly totals](#hourly-totals-trace_totals); plus `/dashboard` Trace Explorer waterfall and Active Agents UX).
+- **Query & Dashboard APIs:** `GET /api/traces` (add `include_internal=0` to leave out client traces with no model, tokens, errors, chat or tool call), `GET /api/traces/{trace_id}` (add `payloads=0` to leave out payload text, and `view=turns` to group a flat Claude Code session by prompt), `GET /api/traces/{trace_id}/spans/{span_id}`, `GET /api/traces/rollups?window=1h|24h|7d|30d`, `GET /api/traces/timeseries?window=7d&step=hour|day` (see [Hourly totals](#hourly-totals-trace_totals)), `GET /api/issues` and `GET|POST /api/issues/{fingerprint}` (see [Errors as issues](#errors-as-issues-trace_issues); plus `/dashboard` Trace Explorer waterfall and Active Agents UX).
 - **Runs:** `GET /api/runs` lists client sessions, one row each. It joins agents, traces and MCP calls by session ID, ignoring letter case, and never by agent name, repo, host or time.
   - Without a usable session ID, an agent, a trace or an MCP transport session is a run of its own. A placeholder such as `default` is not a session ID. Spans without one belong to the session of their trace if it has exactly one. Client internals are left out, and `unlisted_mcp_calls` counts the calls that name no session at all.
   - `last_activity_at` is the newest model or tool event. Heartbeats and registered turns only change `last_seen_at`. A run is `quiet` when its agent is working and its last event is more than 10 minutes old. Without a full read of the last 10 minutes, no run is called quiet.
@@ -91,7 +91,7 @@ A marker or block that cannot be read counts as missing: queries read the spans 
 1. The version, one byte.
 2. Seven string lists, each a count and then length and bytes: tenant, repo, client, model, agent, ACL set, error type. An ACL set is the sorted, distinct, lower-case group list, each group with its length in front.
 3. The row count, then for each row: six list positions; spans, error spans, latency samples and spans with an estimated cost; input, output, reasoning, cache read and cache create tokens as signed varints; the cost as a little-endian 64-bit float; the latency histogram as a count and pairs of bucket gap and span count; the distinct traces as a count and 8-byte `xxh3` hashes.
-4. The error row count, then for each: row position, error type position, 8-byte error group hash, count, and newest start within the hour. An hour keeps its 1,000 newest groups. Later ones have hash 0 and are returned as `other`.
+4. The error row count, then for each: row position, error type position, 8-byte error group hash, count, newest start within the hour, and how long before that the oldest one started. An hour keeps its 1,000 newest groups. Later ones have hash 0 and are returned as `other`.
 
 Blocks hold no error text. The `sample_message` of a group is read from its newest span.
 
@@ -108,6 +108,50 @@ Blocks hold no error text. The `sample_message` of a group is read from its newe
 Each point has the start of its step `t`, `spans`, `traces`, `error_spans`, the five token counts, `cost_usd`, `cost_estimated` (left out when false), `latency_samples` and the two percentiles. `traces` is the number of distinct traces in that step and series. One trace can be in several, so these numbers cannot be added up. A covered step without spans has zeros. Steps outside the covered period are left out.
 
 **Going back to a version without this collection:** that version does not remove blocks. Delete `trace_totals` before using a newer version again, or old totals can be wrong. A store without a durable log does this by itself.
+
+## Errors as issues (`trace_issues`)
+
+An issue is one error group: errors of the same kind that share a fingerprint. Its counts, trend, error types, agents, repos and clients come from the hourly totals and the spans that no block counts yet, like rollups. The access rules are checked on every row before it is added.
+
+**Collection:** `template-v1`, no secondary indexes, one document per fingerprint: `v`, `first_seen`, `last_seen` and `resolved_at` in nanoseconds (0 when it is not resolved). It holds no message text and no names.
+
+**Rule:** before the builder stores a block, it widens `first_seen` and `last_seen` of the groups in that hour. The two times never get narrower. It writes at most 128 records at a time under the write lock, and stops when a counted span was changed or deleted meanwhile.
+
+**How long a record lives:** `Prune` deletes a record when its `last_seen` is older than the metadata TTL, in the same step that deletes such spans. This includes resolved ones. If the error comes back after that, it is new again. Without a metadata TTL no record is deleted.
+
+**Without a durable log** (`no_wal_fast`), a crash can lose the newest writes: a time can then be too old until its hour is counted again, and somebody may have to resolve an error once more. The collection stays when such a store opens. Only `trace_totals` is dropped and filled again. Until then no issue is called `new`, and `complete` is false when not every hour could be counted.
+
+**States:**
+
+| State | Meaning |
+| --- | --- |
+| `new` | first seen inside the asked period |
+| `open` | seen before, not resolved |
+| `resolved` | no error started after it was resolved |
+| `returned` | an error started after it was resolved |
+
+The state is computed for each request. No job reopens an issue. A span that arrives late but started before the resolved time does not reopen it.
+
+**`GET /api/issues`** takes the filters and periods of rollups, and:
+
+- `state=new|open|resolved|returned|unresolved`. `unresolved` is every state but `resolved`. Without it, all are returned.
+- `step=hour` for at most 8 days, or `step=day` for at most 366 days. Without it, the step follows the period.
+- `limit` (50, at most 100) and `offset`.
+
+It lists the groups that have an error in the period, largest first: `count`, `first_seen`, `last_seen`, `state`, `resolved_at`, one `trend` number for each entry of `steps`, the 3 largest `agents`, `repos` and `clients` with their `total`, and `sample_trace_id` with `sample_message` of the newest error. The sample is empty when its trace was deleted. `total` counts the issues that match, and `counts` has the number in each state.
+
+**`GET /api/issues/{fingerprint}`** returns one issue with up to 20 names of each kind and up to 5 recent traces in `samples`. **`POST`** to the same path with `{"action":"resolve"}` or `{"action":"reopen"}` changes it for everybody and returns it.
+
+**What is left out:**
+
+- `covered_from`, `covered_to` and `complete` mean the same as in rollups, and a filter uses its index in the same way.
+- `other` counts the errors past 1,000 groups per hour, or per request. They are in no issue, so counts can be too low when it is not 0.
+- `first_seen_partial` on an issue means that older errors were not all checked. Such an issue is `open` and not `new`. This is so until the builder has gone through all hours once after a start. `first_seen_complete` is false when an issue has it.
+- `last_seen` can be later than the end of the asked period, because it comes from the record.
+
+**Limited callers** (tenant, access groups, repos or engine RLS) get `first_seen` and `last_seen` only from rows they may see, never from the record. `last_seen` then ends with the period. They see whether an issue is resolved, but `can_resolve` is false and `POST` returns 403. An issue they may not see returns the same 404 as one that does not exist. **Callers with redacted payloads** get one group per error type (`grouped_by` is `error_type`) without a message or a resolved state, and cannot resolve.
+
+**Going back to a version without this collection:** keep `trace_issues`, or it is no longer known what was resolved. When `trace_totals` is built again, the records get the times of the errors that the older version stored, and the next `Prune` deletes the expired ones.
 
 ## Trace summaries (`trace_summaries`)
 
@@ -128,7 +172,7 @@ Trace list views (`GET /api/traces` and `TraceStore.ListTraces`) read one compac
 The multi-repo daemon runs only pure application-level TTL pruning (`TraceStore.Prune`, daily). Storage compaction (value-log rewrite/GC, leaf-generation pack/GC, `index.db` online vacuum), `typed_column_part` compaction, and `text_v2` BM25 index maintenance are handled automatically inside TreeDB by its built-in background maintainers (`bgStorageMaintainWorker` + `CollectionManager` auto-maintenance hooks + `bgVac`):
 
 - **Tier 1 (`RawPayloadTTL`, default `14d`):** strips heavy payload fields (`input_text`, `output_text`, `tool_args_json`, `tool_result_text`, `error_message`, `attributes_json`) while preserving typed metadata, `error_type`, token counts, latency, and `cost_usd` for long-term rollups. The fingerprint of a plain error message stays in `error_group`, so error groups do not change when the text is removed. It is never set from encrypted text, and a caller with redacted payloads does not see it.
-- **Tier 2 (`MetadataTTL`, default `90d`):** deletes expired `SpanRecord` documents; TreeDB's built-in background maintainers reclaim dead value-log, leaf-log, `index.db`, `text_v2`, and typed-storage space automatically without stalling live ingestion.
+- **Tier 2 (`MetadataTTL`, default `90d`):** deletes expired `SpanRecord` documents and the issue records of errors not seen since; TreeDB's built-in background maintainers reclaim dead value-log, leaf-log, `index.db`, `text_v2`, and typed-storage space automatically without stalling live ingestion.
 - **Explicit operator compaction:** Offline or on-demand compaction remains available via `treedb-repo-mcp db compact` (and `TraceStore.CompactIfNeeded` without locking out concurrent span writers).
 - **Dashboard storage hygiene:** `traces-db` is registered in `/api/dashboard` (`storage_hygiene.databases`) alongside `control-db`, `global-memory`, and mounted repository databases.
 
