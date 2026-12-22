@@ -18,6 +18,8 @@ function installFakeDOM() {
       this.attributes = new Map();
       this.listeners = new Map();
       this.dataset = new Proxy({}, {
+        ownKeys: () => [...this.attributes.keys()].filter((k) => k.startsWith('data-')).map((k) => k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())),
+        getOwnPropertyDescriptor: (target, k) => ({ value: this.dataset[k], enumerable: true, configurable: true }),
         get: (_, prop) => {
           const attr = 'data-' + String(prop).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
           return this.attributes.get(attr);
@@ -219,6 +221,7 @@ function installFakeDOM() {
       return this.querySelectorAll(selector)[0] || null;
     }
 
+    focus() { document.activeElement = this; }
     closest(selector) {
       let cur = this;
       while (cur && cur.nodeType === 1) {
@@ -468,6 +471,19 @@ test('Repositories sub-tab renders OCR status (running/sleeping), doc_outlines_c
   let addForm = h.root.querySelector('#addRepoForm');
   assert.ok(addForm && !addForm.hidden, 'Add Repo form should be visible');
   assert.ok(h.getEditPauseRegistrations() >= 1, 'should register pauseAutoRefreshWhileEditing');
+
+  // A table is not in the form, so its button keeps the focus until the redraw moves it.
+  const pin = h.root.querySelector('[data-action="pin-repo"]');
+  assert.ok(pin.closest('.table-wrap'));
+  let pinBlurred = false;
+  pin.blur = () => { pinBlurred = true; };
+  document.activeElement = pin;
+  await reposView.refresh(h.ctx);
+  assert.equal(pinBlurred, false);
+  const redrawn = h.root.querySelector('[data-action="pin-repo"]');
+  assert.ok(redrawn !== pin && document.activeElement === redrawn, 'the same button of the new table has the focus');
+  document.activeElement = null;
+  addForm = h.root.querySelector('#addRepoForm');
 
   // Closing the form must blur its button first, or the refresh pause never ends.
   const cancel = [...addForm.querySelectorAll('button')].find((b) => b.textContent === 'Cancel');
