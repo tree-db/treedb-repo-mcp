@@ -157,6 +157,9 @@ export function renderArgs(el, text) {
 function renderPart(ctx, step, part, index, model) {
   const { el } = ctx.ui;
   const key = `${step.id}|${index}`;
+  const toggle = part.as === 'closed' ? (shown) => el('button', { type: 'button', class: 'btn btn-ghost btn-sm', 'aria-expanded': String(shown), dataset: { stepToggle: key } },
+    `${shown ? 'Hide' : 'Show'} the prompt sent to the model`) : null;
+  if (toggle && !model.open.has(key)) return el('div', { class: 'step-part' }, toggle(false));
   const full = model.full.has(key);
   const clipped = !full && part.text.length > CLIP;
   // Clipped arguments are no longer valid JSON, so they are shown as text.
@@ -172,13 +175,7 @@ function renderPart(ctx, step, part, index, model) {
   const more = clipped
     ? el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { stepFull: key } }, `Show all ${part.text.length.toLocaleString()} characters`)
     : null;
-  if (part.as === 'closed') {
-    const shown = model.open.has(key);
-    return el('div', { class: 'step-part' },
-      el('button', { type: 'button', class: 'btn btn-ghost btn-sm', 'aria-expanded': String(shown), dataset: { stepToggle: key } },
-        `${shown ? 'Hide' : 'Show'} the prompt sent to the model`),
-      shown ? [body, more] : null);
-  }
+  if (toggle) return el('div', { class: 'step-part' }, toggle(true), body, more);
   return el('div', { class: 'step-part' }, part.label ? el('div', { class: 'inspector-label' }, part.label) : null, body, more);
 }
 
