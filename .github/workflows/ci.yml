@@ -71,7 +71,7 @@ jobs:
             exit 0
           fi
 
-          if ! changed="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")"; then
+          if ! changed="$(git diff --no-renames --name-only "${BASE_SHA}...${HEAD_SHA}")"; then
             echo "git diff failed; falling back to running all jobs."
             all_on
             exit 0
@@ -101,6 +101,22 @@ jobs:
                 dashboard=true
                 pi=true
                 claude=true
+                ;;
+              skills/*)
+                go_full=true
+                pi=true
+                claude=true
+                ;;
+              internal/okf/testdata/*)
+                go_full=true
+                ;;
+              packages/pi-treedb/skills/*)
+                pi=true
+                go_full=true
+                ;;
+              packages/claude-treedb/skills/*)
+                claude=true
+                go_full=true
                 ;;
               packages/pi-treedb/*)
                 pi=true
