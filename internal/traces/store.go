@@ -39,19 +39,25 @@ type TraceStore struct {
 	columnarEnabled bool
 	bm25Enabled     bool
 
-	mu        sync.RWMutex // RLock for active operations; Lock ONLY for Close()
-	writeMu   sync.Mutex   // serializes span mutations (WriteSpans, Prune, CompactColumnParts, MaintainTextIndexes)
-	encMu     sync.Mutex   // serializes reusable TemplateV1Encoder + batch insert
-	compactMu sync.Mutex   // serializes explicit CompactIfNeeded / CompactColumnParts / MaintainTextIndexes
-	syncMu    sync.Mutex   // serializes FlushAll + Checkpoint
-	closed    bool
+	mu           sync.RWMutex  // RLock for active operations; Lock ONLY for Close()
+	writeSem     chan struct{} // 1-buffered semaphore serializing span mutations (context-cancellable)
+	writeWaiters atomic.Int64  // count of callers blocked waiting on writeSem (signals Prune to yield)
+	encMu        sync.Mutex    // serializes reusable TemplateV1Encoder + batch insert
+	compactMu    sync.Mutex    // serializes explicit CompactIfNeeded / CompactColumnParts / MaintainTextIndexes
+	syncMu       sync.Mutex    // serializes FlushAll + Checkpoint
+	closed       bool
+
+	asyncQueueMu sync.Mutex
+	asyncQueue   *IngestQueue
+	asyncClosed  atomic.Bool
 
 	tmplEnc             collections.TemplateV1Encoder
 	unflushedBytes      int64
 	leafPackUnsupported atomic.Bool
 	pruneMutationGen    atomic.Uint64
 	pruneSyncedGen      atomic.Uint64
-	syncDurableHook     func() error // optional test hook for syncDurable failure injection
+	syncDurableHook     func() error                   // optional test hook for syncDurable failure injection
+	pruneAfterChunkHook func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
 }
 
 // OpenTraceStore opens or creates a dedicated TreeDB trace store at dir.
@@ -87,11 +93,12 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 	}
 	mgr := collections.NewCollectionManager(backend)
 	ts := &TraceStore{
-		dir:     dir,
-		opts:    opts,
-		backend: backend,
-		closeDB: closeFn,
-		manager: mgr,
+		dir:      dir,
+		opts:     opts,
+		backend:  backend,
+		closeDB:  closeFn,
+		manager:  mgr,
+		writeSem: make(chan struct{}, 1),
 	}
 	if err := ts.ensureCollections(); err != nil {
 		_ = ts.Close()
@@ -529,6 +536,79 @@ func needsStartNsDescBackfill(raw []byte) (bool, error) {
 	return !hasDesc || curDesc != expected, nil
 }
 
+func (s *TraceStore) lockWrite(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case s.writeSem <- struct{}{}:
+		return nil
+	default:
+	}
+	s.writeWaiters.Add(1)
+	defer s.writeWaiters.Add(-1)
+	select {
+	case s.writeSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *TraceStore) unlockWrite() {
+	<-s.writeSem
+}
+
+const (
+	defaultAsyncQueueBatchSize     = 64
+	defaultAsyncQueueFlushInterval = 50 * time.Millisecond
+)
+
+// EnqueueAsync buffers spans into a bounded non-blocking background
+// IngestQueue (DropOnFull=true) so latency-sensitive callers such as live MCP
+// tool handlers never stall on traces-db writes, checkpoints, or TTL pruning.
+// The queue is lazily started on first call and drained during Close().
+func (s *TraceStore) EnqueueAsync(spans []SpanRecord) (enqueued int, dropped int, err error) {
+	if s == nil || s.asyncClosed.Load() {
+		return 0, len(spans), ErrQueueClosed
+	}
+	if len(spans) == 0 {
+		return 0, 0, nil
+	}
+	s.asyncQueueMu.Lock()
+	if s.asyncClosed.Load() {
+		s.asyncQueueMu.Unlock()
+		return 0, len(spans), ErrQueueClosed
+	}
+	q := s.asyncQueue
+	if q == nil {
+		q = NewIngestQueue(s, IngestQueueOptions{
+			Capacity:      DefaultIngestQueueCapacity,
+			BatchSize:     defaultAsyncQueueBatchSize,
+			FlushInterval: defaultAsyncQueueFlushInterval,
+			DropOnFull:    true,
+		})
+		s.asyncQueue = q
+	}
+	s.asyncQueueMu.Unlock()
+	return q.Enqueue(spans)
+}
+
+// AsyncQueueStats returns a point-in-time snapshot of the lazy async ingest
+// queue counters (zero value if EnqueueAsync has never been called).
+func (s *TraceStore) AsyncQueueStats() IngestQueueStats {
+	if s == nil {
+		return IngestQueueStats{}
+	}
+	s.asyncQueueMu.Lock()
+	q := s.asyncQueue
+	s.asyncQueueMu.Unlock()
+	return q.Stats()
+}
+
 // WriteSpans validates, redacts, optionally encrypts, and persists a batch of
 // SpanRecords. Spans missing non-empty trace_id or span_id are skipped
 // (incrementing WriteResult.Rejected and recording WriteResult.FirstErr).
@@ -606,8 +686,10 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 		return res, nil
 	}
 
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	if err := s.lockWrite(ctx); err != nil {
+		return res, err
+	}
+	defer s.unlockWrite()
 
 	const maxWriteAttempts = 16
 	writeCtx := s.rlsWriteContext(ctx, spans)
@@ -987,11 +1069,25 @@ func writeSpanRetryBackoff(attempt int) time.Duration {
 	return base + jitter
 }
 
-// Close flushes, checkpoints, and closes the dedicated traces-db store.
+// Close drains any lazily started async ingest queue, flushes, checkpoints,
+// and closes the dedicated traces-db store.
 func (s *TraceStore) Close() error {
 	if s == nil {
 		return nil
 	}
+	// Stop and drain the async queue before acquiring s.mu.Lock() so its
+	// background worker can finish any in-flight WriteSpans without deadlocking.
+	s.asyncQueueMu.Lock()
+	s.asyncClosed.Store(true)
+	asyncQ := s.asyncQueue
+	s.asyncQueue = nil
+	s.asyncQueueMu.Unlock()
+	if asyncQ != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = asyncQ.Shutdown(shutCtx)
+		cancel()
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {

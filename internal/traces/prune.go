@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"treedb.dev/collections"
@@ -15,6 +17,68 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
+const (
+	pruneDeleteChunk      = 128
+	pruneStripScanChunk   = 128
+	pruneStripUpdateChunk = 64
+	pruneWriterYieldWait  = 5 * time.Millisecond
+)
+
+func yieldPruneBetweenChunks(ctx context.Context, waiters *atomic.Int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	runtime.Gosched()
+	if waiters != nil && waiters.Load() > 0 {
+		timer := time.NewTimer(pruneWriterYieldWait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return ctx.Err()
+}
+
+func (s *TraceStore) findIDsByStartNsRange(ctx context.Context, bypassCtx context.Context, lower, upper collections.IndexRangeBound) ([][]byte, error) {
+	var ids [][]byte
+	var err error
+	for attempt := 0; attempt < 6; attempt++ {
+		if cErr := ctx.Err(); cErr != nil {
+			return nil, cErr
+		}
+		col := s.spansCollection()
+		if col == nil {
+			return nil, nil
+		}
+		if s.opts.EnableEngineRLS {
+			idSet, evalErr := col.EvaluateIndexPredicate(bypassCtx, collections.IndexedScalarPredicate{
+				IndexName: "start_ns",
+				Op:        collections.IndexedPredicateRange,
+				Lower:     lower,
+				Upper:     upper,
+			})
+			ids = idSet.IDs
+			err = evalErr
+		} else {
+			ids, _, err = col.FindByIndexRange("start_ns", collections.IndexRangeOptions{
+				Lower: lower,
+				Upper: upper,
+			})
+		}
+		if err == nil || !isRetriableReadSpanErr(err) || attempt == 5 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(writeSpanRetryBackoff(attempt)):
+		}
+	}
+	return ids, err
+}
+
 // Prune runs two-tier sliding-window TTL maintenance on traces-db:
 //   - Tier 1 (RawPayloadTTL, default 14d): strips heavy payload fields
 //     (input_text, output_text, tool_args_json, tool_result_text, error_message,
@@ -22,6 +86,11 @@ import (
 //     metadata/error_type/token/cost fields for long-term rollups.
 //   - Tier 2 (MetadataTTL, default 90d): deletes expired SpanRecord documents
 //     older than MetadataTTL.
+//
+// Index scans and the final syncDurable run outside the write lock, and each
+// delete/strip batch acquires writeSem only for a small bounded chunk before
+// closing its snapshot reader, releasing writeSem, and yielding to any waiting
+// foreground writers.
 func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, error) {
 	var res PruneResult
 	if s == nil {
@@ -39,15 +108,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	col := s.spansCollection()
-	if s.closed || col == nil {
-		return res, nil
-	}
-
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	col = s.spansCollection()
-	if col == nil {
+	if s.closed || s.spansCollection() == nil {
 		return res, nil
 	}
 
@@ -55,45 +116,50 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 	metaCutoff := int64(0)
 	if s.opts.MetadataTTL > 0 {
 		metaCutoff = now.Add(-s.opts.MetadataTTL).UnixNano()
-		var expiredIDs [][]byte
-		var err error
-		if s.opts.EnableEngineRLS {
-			idSet, evalErr := col.EvaluateIndexPredicate(bypassCtx, collections.IndexedScalarPredicate{
-				IndexName: "start_ns",
-				Op:        collections.IndexedPredicateRange,
-				Lower:     collections.IndexRangeBound{Unbounded: true},
-				Upper:     collections.IndexRangeBound{Value: metaCutoff, Inclusive: false},
-			})
-			expiredIDs = idSet.IDs
-			err = evalErr
-		} else {
-			expiredIDs, _, err = col.FindByIndexRange("start_ns", collections.IndexRangeOptions{
-				Lower: collections.IndexRangeBound{Unbounded: true},
-				Upper: collections.IndexRangeBound{Value: metaCutoff, Inclusive: false},
-			})
-		}
+		expiredIDs, err := s.findIDsByStartNsRange(
+			ctx,
+			bypassCtx,
+			collections.IndexRangeBound{Unbounded: true},
+			collections.IndexRangeBound{Value: metaCutoff, Inclusive: false},
+		)
 		if err != nil {
 			return res, fmt.Errorf("traces: prune tier-2 scan: %w", err)
 		}
-		const delChunk = 512
-		for off := 0; off < len(expiredIDs); off += delChunk {
+		for off := 0; off < len(expiredIDs); off += pruneDeleteChunk {
 			if err := ctx.Err(); err != nil {
 				return res, err
 			}
-			end := min(off+delChunk, len(expiredIDs))
+			end := min(off+pruneDeleteChunk, len(expiredIDs))
+			if err := s.lockWrite(ctx); err != nil {
+				return res, err
+			}
+			col := s.spansCollection()
+			if col == nil {
+				s.unlockWrite()
+				return res, nil
+			}
 			var n int
 			if s.opts.EnableEngineRLS {
 				n, err = col.DeleteBatchContext(bypassCtx, expiredIDs[off:end])
 			} else {
 				n, err = col.DeleteBatch(expiredIDs[off:end])
 			}
+			if err == nil && n > 0 {
+				s.pruneMutationGen.Add(1)
+			}
+			s.unlockWrite()
 			if err != nil {
 				return res, fmt.Errorf("traces: prune tier-2 delete: %w", err)
 			}
-			if n > 0 {
-				s.pruneMutationGen.Add(1)
-			}
 			res.DeletedSpans += n
+			if s.pruneAfterChunkHook != nil {
+				s.pruneAfterChunkHook("delete", end)
+			}
+			if end < len(expiredIDs) {
+				if err := yieldPruneBetweenChunks(ctx, &s.writeWaiters); err != nil {
+					return res, err
+				}
+			}
 		}
 	}
 
@@ -104,78 +170,66 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 			if s.opts.MetadataTTL > 0 {
 				lower = collections.IndexRangeBound{Value: metaCutoff, Inclusive: true}
 			}
-			var candidateIDs [][]byte
-			var err error
-			if s.opts.EnableEngineRLS {
-				idSet, evalErr := col.EvaluateIndexPredicate(bypassCtx, collections.IndexedScalarPredicate{
-					IndexName: "start_ns",
-					Op:        collections.IndexedPredicateRange,
-					Lower:     lower,
-					Upper:     collections.IndexRangeBound{Value: payloadCutoff, Inclusive: false},
-				})
-				candidateIDs = idSet.IDs
-				err = evalErr
-			} else {
-				candidateIDs, _, err = col.FindByIndexRange("start_ns", collections.IndexRangeOptions{
-					Lower: lower,
-					Upper: collections.IndexRangeBound{Value: payloadCutoff, Inclusive: false},
-				})
-			}
+			candidateIDs, err := s.findIDsByStartNsRange(
+				ctx,
+				bypassCtx,
+				lower,
+				collections.IndexRangeBound{Value: payloadCutoff, Inclusive: false},
+			)
 			if err != nil {
 				return res, fmt.Errorf("traces: prune tier-1 scan: %w", err)
 			}
 			if len(candidateIDs) > 0 {
-				const updChunk = 256
-				updIDs := make([][]byte, 0, updChunk)
-				updDocs := make([][]byte, 0, updChunk)
+				updIDs := make([][]byte, 0, pruneStripUpdateChunk)
+				updDocs := make([][]byte, 0, pruneStripUpdateChunk)
 				var rawBuf, scratch []byte
-
-				flushUpdates := func() error {
-					if len(updIDs) == 0 {
-						return nil
-					}
-					if err := doccodec.UpdateBatchJSONContext(bypassCtx, col, updIDs, updDocs); err != nil {
-						return fmt.Errorf("traces: prune tier-1 update: %w", err)
-					}
-					s.pruneMutationGen.Add(1)
-					res.StrippedPayloads += len(updIDs)
-					updIDs = updIDs[:0]
-					updDocs = updDocs[:0]
-					return nil
-				}
 
 				for idx := 0; idx < len(candidateIDs); {
 					if err := ctx.Err(); err != nil {
 						return res, err
 					}
-					// Scope doccodec.Reader (and its underlying TreeDB snapshot)
-					// strictly to reading each batch so UpdateBatchJSONContext
-					// never commits while a snapshot pins COW B+Tree freelist
-					// reclamation.
-					reader, err := doccodec.NewReader(col)
-					if err != nil {
+					if err := s.lockWrite(ctx); err != nil {
 						return res, err
 					}
-					for ; idx < len(candidateIDs) && len(updIDs) < updChunk; idx++ {
+					col := s.spansCollection()
+					if col == nil {
+						s.unlockWrite()
+						return res, nil
+					}
+					// Scope doccodec.Reader (and its underlying TreeDB snapshot)
+					// strictly to reading each bounded chunk so UpdateBatchJSONContext
+					// never commits while a snapshot pins COW B+Tree freelist
+					// reclamation, and bound scanned candidates so already-stripped
+					// spans cannot pin writeSem or snapshots indefinitely.
+					reader, rErr := doccodec.NewReader(col)
+					if rErr != nil {
+						s.unlockWrite()
+						return res, rErr
+					}
+					var chunkErr error
+					for scanned := 0; idx < len(candidateIDs) && scanned < pruneStripScanChunk && len(updIDs) < pruneStripUpdateChunk; idx, scanned = idx+1, scanned+1 {
 						if err := ctx.Err(); err != nil {
-							_ = reader.Close()
-							return res, err
+							chunkErr = err
+							break
 						}
 						id := candidateIDs[idx]
 						var doc []byte
 						var found bool
-						doc, rawBuf, found, err = reader.GetIntoJSONContext(bypassCtx, id, rawBuf)
-						if err != nil {
-							_ = reader.Close()
-							return res, err
+						doc, rawBuf, found, chunkErr = reader.GetIntoJSONContext(bypassCtx, id, rawBuf)
+						if chunkErr != nil {
+							break
 						}
 						if !found || len(doc) == 0 {
 							continue
 						}
 						var rec SpanRecord
-						if err := decodeSpanRecordWithScratch(doc, &rec, &scratch); err != nil {
-							_ = reader.Close()
-							return res, err
+						if chunkErr = decodeSpanRecordWithScratch(doc, &rec, &scratch); chunkErr != nil {
+							break
+						}
+						// TOCTOU guard: a concurrent WriteSpans may have refreshed this
+						// span to a newer timestamp since the unlocked index scan.
+						if rec.StartNs >= payloadCutoff {
+							continue
 						}
 						if !hasStrippablePayload(&rec) {
 							continue
@@ -191,10 +245,10 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						rec.PayloadStripped = true
 						rec.StartNsDesc = startNsDesc(rec.StartNs)
 
-						raw, err := marshalSpanForStorage(&rec)
-						if err != nil {
-							_ = reader.Close()
-							return res, err
+						raw, mErr := marshalSpanForStorage(&rec)
+						if mErr != nil {
+							chunkErr = mErr
+							break
 						}
 						idCopy := make([]byte, len(id))
 						copy(idCopy, id)
@@ -202,8 +256,27 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						updDocs = append(updDocs, raw)
 					}
 					_ = reader.Close()
-					if err := flushUpdates(); err != nil {
-						return res, err
+					if chunkErr == nil && len(updIDs) > 0 {
+						if uErr := doccodec.UpdateBatchJSONContext(bypassCtx, col, updIDs, updDocs); uErr != nil {
+							chunkErr = fmt.Errorf("traces: prune tier-1 update: %w", uErr)
+						} else {
+							s.pruneMutationGen.Add(1)
+							res.StrippedPayloads += len(updIDs)
+						}
+					}
+					updIDs = updIDs[:0]
+					updDocs = updDocs[:0]
+					s.unlockWrite()
+					if chunkErr != nil {
+						return res, chunkErr
+					}
+					if s.pruneAfterChunkHook != nil {
+						s.pruneAfterChunkHook("strip", idx)
+					}
+					if idx < len(candidateIDs) {
+						if err := yieldPruneBetweenChunks(ctx, &s.writeWaiters); err != nil {
+							return res, err
+						}
 					}
 				}
 			}
@@ -323,10 +396,12 @@ func (s *TraceStore) CompactColumnParts(ctx context.Context) (collections.Column
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		s.writeMu.Lock()
+		if err := s.lockWrite(ctx); err != nil {
+			return stats, err
+		}
 		col := s.spansCollection()
 		if col == nil {
-			s.writeMu.Unlock()
+			s.unlockWrite()
 			return stats, nil
 		}
 		err := s.syncDurable()
@@ -336,7 +411,7 @@ func (s *TraceStore) CompactColumnParts(ctx context.Context) (collections.Column
 				TargetMergedPartRows: 16384,
 			})
 		}
-		s.writeMu.Unlock()
+		s.unlockWrite()
 		if err == nil {
 			return stats, nil
 		}
@@ -391,12 +466,14 @@ func (s *TraceStore) MaintainTextIndexes(ctx context.Context) (collections.TextI
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		s.writeMu.Lock()
+		if err := s.lockWrite(ctx); err != nil {
+			return stats, err
+		}
 		err := s.syncDurable()
 		if err == nil {
 			stats, err = s.manager.MaintainTextIndexes(rlsCtx, opts)
 		}
-		s.writeMu.Unlock()
+		s.unlockWrite()
 		if err == nil {
 			return stats, nil
 		}
@@ -413,10 +490,25 @@ func (s *TraceStore) MaintainTextIndexes(ctx context.Context) (collections.TextI
 	return stats, nil
 }
 
+// traceStoreCompactStorageOptions returns the default CompactStorageFull
+// options for traces-db. It intentionally leaves
+// ValueLogRewriteMinSegmentStaleRatio, ValueLogRewriteMinSegmentStaleBytes, and
+// ValueLogRewriteMaxSegmentBytes unset (0) so TreeDB's default small-lane
+// coalescing and 4 MiB lane-0 consolidation remain enabled.
+func traceStoreCompactStorageOptions() collections.CompactStorageOptions {
+	return collections.CompactStorageOptions{
+		Mode:                               backenddb.CompactStorageFull,
+		AllowStaleAuditSnapshot:            true,
+		LeafPackForce:                      false,
+		LeafPackMinExpectedReclaimBytes:    256 << 10,
+		LeafPackMinExpectedReclaimRatioPPM: 250_000,
+	}
+}
+
 // CompactIfNeeded inspects traces-db compaction debt and runs full TreeDB
 // storage compaction (including ValueLogGC / ValueLogRewrite / IndexVacuum /
 // LeafGenerationGC) when policy debt is non-empty. It relies on TreeDB's
-// online COW/MVCC compaction concurrency and never holds writeMu or syncMu
+// online COW/MVCC compaction concurrency and never holds writeSem or syncMu
 // across CompactStoragePlan or CompactStorage so live span ingestion stays
 // unblocked.
 func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) {
@@ -433,7 +525,7 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 	start := time.Now()
 
 	// Lock order: compactMu -> mu.RLock -> (brief syncMu inside syncDurable).
-	// Never acquires writeMu so concurrent WriteSpans / Prune calls are never
+	// Never acquires writeSem so concurrent WriteSpans / Prune calls are never
 	// stalled behind storage compaction.
 	s.compactMu.Lock()
 	defer s.compactMu.Unlock()
@@ -458,15 +550,7 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 	stats.BeforeBytes = beforeUsage.TotalBytes
 	stats.AfterBytes = stats.BeforeBytes
 
-	opts := collections.CompactStorageOptions{
-		Mode:                                backenddb.CompactStorageFull,
-		AllowStaleAuditSnapshot:             true,
-		LeafPackForce:                       false,
-		LeafPackMinExpectedReclaimBytes:     256 << 10,
-		LeafPackMinExpectedReclaimRatioPPM:  250_000,
-		ValueLogRewriteMinSegmentStaleRatio: 0.15,
-		ValueLogRewriteMinSegmentStaleBytes: 1,
-	}
+	opts := traceStoreCompactStorageOptions()
 
 	const maxAttempts = 8
 	var leafGCErr error

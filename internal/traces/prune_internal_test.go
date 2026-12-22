@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -194,5 +195,290 @@ func TestTraceStore_PruneMultiBatchStripsAllAndReleasesSnapshots(t *testing.T) {
 	}
 	if pr2.StrippedPayloads != 0 || pr2.DeletedSpans != 0 {
 		t.Fatalf("Prune #2 mutated unexpectedly: %+v", pr2)
+	}
+}
+
+func TestTraceStore_PruneChunksYieldsAndDoesNotBlockConcurrentOps(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{
+		RawPayloadTTL: 14 * 24 * time.Hour,
+		MetadataTTL:   90 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	delCount := pruneDeleteChunk*2 + 25       // 3 delete chunks
+	stripCount := pruneStripUpdateChunk*3 + 8 // 4 strip chunks
+
+	batch := make([]SpanRecord, 0, delCount+stripCount)
+	oldDelTs := now.Add(-100 * 24 * time.Hour).UnixNano()
+	for i := 0; i < delCount; i++ {
+		batch = append(batch, SpanRecord{
+			TraceID:   fmt.Sprintf("del-tr-%04d", i),
+			SpanID:    fmt.Sprintf("del-sp-%04d", i),
+			StartNs:   oldDelTs + int64(i),
+			InputText: "expired metadata",
+		})
+	}
+	oldStripTs := now.Add(-20 * 24 * time.Hour).UnixNano()
+	for i := 0; i < stripCount; i++ {
+		batch = append(batch, SpanRecord{
+			TraceID:    fmt.Sprintf("strip-tr-%04d", i),
+			SpanID:     fmt.Sprintf("strip-sp-%04d", i),
+			StartNs:    oldStripTs + int64(i),
+			InputText:  fmt.Sprintf("old input %d", i),
+			OutputText: fmt.Sprintf("old output %d", i),
+		})
+	}
+	if _, err := ts.WriteSpans(ctx, batch); err != nil {
+		t.Fatalf("WriteSpans seed: %v", err)
+	}
+
+	var deleteChunks, stripChunks atomic.Int32
+	var checkedConcurrent sync.Map
+	var hookErr atomic.Value
+	ts.pruneAfterChunkHook = func(phase string, _ int) {
+		var n int32
+		switch phase {
+		case "delete":
+			n = deleteChunks.Add(1)
+		case "strip":
+			n = stripChunks.Add(1)
+		}
+		if n != 1 {
+			return
+		}
+		if _, loaded := checkedConcurrent.LoadOrStore(phase, true); loaded {
+			return
+		}
+		// While Prune is paused between chunks, concurrent WriteSpans, GetSpan,
+		// and ListTraces must succeed promptly without blocking on writeSem.
+		opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		fresh := SpanRecord{
+			TraceID:   "concurrent-" + phase,
+			SpanID:    "span-1",
+			StartNs:   now.UnixNano(),
+			InputText: "live span during prune",
+		}
+		if _, err := ts.WriteSpans(opCtx, []SpanRecord{fresh}); err != nil {
+			hookErr.Store(fmt.Errorf("concurrent WriteSpans during %s chunk: %w", phase, err))
+			return
+		}
+		if got, ok, err := ts.GetSpan(opCtx, fresh.TraceID, fresh.SpanID); err != nil || !ok || got.InputText != fresh.InputText {
+			hookErr.Store(fmt.Errorf("concurrent GetSpan during %s chunk: ok=%v err=%v", phase, ok, err))
+			return
+		}
+		if _, err := ts.ListTraces(opCtx, ListTracesQuery{Limit: 5}); err != nil {
+			hookErr.Store(fmt.Errorf("concurrent ListTraces during %s chunk: %w", phase, err))
+		}
+	}
+
+	pr, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if v := hookErr.Load(); v != nil {
+		t.Fatal(v)
+	}
+	if pr.DeletedSpans != delCount || pr.StrippedPayloads != stripCount {
+		t.Fatalf("Prune = %+v, want deleted=%d stripped=%d", pr, delCount, stripCount)
+	}
+	if deleteChunks.Load() < 3 {
+		t.Fatalf("deleteChunks = %d, want >= 3", deleteChunks.Load())
+	}
+	if stripChunks.Load() < 4 {
+		t.Fatalf("stripChunks = %d, want >= 4", stripChunks.Load())
+	}
+}
+
+func TestTraceStore_PruneDoesNotStripConcurrentlyRefreshedSpan(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{
+		RawPayloadTTL: 14 * 24 * time.Hour,
+		MetadataTTL:   90 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	oldTs := now.Add(-20 * 24 * time.Hour).UnixNano()
+	total := pruneStripUpdateChunk + 16
+	batch := make([]SpanRecord, total)
+	for i := range batch {
+		batch[i] = SpanRecord{
+			TraceID:   fmt.Sprintf("toctou-tr-%03d", i),
+			SpanID:    fmt.Sprintf("toctou-sp-%03d", i),
+			StartNs:   oldTs + int64(i),
+			InputText: fmt.Sprintf("old payload %d", i),
+		}
+	}
+	if _, err := ts.WriteSpans(ctx, batch); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	var refreshedTraceID, refreshedSpanID string
+	var once sync.Once
+	var hookErr atomic.Value
+	ts.pruneAfterChunkHook = func(phase string, _ int) {
+		if phase != "strip" {
+			return
+		}
+		once.Do(func() {
+			// Find a candidate span not yet processed in chunk 1 and refresh it
+			// with a newer timestamp and payload before chunk 2 runs.
+			for i := range batch {
+				got, ok, err := ts.GetSpan(ctx, batch[i].TraceID, batch[i].SpanID)
+				if err != nil {
+					hookErr.Store(err)
+					return
+				}
+				if ok && !got.PayloadStripped {
+					refreshedTraceID = batch[i].TraceID
+					refreshedSpanID = batch[i].SpanID
+					refreshedRec := SpanRecord{
+						TraceID:     refreshedTraceID,
+						SpanID:      refreshedSpanID,
+						StartNs:     now.Add(-time.Hour).UnixNano(),
+						StartNsDesc: startNsDesc(now.Add(-time.Hour).UnixNano()),
+						InputText:   "freshly-refreshed-payload",
+					}
+					raw, mErr := marshalSpanForStorage(&refreshedRec)
+					if mErr != nil {
+						hookErr.Store(mErr)
+						return
+					}
+					if lErr := ts.lockWrite(ctx); lErr != nil {
+						hookErr.Store(lErr)
+						return
+					}
+					uErr := doccodec.UpdateBatchJSONContext(ctx, ts.spansCollection(), [][]byte{SpanKey(refreshedTraceID, refreshedSpanID)}, [][]byte{raw})
+					ts.unlockWrite()
+					if uErr != nil {
+						hookErr.Store(uErr)
+					}
+					return
+				}
+			}
+			hookErr.Store(errors.New("expected at least one unstripped span after chunk 1"))
+		})
+	}
+
+	pr, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if v := hookErr.Load(); v != nil {
+		t.Fatal(v)
+	}
+	if pr.StrippedPayloads != total-1 {
+		t.Fatalf("StrippedPayloads = %d, want %d (refreshed span skipped)", pr.StrippedPayloads, total-1)
+	}
+	got, ok, err := ts.GetSpan(ctx, refreshedTraceID, refreshedSpanID)
+	if err != nil || !ok {
+		t.Fatalf("GetSpan refreshed: ok=%v err=%v", ok, err)
+	}
+	if got.PayloadStripped || got.InputText != "freshly-refreshed-payload" {
+		t.Fatalf("refreshed span was erroneously stripped: %+v", got)
+	}
+}
+
+func TestTraceStore_WriteSpansHonorsContextCancelWhileWriteLocked(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	if err := ts.lockWrite(context.Background()); err != nil {
+		t.Fatalf("lockWrite: %v", err)
+	}
+	defer ts.unlockWrite()
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err = ts.WriteSpans(shortCtx, []SpanRecord{{
+		TraceID:   "cancel-tr",
+		SpanID:    "cancel-sp",
+		StartNs:   time.Now().UTC().UnixNano(),
+		InputText: "blocked",
+	}})
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WriteSpans err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("WriteSpans took %v to honor 50ms deadline", elapsed)
+	}
+}
+
+func TestTraceStore_EnqueueAsyncNonBlockingWhileWriteLocked(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	if err := ts.lockWrite(context.Background()); err != nil {
+		t.Fatalf("lockWrite: %v", err)
+	}
+
+	start := time.Now()
+	enq, drop, err := ts.EnqueueAsync([]SpanRecord{{
+		TraceID:   "async-tr",
+		SpanID:    "async-sp",
+		StartNs:   time.Now().UTC().UnixNano(),
+		InputText: "queued while write locked",
+	}})
+	elapsed := time.Since(start)
+	if err != nil || enq != 1 || drop != 0 {
+		ts.unlockWrite()
+		t.Fatalf("EnqueueAsync = (%d, %d, %v), want (1, 0, nil)", enq, drop, err)
+	}
+	if elapsed > 50*time.Millisecond {
+		ts.unlockWrite()
+		t.Fatalf("EnqueueAsync blocked for %v while writeSem was held", elapsed)
+	}
+
+	ts.unlockWrite()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		got, ok, gErr := ts.GetSpan(context.Background(), "async-tr", "async-sp")
+		if gErr != nil {
+			t.Fatalf("GetSpan: %v", gErr)
+		}
+		if ok && got.InputText == "queued while write locked" {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for async span flush; stats=%+v", ts.AsyncQueueStats())
+}
+
+func TestTraceStore_CompactStorageOptionsAllowsCoalesceAndSmallLaneConsolidation(t *testing.T) {
+	opts := traceStoreCompactStorageOptions()
+	if opts.Mode != backenddb.CompactStorageFull {
+		t.Fatalf("Mode = %v, want CompactStorageFull", opts.Mode)
+	}
+	if opts.ValueLogRewriteMinSegmentStaleRatio != 0 {
+		t.Fatalf("ValueLogRewriteMinSegmentStaleRatio = %v, want 0 (keep TreeDB coalesce/consolidation defaults)", opts.ValueLogRewriteMinSegmentStaleRatio)
+	}
+	if opts.ValueLogRewriteMinSegmentStaleBytes != 0 {
+		t.Fatalf("ValueLogRewriteMinSegmentStaleBytes = %d, want 0 (keep TreeDB coalesce/consolidation defaults)", opts.ValueLogRewriteMinSegmentStaleBytes)
+	}
+	if opts.ValueLogRewriteMaxSegmentBytes != 0 {
+		t.Fatalf("ValueLogRewriteMaxSegmentBytes = %d, want 0 (keep TreeDB lane-0 consolidation default)", opts.ValueLogRewriteMaxSegmentBytes)
 	}
 }

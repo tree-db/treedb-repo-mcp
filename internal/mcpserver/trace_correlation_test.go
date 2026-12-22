@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
@@ -71,18 +73,27 @@ func TestMCPServer_TraceCorrelationHeadersEmitSpan(t *testing.T) {
 		"traceparent": "00-" + traceID2 + "-" + parentID2 + "-01",
 	})
 
-	spans1, err := ts.ListByTraceID(context.Background(), traceID)
-	if err != nil {
-		t.Fatalf("ListByTraceID traceID: %v", err)
+	waitSpans := func(tid string, want int) []traces.SpanRecord {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			spans, err := ts.ListByTraceID(context.Background(), tid)
+			if err != nil {
+				t.Fatalf("ListByTraceID %s: %v", tid, err)
+			}
+			if len(spans) == want || time.Now().After(deadline) {
+				return spans
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
 	}
+
+	spans1 := waitSpans(traceID, 1)
 	if len(spans1) != 1 || spans1[0].ToolName != "status" || spans1[0].ParentSpanID != parentSpanID || spans1[0].Client != "treedb-mcp" {
 		t.Fatalf("unexpected correlated span 1: %+v", spans1)
 	}
 
-	spans2, err := ts.ListByTraceID(context.Background(), traceID2)
-	if err != nil {
-		t.Fatalf("ListByTraceID traceID2: %v", err)
-	}
+	spans2 := waitSpans(traceID2, 1)
 	if len(spans2) != 1 || spans2[0].ParentSpanID != parentID2 {
 		t.Fatalf("unexpected correlated span 2: %+v", spans2)
 	}
@@ -94,5 +105,100 @@ func TestMCPServer_TraceCorrelationHeadersEmitSpan(t *testing.T) {
 	spansExtra, err := ts.ListByTraceID(context.Background(), strings.Repeat("c", 32))
 	if err != nil || len(spansExtra) != 0 {
 		t.Fatalf("expected 0 spans for version-00 traceparent with extra field, got %+v err=%v", spansExtra, err)
+	}
+}
+
+type blockingTestCipher struct {
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *blockingTestCipher) Encrypt(ctx context.Context, _, plaintext []byte) ([]byte, error) {
+	c.once.Do(func() {
+		close(c.entered)
+	})
+	select {
+	case <-c.release:
+		return append([]byte(nil), plaintext...), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *blockingTestCipher) Decrypt(_ context.Context, _, ciphertext []byte) ([]byte, error) {
+	return append([]byte(nil), ciphertext...), nil
+}
+
+func TestMCPServer_MCPCallsNeverBlockOnSlowTraceStore(t *testing.T) {
+	t.Parallel()
+
+	cipher := &blockingTestCipher{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	ts, err := traces.OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), traces.TraceStoreOptions{
+		PayloadCipher: cipher,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-cipher.release:
+		default:
+			close(cipher.release)
+		}
+		_ = ts.Close()
+	})
+
+	srv := New(nil, nil)
+	srv.SetTraceStore(ts)
+
+	// Send 5 traced MCP calls while traces-db Encrypt is completely stalled:
+	// every call must return immediately without blocking on the background
+	// async ingest worker.
+	const nCalls = 5
+	traceID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	parentSpanID := "bbbbbbbbbbbbbbbb"
+	start := time.Now()
+	for i := 0; i < nCalls; i++ {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status","arguments":{}}}`
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-TreeDB-Trace-ID", traceID)
+		req.Header.Set("traceparent", "00-"+traceID+"-"+parentSpanID+"-01")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("call %d POST /mcp status=%d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("%d traced MCP calls took %v while traces-db write path was stalled", nCalls, elapsed)
+	}
+
+	// Confirm the background ingest worker actually hit the stalled Encrypt path.
+	select {
+	case <-cipher.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected async ingest worker to enter blocking Encrypt")
+	}
+
+	// Unblock traces-db and confirm all 5 correlated spans flush cleanly.
+	close(cipher.release)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		spans, err := ts.ListByTraceID(context.Background(), traceID)
+		if err != nil {
+			t.Fatalf("ListByTraceID: %v", err)
+		}
+		if len(spans) == nCalls {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d flushed spans, got %d (stats=%+v)", nCalls, len(spans), ts.AsyncQueueStats())
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 }

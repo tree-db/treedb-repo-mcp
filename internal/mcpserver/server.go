@@ -1045,8 +1045,10 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 		var spanIDBytes [8]byte
 		_, _ = rand.Read(spanIDBytes[:])
 		spanID := hex.EncodeToString(spanIDBytes[:])
-		wCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		_, _ = ts.WriteSpans(wCtx, []traces.SpanRecord{{
+		// Enqueue non-blockingly onto traces-db's bounded background ingest
+		// queue so slow traces-db maintenance, pruning, or checkpoints can
+		// never stall live MCP tool calls.
+		_, _, _ = ts.EnqueueAsync([]traces.SpanRecord{{
 			TraceID:        reqMeta.TraceID,
 			SpanID:         spanID,
 			ParentSpanID:   reqMeta.ParentSpanID,
@@ -1066,7 +1068,6 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 			ToolResultText: telemetry.SanitizeTextPreview(respText, 4096),
 			ErrorMessage:   errMsg,
 		}})
-		cancel()
 	}
 }
 
