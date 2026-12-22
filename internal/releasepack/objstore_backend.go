@@ -464,10 +464,20 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 	if err != nil {
 		return out, fmt.Errorf("releasepack: read meta archive %q: %w", metaPath, err)
 	}
-	if metaSHA == "" || metaBytes <= 0 {
-		sum := sha256.Sum256(metaData)
-		metaSHA = hex.EncodeToString(sum[:])
-		metaBytes = int64(len(metaData))
+	metaSum := sha256.Sum256(metaData)
+	actualMetaSHA := hex.EncodeToString(metaSum[:])
+	actualMetaBytes := int64(len(metaData))
+	if metaBytes > 0 && actualMetaBytes != metaBytes {
+		return out, fmt.Errorf("releasepack: meta archive %q size mismatch: got %d want %d", metaPath, actualMetaBytes, metaBytes)
+	}
+	if metaSHA != "" && actualMetaSHA != metaSHA {
+		return out, fmt.Errorf("releasepack: meta archive %q sha256 mismatch: got %s want %s", metaPath, actualMetaSHA, metaSHA)
+	}
+	if metaSHA == "" {
+		metaSHA = actualMetaSHA
+	}
+	if metaBytes <= 0 {
+		metaBytes = actualMetaBytes
 	}
 
 	// Prepare companion manifest bytes and upload immutable snapshot metadata.
@@ -505,7 +515,7 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 		}
 		relObjKey := a.relativeContentObjectKey(shaHex, seg.AssetName)
 		objKey := a.joinKey(relObjKey)
-		uploaded, nBytes, err := a.putFileIfNeeded(ctx, immutableCond, objKey, localPath, seg.Bytes, "application/octet-stream")
+		uploaded, nBytes, err := a.putFileIfNeeded(ctx, immutableCond, objKey, localPath, seg.Bytes, shaHex, "application/octet-stream")
 		if err != nil {
 			return out, fmt.Errorf("releasepack: upload remote segment %q: %w", objKey, err)
 		}
@@ -576,11 +586,12 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 	out.SnapshotManifest = objManifest
 	out.ETag = newETag
 
-	// Update rollback pointer only after live pointer promotion succeeded so a
-	// failed CAS never clobbers the prior rollback target.
+	// Update rollback pointer only after live pointer promotion succeeded,
+	// fenced on the just-committed live manifest ETag so a delayed older
+	// publisher never overwrites a newer publisher's rollback target.
 	if len(prevLiveRaw) > 0 && rollbackPointerKey != "" {
 		rbKey := a.joinKey(rollbackPointerKey)
-		if err := a.backend.Put(ctx, rbKey, prevLiveRaw, "application/json"); err != nil {
+		if err := a.UpdateRollbackPointer(ctx, rollbackPointerKey, newETag, prevLiveRaw); err != nil {
 			return out, &RollbackPointerError{
 				SnapshotID: snapID,
 				ETag:       newETag,
@@ -591,6 +602,100 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 	}
 
 	return out, nil
+}
+
+// UpdateRollbackPointer writes prevLiveRaw to <prefix>/<rollbackPointerKey>
+// only when the live manifest ETag still matches expectedLiveETag. When the
+// backend implements ConditionalBackend, the rollback pointer write itself is
+// also guarded with PutIfAbsent/PutIfMatch and re-checked against the live
+// manifest ETag on ErrPreconditionFailed so a delayed older publisher never
+// overwrites a newer publisher's rollback target.
+//
+// Callers retrying a RollbackPointerError from PublishPack should pass the
+// committed PublishPackResult.ETag as expectedLiveETag.
+func (a *ObjectStoreSnapshotAdapter) UpdateRollbackPointer(ctx context.Context, rollbackPointerKey, expectedLiveETag string, prevLiveRaw []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(prevLiveRaw) == 0 {
+		return nil
+	}
+	normKey, err := normalizeRollbackPointerKey(rollbackPointerKey)
+	if err != nil {
+		return err
+	}
+	if normKey == "" {
+		return errors.New("releasepack: rollback pointer key is required")
+	}
+	rbKey := a.joinKey(normKey)
+	expectedLiveETag = strings.TrimSpace(expectedLiveETag)
+
+	condBackend, hasCondInterface := a.backend.(objstore.ConditionalBackend)
+	supportsCond := hasCondInterface && objstore.SupportsConditional(a.backend)
+
+	if expectedLiveETag == "" {
+		return a.backend.Put(ctx, rbKey, prevLiveRaw, "application/json")
+	}
+
+	if !supportsCond {
+		if err := a.checkLiveETag(ctx, expectedLiveETag); err != nil {
+			return err
+		}
+		return a.backend.Put(ctx, rbKey, prevLiveRaw, "application/json")
+	}
+
+	const maxRetries = 4
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		if err := a.checkLiveETag(ctx, expectedLiveETag); err != nil {
+			return err
+		}
+		existing, rbETag, err := a.getWithETag(ctx, rbKey)
+		if errors.Is(err, objstore.ErrNotFound) {
+			_, err = condBackend.PutIfAbsent(ctx, rbKey, prevLiveRaw, "application/json")
+		} else if err == nil {
+			if bytes.Equal(existing, prevLiveRaw) {
+				return nil
+			}
+			_, err = condBackend.PutIfMatch(ctx, rbKey, prevLiveRaw, "application/json", rbETag)
+		} else {
+			return err
+		}
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, objstore.ErrPreconditionFailed) {
+			return err
+		}
+	}
+	return fmt.Errorf("rollback pointer update for %q conflicted after %d attempts: %w", rbKey, maxRetries, objstore.ErrPreconditionFailed)
+}
+
+func (a *ObjectStoreSnapshotAdapter) checkLiveETag(ctx context.Context, expectedETag string) error {
+	liveKey := a.joinKey(DefaultLiveManifestKey)
+	meta, err := a.backend.Stat(ctx, liveKey)
+	if err != nil {
+		return fmt.Errorf("stat live manifest %q: %w", liveKey, err)
+	}
+	liveETag := strings.TrimSpace(meta.ETag)
+	if liveETag != expectedETag {
+		return fmt.Errorf("live manifest etag %q != expected etag %q: %w", liveETag, expectedETag, objstore.ErrPreconditionFailed)
+	}
+	return nil
+}
+
+func (a *ObjectStoreSnapshotAdapter) getWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	if gwe, ok := a.backend.(objstore.GetWithETagBackend); ok {
+		return gwe.GetWithETag(ctx, key)
+	}
+	meta, err := a.backend.Stat(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	data, err := a.backend.Get(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, strings.TrimSpace(meta.ETag), nil
 }
 
 func normalizeRollbackPointerKey(raw string) (string, error) {
@@ -680,42 +785,27 @@ func (a *ObjectStoreSnapshotAdapter) verifyImmutableBytesOrAbsent(ctx context.Co
 	return true, nil
 }
 
-func (a *ObjectStoreSnapshotAdapter) putFileIfNeeded(ctx context.Context, condBackend objstore.ConditionalBackend, key, localPath string, expectedBytes int64, contentType string) (uploaded bool, nBytes int64, err error) {
-	if condBackend != nil {
-		data, err := os.ReadFile(localPath)
-		if err != nil {
-			return false, 0, err
-		}
-		if expectedBytes > 0 && int64(len(data)) != expectedBytes {
-			return false, 0, fmt.Errorf("local object size mismatch for %q: got %d want %d", key, len(data), expectedBytes)
-		}
-		uploaded, err := a.putImmutableBytes(ctx, condBackend, key, data, contentType)
-		if err != nil {
-			return false, 0, err
-		}
-		if uploaded {
-			return true, int64(len(data)), nil
-		}
-		return false, 0, nil
-	}
-
-	if meta, err := a.backend.Stat(ctx, key); err == nil {
-		if expectedBytes > 0 && meta.Size != expectedBytes {
-			return false, 0, fmt.Errorf("immutable object collision for %q: existing size %d != %d", key, meta.Size, expectedBytes)
-		}
-		return false, 0, nil
-	} else if !errors.Is(err, objstore.ErrNotFound) {
-		return false, 0, err
-	}
-
+func (a *ObjectStoreSnapshotAdapter) putFileIfNeeded(ctx context.Context, condBackend objstore.ConditionalBackend, key, localPath string, expectedBytes int64, expectedSHA, contentType string) (uploaded bool, nBytes int64, err error) {
 	data, err := os.ReadFile(localPath)
 	if err != nil {
 		return false, 0, err
 	}
-	if err := a.backend.Put(ctx, key, data, contentType); err != nil {
+	if expectedBytes < 0 || int64(len(data)) != expectedBytes {
+		return false, 0, fmt.Errorf("local object size mismatch for %q: got %d want %d", key, len(data), expectedBytes)
+	}
+	sum := sha256.Sum256(data)
+	actualSHA := hex.EncodeToString(sum[:])
+	if actualSHA != expectedSHA {
+		return false, 0, fmt.Errorf("local object sha256 mismatch for %q: got %s want %s", key, actualSHA, expectedSHA)
+	}
+	uploaded, err = a.putImmutableBytes(ctx, condBackend, key, data, contentType)
+	if err != nil {
 		return false, 0, err
 	}
-	return true, int64(len(data)), nil
+	if uploaded {
+		return true, int64(len(data)), nil
+	}
+	return false, 0, nil
 }
 
 func defaultSnapshotID(m Manifest, createdAt time.Time) (string, error) {
