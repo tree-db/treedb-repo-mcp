@@ -177,11 +177,30 @@ func TestShouldRebuildVectorIndex_DeltaAndTombstoneThresholds(t *testing.T) {
 			liveDocs: 5000,
 			want:     true,
 		},
+		{
+			name:     "unknown_liveDocs_does_not_fabricate_100pct_tombstone_rebuild",
+			status:   collections.VectorIndexStatus{Definition: baseDef, Loaded: false, RebuildNeeded: true, OnlineDeltaActive: true, OnlineDeltaVectors: 5, OnlineDeltaTombstones: 5, BaseGraphGeneration: 3},
+			liveDocs: 0,
+			want:     false,
+		},
+		{
+			name:     "stats_nodes_known_even_when_liveDocs_zero_still_rebuilds",
+			status:   collections.VectorIndexStatus{Definition: baseDef, Loaded: false, RebuildNeeded: true, OnlineDeltaActive: true, OnlineDeltaVectors: 10, OnlineDeltaTombstones: 15, BaseGraphGeneration: 3, Stats: collections.VectorIndexStats{Nodes: 100}},
+			liveDocs: 0,
+			want:     true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := store.ShouldRebuildVectorIndex(tc.status, tc.liveDocs, tc.force); got != tc.want {
-				t.Fatalf("ShouldRebuildVectorIndex(%+v, liveDocs=%d, force=%v) = %v, want %v", tc.status, tc.liveDocs, tc.force, got, tc.want)
+			got, reason := store.ShouldRebuildVectorIndexReason(tc.status, tc.liveDocs, tc.force)
+			if got != tc.want {
+				t.Fatalf("ShouldRebuildVectorIndexReason(%+v, liveDocs=%d, force=%v) = (%v, %q), want %v", tc.status, tc.liveDocs, tc.force, got, reason, tc.want)
+			}
+			if reason == "" {
+				t.Fatalf("expected non-empty reason for %s", tc.name)
+			}
+			if gotBool := store.ShouldRebuildVectorIndex(tc.status, tc.liveDocs, tc.force); gotBool != tc.want {
+				t.Fatalf("ShouldRebuildVectorIndex(%+v, liveDocs=%d, force=%v) = %v, want %v", tc.status, tc.liveDocs, tc.force, gotBool, tc.want)
 			}
 		})
 	}

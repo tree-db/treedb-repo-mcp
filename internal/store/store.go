@@ -1019,7 +1019,7 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 			readyCols = append(readyCols, s.AgentMemories)
 		}
 		if len(readyCols) > 0 {
-			if err := s.rebuildVectorIndexesContextLocked(ctx, force, compact, readyCols...); err != nil {
+			if err := s.rebuildVectorIndexesContextLocked(ctx, force, compact, nil, readyCols...); err != nil {
 				return stats, err
 			}
 		}
@@ -1828,6 +1828,28 @@ func (s *Store) ensureCollections() error {
 	return nil
 }
 
+// CollectionLiveDocsForVectorPolicy returns the live document count for col to
+// feed into ShouldRebuildVectorIndex. It prefers an exact ready non-fail-closed
+// TextIndexStatus count (setting definitelyEmpty=true only when TextIndexStatus
+// cleanly reports 0 live docs), and falls back to EstimatedDocumentCount when
+// the text index is unavailable, unready, or fail-closed so callers never
+// synthesize a spurious 100% tombstone ratio from an unknown liveDocs=0.
+func CollectionLiveDocsForVectorPolicy(col *collections.Collection) (liveDocs uint64, definitelyEmpty bool) {
+	if col == nil {
+		return 0, false
+	}
+	if ts, tsErr := col.TextIndexStatus(TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed {
+		if ts.LiveDocuments == 0 {
+			return 0, true
+		}
+		return ts.LiveDocuments, false
+	}
+	if est, estErr := col.EstimatedDocumentCount(); estErr == nil && est > 0 {
+		return uint64(est), false
+	}
+	return 0, false
+}
+
 // ShouldRebuildVectorIndex reports whether a declared column_graph vector index
 // should run a full RebuildVectorIndex pass given its current status and live
 // document count. When a base graph exists (BaseGraphGeneration > 0) and
@@ -1835,27 +1857,43 @@ func (s *Store) ensureCollections() error {
 // quantized_rerank + online_delta without full HNSW rebuilds until delta count
 // or tombstone ratio crosses production thresholds (or force is true).
 func ShouldRebuildVectorIndex(status collections.VectorIndexStatus, liveDocs uint64, force bool) bool {
+	rebuild, _ := ShouldRebuildVectorIndexReason(status, liveDocs, force)
+	return rebuild
+}
+
+// ShouldRebuildVectorIndexReason behaves identically to ShouldRebuildVectorIndex
+// and also returns a concise diagnostic reason explaining the decision.
+func ShouldRebuildVectorIndexReason(status collections.VectorIndexStatus, liveDocs uint64, force bool) (bool, string) {
 	if status.Loaded && !status.RebuildNeeded && !status.OnlineDeltaActive {
-		return false
+		return false, "clean_loaded"
 	}
 	if force {
-		return true
+		return true, "force"
 	}
 	if status.BaseGraphGeneration == 0 {
-		return true
+		return true, "no_base_graph"
 	}
 	if !status.OnlineDeltaActive {
-		return !status.Loaded || status.RebuildNeeded
+		if !status.Loaded || status.RebuildNeeded {
+			return true, fmt.Sprintf("online_delta_inactive(loaded=%t,rebuild=%t,state=%s,reason=%s)", status.Loaded, status.RebuildNeeded, status.State, status.Reason)
+		}
+		return false, "online_delta_inactive_clean"
 	}
 	if status.Definition.OnlineDeltaMaxVectors > 0 && status.OnlineDeltaVectors >= status.Definition.OnlineDeltaMaxVectors {
-		return true
+		return true, fmt.Sprintf("delta_max_exceeded(delta=%d,max=%d)", status.OnlineDeltaVectors, status.Definition.OnlineDeltaMaxVectors)
 	}
 	if status.OnlineDeltaVectors >= OnlineDeltaRebuildMinVectors {
-		return true
+		return true, fmt.Sprintf("delta_min_reached(delta=%d,min=%d)", status.OnlineDeltaVectors, OnlineDeltaRebuildMinVectors)
 	}
 	if status.OnlineDeltaTombstones > 0 {
 		baseNodes := uint64(status.Stats.Nodes)
 		if baseNodes == 0 {
+			if liveDocs == 0 {
+				// Avoid fabricating baseNodes = tombstones (ratio=1.0) when
+				// neither Stats.Nodes nor liveDocs is known on a non-loaded
+				// index that already has a valid base graph.
+				return false, fmt.Sprintf("tombstone_ratio_unknown_base(tomb=%d,delta=%d,live=%d,base_gen=%d)", status.OnlineDeltaTombstones, status.OnlineDeltaVectors, liveDocs, status.BaseGraphGeneration)
+			}
 			withTombstones := liveDocs + uint64(status.OnlineDeltaTombstones)
 			if withTombstones > uint64(status.OnlineDeltaVectors) {
 				baseNodes = withTombstones - uint64(status.OnlineDeltaVectors)
@@ -1863,11 +1901,14 @@ func ShouldRebuildVectorIndex(status collections.VectorIndexStatus, liveDocs uin
 				baseNodes = uint64(status.OnlineDeltaTombstones)
 			}
 		}
-		if baseNodes > 0 && float64(status.OnlineDeltaTombstones)/float64(baseNodes) >= OnlineDeltaRebuildMinTombstoneRatio {
-			return true
+		if baseNodes > 0 {
+			ratio := float64(status.OnlineDeltaTombstones) / float64(baseNodes)
+			if ratio >= OnlineDeltaRebuildMinTombstoneRatio {
+				return true, fmt.Sprintf("tombstone_ratio(tomb=%d,base=%d,ratio=%.3f)", status.OnlineDeltaTombstones, baseNodes, ratio)
+			}
 		}
 	}
-	return false
+	return false, fmt.Sprintf("below_thresholds(delta=%d,tomb=%d,live=%d,base_gen=%d)", status.OnlineDeltaVectors, status.OnlineDeltaTombstones, liveDocs, status.BaseGraphGeneration)
 }
 
 // RebuildVectorIndexes flushes pending collection writes, rebuilds any vector
@@ -1884,17 +1925,24 @@ func (s *Store) RebuildVectorIndexes(cols ...*collections.Collection) error {
 // was rebuilt. Small delta-served polls perform zero rebuild, Checkpoint, or
 // ColumnAssetGC work.
 func (s *Store) RebuildVectorIndexesContext(ctx context.Context, cols ...*collections.Collection) error {
-	return s.rebuildVectorIndexesContext(ctx, false, false, cols...)
+	return s.rebuildVectorIndexesContext(ctx, false, false, nil, cols...)
+}
+
+// RebuildVectorIndexesContextWithLogf behaves like RebuildVectorIndexesContext
+// and emits structured phase-timing and rebuild-reason diagnostics via logf
+// when a vector graph rebuild runs or when total wall time reaches 5s.
+func (s *Store) RebuildVectorIndexesContextWithLogf(ctx context.Context, logf func(format string, args ...any), cols ...*collections.Collection) error {
+	return s.rebuildVectorIndexesContext(ctx, false, false, logf, cols...)
 }
 
 // ForceRebuildVectorIndexesContext flushes pending collection writes and forces
 // a full vector graph rebuild (folding any active online_delta) plus
 // single-generation ColumnAssetGC for every non-clean collection in cols.
 func (s *Store) ForceRebuildVectorIndexesContext(ctx context.Context, cols ...*collections.Collection) error {
-	return s.rebuildVectorIndexesContext(ctx, true, true, cols...)
+	return s.rebuildVectorIndexesContext(ctx, true, true, nil, cols...)
 }
 
-func (s *Store) rebuildVectorIndexesContext(ctx context.Context, force bool, gcAll bool, cols ...*collections.Collection) error {
+func (s *Store) rebuildVectorIndexesContext(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), cols ...*collections.Collection) error {
 	if s.readOnly || !s.HasEmbedder() {
 		return nil
 	}
@@ -1906,47 +1954,82 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, force bool, gcA
 	}
 	s.maintainMu.Lock()
 	defer s.maintainMu.Unlock()
-	return s.rebuildVectorIndexesContextLocked(ctx, force, gcAll, cols...)
+	return s.rebuildVectorIndexesContextLocked(ctx, force, gcAll, logf, cols...)
 }
 
-func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force bool, gcAll bool, cols ...*collections.Collection) error {
+func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), cols ...*collections.Collection) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	totalStart := time.Now()
+	flushStart := time.Now()
 	if err := s.manager.FlushAll(); err != nil {
 		return err
 	}
-	var gcCols []*collections.Collection
+	flushDur := time.Since(flushStart)
+	var (
+		gcCols      []*collections.Collection
+		rebuiltAny  bool
+		statusDur   time.Duration
+		rebuildDur  time.Duration
+		fallbackDur time.Duration
+		gcDur       time.Duration
+		reasons     []string
+	)
+	emitLog := func(resErr error) {
+		if logf == nil {
+			return
+		}
+		totalDur := time.Since(totalStart)
+		if !rebuiltAny && resErr == nil && totalDur < 5*time.Second {
+			return
+		}
+		reasonStr := strings.Join(reasons, ";")
+		if reasonStr == "" {
+			reasonStr = "none"
+		}
+		logf("[store] vector index sync: rebuilt=%t total=%s flush=%s status=%s rebuild=%s fallback=%s gc=%s reasons=[%s] err=%v",
+			rebuiltAny, totalDur.Round(time.Millisecond), flushDur.Round(time.Millisecond), statusDur.Round(time.Millisecond),
+			rebuildDur.Round(time.Millisecond), fallbackDur.Round(time.Millisecond), gcDur.Round(time.Millisecond), reasonStr, resErr)
+	}
 	for _, col := range cols {
 		if err := ctx.Err(); err != nil {
+			emitLog(err)
 			return err
 		}
 		if col == nil || len(col.Meta().VectorIndexes) == 0 {
 			continue
 		}
-		var liveDocs uint64
+		liveDocs, definitelyEmpty := CollectionLiveDocsForVectorPolicy(col)
 		// Skip vector index rebuild on empty collections (0 live docs): SearchCode/SearchGitHub
 		// already short-circuit empty collections via TextIndexStatus, and gomap's
 		// per_granule_alpha quantized asset builder rejects 0-row scalar alpha parts.
-		if ts, tsErr := col.TextIndexStatus(TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed {
-			liveDocs = ts.LiveDocuments
-			if ts.LiveDocuments == 0 {
-				// Release any cached prepared search handles (O(1) no-op if empty) and,
-				// if a previously populated collection has an active column manifest,
-				// allow dry-run-gated ColumnAssetGC to reclaim superseded segments.
-				if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
-					return fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
-				}
-				if cs := col.Meta().Options.ColumnStore; gcAll && cs != nil && cs.Enabled && cs.ActiveManifest != nil {
-					if dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true}); dryErr != nil || dry.SegmentsEligible > 0 || !dry.Plan.Complete {
-						gcCols = append(gcCols, col)
-					}
-				}
-				continue
+		if definitelyEmpty {
+			// Release any cached prepared search handles (O(1) no-op if empty) and,
+			// if a previously populated collection has an active column manifest,
+			// allow dry-run-gated ColumnAssetGC to reclaim superseded segments.
+			if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+				emitLog(err)
+				return fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
 			}
+			if cs := col.Meta().Options.ColumnStore; gcAll && cs != nil && cs.Enabled && cs.ActiveManifest != nil {
+				if dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true}); dryErr != nil || dry.SegmentsEligible > 0 || !dry.Plan.Complete {
+					gcCols = append(gcCols, col)
+				}
+			}
+			continue
 		}
-		rebuilt, err := s.rebuildCollectionVectorIndexLocked(ctx, col, liveDocs, force)
+		rebuilt, cStatusDur, cRebuildDur, reason, err := s.rebuildCollectionVectorIndexLockedDetailed(ctx, col, liveDocs, force)
+		statusDur += cStatusDur
+		rebuildDur += cRebuildDur
+		if reason != "" {
+			reasons = append(reasons, col.Meta().Name+":"+reason)
+		}
+		if rebuilt {
+			rebuiltAny = true
+		}
 		if err != nil {
+			emitLog(err)
 			return fmt.Errorf("rebuild vector index on %s: %w", col.Meta().Name, err)
 		}
 		if col.Meta().Options.ColumnStore != nil && col.Meta().Options.ColumnStore.Enabled {
@@ -1963,31 +2046,46 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 		}
 	}
 	if len(gcCols) == 0 {
+		emitLog(nil)
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
+		emitLog(err)
 		return err
 	}
 	// Advance the shared durable fallback root past superseded column/graph
 	// generations so ColumnAssetGC physically reclaims old HNSW assets and
 	// leaves at most one active graph generation on disk.
+	fallbackStart := time.Now()
 	if err := gcCols[0].AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		fallbackDur = time.Since(fallbackStart)
+		emitLog(err)
 		return fmt.Errorf("advance column asset durable fallback: %w", err)
 	}
+	fallbackDur = time.Since(fallbackStart)
+	gcStart := time.Now()
 	for _, col := range gcCols {
 		if err := ctx.Err(); err != nil {
+			gcDur = time.Since(gcStart)
+			emitLog(err)
 			return err
 		}
 		// Release any superseded prepared search handles (including scalar_u8
 		// quantized mmap views) before running ColumnAssetGC so stale generation
 		// assets are not pinned against reclamation.
 		if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+			gcDur = time.Since(gcStart)
+			emitLog(err)
 			return fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
 		}
 		if err := s.gcColumnAssets(ctx, col); err != nil {
+			gcDur = time.Since(gcStart)
+			emitLog(err)
 			return fmt.Errorf("column asset gc on %s: %w", col.Meta().Name, err)
 		}
 	}
+	gcDur = time.Since(gcStart)
+	emitLog(nil)
 	return nil
 }
 
@@ -2083,42 +2181,61 @@ func waitRetryBackoff(ctx context.Context, attempt int) error {
 }
 
 func (s *Store) rebuildCollectionVectorIndexLocked(ctx context.Context, col *collections.Collection, liveDocs uint64, force bool) (bool, error) {
+	rebuilt, _, _, _, err := s.rebuildCollectionVectorIndexLockedDetailed(ctx, col, liveDocs, force)
+	return rebuilt, err
+}
+
+func (s *Store) rebuildCollectionVectorIndexLockedDetailed(ctx context.Context, col *collections.Collection, liveDocs uint64, force bool) (bool, time.Duration, time.Duration, string, error) {
 	const maxAttempts = 6
 	sawConcurrentProgress := false
-	var lastErr error
+	var (
+		lastErr    error
+		statusDur  time.Duration
+		rebuildDur time.Duration
+		lastReason string
+	)
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return false, statusDur, rebuildDur, lastReason, err
 		}
 		if attempt > 0 {
 			if err := s.manager.FlushAll(); err != nil {
-				return false, err
+				return false, statusDur, rebuildDur, lastReason, err
 			}
-			if ts, tsErr := col.TextIndexStatus(TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed {
-				liveDocs = ts.LiveDocuments
-				if ts.LiveDocuments == 0 {
-					if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
-						return false, err
-					}
-					return sawConcurrentProgress, nil
+			var definitelyEmpty bool
+			liveDocs, definitelyEmpty = CollectionLiveDocsForVectorPolicy(col)
+			if definitelyEmpty {
+				if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+					return false, statusDur, rebuildDur, "empty_after_retry", err
 				}
+				return sawConcurrentProgress, statusDur, rebuildDur, "empty_after_retry", nil
 			}
 		}
+		stStart := time.Now()
 		status, statusErr := col.VectorIndexStatus(VectorIndexName)
-		if statusErr == nil && !ShouldRebuildVectorIndex(status, liveDocs, force) {
-			return sawConcurrentProgress, nil
-		}
-		if _, err := col.RebuildVectorIndex(VectorIndexName); err == nil {
-			return true, nil
-		} else {
-			lastErr = err
-			if !isRetryableVectorIndexRebuildError(err) || attempt+1 >= maxAttempts {
-				return false, err
+		statusDur += time.Since(stStart)
+		if statusErr == nil {
+			shouldRebuild, reason := ShouldRebuildVectorIndexReason(status, liveDocs, force)
+			lastReason = reason
+			if !shouldRebuild {
+				return sawConcurrentProgress, statusDur, rebuildDur, lastReason, nil
 			}
-			sawConcurrentProgress = true
+		} else {
+			lastReason = fmt.Sprintf("status_err(%v)", statusErr)
 		}
+		rbStart := time.Now()
+		_, err := col.RebuildVectorIndex(VectorIndexName)
+		rebuildDur += time.Since(rbStart)
+		if err == nil {
+			return true, statusDur, rebuildDur, lastReason, nil
+		}
+		lastErr = err
+		if !isRetryableVectorIndexRebuildError(err) || attempt+1 >= maxAttempts {
+			return false, statusDur, rebuildDur, lastReason, err
+		}
+		sawConcurrentProgress = true
 	}
-	return false, lastErr
+	return false, statusDur, rebuildDur, lastReason, lastErr
 }
 
 func isAllowedColumnAssetGCStaleLeaf(err error) (isStaleSentinel bool, allowed bool) {
