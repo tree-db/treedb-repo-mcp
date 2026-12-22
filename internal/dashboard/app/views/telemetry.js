@@ -965,7 +965,8 @@ function renderClientsTab(ctx) {
       el('span', { class: 'badge' }, String(models.length)),
     ),
     models.length === 0
-      ? emptyState('No model metrics recorded')
+      ? emptyState('No models here', 'MCP calls do not name a model. The Overview page shows cost by model from traces.',
+        el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onClick: () => ctx.ui.navigate('home') }, 'Open Overview'))
       : el('div', tableArea('Models'),
         el('table', { class: 'data-table breakdown-table' },
           el('thead', null,
@@ -2070,27 +2071,29 @@ function readTracesFilterInputs() {
   };
 }
 
+// Trace filters that a link can set.
+const LINK_FILTERS = ['session_id', 'agent_id', 'client', 'model'];
+
 function applyDeepLinkParams(ctx) {
-  const sid = String(ctx.state?.params?.session_id || '').trim();
-  const aid = String(ctx.state?.params?.agent_id || '').trim();
+  const linked = Object.fromEntries(LINK_FILTERS.map((k) => [k, String(ctx.state?.params?.[k] || '').trim()]));
   const tid = String(ctx.state?.params?.trace_id || '').trim();
   const spanId = String(ctx.state?.params?.span_id || '').trim();
-  const sig = `${sid}|${aid}`;
+  const hasLink = Object.values(linked).some(Boolean);
+  const sig = JSON.stringify(linked);
   const tab = ctx.state?.params?.tab === 'transcript' ? 'transcript' : 'timeline';
   const tabChanged = tab !== st.traceTab;
   st.traceTab = tab;
-  if ((sid || aid) && sig !== st.deepLinkSig) {
+  if (hasLink && sig !== st.deepLinkSig) {
     st.deepLinkSig = sig;
-    st.deepLinkActive = { ...st.deepLinkActive, session_id: sid, agent_id: aid };
-    st.tracesFilters.session_id = sid;
-    st.tracesFilters.agent_id = aid;
-  } else if (!sid && !aid && st.deepLinkSig) {
-    // The link's agent or session left the URL. Keep a filter the user has typed over it.
-    for (const key of ['session_id', 'agent_id']) {
+    Object.assign(st.deepLinkActive, linked);
+    Object.assign(st.tracesFilters, linked);
+  } else if (!hasLink && st.deepLinkSig) {
+    // The link's filters left the URL. Keep a filter the user has typed over one.
+    for (const key of LINK_FILTERS) {
       if (st.tracesFilters[key] === st.deepLinkActive[key]) st.tracesFilters[key] = '';
     }
     st.deepLinkSig = '';
-    st.deepLinkActive = { ...st.deepLinkActive, session_id: '', agent_id: '' };
+    Object.assign(st.deepLinkActive, linked);
   }
   if (tid && tid !== st.deepLinkTraceId) {
     if (st.activeSub === 'traces' && st.bodyEl) {
@@ -2256,7 +2259,9 @@ function handleDelegatedClick(ev) {
       return;
     }
     if (act === 'traces-search-older' || act === 'traces-search-newest') {
-      const { older_until: until, older_after: after } = (act === 'traces-search-older' && st.tracesData?.search) || {};
+      // The list can still be that of the search before.
+      const current = st.tracesKey === tracesScopeKey(ctx.state, st.tracesFilters);
+      const { older_until: until, older_after: after } = (act === 'traces-search-older' && current && st.tracesData?.search) || {};
       st.tracesOlder = until ? { scope: buildTracesQuery(ctx.state, st.tracesFilters), until, after } : null;
       void loadTraces(ctx);
       return;

@@ -38,6 +38,7 @@ type TraceStore struct {
 	spansColPtr     atomic.Pointer[collections.Collection]
 	columnarEnabled bool
 	bm25Enabled     bool
+	totals          hourlyTotals
 
 	closeMu      sync.Mutex    // serializes Close() across async queue drain and DB teardown
 	mu           sync.RWMutex  // RLock for active operations; Lock ONLY for Close()
@@ -107,6 +108,18 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 		syncSem:  make(chan struct{}, 1),
 	}
 	if err := ts.ensureCollections(); err != nil {
+		_ = ts.Close()
+		return nil, err
+	}
+	// Without one ordered log, a crash can keep a block and lose the removal that
+	// a changed span caused. So such a store builds its blocks again.
+	if profile != treedb.ProfileCommandWALDurable {
+		if _, err := mgr.DropCollection(ColTotals); err != nil {
+			_ = ts.Close()
+			return nil, fmt.Errorf("traces: drop collection %q: %w", ColTotals, err)
+		}
+	}
+	if err := ts.openTotals(); err != nil {
 		_ = ts.Close()
 		return nil, err
 	}
@@ -721,6 +734,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	ids := make([][]byte, 0, len(spans))
 	rawJSONDocs := make([][]byte, 0, len(spans))
 	var keyArena []byte
+	changed := make(totalsChange)
 	for i := range spans {
 		sp := spans[i]
 		tid := strings.TrimSpace(sp.TraceID)
@@ -736,6 +750,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		sp.SpanID = sid
 		sp.StartNsDesc = startNsDesc(sp.StartNs)
 
+		sp.ErrorGroup = "" // only Prune sets it
 		setCostSource(&sp)
 		if sanitizeSpanPayloads(&sp, s.opts.MaxPayloadBytes) {
 			res.Redacted++
@@ -775,6 +790,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		keyArena = appendSpanKey(keyArena, tid, sid)
 		ids = append(ids, keyArena[start:len(keyArena):len(keyArena)])
 		rawJSONDocs = append(rawJSONDocs, raw)
+		changed.note(sp.StartNs)
 	}
 
 	if len(ids) == 0 {
@@ -785,6 +801,10 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	}
 
 	if err := s.lockWrite(ctx); err != nil {
+		return res, err
+	}
+	if err := s.removeTotals(ctx, changed); err != nil {
+		s.unlockWrite()
 		return res, err
 	}
 
@@ -1207,6 +1227,7 @@ func (s *TraceStore) Close() error {
 	// so the queue worker can complete in-flight WriteSpans calls.
 	s.closeMu.Lock()
 	defer s.closeMu.Unlock()
+	s.stopTotals()
 
 	var errs []error
 	s.asyncQueueMu.Lock()
