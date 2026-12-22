@@ -149,6 +149,9 @@ nav.view-switch.app-nav a.app-nav-link[aria-current="page"] {
   box-shadow: none;
 }
 
+.app-settings-link { border-radius: 8px; }
+.app-settings-link[aria-current="page"] { color: var(--copy); background: var(--selected); }
+
 /* Unified Live-Sync Controls (studio.css .actions + .button) */
 .app-sync-controls {
   gap: 8px;
