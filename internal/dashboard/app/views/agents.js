@@ -2,14 +2,19 @@ import { outcomes } from '../../outcomes.mjs';
 
 const SAFE_REPO_SLUG = /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i;
 
-export function shortWork(text, maxLen = 96) {
+// One line of at most maxLen characters, cut at a word where possible.
+function clipLine(text, maxLen = 96) {
   const s = String(text || '').trim().replace(/\s+/g, ' ');
-  if (!s) return '';
-  const first = s.split(/\n|[!?;]\s|\.\s/, 1)[0].trim();
-  if (first.length <= maxLen) return first;
-  const cut = first.slice(0, maxLen - 1);
+  if (s.length <= maxLen) return s;
+  const cut = s.slice(0, maxLen - 1);
   const sp = cut.lastIndexOf(' ');
   return (sp >= Math.floor(maxLen * 0.6) ? cut.slice(0, sp) : cut) + '…';
+}
+
+// The first sentence of a longer status text.
+export function shortWork(text, maxLen = 96) {
+  const s = String(text || '').trim().replace(/\s+/g, ' ');
+  return clipLine(s.split(/[!?;]\s|\.\s/, 1)[0], maxLen);
 }
 
 // Prompt wrappers have a "_" or "-" in their name. A tag right after a word is
@@ -20,7 +25,7 @@ const CLIPPED_TAG = /(?:<\/|(?<!\w)<)[a-z_][\w-]*(?:\.\.\.|…)?$/i;
 
 // Session titles can hold raw prompt markup. Keep only the words a person wrote.
 export function cleanAgentTitle(text) {
-  return shortWork(String(text || '')
+  return clipLine(String(text || '')
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?(?:<\/ADDITIONAL_METADATA>|$)/gi, ' ')
     .replace(PROMPT_TAG, ' ')
     .trim()
