@@ -391,6 +391,54 @@ function renderSubtabBar(ctx) {
   clearAndAppend(st.subtabBarEl, nodes);
 }
 
+const CALL_SUMMARY_KEYS = ['query', 'phrase', 'name', 'names', 'symbols', 'path', 'paths', 'trace_id', 'repo'];
+const CALL_SUMMARY_MAX = 120;
+
+function callArgsObject(raw) {
+  const text = String(raw || '').trim();
+  if (!text.startsWith('{')) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null; // Previews are often cut off mid-object.
+  }
+}
+
+function callArgText(value) {
+  if (Array.isArray(value)) return value.map(callArgText).filter(Boolean).join(', ');
+  if (value && typeof value === 'object') return callArgText(value.path ?? value.name ?? '');
+  return value === undefined || value === null ? '' : String(value).trim();
+}
+
+// The text a row stood for before it was shortened. Inspect still shows it.
+function callRawText(ev) {
+  return String(ev?.query_preview || ev?.error_msg || ev?.args_sanitized || '');
+}
+
+// Hover text for a shortened row: the whole error, then the whole query.
+function callTitle(ev) {
+  const error = ev?.is_error ? String(ev.error_msg || '').trim() : '';
+  const raw = callRawText(ev).trim();
+  return [error, raw === error ? '' : raw].filter(Boolean).join('\n') || null;
+}
+
+// One short line saying what a call asked for, with any error first.
+export function summarizeCall(ev) {
+  const raw = callRawText(ev);
+  const args = callArgsObject(ev?.query_preview) || callArgsObject(ev?.args_sanitized);
+  let text = '';
+  for (const key of args ? CALL_SUMMARY_KEYS : []) {
+    text = callArgText(args[key]);
+    if (text) break;
+  }
+  text = text || raw;
+  const error = ev?.is_error ? String(ev.error_msg || '').trim() : '';
+  if (error) text = text && text !== error ? `${error} · ${text}` : error;
+  text = text.replace(/\s+/g, ' ').trim();
+  if (!text) return '—';
+  return text.length > CALL_SUMMARY_MAX ? `${text.slice(0, CALL_SUMMARY_MAX - 1).trimEnd()}…` : text;
+}
+
 function renderCallInspectorBlock(ctx, ev) {
   const { el } = ctx.ui;
   const parts = [];
@@ -398,6 +446,12 @@ function renderCallInspectorBlock(ctx, ev) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Arguments'),
       el('pre', { class: 'json-pre' }, prettyPayload(ev.args_sanitized)),
+    ));
+  }
+  if (ev.query_preview && !String(ev.args_sanitized || '').startsWith(ev.query_preview)) {
+    parts.push(el('div', { class: 'inspector-field' },
+      el('div', { class: 'inspector-label' }, 'Query'),
+      el('pre', { class: 'json-pre' }, prettyPayload(ev.query_preview)),
     ));
   }
   if (ev.response_preview) {
@@ -601,7 +655,6 @@ function renderCallsTab(ctx) {
       const repoLabel = ev.repo || (Array.isArray(ev.repos) ? ev.repos.join(', ') : '') || '—';
       const clientLabel = [ev.client_name, ev.agent_id].filter(Boolean).join(' · ') || '—';
       const totalTokens = Number(ev.est_req_tokens || 0) + Number(ev.est_resp_tokens || 0);
-      const queryText = ev.query_preview || ev.error_msg || ev.args_sanitized || '—';
 
       tbodyRows.push(el('tr', { class: ev.is_error ? 'row-error' : '' },
         el('td', { class: 'mono col-time', title: fmtLocalTime(ev.created_at_iso || ev.created_at) }, relTime(ev.created_at_iso || ev.created_at)),
@@ -611,7 +664,7 @@ function renderCallsTab(ctx) {
         el('td', { class: 'mono col-repo' }, repoLabel),
         el('td', { class: 'col-query' },
           el('div', { class: 'query-cell-wrap' },
-            el('span', { class: 'query-preview-text mono' }, queryText),
+            el('span', { class: 'query-preview-text mono', title: callTitle(ev) }, summarizeCall(ev)),
             el('button', {
               type: 'button',
               class: 'btn btn-ghost btn-sm',
@@ -1003,7 +1056,7 @@ function renderSessionDrawer(ctx) {
                 el('td', { class: 'mono col-repo' }, c.repo || '—'),
                 el('td', { class: 'col-query' },
                   el('div', { class: 'query-cell-wrap' },
-                    el('span', { class: 'query-preview-text mono' }, c.query_preview || c.error_msg || '—'),
+                    el('span', { class: 'query-preview-text mono', title: callTitle(c) }, summarizeCall(c)),
                     el('button', {
                       type: 'button',
                       class: 'btn btn-ghost btn-sm',
