@@ -1,0 +1,390 @@
+package releasepack
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"treedb.dev/objstore"
+)
+
+func TestLoadObjectStoreConfigFromEnv(t *testing.T) {
+	env := map[string]string{
+		"TREEDB_OBJSTORE_PROVIDER":  " R2 ",
+		"TREEDB_OBJSTORE_ENDPOINT":  "https://acct.r2.cloudflarestorage.com",
+		"TREEDB_OBJSTORE_BUCKET":    "treedb-packs",
+		"TREEDB_OBJSTORE_PREFIX":    "org/repo",
+		"AWS_REGION":                "auto",
+		"AWS_ACCESS_KEY_ID":         "akid-test",
+		"AWS_SECRET_ACCESS_KEY":     "secret-test",
+		"TREEDB_OBJSTORE_SESSION_TOKEN": "tok-test",
+	}
+	cfg := LoadObjectStoreConfigFromEnv(func(k string) string { return env[k] })
+	if cfg.Provider != ObjectStoreProviderR2 {
+		t.Fatalf("Provider = %q, want %q", cfg.Provider, ObjectStoreProviderR2)
+	}
+	if cfg.Region != "auto" || cfg.AccessKeyID != "akid-test" || cfg.SecretAccessKey != "secret-test" || cfg.SessionToken != "tok-test" {
+		t.Fatalf("unexpected credentials/region: %+v", cfg)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() unexpected error: %v", err)
+	}
+}
+
+func TestObjectStoreConfigBaseURLAndValidate(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     ObjectStoreConfig
+		wantURL string
+		wantErr bool
+	}{
+		{
+			name: "r2",
+			cfg: ObjectStoreConfig{
+				Provider:        ObjectStoreProviderR2,
+				Endpoint:        "https://acct.r2.cloudflarestorage.com/",
+				Bucket:          "packs",
+				AccessKeyID:     "k",
+				SecretAccessKey: "s",
+			},
+			wantURL: "https://acct.r2.cloudflarestorage.com/packs",
+		},
+		{
+			name: "gcs default endpoint",
+			cfg: ObjectStoreConfig{
+				Provider:        ObjectStoreProviderGCS,
+				Bucket:          "my-gcs-bucket",
+				AccessKeyID:     "k",
+				SecretAccessKey: "s",
+			},
+			wantURL: "https://storage.googleapis.com/my-gcs-bucket",
+		},
+		{
+			name: "s3 default endpoint",
+			cfg: ObjectStoreConfig{
+				Provider:        ObjectStoreProviderS3,
+				Bucket:          "my-s3-bucket",
+				Region:          "us-west-2",
+				AccessKeyID:     "k",
+				SecretAccessKey: "s",
+			},
+			wantURL: "https://s3.us-west-2.amazonaws.com/my-s3-bucket",
+		},
+		{
+			name: "minio custom endpoint",
+			cfg: ObjectStoreConfig{
+				Provider:        ObjectStoreProviderMinIO,
+				Endpoint:        "http://127.0.0.1:9000/packs",
+				Bucket:          "packs",
+				AccessKeyID:     "k",
+				SecretAccessKey: "s",
+			},
+			wantURL: "http://127.0.0.1:9000/packs",
+		},
+		{
+			name: "fs ok",
+			cfg: ObjectStoreConfig{
+				Provider: ObjectStoreProviderFS,
+				Endpoint: t.TempDir(),
+			},
+		},
+		{
+			name: "s3express ok",
+			cfg: ObjectStoreConfig{
+				Provider:        ObjectStoreProviderS3Express,
+				Bucket:          "my-bucket--usw2-az1--x-s3",
+				Region:          "us-west-2",
+				AccessKeyID:     "k",
+				SecretAccessKey: "s",
+			},
+		},
+		{
+			name: "missing creds rejected",
+			cfg: ObjectStoreConfig{
+				Provider: ObjectStoreProviderR2,
+				Endpoint: "https://acct.r2.cloudflarestorage.com",
+				Bucket:   "packs",
+			},
+			wantErr: true,
+		},
+		{
+			name: "bucket traversal rejected",
+			cfg: ObjectStoreConfig{
+				Provider:        ObjectStoreProviderMinIO,
+				Endpoint:        "http://127.0.0.1:9000",
+				Bucket:          "../evil",
+				AccessKeyID:     "k",
+				SecretAccessKey: "s",
+			},
+			wantErr: true,
+		},
+		{
+			name: "unknown provider rejected",
+			cfg: ObjectStoreConfig{
+				Provider: "ftp",
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.cfg.Validate()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Validate() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if tc.wantURL != "" {
+				got, err := tc.cfg.BaseURL()
+				if err != nil {
+					t.Fatalf("BaseURL() error = %v", err)
+				}
+				if got != tc.wantURL {
+					t.Fatalf("BaseURL() = %q, want %q", got, tc.wantURL)
+				}
+			}
+		})
+	}
+}
+
+func TestNewObjectStoreBackendSigV4Providers(t *testing.T) {
+	for _, provider := range []ObjectStoreProvider{
+		ObjectStoreProviderR2,
+		ObjectStoreProviderS3,
+		ObjectStoreProviderMinIO,
+		ObjectStoreProviderGCS,
+	} {
+		t.Run(string(provider), func(t *testing.T) {
+			var authHeader string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				authHeader = r.Header.Get("Authorization")
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			b, err := NewObjectStoreBackend(ObjectStoreConfig{
+				Provider:        provider,
+				Endpoint:        srv.URL,
+				Bucket:          "test-bucket",
+				AccessKeyID:     "AKIAEXAMPLE",
+				SecretAccessKey: "SECRETEXAMPLE",
+				HTTPClient:      srv.Client(),
+			})
+			if err != nil {
+				t.Fatalf("NewObjectStoreBackend() error = %v", err)
+			}
+			if err := b.Put(context.Background(), "health/probe", []byte("ok"), "text/plain"); err != nil {
+				t.Fatalf("Put() error = %v", err)
+			}
+			if !strings.HasPrefix(authHeader, "AWS4-HMAC-SHA256 ") {
+				t.Fatalf("expected SigV4 Authorization header, got %q", authHeader)
+			}
+		})
+	}
+}
+
+func writeTestArtifact(t *testing.T, dir, name string, data []byte) (fullPath, shaHex string, size int64) {
+	t.Helper()
+	fullPath = filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", fullPath, err)
+	}
+	if err := os.WriteFile(fullPath, data, 0o644); err != nil {
+		t.Fatalf("write %s: %v", fullPath, err)
+	}
+	sum := sha256.Sum256(data)
+	return fullPath, hex.EncodeToString(sum[:]), int64(len(data))
+}
+
+func makeTestPack(t *testing.T, dir, shaTag string, builtAt time.Time, sharedSegData, uniqueSegData []byte, colData []byte) PackResult {
+	t.Helper()
+	packDir := filepath.Join(dir, shaTag)
+	metaName := "treedb-index-meta-" + shaTag + ".tar.zst"
+	metaPath, metaSHA, metaSize := writeTestArtifact(t, packDir, metaName, []byte("meta-archive-"+shaTag))
+
+	sharedName := "value-l255-000001.log"
+	sharedPath, sharedSHA, sharedSize := writeTestArtifact(t, packDir, sharedName, sharedSegData)
+
+	uniqueName := "value-l0-000002.log"
+	uniquePath, uniqueSHA, uniqueSize := writeTestArtifact(t, packDir, uniqueName, uniqueSegData)
+
+	colName := "segment-000001.tca"
+	colPath, colSHA, colSize := writeTestArtifact(t, packDir, colName, colData)
+
+	m := Manifest{
+		FormatVersion:            FormatVersion,
+		PackKind:                 PackKindPhysical,
+		SchemaVersion:            1,
+		Repo:                     "tree-db/treedb-repo-mcp",
+		IndexedSHA:               shaTag,
+		BuiltAt:                  builtAt.UTC().Format(time.RFC3339),
+		ArchiveName:              "treedb-index-" + shaTag + ".tar.zst",
+		ArchiveSHA256:            metaSHA,
+		ArchiveBytes:             metaSize,
+		RemoteIndexArchiveName:   metaName,
+		RemoteIndexArchiveSHA256: metaSHA,
+		RemoteIndexArchiveBytes:  metaSize,
+		RemoteSegments: []RemoteSegmentEntry{
+			{Path: "treedb/leaf_vlog/" + sharedName, AssetName: sharedName, Bytes: sharedSize, SHA256: sharedSHA},
+			{Path: "treedb/value_vlog/" + uniqueName, AssetName: uniqueName, Bytes: uniqueSize, SHA256: uniqueSHA},
+			{Path: "treedb/column_assets/docs/assets/segments/" + colName, AssetName: colName, Bytes: colSize, SHA256: colSHA},
+		},
+		UnpackedBytes: metaSize + sharedSize + uniqueSize + colSize,
+		Files: []FileEntry{
+			{Path: "treedb/leaf_vlog/" + sharedName, Bytes: sharedSize, SHA256: sharedSHA},
+		},
+	}
+	return PackResult{
+		Manifest:               m,
+		ArchivePath:            metaPath,
+		RemoteIndexArchivePath: metaPath,
+		RemoteSegmentPaths:     []string{sharedPath, uniquePath, colPath},
+	}
+}
+
+func TestObjectStoreSnapshotAdapterRoundTripAndRollbackSafeGC(t *testing.T) {
+	ctx := context.Background()
+	storeRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	backend, err := NewObjectStoreBackend(ObjectStoreConfig{
+		Provider: ObjectStoreProviderFS,
+		Endpoint: storeRoot,
+	})
+	if err != nil {
+		t.Fatalf("NewObjectStoreBackend(fs): %v", err)
+	}
+	adapter, err := NewObjectStoreSnapshotAdapter(backend, "org/repo")
+	if err != nil {
+		t.Fatalf("NewObjectStoreSnapshotAdapter: %v", err)
+	}
+
+	t0 := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC)
+	sharedSeg := []byte("shared-immutable-leaf-vlog-segment-payload")
+
+	// Publish snapshot 1 (will become rollback target).
+	p1 := makeTestPack(t, workDir, "aaaaaaaaaaaa", t0, sharedSeg, []byte("unique-seg-1"), []byte("col-1"))
+	r1, err := adapter.PublishPack(ctx, p1, PublishPackOptions{
+		SnapshotID:         "snap-1",
+		CreatedAt:          t0,
+		RollbackPointerKey: DefaultRollbackPointerKey,
+	})
+	if err != nil {
+		t.Fatalf("PublishPack(snap-1): %v", err)
+	}
+	if r1.ObjectsUploaded != 5 || r1.ObjectsReused != 0 {
+		t.Fatalf("snap-1 upload counts = uploaded:%d reused:%d, want 5/0", r1.ObjectsUploaded, r1.ObjectsReused)
+	}
+
+	// Publish snapshot 2 (will be eligible for GC).
+	p2 := makeTestPack(t, workDir, "bbbbbbbbbbbb", t0.Add(time.Minute), sharedSeg, []byte("unique-seg-2"), []byte("col-2"))
+	r2, err := adapter.PublishPack(ctx, p2, PublishPackOptions{
+		SnapshotID:   "snap-2",
+		CreatedAt:    t0.Add(time.Minute),
+		ExpectedETag: r1.ETag,
+	})
+	if err != nil {
+		t.Fatalf("PublishPack(snap-2): %v", err)
+	}
+	if r2.ObjectsReused != 1 {
+		t.Fatalf("snap-2 expected 1 reused content-addressed segment, got %d", r2.ObjectsReused)
+	}
+
+	// Save snap-1 explicitly as rollback target before promoting snap-3.
+	snap1Raw, err := backend.Get(ctx, adapter.snapshotManifestKey("snap-1"))
+	if err != nil {
+		t.Fatalf("get snap-1 manifest: %v", err)
+	}
+	if err := backend.Put(ctx, adapter.joinKey(DefaultRollbackPointerKey), snap1Raw, "application/json"); err != nil {
+		t.Fatalf("write rollback pointer: %v", err)
+	}
+
+	// Publish snapshot 3 (live pointer).
+	p3 := makeTestPack(t, workDir, "cccccccccccc", t0.Add(2*time.Minute), sharedSeg, []byte("unique-seg-3"), []byte("col-3"))
+	r3, err := adapter.PublishPack(ctx, p3, PublishPackOptions{
+		SnapshotID:   "snap-3",
+		CreatedAt:    t0.Add(2 * time.Minute),
+		ExpectedETag: r2.ETag,
+	})
+	if err != nil {
+		t.Fatalf("PublishPack(snap-3): %v", err)
+	}
+	if r3.ObjectsReused != 1 {
+		t.Fatalf("snap-3 expected 1 reused segment, got %d", r3.ObjectsReused)
+	}
+
+	// Verify live manifest and companion releasepack manifest.
+	snap, packM, etag, err := adapter.PullManifest(ctx, PullOptions{})
+	if err != nil {
+		t.Fatalf("PullManifest(live): %v", err)
+	}
+	if snap.SnapshotID != "snap-3" || etag == "" {
+		t.Fatalf("unexpected live manifest: id=%q etag=%q", snap.SnapshotID, etag)
+	}
+	if packM == nil || packM.IndexedSHA != "cccccccccccc" {
+		t.Fatalf("unexpected companion manifest: %+v", packM)
+	}
+
+	// Verify snapshot checksums pass.
+	rep, err := adapter.VerifySnapshot(ctx, VerifySnapshotOptions{VerifyChecksums: true})
+	if err != nil {
+		t.Fatalf("VerifySnapshot(live): %v", err)
+	}
+	if rep.RemoteSegmentsOK != 2 || rep.RemoteColumnAssetOK != 1 || !rep.HasCompanionPack || !rep.ChecksumsVerified {
+		t.Fatalf("unexpected verify report: %+v", rep)
+	}
+
+	// PullAsset verifies SHA-256 and fails closed on mismatch.
+	dstOK := filepath.Join(workDir, "pulled-meta.tar.zst")
+	n, err := adapter.PullAsset(ctx, rep.MetaKey, dstOK, snap.MetaSHA256)
+	if err != nil || n != snap.MetaBytes {
+		t.Fatalf("PullAsset(ok) = (%d, %v), want (%d, nil)", n, err, snap.MetaBytes)
+	}
+	dstBad := filepath.Join(workDir, "pulled-bad.tar.zst")
+	if _, err := adapter.PullAsset(ctx, rep.MetaKey, dstBad, strings.Repeat("0", 64)); err == nil {
+		t.Fatalf("PullAsset(bad sha) succeeded, want error")
+	}
+	if _, err := os.Stat(dstBad); !os.IsNotExist(err) {
+		t.Fatalf("PullAsset(bad sha) left file behind: %v", err)
+	}
+
+	// Rollback-safe GC: keep only 1 recent snapshot (live snap-3) + rollback pointer (snap-1).
+	// snap-2 must be deleted; snap-1 and snap-3 must both remain intact and verifiable.
+	stats, err := adapter.GarbageCollect(ctx, ObjectStoreGCOptions{
+		GCOptions: objstore.GCOptions{
+			KeepRecentSnapshots: 1,
+		},
+		RollbackPointerKey: DefaultRollbackPointerKey,
+	})
+	if err != nil {
+		t.Fatalf("GarbageCollect: %v", err)
+	}
+	if stats.ExpiredManifestsDeleted != 1 {
+		t.Fatalf("ExpiredManifestsDeleted = %d, want 1 (stats=%+v)", stats.ExpiredManifestsDeleted, stats)
+	}
+	if _, err := adapter.VerifySnapshot(ctx, VerifySnapshotOptions{SnapshotID: "snap-1", VerifyChecksums: true}); err != nil {
+		t.Fatalf("rollback snapshot snap-1 damaged after GC: %v", err)
+	}
+	if _, err := adapter.VerifySnapshot(ctx, VerifySnapshotOptions{SnapshotID: "snap-3", VerifyChecksums: true}); err != nil {
+		t.Fatalf("live snapshot snap-3 damaged after GC: %v", err)
+	}
+	if _, err := backend.Stat(ctx, adapter.snapshotManifestKey("snap-2")); err == nil {
+		t.Fatalf("expected snap-2 manifest to be deleted by GC")
+	}
+
+	// Corrupt rollback pointer must fail closed with zero deletions.
+	if err := backend.Put(ctx, adapter.joinKey(DefaultRollbackPointerKey), []byte("{not-json"), "application/json"); err != nil {
+		t.Fatalf("corrupt rollback pointer: %v", err)
+	}
+	if _, err := adapter.GarbageCollect(ctx, ObjectStoreGCOptions{
+		RollbackPointerKey: DefaultRollbackPointerKey,
+	}); err == nil {
+		t.Fatalf("expected GarbageCollect to fail closed on corrupt rollback pointer")
+	}
+}
