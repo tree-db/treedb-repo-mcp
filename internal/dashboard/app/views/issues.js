@@ -291,7 +291,7 @@ function clearAndAppendIfNew(box, data, draw) {
 // Resolves or reopens the open issue. The button stays usable for the focus.
 async function changeState() {
   const v = view;
-  if (v.saving || !v.data) return;
+  if (v.saving || v.drawn !== v.wanted) return; // another error is on its way
   const { ctx, place, wanted } = v;
   const action = v.data.issue.state === 'resolved' ? 'reopen' : 'resolve';
   const period = periodFor(ctx.state.window);
