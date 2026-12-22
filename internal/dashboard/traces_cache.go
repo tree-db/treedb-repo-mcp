@@ -260,9 +260,9 @@ func (c *tracesListCache) getOrLoad(ctx context.Context, key tracesCacheKey, fn 
 			c.mu.Lock()
 			if c.flights[key] == fl {
 				delete(c.flights, key)
-			}
-			if err == nil && len(payload) > 0 {
-				c.putLocked(key, payload, c.nowLocked())
+				if err == nil && len(payload) > 0 && loadCtx.Err() == nil {
+					c.putLocked(key, payload, c.nowLocked())
+				}
 			}
 			c.mu.Unlock()
 			close(fl.done)

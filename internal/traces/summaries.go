@@ -63,6 +63,7 @@ type traceSummaries struct {
 	backfilling   atomic.Bool                            // full backfill currently scanning spans
 
 	reconciledPruneGen atomic.Uint64
+	buildGen           atomic.Uint64 // bumped at start and end of every backfillAllSummaries
 
 	// Guarded by write lock (s.writeSem).
 	pendingRebuild map[string]struct{}
@@ -764,7 +765,11 @@ func (s *TraceStore) ensureSummariesReady(ctx context.Context) error {
 
 func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 	s.summaries.backfilling.Store(true)
-	defer s.summaries.backfilling.Store(false)
+	s.summaries.buildGen.Add(1)
+	defer func() {
+		s.summaries.buildGen.Add(1)
+		s.summaries.backfilling.Store(false)
+	}()
 
 	// Fence any in-flight WriteSpans that checked summariesActive() and got a
 	// nil plan before StartSummaries set inUse=true so it commits before we scan.
@@ -970,7 +975,8 @@ func (s *TraceStore) clearSummaryRows(ctx context.Context) error {
 }
 
 func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
-	for {
+	attempted := make(map[string]struct{})
+	for rounds := 0; rounds < 4; rounds++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -979,6 +985,9 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 			return err
 		}
 		for tid := range s.summaries.pendingRebuild {
+			if _, seen := attempted[tid]; seen {
+				continue
+			}
 			traceIDs = append(traceIDs, tid)
 			if len(traceIDs) >= summaryBackfillPage {
 				break
@@ -1003,9 +1012,13 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 			for _, id := range indexedIDs {
 				if bytes.HasPrefix(id, summaryKeyPrefix) {
 					tid := string(id[len(summaryKeyPrefix):])
-					if tid != "" && !slices.Contains(traceIDs, tid) {
-						traceIDs = append(traceIDs, tid)
+					if tid == "" || slices.Contains(traceIDs, tid) {
+						continue
 					}
+					if _, seen := attempted[tid]; seen {
+						continue
+					}
+					traceIDs = append(traceIDs, tid)
 				}
 			}
 		}
@@ -1013,11 +1026,15 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 			return nil
 		}
 		for _, tid := range traceIDs {
+			attempted[tid] = struct{}{}
 			if err := s.rebuildSingleSummary(ctx, tid); err != nil {
 				return err
 			}
 		}
 	}
+	// Deferred traces remain marked dirty on disk and are retried in later worker passes.
+	s.wakeSummaries()
+	return nil
 }
 
 func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) error {
@@ -1451,9 +1468,11 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 	if s == nil || !s.SummariesReady() {
 		return zero, false, nil
 	}
+	genAtStart := s.summaries.buildGen.Load()
+	pruneAtStart := s.pruneMutationGen.Load()
 	// If Prune ran since the last summary reconciliation, fall back until the
 	// background worker completes a full rebuild (Prune may use any cutoff).
-	if s.pruneMutationGen.Load() != s.summaries.reconciledPruneGen.Load() {
+	if pruneAtStart != s.summaries.reconciledPruneGen.Load() {
 		s.wakeSummaries()
 		return zero, false, nil
 	}
@@ -1509,6 +1528,7 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 	remainingLimit := maxSummaryScanLimit
 	rangeTruncated := false
 	hasCutoff := false
+	var lastCutoffDescKey int64
 	needFallback := false
 
 	for {
@@ -1671,6 +1691,7 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 
 		if roundCutoff {
 			hasCutoff = true
+			lastCutoffDescKey = cutoffDescKey
 			if len(rows) >= want {
 				break
 			}
@@ -1687,6 +1708,16 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 		break
 	}
 	if rangeTruncated && len(rows) < want {
+		return zero, false, nil
+	}
+	// Non-positive timestamps all share math.MaxInt64 in last_span_ns_desc; if
+	// the scan cap truncated inside that bucket, fall back so ordering stays exact.
+	if rangeTruncated && hasCutoff && lastCutoffDescKey == math.MaxInt64 {
+		return zero, false, nil
+	}
+	if !s.SummariesReady() || s.summaries.buildGen.Load() != genAtStart ||
+		s.pruneMutationGen.Load() != pruneAtStart ||
+		s.pruneMutationGen.Load() != s.summaries.reconciledPruneGen.Load() {
 		return zero, false, nil
 	}
 

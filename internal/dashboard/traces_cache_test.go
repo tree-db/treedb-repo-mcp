@@ -131,6 +131,38 @@ func TestTracesListCache_SingleflightTTLAndErrors(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("expected lone caller cancellation to cancel loadCtx")
 	}
+
+	// 7. An abandoned canceled flight finishing after a replacement must not overwrite the replacement.
+	raceKey := tracesCacheKey{limit: 777}
+	oldStarted := make(chan struct{})
+	releaseOld := make(chan struct{})
+	oldDone := make(chan struct{})
+	cctx, ccancel := context.WithCancel(context.Background())
+	go func() {
+		defer close(oldDone)
+		_, _, _ = cache.getOrLoad(cctx, raceKey, func(context.Context) ([]byte, error) {
+			close(oldStarted)
+			<-releaseOld
+			return []byte(`{"from":"abandoned"}`), nil
+		})
+	}()
+	<-oldStarted
+	ccancel()
+	time.Sleep(10 * time.Millisecond)
+	pNew, _, err := cache.getOrLoad(context.Background(), raceKey, func(context.Context) ([]byte, error) {
+		return []byte(`{"from":"replacement"}`), nil
+	})
+	if err != nil || string(pNew) != `{"from":"replacement"}` {
+		t.Fatalf("replacement failed: %q err=%v", pNew, err)
+	}
+	close(releaseOld)
+	<-oldDone
+	pCheck, hit, err := cache.getOrLoad(context.Background(), raceKey, func(context.Context) ([]byte, error) {
+		return []byte(`{"from":"unexpected"}`), nil
+	})
+	if err != nil || !hit || string(pCheck) != `{"from":"replacement"}` {
+		t.Fatalf("abandoned flight overwrote replacement: hit=%v payload=%q err=%v", hit, pCheck, err)
+	}
 }
 
 func TestTracesListCache_RLSScopeIsolation(t *testing.T) {
