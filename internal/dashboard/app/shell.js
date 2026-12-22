@@ -13,6 +13,7 @@ import {
   post,
 } from './api.js';
 import * as components from './components.js';
+import { headerModel, showsFleetSummary } from './header-model.js';
 
 const { el, clearAndAppend, fmtTokens, relTime, copyToClipboard, paletteIcon } = components;
 
@@ -161,6 +162,9 @@ function initShell() {
         }
       }
     }
+    // Follow the view at once, before its data loads, so the summary does not flash.
+    if (fleetKpiBar) fleetKpiBar.hidden = !showsFleetSummary(st.view);
+    if (triageStrip && !showsFleetSummary(st.view)) triageStrip.hidden = true;
     if (fleetKpiBar) {
       for (const card of fleetKpiBar.querySelectorAll('.kpi-card')) {
         if (!card.dataset.kpiDest) continue;
@@ -222,59 +226,42 @@ function initShell() {
     const leases = overview.leases || {};
     const messages = overview.messages || {};
     const activity = overview.activity || {};
-    const storageAlerts = Array.isArray(overview.storage_alerts) ? overview.storage_alerts : [];
-
-    // Header health pill & triage strip
-    const alerts = [];
     const staleLeases = Number(leases.stale_count || 0);
-    if (storageAlerts.length > 0) {
-      alerts.push({
-        tone: 'danger',
-        text: `${storageAlerts.length} storage alert${storageAlerts.length === 1 ? '' : 's'}`,
-        action: () => store.navigate('repos', { subview: 'storage', anchor: 'storageHygieneSection' }),
-      });
-    }
-
-    const healthTone = (() => {
-      const h = String(overview.overall_health || '').toLowerCase();
-      if (storageAlerts.length > 0 || h === 'error' || h === 'degraded' || h === 'critical' || h === 'red') return 'danger';
-      if (h === 'stale' || h === 'warn' || h === 'warning' || h === 'indexing' || h === 'yellow') return 'warn';
-      return 'ok';
-    })();
+    const model = headerModel(overview, store.getState().view);
+    const openAlert = () => store.navigate('repos', { subview: 'storage', anchor: 'storageHygieneSection' });
 
     if (headerHealthPill) {
-      if (alerts.length > 0) {
-        // Avoid duplicating alerts already shown in #triageStrip and the KPI ribbon.
-        headerHealthPill.hidden = true;
-      } else if (!standalone && overview.repo_count > 0) {
-        headerHealthPill.hidden = false;
-        headerHealthPill.className = `app-health-pill tone-${healthTone}`;
-        headerHealthPill.textContent = `${overview.repo_count} repos · ${overview.overall_health || 'green'}`;
-        headerHealthPill.onclick = (ev) => { ev.preventDefault(); store.navigate('repos', { subview: 'list' }); };
-      } else {
-        headerHealthPill.hidden = true;
+      const { pill } = model;
+      headerHealthPill.hidden = !pill;
+      if (pill) {
+        const dest = pill.kind === 'alert'
+          ? { view: 'repos', subview: 'storage', anchor: 'storageHygieneSection' }
+          : { view: 'repos', subview: 'list', anchor: '' };
+        headerHealthPill.className = `app-health-pill tone-${pill.tone}`;
+        headerHealthPill.textContent = pill.text;
+        headerHealthPill.href = buildURL(location.pathname, { ...store.getState(), ...dest, params: {} });
+        headerHealthPill.onclick = (ev) => {
+          if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+          ev.preventDefault();
+          store.navigate(dest.view, { subview: dest.subview, anchor: dest.anchor });
+        };
       }
     }
 
     if (triageStrip) {
-      if (alerts.length === 0) {
-        triageStrip.hidden = true;
-        triageStrip.replaceChildren();
-      } else {
-        triageStrip.hidden = false;
-        const nodes = alerts.map((a) =>
-          el('div', { class: 'triage-item alert-sample' },
-            paletteIcon('warning', 16),
-            el('span', null, a.text),
-            el('button', { type: 'button', class: 'button outline btn-sm', onClick: a.action }, 'Inspect'),
-          ),
-        );
-        clearAndAppend(triageStrip, nodes);
-      }
+      triageStrip.hidden = !model.showStrip;
+      clearAndAppend(triageStrip, model.alerts.map((a) =>
+        el('div', { class: 'triage-item alert-sample' },
+          paletteIcon('warning', 16),
+          el('span', null, a.text),
+          el('button', { type: 'button', class: 'button outline btn-sm', onClick: openAlert }, 'Inspect'),
+        ),
+      ));
     }
 
-    // Stable clickable <a class="kpi-card"> ribbon (never vanishes/jumps on tab switch)
+    // Clickable <a class="kpi-card"> ribbon, shown on the Agents view only
     if (fleetKpiBar) {
+      fleetKpiBar.hidden = !model.showRibbon;
       const blockedCount = Number(agents.blocked_count || 0);
       const activeHint = blockedCount > 0
         ? `${blockedCount} blocked · ${agents.working_count || 0} working · ${agents.push_connected_count || 0} live`
@@ -325,9 +312,9 @@ function initShell() {
           {
             label: 'Repos & Health',
             value: String(overview.repo_count || 0),
-            hint: `${(Number(overview.total_disk_mib || 0) / 1024).toFixed(1)} GiB · ${overview.overall_health || 'green'}`,
+            hint: model.reposHint,
             view: 'repos',
-            tone: healthTone,
+            tone: model.healthTone,
           },
         );
       }
@@ -487,6 +474,7 @@ function initShell() {
   store.subscribe((st, changed) => {
     syncChromeFromState(st);
     if ('view' in changed) {
+      renderTriageAndKPIs(st.overview);
       viewChangedPending = true;
       activeController?.abort();
       void poll.runNow();
