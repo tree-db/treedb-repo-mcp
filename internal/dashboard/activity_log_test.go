@@ -480,6 +480,7 @@ func TestHandleListTraces_ForwardsHasMore(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("WriteSpans 2: %v", err)
 	}
+	h.tracesCache.clear() // bypass 4s /api/traces TTL cache to assert fresh has_more immediately
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/traces?limit=1", nil))
 	if rec.Code != http.StatusOK {
