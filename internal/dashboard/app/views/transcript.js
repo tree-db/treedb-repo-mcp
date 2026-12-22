@@ -21,6 +21,8 @@ export function stepRole({ span, label }) {
   if (span.op_name === 'chat') return 'agent';
   if (span.op_name === 'generic') return 'result'; // agy does not say which call it answers
   if (span.op_name === 'system_message') return 'system';
+  // Wraps a whole review and is no reply, though it names the model.
+  if (span.op_name === 'autoreview') return span.status === 'error' ? 'error' : '';
   // Clients name their model calls freely, such as llm.chat or agent.turn.
   if (span.model || Number(span.input_tokens || 0) + Number(span.output_tokens || 0) > 0) return 'agent';
   return span.status === 'error' ? 'error' : '';
@@ -45,7 +47,13 @@ export function transcriptSteps(rows) {
     (inside ? inside.inner : steps).push(step);
     if (inside || role === 'tool') owner.set(row.index, inside || step);
   }
-  for (const step of steps) step.win = firstWindow(step.inner, '');
+  // Rows come one branch at a time. A conversation is read by time.
+  const byTime = (a, b) => Number(a.row.span.start_ns || 0) - Number(b.row.span.start_ns || 0);
+  steps.sort(byTime);
+  for (const step of steps) {
+    step.inner.sort(byTime);
+    step.win = firstWindow(step.inner, '');
+  }
   return { steps, skipped };
 }
 

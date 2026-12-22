@@ -32,6 +32,9 @@ test('links keep balanced brackets and drop trailing punctuation', () => {
 test('Markdown blocks become elements and lose no text', () => {
   assert.deepEqual(tags('# Title\n\npara **bold** `code`\n\n- a\n- b\n\n3. c\n\n> q\n\n| a |\n| - |'), ['p', 'p', 'strong', 'code', 'ul', 'li', 'li', 'ol', 'li', 'blockquote', 'pre']);
   assert.equal(renderRich(el, '3. c')[0].attrs.start, '3');
+  const inline = renderRich(el, '```foo``` is inline\nand this is prose');
+  assert.ok(inline.every((n) => n.tag !== 'pre'), 'inline code does not open a block');
+  assert.match(text(inline), /foo.*and this is prose/s);
   const fenced = renderRich(el, '```js\n# not a heading\n```\nafter');
   assert.deepEqual(fenced.map((n) => [n.tag, text(n)]), [['pre', '# not a heading'], ['p', 'after']]);
   assert.equal(text(renderRich(el, '```\nnever closed')), 'never closed');
@@ -80,6 +83,23 @@ test('steps keep their order, and work inside a tool is grouped under it', () =>
   assert.deepEqual(shownSteps(steps, win, new Set(['t'])).map((s) => s.id), ['a', 't', 'sub', 'subtool', 't2']);
   assert.deepEqual(firstWindow(steps, 'subtool'), { start: 2, end: 6 });
   assert.deepEqual(firstWindow(steps, 'gone'), { start: 0, end: 6 });
+});
+
+test('steps of different branches are in time order', () => {
+  const at = (id, start, extra, children = []) => { const n = node(id, { start_ns: start, ...extra }); n.children = children; return n; };
+  const { steps } = transcriptSteps(flattenSpanTree([
+    at('chat-10', 10, { op_name: 'chat' }, [at('tool-30', 30, { op_name: 'execute_tool' }, [
+      at('sub-31', 31, { op_name: 'chat' }, [at('read-35', 35, { op_name: 'execute_tool' })]), at('sub-33', 33, { op_name: 'chat' }),
+    ])]),
+    at('chat-20', 20, { op_name: 'chat' }),
+  ]));
+  assert.deepEqual(steps.map((s) => s.id), ['chat-10', 'chat-20', 'tool-30']);
+  assert.deepEqual(steps[2].inner.map((s) => s.id), ['sub-31', 'sub-33', 'read-35']);
+});
+
+test('the wrapper of a review is shown only when it failed', () => {
+  const roles = (status) => transcriptSteps(flattenSpanTree([node('w', { op_name: 'autoreview', model: 'm', status })])).steps.map((s) => s.role);
+  assert.deepEqual([roles('ok'), roles('error')], [[], ['error']]);
 });
 
 test('model calls are found under any name', () => {
