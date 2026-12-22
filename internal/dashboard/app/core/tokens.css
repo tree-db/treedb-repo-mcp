@@ -1,0 +1,69 @@
+/* Reusable TreeDB Web App Framework design tokens (Framework B Layer 4).
+ * Zero dependencies. Compatible with dark and light themes via:
+ *   <html data-theme="dark">  (default)
+ *   <html data-theme="light">
+ * Base palette tokens are imported strictly from /dashboard/site/theme.css
+ * (no raw hex or rgb/rgba color literals allowed under app/).
+ */
+
+@import url("/dashboard/site/theme.css");
+
+:root,
+:root[data-theme="dark"],
+:root[data-theme="light"] {
+  /* Derived semantic surfaces & text */
+  --studio: color-mix(in srgb, var(--bg) 68%, var(--surface));
+  --raised: color-mix(in srgb, var(--surface) 88%, var(--text));
+  --selected: color-mix(in srgb, var(--accent-secondary) 14%, var(--surface));
+  --copy: var(--text);
+  --secondary: color-mix(in srgb, var(--text) 68%, var(--surface));
+  --muted: var(--secondary);
+  --line: color-mix(in srgb, var(--text) var(--border-contrast), var(--surface));
+  --line-color: var(--line);
+  --edge: color-mix(in srgb, var(--text) 34%, var(--surface));
+  --control: var(--accent);
+
+  --surface-elevated: var(--raised);
+  --surface-subtle: var(--studio);
+  --input-bg: var(--bg);
+  --tint: var(--selected);
+  --row-hover: var(--selected);
+  --accent-border: var(--control);
+
+  /* Semantic status tones */
+  --ok: var(--control);
+  --ok-text: var(--accent-text);
+  --ok-bg: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  --warn: var(--accent-red);
+  --warn-text: var(--accent-red);
+  --warn-bg: color-mix(in srgb, var(--accent-red) 12%, var(--surface));
+  --danger: var(--accent-red);
+  --danger-text: var(--accent-red);
+  --danger-bg: color-mix(in srgb, var(--accent-red) 12%, var(--surface));
+  --info: var(--accent-secondary);
+  --info-text: var(--accent-secondary);
+  --info-bg: color-mix(in srgb, var(--accent-secondary) 12%, var(--surface));
+
+  /* Elevation */
+  --panel-shadow: 0 12px 28px -10px color-mix(in srgb, var(--bg) var(--shadow-depth), transparent);
+
+  /* Spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  /* Radii */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  /* Layering */
+  --z-base: 0;
+  --z-header: 40;
+  --z-overlay: 60;
+  --z-modal: 80;
+}
