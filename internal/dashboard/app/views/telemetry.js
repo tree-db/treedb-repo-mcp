@@ -189,6 +189,7 @@ function createInitialState() {
     onClickBound: null,
     searchTimer: null,
     activeSub: 'calls',
+    linkedSessionId: '', // from the URL
     prevSub: '',
     // Monotonic per-loader request generation counters
     coreReqGen: 0,
@@ -1018,7 +1019,8 @@ function renderSessionDrawer(ctx) {
     if (calls.length === 0) {
       body = emptyState('No calls recorded for this session');
     } else {
-      body = el('div', tableArea('Calls in this session'),
+      const cut = calls.length >= 200; // as many as the server sends
+      body = [cut ? el('p', { class: 'muted' }, `The newest ${calls.length} calls.`) : null, el('div', tableArea('Calls in this session'),
         el('table', { class: 'data-table calls-table' },
           el('thead', null,
             el('tr', null,
@@ -1062,7 +1064,7 @@ function renderSessionDrawer(ctx) {
             }),
           ),
         ),
-      );
+      )];
     }
   }
 
@@ -1090,7 +1092,9 @@ function renderSessionsTab(ctx) {
 
   if (st.sessionsError && !hasSessForScope) {
     ctx.ui.setSearchSummary(0, null);
-    clearAndAppend(st.bodyEl, errorState(st.sessionsError, () => void loadSessions(ctx)));
+    // The calls of a linked session do not need the list.
+    const linked = st.activeSessionId === st.linkedSessionId ? renderSessionDrawer(ctx) : null;
+    clearAndAppend(st.bodyEl, [linked, errorState(st.sessionsError, () => void loadSessions(ctx))]);
     return;
   }
   if (st.sessionsError && hasSessForScope) {
@@ -1184,8 +1188,10 @@ function renderSessionsTab(ctx) {
       ),
   ));
 
+  // A linked session comes first. The list below it can be long.
   const drawer = renderSessionDrawer(ctx);
-  if (drawer) nodes.push(drawer);
+  if (drawer && st.activeSessionId === st.linkedSessionId) nodes.unshift(drawer);
+  else if (drawer) nodes.push(drawer);
 
   ctx.ui.setSearchSummary(sessions.length, sessions.length, 'sessions');
   clearAndAppend(st.bodyEl, nodes);
@@ -2499,6 +2505,11 @@ export default {
     st.prevSub = nextSub;
     if (nextSub === 'sessions') {
       await loadSessions(ctx, signal);
+      const linked = String(ctx.state?.params?.session_id || '').trim();
+      if (!signal?.aborted && linked !== st.linkedSessionId) {
+        st.linkedSessionId = linked;
+        if (linked) await loadSessionCalls(ctx, linked);
+      }
       return;
     }
     if (nextSub === 'traces') {

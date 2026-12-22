@@ -1734,3 +1734,50 @@ test('P50 and P95 show a dash when no span has a duration', async () => {
     telemetryView.unmount?.(ctx);
   }
 });
+
+test('a session link shows its calls when the list fails', async () => {
+  const { ctx } = makeCtx({
+    state: { subview: 'sessions', params: { session_id: 'linked-1' } },
+    responder: (path) => {
+      if (path.startsWith('/api/sessions/calls')) return { calls: [{ id: 'c1', tool: 'search_code' }] };
+      throw new Error('list is broken');
+    },
+  });
+  telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  const text = ctx.root.textContent;
+  assert.ok(text.includes('search_code'), text);
+  assert.ok(text.includes('list is broken'));
+  telemetryView.unmount(ctx);
+});
+
+test('a session link opens its calls above the list, once', async () => {
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'sessions', params: { session_id: 'linked-1' } },
+    responder: (path) => (path.startsWith('/api/sessions/calls') ? { calls: [] } : { sessions: [] }),
+  });
+  telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await telemetryView.refresh(ctx);
+  assert.equal(calls.filter((c) => String(c.path || c).startsWith('/api/sessions/calls?session_id=linked-1')).length, 1);
+  const text = ctx.root.textContent;
+  assert.ok(text.includes('No calls recorded for this session'));
+  assert.ok(text.indexOf('No calls recorded for this session') < text.indexOf('Call-by-Call Sessions'));
+  telemetryView.unmount(ctx);
+});
+
+test('the calls of a long session say that only the newest are shown', async () => {
+  for (const [n, want] of [[199, false], [200, true]]) {
+    const { ctx } = makeCtx({
+      state: { subview: 'sessions', window: '24h', params: { session_id: 'long' } },
+      responder: (path) => (path.startsWith('/api/sessions/calls')
+        ? { calls: Array.from({ length: n }, (_, i) => ({ id: `c${i}`, tool: 'search_code' })) } : { sessions: [] }),
+    });
+    await telemetryView.mount(ctx);
+    await telemetryView.refresh(ctx);
+    await new Promise((r) => { setTimeout(r, 15); });
+    assert.equal(ctx.root.querySelectorAll('tr').length > n, true);
+    assert.equal(/The newest 200 calls/.test(ctx.root.textContent), want, `${n} calls`);
+    telemetryView.unmount?.(ctx);
+  }
+});

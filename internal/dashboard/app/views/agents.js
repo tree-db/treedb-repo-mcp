@@ -43,6 +43,19 @@ export function headlineForAgent(agent) {
   );
 }
 
+// Opens the runs of an agent. A short session ID, such as "default", is a placeholder.
+export function runLink(agent, currentWindow, nowSec = Date.now() / 1000) {
+  const sessionId = String(agent?.session_id || '').trim();
+  const age = nowSec - Number(agent?.last_seen_at || nowSec);
+  const hours = { '15m': 0.25, '1h': 1, '24h': 24, '7d': 168 }[currentWindow] || 720;
+  return {
+    repo: '',
+    search: sessionId.length >= 16 ? sessionId : '',
+    window: age <= hours * 3600 ? currentWindow : age <= 86400 ? '24h' : age <= 7 * 86400 ? '7d' : '30d',
+    params: { agent: agent?.agent_id || '' },
+  };
+}
+
 export function shortModel(model) {
   const raw = String(model || '').trim();
   if (!raw) return '';
@@ -662,6 +675,11 @@ function renderAgentCard(ctx, node) {
         params: { session_id: agent.session_id || '', agent_id: agent.agent_id || '' },
       }),
     }, 'Traces'),
+    el('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm',
+      onClick: () => navigate('runs', runLink(agent, ctx.state.window)),
+    }, 'Run'),
   ];
 
   if (agent.resume_command) {
@@ -867,6 +885,11 @@ function renderInactiveDrawer(ctx) {
                       params: { session_id: a.session_id || '', agent_id: a.agent_id || '' },
                     }),
                   }, 'Traces'),
+                  el('button', {
+                    type: 'button',
+                    class: 'btn btn-ghost btn-sm',
+                    onClick: () => navigate('runs', runLink(a, ctx.state.window)),
+                  }, 'Run'),
                   a.resume_command
                     ? el('button', {
                         type: 'button',
