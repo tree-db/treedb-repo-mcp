@@ -242,6 +242,7 @@ test('historyMode adds a Back step for places, not filters', () => {
   assert.equal(historyMode(list, trace), 'push');
   assert.equal(historyMode(trace, { ...trace, params: { trace_id: 't1', span_id: 's1' } }), 'push');
   assert.equal(historyMode(list, { ...list, view: 'agents' }), 'push');
+  assert.equal(historyMode({ view: 'issues', params: { state: 'all' } }, { view: 'issues', params: { state: 'all', issue: 'f1' } }), 'push');
   for (const filter of [{ search: 'x' }, { repo: 'example/engine' }, { window: '7d' }, { params: { agent_id: 'a' } }]) {
     assert.equal(historyMode(list, { ...list, ...filter }), 'replace');
   }
