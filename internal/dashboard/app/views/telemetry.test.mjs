@@ -1354,6 +1354,18 @@ test('leaving an agent link clears its filter, but keeps one typed over it', asy
   telemetryView.unmount(ctx);
 });
 
+test('a refresh replaces a search that is still waiting to start', async () => {
+  const { ctx, calls } = makeCtx({ state: { subview: 'traces', search: 'typed' }, responder: () => ({ enabled: true, traces: [] }) });
+  await telemetryView.mount(ctx);
+  telemetryView.onSearch({ ...ctx, state: { ...ctx.state } }, 'typed');
+  ctx.state.search = 'restored';
+  await telemetryView.refresh(ctx);
+  await new Promise((resolve) => { setTimeout(resolve, 200); });
+  assert.ok(calls.some((p) => p.includes('q=restored')));
+  assert.ok(!calls.some((p) => p.includes('q=typed')), 'the replaced search must not run');
+  telemetryView.unmount(ctx);
+});
+
 test('Back between spans selects without a request, also while the trace is loading', async () => {
   let release;
   const spans = ['a', 'b'].map((id) => ({ span: { trace_id: 't', span_id: id, op_name: id, start_ns: 1, duration_ms: 1 }, has_payload: false }));
