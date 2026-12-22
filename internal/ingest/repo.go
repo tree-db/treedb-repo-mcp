@@ -96,6 +96,10 @@ type RepoSyncOptions struct {
 	Logf             func(format string, args ...any)
 }
 
+// testBeforeRepoReachRebuild is an optional hook used by unit tests to
+// observe committed sync_state right before RebuildCodeGraphReachIndexContext runs.
+var testBeforeRepoReachRebuild func()
+
 // testBeforeRepoVectorRebuild is an optional hook used by unit tests to
 // observe committed sync_state right before RebuildVectorIndexesContext runs.
 var testBeforeRepoVectorRebuild func()
@@ -275,6 +279,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	stateDur := time.Since(stateStart)
 
 	var (
+		reachDur    time.Duration
 		vecDur      time.Duration
 		cochangeDur time.Duration
 	)
@@ -290,11 +295,28 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		if len(headShort) > 10 {
 			headShort = headShort[:10]
 		}
-		opts.Logf("[ingest] SyncRepo timings: head=%s indexed=%d deleted=%d chunks=%d total=%s list=%s del=%s sync=%s ci=%s state=%s vec=%s cochange=%s err=%v",
+		opts.Logf("[ingest] SyncRepo timings: head=%s indexed=%d deleted=%d chunks=%d total=%s list=%s del=%s sync=%s ci=%s state=%s reach=%s vec=%s cochange=%s err=%v",
 			headShort, stats.FilesIndexed, stats.FilesDeleted, stats.ChunksWritten,
 			totalDur.Round(time.Millisecond), listDur.Round(time.Millisecond), delDur.Round(time.Millisecond),
 			syncDur.Round(time.Millisecond), ciDur.Round(time.Millisecond), stateDur.Round(time.Millisecond),
-			vecDur.Round(time.Millisecond), cochangeDur.Round(time.Millisecond), resErr)
+			reachDur.Round(time.Millisecond), vecDur.Round(time.Millisecond), cochangeDur.Round(time.Millisecond), resErr)
+	}
+
+	// Rebuild the precomputed native code-graph reachability index AFTER
+	// persisting sync_state so commit-pinned overlay queries never fail closed
+	// across a reach rebuild (readers fall back seamlessly to live BFS while
+	// m\x1freach is absent).
+	if st.HasNativeCodeGraph() && !st.HasCodeGraphReachIndex() {
+		if testBeforeRepoReachRebuild != nil {
+			testBeforeRepoReachRebuild()
+		}
+		reachStart := time.Now()
+		if _, err := st.RebuildCodeGraphReachIndexContext(ctx); err != nil {
+			reachDur = time.Since(reachStart)
+			logSyncTimings(err)
+			return stats, fmt.Errorf("rebuild native code graph reach index: %w", err)
+		}
+		reachDur = time.Since(reachStart)
 	}
 
 	if testBeforeRepoVectorRebuild != nil {
@@ -303,11 +325,15 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	if useEmbeddings {
 		vecStart := time.Now()
 		needsVectorRebuild := stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0
-		if !needsVectorRebuild && st.RepoChunks != nil {
+		if needsVectorRebuild {
+			st.InvalidateRepoVectorPolicyCache()
+		} else if st.RepoChunks != nil {
 			liveDocs, definitelyEmpty := store.CollectionLiveDocsForVectorPolicy(st.RepoChunks)
-			if !definitelyEmpty {
+			if !definitelyEmpty && !st.IsRepoVectorPolicyHealthy(liveDocs) {
 				if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || store.ShouldRebuildVectorIndex(vs, liveDocs, false) {
 					needsVectorRebuild = true
+				} else {
+					st.MarkRepoVectorPolicyHealthy(liveDocs)
 				}
 			}
 		}
@@ -498,13 +524,9 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 			return stats, err
 		}
 	}
-	if st.HasNativeCodeGraph() && !st.HasCodeGraphReachIndex() {
-		if _, err := st.RebuildCodeGraphReachIndex(); err != nil {
-			return stats, fmt.Errorf("rebuild native code graph reach index: %w", err)
-		}
-	}
-	// Persist sync_state before RebuildVectorIndexesContext so commit-pinned
-	// overlay queries do not stay blinded across a slow vector rebuild/GC pass.
+	// Persist sync_state before RebuildCodeGraphReachIndexContext and
+	// RebuildVectorIndexesContext so commit-pinned overlay queries do not stay
+	// blinded across a slow reach or vector rebuild/GC pass.
 	prev, hasPrev, _ := st.GetSyncState("repo")
 	didInvalidate := hasPrev && prev.BaseInvalidated && !priorBaseInvalidated
 	if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || didInvalidate {
@@ -573,13 +595,22 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 			return stats, fmt.Errorf("save repo sync state: %w", err)
 		}
 	}
+	if st.HasNativeCodeGraph() && !st.HasCodeGraphReachIndex() {
+		if _, err := st.RebuildCodeGraphReachIndexContext(ctx); err != nil {
+			return stats, fmt.Errorf("rebuild native code graph reach index: %w", err)
+		}
+	}
 	if useEmbeddings {
 		needsVectorRebuild := stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0
-		if !needsVectorRebuild && st.RepoChunks != nil {
+		if needsVectorRebuild {
+			st.InvalidateRepoVectorPolicyCache()
+		} else if st.RepoChunks != nil {
 			liveDocs, definitelyEmpty := store.CollectionLiveDocsForVectorPolicy(st.RepoChunks)
-			if !definitelyEmpty {
+			if !definitelyEmpty && !st.IsRepoVectorPolicyHealthy(liveDocs) {
 				if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || store.ShouldRebuildVectorIndex(vs, liveDocs, false) {
 					needsVectorRebuild = true
+				} else {
+					st.MarkRepoVectorPolicyHealthy(liveDocs)
 				}
 			}
 		}
@@ -2715,12 +2746,8 @@ func syncFileList(
 		}
 	}
 	if hasEdges && !incompleteNativeBackfill && !st.HasNativeCodeGraph() {
-		if err := st.MarkNativeCodeGraphReady(); err != nil {
+		if err := st.MarkNativeCodeGraphReadyOnly(); err != nil {
 			return fmt.Errorf("mark native code graph ready: %w", err)
-		}
-	} else if hasEdges && st.HasNativeCodeGraph() && !st.HasCodeGraphReachIndex() {
-		if _, err := st.RebuildCodeGraphReachIndex(); err != nil {
-			return fmt.Errorf("rebuild native code graph reach index: %w", err)
 		}
 	}
 	if stats.OversizedEmbedTexts > 0 && opts.Logf != nil {

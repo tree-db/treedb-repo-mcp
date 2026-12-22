@@ -129,3 +129,207 @@ func TestSyncRepo_CommitsSyncStateBeforeVectorRebuildAndLogsReason(t *testing.T)
 		t.Fatalf("follow-up SyncRepo: %v", err)
 	}
 }
+
+func TestSyncRepo_CommitsSyncStateBeforeReachRebuildAndSelfHeals(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@example.com")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "core.go"), []byte("package core\n\nfunc Target() {}\nfunc CallerA() { Target() }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "initial")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.GitHubRepo = "tree-db/syncrepo-reach-latency-test"
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	if !st.HasNativeCodeGraph() || !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected native graph and reach index after initial SyncRepo")
+	}
+
+	if err := os.WriteFile(filepath.Join(repoDir, "core.go"), []byte("package core\n\nfunc Target() {}\nfunc CallerA() { Target() }\nfunc CallerB() { CallerA() }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "add callerB")
+	newHead := runGit("rev-parse", "HEAD")
+
+	cCtx, cancel := context.WithCancel(ctx)
+	var observedBeforeReach bool
+	testBeforeRepoReachRebuild = func() {
+		rec, ok, getErr := st.GetSyncState("repo")
+		if getErr != nil || !ok {
+			t.Errorf("GetSyncState(repo) before reach rebuild: ok=%v err=%v", ok, getErr)
+			return
+		}
+		if rec.HeadSHA != newHead || rec.BaseInvalidated || rec.WorkingTreeClean == nil || !*rec.WorkingTreeClean {
+			t.Errorf("expected coherent committed sync_state before reach rebuild (head=%s), got %+v", newHead, rec)
+			return
+		}
+		if st.HasCodeGraphReachIndex() {
+			t.Errorf("expected reach index invalidated before RebuildCodeGraphReachIndexContext runs")
+			return
+		}
+		observedBeforeReach = true
+		cancel()
+	}
+	defer func() { testBeforeRepoReachRebuild = nil }()
+
+	_, err = SyncRepo(cCtx, st, RepoSyncOptions{SkipEmbeddings: true})
+	testBeforeRepoReachRebuild = nil
+	cancel()
+	if !observedBeforeReach {
+		t.Fatalf("testBeforeRepoReachRebuild hook never fired")
+	}
+	if err == nil || !strings.Contains(err.Error(), "rebuild native code graph reach index") {
+		t.Fatalf("expected rebuild native code graph reach index cancel error, got %v", err)
+	}
+
+	rec, ok, getErr := st.GetSyncState("repo")
+	if getErr != nil || !ok {
+		t.Fatalf("GetSyncState(repo): ok=%v err=%v", ok, getErr)
+	}
+	if rec.HeadSHA != newHead || rec.BaseInvalidated || rec.WorkingTreeClean == nil || !*rec.WorkingTreeClean {
+		t.Fatalf("expected coherent sync_state after canceled reach rebuild, got %+v", rec)
+	}
+
+	// Follow-up clean SyncRepo must rebuild the reach index and reflect CallerB.
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("follow-up SyncRepo: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected HasCodeGraphReachIndex=true after follow-up SyncRepo")
+	}
+	nv, err := st.AcquireNativeGraphSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+	}
+	reach, found, err := nv.GetCodeGraphReach("target")
+	_ = nv.Close()
+	if err != nil || !found || len(reach.D1) != 1 || len(reach.D2) != 1 || reach.D2[0].CallerName != "CallerB" {
+		t.Fatalf("unexpected reach record after self-heal: found=%v err=%v rec=%+v", found, err, reach)
+	}
+}
+
+func TestSyncRepo_ZeroDeltaNoOpVectorPolicyCacheInvalidation(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@example.com")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "alpha.md"), []byte("# Alpha\n\nInitial document.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "initial")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.GitHubRepo = "tree-db/syncrepo-vec-cache-test"
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 32,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	live1, empty := store.CollectionLiveDocsForVectorPolicy(st.RepoChunks)
+	if empty || live1 == 0 {
+		t.Fatalf("expected non-empty RepoChunks after initial sync, got live=%d empty=%v", live1, empty)
+	}
+	if !st.IsRepoVectorPolicyHealthy(live1) {
+		t.Fatalf("expected RepoVectorPolicyHealthy=true after initial sync (live=%d)", live1)
+	}
+
+	// Zero-delta no-op sync keeps healthy cache valid.
+	if st2, err := SyncRepo(ctx, st, RepoSyncOptions{}); err != nil || st2.FilesIndexed != 0 || st2.FilesDeleted != 0 {
+		t.Fatalf("no-op SyncRepo: stats=%+v err=%v", st2, err)
+	}
+	if !st.IsRepoVectorPolicyHealthy(live1) {
+		t.Fatalf("expected RepoVectorPolicyHealthy=true after no-op sync")
+	}
+
+	// Direct InsertBatchWithVectors must immediately invalidate the cache.
+	vecs, err := st.EmbedTexts(ctx, [][]byte{[]byte("direct insert invalidation test")})
+	if err != nil {
+		t.Fatalf("EmbedTexts: %v", err)
+	}
+	rawDoc := []byte(`{"id":"extra.md#0","path":"extra.md","title":"Extra","heading":"","body":"direct insert invalidation test","chunk_parent":"extra.md","chunk_ordinal":0,"meta":{"updated_at":1}}`)
+	if err := st.InsertBatchWithVectors(st.RepoChunks, [][]byte{[]byte("extra.md#0")}, [][]byte{rawDoc}, vecs); err != nil {
+		t.Fatalf("InsertBatchWithVectors: %v", err)
+	}
+	if st.IsRepoVectorPolicyHealthy(live1) {
+		t.Fatalf("expected RepoVectorPolicyHealthy=false immediately after InsertBatchWithVectors")
+	}
+
+	// Zero-delta SyncRepo re-evaluates policy and restores healthy stamp at new liveDocs.
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{}); err != nil {
+		t.Fatalf("post-insert SyncRepo: %v", err)
+	}
+	live2, empty2 := store.CollectionLiveDocsForVectorPolicy(st.RepoChunks)
+	if empty2 || live2 != live1+1 {
+		t.Fatalf("expected liveDocs=%d after direct insert, got %d (empty=%v)", live1+1, live2, empty2)
+	}
+	if !st.IsRepoVectorPolicyHealthy(live2) {
+		t.Fatalf("expected RepoVectorPolicyHealthy=true after post-insert SyncRepo (live=%d)", live2)
+	}
+
+	// Direct collection DeleteBatch bypassing Store must miss the stamp because liveDocs changed.
+	if _, err := st.RepoChunks.DeleteBatch([][]byte{[]byte("extra.md#0")}); err != nil {
+		t.Fatalf("DeleteBatch: %v", err)
+	}
+	live3, _ := store.CollectionLiveDocsForVectorPolicy(st.RepoChunks)
+	if live3 != live1 {
+		t.Fatalf("expected liveDocs=%d after direct delete, got %d", live1, live3)
+	}
+	if st.IsRepoVectorPolicyHealthy(live3) {
+		t.Fatalf("expected RepoVectorPolicyHealthy=false after direct DeleteBatch changed liveDocs (%d -> %d)", live2, live3)
+	}
+}
