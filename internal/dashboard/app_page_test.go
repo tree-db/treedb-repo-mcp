@@ -45,6 +45,7 @@ func TestDashboardReadablePathsRedirect(t *testing.T) {
 		"/dashboard/traces?repo=org/project&trace_id=t1": "/dashboard?repo=org%2Fproject&subview=traces&trace_id=t1&view=telemetry",
 		"/dashboard/agents?window=7d":                    "/dashboard?view=agents&window=7d",
 		"/dashboard/agents?view=repos&subview=list":      "/dashboard?view=agents",
+		"/dashboard/agents?subview=checkpoints":          "/dashboard?subview=checkpoints&view=agents",
 	} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
