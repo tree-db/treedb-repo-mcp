@@ -3195,11 +3195,12 @@ func (a *compactReachArena) buildAll(
 					continue
 				}
 				c := &a.callees[calleeIdx]
+				probeOnly := totalEntries >= maxEntriesPerSymbol
 				keepLimit := max(maxEntriesPerSymbol-totalEntries, 0) + 1
 				clear(seenPart)
-				picked = selectPartition(c.p0Start, c.p0End, false, c.p0MultiQual, curID, seedStrID, keepLimit, picked[:0])
+				picked = selectPartition(c.p0Start, c.p0End, false, c.p0MultiQual && !probeOnly, curID, seedStrID, keepLimit, picked[:0])
 				if len(picked) < keepLimit {
-					picked = selectPartition(c.p1Start, c.p1End, true, c.p1MultiQual, curID, seedStrID, keepLimit, picked)
+					picked = selectPartition(c.p1Start, c.p1End, true, c.p1MultiQual && !probeOnly, curID, seedStrID, keepLimit, picked)
 				}
 				for _, pe := range picked {
 					e := &a.edges[pe.edgeIdx]
