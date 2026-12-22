@@ -384,6 +384,7 @@ type Service struct {
 	computeHostCol   *collections.Collection
 	computeLeaseCol  *collections.Collection
 	computeWaiterCol *collections.Collection
+	ratingCol        *collections.Collection // nil until the first rating
 
 	computePressure    map[string]ComputePressureSnapshot
 	computeShadows     map[string][]computeShadowEntry
@@ -771,6 +772,9 @@ func (s *Service) ensureCollections() error {
 	s.computeHostCol = opened[ColComputeHosts]
 	s.computeLeaseCol = opened[ColComputeLeases]
 	s.computeWaiterCol = opened[ColComputeWaiters]
+	if err := s.openRunRatings(); err != nil {
+		return err
+	}
 	if s.computePressure == nil {
 		s.computePressure = make(map[string]ComputePressureSnapshot)
 	}
@@ -1094,6 +1098,8 @@ func (s *Service) reopenCollectionLocked(col *collections.Collection) *collectio
 		name = ColComputeLeases
 	case s.computeWaiterCol:
 		name = ColComputeWaiters
+	case s.ratingCol:
+		name = ColRunRatings
 	default:
 		return col
 	}
@@ -1116,6 +1122,8 @@ func (s *Service) reopenCollectionLocked(col *collections.Collection) *collectio
 		s.computeLeaseCol = reopened
 	case ColComputeWaiters:
 		s.computeWaiterCol = reopened
+	case ColRunRatings:
+		s.ratingCol = reopened
 	}
 	return reopened
 }
