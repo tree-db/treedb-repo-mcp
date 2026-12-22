@@ -1576,8 +1576,8 @@ test('trace rows show their title, and internals are hidden until asked for', as
       return path.startsWith('/api/traces?')
         ? { enabled: true, traces: [
           { trace_id: 't-1', title: '<b>Search ranking</b>', root_op_name: 'chat' },
-          { trace_id: 't-2', root_op_name: 'chat' },
-          { trace_id: 't-3' },
+          { trace_id: 't-2', root_op_name: 'chat', session_agent_id: 'agent-a', session_repo: 'example/one' },
+          { trace_id: 't-3', agent_id: 'agent-b', session_agent_id: 'agent-a' },
         ] }
         : { enabled: true };
     },
@@ -1586,6 +1586,11 @@ test('trace rows show their title, and internals are hidden until asked for', as
   await telemetryView.refresh(ctx);
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(ctx.root.querySelectorAll('[data-trace-id]').map((n) => n.textContent), ['Search ranking', 'chat', 't-3']);
+  const cell = (n, col) => ctx.root.querySelectorAll('[data-trace-id]')[n].closest('tr').querySelectorAll('td')[col];
+  assert.equal(cell(1, 2).textContent, 'agent-a');
+  assert.match(cell(1, 2).getAttribute('title'), /filters match only what the trace itself recorded/);
+  assert.equal(cell(1, 3).textContent, 'example/one');
+  assert.equal(cell(2, 2).textContent, 'agent-b');
   const lists = () => calls.filter((p) => p.startsWith('/api/traces?'));
   assert.match(lists().at(-1), /include_internal=0/);
 

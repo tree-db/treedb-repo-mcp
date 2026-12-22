@@ -1317,6 +1317,8 @@ function stopSettling() {
   st.spanSettleTimer = null;
 }
 
+const FROM_SESSION = 'Taken from the agent registered for this session. The filters match only what the trace itself recorded.';
+
 function renderTracesTab(ctx) {
   // With tracing off, fall through to the setup notice instead of an empty trace.
   if (st.activeTraceId && st.traceTreeData?.enabled !== false) {
@@ -1542,8 +1544,8 @@ function renderTracesTab(ctx) {
                   }, title || tr.root_op_name || tid || '—'),
                   el('div', { class: 'muted mono text-xs' }, [title && tr.root_op_name, tid].filter(Boolean).join(' · ')),
                 ),
-                el('td', null, [tr.agent_id, tr.client].filter(Boolean).join(' · ') || '—'),
-                el('td', { class: 'mono' }, [tr.model, tr.repo].filter(Boolean).join(' · ') || '—'),
+                el('td', { title: !tr.agent_id && tr.session_agent_id ? FROM_SESSION : null }, [tr.agent_id || tr.session_agent_id, tr.client].filter(Boolean).join(' · ') || '—'),
+                el('td', { class: 'mono', title: !tr.repo && tr.session_repo ? FROM_SESSION : null }, [tr.model, tr.repo || tr.session_repo].filter(Boolean).join(' · ') || '—'),
                 el('td', { class: 'num tabular' }, String(tr.span_count || 0)),
                 el('td', { class: 'num tabular' }, fmtTokens(totalTok)),
                 el('td', { class: 'num tabular' }, fmtDur(tr.duration_ms)),
