@@ -95,6 +95,16 @@ test('long numbers are shown and copied exactly', () => {
   for (const args of ['{"id":"9007199254740993","note":"a \\"9007199254740993\\" b"}', '{"n":123456789012345,"x":1.5e10}']) assert.equal(renderArgs(el, args).tag, 'dl');
 });
 
+test('arguments that cannot be formatted are shown as they were sent', () => {
+  const saved = JSON.stringify;
+  const args = '{"a":{"b":1}}';
+  JSON.stringify = () => { throw new RangeError('too deep'); };
+  try {
+    const shown = renderArgs(el, args);
+    assert.deepEqual([shown.tag, text(shown)], ['pre', args]);
+  } finally { JSON.stringify = saved; }
+});
+
 test('a large diff or argument list stays a small number of elements', () => {
   const small = renderDiff(el, '@@ -1 +1 @@\n-a\n-b\n+c\n d');
   assert.deepEqual(small.children.map((n) => (typeof n === 'string' ? n : [n.attrs.class, text(n)])), [['rt-meta', '@@ -1 +1 @@\n'], ['rt-del', '-a\n-b\n'], ['rt-add', '+c\n'], ' d\n']);
