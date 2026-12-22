@@ -302,6 +302,37 @@ func TestMCPServer_SearchTracesAndGetTrace(t *testing.T) {
 		t.Fatalf("expected 1 matched span containing ToolResult, got %s", withinTxt)
 	}
 
+	// 7c. The continuation in an answer works as input for the next page.
+	var page struct {
+		Traces []struct {
+			TraceID string `json:"trace_id"`
+		} `json:"traces"`
+		Search struct {
+			OlderUntil string `json:"older_until"`
+			OlderAfter string `json:"older_after"`
+		} `json:"search"`
+	}
+	next := map[string]any{"q": "span-", "limit": 1}
+	var paged []string
+	for len(paged) < 5 {
+		pageTxt, pageErr := callMCPToolJSON(t, srv, "search_traces", next)
+		page.Traces, page.Search.OlderUntil, page.Search.OlderAfter = nil, "", ""
+		if err := json.Unmarshal([]byte(pageTxt), &page); pageErr || err != nil || len(page.Traces) != 1 {
+			t.Fatalf("page %d: isErr=%v err=%v %s", len(paged), pageErr, err, pageTxt)
+		}
+		paged = append(paged, page.Traces[0].TraceID)
+		if page.Search.OlderUntil == "" {
+			break
+		}
+		next["until"], next["after"] = page.Search.OlderUntil, page.Search.OlderAfter
+	}
+	if len(paged) != 2 || paged[0] == paged[1] {
+		t.Fatalf("pages returned %v, want two different traces", paged)
+	}
+	if txt, isErr := callMCPToolJSON(t, srv, "search_traces", map[string]any{"until": "soon"}); !isErr {
+		t.Fatalf("a bad until must be refused: %s", txt)
+	}
+
 	// 8. Measure exact tools/list wire size and delta for search_traces + get_trace.
 	rawList, err := srv.HandleMessage(context.Background(), []byte(`{"jsonrpc":"2.0","id":9,"method":"tools/list"}`))
 	if err != nil {

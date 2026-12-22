@@ -760,6 +760,8 @@ type searchTracesParams struct {
 	Status    string
 	Q         string
 	Since     string
+	Until     string
+	After     string
 	Limit     int
 }
 
@@ -793,6 +795,10 @@ func decodeSearchTracesParams(data []byte, out *searchTracesParams) error {
 			}
 		case "since":
 			out.Since, err = jsoncodec.String(val, dt, &scratch)
+		case "until":
+			out.Until, err = jsoncodec.String(val, dt, &scratch)
+		case "after":
+			out.After, err = jsoncodec.String(val, dt, &scratch)
 		case "limit":
 			out.Limit, err = jsoncodec.Int(val, dt)
 		}

@@ -2,7 +2,7 @@
 // Safe DOM construction only; all interactions use delegated addEventListener.
 
 import { tableArea } from '../components.js';
-import { costTitle, fmtCost, prettyPayload } from './telemetry-format.js';
+import { costTitle, fmtCost, markMatches, prettyPayload } from './telemetry-format.js';
 import {
   expandTo, findSpans, flattenSpanTree, hasChildren, highlightRows, keyAction, redrawRows, rowIdFor, showRow, stepMatch,
 } from './trace-rows.js';
@@ -97,7 +97,8 @@ export function buildSessionCallsQuery(state, sessionId) {
   return '/api/sessions/calls?' + sp.toString();
 }
 
-export function buildTracesQuery(state, filters) {
+// older: { until, after } continues a text search with older matches.
+export function buildTracesQuery(state, filters, older = null) {
   const { window: win } = clampTraceWindow(state.window);
   const sp = new URLSearchParams();
   if (filters.client) sp.set('client', filters.client);
@@ -110,6 +111,8 @@ export function buildTracesQuery(state, filters) {
   if (state.search && state.search.trim()) sp.set('q', state.search.trim());
   if (!filters.show_internal) sp.set('include_internal', '0');
   sp.set('window', win);
+  if (older?.until) sp.set('until', older.until);
+  if (older?.after) sp.set('after', older.after);
   sp.set('limit', '50');
   return '/api/traces?' + sp.toString();
 }
@@ -139,10 +142,11 @@ function partialDataNote(roll, list) {
     const n = Number(roll.total_spans || 0).toLocaleString('en-US');
     notes.push(`Partial data: totals cover the newest ${n} spans scanned, not the full window.`);
   }
-  if (list?.has_more) {
+  // A text search explains its own coverage next to its results.
+  if (list?.has_more && !list.search) {
     notes.push(`The list shows the newest ${list.traces?.length || 0} matching traces. Older ones exist.`);
   }
-  if (list?.truncated) {
+  if (list?.truncated && !list.search) {
     notes.push('Partial list: the scan stopped early, so traces may be missing and row totals may be low.');
   }
   return notes.join(' ');
@@ -259,6 +263,7 @@ function createInitialState() {
     spanSettleTimer: null,
     urlSpanId: '',
     traceRows: [],
+    tracesOlder: null,
     traceCollapsed: new Set(),
     traceFind: '',
     traceZoomId: '',
@@ -299,8 +304,14 @@ function sessionsScopeKey(state, filters) {
   return buildSessionsQuery(state, filters);
 }
 
+// "Search older" belongs to one search. Changing the text or a filter starts at the newest again.
+function olderPage(state, filters) {
+  if (st.tracesOlder && st.tracesOlder.scope !== buildTracesQuery(state, filters)) st.tracesOlder = null;
+  return st.tracesOlder;
+}
+
 function tracesScopeKey(state, filters) {
-  return buildTracesQuery(state, filters);
+  return buildTracesQuery(state, filters, olderPage(state, filters));
 }
 
 function rollupsScopeKey(state, filters) {
@@ -1715,6 +1726,7 @@ function renderTracesTab(ctx) {
         dataset: { action: 'apply-traces-filters' },
       }, 'Apply'),
     ),
+    renderSearchCoverage(ctx, hasTracesForScope ? st.tracesData : null),
     (st.tracesError && !hasTracesForScope)
       ? errorState(st.tracesError, () => void loadTraces(ctx))
       : traces.length === 0
@@ -1751,6 +1763,9 @@ function renderTracesTab(ctx) {
                     dataset: { traceId: tid },
                   }, title || tr.root_op_name || tid || '—'),
                   el('div', { class: 'muted mono text-xs' }, [title && tr.root_op_name, tid].filter(Boolean).join(' · ')),
+                  tr.match_snippet
+                    ? el('div', { class: 'trace-match text-xs' }, el('span', { class: 'muted' }, `In the ${tr.match_field}: `), markMatches(el, tr.match_snippet, ctx.state.search))
+                    : null,
                 ),
                 el('td', { title: !tr.agent_id && tr.session_agent_id ? FROM_SESSION : null }, [tr.agent_id || tr.session_agent_id, tr.client].filter(Boolean).join(' · ') || '—'),
                 el('td', { class: 'mono', title: !tr.repo && tr.session_repo ? FROM_SESSION : null }, [tr.model, tr.repo || tr.session_repo].filter(Boolean).join(' · ') || '—'),
@@ -1773,6 +1788,30 @@ function renderTracesTab(ctx) {
   const total = Number(st.tracesData?.total_traces ?? traces.length);
   ctx.ui.setSearchSummary(traces.length, st.tracesData?.total_partial ? `${total}+` : total, 'traces');
   clearAndAppend(st.bodyEl, nodes);
+}
+
+// What a text search looked at, so a short or empty list is not read as complete.
+function renderSearchCoverage(ctx, list) {
+  const { el, fmtLocalTime } = ctx.ui;
+  const until = olderPage(ctx.state, st.tracesFilters)?.until;
+  const info = list?.search;
+  if (!info && !until) return null;
+  const notes = [];
+  if (until) notes.push(`Showing matches up to ${fmtLocalTime(Date.parse(until))}.`);
+  if (info?.since_ns) notes.push(`Searched back to ${fmtLocalTime(nsToMs(info.since_ns))}.`);
+  if (info?.recent_spans) {
+    const n = Number(info.recent_spans).toLocaleString('en-US');
+    notes.push(info.indexed
+      ? `No matching prompt, reply or error${info.since_ns ? ' in that time' : ''}. IDs, names and tool data were checked in the newest ${n} spans only.`
+      : `Only the newest ${n} spans were searched, because the text index could not be used.`);
+  }
+  if (notes.length === 0 && !info?.older_until) return null;
+  const button = (action, text) => el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { action } }, text);
+  return el('div', { class: 'deeplink-bar' },
+    el('span', { class: 'muted text-xs', role: 'status' }, notes.join(' ')),
+    info?.older_until ? button('traces-search-older', 'Search older') : null,
+    until ? button('traces-search-newest', 'Back to newest') : null,
+  );
 }
 
 function renderActiveTab(ctx) {
@@ -1905,7 +1944,7 @@ async function loadTraces(ctx, signal) {
   }
   try {
     const res = await fetchBatchOrParallel(ctx.api, [
-      { id: 'traces', path: buildTracesQuery(ctx.state, st.tracesFilters) },
+      { id: 'traces', path: trScope },
       { id: 'rollups', path: buildTraceRollupsQuery(ctx.state, st.tracesFilters) },
     ], signal);
     if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.tracesReqGen) return;
@@ -2210,6 +2249,14 @@ function handleDelegatedClick(ev) {
         show_internal: st.tracesFilters.show_internal,
       };
       clearTraceDeepLinkParams(ctx);
+      void loadTraces(ctx);
+      return;
+    }
+    if (act === 'traces-search-older' || act === 'traces-search-newest') {
+      // The list can still be that of the search before.
+      const current = st.tracesKey === tracesScopeKey(ctx.state, st.tracesFilters);
+      const { older_until: until, older_after: after } = (act === 'traces-search-older' && current && st.tracesData?.search) || {};
+      st.tracesOlder = until ? { scope: buildTracesQuery(ctx.state, st.tracesFilters), until, after } : null;
       void loadTraces(ctx);
       return;
     }
