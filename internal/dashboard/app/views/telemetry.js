@@ -1303,7 +1303,7 @@ function setTraceTab(ctx, tab) {
   if (tab === 'transcript') params.tab = tab;
   else delete params.tab;
   if (ctx.state) ctx.state.params = params;
-  ctx.ui.setParams?.(params);
+  ctx.ui.setTraceParams?.(st.activeTraceId, { tab: params.tab || '' });
   showSpan(ctx, st.selectedSpanId);
 }
 
