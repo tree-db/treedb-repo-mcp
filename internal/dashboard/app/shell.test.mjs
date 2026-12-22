@@ -8,6 +8,7 @@ import {
   isViewVisibleInMode,
   parseRoute,
 } from './state.js';
+import { headerModel, pillDestination } from './header-model.js';
 import {
   ApiError,
   batch,
@@ -187,4 +188,46 @@ test('components formatters produce expected compact units', () => {
   assert.equal(fmtDur(420), '420ms');
   assert.equal(fmtDur(2340), '2.34s');
   assert.equal(relTime(0), '—');
+});
+
+test('headerModel shows the fleet summary only on Agents and never pairs green with an alert', () => {
+  const alerting = {
+    mode: 'multi-repo', repo_count: 4, total_disk_mib: 2048, overall_health: 'green',
+    storage_alerts: [{ kind: 'value_log' }],
+  };
+  const telemetry = headerModel(alerting, 'telemetry');
+  assert.equal(telemetry.showRibbon, false);
+  assert.equal(telemetry.showStrip, false);
+  assert.deepEqual(telemetry.pill, { kind: 'alert', tone: 'danger', text: '1 alert' });
+
+  const agents = headerModel(alerting, 'agents');
+  assert.equal(agents.showRibbon, true);
+  assert.equal(agents.showStrip, true);
+  assert.equal(agents.pill, null);
+  assert.equal(agents.reposHint, '2.0 GiB · 1 storage alert');
+  assert.equal(agents.healthTone, 'danger');
+
+  const two = headerModel({ ...alerting, storage_alerts: [{}, {}] }, 'repos');
+  assert.equal(two.pill.text, '2 alerts');
+  assert.equal(two.reposHint, '2.0 GiB · 2 storage alerts');
+});
+
+test('the header pill link keeps the current filters and drops view parameters', () => {
+  const state = { view: 'telemetry', subview: 'traces', repo: 'example/engine', window: '7d', search: 'slow', params: { trace_id: 't1' } };
+  assert.equal(buildURL('/dashboard', { ...state, ...pillDestination('alert') }),
+    '/dashboard?view=repos&subview=storage&repo=example%2Fengine&window=7d&q=slow#storageHygieneSection');
+  assert.equal(buildURL('/dashboard', { ...state, search: 'new', ...pillDestination('repos') }),
+    '/dashboard?view=repos&subview=list&repo=example%2Fengine&window=7d&q=new');
+});
+
+test('headerModel keeps the healthy pill and hides it in standalone mode', () => {
+  const healthy = { mode: 'multi-repo', repo_count: 4, overall_health: 'green', storage_alerts: [] };
+  for (const view of ['agents', 'telemetry']) {
+    const m = headerModel(healthy, view);
+    assert.deepEqual(m.pill, { kind: 'repos', tone: 'ok', text: '4 repos · green' });
+    assert.equal(m.showStrip, false);
+  }
+  assert.equal(headerModel({ ...healthy, overall_health: 'indexing' }, 'agents').pill.tone, 'warn');
+  assert.equal(headerModel({ ...healthy, mode: 'memory-serve' }, 'agents').pill, null);
+  assert.equal(headerModel(null, 'agents').pill, null);
 });
