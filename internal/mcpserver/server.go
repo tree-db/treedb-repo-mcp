@@ -1403,7 +1403,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			"stale_leases":  staleLeases,
 		}
 		var extSessions []coord.ExternalSessionHint
-		var trim func([]coord.AgentSummary, int) error
+		var trim func([]coord.AgentSummary) error
 		if s.dynCtrl != nil && s.dynCtrl.ControlStore() != nil {
 			cs := s.dynCtrl.ControlStore()
 			_, _, sessions, _, _ := cs.DashboardSnapshot(now, 80, 0)
@@ -1445,8 +1445,8 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if turns == nil {
 				turns = []telemetry.TurnRecord{}
 			}
-			trim = func(agents []coord.AgentSummary, total int) error {
-				return trimAgentActivity(resp, agents, total, filteredSessions, turns, limit)
+			trim = func(agents []coord.AgentSummary) error {
+				return trimAgentActivity(resp, agents, filteredSessions, turns, limit)
 			}
 		} else {
 			sessions, turns := coordSvc.ListTurnsAndSessions(params.Repo, "", params.Status, params.SinceMinutes, limit)
@@ -1465,24 +1465,19 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 					TurnCount:   ss.TurnCount,
 				})
 			}
-			trim = func(agents []coord.AgentSummary, total int) error {
-				return trimAgentActivity(resp, agents, total, sessions, turns, limit)
+			trim = func(agents []coord.AgentSummary) error {
+				return trimAgentActivity(resp, agents, sessions, turns, limit)
 			}
 		}
 		activeAgents, agentSummary := coordSvc.ListActiveAgents(ctx, coord.ActiveAgentsOptions{
 			Repo:                    params.Repo,
 			State:                   params.State,
 			SinceUnix:               sinceUnix,
-			Limit:                   300,
+			Unlimited:               true,
 			ExternalSessions:        extSessions,
 			IncludeSubagentChildren: includeSubagentChildren,
 		})
 		resp["agent_summary"] = agentSummary
-		totalAgents := len(activeAgents)
-		if st := strings.ToLower(strings.TrimSpace(params.State)); st == "" || st == "all" {
-			// ListActiveAgents caps its rows; the summary counts every agent.
-			totalAgents = agentSummary.TotalCount
-		}
 		if callerAgent != "" {
 			if inbox, err := coordSvc.Inbox(ctx, coord.InboxOptions{
 				AgentID:   callerAgent,
@@ -1500,7 +1495,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				Limit:                15,
 			}))
 		}
-		if err := trim(activeAgents, totalAgents); err != nil {
+		if err := trim(activeAgents); err != nil {
 			return errToolResult("encode agent_activity: " + err.Error())
 		}
 		return jsonToolResult(resp)

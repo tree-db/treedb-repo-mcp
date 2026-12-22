@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -27,13 +28,17 @@ func TestAgentActivityListsListenersAfterWorkingAgents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, unsub, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
-		AgentID: "listener", SessionID: "sess-listener-0001", Transport: "claude-monitor",
-	})
-	if err != nil {
-		t.Fatal(err)
+	// More listeners than ListActiveAgents returns by default.
+	const listeners = 301
+	for i := range listeners {
+		_, unsub, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
+			AgentID: fmt.Sprintf("listener-%03d", i), SessionID: fmt.Sprintf("sess-listener-%04d", i), Transport: "claude-monitor",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unsub()
 	}
-	defer unsub()
 	if _, err := coordSvc.TouchPresence(context.Background(), coord.TouchPresenceInput{
 		AgentID: "worker", SessionID: "sess-worker-0001", Status: "working",
 	}); err != nil {
@@ -62,7 +67,7 @@ func TestAgentActivityListsListenersAfterWorkingAgents(t *testing.T) {
 	if len(resp.ActiveAgents) != 1 || resp.ActiveAgents[0].AgentID != "worker" {
 		t.Fatalf("limit=1 returned %+v, want the working agent", resp.ActiveAgents)
 	}
-	if resp.Omitted["active_agents"] != 1 || resp.Omitted["active_agents_working"] != 0 {
-		t.Fatalf("omitted = %v, want one listener that is not working", resp.Omitted)
+	if resp.Omitted["active_agents"] != listeners || resp.Omitted["active_agents_working"] != 0 {
+		t.Fatalf("omitted = %v, want every listener and no working agent", resp.Omitted)
 	}
 }

@@ -48,13 +48,14 @@ func compactMessages(messages []coord.MessageRecord) []coord.MessageRecord {
 // Agents with current work, leases and messages are never removed for size. If
 // those are too large on their own, their free text is shortened instead.
 //
-// totalAgents counts matching agents, including any not in agents. Removed rows
-// are counted in resp["omitted"]; turns beyond the queried window are not.
-func trimAgentActivity[S, T any](resp map[string]any, agents []coord.AgentSummary, totalAgents int, sessions []S, turns []T, limit int) error {
+// agents must hold every match. Removed rows are counted in resp["omitted"];
+// turns beyond the queried window are not.
+func trimAgentActivity[S, T any](resp map[string]any, agents []coord.AgentSummary, sessions []S, turns []T, limit int) error {
 	slices.SortStableFunc(agents, func(a, b coord.AgentSummary) int {
 		return boolRank(hasCurrentWork(a)) - boolRank(hasCurrentWork(b))
 	})
-	totalWorking, totalSessions, totalTurns := workingAgentCount(agents), len(sessions), len(turns)
+	totalAgents, totalWorking := len(agents), workingAgentCount(agents)
+	totalSessions, totalTurns := len(sessions), len(turns)
 	agents = agents[:min(limit, len(agents))]
 	sessions = sessions[:min(limit, len(sessions))]
 	turns = turns[:min(limit, len(turns))]
