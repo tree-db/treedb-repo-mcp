@@ -2107,6 +2107,10 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 		}
 
 		s.codeGraphMu.Lock()
+		if err := ctx.Err(); err != nil {
+			s.codeGraphMu.Unlock()
+			return err
+		}
 		if s.nativeReachGen.Load() != startGen {
 			s.codeGraphMu.Unlock()
 			return errReachBuildAborted
@@ -2216,7 +2220,9 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 			docSlab = docSlab[:0]
 
 			var buildErr error
-			for _, seedLower := range batchSeeds {
+			earlyFlush := false
+			var lastProcessedSeed string
+			for i, seedLower := range batchSeeds {
 				if err := ctx.Err(); err != nil {
 					buildErr = err
 					break
@@ -2226,6 +2232,7 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 					buildErr = err
 					break
 				}
+				lastProcessedSeed = seedLower
 				if len(rec.D1) == 0 && len(rec.D2) == 0 && len(rec.D3) == 0 && !rec.Truncated {
 					continue
 				}
@@ -2245,10 +2252,22 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 				docSlab = appendWrappedBSONBinary(docSlab, payloadScratch)
 				docLen := len(docSlab) - docOff
 				spans = append(spans, kvSpan{idOff: idOff, idLen: idLen, docOff: docOff, docLen: docLen})
+				if i+1 < len(batchSeeds) && len(docSlab) >= reachBuildFlushBytes {
+					earlyFlush = true
+					break
+				}
 			}
 			s.codeGraphMu.RUnlock()
 			if buildErr != nil {
 				return stats, fmt.Errorf("build native reach records: %w", buildErr)
+			}
+			if earlyFlush {
+				esc := sanitizeKeyToken(lastProcessedSeed)
+				resumeCur := make([]byte, 0, 2+len(esc)+2)
+				resumeCur = append(resumeCur, 'r', nativeCGSep)
+				resumeCur = append(resumeCur, esc...)
+				resumeCur = append(resumeCur, nativeCGSep, 0xff)
+				cursor = resumeCur
 			}
 
 			// Step 3: Flush this bounded batch of reach records to TreeDB.
@@ -2261,9 +2280,13 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 		}
 	}
 
-	// Step 4: Publish readiness marker atomically; abort if edges mutated concurrently.
+	// Step 4: Publish readiness marker atomically; abort if edges mutated concurrently
+	// or if ctx was canceled while waiting for the write lock.
 	s.codeGraphMu.Lock()
 	defer s.codeGraphMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
 	if s.nativeReachGen.Load() != startGen {
 		return NativeReachStats{}, nil
 	}
@@ -2386,9 +2409,46 @@ func (p *compactReachStrPool) dropMaps() {
 	p.lowerScratch = nil
 }
 
+func projectedSliceGrowth(curLen, curCap, elemSize, add int) int64 {
+	need := curLen + add
+	if need <= curCap {
+		return 0
+	}
+	nextCap := curCap * 2
+	if nextCap < need {
+		nextCap = need
+	}
+	return int64(nextCap-curCap) * int64(elemSize)
+}
+
+func (p *compactReachStrPool) projectedGrowth(b []byte, withLower bool) int64 {
+	if len(b) == 0 {
+		return 0
+	}
+	if _, ok := p.byStr[string(b)]; ok {
+		if !withLower {
+			return 0
+		}
+		// Worst-case lowercased copy if not yet computed.
+		return projectedSliceGrowth(len(p.buf), cap(p.buf), 1, len(b)*2) +
+			projectedSliceGrowth(len(p.spans), cap(p.spans), 13, 1) + 48
+	}
+	addBytes := len(b)
+	addEntries := 1
+	if withLower {
+		addBytes += len(b) * 2
+		addEntries = 2
+	}
+	return projectedSliceGrowth(len(p.buf), cap(p.buf), 1, addBytes) +
+		projectedSliceGrowth(len(p.spans), cap(p.spans), 13, addEntries) +
+		int64(addEntries)*48
+}
+
 func (p *compactReachStrPool) approxBytes() int64 {
 	return int64(cap(p.buf)) +
-		int64(len(p.spans))*13 +
+		int64(cap(p.spans))*8 +
+		int64(cap(p.lowerID))*4 +
+		int64(cap(p.isASCII)) +
 		int64(len(p.byStr))*48
 }
 
@@ -2433,9 +2493,20 @@ func (p *compactReachSnipPool) dropMaps() {
 	p.byStr = nil
 }
 
+func (p *compactReachSnipPool) projectedGrowth(b []byte) int64 {
+	if len(b) == 0 {
+		return 0
+	}
+	if _, ok := p.byStr[string(b)]; ok {
+		return 0
+	}
+	return projectedSliceGrowth(len(p.buf), cap(p.buf), 1, len(b)) +
+		projectedSliceGrowth(len(p.spans), cap(p.spans), 8, 1) + 48
+}
+
 func (p *compactReachSnipPool) approxBytes() int64 {
 	return int64(cap(p.buf)) +
-		int64(len(p.spans))*8 +
+		int64(cap(p.spans))*8 +
 		int64(len(p.byStr))*48
 }
 
@@ -2505,7 +2576,17 @@ func readUvarintBytes(src []byte, pos int) ([]byte, int, error) {
 	return src[pos:end], end, nil
 }
 
-func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCallee *compactReachCallee) bool {
+func (a *compactReachArena) eqLowerIDs(idA, idB uint32) bool {
+	if idA == idB {
+		return true
+	}
+	if a.strPool.isASCII[idA] && a.strPool.isASCII[idB] {
+		return a.strPool.lowerID[idA] == a.strPool.lowerID[idB]
+	}
+	return strings.EqualFold(a.strPool.str(idA), a.strPool.str(idB))
+}
+
+func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCallee *compactReachCallee, budget int64) bool {
 	if len(raw) < 2 || raw[0] != nativeCGVersion {
 		return true
 	}
@@ -2528,6 +2609,9 @@ func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCalle
 	}
 	pos += read
 
+	if a.approxBytes()+a.smallPool.projectedGrowth(langB, false)+a.pathPool.projectedGrowth(pathB, false) > budget {
+		return false
+	}
 	langID32 := a.smallPool.internBytes(langB, false)
 	if langID32 > math.MaxUint16 {
 		return false
@@ -2569,6 +2653,18 @@ func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCalle
 		}
 		pos = p
 
+		// Enforce the transient budget BEFORE growing any pool or edge slice.
+		projected := a.smallPool.projectedGrowth(ckB, false) +
+			a.strPool.projectedGrowth(cnB, true) +
+			a.strPool.projectedGrowth(cqB, true) +
+			a.strPool.projectedGrowth(enB, len(eqB) == 0) +
+			a.strPool.projectedGrowth(eqB, true) +
+			a.snipPool.projectedGrowth(snB) +
+			projectedSliceGrowth(len(a.edges), cap(a.edges), 40, 1)
+		if a.approxBytes()+projected > budget {
+			return false
+		}
+
 		kindID32 := a.smallPool.internBytes(ckB, false)
 		if kindID32 > math.MaxUint16 {
 			return false
@@ -2585,17 +2681,19 @@ func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCalle
 		}
 		snipID := a.snipPool.internBytes(snB)
 
-		eqLow := a.strPool.lowerID[eqID]
+		// Match exact-match ranking's fold-equivalence rule (not raw lowerID)
+		// so non-ASCII pairs like "pkg.İ" vs "pkg.i" that share a ToLower ID
+		// still run exact-before-bare ordering.
 		if isTest == '0' {
 			if curCallee.p0Start == curCallee.p0End {
-				curCallee.p0FirstQual = eqLow
-			} else if curCallee.p0FirstQual != eqLow {
+				curCallee.p0FirstQual = eqID
+			} else if !curCallee.p0MultiQual && !a.eqLowerIDs(eqID, curCallee.p0FirstQual) {
 				curCallee.p0MultiQual = true
 			}
 		} else {
 			if curCallee.p1Start == curCallee.p1End {
-				curCallee.p1FirstQual = eqLow
-			} else if curCallee.p1FirstQual != eqLow {
+				curCallee.p1FirstQual = eqID
+			} else if !curCallee.p1MultiQual && !a.eqLowerIDs(eqID, curCallee.p1FirstQual) {
 				curCallee.p1MultiQual = true
 			}
 		}
@@ -2625,17 +2723,30 @@ func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCalle
 }
 
 func (s *Store) loadCompactReachArenaLocked(ctx context.Context, budget int64) (*compactReachArena, bool, error) {
+	if budget <= 0 {
+		return nil, false, nil
+	}
 	revPrefix := []byte{'r', nativeCGSep}
 	afterID := []byte{'r', nativeCGSepPrev}
 
+	initStr := min(16384, max(16, int(budget/(1<<10))))
+	initPath := min(2048, max(8, int(budget/(8<<10))))
+	initSmall := min(64, max(8, int(budget/(64<<10))))
+	initSnip := min(16384, max(16, int(budget/(2<<10))))
+	initEdges := min(16384, max(16, int(budget/(2<<10))))
+	initCallees := min(4096, max(16, int(budget/(8<<10))))
+
 	for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
 		a := &compactReachArena{
-			strPool:   newCompactReachStrPool(16384),
-			pathPool:  newCompactReachStrPool(2048),
-			smallPool: newCompactReachStrPool(64),
-			snipPool:  newCompactReachSnipPool(16384),
-			edges:     make([]compactReachEdge, 0, 16384),
-			callees:   make([]compactReachCallee, 0, 4096),
+			strPool:   newCompactReachStrPool(initStr),
+			pathPool:  newCompactReachStrPool(initPath),
+			smallPool: newCompactReachStrPool(initSmall),
+			snipPool:  newCompactReachSnipPool(initSnip),
+			edges:     make([]compactReachEdge, 0, initEdges),
+			callees:   make([]compactReachCallee, 0, initCallees),
+		}
+		if a.approxBytes() > budget {
+			return nil, false, nil
 		}
 		var (
 			lastCalleeEsc []byte
@@ -2674,7 +2785,12 @@ func (s *Store) loadCompactReachArenaLocked(ctx context.Context, budget int64) (
 				lastCalleeEsc = append(lastCalleeEsc[:0], calleeEsc...)
 				hasLastCallee = true
 				calleeLower := unescapeKeyToken(string(calleeEsc))
-				cID := a.strPool.internBytes([]byte(calleeLower), true)
+				calleeBytes := []byte(calleeLower)
+				if a.approxBytes()+a.strPool.projectedGrowth(calleeBytes, true)+projectedSliceGrowth(len(a.callees), cap(a.callees), 32, 1) > budget {
+					overBudget = true
+					return false, nil
+				}
+				cID := a.strPool.internBytes(calleeBytes, true)
 				pos := uint32(len(a.edges))
 				a.callees = append(a.callees, compactReachCallee{
 					calleeStrID: cID,
@@ -2704,11 +2820,7 @@ func (s *Store) loadCompactReachArenaLocked(ctx context.Context, budget int64) (
 			if uErr != nil {
 				return true, nil
 			}
-			if !a.appendEncodedGroup(payload, testByte, cur) {
-				overBudget = true
-				return false, nil
-			}
-			if docsSeen&255 == 0 && a.approxBytes() > budget {
+			if !a.appendEncodedGroup(payload, testByte, cur, budget) {
 				overBudget = true
 				return false, nil
 			}

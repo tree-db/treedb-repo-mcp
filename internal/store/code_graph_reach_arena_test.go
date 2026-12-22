@@ -79,12 +79,36 @@ func TestCompactReachArena_MatchesStreamingExact(t *testing.T) {
 	hubEdges = append(hubEdges, mk("UseHubExact", "u.UseHubExact", "func", "Hub", "exact.Hub", "pkg/hub.go", 200, false, "exact.Hub()"))
 	updates[EncodeParentID("pkg/hub.go")] = hubEdges
 
+	// Verify Turkish dotted-I fold-equivalence edge case ("pkg.İ" vs "pkg.i"
+	// share ToLower output "pkg.i" in Go/Unicode lowercasing, or differ under
+	// strings.EqualFold): capped reach must match streaming exactly.
+	foldEdges := []NativeCodeGraphEdge{
+		mk("CallerDot", "f.CallerDot", "func", "i", "pkg.İ", "pkg/a_fold.go", 1, false, "pkg.İ()"),
+		mk("CallerPlain", "f.CallerPlain", "func", "i", "pkg.i", "pkg/z_fold.go", 2, false, "pkg.i()"),
+		mk("FoldEntry", "pkg.i", "func", "helper", "pkg.helper", "pkg/z_fold.go", 3, false, "pkg.helper()"),
+	}
+	updates[EncodeParentID("pkg/fold.go")] = foldEdges
 	if err := st.ReplaceFileCodeGraphEdgesBatch(updates, nil, nil); err != nil {
 		t.Fatalf("ReplaceFileCodeGraphEdgesBatch: %v", err)
 	}
 
-	probeSyms := []string{"target", "mida", "midb", "top", "sym~1", "ωtarget", "hub", "usehubexact"}
-	for _, maxCap := range []int{DefaultCodeGraphReachCap, 8, 3} {
+	probeSyms := []string{"target", "mida", "midb", "top", "sym~1", "ωtarget", "hub", "usehubexact", "helper", "i"}
+	// Ensure the default budget actually exercises the arena path and budget=1
+	// exercises the streaming fallback without exceeding the budget.
+	st.codeGraphMu.RLock()
+	aCheck, aOK, aErr := st.loadCompactReachArenaLocked(t.Context(), reachTransientGraphBudget)
+	st.codeGraphMu.RUnlock()
+	if aErr != nil || !aOK || aCheck == nil {
+		t.Fatalf("expected arena path within default budget: ok=%v err=%v", aOK, aErr)
+	}
+	st.codeGraphMu.RLock()
+	sCheck, sOK, sErr := st.loadCompactReachArenaLocked(t.Context(), 1)
+	st.codeGraphMu.RUnlock()
+	if sErr != nil || sOK || sCheck != nil {
+		t.Fatalf("expected budget=1 to fall back to streaming: ok=%v err=%v", sOK, sErr)
+	}
+
+	for _, maxCap := range []int{DefaultCodeGraphReachCap, 8, 3, 2} {
 		// 1) Arena path
 		arenaStats, err := st.RebuildCodeGraphReachIndexWithCap(maxCap)
 		if err != nil {
