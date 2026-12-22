@@ -199,16 +199,23 @@
 .failures-table .col-time { width: 96px; }
 .failures-table .col-action { width: 120px; }
 
-.traces-table { min-width: 900px; }
+.traces-table { min-width: 1000px; }
+.traces-table td { vertical-align: top; }
 .traces-table .col-time { width: 84px; }
-.traces-table .col-trace { width: 21%; }
-.traces-table .col-agent { width: 17%; }
-.traces-table .col-model { width: auto; }
+.traces-table .col-trace { width: auto; }
+.traces-table .col-agent { width: 16%; }
+.traces-table .col-model { width: 13%; }
+.traces-table .col-repo { width: 14%; }
 .traces-table .col-spans { width: 64px; }
 .traces-table .col-tokens { width: 78px; }
-.traces-table .col-dur { width: 84px; }
-.traces-table .col-cost { width: 72px; }
-.traces-table .col-status { width: 84px; }
+.traces-table .col-dur { width: 92px; }
+.traces-table .col-cost { width: 78px; }
+.traces-table .col-status { width: 70px; }
+
+.traces-filter-bar .traces-find { display: flex; flex: 2 1 300px; gap: 6px; }
+.traces-filter-bar .traces-find input { flex: 1 1 auto; min-width: 0; }
+.traces-filter-bar > input[type="search"] { flex: 1 1 130px; min-width: 110px; }
+.traces-find-error { flex: 1 0 100%; margin: 0; font-size: 0.86rem; color: var(--danger-text); }
 
 table.data-table tbody tr.row-error {
   background: var(--danger-bg);
@@ -357,43 +364,27 @@ table.data-table tbody tr.row-selected {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--surface);
+  gap: 4px 18px;
+  font-size: 0.86rem;
 }
 
 .trace-error-chip {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   gap: 6px;
   box-sizing: border-box;
-  max-width: min(360px, 100%);
-  padding: 4px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--danger);
-  background: var(--danger-bg);
-  color: var(--text);
+  max-width: min(300px, 100%);
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--danger-text);
+  font: 400 0.86rem/1.35 var(--font-body);
   cursor: pointer;
 }
-
-.trace-error-chip:hover {
-  border-color: var(--accent-secondary);
-}
-
-/* The message gives way; only a name wider than the button wraps. */
-.trace-error-chip > .badge {
-  flex-shrink: 0;
-  box-sizing: border-box;
-  max-width: 100%;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
+.trace-error-chip:hover .trace-error-msg { text-decoration: underline; }
+.trace-error-chip strong { white-space: nowrap; }
 
 .trace-error-msg {
-  font-size: 0.78rem;
-  color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

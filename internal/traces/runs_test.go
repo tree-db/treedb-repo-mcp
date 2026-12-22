@@ -90,6 +90,9 @@ func TestListRunSpans_JoinsBySession(t *testing.T) {
 	if a.CostUSD != 3 || !a.CostKnown || !a.CostEstimated || a.Errors != 1 {
 		t.Errorf("cost and errors: %+v", a)
 	}
+	if a.LastErrorNs != 201*sec || a.LastErrorType != "" {
+		t.Errorf("newest error: %d %q", a.LastErrorNs, a.LastErrorType)
+	}
 	if a.FirstNs != 100*sec || a.LastNs != 201*sec {
 		t.Errorf("activity runs from the first start to the last end: %d %d", a.FirstNs, a.LastNs)
 	}

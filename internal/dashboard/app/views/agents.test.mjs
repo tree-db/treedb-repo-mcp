@@ -1,3 +1,4 @@
+import { agentFacts, attention, statusAge } from './agent-facts.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -457,7 +458,7 @@ test('URL builders enforce exact endpoint contracts', () => {
   assert.equal(buildCheckpointsURL('all', 'tree-db/treedb'), '/api/turns?status=done&limit=101&repo=tree-db%2Ftreedb');
 });
 
-test('Live Fleet first paint fetches ONLY /api/agents?view=now&limit=300 and renders inline metadata without noisy labels', async () => {
+test('Live Fleet paints from /api/agents alone, then adds the runs, and keeps internals in Details', async () => {
   const restore = installFakeDOM();
   try {
     const sampleAgents = [
@@ -494,14 +495,20 @@ test('Live Fleet first paint fetches ONLY /api/agents?view=now&limit=300 and ren
     ];
 
     const { ctx, calls } = createFakeCtx({
-      onGet: async () => ({ agents: sampleAgents, summary: { active_total_count: 2 } }),
+      onGet: async (url) => (url.startsWith('/api/runs') ? runs : { agents: sampleAgents, summary: { active_total_count: 2 } }),
     });
+    let releaseRuns;
+    const runs = new Promise((r) => { releaseRuns = r; });
 
     agentsView.mount(ctx);
     await agentsView.refresh(ctx);
 
-    // First-paint API discipline: ONLY /api/agents?view=now&limit=300
-    assert.deepEqual(calls.get, ['/api/agents?view=now&limit=300']);
+    assert.deepEqual(calls.get, ['/api/agents?view=now&limit=300', '/api/runs?window=24h&status=registered&limit=200']);
+    assert.match(ctx.root.querySelector('[data-fact="errors"]').textContent, /…/, 'the cards do not wait for the runs');
+    releaseRuns({ runs: [], sources: [] });
+    await new Promise((r) => setTimeout(r, 0));
+    await agentsView.refresh(ctx);
+    assert.equal(calls.get.filter((u) => u.startsWith('/api/runs')).length, 1, 'the runs are not read on every refresh');
 
     const cards = ctx.root.querySelectorAll('.agent-card');
     assert.equal(cards.length, 1, 'subagent must be nested, not a duplicate top-level card');
@@ -511,24 +518,21 @@ test('Live Fleet first paint fetches ONLY /api/agents?view=now&limit=300 and ren
     assert.match(text, /Benchmarking leaf page prefix compression/);
     assert.match(text, /agent-main/);
     assert.match(text, /feat\/leaf-prefix/);
-    assert.match(text, /host111/);
     assert.match(text, /gpt-5\.4/);
-    assert.match(text, /87% cache/);
-    assert.match(text, /1\.5M/);
-    assert.match(text, /2 leases/);
-    assert.match(text, /Live/);
-    assert.match(text, /Last: search_code/);
     assert.match(text, /1 active subagent/);
-
-    // Noisy labels must NOT appear in inline card metadata
-    const metaText = cards[0].querySelector('.agent-meta-strip').textContent;
-    assert.doesNotMatch(metaText, /\b(Focus|Branch|Runtime|Presence)\b/);
+    assert.match(text, /Lease expired/);
+    assert.doesNotMatch(text, /host111|cache|1\.5M|2 leases/, 'internals are in Details');
 
     // Details toggle preserves expanded state across refresh
     const detailsBtn = cards[0].querySelector('.btn-details-toggle');
     assert.ok(detailsBtn, 'Details button should exist when expanded content is present');
     detailsBtn.click();
-    assert.ok(ctx.root.querySelector('.agent-details-panel'), 'Details panel should open');
+    const details = ctx.root.querySelector('.agent-details-panel');
+    assert.ok(details, 'Details panel should open');
+    assert.match(details.textContent, /host111/);
+    assert.match(details.textContent, /1\.5M/);
+    assert.match(details.textContent, /2 · 1 expired/);
+    assert.match(details.textContent, /Copy resume command/);
 
     await agentsView.refresh(ctx);
     const refreshedCard = ctx.root.querySelector('.agent-card');
@@ -543,6 +547,81 @@ test('Live Fleet first paint fetches ONLY /api/agents?view=now&limit=300 and ren
     assert.match(connectBody.textContent, /watch_messages\.py/);
     assert.match(connectBody.textContent, /\/api\/messages\/stream/);
 
+    agentsView.unmount(ctx);
+  } finally {
+    restore();
+  }
+});
+
+test('agentFacts says how long, what failed, what it cost and which pull requests', () => {
+  const now = 1_800_000_000;
+  const data = { sources: [{ name: 'traces', state: 'partial' }], outcome: { sources: [{ name: 'pull_requests', state: 'complete' }] } };
+  const run = {
+    registered_at: now - 90_000, first_activity_at: now - 5000, last_activity_at: now - 1500, quiet: true,
+    trace_errors: 2, mcp_errors: 1, last_error_at: now - 300, last_error_tool: 'search_code', trace_session_id: 'S-1',
+    cost_usd: 7.389, cost_estimated: true,
+    links: [
+      { repo: 'a/b', number: 5, state: 'merged', certain: true, url: 'https://example.com/5' },
+      { repo: 'a/b', number: 9, state: 'open', certain: false, url: 'javascript:alert(1)' },
+      { repo: 'a/b', number: 7, state: 'merged', certain: true, url: 'https://example.com/7' },
+    ],
+  };
+  const by = (facts) => Object.fromEntries(facts.map((f) => [f.id, f]));
+  const f = by(agentFacts({ last_tool: 'edit', last_seen_at: now }, run, data, 'ready', now));
+  assert.equal(f.running.value, '1 d 1 h');
+  assert.deepEqual([f.activity.value, f.activity.note, f.activity.tone], ['25 min ago', 'edit', 'warn']);
+  assert.deepEqual([f.errors.value, f.errors.note, f.errors.tone], ['3+', 'Last 5 min ago: search_code failed', 'danger']);
+  assert.deepEqual(f.errors.open, { subview: 'traces', params: { session_id: 'S-1', status: 'error' } });
+  assert.equal(f.cost.value, '~$7.38+');
+  assert.deepEqual(f.prs.prs.map((p) => [p.text, p.state, p.url]), [['#9', 'open?', ''], ['#7', 'merged', 'https://example.com/7']]);
+  assert.equal(f.prs.note, 'and 1 more');
+
+  const onlyCalls = by(agentFacts({}, { ...run, trace_errors: 0, mcp_session_id: 'M', last_error_at: now - 5000 }, data, 'ready', now));
+  assert.deepEqual(onlyCalls.errors.open, { subview: 'sessions', params: { session_id: 'M' } });
+  assert.equal(onlyCalls.errors.tone, '', 'an old error is not marked');
+  assert.equal(by(agentFacts({}, { ...run, trace_errors: 0, mcp_errors: 0 }, data, 'ready', now)).errors.value, 'None found');
+
+  const none = by(agentFacts({ last_seen_at: now - 120 }, null, null, 'failed', now));
+  assert.deepEqual([none.running.value, none.activity.label, none.activity.value, none.errors.value], ['—', 'Last seen', '2 min ago', '—']);
+});
+
+test('attention and statusAge name what a person should look at', () => {
+  const now = 1_800_000_000;
+  const ids = (agent, run) => attention(agent, run, now).map((r) => r.id);
+  assert.deepEqual(ids({ activity_state: 'working' }, { quiet: false }), []);
+  assert.deepEqual(ids({ activity_state: 'blocked', urgent_unread_count: 1, stale_lease_count: 1 }, { quiet: true, last_activity_at: now - 900 }), ['blocked', 'quiet', 'urgent', 'lease']);
+  assert.equal(attention({}, { quiet: true, last_activity_at: now - 900 }, now)[0].text, 'No activity for 15 min');
+  assert.equal(statusAge({}, now), null);
+  assert.deepEqual(statusAge({ work_updated_at: now - 120 }, now), { text: 'Written 2 min ago', old: false });
+  assert.deepEqual(statusAge({ work_updated_at: now - 18_000 }, now), { text: 'Written 5 h ago, may be out of date', old: true });
+});
+
+test('the card of a quiet agent comes first, and its errors and traces open without a project', async () => {
+  const restore = installFakeDOM();
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const agents = [
+      { agent_id: 'busy', session_id: 'S-BUSY', lane: 'Fine', status: 'working', last_seen_at: now },
+      { agent_id: 'stuck', session_id: 'S-STUCK', status: 'working', last_seen_at: now, latest_prompt_preview: '<USER_REQUEST>fix the build</USER_REQUEST>' },
+    ];
+    const runs = { sources: [], runs: [
+      { key: 'session:s-stuck', session_id: 'S-STUCK', status: 'working', quiet: true, last_activity_at: now - 1200, trace_errors: 4, mcp_errors: 0, trace_session_id: 'S-STUCK' },
+    ] };
+    const { ctx, calls } = createFakeCtx({ onGet: async (url) => (url.startsWith('/api/runs') ? runs : { agents }) });
+    ctx.state.repo = 'example/one';
+    agentsView.mount(ctx);
+    await agentsView.refresh(ctx);
+    await new Promise((r) => setTimeout(r, 0));
+    const [first] = ctx.root.querySelectorAll('.agent-card');
+    assert.equal(first.getAttribute('data-agent-id'), 'stuck');
+    assert.match(first.textContent, /No activity for 20 min/);
+    assert.match(first.textContent, /Last prompt: fix the build/);
+    assert.match(ctx.root.textContent, /Needs attention \(1\)/);
+
+    first.querySelector('[data-fact="errors"]').querySelector('button').click();
+    assert.deepEqual(calls.navigations.at(-1), { view: 'telemetry', opts: { repo: '', search: '', window: '24h', subview: 'traces', params: { session_id: 'S-STUCK', status: 'error' } } });
+    first.querySelector('.agent-actions').querySelector('button').click();
+    assert.deepEqual(calls.navigations.at(-1).opts, { subview: 'traces', repo: '', search: '', params: { session_id: 'S-STUCK', agent_id: 'stuck' } });
     agentsView.unmount(ctx);
   } finally {
     restore();

@@ -5,6 +5,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 )
 
 // SessionAgent is what one agent published about itself for a session.
@@ -101,6 +103,51 @@ func (s *Service) SessionAgents(sessionIDs []string) map[string][]SessionAgent {
 		out[key] = list
 	}
 	return out
+}
+
+// RegisteredAgent is the name of an agent and the session it is in.
+type RegisteredAgent struct {
+	AgentID, SessionID, Repo string
+}
+
+// Sessions returns the session to find the agent's traces by. Most clients do not
+// record the name that an agent registered with.
+func (a RegisteredAgent) Sessions() []string {
+	if SessionKey(a.SessionID) == "" {
+		return nil
+	}
+	return []string{strings.TrimSpace(a.SessionID)}
+}
+
+// RegisteredAgent looks up an agent by its ID, in any case.
+func (s *Service) RegisteredAgent(agentID string) (RegisteredAgent, bool) {
+	low := strings.ToLower(strings.TrimSpace(agentID))
+	if s == nil || low == "" {
+		return RegisteredAgent{}, false
+	}
+	rec := s.presenceRecord(low)
+	return RegisteredAgent{AgentID: rec.AgentID, SessionID: rec.SessionID, Repo: rec.Repo}, rec.AgentID != ""
+}
+
+// presenceRecord reads the record of an agent from the cache, else from the store.
+func (s *Service) presenceRecord(agentLower string) AgentPresenceRecord {
+	if s.presence != nil {
+		s.presence.cacheMu.Lock()
+		cached, ok := s.presence.cache[agentLower]
+		s.presence.cacheMu.Unlock()
+		if ok {
+			return cached.rec
+		}
+	}
+	var rec AgentPresenceRecord
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.closed && s.presenceCol != nil {
+		if raw, err := doccodec.GetJSON(s.presenceCol, []byte(agentLower)); err == nil && len(raw) > 0 {
+			_ = DecodeAgentPresenceRecord(raw, &rec)
+		}
+	}
+	return rec
 }
 
 // SessionPresence is what the agents of one session published.

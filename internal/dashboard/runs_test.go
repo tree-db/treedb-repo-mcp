@@ -43,10 +43,10 @@ func TestJoinRuns_AllSourcesOneRow(t *testing.T) {
 		[]traces.RunSpans{{
 			SessionKey: runSessionA, SessionID: runSessionA, TraceID: "t1", RootOpName: "root", Traces: 2, Spans: 5, ShowsWork: true,
 			AgentIDs: []string{"NEW", "from-span"}, Repos: []string{"example/span", "example/reg"}, Models: []string{"model-b"}, Clients: []string{"codex"},
-			FirstNs: (now - 90) * 1e9, LastNs: (now - 60) * 1e9, InputTokens: 7, CostUSD: 1.5, CostKnown: true, CostEstimated: true, Errors: 2, ServerCalls: 3, ServerErrors: 1,
+			FirstNs: (now - 90) * 1e9, LastNs: (now - 60) * 1e9, InputTokens: 7, CostUSD: 1.5, CostKnown: true, CostEstimated: true, Errors: 2, LastErrorNs: (now - 70) * 1e9, LastErrorType: "timeout", ServerCalls: 3, ServerErrors: 1,
 		}},
 		[]telemetry.RunCalls{{
-			SessionKey: runSessionA, SessionID: runSessionA, Calls: 4, Errors: 1,
+			SessionKey: runSessionA, SessionID: runSessionA, Calls: 4, Errors: 1, LastErrorAt: now - 40, LastErrorTool: "search",
 			Repos: []string{"example/call"}, Clients: []string{"Codex", "other"}, FirstAt: now - 100, LastAt: now - 30,
 		}},
 	)
@@ -71,6 +71,9 @@ func TestJoinRuns_AllSourcesOneRow(t *testing.T) {
 	}
 	if r.TraceErrors != 2 || r.MCPErrors != 1 || r.MCPCalls != 4 || r.CostUSD == nil || *r.CostUSD != 1.5 || !r.CostEstimated {
 		t.Errorf("a call that is also a span counts once: %+v", r)
+	}
+	if r.LastErrorAt != now-40 || r.LastErrorTool != "search" || r.LastErrorType != "" {
+		t.Errorf("the newest error is the call: %+v", r)
 	}
 	if r.TraceSessionID != runSessionA || r.MCPSessionID != runSessionA {
 		t.Errorf("links need the stored spelling: %+v", r)
@@ -244,6 +247,7 @@ func TestFilterRuns(t *testing.T) {
 		{runFilter{Repo: "EXAMPLE/TWO"}, "session:abc"},
 		{runFilter{Model: "m1"}, "session:abc trace:123"},
 		{runFilter{Status: noRunStatus}, "trace:123"},
+		{runFilter{Status: registeredRunStatus}, "session:abc session:def"},
 		{runFilter{Agent: "Agent-B"}, "session:def"},
 		{runFilter{Query: "RANKING"}, "session:abc"},
 		{runFilter{Query: "agent-"}, "session:abc session:def"},

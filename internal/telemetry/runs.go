@@ -31,10 +31,12 @@ type RunCallsQuery struct {
 // RunCalls adds up the MCP calls of one session, or of one transport session when
 // the calls name no other.
 type RunCalls struct {
-	SessionKey string // empty for a transport session
-	SessionID  string // as stored on the newest call, or the transport session ID
-	Calls      int
-	Errors     int
+	SessionKey    string // empty for a transport session
+	SessionID     string // as stored on the newest call, or the transport session ID
+	Calls         int
+	Errors        int
+	LastErrorAt   int64
+	LastErrorTool string // the tool of the newest failed call
 
 	AgentIDs, Repos, Models, Clients []string // newest first
 
@@ -122,6 +124,9 @@ func (c *ControlStore) ListRunCalls(ctx context.Context, q RunCallsQuery) (RunCa
 		run.Calls++
 		if e.IsError {
 			run.Errors++
+			if e.CreatedAt > run.LastErrorAt {
+				run.LastErrorAt, run.LastErrorTool = e.CreatedAt, e.Tool
+			}
 		}
 		run.AgentIDs = addName(run.AgentIDs, e.AgentID)
 		run.Models = addName(run.Models, e.Model)
