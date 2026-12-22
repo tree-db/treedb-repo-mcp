@@ -169,6 +169,16 @@ func TestTracesListCache_RLSScopeIsolation(t *testing.T) {
 	if got := getTraces(""); len(got) != 2 {
 		t.Fatalf("unscoped got %v want 2 traces", got)
 	}
+
+	// Raw authorization presence differences used by titleTraces must produce distinct cache keys.
+	kEmpty := makeTracesCacheKey(ts, traces.ListTracesQuery{Limit: 10, Scope: &traces.SecurityContext{}}, "24h")
+	kBlankTenant := makeTracesCacheKey(ts, traces.ListTracesQuery{Limit: 10, Scope: &traces.SecurityContext{TenantID: " "}}, "24h")
+	kBlankRepo := makeTracesCacheKey(ts, traces.ListTracesQuery{Limit: 10, Scope: &traces.SecurityContext{AllowedRepos: []string{" "}}}, "24h")
+	kBlankACL := makeTracesCacheKey(ts, traces.ListTracesQuery{Limit: 10, Scope: &traces.SecurityContext{ACLGroups: []string{" "}}}, "24h")
+	if kEmpty == kBlankTenant || kEmpty == kBlankRepo || kEmpty == kBlankACL {
+		t.Fatalf("expected distinct cache keys for raw titleTraces auth flags: empty=%+v tenant=%+v repo=%+v acl=%+v",
+			kEmpty, kBlankTenant, kBlankRepo, kBlankACL)
+	}
 }
 
 func TestTracesHTTPErrorLogging_DirectAndBatch(t *testing.T) {

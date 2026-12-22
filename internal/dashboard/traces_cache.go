@@ -92,6 +92,9 @@ type tracesCacheKey struct {
 	afterTraceID string
 
 	hasScope       bool
+	rawHasTenant   bool
+	rawHasRepos    bool
+	rawHasACLs     bool
 	tenantID       string
 	allowedRepos   string
 	aclGroups      string
@@ -150,6 +153,10 @@ func makeTracesCacheKey(store *traces.TraceStore, req traces.ListTracesQuery, wi
 	}
 	if req.Scope != nil {
 		k.hasScope = true
+		// Preserve raw presence checks used by titleTraces for title/session-metadata eligibility.
+		k.rawHasTenant = req.Scope.TenantID != ""
+		k.rawHasRepos = len(req.Scope.AllowedRepos) > 0
+		k.rawHasACLs = len(req.Scope.ACLGroups) > 0
 		k.tenantID = strings.TrimSpace(req.Scope.TenantID)
 		k.allowedRepos = encodeScopeList(req.Scope.AllowedRepos)
 		k.aclGroups = encodeScopeList(req.Scope.ACLGroups)

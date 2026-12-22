@@ -469,6 +469,84 @@ func TestTraceSummaries_WindowAndHideInternalParity(t *testing.T) {
 	if res.Traces[0].SpanCount != 1 || res.Traces[0].InputTokens != 25 {
 		t.Fatalf("expected exact windowed recompute for small straddling trace, got %+v", res.Traces[0])
 	}
+
+	// Add a trace with work BEFORE sinceNs and only plumbing INSIDE the window,
+	// plus an older eligible trace to prove pagination continues past dropped straddlers.
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "old-work-straddle", SpanID: "w1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: sinceNs - 2*int64(time.Minute)},
+		{TraceID: "old-work-straddle", SpanID: "p1", OpName: "internal_tick", Status: "ok", StartNs: now - 10*int64(time.Second)},
+		{TraceID: "older-eligible", SpanID: "e1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now - 2*int64(time.Minute)},
+	}); err != nil {
+		t.Fatalf("WriteSpans straddlers: %v", err)
+	}
+	res2, err := ts.ListTraces(ctx, ListTracesQuery{
+		SinceNs:      sinceNs,
+		HideInternal: true,
+		Limit:        1,
+	})
+	if err != nil {
+		t.Fatalf("ListTraces page limit=1: %v", err)
+	}
+	if res2.ExecutionPath != ExecutionPathTraceSummaries || len(res2.Traces) != 1 || res2.Traces[0].TraceID != "straddle" || !res2.HasMore {
+		t.Fatalf("expected [straddle] with has_more=true (continuation past dropped straddler), got %+v", res2)
+	}
+
+	// Finding #8: large straddling trace (>128 spans) with work only BEFORE sinceNs
+	// must be excluded by HideInternal in the window.
+	large := make([]SpanRecord, 0, 140)
+	large = append(large, SpanRecord{TraceID: "large-old-work", SpanID: "w0", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: sinceNs - 5*int64(time.Minute)})
+	for i := 1; i < 140; i++ {
+		large = append(large, SpanRecord{TraceID: "large-old-work", SpanID: fmt.Sprintf("p%d", i), OpName: "internal_tick", Status: "ok", StartNs: now - int64(i)*int64(time.Millisecond)})
+	}
+	if _, err := ts.WriteSpans(ctx, large); err != nil {
+		t.Fatalf("WriteSpans large-old-work: %v", err)
+	}
+	res3, err := ts.ListTraces(ctx, ListTracesQuery{
+		SinceNs:      sinceNs,
+		HideInternal: true,
+		Limit:        10,
+	})
+	if err != nil {
+		t.Fatalf("ListTraces res3: %v", err)
+	}
+	for _, tr := range res3.Traces {
+		if tr.TraceID == "large-old-work" || tr.TraceID == "old-work-straddle" {
+			t.Fatalf("windowed HideInternal leaked trace with only old work: %+v", tr)
+		}
+	}
+}
+
+func TestTraceSummaries_EmptyRepoFirstSetsMixedRepo(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "traces-mixed-repo")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	baseNs := time.Now().UTC().Add(-5 * time.Minute).UnixNano()
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "tr-empty-first", SpanID: "s1", Repo: "", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: baseNs, InputTokens: 100},
+		{TraceID: "tr-empty-first", SpanID: "s2", Repo: "org/a", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: baseNs + 10, InputTokens: 25},
+	}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	ts.StartSummaries()
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := ts.WaitSummariesReady(waitCtx); err != nil {
+		t.Fatalf("WaitSummariesReady: %v", err)
+	}
+
+	res, err := ts.ListTraces(ctx, ListTracesQuery{Repo: "org/a", Limit: 10})
+	if err != nil {
+		t.Fatalf("ListTraces repo=org/a: %v", err)
+	}
+	if len(res.Traces) != 1 || res.Traces[0].SpanCount != 1 || res.Traces[0].InputTokens != 25 {
+		t.Fatalf("expected only org/a span (count=1 tokens=25), got %+v", res.Traces)
+	}
 }
 
 func BenchmarkTraceSummaries_ListTracesGiantSessions(b *testing.B) {

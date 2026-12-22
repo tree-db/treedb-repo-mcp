@@ -29,7 +29,7 @@ const (
 	// is answered directly from the trace_summaries collection.
 	ExecutionPathTraceSummaries = "trace_summaries"
 
-	traceSummaryVersion    int64 = 1
+	traceSummaryVersion    int64 = 2
 	maxSummaryTools              = 64
 	maxSummaryScanLimit          = 2000
 	summaryBackfillPage          = 256
@@ -115,13 +115,16 @@ type traceSummaryDoc struct {
 	Tools          []string `json:"tools,omitempty"`
 	ToolsCapped    bool     `json:"tools_capped,omitempty"`
 	ShowsWork      bool     `json:"shows_work,omitempty"`
+	HasWorkStart   bool     `json:"has_work_start,omitempty"`
+	LatestWorkNs   int64    `json:"latest_work_ns,omitempty"`
 
 	// RLS / scope metadata (no payloads).
-	TenantID    string   `json:"tenant_id,omitempty"`
-	ACLGroups   []string `json:"acl_groups,omitempty"`
-	MixedTenant bool     `json:"mixed_tenant,omitempty"`
-	MixedRepo   bool     `json:"mixed_repo,omitempty"`
-	MixedACL    bool     `json:"mixed_acl,omitempty"`
+	TenantID     string   `json:"tenant_id,omitempty"`
+	ACLGroups    []string `json:"acl_groups,omitempty"`
+	MixedTenant  bool     `json:"mixed_tenant,omitempty"`
+	MixedRepo    bool     `json:"mixed_repo,omitempty"`
+	SawEmptyRepo bool     `json:"saw_empty_repo,omitempty"`
+	MixedACL     bool     `json:"mixed_acl,omitempty"`
 
 	// Crash-safety mark: DirtyFlag == 1 (omitempty) is indexed in "dirty" so
 	// recovery finds in-flight/interrupted traces in O(dirty).
@@ -225,7 +228,12 @@ func (d *traceSummaryDoc) mergeSpan(rec *SpanRecord, first bool) {
 		d.Status = "ok"
 	}
 	d.SpanCount++
-	d.ShowsWork = d.ShowsWork || spanShowsWork(rec)
+	showsWork := spanShowsWork(rec)
+	d.ShowsWork = d.ShowsWork || showsWork
+	if showsWork && (!d.HasWorkStart || rec.StartNs > d.LatestWorkNs) {
+		d.HasWorkStart = true
+		d.LatestWorkNs = rec.StartNs
+	}
 	if first || rec.StartNs < d.StartNs {
 		d.StartNs = rec.StartNs
 	}
@@ -257,10 +265,20 @@ func (d *traceSummaryDoc) mergeSpan(rec *SpanRecord, first bool) {
 	if d.Host == "" && rec.Host != "" {
 		d.Host = rec.Host
 	}
-	if d.Repo == "" && rec.Repo != "" {
-		d.Repo = rec.Repo
-	} else if !first && rec.Repo != "" && d.Repo != "" && rec.Repo != d.Repo {
-		d.MixedRepo = true
+	if rec.Repo == "" {
+		d.SawEmptyRepo = true
+		if d.Repo != "" {
+			d.MixedRepo = true
+		}
+	} else {
+		if d.SawEmptyRepo {
+			d.MixedRepo = true
+		}
+		if d.Repo == "" {
+			d.Repo = rec.Repo
+		} else if rec.Repo != d.Repo {
+			d.MixedRepo = true
+		}
 	}
 	if d.Provider == "" && rec.Provider != "" {
 		d.Provider = rec.Provider
@@ -290,9 +308,6 @@ func (d *traceSummaryDoc) mergeSpan(rec *SpanRecord, first bool) {
 		normACL := normalizeACLGroups(rec.ACLGroups)
 		if !slices.Equal(normACL, d.ACLGroups) {
 			d.MixedACL = true
-		}
-		if rec.Repo != d.Repo && (rec.Repo == "" || d.Repo == "") {
-			d.MixedRepo = true
 		}
 	}
 
@@ -382,6 +397,10 @@ func decodeTraceSummaryDoc(raw []byte) (traceSummaryDoc, error) {
 			d.ToolsCapped, err = jsoncodec.Bool(val, dt)
 		case "shows_work":
 			d.ShowsWork, err = jsoncodec.Bool(val, dt)
+		case "has_work_start":
+			d.HasWorkStart, err = jsoncodec.Bool(val, dt)
+		case "latest_work_ns":
+			d.LatestWorkNs, err = jsoncodec.Int64(val, dt)
 		case "tenant_id":
 			d.TenantID, err = jsoncodec.String(val, dt, &scratch)
 		case "acl_groups":
@@ -390,6 +409,8 @@ func decodeTraceSummaryDoc(raw []byte) (traceSummaryDoc, error) {
 			d.MixedTenant, err = jsoncodec.Bool(val, dt)
 		case "mixed_repo":
 			d.MixedRepo, err = jsoncodec.Bool(val, dt)
+		case "saw_empty_repo":
+			d.SawEmptyRepo, err = jsoncodec.Bool(val, dt)
 		case "mixed_acl":
 			d.MixedACL, err = jsoncodec.Bool(val, dt)
 		case "dirty":
@@ -509,15 +530,38 @@ func (s *TraceStore) readSummariesState(ctx context.Context) (traceSummariesStat
 	return st, found, err
 }
 
+// upsertSummariesBatch atomically replaces existing rows via UpdateBatchJSON
+// and inserts new rows via InsertBatchJSON, never leaving a delete-then-insert
+// gap where readers or crash recovery could miss a row.
 func upsertSummariesBatch(col *collections.Collection, ids, docs [][]byte) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	if _, err := col.DeleteBatch(ids); err != nil {
-		return err
+	var updIDs, updDocs, insIDs, insDocs [][]byte
+	for i, id := range ids {
+		raw, err := col.Get(id)
+		if err != nil {
+			return err
+		}
+		if len(raw) > 0 {
+			updIDs = append(updIDs, id)
+			updDocs = append(updDocs, docs[i])
+		} else {
+			insIDs = append(insIDs, id)
+			insDocs = append(insDocs, docs[i])
+		}
 	}
-	_, err := doccodec.InsertBatchJSON(col, ids, docs)
-	return err
+	if len(updIDs) > 0 {
+		if _, err := doccodec.UpdateBatchJSON(col, updIDs, updDocs); err != nil {
+			return err
+		}
+	}
+	if len(insIDs) > 0 {
+		if _, err := doccodec.InsertBatchJSON(col, insIDs, insDocs); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *TraceStore) writeSummariesState(ctx context.Context, st traceSummariesStateDoc) error {
@@ -662,8 +706,13 @@ func (s *TraceStore) ensureSummariesReady(ctx context.Context) error {
 		return err
 	}
 	if found && st.V == traceSummaryVersion && st.Ready {
-		s.summaries.reconciledPruneGen.Store(st.PruneGen)
 		if err := s.reconcileDirtySummaries(ctx); err != nil {
+			return err
+		}
+		// Prune runs without modifying summaries beforehand across restarts, so
+		// always sweep expired start_ns rows on durable reopen before ready=true.
+		curPruneGen := s.pruneMutationGen.Load()
+		if err := s.reconcilePrunedSummaries(ctx, time.Now().UTC(), curPruneGen); err != nil {
 			return err
 		}
 		s.summaries.hasReadyState.Store(true)
@@ -676,6 +725,10 @@ func (s *TraceStore) ensureSummariesReady(ctx context.Context) error {
 func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 	s.summaries.backfilling.Store(true)
 	defer s.summaries.backfilling.Store(false)
+
+	// Capture pruneMutationGen BEFORE scanning spans so any overlapping Prune
+	// is reconciled instead of acknowledged as already swept.
+	startPruneGen := s.pruneMutationGen.Load()
 
 	if err := s.writeSummariesState(ctx, traceSummariesStateDoc{
 		V:     traceSummaryVersion,
@@ -814,16 +867,25 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 		return err
 	}
 
-	pruneGen := s.pruneMutationGen.Load()
+	settledPruneGen := startPruneGen
+	if curGen := s.pruneMutationGen.Load(); curGen != startPruneGen {
+		if err := s.reconcilePrunedSummaries(ctx, time.Now().UTC(), curGen); err != nil {
+			return err
+		}
+		// Only record curGen if no further prune overlapped the sweep.
+		if s.pruneMutationGen.Load() == curGen {
+			settledPruneGen = curGen
+		}
+	}
 	if err := s.writeSummariesState(ctx, traceSummariesStateDoc{
 		V:         traceSummaryVersion,
 		Ready:     true,
 		RebuiltAt: time.Now().UTC().UnixNano(),
-		PruneGen:  pruneGen,
+		PruneGen:  settledPruneGen,
 	}); err != nil {
 		return err
 	}
-	s.summaries.reconciledPruneGen.Store(pruneGen)
+	s.summaries.reconciledPruneGen.Store(settledPruneGen)
 	s.summaries.hasReadyState.Store(true)
 	s.markSummariesReady(true)
 	return nil
@@ -1011,32 +1073,78 @@ func (s *TraceStore) reconcilePrunedSummaries(ctx context.Context, now time.Time
 		return nil
 	}
 	cutoff := now.Add(-s.opts.MetadataTTL).UnixNano()
-	var oldIDs [][]byte
-	err := s.withSummaries(ctx, func(col *collections.Collection) error {
-		var fErr error
-		oldIDs, _, fErr = col.FindByIndexRange("start_ns", collections.IndexRangeOptions{
-			Lower: collections.IndexRangeBound{Unbounded: true},
-			Upper: collections.IndexRangeBound{Value: cutoff, Inclusive: false},
-			Limit: maxSummaryScanLimit,
-		})
-		return fErr
-	})
-	if err != nil {
-		return err
-	}
-	for _, id := range oldIDs {
+	lower := collections.IndexRangeBound{Unbounded: true}
+	seen := make(map[string]struct{})
+	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !bytes.HasPrefix(id, summaryKeyPrefix) {
-			continue
-		}
-		tid := string(id[len(summaryKeyPrefix):])
-		if tid == "" {
-			continue
-		}
-		if err := s.rebuildSingleSummary(ctx, tid); err != nil {
+		var pageIDs [][]byte
+		var trunc bool
+		err := s.withSummaries(ctx, func(col *collections.Collection) error {
+			var fErr error
+			pageIDs, trunc, fErr = col.FindByIndexRange("start_ns", collections.IndexRangeOptions{
+				Lower: lower,
+				Upper: collections.IndexRangeBound{Value: cutoff, Inclusive: false},
+				Limit: summaryPruneSweepBatch,
+			})
+			return fErr
+		})
+		if err != nil {
 			return err
+		}
+		var nextIDs []string
+		var maxStartNs int64
+		hasMaxStart := false
+		for _, id := range pageIDs {
+			if !bytes.HasPrefix(id, summaryKeyPrefix) {
+				continue
+			}
+			tid := string(id[len(summaryKeyPrefix):])
+			if tid == "" {
+				continue
+			}
+			if _, dup := seen[tid]; dup {
+				continue
+			}
+			seen[tid] = struct{}{}
+			nextIDs = append(nextIDs, tid)
+		}
+		if len(nextIDs) == 0 {
+			if !trunc {
+				break
+			}
+			return fmt.Errorf("traces: prune sweep stalled at same start_ns with %d rows", len(pageIDs))
+		}
+		for _, tid := range nextIDs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var st int64
+			var found bool
+			_ = s.withSummaries(ctx, func(col *collections.Collection) error {
+				raw, gErr := doccodec.GetJSON(col, traceSummaryKey(tid))
+				if gErr == nil && len(raw) > 0 {
+					if d, dErr := decodeTraceSummaryDoc(raw); dErr == nil {
+						st = d.StartNs
+						found = true
+					}
+				}
+				return nil
+			})
+			if found && (!hasMaxStart || st > maxStartNs) {
+				maxStartNs = st
+				hasMaxStart = true
+			}
+			if err := s.rebuildSingleSummary(ctx, tid); err != nil {
+				return err
+			}
+		}
+		if !trunc {
+			break
+		}
+		if hasMaxStart {
+			lower = collections.IndexRangeBound{Value: maxStartNs, Inclusive: true}
 		}
 	}
 	s.summaries.reconciledPruneGen.Store(targetGen)
@@ -1351,30 +1459,10 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 	want := offset + limit + 1
 	repoFilter := strings.TrimSpace(q.Repo)
 
-	s.mu.RLock()
-	col := s.summaries.col.Load()
-	if s.closed || col == nil {
-		s.mu.RUnlock()
-		return zero, false, nil
-	}
-	reader, err := doccodec.NewReader(col)
-	if err != nil {
-		s.mu.RUnlock()
-		return zero, false, err
-	}
-
-	opts := collections.IndexRangeOptions{
-		Lower: collections.IndexRangeBound{Unbounded: true},
-		Upper: collections.IndexRangeBound{Unbounded: true},
-		Limit: max(want*4, maxSummaryScanLimit),
-	}
-	if q.SinceNs > 0 {
-		opts.Upper = collections.IndexRangeBound{Value: startNsDesc(q.SinceNs), Inclusive: true}
-	}
-
 	metaCutoff := int64(0)
-	pruneDirty := s.pruneMutationGen.Load() != s.summaries.reconciledPruneGen.Load()
-	if s.opts.MetadataTTL > 0 && pruneDirty {
+	if s.opts.MetadataTTL > 0 {
+		// Always guard rows older than Tier-2 retention because Prune deletes
+		// spans without pre-dirtying trace_summaries.
 		metaCutoff = time.Now().UTC().Add(-s.opts.MetadataTTL).UnixNano()
 	}
 
@@ -1383,112 +1471,183 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 		traceID string
 	}
 	rows := make([]TraceSummary, 0, min(want, 64))
-	var straddles []straddleRef
+	seenTrace := make(map[string]struct{}, min(want, 64))
 	summariesRead := 0
+	lowerBound := collections.IndexRangeBound{Unbounded: true}
+	upperBound := collections.IndexRangeBound{Unbounded: true}
+	if q.SinceNs > 0 {
+		upperBound = collections.IndexRangeBound{Value: startNsDesc(q.SinceNs), Inclusive: true}
+	}
+	remainingLimit := max(want*4, maxSummaryScanLimit)
+	rangeTruncated := false
 	hasCutoff := false
-	var cutoffDescKey int64
 	needFallback := false
-	var rawBuf []byte
 
-	rangeTruncated, scanErr := col.ScanIndexRange("last_span_ns_desc", opts, func(id []byte) (bool, error) {
-		if err := ctx.Err(); err != nil {
-			return false, err
+	for {
+		if remainingLimit <= 0 {
+			rangeTruncated = true
+			break
 		}
-		if !bytes.HasPrefix(id, summaryKeyPrefix) {
-			return true, nil
+		s.mu.RLock()
+		col := s.summaries.col.Load()
+		if s.closed || col == nil {
+			s.mu.RUnlock()
+			return zero, false, nil
 		}
-		docBytes, buf, found, gErr := reader.GetIntoJSON(id, rawBuf)
-		rawBuf = buf
-		if gErr != nil {
-			return false, gErr
+		reader, err := doccodec.NewReader(col)
+		if err != nil {
+			s.mu.RUnlock()
+			return zero, false, err
 		}
-		if !found || len(docBytes) == 0 {
-			return true, nil
+
+		opts := collections.IndexRangeOptions{
+			Lower: lowerBound,
+			Upper: upperBound,
+			Limit: remainingLimit,
 		}
-		summariesRead++
-		d, dErr := decodeTraceSummaryDoc(docBytes)
-		if dErr != nil || d.V != traceSummaryVersion {
-			needFallback = true
-			return false, nil
-		}
-		if d.Dirty {
-			s.wakeSummaries()
-			needFallback = true
-			return false, nil
-		}
-		if pruneDirty && metaCutoff > 0 && d.StartNs < metaCutoff {
-			s.wakeSummaries()
-			needFallback = true
-			return false, nil
-		}
-		if hasCutoff && d.LastSpanNsDesc > cutoffDescKey {
-			return false, nil
-		}
-		if repoFilter != "" {
-			if d.MixedRepo {
+		var straddles []straddleRef
+		var cutoffDescKey int64
+		roundCutoff := false
+		hasCutoff = false
+		roundStartLen := len(rows)
+		roundRead := 0
+		var rawBuf []byte
+
+		roundTrunc, scanErr := col.ScanIndexRange("last_span_ns_desc", opts, func(id []byte) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if !bytes.HasPrefix(id, summaryKeyPrefix) {
+				return true, nil
+			}
+			tid := string(id[len(summaryKeyPrefix):])
+			if _, seen := seenTrace[tid]; seen {
+				return true, nil
+			}
+			docBytes, buf, found, gErr := reader.GetIntoJSON(id, rawBuf)
+			rawBuf = buf
+			if gErr != nil {
+				return false, gErr
+			}
+			if !found || len(docBytes) == 0 {
+				return true, nil
+			}
+			roundRead++
+			summariesRead++
+			d, dErr := decodeTraceSummaryDoc(docBytes)
+			if dErr != nil || d.V != traceSummaryVersion {
 				needFallback = true
 				return false, nil
 			}
-			if d.Repo != repoFilter {
+			if d.Dirty {
+				s.wakeSummaries()
+				needFallback = true
+				return false, nil
+			}
+			if metaCutoff > 0 && d.StartNs < metaCutoff {
+				s.wakeSummaries()
+				needFallback = true
+				return false, nil
+			}
+			if roundCutoff && d.LastSpanNsDesc > cutoffDescKey {
+				return false, nil
+			}
+			seenTrace[tid] = struct{}{}
+			if repoFilter != "" {
+				if d.MixedRepo {
+					needFallback = true
+					return false, nil
+				}
+				if d.Repo != repoFilter {
+					return true, nil
+				}
+			}
+			if allowed, ambiguous := cs.allowsSummary(&d); ambiguous {
+				needFallback = true
+				return false, nil
+			} else if !allowed {
 				return true, nil
 			}
-		}
-		if allowed, ambiguous := cs.allowsSummary(&d); ambiguous {
-			needFallback = true
-			return false, nil
-		} else if !allowed {
+			if q.HideInternal {
+				if !d.ShowsWork {
+					return true, nil
+				}
+				// For large straddling traces, verify work actually occurred in the window.
+				if q.SinceNs > 0 && d.StartNs < q.SinceNs && d.SpanCount > summarySmallRecompute {
+					if !d.HasWorkStart || d.LatestWorkNs < q.SinceNs {
+						return true, nil
+					}
+				}
+			}
+			idx := len(rows)
+			rows = append(rows, d.toTraceSummary())
+			if q.SinceNs > 0 && d.StartNs < q.SinceNs && d.SpanCount <= summarySmallRecompute {
+				straddles = append(straddles, straddleRef{idx: idx, traceID: d.TraceID})
+			}
+			if !roundCutoff && len(rows) >= want {
+				roundCutoff = true
+				cutoffDescKey = d.LastSpanNsDesc
+			}
 			return true, nil
+		})
+		_ = reader.Close()
+		s.mu.RUnlock()
+		if scanErr != nil {
+			return zero, false, scanErr
 		}
-		if q.HideInternal && !d.ShowsWork {
-			return true, nil
+		if needFallback {
+			return zero, false, nil
 		}
-		idx := len(rows)
-		rows = append(rows, d.toTraceSummary())
-		if q.SinceNs > 0 && d.StartNs < q.SinceNs && d.SpanCount <= summarySmallRecompute {
-			straddles = append(straddles, straddleRef{idx: idx, traceID: d.TraceID})
+		remainingLimit -= roundRead
+		if roundTrunc {
+			rangeTruncated = true
 		}
-		if !hasCutoff && len(rows) >= want {
-			hasCutoff = true
-			cutoffDescKey = d.LastSpanNsDesc
-		}
-		return true, nil
-	})
-	_ = reader.Close()
-	s.mu.RUnlock()
-	if scanErr != nil {
-		return zero, false, scanErr
-	}
-	if needFallback {
-		return zero, false, nil
-	}
 
-	// Recompute small traces that straddle SinceNs without holding RLock across calls.
-	if len(straddles) > 0 {
-		drop := make([]bool, len(rows))
+		// Recompute small traces that straddle SinceNs without holding RLock across calls.
 		droppedAny := false
-		for _, st := range straddles {
-			recomputed, ok, rErr := s.recomputeTraceWindowSummary(ctx, st.traceID, q.SinceNs, cs)
-			if rErr != nil {
-				return zero, false, rErr
-			}
-			if ok {
-				if q.HideInternal && recomputed.Internal {
-					drop[st.idx] = true
-					droppedAny = true
-					continue
+		if len(straddles) > 0 {
+			drop := make([]bool, len(rows))
+			for _, st := range straddles {
+				recomputed, ok, rErr := s.recomputeTraceWindowSummary(ctx, st.traceID, q.SinceNs, cs)
+				if rErr != nil {
+					return zero, false, rErr
 				}
-				rows[st.idx] = recomputed
-			}
-		}
-		if droppedAny {
-			filtered := rows[:0]
-			for i := range rows {
-				if !drop[i] {
-					filtered = append(filtered, rows[i])
+				if ok {
+					if q.HideInternal && recomputed.Internal {
+						drop[st.idx] = true
+						droppedAny = true
+						continue
+					}
+					rows[st.idx] = recomputed
 				}
 			}
-			rows = filtered
+			if droppedAny {
+				filtered := rows[:0]
+				for i := range rows {
+					if !drop[i] {
+						filtered = append(filtered, rows[i])
+					}
+				}
+				rows = filtered
+			}
 		}
+
+		if roundCutoff {
+			hasCutoff = true
+			if len(rows) >= want {
+				break
+			}
+			// Straddler drops left fewer than want eligible rows; continue after cutoffDescKey.
+			if cutoffDescKey == math.MaxInt64 {
+				break
+			}
+			lowerBound = collections.IndexRangeBound{Value: cutoffDescKey + 1, Inclusive: true}
+			if len(rows) == roundStartLen && roundRead == 0 {
+				break
+			}
+			continue
+		}
+		break
 	}
 
 	sort.Slice(rows, func(i, j int) bool {
