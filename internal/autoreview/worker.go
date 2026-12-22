@@ -158,6 +158,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 					Timeout:       timeout,
 					RunnerFactory: cfg.PassRunnerFactory,
 					GuardWriter:   cfg.GuardMemoryWriter,
+					TraceStore:    cfg.TraceStore,
 					Logf:          cfg.Logf,
 				}
 			}
@@ -169,6 +170,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 				RunnerFactory:    cfg.PassRunnerFactory,
 				Pass3:            pass3,
 				InvariantMatcher: cfg.InvariantMatcher,
+				TraceStore:       cfg.TraceStore,
 				Logf:             cfg.Logf,
 			}
 		} else if _, ok := runner.(reviewV2Runner); !ok {
@@ -184,6 +186,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 					Timeout:       timeout,
 					RunnerFactory: suppliedFactory,
 					GuardWriter:   cfg.GuardMemoryWriter,
+					TraceStore:    cfg.TraceStore,
 					Logf:          cfg.Logf,
 				}
 			}
@@ -195,6 +198,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 				RunnerFactory:    suppliedFactory,
 				Pass3:            pass3,
 				InvariantMatcher: cfg.InvariantMatcher,
+				TraceStore:       cfg.TraceStore,
 				Logf:             cfg.Logf,
 			}
 		}
