@@ -389,6 +389,7 @@ function initShell() {
         setSubview: (sub) => store.setSubview(sub),
         navigate,
         setTraceParams: (traceId, patch) => store.setTraceParams(traceId, patch),
+        refresh: () => void poll.runNow(), // the way for a page to try again: it is cancelled like any other refresh
         refreshOverview: () => refreshOverview(activeController?.signal),
         pauseAutoRefreshWhileEditing,
       },

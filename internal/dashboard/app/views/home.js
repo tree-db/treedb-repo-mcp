@@ -275,7 +275,7 @@ async function refresh(ctx, signal) {
   const ok = (id) => (isSubOK(results[id]) ? results[id].body : null);
   const answer = ok('rollups');
   const current = answer && answer.enabled !== false ? answer : null;
-  if (!answer) showMessage(errorState(results.rollups?.body?.error || 'Totals could not be loaded', () => void refresh(view.ctx)));
+  if (!answer) showMessage(errorState(results.rollups?.body?.error || 'Totals could not be loaded', () => view?.ctx.ui.refresh()));
   else if (!current) showMessage(emptyState('Tracing is off', 'Turn on trace collection on the server to see cost, tokens and errors here.'));
   else showMessage(null);
 
@@ -298,17 +298,19 @@ async function refresh(ctx, signal) {
 
   const before = previousPeriod(current);
   let previous = null; // the page is useful without a comparison
+  let compared = true;
   if (before) {
     const past = await api.batch([
       { id: 'previous', path: tracePath('/api/traces/rollups', state, before) },
       { id: 'earlier', path: tracePath('/api/traces/rollups', state, beforePeriod(before)) },
     ], { signal });
     if (signal?.aborted || !view) return;
+    compared = ['previous', 'earlier'].every((id) => isSubOK(past.results[id]));
     previous = comparable(...['previous', 'earlier'].map((id) => (isSubOK(past.results[id]) ? past.results[id].body : null)));
   }
   if (current) for (const card of view.cards) drawDelta(card, period, current, previous);
   const items = attentionItems({ agents: ok('agents')?.agents, alerts: ok('overview')?.storage_alerts, errors: newErrors(current, previous) });
-  const unchecked = [[ok('agents'), 'agents'], [ok('overview'), 'storage'], [answer, 'errors']].filter(([body]) => !body).map(([, name]) => name);
+  const unchecked = [[ok('agents'), 'agents'], [ok('overview'), 'storage'], [answer && compared, 'errors']].filter(([checked]) => !checked).map(([, name]) => name);
   replaceIfNew(view.attention, [state.repo, state.window, items, unchecked], () => attentionList(ctx, items, unchecked));
   view.scope = scope;
   view.body.classList.remove('is-stale');
