@@ -80,6 +80,8 @@ Totals of long windows come from one stored block per UTC hour, plus a scan of t
 
 **Without a durable log** (`no_wal_fast`), a crash can lose the removal of a block. Such a store therefore drops `trace_totals` each time it opens, and the builder fills it again. Until then, `complete` is false for long windows.
 
+**When storage refuses the collection:** maintenance can move `trace_totals` while changes to it are buffered. Storage then refuses every flush, and with it each checkpoint of the store. So changes to `trace_totals` are flushed at once. If storage still refuses them, a store without a durable log drops the collection, reports `hourly totals are built again`, and fills it in the background. Failing totals do not stop `WriteSpans` in such a store: blocks that could not be removed are ignored until they are replaced.
+
 **Collection:** `template-v1`, no secondary indexes. `m:<hour>` holds `v`, `hour` and `until`; `h:<hour>` also holds `spans` and `data`. `<hour>` is `start_ns` divided by one hour, with 10 digits. `until` is the exclusive end of the counted start times. A block with another version `v` is ignored and built again.
 
 A marker or block that cannot be read counts as missing: queries read the spans of that hour, writes and `Prune` remove both documents, and the builder replaces them. The error callback of the store gets one report per hour. Storage errors still fail the write or query.

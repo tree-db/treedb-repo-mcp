@@ -94,9 +94,10 @@ type Handler struct {
 	slowLogf             func(string, ...any)
 
 	overviewCache overviewSWRStore
+	tracesCache   tracesListCache
+	webAppMux     atomic.Pointer[http.ServeMux]
 
-	alerts      *alerts.Manager // nil without an [alerts] section
-	tracesCache tracesListCache
+	alerts *alerts.Manager // nil without an [alerts] section
 }
 
 const defaultSlowHTTPThreshold = 500 * time.Millisecond
@@ -614,7 +615,7 @@ func shouldGzipRequest(r *http.Request) bool {
 		return false
 	}
 	switch r.URL.Path {
-	case "/api/messages/stream", "/api/messages/wait":
+	case "/api/messages/stream", "/api/messages/wait", "/api/v2/stream":
 		return false
 	}
 	if strings.HasSuffix(r.URL.Path, ".otf") || strings.HasSuffix(r.URL.Path, ".woff2") {
@@ -683,6 +684,10 @@ func redirectToView(w http.ResponseWriter, r *http.Request, view, subview string
 }
 
 func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
+	if wmux := h.webAppMux.Load(); wmux != nil && isWebAppPath(r.URL.Path) {
+		wmux.ServeHTTP(w, r)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/dashboard/site/") {
 		serveSiteFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/site/"))
 		return

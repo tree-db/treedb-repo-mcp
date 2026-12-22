@@ -108,8 +108,10 @@ func (s *TraceStore) openPlainCollection(name string) (*collections.Collection, 
 // that compaction or another write can cause.
 func retryCollection(ctx context.Context, col *atomic.Pointer[collections.Collection], reopen func() error, fn func(*collections.Collection) error) error {
 	for attempt := 0; ; attempt++ {
-		err := fn(col.Load())
-		if err == nil || !isRetriableWriteSpanErr(err) || attempt == 15 {
+		cur := col.Load()
+		err := fn(cur)
+		// Another goroutine may have replaced the collection, see resetTotals.
+		if err == nil || attempt == 15 || (!isRetriableWriteSpanErr(err) && col.Load() == cur) {
 			return err
 		}
 		_ = reopen()
@@ -129,6 +131,13 @@ func (s *TraceStore) openIssues() error {
 
 func (s *TraceStore) withIssues(ctx context.Context, fn func(*collections.Collection) error) error {
 	return retryCollection(ctx, &s.issues.col, s.openIssues, fn)
+}
+
+// flushIssues stores the buffered changes of trace_issues, for the reason given at
+// flushTotals. A record can outlive its spans, so this collection is never replaced.
+// The caller holds the write lock.
+func (s *TraceStore) flushIssues(ctx context.Context) error {
+	return s.withIssues(ctx, func(col *collections.Collection) error { return col.Flush() })
 }
 
 // issueRecords reads the records of some groups. The caller holds the read lock
@@ -191,6 +200,9 @@ func (s *TraceStore) putIssues(ctx context.Context, added, changed map[uint64]is
 		}); err != nil {
 			return fmt.Errorf("traces: store issues: %w", err)
 		}
+	}
+	if err := s.flushIssues(ctx); err != nil {
+		return fmt.Errorf("traces: flush issues: %w", err)
 	}
 	return nil
 }
@@ -303,6 +315,9 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) error {
 				_, err := col.DeleteBatch(ids)
 				return err
 			})
+			if err == nil {
+				err = s.flushIssues(ctx)
+			}
 			s.pruneMutationGen.Add(1)
 		}
 		s.unlockWrite()

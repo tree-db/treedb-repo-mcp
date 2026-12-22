@@ -17,6 +17,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
 const (
@@ -179,13 +180,16 @@ type Pass3DefendRequest struct {
 // Pass3DefendResult carries the post-defense ReviewReportV2 and telemetry
 // produced by an optional Pass 3 Defender hook (#544).
 type Pass3DefendResult struct {
-	Report       ReviewReportV2
-	InputTokens  int64
-	OutputTokens int64
-	DurationMs   int64
-	Runner       string
-	Model        string
-	RawOutput    string
+	Report         ReviewReportV2
+	InputTokens    int64
+	OutputTokens   int64
+	DurationMs     int64
+	Runner         string
+	Model          string
+	RawOutput      string
+	provider       string
+	usedPi         bool
+	tracePersisted bool
 }
 
 // Pass3Defender is an optional hook executed after Pass 2 to challenge,
@@ -219,6 +223,7 @@ type MultiPassRunner struct {
 	Pass3             Pass3Defender
 	TouchedInvariants []TouchedInvariant
 	InvariantMatcher  InvariantMatcher
+	TraceStore        *traces.TraceStore
 	Logf              func(string, ...any)
 }
 
@@ -231,7 +236,7 @@ func (m *MultiPassRunner) Review(ctx context.Context, req ReviewRequest) (Review
 
 // ReviewV2 executes Pass 1 -> Pass 2 (-> optional Pass 3 Defender) and returns
 // both the grounded ReviewReportV2 and the aggregated ReviewOutput.
-func (m *MultiPassRunner) ReviewV2(ctx context.Context, req ReviewRequest) (ReviewReportV2, ReviewOutput, error) {
+func (m *MultiPassRunner) ReviewV2(ctx context.Context, req ReviewRequest) (retReport ReviewReportV2, retOut ReviewOutput, retErr error) {
 	if m == nil {
 		return ReviewReportV2{}, ReviewOutput{}, errors.New("autoreview: nil MultiPassRunner")
 	}
@@ -239,14 +244,62 @@ func (m *MultiPassRunner) ReviewV2(ctx context.Context, req ReviewRequest) (Revi
 		ctx = context.Background()
 	}
 
-	pass1, err := m.Pass1Decompose(ctx, req)
-	if err != nil {
-		return ReviewReportV2{}, ReviewOutput{}, fmt.Errorf("autoreview: pass1 decompose: %w", err)
+	traceID := strings.ToLower(strings.TrimSpace(req.TraceID))
+	if traceID == "" && m.TraceStore != nil && strings.TrimSpace(req.Repo) != "" && req.PRNumber > 0 {
+		traceID = traces.DeriveTraceID(fmt.Sprintf("autoreview:%s#%d@%s", NormalizeRepoPattern(req.Repo), req.PRNumber, strings.ToLower(strings.TrimSpace(req.HeadSHA))))
+	}
+	req.TraceID = traceID
+
+	start := time.Now()
+	var (
+		anyPiSpanPersisted bool
+		usedPiPass         bool
+		effProvider        string
+	)
+	recordPassTrace := func(usedPi, persisted bool, provider string) {
+		if usedPi {
+			usedPiPass = true
+		}
+		if persisted {
+			anyPiSpanPersisted = true
+		}
+		if p := strings.TrimSpace(provider); p != "" {
+			effProvider = p
+		}
+	}
+	if m.TraceStore != nil && traceID != "" {
+		defer func() {
+			if !anyPiSpanPersisted && !usedPiPass {
+				return
+			}
+			reviewEnd := time.Now()
+			provider := strings.TrimSpace(effProvider)
+			if provider == "" {
+				provider = strings.TrimSpace(m.Config.RunnerProvider)
+			}
+			model := strings.TrimSpace(retOut.Model)
+			if model == "" {
+				model = strings.TrimSpace(m.Config.RunnerModel)
+			}
+			rootPersisted := persistPiReviewRootSpan(ctx, m.TraceStore, req, traceID, start, reviewEnd, provider, model, retErr, m.Logf)
+			if anyPiSpanPersisted || rootPersisted {
+				retOut.TraceID = traces.DeriveTraceID(traceID)
+			} else {
+				retOut.TraceID = ""
+			}
+		}()
 	}
 
-	report, p2Out, err := m.Pass2Audit(ctx, req, pass1)
+	pass1, p1Raw, err := m.pass1Decompose(ctx, req)
+	recordPassTrace(p1Raw.usedPi, p1Raw.tracePersisted, p1Raw.provider)
 	if err != nil {
-		return ReviewReportV2{}, ReviewOutput{}, fmt.Errorf("autoreview: pass2 audit: %w", err)
+		return ReviewReportV2{}, ReviewOutput{Runner: p1Raw.runner, Provider: effProvider, Model: p1Raw.model}, fmt.Errorf("autoreview: pass1 decompose: %w", err)
+	}
+
+	report, p2Out, p2Raw, err := m.pass2Audit(ctx, req, pass1)
+	recordPassTrace(p2Raw.usedPi, p2Raw.tracePersisted, p2Raw.provider)
+	if err != nil {
+		return ReviewReportV2{}, ReviewOutput{Runner: p2Raw.runner, Provider: effProvider, Model: p2Raw.model}, fmt.Errorf("autoreview: pass2 audit: %w", err)
 	}
 
 	totalIn := pass1.InputTokens + p2Out.InputTokens
@@ -266,8 +319,9 @@ func (m *MultiPassRunner) ReviewV2(ctx context.Context, req ReviewRequest) (Revi
 			Pass2:         report,
 			PassConfig:    p3Cfg,
 		})
+		recordPassTrace(p3Res.usedPi, p3Res.tracePersisted, p3Res.provider)
 		if p3Err != nil {
-			return ReviewReportV2{}, ReviewOutput{}, fmt.Errorf("autoreview: pass3 defend: %w", p3Err)
+			return ReviewReportV2{}, ReviewOutput{Runner: effRunner, Provider: effProvider, Model: effModel}, fmt.Errorf("autoreview: pass3 defend: %w", p3Err)
 		}
 		p3Dur := p3Res.DurationMs
 		if p3Dur <= 0 {
@@ -295,39 +349,45 @@ func (m *MultiPassRunner) ReviewV2(ctx context.Context, req ReviewRequest) (Revi
 	}
 
 	if err := m.groundAndCapReport(ctx, req, &report); err != nil {
-		return ReviewReportV2{}, ReviewOutput{}, err
+		return ReviewReportV2{}, ReviewOutput{Runner: effRunner, Provider: effProvider, Model: effModel}, err
 	}
 
-	out := ReviewOutput{
+	retOut = ReviewOutput{
 		Summary:      report.Summary,
 		Findings:     report.Findings,
 		InputTokens:  totalIn,
 		OutputTokens: totalOut,
 		DurationMs:   totalDur,
 		Runner:       effRunner,
+		Provider:     effProvider,
 		Model:        effModel,
 		RawOutput:    rawOut,
 	}
-	return report, out, nil
+	return report, retOut, nil
 }
 
 // Pass1Decompose executes Pass 1 to decompose the PR into 3-6 semantic Change
 // Layers, a Before->After Boundary Summary, and a PR Claim Ledger.
 func (m *MultiPassRunner) Pass1Decompose(ctx context.Context, req ReviewRequest) (Pass1DecomposeOutput, error) {
+	parsed, _, err := m.pass1Decompose(ctx, req)
+	return parsed, err
+}
+
+func (m *MultiPassRunner) pass1Decompose(ctx context.Context, req ReviewRequest) (Pass1DecomposeOutput, passInvokeResult, error) {
 	if m == nil {
-		return Pass1DecomposeOutput{}, errors.New("autoreview: nil MultiPassRunner")
+		return Pass1DecomposeOutput{}, passInvokeResult{}, errors.New("autoreview: nil MultiPassRunner")
 	}
 	passCfg := m.Config.EffectivePassConfig(1)
 	prompt := BuildPass1Prompt(m.SkillPrompt, req)
 
 	rawRes, err := m.invokePass(ctx, 1, passCfg, req, prompt)
 	if err != nil {
-		return Pass1DecomposeOutput{}, err
+		return Pass1DecomposeOutput{}, rawRes, err
 	}
 
 	parsed, err := ParsePass1Output([]byte(rawRes.rawText))
 	if err != nil {
-		return Pass1DecomposeOutput{}, fmt.Errorf("parse pass1 output: %w", err)
+		return Pass1DecomposeOutput{}, rawRes, fmt.Errorf("parse pass1 output: %w", err)
 	}
 	parsed.InputTokens = rawRes.inputTokens
 	parsed.OutputTokens = rawRes.outputTokens
@@ -336,15 +396,20 @@ func (m *MultiPassRunner) Pass1Decompose(ctx context.Context, req ReviewRequest)
 	parsed.Model = rawRes.model
 	parsed.Effort = passCfg.Effort
 	parsed.RawOutput = rawRes.rawText
-	return parsed, nil
+	return parsed, rawRes, nil
 }
 
 // Pass2Audit executes Pass 2 against Pass 1's decomposition, trusted
 // StaticAnalysis results, and the 5-point failure-mode & conceptual test audit
 // rubric, returning a Schema v2 ReviewReportV2.
 func (m *MultiPassRunner) Pass2Audit(ctx context.Context, req ReviewRequest, pass1 Pass1DecomposeOutput) (ReviewReportV2, ReviewOutput, error) {
+	report, out, _, err := m.pass2Audit(ctx, req, pass1)
+	return report, out, err
+}
+
+func (m *MultiPassRunner) pass2Audit(ctx context.Context, req ReviewRequest, pass1 Pass1DecomposeOutput) (ReviewReportV2, ReviewOutput, passInvokeResult, error) {
 	if m == nil {
-		return ReviewReportV2{}, ReviewOutput{}, errors.New("autoreview: nil MultiPassRunner")
+		return ReviewReportV2{}, ReviewOutput{}, passInvokeResult{}, errors.New("autoreview: nil MultiPassRunner")
 	}
 	passCfg := m.Config.EffectivePassConfig(2)
 	invariants := m.TouchedInvariants
@@ -362,7 +427,7 @@ func (m *MultiPassRunner) Pass2Audit(ctx context.Context, req ReviewRequest, pas
 
 	rawRes, err := m.invokePass(ctx, 2, passCfg, req, prompt)
 	if err != nil {
-		return ReviewReportV2{}, ReviewOutput{}, err
+		return ReviewReportV2{}, ReviewOutput{}, rawRes, err
 	}
 
 	var report ReviewReportV2
@@ -375,7 +440,7 @@ func (m *MultiPassRunner) Pass2Audit(ctx context.Context, req ReviewRequest, pas
 		}
 		parsed, pErr := ParseReviewOutputV2(extracted)
 		if pErr != nil {
-			return ReviewReportV2{}, ReviewOutput{}, fmt.Errorf("parse pass2 v2 output: %w", pErr)
+			return ReviewReportV2{}, ReviewOutput{}, rawRes, fmt.Errorf("parse pass2 v2 output: %w", pErr)
 		}
 		report = parsed
 	} else {
@@ -406,7 +471,7 @@ func (m *MultiPassRunner) Pass2Audit(ctx context.Context, req ReviewRequest, pas
 		Model:        rawRes.model,
 		RawOutput:    rawRes.rawText,
 	}
-	return report, out, nil
+	return report, out, rawRes, nil
 }
 
 func (m *MultiPassRunner) groundAndCapReport(ctx context.Context, req ReviewRequest, report *ReviewReportV2) error {
@@ -510,18 +575,21 @@ func appendUniqueNotes(dst *[]string, incoming []string) {
 }
 
 type passInvokeResult struct {
-	rawText      string
-	summary      string
-	findings     []ReviewFinding
-	inputTokens  int64
-	outputTokens int64
-	durationMs   int64
-	runner       string
-	model        string
+	rawText        string
+	summary        string
+	findings       []ReviewFinding
+	inputTokens    int64
+	outputTokens   int64
+	durationMs     int64
+	runner         string
+	provider       string
+	model          string
+	usedPi         bool
+	tracePersisted bool
 }
 
 func (m *MultiPassRunner) invokePass(ctx context.Context, pass int, passCfg config.PassConfig, req ReviewRequest, prompt string) (passInvokeResult, error) {
-	return invokePassRunner(ctx, m.Config, m.SkillPrompt, m.MCPBaseURL, m.Timeout, m.RunnerFactory, m.Logf, pass, passCfg, req, prompt)
+	return invokePassRunner(ctx, m.Config, m.SkillPrompt, m.MCPBaseURL, m.Timeout, m.RunnerFactory, m.TraceStore, m.Logf, pass, passCfg, req, prompt)
 }
 
 func invokePassRunner(
@@ -531,6 +599,7 @@ func invokePassRunner(
 	mcpBaseURL string,
 	defaultTimeout time.Duration,
 	runnerFactory PassRunnerFactory,
+	traceStore *traces.TraceStore,
 	logf func(string, ...any),
 	pass int,
 	passCfg config.PassConfig,
@@ -565,10 +634,13 @@ func invokePassRunner(
 
 	start := time.Now()
 	if cli, ok := runner.(*CLIRunner); ok {
-		rawOut, err := runRawCLIPrompt(passCtx, cli, req, prompt)
-		if err != nil {
-			return passInvokeResult{}, err
+		if cli.TraceStore == nil && traceStore != nil {
+			// Shallow-copy so we never mutate a shared caller-supplied *CLIRunner concurrently.
+			cliCopy := *cli
+			cliCopy.TraceStore = traceStore
+			cli = &cliCopy
 		}
+		rawOut, err := runRawCLIPrompt(passCtx, cli, req, prompt)
 		if strings.TrimSpace(rawOut.runner) == "" {
 			rawOut.runner = passCfg.Runner
 		}
@@ -577,6 +649,9 @@ func invokePassRunner(
 		}
 		if rawOut.durationMs <= 0 {
 			rawOut.durationMs = time.Since(start).Milliseconds()
+		}
+		if err != nil {
+			return rawOut, err
 		}
 		return rawOut, nil
 	}
@@ -709,6 +784,15 @@ func runRawCLIPrompt(ctx context.Context, r *CLIRunner, req ReviewRequest, promp
 		mcpBase = strings.TrimSpace(r.MCPBaseURL)
 	}
 	mcpURL := BuildMCPURL(mcpBase, profile)
+	traceID := strings.ToLower(strings.TrimSpace(req.TraceID))
+	if traceID == "" && r.TraceStore != nil && strings.TrimSpace(req.Repo) != "" && req.PRNumber > 0 {
+		traceID = traces.DeriveTraceID(fmt.Sprintf("autoreview:%s#%d@%s", NormalizeRepoPattern(req.Repo), req.PRNumber, strings.ToLower(strings.TrimSpace(req.HeadSHA))))
+	}
+	req.TraceID = traceID
+	round := 0
+	if pc, ok := PassContextFromContext(ctx); ok && pc.Pass > 0 {
+		round = pc.Pass
+	}
 
 	baseEnv := r.Env
 	if baseEnv == nil {
@@ -760,56 +844,81 @@ func runRawCLIPrompt(ctx context.Context, r *CLIRunner, req ReviewRequest, promp
 	runErr := cmd.Run()
 	elapsedMs := time.Since(start).Milliseconds()
 
+	meta := passInvokeResult{
+		runner:   kind,
+		provider: strings.TrimSpace(r.Provider),
+		model:    strings.TrimSpace(r.Model),
+		usedPi:   kind == config.AutoReviewRunnerPi,
+	}
+	if kind == config.AutoReviewRunnerPi && r.TraceStore != nil && traceID != "" && stdout.buf.Len() > 0 {
+		rawCopy := append([]byte(nil), stdout.buf.Bytes()...)
+		if r.persistPiTraceSpans(ctx, req, traceID, round, start, prompt, rawCopy) {
+			meta.tracePersisted = true
+		}
+	}
+
 	if kind == config.AutoReviewRunnerPi {
 		if ovErr := extractPiStdoutOverflowError(stdout.truncated); ovErr != nil {
-			return passInvokeResult{}, ovErr
+			return meta, ovErr
 		}
 	}
 
 	if runErr != nil {
 		if kind == config.AutoReviewRunnerPi {
+			if tel, isPi, _ := parsePiJSONStream(stdout.buf.Bytes()); isPi && strings.TrimSpace(tel.Provider) != "" {
+				meta.provider = strings.TrimSpace(tel.Provider)
+			}
 			if structErr := extractPiStructuredFailure(stdout.buf.Bytes()); structErr != nil {
-				return passInvokeResult{}, fmt.Errorf("autoreview: pi runner failed: %w", structErr)
+				return meta, fmt.Errorf("autoreview: pi runner failed: %w", structErr)
 			}
 		}
 		errText := strings.TrimSpace(stderr.String())
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			return passInvokeResult{}, fmt.Errorf("autoreview: %s runner timed out after %s: %w", kind, timeout, runCtx.Err())
+			return meta, fmt.Errorf("autoreview: %s runner timed out after %s: %w", kind, timeout, runCtx.Err())
 		}
 		if errText != "" {
-			return passInvokeResult{}, fmt.Errorf("autoreview: %s runner failed: %w: %s", kind, runErr, truncateErrSnippet(errText, 512))
+			return meta, fmt.Errorf("autoreview: %s runner failed: %w: %s", kind, runErr, truncateErrSnippet(errText, 512))
 		}
-		return passInvokeResult{}, fmt.Errorf("autoreview: %s runner failed: %w", kind, runErr)
+		return meta, fmt.Errorf("autoreview: %s runner failed: %w", kind, runErr)
 	}
 
 	var res passInvokeResult
 	if kind == config.AutoReviewRunnerPi {
 		tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes())
 		if !isPi {
-			return passInvokeResult{}, fmt.Errorf("autoreview: parse %s runner output: stream contained no Pi events", kind)
+			return meta, fmt.Errorf("autoreview: parse %s runner output: stream contained no Pi events", kind)
 		}
 		if piErr != nil {
-			return passInvokeResult{}, fmt.Errorf("autoreview: parse %s runner output: %w", kind, piErr)
+			if strings.TrimSpace(tel.Provider) != "" {
+				meta.provider = strings.TrimSpace(tel.Provider)
+			}
+			return meta, fmt.Errorf("autoreview: parse %s runner output: %w", kind, piErr)
 		}
 		if strings.TrimSpace(tel.LastAssistantText) == "" {
-			return passInvokeResult{}, fmt.Errorf("autoreview: parse %s runner output: pi stream contained no assistant text output", kind)
+			return meta, fmt.Errorf("autoreview: parse %s runner output: pi stream contained no assistant text output", kind)
 		}
 		res = passInvokeResult{
 			rawText:      strings.TrimSpace(tel.LastAssistantText),
 			inputTokens:  tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens,
 			outputTokens: tel.OutputTokens + tel.ReasoningTokens,
 			durationMs:   tel.DurationMs,
+			provider:     strings.TrimSpace(tel.Provider),
 			model:        tel.Model,
 		}
 	} else {
 		res, err = extractRawRunnerEnvelope(stdout.buf.Bytes())
 	}
 	if err != nil {
-		return passInvokeResult{}, fmt.Errorf("autoreview: parse %s runner output: %w", kind, err)
+		return meta, fmt.Errorf("autoreview: parse %s runner output: %w", kind, err)
 	}
 	res.runner = kind
+	res.usedPi = meta.usedPi
+	res.tracePersisted = meta.tracePersisted
+	if strings.TrimSpace(res.provider) == "" {
+		res.provider = meta.provider
+	}
 	if strings.TrimSpace(res.model) == "" {
-		res.model = strings.TrimSpace(r.Model)
+		res.model = meta.model
 	}
 	if res.durationMs <= 0 {
 		res.durationMs = elapsedMs
