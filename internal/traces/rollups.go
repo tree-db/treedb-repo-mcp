@@ -27,7 +27,7 @@ import (
 const (
 	ExecutionPathRowScan                 = "row_scan"
 	ExecutionPathTypedColumnPart         = "typed_column_part"
-	ExecutionPathTypedColumnPartHybrid   = "typed_column_part+sample_doc_fetch"
+	ExecutionPathTypedColumnPartHybrid   = "typed_column_part+error_doc_fetch"
 	ExecutionPathTypedColumnPartQuantile = "typed_column_part_scan"
 )
 
@@ -54,6 +54,7 @@ const (
 	maxDistinctErrorGroups  = 1000
 	maxErrorTypesPerGroup   = 10
 	maxNormalizedErrorBytes = 200
+	maxSampleMessageBytes   = 4 << 10
 )
 
 // errErrorDocMissing reports that an error span was deleted between the column
@@ -261,7 +262,9 @@ func compareErrorSpans(a, b errorSpan) int {
 	)
 }
 
-// errorSample is the newest message seen for a group key.
+// errorSample is the newest message seen for a group key. A plain text is already
+// clipped. An encrypted text is whole, because part of a ciphertext cannot be
+// decrypted; there is at most one per encrypted error type.
 type errorSample struct {
 	span      errorSpan
 	text      string
@@ -302,6 +305,9 @@ func (g *errorGrouper) add(sp errorSpan, message, encAlg, tenantID string) {
 	}
 	g.spans = append(g.spans, sp)
 	if message != "" {
+		if !encrypted {
+			message = clipSampleMessage(message)
+		}
 		g.keepSample(errorSample{span: sp, text: message, encrypted: encrypted, tenantID: tenantID})
 	}
 }
@@ -407,7 +413,7 @@ func (g *errorGrouper) groups(ctx context.Context, cipher PayloadCipher) ([]Erro
 				if err != nil {
 					return nil, err
 				}
-				acc.out.SampleMessage = dec
+				acc.out.SampleMessage = clipSampleMessage(dec)
 			}
 		}
 		out = append(out, acc.out)
@@ -416,6 +422,21 @@ func (g *errorGrouper) groups(ctx context.Context, cipher PayloadCipher) ([]Erro
 		out = append(out, ErrorGroup{ErrorType: OtherErrorGroup, Fingerprint: OtherErrorGroup, Count: other})
 	}
 	return out, nil
+}
+
+// clipSampleMessage limits msg to maxSampleMessageBytes, cutting between UTF-8
+// characters and ending in "…" when it is longer. A clipped result is a copy, so
+// it does not keep msg in memory.
+func clipSampleMessage(msg string) string {
+	const ellipsis = "…"
+	if len(msg) <= maxSampleMessageBytes {
+		return msg
+	}
+	cut := maxSampleMessageBytes - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut] + ellipsis
 }
 
 // normalizeErrorMessage reduces a message to a grouping key of at most

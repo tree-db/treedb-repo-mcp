@@ -225,7 +225,7 @@ type ErrorGroup struct {
 	Fingerprint   string   `json:"fingerprint"`           // stable group ID, or OtherErrorGroup for the overflow group
 	Count         int      `json:"count"`
 	SampleTraceID string   `json:"sample_trace_id"`
-	SampleMessage string   `json:"sample_message,omitempty"` // message of the newest span in the group
+	SampleMessage string   `json:"sample_message,omitempty"` // message of the newest span in the group, at most 4 KiB
 }
 
 // TraceRollups holds aggregated KPI metrics over a time window.

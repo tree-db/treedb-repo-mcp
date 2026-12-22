@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/crypto"
 )
@@ -1196,6 +1197,46 @@ func TestRollups_ErrorSampleTieBreak(t *testing.T) {
 // letterWord spells i with letters only, so normalization keeps each one distinct.
 func letterWord(i int) string {
 	return "w" + strings.NewReplacer("0", "g", "1", "h", "2", "i", "3", "j", "4", "k", "5", "l", "6", "m", "7", "n", "8", "o", "9", "p").Replace(fmt.Sprintf("%05d", i))
+}
+
+func TestRollups_LongSampleMessageIsClipped(t *testing.T) {
+	// The two messages differ only after the clip point, so the group key must
+	// come from the full text. "é" is 2 bytes and "界" is 3, so the byte limit
+	// falls inside a character for some of these messages.
+	blank := strings.Repeat(" ", 2*maxSampleMessageBytes)
+	spans := []SpanRecord{
+		rollupErrSpan(1, "a", blank+"first"),
+		rollupErrSpan(2, "b", blank+"second"),
+		rollupErrSpan(3, "c", strings.Repeat("é", maxSampleMessageBytes)),
+		rollupErrSpan(4, "d", "x"+strings.Repeat("é", maxSampleMessageBytes)),
+		rollupErrSpan(5, "e", strings.Repeat("界", maxSampleMessageBytes)),
+		rollupErrSpan(6, "f", strings.Repeat("y", maxSampleMessageBytes)),
+	}
+	for name, opts := range map[string]TraceStoreOptions{
+		"plain":     {},
+		"encrypted": {PayloadCipher: xorQueryTestCipher{key: 0x5a}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := rollupBothPaths(t, opts, spans, nil)
+			if len(got.TopErrors) != len(spans) {
+				t.Fatalf("got %d groups, want %d", len(got.TopErrors), len(spans))
+			}
+			for i, g := range got.TopErrors {
+				full, msg := spans[i].ErrorMessage, g.SampleMessage
+				if len(full) <= maxSampleMessageBytes {
+					if msg != full {
+						t.Fatalf("group %s: a message at the limit was changed", g.ErrorType)
+					}
+					continue
+				}
+				kept, clipped := strings.CutSuffix(msg, "…")
+				if !clipped || !utf8.ValidString(msg) || !strings.HasPrefix(full, kept) ||
+					len(msg) > maxSampleMessageBytes || len(msg) < maxSampleMessageBytes-3 {
+					t.Fatalf("group %s: bad clip, %d bytes ending %q", g.ErrorType, len(msg), msg[max(0, len(msg)-8):])
+				}
+			}
+		})
+	}
 }
 
 func TestRollups_CapsDistinctErrorGroups(t *testing.T) {
