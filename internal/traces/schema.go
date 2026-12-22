@@ -357,8 +357,14 @@ func decodeSpanRecordWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) e
 		}
 		return err
 	})
-	if rec.OpName == "log_event" && isPromptEvent(rec.AttributesJSON) {
-		rec.OpName = "user_input" // as prompt events are stored now
-	}
+	renameOldPrompt(rec)
 	return err
+}
+
+// renameOldPrompt gives a prompt event that an older version stored as log_event
+// the name it gets now. It needs readable attributes.
+func renameOldPrompt(rec *SpanRecord) {
+	if rec.OpName == "log_event" && isPromptEvent(rec.AttributesJSON) {
+		rec.OpName = "user_input"
+	}
 }
