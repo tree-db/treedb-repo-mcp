@@ -908,6 +908,12 @@ func (s *TraceStore) insertBatchEncoded(writeCtx context.Context, ids, rawJSONDo
 
 // GetSpan fetches a single span by (traceID, spanID).
 func (s *TraceStore) GetSpan(ctx context.Context, traceID, spanID string) (SpanRecord, bool, error) {
+	return s.getSpan(ctx, traceID, spanID, nil)
+}
+
+// getSpan reports a span that cs may not see as not found, before it decrypts
+// anything. A failed decryption would otherwise reveal that the span exists.
+func (s *TraceStore) getSpan(ctx context.Context, traceID, spanID string, cs *compiledScope) (SpanRecord, bool, error) {
 	if s == nil {
 		return SpanRecord{}, false, errors.New("traces: nil TraceStore")
 	}
@@ -957,6 +963,13 @@ func (s *TraceStore) GetSpan(ctx context.Context, traceID, spanID string) (SpanR
 	rec, err := DecodeSpanRecord(raw)
 	if err != nil {
 		return SpanRecord{}, false, err
+	}
+	if !cs.allows(&rec) {
+		return SpanRecord{}, false, nil
+	}
+	if cs != nil && cs.redactPayloads {
+		stripSpanPayloads(&rec)
+		return rec, true, nil
 	}
 	if err := decryptSpanPayloads(ctx, s.opts.PayloadCipher, &rec); err != nil {
 		return SpanRecord{}, false, err

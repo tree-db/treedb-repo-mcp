@@ -1808,14 +1808,7 @@ func (s *TraceStore) GetSpanScoped(ctx context.Context, traceID, spanID string, 
 		return SpanRecord{}, false, errors.New("traces: nil TraceStore")
 	}
 	cs := compileScope(scope)
-	rec, found, err := s.GetSpan(s.rlsScopeContext(ctx, cs), traceID, spanID)
-	if err != nil || !found || !cs.allows(&rec) {
-		return SpanRecord{}, false, err
-	}
-	if cs != nil && cs.redactPayloads {
-		stripSpanPayloads(&rec)
-	}
-	return rec, true, nil
+	return s.getSpan(s.rlsScopeContext(ctx, cs), traceID, spanID, cs)
 }
 
 // OmitPayloads clears payload text from every span to keep the response small,
