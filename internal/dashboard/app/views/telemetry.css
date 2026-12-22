@@ -566,14 +566,15 @@ table.data-table tbody tr.row-selected {
 }
 .step {
   padding: 10px 12px;
-  border-left: 3px solid var(--line);
+  border: 1px solid var(--line);
+  border-radius: 8px;
   margin-bottom: 10px;
   scroll-margin-top: 80px;
   min-width: 0;
 }
-.step-user { border-left-color: var(--accent-secondary); }
-.step-agent { border-left-color: var(--accent-text); }
-.step-error { border-left-color: var(--danger); }
+.step-user > .step-head > strong { color: var(--accent-secondary); }
+.step-agent > .step-head > strong { color: var(--accent-text); }
+.step-error > .step-head > strong { color: var(--danger); }
 .step-selected { background: var(--raised); }
 .step-head {
   display: flex;
@@ -596,7 +597,7 @@ table.data-table tbody tr.row-selected {
 .rich-text ul, .rich-text ol { margin: 0 0 8px; padding-left: 22px; }
 .rich-text .rt-nested { margin-left: 18px; }
 .rich-text .rt-heading { font-weight: 700; }
-.rich-text blockquote { padding-left: 10px; border-left: 2px solid var(--line); color: var(--muted); }
+.rich-text blockquote { padding-left: 10px; border-left: 1px solid var(--line); color: var(--muted); }
 .rich-text code { font: 400 0.88em/1.4 var(--font-code); }
 .rich-text .json-pre { margin-bottom: 8px; }
 .rt-table { white-space: pre; overflow-x: auto; }
