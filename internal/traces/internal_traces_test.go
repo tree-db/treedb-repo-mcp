@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func traceIDs(list []TraceSummary) []string {
@@ -28,7 +29,7 @@ func TestListTraces_HideInternalBeforeLimit(t *testing.T) {
 		spans = append(spans, plumbing(fmt.Sprintf("internal-%02d", i), 0, int64(1000+i)))
 	}
 	useful := []SpanRecord{
-		{OpName: "chat"}, {OpName: "execute_tool"}, {OpName: "x", Model: "m"}, {OpName: "x", CacheReadTokens: 1}, {OpName: "x", Status: "error"}, {OpName: "tool.call", ToolName: "search"},
+		{OpName: "chat"}, {OpName: "execute_tool"}, {OpName: "x", Model: "m"}, {OpName: "x", CacheReadTokens: 1}, {OpName: "x", Status: "error"}, {OpName: "tool.call", ToolName: "search"}, {OpName: "user_input"},
 	}
 	for i, sp := range useful {
 		sp.TraceID, sp.SpanID, sp.StartNs = fmt.Sprintf("useful-%d", i), "work", int64(100+i)
@@ -43,11 +44,11 @@ func TestListTraces_HideInternalBeforeLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 6, HideInternal: true})
+	res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 7, HideInternal: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"useful-4", "useful-5", "useful-3", "useful-2", "useful-1", "useful-0"}
+	want := []string{"useful-4", "useful-6", "useful-5", "useful-3", "useful-2", "useful-1", "useful-0"}
 	if got := traceIDs(res.Traces); !reflect.DeepEqual(got, want) || res.HasMore || res.Truncated {
 		t.Fatalf("got %v has_more=%v truncated=%v, want %v", got, res.HasMore, res.Truncated, want)
 	}
@@ -105,10 +106,24 @@ func TestListTraces_FilterDoesNotHideWork(t *testing.T) {
 			t.Fatalf("%+v: got %+v, want the matching span of mixed", q, res.Traces)
 		}
 	}
+	// Ending exactly at the limit is still a complete answer.
+	all, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", Scope: scope, HideInternal: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exact, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", Scope: scope, HideInternal: true, MaxScanSpans: all.ScannedSpans})
+	if err != nil || exact.Truncated || exact.TotalPartial || !reflect.DeepEqual(exact.Traces, all.Traces) {
+		t.Fatalf("got %+v err=%v, want a complete answer within %d spans", exact, err, all.ScannedSpans)
+	}
 	// Checking uses what the scan left of the limit, and says when that ran out.
 	short, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", Scope: scope, HideInternal: true, MaxScanSpans: 11})
 	if err != nil || !short.Truncated || short.ScannedSpans > 11 || len(short.Traces) != 0 {
 		t.Fatalf("got %+v err=%v, want a truncated answer within 11 spans", short, err)
+	}
+	// Without hiding, every row is listed and only its mark is uncertain.
+	shown, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", Scope: scope, MaxScanSpans: 11})
+	if err != nil || shown.Truncated || shown.TotalPartial || len(shown.Traces) != shown.TotalTraces || shown.TotalTraces < 9 {
+		t.Fatalf("got %+v err=%v, want a complete list", shown, err)
 	}
 	// Work before the listed period does not count, whichever way the list is read.
 	for _, q := range []ListTracesQuery{{Limit: 1}, {Limit: 1, MaxScanSpans: 1000}, {Status: "ok"}} {
@@ -124,6 +139,134 @@ func TestListTraces_FilterDoesNotHideWork(t *testing.T) {
 	for _, tr := range res.Traces {
 		if tr.Internal != (tr.TraceID != "mixed") {
 			t.Errorf("%s: internal=%v", tr.TraceID, tr.Internal)
+		}
+	}
+}
+
+// The mark needs every span of the trace, so a scan that stopped early leaves it out.
+func TestListTraces_PartlyReadTraceIsNotMarked(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+	failed := plumbing("mixed", 1, 10)
+	failed.Status = "error"
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{failed, plumbing("mixed", 0, 20)}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ts.ListTraces(ctx, ListTracesQuery{MaxScanSpans: 1})
+	if err != nil || !res.Truncated || len(res.Traces) != 1 || res.Traces[0].Internal {
+		t.Fatalf("got %+v err=%v, want one unmarked trace of a truncated list", res, err)
+	}
+}
+
+// Older versions stored prompt events as log_event.
+func TestListTraces_OldPromptEventIsWork(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+	event := func(trace, attrs string) SpanRecord {
+		sp := plumbing(trace, 0, 10)
+		sp.OpName, sp.AttributesJSON = "log_event", attrs
+		return sp
+	}
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		event("prompt", `{"event.name":"claude_code.user_prompt","prompt_length":"5"}`),
+		event("other", `{"event.name":"claude_code.plugin_loaded","note":"user_prompt"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ts.ListTraces(ctx, ListTracesQuery{HideInternal: true})
+	if err != nil || !reflect.DeepEqual(traceIDs(res.Traces), []string{"prompt"}) {
+		t.Fatalf("got %+v err=%v, want the prompt", res.Traces, err)
+	}
+	// The trace page must agree, also when the caller may not see the attributes.
+	for _, scope := range []*SecurityContext{nil, {RedactPayloads: true}} {
+		for name, read := range map[string]func(context.Context, string, *SecurityContext) (*TraceTree, bool, error){"tree": ts.GetTraceTree, "turns": ts.GetTraceTurns} {
+			tree, found, err := read(ctx, "prompt", scope)
+			if op := mustTree(t, tree, found, err).Roots[0].Span.OpName; op != "user_input" {
+				t.Errorf("%s redacted=%v: op=%q", name, scope != nil, op)
+			}
+		}
+	}
+	// Retention deletes the attributes, but not what the event was.
+	if _, err := ts.Prune(ctx, time.Unix(1, 0).Add(ts.opts.RawPayloadTTL)); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := ts.GetSpan(ctx, "prompt", "prompt-0")
+	if err != nil || !got.PayloadStripped || got.OpName != "user_input" {
+		t.Fatalf("after pruning: %+v err=%v", got, err)
+	}
+	res, err = ts.ListTraces(ctx, ListTracesQuery{HideInternal: true})
+	if err != nil || !reflect.DeepEqual(traceIDs(res.Traces), []string{"prompt"}) {
+		t.Fatalf("after pruning got %+v err=%v, want the prompt", res.Traces, err)
+	}
+}
+
+func TestGetTraceTree_OldPromptEventEncrypted(t *testing.T) {
+	ctx := context.Background()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{PayloadCipher: &reversePayloadCipher{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+	sp := plumbing("prompt", 0, 10)
+	sp.OpName, sp.AttributesJSON = "log_event", `{"event.name":"claude_code.user_prompt"}`
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{sp}); err != nil {
+		t.Fatal(err)
+	}
+	tree, found, err := ts.GetTraceTree(ctx, "prompt", nil)
+	if got := mustTree(t, tree, found, err).Roots[0].Span; got.OpName != "user_input" {
+		t.Errorf("op=%q", got.OpName)
+	}
+}
+
+// Engine RLS looks spans up in another way. The answer and the limit are the same.
+func TestFindSpanIDs_EngineRLS(t *testing.T) {
+	ctx := context.Background()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{EnableEngineRLS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+	var spans []SpanRecord
+	for i := range 6 {
+		sp := plumbing("shared", i, int64(10+i))
+		sp.TenantID = []string{"tenant-a", "tenant-b"}[i%2]
+		spans = append(spans, sp)
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		scope      *SecurityContext
+		limit, ids int
+		more       bool
+	}{{nil, 4, 4, true}, {nil, 6, 6, false}, {&SecurityContext{TenantID: "tenant-a"}, 2, 2, true}, {&SecurityContext{TenantID: "tenant-a"}, 3, 3, false}} {
+		ts.mu.RLock()
+		ids, more, err := ts.findSpanIDsLocked(ts.rlsScopeContext(ctx, compileScope(tc.scope)), ts.spansCollection(), "trace_id", "shared", tc.limit)
+		ts.mu.RUnlock()
+		if err != nil || len(ids) != tc.ids || more != tc.more {
+			t.Errorf("%+v: %d ids more=%v err=%v", tc, len(ids), more, err)
+		}
+	}
+}
+
+// Checking stops when the page is full, so the total is then only a lower bound.
+func TestListTraces_TotalSaysWhenPartial(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+	var spans []SpanRecord
+	for i := 0; i < 3; i++ {
+		id := fmt.Sprintf("t%d", i)
+		failed := plumbing(id, 1, int64(10+i))
+		failed.Status = "error"
+		spans = append(spans, plumbing(id, 0, int64(20+i)), failed)
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatal(err)
+	}
+	for limit, partial := range map[int]bool{1: true, 3: false} {
+		res, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", HideInternal: true, Limit: limit})
+		if err != nil || res.TotalPartial != partial || res.HasMore != partial || (!partial && res.TotalTraces != 3) {
+			t.Errorf("limit %d: total=%d partial=%v more=%v err=%v", limit, res.TotalTraces, res.TotalPartial, res.HasMore, err)
 		}
 	}
 }

@@ -1,7 +1,6 @@
 package traces
 
 import (
-	"cmp"
 	"strconv"
 	"strings"
 	"time"
@@ -109,10 +108,16 @@ func estimateCost(sp *SpanRecord) (float64, bool) {
 	if !ok || strings.EqualFold(attrs.speed, "fast") {
 		return 0, false
 	}
-	switch strings.ToLower(cmp.Or(attrs.servedTier, attrs.tier, attrs.askedTier)) {
-	case "", "default", "standard":
-	default:
-		return 0, false // "auto" too: the client does not know which tier it got
+	tiers := attrs.servedTiers
+	if len(tiers) == 0 {
+		tiers = attrs.askedTiers
+	}
+	for _, tier := range tiers {
+		switch strings.ToLower(tier) {
+		case "default", "standard":
+		default:
+			return 0, false // "auto" too: the client does not know which tier it got
+		}
 	}
 
 	fresh, read, written, writtenLong := sp.InputTokens, sp.CacheReadTokens, sp.CacheCreateTokens, int64(0)
@@ -209,9 +214,9 @@ func trimSnapshotDate(name string) string {
 
 // priceAttrs are the attributes that change what a request costs.
 type priceAttrs struct {
-	tier, speed      string
-	servedTier       string // from the answer; it can differ from what was asked for
-	askedTier        string
+	speed            string
+	servedTiers      []string // from the answer; they can differ from what was asked for
+	askedTiers       []string // several names are in use, and all have to agree
 	codexCacheWrite  int64
 	claudeLongWrite  int64
 	hasClaudeLongTTL bool
@@ -227,23 +232,29 @@ func readPriceAttrs(attributesJSON string) (priceAttrs, bool) {
 	err := jsoncodec.DecodeObject([]byte(attributesJSON), func(key, val []byte, dt jsonparser.ValueType) error {
 		var err error
 		switch string(key) {
-		case "service_tier":
-			a.tier, err = jsoncodec.String(val, dt, nil)
 		case "openai.response.service_tier", "gen_ai.openai.response.service_tier":
-			a.servedTier, err = jsoncodec.String(val, dt, nil)
-		case "openai.request.service_tier", "gen_ai.openai.request.service_tier":
-			a.askedTier, err = jsoncodec.String(val, dt, nil)
+			a.servedTiers, err = appendTier(a.servedTiers, val, dt)
+		case "service_tier", "openai.request.service_tier", "gen_ai.openai.request.service_tier":
+			a.askedTiers, err = appendTier(a.askedTiers, val, dt)
 		case "speed":
 			a.speed, err = jsoncodec.String(val, dt, nil)
 		case "cache_write_token_count":
 			a.codexCacheWrite, err = tokenCount(val, dt)
 		case "cache_creation_1h_tokens":
 			a.claudeLongWrite, err = tokenCount(val, dt)
-			a.hasClaudeLongTTL = err == nil
+			a.hasClaudeLongTTL = err == nil && dt != jsonparser.Null
 		}
 		return err
 	})
 	return a, err == nil
+}
+
+func appendTier(tiers []string, val []byte, dt jsonparser.ValueType) ([]string, error) {
+	tier, err := jsoncodec.String(val, dt, nil)
+	if err != nil || tier == "" {
+		return tiers, err
+	}
+	return append(tiers, tier), nil
 }
 
 // tokenCount reads a count sent as a number or as text.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -228,6 +229,34 @@ func TestGetTraceTurns_KeepsUnnamedHooksApart(t *testing.T) {
 	}
 }
 
+// Retention deletes the prompt IDs of old events. They are not events without a prompt.
+func TestGetTraceTurns_KeepsPrunedEventsApart(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+	spans := claudeFixture()
+	if _, err := ts.WriteSpans(ctx, append(spans, claudeLog("late", 40, map[string]string{"event.name": "plugin_loaded"}, nil))); err != nil {
+		t.Fatal(err)
+	}
+	const pruned = "Older events, details deleted[boot p1 h1s h1e api1 t1d t1r h2s h2e]"
+	for _, step := range []struct {
+		cutoff int64 // second
+		want   string
+	}{
+		{25, pruned + " Turn 1[p2 t2d Hooks (1)[h3e]] Session events[late]"},
+		{100, strings.TrimSuffix(pruned, "]") + " p2 t2d h3s h3e late]"},
+	} {
+		if _, err := ts.Prune(ctx, time.Unix(step.cutoff, 0).Add(ts.opts.RawPayloadTTL)); err != nil {
+			t.Fatal(err)
+		}
+		for _, scope := range []*SecurityContext{nil, {RedactPayloads: true}} {
+			tree, found, err := ts.GetTraceTurns(ctx, "sess-1", scope)
+			if got := outline(mustTree(t, tree, found, err).Roots); got != step.want {
+				t.Fatalf("cutoff %d redacted=%v\n got %s\nwant %s", step.cutoff, scope != nil, got, step.want)
+			}
+		}
+	}
+}
+
 func TestGetTraceTurns_KeepsUnusualPairs(t *testing.T) {
 	ctx := context.Background()
 	ts := openTestTraceStore(t)
@@ -245,9 +274,81 @@ func TestGetTraceTurns_KeepsUnusualPairs(t *testing.T) {
 		t.Fatal(err)
 	}
 	tree, found, err := ts.GetTraceTurns(ctx, "sess-1", nil)
-	want := "Turn 1[early r1 r2 d3 Hooks (1)[hook-end]] Session events[broken]"
+	want := "Turn 1[early d3 r1 r2 Hooks (1)[hook-end]] Session events[broken]"
 	if got := outline(mustTree(t, tree, found, err).Roots); got != want {
 		t.Fatalf("shape\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestGetTraceTurns_PairsOnlyWhatIsCertain(t *testing.T) {
+	log := func(id string, at int, event, hook, tool, decision string) SpanRecord {
+		attrs := map[string]string{"event.name": event, "prompt.id": "p"}
+		for k, v := range map[string]string{"hook_name": hook, "tool_use_id": tool, "decision": decision} {
+			if v != "" {
+				attrs[k] = v
+			}
+		}
+		return claudeLog(id, at, attrs, nil)
+	}
+	const start, done = "hook_execution_start", "hook_execution_complete"
+	for name, tc := range map[string]struct {
+		spans []SpanRecord
+		want  map[string]string // merged span -> its partner
+	}{
+		"a refusal is not the approval": {[]SpanRecord{
+			log("no", 1, "tool_decision", "", "call", "reject"), log("yes", 2, "tool_decision", "", "call", "accept"), log("result", 3, "tool_result", "", "call", ""),
+		}, map[string]string{"log-result": "log-yes"}},
+		"hooks of two calls finish in the other order": {[]SpanRecord{
+			log("a1", 1, start, "Pre", "a", ""), log("b1", 2, start, "Pre", "b", ""), log("b2", 3, done, "Pre", "b", ""), log("a2", 4, done, "Pre", "a", ""),
+		}, map[string]string{"log-a2": "log-a1", "log-b2": "log-b1"}},
+		"overlapping hooks without a call ID stay apart, later ones do not": {[]SpanRecord{
+			log("a1", 1, start, "Pre", "", ""), log("b1", 2, start, "Pre", "", ""), log("x2", 3, done, "Pre", "", ""), log("y2", 4, done, "Pre", "", ""),
+			log("c1", 5, start, "Pre", "", ""), log("c2", 6, done, "Pre", "", ""),
+		}, map[string]string{"log-c2": "log-c1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			ts := openTestTraceStore(t)
+			if _, err := ts.WriteSpans(ctx, tc.spans); err != nil {
+				t.Fatal(err)
+			}
+			tree, found, err := ts.GetTraceTurns(ctx, "sess-1", nil)
+			got := map[string]string{}
+			var walk func([]*SpanNode)
+			walk = func(nodes []*SpanNode) {
+				for _, n := range nodes {
+					if len(n.MergedSpanIDs) > 0 {
+						got[n.Span.SpanID] = n.MergedSpanIDs[0]
+					}
+					walk(n.Children)
+				}
+			}
+			walk(mustTree(t, tree, found, err).Roots)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGetTraceTurns_KeepsLastEventInside(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+	at := func(event string) map[string]string {
+		return map[string]string{"event.name": event, "prompt.id": "p", "tool_use_id": "call"}
+	}
+	last := claudeLog("result", 12, at("tool_result"), func(sp *SpanRecord) { sp.StartNs += 1500 * int64(time.Microsecond) })
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{claudeLog("prompt", 10, at("user_prompt"), nil), claudeLog("decision", 11, at("tool_decision"), nil), last}); err != nil {
+		t.Fatal(err)
+	}
+	tree, found, err := ts.GetTraceTurns(ctx, "sess-1", nil)
+	turn := mustTree(t, tree, found, err).Roots[0]
+	result := turn.Children[len(turn.Children)-1]
+	if result.Span.StartNs != last.StartNs || len(result.MergedSpanIDs) != 1 {
+		t.Errorf("a result without a duration must stay at its own time: %+v", result)
+	}
+	if end := turn.Span.StartNs + turn.Span.DurationMs*int64(time.Millisecond); end < last.StartNs || tree.EndNs < last.StartNs {
+		t.Errorf("turn ends at %d, trace at %d, before the last event at %d", end, tree.EndNs, last.StartNs)
 	}
 }
 

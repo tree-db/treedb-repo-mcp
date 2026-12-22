@@ -1,6 +1,7 @@
 package traces
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -176,8 +177,8 @@ type TraceSummary struct {
 	CostUSD           float64  `json:"cost_usd,omitempty"`
 	CostEstimated     bool     `json:"cost_estimated,omitempty"` // any part is estimated
 	Tools             []string `json:"tools,omitempty"`
-	// Internal marks client plumbing: no model, tokens, errors, chat or tool
-	// call in any span of the listed period. It is never set for a text search,
+	// Internal marks client plumbing: no prompt, model, tokens, errors, chat or
+	// tool call in any span of the listed period. It is never set for a text search,
 	// which sees only the spans that matched the text.
 	Internal bool `json:"internal,omitempty"`
 
@@ -190,7 +191,7 @@ type TraceSummary struct {
 
 // spanShowsWork reports whether a span makes its trace more than client plumbing.
 func spanShowsWork(rec *SpanRecord) bool {
-	return rec.Model != "" || rec.ToolName != "" || rec.OpName == "chat" || rec.OpName == "execute_tool" ||
+	return rec.Model != "" || rec.ToolName != "" || rec.OpName == "chat" || rec.OpName == "execute_tool" || rec.OpName == "user_input" ||
 		rec.ErrorType != "" || strings.EqualFold(rec.Status, "error") ||
 		rec.InputTokens != 0 || rec.OutputTokens != 0 || rec.ReasoningTokens != 0 ||
 		rec.CacheReadTokens != 0 || rec.CacheCreateTokens != 0
@@ -200,6 +201,7 @@ func spanShowsWork(rec *SpanRecord) bool {
 type ListTracesResult struct {
 	Traces       []TraceSummary   `json:"traces"`
 	TotalTraces  int              `json:"total_traces"`
+	TotalPartial bool             `json:"total_partial,omitempty"` // there can be more than TotalTraces
 	ScannedSpans int              `json:"scanned_spans"`
 	Truncated    bool             `json:"truncated"`
 	HasMore      bool             `json:"has_more,omitempty"`
@@ -342,6 +344,14 @@ type spanScanFilter struct {
 	maxScanSpans int
 	needPayloads bool
 	scope        *compiledScope
+	coverage     *scanCoverage // filled in by a text scan, if set
+}
+
+// scanCoverage says how far a newest-first scan got.
+type scanCoverage struct {
+	spans  int   // spans checked, without those the caller may not see
+	lastNs int64 // start of the last span read
+	hidden bool  // the caller may not see that span
 }
 
 // alignSince starts a preset window on a full UTC hour, so that its first hour
@@ -773,6 +783,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 				for i := range spans {
 					acc.showsWork = acc.showsWork || f.countsAsWork(&spans[i])
 				}
+				acc.checked = true
 				keep(c.id, acc)
 			} else if prev, ok := byTrace[c.id]; ok {
 				keep(c.id, prev)
@@ -786,26 +797,57 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	var truncated bool
 	var bm25Used bool
 	var err error
+	onEarlierPage := func(acc *traceAcc) bool {
+		return q.AfterTraceID != "" && acc.sum.LatestStartNs == q.UntilNs && acc.sum.TraceID <= q.AfterTraceID
+	}
+	resumeNs := int64(0) // a text search goes on before this time on the next page
 	if qLow != "" {
+		forThisPage := func() (n int) {
+			for _, acc := range byTrace {
+				if !onEarlierPage(acc) {
+					n++
+				}
+			}
+			return n
+		}
 		var sinceNs int64
 		var answered bool
-		scanned, sinceNs, answered, err = s.searchIndexedSpans(ctx, strings.TrimSpace(q.Query), f, offset+limit+1, func() int { return len(byTrace) }, visitSpan)
+		scanned, sinceNs, answered, err = s.searchIndexedSpans(ctx, strings.TrimSpace(q.Query), f, offset+limit+1, forThisPage, visitSpan)
 		if err != nil {
 			return res, err
 		}
 		bm25Used = scanned > 0
 		truncated = sinceNs > 0
 		res.Search = &TraceSearchInfo{Indexed: answered, SinceNs: sinceNs}
+		// The scan below covers the same time, so that the next page can go on there.
+		f.sinceNs = max(f.sinceNs, sinceNs)
+		resumeNs = sinceNs
 	}
 	if !bm25Used {
 		var scanTruncated bool
+		var coverage scanCoverage
+		f.coverage = &coverage
 		scanned, scanTruncated, err = s.scanFilteredSpansOrderedStoppable(ctx, f, visitSpanOrdered, completeSelectedTraces)
 		if err != nil {
 			return res, err
 		}
 		truncated = truncated || scanTruncated
 		if res.Search != nil {
-			res.Search.RecentSpans = f.maxScanSpans
+			res.Search.RecentSpans = coverage.spans
+			if scanTruncated && coverage.lastNs > 0 {
+				// More spans can have the time of the last one, so the next page
+				// starts with that time, unless this page did not get past it.
+				stopped, past := coverage.lastNs+1, coverage.lastNs
+				if coverage.hidden {
+					// Do not tell the caller the time of a span of others.
+					past -= past % int64(time.Second)
+					stopped = past + int64(time.Second)
+				}
+				if f.untilNs > 0 && stopped > f.untilNs {
+					stopped = past
+				}
+				resumeNs = max(resumeNs, stopped)
+			}
 		}
 	}
 	res.BM25Used = bm25Used
@@ -820,26 +862,32 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		}
 		return found[i].sum.TraceID < found[j].sum.TraceID
 	})
+	scanTruncated := truncated
+	allChecked := true
 	if qLow == "" && f.hidesSpans() {
 		// The work can be in spans the filter left out. Look for it until the page
 		// is full, with what is left of the scan limit. Traces that are not checked
 		// for lack of it are left out, and the answer is marked as truncated.
 		budget := maxScan - scanned
-		for i, kept := 0, 0; i < len(found) && kept <= offset+limit; i++ {
-			acc := found[i]
-			if !acc.showsWork {
+		kept := 0
+		for _, acc := range found {
+			if kept > offset+limit {
+				allChecked = !hideInternal
+				break
+			}
+			if !acc.showsWork && !acc.checked {
 				if budget <= 0 {
-					truncated = true
+					truncated = truncated || hideInternal
 					break
 				}
-				works, read, err := s.traceShowsWork(ctx, &f, acc.sum.TraceID, budget)
+				works, known, read, err := s.traceShowsWork(ctx, &f, acc.sum.TraceID, budget)
 				if err != nil {
 					return res, err
 				}
 				budget -= read
 				scanned += read
-				acc.showsWork, acc.checked = works, budget > 0 || works
-				truncated = truncated || !acc.checked
+				acc.showsWork, acc.checked = works, known
+				truncated = truncated || (hideInternal && !known) // otherwise the row is listed anyway
 			}
 			if acc.showsWork || !hideInternal {
 				kept++
@@ -852,10 +900,11 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		if hideInternal && !acc.showsWork {
 			continue
 		}
-		if q.AfterTraceID != "" && acc.sum.LatestStartNs == q.UntilNs && acc.sum.TraceID <= q.AfterTraceID {
+		if onEarlierPage(acc) || (resumeNs > 0 && acc.sum.LatestStartNs < resumeNs) {
 			continue
 		}
-		acc.sum.Internal = !acc.showsWork && qLow == "" && (acc.checked || !f.hidesSpans())
+		// A scan that hit its limit may have stopped before a span that shows work.
+		acc.sum.Internal = !acc.showsWork && qLow == "" && (acc.checked || (!f.hidesSpans() && !scanTruncated))
 		durMs := (acc.endNs - acc.sum.StartNs) / int64(time.Millisecond)
 		if durMs < 0 {
 			durMs = 0
@@ -868,6 +917,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	}
 
 	res.TotalTraces = len(all)
+	res.TotalPartial = truncated || sawExtraDistinctTrace || !allChecked
 	res.ScannedSpans = scanned
 	res.Truncated = truncated
 	if offset < len(all) {
@@ -876,14 +926,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		res.HasMore = sawExtraDistinctTrace || end < len(all)
 	}
 	if res.Search != nil {
-		if next := offset + limit; next < len(all) {
-			res.Search.OlderUntil = searchCursor(all[next].LatestStartNs)
-			if last := &all[next-1]; last.LatestStartNs == all[next].LatestStartNs {
-				res.Search.OlderAfter = last.TraceID
-			}
-		} else if res.Search.SinceNs > 0 {
-			res.Search.OlderUntil = searchCursor(res.Search.SinceNs - 1)
-		}
+		res.Search.setOlder(all, offset+limit, resumeNs)
 	}
 	if q.Snippets && needPayloads {
 		for i := range res.Traces[:min(len(res.Traces), maxSnippetsPerQuery)] {
@@ -901,56 +944,89 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 }
 
 // traceShowsWork looks for a model or tool call, or an error, in every span of the
-// trace that f's scope and period allow. It reads at most maxRead spans.
-func (s *TraceStore) traceShowsWork(ctx context.Context, f *spanScanFilter, traceID string, maxRead int) (works bool, read int, err error) {
+// trace that f's scope and period allow. It reads at most maxRead spans. known is
+// false when it found none and some spans were left unread.
+func (s *TraceStore) traceShowsWork(ctx context.Context, f *spanScanFilter, traceID string, maxRead int) (works, known bool, read int, err error) {
 	if maxRead <= 0 {
-		return false, 0, nil
+		return false, false, 0, nil
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	col := s.spansCollection()
 	if s.closed || col == nil {
-		return false, 0, errors.New("traces: store is closed")
+		return false, false, 0, errors.New("traces: store is closed")
 	}
 	rlsCtx := s.rlsScopeContext(ctx, f.scope)
-	var ids [][]byte
-	if s.opts.EnableEngineRLS {
-		set, evalErr := col.EvaluateIndexPredicate(rlsCtx, collections.IndexedScalarPredicate{IndexName: "trace_id", Op: collections.IndexedPredicateEq, Value: traceID})
-		ids, err = set.IDs[:min(len(set.IDs), maxRead)], evalErr
-	} else {
-		ids, _, err = col.FindByIndexValueLimit("trace_id", traceID, maxRead)
-	}
+	ids, more, err := s.findSpanIDsLocked(rlsCtx, col, "trace_id", traceID, maxRead)
 	if err != nil {
-		return false, 0, fmt.Errorf("traces: find by trace_id: %w", err)
+		return false, false, 0, fmt.Errorf("traces: find by trace_id: %w", err)
 	}
 	reader, err := doccodec.NewReader(col)
 	if err != nil {
-		return false, 0, err
+		return false, false, 0, err
 	}
 	defer reader.Close()
 	var rawBuf, scratch []byte
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
-			return false, read, err
+			return false, false, read, err
 		}
 		doc, buf, found, err := reader.GetIntoJSONContext(rlsCtx, id, rawBuf)
 		rawBuf = buf
 		read++
 		if err != nil {
-			return false, read, err
+			return false, false, read, err
 		}
 		if !found || len(doc) == 0 {
 			continue
 		}
 		var rec SpanRecord
 		if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, false); err != nil {
-			return false, read, err
+			return false, false, read, err
 		}
 		if f.countsAsWork(&rec) {
-			return true, read, nil
+			return true, true, read, nil
 		}
 	}
-	return false, read, nil
+	return false, !more, read, nil
+}
+
+// findSpanIDsLocked returns at most limit IDs of the spans with this index value that
+// rlsCtx may see, and whether there are more. Caller MUST hold s.mu.RLock().
+func (s *TraceStore) findSpanIDsLocked(rlsCtx context.Context, col *collections.Collection, indexName, value string, limit int) ([][]byte, bool, error) {
+	if !s.opts.EnableEngineRLS {
+		return col.FindByIndexValueLimit(indexName, value, limit)
+	}
+	view, err := col.OpenCollectionReadViewContext(rlsCtx)
+	if err == nil {
+		defer view.Close()
+		var ids [][]byte
+		more, visitErr := view.VisitIndexRangeIDs(indexName, collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: value, Inclusive: true},
+			Upper: collections.IndexRangeBound{Value: value, Inclusive: true},
+			Limit: limit,
+		}, func(id []byte) (bool, error) {
+			ids = append(ids, bytes.Clone(id))
+			return true, rlsCtx.Err()
+		})
+		if !errors.Is(visitErr, collections.ErrRLSDenied) {
+			return ids, more, visitErr
+		}
+	}
+	// A tenant's view cannot be scanned directly. This checks one row at a time
+	// and stops at the limit.
+	rows, err := col.QueryRowsWithIndexes(rlsCtx, collections.IndexedRowQueryRequest{
+		Predicates: []collections.IndexedScalarPredicate{{IndexName: indexName, Op: collections.IndexedPredicateEq, Value: value}},
+		Limit:      limit + 1,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	ids := make([][]byte, 0, min(len(rows.Rows), limit))
+	for _, row := range rows.Rows[:min(len(rows.Rows), limit)] {
+		ids = append(ids, row.ID)
+	}
+	return ids, len(rows.Rows) > limit, nil
 }
 
 // listSpanMetadataByTraceIDLocked returns metadata-only SpanRecords for traceID
@@ -1110,6 +1186,7 @@ func (s *TraceStore) readTraceTree(ctx context.Context, traceID string, scope *S
 		claudeEvents = make([]claudeEvent, len(visible))
 		for i := range visible {
 			claudeEvents[i] = readClaudeEvent(visible[i].AttributesJSON)
+			claudeEvents[i].pruned = visible[i].PayloadStripped
 		}
 	}
 	redacted := cs != nil && cs.redactPayloads
@@ -1284,31 +1361,7 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 		if val == "" || emptyResult {
 			return nil
 		}
-		var ids [][]byte
-		var more bool
-		var err error
-		if s.opts.EnableEngineRLS {
-			qRes, qErr := col.QueryRowsWithIndexes(rlsCtx, collections.IndexedRowQueryRequest{
-				Predicates: []collections.IndexedScalarPredicate{{
-					IndexName: indexName,
-					Op:        collections.IndexedPredicateEq,
-					Value:     val,
-				}},
-				Limit: eqLimit + 1,
-			})
-			err = qErr
-			if err == nil {
-				if len(qRes.Rows) > eqLimit {
-					more = true
-				}
-				ids = make([][]byte, 0, min(len(qRes.Rows), eqLimit))
-				for i := 0; i < len(qRes.Rows) && i < eqLimit; i++ {
-					ids = append(ids, qRes.Rows[i].ID)
-				}
-			}
-		} else {
-			ids, more, err = col.FindByIndexValueLimit(indexName, val, eqLimit)
-		}
+		ids, more, err := s.findSpanIDsLocked(rlsCtx, col, indexName, val, eqLimit)
 		if err != nil {
 			return fmt.Errorf("traces: index %s: %w", indexName, err)
 		}
@@ -1401,6 +1454,13 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 	if maxInspect < 50 {
 		maxInspect = 50
 	}
+	textBudget := maxInspect
+	scoped := f.scope != nil && (f.scope.tenantID != "" || len(f.scope.allowedRepos) > 0 || len(f.scope.aclGroups) > 0)
+	if f.queryLower != "" && scoped {
+		// Spans that the caller may not see do not use up the budget of a text
+		// search, or they would decide what it finds. This is the limit for all.
+		maxInspect = max(maxInspect, DefaultMaxScanSpans)
+	}
 	opts := collections.IndexRangeOptions{
 		Lower: collections.IndexRangeBound{Unbounded: true},
 		Upper: collections.IndexRangeBound{Unbounded: true},
@@ -1424,6 +1484,43 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 	matched := 0
 	docFetches := 0
 	truncated := false
+	var coverage scanCoverage
+
+	// check visits the span in doc if it matches, and reports whether to go on.
+	check := func(doc []byte, ordered bool) (bool, error) {
+		if f.queryLower != "" {
+			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, false); err != nil {
+				return false, err
+			}
+			coverage.lastNs, coverage.hidden = rec.StartNs, !f.scope.allows(&rec)
+			if coverage.hidden {
+				return true, nil
+			}
+			if coverage.spans >= textBudget {
+				truncated = true
+				return false, nil
+			}
+			coverage.spans++
+		}
+		if f.queryLower == "" || f.needPayloads {
+			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
+				return false, err
+			}
+		}
+		if !f.matches(&rec) {
+			return true, nil
+		}
+		if matched >= f.maxScanSpans {
+			truncated = true
+			return false, nil
+		}
+		if !visit(&rec, ordered) {
+			// Page-limit early stop: do NOT mark scan-budget truncated.
+			return false, nil
+		}
+		matched++
+		return true, nil
+	}
 
 	var rangeTruncated bool
 	var scanErr error
@@ -1452,22 +1549,7 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 			if err != nil {
 				return false, err
 			}
-			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
-				return false, err
-			}
-			if !f.matches(&rec) {
-				return true, nil
-			}
-			if matched >= f.maxScanSpans {
-				truncated = true
-				return false, nil
-			}
-			if !visit(&rec, true) {
-				// Page-limit early stop: do NOT mark scan-budget truncated.
-				return false, nil
-			}
-			matched++
-			return true, nil
+			return check(doc, true)
 		})
 	}
 
@@ -1549,22 +1631,16 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 					if !found || len(doc) == 0 {
 						continue
 					}
-					if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
-						scanErr = err
-						break
-					}
-					if !f.matches(&rec) {
-						continue
-					}
-					if matched >= f.maxScanSpans {
-						truncated = true
-						break
-					}
 					// Do not trigger two-phase early-stop on the non-pinned
 					// QueryRowsWithIndexes fallback so a second-snapshot
 					// completion read is never performed.
-					visit(&rec, false)
-					matched++
+					goOn, err := check(doc, false)
+					if err != nil {
+						scanErr = err
+					}
+					if err != nil || !goOn {
+						break
+					}
 				}
 			}
 		}
@@ -1585,22 +1661,7 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 			if !found || len(doc) == 0 {
 				return true, nil
 			}
-			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
-				return false, err
-			}
-			if !f.matches(&rec) {
-				return true, nil
-			}
-			if matched >= f.maxScanSpans {
-				truncated = true
-				return false, nil
-			}
-			if !visit(&rec, true) {
-				// Page-limit early stop: do NOT mark scan-budget truncated.
-				return false, nil
-			}
-			matched++
-			return true, nil
+			return check(doc, true)
 		})
 	}
 	if scanErr != nil {
@@ -1608,6 +1669,9 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 	}
 	if rangeTruncated {
 		truncated = true
+	}
+	if f.coverage != nil {
+		*f.coverage = coverage
 	}
 	if after != nil {
 		extraScanned, extraTruncated, afterErr := after(col, reader, rlsCtx, pinnedView, matched)
@@ -1621,6 +1685,11 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 		}
 	}
 	return matched, docFetches, truncated, nil
+}
+
+func isPromptEvent(attributesJSON string) bool {
+	event, _ := jsonparser.GetString([]byte(attributesJSON), "event.name")
+	return strings.HasSuffix(strings.ToLower(event), "user_prompt")
 }
 
 func (s *TraceStore) decodeSpanForScan(ctx context.Context, doc []byte, rec *SpanRecord, scratch *[]byte, needPayloads bool) error {
@@ -1642,7 +1711,8 @@ func (s *TraceStore) decodeSpanForScan(ctx context.Context, doc []byte, rec *Spa
 // ListTraces and ComputeRollups scans.
 func decodeSpanMetadataWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) error {
 	*rec = SpanRecord{}
-	return jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+	oldPrompt := false
+	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		var err error
 		switch string(key) {
 		case "trace_id":
@@ -1673,6 +1743,13 @@ func decodeSpanMetadataWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte)
 			rec.Status, err = jsoncodec.String(val, dt, scratch)
 		case "error_type":
 			rec.ErrorType, err = jsoncodec.String(val, dt, scratch)
+		case "attributes_json":
+			// Prompt events used to be stored under the general name for log events.
+			if bytes.Contains(val, []byte("user_prompt")) {
+				var attrs string
+				attrs, err = jsoncodec.String(val, dt, scratch)
+				oldPrompt = isPromptEvent(attrs)
+			}
 		case "error_message":
 			rec.ErrorMessage, err = jsoncodec.String(val, dt, scratch)
 		case "start_ns":
@@ -1716,6 +1793,10 @@ func decodeSpanMetadataWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte)
 		}
 		return err
 	})
+	if oldPrompt && rec.OpName == "log_event" {
+		rec.OpName = "user_input"
+	}
+	return err
 }
 
 func intersectSpanIDs(sets [][][]byte) [][]byte {

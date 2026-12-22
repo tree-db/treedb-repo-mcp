@@ -354,11 +354,14 @@ func TestPiTailer_EndToEndTraceStorePresencePartialLineAndRedaction(t *testing.T
 
 func TestPiTailer_SendsReportedZeroCost(t *testing.T) {
 	for cost, want := range map[string]string{
-		`,"cost":{"total":0}`:            costReported,
-		`,"cost":{"input":0,"output":0}`: costReported,
-		`,"cost":0`:                      costReported,
-		`,"cost":{}`:                     costEstimated,
-		``:                               costEstimated,
+		`,"cost":{"total":0}`:             costReported,
+		`,"cost":{"input":0,"output":0}`:  costReported,
+		`,"cost":0`:                       costReported,
+		`,"cost":{}`:                      costEstimated,
+		`,"cost":-1`:                      costEstimated,
+		`,"cost":{"total":-1}`:            costEstimated,
+		`,"cost":{"input":-1,"output":0}`: costEstimated,
+		``:                                costEstimated,
 	} {
 		var scratch []byte
 		line, ok := parsePiSessionLine([]byte(`{"type":"message","id":"a","message":{"role":"assistant","model":"gpt-6.2-sol","usage":{"input":1000`+cost+`},"content":[]}}`), &scratch)
@@ -3535,5 +3538,24 @@ func TestPiTailer_CursorFileDoesNotLeakRawSHA256StateOrTrailingSecret(t *testing
 	}
 	if !strings.Contains(cursorText, `"content_sha256"`) {
 		t.Fatalf("expected content_sha256 digest persisted in cursor file: %s", cursorText)
+	}
+}
+
+func TestParsePiCostObject(t *testing.T) {
+	for raw, want := range map[string]struct {
+		cost float64
+		has  bool
+	}{
+		`{"total":0,"input":0.02}`:    {0, true},
+		`{"total":0.03,"input":-1}`:   {0.03, true},
+		`{"total":-1,"input":0.02}`:   {0.02, true},
+		`{"input":0.25,"output":0.5}`: {0.75, true},
+		`{"total":-1,"input":-1}`:     {0, false},
+		`{"input":0.02,"output":-1}`:  {0, false},
+		`{"currency":"USD"}`:          {0, false},
+	} {
+		if cost, has, err := parsePiCostObject([]byte(raw)); cost != want.cost || has != want.has || err != nil {
+			t.Errorf("%s: got %v %v %v, want %+v", raw, cost, has, err, want)
+		}
 	}
 }

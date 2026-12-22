@@ -277,7 +277,7 @@ func DecodeSpanRecord(raw []byte) (SpanRecord, error) {
 
 func decodeSpanRecordWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) error {
 	*rec = SpanRecord{}
-	return jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		var err error
 		switch string(key) {
 		case "trace_id":
@@ -363,4 +363,14 @@ func decodeSpanRecordWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) e
 		}
 		return err
 	})
+	renameOldPrompt(rec)
+	return err
+}
+
+// renameOldPrompt gives a prompt event that an older version stored as log_event
+// the name it gets now. It needs readable attributes.
+func renameOldPrompt(rec *SpanRecord) {
+	if rec.OpName == "log_event" && isPromptEvent(rec.AttributesJSON) {
+		rec.OpName = "user_input"
+	}
 }

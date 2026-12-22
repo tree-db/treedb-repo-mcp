@@ -18,6 +18,8 @@ function installFakeDOM() {
       this.attributes = new Map();
       this.listeners = new Map();
       this.dataset = new Proxy({}, {
+        ownKeys: () => [...this.attributes.keys()].filter((k) => k.startsWith('data-')).map((k) => k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())),
+        getOwnPropertyDescriptor: (target, k) => ({ value: this.dataset[k], enumerable: true, configurable: true }),
         get: (_, prop) => {
           const attr = 'data-' + String(prop).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
           return this.attributes.get(attr);
@@ -219,6 +221,9 @@ function installFakeDOM() {
       return this.querySelectorAll(selector)[0] || null;
     }
 
+    focus() { document.activeElement = this; }
+    getBoundingClientRect() { return { top: 0, bottom: 20, left: 0, right: 40 }; }
+    scrollIntoView() {}
     closest(selector) {
       let cur = this;
       while (cur && cur.nodeType === 1) {
@@ -258,6 +263,7 @@ function installFakeDOM() {
 
   globalThis.Node = FakeNode;
   globalThis.document = {
+    querySelector: () => null,
     createElement(tag) {
       return new FakeNode(1, String(tag).toUpperCase(), 'http://www.w3.org/1999/xhtml');
     },
@@ -469,6 +475,19 @@ test('Repositories sub-tab renders OCR status (running/sleeping), doc_outlines_c
   assert.ok(addForm && !addForm.hidden, 'Add Repo form should be visible');
   assert.ok(h.getEditPauseRegistrations() >= 1, 'should register pauseAutoRefreshWhileEditing');
 
+  // A table is not in the form, so its button keeps the focus until the redraw moves it.
+  const pin = h.root.querySelector('[data-action="pin-repo"]');
+  assert.ok(pin.closest('.table-wrap'));
+  let pinBlurred = false;
+  pin.blur = () => { pinBlurred = true; };
+  document.activeElement = pin;
+  await reposView.refresh(h.ctx);
+  assert.equal(pinBlurred, false);
+  const redrawn = h.root.querySelector('[data-action="pin-repo"]');
+  assert.ok(redrawn !== pin && document.activeElement === redrawn, 'the same button of the new table has the focus');
+  document.activeElement = null;
+  addForm = h.root.querySelector('#addRepoForm');
+
   // Closing the form must blur its button first, or the refresh pause never ends.
   const cancel = [...addForm.querySelectorAll('button')].find((b) => b.textContent === 'Cancel');
   let blurred = 0;
@@ -537,8 +556,22 @@ test('Repositories sub-tab renders OCR status (running/sleeping), doc_outlines_c
   const removeBtn = h.root.querySelector('[data-action="remove-repo"]');
   assert.ok(removeBtn, 'missing Remove button');
   removeBtn.click();
-  const confirmBox = h.root.querySelector('.remove-confirm-bar');
+  let confirmBox = h.root.querySelector('.remove-confirm-bar');
   assert.ok(confirmBox, 'inline remove confirmation should open');
+  // A refresh keeps the choices. Opening the question again starts without them.
+  const box = confirmBox.querySelector('[data-field="delete_data"]');
+  box.checked = true;
+  box.dispatchEvent({ type: 'change' });
+  box.focus();
+  await reposView.refresh(h.ctx);
+  confirmBox = h.root.querySelector('.remove-confirm-bar');
+  const newBox = confirmBox.querySelector('[data-field="delete_data"]');
+  assert.ok(newBox !== box && document.activeElement === newBox, 'the new checkbox has the focus');
+  document.activeElement = null;
+  assert.equal(newBox.checked, true);
+  for (let i = 0; i < 2; i++) h.root.querySelector('[data-action="remove-repo"]').click();
+  confirmBox = h.root.querySelector('.remove-confirm-bar');
+  assert.equal(confirmBox.querySelector('[data-field="delete_data"]').checked, false);
   confirmBox.querySelector('[data-field="force"]').checked = true;
   confirmBox.querySelector('[data-field="delete_data"]').checked = false;
   confirmBox.querySelector('[data-action="confirm-remove"]').click();

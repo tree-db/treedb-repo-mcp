@@ -872,6 +872,32 @@ test('Trace Explorer renders cycle-safe Span Waterfall and opens Span Payload in
   telemetryView.unmount(ctx);
 });
 
+test('a shortcut to a span that the transcript leaves out opens the timeline', async () => {
+  const node = (id, extra) => ({ span: { trace_id: 't6', span_id: id, status: 'ok', start_ns: 1, ...extra }, children: [] });
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't6', tab: 'transcript' } },
+    responder: (path) => (path.startsWith('/api/traces/t6')
+      ? { trace_id: 't6', span_count: 2, roots: [node('reply', { op_name: 'chat', duration_ms: 5 }), node('internal', { op_name: 'fs.read_file', duration_ms: 900 })] }
+      : { enabled: true, traces: [] }),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok(ctx.root.querySelector('[data-step="reply"]'));
+  assert.equal(ctx.root.querySelector('[data-step="internal"]'), null);
+  const slowest = ctx.root.querySelector('[data-jump-kind="slowest"]');
+  assert.equal(slowest.dataset.jumpSpan, 'internal');
+  slowest.click();
+  assert.equal(ctx.root.querySelector('.transcript-pane'), null);
+  assert.match(ctx.root.querySelector('.span-inspector').textContent, /fs\.read_file/);
+  assert.equal(ctx.state.params.tab, undefined);
+  assert.equal(ctx.state.params.span_id, 'internal');
+  // The tab still opens with that span selected.
+  ctx.root.querySelector('[data-trace-tab="transcript"]').click();
+  assert.ok(ctx.root.querySelector('.transcript-pane'));
+  telemetryView.unmount(ctx);
+});
+
 test('an unknown trace shows the API error with Retry and Back', async () => {
   const { ctx } = makeCtx({
     state: { subview: 'traces', window: '24h', params: { trace_id: 'missing' } },
@@ -1331,8 +1357,20 @@ test('a text search marks matches, says what it covered, and continues with olde
   await settle();
   assert.doesNotMatch(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=/);
 
+  ctx.state.search = 'not loaded yet';
   act('traces-search-older').click();
   await settle();
+  assert.doesNotMatch(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=/, 'the button of the search before does not page the new one');
+  ctx.state.search = 'cache (';
+  await telemetryView.refresh(ctx);
+
+  act('traces-search-older').click();
+  await settle();
+  ctx.state.search = 'other';
+  await telemetryView.refresh(ctx);
+  ctx.state.search = 'cache (';
+  await telemetryView.refresh(ctx);
+  assert.doesNotMatch(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=/, 'coming back to a search starts at the newest too');
   ctx.state.search = 'other';
   search = { indexed: true, recent_spans: 2000 };
   await telemetryView.refresh(ctx);
@@ -1568,6 +1606,10 @@ test('a 10,000-span trace draws few rows, and find, collapse and keys still reac
   assert.equal(row('p900').getAttribute('aria-expanded'), 'true');
   key('ArrowUp');
   assert.equal(row('p899').getAttribute('aria-selected'), 'true');
+  // Switching tabs records the span that the keys reached.
+  assert.notEqual(ctx.state.params.span_id, 'p899');
+  ctx.root.querySelector('[data-trace-tab="transcript"]').click();
+  assert.equal(ctx.state.params.span_id, 'p899');
   telemetryView.unmount(ctx);
 });
 

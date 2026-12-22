@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { diffLineKind, looksLikeDiff, plainText, renderInline, renderRich, safeLink } from './rich-text.js';
+import { diffLineKind, looksLikeDiff, plainText, renderDiff, renderInline, renderRich, safeLink } from './rich-text.js';
 import { flattenSpanTree } from './trace-rows.js';
-import { MAX_INNER_STEPS, closeOverflow, firstWindow, missingText, moveWindow, shownSteps, stepParts, stepText, transcriptSteps, withMergedText } from './transcript.js';
+import { MAX_INNER_STEPS, closeOverflow, firstWindow, missingText, moveWindow, shownSteps, renderArgs, stepParts, stepText, transcriptSteps, withMergedText } from './transcript.js';
 
 // Builds plain objects, so a test sees exactly which elements and attributes are made.
 const el = (tag, attrs, ...children) => ({ tag, attrs: attrs || {}, children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) });
@@ -32,6 +32,9 @@ test('links keep balanced brackets and drop trailing punctuation', () => {
 test('Markdown blocks become elements and lose no text', () => {
   assert.deepEqual(tags('# Title\n\npara **bold** `code`\n\n- a\n- b\n\n3. c\n\n> q\n\n| a |\n| - |'), ['p', 'p', 'strong', 'code', 'ul', 'li', 'li', 'ol', 'li', 'blockquote', 'pre']);
   assert.equal(renderRich(el, '3. c')[0].attrs.start, '3');
+  const inline = renderRich(el, '```foo``` is inline\nand this is prose');
+  assert.ok(inline.every((n) => n.tag !== 'pre'), 'inline code does not open a block');
+  assert.match(text(inline), /foo.*and this is prose/s);
   const fenced = renderRich(el, '```js\n# not a heading\n```\nafter');
   assert.deepEqual(fenced.map((n) => [n.tag, text(n)]), [['pre', '# not a heading'], ['p', 'after']]);
   assert.equal(text(renderRich(el, '```\nnever closed')), 'never closed');
@@ -80,6 +83,60 @@ test('steps keep their order, and work inside a tool is grouped under it', () =>
   assert.deepEqual(shownSteps(steps, win, new Set(['t'])).map((s) => s.id), ['a', 't', 'sub', 'subtool', 't2']);
   assert.deepEqual(firstWindow(steps, 'subtool'), { start: 2, end: 6 });
   assert.deepEqual(firstWindow(steps, 'gone'), { start: 0, end: 6 });
+});
+
+test('long numbers are shown and copied exactly', () => {
+  for (const args of ['{"id":9007199254740993}', '{"x":[0.12345678901234567]}', '{"x":1e400}', '{"x":-1234567890123456789}']) {
+    const shown = renderArgs(el, args);
+    assert.deepEqual([shown.tag, text(shown)], ['pre', args]);
+    assert.ok(stepText('tool', { tool_args_json: args }).includes(args));
+  }
+  // Digits inside text are no numbers, and short ones are formatted as before.
+  for (const args of ['{"id":"9007199254740993","note":"a \\"9007199254740993\\" b"}', '{"n":123456789012345,"x":1.5e10}']) assert.equal(renderArgs(el, args).tag, 'dl');
+});
+
+test('arguments that cannot be formatted are shown as they were sent', () => {
+  const saved = JSON.stringify;
+  const args = '{"a":{"b":1}}';
+  JSON.stringify = () => { throw new RangeError('too deep'); };
+  try {
+    const shown = renderArgs(el, args);
+    assert.deepEqual([shown.tag, text(shown)], ['pre', args]);
+  } finally { JSON.stringify = saved; }
+  // Indented, this would be millions of characters.
+  const deep = `{"a":${'['.repeat(2900)}${']'.repeat(2900)}}`;
+  assert.equal(text(renderArgs(el, deep)), deep);
+  assert.equal(stepText('tool', { tool_args_json: deep }), `Arguments:\n${deep}`);
+  assert.equal(renderArgs(el, '{"code":"[[[[{{{{","a":[[1]]}').tag, 'dl');
+});
+
+test('a large diff or argument list stays a small number of elements', () => {
+  const small = renderDiff(el, '@@ -1 +1 @@\n-a\n-b\n+c\n d');
+  assert.deepEqual(small.children.map((n) => (typeof n === 'string' ? n : [n.attrs.class, text(n)])), [['rt-meta', '@@ -1 +1 @@\n'], ['rt-del', '-a\n-b\n'], ['rt-add', '+c\n'], ' d\n']);
+  const lines = '+a\n-b\n'.repeat(20000);
+  assert.deepEqual(renderDiff(el, lines).children, [lines]);
+  const step = (count) => {
+    const args = JSON.stringify(Object.fromEntries(Array.from({ length: count }, (_, i) => [`k${i}`, 1])));
+    return renderArgs(el, args);
+  };
+  assert.deepEqual([step(3), step(5000)].map((n) => n.tag), ['dl', 'pre']);
+});
+
+test('steps of different branches are in time order', () => {
+  const at = (id, start, extra, children = []) => { const n = node(id, { start_ns: start, ...extra }); n.children = children; return n; };
+  const { steps } = transcriptSteps(flattenSpanTree([
+    at('chat-10', 10, { op_name: 'chat' }, [at('tool-30', 30, { op_name: 'execute_tool' }, [
+      at('sub-31', 31, { op_name: 'chat' }, [at('read-35', 35, { op_name: 'execute_tool' })]), at('sub-33', 33, { op_name: 'chat' }),
+    ])]),
+    at('chat-20', 20, { op_name: 'chat' }),
+  ]));
+  assert.deepEqual(steps.map((s) => s.id), ['chat-10', 'chat-20', 'tool-30']);
+  assert.deepEqual(steps[2].inner.map((s) => s.id), ['sub-31', 'sub-33', 'read-35']);
+});
+
+test('the wrapper of a review is shown only when it failed', () => {
+  const roles = (status) => transcriptSteps(flattenSpanTree([node('w', { op_name: 'autoreview', model: 'm', status })])).steps.map((s) => s.role);
+  assert.deepEqual([roles('ok'), roles('error')], [[], ['error']]);
 });
 
 test('model calls are found under any name', () => {
@@ -148,6 +205,7 @@ test('a step shows only text the client sent, and says when there is none', () =
   assert.deepEqual(stepParts('agent', { client: 'pi', input_text: 'in', output_text: 'out' }).map((p) => [p.label, p.as]), [['User', 'rich'], ['', 'rich']]);
   assert.deepEqual(stepParts('tool', { tool_args_json: '{}', tool_result_text: 'r', output_text: 'r', error_message: 'e' }).map((p) => p.label), ['Arguments', 'Result', 'Error']);
   assert.match(missingText('user', { client: 'claude-code' }), /OTEL_LOG_USER_PROMPTS=1/);
+  assert.match(missingText('user', { client: 'claude-code', payload_stripped: true }), /^The text of this step is not available/);
   assert.match(missingText('agent', { client: 'agy' }), /No reply text/);
   assert.equal(stepText('tool', { tool_args_json: '{"a":1}', tool_result_text: 'ok' }), 'Arguments:\n{\n  "a": 1\n}\n\nResult:\nok');
 });

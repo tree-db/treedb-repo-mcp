@@ -2397,11 +2397,11 @@ func parsePiUsageObject(raw []byte, out *piSessionLine) error {
 	})
 }
 
-// parsePiCostObject returns the total, or the sum of the parts. has is false when
-// the object names no cost at all.
+// parsePiCostObject returns the total, or the sum of the parts if there is no
+// usable total. has is false when neither is usable. A negative amount is not.
 func parsePiCostObject(raw []byte) (cost float64, has bool, err error) {
-	var total float64
-	var partsSum float64
+	var total, partsSum float64
+	var hasTotal, hasParts, badPart bool
 	err = jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		if dt != jsonparser.Number {
 			return nil
@@ -2412,20 +2412,23 @@ func parsePiCostObject(raw []byte) (cost float64, has bool, err error) {
 		}
 		switch string(key) {
 		case "total":
-			total, has = v, true
+			total, hasTotal = v, v >= 0
 		case "input", "output", "cacheRead", "cacheWrite":
 			partsSum += v
-			has = true
+			hasParts, badPart = true, badPart || v < 0
 		}
 		return nil
 	})
 	if err != nil {
 		return 0, false, err
 	}
-	if total > 0 {
-		return total, has, nil
+	if hasTotal {
+		return total, true, nil
 	}
-	return partsSum, has, nil
+	if hasParts && !badPart {
+		return partsSum, true, nil
+	}
+	return 0, false, nil
 }
 
 func parsePiContentArray(raw []byte, out *piSessionLine, scratch *[]byte) error {

@@ -306,7 +306,8 @@ function sessionsScopeKey(state, filters) {
 
 // "Search older" belongs to one search. Changing the text or a filter starts at the newest again.
 function olderPage(state, filters) {
-  return st.tracesOlder?.scope === buildTracesQuery(state, filters) ? st.tracesOlder : null;
+  if (st.tracesOlder && st.tracesOlder.scope !== buildTracesQuery(state, filters)) st.tracesOlder = null;
+  return st.tracesOlder;
 }
 
 function tracesScopeKey(state, filters) {
@@ -428,31 +429,31 @@ function renderCallInspectorBlock(ctx, ev) {
   if (ev.args_sanitized) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Arguments'),
-      el('pre', { class: 'json-pre' }, prettyPayload(ev.args_sanitized)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Arguments', dataset: { payload: 'arguments' } }, prettyPayload(ev.args_sanitized)),
     ));
   }
   if (ev.query_preview && !String(ev.args_sanitized || '').startsWith(ev.query_preview)) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Query'),
-      el('pre', { class: 'json-pre' }, prettyPayload(ev.query_preview)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Query', dataset: { payload: 'query' } }, prettyPayload(ev.query_preview)),
     ));
   }
   if (ev.response_preview) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Response Preview'),
-      el('pre', { class: 'json-pre' }, prettyPayload(ev.response_preview)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Response preview', dataset: { payload: 'response' } }, prettyPayload(ev.response_preview)),
     ));
   }
   if (ev.fallback_note) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Fallback Note'),
-      el('pre', { class: 'json-pre' }, String(ev.fallback_note)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Fallback note', dataset: { payload: 'note' } }, String(ev.fallback_note)),
     ));
   }
   if (ev.is_error || ev.error_msg || ev.error_type) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, `Error${ev.error_type ? ` (${ev.error_type})` : ''}`),
-      el('pre', { class: 'json-pre json-pre-danger' }, String(ev.error_msg || ev.error_type || 'Unknown error')),
+      el('pre', { class: 'json-pre json-pre-danger', role: 'group', 'aria-label': 'Error', dataset: { payload: 'error' } }, String(ev.error_msg || ev.error_type || 'Unknown error')),
     ));
   }
   if (parts.length === 0) {
@@ -639,7 +640,7 @@ function renderCallsTab(ctx) {
       const clientLabel = [ev.client_name, ev.agent_id].filter(Boolean).join(' · ') || '—';
       const totalTokens = Number(ev.est_req_tokens || 0) + Number(ev.est_resp_tokens || 0);
 
-      tbodyRows.push(el('tr', { class: ev.is_error ? 'row-error' : '' },
+      tbodyRows.push(el('tr', { class: ev.is_error ? 'row-error' : '', dataset: { row: ev.id } },
         el('td', { class: 'mono col-time', title: fmtLocalTime(ev.created_at_iso || ev.created_at) }, relTime(ev.created_at_iso || ev.created_at)),
         el('td', { class: 'mono col-tool' },
           el('button', { type: 'button', class: 'link-btn mono', dataset: { tool: ev.tool || '' } }, ev.tool || '—'),
@@ -759,7 +760,7 @@ function renderHealthTab(ctx) {
     content = el('div', tableArea('Tool health'),
       el('table', { class: 'data-table health-table' },
         el('thead', null,
-          el('tr', null,
+          el('tr', { dataset: { row: 'headings' } },
             sortHeader('tool', 'Tool', false),
             el('th', { scope: 'col', class: 'col-desc' }, 'Description'),
             sortHeader('count', 'Calls'),
@@ -775,7 +776,7 @@ function renderHealthTab(ctx) {
           sorted.map((t) => {
             const totalTok = Number(t.total_req_tokens || 0) + Number(t.total_resp_tokens || 0);
             const errRate = Number(t.error_rate_pct || 0);
-            return el('tr', null,
+            return el('tr', { dataset: { row: t.tool } },
               el('td', { class: 'mono' },
                 el('button', { type: 'button', class: 'link-btn mono', dataset: { tool: t.tool || '' } }, t.tool || '—'),
               ),
@@ -859,7 +860,7 @@ function renderFailuresTab(ctx) {
           ),
         ),
         el('tbody', null,
-          filtered.map((g) => el('tr', null,
+          filtered.map((g) => el('tr', { dataset: { row: `${g.error_type} ${g.tool}` } },
             el('td', null, el('span', { class: 'badge badge-danger' }, g.error_type || 'error')),
             el('td', { class: 'mono' }, g.tool || '—'),
             el('td', { class: 'num tabular' }, String(g.count || 0)),
@@ -937,7 +938,7 @@ function renderClientsTab(ctx) {
           el('tbody', null,
             clients.map((c) => {
               const totalTok = Number(c.total_req_tokens || 0) + Number(c.total_resp_tokens || 0);
-              return el('tr', null,
+              return el('tr', { dataset: { row: `${c.client_name} ${c.harness || ''}` } },
                 el('td', null,
                   el('button', { type: 'button', class: 'link-btn mono', dataset: { clientFilter: c.client_name || '' } }, c.client_name || 'unknown'),
                   c.harness ? el('div', { class: 'muted text-xs' }, c.harness) : null,
@@ -978,7 +979,7 @@ function renderClientsTab(ctx) {
           el('tbody', null,
             models.map((m) => {
               const totalTok = Number(m.total_req_tokens || 0) + Number(m.total_resp_tokens || 0);
-              return el('tr', null,
+              return el('tr', { dataset: { row: m.model } },
                 el('td', { class: 'mono' },
                   el('button', { type: 'button', class: 'link-btn mono', dataset: { modelFilter: m.model || '' } }, m.model || 'unknown'),
                 ),
@@ -1033,7 +1034,7 @@ function renderSessionDrawer(ctx) {
             calls.map((c, idx) => {
               const key = `sess-${c.id || idx}`;
               const expanded = st.expandedSessionCalls.has(key);
-              return el('tr', { class: c.is_error ? 'row-error' : '' },
+              return el('tr', { class: c.is_error ? 'row-error' : '', dataset: { row: c.id } },
                 el('td', { class: 'mono col-time', title: fmtLocalTime(c.created_at_iso || c.created_at) }, relTime(c.created_at_iso || c.created_at)),
                 el('td', { class: 'mono col-tool' }, c.tool || '—'),
                 el('td', { class: 'mono col-repo' }, c.repo || '—'),
@@ -1155,7 +1156,7 @@ function renderSessionsTab(ctx) {
               const sid = s.session_id || '';
               const active = st.activeSessionId === sid;
               const totalTok = Number(s.total_req_tokens || 0) + Number(s.total_resp_tokens || 0);
-              return el('tr', { class: active ? 'row-selected' : '' },
+              return el('tr', { class: active ? 'row-selected' : '', dataset: { row: sid } },
                 el('td', { class: 'mono' },
                   el('button', {
                     type: 'button',
@@ -1312,8 +1313,10 @@ function setTraceTab(ctx, tab) {
   const params = { ...(ctx.state?.params || {}) };
   if (tab === 'transcript') params.tab = tab;
   else delete params.tab;
+  // The arrow keys may have moved the selection just before.
+  if (st.selectedSpanId) params.span_id = st.urlSpanId = st.selectedSpanId;
   if (ctx.state) ctx.state.params = params;
-  ctx.ui.setTraceParams?.(st.activeTraceId, { tab: params.tab || '' });
+  ctx.ui.setTraceParams?.(st.activeTraceId, { tab: params.tab || '', span_id: params.span_id });
   showSpan(ctx, st.selectedSpanId);
 }
 
@@ -1751,7 +1754,7 @@ function renderTracesTab(ctx) {
               const title = cleanAgentTitle(tr.title);
               const startMs = nsToMs(tr.start_ns);
               const totalTok = Number(tr.input_tokens || 0) + Number(tr.output_tokens || 0);
-              return el('tr', { class: tr.status === 'error' ? 'row-error' : '' },
+              return el('tr', { class: tr.status === 'error' ? 'row-error' : '', dataset: { row: tid } },
                 el('td', { class: 'mono col-time', title: fmtLocalTime(startMs) }, relTime(startMs)),
                 el('td', null,
                   el('button', {
@@ -1782,7 +1785,8 @@ function renderTracesTab(ctx) {
       ),
   ));
 
-  ctx.ui.setSearchSummary(traces.length, Number(st.tracesData?.total_traces ?? traces.length), 'traces');
+  const total = Number(st.tracesData?.total_traces ?? traces.length);
+  ctx.ui.setSearchSummary(traces.length, st.tracesData?.total_partial ? `${total}+` : total, 'traces');
   clearAndAppend(st.bodyEl, nodes);
 }
 
@@ -2125,8 +2129,13 @@ function showSpan(ctx, requestedId) {
   revealInspector(st.bodyEl);
 }
 
+// The transcript leaves out client internals, so those are shown in the timeline.
 function selectSpan(ctx, spanId) {
-  showSpan(ctx, spanId);
+  if (st.traceTab === 'transcript' && st.traceRows.some((r) => r.id === spanId)
+      && !openTranscript().steps.some((s) => s.id === spanId || s.inner.some((x) => x.id === spanId))) {
+    st.selectedSpanId = spanId;
+    setTraceTab(ctx, 'timeline');
+  } else showSpan(ctx, spanId);
   rememberSpan(ctx, spanId);
 }
 
@@ -2244,7 +2253,9 @@ function handleDelegatedClick(ev) {
       return;
     }
     if (act === 'traces-search-older' || act === 'traces-search-newest') {
-      const { older_until: until, older_after: after } = (act === 'traces-search-older' && st.tracesData?.search) || {};
+      // The list can still be that of the search before.
+      const current = st.tracesKey === tracesScopeKey(ctx.state, st.tracesFilters);
+      const { older_until: until, older_after: after } = (act === 'traces-search-older' && current && st.tracesData?.search) || {};
       st.tracesOlder = until ? { scope: buildTracesQuery(ctx.state, st.tracesFilters), until, after } : null;
       void loadTraces(ctx);
       return;

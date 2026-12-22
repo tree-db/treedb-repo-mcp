@@ -179,6 +179,7 @@
 }
 
 /* Fixed-Layout Table Column Widths */
+.calls-table { min-width: 1180px; }
 .calls-table .col-time { width: 88px; }
 .calls-table .col-tool { width: 172px; }
 .calls-table .col-repo { width: 155px; }
@@ -593,7 +594,7 @@ table.data-table tbody tr.row-selected {
 .step-part .json-pre { max-height: 420px; }
 .step-inner { margin-top: 8px; }
 .step-inner .transcript { margin-top: 8px; }
-.step-args { margin: 0; display: grid; grid-template-columns: minmax(80px, max-content) minmax(0, 1fr); gap: 6px 10px; }
+.step-args { margin: 0; display: grid; grid-template-columns: fit-content(40%) minmax(0, 1fr); gap: 6px 10px; }
 .step-args dt { font: 600 0.8rem/1.45 var(--font-code); color: var(--muted); padding-top: 8px; overflow-wrap: anywhere; }
 .step-args dd { margin: 0; min-width: 0; }
 .rich-text { max-width: 90ch; overflow-wrap: anywhere; line-height: 1.55; }

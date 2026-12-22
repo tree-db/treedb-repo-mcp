@@ -586,7 +586,8 @@ func TestTraceStore_ColumnarAndBM25Reopen(t *testing.T) {
 			t.Fatalf("%s unexpected rollups: %+v", phase, roll)
 		}
 
-		// 2. BM25 prompt search matches tenant-a only under Scope.
+		// 2. Prompt search matches tenant-a only under Scope. Without engine RLS the
+		// index cannot leave out other tenants, so it is not used for this caller.
 		promptRes, err := store.ListTraces(ctx, ListTracesQuery{
 			Query: "quasar_flux_capacitor",
 			Scope: &SecurityContext{TenantID: "tenant-a"},
@@ -594,8 +595,8 @@ func TestTraceStore_ColumnarAndBM25Reopen(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s ListTraces BM25 prompt: %v", phase, err)
 		}
-		if !promptRes.BM25Used {
-			t.Fatalf("%s expected BM25Used=true for prompt search", phase)
+		if promptRes.BM25Used {
+			t.Fatalf("%s expected BM25Used=false for a tenant's search without engine RLS", phase)
 		}
 		if len(promptRes.Traces) != 1 || promptRes.Traces[0].TraceID != "tr-bm25-1" {
 			t.Fatalf("%s expected [tr-bm25-1], got %+v", phase, promptRes.Traces)
@@ -831,9 +832,9 @@ func TestTraceQuery_BM25OutOfScopeHighScoreDoesNotHideInScopeMatch(t *testing.T)
 		t.Fatalf("WriteSpans: %v", err)
 	}
 
-	// Tenant B's spans score higher. However small the scan limit is, Tenant A must
-	// still find both of its matches, once each.
-	for _, maxScan := range []int{1, 3, 0} {
+	// Tenant B's spans are newer and score higher. They must not use up Tenant A's
+	// scan limit, and each match is found once.
+	for maxScan, want := range map[int]int{1: 1, 2: 2, 3: 2, 0: 2} {
 		res, err := ts.ListTraces(ctx, ListTracesQuery{
 			Query:        "hyperion_shared_needle",
 			Scope:        &SecurityContext{TenantID: "tenant-a"},
@@ -842,11 +843,13 @@ func TestTraceQuery_BM25OutOfScopeHighScoreDoesNotHideInScopeMatch(t *testing.T)
 		if err != nil {
 			t.Fatalf("ListTraces MaxScanSpans=%d: %v", maxScan, err)
 		}
-		if len(res.Traces) != 2 || res.Traces[0].TraceID != "tr-tenant-a-low-1" || res.Traces[1].TraceID != "tr-tenant-a-low-2" {
-			t.Fatalf("MaxScanSpans=%d: unexpected tenant-a traces: %+v", maxScan, res.Traces)
+		if len(res.Traces) != want || res.BM25Used || res.Truncated != (want < 2) {
+			t.Fatalf("MaxScanSpans=%d: want %d tenant-a traces, got %+v", maxScan, want, res)
 		}
-		if res.Traces[0].SpanCount != 1 || res.Traces[1].SpanCount != 1 {
-			t.Fatalf("MaxScanSpans=%d: unexpected SpanCount (possible duplicate visit): %+v", maxScan, res.Traces)
+		for i, id := range []string{"tr-tenant-a-low-1", "tr-tenant-a-low-2"}[:want] {
+			if res.Traces[i].TraceID != id || res.Traces[i].SpanCount != 1 {
+				t.Fatalf("MaxScanSpans=%d: trace %d: %+v", maxScan, i, res.Traces[i])
+			}
 		}
 	}
 }

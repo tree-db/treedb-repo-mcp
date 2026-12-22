@@ -3,7 +3,7 @@
 // Safe DOM construction only; telemetry.js owns state, loading and clicks.
 
 import { hasChildren } from './trace-rows.js';
-import { fmtCost, costTitle, prettyPayload } from './telemetry-format.js';
+import { fmtCost, costTitle, keepAsSent, prettyPayload } from './telemetry-format.js';
 import { looksLikeDiff, plainText, renderDiff, renderRich } from './rich-text.js';
 
 export const STEP_PAGE = 20;
@@ -11,6 +11,7 @@ const MAX_STEPS = 200; // drawn at once, with those inside opened tool calls
 export const MAX_INNER_STEPS = 60; // drawn at once inside one tool call
 const MAX_OUTER_STEPS = MAX_STEPS - MAX_INNER_STEPS; // so that one call can always be open
 const CLIP = 6000;
+const MAX_ARGS = 200; // more than this are shown as one block of text
 
 const ROLE_NAMES = { user: 'User', agent: 'Agent', tool: 'Tool', result: 'Tool output', system: 'System', error: 'Error' };
 
@@ -21,6 +22,8 @@ export function stepRole({ span, label }) {
   if (span.op_name === 'chat') return 'agent';
   if (span.op_name === 'generic') return 'result'; // agy does not say which call it answers
   if (span.op_name === 'system_message') return 'system';
+  // Wraps a whole review and is no reply, though it names the model.
+  if (span.op_name === 'autoreview') return span.status === 'error' ? 'error' : '';
   // Clients name their model calls freely, such as llm.chat or agent.turn.
   if (span.model || Number(span.input_tokens || 0) + Number(span.output_tokens || 0) > 0) return 'agent';
   return span.status === 'error' ? 'error' : '';
@@ -45,7 +48,13 @@ export function transcriptSteps(rows) {
     (inside ? inside.inner : steps).push(step);
     if (inside || role === 'tool') owner.set(row.index, inside || step);
   }
-  for (const step of steps) step.win = firstWindow(step.inner, '');
+  // Rows come one branch at a time. A conversation is read by time.
+  const byTime = (a, b) => Number(a.row.span.start_ns || 0) - Number(b.row.span.start_ns || 0);
+  steps.sort(byTime);
+  for (const step of steps) {
+    step.inner.sort(byTime);
+    step.win = firstWindow(step.inner, '');
+  }
   return { steps, skipped };
 }
 
@@ -116,6 +125,7 @@ export function stepParts(role, span) {
 }
 
 export function missingText(role, span) {
+  if (span?.payload_stripped) return 'The text of this step is not available. It was deleted after its retention period, or your access leaves it out.';
   if (span?.client === 'claude-code') {
     if (role === 'user') return 'Claude Code did not send this prompt. It does only when OTEL_LOG_USER_PROMPTS=1 is set.';
     if (role === 'tool') return 'Claude Code did not send the arguments or result.';
@@ -128,20 +138,28 @@ export function stepText(role, span) {
   return stepParts(role, span).map((p) => (p.label ? `${p.label}:\n${prettyPayload(p.text)}` : p.text)).join('\n\n');
 }
 
-function renderArgs(el, text) {
-  let args = null;
-  try { args = JSON.parse(text); } catch { /* shown as text below */ }
-  if (!args || typeof args !== 'object' || Array.isArray(args)) return el('pre', { class: 'json-pre' }, plainText(text));
+export function renderArgs(el, text) {
+  let entries = null;
+  try {
+    const args = keepAsSent(text) ? null : JSON.parse(text);
+    if (args && typeof args === 'object' && !Array.isArray(args)) {
+      entries = Object.entries(args).map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value, null, 2)]);
+    }
+  } catch { /* not JSON, or nested too deeply to format */ }
+  if (!entries || entries.length > MAX_ARGS) return el('pre', { class: 'json-pre' }, plainText(text));
   // One entry per argument keeps line breaks in commands and edits readable.
-  return el('dl', { class: 'step-args' }, Object.entries(args).map(([key, value]) => [
+  return el('dl', { class: 'step-args' }, entries.map(([key, value]) => [
     el('dt', null, key),
-    el('dd', null, el('pre', { class: 'json-pre' }, plainText(typeof value === 'string' ? value : JSON.stringify(value, null, 2)))),
+    el('dd', null, el('pre', { class: 'json-pre' }, plainText(value))),
   ]));
 }
 
 function renderPart(ctx, step, part, index, model) {
   const { el } = ctx.ui;
   const key = `${step.id}|${index}`;
+  const toggle = part.as === 'closed' ? (shown) => el('button', { type: 'button', class: 'btn btn-ghost btn-sm', 'aria-expanded': String(shown), dataset: { stepToggle: key } },
+    `${shown ? 'Hide' : 'Show'} the prompt sent to the model`) : null;
+  if (toggle && !model.open.has(key)) return el('div', { class: 'step-part' }, toggle(false));
   const full = model.full.has(key);
   const clipped = !full && part.text.length > CLIP;
   // Clipped arguments are no longer valid JSON, so they are shown as text.
@@ -157,13 +175,7 @@ function renderPart(ctx, step, part, index, model) {
   const more = clipped
     ? el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { stepFull: key } }, `Show all ${part.text.length.toLocaleString()} characters`)
     : null;
-  if (part.as === 'closed') {
-    const shown = model.open.has(key);
-    return el('div', { class: 'step-part' },
-      el('button', { type: 'button', class: 'btn btn-ghost btn-sm', 'aria-expanded': String(shown), dataset: { stepToggle: key } },
-        `${shown ? 'Hide' : 'Show'} the prompt sent to the model`),
-      shown ? [body, more] : null);
-  }
+  if (toggle) return el('div', { class: 'step-part' }, toggle(true), body, more);
   return el('div', { class: 'step-part' }, part.label ? el('div', { class: 'inspector-label' }, part.label) : null, body, more);
 }
 

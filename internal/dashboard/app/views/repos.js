@@ -26,6 +26,7 @@ function createViewState() {
     showAddRepo: false,
     showMountLocal: false,
     removingRepo: '',
+    removeOptions: {}, // what is checked in the open confirmation, by field
     repoActionFeedback: null, // { tone, text }
     // Auto Reviews UI state
     showTriggerReview: false,
@@ -103,11 +104,11 @@ function registerDisposer(fn) {
 function flushDisposers() {
   if (!state) return;
   // Blur whatever is focused inside bodyEl before removing focusout listeners, so
-  // shell editPauseDepth decrements cleanly. A form's buttons count too. A table's
-  // scroll area is never in a form, and keeps its focus across the redraw.
+  // shell editPauseDepth decrements cleanly. A form's buttons count too. The tables
+  // are never in a form, and the redraw gives their focus back.
   try {
     const active = typeof document !== 'undefined' ? document.activeElement : null;
-    if (active && !active.classList?.contains('table-wrap') && state.bodyEl && state.bodyEl.contains?.(active) && typeof active.blur === 'function') {
+    if (active && active !== state.bodyEl && !active.closest?.('.table-wrap') && state.bodyEl && state.bodyEl.contains?.(active) && typeof active.blur === 'function') {
       active.blur();
     }
   } catch {}
@@ -626,12 +627,13 @@ function renderRepositoriesSubview(ctx) {
           title: adminOK ? 'Remove repository' : ADMIN_DISABLED_TIP,
           onClick: () => {
             state.removingRepo = state.removingRepo === name ? '' : name;
+            state.removeOptions = {};
             renderRepositoriesSubview(ctx);
           },
         }, 'Remove'),
       );
 
-      rows.push(el('tr', null,
+      rows.push(el('tr', { dataset: { row: name } },
         el('td', null,
           el('div', { class: 'repos-name-cell' },
             statusDot(healthTone(r.health)),
@@ -672,9 +674,13 @@ function renderRepositoriesSubview(ctx) {
       ));
 
       if (state.removingRepo === name) {
-        const forceCb = el('input', { type: 'checkbox', dataset: { field: 'force' } });
-        const deleteDataCb = el('input', { type: 'checkbox', dataset: { field: 'delete_data' } });
-        rows.push(el('tr', { class: 'remove-confirm-row' },
+        const options = state.removeOptions;
+        const [forceCb, deleteDataCb] = ['force', 'delete_data'].map((field) => {
+          const box = el('input', { type: 'checkbox', dataset: { field, repo: name }, onChange: () => { options[field] = box.checked; } });
+          box.checked = Boolean(options[field]);
+          return box;
+        });
+        rows.push(el('tr', { class: 'remove-confirm-row', dataset: { row: `remove ${name}` } },
           el('td', { colspan: '6' },
             el('div', { class: 'remove-confirm-bar' },
               el('span', null, `Remove ${name}?`),
@@ -713,6 +719,7 @@ function renderRepositoriesSubview(ctx) {
               el('button', {
                 type: 'button',
                 class: 'btn btn-ghost btn-sm',
+                dataset: { action: 'cancel-remove', repo: name },
                 onClick: () => { state.removingRepo = ''; renderRepositoriesSubview(ctx); },
               }, 'Cancel'),
             ),
@@ -1071,7 +1078,7 @@ function renderAutoReviewsSubview(ctx) {
       const tokSub = [];
       if (Number(r.cache_read_tokens || 0) > 0) tokSub.push(`cache ${fmtTokens(r.cache_read_tokens)}`);
       if (Number(r.reasoning_tokens || 0) > 0) tokSub.push(`rsn ${fmtTokens(r.reasoning_tokens)}`);
-      return el('tr', null,
+      return el('tr', { dataset: { row: r.id } },
         el('td', null,
           safeGitHubPRLink(el, r.repo, r.pr_number),
           r.pr_title ? el('div', { class: 'muted repos-subline' }, r.pr_title) : null,
