@@ -104,6 +104,26 @@ func buildTraceStoreTreeDBOptions(profile treedb.Profile, dbDir string, opts Tra
 	tdbOpts := treedb.OptionsForSemantic(profile, dbDir)
 	tdbOpts.IndexOuterLeavesInValueLog = true
 	tdbOpts.ValueLog.PointerThreshold = 512
+	tdbOpts.LeafPageReadCacheEntries = DefaultLeafPageReadCacheEntries
+	if opts.LeafPageReadCacheEntries != 0 {
+		tdbOpts.LeafPageReadCacheEntries = opts.LeafPageReadCacheEntries
+	}
+	tdbOpts.ValueLog.GroupedFrameCacheEntries = DefaultGroupedFrameCacheEntries
+	if opts.GroupedFrameCacheEntries != 0 {
+		tdbOpts.ValueLog.GroupedFrameCacheEntries = opts.GroupedFrameCacheEntries
+	}
+	tdbOpts.ValueLog.GroupedFrameCacheMaxBytes = DefaultGroupedFrameCacheMaxBytes
+	if opts.GroupedFrameCacheMaxBytes != 0 {
+		tdbOpts.ValueLog.GroupedFrameCacheMaxBytes = opts.GroupedFrameCacheMaxBytes
+	}
+	if opts.NotifyError != nil {
+		notify := opts.NotifyError
+		tdbOpts.NotifyError = func(err error) {
+			if err != nil {
+				notify(err)
+			}
+		}
+	}
 	if opts.EnableBM25 && opts.PayloadCipher == nil {
 		tdbOpts.FlushThreshold = 8 << 20
 	}

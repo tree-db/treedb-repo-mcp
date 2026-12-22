@@ -208,6 +208,7 @@ type Daemon struct {
 	runtime         *daemonRuntime
 	ghClient        *ingest.GitHubClient
 	logf            func(format string, args ...any)
+	enablePprof     bool
 	syncRepoFn      func(context.Context, *store.Store, ingest.RepoSyncOptions) (ingest.RepoSyncStats, error)
 	syncRepoPathsFn func(context.Context, *store.Store, []string, ingest.RepoSyncOptions) (ingest.RepoSyncStats, error)
 	syncGitHubFn    func(context.Context, *store.Store, *ingest.GitHubClient, bool, ingest.GitHubSyncOptions) (ingest.GitHubSyncStats, error)
@@ -272,6 +273,12 @@ type Options struct {
 	GitHubClient    *ingest.GitHubClient
 	Logf            func(format string, args ...any)
 	DisableTracesDB bool
+	// EnablePprof registers opt-in loopback-only /debug/pprof/ handlers on the
+	// daemon HTTP mux. Non-loopback and reverse-proxied requests return 403.
+	EnablePprof bool
+	// EnablePprofExplicit makes EnablePprof take precedence over
+	// RegistryConfig.EnablePprof even when false (e.g. --pprof=false).
+	EnablePprofExplicit bool
 	// MaintainSem optionally limits concurrent maintenance/compaction across
 	// multiple Daemon instances in a MultiDaemon process. Lock order is always
 	// maintainSem -> syncMu -> stateMu.
@@ -340,6 +347,7 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 		},
 		ghClient:          ghClient,
 		logf:              logf,
+		enablePprof:       opts.EnablePprof,
 		syncRepoFn:        ingest.SyncRepo,
 		maintainSem:       opts.MaintainSem,
 		reopenCooldown:    defaultReopenCooldown,
@@ -547,6 +555,13 @@ func openDaemonStore(cfg config.Config, readOnly bool) (*store.Store, error) {
 func (d *Daemon) openStore(cfg config.Config, readOnly bool) (*store.Store, error) {
 	if d != nil && d.openStoreFn != nil {
 		return d.openStoreFn(cfg, readOnly)
+	}
+	if !readOnly && d != nil {
+		return store.OpenForDaemonWithOptions(cfg, store.DaemonOpenOptions{
+			NotifyError: func(err error) {
+				d.logf("[treedb] background error: %v", err)
+			},
+		})
 	}
 	return openDaemonStore(cfg, readOnly)
 }
@@ -2110,6 +2125,10 @@ func (d *Daemon) ServeWithReady(ctx context.Context, mcpHandler http.Handler, on
 	})
 	mux.HandleFunc("/cli/query", d.handleCLIQuery)
 	mux.HandleFunc("/cli/graph", d.handleCLIGraph)
+	if d.enablePprof {
+		registerLoopbackPprofHandlers(mux)
+		d.logf("[daemon] loopback-only pprof enabled at /debug/pprof/ (non-loopback and proxied requests rejected with 403)")
+	}
 	if d.cfg.EnableESCompat {
 		esHandler := escompat.NewHandler(escompat.Options{
 			Config:        d.cfg,

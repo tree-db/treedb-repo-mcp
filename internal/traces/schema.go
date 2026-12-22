@@ -52,20 +52,34 @@ type PayloadCipher interface {
 	Decrypt(ctx context.Context, aad, ciphertext []byte) ([]byte, error)
 }
 
+const (
+	// DefaultLeafPageReadCacheEntries, DefaultGroupedFrameCacheEntries, and
+	// DefaultGroupedFrameCacheMaxBytes bound traces-db native TreeDB caches
+	// (~32 MiB leaf + 16 MiB grouped-frame = ~48 MiB ceiling) instead of
+	// inheriting OptionsForSemantic's 65536 / 8192 / 128 MiB (~393 MiB) defaults.
+	DefaultLeafPageReadCacheEntries  = 8192
+	DefaultGroupedFrameCacheEntries  = 1024
+	DefaultGroupedFrameCacheMaxBytes = int64(16 << 20)
+)
+
 // TraceStoreOptions configures TraceStore payload limits, TTL retention tiers,
 // optional payload encryption, columnar sidecars, and opt-in BM25 text indexing.
 type TraceStoreOptions struct {
-	MaxPayloadBytes   int                      // default 256 KiB
-	RawPayloadTTL     time.Duration            // default 14d
-	MetadataTTL       time.Duration            // default 90d
-	PayloadCipher     PayloadCipher            // default nil (plaintext fast path)
-	PayloadEncAlg     string                   // algorithm label recorded when PayloadCipher != nil (default "aead")
-	PayloadKeyID      string                   // key identifier recorded when PayloadCipher != nil
-	EncryptionKeyRing treedb.EncryptionKeyRing // optional Tier-3 compress-then-encrypt AEAD frame cipher keyring
-	EnableEngineRLS   bool                     // enable native TreeDB engine-level Row-Level Security on spans (tenant_id)
-	DisableColumnar   bool                     // opt-out of typed_column_part columnar sidecars (default false = enabled)
-	EnableBM25        bool                     // opt-in TreeDB text_v2 BM25 index on input_text, output_text, error_message (ignored when PayloadCipher != nil)
-	AutoFlushBytes    int64                    // unflushed span JSON bytes before auto-flush+checkpoint (0 = default 8 MiB w/ BM25 or 32 MiB; < 0 disables)
+	MaxPayloadBytes           int                      // default 256 KiB
+	RawPayloadTTL             time.Duration            // default 14d
+	MetadataTTL               time.Duration            // default 90d
+	PayloadCipher             PayloadCipher            // default nil (plaintext fast path)
+	PayloadEncAlg             string                   // algorithm label recorded when PayloadCipher != nil (default "aead")
+	PayloadKeyID              string                   // key identifier recorded when PayloadCipher != nil
+	EncryptionKeyRing         treedb.EncryptionKeyRing // optional Tier-3 compress-then-encrypt AEAD frame cipher keyring
+	EnableEngineRLS           bool                     // enable native TreeDB engine-level Row-Level Security on spans (tenant_id)
+	DisableColumnar           bool                     // opt-out of typed_column_part columnar sidecars (default false = enabled)
+	EnableBM25                bool                     // opt-in TreeDB text_v2 BM25 index on input_text, output_text, error_message (ignored when PayloadCipher != nil)
+	AutoFlushBytes            int64                    // unflushed span JSON bytes before auto-flush+checkpoint (0 = default 8 MiB w/ BM25 or 32 MiB; < 0 disables)
+	LeafPageReadCacheEntries  int                      // 0 = DefaultLeafPageReadCacheEntries (8192); <0 disables; >0 sets exact entry count
+	GroupedFrameCacheEntries  int                      // 0 = DefaultGroupedFrameCacheEntries (1024); <0 disables; >0 sets exact entry count
+	GroupedFrameCacheMaxBytes int64                    // 0 = DefaultGroupedFrameCacheMaxBytes (16 MiB); <0 disables; >0 sets exact byte budget
+	NotifyError               func(error)              // optional callback invoked on asynchronous TreeDB background errors
 }
 
 func (o TraceStoreOptions) withDefaults() TraceStoreOptions {

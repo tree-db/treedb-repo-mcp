@@ -949,6 +949,7 @@ func runDaemon(args []string) error {
 	skipInitialSync := fs.Bool("skip-initial-sync", false, "Do not run initial incremental sync before opening MCP listeners")
 	httpBestEffort := fs.Bool("http-best-effort", false, "Keep running on Unix socket if --http bind fails (used by stdio auto-start)")
 	disableTracesDB := fs.Bool("disable-traces-db", false, "Disable the dedicated traces-db TraceStore in multi-repo daemon mode")
+	enablePprof := fs.Bool("pprof", envBool("TREEDB_MCP_PPROF", false), "Enable opt-in loopback-only /debug/pprof/ endpoint (non-loopback and proxied requests rejected with 403; env: TREEDB_MCP_PPROF=1)")
 	codeOnly := fs.Bool("code-only", false, "Alias for --profile=code (expose only core code navigation MCP tools)")
 	profileFlag := fs.String("profile", "", "MCP tool profile: full (default), code, docs, or review")
 	_ = fs.Parse(args)
@@ -978,6 +979,7 @@ func runDaemon(args []string) error {
 		}
 		explicit := collectExplicitFlags(fs)
 		otlpExplicit := explicit["otlp-http"] || strings.TrimSpace(os.Getenv("TREEDB_OTLP_HTTP")) != ""
+		pprofExplicit := explicit["pprof"] || strings.TrimSpace(os.Getenv("TREEDB_MCP_PPROF")) != ""
 		otlpCfg := daemon.OTLPConfig{
 			Enabled:                 cf.otlpHTTP,
 			Explicit:                otlpExplicit,
@@ -989,7 +991,7 @@ func runDaemon(args []string) error {
 		}
 		ctx, cancel := signalContext()
 		defer cancel()
-		return runMultiDaemon(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *skipInitialSync, *httpBestEffort, *disableTracesDB, profile, otlpCfg)
+		return runMultiDaemon(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *skipInitialSync, *httpBestEffort, *disableTracesDB, *enablePprof, pprofExplicit, profile, otlpCfg)
 	}
 	if secFlags.encryptAtRest || strings.TrimSpace(secFlags.encryptKeyFile) != "" || strings.TrimSpace(secFlags.encryptKeyEnv) != "" || secFlags.tracesEngineRLS {
 		return errors.New("--encrypt-at-rest and --traces-engine-rls require multi-repo daemon mode (--config)")
@@ -1002,12 +1004,16 @@ func runDaemon(args []string) error {
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	st, err := store.OpenForDaemon(cfg)
+	st, err := store.OpenForDaemonWithOptions(cfg, store.DaemonOpenOptions{
+		NotifyError: func(err error) {
+			log.Printf("[daemon] treedb background error: %v", err)
+		},
+	})
 	if err != nil {
 		return err
 	}
 
-	d, err := daemon.New(st, daemon.Options{Logf: log.Printf})
+	d, err := daemon.New(st, daemon.Options{Logf: log.Printf, EnablePprof: *enablePprof})
 	if err != nil {
 		_ = st.Close()
 		return err

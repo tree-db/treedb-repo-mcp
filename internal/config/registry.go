@@ -116,6 +116,7 @@ type RegistryConfig struct {
 	TracesDBDir              string            `json:"traces_db_dir,omitempty"`
 	DisableTracesDB          bool              `json:"disable_traces_db,omitempty"`
 	OTLPHTTP                 bool              `json:"otlp_http,omitempty"`
+	EnablePprof              bool              `json:"enable_pprof,omitempty"`
 	AllowRepoAdmin           bool              `json:"allow_repo_admin,omitempty"`
 	RepoIdleTTL              string            `json:"repo_idle_ttl,omitempty"`
 	MaxManagedRepos          int               `json:"max_managed_repos,omitempty"`
@@ -226,36 +227,39 @@ func isSafeGitHubSlugPart(part string) bool {
 
 // RepoSettings holds per-repo or default overrides for indexing/polling behavior.
 type RepoSettings struct {
-	DisableGitHub        *bool            `json:"disable_github,omitempty"`
-	DisableWatch         *bool            `json:"disable_watch,omitempty"`
-	GitPollInterval      string           `json:"git_poll_interval,omitempty"`
-	GitRemote            string           `json:"git_remote,omitempty"`
-	GitBranch            string           `json:"git_branch,omitempty"`
-	GitHubPollInterval   string           `json:"github_poll_interval,omitempty"`
-	WatchDebounce        string           `json:"watch_debounce,omitempty"`
-	MaintainInterval     string           `json:"maintain_interval,omitempty"`
-	MaxFileBytes         int64            `json:"max_file_bytes,omitempty"`
-	ChunkSizeRunes       int              `json:"chunk_size_runes,omitempty"`
-	ChunkOverlapRunes    int              `json:"chunk_overlap_runes,omitempty"`
-	IncludeExtensions    []string         `json:"include_extensions,omitempty"`
-	ExcludeExtensions    []string         `json:"exclude_extensions,omitempty"`
-	BotLogins            []string         `json:"bot_logins,omitempty"`
-	DurabilityProfile    string           `json:"durability_profile,omitempty"`
-	SourceKind           string           `json:"source_kind,omitempty"`
-	IndexPDFs            *bool            `json:"index_pdfs,omitempty"`
-	IndexRichDocs        *bool            `json:"index_rich_docs,omitempty"`
-	MaxDocBytes          int64            `json:"max_doc_bytes,omitempty"`
-	PDFExtractor         string           `json:"pdf_extractor,omitempty"`
-	PDFOCR               string           `json:"pdf_ocr,omitempty"`
-	PDFOCRCmd            string           `json:"pdf_ocr_cmd,omitempty"`
-	PDFOCRConcurrency    int              `json:"pdf_ocr_concurrency,omitempty"`
-	PDFOCRMaxPages       int              `json:"pdf_ocr_max_pages,omitempty"`
-	PDFOCRTimeout        string           `json:"pdf_ocr_timeout,omitempty"`
-	PDFMaxPages          int              `json:"pdf_max_pages,omitempty"`
-	PDFMaxExtractedBytes int64            `json:"pdf_max_extracted_bytes,omitempty"`
-	PDFChunkSizeRunes    int              `json:"pdf_chunk_size_runes,omitempty"`
-	PDFChunkOverlapRunes int              `json:"pdf_chunk_overlap_runes,omitempty"`
-	Embedding            *EmbeddingConfig `json:"embedding,omitempty"`
+	DisableGitHub             *bool            `json:"disable_github,omitempty"`
+	DisableWatch              *bool            `json:"disable_watch,omitempty"`
+	GitPollInterval           string           `json:"git_poll_interval,omitempty"`
+	GitRemote                 string           `json:"git_remote,omitempty"`
+	GitBranch                 string           `json:"git_branch,omitempty"`
+	GitHubPollInterval        string           `json:"github_poll_interval,omitempty"`
+	WatchDebounce             string           `json:"watch_debounce,omitempty"`
+	MaintainInterval          string           `json:"maintain_interval,omitempty"`
+	MaxFileBytes              int64            `json:"max_file_bytes,omitempty"`
+	ChunkSizeRunes            int              `json:"chunk_size_runes,omitempty"`
+	ChunkOverlapRunes         int              `json:"chunk_overlap_runes,omitempty"`
+	IncludeExtensions         []string         `json:"include_extensions,omitempty"`
+	ExcludeExtensions         []string         `json:"exclude_extensions,omitempty"`
+	BotLogins                 []string         `json:"bot_logins,omitempty"`
+	DurabilityProfile         string           `json:"durability_profile,omitempty"`
+	SourceKind                string           `json:"source_kind,omitempty"`
+	IndexPDFs                 *bool            `json:"index_pdfs,omitempty"`
+	IndexRichDocs             *bool            `json:"index_rich_docs,omitempty"`
+	MaxDocBytes               int64            `json:"max_doc_bytes,omitempty"`
+	PDFExtractor              string           `json:"pdf_extractor,omitempty"`
+	PDFOCR                    string           `json:"pdf_ocr,omitempty"`
+	PDFOCRCmd                 string           `json:"pdf_ocr_cmd,omitempty"`
+	PDFOCRConcurrency         int              `json:"pdf_ocr_concurrency,omitempty"`
+	PDFOCRMaxPages            int              `json:"pdf_ocr_max_pages,omitempty"`
+	PDFOCRTimeout             string           `json:"pdf_ocr_timeout,omitempty"`
+	PDFMaxPages               int              `json:"pdf_max_pages,omitempty"`
+	PDFMaxExtractedBytes      int64            `json:"pdf_max_extracted_bytes,omitempty"`
+	PDFChunkSizeRunes         int              `json:"pdf_chunk_size_runes,omitempty"`
+	PDFChunkOverlapRunes      int              `json:"pdf_chunk_overlap_runes,omitempty"`
+	LeafPageReadCacheEntries  int              `json:"leaf_page_read_cache_entries,omitempty"`
+	GroupedFrameCacheEntries  int              `json:"grouped_frame_cache_entries,omitempty"`
+	GroupedFrameCacheMaxBytes int64            `json:"grouped_frame_cache_max_bytes,omitempty"`
+	Embedding                 *EmbeddingConfig `json:"embedding,omitempty"`
 }
 
 // RepoEntry registers one repository inside a RegistryConfig.
@@ -487,6 +491,12 @@ func decodeRepoSettingsField(s *RepoSettings, key, val []byte, dt jsonparser.Val
 		s.PDFChunkSizeRunes, err = jsoncodec.Int(val, dt)
 	case "pdf_chunk_overlap_runes":
 		s.PDFChunkOverlapRunes, err = jsoncodec.Int(val, dt)
+	case "leaf_page_read_cache_entries":
+		s.LeafPageReadCacheEntries, err = jsoncodec.Int(val, dt)
+	case "grouped_frame_cache_entries":
+		s.GroupedFrameCacheEntries, err = jsoncodec.Int(val, dt)
+	case "grouped_frame_cache_max_bytes":
+		s.GroupedFrameCacheMaxBytes, err = jsoncodec.Int64(val, dt)
 	case "embedding":
 		if dt == jsonparser.Null {
 			s.Embedding = nil
@@ -562,6 +572,8 @@ func decodeRegistryConfigJSON(raw []byte, reg *RegistryConfig) error {
 			reg.DisableTracesDB, err = jsoncodec.Bool(val, dt)
 		case "otlp_http":
 			reg.OTLPHTTP, err = jsoncodec.Bool(val, dt)
+		case "enable_pprof":
+			reg.EnablePprof, err = jsoncodec.Bool(val, dt)
 		case "allow_repo_admin":
 			reg.AllowRepoAdmin, err = jsoncodec.Bool(val, dt)
 		case "repo_idle_ttl":
@@ -1022,6 +1034,15 @@ func applyRepoSettings(cfg *Config, s RepoSettings) error {
 	if s.PDFChunkOverlapRunes > 0 {
 		cfg.PDFChunkOverlapRunes = s.PDFChunkOverlapRunes
 	}
+	if s.LeafPageReadCacheEntries != 0 {
+		cfg.LeafPageReadCacheEntries = s.LeafPageReadCacheEntries
+	}
+	if s.GroupedFrameCacheEntries != 0 {
+		cfg.GroupedFrameCacheEntries = s.GroupedFrameCacheEntries
+	}
+	if s.GroupedFrameCacheMaxBytes != 0 {
+		cfg.GroupedFrameCacheMaxBytes = s.GroupedFrameCacheMaxBytes
+	}
 	if s.Embedding != nil {
 		cfg.Embedding = cloneEmbeddingConfig(*s.Embedding)
 	}
@@ -1478,6 +1499,12 @@ func setRootTOMLKey(reg *RegistryConfig, key, valRaw string) error {
 			return fmt.Errorf("otlp_http: %w", err)
 		}
 		reg.OTLPHTTP = v
+	case "enable_pprof":
+		v, err := parseTOMLBool(valRaw)
+		if err != nil {
+			return fmt.Errorf("enable_pprof: %w", err)
+		}
+		reg.EnablePprof = v
 	case "allow_repo_admin":
 		v, err := parseTOMLBool(valRaw)
 		if err != nil {
@@ -1752,6 +1779,24 @@ func setSettingsTOMLKey(s *RepoSettings, key, valRaw string) error {
 			return fmt.Errorf("%s: %w", key, err)
 		}
 		s.PDFChunkOverlapRunes = int(v)
+	case "leaf_page_read_cache_entries":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.LeafPageReadCacheEntries = int(v)
+	case "grouped_frame_cache_entries":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.GroupedFrameCacheEntries = int(v)
+	case "grouped_frame_cache_max_bytes":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		s.GroupedFrameCacheMaxBytes = v
 	default:
 		return fmt.Errorf("unknown key %q", key)
 	}
@@ -2043,6 +2088,9 @@ func FormatRegistryTOML(reg RegistryConfig) string {
 	if reg.OTLPHTTP {
 		fmt.Fprintf(&b, "otlp_http = true\n")
 	}
+	if reg.EnablePprof {
+		fmt.Fprintf(&b, "enable_pprof = true\n")
+	}
 	if reg.AllowRepoAdmin {
 		fmt.Fprintf(&b, "allow_repo_admin = true\n")
 	}
@@ -2159,6 +2207,9 @@ func hasAnySettings(s RepoSettings) bool {
 		s.PDFMaxExtractedBytes > 0 ||
 		s.PDFChunkSizeRunes > 0 ||
 		s.PDFChunkOverlapRunes > 0 ||
+		s.LeafPageReadCacheEntries != 0 ||
+		s.GroupedFrameCacheEntries != 0 ||
+		s.GroupedFrameCacheMaxBytes != 0 ||
 		s.Embedding != nil
 }
 
@@ -2249,6 +2300,15 @@ func writeSettingsTOML(b *strings.Builder, s RepoSettings) {
 	}
 	if s.PDFChunkOverlapRunes > 0 {
 		fmt.Fprintf(b, "pdf_chunk_overlap_runes = %d\n", s.PDFChunkOverlapRunes)
+	}
+	if s.LeafPageReadCacheEntries != 0 {
+		fmt.Fprintf(b, "leaf_page_read_cache_entries = %d\n", s.LeafPageReadCacheEntries)
+	}
+	if s.GroupedFrameCacheEntries != 0 {
+		fmt.Fprintf(b, "grouped_frame_cache_entries = %d\n", s.GroupedFrameCacheEntries)
+	}
+	if s.GroupedFrameCacheMaxBytes != 0 {
+		fmt.Fprintf(b, "grouped_frame_cache_max_bytes = %d\n", s.GroupedFrameCacheMaxBytes)
 	}
 }
 

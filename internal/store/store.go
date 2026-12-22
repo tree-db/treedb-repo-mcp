@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -65,6 +66,21 @@ const (
 	// tombstoned in online_delta at which incremental maintenance triggers a
 	// full column_graph HNSW rebuild.
 	OnlineDeltaRebuildMinTombstoneRatio = 0.15
+
+	// DefaultLeafPageReadCacheEntries, DefaultGroupedFrameCacheEntries, and
+	// DefaultGroupedFrameCacheMaxBytes bound per-store TreeDB native caches
+	// (~32 MiB leaf + 16 MiB grouped-frame = ~48 MiB ceiling per repo, down from
+	// ~216 MiB so multi-repo daemons stay well within host RSS budgets).
+	DefaultLeafPageReadCacheEntries  = 8192
+	DefaultGroupedFrameCacheEntries  = 1024
+	DefaultGroupedFrameCacheMaxBytes = int64(16 << 20)
+
+	// ColdLeafPageReadCacheEntries, ColdGroupedFrameCacheEntries, and
+	// ColdGroupedFrameCacheMaxBytes further bound native caches for unpinned/cold
+	// repositories in multi-repo daemon mode (~8 MiB leaf + 8 MiB frame = ~16 MiB).
+	ColdLeafPageReadCacheEntries  = 2048
+	ColdGroupedFrameCacheEntries  = 256
+	ColdGroupedFrameCacheMaxBytes = int64(8 << 20)
 )
 
 // ErrEmbeddingBackfillPending indicates a scope has been indexed lexically on a
@@ -216,9 +232,69 @@ type openOptions struct {
 	BackgroundIndexVacuum bool
 	MemoryOnly            bool
 	LowMemoryCache        bool
+	ColdCache             bool
 	ServerMemoryCompat    bool
+	NotifyError           func(error)
 	RemoteSegments        []treedb.RemoteValueLogSegment
 	RemoteColumnAssets    []treedb.RemoteColumnAsset
+}
+
+// DaemonOpenOptions configures optional per-store caching and background error
+// reporting when opening a Store in long-lived daemon mode.
+type DaemonOpenOptions struct {
+	// ColdCache lowers default native TreeDB read/frame caches for unpinned or
+	// infrequently accessed repositories when explicit cache overrides are unset
+	// in config.Config.
+	ColdCache bool
+	// NotifyError receives asynchronous TreeDB background errors (such as
+	// emergency leaf GC fallback timeouts). When nil, OpenForDaemonWithOptions
+	// logs them via standard log.Printf.
+	NotifyError func(error)
+}
+
+func applyStoreCacheOptions(opts *treedb.Options, cfg config.Config, bulkSync, lowMemoryCache, coldCache bool) {
+	if bulkSync {
+		opts.LeafPageReadCacheEntries = DefaultLeafPageReadCacheEntries
+		opts.ValueLog.GroupedFrameCacheEntries = 512
+		opts.ValueLog.GroupedFrameCacheMaxBytes = DefaultGroupedFrameCacheMaxBytes
+	} else if coldCache {
+		opts.LeafPageReadCacheEntries = ColdLeafPageReadCacheEntries
+		opts.ValueLog.GroupedFrameCacheEntries = ColdGroupedFrameCacheEntries
+		opts.ValueLog.GroupedFrameCacheMaxBytes = ColdGroupedFrameCacheMaxBytes
+	} else {
+		// Standard RW daemon, RO, and lowMemoryCache opens share the right-sized
+		// bounded default (~32 MiB leaf + 16 MiB grouped-frame = ~48 MiB ceiling).
+		opts.LeafPageReadCacheEntries = DefaultLeafPageReadCacheEntries
+		opts.ValueLog.GroupedFrameCacheEntries = DefaultGroupedFrameCacheEntries
+		opts.ValueLog.GroupedFrameCacheMaxBytes = DefaultGroupedFrameCacheMaxBytes
+	}
+	if cfg.LeafPageReadCacheEntries != 0 {
+		opts.LeafPageReadCacheEntries = cfg.LeafPageReadCacheEntries
+	}
+	if cfg.GroupedFrameCacheEntries != 0 {
+		opts.ValueLog.GroupedFrameCacheEntries = cfg.GroupedFrameCacheEntries
+	}
+	if cfg.GroupedFrameCacheMaxBytes != 0 {
+		opts.ValueLog.GroupedFrameCacheMaxBytes = cfg.GroupedFrameCacheMaxBytes
+	}
+}
+
+func wrapNotifyError(dbDir string, fn func(error), defaultToLog bool) func(error) {
+	if fn != nil {
+		return func(err error) {
+			if err != nil {
+				fn(err)
+			}
+		}
+	}
+	if !defaultToLog {
+		return nil
+	}
+	return func(err error) {
+		if err != nil {
+			log.Printf("[store] treedb background error (%s): %v", dbDir, err)
+		}
+	}
 }
 
 func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync, backgroundIndexVacuum, lowMemoryCache bool) treedb.Options {
@@ -231,30 +307,12 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync, backgr
 		// Maintain() -> CompactStorage, and bound read/frame cache memory.
 		opts.BackgroundIndexVacuumInterval = -1
 		opts.BackgroundStorageCompactionInterval = -1
-		opts.LeafPageReadCacheEntries = 8192
-		opts.ValueLog.GroupedFrameCacheEntries = 512
-		opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
-	} else {
-		if !backgroundIndexVacuum {
-			// Keep one-shot Open(cfg, false) callers (CLI/snapshot/import/tests)
-			// out of background index vacuuming so finite jobs stay deterministic.
-			opts.BackgroundIndexVacuumInterval = -1
-		}
-		if lowMemoryCache {
-			// Standalone agentmemory / server-memory compat processes serve focused
-			// memory graphs rather than multi-GB code indexes, so right-size native
-			// TreeDB leaf/frame caches (~32 MiB leaf + ~16 MiB frame instead of ~152 MiB + 64 MiB).
-			opts.LeafPageReadCacheEntries = 8192
-			opts.ValueLog.GroupedFrameCacheEntries = 1024
-			opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
-		} else {
-			// Keep hot text_v2 and code_graph_adj pages warm inside TreeDB's own
-			// bounded native caches.
-			opts.LeafPageReadCacheEntries = 32768
-			opts.ValueLog.GroupedFrameCacheEntries = 4096
-			opts.ValueLog.GroupedFrameCacheMaxBytes = 64 << 20
-		}
+	} else if !backgroundIndexVacuum {
+		// Keep one-shot Open(cfg, false) callers (CLI/snapshot/import/tests)
+		// out of background index vacuuming so finite jobs stay deterministic.
+		opts.BackgroundIndexVacuumInterval = -1
 	}
+	applyStoreCacheOptions(&opts, config.Config{}, bulkSync, lowMemoryCache, false)
 	return opts
 }
 
@@ -280,7 +338,18 @@ func OpenForMemory(cfg config.Config, readOnly bool, serverMemoryCompat bool) (*
 // OpenForDaemon opens (or initializes) the TreeDB store in long-lived daemon
 // read-write serving mode with conservative background index vacuuming enabled.
 func OpenForDaemon(cfg config.Config) (*Store, error) {
-	return openWithOptions(cfg, openOptions{BackgroundIndexVacuum: true})
+	return OpenForDaemonWithOptions(cfg, DaemonOpenOptions{})
+}
+
+// OpenForDaemonWithOptions opens (or initializes) the TreeDB store in
+// long-lived daemon read-write serving mode with optional cold-repo cache
+// sizing and background error notification logging.
+func OpenForDaemonWithOptions(cfg config.Config, opts DaemonOpenOptions) (*Store, error) {
+	return openWithOptions(cfg, openOptions{
+		BackgroundIndexVacuum: true,
+		ColdCache:             opts.ColdCache,
+		NotifyError:           opts.NotifyError,
+	})
 }
 
 // OpenReadOnlyWithRemoteSegments opens the TreeDB store in read-only mode using
@@ -329,18 +398,12 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 	var err error
 	if readOnly {
 		opts := treedb.Options{
-			Dir:                      dbDir,
-			ReadOnly:                 true,
-			DisableBackgroundPrune:   true,
-			LeafPageReadCacheEntries: 32768,
+			Dir:                    dbDir,
+			ReadOnly:               true,
+			DisableBackgroundPrune: true,
+			NotifyError:            wrapNotifyError(dbDir, openOpts.NotifyError, false),
 		}
-		opts.ValueLog.GroupedFrameCacheEntries = 8192
-		opts.ValueLog.GroupedFrameCacheMaxBytes = 128 << 20
-		if openOpts.LowMemoryCache {
-			opts.LeafPageReadCacheEntries = 8192
-			opts.ValueLog.GroupedFrameCacheEntries = 1024
-			opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
-		}
+		applyStoreCacheOptions(&opts, cfg, false, openOpts.LowMemoryCache, openOpts.ColdCache)
 		if len(openOpts.RemoteSegments) > 0 {
 			opts.ValueLog.RemoteSegments = append([]treedb.RemoteValueLogSegment(nil), openOpts.RemoteSegments...)
 		}
@@ -391,6 +454,8 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 		}
 		durabilityProfile = profile
 		opts := buildRWTreeDBOptions(profile, dbDir, openOpts.BulkSync, openOpts.BackgroundIndexVacuum, openOpts.LowMemoryCache)
+		applyStoreCacheOptions(&opts, cfg, openOpts.BulkSync, openOpts.LowMemoryCache, openOpts.ColdCache)
+		opts.NotifyError = wrapNotifyError(dbDir, openOpts.NotifyError, openOpts.BackgroundIndexVacuum)
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, fmt.Errorf("open treedb %q: %w", dbDir, err)
