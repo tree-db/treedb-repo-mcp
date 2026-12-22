@@ -3,6 +3,7 @@
 
 import { costTitle, fmtCost, prettyPayload } from './telemetry-format.js';
 import { createSpanList, findSpans, hasChildren, timeWindow } from './trace-rows.js';
+import { renderTranscript } from './transcript.js';
 
 // A cost of zero that the client reported is a fact. Without a source, zero means unknown.
 export function spanCost(span) {
@@ -173,7 +174,16 @@ function renderTraceBody(ctx, model) {
           : null
       )),
     ),
-    renderTraceTools(ctx, model, selected, win),
+    el('div', { class: 'subtab-bar', role: 'tablist', 'aria-label': 'Trace views' },
+      [['timeline', 'Timeline'], ['transcript', 'Transcript']].map(([id, text]) => el('button', {
+        type: 'button',
+        role: 'tab',
+        class: 'subtab-btn',
+        'aria-selected': String(id === (model.transcript ? 'transcript' : 'timeline')),
+        dataset: { traceTab: id },
+      }, text)),
+    ),
+    model.transcript ? renderTranscript(ctx, model.transcript) : [renderTraceTools(ctx, model, selected, win),
     el('div', { class: 'trace-columns' },
       createSpanList(ctx, {
         rows: flat,
@@ -188,12 +198,13 @@ function renderTraceBody(ctx, model) {
       selected
         ? renderSpanInspector(ctx, selected, model.detail, selectedRow)
         : el('p', { class: 'muted text-xs waterfall-hint' }, 'Select a span to see its details here.'),
-    ),
+    )],
   );
 }
 
 // model: { traceId, tree, rows, loading, error, selectedSpanId, collapsed, query, zoomId,
-//   scrollTop, detail, onRetry, onKey, onKeyUp, onFind, onFindKey }
+//   scrollTop, detail, onRetry, onKey, onKeyUp, onFind, onFindKey, transcript }
+// transcript is set when that tab is open, and replaces the rows and the inspector.
 export function renderTracePanel(ctx, model) {
   const { el } = ctx.ui;
   return el('div', { class: 'panel-card waterfall-panel', 'data-waterfall-trace': model.traceId },

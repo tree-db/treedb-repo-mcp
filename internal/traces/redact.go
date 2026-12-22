@@ -229,6 +229,7 @@ func decryptSpanPayloads(ctx context.Context, cipher PayloadCipher, rec *SpanRec
 	if err := decField("attributes_json", &rec.AttributesJSON); err != nil {
 		return err
 	}
+	renameOldPrompt(rec) // the decoder could not read it before
 	return nil
 }
 
