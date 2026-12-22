@@ -39,6 +39,7 @@ type TraceStore struct {
 	columnarEnabled bool
 	bm25Enabled     bool
 	totals          hourlyTotals
+	issues          issueTimes
 
 	closeMu      sync.Mutex    // serializes Close() across async queue drain and DB teardown
 	mu           sync.RWMutex  // RLock for active operations; Lock ONLY for Close()
@@ -114,7 +115,7 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 	// Removing a block and then changing its spans is only safe across a crash
 	// when both go through one ordered log.
 	if profile == treedb.ProfileCommandWALDurable {
-		if err := ts.openTotals(); err != nil {
+		if err := errors.Join(ts.openTotals(), ts.openIssues()); err != nil {
 			_ = ts.Close()
 			return nil, err
 		}
