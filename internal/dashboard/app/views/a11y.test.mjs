@@ -43,6 +43,45 @@ test('the page has one heading, and it names each view', () => {
   assert.equal(names.at(-1), 'Traces');
 });
 
+test('a refresh keeps the focus on the same control of the same row', () => {
+  const saved = [globalThis.document, globalThis.Node];
+  class Fake {
+    constructor(tagName, dataset = {}, children = []) {
+      Object.assign(this, { tagName, dataset, children, scrollLeft: 0 });
+      for (const c of children) c.parent = this;
+    }
+    all() { return this.children.flatMap((c) => [c, ...c.all()]); }
+    querySelectorAll() { return this.all().filter((n) => n.tagName === 'BUTTON'); }
+    contains(node) { return this.all().includes(node); }
+    closest() { return this.tagName === 'TR' ? this : this.parent?.closest(); }
+    getAttribute(name) { return name === 'aria-label' && this.tagName === 'DIV' ? 'Calls' : null; }
+    focus() { document.activeElement = this; }
+  }
+  const row = (id) => new Fake('TR', {}, [new Fake('BUTTON', { tool: 'search' }), new Fake('BUTTON', { toggleEvent: id }), new Fake('BUTTON')]);
+  const table = (...ids) => new Fake('DIV', {}, ids.map(row));
+  globalThis.Node = Fake;
+  globalThis.document = { activeElement: null };
+  try {
+    let area = table('a', 'b');
+    const box = { querySelectorAll: () => [area], replaceChildren: (next) => { area = next; } };
+    for (const control of [0, 1]) {
+      clearAndAppend(box, table('a', 'b'));
+      area.children[1].children[control].focus();
+      clearAndAppend(box, table('new', 'a', 'b'));
+      assert.equal(document.activeElement, area.children[2].children[control]);
+    }
+    // A button like it in another row would act on something else.
+    for (const [control, next, why] of [[0, ['new'], 'the row is gone'], [1, ['new'], 'the row is gone'], [2, ['a', 'b'], 'the button does not say what it acts on'], [1, ['b', 'b'], 'two rows fit']]) {
+      clearAndAppend(box, table('a', 'b'));
+      area.children[1].children[control].focus();
+      clearAndAppend(box, table(...next));
+      assert.equal(document.activeElement, area, why);
+    }
+  } finally {
+    [globalThis.document, globalThis.Node] = saved;
+  }
+});
+
 test('a refresh keeps a table scrolled and focused', () => {
   const saved = [globalThis.document, globalThis.Node];
   class Area {

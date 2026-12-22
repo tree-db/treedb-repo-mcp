@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -248,6 +249,57 @@ func TestGetTraceTurns_KeepsUnusualPairs(t *testing.T) {
 	want := "Turn 1[early d3 r1 r2 Hooks (1)[hook-end]] Session events[broken]"
 	if got := outline(mustTree(t, tree, found, err).Roots); got != want {
 		t.Fatalf("shape\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestGetTraceTurns_PairsOnlyWhatIsCertain(t *testing.T) {
+	log := func(id string, at int, event, hook, tool, decision string) SpanRecord {
+		attrs := map[string]string{"event.name": event, "prompt.id": "p"}
+		for k, v := range map[string]string{"hook_name": hook, "tool_use_id": tool, "decision": decision} {
+			if v != "" {
+				attrs[k] = v
+			}
+		}
+		return claudeLog(id, at, attrs, nil)
+	}
+	const start, done = "hook_execution_start", "hook_execution_complete"
+	for name, tc := range map[string]struct {
+		spans []SpanRecord
+		want  map[string]string // merged span -> its partner
+	}{
+		"a refusal is not the approval": {[]SpanRecord{
+			log("no", 1, "tool_decision", "", "call", "reject"), log("yes", 2, "tool_decision", "", "call", "accept"), log("result", 3, "tool_result", "", "call", ""),
+		}, map[string]string{"log-result": "log-yes"}},
+		"hooks of two calls finish in the other order": {[]SpanRecord{
+			log("a1", 1, start, "Pre", "a", ""), log("b1", 2, start, "Pre", "b", ""), log("b2", 3, done, "Pre", "b", ""), log("a2", 4, done, "Pre", "a", ""),
+		}, map[string]string{"log-a2": "log-a1", "log-b2": "log-b1"}},
+		"overlapping hooks without a call ID stay apart, later ones do not": {[]SpanRecord{
+			log("a1", 1, start, "Pre", "", ""), log("b1", 2, start, "Pre", "", ""), log("x2", 3, done, "Pre", "", ""), log("y2", 4, done, "Pre", "", ""),
+			log("c1", 5, start, "Pre", "", ""), log("c2", 6, done, "Pre", "", ""),
+		}, map[string]string{"log-c2": "log-c1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			ts := openTestTraceStore(t)
+			if _, err := ts.WriteSpans(ctx, tc.spans); err != nil {
+				t.Fatal(err)
+			}
+			tree, found, err := ts.GetTraceTurns(ctx, "sess-1", nil)
+			got := map[string]string{}
+			var walk func([]*SpanNode)
+			walk = func(nodes []*SpanNode) {
+				for _, n := range nodes {
+					if len(n.MergedSpanIDs) > 0 {
+						got[n.Span.SpanID] = n.MergedSpanIDs[0]
+					}
+					walk(n.Children)
+				}
+			}
+			walk(mustTree(t, tree, found, err).Roots)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

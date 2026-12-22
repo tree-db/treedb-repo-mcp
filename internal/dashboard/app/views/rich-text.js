@@ -75,7 +75,8 @@ export function renderInline(el, text) {
   return out;
 }
 
-const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([\w+#.-]{0,30})/;
+// A line with more backticks after the first ones is inline code, not a fence.
+const FENCE = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})\s*([\w+#.-]{0,30})/;
 const BULLET = /^( {0,12})(?:[-*+]|(\d{1,9})[.)])\s+(.*)$/;
 const startsBlock = (line) => !line.trim() || FENCE.test(line) || BULLET.test(line) || /^(?:#{1,6}\s|>|\|)/.test(line);
 

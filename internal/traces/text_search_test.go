@@ -95,6 +95,13 @@ func TestListTraces_TextSearchCoversAllTime(t *testing.T) {
 		scoped.Search.Indexed || scoped.Search.SinceNs != 0 || scoped.Search.OlderUntil != "" {
 		t.Fatalf("scoped search: %+v err=%v", scoped, err)
 	}
+	// Whether a word is rare among all callers must make no difference either.
+	for _, word := range []string{"rareword", "commonword"} {
+		res, err := ts.ListTraces(ctx, ListTracesQuery{Query: word, Scope: &SecurityContext{TenantID: "tenant-a"}})
+		if err != nil || res.Search.Indexed || res.Search.RecentSpans == 0 || (word == "rareword") != (len(res.Traces) == 0) {
+			t.Fatalf("scoped %q: %d traces, %+v err=%v", word, len(res.Traces), res.Search, err)
+		}
+	}
 	// Payload text is neither searched nor quoted for a redacted caller.
 	redacted, err := ts.ListTraces(ctx, ListTracesQuery{Query: "commonword", Scope: &SecurityContext{RedactPayloads: true}, Snippets: true})
 	if err != nil || len(redacted.Traces) != 0 || redacted.Search.Indexed {
@@ -166,6 +173,26 @@ func TestListTraces_TextSearchCrowdedTimes(t *testing.T) {
 	res, err := ts.ListTraces(ctx, ListTracesQuery{Query: "crowdword", Client: "pi"})
 	if err != nil || len(res.Traces) != 1 || res.Traces[0].TraceID != "args" {
 		t.Fatalf("a match in tool arguments must still be found: %+v err=%v", res, err)
+	}
+}
+
+func TestSearchInfoOlderPage(t *testing.T) {
+	all := []TraceSummary{{TraceID: "a", LatestStartNs: 90}, {TraceID: "b", LatestStartNs: 90}, {TraceID: "c", LatestStartNs: 40}}
+	for _, tc := range []struct {
+		next         int
+		sinceNs      int64
+		until, after string
+	}{
+		{1, 50, searchCursor(90), "a"}, // the next trace starts at the same instant
+		{2, 0, searchCursor(40), ""},   // everything was searched
+		{2, 50, searchCursor(49), ""},  // the next trace is older than what the index covered
+		{3, 50, searchCursor(49), ""},
+		{3, 0, "", ""},
+	} {
+		info := TraceSearchInfo{SinceNs: tc.sinceNs}
+		if info.setOlder(all, tc.next); info.OlderUntil != tc.until || info.OlderAfter != tc.after {
+			t.Errorf("next=%d since=%d: until=%q after=%q", tc.next, tc.sinceNs, info.OlderUntil, info.OlderAfter)
+		}
 	}
 }
 

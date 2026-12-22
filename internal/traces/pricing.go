@@ -1,7 +1,6 @@
 package traces
 
 import (
-	"cmp"
 	"strconv"
 	"strings"
 	"time"
@@ -109,10 +108,16 @@ func estimateCost(sp *SpanRecord) (float64, bool) {
 	if !ok || strings.EqualFold(attrs.speed, "fast") {
 		return 0, false
 	}
-	switch strings.ToLower(cmp.Or(attrs.servedTier, attrs.tier, attrs.askedTier)) {
-	case "", "default", "standard":
-	default:
-		return 0, false // "auto" too: the client does not know which tier it got
+	tiers := []string{attrs.servedTier}
+	if attrs.servedTier == "" {
+		tiers = []string{attrs.tier, attrs.askedTier}
+	}
+	for _, tier := range tiers {
+		switch strings.ToLower(tier) {
+		case "", "default", "standard":
+		default:
+			return 0, false // "auto" too: the client does not know which tier it got
+		}
 	}
 
 	fresh, read, written, writtenLong := sp.InputTokens, sp.CacheReadTokens, sp.CacheCreateTokens, int64(0)

@@ -50,6 +50,22 @@ type TraceSearchInfo struct {
 	RecentSpans int `json:"recent_spans,omitempty"`
 }
 
+// setOlder says where the next page starts. next is the index in all of the first
+// trace that did not fit on this page.
+func (info *TraceSearchInfo) setOlder(all []TraceSummary, next int) {
+	switch {
+	case next < len(all) && all[next].LatestStartNs >= info.SinceNs:
+		info.OlderUntil = searchCursor(all[next].LatestStartNs)
+		if last := &all[next-1]; last.LatestStartNs == all[next].LatestStartNs {
+			info.OlderAfter = last.TraceID
+		}
+	case info.SinceNs > 0:
+		// Matches found without the index can be older than this. Going on from one
+		// of them would skip a period that the index has not covered.
+		info.OlderUntil = searchCursor(info.SinceNs - 1)
+	}
+}
+
 func searchCursor(untilNs int64) string {
 	return time.Unix(0, untilNs).UTC().Format(time.RFC3339Nano)
 }
@@ -68,6 +84,11 @@ func (s *TraceStore) searchIndexedSpans(ctx context.Context, rawQuery string, f 
 	}
 	hasWord := strings.ContainsFunc(rawQuery, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) })
 	if !s.bm25Enabled || !f.needPayloads || !hasWord {
+		return 0, 0, false, nil
+	}
+	if cs := f.scope; cs != nil && (len(cs.allowedRepos) > 0 || len(cs.aclGroups) > 0 || (cs.tenantID != "" && !s.opts.EnableEngineRLS)) {
+		// The index cannot leave out spans this caller may not see. They would
+		// decide what is found and how far the search gets.
 		return 0, 0, false, nil
 	}
 	if f.sinceNs > 0 && f.untilNs > 0 && f.sinceNs > f.untilNs {
@@ -122,12 +143,6 @@ func (s *TraceStore) searchIndexedSpans(ctx context.Context, rawQuery string, f 
 			}
 		}
 		return matched, 0, true, nil
-	}
-
-	if cs := f.scope; cs != nil && (len(cs.allowedRepos) > 0 || len(cs.aclGroups) > 0 || (cs.tenantID != "" && !s.opts.EnableEngineRLS)) {
-		// The index cannot leave out spans this caller may not see. They would
-		// decide how far a sliced search gets, and the caller is told that.
-		return 0, 0, false, nil
 	}
 
 	// The word is common, or the query has no searchable word. In the second case

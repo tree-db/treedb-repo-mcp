@@ -64,19 +64,55 @@ export function tableArea(label) {
   return { class: 'table-wrap', role: 'region', tabindex: '0', 'aria-label': label };
 }
 
+const CONTROLS = 'button, a, input, select';
+
+// What a control does and to what, from its data attributes or link. Empty when
+// they do not say. Its text is no help: it can change on use, or be the same in every row.
+function controlKey(node) {
+  const data = { ...node.dataset };
+  const href = node.getAttribute('href') || '';
+  return href || Object.keys(data).length ? JSON.stringify([node.tagName, data, href]) : '';
+}
+
+const rowKeys = (node) => [...(node.closest('tr')?.querySelectorAll(CONTROLS) || [node])].map(controlKey).filter(Boolean);
+
+// How to find a control again. marks are the keys that only its row has.
+function describeControl(area, node) {
+  const all = [...area.querySelectorAll(CONTROLS)].map(controlKey);
+  return { key: controlKey(node), marks: rowKeys(node).filter((k) => all.indexOf(k) === all.lastIndexOf(k)) };
+}
+
+// The same control in the rebuilt table, or null unless exactly one fits. A
+// neighbour would do something else on the next key press.
+function findControl(area, { key, marks }) {
+  if (!key) return null;
+  const found = [...area.querySelectorAll(CONTROLS)].filter((node) => controlKey(node) === key && rowKeys(node).some((k) => marks.includes(k)));
+  return found.length === 1 ? found[0] : null;
+}
+
 // Views rebuild their tables on refresh. This keeps each table's sideways scroll
-// and keyboard focus.
+// and keyboard focus. Focus goes to the table when its control
+// cannot be found again.
 function keepTableAreas(container, replace) {
   const areas = () => [...(container.querySelectorAll?.('.table-wrap') || [])];
+  const active = document.activeElement;
   const before = areas()
-    .map((node) => ({ label: node.getAttribute('aria-label'), left: node.scrollLeft || 0, focused: node === document.activeElement }))
+    .map((node) => {
+      const inside = active && active !== node && node.contains?.(active);
+      return {
+        label: node.getAttribute('aria-label'),
+        left: node.scrollLeft || 0,
+        focused: node === active || inside,
+        control: inside ? describeControl(node, active) : null,
+      };
+    })
     .filter((a) => a.left > 0 || a.focused);
   replace();
   if (!before.length) return;
   for (const node of areas()) {
     const old = before.find((a) => a.label === node.getAttribute('aria-label'));
     if (old?.left) node.scrollLeft = old.left;
-    if (old?.focused) node.focus({ preventScroll: true });
+    if (old?.focused) ((old.control && findControl(node, old.control)) || node).focus({ preventScroll: true });
   }
 }
 
