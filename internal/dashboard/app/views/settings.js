@@ -23,7 +23,7 @@ quiet_runs = true`;
 // The place that an alert links to, from its address.
 export function placeOf(path) {
   const { view, subview = '', window = '', ...params } = Object.fromEntries(new URLSearchParams(path || ''));
-  return view ? { view, subview, window: window || undefined, params } : null;
+  return view ? { view, subview, window: window || undefined, repo: '', params } : null; // alerts cover all repos
 }
 
 // What became of a message.
@@ -144,7 +144,7 @@ function draw(ctx, data) {
   view.controls.hidden = !data.can_change || Boolean(data.problem);
   view.unmute.hidden = !data.muted_until;
   replaceIfNew(view.rules, data.rules, () => ruleTable(data.rules));
-  const place = [ctx.state.repo, ctx.state.window];
+  const place = ctx.state.window;
   replaceIfNew(view.active, [place, data.active.map((a) => [a.rule, a.key, a.detail])], () => activeList(ctx, data.active));
   replaceIfNew(view.log, [place, data.deliveries, data.deliveries.map((d) => [relTime(d.created_at), outcomeOf(d).detail])], () => logTable(ctx, data.deliveries));
 }

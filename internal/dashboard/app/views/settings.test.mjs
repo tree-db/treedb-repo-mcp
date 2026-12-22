@@ -2,12 +2,39 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { notesFor, outcomeOf, placeOf, RULES } from './settings.js';
+import { link } from './home.js';
 
 test('an alert opens its page inside the dashboard', () => {
-  assert.deepEqual(placeOf('?issue=00ab&view=issues'), { view: 'issues', subview: '', window: undefined, params: { issue: '00ab' } });
-  assert.deepEqual(placeOf('?view=home&window=24h'), { view: 'home', subview: '', window: '24h', params: {} });
+  assert.deepEqual(placeOf('?issue=00ab&view=issues'), { view: 'issues', subview: '', window: undefined, repo: '', params: { issue: '00ab' } });
+  assert.deepEqual(placeOf('?view=home&window=24h'), { view: 'home', subview: '', window: '24h', repo: '', params: {} });
   assert.equal(placeOf(''), null);
   assert.equal(placeOf(undefined), null);
+});
+
+test('an alert of any repo opens without the selected repo', () => {
+  class Element {
+    constructor() { this.attrs = {}; this.on = {}; this.dataset = {}; }
+    setAttribute(k, v) { this.attrs[k] = v; }
+    addEventListener(k, fn) { this.on[k] = fn; }
+    append() {}
+    appendChild() {}
+  }
+  const before = globalThis.document;
+  globalThis.document = { createElement: () => new Element() };
+  try {
+    const went = [];
+    const ctx = { state: { repo: 'example/one', window: '7d' }, ui: { navigate: (view, opts) => went.push(opts.repo) } };
+    const open = (to) => {
+      const a = link(ctx, to, {});
+      a.on.click({ preventDefault() {} });
+      return new URLSearchParams(a.attrs.href ?? a.href).get('repo');
+    };
+    assert.equal(open(placeOf('?view=issues&issue=00ab')), null);
+    assert.equal(open({ view: 'issues' }), 'example/one', 'other links keep it');
+    assert.deepEqual(went, ['', undefined]);
+  } finally {
+    globalThis.document = before;
+  }
 });
 
 test('the log says what became of a message', () => {

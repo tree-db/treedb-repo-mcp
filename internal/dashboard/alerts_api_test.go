@@ -209,8 +209,11 @@ func TestAlertQuietRun(t *testing.T) {
 	if len(c.Findings) != 1 || c.Findings[0].Title != "Quiet agent: agent-a" || !strings.HasPrefix(c.Findings[0].Detail, "no model or tool event since ") {
 		t.Fatalf("quiet = %+v", c)
 	}
+	if c := h.checkQuietRuns(context.Background(), now.Add(alertRunPeriod)); !c.Complete || len(c.Findings) != 0 || len(c.Holds) != 1 || c.Holds[0] != "session:"+outcomeSession(1) {
+		t.Fatalf("an alert must not end when the last event is more than a day old: %+v", c)
+	}
 	event("b", time.Minute)
-	if c := h.checkQuietRuns(context.Background(), now); !c.Complete || len(c.Findings) != 0 {
+	if c := h.checkQuietRuns(context.Background(), now); !c.Complete || len(c.Findings) != 0 || len(c.Holds) != 0 {
 		t.Fatalf("active again = %+v", c)
 	}
 }
