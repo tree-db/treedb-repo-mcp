@@ -151,6 +151,15 @@ test('a refresh keeps a table scrolled and focused', () => {
     assert.equal(traces.scrollLeft, 120);
     assert.equal(clients.scrollLeft, 0);
     assert.equal(document.activeElement, traces);
+    // Without the table, the focus stays with the part of the page that held it.
+    Object.assign(box, {
+      focus: () => { document.activeElement = box; },
+      contains: (node) => node === box || nodes.includes(node),
+      getAttribute: () => null,
+    });
+    clearAndAppend(box, clients);
+    assert.equal(document.activeElement, box);
+    assert.equal(box.tabIndex, -1);
   } finally {
     [globalThis.document, globalThis.Node] = saved;
   }

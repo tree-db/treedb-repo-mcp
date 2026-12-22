@@ -108,7 +108,7 @@ function flushDisposers() {
   // are never in a form, and the redraw gives their focus back.
   try {
     const active = typeof document !== 'undefined' ? document.activeElement : null;
-    if (active && !active.closest?.('.table-wrap') && state.bodyEl && state.bodyEl.contains?.(active) && typeof active.blur === 'function') {
+    if (active && active !== state.bodyEl && !active.closest?.('.table-wrap') && state.bodyEl && state.bodyEl.contains?.(active) && typeof active.blur === 'function') {
       active.blur();
     }
   } catch {}
@@ -719,6 +719,7 @@ function renderRepositoriesSubview(ctx) {
               el('button', {
                 type: 'button',
                 class: 'btn btn-ghost btn-sm',
+                dataset: { action: 'cancel-remove', repo: name },
                 onClick: () => { state.removingRepo = ''; renderRepositoriesSubview(ctx); },
               }, 'Cancel'),
             ),

@@ -99,11 +99,13 @@ function onScreen(node, area) {
 }
 
 // Views rebuild their tables on refresh. This keeps each table's sideways scroll
-// and keyboard focus. Focus goes to the table when its control
-// cannot be found again. New rows must not push a focused control out of view.
+// and keyboard focus. Focus goes to the table when its control cannot be found again.
+// New rows must not push a focused control out of view. When what had the focus is
+// gone, such as a table without rows, the focus goes to the container.
 function keepTableAreas(container, replace) {
   const areas = () => [...(container.querySelectorAll?.('.table-wrap') || [])];
   const active = document.activeElement;
+  const held = active && active !== container && container.contains?.(active);
   const before = areas()
     .map((node) => {
       const inside = active && active !== node && node.contains?.(active);
@@ -117,14 +119,17 @@ function keepTableAreas(container, replace) {
     })
     .filter((a) => a.left > 0 || a.focused);
   replace();
-  if (!before.length) return;
-  for (const node of areas()) {
+  for (const node of before.length ? areas() : []) {
     const old = before.find((a) => a.label === node.getAttribute('aria-label'));
     if (old?.left) node.scrollLeft = old.left;
     if (!old?.focused) continue;
     const control = findControl(node, old.place);
     (control || node).focus({ preventScroll: true });
     if (control && old.seen && !onScreen(control, node)) control.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  if (held && !container.contains(document.activeElement)) {
+    if (container.getAttribute('tabindex') === null) container.tabIndex = -1;
+    container.focus({ preventScroll: true });
   }
 }
 
