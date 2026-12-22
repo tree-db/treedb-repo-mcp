@@ -55,18 +55,22 @@ export const MEASURES = [
     details: (p) => (p.latency_samples > 0 ? [`half took under ${fmtDur(p.p50_latency_ms)}`] : []) },
 ];
 
+// The last nanosecond before a time. An end that is earlier than that leaves out a
+// part of the last hour, which then cannot come from the hourly totals.
+const justBefore = (ms) => new Date(ms - 1).toISOString().replace('Z', '999999Z');
+
 // The same length of time, right before the covered one.
 export function previousPeriod(rollups) {
   const from = Date.parse(rollups?.covered_from);
   const to = Date.parse(rollups?.covered_to);
   if (!rollups?.complete || !(to > from)) return null;
-  return { since: new Date(2 * from - to).toISOString(), until: new Date(from - 1).toISOString() };
+  return { since: new Date(2 * from - to).toISOString(), until: justBefore(from) };
 }
 
 // The 30 days before a period, to see whether recording had started by then.
 export function beforePeriod({ since }) {
   const from = Date.parse(since);
-  return { since: new Date(from - 30 * DAY).toISOString(), until: new Date(from - 1).toISOString() };
+  return { since: new Date(from - 30 * DAY).toISOString(), until: justBefore(from) };
 }
 
 // Totals are compared only with a period that was recorded from its start.
@@ -109,6 +113,11 @@ export function newErrors(current, previous) {
   return (current?.top_errors || [])
     .filter((g) => g.fingerprint && g.fingerprint !== OTHER_ERRORS && !known.has(g.fingerprint))
     .map((g) => ({ ...g, certain }));
+}
+
+// Whether newErrors could tell. Without any error there is nothing to compare.
+export function errorsChecked(current, previous) {
+  return Boolean(current) && (Boolean(previous) || (current.complete && !(current.error_spans > 0)));
 }
 
 export function attentionItems({ agents, alerts, errors }) {
@@ -267,7 +276,7 @@ async function refresh(ctx, signal) {
   const { results } = await api.batch([
     { id: 'rollups', path: tracePath('/api/traces/rollups', state, { window: period.window }) },
     { id: 'series', path: series({}) },
-    ...GROUPS.map((g) => ({ id: g.by, path: series({ group_by: g.by, top_by: 'cost' }) })),
+    ...GROUPS.map((g) => ({ id: g.by, path: series({ group_by: g.by, top_by: 'cost', step: 'day' }) })),
     { id: 'agents', path: `/api/agents${state.repo ? `?${new URLSearchParams({ repo: state.repo })}` : ''}` },
     { id: 'overview', path: `/api/overview?${overview}` },
   ], { signal });
@@ -299,19 +308,17 @@ async function refresh(ctx, signal) {
 
   const before = previousPeriod(current);
   let previous = null; // the page is useful without a comparison
-  let compared = true;
   if (before) {
     const past = await api.batch([
       { id: 'previous', path: tracePath('/api/traces/rollups', state, before) },
       { id: 'earlier', path: tracePath('/api/traces/rollups', state, beforePeriod(before)) },
     ], { signal });
     if (signal?.aborted || !view) return;
-    compared = ['previous', 'earlier'].every((id) => isSubOK(past.results[id]));
     previous = comparable(...['previous', 'earlier'].map((id) => (isSubOK(past.results[id]) ? past.results[id].body : null)));
   }
   if (current) for (const card of view.cards) drawDelta(card, period, current, previous);
   const items = attentionItems({ agents: ok('agents')?.agents, alerts: ok('overview')?.storage_alerts, errors: newErrors(current, previous) });
-  const unchecked = [[ok('agents'), 'agents'], [ok('overview'), 'storage'], [answer && compared, 'errors']].filter(([checked]) => !checked).map(([, name]) => name);
+  const unchecked = [[ok('agents'), 'agents'], [ok('overview'), 'storage'], [answer?.enabled === false || errorsChecked(current, previous), 'errors']].filter(([checked]) => !checked).map(([, name]) => name);
   replaceIfNew(view.attention, [state.repo, state.window, items, unchecked], () => attentionList(ctx, items, unchecked));
   view.scope = scope;
   view.body.classList.remove('is-stale');
