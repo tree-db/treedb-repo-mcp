@@ -76,6 +76,7 @@ function initShell() {
   let refreshPhase = 'idle';
   let viewLoaded = false;
   let anchorPending = true;
+  let rendered = false; // the view shows what the address asks for
   let manualFreshPending = false;
   let editPauseDepth = 0;
   let syncedState = null;
@@ -393,11 +394,11 @@ function initShell() {
     };
   }
 
-  // Go to the section that the address names, once it is there. A later refresh must
-  // not pull the page back to it.
+  // Go to the section that the address names, once it is there. Neither a later refresh
+  // nor a late one may pull back somebody who has scrolled.
   function scrollToAnchor() {
-    const { view, anchor } = store.getState();
-    const target = anchorPending && anchor && activeModule?.id === view && document.getElementById(anchor);
+    const { anchor } = store.getState();
+    const target = anchorPending && rendered && anchor && document.getElementById(anchor);
     if (!target || !target.getClientRects().length) return; // not there yet, or in a hidden tab
     anchorPending = false;
     target.scrollIntoView({ block: 'start' });
@@ -445,12 +446,13 @@ function initShell() {
       if (controller.signal.aborted) return;
       const useFresh = manualFreshPending;
       manualFreshPending = false;
-      await Promise.all([
-        refreshOverview(controller.signal, useFresh),
-        activeModule && typeof activeModule.refresh === 'function'
-          ? activeModule.refresh(buildCtx(), controller.signal)
-          : Promise.resolve(),
-      ]);
+      const refreshView = async () => {
+        await activeModule?.refresh?.(buildCtx(), controller.signal);
+        if (controller.signal.aborted) return;
+        rendered = true;
+        scrollToAnchor();
+      };
+      await Promise.all([refreshOverview(controller.signal, useFresh), refreshView()]);
 
       if (controller.signal.aborted) return;
       viewLoaded = true;
@@ -458,8 +460,6 @@ function initShell() {
       lastElapsedMs = performance.now() - started;
       refreshPhase = 'idle';
       updateSyncLabel();
-
-      scrollToAnchor();
     } catch (err) {
       if (controller.signal.aborted) return;
       refreshPhase = 'error';
@@ -496,19 +496,17 @@ function initShell() {
 
   store.subscribe((st, changed) => {
     syncChromeFromState(st, changed);
-    if ('anchor' in changed) {
-      anchorPending = true;
-      scrollToAnchor();
-    }
     if ('spanParam' in changed && activeModule?.id === st.view && activeModule.onSpanChange) {
       // The open trace already holds every span, so nothing needs to be fetched.
       activeModule.onSpanChange(buildCtx());
     } else if ('view' in changed) {
       renderTriageAndKPIs(st.overview);
       viewChangedPending = true;
+      rendered = false;
       activeController?.abort();
       void poll.runNow();
     } else if ('subview' in changed || 'repo' in changed || 'window' in changed || 'params' in changed || 'spanParam' in changed) {
+      rendered = false;
       activeController?.abort();
       void poll.runNow();
     } else if ('search' in changed) {
@@ -516,6 +514,16 @@ function initShell() {
         activeModule.onSearch(buildCtx(), st.search);
       }
     }
+    if ('anchor' in changed) {
+      anchorPending = true;
+      scrollToAnchor();
+    }
+  });
+  const stopAnchor = () => { anchorPending = false; };
+  window.addEventListener('wheel', stopAnchor, { passive: true });
+  window.addEventListener('touchmove', stopAnchor, { passive: true });
+  window.addEventListener('keydown', (ev) => {
+    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(ev.key)) stopAnchor();
   });
 
   // Wire primary nav clicks (SPA transitions; allow Cmd/Ctrl-click new tab)
