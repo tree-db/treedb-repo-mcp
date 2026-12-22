@@ -247,14 +247,16 @@ func TestVectorCandidateBudgetWiringSearchCodeAndCollectionHybrid(t *testing.T) 
 
 func TestExecuteVectorOrHybridSearch_ConcurrentEmbedOverlapAndErrorHandling(t *testing.T) {
 	t.Run("concurrent_overlap_rendezvous", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
 		st := openBudgetTestStore(t, true)
 		insertUbiquitousChunks(t, st, 24, true)
-		if _, err := st.Maintain(ctx, true, false); err != nil {
+		if _, err := st.Maintain(context.Background(), true, false); err != nil {
 			t.Fatalf("Maintain: %v", err)
 		}
+
+		// The two searches wait for each other, so running them one by one ends here.
+		// The setup above is not part of the limit, as it is slow on a busy machine.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 
 		embedStarted := make(chan struct{})
 		lexicalStarted := make(chan struct{})
