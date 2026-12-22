@@ -95,22 +95,34 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 
 	now := time.Now().UTC()
 	f := q.filter(now)
+	var hourly *TraceRollups
 	if s.totals.inUse.Load() && !q.ForceColumnar && f.sessionID == "" && f.sinceNs > 0 && !s.engineScoped(ctx, f.scope) {
 		aligned := f
 		aligned.alignSince(q)
-		if hourly, ok, err := s.computeRollupsHourly(ctx, aligned, now); err != nil {
+		if aligned.untilNs <= 0 {
+			aligned.untilNs = now.UnixNano() // like ComputeTimeseries
+		}
+		if totals, ok, err := s.computeRollupsHourly(ctx, aligned, now); err != nil {
 			return res, err
 		} else if ok {
-			hourly.setCovered(aligned, now)
-			return hourly, nil
+			totals.setCovered(aligned, now)
+			if indexed := f.repo != "" || f.model != "" || f.agentID != "" || f.toolName != ""; totals.Complete || !indexed {
+				return totals, nil
+			}
+			hourly = &totals
 		}
 	}
 
+	// While blocks are missing, spans of others can use up the limit above. The
+	// index of a filter may still find every match.
 	res, err := s.computeRollupsScan(ctx, q, f, now.UnixNano())
 	if err != nil {
 		return res, err
 	}
 	res.setCovered(f, now)
+	if hourly != nil && !res.Complete {
+		return *hourly, nil
+	}
 	return res, nil
 }
 
