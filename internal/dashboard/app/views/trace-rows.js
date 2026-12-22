@@ -9,29 +9,40 @@ const RULER_HEIGHT = 26;
 const MIN_BAR_PCT = 1.5;
 
 // Rows in display order. end is the index just past a row's last descendant.
+// It keeps its own stack, because a very deep trace would overflow the call stack.
 export function flattenSpanTree(roots) {
   const rows = [];
   const visited = new Set();
-  const number = (siblings) => siblings.forEach((row, i) => {
-    row.pos = i + 1;
-    row.setSize = siblings.length;
-  });
-  const walk = (node, depth, parent) => {
-    if (!node || typeof node !== 'object') return null;
+  const list = (nodes) => (Array.isArray(nodes) ? nodes : []);
+  const stack = [{ row: null, nodes: list(roots), next: 0, siblings: [] }];
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame.next >= frame.nodes.length) {
+      frame.siblings.forEach((row, i) => {
+        row.pos = i + 1;
+        row.setSize = frame.siblings.length;
+      });
+      if (frame.row) frame.row.end = rows.length;
+      stack.pop();
+      continue;
+    }
+    const node = frame.nodes[frame.next];
+    frame.next += 1;
+    if (!node || typeof node !== 'object') continue;
     const span = node.span || node;
     const id = String(span.span_id || '');
     if (id) {
-      if (visited.has(id)) return null;
+      if (visited.has(id)) continue;
       visited.add(id);
     }
+    const depth = stack.length - 1;
+    const parent = frame.row ? frame.row.index : -1;
     const index = rows.length;
     const row = { id, span, label: node.label || '', decision: node.decision || '', depth, parent, index, hasPayload: Boolean(node.has_payload), mergedIds: Array.isArray(node.merged_span_ids) ? node.merged_span_ids.map(String) : [] };
     rows.push(row);
-    number((Array.isArray(node.children) ? node.children : []).map((c) => walk(c, depth + 1, index)).filter(Boolean));
-    row.end = rows.length;
-    return row;
-  };
-  number((Array.isArray(roots) ? roots : []).map((r) => walk(r, 0, -1)).filter(Boolean));
+    frame.siblings.push(row);
+    stack.push({ row, nodes: list(node.children), next: 0, siblings: [] });
+  }
   return rows;
 }
 
@@ -127,6 +138,12 @@ export function barBox(span, win) {
   return { left, width: Math.max(MIN_BAR_PCT, pct(end) - left) };
 }
 
+// A time on the ruler. A short ruler needs decimals, or its marks would read the same.
+export function fmtTick(ms, rulerMs, fmtDur) {
+  if (ms === 0) return '0';
+  return rulerMs < 10 ? `${Number(ms.toPrecision(3))}ms` : fmtDur(ms);
+}
+
 const lists = new WeakMap();
 
 // opts: { rows, collapsed, selectedId, query, win, scrollTop, onKey, onKeyUp }
@@ -147,15 +164,17 @@ export function createSpanList(ctx, opts) {
     const parent = hasChildren(row);
     const closed = opts.collapsed.has(row.id);
 
+    // The toggle stays at the left edge, so it can be reached at any depth and width.
+    const dot = el('span', { class: `sdot ${tone}`, 'aria-hidden': 'true' });
+    dot.style.marginLeft = `min(${Math.min(row.depth, MAX_INDENT) * 16}px, 50%)`;
     const label = el('span', { class: 'waterfall-label' },
       parent
         ? el('span', { class: 'waterfall-toggle', 'aria-hidden': 'true', dataset: { toggleSpan: row.id } }, closed ? '▸' : '▾')
         : el('span', { class: 'waterfall-toggle', 'aria-hidden': 'true' }),
-      el('span', { class: `sdot ${tone}`, 'aria-hidden': 'true' }),
+      dot,
       el('span', { class: 'mono waterfall-op', title: name }, name),
       closed && parent ? el('span', { class: 'muted text-xs' }, `+${row.end - row.index - 1}`) : null,
     );
-    label.style.paddingLeft = `${Math.min(row.depth, MAX_INDENT) * 16}px`;
 
     const box = barBox(span, opts.win);
     const bar = box ? el('span', { class: `waterfall-bar tone-${tone}` }) : null;
@@ -187,9 +206,9 @@ export function createSpanList(ctx, opts) {
   const holder = el('div', { class: 'waterfall-rows', role: 'presentation' });
   holder.style.height = `${shown.length * ROW_HEIGHT}px`;
   const ruler = el('div', { class: 'waterfall-ruler', 'aria-hidden': 'true' },
-    el('span', null, opts.win.zoomed ? 'Zoomed' : ''),
+    el('span', null, opts.win.zoomed ? `Zoomed, from ${fmtDur(opts.win.offsetMs)}` : ''),
     el('span', { class: 'waterfall-ticks mono tabular' }, [0, 0.25, 0.5, 0.75, 1].map((f) => (
-      el('span', null, fmtDur(opts.win.offsetMs + (opts.win.durNs / 1e6) * f))
+      el('span', null, fmtTick((opts.win.durNs / 1e6) * f, opts.win.durNs / 1e6, fmtDur))
     ))),
   );
   const list = el('div', {
