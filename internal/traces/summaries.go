@@ -912,6 +912,10 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 		Ready: false,
 	})
 	resetDuringState := s.summaries.resetGen.Load() != startResetGen
+	if stateErr == nil && !resetDuringState {
+		s.summaries.hasReadyState.Store(false)
+		s.markSummariesReady(false)
+	}
 	s.unlockWrite()
 	if stateErr != nil {
 		return stateErr
@@ -919,8 +923,6 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 	if resetDuringState {
 		return nil
 	}
-	s.summaries.hasReadyState.Store(false)
-	s.markSummariesReady(false)
 
 	// Clear any stale entries from an older version before scanning spans.
 	if err := s.clearSummaryRows(ctx, startResetGen); err != nil {
@@ -1104,17 +1106,16 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 		PruneGen:  settledPruneGen,
 	})
 	resetAfterState := s.summaries.resetGen.Load() != startResetGen
+	if stateErr == nil && !resetAfterState {
+		s.summaries.reconciledPruneGen.Store(settledPruneGen)
+		if ready {
+			s.summaries.hasReadyState.Store(true)
+			s.markSummariesReady(true)
+		}
+	}
 	s.unlockWrite()
 	if stateErr != nil {
 		return stateErr
-	}
-	if resetAfterState {
-		return nil
-	}
-	s.summaries.reconciledPruneGen.Store(settledPruneGen)
-	if ready {
-		s.summaries.hasReadyState.Store(true)
-		s.markSummariesReady(true)
 	}
 	return nil
 }
