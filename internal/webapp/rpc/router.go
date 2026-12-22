@@ -28,6 +28,7 @@ const (
 type Empty struct{}
 
 type requestIDContextKey struct{}
+type requestContextKey struct{}
 
 // WithRequestID returns a copy of ctx carrying the given request ID.
 func WithRequestID(ctx context.Context, id string) context.Context {
@@ -38,6 +39,22 @@ func WithRequestID(ctx context.Context, id string) context.Context {
 func RequestIDFromContext(ctx context.Context) string {
 	id, _ := ctx.Value(requestIDContextKey{}).(string)
 	return id
+}
+
+func withRequest(ctx context.Context, req *http.Request) context.Context {
+	return context.WithValue(ctx, requestContextKey{}, req)
+}
+
+// PathValue returns the named ServeMux wildcard path value stored in ctx, or "".
+func PathValue(ctx context.Context, name string) string {
+	if ctx == nil {
+		return ""
+	}
+	req, _ := ctx.Value(requestContextKey{}).(*http.Request)
+	if req == nil {
+		return ""
+	}
+	return req.PathValue(name)
 }
 
 // RouteMeta describes a registered typed RPC route.
@@ -229,6 +246,7 @@ func Handle[Req, Resp any](
 		// 1. Request-ID middleware
 		reqID := r.assignRequestID(w, req)
 		ctx := WithRequestID(req.Context(), reqID)
+		ctx = withRequest(ctx, req)
 		req = req.WithContext(ctx)
 
 		// 2. Auth/ACL hook (skipped for public routes)
@@ -242,6 +260,9 @@ func Handle[Req, Resp any](
 				ctx = nextCtx
 				if RequestIDFromContext(ctx) == "" {
 					ctx = WithRequestID(ctx, reqID)
+				}
+				if _, ok := ctx.Value(requestContextKey{}).(*http.Request); !ok {
+					ctx = withRequest(ctx, req)
 				}
 				req = req.WithContext(ctx)
 			}

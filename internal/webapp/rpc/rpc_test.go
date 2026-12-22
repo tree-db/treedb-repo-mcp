@@ -387,6 +387,73 @@ func TestWildcardPathValueInAuthFunc(t *testing.T) {
 	assertErrorEnvelope(t, forbRec, http.StatusForbidden, "forbidden", "access denied", "req-wild-2")
 }
 
+func TestPublicWildcardRoutePathValue(t *testing.T) {
+	r := NewRouter(RouterOptions{
+		AuthFunc: func(r *http.Request, meta RouteMeta) (context.Context, error) {
+			return nil, ErrUnauthorized("should be bypassed for public route")
+		},
+	})
+
+	Handle(r, http.MethodGet, "/api/public/items/{id}", func(ctx context.Context, _ Empty) (echoResp, error) {
+		if got := PathValue(ctx, "missing"); got != "" {
+			t.Errorf("PathValue(missing) = %q, want empty", got)
+		}
+		if got := PathValue(context.TODO(), "id"); got != "" {
+			t.Errorf("PathValue(TODO, id) = %q, want empty", got)
+		}
+		return echoResp{
+			Echoed:    PathValue(ctx, "id"),
+			RequestID: RequestIDFromContext(ctx),
+		}, nil
+	}, WithName("getPublicItem"), WithPublic())
+
+	req := httptest.NewRequest(http.MethodGet, "/api/public/items/pub-99", nil)
+	req.Header.Set("X-Request-Id", "req-pub-wild")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp echoResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Echoed != "pub-99" || resp.RequestID != "req-pub-wild" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+}
+
+func TestGenerateTypeScriptClientNonJSONErrorAndWildcardRoutes(t *testing.T) {
+	r := NewRouter(RouterOptions{})
+	Handle(r, http.MethodGet, "/api/items/{id}", func(ctx context.Context, _ Empty) (echoResp, error) {
+		return echoResp{}, nil
+	}, WithName("getItem"))
+	Handle(r, http.MethodPut, "/api/orgs/{orgId}/items/{id}", func(ctx context.Context, req echoReq) (echoResp, error) {
+		return echoResp{}, nil
+	}, WithName("updateOrgItem"))
+
+	ts := r.GenerateTypeScriptClient()
+
+	requiredSnippets := []string{
+		"try {",
+		"envelope = JSON.parse(text) as Partial<ApiErrorEnvelope>;",
+		"} catch {",
+		`request_id: res.headers.get("X-Request-Id") ?? "",`,
+		"throw new ApiError(res.status, errBody);",
+		"return (text ? JSON.parse(text) : undefined) as Resp;",
+		"getItem(id: string): Promise<echoResp>",
+		"return request<echoResp>(\"GET\", `/api/items/${encodeURIComponent(id)}`);",
+		"updateOrgItem(orgId: string, id: string, req: echoReq): Promise<echoResp>",
+		"return request<echoResp>(\"PUT\", `/api/orgs/${encodeURIComponent(orgId)}/items/${encodeURIComponent(id)}`, req);",
+	}
+	for _, s := range requiredSnippets {
+		if !strings.Contains(ts, s) {
+			t.Errorf("generated TS missing %q\n---\n%s", s, ts)
+		}
+	}
+}
+
 func TestConcurrentRequestsRace(t *testing.T) {
 	var mu sync.Mutex
 	seen := make(map[string]int)

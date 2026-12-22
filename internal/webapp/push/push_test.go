@@ -638,3 +638,108 @@ func TestConcurrentPublishSubscribeStress(t *testing.T) {
 		t.Fatalf("expected 0 active subscribers after close, got %d", st.ActiveSubscribers)
 	}
 }
+
+type flushHookResponseWriter struct {
+	*httptest.ResponseRecorder
+	flushes int
+	onFlush func(flushNum int)
+}
+
+func (w *flushHookResponseWriter) Flush() error {
+	w.flushes++
+	if w.onFlush != nil {
+		w.onFlush(w.flushes)
+	}
+	w.ResponseRecorder.Flush()
+	return nil
+}
+
+func TestDisconnectSubjectStopsReplayAndBufferedLiveEvents(t *testing.T) {
+	t.Run("replay_backlog_and_buffered_live", func(t *testing.T) {
+		hub := NewHub(Config{
+			QueueSize:         16,
+			ReplaySize:        32,
+			HeartbeatInterval: -1,
+			RetryInterval:     100 * time.Millisecond,
+		})
+		defer hub.Close()
+
+		hub.Publish(Event{Type: "msg", Data: []byte("replay-1")})
+		hub.Publish(Event{Type: "msg", Data: []byte("replay-2")})
+
+		rec := httptest.NewRecorder()
+		w := &flushHookResponseWriter{
+			ResponseRecorder: rec,
+			onFlush: func(flushNum int) {
+				if flushNum == 1 {
+					// Fires right after retry directive, before replay loop writes events.
+					// Buffer a live event on sub.Ch and revoke the subject immediately.
+					hub.Publish(Event{Type: "msg", Data: []byte("live-after-revoke")})
+					if got := hub.DisconnectSubject("alice"); got != 1 {
+						t.Errorf("expected 1 revoked subscriber, got %d", got)
+					}
+				}
+			},
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+		req.Header.Set("Last-Event-ID", "0")
+		handler := NewSSEHandler(hub, SSEOptions{
+			ExtractPrincipal: func(r *http.Request) (Principal, error) {
+				return Principal{Subject: "alice"}, nil
+			},
+		})
+		handler.ServeHTTP(w, req)
+
+		body := rec.Body.String()
+		for _, forbidden := range []string{"replay-1", "replay-2", "live-after-revoke"} {
+			if strings.Contains(body, forbidden) {
+				t.Fatalf("revoked subscriber received %q in SSE body:\n%s", forbidden, body)
+			}
+		}
+	})
+
+	t.Run("buffered_live_after_replay", func(t *testing.T) {
+		hub := NewHub(Config{
+			QueueSize:         16,
+			ReplaySize:        32,
+			HeartbeatInterval: -1,
+			RetryInterval:     -1,
+		})
+		defer hub.Close()
+
+		hub.Publish(Event{Type: "msg", Data: []byte("replay-ok")})
+
+		rec := httptest.NewRecorder()
+		w := &flushHookResponseWriter{
+			ResponseRecorder: rec,
+			onFlush: func(flushNum int) {
+				if flushNum == 2 {
+					// flushNum 1 is initial header flush; flushNum 2 is right after replay-ok.
+					// Buffer a live event on sub.Ch and revoke before entering live select.
+					hub.Publish(Event{Type: "msg", Data: []byte("live-after-revoke")})
+					if got := hub.DisconnectSubject("alice"); got != 1 {
+						t.Errorf("expected 1 revoked subscriber, got %d", got)
+					}
+				}
+			},
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+		req.Header.Set("Last-Event-ID", "0")
+		handler := NewSSEHandler(hub, SSEOptions{
+			ExtractPrincipal: func(r *http.Request) (Principal, error) {
+				return Principal{Subject: "alice"}, nil
+			},
+		})
+		handler.ServeHTTP(w, req)
+
+		body := rec.Body.String()
+		if !strings.Contains(body, "replay-ok") {
+			t.Fatalf("expected replay-ok before revocation, got:\n%s", body)
+		}
+		if strings.Contains(body, "live-after-revoke") {
+			t.Fatalf("revoked subscriber received buffered live event in SSE body:\n%s", body)
+		}
+	})
+}

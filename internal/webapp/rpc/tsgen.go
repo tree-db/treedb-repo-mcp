@@ -114,9 +114,15 @@ func GenerateTypeScriptClient(routes []RouteMeta) string {
 	b.WriteString("      body: body === undefined ? undefined : JSON.stringify(body),\n")
 	b.WriteString("    });\n")
 	b.WriteString("    const text = await res.text();\n")
-	b.WriteString("    const parsed = text ? JSON.parse(text) : undefined;\n")
 	b.WriteString("    if (!res.ok) {\n")
-	b.WriteString("      const envelope = parsed as Partial<ApiErrorEnvelope> | undefined;\n")
+	b.WriteString("      let envelope: Partial<ApiErrorEnvelope> | undefined;\n")
+	b.WriteString("      if (text) {\n")
+	b.WriteString("        try {\n")
+	b.WriteString("          envelope = JSON.parse(text) as Partial<ApiErrorEnvelope>;\n")
+	b.WriteString("        } catch {\n")
+	b.WriteString("          // Non-JSON error body (e.g. plain text or HTML).\n")
+	b.WriteString("        }\n")
+	b.WriteString("      }\n")
 	b.WriteString("      const errBody: ApiErrorBody = envelope?.error ?? {\n")
 	b.WriteString("        code: \"internal\",\n")
 	b.WriteString("        message: res.statusText || `HTTP ${res.status}`,\n")
@@ -124,7 +130,7 @@ func GenerateTypeScriptClient(routes []RouteMeta) string {
 	b.WriteString("      };\n")
 	b.WriteString("      throw new ApiError(res.status, errBody);\n")
 	b.WriteString("    }\n")
-	b.WriteString("    return parsed as Resp;\n")
+	b.WriteString("    return (text ? JSON.parse(text) : undefined) as Resp;\n")
 	b.WriteString("  }\n\n")
 
 	b.WriteString("  return {\n")
@@ -133,16 +139,23 @@ func GenerateTypeScriptClient(routes []RouteMeta) string {
 		if !isEmptyType(rt.RespType) {
 			respTS = g.tsType(rt.RespType)
 		}
+		pathParams := extractPathParams(rt.Path)
+		pathExpr := formatTSPathExpr(rt.Path, pathParams)
+		args := make([]string, 0, len(pathParams)+1)
+		for _, p := range pathParams {
+			args = append(args, p+": string")
+		}
 		if rt.HasReqBody {
 			reqTS := g.tsType(rt.ReqType)
+			args = append(args, "req: "+reqTS)
 			b.WriteString(fmt.Sprintf(
-				"    %s(req: %s): Promise<%s> {\n      return request<%s>(%q, %q, req);\n    },\n",
-				rt.Name, reqTS, respTS, respTS, rt.Method, rt.Path,
+				"    %s(%s): Promise<%s> {\n      return request<%s>(%q, %s, req);\n    },\n",
+				rt.Name, strings.Join(args, ", "), respTS, respTS, rt.Method, pathExpr,
 			))
 		} else {
 			b.WriteString(fmt.Sprintf(
-				"    %s(): Promise<%s> {\n      return request<%s>(%q, %q);\n    },\n",
-				rt.Name, respTS, respTS, rt.Method, rt.Path,
+				"    %s(%s): Promise<%s> {\n      return request<%s>(%q, %s);\n    },\n",
+				rt.Name, strings.Join(args, ", "), respTS, respTS, rt.Method, pathExpr,
 			))
 		}
 	}
@@ -315,6 +328,39 @@ func isValidTSIdentifier(s string) bool {
 		}
 	}
 	return true
+}
+
+func extractPathParams(path string) []string {
+	var params []string
+	for _, seg := range strings.Split(path, "/") {
+		if len(seg) < 2 || seg[0] != '{' || seg[len(seg)-1] != '}' {
+			continue
+		}
+		name := strings.TrimSuffix(seg[1:len(seg)-1], "...")
+		if name == "" || name == "$" {
+			continue
+		}
+		params = append(params, name)
+	}
+	return params
+}
+
+func formatTSPathExpr(path string, params []string) string {
+	if len(params) == 0 {
+		return fmt.Sprintf("%q", path)
+	}
+	segs := strings.Split(path, "/")
+	for i, seg := range segs {
+		if len(seg) < 2 || seg[0] != '{' || seg[len(seg)-1] != '}' {
+			continue
+		}
+		name := strings.TrimSuffix(seg[1:len(seg)-1], "...")
+		if name == "" || name == "$" {
+			continue
+		}
+		segs[i] = "${encodeURIComponent(" + name + ")}"
+	}
+	return "`" + strings.Join(segs, "/") + "`"
 }
 
 func deriveMethodName(method, path string) string {
