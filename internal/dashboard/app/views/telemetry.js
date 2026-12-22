@@ -415,31 +415,31 @@ function renderCallInspectorBlock(ctx, ev) {
   if (ev.args_sanitized) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Arguments'),
-      el('pre', { class: 'json-pre', dataset: { payload: 'arguments' } }, prettyPayload(ev.args_sanitized)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Arguments', dataset: { payload: 'arguments' } }, prettyPayload(ev.args_sanitized)),
     ));
   }
   if (ev.query_preview && !String(ev.args_sanitized || '').startsWith(ev.query_preview)) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Query'),
-      el('pre', { class: 'json-pre', dataset: { payload: 'query' } }, prettyPayload(ev.query_preview)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Query', dataset: { payload: 'query' } }, prettyPayload(ev.query_preview)),
     ));
   }
   if (ev.response_preview) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Response Preview'),
-      el('pre', { class: 'json-pre', dataset: { payload: 'response' } }, prettyPayload(ev.response_preview)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Response preview', dataset: { payload: 'response' } }, prettyPayload(ev.response_preview)),
     ));
   }
   if (ev.fallback_note) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Fallback Note'),
-      el('pre', { class: 'json-pre', dataset: { payload: 'note' } }, String(ev.fallback_note)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Fallback note', dataset: { payload: 'note' } }, String(ev.fallback_note)),
     ));
   }
   if (ev.is_error || ev.error_msg || ev.error_type) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, `Error${ev.error_type ? ` (${ev.error_type})` : ''}`),
-      el('pre', { class: 'json-pre json-pre-danger', dataset: { payload: 'error' } }, String(ev.error_msg || ev.error_type || 'Unknown error')),
+      el('pre', { class: 'json-pre json-pre-danger', role: 'group', 'aria-label': 'Error', dataset: { payload: 'error' } }, String(ev.error_msg || ev.error_type || 'Unknown error')),
     ));
   }
   if (parts.length === 0) {
