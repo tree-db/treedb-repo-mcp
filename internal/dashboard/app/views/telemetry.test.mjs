@@ -1340,6 +1340,69 @@ test('an open trace stays on screen while its list is still failing to load', as
   telemetryView.unmount(ctx);
 });
 
+const settle = () => new Promise((resolve) => { setTimeout(resolve, 0); });
+
+test('leaving an agent link clears its filter, but keeps one typed over it', async () => {
+  const { ctx, calls } = makeCtx({ state: { subview: 'traces', params: { agent_id: 'agent-1', session_id: 's-1' } }, responder: () => ({ enabled: true, traces: [] }) });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  const field = (name) => ctx.root.querySelector(`[data-filter="traces-${name}"]`);
+  assert.equal(field('agent_id').value, 'agent-1');
+  field('session_id').value = 'typed';
+  ctx.root.querySelector('[data-action="apply-traces-filters"]').click();
+  await settle();
+
+  ctx.state.params = {};
+  calls.length = 0;
+  await telemetryView.refresh(ctx);
+  assert.equal(field('agent_id').value, '');
+  assert.equal(field('session_id').value, 'typed');
+  assert.equal(ctx.root.querySelector('.active-filter-chip'), null);
+  assert.ok(calls.length > 0 && calls.every((p) => !p.includes('agent-1')));
+  telemetryView.unmount(ctx);
+});
+
+test('Back between spans selects without a request, also while the trace is loading', async () => {
+  let release;
+  const spans = ['a', 'b'].map((id) => ({ span: { trace_id: 't', span_id: id, op_name: id, start_ns: 1, duration_ms: 1 }, has_payload: false }));
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'traces', params: { trace_id: 't', span_id: 'b' } },
+    responder: (path) => (path.startsWith('/api/traces/t?') ? new Promise((r) => { release = () => r({ trace_id: 't', roots: spans }); }) : { enabled: true, traces: [] }),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  const requests = calls.length;
+  const go = (span) => {
+    ctx.state.params = { trace_id: 't', span_id: span };
+    telemetryView.onSpanChange(ctx);
+  };
+  const selected = () => ctx.root.querySelectorAll('[data-span-id]').find((n) => n.getAttribute('aria-selected') === 'true')?.dataset.spanId;
+  go('a');
+  release();
+  await settle();
+  assert.equal(selected(), 'a', 'the span chosen while loading wins');
+  go('b');
+  assert.equal(selected(), 'b');
+  assert.equal(calls.length, requests);
+
+  // A refresh leaves a keyboard move alone; Back during it wins and is not undone later.
+  const press = (name) => ctx.root.querySelector('.waterfall-list').dispatchEvent({
+    type: 'keydown', key: name, target: ctx.root.querySelector(`[data-span-id="${selected()}"]`), preventDefault() {},
+  });
+  press('ArrowUp');
+  await telemetryView.refresh(ctx);
+  assert.equal(selected(), 'a');
+  press('ArrowDown');
+  go('a');
+  press('ArrowDown');
+  assert.equal(selected(), 'b');
+  go('');
+  await new Promise((r) => { setTimeout(r, 260); });
+  assert.equal(selected(), undefined);
+  assert.equal(ctx.state.params.span_id, '');
+  telemetryView.unmount(ctx);
+});
+
 test('span payloads load on selection, late replies are ignored, and errors can be retried', async () => {
   const calls = [];
   const waiting = new Map();

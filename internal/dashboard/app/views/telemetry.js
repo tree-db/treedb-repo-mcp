@@ -252,6 +252,7 @@ function createInitialState() {
     selectedSpanId: '',
     spanCache: new Map(),
     spanSettleTimer: null,
+    urlSpanId: '',
     traceRows: [],
     traceCollapsed: new Set(),
     traceFind: '',
@@ -1739,6 +1740,7 @@ async function loadTraceTree(ctx, traceId, spanId = '') {
     st.traceRows = flattenSpanTree(data?.roots);
     st.traceTreeLoading = false;
     renderActiveTab(ctx);
+    // Back or Forward may have chosen another span while this loaded.
     if (st.selectedSpanId) showRow(st.bodyEl, st.selectedSpanId);
     showTraceHeading();
   } catch (err) {
@@ -1799,6 +1801,13 @@ function applyDeepLinkParams(ctx) {
     st.deepLinkActive = { ...st.deepLinkActive, session_id: sid, agent_id: aid };
     st.tracesFilters.session_id = sid;
     st.tracesFilters.agent_id = aid;
+  } else if (!sid && !aid && st.deepLinkSig) {
+    // The link's agent or session left the URL. Keep a filter the user has typed over it.
+    for (const key of ['session_id', 'agent_id']) {
+      if (st.tracesFilters[key] === st.deepLinkActive[key]) st.tracesFilters[key] = '';
+    }
+    st.deepLinkSig = '';
+    st.deepLinkActive = { ...st.deepLinkActive, session_id: '', agent_id: '' };
   }
   if (tid && tid !== st.deepLinkTraceId) {
     if (st.activeSub === 'traces' && st.bodyEl) {
@@ -1806,12 +1815,14 @@ function applyDeepLinkParams(ctx) {
       st.deepLinkActive = { ...st.deepLinkActive, trace_id: tid };
       void loadTraceTree(ctx, tid, spanId);
     }
-  } else if (tid && spanId !== st.selectedSpanId && !st.spanSettleTimer) {
-    // Back or Forward between spans of the open trace.
+  } else if (tid && spanId !== st.selectedSpanId && (spanId !== st.urlSpanId || !st.spanSettleTimer)) {
+    // Back or Forward between spans of the open trace. It also ends a keyboard move
+    // that has not reached the URL yet; an ordinary refresh during one does not.
     showSpan(ctx, spanId);
   } else if (!tid && st.deepLinkTraceId) {
     closeTrace();
   }
+  st.urlSpanId = spanId;
 }
 
 // The URL's trace_id decides which trace is open. These two change the URL only.
@@ -1839,6 +1850,7 @@ function selectSpan(ctx, spanId) {
 // Selecting a span needs no page refresh, so only the address bar changes.
 function rememberSpan(ctx, spanId) {
   if (!ctx.state) return;
+  st.urlSpanId = spanId;
   ctx.state.params = { ...(ctx.state.params || {}), span_id: spanId };
   ctx.ui.setParams?.(ctx.state.params);
 }
@@ -2178,6 +2190,11 @@ export default {
     if (nextSub === 'traces') {
       await loadTraces(ctx, signal);
     }
+  },
+
+  onSpanChange(ctx) {
+    st.ctx = ctx;
+    if (!isStandaloneMode(ctx)) applyDeepLinkParams(ctx);
   },
 
   onSearch(ctx, _q) {
