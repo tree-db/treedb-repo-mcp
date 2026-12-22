@@ -31,9 +31,7 @@ func (h *Handler) titleTraces(list []traces.TraceSummary, scope *traces.Security
 		}
 	}
 	svc := h.coordService()
-	// Coordination records have no tenant or access groups, so a caller limited
-	// by either cannot be shown them.
-	if svc == nil || len(sessions) == 0 || (scope != nil && (scope.TenantID != "" || len(scope.ACLGroups) > 0)) {
+	if svc == nil || len(sessions) == 0 || scopeHidesCoordination(scope) {
 		return out
 	}
 	bySession := svc.SessionAgents(sessions)
@@ -49,14 +47,24 @@ func (h *Handler) titleTraces(list []traces.TraceSummary, scope *traces.Security
 		if row.Repo == "" {
 			row.SessionRepo = agent.Repo
 		}
-		// A display name can hold prompt text, and the other fields are free text.
-		// An agent keeps its title when it moves to another repo, so a caller
-		// limited to some repos could see text about one it may not read.
-		if scope == nil || (!scope.RedactPayloads && len(scope.AllowedRepos) == 0) {
+		if scopeShowsTitles(scope) {
 			row.Title = agent.Title()
 		}
 	}
 	return out
+}
+
+// scopeHidesCoordination: agents and MCP calls have no tenant or access groups, so
+// a caller limited by either cannot be shown them.
+func scopeHidesCoordination(scope *traces.SecurityContext) bool {
+	return scope != nil && (scope.TenantID != "" || len(scope.ACLGroups) > 0)
+}
+
+// scopeShowsTitles: a display name can hold prompt text, and the other fields are
+// free text. An agent keeps its title when it moves to another repo, so a caller
+// limited to some repos could see text about one it may not read.
+func scopeShowsTitles(scope *traces.SecurityContext) bool {
+	return scope == nil || (!scope.RedactPayloads && len(scope.AllowedRepos) == 0)
 }
 
 // pickSessionAgent prefers the agent the trace names, then the newest one.

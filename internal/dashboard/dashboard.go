@@ -996,6 +996,13 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleSchemaHealth(w, r)
 
+	case "/api/runs":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleListRuns(w, r)
+
 	case "/api/traces":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
