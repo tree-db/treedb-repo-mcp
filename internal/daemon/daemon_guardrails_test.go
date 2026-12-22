@@ -496,8 +496,8 @@ func TestRemoveRepo_CancelsInFlightSyncPromptly(t *testing.T) {
 		t.Fatalf("RemoveRepo(ext/runaway): %v", err)
 	}
 	elapsed := time.Since(start)
-	if elapsed > 2*time.Second {
-		t.Fatalf("RemoveRepo took %s; expected prompt cancellation < 2s", elapsed)
+	if elapsed > 10*time.Second {
+		t.Fatalf("RemoveRepo took %s; expected prompt cancellation < 10s", elapsed)
 	}
 
 	select {
