@@ -3,16 +3,18 @@ package rpc
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"reflect"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/buger/jsonparser"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 const (
@@ -157,13 +159,13 @@ func (r *Router) Routes() []RouteMeta {
 
 // ServeHTTP dispatches incoming requests through the uniform request-ID and error envelope layer.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	handler, pattern := r.mux.Handler(req)
+	_, pattern := r.mux.Handler(req)
 	if pattern == "" {
 		reqID := r.assignRequestID(w, req)
 		writeError(w, reqID, ErrNotFound("route not found"))
 		return
 	}
-	handler.ServeHTTP(w, req)
+	r.mux.ServeHTTP(w, req)
 }
 
 func (r *Router) assignRequestID(w http.ResponseWriter, req *http.Request) string {
@@ -288,11 +290,16 @@ func Handle[Req, Resp any](
 			_, _ = w.Write([]byte("{}\n"))
 			return
 		}
-		if err := json.NewEncoder(w).Encode(respVal); err != nil {
+		if err := jsoncodec.NewEncoder(w).Encode(respVal); err != nil {
 			handlerErr = err
 		}
 	})
 }
+
+var (
+	timeType       = reflect.TypeFor[time.Time]()
+	rawMessageType = reflect.TypeFor[jsoncodec.RawMessage]()
+)
 
 func decodeStrictJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
 	if r.Body == nil {
@@ -301,31 +308,241 @@ func decodeStrictJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, ds
 	defer r.Body.Close()
 
 	limited := http.MaxBytesReader(w, r.Body, maxBytes)
-	dec := json.NewDecoder(limited)
-	dec.DisallowUnknownFields()
-
-	if err := dec.Decode(dst); err != nil {
+	raw, err := jsoncodec.ReadAllAndTrim(limited, 0)
+	if err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			return errPayloadTooLarge("request body exceeds maximum allowed size")
-		}
-		if errors.Is(err, io.EOF) {
-			return ErrBadRequest("request body is required")
 		}
 		return ErrBadRequest(fmt.Sprintf("invalid JSON body: %v", err))
 	}
-
-	// Reject trailing garbage after the first JSON value.
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			return errPayloadTooLarge("request body exceeds maximum allowed size")
-		}
-		return ErrBadRequest("request body must contain a single JSON object")
+	if len(raw) == 0 {
+		return ErrBadRequest("request body is required")
+	}
+	if !jsoncodec.Valid(raw) {
+		return ErrBadRequest("invalid JSON body: malformed JSON or trailing data")
 	}
 
+	rv := reflect.ValueOf(dst)
+	if rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return ErrBadRequest("invalid decode target")
+	}
+
+	dt := jsonValueType(raw)
+	if dt == jsonparser.Unknown {
+		return ErrBadRequest("invalid JSON body: unknown value type")
+	}
+	if err := decodeStrictValue(raw, dt, rv.Elem()); err != nil {
+		return ErrBadRequest(fmt.Sprintf("invalid JSON body: %v", err))
+	}
 	return nil
+}
+
+func jsonValueType(raw []byte) jsonparser.ValueType {
+	if len(raw) == 0 {
+		return jsonparser.NotExist
+	}
+	switch raw[0] {
+	case '{':
+		return jsonparser.Object
+	case '[':
+		return jsonparser.Array
+	case '"':
+		return jsonparser.String
+	case 't', 'f':
+		return jsonparser.Boolean
+	case 'n':
+		return jsonparser.Null
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return jsonparser.Number
+	default:
+		return jsonparser.Unknown
+	}
+}
+
+func decodeStrictValue(raw []byte, dt jsonparser.ValueType, rv reflect.Value) error {
+	if dt == jsonparser.Null {
+		rv.Set(reflect.Zero(rv.Type()))
+		return nil
+	}
+
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			rv.Set(reflect.New(rv.Type().Elem()))
+		}
+		return decodeStrictValue(raw, dt, rv.Elem())
+	}
+
+	if rv.Type() == timeType {
+		t, err := jsoncodec.DecodeTime(raw, dt)
+		if err != nil {
+			return err
+		}
+		rv.Set(reflect.ValueOf(t))
+		return nil
+	}
+
+	if rv.Type() == rawMessageType {
+		rv.SetBytes(jsoncodec.RawValue(raw, dt))
+		return nil
+	}
+
+	switch rv.Kind() {
+	case reflect.Struct:
+		return decodeStrictStruct(raw, dt, rv)
+	case reflect.String:
+		var scratch []byte
+		s, err := jsoncodec.String(raw, dt, &scratch)
+		if err != nil {
+			return err
+		}
+		rv.SetString(s)
+		return nil
+	case reflect.Bool:
+		b, err := jsoncodec.Bool(raw, dt)
+		if err != nil {
+			return err
+		}
+		rv.SetBool(b)
+		return nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n, err := jsoncodec.Int64(raw, dt)
+		if err != nil {
+			return err
+		}
+		if rv.OverflowInt(n) {
+			return fmt.Errorf("integer overflow for type %s", rv.Type())
+		}
+		rv.SetInt(n)
+		return nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		n, err := jsoncodec.Uint64(raw, dt)
+		if err != nil {
+			return err
+		}
+		if rv.OverflowUint(n) {
+			return fmt.Errorf("unsigned integer overflow for type %s", rv.Type())
+		}
+		rv.SetUint(n)
+		return nil
+	case reflect.Float32, reflect.Float64:
+		f, err := jsoncodec.Float64(raw, dt)
+		if err != nil {
+			return err
+		}
+		if rv.OverflowFloat(f) {
+			return fmt.Errorf("float overflow for type %s", rv.Type())
+		}
+		rv.SetFloat(f)
+		return nil
+	case reflect.Slice:
+		if rv.Type().Elem().Kind() == reflect.Uint8 && dt == jsonparser.String {
+			var scratch []byte
+			s, err := jsoncodec.String(raw, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			b, err := base64.StdEncoding.DecodeString(s)
+			if err != nil {
+				return err
+			}
+			rv.SetBytes(b)
+			return nil
+		}
+		if dt != jsonparser.Array {
+			return fmt.Errorf("expected JSON array for %s", rv.Type())
+		}
+		slice := reflect.MakeSlice(rv.Type(), 0, 0)
+		if err := jsoncodec.DecodeArray(raw, func(val []byte, elemDT jsonparser.ValueType) error {
+			elem := reflect.New(rv.Type().Elem()).Elem()
+			if err := decodeStrictValue(val, elemDT, elem); err != nil {
+				return err
+			}
+			slice = reflect.Append(slice, elem)
+			return nil
+		}); err != nil {
+			return err
+		}
+		rv.Set(slice)
+		return nil
+	case reflect.Map:
+		if rv.Type().Key().Kind() != reflect.String {
+			return fmt.Errorf("unsupported map key type %s", rv.Type().Key())
+		}
+		if dt != jsonparser.Object {
+			return fmt.Errorf("expected JSON object for %s", rv.Type())
+		}
+		m := reflect.MakeMap(rv.Type())
+		if err := jsoncodec.DecodeObject(raw, func(key, val []byte, valDT jsonparser.ValueType) error {
+			elem := reflect.New(rv.Type().Elem()).Elem()
+			if err := decodeStrictValue(val, valDT, elem); err != nil {
+				return err
+			}
+			m.SetMapIndex(reflect.ValueOf(string(key)).Convert(rv.Type().Key()), elem)
+			return nil
+		}); err != nil {
+			return err
+		}
+		rv.Set(m)
+		return nil
+	case reflect.Interface:
+		v, err := jsoncodec.DecodeAnyValue(raw, dt)
+		if err != nil {
+			return err
+		}
+		if v == nil {
+			rv.Set(reflect.Zero(rv.Type()))
+			return nil
+		}
+		rv.Set(reflect.ValueOf(v))
+		return nil
+	default:
+		return fmt.Errorf("unsupported type %s", rv.Type())
+	}
+}
+
+type structFieldIndex struct {
+	index []int
+}
+
+func collectStructFields(t reflect.Type, prefix []int, out map[string]structFieldIndex) {
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		idx := append(append([]int(nil), prefix...), i)
+		if f.Anonymous && name == "" && f.Type.Kind() == reflect.Struct && f.Type != timeType {
+			collectStructFields(f.Type, idx, out)
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		out[name] = structFieldIndex{index: idx}
+	}
+}
+
+func decodeStrictStruct(raw []byte, dt jsonparser.ValueType, rv reflect.Value) error {
+	if dt != jsonparser.Object {
+		return fmt.Errorf("expected JSON object for %s", rv.Type())
+	}
+	fields := make(map[string]structFieldIndex, rv.NumField())
+	collectStructFields(rv.Type(), nil, fields)
+	return jsoncodec.DecodeObject(raw, func(key, val []byte, valDT jsonparser.ValueType) error {
+		k := string(key)
+		fi, ok := fields[k]
+		if !ok {
+			return fmt.Errorf("unknown field %q", k)
+		}
+		fv := rv.FieldByIndex(fi.index)
+		return decodeStrictValue(val, valDT, fv)
+	})
 }
 
 func methodAllowsBody(method string) bool {
