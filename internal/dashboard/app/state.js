@@ -111,6 +111,12 @@ export function historyMode(previous, next) {
   return place(previous) === place(next) ? 'replace' : 'push';
 }
 
+function differsOnlyBySpan(current, next) {
+  const rest = ({ span_id: _span, ...params }) => JSON.stringify(Object.entries(params).sort());
+  return Object.keys(next).every((k) => k === 'params' || next[k] === current[k])
+    && rest(current.params) === rest(next.params);
+}
+
 export function createStore(initial = {}) {
   const listeners = new Set();
   const state = {
@@ -168,7 +174,13 @@ export function createStore(initial = {}) {
   // Follow the address bar after Back or Forward, with a single notification.
   function restore(route) {
     const visible = isViewVisibleInMode(route.view, state.mode);
-    return update(visible ? { ...route } : { ...route, view: 'agents', subview: '', anchor: '', params: {} });
+    const next = visible ? { ...route } : { ...route, view: 'agents', subview: '', anchor: '', params: {} };
+    if (next.params.trace_id && differsOnlyBySpan(state, next)) {
+      state.params = { ...next.params };
+      notify({ spanParam: true });
+      return getState();
+    }
+    return update(next);
   }
 
   // Record params in the URL only. Listeners must not refetch for this change.
