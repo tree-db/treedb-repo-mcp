@@ -488,7 +488,7 @@ function createViewInstance() {
             else kbDriftOpen.delete(id);
           },
         },
-          el('summary', null, `Linked code changed${files}`),
+          el('summary', { dataset: { drift: id } }, `Linked code changed${files}`),
           m.stale_code_reason ? el('div', { class: 'kb-drift-reason' }, m.stale_code_reason) : null,
           changed.length > 0
             ? el('div', { class: 'kb-chip-row' },
@@ -646,7 +646,7 @@ function createViewInstance() {
       }
 
       const actionsCell = el('td', { class: 'kb-col-actions' }, ...actionNodes);
-      tbody.appendChild(el('tr', null, titleCell, scopeCell, kindCell, verCell, actionsCell));
+      tbody.appendChild(el('tr', { dataset: { row: id } }, titleCell, scopeCell, kindCell, verCell, actionsCell));
     }
 
     const tableWrap = el('div', tableArea('Knowledge entries'),
@@ -788,7 +788,7 @@ function createViewInstance() {
       }
       const summaryCell = el('td', { class: 'log-col-summary' }, ...summaryNodes);
 
-      tbody.appendChild(el('tr', null, timeCell, typeCell, agentCell, repoCell, statusCell, summaryCell));
+      tbody.appendChild(el('tr', { dataset: { row: id } }, timeCell, typeCell, agentCell, repoCell, statusCell, summaryCell));
     }
 
     const tableWrap = el('div', tableArea('Activity log'),

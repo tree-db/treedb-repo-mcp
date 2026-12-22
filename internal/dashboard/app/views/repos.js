@@ -633,7 +633,7 @@ function renderRepositoriesSubview(ctx) {
         }, 'Remove'),
       );
 
-      rows.push(el('tr', null,
+      rows.push(el('tr', { dataset: { row: name } },
         el('td', null,
           el('div', { class: 'repos-name-cell' },
             statusDot(healthTone(r.health)),
@@ -680,7 +680,7 @@ function renderRepositoriesSubview(ctx) {
           box.checked = Boolean(options[field]);
           return box;
         });
-        rows.push(el('tr', { class: 'remove-confirm-row' },
+        rows.push(el('tr', { class: 'remove-confirm-row', dataset: { row: `remove ${name}` } },
           el('td', { colspan: '6' },
             el('div', { class: 'remove-confirm-bar' },
               el('span', null, `Remove ${name}?`),
@@ -1077,7 +1077,7 @@ function renderAutoReviewsSubview(ctx) {
       const tokSub = [];
       if (Number(r.cache_read_tokens || 0) > 0) tokSub.push(`cache ${fmtTokens(r.cache_read_tokens)}`);
       if (Number(r.reasoning_tokens || 0) > 0) tokSub.push(`rsn ${fmtTokens(r.reasoning_tokens)}`);
-      return el('tr', null,
+      return el('tr', { dataset: { row: r.id } },
         el('td', null,
           safeGitHubPRLink(el, r.repo, r.pr_number),
           r.pr_title ? el('div', { class: 'muted repos-subline' }, r.pr_title) : null,

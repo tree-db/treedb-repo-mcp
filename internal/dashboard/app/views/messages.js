@@ -496,6 +496,7 @@ function renderFeed(ctx) {
   }
 
   const visible = filtered.slice(0, visibleLimit);
+  const open = new Set([...dom.feedContainer.querySelectorAll('.msg-full-disclosure')].filter((d) => d.open).map((d) => d.dataset.message));
   const rows = visible.map((m) => {
     const ts = m.created_at_iso || m.created_at;
     const isBroadcast = Boolean(m.broadcast || m.to_agent_id === '*');
@@ -516,8 +517,8 @@ function renderFeed(ctx) {
     subjectCellChildren.push(el('div', { class: 'msg-body-preview muted' }, bodyPreview));
     if (needsExpand) {
       subjectCellChildren.push(
-        el('details', { class: 'msg-full-disclosure' },
-          el('summary', null, 'Full message'),
+        el('details', { class: 'msg-full-disclosure', dataset: { message: m.id }, open: open.has(m.id) },
+          el('summary', { dataset: { fullMessage: String(m.id || '') } }, 'Full message'),
           el('div', { class: 'msg-full-body' }, bodyFull),
         ),
       );
@@ -532,7 +533,7 @@ function renderFeed(ctx) {
 
     const threadRef = String(m.thread_id || m.id || '');
     const rootMsg = !String(m.thread_id || '').trim() && m.id ? m : null;
-    return el('tr', null,
+    return el('tr', { dataset: { row: m.id } },
       el('td', { class: 'mono muted msg-time-cell', title: fmtLocalTime(ts) }, relTime(ts)),
       el('td', { class: 'msg-route-cell' },
         el('div', { class: 'msg-route-line', title: `${m.from_agent_id || ''} -> ${m.to_agent_id || ''}` },

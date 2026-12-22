@@ -64,7 +64,7 @@ export function tableArea(label) {
   return { class: 'table-wrap', role: 'region', tabindex: '0', 'aria-label': label };
 }
 
-const CONTROLS = 'button, a, input, select';
+const CONTROLS = 'button, a, input, select, summary';
 
 // What a control does and to what, from its data attributes or link. Empty when
 // they do not say. Its text is no help: it can change on use, or be the same in every row.
@@ -74,20 +74,18 @@ function controlKey(node) {
   return href || Object.keys(data).length ? JSON.stringify([node.tagName, data, href]) : '';
 }
 
-const rowKeys = (node) => [...(node.closest('tr')?.querySelectorAll(CONTROLS) || [node])].map(controlKey).filter(Boolean);
-
-// How to find a control again. marks are the keys that only its row has; the row
-// must still have all of them, as another row can share one of them later.
-function describeControl(area, node) {
-  const all = [...area.querySelectorAll(CONTROLS)].map(controlKey);
-  return { key: controlKey(node), marks: rowKeys(node).filter((k) => all.indexOf(k) === all.lastIndexOf(k)) };
+// Where a control is: the data-row of its row, which names what the row is about,
+// and what the control does. Empty without both.
+function controlPlace(node) {
+  const row = node.closest('tr')?.dataset.row;
+  const key = controlKey(node);
+  return row && key ? JSON.stringify([row, key]) : '';
 }
 
-// The same control in the rebuilt table, or null unless exactly one fits. A
+// The control at that place in the rebuilt table, or null unless exactly one fits. A
 // neighbour would do something else on the next key press.
-function findControl(area, { key, marks }) {
-  if (!key || !marks.length) return null;
-  const found = [...area.querySelectorAll(CONTROLS)].filter((node) => controlKey(node) === key && marks.every((k) => rowKeys(node).includes(k)));
+function findControl(area, place) {
+  const found = place ? [...area.querySelectorAll(CONTROLS)].filter((node) => controlPlace(node) === place) : [];
   return found.length === 1 ? found[0] : null;
 }
 
@@ -113,7 +111,7 @@ function keepTableAreas(container, replace) {
         label: node.getAttribute('aria-label'),
         left: node.scrollLeft || 0,
         focused: node === active || inside,
-        control: inside ? describeControl(node, active) : null,
+        place: inside ? controlPlace(active) : '',
         seen: inside && onScreen(active, node),
       };
     })
@@ -124,7 +122,7 @@ function keepTableAreas(container, replace) {
     const old = before.find((a) => a.label === node.getAttribute('aria-label'));
     if (old?.left) node.scrollLeft = old.left;
     if (!old?.focused) continue;
-    const control = old.control && findControl(node, old.control);
+    const control = findControl(node, old.place);
     (control || node).focus({ preventScroll: true });
     if (control && old.seen && !onScreen(control, node)) control.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }

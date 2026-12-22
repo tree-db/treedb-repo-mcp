@@ -590,7 +590,7 @@ input[type="checkbox"] {
 /* Clean Data Tables (inherits studio.css hairline border-top & tabular figures) */
 .table-wrap { width: 100%; overflow-x: auto; }
 /* Clear of the page header when a control is scrolled into view. */
-.table-wrap :is(a, button, input, select) { scroll-margin-block: 76px 8px; }
+.table-wrap :is(a, button, input, select, summary) { scroll-margin-block: 76px 8px; }
 /* Drawn inside, so a panel that hides overflow cannot cut it off. */
 .table-wrap:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .sr-only {
@@ -722,7 +722,6 @@ table.data-table tbody tr:hover { background: var(--selected); }
   :where(table.data-table:not(.messages-table)) { min-width: 720px; }
   table.data-table { table-layout: auto; }
   table.data-table td { overflow-wrap: break-word; }
-  table.data-table.calls-table { min-width: 1080px; }
   /* Let a card inside a grid stay as narrow as the screen, so its table can scroll. */
   .panel-card { min-width: 0; }
 }
