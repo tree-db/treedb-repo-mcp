@@ -260,6 +260,10 @@
   white-space: nowrap;
 }
 
+.compute-load-warning {
+  white-space: normal;
+}
+
 .compute-lease-timing {
   justify-self: end;
   white-space: nowrap;
@@ -473,10 +477,17 @@
 
 @media (max-width: 960px) {
   .compute-lease-row {
-    grid-template-columns: auto auto minmax(90px, 1fr) auto;
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .compute-lease-agent {
+    flex: 1 1 90px;
   }
   .compute-lease-task {
-    grid-column: 1 / -1;
+    flex: 1 0 100%;
+  }
+  .compute-lease-actions {
+    margin-left: auto;
   }
   .waitlist-row {
     grid-template-columns: auto minmax(90px, 1fr) auto auto;
