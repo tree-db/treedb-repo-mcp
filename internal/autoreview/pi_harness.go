@@ -612,6 +612,49 @@ func isTreeDBMCPToolName(name string) bool {
 	return strings.HasPrefix(low, "mcp__treedb__") || strings.HasPrefix(low, "treedb__") || strings.HasPrefix(low, "treedb_")
 }
 
+// isBadRequestedGitRefError reports whether low reflects a caller/model-supplied
+// invalid or nonexistent git ref (e.g. `resolve git ref "v0.1.24": ... Needed a
+// single revision`) rather than a transient sync, invalidation, missing PR ref,
+// or server outage.
+func isBadRequestedGitRefError(low string) bool {
+	if !strings.Contains(low, "resolve git ref") {
+		return false
+	}
+	for _, transient := range []string{
+		"invalidated by an in-progress",
+		"clean git working tree",
+		"couldn't find remote ref refs/pull/",
+		"store unavailable",
+		"base index changed concurrently",
+		"timed out",
+		"timeout",
+		"deadline exceeded",
+		"connection refused",
+		"connection reset",
+		"http 500",
+		"http 502",
+		"http 503",
+		"http 504",
+		"http 429",
+	} {
+		if strings.Contains(low, transient) {
+			return false
+		}
+	}
+	for _, badRef := range []string{
+		"needed a single revision",
+		"unknown revision",
+		"bad revision",
+		"not a valid object name",
+		"ambiguous argument",
+	} {
+		if strings.Contains(low, badRef) {
+			return true
+		}
+	}
+	return false
+}
+
 func detectPiMCPFailure(text string) string {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
@@ -625,6 +668,9 @@ func detectPiMCPFailure(text string) string {
 		"clean git working tree",
 		"invalidated by an in-progress",
 	} {
+		if needle == "failed closed" && isBadRequestedGitRefError(low) {
+			continue
+		}
 		if strings.Contains(low, needle) {
 			return trimmed
 		}
@@ -1348,6 +1394,9 @@ func IsRetryableInfraError(err error) bool {
 		"transport closed",
 		"stream closed",
 	} {
+		if needle == "failed closed" && isBadRequestedGitRefError(low) {
+			continue
+		}
 		if strings.Contains(low, needle) {
 			return true
 		}

@@ -34,7 +34,7 @@ You are reviewing a GitHub pull request using TreeDB MCP tools pinned to the PR 
 
 ## Retrieval
 Pass the full head_sha as ref for head lookups. If <treedb-review-dossier> is already injected in context with verified outline, hunks, and evidence payloads for this commit pair, do NOT re-call review_context(view="outline"/"hunks"/"evidence") at offset 0 or re-read delivered spans. Otherwise, issue review_context(view="outline"), view="evidence", and view="hunks" (when advertised) in parallel in Turn 1 using both full SHAs; verify snapshot.base_commit, snapshot.verified_commit and snapshot.drift. Never fan out all 6 views at once; fetch symbols, callers, tests or memories selectively only when needed, and prefer code_graph(mode="callers", ref=head_sha) before fuzzy search for a known identifier. If views are unavailable, use legacy review_context and verify the same commit pair.
-Issue independent lookups together using paths, names, phrases, symbols, or multiple allowed calls, merging overlapping ranges. Fetch missing changed ranges and independently verify every candidate finding and its material callers with small get_file_context batches pinned to head_sha, with explicit line ranges and max_bytes=16384 (keeping at least one separate direct verified head source read for audit). To continue, drop paths before next.path_index (zero-based), update the first remaining start_line to next.start_line, and keep the remaining ends. Verify the source snapshot and actual returned spans. If bounded reads are unavailable, omit max_bytes, use ranges of up to 120 lines, and resume at the last verified end_line plus one.
+Minimize model turns by batching aggressively: issue independent get_file_context, code_graph, find_symbol, search_code, and phrase_search calls together in parallel in the same turn or combine heterogeneous read-only lookups in a single batch_query call instead of issuing one tool call per turn. Use paths, names, phrases, or symbols to pack related lookups and merge overlapping ranges. Fetch missing changed ranges and independently verify every candidate finding and its material callers with small get_file_context batches pinned to head_sha, with explicit line ranges and max_bytes=16384 (keeping at least one separate direct verified head source read for audit). To continue, drop paths before next.path_index (zero-based), update the first remaining start_line to next.start_line, and keep the remaining ends. Verify the source snapshot and actual returned spans. If bounded reads are unavailable, omit max_bytes, use ranges of up to 120 lines, and resume at the last verified end_line plus one.
 Use search_code with a nonempty query or scope an intentional file listing with path_prefix or path_glob. For literal calls use phrase_search with ref=head_sha and exact_literal=true. Inspect deletions using a verified complete diff or the old path at base_sha, then verify surviving callers at head_sha. If omitted_by_parent_cap is positive, increase max_per_parent to see more hits per file.
 
 ## Rules
@@ -557,6 +557,23 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 		env = setEnvKey(env, "TREEDB_MCP_URL", mcpURL)
 	}
 
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// For pi runs without pi-treedb attached, deterministically pre-gather a
+	// bounded turn-0 <treedb-review-dossier> over MCP and always append generic
+	// parallel/batch tool-call guidance (even when SkillPrompt is overridden).
+	if kind == config.AutoReviewRunnerPi {
+		dossier := ""
+		if mcpURL != "" && !strings.Contains(strings.ToLower(r.Extension), "pi-treedb") {
+			dossier = pregatherPiReviewDossier(runCtx, mcpURL, r.MCPAuthHeader, traceID, req)
+			if dossier != "" && r.Logf != nil {
+				r.Logf("autoreview: injected pi turn-0 dossier for %s#%d@%s (%d bytes)", req.Repo, req.PRNumber, shortSHA(req.HeadSHA), len(dossier))
+			}
+		}
+		prompt = augmentPiPrompt(prompt, dossier)
+	}
+
 	harness, ok := LookupHarness(kind)
 	if !ok {
 		return ReviewOutput{}, fmt.Errorf("autoreview: unsupported runner %q (supported: %s)", kind, strings.Join(SupportedHarnesses(), ", "))
@@ -575,9 +592,6 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 		env = setEnvKey(env, k, v)
 	}
 	env = ensureBinDirInPATH(env, hCmd.Bin)
-
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 
 	start := time.Now()
 	var pendingTraces []piPendingTrace
