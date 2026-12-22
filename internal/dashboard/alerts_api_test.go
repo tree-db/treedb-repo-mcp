@@ -78,6 +78,20 @@ func TestAlertRules(t *testing.T) {
 		t.Fatalf("three steps are not a rate: %+v", c)
 	}
 
+	group, _ := traces.ParseFingerprint(c.Findings[0].Key)
+	if err := ts.SetIssueResolved(ctx, traces.RollupQuery{Window: alertErrorPeriod}, group, true); err != nil {
+		t.Fatal(err)
+	}
+	if c := checkNewErrors(ctx, ts); !c.Complete || len(c.Findings) != 0 {
+		t.Fatalf("a resolved error is no news: %+v", c)
+	}
+	if _, err := ts.WriteSpans(ctx, []traces.SpanRecord{{TraceID: "t", SpanID: "again", OpName: "chat", Status: "error", ErrorType: "timeout", ErrorMessage: "never seen", StartNs: time.Now().UnixNano(), DurationMs: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if again := checkNewErrors(ctx, ts); !again.Complete || len(again.Findings) != 1 || again.Findings[0].Title != "Error is back: timeout" || again.Findings[0].Key == c.Findings[0].Key {
+		t.Fatalf("a returned error = %+v", again)
+	}
+
 	at := now.UTC().Truncate(24 * time.Hour).Add(24*time.Hour - 1) // the end of today
 	if now.UTC().Add(-2*time.Minute).Day() != now.UTC().Day() {
 		t.Skip("right after midnight UTC")
