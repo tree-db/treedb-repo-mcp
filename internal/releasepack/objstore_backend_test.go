@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -386,5 +387,240 @@ func TestObjectStoreSnapshotAdapterRoundTripAndRollbackSafeGC(t *testing.T) {
 		RollbackPointerKey: DefaultRollbackPointerKey,
 	}); err == nil {
 		t.Fatalf("expected GarbageCollect to fail closed on corrupt rollback pointer")
+	}
+}
+
+type nonConditionalBackend struct {
+	inner objstore.Backend
+	puts  int
+}
+
+func (b *nonConditionalBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+
+func (b *nonConditionalBackend) GetRange(ctx context.Context, key string, off, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, length)
+}
+
+func (b *nonConditionalBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	b.puts++
+	return b.inner.Put(ctx, key, data, contentType)
+}
+
+func (b *nonConditionalBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+type failRollbackPutBackend struct {
+	objstore.Backend
+	objstore.ConditionalBackend
+	rollbackKey string
+	err         error
+}
+
+func (b *failRollbackPutBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	if key == b.rollbackKey {
+		return b.err
+	}
+	return b.Backend.Put(ctx, key, data, contentType)
+}
+
+func TestObjStorePublishPackRejectsUnsupportedFenceBeforeUpload(t *testing.T) {
+	ctx := context.Background()
+	fsBackend, err := NewObjectStoreBackend(ObjectStoreConfig{
+		Provider: ObjectStoreProviderFS,
+		Endpoint: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewObjectStoreBackend(fs): %v", err)
+	}
+	nonCond := &nonConditionalBackend{inner: fsBackend}
+	adapter, err := NewObjectStoreSnapshotAdapter(nonCond, "org/repo")
+	if err != nil {
+		t.Fatalf("NewObjectStoreSnapshotAdapter: %v", err)
+	}
+
+	t0 := time.Date(2026, 12, 22, 2, 0, 0, 0, time.UTC)
+	pack := makeTestPack(t, t.TempDir(), "111111111111", t0, []byte("shared"), []byte("unique"), []byte("col"))
+
+	_, err = adapter.PublishPack(ctx, pack, PublishPackOptions{
+		SnapshotID:   "snap-fenced",
+		CreatedAt:    t0,
+		ExpectedETag: "etag-expected",
+	})
+	if err == nil {
+		t.Fatalf("PublishPack with ExpectedETag on non-conditional backend succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), "ExpectedETag") {
+		t.Fatalf("expected error mentioning ExpectedETag, got: %v", err)
+	}
+	if nonCond.puts != 0 {
+		t.Fatalf("expected zero uploads before rejecting unsupported ExpectedETag, got %d puts", nonCond.puts)
+	}
+
+	// Explicit AllowUnconditional permits unfenced publish on non-conditional backend.
+	res, err := adapter.PublishPack(ctx, pack, PublishPackOptions{
+		SnapshotID:         "snap-unfenced",
+		CreatedAt:          t0,
+		AllowUnconditional: true,
+	})
+	if err != nil {
+		t.Fatalf("PublishPack with AllowUnconditional failed: %v", err)
+	}
+	if res.SnapshotManifest == nil || res.SnapshotManifest.SnapshotID != "snap-unfenced" {
+		t.Fatalf("unexpected result manifest: %+v", res.SnapshotManifest)
+	}
+}
+
+func TestObjStorePublishPackImmutabilityCollision(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	backend, err := NewObjectStoreBackend(ObjectStoreConfig{
+		Provider: ObjectStoreProviderFS,
+		Endpoint: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewObjectStoreBackend(fs): %v", err)
+	}
+	adapter, err := NewObjectStoreSnapshotAdapter(backend, "org/repo")
+	if err != nil {
+		t.Fatalf("NewObjectStoreSnapshotAdapter: %v", err)
+	}
+
+	t0 := time.Date(2026, 12, 22, 3, 0, 0, 0, time.UTC)
+	p1 := makeTestPack(t, workDir, "aaaaaaaaaaaa", t0, []byte("shared-1"), []byte("unique-1"), []byte("col-1"))
+	r1, err := adapter.PublishPack(ctx, p1, PublishPackOptions{
+		SnapshotID: "snap-immutable",
+		CreatedAt:  t0,
+	})
+	if err != nil {
+		t.Fatalf("PublishPack(initial): %v", err)
+	}
+
+	origMetaKey := adapter.resolveObjectKey(r1.SnapshotManifest.MetaFile)
+	origMeta, err := backend.Get(ctx, origMetaKey)
+	if err != nil {
+		t.Fatalf("get orig meta: %v", err)
+	}
+	origPackKey := adapter.snapshotPackManifestKey("snap-immutable")
+	origPack, err := backend.Get(ctx, origPackKey)
+	if err != nil {
+		t.Fatalf("get orig companion manifest: %v", err)
+	}
+
+	// Attempt to re-publish same SnapshotID with different companion manifest / meta bytes.
+	pCollision := makeTestPack(t, workDir, "bbbbbbbbbbbb", t0, []byte("shared-2"), []byte("unique-2"), []byte("col-2"))
+	if _, err := adapter.PublishPack(ctx, pCollision, PublishPackOptions{
+		SnapshotID:   "snap-immutable",
+		CreatedAt:    t0,
+		ExpectedETag: r1.ETag,
+	}); err == nil {
+		t.Fatalf("expected immutability collision error for companion manifest overwrite")
+	}
+
+	gotPack, err := backend.Get(ctx, origPackKey)
+	if err != nil || string(gotPack) != string(origPack) {
+		t.Fatalf("companion manifest was mutated on failed promotion: err=%v", err)
+	}
+	gotMeta, err := backend.Get(ctx, origMetaKey)
+	if err != nil || string(gotMeta) != string(origMeta) {
+		t.Fatalf("meta archive was mutated on failed promotion: err=%v", err)
+	}
+
+	// Re-publishing identical meta archive name with different content under the same SnapshotID must also fail.
+	pMetaCollision := makeTestPack(t, workDir, "aaaaaaaaaaaa", t0, []byte("shared-1"), []byte("unique-1"), []byte("col-1"))
+	differentMeta := []byte(strings.Repeat("x", len(origMeta)))
+	if err := os.WriteFile(pMetaCollision.RemoteIndexArchivePath, differentMeta, 0o644); err != nil {
+		t.Fatalf("overwrite local meta: %v", err)
+	}
+	if _, err := adapter.PublishPack(ctx, pMetaCollision, PublishPackOptions{
+		SnapshotID:   "snap-immutable",
+		CreatedAt:    t0,
+		ExpectedETag: r1.ETag,
+	}); err == nil {
+		t.Fatalf("expected immutability collision error for same-size meta archive content mismatch")
+	}
+	gotMeta, err = backend.Get(ctx, origMetaKey)
+	if err != nil || string(gotMeta) != string(origMeta) {
+		t.Fatalf("meta archive was mutated on same-size collision: err=%v", err)
+	}
+}
+
+func TestObjStorePublishPackRollbackPointerErrorPopulatesCommittedResult(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	fsBackend, err := NewObjectStoreBackend(ObjectStoreConfig{
+		Provider: ObjectStoreProviderFS,
+		Endpoint: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewObjectStoreBackend(fs): %v", err)
+	}
+	condFS, ok := fsBackend.(objstore.ConditionalBackend)
+	if !ok {
+		t.Fatalf("expected FS backend to implement ConditionalBackend")
+	}
+
+	baseAdapter, err := NewObjectStoreSnapshotAdapter(fsBackend, "org/repo")
+	if err != nil {
+		t.Fatalf("NewObjectStoreSnapshotAdapter: %v", err)
+	}
+	t0 := time.Date(2026, 12, 22, 4, 0, 0, 0, time.UTC)
+	p1 := makeTestPack(t, workDir, "aaaaaaaaaaaa", t0, []byte("shared"), []byte("unique-1"), []byte("col-1"))
+	r1, err := baseAdapter.PublishPack(ctx, p1, PublishPackOptions{
+		SnapshotID: "snap-1",
+		CreatedAt:  t0,
+	})
+	if err != nil {
+		t.Fatalf("PublishPack(snap-1): %v", err)
+	}
+
+	sentinel := errors.New("simulated rollback pointer failure")
+	rbKey := baseAdapter.joinKey(DefaultRollbackPointerKey)
+	failAdapter, err := NewObjectStoreSnapshotAdapter(&failRollbackPutBackend{
+		Backend:            fsBackend,
+		ConditionalBackend: condFS,
+		rollbackKey:        rbKey,
+		err:                sentinel,
+	}, "org/repo")
+	if err != nil {
+		t.Fatalf("NewObjectStoreSnapshotAdapter(fail): %v", err)
+	}
+
+	p2 := makeTestPack(t, workDir, "bbbbbbbbbbbb", t0.Add(time.Minute), []byte("shared"), []byte("unique-2"), []byte("col-2"))
+	r2, err := failAdapter.PublishPack(ctx, p2, PublishPackOptions{
+		SnapshotID:         "snap-2",
+		CreatedAt:          t0.Add(time.Minute),
+		ExpectedETag:       r1.ETag,
+		RollbackPointerKey: DefaultRollbackPointerKey,
+	})
+	if err == nil {
+		t.Fatalf("expected RollbackPointerError, got nil")
+	}
+	var rbErr *RollbackPointerError
+	if !errors.As(err, &rbErr) {
+		t.Fatalf("expected errors.As(*RollbackPointerError), got %T: %v", err, err)
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected errors.Is(err, sentinel), got: %v", err)
+	}
+	if r2.SnapshotManifest == nil || r2.SnapshotManifest.SnapshotID != "snap-2" {
+		t.Fatalf("expected committed SnapshotManifest snap-2, got %+v", r2.SnapshotManifest)
+	}
+	if r2.ETag == "" || r2.ETag == r1.ETag {
+		t.Fatalf("expected updated committed ETag, got r2=%q r1=%q", r2.ETag, r1.ETag)
+	}
+	if rbErr.SnapshotID != "snap-2" || rbErr.ETag != r2.ETag || rbErr.Key != rbKey {
+		t.Fatalf("unexpected RollbackPointerError fields: %+v", rbErr)
+	}
+
+	// Verify live manifest really points to snap-2.
+	live, _, liveETag, err := baseAdapter.PullManifest(ctx, PullOptions{})
+	if err != nil {
+		t.Fatalf("PullManifest(live): %v", err)
+	}
+	if live.SnapshotID != "snap-2" || liveETag != r2.ETag {
+		t.Fatalf("live manifest = (%q, %q), want (snap-2, %q)", live.SnapshotID, liveETag, r2.ETag)
 	}
 }
