@@ -1195,15 +1195,18 @@ test('Traces tab says when totals or the list are partial', async () => {
   };
 
   const both = await render({ rollTruncated: true, listTruncated: true });
-  assert.equal(both.note, 'Partial data: totals cover the newest 20,000 spans scanned, not the full window. Partial list: older matching traces may be missing.');
+  assert.equal(both.note, 'Partial data: totals cover the newest 20,000 spans scanned, not the full window. Partial list: the scan stopped early, so traces may be missing and row totals may be low.');
   assert.equal(both.role, 'status');
   assert.doesNotMatch(both.text, /\$0\.00/);
 
   const listOnly = await render({ rollTruncated: false, listTruncated: true });
-  assert.equal(listOnly.note, 'Partial list: older matching traces may be missing.');
+  assert.equal(listOnly.note, 'Partial list: the scan stopped early, so traces may be missing and row totals may be low.');
 
   const moreRows = await render({ rollTruncated: false, listTruncated: false, hasMore: true, rows: 50 });
   assert.equal(moreRows.note, 'The list shows the newest 50 matching traces. Older ones exist.');
+
+  const moreAndCut = await render({ rollTruncated: false, listTruncated: true, hasMore: true, rows: 50 });
+  assert.match(moreAndCut.note, /Older ones exist\. Partial list: the scan stopped early/);
 
   const complete = await render({ rollTruncated: false, listTruncated: false, rows: 50 });
   assert.equal(complete.note, '');
