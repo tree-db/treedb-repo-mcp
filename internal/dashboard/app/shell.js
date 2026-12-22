@@ -76,6 +76,7 @@ function initShell() {
   let refreshPhase = 'idle';
   let viewLoaded = false;
   let anchorPending = true;
+  let anchorShown = false; // the page went to the section, and nobody has scrolled since
   let rendered = false; // the view shows what the address asks for
   let manualFreshPending = false;
   let editPauseDepth = 0;
@@ -401,6 +402,7 @@ function initShell() {
     const target = anchorPending && rendered && anchor && document.getElementById(anchor);
     if (!target || !target.getClientRects().length) return; // not there yet, or in a hidden tab
     anchorPending = false;
+    anchorShown = true;
     target.scrollIntoView({ block: 'start' });
   }
 
@@ -474,6 +476,7 @@ function initShell() {
           try { activeModule.unmount(buildCtx()); } catch {}
         }
         activeModule = null;
+        anchorPending ||= anchorShown; // the section is gone again
         clearAndAppend(viewRoot, components.errorState(err?.message || 'Request failed', () => poll.runNow()));
       }
     } finally {
@@ -519,11 +522,14 @@ function initShell() {
       scrollToAnchor();
     }
   });
-  const stopAnchor = () => { anchorPending = false; };
+  const stopAnchor = () => { anchorPending = false; anchorShown = false; };
   window.addEventListener('wheel', stopAnchor, { passive: true });
   window.addEventListener('touchmove', stopAnchor, { passive: true });
   window.addEventListener('keydown', (ev) => {
-    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(ev.key)) stopAnchor();
+    // Only keys that scroll the page: not in a field, and Space not on a button.
+    if (ev.defaultPrevented || ev.target.closest?.('input, textarea, select')) return;
+    if (ev.key === ' ' && ev.target.closest?.('button, summary')) return;
+    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(ev.key)) stopAnchor();
   });
 
   // Wire primary nav clicks (SPA transitions; allow Cmd/Ctrl-click new tab)
