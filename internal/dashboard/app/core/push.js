@@ -247,6 +247,7 @@ export function createPushClient({
       },
       onEvent: (evt) => {
         if (!isCurrent(gen)) return;
+        attempt = 0;
         lastEventId = parser.getLastEventId();
         if (typeof onEvent === 'function') {
           try {
@@ -276,7 +277,14 @@ export function createPushClient({
         return;
       }
 
-      attempt = 0;
+      const contentType = resp.headers?.get?.('content-type') || '';
+      if (!contentType.toLowerCase().includes('text/event-stream')) {
+        const typeErr = new Error(`Invalid SSE content-type: ${contentType || 'missing'}`);
+        if (typeof onError === 'function') onError(typeErr);
+        scheduleReconnect(typeErr, gen);
+        return;
+      }
+
       setStatus('open', null);
 
       if (!resp.body || typeof resp.body.getReader !== 'function') {

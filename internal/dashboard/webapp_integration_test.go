@@ -590,3 +590,260 @@ func TestWebAppLoginProvidersHiddenWithoutLoginURL(t *testing.T) {
 		t.Fatalf("expected login_url and login_providers omitted without configured LoginURL, got %+v", meta)
 	}
 }
+
+func TestWebAppRPCOverlappingWildcardAndPrivateRoute(t *testing.T) {
+	type msgResp struct {
+		Route string `json:"route"`
+	}
+	router := rpc.NewRouter(rpc.RouterOptions{})
+	rpc.Handle(router, http.MethodGet, "/items/", func(context.Context, rpc.Empty) (msgResp, error) {
+		return msgResp{Route: "public-wildcard"}, nil
+	}, rpc.WithPublic(), rpc.WithName("items_public"))
+	rpc.Handle(router, http.MethodGet, "/items/secret", func(context.Context, rpc.Empty) (msgResp, error) {
+		return msgResp{Route: "private-secret"}, nil
+	}, rpc.WithName("items_secret"))
+	rpc.Handle(router, http.MethodGet, "/docs/{id}", func(context.Context, rpc.Empty) (msgResp, error) {
+		return msgResp{Route: "public-param"}, nil
+	}, rpc.WithPublic(), rpc.WithName("docs_public"))
+	rpc.Handle(router, http.MethodGet, "/docs/internal", func(context.Context, rpc.Empty) (msgResp, error) {
+		return msgResp{Route: "private-internal"}, nil
+	}, rpc.WithName("docs_internal"))
+
+	// Without AuthMiddleware: public wildcards work, overlapping non-public routes fail closed (404).
+	anonMux := http.NewServeMux()
+	MountWebApp(anonMux, WebAppConfig{RPCRouter: router})
+	anonSrv := httptest.NewServer(anonMux)
+	defer anonSrv.Close()
+
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/api/v2/rpc/items/hello", http.StatusOK},
+		{"/api/v2/rpc/items/secret", http.StatusNotFound},
+		{"/api/v2/rpc/docs/readme", http.StatusOK},
+		{"/api/v2/rpc/docs/internal", http.StatusNotFound},
+	} {
+		resp, err := http.Get(anonSrv.URL + tc.path)
+		if err != nil {
+			t.Fatalf("anon GET %s: %v", tc.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("anon GET %s status=%d want %d", tc.path, resp.StatusCode, tc.want)
+		}
+	}
+
+	// With AuthMiddleware: public wildcards work, overlapping non-public routes require auth (401).
+	store := auth.NewMemoryStore()
+	mw := auth.NewMiddleware(auth.MiddlewareConfig{Store: store, InsecureAllowHTTP: true})
+	guardedMux := http.NewServeMux()
+	MountWebApp(guardedMux, WebAppConfig{
+		AuthStore:      store,
+		AuthMiddleware: mw,
+		RPCRouter:      router,
+	})
+	guardedSrv := httptest.NewServer(guardedMux)
+	defer guardedSrv.Close()
+
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/api/v2/rpc/items/hello", http.StatusOK},
+		{"/api/v2/rpc/items/secret", http.StatusUnauthorized},
+		{"/api/v2/rpc/docs/readme", http.StatusOK},
+		{"/api/v2/rpc/docs/internal", http.StatusUnauthorized},
+	} {
+		resp, err := http.Get(guardedSrv.URL + tc.path)
+		if err != nil {
+			t.Fatalf("guarded GET %s: %v", tc.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("guarded GET %s status=%d want %d", tc.path, resp.StatusCode, tc.want)
+		}
+	}
+}
+
+func TestWebAppStreamRevocationDisconnectsOpenStream(t *testing.T) {
+	now := time.Now().UTC()
+	store := auth.NewMemoryStore()
+	mw := auth.NewMiddleware(auth.MiddlewareConfig{
+		Store:             store,
+		InsecureAllowHTTP: true,
+	})
+	hub := push.NewHub(push.Config{
+		Filter:            push.TenantRLSFilter,
+		HeartbeatInterval: 10 * time.Second,
+		RetryInterval:     time.Second,
+	})
+	defer hub.Close()
+
+	adminUser, err := store.CreateUser(auth.User{
+		Email:          "admin@acme.test",
+		DisplayName:    "Admin",
+		TenantID:       "acme",
+		Provider:       "local",
+		ProviderUserID: "admin-1",
+		Role:           auth.RoleAdmin,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	})
+	if err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+	alice, err := store.CreateUser(auth.User{
+		Email:          "alice@acme.test",
+		DisplayName:    "Alice",
+		TenantID:       "acme",
+		Provider:       "local",
+		ProviderUserID: "alice-1",
+		Role:           auth.RoleViewer,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	})
+	if err != nil {
+		t.Fatalf("create alice: %v", err)
+	}
+
+	makeSession := func(userID string) (*http.Cookie, string) {
+		raw, err := auth.GenerateOpaqueToken(32)
+		if err != nil {
+			t.Fatalf("gen session token: %v", err)
+		}
+		csrf, err := auth.GenerateOpaqueToken(16)
+		if err != nil {
+			t.Fatalf("gen csrf: %v", err)
+		}
+		if _, err := store.CreateSession(auth.Session{
+			UserID:    userID,
+			TokenHash: auth.HashToken(raw),
+			CSRFToken: csrf,
+			CreatedAt: now,
+			ExpiresAt: now.Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		return &http.Cookie{Name: auth.DefaultSessionCookieName, Value: raw, Path: "/"}, csrf
+	}
+
+	adminCookie, adminCSRF := makeSession(adminUser.ID)
+	aliceCookie, aliceCSRF := makeSession(alice.ID)
+
+	rawAPITok, err := auth.GenerateOpaqueToken(32)
+	if err != nil {
+		t.Fatalf("gen api token: %v", err)
+	}
+	tokExp := now.Add(time.Hour)
+	apiTok, err := store.CreateAPIToken(auth.APIToken{
+		UserID:    alice.ID,
+		Name:      "stream-tok",
+		TokenHash: auth.HashToken(rawAPITok),
+		Prefix:    rawAPITok[:8],
+		CreatedAt: now,
+		ExpiresAt: &tokExp,
+	})
+	if err != nil {
+		t.Fatalf("create api token: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	MountWebApp(mux, WebAppConfig{
+		AuthStore:              store,
+		AuthMiddleware:         mw,
+		PushHub:                hub,
+		StreamPolicy:           StreamPolicyProtected,
+		StreamFilterConfigured: true,
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	openStream := func(cookie *http.Cookie, bearer string) (*http.Response, chan struct{}, context.CancelFunc) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v2/stream", nil)
+		if err != nil {
+			t.Fatalf("new sse req: %v", err)
+		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("open sse: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			t.Fatalf("open sse status=%d want 200", resp.StatusCode)
+		}
+		eofCh := make(chan struct{})
+		go func() {
+			defer close(eofCh)
+			defer resp.Body.Close()
+			_, _ = io.Copy(io.Discard, resp.Body)
+		}()
+		return resp, eofCh, cancel
+	}
+
+	waitClosed := func(name string, ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("expected %s SSE stream to disconnect after revocation", name)
+		}
+	}
+
+	// 1. Session logout disconnects that session's open stream.
+	_, sessionEOF, sessionCancel := openStream(aliceCookie, "")
+	defer sessionCancel()
+	logoutReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/auth/logout", nil)
+	logoutReq.AddCookie(aliceCookie)
+	logoutReq.Header.Set(auth.DefaultCSRFHeaderName, aliceCSRF)
+	logoutResp, err := srv.Client().Do(logoutReq)
+	if err != nil {
+		t.Fatalf("logout req: %v", err)
+	}
+	logoutResp.Body.Close()
+	if logoutResp.StatusCode != http.StatusOK {
+		t.Fatalf("logout status=%d want 200", logoutResp.StatusCode)
+	}
+	waitClosed("alice session", sessionEOF)
+
+	// 2. Token revocation via admin API disconnects that token's open stream.
+	_, tokEOF, tokCancel := openStream(nil, rawAPITok)
+	defer tokCancel()
+	delReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/admin/tokens/"+apiTok.ID, nil)
+	delReq.AddCookie(adminCookie)
+	delReq.Header.Set(auth.DefaultCSRFHeaderName, adminCSRF)
+	delResp, err := srv.Client().Do(delReq)
+	if err != nil {
+		t.Fatalf("delete token req: %v", err)
+	}
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("delete token status=%d want 200", delResp.StatusCode)
+	}
+	waitClosed("alice token", tokEOF)
+
+	// 3. Disabling a user via admin API disconnects their open stream.
+	aliceCookie2, _ := makeSession(alice.ID)
+	_, disableEOF, disableCancel := openStream(aliceCookie2, "")
+	defer disableCancel()
+	patchReq, _ := http.NewRequest(http.MethodPatch, srv.URL+"/admin/users/"+alice.ID, strings.NewReader(`{"disabled":true}`))
+	patchReq.AddCookie(adminCookie)
+	patchReq.Header.Set(auth.DefaultCSRFHeaderName, adminCSRF)
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchResp, err := srv.Client().Do(patchReq)
+	if err != nil {
+		t.Fatalf("disable user req: %v", err)
+	}
+	patchResp.Body.Close()
+	if patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("disable user status=%d want 200", patchResp.StatusCode)
+	}
+	waitClosed("disabled alice", disableEOF)
+}

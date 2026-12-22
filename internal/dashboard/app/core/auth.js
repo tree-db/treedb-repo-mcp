@@ -304,6 +304,7 @@ export function createAuthClient({
 } = {}) {
   let state = createLoginGateState();
   let csrfToken = '';
+  let generation = 0;
   const listeners = new Set();
   if (typeof onChange === 'function') listeners.add(onChange);
 
@@ -325,6 +326,7 @@ export function createAuthClient({
   }
 
   async function loadSession({ signal } = {}) {
+    const gen = ++generation;
     setState(reduceLoginGate(state, { type: 'SESSION_CHECK_START' }));
     try {
       const resp = await fetchImpl(resolveUrl(sessionPath), {
@@ -334,6 +336,7 @@ export function createAuthClient({
         signal,
         headers: { Accept: 'application/json' },
       });
+      if (gen !== generation) return state;
       if (resp.status === 401) {
         csrfToken = '';
         return setState(reduceLoginGate(state, { type: 'SESSION_LOADED', principal: null }));
@@ -346,11 +349,12 @@ export function createAuthClient({
         return setState(reduceLoginGate(state, { type: 'SESSION_ERROR', error: `HTTP ${resp.status}` }));
       }
       const data = await resp.json();
+      if (gen !== generation) return state;
       const principal = data?.principal ?? (data?.authenticated === false ? null : data);
       csrfToken = principal ? String(data?.csrf_token ?? principal?.csrf_token ?? '') : '';
       return setState(reduceLoginGate(state, { type: 'SESSION_LOADED', principal }));
     } catch (err) {
-      if (signal?.aborted) return state;
+      if (gen !== generation || signal?.aborted) return state;
       csrfToken = '';
       return setState(reduceLoginGate(state, {
         type: 'SESSION_ERROR',
@@ -373,6 +377,7 @@ export function createAuthClient({
         headers,
       });
       if (resp.ok || resp.status === 401) {
+        generation += 1;
         csrfToken = '';
         setState(reduceLoginGate(state, { type: 'LOGOUT' }));
       }
