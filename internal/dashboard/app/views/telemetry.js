@@ -2256,7 +2256,9 @@ function handleDelegatedClick(ev) {
       return;
     }
     if (act === 'traces-search-older' || act === 'traces-search-newest') {
-      const { older_until: until, older_after: after } = (act === 'traces-search-older' && st.tracesData?.search) || {};
+      // The list can still be that of the search before.
+      const current = st.tracesKey === tracesScopeKey(ctx.state, st.tracesFilters);
+      const { older_until: until, older_after: after } = (act === 'traces-search-older' && current && st.tracesData?.search) || {};
       st.tracesOlder = until ? { scope: buildTracesQuery(ctx.state, st.tracesFilters), until, after } : null;
       void loadTraces(ctx);
       return;
