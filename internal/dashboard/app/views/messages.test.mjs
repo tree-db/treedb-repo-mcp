@@ -835,7 +835,6 @@ test('long message disclosure, filter controls, and repo-scoped agents batch pat
   for (const open of [true, false]) {
     const box = h.root.querySelector('.msg-full-disclosure');
     box.open = open;
-    box.dispatchEvent({ type: 'toggle' });
     await messagesView.refresh(h.ctx);
     const next = h.root.querySelector('.msg-full-disclosure');
     assert.ok(next !== box);

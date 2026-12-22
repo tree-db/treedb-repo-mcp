@@ -179,6 +179,7 @@
 }
 
 /* Fixed-Layout Table Column Widths */
+.calls-table { min-width: 1180px; }
 .calls-table .col-time { width: 88px; }
 .calls-table .col-tool { width: 172px; }
 .calls-table .col-repo { width: 155px; }
