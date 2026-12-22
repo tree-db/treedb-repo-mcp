@@ -89,6 +89,8 @@ func TestTraceTotalsAPI(t *testing.T) {
 		getJSON(t, h, strings.Replace("/api/traces/timeseries?x=1"+bad, "x=1&", "", 1), http.StatusBadRequest)
 	}
 	getJSON(t, h, "/api/traces/timeseries?step=day&group_by=tool", http.StatusBadRequest)
+	getJSON(t, h, path+"&step=day&top_by=tokens", http.StatusBadRequest)
+	getJSON(t, h, path+"&step=day&top_by=cost", http.StatusOK)
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path+"&step=day", nil))
