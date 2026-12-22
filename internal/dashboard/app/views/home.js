@@ -155,10 +155,11 @@ function tracePath(route, state, params) {
 let view = null; // what is on the page
 
 // A link to another place of the dashboard. It keeps the repo and the time window;
-// to.window overrides the window.
+// to.window and to.repo override them.
 export function link(ctx, to, attrs, ...children) {
   const sp = new URLSearchParams({ view: to.view, ...(to.subview ? { subview: to.subview } : {}), ...to.params });
-  if (ctx.state.repo) sp.set('repo', ctx.state.repo);
+  const repo = to.repo ?? ctx.state.repo;
+  if (repo) sp.set('repo', repo);
   const window = to.window || ctx.state.window;
   if (window) sp.set('window', window);
   return el('a', {
@@ -167,13 +168,13 @@ export function link(ctx, to, attrs, ...children) {
     onClick: (ev) => {
       if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
       ev.preventDefault();
-      ctx.ui.navigate(to.view, { subview: to.subview || '', anchor: to.anchor || '', params: to.params || {}, window: to.window });
+      ctx.ui.navigate(to.view, { subview: to.subview || '', anchor: to.anchor || '', params: to.params || {}, window: to.window, repo: to.repo });
     },
   }, ...children);
 }
 
 // Replaces a list only when it changed, so that a refresh does not take the focus.
-function replaceIfNew(box, data, draw) {
+export function replaceIfNew(box, data, draw) {
   const key = JSON.stringify(data);
   if (box.dataset.key === key) return;
   box.dataset.key = key;

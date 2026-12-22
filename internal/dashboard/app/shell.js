@@ -57,6 +57,7 @@ function initShell() {
   const syncStatus = document.getElementById('syncStatus');
   const manualRefreshBtn = document.getElementById('manualRefreshBtn');
   const themeToggle = document.getElementById('themeToggle');
+  const settingsLink = document.getElementById('settingsLink');
   const globalSearch = document.getElementById('globalSearch');
   const searchKbdHint = document.getElementById('searchKbdHint');
   const searchClearBtn = document.getElementById('searchClearBtn');
@@ -148,13 +149,13 @@ function initShell() {
 
     // Nav links (keep href in sync with current scope for Cmd/Ctrl-click new tabs)
     if (primaryNav) {
-      for (const a of primaryNav.querySelectorAll('.app-nav-link')) {
+      for (const a of [...primaryNav.querySelectorAll('.app-nav-link'), ...(settingsLink ? [settingsLink] : [])]) {
         const dest = navTarget(a.dataset.view, st);
         a.hidden = !isViewVisibleInMode(dest.view, st.mode);
         a.href = buildURL(location.pathname, { ...st, ...dest, anchor: '', params: {} });
         if (a.dataset.view === activeNavId(st)) {
           a.setAttribute('aria-current', 'page');
-          if (primaryNav && typeof primaryNav.scrollLeft === 'number' && typeof a.offsetLeft === 'number') {
+          if (a !== settingsLink && typeof primaryNav.scrollLeft === 'number' && typeof a.offsetLeft === 'number') {
             const left = a.offsetLeft;
             const right = left + (a.offsetWidth || 0);
             if (left < primaryNav.scrollLeft) primaryNav.scrollLeft = left;
@@ -533,10 +534,10 @@ function initShell() {
     if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(ev.key)) stopAnchor();
   });
 
-  // Wire primary nav clicks (SPA transitions; allow Cmd/Ctrl-click new tab)
-  if (primaryNav) {
-    primaryNav.addEventListener('click', (ev) => {
-      const link = ev.target.closest?.('.app-nav-link');
+  // Wire nav clicks (SPA transitions; allow Cmd/Ctrl-click new tab)
+  for (const nav of [primaryNav, settingsLink]) {
+    nav?.addEventListener('click', (ev) => {
+      const link = ev.target.closest?.('.app-nav-link, .app-settings-link');
       if (!link || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
       ev.preventDefault();
       const dest = navTarget(link.dataset.view, store.getState());
