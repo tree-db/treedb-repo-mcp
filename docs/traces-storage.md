@@ -129,7 +129,7 @@ It lists the groups that have an error in the period, largest first: `count`, `f
 
 **What is left out:**
 
-- `covered_from`, `covered_to` and `complete` mean the same as in rollups.
+- `covered_from`, `covered_to` and `complete` mean the same as in rollups, and a filter uses its index in the same way.
 - `other` counts the errors past 1,000 groups per hour, or per request. They are in no issue, so counts can be too low when it is not 0.
 - `first_seen_partial` on an issue means that older errors were not all checked. Such an issue is `open` and not `new`. This is so until the builder has gone through all hours once after a start. `first_seen_complete` is false when an issue has it.
 - `last_seen` can be later than the end of the asked period, because it comes from the record.

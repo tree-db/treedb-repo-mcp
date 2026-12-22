@@ -1081,3 +1081,30 @@ func TestIssues_RestartWithoutLog(t *testing.T) {
 	check("after the build", day, true, true, map[string]string{"resolved": IssueResolved, "old": IssueOpen, "fresh": IssueNew})
 	assertIssuesCoverBlocks(t, ts)
 }
+
+// While blocks are missing, spans of other repos use up the limit of a query. The
+// index of its filter still finds every match.
+func TestIssues_FilterWhileBlocksAreMissing(t *testing.T) {
+	now := time.Now()
+	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
+	for i := 0; i < 40; i++ {
+		sp := errorSpanAt(strconv.Itoa(i), now.Add(-time.Duration(i)*time.Hour), "x")
+		sp.Repo = "org/busy"
+		if i%10 == 9 {
+			sp.Repo = "org/mine"
+		}
+		mustWrite(t, ts, sp)
+	}
+	q := RollupQuery{SinceNs: now.Add(-48 * time.Hour).UnixNano(), MaxScanSpans: 10}
+	if l := listIssues(t, ts, IssueQuery{RollupQuery: q}); l.Complete {
+		t.Fatalf("list = %+v", l)
+	}
+	q.Repo = "org/mine"
+	for _, scope := range []*SecurityContext{nil, {AllowedRepos: []string{"org/mine", "org/busy"}}} {
+		q.Scope = scope
+		l := listIssues(t, ts, IssueQuery{RollupQuery: q})
+		if !l.Complete || l.Total != 1 || l.Issues[0].Count != 4 || l.FirstSeenComplete || l.Issues[0].State != IssueOpen {
+			t.Fatalf("list = %+v", l)
+		}
+	}
+}

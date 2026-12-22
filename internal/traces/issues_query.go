@@ -179,6 +179,17 @@ func (s *TraceStore) computeIssues(ctx context.Context, q *IssueQuery, only uint
 	if err != nil {
 		return period, nil, f, err
 	}
+	if read.truncated && useBlocks && (f.repo != "" || f.model != "" || f.agentID != "") {
+		// As in rollups: while blocks are missing, the index of a filter may still
+		// find every match.
+		matches, err := s.readTotals(ctx, f, false)
+		if err != nil {
+			return period, nil, f, err
+		}
+		if !matches.truncated {
+			read, useBlocks = matches, false
+		}
+	}
 	coveredFrom := min(read.coveredFrom, f.untilNs)
 	period.CoveredFrom, period.CoveredTo, period.Complete = formatNs(coveredFrom), formatNs(f.untilNs), !read.truncated
 	if read.coveredFrom > f.untilNs {
