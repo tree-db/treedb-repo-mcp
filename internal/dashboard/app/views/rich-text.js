@@ -35,10 +35,23 @@ export function diffLineKind(line) {
   return '';
 }
 
+const MAX_DIFF_LINES = 5000;
+
+// Lines of one kind that follow each other share an element. A longer diff is
+// shown without colors, so that it cannot fill the page with elements.
 export function renderDiff(el, text) {
-  return el('pre', { class: 'json-pre rt-diff' }, text.split('\n').map((line) => {
+  const lines = text.split('\n');
+  if (lines.length > MAX_DIFF_LINES) return el('pre', { class: 'json-pre' }, text);
+  const blocks = [];
+  for (const line of lines) {
     const kind = diffLineKind(line);
-    return kind ? el('span', { class: `rt-${kind}` }, `${line}\n`) : `${line}\n`;
+    const last = blocks.at(-1);
+    if (last?.kind === kind) last.lines.push(line);
+    else blocks.push({ kind, lines: [line] });
+  }
+  return el('pre', { class: 'json-pre rt-diff' }, blocks.map(({ kind, lines: part }) => {
+    const body = `${part.join('\n')}\n`;
+    return kind ? el('span', { class: `rt-${kind}` }, body) : body;
   }));
 }
 
