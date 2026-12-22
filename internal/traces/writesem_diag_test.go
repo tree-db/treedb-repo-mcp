@@ -92,11 +92,72 @@ func TestTraceStore_EnqueueAsyncDefaults(t *testing.T) {
 	if q == nil {
 		t.Fatal("expected lazy asyncQueue to be created")
 	}
-	if q.opts.FlushTimeout != 10*time.Second {
-		t.Fatalf("FlushTimeout = %v, want %v", q.opts.FlushTimeout, 10*time.Second)
+	if q.opts.FlushTimeout != 2*time.Second {
+		t.Fatalf("FlushTimeout = %v, want %v", q.opts.FlushTimeout, 2*time.Second)
 	}
-	if q.opts.MaxRetries != 5 {
-		t.Fatalf("MaxRetries = %d, want 5", q.opts.MaxRetries)
+	if q.opts.MaxRetries != 20 {
+		t.Fatalf("MaxRetries = %d, want 20", q.opts.MaxRetries)
+	}
+	if q.opts.FlushTimeout >= 5*time.Second {
+		t.Fatalf("FlushTimeout %v must be < default asyncShutdownTimeout (5s)", q.opts.FlushTimeout)
+	}
+}
+
+func TestTraceStore_CloseDrainsHealthyBatchAfterStalledBatchTimeout(t *testing.T) {
+	cipher := &countingStallCipher{stalled: make(chan struct{})}
+	cipher.failCount.Store(1)
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{
+		PayloadCipher: cipher,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+
+	now := time.Now().UTC().UnixNano()
+	if enq, drop, err := ts.EnqueueAsync([]SpanRecord{{
+		TraceID:   "drain-stall-1",
+		SpanID:    "s-1",
+		StartNs:   now,
+		InputText: "stalls in encrypt",
+	}}); err != nil || enq != 1 || drop != 0 {
+		_ = ts.Close()
+		t.Fatalf("EnqueueAsync #1 = (%d, %d, %v), want (1, 0, nil)", enq, drop, err)
+	}
+	select {
+	case <-cipher.stalled:
+	case <-time.After(2 * time.Second):
+		_ = ts.Close()
+		t.Fatal("first batch did not enter Encrypt")
+	}
+	if enq, drop, err := ts.EnqueueAsync([]SpanRecord{{
+		TraceID:   "drain-ok-2",
+		SpanID:    "s-2",
+		StartNs:   now,
+		InputText: "persisted during close",
+	}}); err != nil || enq != 1 || drop != 0 {
+		_ = ts.Close()
+		t.Fatalf("EnqueueAsync #2 = (%d, %d, %v), want (1, 0, nil)", enq, drop, err)
+	}
+
+	closeErr := ts.Close()
+	if closeErr == nil || !strings.Contains(closeErr.Error(), "failed 1 span(s) during drain") {
+		t.Fatalf("Close err = %v, want drain failure for 1 stalled span", closeErr)
+	}
+	st := ts.AsyncQueueStats()
+	if st.FailedSpans != 1 || st.FlushedSpans != 1 {
+		t.Fatalf("AsyncQueueStats = %+v, want FailedSpans=1 FlushedSpans=1", st)
+	}
+
+	ts2, err := OpenTraceStore(dir, TraceStoreOptions{
+		PayloadCipher: cipher,
+	})
+	if err != nil {
+		t.Fatalf("reopen OpenTraceStore: %v", err)
+	}
+	defer ts2.Close()
+	if got, ok, err := ts2.GetSpan(context.Background(), "drain-ok-2", "s-2"); err != nil || !ok || got.InputText != "persisted during close" {
+		t.Fatalf("reopened GetSpan = (ok=%v, err=%v, input=%q), want persisted healthy batch", ok, err, got.InputText)
 	}
 }
 

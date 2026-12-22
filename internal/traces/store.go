@@ -58,7 +58,7 @@ type TraceStore struct {
 	asyncClosed          atomic.Bool
 	asyncClosedRejected  atomic.Int64
 	lastAsyncQueueStats  IngestQueueStats
-	asyncFlushTimeout    time.Duration // 0 defaults to defaultAsyncQueueFlushTimeout (10s)
+	asyncFlushTimeout    time.Duration // 0 defaults to defaultAsyncQueueFlushTimeout (2s)
 	asyncShutdownTimeout time.Duration // 0 defaults to 5s
 
 	tmplEnc             collections.TemplateV1Encoder
@@ -674,8 +674,12 @@ func (s *TraceStore) subtractUnflushedBytes(flushed int64) {
 const (
 	defaultAsyncQueueBatchSize     = 64
 	defaultAsyncQueueFlushInterval = 50 * time.Millisecond
-	defaultAsyncQueueFlushTimeout  = 10 * time.Second
-	defaultAsyncQueueMaxRetries    = 5
+	// Keep per-attempt FlushTimeout strictly below asyncShutdownTimeout (5s) so
+	// a single stalled batch times out during Close() without exhausting the
+	// drain window for healthy batches behind it, while MaxRetries sustains ~60s
+	// of transient writeSem contention during normal operation.
+	defaultAsyncQueueFlushTimeout = 2 * time.Second
+	defaultAsyncQueueMaxRetries   = 20
 )
 
 // EnqueueAsync buffers spans into a bounded non-blocking background
