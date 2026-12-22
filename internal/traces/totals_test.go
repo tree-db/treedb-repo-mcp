@@ -336,6 +336,120 @@ func TestTotals_WriteDuringBuildDiscardsIt(t *testing.T) {
 	}
 }
 
+// An unreadable marker or block must only cost time: writes and queries of its
+// hour work, and the next build replaces it.
+func TestTotals_UnreadableDocuments(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	hour := now.UnixNano()/hourNs - 5
+	until := (hour + 1) * hourNs
+	block := func(data string) string {
+		return fmt.Sprintf(`{"v":%d,"hour":%d,"until":%d,"spans":1,"data":%q}`, totalsBlockVersion, hour, until, data)
+	}
+	for name, tc := range map[string]struct {
+		key     []byte
+		doc     string
+		inQuery bool // a query sees the damage, too
+	}{
+		"marker type":     {totalsMarkerKey(hour), `{"v":"x","hour":0,"until":0}`, false},
+		"marker hour":     {totalsMarkerKey(hour), fmt.Sprintf(`{"v":%d,"hour":%d,"until":%d}`, totalsBlockVersion, hour-1, until-hourNs), false},
+		"marker empty":    {totalsMarkerKey(hour), `{}`, false},
+		"block base64":    {totalsBlockKey(hour), block("!!!"), true},
+		"block structure": {totalsBlockKey(hour), block(base64.StdEncoding.EncodeToString([]byte{totalsBlockVersion, 9, 9, 9})), true},
+		"block hour":      {totalsBlockKey(hour), strings.Replace(block(base64.StdEncoding.EncodeToString(newTotalsBuilder().encode())), fmt.Sprint(hour), fmt.Sprint(hour-1), 1), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var reports []string
+			ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{RawPayloadTTL: 3 * time.Hour, NotifyError: func(err error) { reports = append(reports, err.Error()) }})
+			r := rand.New(rand.NewPCG(9, 9))
+			mustWrite(t, ts, randomSpans(r, 0, 200, now, 10*time.Hour)...)
+			buildAllTotals(t, ts)
+			damage := func() {
+				t.Helper()
+				if _, err := doccodec.UpdateBatchJSON(ts.totals.col.Load(), [][]byte{tc.key}, [][]byte{[]byte(tc.doc)}); err != nil {
+					t.Fatal(err)
+				}
+				reports = nil
+			}
+			q := RollupQuery{SinceNs: (hour - 8) * hourNs, UntilNs: now.UnixNano()}
+			check := func(label string) {
+				t.Helper()
+				want := fullCount(t, ts, q)
+				assertSameTotals(t, label, hourlyRollups(t, ts, q), want)
+				series, err := ts.ComputeTimeseries(ctx, TimeseriesQuery{RollupQuery: q, Step: "hour"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, _ := addPoints(series); got.TotalSpans != want.TotalSpans || got.InputTokens != want.InputTokens {
+					t.Fatalf("%s: series has %d spans, want %d", label, got.TotalSpans, want.TotalSpans)
+				}
+			}
+			checkRebuilt := func(label string) {
+				t.Helper()
+				if len(reports) != 1 || !strings.Contains(reports[0], fmt.Sprint(hour)) {
+					t.Fatalf("%s: reports = %q, want one for hour %d", label, reports, hour)
+				}
+				blocks := 0
+				forEachTotalsBlock(t, ts, func(m totalsMarkerDoc, _ []byte) {
+					if m.Hour == hour {
+						blocks++
+					}
+				})
+				marker, _, err := ts.readTotalsMarker(ctx, hour)
+				if err != nil || marker.Until != until || blocks != 1 {
+					t.Fatalf("%s: marker = %+v, %v, blocks = %d", label, marker, err, blocks)
+				}
+				assertBlocksEqualSpans(t, ts)
+				check(label)
+				if len(reports) != 1 {
+					t.Fatalf("%s: reports = %q", label, reports)
+				}
+			}
+
+			// A query, then a build.
+			damage()
+			check("damaged")
+			check("damaged, second query")
+			if tc.inQuery != (len(reports) == 1) {
+				t.Fatalf("reports after the queries = %q", reports)
+			}
+			buildAllTotals(t, ts)
+			checkRebuilt("after the build")
+
+			// A write, before anything else has seen the damage.
+			damage()
+			late := randomSpan(r, 5000, time.Unix(0, until), time.Hour)
+			mustWrite(t, ts, late)
+			if _, found, err := ts.readTotalsMarker(ctx, hour); err != nil || found {
+				t.Fatalf("marker after the write: found=%v err=%v", found, err)
+			}
+			if raw, err := ts.totals.col.Load().Get(totalsBlockKey(hour)); err != nil || raw != nil {
+				t.Fatalf("the write left the block: %v", err)
+			}
+			check("after the write")
+			buildAllTotals(t, ts)
+			check("after the write and the build")
+
+			// Prune, which first strips the hour and then deletes it.
+			damage()
+			if _, err := ts.Prune(ctx, now); err != nil {
+				t.Fatal(err)
+			}
+			check("after prune")
+			buildAllTotals(t, ts)
+			checkRebuilt("after prune and the build")
+			damage()
+			if res, err := ts.Prune(ctx, time.Unix(0, until).Add(ts.opts.MetadataTTL)); err != nil || res.DeletedSpans == 0 {
+				t.Fatalf("Prune = %+v, %v", res, err)
+			}
+			if hasTotalsBlock(t, ts, hour*hourNs) {
+				t.Fatal("the marker of the deleted hour is still there")
+			}
+			check("after the delete")
+		})
+	}
+}
+
 func TestTotals_ACLScopes(t *testing.T) {
 	now := time.Now()
 	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})

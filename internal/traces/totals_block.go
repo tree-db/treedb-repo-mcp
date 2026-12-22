@@ -28,7 +28,8 @@ const (
 )
 
 var (
-	errTotalsBlock     = errors.New("traces: malformed totals block")
+	errTotalsBlock     = errors.New("malformed totals")
+	errTotalsVersion   = errors.New("totals of another version")
 	logHistogramGrowth = math.Log(histogramGrowth)
 )
 

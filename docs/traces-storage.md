@@ -67,6 +67,8 @@ Totals of long windows come from one stored block per UTC hour, plus a scan of t
 
 **Collection:** `template-v1`, no secondary indexes. `m:<hour>` holds `v`, `hour` and `until`; `h:<hour>` also holds `spans` and `data`. `<hour>` is `start_ns` divided by one hour, with 10 digits. `until` is the exclusive end of the counted start times. A block with another version `v` is ignored and built again.
 
+A marker or block that cannot be read counts as missing: queries read the spans of that hour, writes and `Prune` remove both documents, and the builder replaces them. The error callback of the store gets one report per hour. Storage errors still fail the write or query.
+
 `data` is base64. Integers are unsigned varints unless noted:
 
 1. The version, one byte.

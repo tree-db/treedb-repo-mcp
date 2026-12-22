@@ -9,6 +9,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,6 +54,10 @@ type hourlyTotals struct {
 	// Guarded by the write lock.
 	building *totalsBuild       // there is only one builder
 	removed  map[int64]struct{} // hours to build again soon
+
+	// unreadable holds the hours whose marker or block could not be read. They
+	// count as missing until they are built again.
+	unreadable sync.Map
 
 	wake      chan struct{}
 	afterRead func(hour int64) // optional test hook, called unlocked before a block is stored
@@ -99,7 +104,24 @@ type totalsBlockDoc struct {
 	Data  string `json:"data"` // base64, see totalsBuilder.encode
 }
 
-// decodeTotalsDoc reads a marker or a block document. data shares raw.
+// readTotalsDoc reads the stored marker or block of an hour. An error means that
+// the document is damaged. Apart from the version, the fields of a document with
+// another version mean nothing.
+func readTotalsDoc(reader *doccodec.Reader, hour int64, stored []byte) (m totalsMarkerDoc, data []byte, err error) {
+	doc, err := reader.JSON(stored)
+	if err != nil {
+		return m, nil, err
+	}
+	if m, data, err = decodeTotalsDoc(doc); err != nil {
+		return m, nil, err
+	}
+	if m.V < 1 || (m.V == totalsBlockVersion && (m.Hour != hour || m.Until <= hour*hourNs || m.Until > (hour+1)*hourNs)) {
+		return m, nil, errTotalsBlock
+	}
+	return m, data, nil
+}
+
+// decodeTotalsDoc reads the fields of a marker or a block. data shares raw.
 func decodeTotalsDoc(raw []byte) (m totalsMarkerDoc, data []byte, err error) {
 	err = jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		var err error
@@ -166,6 +188,26 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// totalsUnreadable makes the builder replace the marker and block of an hour. It
+// reports the hour once, until it is built again. It takes no lock, but callers
+// may hold the write lock, so NotifyError must not use the store.
+func (s *TraceStore) totalsUnreadable(hour int64, err error) {
+	if _, known := s.totals.unreadable.LoadOrStore(hour, true); known {
+		return
+	}
+	if s.opts.NotifyError != nil && !errors.Is(err, errTotalsVersion) {
+		s.opts.NotifyError(fmt.Errorf("traces: totals of hour %d cannot be read: %w", hour, err))
+	}
+	s.wakeTotals()
+}
+
+func (s *TraceStore) wakeTotals() {
+	select {
+	case s.totals.wake <- struct{}{}:
+	default:
+	}
+}
+
 // removeTotals removes every block that counts one of the changed spans. The
 // caller holds the write lock and changes the spans afterwards.
 func (s *TraceStore) removeTotals(ctx context.Context, changed totalsChange) error {
@@ -200,23 +242,30 @@ func (s *TraceStore) removeTotals(ctx context.Context, changed totalsChange) err
 		for _, hour := range again {
 			s.totals.removed[hour] = struct{}{}
 		}
-		select {
-		case s.totals.wake <- struct{}{}:
-		default:
-		}
+		s.wakeTotals()
 	}
 	return nil
 }
 
+// readTotalsMarker returns version 0 for a marker that cannot be read, so that it
+// is treated like one of another version. An error means that storage failed.
 func (s *TraceStore) readTotalsMarker(ctx context.Context, hour int64) (m totalsMarkerDoc, found bool, err error) {
 	err = s.withTotals(ctx, func(col *collections.Collection) error {
-		raw, err := doccodec.GetJSON(col, totalsMarkerKey(hour))
-		if err != nil || len(raw) == 0 {
+		raw, err := col.Get(totalsMarkerKey(hour))
+		if err != nil || raw == nil {
 			return err
 		}
+		reader, err := doccodec.NewReader(col)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
 		found = true
-		m, _, err = decodeTotalsDoc(raw)
-		return err
+		if m, _, err = readTotalsDoc(reader, hour, raw); err != nil {
+			m = totalsMarkerDoc{}
+			s.totalsUnreadable(hour, err)
+		}
+		return nil
 	})
 	if err != nil {
 		return m, false, fmt.Errorf("traces: read totals marker: %w", err)
@@ -353,13 +402,17 @@ func (s *TraceStore) missingTotals(ctx context.Context, now time.Time) (missing 
 			Start: totalsMarkerKey(oldest), HasStart: true, StartInclusive: true,
 			End: totalsMarkerKey(current), HasEnd: true,
 		}, int(current-oldest)+1, func(rec collections.BorrowedDocumentRecord) (bool, error) {
-			doc, err := reader.JSON(rec.Document)
+			hour, err := strconv.ParseInt(string(rec.ID[2:]), 10, 64)
 			if err != nil {
 				return false, err
 			}
-			m, _, err := decodeTotalsDoc(doc)
-			finished[m.Hour] = m.V == totalsBlockVersion && m.Until == (m.Hour+1)*hourNs
-			return true, err
+			m, _, err := readTotalsDoc(reader, hour, rec.Document)
+			if err != nil {
+				s.totalsUnreadable(hour, err)
+			}
+			_, unreadable := s.totals.unreadable.Load(hour)
+			finished[hour] = !unreadable && m.V == totalsBlockVersion && m.Until == (hour+1)*hourNs
+			return true, nil
 		})
 		return err
 	}); err != nil {
@@ -420,7 +473,8 @@ func (s *TraceStore) buildTotals(ctx context.Context, hour int64, now time.Time)
 		return err
 	}
 	marker, found, err := s.readTotalsMarker(ctx, hour)
-	if err != nil || (found && marker.V == totalsBlockVersion && marker.Until >= untilNs) {
+	_, unreadable := s.totals.unreadable.Load(hour)
+	if err != nil || (found && !unreadable && marker.V == totalsBlockVersion && marker.Until >= untilNs) {
 		s.unlockWrite()
 		return err
 	}
@@ -457,7 +511,7 @@ func (s *TraceStore) buildTotals(ctx context.Context, hour int64, now time.Time)
 		return err
 	}
 	ids := [][]byte{totalsMarkerKey(hour), totalsBlockKey(hour)}
-	if found {
+	if found || unreadable {
 		if err := s.withTotals(ctx, func(col *collections.Collection) error {
 			_, err := col.DeleteBatch(ids)
 			return err
@@ -465,10 +519,14 @@ func (s *TraceStore) buildTotals(ctx context.Context, hour int64, now time.Time)
 			return err
 		}
 	}
-	return s.withTotals(ctx, func(col *collections.Collection) error {
+	if err := s.withTotals(ctx, func(col *collections.Collection) error {
 		_, err := doccodec.InsertBatchJSON(col, ids, [][]byte{markerDoc, blockDoc})
 		return err
-	})
+	}); err != nil {
+		return err
+	}
+	s.totals.unreadable.Delete(hour)
+	return nil
 }
 
 // countSpans counts the stored spans that start in [startNs, untilNs). It reads
@@ -515,7 +573,7 @@ func (s *TraceStore) countSpans(ctx context.Context, startNs, untilNs int64) (*t
 }
 
 // storedTotals returns the blocks that lie completely in [sinceNs, untilNs),
-// oldest first.
+// oldest first. It leaves out blocks that cannot be read.
 func (s *TraceStore) storedTotals(ctx context.Context, sinceNs, untilNs int64) ([]*totalsBlock, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -525,12 +583,20 @@ func (s *TraceStore) storedTotals(ctx context.Context, sinceNs, untilNs int64) (
 	firstHour := (sinceNs-1)/hourNs + 1 // the first full hour
 	var blocks []*totalsBlock
 	err := s.withTotals(ctx, func(col *collections.Collection) error {
-		var docs [][]byte
+		type storedBlock struct {
+			hour int64
+			doc  []byte
+		}
+		var docs []storedBlock
 		if _, err := col.ScanBorrowedDocumentsRangeFunc(collections.PrimaryKeyRangeScanOptions{
 			Start: totalsBlockKey(firstHour), HasStart: true, StartInclusive: true,
 			End: totalsBlockKey(untilNs / hourNs), HasEnd: true, EndInclusive: true,
 		}, 1<<30, func(rec collections.BorrowedDocumentRecord) (bool, error) {
-			docs = append(docs, bytes.Clone(rec.Document))
+			hour, err := strconv.ParseInt(string(rec.ID[2:]), 10, 64)
+			if err != nil {
+				return false, err
+			}
+			docs = append(docs, storedBlock{hour, bytes.Clone(rec.Document)})
 			return true, ctx.Err()
 		}); err != nil {
 			return err
@@ -550,8 +616,11 @@ func (s *TraceStore) storedTotals(ctx context.Context, sinceNs, untilNs int64) (
 					return
 				}
 				defer reader.Close()
-				for i := next.Add(1) - 1; i < int64(len(docs)) && errs[w] == nil; i = next.Add(1) - 1 {
-					blocks[i], errs[w] = readTotalsBlock(reader, docs[i], untilNs)
+				for i := next.Add(1) - 1; i < int64(len(docs)); i = next.Add(1) - 1 {
+					var err error
+					if blocks[i], err = readTotalsBlock(reader, docs[i].hour, docs[i].doc, untilNs); err != nil {
+						s.totalsUnreadable(docs[i].hour, err)
+					}
 				}
 			}()
 		}
@@ -564,23 +633,25 @@ func (s *TraceStore) storedTotals(ctx context.Context, sinceNs, untilNs int64) (
 	return slices.DeleteFunc(blocks, func(b *totalsBlock) bool { return b == nil }), nil
 }
 
-// readTotalsBlock returns nil for a block of another version, or one that also
-// counts spans at or after untilNs.
-func readTotalsBlock(reader *doccodec.Reader, stored []byte, untilNs int64) (*totalsBlock, error) {
-	doc, err := reader.JSON(stored)
+// readTotalsBlock returns nil for a block that also counts spans at or after
+// untilNs. An error means that the block has to be built again.
+func readTotalsBlock(reader *doccodec.Reader, hour int64, stored []byte, untilNs int64) (*totalsBlock, error) {
+	m, data, err := readTotalsDoc(reader, hour, stored)
 	if err != nil {
 		return nil, err
 	}
-	m, data, err := decodeTotalsDoc(doc)
-	if err != nil || m.V != totalsBlockVersion || m.Until > untilNs {
-		return nil, err
+	if m.V != totalsBlockVersion {
+		return nil, errTotalsVersion
+	}
+	if m.Until > untilNs {
+		return nil, nil
 	}
 	raw := make([]byte, base64.StdEncoding.DecodedLen(len(data)))
 	n, err := base64.StdEncoding.Decode(raw, data)
 	if err != nil {
 		return nil, err
 	}
-	return decodeTotalsBlock(raw[:n], m.Hour*hourNs, m.Until)
+	return decodeTotalsBlock(raw[:n], hour*hourNs, m.Until)
 }
 
 // totalsRead is the answer to a window: stored blocks, and live ones made from
