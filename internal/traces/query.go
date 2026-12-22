@@ -1,6 +1,7 @@
 package traces
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -715,6 +716,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 				for i := range spans {
 					acc.showsWork = acc.showsWork || f.countsAsWork(&spans[i])
 				}
+				acc.checked = true
 				keep(c.id, acc)
 			} else if prev, ok := byTrace[c.id]; ok {
 				keep(c.id, prev)
@@ -752,6 +754,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		}
 		return found[i].sum.TraceID < found[j].sum.TraceID
 	})
+	scanTruncated := truncated
 	allChecked := true
 	if qLow == "" && f.hidesSpans() {
 		// The work can be in spans the filter left out. Look for it until the page
@@ -764,7 +767,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 				allChecked = !hideInternal
 				break
 			}
-			if !acc.showsWork {
+			if !acc.showsWork && !acc.checked {
 				if budget <= 0 {
 					truncated = truncated || hideInternal
 					break
@@ -789,7 +792,8 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		if hideInternal && !acc.showsWork {
 			continue
 		}
-		acc.sum.Internal = !acc.showsWork && qLow == "" && (acc.checked || !f.hidesSpans())
+		// A scan that hit its limit may have stopped before a span that shows work.
+		acc.sum.Internal = !acc.showsWork && qLow == "" && (acc.checked || (!f.hidesSpans() && !scanTruncated))
 		durMs := (acc.endNs - acc.sum.StartNs) / int64(time.Millisecond)
 		if durMs < 0 {
 			durMs = 0
@@ -827,14 +831,7 @@ func (s *TraceStore) traceShowsWork(ctx context.Context, f *spanScanFilter, trac
 		return false, false, 0, errors.New("traces: store is closed")
 	}
 	rlsCtx := s.rlsScopeContext(ctx, f.scope)
-	var ids [][]byte
-	var more bool
-	if s.opts.EnableEngineRLS {
-		set, evalErr := col.EvaluateIndexPredicate(rlsCtx, collections.IndexedScalarPredicate{IndexName: "trace_id", Op: collections.IndexedPredicateEq, Value: traceID})
-		ids, more, err = set.IDs[:min(len(set.IDs), maxRead)], len(set.IDs) > maxRead, evalErr
-	} else {
-		ids, more, err = col.FindByIndexValueLimit("trace_id", traceID, maxRead)
-	}
+	ids, more, err := s.findSpanIDsLocked(rlsCtx, col, "trace_id", traceID, maxRead)
 	if err != nil {
 		return false, false, 0, fmt.Errorf("traces: find by trace_id: %w", err)
 	}
@@ -866,6 +863,44 @@ func (s *TraceStore) traceShowsWork(ctx context.Context, f *spanScanFilter, trac
 		}
 	}
 	return false, !more, read, nil
+}
+
+// findSpanIDsLocked returns at most limit IDs of the spans with this index value that
+// rlsCtx may see, and whether there are more. Caller MUST hold s.mu.RLock().
+func (s *TraceStore) findSpanIDsLocked(rlsCtx context.Context, col *collections.Collection, indexName, value string, limit int) ([][]byte, bool, error) {
+	if !s.opts.EnableEngineRLS {
+		return col.FindByIndexValueLimit(indexName, value, limit)
+	}
+	view, err := col.OpenCollectionReadViewContext(rlsCtx)
+	if err == nil {
+		defer view.Close()
+		var ids [][]byte
+		more, visitErr := view.VisitIndexRangeIDs(indexName, collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: value, Inclusive: true},
+			Upper: collections.IndexRangeBound{Value: value, Inclusive: true},
+			Limit: limit,
+		}, func(id []byte) (bool, error) {
+			ids = append(ids, bytes.Clone(id))
+			return true, rlsCtx.Err()
+		})
+		if !errors.Is(visitErr, collections.ErrRLSDenied) {
+			return ids, more, visitErr
+		}
+	}
+	// A tenant's view cannot be scanned directly. This checks one row at a time
+	// and stops at the limit.
+	rows, err := col.QueryRowsWithIndexes(rlsCtx, collections.IndexedRowQueryRequest{
+		Predicates: []collections.IndexedScalarPredicate{{IndexName: indexName, Op: collections.IndexedPredicateEq, Value: value}},
+		Limit:      limit + 1,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	ids := make([][]byte, 0, min(len(rows.Rows), limit))
+	for _, row := range rows.Rows[:min(len(rows.Rows), limit)] {
+		ids = append(ids, row.ID)
+	}
+	return ids, len(rows.Rows) > limit, nil
 }
 
 // listSpanMetadataByTraceIDLocked returns metadata-only SpanRecords for traceID
@@ -1338,31 +1373,7 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 		if val == "" || emptyResult {
 			return nil
 		}
-		var ids [][]byte
-		var more bool
-		var err error
-		if s.opts.EnableEngineRLS {
-			qRes, qErr := col.QueryRowsWithIndexes(rlsCtx, collections.IndexedRowQueryRequest{
-				Predicates: []collections.IndexedScalarPredicate{{
-					IndexName: indexName,
-					Op:        collections.IndexedPredicateEq,
-					Value:     val,
-				}},
-				Limit: eqLimit + 1,
-			})
-			err = qErr
-			if err == nil {
-				if len(qRes.Rows) > eqLimit {
-					more = true
-				}
-				ids = make([][]byte, 0, min(len(qRes.Rows), eqLimit))
-				for i := 0; i < len(qRes.Rows) && i < eqLimit; i++ {
-					ids = append(ids, qRes.Rows[i].ID)
-				}
-			}
-		} else {
-			ids, more, err = col.FindByIndexValueLimit(indexName, val, eqLimit)
-		}
+		ids, more, err := s.findSpanIDsLocked(rlsCtx, col, indexName, val, eqLimit)
 		if err != nil {
 			return fmt.Errorf("traces: index %s: %w", indexName, err)
 		}
@@ -1696,7 +1707,8 @@ func (s *TraceStore) decodeSpanForScan(ctx context.Context, doc []byte, rec *Spa
 // ListTraces and ComputeRollups scans.
 func decodeSpanMetadataWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) error {
 	*rec = SpanRecord{}
-	return jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+	oldPrompt := false
+	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		var err error
 		switch string(key) {
 		case "trace_id":
@@ -1727,6 +1739,15 @@ func decodeSpanMetadataWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte)
 			rec.Status, err = jsoncodec.String(val, dt, scratch)
 		case "error_type":
 			rec.ErrorType, err = jsoncodec.String(val, dt, scratch)
+		case "attributes_json":
+			// Prompt events used to be stored under the general name for log events.
+			if bytes.Contains(val, []byte("user_prompt")) {
+				var attrs, event string
+				if attrs, err = jsoncodec.String(val, dt, scratch); err == nil {
+					event, _ = jsonparser.GetString([]byte(attrs), "event.name")
+				}
+				oldPrompt = strings.HasSuffix(strings.ToLower(event), "user_prompt")
+			}
 		case "error_message":
 			rec.ErrorMessage, err = jsoncodec.String(val, dt, scratch)
 		case "start_ns":
@@ -1766,6 +1787,10 @@ func decodeSpanMetadataWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte)
 		}
 		return err
 	})
+	if oldPrompt && rec.OpName == "log_event" {
+		rec.OpName = "user_input"
+	}
+	return err
 }
 
 func intersectSpanIDs(sets [][][]byte) [][]byte {
