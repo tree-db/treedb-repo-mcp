@@ -51,6 +51,15 @@ func isCanonicalSessionID(sid string) bool {
 	return true
 }
 
+// SessionKey is the form in which two session IDs are compared. It is empty for an
+// ID that does not name one session.
+func SessionKey(sessionID string) string {
+	if !isCanonicalSessionID(sessionID) {
+		return ""
+	}
+	return normalizePresenceSessionKey(sessionID)
+}
+
 func normalizePresenceSessionKey(sessionID string) string {
 	return strings.ToLower(strings.TrimSpace(sessionID))
 }
@@ -209,6 +218,7 @@ func coalesceAgentsBySession(byAgent map[string]*AgentSummary) []*AgentSummary {
 			Status:      authStatus,
 			LastSeenAt:  members[0].LastSeenAt,
 			LastSeenISO: members[0].LastSeenISO,
+			Members:     members,
 		}
 
 		aliasSet := make(map[string]bool)

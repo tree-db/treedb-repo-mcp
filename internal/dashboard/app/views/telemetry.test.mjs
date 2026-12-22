@@ -1734,3 +1734,18 @@ test('P50 and P95 show a dash when no span has a duration', async () => {
     telemetryView.unmount?.(ctx);
   }
 });
+
+test('a session link opens its calls above the list, once', async () => {
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'sessions', params: { session_id: 'linked-1' } },
+    responder: (path) => (path.startsWith('/api/sessions/calls') ? { calls: [] } : { sessions: [] }),
+  });
+  telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await telemetryView.refresh(ctx);
+  assert.equal(calls.filter((c) => String(c.path || c).startsWith('/api/sessions/calls?session_id=linked-1')).length, 1);
+  const text = ctx.root.textContent;
+  assert.ok(text.includes('No calls recorded for this session'));
+  assert.ok(text.indexOf('No calls recorded for this session') < text.indexOf('Call-by-Call Sessions'));
+  telemetryView.unmount(ctx);
+});

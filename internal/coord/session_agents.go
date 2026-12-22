@@ -1,6 +1,8 @@
 package coord
 
 import (
+	"context"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -13,6 +15,10 @@ type SessionAgent struct {
 	CurrentWork string
 	DisplayName string
 	LastSeenAt  int64
+
+	// Set only by SessionPresences.
+	Model  string
+	Client string
 }
 
 // Title is the lane, else the current work, else the display name.
@@ -93,6 +99,53 @@ func (s *Service) SessionAgents(sessionIDs []string) map[string][]SessionAgent {
 			return list[i].AgentID < list[j].AgentID
 		})
 		out[key] = list
+	}
+	return out
+}
+
+// SessionPresence is what the agents of one session published.
+type SessionPresence struct {
+	SessionKey  string // empty when the agent named no usable session
+	SessionID   string
+	Status      string // the activity state that the Agents page shows
+	FirstSeenAt int64  // 0 when not known
+	LastSeenAt  int64
+	Agents      []SessionAgent // newest first
+}
+
+// SessionPresences lists the sessions that agents registered. Agents of repos that
+// allowRepo refuses are left out. Nil allows every repo.
+func (s *Service) SessionPresences(ctx context.Context, allowRepo func(string) bool) []SessionPresence {
+	agents, _ := s.ListActiveAgents(ctx, ActiveAgentsOptions{
+		PresenceOnly: true, Unlimited: true,
+		IncludeSubagentChildren: "none", AllowRepo: allowRepo,
+	})
+	out := make([]SessionPresence, len(agents))
+	for i := range agents {
+		a := &agents[i]
+		members := a.Members
+		if len(members) == 0 {
+			members = []*AgentSummary{a}
+		}
+		p := SessionPresence{
+			SessionKey: SessionKey(a.SessionID), SessionID: strings.TrimSpace(a.SessionID),
+			Status: a.ActivityState, LastSeenAt: a.LastSeenAt,
+			Agents: make([]SessionAgent, len(members)),
+		}
+		for j, m := range members {
+			if m.FirstSeenAt > 0 && (p.FirstSeenAt == 0 || m.FirstSeenAt < p.FirstSeenAt) {
+				p.FirstSeenAt = m.FirstSeenAt
+			}
+			client := m.Client
+			if slices.Contains(m.PushTransports, client) {
+				client = "" // how the agent is connected, not what it is
+			}
+			p.Agents[j] = SessionAgent{
+				AgentID: m.AgentID, Repo: m.Repo, Lane: m.Lane, CurrentWork: m.CurrentWork,
+				DisplayName: m.DisplayName, LastSeenAt: m.LastSeenAt, Model: m.Model, Client: client,
+			}
+		}
+		out[i] = p
 	}
 	return out
 }
