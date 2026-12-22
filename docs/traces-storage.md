@@ -78,7 +78,7 @@ Totals of long windows come from one stored block per UTC hour, plus a scan of t
 
 **Builder:** one goroutine per store. It builds an hour 2 minutes after it ends, and again soon after its block was removed. The block of the current hour grows every 5 minutes. Older hours without a block are filled in from newest to oldest, back to the oldest span or the metadata TTL, with a pause after each hour. No progress is stored: an hour without a marker still has to be built.
 
-**Without a durable log** (`no_wal_fast`), a crash can lose the removal of a block. Such a store therefore drops `trace_totals` each time it opens, and the builder fills it again. Until then, `complete` is false for long windows.
+**Without a durable log** (`no_wal_fast`), a crash can lose the removal of a block. Such a store therefore drops `trace_totals` when it opens after a crash, and the builder fills it again. After a clean close it keeps the collection: `Close` then leaves the file `.totals_clean_v1`, which names the size and time of `db/index.db`. The next open removes the file and compares both, so the collection is also dropped when another version changed the database in between. Until then, `complete` is false for long windows.
 
 **When storage refuses the collection:** maintenance can move `trace_totals` while changes to it are buffered. Storage then refuses every flush, and with it each checkpoint of the store. So changes to `trace_totals` are flushed at once. If storage still refuses them, a store without a durable log drops the collection, reports `hourly totals are built again`, and fills it in the background. Failing totals do not stop `WriteSpans` in such a store: blocks that could not be removed are ignored until they are replaced.
 
