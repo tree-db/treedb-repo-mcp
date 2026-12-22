@@ -177,6 +177,57 @@ fi
 	if len(tree.Roots[0].Children) != 3 {
 		t.Fatalf("expected 3 children under root (round0 chat, round1 chat, correlated mcp tool), got %d", len(tree.Roots[0].Children))
 	}
+	// Synthetic root span MUST keep token counters zero so GetTraceTree and
+	// trace rollups do not double-count usage recorded on child Pi chat spans.
+	rootSp := tree.Roots[0].Span
+	if rootSp.InputTokens != 0 || rootSp.OutputTokens != 0 || rootSp.CacheReadTokens != 0 || rootSp.ReasoningTokens != 0 {
+		t.Fatalf("expected zero token counters on synthetic autoreview root span, got in=%d out=%d cache=%d rsn=%d",
+			rootSp.InputTokens, rootSp.OutputTokens, rootSp.CacheReadTokens, rootSp.ReasoningTokens)
+	}
+	if tree.InputTokens != 600 || tree.OutputTokens != 160 || tree.CacheReadTokens != 380 || tree.ReasoningTokens != 55 {
+		t.Fatalf("expected trace tree token totals from child spans only (in=600 out=160 cache=380 rsn=55), got in=%d out=%d cache=%d rsn=%d",
+			tree.InputTokens, tree.OutputTokens, tree.CacheReadTokens, tree.ReasoningTokens)
+	}
+
+	// Verify failed follow-up round still accumulates completed turn usage and
+	// TraceStore==nil leaves out.TraceID empty.
+	cntFailFU := filepath.Join(tmp, "calls-fail-fu.txt")
+	fakePiFailFU := filepath.Join(tmp, "fake-pi-fail-fu")
+	failFUScript := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+if [ $n -eq 1 ]; then
+  echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-6.2-sol","stopReason":"stop","usage":{"input":100,"output":20},"content":[{"type":"text","text":"{\"summary\":\"Init.\",\"findings\":[{\"path\":\"a.go\",\"line\":1,\"severity\":\"medium\",\"title\":\"T\",\"body\":\"B\"}]}"}]}}'
+else
+  echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-6.2-sol","stopReason":"error","errorMessage":"HTTP 503","usage":{"input":40,"output":10,"cacheRead":15,"reasoning":5},"content":[]}}'
+  exit 1
+fi
+`, cntFailFU, cntFailFU, cntFailFU)
+	if err := os.WriteFile(fakePiFailFU, []byte(failFUScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rNoTS := &CLIRunner{
+		Runner:            config.AutoReviewRunnerPi,
+		Bin:               fakePiFailFU,
+		Provider:          "openai-codex",
+		Model:             "gpt-6.2-sol",
+		MaxFollowupRounds: 1,
+		RealHome:          realHome,
+		Timeout:           5 * time.Second,
+	}
+	failOut, fErr := rNoTS.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 78, TraceID: traceID})
+	if fErr == nil {
+		t.Fatalf("expected error from failed follow-up round")
+	}
+	if failOut.TraceID != "" {
+		t.Fatalf("expected empty TraceID when TraceStore is nil, got %q", failOut.TraceID)
+	}
+	if failOut.InputTokens != 155 || failOut.OutputTokens != 35 || failOut.CacheReadTokens != 15 || failOut.ReasoningTokens != 5 || failOut.Turns != 2 || failOut.FollowupRounds != 0 {
+		t.Fatalf("expected failed follow-up billable usage accumulated without incrementing FollowupRounds, got %+v", failOut)
+	}
 }
 
 func TestStore_Summarize_UncappedOver500AndRollups(t *testing.T) {

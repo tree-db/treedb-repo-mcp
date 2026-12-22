@@ -709,6 +709,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 			existing.RemovedCount = 0
 			existing.CacheReadTokens = 0
 			existing.ReasoningTokens = 0
+			existing.TraceID = strings.ToLower(strings.TrimSpace(opts.TraceID))
 			existing.Error = ""
 			existing.RetryAfter = 0
 			existing.StaleReclaimed = false
@@ -939,7 +940,9 @@ func (s *Store) MarkResult(id string, update ResultUpdate) (ReviewRecord, error)
 		if eff := strings.ToLower(strings.TrimSpace(update.Effort)); eff != "" {
 			rec.Effort = eff
 		}
-		if tid := strings.ToLower(strings.TrimSpace(update.TraceID)); tid != "" {
+		if status != StatusRunning {
+			rec.TraceID = strings.ToLower(strings.TrimSpace(update.TraceID))
+		} else if tid := strings.ToLower(strings.TrimSpace(update.TraceID)); tid != "" {
 			rec.TraceID = tid
 		}
 		rec.FollowupRounds = update.FollowupRounds

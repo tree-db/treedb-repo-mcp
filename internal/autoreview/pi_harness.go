@@ -246,6 +246,27 @@ func runPiFollowUpRounds(
 
 		r.persistPiTraceSpans(ctx, req, out.TraceID, round, start, prompt, stdout.buf.Bytes())
 
+		// Parse captured Pi events once and accumulate available billable usage
+		// before branching on exit error, structured error, or deadline timeout.
+		tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes())
+		if isPi {
+			out.Turns += tel.Turns
+			out.ToolCalls += tel.ToolCallCount
+			out.CacheReadTokens += tel.CacheReadTokens
+			out.ReasoningTokens += tel.ReasoningTokens
+			out.InputTokens += tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens
+			out.OutputTokens += tel.OutputTokens + tel.ReasoningTokens
+			if tel.DurationMs > 0 {
+				out.DurationMs += tel.DurationMs
+			} else {
+				out.DurationMs += elapsedMs
+			}
+			if tel.Model != "" {
+				out.Model = tel.Model
+			}
+			totalToolCalls += tel.ToolCallCount
+		}
+
 		if ovErr := extractPiStdoutOverflowError(stdout.truncated); ovErr != nil {
 			return out, ovErr
 		}
@@ -253,7 +274,7 @@ func runPiFollowUpRounds(
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return ReviewOutput{}, ctx.Err()
 			}
-			if tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes()); isPi && piErr != nil {
+			if isPi && piErr != nil {
 				if !errors.Is(runCtx.Err(), context.DeadlineExceeded) || tel.ConfirmedFailure {
 					return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, piErr)
 				}
@@ -270,7 +291,6 @@ func runPiFollowUpRounds(
 			break
 		}
 
-		tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes())
 		if !isPi {
 			if r.Logf != nil {
 				r.Logf("autoreview: pi follow-up round %d (%s) emitted no Pi events; keeping accumulated findings", round, stage)
@@ -282,21 +302,6 @@ func runPiFollowUpRounds(
 		}
 
 		out.FollowupRounds++
-		out.Turns += tel.Turns
-		out.ToolCalls += tel.ToolCallCount
-		out.CacheReadTokens += tel.CacheReadTokens
-		out.ReasoningTokens += tel.ReasoningTokens
-		out.InputTokens += tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens
-		out.OutputTokens += tel.OutputTokens + tel.ReasoningTokens
-		if tel.DurationMs > 0 {
-			out.DurationMs += tel.DurationMs
-		} else {
-			out.DurationMs += elapsedMs
-		}
-		if tel.Model != "" {
-			out.Model = tel.Model
-		}
-		totalToolCalls += tel.ToolCallCount
 
 		delta, dErr := ParseStrictFindingDelta([]byte(tel.LastAssistantText))
 		if dErr != nil {
@@ -324,9 +329,9 @@ func runPiFollowUpRounds(
 	return out, nil
 }
 
-func (r *CLIRunner) persistPiTraceSpans(ctx context.Context, req ReviewRequest, traceID string, round int, start time.Time, prompt string, raw []byte) {
+func (r *CLIRunner) persistPiTraceSpans(ctx context.Context, req ReviewRequest, traceID string, round int, start time.Time, prompt string, raw []byte) bool {
 	if r == nil || r.TraceStore == nil || len(bytes.TrimSpace(raw)) == 0 {
-		return
+		return false
 	}
 	normTID := traces.DeriveTraceID(traceID)
 	rootSpanID := traces.DeriveRootSpanID("autoreview:" + normTID)
@@ -352,21 +357,26 @@ func (r *CLIRunner) persistPiTraceSpans(ctx context.Context, req ReviewRequest, 
 		if r.Logf != nil {
 			r.Logf("autoreview: convert pi trace spans failed (round=%d): %v", round, err)
 		}
-		return
+		return false
 	}
 	if len(spans) == 0 {
-		return
+		return false
 	}
 	wCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if _, err := r.TraceStore.WriteSpans(wCtx, spans); err != nil && r.Logf != nil {
-		r.Logf("autoreview: persist pi trace spans failed (round=%d): %v", round, err)
+	wRes, err := r.TraceStore.WriteSpans(wCtx, spans)
+	if err != nil {
+		if r.Logf != nil {
+			r.Logf("autoreview: persist pi trace spans failed (round=%d): %v", round, err)
+		}
+		return false
 	}
+	return wRes.Accepted > 0
 }
 
-func (r *CLIRunner) persistPiReviewRootSpan(ctx context.Context, req ReviewRequest, traceID string, start time.Time, out ReviewOutput, retErr error) {
+func (r *CLIRunner) persistPiReviewRootSpan(ctx context.Context, req ReviewRequest, traceID string, start time.Time, out ReviewOutput, retErr error) bool {
 	if r == nil || r.TraceStore == nil || strings.TrimSpace(traceID) == "" {
-		return
+		return false
 	}
 	normTID := traces.DeriveTraceID(traceID)
 	rootSpanID := traces.DeriveRootSpanID("autoreview:" + normTID)
@@ -399,27 +409,30 @@ func (r *CLIRunner) persistPiReviewRootSpan(ctx context.Context, req ReviewReque
 	}
 	wCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if _, err := r.TraceStore.WriteSpans(wCtx, []traces.SpanRecord{{
-		TraceID:         normTID,
-		SpanID:          rootSpanID,
-		SessionID:       sessionID,
-		AgentID:         "autoreview-pi",
-		Client:          "pi",
-		Repo:            NormalizeRepoPattern(req.Repo),
-		OpName:          "autoreview",
-		Provider:        provider,
-		Model:           model,
-		Status:          status,
-		StartNs:         start.UTC().UnixNano(),
-		DurationMs:      durMs,
-		InputTokens:     out.InputTokens,
-		OutputTokens:    out.OutputTokens,
-		CacheReadTokens: out.CacheReadTokens,
-		ReasoningTokens: out.ReasoningTokens,
-		ErrorMessage:    errMsg,
-	}}); err != nil && r.Logf != nil {
-		r.Logf("autoreview: persist pi review root span failed: %v", err)
+	// Leave token counters unset on the synthetic root span so GetTraceTree and
+	// trace rollups do not double-count usage recorded on child Pi chat spans.
+	wRes, err := r.TraceStore.WriteSpans(wCtx, []traces.SpanRecord{{
+		TraceID:      normTID,
+		SpanID:       rootSpanID,
+		SessionID:    sessionID,
+		AgentID:      "autoreview-pi",
+		Client:       "pi",
+		Repo:         NormalizeRepoPattern(req.Repo),
+		OpName:       "autoreview",
+		Provider:     provider,
+		Model:        model,
+		Status:       status,
+		StartNs:      start.UTC().UnixNano(),
+		DurationMs:   durMs,
+		ErrorMessage: errMsg,
+	}})
+	if err != nil {
+		if r.Logf != nil {
+			r.Logf("autoreview: persist pi review root span failed: %v", err)
+		}
+		return false
 	}
+	return wRes.Accepted > 0
 }
 
 func (r *CLIRunner) preparePiTempAgentDir(mcpURL, traceID string, baseEnv []string) (string, error) {

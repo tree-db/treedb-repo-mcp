@@ -2,6 +2,8 @@ package autoreview
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -778,7 +780,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	}
 
 	recID := outcome.Record.ID
-	traceID := traces.DeriveTraceID(fmt.Sprintf("autoreview:%s:%d", recID, outcome.Record.RetryCount))
+	traceID := newRandomTraceID()
 	start := time.Now()
 
 	if preAlreadyPosted {
@@ -824,10 +826,8 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		if eff == "" {
 			eff = effortName
 		}
+		// Only publish a trace link when the runner confirmed spans were persisted.
 		tid := strings.ToLower(strings.TrimSpace(out.TraceID))
-		if tid == "" {
-			tid = traceID
-		}
 		retryCount := outcome.Record.RetryCount
 		var retryAfter int64
 		if IsRetryableInfraError(stepErr) && retryCount < maxInfraRetries {
@@ -1010,10 +1010,8 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	if effEffort == "" {
 		effEffort = effortName
 	}
+	// Only publish a trace link when the runner confirmed spans were persisted.
 	effTraceID := strings.ToLower(strings.TrimSpace(out.TraceID))
-	if effTraceID == "" {
-		effTraceID = traceID
-	}
 
 	pkgGraphDiff := computeGoPackageGraphDiff(ctx, repoDir, reviewBase, headNorm, hunks)
 	primaryLang := DetectPrimaryPRLanguage(changedFileLinesFromDiff(diffText, hunks))
@@ -1238,6 +1236,26 @@ func (m *Manager) retryPendingRelease(recKey string) error {
 // startRunningClaimHeartbeat periodically refreshes UpdatedAtISO on claimed
 // while active work runs so Store.TryClaim never marks a live review stale.
 // The returned stop func is idempotent and waits for the goroutine to exit.
+// newRandomTraceID generates a non-zero lowercase 32-hex W3C trace ID unique
+// per claimed review attempt (independent of RetryCount or cancellation resets).
+func newRandomTraceID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return traces.DeriveTraceID(fmt.Sprintf("autoreview:%d", time.Now().UnixNano()))
+	}
+	allZero := true
+	for _, v := range b {
+		if v != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		b[15] = 1
+	}
+	return hex.EncodeToString(b[:])
+}
+
 func startRunningClaimHeartbeat(s *Store, claimed ReviewRecord, interval time.Duration) func() {
 	if s == nil || claimed.ID == "" {
 		return func() {}
