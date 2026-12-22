@@ -119,6 +119,11 @@ func TestListTraces_FilterDoesNotHideWork(t *testing.T) {
 	if err != nil || !short.Truncated || short.ScannedSpans > 11 || len(short.Traces) != 0 {
 		t.Fatalf("got %+v err=%v, want a truncated answer within 11 spans", short, err)
 	}
+	// Without hiding, every row is listed and only its mark is uncertain.
+	shown, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", Scope: scope, MaxScanSpans: 11})
+	if err != nil || shown.Truncated || shown.TotalPartial || len(shown.Traces) != shown.TotalTraces || shown.TotalTraces < 9 {
+		t.Fatalf("got %+v err=%v, want a complete list", shown, err)
+	}
 	// Work before the listed period does not count, whichever way the list is read.
 	for _, q := range []ListTracesQuery{{Limit: 1}, {Limit: 1, MaxScanSpans: 1000}, {Status: "ok"}} {
 		q.Scope, q.HideInternal, q.SinceNs = scope, true, 15
