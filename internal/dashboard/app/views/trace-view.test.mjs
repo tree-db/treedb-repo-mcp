@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { findShortcuts, flattenSpanTree } from './trace-view.js';
+import { flattenSpanTree } from './trace-rows.js';
+import { findShortcuts } from './trace-view.js';
 
 const node = (span_id, fields = {}, children = []) => ({ span: { span_id, status: 'ok', ...fields }, children });
 
