@@ -46,22 +46,23 @@ type TraceSearchInfo struct {
 	// OlderAfter goes with OlderUntil. It is the last listed trace, when the next
 	// one has the same time.
 	OlderAfter string `json:"older_after,omitempty"`
-	// RecentSpans is how many of the newest spans were read for a match in any
+	// RecentSpans is how many of the newest spans were checked for a match in any
 	// field, such as tool arguments and IDs, which the index does not hold.
 	RecentSpans int `json:"recent_spans,omitempty"`
 }
 
 // setOlder says where the next page starts. next is the index in all of the first
-// trace that did not fit on this page.
-func (info *TraceSearchInfo) setOlder(all []TraceSummary, next int) {
+// trace that did not fit on this page. resumeNs is the oldest time from which all
+// matches are in all, or 0 when there is nothing older.
+func (info *TraceSearchInfo) setOlder(all []TraceSummary, next int, resumeNs int64) {
 	switch {
-	case next < len(all) && all[next].LatestStartNs >= info.SinceNs:
+	case next < len(all):
 		info.OlderUntil = searchCursor(all[next].LatestStartNs)
 		if last := &all[next-1]; last.LatestStartNs == all[next].LatestStartNs {
 			info.OlderAfter = last.TraceID
 		}
-	case info.SinceNs > 0:
-		info.OlderUntil = searchCursor(info.SinceNs - 1)
+	case resumeNs > 0:
+		info.OlderUntil = searchCursor(resumeNs - 1)
 	}
 }
 
@@ -251,10 +252,19 @@ func matchSnippet(rec *SpanRecord, query string) (field, snippet string) {
 // indexFold is a case-insensitive strings.Index whose result is an offset in s.
 func indexFold(s, needle string) int {
 	low := strings.ToLower(s)
-	if len(low) != len(s) {
-		return strings.Index(s, needle) // lowering changed the offsets
+	at := strings.Index(low, strings.ToLower(needle))
+	if at <= 0 || len(low) == len(s) {
+		return at
 	}
-	return strings.Index(low, strings.ToLower(needle))
+	// Lowering changed the length of some letters.
+	lowAt := 0
+	for i, r := range s {
+		if lowAt >= at {
+			return i
+		}
+		lowAt += utf8.RuneLen(unicode.ToLower(r))
+	}
+	return -1
 }
 
 func clipAround(s string, at int) string {

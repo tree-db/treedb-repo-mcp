@@ -93,7 +93,7 @@ func TestListTraces_TextSearchCoversAllTime(t *testing.T) {
 	// Another tenant's word is common, but this caller learns nothing from it.
 	scoped, err := ts.ListTraces(ctx, ListTracesQuery{Query: "othertenant", Scope: &SecurityContext{TenantID: "tenant-a"}, Snippets: true})
 	if err != nil || len(scoped.Traces) != 0 || scoped.TotalTraces != 0 || scoped.ScannedSpans != 0 ||
-		scoped.Search.Indexed || scoped.Search.SinceNs != 0 || scoped.Search.OlderUntil != "" {
+		scoped.Search.Indexed || scoped.Search.SinceNs != 0 {
 		t.Fatalf("scoped search: %+v err=%v", scoped, err)
 	}
 	// Whether a word is rare among all callers must make no difference either.
@@ -174,6 +174,24 @@ func TestListTraces_TextSearchCrowdedTimes(t *testing.T) {
 		t.Fatalf("pages covered %d traces, want 1441", len(seen))
 	}
 
+	// The index has no trace IDs. More spans share the newest time than one page
+	// checks, and still the pages get to the oldest trace.
+	q = ListTracesQuery{Query: "old", MaxScanSpans: 500}
+	for page := 0; ; page++ {
+		res, err := ts.ListTraces(ctx, q)
+		if err != nil || page > 10 || (len(res.Traces) == 0 && res.Search.OlderUntil == "") {
+			t.Fatalf("page %d: the trace is not found: %+v err=%v", page, res.Search, err)
+		}
+		if len(res.Traces) > 0 {
+			break
+		}
+		until, err := time.Parse(time.RFC3339Nano, res.Search.OlderUntil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q.UntilNs = until.UnixNano()
+	}
+
 	res, err := ts.ListTraces(ctx, ListTracesQuery{Query: "crowdword", Client: "pi"})
 	if err != nil || len(res.Traces) != 1 || res.Traces[0].TraceID != "args" {
 		t.Fatalf("a match in tool arguments must still be found: %+v err=%v", res, err)
@@ -207,11 +225,19 @@ func TestListTraces_TextSearchFilteredPages(t *testing.T) {
 		}
 		spans = spans[n:]
 	}
+	// The scan can reach further than the index, and the index further than the scan.
+	for _, maxScan := range []int{10000, 0, 500} {
+		checkFilteredPages(t, ts, now, maxScan)
+	}
+}
+
+func checkFilteredPages(t *testing.T, ts *TraceStore, now int64, maxScan int) {
+	t.Helper()
 	var got []string
-	q := ListTracesQuery{Query: "crowdword", Client: "pi", MaxScanSpans: 10000}
+	q := ListTracesQuery{Query: "crowdword", Client: "pi", MaxScanSpans: maxScan}
 	for page := 0; ; page++ {
-		res, err := ts.ListTraces(ctx, q)
-		if err != nil || page > 20 {
+		res, err := ts.ListTraces(context.Background(), q)
+		if err != nil || page > 40 {
 			t.Fatalf("page %d: %v", page, err)
 		}
 		if page == 0 && res.Search.SinceNs == 0 {
@@ -233,25 +259,55 @@ func TestListTraces_TextSearchFilteredPages(t *testing.T) {
 		q.UntilNs, q.AfterTraceID = until.UnixNano(), res.Search.OlderAfter
 	}
 	if want := []string{"args0", "args1", "args2", "args3", "args4", "args5", "args6", "args7"}; !slices.Equal(got, want) {
-		t.Fatalf("pages listed %v, want %v", got, want)
+		t.Fatalf("limit %d: pages listed %v, want %v", maxScan, got, want)
+	}
+}
+
+// Spans of others do not use up the search of a caller who may not see them.
+func TestListTraces_TextSearchScopedBudget(t *testing.T) {
+	ctx := context.Background()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{EnableBM25: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+	now := time.Now().Add(-time.Hour).UnixNano()
+	spans := []SpanRecord{{TraceID: "mine", SpanID: "s", OpName: "chat", Status: "ok", Repo: "org/a", TenantID: "tenant-a", ACLGroups: []string{"a"}, StartNs: now, InputText: "scopedword"}}
+	for i := range 3000 {
+		spans = append(spans, SpanRecord{TraceID: fmt.Sprintf("other%d", i), SpanID: "s", OpName: "chat", Status: "ok", Repo: "org/b", TenantID: "tenant-b", ACLGroups: []string{"b"}, StartNs: now + int64(i+1)*int64(time.Second), InputText: "scopedword"})
+	}
+	for len(spans) > 0 {
+		n := min(len(spans), 1000)
+		if _, err := ts.WriteSpans(ctx, spans[:n]); err != nil {
+			t.Fatal(err)
+		}
+		spans = spans[n:]
+	}
+	for name, scope := range map[string]*SecurityContext{
+		"repo":   {AllowedRepos: []string{"org/a"}},
+		"groups": {ACLGroups: []string{"a"}},
+	} {
+		res, err := ts.ListTraces(ctx, ListTracesQuery{Query: "scopedword", Scope: scope})
+		if err != nil || len(res.Traces) != 1 || res.Traces[0].TraceID != "mine" || res.Search.RecentSpans != 1 || res.Search.OlderUntil != "" {
+			t.Errorf("%s: %d traces, %+v err=%v", name, len(res.Traces), res.Search, err)
+		}
 	}
 }
 
 func TestSearchInfoOlderPage(t *testing.T) {
 	all := []TraceSummary{{TraceID: "a", LatestStartNs: 90}, {TraceID: "b", LatestStartNs: 90}, {TraceID: "c", LatestStartNs: 40}}
 	for _, tc := range []struct {
-		next         int
+		found, next  int
 		sinceNs      int64
 		until, after string
 	}{
-		{1, 50, searchCursor(90), "a"}, // the next trace starts at the same instant
-		{2, 0, searchCursor(40), ""},   // everything was searched
-		{2, 50, searchCursor(49), ""},  // the next trace is older than what the index covered
-		{3, 50, searchCursor(49), ""},
-		{3, 0, "", ""},
+		{2, 1, 50, searchCursor(90), "a"}, // the next trace starts at the same instant
+		{3, 2, 0, searchCursor(40), ""},   // everything was searched
+		{2, 2, 50, searchCursor(49), ""},
+		{3, 3, 0, "", ""},
 	} {
 		info := TraceSearchInfo{SinceNs: tc.sinceNs}
-		if info.setOlder(all, tc.next); info.OlderUntil != tc.until || info.OlderAfter != tc.after {
+		if info.setOlder(all[:tc.found], tc.next, tc.sinceNs); info.OlderUntil != tc.until || info.OlderAfter != tc.after {
 			t.Errorf("next=%d since=%d: until=%q after=%q", tc.next, tc.sinceNs, info.OlderUntil, info.OlderAfter)
 		}
 	}
@@ -265,6 +321,13 @@ func TestMatchSnippet(t *testing.T) {
 	}
 	if field, got = matchSnippet(&SpanRecord{OutputText: "alpha then beta"}, "alpha beta"); field != "reply" || got != "alpha then beta" {
 		t.Fatalf("%q in %q", got, field)
+	}
+	// The Kelvin sign is longer than its lower case letter.
+	if field, got = matchSnippet(&SpanRecord{InputText: "\u212a NEEDLE"}, "needle"); field != "prompt" || got != "\u212a NEEDLE" {
+		t.Fatalf("%q in %q", got, field)
+	}
+	if at := indexFold("\u212a\u212a NEEDLE", "needle"); at != 7 {
+		t.Fatalf("match at %d, want 7", at)
 	}
 	if field, got = matchSnippet(&SpanRecord{InputText: "x"}, "absent"); field != "" || got != "" {
 		t.Fatalf("%q in %q", got, field)

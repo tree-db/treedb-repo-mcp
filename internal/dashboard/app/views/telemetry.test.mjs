@@ -1357,6 +1357,13 @@ test('a text search marks matches, says what it covered, and continues with olde
   await settle();
   assert.doesNotMatch(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=/);
 
+  ctx.state.search = 'not loaded yet';
+  act('traces-search-older').click();
+  await settle();
+  assert.doesNotMatch(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=/, 'the button of the search before does not page the new one');
+  ctx.state.search = 'cache (';
+  await telemetryView.refresh(ctx);
+
   act('traces-search-older').click();
   await settle();
   ctx.state.search = 'other';

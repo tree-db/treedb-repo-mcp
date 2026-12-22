@@ -307,6 +307,13 @@ type spanScanFilter struct {
 	maxScanSpans int
 	needPayloads bool
 	scope        *compiledScope
+	coverage     *scanCoverage // filled in by a text scan, if set
+}
+
+// scanCoverage says how far a newest-first scan got.
+type scanCoverage struct {
+	spans  int   // spans checked, without those the caller may not see
+	lastNs int64 // start of the last span read
 }
 
 func (f *spanScanFilter) matchesStructured(rec *SpanRecord) bool {
@@ -747,6 +754,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	onEarlierPage := func(acc *traceAcc) bool {
 		return q.AfterTraceID != "" && acc.sum.LatestStartNs == q.UntilNs && acc.sum.TraceID <= q.AfterTraceID
 	}
+	resumeNs := int64(0) // a text search goes on before this time on the next page
 	if qLow != "" {
 		forThisPage := func() (n int) {
 			for _, acc := range byTrace {
@@ -765,18 +773,30 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		bm25Used = scanned > 0
 		truncated = sinceNs > 0
 		res.Search = &TraceSearchInfo{Indexed: answered, SinceNs: sinceNs}
-		// The next page goes on from here, also with the scan below.
+		// The scan below covers the same time, so that the next page can go on there.
 		f.sinceNs = max(f.sinceNs, sinceNs)
+		resumeNs = sinceNs
 	}
 	if !bm25Used {
 		var scanTruncated bool
+		var coverage scanCoverage
+		f.coverage = &coverage
 		scanned, scanTruncated, err = s.scanFilteredSpansOrderedStoppable(ctx, f, visitSpanOrdered, completeSelectedTraces)
 		if err != nil {
 			return res, err
 		}
 		truncated = truncated || scanTruncated
 		if res.Search != nil {
-			res.Search.RecentSpans = f.maxScanSpans
+			res.Search.RecentSpans = coverage.spans
+			if scanTruncated && coverage.lastNs > 0 {
+				// More spans can have the time of the last one, so the next page
+				// starts with that time, unless this page did not get past it.
+				stopped := coverage.lastNs + 1
+				if f.untilNs > 0 && stopped > f.untilNs {
+					stopped = coverage.lastNs
+				}
+				resumeNs = max(resumeNs, stopped)
+			}
 		}
 	}
 	res.BM25Used = bm25Used
@@ -829,7 +849,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		if hideInternal && !acc.showsWork {
 			continue
 		}
-		if onEarlierPage(acc) {
+		if onEarlierPage(acc) || (resumeNs > 0 && acc.sum.LatestStartNs < resumeNs) {
 			continue
 		}
 		// A scan that hit its limit may have stopped before a span that shows work.
@@ -855,7 +875,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		res.HasMore = sawExtraDistinctTrace || end < len(all)
 	}
 	if res.Search != nil {
-		res.Search.setOlder(all, offset+limit)
+		res.Search.setOlder(all, offset+limit, resumeNs)
 	}
 	if q.Snippets && needPayloads {
 		for i := range res.Traces[:min(len(res.Traces), maxSnippetsPerQuery)] {
@@ -1383,6 +1403,13 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 	if maxInspect < 50 {
 		maxInspect = 50
 	}
+	textBudget := maxInspect
+	scoped := f.scope != nil && (f.scope.tenantID != "" || len(f.scope.allowedRepos) > 0 || len(f.scope.aclGroups) > 0)
+	if f.queryLower != "" && scoped {
+		// Spans that the caller may not see do not use up the budget of a text
+		// search, or they would decide what it finds. This is the limit for all.
+		maxInspect = max(maxInspect, DefaultMaxScanSpans)
+	}
 	opts := collections.IndexRangeOptions{
 		Lower: collections.IndexRangeBound{Unbounded: true},
 		Upper: collections.IndexRangeBound{Unbounded: true},
@@ -1406,6 +1433,43 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 	matched := 0
 	docFetches := 0
 	truncated := false
+	var coverage scanCoverage
+
+	// check visits the span in doc if it matches, and reports whether to go on.
+	check := func(doc []byte, ordered bool) (bool, error) {
+		if f.queryLower != "" {
+			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, false); err != nil {
+				return false, err
+			}
+			coverage.lastNs = rec.StartNs
+			if !f.scope.allows(&rec) {
+				return true, nil
+			}
+			if coverage.spans >= textBudget {
+				truncated = true
+				return false, nil
+			}
+			coverage.spans++
+		}
+		if f.queryLower == "" || f.needPayloads {
+			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
+				return false, err
+			}
+		}
+		if !f.matches(&rec) {
+			return true, nil
+		}
+		if matched >= f.maxScanSpans {
+			truncated = true
+			return false, nil
+		}
+		if !visit(&rec, ordered) {
+			// Page-limit early stop: do NOT mark scan-budget truncated.
+			return false, nil
+		}
+		matched++
+		return true, nil
+	}
 
 	var rangeTruncated bool
 	var scanErr error
@@ -1434,22 +1498,7 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 			if err != nil {
 				return false, err
 			}
-			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
-				return false, err
-			}
-			if !f.matches(&rec) {
-				return true, nil
-			}
-			if matched >= f.maxScanSpans {
-				truncated = true
-				return false, nil
-			}
-			if !visit(&rec, true) {
-				// Page-limit early stop: do NOT mark scan-budget truncated.
-				return false, nil
-			}
-			matched++
-			return true, nil
+			return check(doc, true)
 		})
 	}
 
@@ -1531,22 +1580,16 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 					if !found || len(doc) == 0 {
 						continue
 					}
-					if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
-						scanErr = err
-						break
-					}
-					if !f.matches(&rec) {
-						continue
-					}
-					if matched >= f.maxScanSpans {
-						truncated = true
-						break
-					}
 					// Do not trigger two-phase early-stop on the non-pinned
 					// QueryRowsWithIndexes fallback so a second-snapshot
 					// completion read is never performed.
-					visit(&rec, false)
-					matched++
+					goOn, err := check(doc, false)
+					if err != nil {
+						scanErr = err
+					}
+					if err != nil || !goOn {
+						break
+					}
 				}
 			}
 		}
@@ -1567,22 +1610,7 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 			if !found || len(doc) == 0 {
 				return true, nil
 			}
-			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
-				return false, err
-			}
-			if !f.matches(&rec) {
-				return true, nil
-			}
-			if matched >= f.maxScanSpans {
-				truncated = true
-				return false, nil
-			}
-			if !visit(&rec, true) {
-				// Page-limit early stop: do NOT mark scan-budget truncated.
-				return false, nil
-			}
-			matched++
-			return true, nil
+			return check(doc, true)
 		})
 	}
 	if scanErr != nil {
@@ -1590,6 +1618,9 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 	}
 	if rangeTruncated {
 		truncated = true
+	}
+	if f.coverage != nil {
+		*f.coverage = coverage
 	}
 	if after != nil {
 		extraScanned, extraTruncated, afterErr := after(col, reader, rlsCtx, pinnedView, matched)
