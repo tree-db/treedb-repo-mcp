@@ -18,6 +18,7 @@ let visibleLimit = PAGE_SIZE;
 let appliedParamsSig = '';
 let repoManuallyEdited = false;
 let activeThreadRoot = null;
+const openMessages = new Set(); // IDs of the messages shown in full
 let filters = {
   priority: 'all',
   agent: '',
@@ -41,6 +42,7 @@ function resetState() {
   appliedParamsSig = '';
   repoManuallyEdited = false;
   activeThreadRoot = null;
+  openMessages.clear();
   filters = {
     priority: 'all',
     agent: '',
@@ -516,8 +518,15 @@ function renderFeed(ctx) {
     subjectCellChildren.push(el('div', { class: 'msg-body-preview muted' }, bodyPreview));
     if (needsExpand) {
       subjectCellChildren.push(
-        el('details', { class: 'msg-full-disclosure' },
-          el('summary', null, 'Full message'),
+        el('details', {
+          class: 'msg-full-disclosure',
+          open: openMessages.has(m.id),
+          onToggle: (ev) => {
+            if (ev.currentTarget.open) openMessages.add(m.id);
+            else openMessages.delete(m.id);
+          },
+        },
+          el('summary', { dataset: { fullMessage: String(m.id || '') } }, 'Full message'),
           el('div', { class: 'msg-full-body' }, bodyFull),
         ),
       );
