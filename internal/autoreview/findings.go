@@ -1,12 +1,13 @@
 package autoreview
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/buger/jsonparser"
+	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
@@ -36,7 +37,15 @@ func (s *Store) NewestResults(repo string, numbers []int) (map[int]ReviewResult,
 	if s.closed {
 		return nil, ErrStoreClosed
 	}
-	ids, err := s.reviewsCol.FindByIndexValue("repo", NormalizeRepoPattern(repo))
+	// Only the wanted IDs are kept, because a repo can have a long history of reviews.
+	var ids [][]byte
+	name := collections.IndexRangeBound{Value: NormalizeRepoPattern(repo), Inclusive: true}
+	_, err := s.reviewsCol.ScanIndexRange("repo", collections.IndexRangeOptions{Lower: name, Upper: name, BorrowIDs: true}, func(id []byte) (bool, error) {
+		if slices.Contains(numbers, pullRequestOfReview(id)) {
+			ids = append(ids, bytes.Clone(id))
+		}
+		return true, nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("autoreview: find reviews: %w", err)
 	}
@@ -48,13 +57,6 @@ func (s *Store) NewestResults(repo string, numbers []int) (map[int]ReviewResult,
 	out := make(map[int]ReviewResult, len(numbers))
 	var buf []byte
 	for _, id := range ids {
-		// See ReviewRecordID. The records are large, so only the wanted ones are read.
-		_, rest, _ := strings.Cut(string(id), "#")
-		rest, _, _ = strings.Cut(rest, "@")
-		number, err := strconv.Atoi(rest)
-		if err != nil || !slices.Contains(numbers, number) {
-			continue
-		}
 		raw, next, found, err := reader.GetIntoJSON(id, buf)
 		buf = next
 		if err != nil {
@@ -67,11 +69,21 @@ func (s *Store) NewestResults(repo string, numbers []int) (map[int]ReviewResult,
 		if err != nil {
 			return nil, fmt.Errorf("autoreview: decode record %q: %w", id, err)
 		}
+		number := pullRequestOfReview(id)
 		if have, ok := out[number]; completed && (!ok || res.CompletedAt > have.CompletedAt) {
 			out[number] = res
 		}
 	}
 	return out, nil
+}
+
+// pullRequestOfReview reads the number from an ID that ReviewRecordID made. It is 0
+// for any other ID.
+func pullRequestOfReview(id []byte) int {
+	_, rest, _ := bytes.Cut(id, []byte("#"))
+	rest, _, _ = bytes.Cut(rest, []byte("@"))
+	number, _ := strconv.Atoi(string(rest))
+	return number
 }
 
 func decodeReviewResult(data []byte) (res ReviewResult, completed bool, err error) {
