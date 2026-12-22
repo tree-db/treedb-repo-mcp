@@ -50,7 +50,9 @@ func (h *Handler) titleTraces(list []traces.TraceSummary, scope *traces.Security
 			row.SessionRepo = agent.Repo
 		}
 		// A display name can hold prompt text, and the other fields are free text.
-		if scope == nil || !scope.RedactPayloads {
+		// An agent keeps its title when it moves to another repo, so a caller
+		// limited to some repos could see text about one it may not read.
+		if scope == nil || (!scope.RedactPayloads && len(scope.AllowedRepos) == 0) {
 			row.Title = agent.Title()
 		}
 	}
