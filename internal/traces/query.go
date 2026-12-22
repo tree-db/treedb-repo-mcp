@@ -199,14 +199,16 @@ func spanShowsWork(rec *SpanRecord) bool {
 
 // ListTracesResult holds paginated trace summaries and scan bounds telemetry.
 type ListTracesResult struct {
-	Traces       []TraceSummary   `json:"traces"`
-	TotalTraces  int              `json:"total_traces"`
-	TotalPartial bool             `json:"total_partial,omitempty"` // there can be more than TotalTraces
-	ScannedSpans int              `json:"scanned_spans"`
-	Truncated    bool             `json:"truncated"`
-	HasMore      bool             `json:"has_more,omitempty"`
-	BM25Used     bool             `json:"bm25_used,omitempty"`
-	Search       *TraceSearchInfo `json:"search,omitempty"` // set only for a text query
+	Traces        []TraceSummary   `json:"traces"`
+	TotalTraces   int              `json:"total_traces"`
+	TotalPartial  bool             `json:"total_partial,omitempty"` // there can be more than TotalTraces
+	ScannedSpans  int              `json:"scanned_spans"`
+	SummariesRead int              `json:"summaries_read,omitempty"`
+	ExecutionPath string           `json:"execution_path,omitempty"`
+	Truncated     bool             `json:"truncated"`
+	HasMore       bool             `json:"has_more,omitempty"`
+	BM25Used      bool             `json:"bm25_used,omitempty"`
+	Search        *TraceSearchInfo `json:"search,omitempty"` // set only for a text query
 }
 
 // SpanNode represents one span and its ordered children in a reconstructed trace tree.
@@ -471,6 +473,19 @@ func containsFold(s, needleLower string) bool {
 // bounded span scanning (maxScanSpans), grouping matched spans by trace_id
 // ordered by latest start_ns descending.
 func (s *TraceStore) ListTraces(ctx context.Context, q ListTracesQuery) (ListTracesResult, error) {
+	if s != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err := ctx.Err(); err != nil {
+			return ListTracesResult{Traces: []TraceSummary{}}, err
+		}
+		if res, ok, err := s.listTracesFromSummaries(ctx, q); err != nil {
+			return ListTracesResult{Traces: []TraceSummary{}}, err
+		} else if ok {
+			return res, nil
+		}
+	}
 	qLow := strings.ToLower(strings.TrimSpace(q.Query))
 	canEarlyStop := qLow == "" && q.Offset <= 0 && q.MaxScanSpans <= 0
 	return s.listTracesWithEarlyStop(ctx, q, canEarlyStop)
