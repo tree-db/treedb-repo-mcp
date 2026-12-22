@@ -3,7 +3,7 @@
 // Safe DOM construction only; telemetry.js owns state, loading and clicks.
 
 import { hasChildren } from './trace-rows.js';
-import { fmtCost, costTitle, hasLongNumber, prettyPayload } from './telemetry-format.js';
+import { fmtCost, costTitle, keepAsSent, prettyPayload } from './telemetry-format.js';
 import { looksLikeDiff, plainText, renderDiff, renderRich } from './rich-text.js';
 
 export const STEP_PAGE = 20;
@@ -141,7 +141,7 @@ export function stepText(role, span) {
 export function renderArgs(el, text) {
   let entries = null;
   try {
-    const args = hasLongNumber(text) ? null : JSON.parse(text);
+    const args = keepAsSent(text) ? null : JSON.parse(text);
     if (args && typeof args === 'object' && !Array.isArray(args)) {
       entries = Object.entries(args).map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value, null, 2)]);
     }

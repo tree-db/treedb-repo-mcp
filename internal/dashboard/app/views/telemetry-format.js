@@ -1,9 +1,17 @@
 // Formatting shared by the Telemetry tabs and the trace page.
 
-// JSON.parse rounds a number with more digits than JavaScript keeps, such as a
-// large ID, so JSON with one must be shown as it is.
-export function hasLongNumber(json) {
+const MAX_DEPTH = 40;
+
+// JSON that must be shown as it is. JSON.parse rounds a number with more digits than
+// JavaScript keeps, such as a large ID. Indenting deep nesting makes a short text huge.
+export function keepAsSent(json) {
   const bare = json.replace(/"[^"\\]*(?:\\[^][^"\\]*)*"/g, '""');
+  let depth = 0;
+  for (const c of bare) {
+    if (c === '{' || c === '[') depth += 1;
+    else if (c === '}' || c === ']') depth -= 1;
+    if (depth > MAX_DEPTH) return true;
+  }
   return (bare.match(/\d[\d.]*(?:[eE][+-]?\d+)?/g) || []).some((n) => n.replace(/[eE].*|\D/g, '').length > 15 || /[eE][+-]?\d{3}/.test(n));
 }
 
@@ -12,7 +20,7 @@ export function prettyPayload(raw) {
   const str = String(raw).trim();
   if (!str) return '';
   if (str.startsWith('{') || str.startsWith('[')) {
-    if (hasLongNumber(str)) return str;
+    if (keepAsSent(str)) return str;
     try {
       return JSON.stringify(JSON.parse(str), null, 2);
     } catch {
