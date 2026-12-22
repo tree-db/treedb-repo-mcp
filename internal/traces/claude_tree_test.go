@@ -229,6 +229,34 @@ func TestGetTraceTurns_KeepsUnnamedHooksApart(t *testing.T) {
 	}
 }
 
+// Retention deletes the prompt IDs of old events. They are not events without a prompt.
+func TestGetTraceTurns_KeepsPrunedEventsApart(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+	spans := claudeFixture()
+	if _, err := ts.WriteSpans(ctx, append(spans, claudeLog("late", 40, map[string]string{"event.name": "plugin_loaded"}, nil))); err != nil {
+		t.Fatal(err)
+	}
+	const pruned = "Older events, details deleted[boot p1 h1s h1e api1 t1d t1r h2s h2e]"
+	for _, step := range []struct {
+		cutoff int64 // second
+		want   string
+	}{
+		{25, pruned + " Turn 1[p2 t2d Hooks (1)[h3e]] Session events[late]"},
+		{100, strings.TrimSuffix(pruned, "]") + " p2 t2d h3s h3e late]"},
+	} {
+		if _, err := ts.Prune(ctx, time.Unix(step.cutoff, 0).Add(ts.opts.RawPayloadTTL)); err != nil {
+			t.Fatal(err)
+		}
+		for _, scope := range []*SecurityContext{nil, {RedactPayloads: true}} {
+			tree, found, err := ts.GetTraceTurns(ctx, "sess-1", scope)
+			if got := outline(mustTree(t, tree, found, err).Roots); got != step.want {
+				t.Fatalf("cutoff %d redacted=%v\n got %s\nwant %s", step.cutoff, scope != nil, got, step.want)
+			}
+		}
+	}
+}
+
 func TestGetTraceTurns_KeepsUnusualPairs(t *testing.T) {
 	ctx := context.Background()
 	ts := openTestTraceStore(t)

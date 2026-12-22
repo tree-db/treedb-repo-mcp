@@ -34,6 +34,7 @@ type claudeEvent struct {
 	toolUseID string
 	hook      string
 	decision  string
+	pruned    bool // retention deleted the attributes, so nothing else is known
 }
 
 // GetTraceTurns is GetTraceTree with a flat Claude Code session grouped into
@@ -84,16 +85,21 @@ func readClaudeEvent(attributesJSON string) claudeEvent {
 func groupClaudeTurns(tree *TraceTree, nodes []*SpanNode, events []claudeEvent, redacted bool) {
 	type turn struct {
 		promptID string
+		pruned   bool
 		members  []int
 	}
+	type turnKey struct {
+		promptID string
+		pruned   bool
+	}
 	var turns []*turn
-	byPrompt := make(map[string]*turn)
+	byKey := make(map[turnKey]*turn)
 	for i := range nodes {
-		id := events[i].promptID
-		t := byPrompt[id]
+		key := turnKey{events[i].promptID, events[i].pruned}
+		t := byKey[key]
 		if t == nil {
-			t = &turn{promptID: id}
-			byPrompt[id] = t
+			t = &turn{promptID: key.promptID, pruned: key.pruned}
+			byKey[key] = t
 			turns = append(turns, t)
 		}
 		t.members = append(t.members, i)
@@ -102,8 +108,11 @@ func groupClaudeTurns(tree *TraceTree, nodes []*SpanNode, events []claudeEvent, 
 	tree.Roots = make([]*SpanNode, 0, len(turns))
 	turnNo := 0
 	for _, t := range turns {
-		name := "Session events"
-		if t.promptID != "" {
+		name, key := "Session events", "turn|"+t.promptID
+		switch {
+		case t.pruned:
+			name, key = "Older events, details deleted", "pruned"
+		case t.promptID != "":
 			turnNo++
 			name = fmt.Sprintf("Turn %d", turnNo)
 		}
@@ -112,7 +121,7 @@ func groupClaudeTurns(tree *TraceTree, nodes []*SpanNode, events []claudeEvent, 
 			children = append(children, claudeViewNode(tree.TraceID, "hooks|"+t.promptID, fmt.Sprintf("Hooks (%d)", len(hooks)), hooks))
 			sortSpanNodes(children)
 		}
-		tree.Roots = append(tree.Roots, claudeViewNode(tree.TraceID, "turn|"+t.promptID, name, children))
+		tree.Roots = append(tree.Roots, claudeViewNode(tree.TraceID, key, name, children))
 	}
 	sortSpanNodes(tree.Roots)
 	// Bars were moved to when the work ran, so the trace covers that time.
@@ -129,50 +138,39 @@ func groupClaudeTurns(tree *TraceTree, nodes []*SpanNode, events []claudeEvent, 
 // with its completion. An event with no certain partner is kept as it is.
 func mergeClaudePairs(nodes []*SpanNode, events []claudeEvent, members []int, redacted bool) (children, hooks []*SpanNode) {
 	decisions := make(map[string][]int)
-	starts := make(map[string][]int)
-	unclear := make(map[string]int)
+	hookStarts := make(map[string]*hookQueue)
 	hookKey := func(ev *claudeEvent) string { return ev.hook + "|" + ev.toolUseID }
 	for _, i := range members {
 		switch ev := &events[i]; {
 		case ev.name == claudeDecision && ev.toolUseID != "" && ev.decision != "reject": // a refused call has no result
 			decisions[ev.toolUseID] = append(decisions[ev.toolUseID], i)
 		case ev.name == claudeHookStart && ev.hook != "":
-			starts[hookKey(ev)] = append(starts[hookKey(ev)], i)
+			q := hookStarts[hookKey(ev)]
+			if q == nil {
+				q = &hookQueue{}
+				hookStarts[hookKey(ev)] = q
+			}
+			q.starts = append(q.starts, i)
 		}
 	}
 
 	merged := make(map[int]bool)
 	for _, i := range members {
 		ev := &events[i]
-		var waiting map[string][]int
-		var key string
+		first := -1
 		switch {
 		case ev.name == claudeResult && ev.toolUseID != "":
-			waiting, key = decisions, ev.toolUseID
+			if queue := decisions[ev.toolUseID]; len(queue) > 0 && nodes[queue[0]].Span.StartNs <= nodes[i].Span.StartNs {
+				first, decisions[ev.toolUseID] = queue[0], queue[1:]
+			}
 		case ev.name == claudeHookComplete && ev.hook != "":
-			waiting, key = starts, hookKey(ev)
-		default:
-			continue
-		}
-		queue := waiting[key]
-		if len(queue) == 0 || nodes[queue[0]].Span.StartNs > nodes[i].Span.StartNs {
-			continue
-		}
-		if ev.name == claudeHookComplete {
-			open := 0
-			for open < len(queue) && nodes[queue[open]].Span.StartNs <= nodes[i].Span.StartNs {
-				open++
-			}
-			if open > 1 {
-				// Hooks that ran at the same time: nothing says which one this is.
-				if unclear[key]++; unclear[key] == open {
-					starts[key], unclear[key] = queue[open:], 0
-				}
-				continue
+			if q := hookStarts[hookKey(ev)]; q != nil {
+				first = q.complete(nodes, nodes[i].Span.StartNs)
 			}
 		}
-		first := queue[0]
-		waiting[key] = queue[1:]
+		if first < 0 {
+			continue
+		}
 		merged[first] = true
 
 		n := nodes[i]
@@ -217,6 +215,35 @@ func mergeClaudePairs(nodes []*SpanNode, events []claudeEvent, members []int, re
 	sortSpanNodes(children)
 	sortSpanNodes(hooks)
 	return children, hooks
+}
+
+// hookQueue holds the starts of one hook in time order. Those before next are
+// settled, and those from next to seen were running at the last completion.
+type hookQueue struct {
+	starts     []int
+	next, seen int
+	unclear    int // completions since next that could belong to several starts
+}
+
+// complete returns the start that a completion at endNs belongs to, or -1 when
+// there is none or when hooks ran at the same time and nothing tells them apart.
+// Calls must be in time order, so all of them together pass over starts once.
+func (q *hookQueue) complete(nodes []*SpanNode, endNs int64) int {
+	for q.seen < len(q.starts) && nodes[q.starts[q.seen]].Span.StartNs <= endNs {
+		q.seen++
+	}
+	switch open := q.seen - q.next; open {
+	case 0:
+		return -1
+	case 1:
+		q.next = q.seen
+		return q.starts[q.next-1]
+	default:
+		if q.unclear++; q.unclear == open {
+			q.next, q.unclear = q.seen, 0
+		}
+		return -1
+	}
 }
 
 // claudeViewNode builds a parent that exists only in this view. It carries no
