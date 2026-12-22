@@ -139,6 +139,9 @@ type SpanRecord struct {
 	CostSource        string  `json:"cost_source,omitempty"` // reported or estimated; empty on older spans
 	PayloadTruncated  bool    `json:"payload_truncated,omitempty"`
 	PayloadStripped   bool    `json:"payload_stripped,omitempty"`
+	// ErrorGroup is the fingerprint of the error group. Prune sets it when it
+	// clears a plain error message, so that the span stays in its group.
+	ErrorGroup string `json:"error_group,omitempty"`
 
 	// Stage 0 RLS-ready metadata fields (optional, omitempty, zero overhead when empty)
 	TenantID    string   `json:"tenant_id,omitempty"`
@@ -243,6 +246,7 @@ type storedSpanRecord struct {
 	CostSource        string   `json:"cost_source,omitempty"`
 	PayloadTruncated  bool     `json:"payload_truncated,omitempty"`
 	PayloadStripped   bool     `json:"payload_stripped,omitempty"`
+	ErrorGroup        string   `json:"error_group,omitempty"`
 	TenantID          string   `json:"tenant_id"`
 	ProjectID         string   `json:"project_id,omitempty"`
 	OwnerID           string   `json:"owner_id,omitempty"`
@@ -328,6 +332,8 @@ func decodeSpanRecordWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) e
 			rec.PayloadTruncated, err = jsoncodec.Bool(val, dt)
 		case "payload_stripped":
 			rec.PayloadStripped, err = jsoncodec.Bool(val, dt)
+		case "error_group":
+			rec.ErrorGroup, err = jsoncodec.String(val, dt, scratch)
 		case "tenant_id":
 			rec.TenantID, err = jsoncodec.String(val, dt, scratch)
 		case "project_id":

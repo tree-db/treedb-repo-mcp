@@ -287,11 +287,14 @@ func TestRollups_ColumnarParityWithRowScan(t *testing.T) {
 			if got.ColumnarAggUsed != tc.wantColumnar {
 				t.Fatalf("ColumnarAggUsed=%v, want %v (path=%q)", got.ColumnarAggUsed, tc.wantColumnar, got.ExecutionPath)
 			}
-			if tc.wantZeroDocFetch && got.DocFetches != 0 {
-				t.Fatalf("expected DocFetches=0, got %d", got.DocFetches)
-			}
-			if tc.wantColumnar && got.DocFetches > got.ErrorSpans {
-				t.Fatalf("expected DocFetches (%d) <= matching error spans (%d)", got.DocFetches, got.ErrorSpans)
+			if tc.wantColumnar {
+				reads := got.DocFetches - costSourceReads(t, colStore, colQ, got)
+				if tc.wantZeroDocFetch && reads != 0 {
+					t.Fatalf("expected no reads besides the cost source, got %d", reads)
+				}
+				if reads > got.ErrorSpans {
+					t.Fatalf("expected reads (%d) <= matching error spans (%d)", reads, got.ErrorSpans)
+				}
 			}
 			if tc.wantExecutionPath != "" && got.ExecutionPath != tc.wantExecutionPath {
 				t.Fatalf("ExecutionPath=%q, want %q", got.ExecutionPath, tc.wantExecutionPath)
@@ -329,6 +332,78 @@ func TestRollups_ColumnarParityWithRowScan(t *testing.T) {
 		t.Fatalf("expected ColumnarAggUsed=true after Prune mutations, got path=%q", gotPost.ExecutionPath)
 	}
 	assertRollupParity(t, "post_prune_tenant_a", gotPost, wantPost)
+}
+
+// costSourceReads returns how many of res.DocFetches looked for an estimated cost.
+func costSourceReads(t *testing.T, ts *TraceStore, q RollupQuery, res TraceRollups) int {
+	t.Helper()
+	if res.MetricPaths["cost_estimated"] == "" {
+		return 0
+	}
+	found, reads, err := ts.anyCostEstimated(context.Background(), q.filter(time.Now()))
+	if err != nil || found != res.CostEstimated {
+		t.Fatalf("anyCostEstimated = %v, %v, want %v", found, err, res.CostEstimated)
+	}
+	return reads
+}
+
+func TestRollupsColumnar_CostEstimated(t *testing.T) {
+	ctx := context.Background()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+	now := time.Now()
+	spans := []SpanRecord{{TraceID: "old", SpanID: "s", Client: "claude-code", Model: "claude-opus-5-6", InputTokens: 1000, StartNs: now.Add(-time.Hour).UnixNano()}}
+	for i := range 60 {
+		spans = append(spans, SpanRecord{TraceID: "new", SpanID: fmt.Sprint(i), Client: "other", StartNs: now.Add(-time.Minute).UnixNano() + int64(i)})
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatal(err)
+	}
+
+	// The scan for the estimate stops at the newer spans of the other client.
+	q := RollupQuery{Window: 24 * time.Hour, Client: "claude-code"}
+	f := q.filter(now)
+	f.maxScanSpans = 5
+	res, fallback, err := ts.computeRollupsColumnar(ctx, f)
+	if err != nil || fallback || res.TotalSpans != 1 || res.CostUSD == 0 || !res.CostEstimated {
+		t.Fatalf("fallback=%v spans=%d cost=%v estimated=%v err=%v", fallback, res.TotalSpans, res.CostUSD, res.CostEstimated, err)
+	}
+
+	// Close waits for the write side of the lock. A rollup that takes the read side
+	// twice would then wait for Close, and Close for the rollup.
+	stop, done := make(chan struct{}), make(chan error, 1)
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				ts.mu.Lock()
+				ts.mu.Unlock() //nolint:staticcheck // only waits like Close does
+			}
+		}
+	}()
+	go func() {
+		for range 300 {
+			if _, _, err := ts.computeRollupsColumnar(ctx, f); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("a rollup and a waiting writer block each other")
+	}
 }
 
 func TestRollups_AdaptiveSelectivityRouterAndColumnPartCompaction(t *testing.T) {
