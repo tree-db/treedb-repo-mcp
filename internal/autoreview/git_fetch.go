@@ -38,6 +38,73 @@ const (
 // resolves to a different commit than the expected head_sha (e.g. force-push).
 var ErrHeadSHAMismatch = errors.New("autoreview: fetched PR head SHA does not match expected head_sha")
 
+// errHeadSHASuperseded is wrapped alongside ErrHeadSHAMismatch when the
+// expected head_sha is already a strict ancestor of refs/pull/<N>/head,
+// proving the PR moved forward past head_sha rather than lagging behind it.
+var errHeadSHASuperseded = errors.New("autoreview: expected head_sha is strictly behind refs/pull head")
+
+var (
+	// fetchPRHeadRetryDelays bounds in-process retries for GitHub
+	// refs/pull/<N>/head propagation lag after pull_request webhooks.
+	// Overridable in tests so retry paths run without wall-clock sleeps.
+	fetchPRHeadRetryDelays = []time.Duration{
+		1 * time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+	}
+	fetchPRHeadSleepFn = sleepWithContext
+)
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func isMissingRemotePRRefErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "couldn't find remote ref refs/pull/")
+}
+
+func isCommitStrictAncestor(ctx context.Context, repoDir, ancestor, descendant string) bool {
+	if ancestor == "" || descendant == "" || ancestor == descendant {
+		return false
+	}
+	if _, err := runGitCommand(ctx, repoDir, "cat-file", "-e", ancestor+"^{commit}"); err != nil {
+		return false
+	}
+	if _, err := runGitCommand(ctx, repoDir, "cat-file", "-e", descendant+"^{commit}"); err != nil {
+		return false
+	}
+	_, err := runGitCommand(ctx, repoDir, "merge-base", "--is-ancestor", ancestor, descendant)
+	return err == nil
+}
+
+func ensureBaseCommitAvailable(ctx context.Context, repoDir, baseNorm string) error {
+	if _, err := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); err != nil {
+		// Best-effort direct fetch of baseSHA (validated 40-char hex).
+		_, fetchErr := runGitCommand(ctx, repoDir, "fetch", "--no-tags", "origin", baseNorm)
+		if _, vErr := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr != nil {
+			if fetchErr != nil {
+				return fmt.Errorf("autoreview: base commit %s not available locally: %w (fetch failed: %w)", baseNorm, vErr, fetchErr)
+			}
+			return fmt.Errorf("autoreview: base commit %s not available locally: %w", baseNorm, vErr)
+		}
+	}
+	return nil
+}
+
 // DiffHunk represents one unified diff hunk range on the old (base) and new (head) sides.
 type DiffHunk struct {
 	OldStart int
@@ -158,56 +225,154 @@ func runGitCommand(ctx context.Context, repoDir string, args ...string) ([]byte,
 // without touching HEAD or the checked-out working tree, then verifies both
 // headSHA and baseSHA exist locally and that refs/treedb-pr/<prNumber> matches headSHA.
 func FetchPRHead(ctx context.Context, repoDir string, prNumber int, baseSHA, headSHA string) error {
+	return fetchPRHeadWithRetry(ctx, repoDir, prNumber, baseSHA, headSHA, nil, false)
+}
+
+func validateFetchPRHeadArgs(repoDir string, prNumber int, baseSHA, headSHA string) (cleanDir, baseNorm, headNorm string, err error) {
 	repoDir = strings.TrimSpace(repoDir)
 	if repoDir == "" {
-		return errors.New("autoreview: repoDir is required")
+		return "", "", "", errors.New("autoreview: repoDir is required")
 	}
 	if strings.HasPrefix(repoDir, "-") {
-		return fmt.Errorf("autoreview: invalid repoDir %q", repoDir)
+		return "", "", "", fmt.Errorf("autoreview: invalid repoDir %q", repoDir)
 	}
 	if prNumber <= 0 {
-		return fmt.Errorf("autoreview: pr_number must be > 0, got %d", prNumber)
+		return "", "", "", fmt.Errorf("autoreview: pr_number must be > 0, got %d", prNumber)
 	}
-	baseNorm, err := normalizeCommitSHA("base_sha", baseSHA)
+	baseNorm, err = normalizeCommitSHA("base_sha", baseSHA)
 	if err != nil {
-		return err
+		return "", "", "", err
 	}
-	headNorm, err := normalizeCommitSHA("head_sha", headSHA)
+	headNorm, err = normalizeCommitSHA("head_sha", headSHA)
+	if err != nil {
+		return "", "", "", err
+	}
+	return repoDir, baseNorm, headNorm, nil
+}
+
+func fetchPRHeadOnce(ctx context.Context, repoDir string, prNumber int, baseNorm, headNorm string) (string, error) {
+	localRef := fmt.Sprintf("refs/treedb-pr/%d", prNumber)
+	refspec := fmt.Sprintf("+refs/pull/%d/head:%s", prNumber, localRef)
+
+	if _, err := runGitCommand(ctx, repoDir, "fetch", "--no-tags", "origin", refspec); err != nil {
+		return "", fmt.Errorf("autoreview: fetch PR #%d: %w", prNumber, err)
+	}
+
+	resolvedBytes, err := runGitCommand(ctx, repoDir, "rev-parse", "--verify", localRef+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("autoreview: resolve %s: %w", localRef, err)
+	}
+	resolved := strings.ToLower(strings.TrimSpace(string(resolvedBytes)))
+	if resolved != headNorm {
+		return resolved, fmt.Errorf("%w: %s resolved to %s, expected %s", ErrHeadSHAMismatch, localRef, resolved, headNorm)
+	}
+
+	if _, err := runGitCommand(ctx, repoDir, "cat-file", "-e", headNorm+"^{commit}"); err != nil {
+		return resolved, fmt.Errorf("autoreview: verify head commit %s: %w", headNorm, err)
+	}
+
+	if err := ensureBaseCommitAvailable(ctx, repoDir, baseNorm); err != nil {
+		return resolved, err
+	}
+	return resolved, nil
+}
+
+// fetchPRHeadWithRetry wraps fetchPRHeadOnce with bounded retries for GitHub
+// refs/pull/<N>/head propagation lag (both stale SHA on synchronize and missing
+// ref on opened). When allowDirectFallback is true and refs/pull/<N>/head still
+// resolves to a strict ancestor of headSHA after retries, it fetches the
+// validated 40-char commit SHA directly and updates refs/treedb-pr/<N>.
+// If headSHA is already a strict ancestor of the fetched PR ref, it returns
+// immediately with ErrHeadSHAMismatch wrapping errHeadSHASuperseded.
+func fetchPRHeadWithRetry(ctx context.Context, repoDir string, prNumber int, baseSHA, headSHA string, delays []time.Duration, allowDirectFallback bool) error {
+	cleanDir, baseNorm, headNorm, err := validateFetchPRHeadArgs(repoDir, prNumber, baseSHA, headSHA)
 	if err != nil {
 		return err
 	}
 
 	localRef := fmt.Sprintf("refs/treedb-pr/%d", prNumber)
-	refspec := fmt.Sprintf("+refs/pull/%d/head:%s", prNumber, localRef)
+	var (
+		lastErr      error
+		lastResolved string
+	)
+	for attempt := 0; attempt <= len(delays); attempt++ {
+		resolved, fErr := fetchPRHeadOnce(ctx, cleanDir, prNumber, baseNorm, headNorm)
+		if fErr == nil {
+			return nil
+		}
+		if cErr := ctx.Err(); cErr != nil {
+			return cErr
+		}
+		lastErr = fErr
+		lastResolved = resolved
 
-	if _, err := runGitCommand(ctx, repoDir, "fetch", "--no-tags", "origin", refspec); err != nil {
-		return fmt.Errorf("autoreview: fetch PR #%d: %w", prNumber, err)
-	}
+		isMismatch := errors.Is(fErr, ErrHeadSHAMismatch)
+		isMissing := isMissingRemotePRRefErr(fErr)
+		if !isMismatch && !isMissing {
+			return fErr
+		}
 
-	resolvedBytes, err := runGitCommand(ctx, repoDir, "rev-parse", "--verify", localRef+"^{commit}")
-	if err != nil {
-		return fmt.Errorf("autoreview: resolve %s: %w", localRef, err)
-	}
-	resolved := strings.ToLower(strings.TrimSpace(string(resolvedBytes)))
-	if resolved != headNorm {
-		return fmt.Errorf("%w: %s resolved to %s, expected %s", ErrHeadSHAMismatch, localRef, resolved, headNorm)
-	}
-
-	if _, err := runGitCommand(ctx, repoDir, "cat-file", "-e", headNorm+"^{commit}"); err != nil {
-		return fmt.Errorf("autoreview: verify head commit %s: %w", headNorm, err)
-	}
-
-	if _, err := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); err != nil {
-		// Best-effort direct fetch of baseSHA (validated 40-char hex).
-		_, fetchErr := runGitCommand(ctx, repoDir, "fetch", "--no-tags", "origin", baseNorm)
-		if _, vErr := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr != nil {
-			if fetchErr != nil {
-				return fmt.Errorf("autoreview: base commit %s not available locally: %w (fetch failed: %w)", baseNorm, vErr, fetchErr)
+		if isMismatch && resolved != "" && isCommitStrictAncestor(ctx, cleanDir, headNorm, resolved) {
+			if cErr := ctx.Err(); cErr != nil {
+				return cErr
 			}
-			return fmt.Errorf("autoreview: base commit %s not available locally: %w", baseNorm, vErr)
+			return fmt.Errorf("%w: %w: %s resolved to %s, expected %s", ErrHeadSHAMismatch, errHeadSHASuperseded, localRef, resolved, headNorm)
+		}
+		if cErr := ctx.Err(); cErr != nil {
+			return cErr
+		}
+
+		if attempt < len(delays) {
+			if sErr := fetchPRHeadSleepFn(ctx, delays[attempt]); sErr != nil {
+				return sErr
+			}
 		}
 	}
-	return nil
+
+	// After retries, if refs/pull/<N>/head is still lagging strictly behind a
+	// fast-forward expected head_sha, fall back to a validated direct SHA fetch.
+	if allowDirectFallback && errors.Is(lastErr, ErrHeadSHAMismatch) && lastResolved != "" {
+		_, fetchErr := runGitCommand(ctx, cleanDir, "fetch", "--no-tags", "origin", headNorm)
+		if cErr := ctx.Err(); cErr != nil {
+			return cErr
+		}
+		if isCommitStrictAncestor(ctx, cleanDir, lastResolved, headNorm) {
+			if _, err := runGitCommand(ctx, cleanDir, "update-ref", localRef, headNorm, lastResolved); err != nil {
+				if cErr := ctx.Err(); cErr != nil {
+					return cErr
+				}
+				// Concurrent worker may have already moved localRef; re-read instead
+				// of overwriting a newer commit backward.
+				resolvedBytes, rErr := runGitCommand(ctx, cleanDir, "rev-parse", "--verify", localRef+"^{commit}")
+				if rErr != nil {
+					return fmt.Errorf("autoreview: update %s to %s: %w", localRef, headNorm, err)
+				}
+				current := strings.ToLower(strings.TrimSpace(string(resolvedBytes)))
+				if current == headNorm {
+					return ensureBaseCommitAvailable(ctx, cleanDir, baseNorm)
+				}
+				if isCommitStrictAncestor(ctx, cleanDir, headNorm, current) {
+					if cErr := ctx.Err(); cErr != nil {
+						return cErr
+					}
+					return fmt.Errorf("%w: %w: %s resolved to %s, expected %s", ErrHeadSHAMismatch, errHeadSHASuperseded, localRef, current, headNorm)
+				}
+				if cErr := ctx.Err(); cErr != nil {
+					return cErr
+				}
+				return fmt.Errorf("%w: %s resolved to %s, expected %s", ErrHeadSHAMismatch, localRef, current, headNorm)
+			}
+			return ensureBaseCommitAvailable(ctx, cleanDir, baseNorm)
+		}
+		if cErr := ctx.Err(); cErr != nil {
+			return cErr
+		}
+		if fetchErr != nil && IsRetryableInfraError(fetchErr) {
+			return fmt.Errorf("autoreview: fetch head %s directly: %w", headNorm, fetchErr)
+		}
+	}
+
+	return lastErr
 }
 
 // GetDiffHunks streams unified zero-context diff headers from the merge-base of
