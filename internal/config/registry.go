@@ -125,6 +125,7 @@ type RegistryConfig struct {
 	TLS                      *TLSConfig        `json:"tls,omitempty"`
 	GitHubAuth               *GitHubAuthConfig `json:"github_auth,omitempty"`
 	AutoReview               *AutoReviewConfig `json:"auto_review,omitempty"`
+	Alerts                   *AlertsConfig     `json:"alerts,omitempty"`
 	Defaults                 RepoSettings      `json:"defaults,omitempty"`
 	Repos                    []RepoEntry       `json:"repos"`
 }
@@ -608,6 +609,14 @@ func decodeRegistryConfigJSON(raw []byte, reg *RegistryConfig) error {
 			} else {
 				err = fmt.Errorf("expected auto_review object, got %s", dt)
 			}
+		case "alerts":
+			if dt == jsonparser.Null {
+				reg.Alerts = nil
+			} else if dt == jsonparser.Object {
+				reg.Alerts, err = decodeAlertsConfigJSON(val)
+			} else {
+				err = fmt.Errorf("expected alerts object, got %s", dt)
+			}
 		case "defaults":
 			if dt == jsonparser.Object {
 				err = decodeRepoSettingsJSON(val, &reg.Defaults)
@@ -829,6 +838,9 @@ func ResolveRepoConfigs(reg RegistryConfig, registryPath string) ([]NamedRepoCon
 		if err := reg.AutoReview.Validate(); err != nil {
 			return nil, "", "", fmt.Errorf("auto_review: %w", err)
 		}
+	}
+	if err := reg.Alerts.Validate(); err != nil {
+		return nil, "", "", fmt.Errorf("alerts: %w", err)
 	}
 	sockPath := expandHomePath(reg.SocketPath)
 	if sockPath == "" {
@@ -1349,6 +1361,11 @@ func ParseRegistryTOML(src string) (RegistryConfig, error) {
 				if reg.AutoReview == nil {
 					reg.AutoReview = &AutoReviewConfig{}
 				}
+			case "alerts":
+				section = "alerts"
+				if reg.Alerts == nil {
+					reg.Alerts = &AlertsConfig{}
+				}
 			case "defaults":
 				section = "defaults"
 			case "defaults.embedding":
@@ -1414,6 +1431,10 @@ func ParseRegistryTOML(src string) (RegistryConfig, error) {
 			}
 		case "auto_review":
 			if err := setAutoReviewTOMLKey(reg.AutoReview, key, valRaw); err != nil {
+				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+		case "alerts":
+			if err := setAlertsTOMLKey(reg.Alerts, key, valRaw); err != nil {
 				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
 			}
 		case "defaults":
@@ -2126,6 +2147,13 @@ func FormatRegistryTOML(reg RegistryConfig) string {
 		}
 		b.WriteString("[auto_review]\n")
 		writeAutoReviewTOML(&b, *reg.AutoReview)
+	}
+	if reg.Alerts != nil {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString("[alerts]\n")
+		writeAlertsTOML(&b, *reg.Alerts)
 	}
 	if hasAnySettings(reg.Defaults) {
 		if b.Len() > 0 {
