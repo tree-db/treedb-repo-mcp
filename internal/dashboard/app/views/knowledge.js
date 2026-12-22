@@ -488,7 +488,7 @@ function createViewInstance() {
             else kbDriftOpen.delete(id);
           },
         },
-          el('summary', null, `Linked code changed${files}`),
+          el('summary', { dataset: { drift: id } }, `Linked code changed${files}`),
           m.stale_code_reason ? el('div', { class: 'kb-drift-reason' }, m.stale_code_reason) : null,
           changed.length > 0
             ? el('div', { class: 'kb-chip-row' },
