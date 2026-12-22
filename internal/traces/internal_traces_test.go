@@ -28,7 +28,7 @@ func TestListTraces_HideInternalBeforeLimit(t *testing.T) {
 		spans = append(spans, plumbing(fmt.Sprintf("internal-%02d", i), 0, int64(1000+i)))
 	}
 	useful := []SpanRecord{
-		{OpName: "chat"}, {OpName: "execute_tool"}, {OpName: "x", Model: "m"}, {OpName: "x", CacheReadTokens: 1}, {OpName: "x", Status: "error"},
+		{OpName: "chat"}, {OpName: "execute_tool"}, {OpName: "x", Model: "m"}, {OpName: "x", CacheReadTokens: 1}, {OpName: "x", Status: "error"}, {OpName: "tool.call", ToolName: "search"},
 	}
 	for i, sp := range useful {
 		sp.TraceID, sp.SpanID, sp.StartNs = fmt.Sprintf("useful-%d", i), "work", int64(100+i)
@@ -43,11 +43,11 @@ func TestListTraces_HideInternalBeforeLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 5, HideInternal: true})
+	res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 6, HideInternal: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"useful-4", "useful-3", "useful-2", "useful-1", "useful-0"}
+	want := []string{"useful-4", "useful-5", "useful-3", "useful-2", "useful-1", "useful-0"}
 	if got := traceIDs(res.Traces); !reflect.DeepEqual(got, want) || res.HasMore || res.Truncated {
 		t.Fatalf("got %v has_more=%v truncated=%v, want %v", got, res.HasMore, res.Truncated, want)
 	}

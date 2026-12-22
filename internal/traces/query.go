@@ -176,7 +176,7 @@ type TraceSummary struct {
 
 // spanShowsWork reports whether a span makes its trace more than client plumbing.
 func spanShowsWork(rec *SpanRecord) bool {
-	return rec.Model != "" || rec.OpName == "chat" || rec.OpName == "execute_tool" ||
+	return rec.Model != "" || rec.ToolName != "" || rec.OpName == "chat" || rec.OpName == "execute_tool" ||
 		rec.ErrorType != "" || strings.EqualFold(rec.Status, "error") ||
 		rec.InputTokens != 0 || rec.OutputTokens != 0 || rec.ReasoningTokens != 0 ||
 		rec.CacheReadTokens != 0 || rec.CacheCreateTokens != 0
