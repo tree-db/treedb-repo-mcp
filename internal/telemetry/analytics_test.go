@@ -107,6 +107,9 @@ func TestToolCallAnalyticsFailureGroupsClientsModelsAndSessions(t *testing.T) {
 	if len(calls) != 2 || calls[0].Tool != "search_code" || calls[1].Tool != "find_symbol" {
 		t.Fatalf("expected chronological calls [search_code, find_symbol], got %+v", calls)
 	}
+	if last, err := cs.ListSessionCalls("sess-alpha", 1); err != nil || len(last) != 1 || last[0].Tool != "find_symbol" {
+		t.Fatalf("a limit keeps the newest calls: %+v, %v", last, err)
+	}
 	if calls[1].ErrorType != "unknown_repo" {
 		t.Fatalf("expected classified error_type=unknown_repo, got %q", calls[1].ErrorType)
 	}
