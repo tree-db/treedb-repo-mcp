@@ -81,7 +81,7 @@ var pricesByModel = func() map[string][]modelPrice {
 // setCostSource marks a reported cost, or estimates a missing one. It must run
 // before payloads are clipped or encrypted, because it reads the attributes.
 func setCostSource(sp *SpanRecord) {
-	if sp.CostUSD > 0 {
+	if sp.CostUSD > 0 || sp.CostSource == costReported {
 		if sp.CostSource != costEstimated {
 			sp.CostSource = costReported
 		}

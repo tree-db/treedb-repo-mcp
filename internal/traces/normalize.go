@@ -286,7 +286,8 @@ func normalizeSpan(resMeta otlpResourceMeta, resAttrs []otlpAttr, sp otlpSpan) (
 
 	// Preserve non-mapped resource attributes if any
 	for _, ra := range resAttrs {
-		if !isKnownResourceKey(ra.Key) {
+		// What the request itself says wins over a default for the whole process.
+		if _, set := extra[ra.Key]; !set && !isKnownResourceKey(ra.Key) {
 			addExtra(ra)
 		}
 	}
@@ -406,7 +407,8 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLo
 		return SpanRecord{}, false
 	}
 	for _, ra := range resAttrs {
-		if !isKnownResourceKey(ra.Key) {
+		// What the request itself says wins over a default for the whole process.
+		if _, set := extra[ra.Key]; !set && !isKnownResourceKey(ra.Key) {
 			addExtra(ra)
 		}
 	}
@@ -493,7 +495,7 @@ func applySemanticAttr(rec *SpanRecord, a otlpAttr) bool {
 	case "gen_ai.cost.usd", "gen_ai.usage.cost", "cost_usd":
 		// Ignore negative, NaN and infinite costs: one bad value would spoil every total.
 		if v, ok := a.asFloat64(); ok && v >= 0 && !math.IsInf(v, 0) {
-			rec.CostUSD = v
+			rec.CostUSD, rec.CostSource = v, costReported // zero is a price too
 		}
 		return true
 	case "gen_ai.tool.name":
