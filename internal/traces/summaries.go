@@ -62,6 +62,7 @@ type traceSummaries struct {
 
 	// Guarded by write lock (s.writeSem).
 	pendingRebuild map[string]struct{}
+	traceWriteGen  map[string]uint64 // per-trace mutation counter for unlocked rebuild validation
 
 	wake chan struct{}
 
@@ -474,6 +475,7 @@ func (s *TraceStore) openTraceSummaries() error {
 	if s.summaries.wake == nil {
 		s.summaries.wake = make(chan struct{}, 1)
 		s.summaries.pendingRebuild = make(map[string]struct{})
+		s.summaries.traceWriteGen = make(map[string]uint64)
 		s.summaries.readyCh = make(chan struct{})
 	}
 	s.summaries.col.Store(col)
@@ -679,7 +681,10 @@ func (s *TraceStore) runSummaries(ctx context.Context) {
 			}
 			curPruneGen := s.pruneMutationGen.Load()
 			if curPruneGen != s.summaries.reconciledPruneGen.Load() {
-				if err := s.reconcilePrunedSummaries(ctx, time.Now().UTC(), curPruneGen); err != nil && ctx.Err() == nil && s.opts.NotifyError != nil {
+				// Prune may have used a caller-supplied cutoff, so perform a full
+				// O(1)-RAM backfill rebuild to guarantee exact consistency without
+				// touching internal/traces/prune.go.
+				if err := s.backfillAllSummaries(ctx); err != nil && ctx.Err() == nil && s.opts.NotifyError != nil {
 					s.opts.NotifyError(fmt.Errorf("traces: summary reconcile prune: %w", err))
 				}
 			}
@@ -725,6 +730,13 @@ func (s *TraceStore) ensureSummariesReady(ctx context.Context) error {
 func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 	s.summaries.backfilling.Store(true)
 	defer s.summaries.backfilling.Store(false)
+
+	// Fence any in-flight WriteSpans that checked summariesActive() and got a
+	// nil plan before StartSummaries set inUse=true so it commits before we scan.
+	if err := s.lockWrite(ctx); err != nil {
+		return err
+	}
+	s.unlockWrite()
 
 	// Capture pruneMutationGen BEFORE scanning spans so any overlapping Prune
 	// is reconciled instead of acknowledged as already swept.
@@ -976,65 +988,90 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 }
 
 func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) error {
-	// Rebuild outside writeSem? Reading spans uses RLock only; writing the
-	// summary acquires writeSem and checks pendingRebuild so a concurrent write
-	// during our read is never overwritten with a stale snapshot!
+	// Capture the trace's mutation generation under writeSem, release writeSem
+	// while scanning spans from a consistent snapshot so unrelated WriteSpans
+	// never stall behind a large trace rebuild, then validate before publishing.
 	if err := s.lockWrite(ctx); err != nil {
 		return err
 	}
-	defer s.unlockWrite()
+	genBefore := s.summaries.traceWriteGen[traceID]
+	s.unlockWrite()
 
-	s.mu.RLock()
-	col := s.spansCollection()
-	if s.closed || col == nil {
-		s.mu.RUnlock()
-		return errors.New("traces: store is closed")
-	}
-	bypassCtx := s.rlsBypassContext(ctx)
-	var ids [][]byte
-	var err error
-	if s.opts.EnableEngineRLS {
-		idSet, evalErr := col.EvaluateIndexPredicate(bypassCtx, collections.IndexedScalarPredicate{
-			IndexName: "trace_id",
-			Op:        collections.IndexedPredicateEq,
-			Value:     traceID,
-		})
-		ids = idSet.IDs
-		err = evalErr
-	} else {
-		ids, err = col.FindByIndexValue("trace_id", traceID)
-	}
-	if err != nil {
-		s.mu.RUnlock()
-		return err
-	}
 	var doc traceSummaryDoc
 	hasAny := false
-	if len(ids) > 0 {
+	err := func() error {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		col := s.spansCollection()
+		if s.closed || col == nil {
+			return errors.New("traces: store is closed")
+		}
+		bypassCtx := s.rlsBypassContext(ctx)
+		var ids [][]byte
+		var scanErr error
+		var view *collections.CollectionReadView
+		if s.opts.EnableEngineRLS {
+			idSet, evalErr := col.EvaluateIndexPredicate(bypassCtx, collections.IndexedScalarPredicate{
+				IndexName: "trace_id",
+				Op:        collections.IndexedPredicateEq,
+				Value:     traceID,
+			})
+			ids = idSet.IDs
+			scanErr = evalErr
+		} else if v, vErr := col.OpenCollectionReadView(); vErr == nil {
+			view = v
+			defer view.Close()
+			_, scanErr = view.VisitIndexRangeIDs("trace_id", collections.IndexRangeOptions{
+				Lower: collections.IndexRangeBound{Value: traceID, Inclusive: true},
+				Upper: collections.IndexRangeBound{Value: traceID, Inclusive: true},
+			}, func(id []byte) (bool, error) {
+				if cErr := ctx.Err(); cErr != nil {
+					return false, cErr
+				}
+				ids = append(ids, bytes.Clone(id))
+				return true, nil
+			})
+		} else {
+			ids, scanErr = col.FindByIndexValue("trace_id", traceID)
+		}
+		if scanErr != nil || len(ids) == 0 {
+			return scanErr
+		}
 		reader, rErr := doccodec.NewReader(col)
 		if rErr != nil {
-			s.mu.RUnlock()
 			return rErr
 		}
+		defer reader.Close()
 		var rawBuf, scratch []byte
 		var rec SpanRecord
 		for _, id := range ids {
 			if cErr := ctx.Err(); cErr != nil {
-				err = cErr
-				break
+				return cErr
 			}
-			rawJSON, buf, found, gErr := reader.GetIntoJSONContext(bypassCtx, id, rawBuf)
-			rawBuf = buf
+			var rawJSON []byte
+			var found bool
+			var gErr error
+			if view != nil {
+				raw, _, ok, vErr := view.GetIntoWithFormat(id, rawBuf[:0])
+				rawBuf = raw
+				gErr = vErr
+				if gErr == nil && ok && len(raw) > 0 {
+					rawJSON, gErr = reader.JSON(raw)
+					found = gErr == nil
+				}
+			} else {
+				var buf []byte
+				rawJSON, buf, found, gErr = reader.GetIntoJSONContext(bypassCtx, id, rawBuf)
+				rawBuf = buf
+			}
 			if gErr != nil {
-				err = gErr
-				break
+				return gErr
 			}
 			if !found || len(rawJSON) == 0 {
 				continue
 			}
 			if dErr := decodeSpanMetadataWithScratch(rawJSON, &rec, &scratch); dErr != nil {
-				err = dErr
-				break
+				return dErr
 			}
 			if !hasAny {
 				doc = newSummaryDoc(traceID, &rec)
@@ -1043,11 +1080,22 @@ func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) e
 				doc.mergeSpan(&rec, false)
 			}
 		}
-		_ = reader.Close()
-	}
-	s.mu.RUnlock()
+		return nil
+	}()
 	if err != nil {
 		return err
+	}
+
+	if err := s.lockWrite(ctx); err != nil {
+		return err
+	}
+	defer s.unlockWrite()
+	// If a concurrent write touched traceID while we scanned, keep it queued
+	// for rebuild rather than overwriting newer state with our older snapshot.
+	if s.summaries.traceWriteGen[traceID] != genBefore {
+		s.summaries.pendingRebuild[traceID] = struct{}{}
+		s.wakeSummaries()
+		return nil
 	}
 
 	key := traceSummaryKey(traceID)
@@ -1192,6 +1240,9 @@ func (s *TraceStore) prepareSummariesWrite(ctx context.Context, spans []SpanReco
 	}
 	if len(plan.traceIDs) == 0 {
 		return nil, nil
+	}
+	for _, tid := range plan.traceIDs {
+		s.summaries.traceWriteGen[tid]++
 	}
 
 	// If not currently backfilling, detect overwrites (including duplicates
@@ -1417,6 +1468,12 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 	if s == nil || !s.SummariesReady() {
 		return zero, false, nil
 	}
+	// If Prune ran since the last summary reconciliation, fall back until the
+	// background worker completes a full rebuild (Prune may use any cutoff).
+	if s.pruneMutationGen.Load() != s.summaries.reconciledPruneGen.Load() {
+		s.wakeSummaries()
+		return zero, false, nil
+	}
 	if strings.TrimSpace(q.Query) != "" || q.MaxScanSpans > 0 || q.UntilNs > 0 {
 		return zero, false, nil
 	}
@@ -1529,6 +1586,10 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 			}
 			if d.Dirty {
 				s.wakeSummaries()
+				needFallback = true
+				return false, nil
+			}
+			if d.ToolsCapped {
 				needFallback = true
 				return false, nil
 			}

@@ -549,6 +549,49 @@ func TestTraceSummaries_EmptyRepoFirstSetsMixedRepo(t *testing.T) {
 	}
 }
 
+func TestTraceSummaries_CappedToolsFallsBack(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "traces-tools")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	baseNs := time.Now().UTC().Add(-5 * time.Minute).UnixNano()
+	spans := make([]SpanRecord, 0, 66)
+	for i := 0; i < 66; i++ {
+		spans = append(spans, SpanRecord{
+			TraceID:  "many-tools",
+			SpanID:   fmt.Sprintf("s%02d", i),
+			OpName:   "execute_tool",
+			ToolName: fmt.Sprintf("tool-%02d", i),
+			Status:   "ok",
+			StartNs:  baseNs + int64(i),
+		})
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	ts.StartSummaries()
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := ts.WaitSummariesReady(waitCtx); err != nil {
+		t.Fatalf("WaitSummariesReady: %v", err)
+	}
+
+	res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListTraces: %v", err)
+	}
+	if res.ExecutionPath == ExecutionPathTraceSummaries {
+		t.Fatalf("expected fallback for capped tool list (>64 tools), got trace_summaries")
+	}
+	if len(res.Traces) != 1 || len(res.Traces[0].Tools) != 66 {
+		t.Fatalf("expected all 66 distinct tools, got %d", len(res.Traces[0].Tools))
+	}
+}
+
 func BenchmarkTraceSummaries_ListTracesGiantSessions(b *testing.B) {
 	ctx := context.Background()
 	dir := filepath.Join(b.TempDir(), "traces-bench")
