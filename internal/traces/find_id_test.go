@@ -127,3 +127,39 @@ func TestListTraces_LongSessionReadsOnlyThePeriod(t *testing.T) {
 		t.Errorf("limited: %d matched, truncated=%v, newest=%d", matched, truncated, newest)
 	}
 }
+
+// A limit keeps the newest spans, also when a filter matches only a few more.
+func TestScanSpans_SmallLimitKeepsTheNewest(t *testing.T) {
+	now := time.Now().UnixNano()
+	const n, limit = 60, 40
+	var spans []SpanRecord
+	for i := range n { // the oldest has the first ID
+		id := fmt.Sprintf("t%05d", i)
+		rec := SpanRecord{TraceID: id, SpanID: id, SessionID: "s", OpName: "chat", Status: "ok", StartNs: now - int64(n-i)*int64(time.Second)}
+		if i%2 == 0 {
+			rec.SessionID, rec.AgentID = "other", "worker"
+		}
+		spans = append(spans, rec)
+	}
+	ts := findTestStore(t, spans)
+	hour := now - int64(time.Hour)
+	for name, tc := range map[string]struct {
+		f     spanScanFilter
+		limit int
+		want  int64
+	}{
+		"session":                     {spanScanFilter{sessionID: "s", sinceNs: hour}, 10, spans[n-19].StartNs},
+		"agent and session":           {spanScanFilter{agentID: "worker", agentSessions: []string{"s"}, sinceNs: hour}, limit, spans[n-limit].StartNs},
+		"agent and session, any time": {spanScanFilter{agentID: "worker", agentSessions: []string{"s"}}, limit, spans[n-limit].StartNs},
+	} {
+		tc.f.maxScanSpans = tc.limit
+		oldest := now
+		matched, _, truncated, err := ts.scanFilteredSpansWithStats(context.Background(), tc.f, func(rec *SpanRecord) {
+			oldest = min(oldest, rec.StartNs)
+		})
+		if err != nil || matched != tc.limit || !truncated || oldest != tc.want {
+			t.Errorf("%s: %d matched, truncated=%v, oldest is %d s old, want %d s (%v)", name, matched, truncated,
+				(now-oldest)/int64(time.Second), (now-tc.want)/int64(time.Second), err)
+		}
+	}
+}

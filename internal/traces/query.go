@@ -1449,17 +1449,19 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 	useIDs := len(completeSets) > 0
 	candidateIDs := intersectSpanIDs(completeSets)
 	// A session can go on for weeks. Do not read all of it for the last hour.
-	if useIDs && bounded && len(candidateIDs) > minPeriodIDs {
+	newestFirst := false
+	if useIDs && bounded && len(candidateIDs) > min(minPeriodIDs, f.maxScanSpans) {
 		inPeriod, ok, err := s.spansInPeriodLocked(ctx, col, candidateIDs, f.sinceNs, f.untilNs)
 		if err != nil {
 			return 0, 0, false, err
 		}
 		if ok {
-			candidateIDs = inPeriod
-		} else {
-			// They are in no order, so a limit would keep any of them. Read by time instead.
-			useIDs = len(candidateIDs) <= f.maxScanSpans
+			candidateIDs, newestFirst = inPeriod, true
 		}
+	}
+	if !newestFirst && len(candidateIDs) > f.maxScanSpans {
+		// The limit would keep any of them, not the newest. Read by time instead.
+		useIDs = false
 	}
 	if useIDs {
 		if len(candidateIDs) == 0 {
