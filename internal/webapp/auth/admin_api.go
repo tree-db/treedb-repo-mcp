@@ -114,7 +114,11 @@ func (a *AdminAPI) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.SessionID != "" {
-		_ = a.store.RevokeSession(p.SessionID, a.now())
+		if err := a.store.RevokeSession(p.SessionID, a.now()); err != nil && !errors.Is(err, ErrNotFound) {
+			a.recordAudit(r, p, "auth.logout", "session", p.SessionID, "error", nil)
+			writeJSONError(w, http.StatusInternalServerError, "failed to revoke session")
+			return
+		}
 	}
 	ClearSessionCookie(w, a.mw.Config())
 	a.recordAudit(r, p, "auth.logout", "session", p.SessionID, "ok", nil)

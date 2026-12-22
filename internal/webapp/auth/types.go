@@ -219,6 +219,17 @@ func (p Principal) HasRole(min Role) bool {
 	return p.Role.AtLeast(min)
 }
 
+// allowsRLSBypass reports whether p may bypass Row-Level Security policies.
+// Only non-token admin principals may bypass RLS; bearer tokens (and any
+// principal carrying token constraints) are always subject to RLS.
+func (p Principal) allowsRLSBypass() bool {
+	return p.Role == RoleAdmin &&
+		p.AuthMethod != AuthMethodToken &&
+		p.TokenID == "" &&
+		len(p.TokenScopes) == 0 &&
+		len(p.TokenRepos) == 0
+}
+
 // ToCollectionsPrincipal converts p into a treedb.dev/collections Principal
 // for engine-level Row-Level Security enforcement.
 func (p Principal) ToCollectionsPrincipal() collections.Principal {
@@ -230,7 +241,7 @@ func (p Principal) ToCollectionsPrincipal() collections.Principal {
 		TenantID:    p.TenantID,
 		SubjectID:   p.UserID,
 		Roles:       roles,
-		AllowBypass: p.Role == RoleAdmin,
+		AllowBypass: p.allowsRLSBypass(),
 	}
 }
 
