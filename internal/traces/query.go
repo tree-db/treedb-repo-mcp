@@ -1383,7 +1383,10 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 	bounded := f.sinceNs > 0 && !s.opts.EnableEngineRLS // spansInPeriodLocked can be used
 	find := func(indexName, val string) ([][]byte, bool, error) {
 		limit := eqLimit
-		if bounded && (indexName == "session_id" || indexName == "agent_id") {
+		// Reading the texts of a long session takes long. The scan by time below has
+		// a limit for that.
+		readsTexts := f.needPayloads && f.queryLower != ""
+		if bounded && !readsTexts && (indexName == "session_id" || indexName == "agent_id") {
 			limit = max(limit, maxPeriodIDs)
 		}
 		ids, more, err := s.findSpanIDsLocked(rlsCtx, col, indexName, val, limit)

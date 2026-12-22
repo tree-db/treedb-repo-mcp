@@ -30,6 +30,7 @@ func TestTracesOfRegisteredAgent(t *testing.T) {
 	}
 	defer svc.Close()
 	const session = "11111111-aaaa-bbbb-cccc-000000000001"
+	const upper = "33333333-aaaa-bbbb-cccc-000000000003" // its spans have it in upper case
 	if _, err := svc.TouchPresence(ctx, coord.TouchPresenceInput{AgentID: "Search-Worker", SessionID: session, Repo: "example/one"}); err != nil {
 		t.Fatal(err)
 	}
@@ -43,6 +44,20 @@ func TestTracesOfRegisteredAgent(t *testing.T) {
 		{TraceID: "trace-auto", SpanID: "a", SessionID: session, AgentID: "auto-11111111", Repo: "example/two", OpName: "chat", Status: "error", StartNs: now},
 		{TraceID: "trace-other", SpanID: "b", SessionID: "22222222-aaaa-bbbb-cccc-000000000002", Repo: "example/two", OpName: "chat", Status: "ok", StartNs: now},
 	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.WriteSpans(ctx, []traces.SpanRecord{
+		// Two traces start alike, but each caller of one repo sees only one.
+		{TraceID: "pair-0001-one", SpanID: "c", SessionID: "s-pair-1", Repo: "example/one", OpName: "chat", Status: "ok", StartNs: now},
+		{TraceID: "pair-0001-two", SpanID: "d", SessionID: "s-pair-2", Repo: "example/two", OpName: "chat", Status: "ok", StartNs: now},
+		// The same text is a trace of one repo and a session of another.
+		{TraceID: "shared-id-1", SpanID: "e", SessionID: "s-pair-1", Repo: "example/one", OpName: "chat", Status: "ok", StartNs: now},
+		{TraceID: "trace-shared", SpanID: "f", SessionID: "shared-id-1", Repo: "example/two", OpName: "chat", Status: "ok", StartNs: now},
+		{TraceID: "trace-upper", SpanID: "g", SessionID: strings.ToUpper(upper), AgentID: "auto-3", Repo: "example/two", OpName: "chat", Status: "ok", StartNs: now},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.TouchPresence(ctx, coord.TouchPresenceInput{AgentID: "case-worker", SessionID: upper, Repo: "example/two"}); err != nil {
 		t.Fatal(err)
 	}
 	h := NewStandalone(memory.NewService(st), svc)
@@ -65,11 +80,11 @@ func TestTracesOfRegisteredAgent(t *testing.T) {
 		return out
 	}
 
-	for _, agent := range []string{"Search-Worker", "search-worker", "auto-11111111"} {
+	for _, agent := range []string{"Search-Worker", "search-worker", "auto-11111111", "case-worker"} {
 		if got := get("/api/traces?window=24h&agent_id="+agent, nil); got.TotalTraces != 1 {
 			t.Errorf("list of %s: %+v", agent, got)
 		}
-		if got := get("/api/traces/rollups?window=24h&agent_id="+agent, nil); got.TotalTraces != 1 || got.ErrorSpans != 1 {
+		if got := get("/api/traces/rollups?window=24h&agent_id="+agent, nil); got.TotalTraces != 1 || agent != "case-worker" && got.ErrorSpans != 1 {
 			t.Errorf("totals of %s: %+v", agent, got)
 		}
 	}
@@ -104,6 +119,21 @@ func TestTracesOfRegisteredAgent(t *testing.T) {
 		}
 		if got := get("/api/traces/find?id="+text, hidden[2]); !got.Found {
 			t.Errorf("a caller of the repo does not find %q", text)
+		}
+	}
+	for _, tc := range []struct {
+		text  string
+		scope *traces.SecurityContext
+		want  body
+	}{
+		{"pair-0001", nil, body{}},
+		{"pair-0001", other, body{Found: true, Field: "trace_id", Value: "pair-0001-one"}},
+		{"pair-0001", hidden[2], body{Found: true, Field: "trace_id", Value: "pair-0001-two"}},
+		{"shared-id-1", nil, body{Found: true, Field: "trace_id", Value: "shared-id-1"}},
+		{"shared-id-1", hidden[2], body{Found: true, Field: "session_id", Value: "shared-id-1"}},
+	} {
+		if got := get("/api/traces/find?id="+tc.text, tc.scope); got != tc.want {
+			t.Errorf("find %q as %+v: %+v, want %+v", tc.text, tc.scope, got, tc.want)
 		}
 	}
 	rec := httptest.NewRecorder()

@@ -226,10 +226,17 @@ func TestShowQuiet(t *testing.T) {
 
 func TestJoinRuns_ServerSpansStandInForCalls(t *testing.T) {
 	now := runsNow.Unix()
-	span := traces.RunSpans{SessionKey: runSessionA, TraceID: "t", Traces: 1, ShowsWork: true, ServerCalls: 2, ServerErrors: 1, ServerLastNs: now * 1e9}
+	span := traces.RunSpans{SessionKey: runSessionA, TraceID: "t", Traces: 1, ShowsWork: true, ServerCalls: 2, ServerErrors: 1, ServerLastNs: now * 1e9,
+		Errors: 1, LastErrorNs: (now - 50) * 1e9, LastErrorType: "timeout", ServerLastErrorNs: (now - 20) * 1e9, ServerLastErrorTool: "search_code"}
 	opt := joinOptions{Now: runsNow, Until: runsNow, Canonical: strings.TrimSpace}
-	if r := joinRuns(nil, []traces.RunSpans{span}, nil, opt)[0]; r.LastActivityAt != now || r.MCPCalls != 2 || r.MCPErrors != 1 || r.TraceErrors != 0 {
+	if r := joinRuns(nil, []traces.RunSpans{span}, nil, opt)[0]; r.LastActivityAt != now || r.MCPCalls != 2 || r.MCPErrors != 1 || r.TraceErrors != 1 ||
+		r.LastErrorAt != now-20 || r.LastErrorTool != "search_code" || r.LastErrorType != "" {
 		t.Errorf("without calls: %+v", r)
+	}
+	opt.CallsRead = true
+	span.FirstNs, span.LastNs = (now-60)*1e9, (now-50)*1e9 // a run needs activity of its own
+	if r := joinRuns(nil, []traces.RunSpans{span}, nil, opt)[0]; r.LastErrorAt != now-50 || r.LastErrorTool != "" || r.LastErrorType != "timeout" {
+		t.Errorf("with calls: %+v", r)
 	}
 }
 

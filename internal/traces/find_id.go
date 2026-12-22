@@ -19,6 +19,9 @@ const (
 	maxPeriodIDs = 400_000
 	// minIDPrefix is the length from which the start of an ID is looked up.
 	minIDPrefix = 8
+	// maxPrefixIDs is how many IDs with the same start are checked for a caller
+	// who may not see all of them.
+	maxPrefixIDs = 100
 )
 
 // spansInPeriodLocked returns those of ids that start in the period, newest first.
@@ -57,56 +60,90 @@ type NamedID struct {
 // FindID looks up text in fields, which are any of trace_id, session_id and
 // agent_id, and returns the first that has it. The start of a trace or session ID
 // is enough when it is at least 8 characters long and only one ID starts with it.
-// The answer is not limited to what one caller may see.
-func (s *TraceStore) FindID(ctx context.Context, text string, fields ...string) (id NamedID, ok bool, err error) {
+// IDs for which visible is false do not count. Without visible, all do.
+func (s *TraceStore) FindID(ctx context.Context, text string, visible func(NamedID) (bool, error), fields ...string) (id NamedID, ok bool, err error) {
 	text = strings.TrimSpace(text)
 	if s == nil || text == "" || strings.ContainsAny(text, " \t\r\n") {
 		return id, false, nil
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	col := s.spansCollection()
-	if s.closed || col == nil {
-		return id, false, errors.New("traces: store is closed")
+	if visible == nil {
+		visible = func(NamedID) (bool, error) { return true, nil }
 	}
-	rlsCtx := s.rlsScopeContext(ctx, nil)
 	for _, field := range fields {
-		found, _, err := s.findSpanIDsLocked(rlsCtx, col, field, text, 1)
+		found, err := s.hasID(ctx, field, text)
+		if found && err == nil {
+			found, err = visible(NamedID{field, text})
+		}
 		if err != nil {
 			return id, false, err
 		}
-		if len(found) > 0 {
+		if found {
 			return NamedID{field, text}, true, nil
 		}
 	}
 	if len(text) < minIDPrefix || s.opts.EnableEngineRLS {
 		return id, false, nil
 	}
-	reader, err := doccodec.NewReader(col)
-	if err != nil {
-		return id, false, err
-	}
-	defer reader.Close()
 	for _, field := range fields {
 		if field == "agent_id" {
 			continue // many agents share the start of their names
 		}
-		first, found, err := firstWithPrefix(ctx, col, reader, field, text, collections.IndexRangeBound{Value: text, Inclusive: true})
+		value, ok, err := s.onlyIDWithPrefix(ctx, field, text, visible)
 		if err != nil {
 			return id, false, err
 		}
-		if !found {
-			continue
-		}
-		_, second, err := firstWithPrefix(ctx, col, reader, field, text, collections.IndexRangeBound{Value: first})
-		if err != nil {
-			return id, false, err
-		}
-		if !second {
-			return NamedID{field, first}, true, nil
+		if ok {
+			return NamedID{field, value}, true, nil
 		}
 	}
 	return id, false, nil
+}
+
+func (s *TraceStore) hasID(ctx context.Context, field, value string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	col := s.spansCollection()
+	if s.closed || col == nil {
+		return false, errors.New("traces: store is closed")
+	}
+	found, _, err := s.findSpanIDsLocked(s.rlsScopeContext(ctx, nil), col, field, value, 1)
+	return len(found) > 0, err
+}
+
+// onlyIDWithPrefix returns the visible ID that starts with prefix, if there is just one.
+func (s *TraceStore) onlyIDWithPrefix(ctx context.Context, field, prefix string, visible func(NamedID) (bool, error)) (only string, ok bool, err error) {
+	from := collections.IndexRangeBound{Value: prefix, Inclusive: true}
+	for range maxPrefixIDs {
+		value, found, err := s.nextIDWithPrefix(ctx, field, prefix, from)
+		if err != nil || !found {
+			return only, ok && err == nil, err
+		}
+		// visible reads the store, so the lock must not be held here.
+		show, err := visible(NamedID{field, value})
+		if err != nil || show && ok {
+			return "", false, err
+		}
+		if show {
+			only, ok = value, true
+		}
+		from = collections.IndexRangeBound{Value: value}
+	}
+	return "", false, nil
+}
+
+func (s *TraceStore) nextIDWithPrefix(ctx context.Context, field, prefix string, from collections.IndexRangeBound) (string, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	col := s.spansCollection()
+	if s.closed || col == nil {
+		return "", false, errors.New("traces: store is closed")
+	}
+	reader, err := doccodec.NewReader(col)
+	if err != nil {
+		return "", false, err
+	}
+	defer reader.Close()
+	return firstWithPrefix(ctx, col, reader, field, prefix, from)
 }
 
 // firstWithPrefix returns the first value of an index from lower on, if it starts with prefix.

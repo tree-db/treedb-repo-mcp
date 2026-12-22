@@ -47,7 +47,7 @@ func TestFindID(t *testing.T) {
 		"zzzzzzzzzzzz":     {},
 		"":                 {},
 	} {
-		got, ok, err := ts.FindID(context.Background(), text, "trace_id", "session_id", "agent_id")
+		got, ok, err := ts.FindID(context.Background(), text, nil, "trace_id", "session_id", "agent_id")
 		if err != nil || got != want || ok != (want != NamedID{}) {
 			t.Errorf("FindID(%q) = %+v, %v, %v; want %+v", text, got, ok, err, want)
 		}
@@ -121,6 +121,11 @@ func TestListTraces_LongSessionReadsOnlyThePeriod(t *testing.T) {
 	}
 	if matched, _, truncated, _ := count(now-int64(72*time.Hour), since, DefaultMaxScanSpans); matched != old || truncated {
 		t.Errorf("the days before: %d matched, truncated=%v; want %d", matched, truncated, old)
+	}
+	// Reading texts takes long, so a text search in a long session has a limit.
+	f := spanScanFilter{sessionID: "long", sinceNs: now - int64(72*time.Hour), maxScanSpans: 60, queryLower: "not in any text", needPayloads: true}
+	if _, docs, truncated, err := ts.scanFilteredSpansWithStats(ctx, f, func(*SpanRecord) {}); err != nil || docs > 60 || !truncated {
+		t.Errorf("text search: %d read, truncated=%v (%v)", docs, truncated, err)
 	}
 	// The limit keeps the newest spans.
 	if matched, _, truncated, newest := count(since, 0, 10); matched != 10 || !truncated || newest != spans[old].StartNs {

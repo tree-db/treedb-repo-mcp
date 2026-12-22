@@ -210,6 +210,9 @@ func (p *runParts) row(opt joinOptions) *runRow {
 		r.LastErrorAt, r.LastErrorType = min(s.LastErrorNs/int64(time.Second), opt.Now.Unix()), s.LastErrorType
 		if !opt.CallsRead {
 			r.MCPCalls, r.MCPErrors = s.ServerCalls, s.ServerErrors
+			if s.ServerLastErrorNs > s.LastErrorNs {
+				r.LastErrorAt, r.LastErrorType, r.LastErrorTool = min(s.ServerLastErrorNs/int64(time.Second), opt.Now.Unix()), "", s.ServerLastErrorTool
+			}
 		}
 	}
 	if c := p.calls; c != nil {

@@ -1,4 +1,4 @@
-import { agentFacts, attention, statusAge } from './agent-facts.js';
+import { agentFacts, attention, fetchRuns, indexRuns, runOf, statusAge } from './agent-facts.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -580,9 +580,29 @@ test('agentFacts says how long, what failed, what it cost and which pull request
   assert.deepEqual(onlyCalls.errors.open, { subview: 'sessions', params: { session_id: 'M' } });
   assert.equal(onlyCalls.errors.tone, '', 'an old error is not marked');
   assert.equal(by(agentFacts({}, { ...run, trace_errors: 0, mcp_errors: 0 }, data, 'ready', now)).errors.value, 'None found');
+  const errorsWith = (...states) => by(agentFacts({}, { ...run, trace_errors: 0, mcp_errors: 0 }, { sources: ['traces', 'mcp_calls'].map((name, i) => ({ name, state: states[i] })) }, 'ready', now)).errors.value;
+  assert.deepEqual([errorsWith('complete', 'complete'), errorsWith('missing', 'complete'), errorsWith('missing', 'hidden')], ['None', 'None found', '—']);
 
   const none = by(agentFacts({ last_seen_at: now - 120 }, null, null, 'failed', now));
   assert.deepEqual([none.running.value, none.activity.label, none.activity.value, none.errors.value], ['—', 'Last seen', '2 min ago', '—']);
+});
+
+test('all pages of runs are read, and an agent without a session is found by name', async () => {
+  const all = Array.from({ length: 5 }, (_, i) => ({ key: `session:s-${i}` })).concat({ key: 'agent:worker-x' });
+  const urls = [];
+  const api = { get: async (url) => {
+    urls.push(url);
+    const offset = Number(new URL(url, 'http://localhost').searchParams.get('offset') || 0);
+    return { runs: all.slice(offset, offset + 2), total: all.length, until: '2026-01-01T00:00:00.5Z', sources: [] };
+  } };
+  const data = await fetchRuns(api);
+  assert.equal(data.runs.length, 6);
+  assert.deepEqual(urls.map((u) => new URL(u, 'http://localhost').searchParams.get('until')), [null, '2026-01-01T00:00:00.5Z', '2026-01-01T00:00:00.5Z']);
+  const runs = indexRuns(data);
+  assert.equal(runOf({ agent_id: 'a', session_id: 'S-3' }, runs).key, 'session:s-3');
+  assert.equal(runOf({ agent_id: 'Worker-X', session_id: 'default' }, runs).key, 'agent:worker-x');
+  assert.equal(runOf({ agent_id: 'unknown' }, runs), null);
+  await assert.rejects(fetchRuns({ get: async (url) => { if (url.includes('offset')) throw new Error('busy'); return { runs: [{}], total: 2 }; } }), /busy/);
 });
 
 test('attention and statusAge name what a person should look at', () => {

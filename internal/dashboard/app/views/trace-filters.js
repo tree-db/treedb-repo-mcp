@@ -37,47 +37,88 @@ export function placeOf(found, params) {
     : changeFilters(params, { session_id: '', agent_id: '', [found.field]: found.value });
 }
 
-function select(el, name, label, all, value, options, onChange) {
-  const known = options.some((o) => o.value === value);
-  const node = el('select', { dataset: { filter: `traces-${name}` }, 'aria-label': label, onChange: (ev) => onChange(ev.target.value) },
-    el('option', { value: '', selected: !value }, all),
-    value && !known ? el('option', { value, selected: true }, value) : null,
-    options.map((o) => el('option', { value: o.value, selected: o.value === value }, o.label)),
-  );
-  node.value = value;
-  return node;
+// Choosing a suggestion fills the field without typing, and so does its clear button.
+const isTyped = (ev) => Boolean(ev.inputType) && ev.inputType !== 'insertReplacementText';
+
+let redrawing = false;
+
+// A text field that takes any value and suggests some. The server names only the largest.
+function valueField(el, name, label, placeholder, value, suggestions, apply) {
+  const list = suggestions?.length ? `traces-${name}-values` : null;
+  let applied = value;
+  const set = (ev) => {
+    const next = ev.target.value.trim();
+    // A browser reports a change when a redraw removes a field that somebody types in.
+    if (redrawing || next === applied) return;
+    applied = next;
+    apply(next);
+  };
+  return [
+    el('input', {
+      type: 'search',
+      list,
+      placeholder,
+      value,
+      dataset: { filter: `traces-${name}`, applied: value },
+      'aria-label': label,
+      onInput: (ev) => { if (!isTyped(ev)) set(ev); },
+      onChange: set,
+      // After a redraw the browser does not see the kept text as a change.
+      onBlur: set,
+      onKeydown: (ev) => { if (ev.key === 'Enter') set(ev); },
+    }),
+    list ? el('datalist', { id: list }, suggestions.map((v) => el('option', { value: v }))) : null,
+  ];
+}
+
+// Redraws, and keeps the field that has the focus and what was typed in it. Without
+// this, a request that finishes late would interrupt somebody who types.
+export function keepField(root, redraw) {
+  const old = typeof document === 'undefined' ? null : document.activeElement;
+  const name = old?.dataset?.filter;
+  const held = name?.startsWith('traces-') && root.contains?.(old);
+  const typed = held && old.dataset.applied !== undefined && old.value !== old.dataset.applied ? old.value : null;
+  const caret = held && old.type === 'search' ? [old.selectionStart, old.selectionEnd] : null;
+  redrawing = true;
+  try { redraw(); } finally { redrawing = false; }
+  const now = held ? root.querySelector(`[data-filter="${name}"]`) : null;
+  if (!now) return;
+  if (typed !== null) now.value = typed;
+  if (caret && now.value !== old.value) return; // the page changed it, so the typing is done
+  now.focus({ preventScroll: true });
+  if (caret) now.setSelectionRange?.(...caret);
 }
 
 // find: { text, error, busy }; choices: { clients, models, agents }
 export function renderFilters(ctx, filters, choices, find, on) {
   const { el } = ctx.ui;
-  const named = (list) => (list || []).map((v) => ({ value: v, label: v }));
-  return el('form', { class: 'form-row telemetry-filter-bar traces-filter-bar', onSubmit: (ev) => { ev.preventDefault?.(); on.find(); } },
-    el('div', { class: 'traces-find' },
+  const status = el('select', { dataset: { filter: 'traces-status' }, 'aria-label': 'Filter traces by errors', onChange: (ev) => on.change({ status: ev.target.value }) },
+    el('option', { value: '' }, 'All results'),
+    el('option', { value: 'error' }, 'With errors'),
+    ['', 'error'].includes(filters.status) ? null : el('option', { value: filters.status }, filters.status),
+  );
+  status.value = filters.status;
+  return el('div', { class: 'form-row telemetry-filter-bar traces-filter-bar', role: 'search', 'aria-label': 'Trace filters' },
+    el('form', { class: 'traces-find', onSubmit: (ev) => { ev.preventDefault?.(); on.find(); } },
       el('input', {
         type: 'search',
-        list: 'tracesAgents',
+        list: 'traces-agents',
         placeholder: 'Agent, session or trace ID',
         value: find.text,
         dataset: { filter: 'traces-id' },
         'aria-label': 'Find the traces of an agent or a session, or one trace, by its ID',
-        // Choosing a suggestion fills the field without a key press.
-        onInput: (ev) => { find.text = ev.target.value; if ((choices.agents || []).some((a) => a.id === find.text)) on.find(); },
+        onInput: (ev) => {
+          find.text = ev.target.value;
+          if (!isTyped(ev) && (choices.agents || []).some((a) => a.id === find.text)) on.find();
+        },
       }),
-      el('datalist', { id: 'tracesAgents' }, (choices.agents || []).map((a) => el('option', { value: a.id }, a.label))),
+      el('datalist', { id: 'traces-agents' }, (choices.agents || []).map((a) => el('option', { value: a.id }, a.label))),
       el('button', { type: 'submit', class: 'btn btn-ghost btn-sm', dataset: { action: 'traces-find' }, disabled: find.busy }, find.busy ? 'Looking…' : 'Find'),
     ),
-    select(el, 'client', 'Filter traces by client', 'All clients', filters.client, named(choices.clients), (v) => on.change({ client: v })),
-    select(el, 'model', 'Filter traces by model', 'All models', filters.model, named(choices.models), (v) => on.change({ model: v })),
-    select(el, 'status', 'Filter traces by errors', 'All results', filters.status, [{ value: 'error', label: 'With errors' }], (v) => on.change({ status: v })),
-    el('input', {
-      type: 'search',
-      placeholder: 'Tool name',
-      value: filters.tool_name,
-      dataset: { filter: 'traces-tool_name' },
-      'aria-label': 'Filter traces by the exact name of a tool',
-      onChange: (ev) => on.change({ tool_name: ev.target.value.trim() }),
-    }),
+    valueField(el, 'client', 'Filter traces by client', 'All clients', filters.client, choices.clients, (v) => on.change({ client: v })),
+    valueField(el, 'model', 'Filter traces by the exact name of a model', 'All models', filters.model, choices.models, (v) => on.change({ model: v })),
+    status,
+    valueField(el, 'tool_name', 'Filter traces by the exact name of a tool', 'Tool name', filters.tool_name, null, (v) => on.change({ tool_name: v })),
     el('label', { class: 'check-label', title: 'Client traces with no model, tokens, errors or tool calls' },
       el('input', {
         type: 'checkbox',

@@ -111,12 +111,21 @@ type RegisteredAgent struct {
 }
 
 // Sessions returns the session to find the agent's traces by. Most clients do not
-// record the name that an agent registered with.
+// record the name that an agent registered with. A client and the agent may write the
+// ID in different letter case, and traces are looked up by the exact ID, so it comes
+// as registered, in lower and in upper case.
 func (a RegisteredAgent) Sessions() []string {
 	if SessionKey(a.SessionID) == "" {
 		return nil
 	}
-	return []string{strings.TrimSpace(a.SessionID)}
+	id := strings.TrimSpace(a.SessionID)
+	var ids []string
+	for _, v := range []string{id, strings.ToLower(id), strings.ToUpper(id)} {
+		if !slices.Contains(ids, v) {
+			ids = append(ids, v)
+		}
+	}
+	return ids
 }
 
 // RegisteredAgent looks up an agent by its ID, in any case.

@@ -49,6 +49,8 @@ type RunSpans struct {
 	// The calls that this server recorded as spans.
 	ServerCalls, ServerErrors int
 	ServerLastNs              int64
+	ServerLastErrorNs         int64
+	ServerLastErrorTool       string
 
 	sessionNs, traceNs, rootNs int64
 }
@@ -179,6 +181,9 @@ func (r *RunSpans) addSpan(rec *SpanRecord) {
 		r.ServerCalls++
 		if failed {
 			r.ServerErrors++
+			if end > r.ServerLastErrorNs {
+				r.ServerLastErrorNs, r.ServerLastErrorTool = end, rec.ToolName
+			}
 		}
 		// Registering a turn updates the agent's status. It is no work.
 		if rec.ToolName != "register_turn" {
@@ -247,6 +252,9 @@ func (r *RunSpans) merge(o *RunSpans) {
 	}
 	r.ServerCalls += o.ServerCalls
 	r.ServerErrors += o.ServerErrors
+	if o.ServerLastErrorNs > r.ServerLastErrorNs {
+		r.ServerLastErrorNs, r.ServerLastErrorTool = o.ServerLastErrorNs, o.ServerLastErrorTool
+	}
 	r.ServerLastNs = max(r.ServerLastNs, o.ServerLastNs)
 }
 

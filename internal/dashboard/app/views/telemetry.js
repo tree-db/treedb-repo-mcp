@@ -8,7 +8,7 @@ import {
 } from './trace-rows.js';
 import { cleanAgentTitle, shortModel } from './agents.js';
 import { duration } from './agent-facts.js';
-import { NO_FILTERS, changeFilters, emptyHint, filtersFrom, ignoresRepo, looksLikeId, placeOf, renderFilters, renderScope, shortId } from './trace-filters.js';
+import { NO_FILTERS, changeFilters, emptyHint, filtersFrom, ignoresRepo, keepField, looksLikeId, placeOf, renderFilters, renderScope, shortId } from './trace-filters.js';
 import { matchLabel, renderTracePanel, revealInspector } from './trace-view.js';
 import { MAX_INNER_STEPS, closeOverflow, firstWindow, moveWindow, shownSteps, stepText, transcriptSteps, withMergedText } from './transcript.js';
 
@@ -247,7 +247,9 @@ function createInitialState() {
     rollupsData: null,
     tracesFilters: filtersFrom({}),
     traceChoices: { clients: [], models: [], agents: [], key: '' },
+    nextParams: null, // from a change until the page is refreshed with it
     traceFindId: { text: '', error: '', busy: false },
+    idMatchGen: 0,
     idMatch: null, // what the search text identifies
     deepLinkTraceId: '',
     activeTraceId: '',
@@ -1548,7 +1550,15 @@ function agentCell(ctx, tr) {
 
 function setTraceFilters(ctx, patch) {
   st.traceFindId.error = '';
-  ctx.ui.navigate('telemetry', { subview: 'traces', params: changeFilters(ctx.state?.params, patch) });
+  goToTraces(ctx, changeFilters(currentParams(ctx), patch));
+}
+
+// The parameters after the last change, which the page may not have been drawn with yet.
+const currentParams = (ctx) => st.nextParams || (st.ctx || ctx).state?.params;
+
+function goToTraces(ctx, params, opts) {
+  st.nextParams = params;
+  (st.ctx || ctx).ui.navigate('telemetry', { subview: 'traces', ...opts, params });
 }
 
 // Opens what the ID field names.
@@ -1570,8 +1580,7 @@ async function findId(ctx) {
   if (!st.mounted || st.traceFindId !== find) return;
   if (found?.found) {
     find.text = '';
-    const now = st.ctx || ctx;
-    now.ui.navigate('telemetry', { subview: 'traces', search: '', params: placeOf(found, now.state?.params) });
+    goToTraces(ctx, placeOf(found, currentParams(ctx)), { search: '' });
   } else renderActiveTab(st.ctx || ctx);
 }
 
@@ -1581,9 +1590,10 @@ async function matchSearchId(ctx, signal) {
   const stateRef = st;
   if (!looksLikeId(text) || st.idMatch?.text === text) return;
   st.idMatch = null;
+  const gen = ++st.idMatchGen;
   try {
     const found = await ctx.api.get(`/api/traces/find?id=${encodeURIComponent(text)}`, { signal });
-    if (st !== stateRef || !st.mounted || !found?.found) return;
+    if (st !== stateRef || !st.mounted || gen !== st.idMatchGen || !found?.found) return;
     st.idMatch = { text, field: found.field, value: found.value };
     if (st.tracesLoaded && st.activeSub === 'traces') renderActiveTab(st.ctx || ctx);
   } catch { /* The text search still runs. */ }
@@ -1603,9 +1613,17 @@ async function loadTraceChoices(ctx, signal) {
       { id: 'agents', path: '/api/agents?view=now&limit=300' },
     ], signal);
     if (st !== stateRef || !st.mounted) return;
-    const keys = (id) => (res?.results?.[id]?.body?.series || []).filter((x) => x.key && !x.other).map((x) => x.key).sort();
-    const agents = (res?.results?.agents?.body?.agents || []).filter((a) => a.agent_id).map((a) => ({ id: a.agent_id, label: cleanAgentTitle(a.lane || a.display_name) }));
-    st.traceChoices = { key: win, clients: keys('clients'), models: keys('models'), agents };
+    const body = (id) => (isSubOK(res?.results?.[id]) ? res.results[id].body : null);
+    const keys = (id) => body(id)?.series?.filter((x) => x.key && !x.other).map((x) => x.key).sort();
+    const agents = body('agents')?.agents?.filter((a) => a.agent_id).map((a) => ({ id: a.agent_id, label: cleanAgentTitle(a.lane || a.display_name) }));
+    const old = st.traceChoices;
+    // What failed keeps its old values, and the next refresh asks again.
+    st.traceChoices = {
+      key: body('clients') && body('models') && body('agents') ? win : '',
+      clients: keys('clients') || old.clients,
+      models: keys('models') || old.models,
+      agents: agents || old.agents,
+    };
     if (st.tracesLoaded && st.activeSub === 'traces' && !st.activeTraceId) renderActiveTab(st.ctx || ctx);
   } catch {
     if (st === stateRef) st.traceChoices.key = '';
@@ -1852,7 +1870,7 @@ function renderActiveTab(ctx) {
       renderSessionsTab(ctx);
       break;
     case 'traces':
-      renderTracesTab(ctx);
+      keepField(st.bodyEl, () => renderTracesTab(ctx));
       break;
     case 'calls':
     default:
@@ -2076,6 +2094,7 @@ function readSessionsFilterInputs() {
 }
 
 function applyDeepLinkParams(ctx) {
+  st.nextParams = null;
   st.tracesFilters = filtersFrom(ctx.state?.params);
   const tid = String(ctx.state?.params?.trace_id || '').trim();
   const spanId = String(ctx.state?.params?.span_id || '').trim();
@@ -2219,7 +2238,7 @@ function handleDelegatedClick(ev) {
       return;
     }
     if (act === 'traces-open-match') {
-      ctx.ui.navigate('telemetry', { subview: 'traces', search: '', params: placeOf(st.idMatch, ctx.state?.params) });
+      goToTraces(ctx, placeOf(st.idMatch, currentParams(ctx)), { search: '' });
       return;
     }
     if (act === 'traces-search-older' || act === 'traces-search-newest') {

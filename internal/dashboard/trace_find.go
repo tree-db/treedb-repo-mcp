@@ -44,10 +44,11 @@ func (h *Handler) handleFindTraceID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := h.traceScopeForRequest(r)
-	id, found, err := ts.FindID(r.Context(), text, "trace_id", "session_id", "agent_id")
-	if err == nil && found && (scope != nil || coordinationScope(r.Context(), nil) != nil) {
-		found, err = canSeeID(r, ts, id, scope)
+	var visible func(traces.NamedID) (bool, error)
+	if scope != nil || coordinationScope(r.Context(), nil) != nil {
+		visible = func(id traces.NamedID) (bool, error) { return canSeeID(r, ts, id, scope) }
 	}
+	id, found, err := ts.FindID(r.Context(), text, visible, "trace_id", "session_id", "agent_id")
 	if err != nil {
 		h.logHTTPError(r, http.StatusInternalServerError, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

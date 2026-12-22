@@ -9,6 +9,7 @@ const RECENT_ERROR = 15 * 60;
 const OLD_STATUS = 2 * HOUR;
 const PR_LABEL = { open: 'open', merged: 'merged', closed: 'closed', reverted: 'reverted' };
 const MAX_PRS = 2;
+const MAX_RUN_PAGES = 5;
 
 export const RUNS_URL = '/api/runs?window=24h&status=registered&limit=200';
 
@@ -32,8 +33,22 @@ export function indexRuns(data) {
   return new Map((data?.runs || []).map((run) => [run.key, run]));
 }
 
+// Without a usable session ID, the server uses the name of the agent.
 export function runOf(agent, runs) {
-  return agent?.session_id ? runs?.get(keyOf(agent.session_id)) || null : null;
+  const own = agent?.session_id ? runs?.get(keyOf(agent.session_id)) : null;
+  return own || runs?.get(`agent:${String(agent?.agent_id || '').trim().toLowerCase()}`) || null;
+}
+
+// Reads the runs of all registered agents. The server sends at most 200 at once.
+export async function fetchRuns(api, signal) {
+  const first = await api.get(RUNS_URL, { signal });
+  const runs = [...(first?.runs || [])];
+  for (let page = 1; page < MAX_RUN_PAGES && runs.length < Number(first?.total || 0); page++) {
+    const next = await api.get(`${RUNS_URL}&until=${encodeURIComponent(first.until || '')}&offset=${runs.length}`, { signal });
+    if (!next?.runs?.length) break;
+    runs.push(...next.runs);
+  }
+  return { ...first, runs };
 }
 
 // Why a person may want to look at this agent now. Empty when nothing is wrong.
@@ -58,7 +73,12 @@ export function statusAge(agent, now = Date.now() / 1000) {
 function errorFact(run, data, now) {
   const { count, text, title } = errorCell(run, data);
   const last = Number(run.last_error_at || 0);
-  if (count === 0) return { value: text === '0' ? 'None' : 'None found', title };
+  if (count === 0) {
+    const states = ['traces', 'mcp_calls'].map((name) => data.sources?.find((s) => s.name === name)?.state);
+    if (states.every((s) => s === 'complete')) return { value: 'None', title };
+    if (states.every((s) => s !== 'complete' && s !== 'partial')) return { value: '—', title: 'Neither traces nor MCP calls could be read' };
+    return { value: 'None found', title: 'Not everything was read, so there can be errors' };
+  }
   const what = run.last_error_tool ? `${run.last_error_tool} failed` : run.last_error_type;
   return {
     value: text,

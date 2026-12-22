@@ -1,5 +1,5 @@
 import { outcomes } from '../../outcomes.mjs';
-import { RUNS_URL, agentFacts, attention, indexRuns, runOf, statusAge } from './agent-facts.js';
+import { agentFacts, attention, fetchRuns, indexRuns, runOf, statusAge } from './agent-facts.js';
 
 const RUNS_EVERY_MS = 30_000;
 const SAFE_REPO_SLUG = /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i;
@@ -59,12 +59,13 @@ export function runLink(agent, currentWindow, nowSec = Date.now() / 1000) {
 }
 
 // Opens the traces of an agent. Its session can have worked in any repo.
-export function tracesLink(agent) {
+// The traces may have the session ID in another letter case than the agent.
+export function tracesLink(agent, run) {
   return {
     subview: 'traces',
     repo: '',
     search: '',
-    params: { session_id: agent?.session_id || '', agent_id: agent?.agent_id || '' },
+    params: { session_id: run?.trace_session_id || agent?.session_id || '', agent_id: agent?.agent_id || '' },
   };
 }
 
@@ -347,6 +348,7 @@ function createViewState() {
     runsData: null,
     runsAt: 0,
     runsError: '',
+    runsAbort: null,
     statusFilter: 'all',
     expandedCards: new Set(),
     expandedSubagents: new Set(),
@@ -645,7 +647,7 @@ function renderAgentCard(ctx, node) {
     el('button', {
       type: 'button',
       class: 'btn btn-ghost btn-sm',
-      onClick: () => navigate('telemetry', tracesLink(agent)),
+      onClick: () => navigate('telemetry', tracesLink(agent, run)),
     }, 'Traces'),
     el('button', {
       type: 'button',
@@ -1368,12 +1370,14 @@ function mount(ctx) {
 }
 
 // Reads a day of traces, so it comes after the cards and not on every refresh.
-async function loadRuns(ctx, signal) {
+// The next refresh does not cancel it, or a slow answer would never arrive.
+async function loadRuns(ctx) {
   const state = vs;
   if (state.runsLoading || Date.now() - state.runsAt < RUNS_EVERY_MS) return;
   state.runsLoading = true;
+  const { signal } = state.runsAbort = new AbortController();
   try {
-    const data = await ctx.api.get(RUNS_URL, { signal });
+    const data = await fetchRuns(ctx.api, signal);
     state.runsData = data;
     state.runs = indexRuns(data);
     state.runsAt = Date.now();
@@ -1383,7 +1387,13 @@ async function loadRuns(ctx, signal) {
   } finally {
     state.runsLoading = false;
   }
-  if (vs === state && state.mounted && activeSubview(vs.latestCtx || ctx) === 'live') renderView(ctx);
+  // A redraw would take the focus from somebody who writes a message. The next one shows the runs.
+  if (vs === state && state.mounted && !isWriting() && activeSubview(vs.latestCtx || ctx) === 'live') renderView(ctx);
+}
+
+function isWriting() {
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  return Boolean(active) && vs.formCleanups.some((entry) => entry?.form && isElementInside(entry.form, active));
 }
 
 async function refresh(ctx, signal) {
@@ -1433,7 +1443,7 @@ async function refresh(ctx, signal) {
   }
   if (myGen !== mountGen || myRefGen !== vs.refreshGen || !vs.mounted || signal?.aborted) return;
   renderView(ctx);
-  if (vs.liveAgents.length > 0) void loadRuns(ctx, signal);
+  if (vs.liveAgents.length > 0) void loadRuns(ctx);
 
   // Only refresh Inactive drawer if the user has already expanded it and scope changed
   if (vs.inactiveOpen) {
@@ -1452,6 +1462,7 @@ function onSearch(ctx) {
 
 function unmount() {
   mountGen++;
+  vs.runsAbort?.abort();
   abortInactiveFetch();
   clearFormCleanups();
   vs = createViewState();
