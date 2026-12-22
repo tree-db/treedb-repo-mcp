@@ -614,7 +614,7 @@ function renderHostCard(ctx, hs) {
     }
   }
   if (hs.unleased_load_warning) {
-    pressureNodes.push(el('span', { class: 'badge badge-warn' }, hs.unleased_load_warning));
+    pressureNodes.push(el('span', { class: 'badge badge-warn compute-load-warning' }, hs.unleased_load_warning));
   }
   if (hs.probe_error) {
     pressureNodes.push(el('span', { class: 'badge badge-danger' }, `probe err: ${hs.probe_error}`));
