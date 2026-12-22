@@ -370,6 +370,8 @@ func DecodeAgentPresenceRecord(data []byte, rec *AgentPresenceRecord) error {
 			rec.Capabilities, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "first_seen_at":
 			rec.FirstSeenAt, err = jsoncodec.Int64(val, dt)
+		case "session_since_at":
+			rec.SessionSinceAt, err = jsoncodec.Int64(val, dt)
 		case "first_seen_iso":
 			rec.FirstSeenISO, err = jsoncodec.String(val, dt, &scratch)
 		case "last_seen_at":

@@ -1,6 +1,7 @@
 package coord
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -62,6 +63,7 @@ type AgentPresenceRecord struct {
 	Capabilities        []string       `json:"capabilities,omitempty"`
 	FirstSeenAt         int64          `json:"first_seen_at"`
 	FirstSeenISO        string         `json:"first_seen_iso"`
+	SessionSinceAt      int64          `json:"session_since_at,omitempty"` // when the agent was first seen with SessionID; 0 in older records
 	LastSeenAt          int64          `json:"last_seen_at"`
 	LastSeenISO         string         `json:"last_seen_iso"`
 	CallCount           int64          `json:"call_count"`
@@ -418,7 +420,7 @@ type AgentSummary struct {
 	LastSeenAt              int64          `json:"last_seen_at"`
 	LastSeenISO             string         `json:"last_seen_iso"`
 
-	FirstSeenAt int64           `json:"-"`
+	FirstSeenAt int64           `json:"-"` // with SessionID, when that is known
 	Members     []*AgentSummary `json:"-"` // the merged agents, newest first; empty when there is one
 }
 
@@ -2300,6 +2302,9 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 		rec.AgentLower = low
 	}
 	if v := trimRunes(in.SessionID, 120); v != "" {
+		if normalizePresenceSessionKey(v) != normalizePresenceSessionKey(rec.SessionID) {
+			rec.SessionSinceAt = nowUnix
+		}
 		rec.SessionID = v
 	}
 	if v := trimRunes(in.Host, 120); v != "" {
@@ -4962,7 +4967,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		a.ResumeCommand = rec.ResumeCommand
 		a.LastSeenAt = rec.LastSeenAt
 		a.LastSeenISO = rec.LastSeenISO
-		a.FirstSeenAt = rec.FirstSeenAt
+		a.FirstSeenAt = cmp.Or(rec.SessionSinceAt, rec.FirstSeenAt)
 	}
 
 	// 1b. Overlay freshest entries from bounded ephemeral passive-throttle buffer.
@@ -4981,9 +4986,10 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			continue
 		}
 		if a.FirstSeenAt == 0 {
-			a.FirstSeenAt = rec.FirstSeenAt
+			a.FirstSeenAt = cmp.Or(rec.SessionSinceAt, rec.FirstSeenAt)
 		}
 		if rec.LastSeenAt >= a.LastSeenAt {
+			a.FirstSeenAt = cmp.Or(rec.SessionSinceAt, rec.FirstSeenAt)
 			a.LastSeenAt = rec.LastSeenAt
 			a.LastSeenISO = rec.LastSeenISO
 			if rec.SessionID != "" {
