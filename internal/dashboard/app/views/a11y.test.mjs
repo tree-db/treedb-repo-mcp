@@ -62,7 +62,7 @@ test('a refresh keeps the focus on the same control of the same row', () => {
     }
     scrollIntoView() { this.revealed = true; }
   }
-  const row = (id) => new Fake('TR', {}, [new Fake('BUTTON', { tool: 'search' }), new Fake('BUTTON', { toggleEvent: id }), new Fake('BUTTON')]);
+  const row = (id) => new Fake('TR', { row: id }, [new Fake('BUTTON', { tool: 'search' }), new Fake('BUTTON', { toggleEvent: id }), new Fake('BUTTON')]);
   const table = (...ids) => new Fake('DIV', {}, ids.map(row));
   globalThis.Node = Fake;
   globalThis.document = { activeElement: null, querySelector: () => null };
@@ -88,12 +88,16 @@ test('a refresh keeps the focus on the same control of the same row', () => {
     clearAndAppend(box, table('new'));
     assert.equal(document.activeElement, area, 'a new row that shares only the tool is another row');
 
-    // A row that names itself is found again even when another of its controls changed.
+    // Other controls of the row may come and go.
     const review = (id, trace) => new Fake('TR', { row: id }, [new Fake('BUTTON', { pr: '7' }), new Fake('BUTTON', { trace })]);
     clearAndAppend(box, new Fake('DIV', {}, [review('r1', 't1')]));
     area.children[0].children[0].focus();
     clearAndAppend(box, new Fake('DIV', {}, [review('r2', 't1'), review('r1', 't2')]));
     assert.equal(document.activeElement, area.children[1].children[0]);
+    clearAndAppend(box, new Fake('DIV', {}, [review(undefined, 't1')]));
+    area.children[0].children[0].focus();
+    clearAndAppend(box, new Fake('DIV', {}, [review(undefined, 't1')]));
+    assert.equal(document.activeElement, area, 'a row without a name is not guessed');
 
     // A control that new rows push out of the window comes back into view. One that
     // the user had scrolled away from does not pull the page back.

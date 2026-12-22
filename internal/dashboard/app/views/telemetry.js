@@ -629,7 +629,7 @@ function renderCallsTab(ctx) {
       const clientLabel = [ev.client_name, ev.agent_id].filter(Boolean).join(' · ') || '—';
       const totalTokens = Number(ev.est_req_tokens || 0) + Number(ev.est_resp_tokens || 0);
 
-      tbodyRows.push(el('tr', { class: ev.is_error ? 'row-error' : '' },
+      tbodyRows.push(el('tr', { class: ev.is_error ? 'row-error' : '', dataset: { row: ev.id } },
         el('td', { class: 'mono col-time', title: fmtLocalTime(ev.created_at_iso || ev.created_at) }, relTime(ev.created_at_iso || ev.created_at)),
         el('td', { class: 'mono col-tool' },
           el('button', { type: 'button', class: 'link-btn mono', dataset: { tool: ev.tool || '' } }, ev.tool || '—'),
@@ -749,7 +749,7 @@ function renderHealthTab(ctx) {
     content = el('div', tableArea('Tool health'),
       el('table', { class: 'data-table health-table' },
         el('thead', null,
-          el('tr', null,
+          el('tr', { dataset: { row: 'headings' } },
             sortHeader('tool', 'Tool', false),
             el('th', { scope: 'col', class: 'col-desc' }, 'Description'),
             sortHeader('count', 'Calls'),
@@ -765,7 +765,7 @@ function renderHealthTab(ctx) {
           sorted.map((t) => {
             const totalTok = Number(t.total_req_tokens || 0) + Number(t.total_resp_tokens || 0);
             const errRate = Number(t.error_rate_pct || 0);
-            return el('tr', null,
+            return el('tr', { dataset: { row: t.tool } },
               el('td', { class: 'mono' },
                 el('button', { type: 'button', class: 'link-btn mono', dataset: { tool: t.tool || '' } }, t.tool || '—'),
               ),
@@ -849,7 +849,7 @@ function renderFailuresTab(ctx) {
           ),
         ),
         el('tbody', null,
-          filtered.map((g) => el('tr', null,
+          filtered.map((g) => el('tr', { dataset: { row: `${g.error_type} ${g.tool}` } },
             el('td', null, el('span', { class: 'badge badge-danger' }, g.error_type || 'error')),
             el('td', { class: 'mono' }, g.tool || '—'),
             el('td', { class: 'num tabular' }, String(g.count || 0)),
@@ -927,7 +927,7 @@ function renderClientsTab(ctx) {
           el('tbody', null,
             clients.map((c) => {
               const totalTok = Number(c.total_req_tokens || 0) + Number(c.total_resp_tokens || 0);
-              return el('tr', null,
+              return el('tr', { dataset: { row: `${c.client_name} ${c.harness || ''}` } },
                 el('td', null,
                   el('button', { type: 'button', class: 'link-btn mono', dataset: { clientFilter: c.client_name || '' } }, c.client_name || 'unknown'),
                   c.harness ? el('div', { class: 'muted text-xs' }, c.harness) : null,
@@ -968,7 +968,7 @@ function renderClientsTab(ctx) {
           el('tbody', null,
             models.map((m) => {
               const totalTok = Number(m.total_req_tokens || 0) + Number(m.total_resp_tokens || 0);
-              return el('tr', null,
+              return el('tr', { dataset: { row: m.model } },
                 el('td', { class: 'mono' },
                   el('button', { type: 'button', class: 'link-btn mono', dataset: { modelFilter: m.model || '' } }, m.model || 'unknown'),
                 ),
@@ -1023,7 +1023,7 @@ function renderSessionDrawer(ctx) {
             calls.map((c, idx) => {
               const key = `sess-${c.id || idx}`;
               const expanded = st.expandedSessionCalls.has(key);
-              return el('tr', { class: c.is_error ? 'row-error' : '' },
+              return el('tr', { class: c.is_error ? 'row-error' : '', dataset: { row: c.id } },
                 el('td', { class: 'mono col-time', title: fmtLocalTime(c.created_at_iso || c.created_at) }, relTime(c.created_at_iso || c.created_at)),
                 el('td', { class: 'mono col-tool' }, c.tool || '—'),
                 el('td', { class: 'mono col-repo' }, c.repo || '—'),
@@ -1145,7 +1145,7 @@ function renderSessionsTab(ctx) {
               const sid = s.session_id || '';
               const active = st.activeSessionId === sid;
               const totalTok = Number(s.total_req_tokens || 0) + Number(s.total_resp_tokens || 0);
-              return el('tr', { class: active ? 'row-selected' : '' },
+              return el('tr', { class: active ? 'row-selected' : '', dataset: { row: sid } },
                 el('td', { class: 'mono' },
                   el('button', {
                     type: 'button',
@@ -1742,7 +1742,7 @@ function renderTracesTab(ctx) {
               const title = cleanAgentTitle(tr.title);
               const startMs = nsToMs(tr.start_ns);
               const totalTok = Number(tr.input_tokens || 0) + Number(tr.output_tokens || 0);
-              return el('tr', { class: tr.status === 'error' ? 'row-error' : '' },
+              return el('tr', { class: tr.status === 'error' ? 'row-error' : '', dataset: { row: tid } },
                 el('td', { class: 'mono col-time', title: fmtLocalTime(startMs) }, relTime(startMs)),
                 el('td', null,
                   el('button', {
