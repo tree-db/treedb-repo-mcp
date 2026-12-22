@@ -154,15 +154,20 @@ func TestDashboardAutoReviewsAPIAndHTMLSafety(t *testing.T) {
 		t.Fatalf("GET /api/auto-reviews status=%d: %s", recList.Code, recList.Body.String())
 	}
 	var listResp struct {
-		Enabled   bool                      `json:"enabled"`
-		Mode      string                    `json:"mode"`
-		Allowlist []string                  `json:"allowlist"`
-		Items     []autoreview.ReviewRecord `json:"items"`
+		Enabled           bool                      `json:"enabled"`
+		Mode              string                    `json:"mode"`
+		Allowlist         []string                  `json:"allowlist"`
+		RunnerProvider    string                    `json:"runner_provider"`
+		RunnerEffort      string                    `json:"runner_effort"`
+		MaxFollowupRounds int                       `json:"max_followup_rounds"`
+		Counts            autoreview.ReviewCounts   `json:"counts"`
+		Rollups           autoreview.ReviewSummary  `json:"rollups"`
+		Items             []autoreview.ReviewRecord `json:"items"`
 	}
 	if err := json.Unmarshal(recList.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("unmarshal /api/auto-reviews: %v", err)
 	}
-	if !listResp.Enabled || listResp.Mode != "shadow" || len(listResp.Allowlist) != 1 {
+	if !listResp.Enabled || listResp.Mode != "shadow" || len(listResp.Allowlist) != 1 || listResp.Rollups.ByRunnerModel == nil {
 		t.Fatalf("unexpected /api/auto-reviews payload: %+v", listResp)
 	}
 

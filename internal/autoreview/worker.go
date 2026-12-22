@@ -13,6 +13,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
 // RepoDirResolver resolves a canonical "owner/repo" slug to its local git mirror/repo path.
@@ -55,6 +56,7 @@ type ManagerConfig struct {
 	Pass3Defender          Pass3Defender
 	GuardMemoryWriter      GuardMemoryWriter
 	InvariantMatcher       InvariantMatcher
+	TraceStore             *traces.TraceStore
 	Poster                 Poster
 	QuotaGovernor          *GitHubQuotaGovernor
 	RemediationDispatcher  RemediationDispatcher
@@ -208,6 +210,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 			MCPBaseURL:        strings.TrimSpace(cfg.MCPBaseURL),
 			MCPProfile:        cfg.Config.EffectiveMCPProfile(),
 			SkillPrompt:       cfg.SkillPrompt,
+			TraceStore:        cfg.TraceStore,
 			Timeout:           timeout,
 			Logf:              cfg.Logf,
 		}
@@ -637,7 +640,9 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		}
 	}
 	runnerName := m.cfg.EffectiveRunner()
+	providerName := strings.TrimSpace(m.cfg.RunnerProvider)
 	modelName := strings.TrimSpace(m.cfg.RunnerModel)
+	effortName := strings.ToLower(strings.TrimSpace(m.cfg.RunnerEffort))
 	minSev := m.cfg.EffectiveMinSeverity()
 	profile := m.cfg.EffectiveMCPProfile()
 	leaseTimeout, hbInterval := claimLeasePolicy(m.timeout)
@@ -719,7 +724,9 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		PRURL:            cand.PRURL,
 		Mode:             mode,
 		Runner:           runnerName,
+		Provider:         providerName,
 		Model:            modelName,
+		Effort:           effortName,
 		Timeout:          leaseTimeout,
 		AllowRetryFailed: true,
 	})
@@ -771,6 +778,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	}
 
 	recID := outcome.Record.ID
+	traceID := traces.DeriveTraceID(fmt.Sprintf("autoreview:%s:%d", recID, outcome.Record.RetryCount))
 	start := time.Now()
 
 	if preAlreadyPosted {
@@ -804,9 +812,21 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		if rName == "" {
 			rName = runnerName
 		}
+		prov := strings.TrimSpace(out.Provider)
+		if prov == "" {
+			prov = providerName
+		}
 		mdl := strings.TrimSpace(out.Model)
 		if mdl == "" {
 			mdl = modelName
+		}
+		eff := strings.ToLower(strings.TrimSpace(out.Effort))
+		if eff == "" {
+			eff = effortName
+		}
+		tid := strings.ToLower(strings.TrimSpace(out.TraceID))
+		if tid == "" {
+			tid = traceID
 		}
 		retryCount := outcome.Record.RetryCount
 		var retryAfter int64
@@ -819,20 +839,29 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 			}
 		}
 		rec, mErr := m.store.MarkResult(recID, ResultUpdate{
-			Status:         StatusFailed,
-			Mode:           mode,
-			Runner:         rName,
-			Model:          mdl,
-			FindingsCount:  len(findings),
-			Findings:       findings,
-			Summary:        out.Summary,
-			ReportMarkdown: reportMD,
-			InputTokens:    out.InputTokens,
-			OutputTokens:   out.OutputTokens,
-			DurationMs:     durMs,
-			Error:          stepErr.Error(),
-			RetryCount:     retryCount,
-			RetryAfter:     retryAfter,
+			Status:          StatusFailed,
+			Mode:            mode,
+			Runner:          rName,
+			Provider:        prov,
+			Model:           mdl,
+			Effort:          eff,
+			FollowupRounds:  out.FollowupRounds,
+			Turns:           out.Turns,
+			ToolCalls:       out.ToolCalls,
+			RemovedCount:    out.RemovedCount,
+			FindingsCount:   len(findings),
+			Findings:        findings,
+			Summary:         out.Summary,
+			ReportMarkdown:  reportMD,
+			InputTokens:     out.InputTokens,
+			OutputTokens:    out.OutputTokens,
+			CacheReadTokens: out.CacheReadTokens,
+			ReasoningTokens: out.ReasoningTokens,
+			DurationMs:      durMs,
+			TraceID:         tid,
+			Error:           stepErr.Error(),
+			RetryCount:      retryCount,
+			RetryAfter:      retryAfter,
 		})
 		if mErr != nil {
 			return outcome.Record, fmt.Errorf("%w (also failed to persist failure state: %v)", stepErr, mErr)
@@ -912,6 +941,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		MCPURL:         m.mcpBaseURL,
 		MCPProfile:     profile,
 		MinSeverity:    minSev,
+		TraceID:        traceID,
 		Timeout:        m.timeout,
 	}
 
@@ -968,9 +998,21 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	if effRunner == "" {
 		effRunner = runnerName
 	}
+	effProvider := strings.TrimSpace(out.Provider)
+	if effProvider == "" {
+		effProvider = providerName
+	}
 	effModel := strings.TrimSpace(out.Model)
 	if effModel == "" {
 		effModel = modelName
+	}
+	effEffort := strings.ToLower(strings.TrimSpace(out.Effort))
+	if effEffort == "" {
+		effEffort = effortName
+	}
+	effTraceID := strings.ToLower(strings.TrimSpace(out.TraceID))
+	if effTraceID == "" {
+		effTraceID = traceID
 	}
 
 	pkgGraphDiff := computeGoPackageGraphDiff(ctx, repoDir, reviewBase, headNorm, hunks)
@@ -1036,7 +1078,13 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		Status:          status,
 		Mode:            mode,
 		Runner:          effRunner,
+		Provider:        effProvider,
 		Model:           effModel,
+		Effort:          effEffort,
+		FollowupRounds:  out.FollowupRounds,
+		Turns:           out.Turns,
+		ToolCalls:       out.ToolCalls,
+		RemovedCount:    out.RemovedCount,
 		FindingsCount:   postRes.FindingsCount,
 		InlineCount:     postRes.InlineCount,
 		Findings:        filtered,
@@ -1047,7 +1095,10 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		GitHubCommentID: postRes.GitHubCommentID,
 		InputTokens:     out.InputTokens,
 		OutputTokens:    out.OutputTokens,
+		CacheReadTokens: out.CacheReadTokens,
+		ReasoningTokens: out.ReasoningTokens,
 		DurationMs:      durMs,
+		TraceID:         effTraceID,
 	})
 	if err != nil {
 		return rec, err

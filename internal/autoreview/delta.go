@@ -538,6 +538,37 @@ func ParseFindingDelta(raw []byte) (FindingDelta, error) {
 	return decodeFindingDeltaPayload(payload)
 }
 
+// ParseStrictFindingDelta validates a FindingDelta strictly as a single JSON
+// object (optionally wrapped as the sole contents of one markdown code fence).
+// Unlike ParseFindingDelta, it rejects surrounding prose, multiple JSON objects,
+// or truncated trailing objects so live follow-up callers fail closed instead of
+// matching an earlier example object (see #688 PRRT_kwDOV7_xSs7HRBMl).
+func ParseStrictFindingDelta(raw []byte) (FindingDelta, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return FindingDelta{}, errors.New("autoreview: empty delta output")
+	}
+	if bytes.HasPrefix(trimmed, []byte("```")) {
+		nl := bytes.IndexByte(trimmed, '\n')
+		if nl < 0 {
+			return FindingDelta{}, errors.New("autoreview: unterminated fenced delta JSON")
+		}
+		rest := trimmed[nl+1:]
+		closeIdx := bytes.LastIndex(rest, []byte("```"))
+		if closeIdx < 0 {
+			return FindingDelta{}, errors.New("autoreview: unterminated fenced delta JSON")
+		}
+		if len(bytes.TrimSpace(rest[closeIdx+3:])) != 0 {
+			return FindingDelta{}, errors.New("autoreview: unexpected trailing content after fenced delta JSON")
+		}
+		trimmed = bytes.TrimSpace(rest[:closeIdx])
+	}
+	if len(trimmed) == 0 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' || !jsoncodec.Valid(trimmed) {
+		return FindingDelta{}, errors.New("autoreview: delta output must be a single valid JSON object")
+	}
+	return decodeFindingDeltaPayload(trimmed)
+}
+
 func extractDeltaJSONObject(raw []byte) ([]byte, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {

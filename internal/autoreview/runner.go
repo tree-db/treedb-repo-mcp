@@ -17,6 +17,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
 const (
@@ -61,19 +62,29 @@ type ReviewRequest struct {
 	MCPURL         string
 	MCPProfile     string
 	MinSeverity    string
+	TraceID        string
 	Timeout        time.Duration
 }
 
 // ReviewOutput captures parsed review findings and execution telemetry.
 type ReviewOutput struct {
-	Summary      string
-	Findings     []ReviewFinding
-	InputTokens  int64
-	OutputTokens int64
-	DurationMs   int64
-	Runner       string
-	Model        string
-	RawOutput    string
+	Summary         string
+	Findings        []ReviewFinding
+	InputTokens     int64
+	OutputTokens    int64
+	CacheReadTokens int64
+	ReasoningTokens int64
+	DurationMs      int64
+	Turns           int
+	ToolCalls       int
+	FollowupRounds  int
+	RemovedCount    int
+	Runner          string
+	Provider        string
+	Model           string
+	Effort          string
+	TraceID         string
+	RawOutput       string
 }
 
 // Runner executes an automated code review against a prepared PR commit.
@@ -98,6 +109,7 @@ type CLIRunner struct {
 	MCPProfile        string
 	MCPAuthHeader     string
 	SkillPrompt       string
+	TraceStore        *traces.TraceStore
 	Timeout           time.Duration
 	Env               []string // optional override for tests; defaults to os.Environ()
 	AllowedEnv        []string // optional extra env var names to forward for custom runners (credentials remain blocked)
@@ -528,6 +540,11 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 		mcpBase = strings.TrimSpace(r.MCPBaseURL)
 	}
 	mcpURL := BuildMCPURL(mcpBase, profile)
+	traceID := strings.ToLower(strings.TrimSpace(req.TraceID))
+	if traceID == "" && r.TraceStore != nil && strings.TrimSpace(req.Repo) != "" && req.PRNumber > 0 {
+		traceID = traces.DeriveTraceID(fmt.Sprintf("autoreview:%s#%d@%s", NormalizeRepoPattern(req.Repo), req.PRNumber, strings.ToLower(strings.TrimSpace(req.HeadSHA))))
+	}
+	req.TraceID = traceID
 
 	prompt := BuildReviewPrompt(r.SkillPrompt, req)
 
@@ -582,21 +599,25 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 	elapsedMs := time.Since(start).Milliseconds()
 
 	if kind == config.AutoReviewRunnerPi {
+		r.persistPiTraceSpans(ctx, req, traceID, 0, start, prompt, stdout.buf.Bytes())
 		if ovErr := extractPiStdoutOverflowError(stdout.truncated); ovErr != nil {
-			return ReviewOutput{}, ovErr
+			return ReviewOutput{Runner: kind, Provider: strings.TrimSpace(r.Provider), Model: strings.TrimSpace(r.Model), Effort: strings.ToLower(strings.TrimSpace(r.Effort)), TraceID: traceID}, ovErr
 		}
 	}
 
 	if runErr != nil {
 		if kind == config.AutoReviewRunnerPi {
 			if structErr := extractPiStructuredFailure(stdout.buf.Bytes()); structErr != nil {
-				return ReviewOutput{}, fmt.Errorf("autoreview: pi runner failed: %w", structErr)
+				return ReviewOutput{Runner: kind, Provider: strings.TrimSpace(r.Provider), Model: strings.TrimSpace(r.Model), Effort: strings.ToLower(strings.TrimSpace(r.Effort)), TraceID: traceID}, fmt.Errorf("autoreview: pi runner failed: %w", structErr)
 			}
 			if partial, ok := extractGracefulPiPartialOutput(stdout.buf.Bytes(), runCtx.Err()); ok {
 				if r.Logf != nil {
 					r.Logf("autoreview: pi runner timed out after %s; recovered valid partial JSON output", timeout)
 				}
 				partial.Runner = kind
+				partial.Provider = strings.TrimSpace(r.Provider)
+				partial.Effort = strings.ToLower(strings.TrimSpace(r.Effort))
+				partial.TraceID = traceID
 				if strings.TrimSpace(partial.Model) == "" {
 					partial.Model = strings.TrimSpace(r.Model)
 				}
@@ -623,12 +644,12 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 		}
 		errText := strings.TrimSpace(stderr.String())
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			return ReviewOutput{}, fmt.Errorf("autoreview: %s runner timed out after %s: %w", kind, timeout, runCtx.Err())
+			return ReviewOutput{Runner: kind, Provider: strings.TrimSpace(r.Provider), Model: strings.TrimSpace(r.Model), Effort: strings.ToLower(strings.TrimSpace(r.Effort)), TraceID: traceID}, fmt.Errorf("autoreview: %s runner timed out after %s: %w", kind, timeout, runCtx.Err())
 		}
 		if errText != "" {
-			return ReviewOutput{}, fmt.Errorf("autoreview: %s runner failed: %w: %s", kind, runErr, truncateErrSnippet(errText, 512))
+			return ReviewOutput{Runner: kind, Provider: strings.TrimSpace(r.Provider), Model: strings.TrimSpace(r.Model), Effort: strings.ToLower(strings.TrimSpace(r.Effort)), TraceID: traceID}, fmt.Errorf("autoreview: %s runner failed: %w: %s", kind, runErr, truncateErrSnippet(errText, 512))
 		}
-		return ReviewOutput{}, fmt.Errorf("autoreview: %s runner failed: %w", kind, runErr)
+		return ReviewOutput{Runner: kind, Provider: strings.TrimSpace(r.Provider), Model: strings.TrimSpace(r.Model), Effort: strings.ToLower(strings.TrimSpace(r.Effort)), TraceID: traceID}, fmt.Errorf("autoreview: %s runner failed: %w", kind, runErr)
 	}
 
 	var (
@@ -638,7 +659,7 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 	if kind == config.AutoReviewRunnerPi {
 		piOut, piTel, isPi, piErr := parsePiJSONOutput(stdout.buf.Bytes())
 		if !isPi {
-			return ReviewOutput{}, fmt.Errorf("autoreview: parse %s runner output: stream contained no Pi events", kind)
+			return ReviewOutput{Runner: kind, Provider: strings.TrimSpace(r.Provider), Model: strings.TrimSpace(r.Model), Effort: strings.ToLower(strings.TrimSpace(r.Effort)), TraceID: traceID}, fmt.Errorf("autoreview: parse %s runner output: stream contained no Pi events", kind)
 		}
 		out, err = piOut, piErr
 		piToolCalls = piTel.ToolCallCount
@@ -646,9 +667,12 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 		out, err = ParseRunnerOutput(stdout.buf.Bytes())
 	}
 	if err != nil {
-		return ReviewOutput{}, fmt.Errorf("autoreview: parse %s runner output: %w", kind, err)
+		return ReviewOutput{Runner: kind, Provider: strings.TrimSpace(r.Provider), Model: strings.TrimSpace(r.Model), Effort: strings.ToLower(strings.TrimSpace(r.Effort)), TraceID: traceID}, fmt.Errorf("autoreview: parse %s runner output: %w", kind, err)
 	}
 	out.Runner = kind
+	out.Provider = strings.TrimSpace(r.Provider)
+	out.Effort = strings.ToLower(strings.TrimSpace(r.Effort))
+	out.TraceID = traceID
 	if strings.TrimSpace(out.Model) == "" {
 		out.Model = strings.TrimSpace(r.Model)
 	}
@@ -658,7 +682,7 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 	if kind == config.AutoReviewRunnerPi && r.MaxFollowupRounds > 0 {
 		out, err = runPiFollowUpRounds(ctx, runCtx, r, req, env, hCmd.CleanupDir, out, piToolCalls)
 		if err != nil {
-			return ReviewOutput{}, err
+			return out, err
 		}
 	}
 

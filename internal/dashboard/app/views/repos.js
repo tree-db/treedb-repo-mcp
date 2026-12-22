@@ -1,5 +1,6 @@
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const SAFE_REPO_SLUG = /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i;
+const SAFE_TRACE_ID = /^[0-9a-f]{16,64}$/i;
 const ADMIN_DISABLED_TIP = 'Requires allow_repo_admin = true in repos.toml';
 
 const SUBVIEWS = [
@@ -758,7 +759,10 @@ function filterReviews(items, search) {
       r.mode,
       r.status,
       r.runner,
+      r.provider,
       r.model,
+      r.effort,
+      r.trace_id,
       r.error,
     ].filter(Boolean).join(' ').toLowerCase();
     return hay.includes(q);
@@ -968,6 +972,58 @@ function renderAutoReviewsSubview(ctx) {
   );
   registerDisposer(ctx.ui.pauseAutoRefreshWhileEditing?.(triggerForm));
 
+  const rollups = Array.isArray(data.rollups?.by_runner_model) ? data.rollups.by_runner_model : [];
+  const rollupSection = rollups.length > 0
+    ? el('div', { class: 'table-wrap repos-rollups-wrap', id: 'autoReviewRollups' },
+        el('table', { class: 'data-table reviews-rollups-table' },
+          el('thead', null,
+            el('tr', null,
+              el('th', null, 'Runner / Provider / Model'),
+              el('th', { class: 'num' }, 'Runs'),
+              el('th', { class: 'num' }, 'Success'),
+              el('th', { class: 'num' }, 'Findings / PR'),
+              el('th', { class: 'num' }, 'Tokens'),
+              el('th', { class: 'num' }, 'Avg Duration'),
+            ),
+          ),
+          el('tbody', null, rollups.map((g) => {
+            const label = [g.runner || '—', g.provider, g.model, g.effort].filter(Boolean).join(' / ');
+            const terminal = Number(g.succeeded || 0) + Number(g.failed || 0);
+            const succPct = terminal > 0 ? `${Math.round(Number(g.success_rate || 0) * 100)}%` : '—';
+            const fPerPR = Number(g.unique_prs || 0) > 0 ? Number(g.findings_per_pr || 0).toFixed(2) : '—';
+            const totalTok = Number(g.total_input_tokens || 0) + Number(g.total_output_tokens || 0);
+            const metaSub = [];
+            if (Number(g.total_cache_read_tokens || 0) > 0) metaSub.push(`cache ${fmtTokens(g.total_cache_read_tokens)}`);
+            if (Number(g.total_reasoning_tokens || 0) > 0) metaSub.push(`rsn ${fmtTokens(g.total_reasoning_tokens)}`);
+            const runSub = [];
+            if (Number(g.total_turns || 0) > 0) runSub.push(`${g.total_turns}t`);
+            if (Number(g.total_tool_calls || 0) > 0) runSub.push(`${g.total_tool_calls} tools`);
+            if (Number(g.total_followup_rounds || 0) > 0) runSub.push(`${g.total_followup_rounds} fu`);
+            return el('tr', null,
+              el('td', { class: 'mono' }, label),
+              el('td', { class: 'num tabular' },
+                el('div', null, String(Number(g.total || 0))),
+                runSub.length > 0 ? el('div', { class: 'muted repos-subline' }, runSub.join(' · ')) : null,
+              ),
+              el('td', { class: 'num tabular' },
+                el('div', null, succPct),
+                terminal > 0 ? el('div', { class: 'muted repos-subline' }, `${g.succeeded || 0}/${terminal}`) : null,
+              ),
+              el('td', { class: 'num tabular' },
+                el('div', null, fPerPR),
+                el('div', { class: 'muted repos-subline' }, `${g.total_findings || 0} / ${g.unique_prs || 0} PR${Number(g.unique_prs || 0) === 1 ? '' : 's'}${Number(g.total_removed || 0) > 0 ? ` · -${g.total_removed}` : ''}`),
+              ),
+              el('td', { class: 'num tabular' },
+                el('div', null, totalTok > 0 ? `${fmtTokens(totalTok)} tok` : '—'),
+                metaSub.length > 0 ? el('div', { class: 'muted repos-subline' }, metaSub.join(' · ')) : null,
+              ),
+              el('td', { class: 'num tabular' }, g.avg_duration_ms ? fmtDur(g.avg_duration_ms) : '—'),
+            );
+          })),
+        ),
+      )
+    : null;
+
   let tableContent;
   if (filtered.length === 0) {
     tableContent = emptyState(
@@ -981,12 +1037,43 @@ function renderAutoReviewsSubview(ctx) {
       const totalTok = Number(r.input_tokens || 0) + Number(r.output_tokens || 0);
       const shaShort = r.head_sha ? String(r.head_sha).slice(0, 8) : '—';
       const tone = reviewStatusTone(r.status);
+      const tid = String(r.trace_id || '').trim();
+      const safeTrace = SAFE_TRACE_ID.test(tid) ? tid : '';
+      const findingSub = [];
+      if (Number(r.inline_count || 0) > 0) findingSub.push(`${r.inline_count} inline`);
+      if (Number(r.removed_count || 0) > 0) findingSub.push(`-${r.removed_count} removed`);
+      const runnerParts = [r.runner || '—'];
+      if (r.provider) runnerParts.push(r.provider);
+      const modelParts = [];
+      if (r.model) modelParts.push(r.model);
+      if (r.effort) modelParts.push(r.effort);
+      const execParts = [];
+      if (Number(r.turns || 0) > 0) execParts.push(`${r.turns}t`);
+      if (Number(r.tool_calls || 0) > 0) execParts.push(`${r.tool_calls} tools`);
+      if (Number(r.followup_rounds || 0) > 0) execParts.push(`${r.followup_rounds} fu`);
+      const tokSub = [];
+      if (Number(r.cache_read_tokens || 0) > 0) tokSub.push(`cache ${fmtTokens(r.cache_read_tokens)}`);
+      if (Number(r.reasoning_tokens || 0) > 0) tokSub.push(`rsn ${fmtTokens(r.reasoning_tokens)}`);
       return el('tr', null,
         el('td', null,
           safeGitHubPRLink(el, r.repo, r.pr_number),
           r.pr_title ? el('div', { class: 'muted repos-subline' }, r.pr_title) : null,
         ),
-        el('td', { class: 'mono' }, shaShort),
+        el('td', { class: 'mono' },
+          el('div', null, shaShort),
+          safeTrace
+            ? el('a', {
+                class: 'trace-link repos-subline',
+                href: `/dashboard?view=telemetry&subview=traces&trace_id=${encodeURIComponent(safeTrace)}`,
+                onClick: (ev) => {
+                  if (typeof ctx.ui?.navigate === 'function') {
+                    ev.preventDefault();
+                    ctx.ui.navigate('telemetry', { subview: 'traces', params: { trace_id: safeTrace } });
+                  }
+                },
+              }, `Trace ${safeTrace.slice(0, 8)}`)
+            : null,
+        ),
         el('td', null, el('span', { class: 'badge' }, r.mode || '—')),
         el('td', null,
           el('span', { class: `badge badge-${tone}` }, r.status || 'unknown'),
@@ -994,16 +1081,18 @@ function renderAutoReviewsSubview(ctx) {
         ),
         el('td', { class: 'num tabular' },
           String(Number(r.findings_count || 0)),
-          Number(r.inline_count || 0) > 0
-            ? el('div', { class: 'muted repos-subline' }, `${r.inline_count} inline`)
+          findingSub.length > 0
+            ? el('div', { class: 'muted repos-subline' }, findingSub.join(' · '))
             : null,
         ),
         el('td', null,
-          el('div', { class: 'mono repos-subline' }, r.runner || '—'),
-          r.model ? el('div', { class: 'muted repos-subline mono' }, r.model) : null,
+          el('div', { class: 'mono repos-subline' }, runnerParts.join(' / ')),
+          modelParts.length > 0 ? el('div', { class: 'muted repos-subline mono' }, modelParts.join(' · ')) : null,
+          execParts.length > 0 ? el('div', { class: 'muted repos-subline' }, execParts.join(' · ')) : null,
         ),
         el('td', { class: 'num tabular' },
           el('div', null, totalTok > 0 ? `${fmtTokens(totalTok)} tok` : '—'),
+          tokSub.length > 0 ? el('div', { class: 'muted repos-subline' }, tokSub.join(' · ')) : null,
           el('div', { class: 'muted repos-subline' }, r.duration_ms ? fmtDur(r.duration_ms) : '—'),
         ),
         el('td', { class: 'muted' }, relTime(r.updated_at_iso || r.updated_at)),
@@ -1049,6 +1138,7 @@ function renderAutoReviewsSubview(ctx) {
       disabledHint,
       configStrip,
       countersBar,
+      rollupSection,
       triggerForm,
       tableContent,
     ),

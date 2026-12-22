@@ -17,59 +17,30 @@ import (
 
 const maxAutoReviewRunBodyBytes = 64 * 1024
 
-type autoReviewCounts struct {
-	Total       int `json:"total"`
-	Running     int `json:"running"`
-	Shadow      int `json:"shadow"`
-	DryRun      int `json:"dry_run"`
-	Completed   int `json:"completed"`
-	Skipped     int `json:"skipped"`
-	Failed      int `json:"failed"`
-	TotalIssues int `json:"total_findings"`
-}
-
 func writeAutoReviewError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
-}
-
-func summarizeAutoReviewRecords(items []autoreview.ReviewRecord) autoReviewCounts {
-	var c autoReviewCounts
-	c.Total = len(items)
-	for _, r := range items {
-		c.TotalIssues += r.FindingsCount
-		switch r.Status {
-		case autoreview.StatusRunning:
-			c.Running++
-		case autoreview.StatusShadow:
-			c.Shadow++
-		case autoreview.StatusDryRun:
-			c.DryRun++
-		case autoreview.StatusCompleted:
-			c.Completed++
-		case autoreview.StatusSkipped, autoreview.StatusSkippedAlreadyPosted:
-			c.Skipped++
-		case autoreview.StatusFailed:
-			c.Failed++
-		}
-	}
-	return c
 }
 
 func (h *Handler) autoReviewSummary() map[string]any {
 	if h == nil || h.md == nil {
 		return map[string]any{
 			"enabled": false,
-			"counts":  autoReviewCounts{},
+			"counts":  autoreview.ReviewCounts{},
+			"rollups": autoreview.ReviewSummary{ByRunnerModel: []autoreview.RunnerModelRollup{}},
 		}
 	}
 	cfg := h.md.AutoReviewConfig()
-	var items []autoreview.ReviewRecord
+	summary := autoreview.ReviewSummary{
+		ByRunnerModel: []autoreview.RunnerModelRollup{},
+	}
 	if st := h.md.AutoReviewStore(); st != nil {
-		if list, err := st.List(autoreview.ListFilter{Limit: 200}); err == nil {
-			items = list
+		if s, err := st.Summarize(autoreview.ListFilter{}); err == nil {
+			summary = s
+			if summary.ByRunnerModel == nil {
+				summary.ByRunnerModel = []autoreview.RunnerModelRollup{}
+			}
 		}
 	}
-	counts := summarizeAutoReviewRecords(items)
 	return map[string]any{
 		"enabled":              cfg.Enabled,
 		"running_manager":      h.md.AutoReviewManager() != nil,
@@ -77,9 +48,13 @@ func (h *Handler) autoReviewSummary() map[string]any {
 		"allowlist":            cfg.Allowlist,
 		"denylist":             cfg.Denylist,
 		"runner":               cfg.EffectiveRunner(),
+		"runner_provider":      cfg.RunnerProvider,
 		"runner_model":         cfg.RunnerModel,
+		"runner_effort":        cfg.RunnerEffort,
+		"max_followup_rounds":  cfg.MaxFollowupRounds,
 		"skip_existing_before": cfg.SkipExistingBefore,
-		"counts":               counts,
+		"counts":               summary.Counts,
+		"rollups":              summary,
 	}
 }
 
@@ -95,9 +70,13 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			"allowlist":            []string{},
 			"denylist":             []string{},
 			"runner":               config.DefaultAutoReviewRunner,
+			"runner_provider":      "",
 			"runner_model":         "",
+			"runner_effort":        "",
+			"max_followup_rounds":  0,
 			"skip_existing_before": "",
-			"counts":               autoReviewCounts{},
+			"counts":               autoreview.ReviewCounts{},
+			"rollups":              autoreview.ReviewSummary{ByRunnerModel: []autoreview.RunnerModelRollup{}},
 			"items":                []autoreview.ReviewRecord{},
 		})
 		return
@@ -118,7 +97,9 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 	}
 
 	items := []autoreview.ReviewRecord{}
-	var allForCounts []autoreview.ReviewRecord
+	summary := autoreview.ReviewSummary{
+		ByRunnerModel: []autoreview.RunnerModelRollup{},
+	}
 	if st := h.md.AutoReviewStore(); st != nil {
 		if list, err := st.List(autoreview.ListFilter{
 			Repo:   repoFilter,
@@ -127,8 +108,11 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		}); err == nil && list != nil {
 			items = list
 		}
-		if all, err := st.List(autoreview.ListFilter{Repo: repoFilter, Limit: 500}); err == nil {
-			allForCounts = all
+		if s, err := st.Summarize(autoreview.ListFilter{Repo: repoFilter}); err == nil {
+			summary = s
+			if summary.ByRunnerModel == nil {
+				summary.ByRunnerModel = []autoreview.RunnerModelRollup{}
+			}
 		}
 	}
 	allowlist := cfg.Allowlist
@@ -146,9 +130,13 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		"allowlist":            allowlist,
 		"denylist":             denylist,
 		"runner":               cfg.EffectiveRunner(),
+		"runner_provider":      cfg.RunnerProvider,
 		"runner_model":         cfg.RunnerModel,
+		"runner_effort":        cfg.RunnerEffort,
+		"max_followup_rounds":  cfg.MaxFollowupRounds,
 		"skip_existing_before": cfg.SkipExistingBefore,
-		"counts":               summarizeAutoReviewRecords(allForCounts),
+		"counts":               summary.Counts,
+		"rollups":              summary,
 		"items":                items,
 	})
 }

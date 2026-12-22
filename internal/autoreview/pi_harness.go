@@ -16,6 +16,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
 // ErrRetryableRunner marks transient CLI or MCP failures that should remain
@@ -43,6 +44,7 @@ type PiTelemetry struct {
 	ReasoningTokens             int64
 	DurationMs                  int64
 	Model                       string
+	Turns                       int
 	ToolCallCount               int
 	TreeDBToolCallCount         int
 	TreeDBToolSuccessCount      int
@@ -76,7 +78,7 @@ func (piHarness) AllowedEnvKeys() []string {
 	}
 }
 
-func (piHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpURL string) (harnessCommand, error) {
+func (piHarness) BuildCommand(r *CLIRunner, req ReviewRequest, prompt, mcpURL string) (harnessCommand, error) {
 	bin := strings.TrimSpace(r.Bin)
 	if bin == "" {
 		bin = "pi"
@@ -85,7 +87,7 @@ func (piHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpURL stri
 	if baseEnv == nil {
 		baseEnv = os.Environ()
 	}
-	tempDir, err := r.preparePiTempAgentDir(mcpURL, baseEnv)
+	tempDir, err := r.preparePiTempAgentDir(mcpURL, req.TraceID, baseEnv)
 	if err != nil {
 		return harnessCommand{}, err
 	}
@@ -242,8 +244,10 @@ func runPiFollowUpRounds(
 		runErr := cmd.Run()
 		elapsedMs := time.Since(start).Milliseconds()
 
+		r.persistPiTraceSpans(ctx, req, out.TraceID, round, start, prompt, stdout.buf.Bytes())
+
 		if ovErr := extractPiStdoutOverflowError(stdout.truncated); ovErr != nil {
-			return ReviewOutput{}, ovErr
+			return out, ovErr
 		}
 		if runErr != nil {
 			if errors.Is(ctx.Err(), context.Canceled) {
@@ -251,7 +255,7 @@ func runPiFollowUpRounds(
 			}
 			if tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes()); isPi && piErr != nil {
 				if !errors.Is(runCtx.Err(), context.DeadlineExceeded) || tel.ConfirmedFailure {
-					return ReviewOutput{}, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, piErr)
+					return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, piErr)
 				}
 			}
 			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
@@ -274,9 +278,14 @@ func runPiFollowUpRounds(
 			break
 		}
 		if piErr != nil {
-			return ReviewOutput{}, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, piErr)
+			return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, piErr)
 		}
 
+		out.FollowupRounds++
+		out.Turns += tel.Turns
+		out.ToolCalls += tel.ToolCallCount
+		out.CacheReadTokens += tel.CacheReadTokens
+		out.ReasoningTokens += tel.ReasoningTokens
 		out.InputTokens += tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens
 		out.OutputTokens += tel.OutputTokens + tel.ReasoningTokens
 		if tel.DurationMs > 0 {
@@ -289,7 +298,7 @@ func runPiFollowUpRounds(
 		}
 		totalToolCalls += tel.ToolCallCount
 
-		delta, dErr := ParseFindingDelta([]byte(tel.LastAssistantText))
+		delta, dErr := ParseStrictFindingDelta([]byte(tel.LastAssistantText))
 		if dErr != nil {
 			if r.Logf != nil {
 				r.Logf("autoreview: pi follow-up round %d (%s) delta parse warning: %v; keeping accumulated findings", round, stage, dErr)
@@ -297,6 +306,7 @@ func runPiFollowUpRounds(
 			break
 		}
 		stats := acc.Apply(delta)
+		out.RemovedCount += stats.Removed
 		out.Findings = acc.Findings()
 		if ds := strings.TrimSpace(delta.Summary); ds != "" {
 			out.Summary = ds
@@ -314,7 +324,44 @@ func runPiFollowUpRounds(
 	return out, nil
 }
 
-func (r *CLIRunner) preparePiTempAgentDir(mcpURL string, baseEnv []string) (string, error) {
+func (r *CLIRunner) persistPiTraceSpans(ctx context.Context, req ReviewRequest, traceID string, round int, start time.Time, prompt string, raw []byte) {
+	if r == nil || r.TraceStore == nil || len(bytes.TrimSpace(raw)) == 0 {
+		return
+	}
+	sessionID := ""
+	if strings.TrimSpace(req.Repo) != "" && req.PRNumber > 0 && strings.TrimSpace(req.HeadSHA) != "" {
+		sessionID = ReviewRecordID(req.Repo, req.PRNumber, req.HeadSHA)
+	} else if traceID != "" {
+		sessionID = traceID
+	}
+	spans, err := traces.ConvertPiJSONStreamToSpans(raw, traces.PiStreamMeta{
+		TraceID:   traceID,
+		SessionID: sessionID,
+		AgentID:   "autoreview-pi",
+		Repo:      NormalizeRepoPattern(req.Repo),
+		Provider:  strings.TrimSpace(r.Provider),
+		Model:     strings.TrimSpace(r.Model),
+		Prompt:    prompt,
+		StartTime: start,
+		Round:     round,
+	})
+	if err != nil {
+		if r.Logf != nil {
+			r.Logf("autoreview: convert pi trace spans failed (round=%d): %v", round, err)
+		}
+		return
+	}
+	if len(spans) == 0 {
+		return
+	}
+	wCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, err := r.TraceStore.WriteSpans(wCtx, spans); err != nil && r.Logf != nil {
+		r.Logf("autoreview: persist pi trace spans failed (round=%d): %v", round, err)
+	}
+}
+
+func (r *CLIRunner) preparePiTempAgentDir(mcpURL, traceID string, baseEnv []string) (string, error) {
 	authSrc := r.resolvePiAuthPath(baseEnv)
 	authExists := false
 	if authSrc != "" {
@@ -367,8 +414,18 @@ func (r *CLIRunner) preparePiTempAgentDir(mcpURL string, baseEnv []string) (stri
 			URL:      mcpURL,
 			Exposure: "direct",
 		}
+		headers := make(map[string]string)
 		if auth := strings.TrimSpace(r.MCPAuthHeader); auth != "" {
-			entry.Headers = map[string]string{"Authorization": auth}
+			headers["Authorization"] = auth
+		}
+		if tid := strings.ToLower(strings.TrimSpace(traceID)); tid != "" {
+			normTID := traces.DeriveTraceID(tid)
+			parentID := traces.DeriveRootSpanID("autoreview:" + normTID)
+			headers["X-TreeDB-Trace-ID"] = normTID
+			headers["traceparent"] = fmt.Sprintf("00-%s-%s-01", normTID, parentID)
+		}
+		if len(headers) > 0 {
+			entry.Headers = headers
 		}
 		cfg.MCPServers["treedb"] = entry
 	}
@@ -639,6 +696,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				return nil
 			})
 			if strings.EqualFold(role, "assistant") {
+				tel.Turns++
 				normStop := strings.ToLower(strings.TrimSpace(stopReason))
 				if model != "" {
 					tel.Model = model
@@ -843,6 +901,10 @@ func parsePiJSONOutput(raw []byte) (ReviewOutput, PiTelemetry, bool, error) {
 	}
 	out.InputTokens = tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens
 	out.OutputTokens = tel.OutputTokens + tel.ReasoningTokens
+	out.CacheReadTokens = tel.CacheReadTokens
+	out.ReasoningTokens = tel.ReasoningTokens
+	out.Turns = tel.Turns
+	out.ToolCalls = tel.ToolCallCount
 	out.DurationMs = tel.DurationMs
 	out.Model = tel.Model
 	out.RawOutput = string(bytes.TrimSpace(raw))
