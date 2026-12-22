@@ -68,7 +68,7 @@ type joinOptions struct {
 	// server wrote for its own calls then stand in for them. Otherwise they are
 	// ignored: they do not name every repo that a call used.
 	CallsRead bool
-	// CheckQuiet is false when a source could not be read.
+	// CheckQuiet is false when the newest events were not all read.
 	CheckQuiet bool
 }
 

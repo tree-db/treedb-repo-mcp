@@ -109,14 +109,13 @@ func (h *Handler) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	if r.Context().Err() != nil {
 		return
 	}
-	partial, failed := false, false
+	partial := false
 	for _, s := range src.states {
-		failed = failed || s.State == "failed"
 		partial = partial || s.State == "partial" || s.State == "failed"
 	}
 	rows, facets := filterRuns(joinRuns(src.agents, src.spans, src.calls, joinOptions{
 		Now: now, Since: since, Until: until, Canonical: repoName, ShowTitles: scopeShowsTitles(scope),
-		CallsRead: src.states[2].State == "complete" || src.states[2].State == "partial", CheckQuiet: !failed,
+		CallsRead: src.states[2].State == "complete" || src.states[2].State == "partial", CheckQuiet: src.showQuiet(until),
 	}), filter)
 	page := []*runRow{}
 	if offset < len(rows) {
@@ -135,6 +134,23 @@ type runSources struct {
 	calls     []telemetry.RunCalls
 	noSession int
 	states    [3]runSource // agents, traces, mcp_calls
+}
+
+// showQuiet reports whether the last events before until were all read. Without
+// them, a run can look quiet that is not.
+func (src *runSources) showQuiet(until time.Time) bool {
+	for _, s := range src.states {
+		if s.State == "failed" {
+			return false
+		}
+		if s.State != "partial" {
+			continue
+		}
+		if from, err := time.Parse(time.RFC3339Nano, s.CompleteSince); err != nil || from.After(until.Add(-quietAfter)) {
+			return false
+		}
+	}
+	return true
 }
 
 // readRunSources reads each source once, all at the same time.
