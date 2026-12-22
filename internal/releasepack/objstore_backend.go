@@ -400,7 +400,12 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 		return out, fmt.Errorf("releasepack: invalid snapshot_id %q", snapID)
 	}
 
-	// Reject unsupported promotion fences before uploading any object.
+	// Reject unsupported promotion fences and invalid rollback pointer keys
+	// before uploading any object.
+	rollbackPointerKey, err := normalizeRollbackPointerKey(opts.RollbackPointerKey)
+	if err != nil {
+		return out, err
+	}
 	expectedETag := strings.TrimSpace(opts.ExpectedETag)
 	condBackend, hasCondInterface := a.backend.(objstore.ConditionalBackend)
 	supportsCond := hasCondInterface && objstore.SupportsConditional(a.backend)
@@ -411,6 +416,10 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 		return out, errors.New("releasepack: backend does not support conditional publish; set AllowUnconditional to proceed unfenced")
 	}
 	useConditional := supportsCond && !opts.AllowUnconditional
+	var immutableCond objstore.ConditionalBackend
+	if supportsCond {
+		immutableCond = condBackend
+	}
 
 	createdAt := opts.CreatedAt.UTC()
 	if createdAt.IsZero() {
@@ -423,7 +432,7 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 
 	// Capture existing live manifest bytes before promotion if rollback retention is requested.
 	var prevLiveRaw []byte
-	if strings.TrimSpace(opts.RollbackPointerKey) != "" {
+	if rollbackPointerKey != "" {
 		raw, err := a.backend.Get(ctx, a.joinKey(DefaultLiveManifestKey))
 		if err == nil {
 			if prevManifest, jsonErr := decodeSnapshotManifestJSON(raw); jsonErr == nil && prevManifest.SnapshotID != "" && prevManifest.SnapshotID != snapID {
@@ -461,31 +470,21 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 		metaBytes = int64(len(metaData))
 	}
 
-	// Prepare companion manifest bytes and verify immutability of existing
-	// snapshot metadata objects before uploading anything.
+	// Prepare companion manifest bytes and upload immutable snapshot metadata.
 	packManifestBytes, err := EncodeManifestJSON(res.Manifest)
 	if err != nil {
 		return out, fmt.Errorf("releasepack: marshal companion manifest: %w", err)
 	}
 	metaKey := a.snapshotAssetKey(snapID, metaName)
-	metaExists, err := a.verifyImmutableBytesOrAbsent(ctx, metaKey, metaData)
+	metaUploaded, err := a.putImmutableBytes(ctx, immutableCond, metaKey, metaData, "application/zstd")
 	if err != nil {
-		return out, fmt.Errorf("releasepack: immutable check meta archive %q: %w", metaKey, err)
+		return out, fmt.Errorf("releasepack: upload meta archive %q: %w", metaKey, err)
 	}
-	packManifestKey := a.snapshotPackManifestKey(snapID)
-	packExists, err := a.verifyImmutableBytesOrAbsent(ctx, packManifestKey, packManifestBytes)
-	if err != nil {
-		return out, fmt.Errorf("releasepack: immutable check companion manifest %q: %w", packManifestKey, err)
-	}
-
-	if metaExists {
-		out.ObjectsReused++
-	} else {
-		if err := a.backend.Put(ctx, metaKey, metaData, "application/zstd"); err != nil {
-			return out, fmt.Errorf("releasepack: upload meta archive %q: %w", metaKey, err)
-		}
+	if metaUploaded {
 		out.ObjectsUploaded++
 		out.BytesUploaded += int64(len(metaData))
+	} else {
+		out.ObjectsReused++
 	}
 
 	// Upload content-addressed remote segments & column assets.
@@ -506,7 +505,7 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 		}
 		relObjKey := a.relativeContentObjectKey(shaHex, seg.AssetName)
 		objKey := a.joinKey(relObjKey)
-		uploaded, nBytes, err := a.putFileIfNeeded(ctx, objKey, localPath, seg.Bytes, "application/octet-stream")
+		uploaded, nBytes, err := a.putFileIfNeeded(ctx, immutableCond, objKey, localPath, seg.Bytes, "application/octet-stream")
 		if err != nil {
 			return out, fmt.Errorf("releasepack: upload remote segment %q: %w", objKey, err)
 		}
@@ -532,14 +531,16 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 	}
 
 	// Upload companion releasepack treedb-index-manifest.json under the versioned snapshot prefix.
-	if packExists {
-		out.ObjectsReused++
-	} else {
-		if err := a.backend.Put(ctx, packManifestKey, packManifestBytes, "application/json"); err != nil {
-			return out, fmt.Errorf("releasepack: upload companion manifest %q: %w", packManifestKey, err)
-		}
+	packManifestKey := a.snapshotPackManifestKey(snapID)
+	packUploaded, err := a.putImmutableBytes(ctx, immutableCond, packManifestKey, packManifestBytes, "application/json")
+	if err != nil {
+		return out, fmt.Errorf("releasepack: upload companion manifest %q: %w", packManifestKey, err)
+	}
+	if packUploaded {
 		out.ObjectsUploaded++
 		out.BytesUploaded += int64(len(packManifestBytes))
+	} else {
+		out.ObjectsReused++
 	}
 
 	blockSize := opts.BlockSize
@@ -577,8 +578,8 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 
 	// Update rollback pointer only after live pointer promotion succeeded so a
 	// failed CAS never clobbers the prior rollback target.
-	if len(prevLiveRaw) > 0 && strings.TrimSpace(opts.RollbackPointerKey) != "" {
-		rbKey := a.joinKey(opts.RollbackPointerKey)
+	if len(prevLiveRaw) > 0 && rollbackPointerKey != "" {
+		rbKey := a.joinKey(rollbackPointerKey)
 		if err := a.backend.Put(ctx, rbKey, prevLiveRaw, "application/json"); err != nil {
 			return out, &RollbackPointerError{
 				SnapshotID: snapID,
@@ -590,6 +591,68 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 	}
 
 	return out, nil
+}
+
+func normalizeRollbackPointerKey(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	for _, seg := range strings.Split(normalized, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("releasepack: invalid rollback pointer key %q: path traversal not allowed", raw)
+		}
+	}
+	cleaned := strings.TrimPrefix(path.Clean(normalized), "/")
+	if cleaned == "" || cleaned == "." {
+		return "", fmt.Errorf("releasepack: invalid rollback pointer key %q", raw)
+	}
+	if cleaned == DefaultLiveManifestKey {
+		return "", fmt.Errorf("releasepack: rollback pointer key %q must not match live manifest key %q", raw, DefaultLiveManifestKey)
+	}
+	if cleaned == "snapshots" || strings.HasPrefix(cleaned, "snapshots/") {
+		return "", fmt.Errorf("releasepack: rollback pointer key %q must not overlap reserved snapshots/ namespace", raw)
+	}
+	if cleaned == "objects" || strings.HasPrefix(cleaned, "objects/") {
+		return "", fmt.Errorf("releasepack: rollback pointer key %q must not overlap reserved objects/ namespace", raw)
+	}
+	return cleaned, nil
+}
+
+// putImmutableBytes writes data to key using PutIfAbsent when condBackend is
+// non-nil. On ErrPreconditionFailed it reads back the existing object and
+// reuses it only if bytes match identically; otherwise it returns an immutable
+// object collision error. On non-conditional backends (condBackend == nil) it
+// falls back to verify-before-put.
+func (a *ObjectStoreSnapshotAdapter) putImmutableBytes(ctx context.Context, condBackend objstore.ConditionalBackend, key string, data []byte, contentType string) (uploaded bool, err error) {
+	if condBackend != nil {
+		if _, err := condBackend.PutIfAbsent(ctx, key, data, contentType); err == nil {
+			return true, nil
+		} else if !errors.Is(err, objstore.ErrPreconditionFailed) {
+			return false, err
+		}
+		existing, err := a.backend.Get(ctx, key)
+		if err != nil {
+			return false, err
+		}
+		if !bytes.Equal(existing, data) {
+			return false, fmt.Errorf("immutable object collision for %q: existing content differs", key)
+		}
+		return false, nil
+	}
+
+	exists, err := a.verifyImmutableBytesOrAbsent(ctx, key, data)
+	if err != nil {
+		return false, err
+	}
+	if exists {
+		return false, nil
+	}
+	if err := a.backend.Put(ctx, key, data, contentType); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // verifyImmutableBytesOrAbsent checks whether key exists in the backend. If it
@@ -617,7 +680,25 @@ func (a *ObjectStoreSnapshotAdapter) verifyImmutableBytesOrAbsent(ctx context.Co
 	return true, nil
 }
 
-func (a *ObjectStoreSnapshotAdapter) putFileIfNeeded(ctx context.Context, key, localPath string, expectedBytes int64, contentType string) (uploaded bool, nBytes int64, err error) {
+func (a *ObjectStoreSnapshotAdapter) putFileIfNeeded(ctx context.Context, condBackend objstore.ConditionalBackend, key, localPath string, expectedBytes int64, contentType string) (uploaded bool, nBytes int64, err error) {
+	if condBackend != nil {
+		data, err := os.ReadFile(localPath)
+		if err != nil {
+			return false, 0, err
+		}
+		if expectedBytes > 0 && int64(len(data)) != expectedBytes {
+			return false, 0, fmt.Errorf("local object size mismatch for %q: got %d want %d", key, len(data), expectedBytes)
+		}
+		uploaded, err := a.putImmutableBytes(ctx, condBackend, key, data, contentType)
+		if err != nil {
+			return false, 0, err
+		}
+		if uploaded {
+			return true, int64(len(data)), nil
+		}
+		return false, 0, nil
+	}
+
 	if meta, err := a.backend.Stat(ctx, key); err == nil {
 		if expectedBytes > 0 && meta.Size != expectedBytes {
 			return false, 0, fmt.Errorf("immutable object collision for %q: existing size %d != %d", key, meta.Size, expectedBytes)
