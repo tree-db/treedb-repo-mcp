@@ -819,3 +819,145 @@ func TestRLSTenantOnlyTokenScopesAndRepoRestrictions(t *testing.T) {
 		})
 	}
 }
+
+func TestBearerAuthPrincipalNoRLSBypass(t *testing.T) {
+	env := newTestEnv(t)
+	admin := env.createUser(t, "admin-bearer@acme.dev", "tenant-a", RoleAdmin)
+	rawTok, _ := env.createToken(t, admin.ID, "scoped-ro", []string{"repo:read"}, []string{"acme/alpha"}, nil)
+
+	var attached Principal
+	var gotAttached bool
+	handler := env.mw.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attached, gotAttached = PrincipalFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/check", nil)
+	req.Header.Set("Authorization", "Bearer "+rawTok)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bearer auth status = %d, want 200", rec.Code)
+	}
+	if !gotAttached {
+		t.Fatal("expected principal attached by bearer authentication")
+	}
+
+	cp := attached.ToCollectionsPrincipal()
+	if cp.AllowBypass {
+		t.Fatal("expected scoped admin bearer token Principal.ToCollectionsPrincipal().AllowBypass=false")
+	}
+
+	policy := NewRLSScope(attached, env.now).ToCollectionsPolicy()
+	docAllowed := []byte(`{"tenant_id":"tenant-a","repo":"acme/alpha"}`)
+	docOtherRepo := []byte(`{"tenant_id":"tenant-a","repo":"acme/beta"}`)
+	docOtherTenant := []byte(`{"tenant_id":"tenant-b","repo":"acme/alpha"}`)
+
+	if ok, err := policy.ReadPredicate(context.Background(), cp, docAllowed); err != nil || !ok {
+		t.Fatalf("expected allowed read for acme/alpha, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := policy.ReadPredicate(context.Background(), cp, docOtherRepo); err != nil || ok {
+		t.Fatalf("expected denied read for acme/beta, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := policy.ReadPredicate(context.Background(), cp, docOtherTenant); err != nil || ok {
+		t.Fatalf("expected denied read for other tenant, got ok=%v err=%v", ok, err)
+	}
+	if err := policy.WriteCheck(context.Background(), cp, docAllowed); !errors.Is(err, collections.ErrRLSDenied) {
+		t.Fatalf("expected ErrRLSDenied for write with read-only bearer token, got %v", err)
+	}
+	if err := policy.WriteCheck(context.Background(), cp, docOtherTenant); !errors.Is(err, collections.ErrRLSDenied) {
+		t.Fatalf("expected ErrRLSDenied for cross-tenant write, got %v", err)
+	}
+
+	// Token metadata alone (even without AuthMethodToken) must also disable bypass.
+	for _, tc := range []struct {
+		name string
+		p    Principal
+	}{
+		{"token_id", Principal{UserID: "a", Role: RoleAdmin, TokenID: "tok-1"}},
+		{"token_scopes", Principal{UserID: "a", Role: RoleAdmin, TokenScopes: []string{"repo:read"}}},
+		{"token_repos", Principal{UserID: "a", Role: RoleAdmin, TokenRepos: []string{"acme/alpha"}}},
+	} {
+		if tc.p.ToCollectionsPrincipal().AllowBypass {
+			t.Errorf("%s: expected AllowBypass=false", tc.name)
+		}
+	}
+}
+
+type failingRevokeStore struct {
+	Store
+	err error
+}
+
+func (s *failingRevokeStore) RevokeSession(string, time.Time) error {
+	return s.err
+}
+
+func TestLogoutHandlesRevokeSessionError(t *testing.T) {
+	setup := func(t *testing.T, revokeErr error) (*http.ServeMux, *http.Cookie, map[string]string) {
+		t.Helper()
+		mem := NewMemoryStore()
+		now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+		store := &failingRevokeStore{Store: mem, err: revokeErr}
+		mw := NewMiddleware(MiddlewareConfig{
+			Store: store,
+			Clock: func() time.Time { return now },
+		})
+		api := NewAdminAPI(store, mw)
+		mux := http.NewServeMux()
+		api.RegisterRoutes(mux)
+
+		u, err := mem.CreateUser(User{
+			Email: "u@acme.dev", TenantID: "tenant-a", Role: RoleMember,
+			Provider: "invite", CreatedAt: now, UpdatedAt: now,
+		})
+		if err != nil {
+			t.Fatalf("CreateUser: %v", err)
+		}
+		rawSess, err := GenerateOpaqueToken(32)
+		if err != nil {
+			t.Fatalf("GenerateOpaqueToken: %v", err)
+		}
+		csrf, err := GenerateOpaqueToken(24)
+		if err != nil {
+			t.Fatalf("GenerateOpaqueToken CSRF: %v", err)
+		}
+		if _, err := mem.CreateSession(Session{
+			UserID: u.ID, TokenHash: HashToken(rawSess), CSRFToken: csrf,
+			CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		return mux, &http.Cookie{Name: DefaultSessionCookieName, Value: rawSess}, map[string]string{DefaultCSRFHeaderName: csrf}
+	}
+
+	t.Run("store error returns 500 and keeps session cookie", func(t *testing.T) {
+		mux, cookie, csrfHdr := setup(t, errors.New("disk full"))
+		rec := doReq(mux, http.MethodPost, "/auth/logout", nil, cookie, csrfHdr)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("POST /auth/logout status = %d, want 500 (body=%s)", rec.Code, rec.Body.String())
+		}
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == DefaultSessionCookieName && c.MaxAge < 0 {
+				t.Fatalf("expected session cookie NOT to be cleared on revoke failure, got %+v", c)
+			}
+		}
+	})
+
+	t.Run("ErrNotFound is idempotent 200 and clears cookie", func(t *testing.T) {
+		mux, cookie, csrfHdr := setup(t, ErrNotFound)
+		rec := doReq(mux, http.MethodPost, "/auth/logout", nil, cookie, csrfHdr)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /auth/logout status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var cleared bool
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == DefaultSessionCookieName && c.MaxAge < 0 {
+				cleared = true
+			}
+		}
+		if !cleared {
+			t.Fatal("expected session cookie to be cleared on ErrNotFound idempotent logout")
+		}
+	})
+}

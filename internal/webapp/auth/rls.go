@@ -51,7 +51,7 @@ func NewRLSScope(p Principal, now time.Time) RLSScope {
 		TenantID:       p.TenantID,
 		SubjectID:      p.UserID,
 		Role:           p.Role,
-		AllowBypass:    p.Role == RoleAdmin && p.AuthMethod != AuthMethodToken,
+		AllowBypass:    p.allowsRLSBypass(),
 		AuthMethod:     p.AuthMethod,
 		TenantField:    collections.DefaultRLSTenantField,
 		RepoField:      DefaultRepoField,
