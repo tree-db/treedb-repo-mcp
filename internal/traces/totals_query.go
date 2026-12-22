@@ -193,6 +193,7 @@ type TimeseriesQuery struct {
 	RollupQuery
 	Step    string // "hour" or "day", in UTC
 	GroupBy string // "", "client", "model", "repo" or "agent"
+	TopBy   string // which groups get a series of their own: "" or "spans", or "cost"
 }
 
 // TimeseriesPoint holds the totals of the spans that start in one step.
@@ -270,6 +271,9 @@ func (s *TraceStore) ComputeTimeseries(ctx context.Context, q TimeseriesQuery) (
 	default:
 		return res, fmt.Errorf("%w: group_by must be client, model, repo or agent", ErrInvalidQuery)
 	}
+	if q.TopBy != "" && q.TopBy != "spans" && q.TopBy != "cost" {
+		return res, fmt.Errorf("%w: top_by must be spans or cost", ErrInvalidQuery)
+	}
 	if strings.TrimSpace(q.SessionID) != "" {
 		return res, fmt.Errorf("%w: session_id is not supported", ErrInvalidQuery)
 	}
@@ -300,21 +304,33 @@ func (s *TraceStore) ComputeTimeseries(ctx context.Context, q TimeseriesQuery) (
 	}
 
 	// The largest groups get a series of their own.
-	spans := make(map[string]int64)
+	type groupSize struct {
+		cost  float64 // only set when it decides
+		spans int64
+	}
+	sizes := make(map[string]groupSize)
 	if q.GroupBy == "" {
-		spans[""] = 0 // one series, even without spans
+		sizes[""] = groupSize{} // one series, even without spans
 	}
 	for _, b := range read.blocks {
 		b.rows = slices.DeleteFunc(b.rows, func(row totalsRow) bool { return !f.matchesRow(&row) })
 		for i := range b.rows {
-			spans[keyOf(&b.rows[i].key)] += b.rows[i].spans
+			key := keyOf(&b.rows[i].key)
+			size := sizes[key]
+			size.spans += b.rows[i].spans
+			if q.TopBy == "cost" {
+				size.cost += b.rows[i].costUSD
+			}
+			sizes[key] = size
 		}
 	}
-	keys := make([]string, 0, len(spans))
-	for key := range spans {
+	keys := make([]string, 0, len(sizes))
+	for key := range sizes {
 		keys = append(keys, key)
 	}
-	slices.SortFunc(keys, func(a, b string) int { return cmp.Or(cmp.Compare(spans[b], spans[a]), cmp.Compare(a, b)) })
+	slices.SortFunc(keys, func(a, b string) int {
+		return cmp.Or(cmp.Compare(sizes[b].cost, sizes[a].cost), cmp.Compare(sizes[b].spans, sizes[a].spans), cmp.Compare(a, b))
+	})
 	seriesOf := make(map[string]int, len(keys))
 	for i, key := range keys {
 		seriesOf[key] = min(i, maxSeries)

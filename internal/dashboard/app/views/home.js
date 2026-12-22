@@ -74,6 +74,11 @@ export function comparable(previous, earlier) {
   return previous?.complete && earlier?.total_spans > 0 ? previous : null;
 }
 
+// Says which part of the period an answer covers, if not all of it.
+export function coverage(data) {
+  return data?.complete === false ? `${fmtLocalTime(data.covered_from)} to ${fmtLocalTime(data.covered_to)}` : '';
+}
+
 // Cost of each group, largest first. Groups without a cost are left out.
 export function costRows(series) {
   const all = (series || []).map((s) => ({
@@ -99,7 +104,8 @@ export function newErrors(current, previous) {
   if (!previous?.complete || !(previous.total_spans > 0)) return [];
   const before = previous.top_errors || [];
   const known = new Set(before.map((g) => g.fingerprint));
-  const certain = before.length < MAX_ERROR_GROUPS; // a full list may leave some out
+  // A full list, or one with a remainder, may leave out the error in question.
+  const certain = before.length < MAX_ERROR_GROUPS && !known.has(OTHER_ERRORS);
   return (current?.top_errors || [])
     .filter((g) => g.fingerprint && g.fingerprint !== OTHER_ERRORS && !known.has(g.fingerprint))
     .map((g) => ({ ...g, certain }));
@@ -125,6 +131,11 @@ export function attentionItems({ agents, alerts, errors }) {
   return items;
 }
 
+// What the attention panel says when it has no rows.
+export function allClear(unchecked) {
+  return unchecked.length === 0 ? 'Nothing needs attention.' : `Could not check ${unchecked.join(' and ')}.`;
+}
+
 function tracePath(route, state, params) {
   const sp = new URLSearchParams(params);
   if (state.repo) sp.set('repo', state.repo);
@@ -133,17 +144,19 @@ function tracePath(route, state, params) {
 
 let view = null; // what is on the page
 
+// to.window overrides the time window of the page.
 function link(ctx, to, attrs, ...children) {
   const sp = new URLSearchParams({ view: to.view, ...(to.subview ? { subview: to.subview } : {}), ...to.params });
   if (ctx.state.repo) sp.set('repo', ctx.state.repo);
-  if (ctx.state.window) sp.set('window', ctx.state.window);
+  const window = to.window || ctx.state.window;
+  if (window) sp.set('window', window);
   return el('a', {
     ...attrs,
     href: `?${sp}`,
     onClick: (ev) => {
       if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
       ev.preventDefault();
-      view?.ctx.ui.navigate(to.view, { subview: to.subview || '', anchor: to.anchor || '', params: to.params || {} });
+      view?.ctx.ui.navigate(to.view, { subview: to.subview || '', anchor: to.anchor || '', params: to.params || {}, window: to.window });
     },
   }, ...children);
 }
@@ -172,21 +185,23 @@ function mount(ctx) {
   const costs = GROUPS.map((g) => ({ g, box: el('div', { class: 'home-list' }) }));
   const note = el('p', { class: 'home-note', role: 'status', hidden: true });
   const message = el('div', { hidden: true });
+  const costGrid = el('div', { class: 'home-costs' }, costs.map(({ g, box }) => el('section', { class: 'panel-card', 'aria-label': g.title }, el('h2', { class: 'panel-title' }, g.title), box)));
   const body = el('div', { class: 'home-body' },
     el('div', { class: 'home-cards' },
       cards.map((c) => c.node),
       el('section', { class: 'panel-card home-card', 'aria-label': 'Needs attention' }, el('h2', { class: 'panel-title' }, 'Needs attention'), attention),
     ),
-    el('div', { class: 'home-costs' }, costs.map(({ g, box }) => el('section', { class: 'panel-card', 'aria-label': g.title }, el('h2', { class: 'panel-title' }, g.title), box))),
+    costGrid,
   );
-  view = { ctx, cards, attention, costs, note, message, body, scope: '' };
+  view = { ctx, cards, attention, costs, note, message, body, fromTraces: [...cards.map((c) => c.node), costGrid], scope: '' };
   clearAndAppend(ctx.root, el('section', { class: 'home-view', 'data-view': 'home' }, note, message, body));
 }
 
+// Shows a message in place of everything that comes from traces, or nothing.
 function showMessage(node) {
   clearAndAppend(view.message, node);
-  view.message.hidden = false;
-  view.body.hidden = true;
+  view.message.hidden = !node;
+  for (const part of view.fromTraces) part.hidden = Boolean(node);
 }
 
 function drawDelta(card, period, current, previous) {
@@ -206,13 +221,14 @@ function drawTotals(period, current, series) {
   }
 }
 
-function costList(ctx, by, rows) {
-  if (rows.length === 0) return emptyState('No cost recorded in this period');
-  return el('ul', { class: 'cost-rows' }, rows.map((r) => {
+function costList(ctx, by, rows, period, covered) {
+  const note = covered ? el('p', { class: 'home-note' }, `Covers only ${covered}.`) : null;
+  if (rows.length === 0) return [note, emptyState(covered ? 'No cost recorded in that part' : 'No cost recorded in this period')];
+  return [note, el('ul', { class: 'cost-rows' }, rows.map((r) => {
     const name = r.other ? 'Everything else' : r.key || 'Not recorded';
     // The page's own repo filter is a list of known repos, so repos are not links.
     const label = !r.other && r.key && by !== 'repo'
-      ? link(ctx, { view: 'telemetry', subview: 'traces', params: { [by]: r.key } }, { class: 'cost-name' }, name)
+      ? link(ctx, { view: 'telemetry', subview: 'traces', params: { [by]: r.key }, window: period.window }, { class: 'cost-name' }, name)
       : el('span', { class: 'cost-name' }, name);
     const bar = el('span', { class: 'cost-bar', 'aria-hidden': 'true' });
     bar.style.width = `${Math.max(0.5, r.width * 100)}%`;
@@ -221,11 +237,11 @@ function costList(ctx, by, rows) {
       el('span', { class: 'cost-share muted tabular' }, `${(r.share * 100).toFixed(r.share < 0.1 ? 1 : 0)}%`),
       el('span', { class: 'cost-track' }, bar),
     );
-  }));
+  }))];
 }
 
-function attentionList(ctx, items) {
-  if (items.length === 0) return el('p', { class: 'home-clear' }, 'Nothing needs attention.');
+function attentionList(ctx, items, unchecked) {
+  if (items.length === 0) return el('p', { class: 'home-clear' }, allClear(unchecked));
   return [
     el('ul', { class: 'attention-rows' }, items.slice(0, MAX_ATTENTION).map((it) => el('li', null,
       el('span', { class: 'badge badge-danger' }, it.kind),
@@ -233,6 +249,7 @@ function attentionList(ctx, items) {
       el('span', { class: 'attention-detail', title: it.detail }, it.detail),
     ))),
     items.length > MAX_ATTENTION ? el('p', { class: 'muted' }, `And ${items.length - MAX_ATTENTION} more.`) : null,
+    unchecked.length > 0 ? el('p', { class: 'home-clear' }, allClear(unchecked)) : null,
   ];
 }
 
@@ -249,53 +266,50 @@ async function refresh(ctx, signal) {
   const { results } = await api.batch([
     { id: 'rollups', path: tracePath('/api/traces/rollups', state, { window: period.window }) },
     { id: 'series', path: series({}) },
-    ...GROUPS.map((g) => ({ id: g.by, path: series({ group_by: g.by }) })),
+    ...GROUPS.map((g) => ({ id: g.by, path: series({ group_by: g.by, top_by: 'cost' }) })),
     { id: 'agents', path: `/api/agents${state.repo ? `?${new URLSearchParams({ repo: state.repo })}` : ''}` },
     { id: 'overview', path: `/api/overview?${overview}` },
   ], { signal });
   if (signal?.aborted || !view) return;
 
   const ok = (id) => (isSubOK(results[id]) ? results[id].body : null);
-  const current = ok('rollups');
-  if (!current) {
-    showMessage(errorState(results.rollups?.body?.error || 'Totals could not be loaded', () => void refresh(view.ctx)));
-    return;
-  }
-  if (current.enabled === false) {
-    showMessage(emptyState('Tracing is off', 'Turn on trace collection on the server to see cost, tokens and errors here.'));
-    return;
-  }
-  view.message.hidden = true;
-  view.body.hidden = false;
-  drawTotals(period, current, ok('series'));
+  const answer = ok('rollups');
+  const current = answer && answer.enabled !== false ? answer : null;
+  if (!answer) showMessage(errorState(results.rollups?.body?.error || 'Totals could not be loaded', () => void refresh(view.ctx)));
+  else if (!current) showMessage(emptyState('Tracing is off', 'Turn on trace collection on the server to see cost, tokens and errors here.'));
+  else showMessage(null);
 
-  const notes = [period.note];
-  if (current.complete === false) notes.push(`Totals cover only ${fmtLocalTime(current.covered_from)} to ${fmtLocalTime(current.covered_to)}.`);
-  if (['series', ...GROUPS.map((g) => g.by)].some((id) => !ok(id))) notes.push('Some charts could not be loaded.');
-  if (!ok('agents') || !ok('overview')) notes.push('Agents or storage alerts could not be checked.');
+  const notes = [];
+  if (current) {
+    drawTotals(period, current, ok('series'));
+    notes.push(period.note);
+    if (coverage(current)) notes.push(`Totals cover only ${coverage(current)}.`);
+    else if (coverage(ok('series'))) notes.push(`The charts cover only ${coverage(ok('series'))}.`);
+    if (['series', ...GROUPS.map((g) => g.by)].some((id) => !ok(id))) notes.push('Some charts could not be loaded.');
+    for (const { g, box } of view.costs) {
+      const data = ok(g.by);
+      const rows = costRows(data?.series);
+      const covered = coverage(data);
+      replaceIfNew(box, [state.repo, state.window, data ? rows : null, covered], () => (data ? costList(ctx, g.by, rows, period, covered) : emptyState('Not available')));
+    }
+  }
   view.note.textContent = notes.filter(Boolean).join(' ');
   view.note.hidden = !view.note.textContent;
 
-  for (const { g, box } of view.costs) {
-    const data = ok(g.by);
-    const rows = costRows(data?.series);
-    replaceIfNew(box, [state.repo, state.window, data ? rows : null], () => (data ? costList(ctx, g.by, rows) : emptyState('Not available')));
-  }
-
   const before = previousPeriod(current);
   let previous = null; // the page is useful without a comparison
-  let earlier = null;
   if (before) {
     const past = await api.batch([
       { id: 'previous', path: tracePath('/api/traces/rollups', state, before) },
       { id: 'earlier', path: tracePath('/api/traces/rollups', state, beforePeriod(before)) },
     ], { signal });
     if (signal?.aborted || !view) return;
-    [previous, earlier] = ['previous', 'earlier'].map((id) => (isSubOK(past.results[id]) ? past.results[id].body : null));
+    previous = comparable(...['previous', 'earlier'].map((id) => (isSubOK(past.results[id]) ? past.results[id].body : null)));
   }
-  for (const card of view.cards) drawDelta(card, period, current, comparable(previous, earlier));
+  if (current) for (const card of view.cards) drawDelta(card, period, current, previous);
   const items = attentionItems({ agents: ok('agents')?.agents, alerts: ok('overview')?.storage_alerts, errors: newErrors(current, previous) });
-  replaceIfNew(view.attention, [state.repo, state.window, items], () => attentionList(ctx, items));
+  const unchecked = [[ok('agents'), 'agents'], [ok('overview'), 'storage'], [answer, 'errors']].filter(([body]) => !body).map(([, name]) => name);
+  replaceIfNew(view.attention, [state.repo, state.window, items, unchecked], () => attentionList(ctx, items, unchecked));
   view.scope = scope;
   view.body.classList.remove('is-stale');
 }

@@ -93,7 +93,8 @@ Blocks hold no error text. The `sample_message` of a group is read from its newe
 **`GET /api/traces/timeseries`** takes the parameters of rollups except `session_id`, and:
 
 - `step=hour` for at most 8 days, or `step=day` for at most 366 days. Days are UTC.
-- `group_by=client|model|repo|agent`, optional. The 12 largest groups by spans get a series each. The rest are merged into one with `other: true` and an empty `key`.
+- `group_by=client|model|repo|agent`, optional. The 12 largest groups get a series each, largest first. The rest are merged into one with `other: true` and an empty `key`.
+- `top_by=spans|cost`, default `spans`: what makes a group large.
 
 Each point has the start of its step `t`, `spans`, `traces`, `error_spans`, the five token counts, `cost_usd`, `cost_estimated` (left out when false), `latency_samples` and the two percentiles. `traces` is the number of distinct traces in that step and series. One trace can be in several, so these numbers cannot be added up. A covered step without spans has zeros. Steps outside the covered period are left out.
 

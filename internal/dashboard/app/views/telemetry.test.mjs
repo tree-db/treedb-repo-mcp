@@ -1118,6 +1118,25 @@ test('clearing trace deep-link and trace filters syncs URL via ctx.ui.navigate w
   assert.equal(navigateCalls.length, 2, 'clear-traces-filters must also call ctx.ui.navigate');
   assert.deepEqual(navigateCalls[1].opts.params, { keep_me: 'yes' });
 
+  // A link from the Overview page sets the client or the model.
+  ctx.state.params = { client: 'codex', model: 'gpt-x', keep_me: 'yes' };
+  await telemetryView.refresh(ctx);
+  assert.equal(ctx.root.querySelector('[data-filter="traces-client"]').value, 'codex');
+  ctx.root.querySelector('[data-action="clear-traces-filters"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(navigateCalls[2].opts.params, { keep_me: 'yes' });
+
+  telemetryView.unmount(ctx);
+});
+
+test('The empty Models panel opens the Overview page', async () => {
+  const { ctx } = makeCtx({ state: { subview: 'clients', window: '24h' }, responder: () => ({}) });
+  let opened = '';
+  ctx.ui.navigate = (view) => { opened = view; };
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  [...ctx.root.querySelectorAll('button')].find((b) => b.textContent === 'Open Overview').click();
+  assert.equal(opened, 'home');
   telemetryView.unmount(ctx);
 });
 
