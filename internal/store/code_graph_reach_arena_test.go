@@ -164,3 +164,50 @@ func TestCompactReachArena_MatchesStreamingExact(t *testing.T) {
 		_ = v.Close()
 	}
 }
+
+func TestCompactReachPools_KeyBytesAndCombinedGrowth(t *testing.T) {
+	// 1) Long unique snippets must count copied map key bytes in both
+	// approxBytes() and projectedGrowth().
+	sp := newCompactReachSnipPool(4)
+	before := sp.approxBytes()
+	snip := []byte(strings.Repeat("x", 1024))
+	wantBufGrow := projectedSliceGrowth(len(sp.buf), cap(sp.buf), 1, len(snip))
+	proj := sp.projectedGrowth(snip)
+	if proj < wantBufGrow+int64(len(snip)) {
+		t.Fatalf("expected snippet projectedGrowth >= %d (bufGrow+keyBytes), got %d", wantBufGrow+int64(len(snip)), proj)
+	}
+	sp.internBytes(snip)
+	if sp.keyBytes != int64(len(snip)) {
+		t.Fatalf("expected keyBytes=%d, got %d", len(snip), sp.keyBytes)
+	}
+	after := sp.approxBytes()
+	if after-before < wantBufGrow+int64(len(snip)) {
+		t.Fatalf("expected snippet approxBytes delta >= %d (bufGrow+keyBytes), got %d", wantBufGrow+int64(len(snip)), after-before)
+	}
+	sp.dropMaps()
+	if sp.keyBytes != 0 {
+		t.Fatalf("expected keyBytes=0 after dropMaps, got %d", sp.keyBytes)
+	}
+
+	// 2) Combined projection for shared strPool must account for multiple fields
+	// that fit individually in remaining capacity but force reallocation together.
+	p := &compactReachStrPool{
+		buf:     make([]byte, 0, 16),
+		spans:   make([]reachStrSpan, 1, 8),
+		lowerID: make([]uint32, 1, 8),
+		isASCII: make([]bool, 1, 8),
+		byStr:   make(map[string]uint32, 8),
+	}
+	p.isASCII[0] = true
+	f1 := strPoolPending{b: []byte("aaaa"), withLower: false} // 4 B (fits in 16 B)
+	f2 := strPoolPending{b: []byte("bbbb"), withLower: false} // 4 B (fits in 16 B)
+	f3 := strPoolPending{b: []byte("cccc"), withLower: false} // 4 B (fits in 16 B)
+	f4 := strPoolPending{b: []byte("dddd"), withLower: false} // 4 B (fits in 16 B)
+	f5 := strPoolPending{b: []byte("eeee"), withLower: false} // 4 B (combined 20 B > 16 B!)
+	singleSum := p.projectedGrowth(f1.b, false) + p.projectedGrowth(f2.b, false) +
+		p.projectedGrowth(f3.b, false) + p.projectedGrowth(f4.b, false) + p.projectedGrowth(f5.b, false)
+	combined := p.projectedCombinedGrowth(f1, f2, f3, f4, f5)
+	if combined <= singleSum {
+		t.Fatalf("expected combined projection (%d) to include buf reallocation beyond sum of singles (%d)", combined, singleSum)
+	}
+}
