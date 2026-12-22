@@ -2130,8 +2130,13 @@ function showSpan(ctx, requestedId) {
   revealInspector(st.bodyEl);
 }
 
+// The transcript leaves out client internals, so those are shown in the timeline.
 function selectSpan(ctx, spanId) {
-  showSpan(ctx, spanId);
+  if (st.traceTab === 'transcript' && st.traceRows.some((r) => r.id === spanId)
+      && !openTranscript().steps.some((s) => s.id === spanId || s.inner.some((x) => x.id === spanId))) {
+    st.selectedSpanId = spanId;
+    setTraceTab(ctx, 'timeline');
+  } else showSpan(ctx, spanId);
   rememberSpan(ctx, spanId);
 }
 

@@ -872,6 +872,32 @@ test('Trace Explorer renders cycle-safe Span Waterfall and opens Span Payload in
   telemetryView.unmount(ctx);
 });
 
+test('a shortcut to a span that the transcript leaves out opens the timeline', async () => {
+  const node = (id, extra) => ({ span: { trace_id: 't6', span_id: id, status: 'ok', start_ns: 1, ...extra }, children: [] });
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't6', tab: 'transcript' } },
+    responder: (path) => (path.startsWith('/api/traces/t6')
+      ? { trace_id: 't6', span_count: 2, roots: [node('reply', { op_name: 'chat', duration_ms: 5 }), node('internal', { op_name: 'fs.read_file', duration_ms: 900 })] }
+      : { enabled: true, traces: [] }),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok(ctx.root.querySelector('[data-step="reply"]'));
+  assert.equal(ctx.root.querySelector('[data-step="internal"]'), null);
+  const slowest = ctx.root.querySelector('[data-jump-kind="slowest"]');
+  assert.equal(slowest.dataset.jumpSpan, 'internal');
+  slowest.click();
+  assert.equal(ctx.root.querySelector('.transcript-pane'), null);
+  assert.match(ctx.root.querySelector('.span-inspector').textContent, /fs\.read_file/);
+  assert.equal(ctx.state.params.tab, undefined);
+  assert.equal(ctx.state.params.span_id, 'internal');
+  // The tab still opens with that span selected.
+  ctx.root.querySelector('[data-trace-tab="transcript"]').click();
+  assert.ok(ctx.root.querySelector('.transcript-pane'));
+  telemetryView.unmount(ctx);
+});
+
 test('an unknown trace shows the API error with Retry and Back', async () => {
   const { ctx } = makeCtx({
     state: { subview: 'traces', window: '24h', params: { trace_id: 'missing' } },
