@@ -136,6 +136,7 @@ type SpanRecord struct {
 	CacheReadTokens   int64   `json:"cache_read_tokens,omitempty"`
 	CacheCreateTokens int64   `json:"cache_create_tokens,omitempty"`
 	CostUSD           float64 `json:"cost_usd,omitempty"`
+	CostSource        string  `json:"cost_source,omitempty"` // reported or estimated; empty on older spans
 	PayloadTruncated  bool    `json:"payload_truncated,omitempty"`
 	PayloadStripped   bool    `json:"payload_stripped,omitempty"`
 
@@ -239,6 +240,7 @@ type storedSpanRecord struct {
 	CacheReadTokens   int64    `json:"cache_read_tokens"`
 	CacheCreateTokens int64    `json:"cache_create_tokens"`
 	CostUSD           float64  `json:"cost_usd"`
+	CostSource        string   `json:"cost_source,omitempty"`
 	PayloadTruncated  bool     `json:"payload_truncated,omitempty"`
 	PayloadStripped   bool     `json:"payload_stripped,omitempty"`
 	TenantID          string   `json:"tenant_id"`
@@ -320,6 +322,8 @@ func decodeSpanRecordWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) e
 			rec.CacheCreateTokens, err = jsoncodec.Int64(val, dt)
 		case "cost_usd":
 			rec.CostUSD, err = jsoncodec.Float64(val, dt)
+		case "cost_source":
+			rec.CostSource, err = jsoncodec.String(val, dt, scratch)
 		case "payload_truncated":
 			rec.PayloadTruncated, err = jsoncodec.Bool(val, dt)
 		case "payload_stripped":
