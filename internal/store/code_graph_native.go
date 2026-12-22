@@ -49,7 +49,7 @@ const (
 // a single RebuildCodeGraphReachIndex call (discarded on return). Repos
 // exceeding this budget fall back seamlessly to the streaming bounded-LRU
 // builder.
-var reachTransientGraphBudget int64 = 160 << 20
+var reachTransientGraphBudget int64 = 192 << 20
 
 var (
 	nativeCGMetaDocID      = []byte{'m', nativeCGSep, 'r', 'e', 'a', 'd', 'y'}
@@ -2134,20 +2134,26 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 
 	// Fast path: load the entire reverse adjacency graph once into a strictly
 	// bounded pointer-free transient arena (discarded immediately on return).
-	// This eliminates repeated zstd/minlz frame decompression across depth-1/2/3
-	// BFS traversals, including high-fan-in hubs (>2048 edges).
+	// Release codeGraphMu immediately after copying so path ranking, partition
+	// sorting, and BFS do not block graph writers.
 	s.codeGraphMu.RLock()
 	if s.nativeReachGen.Load() != startGen {
 		s.codeGraphMu.RUnlock()
 		return NativeReachStats{}, nil
 	}
-	arena, withinBudget, arenaErr := s.loadCompactReachArenaLocked(ctx, reachTransientGraphBudget)
+	arena, withinBudget, arenaErr := s.scanCompactReachArenaLocked(ctx, reachTransientGraphBudget)
 	s.codeGraphMu.RUnlock()
 	if arenaErr != nil {
 		if errors.Is(arenaErr, context.Canceled) || errors.Is(arenaErr, context.DeadlineExceeded) {
 			return stats, arenaErr
 		}
 		return stats, fmt.Errorf("scan native code graph reverse edges: %w", arenaErr)
+	}
+	if withinBudget && arena != nil {
+		if !arena.finalize(reachTransientGraphBudget) {
+			withinBudget = false
+			arena = nil
+		}
 	}
 	if withinBudget && arena != nil {
 		buildErr := arena.buildAll(ctx, maxEntriesPerSymbol, func(seedLower string, rec NativeReachRecord, tiers [3][]compactPickedEdge) error {
@@ -2418,7 +2424,9 @@ func projectedSliceGrowth(curLen, curCap, elemSize, add int) int64 {
 	if nextCap < need {
 		nextCap = need
 	}
-	return int64(nextCap-curCap) * int64(elemSize)
+	// Charge the full replacement allocation because the old and new backing
+	// arrays coexist while append copies elements.
+	return int64(nextCap) * int64(elemSize)
 }
 
 type strPoolPending struct {
@@ -2765,7 +2773,7 @@ func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCalle
 	return true
 }
 
-func (s *Store) loadCompactReachArenaLocked(ctx context.Context, budget int64) (*compactReachArena, bool, error) {
+func (s *Store) scanCompactReachArenaLocked(ctx context.Context, budget int64) (*compactReachArena, bool, error) {
 	if budget <= 0 {
 		return nil, false, nil
 	}
@@ -2883,73 +2891,86 @@ func (s *Store) loadCompactReachArenaLocked(ctx context.Context, budget int64) (
 			return nil, false, nil
 		}
 
-		// Drop interning hash maps immediately to reclaim transient memory
-		// before building reach records.
-		a.strPool.dropMaps()
-		a.pathPool.dropMaps()
-		a.smallPool.dropMaps()
-		a.snipPool.dropMaps()
-
-		// Compute lexicographic path ranks so callerEdgeLess compares paths
-		// with a single uint32 comparison.
-		nPaths := len(a.pathPool.spans)
-		order := make([]uint32, nPaths)
-		for i := range order {
-			order[i] = uint32(i)
-		}
-		slices.SortFunc(order, func(i, j uint32) int {
-			return bytes.Compare(a.pathPool.bytes(i), a.pathPool.bytes(j))
-		})
-		idToRank := make([]uint32, nPaths)
-		a.pathByRank = make([]string, nPaths)
-		for rank, origID := range order {
-			idToRank[origID] = uint32(rank)
-			if origID != 0 {
-				a.pathByRank[rank] = a.pathPool.str(origID)
-			}
-		}
-		for i := range a.edges {
-			a.edges[i].pathID = idToRank[a.edges[i].pathID]
-		}
-		// Path byte buffer is no longer needed once pathByRank holds strings.
-		a.pathPool = nil
-
-		// Pre-sort each reverse-edge partition stably by (pathRank, line).
-		// Stable sort preserves exact B+Tree scan order `seq` as the final
-		// tie-break in callerEdgeLess.
-		sortPart := func(start, end uint32) {
-			if end-start <= 1 {
-				return
-			}
-			s := a.edges[start:end]
-			slices.SortStableFunc(s, func(x, y compactReachEdge) int {
-				if x.pathID != y.pathID {
-					if x.pathID < y.pathID {
-						return -1
-					}
-					return 1
-				}
-				if x.line != y.line {
-					if x.line < y.line {
-						return -1
-					}
-					return 1
-				}
-				return 0
-			})
-		}
-		a.calleeByLowerID = make(map[uint32]uint32, len(a.callees))
-		for idx := range a.callees {
-			c := &a.callees[idx]
-			sortPart(c.p0Start, c.p0End)
-			sortPart(c.p1Start, c.p1End)
-			lowID := a.strPool.lowerID[c.calleeStrID]
-			a.calleeByLowerID[lowID] = uint32(idx)
-		}
-
 		return a, true, nil
 	}
 	return nil, false, nil
+}
+
+// finalize drops interning hash maps, ranks paths lexicographically, stably
+// sorts each reverse-edge partition by (pathRank, line), and builds the callee
+// lookup map. It runs outside codeGraphMu so writers are never blocked.
+func (a *compactReachArena) finalize(budget int64) bool {
+	// Drop interning hash maps immediately to reclaim transient memory
+	// before allocating ranking scratch and building reach records.
+	a.strPool.dropMaps()
+	a.pathPool.dropMaps()
+	a.smallPool.dropMaps()
+	a.snipPool.dropMaps()
+
+	nPaths := len(a.pathPool.spans)
+	// Account for order, idToRank, pathByRank headers + copied path strings,
+	// and calleeByLowerID map before allocating them.
+	rankScratch := int64(nPaths)*24 + int64(cap(a.pathPool.buf)) + int64(len(a.callees))*48
+	if a.approxBytes()+rankScratch > budget {
+		return false
+	}
+
+	// Compute lexicographic path ranks so callerEdgeLess compares paths
+	// with a single uint32 comparison.
+	order := make([]uint32, nPaths)
+	for i := range order {
+		order[i] = uint32(i)
+	}
+	slices.SortFunc(order, func(i, j uint32) int {
+		return bytes.Compare(a.pathPool.bytes(i), a.pathPool.bytes(j))
+	})
+	idToRank := make([]uint32, nPaths)
+	a.pathByRank = make([]string, nPaths)
+	for rank, origID := range order {
+		idToRank[origID] = uint32(rank)
+		if origID != 0 {
+			a.pathByRank[rank] = a.pathPool.str(origID)
+		}
+	}
+	for i := range a.edges {
+		a.edges[i].pathID = idToRank[a.edges[i].pathID]
+	}
+	// Path byte buffer is no longer needed once pathByRank holds strings.
+	a.pathPool = nil
+
+	// Pre-sort each reverse-edge partition stably by (pathRank, line).
+	// Stable sort preserves exact B+Tree scan order `seq` as the final
+	// tie-break in callerEdgeLess.
+	sortPart := func(start, end uint32) {
+		if end-start <= 1 {
+			return
+		}
+		s := a.edges[start:end]
+		slices.SortStableFunc(s, func(x, y compactReachEdge) int {
+			if x.pathID != y.pathID {
+				if x.pathID < y.pathID {
+					return -1
+				}
+				return 1
+			}
+			if x.line != y.line {
+				if x.line < y.line {
+					return -1
+				}
+				return 1
+			}
+			return 0
+		})
+	}
+	a.calleeByLowerID = make(map[uint32]uint32, len(a.callees))
+	for idx := range a.callees {
+		c := &a.callees[idx]
+		sortPart(c.p0Start, c.p0End)
+		sortPart(c.p1Start, c.p1End)
+		lowID := a.strPool.lowerID[c.calleeStrID]
+		a.calleeByLowerID[lowID] = uint32(idx)
+	}
+	return true
 }
 
 func (a *compactReachArena) buildAll(

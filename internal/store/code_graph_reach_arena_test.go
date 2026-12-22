@@ -96,13 +96,13 @@ func TestCompactReachArena_MatchesStreamingExact(t *testing.T) {
 	// Ensure the default budget actually exercises the arena path and budget=1
 	// exercises the streaming fallback without exceeding the budget.
 	st.codeGraphMu.RLock()
-	aCheck, aOK, aErr := st.loadCompactReachArenaLocked(t.Context(), reachTransientGraphBudget)
+	aCheck, aOK, aErr := st.scanCompactReachArenaLocked(t.Context(), reachTransientGraphBudget)
 	st.codeGraphMu.RUnlock()
-	if aErr != nil || !aOK || aCheck == nil {
+	if aErr != nil || !aOK || aCheck == nil || !aCheck.finalize(reachTransientGraphBudget) {
 		t.Fatalf("expected arena path within default budget: ok=%v err=%v", aOK, aErr)
 	}
 	st.codeGraphMu.RLock()
-	sCheck, sOK, sErr := st.loadCompactReachArenaLocked(t.Context(), 1)
+	sCheck, sOK, sErr := st.scanCompactReachArenaLocked(t.Context(), 1)
 	st.codeGraphMu.RUnlock()
 	if sErr != nil || sOK || sCheck != nil {
 		t.Fatalf("expected budget=1 to fall back to streaming: ok=%v err=%v", sOK, sErr)
@@ -169,20 +169,22 @@ func TestCompactReachPools_KeyBytesAndCombinedGrowth(t *testing.T) {
 	// 1) Long unique snippets must count copied map key bytes in both
 	// approxBytes() and projectedGrowth().
 	sp := newCompactReachSnipPool(4)
+	oldCap := cap(sp.buf)
 	before := sp.approxBytes()
 	snip := []byte(strings.Repeat("x", 1024))
-	wantBufGrow := projectedSliceGrowth(len(sp.buf), cap(sp.buf), 1, len(snip))
+	wantPeakBuf := projectedSliceGrowth(len(sp.buf), oldCap, 1, len(snip))
 	proj := sp.projectedGrowth(snip)
-	if proj < wantBufGrow+int64(len(snip)) {
-		t.Fatalf("expected snippet projectedGrowth >= %d (bufGrow+keyBytes), got %d", wantBufGrow+int64(len(snip)), proj)
+	if proj < wantPeakBuf+int64(len(snip)) {
+		t.Fatalf("expected snippet projectedGrowth >= %d (peakBuf+keyBytes), got %d", wantPeakBuf+int64(len(snip)), proj)
 	}
 	sp.internBytes(snip)
 	if sp.keyBytes != int64(len(snip)) {
 		t.Fatalf("expected keyBytes=%d, got %d", len(snip), sp.keyBytes)
 	}
 	after := sp.approxBytes()
-	if after-before < wantBufGrow+int64(len(snip)) {
-		t.Fatalf("expected snippet approxBytes delta >= %d (bufGrow+keyBytes), got %d", wantBufGrow+int64(len(snip)), after-before)
+	wantNetDelta := int64(cap(sp.buf)-oldCap) + int64(len(snip))
+	if after-before < wantNetDelta {
+		t.Fatalf("expected snippet approxBytes delta >= %d (netBufDelta+keyBytes), got %d", wantNetDelta, after-before)
 	}
 	sp.dropMaps()
 	if sp.keyBytes != 0 {
@@ -209,5 +211,71 @@ func TestCompactReachPools_KeyBytesAndCombinedGrowth(t *testing.T) {
 	combined := p.projectedCombinedGrowth(f1, f2, f3, f4, f5)
 	if combined <= singleSum {
 		t.Fatalf("expected combined projection (%d) to include buf reallocation beyond sum of singles (%d)", combined, singleSum)
+	}
+}
+
+func TestStreamingReachMultiBatchBoundary(t *testing.T) {
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	st, err := Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Create 1,100 distinct callees (> reachBuildBatchSize=1024), including
+	// prefix-overlapping and escaped '~' names around the 1024 cursor boundary.
+	const total = 1100
+	edges := make([]NativeCodeGraphEdge, 0, total+2)
+	add := func(caller, callee string, line int) {
+		edges = append(edges, NativeCodeGraphEdge{
+			CallerName:          caller,
+			CallerLower:         strings.ToLower(caller),
+			CallerQualifiedName: "pkg." + caller,
+			CallerKind:          "func",
+			CalleeName:          callee,
+			CalleeLower:         strings.ToLower(callee),
+			CalleeQualifiedName: "pkg." + callee,
+			Lang:                "go",
+			Path:                "pkg/many.go",
+			ParentID:            EncodeParentID("pkg/many.go"),
+			Line:                line,
+		})
+	}
+	for i := 0; i < total; i++ {
+		add(fmt.Sprintf("caller_%04d", i), fmt.Sprintf("callee_%04d", i), i+1)
+	}
+	add("caller_ext", "callee_1023_ext", total+1)
+	add("caller_tilde", "callee~1023", total+2)
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+		EncodeParentID("pkg/many.go"): edges,
+	}, nil, nil); err != nil {
+		t.Fatalf("ReplaceFileCodeGraphEdgesBatch: %v", err)
+	}
+
+	oldBudget := reachTransientGraphBudget
+	reachTransientGraphBudget = 1
+	stats, err := st.RebuildCodeGraphReachIndex()
+	reachTransientGraphBudget = oldBudget
+	if err != nil {
+		t.Fatalf("streaming rebuild: %v", err)
+	}
+	if stats.SymbolsIndexed != total+2 {
+		t.Fatalf("expected SymbolsIndexed=%d across streaming 1024-seed boundary, got %+v", total+2, stats)
+	}
+
+	v, err := st.AcquireNativeGraphSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+	}
+	defer func() { _ = v.Close() }()
+	for _, sym := range []string{"callee_0000", "callee_1022", "callee_1023", "callee_1023_ext", "callee_1024", "callee~1023", "callee_1099"} {
+		rec, found, gErr := v.GetCodeGraphReach(sym)
+		if gErr != nil || !found || len(rec.D1) != 1 {
+			t.Fatalf("GetCodeGraphReach(%q): found=%v err=%v d1=%d", sym, found, gErr, len(rec.D1))
+		}
 	}
 }
