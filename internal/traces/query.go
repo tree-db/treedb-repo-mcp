@@ -137,6 +137,9 @@ type ListTracesQuery struct {
 	Offset       int // default 0
 	MaxScanSpans int // default 20,000
 	Scope        *SecurityContext
+	// HideInternal leaves out internal traces before the limit is applied. It
+	// has no effect with Query: a text search returns every match.
+	HideInternal bool
 }
 
 // TraceSummary aggregates one trace from matched spans for list views.
@@ -165,6 +168,18 @@ type TraceSummary struct {
 	CacheCreateTokens int64    `json:"cache_create_tokens,omitempty"`
 	CostUSD           float64  `json:"cost_usd,omitempty"`
 	Tools             []string `json:"tools,omitempty"`
+	// Internal marks client plumbing: no model, tokens, errors, chat or tool
+	// call in any matching span. It is never set for a text search, which sees
+	// only the spans that matched the text.
+	Internal bool `json:"internal,omitempty"`
+}
+
+// spanShowsWork reports whether a span makes its trace more than client plumbing.
+func spanShowsWork(rec *SpanRecord) bool {
+	return rec.Model != "" || rec.OpName == "chat" || rec.OpName == "execute_tool" ||
+		rec.ErrorType != "" || strings.EqualFold(rec.Status, "error") ||
+		rec.InputTokens != 0 || rec.OutputTokens != 0 || rec.ReasoningTokens != 0 ||
+		rec.CacheReadTokens != 0 || rec.CacheCreateTokens != 0
 }
 
 // ListTracesResult holds paginated trace summaries and scan bounds telemetry.
@@ -432,6 +447,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		sum       TraceSummary
 		endNs     int64
 		hasRoot   bool
+		showsWork bool
 		toolSeen  map[string]struct{}
 		seenSpans map[string]struct{}
 	}
@@ -443,6 +459,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 			acc.seenSpans[rec.SpanID] = struct{}{}
 		}
 		acc.sum.SpanCount++
+		acc.showsWork = acc.showsWork || spanShowsWork(rec)
 		if rec.StartNs < acc.sum.StartNs {
 			acc.sum.StartNs = rec.StartNs
 		}
@@ -505,7 +522,9 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		}
 	}
 
+	hideInternal := q.HideInternal && qLow == ""
 	byTrace := make(map[string]*traceAcc)
+	workTraces := 0 // traces in byTrace that show work
 	visitSpan := func(rec *SpanRecord) {
 		acc, ok := byTrace[rec.TraceID]
 		if !ok {
@@ -520,7 +539,18 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 			}
 			byTrace[rec.TraceID] = acc
 		}
+		before := acc.showsWork
 		mergeSpan(acc, rec)
+		if acc.showsWork && !before {
+			workTraces++
+		}
+	}
+	// listed counts the traces found so far that can be returned.
+	listed := func() int {
+		if hideInternal {
+			return workTraces
+		}
+		return len(byTrace)
 	}
 
 	// Deterministic trace-count early stop: when scanning start_ns_desc with
@@ -536,7 +566,12 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	var cutoffDescKey int64
 	visitSpanOrdered := func(rec *SpanRecord, orderedByStartDesc bool) bool {
 		if canEarlyStop && orderedByStartDesc && hasCutoff && startNsDesc(rec.StartNs) > cutoffDescKey {
-			if _, exists := byTrace[rec.TraceID]; !exists || len(byTrace) > limit {
+			acc, exists := byTrace[rec.TraceID]
+			isExtra := !exists
+			if hideInternal {
+				isExtra = (!exists || !acc.showsWork) && spanShowsWork(rec)
+			}
+			if isExtra || listed() > limit {
 				sawExtraDistinctTrace = true
 			}
 			if sawExtraDistinctTrace {
@@ -545,7 +580,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 			}
 		}
 		visitSpan(rec)
-		if canEarlyStop && orderedByStartDesc && !hasCutoff && len(byTrace) >= limit {
+		if canEarlyStop && orderedByStartDesc && !hasCutoff && listed() >= limit {
 			hasCutoff = true
 			cutoffDescKey = startNsDesc(rec.StartNs)
 		}
@@ -570,18 +605,31 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 			}
 			return cands[i].id < cands[j].id
 		})
-		if len(cands) > limit {
+		// A trace whose newest spans are plumbing may still show work further
+		// back, so with hideInternal every candidate is completed in order until
+		// limit of them are known to show work.
+		if !hideInternal && len(cands) > limit {
 			cands = cands[:limit]
 		}
 		remaining := f.maxScanSpans - scannedSoFar
 		extraScanned := 0
 		extraTruncated := false
-		completed := make(map[string]*traceAcc, len(cands))
+		completed := make(map[string]*traceAcc, min(len(cands), limit))
+		completedWork := 0
+		keep := func(id string, acc *traceAcc) {
+			completed[id] = acc
+			if acc.showsWork {
+				completedWork++
+			}
+		}
 		for _, c := range cands {
+			if hideInternal && completedWork >= limit {
+				break
+			}
 			if remaining <= 0 {
 				extraTruncated = true
 				if prev, ok := byTrace[c.id]; ok {
-					completed[c.id] = prev
+					keep(c.id, prev)
 				}
 				continue
 			}
@@ -596,7 +644,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 			}
 			if len(spans) == 0 {
 				if prev, ok := byTrace[c.id]; ok {
-					completed[c.id] = prev
+					keep(c.id, prev)
 				}
 				continue
 			}
@@ -619,7 +667,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 						}
 						mergeSpan(prev, sp)
 					}
-					completed[c.id] = prev
+					keep(c.id, prev)
 					continue
 				}
 			}
@@ -643,9 +691,9 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 				mergeSpan(acc, sp)
 			}
 			if acc != nil {
-				completed[c.id] = acc
+				keep(c.id, acc)
 			} else if prev, ok := byTrace[c.id]; ok {
-				completed[c.id] = prev
+				keep(c.id, prev)
 			}
 		}
 		byTrace = completed
@@ -672,6 +720,10 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 
 	all := make([]TraceSummary, 0, len(byTrace))
 	for _, acc := range byTrace {
+		if hideInternal && !acc.showsWork {
+			continue
+		}
+		acc.sum.Internal = !acc.showsWork && qLow == ""
 		durMs := (acc.endNs - acc.sum.StartNs) / int64(time.Millisecond)
 		if durMs < 0 {
 			durMs = 0

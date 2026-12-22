@@ -3133,6 +3133,16 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	hideInternal := false
+	if raw := strings.TrimSpace(q.Get("include_internal")); raw != "" {
+		include, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid include_internal parameter (expected 0 or 1)"})
+			return
+		}
+		hideInternal = !include
+	}
+	scope := h.traceScopeForRequest(r)
 	res, err := ts.ListTraces(r.Context(), traces.ListTracesQuery{
 		AgentID:   strings.TrimSpace(q.Get("agent_id")),
 		SessionID: strings.TrimSpace(q.Get("session_id")),
@@ -3146,7 +3156,9 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		Query:     strings.TrimSpace(q.Get("q")),
 		Limit:     limit,
 		Offset:    offset,
-		Scope:     h.traceScopeForRequest(r),
+		Scope:     scope,
+
+		HideInternal: hideInternal,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -3154,7 +3166,7 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"enabled":       true,
-		"traces":        res.Traces,
+		"traces":        h.titleTraces(res.Traces, scope),
 		"total_traces":  res.TotalTraces,
 		"scanned_spans": res.ScannedSpans,
 		"truncated":     res.Truncated,

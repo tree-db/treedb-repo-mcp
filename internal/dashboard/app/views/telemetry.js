@@ -5,6 +5,7 @@ import { costTitle, fmtCost, prettyPayload } from './telemetry-format.js';
 import {
   expandTo, findSpans, flattenSpanTree, hasChildren, highlightRows, keyAction, redrawRows, showRow, stepMatch,
 } from './trace-rows.js';
+import { cleanAgentTitle } from './agents.js';
 import { matchLabel, renderTracePanel, revealInspector } from './trace-view.js';
 
 export { flattenSpanTree } from './trace-rows.js';
@@ -105,6 +106,7 @@ export function buildTracesQuery(state, filters) {
   if (filters.model) sp.set('model', filters.model);
   if (filters.status) sp.set('status', filters.status);
   if (state.search && state.search.trim()) sp.set('q', state.search.trim());
+  if (!filters.show_internal) sp.set('include_internal', '0');
   sp.set('window', win);
   sp.set('limit', '50');
   return '/api/traces?' + sp.toString();
@@ -241,6 +243,7 @@ function createInitialState() {
       status: '',
       agent_id: '',
       session_id: '',
+      show_internal: false,
     },
     deepLinkSig: '',
     deepLinkTraceId: '',
@@ -1473,6 +1476,15 @@ function renderTracesTab(ctx) {
         dataset: { filter: 'traces-session_id' },
         'aria-label': 'Filter traces by session ID',
       }),
+      el('label', { class: 'check-label', title: 'Client traces with no model, tokens, errors or tool calls' },
+        el('input', {
+          type: 'checkbox',
+          checked: Boolean(st.tracesFilters.show_internal),
+          dataset: { filter: 'traces-show_internal' },
+          onChange: () => { readTracesFilterInputs(); void loadTraces(ctx); },
+        }),
+        'Show internals',
+      ),
       el('button', {
         type: 'button',
         class: 'btn btn-primary btn-sm',
@@ -1482,13 +1494,15 @@ function renderTracesTab(ctx) {
     (st.tracesError && !hasTracesForScope)
       ? errorState(st.tracesError, () => void loadTraces(ctx))
       : traces.length === 0
-      ? emptyState('No traces matched in this window', 'Try widening the window or clearing filters.')
+      ? emptyState('No traces matched in this window', st.tracesFilters.show_internal
+        ? 'Try widening the window or clearing filters.'
+        : 'Try widening the window, clearing filters or showing internals.')
       : el('div', { class: 'table-wrap' },
         el('table', { class: 'data-table traces-table' },
           el('thead', null,
             el('tr', null,
               el('th', { class: 'col-time' }, 'Started'),
-              el('th', { class: 'col-trace' }, 'Root Op / Trace ID'),
+              el('th', { class: 'col-trace' }, 'Trace'),
               el('th', { class: 'col-agent' }, 'Agent / Client'),
               el('th', { class: 'col-model' }, 'Model / Repo'),
               el('th', { class: 'num col-spans' }, 'Spans'),
@@ -1501,6 +1515,7 @@ function renderTracesTab(ctx) {
           el('tbody', null,
             traces.map((tr) => {
               const tid = tr.trace_id || '';
+              const title = cleanAgentTitle(tr.title);
               const startMs = nsToMs(tr.start_ns);
               const totalTok = Number(tr.input_tokens || 0) + Number(tr.output_tokens || 0);
               return el('tr', { class: tr.status === 'error' ? 'row-error' : '' },
@@ -1508,10 +1523,10 @@ function renderTracesTab(ctx) {
                 el('td', null,
                   el('button', {
                     type: 'button',
-                    class: 'link-btn mono',
+                    class: title ? 'link-btn' : 'link-btn mono',
                     dataset: { traceId: tid },
-                  }, tr.root_op_name || tid || '—'),
-                  el('div', { class: 'muted mono text-xs' }, tid),
+                  }, title || tr.root_op_name || tid || '—'),
+                  el('div', { class: 'muted mono text-xs' }, [title && tr.root_op_name, tid].filter(Boolean).join(' · ')),
                 ),
                 el('td', null, [tr.agent_id, tr.client].filter(Boolean).join(' · ') || '—'),
                 el('td', { class: 'mono' }, [tr.model, tr.repo].filter(Boolean).join(' · ') || '—'),
@@ -1777,6 +1792,7 @@ function readTracesFilterInputs() {
     status: val('traces-status'),
     agent_id: val('traces-agent_id'),
     session_id: val('traces-session_id'),
+    show_internal: Boolean(st.bodyEl.querySelector('[data-filter="traces-show_internal"]')?.checked),
   };
 }
 
@@ -1930,7 +1946,10 @@ function handleDelegatedClick(ev) {
       return;
     }
     if (act === 'clear-traces-filters') {
-      st.tracesFilters = { client: '', tool_name: '', model: '', status: '', agent_id: '', session_id: '' };
+      st.tracesFilters = {
+        client: '', tool_name: '', model: '', status: '', agent_id: '', session_id: '',
+        show_internal: st.tracesFilters.show_internal,
+      };
       clearTraceDeepLinkParams(ctx);
       void loadTraces(ctx);
       return;

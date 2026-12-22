@@ -1452,3 +1452,35 @@ test('a grouped Claude session shows event names and the permission decision', a
   assert.match(ctx.root.querySelector('.span-inspector').textContent, /Span Inspector · user_prompt/);
   telemetryView.unmount(ctx);
 });
+
+test('trace rows show their title, and internals are hidden until asked for', async () => {
+  const calls = [];
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h' },
+    responder: (path) => {
+      calls.push(path);
+      return path.startsWith('/api/traces?')
+        ? { enabled: true, traces: [
+          { trace_id: 't-1', title: '<b>Search ranking</b>', root_op_name: 'chat' },
+          { trace_id: 't-2', root_op_name: 'chat' },
+          { trace_id: 't-3' },
+        ] }
+        : { enabled: true };
+    },
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(ctx.root.querySelectorAll('[data-trace-id]').map((n) => n.textContent), ['Search ranking', 'chat', 't-3']);
+  const lists = () => calls.filter((p) => p.startsWith('/api/traces?'));
+  assert.match(lists().at(-1), /include_internal=0/);
+
+  const before = lists().length;
+  const box = ctx.root.querySelector('[data-filter="traces-show_internal"]');
+  box.checked = true;
+  box.dispatchEvent({ type: 'change', target: box });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(lists().length, before + 1);
+  assert.doesNotMatch(lists().at(-1), /include_internal/);
+  telemetryView.unmount(ctx);
+});
