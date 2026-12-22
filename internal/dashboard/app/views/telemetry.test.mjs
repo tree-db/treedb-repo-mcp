@@ -1436,19 +1436,29 @@ test('a grouped Claude session shows event names and the permission decision', a
     children: [
       { span: span('log-a', 'log_event'), label: 'user_prompt' },
       { span: span('log-b', 'execute_tool', { tool_name: 'Bash' }), decision: 'accept', merged_span_ids: ['log-c'] },
+      { span: span('log-h', 'log_event', { duration_ms: 2000 }), label: 'Stop', merged_span_ids: ['log-g'], has_payload: true },
     ],
   }];
   const { ctx } = makeCtx({
     state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
-    responder: (path) => (path.startsWith('/api/traces/t5') ? { enabled: true, trace_id: 't5', roots } : { enabled: true, traces: [] }),
+    responder: (path) => {
+      if (path.includes('/spans/log-h')) return { span: span('log-h', 'log_event', { duration_ms: 0, output_text: 'hook text' }) };
+      return path.startsWith('/api/traces/t5') ? { enabled: true, trace_id: 't5', roots } : { enabled: true, traces: [] };
+    },
   });
   await telemetryView.mount(ctx);
   await telemetryView.refresh(ctx);
   await new Promise((r) => setTimeout(r, 0));
-  assert.deepEqual(ctx.root.querySelectorAll('.waterfall-op').map((n) => n.textContent), ['Turn 1', 'user_prompt', 'execute_tool:Bash']);
+  assert.deepEqual(ctx.root.querySelectorAll('.waterfall-op').map((n) => n.textContent), ['Turn 1', 'user_prompt', 'execute_tool:Bash', 'Stop']);
   ctx.root.querySelector('[data-span-id="log-b"]').click();
   assert.match(ctx.root.querySelector('.span-inspector').textContent, /Permissionaccept/);
   ctx.root.querySelector('[data-span-id="log-a"]').click();
   assert.match(ctx.root.querySelector('.span-inspector').textContent, /Span Inspector · user_prompt/);
+  ctx.root.querySelector('[data-span-id="log-h"]').click();
+  const before = ctx.root.querySelector('.span-inspector').textContent.match(/Duration(.*?)(?=Loading|Tokens|$)/)[1];
+  await new Promise((r) => setTimeout(r, 0));
+  const loaded = ctx.root.querySelector('.span-inspector').textContent;
+  assert.match(loaded, /hook text/);
+  assert.ok(loaded.includes(`Duration${before}`), 'loading the texts must not replace the combined duration');
   telemetryView.unmount(ctx);
 });

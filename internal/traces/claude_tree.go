@@ -167,6 +167,9 @@ func mergeClaudePairs(nodes []*SpanNode, events []claudeEvent, members []int, re
 			continue
 		}
 		ev, n := &events[i], nodes[i]
+		if ev.name == claudeDecision && !redacted {
+			n.Decision = ev.decision // no result, as when the call was refused
+		}
 		isHook := ev.name == claudeHookStart || ev.name == claudeHookComplete
 		if !redacted {
 			switch {

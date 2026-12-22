@@ -42,9 +42,14 @@ export function revealInspector(root) {
 }
 
 // detail: { loading, error, onRetry, span }. span carries the payload text once loaded.
+const PAYLOAD_FIELDS = ['error_message', 'tool_args_json', 'tool_result_text', 'input_text', 'output_text', 'attributes_json'];
+
 function renderSpanInspector(ctx, listed, detail, { label, decision }) {
   const { el, definitionGrid, errorState, fmtDur, fmtTokens } = ctx.ui;
-  const span = detail?.span || listed;
+  // The listed row can combine two stored events, so only the texts come from the
+  // loaded span.
+  const span = { ...listed };
+  if (detail?.span) for (const key of PAYLOAD_FIELDS) span[key] = detail.span[key];
   const meta = [
     { label: 'Span ID', value: span.span_id, mono: true },
     { label: 'Parent Span', value: span.parent_span_id || 'root', mono: true },
