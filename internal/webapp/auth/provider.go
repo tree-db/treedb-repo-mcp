@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/buger/jsonparser"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 // LoginIdentity represents the verified external identity returned by a LoginProvider.
@@ -180,11 +182,34 @@ func (p *GitHubOAuthProvider) exchangeCode(ctx context.Context, code string) (st
 	}
 
 	var parsed struct {
-		AccessToken string `json:"access_token"`
-		Error       string `json:"error"`
-		ErrorDesc   string `json:"error_description"`
+		AccessToken string
+		Error       string
+		ErrorDesc   string
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
+	var scratch []byte
+	if err := jsoncodec.DecodeObjectStrict(body, func(key, value []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "access_token":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			parsed.AccessToken = s
+		case "error":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			parsed.Error = s
+		case "error_description":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			parsed.ErrorDesc = s
+		}
+		return nil
+	}); err != nil {
 		return "", fmt.Errorf("auth: decoding github token response: %w", err)
 	}
 	if parsed.Error != "" {
@@ -226,7 +251,36 @@ func (p *GitHubOAuthProvider) fetchUser(ctx context.Context, accessToken string)
 	}
 
 	var u githubUser
-	if err := json.Unmarshal(body, &u); err != nil {
+	var scratch []byte
+	if err := jsoncodec.DecodeObjectStrict(body, func(key, value []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "id":
+			n, err := jsoncodec.Int64(value, dt)
+			if err != nil {
+				return err
+			}
+			u.ID = n
+		case "login":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			u.Login = s
+		case "name":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			u.Name = s
+		case "email":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			u.Email = s
+		}
+		return nil
+	}); err != nil {
 		return githubUser{}, fmt.Errorf("auth: decoding github user response: %w", err)
 	}
 	if u.ID == 0 {
@@ -257,12 +311,49 @@ func (p *GitHubOAuthProvider) fetchPrimaryVerifiedEmail(ctx context.Context, acc
 		return "", fmt.Errorf("%w: github emails endpoint returned status %d", ErrUnauthorized, resp.StatusCode)
 	}
 
-	var emails []struct {
-		Email    string `json:"email"`
-		Primary  bool   `json:"primary"`
-		Verified bool   `json:"verified"`
+	type githubEmail struct {
+		Email    string
+		Primary  bool
+		Verified bool
 	}
-	if err := json.Unmarshal(body, &emails); err != nil {
+	if !jsoncodec.Valid(body) {
+		return "", fmt.Errorf("auth: decoding github emails response: %w", jsoncodec.ErrInvalidJSON)
+	}
+	var emails []githubEmail
+	var scratch []byte
+	if err := jsoncodec.DecodeArray(body, func(elem []byte, dt jsonparser.ValueType) error {
+		if dt != jsonparser.Object {
+			return fmt.Errorf("expected object element, got %s", dt)
+		}
+		var e githubEmail
+		if err := jsoncodec.DecodeObject(elem, func(key, value []byte, vdt jsonparser.ValueType) error {
+			switch string(key) {
+			case "email":
+				s, err := jsoncodec.String(value, vdt, &scratch)
+				if err != nil {
+					return err
+				}
+				e.Email = s
+			case "primary":
+				b, err := jsoncodec.Bool(value, vdt)
+				if err != nil {
+					return err
+				}
+				e.Primary = b
+			case "verified":
+				b, err := jsoncodec.Bool(value, vdt)
+				if err != nil {
+					return err
+				}
+				e.Verified = b
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		emails = append(emails, e)
+		return nil
+	}); err != nil {
 		return "", fmt.Errorf("auth: decoding github emails response: %w", err)
 	}
 	for _, e := range emails {

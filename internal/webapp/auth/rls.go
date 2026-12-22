@@ -2,11 +2,12 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/buger/jsonparser"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"treedb.dev/collections"
 )
 
@@ -207,11 +208,24 @@ func (s RLSScope) CanReadDoc(doc []byte) (bool, error) {
 		return s.CanAccess(fields.repo, fields.namespace, ActionRead), nil
 	}
 	// If there is no repo field, tenant match is sufficient for admins or
-	// callers with at least read role; fail closed if tenantID is empty.
+	// callers with at least read role; fail closed if tenantID is empty,
+	// enforce bearer token scopes, and deny repo-constrained tokens unless
+	// explicitly granted wildcard access.
 	if s.TenantID == "" {
 		return false, collections.ErrRLSMissingPrincipal
 	}
-	return s.Role.AllowsAction(ActionRead), nil
+	if !s.Role.AllowsAction(ActionRead) {
+		return false, nil
+	}
+	if s.AuthMethod == AuthMethodToken {
+		if !tokenScopesAllow(s.TokenScopes, ActionRead) {
+			return false, nil
+		}
+		if len(s.TokenRepos) > 0 && !repoInAllowlist(s.TokenRepos, "") {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // CanWriteDoc evaluates whether this scope may write a JSON document under RLS.
@@ -240,6 +254,14 @@ func (s RLSScope) CanWriteDoc(doc []byte) error {
 	}
 	if !s.Role.AllowsAction(ActionWrite) {
 		return fmt.Errorf("%w: role %q cannot write", collections.ErrRLSDenied, s.Role)
+	}
+	if s.AuthMethod == AuthMethodToken {
+		if !tokenScopesAllow(s.TokenScopes, ActionWrite) {
+			return fmt.Errorf("%w: token lacks write scope", collections.ErrRLSDenied)
+		}
+		if len(s.TokenRepos) > 0 && !repoInAllowlist(s.TokenRepos, "") {
+			return fmt.Errorf("%w: repo-constrained token denied for document without repo", collections.ErrRLSDenied)
+		}
 	}
 	return nil
 }
@@ -300,19 +322,36 @@ func parseDocRLSFields(doc []byte, tenantField, repoField, namespaceField string
 	if len(doc) == 0 {
 		return docRLSFields{}, fmt.Errorf("empty document")
 	}
-	var m map[string]any
-	if err := json.Unmarshal(doc, &m); err != nil {
-		return docRLSFields{}, err
-	}
 	var f docRLSFields
-	if v, ok := m[tenantField].(string); ok {
-		f.tenantID = v
-	}
-	if v, ok := m[repoField].(string); ok {
-		f.repo = v
-	}
-	if v, ok := m[namespaceField].(string); ok {
-		f.namespace = v
+	var scratch []byte
+	err := jsoncodec.DecodeObjectStrict(doc, func(key, value []byte, dt jsonparser.ValueType) error {
+		if dt != jsonparser.String {
+			return nil
+		}
+		switch string(key) {
+		case tenantField:
+			v, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			f.tenantID = v
+		case repoField:
+			v, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			f.repo = v
+		case namespaceField:
+			v, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			f.namespace = v
+		}
+		return nil
+	})
+	if err != nil {
+		return docRLSFields{}, err
 	}
 	return f, nil
 }
