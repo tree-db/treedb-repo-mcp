@@ -462,7 +462,8 @@ function createViewInstance() {
     // Repo is a scope, not a filter: the server's summary already follows it.
     const filtered = Boolean(kbFilters.kind || kbFilters.tier || kbFilters.verification
       || kbFilters.staleOnly || String(ctxRef.state?.search || '').trim());
-    ctxRef.ui.setSearchSummary(visible.length, memoryTotal(rows, kbData?.summary, filtered), 'memories');
+    const total = memoryTotal(rows, kbData?.summary, filtered);
+    ctxRef.ui.setSearchSummary(visible.length, total, 'memories');
 
     const tbody = el('tbody');
     for (const m of visible) {
@@ -665,7 +666,12 @@ function createViewInstance() {
       renderKBTable();
     });
 
-    clearAndAppend(dom.kbBody, tableWrap, pag);
+    // The request is capped, so say when more entries exist than can be shown here.
+    const capNote = total !== rows.length
+      ? el('div', { class: 'pagination-bar muted text-xs' },
+        `Loaded the first ${rows.length} of ${total} memories. Search or filter to find the rest.`)
+      : null;
+    clearAndAppend(dom.kbBody, tableWrap, pag, capNote);
   }
 
   function renderLogCounts(counts) {

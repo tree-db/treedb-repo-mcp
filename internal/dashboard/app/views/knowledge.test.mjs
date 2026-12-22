@@ -973,6 +973,7 @@ test('Knowledge count uses the real total and marks a capped, filtered list', as
   await knowledgeView.mount(ctx);
   await knowledgeView.refresh(ctx);
   assert.deepEqual(calls.setSearchSummary.at(-1), { shown: 25, total: 255, unit: 'memories' });
+  assert.match(root.querySelector('#memoryPanel').textContent, /Loaded the first 200 of 255 memories/);
 
   root.querySelector('[data-kb-filter="stale"]').click();
   await new Promise((resolve) => setTimeout(resolve, 0));
