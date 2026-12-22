@@ -103,11 +103,11 @@ function registerDisposer(fn) {
 function flushDisposers() {
   if (!state) return;
   // Blur whatever is focused inside bodyEl before removing focusout listeners, so
-  // shell editPauseDepth decrements cleanly. A form's buttons count too. A table's
-  // scroll area is never in a form, and keeps its focus across the redraw.
+  // shell editPauseDepth decrements cleanly. A form's buttons count too. The tables
+  // are never in a form, and the redraw gives their focus back.
   try {
     const active = typeof document !== 'undefined' ? document.activeElement : null;
-    if (active && !active.classList?.contains('table-wrap') && state.bodyEl && state.bodyEl.contains?.(active) && typeof active.blur === 'function') {
+    if (active && !active.closest?.('.table-wrap') && state.bodyEl && state.bodyEl.contains?.(active) && typeof active.blur === 'function') {
       active.blur();
     }
   } catch {}
