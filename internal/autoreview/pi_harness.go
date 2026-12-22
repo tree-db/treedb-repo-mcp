@@ -1132,6 +1132,7 @@ func IsRetryableInfraError(err error) bool {
 		return true
 	}
 	for _, needle := range []string{
+		"couldn't find remote ref refs/pull/",
 		"retryable runner error",
 		"mcp tools unavailable",
 		"failed closed",
