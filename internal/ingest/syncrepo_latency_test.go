@@ -237,6 +237,87 @@ func TestSyncRepo_CommitsSyncStateBeforeReachRebuildAndSelfHeals(t *testing.T) {
 	}
 }
 
+func TestSyncRepo_DocDeleteAndTrailingCommentEditSkipReachRebuild(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@example.com")
+
+	corePath := filepath.Join(repoDir, "core.go")
+	docPath := filepath.Join(repoDir, "notes.md")
+	if err := os.WriteFile(corePath, []byte("package core\n\nfunc Target() {}\nfunc CallerA() { Target() }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(docPath, []byte("# Notes\n\nDocs only.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "initial")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.GitHubRepo = "tree-db/syncrepo-reach-skip-test"
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+
+	rebuilt := 0
+	testBeforeRepoReachRebuild = func() {
+		rebuilt++
+	}
+	defer func() { testBeforeRepoReachRebuild = nil }()
+
+	// 1. Delete markdown doc: zero code-graph edges touched -> must skip rebuild.
+	if err := os.Remove(docPath); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "-A")
+	runGit("commit", "-m", "delete doc")
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("doc-delete SyncRepo: %v", err)
+	}
+	if rebuilt != 0 {
+		t.Fatalf("expected 0 reach rebuilds on doc-only delete, got %d", rebuilt)
+	}
+
+	// 2. Append trailing comment to core.go: edges byte-identical -> must skip rebuild.
+	if err := os.WriteFile(corePath, []byte("package core\n\nfunc Target() {}\nfunc CallerA() { Target() }\n// trailing comment\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "trailing comment")
+	if _, err := SyncRepo(ctx, st, RepoSyncOptions{SkipEmbeddings: true}); err != nil {
+		t.Fatalf("comment-edit SyncRepo: %v", err)
+	}
+	if rebuilt != 0 {
+		t.Fatalf("expected 0 reach rebuilds on trailing comment edit, got %d", rebuilt)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected reach index still valid after doc delete + comment edit")
+	}
+}
+
 func TestSyncRepo_ZeroDeltaNoOpVectorPolicyCacheInvalidation(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()

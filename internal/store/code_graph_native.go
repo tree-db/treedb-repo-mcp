@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -36,11 +37,19 @@ const (
 	// time or storage.
 	DefaultCodeGraphReachCap      = 512
 	defaultReachFrontierCap       = 40
-	reachBuildBatchSize           = 512
+	reachBuildBatchSize           = 1024
+	reachBuildFlushBytes          = 4 << 20
 	reachEdgeCacheMaxBytes        = 32 << 20
 	reachEdgeCacheMaxEntries      = 16384
 	reachEdgeCacheMaxEdgesPerPart = 2048
+	reachNoOpCheckMaxItems        = 2048
 )
+
+// reachTransientGraphBudget caps the transient pointer-free arena used during
+// a single RebuildCodeGraphReachIndex call (discarded on return). Repos
+// exceeding this budget fall back seamlessly to the streaming bounded-LRU
+// builder.
+var reachTransientGraphBudget int64 = 192 << 20
 
 var (
 	nativeCGMetaDocID      = []byte{'m', nativeCGSep, 'r', 'e', 'a', 'd', 'y'}
@@ -196,9 +205,9 @@ func nativeReadRetryBackoff(attempt int) time.Duration {
 	return time.Duration(1<<min(attempt, 4)) * time.Millisecond
 }
 
-func getIntoWithRetry(col *collections.Collection, id []byte) ([]byte, bool, error) {
+func getIntoWithRetryBuf(col *collections.Collection, id, dst []byte) ([]byte, bool, error) {
 	for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
-		doc, found, err := col.GetInto(id, nil)
+		doc, found, err := col.GetInto(id, dst[:0])
 		if err != nil && isTransientNativeScanErr(err) && attempt+1 < maxNativeReadRetryAttempts {
 			time.Sleep(nativeReadRetryBackoff(attempt))
 			continue
@@ -206,6 +215,10 @@ func getIntoWithRetry(col *collections.Collection, id []byte) ([]byte, bool, err
 		return doc, found, err
 	}
 	return nil, false, nil
+}
+
+func getIntoWithRetry(col *collections.Collection, id []byte) ([]byte, bool, error) {
+	return getIntoWithRetryBuf(col, id, nil)
 }
 
 // wrapBSONBinary wraps raw binary payload in a minimal 13-byte standard BSON
@@ -686,6 +699,46 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 
 	s.codeGraphMu.Lock()
 	defer s.codeGraphMu.Unlock()
+
+	oldIDs, err := s.collectNativeParentOwnedIDs(cleanupParents)
+	if err != nil {
+		return err
+	}
+	if len(items) == 0 && len(oldIDs) == 0 {
+		// Nothing existed for these parents and nothing is being written (e.g.
+		// deleting markdown/doc files or re-indexing edge-free files). Leave
+		// the precomputed reach index untouched.
+		return nil
+	}
+	var oldIDSet map[string]struct{}
+	if len(oldIDs) > 0 {
+		oldIDSet = make(map[string]struct{}, len(oldIDs))
+		for _, id := range oldIDs {
+			oldIDSet[string(id)] = struct{}{}
+		}
+	}
+	if len(items) > 0 && len(oldIDSet) == len(items) && len(items) <= reachNoOpCheckMaxItems {
+		allSame := true
+		var readBuf []byte
+		for _, it := range items {
+			if _, existed := oldIDSet[string(it.id)]; !existed {
+				allSame = false
+				break
+			}
+			existing, found, gErr := getIntoWithRetryBuf(s.CodeGraphAdj, it.id, readBuf)
+			if gErr != nil || !found || !bytes.Equal(existing, it.doc) {
+				allSame = false
+				break
+			}
+			readBuf = existing
+		}
+		if allSame {
+			// Comment/whitespace/doc-only edit with byte-identical call-graph
+			// records: preserve the precomputed reach index without rewriting.
+			return nil
+		}
+	}
+
 	s.nativeReachGen.Add(1)
 
 	// Invalidate precomputed reach index readiness BEFORE mutating adjacency
@@ -696,18 +749,6 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 	} else if found {
 		if _, err := s.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
 			return fmt.Errorf("invalidate native reach readiness marker: %w", err)
-		}
-	}
-
-	oldIDs, err := s.collectNativeParentOwnedIDs(cleanupParents)
-	if err != nil {
-		return err
-	}
-	var oldIDSet map[string]struct{}
-	if len(oldIDs) > 0 {
-		oldIDSet = make(map[string]struct{}, len(oldIDs))
-		for _, id := range oldIDs {
-			oldIDSet[string(id)] = struct{}{}
 		}
 	}
 
@@ -2023,7 +2064,13 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 
 	// Step 1: Hide and purge any stale reach records before streaming fresh
 	// batches so readers never observe partial or stale reach entries.
+	// Recheck ctx.Err() after acquiring both locks so a rebuild canceled while
+	// queued behind another rebuild never wipes a freshly published index.
 	s.codeGraphMu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.codeGraphMu.Unlock()
+		return stats, err
+	}
 	startGen := s.nativeReachGen.Load()
 	if err := s.deleteAllReachRecordsLocked(); err != nil {
 		s.codeGraphMu.Unlock()
@@ -2041,117 +2088,211 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 	}
 	spans := make([]kvSpan, 0, reachBuildBatchSize)
 	idSlab := make([]byte, 0, reachBuildBatchSize*24)
-	docSlab := make([]byte, 0, reachBuildBatchSize*256)
+	docSlab := make([]byte, 0, reachBuildFlushBytes)
 	var payloadScratch []byte
-	edgeCache := newReachEdgeCache(reachEdgeCacheMaxBytes, reachEdgeCacheMaxEntries)
 
-	cursor := []byte{'r', nativeCGSepPrev}
-	for {
+	flushBatch := func() error {
+		if len(spans) == 0 {
+			return nil
+		}
+		items := make([]kvDoc, len(spans))
+		for i, sp := range spans {
+			items[i] = kvDoc{
+				id:  idSlab[sp.idOff : sp.idOff+sp.idLen : sp.idOff+sp.idLen],
+				doc: docSlab[sp.docOff : sp.docOff+sp.docLen : sp.docOff+sp.docLen],
+			}
+		}
+		sort.Slice(items, func(i, j int) bool {
+			return bytes.Compare(items[i].id, items[j].id) < 0
+		})
+		ids := make([][]byte, len(items))
+		docs := make([][]byte, len(items))
+		for i, it := range items {
+			ids[i] = it.id
+			docs[i] = it.doc
+		}
+
+		s.codeGraphMu.Lock()
 		if err := ctx.Err(); err != nil {
-			return stats, err
+			s.codeGraphMu.Unlock()
+			return err
 		}
-		// Step 2: Discover the next bounded batch of distinct callees in a
-		// single sequential zero-copy scan (preloading their hop-1 partitions
-		// into the bounded transient LRU cache) and build depth-1/2/3 reach
-		// records under RLock.
-		s.codeGraphMu.RLock()
 		if s.nativeReachGen.Load() != startGen {
-			s.codeGraphMu.RUnlock()
-			return NativeReachStats{}, nil
+			s.codeGraphMu.Unlock()
+			return errReachBuildAborted
 		}
-		batchSeeds, nextCursor, discErr := s.discoverNextCalleeBatchLocked(cursor, reachBuildBatchSize, edgeCache)
-		if discErr != nil {
-			s.codeGraphMu.RUnlock()
-			return stats, fmt.Errorf("scan native code graph reverse edges: %w", discErr)
+		insErr := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(ids, docs)
+		s.codeGraphMu.Unlock()
+		if insErr != nil {
+			return fmt.Errorf("insert native reach records: %w", insErr)
 		}
-		if len(batchSeeds) == 0 {
-			s.codeGraphMu.RUnlock()
-			break
-		}
-		cursor = nextCursor
-
 		spans = spans[:0]
 		idSlab = idSlab[:0]
 		docSlab = docSlab[:0]
-
-		var buildErr error
-		for _, seedLower := range batchSeeds {
-			if err := ctx.Err(); err != nil {
-				buildErr = err
-				break
-			}
-			rec, err := s.computeSeedReachLocked(seedLower, maxEntriesPerSymbol, edgeCache)
-			if err != nil {
-				buildErr = err
-				break
-			}
-			if len(rec.D1) == 0 && len(rec.D2) == 0 && len(rec.D3) == 0 && !rec.Truncated {
-				continue
-			}
-			stats.SymbolsIndexed++
-			stats.EntriesD1 += len(rec.D1)
-			stats.EntriesD2 += len(rec.D2)
-			stats.EntriesD3 += len(rec.D3)
-			if rec.Truncated {
-				stats.TruncatedSymbols++
-			}
-
-			idOff := len(idSlab)
-			idSlab = appendNativeReachID(idSlab, seedLower)
-			idLen := len(idSlab) - idOff
-			payloadScratch = encodeNativeReachRecord(payloadScratch, rec)
-			docOff := len(docSlab)
-			docSlab = appendWrappedBSONBinary(docSlab, payloadScratch)
-			docLen := len(docSlab) - docOff
-			spans = append(spans, kvSpan{idOff: idOff, idLen: idLen, docOff: docOff, docLen: docLen})
-		}
-		s.codeGraphMu.RUnlock()
-		if buildErr != nil {
-			return stats, fmt.Errorf("build native reach records: %w", buildErr)
-		}
-
-		// Step 3: Flush this bounded batch of reach records to TreeDB.
-		if len(spans) > 0 {
-			items := make([]kvDoc, len(spans))
-			for i, sp := range spans {
-				items[i] = kvDoc{
-					id:  idSlab[sp.idOff : sp.idOff+sp.idLen : sp.idOff+sp.idLen],
-					doc: docSlab[sp.docOff : sp.docOff+sp.docLen : sp.docOff+sp.docLen],
-				}
-			}
-			sort.Slice(items, func(i, j int) bool {
-				return bytes.Compare(items[i].id, items[j].id) < 0
-			})
-			ids := make([][]byte, len(items))
-			docs := make([][]byte, len(items))
-			for i, it := range items {
-				ids[i] = it.id
-				docs[i] = it.doc
-			}
-
-			s.codeGraphMu.Lock()
-			if s.nativeReachGen.Load() != startGen {
-				s.codeGraphMu.Unlock()
-				return NativeReachStats{}, nil
-			}
-			insErr := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(ids, docs)
-			s.codeGraphMu.Unlock()
-			if insErr != nil {
-				return stats, fmt.Errorf("insert native reach records: %w", insErr)
-			}
-		}
-
-		if cap(docSlab) > 4*1024*1024 {
-			docSlab = make([]byte, 0, reachBuildBatchSize*256)
+		if cap(docSlab) > reachBuildFlushBytes*2 {
+			docSlab = make([]byte, 0, reachBuildFlushBytes)
 		}
 		if cap(payloadScratch) > 1*1024*1024 {
 			payloadScratch = nil
 		}
+		return nil
 	}
 
-	// Step 4: Publish readiness marker atomically; abort if edges mutated concurrently.
+	// Fast path: load the entire reverse adjacency graph in bounded pages into
+	// a strictly bounded pointer-free transient arena (discarded immediately on
+	// return). Releasing codeGraphMu between pages and before finalization/BFS
+	// keeps writer stalls bounded.
+	arena, withinBudget, arenaErr := s.scanCompactReachArena(ctx, reachTransientGraphBudget, startGen)
+	if errors.Is(arenaErr, errReachBuildAborted) {
+		return NativeReachStats{}, nil
+	}
+	if arenaErr != nil {
+		if errors.Is(arenaErr, context.Canceled) || errors.Is(arenaErr, context.DeadlineExceeded) {
+			return stats, arenaErr
+		}
+		return stats, fmt.Errorf("scan native code graph reverse edges: %w", arenaErr)
+	}
+	if withinBudget && arena != nil {
+		if !arena.finalize(reachTransientGraphBudget) {
+			withinBudget = false
+			arena = nil
+		}
+	}
+	if withinBudget && arena != nil {
+		buildErr := arena.buildAll(ctx, maxEntriesPerSymbol, func(seedLower string, rec NativeReachRecord, tiers [3][]compactPickedEdge) error {
+			stats.SymbolsIndexed++
+			stats.EntriesD1 += len(tiers[0])
+			stats.EntriesD2 += len(tiers[1])
+			stats.EntriesD3 += len(tiers[2])
+			if rec.Truncated {
+				stats.TruncatedSymbols++
+			}
+			idOff := len(idSlab)
+			idSlab = appendNativeReachID(idSlab, seedLower)
+			idLen := len(idSlab) - idOff
+			payloadScratch = arena.encodeCompactReachRecord(payloadScratch, rec.Truncated, rec.TruncatedDepth, tiers)
+			docOff := len(docSlab)
+			docSlab = appendWrappedBSONBinary(docSlab, payloadScratch)
+			docLen := len(docSlab) - docOff
+			spans = append(spans, kvSpan{idOff: idOff, idLen: idLen, docOff: docOff, docLen: docLen})
+			if len(spans) >= reachBuildBatchSize || len(docSlab) >= reachBuildFlushBytes {
+				return flushBatch()
+			}
+			return nil
+		})
+		arena = nil // release immediately before final flush/marker
+		if errors.Is(buildErr, errReachBuildAborted) {
+			return NativeReachStats{}, nil
+		}
+		if buildErr != nil {
+			if errors.Is(buildErr, context.Canceled) || errors.Is(buildErr, context.DeadlineExceeded) {
+				return stats, buildErr
+			}
+			return stats, buildErr
+		}
+		if err := flushBatch(); err != nil {
+			if errors.Is(err, errReachBuildAborted) {
+				return NativeReachStats{}, nil
+			}
+			return stats, err
+		}
+	} else {
+		arena = nil
+		edgeCache := newReachEdgeCache(reachEdgeCacheMaxBytes, reachEdgeCacheMaxEntries)
+		cursor := []byte{'r', nativeCGSepPrev}
+		var pendingSeeds []string
+		for {
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+			// Step 2: Discover the next bounded batch of distinct callees in a
+			// single sequential zero-copy scan (preloading their hop-1 partitions
+			// into the bounded transient LRU cache) and build depth-1/2/3 reach
+			// records under RLock. When a batch hits reachBuildFlushBytes mid-way,
+			// keep the remaining discovered seeds so the next iteration resumes
+			// without re-scanning or re-decoding the same reverse-adjacency records.
+			s.codeGraphMu.RLock()
+			if s.nativeReachGen.Load() != startGen {
+				s.codeGraphMu.RUnlock()
+				return NativeReachStats{}, nil
+			}
+			if len(pendingSeeds) == 0 {
+				batchSeeds, nextCursor, discErr := s.discoverNextCalleeBatchLocked(cursor, reachBuildBatchSize, edgeCache)
+				if discErr != nil {
+					s.codeGraphMu.RUnlock()
+					return stats, fmt.Errorf("scan native code graph reverse edges: %w", discErr)
+				}
+				if len(batchSeeds) == 0 {
+					s.codeGraphMu.RUnlock()
+					break
+				}
+				pendingSeeds = batchSeeds
+				cursor = nextCursor
+			}
+
+			spans = spans[:0]
+			idSlab = idSlab[:0]
+			docSlab = docSlab[:0]
+
+			var buildErr error
+			consumed := 0
+			for i, seedLower := range pendingSeeds {
+				if err := ctx.Err(); err != nil {
+					buildErr = err
+					break
+				}
+				rec, err := s.computeSeedReachLocked(seedLower, maxEntriesPerSymbol, edgeCache)
+				if err != nil {
+					buildErr = err
+					break
+				}
+				consumed = i + 1
+				if len(rec.D1) == 0 && len(rec.D2) == 0 && len(rec.D3) == 0 && !rec.Truncated {
+					continue
+				}
+				stats.SymbolsIndexed++
+				stats.EntriesD1 += len(rec.D1)
+				stats.EntriesD2 += len(rec.D2)
+				stats.EntriesD3 += len(rec.D3)
+				if rec.Truncated {
+					stats.TruncatedSymbols++
+				}
+
+				idOff := len(idSlab)
+				idSlab = appendNativeReachID(idSlab, seedLower)
+				idLen := len(idSlab) - idOff
+				payloadScratch = encodeNativeReachRecord(payloadScratch, rec)
+				docOff := len(docSlab)
+				docSlab = appendWrappedBSONBinary(docSlab, payloadScratch)
+				docLen := len(docSlab) - docOff
+				spans = append(spans, kvSpan{idOff: idOff, idLen: idLen, docOff: docOff, docLen: docLen})
+				if i+1 < len(pendingSeeds) && len(docSlab) >= reachBuildFlushBytes {
+					break
+				}
+			}
+			pendingSeeds = pendingSeeds[consumed:]
+			s.codeGraphMu.RUnlock()
+			if buildErr != nil {
+				return stats, fmt.Errorf("build native reach records: %w", buildErr)
+			}
+
+			// Step 3: Flush this bounded batch of reach records to TreeDB.
+			if err := flushBatch(); err != nil {
+				if errors.Is(err, errReachBuildAborted) {
+					return NativeReachStats{}, nil
+				}
+				return stats, err
+			}
+		}
+	}
+
+	// Step 4: Publish readiness marker atomically; abort if edges mutated concurrently
+	// or if ctx was canceled while waiting for the write lock.
 	s.codeGraphMu.Lock()
 	defer s.codeGraphMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
 	if s.nativeReachGen.Load() != startGen {
 		return NativeReachStats{}, nil
 	}
@@ -2161,4 +2302,1035 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 		return stats, fmt.Errorf("write native reach readiness marker: %w", err)
 	}
 	return stats, nil
+}
+
+var errReachBuildAborted = errors.New("native reach build aborted by concurrent edge mutation")
+
+type reachStrSpan struct {
+	off uint32
+	len uint32
+}
+
+type compactReachStrPool struct {
+	buf          []byte
+	spans        []reachStrSpan
+	lowerID      []uint32
+	isASCII      []bool
+	byStr        map[string]uint32
+	keyBytes     int64
+	lowerScratch []byte
+}
+
+func newCompactReachStrPool(initStrings int) *compactReachStrPool {
+	p := &compactReachStrPool{
+		buf:     make([]byte, 0, initStrings*12),
+		spans:   make([]reachStrSpan, 1, initStrings+1),
+		lowerID: make([]uint32, 1, initStrings+1),
+		isASCII: make([]bool, 1, initStrings+1),
+		byStr:   make(map[string]uint32, initStrings),
+	}
+	p.isASCII[0] = true
+	return p
+}
+
+func isAllASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if c >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *compactReachStrPool) internBytes(b []byte, withLower bool) uint32 {
+	if len(b) == 0 {
+		return 0
+	}
+	if id, ok := p.byStr[string(b)]; ok {
+		if withLower && p.lowerID[id] == 0 {
+			p.lowerID[id] = p.computeLowerID(id, b)
+		}
+		return id
+	}
+	off := uint32(len(p.buf))
+	p.buf = append(p.buf, b...)
+	id := uint32(len(p.spans))
+	p.spans = append(p.spans, reachStrSpan{off: off, len: uint32(len(b))})
+	p.lowerID = append(p.lowerID, 0)
+	ascii := isAllASCIIBytes(b)
+	p.isASCII = append(p.isASCII, ascii)
+	s := string(p.buf[off : off+uint32(len(b))])
+	p.byStr[s] = id
+	p.keyBytes += int64(len(s))
+	if withLower {
+		p.lowerID[id] = p.computeLowerID(id, b)
+	}
+	return id
+}
+
+func (p *compactReachStrPool) computeLowerID(id uint32, b []byte) uint32 {
+	if p.isASCII[id] {
+		hasUpper := false
+		for _, c := range b {
+			if c >= 'A' && c <= 'Z' {
+				hasUpper = true
+				break
+			}
+		}
+		if !hasUpper {
+			return id
+		}
+		p.lowerScratch = append(p.lowerScratch[:0], b...)
+		for i, c := range p.lowerScratch {
+			if c >= 'A' && c <= 'Z' {
+				p.lowerScratch[i] = c + ('a' - 'A')
+			}
+		}
+		low := p.internBytes(p.lowerScratch, false)
+		p.lowerID[low] = low
+		return low
+	}
+	lowBytes := []byte(strings.ToLower(string(b)))
+	low := p.internBytes(lowBytes, false)
+	p.lowerID[low] = low
+	return low
+}
+
+func (p *compactReachStrPool) bytes(id uint32) []byte {
+	if id == 0 {
+		return nil
+	}
+	sp := p.spans[id]
+	return p.buf[sp.off : sp.off+sp.len]
+}
+
+func (p *compactReachStrPool) str(id uint32) string {
+	if id == 0 {
+		return ""
+	}
+	sp := p.spans[id]
+	return string(p.buf[sp.off : sp.off+sp.len])
+}
+
+func (p *compactReachStrPool) dropMaps() {
+	p.byStr = nil
+	p.keyBytes = 0
+	p.lowerScratch = nil
+}
+
+func projectedSliceGrowth(curLen, curCap, elemSize, add int) int64 {
+	need := curLen + add
+	if need <= curCap {
+		return 0
+	}
+	nextCap := curCap * 2
+	if nextCap < need {
+		nextCap = need
+	}
+	// Charge the full replacement allocation because the old and new backing
+	// arrays coexist while append copies elements.
+	return int64(nextCap) * int64(elemSize)
+}
+
+type strPoolPending struct {
+	b         []byte
+	withLower bool
+}
+
+// projectedCombinedGrowth computes the worst-case allocation growth of
+// inserting all pending fields into this shared pool before mutating it,
+// including copied map key bytes and distinct lowercase variants.
+func (p *compactReachStrPool) projectedCombinedGrowth(fields ...strPoolPending) int64 {
+	var addBytes int
+	var addEntries int
+	var addKeyBytes int64
+	for i, f := range fields {
+		if len(f.b) == 0 {
+			continue
+		}
+		dup := false
+		for j := 0; j < i; j++ {
+			if bytes.Equal(fields[j].b, f.b) {
+				dup = true
+				break
+			}
+		}
+		if id, ok := p.byStr[string(f.b)]; ok {
+			if f.withLower && p.lowerID[id] == 0 {
+				lowMax := len(f.b) * 2
+				addBytes += lowMax
+				addKeyBytes += int64(lowMax)
+				addEntries++
+			}
+			continue
+		}
+		if !dup {
+			addBytes += len(f.b)
+			addKeyBytes += int64(len(f.b))
+			addEntries++
+		}
+		if f.withLower {
+			lowMax := len(f.b) * 2
+			addBytes += lowMax
+			addKeyBytes += int64(lowMax)
+			addEntries++
+		}
+	}
+	if addBytes == 0 && addEntries == 0 {
+		return 0
+	}
+	return projectedSliceGrowth(len(p.buf), cap(p.buf), 1, addBytes) +
+		projectedSliceGrowth(len(p.spans), cap(p.spans), 8, addEntries) +
+		projectedSliceGrowth(len(p.lowerID), cap(p.lowerID), 4, addEntries) +
+		projectedSliceGrowth(len(p.isASCII), cap(p.isASCII), 1, addEntries) +
+		addKeyBytes + int64(addEntries)*48
+}
+
+func (p *compactReachStrPool) projectedGrowth(b []byte, withLower bool) int64 {
+	return p.projectedCombinedGrowth(strPoolPending{b: b, withLower: withLower})
+}
+
+func (p *compactReachStrPool) approxBytes() int64 {
+	return int64(cap(p.buf)) +
+		int64(cap(p.spans))*8 +
+		int64(cap(p.lowerID))*4 +
+		int64(cap(p.isASCII)) +
+		p.keyBytes +
+		int64(len(p.byStr))*48
+}
+
+type compactReachSnipPool struct {
+	buf      []byte
+	spans    []reachStrSpan
+	byStr    map[string]uint32
+	keyBytes int64
+}
+
+func newCompactReachSnipPool(initSnips int) *compactReachSnipPool {
+	return &compactReachSnipPool{
+		buf:   make([]byte, 0, initSnips*32),
+		spans: make([]reachStrSpan, 1, initSnips+1),
+		byStr: make(map[string]uint32, initSnips),
+	}
+}
+
+func (p *compactReachSnipPool) internBytes(b []byte) uint32 {
+	if len(b) == 0 {
+		return 0
+	}
+	if id, ok := p.byStr[string(b)]; ok {
+		return id
+	}
+	off := uint32(len(p.buf))
+	p.buf = append(p.buf, b...)
+	id := uint32(len(p.spans))
+	p.spans = append(p.spans, reachStrSpan{off: off, len: uint32(len(b))})
+	s := string(p.buf[off : off+uint32(len(b))])
+	p.byStr[s] = id
+	p.keyBytes += int64(len(s))
+	return id
+}
+
+func (p *compactReachSnipPool) bytes(id uint32) []byte {
+	if id == 0 {
+		return nil
+	}
+	sp := p.spans[id]
+	return p.buf[sp.off : sp.off+sp.len]
+}
+
+func (p *compactReachSnipPool) dropMaps() {
+	p.byStr = nil
+	p.keyBytes = 0
+}
+
+func (p *compactReachSnipPool) projectedGrowth(b []byte) int64 {
+	if len(b) == 0 {
+		return 0
+	}
+	if _, ok := p.byStr[string(b)]; ok {
+		return 0
+	}
+	return projectedSliceGrowth(len(p.buf), cap(p.buf), 1, len(b)) +
+		projectedSliceGrowth(len(p.spans), cap(p.spans), 8, 1) +
+		int64(len(b)) + 48
+}
+
+func (p *compactReachSnipPool) approxBytes() int64 {
+	return int64(cap(p.buf)) +
+		int64(cap(p.spans))*8 +
+		p.keyBytes +
+		int64(len(p.byStr))*48
+}
+
+// compactReachEdge is a 40-byte pointer-free edge record stored in a single
+// contiguous transient slice during RebuildCodeGraphReachIndex.
+type compactReachEdge struct {
+	callerNameID    uint32
+	callerQualID    uint32
+	calleeNameID    uint32
+	calleeQualID    uint32
+	pathID          uint32 // remapped to lexicographic path rank after scan
+	callerStartLine int32
+	callerEndLine   int32
+	line            int32
+	snipID          uint32
+	langID          uint16
+	kindID          uint16
+}
+
+type compactReachCallee struct {
+	calleeStrID uint32
+	p0Start     uint32
+	p0End       uint32
+	p1Start     uint32
+	p1End       uint32
+	p0FirstQual uint32
+	p1FirstQual uint32
+	p0MultiQual bool
+	p1MultiQual bool
+}
+
+type compactPickedEdge struct {
+	edgeIdx uint32
+	isTest  bool
+}
+
+type compactReachArena struct {
+	strPool         *compactReachStrPool
+	pathPool        *compactReachStrPool
+	smallPool       *compactReachStrPool // langs and caller kinds
+	snipPool        *compactReachSnipPool
+	edges           []compactReachEdge
+	callees         []compactReachCallee
+	pathByRank      []string
+	calleeByLowerID map[uint32]uint32
+}
+
+func (a *compactReachArena) approxBytes() int64 {
+	return a.strPool.approxBytes() +
+		a.pathPool.approxBytes() +
+		a.smallPool.approxBytes() +
+		a.snipPool.approxBytes() +
+		int64(cap(a.edges))*40 +
+		int64(cap(a.callees))*32
+}
+
+func readUvarintBytes(src []byte, pos int) ([]byte, int, error) {
+	n, read := binary.Uvarint(src[pos:])
+	if read <= 0 {
+		return nil, pos, errors.New("corrupt uvarint string length")
+	}
+	pos += read
+	if n > uint64(len(src)-pos) {
+		return nil, pos, errors.New("truncated uvarint string")
+	}
+	end := pos + int(n)
+	return src[pos:end], end, nil
+}
+
+func (a *compactReachArena) eqLowerIDs(idA, idB uint32) bool {
+	if idA == idB {
+		return true
+	}
+	if a.strPool.isASCII[idA] && a.strPool.isASCII[idB] {
+		return a.strPool.lowerID[idA] == a.strPool.lowerID[idB]
+	}
+	return strings.EqualFold(a.strPool.str(idA), a.strPool.str(idB))
+}
+
+func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCallee *compactReachCallee, budget int64) bool {
+	if len(raw) < 2 || raw[0] != nativeCGVersion {
+		return true
+	}
+	pos := 2
+	langB, pos, err := readUvarintBytes(raw, pos)
+	if err != nil {
+		return true
+	}
+	pathB, pos, err := readUvarintBytes(raw, pos)
+	if err != nil {
+		return true
+	}
+	_, pos, err = readUvarintBytes(raw, pos) // topDir unused in reach records
+	if err != nil {
+		return true
+	}
+	count, read := binary.Uvarint(raw[pos:])
+	if read <= 0 {
+		return true
+	}
+	pos += read
+
+	if a.approxBytes()+a.smallPool.projectedGrowth(langB, false)+a.pathPool.projectedGrowth(pathB, false) > budget {
+		return false
+	}
+	langID32 := a.smallPool.internBytes(langB, false)
+	if langID32 > math.MaxUint16 {
+		return false
+	}
+	langID := uint16(langID32)
+	pathID := a.pathPool.internBytes(pathB, false)
+
+	for i := uint64(0); i < count; i++ {
+		if len(raw)-pos < 12 {
+			return true
+		}
+		cStart := int32(binary.LittleEndian.Uint32(raw[pos : pos+4]))
+		cEnd := int32(binary.LittleEndian.Uint32(raw[pos+4 : pos+8]))
+		line := int32(binary.LittleEndian.Uint32(raw[pos+8 : pos+12]))
+		pos += 12
+		cnB, p, err := readUvarintBytes(raw, pos)
+		if err != nil {
+			return true
+		}
+		cqB, p, err := readUvarintBytes(raw, p)
+		if err != nil {
+			return true
+		}
+		ckB, p, err := readUvarintBytes(raw, p)
+		if err != nil {
+			return true
+		}
+		enB, p, err := readUvarintBytes(raw, p)
+		if err != nil {
+			return true
+		}
+		eqB, p, err := readUvarintBytes(raw, p)
+		if err != nil {
+			return true
+		}
+		snB, p, err := readUvarintBytes(raw, p)
+		if err != nil {
+			return true
+		}
+		pos = p
+
+		// Enforce the transient budget BEFORE growing any pool or edge slice,
+		// projecting combined growth across all fields that share strPool.
+		projected := a.smallPool.projectedGrowth(ckB, false) +
+			a.strPool.projectedCombinedGrowth(
+				strPoolPending{b: cnB, withLower: true},
+				strPoolPending{b: cqB, withLower: true},
+				strPoolPending{b: enB, withLower: len(eqB) == 0},
+				strPoolPending{b: eqB, withLower: true},
+			) +
+			a.snipPool.projectedGrowth(snB) +
+			projectedSliceGrowth(len(a.edges), cap(a.edges), 40, 1)
+		if a.approxBytes()+projected > budget {
+			return false
+		}
+
+		kindID32 := a.smallPool.internBytes(ckB, false)
+		if kindID32 > math.MaxUint16 {
+			return false
+		}
+		cnID := a.strPool.internBytes(cnB, true)
+		cqID := cnID
+		if len(cqB) > 0 {
+			cqID = a.strPool.internBytes(cqB, true)
+		}
+		enID := a.strPool.internBytes(enB, len(eqB) == 0)
+		eqID := enID
+		if len(eqB) > 0 {
+			eqID = a.strPool.internBytes(eqB, true)
+		}
+		snipID := a.snipPool.internBytes(snB)
+
+		// Match exact-match ranking's fold-equivalence rule (not raw lowerID)
+		// so non-ASCII pairs like "pkg.İ" vs "pkg.i" that share a ToLower ID
+		// still run exact-before-bare ordering.
+		if isTest == '0' {
+			if curCallee.p0Start == curCallee.p0End {
+				curCallee.p0FirstQual = eqID
+			} else if !curCallee.p0MultiQual && !a.eqLowerIDs(eqID, curCallee.p0FirstQual) {
+				curCallee.p0MultiQual = true
+			}
+		} else {
+			if curCallee.p1Start == curCallee.p1End {
+				curCallee.p1FirstQual = eqID
+			} else if !curCallee.p1MultiQual && !a.eqLowerIDs(eqID, curCallee.p1FirstQual) {
+				curCallee.p1MultiQual = true
+			}
+		}
+		if len(a.edges) >= math.MaxUint32 {
+			return false
+		}
+		a.edges = append(a.edges, compactReachEdge{
+			callerNameID:    cnID,
+			callerQualID:    cqID,
+			calleeNameID:    enID,
+			calleeQualID:    eqID,
+			pathID:          pathID,
+			callerStartLine: cStart,
+			callerEndLine:   cEnd,
+			line:            line,
+			snipID:          snipID,
+			langID:          langID,
+			kindID:          uint16(kindID32),
+		})
+		if isTest == '0' {
+			curCallee.p0End = uint32(len(a.edges))
+		} else {
+			curCallee.p1End = uint32(len(a.edges))
+		}
+	}
+	return true
+}
+
+func (s *Store) scanCompactReachArena(ctx context.Context, budget int64, startGen uint64) (*compactReachArena, bool, error) {
+	if budget <= 0 {
+		return nil, false, nil
+	}
+	const arenaScanPageSize = 4096
+	revPrefix := []byte{'r', nativeCGSep}
+	cursor := []byte{'r', nativeCGSepPrev}
+
+	initStr := min(16384, max(16, int(budget/(1<<10))))
+	initPath := min(2048, max(8, int(budget/(8<<10))))
+	initSmall := min(64, max(8, int(budget/(64<<10))))
+	initSnip := min(16384, max(16, int(budget/(2<<10))))
+	initEdges := min(16384, max(16, int(budget/(2<<10))))
+	initCallees := min(4096, max(16, int(budget/(8<<10))))
+
+	a := &compactReachArena{
+		strPool:   newCompactReachStrPool(initStr),
+		pathPool:  newCompactReachStrPool(initPath),
+		smallPool: newCompactReachStrPool(initSmall),
+		snipPool:  newCompactReachSnipPool(initSnip),
+		edges:     make([]compactReachEdge, 0, initEdges),
+		callees:   make([]compactReachCallee, 0, initCallees),
+	}
+	if a.approxBytes() > budget {
+		return nil, false, nil
+	}
+
+	var (
+		lastCalleeEsc []byte
+		hasLastCallee bool
+		curCalleeIdx  = -1
+		lastID        []byte
+	)
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		var (
+			pageDocs     int
+			hitPrefixEnd bool
+			overBudget   bool
+			ctxErr       error
+			scanErr      error
+		)
+		for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
+			pageDocs = 0
+			hitPrefixEnd = false
+			overBudget = false
+			ctxErr = nil
+			yielded := false
+			s.codeGraphMu.RLock()
+			if s.nativeReachGen.Load() != startGen {
+				s.codeGraphMu.RUnlock()
+				return nil, false, errReachBuildAborted
+			}
+			_, scanErr = s.CodeGraphAdj.ScanBorrowedDocumentsAfterFunc(cursor, arenaScanPageSize, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+				if !bytes.HasPrefix(rec.ID, revPrefix) {
+					hitPrefixEnd = true
+					return false, nil
+				}
+				yielded = true
+				pageDocs++
+				lastID = append(lastID[:0], rec.ID...)
+				if pageDocs&511 == 0 {
+					if err := ctx.Err(); err != nil {
+						ctxErr = err
+						return false, err
+					}
+				}
+				rest := rec.ID[len(revPrefix):]
+				sepIdx := bytes.IndexByte(rest, nativeCGSep)
+				if sepIdx <= 0 {
+					return true, nil
+				}
+				calleeEsc := rest[:sepIdx]
+				afterCallee := rest[sepIdx+1:]
+				if len(afterCallee) < 2 || (afterCallee[0] != '0' && afterCallee[0] != '1') || afterCallee[1] != nativeCGSep {
+					return true, nil
+				}
+				testByte := afterCallee[0]
+
+				if !hasLastCallee || !bytes.Equal(lastCalleeEsc, calleeEsc) {
+					lastCalleeEsc = append(lastCalleeEsc[:0], calleeEsc...)
+					hasLastCallee = true
+					calleeLower := unescapeKeyToken(string(calleeEsc))
+					calleeBytes := []byte(calleeLower)
+					if a.approxBytes()+a.strPool.projectedGrowth(calleeBytes, true)+projectedSliceGrowth(len(a.callees), cap(a.callees), 32, 1) > budget {
+						overBudget = true
+						return false, nil
+					}
+					cID := a.strPool.internBytes(calleeBytes, true)
+					pos := uint32(len(a.edges))
+					a.callees = append(a.callees, compactReachCallee{
+						calleeStrID: cID,
+						p0Start:     pos,
+						p0End:       pos,
+						p1Start:     pos,
+						p1End:       pos,
+					})
+					curCalleeIdx = len(a.callees) - 1
+				}
+				cur := &a.callees[curCalleeIdx]
+				if testByte == '0' {
+					if cur.p0Start == cur.p0End {
+						pos := uint32(len(a.edges))
+						cur.p0Start = pos
+						cur.p0End = pos
+					}
+				} else {
+					if cur.p1Start == cur.p1End {
+						pos := uint32(len(a.edges))
+						cur.p1Start = pos
+						cur.p1End = pos
+					}
+				}
+
+				payload, uErr := unwrapBSONBinary(rec.Document)
+				if uErr != nil {
+					return true, nil
+				}
+				if !a.appendEncodedGroup(payload, testByte, cur, budget) {
+					overBudget = true
+					return false, nil
+				}
+				return true, nil
+			})
+			s.codeGraphMu.RUnlock()
+			if ctxErr != nil {
+				return nil, false, ctxErr
+			}
+			if scanErr != nil {
+				if !yielded && isTransientNativeScanErr(scanErr) && attempt+1 < maxNativeReadRetryAttempts {
+					time.Sleep(nativeReadRetryBackoff(attempt))
+					continue
+				}
+				return nil, false, scanErr
+			}
+			break
+		}
+		if overBudget || a.approxBytes() > budget {
+			return nil, false, nil
+		}
+		if hitPrefixEnd || pageDocs < arenaScanPageSize {
+			break
+		}
+		cursor = append(cursor[:0], lastID...)
+	}
+
+	return a, true, nil
+}
+
+// finalize drops interning hash maps, ranks paths lexicographically, stably
+// sorts each reverse-edge partition by (pathRank, line), and builds the callee
+// lookup map. It runs outside codeGraphMu so writers are never blocked.
+func (a *compactReachArena) finalize(budget int64) bool {
+	nPaths := len(a.pathPool.spans)
+	var calleeNameBytes int64
+	for i := range a.callees {
+		calleeNameBytes += int64(a.strPool.spans[a.callees[i].calleeStrID].len)
+	}
+	// Check BEFORE dropping interning maps (GC may not have reclaimed them yet)
+	// and include buildAll's calleeByStr map + bareIdxCache lookup scratch.
+	rankScratch := int64(nPaths)*24 + int64(cap(a.pathPool.buf)) +
+		int64(len(a.callees))*96 + calleeNameBytes +
+		int64(len(a.strPool.spans))*4
+	if a.approxBytes()+rankScratch > budget {
+		return false
+	}
+
+	// Drop interning hash maps immediately to release references before
+	// allocating ranking scratch and building reach records.
+	a.strPool.dropMaps()
+	a.pathPool.dropMaps()
+	a.smallPool.dropMaps()
+	a.snipPool.dropMaps()
+
+	// Compute lexicographic path ranks so callerEdgeLess compares paths
+	// with a single uint32 comparison.
+	order := make([]uint32, nPaths)
+	for i := range order {
+		order[i] = uint32(i)
+	}
+	slices.SortFunc(order, func(i, j uint32) int {
+		return bytes.Compare(a.pathPool.bytes(i), a.pathPool.bytes(j))
+	})
+	idToRank := make([]uint32, nPaths)
+	a.pathByRank = make([]string, nPaths)
+	for rank, origID := range order {
+		idToRank[origID] = uint32(rank)
+		if origID != 0 {
+			a.pathByRank[rank] = a.pathPool.str(origID)
+		}
+	}
+	for i := range a.edges {
+		a.edges[i].pathID = idToRank[a.edges[i].pathID]
+	}
+	// Path byte buffer is no longer needed once pathByRank holds strings.
+	a.pathPool = nil
+
+	// Pre-sort each reverse-edge partition stably by (pathRank, line).
+	// Stable sort preserves exact B+Tree scan order `seq` as the final
+	// tie-break in callerEdgeLess.
+	sortPart := func(start, end uint32) {
+		if end-start <= 1 {
+			return
+		}
+		s := a.edges[start:end]
+		slices.SortStableFunc(s, func(x, y compactReachEdge) int {
+			if x.pathID != y.pathID {
+				if x.pathID < y.pathID {
+					return -1
+				}
+				return 1
+			}
+			if x.line != y.line {
+				if x.line < y.line {
+					return -1
+				}
+				return 1
+			}
+			return 0
+		})
+	}
+	a.calleeByLowerID = make(map[uint32]uint32, len(a.callees))
+	for idx := range a.callees {
+		c := &a.callees[idx]
+		sortPart(c.p0Start, c.p0End)
+		sortPart(c.p1Start, c.p1End)
+		lowID := a.strPool.lowerID[c.calleeStrID]
+		a.calleeByLowerID[lowID] = uint32(idx)
+	}
+	return true
+}
+
+func (a *compactReachArena) buildAll(
+	ctx context.Context,
+	maxEntriesPerSymbol int,
+	emit func(seedLower string, rec NativeReachRecord, tiers [3][]compactPickedEdge) error,
+) error {
+	// Build a lookup map from bare lowercase callee name string -> callee index
+	// for qualified symbols containing '.' or '::'.
+	calleeByStr := make(map[string]uint32, len(a.callees))
+	fileKindID := uint16(math.MaxUint16)
+	for i := 1; i < len(a.smallPool.spans); i++ {
+		if string(a.smallPool.bytes(uint32(i))) == "file" {
+			fileKindID = uint16(i)
+			break
+		}
+	}
+	for i := range a.callees {
+		calleeByStr[a.strPool.str(a.callees[i].calleeStrID)] = uint32(i)
+	}
+	bareIdxCache := make([]int32, len(a.strPool.spans))
+	for i := range bareIdxCache {
+		bareIdxCache[i] = -2 // uncomputed
+	}
+	resolveCalleeIdx := func(symID uint32) (uint32, bool) {
+		if symID == 0 {
+			return 0, false
+		}
+		cached := bareIdxCache[symID]
+		if cached != -2 {
+			if cached < 0 {
+				return 0, false
+			}
+			return uint32(cached), true
+		}
+		b := a.strPool.bytes(symID)
+		needsNorm := len(bytes.TrimSpace(b)) != len(b)
+		if !needsNorm {
+			for i := 0; i < len(b); i++ {
+				if b[i] == '.' || (b[i] == ':' && i+1 < len(b) && b[i+1] == ':') {
+					needsNorm = true
+					break
+				}
+			}
+		}
+		if !needsNorm {
+			lowID := a.strPool.lowerID[symID]
+			if idx, ok := a.calleeByLowerID[lowID]; ok {
+				bareIdxCache[symID] = int32(idx)
+				return idx, true
+			}
+			bareIdxCache[symID] = -1
+			return 0, false
+		}
+		bareLow := strings.ToLower(nativeBareSymbolName(string(b)))
+		if idx, ok := calleeByStr[bareLow]; ok {
+			bareIdxCache[symID] = int32(idx)
+			return idx, true
+		}
+		bareIdxCache[symID] = -1
+		return 0, false
+	}
+
+	// Reusable per-seed working structures (zero allocations across 40k+ seeds!).
+	visitedSym := make(map[uint32]struct{}, 64)
+	seenCaller := make(map[uint64]struct{}, 64)
+	seenExact := make(map[uint64]struct{}, 64)
+	seenPart := make(map[uint64]struct{}, 64)
+	var frontier, nextFrontier []uint32
+	var tiers [3][]compactPickedEdge
+
+	eqLower := func(idA, lowA, idB, lowB uint32) bool {
+		if a.strPool.isASCII[idA] && a.strPool.isASCII[idB] {
+			return lowA == lowB
+		}
+		return strings.EqualFold(a.strPool.str(idA), a.strPool.str(idB))
+	}
+
+	selectPartition := func(
+		start, end uint32,
+		isTest bool,
+		multiQual bool,
+		targetID, seedStrID uint32,
+		keepLimit int,
+		out []compactPickedEdge,
+	) []compactPickedEdge {
+		if start == end || len(out) >= keepLimit {
+			return out
+		}
+		targetLow := a.strPool.lowerID[targetID]
+		seedLow := a.strPool.lowerID[seedStrID]
+		isSelf := func(e *compactReachEdge) bool {
+			cqLow := a.strPool.lowerID[e.callerQualID]
+			if eqLower(e.callerQualID, cqLow, seedStrID, seedLow) {
+				return true
+			}
+			cnLow := a.strPool.lowerID[e.callerNameID]
+			return eqLower(e.callerNameID, cnLow, seedStrID, seedLow)
+		}
+		if !multiQual {
+			if keepLimit-len(out) == 1 {
+				for idx := start; idx < end; idx++ {
+					e := &a.edges[idx]
+					if isSelf(e) {
+						continue
+					}
+					symKey := (uint64(e.callerQualID) << 32) | uint64(e.pathID)
+					if _, dup := seenCaller[symKey]; dup {
+						continue
+					}
+					if _, dup := seenPart[symKey]; dup {
+						continue
+					}
+					return append(out, compactPickedEdge{edgeIdx: idx, isTest: isTest})
+				}
+				return out
+			}
+			for idx := start; idx < end; idx++ {
+				e := &a.edges[idx]
+				if isSelf(e) {
+					continue
+				}
+				symKey := (uint64(e.callerQualID) << 32) | uint64(e.pathID)
+				if _, dup := seenCaller[symKey]; dup {
+					continue
+				}
+				if _, dup := seenPart[symKey]; dup {
+					continue
+				}
+				seenPart[symKey] = struct{}{}
+				out = append(out, compactPickedEdge{edgeIdx: idx, isTest: isTest})
+				if len(out) >= keepLimit {
+					return out
+				}
+			}
+			return out
+		}
+
+		// Multi-qualified partition: exact qualified callee matches strictly
+		// precede bare matches, each preserving (pathRank, line, seq) order.
+		clear(seenExact)
+		for idx := start; idx < end; idx++ {
+			e := &a.edges[idx]
+			eqLow := a.strPool.lowerID[e.calleeQualID]
+			if !eqLower(e.calleeQualID, eqLow, targetID, targetLow) {
+				continue
+			}
+			if isSelf(e) {
+				continue
+			}
+			symKey := (uint64(e.callerQualID) << 32) | uint64(e.pathID)
+			if _, dup := seenCaller[symKey]; dup {
+				continue
+			}
+			if _, dup := seenPart[symKey]; dup {
+				continue
+			}
+			if _, dup := seenExact[symKey]; dup {
+				continue
+			}
+			seenExact[symKey] = struct{}{}
+			out = append(out, compactPickedEdge{edgeIdx: idx, isTest: isTest})
+			if len(out) >= keepLimit {
+				return out
+			}
+		}
+		for idx := start; idx < end; idx++ {
+			e := &a.edges[idx]
+			eqLow := a.strPool.lowerID[e.calleeQualID]
+			if eqLower(e.calleeQualID, eqLow, targetID, targetLow) {
+				continue
+			}
+			if isSelf(e) {
+				continue
+			}
+			symKey := (uint64(e.callerQualID) << 32) | uint64(e.pathID)
+			if _, dup := seenCaller[symKey]; dup {
+				continue
+			}
+			if _, dup := seenPart[symKey]; dup {
+				continue
+			}
+			if _, dup := seenExact[symKey]; dup {
+				continue
+			}
+			seenPart[symKey] = struct{}{}
+			out = append(out, compactPickedEdge{edgeIdx: idx, isTest: isTest})
+			if len(out) >= keepLimit {
+				return out
+			}
+		}
+		for k := range seenExact {
+			seenPart[k] = struct{}{}
+		}
+		return out
+	}
+
+	var picked []compactPickedEdge
+	for seedIdx := range a.callees {
+		if seedIdx&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		seedStrID := a.callees[seedIdx].calleeStrID
+		seedLowID := a.strPool.lowerID[seedStrID]
+		clear(visitedSym)
+		clear(seenCaller)
+		visitedSym[seedLowID] = struct{}{}
+		frontier = append(frontier[:0], seedStrID)
+		tiers[0] = tiers[0][:0]
+		tiers[1] = tiers[1][:0]
+		tiers[2] = tiers[2][:0]
+
+		var rec NativeReachRecord
+		totalEntries := 0
+		capReached := false
+
+		for hop := 1; hop <= 3 && len(frontier) > 0; hop++ {
+			nextFrontier = nextFrontier[:0]
+			for _, curID := range frontier {
+				calleeIdx, ok := resolveCalleeIdx(curID)
+				if !ok {
+					continue
+				}
+				c := &a.callees[calleeIdx]
+				probeOnly := totalEntries >= maxEntriesPerSymbol
+				keepLimit := max(maxEntriesPerSymbol-totalEntries, 0) + 1
+				clear(seenPart)
+				picked = selectPartition(c.p0Start, c.p0End, false, c.p0MultiQual && !probeOnly, curID, seedStrID, keepLimit, picked[:0])
+				if len(picked) < keepLimit {
+					picked = selectPartition(c.p1Start, c.p1End, true, c.p1MultiQual && !probeOnly, curID, seedStrID, keepLimit, picked)
+				}
+				for _, pe := range picked {
+					e := &a.edges[pe.edgeIdx]
+					symKey := (uint64(e.callerQualID) << 32) | uint64(e.pathID)
+					if _, dup := seenCaller[symKey]; dup {
+						continue
+					}
+					if totalEntries >= maxEntriesPerSymbol {
+						rec.markTruncatedAt(uint8(hop))
+						capReached = true
+						break
+					}
+					seenCaller[symKey] = struct{}{}
+					totalEntries++
+					tiers[hop-1] = append(tiers[hop-1], pe)
+					if hop < 3 && !pe.isTest && e.kindID != fileKindID {
+						nextKey := a.strPool.lowerID[e.callerQualID]
+						if _, seen := visitedSym[nextKey]; !seen {
+							visitedSym[nextKey] = struct{}{}
+							if len(nextFrontier) < defaultReachFrontierCap {
+								nextFrontier = append(nextFrontier, e.callerQualID)
+							} else {
+								rec.markTruncatedAt(uint8(hop + 1))
+							}
+						}
+					}
+				}
+				if capReached {
+					break
+				}
+			}
+			if capReached {
+				break
+			}
+			frontier, nextFrontier = nextFrontier, frontier
+		}
+		if len(tiers[0]) == 0 && len(tiers[1]) == 0 && len(tiers[2]) == 0 && !rec.Truncated {
+			continue
+		}
+		if err := emit(a.strPool.str(seedStrID), rec, tiers); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func appendUvarintBytes(dst, b []byte) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(b)))
+	return append(dst, b...)
+}
+
+func (a *compactReachArena) encodeCompactReachRecord(dst []byte, truncated bool, truncDepth uint8, tiers [3][]compactPickedEdge) []byte {
+	dst = dst[:0]
+	var flags byte
+	if truncated {
+		flags |= nativeCGReachFlagTrunc
+		flags |= (truncDepth & 0x03) << 1
+	}
+	dst = append(dst, nativeCGReachVersion, flags)
+	for _, tier := range tiers {
+		dst = binary.AppendUvarint(dst, uint64(len(tier)))
+		for _, pe := range tier {
+			e := &a.edges[pe.edgeIdx]
+			var eFlags byte
+			if pe.isTest {
+				eFlags |= nativeCGReachEntryIsTest
+			}
+			dst = append(dst, eFlags)
+			dst = binary.AppendUvarint(dst, uint64(max(int(e.callerStartLine), 0)))
+			dst = binary.AppendUvarint(dst, uint64(max(int(e.callerEndLine), 0)))
+			dst = binary.AppendUvarint(dst, uint64(max(int(e.line), 0)))
+			dst = appendUvarintBytes(dst, a.strPool.bytes(e.callerNameID))
+			if e.callerQualID == e.callerNameID {
+				dst = binary.AppendUvarint(dst, 0)
+			} else {
+				dst = appendUvarintBytes(dst, a.strPool.bytes(e.callerQualID))
+			}
+			dst = appendUvarintBytes(dst, a.smallPool.bytes(uint32(e.kindID)))
+			dst = appendUvarintBytes(dst, a.strPool.bytes(e.calleeNameID))
+			if e.calleeQualID == e.calleeNameID {
+				dst = binary.AppendUvarint(dst, 0)
+			} else {
+				dst = appendUvarintBytes(dst, a.strPool.bytes(e.calleeQualID))
+			}
+			dst = appendUvarintBytes(dst, a.smallPool.bytes(uint32(e.langID)))
+			dst = appendUvarintString(dst, a.pathByRank[e.pathID])
+			dst = appendUvarintBytes(dst, a.snipPool.bytes(e.snipID))
+		}
+	}
+	return dst
 }
