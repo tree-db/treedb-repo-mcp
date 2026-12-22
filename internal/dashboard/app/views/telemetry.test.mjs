@@ -1380,7 +1380,13 @@ test('span payloads load on selection, late replies are ignored, and errors can 
   assert.match(inspector(), /text of b/);
   assert.equal(spanCalls(), 2, 'a loaded span is kept, and a span without payload is not requested');
 
+  // The reply to "a" arrives while a span without payload is selected.
   await pick('a');
+  await pick('bare');
+  waiting.get('a').resolve({ span: { span_id: 'a', output_text: 'late text' } });
+  await tick();
+  await pick('a');
+  assert.equal(spanCalls(), 4, 'a dropped reply is requested again');
   waiting.get('a').reject(new Error('span fetch failed'));
   await tick();
   assert.match(inspector(), /span fetch failed/);

@@ -1188,7 +1188,14 @@ function spanDetail(ctx) {
 async function loadSpan(ctx, id, redraw = false) {
   const stateRef = st;
   const request = { id, error: '' };
-  const current = () => st === stateRef && st.mounted && st.spanRequest === request && st.selectedSpanId === id;
+  // A reply for a span that is no longer selected is dropped, so choosing that
+  // span again has to ask again.
+  const current = () => {
+    if (st !== stateRef || !st.mounted || st.spanRequest !== request) return false;
+    if (st.selectedSpanId === id) return true;
+    st.spanRequest = null;
+    return false;
+  };
   st.spanRequest = request;
   if (redraw) renderActiveTab(ctx);
   try {
