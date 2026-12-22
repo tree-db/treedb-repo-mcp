@@ -26,7 +26,7 @@ function createViewState() {
     showAddRepo: false,
     showMountLocal: false,
     removingRepo: '',
-    removeBoxes: null, // the checkboxes of the open confirmation, kept across redraws
+    removeOptions: {}, // what is checked in the open confirmation, by field
     repoActionFeedback: null, // { tone, text }
     // Auto Reviews UI state
     showTriggerReview: false,
@@ -627,7 +627,7 @@ function renderRepositoriesSubview(ctx) {
           title: adminOK ? 'Remove repository' : ADMIN_DISABLED_TIP,
           onClick: () => {
             state.removingRepo = state.removingRepo === name ? '' : name;
-            state.removeBoxes = null;
+            state.removeOptions = {};
             renderRepositoriesSubview(ctx);
           },
         }, 'Remove'),
@@ -674,8 +674,12 @@ function renderRepositoriesSubview(ctx) {
       ));
 
       if (state.removingRepo === name) {
-        state.removeBoxes ||= ['force', 'delete_data'].map((field) => el('input', { type: 'checkbox', dataset: { field } }));
-        const [forceCb, deleteDataCb] = state.removeBoxes;
+        const options = state.removeOptions;
+        const [forceCb, deleteDataCb] = ['force', 'delete_data'].map((field) => {
+          const box = el('input', { type: 'checkbox', dataset: { field, repo: name }, onChange: () => { options[field] = box.checked; } });
+          box.checked = Boolean(options[field]);
+          return box;
+        });
         rows.push(el('tr', { class: 'remove-confirm-row' },
           el('td', { colspan: '6' },
             el('div', { class: 'remove-confirm-bar' },
