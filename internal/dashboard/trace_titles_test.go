@@ -94,8 +94,8 @@ func TestHandleListTraces_TitlesAndInternals(t *testing.T) {
 	}
 
 	scoped := list("", &traces.SecurityContext{AllowedRepos: []string{"example/one"}})
-	if got := scoped["t-one"]; got.Title != "Search ranking" {
-		t.Errorf("allowed repo: %+v", got)
+	if got := scoped["t-one"]; got.TraceID == "" || got.Title != "" {
+		t.Errorf("a title can be from another repo, so a repo-limited caller gets none: %+v", got)
 	}
 	if got := scoped["t-mixed"]; got.TraceID == "" || got.Title != "" || got.SessionAgentID != "" {
 		t.Errorf("an agent in another repo must not be shown: %+v", got)
