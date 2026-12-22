@@ -627,6 +627,171 @@ func TestTraceStore_CloseSerializesQueueDrainAndReportsTimeout(t *testing.T) {
 	}
 }
 
+type selectiveFailCipher struct {
+	failOn string
+}
+
+func (c selectiveFailCipher) Encrypt(_ context.Context, _, plaintext []byte) ([]byte, error) {
+	if string(plaintext) == c.failOn {
+		return nil, errors.New("injected single-span cipher failure")
+	}
+	return append([]byte(nil), plaintext...), nil
+}
+
+func (c selectiveFailCipher) Decrypt(_ context.Context, _, ciphertext []byte) ([]byte, error) {
+	return append([]byte(nil), ciphertext...), nil
+}
+
+func TestTraceStore_EnqueueAsyncIsolatesSingleSpanCipherFailure(t *testing.T) {
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{
+		PayloadCipher: selectiveFailCipher{failOn: "poison-payload"},
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	now := time.Now().UTC().UnixNano()
+	if enq, drop, err := ts.EnqueueAsync([]SpanRecord{
+		{TraceID: "iso-tr-1", SpanID: "ok-1", StartNs: now, InputText: "valid-1"},
+		{TraceID: "iso-tr-2", SpanID: "bad", StartNs: now, InputText: "poison-payload"},
+		{TraceID: "iso-tr-3", SpanID: "ok-2", StartNs: now, InputText: "valid-2"},
+	}); err != nil || enq != 3 || drop != 0 {
+		t.Fatalf("EnqueueAsync = (%d, %d, %v), want (3, 0, nil)", enq, drop, err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := ts.AsyncQueueStats()
+		if st.FlushedSpans == 2 && st.FailedSpans == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	st := ts.AsyncQueueStats()
+	if st.FlushedSpans != 2 || st.FailedSpans != 1 {
+		t.Fatalf("AsyncQueueStats = %+v, want FlushedSpans=2 FailedSpans=1", st)
+	}
+	for _, id := range [][2]string{{"iso-tr-1", "ok-1"}, {"iso-tr-3", "ok-2"}} {
+		if _, ok, err := ts.GetSpan(context.Background(), id[0], id[1]); err != nil || !ok {
+			t.Fatalf("expected valid sibling span %s/%s persisted: ok=%v err=%v", id[0], id[1], ok, err)
+		}
+	}
+	if _, ok, err := ts.GetSpan(context.Background(), "iso-tr-2", "bad"); err != nil || ok {
+		t.Fatalf("expected poisoned span omitted: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestIngestQueue_ShutdownTimeoutKeepsWorkerRunningUntilAbort(t *testing.T) {
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	if err := ts.lockWrite(context.Background()); err != nil {
+		t.Fatalf("lockWrite: %v", err)
+	}
+	q := NewIngestQueue(ts, IngestQueueOptions{
+		Capacity:      16,
+		BatchSize:     8,
+		FlushInterval: 10 * time.Millisecond,
+	})
+	if enq, _, err := q.Enqueue([]SpanRecord{{
+		TraceID:   "otlp-drain-tr",
+		SpanID:    "otlp-drain-sp",
+		StartNs:   time.Now().UTC().UnixNano(),
+		InputText: "must survive first timeout",
+	}}); err != nil || enq != 1 {
+		ts.unlockWrite()
+		t.Fatalf("Enqueue = (%d, %v)", enq, err)
+	}
+
+	// First Shutdown times out without canceling the drain worker.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if err := q.Shutdown(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		ts.unlockWrite()
+		t.Fatalf("first Shutdown err = %v, want context.DeadlineExceeded", err)
+	}
+	// Release the write lock and confirm a second Shutdown with a fresh
+	// deadline finishes draining the span cleanly.
+	ts.unlockWrite()
+	freshCtx, freshCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer freshCancel()
+	if err := q.Shutdown(freshCtx); err != nil {
+		t.Fatalf("second Shutdown err = %v, want nil", err)
+	}
+	if got, ok, err := ts.GetSpan(context.Background(), "otlp-drain-tr", "otlp-drain-sp"); err != nil || !ok || got.InputText != "must survive first timeout" {
+		t.Fatalf("GetSpan after resumed drain: ok=%v err=%v input=%q", ok, err, got.InputText)
+	}
+}
+
+type stallOnceCipher struct {
+	failOnce atomic.Bool
+	stalled  chan struct{}
+}
+
+func (c *stallOnceCipher) Encrypt(ctx context.Context, _, plaintext []byte) ([]byte, error) {
+	if c.failOnce.CompareAndSwap(true, false) {
+		close(c.stalled)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return append([]byte(nil), plaintext...), nil
+}
+
+func (c *stallOnceCipher) Decrypt(_ context.Context, _, ciphertext []byte) ([]byte, error) {
+	return append([]byte(nil), ciphertext...), nil
+}
+
+func TestIngestQueue_FlushTimeoutUnblocksNextBatch(t *testing.T) {
+	cipher := &stallOnceCipher{stalled: make(chan struct{})}
+	cipher.failOnce.Store(true)
+
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{
+		PayloadCipher: cipher,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	q := NewIngestQueue(ts, IngestQueueOptions{
+		Capacity:      16,
+		BatchSize:     1,
+		FlushInterval: 10 * time.Millisecond,
+		FlushTimeout:  50 * time.Millisecond,
+	})
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = q.Shutdown(ctx)
+	}()
+
+	now := time.Now().UTC().UnixNano()
+	if _, _, err := q.Enqueue([]SpanRecord{{TraceID: "ft-1", SpanID: "s-1", StartNs: now, InputText: "stalls"}}); err != nil {
+		t.Fatalf("Enqueue #1: %v", err)
+	}
+	select {
+	case <-cipher.stalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first batch did not enter Encrypt")
+	}
+	if _, _, err := q.Enqueue([]SpanRecord{{TraceID: "ft-2", SpanID: "s-2", StartNs: now, InputText: "succeeds"}}); err != nil {
+		t.Fatalf("Enqueue #2: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, ok, err := ts.GetSpan(context.Background(), "ft-2", "s-2"); err == nil && ok && got.InputText == "succeeds" {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("second batch never flushed after first batch FlushTimeout; stats=%+v", q.Stats())
+}
+
 func TestTraceStore_CompactStorageOptionsAllowsCoalesceAndSmallLaneConsolidation(t *testing.T) {
 	opts := traceStoreCompactStorageOptions()
 	if opts.Mode != backenddb.CompactStorageFull {

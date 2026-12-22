@@ -27,11 +27,13 @@ var (
 
 // IngestQueueOptions configures the bounded async TraceStore write queue.
 type IngestQueueOptions struct {
-	Capacity      int
-	BatchSize     int
-	FlushInterval time.Duration
-	DropOnFull    bool
-	Logf          func(format string, args ...any)
+	Capacity          int
+	BatchSize         int
+	FlushInterval     time.Duration
+	FlushTimeout      time.Duration // optional per-flush WriteSpans deadline (0 = none)
+	DropOnFull        bool
+	IsolateSpanErrors bool // reject individual failing spans (encrypt/marshal) while inserting valid siblings
+	Logf              func(format string, args ...any)
 }
 
 func (o IngestQueueOptions) withDefaults() IngestQueueOptions {
@@ -188,8 +190,21 @@ func (q *IngestQueue) Enqueue(spans []SpanRecord) (enqueued int, dropped int, er
 	return enqueued, dropped, nil
 }
 
+// Abort cancels the background worker context so any in-flight WriteSpans
+// blocked on a context-aware lock or cipher exits promptly. Unlike Shutdown,
+// which stops accepting new writes and waits up to ctx without aborting the
+// worker, Abort is intended for final teardown after a drain timeout.
+func (q *IngestQueue) Abort() {
+	if q == nil {
+		return
+	}
+	q.cancelWorker()
+}
+
 // Shutdown stops accepting new writes, flushes all buffered spans to TraceStore,
 // and waits for the background worker goroutine to exit (or ctx cancellation).
+// A caller timeout stops waiting without aborting the worker so a subsequent
+// teardown call can still finish draining already-acknowledged spans.
 // Shutdown is safe to call multiple times.
 func (q *IngestQueue) Shutdown(ctx context.Context) error {
 	if q == nil {
@@ -209,10 +224,6 @@ func (q *IngestQueue) Shutdown(ctx context.Context) error {
 	case <-q.done:
 		return nil
 	case <-ctx.Done():
-		// Cancel the worker context so any in-flight WriteSpans blocked on
-		// lockWrite releases s.mu.RLock() promptly instead of deadlocking
-		// Close() when it acquires s.mu.Lock().
-		q.cancelWorker()
 		return ctx.Err()
 	}
 }
@@ -274,12 +285,22 @@ func (q *IngestQueue) run() {
 		rawLen := len(batch)
 		deduped := dedupeBatchInPlace(batch, seen)
 		if q.store != nil {
-			res, err := q.store.WriteSpans(q.workerCtx, deduped)
+			flushCtx := q.workerCtx
+			var cancelFlush context.CancelFunc
+			if q.opts.FlushTimeout > 0 {
+				flushCtx, cancelFlush = context.WithTimeout(q.workerCtx, q.opts.FlushTimeout)
+			}
+			res, err := q.store.writeSpans(flushCtx, deduped, q.opts.IsolateSpanErrors)
+			if cancelFlush != nil {
+				cancelFlush()
+			}
 			if err != nil {
 				q.failed.Add(int64(len(deduped) - res.Accepted))
 				if q.opts.Logf != nil {
 					q.opts.Logf("[traces/queue] WriteSpans batch (%d) error: %v", len(deduped), err)
 				}
+			} else if res.Rejected > 0 {
+				q.failed.Add(int64(res.Rejected))
 			}
 			if res.Accepted > 0 {
 				q.flushed.Add(int64(res.Accepted))

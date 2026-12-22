@@ -567,6 +567,7 @@ func (s *TraceStore) unlockWrite() {
 const (
 	defaultAsyncQueueBatchSize     = 64
 	defaultAsyncQueueFlushInterval = 50 * time.Millisecond
+	defaultAsyncQueueFlushTimeout  = 2 * time.Second
 )
 
 // EnqueueAsync buffers spans into a bounded non-blocking background
@@ -588,10 +589,12 @@ func (s *TraceStore) EnqueueAsync(spans []SpanRecord) (enqueued int, dropped int
 	q := s.asyncQueue
 	if q == nil {
 		q = NewIngestQueue(s, IngestQueueOptions{
-			Capacity:      DefaultIngestQueueCapacity,
-			BatchSize:     defaultAsyncQueueBatchSize,
-			FlushInterval: defaultAsyncQueueFlushInterval,
-			DropOnFull:    true,
+			Capacity:          DefaultIngestQueueCapacity,
+			BatchSize:         defaultAsyncQueueBatchSize,
+			FlushInterval:     defaultAsyncQueueFlushInterval,
+			FlushTimeout:      defaultAsyncQueueFlushTimeout,
+			DropOnFull:        true,
+			IsolateSpanErrors: true,
 		})
 		s.asyncQueue = q
 	}
@@ -618,6 +621,10 @@ func (s *TraceStore) AsyncQueueStats() IngestQueueStats {
 // spans in a mixed batch were rejected. When Accepted == 0 && Rejected > 0,
 // WriteSpans returns an error wrapping ErrInvalidSpan.
 func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteResult, error) {
+	return s.writeSpans(ctx, spans, false)
+}
+
+func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolatePrepErrors bool) (WriteResult, error) {
 	var res WriteResult
 	if s == nil {
 		return res, errors.New("traces: nil TraceStore")
@@ -664,6 +671,13 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 		}
 		if s.opts.PayloadCipher != nil {
 			if err := encryptSpanPayloads(ctx, s.opts.PayloadCipher, s.opts.PayloadEncAlg, s.opts.PayloadKeyID, &sp); err != nil {
+				if isolatePrepErrors && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					res.Rejected++
+					if res.FirstErr == nil {
+						res.FirstErr = err
+					}
+					continue
+				}
 				return res, err
 			}
 		} else {
@@ -673,7 +687,15 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 
 		raw, err := marshalSpanForStorage(&sp)
 		if err != nil {
-			return res, fmt.Errorf("traces: marshal span %s/%s: %w", tid, sid, err)
+			mErr := fmt.Errorf("traces: marshal span %s/%s: %w", tid, sid, err)
+			if isolatePrepErrors {
+				res.Rejected++
+				if res.FirstErr == nil {
+					res.FirstErr = mErr
+				}
+				continue
+			}
+			return res, mErr
 		}
 		start := len(keyArena)
 		keyArena = appendSpanKey(keyArena, tid, sid)
@@ -1097,6 +1119,10 @@ func (s *TraceStore) Close() error {
 		}
 		shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		if err := asyncQ.Shutdown(shutCtx); err != nil {
+			// Explicitly abort the store-owned queue worker so any in-flight
+			// WriteSpans blocked on lockWrite releases s.mu.RLock() promptly
+			// instead of deadlocking s.mu.Lock() below.
+			asyncQ.Abort()
 			errs = append(errs, fmt.Errorf("traces: shutdown async queue: %w", err))
 		}
 		cancel()
