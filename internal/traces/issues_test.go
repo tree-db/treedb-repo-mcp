@@ -1025,7 +1025,7 @@ func TestIssues_SurviveKill(t *testing.T) {
 	t.Logf("%d rounds, %d error rows have their record", rounds, rows)
 }
 
-// A store without a write-ahead log drops its blocks each time it opens. Until they
+// A store without a write-ahead log drops its blocks after a crash. Until they
 // are built again, hours can be missing, which must not change an issue.
 func TestIssues_RestartWithoutLog(t *testing.T) {
 	ctx := context.Background()
@@ -1053,6 +1053,9 @@ func TestIssues_RestartWithoutLog(t *testing.T) {
 	}
 	before := records()
 	if err := ts.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, cleanCloseFile)); err != nil { // as after a crash
 		t.Fatal(err)
 	}
 
