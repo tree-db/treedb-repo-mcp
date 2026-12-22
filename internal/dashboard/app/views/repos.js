@@ -1066,6 +1066,7 @@ function renderAutoReviewsSubview(ctx) {
                 class: 'trace-link repos-subline',
                 href: `/dashboard?view=telemetry&subview=traces&trace_id=${encodeURIComponent(safeTrace)}`,
                 onClick: (ev) => {
+                  if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
                   if (typeof ctx.ui?.navigate === 'function') {
                     ev.preventDefault();
                     ctx.ui.navigate('telemetry', { subview: 'traces', params: { trace_id: safeTrace } });

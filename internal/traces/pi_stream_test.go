@@ -121,4 +121,18 @@ func TestConvertPiJSONStreamToSpans_ParityRedactionAndRounds(t *testing.T) {
 	if err != nil || !found || tree == nil || len(tree.Roots) != 2 {
 		t.Fatalf("expected 2 root chat spans in trace tree, found=%v err=%v roots=%d", found, err, len(tree.Roots))
 	}
+
+	// Timestamp-less assistant events MUST anchor to PiStreamMeta.StartTime rather than time.Now().
+	anchor := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	tsLess := `{"type":"message_end","message":{"role":"assistant","provider":"openai-codex","model":"gpt-6.2-sol","stopReason":"stop","durationMs":250,"content":[{"type":"text","text":"ok"}]}}`
+	anchored, err := ConvertPiJSONStreamToSpans([]byte(tsLess), PiStreamMeta{
+		TraceID:   DeriveTraceID("anchored-test"),
+		StartTime: anchor,
+	})
+	if err != nil || len(anchored) != 1 {
+		t.Fatalf("ConvertPiJSONStreamToSpans timestamp-less: len=%d err=%v", len(anchored), err)
+	}
+	if anchored[0].StartNs != anchor.UnixNano() {
+		t.Fatalf("expected timestamp-less span anchored to %d, got %d", anchor.UnixNano(), anchored[0].StartNs)
+	}
 }

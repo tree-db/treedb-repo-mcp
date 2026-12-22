@@ -691,25 +691,29 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 			if r := strings.ToLower(strings.TrimSpace(opts.Runner)); r != "" {
 				existing.Runner = r
 			}
-			if p := strings.TrimSpace(opts.Provider); p != "" {
-				existing.Provider = p
-			}
+			existing.Provider = strings.TrimSpace(opts.Provider)
 			if mdl := strings.TrimSpace(opts.Model); mdl != "" {
 				existing.Model = mdl
 			}
-			if eff := strings.ToLower(strings.TrimSpace(opts.Effort)); eff != "" {
-				existing.Effort = eff
-			}
-			if tid := strings.ToLower(strings.TrimSpace(opts.TraceID)); tid != "" {
-				existing.TraceID = tid
-			}
+			existing.Effort = strings.ToLower(strings.TrimSpace(opts.Effort))
+			existing.TraceID = strings.ToLower(strings.TrimSpace(opts.TraceID))
 			existing.FollowupRounds = 0
 			existing.Turns = 0
 			existing.ToolCalls = 0
+			existing.FindingsCount = 0
+			existing.InlineCount = 0
 			existing.RemovedCount = 0
+			existing.Findings = nil
+			existing.Summary = ""
+			existing.ReportMarkdown = ""
+			existing.PostedURL = ""
+			existing.GitHubReviewID = 0
+			existing.GitHubCommentID = 0
+			existing.InputTokens = 0
+			existing.OutputTokens = 0
 			existing.CacheReadTokens = 0
 			existing.ReasoningTokens = 0
-			existing.TraceID = strings.ToLower(strings.TrimSpace(opts.TraceID))
+			existing.DurationMs = 0
 			existing.Error = ""
 			existing.RetryAfter = 0
 			existing.StaleReclaimed = false

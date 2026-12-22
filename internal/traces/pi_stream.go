@@ -208,7 +208,19 @@ func ConvertPiJSONStreamToSpans(raw []byte, meta PiStreamMeta) ([]SpanRecord, er
 				provider = parsed.Provider
 			}
 			lineTsNs := parseAGYTimestampNs(parsed.Timestamp)
-			startNs, durMs := computePiSpanTiming(parsed.MessageTimestamp, lineTsNs, parsed.DurationMs, prevStepNs)
+			var startNs, durMs int64
+			if parsed.MessageTimestamp <= 0 && lineTsNs <= 0 && prevStepNs > 0 {
+				// Anchor timestamp-less events to the captured round start or
+				// previous turn end instead of time.Now() (important when
+				// conversion runs during deferred flushing after review end).
+				startNs = prevStepNs
+				durMs = parsed.DurationMs
+				if durMs < 0 {
+					durMs = 0
+				}
+			} else {
+				startNs, durMs = computePiSpanTiming(parsed.MessageTimestamp, lineTsNs, parsed.DurationMs, prevStepNs)
+			}
 			turnSpans := helper.buildSpansFromAssistant(
 				sessionID, traceID,
 				generation, lineOffset, startNs, durMs,

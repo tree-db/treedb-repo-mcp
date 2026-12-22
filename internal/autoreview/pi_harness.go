@@ -43,6 +43,7 @@ type PiTelemetry struct {
 	CacheWriteTokens            int64
 	ReasoningTokens             int64
 	DurationMs                  int64
+	Provider                    string
 	Model                       string
 	Turns                       int
 	ToolCallCount               int
@@ -209,6 +210,9 @@ func applyPiTelemetry(out *ReviewOutput, tel PiTelemetry, isPi bool, elapsedMs i
 	}
 	if tel.Model != "" {
 		out.Model = tel.Model
+	}
+	if tel.Provider != "" {
+		out.Provider = tel.Provider
 	}
 }
 
@@ -750,6 +754,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 			})
 			var (
 				role       string
+				provider   string
 				model      string
 				stopReason string
 				errMsg     string
@@ -763,6 +768,10 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				case "role":
 					if dt == jsonparser.String {
 						role, _ = jsoncodec.String(val, dt, &scratch)
+					}
+				case "provider":
+					if dt == jsonparser.String {
+						provider, _ = jsoncodec.String(val, dt, &scratch)
 					}
 				case "model":
 					if dt == jsonparser.String {
@@ -799,6 +808,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				normStop := strings.ToLower(strings.TrimSpace(stopReason))
 				if model != "" {
 					tel.Model = model
+				}
+				if provider != "" {
+					tel.Provider = provider
 				}
 				if durMs > 0 {
 					tel.DurationMs += durMs
@@ -1005,6 +1017,7 @@ func parsePiJSONOutput(raw []byte) (ReviewOutput, PiTelemetry, bool, error) {
 	out.Turns = tel.Turns
 	out.ToolCalls = tel.ToolCallCount
 	out.DurationMs = tel.DurationMs
+	out.Provider = tel.Provider
 	out.Model = tel.Model
 	out.RawOutput = string(bytes.TrimSpace(raw))
 	return out, tel, true, nil

@@ -852,12 +852,12 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args jsoncodec.R
 	}
 	elapsed := time.Since(start)
 	s.maybeLogSlowMCP(name, args, res, elapsed)
-	s.recordToolTelemetry(ctx, name, args, res, elapsed)
+	s.recordToolTelemetry(ctx, name, args, res, start, elapsed)
 	s.attachPiggybackMessages(ctx, name, args, &res)
 	return res
 }
 
-func (s *Server) recordToolTelemetry(ctx context.Context, name string, args jsoncodec.RawMessage, res toolCallResult, dur time.Duration) {
+func (s *Server) recordToolTelemetry(ctx context.Context, name string, args jsoncodec.RawMessage, res toolCallResult, start time.Time, dur time.Duration) {
 	reqMeta := agentMetaFromContext(ctx)
 	var cs *telemetry.ControlStore
 	if s.dynCtrl != nil {
@@ -1032,10 +1032,9 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 		})
 	}
 	if reqMeta.TraceID != "" && ts != nil {
-		nowNs := time.Now().UTC().UnixNano()
-		startNs := nowNs - dur.Nanoseconds()
+		startNs := start.UTC().UnixNano()
 		if startNs <= 0 {
-			startNs = nowNs
+			startNs = time.Now().UTC().UnixNano() - dur.Nanoseconds()
 		}
 		status := "ok"
 		errType := ""
@@ -1113,6 +1112,9 @@ func parseTraceparentHeader(raw string) (traceID, parentSpanID string, ok bool) 
 	}
 	ver, tid, pid, flags := parts[0], parts[1], parts[2], parts[3]
 	if len(ver) != 2 || !isLowerHex(ver) || ver == "ff" {
+		return "", "", false
+	}
+	if ver == "00" && len(parts) != 4 {
 		return "", "", false
 	}
 	if !isValidNonZeroHexID(tid, 32) || !isValidNonZeroHexID(pid, 16) {

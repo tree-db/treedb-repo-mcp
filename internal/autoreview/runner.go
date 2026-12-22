@@ -648,7 +648,9 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 					r.Logf("autoreview: pi runner timed out after %s; recovered valid partial JSON output", timeout)
 				}
 				partial.Runner = kind
-				partial.Provider = strings.TrimSpace(r.Provider)
+				if strings.TrimSpace(partial.Provider) == "" {
+					partial.Provider = strings.TrimSpace(r.Provider)
+				}
 				partial.Effort = strings.ToLower(strings.TrimSpace(r.Effort))
 				if strings.TrimSpace(partial.Model) == "" {
 					partial.Model = strings.TrimSpace(r.Model)
@@ -707,7 +709,9 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 		}
 	}
 	out.Runner = kind
-	out.Provider = strings.TrimSpace(r.Provider)
+	if strings.TrimSpace(out.Provider) == "" {
+		out.Provider = strings.TrimSpace(r.Provider)
+	}
 	out.Effort = strings.ToLower(strings.TrimSpace(r.Effort))
 	if strings.TrimSpace(out.Model) == "" {
 		out.Model = strings.TrimSpace(r.Model)

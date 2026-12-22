@@ -55,10 +55,13 @@ func TestMCPServer_TraceCorrelationHeadersEmitSpan(t *testing.T) {
 		"traceparent":       "00-" + traceID + "-" + parentSpanID + "-01",
 	})
 
-	// 3. All-zero / malformed headers are ignored (zero spans emitted).
+	// 3. All-zero / malformed headers (including version-00 with extra field) are ignored (zero spans emitted).
 	call(map[string]string{
 		"X-TreeDB-Trace-ID": strings.Repeat("0", 32),
 		"traceparent":       "ff-" + strings.Repeat("a", 32) + "-" + strings.Repeat("b", 16) + "-01",
+	})
+	call(map[string]string{
+		"traceparent": "00-" + strings.Repeat("c", 32) + "-" + strings.Repeat("d", 16) + "-01-extra",
 	})
 
 	// 4. Valid traceparent alone also correlates.
@@ -87,5 +90,9 @@ func TestMCPServer_TraceCorrelationHeadersEmitSpan(t *testing.T) {
 	spansZero, err := ts.ListByTraceID(context.Background(), strings.Repeat("0", 32))
 	if err != nil || len(spansZero) != 0 {
 		t.Fatalf("expected 0 spans for invalid all-zero trace_id, got %+v err=%v", spansZero, err)
+	}
+	spansExtra, err := ts.ListByTraceID(context.Background(), strings.Repeat("c", 32))
+	if err != nil || len(spansExtra) != 0 {
+		t.Fatalf("expected 0 spans for version-00 traceparent with extra field, got %+v err=%v", spansExtra, err)
 	}
 }
