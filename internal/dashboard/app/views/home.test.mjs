@@ -84,8 +84,10 @@ test('an error is new only when the period before is known not to have it', () =
   const before = { complete: true, total_spans: 5, top_errors: [{ fingerprint: 'a' }] };
   assert.deepEqual(newErrors(now, before).map((g) => [g.fingerprint, g.certain]), [['b', true]]);
   assert.deepEqual(newErrors(now, null), []);
-  assert.deepEqual(newErrors(now, { complete: true, total_spans: 0 }), [], 'nothing was recorded before');
-  assert.deepEqual(newErrors(now, { ...before, complete: false }), []);
+  const quiet = { complete: true, total_spans: 0, top_errors: [] };
+  assert.equal(newErrors(now, comparable(quiet, { total_spans: 1 })).length, 2, 'the first errors after a quiet period');
+  assert.deepEqual(newErrors(now, comparable(quiet, { total_spans: 0 })), [], 'recording had not started');
+  assert.deepEqual(newErrors(now, comparable({ ...before, complete: false }, { total_spans: 1 })), []);
   const full = { complete: true, total_spans: 5, top_errors: Array.from({ length: 10 }, (_, i) => ({ fingerprint: `x${i}` })) };
   assert.equal(newErrors(now, full)[0].certain, false);
   const withRest = { ...before, top_errors: [{ fingerprint: 'a' }, { fingerprint: 'other' }] };
