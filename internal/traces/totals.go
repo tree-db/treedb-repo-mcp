@@ -251,6 +251,17 @@ func (s *TraceStore) totalsUnreadable(hour int64, err error) {
 	s.wakeTotals()
 }
 
+// totalsTrusted reports whether every stored block still counts its spans. That a
+// block could not be removed is only known in memory.
+func (s *TraceStore) totalsTrusted() bool {
+	trusted := s.totals.col.Load() != nil
+	s.totals.unreadable.Range(func(_, _ any) bool {
+		trusted = false
+		return false
+	})
+	return trusted
+}
+
 func (s *TraceStore) wakeTotals() {
 	select {
 	case s.totals.wake <- struct{}{}:

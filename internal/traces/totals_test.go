@@ -251,6 +251,11 @@ func testTotalsMatchFullCount(t *testing.T, opts TraceStoreOptions, keepsBlocks 
 	if err := ts.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if !keepsBlocks { // as after a crash
+		if err := os.Remove(filepath.Join(dir, cleanCloseFile)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ts = openTotalsStore(t, dir, opts)
 	assertTotalsMatchFullCount(t, "after reopen", ts, now)
 	if !keepsBlocks {
@@ -1182,4 +1187,67 @@ func TestTotals_BlockThatCannotBeRemovedIsNotUsed(t *testing.T) {
 	buildAllTotals(t, ts)
 	assertBlocksEqualSpans(t, ts)
 	assertTotalsMatchFullCount(t, "after storage works again", ts, now)
+}
+
+// Without a durable log, blocks survive a clean close only.
+func TestTotals_KeptAfterCleanClose(t *testing.T) {
+	now := time.Now()
+	opts := totalsTestOptions
+	opts.DisableColumnar = true
+	change := func(t *testing.T, dir string) {
+		t.Helper()
+		name := filepath.Join(dir, "db", "index.db")
+		info, err := os.Stat(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(name, time.Time{}, info.ModTime().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		before func(ts *TraceStore)
+		after  func(t *testing.T, dir string)
+		kept   bool
+	}{
+		{name: "clean close", kept: true},
+		{name: "the file is missing, as after a crash", after: func(t *testing.T, dir string) {
+			if err := os.Remove(filepath.Join(dir, cleanCloseFile)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "another version changed the database", after: change},
+		{name: "a block could not be removed", before: func(ts *TraceStore) {
+			ts.totals.failWrite = func() error { return errors.New("storage says no") }
+			mustWrite(t, ts, randomSpan(rand.New(rand.NewPCG(12, 12)), 9000, now.Add(-30*time.Hour), time.Second))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ts := openTotalsStore(t, dir, opts)
+			mustWrite(t, ts, randomSpans(rand.New(rand.NewPCG(11, 11)), 0, 1500, now, 6*24*time.Hour)...)
+			buildAllTotals(t, ts)
+			if tc.before != nil {
+				tc.before(ts)
+			}
+			if err := ts.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.after != nil {
+				tc.after(t, dir)
+			}
+
+			ts = openTotalsStore(t, dir, opts)
+			if _, err := os.Stat(filepath.Join(dir, cleanCloseFile)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the file must not outlive the open: %v", err)
+			}
+			if blocks := assertBlocksEqualSpans(t, ts); (blocks > 0) != tc.kept {
+				t.Fatalf("%d blocks after the restart, want kept=%v", blocks, tc.kept)
+			}
+			assertTotalsMatchFullCount(t, "after the restart", ts, now)
+			buildAllTotals(t, ts)
+			assertBlocksEqualSpans(t, ts)
+		})
+	}
 }
