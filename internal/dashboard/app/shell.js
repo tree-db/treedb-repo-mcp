@@ -393,8 +393,8 @@ function initShell() {
     };
   }
 
-  // Go to the section that the address names, once. A later refresh must not pull
-  // the page back to it.
+  // Go to the section that the address names, once it is there. A later refresh must
+  // not pull the page back to it.
   function scrollToAnchor() {
     const { view, anchor } = store.getState();
     const target = anchorPending && anchor && activeModule?.id === view && document.getElementById(anchor);
@@ -460,7 +460,6 @@ function initShell() {
       updateSyncLabel();
 
       scrollToAnchor();
-      anchorPending = false;
     } catch (err) {
       if (controller.signal.aborted) return;
       refreshPhase = 'error';
