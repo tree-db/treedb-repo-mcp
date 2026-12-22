@@ -1017,7 +1017,18 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleTraceTimeseries(w, r)
 
+	case "/api/issues":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleListIssues(w, r)
+
 	default:
+		if fingerprint, ok := strings.CutPrefix(r.URL.Path, "/api/issues/"); ok {
+			h.handleIssue(w, r, fingerprint)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/traces/") {
 			if r.Method != http.MethodGet {
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
