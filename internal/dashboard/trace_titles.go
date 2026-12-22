@@ -7,10 +7,15 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
-// titledTrace is a trace summary with the name its agent published.
+// titledTrace is a trace summary with what the coordination service knows about
+// its session.
 type titledTrace struct {
 	traces.TraceSummary
 	Title string `json:"title,omitempty"`
+	// Set only when the trace itself names no agent or repo. They are apart from
+	// agent_id and repo because the list filters match only what a trace recorded.
+	SessionAgentID string `json:"session_agent_id,omitempty"`
+	SessionRepo    string `json:"session_repo,omitempty"`
 }
 
 // titleTraces adds agent, repo and title from the coordination service. Rows
@@ -39,10 +44,10 @@ func (h *Handler) titleTraces(list []traces.TraceSummary, scope *traces.Security
 			continue
 		}
 		if row.AgentID == "" {
-			row.AgentID = agent.AgentID
+			row.SessionAgentID = agent.AgentID
 		}
 		if row.Repo == "" {
-			row.Repo = agent.Repo
+			row.SessionRepo = agent.Repo
 		}
 		// A display name can hold prompt text, and the other fields are free text.
 		if scope == nil || !scope.RedactPayloads {

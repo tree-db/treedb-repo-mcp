@@ -73,6 +73,49 @@ func TestListTraces_HideInternalBeforeLimit(t *testing.T) {
 	}
 }
 
+// Work in a span that the filter leaves out still counts, but only if the caller
+// may see that span.
+func TestListTraces_FilterDoesNotHideWork(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+	failed := plumbing("mixed", 1, 10)
+	failed.Status = "error"
+	secret := plumbing("other-tenant", 1, 11)
+	secret.Status, secret.TenantID = "error", "tenant-b"
+	spans := []SpanRecord{failed, plumbing("mixed", 0, 20), secret, plumbing("other-tenant", 0, 19)}
+	for i := 0; i < 8; i++ {
+		spans = append(spans, plumbing(fmt.Sprintf("internal-%d", i), 0, int64(30+i)))
+	}
+	for i := range spans {
+		if spans[i].AgentID = "agent-a"; spans[i].TenantID == "" {
+			spans[i].TenantID = "tenant-a"
+		}
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatal(err)
+	}
+	scope := &SecurityContext{TenantID: "tenant-a"}
+	for _, q := range []ListTracesQuery{{Status: "ok"}, {Status: "ok", Limit: 1}, {Status: "ok", AgentID: "agent-a"}} {
+		q.Scope, q.HideInternal = scope, true
+		res, err := ts.ListTraces(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := traceIDs(res.Traces); !reflect.DeepEqual(got, []string{"mixed"}) || res.Traces[0].SpanCount != 1 {
+			t.Fatalf("%+v: got %+v, want the matching span of mixed", q, res.Traces)
+		}
+	}
+	res, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", Scope: scope})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tr := range res.Traces {
+		if tr.Internal != (tr.TraceID != "mixed") {
+			t.Errorf("%s: internal=%v", tr.TraceID, tr.Internal)
+		}
+	}
+}
+
 // A text search matches single spans, so it cannot tell that a trace is internal.
 func TestListTraces_TextSearchKeepsEveryMatch(t *testing.T) {
 	ctx := context.Background()

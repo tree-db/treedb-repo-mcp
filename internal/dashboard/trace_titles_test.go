@@ -77,13 +77,13 @@ func TestHandleListTraces_TitlesAndInternals(t *testing.T) {
 	}
 
 	all := list("", nil)
-	if got := all["t-known"]; got.Title != "Search ranking" || got.AgentID != "agent-a" || got.Repo != "example/one" {
+	if got := all["t-known"]; got.Title != "Search ranking" || got.SessionAgentID != "agent-a" || got.SessionRepo != "example/one" || got.AgentID != "" || got.Repo != "" {
 		t.Errorf("known session: %+v", got)
 	}
-	if got := all["t-mixed"]; got.Title != "Fixing the build" || got.Repo != "example/one" {
+	if got := all["t-mixed"]; got.Title != "Fixing the build" || got.Repo != "example/one" || got.SessionRepo != "" {
 		t.Errorf("current work is the second choice, and a stored repo is kept: %+v", got)
 	}
-	if got := all["t-unknown"]; got.Title != "" || got.AgentID != "" {
+	if got := all["t-unknown"]; got.Title != "" || got.SessionAgentID != "" {
 		t.Errorf("unknown session must stay as it is: %+v", got)
 	}
 	if got := all["t-plumbing"]; !got.Internal {
@@ -97,16 +97,16 @@ func TestHandleListTraces_TitlesAndInternals(t *testing.T) {
 	if got := scoped["t-one"]; got.Title != "Search ranking" {
 		t.Errorf("allowed repo: %+v", got)
 	}
-	if got := scoped["t-mixed"]; got.TraceID == "" || got.Title != "" || got.AgentID != "" {
+	if got := scoped["t-mixed"]; got.TraceID == "" || got.Title != "" || got.SessionAgentID != "" {
 		t.Errorf("an agent in another repo must not be shown: %+v", got)
 	}
-	if got := list("", &traces.SecurityContext{RedactPayloads: true})["t-known"]; got.Title != "" || got.AgentID != "agent-a" {
+	if got := list("", &traces.SecurityContext{RedactPayloads: true})["t-known"]; got.Title != "" || got.SessionAgentID != "agent-a" {
 		t.Errorf("redacted caller: %+v", got)
 	}
 	// Records without a tenant are never matched to a tenant's caller.
 	row := []traces.TraceSummary{{TraceID: "x", SessionID: known}}
 	for _, scope := range []*traces.SecurityContext{{TenantID: "tenant-a"}, {ACLGroups: []string{"team"}}} {
-		if got := h.titleTraces(row, scope)[0]; got.Title != "" || got.AgentID != "" || got.Repo != "" {
+		if got := h.titleTraces(row, scope)[0]; got.Title != "" || got.SessionAgentID != "" || got.SessionRepo != "" {
 			t.Errorf("scope %+v got %+v", scope, got)
 		}
 	}
