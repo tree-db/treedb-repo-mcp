@@ -2,34 +2,15 @@
  * Zero dependencies. Compatible with dark and light themes via:
  *   <html data-theme="dark">  (default)
  *   <html data-theme="light">
- * Values align with internal/dashboard/site/theme.css.
+ * Base palette tokens are imported strictly from /dashboard/site/theme.css
+ * (no raw hex or rgb/rgba color literals allowed under app/).
  */
 
+@import url("/dashboard/site/theme.css");
+
 :root,
-:root[data-theme="dark"] {
-  color-scheme: dark;
-
-  /* Base palette */
-  --bg: #070d12;
-  --surface: #0d1922;
-  --text: #e5f0fb;
-  --brand-green: #72ff48;
-  --accent-text: #72ff48;
-  --accent: #72ff48;
-  --accent-ink: #000000;
-  --accent-secondary: #3bc5ff;
-  --accent-red: #ff735e;
-
-  /* Contrast & depth knobs */
-  --glow: 0.65;
-  --border-contrast: 24%;
-  --shadow-depth: 45%;
-
-  /* Typography */
-  --font-display: "Space Grotesk", "Source Sans Pro", system-ui, sans-serif;
-  --font-body: "Source Sans Pro", system-ui, sans-serif;
-  --font-code: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-
+:root[data-theme="dark"],
+:root[data-theme="light"] {
   /* Derived semantic surfaces & text */
   --studio: color-mix(in srgb, var(--bg) 68%, var(--surface));
   --raised: color-mix(in srgb, var(--surface) 88%, var(--text));
@@ -85,42 +66,4 @@
   --z-header: 40;
   --z-overlay: 60;
   --z-modal: 80;
-}
-
-:root[data-theme="light"] {
-  color-scheme: light;
-
-  --bg: #f4f9fc;
-  --surface: #ffffff;
-  --text: #0c1923;
-  --brand-green: #2a7334;
-  --accent-text: #2a7334;
-  --accent: #72ff48;
-  --accent-ink: #000000;
-  --accent-secondary: #006a99;
-  --accent-red: #b43528;
-
-  --glow: 0.28;
-  --border-contrast: 22%;
-  --shadow-depth: 14%;
-}
-
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme]) {
-    color-scheme: light;
-
-    --bg: #f4f9fc;
-    --surface: #ffffff;
-    --text: #0c1923;
-    --brand-green: #2a7334;
-    --accent-text: #2a7334;
-    --accent: #72ff48;
-    --accent-ink: #000000;
-    --accent-secondary: #006a99;
-    --accent-red: #b43528;
-
-    --glow: 0.28;
-    --border-contrast: 22%;
-    --shadow-depth: 14%;
-  }
 }
