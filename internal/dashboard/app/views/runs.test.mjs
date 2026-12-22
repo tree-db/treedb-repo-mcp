@@ -5,7 +5,7 @@ import * as components from '../components.js';
 import { createStore, parseRoute, buildURL } from '../state.js';
 import { runLink } from './agents.js';
 import runsView, {
-  buildRunsQuery, costCell, errorCell, linkWindow, rangeSeconds, runTitle, runsWindow, sourceNotes,
+  buildRunsQuery, costCell, errorCell, linkWindow, localInput, rangeSeconds, runTitle, runsWindow, sourceNotes,
 } from './runs.js';
 import { outcomeNotes, outcomeNumbers } from './run-outcomes.js';
 
@@ -239,6 +239,14 @@ test('a custom range is used until a window is chosen', async () => {
   await other.settle();
   assert.match(other.requests.at(-1), /window=7d/);
   assert.doesNotMatch(other.url(), /since/);
+});
+
+test('the time fields show seconds and ISO times of an address', () => {
+  const at = Date.parse('2030-01-01T10:05:00Z');
+  const local = localInput(String(at / 1000));
+  assert.equal(new Date(local).getTime(), at);
+  assert.equal(localInput('2030-01-01T10:05:00Z'), local);
+  assert.equal(localInput('soon'), '');
 });
 
 test('empty, failed and stale lists say so', async () => {
