@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/buger/jsonparser"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
@@ -358,6 +360,77 @@ func runPiFollowUpRounds(
 	return out, nil
 }
 
+const (
+	piTraceWriteTimeout     = 5 * time.Second
+	piTraceWriteMaxRetries  = traces.DefaultIngestMaxRetries
+	piTraceWriteBaseBackoff = traces.DefaultIngestRetryBackoff
+	piTraceWriteMaxBackoff  = 1 * time.Second
+)
+
+func isRetriablePiTraceWriteErr(err error) bool {
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if backenddb.CommitPublicationAccepted(err) ||
+		errors.Is(err, collections.ErrCommitAmbiguous) ||
+		errors.Is(err, collections.ErrRecoveryRequired) ||
+		errors.Is(err, backenddb.ErrRecoveryRequired) {
+		return false
+	}
+	return true
+}
+
+func writePiTraceSpansWithRetry(
+	ctx context.Context,
+	writeFn func(context.Context, []traces.SpanRecord) (traces.WriteResult, error),
+	spans []traces.SpanRecord,
+	attemptTimeout time.Duration,
+	maxRetries int,
+	baseBackoff time.Duration,
+) (res traces.WriteResult, attempts int, err error) {
+	if len(spans) == 0 || writeFn == nil {
+		return traces.WriteResult{}, 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	baseCtx := context.WithoutCancel(ctx)
+	if attemptTimeout <= 0 {
+		attemptTimeout = piTraceWriteTimeout
+	}
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	if baseBackoff <= 0 {
+		baseBackoff = piTraceWriteBaseBackoff
+	}
+	for attempt := 0; ; attempt++ {
+		attempts = attempt + 1
+		wCtx, cancel := context.WithTimeout(baseCtx, attemptTimeout)
+		res, err = writeFn(wCtx, spans)
+		cancel()
+		if err == nil || attempt >= maxRetries || !isRetriablePiTraceWriteErr(err) || res.Accepted > 0 {
+			return res, attempts, err
+		}
+		delay := baseBackoff
+		for i := 0; i < attempt && delay < piTraceWriteMaxBackoff; i++ {
+			if delay > piTraceWriteMaxBackoff/2 {
+				delay = piTraceWriteMaxBackoff
+				break
+			}
+			delay *= 2
+		}
+		if delay > piTraceWriteMaxBackoff {
+			delay = piTraceWriteMaxBackoff
+		}
+		if delay > attemptTimeout {
+			delay = attemptTimeout
+		}
+		timer := time.NewTimer(delay)
+		<-timer.C
+	}
+}
+
 func (r *CLIRunner) persistPiTraceSpans(ctx context.Context, req ReviewRequest, traceID string, round int, start time.Time, prompt string, raw []byte) bool {
 	if r == nil || r.TraceStore == nil || len(bytes.TrimSpace(raw)) == 0 {
 		return false
@@ -391,20 +464,55 @@ func (r *CLIRunner) persistPiTraceSpans(ctx context.Context, req ReviewRequest, 
 	if len(spans) == 0 {
 		return false
 	}
-	wCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	wRes, err := r.TraceStore.WriteSpans(wCtx, spans)
+	wRes, attempts, err := writePiTraceSpansWithRetry(
+		ctx,
+		r.TraceStore.WriteSpans,
+		spans,
+		piTraceWriteTimeout,
+		piTraceWriteMaxRetries,
+		piTraceWriteBaseBackoff,
+	)
 	if err != nil {
 		if r.Logf != nil {
-			r.Logf("autoreview: persist pi trace spans failed (round=%d): %v", round, err)
+			if wRes.Accepted > 0 {
+				r.Logf("autoreview: persist pi trace spans post-insert error (round=%d, accepted=%d): %v", round, wRes.Accepted, err)
+			} else if attempts > 1 {
+				r.Logf("autoreview: persist pi trace spans failed (round=%d) after %d attempts: %v", round, attempts, err)
+			} else {
+				r.Logf("autoreview: persist pi trace spans failed (round=%d): %v", round, err)
+			}
 		}
-		return false
+		return wRes.Accepted > 0
 	}
 	return wRes.Accepted > 0
 }
 
 func (r *CLIRunner) persistPiReviewRootSpan(ctx context.Context, req ReviewRequest, traceID string, start, end time.Time, out ReviewOutput, retErr error) bool {
-	if r == nil || r.TraceStore == nil || strings.TrimSpace(traceID) == "" {
+	if r == nil || r.TraceStore == nil {
+		return false
+	}
+	model := strings.TrimSpace(out.Model)
+	if model == "" {
+		model = strings.TrimSpace(r.Model)
+	}
+	provider := strings.TrimSpace(out.Provider)
+	if provider == "" {
+		provider = strings.TrimSpace(r.Provider)
+	}
+	return persistPiReviewRootSpan(ctx, r.TraceStore, req, traceID, start, end, provider, model, retErr, r.Logf)
+}
+
+func persistPiReviewRootSpan(
+	ctx context.Context,
+	ts *traces.TraceStore,
+	req ReviewRequest,
+	traceID string,
+	start, end time.Time,
+	provider, model string,
+	retErr error,
+	logf func(string, ...any),
+) bool {
+	if ts == nil || strings.TrimSpace(traceID) == "" {
 		return false
 	}
 	normTID := traces.DeriveTraceID(traceID)
@@ -428,38 +536,41 @@ func (r *CLIRunner) persistPiReviewRootSpan(ctx context.Context, req ReviewReque
 		status = "error"
 		errMsg = retErr.Error()
 	}
-	model := strings.TrimSpace(out.Model)
-	if model == "" {
-		model = strings.TrimSpace(r.Model)
-	}
-	provider := strings.TrimSpace(out.Provider)
-	if provider == "" {
-		provider = strings.TrimSpace(r.Provider)
-	}
-	wCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
 	// Leave token counters unset on the synthetic root span so GetTraceTree and
 	// trace rollups do not double-count usage recorded on child Pi chat spans.
-	wRes, err := r.TraceStore.WriteSpans(wCtx, []traces.SpanRecord{{
-		TraceID:      normTID,
-		SpanID:       rootSpanID,
-		SessionID:    sessionID,
-		AgentID:      "autoreview-pi",
-		Client:       "pi",
-		Repo:         NormalizeRepoPattern(req.Repo),
-		OpName:       "autoreview",
-		Provider:     provider,
-		Model:        model,
-		Status:       status,
-		StartNs:      start.UTC().UnixNano(),
-		DurationMs:   durMs,
-		ErrorMessage: errMsg,
-	}})
+	wRes, attempts, err := writePiTraceSpansWithRetry(
+		ctx,
+		ts.WriteSpans,
+		[]traces.SpanRecord{{
+			TraceID:      normTID,
+			SpanID:       rootSpanID,
+			SessionID:    sessionID,
+			AgentID:      "autoreview-pi",
+			Client:       "pi",
+			Repo:         NormalizeRepoPattern(req.Repo),
+			OpName:       "autoreview",
+			Provider:     strings.TrimSpace(provider),
+			Model:        strings.TrimSpace(model),
+			Status:       status,
+			StartNs:      start.UTC().UnixNano(),
+			DurationMs:   durMs,
+			ErrorMessage: errMsg,
+		}},
+		piTraceWriteTimeout,
+		piTraceWriteMaxRetries,
+		piTraceWriteBaseBackoff,
+	)
 	if err != nil {
-		if r.Logf != nil {
-			r.Logf("autoreview: persist pi review root span failed: %v", err)
+		if logf != nil {
+			if wRes.Accepted > 0 {
+				logf("autoreview: persist pi review root span post-insert error (accepted=%d): %v", wRes.Accepted, err)
+			} else if attempts > 1 {
+				logf("autoreview: persist pi review root span failed after %d attempts: %v", attempts, err)
+			} else {
+				logf("autoreview: persist pi review root span failed: %v", err)
+			}
 		}
-		return false
+		return wRes.Accepted > 0
 	}
 	return wRes.Accepted > 0
 }
