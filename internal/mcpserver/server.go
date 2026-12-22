@@ -1339,10 +1339,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		default:
 			return errToolResult(fmt.Sprintf("invalid include_subagent_children %q (want active_only, all, or none)", params.IncludeSubagentChildren))
 		}
-		limit := params.Limit
-		if limit <= 0 {
-			limit = 25
-		}
+		limit := activityLimit(params.Limit)
 		includeStale := true
 		if params.IncludeStale != nil {
 			includeStale = *params.IncludeStale
@@ -1406,6 +1403,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			"stale_leases":  staleLeases,
 		}
 		var extSessions []coord.ExternalSessionHint
+		var trim func([]coord.AgentSummary, int) error
 		if s.dynCtrl != nil && s.dynCtrl.ControlStore() != nil {
 			cs := s.dynCtrl.ControlStore()
 			_, _, sessions, _, _ := cs.DashboardSnapshot(now, 80, 0)
@@ -1447,8 +1445,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if turns == nil {
 				turns = []telemetry.TurnRecord{}
 			}
-			resp["sessions"] = filteredSessions
-			resp["recent_turns"] = turns
+			trim = func(agents []coord.AgentSummary, total int) error {
+				return trimAgentActivity(resp, agents, total, filteredSessions, turns, limit)
+			}
 		} else {
 			sessions, turns := coordSvc.ListTurnsAndSessions(params.Repo, "", params.Status, params.SinceMinutes, limit)
 			for _, ss := range sessions {
@@ -1466,19 +1465,24 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 					TurnCount:   ss.TurnCount,
 				})
 			}
-			resp["sessions"] = sessions
-			resp["recent_turns"] = turns
+			trim = func(agents []coord.AgentSummary, total int) error {
+				return trimAgentActivity(resp, agents, total, sessions, turns, limit)
+			}
 		}
 		activeAgents, agentSummary := coordSvc.ListActiveAgents(ctx, coord.ActiveAgentsOptions{
 			Repo:                    params.Repo,
 			State:                   params.State,
 			SinceUnix:               sinceUnix,
-			Limit:                   100,
+			Limit:                   300,
 			ExternalSessions:        extSessions,
 			IncludeSubagentChildren: includeSubagentChildren,
 		})
-		resp["active_agents"] = activeAgents
 		resp["agent_summary"] = agentSummary
+		totalAgents := len(activeAgents)
+		if st := strings.ToLower(strings.TrimSpace(params.State)); st == "" || st == "all" {
+			// ListActiveAgents caps its rows; the summary counts every agent.
+			totalAgents = agentSummary.TotalCount
+		}
 		if callerAgent != "" {
 			if inbox, err := coordSvc.Inbox(ctx, coord.InboxOptions{
 				AgentID:   callerAgent,
@@ -1487,14 +1491,17 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				Limit:     20,
 			}); err == nil {
 				resp["unread_count"] = inbox.UnreadCount
-				resp["unread_messages"] = inbox.Messages
+				resp["unread_messages"] = compactMessages(inbox.Messages)
 			}
 		} else {
-			resp["recent_messages"] = coordSvc.ListMessages(ctx, coord.MessageListOptions{
+			resp["recent_messages"] = compactMessages(coordSvc.ListMessages(ctx, coord.MessageListOptions{
 				Repo:                 params.Repo,
 				ExcludeSessionPinned: true,
 				Limit:                15,
-			})
+			}))
+		}
+		if err := trim(activeAgents, totalAgents); err != nil {
+			return errToolResult("encode agent_activity: " + err.Error())
 		}
 		return jsonToolResult(resp)
 
@@ -1568,6 +1575,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if err != nil {
 				return errToolResult(err.Error())
 			}
+			res.Messages = compactMessages(res.Messages)
 			return jsonToolResult(res)
 		case "ack":
 			defer s.beginMutation()()
@@ -1627,6 +1635,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if ctx.Err() != nil {
 				return errToolResult(ctx.Err().Error())
 			}
+			res.Messages = compactMessages(res.Messages)
 			toolRes := jsonToolResult(res)
 			if toolRes.IsError {
 				return toolRes
@@ -4788,7 +4797,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"since_minutes":             map[string]any{"type": "integer"},
 					"include_stale":             map[string]any{"type": "boolean"},
 					"include_subagent_children": map[string]any{"type": "string", "enum": []string{"active_only", "all", "none"}, "description": "Subagent links (default: active_only)."},
-					"limit":                     map[string]any{"type": "integer"},
+					"limit":                     map[string]any{"type": "integer", "description": "Max agents, sessions, and turns each (default 25, max 100)."},
 				},
 			},
 		},
