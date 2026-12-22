@@ -1106,12 +1106,19 @@ func TestDashboard_TraceAPIsAndDisabledFallback(t *testing.T) {
 		TotalSpans  int                 `json:"total_spans"`
 		TotalTraces int                 `json:"total_traces"`
 		TopErrors   []traces.ErrorGroup `json:"top_errors"`
+		Samples     *int                `json:"latency_samples"`
 	}
 	if err := json.Unmarshal(rollRec.Body.Bytes(), &rollResp); err != nil {
 		t.Fatalf("decode rollups: %v", err)
 	}
 	if !rollResp.Enabled || rollResp.TotalSpans != 2 || rollResp.TotalTraces != 1 || len(rollResp.TopErrors) != 1 {
 		t.Fatalf("unexpected rollups response: %+v", rollResp)
+	}
+	if rollResp.Samples == nil || *rollResp.Samples != 2 {
+		t.Fatalf("latency_samples missing or wrong: %s", rollRec.Body.String())
+	}
+	if eg := rollResp.TopErrors[0]; eg.Fingerprint == "" || len(eg.ErrorTypes) != 1 || eg.ErrorTypes[0] != "timeout" {
+		t.Fatalf("top_errors lacks fingerprint or error_types: %s", rollRec.Body.String())
 	}
 
 	// 6. GET /api/traces returns the seeded trace.

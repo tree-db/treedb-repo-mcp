@@ -984,3 +984,29 @@ test('Auto Reviews renders per-runner/model rollups, telemetry sublines, and saf
   assert.match(h.root.textContent, /-1 removed/);
   reposView.unmount(h.ctx);
 });
+
+test('Repositories say Empty index only when nothing worse applies', async () => {
+  const repo = (name, extra) => ({ name, files_indexed: 0, lag_commits: 0, health: 'green', watcher_state: 'watching', ...extra });
+  const h = createHarness({
+    stateOverrides: { subview: 'list' },
+    getImpl: async (path) => (path.startsWith('/api/dashboard') ? {
+      repos: [
+        repo('example/empty'),
+        repo('example/full', { files_indexed: 5 }),
+        repo('example/behind', { lag_commits: 3 }),
+        repo('example/syncing', { health: 'syncing' }),
+        repo('example/broken', { health: 'error' }),
+      ],
+    } : {}),
+  });
+  await reposView.mount(h.ctx);
+  await reposView.refresh(h.ctx);
+  const rows = h.root.querySelectorAll('tr').map((tr) => tr.textContent);
+  const has = (name) => rows.find((r) => r.includes(name)).includes('Empty index');
+  assert.deepEqual(
+    ['empty', 'full', 'behind', 'syncing', 'broken'].map((n) => has(`example/${n}`)),
+    [true, false, false, false, false],
+  );
+  assert.match(rows.find((r) => r.includes('example/behind')), /3 behind/);
+  reposView.unmount(h.ctx);
+});
