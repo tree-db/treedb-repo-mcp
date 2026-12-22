@@ -773,7 +773,7 @@ test('Trace Explorer renders cycle-safe Span Waterfall and opens Span Payload in
           top_errors: [{ error_type: 'tool_error', count: 1, sample_trace_id: 'tr-1', sample_message: xssPayload }],
         };
       }
-      if (path === '/api/traces/tr-1?payloads=0') {
+      if (path === '/api/traces/tr-1?payloads=0&view=turns') {
         return {
           enabled: true,
           trace_id: 'tr-1',
@@ -831,10 +831,10 @@ test('Trace Explorer renders cycle-safe Span Waterfall and opens Span Payload in
 
   // The click only changes the URL. The refresh that follows loads the trace, once.
   assert.deepEqual(navigateCalls, [{ view: 'telemetry', opts: { subview: 'traces', params: { trace_id: 'tr-1' } } }]);
-  assert.equal(calls.filter((p) => p === '/api/traces/tr-1?payloads=0').length, 0);
+  assert.equal(calls.filter((p) => p === '/api/traces/tr-1?payloads=0&view=turns').length, 0);
   await telemetryView.refresh(ctx);
   await telemetryView.refresh(ctx);
-  assert.equal(calls.filter((p) => p === '/api/traces/tr-1?payloads=0').length, 1);
+  assert.equal(calls.filter((p) => p === '/api/traces/tr-1?payloads=0&view=turns').length, 1);
   assert.equal(ctx.root.querySelector('.traces-table'), null, 'an open trace replaces the list');
   const spanRows = ctx.root.querySelectorAll('[data-span-id]');
   assert.equal(spanRows.length, 2, 'cycle-safe traversal must visit each span exactly once');
@@ -875,7 +875,7 @@ test('an unknown trace shows the API error with Retry and Back', async () => {
   const { ctx } = makeCtx({
     state: { subview: 'traces', window: '24h', params: { trace_id: 'missing' } },
     responder: (path) => {
-      if (path === '/api/traces/missing?payloads=0') throw new Error('trace not found');
+      if (path === '/api/traces/missing?payloads=0&view=turns') throw new Error('trace not found');
       return path.startsWith('/api/traces?') ? { enabled: true, traces: [] } : {};
     },
   });
@@ -1184,7 +1184,7 @@ test('Traces subview auto-loads trace waterfall when trace_id deep-link param is
     responder: (path) => {
       calls.push(path);
       if (path.startsWith('/api/traces/rollups')) return { total_spans: 0 };
-      if (path === `/api/traces/${tid}?payloads=0`) {
+      if (path === `/api/traces/${tid}?payloads=0&view=turns`) {
         return {
           trace_id: tid,
           roots: [
@@ -1204,7 +1204,7 @@ test('Traces subview auto-loads trace waterfall when trace_id deep-link param is
   await telemetryView.refresh(ctx);
   await new Promise((r) => setTimeout(r, 20));
 
-  assert.ok(calls.includes(`/api/traces/${tid}?payloads=0`), `expected /api/traces/${tid} fetch, got ${calls.join(', ')}`);
+  assert.ok(calls.includes(`/api/traces/${tid}?payloads=0&view=turns`), `expected /api/traces/${tid} fetch, got ${calls.join(', ')}`);
   assert.equal(ctx.root.querySelectorAll('[data-span-id="sp-root"]').length, 1);
 
   telemetryView.unmount(ctx);
@@ -1360,7 +1360,7 @@ test('span payloads load on selection, late replies are ignored, and errors can 
   await telemetryView.mount(ctx);
   await telemetryView.refresh(ctx);
   await tick();
-  assert.ok(calls.includes('/api/traces/t5?payloads=0'));
+  assert.ok(calls.includes('/api/traces/t5?payloads=0&view=turns'));
   assert.equal(spanCalls(), 0);
 
   await pick('a');
@@ -1426,5 +1426,29 @@ test('a 10,000-span trace draws few rows, and find, collapse and keys still reac
 
   row('p900').querySelector('[data-toggle-span]').click();
   assert.equal(row('p900').getAttribute('aria-expanded'), 'false');
+  telemetryView.unmount(ctx);
+});
+
+test('a grouped Claude session shows event names and the permission decision', async () => {
+  const span = (span_id, op_name, more = {}) => ({ span_id, op_name, status: 'ok', duration_ms: 5, ...more });
+  const roots = [{
+    span: span('view-1', 'Turn 1'),
+    children: [
+      { span: span('log-a', 'log_event'), label: 'user_prompt' },
+      { span: span('log-b', 'execute_tool', { tool_name: 'Bash' }), decision: 'accept', merged_span_ids: ['log-c'] },
+    ],
+  }];
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
+    responder: (path) => (path.startsWith('/api/traces/t5') ? { enabled: true, trace_id: 't5', roots } : { enabled: true, traces: [] }),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(ctx.root.querySelectorAll('.waterfall-op').map((n) => n.textContent), ['Turn 1', 'user_prompt', 'execute_tool:Bash']);
+  ctx.root.querySelector('[data-span-id="log-b"]').click();
+  assert.match(ctx.root.querySelector('.span-inspector').textContent, /Permissionaccept/);
+  ctx.root.querySelector('[data-span-id="log-a"]').click();
+  assert.match(ctx.root.querySelector('.span-inspector').textContent, /Span Inspector · user_prompt/);
   telemetryView.unmount(ctx);
 });

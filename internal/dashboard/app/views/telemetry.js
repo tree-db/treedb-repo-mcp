@@ -1725,7 +1725,7 @@ async function loadTraceTree(ctx, traceId, spanId = '') {
   renderActiveTab(ctx);
   showTraceHeading();
   try {
-    const data = await ctx.api.get(`/api/traces/${encodeURIComponent(traceId)}?payloads=0`);
+    const data = await ctx.api.get(`/api/traces/${encodeURIComponent(traceId)}?payloads=0&view=turns`);
     if (st !== stateRef || !st.mounted || gen !== st.traceDetailGen || st.activeTraceId !== traceId) return;
     st.traceTreeData = data;
     st.traceRows = flattenSpanTree(data?.roots);

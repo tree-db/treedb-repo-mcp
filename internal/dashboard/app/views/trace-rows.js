@@ -25,7 +25,7 @@ export function flattenSpanTree(roots) {
       visited.add(id);
     }
     const index = rows.length;
-    const row = { id, span, depth, parent, index, hasPayload: Boolean(node.has_payload) };
+    const row = { id, span, label: node.label || '', decision: node.decision || '', depth, parent, index, hasPayload: Boolean(node.has_payload) };
     rows.push(row);
     number((Array.isArray(node.children) ? node.children : []).map((c) => walk(c, depth + 1, index)).filter(Boolean));
     row.end = rows.length;
@@ -68,8 +68,8 @@ export function expandTo(rows, collapsed, id) {
 export function findSpans(rows, query) {
   const q = String(query || '').trim().toLowerCase();
   if (!q) return [];
-  return rows.filter(({ id, span }) => id
-    && [span.op_name, span.tool_name, span.model, span.status].some((v) => String(v || '').toLowerCase().includes(q)));
+  return rows.filter(({ id, span, label }) => id
+    && [label, span.op_name, span.tool_name, span.model, span.status].some((v) => String(v || '').toLowerCase().includes(q)));
 }
 
 // The next or previous match after the selected span, going round at the ends.
@@ -137,7 +137,7 @@ export function createSpanList(ctx, opts) {
     const { span } = row;
     const selected = i === selectedIndex;
     const tone = span.status === 'error' ? 'danger' : (span.tool_name ? 'info' : 'ok');
-    const name = span.tool_name ? `${span.op_name || 'tool'}:${span.tool_name}` : (span.op_name || row.id);
+    const name = row.label || (span.tool_name ? `${span.op_name || 'tool'}:${span.tool_name}` : (span.op_name || row.id));
     const parent = hasChildren(row);
     const closed = opts.collapsed.has(row.id);
 

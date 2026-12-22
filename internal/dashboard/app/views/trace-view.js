@@ -42,7 +42,7 @@ export function revealInspector(root) {
 }
 
 // detail: { loading, error, onRetry, span }. span carries the payload text once loaded.
-function renderSpanInspector(ctx, listed, detail) {
+function renderSpanInspector(ctx, listed, detail, { label, decision }) {
   const { el, definitionGrid, errorState, fmtDur, fmtTokens } = ctx.ui;
   const span = detail?.span || listed;
   const meta = [
@@ -50,6 +50,7 @@ function renderSpanInspector(ctx, listed, detail) {
     { label: 'Parent Span', value: span.parent_span_id || 'root', mono: true },
     { label: 'Operation', value: span.op_name || '—', mono: true },
     { label: 'Tool', value: span.tool_name || '', mono: true },
+    { label: 'Permission', value: decision },
     { label: 'Model', value: span.model || '', mono: true },
     { label: 'Status', value: span.status || 'ok' },
     { label: 'Duration', value: fmtDur(span.duration_ms) },
@@ -83,7 +84,7 @@ function renderSpanInspector(ctx, listed, detail) {
   };
 
   return el('div', { class: 'span-inspector', dataset: { inspectSpan: span.span_id || '' } },
-    el('h4', { class: 'panel-subtitle' }, `Span Inspector · ${span.op_name || span.span_id}`),
+    el('h4', { class: 'panel-subtitle' }, `Span Inspector · ${label || span.op_name || span.span_id}`),
     definitionGrid(meta),
     renderPayloads(),
   );
@@ -138,7 +139,8 @@ function renderTraceBody(ctx, model) {
   if (flat.length === 0) return emptyState('No spans found in this trace');
 
   const win = timeWindow(tree, flat, model.zoomId);
-  const selected = model.selectedSpanId ? flat.find((row) => row.id === model.selectedSpanId)?.span : null;
+  const selectedRow = model.selectedSpanId ? flat.find((row) => row.id === model.selectedSpanId) : null;
+  const selected = selectedRow?.span;
   const shortcuts = findShortcuts(flat);
 
   return el('div', null,
@@ -171,7 +173,7 @@ function renderTraceBody(ctx, model) {
         onKey: model.onKey,
       }),
       selected
-        ? renderSpanInspector(ctx, selected, model.detail)
+        ? renderSpanInspector(ctx, selected, model.detail, selectedRow)
         : el('p', { class: 'muted text-xs waterfall-hint' }, 'Select a span to see its details here.'),
     ),
   );
