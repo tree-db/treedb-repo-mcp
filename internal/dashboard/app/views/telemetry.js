@@ -1272,7 +1272,8 @@ const SPAN_SETTLE_MS = 200;
 
 function handleRowKey(ctx, ev) {
   if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
-  const at = st.selectedSpanId || ev.target?.dataset?.spanId || '';
+  // The focused row can differ from the selected one, whose row may be hidden.
+  const at = ev.target?.dataset?.spanId || st.selectedSpanId || '';
   const action = keyAction(st.traceRows, st.traceCollapsed, at, ev.key);
   if (!action) return;
   ev.preventDefault();
@@ -1290,7 +1291,7 @@ function handleRowKey(ctx, ev) {
     }, SPAN_SETTLE_MS);
   }
   renderActiveTab(ctx);
-  const id = st.selectedSpanId || at;
+  const id = action.select || at;
   showRow(st.bodyEl, id, { centre: false });
   st.bodyEl.querySelector(`.waterfall-row[data-span-id="${CSS.escape(id)}"]`)?.focus?.({ preventScroll: true });
 }

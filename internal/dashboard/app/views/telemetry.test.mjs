@@ -229,6 +229,7 @@ globalThis.document = {
 };
 
 const components = await import('../components.js');
+globalThis.CSS ??= { escape: (v) => String(v) };
 const { default: telemetryView, fmtCost, summarizeCall } = await import('./telemetry.js');
 
 function makeCtx(overrides = {}) {
@@ -1426,5 +1427,14 @@ test('a 10,000-span trace draws few rows, and find, collapse and keys still reac
 
   row('p900').querySelector('[data-toggle-span]').click();
   assert.equal(row('p900').getAttribute('aria-expanded'), 'false');
+
+  // The selected row is now hidden. Keys act on the row that has focus.
+  const key = (name) => row('p900').closest('.waterfall-list').dispatchEvent({
+    type: 'keydown', key: name, target: row('p900'), preventDefault() {},
+  });
+  key('ArrowRight');
+  assert.equal(row('p900').getAttribute('aria-expanded'), 'true');
+  key('ArrowUp');
+  assert.equal(row('p899').getAttribute('aria-selected'), 'true');
   telemetryView.unmount(ctx);
 });
