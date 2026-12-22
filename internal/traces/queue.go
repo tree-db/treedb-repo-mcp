@@ -71,6 +71,9 @@ type IngestQueue struct {
 	ch     chan SpanRecord
 	done   chan struct{}
 
+	workerCtx    context.Context
+	cancelWorker context.CancelFunc
+
 	enqueued atomic.Int64
 	flushed  atomic.Int64
 	dropped  atomic.Int64
@@ -81,11 +84,14 @@ type IngestQueue struct {
 // NewIngestQueue starts a bounded async batching writer goroutine for store.
 func NewIngestQueue(store *TraceStore, opts IngestQueueOptions) *IngestQueue {
 	opts = opts.withDefaults()
+	workerCtx, cancelWorker := context.WithCancel(context.Background())
 	q := &IngestQueue{
-		store: store,
-		opts:  opts,
-		ch:    make(chan SpanRecord, opts.Capacity),
-		done:  make(chan struct{}),
+		store:        store,
+		opts:         opts,
+		ch:           make(chan SpanRecord, opts.Capacity),
+		done:         make(chan struct{}),
+		workerCtx:    workerCtx,
+		cancelWorker: cancelWorker,
 	}
 	go q.run()
 	return q
@@ -203,6 +209,10 @@ func (q *IngestQueue) Shutdown(ctx context.Context) error {
 	case <-q.done:
 		return nil
 	case <-ctx.Done():
+		// Cancel the worker context so any in-flight WriteSpans blocked on
+		// lockWrite releases s.mu.RLock() promptly instead of deadlocking
+		// Close() when it acquires s.mu.Lock().
+		q.cancelWorker()
 		return ctx.Err()
 	}
 }
@@ -232,6 +242,7 @@ func dedupeBatchInPlace(batch []SpanRecord, seen map[spanBatchKey]int) []SpanRec
 
 func (q *IngestQueue) run() {
 	defer close(q.done)
+	defer q.cancelWorker()
 
 	batch := make([]SpanRecord, 0, q.opts.BatchSize)
 	seen := make(map[spanBatchKey]int, q.opts.BatchSize)
@@ -263,7 +274,7 @@ func (q *IngestQueue) run() {
 		rawLen := len(batch)
 		deduped := dedupeBatchInPlace(batch, seen)
 		if q.store != nil {
-			res, err := q.store.WriteSpans(context.Background(), deduped)
+			res, err := q.store.WriteSpans(q.workerCtx, deduped)
 			if err != nil {
 				q.failed.Add(int64(len(deduped) - res.Accepted))
 				if q.opts.Logf != nil {

@@ -10,10 +10,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/buger/jsonparser"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
@@ -125,6 +127,8 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 		if err != nil {
 			return res, fmt.Errorf("traces: prune tier-2 scan: %w", err)
 		}
+		var delRawBuf []byte
+		delIDs := make([][]byte, 0, pruneDeleteChunk)
 		for off := 0; off < len(expiredIDs); off += pruneDeleteChunk {
 			if err := ctx.Err(); err != nil {
 				return res, err
@@ -138,18 +142,58 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 				s.unlockWrite()
 				return res, nil
 			}
-			var n int
-			if s.opts.EnableEngineRLS {
-				n, err = col.DeleteBatchContext(bypassCtx, expiredIDs[off:end])
-			} else {
-				n, err = col.DeleteBatch(expiredIDs[off:end])
+			// Re-verify StartNs < metaCutoff under writeSem before deleting so
+			// a span deleted by an overlapping prune and reinserted with a fresh
+			// timestamp since the unlocked scan is never deleted.
+			reader, rErr := doccodec.NewReader(col)
+			if rErr != nil {
+				s.unlockWrite()
+				return res, rErr
 			}
-			if err == nil && n > 0 {
-				s.pruneMutationGen.Add(1)
+			delIDs = delIDs[:0]
+			var chunkErr error
+			for _, id := range expiredIDs[off:end] {
+				if cErr := ctx.Err(); cErr != nil {
+					chunkErr = cErr
+					break
+				}
+				var doc []byte
+				var found bool
+				doc, delRawBuf, found, chunkErr = reader.GetIntoJSONContext(bypassCtx, id, delRawBuf)
+				if chunkErr != nil {
+					break
+				}
+				if !found || len(doc) == 0 {
+					continue
+				}
+				startNs, sErr := spanStartNsFromJSON(doc)
+				if sErr != nil {
+					chunkErr = sErr
+					break
+				}
+				if startNs >= metaCutoff {
+					continue
+				}
+				delIDs = append(delIDs, id)
+			}
+			_ = reader.Close()
+			var n int
+			if chunkErr == nil && len(delIDs) > 0 {
+				if s.opts.EnableEngineRLS {
+					n, chunkErr = col.DeleteBatchContext(bypassCtx, delIDs)
+				} else {
+					n, chunkErr = col.DeleteBatch(delIDs)
+				}
+				if chunkErr == nil && n > 0 {
+					s.pruneMutationGen.Add(1)
+				}
 			}
 			s.unlockWrite()
-			if err != nil {
-				return res, fmt.Errorf("traces: prune tier-2 delete: %w", err)
+			if chunkErr != nil {
+				if errors.Is(chunkErr, context.Canceled) || errors.Is(chunkErr, context.DeadlineExceeded) {
+					return res, chunkErr
+				}
+				return res, fmt.Errorf("traces: prune tier-2 delete: %w", chunkErr)
 			}
 			res.DeletedSpans += n
 			if s.pruneAfterChunkHook != nil {
@@ -289,6 +333,21 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 		}
 	}
 	return res, nil
+}
+
+func spanStartNsFromJSON(raw []byte) (int64, error) {
+	var startNs int64
+	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		if string(key) == "start_ns" {
+			v, err := jsoncodec.Int64(val, dt)
+			if err != nil {
+				return err
+			}
+			startNs = v
+		}
+		return nil
+	})
+	return startNs, err
 }
 
 func hasStrippablePayload(rec *SpanRecord) bool {

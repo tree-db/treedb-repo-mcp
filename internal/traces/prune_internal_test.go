@@ -467,6 +467,166 @@ func TestTraceStore_EnqueueAsyncNonBlockingWhileWriteLocked(t *testing.T) {
 	t.Fatalf("timed out waiting for async span flush; stats=%+v", ts.AsyncQueueStats())
 }
 
+func TestTraceStore_PruneTier2DoesNotDeleteConcurrentlyRefreshedSpan(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{
+		RawPayloadTTL: 14 * 24 * time.Hour,
+		MetadataTTL:   90 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	oldTs := now.Add(-100 * 24 * time.Hour).UnixNano()
+	total := pruneDeleteChunk + 16
+	batch := make([]SpanRecord, total)
+	for i := range batch {
+		batch[i] = SpanRecord{
+			TraceID:   fmt.Sprintf("tier2-toctou-tr-%03d", i),
+			SpanID:    fmt.Sprintf("tier2-toctou-sp-%03d", i),
+			StartNs:   oldTs + int64(i),
+			InputText: fmt.Sprintf("expired %d", i),
+		}
+	}
+	if _, err := ts.WriteSpans(ctx, batch); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	var refreshedTraceID, refreshedSpanID string
+	var once sync.Once
+	var hookErr atomic.Value
+	ts.pruneAfterChunkHook = func(phase string, _ int) {
+		if phase != "delete" {
+			return
+		}
+		once.Do(func() {
+			for i := range batch {
+				_, ok, gErr := ts.GetSpan(ctx, batch[i].TraceID, batch[i].SpanID)
+				if gErr != nil {
+					hookErr.Store(gErr)
+					return
+				}
+				if ok {
+					refreshedTraceID = batch[i].TraceID
+					refreshedSpanID = batch[i].SpanID
+					freshTs := now.Add(-time.Hour).UnixNano()
+					refreshedRec := SpanRecord{
+						TraceID:     refreshedTraceID,
+						SpanID:      refreshedSpanID,
+						StartNs:     freshTs,
+						StartNsDesc: startNsDesc(freshTs),
+						InputText:   "reinserted-fresh-span",
+					}
+					raw, mErr := marshalSpanForStorage(&refreshedRec)
+					if mErr != nil {
+						hookErr.Store(mErr)
+						return
+					}
+					if lErr := ts.lockWrite(ctx); lErr != nil {
+						hookErr.Store(lErr)
+						return
+					}
+					uErr := doccodec.UpdateBatchJSONContext(ctx, ts.spansCollection(), [][]byte{SpanKey(refreshedTraceID, refreshedSpanID)}, [][]byte{raw})
+					ts.unlockWrite()
+					if uErr != nil {
+						hookErr.Store(uErr)
+					}
+					return
+				}
+			}
+			hookErr.Store(errors.New("expected at least one remaining span after delete chunk 1"))
+		})
+	}
+
+	pr, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if v := hookErr.Load(); v != nil {
+		t.Fatal(v)
+	}
+	if pr.DeletedSpans != total-1 {
+		t.Fatalf("DeletedSpans = %d, want %d (refreshed span preserved)", pr.DeletedSpans, total-1)
+	}
+	got, ok, err := ts.GetSpan(ctx, refreshedTraceID, refreshedSpanID)
+	if err != nil || !ok {
+		t.Fatalf("GetSpan refreshed: ok=%v err=%v", ok, err)
+	}
+	if got.InputText != "reinserted-fresh-span" {
+		t.Fatalf("refreshed span payload = %q, want reinserted-fresh-span", got.InputText)
+	}
+}
+
+func TestTraceStore_CloseSerializesQueueDrainAndReportsTimeout(t *testing.T) {
+	// 1. Concurrent Close calls must serialize across async queue drain so the
+	//    second caller cannot close the DB before queued spans finish flushing.
+	ts1, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db-serial"), TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore(serial): %v", err)
+	}
+	if err := ts1.lockWrite(context.Background()); err != nil {
+		t.Fatalf("lockWrite: %v", err)
+	}
+	if enq, drop, err := ts1.EnqueueAsync([]SpanRecord{{
+		TraceID:   "close-serial-tr",
+		SpanID:    "close-serial-sp",
+		StartNs:   time.Now().UTC().UnixNano(),
+		InputText: "drain before db close",
+	}}); err != nil || enq != 1 || drop != 0 {
+		ts1.unlockWrite()
+		t.Fatalf("EnqueueAsync = (%d, %d, %v), want (1, 0, nil)", enq, drop, err)
+	}
+	errCh := make(chan error, 2)
+	go func() { errCh <- ts1.Close() }()
+	go func() { errCh <- ts1.Close() }()
+	time.Sleep(80 * time.Millisecond)
+	ts1.unlockWrite()
+	for i := 0; i < 2; i++ {
+		if cErr := <-errCh; cErr != nil {
+			t.Fatalf("concurrent Close #%d failed: %v", i, cErr)
+		}
+	}
+	reopened, err := OpenTraceStore(ts1.Dir(), TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("reopen serial dir: %v", err)
+	}
+	defer reopened.Close()
+	if got, ok, err := reopened.GetSpan(context.Background(), "close-serial-tr", "close-serial-sp"); err != nil || !ok || got.InputText != "drain before db close" {
+		t.Fatalf("reopened GetSpan = (ok=%v, err=%v, input=%q), want persisted span", ok, err, got.InputText)
+	}
+
+	// 2. When async queue shutdown times out, Close must return an error wrapping
+	//    context.DeadlineExceeded while still completing DB teardown.
+	ts2, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db-timeout"), TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore(timeout): %v", err)
+	}
+	ts2.asyncShutdownTimeout = 50 * time.Millisecond
+	if err := ts2.lockWrite(context.Background()); err != nil {
+		t.Fatalf("lockWrite(2): %v", err)
+	}
+	if _, _, err := ts2.EnqueueAsync([]SpanRecord{{
+		TraceID:   "close-timeout-tr",
+		SpanID:    "close-timeout-sp",
+		StartNs:   time.Now().UTC().UnixNano(),
+		InputText: "stalled during close",
+	}}); err != nil {
+		ts2.unlockWrite()
+		t.Fatalf("EnqueueAsync(2): %v", err)
+	}
+	closeErr := ts2.Close()
+	ts2.unlockWrite()
+	if !errors.Is(closeErr, context.DeadlineExceeded) {
+		t.Fatalf("Close err = %v, want context.DeadlineExceeded", closeErr)
+	}
+	if !ts2.closed {
+		t.Fatal("expected DB teardown to complete despite async queue shutdown timeout")
+	}
+}
+
 func TestTraceStore_CompactStorageOptionsAllowsCoalesceAndSmallLaneConsolidation(t *testing.T) {
 	opts := traceStoreCompactStorageOptions()
 	if opts.Mode != backenddb.CompactStorageFull {

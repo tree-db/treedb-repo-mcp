@@ -39,6 +39,7 @@ type TraceStore struct {
 	columnarEnabled bool
 	bm25Enabled     bool
 
+	closeMu      sync.Mutex    // serializes Close() across async queue drain and DB teardown
 	mu           sync.RWMutex  // RLock for active operations; Lock ONLY for Close()
 	writeSem     chan struct{} // 1-buffered semaphore serializing span mutations (context-cancellable)
 	writeWaiters atomic.Int64  // count of callers blocked waiting on writeSem (signals Prune to yield)
@@ -47,9 +48,10 @@ type TraceStore struct {
 	syncMu       sync.Mutex    // serializes FlushAll + Checkpoint
 	closed       bool
 
-	asyncQueueMu sync.Mutex
-	asyncQueue   *IngestQueue
-	asyncClosed  atomic.Bool
+	asyncQueueMu         sync.Mutex
+	asyncQueue           *IngestQueue
+	asyncClosed          atomic.Bool
+	asyncShutdownTimeout time.Duration // 0 defaults to 5s
 
 	tmplEnc             collections.TemplateV1Encoder
 	unflushedBytes      int64
@@ -1075,26 +1077,37 @@ func (s *TraceStore) Close() error {
 	if s == nil {
 		return nil
 	}
-	// Stop and drain the async queue before acquiring s.mu.Lock() so its
-	// background worker can finish any in-flight WriteSpans without deadlocking.
+	// Serialize concurrent Close() calls across both async queue draining and
+	// database teardown so a second caller cannot close the DB while the first
+	// is still draining queued spans. s.mu remains unlocked during the drain
+	// so the queue worker can complete in-flight WriteSpans calls.
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+
+	var errs []error
 	s.asyncQueueMu.Lock()
 	s.asyncClosed.Store(true)
 	asyncQ := s.asyncQueue
 	s.asyncQueue = nil
 	s.asyncQueueMu.Unlock()
 	if asyncQ != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = asyncQ.Shutdown(shutCtx)
+		timeout := s.asyncShutdownTimeout
+		if timeout <= 0 {
+			timeout = 5 * time.Second
+		}
+		shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		if err := asyncQ.Shutdown(shutCtx); err != nil {
+			errs = append(errs, fmt.Errorf("traces: shutdown async queue: %w", err))
+		}
 		cancel()
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil
+		return errors.Join(errs...)
 	}
 	s.closed = true
-	var errs []error
 	if s.manager != nil {
 		s.syncMu.Lock()
 		if err := s.flushAllWithRetry(); err != nil {
