@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  barBox, expandTo, findSpans, flattenSpanTree, keyAction, stepMatch, timeWindow, visibleRange, visibleRows,
+  barBox, expandTo, findSpans, flattenSpanTree, fmtTick, keyAction, stepMatch, timeWindow, visibleRange, visibleRows,
 } from './trace-rows.js';
 
 const node = (span_id, fields = {}, children = []) => ({ span: { span_id, status: 'ok', ...fields }, children });
@@ -69,6 +69,22 @@ test('arrow keys move, collapse and expand', () => {
     assert.equal(keyAction(rows, open, id, key), null, `${id} ${key}`);
   }
   assert.equal(keyAction([], open, '', 'ArrowDown'), null);
+});
+
+test('marks on a short ruler can be told apart', () => {
+  const marks = (ms) => [0, 0.25, 0.5, 0.75, 1].map((f) => fmtTick(ms * f, ms, (v) => `${Math.round(v)}ms`));
+  assert.deepEqual(marks(1), ['0', '0.25ms', '0.5ms', '0.75ms', '1ms']);
+  assert.deepEqual(marks(400), ['0', '100ms', '200ms', '300ms', '400ms']);
+});
+
+test('a very deep trace is flattened in order', () => {
+  const depth = 50000;
+  let chain = null;
+  for (let i = depth - 1; i >= 0; i -= 1) chain = node(`d${i}`, {}, chain ? [chain] : []);
+  const rows = flattenSpanTree([chain, node('after')]);
+  assert.equal(rows.length, depth + 1);
+  assert.deepEqual([rows[0].end, rows[0].setSize, rows[depth - 1].depth, rows[depth - 1].parent], [depth, 2, depth - 1, depth - 2]);
+  assert.deepEqual([rows[depth].id, rows[depth].depth, rows[depth].parent, rows[depth].pos], ['after', 0, -1, 2]);
 });
 
 test('zoom changes the time window, and bars outside it are not drawn', () => {

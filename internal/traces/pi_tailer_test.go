@@ -352,6 +352,34 @@ func TestPiTailer_EndToEndTraceStorePresencePartialLineAndRedaction(t *testing.T
 	}
 }
 
+func TestPiTailer_SendsReportedZeroCost(t *testing.T) {
+	for cost, want := range map[string]string{
+		`,"cost":{"total":0}`:            costReported,
+		`,"cost":{"input":0,"output":0}`: costReported,
+		`,"cost":0`:                      costReported,
+		`,"cost":{}`:                     costEstimated,
+		``:                               costEstimated,
+	} {
+		var scratch []byte
+		line, ok := parsePiSessionLine([]byte(`{"type":"message","id":"a","message":{"role":"assistant","model":"gpt-6.2-sol","usage":{"input":1000`+cost+`},"content":[]}}`), &scratch)
+		if !ok {
+			t.Fatalf("%q: line was not parsed", cost)
+		}
+		spans := (&PiTailer{}).buildSpansFromAssistant("s", "abcdef0123456789abcdef0123456789", 1, 1, time.Now().UnixNano(), 1, "gpt-6.2-sol", "p", "", line)
+		raw, err := json.Marshal(map[string]any{"resourceSpans": []any{map[string]any{"scopeSpans": []any{map[string]any{"spans": spans}}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recs, _, err := DecodeOTLPTracesJSON(raw)
+		if err != nil || len(recs) != 1 {
+			t.Fatalf("%q: spans=%d err=%v", cost, len(recs), err)
+		}
+		if setCostSource(&recs[0]); recs[0].CostSource != want || (want == costReported) != (recs[0].CostUSD == 0) {
+			t.Errorf("%q: got $%v %q, want %q", cost, recs[0].CostUSD, recs[0].CostSource, want)
+		}
+	}
+}
+
 func TestPiTailer_MissingSessionsDirIsCleanNoOp(t *testing.T) {
 	t.Parallel()
 
