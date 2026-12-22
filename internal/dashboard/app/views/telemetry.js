@@ -1165,10 +1165,10 @@ function renderTracePage(ctx) {
   const oldInspector = st.bodyEl.querySelector('.span-inspector');
   if (oldList) st.traceScrollTop = oldList.scrollTop || 0;
   const inspectorTop = oldInspector?.dataset.inspectSpan === st.selectedSpanId ? oldInspector.scrollTop : 0;
-  const focused = document.activeElement?.closest?.('.waterfall-row, .trace-shortcut');
+  const focused = document.activeElement?.closest?.('.waterfall-row, .trace-shortcut, .trace-back');
   const focusSel = focused?.dataset.spanId
     ? `.waterfall-row[data-span-id="${CSS.escape(focused.dataset.spanId)}"]`
-    : (focused?.dataset.jumpKind ? `[data-jump-kind="${focused.dataset.jumpKind}"]` : '');
+    : (focused?.dataset.jumpKind ? `[data-jump-kind="${focused.dataset.jumpKind}"]` : (focused ? '.trace-back' : ''));
 
   ctx.ui.setSearchSummary(0, null);
   ctx.ui.clearAndAppend(st.bodyEl, renderTracePanel(ctx, {
@@ -1188,7 +1188,8 @@ function renderTracePage(ctx) {
 }
 
 function renderTracesTab(ctx) {
-  if (st.activeTraceId) {
+  // With tracing off, fall through to the setup notice instead of an empty trace.
+  if (st.activeTraceId && st.traceTreeData?.enabled !== false) {
     renderTracePage(ctx);
     return;
   }
@@ -1546,7 +1547,7 @@ async function loadTraces(ctx, signal) {
   const gen = ++st.tracesReqGen;
   const trScope = tracesScopeKey(ctx.state, st.tracesFilters);
   const roScope = rollupsScopeKey(ctx.state, st.tracesFilters);
-  if (!st.tracesLoaded && st.bodyEl) {
+  if (!st.tracesLoaded && !st.activeTraceId && st.bodyEl) {
     clearAndAppend(st.bodyEl, skeletonRows(5));
   }
   try {

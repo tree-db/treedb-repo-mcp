@@ -1292,3 +1292,39 @@ test('Call Log rows show the summary, and Inspect keeps the full text', async ()
   assert.match(ctx.root.querySelector('.call-inspector-box').textContent, /response_mode/);
   telemetryView.unmount(ctx);
 });
+
+test('a trace link shows the setup notice when tracing is off', async () => {
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
+    responder: (path) => (path.startsWith('/api/traces') ? { enabled: false, traces: [], roots: [] } : {}),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.match(ctx.root.textContent, /trace storage is not enabled/);
+  assert.doesNotMatch(ctx.root.textContent, /No spans found/);
+  telemetryView.unmount(ctx);
+});
+
+test('an open trace stays on screen while its list is still failing to load', async () => {
+  let hold = null;
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
+    responder: (path) => {
+      if (path.startsWith('/api/traces/t5')) {
+        return { enabled: true, trace_id: 't5', total_spans: 1, roots: [{ span_id: 's1', op_name: 'chat', duration_ms: 5 }] };
+      }
+      if (hold) return hold;
+      throw new Error('list unavailable');
+    },
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(ctx.root.querySelector('.waterfall-row'), 'trace is drawn');
+  hold = new Promise(() => {});
+  void telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(ctx.root.querySelector('.waterfall-row'), 'trace is not replaced by a skeleton');
+  telemetryView.unmount(ctx);
+});
