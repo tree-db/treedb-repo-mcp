@@ -629,7 +629,9 @@ func TestTotals_FilterFindsSparseSpansWithoutBlocks(t *testing.T) {
 		}
 		mustWrite(t, ts, SpanRecord{TraceID: "rare", SpanID: fmt.Sprint("r", h), Repo: "rare", StartNs: at - 100})
 	}
-	q := RollupQuery{SinceNs: now.Add(-8 * time.Hour).UnixNano(), MaxScanSpans: 25}
+	mustWrite(t, ts, SpanRecord{TraceID: "rare", SpanID: "ahead", Repo: "rare", StartNs: now.Add(3 * time.Hour).UnixNano()})
+	q := RollupQuery{AlignHour: true, MaxScanSpans: 25} // the last 24 hours
+	from := formatNs(now.Add(-24*time.Hour).UnixNano() / hourNs * hourNs)
 	for repo, want := range map[string]struct {
 		spans    int
 		complete bool
@@ -638,6 +640,9 @@ func TestTotals_FilterFindsSparseSpansWithoutBlocks(t *testing.T) {
 		got, err := ts.ComputeRollups(context.Background(), q)
 		if err != nil || got.TotalSpans > want.spans || got.Complete != want.complete || (want.complete && got.TotalSpans != want.spans) {
 			t.Fatalf("%s: %d spans, complete=%v, %v; want %+v", repo, got.TotalSpans, got.Complete, err, want)
+		}
+		if want.complete && got.CoveredFrom != from {
+			t.Fatalf("%s: covered from %s, want %s", repo, got.CoveredFrom, from)
 		}
 	}
 }
