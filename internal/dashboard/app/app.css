@@ -707,4 +707,6 @@ table.data-table tbody tr:hover { background: var(--selected); }
   table.data-table { table-layout: auto; }
   table.data-table td { overflow-wrap: break-word; }
   table.data-table.calls-table { min-width: 1080px; }
+  /* Let a card inside a grid stay as narrow as the screen, so its table can scroll. */
+  .panel-card { min-width: 0; }
 }
