@@ -273,7 +273,7 @@ func DecodeSpanRecord(raw []byte) (SpanRecord, error) {
 
 func decodeSpanRecordWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) error {
 	*rec = SpanRecord{}
-	return jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		var err error
 		switch string(key) {
 		case "trace_id":
@@ -357,4 +357,8 @@ func decodeSpanRecordWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) e
 		}
 		return err
 	})
+	if rec.OpName == "log_event" && isPromptEvent(rec.AttributesJSON) {
+		rec.OpName = "user_input" // as prompt events are stored now
+	}
+	return err
 }

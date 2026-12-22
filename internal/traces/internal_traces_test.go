@@ -177,6 +177,15 @@ func TestListTraces_OldPromptEventIsWork(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(traceIDs(res.Traces), []string{"prompt"}) {
 		t.Fatalf("got %+v err=%v, want the prompt", res.Traces, err)
 	}
+	// The trace page must agree, also when the caller may not see the attributes.
+	for _, scope := range []*SecurityContext{nil, {RedactPayloads: true}} {
+		for name, read := range map[string]func(context.Context, string, *SecurityContext) (*TraceTree, bool, error){"tree": ts.GetTraceTree, "turns": ts.GetTraceTurns} {
+			tree, found, err := read(ctx, "prompt", scope)
+			if op := mustTree(t, tree, found, err).Roots[0].Span.OpName; op != "user_input" {
+				t.Errorf("%s redacted=%v: op=%q", name, scope != nil, op)
+			}
+		}
+	}
 	// Retention deletes the attributes, but not what the event was.
 	if _, err := ts.Prune(ctx, time.Unix(1, 0).Add(ts.opts.RawPayloadTTL)); err != nil {
 		t.Fatal(err)
