@@ -12,6 +12,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
 const (
@@ -106,6 +107,7 @@ type DefaultDefender struct {
 	Timeout       time.Duration
 	RunnerFactory PassRunnerFactory
 	GuardWriter   GuardMemoryWriter
+	TraceStore    *traces.TraceStore
 	Logf          func(string, ...any)
 }
 
@@ -140,6 +142,7 @@ func (d *DefaultDefender) Defend(ctx context.Context, req Pass3DefendRequest) (P
 		d.MCPBaseURL,
 		d.Timeout,
 		d.RunnerFactory,
+		d.TraceStore,
 		d.Logf,
 		3,
 		passCfg,
@@ -147,25 +150,36 @@ func (d *DefaultDefender) Defend(ctx context.Context, req Pass3DefendRequest) (P
 		prompt,
 	)
 	if err != nil {
-		return Pass3DefendResult{}, err
+		return Pass3DefendResult{
+			provider:       rawRes.provider,
+			usedPi:         rawRes.usedPi,
+			tracePersisted: rawRes.tracePersisted,
+		}, err
 	}
 
 	parsed, err := ParseDefenderOutput([]byte(rawRes.rawText))
 	if err != nil {
-		return Pass3DefendResult{}, fmt.Errorf("parse pass3 defender output: %w", err)
+		return Pass3DefendResult{
+			provider:       rawRes.provider,
+			usedPi:         rawRes.usedPi,
+			tracePersisted: rawRes.tracePersisted,
+		}, fmt.Errorf("parse pass3 defender output: %w", err)
 	}
 
 	retainGuards := d.effectiveRetainGuards(ctx)
 	defendedReport := ApplyDefenderVerdicts(ctx, req, parsed, d.GuardWriter, retainGuards, d.Logf)
 
 	return Pass3DefendResult{
-		Report:       defendedReport,
-		InputTokens:  rawRes.inputTokens,
-		OutputTokens: rawRes.outputTokens,
-		DurationMs:   rawRes.durationMs,
-		Runner:       rawRes.runner,
-		Model:        rawRes.model,
-		RawOutput:    rawRes.rawText,
+		Report:         defendedReport,
+		InputTokens:    rawRes.inputTokens,
+		OutputTokens:   rawRes.outputTokens,
+		DurationMs:     rawRes.durationMs,
+		Runner:         rawRes.runner,
+		Model:          rawRes.model,
+		RawOutput:      rawRes.rawText,
+		provider:       rawRes.provider,
+		usedPi:         rawRes.usedPi,
+		tracePersisted: rawRes.tracePersisted,
 	}, nil
 }
 

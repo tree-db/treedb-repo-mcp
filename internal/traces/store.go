@@ -38,6 +38,7 @@ type TraceStore struct {
 	spansColPtr     atomic.Pointer[collections.Collection]
 	columnarEnabled bool
 	bm25Enabled     bool
+	durableLog      bool // one ordered log covers all collections
 	totals          hourlyTotals
 	issues          issueTimes
 	summaries       traceSummaries
@@ -101,13 +102,14 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 	}
 	mgr := collections.NewCollectionManager(backend)
 	ts := &TraceStore{
-		dir:      dir,
-		opts:     opts,
-		backend:  backend,
-		closeDB:  closeFn,
-		manager:  mgr,
-		writeSem: make(chan struct{}, 1),
-		syncSem:  make(chan struct{}, 1),
+		dir:        dir,
+		opts:       opts,
+		backend:    backend,
+		closeDB:    closeFn,
+		manager:    mgr,
+		durableLog: profile == treedb.ProfileCommandWALDurable,
+		writeSem:   make(chan struct{}, 1),
+		syncSem:    make(chan struct{}, 1),
 	}
 	if err := ts.ensureCollections(); err != nil {
 		_ = ts.Close()
@@ -115,7 +117,7 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 	}
 	// Without one ordered log, a crash can keep a block and lose the removal that
 	// a changed span caused. So such a store builds its blocks again.
-	if profile != treedb.ProfileCommandWALDurable {
+	if !ts.durableLog {
 		if _, err := mgr.DropCollection(ColTotals); err != nil {
 			_ = ts.Close()
 			return nil, fmt.Errorf("traces: drop collection %q: %w", ColTotals, err)

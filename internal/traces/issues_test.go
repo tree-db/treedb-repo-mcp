@@ -1113,3 +1113,34 @@ func TestIssues_FilterWhileBlocksAreMissing(t *testing.T) {
 		}
 	}
 }
+
+// Storage refuses buffered changes for good once maintenance has moved the stored
+// collection, so changes to the derived collections must not stay buffered.
+func TestIssues_ChangesDoNotStayBuffered(t *testing.T) {
+	now := time.Now()
+	opts := totalsTestOptions
+	opts.DisableColumnar = true // the profile without a durable log
+	ts := openTotalsStore(t, t.TempDir(), opts)
+	mustWrite(t, ts, randomSpans(rand.New(rand.NewPCG(10, 10)), 0, 1500, now, 6*24*time.Hour)...)
+	buildAllTotals(t, ts)
+
+	other := collections.NewCollectionManager(ts.backend)
+	for _, name := range []string{ColTotals, ColIssues} {
+		col, err := other.OpenCollection(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := col.Count(); err != nil || n == 0 {
+			t.Fatalf("%s holds %d documents, err %v", name, n, err)
+		}
+		if _, err := doccodec.InsertBatchJSON(col, [][]byte{[]byte("x:other")}, [][]byte{[]byte(`{"v":1}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := col.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ts.SyncDurable(); err != nil {
+		t.Fatalf("SyncDurable = %v, want no buffered changes", err)
+	}
+}
