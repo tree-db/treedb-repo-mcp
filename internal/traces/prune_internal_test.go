@@ -823,6 +823,12 @@ func TestTraceStore_CloseReportsDrainFlushTimeoutFailures(t *testing.T) {
 	if stats.FailedSpans != 1 || stats.EnqueuedSpans != 1 {
 		t.Fatalf("AsyncQueueStats after Close = %+v, want EnqueuedSpans=1 FailedSpans=1", stats)
 	}
+	if _, drop, err := ts.EnqueueAsync([]SpanRecord{{TraceID: "after-close", SpanID: "s-1"}}); !errors.Is(err, ErrQueueClosed) || drop != 1 {
+		t.Fatalf("post-Close EnqueueAsync = (drop=%d, err=%v), want (1, ErrQueueClosed)", drop, err)
+	}
+	if got := ts.AsyncQueueStats().ClosedRejectedSpans; got != 1 {
+		t.Fatalf("ClosedRejectedSpans = %d, want 1", got)
+	}
 }
 
 func TestTraceStore_CompactStorageOptionsAllowsCoalesceAndSmallLaneConsolidation(t *testing.T) {

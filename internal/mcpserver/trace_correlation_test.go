@@ -155,14 +155,14 @@ func TestMCPServer_MCPCallsNeverBlockOnSlowTraceStore(t *testing.T) {
 	srv := New(nil, nil)
 	srv.SetTraceStore(ts)
 
-	// Send 5 traced MCP calls while traces-db Encrypt is completely stalled:
-	// every call must return immediately without blocking on the background
-	// async ingest worker.
+	// Send 1 priming traced call and wait until the async ingest worker is
+	// confirmed stalled inside Encrypt, then time the remaining calls while
+	// traces-db remains completely blocked.
 	const nCalls = 5
 	traceID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	parentSpanID := "bbbbbbbbbbbbbbbb"
-	start := time.Now()
-	for i := 0; i < nCalls; i++ {
+	sendCall := func(idx int) {
+		t.Helper()
 		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status","arguments":{}}}`
 		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -171,18 +171,23 @@ func TestMCPServer_MCPCallsNeverBlockOnSlowTraceStore(t *testing.T) {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("call %d POST /mcp status=%d body=%s", i, rec.Code, rec.Body.String())
+			t.Fatalf("call %d POST /mcp status=%d body=%s", idx, rec.Code, rec.Body.String())
 		}
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("%d traced MCP calls took %v while traces-db write path was stalled", nCalls, elapsed)
-	}
 
-	// Confirm the background ingest worker actually hit the stalled Encrypt path.
+	sendCall(0)
 	select {
 	case <-cipher.entered:
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected async ingest worker to enter blocking Encrypt")
+	}
+
+	start := time.Now()
+	for i := 1; i < nCalls; i++ {
+		sendCall(i)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("%d traced MCP calls took %v while traces-db write path was stalled", nCalls-1, elapsed)
 	}
 
 	// Unblock traces-db and confirm all 5 correlated spans flush cleanly.

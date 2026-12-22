@@ -1047,35 +1047,35 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 		spanID := hex.EncodeToString(spanIDBytes[:])
 		// Enqueue non-blockingly onto traces-db's bounded background ingest
 		// queue so slow traces-db maintenance, pruning, or checkpoints can
-		// never stall live MCP tool calls.
+		// never stall live MCP tool calls. Bound and clone variable-length
+		// fields so queued spans never retain oversized backing allocations.
 		_, _, _ = ts.EnqueueAsync([]traces.SpanRecord{{
 			TraceID:        reqMeta.TraceID,
 			SpanID:         spanID,
 			ParentSpanID:   reqMeta.ParentSpanID,
-			SessionID:      sessionID,
-			AgentID:        agentID,
+			SessionID:      boundUTF8BytesClone(sessionID, 256),
+			AgentID:        boundUTF8BytesClone(agentID, 256),
 			Client:         "treedb-mcp",
-			Host:           host,
-			Repo:           repo,
+			Host:           boundUTF8BytesClone(host, 256),
+			Repo:           boundUTF8BytesClone(repo, 256),
 			OpName:         "execute_tool",
-			Model:          model,
-			ToolName:       name,
+			Model:          boundUTF8BytesClone(model, 256),
+			ToolName:       boundUTF8BytesClone(name, 256),
 			Status:         status,
 			ErrorType:      errType,
 			StartNs:        startNs,
 			DurationMs:     dur.Milliseconds(),
-			ToolArgsJSON:   telemetry.SanitizeJSONPayload(args, 4096),
-			ToolResultText: telemetry.SanitizeTextPreview(respText, 4096),
+			ToolArgsJSON:   boundUTF8BytesClone(telemetry.SanitizeJSONPayload(args, 4096), 4096),
+			ToolResultText: boundUTF8BytesClone(telemetry.SanitizeTextPreview(respText, 4096), 4096),
 			ErrorMessage:   boundedSpanErrorPreview(errMsg, 4096),
 		}})
 	}
 }
 
-func boundedSpanErrorPreview(raw string, maxBytes int) string {
-	if maxBytes <= 0 {
+func boundUTF8BytesClone(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
 		return ""
 	}
-	s := telemetry.SanitizeTextPreview(raw, maxBytes)
 	if len(s) <= maxBytes {
 		return strings.Clone(s)
 	}
@@ -1084,6 +1084,13 @@ func boundedSpanErrorPreview(raw string, maxBytes int) string {
 		cut--
 	}
 	return strings.Clone(s[:cut])
+}
+
+func boundedSpanErrorPreview(raw string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	return boundUTF8BytesClone(telemetry.SanitizeTextPreview(raw, maxBytes), maxBytes)
 }
 
 func isValidNonZeroHexID(s string, wantLen int) bool {

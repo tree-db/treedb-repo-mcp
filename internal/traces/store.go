@@ -51,6 +51,7 @@ type TraceStore struct {
 	asyncQueueMu         sync.Mutex
 	asyncQueue           *IngestQueue
 	asyncClosed          atomic.Bool
+	asyncClosedRejected  atomic.Int64
 	lastAsyncQueueStats  IngestQueueStats
 	asyncFlushTimeout    time.Duration // 0 defaults to defaultAsyncQueueFlushTimeout (2s)
 	asyncShutdownTimeout time.Duration // 0 defaults to 5s
@@ -577,15 +578,20 @@ const (
 // tool handlers never stall on traces-db writes, checkpoints, or TTL pruning.
 // The queue is lazily started on first call and drained during Close().
 func (s *TraceStore) EnqueueAsync(spans []SpanRecord) (enqueued int, dropped int, err error) {
-	if s == nil || s.asyncClosed.Load() {
+	if s == nil {
 		return 0, len(spans), ErrQueueClosed
 	}
 	if len(spans) == 0 {
 		return 0, 0, nil
 	}
+	if s.asyncClosed.Load() {
+		s.asyncClosedRejected.Add(int64(len(spans)))
+		return 0, len(spans), ErrQueueClosed
+	}
 	s.asyncQueueMu.Lock()
 	if s.asyncClosed.Load() {
 		s.asyncQueueMu.Unlock()
+		s.asyncClosedRejected.Add(int64(len(spans)))
 		return 0, len(spans), ErrQueueClosed
 	}
 	q := s.asyncQueue
@@ -594,6 +600,12 @@ func (s *TraceStore) EnqueueAsync(spans []SpanRecord) (enqueued int, dropped int
 		if flushTimeout <= 0 {
 			flushTimeout = defaultAsyncQueueFlushTimeout
 		}
+		var logf func(format string, args ...any)
+		if notify := s.opts.NotifyError; notify != nil {
+			logf = func(format string, args ...any) {
+				notify(fmt.Errorf(format, args...))
+			}
+		}
 		q = NewIngestQueue(s, IngestQueueOptions{
 			Capacity:          DefaultIngestQueueCapacity,
 			BatchSize:         defaultAsyncQueueBatchSize,
@@ -601,16 +613,21 @@ func (s *TraceStore) EnqueueAsync(spans []SpanRecord) (enqueued int, dropped int
 			FlushTimeout:      flushTimeout,
 			DropOnFull:        true,
 			IsolateSpanErrors: true,
+			Logf:              logf,
 		})
 		s.asyncQueue = q
 	}
 	s.asyncQueueMu.Unlock()
-	return q.Enqueue(spans)
+	enqueued, dropped, err = q.Enqueue(spans)
+	if errors.Is(err, ErrQueueClosed) {
+		s.asyncClosedRejected.Add(int64(dropped))
+	}
+	return enqueued, dropped, err
 }
 
 // AsyncQueueStats returns a point-in-time snapshot of the lazy async ingest
-// queue counters (zero value if EnqueueAsync has never been called, or the
-// final drained counters after Close).
+// queue counters (including closed-queue rejections and the final drained
+// counters after Close).
 func (s *TraceStore) AsyncQueueStats() IngestQueueStats {
 	if s == nil {
 		return IngestQueueStats{}
@@ -619,10 +636,14 @@ func (s *TraceStore) AsyncQueueStats() IngestQueueStats {
 	q := s.asyncQueue
 	finalStats := s.lastAsyncQueueStats
 	s.asyncQueueMu.Unlock()
+	var st IngestQueueStats
 	if q == nil {
-		return finalStats
+		st = finalStats
+	} else {
+		st = q.Stats()
 	}
-	return q.Stats()
+	st.ClosedRejectedSpans = s.asyncClosedRejected.Load()
+	return st
 }
 
 // WriteSpans validates, redacts, optionally encrypts, and persists a batch of
@@ -1139,11 +1160,16 @@ func (s *TraceStore) Close() error {
 		}
 		cancel()
 		finalStats := asyncQ.Stats()
+		finalStats.ClosedRejectedSpans = s.asyncClosedRejected.Load()
 		s.asyncQueueMu.Lock()
 		s.lastAsyncQueueStats = finalStats
 		s.asyncQueueMu.Unlock()
 		if drainFailed := finalStats.FailedSpans - failedBefore; drainFailed > 0 {
 			errs = append(errs, fmt.Errorf("traces: async queue failed %d span(s) during drain", drainFailed))
+		}
+		if notify := s.opts.NotifyError; notify != nil && (finalStats.DroppedSpans > 0 || finalStats.FailedSpans > 0) {
+			notify(fmt.Errorf("[traces/queue] async shutdown summary: dropped=%d failed=%d closed_rejected=%d",
+				finalStats.DroppedSpans, finalStats.FailedSpans, finalStats.ClosedRejectedSpans))
 		}
 	}
 

@@ -54,12 +54,13 @@ func (o IngestQueueOptions) withDefaults() IngestQueueOptions {
 
 // IngestQueueStats is a point-in-time snapshot of IngestQueue counters.
 type IngestQueueStats struct {
-	EnqueuedSpans int64 `json:"enqueued_spans"`
-	FlushedSpans  int64 `json:"flushed_spans"`
-	DroppedSpans  int64 `json:"dropped_spans"`
-	FailedSpans   int64 `json:"failed_spans"`
-	QueueDepth    int64 `json:"queue_depth"`
-	Capacity      int   `json:"capacity"`
+	EnqueuedSpans       int64 `json:"enqueued_spans"`
+	FlushedSpans        int64 `json:"flushed_spans"`
+	DroppedSpans        int64 `json:"dropped_spans"`
+	FailedSpans         int64 `json:"failed_spans"`
+	ClosedRejectedSpans int64 `json:"closed_rejected_spans,omitempty"`
+	QueueDepth          int64 `json:"queue_depth"`
+	Capacity            int   `json:"capacity"`
 }
 
 // IngestQueue buffers incoming SpanRecords in a strictly bounded channel and
