@@ -448,6 +448,7 @@ table.data-table tbody tr.row-selected {
 .waterfall-ticks {
   display: flex;
   justify-content: space-between;
+  white-space: nowrap;
 }
 
 .waterfall-row {
@@ -635,7 +636,7 @@ table.data-table tbody tr.row-selected {
 @media (max-width: 640px) {
   /* One-line summaries must not stretch the table; take a share of its width. */
   .calls-table .col-query { width: 40%; max-width: 0; }
-  .waterfall-ticks > :nth-child(even) { display: none; }
+  .waterfall-ticks > :not(:first-child, :last-child) { display: none; }
   .tool-summary-grid {
     grid-template-columns: 1fr;
   }
