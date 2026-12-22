@@ -75,11 +75,12 @@ function controlKey(node) {
 }
 
 // Where a control is: the data-row of its row, which names what the row is about,
-// and what the control does. Empty without both.
+// and what the control does. Empty without both. The server groups names without regard
+// to case, so their case can change.
 function controlPlace(node) {
   const row = node.closest('tr')?.dataset.row;
   const key = controlKey(node);
-  return row && key ? JSON.stringify([row, key]) : '';
+  return row && key ? JSON.stringify([row, key]).toLowerCase() : '';
 }
 
 // The control at that place in the rebuilt table, or null unless exactly one fits. A
@@ -123,7 +124,9 @@ function keepTableAreas(container, replace) {
     }))
     .filter((a) => a.left > 0 || a.focused || a.payloads.size);
   replace();
-  for (const node of before.length ? areas() : []) {
+  for (const node of areas()) {
+    // Not every browser lets the keyboard reach an element because it scrolls.
+    for (const p of node.querySelectorAll('pre')) if (p.scrollHeight > p.clientHeight) p.tabIndex = 0;
     const old = before.find((a) => a.label === node.getAttribute('aria-label'));
     if (!old) continue;
     if (old.left) node.scrollLeft = old.left;
