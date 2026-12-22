@@ -1693,6 +1693,11 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 	return matched, docFetches, truncated, nil
 }
 
+func isPromptEvent(attributesJSON string) bool {
+	event, _ := jsonparser.GetString([]byte(attributesJSON), "event.name")
+	return strings.HasSuffix(strings.ToLower(event), "user_prompt")
+}
+
 func (s *TraceStore) decodeSpanForScan(ctx context.Context, doc []byte, rec *SpanRecord, scratch *[]byte, needPayloads bool) error {
 	if needPayloads {
 		if err := decodeSpanRecordWithScratch(doc, rec, scratch); err != nil {
@@ -1747,11 +1752,9 @@ func decodeSpanMetadataWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte)
 		case "attributes_json":
 			// Prompt events used to be stored under the general name for log events.
 			if bytes.Contains(val, []byte("user_prompt")) {
-				var attrs, event string
-				if attrs, err = jsoncodec.String(val, dt, scratch); err == nil {
-					event, _ = jsonparser.GetString([]byte(attrs), "event.name")
-				}
-				oldPrompt = strings.HasSuffix(strings.ToLower(event), "user_prompt")
+				var attrs string
+				attrs, err = jsoncodec.String(val, dt, scratch)
+				oldPrompt = isPromptEvent(attrs)
 			}
 		case "error_message":
 			rec.ErrorMessage, err = jsoncodec.String(val, dt, scratch)
