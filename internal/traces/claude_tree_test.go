@@ -197,6 +197,22 @@ func TestGetTraceTurns_RedactedCallerGetsShapeOnly(t *testing.T) {
 	}
 }
 
+// A session can be picked up after its first prompt, with a call already running.
+func TestGetTraceTurns_CoversWorkBeforeTheFirstEvent(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		claudeLog("api", 10, map[string]string{"event.name": "api_request", "prompt.id": "p"}, func(sp *SpanRecord) { sp.DurationMs = 2000 }),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tree, found, err := ts.GetTraceTurns(ctx, "sess-1", nil)
+	got := mustTree(t, tree, found, err)
+	if got.StartNs != 8*int64(time.Second) || got.EndNs != 10*int64(time.Second) || got.DurationMs != 2000 {
+		t.Fatalf("start=%d end=%d duration=%d, want 8s to 10s", got.StartNs, got.EndNs, got.DurationMs)
+	}
+}
+
 func TestGetTraceTurns_KeepsUnnamedHooksApart(t *testing.T) {
 	ctx := context.Background()
 	ts := openTestTraceStore(t)

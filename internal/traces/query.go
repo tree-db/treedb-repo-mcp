@@ -343,6 +343,13 @@ func (f *spanScanFilter) hasStructuredFilters() bool {
 		f.status != ""
 }
 
+// countsAsWork reports whether a span of a listed trace shows work that the caller
+// may see, in the listed period.
+func (f *spanScanFilter) countsAsWork(rec *SpanRecord) bool {
+	return f.scope.allows(rec) && (f.sinceNs <= 0 || rec.StartNs >= f.sinceNs) &&
+		(f.untilNs <= 0 || rec.StartNs <= f.untilNs) && spanShowsWork(rec)
+}
+
 // hidesSpans reports whether a trace can have spans that this filter leaves out,
 // other than by time or scope.
 func (f *spanScanFilter) hidesSpans() bool {
@@ -707,7 +714,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 			}
 			if acc != nil {
 				for i := range spans {
-					acc.showsWork = acc.showsWork || (cs.allows(&spans[i]) && spanShowsWork(&spans[i]))
+					acc.showsWork = acc.showsWork || f.countsAsWork(&spans[i])
 				}
 				keep(c.id, acc)
 			} else if prev, ok := byTrace[c.id]; ok {
@@ -753,7 +760,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		for i, kept := 0, 0; i < len(found) && kept <= offset+limit; i++ {
 			acc := found[i]
 			if !acc.showsWork {
-				works, read, err := s.traceShowsWork(ctx, cs, acc.sum.TraceID, budget)
+				works, read, err := s.traceShowsWork(ctx, &f, acc.sum.TraceID, budget)
 				if err != nil {
 					return res, err
 				}
@@ -795,9 +802,9 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	return res, nil
 }
 
-// traceShowsWork looks for a model or tool call, or an error, in any span of the
-// trace that cs may see. It reads at most maxRead spans.
-func (s *TraceStore) traceShowsWork(ctx context.Context, cs *compiledScope, traceID string, maxRead int) (works bool, read int, err error) {
+// traceShowsWork looks for a model or tool call, or an error, in every span of the
+// trace that f's scope and period allow. It reads at most maxRead spans.
+func (s *TraceStore) traceShowsWork(ctx context.Context, f *spanScanFilter, traceID string, maxRead int) (works bool, read int, err error) {
 	if maxRead <= 0 {
 		return false, 0, nil
 	}
@@ -807,7 +814,7 @@ func (s *TraceStore) traceShowsWork(ctx context.Context, cs *compiledScope, trac
 	if s.closed || col == nil {
 		return false, 0, errors.New("traces: store is closed")
 	}
-	rlsCtx := s.rlsScopeContext(ctx, cs)
+	rlsCtx := s.rlsScopeContext(ctx, f.scope)
 	var ids [][]byte
 	if s.opts.EnableEngineRLS {
 		set, evalErr := col.EvaluateIndexPredicate(rlsCtx, collections.IndexedScalarPredicate{IndexName: "trace_id", Op: collections.IndexedPredicateEq, Value: traceID})
@@ -841,7 +848,7 @@ func (s *TraceStore) traceShowsWork(ctx context.Context, cs *compiledScope, trac
 		if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, false); err != nil {
 			return false, read, err
 		}
-		if cs.allows(&rec) && spanShowsWork(&rec) {
+		if f.countsAsWork(&rec) {
 			return true, read, nil
 		}
 	}
