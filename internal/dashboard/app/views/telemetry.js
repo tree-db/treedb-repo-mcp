@@ -1655,7 +1655,8 @@ async function loadTraceTree(ctx, traceId, spanId = '') {
     st.traceTreeData = data;
     st.traceTreeLoading = false;
     renderActiveTab(ctx);
-    if (spanId) scrollRowIntoView(st.bodyEl, spanId);
+    // Back or Forward may have chosen another span while this loaded.
+    if (st.selectedSpanId) scrollRowIntoView(st.bodyEl, st.selectedSpanId);
     showTraceHeading();
   } catch (err) {
     if (st !== stateRef || !st.mounted || gen !== st.traceDetailGen || st.activeTraceId !== traceId) return;
@@ -1715,6 +1716,13 @@ function applyDeepLinkParams(ctx) {
     st.deepLinkActive = { ...st.deepLinkActive, session_id: sid, agent_id: aid };
     st.tracesFilters.session_id = sid;
     st.tracesFilters.agent_id = aid;
+  } else if (!sid && !aid && st.deepLinkSig) {
+    // The link's agent or session left the URL. Keep a filter the user has typed over it.
+    for (const key of ['session_id', 'agent_id']) {
+      if (st.tracesFilters[key] === st.deepLinkActive[key]) st.tracesFilters[key] = '';
+    }
+    st.deepLinkSig = '';
+    st.deepLinkActive = { ...st.deepLinkActive, session_id: '', agent_id: '' };
   }
   if (tid && tid !== st.deepLinkTraceId) {
     if (st.activeSub === 'traces' && st.bodyEl) {
@@ -2065,6 +2073,11 @@ export default {
     if (nextSub === 'traces') {
       await loadTraces(ctx, signal);
     }
+  },
+
+  onSpanChange(ctx) {
+    st.ctx = ctx;
+    if (!isStandaloneMode(ctx)) applyDeepLinkParams(ctx);
   },
 
   onSearch(ctx, _q) {
