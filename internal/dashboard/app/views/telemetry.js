@@ -1565,7 +1565,10 @@ function renderTracesTab(ctx) {
       ),
       el('div', { class: 'trace-kpi-item' },
         el('span', { class: 'kpi-label' }, 'P50 / P95'),
-        el('strong', { class: 'trace-kpi-val tabular' }, `${fmtDur(roll.p50_latency_ms)} / ${fmtDur(roll.p95_latency_ms)}`),
+        // Older servers do not send latency_samples.
+        roll.latency_samples === 0
+          ? el('strong', { class: 'trace-kpi-val tabular', title: 'No span in this window has a duration' }, '—')
+          : el('strong', { class: 'trace-kpi-val tabular' }, `${fmtDur(roll.p50_latency_ms)} / ${fmtDur(roll.p95_latency_ms)}`),
       ),
       el('div', { class: 'trace-kpi-item' },
         el('span', { class: 'kpi-label' }, 'Tokens (In / Out)'),
