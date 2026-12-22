@@ -504,6 +504,7 @@ type MultiDaemon struct {
 	regConfig    config.RegistryConfig
 
 	control          *telemetry.ControlStore
+	controlDir       string
 	traces           *traces.TraceStore
 	otlpHandler      *traces.OTLPHandler
 	globalStore      *store.Store
@@ -691,6 +692,7 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 		cs.SetRepoCanonicalizer(md.CanonicalRepoName)
 		cs.SetRepoAliasesResolver(md.RepoAliasesFor)
 		md.control = cs
+		md.controlDir = controlDir
 		md.initAutoReviewStore()
 
 		globalDir := filepath.Join(controlDir, "global-memory")
@@ -933,6 +935,9 @@ func (m *MultiDaemon) ControlStore() *telemetry.ControlStore { return m.control 
 
 // TraceStore returns the dedicated traces-db TraceStore (may be nil when disabled).
 func (m *MultiDaemon) TraceStore() *traces.TraceStore { return m.traces }
+
+// ControlDir returns the directory of the control store, or "" when there is none.
+func (m *MultiDaemon) ControlDir() string { return m.controlDir }
 
 // SetOTLPHandler attaches an opt-in OTLP/HTTP ingest handler to MultiDaemon.
 func (m *MultiDaemon) SetOTLPHandler(h *traces.OTLPHandler) {

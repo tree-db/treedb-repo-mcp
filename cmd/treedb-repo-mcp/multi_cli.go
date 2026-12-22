@@ -538,7 +538,8 @@ func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpO
 		return err
 	}
 	defer md.Close()
-	md.SetDashboardHandler(dashboard.New(md))
+	dash := dashboard.New(md)
+	md.SetDashboardHandler(dash)
 	md.SetHTTPBestEffort(httpBestEffort)
 
 	srv, err := mcpserver.NewMultiFromDaemon(md)
@@ -549,6 +550,7 @@ func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpO
 		return err
 	}
 	waitBG := md.StartBackgroundSync(ctx)
+	waitAlerts := dash.StartAlerts(ctx, log.Printf)
 	var waitProber func()
 	var waitSweeper func()
 	if cs := md.ControlStore(); cs != nil && cs.Coord() != nil {
@@ -566,6 +568,7 @@ func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpO
 		}
 	})
 	cancel()
+	waitAlerts()
 	if waitInit != nil {
 		waitInit()
 	}

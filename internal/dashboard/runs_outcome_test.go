@@ -151,7 +151,7 @@ func TestMergedCost(t *testing.T) {
 }
 
 // newOutcomeTestHandler mounts example/one, example/hidden and example/unsynced.
-func newOutcomeTestHandler(t *testing.T) (*Handler, *daemon.MultiDaemon) {
+func newOutcomeTestHandler(t *testing.T, changes ...func(*config.RegistryConfig)) (*Handler, *daemon.MultiDaemon) {
 	t.Helper()
 	tmp := t.TempDir()
 	yes, no := true, false
@@ -163,6 +163,9 @@ func newOutcomeTestHandler(t *testing.T) (*Handler, *daemon.MultiDaemon) {
 		dir := filepath.Join(tmp, name)
 		initOverviewTestGitRepo(t, dir)
 		reg.Repos = append(reg.Repos, config.RepoEntry{Name: "example/" + name, GitHubRepo: "example/" + name, Path: dir, DataDir: filepath.Join(tmp, "data", name), Pinned: true})
+	}
+	for _, change := range changes {
+		change(&reg)
 	}
 	regPath := filepath.Join(tmp, "repos.toml")
 	if err := config.SaveRegistry(regPath, reg); err != nil {
