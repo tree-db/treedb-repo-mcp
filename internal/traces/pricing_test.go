@@ -50,6 +50,8 @@ func TestSetCostSource(t *testing.T) {
 		"snapshot date":                        {SpanRecord{Client: "x", Model: "claude-haiku-4-5-20251001", StartNs: now, InputTokens: m}, 1, costEstimated},
 		"other date form":                      {SpanRecord{Client: "x", Model: "GPT-6-luna-2026-10-01", StartNs: now, OutputTokens: m}, 0.50, costEstimated},
 		"claude cache lifetimes":               {SpanRecord{Client: "claude-code", Model: "claude-opus-5-6", StartNs: now, CacheCreateTokens: 3 * m, AttributesJSON: `{"cache_creation_1h_tokens":"1000000"}`}, 2*5 + 8, costEstimated},
+		"claude cache lifetime null":           {SpanRecord{Client: "claude-code", Model: "claude-opus-5-6", StartNs: now, CacheCreateTokens: 3 * m, AttributesJSON: `{"cache_creation_1h_tokens":null}`}, 0, ""},
+		"claude cache lifetime zero":           {SpanRecord{Client: "claude-code", Model: "claude-opus-5-6", StartNs: now, CacheCreateTokens: 3 * m, AttributesJSON: `{"cache_creation_1h_tokens":0}`}, 3 * 5, costEstimated},
 		"claude lifetime unknown":              {SpanRecord{Client: "claude-code", Model: "claude-opus-5-6", StartNs: now, CacheCreateTokens: m}, 0, ""},
 		"claude fast mode":                     {SpanRecord{Client: "claude-code", Model: "claude-opus-5-6", StartNs: now, InputTokens: m, AttributesJSON: `{"speed":"fast"}`}, 0, ""},
 		"escaped text is still read":           {SpanRecord{Client: "claude-code", Model: "claude-opus-5-6", StartNs: now, InputTokens: m, AttributesJSON: `{"speed":"f\u0061st"}`}, 0, ""},

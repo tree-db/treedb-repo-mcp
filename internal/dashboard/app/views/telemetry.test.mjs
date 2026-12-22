@@ -1599,6 +1599,10 @@ test('a 10,000-span trace draws few rows, and find, collapse and keys still reac
   assert.equal(row('p900').getAttribute('aria-expanded'), 'true');
   key('ArrowUp');
   assert.equal(row('p899').getAttribute('aria-selected'), 'true');
+  // Switching tabs records the span that the keys reached.
+  assert.notEqual(ctx.state.params.span_id, 'p899');
+  ctx.root.querySelector('[data-trace-tab="transcript"]').click();
+  assert.equal(ctx.state.params.span_id, 'p899');
   telemetryView.unmount(ctx);
 });
 

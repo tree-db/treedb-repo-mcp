@@ -103,6 +103,11 @@ test('arguments that cannot be formatted are shown as they were sent', () => {
     const shown = renderArgs(el, args);
     assert.deepEqual([shown.tag, text(shown)], ['pre', args]);
   } finally { JSON.stringify = saved; }
+  // Indented, this would be millions of characters.
+  const deep = `{"a":${'['.repeat(2900)}${']'.repeat(2900)}}`;
+  assert.equal(text(renderArgs(el, deep)), deep);
+  assert.equal(stepText('tool', { tool_args_json: deep }), `Arguments:\n${deep}`);
+  assert.equal(renderArgs(el, '{"code":"[[[[{{{{","a":[[1]]}').tag, 'dl');
 });
 
 test('a large diff or argument list stays a small number of elements', () => {

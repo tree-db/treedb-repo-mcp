@@ -1314,8 +1314,10 @@ function setTraceTab(ctx, tab) {
   const params = { ...(ctx.state?.params || {}) };
   if (tab === 'transcript') params.tab = tab;
   else delete params.tab;
+  // The arrow keys may have moved the selection just before.
+  if (st.selectedSpanId) params.span_id = st.urlSpanId = st.selectedSpanId;
   if (ctx.state) ctx.state.params = params;
-  ctx.ui.setTraceParams?.(st.activeTraceId, { tab: params.tab || '' });
+  ctx.ui.setTraceParams?.(st.activeTraceId, { tab: params.tab || '', span_id: params.span_id });
   showSpan(ctx, st.selectedSpanId);
 }
 
