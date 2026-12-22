@@ -577,7 +577,7 @@ func TestIssues_DamagedRecord(t *testing.T) {
 	now := time.Now()
 	reports := 0
 	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{NotifyError: func(error) { reports++ }})
-	mustWrite(t, ts, errorSpanAt("1", now.Add(-5*time.Hour), "damaged"))
+	mustWrite(t, ts, errorSpanAt("1", now.Add(-5*time.Hour), "damaged"), errorSpanAt("2", now.Add(-5*time.Hour), "healthy"))
 	buildAllTotals(t, ts)
 	group := groupOfMessage("damaged")
 	key := []byte(fingerprint(group))
@@ -588,9 +588,14 @@ func TestIssues_DamagedRecord(t *testing.T) {
 		reports = 0
 		mustWrite(t, ts, errorSpanAt(doc, now.Add(-4*time.Hour), "damaged"))
 		buildAllTotals(t, ts)
-		l := listIssues(t, ts, IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour}})
-		if l.Total != 1 || l.Issues[0].State != IssueOpen || !l.Issues[0].FirstSeenPartial || l.FirstSeenComplete || reports != 1 {
-			t.Fatalf("%s: list = %+v, reports=%d", doc, l, reports)
+		for range 20 { // in whatever order the groups come
+			l := listIssues(t, ts, IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour}})
+			if l.Total != 2 || l.Issues[0].State != IssueOpen || !l.Issues[0].FirstSeenPartial || l.FirstSeenComplete || reports != 1 {
+				t.Fatalf("%s: list = %+v, reports=%d", doc, l, reports)
+			}
+			if l.Issues[1].State != IssueNew || l.Issues[1].FirstSeenPartial {
+				t.Fatalf("%s: the other error is %+v", doc, l.Issues[1])
+			}
 		}
 		if err := ts.SetIssueResolved(ctx, RollupQuery{}, group, true); err == nil {
 			t.Fatalf("%s: a damaged record was resolved", doc)
