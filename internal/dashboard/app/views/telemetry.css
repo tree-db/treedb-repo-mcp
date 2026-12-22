@@ -368,7 +368,8 @@ table.data-table tbody tr.row-selected {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  max-width: 360px;
+  box-sizing: border-box;
+  max-width: min(360px, 100%);
   padding: 4px 8px;
   border-radius: 6px;
   border: 1px solid var(--danger);
@@ -379,6 +380,15 @@ table.data-table tbody tr.row-selected {
 
 .trace-error-chip:hover {
   border-color: var(--accent-secondary);
+}
+
+/* The message gives way; only a name wider than the button wraps. */
+.trace-error-chip > .badge {
+  flex-shrink: 0;
+  box-sizing: border-box;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .trace-error-msg {

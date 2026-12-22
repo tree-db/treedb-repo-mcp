@@ -142,7 +142,10 @@ function initShell() {
 
   function syncChromeFromState(st, changed = {}) {
     const standalone = st.mode === 'memory-serve';
-    if (modeBadge) modeBadge.textContent = standalone ? 'Memory & Coordination' : 'Control Plane';
+    if (modeBadge) {
+      modeBadge.textContent = standalone ? 'Memory & Coordination' : 'Control Plane';
+      modeBadge.hidden = !standalone; // the full list of page links needs the room
+    }
     const heading = viewHeading(st);
     if (viewHeadingEl) viewHeadingEl.textContent = heading;
     document.title = `${heading} · TreeDB.ai`;

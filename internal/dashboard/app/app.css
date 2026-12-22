@@ -127,7 +127,7 @@ nav.view-switch.app-nav::-webkit-scrollbar { display: none; }
 nav.view-switch.app-nav a.app-nav-link {
   display: inline-flex;
   align-items: center;
-  padding: 6px 10px;
+  padding: 6px 7px;
   border-radius: 7px;
   font: 600 0.9rem/20px var(--font-body);
   color: var(--secondary);
@@ -700,6 +700,9 @@ table.data-table tbody tr:hover { background: var(--selected); }
 }
 @media (max-width: 1120px) {
   .swatches.kpi-ribbon { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+/* Below this width all page links no longer fit beside the brand and the buttons. */
+@media (max-width: 1240px) {
   .app-header-inner { flex-wrap: wrap; gap: 8px 12px; }
   nav.view-switch.app-nav { order: 3; width: 100%; padding-bottom: 4px; }
 }
