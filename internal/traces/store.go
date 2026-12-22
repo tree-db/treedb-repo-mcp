@@ -39,6 +39,7 @@ type TraceStore struct {
 	columnarEnabled bool
 	bm25Enabled     bool
 	totals          hourlyTotals
+	summaries       traceSummaries
 
 	closeMu      sync.Mutex    // serializes Close() across async queue drain and DB teardown
 	mu           sync.RWMutex  // RLock for active operations; Lock ONLY for Close()
@@ -118,8 +119,16 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 			_ = ts.Close()
 			return nil, fmt.Errorf("traces: drop collection %q: %w", ColTotals, err)
 		}
+		if _, err := mgr.DropCollection(ColTraceSummaries); err != nil {
+			_ = ts.Close()
+			return nil, fmt.Errorf("traces: drop collection %q: %w", ColTraceSummaries, err)
+		}
 	}
 	if err := ts.openTotals(); err != nil {
+		_ = ts.Close()
+		return nil, err
+	}
+	if err := ts.openTraceSummaries(); err != nil {
 		_ = ts.Close()
 		return nil, err
 	}
@@ -732,6 +741,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	}
 
 	ids := make([][]byte, 0, len(spans))
+	acceptedSpans := make([]SpanRecord, 0, len(spans))
 	rawJSONDocs := make([][]byte, 0, len(spans))
 	var keyArena []byte
 	changed := make(totalsChange)
@@ -789,6 +799,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		start := len(keyArena)
 		keyArena = appendSpanKey(keyArena, tid, sid)
 		ids = append(ids, keyArena[start:len(keyArena):len(keyArena)])
+		acceptedSpans = append(acceptedSpans, sp)
 		rawJSONDocs = append(rawJSONDocs, raw)
 		changed.note(sp.StartNs)
 	}
@@ -807,10 +818,14 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		s.unlockWrite()
 		return res, err
 	}
+	summaryPlan, err := s.prepareSummariesWrite(ctx, acceptedSpans, ids)
+	if err != nil {
+		s.unlockWrite()
+		return res, err
+	}
 
 	const maxWriteAttempts = 16
 	writeCtx := s.rlsWriteContext(ctx, spans)
-	var err error
 	for attempt := 0; attempt < maxWriteAttempts; attempt++ {
 		if cErr := ctx.Err(); cErr != nil {
 			s.unlockWrite()
@@ -842,8 +857,17 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		}
 	}
 	if err != nil {
+		if summaryPlan != nil {
+			for _, tid := range summaryPlan.traceIDs {
+				s.summaries.pendingRebuild[tid] = struct{}{}
+			}
+			s.wakeSummaries()
+		}
 		s.unlockWrite()
 		return res, err
+	}
+	if sumErr := s.finishSummariesWrite(ctx, summaryPlan, acceptedSpans); sumErr != nil && s.opts.NotifyError != nil {
+		s.opts.NotifyError(fmt.Errorf("traces: update trace_summaries: %w", sumErr))
 	}
 	var batchBytes int64
 	for _, raw := range rawJSONDocs {
@@ -1227,6 +1251,7 @@ func (s *TraceStore) Close() error {
 	// so the queue worker can complete in-flight WriteSpans calls.
 	s.closeMu.Lock()
 	defer s.closeMu.Unlock()
+	s.stopSummaries()
 	s.stopTotals()
 
 	var errs []error
