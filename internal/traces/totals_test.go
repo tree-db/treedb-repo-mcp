@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1083,4 +1084,102 @@ func TestTotals_SurvivesKill(t *testing.T) {
 		t.Fatal("no round had a block")
 	}
 	t.Logf("%d rounds, %d blocks equal their spans", rounds, blocks)
+}
+
+// makeTotalsStuck leaves buffered writes in trace_totals whose base is no longer
+// the stored one, as storage maintenance can. Storage then refuses every flush.
+func makeTotalsStuck(t *testing.T, ts *TraceStore, now time.Time) {
+	t.Helper()
+	insert := func(col *collections.Collection, key string) error {
+		_, err := doccodec.InsertBatchJSON(col, [][]byte{[]byte(key)}, [][]byte{[]byte(`{"v":1}`)})
+		return err
+	}
+	if err := insert(ts.totals.col.Load(), "x:buffered"); err != nil {
+		t.Fatal(err)
+	}
+	other, err := collections.NewCollectionManager(ts.backend).OpenCollection(ColTotals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := insert(other, "x:other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.SyncDurable(); !errors.Is(err, collections.ErrConcurrentMutation) || !strings.Contains(err.Error(), ColTotals) {
+		t.Fatalf("SyncDurable = %v, want a conflict in %s", err, ColTotals)
+	}
+}
+
+func TestTotals_StuckCollectionDoesNotStopWrites(t *testing.T) {
+	ctx := context.Background()
+	opts := totalsTestOptions
+	opts.DisableColumnar = true // the profile without a durable log
+	var mu sync.Mutex
+	var notes []string
+	opts.NotifyError = func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		notes = append(notes, err.Error())
+	}
+	now := time.Now()
+	r := rand.New(rand.NewPCG(8, 8))
+
+	for _, tc := range []struct {
+		name string
+		heal func(t *testing.T, ts *TraceStore)
+	}{
+		{"write", func(t *testing.T, ts *TraceStore) {
+			mustWrite(t, ts, randomSpan(r, 9000, now.Add(-3*time.Hour), time.Second))
+		}},
+		{"builder", func(t *testing.T, ts *TraceStore) { buildAllTotals(t, ts) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := openTotalsStore(t, t.TempDir(), opts)
+			mustWrite(t, ts, randomSpans(r, 0, 1500, now, 6*24*time.Hour)...)
+			buildAllTotals(t, ts)
+			makeTotalsStuck(t, ts, now)
+
+			tc.heal(t, ts)
+			if err := ts.SyncDurable(); err != nil {
+				t.Fatalf("SyncDurable after the repair: %v", err)
+			}
+			buildAllTotals(t, ts)
+			if assertBlocksEqualSpans(t, ts) == 0 {
+				t.Fatal("no block was built again")
+			}
+			assertTotalsMatchFullCount(t, "after the repair", ts, now)
+			if _, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 5}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(notes) != 2 || !strings.Contains(notes[0], "built again") {
+		t.Fatalf("reported errors = %q, want one for each repair", notes)
+	}
+}
+
+// A block that cannot be removed must not be used after its spans changed.
+func TestTotals_BlockThatCannotBeRemovedIsNotUsed(t *testing.T) {
+	now := time.Now()
+	opts := totalsTestOptions
+	opts.DisableColumnar = true
+	ts := openTotalsStore(t, t.TempDir(), opts)
+	r := rand.New(rand.NewPCG(9, 9))
+	mustWrite(t, ts, randomSpans(r, 0, 1500, now, 6*24*time.Hour)...)
+	buildAllTotals(t, ts)
+
+	fail := errors.New("storage says no")
+	ts.totals.failWrite = func() error { return fail }
+	for i := range 20 {
+		mustWrite(t, ts, randomSpan(r, 9000+i, now.Add(-time.Duration(3+i)*time.Hour), time.Second))
+	}
+	assertTotalsMatchFullCount(t, "while no block can be removed", ts, now)
+	ts.totals.failWrite = nil
+	buildAllTotals(t, ts)
+	assertBlocksEqualSpans(t, ts)
+	assertTotalsMatchFullCount(t, "after storage works again", ts, now)
 }
