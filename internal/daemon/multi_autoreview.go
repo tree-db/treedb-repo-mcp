@@ -301,6 +301,7 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 		RepoDirResolver:        m.resolveAutoReviewRepoDir,
 		GuardMemoryWriter:      guardWriter,
 		InvariantMatcher:       invariantMatcher,
+		TraceStore:             m.TraceStore(),
 		Runner:                 runner,
 		Poster:                 poster,
 		QuotaGovernor:          m.autoReviewQuotaGovernor(),

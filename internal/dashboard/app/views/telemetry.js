@@ -263,7 +263,8 @@ function createInitialState() {
       session_id: '',
     },
     deepLinkSig: '',
-    deepLinkActive: { session_id: '', agent_id: '' },
+    deepLinkTraceId: '',
+    deepLinkActive: { session_id: '', agent_id: '', trace_id: '' },
     activeTraceId: '',
     traceTreeLoading: false,
     traceTreeError: '',
@@ -1715,21 +1716,34 @@ function readTracesFilterInputs() {
 function applyDeepLinkParams(ctx) {
   const sid = String(ctx.state?.params?.session_id || '').trim();
   const aid = String(ctx.state?.params?.agent_id || '').trim();
+  const tid = String(ctx.state?.params?.trace_id || '').trim();
   const sig = `${sid}|${aid}`;
   if ((sid || aid) && sig !== st.deepLinkSig) {
     st.deepLinkSig = sig;
-    st.deepLinkActive = { session_id: sid, agent_id: aid };
+    st.deepLinkActive = { ...st.deepLinkActive, session_id: sid, agent_id: aid };
     st.tracesFilters.session_id = sid;
     st.tracesFilters.agent_id = aid;
+  }
+  if (tid && tid !== st.deepLinkTraceId) {
+    if (st.activeSub === 'traces' && st.bodyEl) {
+      st.deepLinkTraceId = tid;
+      st.deepLinkActive = { ...st.deepLinkActive, trace_id: tid };
+      void loadTraceTree(ctx, tid);
+    }
+  } else if (!tid && st.deepLinkTraceId) {
+    st.deepLinkTraceId = '';
+    st.deepLinkActive = { ...st.deepLinkActive, trace_id: '' };
   }
 }
 
 function clearTraceDeepLinkParams(ctx) {
   st.deepLinkSig = '';
-  st.deepLinkActive = { session_id: '', agent_id: '' };
+  st.deepLinkTraceId = '';
+  st.deepLinkActive = { session_id: '', agent_id: '', trace_id: '' };
   const nextParams = { ...(ctx.state?.params || {}) };
   delete nextParams.agent_id;
   delete nextParams.session_id;
+  delete nextParams.trace_id;
   if (typeof ctx.ui?.navigate === 'function') {
     ctx.ui.navigate('telemetry', { subview: 'traces', params: nextParams });
   }

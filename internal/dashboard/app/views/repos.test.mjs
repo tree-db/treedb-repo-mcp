@@ -888,3 +888,99 @@ test('Mounted Repositories omits leading dash when indexed_sha is empty and dedu
   assert.match(text, /11111111 \/ 22222222/, 'must show indexed / head when lagging');
   reposView.unmount(h.ctx);
 });
+
+test('Auto Reviews renders per-runner/model rollups, telemetry sublines, and safe trace links', async () => {
+  const traceID = '0123456789abcdef0123456789abcdef';
+  const h = createHarness({
+    stateOverrides: { subview: 'reviews' },
+    getImpl: async () => ({
+      enabled: true,
+      running_manager: true,
+      mode: 'shadow',
+      runner: 'pi',
+      runner_provider: 'openai-codex',
+      runner_model: 'gpt-6.2-sol',
+      runner_effort: 'medium',
+      counts: { total: 2, completed: 1, failed: 1, total_findings: 2 },
+      rollups: {
+        counts: { total: 2, completed: 1, failed: 1, total_findings: 2 },
+        by_runner_model: [
+          {
+            runner: 'pi',
+            provider: 'openai-codex',
+            model: 'gpt-6.2-sol',
+            effort: 'medium',
+            total: 2,
+            succeeded: 1,
+            failed: 1,
+            success_rate: 0.5,
+            unique_prs: 2,
+            total_findings: 2,
+            findings_per_pr: 1,
+            total_removed: 1,
+            total_turns: 4,
+            total_tool_calls: 6,
+            total_followup_rounds: 2,
+            total_input_tokens: 10000,
+            total_output_tokens: 1200,
+            total_cache_read_tokens: 4000,
+            total_reasoning_tokens: 500,
+            avg_duration_ms: 3000,
+          },
+        ],
+      },
+      items: [
+        {
+          id: 'rev-ok',
+          repo: 'tree-db/demo',
+          pr_number: 10,
+          head_sha: 'abcdef1234567890',
+          mode: 'shadow',
+          status: 'completed',
+          runner: 'pi',
+          provider: 'openai-codex',
+          model: 'gpt-6.2-sol',
+          effort: 'medium',
+          followup_rounds: 1,
+          turns: 2,
+          tool_calls: 3,
+          findings_count: 2,
+          removed_count: 1,
+          input_tokens: 5000,
+          output_tokens: 600,
+          cache_read_tokens: 2000,
+          reasoning_tokens: 250,
+          duration_ms: 3000,
+          trace_id: traceID,
+          updated_at_iso: new Date().toISOString(),
+        },
+        {
+          id: 'rev-xss',
+          repo: 'tree-db/demo',
+          pr_number: 11,
+          head_sha: '1234567890abcdef',
+          mode: 'shadow',
+          status: 'failed',
+          trace_id: 'javascript:alert(1)',
+          updated_at_iso: new Date().toISOString(),
+        },
+      ],
+    }),
+  });
+
+  await reposView.mount(h.ctx);
+  await reposView.refresh(h.ctx);
+
+  const rollupsTable = h.root.querySelector('#autoReviewRollups');
+  assert.ok(rollupsTable, 'expected #autoReviewRollups table');
+  assert.match(rollupsTable.textContent, /pi \/ openai-codex \/ gpt-6\.2-sol \/ medium/);
+  assert.match(rollupsTable.textContent, /50%/);
+  assert.match(rollupsTable.textContent, /1\.00/);
+
+  const traceLinks = h.root.querySelectorAll('a.trace-link');
+  assert.equal(traceLinks.length, 1, 'only valid hex trace_id should render a trace link');
+  assert.equal(traceLinks[0].href, `/dashboard?view=telemetry&subview=traces&trace_id=${traceID}`);
+  assert.match(h.root.textContent, /2t · 3 tools · 1 fu/);
+  assert.match(h.root.textContent, /-1 removed/);
+  reposView.unmount(h.ctx);
+});
