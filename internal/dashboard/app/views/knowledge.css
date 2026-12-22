@@ -157,28 +157,25 @@
   overflow-wrap: anywhere;
 }
 
-/* [STALE CODE] drift callout */
-.kb-drift-callout {
-  margin-top: 8px;
-  padding: 8px 10px;
-  border-radius: 7px;
-  border: 1px solid var(--danger);
-  background: var(--danger-bg);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+/* Linked code changed: one quiet line that expands to the reason and files */
+.kb-drift {
+  margin-top: 6px;
+  font-size: 0.82rem;
+  color: var(--muted);
 }
 
-.kb-drift-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 8px;
+.kb-drift > summary {
+  width: fit-content;
+  cursor: pointer;
 }
+
+.kb-drift > summary:hover { color: var(--copy); }
+
+.kb-drift[open] > summary { margin-bottom: 6px; }
 
 .kb-drift-reason {
-  font-size: 0.82rem;
-  color: var(--danger-text);
+  margin-bottom: 6px;
+  color: var(--copy);
   overflow-wrap: anywhere;
 }
 

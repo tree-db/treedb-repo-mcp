@@ -268,7 +268,9 @@ func TestTraceStore_CompactIfNeeded_DoesNotBlockConcurrentWriteSpans(t *testing.
 
 	// Deterministic proof: holding ts.writeMu.Lock() (simulating an active
 	// WriteSpans/Prune writer) MUST NOT block CompactIfNeeded.
-	ts.writeMu.Lock()
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatalf("lockWrite: %v", err)
+	}
 	compactDone := make(chan error, 1)
 	go func() {
 		_, cErr := ts.CompactIfNeeded(ctx)
@@ -276,13 +278,13 @@ func TestTraceStore_CompactIfNeeded_DoesNotBlockConcurrentWriteSpans(t *testing.
 	}()
 	select {
 	case cErr := <-compactDone:
-		ts.writeMu.Unlock()
+		ts.unlockWrite()
 		if cErr != nil {
-			t.Fatalf("CompactIfNeeded while writeMu held failed: %v", cErr)
+			t.Fatalf("CompactIfNeeded while writeSem held failed: %v", cErr)
 		}
 	case <-time.After(10 * time.Second):
-		ts.writeMu.Unlock()
-		t.Fatal("CompactIfNeeded deadlocked/blocked waiting on writeMu")
+		ts.unlockWrite()
+		t.Fatal("CompactIfNeeded deadlocked/blocked waiting on writeSem")
 	}
 
 	// Concurrent live WriteSpans + CompactIfNeeded under -race must complete
