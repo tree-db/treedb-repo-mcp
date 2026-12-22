@@ -64,30 +64,35 @@ export function tableArea(label) {
   return { class: 'table-wrap', role: 'region', tabindex: '0', 'aria-label': label };
 }
 
-// What a control does, as far as its attributes say. Its text can change on use.
+const CONTROLS = 'button, a, input, select';
+
+// What a control does and to what, from its data attributes or link. Empty when
+// they do not say. Its text is no help: it can change on use, or be the same in every row.
 function controlKey(node) {
-  return JSON.stringify([node.tagName, { ...node.dataset }, node.getAttribute('href')]);
+  const data = { ...node.dataset };
+  const href = node.getAttribute('href') || '';
+  return href || Object.keys(data).length ? JSON.stringify([node.tagName, data, href]) : '';
 }
 
-function rowKeys(node) {
-  return [...(node.closest('tr')?.querySelectorAll('button, a, input, select') || [node])].map(controlKey);
+const rowKeys = (node) => [...(node.closest('tr')?.querySelectorAll(CONTROLS) || [node])].map(controlKey).filter(Boolean);
+
+// How to find a control again. marks are the keys that only its row has.
+function describeControl(area, node) {
+  const all = [...area.querySelectorAll(CONTROLS)].map(controlKey);
+  return { key: controlKey(node), marks: rowKeys(node).filter((k) => all.indexOf(k) === all.lastIndexOf(k)) };
 }
 
-// The control in area that replaced the one with this key. Rows can repeat a
-// control, so the row that has most in common with the old one is taken.
-function findControl(area, { key, row }) {
-  let best = null;
-  let most = 0;
-  for (const node of area.querySelectorAll('button, a, input, select')) {
-    if (controlKey(node) !== key) continue;
-    const shared = rowKeys(node).filter((k) => row.includes(k)).length;
-    if (shared > most) [best, most] = [node, shared];
-  }
-  return best;
+// The same control in the rebuilt table, or null unless exactly one fits. A
+// neighbour would do something else on the next key press.
+function findControl(area, { key, marks }) {
+  if (!key) return null;
+  const found = [...area.querySelectorAll(CONTROLS)].filter((node) => controlKey(node) === key && rowKeys(node).some((k) => marks.includes(k)));
+  return found.length === 1 ? found[0] : null;
 }
 
 // Views rebuild their tables on refresh. This keeps each table's sideways scroll
-// and keyboard focus. Focus goes to the table when its control is gone.
+// and keyboard focus. Focus goes to the table when its control
+// cannot be found again.
 function keepTableAreas(container, replace) {
   const areas = () => [...(container.querySelectorAll?.('.table-wrap') || [])];
   const active = document.activeElement;
@@ -98,7 +103,7 @@ function keepTableAreas(container, replace) {
         label: node.getAttribute('aria-label'),
         left: node.scrollLeft || 0,
         focused: node === active || inside,
-        control: inside ? { key: controlKey(active), row: rowKeys(active) } : null,
+        control: inside ? describeControl(node, active) : null,
       };
     })
     .filter((a) => a.left > 0 || a.focused);

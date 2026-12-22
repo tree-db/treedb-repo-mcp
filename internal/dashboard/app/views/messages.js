@@ -526,6 +526,7 @@ function renderFeed(ctx) {
     const ackBtn = el('button', {
       type: 'button',
       class: 'btn btn-sm btn-ghost msg-ack-btn',
+      dataset: { ack: String(m.id || '') },
       onClick: () => { void handleAck(lastCtx, m, ackBtn); },
     }, 'Ack');
 
@@ -548,12 +549,14 @@ function renderFeed(ctx) {
           el('button', {
             type: 'button',
             class: 'btn btn-sm btn-ghost msg-reply-btn',
+            dataset: { reply: String(m.id || '') },
             onClick: () => handleReply(m),
           }, 'Reply'),
           ackBtn,
           el('button', {
             type: 'button',
             class: 'btn btn-sm btn-ghost msg-thread-btn',
+            dataset: { thread: String(m.id || '') },
             onClick: () => handleFilterThread(threadRef, rootMsg),
           }, 'Thread'),
         ),
