@@ -93,6 +93,24 @@ export function isViewVisibleInMode(view, mode) {
   return VALID_VIEWS.includes(view);
 }
 
+// Traces has its own link in the main menu but lives inside the Telemetry view.
+export function activeNavId(state) {
+  return state.view === 'telemetry' && state.subview === 'traces' ? 'traces' : state.view;
+}
+
+// Where a main-menu link goes. A link to the current section keeps its sub-tab.
+export function navTarget(id, state) {
+  if (id === 'traces') return { view: 'telemetry', subview: 'traces' };
+  return { view: id, subview: id === activeNavId(state) ? state.subview : '' };
+}
+
+// Moving to another place adds a Back step. Changing a filter does not.
+export function historyMode(previous, next) {
+  if (!previous) return 'replace';
+  const place = (s) => [s.view, s.subview, s.params?.trace_id, s.params?.span_id].map((v) => v || '').join('\n');
+  return place(previous) === place(next) ? 'replace' : 'push';
+}
+
 export function createStore(initial = {}) {
   const listeners = new Set();
   const state = {
@@ -147,6 +165,19 @@ export function createStore(initial = {}) {
     return update(nextPatch);
   }
 
+  // Follow the address bar after Back or Forward, with a single notification.
+  function restore(route) {
+    const visible = isViewVisibleInMode(route.view, state.mode);
+    return update(visible ? { ...route } : { ...route, view: 'agents', subview: '', anchor: '', params: {} });
+  }
+
+  // Record params in the URL only. Listeners must not refetch for this change.
+  function setParams(params) {
+    state.params = { ...params };
+    notify({ urlParams: true });
+    return getState();
+  }
+
   function setSubview(subview) {
     return update({ subview: (subview || '').trim().toLowerCase(), anchor: '' });
   }
@@ -194,6 +225,8 @@ export function createStore(initial = {}) {
     getState,
     update,
     navigate,
+    restore,
+    setParams,
     setSubview,
     setRepo,
     setWindow,

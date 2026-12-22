@@ -661,6 +661,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.serveHTTPRoute(w, r)
 }
 
+// redirectToView sends a readable path such as /dashboard/traces to the page's
+// query form, keeping any other query parameters.
+func redirectToView(w http.ResponseWriter, r *http.Request, view, subview string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	q := r.URL.Query()
+	q.Set("view", view)
+	q.Del("subview")
+	if subview != "" {
+		q.Set("subview", subview)
+	}
+	http.Redirect(w, r, "/dashboard?"+q.Encode(), http.StatusFound)
+}
+
 func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/dashboard/site/") {
 		serveSiteFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/site/"))
@@ -679,6 +695,10 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(unifiedAppPage)
+	case "/dashboard/traces":
+		redirectToView(w, r, "telemetry", "traces")
+	case "/dashboard/agents":
+		redirectToView(w, r, "agents", "")
 	case "/dashboard/outcomes.mjs":
 		serveOutcomesFile(w, r)
 
