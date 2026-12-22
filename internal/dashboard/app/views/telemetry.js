@@ -2181,6 +2181,9 @@ export default {
 
   async refresh(ctx, signal) {
     st.ctx = ctx;
+    // A refresh reads the current search, so a delayed search from before it is out of date.
+    clearTimeout(st.searchTimer);
+    st.searchTimer = null;
     if (isStandaloneMode(ctx)) {
       renderStandaloneNotice(ctx);
       return;
