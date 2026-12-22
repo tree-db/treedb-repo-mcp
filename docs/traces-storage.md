@@ -61,9 +61,11 @@ Totals of long windows come from one stored block per UTC hour, plus a scan of t
 
 **Rule:** a block exists only if none of the spans it counted has changed since. Span writes and `Prune` first remove the blocks that count an affected span and then change the spans, under the same write lock. If the block cannot be removed, the write fails. Stripping payloads removes a block only if it changes an error group, which happens for encrypted error messages.
 
-**When it is used:** the store must use the durable command-log profile, and `TraceStore.StartTotals` must have been called, which the multi-repo daemon does. Other stores answer from the spans as before. So do queries with a `session_id`, tenant scopes under engine RLS, and queries whose newest hour alone has more than 20,000 spans without a block.
+**When it is used:** `TraceStore.StartTotals` must have been called, which the multi-repo daemon does. Other stores answer from the spans as before. So do queries with a `session_id`, tenant scopes under engine RLS, and queries whose newest hour alone has more than 20,000 spans without a block.
 
 **Builder:** one goroutine per store. It builds an hour 2 minutes after it ends, and again soon after its block was removed. The block of the current hour grows every 5 minutes. Older hours without a block are filled in from newest to oldest, back to the oldest span or the metadata TTL, with a pause after each hour. No progress is stored: an hour without a marker still has to be built.
+
+**Without a durable log** (`no_wal_fast`), a crash can lose the removal of a block. Such a store therefore drops `trace_totals` each time it opens, and the builder fills it again. Until then, `complete` is false for long windows.
 
 **Collection:** `template-v1`, no secondary indexes. `m:<hour>` holds `v`, `hour` and `until`; `h:<hour>` also holds `spans` and `data`. `<hour>` is `start_ns` divided by one hour, with 10 digits. `until` is the exclusive end of the counted start times. A block with another version `v` is ignored and built again.
 
@@ -89,17 +91,19 @@ Blocks hold no error text. The `sample_message` of a group is read from its newe
 
 Each point has the start of its step `t`, `spans`, `traces`, `error_spans`, the five token counts, `cost_usd`, `cost_estimated` (left out when false), `latency_samples` and the two percentiles. `traces` is the number of distinct traces in that step and series. One trace can be in several, so these numbers cannot be added up. A covered step without spans has zeros. Steps outside the covered period are left out.
 
-**Going back to a version without this collection:** that version does not remove blocks. Delete `trace_totals` before using a newer version again, or old totals can be wrong.
+**Going back to a version without this collection:** that version does not remove blocks. Delete `trace_totals` before using a newer version again, or old totals can be wrong. A store without a durable log does this by itself.
 
 ## Errors as issues (`trace_issues`)
 
 An issue is one error group: errors of the same kind that share a fingerprint. Its counts, trend, error types, agents, repos and clients come from the hourly totals and the spans that no block counts yet, like rollups. The access rules are checked on every row before it is added.
 
-**Collection:** `template-v1`, no secondary indexes, one document per fingerprint: `v`, `first_seen`, `last_seen` and `resolved_at` in nanoseconds (0 when it is not resolved). It holds no message text and no names. Only stores with hourly totals have it.
+**Collection:** `template-v1`, no secondary indexes, one document per fingerprint: `v`, `first_seen`, `last_seen` and `resolved_at` in nanoseconds (0 when it is not resolved). It holds no message text and no names.
 
 **Rule:** before the builder stores a block, it widens `first_seen` and `last_seen` of the groups in that hour. The two times never get narrower. It writes at most 128 records at a time under the write lock, and stops when a counted span was changed or deleted meanwhile.
 
 **How long a record lives:** `Prune` deletes a record when its `last_seen` is older than the metadata TTL, in the same step that deletes such spans. This includes resolved ones. If the error comes back after that, it is new again. Without a metadata TTL no record is deleted.
+
+**Without a durable log** (`no_wal_fast`), a crash can lose the newest writes: a time can then be too old until its hour is counted again, and somebody may have to resolve an error once more. The collection stays when such a store opens. Only `trace_totals` is dropped and filled again. Until then no issue is called `new`, and `complete` is false when not every hour could be counted.
 
 **States:**
 
@@ -131,7 +135,7 @@ It lists the groups that have an error in the period, largest first: `count`, `f
 
 **Limited callers** (tenant, access groups, repos or engine RLS) get `first_seen` and `last_seen` only from rows they may see, never from the record. `last_seen` then ends with the period. They see whether an issue is resolved, but `can_resolve` is false and `POST` returns 403. An issue they may not see returns the same 404 as one that does not exist. **Callers with redacted payloads** get one group per error type (`grouped_by` is `error_type`) without a message or a resolved state, and cannot resolve.
 
-**Going back to a version without this collection:** that version does not delete old records. Delete `trace_issues` together with `trace_totals` before using a newer version again.
+**Going back to a version without this collection:** keep `trace_issues`, or it is no longer known what was resolved. When `trace_totals` is built again, the records get the times of the errors that the older version stored, and the next `Prune` deletes the expired ones.
 
 ## Two-Tier TTL Pruning & TreeDB Self-Maintenance
 

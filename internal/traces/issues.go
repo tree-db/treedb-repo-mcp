@@ -30,7 +30,6 @@ const (
 var (
 	ErrIssueForbidden = errors.New("traces: this caller cannot resolve or reopen errors")
 	ErrIssueNotFound  = errors.New("traces: no such error in this period")
-	ErrIssuesOff      = errors.New("traces: this store does not keep resolved errors")
 )
 
 var errIssueRecord = errors.New("malformed issue record")
@@ -38,8 +37,8 @@ var errIssueRecord = errors.New("malformed issue record")
 // issueTimes is the state of the trace_issues collection. Records are written
 // only under the write lock.
 type issueTimes struct {
-	col    atomic.Pointer[collections.Collection] // nil when the store keeps no totals
-	filled atomic.Bool                            // the builder has been through every stored hour
+	col    atomic.Pointer[collections.Collection]
+	filled atomic.Bool // the builder has been through every stored hour
 }
 
 // issueRecord is stored under the fingerprint of its group. first and last only
@@ -201,9 +200,6 @@ func (s *TraceStore) putIssues(ctx context.Context, added, changed map[uint64]is
 // records, and must not get one back whose spans are gone. The caller must not hold
 // the write lock, which is taken for a few records at a time.
 func (s *TraceStore) widenIssues(ctx context.Context, build *totalsBuild, b *totalsBuilder) error {
-	if s.issues.col.Load() == nil {
-		return nil
-	}
 	b.limitGroups() // so that one bad hour cannot add more than that many records
 	seen := make(map[uint64]issueRecord)
 	for key, n := range b.errs {
@@ -270,9 +266,6 @@ func (s *TraceStore) widenIssueChunk(ctx context.Context, groups []uint64, seen 
 // caller has deleted the spans that start before it, and holds the read lock but not
 // the write lock.
 func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) error {
-	if s.issues.col.Load() == nil {
-		return nil
-	}
 	// A damaged record has no time. It goes too, so that none stays for good.
 	expired := func(rec issueRecord, err error) bool { return err != nil || rec.Last < cutoffNs }
 	var old []uint64
@@ -332,7 +325,7 @@ func ParseFingerprint(s string) (group uint64, ok bool) {
 // canResolveIssues reports whether the caller sees every span with its text. Only
 // then does an issue mean the same for the caller as for everybody else.
 func (s *TraceStore) canResolveIssues(ctx context.Context, scope *SecurityContext) bool {
-	return s.issues.col.Load() != nil && s.seesEverySpan(ctx, scope) && (scope == nil || !scope.RedactPayloads)
+	return s.seesEverySpan(ctx, scope) && (scope == nil || !scope.RedactPayloads)
 }
 
 func (s *TraceStore) seesEverySpan(ctx context.Context, scope *SecurityContext) bool {
@@ -346,11 +339,8 @@ func (s *TraceStore) SetIssueResolved(ctx context.Context, q RollupQuery, group 
 	if s == nil {
 		return errors.New("traces: nil TraceStore")
 	}
-	if !s.seesEverySpan(ctx, q.Scope) || (q.Scope != nil && q.Scope.RedactPayloads) {
+	if !s.canResolveIssues(ctx, q.Scope) {
 		return ErrIssueForbidden
-	}
-	if s.issues.col.Load() == nil {
-		return ErrIssuesOff
 	}
 	_, found, err := s.readIssue(ctx, group)
 	if err != nil {
@@ -413,16 +403,12 @@ func (s *TraceStore) readIssue(ctx context.Context, group uint64) (rec issueReco
 	return rec, found || damaged[group] != nil, err
 }
 
-// readIssues is issueRecords for callers without a lock. It returns nothing for a
-// store without records.
+// readIssues is issueRecords for callers without a lock.
 func (s *TraceStore) readIssues(ctx context.Context, groups []uint64) (map[uint64]issueRecord, map[uint64]error, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
 		return nil, nil, errors.New("traces: store is closed")
-	}
-	if s.issues.col.Load() == nil {
-		return nil, nil, nil
 	}
 	return s.issueRecords(ctx, groups)
 }

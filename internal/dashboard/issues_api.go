@@ -60,7 +60,7 @@ func (h *Handler) handleIssue(w http.ResponseWriter, r *http.Request, fingerprin
 	ts := h.traceStoreRef()
 	if ts == nil {
 		if r.Method == http.MethodPost {
-			writeIssueError(w, traces.ErrIssuesOff)
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "tracing is off"})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "window": window, "issue": nil, "samples": []traces.IssueSample{}})
@@ -138,8 +138,6 @@ func writeIssueError(w http.ResponseWriter, err error) {
 		status = http.StatusForbidden
 	case errors.Is(err, traces.ErrIssueNotFound):
 		status = http.StatusNotFound
-	case errors.Is(err, traces.ErrIssuesOff):
-		status = http.StatusConflict
 	}
 	writeJSON(w, status, map[string]string{"error": strings.TrimPrefix(err.Error(), "traces: ")})
 }
