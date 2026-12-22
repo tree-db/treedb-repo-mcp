@@ -1,0 +1,7 @@
+[
+  {
+    "name": "peer-messages",
+    "command": "exec python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/treedb-peer-messages.py\" \"${CLAUDE_PLUGIN_DATA}\"",
+    "description": "TreeDB peer messages"
+  }
+]
