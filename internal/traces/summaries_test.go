@@ -592,6 +592,50 @@ func TestTraceSummaries_CappedToolsFallsBack(t *testing.T) {
 	}
 }
 
+func TestTraceSummaries_OrderIndependentMetadata(t *testing.T) {
+	baseNs := time.Now().UTC().Add(-5 * time.Minute).UnixNano()
+	spans := []SpanRecord{
+		{TraceID: "ord", SpanID: "b-root", OpName: "op-b", SessionID: "sess-b", AgentID: "ag-b", Model: "m-b", Status: "error", ErrorType: "err-b", StartNs: baseNs},
+		{TraceID: "ord", SpanID: "a-root", OpName: "op-a", SessionID: "sess-a", AgentID: "ag-a", Model: "m-a", Status: "error", ErrorType: "err-a", StartNs: baseNs},
+		{TraceID: "ord", SpanID: "c-child", ParentSpanID: "a-root", OpName: "op-c", Provider: "prov-c", StartNs: baseNs + 10},
+	}
+
+	buildSummary := func(in []SpanRecord) TraceSummary {
+		t.Helper()
+		ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "db"), TraceStoreOptions{})
+		if err != nil {
+			t.Fatalf("OpenTraceStore: %v", err)
+		}
+		defer ts.Close()
+		ts.StartSummaries()
+		waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := ts.WaitSummariesReady(waitCtx); err != nil {
+			t.Fatalf("WaitSummariesReady: %v", err)
+		}
+		for _, sp := range in {
+			if _, err := ts.WriteSpans(context.Background(), []SpanRecord{sp}); err != nil {
+				t.Fatalf("WriteSpans: %v", err)
+			}
+		}
+		res, err := ts.ListTraces(context.Background(), ListTracesQuery{Limit: 5})
+		if err != nil || len(res.Traces) != 1 || res.ExecutionPath != ExecutionPathTraceSummaries {
+			t.Fatalf("res=%+v err=%v", res, err)
+		}
+		return res.Traces[0]
+	}
+
+	fwd := buildSummary(spans)
+	rev := buildSummary([]SpanRecord{spans[2], spans[1], spans[0]})
+	if fwd.RootSpanID != "a-root" || fwd.RootOpName != "op-a" || fwd.SessionID != "sess-a" || fwd.Model != "m-a" || fwd.ErrorType != "err-a" {
+		t.Fatalf("unexpected winning metadata: %+v", fwd)
+	}
+	if fwd.RootSpanID != rev.RootSpanID || fwd.RootOpName != rev.RootOpName || fwd.SessionID != rev.SessionID ||
+		fwd.AgentID != rev.AgentID || fwd.Model != rev.Model || fwd.Provider != rev.Provider || fwd.ErrorType != rev.ErrorType {
+		t.Fatalf("order-dependent metadata:\nfwd=%+v\nrev=%+v", fwd, rev)
+	}
+}
+
 func BenchmarkTraceSummaries_ListTracesGiantSessions(b *testing.B) {
 	ctx := context.Background()
 	dir := filepath.Join(b.TempDir(), "traces-bench")

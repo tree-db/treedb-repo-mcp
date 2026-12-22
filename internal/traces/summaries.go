@@ -29,14 +29,13 @@ const (
 	// is answered directly from the trace_summaries collection.
 	ExecutionPathTraceSummaries = "trace_summaries"
 
-	traceSummaryVersion    int64 = 2
-	maxSummaryTools              = 64
-	maxSummaryScanLimit          = 2000
-	summaryBackfillPage          = 256
-	summaryIdleWait              = 30 * time.Second
-	summaryRemovedWait           = 250 * time.Millisecond
-	summarySmallRecompute        = 128
-	summaryPruneSweepBatch       = 256
+	traceSummaryVersion   int64 = 3
+	maxSummaryTools             = 64
+	maxSummaryScanLimit         = 2000
+	summaryBackfillPage         = 256
+	summaryIdleWait             = 30 * time.Second
+	summaryRemovedWait          = 250 * time.Millisecond
+	summarySmallRecompute       = 128
 )
 
 var (
@@ -51,6 +50,11 @@ func traceSummaryKey(traceID string) []byte {
 	return b
 }
 
+type activeRebuild struct {
+	refs  int
+	dirty bool
+}
+
 type traceSummaries struct {
 	col           atomic.Pointer[collections.Collection] // nil when unavailable
 	inUse         atomic.Bool                            // StartSummaries() was called
@@ -62,7 +66,7 @@ type traceSummaries struct {
 
 	// Guarded by write lock (s.writeSem).
 	pendingRebuild map[string]struct{}
-	traceWriteGen  map[string]uint64 // per-trace mutation counter for unlocked rebuild validation
+	activeRebuilds map[string]*activeRebuild // only populated while a single-trace rebuild is scanning unlocked
 
 	wake chan struct{}
 
@@ -85,21 +89,33 @@ type traceSummariesStateDoc struct {
 // traceSummaryDoc is the persisted per-trace summary record in ColTraceSummaries.
 // It contains zero payload text and zero ciphertext.
 type traceSummaryDoc struct {
-	V              int64    `json:"v"`
-	TraceID        string   `json:"trace_id"`
+	V       int64  `json:"v"`
+	TraceID string `json:"trace_id"`
+	// Representative span precedence keys so incremental merges and full
+	// primary-key backfills always choose the same metadata independent of order.
 	RootSpanID     string   `json:"root_span_id,omitempty"`
 	RootOpName     string   `json:"root_op_name,omitempty"`
 	RootStartNs    int64    `json:"root_start_ns,omitempty"`
 	HasRoot        bool     `json:"has_root,omitempty"`
+	OpStartNs      int64    `json:"op_start_ns,omitempty"`
+	OpSpanID       string   `json:"op_span_id,omitempty"`
 	SessionID      string   `json:"session_id,omitempty"`
+	SessionKey     string   `json:"session_key,omitempty"`
 	AgentID        string   `json:"agent_id,omitempty"`
+	AgentKey       string   `json:"agent_key,omitempty"`
 	Client         string   `json:"client,omitempty"`
+	ClientKey      string   `json:"client_key,omitempty"`
 	Host           string   `json:"host,omitempty"`
+	HostKey        string   `json:"host_key,omitempty"`
 	Repo           string   `json:"repo,omitempty"`
+	RepoKey        string   `json:"repo_key,omitempty"`
 	Provider       string   `json:"provider,omitempty"`
+	ProviderKey    string   `json:"provider_key,omitempty"`
 	Model          string   `json:"model,omitempty"`
+	ModelKey       string   `json:"model_key,omitempty"`
 	Status         string   `json:"status"`
 	ErrorType      string   `json:"error_type,omitempty"`
+	ErrTypeKey     string   `json:"err_type_key,omitempty"`
 	ErrorCount     int      `json:"error_count,omitempty"`
 	SpanCount      int      `json:"span_count"`
 	StartNs        int64    `json:"start_ns"`
@@ -218,6 +234,20 @@ func normalizeACLGroups(in []string) []string {
 	return slices.Compact(out)
 }
 
+func spanOrderKey(startNs int64, spanID string) string {
+	return fmt.Sprintf("%020d:%s", uint64(startNs)^uint64(1<<63), spanID)
+}
+
+func pickEarlierField(curVal, curKey *string, newVal, newKey string) {
+	if newVal == "" {
+		return
+	}
+	if *curVal == "" || newKey < *curKey {
+		*curVal = newVal
+		*curKey = newKey
+	}
+}
+
 func (d *traceSummaryDoc) mergeSpan(rec *SpanRecord, first bool) {
 	if d.V == 0 {
 		d.V = traceSummaryVersion
@@ -228,6 +258,7 @@ func (d *traceSummaryDoc) mergeSpan(rec *SpanRecord, first bool) {
 	if d.Status == "" {
 		d.Status = "ok"
 	}
+	key := spanOrderKey(rec.StartNs, rec.SpanID)
 	d.SpanCount++
 	showsWork := spanShowsWork(rec)
 	d.ShowsWork = d.ShowsWork || showsWork
@@ -246,26 +277,24 @@ func (d *traceSummaryDoc) mergeSpan(rec *SpanRecord, first bool) {
 	if first || spanEnd > d.EndNs {
 		d.EndNs = spanEnd
 	}
-	if rec.ParentSpanID == "" && (!d.HasRoot || rec.StartNs <= d.RootStartNs) {
-		d.HasRoot = true
-		d.RootSpanID = rec.SpanID
-		d.RootOpName = rec.OpName
-		d.RootStartNs = rec.StartNs
-	} else if d.RootOpName == "" && rec.OpName != "" {
-		d.RootOpName = rec.OpName
+	if rec.ParentSpanID == "" {
+		if !d.HasRoot || rec.StartNs < d.RootStartNs || (rec.StartNs == d.RootStartNs && rec.SpanID < d.RootSpanID) {
+			d.HasRoot = true
+			d.RootSpanID = rec.SpanID
+			d.RootOpName = rec.OpName
+			d.RootStartNs = rec.StartNs
+		}
+	} else if !d.HasRoot && rec.OpName != "" {
+		if d.RootOpName == "" || rec.StartNs < d.OpStartNs || (rec.StartNs == d.OpStartNs && rec.SpanID < d.OpSpanID) {
+			d.RootOpName = rec.OpName
+			d.OpStartNs = rec.StartNs
+			d.OpSpanID = rec.SpanID
+		}
 	}
-	if d.SessionID == "" && rec.SessionID != "" {
-		d.SessionID = rec.SessionID
-	}
-	if d.AgentID == "" && rec.AgentID != "" {
-		d.AgentID = rec.AgentID
-	}
-	if d.Client == "" && rec.Client != "" {
-		d.Client = rec.Client
-	}
-	if d.Host == "" && rec.Host != "" {
-		d.Host = rec.Host
-	}
+	pickEarlierField(&d.SessionID, &d.SessionKey, rec.SessionID, key)
+	pickEarlierField(&d.AgentID, &d.AgentKey, rec.AgentID, key)
+	pickEarlierField(&d.Client, &d.ClientKey, rec.Client, key)
+	pickEarlierField(&d.Host, &d.HostKey, rec.Host, key)
 	if rec.Repo == "" {
 		d.SawEmptyRepo = true
 		if d.Repo != "" {
@@ -277,22 +306,23 @@ func (d *traceSummaryDoc) mergeSpan(rec *SpanRecord, first bool) {
 		}
 		if d.Repo == "" {
 			d.Repo = rec.Repo
-		} else if rec.Repo != d.Repo {
-			d.MixedRepo = true
+			d.RepoKey = key
+		} else {
+			if rec.Repo != d.Repo {
+				d.MixedRepo = true
+			}
+			if key < d.RepoKey {
+				d.Repo = rec.Repo
+				d.RepoKey = key
+			}
 		}
 	}
-	if d.Provider == "" && rec.Provider != "" {
-		d.Provider = rec.Provider
-	}
-	if d.Model == "" && rec.Model != "" {
-		d.Model = rec.Model
-	}
+	pickEarlierField(&d.Provider, &d.ProviderKey, rec.Provider, key)
+	pickEarlierField(&d.Model, &d.ModelKey, rec.Model, key)
 	if strings.EqualFold(rec.Status, "error") || rec.ErrorType != "" {
 		d.Status = "error"
 		d.ErrorCount++
-		if d.ErrorType == "" && rec.ErrorType != "" {
-			d.ErrorType = rec.ErrorType
-		}
+		pickEarlierField(&d.ErrorType, &d.ErrTypeKey, rec.ErrorType, key)
 	}
 	d.InputTokens += rec.InputTokens
 	d.OutputTokens += rec.OutputTokens
@@ -344,24 +374,44 @@ func decodeTraceSummaryDoc(raw []byte) (traceSummaryDoc, error) {
 			d.RootStartNs, err = jsoncodec.Int64(val, dt)
 		case "has_root":
 			d.HasRoot, err = jsoncodec.Bool(val, dt)
+		case "op_start_ns":
+			d.OpStartNs, err = jsoncodec.Int64(val, dt)
+		case "op_span_id":
+			d.OpSpanID, err = jsoncodec.String(val, dt, &scratch)
 		case "session_id":
 			d.SessionID, err = jsoncodec.String(val, dt, &scratch)
+		case "session_key":
+			d.SessionKey, err = jsoncodec.String(val, dt, &scratch)
 		case "agent_id":
 			d.AgentID, err = jsoncodec.String(val, dt, &scratch)
+		case "agent_key":
+			d.AgentKey, err = jsoncodec.String(val, dt, &scratch)
 		case "client":
 			d.Client, err = jsoncodec.String(val, dt, &scratch)
+		case "client_key":
+			d.ClientKey, err = jsoncodec.String(val, dt, &scratch)
 		case "host":
 			d.Host, err = jsoncodec.String(val, dt, &scratch)
+		case "host_key":
+			d.HostKey, err = jsoncodec.String(val, dt, &scratch)
 		case "repo":
 			d.Repo, err = jsoncodec.String(val, dt, &scratch)
+		case "repo_key":
+			d.RepoKey, err = jsoncodec.String(val, dt, &scratch)
 		case "provider":
 			d.Provider, err = jsoncodec.String(val, dt, &scratch)
+		case "provider_key":
+			d.ProviderKey, err = jsoncodec.String(val, dt, &scratch)
 		case "model":
 			d.Model, err = jsoncodec.String(val, dt, &scratch)
+		case "model_key":
+			d.ModelKey, err = jsoncodec.String(val, dt, &scratch)
 		case "status":
 			d.Status, err = jsoncodec.String(val, dt, &scratch)
 		case "error_type":
 			d.ErrorType, err = jsoncodec.String(val, dt, &scratch)
+		case "err_type_key":
+			d.ErrTypeKey, err = jsoncodec.String(val, dt, &scratch)
 		case "error_count":
 			var n int64
 			n, err = jsoncodec.Int64(val, dt)
@@ -475,7 +525,7 @@ func (s *TraceStore) openTraceSummaries() error {
 	if s.summaries.wake == nil {
 		s.summaries.wake = make(chan struct{}, 1)
 		s.summaries.pendingRebuild = make(map[string]struct{})
-		s.summaries.traceWriteGen = make(map[string]uint64)
+		s.summaries.activeRebuilds = make(map[string]*activeRebuild)
 		s.summaries.readyCh = make(chan struct{})
 	}
 	s.summaries.col.Store(col)
@@ -706,24 +756,9 @@ func (s *TraceStore) runSummaries(ctx context.Context) {
 }
 
 func (s *TraceStore) ensureSummariesReady(ctx context.Context) error {
-	st, found, err := s.readSummariesState(ctx)
-	if err != nil {
-		return err
-	}
-	if found && st.V == traceSummaryVersion && st.Ready {
-		if err := s.reconcileDirtySummaries(ctx); err != nil {
-			return err
-		}
-		// Prune runs without modifying summaries beforehand across restarts, so
-		// always sweep expired start_ns rows on durable reopen before ready=true.
-		curPruneGen := s.pruneMutationGen.Load()
-		if err := s.reconcilePrunedSummaries(ctx, time.Now().UTC(), curPruneGen); err != nil {
-			return err
-		}
-		s.summaries.hasReadyState.Store(true)
-		s.markSummariesReady(true)
-		return nil
-	}
+	// Always run a full O(1)-RAM rebuild on startup so summaries are exact even
+	// if a previous process ran Prune with a non-wall-clock cutoff or crashed
+	// mid-prune (internal/traces/prune.go stays untouched).
 	return s.backfillAllSummaries(ctx)
 }
 
@@ -880,26 +915,24 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 	}
 
 	settledPruneGen := startPruneGen
-	if curGen := s.pruneMutationGen.Load(); curGen != startPruneGen {
-		if err := s.reconcilePrunedSummaries(ctx, time.Now().UTC(), curGen); err != nil {
-			return err
-		}
-		// Only record curGen if no further prune overlapped the sweep.
-		if s.pruneMutationGen.Load() == curGen {
-			settledPruneGen = curGen
-		}
+	if s.pruneMutationGen.Load() != startPruneGen {
+		// A prune overlapped this backfill; leave PruneGen at startPruneGen so
+		// the worker immediately re-runs backfillAllSummaries and reads fall back.
+		s.wakeSummaries()
 	}
 	if err := s.writeSummariesState(ctx, traceSummariesStateDoc{
 		V:         traceSummaryVersion,
-		Ready:     true,
+		Ready:     settledPruneGen == s.pruneMutationGen.Load(),
 		RebuiltAt: time.Now().UTC().UnixNano(),
 		PruneGen:  settledPruneGen,
 	}); err != nil {
 		return err
 	}
 	s.summaries.reconciledPruneGen.Store(settledPruneGen)
-	s.summaries.hasReadyState.Store(true)
-	s.markSummariesReady(true)
+	if settledPruneGen == s.pruneMutationGen.Load() {
+		s.summaries.hasReadyState.Store(true)
+		s.markSummariesReady(true)
+	}
 	return nil
 }
 
@@ -988,14 +1021,28 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 }
 
 func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) error {
-	// Capture the trace's mutation generation under writeSem, release writeSem
-	// while scanning spans from a consistent snapshot so unrelated WriteSpans
-	// never stall behind a large trace rebuild, then validate before publishing.
+	// Register an active rebuild entry under writeSem only for the duration of
+	// this unlocked scan so heap usage stays bounded to active rebuilds.
 	if err := s.lockWrite(ctx); err != nil {
 		return err
 	}
-	genBefore := s.summaries.traceWriteGen[traceID]
+	ar := s.summaries.activeRebuilds[traceID]
+	if ar == nil {
+		ar = &activeRebuild{}
+		s.summaries.activeRebuilds[traceID] = ar
+	}
+	ar.refs++
 	s.unlockWrite()
+	releaseActive := func() (dirty bool) {
+		_ = s.lockWrite(context.Background())
+		dirty = ar.dirty
+		ar.refs--
+		if ar.refs == 0 {
+			delete(s.summaries.activeRebuilds, traceID)
+		}
+		s.unlockWrite()
+		return dirty
+	}
 
 	var doc traceSummaryDoc
 	hasAny := false
@@ -1083,20 +1130,26 @@ func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) e
 		return nil
 	}()
 	if err != nil {
+		releaseActive()
 		return err
 	}
 
 	if err := s.lockWrite(ctx); err != nil {
+		releaseActive()
 		return err
 	}
-	defer s.unlockWrite()
-	// If a concurrent write touched traceID while we scanned, keep it queued
-	// for rebuild rather than overwriting newer state with our older snapshot.
-	if s.summaries.traceWriteGen[traceID] != genBefore {
+	dirty := ar.dirty
+	ar.refs--
+	if ar.refs == 0 {
+		delete(s.summaries.activeRebuilds, traceID)
+	}
+	if dirty {
 		s.summaries.pendingRebuild[traceID] = struct{}{}
 		s.wakeSummaries()
+		s.unlockWrite()
 		return nil
 	}
+	defer s.unlockWrite()
 
 	key := traceSummaryKey(traceID)
 	if !hasAny {
@@ -1113,78 +1166,6 @@ func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) e
 	return s.withSummaries(ctx, func(sc *collections.Collection) error {
 		return upsertSummariesBatch(sc, [][]byte{key}, [][]byte{raw})
 	})
-}
-
-func (s *TraceStore) reconcilePrunedSummaries(ctx context.Context, now time.Time, targetGen uint64) error {
-	if s.opts.MetadataTTL <= 0 {
-		s.summaries.reconciledPruneGen.Store(targetGen)
-		return nil
-	}
-	cutoff := now.Add(-s.opts.MetadataTTL).UnixNano()
-	var afterID []byte
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var rebuildIDs []string
-		var lastID []byte
-		var more bool
-		err := s.withSummaries(ctx, func(col *collections.Collection) error {
-			reader, rErr := doccodec.NewReader(col)
-			if rErr != nil {
-				return rErr
-			}
-			defer reader.Close()
-			opts := collections.PrimaryKeyRangeScanOptions{
-				Start:          summaryKeyPrefix,
-				HasStart:       true,
-				StartInclusive: true,
-				End:            []byte("s;"),
-				HasEnd:         true,
-				EndInclusive:   false,
-			}
-			if len(afterID) > 0 {
-				opts.Start = afterID
-				opts.StartInclusive = false
-			}
-			var scanErr error
-			more, scanErr = col.ScanBorrowedDocumentsRangeFunc(opts, summaryPruneSweepBatch, func(rec collections.BorrowedDocumentRecord) (bool, error) {
-				lastID = append(lastID[:0], rec.ID...)
-				if !bytes.HasPrefix(rec.ID, summaryKeyPrefix) {
-					return true, nil
-				}
-				doc, jErr := reader.JSON(rec.Document)
-				if jErr != nil {
-					return true, nil
-				}
-				d, dErr := decodeTraceSummaryDoc(doc)
-				if dErr != nil || d.V != traceSummaryVersion || d.Dirty || d.StartNs < cutoff {
-					if tid := string(rec.ID[len(summaryKeyPrefix):]); tid != "" {
-						rebuildIDs = append(rebuildIDs, tid)
-					}
-				}
-				return true, nil
-			})
-			return scanErr
-		})
-		if err != nil {
-			return err
-		}
-		for _, tid := range rebuildIDs {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := s.rebuildSingleSummary(ctx, tid); err != nil {
-				return err
-			}
-		}
-		if !more || len(lastID) == 0 {
-			break
-		}
-		afterID = append(afterID[:0], lastID...)
-	}
-	s.summaries.reconciledPruneGen.Store(targetGen)
-	return nil
 }
 
 type summaryWritePlan struct {
@@ -1242,7 +1223,9 @@ func (s *TraceStore) prepareSummariesWrite(ctx context.Context, spans []SpanReco
 		return nil, nil
 	}
 	for _, tid := range plan.traceIDs {
-		s.summaries.traceWriteGen[tid]++
+		if ar := s.summaries.activeRebuilds[tid]; ar != nil {
+			ar.dirty = true
+		}
 	}
 
 	// If not currently backfilling, detect overwrites (including duplicates

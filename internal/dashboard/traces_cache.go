@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 const (
 	tracesCacheTTL        = 4 * time.Second
 	maxTracesCacheEntries = 64
+	maxTracesInFlight     = 16
 	tracesFlightTimeout   = 15 * time.Second
 )
 
@@ -184,12 +186,14 @@ type tracesCacheEntry struct {
 
 type tracesFlight struct {
 	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
 	payload []byte
 	err     error
 }
 
 // tracesListCache is a bounded, short-TTL singleflight cache for GET /api/traces.
-// Errors are never cached.
+// Errors are never cached, and shared loads are canceled when the last caller leaves.
 type tracesListCache struct {
 	mu      sync.Mutex
 	entries map[tracesCacheKey]tracesCacheEntry
@@ -217,47 +221,70 @@ func (c *tracesListCache) getOrLoad(ctx context.Context, key tracesCacheKey, fn 
 		}
 		delete(c.entries, key)
 	}
-	if fl, ok := c.flights[key]; ok {
-		c.mu.Unlock()
-		select {
-		case <-fl.done:
-			return fl.payload, true, fl.err
-		case <-ctx.Done():
-			return nil, false, ctx.Err()
+	fl, joined := c.flights[key]
+	if !joined {
+		// Cap distinct concurrent fills; when saturated, run directly under the caller's ctx.
+		if len(c.flights) >= maxTracesInFlight {
+			c.mu.Unlock()
+			payload, err := fn(ctx)
+			return payload, false, err
 		}
-	}
-	if c.flights == nil {
-		c.flights = make(map[tracesCacheKey]*tracesFlight)
-	}
-	fl := &tracesFlight{done: make(chan struct{})}
-	c.flights[key] = fl
-	c.mu.Unlock()
+		if c.flights == nil {
+			c.flights = make(map[tracesCacheKey]*tracesFlight)
+		}
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tracesFlightTimeout)
+		fl = &tracesFlight{
+			done:    make(chan struct{}),
+			cancel:  cancel,
+			waiters: 1,
+		}
+		c.flights[key] = fl
+		c.mu.Unlock()
 
-	defer func() {
-		if r := recover(); r != nil {
+		go func() {
+			defer func() {
+				cancel()
+				if r := recover(); r != nil {
+					fl.err = fmt.Errorf("traces cache load panic: %v", r)
+					c.mu.Lock()
+					if c.flights[key] == fl {
+						delete(c.flights, key)
+					}
+					c.mu.Unlock()
+					close(fl.done)
+				}
+			}()
+			payload, err := fn(loadCtx)
+			fl.payload = payload
+			fl.err = err
 			c.mu.Lock()
-			delete(c.flights, key)
+			if c.flights[key] == fl {
+				delete(c.flights, key)
+			}
+			if err == nil && len(payload) > 0 {
+				c.putLocked(key, payload, c.nowLocked())
+			}
 			c.mu.Unlock()
 			close(fl.done)
-			panic(r)
-		}
-	}()
-
-	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tracesFlightTimeout)
-	payload, err := fn(loadCtx)
-	cancel()
-
-	fl.payload = payload
-	fl.err = err
-
-	c.mu.Lock()
-	delete(c.flights, key)
-	if err == nil && len(payload) > 0 {
-		c.putLocked(key, payload, c.nowLocked())
+		}()
+	} else {
+		fl.waiters++
+		c.mu.Unlock()
 	}
-	c.mu.Unlock()
-	close(fl.done)
-	return payload, false, err
+
+	select {
+	case <-fl.done:
+		return fl.payload, joined, fl.err
+	case <-ctx.Done():
+		c.mu.Lock()
+		fl.waiters--
+		if fl.waiters == 0 && c.flights[key] == fl {
+			delete(c.flights, key)
+			fl.cancel()
+		}
+		c.mu.Unlock()
+		return nil, false, ctx.Err()
+	}
 }
 
 func (c *tracesListCache) clear() {

@@ -111,6 +111,26 @@ func TestTracesListCache_SingleflightTTLAndErrors(t *testing.T) {
 	if n > maxTracesCacheEntries {
 		t.Fatalf("cache grew to %d entries, max=%d", n, maxTracesCacheEntries)
 	}
+
+	// 6. Canceling a lone caller cancels loadCtx immediately.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	loadStarted := make(chan struct{})
+	loadCanceled := make(chan struct{})
+	go func() {
+		_, _, _ = cache.getOrLoad(cancelCtx, tracesCacheKey{limit: 999}, func(lctx context.Context) ([]byte, error) {
+			close(loadStarted)
+			<-lctx.Done()
+			close(loadCanceled)
+			return nil, lctx.Err()
+		})
+	}()
+	<-loadStarted
+	cancel()
+	select {
+	case <-loadCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("expected lone caller cancellation to cancel loadCtx")
+	}
 }
 
 func TestTracesListCache_RLSScopeIsolation(t *testing.T) {
