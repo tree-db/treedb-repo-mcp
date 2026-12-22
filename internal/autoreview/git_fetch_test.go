@@ -114,6 +114,38 @@ func TestFetchPRHeadWithRetry_DirectSHAFallbackWhenRefStaysStrictlyBehind(t *tes
 	}
 }
 
+func TestFetchPRHeadWithRetry_DirectSHAFallbackDoesNotMoveConcurrentRefBackward(t *testing.T) {
+	ctx := context.Background()
+	fx := newTestGitFixture(t, 109)
+
+	// Commit B (expected head for this worker) and commit C (newer commit).
+	writeTestFile(t, filepath.Join(fx.WorkDir, "added.go"), "package demo\n\nfunc Hello() string {\n\treturn \"v3-b\"\n}\n")
+	runGitTest(t, fx.WorkDir, "add", "added.go")
+	runGitTest(t, fx.WorkDir, "commit", "-m", "commit B")
+	headB := runGitTest(t, fx.WorkDir, "rev-parse", "HEAD")
+	runGitTest(t, fx.WorkDir, "push", "origin", "HEAD:refs/heads/pr-109-b")
+
+	writeTestFile(t, filepath.Join(fx.WorkDir, "added.go"), "package demo\n\nfunc Hello() string {\n\treturn \"v4-c\"\n}\n")
+	runGitTest(t, fx.WorkDir, "add", "added.go")
+	runGitTest(t, fx.WorkDir, "commit", "-m", "commit C")
+	headC := runGitTest(t, fx.WorkDir, "rev-parse", "HEAD")
+	runGitTest(t, fx.WorkDir, "push", "origin", "HEAD:refs/heads/pr-109-c")
+	runGitTest(t, fx.MirrorDir, "fetch", "--no-tags", "origin", headC)
+
+	// Ensure conditional update-ref CAS rejects moving a ref backward after a
+	// concurrent worker advances refs/treedb-pr/109 from A to C.
+	if err := fetchPRHeadWithRetry(ctx, fx.MirrorDir, 109, fx.BaseSHA, headB, []time.Duration{time.Millisecond}, true); err != nil {
+		t.Fatalf("sequential fallback failed: %v", err)
+	}
+	runGitTest(t, fx.MirrorDir, "update-ref", "refs/treedb-pr/109", headC)
+	if _, err := runGitCommand(ctx, fx.MirrorDir, "update-ref", "refs/treedb-pr/109", headB, fx.HeadSHA); err == nil {
+		t.Fatal("expected conditional update-ref to fail when ref moved concurrently from A to C")
+	}
+	if got := runGitTest(t, fx.MirrorDir, "rev-parse", "refs/treedb-pr/109"); got != headC {
+		t.Fatalf("refs/treedb-pr/109 moved backward to %s, want %s", got, headC)
+	}
+}
+
 func TestFetchPRHeadWithRetry_PreservesMismatchOnForcePushAndShortCircuitsSuperseded(t *testing.T) {
 	ctx := context.Background()
 	fx := newTestGitFixture(t, 104)

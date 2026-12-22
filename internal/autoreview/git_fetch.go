@@ -332,18 +332,43 @@ func fetchPRHeadWithRetry(ctx context.Context, repoDir string, prNumber int, bas
 	// After retries, if refs/pull/<N>/head is still lagging strictly behind a
 	// fast-forward expected head_sha, fall back to a validated direct SHA fetch.
 	if allowDirectFallback && errors.Is(lastErr, ErrHeadSHAMismatch) && lastResolved != "" {
-		_, _ = runGitCommand(ctx, cleanDir, "fetch", "--no-tags", "origin", headNorm)
+		_, fetchErr := runGitCommand(ctx, cleanDir, "fetch", "--no-tags", "origin", headNorm)
 		if cErr := ctx.Err(); cErr != nil {
 			return cErr
 		}
 		if isCommitStrictAncestor(ctx, cleanDir, lastResolved, headNorm) {
-			if _, err := runGitCommand(ctx, cleanDir, "update-ref", localRef, headNorm); err != nil {
-				return fmt.Errorf("autoreview: update %s to %s: %w", localRef, headNorm, err)
+			if _, err := runGitCommand(ctx, cleanDir, "update-ref", localRef, headNorm, lastResolved); err != nil {
+				if cErr := ctx.Err(); cErr != nil {
+					return cErr
+				}
+				// Concurrent worker may have already moved localRef; re-read instead
+				// of overwriting a newer commit backward.
+				resolvedBytes, rErr := runGitCommand(ctx, cleanDir, "rev-parse", "--verify", localRef+"^{commit}")
+				if rErr != nil {
+					return fmt.Errorf("autoreview: update %s to %s: %w", localRef, headNorm, err)
+				}
+				current := strings.ToLower(strings.TrimSpace(string(resolvedBytes)))
+				if current == headNorm {
+					return ensureBaseCommitAvailable(ctx, cleanDir, baseNorm)
+				}
+				if isCommitStrictAncestor(ctx, cleanDir, headNorm, current) {
+					if cErr := ctx.Err(); cErr != nil {
+						return cErr
+					}
+					return fmt.Errorf("%w: %w: %s resolved to %s, expected %s", ErrHeadSHAMismatch, errHeadSHASuperseded, localRef, current, headNorm)
+				}
+				if cErr := ctx.Err(); cErr != nil {
+					return cErr
+				}
+				return fmt.Errorf("%w: %s resolved to %s, expected %s", ErrHeadSHAMismatch, localRef, current, headNorm)
 			}
 			return ensureBaseCommitAvailable(ctx, cleanDir, baseNorm)
 		}
 		if cErr := ctx.Err(); cErr != nil {
 			return cErr
+		}
+		if fetchErr != nil && IsRetryableInfraError(fetchErr) {
+			return fmt.Errorf("autoreview: fetch head %s directly: %w", headNorm, fetchErr)
 		}
 	}
 
