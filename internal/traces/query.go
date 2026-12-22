@@ -790,7 +790,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 			}
 			if !acc.showsWork {
 				if budget <= 0 {
-					truncated = true
+					truncated = truncated || hideInternal
 					break
 				}
 				works, known, read, err := s.traceShowsWork(ctx, &f, acc.sum.TraceID, budget)
@@ -800,7 +800,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 				budget -= read
 				scanned += read
 				acc.showsWork, acc.checked = works, known
-				truncated = truncated || !known
+				truncated = truncated || (hideInternal && !known) // otherwise the row is listed anyway
 			}
 			if acc.showsWork || !hideInternal {
 				kept++
