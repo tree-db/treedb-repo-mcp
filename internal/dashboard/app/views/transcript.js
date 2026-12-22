@@ -21,6 +21,8 @@ export function stepRole({ span, label }) {
   if (span.op_name === 'chat') return 'agent';
   if (span.op_name === 'generic') return 'result'; // agy does not say which call it answers
   if (span.op_name === 'system_message') return 'system';
+  // Clients name their model calls freely, such as llm.chat or agent.turn.
+  if (span.model || Number(span.input_tokens || 0) + Number(span.output_tokens || 0) > 0) return 'agent';
   return span.status === 'error' ? 'error' : '';
 }
 

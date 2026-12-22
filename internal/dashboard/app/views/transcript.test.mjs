@@ -82,6 +82,14 @@ test('steps keep their order, and work inside a tool is grouped under it', () =>
   assert.deepEqual(firstWindow(steps, 'gone'), { start: 0, end: 6 });
 });
 
+test('model calls are found under any name', () => {
+  const { steps, skipped } = transcriptSteps(flattenSpanTree([
+    node('a', { op_name: 'agent.turn', model: 'm' }), node('b', { op_name: 'llm.chat', output_tokens: 5 }), node('c', { op_name: 'http.get' }),
+  ]));
+  assert.deepEqual(steps.map((s) => [s.id, s.role]), [['a', 'agent'], ['b', 'agent']]);
+  assert.equal(skipped, 1);
+});
+
 test('a step keeps text that only its merged event has', () => {
   const result = { client: 'claude-code', output_text: 'claude_code.tool_result', tool_result_text: 'done' };
   const decision = { output_text: 'claude_code.tool_decision', tool_args_json: '{"command":"ls"}', tool_result_text: 'other' };
