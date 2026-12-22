@@ -624,3 +624,244 @@ func TestObjStorePublishPackRollbackPointerErrorPopulatesCommittedResult(t *test
 		t.Fatalf("live manifest = (%q, %q), want (snap-2, %q)", live.SnapshotID, liveETag, r2.ETag)
 	}
 }
+
+type racingConditionalBackend struct {
+	objstore.Backend
+	cond            objstore.ConditionalBackend
+	raceKey         string
+	raceData        []byte
+	raceContentType string
+	raced           bool
+	puts            []string
+	putIfAbsents    []string
+}
+
+func (b *racingConditionalBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	b.puts = append(b.puts, key)
+	return b.Backend.Put(ctx, key, data, contentType)
+}
+
+func (b *racingConditionalBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	b.putIfAbsents = append(b.putIfAbsents, key)
+	if !b.raced && key == b.raceKey {
+		b.raced = true
+		// Simulate a concurrent writer creating key right before our PutIfAbsent.
+		if _, err := b.cond.PutIfAbsent(ctx, key, b.raceData, b.raceContentType); err != nil {
+			return "", err
+		}
+	}
+	return b.cond.PutIfAbsent(ctx, key, data, contentType)
+}
+
+func (b *racingConditionalBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return b.cond.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+
+func TestObjStorePublishPackAtomicPutIfAbsentRace(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 22, 5, 0, 0, 0, time.UTC)
+
+	t.Run("identical bytes reused", func(t *testing.T) {
+		workDir := t.TempDir()
+		fsBackend, err := NewObjectStoreBackend(ObjectStoreConfig{
+			Provider: ObjectStoreProviderFS,
+			Endpoint: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("NewObjectStoreBackend(fs): %v", err)
+		}
+		condFS, ok := fsBackend.(objstore.ConditionalBackend)
+		if !ok {
+			t.Fatalf("expected FS backend to implement ConditionalBackend")
+		}
+
+		p := makeTestPack(t, workDir, "aaaaaaaaaaaa", t0, []byte("shared-race"), []byte("unique-race"), []byte("col-race"))
+		metaData, err := os.ReadFile(p.RemoteIndexArchivePath)
+		if err != nil {
+			t.Fatalf("read meta: %v", err)
+		}
+		baseAdapter, err := NewObjectStoreSnapshotAdapter(fsBackend, "org/repo")
+		if err != nil {
+			t.Fatalf("NewObjectStoreSnapshotAdapter: %v", err)
+		}
+		raceKey := baseAdapter.snapshotAssetKey("snap-race-ok", p.Manifest.RemoteIndexArchiveName)
+
+		rb := &racingConditionalBackend{
+			Backend:         fsBackend,
+			cond:            condFS,
+			raceKey:         raceKey,
+			raceData:        metaData,
+			raceContentType: "application/zstd",
+		}
+		adapter, err := NewObjectStoreSnapshotAdapter(rb, "org/repo")
+		if err != nil {
+			t.Fatalf("NewObjectStoreSnapshotAdapter(race): %v", err)
+		}
+
+		res, err := adapter.PublishPack(ctx, p, PublishPackOptions{
+			SnapshotID: "snap-race-ok",
+			CreatedAt:  t0,
+		})
+		if err != nil {
+			t.Fatalf("PublishPack() unexpected error on identical concurrent create: %v", err)
+		}
+		if !rb.raced {
+			t.Fatalf("expected concurrent race to trigger on %q", raceKey)
+		}
+		if res.ObjectsReused != 1 || res.ObjectsUploaded != 4 {
+			t.Fatalf("counts = uploaded:%d reused:%d, want 4/1", res.ObjectsUploaded, res.ObjectsReused)
+		}
+		if len(rb.puts) != 0 {
+			t.Fatalf("expected zero unconditional Put calls for immutable writes, got %v", rb.puts)
+		}
+		if len(rb.putIfAbsents) < 5 {
+			t.Fatalf("expected PutIfAbsent calls for all immutable objects, got %d", len(rb.putIfAbsents))
+		}
+	})
+
+	t.Run("differing bytes rejected", func(t *testing.T) {
+		workDir := t.TempDir()
+		fsBackend, err := NewObjectStoreBackend(ObjectStoreConfig{
+			Provider: ObjectStoreProviderFS,
+			Endpoint: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("NewObjectStoreBackend(fs): %v", err)
+		}
+		condFS, ok := fsBackend.(objstore.ConditionalBackend)
+		if !ok {
+			t.Fatalf("expected FS backend to implement ConditionalBackend")
+		}
+
+		p := makeTestPack(t, workDir, "bbbbbbbbbbbb", t0, []byte("shared-race-2"), []byte("unique-race-2"), []byte("col-race-2"))
+		seg0 := p.Manifest.RemoteSegments[0]
+		conflictBytes := []byte(strings.Repeat("Z", int(seg0.Bytes)))
+
+		baseAdapter, err := NewObjectStoreSnapshotAdapter(fsBackend, "org/repo")
+		if err != nil {
+			t.Fatalf("NewObjectStoreSnapshotAdapter: %v", err)
+		}
+		raceKey := baseAdapter.joinKey(baseAdapter.relativeContentObjectKey(seg0.SHA256, seg0.AssetName))
+
+		rb := &racingConditionalBackend{
+			Backend:         fsBackend,
+			cond:            condFS,
+			raceKey:         raceKey,
+			raceData:        conflictBytes,
+			raceContentType: "application/octet-stream",
+		}
+		adapter, err := NewObjectStoreSnapshotAdapter(rb, "org/repo")
+		if err != nil {
+			t.Fatalf("NewObjectStoreSnapshotAdapter(race): %v", err)
+		}
+
+		_, err = adapter.PublishPack(ctx, p, PublishPackOptions{
+			SnapshotID: "snap-race-conflict",
+			CreatedAt:  t0,
+		})
+		if err == nil {
+			t.Fatalf("expected immutable object collision error on differing concurrent create, got nil")
+		}
+		if !strings.Contains(err.Error(), "immutable object collision") {
+			t.Fatalf("expected error containing 'immutable object collision', got: %v", err)
+		}
+		if !rb.raced {
+			t.Fatalf("expected concurrent race to trigger on %q", raceKey)
+		}
+		got, err := fsBackend.Get(ctx, raceKey)
+		if err != nil || string(got) != string(conflictBytes) {
+			t.Fatalf("raced object was overwritten: err=%v got=%q", err, string(got))
+		}
+		if len(rb.puts) != 0 {
+			t.Fatalf("expected zero unconditional Put calls, got %v", rb.puts)
+		}
+	})
+}
+
+func TestObjStorePublishPackRejectsInvalidRollbackPointerKeyBeforeUpload(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 22, 6, 0, 0, 0, time.UTC)
+	pack := makeTestPack(t, t.TempDir(), "cccccccccccc", t0, []byte("shared"), []byte("unique"), []byte("col"))
+
+	invalidKeys := []string{
+		DefaultLiveManifestKey,
+		"/" + DefaultLiveManifestKey,
+		"./" + DefaultLiveManifestKey,
+		"sub/../" + DefaultLiveManifestKey,
+		"snapshots",
+		"snapshots/snap-1/manifest.json",
+		"/snapshots/foo.json",
+		`snapshots\foo.json`,
+		"objects",
+		"objects/aa/bb/seg.log",
+		"./objects/foo",
+		".",
+		"/",
+	}
+
+	for _, key := range invalidKeys {
+		t.Run(key, func(t *testing.T) {
+			fsBackend, err := NewObjectStoreBackend(ObjectStoreConfig{
+				Provider: ObjectStoreProviderFS,
+				Endpoint: t.TempDir(),
+			})
+			if err != nil {
+				t.Fatalf("NewObjectStoreBackend(fs): %v", err)
+			}
+			condFS, ok := fsBackend.(objstore.ConditionalBackend)
+			if !ok {
+				t.Fatalf("expected FS backend to implement ConditionalBackend")
+			}
+			spy := &racingConditionalBackend{Backend: fsBackend, cond: condFS}
+			adapter, err := NewObjectStoreSnapshotAdapter(spy, "org/repo")
+			if err != nil {
+				t.Fatalf("NewObjectStoreSnapshotAdapter: %v", err)
+			}
+
+			_, err = adapter.PublishPack(ctx, pack, PublishPackOptions{
+				SnapshotID:         "snap-bad-rb",
+				CreatedAt:          t0,
+				RollbackPointerKey: key,
+			})
+			if err == nil {
+				t.Fatalf("PublishPack with RollbackPointerKey=%q succeeded, want error", key)
+			}
+			if len(spy.puts) != 0 || len(spy.putIfAbsents) != 0 {
+				t.Fatalf("expected zero uploads for invalid RollbackPointerKey=%q, got puts=%v putIfAbsents=%v", key, spy.puts, spy.putIfAbsents)
+			}
+		})
+	}
+
+	t.Run("normalizes valid nested rollback pointer key", func(t *testing.T) {
+		fsBackend, err := NewObjectStoreBackend(ObjectStoreConfig{
+			Provider: ObjectStoreProviderFS,
+			Endpoint: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("NewObjectStoreBackend(fs): %v", err)
+		}
+		adapter, err := NewObjectStoreSnapshotAdapter(fsBackend, "org/repo")
+		if err != nil {
+			t.Fatalf("NewObjectStoreSnapshotAdapter: %v", err)
+		}
+		r1, err := adapter.PublishPack(ctx, pack, PublishPackOptions{
+			SnapshotID: "snap-1",
+			CreatedAt:  t0,
+		})
+		if err != nil {
+			t.Fatalf("PublishPack(snap-1): %v", err)
+		}
+		p2 := makeTestPack(t, t.TempDir(), "dddddddddddd", t0.Add(time.Minute), []byte("shared"), []byte("unique-2"), []byte("col-2"))
+		if _, err := adapter.PublishPack(ctx, p2, PublishPackOptions{
+			SnapshotID:         "snap-2",
+			CreatedAt:          t0.Add(time.Minute),
+			ExpectedETag:       r1.ETag,
+			RollbackPointerKey: `./pointers\rollback.json`,
+		}); err != nil {
+			t.Fatalf("PublishPack(snap-2): %v", err)
+		}
+		if _, err := fsBackend.Stat(ctx, "org/repo/pointers/rollback.json"); err != nil {
+			t.Fatalf("expected normalized rollback pointer at org/repo/pointers/rollback.json: %v", err)
+		}
+	})
+}
