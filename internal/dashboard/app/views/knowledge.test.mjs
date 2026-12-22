@@ -515,7 +515,7 @@ test('KB filters expose all 8 valid kinds, valid tiers only (NEVER tier=all), ve
   knowledgeView.unmount(ctx);
 });
 
-test('KB renders [STALE CODE] drift callout, [injection] badge, expandable details, Verify, and Invalidate inline reason', async () => {
+test('KB renders a collapsed linked-code line, [injection] badge, expandable details, Verify, and Invalidate inline reason', async () => {
   const memories = [
     {
       id: 'mem-stale-1',
@@ -549,8 +549,13 @@ test('KB renders [STALE CODE] drift callout, [injection] badge, expandable detai
   await knowledgeView.refresh(ctx);
 
   const panelText = root.querySelector('#memoryPanel').textContent;
-  assert.ok(panelText.includes('[STALE CODE]'), 'must show [STALE CODE] badge/callout');
-  assert.ok(panelText.includes('internal/dashboard/dashboard.go'), 'must list changed files in drift callout');
+  const drift = root.querySelector('#memoryPanel .kb-drift');
+  assert.equal(drift.tagName.toLowerCase(), 'details');
+  assert.equal(drift.getAttribute('open'), null, 'drift detail starts collapsed');
+  assert.equal(drift.querySelector('summary').textContent, 'Linked code changed (1 file)');
+  assert.ok(drift.textContent.includes('Linked files modified since commit 00a1799'), 'must keep the reason');
+  assert.ok(drift.textContent.includes('internal/dashboard/dashboard.go'), 'must list changed files');
+  assert.ok(!panelText.includes('[STALE CODE]'));
   assert.ok(panelText.includes('[injection]'), 'must show [injection] warning badge');
 
   // Expand details
@@ -957,5 +962,20 @@ test('pagination shows 25 initial rows in KB and 30 initial rows in Activity Log
   logMore.click();
   assert.equal(root.querySelectorAll('#turnsSection tbody tr').length, 40);
 
+  knowledgeView.unmount(ctx);
+});
+
+test('Knowledge count uses the real total and marks a capped, filtered list', async () => {
+  const memories = Array.from({ length: 200 }, (_, i) => ({ id: `m-${i}`, repo: 'global', title: `Fact ${i}`, body: 'x' }));
+  const { root, calls, ctx } = makeHarness({
+    getImpl: async () => ({ memories, summary: { total: 255 } }),
+  });
+  await knowledgeView.mount(ctx);
+  await knowledgeView.refresh(ctx);
+  assert.deepEqual(calls.setSearchSummary.at(-1), { shown: 25, total: 255, unit: 'memories' });
+
+  root.querySelector('[data-kb-filter="stale"]').click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(calls.setSearchSummary.at(-1), { shown: 25, total: '200+', unit: 'memories' });
   knowledgeView.unmount(ctx);
 });
