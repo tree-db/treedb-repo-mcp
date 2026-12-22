@@ -698,7 +698,12 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 	case "/dashboard/traces":
 		redirectToView(w, r, "telemetry", "traces")
 	case "/dashboard/agents":
-		redirectToView(w, r, "agents", "")
+		// Agents has two tabs of its own. A subview of another section is dropped.
+		subview := r.URL.Query().Get("subview")
+		if subview != "live" && subview != "checkpoints" {
+			subview = ""
+		}
+		redirectToView(w, r, "agents", subview)
 	case "/dashboard/outcomes.mjs":
 		serveOutcomesFile(w, r)
 
