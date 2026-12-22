@@ -141,9 +141,6 @@ type runSources struct {
 	calls     []telemetry.RunCalls
 	noSession int
 	states    [3]runSource // agents, traces, mcp_calls
-
-	ratings      map[string]coord.RunRating
-	ratingsState string
 }
 
 // readRunSources reads each source once, all at the same time.
@@ -152,7 +149,6 @@ func (h *Handler) readRunSources(r *http.Request, scope *traces.SecurityContext,
 	src := &runSources{states: [3]runSource{
 		{Name: "agents", State: "missing"}, {Name: "traces", State: "missing"}, {Name: "mcp_calls", State: "missing"},
 	}}
-	src.ratingsState = "missing"
 	var allowRepo func(string) bool
 	if scope != nil && len(scope.AllowedRepos) > 0 {
 		allowRepo = func(repo string) bool { return scopeAllowsRepo(scope, repo) }
@@ -171,12 +167,6 @@ func (h *Handler) readRunSources(r *http.Request, scope *traces.SecurityContext,
 
 	var wg sync.WaitGroup
 	if svc := h.coordService(); svc != nil {
-		wg.Go(func() {
-			ratings, err := svc.RunRatings()
-			if src.ratings, src.ratingsState = ratings, "complete"; err != nil {
-				src.ratingsState = "failed"
-			}
-		})
 		if hidden {
 			src.states[0].State = "hidden"
 		} else {

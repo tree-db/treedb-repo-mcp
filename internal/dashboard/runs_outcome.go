@@ -77,10 +77,15 @@ type runOutcome struct {
 	Sources         []runSource `json:"sources"`                     // pull_requests, ratings, reviews
 }
 
+// scopeShowsRatingText: labels and notes are free text like titles, and like agents
+// they have no tenant or access groups.
+func scopeShowsRatingText(scope *traces.SecurityContext) bool {
+	return scopeShowsTitles(scope) && !scopeHidesCoordination(scope)
+}
+
 func newRunRating(r coord.RunRating, scope *traces.SecurityContext) *runRating {
 	out := &runRating{Rating: r.Rating, Labels: r.Labels, Note: r.Note, UpdatedAt: r.UpdatedAt}
-	// Both are free text, so the rule is the one for titles.
-	if !scopeShowsTitles(scope) && (out.Note != "" || len(out.Labels) > 0) {
+	if !scopeShowsRatingText(scope) && (out.Note != "" || len(out.Labels) > 0) {
 		out.Labels, out.Note, out.TextHidden = nil, "", true
 	}
 	return out
@@ -88,9 +93,10 @@ func newRunRating(r coord.RunRating, scope *traces.SecurityContext) *runRating {
 
 // addOutcomes puts links and ratings on the runs and sums them up.
 func (h *Handler) addOutcomes(ctx context.Context, scope *traces.SecurityContext, rows []*runRow, src *runSources) *runOutcome {
-	out := &runOutcome{TextAllowed: scopeShowsTitles(scope)}
+	out := &runOutcome{TextAllowed: scopeShowsRatingText(scope)}
+	ratings, ratingsState := h.readRatings(rows)
 	for _, r := range rows {
-		if rating, ok := src.ratings[r.Key]; ok {
+		if rating, ok := ratings[r.Key]; ok {
 			r.Rating = newRunRating(rating, scope)
 			if rating.Rating != "" {
 				out.Rated++
@@ -101,13 +107,30 @@ func (h *Handler) addOutcomes(ctx context.Context, scope *traces.SecurityContext
 		}
 	}
 	state := h.linkRuns(ctx, scope, rows, out)
-	out.Sources = []runSource{{Name: "pull_requests", State: state}, {Name: "ratings", State: src.ratingsState}}
+	out.Sources = []runSource{{Name: "pull_requests", State: state}, {Name: "ratings", State: ratingsState}}
 	out.addMergedCost(rows)
 	out.Partial = out.MergedRunsWithoutCost > 0 || state == "partial" || state == "failed"
 	for _, s := range src.states {
 		out.Partial = out.Partial || s.State == "partial" || s.State == "failed"
 	}
 	return out
+}
+
+// readRatings returns the ratings of the runs by key, and the state of the source.
+func (h *Handler) readRatings(rows []*runRow) (map[string]coord.RunRating, string) {
+	svc := h.coordService()
+	if svc == nil {
+		return nil, "missing"
+	}
+	keys := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		keys[r.Key] = true
+	}
+	ratings, err := svc.RunRatings(func(key string) bool { return keys[key] })
+	if err != nil {
+		return nil, "failed"
+	}
+	return ratings, "complete"
 }
 
 func (o *runOutcome) addMergedCost(rows []*runRow) {

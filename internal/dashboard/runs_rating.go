@@ -68,7 +68,7 @@ func (h *Handler) handleRateRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := h.traceScopeForRequest(r)
-	textHidden := !scopeShowsTitles(scope)
+	textHidden := !scopeShowsRatingText(scope)
 	if textHidden && (in.Note != "" || len(in.Labels) > 0) {
 		fail(http.StatusForbidden, "your access does not include labels and notes")
 		return

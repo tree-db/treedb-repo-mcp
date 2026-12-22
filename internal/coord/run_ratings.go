@@ -133,8 +133,8 @@ func (s *Service) SaveRunRating(in RunRating, keepText bool) (RunRating, error) 
 	return in, s.flushUnlocked()
 }
 
-// RunRatings returns every rating by run key.
-func (s *Service) RunRatings() (map[string]RunRating, error) {
+// RunRatings returns the ratings of the runs that want accepts, by run key.
+func (s *Service) RunRatings(want func(key string) bool) (map[string]RunRating, error) {
 	if s == nil {
 		return nil, errors.New("coord: service not initialized")
 	}
@@ -148,6 +148,9 @@ func (s *Service) RunRatings() (map[string]RunRating, error) {
 	}
 	out := make(map[string]RunRating)
 	err := forEachDoc(s.ratingCol, func(id, doc []byte) error {
+		if !want(string(id)) {
+			return nil
+		}
 		var rec RunRating
 		if err := decodeRunRating(doc, &rec); err != nil {
 			return err
