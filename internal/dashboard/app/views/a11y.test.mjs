@@ -57,7 +57,7 @@ test('a refresh keeps the focus on the same control of the same row', () => {
     getAttribute(name) { return name === 'aria-label' && this.tagName === 'DIV' ? 'Calls' : null; }
     focus() { document.activeElement = this; }
   }
-  const row = (id) => new Fake('TR', {}, [new Fake('BUTTON', { tool: 'search' }), new Fake('BUTTON', { toggleEvent: id })]);
+  const row = (id) => new Fake('TR', {}, [new Fake('BUTTON', { tool: 'search' }), new Fake('BUTTON', { toggleEvent: id }), new Fake('BUTTON')]);
   const table = (...ids) => new Fake('DIV', {}, ids.map(row));
   globalThis.Node = Fake;
   globalThis.document = { activeElement: null };
@@ -70,8 +70,13 @@ test('a refresh keeps the focus on the same control of the same row', () => {
       clearAndAppend(box, table('new', 'a', 'b'));
       assert.equal(document.activeElement, area.children[2].children[control]);
     }
-    clearAndAppend(box, table('new'));
-    assert.equal(document.activeElement, area, 'the row is gone');
+    // A button like it in another row would act on something else.
+    for (const [control, next, why] of [[0, ['new'], 'the row is gone'], [1, ['new'], 'the row is gone'], [2, ['a', 'b'], 'the button does not say what it acts on'], [1, ['b', 'b'], 'two rows fit']]) {
+      clearAndAppend(box, table('a', 'b'));
+      area.children[1].children[control].focus();
+      clearAndAppend(box, table(...next));
+      assert.equal(document.activeElement, area, why);
+    }
   } finally {
     [globalThis.document, globalThis.Node] = saved;
   }
