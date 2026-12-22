@@ -942,3 +942,50 @@ func TestTraceSummaries_DurableLogReturnsError(t *testing.T) {
 		t.Fatalf("span t2/s1 written despite prepareSummariesWrite error: found=%v err=%v", found, err)
 	}
 }
+
+// If resetSummaries drops trace_summaries and openTraceSummaries fails
+// transiently, leaving col nil, subsequent builder passes must reopen it and
+// rebuild readiness instead of staying on the span-scan fallback until restart.
+func TestTraceSummaries_ReopensAfterFailedReset(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{DisableColumnar: true})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+	ts.summaries.inUse.Store(true)
+
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "t1", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now.Add(-time.Minute).UnixNano(), InputTokens: 10},
+	}); err != nil {
+		t.Fatalf("WriteSpans seed: %v", err)
+	}
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries seed: %v", err)
+	}
+
+	// Simulate resetSummaries succeeding in DropCollection while openTraceSummaries failed.
+	if _, err := ts.manager.DropCollection(ColTraceSummaries); err != nil {
+		t.Fatalf("DropCollection: %v", err)
+	}
+	ts.summaries.col.Store(nil)
+	ts.summaries.hasReadyState.Store(false)
+	ts.markSummariesReady(false)
+	ts.summaries.refill.Store(true)
+
+	// A foreground write while col is nil still succeeds.
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "t2", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now.UnixNano(), InputTokens: 5},
+	}); err != nil {
+		t.Fatalf("WriteSpans while col nil: %v", err)
+	}
+
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries reopen: %v", err)
+	}
+	if ts.summaries.col.Load() == nil || !ts.SummariesReady() {
+		t.Fatalf("expected col reopened and ready: col=%v ready=%v", ts.summaries.col.Load() != nil, ts.SummariesReady())
+	}
+	assertSummariesMatchSpanScan(t, "after reopen", ts, ListTracesQuery{Limit: 10})
+}

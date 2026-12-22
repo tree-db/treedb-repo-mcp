@@ -576,6 +576,14 @@ func (s *TraceStore) mutateSummaries(ctx context.Context, fn func(*collections.C
 // root. A stuck collection is replaced in stores without a durable log. The
 // caller holds writeSem.
 func (s *TraceStore) flushSummaries(ctx context.Context) error {
+	if s.summaries.col.Load() == nil {
+		if !s.summaries.inUse.Load() {
+			return errors.New("traces: trace_summaries collection unavailable")
+		}
+		if err := s.openTraceSummaries(); err != nil {
+			return err
+		}
+	}
 	err := s.mutateSummaries(ctx, func(col *collections.Collection) error {
 		return col.Flush()
 	})
@@ -620,14 +628,14 @@ func (s *TraceStore) resetSummaries(cause error) error {
 	for _, ar := range s.summaries.activeRebuilds {
 		ar.dirty = true
 	}
+	s.summaries.refill.Store(true)
+	s.wakeSummaries()
 	if err := s.openTraceSummaries(); err != nil {
 		return errors.Join(cause, err)
 	}
 	if s.opts.NotifyError != nil {
 		s.opts.NotifyError(fmt.Errorf("traces: trace summaries are built again, because storage failed: %w", cause))
 	}
-	s.summaries.refill.Store(true)
-	s.wakeSummaries()
 	return nil
 }
 
