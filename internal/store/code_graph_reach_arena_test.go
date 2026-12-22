@@ -1,11 +1,14 @@
 package store
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 )
@@ -99,15 +102,11 @@ func TestCompactReachArena_MatchesStreamingExact(t *testing.T) {
 	probeSyms := []string{"target", "mida", "midb", "top", "sym~1", "ωtarget", "hub", "usehubexact", "helper", "i", "padseed"}
 	// Ensure the default budget actually exercises the arena path and budget=1
 	// exercises the streaming fallback without exceeding the budget.
-	st.codeGraphMu.RLock()
-	aCheck, aOK, aErr := st.scanCompactReachArenaLocked(t.Context(), reachTransientGraphBudget)
-	st.codeGraphMu.RUnlock()
+	aCheck, aOK, aErr := st.scanCompactReachArena(t.Context(), reachTransientGraphBudget, st.nativeReachGen.Load())
 	if aErr != nil || !aOK || aCheck == nil || !aCheck.finalize(reachTransientGraphBudget) {
 		t.Fatalf("expected arena path within default budget: ok=%v err=%v", aOK, aErr)
 	}
-	st.codeGraphMu.RLock()
-	sCheck, sOK, sErr := st.scanCompactReachArenaLocked(t.Context(), 1)
-	st.codeGraphMu.RUnlock()
+	sCheck, sOK, sErr := st.scanCompactReachArena(t.Context(), 1, st.nativeReachGen.Load())
 	if sErr != nil || sOK || sCheck != nil {
 		t.Fatalf("expected budget=1 to fall back to streaming: ok=%v err=%v", sOK, sErr)
 	}
@@ -299,5 +298,63 @@ func TestStreamingReachMultiBatchBoundary(t *testing.T) {
 		if gErr != nil || !found || len(rec.D1) != 1 {
 			t.Fatalf("GetCodeGraphReach(%q): found=%v err=%v d1=%d", sym, found, gErr, len(rec.D1))
 		}
+	}
+}
+
+func TestRebuildCodeGraphReachIndex_CanceledWhileQueuedPreservesReadyIndex(t *testing.T) {
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	st, err := Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+		EncodeParentID("pkg/a.go"): {{
+			CallerName:          "Caller",
+			CallerLower:         "caller",
+			CallerQualifiedName: "pkg.Caller",
+			CallerKind:          "func",
+			CalleeName:          "Target",
+			CalleeLower:         "target",
+			CalleeQualifiedName: "pkg.Target",
+			Lang:                "go",
+			Path:                "pkg/a.go",
+			ParentID:            EncodeParentID("pkg/a.go"),
+			Line:                1,
+		}},
+	}, nil, nil); err != nil {
+		t.Fatalf("ReplaceFileCodeGraphEdgesBatch: %v", err)
+	}
+	if err := st.MarkNativeCodeGraphReady(); err != nil {
+		t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected ready reach index before queued cancel test")
+	}
+
+	// Hold reachBuildMu to simulate an in-flight rebuild, enqueue a second
+	// rebuild, cancel it while queued, then release reachBuildMu. The canceled
+	// rebuild must exit with context.Canceled without deleting m\x1freach.
+	st.reachBuildMu.Lock()
+	cCtx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, rErr := st.RebuildCodeGraphReachIndexContext(cCtx)
+		errCh <- rErr
+	}()
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+	st.reachBuildMu.Unlock()
+
+	if rErr := <-errCh; !errors.Is(rErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled from queued rebuild, got %v", rErr)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected canceled queued rebuild to leave ready reach index intact")
 	}
 }

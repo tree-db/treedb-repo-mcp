@@ -2064,7 +2064,13 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 
 	// Step 1: Hide and purge any stale reach records before streaming fresh
 	// batches so readers never observe partial or stale reach entries.
+	// Recheck ctx.Err() after acquiring both locks so a rebuild canceled while
+	// queued behind another rebuild never wipes a freshly published index.
 	s.codeGraphMu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.codeGraphMu.Unlock()
+		return stats, err
+	}
 	startGen := s.nativeReachGen.Load()
 	if err := s.deleteAllReachRecordsLocked(); err != nil {
 		s.codeGraphMu.Unlock()
@@ -2132,17 +2138,14 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 		return nil
 	}
 
-	// Fast path: load the entire reverse adjacency graph once into a strictly
-	// bounded pointer-free transient arena (discarded immediately on return).
-	// Release codeGraphMu immediately after copying so path ranking, partition
-	// sorting, and BFS do not block graph writers.
-	s.codeGraphMu.RLock()
-	if s.nativeReachGen.Load() != startGen {
-		s.codeGraphMu.RUnlock()
+	// Fast path: load the entire reverse adjacency graph in bounded pages into
+	// a strictly bounded pointer-free transient arena (discarded immediately on
+	// return). Releasing codeGraphMu between pages and before finalization/BFS
+	// keeps writer stalls bounded.
+	arena, withinBudget, arenaErr := s.scanCompactReachArena(ctx, reachTransientGraphBudget, startGen)
+	if errors.Is(arenaErr, errReachBuildAborted) {
 		return NativeReachStats{}, nil
 	}
-	arena, withinBudget, arenaErr := s.scanCompactReachArenaLocked(ctx, reachTransientGraphBudget)
-	s.codeGraphMu.RUnlock()
 	if arenaErr != nil {
 		if errors.Is(arenaErr, context.Canceled) || errors.Is(arenaErr, context.DeadlineExceeded) {
 			return stats, arenaErr
@@ -2775,12 +2778,13 @@ func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCalle
 	return true
 }
 
-func (s *Store) scanCompactReachArenaLocked(ctx context.Context, budget int64) (*compactReachArena, bool, error) {
+func (s *Store) scanCompactReachArena(ctx context.Context, budget int64, startGen uint64) (*compactReachArena, bool, error) {
 	if budget <= 0 {
 		return nil, false, nil
 	}
+	const arenaScanPageSize = 4096
 	revPrefix := []byte{'r', nativeCGSep}
-	afterID := []byte{'r', nativeCGSepPrev}
+	cursor := []byte{'r', nativeCGSepPrev}
 
 	initStr := min(16384, max(16, int(budget/(1<<10))))
 	initPath := min(2048, max(8, int(budget/(8<<10))))
@@ -2789,113 +2793,141 @@ func (s *Store) scanCompactReachArenaLocked(ctx context.Context, budget int64) (
 	initEdges := min(16384, max(16, int(budget/(2<<10))))
 	initCallees := min(4096, max(16, int(budget/(8<<10))))
 
-	for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
-		a := &compactReachArena{
-			strPool:   newCompactReachStrPool(initStr),
-			pathPool:  newCompactReachStrPool(initPath),
-			smallPool: newCompactReachStrPool(initSmall),
-			snipPool:  newCompactReachSnipPool(initSnip),
-			edges:     make([]compactReachEdge, 0, initEdges),
-			callees:   make([]compactReachCallee, 0, initCallees),
-		}
-		if a.approxBytes() > budget {
-			return nil, false, nil
+	a := &compactReachArena{
+		strPool:   newCompactReachStrPool(initStr),
+		pathPool:  newCompactReachStrPool(initPath),
+		smallPool: newCompactReachStrPool(initSmall),
+		snipPool:  newCompactReachSnipPool(initSnip),
+		edges:     make([]compactReachEdge, 0, initEdges),
+		callees:   make([]compactReachCallee, 0, initCallees),
+	}
+	if a.approxBytes() > budget {
+		return nil, false, nil
+	}
+
+	var (
+		lastCalleeEsc []byte
+		hasLastCallee bool
+		curCalleeIdx  = -1
+		lastID        []byte
+	)
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
 		}
 		var (
-			lastCalleeEsc []byte
-			hasLastCallee bool
-			curCalleeIdx  int = -1
-			docsSeen      int
-			yielded       bool
-			overBudget    bool
-			ctxErr        error
+			pageDocs     int
+			hitPrefixEnd bool
+			overBudget   bool
+			ctxErr       error
+			scanErr      error
 		)
-		_, scanErr := s.CodeGraphAdj.ScanBorrowedDocumentsAfterFunc(afterID, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
-			if !bytes.HasPrefix(rec.ID, revPrefix) {
-				return false, nil
+		for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
+			pageDocs = 0
+			hitPrefixEnd = false
+			overBudget = false
+			ctxErr = nil
+			yielded := false
+			s.codeGraphMu.RLock()
+			if s.nativeReachGen.Load() != startGen {
+				s.codeGraphMu.RUnlock()
+				return nil, false, errReachBuildAborted
 			}
-			yielded = true
-			docsSeen++
-			if docsSeen&4095 == 0 {
-				if err := ctx.Err(); err != nil {
-					ctxErr = err
-					return false, err
+			_, scanErr = s.CodeGraphAdj.ScanBorrowedDocumentsAfterFunc(cursor, arenaScanPageSize, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+				if !bytes.HasPrefix(rec.ID, revPrefix) {
+					hitPrefixEnd = true
+					return false, nil
 				}
-			}
-			rest := rec.ID[len(revPrefix):]
-			sepIdx := bytes.IndexByte(rest, nativeCGSep)
-			if sepIdx <= 0 {
-				return true, nil
-			}
-			calleeEsc := rest[:sepIdx]
-			afterCallee := rest[sepIdx+1:]
-			if len(afterCallee) < 2 || (afterCallee[0] != '0' && afterCallee[0] != '1') || afterCallee[1] != nativeCGSep {
-				return true, nil
-			}
-			testByte := afterCallee[0]
+				yielded = true
+				pageDocs++
+				lastID = append(lastID[:0], rec.ID...)
+				if pageDocs&511 == 0 {
+					if err := ctx.Err(); err != nil {
+						ctxErr = err
+						return false, err
+					}
+				}
+				rest := rec.ID[len(revPrefix):]
+				sepIdx := bytes.IndexByte(rest, nativeCGSep)
+				if sepIdx <= 0 {
+					return true, nil
+				}
+				calleeEsc := rest[:sepIdx]
+				afterCallee := rest[sepIdx+1:]
+				if len(afterCallee) < 2 || (afterCallee[0] != '0' && afterCallee[0] != '1') || afterCallee[1] != nativeCGSep {
+					return true, nil
+				}
+				testByte := afterCallee[0]
 
-			if !hasLastCallee || !bytes.Equal(lastCalleeEsc, calleeEsc) {
-				lastCalleeEsc = append(lastCalleeEsc[:0], calleeEsc...)
-				hasLastCallee = true
-				calleeLower := unescapeKeyToken(string(calleeEsc))
-				calleeBytes := []byte(calleeLower)
-				if a.approxBytes()+a.strPool.projectedGrowth(calleeBytes, true)+projectedSliceGrowth(len(a.callees), cap(a.callees), 32, 1) > budget {
+				if !hasLastCallee || !bytes.Equal(lastCalleeEsc, calleeEsc) {
+					lastCalleeEsc = append(lastCalleeEsc[:0], calleeEsc...)
+					hasLastCallee = true
+					calleeLower := unescapeKeyToken(string(calleeEsc))
+					calleeBytes := []byte(calleeLower)
+					if a.approxBytes()+a.strPool.projectedGrowth(calleeBytes, true)+projectedSliceGrowth(len(a.callees), cap(a.callees), 32, 1) > budget {
+						overBudget = true
+						return false, nil
+					}
+					cID := a.strPool.internBytes(calleeBytes, true)
+					pos := uint32(len(a.edges))
+					a.callees = append(a.callees, compactReachCallee{
+						calleeStrID: cID,
+						p0Start:     pos,
+						p0End:       pos,
+						p1Start:     pos,
+						p1End:       pos,
+					})
+					curCalleeIdx = len(a.callees) - 1
+				}
+				cur := &a.callees[curCalleeIdx]
+				if testByte == '0' {
+					if cur.p0Start == cur.p0End {
+						pos := uint32(len(a.edges))
+						cur.p0Start = pos
+						cur.p0End = pos
+					}
+				} else {
+					if cur.p1Start == cur.p1End {
+						pos := uint32(len(a.edges))
+						cur.p1Start = pos
+						cur.p1End = pos
+					}
+				}
+
+				payload, uErr := unwrapBSONBinary(rec.Document)
+				if uErr != nil {
+					return true, nil
+				}
+				if !a.appendEncodedGroup(payload, testByte, cur, budget) {
 					overBudget = true
 					return false, nil
 				}
-				cID := a.strPool.internBytes(calleeBytes, true)
-				pos := uint32(len(a.edges))
-				a.callees = append(a.callees, compactReachCallee{
-					calleeStrID: cID,
-					p0Start:     pos,
-					p0End:       pos,
-					p1Start:     pos,
-					p1End:       pos,
-				})
-				curCalleeIdx = len(a.callees) - 1
-			}
-			cur := &a.callees[curCalleeIdx]
-			if testByte == '0' {
-				if cur.p0Start == cur.p0End {
-					pos := uint32(len(a.edges))
-					cur.p0Start = pos
-					cur.p0End = pos
-				}
-			} else {
-				if cur.p1Start == cur.p1End {
-					pos := uint32(len(a.edges))
-					cur.p1Start = pos
-					cur.p1End = pos
-				}
-			}
-
-			payload, uErr := unwrapBSONBinary(rec.Document)
-			if uErr != nil {
 				return true, nil
+			})
+			s.codeGraphMu.RUnlock()
+			if ctxErr != nil {
+				return nil, false, ctxErr
 			}
-			if !a.appendEncodedGroup(payload, testByte, cur, budget) {
-				overBudget = true
-				return false, nil
+			if scanErr != nil {
+				if !yielded && isTransientNativeScanErr(scanErr) && attempt+1 < maxNativeReadRetryAttempts {
+					time.Sleep(nativeReadRetryBackoff(attempt))
+					continue
+				}
+				return nil, false, scanErr
 			}
-			return true, nil
-		})
-		if ctxErr != nil {
-			return nil, false, ctxErr
-		}
-		if scanErr != nil {
-			if !yielded && isTransientNativeScanErr(scanErr) && attempt+1 < maxNativeReadRetryAttempts {
-				time.Sleep(nativeReadRetryBackoff(attempt))
-				continue
-			}
-			return nil, false, scanErr
+			break
 		}
 		if overBudget || a.approxBytes() > budget {
 			return nil, false, nil
 		}
-
-		return a, true, nil
+		if hitPrefixEnd || pageDocs < arenaScanPageSize {
+			break
+		}
+		cursor = append(cursor[:0], lastID...)
 	}
-	return nil, false, nil
+
+	return a, true, nil
 }
 
 // finalize drops interning hash maps, ranks paths lexicographically, stably
