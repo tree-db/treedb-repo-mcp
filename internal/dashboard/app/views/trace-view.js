@@ -16,7 +16,7 @@ export function flattenSpanTree(roots) {
       if (visited.has(sid)) return;
       visited.add(sid);
     }
-    rows.push({ span, depth: Math.min(depth, MAX_WATERFALL_DEPTH) });
+    rows.push({ span, depth: Math.min(depth, MAX_WATERFALL_DEPTH), hasPayload: Boolean(node.has_payload) });
     const children = Array.isArray(node.children) ? node.children : [];
     for (const child of children) {
       walk(child, depth + 1);
@@ -73,8 +73,10 @@ export function revealInspector(root) {
   box.scrollIntoView({ block: 'start' });
 }
 
-function renderSpanInspector(ctx, span) {
-  const { el, definitionGrid, fmtDur, fmtTokens } = ctx.ui;
+// detail: { loading, error, onRetry, span }. span carries the payload text once loaded.
+function renderSpanInspector(ctx, listed, detail) {
+  const { el, definitionGrid, errorState, fmtDur, fmtTokens } = ctx.ui;
+  const span = detail?.span || listed;
   const meta = [
     { label: 'Span ID', value: span.span_id, mono: true },
     { label: 'Parent Span', value: span.parent_span_id || 'root', mono: true },
@@ -104,12 +106,18 @@ function renderSpanInspector(ctx, span) {
     ));
   }
 
+  const renderPayloads = () => {
+    if (detail?.loading) return el('p', { class: 'muted text-xs', role: 'status' }, 'Loading span details…');
+    if (detail?.error) return errorState(detail.error, detail.onRetry);
+    return payloadBlocks.length > 0
+      ? el('div', { class: 'span-payloads' }, payloadBlocks)
+      : el('p', { class: 'muted text-xs' }, 'No payload fields stored on this span.');
+  };
+
   return el('div', { class: 'span-inspector', dataset: { inspectSpan: span.span_id || '' } },
     el('h4', { class: 'panel-subtitle' }, `Span Inspector · ${span.op_name || span.span_id}`),
     definitionGrid(meta),
-    payloadBlocks.length > 0
-      ? el('div', { class: 'span-payloads' }, payloadBlocks)
-      : el('p', { class: 'muted text-xs' }, 'No payload fields stored on this span.'),
+    renderPayloads(),
   );
 }
 
@@ -186,13 +194,13 @@ function renderTraceBody(ctx, model) {
         flat.map((row) => renderSpanRow(ctx, row, trace, isSelected(row.span))),
       ),
       selected
-        ? renderSpanInspector(ctx, selected)
+        ? renderSpanInspector(ctx, selected, model.detail)
         : el('p', { class: 'muted text-xs waterfall-hint' }, 'Select a span to see its details here.'),
     ),
   );
 }
 
-// model: { traceId, tree, loading, error, selectedSpanId, onRetry }
+// model: { traceId, tree, loading, error, selectedSpanId, onRetry, detail }
 export function renderTracePanel(ctx, model) {
   const { el } = ctx.ui;
   return el('div', { class: 'panel-card waterfall-panel', 'data-waterfall-trace': model.traceId },

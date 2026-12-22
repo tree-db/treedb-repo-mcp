@@ -1012,6 +1012,11 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			traceID := strings.TrimPrefix(r.URL.Path, "/api/traces/")
+			if tid, spanID, ok := strings.Cut(traceID, "/spans/"); ok && tid != "" && spanID != "" &&
+				!strings.Contains(tid, "/") && !strings.Contains(spanID, "/") {
+				h.handleGetTraceSpan(w, r, tid, spanID)
+				return
+			}
 			if traceID == "" || strings.Contains(traceID, "/") {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid trace_id"})
 				return
@@ -3176,6 +3181,9 @@ func (h *Handler) handleGetTraceTree(w http.ResponseWriter, r *http.Request, tra
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "trace not found"})
 		return
 	}
+	if r.URL.Query().Get("payloads") == "0" {
+		tree.OmitPayloads()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"enabled":             true,
 		"trace_id":            tree.TraceID,
@@ -3193,6 +3201,26 @@ func (h *Handler) handleGetTraceTree(w http.ResponseWriter, r *http.Request, tra
 		"error_count":         tree.ErrorCount,
 		"has_cycles":          tree.HasCycles,
 	})
+}
+
+// handleGetTraceSpan returns one span with its payloads. A span outside the
+// caller's scope gets the same 404 as one that does not exist.
+func (h *Handler) handleGetTraceSpan(w http.ResponseWriter, r *http.Request, traceID, spanID string) {
+	ts := h.traceStoreRef()
+	if ts == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "trace_id": traceID})
+		return
+	}
+	span, found, err := ts.GetSpanScoped(r.Context(), traceID, spanID, h.traceScopeForRequest(r))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if !found {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "span not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "trace_id": traceID, "span": span})
 }
 
 func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
