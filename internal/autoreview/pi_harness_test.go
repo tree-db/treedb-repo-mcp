@@ -369,6 +369,19 @@ func TestParseRunnerOutput_PiJSON_TokensAndMCPFailures(t *testing.T) {
 		t.Fatalf("unexpected accumulated telemetry: %+v", out)
 	}
 
+	// Caller-requested nonexistent git ref error alongside a successful TreeDB call
+	// must NOT abort the review as ErrRetryableRunner.
+	badRefStream := strings.Join([]string{
+		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__get_file_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"commit-pinned ref failed closed: resolve git ref \"v0.1.24\": exit status 128: fatal: Needed a single revision"}]}}`,
+		`{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__get_file_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t2","toolName":"mcp__treedb__get_file_context","isError":false,"result":{"content":[{"type":"text","text":"verified head code"}]}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Verified cleanly.\",\"findings\":[]}"}],"stopReason":"stop"}}`,
+	}, "\n")
+	if out, err := ParseRunnerOutput([]byte(badRefStream)); err != nil || out.Summary != "Verified cleanly." {
+		t.Fatalf("expected bad requested ref alongside successful call to complete cleanly, got out=%+v err=%v", out, err)
+	}
+
 	// MCP tool failure texts must fail loudly with ErrRetryableRunner.
 	for _, errMsg := range []string{
 		"commit-pinned read failed closed",
@@ -1283,11 +1296,25 @@ func TestIsRetryableInfraError(t *testing.T) {
 		nil,
 		errors.New("invalid JSON schema in model output"),
 		errors.New("permission denied: repository not in allowlist"),
+		errors.New(`commit-pinned ref failed closed: resolve git ref "v0.1.24": exit status 128: fatal: Needed a single revision`),
+		errors.New(`commit-pinned ref failed closed: resolve git ref "refs/heads/nope": exit status 128: fatal: unknown revision or path not in the working tree.`),
+		errors.New(`commit-pinned ref failed closed: resolve git ref "bad": exit status 128: fatal: bad revision`),
+		errors.New(`commit-pinned ref failed closed: resolve git ref "bad": exit status 128: fatal: Not a valid object name bad`),
+		errors.New(`commit-pinned ref failed closed: resolve git ref "ambig": exit status 128: fatal: ambiguous argument`),
 	}
 	for _, err := range nonRetryable {
 		if IsRetryableInfraError(err) {
 			t.Errorf("expected non-retryable: %v", err)
 		}
+	}
+	// A bad-ref string combined with a real transient error MUST stay retryable.
+	combinedBadRefAnd503 := errors.New(`commit-pinned ref failed closed: resolve git ref "v0.1.24": exit status 128: fatal: Needed a single revision (HTTP 503 Service Unavailable)`)
+	if !IsRetryableInfraError(combinedBadRefAnd503) {
+		t.Errorf("expected combined bad-ref + HTTP 503 error to stay retryable")
+	}
+	combinedBadRefAndSync := errors.New(`commit-pinned ref failed closed: resolve git ref "v0.1.24": Needed a single revision; base index invalidated by an in-progress sync`)
+	if !IsRetryableInfraError(combinedBadRefAndSync) {
+		t.Errorf("expected combined bad-ref + sync invalidation error to stay retryable")
 	}
 }
 
