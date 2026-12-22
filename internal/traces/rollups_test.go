@@ -287,11 +287,14 @@ func TestRollups_ColumnarParityWithRowScan(t *testing.T) {
 			if got.ColumnarAggUsed != tc.wantColumnar {
 				t.Fatalf("ColumnarAggUsed=%v, want %v (path=%q)", got.ColumnarAggUsed, tc.wantColumnar, got.ExecutionPath)
 			}
-			if tc.wantZeroDocFetch && got.DocFetches != 0 {
-				t.Fatalf("expected DocFetches=0, got %d", got.DocFetches)
-			}
-			if tc.wantColumnar && got.DocFetches > got.ErrorSpans {
-				t.Fatalf("expected DocFetches (%d) <= matching error spans (%d)", got.DocFetches, got.ErrorSpans)
+			if tc.wantColumnar {
+				reads := got.DocFetches - costSourceReads(t, colStore, colQ, got)
+				if tc.wantZeroDocFetch && reads != 0 {
+					t.Fatalf("expected no reads besides the cost source, got %d", reads)
+				}
+				if reads > got.ErrorSpans {
+					t.Fatalf("expected reads (%d) <= matching error spans (%d)", reads, got.ErrorSpans)
+				}
 			}
 			if tc.wantExecutionPath != "" && got.ExecutionPath != tc.wantExecutionPath {
 				t.Fatalf("ExecutionPath=%q, want %q", got.ExecutionPath, tc.wantExecutionPath)
@@ -329,6 +332,19 @@ func TestRollups_ColumnarParityWithRowScan(t *testing.T) {
 		t.Fatalf("expected ColumnarAggUsed=true after Prune mutations, got path=%q", gotPost.ExecutionPath)
 	}
 	assertRollupParity(t, "post_prune_tenant_a", gotPost, wantPost)
+}
+
+// costSourceReads returns how many of res.DocFetches looked for an estimated cost.
+func costSourceReads(t *testing.T, ts *TraceStore, q RollupQuery, res TraceRollups) int {
+	t.Helper()
+	if res.MetricPaths["cost_estimated"] == "" {
+		return 0
+	}
+	found, reads, err := ts.anyCostEstimated(context.Background(), q.filter(time.Now()))
+	if err != nil || found != res.CostEstimated {
+		t.Fatalf("anyCostEstimated = %v, %v, want %v", found, err, res.CostEstimated)
+	}
+	return reads
 }
 
 func TestRollups_AdaptiveSelectivityRouterAndColumnPartCompaction(t *testing.T) {

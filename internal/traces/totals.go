@@ -1,0 +1,666 @@
+package traces
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"math"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/buger/jsonparser"
+	"treedb.dev/collections"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+)
+
+const (
+	// ColTotals holds one totals block and one small marker for each hour.
+	ColTotals = "trace_totals"
+
+	// ExecutionPathHourlyTotals is reported when totals come from hourly blocks.
+	ExecutionPathHourlyTotals = "hourly_totals"
+
+	// keepErrorGroup makes Prune keep the fingerprint of a plain error message
+	// that it clears. When false, such spans move to the group of their error type.
+	keepErrorGroup = true
+
+	// alignPresetWindows lets RollupQuery.AlignHour take effect. When false, the
+	// part of the first hour is read from the spans.
+	alignPresetWindows = true
+
+	totalsSettleTime  = 2 * time.Minute // a span may arrive this late without removing a block
+	totalsOpenStep    = 5 * time.Minute // how often the block of the current hour grows
+	totalsIdleWait    = 30 * time.Second
+	totalsRemovedWait = time.Second
+	totalsReadPage    = 2000
+)
+
+// hourlyTotals is the state of the trace_totals collection of a store.
+//
+// A block exists only if no span that it counted was changed since. So the block
+// is removed first, and the spans are changed second, both under the write lock.
+type hourlyTotals struct {
+	col   atomic.Pointer[collections.Collection] // nil when the store keeps no totals
+	inUse atomic.Bool                            // the builder was started, so queries use blocks
+
+	// Guarded by the write lock.
+	building *totalsBuild       // there is only one builder
+	removed  map[int64]struct{} // hours to build again soon
+
+	wake      chan struct{}
+	afterRead func(hour int64) // optional test hook, called unlocked before a block is stored
+
+	mu      sync.Mutex // guards the fields below
+	stopped bool
+	cancel  context.CancelFunc
+	done    chan struct{}
+}
+
+// totalsBuild is the hour that the builder is reading.
+type totalsBuild struct {
+	hour, untilNs int64
+	changed       bool // a counted span changed meanwhile
+}
+
+// totalsChange maps an hour to the oldest start time of its changed spans.
+type totalsChange map[int64]int64
+
+func (c totalsChange) note(startNs int64) {
+	if startNs < 0 {
+		return // no block covers it
+	}
+	hour := startNs / hourNs
+	if oldest, ok := c[hour]; !ok || startNs < oldest {
+		c[hour] = startNs
+	}
+}
+
+func totalsBlockKey(hour int64) []byte  { return fmt.Appendf(nil, "h:%010d", hour) }
+func totalsMarkerKey(hour int64) []byte { return fmt.Appendf(nil, "m:%010d", hour) }
+
+type totalsMarkerDoc struct {
+	V     int64 `json:"v"`
+	Hour  int64 `json:"hour"`
+	Until int64 `json:"until"` // exclusive end of the counted start times, in ns
+}
+
+type totalsBlockDoc struct {
+	V     int64  `json:"v"`
+	Hour  int64  `json:"hour"`
+	Until int64  `json:"until"`
+	Spans int64  `json:"spans"`
+	Data  string `json:"data"` // base64, see totalsBuilder.encode
+}
+
+// decodeTotalsDoc reads a marker or a block document. data shares raw.
+func decodeTotalsDoc(raw []byte) (m totalsMarkerDoc, data []byte, err error) {
+	err = jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "v":
+			m.V, err = jsoncodec.Int64(val, dt)
+		case "hour":
+			m.Hour, err = jsoncodec.Int64(val, dt)
+		case "until":
+			m.Until, err = jsoncodec.Int64(val, dt)
+		case "data":
+			data = val
+		}
+		return err
+	})
+	return m, data, err
+}
+
+func (s *TraceStore) openTotals() error {
+	col, err := s.manager.OpenCollection(ColTotals)
+	if errors.Is(err, collections.ErrCollectionNotFound) {
+		if _, err := s.manager.CreateCollection(&collections.CollectionMeta{
+			Name:    ColTotals,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+		}); err != nil {
+			return fmt.Errorf("traces: create collection %q: %w", ColTotals, err)
+		}
+		col, err = s.manager.OpenCollection(ColTotals)
+	}
+	if err != nil {
+		return fmt.Errorf("traces: open collection %q: %w", ColTotals, err)
+	}
+	if s.totals.wake == nil {
+		s.totals.wake = make(chan struct{}, 1)
+		s.totals.removed = make(map[int64]struct{})
+	}
+	s.totals.col.Store(col)
+	return nil
+}
+
+// withTotals calls fn, and calls it again with a new handle after an error that
+// compaction or another write can cause.
+func (s *TraceStore) withTotals(ctx context.Context, fn func(*collections.Collection) error) error {
+	for attempt := 0; ; attempt++ {
+		err := fn(s.totals.col.Load())
+		if err == nil || !isRetriableWriteSpanErr(err) || attempt == 15 {
+			return err
+		}
+		_ = s.openTotals()
+		if err := sleepContext(ctx, writeSpanRetryBackoff(attempt)); err != nil {
+			return err
+		}
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// removeTotals removes every block that counts one of the changed spans. The
+// caller holds the write lock and changes the spans afterwards.
+func (s *TraceStore) removeTotals(ctx context.Context, changed totalsChange) error {
+	if s.totals.col.Load() == nil || len(changed) == 0 {
+		return nil
+	}
+	var ids [][]byte
+	again := make([]int64, 0, len(changed))
+	for hour, oldest := range changed {
+		if b := s.totals.building; b != nil && b.hour == hour && oldest < b.untilNs {
+			b.changed = true
+			again = append(again, hour)
+		}
+		marker, found, err := s.readTotalsMarker(ctx, hour)
+		if err != nil {
+			return err
+		}
+		if found && (marker.V != totalsBlockVersion || oldest < marker.Until) {
+			ids = append(ids, totalsMarkerKey(hour), totalsBlockKey(hour))
+			again = append(again, hour)
+		}
+	}
+	if len(ids) > 0 {
+		if err := s.withTotals(ctx, func(col *collections.Collection) error {
+			_, err := col.DeleteBatch(ids)
+			return err
+		}); err != nil {
+			return fmt.Errorf("traces: remove totals: %w", err)
+		}
+	}
+	if len(again) > 0 && s.totals.inUse.Load() {
+		for _, hour := range again {
+			s.totals.removed[hour] = struct{}{}
+		}
+		select {
+		case s.totals.wake <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+func (s *TraceStore) readTotalsMarker(ctx context.Context, hour int64) (m totalsMarkerDoc, found bool, err error) {
+	err = s.withTotals(ctx, func(col *collections.Collection) error {
+		raw, err := doccodec.GetJSON(col, totalsMarkerKey(hour))
+		if err != nil || len(raw) == 0 {
+			return err
+		}
+		found = true
+		m, _, err = decodeTotalsDoc(raw)
+		return err
+	})
+	if err != nil {
+		return m, false, fmt.Errorf("traces: read totals marker: %w", err)
+	}
+	return m, found, nil
+}
+
+// StartTotals starts the builder of the hourly blocks. From then on, totals are
+// answered from the blocks. It does nothing for a store that keeps no totals.
+func (s *TraceStore) StartTotals() {
+	if s == nil || s.totals.col.Load() == nil {
+		return
+	}
+	t := &s.totals
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.stopped || t.done != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.cancel, t.done = cancel, make(chan struct{})
+	t.inUse.Store(true)
+	go func() {
+		defer close(t.done)
+		s.runTotals(ctx)
+	}()
+}
+
+func (s *TraceStore) stopTotals() {
+	t := &s.totals
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.stopped = true
+	if t.done != nil {
+		t.cancel()
+		<-t.done
+	}
+}
+
+func (s *TraceStore) runTotals(ctx context.Context) {
+	for {
+		if err := s.buildDueTotals(ctx, time.Now, true); err != nil && ctx.Err() == nil && s.opts.NotifyError != nil {
+			s.opts.NotifyError(err)
+		}
+		idle := time.NewTimer(totalsIdleWait)
+		select {
+		case <-ctx.Done():
+		case <-idle.C:
+		case <-s.totals.wake:
+			_ = sleepContext(ctx, totalsRemovedWait)
+		}
+		idle.Stop()
+		if ctx.Err() != nil {
+			return
+		}
+	}
+}
+
+// buildDueTotals builds every block that is due. Removed hours and the newest
+// hours go first, also between two older hours. With pause set, it rests after
+// each older hour for as long as that took.
+func (s *TraceStore) buildDueTotals(ctx context.Context, now func() time.Time, pause bool) error {
+	older, oldest, err := s.missingTotals(ctx, now())
+	if err != nil {
+		return err
+	}
+	var errs []error
+	build := func(hour int64) {
+		if hour >= oldest && ctx.Err() == nil {
+			if err := s.buildTotals(ctx, hour, now()); err != nil && len(errs) < 10 {
+				errs = append(errs, fmt.Errorf("traces: build totals of hour %d: %w", hour, err))
+			}
+		}
+	}
+	for {
+		if err := s.lockWrite(ctx); err != nil {
+			return err
+		}
+		first := make([]int64, 0, len(s.totals.removed)+2)
+		for hour := range s.totals.removed {
+			first = append(first, hour)
+		}
+		clear(s.totals.removed)
+		s.unlockWrite()
+		slices.Sort(first)
+		slices.Reverse(first)
+		current := settledTotals(now()) / hourNs
+		for _, hour := range append(first, current, current-1) {
+			build(hour)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(older) == 0 {
+			return errors.Join(errs...)
+		}
+		start := time.Now()
+		build(older[0])
+		older = older[1:]
+		if pause {
+			if err := sleepContext(ctx, time.Since(start)); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// settledTotals is the time up to which the current hour can be counted.
+func settledTotals(now time.Time) int64 {
+	settled := now.Add(-totalsSettleTime).UnixNano()
+	return settled - settled%int64(totalsOpenStep)
+}
+
+// missingTotals lists the hours without a finished block, newest first, back to
+// the oldest span that Prune would keep, which starts in the hour oldest.
+func (s *TraceStore) missingTotals(ctx context.Context, now time.Time) (missing []int64, oldest int64, err error) {
+	first, err := s.oldestSpan(ctx, max(1, now.Add(-s.opts.MetadataTTL).UnixNano()))
+	if err != nil {
+		return nil, 0, fmt.Errorf("traces: find oldest span: %w", err)
+	}
+	current := settledTotals(now) / hourNs
+	oldest = first / hourNs
+	if oldest > current {
+		return nil, oldest, nil
+	}
+	finished := make(map[int64]bool)
+	if err := s.withTotals(ctx, func(col *collections.Collection) error {
+		reader, err := doccodec.NewReader(col)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		_, err = col.ScanBorrowedDocumentsRangeFunc(collections.PrimaryKeyRangeScanOptions{
+			Start: totalsMarkerKey(oldest), HasStart: true, StartInclusive: true,
+			End: totalsMarkerKey(current), HasEnd: true,
+		}, int(current-oldest)+1, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+			doc, err := reader.JSON(rec.Document)
+			if err != nil {
+				return false, err
+			}
+			m, _, err := decodeTotalsDoc(doc)
+			finished[m.Hour] = m.V == totalsBlockVersion && m.Until == (m.Hour+1)*hourNs
+			return true, err
+		})
+		return err
+	}); err != nil {
+		return nil, 0, fmt.Errorf("traces: list totals: %w", err)
+	}
+	for hour := current - 1; hour >= oldest; hour-- {
+		if !finished[hour] {
+			missing = append(missing, hour)
+		}
+	}
+	return missing, oldest, nil
+}
+
+// oldestSpan returns the first start time at or after sinceNs, or math.MaxInt64.
+func (s *TraceStore) oldestSpan(ctx context.Context, sinceNs int64) (int64, error) {
+	col := s.spansCollection()
+	view, err := col.OpenCollectionReadViewContext(s.rlsBypassContext(ctx))
+	if err != nil {
+		return 0, err
+	}
+	defer view.Close()
+	reader, err := doccodec.NewReader(col)
+	if err != nil {
+		return 0, err
+	}
+	defer reader.Close()
+	oldest := int64(math.MaxInt64)
+	_, err = view.VisitIndexRangeIDs("start_ns", collections.IndexRangeOptions{
+		Lower: collections.IndexRangeBound{Value: sinceNs, Inclusive: true},
+		Upper: collections.IndexRangeBound{Unbounded: true},
+		Limit: 1,
+	}, func(id []byte) (bool, error) {
+		raw, _, found, err := view.GetIntoWithFormat(id, nil)
+		if err != nil || !found {
+			return false, err
+		}
+		doc, err := reader.JSON(raw)
+		if err != nil {
+			return false, err
+		}
+		oldest, err = spanStartNsFromJSON(doc)
+		return false, err
+	})
+	return oldest, err
+}
+
+// buildTotals counts the stored spans of one hour and stores the block. When a
+// counted span changes meanwhile, it stores nothing and the hour is built again.
+func (s *TraceStore) buildTotals(ctx context.Context, hour int64, now time.Time) error {
+	startNs, untilNs := hour*hourNs, (hour+1)*hourNs
+	if now.Add(-totalsSettleTime).UnixNano() < untilNs {
+		untilNs = settledTotals(now)
+	}
+	if untilNs <= startNs {
+		return nil
+	}
+	if err := s.lockWrite(ctx); err != nil {
+		return err
+	}
+	marker, found, err := s.readTotalsMarker(ctx, hour)
+	if err != nil || (found && marker.V == totalsBlockVersion && marker.Until >= untilNs) {
+		s.unlockWrite()
+		return err
+	}
+	build := &totalsBuild{hour: hour, untilNs: untilNs}
+	s.totals.building = build
+	s.unlockWrite()
+
+	b, readErr := s.countSpans(ctx, startNs, untilNs)
+	if s.totals.afterRead != nil {
+		s.totals.afterRead(hour)
+	}
+	if err := s.lockWrite(ctx); err != nil {
+		return err // the store is closing; the next build replaces s.totals.building
+	}
+	defer s.unlockWrite()
+	s.totals.building = nil
+	if readErr != nil || build.changed {
+		return readErr
+	}
+
+	var spans int64
+	for _, row := range b.rows {
+		spans += row.spans
+	}
+	markerDoc, err := jsoncodec.Marshal(&totalsMarkerDoc{V: totalsBlockVersion, Hour: hour, Until: untilNs})
+	if err != nil {
+		return err
+	}
+	blockDoc, err := jsoncodec.Marshal(&totalsBlockDoc{
+		V: totalsBlockVersion, Hour: hour, Until: untilNs, Spans: spans,
+		Data: base64.StdEncoding.EncodeToString(b.encode()),
+	})
+	if err != nil {
+		return err
+	}
+	ids := [][]byte{totalsMarkerKey(hour), totalsBlockKey(hour)}
+	if found {
+		if err := s.withTotals(ctx, func(col *collections.Collection) error {
+			_, err := col.DeleteBatch(ids)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	return s.withTotals(ctx, func(col *collections.Collection) error {
+		_, err := doccodec.InsertBatchJSON(col, ids, [][]byte{markerDoc, blockDoc})
+		return err
+	})
+}
+
+// countSpans counts the stored spans that start in [startNs, untilNs). It reads
+// them in pages so that no snapshot stays open for long.
+func (s *TraceStore) countSpans(ctx context.Context, startNs, untilNs int64) (*totalsBuilder, error) {
+	bypassCtx := s.rlsBypassContext(ctx)
+	ids, err := s.findIDsByStartNsRange(ctx, bypassCtx,
+		collections.IndexRangeBound{Value: startNs, Inclusive: true},
+		collections.IndexRangeBound{Value: untilNs, Inclusive: false})
+	if err != nil {
+		return nil, err
+	}
+	b := newTotalsBuilder()
+	var rawBuf, scratch []byte
+	var rec SpanRecord
+	for page := range slices.Chunk(ids, totalsReadPage) {
+		reader, err := doccodec.NewReader(s.spansCollection())
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range page {
+			var doc []byte
+			var found bool
+			if err = ctx.Err(); err != nil {
+				break
+			}
+			if doc, rawBuf, found, err = reader.GetIntoJSONContext(bypassCtx, id, rawBuf); err != nil {
+				break
+			}
+			if !found {
+				continue
+			}
+			if err = decodeSpanMetadataWithScratch(doc, &rec, &scratch); err != nil {
+				break
+			}
+			b.add(&rec)
+		}
+		_ = reader.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return b, nil
+}
+
+// storedTotals returns the blocks that lie completely in [sinceNs, untilNs),
+// oldest first.
+func (s *TraceStore) storedTotals(ctx context.Context, sinceNs, untilNs int64) ([]*totalsBlock, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, errors.New("traces: store is closed")
+	}
+	firstHour := (sinceNs-1)/hourNs + 1 // the first full hour
+	var blocks []*totalsBlock
+	err := s.withTotals(ctx, func(col *collections.Collection) error {
+		var docs [][]byte
+		if _, err := col.ScanBorrowedDocumentsRangeFunc(collections.PrimaryKeyRangeScanOptions{
+			Start: totalsBlockKey(firstHour), HasStart: true, StartInclusive: true,
+			End: totalsBlockKey(untilNs / hourNs), HasEnd: true, EndInclusive: true,
+		}, 1<<30, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+			docs = append(docs, bytes.Clone(rec.Document))
+			return true, ctx.Err()
+		}); err != nil {
+			return err
+		}
+
+		blocks = make([]*totalsBlock, len(docs))
+		errs := make([]error, min(8, runtime.GOMAXPROCS(0), len(docs)))
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		for w := range errs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				reader, err := doccodec.NewReader(col)
+				if err != nil {
+					errs[w] = err
+					return
+				}
+				defer reader.Close()
+				for i := next.Add(1) - 1; i < int64(len(docs)) && errs[w] == nil; i = next.Add(1) - 1 {
+					blocks[i], errs[w] = readTotalsBlock(reader, docs[i], untilNs)
+				}
+			}()
+		}
+		wg.Wait()
+		return errors.Join(errs...)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("traces: read totals: %w", err)
+	}
+	return slices.DeleteFunc(blocks, func(b *totalsBlock) bool { return b == nil }), nil
+}
+
+// readTotalsBlock returns nil for a block of another version, or one that also
+// counts spans at or after untilNs.
+func readTotalsBlock(reader *doccodec.Reader, stored []byte, untilNs int64) (*totalsBlock, error) {
+	doc, err := reader.JSON(stored)
+	if err != nil {
+		return nil, err
+	}
+	m, data, err := decodeTotalsDoc(doc)
+	if err != nil || m.V != totalsBlockVersion || m.Until > untilNs {
+		return nil, err
+	}
+	raw := make([]byte, base64.StdEncoding.DecodedLen(len(data)))
+	n, err := base64.StdEncoding.Decode(raw, data)
+	if err != nil {
+		return nil, err
+	}
+	return decodeTotalsBlock(raw[:n], m.Hour*hourNs, m.Until)
+}
+
+// totalsRead is the answer to a window: stored blocks, and live ones made from
+// the spans that no stored block counts.
+type totalsRead struct {
+	blocks      []*totalsBlock
+	coveredFrom int64 // nothing before it was counted
+	truncated   bool  // there are spans before coveredFrom
+	docReads    int
+}
+
+// readTotals collects the totals from f.sinceNs, which must be set, to f.untilNs.
+// The caller still has to check scope and filters on each row.
+//
+// It reads at most f.maxScanSpans spans, newest first. When there are more, it
+// leaves out the hour where it stopped and everything older.
+func (s *TraceStore) readTotals(ctx context.Context, f spanScanFilter, useBlocks bool) (totalsRead, error) {
+	endNs := int64(math.MaxInt64)
+	if f.untilNs > 0 && f.untilNs < math.MaxInt64 {
+		endNs = f.untilNs + 1
+	}
+	out := totalsRead{coveredFrom: f.sinceNs}
+	// The scan applies filters only when no block is used, because then the
+	// engine may have to enforce the scope.
+	live := f
+	if useBlocks {
+		live = spanScanFilter{}
+		var err error
+		if out.blocks, err = s.storedTotals(ctx, f.sinceNs, endNs); err != nil {
+			return out, err
+		}
+	}
+	stored := out.blocks
+	budget := f.maxScanSpans
+	for gapEnd, i := endNs, len(stored)-1; i >= -1; i-- {
+		gapStart := f.sinceNs
+		if i >= 0 {
+			gapStart = stored[i].untilNs
+		}
+		if gapStart < gapEnd {
+			live.sinceNs, live.untilNs, live.maxScanSpans = gapStart, gapEnd-1, budget
+			hours := make(map[int64]*totalsBuilder)
+			oldest := int64(math.MaxInt64)
+			seen, reads, truncated, err := s.scanFilteredSpansWithStats(ctx, live, func(rec *SpanRecord) {
+				hour := rec.StartNs / hourNs
+				oldest = min(oldest, hour)
+				if hours[hour] == nil {
+					hours[hour] = newTotalsBuilder()
+				}
+				hours[hour].add(rec)
+			})
+			out.docReads += reads
+			budget -= seen
+			if err != nil {
+				return out, err
+			}
+			if truncated {
+				out.truncated, out.coveredFrom = true, gapEnd
+				if len(hours) > 0 {
+					out.coveredFrom = (oldest + 1) * hourNs
+					delete(hours, oldest)
+				}
+			}
+			for hour, b := range hours {
+				block, err := decodeTotalsBlock(b.encode(), hour*hourNs, (hour+1)*hourNs)
+				if err != nil {
+					return out, err
+				}
+				out.blocks = append(out.blocks, block)
+			}
+			if truncated {
+				break
+			}
+		}
+		if i >= 0 {
+			gapEnd = stored[i].startNs
+		}
+	}
+	if out.truncated {
+		out.blocks = slices.DeleteFunc(out.blocks, func(b *totalsBlock) bool { return b.startNs < out.coveredFrom })
+	}
+	return out, nil
+}

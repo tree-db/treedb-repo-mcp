@@ -119,6 +119,7 @@ func stripSpanPayloads(rec *SpanRecord) {
 	rec.ToolResultText = ""
 	rec.ErrorMessage = ""
 	rec.AttributesJSON = ""
+	rec.ErrorGroup = "" // it can confirm a guessed message
 	rec.PayloadStripped = true
 }
 
@@ -243,6 +244,7 @@ type TraceTree struct {
 // RollupQuery configures trace/span KPI aggregations.
 type RollupQuery struct {
 	Window        time.Duration // default 24h when SinceNs == 0
+	AlignHour     bool          // start Window on a full UTC hour when hourly totals are used
 	SinceNs       int64         // optional explicit inclusive lower bound
 	UntilNs       int64         // optional explicit inclusive upper bound
 	Repo          string
@@ -250,9 +252,9 @@ type RollupQuery struct {
 	Model         string
 	AgentID       string
 	SessionID     string
-	MaxScanSpans  int // default 20,000
+	MaxScanSpans  int // default 20,000; with hourly totals, the limit on spans read next to them
 	Scope         *SecurityContext
-	ForceColumnar bool // force typed_column_part columnar scan even for windows <= DefaultAdaptiveColumnarMinWindow
+	ForceColumnar bool // force typed_column_part columnar scan even for windows <= DefaultAdaptiveColumnarMinWindow; never uses hourly totals
 }
 
 // ErrorGroup summarizes recurring span errors in a rollup window. Spans group by
@@ -280,15 +282,50 @@ type TraceRollups struct {
 	CacheCreateTokens int64             `json:"cache_create_tokens"`
 	CacheHitPct       float64           `json:"cache_hit_pct"`
 	CostUSD           float64           `json:"cost_usd"`
+	CostEstimated     bool              `json:"cost_estimated,omitempty"` // any part is estimated
 	P50LatencyMs      float64           `json:"p50_latency_ms"`
 	P95LatencyMs      float64           `json:"p95_latency_ms"`
-	LatencySamples    int               `json:"latency_samples"` // spans with duration_ms > 0; the percentiles mean nothing when 0
+	LatencySamples    int               `json:"latency_samples"`   // spans with duration_ms > 0; the percentiles mean nothing when 0
+	LatencyErrorPct   float64           `json:"latency_error_pct"` // largest error of the percentiles; 0 when they are exact
 	TopErrors         []ErrorGroup      `json:"top_errors"`
-	Truncated         bool              `json:"truncated"`
+	CoveredFrom       string            `json:"covered_from,omitempty"` // RFC 3339 period that the totals describe
+	CoveredTo         string            `json:"covered_to,omitempty"`
+	Complete          bool              `json:"complete"`  // the covered period is the whole requested one
+	Truncated         bool              `json:"truncated"` // the opposite of Complete
 	ColumnarAggUsed   bool              `json:"columnar_agg_used,omitempty"`
 	DocFetches        int               `json:"doc_fetches,omitempty"`
 	ExecutionPath     string            `json:"execution_path,omitempty"`
 	MetricPaths       map[string]string `json:"metric_paths,omitempty"`
+
+	oldestNs int64 // when Truncated, the start of the counted period
+}
+
+// filter returns the scan filter of q, without rounding the window.
+func (q *RollupQuery) filter(now time.Time) spanScanFilter {
+	sinceNs := q.SinceNs
+	if sinceNs == 0 {
+		win := q.Window
+		if win <= 0 {
+			win = DefaultRollupWindow
+		}
+		sinceNs = now.Add(-win).UnixNano()
+	}
+	maxScan := q.MaxScanSpans
+	if maxScan <= 0 {
+		maxScan = defaultMaxScanSpans
+	}
+	return spanScanFilter{
+		agentID:      strings.TrimSpace(q.AgentID),
+		sessionID:    strings.TrimSpace(q.SessionID),
+		repo:         strings.TrimSpace(q.Repo),
+		client:       strings.TrimSpace(q.Client),
+		model:        strings.TrimSpace(q.Model),
+		sinceNs:      sinceNs,
+		untilNs:      q.UntilNs,
+		maxScanSpans: maxScan,
+		needPayloads: false, // metadata-only scan: never allocate heavy payload strings
+		scope:        compileScope(q.Scope),
+	}
 }
 
 type spanScanFilter struct {
@@ -305,6 +342,14 @@ type spanScanFilter struct {
 	maxScanSpans int
 	needPayloads bool
 	scope        *compiledScope
+}
+
+// alignSince starts a preset window on a full UTC hour, so that its first hour
+// can be answered from a block.
+func (f *spanScanFilter) alignSince(q RollupQuery) {
+	if alignPresetWindows && q.AlignHour && q.SinceNs == 0 {
+		f.sinceNs -= f.sinceNs % hourNs
+	}
 }
 
 func (f *spanScanFilter) matchesStructured(rec *SpanRecord) bool {
@@ -1652,6 +1697,8 @@ func decodeSpanMetadataWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte)
 			rec.PayloadTruncated, err = jsoncodec.Bool(val, dt)
 		case "payload_stripped":
 			rec.PayloadStripped, err = jsoncodec.Bool(val, dt)
+		case "error_group":
+			rec.ErrorGroup, err = jsoncodec.String(val, dt, scratch)
 		case "tenant_id":
 			rec.TenantID, err = jsoncodec.String(val, dt, scratch)
 		case "project_id":
