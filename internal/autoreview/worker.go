@@ -845,9 +845,32 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		return handleStepErr(fmt.Errorf("resolve repo dir: %w", err), ReviewOutput{}, nil, "")
 	}
 
-	if err := FetchPRHead(ctx, repoDir, cand.PRNumber, baseNorm, headNorm); err != nil {
+	if err := fetchPRHeadWithRetry(ctx, repoDir, cand.PRNumber, baseNorm, headNorm, fetchPRHeadRetryDelays, true); err != nil {
+		if cErr := ctx.Err(); cErr != nil {
+			stopHeartbeat()
+			return releaseCanceledClaim(cErr)
+		}
 		if errors.Is(err, ErrHeadSHAMismatch) {
 			stopHeartbeat()
+			if !errors.Is(err, errHeadSHASuperseded) && outcome.Record.RetryCount < maxHeadSHAMismatchRetries {
+				retryCount := outcome.Record.RetryCount + 1
+				retryAfter := m.store.now().Add(infraRetryBackoff(retryCount)).Unix()
+				rec, mErr := m.store.MarkResult(recID, ResultUpdate{
+					Status:     StatusFailed,
+					Mode:       mode,
+					Runner:     runnerName,
+					Model:      modelName,
+					DurationMs: time.Since(start).Milliseconds(),
+					Error:      err.Error(),
+					RetryCount: retryCount,
+					RetryAfter: retryAfter,
+				})
+				if mErr != nil {
+					return outcome.Record, errors.Join(err, mErr)
+				}
+				m.log("autoreview: PR ref lag for %s#%d@%s (retry %d/%d scheduled): %v", normRepo, cand.PRNumber, shortSHA(headNorm), retryCount, maxHeadSHAMismatchRetries, err)
+				return rec, err
+			}
 			rec, mErr := m.store.MarkResult(recID, ResultUpdate{
 				Status:     StatusSkipped,
 				Mode:       mode,
@@ -1060,6 +1083,7 @@ const (
 	maxClaimHeartbeatInterval = 30 * time.Second
 	maxPendingReleaseEntries  = 64
 	maxInfraRetries           = 3
+	maxHeadSHAMismatchRetries = 1
 )
 
 func infraRetryBackoff(attempt int) time.Duration {
