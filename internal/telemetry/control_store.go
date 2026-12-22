@@ -253,6 +253,12 @@ type ControlStore struct {
 
 // OpenControlStore opens or creates the TreeDB control store at dir.
 func OpenControlStore(dir string) (*ControlStore, error) {
+	return OpenControlStoreWithNotify(dir, nil)
+}
+
+// OpenControlStoreWithNotify opens or creates the TreeDB control store at dir
+// and optionally delivers asynchronous TreeDB background errors to notifyError.
+func OpenControlStoreWithNotify(dir string, notifyError func(error)) (*ControlStore, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, errors.New("telemetry: control_db_dir is required")
 	}
@@ -269,6 +275,13 @@ func OpenControlStore(dir string) (*ControlStore, error) {
 		profile = treedb.ProfileNoWALFast
 	}
 	opts := buildControlStoreTreeDBOptionsForProfile(profile, dbDir)
+	if notifyError != nil {
+		opts.NotifyError = func(err error) {
+			if err != nil {
+				notifyError(err)
+			}
+		}
+	}
 
 	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
 	if err != nil {

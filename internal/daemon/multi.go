@@ -682,7 +682,9 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 		controlDir = filepath.Join(filepath.Dir(config.ExpandHomePath(md.registryPath)), "control-db")
 	}
 	if controlDir != "" {
-		cs, err := telemetry.OpenControlStore(controlDir)
+		cs, err := telemetry.OpenControlStoreWithNotify(controlDir, func(err error) {
+			md.logf("[control-db] treedb background error: %v", err)
+		})
 		if err != nil {
 			return nil, fmt.Errorf("multi-daemon: open control store: %w", err)
 		}
@@ -700,7 +702,11 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 		if reg.Defaults.Embedding != nil {
 			globalCfg.Embedding = *reg.Defaults.Embedding
 		}
-		gs, err := store.OpenForDaemon(globalCfg)
+		gs, err := store.OpenForDaemonWithOptions(globalCfg, store.DaemonOpenOptions{
+			NotifyError: func(err error) {
+				md.logf("[global-memory] treedb background error: %v", err)
+			},
+		})
 		if err != nil {
 			_ = md.Close()
 			return nil, fmt.Errorf("multi-daemon: open global memory store: %w", err)
@@ -725,6 +731,9 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 				EncryptionKeyRing: otlpCfg.TracesEncryptionKeyRing,
 				EnableEngineRLS:   otlpCfg.TracesEngineRLS,
 				EnableBM25:        true,
+				NotifyError: func(err error) {
+					md.logf("[traces-db] treedb background error: %v", err)
+				},
 			})
 			if err != nil {
 				_ = md.Close()
@@ -855,12 +864,17 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 	if name == "" {
 		return nil, errors.New("multi-daemon: empty repository name")
 	}
-	st, err := store.OpenForDaemon(item.Config)
-	if err != nil {
-		return nil, fmt.Errorf("open store for %q: %w", name, err)
-	}
 	repoLogf := func(format string, args ...any) {
 		m.logf("[%s] "+format, append([]any{name}, args...)...)
+	}
+	st, err := store.OpenForDaemonWithOptions(item.Config, store.DaemonOpenOptions{
+		ColdCache: !item.Pinned,
+		NotifyError: func(err error) {
+			repoLogf("treedb background error: %v", err)
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("open store for %q: %w", name, err)
 	}
 	d, err := New(st, Options{GitHubClient: m.opts.GitHubClient, Logf: repoLogf, MaintainSem: m.maintainSem})
 	if err != nil {
@@ -3524,6 +3538,16 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 		_ = jsoncodec.NewEncoder(w).Encode(m.MultiStatus())
 	})
 	mux.HandleFunc("/webhooks/github", m.handleGitHubWebhook)
+	enablePprof := m.regConfig.EnablePprof
+	if m.opts.EnablePprofExplicit {
+		enablePprof = m.opts.EnablePprof
+	} else if m.opts.EnablePprof {
+		enablePprof = true
+	}
+	if enablePprof {
+		registerLoopbackPprofHandlers(mux)
+		m.logf("[multi-daemon] loopback-only pprof enabled at /debug/pprof/ (non-loopback and proxied requests rejected with 403)")
+	}
 	if m.otlpHandler != nil {
 		mux.Handle("/v1/traces", m.otlpHandler)
 		mux.Handle("/v1/logs", m.otlpHandler)
