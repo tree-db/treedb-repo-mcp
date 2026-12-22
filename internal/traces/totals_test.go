@@ -195,11 +195,20 @@ func assertTotalsMatchFullCount(t *testing.T, label string, ts *TraceStore, now 
 }
 
 func TestTotals_MatchFullCount(t *testing.T) {
+	t.Run("log", func(t *testing.T) { testTotalsMatchFullCount(t, totalsTestOptions, true) })
+	t.Run("no log", func(t *testing.T) {
+		opts := totalsTestOptions
+		opts.DisableColumnar = true
+		testTotalsMatchFullCount(t, opts, false)
+	})
+}
+
+func testTotalsMatchFullCount(t *testing.T, opts TraceStoreOptions, keepsBlocks bool) {
 	ctx := context.Background()
 	r := rand.New(rand.NewPCG(757, 1))
 	now := time.Now()
 	dir := t.TempDir()
-	ts := openTotalsStore(t, dir, totalsTestOptions)
+	ts := openTotalsStore(t, dir, opts)
 
 	spans := randomSpans(r, 0, 3000, now, 9*24*time.Hour)
 	mustWrite(t, ts, spans...)
@@ -241,8 +250,13 @@ func TestTotals_MatchFullCount(t *testing.T) {
 	if err := ts.Close(); err != nil {
 		t.Fatal(err)
 	}
-	ts = openTotalsStore(t, dir, totalsTestOptions)
+	ts = openTotalsStore(t, dir, opts)
 	assertTotalsMatchFullCount(t, "after reopen", ts, now)
+	if !keepsBlocks {
+		forEachTotalsBlock(t, ts, func(m totalsMarkerDoc, _ []byte) { t.Fatalf("hour %d still has a block", m.Hour) })
+		buildAllTotals(t, ts)
+		assertTotalsMatchFullCount(t, "after reopen and rebuild", ts, now)
+	}
 	if reads := hourlyRollups(t, ts, totalsQueries(now)["all"]).DocFetches; reads > 200 {
 		t.Fatalf("read %d spans after reopen, want few", reads)
 	}
@@ -772,17 +786,29 @@ func TestTotals_EngineRLS(t *testing.T) {
 	}
 }
 
-func TestTotals_OffWithoutDurableLog(t *testing.T) {
-	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{DisableColumnar: true})
-	if err != nil {
+// A store without a durable log can lose the removal of a block in a crash. An
+// older version never removes one. Neither may leave wrong totals.
+func TestTotals_StaleBlockWithoutDurableLog(t *testing.T) {
+	opts := TraceStoreOptions{DisableColumnar: true}
+	dir, start := t.TempDir(), time.Now().Add(-30*time.Hour).UnixNano()
+	ts := openTotalsStore(t, dir, opts)
+	mustWrite(t, ts, SpanRecord{TraceID: "t", SpanID: "counted", StartNs: start})
+	buildAllTotals(t, ts)
+	if !hasTotalsBlock(t, ts, start) {
+		t.Fatal("no block was built")
+	}
+	ts.totals.col.Store(nil) // the next write removes no block
+	mustWrite(t, ts, SpanRecord{TraceID: "t", SpanID: "missed", StartNs: start})
+	if err := ts.Close(); err != nil {
 		t.Fatal(err)
 	}
-	defer ts.Close()
-	ts.StartTotals()
-	mustWrite(t, ts, SpanRecord{TraceID: "t", SpanID: "s", StartNs: time.Now().UnixNano()})
-	got, err := ts.ComputeRollups(context.Background(), RollupQuery{})
-	if err != nil || got.ExecutionPath != ExecutionPathRowScan || got.TotalSpans != 1 || !got.Complete {
-		t.Fatalf("got %+v, %v", got, err)
+
+	ts = openTotalsStore(t, dir, opts)
+	for _, state := range []string{"after reopen", "after the rebuild"} {
+		if got := hourlyRollups(t, ts, RollupQuery{SinceNs: start - hourNs}); got.TotalSpans != 2 || !got.Complete {
+			t.Fatalf("%s: %d spans, complete=%v, want 2 and true", state, got.TotalSpans, got.Complete)
+		}
+		buildAllTotals(t, ts)
 	}
 }
 

@@ -61,9 +61,11 @@ Totals of long windows come from one stored block per UTC hour, plus a scan of t
 
 **Rule:** a block exists only if none of the spans it counted has changed since. Span writes and `Prune` first remove the blocks that count an affected span and then change the spans, under the same write lock. If the block cannot be removed, the write fails. Stripping payloads removes a block only if it changes an error group, which happens for encrypted error messages.
 
-**When it is used:** the store must use the durable command-log profile, and `TraceStore.StartTotals` must have been called, which the multi-repo daemon does. Other stores answer from the spans as before. So do queries with a `session_id`, tenant scopes under engine RLS, and queries whose newest hour alone has more than 20,000 spans without a block.
+**When it is used:** `TraceStore.StartTotals` must have been called, which the multi-repo daemon does. Other stores answer from the spans as before. So do queries with a `session_id`, tenant scopes under engine RLS, and queries whose newest hour alone has more than 20,000 spans without a block.
 
 **Builder:** one goroutine per store. It builds an hour 2 minutes after it ends, and again soon after its block was removed. The block of the current hour grows every 5 minutes. Older hours without a block are filled in from newest to oldest, back to the oldest span or the metadata TTL, with a pause after each hour. No progress is stored: an hour without a marker still has to be built.
+
+**Without a durable log** (`no_wal_fast`), a crash can lose the removal of a block. Such a store therefore drops `trace_totals` each time it opens, and the builder fills it again. Until then, `complete` is false for long windows.
 
 **Collection:** `template-v1`, no secondary indexes. `m:<hour>` holds `v`, `hour` and `until`; `h:<hour>` also holds `spans` and `data`. `<hour>` is `start_ns` divided by one hour, with 10 digits. `until` is the exclusive end of the counted start times. A block with another version `v` is ignored and built again.
 
@@ -89,7 +91,7 @@ Blocks hold no error text. The `sample_message` of a group is read from its newe
 
 Each point has the start of its step `t`, `spans`, `traces`, `error_spans`, the five token counts, `cost_usd`, `cost_estimated` (left out when false), `latency_samples` and the two percentiles. `traces` is the number of distinct traces in that step and series. One trace can be in several, so these numbers cannot be added up. A covered step without spans has zeros. Steps outside the covered period are left out.
 
-**Going back to a version without this collection:** that version does not remove blocks. Delete `trace_totals` before using a newer version again, or old totals can be wrong.
+**Going back to a version without this collection:** that version does not remove blocks. Delete `trace_totals` before using a newer version again, or old totals can be wrong. A store without a durable log does this by itself.
 
 ## Two-Tier TTL Pruning & TreeDB Self-Maintenance
 

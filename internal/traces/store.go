@@ -111,13 +111,17 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 		_ = ts.Close()
 		return nil, err
 	}
-	// Removing a block and then changing its spans is only safe across a crash
-	// when both go through one ordered log.
-	if profile == treedb.ProfileCommandWALDurable {
-		if err := ts.openTotals(); err != nil {
+	// Without one ordered log, a crash can keep a block and lose the removal that
+	// a changed span caused. So such a store builds its blocks again.
+	if profile != treedb.ProfileCommandWALDurable {
+		if _, err := mgr.DropCollection(ColTotals); err != nil {
 			_ = ts.Close()
-			return nil, err
+			return nil, fmt.Errorf("traces: drop collection %q: %w", ColTotals, err)
 		}
+	}
+	if err := ts.openTotals(); err != nil {
+		_ = ts.Close()
+		return nil, err
 	}
 	return ts, nil
 }
