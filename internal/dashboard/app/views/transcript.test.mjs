@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { diffLineKind, looksLikeDiff, plainText, renderInline, renderRich, safeLink } from './rich-text.js';
 import { flattenSpanTree } from './trace-rows.js';
-import { firstWindow, missingText, moveWindow, shownSteps, stepParts, stepText, transcriptSteps } from './transcript.js';
+import { MAX_INNER_STEPS, firstWindow, missingText, moveWindow, shownSteps, stepParts, stepText, transcriptSteps } from './transcript.js';
 
 // Builds plain objects, so a test sees exactly which elements and attributes are made.
 const el = (tag, attrs, ...children) => ({ tag, attrs: attrs || {}, children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) });
@@ -80,6 +80,17 @@ test('steps keep their order, and work inside a tool is grouped under it', () =>
   assert.deepEqual(shownSteps(steps, win, new Set(['t'])).map((s) => s.id), ['a', 't', 'sub', 'subtool', 't2']);
   assert.deepEqual(firstWindow(steps, 'subtool'), { start: 2, end: 6 });
   assert.deepEqual(firstWindow(steps, 'gone'), { start: 0, end: 6 });
+});
+
+test('a long subagent call is paged like the transcript itself', () => {
+  const tool = { id: 't', span: { span_id: 't', tool_name: 'Task', op_name: 'execute_tool' }, parent: -1, index: 0, end: 1001, label: '' };
+  const inner = Array.from({ length: 1000 }, (_, i) => ({ id: `s${i}`, span: { span_id: `s${i}`, op_name: 'chat' }, parent: 0, index: i + 1, end: i + 2, label: '' }));
+  const { steps } = transcriptSteps([tool, ...inner]);
+  const shown = () => shownSteps(steps, { start: 0, end: 1 }, new Set(['t'])).length;
+  assert.equal(shown(), 21);
+  for (let i = 0; i < 60; i += 1) steps[0].win = moveWindow(steps[0].win, 1000, 'later', MAX_INNER_STEPS);
+  assert.equal(shown(), 61);
+  assert.equal(steps[0].win.end, 1000, 'every step can be reached');
 });
 
 test('paging covers every step and never draws more than 200', () => {

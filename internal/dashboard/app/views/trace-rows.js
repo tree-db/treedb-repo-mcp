@@ -25,7 +25,7 @@ export function flattenSpanTree(roots) {
       visited.add(id);
     }
     const index = rows.length;
-    const row = { id, span, label: node.label || '', decision: node.decision || '', depth, parent, index, hasPayload: Boolean(node.has_payload) };
+    const row = { id, span, label: node.label || '', decision: node.decision || '', depth, parent, index, hasPayload: Boolean(node.has_payload), mergedIds: Array.isArray(node.merged_span_ids) ? node.merged_span_ids.map(String) : [] };
     rows.push(row);
     number((Array.isArray(node.children) ? node.children : []).map((c) => walk(c, depth + 1, index)).filter(Boolean));
     row.end = rows.length;
@@ -33,6 +33,12 @@ export function flattenSpanTree(roots) {
   };
   number((Array.isArray(roots) ? roots : []).map((r) => walk(r, 0, -1)).filter(Boolean));
   return rows;
+}
+
+// The row that shows a span. A row can stand for two stored events, and links to either must work.
+export function rowIdFor(rows, spanId) {
+  if (!spanId || rows.some((r) => r.id === spanId)) return spanId;
+  return rows.find((r) => r.mergedIds.includes(spanId))?.id || spanId;
 }
 
 export const hasChildren = (row) => row.end > row.index + 1;

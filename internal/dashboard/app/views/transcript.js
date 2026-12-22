@@ -8,6 +8,7 @@ import { looksLikeDiff, plainText, renderDiff, renderRich } from './rich-text.js
 
 export const STEP_PAGE = 20;
 const MAX_STEPS = 200; // drawn at once
+export const MAX_INNER_STEPS = 60; // drawn at once inside one tool call
 const CLIP = 6000;
 
 const ROLE_NAMES = { user: 'User', agent: 'Agent', tool: 'Tool', result: 'Tool output', system: 'System', error: 'Error' };
@@ -23,7 +24,7 @@ export function stepRole({ span, label }) {
 }
 
 // Steps in order. Work a tool started, such as a subagent, goes in that tool's
-// inner list. skipped counts spans that are not part of the conversation.
+// inner list, which has its own window. skipped counts spans that are not part of the conversation.
 export function transcriptSteps(rows) {
   const steps = [];
   const owner = new Map(); // row index -> the tool step it is inside
@@ -41,6 +42,7 @@ export function transcriptSteps(rows) {
     (inside ? inside.inner : steps).push(step);
     if (inside || role === 'tool') owner.set(row.index, inside || step);
   }
+  for (const step of steps) step.win = firstWindow(step.inner, '');
   return { steps, skipped };
 }
 
@@ -50,20 +52,20 @@ export function firstWindow(steps, id) {
   return { start: at, end: Math.min(steps.length, at + STEP_PAGE) };
 }
 
-export function moveWindow({ start, end }, count, move) {
+export function moveWindow({ start, end }, count, move, max = MAX_STEPS) {
   if (move === 'first') return { start: 0, end: Math.min(count, STEP_PAGE) };
   if (move === 'last') return { start: Math.max(0, count - STEP_PAGE), end: count };
   if (move === 'earlier') {
     const next = Math.max(0, start - STEP_PAGE);
-    return { start: next, end: Math.min(end, next + MAX_STEPS) };
+    return { start: next, end: Math.min(end, next + max) };
   }
   const next = Math.min(count, end + STEP_PAGE);
-  return { start: Math.max(start, next - MAX_STEPS), end: next };
+  return { start: Math.max(start, next - max), end: next };
 }
 
 // Steps on screen, with those inside opened tools.
 export function shownSteps(steps, win, open) {
-  return steps.slice(win.start, win.end).flatMap((s) => (open.has(s.id) ? [s, ...s.inner] : [s]));
+  return steps.slice(win.start, win.end).flatMap((s) => (open.has(s.id) ? [s, ...s.inner.slice(s.win.start, s.win.end)] : [s]));
 }
 
 // Claude Code repeats its event name as the text of the event. That is not content.
@@ -190,9 +192,28 @@ function renderStep(ctx, step, model) {
       ? el('div', { class: 'step-inner' },
         el('button', { type: 'button', class: 'btn btn-ghost btn-sm', 'aria-expanded': String(open), dataset: { stepToggle: step.id } },
           `${open ? 'Hide' : 'Show'} ${step.inner.length} step${step.inner.length === 1 ? '' : 's'} inside this call`),
-        open ? el('ol', { class: 'transcript' }, step.inner.map((s) => renderStep(ctx, s, model))) : null)
+        open ? renderSteps(ctx, step.inner, step.win, model, `|${step.id}`) : null)
       : null,
   );
+}
+
+// A window of steps with its paging buttons. owner names the tool call the steps are inside.
+function renderSteps(ctx, steps, win, model, owner = '') {
+  const { el } = ctx.ui;
+  const mover = (move, text) => el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { stepMove: move + owner } }, text);
+  const count = !owner || steps.length > win.end - win.start;
+  const bar = (top) => el('div', { class: 'waterfall-summary' },
+    top ? el('span', { class: 'muted text-xs tabular', role: 'status' }, `Steps ${win.start + 1}–${win.end} of ${steps.length}`) : null,
+    top && win.start > 0 ? [mover('first', 'First'), mover('earlier', 'Show earlier')] : null,
+    !top && win.end < steps.length ? mover('later', 'Show more') : null,
+    win.end < steps.length ? mover('last', 'Latest') : null,
+    top && !owner && model.skipped > 0 ? el('span', { class: 'muted text-xs' }, `${model.skipped} client event${model.skipped === 1 ? ' is' : 's are'} only in the timeline.`) : null,
+  );
+  return [
+    count ? bar(true) : null,
+    el('ol', { class: 'transcript', start: win.start + 1 }, steps.slice(win.start, win.end).map((s) => renderStep(ctx, s, model))),
+    count ? bar(false) : null,
+  ];
 }
 
 // model: { steps, skipped, win, texts, open, full, selectedId, onRetry }
@@ -202,17 +223,5 @@ export function renderTranscript(ctx, model) {
   if (steps.length === 0) {
     return emptyState('No prompts, replies or tool calls in this trace', 'It holds only client internals. The timeline shows them.');
   }
-  const mover = (move, text) => el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { stepMove: move } }, text);
-  const bar = (top) => el('div', { class: 'waterfall-summary' },
-    top ? el('span', { class: 'muted text-xs tabular', role: 'status' }, `Steps ${win.start + 1}–${win.end} of ${steps.length}`) : null,
-    top && win.start > 0 ? [mover('first', 'First'), mover('earlier', 'Show earlier')] : null,
-    !top && win.end < steps.length ? mover('later', 'Show more') : null,
-    win.end < steps.length ? mover('last', 'Latest') : null,
-    top && model.skipped > 0 ? el('span', { class: 'muted text-xs' }, `${model.skipped} client event${model.skipped === 1 ? ' is' : 's are'} only in the timeline.`) : null,
-  );
-  return el('div', { class: 'transcript-pane' },
-    bar(true),
-    el('ol', { class: 'transcript', start: win.start + 1 }, steps.slice(win.start, win.end).map((s) => renderStep(ctx, s, model))),
-    bar(false),
-  );
+  return el('div', { class: 'transcript-pane' }, renderSteps(ctx, steps, win, model));
 }
