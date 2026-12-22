@@ -2256,6 +2256,7 @@ func (h *Handler) collectMemories(
 	}
 
 	results := make([][]memory.MemoryView, len(targets))
+	partial := make([]bool, len(targets))
 	opts := memory.RecallOptions{
 		Query:              strings.TrimSpace(query),
 		Mode:               "lexical",
@@ -2268,7 +2269,7 @@ func (h *Handler) collectMemories(
 	if len(targets) <= 1 {
 		for i, t := range targets {
 			if rec, err := t.svc.Recall(ctx, opts); err == nil {
-				results[i] = rec.Memories
+				results[i], partial[i] = rec.Memories, rec.TextWindowFull
 			}
 		}
 	} else {
@@ -2279,7 +2280,7 @@ func (h *Handler) collectMemories(
 			go func() {
 				defer wg.Done()
 				if rec, err := t.svc.Recall(ctx, opts); err == nil {
-					results[i] = rec.Memories
+					results[i], partial[i] = rec.Memories, rec.TextWindowFull
 				}
 			}()
 		}
@@ -2289,7 +2290,7 @@ func (h *Handler) collectMemories(
 	var all []memory.MemoryView
 	var sum memorySummary
 	for i, t := range targets {
-		if len(results[i]) >= memoryRecallPerStore {
+		if partial[i] || len(results[i]) >= memoryRecallPerStore {
 			sum.Truncated = true
 		}
 		for _, mv := range results[i] {

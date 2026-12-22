@@ -39,10 +39,10 @@ func TestMemoryListReportsStoreCap(t *testing.T) {
 			}
 		}
 	}
-	list := func() memorySummary {
+	list := func(query string) memorySummary {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/memories?limit=200", nil))
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/memories?limit=200"+query, nil))
 		var resp struct {
 			Summary memorySummary `json:"summary"`
 		}
@@ -53,11 +53,21 @@ func TestMemoryListReportsStoreCap(t *testing.T) {
 	}
 
 	add(0, 5)
-	if got := list(); got.Total != 5 || got.Truncated {
+	if got := list("&q=engine"); got.Total != 5 || got.Truncated {
+		t.Fatalf("5 text matches: %+v, want total 5 and not truncated", got)
+	}
+	if got := list(""); got.Total != 5 || got.Truncated {
 		t.Fatalf("5 memories: %+v, want total 5 and not truncated", got)
 	}
 	add(5, memoryRecallPerStore+1)
-	if got := list(); got.Total != memoryRecallPerStore || !got.Truncated {
+	if got := list(""); got.Total != memoryRecallPerStore || !got.Truncated {
 		t.Fatalf("over the cap: %+v, want total %d and truncated", got, memoryRecallPerStore)
+	}
+
+	// Every text match is unverified, so the filter leaves none. The search still
+	// stopped at its candidate window, so the empty count is not exact.
+	add(memoryRecallPerStore+1, 3*memoryRecallPerStore+1)
+	if got := list("&q=engine&verification=pr_merged"); got.Total != 0 || !got.Truncated {
+		t.Fatalf("filtered text search: %+v, want total 0 and truncated", got)
 	}
 }
