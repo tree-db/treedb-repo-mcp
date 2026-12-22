@@ -20,6 +20,7 @@ import (
 	"github.com/buger/jsonparser"
 	"github.com/tree-db/compress/gzip"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/alerts"
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
 	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
@@ -92,6 +93,8 @@ type Handler struct {
 	slowLogf             func(string, ...any)
 
 	overviewCache overviewSWRStore
+
+	alerts *alerts.Manager // nil without an [alerts] section
 }
 
 const defaultSlowHTTPThreshold = 500 * time.Millisecond
@@ -1031,6 +1034,9 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleTraceTimeseries(w, r)
 
+	case "/api/alerts":
+		h.handleAlerts(w, r, "")
+
 	case "/api/issues":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1039,6 +1045,10 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 		h.handleListIssues(w, r)
 
 	default:
+		if action, ok := strings.CutPrefix(r.URL.Path, "/api/alerts/"); ok {
+			h.handleAlerts(w, r, action)
+			return
+		}
 		if fingerprint, ok := strings.CutPrefix(r.URL.Path, "/api/issues/"); ok {
 			h.handleIssue(w, r, fingerprint)
 			return

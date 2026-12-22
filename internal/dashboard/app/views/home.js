@@ -163,7 +163,7 @@ export function link(ctx, to, attrs, ...children) {
 }
 
 // Replaces a list only when it changed, so that a refresh does not take the focus.
-function replaceIfNew(box, data, draw) {
+export function replaceIfNew(box, data, draw) {
   const key = JSON.stringify(data);
   if (box.dataset.key === key) return;
   box.dataset.key = key;

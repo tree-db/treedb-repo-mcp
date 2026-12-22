@@ -1,11 +1,12 @@
-export const VALID_VIEWS = ['home', 'agents', 'runs', 'compute', 'messages', 'knowledge', 'repos', 'telemetry', 'issues'];
-export const STANDALONE_HIDDEN_VIEWS = new Set(['home', 'repos', 'telemetry', 'issues']);
+export const VALID_VIEWS = ['home', 'agents', 'runs', 'compute', 'messages', 'knowledge', 'repos', 'telemetry', 'issues', 'settings'];
+export const STANDALONE_HIDDEN_VIEWS = new Set(['home', 'repos', 'telemetry', 'issues', 'settings']);
 const VIEW_HEADINGS = {
   home: 'Overview',
   agents: 'Agents',
   runs: 'Runs',
   traces: 'Traces',
   issues: 'Errors',
+  settings: 'Settings',
   compute: 'Compute & Leases',
   messages: 'Messages',
   knowledge: 'Knowledge',
