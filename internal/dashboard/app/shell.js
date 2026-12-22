@@ -75,6 +75,7 @@ function initShell() {
   let lastElapsedMs = 0;
   let refreshPhase = 'idle';
   let viewLoaded = false;
+  let anchorPending = true;
   let manualFreshPending = false;
   let editPauseDepth = 0;
   let syncedState = null;
@@ -238,7 +239,7 @@ function initShell() {
     const activity = overview.activity || {};
     const staleLeases = Number(leases.stale_count || 0);
     const model = headerModel(overview, store.getState().view);
-    const openAlert = () => store.navigate('repos', { subview: 'storage', anchor: 'storageHygieneSection' });
+    const openAlert = () => navigate('repos', { subview: 'storage', anchor: 'storageHygieneSection' });
 
     if (headerHealthPill) {
       const { pill } = model;
@@ -252,7 +253,7 @@ function initShell() {
         headerHealthPill.onclick = (ev) => {
           if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
           ev.preventDefault();
-          store.navigate(dest.view, { subview: dest.subview, anchor: dest.anchor });
+          navigate(dest.view, { subview: dest.subview, anchor: dest.anchor });
         };
       }
     }
@@ -343,7 +344,7 @@ function initShell() {
           onClick: (ev) => {
             if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
             ev.preventDefault();
-            store.navigate(k.view, { subview: k.subview || '', anchor: k.anchor || '', params: k.params || {} });
+            navigate(k.view, { subview: k.subview || '', anchor: k.anchor || '', params: k.params || {} });
           },
         },
           el('span', { class: 'kpi-label' }, k.label),
@@ -384,12 +385,28 @@ function initShell() {
         emitToast,
         setSearchSummary,
         setSubview: (sub) => store.setSubview(sub),
-        navigate: (v, opts) => store.navigate(v, opts),
+        navigate,
         setTraceParams: (traceId, patch) => store.setTraceParams(traceId, patch),
         refreshOverview: () => refreshOverview(activeController?.signal),
         pauseAutoRefreshWhileEditing,
       },
     };
+  }
+
+  // Go to the section that the address names, once. A later refresh must not pull
+  // the page back to it.
+  function scrollToAnchor() {
+    const { view, anchor } = store.getState();
+    const target = anchorPending && anchor && activeModule?.id === view && document.getElementById(anchor);
+    if (!target) return;
+    anchorPending = false;
+    target.scrollIntoView({ block: 'start' });
+  }
+
+  function navigate(view, opts) {
+    anchorPending = true;
+    store.navigate(view, opts);
+    scrollToAnchor();
   }
 
   async function activateAndRefresh(isViewChange = false) {
@@ -442,11 +459,8 @@ function initShell() {
       refreshPhase = 'idle';
       updateSyncLabel();
 
-      const anchor = store.getState().anchor;
-      if (anchor) {
-        const target = document.getElementById(anchor);
-        if (target) target.scrollIntoView({ block: 'start' });
-      }
+      scrollToAnchor();
+      anchorPending = false;
     } catch (err) {
       if (controller.signal.aborted) return;
       refreshPhase = 'error';
@@ -483,6 +497,10 @@ function initShell() {
 
   store.subscribe((st, changed) => {
     syncChromeFromState(st, changed);
+    if ('anchor' in changed) {
+      anchorPending = true;
+      scrollToAnchor();
+    }
     if ('spanParam' in changed && activeModule?.id === st.view && activeModule.onSpanChange) {
       // The open trace already holds every span, so nothing needs to be fetched.
       activeModule.onSpanChange(buildCtx());
