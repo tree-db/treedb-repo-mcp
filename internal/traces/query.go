@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -432,10 +433,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	if limit > MaxTraceLimit {
 		limit = MaxTraceLimit
 	}
-	offset := q.Offset
-	if offset < 0 {
-		offset = 0
-	}
+	offset := min(max(q.Offset, 0), math.MaxInt32) // offset + limit must not overflow
 	maxScan := q.MaxScanSpans
 	qLow := strings.ToLower(strings.TrimSpace(q.Query))
 	if maxScan <= 0 {

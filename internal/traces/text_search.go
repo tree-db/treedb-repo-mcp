@@ -124,6 +124,12 @@ func (s *TraceStore) searchIndexedSpans(ctx context.Context, rawQuery string, f 
 		return matched, 0, true, nil
 	}
 
+	if cs := f.scope; cs != nil && (len(cs.allowedRepos) > 0 || len(cs.aclGroups) > 0 || (cs.tenantID != "" && !s.opts.EnableEngineRLS)) {
+		// The index cannot leave out spans this caller may not see. They would
+		// decide how far a sliced search gets, and the caller is told that.
+		return 0, 0, false, nil
+	}
+
 	// The word is common, or the query has no searchable word. In the second case
 	// every slice fails too, and the caller falls back.
 	newest := f.untilNs

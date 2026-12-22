@@ -2726,6 +2726,10 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if err != nil {
 			return errToolResult("invalid since for search_traces: " + err.Error())
 		}
+		untilNs, err := parseTraceSinceNs(params.Until)
+		if err != nil {
+			return errToolResult("invalid until for search_traces: " + err.Error())
+		}
 		res, err := ts.ListTraces(ctx, traces.ListTracesQuery{
 			AgentID:   params.AgentID,
 			SessionID: params.SessionID,
@@ -2736,7 +2740,10 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			Status:    params.Status,
 			Query:     params.Q,
 			SinceNs:   sinceNs,
+			UntilNs:   untilNs,
 			Limit:     limit,
+
+			AfterTraceID: strings.TrimSpace(params.After),
 		})
 		if err != nil {
 			return errToolResult("search_traces failed: " + err.Error())
@@ -5022,6 +5029,8 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"status":     map[string]any{"type": "string", "enum": []string{"ok", "error"}},
 					"q":          map[string]any{"type": "string"},
 					"since":      map[string]any{"type": "string", "description": "RFC3339 or relative duration (e.g. 1h, 24h, 7d)."},
+					"until":      map[string]any{"type": "string", "description": "Like since. For older matches, pass search.older_until."},
+					"after":      map[string]any{"type": "string", "description": "search.older_after, with until."},
 					"limit":      map[string]any{"type": "integer", "description": "Default 20, max 100."},
 				},
 			},

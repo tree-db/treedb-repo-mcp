@@ -3,6 +3,7 @@ package traces
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -90,13 +91,17 @@ func TestListTraces_TextSearchCoversAllTime(t *testing.T) {
 
 	// Another tenant's word is common, but this caller learns nothing from it.
 	scoped, err := ts.ListTraces(ctx, ListTracesQuery{Query: "othertenant", Scope: &SecurityContext{TenantID: "tenant-a"}, Snippets: true})
-	if err != nil || len(scoped.Traces) != 0 || scoped.TotalTraces != 0 || scoped.ScannedSpans != 0 {
+	if err != nil || len(scoped.Traces) != 0 || scoped.TotalTraces != 0 || scoped.ScannedSpans != 0 ||
+		scoped.Search.Indexed || scoped.Search.SinceNs != 0 || scoped.Search.OlderUntil != "" {
 		t.Fatalf("scoped search: %+v err=%v", scoped, err)
 	}
 	// Payload text is neither searched nor quoted for a redacted caller.
 	redacted, err := ts.ListTraces(ctx, ListTracesQuery{Query: "commonword", Scope: &SecurityContext{RedactPayloads: true}, Snippets: true})
 	if err != nil || len(redacted.Traces) != 0 || redacted.Search.Indexed {
 		t.Fatalf("redacted search: %+v err=%v", redacted, err)
+	}
+	if res, err := ts.ListTraces(ctx, ListTracesQuery{Query: "commonword", Offset: math.MaxInt}); err != nil || len(res.Traces) != 0 {
+		t.Fatalf("a huge offset is past the end: %d traces err=%v", len(res.Traces), err)
 	}
 	// Nothing matches: the answer says what was read.
 	none, err := ts.ListTraces(ctx, ListTracesQuery{Query: "nosuchword"})
