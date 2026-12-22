@@ -10,6 +10,8 @@ import (
 	"treedb.dev/collections"
 )
 
+func everyRun(string) bool { return true }
+
 func TestRunRatings(t *testing.T) {
 	svc, cleanup := openTestCoord(t)
 	defer cleanup()
@@ -18,7 +20,7 @@ func TestRunRatings(t *testing.T) {
 	const key = "session:11111111-aaaa-bbbb-cccc-000000000001"
 	get := func() (RunRating, int) {
 		t.Helper()
-		all, err := svc.RunRatings()
+		all, err := svc.RunRatings(everyRun)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -75,6 +77,10 @@ func TestRunRatings(t *testing.T) {
 		t.Errorf("a refused save must not change anything: %+v", r)
 	}
 
+	if some, err := svc.RunRatings(func(k string) bool { return k != key }); err != nil || len(some) != 0 {
+		t.Errorf("only the ratings that were asked for: %v %v", some, err)
+	}
+
 	// A read-only service shows ratings and refuses new ones.
 	if err := svc.manager.FlushAll(); err != nil {
 		t.Fatal(err)
@@ -83,7 +89,7 @@ func TestRunRatings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if all, err := ro.RunRatings(); err != nil || all[key].Note != "second" {
+	if all, err := ro.RunRatings(everyRun); err != nil || all[key].Note != "second" {
 		t.Errorf("read-only: %+v %v", all, err)
 	}
 	if _, err := ro.SaveRunRating(RunRating{Key: key, Rating: "good"}, false); err == nil || !strings.Contains(err.Error(), "read-only") {
@@ -105,7 +111,7 @@ func TestRunRatings_ReadOnlyWithoutCollection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if all, err := ro.RunRatings(); err != nil || len(all) != 0 {
+	if all, err := ro.RunRatings(everyRun); err != nil || len(all) != 0 {
 		t.Errorf("%v %v", all, err)
 	}
 	if _, err := svc.manager.OpenCollection(ColRunRatings); !errors.Is(err, collections.ErrCollectionNotFound) {
