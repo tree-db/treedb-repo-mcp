@@ -183,8 +183,9 @@ func (h *Handler) readRunSources(r *http.Request, scope *traces.SecurityContext,
 			wg.Go(func() {
 				// All of them: an older record still tells whose a newer trace is.
 				src.agents = svc.SessionPresences(ctx, allowRepo)
-				oldest := time.Now().Add(-coord.MaxMessageTTLSec * time.Second) // older records are not read
-				covered(&src.states[0], nil, since.Before(oldest.Add(-time.Hour)), oldest)
+				// Older records are not read. A period of 30 days starts a moment before that.
+				oldest := time.Now().Add(-coord.MaxMessageTTLSec * time.Second)
+				covered(&src.states[0], nil, since.Before(oldest.Add(-time.Minute)), oldest)
 			})
 		}
 	}

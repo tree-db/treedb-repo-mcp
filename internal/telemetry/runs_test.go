@@ -54,6 +54,7 @@ func TestListRunCalls(t *testing.T) {
 		EventRecord{Tool: "a", SessionID: "real-a", AgentID: "two", Repo: "example/two", Model: "m", ClientName: "c", IsError: true, CreatedAt: 200},
 		EventRecord{Tool: "register_turn", SessionID: "real-a", Repo: "example/one", CreatedAt: 300},
 		EventRecord{Tool: "compute_lease", SessionID: "real-a", ArgsSanitized: `{"action":"heartbeat"}`, CreatedAt: 310},
+		EventRecord{Tool: "agent_lease", SessionID: "real-a", ArgsSanitized: `{"action": " Renew "}`, CreatedAt: 320},
 		EventRecord{Tool: "a", SessionID: "default", TransportSessionID: "T-1", Repo: "example/one", Repos: []string{"example/two"}, CreatedAt: 400},
 		EventRecord{Tool: "a", SessionID: "default", CreatedAt: 500},
 		EventRecord{Tool: "a", SessionID: "real-late", CreatedAt: 1001},
@@ -63,7 +64,7 @@ func TestListRunCalls(t *testing.T) {
 		t.Fatalf("%+v", res)
 	}
 	a := runs["real-a"]
-	if a.Calls != 4 || a.Errors != 1 || a.FirstAt != 100 || a.LastAt != 200 {
+	if a.Calls != 5 || a.Errors != 1 || a.FirstAt != 100 || a.LastAt != 200 {
 		t.Errorf("presence calls count but are no activity: %+v", a)
 	}
 	if fmt.Sprint(a.AgentIDs, a.Repos, a.Models, a.Clients) != "[two one] [example/one example/two] [m] [c]" {

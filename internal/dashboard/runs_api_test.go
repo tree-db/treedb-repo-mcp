@@ -146,6 +146,12 @@ func TestHandleListRuns(t *testing.T) {
 		t.Errorf("limit %d", capped.Limit)
 	}
 
+	if long, _ := getRuns(t, h, "?window=30d"); long.Sources[0].State != "complete" {
+		t.Errorf("30 days are kept: %+v", long.Sources)
+	}
+	if long, _ := getRuns(t, h, "?since="+fmt.Sprint(now.Add(-30*24*time.Hour-15*time.Minute).Unix())); long.Sources[0].State != "partial" {
+		t.Errorf("a little more than 30 days: %+v", long.Sources)
+	}
 	if long, _ := getRuns(t, h, "?since="+fmt.Sprint(now.Add(-60*24*time.Hour).Unix())); !long.TotalPartial || long.Sources[0].State != "partial" || long.Sources[0].CompleteSince == "" {
 		t.Errorf("agents seen more than 30 days ago are not read: %+v", long.Sources)
 	}

@@ -107,6 +107,23 @@ func TestListRunSpans_JoinsBySession(t *testing.T) {
 	}
 }
 
+// Spans without a session join their run late, but can be the newest ones.
+func TestListRunSpans_NewestTraceAndTitle(t *testing.T) {
+	const sec = int64(time.Second)
+	for _, looseAt := range []int64{200, 50} {
+		ts := openRunStore(t,
+			SpanRecord{TraceID: "a", SessionID: "real-a", OpName: "chat", StartNs: 100 * sec},
+			SpanRecord{TraceID: "a", OpName: "Report A", StartNs: looseAt * sec},
+			SpanRecord{TraceID: "b", SessionID: "real-a", OpName: "Report B", StartNs: 150 * sec},
+		)
+		want := map[int64]string{200: "a Report A", 50: "b Report B"}[looseAt]
+		runs, _ := listRuns(t, ts, RunSpansQuery{})
+		if a := runs["real-a"]; len(runs) != 1 || a.Traces != 2 || a.TraceID+" "+a.RootOpName != want {
+			t.Errorf("loose span at %d: %+v", looseAt, runs)
+		}
+	}
+}
+
 func TestListRunSpans_WindowLimitAndScope(t *testing.T) {
 	spans := make([]SpanRecord, 10)
 	for i := range spans {

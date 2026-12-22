@@ -1735,6 +1735,22 @@ test('P50 and P95 show a dash when no span has a duration', async () => {
   }
 });
 
+test('a session link shows its calls when the list fails', async () => {
+  const { ctx } = makeCtx({
+    state: { subview: 'sessions', params: { session_id: 'linked-1' } },
+    responder: (path) => {
+      if (path.startsWith('/api/sessions/calls')) return { calls: [{ id: 'c1', tool: 'search_code' }] };
+      throw new Error('list is broken');
+    },
+  });
+  telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  const text = ctx.root.textContent;
+  assert.ok(text.includes('search_code'), text);
+  assert.ok(text.includes('list is broken'));
+  telemetryView.unmount(ctx);
+});
+
 test('a session link opens its calls above the list, once', async () => {
   const { ctx, calls } = makeCtx({
     state: { subview: 'sessions', params: { session_id: 'linked-1' } },

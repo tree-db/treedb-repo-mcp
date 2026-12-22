@@ -1092,7 +1092,9 @@ function renderSessionsTab(ctx) {
 
   if (st.sessionsError && !hasSessForScope) {
     ctx.ui.setSearchSummary(0, null);
-    clearAndAppend(st.bodyEl, errorState(st.sessionsError, () => void loadSessions(ctx)));
+    // The calls of a linked session do not need the list.
+    const linked = st.activeSessionId === st.linkedSessionId ? renderSessionDrawer(ctx) : null;
+    clearAndAppend(st.bodyEl, [linked, errorState(st.sessionsError, () => void loadSessions(ctx))]);
     return;
   }
   if (st.sessionsError && hasSessForScope) {
