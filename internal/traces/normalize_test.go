@@ -2,6 +2,7 @@ package traces
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -79,6 +80,17 @@ func TestNormalizeRequestAttributeWins(t *testing.T) {
 		attrs, ok := readPriceAttrs(rec.AttributesJSON)
 		if !ok || attrs.tier != "priority" || attrs.speed != "fast" {
 			t.Errorf("%s: got %+v, want the request's tier and the resource's speed", rec.SpanID, attrs)
+		}
+	}
+}
+
+func TestNormalizeKeepsAttributesBesideNaN(t *testing.T) {
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		rec, ok := normalizeSpan(otlpResourceMeta{}, nil, otlpSpan{TraceID: "abcdef0123456789abcdef0123456789", SpanID: "1111222233334444", StartNs: 1, Attrs: []otlpAttr{
+			{Key: "score", Kind: otlpValDouble, FltVal: v}, {Key: "service_tier", Kind: otlpValString, StrVal: "priority"},
+		}})
+		if attrs, read := readPriceAttrs(rec.AttributesJSON); !ok || !read || attrs.tier != "priority" {
+			t.Errorf("%v: attributes were lost: %q", v, rec.AttributesJSON)
 		}
 	}
 }

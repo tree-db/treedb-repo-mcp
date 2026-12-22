@@ -1,6 +1,7 @@
 package traces
 
 import (
+	"cmp"
 	"strconv"
 	"strings"
 	"time"
@@ -108,10 +109,10 @@ func estimateCost(sp *SpanRecord) (float64, bool) {
 	if !ok || strings.EqualFold(attrs.speed, "fast") {
 		return 0, false
 	}
-	switch strings.ToLower(attrs.tier) {
-	case "", "auto", "default", "standard":
+	switch strings.ToLower(cmp.Or(attrs.servedTier, attrs.tier, attrs.askedTier)) {
+	case "", "default", "standard":
 	default:
-		return 0, false
+		return 0, false // "auto" too: the client does not know which tier it got
 	}
 
 	fresh, read, written, writtenLong := sp.InputTokens, sp.CacheReadTokens, sp.CacheCreateTokens, int64(0)
@@ -128,11 +129,16 @@ func estimateCost(sp *SpanRecord) (float64, bool) {
 			written = attrs.codexCacheWrite
 		}
 		fresh -= read + written
-	case claudeClient, "agy", "pi":
+	case claudeClient, "pi":
 		// Their input count leaves cached tokens out.
+	case "agy":
+		// So does this one, but it is not known whether output includes thinking.
+		if sp.ReasoningTokens > 0 {
+			return 0, false
+		}
 	default:
-		if read+written > 0 {
-			return 0, false // it is not known whether input includes them
+		if read+written+sp.ReasoningTokens > 0 {
+			return 0, false // it is not known whether input and output include them
 		}
 	}
 	if written > 0 && price.rates.cacheWriteLong > 0 && sp.Client != "codex" {
@@ -204,6 +210,8 @@ func trimSnapshotDate(name string) string {
 // priceAttrs are the attributes that change what a request costs.
 type priceAttrs struct {
 	tier, speed      string
+	servedTier       string // from the answer; it can differ from what was asked for
+	askedTier        string
 	codexCacheWrite  int64
 	claudeLongWrite  int64
 	hasClaudeLongTTL bool
@@ -221,6 +229,10 @@ func readPriceAttrs(attributesJSON string) (priceAttrs, bool) {
 		switch string(key) {
 		case "service_tier":
 			a.tier, err = jsoncodec.String(val, dt, nil)
+		case "openai.response.service_tier", "gen_ai.openai.response.service_tier":
+			a.servedTier, err = jsoncodec.String(val, dt, nil)
+		case "openai.request.service_tier", "gen_ai.openai.request.service_tier":
+			a.askedTier, err = jsoncodec.String(val, dt, nil)
 		case "speed":
 			a.speed, err = jsoncodec.String(val, dt, nil)
 		case "cache_write_token_count":

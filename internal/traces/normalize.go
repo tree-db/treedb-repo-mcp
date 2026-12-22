@@ -92,6 +92,10 @@ func (a otlpAttr) asAny() any {
 	case otlpValInt:
 		return a.IntVal
 	case otlpValDouble:
+		if math.IsNaN(a.FltVal) || math.IsInf(a.FltVal, 0) {
+			// JSON has no such number, and one would lose all the other attributes.
+			return strconv.FormatFloat(a.FltVal, 'g', -1, 64)
+		}
 		return a.FltVal
 	case otlpValBool:
 		return a.BoolVal
