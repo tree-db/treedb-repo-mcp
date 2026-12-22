@@ -91,12 +91,13 @@ function findControl(area, { key, marks }) {
   return found.length === 1 ? found[0] : null;
 }
 
-// Whether a control is in the window and not under the page header, which scrolls
-// away on phones.
-function onScreen(node) {
-  const { top, bottom } = node.getBoundingClientRect();
+// Whether a control can be seen: inside its table's scroll area, in the window, and
+// not under the page header, which scrolls away on phones.
+function onScreen(node, area) {
+  const { top, bottom, left, right } = node.getBoundingClientRect();
+  const box = area.getBoundingClientRect();
   const header = document.querySelector('.app-header')?.getBoundingClientRect().bottom || 0;
-  return bottom > Math.max(0, header) && top < globalThis.innerHeight;
+  return bottom > Math.max(0, header) && top < globalThis.innerHeight && right > box.left && left < box.right;
 }
 
 // Views rebuild their tables on refresh. This keeps each table's sideways scroll
@@ -113,7 +114,7 @@ function keepTableAreas(container, replace) {
         left: node.scrollLeft || 0,
         focused: node === active || inside,
         control: inside ? describeControl(node, active) : null,
-        seen: inside && onScreen(active),
+        seen: inside && onScreen(active, node),
       };
     })
     .filter((a) => a.left > 0 || a.focused);
@@ -125,7 +126,7 @@ function keepTableAreas(container, replace) {
     if (!old?.focused) continue;
     const control = old.control && findControl(node, old.control);
     (control || node).focus({ preventScroll: true });
-    if (control && old.seen && !onScreen(control)) control.scrollIntoView({ block: 'nearest' });
+    if (control && old.seen && !onScreen(control, node)) control.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 }
 

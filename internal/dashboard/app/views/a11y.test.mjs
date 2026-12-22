@@ -56,7 +56,10 @@ test('a refresh keeps the focus on the same control of the same row', () => {
     closest() { return this.tagName === 'TR' ? this : this.parent?.closest(); }
     getAttribute(name) { return name === 'aria-label' && this.tagName === 'DIV' ? 'Calls' : null; }
     focus() { document.activeElement = this; }
-    getBoundingClientRect() { return { top: this.top || 0, bottom: (this.top || 0) + 20 }; }
+    getBoundingClientRect() {
+      const { top = 0, left = 0 } = this;
+      return { top, bottom: top + 20, left, right: left + (this.tagName === 'DIV' ? 300 : 40) };
+    }
     scrollIntoView() { this.revealed = true; }
   }
   const row = (id) => new Fake('TR', {}, [new Fake('BUTTON', { tool: 'search' }), new Fake('BUTTON', { toggleEvent: id }), new Fake('BUTTON')]);
@@ -98,6 +101,17 @@ test('a refresh keeps the focus on the same control of the same row', () => {
       next.children[1].children[1].top = after;
       clearAndAppend(box, next);
       assert.equal(document.activeElement.revealed, revealed, `${before} -> ${after}`);
+    }
+    // The same sideways, when a refresh changes the width of the columns.
+    header = 0;
+    for (const [before, after, revealed] of [[100, 400, true], [100, -60, true], [100, 200, undefined], [400, 500, undefined]]) {
+      clearAndAppend(box, table('a'));
+      area.children[0].children[1].left = before;
+      area.children[0].children[1].focus();
+      const next = table('a');
+      next.children[0].children[1].left = after;
+      clearAndAppend(box, next);
+      assert.equal(document.activeElement.revealed, revealed, `sideways ${before} -> ${after}`);
     }
   } finally {
     [globalThis.document, globalThis.Node, globalThis.innerHeight] = saved;
