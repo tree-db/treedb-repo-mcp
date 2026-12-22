@@ -458,3 +458,178 @@ test('shell helpers filter nav by ACL, render gates/banners, and escape HTML', (
   assert.deepEqual(changes, ['Reconnecting', null]);
   ctrl.destroy();
 });
+
+test('createPushClient validates content-type and exhausts maxRetries on repeated 200 immediate-EOF', async () => {
+  const errors = [];
+  const statuses = [];
+  const timers = [];
+  let mode = 'bad-ct';
+  let calls = 0;
+
+  const fetchImpl = async () => {
+    calls += 1;
+    if (mode === 'bad-ct') {
+      return new Response('<html>not sse</html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (mode === 'eof') {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+      });
+    }
+    const enc = new TextEncoder();
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(enc.encode('id: ok-1\ndata: hello\n\n'));
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  };
+
+  const client = createPushClient({
+    url: '/api/v2/stream',
+    fetchImpl,
+    maxRetries: 2,
+    baseBackoffMs: 10,
+    setTimeoutImpl: (fn) => {
+      timers.push(fn);
+      return timers.length - 1;
+    },
+    clearTimeoutImpl: () => {},
+    onError: (err) => errors.push(err.message),
+    onStatus: (s) => statuses.push(s),
+  });
+
+  // 1. Wrong content-type fails and exhausts maxRetries.
+  client.start();
+  await new Promise((r) => setTimeout(r, 15));
+  timers.shift()();
+  await new Promise((r) => setTimeout(r, 15));
+  timers.shift()();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(calls, 3);
+  assert.equal(client.getState().status, 'closed');
+  assert.ok(errors.every((m) => m.includes('content-type')));
+
+  // 2. Repeated 200 text/event-stream with immediate EOF does NOT reset attempt and exhausts maxRetries.
+  calls = 0;
+  errors.length = 0;
+  timers.length = 0;
+  mode = 'eof';
+  const eofClient = createPushClient({
+    url: '/api/v2/stream',
+    fetchImpl,
+    maxRetries: 2,
+    baseBackoffMs: 10,
+    setTimeoutImpl: (fn) => {
+      timers.push(fn);
+      return timers.length - 1;
+    },
+    clearTimeoutImpl: () => {},
+  });
+  eofClient.start();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(eofClient.getState().attempt, 1);
+  timers.shift()();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(eofClient.getState().attempt, 2);
+  timers.shift()();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(calls, 3);
+  assert.equal(eofClient.getState().status, 'closed');
+
+  // 3. Receiving a parsed SSE event resets attempt to 0 before scheduling reconnect.
+  calls = 0;
+  timers.length = 0;
+  mode = 'event';
+  const okClient = createPushClient({
+    url: '/api/v2/stream',
+    fetchImpl,
+    maxRetries: 1,
+    baseBackoffMs: 10,
+    setTimeoutImpl: (fn) => {
+      timers.push(fn);
+      return timers.length - 1;
+    },
+    clearTimeoutImpl: () => {},
+  });
+  okClient.start();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(okClient.getState().attempt, 1);
+  timers.shift()();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(okClient.getState().status, 'reconnecting');
+  assert.equal(okClient.getState().attempt, 1);
+  okClient.close();
+});
+
+test('createAuthClient ignores stale session checks after newer check or logout', async () => {
+  const pending = [];
+  let logoutStatus = 200;
+  const fetchImpl = (url) => {
+    if (url.endsWith('/auth/logout')) {
+      return Promise.resolve(new Response(null, { status: logoutStatus }));
+    }
+    return new Promise((resolve, reject) => {
+      pending.push({ resolve, reject });
+    });
+  };
+
+  const auth = createAuthClient({ fetchImpl });
+
+  // Start check 1 (stale) and check 2 (current).
+  const check1 = auth.loadSession();
+  const check2 = auth.loadSession();
+
+  pending[1].resolve(new Response(JSON.stringify({ user_id: 'bob', role: 'viewer', csrf_token: 'bob-csrf' }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  }));
+  await check2;
+  assert.equal(auth.getState().status, 'authenticated');
+  assert.equal(auth.getState().principal.user_id, 'bob');
+
+  // Late completion of check 1 must be ignored.
+  pending[0].resolve(new Response(JSON.stringify({ user_id: 'alice', role: 'admin', csrf_token: 'alice-csrf' }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  }));
+  await check1;
+  assert.equal(auth.getState().principal.user_id, 'bob');
+  assert.equal(auth.can('admin'), false);
+
+  // Start check 3 (in-flight during logout); logout completes first.
+  const check3 = auth.loadSession();
+  await auth.logout();
+  assert.equal(auth.getState().status, 'anonymous');
+  assert.equal(auth.getState().principal, null);
+
+  // Late completion of check 3 must not resurrect authenticated state.
+  pending[2].resolve(new Response(JSON.stringify({ user_id: 'alice', role: 'admin', csrf_token: 'stale-csrf' }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  }));
+  await check3;
+  assert.equal(auth.getState().status, 'anonymous');
+  assert.equal(auth.getState().principal, null);
+
+  // Start check 4 (in-flight during logout) and reject late; must not flip to error.
+  const check4 = auth.loadSession();
+  await auth.logout();
+  assert.equal(auth.getState().status, 'anonymous');
+  pending[3].reject(new Error('network boom'));
+  await check4;
+  assert.equal(auth.getState().status, 'anonymous');
+});

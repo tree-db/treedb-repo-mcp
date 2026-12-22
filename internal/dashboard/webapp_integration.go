@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/webapp/auth"
@@ -133,6 +135,211 @@ func isWebAppPath(p string) bool {
 		strings.HasPrefix(p, "/api/v2/rpc/")
 }
 
+// StreamSubjectForPrincipal returns a deterministic PushHub subject key for p
+// that distinguishes individual API tokens and sessions when present.
+func StreamSubjectForPrincipal(p auth.Principal) string {
+	userID := strings.TrimSpace(p.UserID)
+	if tokID := strings.TrimSpace(p.TokenID); tokID != "" {
+		if userID != "" {
+			return userID + ":token:" + tokID
+		}
+		return "token:" + tokID
+	}
+	if sessID := strings.TrimSpace(p.SessionID); sessID != "" {
+		if userID != "" {
+			return userID + ":session:" + sessID
+		}
+		return "session:" + sessID
+	}
+	return userID
+}
+
+type streamSubjectRegistry struct {
+	mu     sync.Mutex
+	byUser map[string]map[string]int
+}
+
+func newStreamSubjectRegistry() *streamSubjectRegistry {
+	return &streamSubjectRegistry{
+		byUser: make(map[string]map[string]int),
+	}
+}
+
+func (r *streamSubjectRegistry) add(userID, subject string) {
+	if r == nil || userID == "" || subject == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := r.byUser[userID]
+	if m == nil {
+		m = make(map[string]int, 1)
+		r.byUser[userID] = m
+	}
+	m[subject]++
+}
+
+func (r *streamSubjectRegistry) remove(userID, subject string) {
+	if r == nil || userID == "" || subject == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := r.byUser[userID]
+	if m == nil {
+		return
+	}
+	if count := m[subject] - 1; count <= 0 {
+		delete(m, subject)
+		if len(m) == 0 {
+			delete(r.byUser, userID)
+		}
+	} else {
+		m[subject] = count
+	}
+}
+
+func (r *streamSubjectRegistry) disconnectUser(hub *push.Hub, userID string) int {
+	if hub == nil {
+		return 0
+	}
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return 0
+	}
+	var subjects []string
+	if r != nil {
+		r.mu.Lock()
+		for subj := range r.byUser[userID] {
+			subjects = append(subjects, subj)
+		}
+		r.mu.Unlock()
+	}
+	total := hub.DisconnectSubject(userID)
+	for _, subj := range subjects {
+		if subj != userID {
+			total += hub.DisconnectSubject(subj)
+		}
+	}
+	return total
+}
+
+type revokingAuthStore struct {
+	auth.Store
+	hub      *push.Hub
+	registry *streamSubjectRegistry
+}
+
+// WrapStoreWithStreamRevocation wraps store so session/token/grant revocations
+// and user role/disabled updates disconnect matching open streams on hub.
+func WrapStoreWithStreamRevocation(store auth.Store, hub *push.Hub) auth.Store {
+	if store == nil || hub == nil {
+		return store
+	}
+	return &revokingAuthStore{Store: store, hub: hub}
+}
+
+func (s *revokingAuthStore) RevokeSession(id string, now time.Time) error {
+	var userID string
+	if sess, err := s.Store.GetSession(id); err == nil {
+		userID = sess.UserID
+	}
+	if err := s.Store.RevokeSession(id, now); err != nil {
+		return err
+	}
+	s.disconnectSession(userID, id)
+	return nil
+}
+
+func (s *revokingAuthStore) RevokeUserSessions(userID string, now time.Time) error {
+	if err := s.Store.RevokeUserSessions(userID, now); err != nil {
+		return err
+	}
+	s.registry.disconnectUser(s.hub, userID)
+	return nil
+}
+
+func (s *revokingAuthStore) RevokeAPIToken(id string, now time.Time) error {
+	var userID string
+	if tok, err := s.Store.GetAPIToken(id); err == nil {
+		userID = tok.UserID
+	}
+	if err := s.Store.RevokeAPIToken(id, now); err != nil {
+		return err
+	}
+	s.disconnectToken(userID, id)
+	return nil
+}
+
+func (s *revokingAuthStore) SetUserDisabled(id string, disabled bool) (auth.User, error) {
+	u, err := s.Store.SetUserDisabled(id, disabled)
+	if err != nil {
+		return u, err
+	}
+	if disabled {
+		s.registry.disconnectUser(s.hub, id)
+	}
+	return u, nil
+}
+
+func (s *revokingAuthStore) UpdateUserRole(id string, role auth.Role) (auth.User, error) {
+	u, err := s.Store.UpdateUserRole(id, role)
+	if err != nil {
+		return u, err
+	}
+	s.registry.disconnectUser(s.hub, id)
+	return u, nil
+}
+
+func (s *revokingAuthStore) CreateGrant(g auth.ACLGrant) (auth.ACLGrant, error) {
+	created, err := s.Store.CreateGrant(g)
+	if err != nil {
+		return created, err
+	}
+	s.registry.disconnectUser(s.hub, created.UserID)
+	return created, nil
+}
+
+func (s *revokingAuthStore) RevokeGrant(id string) error {
+	var userID string
+	if g, err := s.Store.GetGrant(id); err == nil {
+		userID = g.UserID
+	}
+	if err := s.Store.RevokeGrant(id); err != nil {
+		return err
+	}
+	s.registry.disconnectUser(s.hub, userID)
+	return nil
+}
+
+func (s *revokingAuthStore) disconnectSession(userID, sessionID string) {
+	if s.hub == nil {
+		return
+	}
+	userID = strings.TrimSpace(userID)
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID != "" {
+		if userID != "" {
+			s.hub.DisconnectSubject(userID + ":session:" + sessionID)
+		}
+		s.hub.DisconnectSubject("session:" + sessionID)
+	}
+}
+
+func (s *revokingAuthStore) disconnectToken(userID, tokenID string) {
+	if s.hub == nil {
+		return
+	}
+	userID = strings.TrimSpace(userID)
+	tokenID = strings.TrimSpace(tokenID)
+	if tokenID != "" {
+		if userID != "" {
+			s.hub.DisconnectSubject(userID + ":token:" + tokenID)
+		}
+		s.hub.DisconnectSubject("token:" + tokenID)
+	}
+}
+
 // MountWebApp registers the configured internal/webapp handlers onto mux:
 //   - /auth/* and /admin/* from internal/webapp/auth when AuthStore is configured
 //   - /api/v2/stream (RLS-filtered SSE) from internal/webapp/push when PushHub is configured
@@ -150,14 +357,27 @@ func MountWebApp(mux *http.ServeMux, cfg WebAppConfig) {
 		mw = auth.NewMiddleware(auth.MiddlewareConfig{Store: cfg.AuthStore})
 	}
 
+	var registry *streamSubjectRegistry
+	if cfg.PushHub != nil {
+		registry = newStreamSubjectRegistry()
+	}
+
 	if cfg.AuthStore != nil && mw != nil {
-		adminAPI := auth.NewAdminAPI(cfg.AuthStore, mw)
+		adminStore := cfg.AuthStore
+		if cfg.PushHub != nil {
+			adminStore = &revokingAuthStore{
+				Store:    cfg.AuthStore,
+				hub:      cfg.PushHub,
+				registry: registry,
+			}
+		}
+		adminAPI := auth.NewAdminAPI(adminStore, mw)
 		adminAPI.RegisterRoutes(mux)
 	}
 
 	pushEnabled := false
 	if cfg.PushHub != nil {
-		if streamHandler, ok := buildStreamHandler(cfg, mw); ok {
+		if streamHandler, ok := buildStreamHandler(cfg, mw, registry); ok {
 			mux.Handle("/api/v2/stream", streamHandler)
 			pushEnabled = true
 		}
@@ -181,7 +401,7 @@ func MountWebApp(mux *http.ServeMux, cfg WebAppConfig) {
 	})
 }
 
-func buildStreamHandler(cfg WebAppConfig, mw *auth.Middleware) (http.Handler, bool) {
+func buildStreamHandler(cfg WebAppConfig, mw *auth.Middleware, registry *streamSubjectRegistry) (http.Handler, bool) {
 	var opts push.SSEOptions
 	if cfg.SSEOptions != nil {
 		opts = *cfg.SSEOptions
@@ -204,17 +424,40 @@ func buildStreamHandler(cfg WebAppConfig, mw *auth.Middleware) (http.Handler, bo
 					return push.Principal{}, errors.New("unauthorized")
 				}
 				return push.Principal{
-					Subject: p.UserID,
+					Subject: StreamSubjectForPrincipal(p),
 					Tenant:  p.TenantID,
 					Roles:   []string{string(p.Role)},
 					Attrs: map[string]string{
-						"email": p.Email,
-						"role":  string(p.Role),
+						"email":      p.Email,
+						"role":       string(p.Role),
+						"user_id":    p.UserID,
+						"session_id": p.SessionID,
+						"token_id":   p.TokenID,
 					},
 				}, nil
 			}
+		} else if opts.ExtractPrincipal != nil && registry != nil {
+			inner := opts.ExtractPrincipal
+			opts.ExtractPrincipal = func(r *http.Request) (push.Principal, error) {
+				pp, err := inner(r)
+				if err != nil {
+					return pp, err
+				}
+				if p, ok := auth.PrincipalFromContext(r.Context()); ok && pp.Subject == "" {
+					pp.Subject = StreamSubjectForPrincipal(p)
+				}
+				return pp, nil
+			}
 		}
-		streamHandler := http.Handler(push.NewSSEHandler(cfg.PushHub, opts))
+		sseHandler := push.NewSSEHandler(cfg.PushHub, opts)
+		streamHandler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if p, ok := auth.PrincipalFromContext(r.Context()); ok && registry != nil {
+				subj := StreamSubjectForPrincipal(p)
+				registry.add(p.UserID, subj)
+				defer registry.remove(p.UserID, subj)
+			}
+			sseHandler.ServeHTTP(w, r)
+		}))
 		if mw != nil {
 			streamHandler = mw.Authenticate(streamHandler)
 		}
@@ -239,29 +482,35 @@ func buildRPCHandler(cfg WebAppConfig, mw *auth.Middleware) (http.Handler, []rpc
 		return cfg.RPCRouter, allRoutes, true
 	}
 
-	// No AuthFunc declared on RPCRouter: preserve anonymous access only for
-	// explicitly public routes, and guard non-public routes with AuthMiddleware
-	// when available (otherwise fail closed and omit non-public routes).
-	guardedMux := http.NewServeMux()
+	// No AuthFunc declared on RPCRouter: register EVERY route pattern from
+	// RPCRouter in the policy dispatch mux so an overlapping public wildcard
+	// can never shadow a more specific non-public route and forward it to
+	// RPCRouter unauthenticated. Non-public routes without AuthMiddleware fail
+	// closed with 404.
+	policyMux := http.NewServeMux()
 	var mounted []rpc.RouteMeta
 	for _, r := range allRoutes {
 		pattern := r.Method + " " + r.Path
-		if r.Public {
-			guardedMux.Handle(pattern, cfg.RPCRouter)
+		switch {
+		case r.Public:
+			policyMux.Handle(pattern, cfg.RPCRouter)
 			mounted = append(mounted, r)
-		} else if mw != nil {
-			guardedMux.Handle(pattern, mw.Authenticate(cfg.RPCRouter))
+		case mw != nil:
+			policyMux.Handle(pattern, mw.Authenticate(cfg.RPCRouter))
 			mounted = append(mounted, r)
+		default:
+			policyMux.Handle(pattern, http.NotFoundHandler())
 		}
 	}
 	if mw != nil {
-		guardedMux.Handle("/", mw.Authenticate(cfg.RPCRouter))
-		return guardedMux, mounted, true
+		policyMux.Handle("/", mw.Authenticate(cfg.RPCRouter))
+		return policyMux, mounted, true
 	}
 	if len(mounted) == 0 {
 		return nil, nil, false
 	}
-	return guardedMux, mounted, true
+	policyMux.Handle("/", http.NotFoundHandler())
+	return policyMux, mounted, true
 }
 
 func buildWebAppMeta(cfg WebAppConfig, mw *auth.Middleware, pushEnabled, rpcEnabled bool, mountedRoutes []rpc.RouteMeta) WebAppMeta {
