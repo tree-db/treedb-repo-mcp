@@ -119,6 +119,9 @@ export function costCell(run, data) {
 }
 
 const vs = {};
+// Counts on when the page is opened again, so that a late answer for the page before
+// is not taken for a new one.
+let generation = 0;
 
 function scopeOf(state) {
   const { page: _page, end: _end, ...filters } = state.params || {};
@@ -153,14 +156,14 @@ async function load(ctx, signal) {
   vs.end = params.end;
   drawFilters(ctx);
 
-  const gen = ++vs.gen;
+  const gen = ++generation;
   const query = buildRunsQuery(ctx.state);
   try {
     const data = await ctx.api.get(query, { signal });
-    if (!vs.mounted || gen !== vs.gen) return;
+    if (!vs.mounted || gen !== generation) return;
     Object.assign(vs, { data, dataQuery: query, error: '' });
   } catch (err) {
-    if (!vs.mounted || gen !== vs.gen || signal?.aborted) return;
+    if (!vs.mounted || gen !== generation || signal?.aborted) return;
     vs.error = err?.message || 'Failed to load runs';
   }
   drawFilters(ctx);
@@ -409,7 +412,7 @@ export default {
   mount(ctx) {
     const { el, clearAndAppend, skeletonRows } = ctx.ui;
     for (const key of Object.keys(vs)) delete vs[key];
-    Object.assign(vs, { ctx, mounted: true, gen: 0, selects: {}, data: null, error: '' });
+    Object.assign(vs, { ctx, mounted: true, selects: {}, data: null, error: '' });
     vs.clampEl = el('div', { class: 'runs-note', role: 'status', hidden: true });
     vs.notesEl = el('div', { class: 'runs-notes' });
     vs.listEl = el('div', { class: 'runs-list' }, skeletonRows(5));

@@ -103,6 +103,9 @@ func joinRuns(agents []coord.SessionPresence, spans []traces.RunSpans, calls []t
 		s := &spans[i]
 		key := "session:" + s.SessionKey
 		if s.SessionKey == "" {
+			if opt.CallsRead && s.LastNs == 0 {
+				continue // only calls to this server; the call list has them
+			}
 			key = "trace:" + s.TraceID
 		}
 		part(key).spans = s
@@ -195,7 +198,9 @@ func (p *runParts) row(opt joinOptions) *runRow {
 			r.CostUSD, r.CostEstimated = &cost, s.CostEstimated
 		}
 		r.TraceErrors = s.Errors
-		r.MCPCalls, r.MCPErrors = s.ServerCalls, s.ServerErrors
+		if s.SessionKey != "" || !opt.CallsRead { // else they are in another row, or counted as unlisted
+			r.MCPCalls, r.MCPErrors = s.ServerCalls, s.ServerErrors
+		}
 	}
 	if c := p.calls; c != nil {
 		r.MCPSessionID = c.SessionID
