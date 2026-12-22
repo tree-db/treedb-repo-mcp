@@ -589,8 +589,8 @@ input[type="checkbox"] {
 
 /* Clean Data Tables (inherits studio.css hairline border-top & tabular figures) */
 .table-wrap { width: 100%; overflow-x: auto; }
-/* Clear of the page header when a control is scrolled into view. */
-.table-wrap :is(a, button, input, select, summary) { scroll-margin-block: 76px 8px; }
+/* Clear of the page header, which can take two lines, when scrolled into view. */
+.table-wrap, .table-wrap :is(a, button, input, select, summary, pre) { scroll-margin-block: 100px 8px; }
 /* Drawn inside, so a panel that hides overflow cannot cut it off. */
 .table-wrap:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .sr-only {
