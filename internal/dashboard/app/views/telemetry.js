@@ -414,6 +414,13 @@ function callRawText(ev) {
   return String(ev?.query_preview || ev?.error_msg || ev?.args_sanitized || '');
 }
 
+// Hover text for a shortened row: the whole error, then the whole query.
+function callTitle(ev) {
+  const error = ev?.is_error ? String(ev.error_msg || '').trim() : '';
+  const raw = callRawText(ev).trim();
+  return [error, raw === error ? '' : raw].filter(Boolean).join('\n') || null;
+}
+
 // One short line saying what a call asked for, with any error first.
 export function summarizeCall(ev) {
   const raw = callRawText(ev);
@@ -656,7 +663,7 @@ function renderCallsTab(ctx) {
         el('td', { class: 'mono col-repo' }, repoLabel),
         el('td', { class: 'col-query' },
           el('div', { class: 'query-cell-wrap' },
-            el('span', { class: 'query-preview-text mono', title: callRawText(ev) || null }, summarizeCall(ev)),
+            el('span', { class: 'query-preview-text mono', title: callTitle(ev) }, summarizeCall(ev)),
             el('button', {
               type: 'button',
               class: 'btn btn-ghost btn-sm',
@@ -1048,7 +1055,7 @@ function renderSessionDrawer(ctx) {
                 el('td', { class: 'mono col-repo' }, c.repo || '—'),
                 el('td', { class: 'col-query' },
                   el('div', { class: 'query-cell-wrap' },
-                    el('span', { class: 'query-preview-text mono' }, c.query_preview || c.error_msg || '—'),
+                    el('span', { class: 'query-preview-text mono', title: callTitle(c) }, summarizeCall(c)),
                     el('button', {
                       type: 'button',
                       class: 'btn btn-ghost btn-sm',

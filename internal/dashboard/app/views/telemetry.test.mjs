@@ -1234,13 +1234,19 @@ test('Call Log rows show the summary, and Inspect keeps the full text', async ()
   const preview = JSON.stringify({ repo: 'example/engine', query: 'leaf page', response_mode: 'passage' });
   const { ctx } = makeCtx({
     state: { subview: 'calls' },
-    responder: (path) => (path.startsWith('/api/events') ? { events: [{ id: 'e1', tool: 'search_code', query_preview: preview }] } : {}),
+    responder: (path) => (path.startsWith('/api/events') ? { events: [
+      { id: 'e1', tool: 'search_code', query_preview: preview },
+      { id: 'e2', tool: 'search_code', query_preview: preview, is_error: true, error_msg: 'deadline exceeded' },
+    ] } : {}),
   });
   await telemetryView.mount(ctx);
   await telemetryView.refresh(ctx);
   const cell = ctx.root.querySelector('.query-preview-text');
   assert.equal(cell.textContent, 'leaf page');
   assert.equal(cell.getAttribute('title'), preview);
+  const failed = ctx.root.querySelectorAll('.query-preview-text')[1];
+  assert.equal(failed.textContent, 'deadline exceeded · leaf page');
+  assert.equal(failed.getAttribute('title'), `deadline exceeded\n${preview}`);
   assert.equal(ctx.root.querySelector('.call-inspector-box'), null);
   ctx.root.querySelector('[data-toggle-event="e1"]').click();
   assert.match(ctx.root.querySelector('.call-inspector-box').textContent, /response_mode/);
