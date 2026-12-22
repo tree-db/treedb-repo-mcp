@@ -1217,6 +1217,8 @@ test('fmtCost shows a dash when no cost was reported', () => {
   }
   assert.equal(fmtCost(18.28), '$18.280');
   assert.equal(fmtCost(0.0042), '$0.0042');
+  assert.equal(fmtCost(1.23, true), '~$1.230');
+  assert.equal(fmtCost(0, true), '—');
 });
 
 test('Traces tab says when totals or the list are partial', async () => {
@@ -1589,8 +1591,8 @@ test('trace rows show their title, and internals are hidden until asked for', as
       calls.push(path);
       return path.startsWith('/api/traces?')
         ? { enabled: true, traces: [
-          { trace_id: 't-1', title: '<b>Search ranking</b>', root_op_name: 'chat' },
-          { trace_id: 't-2', root_op_name: 'chat', session_agent_id: 'agent-a', session_repo: 'example/one' },
+          { trace_id: 't-1', title: '<b>Search ranking</b>', root_op_name: 'chat', cost_usd: 1.5, cost_estimated: true },
+          { trace_id: 't-2', root_op_name: 'chat', cost_usd: 2, session_agent_id: 'agent-a', session_repo: 'example/one' },
           { trace_id: 't-3', agent_id: 'agent-b', session_agent_id: 'agent-a' },
         ] }
         : { enabled: true };
@@ -1600,6 +1602,9 @@ test('trace rows show their title, and internals are hidden until asked for', as
   await telemetryView.refresh(ctx);
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(ctx.root.querySelectorAll('[data-trace-id]').map((n) => n.textContent), ['Search ranking', 'chat', 't-3']);
+  const costs = ctx.root.querySelectorAll('td').filter((n) => /^~?\$/.test(n.textContent));
+  assert.deepEqual(costs.map((n) => n.textContent), ['~$1.500', '$2.000']);
+  assert.match(costs[0].getAttribute('title'), /Estimated/);
   const cell = (n, col) => ctx.root.querySelectorAll('[data-trace-id]')[n].closest('tr').querySelectorAll('td')[col];
   assert.equal(cell(1, 2).textContent, 'agent-a');
   assert.match(cell(1, 2).getAttribute('title'), /filters match only what the trace itself recorded/);
@@ -1616,4 +1621,20 @@ test('trace rows show their title, and internals are hidden until asked for', as
   assert.equal(lists().length, before + 1);
   assert.doesNotMatch(lists().at(-1), /include_internal/);
   telemetryView.unmount(ctx);
+});
+
+test('P50 and P95 show a dash when no span has a duration', async () => {
+  for (const [samples, want] of [[0, '—'], [3, '120ms / 200ms'], [undefined, '120ms / 200ms']]) {
+    const { ctx } = makeCtx({
+      state: { subview: 'traces', window: '24h' },
+      responder: (path) => (path.startsWith('/api/traces/rollups')
+        ? { enabled: true, total_spans: 9, latency_samples: samples, p50_latency_ms: 120, p95_latency_ms: 200 }
+        : { enabled: true, traces: [] }),
+    });
+    telemetryView.mount(ctx);
+    await telemetryView.refresh(ctx);
+    const label = ctx.root.querySelectorAll('.kpi-label').find((n) => n.textContent === 'P50 / P95');
+    assert.equal(label.parentNode.querySelector('strong').textContent, want, String(samples));
+    telemetryView.unmount?.(ctx);
+  }
 });

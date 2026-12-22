@@ -168,6 +168,7 @@ type TraceSummary struct {
 	CacheReadTokens   int64    `json:"cache_read_tokens,omitempty"`
 	CacheCreateTokens int64    `json:"cache_create_tokens,omitempty"`
 	CostUSD           float64  `json:"cost_usd,omitempty"`
+	CostEstimated     bool     `json:"cost_estimated,omitempty"` // any part is estimated
 	Tools             []string `json:"tools,omitempty"`
 	// Internal marks client plumbing: no prompt, model, tokens, errors, chat or
 	// tool call in any span of the listed period. It is never set for a text search,
@@ -223,6 +224,7 @@ type TraceTree struct {
 	CacheReadTokens   int64       `json:"cache_read_tokens,omitempty"`
 	CacheCreateTokens int64       `json:"cache_create_tokens,omitempty"`
 	CostUSD           float64     `json:"cost_usd,omitempty"`
+	CostEstimated     bool        `json:"cost_estimated,omitempty"` // any part is estimated
 	ErrorCount        int         `json:"error_count,omitempty"`
 	HasCycles         bool        `json:"has_cycles,omitempty"`
 }
@@ -533,6 +535,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		acc.sum.CacheReadTokens += rec.CacheReadTokens
 		acc.sum.CacheCreateTokens += rec.CacheCreateTokens
 		acc.sum.CostUSD += rec.CostUSD
+		acc.sum.CostEstimated = acc.sum.CostEstimated || rec.CostSource == costEstimated
 		if rec.ToolName != "" {
 			if acc.toolSeen == nil {
 				acc.toolSeen = make(map[string]struct{}, 4)
@@ -1099,6 +1102,7 @@ func (s *TraceStore) readTraceTree(ctx context.Context, traceID string, scope *S
 		tree.CacheReadTokens += sp.CacheReadTokens
 		tree.CacheCreateTokens += sp.CacheCreateTokens
 		tree.CostUSD += sp.CostUSD
+		tree.CostEstimated = tree.CostEstimated || sp.CostSource == costEstimated
 		if strings.EqualFold(sp.Status, "error") || sp.ErrorType != "" {
 			tree.ErrorCount++
 		}
@@ -1689,6 +1693,11 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 	return matched, docFetches, truncated, nil
 }
 
+func isPromptEvent(attributesJSON string) bool {
+	event, _ := jsonparser.GetString([]byte(attributesJSON), "event.name")
+	return strings.HasSuffix(strings.ToLower(event), "user_prompt")
+}
+
 func (s *TraceStore) decodeSpanForScan(ctx context.Context, doc []byte, rec *SpanRecord, scratch *[]byte, needPayloads bool) error {
 	if needPayloads {
 		if err := decodeSpanRecordWithScratch(doc, rec, scratch); err != nil {
@@ -1743,11 +1752,9 @@ func decodeSpanMetadataWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte)
 		case "attributes_json":
 			// Prompt events used to be stored under the general name for log events.
 			if bytes.Contains(val, []byte("user_prompt")) {
-				var attrs, event string
-				if attrs, err = jsoncodec.String(val, dt, scratch); err == nil {
-					event, _ = jsonparser.GetString([]byte(attrs), "event.name")
-				}
-				oldPrompt = strings.HasSuffix(strings.ToLower(event), "user_prompt")
+				var attrs string
+				attrs, err = jsoncodec.String(val, dt, scratch)
+				oldPrompt = isPromptEvent(attrs)
 			}
 		case "error_message":
 			rec.ErrorMessage, err = jsoncodec.String(val, dt, scratch)
@@ -1767,6 +1774,8 @@ func decodeSpanMetadataWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte)
 			rec.CacheCreateTokens, err = jsoncodec.Int64(val, dt)
 		case "cost_usd":
 			rec.CostUSD, err = jsoncodec.Float64(val, dt)
+		case "cost_source":
+			rec.CostSource, err = jsoncodec.String(val, dt, scratch)
 		case "payload_truncated":
 			rec.PayloadTruncated, err = jsoncodec.Bool(val, dt)
 		case "payload_stripped":

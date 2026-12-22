@@ -1,7 +1,7 @@
 // One trace on its own page: span rows on the left, the selected span on the right.
 // Safe DOM construction only; telemetry.js owns state and delegated clicks.
 
-import { fmtCost, prettyPayload } from './telemetry-format.js';
+import { costTitle, fmtCost, prettyPayload } from './telemetry-format.js';
 import { createSpanList, findSpans, hasChildren, timeWindow } from './trace-rows.js';
 
 // Span IDs worth jumping to, or null when nothing qualifies. "Slowest" looks only
@@ -61,7 +61,7 @@ function renderSpanInspector(ctx, listed, detail, { label, decision }) {
     { label: 'Status', value: span.status || 'ok' },
     { label: 'Duration', value: fmtDur(span.duration_ms) },
     { label: 'Tokens', value: (span.input_tokens || span.output_tokens) ? `${fmtTokens(span.input_tokens)} in / ${fmtTokens(span.output_tokens)} out` : '' },
-    { label: 'Cost', value: span.cost_usd ? fmtCost(span.cost_usd) : '' },
+    { label: span.cost_source === 'estimated' ? 'Cost (estimate)' : 'Cost', value: span.cost_usd ? fmtCost(span.cost_usd, span.cost_source === 'estimated') : '' },
   ];
 
   const blocksOf = (source) => [
@@ -154,7 +154,7 @@ function renderTraceBody(ctx, model) {
       el('span', { class: 'badge' }, `${tree.span_count || flat.length} spans`),
       el('span', { class: 'badge' }, fmtDur(tree.duration_ms)),
       el('span', { class: 'badge' }, `${fmtTokens(tree.input_tokens)} in / ${fmtTokens(tree.output_tokens)} out`),
-      Number(tree.cost_usd || 0) > 0 ? el('span', { class: 'badge' }, fmtCost(tree.cost_usd)) : null,
+      Number(tree.cost_usd || 0) > 0 ? el('span', { class: 'badge', title: costTitle(tree.cost_usd, tree.cost_estimated) }, fmtCost(tree.cost_usd, tree.cost_estimated)) : null,
       Number(tree.error_count || 0) > 0 ? el('span', { class: 'badge badge-danger' }, `${tree.error_count} errors`) : null,
       tree.has_cycles ? el('span', { class: 'badge badge-warn' }, 'cycle-safe pruned') : null,
       [['error', 'First error'], ['slowest', 'Slowest step'], ['costliest', 'Costliest']].map(([kind, text]) => (

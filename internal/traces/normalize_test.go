@@ -2,6 +2,8 @@ package traces
 
 import (
 	"fmt"
+	"math"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -52,6 +54,44 @@ func TestNormalizeIgnoresUnusableCost(t *testing.T) {
 			if rec.CostUSD != 0 {
 				t.Errorf("%s=%s: CostUSD = %v, want 0", key, val, rec.CostUSD)
 			}
+		}
+	}
+}
+
+func TestNormalizeKeepsReportedZeroCost(t *testing.T) {
+	rec := decodeClaudeLog(t, "", `,{"key":"cost_usd","value":{"doubleValue":0}}`)
+	if rec.CostUSD != 0 || rec.CostSource != costReported {
+		t.Errorf("a cost of zero was reported: got $%v %q", rec.CostUSD, rec.CostSource)
+	}
+	if rec = decodeClaudeLog(t, "", ""); rec.CostSource != "" {
+		t.Errorf("no cost was reported: got %q", rec.CostSource)
+	}
+}
+
+func TestNormalizeRequestAttributeWins(t *testing.T) {
+	const resource, request = `,{"key":"service_tier","value":{"stringValue":"default"}},{"key":"speed","value":{"stringValue":"fast"}}`,
+		`{"key":"service_tier","value":{"stringValue":"priority"}}`
+	spans, _, err := DecodeOTLPTracesJSON([]byte(`{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"app"}}` + resource + `]},
+		"scopeSpans":[{"spans":[{"traceId":"abcdef0123456789abcdef0123456789","spanId":"1111222233334444","name":"x",
+			"startTimeUnixNano":"1700000100000000000","attributes":[` + request + `]}]}]}]}`))
+	if err != nil || len(spans) != 1 {
+		t.Fatalf("DecodeOTLPTracesJSON: spans=%d err=%v", len(spans), err)
+	}
+	for _, rec := range []SpanRecord{spans[0], decodeClaudeLog(t, resource, ","+request)} {
+		attrs, ok := readPriceAttrs(rec.AttributesJSON)
+		if !ok || !reflect.DeepEqual(attrs.askedTiers, []string{"priority"}) || attrs.speed != "fast" {
+			t.Errorf("%s: got %+v, want the request's tier and the resource's speed", rec.SpanID, attrs)
+		}
+	}
+}
+
+func TestNormalizeKeepsAttributesBesideNaN(t *testing.T) {
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		rec, ok := normalizeSpan(otlpResourceMeta{}, nil, otlpSpan{TraceID: "abcdef0123456789abcdef0123456789", SpanID: "1111222233334444", StartNs: 1, Attrs: []otlpAttr{
+			{Key: "score", Kind: otlpValDouble, FltVal: v}, {Key: "service_tier", Kind: otlpValString, StrVal: "priority"},
+		}})
+		if attrs, read := readPriceAttrs(rec.AttributesJSON); !ok || !read || !reflect.DeepEqual(attrs.askedTiers, []string{"priority"}) {
+			t.Errorf("%v: attributes were lost: %q", v, rec.AttributesJSON)
 		}
 	}
 }
