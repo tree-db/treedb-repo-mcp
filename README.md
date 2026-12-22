@@ -200,6 +200,13 @@ Supported embedding environment variables (matching `--embed-*` flags): `TREEDB_
 
 See **[`docs/clients.md`](docs/clients.md)** for full setup snippets across **Claude Code**, **OpenAI Codex**, **Cursor**, **Pi (`setup --client pi` with hybrid `toolExposure` + `@snissn/pi-treedb`)**, and shared Streamable HTTP daemons, plus [`server.json`](server.json) for Official MCP Registry metadata and [`scripts/demo.sh`](scripts/demo.sh) for a zero-network local walkthrough.
 
+**Claude Code** also has a plugin that adds dashboard presence and live peer messages. See **[`docs/claude-code.md`](docs/claude-code.md)**:
+
+```sh
+claude plugin marketplace add tree-db/treedb-repo-mcp
+claude plugin install treedb@treedb --config server_url=http://127.0.0.1:7337/mcp
+```
+
 ### Multi-Repo Stdio (Claude Code / Codex / Cursor / Pi)
 
 ```json
@@ -317,7 +324,7 @@ When running with `--http` (`treedb-repo-mcp daemon --config ... --http 127.0.0.
 - **Agents (`?view=agents`):** Live fleet grouped by project with nested subagent trees, inline **Quick Push** messaging, lazy **Inactive / Recent** drawer, and on-demand **Completed Checkpoints** (`/api/turns?status=done&limit=101&window=24h`) with measured-result extraction and subsystem grouping.
 - **Compute & Leases (`?view=compute`, default for `/dashboard/operations`):** Compute host pool (drain/activate/remove, active & stale lease release), FIFO waitlist cancel/offer controls, and cooperative leases with monotonic fence tokens, TTL countdowns, and **Override** / **Retire** / **Release All Stale** flows.
 - **Messages (`?view=messages`):** Full inbox and broadcast (`*`) feed with priority/ack filtering and an inline compose form (`GET/POST /api/messages`, `POST /api/messages/ack`).
-- **Knowledge (`?view=knowledge`):** **Knowledge Base** & Drift Explorer (search/filter retained memories, spot `[STALE CODE]` drift warnings, verify/consolidate/invalidate in one click) alongside the **Activity Log** (`GET /api/activity-log`).
+- **Knowledge (`?view=knowledge`):** **Knowledge Base** & Drift Explorer (search/filter retained memories, see when linked code has changed, verify/consolidate/invalidate in one click) alongside the **Activity Log** (`GET /api/activity-log`).
 - **Repos (`?view=repos`, multi-repo mode):** Registered repositories, local folder mount & OCR runtime status, PR **Auto Reviews** (`GET /api/auto-reviews`), GPU embedding backfill throughput, and **Storage Hygiene** (`7d`/`30d` SVG sparklines, Auto-Compact badges, and TreeDB schema health).
 - **Telemetry (`?view=telemetry`, multi-repo mode):** 6-tab MCP analytics suite (Call Log, Tool Health, Failure Groups, Clients & Models, Sessions drawer, and cycle-safe interactive **Trace Explorer** span waterfall).
 

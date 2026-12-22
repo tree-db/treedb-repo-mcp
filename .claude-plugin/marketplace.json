@@ -1,0 +1,13 @@
+{
+  "name": "treedb",
+  "description": "TreeDB code search, agent memory and multi-agent coordination for Claude Code",
+  "owner": { "name": "TreeDB" },
+  "plugins": [
+    {
+      "name": "treedb",
+      "source": "./packages/claude-treedb",
+      "description": "TreeDB MCP server, skills, dashboard presence and live peer messages",
+      "category": "development"
+    }
+  ]
+}

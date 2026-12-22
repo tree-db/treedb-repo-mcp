@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -91,6 +92,10 @@ func (a otlpAttr) asAny() any {
 	case otlpValInt:
 		return a.IntVal
 	case otlpValDouble:
+		if math.IsNaN(a.FltVal) || math.IsInf(a.FltVal, 0) {
+			// JSON has no such number, and one would lose all the other attributes.
+			return strconv.FormatFloat(a.FltVal, 'g', -1, 64)
+		}
 		return a.FltVal
 	case otlpValBool:
 		return a.BoolVal
@@ -227,7 +232,7 @@ func normalizeSpan(resMeta otlpResourceMeta, resAttrs []otlpAttr, sp otlpSpan) (
 
 	var extra map[string]any
 	addExtra := func(a otlpAttr) {
-		if a.Key == "" {
+		if a.Key == "" || isAccountIdentifierKey(a.Key) {
 			return
 		}
 		if extra == nil {
@@ -285,7 +290,8 @@ func normalizeSpan(resMeta otlpResourceMeta, resAttrs []otlpAttr, sp otlpSpan) (
 
 	// Preserve non-mapped resource attributes if any
 	for _, ra := range resAttrs {
-		if !isKnownResourceKey(ra.Key) {
+		// What the request itself says wins over a default for the whole process.
+		if _, set := extra[ra.Key]; !set && !isKnownResourceKey(ra.Key) {
 			addExtra(ra)
 		}
 	}
@@ -313,7 +319,7 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLo
 
 	var extra map[string]any
 	addExtra := func(a otlpAttr) {
-		if a.Key == "" {
+		if a.Key == "" || isAccountIdentifierKey(a.Key) {
 			return
 		}
 		if extra == nil {
@@ -376,6 +382,8 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLo
 		case rec.Model != "" || rec.InputTokens > 0 || rec.OutputTokens > 0 ||
 			strings.Contains(evLower, "api_request") || strings.Contains(evLower, "chat") || strings.Contains(evLower, "sse_event"):
 			rec.OpName = "chat"
+		case strings.HasSuffix(evLower, "user_prompt"):
+			rec.OpName = "user_input" // also when the client leaves out the text
 		default:
 			rec.OpName = "log_event"
 		}
@@ -405,7 +413,8 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLo
 		return SpanRecord{}, false
 	}
 	for _, ra := range resAttrs {
-		if !isKnownResourceKey(ra.Key) {
+		// What the request itself says wins over a default for the whole process.
+		if _, set := extra[ra.Key]; !set && !isKnownResourceKey(ra.Key) {
 			addExtra(ra)
 		}
 	}
@@ -422,6 +431,18 @@ func isKnownResourceKey(k string) bool {
 	case "service.name", "host.name", "treedb.agent_id", "treedb.repo", "treedb.client",
 		"treedb.session_id", "session.id", "treedb.tenant_id", "treedb.project_id",
 		"treedb.owner_id", "treedb.acl_groups", "treedb.sensitivity":
+		return true
+	default:
+		return false
+	}
+}
+
+// isAccountIdentifierKey reports attributes that identify a person or their
+// account. Clients send them by default and traces do not need them, so they
+// are dropped before storage.
+func isAccountIdentifierKey(k string) bool {
+	switch k {
+	case "user.email", "user.id", "user.account_id", "user.account_uuid", "organization.id":
 		return true
 	default:
 		return false
@@ -472,14 +493,15 @@ func applySemanticAttr(rec *SpanRecord, a otlpAttr) bool {
 			rec.CacheReadTokens = v
 		}
 		return true
-	case "gen_ai.usage.cache_creation.input_tokens":
+	case "gen_ai.usage.cache_creation.input_tokens", "cache_creation_tokens":
 		if v, ok := a.asInt64(); ok {
 			rec.CacheCreateTokens = v
 		}
 		return true
-	case "gen_ai.cost.usd", "gen_ai.usage.cost":
-		if v, ok := a.asFloat64(); ok {
-			rec.CostUSD = v
+	case "gen_ai.cost.usd", "gen_ai.usage.cost", "cost_usd":
+		// Ignore negative, NaN and infinite costs: one bad value would spoil every total.
+		if v, ok := a.asFloat64(); ok && v >= 0 && !math.IsInf(v, 0) {
+			rec.CostUSD, rec.CostSource = v, costReported // zero is a price too
 		}
 		return true
 	case "gen_ai.tool.name":

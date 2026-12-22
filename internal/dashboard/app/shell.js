@@ -1,9 +1,13 @@
 import {
   VALID_VIEWS,
+  activeNavId,
   buildURL,
   createStore,
+  historyMode,
   isViewVisibleInMode,
+  navTarget,
   parseRoute,
+  viewHeading,
 } from './state.js';
 import {
   batch,
@@ -13,6 +17,7 @@ import {
   post,
 } from './api.js';
 import * as components from './components.js';
+import { headerModel, pillDestination, showsFleetSummary } from './header-model.js';
 
 const { el, clearAndAppend, fmtTokens, relTime, copyToClipboard, paletteIcon } = components;
 
@@ -42,6 +47,7 @@ function initShell() {
   const store = createStore(initialRoute);
 
   const viewRoot = document.getElementById('viewRoot');
+  const viewHeadingEl = document.getElementById('viewHeading');
   const primaryNav = document.getElementById('primaryNav');
   const modeBadge = document.getElementById('modeBadge');
   const headerHealthPill = document.getElementById('headerHealthPill');
@@ -69,8 +75,13 @@ function initShell() {
   let lastElapsedMs = 0;
   let refreshPhase = 'idle';
   let viewLoaded = false;
+  let anchorPending = true;
+  let anchorShown = false; // the page went to the section, and nobody has scrolled since
+  let rendered = false; // the view shows what the address asks for
   let manualFreshPending = false;
   let editPauseDepth = 0;
+  let syncedState = null;
+  let restoringHistory = false;
 
   function emitToast(message, tone = 'info') {
     if (!toastRegion || !message) return;
@@ -128,25 +139,20 @@ function initShell() {
     syncStatus.title = lastElapsedMs > 0 ? `Updated ${local} · ${Math.round(lastElapsedMs)}ms` : `Updated ${local}`;
   }
 
-  function syncChromeFromState(st) {
+  function syncChromeFromState(st, changed = {}) {
     const standalone = st.mode === 'memory-serve';
     if (modeBadge) modeBadge.textContent = standalone ? 'Memory & Coordination' : 'Control Plane';
-    document.title = `${activeModule?.title || 'Control Plane'} · TreeDB.ai`;
+    const heading = viewHeading(st);
+    if (viewHeadingEl) viewHeadingEl.textContent = heading;
+    document.title = `${heading} · TreeDB.ai`;
 
     // Nav links (keep href in sync with current scope for Cmd/Ctrl-click new tabs)
     if (primaryNav) {
       for (const a of primaryNav.querySelectorAll('.app-nav-link')) {
-        const v = a.dataset.view;
-        const hidden = !isViewVisibleInMode(v, st.mode);
-        a.hidden = hidden;
-        a.href = buildURL(location.pathname, {
-          ...st,
-          view: v,
-          subview: v === st.view ? st.subview : '',
-          anchor: '',
-          params: {},
-        });
-        if (v === st.view) {
+        const dest = navTarget(a.dataset.view, st);
+        a.hidden = !isViewVisibleInMode(dest.view, st.mode);
+        a.href = buildURL(location.pathname, { ...st, ...dest, anchor: '', params: {} });
+        if (a.dataset.view === activeNavId(st)) {
           a.setAttribute('aria-current', 'page');
           if (primaryNav && typeof primaryNav.scrollLeft === 'number' && typeof a.offsetLeft === 'number') {
             const left = a.offsetLeft;
@@ -160,6 +166,12 @@ function initShell() {
           a.removeAttribute('aria-current');
         }
       }
+    }
+    // Follow the view at once, before its data loads, so the summary does not flash.
+    if (fleetKpiBar) fleetKpiBar.hidden = !showsFleetSummary(st.view);
+    if (triageStrip && !showsFleetSummary(st.view)) triageStrip.hidden = true;
+    if (headerHealthPill?.dataset.kind) {
+      headerHealthPill.href = buildURL(location.pathname, { ...st, ...pillDestination(headerHealthPill.dataset.kind) });
     }
     if (fleetKpiBar) {
       for (const card of fleetKpiBar.querySelectorAll('.kpi-card')) {
@@ -193,8 +205,13 @@ function initShell() {
     // URL sync
     const targetURL = buildURL(location.pathname, st);
     if (location.pathname + location.search + location.hash !== targetURL) {
-      history.replaceState(null, '', targetURL);
+      // Learning the server's mode can move the page off a hidden view. That is not a step to go Back to.
+      const automatic = restoringHistory || 'overview' in changed;
+      const mode = automatic ? 'replace' : historyMode(syncedState, st);
+      if (mode === 'push') history.pushState(null, '', targetURL);
+      else history.replaceState(null, '', targetURL);
     }
+    syncedState = st;
   }
 
   function populateRepoDropdown(overview) {
@@ -222,59 +239,41 @@ function initShell() {
     const leases = overview.leases || {};
     const messages = overview.messages || {};
     const activity = overview.activity || {};
-    const storageAlerts = Array.isArray(overview.storage_alerts) ? overview.storage_alerts : [];
-
-    // Header health pill & triage strip
-    const alerts = [];
     const staleLeases = Number(leases.stale_count || 0);
-    if (storageAlerts.length > 0) {
-      alerts.push({
-        tone: 'danger',
-        text: `${storageAlerts.length} storage alert${storageAlerts.length === 1 ? '' : 's'}`,
-        action: () => store.navigate('repos', { subview: 'storage', anchor: 'storageHygieneSection' }),
-      });
-    }
-
-    const healthTone = (() => {
-      const h = String(overview.overall_health || '').toLowerCase();
-      if (storageAlerts.length > 0 || h === 'error' || h === 'degraded' || h === 'critical' || h === 'red') return 'danger';
-      if (h === 'stale' || h === 'warn' || h === 'warning' || h === 'indexing' || h === 'yellow') return 'warn';
-      return 'ok';
-    })();
+    const model = headerModel(overview, store.getState().view);
+    const openAlert = () => navigate('repos', { subview: 'storage', anchor: 'storageHygieneSection' });
 
     if (headerHealthPill) {
-      if (alerts.length > 0) {
-        // Avoid duplicating alerts already shown in #triageStrip and the KPI ribbon.
-        headerHealthPill.hidden = true;
-      } else if (!standalone && overview.repo_count > 0) {
-        headerHealthPill.hidden = false;
-        headerHealthPill.className = `app-health-pill tone-${healthTone}`;
-        headerHealthPill.textContent = `${overview.repo_count} repos · ${overview.overall_health || 'green'}`;
-        headerHealthPill.onclick = (ev) => { ev.preventDefault(); store.navigate('repos', { subview: 'list' }); };
-      } else {
-        headerHealthPill.hidden = true;
+      const { pill } = model;
+      headerHealthPill.hidden = !pill;
+      if (pill) {
+        const dest = pillDestination(pill.kind);
+        headerHealthPill.dataset.kind = pill.kind;
+        headerHealthPill.className = `app-health-pill tone-${pill.tone}`;
+        headerHealthPill.textContent = pill.text;
+        headerHealthPill.href = buildURL(location.pathname, { ...store.getState(), ...dest });
+        headerHealthPill.onclick = (ev) => {
+          if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+          ev.preventDefault();
+          navigate(dest.view, { subview: dest.subview, anchor: dest.anchor });
+        };
       }
     }
 
     if (triageStrip) {
-      if (alerts.length === 0) {
-        triageStrip.hidden = true;
-        triageStrip.replaceChildren();
-      } else {
-        triageStrip.hidden = false;
-        const nodes = alerts.map((a) =>
-          el('div', { class: 'triage-item alert-sample' },
-            paletteIcon('warning', 16),
-            el('span', null, a.text),
-            el('button', { type: 'button', class: 'button outline btn-sm', onClick: a.action }, 'Inspect'),
-          ),
-        );
-        clearAndAppend(triageStrip, nodes);
-      }
+      triageStrip.hidden = !model.showStrip;
+      clearAndAppend(triageStrip, model.alerts.map((a) =>
+        el('div', { class: 'triage-item alert-sample' },
+          paletteIcon('warning', 16),
+          el('span', null, a.text),
+          el('button', { type: 'button', class: 'button outline btn-sm', onClick: openAlert }, 'Inspect'),
+        ),
+      ));
     }
 
-    // Stable clickable <a class="kpi-card"> ribbon (never vanishes/jumps on tab switch)
+    // Clickable <a class="kpi-card"> ribbon, shown on the Agents view only
     if (fleetKpiBar) {
+      fleetKpiBar.hidden = !model.showRibbon;
       const blockedCount = Number(agents.blocked_count || 0);
       const activeHint = blockedCount > 0
         ? `${blockedCount} blocked · ${agents.working_count || 0} working · ${agents.push_connected_count || 0} live`
@@ -325,9 +324,9 @@ function initShell() {
           {
             label: 'Repos & Health',
             value: String(overview.repo_count || 0),
-            hint: `${(Number(overview.total_disk_mib || 0) / 1024).toFixed(1)} GiB · ${overview.overall_health || 'green'}`,
+            hint: model.reposHint,
             view: 'repos',
-            tone: healthTone,
+            tone: model.healthTone,
           },
         );
       }
@@ -347,7 +346,7 @@ function initShell() {
           onClick: (ev) => {
             if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
             ev.preventDefault();
-            store.navigate(k.view, { subview: k.subview || '', anchor: k.anchor || '', params: k.params || {} });
+            navigate(k.view, { subview: k.subview || '', anchor: k.anchor || '', params: k.params || {} });
           },
         },
           el('span', { class: 'kpi-label' }, k.label),
@@ -388,11 +387,30 @@ function initShell() {
         emitToast,
         setSearchSummary,
         setSubview: (sub) => store.setSubview(sub),
-        navigate: (v, opts) => store.navigate(v, opts),
+        navigate,
+        setTraceParams: (traceId, patch) => store.setTraceParams(traceId, patch),
+        refresh: () => void poll.runNow(), // the way for a page to try again: it is cancelled like any other refresh
         refreshOverview: () => refreshOverview(activeController?.signal),
         pauseAutoRefreshWhileEditing,
       },
     };
+  }
+
+  // Go to the section that the address names, once it is there. Neither a later refresh
+  // nor a late one may pull back somebody who has scrolled.
+  function scrollToAnchor() {
+    const { anchor } = store.getState();
+    const target = anchorPending && rendered && anchor && document.getElementById(anchor);
+    if (!target || !target.getClientRects().length) return; // not there yet, or in a hidden tab
+    anchorPending = false;
+    anchorShown = true;
+    target.scrollIntoView({ block: 'start' });
+  }
+
+  function navigate(view, opts) {
+    anchorPending = true;
+    store.navigate(view, opts);
+    scrollToAnchor();
   }
 
   async function activateAndRefresh(isViewChange = false) {
@@ -431,12 +449,13 @@ function initShell() {
       if (controller.signal.aborted) return;
       const useFresh = manualFreshPending;
       manualFreshPending = false;
-      await Promise.all([
-        refreshOverview(controller.signal, useFresh),
-        activeModule && typeof activeModule.refresh === 'function'
-          ? activeModule.refresh(buildCtx(), controller.signal)
-          : Promise.resolve(),
-      ]);
+      const refreshView = async () => {
+        await activeModule?.refresh?.(buildCtx(), controller.signal);
+        if (controller.signal.aborted) return;
+        rendered = true;
+        scrollToAnchor();
+      };
+      await Promise.all([refreshOverview(controller.signal, useFresh), refreshView()]);
 
       if (controller.signal.aborted) return;
       viewLoaded = true;
@@ -444,12 +463,6 @@ function initShell() {
       lastElapsedMs = performance.now() - started;
       refreshPhase = 'idle';
       updateSyncLabel();
-
-      const anchor = store.getState().anchor;
-      if (anchor) {
-        const target = document.getElementById(anchor);
-        if (target) target.scrollIntoView({ block: 'start' });
-      }
     } catch (err) {
       if (controller.signal.aborted) return;
       refreshPhase = 'error';
@@ -464,6 +477,7 @@ function initShell() {
           try { activeModule.unmount(buildCtx()); } catch {}
         }
         activeModule = null;
+        anchorPending ||= anchorShown; // the section is gone again
         clearAndAppend(viewRoot, components.errorState(err?.message || 'Request failed', () => poll.runNow()));
       }
     } finally {
@@ -485,12 +499,18 @@ function initShell() {
   });
 
   store.subscribe((st, changed) => {
-    syncChromeFromState(st);
-    if ('view' in changed) {
+    syncChromeFromState(st, changed);
+    if ('spanParam' in changed && activeModule?.id === st.view && activeModule.onSpanChange) {
+      // The open trace already holds every span, so nothing needs to be fetched.
+      activeModule.onSpanChange(buildCtx());
+    } else if ('view' in changed) {
+      renderTriageAndKPIs(st.overview);
       viewChangedPending = true;
+      rendered = false;
       activeController?.abort();
       void poll.runNow();
-    } else if ('subview' in changed || 'repo' in changed || 'window' in changed || 'params' in changed) {
+    } else if ('subview' in changed || 'repo' in changed || 'window' in changed || 'params' in changed || 'spanParam' in changed) {
+      rendered = false;
       activeController?.abort();
       void poll.runNow();
     } else if ('search' in changed) {
@@ -498,6 +518,19 @@ function initShell() {
         activeModule.onSearch(buildCtx(), st.search);
       }
     }
+    if ('anchor' in changed) {
+      anchorPending = true;
+      scrollToAnchor();
+    }
+  });
+  const stopAnchor = () => { anchorPending = false; anchorShown = false; };
+  window.addEventListener('wheel', stopAnchor, { passive: true });
+  window.addEventListener('touchmove', stopAnchor, { passive: true });
+  window.addEventListener('keydown', (ev) => {
+    // Only keys that scroll the page: not in a field, and Space not on a button.
+    if (ev.defaultPrevented || ev.target.closest?.('input, textarea, select')) return;
+    if (ev.key === ' ' && ev.target.closest?.('button, summary')) return;
+    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(ev.key)) stopAnchor();
   });
 
   // Wire primary nav clicks (SPA transitions; allow Cmd/Ctrl-click new tab)
@@ -506,9 +539,20 @@ function initShell() {
       const link = ev.target.closest?.('.app-nav-link');
       if (!link || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
       ev.preventDefault();
-      store.navigate(link.dataset.view);
+      const dest = navTarget(link.dataset.view, store.getState());
+      store.navigate(dest.view, { subview: dest.subview });
     });
   }
+
+  // Back and Forward: the URL is already right, so follow it without adding a step.
+  window.addEventListener('popstate', () => {
+    restoringHistory = true;
+    try {
+      store.restore(parseRoute(location.pathname, location.search, location.hash));
+    } finally {
+      restoringHistory = false;
+    }
+  });
 
   // Live-sync toggle & manual refresh (bypasses /api/overview 3s SWR cache)
   autoRefreshToggle?.addEventListener('click', () => store.toggleAutoRefresh());

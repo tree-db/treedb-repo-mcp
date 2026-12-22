@@ -136,8 +136,12 @@ type SpanRecord struct {
 	CacheReadTokens   int64   `json:"cache_read_tokens,omitempty"`
 	CacheCreateTokens int64   `json:"cache_create_tokens,omitempty"`
 	CostUSD           float64 `json:"cost_usd,omitempty"`
+	CostSource        string  `json:"cost_source,omitempty"` // reported or estimated; empty on older spans
 	PayloadTruncated  bool    `json:"payload_truncated,omitempty"`
 	PayloadStripped   bool    `json:"payload_stripped,omitempty"`
+	// ErrorGroup is the fingerprint of the error group. Prune sets it when it
+	// clears a plain error message, so that the span stays in its group.
+	ErrorGroup string `json:"error_group,omitempty"`
 
 	// Stage 0 RLS-ready metadata fields (optional, omitempty, zero overhead when empty)
 	TenantID    string   `json:"tenant_id,omitempty"`
@@ -239,8 +243,10 @@ type storedSpanRecord struct {
 	CacheReadTokens   int64    `json:"cache_read_tokens"`
 	CacheCreateTokens int64    `json:"cache_create_tokens"`
 	CostUSD           float64  `json:"cost_usd"`
+	CostSource        string   `json:"cost_source,omitempty"`
 	PayloadTruncated  bool     `json:"payload_truncated,omitempty"`
 	PayloadStripped   bool     `json:"payload_stripped,omitempty"`
+	ErrorGroup        string   `json:"error_group,omitempty"`
 	TenantID          string   `json:"tenant_id"`
 	ProjectID         string   `json:"project_id,omitempty"`
 	OwnerID           string   `json:"owner_id,omitempty"`
@@ -271,7 +277,7 @@ func DecodeSpanRecord(raw []byte) (SpanRecord, error) {
 
 func decodeSpanRecordWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) error {
 	*rec = SpanRecord{}
-	return jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		var err error
 		switch string(key) {
 		case "trace_id":
@@ -320,10 +326,14 @@ func decodeSpanRecordWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) e
 			rec.CacheCreateTokens, err = jsoncodec.Int64(val, dt)
 		case "cost_usd":
 			rec.CostUSD, err = jsoncodec.Float64(val, dt)
+		case "cost_source":
+			rec.CostSource, err = jsoncodec.String(val, dt, scratch)
 		case "payload_truncated":
 			rec.PayloadTruncated, err = jsoncodec.Bool(val, dt)
 		case "payload_stripped":
 			rec.PayloadStripped, err = jsoncodec.Bool(val, dt)
+		case "error_group":
+			rec.ErrorGroup, err = jsoncodec.String(val, dt, scratch)
 		case "tenant_id":
 			rec.TenantID, err = jsoncodec.String(val, dt, scratch)
 		case "project_id":
@@ -353,4 +363,14 @@ func decodeSpanRecordWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) e
 		}
 		return err
 	})
+	renameOldPrompt(rec)
+	return err
+}
+
+// renameOldPrompt gives a prompt event that an older version stored as log_event
+// the name it gets now. It needs readable attributes.
+func renameOldPrompt(rec *SpanRecord) {
+	if rec.OpName == "log_event" && isPromptEvent(rec.AttributesJSON) {
+		rec.OpName = "user_input"
+	}
 }

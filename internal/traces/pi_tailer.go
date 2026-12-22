@@ -552,6 +552,7 @@ type piSessionLine struct {
 	CacheWriteTokens int64
 	ReasoningTokens  int64
 	CostUSD          float64
+	HasCost          bool // zero can be reported too
 	TextContent      string
 	ToolCalls        []piToolCall
 	ToolResultName   string
@@ -1632,7 +1633,7 @@ func (t *PiTailer) buildSpansFromAssistant(
 	if line.ReasoningTokens > 0 {
 		attrs = append(attrs, piOTLPIntAttr("gen_ai.usage.reasoning_tokens", line.ReasoningTokens))
 	}
-	if line.CostUSD > 0 && !math.IsNaN(line.CostUSD) && !math.IsInf(line.CostUSD, 0) {
+	if line.HasCost && line.CostUSD >= 0 && !math.IsNaN(line.CostUSD) && !math.IsInf(line.CostUSD, 0) {
 		attrs = append(attrs, piOTLPFloatAttr("gen_ai.cost.usd", line.CostUSD))
 	}
 	if promptRedacted := t.redactPayload(userPrompt); promptRedacted != "" {
@@ -2387,18 +2388,21 @@ func parsePiUsageObject(raw []byte, out *piSessionLine) error {
 			switch dt {
 			case jsonparser.Number:
 				out.CostUSD, fErr = jsoncodec.Float64(val, dt)
+				out.HasCost = fErr == nil
 			case jsonparser.Object:
-				out.CostUSD, fErr = parsePiCostObject(val)
+				out.CostUSD, out.HasCost, fErr = parsePiCostObject(val)
 			}
 		}
 		return fErr
 	})
 }
 
-func parsePiCostObject(raw []byte) (float64, error) {
-	var total float64
-	var partsSum float64
-	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+// parsePiCostObject returns the total, or the sum of the parts if there is no
+// usable total. has is false when neither is usable. A negative amount is not.
+func parsePiCostObject(raw []byte) (cost float64, has bool, err error) {
+	var total, partsSum float64
+	var hasTotal, hasParts, badPart bool
+	err = jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		if dt != jsonparser.Number {
 			return nil
 		}
@@ -2408,19 +2412,23 @@ func parsePiCostObject(raw []byte) (float64, error) {
 		}
 		switch string(key) {
 		case "total":
-			total = v
+			total, hasTotal = v, v >= 0
 		case "input", "output", "cacheRead", "cacheWrite":
 			partsSum += v
+			hasParts, badPart = true, badPart || v < 0
 		}
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	if total > 0 {
-		return total, nil
+	if hasTotal {
+		return total, true, nil
 	}
-	return partsSum, nil
+	if hasParts && !badPart {
+		return partsSum, true, nil
+	}
+	return 0, false, nil
 }
 
 func parsePiContentArray(raw []byte, out *piSessionLine, scratch *[]byte) error {

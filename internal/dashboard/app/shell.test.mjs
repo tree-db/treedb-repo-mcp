@@ -3,11 +3,15 @@ import assert from 'node:assert/strict';
 
 import {
   LEGACY_HASH_TO_VIEW,
+  activeNavId,
   buildURL,
   createStore,
+  historyMode,
   isViewVisibleInMode,
+  navTarget,
   parseRoute,
 } from './state.js';
+import { headerModel, pillDestination } from './header-model.js';
 import {
   ApiError,
   batch,
@@ -187,4 +191,99 @@ test('components formatters produce expected compact units', () => {
   assert.equal(fmtDur(420), '420ms');
   assert.equal(fmtDur(2340), '2.34s');
   assert.equal(relTime(0), '—');
+});
+
+test('headerModel shows the fleet summary only on Agents and never pairs green with an alert', () => {
+  const alerting = {
+    mode: 'multi-repo', repo_count: 4, total_disk_mib: 2048, overall_health: 'green',
+    storage_alerts: [{ kind: 'value_log' }],
+  };
+  const telemetry = headerModel(alerting, 'telemetry');
+  assert.equal(telemetry.showRibbon, false);
+  assert.equal(telemetry.showStrip, false);
+  assert.deepEqual(telemetry.pill, { kind: 'alert', tone: 'danger', text: '1 alert' });
+
+  const agents = headerModel(alerting, 'agents');
+  assert.equal(agents.showRibbon, true);
+  assert.equal(agents.showStrip, true);
+  assert.equal(agents.pill, null);
+  assert.equal(agents.reposHint, '2.0 GiB · 1 storage alert');
+  assert.equal(agents.healthTone, 'danger');
+
+  const two = headerModel({ ...alerting, storage_alerts: [{}, {}] }, 'repos');
+  assert.equal(two.pill.text, '2 alerts');
+  assert.equal(two.reposHint, '2.0 GiB · 2 storage alerts');
+});
+
+test('the header pill link keeps the current filters and drops view parameters', () => {
+  const state = { view: 'telemetry', subview: 'traces', repo: 'example/engine', window: '7d', search: 'slow', params: { trace_id: 't1' } };
+  assert.equal(buildURL('/dashboard', { ...state, ...pillDestination('alert') }),
+    '/dashboard?view=repos&subview=storage&repo=example%2Fengine&window=7d&q=slow#storageHygieneSection');
+  assert.equal(buildURL('/dashboard', { ...state, search: 'new', ...pillDestination('repos') }),
+    '/dashboard?view=repos&subview=list&repo=example%2Fengine&window=7d&q=new');
+});
+
+test('headerModel keeps the healthy pill and hides it in standalone mode', () => {
+  const healthy = { mode: 'multi-repo', repo_count: 4, overall_health: 'green', storage_alerts: [] };
+  for (const view of ['agents', 'telemetry']) {
+    const m = headerModel(healthy, view);
+    assert.deepEqual(m.pill, { kind: 'repos', tone: 'ok', text: '4 repos · green' });
+    assert.equal(m.showStrip, false);
+  }
+  assert.equal(headerModel({ ...healthy, overall_health: 'indexing' }, 'agents').pill.tone, 'warn');
+  assert.equal(headerModel({ ...healthy, mode: 'memory-serve' }, 'agents').pill, null);
+  assert.equal(headerModel(null, 'agents').pill, null);
+});
+
+test('historyMode adds a Back step for places, not filters', () => {
+  const list = parseRoute('/dashboard', '?view=telemetry&subview=traces', '');
+  const trace = { ...list, params: { trace_id: 't1' } };
+  assert.equal(historyMode(null, list), 'replace');
+  assert.equal(historyMode(list, trace), 'push');
+  assert.equal(historyMode(trace, { ...trace, params: { trace_id: 't1', span_id: 's1' } }), 'push');
+  assert.equal(historyMode(list, { ...list, view: 'agents' }), 'push');
+  for (const filter of [{ search: 'x' }, { repo: 'example/engine' }, { window: '7d' }, { params: { agent_id: 'a' } }]) {
+    assert.equal(historyMode(list, { ...list, ...filter }), 'replace');
+  }
+});
+
+test('trace links survive a round trip, and the menu marks Traces or Telemetry', () => {
+  const url = '/dashboard?view=telemetry&subview=traces&trace_id=t1&span_id=s1';
+  const route = parseRoute('/dashboard', url.slice(url.indexOf('?')), '');
+  assert.equal(buildURL('/dashboard', route), url);
+
+  assert.equal(activeNavId(route), 'traces');
+  assert.equal(activeNavId({ view: 'telemetry', subview: 'health' }), 'telemetry');
+  assert.deepEqual(navTarget('traces', { view: 'agents', subview: '' }), { view: 'telemetry', subview: 'traces' });
+  assert.deepEqual(navTarget('telemetry', route), { view: 'telemetry', subview: '' });
+  assert.deepEqual(navTarget('telemetry', { view: 'telemetry', subview: 'health' }), { view: 'telemetry', subview: 'health' });
+});
+
+test('store restore notifies once, setTraceParams never asks for a refetch, standalone falls back', () => {
+  const store = createStore(parseRoute('/dashboard', '', ''));
+  const seen = [];
+  store.subscribe((_st, changed) => seen.push(Object.keys(changed)));
+  store.restore(parseRoute('/dashboard', '?view=telemetry&subview=traces&trace_id=t1', ''));
+  assert.equal(seen.length, 1);
+  assert.ok(seen[0].includes('view') && seen[0].includes('params'));
+
+  assert.equal(store.setTraceParams('t0', { span_id: 's9' }), false, 'a page showing another trace is ignored');
+  assert.equal(store.setTraceParams('t1', { span_id: 's1' }), true);
+  assert.deepEqual(seen[1], ['urlParams']);
+  assert.equal(store.getState().params.span_id, 's1');
+
+  store.restore(parseRoute('/dashboard', '?view=telemetry&subview=traces&trace_id=t1&span_id=s0', ''));
+  assert.deepEqual(seen[2], ['spanParam'], 'another span of the open trace needs no refetch');
+  assert.equal(store.getState().params.span_id, 's0');
+  store.restore(parseRoute('/dashboard', '?view=telemetry&subview=traces&trace_id=t2&span_id=s0', ''));
+  assert.ok(seen[3].includes('params'), 'another trace does');
+
+  store.navigate('agents');
+  assert.equal(store.setTraceParams('t2', { span_id: 's1' }), false, 'so is a page the user has left');
+  assert.deepEqual(store.getState().params, {});
+
+  store.setOverview({ mode: 'memory-serve' });
+  store.restore(parseRoute('/dashboard', '?view=telemetry&subview=traces&trace_id=t1', ''));
+  assert.equal(store.getState().view, 'agents');
+  assert.deepEqual(store.getState().params, {});
 });

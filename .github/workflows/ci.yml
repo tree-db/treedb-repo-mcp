@@ -31,6 +31,10 @@ jobs:
         if: matrix.shard == 'rest'
         run: python3 -B -m unittest discover -s cmd/treedb-repo-mcp/codexbridge
 
+      - name: Test agent presence hook
+        if: matrix.shard == 'rest'
+        run: python3 -B -m unittest scripts/test_treedb_agent_hook.py
+
       - name: Test release asset publication
         if: matrix.shard == 'rest'
         run: python3 -B -m unittest discover -s scripts -p "test_release*.py"
@@ -114,6 +118,22 @@ jobs:
           npm ci
           npm run typecheck
           npm test
+
+  claude-treedb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Test plugin scripts
+        run: python3 -B -m unittest discover -s packages/claude-treedb/tests
+      - name: Validate plugin and marketplace
+        run: |
+          npm install --global @anthropic-ai/claude-code@2.1.354
+          claude plugin validate --strict packages/claude-treedb
+          claude plugin validate --strict .
 
   dashboard:
     runs-on: ubuntu-latest

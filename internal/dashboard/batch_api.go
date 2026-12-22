@@ -24,22 +24,23 @@ const (
 // permitted inside POST /api/batch. Streaming/long-poll endpoints, mutating
 // routes, and /api/batch itself (recursion) are intentionally excluded.
 var batchAllowedPaths = map[string]struct{}{
-	"/api/dashboard":      {},
-	"/api/overview":       {},
-	"/api/agents":         {},
-	"/api/compute":        {},
-	"/api/leases":         {},
-	"/api/messages":       {},
-	"/api/turns":          {},
-	"/api/activity-log":   {},
-	"/api/activity":       {},
-	"/api/events":         {},
-	"/api/sessions":       {},
-	"/api/sessions/calls": {},
-	"/api/memories":       {},
-	"/api/schema-health":  {},
-	"/api/traces":         {},
-	"/api/traces/rollups": {},
+	"/api/dashboard":         {},
+	"/api/overview":          {},
+	"/api/agents":            {},
+	"/api/compute":           {},
+	"/api/leases":            {},
+	"/api/messages":          {},
+	"/api/turns":             {},
+	"/api/activity-log":      {},
+	"/api/activity":          {},
+	"/api/events":            {},
+	"/api/sessions":          {},
+	"/api/sessions/calls":    {},
+	"/api/memories":          {},
+	"/api/schema-health":     {},
+	"/api/traces":            {},
+	"/api/traces/rollups":    {},
+	"/api/traces/timeseries": {},
 }
 
 type batchSubRequest struct {
@@ -266,7 +267,7 @@ func (h *Handler) handleBatch(w http.ResponseWriter, r *http.Request) {
 		i, req := i, req
 		go func() {
 			defer wg.Done()
-			subReq, reqErr := http.NewRequestWithContext(r.Context(), http.MethodGet, req.Path, nil)
+			subReq, reqErr := http.NewRequestWithContext(withBatchSubRequest(r.Context()), http.MethodGet, req.Path, nil)
 			if reqErr != nil {
 				subResults[i] = batchSubResult{
 					Status:    http.StatusBadRequest,

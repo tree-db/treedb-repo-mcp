@@ -237,6 +237,8 @@ func TestHarnessHookScriptLifecycle(t *testing.T) {
 			"TREEDB_HOOK_SYNC=1",
 			"TREEDB_HOOK_THROTTLE_SEC=60",
 			"TREEDB_HOOK_STATE_DIR="+stateDir,
+			// Set when the tests run inside Claude Code, which changes the Stop reply.
+			"CLAUDE_CODE_SESSION_ID=",
 		)
 		out, err := cmd.CombinedOutput()
 		if err != nil {

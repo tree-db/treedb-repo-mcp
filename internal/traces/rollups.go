@@ -1,18 +1,24 @@
 package traces
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
-	"treedb.dev/collections"
 	"github.com/zeebo/xxh3"
+	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
@@ -22,7 +28,7 @@ import (
 const (
 	ExecutionPathRowScan                 = "row_scan"
 	ExecutionPathTypedColumnPart         = "typed_column_part"
-	ExecutionPathTypedColumnPartHybrid   = "typed_column_part+sample_doc_fetch"
+	ExecutionPathTypedColumnPartHybrid   = "typed_column_part+error_doc_fetch"
 	ExecutionPathTypedColumnPartQuantile = "typed_column_part_scan"
 )
 
@@ -37,6 +43,29 @@ const DefaultAdaptiveSelectiveSpanThreshold = 512
 // DefaultMaxScanSpans in production.
 var defaultMaxScanSpans = DefaultMaxScanSpans
 
+// beforeErrorDocReads is a package-internal test hook that runs between the
+// column scan and the error document reads. It is always nil in production.
+var beforeErrorDocReads func()
+
+// beforeEncryptedSampleRead is a package-internal test hook that runs before the
+// document of an encrypted group is read again. It is always nil in production.
+var beforeEncryptedSampleRead func()
+
+const (
+	// OtherErrorGroup is the error_type and fingerprint of the group that counts
+	// error spans beyond the maxDistinctErrorGroups distinct groups of a request.
+	OtherErrorGroup = "other"
+
+	maxDistinctErrorGroups  = 1000
+	maxErrorTypesPerGroup   = 10
+	maxNormalizedErrorBytes = 200
+	maxSampleMessageBytes   = 4 << 10
+)
+
+// errErrorDocMissing reports that an error span was deleted between the column
+// scan and the read of its document.
+var errErrorDocMissing = errors.New("traces: error span deleted during rollup")
+
 // ComputeRollups aggregates token, cache-hit, cost, latency percentile, and top
 // error group KPIs over a time window while enforcing Stage 0 RLS Scope.
 //
@@ -48,6 +77,10 @@ var defaultMaxScanSpans = DefaultMaxScanSpans
 //     with q.ForceColumnar=true execute through gomap's native
 //     ScanProjectedColumnsParallel path when typed_column_part sidecars are
 //     active and Scope does not require array-valued ACLGroups matching.
+//
+// After StartTotals, the hourly blocks answer first. The paths above are then
+// used only for ForceColumnar, a session filter, a tenant that the engine has to
+// enforce, and when the newest hour alone exceeds the scan limit.
 func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRollups, error) {
 	res := TraceRollups{TopErrors: []ErrorGroup{}}
 	if s == nil {
@@ -61,33 +94,41 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 	}
 
 	now := time.Now().UTC()
-	nowNs := now.UnixNano()
-	sinceNs := q.SinceNs
-	if sinceNs == 0 {
-		win := q.Window
-		if win <= 0 {
-			win = DefaultRollupWindow
+	f := q.filter(now)
+	var hourly *TraceRollups
+	if s.totals.inUse.Load() && !q.ForceColumnar && f.sessionID == "" && f.sinceNs > 0 && !s.engineScoped(ctx, f.scope) {
+		f.alignSince(q)
+		if f.untilNs <= 0 {
+			f.untilNs = now.UnixNano() // like ComputeTimeseries
 		}
-		sinceNs = now.Add(-win).UnixNano()
-	}
-	maxScan := q.MaxScanSpans
-	if maxScan <= 0 {
-		maxScan = defaultMaxScanSpans
+		if totals, ok, err := s.computeRollupsHourly(ctx, f, now); err != nil {
+			return res, err
+		} else if ok {
+			totals.setCovered(f, now)
+			if indexed := f.repo != "" || f.model != "" || f.agentID != "" || f.toolName != ""; totals.Complete || !indexed {
+				return totals, nil
+			}
+			hourly = &totals
+		}
 	}
 
-	cs := compileScope(q.Scope)
-	f := spanScanFilter{
-		agentID:      strings.TrimSpace(q.AgentID),
-		sessionID:    strings.TrimSpace(q.SessionID),
-		repo:         strings.TrimSpace(q.Repo),
-		client:       strings.TrimSpace(q.Client),
-		model:        strings.TrimSpace(q.Model),
-		sinceNs:      sinceNs,
-		untilNs:      q.UntilNs,
-		maxScanSpans: maxScan,
-		needPayloads: false, // metadata-only scan: never allocate heavy payload strings
-		scope:        cs,
+	// While blocks are missing, spans of others can use up the limit above. The
+	// index of a filter may still find every match.
+	res, err := s.computeRollupsScan(ctx, q, f, now.UnixNano())
+	if err != nil {
+		return res, err
 	}
+	res.setCovered(f, now)
+	if hourly != nil && !res.Complete {
+		return *hourly, nil
+	}
+	return res, nil
+}
+
+// computeRollupsScan answers from the spans, at most f.maxScanSpans of them.
+func (s *TraceStore) computeRollupsScan(ctx context.Context, q RollupQuery, f spanScanFilter, nowNs int64) (TraceRollups, error) {
+	res := TraceRollups{TopErrors: []ErrorGroup{}}
+	cs, sinceNs := f.scope, f.sinceNs
 
 	// Columnar fast path: eligible when typed_column_part sidecars are active
 	// and Stage 0 RLS Scope does not require array-valued ACLGroups matching.
@@ -115,7 +156,7 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 	// If the short-window row_scan shortcut exhausted its 5*maxScanSpans
 	// timestamp inspection budget before reaching maxScanSpans matching spans,
 	// fall back to columnar dictionary scanning to preserve exact filtered completeness.
-	if columnarEligible && !useColumnarFirst && rowRes.Truncated && rowRes.TotalSpans < maxScan {
+	if columnarEligible && !useColumnarFirst && rowRes.Truncated && rowRes.TotalSpans < f.maxScanSpans {
 		colRes, fallback, colErr := s.computeRollupsColumnar(ctx, f)
 		if colErr != nil {
 			return res, colErr
@@ -219,34 +260,327 @@ func (s *TraceStore) isSelectiveEqualityFilter(ctx context.Context, f spanScanFi
 	return false
 }
 
-type columnarErrGroupAcc struct {
-	count         int
-	bestStartNs   int64
-	bestTraceID   string
-	bestSpanID    string
-	hasBestSample bool
+// errorSpan is what a rollup keeps for each matching error span.
+type errorSpan struct {
+	startNs     int64
+	traceID     string
+	spanID      string
+	errorType   string
+	storedGroup string // SpanRecord.ErrorGroup
+
+	group     uint64 // see errorGroupOf
+	encrypted bool   // the message is encrypted, so groups has to read it again
+
+	// cipherHash identifies the ciphertext of an encrypted message, to notice a
+	// change before it is read again. It must not leave this package.
+	cipherHash uint64
 }
 
-func (a *columnarErrGroupAcc) consider(startNs int64, traceID, spanID string) {
-	a.count++
-	if !a.hasBestSample || startNs > a.bestStartNs || (startNs == a.bestStartNs && (traceID < a.bestTraceID || (traceID == a.bestTraceID && spanID < a.bestSpanID))) {
-		a.hasBestSample = true
-		a.bestStartNs = startNs
-		a.bestTraceID = strings.Clone(traceID)
-		a.bestSpanID = strings.Clone(spanID)
+// compareErrorSpans is the fixed order in which both execution paths group
+// errors: newest first, then trace ID, then span ID.
+func compareErrorSpans(a, b errorSpan) int {
+	return cmp.Or(
+		cmp.Compare(b.startNs, a.startNs),
+		cmp.Compare(a.traceID, b.traceID),
+		cmp.Compare(a.spanID, b.spanID),
+	)
+}
+
+type errorTextKind int
+
+const (
+	noErrorText errorTextKind = iota
+	plainErrorText
+	encryptedErrorText
+)
+
+// errorGroupOf returns the trimmed error type of an error span, the group it
+// counts in, and the kind of message it has. The group is the hash of one of:
+//   - "msg:" + normalized message, for a plain message
+//   - "enc:" + error type, for an encrypted message
+//   - "type:" + error type, for an empty message or a redacted scope
+//
+// stored is the group that Prune kept when it cleared a plain message. It stands
+// for that message, so a redacted scope ignores it.
+func errorGroupOf(errorType, message, encAlg, stored string, redact bool) (string, uint64, errorTextKind) {
+	if errorType = strings.TrimSpace(errorType); errorType == "" {
+		errorType = "error"
 	}
-}
-
-func (a *columnarErrGroupAcc) merge(other *columnarErrGroupAcc) {
-	a.count += other.count
-	if other.hasBestSample {
-		if !a.hasBestSample || other.bestStartNs > a.bestStartNs || (other.bestStartNs == a.bestStartNs && (other.bestTraceID < a.bestTraceID || (other.bestTraceID == a.bestTraceID && other.bestSpanID < a.bestSpanID))) {
-			a.hasBestSample = true
-			a.bestStartNs = other.bestStartNs
-			a.bestTraceID = other.bestTraceID
-			a.bestSpanID = other.bestSpanID
+	if !redact {
+		if message != "" && encAlg != "" {
+			return errorType, xxh3.HashString("enc:" + errorType), encryptedErrorText
+		}
+		if norm := normalizeErrorMessage(message); norm != "" {
+			return errorType, xxh3.HashString("msg:" + norm), plainErrorText
+		}
+		if group, err := strconv.ParseUint(stored, 16, 64); err == nil && group != 0 {
+			return errorType, group, noErrorText
 		}
 	}
+	return errorType, xxh3.HashString("type:" + errorType), noErrorText
+}
+
+func (rec *SpanRecord) errorGroup() uint64 {
+	_, group, _ := errorGroupOf(rec.ErrorType, rec.ErrorMessage, rec.PayloadEncAlg, rec.ErrorGroup, false)
+	return group
+}
+
+func fingerprint(group uint64) string { return fmt.Sprintf("%016x", group) }
+
+// errorSample is the newest plain message seen for a group, already clipped.
+type errorSample struct {
+	span errorSpan
+	text string
+}
+
+// errorGrouper turns error spans, added in any order, into top error groups.
+// Both execution paths use it so that they return the same groups.
+type errorGrouper struct {
+	redact    bool // Scope.RedactPayloads: use no message at all
+	spans     []errorSpan
+	samples   map[uint64]errorSample // at most maxDistinctErrorGroups newest groups
+	oldestKey uint64                 // group of the oldest sample, or 0 when unknown
+}
+
+// add records one error span. Ciphertext is not kept: part of one cannot be
+// decrypted, and whole ones are large. groups reads it again for the groups it
+// returns.
+func (g *errorGrouper) add(sp errorSpan, message, encAlg string) {
+	var text errorTextKind
+	sp.errorType, sp.group, text = errorGroupOf(sp.errorType, message, encAlg, sp.storedGroup, g.redact)
+	if text == encryptedErrorText {
+		sp.encrypted, sp.cipherHash = true, xxh3.HashString(message)
+	}
+	g.spans = append(g.spans, sp)
+	if text == plainErrorText {
+		g.keepSample(errorSample{span: sp, text: clipSampleMessage(message)})
+	}
+}
+
+// keepSample keeps the newest sample of the maxDistinctErrorGroups newest keys.
+// A dropped key can only be admitted by groups() after a newer span brings a
+// newer sample, so an admitted key always has its right sample.
+func (g *errorGrouper) keepSample(s errorSample) {
+	key := s.span.group
+	if cur, ok := g.samples[key]; ok {
+		if compareErrorSpans(s.span, cur.span) < 0 {
+			g.samples[key] = s
+			if key == g.oldestKey {
+				g.oldestKey = 0
+			}
+		}
+		return
+	}
+	if len(g.samples) >= maxDistinctErrorGroups {
+		if g.oldestKey == 0 {
+			for k, v := range g.samples {
+				if g.oldestKey == 0 || compareErrorSpans(v.span, g.samples[g.oldestKey].span) > 0 {
+					g.oldestKey = k
+				}
+			}
+		}
+		if compareErrorSpans(s.span, g.samples[g.oldestKey].span) > 0 {
+			return
+		}
+		delete(g.samples, g.oldestKey)
+		g.oldestKey = 0
+	}
+	if g.samples == nil {
+		g.samples = make(map[uint64]errorSample)
+	}
+	g.samples[key] = s
+}
+
+// groups returns the maxTopErrorGroups largest groups. The first
+// maxDistinctErrorGroups distinct keys in the fixed order get a group; spans of
+// any later key are counted in one trailing OtherErrorGroup. encryptedSample is
+// called for the newest span of each returned encrypted group.
+func (g *errorGrouper) groups(encryptedSample func(errorSpan) (string, error)) ([]ErrorGroup, error) {
+	slices.SortFunc(g.spans, compareErrorSpans)
+	byGroup := make(map[uint64]*errorGroupAcc)
+	accs := make([]*errorGroupAcc, 0, 16)
+	other := 0
+	for i := range g.spans {
+		sp := &g.spans[i]
+		acc := byGroup[sp.group]
+		if acc == nil {
+			if len(byGroup) >= maxDistinctErrorGroups {
+				other++
+				continue
+			}
+			acc = &errorGroupAcc{newest: *sp, types: make(map[string]int, 1)}
+			byGroup[sp.group] = acc
+			accs = append(accs, acc)
+		}
+		acc.types[sp.errorType]++
+	}
+	return topErrorGroups(accs, other, func(acc *errorGroupAcc) (traceID, message string, err error) {
+		if acc.newest.encrypted {
+			message, err = encryptedSample(acc.newest)
+		} else {
+			message = g.samples[acc.newest.group].text
+		}
+		return acc.newest.traceID, message, err
+	})
+}
+
+// errorGroupAcc counts the spans of one error group.
+type errorGroupAcc struct {
+	newest errorSpan
+	types  map[string]int // spans by error type
+}
+
+// topErrorGroups returns the maxTopErrorGroups largest groups, with the trace ID
+// and message that sample returns for each, and a last group for other spans.
+func topErrorGroups(accs []*errorGroupAcc, other int, sample func(*errorGroupAcc) (traceID, message string, err error)) ([]ErrorGroup, error) {
+	type ranked struct {
+		acc *errorGroupAcc
+		out ErrorGroup
+	}
+	groups := make([]ranked, 0, len(accs))
+	for _, acc := range accs {
+		out := ErrorGroup{Fingerprint: fingerprint(acc.newest.group)}
+		types := make([]string, 0, len(acc.types))
+		for et, n := range acc.types {
+			types = append(types, et)
+			out.Count += n
+		}
+		slices.SortFunc(types, func(a, b string) int {
+			return cmp.Or(cmp.Compare(acc.types[b], acc.types[a]), cmp.Compare(a, b))
+		})
+		out.ErrorType = types[0]
+		out.ErrorTypes = types[:min(len(types), maxErrorTypesPerGroup)]
+		groups = append(groups, ranked{acc, out})
+	}
+	slices.SortFunc(groups, func(a, b ranked) int {
+		return cmp.Or(
+			cmp.Compare(b.out.Count, a.out.Count),
+			cmp.Compare(a.out.ErrorType, b.out.ErrorType),
+			cmp.Compare(a.out.Fingerprint, b.out.Fingerprint),
+		)
+	})
+
+	out := make([]ErrorGroup, 0, min(len(groups), maxTopErrorGroups)+1)
+	for _, g := range groups[:min(len(groups), maxTopErrorGroups)] {
+		var err error
+		if g.out.SampleTraceID, g.out.SampleMessage, err = sample(g.acc); err != nil {
+			return nil, err
+		}
+		out = append(out, g.out)
+	}
+	if other > 0 {
+		out = append(out, ErrorGroup{ErrorType: OtherErrorGroup, Fingerprint: OtherErrorGroup, Count: other})
+	}
+	return out, nil
+}
+
+// clipSampleMessage limits msg to maxSampleMessageBytes, cutting between UTF-8
+// characters and ending in "…" when it is longer. A clipped result is a copy, so
+// it does not keep msg in memory.
+func clipSampleMessage(msg string) string {
+	const ellipsis = "…"
+	if len(msg) <= maxSampleMessageBytes {
+		return msg
+	}
+	cut := maxSampleMessageBytes - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut] + ellipsis
+}
+
+// normalizeErrorMessage reduces a message to a grouping key of at most
+// maxNormalizedErrorBytes: lower case, single spaces, and placeholders for
+// UUIDs, hex runs of 8 or more, and numbers.
+func normalizeErrorMessage(msg string) string {
+	out := make([]byte, 0, maxNormalizedErrorBytes)
+	space := false
+	for i := 0; i < len(msg); {
+		r, runeSize := utf8.DecodeRuneInString(msg[i:])
+		if unicode.IsSpace(r) {
+			space = len(out) > 0
+			i += runeSize
+			continue
+		}
+		piece, size := "", 0
+		if isASCIIAlnum(msg[i]) && (i == 0 || !isASCIIAlnum(msg[i-1])) {
+			piece, size = idPlaceholder(msg[i:])
+		}
+		if piece == "" {
+			if n := numberLen(msg[i:]); n > 0 {
+				piece, size = "<n>", n
+			} else {
+				piece, size = string(unicode.ToLower(r)), runeSize
+			}
+		}
+		if space {
+			piece = " " + piece
+			space = false
+		}
+		if len(out)+len(piece) > maxNormalizedErrorBytes {
+			break
+		}
+		out = append(out, piece...)
+		i += size
+	}
+	return string(out)
+}
+
+// idPlaceholder matches a UUID or hex ID at the start of s and returns its
+// placeholder and length, or "" when there is none.
+func idPlaceholder(s string) (string, int) {
+	end := 0
+	for end < len(s) && isASCIIAlnum(s[end]) {
+		end++
+	}
+	if end == 8 && len(s) >= 36 && (len(s) == 36 || !isASCIIAlnum(s[36])) {
+		isUUID := true
+		for i := 0; i < 36 && isUUID; i++ {
+			if i == 8 || i == 13 || i == 18 || i == 23 {
+				isUUID = s[i] == '-'
+			} else {
+				isUUID = isHexDigit(s[i])
+			}
+		}
+		if isUUID {
+			return "<uuid>", 36
+		}
+	}
+	digits, prefixed := s[:end], false
+	if end > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		digits, prefixed = s[2:end], true
+	}
+	hasLetter := false
+	for i := 0; i < len(digits); i++ {
+		if !isHexDigit(digits[i]) {
+			return "", 0
+		}
+		hasLetter = hasLetter || digits[i] > '9'
+	}
+	if prefixed || (hasLetter && len(digits) >= 8) {
+		return "<hex>", end
+	}
+	return "", 0
+}
+
+// numberLen returns the length of the number (such as 42, 1.5 or 10.0.0.1) at
+// the start of s, or 0.
+func numberLen(s string) int {
+	n := 0
+	for n < len(s) && (isDigit(s[n]) || (s[n] == '.' && n > 0 && isDigit(s[n-1]) && n+1 < len(s) && isDigit(s[n+1]))) {
+		n++
+	}
+	return n
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+func isHexDigit(c byte) bool {
+	return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func isASCIIAlnum(c byte) bool {
+	return isDigit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 type columnarRollupWorkerAcc struct {
@@ -260,12 +594,23 @@ type columnarRollupWorkerAcc struct {
 	costUSD           float64
 	traceHashes       map[uint64]struct{}
 	durations         []int64
-	errGroups         map[string]*columnarErrGroupAcc
+	errSpans          []errorSpan
+	errTypes          map[string]string // interned error types
 }
 
 func (s *TraceStore) computeRollupsColumnar(ctx context.Context, f spanScanFilter) (TraceRollups, bool, error) {
+	rescanned := false
 	for attempt := 0; attempt < 6; attempt++ {
 		res, fallback, err := s.computeRollupsColumnarOnce(ctx, f)
+		if errors.Is(err, errErrorDocMissing) {
+			// The totals include a span that no longer exists. A row scan would
+			// not count it, so scan again, then leave it to the row scan.
+			if rescanned {
+				return res, true, nil
+			}
+			rescanned = true
+			continue
+		}
 		if err != nil && isRetriableReadSpanErr(err) && attempt < 5 {
 			select {
 			case <-ctx.Done():
@@ -274,9 +619,16 @@ func (s *TraceStore) computeRollupsColumnar(ctx context.Context, f spanScanFilte
 			}
 			continue
 		}
+		if err == nil && !fallback && res.CostUSD != 0 {
+			// The source of a cost is not in the columns.
+			var reads int
+			res.CostEstimated, reads, err = s.anyCostEstimated(ctx, f)
+			res.DocFetches += reads
+			res.MetricPaths["cost_estimated"] = ExecutionPathRowScan
+		}
 		return res, fallback, err
 	}
-	return TraceRollups{TopErrors: []ErrorGroup{}}, false, nil
+	return TraceRollups{TopErrors: []ErrorGroup{}}, true, nil
 }
 
 func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanFilter) (TraceRollups, bool, error) {
@@ -435,7 +787,7 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 			acc := &columnarRollupWorkerAcc{
 				traceHashes: make(map[uint64]struct{}, 256),
 				durations:   make([]int64, 0, 256),
-				errGroups:   make(map[string]*columnarErrGroupAcc, 8),
+				errTypes:    make(map[string]string, 8),
 			}
 			workerAccs[workerID] = acc
 			return acc
@@ -445,7 +797,7 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 		acc := &columnarRollupWorkerAcc{
 			traceHashes: make(map[uint64]struct{}, 256),
 			durations:   make([]int64, 0, 256),
-			errGroups:   make(map[string]*columnarErrGroupAcc, 8),
+			errTypes:    make(map[string]string, 8),
 		}
 		workerAccs = append(workerAccs, acc)
 		return acc
@@ -596,7 +948,7 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 			acc.cacheCreateTokens += projectedInt64At(cCacheC, r)
 			acc.costUSD += projectedFloat64At(cCost, r)
 
-			if dur := projectedInt64At(cDur, r); dur >= 0 {
+			if dur := projectedInt64At(cDur, r); dur > 0 {
 				acc.durations = append(acc.durations, dur)
 			}
 
@@ -604,17 +956,20 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 			errType := projectedStringAt(cErrType, r)
 			if isErrStatus || errType != "" {
 				acc.errorSpans++
-				et := strings.TrimSpace(errType)
-				if et == "" {
-					et = "error"
+				// Past the scan cap this result is discarded for a row scan.
+				if f.maxScanSpans <= 0 || acc.totalSpans <= f.maxScanSpans {
+					et, ok := acc.errTypes[errType]
+					if !ok {
+						et = strings.Clone(errType)
+						acc.errTypes[et] = et
+					}
+					acc.errSpans = append(acc.errSpans, errorSpan{
+						startNs:   startNs,
+						traceID:   strings.Clone(projectedStringAt(cTrace, r)),
+						spanID:    strings.Clone(projectedStringAt(cSpan, r)),
+						errorType: et,
+					})
 				}
-				g, ok := acc.errGroups[et]
-				if !ok {
-					etCopy := strings.Clone(et)
-					g = &columnarErrGroupAcc{}
-					acc.errGroups[etCopy] = g
-				}
-				g.consider(startNs, projectedStringAt(cTrace, r), projectedStringAt(cSpan, r))
 			}
 		}
 		return nil
@@ -656,7 +1011,7 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 	// Distinct trace count.
 	mergedTraces := make(map[uint64]struct{}, totalTracesEst)
 	durations := make([]int64, 0, totalDur)
-	mergedErrs := make(map[string]*columnarErrGroupAcc, 16)
+	errSpans := make([]errorSpan, 0, res.ErrorSpans)
 	for _, acc := range workerAccs {
 		if acc == nil {
 			continue
@@ -665,23 +1020,13 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 			mergedTraces[h] = struct{}{}
 		}
 		durations = append(durations, acc.durations...)
-		for et, g := range acc.errGroups {
-			dst, ok := mergedErrs[et]
-			if !ok {
-				cp := *g
-				mergedErrs[et] = &cp
-			} else {
-				dst.merge(g)
-			}
-		}
+		errSpans = append(errSpans, acc.errSpans...)
 	}
 
 	res.TotalTraces = len(mergedTraces)
-	if denom := res.InputTokens + res.CacheReadTokens + res.CacheCreateTokens; denom > 0 {
-		pct := float64(res.CacheReadTokens) * 100.0 / float64(denom)
-		res.CacheHitPct = math.Round(pct*10) / 10
-	}
+	res.setCacheHitPct()
 
+	res.LatencySamples = len(durations)
 	if len(durations) > 0 {
 		sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
 		res.P50LatencyMs = float64(percentileInt64(durations, 0.50))
@@ -689,84 +1034,151 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 	}
 
 	docFetches := 0
-	if len(mergedErrs) > 0 {
-		type rankedErr struct {
-			errorType string
-			acc       *columnarErrGroupAcc
-		}
-		ranked := make([]rankedErr, 0, len(mergedErrs))
-		for et, g := range mergedErrs {
-			ranked = append(ranked, rankedErr{errorType: et, acc: g})
-		}
-		sort.Slice(ranked, func(i, j int) bool {
-			if ranked[i].acc.count != ranked[j].acc.count {
-				return ranked[i].acc.count > ranked[j].acc.count
+	if len(errSpans) > 0 {
+		grouper := errorGrouper{redact: f.scope != nil && f.scope.redactPayloads}
+		if grouper.redact {
+			for _, sp := range errSpans {
+				grouper.add(sp, "", "")
 			}
-			return ranked[i].errorType < ranked[j].errorType
-		})
-		if len(ranked) > maxTopErrorGroups {
-			ranked = ranked[:maxTopErrorGroups]
-		}
-
-		groups := make([]ErrorGroup, 0, len(ranked))
-		needSampleMsg := f.scope == nil || !f.scope.redactPayloads
-		var reader *doccodec.Reader
-		var rawBuf, scratch []byte
-		if needSampleMsg {
-			var rErr error
-			reader, rErr = doccodec.NewReader(col)
-			if rErr != nil {
-				return res, false, rErr
+			if res.TopErrors, err = grouper.groups(nil); err != nil {
+				return res, false, err
+			}
+		} else {
+			reader, err := doccodec.NewReader(col)
+			if err != nil {
+				return res, false, err
 			}
 			defer reader.Close()
-		}
-
-		for _, item := range ranked {
-			eg := ErrorGroup{
-				ErrorType:     item.errorType,
-				Count:         item.acc.count,
-				SampleTraceID: item.acc.bestTraceID,
+			docs := errorDocReader{ctx: rlsCtx, reader: reader}
+			if err := docs.addMessages(errSpans, &grouper); err != nil {
+				return res, false, err
 			}
-			if needSampleMsg && item.acc.hasBestSample {
-				doc, buf, found, gErr := reader.GetIntoJSONContext(rlsCtx, SpanKey(item.acc.bestTraceID, item.acc.bestSpanID), rawBuf)
-				rawBuf = buf
-				docFetches++
-				if gErr != nil {
-					return res, false, gErr
-				}
-				if found && len(doc) > 0 {
-					sampleMsg, encAlg, tenantID, dErr := extractErrorMessageEncAlgAndTenant(doc, &scratch)
-					if dErr != nil {
-						return res, false, dErr
-					}
-					if sampleMsg != "" && encAlg != "" {
-						if s.opts.PayloadCipher == nil {
-							sampleMsg = ""
-						} else {
-							dec, decErr := decryptSpanField(ctx, s.opts.PayloadCipher, tenantID, item.acc.bestTraceID, item.acc.bestSpanID, "error_message", sampleMsg)
-							if decErr != nil {
-								return res, false, decErr
-							}
-							sampleMsg = dec
-						}
-					}
-					eg.SampleMessage = sampleMsg
-				}
+			if res.TopErrors, err = grouper.groups(func(sp errorSpan) (string, error) {
+				return docs.encryptedSample(s.opts.PayloadCipher, sp)
+			}); err != nil {
+				return res, false, err
 			}
-			groups = append(groups, eg)
+			docFetches = docs.reads
 		}
-		res.TopErrors = groups
 	}
 
+	res.MetricPaths = columnarMetricPaths(docFetches)
 	res.ColumnarAggUsed = true
 	res.DocFetches = docFetches
-	if docFetches == 0 {
+	if len(errSpans) == 0 || (f.scope != nil && f.scope.redactPayloads) {
 		res.ExecutionPath = ExecutionPathTypedColumnPart
 	} else {
 		res.ExecutionPath = ExecutionPathTypedColumnPartHybrid
 	}
-	res.MetricPaths = columnarMetricPaths(docFetches)
 	return res, false, nil
+}
+
+// anyCostEstimated reads matching spans until one has an estimated cost. It also
+// returns true when the scan stops early, because an estimate cannot be ruled out.
+// The caller must not hold s.mu.
+func (s *TraceStore) anyCostEstimated(ctx context.Context, f spanScanFilter) (found bool, reads int, err error) {
+	_, reads, truncated, err := s.scanFilteredSpansWithStatsStoppable(ctx, f, func(rec *SpanRecord, _ bool) bool {
+		found = found || rec.CostSource == costEstimated
+		return !found
+	}, nil)
+	return found || truncated, reads, err
+}
+
+// errorDocReader reads the documents of error spans and counts the reads.
+type errorDocReader struct {
+	ctx    context.Context // carries the RLS principal
+	reader *doccodec.Reader
+	view   *collections.CollectionReadView // snapshot of the scan, or nil to read the latest state
+	reads  int
+
+	key, rawBuf, scratch []byte
+}
+
+// errorDoc holds the fields of a span document that decide its error group.
+type errorDoc struct {
+	message, encAlg, tenantID, group string
+}
+
+// read returns the stored error message of sp. found is false when the document
+// no longer exists.
+func (r *errorDocReader) read(sp errorSpan) (out errorDoc, found bool, err error) {
+	if err := r.ctx.Err(); err != nil {
+		return errorDoc{}, false, err
+	}
+	r.key = appendSpanKey(r.key[:0], sp.traceID, sp.spanID)
+	r.reads++
+	var doc []byte
+	if r.view != nil {
+		r.rawBuf, _, found, err = r.view.GetIntoWithFormat(r.key, r.rawBuf[:0])
+		if err == nil && found {
+			doc, err = r.reader.JSON(r.rawBuf)
+		}
+	} else {
+		doc, r.rawBuf, found, err = r.reader.GetIntoJSONContext(r.ctx, r.key, r.rawBuf)
+	}
+	if err != nil || !found || len(doc) == 0 {
+		return errorDoc{}, false, err
+	}
+	out, err = decodeErrorDoc(doc, &r.scratch)
+	return out, err == nil, err
+}
+
+// addMessages adds each span to g with the message from its document, newest first.
+func (r *errorDocReader) addMessages(spans []errorSpan, g *errorGrouper) error {
+	if beforeErrorDocReads != nil {
+		beforeErrorDocReads()
+	}
+	slices.SortFunc(spans, compareErrorSpans)
+	g.spans = make([]errorSpan, 0, len(spans))
+	for _, sp := range spans {
+		doc, found, err := r.read(sp)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return errErrorDocMissing
+		}
+		sp.storedGroup = doc.group
+		g.add(sp, doc.message, doc.encAlg)
+	}
+	return nil
+}
+
+// encryptedSample reads the document of sp again and decrypts its message. It
+// returns "" without a cipher, or when the document is gone or its message has
+// changed since it was grouped.
+func (r *errorDocReader) encryptedSample(cipher PayloadCipher, sp errorSpan) (string, error) {
+	if cipher == nil {
+		return "", nil
+	}
+	if beforeEncryptedSampleRead != nil {
+		beforeEncryptedSampleRead()
+	}
+	doc, found, err := r.read(sp)
+	if err != nil || !found || doc.encAlg == "" || xxh3.HashString(doc.message) != sp.cipherHash {
+		return "", err
+	}
+	dec, err := decryptSpanField(r.ctx, cipher, doc.tenantID, sp.traceID, sp.spanID, "error_message", doc.message)
+	if err != nil {
+		return "", err
+	}
+	return clipSampleMessage(dec), nil
+}
+
+// withErrorDocReader calls fn with a reader of the latest state.
+func (s *TraceStore) withErrorDocReader(ctx context.Context, scope *compiledScope, fn func(errorDocReader) (int, error)) (int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	col := s.spansCollection()
+	if s.closed || col == nil {
+		return 0, errors.New("traces: store is closed")
+	}
+	reader, err := doccodec.NewReader(col)
+	if err != nil {
+		return 0, err
+	}
+	defer reader.Close()
+	return fn(errorDocReader{ctx: s.rlsScopeContext(ctx, scope), reader: reader})
 }
 
 func columnarMetricPaths(docFetches int) map[string]string {
@@ -800,16 +1212,19 @@ func (s *TraceStore) computeRollupsRowScan(ctx context.Context, f spanScanFilter
 
 	traceIDs := make(map[string]struct{})
 	durations := make([]int64, 0, 256)
-	type rowErrGroupAcc struct {
-		group       ErrorGroup
-		bestStartNs int64
-		bestSpanID  string
-		hasSample   bool
-	}
-	errGroups := make(map[string]*rowErrGroupAcc)
-	var sampleDecErr error
+	grouper := errorGrouper{redact: f.scope != nil && f.scope.redactPayloads}
 
-	_, docFetches, truncated, err := s.scanFilteredSpansWithStats(ctx, f, func(rec *SpanRecord) {
+	grouped := false
+	groupErrors := func(docs errorDocReader) (int, error) {
+		grouped = true
+		var err error
+		res.TopErrors, err = grouper.groups(func(sp errorSpan) (string, error) {
+			return docs.encryptedSample(s.opts.PayloadCipher, sp)
+		})
+		return docs.reads, err
+	}
+
+	_, docFetches, truncated, err := s.scanFilteredSpansWithStatsStoppable(ctx, f, func(rec *SpanRecord, _ bool) bool {
 		res.TotalSpans++
 		traceIDs[rec.TraceID] = struct{}{}
 		res.InputTokens += rec.InputTokens
@@ -818,104 +1233,74 @@ func (s *TraceStore) computeRollupsRowScan(ctx context.Context, f spanScanFilter
 		res.CacheReadTokens += rec.CacheReadTokens
 		res.CacheCreateTokens += rec.CacheCreateTokens
 		res.CostUSD += rec.CostUSD
-		if rec.DurationMs >= 0 {
+		res.CostEstimated = res.CostEstimated || rec.CostSource == costEstimated
+		if res.oldestNs == 0 || rec.StartNs < res.oldestNs {
+			res.oldestNs = rec.StartNs
+		}
+		if rec.DurationMs > 0 {
 			durations = append(durations, rec.DurationMs)
 		}
-		if strings.EqualFold(rec.Status, "error") || rec.ErrorType != "" {
+		if isErrorSpan(rec) {
 			res.ErrorSpans++
-			et := strings.TrimSpace(rec.ErrorType)
-			if et == "" {
-				et = "error"
-			}
-			g, ok := errGroups[et]
-			if !ok {
-				g = &rowErrGroupAcc{
-					group: ErrorGroup{ErrorType: et},
-				}
-				errGroups[et] = g
-			}
-			g.group.Count++
-			isNewer := !g.hasSample || rec.StartNs > g.bestStartNs || (rec.StartNs == g.bestStartNs && (rec.TraceID < g.group.SampleTraceID || (rec.TraceID == g.group.SampleTraceID && rec.SpanID < g.bestSpanID)))
-			if isNewer {
-				sampleMsg := rec.ErrorMessage
-				if f.scope != nil && f.scope.redactPayloads {
-					sampleMsg = ""
-				} else if sampleMsg != "" && rec.PayloadEncAlg != "" {
-					if s.opts.PayloadCipher == nil {
-						sampleMsg = ""
-					} else if sampleDecErr == nil {
-						dec, decErr := decryptSpanField(ctx, s.opts.PayloadCipher, rec.TenantID, rec.TraceID, rec.SpanID, "error_message", sampleMsg)
-						if decErr != nil {
-							sampleDecErr = decErr
-						} else {
-							sampleMsg = dec
-						}
-					}
-				}
-				g.hasSample = true
-				g.bestStartNs = rec.StartNs
-				g.bestSpanID = rec.SpanID
-				g.group.SampleTraceID = rec.TraceID
-				g.group.SampleMessage = sampleMsg
-			}
+			grouper.add(errorSpan{
+				startNs:   rec.StartNs,
+				traceID:   rec.TraceID,
+				spanID:    rec.SpanID,
+				errorType: rec.ErrorType,
+
+				storedGroup: rec.ErrorGroup,
+			}, rec.ErrorMessage, rec.PayloadEncAlg)
 		}
+		return true
+	}, func(_ *collections.Collection, reader *doccodec.Reader, rlsCtx context.Context, view *collections.CollectionReadView, _ int) (int, bool, error) {
+		reads, err := groupErrors(errorDocReader{ctx: rlsCtx, reader: reader, view: view})
+		return reads, false, err
 	})
 	if err != nil {
 		return res, err
 	}
-	if sampleDecErr != nil {
-		return res, sampleDecErr
+	if !grouped {
+		// Scans through an equality index hold no snapshot and skip the hook above.
+		reads, err := s.withErrorDocReader(ctx, f.scope, groupErrors)
+		if err != nil {
+			return res, err
+		}
+		docFetches += reads
 	}
 
 	res.TotalTraces = len(traceIDs)
 	res.Truncated = truncated
 	res.DocFetches = docFetches
 
-	if denom := res.InputTokens + res.CacheReadTokens + res.CacheCreateTokens; denom > 0 {
-		pct := float64(res.CacheReadTokens) * 100.0 / float64(denom)
-		res.CacheHitPct = math.Round(pct*10) / 10
-	}
+	res.setCacheHitPct()
 
+	res.LatencySamples = len(durations)
 	if len(durations) > 0 {
 		sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
 		res.P50LatencyMs = float64(percentileInt64(durations, 0.50))
 		res.P95LatencyMs = float64(percentileInt64(durations, 0.95))
 	}
 
-	if len(errGroups) > 0 {
-		groups := make([]ErrorGroup, 0, len(errGroups))
-		for _, g := range errGroups {
-			groups = append(groups, g.group)
-		}
-		sort.Slice(groups, func(i, j int) bool {
-			if groups[i].Count != groups[j].Count {
-				return groups[i].Count > groups[j].Count
-			}
-			return groups[i].ErrorType < groups[j].ErrorType
-		})
-		if len(groups) > maxTopErrorGroups {
-			groups = groups[:maxTopErrorGroups]
-		}
-		res.TopErrors = groups
-	}
 	return res, nil
 }
 
-func extractErrorMessageEncAlgAndTenant(raw []byte, scratch *[]byte) (string, string, string, error) {
-	var msg, alg, tenantID string
+func decodeErrorDoc(raw []byte, scratch *[]byte) (errorDoc, error) {
+	var doc errorDoc
 	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		var err error
 		switch string(key) {
 		case "error_message":
-			msg, err = jsoncodec.String(val, dt, scratch)
+			doc.message, err = jsoncodec.String(val, dt, scratch)
 		case "payload_enc_alg":
-			alg, err = jsoncodec.String(val, dt, scratch)
+			doc.encAlg, err = jsoncodec.String(val, dt, scratch)
 		case "tenant_id":
-			tenantID, err = jsoncodec.String(val, dt, scratch)
+			doc.tenantID, err = jsoncodec.String(val, dt, scratch)
+		case "error_group":
+			doc.group, err = jsoncodec.String(val, dt, scratch)
 		}
 		return err
 	})
-	return msg, alg, tenantID, err
+	return doc, err
 }
 
 func projectedInt64At(col *collections.ProjectedColumnSlice, row int) int64 {

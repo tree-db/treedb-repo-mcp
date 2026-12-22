@@ -179,15 +179,16 @@
 }
 
 /* Fixed-Layout Table Column Widths */
+.calls-table { min-width: 1180px; }
 .calls-table .col-time { width: 88px; }
-.calls-table .col-tool { width: 145px; }
+.calls-table .col-tool { width: 172px; }
 .calls-table .col-repo { width: 155px; }
 .calls-table .col-query { width: auto; }
 .calls-table .col-client { width: 150px; }
 .calls-table .col-hits { width: 58px; }
 .calls-table .col-tokens { width: 74px; }
 .calls-table .col-lat { width: 78px; }
-.calls-table .col-status { width: 92px; }
+.calls-table .col-status { width: 140px; }
 
 .health-table .col-desc { width: 28%; }
 
@@ -220,14 +221,16 @@ table.data-table tbody tr.row-selected {
 /* Query Cell & JSON Inspector */
 .query-cell-wrap {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
 
 .query-preview-text {
   font-size: 0.82rem;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   min-width: 0;
   flex: 1 1 auto;
 }
@@ -250,7 +253,7 @@ table.data-table tbody tr.row-selected {
 }
 
 .inspector-label {
-  font: 600 0.72rem/1.2 var(--font-code);
+  font: 600 0.75rem/1.2 var(--font-code);
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--muted);
@@ -297,6 +300,15 @@ table.data-table tbody tr.row-selected {
   font: 500 0.84rem/1.3 var(--font-body);
 }
 
+.trace-partial-note {
+  padding: 8px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--accent-secondary);
+  background: var(--info-bg);
+  color: var(--copy);
+  font: 500 0.84rem/1.3 var(--font-body);
+}
+
 .deeplink-bar {
   display: flex;
   flex-wrap: wrap;
@@ -307,6 +319,9 @@ table.data-table tbody tr.row-selected {
   border: 1px solid var(--info);
   background: var(--info-bg);
 }
+
+.trace-match { margin-top: 4px; overflow-wrap: anywhere; }
+.trace-match mark { background: var(--info-bg); color: inherit; font-weight: 700; text-decoration: underline; }
 
 /* Compact Trace Summary Strip */
 .trace-kpi-strip {
@@ -374,8 +389,9 @@ table.data-table tbody tr.row-selected {
   white-space: nowrap;
 }
 
-/* Interactive Span Waterfall Panel */
+/* Trace page: span rows scroll in their own area, beside the selected span */
 .waterfall-panel {
+  scroll-margin-top: 76px;
   border-color: var(--accent-secondary);
 }
 
@@ -387,16 +403,65 @@ table.data-table tbody tr.row-selected {
   margin-bottom: 12px;
 }
 
+.trace-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  align-items: start;
+  gap: 14px;
+}
+
+.trace-find {
+  flex: 0 1 300px;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-elevated);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.84rem;
+}
+
 .waterfall-list {
+  position: relative;
+  max-height: max(320px, calc(100vh - 220px));
+  overflow-y: auto;
+}
+
+/* Rows have a fixed height, so the list knows where each one goes without drawing
+ * it. Keep these in step with ROW_HEIGHT and RULER_HEIGHT in trace-rows.js. */
+.waterfall-rows {
+  position: relative;
+}
+
+.waterfall-ruler {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(160px, 40%) minmax(120px, 1fr) 76px;
+  gap: 10px;
+  align-items: center;
+  height: 26px;
+  padding: 0 11px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.waterfall-ticks {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-bottom: 14px;
+  justify-content: space-between;
+  white-space: nowrap;
 }
 
 .waterfall-row {
+  position: absolute;
+  left: 0;
+  height: 32px;
+  overflow: hidden;
   display: grid;
-  grid-template-columns: minmax(220px, 34%) minmax(180px, 1fr) 76px;
+  grid-template-columns: minmax(160px, 40%) minmax(120px, 1fr) 76px;
   align-items: center;
   gap: 10px;
   width: 100%;
@@ -418,6 +483,21 @@ table.data-table tbody tr.row-selected {
   background: var(--info-bg);
   border-color: var(--info);
 }
+
+.waterfall-row.is-match .waterfall-op {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+
+.waterfall-toggle {
+  flex: none;
+  width: 16px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.waterfall-toggle[data-toggle-span]:hover { color: var(--text); }
 
 .waterfall-label {
   display: flex;
@@ -466,7 +546,10 @@ table.data-table tbody tr.row-selected {
 }
 
 .span-inspector {
-  margin-top: 12px;
+  position: sticky;
+  top: 76px;
+  max-height: max(320px, calc(100vh - 220px));
+  overflow-y: auto;
   padding: 12px 14px;
   border-radius: 8px;
   border: 1px solid var(--line);
@@ -480,6 +563,53 @@ table.data-table tbody tr.row-selected {
   margin-top: 12px;
 }
 
+/* Transcript: one trace as a conversation */
+.transcript {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.step {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin-bottom: 10px;
+  scroll-margin-top: 80px;
+  min-width: 0;
+}
+.step-user > .step-head > strong { color: var(--accent-secondary); }
+.step-agent > .step-head > strong { color: var(--accent-text); }
+.step-error > .step-head > strong { color: var(--danger); }
+.step-selected { background: var(--raised); }
+.step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-bottom: 6px;
+}
+.step-numbers { font-size: 0.8rem; }
+.step-actions { margin-left: auto; display: flex; gap: 2px; }
+.step-part { margin-bottom: 8px; min-width: 0; }
+.step-part .json-pre { max-height: 420px; }
+.step-inner { margin-top: 8px; }
+.step-inner .transcript { margin-top: 8px; }
+.step-args { margin: 0; display: grid; grid-template-columns: fit-content(40%) minmax(0, 1fr); gap: 6px 10px; }
+.step-args dt { font: 600 0.8rem/1.45 var(--font-code); color: var(--muted); padding-top: 8px; overflow-wrap: anywhere; }
+.step-args dd { margin: 0; min-width: 0; }
+.rich-text { max-width: 90ch; overflow-wrap: anywhere; line-height: 1.55; }
+.rich-text p, .rich-text blockquote { margin: 0 0 8px; white-space: pre-wrap; }
+.rich-text ul, .rich-text ol { margin: 0 0 8px; padding-left: 22px; }
+.rich-text .rt-nested { margin-left: 18px; }
+.rich-text .rt-heading { font-weight: 700; }
+.rich-text blockquote { padding-left: 10px; border-left: 1px solid var(--line); color: var(--muted); }
+.rich-text code { font: 400 0.88em/1.4 var(--font-code); }
+.rich-text .json-pre { margin-bottom: 8px; }
+.rt-table { white-space: pre; overflow-x: auto; }
+.rt-add { color: var(--accent-text); }
+.rt-del { color: var(--accent-red); }
+.rt-meta { color: var(--muted); }
+
 /* Responsive Breakpoints */
 @media (max-width: 1120px) {
   .tool-summary-grid {
@@ -487,16 +617,30 @@ table.data-table tbody tr.row-selected {
   }
 }
 
+@media (max-width: 960px) {
+  .trace-columns { grid-template-columns: minmax(0, 1fr); }
+  .trace-columns > .span-inspector,
+  .trace-columns > .waterfall-hint { order: -1; }
+  .span-inspector {
+    position: static;
+    max-height: 45vh;
+  }
+}
+
 @media (max-width: 900px) {
   .clients-models-grid {
     grid-template-columns: 1fr;
   }
-  .waterfall-row {
-    grid-template-columns: minmax(140px, 44%) 1fr 64px;
+  .waterfall-row,
+  .waterfall-ruler {
+    grid-template-columns: minmax(140px, 44%) minmax(0, 1fr) 64px;
   }
 }
 
 @media (max-width: 640px) {
+  /* One-line summaries must not stretch the table; take a share of its width. */
+  .calls-table .col-query { width: 40%; max-width: 0; }
+  .waterfall-ticks > :not(:first-child, :last-child) { display: none; }
   .tool-summary-grid {
     grid-template-columns: 1fr;
   }

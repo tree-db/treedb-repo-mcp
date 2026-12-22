@@ -1213,6 +1213,7 @@ func BuildDeltaFollowUpPrompt(stage FollowUpStage, repo, ref, index string) stri
 	case FollowUpConfirm:
 		b.WriteString("Stage: confirm\n")
 		b.WriteString("Verify each currently recorded finding directly against the source at the pinned ref. ")
+		b.WriteString("Batch independent get_file_context, code_graph, find_symbol, and search_code calls in parallel or via batch_query instead of one call per turn. ")
 		b.WriteString("Remove disproved or unsupported findings with a concise reason. ")
 		b.WriteString("Update severity, line range, body, or suggestion only where verified evidence refines a finding. ")
 		b.WriteString("Add any concrete defect discovered during verification that is not already listed. ")
@@ -1220,6 +1221,7 @@ func BuildDeltaFollowUpPrompt(stage FollowUpStage, repo, ref, index string) stri
 	case FollowUpCrossFile:
 		b.WriteString("Stage: cross_file\n")
 		b.WriteString("Inspect callers, callees, and adjacent boundary contracts at the pinned ref for the reviewed changes. ")
+		b.WriteString("Batch independent get_file_context, code_graph, find_symbol, and search_code calls in parallel or via batch_query instead of one call per turn. ")
 		b.WriteString("Emit only net-new findings or updates/removals to the currently recorded findings. ")
 		b.WriteString("Do not repeat unchanged findings. ")
 		b.WriteString("Set review_confirmed to true when cross-file checking is complete.\n\n")

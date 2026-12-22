@@ -27,7 +27,7 @@ treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.0.0.1
 ```
 
 - **Ingest endpoints:** `POST /v1/traces` and `POST /v1/logs` (`application/json` and `application/x-protobuf`, optional `Content-Encoding: gzip`, 16 MiB decompressed cap); `POST /v1/metrics` returns deterministic `200 OK` `{}`.
-- **Query & Dashboard APIs:** `GET /api/traces`, `GET /api/traces/{trace_id}`, `GET /api/traces/rollups?window=1h|24h|7d|30d` (plus `/dashboard` Trace Explorer waterfall and Active Agents UX).
+- **Query & Dashboard APIs:** `GET /api/traces` (add `include_internal=0` to leave out client traces with no model, tokens, errors, chat or tool call), `GET /api/traces/{trace_id}` (add `payloads=0` to leave out payload text, and `view=turns` to group a flat Claude Code session by prompt), `GET /api/traces/{trace_id}/spans/{span_id}`, `GET /api/traces/rollups?window=1h|24h|7d|30d`, `GET /api/traces/timeseries?window=7d&step=hour|day` (see [Hourly totals](#hourly-totals-trace_totals); plus `/dashboard` Trace Explorer waterfall and Active Agents UX).
 - **Fleet capture:**
   - **AGY tailer:** `treedb-repo-mcp trace-tail --brain-dir ~/.gemini/antigravity-cli/brain --endpoint http://127.0.0.1:7337` (incremental byte-offset + inode/mtime cursor, client-side secret redaction, presence heartbeats).
   - **Claude Code & Codex CLI:** `treedb-repo-mcp setup --client claude,codex --url http://127.0.0.1:7337/mcp --emit-otlp` (supports `--dry-run`, atomic fail-closed config merges).
@@ -38,17 +38,81 @@ treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.0.0.1
 - **Primary collection (`spans`):** Row-primary `DocumentFormatTemplateV1` with native TreeDB secondary indexes on `trace_id`, `session_id`, `agent_id`, `repo`, `model`, `tool_name`, `status`, `start_ns`, `start_ns_desc`, and `tenant_id`.
 - **Native columnar rollups (`typed_column_part`):** Enabled by default (`TraceStoreOptions.DisableColumnar: false`, backed by `ProfileCommandWALDurable`) across 18 non-nullable rollup columns (`trace_id`, `span_id`, `session_id`, `agent_id`, `client`, `repo`, `model`, `status`, `error_type`, `tenant_id`, `start_ns`, `duration_ms`, `input_tokens`, `output_tokens`, `reasoning_tokens`, `cache_read_tokens`, `cache_create_tokens`, `cost_usd`). `ComputeRollups` executes via `gomap`'s native `ScanProjectedColumnsParallel` with zone-map predicates and exposes honest per-metric execution path stats (`columnar_agg_used`, `doc_fetches`, `execution_path`, `metric_paths`):
   - `totals_and_tokens`, `cost_usd`: `typed_column_part` (`0` primary doc fetches)
-  - `latency_quantiles` (`p50`/`p95`): `typed_column_part_scan` (projected `duration_ms` column scan + exact percentile)
-  - `top_errors`: `typed_column_part` (when 0 errors or `Scope.RedactPayloads=true`) or `typed_column_part+sample_doc_fetch` (fetching at most `<= 10` sample spans for `sample_message`)
+  - `latency_quantiles` (`p50`/`p95`): `typed_column_part_scan` (projected `duration_ms` column scan + exact percentile over spans with `duration_ms > 0`; `latency_samples` is their count, and the percentiles are `0` when it is `0`)
+  - `top_errors`: `typed_column_part` (when 0 errors or `Scope.RedactPayloads=true`, both with 0 doc fetches) or `typed_column_part+error_doc_fetch` (reads one document per matching error span, because messages are not in the columns, plus one more per returned encrypted group: at most the scan cap plus 10)
+- **Error grouping (`top_errors`):** Both paths use the same grouping, newest span first. Plain errors group by normalized message (lower case, single spaces, placeholders for UUIDs, hex IDs and numbers, at most 200 bytes) and list their `error_types`. Errors with no message, encrypted errors, and all errors under `Scope.RedactPayloads=true` group by `error_type` alone; encrypted and plain errors never share a group, and no key or `fingerprint` is derived from encrypted or redacted text. The first 1,000 distinct groups are counted, the 10 largest are returned, and spans in any further group are reported in a last group with `error_type` and `fingerprint` set to `other`. `sample_message` is clipped to 4 KiB and then ends in `…`; the group key still comes from the full message. Samples therefore hold at most about 4 MiB per request. No ciphertext is held while grouping: for each returned encrypted group, the newest document is read again and its message decrypted and clipped. If that document is gone or its message changed, the group has no sample.
 - **Opt-in `text_v2` BM25 full-text search (`TraceStoreOptions.EnableBM25: true`):** Creates a native TreeDB `text_v2` inverted index (`spans_text`) on `error_message` (weight `3.0`), `input_text` (`1.5`), and `output_text` (`1.0`) when `PayloadCipher == nil` (never indexes ciphertext). Routes `ListTraces(Query: "...")` through `SearchText` when enabled and `!Scope.RedactPayloads`, falling back cleanly when disabled or when `Scope.RedactPayloads == true` so redacted payloads cannot be probed via BM25.
+  - A text search lists traces newest first. A word with fewer than 1,000 matches is answered from the whole index. A more common word is read in slices of time, newest first, until the page is full or 16 lookups are used.
+  - The `search` object in the answer says what was covered. `indexed` is false when only the newest spans were read. `since_ns` is the oldest time searched, and is left out when the whole period was. `older_until` is the `until` value that continues with older matches, and `older_after`, if present, goes with it as `after`. `search_traces` takes both too. A trace with matches on both sides of a page break is listed on both pages. `recent_spans` means the index had no match, so that many of the newest spans since `since_ns` were checked for the text in any field, including IDs, names and tool data, which the index does not hold. If there are more, `older_until` goes on after the last one checked. If more than 32,768 matches in the index, or more than 2,000 spans checked in all fields, have the same nanosecond, some of them can be missing.
+  - The index cannot leave out other tenants' spans unless engine RLS is on, and never knows repo or ACL limits. For a caller with such limits only the newest spans are checked. Spans that the caller may not see are skipped and not counted, so that they do not change the matches. Only when more than 20,000 spans must be read does a search stop early because of them, and `older_until` goes on from there, given in full seconds.
+  - `GET /api/traces?q=` also returns `match_field` and `match_snippet`, up to 240 bytes around the match in the newest matching span. A caller with redacted payloads gets neither.
 - **Stage 0 RLS `Scope` & encryption seam:** Optional `omitempty` fields `tenant_id`, `project_id`, `owner_id`, `acl_groups`, and `sensitivity` are enforced at the query boundary on both columnar and row-scan paths (`Scope.ACLGroups` falls back to row-scan; no unfiltered metadata-direct shortcuts are ever used when `Scope != nil`). Optional `PayloadCipher` encrypts heavy payload fields with span-bound AAD on write and decrypts on read.
 - **Pre-write secret redaction & truncation:** `memory.RedactSecrets` replaces credentials, tokens, PEM private keys, and high-entropy secrets in-place with `[REDACTED]`. Payload fields exceeding `MaxPayloadBytes` (default `256 KiB`) are truncated on UTF-8 boundaries with `payload_truncated: true`.
+- **Account identifiers are not stored:** `user.email`, `user.id`, `user.account_id`, `user.account_uuid` and `organization.id` are dropped from span, log and resource attributes before write. Use `treedb.owner_id` to record ownership. Spans stored by an earlier version keep them until the raw payload TTL strips `attributes_json`.
+- **Reported cost:** `cost_usd` (Claude Code logs), `gen_ai.cost.usd` and `gen_ai.usage.cost` fill the typed `cost_usd` column. Negative and non-finite values are ignored.
+- **Estimated cost:** when no cost is reported, `WriteSpans` estimates one from the public list prices in `internal/traces/pricing.go`. `cost_source` is `reported` or `estimated`, and empty on spans stored before this field existed. Totals include estimates. A trace, a rollup and a time-series point have `cost_estimated: true` if any part of their cost is estimated. The cost source is not in the columns, so the columnar path reads matching spans until it finds an estimate. If it reaches its scan limit first, it reports `cost_estimated: true`, because an estimate cannot be ruled out.
+  - Nothing is estimated when the model is not in the table, the service tier or cache lifetime has another or unknown price (`auto` counts as unknown unless the answer names the tier), or it is unclear whether the client's token counts include cached or thinking tokens.
+  - Codex sends the same token counts on a log event and a span, so only the log event is priced.
+  - Prices can change. Edit the table and add a `from` date; stored spans keep their old estimate.
+
+## Hourly totals (`trace_totals`)
+
+Totals of long windows come from one stored block per UTC hour, plus a scan of the spans that no block counts yet. `execution_path` is then `hourly_totals`.
+
+**Rule:** a block exists only if none of the spans it counted has changed since. Span writes and `Prune` first remove the blocks that count an affected span and then change the spans, under the same write lock. If the block cannot be removed, the write fails. Stripping payloads removes a block only if it changes an error group, which happens for encrypted error messages.
+
+**When it is used:** `TraceStore.StartTotals` must have been called, which the multi-repo daemon does. Other stores answer from the spans as before. So do queries with a `session_id`, tenant scopes under engine RLS, and queries whose newest hour alone has more than 20,000 spans without a block.
+
+**Builder:** one goroutine per store. It builds an hour 2 minutes after it ends, and again soon after its block was removed. The block of the current hour grows every 5 minutes. Older hours without a block are filled in from newest to oldest, back to the oldest span or the metadata TTL, with a pause after each hour. No progress is stored: an hour without a marker still has to be built.
+
+**Without a durable log** (`no_wal_fast`), a crash can lose the removal of a block. Such a store therefore drops `trace_totals` each time it opens, and the builder fills it again. Until then, `complete` is false for long windows.
+
+**Collection:** `template-v1`, no secondary indexes. `m:<hour>` holds `v`, `hour` and `until`; `h:<hour>` also holds `spans` and `data`. `<hour>` is `start_ns` divided by one hour, with 10 digits. `until` is the exclusive end of the counted start times. A block with another version `v` is ignored and built again.
+
+A marker or block that cannot be read counts as missing: queries read the spans of that hour, writes and `Prune` remove both documents, and the builder replaces them. The error callback of the store gets one report per hour. Storage errors still fail the write or query.
+
+`data` is base64. Integers are unsigned varints unless noted:
+
+1. The version, one byte.
+2. Seven string lists, each a count and then length and bytes: tenant, repo, client, model, agent, ACL set, error type. An ACL set is the sorted, distinct, lower-case group list, each group with its length in front.
+3. The row count, then for each row: six list positions; spans, error spans, latency samples and spans with an estimated cost; input, output, reasoning, cache read and cache create tokens as signed varints; the cost as a little-endian 64-bit float; the latency histogram as a count and pairs of bucket gap and span count; the distinct traces as a count and 8-byte `xxh3` hashes.
+4. The error row count, then for each: row position, error type position, 8-byte error group hash, count, and newest start within the hour. An hour keeps its 1,000 newest groups. Later ones have hash 0 and are returned as `other`.
+
+Blocks hold no error text. The `sample_message` of a group is read from its newest span.
+
+**Accuracy:** counts, tokens and distinct traces are exact. `p50_latency_ms` and `p95_latency_ms` are within `latency_error_pct` (1%) of the exact value. A duration above 40 days counts as 40 days.
+
+**Covered period:** rollups and time series return `covered_from`, `covered_to` and `complete`. A query reads at most 20,000 spans that no block counts, newest first. If there are more, `complete` is false and everything before `covered_from` is left out. Rollups with a repo, model, agent or tool filter then try the index of that filter, which can still find every match. `truncated` is the opposite of `complete`. The preset windows start on a full UTC hour; an explicit `since` is exact.
+
+**`GET /api/traces/timeseries`** takes the parameters of rollups except `session_id`, and:
+
+- `step=hour` for at most 8 days, or `step=day` for at most 366 days. Days are UTC.
+- `group_by=client|model|repo|agent`, optional. The 12 largest groups get a series each, largest first. The rest are merged into one with `other: true` and an empty `key`.
+- `top_by=spans|cost`, default `spans`: what makes a group large.
+
+Each point has the start of its step `t`, `spans`, `traces`, `error_spans`, the five token counts, `cost_usd`, `cost_estimated` (left out when false), `latency_samples` and the two percentiles. `traces` is the number of distinct traces in that step and series. One trace can be in several, so these numbers cannot be added up. A covered step without spans has zeros. Steps outside the covered period are left out.
+
+**Going back to a version without this collection:** that version does not remove blocks. Delete `trace_totals` before using a newer version again, or old totals can be wrong. A store without a durable log does this by itself.
+
+## Trace summaries (`trace_summaries`)
+
+Trace list views (`GET /api/traces` and `TraceStore.ListTraces`) read one compact summary document per trace from the `trace_summaries` TreeDB collection instead of scanning thousands of spans in long sessions. `execution_path` is then `trace_summaries`, `scanned_spans` is `0`, and `summaries_read` reports how many summary rows were read.
+
+**Collection:** `template-v1`, zero payload text and zero ciphertext, primary key `s:<trace_id>` (plus versioned state marker `m:state`), and scalar secondary indexes on `last_span_ns_desc`, `start_ns`, and `dirty_flag`.
+
+**Crash safety & `no_wal_fast`:** Under `ProfileCommandWALDurable`, `WriteSpans` marks each affected `s:<trace_id>` row `dirty: true` (`dirty_flag: 1`, conservative `last_span_ns_desc`) before mutating `spans` under the write lock, then applies an O(1) incremental update for clean new-span batches (or queues overwritten traces for background rebuild). If the process crashes between the `spans` write and the clean summary update, the row stays marked dirty so queries fall back cleanly and the background worker rebuilds it from `spans`. Under `no_wal_fast`, a crash can reorder writes across collections, so `OpenTraceStore` drops `trace_summaries` on open and rebuilds it in the background from `spans` without blocking startup or reads (exact same contract as `trace_totals`).
+
+**When it is used:** `TraceStore.StartSummaries` must have been called, which the multi-repo daemon does. Until the background backfill finishes, `ListTraces` falls back cleanly to the span scan. Queries with a text `Query`, custom `MaxScanSpans`, `UntilNs`, per-span filters (`agent_id`, `session_id`, `client`, `model`, `tool_name`, `status`), engine-enforced tenant RLS scopes (`engineScoped`), mixed-tenant/repo/ACL traces under `Scope`, or dirty/unreconciled-prune rows also fall back cleanly to the span scan. For `SinceNs > 0` without `UntilNs`, summaries match by `last_span_ns_desc`, recompute small straddling traces of `<= 128` spans for exact window counts, and fall back cleanly for larger straddlers or failed recomputations so pre-window spans/tokens/cost are never returned as windowed data. A hard 2,000-row summary scan ceiling falls back cleanly to the indexed span path if exhausted before filling a page and its lookahead.
+
+**Going back to a version without this collection:** that version does not mark or update `trace_summaries`. Delete `trace_summaries` before using a newer version again, or summaries can be stale. A store without a durable log does this by itself.
+
+**Dashboard cache & error logging:** `GET /api/traces` uses a bounded (64-entry), 4-second singleflight cache keyed by all query filters (using the relative `window` label when no explicit `since` is given), pagination, the full RLS `SecurityContext` (`tenant_id`, sorted `allowed_repos`, sorted `acl_groups`, `redact_payloads`, plus raw presence flags matching `titleTraces`), and any engine RLS `Principal` carried by the request context. Errors are never cached. Any HTTP 500 from `/api/traces`, `/api/traces/{trace_id}`, `/api/traces/{trace_id}/spans/{span_id}`, `/api/traces/rollups`, or `/api/traces/timeseries` (including inside `POST /api/batch`) is logged as `[http-error]` with redacted `q`.
 
 ## Two-Tier TTL Pruning & TreeDB Self-Maintenance
 
 The multi-repo daemon runs only pure application-level TTL pruning (`TraceStore.Prune`, daily). Storage compaction (value-log rewrite/GC, leaf-generation pack/GC, `index.db` online vacuum), `typed_column_part` compaction, and `text_v2` BM25 index maintenance are handled automatically inside TreeDB by its built-in background maintainers (`bgStorageMaintainWorker` + `CollectionManager` auto-maintenance hooks + `bgVac`):
 
-- **Tier 1 (`RawPayloadTTL`, default `14d`):** strips heavy payload fields (`input_text`, `output_text`, `tool_args_json`, `tool_result_text`, `error_message`, `attributes_json`) while preserving typed metadata, `error_type`, token counts, latency, and `cost_usd` for long-term rollups.
+- **Tier 1 (`RawPayloadTTL`, default `14d`):** strips heavy payload fields (`input_text`, `output_text`, `tool_args_json`, `tool_result_text`, `error_message`, `attributes_json`) while preserving typed metadata, `error_type`, token counts, latency, and `cost_usd` for long-term rollups. The fingerprint of a plain error message stays in `error_group`, so error groups do not change when the text is removed. It is never set from encrypted text, and a caller with redacted payloads does not see it.
 - **Tier 2 (`MetadataTTL`, default `90d`):** deletes expired `SpanRecord` documents; TreeDB's built-in background maintainers reclaim dead value-log, leaf-log, `index.db`, `text_v2`, and typed-storage space automatically without stalling live ingestion.
 - **Explicit operator compaction:** Offline or on-demand compaction remains available via `treedb-repo-mcp db compact` (and `TraceStore.CompactIfNeeded` without locking out concurrent span writers).
 - **Dashboard storage hygiene:** `traces-db` is registered in `/api/dashboard` (`storage_hygiene.databases`) alongside `control-db`, `global-memory`, and mounted repository databases.
@@ -71,6 +135,8 @@ GOWORK=off go test -v -run=^$ -bench=BenchmarkTracesWedge -benchmem -count=3 -ti
 | **7d** | 11,667 | `93.26 ms` | **`21.52 ms`** | **`4.33×`** | `11,667` → **`4`** | `183,476` → **`70,415`** (`2.6×` fewer) |
 | **24h** | 1,667 | `12.10 ms` | `19.32 ms` | `0.63×` *(note 1)* | `1,667` → **`4`** | `26,348` → `69,364` |
 | **1h** | 70 | `0.47 ms` | `20.01 ms` | `0.02×` *(note 1)* | `70` → **`3`** | `1,243` → `69,190` |
+
+This table predates error grouping by message. The columnar path now reads one document per matching error span. In this corpus 5% of spans are errors, so on a 10-core Linux host the columnar rollup went from `9.8 ms` to `13.5 ms` for `7d` (`4` → `583` doc fetches) and from `14.0 ms` to `30.8 ms` for `30d` (`4` → `2,500`). The row scan reads the same documents as before (`50.9 ms` → `52.8 ms` and `221.0 ms` → `233.9 ms`).
 
 ### 2. Full-Text Prompt & Error Search (`ListTraces(Query: "...")`, 50,000 spans, 25 matches)
 

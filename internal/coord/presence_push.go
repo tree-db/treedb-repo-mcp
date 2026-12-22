@@ -351,6 +351,7 @@ type ActiveAgentsOptions struct {
 	Query                   string
 	SinceUnix               int64
 	Limit                   int
+	Unlimited               bool // Return every match; the caller orders and trims.
 	ExternalSessions        []ExternalSessionHint
 	IncludeSubagentChildren string // "" / "all" | "active_only" | "none"
 }
@@ -5484,7 +5485,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		}
 		return out[i].AgentID < out[j].AgentID
 	})
-	if len(out) > limit {
+	if !opts.Unlimited && len(out) > limit {
 		out = out[:limit]
 	}
 	if out == nil {

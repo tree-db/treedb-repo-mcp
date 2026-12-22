@@ -38,6 +38,33 @@ func readAllEmbeddedAppAssets(t *testing.T) string {
 	return sb.String()
 }
 
+func TestDashboardReadablePathsRedirect(t *testing.T) {
+	h := NewStandalone(nil, nil)
+	for path, want := range map[string]string{
+		"/dashboard/traces": "/dashboard?subview=traces&view=telemetry",
+		"/dashboard/traces?repo=org/project&trace_id=t1": "/dashboard?repo=org%2Fproject&subview=traces&trace_id=t1&view=telemetry",
+		"/dashboard/agents?window=7d":                    "/dashboard?view=agents&window=7d",
+		"/dashboard/agents?view=repos&subview=list":      "/dashboard?view=agents",
+		"/dashboard/agents?subview=checkpoints":          "/dashboard?subview=checkpoints&view=agents",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusFound || rec.Header().Get("Location") != want {
+			t.Errorf("GET %s: status=%d Location=%q, want 302 %q", path, rec.Code, rec.Header().Get("Location"), want)
+		}
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/dashboard/traces", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST /dashboard/traces: status=%d, want 405", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard/unknown", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("GET /dashboard/unknown: status=%d, want 404", rec.Code)
+	}
+}
+
 func TestUnifiedDashboardRoutingAndBookmarks(t *testing.T) {
 	h := NewStandalone(nil, nil)
 
@@ -154,6 +181,9 @@ func TestUnifiedAppShellRoutesAndGuards(t *testing.T) {
 		{"/dashboard/app/api.js", "text/javascript", `export async function del(`},
 		{"/dashboard/app/components.js", "text/javascript", `export function definitionGrid(`},
 		{"/dashboard/app/shell.js", "text/javascript", `__treedbNavigate`},
+		{"/dashboard/app/views/home.js", "text/javascript", `id: 'home'`},
+		{"/dashboard/app/views/chart.js", "text/javascript", `createChart`},
+		{"/dashboard/app/views/home.css", "text/css", ``},
 		{"/dashboard/app/views/agents.js", "text/javascript", `id: 'agents'`},
 		{"/dashboard/app/views/compute.js", "text/javascript", `id: 'compute'`},
 		{"/dashboard/app/views/messages.js", "text/javascript", `id: 'messages'`},

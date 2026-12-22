@@ -1,11 +1,22 @@
 // Telemetry View — 6-tab MCP Analytics Suite & Interactive Span Waterfall Trace Explorer.
 // Safe DOM construction only; all interactions use delegated addEventListener.
 
+import { tableArea } from '../components.js';
+import { costTitle, fmtCost, markMatches, prettyPayload } from './telemetry-format.js';
+import {
+  expandTo, findSpans, flattenSpanTree, hasChildren, highlightRows, keyAction, redrawRows, rowIdFor, showRow, stepMatch,
+} from './trace-rows.js';
+import { cleanAgentTitle } from './agents.js';
+import { matchLabel, renderTracePanel, revealInspector } from './trace-view.js';
+import { MAX_INNER_STEPS, closeOverflow, firstWindow, moveWindow, shownSteps, stepText, transcriptSteps, withMergedText } from './transcript.js';
+
+export { flattenSpanTree } from './trace-rows.js';
+export { fmtCost };
+
 const VALID_SUBVIEWS = ['calls', 'health', 'failures', 'clients', 'sessions', 'traces'];
 const CORE_SUBVIEWS = new Set(['calls', 'health', 'failures', 'clients']);
 const TRACE_VALID_WINDOWS = new Set(['1h', '24h', '7d', '30d']);
 const CALLS_PAGE_SIZE = 30;
-const MAX_WATERFALL_DEPTH = 24;
 
 export function normalizeSubview(raw) {
   const s = String(raw || '').trim().toLowerCase();
@@ -86,7 +97,8 @@ export function buildSessionCallsQuery(state, sessionId) {
   return '/api/sessions/calls?' + sp.toString();
 }
 
-export function buildTracesQuery(state, filters) {
+// older: { until, after } continues a text search with older matches.
+export function buildTracesQuery(state, filters, older = null) {
   const { window: win } = clampTraceWindow(state.window);
   const sp = new URLSearchParams();
   if (filters.client) sp.set('client', filters.client);
@@ -97,7 +109,10 @@ export function buildTracesQuery(state, filters) {
   if (filters.model) sp.set('model', filters.model);
   if (filters.status) sp.set('status', filters.status);
   if (state.search && state.search.trim()) sp.set('q', state.search.trim());
+  if (!filters.show_internal) sp.set('include_internal', '0');
   sp.set('window', win);
+  if (older?.until) sp.set('until', older.until);
+  if (older?.after) sp.set('after', older.after);
   sp.set('limit', '50');
   return '/api/traces?' + sp.toString();
 }
@@ -114,54 +129,27 @@ export function buildTraceRollupsQuery(state, filters) {
   return '/api/traces/rollups?' + sp.toString();
 }
 
-export function flattenSpanTree(roots) {
-  const rows = [];
-  const visited = new Set();
-  const walk = (node, depth) => {
-    if (!node || typeof node !== 'object') return;
-    const span = node.span || node;
-    const sid = String(span.span_id || '');
-    if (sid) {
-      if (visited.has(sid)) return;
-      visited.add(sid);
-    }
-    rows.push({ span, depth: Math.min(depth, MAX_WATERFALL_DEPTH) });
-    const children = Array.isArray(node.children) ? node.children : [];
-    for (const child of children) {
-      walk(child, depth + 1);
-    }
-  };
-  for (const r of Array.isArray(roots) ? roots : []) {
-    walk(r, 0);
-  }
-  return rows;
-}
-
-function prettyPayload(raw) {
-  if (raw === undefined || raw === null) return '';
-  const str = String(raw).trim();
-  if (!str) return '';
-  if (str.startsWith('{') || str.startsWith('[')) {
-    try {
-      return JSON.stringify(JSON.parse(str), null, 2);
-    } catch {
-      return str;
-    }
-  }
-  return str;
-}
-
 function fmtPct(v) {
   const n = Number(v || 0);
   if (!Number.isFinite(n) || n <= 0) return '0%';
   return `${n.toFixed(1)}%`;
 }
 
-function fmtCost(usd) {
-  const n = Number(usd || 0);
-  if (!Number.isFinite(n) || n <= 0) return '$0.00';
-  if (n < 0.01) return `$${n.toFixed(4)}`;
-  return `$${n.toFixed(3)}`;
+// Totals and lists stop at a scan limit. Say so instead of looking complete.
+function partialDataNote(roll, list) {
+  const notes = [];
+  if (roll?.truncated) {
+    const n = Number(roll.total_spans || 0).toLocaleString('en-US');
+    notes.push(`Partial data: totals cover the newest ${n} spans scanned, not the full window.`);
+  }
+  // A text search explains its own coverage next to its results.
+  if (list?.has_more && !list.search) {
+    notes.push(`The list shows the newest ${list.traces?.length || 0} matching traces. Older ones exist.`);
+  }
+  if (list?.truncated && !list.search) {
+    notes.push('Partial list: the scan stopped early, so traces may be missing and row totals may be low.');
+  }
+  return notes.join(' ');
 }
 
 function nsToMs(ns) {
@@ -261,6 +249,7 @@ function createInitialState() {
       status: '',
       agent_id: '',
       session_id: '',
+      show_internal: false,
     },
     deepLinkSig: '',
     deepLinkTraceId: '',
@@ -270,6 +259,18 @@ function createInitialState() {
     traceTreeError: '',
     traceTreeData: null,
     selectedSpanId: '',
+    spanCache: new Map(),
+    spanSettleTimer: null,
+    urlSpanId: '',
+    traceRows: [],
+    tracesOlder: null,
+    traceCollapsed: new Set(),
+    traceFind: '',
+    traceZoomId: '',
+    spanRequest: null,
+    traceTab: 'timeline',
+    transcript: null,
+    traceScrollTop: 0,
   };
 }
 
@@ -303,8 +304,14 @@ function sessionsScopeKey(state, filters) {
   return buildSessionsQuery(state, filters);
 }
 
+// "Search older" belongs to one search. Changing the text or a filter starts at the newest again.
+function olderPage(state, filters) {
+  if (st.tracesOlder && st.tracesOlder.scope !== buildTracesQuery(state, filters)) st.tracesOlder = null;
+  return st.tracesOlder;
+}
+
 function tracesScopeKey(state, filters) {
-  return buildTracesQuery(state, filters);
+  return buildTracesQuery(state, filters, olderPage(state, filters));
 }
 
 function rollupsScopeKey(state, filters) {
@@ -368,31 +375,85 @@ function renderSubtabBar(ctx) {
   clearAndAppend(st.subtabBarEl, nodes);
 }
 
+const CALL_SUMMARY_KEYS = ['query', 'phrase', 'name', 'names', 'symbols', 'path', 'paths', 'trace_id', 'repo'];
+const CALL_SUMMARY_MAX = 120;
+
+function callArgsObject(raw) {
+  const text = String(raw || '').trim();
+  if (!text.startsWith('{')) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null; // Previews are often cut off mid-object.
+  }
+}
+
+function callArgText(value) {
+  if (Array.isArray(value)) return value.map(callArgText).filter(Boolean).join(', ');
+  if (value && typeof value === 'object') return callArgText(value.path ?? value.name ?? '');
+  return value === undefined || value === null ? '' : String(value).trim();
+}
+
+// The text a row stood for before it was shortened. Inspect still shows it.
+function callRawText(ev) {
+  return String(ev?.query_preview || ev?.error_msg || ev?.args_sanitized || '');
+}
+
+// Hover text for a shortened row: the whole error, then the whole query.
+function callTitle(ev) {
+  const error = ev?.is_error ? String(ev.error_msg || '').trim() : '';
+  const raw = callRawText(ev).trim();
+  return [error, raw === error ? '' : raw].filter(Boolean).join('\n') || null;
+}
+
+// One short line saying what a call asked for, with any error first.
+export function summarizeCall(ev) {
+  const raw = callRawText(ev);
+  const args = callArgsObject(ev?.query_preview) || callArgsObject(ev?.args_sanitized);
+  let text = '';
+  for (const key of args ? CALL_SUMMARY_KEYS : []) {
+    text = callArgText(args[key]);
+    if (text) break;
+  }
+  text = text || raw;
+  const error = ev?.is_error ? String(ev.error_msg || '').trim() : '';
+  if (error) text = text && text !== error ? `${error} · ${text}` : error;
+  text = text.replace(/\s+/g, ' ').trim();
+  if (!text) return '—';
+  return text.length > CALL_SUMMARY_MAX ? `${text.slice(0, CALL_SUMMARY_MAX - 1).trimEnd()}…` : text;
+}
+
 function renderCallInspectorBlock(ctx, ev) {
   const { el } = ctx.ui;
   const parts = [];
   if (ev.args_sanitized) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Arguments'),
-      el('pre', { class: 'json-pre' }, prettyPayload(ev.args_sanitized)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Arguments', dataset: { payload: 'arguments' } }, prettyPayload(ev.args_sanitized)),
+    ));
+  }
+  if (ev.query_preview && !String(ev.args_sanitized || '').startsWith(ev.query_preview)) {
+    parts.push(el('div', { class: 'inspector-field' },
+      el('div', { class: 'inspector-label' }, 'Query'),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Query', dataset: { payload: 'query' } }, prettyPayload(ev.query_preview)),
     ));
   }
   if (ev.response_preview) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Response Preview'),
-      el('pre', { class: 'json-pre' }, prettyPayload(ev.response_preview)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Response preview', dataset: { payload: 'response' } }, prettyPayload(ev.response_preview)),
     ));
   }
   if (ev.fallback_note) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Fallback Note'),
-      el('pre', { class: 'json-pre' }, String(ev.fallback_note)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Fallback note', dataset: { payload: 'note' } }, String(ev.fallback_note)),
     ));
   }
   if (ev.is_error || ev.error_msg || ev.error_type) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, `Error${ev.error_type ? ` (${ev.error_type})` : ''}`),
-      el('pre', { class: 'json-pre json-pre-danger' }, String(ev.error_msg || ev.error_type || 'Unknown error')),
+      el('pre', { class: 'json-pre json-pre-danger', role: 'group', 'aria-label': 'Error', dataset: { payload: 'error' } }, String(ev.error_msg || ev.error_type || 'Unknown error')),
     ));
   }
   if (parts.length === 0) {
@@ -578,9 +639,8 @@ function renderCallsTab(ctx) {
       const repoLabel = ev.repo || (Array.isArray(ev.repos) ? ev.repos.join(', ') : '') || '—';
       const clientLabel = [ev.client_name, ev.agent_id].filter(Boolean).join(' · ') || '—';
       const totalTokens = Number(ev.est_req_tokens || 0) + Number(ev.est_resp_tokens || 0);
-      const queryText = ev.query_preview || ev.error_msg || ev.args_sanitized || '—';
 
-      tbodyRows.push(el('tr', { class: ev.is_error ? 'row-error' : '' },
+      tbodyRows.push(el('tr', { class: ev.is_error ? 'row-error' : '', dataset: { row: ev.id } },
         el('td', { class: 'mono col-time', title: fmtLocalTime(ev.created_at_iso || ev.created_at) }, relTime(ev.created_at_iso || ev.created_at)),
         el('td', { class: 'mono col-tool' },
           el('button', { type: 'button', class: 'link-btn mono', dataset: { tool: ev.tool || '' } }, ev.tool || '—'),
@@ -588,7 +648,7 @@ function renderCallsTab(ctx) {
         el('td', { class: 'mono col-repo' }, repoLabel),
         el('td', { class: 'col-query' },
           el('div', { class: 'query-cell-wrap' },
-            el('span', { class: 'query-preview-text mono' }, queryText),
+            el('span', { class: 'query-preview-text mono', title: callTitle(ev) }, summarizeCall(ev)),
             el('button', {
               type: 'button',
               class: 'btn btn-ghost btn-sm',
@@ -624,19 +684,19 @@ function renderCallsTab(ctx) {
       : null;
 
     return el('div', null,
-      el('div', { class: 'table-wrap' },
+      el('div', tableArea('Calls'),
         el('table', { class: 'data-table calls-table' },
           el('thead', null,
             el('tr', null,
-              el('th', { class: 'col-time' }, 'Time'),
-              el('th', { class: 'col-tool' }, 'Tool'),
-              el('th', { class: 'col-repo' }, 'Repo'),
-              el('th', { class: 'col-query' }, 'Query / Call Inspector'),
-              el('th', { class: 'col-client' }, 'Client / Agent'),
-              el('th', { class: 'num col-hits' }, 'Hits'),
-              el('th', { class: 'num col-tokens' }, 'Tokens'),
-              el('th', { class: 'num col-lat' }, 'Latency'),
-              el('th', { class: 'col-status' }, 'Status'),
+              el('th', { scope: 'col', class: 'col-time' }, 'Time'),
+              el('th', { scope: 'col', class: 'col-tool' }, 'Tool'),
+              el('th', { scope: 'col', class: 'col-repo' }, 'Repo'),
+              el('th', { scope: 'col', class: 'col-query' }, 'Query / Call Inspector'),
+              el('th', { scope: 'col', class: 'col-client' }, 'Client / Agent'),
+              el('th', { scope: 'col', class: 'num col-hits' }, 'Hits'),
+              el('th', { scope: 'col', class: 'num col-tokens' }, 'Tokens'),
+              el('th', { scope: 'col', class: 'num col-lat' }, 'Latency'),
+              el('th', { scope: 'col', class: 'col-status' }, 'Status'),
             ),
           ),
           el('tbody', null, tbodyRows),
@@ -688,7 +748,7 @@ function renderHealthTab(ctx) {
 
   const sortHeader = (id, label, isNum = true) => {
     const arrow = col === id ? (dir === 'asc' ? ' ↑' : ' ↓') : '';
-    return el('th', { class: isNum ? 'num' : '' },
+    return el('th', { scope: 'col', class: isNum ? 'num' : '' },
       el('button', { type: 'button', class: 'sort-btn', dataset: { sortCol: id } }, `${label}${arrow}`),
     );
   };
@@ -697,12 +757,12 @@ function renderHealthTab(ctx) {
   if (sorted.length === 0) {
     content = emptyState('No tool metrics recorded in this window', 'Invoke MCP tools or widen the global window to populate tool health.');
   } else {
-    content = el('div', { class: 'table-wrap' },
+    content = el('div', tableArea('Tool health'),
       el('table', { class: 'data-table health-table' },
         el('thead', null,
-          el('tr', null,
+          el('tr', { dataset: { row: 'headings' } },
             sortHeader('tool', 'Tool', false),
-            el('th', { class: 'col-desc' }, 'Description'),
+            el('th', { scope: 'col', class: 'col-desc' }, 'Description'),
             sortHeader('count', 'Calls'),
             sortHeader('errors', 'Errors'),
             sortHeader('error_rate_pct', 'Error %'),
@@ -716,7 +776,7 @@ function renderHealthTab(ctx) {
           sorted.map((t) => {
             const totalTok = Number(t.total_req_tokens || 0) + Number(t.total_resp_tokens || 0);
             const errRate = Number(t.error_rate_pct || 0);
-            return el('tr', null,
+            return el('tr', { dataset: { row: t.tool } },
               el('td', { class: 'mono' },
                 el('button', { type: 'button', class: 'link-btn mono', dataset: { tool: t.tool || '' } }, t.tool || '—'),
               ),
@@ -787,20 +847,20 @@ function renderFailuresTab(ctx) {
   if (filtered.length === 0) {
     content = emptyState('No failure groups in this window', 'All recorded MCP tool calls succeeded or no errors matched your search.');
   } else {
-    content = el('div', { class: 'table-wrap' },
+    content = el('div', tableArea('Failure groups'),
       el('table', { class: 'data-table failures-table' },
         el('thead', null,
           el('tr', null,
-            el('th', { class: 'col-err-type' }, 'Error Type'),
-            el('th', { class: 'col-tool' }, 'Affected Tool'),
-            el('th', { class: 'num col-count' }, 'Count'),
-            el('th', { class: 'col-sample' }, 'Sample Message'),
-            el('th', { class: 'col-time' }, 'Last Seen'),
-            el('th', { class: 'col-action' }, 'Action'),
+            el('th', { scope: 'col', class: 'col-err-type' }, 'Error Type'),
+            el('th', { scope: 'col', class: 'col-tool' }, 'Affected Tool'),
+            el('th', { scope: 'col', class: 'num col-count' }, 'Count'),
+            el('th', { scope: 'col', class: 'col-sample' }, 'Sample Message'),
+            el('th', { scope: 'col', class: 'col-time' }, 'Last Seen'),
+            el('th', { scope: 'col', class: 'col-action' }, 'Action'),
           ),
         ),
         el('tbody', null,
-          filtered.map((g) => el('tr', null,
+          filtered.map((g) => el('tr', { dataset: { row: `${g.error_type} ${g.tool}` } },
             el('td', null, el('span', { class: 'badge badge-danger' }, g.error_type || 'error')),
             el('td', { class: 'mono' }, g.tool || '—'),
             el('td', { class: 'num tabular' }, String(g.count || 0)),
@@ -864,21 +924,21 @@ function renderClientsTab(ctx) {
     ),
     clients.length === 0
       ? emptyState('No client metrics recorded')
-      : el('div', { class: 'table-wrap' },
+      : el('div', tableArea('Clients'),
         el('table', { class: 'data-table breakdown-table' },
           el('thead', null,
             el('tr', null,
-              el('th', null, 'Client'),
-              el('th', { class: 'num' }, 'Calls'),
-              el('th', { class: 'num' }, 'Errors'),
-              el('th', { class: 'num' }, 'P50 / P95'),
-              el('th', { class: 'num' }, 'Tokens'),
+              el('th', { scope: 'col' }, 'Client'),
+              el('th', { scope: 'col', class: 'num' }, 'Calls'),
+              el('th', { scope: 'col', class: 'num' }, 'Errors'),
+              el('th', { scope: 'col', class: 'num' }, 'P50 / P95'),
+              el('th', { scope: 'col', class: 'num' }, 'Tokens'),
             ),
           ),
           el('tbody', null,
             clients.map((c) => {
               const totalTok = Number(c.total_req_tokens || 0) + Number(c.total_resp_tokens || 0);
-              return el('tr', null,
+              return el('tr', { dataset: { row: `${c.client_name} ${c.harness || ''}` } },
                 el('td', null,
                   el('button', { type: 'button', class: 'link-btn mono', dataset: { clientFilter: c.client_name || '' } }, c.client_name || 'unknown'),
                   c.harness ? el('div', { class: 'muted text-xs' }, c.harness) : null,
@@ -904,22 +964,23 @@ function renderClientsTab(ctx) {
       el('span', { class: 'badge' }, String(models.length)),
     ),
     models.length === 0
-      ? emptyState('No model metrics recorded')
-      : el('div', { class: 'table-wrap' },
+      ? emptyState('No models here', 'MCP calls do not name a model. The Overview page shows cost by model from traces.',
+        { label: 'Open Overview', onClick: () => ctx.ui.navigate('home') })
+      : el('div', tableArea('Models'),
         el('table', { class: 'data-table breakdown-table' },
           el('thead', null,
             el('tr', null,
-              el('th', null, 'Model'),
-              el('th', { class: 'num' }, 'Calls'),
-              el('th', { class: 'num' }, 'Errors'),
-              el('th', { class: 'num' }, 'P50 / P95'),
-              el('th', { class: 'num' }, 'Tokens'),
+              el('th', { scope: 'col' }, 'Model'),
+              el('th', { scope: 'col', class: 'num' }, 'Calls'),
+              el('th', { scope: 'col', class: 'num' }, 'Errors'),
+              el('th', { scope: 'col', class: 'num' }, 'P50 / P95'),
+              el('th', { scope: 'col', class: 'num' }, 'Tokens'),
             ),
           ),
           el('tbody', null,
             models.map((m) => {
               const totalTok = Number(m.total_req_tokens || 0) + Number(m.total_resp_tokens || 0);
-              return el('tr', null,
+              return el('tr', { dataset: { row: m.model } },
                 el('td', { class: 'mono' },
                   el('button', { type: 'button', class: 'link-btn mono', dataset: { modelFilter: m.model || '' } }, m.model || 'unknown'),
                 ),
@@ -957,30 +1018,30 @@ function renderSessionDrawer(ctx) {
     if (calls.length === 0) {
       body = emptyState('No calls recorded for this session');
     } else {
-      body = el('div', { class: 'table-wrap' },
+      body = el('div', tableArea('Calls in this session'),
         el('table', { class: 'data-table calls-table' },
           el('thead', null,
             el('tr', null,
-              el('th', { class: 'col-time' }, 'Time'),
-              el('th', { class: 'col-tool' }, 'Tool'),
-              el('th', { class: 'col-repo' }, 'Repo'),
-              el('th', { class: 'col-query' }, 'Query / Payload'),
-              el('th', { class: 'num col-hits' }, 'Hits'),
-              el('th', { class: 'num col-lat' }, 'Latency'),
-              el('th', { class: 'col-status' }, 'Status'),
+              el('th', { scope: 'col', class: 'col-time' }, 'Time'),
+              el('th', { scope: 'col', class: 'col-tool' }, 'Tool'),
+              el('th', { scope: 'col', class: 'col-repo' }, 'Repo'),
+              el('th', { scope: 'col', class: 'col-query' }, 'Query / Payload'),
+              el('th', { scope: 'col', class: 'num col-hits' }, 'Hits'),
+              el('th', { scope: 'col', class: 'num col-lat' }, 'Latency'),
+              el('th', { scope: 'col', class: 'col-status' }, 'Status'),
             ),
           ),
           el('tbody', null,
             calls.map((c, idx) => {
               const key = `sess-${c.id || idx}`;
               const expanded = st.expandedSessionCalls.has(key);
-              return el('tr', { class: c.is_error ? 'row-error' : '' },
+              return el('tr', { class: c.is_error ? 'row-error' : '', dataset: { row: c.id } },
                 el('td', { class: 'mono col-time', title: fmtLocalTime(c.created_at_iso || c.created_at) }, relTime(c.created_at_iso || c.created_at)),
                 el('td', { class: 'mono col-tool' }, c.tool || '—'),
                 el('td', { class: 'mono col-repo' }, c.repo || '—'),
                 el('td', { class: 'col-query' },
                   el('div', { class: 'query-cell-wrap' },
-                    el('span', { class: 'query-preview-text mono' }, c.query_preview || c.error_msg || '—'),
+                    el('span', { class: 'query-preview-text mono', title: callTitle(c) }, summarizeCall(c)),
                     el('button', {
                       type: 'button',
                       class: 'btn btn-ghost btn-sm',
@@ -1076,19 +1137,19 @@ function renderSessionsTab(ctx) {
     ),
     sessions.length === 0
       ? emptyState('No sessions found in this window', 'Try widening the global window or clearing filters.')
-      : el('div', { class: 'table-wrap' },
+      : el('div', tableArea('Sessions'),
         el('table', { class: 'data-table sessions-table' },
           el('thead', null,
             el('tr', null,
-              el('th', null, 'Session'),
-              el('th', null, 'Agent / Client'),
-              el('th', null, 'Model'),
-              el('th', null, 'Repos'),
-              el('th', { class: 'num' }, 'Calls'),
-              el('th', { class: 'num' }, 'Errors'),
-              el('th', { class: 'num' }, 'Duration'),
-              el('th', { class: 'num' }, 'Tokens'),
-              el('th', null, 'Last Seen'),
+              el('th', { scope: 'col' }, 'Session'),
+              el('th', { scope: 'col' }, 'Agent / Client'),
+              el('th', { scope: 'col' }, 'Model'),
+              el('th', { scope: 'col' }, 'Repos'),
+              el('th', { scope: 'col', class: 'num' }, 'Calls'),
+              el('th', { scope: 'col', class: 'num' }, 'Errors'),
+              el('th', { scope: 'col', class: 'num' }, 'Duration'),
+              el('th', { scope: 'col', class: 'num' }, 'Tokens'),
+              el('th', { scope: 'col' }, 'Last Seen'),
             ),
           ),
           el('tbody', null,
@@ -1096,7 +1157,7 @@ function renderSessionsTab(ctx) {
               const sid = s.session_id || '';
               const active = st.activeSessionId === sid;
               const totalTok = Number(s.total_req_tokens || 0) + Number(s.total_resp_tokens || 0);
-              return el('tr', { class: active ? 'row-selected' : '' },
+              return el('tr', { class: active ? 'row-selected' : '', dataset: { row: sid } },
                 el('td', { class: 'mono' },
                   el('button', {
                     type: 'button',
@@ -1130,135 +1191,357 @@ function renderSessionsTab(ctx) {
   clearAndAppend(st.bodyEl, nodes);
 }
 
-function renderSpanInspector(ctx, span) {
-  const { el, definitionGrid, fmtDur, fmtTokens } = ctx.ui;
-  const meta = [
-    { label: 'Span ID', value: span.span_id, mono: true },
-    { label: 'Parent Span', value: span.parent_span_id || 'root', mono: true },
-    { label: 'Operation', value: span.op_name || '—', mono: true },
-    { label: 'Tool', value: span.tool_name || '', mono: true },
-    { label: 'Model', value: span.model || '', mono: true },
-    { label: 'Status', value: span.status || 'ok' },
-    { label: 'Duration', value: fmtDur(span.duration_ms) },
-    { label: 'Tokens', value: (span.input_tokens || span.output_tokens) ? `${fmtTokens(span.input_tokens)} in / ${fmtTokens(span.output_tokens)} out` : '' },
-    { label: 'Cost', value: span.cost_usd ? fmtCost(span.cost_usd) : '' },
-  ];
+// The tree comes without payload text. Load it for the selected span, keep the
+// last few, and ignore replies for a span that is no longer selected.
+const SPAN_CACHE_MAX = 20;
 
-  const payloadBlocks = [];
-  const fields = [
-    ['Error Message', span.error_message, true],
-    ['Tool Arguments', span.tool_args_json, false],
-    ['Tool Result', span.tool_result_text, false],
-    ['Input', span.input_text, false],
-    ['Output', span.output_text, false],
-    ['Attributes', span.attributes_json, false],
-  ];
-  for (const [label, val, isDanger] of fields) {
-    if (!val) continue;
-    payloadBlocks.push(el('div', { class: 'inspector-field' },
-      el('div', { class: 'inspector-label' }, label),
-      el('pre', { class: isDanger ? 'json-pre json-pre-danger' : 'json-pre' }, prettyPayload(val)),
-    ));
-  }
-
-  return el('div', { class: 'span-inspector' },
-    el('h4', { class: 'panel-subtitle' }, `Span Inspector · ${span.op_name || span.span_id}`),
-    definitionGrid(meta),
-    payloadBlocks.length > 0
-      ? el('div', { class: 'span-payloads' }, payloadBlocks)
-      : el('p', { class: 'muted text-xs' }, 'No payload fields stored on this span.'),
-  );
+function spanDetail(ctx) {
+  const id = st.selectedSpanId;
+  if (!id || !st.traceTreeData) return null;
+  if (st.spanCache.has(id)) return st.spanCache.get(id);
+  if (!st.traceRows.some((row) => row.id === id && row.hasPayload)) return null;
+  if (st.spanSettleTimer) return { loading: true };
+  if (st.spanRequest?.id !== id) void loadSpan(ctx, id);
+  return { loading: !st.spanRequest.error, error: st.spanRequest.error, onRetry: () => void loadSpan(ctx, id, true) };
 }
 
-function renderWaterfallPanel(ctx) {
-  if (!st.activeTraceId) return null;
-  const { el, fmtDur, fmtTokens, skeletonRows, errorState, emptyState } = ctx.ui;
+// A row's stored span, and any earlier event merged into it.
+async function fetchRowSpans(ctx, id) {
+  const mergedIds = st.traceRows.find((row) => row.id === id)?.mergedIds || [];
+  const base = `/api/traces/${encodeURIComponent(st.activeTraceId)}/spans/`;
+  const [span, ...merged] = await Promise.all([id, ...mergedIds].map(async (spanId) => {
+    const data = await ctx.api.get(base + encodeURIComponent(spanId));
+    if (!data?.span) throw new Error('Span details unavailable');
+    return data.span;
+  }));
+  return { span, merged };
+}
 
-  let body;
-  if (st.traceTreeLoading) {
-    body = skeletonRows(5);
-  } else if (st.traceTreeError) {
-    body = errorState(st.traceTreeError, () => void loadTraceTree(ctx, st.activeTraceId));
-  } else if (!st.traceTreeData) {
-    body = emptyState('Trace details unavailable');
-  } else {
-    const tree = st.traceTreeData;
-    const flat = flattenSpanTree(tree.roots);
-    const traceStartNs = Number(tree.start_ns || 0);
-    const traceDurNs = Math.max(
-      1,
-      Number(tree.end_ns || 0) - traceStartNs || Number(tree.duration_ms || 0) * 1e6 || 1,
-    );
+async function loadSpan(ctx, id, redraw = false) {
+  const stateRef = st;
+  const request = { id, error: '' };
+  // A reply for a span that is no longer selected is dropped, so choosing that
+  // span again has to ask again.
+  const current = () => {
+    if (st !== stateRef || !st.mounted || st.spanRequest !== request) return false;
+    if (st.selectedSpanId === id) return true;
+    st.spanRequest = null;
+    return false;
+  };
+  st.spanRequest = request;
+  if (redraw) renderActiveTab(ctx);
+  try {
+    const loaded = await fetchRowSpans(ctx, id);
+    if (!current()) return;
+    st.spanCache.set(id, loaded);
+    if (st.spanCache.size > SPAN_CACHE_MAX) st.spanCache.delete(st.spanCache.keys().next().value);
+  } catch (err) {
+    if (!current()) return;
+    request.error = err?.message || 'Failed to load span details';
+  }
+  if (st.activeSub === 'traces') renderActiveTab(ctx);
+}
 
-    if (flat.length === 0) {
-      body = emptyState('No spans found in this trace');
-    } else {
-      let selectedSpan = null;
-      const rows = flat.map(({ span, depth }) => {
-        const sid = String(span.span_id || '');
-        const isSel = st.selectedSpanId === sid;
-        if (isSel) selectedSpan = span;
+// The transcript shows many steps, so their texts load a few at a time, and only
+// for steps on the page.
+const STEP_LOADS = 5;
+const STEP_TEXTS_MAX = 400;
 
-        const spanStartNs = Number(span.start_ns || traceStartNs);
-        const spanDurNs = Math.max(0, Number(span.duration_ms || 0) * 1e6);
-        const leftPct = Math.max(0, Math.min(100, ((spanStartNs - traceStartNs) / traceDurNs) * 100));
-        const widthPct = Math.max(1.5, Math.min(100 - leftPct, (spanDurNs / traceDurNs) * 100));
-        const statusTone = span.status === 'error' ? 'danger' : (span.tool_name ? 'info' : 'ok');
+function openTranscript() {
+  if (!st.transcript) {
+    const { steps, skipped } = transcriptSteps(st.traceRows);
+    st.transcript = {
+      steps,
+      skipped,
+      win: firstWindow(steps, st.selectedSpanId),
+      texts: new Map(), // step id -> { span } or { error }
+      loading: new Set(),
+      open: new Set(),
+      full: new Set(),
+      changed: true,
+      timer: null,
+    };
+  }
+  return st.transcript;
+}
 
-        const bar = el('div', { class: `waterfall-bar tone-${statusTone}` });
-        bar.style.left = `${leftPct.toFixed(2)}%`;
-        bar.style.width = `${widthPct.toFixed(2)}%`;
+const transcriptOpen = (t) => st.transcript === t && st.mounted && st.activeSub === 'traces' && st.traceTab === 'transcript';
 
-        const labelWrap = el('div', { class: 'waterfall-label' });
-        labelWrap.style.paddingLeft = `${depth * 16}px`;
-        labelWrap.appendChild(el('span', { class: `sdot ${statusTone}`, 'aria-hidden': 'true' }));
-        labelWrap.appendChild(el('span', { class: 'mono waterfall-op' }, span.tool_name ? `${span.op_name || 'tool'}:${span.tool_name}` : (span.op_name || sid)));
+function redrawTranscript(ctx) {
+  if (!st.transcript) return;
+  st.transcript.changed = true;
+  renderActiveTab(ctx);
+}
 
-        return el('button', {
-          type: 'button',
-          class: `waterfall-row${isSel ? ' is-selected' : ''}`,
-          dataset: { spanId: sid },
-        },
-          labelWrap,
-          el('div', { class: 'waterfall-track' }, bar),
-          el('span', { class: 'waterfall-dur mono tabular' }, fmtDur(span.duration_ms)),
-        );
-      });
+function loadSteps(ctx) {
+  const t = st.transcript;
+  const shown = shownSteps(t.steps, t.win, t.open);
+  if (t.texts.size > STEP_TEXTS_MAX) {
+    const keep = new Set(shown.map((s) => s.id));
+    for (const id of t.texts.keys()) if (!keep.has(id)) t.texts.delete(id);
+  }
+  for (const step of shown) {
+    if (t.loading.size >= STEP_LOADS) return;
+    if (step.loads && !t.texts.has(step.id) && !t.loading.has(step.id)) void loadStep(ctx, t, step.id);
+  }
+}
 
-      const summaryBar = el('div', { class: 'waterfall-summary tabular' },
-        el('span', { class: 'badge' }, `${tree.span_count || flat.length} spans`),
-        el('span', { class: 'badge' }, fmtDur(tree.duration_ms)),
-        el('span', { class: 'badge' }, `${fmtTokens(tree.input_tokens)} in / ${fmtTokens(tree.output_tokens)} out`),
-        Number(tree.cost_usd || 0) > 0 ? el('span', { class: 'badge' }, fmtCost(tree.cost_usd)) : null,
-        Number(tree.error_count || 0) > 0 ? el('span', { class: 'badge badge-danger' }, `${tree.error_count} errors`) : null,
-        tree.has_cycles ? el('span', { class: 'badge badge-warn' }, 'cycle-safe pruned') : null,
-      );
+async function loadStep(ctx, t, id) {
+  t.loading.add(id);
+  let result;
+  try {
+    const { span, merged } = await fetchRowSpans(ctx, id);
+    result = { span: withMergedText(span, merged) };
+  } catch (err) {
+    result = { error: err?.message || 'Failed to load this step' };
+  }
+  t.loading.delete(id);
+  t.texts.set(id, result);
+  if (!transcriptOpen(t)) return;
+  loadSteps(ctx);
+  // Replies that arrive together are drawn once.
+  t.changed = true;
+  t.timer ??= setTimeout(() => {
+    t.timer = null;
+    if (transcriptOpen(t)) renderActiveTab(ctx);
+  }, 60);
+}
 
-      body = el('div', null,
-        summaryBar,
-        el('div', { class: 'waterfall-list' }, rows),
-        selectedSpan ? renderSpanInspector(ctx, selectedSpan) : el('p', { class: 'muted text-xs waterfall-hint' }, 'Select any span row to inspect its payload and metadata.'),
-      );
+function setTraceTab(ctx, tab) {
+  if (tab === st.traceTab) return;
+  stopSettling();
+  st.traceTab = tab;
+  const params = { ...(ctx.state?.params || {}) };
+  if (tab === 'transcript') params.tab = tab;
+  else delete params.tab;
+  // The arrow keys may have moved the selection just before.
+  if (st.selectedSpanId) params.span_id = st.urlSpanId = st.selectedSpanId;
+  if (ctx.state) ctx.state.params = params;
+  ctx.ui.setTraceParams?.(st.activeTraceId, { tab: params.tab || '', span_id: params.span_id });
+  showSpan(ctx, st.selectedSpanId);
+}
+
+// Draw the step and bring it into view. Steps inside a tool open with it.
+function showStep(ctx, id) {
+  const t = openTranscript();
+  const at = t.steps.findIndex((s) => s.id === id || s.inner.some((x) => x.id === id));
+  if (at >= 0) {
+    if (at < t.win.start || at >= t.win.end) t.win = firstWindow(t.steps, id);
+    const step = t.steps[at];
+    if (step.id !== id) {
+      t.open.add(step.id);
+      if (!step.inner.slice(step.win.start, step.win.end).some((x) => x.id === id)) step.win = firstWindow(step.inner, id);
     }
+    closeOverflow(t.steps, t.win, t.open, step.id);
   }
-
-  return el('div', { class: 'panel-card waterfall-panel', 'data-waterfall-trace': st.activeTraceId },
-    el('div', { class: 'panel-head' },
-      el('div', { class: 'drawer-head-title' },
-        el('h3', { class: 'panel-title' }, 'Span Waterfall'),
-        el('span', { class: 'badge mono' }, st.activeTraceId),
-      ),
-      el('button', {
-        type: 'button',
-        class: 'btn btn-ghost btn-sm',
-        dataset: { action: 'close-waterfall' },
-      }, 'Close'),
-    ),
-    body,
-  );
+  redrawTranscript(ctx);
+  if (at >= 0) st.bodyEl.querySelector(`[data-step="${CSS.escape(id)}"]`)?.scrollIntoView?.({ block: 'start' });
 }
+
+function handleStepClick(ctx, target) {
+  const t = st.transcript;
+  const data = target.closest('.transcript-pane button')?.dataset;
+  if (!t || !data) return false;
+  const flip = (set, key) => { if (!set.delete(key)) set.add(key); };
+  if (data.stepMove) {
+    const [move, ...tool] = data.stepMove.split('|');
+    const step = tool.length > 0 ? t.steps.find((s) => s.id === tool.join('|')) : null;
+    if (step) step.win = moveWindow(step.win, step.inner.length, move, MAX_INNER_STEPS);
+    else t.win = moveWindow(t.win, t.steps.length, move);
+    closeOverflow(t.steps, t.win, t.open, step?.id);
+  } else if (data.stepToggle) {
+    flip(t.open, data.stepToggle);
+    closeOverflow(t.steps, t.win, t.open, data.stepToggle);
+  }
+  else if (data.stepFull) t.full.add(data.stepFull);
+  else if (data.stepDetails) {
+    st.selectedSpanId = data.stepDetails;
+    rememberSpan(ctx, st.selectedSpanId);
+    setTraceTab(ctx, 'timeline');
+    return true;
+  } else if (data.stepCopy) {
+    const step = shownSteps(t.steps, t.win, t.open).find((s) => s.id === data.stepCopy);
+    if (step) void copyStep(ctx, stepText(step.role, t.texts.get(step.id)?.span || {}), 'Copied the step');
+    return true;
+  } else if (data.stepLink) {
+    const url = new URL(location.href);
+    url.searchParams.set('tab', 'transcript');
+    url.searchParams.set('span_id', data.stepLink);
+    void copyStep(ctx, url.href, 'Copied a link to this step');
+    return true;
+  } else return false;
+  redrawTranscript(ctx);
+  return true;
+}
+
+async function copyStep(ctx, text, done) {
+  const ok = await ctx.ui.copyToClipboard(text);
+  ctx.ui.emitToast?.(ok ? done : 'Nothing was copied', ok ? 'ok' : 'warn');
+}
+
+// Buttons keep keyboard focus when the page redraws. Each is found again by the
+// attribute that says what it does.
+const FOCUS_KEYS = ['data-span-id', 'data-jump-kind', 'data-action', 'data-trace-tab', 'data-step-toggle', 'data-step-full',
+  'data-step-move', 'data-step-copy', 'data-step-link', 'data-step-details'];
+
+function focusSelector(node) {
+  if (!node) return '';
+  for (const key of FOCUS_KEYS) {
+    const value = node.getAttribute(key);
+    if (value) return `${key === 'data-span-id' ? '.waterfall-row' : ''}[${key}="${CSS.escape(value)}"]`;
+  }
+  return '.trace-find';
+}
+
+// The first step on screen, so that text arriving above it does not move the page.
+function topStep() {
+  for (const node of st.bodyEl.querySelectorAll('[data-step]')) {
+    const top = node.getBoundingClientRect?.().top;
+    if (top >= 0) return { id: node.dataset.step, top };
+  }
+  return null;
+}
+
+function renderTracePage(ctx) {
+  const transcript = st.traceTab === 'transcript' && st.traceRows.length > 0 ? openTranscript() : null;
+  if (transcript) {
+    loadSteps(ctx);
+    // Redrawing would drop the reader's text selection, so do it only for a change.
+    if (!transcript.changed && st.bodyEl.querySelector('.transcript-pane')) return;
+    transcript.changed = false;
+  }
+  const anchor = transcript ? topStep() : null;
+  const oldList = st.bodyEl.querySelector('.waterfall-list');
+  const oldInspector = st.bodyEl.querySelector('.span-inspector');
+  if (oldList) st.traceScrollTop = oldList.scrollTop || 0;
+  const inspectorTop = oldInspector?.dataset.inspectSpan === st.selectedSpanId ? oldInspector.scrollTop : 0;
+  const focused = document.activeElement?.closest?.('.waterfall-panel button, .trace-find');
+  const focusSel = focusSelector(focused);
+  const focusStep = focused?.closest('[data-step]')?.dataset.step;
+  const caret = focused?.selectionStart;
+
+  ctx.ui.setSearchSummary(0, null);
+  ctx.ui.clearAndAppend(st.bodyEl, renderTracePanel(ctx, {
+    traceId: st.activeTraceId,
+    tree: st.traceTreeData,
+    rows: st.traceRows,
+    collapsed: st.traceCollapsed,
+    query: st.traceFind,
+    zoomId: st.traceZoomId,
+    scrollTop: st.traceScrollTop,
+    loading: st.traceTreeLoading,
+    error: st.traceTreeError,
+    selectedSpanId: st.selectedSpanId,
+    onRetry: () => void loadTraceTree(ctx, st.activeTraceId, st.selectedSpanId),
+    detail: transcript ? null : spanDetail(ctx),
+    transcript: transcript && {
+      ...transcript,
+      selectedId: st.selectedSpanId,
+      onRetry: (id) => {
+        transcript.texts.delete(id);
+        redrawTranscript(ctx);
+      },
+    },
+    onKey: (ev) => handleRowKey(ctx, ev),
+    onKeyUp: () => { if (st.spanSettleTimer) settleSoon(ctx, SPAN_SETTLE_MS); },
+    onFind: (ev) => findInTrace(ev.target.value),
+    onFindKey: (ev) => {
+      if (ev.key !== 'Enter') return;
+      ev.preventDefault();
+      goToMatch(ctx, ev.shiftKey ? -1 : 1);
+    },
+  }));
+
+  const list = st.bodyEl.querySelector('.waterfall-list');
+  if (list) {
+    list.scrollTop = st.traceScrollTop;
+    redrawRows(st.bodyEl);
+  }
+  const inspector = st.bodyEl.querySelector('.span-inspector');
+  if (inspector && inspectorTop) inspector.scrollTop = inspectorTop;
+  if (focusSel) {
+    // Reset zoom goes away once used, so fall back to the button beside it.
+    const again = st.bodyEl.querySelector(focusSel) || st.bodyEl.querySelector('[data-action="trace-zoom"]')
+      || (focusStep && st.bodyEl.querySelector(`[data-step="${CSS.escape(focusStep)}"] button`))
+      || st.bodyEl.querySelector('[data-step-move]');
+    again?.focus?.({ preventScroll: true });
+    if (again && typeof caret === 'number') again.setSelectionRange?.(caret, caret);
+  }
+  if (anchor) {
+    const now = st.bodyEl.querySelector(`[data-step="${CSS.escape(anchor.id)}"]`)?.getBoundingClientRect?.().top;
+    if (typeof now === 'number' && Math.abs(now - anchor.top) > 1) globalThis.scrollBy?.(0, now - anchor.top);
+  }
+}
+
+function findInTrace(query) {
+  st.traceFind = query;
+  highlightRows(st.bodyEl, query);
+  const count = st.bodyEl.querySelector('.trace-find-count');
+  if (count) count.textContent = matchLabel(st.traceRows, query, st.selectedSpanId);
+}
+
+function goToMatch(ctx, step) {
+  const id = stepMatch(st.traceRows, findSpans(st.traceRows, st.traceFind), st.selectedSpanId, step);
+  if (id) selectSpan(ctx, id);
+}
+
+// Holding an arrow key passes many spans. Load one and record it in the URL only
+// once the keys stop.
+const SPAN_SETTLE_MS = 200;
+// Longer than the pause before a held key starts to repeat. It also ends a move whose
+// key release was missed, for example because the window lost focus.
+const KEY_HELD_MS = 1500;
+
+const ROW_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End']);
+
+function handleRowKey(ctx, ev) {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+  // The focused row can differ from the selected one, whose row may be hidden.
+  const at = ev.target?.dataset?.spanId || st.selectedSpanId || '';
+  const action = keyAction(st.traceRows, st.traceCollapsed, at, ev.key);
+  // At the end of the list too, or the browser would scroll away from the row.
+  if (ROW_KEYS.has(ev.key)) ev.preventDefault();
+  if (!action) {
+    if (ev.repeat && st.spanSettleTimer) settleSoon(ctx, KEY_HELD_MS); // held at the end of the list
+    return;
+  }
+  if (action.collapse) st.traceCollapsed.add(action.collapse);
+  if (action.expand) st.traceCollapsed.delete(action.expand);
+  if (action.select) {
+    st.selectedSpanId = action.select;
+    settleSoon(ctx, KEY_HELD_MS);
+  }
+  renderActiveTab(ctx);
+  const id = action.select || at;
+  showRow(st.bodyEl, id, { centre: false });
+  st.bodyEl.querySelector(`.waterfall-row[data-span-id="${CSS.escape(id)}"]`)?.focus?.({ preventScroll: true });
+}
+
+// Load the span and record it in the URL once the keys have been still for a moment.
+function settleSoon(ctx, delay) {
+  clearTimeout(st.spanSettleTimer);
+  const stateRef = st;
+  st.spanSettleTimer = setTimeout(() => {
+    if (st !== stateRef || !st.mounted) return;
+    st.spanSettleTimer = null;
+    rememberSpan(ctx, st.selectedSpanId);
+    if (st.activeSub === 'traces') renderActiveTab(ctx);
+  }, delay);
+}
+
+function stopSettling() {
+  clearTimeout(st.spanSettleTimer);
+  st.spanSettleTimer = null;
+}
+
+const FROM_SESSION = 'Taken from the agent registered for this session. The filters match only what the trace itself recorded.';
 
 function renderTracesTab(ctx) {
+  // With tracing off, fall through to the setup notice instead of an empty trace.
+  if (st.activeTraceId && st.traceTreeData?.enabled !== false) {
+    renderTracePage(ctx);
+    return;
+  }
   const { el, clearAndAppend, fmtDur, fmtTokens, relTime, fmtLocalTime, emptyState, errorState } = ctx.ui;
   const nodes = [];
   const trScope = tracesScopeKey(ctx.state, st.tracesFilters);
@@ -1318,6 +1601,10 @@ function renderTracesTab(ctx) {
 
   // Compact Trace KPI Strip from /api/traces/rollups (strictly scoped to current query)
   const roll = hasRollupsForScope ? st.rollupsData : null;
+  const partialNote = partialDataNote(roll, hasTracesForScope ? st.tracesData : null);
+  if (partialNote) {
+    nodes.push(el('div', { class: 'trace-partial-note', role: 'status' }, partialNote));
+  }
   if (roll) {
     nodes.push(el('div', { class: 'trace-kpi-strip' },
       el('div', { class: 'trace-kpi-item' },
@@ -1334,15 +1621,18 @@ function renderTracesTab(ctx) {
       ),
       el('div', { class: 'trace-kpi-item' },
         el('span', { class: 'kpi-label' }, 'P50 / P95'),
-        el('strong', { class: 'trace-kpi-val tabular' }, `${fmtDur(roll.p50_latency_ms)} / ${fmtDur(roll.p95_latency_ms)}`),
+        // Older servers do not send latency_samples.
+        roll.latency_samples === 0
+          ? el('strong', { class: 'trace-kpi-val tabular', title: 'No span in this window has a duration' }, '—')
+          : el('strong', { class: 'trace-kpi-val tabular' }, `${fmtDur(roll.p50_latency_ms)} / ${fmtDur(roll.p95_latency_ms)}`),
       ),
       el('div', { class: 'trace-kpi-item' },
         el('span', { class: 'kpi-label' }, 'Tokens (In / Out)'),
         el('strong', { class: 'trace-kpi-val tabular' }, `${fmtTokens(roll.input_tokens)} / ${fmtTokens(roll.output_tokens)}`),
       ),
       el('div', { class: 'trace-kpi-item' },
-        el('span', { class: 'kpi-label' }, 'Cache Hit / Cost'),
-        el('strong', { class: 'trace-kpi-val tabular' }, `${fmtPct(roll.cache_hit_pct)} · ${fmtCost(roll.cost_usd)}`),
+        el('span', { class: 'kpi-label' }, 'Cache Hit / Cost (incl. estimates)'),
+        el('strong', { class: 'trace-kpi-val tabular', title: costTitle(roll.cost_usd) }, `${fmtPct(roll.cache_hit_pct)} · ${fmtCost(roll.cost_usd)}`),
       ),
     ));
   }
@@ -1422,53 +1712,68 @@ function renderTracesTab(ctx) {
         dataset: { filter: 'traces-session_id' },
         'aria-label': 'Filter traces by session ID',
       }),
+      el('label', { class: 'check-label', title: 'Client traces with no model, tokens, errors or tool calls' },
+        el('input', {
+          type: 'checkbox',
+          checked: Boolean(st.tracesFilters.show_internal),
+          dataset: { filter: 'traces-show_internal' },
+          onChange: () => { readTracesFilterInputs(); void loadTraces(ctx); },
+        }),
+        'Show internals',
+      ),
       el('button', {
         type: 'button',
         class: 'btn btn-primary btn-sm',
         dataset: { action: 'apply-traces-filters' },
       }, 'Apply'),
     ),
+    renderSearchCoverage(ctx, hasTracesForScope ? st.tracesData : null),
     (st.tracesError && !hasTracesForScope)
       ? errorState(st.tracesError, () => void loadTraces(ctx))
       : traces.length === 0
-      ? emptyState('No traces matched in this window', 'Try widening the window or clearing filters.')
-      : el('div', { class: 'table-wrap' },
+      ? emptyState('No traces matched in this window', st.tracesFilters.show_internal
+        ? 'Try widening the window or clearing filters.'
+        : 'Try widening the window, clearing filters or showing internals.')
+      : el('div', tableArea('Traces'),
         el('table', { class: 'data-table traces-table' },
           el('thead', null,
             el('tr', null,
-              el('th', { class: 'col-time' }, 'Started'),
-              el('th', { class: 'col-trace' }, 'Root Op / Trace ID'),
-              el('th', { class: 'col-agent' }, 'Agent / Client'),
-              el('th', { class: 'col-model' }, 'Model / Repo'),
-              el('th', { class: 'num col-spans' }, 'Spans'),
-              el('th', { class: 'num col-tokens' }, 'Tokens'),
-              el('th', { class: 'num col-dur' }, 'Duration'),
-              el('th', { class: 'num col-cost' }, 'Cost'),
-              el('th', { class: 'col-status' }, 'Status'),
+              el('th', { scope: 'col', class: 'col-time' }, 'Started'),
+              el('th', { scope: 'col', class: 'col-trace' }, 'Trace'),
+              el('th', { scope: 'col', class: 'col-agent' }, 'Agent / Client'),
+              el('th', { scope: 'col', class: 'col-model' }, 'Model / Repo'),
+              el('th', { scope: 'col', class: 'num col-spans' }, 'Spans'),
+              el('th', { scope: 'col', class: 'num col-tokens' }, 'Tokens'),
+              el('th', { scope: 'col', class: 'num col-dur' }, 'Duration'),
+              el('th', { scope: 'col', class: 'num col-cost' }, 'Cost'),
+              el('th', { scope: 'col', class: 'col-status' }, 'Status'),
             ),
           ),
           el('tbody', null,
             traces.map((tr) => {
               const tid = tr.trace_id || '';
-              const active = st.activeTraceId === tid;
+              const title = cleanAgentTitle(tr.title);
               const startMs = nsToMs(tr.start_ns);
               const totalTok = Number(tr.input_tokens || 0) + Number(tr.output_tokens || 0);
-              return el('tr', { class: active ? 'row-selected' : (tr.status === 'error' ? 'row-error' : '') },
+              return el('tr', { class: tr.status === 'error' ? 'row-error' : '', dataset: { row: tid } },
                 el('td', { class: 'mono col-time', title: fmtLocalTime(startMs) }, relTime(startMs)),
                 el('td', null,
                   el('button', {
                     type: 'button',
-                    class: 'link-btn mono',
+                    class: title ? 'link-btn' : 'link-btn mono',
                     dataset: { traceId: tid },
-                  }, tr.root_op_name || tid || '—'),
-                  el('div', { class: 'muted mono text-xs' }, tid),
+                  }, title || tr.root_op_name || tid || '—'),
+                  el('div', { class: 'muted mono text-xs' }, [title && tr.root_op_name, tid].filter(Boolean).join(' · ')),
+                  tr.match_snippet
+                    ? el('div', { class: 'trace-match text-xs' }, el('span', { class: 'muted' }, `In the ${tr.match_field}: `), markMatches(el, tr.match_snippet, ctx.state.search))
+                    : null,
                 ),
-                el('td', null, [tr.agent_id, tr.client].filter(Boolean).join(' · ') || '—'),
-                el('td', { class: 'mono' }, [tr.model, tr.repo].filter(Boolean).join(' · ') || '—'),
+                el('td', { title: !tr.agent_id && tr.session_agent_id ? FROM_SESSION : null }, [tr.agent_id || tr.session_agent_id, tr.client].filter(Boolean).join(' · ') || '—'),
+                el('td', { class: 'mono', title: !tr.repo && tr.session_repo ? FROM_SESSION : null }, [tr.model, tr.repo || tr.session_repo].filter(Boolean).join(' · ') || '—'),
                 el('td', { class: 'num tabular' }, String(tr.span_count || 0)),
                 el('td', { class: 'num tabular' }, fmtTokens(totalTok)),
                 el('td', { class: 'num tabular' }, fmtDur(tr.duration_ms)),
-                el('td', { class: 'num tabular' }, fmtCost(tr.cost_usd)),
+                el('td', { class: 'num tabular', title: costTitle(tr.cost_usd, tr.cost_estimated) }, fmtCost(tr.cost_usd, tr.cost_estimated)),
                 el('td', null,
                   tr.status === 'error' || Number(tr.error_count || 0) > 0
                     ? el('span', { class: 'badge badge-danger' }, tr.error_type || `${tr.error_count || 1} err`)
@@ -1481,11 +1786,33 @@ function renderTracesTab(ctx) {
       ),
   ));
 
-  const waterfall = renderWaterfallPanel(ctx);
-  if (waterfall) nodes.push(waterfall);
-
-  ctx.ui.setSearchSummary(traces.length, Number(st.tracesData?.total_traces ?? traces.length), 'traces');
+  const total = Number(st.tracesData?.total_traces ?? traces.length);
+  ctx.ui.setSearchSummary(traces.length, st.tracesData?.total_partial ? `${total}+` : total, 'traces');
   clearAndAppend(st.bodyEl, nodes);
+}
+
+// What a text search looked at, so a short or empty list is not read as complete.
+function renderSearchCoverage(ctx, list) {
+  const { el, fmtLocalTime } = ctx.ui;
+  const until = olderPage(ctx.state, st.tracesFilters)?.until;
+  const info = list?.search;
+  if (!info && !until) return null;
+  const notes = [];
+  if (until) notes.push(`Showing matches up to ${fmtLocalTime(Date.parse(until))}.`);
+  if (info?.since_ns) notes.push(`Searched back to ${fmtLocalTime(nsToMs(info.since_ns))}.`);
+  if (info?.recent_spans) {
+    const n = Number(info.recent_spans).toLocaleString('en-US');
+    notes.push(info.indexed
+      ? `No matching prompt, reply or error${info.since_ns ? ' in that time' : ''}. IDs, names and tool data were checked in the newest ${n} spans only.`
+      : `Only the newest ${n} spans were searched, because the text index could not be used.`);
+  }
+  if (notes.length === 0 && !info?.older_until) return null;
+  const button = (action, text) => el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { action } }, text);
+  return el('div', { class: 'deeplink-bar' },
+    el('span', { class: 'muted text-xs', role: 'status' }, notes.join(' ')),
+    info?.older_until ? button('traces-search-older', 'Search older') : null,
+    until ? button('traces-search-newest', 'Back to newest') : null,
+  );
 }
 
 function renderActiveTab(ctx) {
@@ -1613,12 +1940,12 @@ async function loadTraces(ctx, signal) {
   const gen = ++st.tracesReqGen;
   const trScope = tracesScopeKey(ctx.state, st.tracesFilters);
   const roScope = rollupsScopeKey(ctx.state, st.tracesFilters);
-  if (!st.tracesLoaded && st.bodyEl) {
+  if (!st.tracesLoaded && !st.activeTraceId && st.bodyEl) {
     clearAndAppend(st.bodyEl, skeletonRows(5));
   }
   try {
     const res = await fetchBatchOrParallel(ctx.api, [
-      { id: 'traces', path: buildTracesQuery(ctx.state, st.tracesFilters) },
+      { id: 'traces', path: trScope },
       { id: 'rollups', path: buildTraceRollupsQuery(ctx.state, st.tracesFilters) },
     ], signal);
     if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.tracesReqGen) return;
@@ -1652,20 +1979,47 @@ async function loadTraces(ctx, signal) {
   }
 }
 
-async function loadTraceTree(ctx, traceId) {
+// The list may have been scrolled far down, and the page grows once spans arrive.
+function showTraceHeading() {
+  const panel = st.bodyEl?.querySelector('.waterfall-panel');
+  const top = panel?.getBoundingClientRect?.().top;
+  if (top < 0 || top > globalThis.innerHeight / 2) panel.scrollIntoView({ block: 'start' });
+}
+
+async function loadTraceTree(ctx, traceId, spanId = '') {
   const stateRef = st;
   const gen = ++st.traceDetailGen;
   st.activeTraceId = traceId;
   st.traceTreeLoading = true;
   st.traceTreeError = '';
-  st.selectedSpanId = '';
+  st.traceTreeData = null;
+  st.spanCache.clear();
+  st.spanRequest = null;
+  st.transcript = null;
+  stopSettling();
+  st.traceRows = [];
+  st.traceCollapsed = new Set();
+  st.traceFind = '';
+  st.traceZoomId = '';
+  st.selectedSpanId = spanId;
+  st.traceScrollTop = 0;
   renderActiveTab(ctx);
+  showTraceHeading();
   try {
-    const data = await ctx.api.get(`/api/traces/${encodeURIComponent(traceId)}`);
+    const data = await ctx.api.get(`/api/traces/${encodeURIComponent(traceId)}?payloads=0&view=turns`);
     if (st !== stateRef || !st.mounted || gen !== st.traceDetailGen || st.activeTraceId !== traceId) return;
     st.traceTreeData = data;
+    st.traceRows = flattenSpanTree(data?.roots);
+    st.selectedSpanId = rowIdFor(st.traceRows, st.selectedSpanId);
     st.traceTreeLoading = false;
     renderActiveTab(ctx);
+    // Back or Forward may have chosen another span while this loaded.
+    if (st.traceTab === 'transcript' && st.selectedSpanId) {
+      showStep(ctx, st.selectedSpanId);
+      return;
+    }
+    if (st.selectedSpanId) showRow(st.bodyEl, st.selectedSpanId);
+    showTraceHeading();
   } catch (err) {
     if (st !== stateRef || !st.mounted || gen !== st.traceDetailGen || st.activeTraceId !== traceId) return;
     st.traceTreeLoading = false;
@@ -1710,30 +2064,112 @@ function readTracesFilterInputs() {
     status: val('traces-status'),
     agent_id: val('traces-agent_id'),
     session_id: val('traces-session_id'),
+    show_internal: Boolean(st.bodyEl.querySelector('[data-filter="traces-show_internal"]')?.checked),
   };
 }
 
+// Trace filters that a link can set.
+const LINK_FILTERS = ['session_id', 'agent_id', 'client', 'model'];
+
 function applyDeepLinkParams(ctx) {
-  const sid = String(ctx.state?.params?.session_id || '').trim();
-  const aid = String(ctx.state?.params?.agent_id || '').trim();
+  const linked = Object.fromEntries(LINK_FILTERS.map((k) => [k, String(ctx.state?.params?.[k] || '').trim()]));
   const tid = String(ctx.state?.params?.trace_id || '').trim();
-  const sig = `${sid}|${aid}`;
-  if ((sid || aid) && sig !== st.deepLinkSig) {
+  const spanId = String(ctx.state?.params?.span_id || '').trim();
+  const hasLink = Object.values(linked).some(Boolean);
+  const sig = JSON.stringify(linked);
+  const tab = ctx.state?.params?.tab === 'transcript' ? 'transcript' : 'timeline';
+  const tabChanged = tab !== st.traceTab;
+  st.traceTab = tab;
+  if (hasLink && sig !== st.deepLinkSig) {
     st.deepLinkSig = sig;
-    st.deepLinkActive = { ...st.deepLinkActive, session_id: sid, agent_id: aid };
-    st.tracesFilters.session_id = sid;
-    st.tracesFilters.agent_id = aid;
+    Object.assign(st.deepLinkActive, linked);
+    Object.assign(st.tracesFilters, linked);
+  } else if (!hasLink && st.deepLinkSig) {
+    // The link's filters left the URL. Keep a filter the user has typed over one.
+    for (const key of LINK_FILTERS) {
+      if (st.tracesFilters[key] === st.deepLinkActive[key]) st.tracesFilters[key] = '';
+    }
+    st.deepLinkSig = '';
+    Object.assign(st.deepLinkActive, linked);
   }
   if (tid && tid !== st.deepLinkTraceId) {
     if (st.activeSub === 'traces' && st.bodyEl) {
       st.deepLinkTraceId = tid;
       st.deepLinkActive = { ...st.deepLinkActive, trace_id: tid };
-      void loadTraceTree(ctx, tid);
+      void loadTraceTree(ctx, tid, spanId);
     }
+  } else if (tid && (tabChanged
+      || (rowIdFor(st.traceRows, spanId) !== st.selectedSpanId && (spanId !== st.urlSpanId || !st.spanSettleTimer)))) {
+    // Back or Forward between spans of the open trace. It also ends a keyboard move
+    // that has not reached the URL yet; an ordinary refresh during one does not.
+    showSpan(ctx, spanId);
   } else if (!tid && st.deepLinkTraceId) {
-    st.deepLinkTraceId = '';
-    st.deepLinkActive = { ...st.deepLinkActive, trace_id: '' };
+    closeTrace();
   }
+  st.urlSpanId = spanId;
+}
+
+// The URL's trace_id decides which trace is open. These two change the URL only.
+function openTrace(ctx, traceId) {
+  const params = { ...(ctx.state?.params || {}), trace_id: traceId };
+  delete params.span_id;
+  delete params.tab;
+  ctx.ui.navigate('telemetry', { subview: 'traces', params });
+}
+
+function showSpan(ctx, requestedId) {
+  stopSettling();
+  const spanId = rowIdFor(st.traceRows, requestedId);
+  st.selectedSpanId = spanId;
+  expandTo(st.traceRows, st.traceCollapsed, spanId);
+  if (st.activeSub !== 'traces' || !st.bodyEl) return;
+  if (st.traceTab === 'transcript' && st.traceRows.length > 0) {
+    showStep(ctx, spanId);
+    return;
+  }
+  renderActiveTab(ctx);
+  if (spanId) showRow(st.bodyEl, spanId);
+  revealInspector(st.bodyEl);
+}
+
+// The transcript leaves out client internals, so those are shown in the timeline.
+function selectSpan(ctx, spanId) {
+  if (st.traceTab === 'transcript' && st.traceRows.some((r) => r.id === spanId)
+      && !openTranscript().steps.some((s) => s.id === spanId || s.inner.some((x) => x.id === spanId))) {
+    st.selectedSpanId = spanId;
+    setTraceTab(ctx, 'timeline');
+  } else showSpan(ctx, spanId);
+  rememberSpan(ctx, spanId);
+}
+
+// Selecting a span needs no page refresh, so only the address bar changes.
+function rememberSpan(ctx, spanId) {
+  if (!ctx.state || ctx.ui.setTraceParams?.(st.activeTraceId, { span_id: spanId }) === false) return;
+  st.urlSpanId = spanId;
+  ctx.state.params = { ...(ctx.state.params || {}), span_id: spanId };
+}
+
+function leaveTrace(ctx) {
+  const params = { ...(ctx.state?.params || {}) };
+  delete params.trace_id;
+  delete params.span_id;
+  delete params.tab;
+  ctx.ui.navigate('telemetry', { subview: 'traces', params });
+}
+
+function closeTrace() {
+  stopSettling();
+  st.traceDetailGen += 1;
+  st.deepLinkTraceId = '';
+  st.deepLinkActive = { ...st.deepLinkActive, trace_id: '' };
+  st.activeTraceId = '';
+  st.traceTreeLoading = false;
+  st.traceTreeData = null;
+  st.traceRows = [];
+  st.transcript = null;
+  st.traceTreeError = '';
+  st.selectedSpanId = '';
+  if (st.activeSub === 'traces' && st.bodyEl) renderActiveTab(st.ctx);
 }
 
 function clearTraceDeepLinkParams(ctx) {
@@ -1741,9 +2177,7 @@ function clearTraceDeepLinkParams(ctx) {
   st.deepLinkTraceId = '';
   st.deepLinkActive = { session_id: '', agent_id: '', trace_id: '' };
   const nextParams = { ...(ctx.state?.params || {}) };
-  delete nextParams.agent_id;
-  delete nextParams.session_id;
-  delete nextParams.trace_id;
+  for (const key of [...LINK_FILTERS, 'trace_id', 'span_id', 'tab']) delete nextParams[key];
   if (typeof ctx.ui?.navigate === 'function') {
     ctx.ui.navigate('telemetry', { subview: 'traces', params: nextParams });
   }
@@ -1809,8 +2243,19 @@ function handleDelegatedClick(ev) {
       return;
     }
     if (act === 'clear-traces-filters') {
-      st.tracesFilters = { client: '', tool_name: '', model: '', status: '', agent_id: '', session_id: '' };
+      st.tracesFilters = {
+        client: '', tool_name: '', model: '', status: '', agent_id: '', session_id: '',
+        show_internal: st.tracesFilters.show_internal,
+      };
       clearTraceDeepLinkParams(ctx);
+      void loadTraces(ctx);
+      return;
+    }
+    if (act === 'traces-search-older' || act === 'traces-search-newest') {
+      // The list can still be that of the search before.
+      const current = st.tracesKey === tracesScopeKey(ctx.state, st.tracesFilters);
+      const { older_until: until, older_after: after } = (act === 'traces-search-older' && current && st.tracesData?.search) || {};
+      st.tracesOlder = until ? { scope: buildTracesQuery(ctx.state, st.tracesFilters), until, after } : null;
       void loadTraces(ctx);
       return;
     }
@@ -1821,13 +2266,20 @@ function handleDelegatedClick(ev) {
       void loadTraces(ctx);
       return;
     }
+    if (act.startsWith('trace-')) {
+      if (act === 'trace-find-next') goToMatch(ctx, 1);
+      else if (act === 'trace-find-prev') goToMatch(ctx, -1);
+      else {
+        if (act === 'trace-collapse-all') st.traceCollapsed = new Set(st.traceRows.filter(hasChildren).map((r) => r.id));
+        else if (act === 'trace-expand-all') st.traceCollapsed.clear();
+        else if (act === 'trace-zoom') st.traceZoomId = st.selectedSpanId;
+        else if (act === 'trace-zoom-reset') st.traceZoomId = '';
+        renderActiveTab(ctx);
+      }
+      return;
+    }
     if (act === 'close-waterfall') {
-      st.traceDetailGen += 1;
-      st.activeTraceId = '';
-      st.traceTreeData = null;
-      st.traceTreeError = '';
-      st.selectedSpanId = '';
-      renderActiveTab(ctx);
+      leaveTrace(ctx);
       return;
     }
     if (act === 'retry-active') {
@@ -1935,18 +2387,43 @@ function handleDelegatedClick(ev) {
     return;
   }
 
-  // Span row -> Span Payload Inspector (check before traceId in case nested)
-  const spanBtn = target.closest('[data-span-id]');
-  if (spanBtn && spanBtn.dataset.spanId) {
-    st.selectedSpanId = spanBtn.dataset.spanId;
+  const traceTab = target.closest('[data-trace-tab]')?.dataset.traceTab;
+  if (traceTab) {
+    setTraceTab(ctx, traceTab);
+    return;
+  }
+  if (handleStepClick(ctx, target)) return;
+
+  // Shortcut -> select that span and bring its row into view
+  const jumpBtn = target.closest('[data-jump-span]');
+  if (jumpBtn && jumpBtn.dataset.jumpSpan) {
+    selectSpan(ctx, jumpBtn.dataset.jumpSpan);
+    return;
+  }
+
+  // Arrow beside a parent span -> hide or show its children
+  const toggleSpan = target.closest('[data-toggle-span]')?.dataset.toggleSpan;
+  if (toggleSpan) {
+    if (!st.traceCollapsed.delete(toggleSpan)) st.traceCollapsed.add(toggleSpan);
     renderActiveTab(ctx);
     return;
   }
 
-  // Trace row or Error Group chip -> Span Waterfall Panel
+  // Span row -> Span Payload Inspector (check before traceId in case nested)
+  const spanBtn = target.closest('[data-span-id]');
+  if (spanBtn && spanBtn.dataset.spanId) {
+    stopSettling();
+    st.selectedSpanId = spanBtn.dataset.spanId;
+    renderActiveTab(ctx);
+    revealInspector(st.bodyEl);
+    rememberSpan(ctx, st.selectedSpanId);
+    return;
+  }
+
+  // Trace row or Error Group chip -> trace page
   const traceBtn = target.closest('[data-trace-id]');
   if (traceBtn && traceBtn.dataset.traceId) {
-    void loadTraceTree(ctx, traceBtn.dataset.traceId);
+    openTrace(ctx, traceBtn.dataset.traceId);
   }
 }
 
@@ -1985,6 +2462,9 @@ export default {
 
   async refresh(ctx, signal) {
     st.ctx = ctx;
+    // A refresh reads the current search, so a delayed search from before it is out of date.
+    clearTimeout(st.searchTimer);
+    st.searchTimer = null;
     if (isStandaloneMode(ctx)) {
       renderStandaloneNotice(ctx);
       return;
@@ -2026,6 +2506,11 @@ export default {
     }
   },
 
+  onSpanChange(ctx) {
+    st.ctx = ctx;
+    if (!isStandaloneMode(ctx)) applyDeepLinkParams(ctx);
+  },
+
   onSearch(ctx, _q) {
     st.ctx = ctx;
     if (isStandaloneMode(ctx)) return;
@@ -2045,6 +2530,7 @@ export default {
 
   unmount() {
     st.mounted = false;
+    stopSettling();
     if (st.searchTimer) {
       clearTimeout(st.searchTimer);
       st.searchTimer = null;

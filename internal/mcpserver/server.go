@@ -94,6 +94,8 @@ type Server struct {
 	prGateMu            sync.Mutex
 	prGate              *coord.PRGateWatcher
 	traceStore          atomic.Pointer[traces.TraceStore]
+	traceIdentDropped   atomic.Int64
+	traceQueueDropped   atomic.Int64
 	ctrl                SyncController
 	multiMode           bool
 	memoryOnly          bool
@@ -1045,29 +1047,71 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 		var spanIDBytes [8]byte
 		_, _ = rand.Read(spanIDBytes[:])
 		spanID := hex.EncodeToString(spanIDBytes[:])
-		wCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		_, _ = ts.WriteSpans(wCtx, []traces.SpanRecord{{
-			TraceID:        reqMeta.TraceID,
+		// Enqueue non-blockingly onto traces-db's bounded background ingest
+		// queue so slow traces-db maintenance, pruning, or checkpoints can
+		// never stall live MCP tool calls. Preserve exact identifiers (never
+		// truncate IDs that are matched verbatim by trace queries); drop the
+		// span if total identifier bytes exceed the admission bound, and clone
+		// all admitted strings off oversized backing allocations.
+		const maxMCPSpanIdentBytes = 4096
+		if len(sessionID)+len(agentID)+len(host)+len(repo)+len(model)+len(name) > maxMCPSpanIdentBytes {
+			if n := s.traceIdentDropped.Add(1); n == 1 || n%100 == 0 {
+				if s.slowLogf != nil {
+					s.slowLogf("[traces] dropped MCP span due to oversized identifiers (total=%d tool=%q)", n, name)
+				}
+			}
+			return
+		}
+		_, dropped, enqErr := ts.EnqueueAsync([]traces.SpanRecord{{
+			TraceID:        strings.Clone(reqMeta.TraceID),
 			SpanID:         spanID,
-			ParentSpanID:   reqMeta.ParentSpanID,
-			SessionID:      sessionID,
-			AgentID:        agentID,
+			ParentSpanID:   strings.Clone(reqMeta.ParentSpanID),
+			SessionID:      strings.Clone(sessionID),
+			AgentID:        strings.Clone(agentID),
 			Client:         "treedb-mcp",
-			Host:           host,
-			Repo:           repo,
+			Host:           strings.Clone(host),
+			Repo:           strings.Clone(repo),
 			OpName:         "execute_tool",
-			Model:          model,
-			ToolName:       name,
+			Model:          strings.Clone(model),
+			ToolName:       strings.Clone(name),
 			Status:         status,
 			ErrorType:      errType,
 			StartNs:        startNs,
 			DurationMs:     dur.Milliseconds(),
-			ToolArgsJSON:   telemetry.SanitizeJSONPayload(args, 4096),
-			ToolResultText: telemetry.SanitizeTextPreview(respText, 4096),
-			ErrorMessage:   errMsg,
+			ToolArgsJSON:   boundUTF8BytesClone(telemetry.SanitizeJSONPayload(args, 4096), 4096),
+			ToolResultText: boundUTF8BytesClone(telemetry.SanitizeTextPreview(respText, 4096), 4096),
+			ErrorMessage:   boundedSpanErrorPreview(errMsg, 4096),
 		}})
-		cancel()
+		if dropped > 0 || enqErr != nil {
+			total := s.traceQueueDropped.Add(int64(max(dropped, 1)))
+			if total == 1 || total%100 == 0 {
+				if s.slowLogf != nil {
+					s.slowLogf("[traces] dropped MCP span(s) on enqueue (total=%d dropped=%d err=%v tool=%q)", total, dropped, enqErr, name)
+				}
+			}
+		}
 	}
+}
+
+func boundUTF8BytesClone(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return strings.Clone(s)
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.Clone(s[:cut])
+}
+
+func boundedSpanErrorPreview(raw string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	return boundUTF8BytesClone(telemetry.SanitizeTextPreview(raw, maxBytes), maxBytes)
 }
 
 func isValidNonZeroHexID(s string, wantLen int) bool {
@@ -1339,10 +1383,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		default:
 			return errToolResult(fmt.Sprintf("invalid include_subagent_children %q (want active_only, all, or none)", params.IncludeSubagentChildren))
 		}
-		limit := params.Limit
-		if limit <= 0 {
-			limit = 25
-		}
+		limit := activityLimit(params.Limit)
 		includeStale := true
 		if params.IncludeStale != nil {
 			includeStale = *params.IncludeStale
@@ -1406,6 +1447,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			"stale_leases":  staleLeases,
 		}
 		var extSessions []coord.ExternalSessionHint
+		var trim func([]coord.AgentSummary) error
 		if s.dynCtrl != nil && s.dynCtrl.ControlStore() != nil {
 			cs := s.dynCtrl.ControlStore()
 			_, _, sessions, _, _ := cs.DashboardSnapshot(now, 80, 0)
@@ -1447,8 +1489,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if turns == nil {
 				turns = []telemetry.TurnRecord{}
 			}
-			resp["sessions"] = filteredSessions
-			resp["recent_turns"] = turns
+			trim = func(agents []coord.AgentSummary) error {
+				return trimAgentActivity(resp, agents, filteredSessions, turns, limit)
+			}
 		} else {
 			sessions, turns := coordSvc.ListTurnsAndSessions(params.Repo, "", params.Status, params.SinceMinutes, limit)
 			for _, ss := range sessions {
@@ -1466,18 +1509,18 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 					TurnCount:   ss.TurnCount,
 				})
 			}
-			resp["sessions"] = sessions
-			resp["recent_turns"] = turns
+			trim = func(agents []coord.AgentSummary) error {
+				return trimAgentActivity(resp, agents, sessions, turns, limit)
+			}
 		}
 		activeAgents, agentSummary := coordSvc.ListActiveAgents(ctx, coord.ActiveAgentsOptions{
 			Repo:                    params.Repo,
 			State:                   params.State,
 			SinceUnix:               sinceUnix,
-			Limit:                   100,
+			Unlimited:               true,
 			ExternalSessions:        extSessions,
 			IncludeSubagentChildren: includeSubagentChildren,
 		})
-		resp["active_agents"] = activeAgents
 		resp["agent_summary"] = agentSummary
 		if callerAgent != "" {
 			if inbox, err := coordSvc.Inbox(ctx, coord.InboxOptions{
@@ -1487,14 +1530,17 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				Limit:     20,
 			}); err == nil {
 				resp["unread_count"] = inbox.UnreadCount
-				resp["unread_messages"] = inbox.Messages
+				resp["unread_messages"] = compactMessages(inbox.Messages)
 			}
 		} else {
-			resp["recent_messages"] = coordSvc.ListMessages(ctx, coord.MessageListOptions{
+			resp["recent_messages"] = compactMessages(coordSvc.ListMessages(ctx, coord.MessageListOptions{
 				Repo:                 params.Repo,
 				ExcludeSessionPinned: true,
 				Limit:                15,
-			})
+			}))
+		}
+		if err := trim(activeAgents); err != nil {
+			return errToolResult("encode agent_activity: " + err.Error())
 		}
 		return jsonToolResult(resp)
 
@@ -1568,6 +1614,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if err != nil {
 				return errToolResult(err.Error())
 			}
+			res.Messages = compactMessages(res.Messages)
 			return jsonToolResult(res)
 		case "ack":
 			defer s.beginMutation()()
@@ -1627,6 +1674,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if ctx.Err() != nil {
 				return errToolResult(ctx.Err().Error())
 			}
+			res.Messages = compactMessages(res.Messages)
 			toolRes := jsonToolResult(res)
 			if toolRes.IsError {
 				return toolRes
@@ -2678,6 +2726,10 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if err != nil {
 			return errToolResult("invalid since for search_traces: " + err.Error())
 		}
+		untilNs, err := parseTraceSinceNs(params.Until)
+		if err != nil {
+			return errToolResult("invalid until for search_traces: " + err.Error())
+		}
 		res, err := ts.ListTraces(ctx, traces.ListTracesQuery{
 			AgentID:   params.AgentID,
 			SessionID: params.SessionID,
@@ -2688,7 +2740,10 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			Status:    params.Status,
 			Query:     params.Q,
 			SinceNs:   sinceNs,
+			UntilNs:   untilNs,
 			Limit:     limit,
+
+			AfterTraceID: strings.TrimSpace(params.After),
 		})
 		if err != nil {
 			return errToolResult("search_traces failed: " + err.Error())
@@ -4788,7 +4843,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"since_minutes":             map[string]any{"type": "integer"},
 					"include_stale":             map[string]any{"type": "boolean"},
 					"include_subagent_children": map[string]any{"type": "string", "enum": []string{"active_only", "all", "none"}, "description": "Subagent links (default: active_only)."},
-					"limit":                     map[string]any{"type": "integer"},
+					"limit":                     map[string]any{"type": "integer", "description": "Max agents, sessions, and turns each (default 25, max 100)."},
 				},
 			},
 		},
@@ -4974,6 +5029,8 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"status":     map[string]any{"type": "string", "enum": []string{"ok", "error"}},
 					"q":          map[string]any{"type": "string"},
 					"since":      map[string]any{"type": "string", "description": "RFC3339 or relative duration (e.g. 1h, 24h, 7d)."},
+					"until":      map[string]any{"type": "string", "description": "Like since. For older matches, pass search.older_until."},
+					"after":      map[string]any{"type": "string", "description": "search.older_after, with until."},
 					"limit":      map[string]any{"type": "integer", "description": "Default 20, max 100."},
 				},
 			},

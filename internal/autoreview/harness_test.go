@@ -329,7 +329,7 @@ func TestGeminiAndOpenCodeHarnesses_BuildIsolatedConfigs(t *testing.T) {
 }
 
 func TestFallbackReviewRetrieval(t *testing.T) {
-	for _, hint := range []string{"head_sha as ref", "path_glob", "max_per_parent", "end_line plus one"} {
+	for _, hint := range []string{"head_sha as ref", "path_glob", "max_per_parent", "end_line plus one", "in parallel", "batch_query"} {
 		if !strings.Contains(DefaultCodeReviewSkillMD, hint) {
 			t.Errorf("missing fallback review guidance %q", hint)
 		}

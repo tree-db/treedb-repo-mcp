@@ -1,3 +1,4 @@
+import { tableArea } from '../components.js';
 import { isSubOK } from '../api.js';
 
 const PAGE_SIZE = 30;
@@ -373,10 +374,11 @@ function handleReply(msg) {
 }
 
 async function handleAck(ctx, msg, btn) {
-  if (!ctx || !msg?.id) return;
+  // A disabled button would lose the keyboard focus.
+  if (!ctx || !msg?.id || btn?.getAttribute('aria-disabled')) return;
   const myGen = mountGen;
   const agentId = msg.to_agent_id === '*' ? 'owner' : (String(msg.to_agent_id || '').trim() || 'owner');
-  if (btn) btn.disabled = true;
+  btn?.setAttribute('aria-disabled', 'true');
   try {
     await ctx.api.post('/api/messages/ack', {
       agent_id: agentId,
@@ -389,7 +391,7 @@ async function handleAck(ctx, msg, btn) {
     setComposeStatus(`Ack failed: ${errText}`, 'danger');
     return;
   } finally {
-    if (btn) btn.disabled = false;
+    btn?.removeAttribute('aria-disabled');
   }
   if (myGen !== mountGen || !dom) return;
   ctx.ui.emitToast?.(`Acknowledged message as ${agentId}`, 'ok');
@@ -495,6 +497,7 @@ function renderFeed(ctx) {
   }
 
   const visible = filtered.slice(0, visibleLimit);
+  const open = new Set([...dom.feedContainer.querySelectorAll('.msg-full-disclosure')].filter((d) => d.open).map((d) => d.dataset.message));
   const rows = visible.map((m) => {
     const ts = m.created_at_iso || m.created_at;
     const isBroadcast = Boolean(m.broadcast || m.to_agent_id === '*');
@@ -515,8 +518,8 @@ function renderFeed(ctx) {
     subjectCellChildren.push(el('div', { class: 'msg-body-preview muted' }, bodyPreview));
     if (needsExpand) {
       subjectCellChildren.push(
-        el('details', { class: 'msg-full-disclosure' },
-          el('summary', null, 'Full message'),
+        el('details', { class: 'msg-full-disclosure', dataset: { message: m.id }, open: open.has(m.id) },
+          el('summary', { dataset: { fullMessage: String(m.id || '') } }, 'Full message'),
           el('div', { class: 'msg-full-body' }, bodyFull),
         ),
       );
@@ -525,12 +528,13 @@ function renderFeed(ctx) {
     const ackBtn = el('button', {
       type: 'button',
       class: 'btn btn-sm btn-ghost msg-ack-btn',
+      dataset: { ack: String(m.id || '') },
       onClick: () => { void handleAck(lastCtx, m, ackBtn); },
     }, 'Ack');
 
     const threadRef = String(m.thread_id || m.id || '');
     const rootMsg = !String(m.thread_id || '').trim() && m.id ? m : null;
-    return el('tr', null,
+    return el('tr', { dataset: { row: m.id } },
       el('td', { class: 'mono muted msg-time-cell', title: fmtLocalTime(ts) }, relTime(ts)),
       el('td', { class: 'msg-route-cell' },
         el('div', { class: 'msg-route-line', title: `${m.from_agent_id || ''} -> ${m.to_agent_id || ''}` },
@@ -547,12 +551,14 @@ function renderFeed(ctx) {
           el('button', {
             type: 'button',
             class: 'btn btn-sm btn-ghost msg-reply-btn',
+            dataset: { reply: String(m.id || '') },
             onClick: () => handleReply(m),
           }, 'Reply'),
           ackBtn,
           el('button', {
             type: 'button',
             class: 'btn btn-sm btn-ghost msg-thread-btn',
+            dataset: { thread: String(m.id || '') },
             onClick: () => handleFilterThread(threadRef, rootMsg),
           }, 'Thread'),
         ),
@@ -560,7 +566,7 @@ function renderFeed(ctx) {
     );
   });
 
-  const tableWrap = el('div', { class: 'table-wrap' },
+  const tableWrap = el('div', tableArea('Messages'),
     el('table', { class: 'data-table messages-table' },
       el('colgroup', null,
         el('col', { class: 'col-time' }),
@@ -572,12 +578,12 @@ function renderFeed(ctx) {
       ),
       el('thead', null,
         el('tr', null,
-          el('th', null, 'Time'),
-          el('th', null, 'From → To'),
-          el('th', null, 'Priority & Scope'),
-          el('th', null, 'Subject & Preview'),
-          el('th', null, 'Delivery & Acks'),
-          el('th', null, 'Actions'),
+          el('th', { scope: 'col' }, 'Time'),
+          el('th', { scope: 'col' }, 'From → To'),
+          el('th', { scope: 'col' }, 'Priority & Scope'),
+          el('th', { scope: 'col' }, 'Subject & Preview'),
+          el('th', { scope: 'col' }, 'Delivery & Acks'),
+          el('th', { scope: 'col' }, 'Actions'),
         ),
       ),
       el('tbody', null, rows),

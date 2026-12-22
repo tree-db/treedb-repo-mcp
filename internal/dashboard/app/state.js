@@ -1,5 +1,21 @@
-export const VALID_VIEWS = ['agents', 'compute', 'messages', 'knowledge', 'repos', 'telemetry'];
-export const STANDALONE_HIDDEN_VIEWS = new Set(['repos', 'telemetry']);
+export const VALID_VIEWS = ['home', 'agents', 'compute', 'messages', 'knowledge', 'repos', 'telemetry'];
+export const STANDALONE_HIDDEN_VIEWS = new Set(['home', 'repos', 'telemetry']);
+const VIEW_HEADINGS = {
+  home: 'Overview',
+  agents: 'Agents',
+  traces: 'Traces',
+  compute: 'Compute & Leases',
+  messages: 'Messages',
+  knowledge: 'Knowledge',
+  repos: 'Repos',
+  telemetry: 'Telemetry',
+};
+
+// The page heading that screen readers announce for the current view.
+export function viewHeading(state) {
+  return VIEW_HEADINGS[activeNavId(state)] || 'Control Plane';
+}
+
 export const VALID_WINDOWS = new Set(['15m', '1h', '24h', '7d', '30d', 'all']);
 
 // Maps every legacy operations tab hash and section anchor to { view, subview?, anchor? }.
@@ -93,6 +109,30 @@ export function isViewVisibleInMode(view, mode) {
   return VALID_VIEWS.includes(view);
 }
 
+// Traces has its own link in the main menu but lives inside the Telemetry view.
+export function activeNavId(state) {
+  return state.view === 'telemetry' && state.subview === 'traces' ? 'traces' : state.view;
+}
+
+// Where a main-menu link goes. A link to the current section keeps its sub-tab.
+export function navTarget(id, state) {
+  if (id === 'traces') return { view: 'telemetry', subview: 'traces' };
+  return { view: id, subview: id === activeNavId(state) ? state.subview : '' };
+}
+
+// Moving to another place adds a Back step. Changing a filter does not.
+export function historyMode(previous, next) {
+  if (!previous) return 'replace';
+  const place = (s) => [s.view, s.subview, s.params?.trace_id, s.params?.span_id].map((v) => v || '').join('\n');
+  return place(previous) === place(next) ? 'replace' : 'push';
+}
+
+function differsOnlyBySpan(current, next) {
+  const rest = ({ span_id: _span, ...params }) => JSON.stringify(Object.entries(params).sort());
+  return Object.keys(next).every((k) => k === 'params' || next[k] === current[k])
+    && rest(current.params) === rest(next.params);
+}
+
 export function createStore(initial = {}) {
   const listeners = new Set();
   const state = {
@@ -147,6 +187,29 @@ export function createStore(initial = {}) {
     return update(nextPatch);
   }
 
+  // Follow the address bar after Back or Forward, with a single notification.
+  function restore(route) {
+    const visible = isViewVisibleInMode(route.view, state.mode);
+    const next = visible ? { ...route } : { ...route, view: 'agents', subview: '', anchor: '', params: {} };
+    if (next.params.trace_id && differsOnlyBySpan(state, next)) {
+      state.params = { ...next.params };
+      notify({ spanParam: true });
+      return getState();
+    }
+    return update(next);
+  }
+
+  // Record params of the open trace in the URL only. Listeners must not refetch for
+  // this change. A page still showing a trace the user has left cannot change the URL.
+  function setTraceParams(traceId, patch) {
+    if (state.view !== 'telemetry' || state.subview !== 'traces' || !traceId || state.params.trace_id !== traceId) return false;
+    const params = { ...state.params, ...patch };
+    for (const key of Object.keys(patch)) if (!params[key]) delete params[key];
+    state.params = params;
+    notify({ urlParams: true });
+    return true;
+  }
+
   function setSubview(subview) {
     return update({ subview: (subview || '').trim().toLowerCase(), anchor: '' });
   }
@@ -194,6 +257,8 @@ export function createStore(initial = {}) {
     getState,
     update,
     navigate,
+    restore,
+    setTraceParams,
     setSubview,
     setRepo,
     setWindow,

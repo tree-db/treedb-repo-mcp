@@ -2,7 +2,9 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -785,5 +787,167 @@ func TestNativeCodeGraph_ReachIndexHighFanInBoundedScanParity(t *testing.T) {
 	if len(noD2Rec.D1) != 3 || noD2Rec.Truncated || noD2Rec.TruncatedDepth != 0 {
 		t.Fatalf("nod2 cap=3: expected d1=3 truncated=false depth=0, got d1=%d truncated=%v depth=%d",
 			len(noD2Rec.D1), noD2Rec.Truncated, noD2Rec.TruncatedDepth)
+	}
+}
+
+func TestNativeCodeGraph_ReachIndexMultiBatchBoundaryAndCacheLRU(t *testing.T) {
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+
+	// Create 600 distinct callees (> reachBuildBatchSize=512) with both non-test
+	// and test callers across the batch boundary (511, 512, 599).
+	const total = 600
+	updates := make(map[string][]store.NativeCodeGraphEdge, 1)
+	edges := make([]store.NativeCodeGraphEdge, 0, total*2)
+	for i := 0; i < total; i++ {
+		callee := fmt.Sprintf("callee_%04d", i)
+		edges = append(edges,
+			store.NativeCodeGraphEdge{
+				CallerName:          fmt.Sprintf("caller_%04d", i),
+				CallerQualifiedName: fmt.Sprintf("pkg.caller_%04d", i),
+				CallerKind:          "func",
+				CalleeName:          callee,
+				CalleeQualifiedName: "pkg." + callee,
+				Lang:                "go",
+				Path:                "pkg/a.go",
+				ParentID:            "pkg/a.go",
+				Line:                i + 1,
+				IsTest:              false,
+			},
+			store.NativeCodeGraphEdge{
+				CallerName:          fmt.Sprintf("TestCaller_%04d", i),
+				CallerQualifiedName: fmt.Sprintf("pkg.TestCaller_%04d", i),
+				CallerKind:          "func",
+				CalleeName:          callee,
+				CalleeQualifiedName: "pkg." + callee,
+				Lang:                "go",
+				Path:                "pkg/a_test.go",
+				ParentID:            "pkg/a_test.go",
+				Line:                i + 1,
+				IsTest:              true,
+			},
+		)
+	}
+	updates["pkg/a.go"] = edges
+	if err := st.ReplaceFileCodeGraphEdgesBatch(updates, nil, nil); err != nil {
+		t.Fatalf("ReplaceFileCodeGraphEdgesBatch: %v", err)
+	}
+
+	stats, err := st.RebuildCodeGraphReachIndex()
+	if err != nil {
+		t.Fatalf("RebuildCodeGraphReachIndex: %v", err)
+	}
+	if stats.SymbolsIndexed != total {
+		t.Fatalf("expected SymbolsIndexed=%d across multi-batch discovery, got %d", total, stats.SymbolsIndexed)
+	}
+
+	view, err := st.AcquireNativeGraphSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+	}
+	defer view.Close()
+	for _, idx := range []int{0, 511, 512, total - 1} {
+		callee := fmt.Sprintf("callee_%04d", idx)
+		rec, found, gErr := view.GetCodeGraphReach(callee)
+		if gErr != nil || !found || len(rec.D1) != 2 {
+			t.Fatalf("GetCodeGraphReach(%s): found=%v err=%v d1=%d", callee, found, gErr, len(rec.D1))
+		}
+		if rec.D1[0].IsTest || !rec.D1[1].IsTest {
+			t.Fatalf("GetCodeGraphReach(%s): expected non-test before test, got %+v", callee, rec.D1)
+		}
+	}
+
+	// Canceled context must abort cleanly without publishing readiness marker.
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := st.RebuildCodeGraphReachIndexContext(cCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestNativeCodeGraph_ReachIndexPreservedOnNoOpAndEdgeUnchangedUpdates(t *testing.T) {
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+
+	pCode := store.EncodeParentID("pkg/code.go")
+	pDoc := store.EncodeParentID("docs/README.md")
+	edge := store.NativeCodeGraphEdge{
+		CallerName:          "Caller",
+		CallerLower:         "caller",
+		CallerQualifiedName: "pkg.Caller",
+		CallerKind:          "func",
+		CallerStartLine:     5,
+		CallerEndLine:       9,
+		CalleeName:          "Callee",
+		CalleeLower:         "callee",
+		CalleeQualifiedName: "pkg.Callee",
+		Lang:                "go",
+		Path:                "pkg/code.go",
+		TopDir:              "pkg",
+		ParentID:            pCode,
+		Line:                7,
+		Snippet:             "Callee()",
+	}
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]store.NativeCodeGraphEdge{pCode: {edge}}, nil, nil); err != nil {
+		t.Fatalf("initial insert: %v", err)
+	}
+	if err := st.MarkNativeCodeGraphReady(); err != nil {
+		t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected reach index ready after MarkNativeCodeGraphReady")
+	}
+
+	// 1. Deleting an edge-free file (e.g. markdown doc) must NOT invalidate m\x1freach.
+	if err := st.ReplaceFileCodeGraphEdgesBatch(nil, nil, []string{pDoc}); err != nil {
+		t.Fatalf("delete edge-free doc: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected reach index preserved when deleting edge-free file")
+	}
+
+	// 2. Replacing a code file with byte-identical edges must NOT invalidate m\x1freach.
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]store.NativeCodeGraphEdge{pCode: {edge}}, []string{pCode}, nil); err != nil {
+		t.Fatalf("edge-unchanged replace: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected reach index preserved when call-graph edges are unchanged")
+	}
+
+	// 3. Changing even a line number/snippet MUST invalidate m\x1freach.
+	changed := edge
+	changed.Line = 8
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]store.NativeCodeGraphEdge{pCode: {changed}}, []string{pCode}, nil); err != nil {
+		t.Fatalf("edge-changed replace: %v", err)
+	}
+	if st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected reach index invalidated when call-graph edge line changed")
+	}
+
+	// 4. Rebuild and confirm deleting a file WITH edges invalidates m\x1freach.
+	if _, err := st.RebuildCodeGraphReachIndex(); err != nil {
+		t.Fatalf("RebuildCodeGraphReachIndex: %v", err)
+	}
+	if err := st.ReplaceFileCodeGraphEdgesBatch(nil, nil, []string{pCode}); err != nil {
+		t.Fatalf("delete file with edges: %v", err)
+	}
+	if st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected reach index invalidated when deleting file with edges")
 	}
 }

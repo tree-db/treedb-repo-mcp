@@ -14,6 +14,13 @@ class FakeNode {
     this.childNodes.push(child);
     return child;
   }
+  insertBefore(child, ref) {
+    if (!ref) return this.appendChild(child);
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.splice(this.childNodes.indexOf(ref), 0, child);
+    return child;
+  }
   removeChild(child) {
     const i = this.childNodes.indexOf(child);
     if (i >= 0) {
@@ -222,7 +229,8 @@ globalThis.document = {
 };
 
 const components = await import('../components.js');
-const { default: telemetryView } = await import('./telemetry.js');
+globalThis.CSS ??= { escape: (v) => String(v) };
+const { default: telemetryView, fmtCost, summarizeCall } = await import('./telemetry.js');
 
 function makeCtx(overrides = {}) {
   const root = document.createElement('div');
@@ -747,7 +755,7 @@ test('Trace Explorer renders cycle-safe Span Waterfall and opens Span Payload in
   };
   childSpan.children.push(rootSpan); // Cycle!
 
-  const { ctx, calls } = makeCtx({
+  const { ctx, calls, navigateCalls } = makeCtx({
     state: { subview: 'traces', window: '24h' },
     responder: (path) => {
       if (path.startsWith('/api/traces/rollups')) {
@@ -766,7 +774,7 @@ test('Trace Explorer renders cycle-safe Span Waterfall and opens Span Payload in
           top_errors: [{ error_type: 'tool_error', count: 1, sample_trace_id: 'tr-1', sample_message: xssPayload }],
         };
       }
-      if (path === '/api/traces/tr-1') {
+      if (path === '/api/traces/tr-1?payloads=0&view=turns') {
         return {
           enabled: true,
           trace_id: 'tr-1',
@@ -821,9 +829,14 @@ test('Trace Explorer renders cycle-safe Span Waterfall and opens Span Payload in
   const traceTrigger = ctx.root.querySelector('[data-trace-id="tr-1"]');
   assert.ok(traceTrigger);
   traceTrigger.click();
-  await new Promise((r) => setTimeout(r, 15));
 
-  assert.ok(calls.includes('/api/traces/tr-1'));
+  // The click only changes the URL. The refresh that follows loads the trace, once.
+  assert.deepEqual(navigateCalls, [{ view: 'telemetry', opts: { subview: 'traces', params: { trace_id: 'tr-1' } } }]);
+  assert.equal(calls.filter((p) => p === '/api/traces/tr-1?payloads=0&view=turns').length, 0);
+  await telemetryView.refresh(ctx);
+  await telemetryView.refresh(ctx);
+  assert.equal(calls.filter((p) => p === '/api/traces/tr-1?payloads=0&view=turns').length, 1);
+  assert.equal(ctx.root.querySelector('.traces-table'), null, 'an open trace replaces the list');
   const spanRows = ctx.root.querySelectorAll('[data-span-id]');
   assert.equal(spanRows.length, 2, 'cycle-safe traversal must visit each span exactly once');
 
@@ -839,6 +852,67 @@ test('Trace Explorer renders cycle-safe Span Waterfall and opens Span Payload in
   assert.equal(inspector.querySelector('script'), null);
   assert.equal(inspector.querySelector('img'), null);
 
+  // Shortcuts select a span without a request, and the row list keeps its place on refresh.
+  const requests = calls.length;
+  assert.equal(ctx.root.querySelector('[data-jump-kind="error"]').dataset.jumpSpan, 'sp-child');
+  ctx.root.querySelector('[data-jump-kind="slowest"]').click();
+  assert.equal(calls.length, requests);
+  ctx.root.querySelector('.waterfall-list').scrollTop = 420;
+  await telemetryView.refresh(ctx);
+  assert.equal(ctx.root.querySelector('.waterfall-list').scrollTop, 420);
+
+  // Back removes only trace_id and returns to the list.
+  ctx.state.params.agent_id = 'agent-1';
+  ctx.root.querySelector('[data-action="close-waterfall"]').click();
+  assert.deepEqual(navigateCalls.at(-1).opts.params, { agent_id: 'agent-1' });
+  await telemetryView.refresh(ctx);
+  assert.equal(ctx.root.querySelector('.waterfall-panel'), null);
+  assert.ok(ctx.root.querySelector('.traces-table'));
+
+  telemetryView.unmount(ctx);
+});
+
+test('a shortcut to a span that the transcript leaves out opens the timeline', async () => {
+  const node = (id, extra) => ({ span: { trace_id: 't6', span_id: id, status: 'ok', start_ns: 1, ...extra }, children: [] });
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't6', tab: 'transcript' } },
+    responder: (path) => (path.startsWith('/api/traces/t6')
+      ? { trace_id: 't6', span_count: 2, roots: [node('reply', { op_name: 'chat', duration_ms: 5 }), node('internal', { op_name: 'fs.read_file', duration_ms: 900 })] }
+      : { enabled: true, traces: [] }),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok(ctx.root.querySelector('[data-step="reply"]'));
+  assert.equal(ctx.root.querySelector('[data-step="internal"]'), null);
+  const slowest = ctx.root.querySelector('[data-jump-kind="slowest"]');
+  assert.equal(slowest.dataset.jumpSpan, 'internal');
+  slowest.click();
+  assert.equal(ctx.root.querySelector('.transcript-pane'), null);
+  assert.match(ctx.root.querySelector('.span-inspector').textContent, /fs\.read_file/);
+  assert.equal(ctx.state.params.tab, undefined);
+  assert.equal(ctx.state.params.span_id, 'internal');
+  // The tab still opens with that span selected.
+  ctx.root.querySelector('[data-trace-tab="transcript"]').click();
+  assert.ok(ctx.root.querySelector('.transcript-pane'));
+  telemetryView.unmount(ctx);
+});
+
+test('an unknown trace shows the API error with Retry and Back', async () => {
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 'missing' } },
+    responder: (path) => {
+      if (path === '/api/traces/missing?payloads=0&view=turns') throw new Error('trace not found');
+      return path.startsWith('/api/traces?') ? { enabled: true, traces: [] } : {};
+    },
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 5));
+  const panel = ctx.root.querySelector('.waterfall-panel');
+  assert.match(panel.textContent, /trace not found/);
+  assert.match(panel.textContent, /Retry/);
+  assert.ok(panel.querySelector('[data-action="close-waterfall"]'));
   telemetryView.unmount(ctx);
 });
 
@@ -1044,6 +1118,25 @@ test('clearing trace deep-link and trace filters syncs URL via ctx.ui.navigate w
   assert.equal(navigateCalls.length, 2, 'clear-traces-filters must also call ctx.ui.navigate');
   assert.deepEqual(navigateCalls[1].opts.params, { keep_me: 'yes' });
 
+  // A link from the Overview page sets the client or the model.
+  ctx.state.params = { client: 'codex', model: 'gpt-x', keep_me: 'yes' };
+  await telemetryView.refresh(ctx);
+  assert.equal(ctx.root.querySelector('[data-filter="traces-client"]').value, 'codex');
+  ctx.root.querySelector('[data-action="clear-traces-filters"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(navigateCalls[2].opts.params, { keep_me: 'yes' });
+
+  telemetryView.unmount(ctx);
+});
+
+test('The empty Models panel opens the Overview page', async () => {
+  const { ctx } = makeCtx({ state: { subview: 'clients', window: '24h' }, responder: () => ({}) });
+  let opened = '';
+  ctx.ui.navigate = (view) => { opened = view; };
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  [...ctx.root.querySelectorAll('button')].find((b) => b.textContent === 'Open Overview').click();
+  assert.equal(opened, 'home');
   telemetryView.unmount(ctx);
 });
 
@@ -1137,7 +1230,7 @@ test('Traces subview auto-loads trace waterfall when trace_id deep-link param is
     responder: (path) => {
       calls.push(path);
       if (path.startsWith('/api/traces/rollups')) return { total_spans: 0 };
-      if (path === `/api/traces/${tid}`) {
+      if (path === `/api/traces/${tid}?payloads=0&view=turns`) {
         return {
           trace_id: tid,
           roots: [
@@ -1157,8 +1250,487 @@ test('Traces subview auto-loads trace waterfall when trace_id deep-link param is
   await telemetryView.refresh(ctx);
   await new Promise((r) => setTimeout(r, 20));
 
-  assert.ok(calls.includes(`/api/traces/${tid}`), `expected /api/traces/${tid} fetch, got ${calls.join(', ')}`);
+  assert.ok(calls.includes(`/api/traces/${tid}?payloads=0&view=turns`), `expected /api/traces/${tid} fetch, got ${calls.join(', ')}`);
   assert.equal(ctx.root.querySelectorAll('[data-span-id="sp-root"]').length, 1);
 
   telemetryView.unmount(ctx);
+});
+
+test('fmtCost shows a dash when no cost was reported', () => {
+  for (const missing of [0, undefined, null, '', -1, NaN, Infinity]) {
+    assert.equal(fmtCost(missing), '—', String(missing));
+  }
+  assert.equal(fmtCost(18.28), '$18.280');
+  assert.equal(fmtCost(0.0042), '$0.0042');
+  assert.equal(fmtCost(1.23, true), '~$1.230');
+  assert.equal(fmtCost(0, true), '—');
+});
+
+test('Traces tab says when totals or the list are partial', async () => {
+  const render = async ({ rollTruncated, listTruncated, hasMore = false, rows = 1 }) => {
+    const { ctx } = makeCtx({
+      state: { subview: 'traces', window: '24h' },
+      responder: (path) => {
+        if (path.startsWith('/api/traces/rollups')) {
+          return { enabled: true, total_spans: 20000, total_traces: 9, truncated: rollTruncated, top_errors: [] };
+        }
+        if (path.startsWith('/api/traces')) {
+          const traces = Array.from({ length: rows }, (_, i) => ({ trace_id: `t${i}`, status: 'ok', span_count: 1 }));
+          return { enabled: true, truncated: listTruncated, has_more: hasMore, total_traces: rows, traces };
+        }
+        return {};
+      },
+    });
+    await telemetryView.mount(ctx);
+    await telemetryView.refresh(ctx);
+    const note = ctx.root.querySelector('.trace-partial-note');
+    const out = { note: note?.textContent || '', role: note?.getAttribute('role') || '', text: ctx.root.textContent };
+    telemetryView.unmount(ctx);
+    return out;
+  };
+
+  const both = await render({ rollTruncated: true, listTruncated: true });
+  assert.equal(both.note, 'Partial data: totals cover the newest 20,000 spans scanned, not the full window. Partial list: the scan stopped early, so traces may be missing and row totals may be low.');
+  assert.equal(both.role, 'status');
+  assert.doesNotMatch(both.text, /\$0\.00/);
+
+  const listOnly = await render({ rollTruncated: false, listTruncated: true });
+  assert.equal(listOnly.note, 'Partial list: the scan stopped early, so traces may be missing and row totals may be low.');
+
+  const moreRows = await render({ rollTruncated: false, listTruncated: false, hasMore: true, rows: 50 });
+  assert.equal(moreRows.note, 'The list shows the newest 50 matching traces. Older ones exist.');
+
+  const moreAndCut = await render({ rollTruncated: false, listTruncated: true, hasMore: true, rows: 50 });
+  assert.match(moreAndCut.note, /Older ones exist\. Partial list: the scan stopped early/);
+
+  const complete = await render({ rollTruncated: false, listTruncated: false, rows: 50 });
+  assert.equal(complete.note, '');
+});
+
+test('summarizeCall gives one short line and never throws', () => {
+  const q = (o, extra) => summarizeCall({ query_preview: JSON.stringify(o), ...extra });
+  assert.equal(q({ repo: 'example/engine', query: 'leaf  page\ncache', top_k: 5 }), 'leaf page cache');
+  assert.equal(q({ repo: 'example/engine', names: ['Open', 'Close'] }), 'Open, Close');
+  assert.equal(q({ paths: [{ path: 'a.go', start_line: 1 }, 'b.go'] }), 'a.go, b.go');
+  assert.equal(q({ query: '', repo: 'example/engine' }), 'example/engine');
+  assert.equal(q({ limit: 5 }), '{"limit":5}');
+
+  const cut = '{"repo":"example/engine","query":"leaf pa';
+  assert.equal(summarizeCall({ query_preview: cut }), cut);
+  assert.equal(summarizeCall({ query_preview: cut, args_sanitized: '{"query":"leaf page"}' }), 'leaf page');
+
+  assert.equal(q({ query: 'x' }, { is_error: true, error_msg: 'deadline exceeded' }), 'deadline exceeded · x');
+  assert.equal(summarizeCall({ is_error: true, error_msg: 'boom' }), 'boom');
+  for (const empty of [{}, null, { query_preview: '  ' }, { query_preview: 'null' }.missing]) {
+    assert.equal(summarizeCall(empty), '—');
+  }
+  const long = summarizeCall({ query_preview: 'word '.repeat(80) });
+  assert.ok(long.length <= 120 && long.endsWith('…'), long);
+});
+
+test('Call Log rows show the summary, and Inspect keeps the full text', async () => {
+  const preview = JSON.stringify({ repo: 'example/engine', query: 'leaf page', response_mode: 'passage' });
+  const { ctx } = makeCtx({
+    state: { subview: 'calls' },
+    responder: (path) => (path.startsWith('/api/events') ? { events: [
+      { id: 'e1', tool: 'search_code', query_preview: preview },
+      { id: 'e2', tool: 'search_code', query_preview: preview, is_error: true, error_msg: 'deadline exceeded' },
+    ] } : {}),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  const cell = ctx.root.querySelector('.query-preview-text');
+  assert.equal(cell.textContent, 'leaf page');
+  assert.equal(cell.getAttribute('title'), preview);
+  const failed = ctx.root.querySelectorAll('.query-preview-text')[1];
+  assert.equal(failed.textContent, 'deadline exceeded · leaf page');
+  assert.equal(failed.getAttribute('title'), `deadline exceeded\n${preview}`);
+  assert.equal(ctx.root.querySelector('.call-inspector-box'), null);
+  ctx.root.querySelector('[data-toggle-event="e1"]').click();
+  assert.match(ctx.root.querySelector('.call-inspector-box').textContent, /response_mode/);
+  telemetryView.unmount(ctx);
+});
+
+test('a text search marks matches, says what it covered, and continues with older ones', async () => {
+  let search = { indexed: true, since_ns: 1734000000000000000, older_until: '2024-12-12T10:39:59.999999999Z', older_after: 't1' };
+  const row = { trace_id: 't1', root_op_name: 'chat', status: 'ok', match_field: 'reply', match_snippet: 'a Cache <img src=x> miss (cache)' };
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'traces', search: 'cache (' },
+    responder: (path) => (path.startsWith('/api/traces?') ? { enabled: true, traces: search.recent_spans ? [] : [row], truncated: true, has_more: true, search } : { enabled: true }),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  assert.deepEqual(ctx.root.querySelectorAll('mark').map((n) => n.textContent), ['Cache', '(', 'cache']);
+  assert.equal(ctx.root.querySelector('img'), null);
+  assert.match(ctx.root.textContent, /In the reply: .*Searched back to|Searched back to.*In the reply: /s);
+  assert.doesNotMatch(ctx.root.textContent, /Partial list|Older ones exist/);
+
+  const act = (name) => ctx.root.querySelector(`[data-action="${name}"]`);
+  act('traces-search-older').click();
+  await settle();
+  assert.match(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=2024-12-12T10%3A39%3A59\.999999999Z&after=t1/);
+  assert.match(ctx.root.textContent, /Showing matches up to/);
+  await telemetryView.refresh(ctx);
+  assert.match(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=/, 'a refresh stays on the older page');
+  act('traces-search-newest').click();
+  await settle();
+  assert.doesNotMatch(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=/);
+
+  ctx.state.search = 'not loaded yet';
+  act('traces-search-older').click();
+  await settle();
+  assert.doesNotMatch(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=/, 'the button of the search before does not page the new one');
+  ctx.state.search = 'cache (';
+  await telemetryView.refresh(ctx);
+
+  act('traces-search-older').click();
+  await settle();
+  ctx.state.search = 'other';
+  await telemetryView.refresh(ctx);
+  ctx.state.search = 'cache (';
+  await telemetryView.refresh(ctx);
+  assert.doesNotMatch(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=/, 'coming back to a search starts at the newest too');
+  ctx.state.search = 'other';
+  search = { indexed: true, recent_spans: 2000 };
+  await telemetryView.refresh(ctx);
+  assert.doesNotMatch(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=/, 'a new search starts at the newest');
+  assert.match(ctx.root.textContent, /No matching prompt, reply or error\..*newest 2,000 spans only/);
+  telemetryView.unmount(ctx);
+});
+
+test('a trace link shows the setup notice when tracing is off', async () => {
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
+    responder: (path) => (path.startsWith('/api/traces') ? { enabled: false, traces: [], roots: [] } : {}),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.match(ctx.root.textContent, /trace storage is not enabled/);
+  assert.doesNotMatch(ctx.root.textContent, /No spans found/);
+  telemetryView.unmount(ctx);
+});
+
+test('an open trace stays on screen while its list is still failing to load', async () => {
+  let hold = null;
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
+    responder: (path) => {
+      if (path.startsWith('/api/traces/t5')) {
+        return { enabled: true, trace_id: 't5', total_spans: 1, roots: [{ span_id: 's1', op_name: 'chat', duration_ms: 5 }] };
+      }
+      if (hold) return hold;
+      throw new Error('list unavailable');
+    },
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(ctx.root.querySelector('.waterfall-row'), 'trace is drawn');
+  hold = new Promise(() => {});
+  void telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(ctx.root.querySelector('.waterfall-row'), 'trace is not replaced by a skeleton');
+  telemetryView.unmount(ctx);
+});
+
+const settle = () => new Promise((resolve) => { setTimeout(resolve, 0); });
+
+test('leaving an agent link clears its filter, but keeps one typed over it', async () => {
+  const { ctx, calls } = makeCtx({ state: { subview: 'traces', params: { agent_id: 'agent-1', session_id: 's-1' } }, responder: () => ({ enabled: true, traces: [] }) });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  const field = (name) => ctx.root.querySelector(`[data-filter="traces-${name}"]`);
+  assert.equal(field('agent_id').value, 'agent-1');
+  field('session_id').value = 'typed';
+  ctx.root.querySelector('[data-action="apply-traces-filters"]').click();
+  await settle();
+
+  ctx.state.params = {};
+  calls.length = 0;
+  await telemetryView.refresh(ctx);
+  assert.equal(field('agent_id').value, '');
+  assert.equal(field('session_id').value, 'typed');
+  assert.equal(ctx.root.querySelector('.active-filter-chip'), null);
+  assert.ok(calls.length > 0 && calls.every((p) => !p.includes('agent-1')));
+  telemetryView.unmount(ctx);
+});
+
+test('a refresh replaces a search that is still waiting to start', async () => {
+  const { ctx, calls } = makeCtx({ state: { subview: 'traces', search: 'typed' }, responder: () => ({ enabled: true, traces: [] }) });
+  await telemetryView.mount(ctx);
+  telemetryView.onSearch({ ...ctx, state: { ...ctx.state } }, 'typed');
+  ctx.state.search = 'restored';
+  await telemetryView.refresh(ctx);
+  await new Promise((resolve) => { setTimeout(resolve, 200); });
+  assert.ok(calls.some((p) => p.includes('q=restored')));
+  assert.ok(!calls.some((p) => p.includes('q=typed')), 'the replaced search must not run');
+  telemetryView.unmount(ctx);
+});
+
+test('Back between spans selects without a request, also while the trace is loading', async () => {
+  let release;
+  const spans = ['a', 'b'].map((id) => ({ span: { trace_id: 't', span_id: id, op_name: id, start_ns: 1, duration_ms: 1 }, has_payload: false }));
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'traces', params: { trace_id: 't', span_id: 'b' } },
+    responder: (path) => (path.startsWith('/api/traces/t?') ? new Promise((r) => { release = () => r({ trace_id: 't', roots: spans }); }) : { enabled: true, traces: [] }),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  const requests = calls.length;
+  const go = (span) => {
+    ctx.state.params = { trace_id: 't', span_id: span };
+    telemetryView.onSpanChange(ctx);
+  };
+  const selected = () => ctx.root.querySelectorAll('[data-span-id]').find((n) => n.getAttribute('aria-selected') === 'true')?.dataset.spanId;
+  go('a');
+  release();
+  await settle();
+  assert.equal(selected(), 'a', 'the span chosen while loading wins');
+  go('b');
+  assert.equal(selected(), 'b');
+  assert.equal(calls.length, requests);
+
+  // A refresh leaves a keyboard move alone; Back during it wins and is not undone later.
+  let kept = 0;
+  const press = (name) => ctx.root.querySelector('.waterfall-list').dispatchEvent({
+    type: 'keydown', key: name, target: ctx.root.querySelector(`[data-span-id="${selected()}"]`), preventDefault() { kept += 1; },
+  });
+  press('ArrowUp');
+  press('ArrowUp');
+  assert.equal(kept, 2, 'a key with nowhere to go must not scroll the page');
+  press('x');
+  assert.equal(kept, 2);
+  await telemetryView.refresh(ctx);
+  assert.equal(selected(), 'a');
+  press('ArrowDown');
+  go('a');
+  press('ArrowDown');
+  assert.equal(selected(), 'b');
+  go('');
+  await new Promise((r) => { setTimeout(r, 260); });
+  assert.equal(selected(), undefined);
+  assert.equal(ctx.state.params.span_id, '');
+
+  // A held key has not settled when its first repeat is late. Letting go settles it.
+  go('a');
+  press('ArrowDown');
+  await new Promise((r) => { setTimeout(r, 260); });
+  assert.equal(ctx.state.params.span_id, 'a');
+  ctx.root.querySelector('.waterfall-list').dispatchEvent({ type: 'keyup', key: 'ArrowDown' });
+  await new Promise((r) => { setTimeout(r, 260); });
+  assert.equal(ctx.state.params.span_id, 'b');
+  telemetryView.unmount(ctx);
+});
+
+test('span payloads load on selection, late replies are ignored, and errors can be retried', async () => {
+  const calls = [];
+  const waiting = new Map();
+  const span = (id) => ({ span: { span_id: id, op_name: 'chat', status: 'ok', duration_ms: 5 }, has_payload: id !== 'bare' });
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
+    responder: (path) => {
+      calls.push(path);
+      const m = path.match(/^\/api\/traces\/t5\/spans\/(\w+)$/);
+      if (m) return new Promise((resolve, reject) => waiting.set(m[1], { resolve, reject }));
+      if (path.startsWith('/api/traces/t5')) return { enabled: true, trace_id: 't5', roots: ['a', 'b', 'bare'].map(span) };
+      return { enabled: true, traces: [] };
+    },
+  });
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  const pick = async (id) => { ctx.root.querySelector(`[data-span-id="${id}"]`).click(); await tick(); };
+  const inspector = () => ctx.root.querySelector('.span-inspector').textContent;
+  const spanCalls = () => calls.filter((p) => p.includes('/spans/')).length;
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await tick();
+  assert.ok(calls.includes('/api/traces/t5?payloads=0&view=turns'));
+  assert.equal(spanCalls(), 0);
+
+  await pick('a');
+  assert.match(inspector(), /Loading span details/);
+  await pick('b');
+  waiting.get('a').resolve({ span: { span_id: 'a', output_text: 'late text' } });
+  await tick();
+  assert.doesNotMatch(inspector(), /late text/);
+  waiting.get('b').resolve({ span: { span_id: 'b', output_text: 'text of b' } });
+  await tick();
+  assert.match(inspector(), /text of b/);
+
+  await pick('bare');
+  assert.match(inspector(), /No payload fields/);
+  await pick('b');
+  assert.match(inspector(), /text of b/);
+  assert.equal(spanCalls(), 2, 'a loaded span is kept, and a span without payload is not requested');
+
+  // The reply to "a" arrives while a span without payload is selected.
+  await pick('a');
+  await pick('bare');
+  waiting.get('a').resolve({ span: { span_id: 'a', output_text: 'late text' } });
+  await tick();
+  await pick('a');
+  assert.equal(spanCalls(), 4, 'a dropped reply is requested again');
+  waiting.get('a').reject(new Error('span fetch failed'));
+  await tick();
+  assert.match(inspector(), /span fetch failed/);
+  telemetryView.unmount(ctx);
+});
+
+test('a 10,000-span trace draws few rows, and find, collapse and keys still reach the others', async () => {
+  const roots = Array.from({ length: 1000 }, (_, i) => ({
+    span: { span_id: `p${i}`, op_name: 'chat', status: 'ok', duration_ms: 90 },
+    children: Array.from({ length: 9 }, (__, j) => ({
+      span: { span_id: `p${i}c${j}`, op_name: 'execute_tool', status: i === 900 && j === 4 ? 'error' : 'ok', duration_ms: 5 },
+    })),
+  }));
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
+    responder: (path) => (path.startsWith('/api/traces/t5') ? { enabled: true, trace_id: 't5', roots } : { enabled: true, traces: [] }),
+  });
+  const rows = () => ctx.root.querySelectorAll('.waterfall-row');
+  const row = (id) => ctx.root.querySelector(`[data-span-id="${id}"]`);
+  const act = (name) => ctx.root.querySelector(`[data-action="${name}"]`).click();
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(rows().length > 10 && rows().length < 150, `${rows().length} rows drawn`);
+  assert.equal(row('p900c4'), null);
+  assert.equal(row('p0').getAttribute('aria-expanded'), 'true');
+  assert.equal(row('p0c3').getAttribute('aria-level'), '2');
+  assert.equal(row('p0c3').getAttribute('aria-posinset'), '4');
+  assert.equal(row('p0c3').getAttribute('aria-setsize'), '9');
+
+  act('trace-collapse-all');
+  assert.equal(row('p0c3'), null);
+  assert.equal(row('p0').getAttribute('aria-expanded'), 'false');
+
+  const find = ctx.root.querySelector('.trace-find');
+  find.value = 'error';
+  find.dispatchEvent({ type: 'input' });
+  assert.equal(ctx.root.querySelector('.trace-find-count').textContent, '1 match');
+  act('trace-find-next');
+  assert.equal(row('p900c4').getAttribute('aria-selected'), 'true');
+  assert.equal(ctx.root.querySelector('.trace-find').value, 'error');
+  assert.equal(ctx.root.querySelector('.trace-find-count').textContent, '1 of 1');
+  assert.ok(rows().length < 150, `${rows().length} rows drawn`);
+
+  row('p900').querySelector('[data-toggle-span]').click();
+  assert.equal(row('p900').getAttribute('aria-expanded'), 'false');
+
+  // The selected row is now hidden. Keys act on the row that has focus.
+  const key = (name) => row('p900').closest('.waterfall-list').dispatchEvent({
+    type: 'keydown', key: name, target: row('p900'), preventDefault() {},
+  });
+  key('ArrowRight');
+  assert.equal(row('p900').getAttribute('aria-expanded'), 'true');
+  key('ArrowUp');
+  assert.equal(row('p899').getAttribute('aria-selected'), 'true');
+  // Switching tabs records the span that the keys reached.
+  assert.notEqual(ctx.state.params.span_id, 'p899');
+  ctx.root.querySelector('[data-trace-tab="transcript"]').click();
+  assert.equal(ctx.state.params.span_id, 'p899');
+  telemetryView.unmount(ctx);
+});
+
+test('a grouped Claude session shows event names and the permission decision', async () => {
+  const span = (span_id, op_name, more = {}) => ({ span_id, op_name, status: 'ok', duration_ms: 5, ...more });
+  const roots = [{
+    span: span('view-1', 'Turn 1'),
+    children: [
+      { span: span('log-a', 'log_event'), label: 'user_prompt' },
+      { span: span('log-b', 'execute_tool', { tool_name: 'Bash' }), decision: 'accept', merged_span_ids: ['log-c'] },
+      { span: span('log-h', 'log_event', { duration_ms: 2000 }), label: 'Stop', merged_span_ids: ['log-g'], has_payload: true },
+    ],
+  }];
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
+    responder: (path) => {
+      if (path.includes('/spans/log-g')) return { span: span('log-g', 'log_event', { attributes_json: '{"hook":"start text"}' }) };
+      if (path.includes('/spans/log-h')) return { span: span('log-h', 'log_event', { duration_ms: 0, output_text: 'hook text' }) };
+      return /traces\/t[56]/.test(path) ? { enabled: true, trace_id: 't5', roots } : { enabled: true, traces: [] };
+    },
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(ctx.root.querySelectorAll('.waterfall-op').map((n) => n.textContent), ['Turn 1', 'user_prompt', 'execute_tool:Bash', 'Stop']);
+  ctx.root.querySelector('[data-span-id="log-b"]').click();
+  assert.match(ctx.root.querySelector('.span-inspector').textContent, /Permissionaccept/);
+  ctx.root.querySelector('[data-span-id="log-a"]').click();
+  assert.match(ctx.root.querySelector('.span-inspector').textContent, /Span Inspector · user_prompt/);
+  ctx.root.querySelector('[data-span-id="log-h"]').click();
+  const before = ctx.root.querySelector('.span-inspector').textContent.match(/Duration(.*?)(?=Loading|Tokens|$)/)[1];
+  await new Promise((r) => setTimeout(r, 0));
+  const loaded = ctx.root.querySelector('.span-inspector').textContent;
+  assert.match(loaded, /hook text/);
+  assert.match(loaded, /earlier event in this step \(log-g\).*start text/s);
+  assert.ok(loaded.includes(`Duration${before}`), 'loading the texts must not replace the combined duration');
+
+  // A link to the event that was merged away opens the row that stands for it.
+  const selected = () => ctx.root.querySelectorAll('[data-span-id]').find((n) => n.getAttribute('aria-selected') === 'true')?.dataset.spanId;
+  ctx.state.params = { trace_id: 't5', span_id: 'log-c' };
+  telemetryView.onSpanChange(ctx);
+  assert.equal(selected(), 'log-b');
+  ctx.state.params = { trace_id: 't6', span_id: 'log-g' };
+  roots[0].children.reverse();
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(selected(), 'log-h');
+  telemetryView.unmount(ctx);
+});
+
+test('trace rows show their title, and internals are hidden until asked for', async () => {
+  const calls = [];
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h' },
+    responder: (path) => {
+      calls.push(path);
+      return path.startsWith('/api/traces?')
+        ? { enabled: true, traces: [
+          { trace_id: 't-1', title: '<b>Search ranking</b>', root_op_name: 'chat', cost_usd: 1.5, cost_estimated: true },
+          { trace_id: 't-2', root_op_name: 'chat', cost_usd: 2, session_agent_id: 'agent-a', session_repo: 'example/one' },
+          { trace_id: 't-3', agent_id: 'agent-b', session_agent_id: 'agent-a' },
+        ] }
+        : { enabled: true };
+    },
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(ctx.root.querySelectorAll('[data-trace-id]').map((n) => n.textContent), ['Search ranking', 'chat', 't-3']);
+  const costs = ctx.root.querySelectorAll('td').filter((n) => /^~?\$/.test(n.textContent));
+  assert.deepEqual(costs.map((n) => n.textContent), ['~$1.500', '$2.000']);
+  assert.match(costs[0].getAttribute('title'), /Estimated/);
+  const cell = (n, col) => ctx.root.querySelectorAll('[data-trace-id]')[n].closest('tr').querySelectorAll('td')[col];
+  assert.equal(cell(1, 2).textContent, 'agent-a');
+  assert.match(cell(1, 2).getAttribute('title'), /filters match only what the trace itself recorded/);
+  assert.equal(cell(1, 3).textContent, 'example/one');
+  assert.equal(cell(2, 2).textContent, 'agent-b');
+  const lists = () => calls.filter((p) => p.startsWith('/api/traces?'));
+  assert.match(lists().at(-1), /include_internal=0/);
+
+  const before = lists().length;
+  const box = ctx.root.querySelector('[data-filter="traces-show_internal"]');
+  box.checked = true;
+  box.dispatchEvent({ type: 'change', target: box });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(lists().length, before + 1);
+  assert.doesNotMatch(lists().at(-1), /include_internal/);
+  telemetryView.unmount(ctx);
+});
+
+test('P50 and P95 show a dash when no span has a duration', async () => {
+  for (const [samples, want] of [[0, '—'], [3, '120ms / 200ms'], [undefined, '120ms / 200ms']]) {
+    const { ctx } = makeCtx({
+      state: { subview: 'traces', window: '24h' },
+      responder: (path) => (path.startsWith('/api/traces/rollups')
+        ? { enabled: true, total_spans: 9, latency_samples: samples, p50_latency_ms: 120, p95_latency_ms: 200 }
+        : { enabled: true, traces: [] }),
+    });
+    telemetryView.mount(ctx);
+    await telemetryView.refresh(ctx);
+    const label = ctx.root.querySelectorAll('.kpi-label').find((n) => n.textContent === 'P50 / P95');
+    assert.equal(label.parentNode.querySelector('strong').textContent, want, String(samples));
+    telemetryView.unmount?.(ctx);
+  }
 });

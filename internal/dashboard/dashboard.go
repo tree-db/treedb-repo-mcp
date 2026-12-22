@@ -28,6 +28,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
+	"treedb.dev/collections"
 )
 
 //go:embed assets/favicon.svg
@@ -92,6 +93,7 @@ type Handler struct {
 	slowLogf             func(string, ...any)
 
 	overviewCache overviewSWRStore
+	tracesCache   tracesListCache
 	webAppMux     atomic.Pointer[http.ServeMux]
 }
 
@@ -662,6 +664,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.serveHTTPRoute(w, r)
 }
 
+// redirectToView sends a readable path such as /dashboard/traces to the page's
+// query form, keeping any other query parameters.
+func redirectToView(w http.ResponseWriter, r *http.Request, view, subview string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	q := r.URL.Query()
+	q.Set("view", view)
+	q.Del("subview")
+	if subview != "" {
+		q.Set("subview", subview)
+	}
+	http.Redirect(w, r, "/dashboard?"+q.Encode(), http.StatusFound)
+}
+
 func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 	if wmux := h.webAppMux.Load(); wmux != nil && isWebAppPath(r.URL.Path) {
 		wmux.ServeHTTP(w, r)
@@ -684,6 +702,15 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(unifiedAppPage)
+	case "/dashboard/traces":
+		redirectToView(w, r, "telemetry", "traces")
+	case "/dashboard/agents":
+		// Agents has two tabs of its own. A subview of another section is dropped.
+		subview := r.URL.Query().Get("subview")
+		if subview != "live" && subview != "checkpoints" {
+			subview = ""
+		}
+		redirectToView(w, r, "agents", subview)
 	case "/dashboard/outcomes.mjs":
 		serveOutcomesFile(w, r)
 
@@ -990,6 +1017,13 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleTraceRollups(w, r)
 
+	case "/api/traces/timeseries":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleTraceTimeseries(w, r)
+
 	default:
 		if strings.HasPrefix(r.URL.Path, "/api/traces/") {
 			if r.Method != http.MethodGet {
@@ -997,6 +1031,11 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			traceID := strings.TrimPrefix(r.URL.Path, "/api/traces/")
+			if tid, spanID, ok := strings.Cut(traceID, "/spans/"); ok && tid != "" && spanID != "" &&
+				!strings.Contains(tid, "/") && !strings.Contains(spanID, "/") {
+				h.handleGetTraceSpan(w, r, tid, spanID)
+				return
+			}
 			if traceID == "" || strings.Contains(traceID, "/") {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid trace_id"})
 				return
@@ -2191,7 +2230,13 @@ type memorySummary struct {
 	UnverifiedCount       int `json:"unverified_count"`
 	VerifiedCount         int `json:"verified_count"`
 	InjectionFlaggedCount int `json:"injection_flagged_count"`
+	// Truncated means a store returned as many memories as it was asked for, so
+	// there may be more and the counts above are minimums.
+	Truncated bool `json:"truncated,omitempty"`
 }
+
+// memoryRecallPerStore caps how many memories one store returns to the dashboard.
+const memoryRecallPerStore = 100
 
 func (h *Handler) resolveMemoryService(repo string) (*memory.Service, string, error) {
 	if h.md == nil {
@@ -2255,6 +2300,7 @@ func (h *Handler) collectMemories(
 	}
 
 	results := make([][]memory.MemoryView, len(targets))
+	partial := make([]bool, len(targets))
 	opts := memory.RecallOptions{
 		Query:              strings.TrimSpace(query),
 		Mode:               "lexical",
@@ -2262,12 +2308,12 @@ func (h *Handler) collectMemories(
 		VerificationStatus: strings.TrimSpace(verFilter),
 		IncludeInactive:    includeInactive,
 		ExcludeHandoffs:    strings.TrimSpace(tierFilter) == "",
-		TopK:               100,
+		TopK:               memoryRecallPerStore,
 	}
 	if len(targets) <= 1 {
 		for i, t := range targets {
 			if rec, err := t.svc.Recall(ctx, opts); err == nil {
-				results[i] = rec.Memories
+				results[i], partial[i] = rec.Memories, rec.TextWindowFull
 			}
 		}
 	} else {
@@ -2278,7 +2324,7 @@ func (h *Handler) collectMemories(
 			go func() {
 				defer wg.Done()
 				if rec, err := t.svc.Recall(ctx, opts); err == nil {
-					results[i] = rec.Memories
+					results[i], partial[i] = rec.Memories, rec.TextWindowFull
 				}
 			}()
 		}
@@ -2288,6 +2334,9 @@ func (h *Handler) collectMemories(
 	var all []memory.MemoryView
 	var sum memorySummary
 	for i, t := range targets {
+		if partial[i] || len(results[i]) >= memoryRecallPerStore {
+			sum.Truncated = true
+		}
 		for _, mv := range results[i] {
 			mv.Repo = t.name
 			sum.Total++
@@ -3063,14 +3112,19 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid until parameter (expected unix seconds or RFC3339)"})
 		return
 	}
+	winLabel := ""
+	var winDur time.Duration
 	if winRaw := strings.TrimSpace(q.Get("window")); winRaw != "" {
-		_, winDur, ok := parseTraceWindowParam(winRaw)
+		var ok bool
+		winLabel, winDur, ok = parseTraceWindowParam(winRaw)
 		if !ok {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid window parameter (expected 1h|24h|7d|30d)"})
 			return
 		}
 		if sinceNs == 0 {
 			sinceNs = time.Now().UTC().Add(-winDur).UnixNano()
+		} else {
+			winLabel = ""
 		}
 	}
 	if sinceNs > 0 && untilNs > 0 && sinceNs > untilNs {
@@ -3113,7 +3167,17 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := ts.ListTraces(r.Context(), traces.ListTracesQuery{
+	hideInternal := false
+	if raw := strings.TrimSpace(q.Get("include_internal")); raw != "" {
+		include, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid include_internal parameter (expected 0 or 1)"})
+			return
+		}
+		hideInternal = !include
+	}
+	scope := h.traceScopeForRequest(r)
+	listQuery := traces.ListTracesQuery{
 		AgentID:   strings.TrimSpace(q.Get("agent_id")),
 		SessionID: strings.TrimSpace(q.Get("session_id")),
 		Repo:      h.canonicalRepoFilter(q.Get("repo")),
@@ -3126,20 +3190,68 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		Query:     strings.TrimSpace(q.Get("q")),
 		Limit:     limit,
 		Offset:    offset,
-		Scope:     h.traceScopeForRequest(r),
+		Scope:     scope,
+
+		HideInternal: hideInternal,
+		AfterTraceID: strings.TrimSpace(q.Get("after")),
+		Snippets:     true,
+	}
+	cacheKey := makeTracesCacheKey(r.Context(), ts, listQuery, winLabel)
+	payload, _, err := h.tracesCache.getOrLoad(r.Context(), cacheKey, func(loadCtx context.Context) ([]byte, error) {
+		execQuery := listQuery
+		if winLabel != "" && winDur > 0 {
+			execQuery.SinceNs = time.Now().UTC().Add(-winDur).UnixNano()
+		}
+		res, lErr := ts.ListTraces(loadCtx, execQuery)
+		if lErr != nil {
+			return nil, lErr
+		}
+		titleScope := scope
+		if p, ok := collections.PrincipalFromContext(loadCtx); ok && !p.AllowBypass {
+			if p.TenantID != "" {
+				if titleScope == nil {
+					titleScope = &traces.SecurityContext{TenantID: p.TenantID}
+				} else if titleScope.TenantID == "" {
+					cp := *titleScope
+					cp.TenantID = p.TenantID
+					titleScope = &cp
+				}
+			} else if titleScope == nil || titleScope.TenantID == "" {
+				// Non-bypass principal with no tenant cannot read untenant-scoped coord metadata.
+				cp := traces.SecurityContext{TenantID: "__engine_rls_restricted__"}
+				if titleScope != nil {
+					cp = *titleScope
+					cp.TenantID = "__engine_rls_restricted__"
+				}
+				titleScope = &cp
+			}
+		}
+		body := map[string]any{
+			"enabled":       true,
+			"traces":        h.titleTraces(res.Traces, titleScope),
+			"total_traces":  res.TotalTraces,
+			"total_partial": res.TotalPartial,
+			"scanned_spans": res.ScannedSpans,
+			"truncated":     res.Truncated,
+			"has_more":      res.HasMore,
+			"search":        res.Search,
+		}
+		if res.SummariesRead > 0 {
+			body["summaries_read"] = res.SummariesRead
+		}
+		if res.ExecutionPath != "" {
+			body["execution_path"] = res.ExecutionPath
+		}
+		return jsoncodec.Marshal(body)
 	})
 	if err != nil {
+		h.logHTTPError(r, http.StatusInternalServerError, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":       true,
-		"traces":        res.Traces,
-		"total_traces":  res.TotalTraces,
-		"scanned_spans": res.ScannedSpans,
-		"truncated":     res.Truncated,
-		"has_more":      res.HasMore,
-	})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
 }
 
 func (h *Handler) handleGetTraceTree(w http.ResponseWriter, r *http.Request, traceID string) {
@@ -3152,14 +3264,22 @@ func (h *Handler) handleGetTraceTree(w http.ResponseWriter, r *http.Request, tra
 		})
 		return
 	}
-	tree, found, err := ts.GetTraceTree(r.Context(), traceID, h.traceScopeForRequest(r))
+	read := ts.GetTraceTree
+	if r.URL.Query().Get("view") == "turns" {
+		read = ts.GetTraceTurns
+	}
+	tree, found, err := read(r.Context(), traceID, h.traceScopeForRequest(r))
 	if err != nil {
+		h.logHTTPError(r, http.StatusInternalServerError, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	if !found || tree == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "trace not found"})
 		return
+	}
+	if r.URL.Query().Get("payloads") == "0" {
+		tree.OmitPayloads()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"enabled":             true,
@@ -3175,33 +3295,38 @@ func (h *Handler) handleGetTraceTree(w http.ResponseWriter, r *http.Request, tra
 		"cache_read_tokens":   tree.CacheReadTokens,
 		"cache_create_tokens": tree.CacheCreateTokens,
 		"cost_usd":            tree.CostUSD,
+		"cost_estimated":      tree.CostEstimated,
 		"error_count":         tree.ErrorCount,
 		"has_cycles":          tree.HasCycles,
 	})
 }
 
-func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	winLabel, winDur, ok := parseTraceWindowParam(q.Get("window"))
-	if !ok {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid window parameter (expected 1h|24h|7d|30d)"})
+// handleGetTraceSpan returns one span with its payloads. A span outside the
+// caller's scope gets the same 404 as one that does not exist.
+func (h *Handler) handleGetTraceSpan(w http.ResponseWriter, r *http.Request, traceID, spanID string) {
+	ts := h.traceStoreRef()
+	if ts == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "trace_id": traceID})
 		return
 	}
-	sinceNs, err := parseTraceTimestampParam(q.Get("since"))
+	span, found, err := ts.GetSpanScoped(r.Context(), traceID, spanID, h.traceScopeForRequest(r))
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid since parameter (expected unix seconds or RFC3339)"})
+		h.logHTTPError(r, http.StatusInternalServerError, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	untilNs, err := parseTraceTimestampParam(q.Get("until"))
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid until parameter (expected unix seconds or RFC3339)"})
+	if !found {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "span not found"})
 		return
 	}
-	if sinceNs > 0 && untilNs > 0 && sinceNs > untilNs {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "since must be <= until"})
-		return
-	}
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "trace_id": traceID, "span": span})
+}
 
+func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
+	query, winLabel, ok := h.parseRollupQuery(w, r)
+	if !ok {
+		return
+	}
 	ts := h.traceStoreRef()
 	if ts == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -3219,28 +3344,20 @@ func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
 			"cost_usd":            0,
 			"p50_latency_ms":      0,
 			"p95_latency_ms":      0,
+			"latency_samples":     0,
 			"top_errors":          []traces.ErrorGroup{},
 			"truncated":           false,
 		})
 		return
 	}
 
-	roll, err := ts.ComputeRollups(r.Context(), traces.RollupQuery{
-		Window:    winDur,
-		SinceNs:   sinceNs,
-		UntilNs:   untilNs,
-		Repo:      h.canonicalRepoFilter(q.Get("repo")),
-		Client:    strings.TrimSpace(q.Get("client")),
-		Model:     strings.TrimSpace(q.Get("model")),
-		AgentID:   strings.TrimSpace(q.Get("agent_id")),
-		SessionID: strings.TrimSpace(q.Get("session_id")),
-		Scope:     h.traceScopeForRequest(r),
-	})
+	roll, err := ts.ComputeRollups(r.Context(), query)
 	if err != nil {
+		h.logHTTPError(r, http.StatusInternalServerError, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	body := map[string]any{
 		"enabled":             true,
 		"window":              winLabel,
 		"total_spans":         roll.TotalSpans,
@@ -3255,11 +3372,86 @@ func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
 		"cost_usd":            roll.CostUSD,
 		"p50_latency_ms":      roll.P50LatencyMs,
 		"p95_latency_ms":      roll.P95LatencyMs,
+		"latency_samples":     roll.LatencySamples,
 		"top_errors":          roll.TopErrors,
 		"truncated":           roll.Truncated,
 		"columnar_agg_used":   roll.ColumnarAggUsed,
 		"doc_fetches":         roll.DocFetches,
 		"execution_path":      roll.ExecutionPath,
 		"metric_paths":        roll.MetricPaths,
-	})
+		"latency_error_pct":   roll.LatencyErrorPct,
+		"covered_to":          roll.CoveredTo,
+		"complete":            roll.Complete,
+	}
+	if roll.CostEstimated {
+		body["cost_estimated"] = true
+	}
+	if roll.CoveredFrom != "" {
+		body["covered_from"] = roll.CoveredFrom
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+// parseRollupQuery reads the parameters that rollups and time series share. It
+// answers a bad request itself and then returns ok=false.
+func (h *Handler) parseRollupQuery(w http.ResponseWriter, r *http.Request) (query traces.RollupQuery, window string, ok bool) {
+	q := r.URL.Query()
+	fail := func(msg string) (traces.RollupQuery, string, bool) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+		return traces.RollupQuery{}, "", false
+	}
+	winLabel, winDur, ok := parseTraceWindowParam(q.Get("window"))
+	if !ok {
+		return fail("invalid window parameter (expected 1h|24h|7d|30d)")
+	}
+	sinceNs, err := parseTraceTimestampParam(q.Get("since"))
+	if err != nil {
+		return fail("invalid since parameter (expected unix seconds or RFC3339)")
+	}
+	untilNs, err := parseTraceTimestampParam(q.Get("until"))
+	if err != nil {
+		return fail("invalid until parameter (expected unix seconds or RFC3339)")
+	}
+	if sinceNs > 0 && untilNs > 0 && sinceNs > untilNs {
+		return fail("since must be <= until")
+	}
+	return traces.RollupQuery{
+		Window:    winDur,
+		AlignHour: true,
+		SinceNs:   sinceNs,
+		UntilNs:   untilNs,
+		Repo:      h.canonicalRepoFilter(q.Get("repo")),
+		Client:    strings.TrimSpace(q.Get("client")),
+		Model:     strings.TrimSpace(q.Get("model")),
+		AgentID:   strings.TrimSpace(q.Get("agent_id")),
+		SessionID: strings.TrimSpace(q.Get("session_id")),
+		Scope:     h.traceScopeForRequest(r),
+	}, winLabel, true
+}
+
+func (h *Handler) handleTraceTimeseries(w http.ResponseWriter, r *http.Request) {
+	query, _, ok := h.parseRollupQuery(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	ts := h.traceStoreRef()
+	if ts == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "step": q.Get("step"), "group_by": q.Get("group_by"), "series": []traces.TimeseriesSeries{}})
+		return
+	}
+	res, err := ts.ComputeTimeseries(r.Context(), traces.TimeseriesQuery{RollupQuery: query, Step: q.Get("step"), GroupBy: q.Get("group_by"), TopBy: q.Get("top_by")})
+	if errors.Is(err, traces.ErrInvalidQuery) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err != nil {
+		h.logHTTPError(r, http.StatusInternalServerError, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Enabled bool `json:"enabled"`
+		traces.Timeseries
+	}{true, res})
 }

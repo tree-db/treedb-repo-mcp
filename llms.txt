@@ -137,8 +137,15 @@ Review the hooks in `/hooks`. From a new thread run `~/.codex/treedb-bridge/brid
 ### Claude Code
 
 ```sh
+# Local stdio
 claude mcp add treedb -- treedb-repo-mcp mcp --config ~/.config/treedb-mcp/repos.toml
+
+# Or, for a running HTTP server: the plugin (MCP tools, skills, presence, peer messages)
+claude plugin marketplace add tree-db/treedb-repo-mcp
+claude plugin install treedb@treedb --config server_url=http://127.0.0.1:7337/mcp
 ```
+
+[Claude Code guide](https://github.com/tree-db/treedb-repo-mcp/blob/main/docs/claude-code.md)
 
 ### Pi Coding Agent (`~/.pi/agent/mcp.json` or `$PI_CODING_AGENT_DIR/mcp.json`)
 
