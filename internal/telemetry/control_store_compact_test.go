@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
+	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
@@ -1016,4 +1018,156 @@ func TestControlStore_CompactIfNeeded_DoesNotHoldWriteMuAcrossCompaction(t *test
 		cs.writeMu.RUnlock()
 		t.Fatal("CompactIfNeeded deadlocked waiting for writeMu.Lock() while writeMu.RLock() was held")
 	}
+}
+
+// ciRefreshNotConverged and ciLSNRegression rebuild the two errors CI reported
+// for #776 with the wrapping TreeDB applies to them.
+func ciRefreshNotConverged(selected, fallback, want uint64) error {
+	refresh := errors.New("command WAL checkpoint fallback refresh did not converge")
+	return fmt.Errorf("checkpoint-after-index-vacuum-settle: %w",
+		fmt.Errorf("%w: selected_lsn=%d fallback_lsn=%d want_lsn=%d selected_roots=3/83 fallback_roots=3/65", refresh, selected, fallback, want))
+}
+
+func ciLSNRegression(phase string) error {
+	return fmt.Errorf("%s: %w", phase,
+		fmt.Errorf("%w: current=4971 next=4970", backenddb.ErrCommandWALAppliedLSNRegression))
+}
+
+func TestIsTransientCompactConflict_CheckpointRefreshOvertaken(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"writer published first after leaf GC", ciLSNRegression("checkpoint-after-leaf-generation-gc"), true},
+		{"writer published first after settle GC", ciLSNRegression("checkpoint-after-settle-leaf-generation-gc-2"), true},
+		{"refresh published first", ciRefreshNotConverged(4891, 4890, 4890), true},
+		{"two writers published after the refresh", ciRefreshNotConverged(4892, 4891, 4890), true},
+		{"roots differ without a newer write", ciRefreshNotConverged(4890, 4890, 4890), false},
+		{"fallback behind the refresh", ciRefreshNotConverged(4891, 4889, 4890), false},
+		{"selected root behind the refresh", ciRefreshNotConverged(4889, 4890, 4890), false},
+		{"not converged without LSNs", errors.New("command WAL checkpoint fallback refresh did not converge"), false},
+		{"regression joined with another failure", errors.Join(ciLSNRegression("checkpoint-after-leaf-generation-gc"), errors.New("close failed")), false},
+		{"not converged joined with another failure", errors.Join(ciRefreshNotConverged(4891, 4890, 4890), errors.New("close failed")), false},
+		{"regression needing recovery", errors.Join(ciLSNRegression("checkpoint-after-leaf-generation-gc"), backenddb.ErrRecoveryRequired), false},
+		{"other error quoting the text", errors.New("disk full: command WAL checkpoint fallback refresh did not converge: selected_lsn=2 fallback_lsn=1 want_lsn=1"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isTransientCompactConflict(tc.err); got != tc.want {
+				t.Fatalf("isTransientCompactConflict(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestControlStore_CompactIfNeeded_RefreshOvertaken drives the #776 errors
+// through CompactIfNeeded: a pass that is overtaken must finish by itself or
+// defer and finish on the next call, and every write must survive a reopen.
+func TestControlStore_CompactIfNeeded_RefreshOvertaken(t *testing.T) {
+	ctx := context.Background()
+	const kept = 20
+	setup := func(t *testing.T) (string, *ControlStore) {
+		t.Helper()
+		dir := t.TempDir()
+		cs, err := OpenControlStore(dir)
+		if err != nil {
+			t.Fatalf("OpenControlStore: %v", err)
+		}
+		t.Cleanup(func() { _ = cs.Close() })
+		for i := 0; i < 200; i++ {
+			if err := cs.RecordEvent(EventInput{
+				Tool: "search_code", Repo: "tree-db/example", AgentID: "seed", SessionID: "seed",
+				ArgsSanitized:   syntheticIncompressibleText(i, 480),
+				ResponsePreview: syntheticIncompressibleText(i+10000, 440),
+			}); err != nil {
+				t.Fatalf("seed RecordEvent %d: %v", i, err)
+			}
+			if (i+1)%50 == 0 {
+				if err := cs.SyncDurable(); err != nil {
+					t.Fatalf("seed SyncDurable: %v", err)
+				}
+			}
+		}
+		if _, _, err := cs.Prune(time.Now().UTC().Add(2*time.Hour), time.Hour, 0); err != nil {
+			t.Fatalf("Prune: %v", err)
+		}
+		return dir, cs
+	}
+	record := func(t *testing.T, cs *ControlStore, n int) {
+		t.Helper()
+		for i := 0; i < n; i++ {
+			if err := cs.RecordEvent(EventInput{Tool: "find_symbol", Repo: "tree-db/example", AgentID: "keep", SessionID: "keep"}); err != nil {
+				t.Errorf("RecordEvent: %v", err)
+				return
+			}
+		}
+	}
+	verifyReopen := func(t *testing.T, dir string, cs *ControlStore) {
+		t.Helper()
+		if err := cs.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		reopened, err := OpenControlStore(dir)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer reopened.Close()
+		events, err := reopened.ListEvents(EventFilter{Limit: kept + 10})
+		if err != nil || len(events) != kept {
+			t.Fatalf("after reopen: %d events, err=%v, want %d", len(events), err, kept)
+		}
+	}
+
+	t.Run("finishes in the same call", func(t *testing.T) {
+		dir, cs := setup(t)
+		calls := 0
+		cs.compactStorageFn = func(ctx context.Context, opts collections.CompactStorageOptions) (collections.CompactStorageStats, error) {
+			calls++
+			res, err := cs.manager.CompactStorage(ctx, opts)
+			if calls == 1 && err == nil {
+				record(t, cs, kept/2)
+				err = ciRefreshNotConverged(4891, 4890, 4890)
+			}
+			return res, err
+		}
+		st, err := cs.CompactIfNeeded(ctx)
+		if err != nil {
+			t.Fatalf("CompactIfNeeded: %v", err)
+		}
+		if !st.Compacted || !hasActionableCompactDebt(st.BeforeDebt, false) || st.ReclaimedBytes <= 0 {
+			t.Fatalf("overtaken pass must still report its compaction: %+v", st)
+		}
+		record(t, cs, kept/2)
+		verifyReopen(t, dir, cs)
+	})
+
+	t.Run("defers and finishes on the next call", func(t *testing.T) {
+		dir, cs := setup(t)
+		cs.compactStorageFn = func(context.Context, collections.CompactStorageOptions) (collections.CompactStorageStats, error) {
+			return collections.CompactStorageStats{}, ciLSNRegression("checkpoint-after-leaf-generation-gc")
+		}
+		st, err := cs.CompactIfNeeded(ctx)
+		if err != nil || !st.Deferred || st.Compacted {
+			t.Fatalf("CompactIfNeeded = %+v, err=%v, want a deferred pass", st, err)
+		}
+		record(t, cs, kept)
+		cs.compactStorageFn = nil
+		if st, err = cs.CompactIfNeeded(ctx); err != nil || !st.Compacted || st.ReclaimedBytes <= 0 {
+			t.Fatalf("next CompactIfNeeded = %+v, err=%v, want a completed pass", st, err)
+		}
+		verifyReopen(t, dir, cs)
+	})
+
+	t.Run("still reports other failures", func(t *testing.T) {
+		_, cs := setup(t)
+		calls := 0
+		cs.compactStorageFn = func(context.Context, collections.CompactStorageOptions) (collections.CompactStorageStats, error) {
+			calls++
+			return collections.CompactStorageStats{}, ciRefreshNotConverged(4890, 4890, 4890)
+		}
+		if _, err := cs.CompactIfNeeded(ctx); err == nil || calls != 1 {
+			t.Fatalf("err=%v after %d attempts, want an error after 1", err, calls)
+		}
+	})
 }
