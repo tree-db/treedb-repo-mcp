@@ -25,7 +25,6 @@ const (
 	alertRateSteps   = 50  // fewer steps say little about a rate
 	alertRateEnds    = 0.8 // of the limit, so that a rate close to it does not ring again and again
 	alertRunPeriod   = 24 * time.Hour
-	maxAlertIssues   = 1000
 )
 
 // StartAlerts checks the rules of the [alerts] section until ctx ends. The returned
@@ -80,9 +79,11 @@ func (h *Handler) checkAlerts(ctx context.Context, cfg config.AlertsConfig, now 
 func checkNewErrors(ctx context.Context, ts *traces.TraceStore) alerts.Check {
 	c := alerts.Check{Rule: alerts.RuleNewError, Once: true, SkipFirst: true}
 	for _, state := range []string{traces.IssueNew, traces.IssueReturned} {
-		for offset := 0; offset < maxAlertIssues; offset += traces.MaxIssueLimit {
+		for offset := 0; ; offset += traces.MaxIssueLimit {
 			list, err := ts.ListIssues(ctx, traces.IssueQuery{RollupQuery: traces.RollupQuery{Window: alertErrorPeriod}, State: state, Limit: traces.MaxIssueLimit, Offset: offset})
-			if err != nil || !list.Complete || !list.FirstSeenComplete {
+			// The store tells a limited number of errors apart. Beyond that, a new one
+			// can be among the others.
+			if err != nil || !list.Complete || !list.FirstSeenComplete || list.Other > 0 {
 				return c
 			}
 			for _, issue := range list.Issues {

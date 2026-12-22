@@ -104,6 +104,39 @@ func TestAlertRules(t *testing.T) {
 	}
 }
 
+func TestAlertNewErrors_Many(t *testing.T) {
+	now := time.Now()
+	failed := func(n int) traces.SpanRecord {
+		word := string([]rune{'a' + rune(n/676), 'a' + rune(n/26%26), 'a' + rune(n%26)})
+		return traces.SpanRecord{TraceID: "t", SpanID: fmt.Sprint(n), OpName: "chat", Status: "error", ErrorType: "timeout", ErrorMessage: "failed " + word, StartNs: now.Add(-2 * time.Minute).UnixNano(), DurationMs: 1}
+	}
+	const limit = 1000 // of the store
+	var spans []traces.SpanRecord
+	for n := range limit {
+		spans = append(spans, failed(n))
+	}
+	h := payloadTraceHandler(t, spans)
+	ts := h.traceStoreRef()
+	ts.StartTotals()
+	var c alerts.Check
+	for deadline := time.Now().Add(20 * time.Second); !c.Complete && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		c = checkNewErrors(context.Background(), ts)
+	}
+	keys := make(map[string]bool)
+	for _, f := range c.Findings {
+		keys[f.Key] = true
+	}
+	if !c.Complete || len(keys) != limit {
+		t.Fatalf("complete=%v, %d different errors", c.Complete, len(keys))
+	}
+	if _, err := ts.WriteSpans(context.Background(), []traces.SpanRecord{failed(limit)}); err != nil {
+		t.Fatal(err)
+	}
+	if c := checkNewErrors(context.Background(), ts); c.Complete {
+		t.Fatal("an error that the store cannot tell apart was left out, but the check is complete")
+	}
+}
+
 func TestAlertsAPI(t *testing.T) {
 	h, _ := newOutcomeTestHandler(t)
 	if body := getJSON(t, h, "/api/alerts", http.StatusOK); body["configured"] != false || len(body["deliveries"].([]any)) != 0 {
