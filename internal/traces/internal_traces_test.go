@@ -105,6 +105,13 @@ func TestListTraces_FilterDoesNotHideWork(t *testing.T) {
 			t.Fatalf("%+v: got %+v, want the matching span of mixed", q, res.Traces)
 		}
 	}
+	// Work before the listed period does not count, whichever way the list is read.
+	for _, q := range []ListTracesQuery{{Limit: 1}, {Limit: 1, MaxScanSpans: 1000}, {Status: "ok"}} {
+		q.Scope, q.HideInternal, q.SinceNs = scope, true, 15
+		if res, err := ts.ListTraces(ctx, q); err != nil || len(res.Traces) != 0 {
+			t.Fatalf("%+v: got %+v err=%v, want none", q, res.Traces, err)
+		}
+	}
 	res, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", Scope: scope})
 	if err != nil {
 		t.Fatal(err)
