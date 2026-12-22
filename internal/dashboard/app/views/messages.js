@@ -374,10 +374,11 @@ function handleReply(msg) {
 }
 
 async function handleAck(ctx, msg, btn) {
-  if (!ctx || !msg?.id) return;
+  // A disabled button would lose the keyboard focus.
+  if (!ctx || !msg?.id || btn?.getAttribute('aria-disabled')) return;
   const myGen = mountGen;
   const agentId = msg.to_agent_id === '*' ? 'owner' : (String(msg.to_agent_id || '').trim() || 'owner');
-  if (btn) btn.disabled = true;
+  btn?.setAttribute('aria-disabled', 'true');
   try {
     await ctx.api.post('/api/messages/ack', {
       agent_id: agentId,
@@ -390,7 +391,7 @@ async function handleAck(ctx, msg, btn) {
     setComposeStatus(`Ack failed: ${errText}`, 'danger');
     return;
   } finally {
-    if (btn) btn.disabled = false;
+    btn?.removeAttribute('aria-disabled');
   }
   if (myGen !== mountGen || !dom) return;
   ctx.ui.emitToast?.(`Acknowledged message as ${agentId}`, 'ok');

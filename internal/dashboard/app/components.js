@@ -64,7 +64,7 @@ export function tableArea(label) {
   return { class: 'table-wrap', role: 'region', tabindex: '0', 'aria-label': label };
 }
 
-const CONTROLS = 'button, a, input, select, summary';
+const CONTROLS = 'button, a, input, select, summary, pre'; // a long payload scrolls, so it can have the focus
 
 // What a control does and to what, from its data attributes or link. Empty when
 // they do not say. Its text is no help: it can change on use, or be the same in every row.
@@ -98,38 +98,43 @@ function onScreen(node, area) {
   return bottom > Math.max(0, header) && top < globalThis.innerHeight && right > box.left && left < box.right;
 }
 
-// Views rebuild their tables on refresh. This keeps each table's sideways scroll
-// and keyboard focus. Focus goes to the table when its control cannot be found again.
-// New rows must not push a focused control out of view. When what had the focus is
-// gone, such as a table without rows, the focus goes to the container.
+// Views rebuild their tables on refresh. This keeps each table's sideways scroll, how
+// far the payloads in it were scrolled, and keyboard focus. Focus goes to the table when
+// its control cannot be found again, and to the container when the table is gone too.
+// What had the focus must not end up out of view because of the redraw.
 function keepTableAreas(container, replace) {
   const areas = () => [...(container.querySelectorAll?.('.table-wrap') || [])];
   const active = document.activeElement;
   const held = active && active !== container && container.contains?.(active);
+  const seen = held && onScreen(active, active.closest('.table-wrap') || container);
+  const focus = (node, area) => {
+    node.focus({ preventScroll: true });
+    if (document.activeElement !== node) return false; // it is disabled
+    if (seen && !onScreen(node, area)) node.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    return true;
+  };
   const before = areas()
-    .map((node) => {
-      const inside = active && active !== node && node.contains?.(active);
-      return {
-        label: node.getAttribute('aria-label'),
-        left: node.scrollLeft || 0,
-        focused: node === active || inside,
-        place: inside ? controlPlace(active) : '',
-        seen: inside && onScreen(active, node),
-      };
-    })
-    .filter((a) => a.left > 0 || a.focused);
+    .map((node) => ({
+      label: node.getAttribute('aria-label'),
+      left: node.scrollLeft || 0,
+      focused: held && node.contains(active),
+      place: held && node.contains(active) ? controlPlace(active) : '',
+      payloads: new Map([...node.querySelectorAll('pre')].filter((p) => p.scrollTop > 0 && controlPlace(p)).map((p) => [controlPlace(p), p.scrollTop])),
+    }))
+    .filter((a) => a.left > 0 || a.focused || a.payloads.size);
   replace();
   for (const node of before.length ? areas() : []) {
     const old = before.find((a) => a.label === node.getAttribute('aria-label'));
-    if (old?.left) node.scrollLeft = old.left;
-    if (!old?.focused) continue;
+    if (!old) continue;
+    if (old.left) node.scrollLeft = old.left;
+    for (const p of old.payloads.size ? node.querySelectorAll('pre') : []) p.scrollTop = old.payloads.get(controlPlace(p)) || 0;
+    if (!old.focused) continue;
     const control = findControl(node, old.place);
-    (control || node).focus({ preventScroll: true });
-    if (control && old.seen && !onScreen(control, node)) control.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    if (!control || !focus(control, node)) focus(node, node);
   }
   if (held && !container.contains(document.activeElement)) {
     if (container.getAttribute('tabindex') === null) container.tabIndex = -1;
-    container.focus({ preventScroll: true });
+    focus(container, container);
   }
 }
 
