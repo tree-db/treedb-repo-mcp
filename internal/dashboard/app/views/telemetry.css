@@ -320,6 +320,9 @@ table.data-table tbody tr.row-selected {
   background: var(--info-bg);
 }
 
+.trace-match { margin-top: 4px; overflow-wrap: anywhere; }
+.trace-match mark { background: var(--info-bg); color: inherit; font-weight: 700; text-decoration: underline; }
+
 /* Compact Trace Summary Strip */
 .trace-kpi-strip {
   display: flex;
