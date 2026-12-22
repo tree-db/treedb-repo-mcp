@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
 	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
@@ -189,8 +190,7 @@ func TestRunsLatency(t *testing.T) {
 		t.Skip("set RUNS_LATENCY=1")
 	}
 	ctx := context.Background()
-	h, md, done := newOverviewTestMultiHandler(t)
-	defer done()
+	h, md := newOutcomeTestHandler(t)
 	cs := md.ControlStore()
 	session := func(i int) string { return fmt.Sprintf("11111111-aaaa-bbbb-cccc-%012d", i) }
 	for i := range 500 {
@@ -203,6 +203,22 @@ func TestRunsLatency(t *testing.T) {
 			Tool: "search_code", SessionID: session(i % 700), AgentID: fmt.Sprintf("agent-%d", i%700), Repo: "example/one", ClientName: "client", Model: "model",
 			ArgsSanitized: strings.Repeat("a", 300), ResponsePreview: strings.Repeat("r", 400), QueryPreview: "query",
 		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 3000 { // six turns in each of 500 sessions
+		if _, err := cs.RecordTurn(ctx, telemetry.TurnInput{AgentID: fmt.Sprintf("agent-%d", i%500), SessionID: session(i % 500), Repo: "example/one", Branch: fmt.Sprintf("topic/%d", i%500), Summary: "Example"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pulls := make([]ingest.GitHubItem, 1500)
+	for i := range pulls {
+		at := time.Now().Add(-time.Duration(i) * time.Minute)
+		pulls[i] = ingest.GitHubItem{Number: i + 1, State: "merged", HeadRefName: fmt.Sprintf("topic/%d", i), Body: strings.Repeat("text ", 400), CreatedAt: at.Add(-time.Hour), UpdatedAt: at}
+	}
+	addPulls(t, md, "example/one", pulls...)
+	for i := range 700 {
+		if _, err := cs.Coord().SaveRunRating(coord.RunRating{Key: "session:" + session(i), Rating: "good", Labels: []string{"label"}, Note: strings.Repeat("note ", 100)}, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -247,7 +263,7 @@ func TestRunsLatency(t *testing.T) {
 		}
 		first := times[0]
 		slices.Sort(times)
-		t.Logf("%s: runs=%d %s first=%v p50=%v p95=%v max=%v", query, body.Total, sourceStates(body), first, times[50], times[94], times[99])
+		t.Logf("%s: runs=%d rated=%d merged=%d %s %s first=%v p50=%v p95=%v max=%v", query, body.Total, body.Outcome.Rated, body.Outcome.MergedPRs, sourceStates(body), outcomeStates(body.Outcome), first, times[50], times[94], times[99])
 	}
 	since, until := now.Add(-24*time.Hour), time.Now()
 	for name, read := range map[string]func(){

@@ -7,6 +7,7 @@ import { runLink } from './agents.js';
 import runsView, {
   buildRunsQuery, costCell, errorCell, linkWindow, localInput, rangeSeconds, runTitle, runsWindow, sourceNotes,
 } from './runs.js';
+import { outcomeNotes, outcomeNumbers } from './run-outcomes.js';
 
 class FakeNode {
   constructor() { this.childNodes = []; }
@@ -50,17 +51,18 @@ const answer = (runs, over = {}) => ({
 });
 
 // Connects the view to the real store, as the shell does.
-function start(url, reply) {
+function start(url, reply, save = async () => ({})) {
   const store = createStore(parseRoute('/dashboard', url));
   const root = new FakeElement('div');
   const requests = [];
   const left = [];
+  const posts = [];
   let summary = '';
   let done = Promise.resolve();
   const ctx = () => ({
     root,
     state: store.getState(),
-    api: { get: async (path) => { requests.push(path); return reply(path); } },
+    api: { get: async (path) => { requests.push(path); return reply(path); }, post: async (path, body) => { posts.push([path, body]); return save(body); } },
     ui: {
       ...components,
       setSearchSummary: (shown, total) => { summary = `${shown}/${total}`; },
@@ -76,7 +78,7 @@ function start(url, reply) {
   const settle = async () => { let last; do { last = done; await last; } while (last !== done); };
   const button = (text) => root.all().find((n) => n.tagName === 'button' && n.textContent === text);
   const filter = (name) => root.all().find((n) => n.dataset?.filter === name);
-  return { store, root, requests, left, settle, button, filter, summary: () => summary, url: () => buildURL('/dashboard', store.getState()) };
+  return { store, root, requests, left, posts, refresh: () => { done = runsView.refresh(ctx()); return done; }, settle, button, filter, summary: () => summary, url: () => buildURL('/dashboard', store.getState()) };
 }
 
 test('the request follows the window, the filters and the page', () => {
@@ -279,6 +281,117 @@ test('a late answer does not replace a newer one', async () => {
   await new Promise((resolve) => { setTimeout(resolve, 5); });
   assert.match(page.root.textContent, /Second answer/);
   assert.doesNotMatch(page.root.textContent, /First answer/);
+});
+
+const outcomeOf = (over = {}, states = {}) => ({
+  rated: 0, good: 0, merged_prs: 0, merged_runs: 0, merged_runs_without_cost: 0, text_allowed: true,
+  sources: ['pull_requests', 'ratings', 'reviews'].map((name) => ({ name, state: states[name] || 'complete' })), ...over,
+});
+const numbers = (over, more) => outcomeNumbers(answer([], { outcome: outcomeOf(over), ...more })).map((n) => `${n.label}: ${n.value} (${n.detail})`);
+
+test('numbers show what they count and are never more exact than known', () => {
+  assert.deepEqual(numbers({}), []);
+  assert.deepEqual(numbers({ rated: 3, good: 2 }), ['Success rate: 66.7% (2 good of 3 rated runs)']);
+  assert.deepEqual(numbers({ rated: 1 }, { total_partial: true }), ['Success rate: 0% (0 good of 1 rated run. Not all runs were read.)']);
+  assert.deepEqual(numbers({ merged_prs: 2, merged_runs: 3, merged_cost_usd: 3 }), ['Cost per merged pull request: $1.500 (2 pull requests, 3 runs)']);
+  assert.deepEqual(numbers({ merged_prs: 1, merged_runs: 1, merged_cost_usd: 0 }), ['Cost per merged pull request: $0.00 (1 pull request, 1 run)']);
+  assert.deepEqual(numbers({ merged_prs: 1, merged_runs: 1, merged_runs_without_cost: 1, partial: true }), ['Cost per merged pull request: Not known (1 pull request, 1 run)']);
+  assert.deepEqual(numbers({ merged_prs: 1, merged_runs: 2, merged_runs_without_cost: 1, merged_cost_usd: 1, cost_estimated: true, partial: true }),
+    ['Cost per merged pull request: ~$1.000 (1 pull request, 2 runs. Estimated. Partial, the real number can differ. 1 run has no known cost)']);
+});
+
+test('notes say why links or ratings are missing', () => {
+  const notes = (over, states) => outcomeNotes(answer([], { outcome: outcomeOf(over, states) }));
+  assert.deepEqual(notes(), []);
+  assert.match(notes({}, { pull_requests: 'hidden' })[0], /Your access/);
+  assert.match(notes({}, { pull_requests: 'partial' })[0], /Not all/);
+  assert.match(notes({ repos_without_prs: 1 })[0], /1 repo that/);
+  assert.deepEqual(outcomeNotes(answer([])), []);
+});
+
+test('a row shows links with their state, and uncertain ones as uncertain', async () => {
+  const link = (number, over) => ({ repo: 'example/one', number, url: `https://github.com/example/one/pull/${number}`, state: 'merged', certain: true, ...over });
+  const page = start('?view=runs', () => answer([
+    run({ key: 'a', links: [link(1, { findings: 2, findings_outdated: true }), link(2, { state: 'open', certain: false, reason: 'task_ref_only' }), link(3, { findings: 0, url: 'javascript:alert(1)' }), link(4)] }),
+    run({ key: 'b' }),
+  ], { outcome: outcomeOf() }));
+  await page.settle();
+  const [a, b] = page.root.all().filter((n) => n.tagName === 'tr').slice(1);
+  assert.match(a.textContent, /#1 Merged2 findings \(older commit\), CI not known#2 OpenUncertain linkNo review, CI not known#3 MergedNo findings, CI not knownand 1 more/);
+  assert.deepEqual(a.all().filter((n) => n.tagName === 'a').map((n) => n.attrs.href), ['https://github.com/example/one/pull/1', 'https://github.com/example/one/pull/2']);
+  assert.match(b.textContent, /No link known/);
+});
+
+test('the rating form keeps what is typed over a refresh, an error and closing it by accident', async () => {
+  let rating;
+  let save = async () => { throw new Error('Server is busy'); };
+  const page = start('?view=runs', () => answer([run({ rating })], { outcome: outcomeOf() }), (body) => save(body));
+  const field = (id) => page.root.all().find((n) => n.attrs?.id === id);
+  const type = (id, value) => { field(id).value = value; field(id).fire('input'); };
+  const choose = (value) => page.root.all().find((n) => n.dataset?.rating === value).fire('change');
+  const submit = async () => { field('runNote') && page.root.all().find((n) => n.tagName === 'dialog').childNodes[0].fire('submit'); await new Promise((r) => { setTimeout(r); }); await page.settle(); };
+  await page.settle();
+  page.button('Rate').fire('click');
+  choose('good');
+  type('runLabels', ' fast, , docs ');
+  type('runNote', 'Typed text');
+  const before = field('runNote');
+  await page.refresh();
+  assert.equal(field('runNote'), before, 'a refresh must not rebuild the form');
+
+  await submit();
+  assert.match(page.root.textContent, /Not saved: Server is busy/);
+  assert.equal(field('runNote').value, 'Typed text');
+  page.root.all().find((n) => n.tagName === 'dialog').fire('close'); // the Escape key
+  assert.equal(field('runNote'), undefined);
+  page.button('Rate').fire('click');
+  assert.equal(field('runNote').value, 'Typed text');
+
+  save = async (body) => { rating = { rating: body.rating, labels: body.labels, note: body.note }; };
+  await submit();
+  assert.deepEqual(page.posts.at(-1), ['/api/runs/rating', {
+    key: 'session:11111111-aaaa', since: '2030-01-01T00:00:00Z', until: '2030-01-02T00:00:00.5Z', rating: 'good', labels: ['fast', 'docs'], note: 'Typed text',
+  }]);
+  assert.equal(field('runNote'), undefined);
+  assert.match(page.root.textContent, /Goodfast, docsTyped textEdit/);
+
+  page.button('Edit').fire('click');
+  type('runNote', 'Other');
+  page.button('Cancel').fire('click');
+  page.button('Edit').fire('click');
+  assert.equal(field('runNote').value, 'Typed text', 'Cancel drops the change');
+  save = async () => { rating = undefined; };
+  page.button('Remove').fire('click');
+  await new Promise((r) => { setTimeout(r); });
+  await page.settle();
+  assert.deepEqual(Object.keys(page.posts.at(-1)[1]), ['key', 'since', 'until']);
+  assert.ok(page.button('Rate'));
+});
+
+test('one save is sent, and a caller without access to text cannot send any', async () => {
+  let finish;
+  const page = start('?view=runs', () => answer([run({ rating: { rating: 'bad', note_hidden: true } })], { outcome: outcomeOf({ text_allowed: false }) }),
+    () => new Promise((resolve) => { finish = resolve; }));
+  await page.settle();
+  assert.match(page.root.textContent, /Has text you cannot see/);
+  page.button('Edit').fire('click');
+  assert.match(page.root.textContent, /stay as they are/);
+  const form = page.root.all().find((n) => n.tagName === 'dialog').childNodes[0];
+  form.fire('submit');
+  form.fire('submit');
+  assert.equal(page.posts.length, 1);
+  assert.deepEqual(Object.keys(page.posts[0][1]), ['key', 'since', 'until', 'rating']);
+  assert.equal(page.button('Save').attrs['aria-disabled'], 'true');
+  assert.equal(page.button('Save').attrs.disabled, undefined);
+  finish({});
+  await new Promise((r) => { setTimeout(r); });
+});
+
+test('without a store for ratings nothing can be rated', async () => {
+  const page = start('?view=runs', () => answer([run()], { outcome: outcomeOf({}, { ratings: 'missing', pull_requests: 'missing' }) }));
+  await page.settle();
+  assert.equal(page.button('Rate'), undefined);
+  assert.doesNotMatch(page.root.textContent, /No link known/);
 });
 
 test('an answer for the page before it was left does not fill the new one', async () => {
