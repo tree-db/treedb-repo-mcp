@@ -216,6 +216,24 @@ func TestCompactReachPools_KeyBytesAndCombinedGrowth(t *testing.T) {
 	if combined <= singleSum {
 		t.Fatalf("expected combined projection (%d) to include buf reallocation beyond sum of singles (%d)", combined, singleSum)
 	}
+
+	// 3) Metadata backing arrays must be projected independently: if spans has
+	// spare capacity while lowerID is full, projectedCombinedGrowth must still
+	// charge the lowerID replacement allocation.
+	pMeta := &compactReachStrPool{
+		buf:     make([]byte, 0, 64),
+		spans:   make([]reachStrSpan, 1, 16), // plenty of room
+		lowerID: make([]uint32, 1, 1),        // full
+		isASCII: make([]bool, 1, 16),         // plenty of room
+		byStr:   make(map[string]uint32, 4),
+	}
+	pMeta.isASCII[0] = true
+	metaProj := pMeta.projectedCombinedGrowth(strPoolPending{b: []byte("abc"), withLower: false})
+	wantLowerPeak := projectedSliceGrowth(1, 1, 4, 1)
+	if metaProj < wantLowerPeak+int64(len("abc"))+48 {
+		t.Fatalf("expected metadata projection >= %d (including lowerID peak %d), got %d",
+			wantLowerPeak+int64(len("abc"))+48, wantLowerPeak, metaProj)
+	}
 }
 
 func TestStreamingReachMultiBatchBoundary(t *testing.T) {

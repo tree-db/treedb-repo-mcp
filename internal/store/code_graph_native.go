@@ -2477,7 +2477,9 @@ func (p *compactReachStrPool) projectedCombinedGrowth(fields ...strPoolPending) 
 		return 0
 	}
 	return projectedSliceGrowth(len(p.buf), cap(p.buf), 1, addBytes) +
-		projectedSliceGrowth(len(p.spans), cap(p.spans), 13, addEntries) +
+		projectedSliceGrowth(len(p.spans), cap(p.spans), 8, addEntries) +
+		projectedSliceGrowth(len(p.lowerID), cap(p.lowerID), 4, addEntries) +
+		projectedSliceGrowth(len(p.isASCII), cap(p.isASCII), 1, addEntries) +
 		addKeyBytes + int64(addEntries)*48
 }
 
