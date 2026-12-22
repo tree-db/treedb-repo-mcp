@@ -199,8 +199,11 @@ func FetchPRHead(ctx context.Context, repoDir string, prNumber int, baseSHA, hea
 
 	if _, err := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); err != nil {
 		// Best-effort direct fetch of baseSHA (validated 40-char hex).
-		_, _ = runGitCommand(ctx, repoDir, "fetch", "--no-tags", "origin", baseNorm)
+		_, fetchErr := runGitCommand(ctx, repoDir, "fetch", "--no-tags", "origin", baseNorm)
 		if _, vErr := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr != nil {
+			if fetchErr != nil {
+				return fmt.Errorf("autoreview: base commit %s not available locally: %w (fetch failed: %w)", baseNorm, vErr, fetchErr)
+			}
 			return fmt.Errorf("autoreview: base commit %s not available locally: %w", baseNorm, vErr)
 		}
 	}
@@ -825,19 +828,23 @@ func isGitMissingOrNonBlobErr(waitErr error, stderrText string) bool {
 }
 
 type limitedBuffer struct {
-	buf   bytes.Buffer
-	limit int
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
 }
 
 func (l *limitedBuffer) Write(p []byte) (int, error) {
 	if l.limit <= 0 {
+		l.truncated = true
 		return len(p), nil
 	}
 	remaining := l.limit - l.buf.Len()
 	if remaining <= 0 {
+		l.truncated = true
 		return len(p), nil
 	}
 	if len(p) > remaining {
+		l.truncated = true
 		_, _ = l.buf.Write(p[:remaining])
 		return len(p), nil
 	}

@@ -642,3 +642,69 @@ retain_defender_guards = true
 		t.Fatalf("expected error for non-bool retain_defender_guards in JSON")
 	}
 }
+
+func TestAutoReviewConfig_PiRunnerFieldsAndValidation(t *testing.T) {
+	tomlSrc := `
+[auto_review]
+enabled = true
+mode = "shadow"
+allowlist = ["tree-db/*"]
+runner = "pi"
+runner_provider = "openai-codex"
+runner_model = "gpt-5.4"
+runner_effort = "high"
+runner_extension = "/opt/pi-treedb/dist/index.js"
+max_followup_rounds = 2
+`
+	reg, err := ParseRegistryTOML(tomlSrc)
+	if err != nil {
+		t.Fatalf("ParseRegistryTOML pi: %v", err)
+	}
+	ar := reg.AutoReview
+	if ar == nil || ar.Runner != AutoReviewRunnerPi || ar.RunnerProvider != "openai-codex" ||
+		ar.RunnerModel != "gpt-5.4" || ar.RunnerEffort != "high" ||
+		ar.RunnerExtension != "/opt/pi-treedb/dist/index.js" || ar.MaxFollowupRounds != 2 {
+		t.Fatalf("unexpected parsed pi AutoReviewConfig: %#v", ar)
+	}
+	reparsed, err := ParseRegistryTOML(FormatRegistryTOML(reg))
+	if err != nil {
+		t.Fatalf("re-parse TOML pi: %v", err)
+	}
+	if !reflect.DeepEqual(reparsed.AutoReview, ar) {
+		t.Fatalf("TOML round-trip mismatch:\n got: %#v\nwant: %#v", reparsed.AutoReview, ar)
+	}
+
+	jsonPath := filepath.Join(t.TempDir(), "repos.json")
+	if err := SaveRegistry(jsonPath, reg); err != nil {
+		t.Fatalf("SaveRegistry JSON pi: %v", err)
+	}
+	loadedJSON, err := LoadRegistry(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry JSON pi: %v", err)
+	}
+	if !reflect.DeepEqual(loadedJSON.AutoReview, ar) {
+		t.Fatalf("JSON round-trip mismatch:\n got: %#v\nwant: %#v", loadedJSON.AutoReview, ar)
+	}
+
+	if err := (&AutoReviewConfig{Runner: AutoReviewRunnerPi, RunnerEffort: "extreme"}).Validate(); err == nil {
+		t.Fatal("expected error for invalid runner_effort")
+	}
+	if err := (&AutoReviewConfig{Runner: AutoReviewRunnerPi, MaxFollowupRounds: -1}).Validate(); err == nil {
+		t.Fatal("expected error for negative max_followup_rounds")
+	}
+	if err := (&AutoReviewConfig{Runner: AutoReviewRunnerPi, PipelineMode: AutoReviewPipelineMultipass, MaxFollowupRounds: 1}).Validate(); err == nil {
+		t.Fatal("expected error for max_followup_rounds with pipeline_mode=multipass")
+	}
+	if !(&AutoReviewConfig{RunnerProvider: "openrouter"}).Configured() {
+		t.Fatal("expected Configured() = true when runner_provider is set")
+	}
+	if !(&AutoReviewConfig{RunnerEffort: "low"}).Configured() {
+		t.Fatal("expected Configured() = true when runner_effort is set")
+	}
+	if !(&AutoReviewConfig{RunnerExtension: "/ext.js"}).Configured() {
+		t.Fatal("expected Configured() = true when runner_extension is set")
+	}
+	if !(&AutoReviewConfig{MaxFollowupRounds: 1}).Configured() {
+		t.Fatal("expected Configured() = true when max_followup_rounds is set")
+	}
+}

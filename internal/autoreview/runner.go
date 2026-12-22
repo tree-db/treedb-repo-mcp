@@ -82,24 +82,28 @@ type Runner interface {
 }
 
 // CLIRunner executes a sandboxed local CLI reviewer (agy, claude, codex,
-// codex-alpha, gemini, opencode, or command) attached to TreeDB MCP with
+// codex-alpha, gemini, opencode, pi, or command) attached to TreeDB MCP with
 // secret-scrubbed environment and bounded timeout.
 type CLIRunner struct {
-	Runner        string
-	Bin           string
-	PrefixArgs    []string
-	Model         string
-	Args          []string
-	MCPBaseURL    string
-	MCPProfile    string
-	MCPAuthHeader string
-	SkillPrompt   string
-	Timeout       time.Duration
-	Env           []string // optional override for tests; defaults to os.Environ()
-	AllowedEnv    []string // optional extra env var names to forward for custom runners (credentials remain blocked)
-	RealHome      string   // optional override for tests; defaults to os.UserHomeDir()
-	GOOS          string   // optional override for tests; defaults to runtime.GOOS
-	Logf          func(string, ...any)
+	Runner            string
+	Bin               string
+	PrefixArgs        []string
+	Provider          string
+	Model             string
+	Effort            string
+	Extension         string
+	MaxFollowupRounds int
+	Args              []string
+	MCPBaseURL        string
+	MCPProfile        string
+	MCPAuthHeader     string
+	SkillPrompt       string
+	Timeout           time.Duration
+	Env               []string // optional override for tests; defaults to os.Environ()
+	AllowedEnv        []string // optional extra env var names to forward for custom runners (credentials remain blocked)
+	RealHome          string   // optional override for tests; defaults to os.UserHomeDir()
+	GOOS              string   // optional override for tests; defaults to runtime.GOOS
+	Logf              func(string, ...any)
 }
 
 // neverForwardEnvKeys are unconditionally blocked from every LLM review subprocess,
@@ -577,7 +581,46 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 	runErr := cmd.Run()
 	elapsedMs := time.Since(start).Milliseconds()
 
+	if kind == config.AutoReviewRunnerPi {
+		if ovErr := extractPiStdoutOverflowError(stdout.truncated); ovErr != nil {
+			return ReviewOutput{}, ovErr
+		}
+	}
+
 	if runErr != nil {
+		if kind == config.AutoReviewRunnerPi {
+			if structErr := extractPiStructuredFailure(stdout.buf.Bytes()); structErr != nil {
+				return ReviewOutput{}, fmt.Errorf("autoreview: pi runner failed: %w", structErr)
+			}
+			if partial, ok := extractGracefulPiPartialOutput(stdout.buf.Bytes(), runCtx.Err()); ok {
+				if r.Logf != nil {
+					r.Logf("autoreview: pi runner timed out after %s; recovered valid partial JSON output", timeout)
+				}
+				partial.Runner = kind
+				if strings.TrimSpace(partial.Model) == "" {
+					partial.Model = strings.TrimSpace(r.Model)
+				}
+				if partial.DurationMs <= 0 {
+					partial.DurationMs = elapsedMs
+				}
+				if strings.TrimSpace(req.RepoDir) != "" && IsValidCommitSHA(req.HeadSHA) {
+					if errors.Is(ctx.Err(), context.Canceled) {
+						return ReviewOutput{}, ctx.Err()
+					}
+					verifyCtx, verifyCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+					verified, dropped, vErr := VerifyFindingCitations(verifyCtx, req.RepoDir, req.HeadSHA, partial.Findings, req.DiffHunks)
+					verifyCancel()
+					if vErr != nil {
+						return ReviewOutput{}, fmt.Errorf("autoreview: verify citations: %w", vErr)
+					}
+					partial.Findings = verified
+					if dropped > 0 && r.Logf != nil {
+						r.Logf("autoreview: dropped %d ungrounded finding(s) for %s#%d@%s", dropped, req.Repo, req.PRNumber, shortSHA(req.HeadSHA))
+					}
+				}
+				return partial, nil
+			}
+		}
 		errText := strings.TrimSpace(stderr.String())
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			return ReviewOutput{}, fmt.Errorf("autoreview: %s runner timed out after %s: %w", kind, timeout, runCtx.Err())
@@ -588,7 +631,20 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 		return ReviewOutput{}, fmt.Errorf("autoreview: %s runner failed: %w", kind, runErr)
 	}
 
-	out, err := ParseRunnerOutput(stdout.buf.Bytes())
+	var (
+		out         ReviewOutput
+		piToolCalls int
+	)
+	if kind == config.AutoReviewRunnerPi {
+		piOut, piTel, isPi, piErr := parsePiJSONOutput(stdout.buf.Bytes())
+		if !isPi {
+			return ReviewOutput{}, fmt.Errorf("autoreview: parse %s runner output: stream contained no Pi events", kind)
+		}
+		out, err = piOut, piErr
+		piToolCalls = piTel.ToolCallCount
+	} else {
+		out, err = ParseRunnerOutput(stdout.buf.Bytes())
+	}
 	if err != nil {
 		return ReviewOutput{}, fmt.Errorf("autoreview: parse %s runner output: %w", kind, err)
 	}
@@ -599,10 +655,25 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 	if out.DurationMs <= 0 {
 		out.DurationMs = elapsedMs
 	}
+	if kind == config.AutoReviewRunnerPi && r.MaxFollowupRounds > 0 {
+		out, err = runPiFollowUpRounds(ctx, runCtx, r, req, env, hCmd.CleanupDir, out, piToolCalls)
+		if err != nil {
+			return ReviewOutput{}, err
+		}
+	}
 
 	// Verify every finding's (path, line) against actual head_sha files when RepoDir is available.
 	if strings.TrimSpace(req.RepoDir) != "" && IsValidCommitSHA(req.HeadSHA) {
-		verified, dropped, vErr := VerifyFindingCitations(ctx, req.RepoDir, req.HeadSHA, out.Findings, req.DiffHunks)
+		verifyCtx := ctx
+		var verifyCancel context.CancelFunc
+		if kind == config.AutoReviewRunnerPi && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return ReviewOutput{}, ctx.Err()
+			}
+			verifyCtx, verifyCancel = context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer verifyCancel()
+		}
+		verified, dropped, vErr := VerifyFindingCitations(verifyCtx, req.RepoDir, req.HeadSHA, out.Findings, req.DiffHunks)
 		if vErr != nil {
 			return ReviewOutput{}, fmt.Errorf("autoreview: verify citations: %w", vErr)
 		}
@@ -730,6 +801,14 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 		} else if ok {
 			out.RawOutput = string(trimmed)
 			return out, nil
+		}
+	}
+
+	// 1b. Parse Pi --mode json NDJSON streams before generic NDJSON handling,
+	// unless an explicit generic result envelope is present.
+	if !hasGenericResultEnvelope(trimmed) {
+		if out, _, isPi, err := parsePiJSONOutput(trimmed); isPi {
+			return out, err
 		}
 	}
 

@@ -1,0 +1,1181 @@
+package autoreview
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/buger/jsonparser"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+)
+
+// ErrRetryableRunner marks transient CLI or MCP failures that should remain
+// eligible for bounded retries rather than permanently wedging a PR head.
+var ErrRetryableRunner = errors.New("autoreview: retryable runner error")
+
+// piMCPServerEntry matches Pi's builtin:mcp mcp.json server configuration.
+type piMCPServerEntry struct {
+	URL      string            `json:"url"`
+	Exposure string            `json:"exposure,omitempty"`
+	Headers  map[string]string `json:"headers,omitempty"`
+}
+
+type piMCPConfigFile struct {
+	MCPServers map[string]piMCPServerEntry `json:"mcpServers"`
+}
+
+// PiTelemetry captures structured metrics extracted from Pi's --mode json
+// NDJSON event stream.
+type PiTelemetry struct {
+	InputTokens                 int64
+	OutputTokens                int64
+	CacheReadTokens             int64
+	CacheWriteTokens            int64
+	ReasoningTokens             int64
+	DurationMs                  int64
+	Model                       string
+	ToolCallCount               int
+	TreeDBToolCallCount         int
+	TreeDBToolSuccessCount      int
+	TreeDBToolErrorCount        int
+	PendingToolCalls            int
+	LastAssistantText           string
+	LastAssistantTextStopReason string
+	StopReason                  string
+	ErrorMessage                string
+	MCPFailureReason            string
+	ConfirmedFailure            bool
+}
+
+// piHarness adapts the Pi Coding Agent CLI (1.10.0+) to CLIRunner with a fully
+// isolated temp --agent-dir, symlinked auth.json (preserving proper-lockfile
+// OAuth refresh serialization), explicit builtin:mcp configuration, and strict
+// stdin prompt delivery.
+type piHarness struct{}
+
+func (piHarness) Name() string { return config.AutoReviewRunnerPi }
+
+func (piHarness) AllowedEnvKeys() []string {
+	return []string{
+		"PI_CODING_AGENT_DIR",
+		"OPENAI_API_KEY",
+		"OPENROUTER_API_KEY",
+		"ANTHROPIC_API_KEY",
+		"MISTRAL_API_KEY",
+		"GEMINI_API_KEY",
+		"XAI_API_KEY",
+	}
+}
+
+func (piHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpURL string) (harnessCommand, error) {
+	bin := strings.TrimSpace(r.Bin)
+	if bin == "" {
+		bin = "pi"
+	}
+	baseEnv := r.Env
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
+	tempDir, err := r.preparePiTempAgentDir(mcpURL, baseEnv)
+	if err != nil {
+		return harnessCommand{}, err
+	}
+
+	args := append([]string(nil), r.PrefixArgs...)
+	if provider := strings.TrimSpace(r.Provider); provider != "" {
+		args = append(args, "--provider", provider)
+	}
+	if model := strings.TrimSpace(r.Model); model != "" {
+		args = append(args, "--model", model)
+	}
+	if effort := strings.ToLower(strings.TrimSpace(r.Effort)); effort != "" {
+		args = append(args, "--thinking", effort)
+	}
+	args = append(args,
+		"--agent-dir", tempDir,
+		"--print",
+		"--no-builtin-tools",
+		"--no-skills",
+		"--no-context-files",
+		"--no-prompt-templates",
+		"--no-themes",
+		"--no-extensions",
+		"-e", "builtin:mcp",
+	)
+	if ext := strings.TrimSpace(r.Extension); ext != "" {
+		args = append(args, "-e", ext)
+	}
+	args = append(args, "--mode", "json")
+	if r.MaxFollowupRounds > 0 {
+		args = append(args, "--session", filepath.Join(tempDir, "review.jsonl"))
+	} else {
+		args = append(args, "--no-session")
+	}
+	args = append(args, r.Args...)
+
+	return harnessCommand{
+		Bin:       bin,
+		Args:      args,
+		StdinData: []byte(prompt),
+		ExtraEnv: map[string]string{
+			"PI_CODING_AGENT_DIR":     tempDir,
+			"TREEDB_PI_AUTO_MEMORY":   "0",
+			"TREEDB_PI_AUTO_PRESENCE": "0",
+			"TREEDB_PI_PUSH":          "0",
+		},
+		CleanupDir: tempDir,
+	}, nil
+}
+
+func (piHarness) buildFollowUpCommand(r *CLIRunner, tempDir, prompt string) harnessCommand {
+	bin := strings.TrimSpace(r.Bin)
+	if bin == "" {
+		bin = "pi"
+	}
+	args := append([]string(nil), r.PrefixArgs...)
+	if provider := strings.TrimSpace(r.Provider); provider != "" {
+		args = append(args, "--provider", provider)
+	}
+	if model := strings.TrimSpace(r.Model); model != "" {
+		args = append(args, "--model", model)
+	}
+	if effort := strings.ToLower(strings.TrimSpace(r.Effort)); effort != "" {
+		args = append(args, "--thinking", effort)
+	}
+	args = append(args,
+		"--agent-dir", tempDir,
+		"--print",
+		"--no-builtin-tools",
+		"--no-skills",
+		"--no-context-files",
+		"--no-prompt-templates",
+		"--no-themes",
+		"--no-extensions",
+		"-e", "builtin:mcp",
+	)
+	if ext := strings.TrimSpace(r.Extension); ext != "" {
+		args = append(args, "-e", ext)
+	}
+	args = append(args,
+		"--mode", "json",
+		"--session", filepath.Join(tempDir, "review.jsonl"),
+	)
+	args = append(args, r.Args...)
+	return harnessCommand{
+		Bin:       bin,
+		Args:      args,
+		StdinData: []byte(prompt),
+		ExtraEnv: map[string]string{
+			"PI_CODING_AGENT_DIR":     tempDir,
+			"TREEDB_PI_AUTO_MEMORY":   "0",
+			"TREEDB_PI_AUTO_PRESENCE": "0",
+			"TREEDB_PI_PUSH":          "0",
+		},
+	}
+}
+
+// runPiFollowUpRounds executes up to 2 bounded delta follow-up rounds
+// (FollowUpConfirm then FollowUpCrossFile — never Stage 3) against the same
+// isolated tempDir and session file, updating out via FindingAccumulator.
+func runPiFollowUpRounds(
+	ctx context.Context,
+	runCtx context.Context,
+	r *CLIRunner,
+	req ReviewRequest,
+	env []string,
+	tempDir string,
+	out ReviewOutput,
+	initialToolCalls int,
+) (ReviewOutput, error) {
+	stages := []FollowUpStage{FollowUpConfirm, FollowUpCrossFile}
+	maxRounds := r.MaxFollowupRounds
+	if maxRounds > len(stages) {
+		maxRounds = len(stages)
+	}
+	if maxRounds <= 0 || tempDir == "" {
+		return out, nil
+	}
+
+	acc := NewFindingAccumulator(out.Findings)
+	totalToolCalls := initialToolCalls
+	policy := DefaultFollowUpPolicy()
+	policy.MaxRounds = maxRounds
+	// Preserve caller's existing ReviewOutput fields on empty follow-up or deadline.
+	for round := 1; round <= maxRounds; round++ {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return ReviewOutput{}, ctx.Err()
+		}
+		if runCtx.Err() != nil {
+			if r.Logf != nil {
+				r.Logf("autoreview: skipping pi follow-up round %d (%s): %v", round, stages[round-1], runCtx.Err())
+			}
+			break
+		}
+
+		stage := stages[round-1]
+		prompt := BuildDeltaFollowUpPrompt(stage, req.Repo, req.HeadSHA, acc.CompactIndex())
+		fuCmd := (piHarness{}).buildFollowUpCommand(r, tempDir, prompt)
+
+		start := time.Now()
+		cmd := exec.CommandContext(runCtx, fuCmd.Bin, fuCmd.Args...)
+		cmd.Env = env
+		if strings.TrimSpace(req.RepoDir) != "" {
+			cmd.Dir = req.RepoDir
+		}
+		cmd.Stdin = bytes.NewReader(fuCmd.StdinData)
+		configureProcessGroup(cmd)
+
+		stdout := &limitedBuffer{limit: maxRunnerStdoutBytes}
+		stderr := &limitedBuffer{limit: maxRunnerStderrBytes}
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+
+		runErr := cmd.Run()
+		elapsedMs := time.Since(start).Milliseconds()
+
+		if ovErr := extractPiStdoutOverflowError(stdout.truncated); ovErr != nil {
+			return ReviewOutput{}, ovErr
+		}
+		if runErr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return ReviewOutput{}, ctx.Err()
+			}
+			if tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes()); isPi && piErr != nil {
+				if !errors.Is(runCtx.Err(), context.DeadlineExceeded) || tel.ConfirmedFailure {
+					return ReviewOutput{}, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, piErr)
+				}
+			}
+			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+				if r.Logf != nil {
+					r.Logf("autoreview: pi follow-up round %d (%s) timed out; keeping accumulated findings", round, stage)
+				}
+				break
+			}
+			if r.Logf != nil {
+				r.Logf("autoreview: pi follow-up round %d (%s) exited %v; keeping accumulated findings", round, stage, runErr)
+			}
+			break
+		}
+
+		tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes())
+		if !isPi {
+			if r.Logf != nil {
+				r.Logf("autoreview: pi follow-up round %d (%s) emitted no Pi events; keeping accumulated findings", round, stage)
+			}
+			break
+		}
+		if piErr != nil {
+			return ReviewOutput{}, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, piErr)
+		}
+
+		out.InputTokens += tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens
+		out.OutputTokens += tel.OutputTokens + tel.ReasoningTokens
+		if tel.DurationMs > 0 {
+			out.DurationMs += tel.DurationMs
+		} else {
+			out.DurationMs += elapsedMs
+		}
+		if tel.Model != "" {
+			out.Model = tel.Model
+		}
+		totalToolCalls += tel.ToolCallCount
+
+		delta, dErr := ParseFindingDelta([]byte(tel.LastAssistantText))
+		if dErr != nil {
+			if r.Logf != nil {
+				r.Logf("autoreview: pi follow-up round %d (%s) delta parse warning: %v; keeping accumulated findings", round, stage, dErr)
+			}
+			break
+		}
+		stats := acc.Apply(delta)
+		out.Findings = acc.Findings()
+		if ds := strings.TrimSpace(delta.Summary); ds != "" {
+			out.Summary = ds
+		} else if stats.Added > 0 || stats.Updated > 0 || stats.Removed > 0 {
+			if len(out.Findings) == 0 {
+				out.Summary = "No actionable defects found."
+			} else {
+				out.Summary = fmt.Sprintf("Review found %d actionable finding(s).", len(out.Findings))
+			}
+		}
+		if policy.ShouldStop(round, delta, totalToolCalls) {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (r *CLIRunner) preparePiTempAgentDir(mcpURL string, baseEnv []string) (string, error) {
+	authSrc := r.resolvePiAuthPath(baseEnv)
+	authExists := false
+	if authSrc != "" {
+		if info, err := os.Stat(authSrc); err == nil && !info.IsDir() {
+			authExists = true
+		}
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(r.Provider))
+	if !authExists && !hasPiAPIKeyForProvider(provider, baseEnv) {
+		if provider == "" {
+			return "", fmt.Errorf("autoreview: pi auth.json not found at %q and no supported API key env var is set", authSrc)
+		}
+		return "", fmt.Errorf("autoreview: pi auth.json not found at %q (required for provider %q when no matching API key env var is set)", authSrc, provider)
+	}
+
+	tempDir, err := os.MkdirTemp("", "treedb-pi-agent-*")
+	if err != nil {
+		return "", fmt.Errorf("autoreview: create pi temp agent dir: %w", err)
+	}
+	cleanup := func(cause error) (string, error) {
+		_ = os.RemoveAll(tempDir)
+		return "", cause
+	}
+
+	// Symlink auth.json rather than copying so Pi's auth-storage.js uses
+	// proper-lockfile on the resolved target path across concurrent workers.
+	if authExists {
+		target := authSrc
+		if abs, err := filepath.Abs(authSrc); err == nil && abs != "" {
+			target = abs
+		}
+		if resolved, err := filepath.EvalSymlinks(target); err == nil && resolved != "" {
+			target = resolved
+		}
+		if err := os.Symlink(target, filepath.Join(tempDir, "auth.json")); err != nil {
+			return cleanup(fmt.Errorf("autoreview: symlink pi auth.json: %w", err))
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(tempDir, "settings.json"), []byte("{}"), 0o600); err != nil {
+		return cleanup(fmt.Errorf("autoreview: write pi settings.json: %w", err))
+	}
+
+	cfg := piMCPConfigFile{
+		MCPServers: map[string]piMCPServerEntry{},
+	}
+	if mcpURL != "" {
+		entry := piMCPServerEntry{
+			URL:      mcpURL,
+			Exposure: "direct",
+		}
+		if auth := strings.TrimSpace(r.MCPAuthHeader); auth != "" {
+			entry.Headers = map[string]string{"Authorization": auth}
+		}
+		cfg.MCPServers["treedb"] = entry
+	}
+	data, err := marshalNoEscapeHTML(cfg)
+	if err != nil {
+		return cleanup(fmt.Errorf("autoreview: marshal pi mcp.json: %w", err))
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, "mcp.json"), data, 0o600); err != nil {
+		return cleanup(fmt.Errorf("autoreview: write pi mcp.json: %w", err))
+	}
+	return tempDir, nil
+}
+
+func (r *CLIRunner) resolvePiAuthPath(baseEnv []string) string {
+	if h := strings.TrimSpace(r.RealHome); h != "" {
+		return filepath.Join(h, ".pi", "agent", "auth.json")
+	}
+	if piDir := lookupEnvValue(baseEnv, "PI_CODING_AGENT_DIR"); piDir != "" {
+		return filepath.Join(piDir, "auth.json")
+	}
+	if home := r.effectiveRealHome(); home != "" {
+		return filepath.Join(home, ".pi", "agent", "auth.json")
+	}
+	return ""
+}
+
+func lookupEnvValue(env []string, key string) string {
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(k, key) {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func hasPiAPIKeyForProvider(provider string, env []string) bool {
+	has := func(k string) bool { return lookupEnvValue(env, k) != "" }
+	switch provider {
+	case "openai-codex":
+		// OAuth-only provider: always requires auth.json.
+		return false
+	case "openai":
+		return has("OPENAI_API_KEY")
+	case "openrouter":
+		return has("OPENROUTER_API_KEY")
+	case "anthropic":
+		return has("ANTHROPIC_API_KEY")
+	case "mistral":
+		return has("MISTRAL_API_KEY")
+	case "google", "gemini":
+		return has("GEMINI_API_KEY")
+	case "xai":
+		return has("XAI_API_KEY")
+	case "":
+		return has("OPENAI_API_KEY") ||
+			has("OPENROUTER_API_KEY") ||
+			has("ANTHROPIC_API_KEY") ||
+			has("MISTRAL_API_KEY") ||
+			has("GEMINI_API_KEY") ||
+			has("XAI_API_KEY")
+	default:
+		return false
+	}
+}
+
+func isPiEventType(typ string) bool {
+	switch typ {
+	case "message_end", "tool_execution_start", "tool_execution_end":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTreeDBMCPToolName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return false
+	}
+	return strings.HasPrefix(low, "mcp__treedb__") || strings.HasPrefix(low, "treedb__") || strings.HasPrefix(low, "treedb_")
+}
+
+func detectPiMCPFailure(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	low := strings.ToLower(trimmed)
+	for _, needle := range []string{
+		"retryable runner error",
+		"mcp tools unavailable",
+		"failed closed",
+		"clean git working tree",
+		"invalidated by an in-progress",
+	} {
+		if strings.Contains(low, needle) {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+var mcpOutageRegexes = []*regexp.Regexp{
+	regexp.MustCompile(`\bno\s+access\s+to\s+(?:the\s+)?(?:treedb\s+)?mcp(?:\s+(?:tools?|server))?\b`),
+	regexp.MustCompile(`\bwithout\s+access\s+to\s+(?:the\s+)?(?:treedb\s+)?mcp(?:\s+(?:tools?|server))?\b`),
+	regexp.MustCompile(`\bno\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\s+(?:(?:are|were|was|is)\s+)?(?:available|configured|present|found|loaded|connected|enabled)\b`),
+	regexp.MustCompile(`\b(?:with\s+no|without)\s+(?:treedb\s+)?mcp\s+(?:tools?|server)\s+(?:available|configured|present|found|loaded|connected|enabled)\b`),
+	regexp.MustCompile(`\b(?:treedb\s+)?mcp(?:\s+(?:tools?|server))?(?:\s+\w+){0,2}\s+(?:unavailable|not\s+available|unreachable|disconnected|inaccessible|offline)\b`),
+	regexp.MustCompile(`\btreedb\s+mcp\b(?:\s+\w+){0,2}\s+failed\s+to\s+connect\b`),
+	regexp.MustCompile(`\b(?:(?:unable|failed)\s+to|cannot|could\s+not|(?:was|were|is|are)\s+not\s+able\s+to)\s+(?:access|connect\s+to|reach|use)\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
+	regexp.MustCompile(`\b(?:do|did)\s+not\s+have\s+(?:access\s+to|any)\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
+	regexp.MustCompile(`\b(?:have|had)\s+no\s+access\s+to\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
+	regexp.MustCompile(`\b(?:lack|lacking|missing)\s+access\s+to\s+(?:the\s+)?(?:treedb\s+)?mcp\b`),
+}
+
+var mcpApostropheReplacer = strings.NewReplacer("\u2019", "'", "\u2018", "'")
+
+var mcpContractionReplacer = strings.NewReplacer(
+	"couldn't", "could not",
+	"can't", "cannot",
+	"aren't", "are not",
+	"isn't", "is not",
+	"wasn't", "was not",
+	"weren't", "were not",
+	"don't", "do not",
+	"didn't", "did not",
+)
+
+func claimsMCPUnavailable(text string) bool {
+	low := mcpContractionReplacer.Replace(mcpApostropheReplacer.Replace(strings.ToLower(strings.TrimSpace(text))))
+	if low == "" {
+		return false
+	}
+	for _, re := range mcpOutageRegexes {
+		if re.MatchString(low) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasGenericResultEnvelope reports whether raw NDJSON contains an explicit
+// generic result envelope (event=="result" or type=="result"), which takes
+// precedence over Pi auto-detection in shared parsers.
+func hasGenericResultEnvelope(raw []byte) bool {
+	var scratch []byte
+	for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte{'\n'}) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' || !jsoncodec.Valid(line) {
+			continue
+		}
+		var ev, typ string
+		_ = jsoncodec.DecodeObject(line, func(key, val []byte, dt jsonparser.ValueType) error {
+			if dt != jsonparser.String {
+				return nil
+			}
+			switch string(key) {
+			case "event":
+				ev, _ = jsoncodec.String(val, dt, &scratch)
+			case "type":
+				typ, _ = jsoncodec.String(val, dt, &scratch)
+			}
+			return nil
+		})
+		if ev == "result" || typ == "result" {
+			return true
+		}
+	}
+	return false
+}
+
+// parsePiJSONStream inspects raw NDJSON bytes for Pi --mode json events.
+// Returns isPi=false when the stream contains no Pi event records.
+func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return PiTelemetry{}, false, nil
+	}
+
+	seenToolIDs := make(map[string]struct{})
+	seenTreeDBIDs := make(map[string]struct{})
+	succeededTreeDBIDs := make(map[string]struct{})
+	pendingToolIDs := make(map[string]struct{})
+	anonToolExecCount := 0
+	anonTreeDBExecCount := 0
+	anonTreeDBSuccessCount := 0
+	treeDBToolErrorCount := 0
+	firstTreeDBError := ""
+	anonPendingDelta := 0
+	msgToolCallCount := 0
+	msgTreeDBToolCallCount := 0
+	hasToolExecEvents := false
+	sawMCPOutageReport := false
+	sawStructuredOutageSummary := false
+	var scratch []byte
+
+	for _, line := range bytes.Split(trimmed, []byte{'\n'}) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' || !jsoncodec.Valid(line) {
+			continue
+		}
+		var typ string
+		_ = jsoncodec.DecodeObject(line, func(key, val []byte, dt jsonparser.ValueType) error {
+			if string(key) == "type" && dt == jsonparser.String {
+				typ, _ = jsoncodec.String(val, dt, &scratch)
+			}
+			return nil
+		})
+		if !isPiEventType(typ) || !hasPiEventShape(line, typ) {
+			continue
+		}
+		isPi = true
+
+		switch typ {
+		case "message_end":
+			msgBytes := line
+			_ = jsoncodec.DecodeObject(line, func(key, val []byte, dt jsonparser.ValueType) error {
+				if string(key) == "message" && dt == jsonparser.Object {
+					msgBytes = val
+				}
+				return nil
+			})
+			var (
+				role       string
+				model      string
+				stopReason string
+				errMsg     string
+				durMs      int64
+				text       string
+				tcCount    int
+				tdbCount   int
+			)
+			_ = jsoncodec.DecodeObject(msgBytes, func(key, val []byte, dt jsonparser.ValueType) error {
+				switch string(key) {
+				case "role":
+					if dt == jsonparser.String {
+						role, _ = jsoncodec.String(val, dt, &scratch)
+					}
+				case "model":
+					if dt == jsonparser.String {
+						model, _ = jsoncodec.String(val, dt, &scratch)
+					}
+				case "stopReason", "stop_reason":
+					if dt == jsonparser.String {
+						stopReason, _ = jsoncodec.String(val, dt, &scratch)
+					}
+				case "errorMessage", "error_message":
+					if dt == jsonparser.String {
+						errMsg, _ = jsoncodec.String(val, dt, &scratch)
+					}
+				case "durationMs", "duration_ms":
+					if dt == jsonparser.Number {
+						durMs, _ = jsoncodec.Int64(val, dt)
+					}
+				case "content":
+					text, tcCount, tdbCount = extractPiAssistantContent(val, dt)
+				case "usage":
+					if dt == jsonparser.Object {
+						inTok, outTok, crTok, cwTok, rTok := decodePiUsageObject(val)
+						tel.InputTokens += inTok
+						tel.OutputTokens += outTok
+						tel.CacheReadTokens += crTok
+						tel.CacheWriteTokens += cwTok
+						tel.ReasoningTokens += rTok
+					}
+				}
+				return nil
+			})
+			if strings.EqualFold(role, "assistant") {
+				normStop := strings.ToLower(strings.TrimSpace(stopReason))
+				if model != "" {
+					tel.Model = model
+				}
+				if durMs > 0 {
+					tel.DurationMs += durMs
+				}
+				if strings.TrimSpace(text) != "" {
+					tel.LastAssistantText = text
+					tel.LastAssistantTextStopReason = normStop
+					if textHasUnstructuredMCPOutage(text) {
+						sawMCPOutageReport = true
+					}
+					if textHasStructuredOutageSummary(text) {
+						sawStructuredOutageSummary = true
+					}
+				}
+				tel.StopReason = normStop
+				tel.ErrorMessage = strings.TrimSpace(errMsg)
+				msgToolCallCount += tcCount
+				msgTreeDBToolCallCount += tdbCount
+			}
+		case "tool_execution_start", "tool_execution_end":
+			hasToolExecEvents = true
+			var (
+				toolCallID string
+				toolName   string
+				isErr      bool
+				resText    string
+			)
+			_ = jsoncodec.DecodeObject(line, func(key, val []byte, dt jsonparser.ValueType) error {
+				switch string(key) {
+				case "toolCallId", "tool_call_id":
+					if dt == jsonparser.String {
+						toolCallID, _ = jsoncodec.String(val, dt, &scratch)
+					}
+				case "toolName", "tool_name", "name", "tool":
+					if dt == jsonparser.String && toolName == "" {
+						toolName, _ = jsoncodec.String(val, dt, &scratch)
+					}
+				case "isError", "is_error":
+					if dt == jsonparser.Boolean {
+						isErr, _ = jsoncodec.Bool(val, dt)
+					}
+				case "result", "error":
+					if txt := extractPiToolResultText(val, dt); txt != "" {
+						if resText != "" {
+							resText += "\n" + txt
+						} else {
+							resText = txt
+						}
+					}
+				}
+				return nil
+			})
+			if toolCallID != "" {
+				seenToolIDs[toolCallID] = struct{}{}
+				if typ == "tool_execution_start" {
+					pendingToolIDs[toolCallID] = struct{}{}
+				} else if typ == "tool_execution_end" {
+					delete(pendingToolIDs, toolCallID)
+				}
+				if isTreeDBMCPToolName(toolName) {
+					seenTreeDBIDs[toolCallID] = struct{}{}
+					if typ == "tool_execution_end" && !isErr {
+						succeededTreeDBIDs[toolCallID] = struct{}{}
+						sawMCPOutageReport = false
+						sawStructuredOutageSummary = false
+					}
+				}
+			} else if typ == "tool_execution_start" {
+				anonToolExecCount++
+				anonPendingDelta++
+				if isTreeDBMCPToolName(toolName) {
+					anonTreeDBExecCount++
+				}
+			} else if typ == "tool_execution_end" {
+				if anonPendingDelta > 0 {
+					anonPendingDelta--
+				}
+				if !isErr && isTreeDBMCPToolName(toolName) {
+					anonTreeDBSuccessCount++
+					sawMCPOutageReport = false
+					sawStructuredOutageSummary = false
+				}
+			}
+			if typ == "tool_execution_end" && isErr {
+				if isTreeDBMCPToolName(toolName) {
+					treeDBToolErrorCount++
+					if firstTreeDBError == "" {
+						errMsg := strings.TrimSpace(resText)
+						if errMsg == "" {
+							errMsg = "treedb tool execution failed"
+						}
+						firstTreeDBError = errMsg
+					}
+				}
+				reason := detectPiMCPFailure(resText)
+				if reason == "" && isTreeDBMCPToolName(toolName) && (IsRetryableInfraError(errors.New(resText)) || claimsMCPUnavailable(resText)) {
+					reason = strings.TrimSpace(resText)
+				}
+				if reason != "" && tel.MCPFailureReason == "" {
+					tel.MCPFailureReason = reason
+				}
+			}
+		}
+	}
+
+	if !isPi {
+		return PiTelemetry{}, false, nil
+	}
+
+	if hasToolExecEvents {
+		tel.ToolCallCount = len(seenToolIDs) + anonToolExecCount
+		tel.TreeDBToolCallCount = len(seenTreeDBIDs) + anonTreeDBExecCount
+		tel.TreeDBToolSuccessCount = len(succeededTreeDBIDs) + anonTreeDBSuccessCount
+		tel.TreeDBToolErrorCount = treeDBToolErrorCount
+		tel.PendingToolCalls = len(pendingToolIDs) + anonPendingDelta
+		if tel.ToolCallCount < msgToolCallCount {
+			tel.ToolCallCount = msgToolCallCount
+		}
+		if tel.TreeDBToolCallCount < msgTreeDBToolCallCount {
+			tel.TreeDBToolCallCount = msgTreeDBToolCallCount
+		}
+	} else {
+		tel.ToolCallCount = msgToolCallCount
+		tel.TreeDBToolCallCount = msgTreeDBToolCallCount
+		// Attempted toolCall blocks without tool_execution_end(isError=false) are NOT proven successes.
+		tel.TreeDBToolSuccessCount = 0
+	}
+
+	if tel.MCPFailureReason != "" {
+		tel.ConfirmedFailure = true
+		return tel, true, fmt.Errorf("%w: pi MCP tool failed: %s", ErrRetryableRunner, truncateErrSnippet(tel.MCPFailureReason, 300))
+	}
+	if tel.TreeDBToolSuccessCount == 0 && treeDBToolErrorCount > 0 {
+		tel.ConfirmedFailure = true
+		return tel, true, fmt.Errorf("%w: %d treedb MCP tool call(s) failed with 0 successful calls", ErrRetryableRunner, treeDBToolErrorCount)
+	}
+	if treeDBToolErrorCount > 0 && sawStructuredOutageSummary {
+		tel.ConfirmedFailure = true
+		return tel, true, fmt.Errorf("%w: treedb MCP tool failure with outage summary: %s", ErrRetryableRunner, truncateErrSnippet(firstTreeDBError, 300))
+	}
+	if sawMCPOutageReport {
+		tel.ConfirmedFailure = true
+		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with no subsequent successful treedb tool call", ErrRetryableRunner)
+	}
+	if sawStructuredOutageSummary {
+		tel.ConfirmedFailure = true
+		return tel, true, fmt.Errorf("%w: pi summary reported MCP tools unavailable with no subsequent successful treedb tool call", ErrRetryableRunner)
+	}
+	if tel.TreeDBToolSuccessCount == 0 && textLooksUnstructuredMCPOutage(tel.LastAssistantText) {
+		tel.ConfirmedFailure = true
+		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with 0 successful treedb tool calls", ErrRetryableRunner)
+	}
+	if tel.StopReason == "error" || tel.StopReason == "aborted" {
+		tel.ConfirmedFailure = true
+		msg := tel.ErrorMessage
+		if msg == "" {
+			msg = fmt.Sprintf("pi stream stopped with reason %q", tel.StopReason)
+		}
+		return tel, true, fmt.Errorf("%w: %s", ErrRetryableRunner, truncateErrSnippet(msg, 300))
+	}
+	if tel.PendingToolCalls > 0 {
+		return tel, true, fmt.Errorf("%w: pi stream ended with %d pending tool call(s)", ErrRetryableRunner, tel.PendingToolCalls)
+	}
+	if tel.StopReason != "" && tel.StopReason != "stop" && tel.StopReason != "end_turn" {
+		return tel, true, fmt.Errorf("%w: pi stream ended with non-terminal stop reason %q", ErrRetryableRunner, tel.StopReason)
+	}
+	if strings.TrimSpace(tel.LastAssistantText) != "" &&
+		tel.LastAssistantTextStopReason != "" &&
+		tel.LastAssistantTextStopReason != "stop" &&
+		tel.LastAssistantTextStopReason != "end_turn" {
+		return tel, true, fmt.Errorf("%w: retained assistant output came from non-terminal turn %q", ErrRetryableRunner, tel.LastAssistantTextStopReason)
+	}
+	return tel, true, nil
+}
+
+// parsePiJSONOutput parses a complete Pi --mode json stream into a ReviewOutput.
+// Returns isPi=false when raw contains no Pi events.
+func parsePiJSONOutput(raw []byte) (ReviewOutput, PiTelemetry, bool, error) {
+	tel, isPi, err := parsePiJSONStream(raw)
+	if !isPi {
+		return ReviewOutput{}, PiTelemetry{}, false, nil
+	}
+	if err != nil {
+		return ReviewOutput{}, tel, true, err
+	}
+	if strings.TrimSpace(tel.LastAssistantText) == "" {
+		return ReviewOutput{}, tel, true, errors.New("pi stream contained no assistant text output")
+	}
+	extracted, ok := extractJSONObjectFromText([]byte(tel.LastAssistantText))
+	if !ok {
+		return ReviewOutput{}, tel, true, errors.New("pi assistant output contained no review JSON object")
+	}
+	out, err := decodeReviewPayload(extracted)
+	if err != nil {
+		return ReviewOutput{}, tel, true, err
+	}
+	if tel.TreeDBToolSuccessCount == 0 && claimsMCPUnavailable(out.Summary) {
+		return ReviewOutput{}, tel, true, fmt.Errorf("%w: pi summary reported MCP tools unavailable with 0 successful treedb tool calls", ErrRetryableRunner)
+	}
+	out.InputTokens = tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens
+	out.OutputTokens = tel.OutputTokens + tel.ReasoningTokens
+	out.DurationMs = tel.DurationMs
+	out.Model = tel.Model
+	out.RawOutput = string(bytes.TrimSpace(raw))
+	return out, tel, true, nil
+}
+
+func hasPiEventShape(line []byte, typ string) bool {
+	var hasMsgObj, hasRoleStr, hasToolKey, hasIsErrBool bool
+	_ = jsoncodec.DecodeObject(line, func(key, _ []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "message":
+			if dt == jsonparser.Object {
+				hasMsgObj = true
+			}
+		case "role":
+			if dt == jsonparser.String {
+				hasRoleStr = true
+			}
+		case "toolName", "tool_name", "toolCallId", "tool_call_id":
+			if dt == jsonparser.String {
+				hasToolKey = true
+			}
+		case "isError", "is_error":
+			if dt == jsonparser.Boolean {
+				hasIsErrBool = true
+			}
+		}
+		return nil
+	})
+	switch typ {
+	case "message_end":
+		return hasMsgObj || hasRoleStr
+	case "tool_execution_start":
+		return hasToolKey
+	case "tool_execution_end":
+		return hasToolKey || hasIsErrBool
+	default:
+		return false
+	}
+}
+
+// textHasUnstructuredMCPOutage checks claimsMCPUnavailable strictly on prose
+// outside any extracted review JSON object (ignoring structured JSON summaries
+// and finding bodies so a valid review mentioning "no MCP tools" after a
+// successful tool call never triggers a false outage).
+func textHasUnstructuredMCPOutage(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	if extracted, ok := extractJSONObjectFromText([]byte(trimmed)); ok {
+		prose := strings.TrimSpace(strings.Replace(trimmed, string(extracted), " ", 1))
+		return claimsMCPUnavailable(prose)
+	}
+	return claimsMCPUnavailable(trimmed)
+}
+
+func textHasStructuredOutageSummary(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	extracted, ok := extractJSONObjectFromText([]byte(trimmed))
+	if !ok {
+		return false
+	}
+	if out, err := decodeReviewPayload(extracted); err == nil {
+		return claimsMCPUnavailable(out.Summary)
+	}
+	var summary string
+	var scratch []byte
+	if jsoncodec.DecodeObject(extracted, func(k, v []byte, dt jsonparser.ValueType) error {
+		if string(k) == "summary" && dt == jsonparser.String {
+			summary, _ = jsoncodec.String(v, dt, &scratch)
+		}
+		return nil
+	}) == nil && strings.TrimSpace(summary) != "" {
+		return claimsMCPUnavailable(summary)
+	}
+	return false
+}
+
+// textLooksUnstructuredMCPOutage checks claimsMCPUnavailable on prose outside
+// extracted review JSON and on the decoded summary (never finding bodies).
+// Callers gate this on TreeDBToolSuccessCount == 0.
+func textLooksUnstructuredMCPOutage(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	if extracted, ok := extractJSONObjectFromText([]byte(trimmed)); ok {
+		prose := strings.TrimSpace(strings.Replace(trimmed, string(extracted), " ", 1))
+		if claimsMCPUnavailable(prose) {
+			return true
+		}
+		if out, err := decodeReviewPayload(extracted); err == nil {
+			return claimsMCPUnavailable(out.Summary)
+		}
+		var summary string
+		var scratch []byte
+		if jsoncodec.DecodeObject(extracted, func(k, v []byte, dt jsonparser.ValueType) error {
+			if string(k) == "summary" && dt == jsonparser.String {
+				summary, _ = jsoncodec.String(v, dt, &scratch)
+			}
+			return nil
+		}) == nil && strings.TrimSpace(summary) != "" {
+			return claimsMCPUnavailable(summary)
+		}
+		return false
+	}
+	return claimsMCPUnavailable(trimmed)
+}
+
+// extractPiStdoutOverflowError returns a retryable error when Pi stdout
+// exceeded the capture buffer limit (checked before both failure parsing and
+// deadline partial-output recovery).
+func extractPiStdoutOverflowError(truncated bool) error {
+	if !truncated {
+		return nil
+	}
+	return fmt.Errorf("%w: pi stdout exceeded %d byte capture limit", ErrRetryableRunner, maxRunnerStdoutBytes)
+}
+
+// extractPiStructuredFailure inspects stdout from a nonzero-exit Pi run and
+// returns its structured failure error (preserving ErrRetryableRunner) if any.
+func extractPiStructuredFailure(raw []byte) error {
+	_, isPi, err := parsePiJSONStream(raw)
+	if isPi && err != nil {
+		return err
+	}
+	return nil
+}
+
+// extractGracefulPiPartialOutput attempts to recover a valid review JSON object
+// emitted by a completed Pi assistant turn before a deadline timeout when no
+// MCP failures occurred and no tool calls remain unfinished.
+func extractGracefulPiPartialOutput(raw []byte, runCtxErr error) (ReviewOutput, bool) {
+	if !errors.Is(runCtxErr, context.DeadlineExceeded) {
+		return ReviewOutput{}, false
+	}
+	out, tel, isPi, err := parsePiJSONOutput(raw)
+	if !isPi || err != nil || tel.MCPFailureReason != "" || tel.TreeDBToolErrorCount > 0 || tel.PendingToolCalls > 0 {
+		return ReviewOutput{}, false
+	}
+	switch tel.StopReason {
+	case "stop", "end_turn":
+		if tel.LastAssistantTextStopReason != "stop" && tel.LastAssistantTextStopReason != "end_turn" {
+			return ReviewOutput{}, false
+		}
+		return out, true
+	default:
+		return ReviewOutput{}, false
+	}
+}
+
+func extractPiAssistantContent(val []byte, dt jsonparser.ValueType) (text string, toolCalls, treeDBCalls int) {
+	var scratch []byte
+	switch dt {
+	case jsonparser.String:
+		s, err := jsoncodec.String(val, dt, &scratch)
+		if err == nil {
+			return s, 0, 0
+		}
+	case jsonparser.Array:
+		var parts []string
+		_ = jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
+			if edt != jsonparser.Object {
+				return nil
+			}
+			var bType, bText, bName string
+			_ = jsoncodec.DecodeObject(elem, func(k, v []byte, vdt jsonparser.ValueType) error {
+				switch string(k) {
+				case "type":
+					if vdt == jsonparser.String {
+						bType, _ = jsoncodec.String(v, vdt, &scratch)
+					}
+				case "text":
+					if vdt == jsonparser.String {
+						bText, _ = jsoncodec.String(v, vdt, &scratch)
+					}
+				case "name":
+					if vdt == jsonparser.String {
+						bName, _ = jsoncodec.String(v, vdt, &scratch)
+					}
+				}
+				return nil
+			})
+			switch bType {
+			case "", "text":
+				if bText != "" {
+					parts = append(parts, bText)
+				}
+			case "toolCall", "tool_call":
+				toolCalls++
+				if isTreeDBMCPToolName(bName) {
+					treeDBCalls++
+				}
+			}
+			return nil
+		})
+		return strings.Join(parts, "\n"), toolCalls, treeDBCalls
+	}
+	return "", 0, 0
+}
+
+func extractPiToolResultText(val []byte, dt jsonparser.ValueType) string {
+	var scratch []byte
+	switch dt {
+	case jsonparser.String:
+		s, err := jsoncodec.String(val, dt, &scratch)
+		if err == nil {
+			return s
+		}
+	case jsonparser.Object:
+		var parts []string
+		_ = jsoncodec.DecodeObject(val, func(k, v []byte, vdt jsonparser.ValueType) error {
+			switch string(k) {
+			case "error", "message", "text":
+				if vdt == jsonparser.String {
+					if s, err := jsoncodec.String(v, vdt, &scratch); err == nil && s != "" {
+						parts = append(parts, s)
+					}
+				}
+			case "content":
+				txt, _, _ := extractPiAssistantContent(v, vdt)
+				if txt != "" {
+					parts = append(parts, txt)
+				}
+			}
+			return nil
+		})
+		return strings.Join(parts, "\n")
+	}
+	return ""
+}
+
+func decodePiUsageObject(data []byte) (input, output, cacheRead, cacheWrite, reasoning int64) {
+	_ = jsoncodec.DecodeObject(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		if dt != jsonparser.Number {
+			return nil
+		}
+		v, err := jsoncodec.Int64(val, dt)
+		if err != nil {
+			return nil
+		}
+		switch string(key) {
+		case "input", "input_tokens":
+			input = v
+		case "output", "output_tokens":
+			output = v
+		case "cacheRead", "cache_read", "cache_read_input_tokens":
+			cacheRead = v
+		case "cacheWrite", "cache_write", "cache_creation_input_tokens":
+			cacheWrite = v
+		case "reasoning", "reasoning_tokens":
+			reasoning = v
+		}
+		return nil
+	})
+	return input, output, cacheRead, cacheWrite, reasoning
+}
+
+var gitRetryableHTTPRe = regexp.MustCompile(`\bthe requested url returned error:\s*(?:429|500|502|503|504)\b`)
+
+// IsRetryableInfraError reports whether err represents a transient runner,
+// MCP, network, timeout, or missing-binary failure eligible for bounded retry.
+func IsRetryableInfraError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrRetryableRunner) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, exec.ErrNotFound) {
+		return true
+	}
+	var ghErr *GitHubAPIError
+	if errors.As(err, &ghErr) && ghErr.IsRateLimited {
+		return true
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr.Op == "fork/exec" && errors.Is(pathErr.Err, os.ErrNotExist) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	if gitRetryableHTTPRe.MatchString(low) {
+		return true
+	}
+	if strings.Contains(low, "fork/exec ") && strings.Contains(low, "no such file or directory") {
+		return true
+	}
+	for _, needle := range []string{
+		"retryable runner error",
+		"mcp tools unavailable",
+		"failed closed",
+		"clean git working tree",
+		"invalidated by an in-progress",
+		"http 503",
+		"503 service unavailable",
+		"status 503",
+		"http 500",
+		"500 internal server error",
+		"status 500",
+		"fetch failed",
+		"http 502",
+		"502 bad gateway",
+		"status 502",
+		"http 504",
+		"504 gateway timeout",
+		"status 504",
+		"http 429",
+		"rate limit",
+		"timed out",
+		"timeout",
+		"deadline exceeded",
+		"executable file not found",
+		"econnrefused",
+		"connection refused",
+		"econnreset",
+		"connection reset",
+		"epipe",
+		"broken pipe",
+		"ehostunreach",
+		"enetunreach",
+		"network is unreachable",
+		"etimedout",
+		"eai_again",
+		"unexpected eof",
+		"stream eof",
+		"socket hang up",
+		"transport closed",
+		"stream closed",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}

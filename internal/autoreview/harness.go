@@ -21,8 +21,8 @@ type harnessCommand struct {
 }
 
 // Harness adapts a CLI coding/review agent (agy, claude, codex, codex-alpha,
-// gemini, opencode, or custom command) to CLIRunner with isolated MCP wiring
-// and a scoped environment allowlist.
+// gemini, opencode, pi, or custom command) to CLIRunner with isolated MCP
+// wiring and a scoped environment allowlist.
 type Harness interface {
 	Name() string
 	AllowedEnvKeys() []string
@@ -36,6 +36,7 @@ var builtinHarnesses = map[string]Harness{
 	config.AutoReviewRunnerCodexAlpha: codexHarness{name: config.AutoReviewRunnerCodexAlpha, defaultBin: "npx", defaultPrefix: []string{"--yes", "@openai/codex@alpha", "--no-daemon"}},
 	config.AutoReviewRunnerGemini:     geminiHarness{},
 	config.AutoReviewRunnerOpenCode:   opencodeHarness{},
+	config.AutoReviewRunnerPi:         piHarness{},
 	config.AutoReviewRunnerCommand:    commandHarness{},
 }
 

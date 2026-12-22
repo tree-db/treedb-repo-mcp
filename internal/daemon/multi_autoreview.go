@@ -544,7 +544,7 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 				if m.autoReviewShouldSkipPoll(cand, cfg) {
 					continue
 				}
-				if mgr.Submit(cand) {
+				if res, _ := mgr.TrySubmitWithDisplayMode(cand, m.resolveBackgroundDisplayMode(cand, cfg)); res == autoreview.SubmitQueued {
 					submitted++
 				}
 			}
@@ -605,7 +605,7 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 				if m.autoReviewShouldSkipPoll(cand, cfg) {
 					continue
 				}
-				if mgr.Submit(cand) {
+				if res, _ := mgr.TrySubmitWithDisplayMode(cand, m.resolveBackgroundDisplayMode(cand, cfg)); res == autoreview.SubmitQueued {
 					submitted++
 				}
 			}
@@ -639,20 +639,26 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 		}
 		return autoreview.ReviewRecord{}, http.StatusBadGateway, err
 	}
-	mode := strings.ToLower(strings.TrimSpace(modeOverride))
+	explicitMode := strings.ToLower(strings.TrimSpace(modeOverride))
+	mode := explicitMode
 	if mode == "" {
 		mode = cfg.EffectiveMode()
 	}
 	recID := autoreview.ReviewRecordID(normRepo, prNumber, cand.HeadSHA)
 	if st := m.AutoReviewStore(); st != nil && recID != "" {
-		if existing, ok, gErr := st.Get(recID); gErr == nil && ok && m.autoReviewShouldSkipPoll(cand, cfg) {
-			return existing, http.StatusOK, nil
+		if existing, ok, gErr := st.Get(recID); gErr == nil && ok {
+			if m.autoReviewShouldSkipPoll(cand, cfg) {
+				return existing, http.StatusOK, nil
+			}
+			if explicitMode == "" && autoreview.IsRetryableFailedRecord(existing, time.Now().UTC()) && strings.TrimSpace(existing.Mode) != "" {
+				mode = autoreview.MoreRestrictiveReviewMode(mode, existing.Mode)
+			}
 		}
 	}
-	cand.Mode = mode
+	cand.Mode = explicitMode
 	cand.Force = true
 	statusLabel := "queued"
-	subRes, retainedMode := mgr.TrySubmit(cand)
+	subRes, retainedMode := mgr.TrySubmitWithDisplayMode(cand, mode)
 	switch subRes {
 	case autoreview.SubmitQueued:
 		statusLabel = "queued"
@@ -1024,6 +1030,19 @@ func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg co
 	return out, nil
 }
 
+func (m *MultiDaemon) resolveBackgroundDisplayMode(cand autoreview.PRCandidate, cfg config.AutoReviewConfig) string {
+	mode := cfg.EffectiveMode()
+	if st := m.AutoReviewStore(); st != nil {
+		recID := autoreview.ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
+		if existing, ok, err := st.Get(recID); err == nil && ok &&
+			autoreview.IsRetryableFailedRecord(existing, time.Now().UTC()) &&
+			strings.TrimSpace(existing.Mode) != "" {
+			return autoreview.MoreRestrictiveReviewMode(mode, existing.Mode)
+		}
+	}
+	return mode
+}
+
 func (m *MultiDaemon) autoReviewShouldSkipPoll(cand autoreview.PRCandidate, cfg config.AutoReviewConfig) bool {
 	st := m.AutoReviewStore()
 	if st == nil {
@@ -1058,8 +1077,9 @@ func (m *MultiDaemon) autoReviewShouldSkipPoll(cand autoreview.PRCandidate, cfg 
 		}
 		return true
 	case autoreview.StatusFailed:
-		// Allow stale-reclaimed failed records through to worker reconciliation.
-		if rec.StaleReclaimed {
+		// Allow stale-reclaimed failed records through to worker reconciliation,
+		// and allow due bounded infrastructure retries through to TryClaim.
+		if rec.StaleReclaimed || autoreview.IsRetryableFailedRecord(rec, time.Now().UTC()) {
 			return false
 		}
 		return true

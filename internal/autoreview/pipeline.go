@@ -625,6 +625,14 @@ func NewPassCLIRunner(base config.AutoReviewConfig, pass int, skillPrompt, mcpBa
 		Timeout:     timeout,
 		Logf:        logf,
 	}
+	if passCfg.Runner == baseRunner || passCfg.Runner == config.AutoReviewRunnerPi {
+		r.Provider = strings.TrimSpace(base.RunnerProvider)
+		r.Effort = strings.TrimSpace(base.RunnerEffort)
+		r.Extension = strings.TrimSpace(base.RunnerExtension)
+	}
+	if eff := strings.TrimSpace(passCfg.Effort); eff != "" {
+		r.Effort = eff
+	}
 	if passCfg.Runner == baseRunner {
 		r.Bin = strings.TrimSpace(base.RunnerBin)
 		r.PrefixArgs = append([]string(nil), base.RunnerPrefixArgs...)
@@ -752,7 +760,18 @@ func runRawCLIPrompt(ctx context.Context, r *CLIRunner, req ReviewRequest, promp
 	runErr := cmd.Run()
 	elapsedMs := time.Since(start).Milliseconds()
 
+	if kind == config.AutoReviewRunnerPi {
+		if ovErr := extractPiStdoutOverflowError(stdout.truncated); ovErr != nil {
+			return passInvokeResult{}, ovErr
+		}
+	}
+
 	if runErr != nil {
+		if kind == config.AutoReviewRunnerPi {
+			if structErr := extractPiStructuredFailure(stdout.buf.Bytes()); structErr != nil {
+				return passInvokeResult{}, fmt.Errorf("autoreview: pi runner failed: %w", structErr)
+			}
+		}
 		errText := strings.TrimSpace(stderr.String())
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			return passInvokeResult{}, fmt.Errorf("autoreview: %s runner timed out after %s: %w", kind, timeout, runCtx.Err())
@@ -763,7 +782,28 @@ func runRawCLIPrompt(ctx context.Context, r *CLIRunner, req ReviewRequest, promp
 		return passInvokeResult{}, fmt.Errorf("autoreview: %s runner failed: %w", kind, runErr)
 	}
 
-	res, err := extractRawRunnerEnvelope(stdout.buf.Bytes())
+	var res passInvokeResult
+	if kind == config.AutoReviewRunnerPi {
+		tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes())
+		if !isPi {
+			return passInvokeResult{}, fmt.Errorf("autoreview: parse %s runner output: stream contained no Pi events", kind)
+		}
+		if piErr != nil {
+			return passInvokeResult{}, fmt.Errorf("autoreview: parse %s runner output: %w", kind, piErr)
+		}
+		if strings.TrimSpace(tel.LastAssistantText) == "" {
+			return passInvokeResult{}, fmt.Errorf("autoreview: parse %s runner output: pi stream contained no assistant text output", kind)
+		}
+		res = passInvokeResult{
+			rawText:      strings.TrimSpace(tel.LastAssistantText),
+			inputTokens:  tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens,
+			outputTokens: tel.OutputTokens + tel.ReasoningTokens,
+			durationMs:   tel.DurationMs,
+			model:        tel.Model,
+		}
+	} else {
+		res, err = extractRawRunnerEnvelope(stdout.buf.Bytes())
+	}
 	if err != nil {
 		return passInvokeResult{}, fmt.Errorf("autoreview: parse %s runner output: %w", kind, err)
 	}
@@ -783,6 +823,24 @@ func extractRawRunnerEnvelope(raw []byte) (passInvokeResult, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return passInvokeResult{}, errors.New("empty runner output")
+	}
+
+	if !hasGenericResultEnvelope(trimmed) {
+		if tel, isPi, err := parsePiJSONStream(trimmed); isPi {
+			if err != nil {
+				return passInvokeResult{}, err
+			}
+			if strings.TrimSpace(tel.LastAssistantText) == "" {
+				return passInvokeResult{}, errors.New("pi stream contained no assistant text output")
+			}
+			return passInvokeResult{
+				rawText:      strings.TrimSpace(tel.LastAssistantText),
+				inputTokens:  tel.InputTokens + tel.CacheReadTokens + tel.CacheWriteTokens,
+				outputTokens: tel.OutputTokens + tel.ReasoningTokens,
+				durationMs:   tel.DurationMs,
+				model:        tel.Model,
+			}, nil
+		}
 	}
 
 	if jsoncodec.Valid(trimmed) && trimmed[0] == '{' {

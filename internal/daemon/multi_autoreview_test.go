@@ -242,3 +242,219 @@ func TestMultiDaemon_DoGitHubGET_ETagConditional304(t *testing.T) {
 		t.Fatalf("expected 1 conditional 304 hit, got %d", sawIfNoneMatch.Load())
 	}
 }
+
+func TestMultiDaemon_AutoReviewShouldSkipPoll_InfraRetryBackoff(t *testing.T) {
+	st, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	md := &MultiDaemon{autoReviewStore: st}
+	cfg := config.AutoReviewConfig{Enabled: true, Allowlist: []string{"tree-db/*"}}
+	headSHA := strings.Repeat("a", 40)
+	baseSHA := strings.Repeat("b", 40)
+	cand := autoreview.PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 99,
+		BaseSHA:  baseSHA,
+		HeadSHA:  headSHA,
+	}
+
+	outcome, err := st.TryClaim(cand.Repo, cand.PRNumber, cand.HeadSHA, autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeShadow,
+		Runner:  config.AutoReviewRunnerPi,
+	})
+	if err != nil || !outcome.Claimed {
+		t.Fatalf("TryClaim: claimed=%v err=%v", outcome.Claimed, err)
+	}
+
+	// Future RetryAfter must be skipped by daemon admission check.
+	if _, err := st.MarkResult(outcome.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Error:      "autoreview: retryable runner error: opaque disconnect",
+		RetryCount: 1,
+		RetryAfter: time.Now().UTC().Add(10 * time.Minute).Unix(),
+	}); err != nil {
+		t.Fatalf("MarkResult future: %v", err)
+	}
+	if !md.autoReviewShouldSkipPoll(cand, cfg) {
+		t.Fatal("expected autoReviewShouldSkipPoll=true before RetryAfter expires")
+	}
+
+	// Elapsed RetryAfter must be admitted for retry.
+	if _, err := st.MarkResult(outcome.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Error:      "autoreview: retryable runner error: opaque disconnect",
+		RetryCount: 1,
+		RetryAfter: time.Now().UTC().Add(-5 * time.Second).Unix(),
+	}); err != nil {
+		t.Fatalf("MarkResult due: %v", err)
+	}
+	if md.autoReviewShouldSkipPoll(cand, cfg) {
+		t.Fatal("expected autoReviewShouldSkipPoll=false once RetryAfter has elapsed")
+	}
+
+	// Terminal failed record (RetryAfter == 0) must stay skipped.
+	if _, err := st.MarkResult(outcome.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Error:      "exhausted",
+		RetryCount: 3,
+		RetryAfter: 0,
+	}); err != nil {
+		t.Fatalf("MarkResult terminal: %v", err)
+	}
+	if !md.autoReviewShouldSkipPoll(cand, cfg) {
+		t.Fatal("expected autoReviewShouldSkipPoll=true for terminal exhausted failure")
+	}
+}
+
+func TestMultiDaemon_TriggerAutoReview_OmitsDefaultModeOverride(t *testing.T) {
+	st, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	baseSHA := strings.Repeat("1", 40)
+	headSHA := strings.Repeat("2", 40)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"title":"t","body":"b","html_url":"https://github.com/tree-db/demo/pull/77","state":"open","draft":false,"user":{"login":"dev","type":"User"},"base":{"sha":%q},"head":{"sha":%q}}`, baseSHA, headSHA)
+	}))
+	defer srv.Close()
+
+	cfg := config.AutoReviewConfig{
+		Enabled:   true,
+		Mode:      config.AutoReviewModeComment,
+		Allowlist: []string{"tree-db/*"},
+	}
+	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
+		Store:           st,
+		Config:          cfg,
+		RepoDirResolver: func(context.Context, string) (string, error) { return "", nil },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	md := &MultiDaemon{
+		regConfig:            config.RegistryConfig{AutoReview: &cfg},
+		autoReviewStore:      st,
+		autoReviewMgr:        mgr,
+		autoReviewAPIBase:    srv.URL,
+		autoReviewHTTPClient: srv.Client(),
+	}
+
+	// Pre-seed a due failed dry_run record.
+	outcome, err := st.TryClaim("tree-db/demo", 77, headSHA, autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeDryRun,
+		Runner:  config.AutoReviewRunnerPi,
+	})
+	if err != nil || !outcome.Claimed {
+		t.Fatalf("TryClaim: claimed=%v err=%v", outcome.Claimed, err)
+	}
+	if _, err := st.MarkResult(outcome.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Mode:       config.AutoReviewModeDryRun,
+		Error:      "autoreview: retryable runner error: transient",
+		RetryCount: 1,
+		RetryAfter: time.Now().UTC().Add(-5 * time.Second).Unix(),
+	}); err != nil {
+		t.Fatalf("MarkResult: %v", err)
+	}
+
+	// Trigger without modeOverride -> response reports the effective retry mode (dry_run),
+	// and stored record retains dry_run.
+	queuedRec, statusCode, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 77, "")
+	if err != nil || statusCode != http.StatusAccepted {
+		t.Fatalf("TriggerAutoReview: status=%d err=%v", statusCode, err)
+	}
+	if queuedRec.Mode != config.AutoReviewModeDryRun {
+		t.Fatalf("expected queued response mode=dry_run, got %q", queuedRec.Mode)
+	}
+	dupRec, dupStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 77, "")
+	if err != nil || dupStatus != http.StatusAccepted || dupRec.Mode != config.AutoReviewModeDryRun {
+		t.Fatalf("expected duplicate response mode=dry_run status=202, got status=%d mode=%q err=%v", dupStatus, dupRec.Mode, err)
+	}
+	dupExplicit, dupExplicitStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 77, config.AutoReviewModeComment)
+	if err != nil || dupExplicitStatus != http.StatusAccepted || dupExplicit.Mode != config.AutoReviewModeDryRun {
+		t.Fatalf("expected implicit-first retained mode=dry_run on explicit dup, got status=%d mode=%q err=%v", dupExplicitStatus, dupExplicit.Mode, err)
+	}
+
+	// Explicit-first comment trigger on a due dry_run failure retains "comment" for subsequent implicit duplicates.
+	headSHA2 := strings.Repeat("3", 40)
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"title":"t","body":"b","html_url":"https://github.com/tree-db/demo/pull/78","state":"open","draft":false,"user":{"login":"dev","type":"User"},"base":{"sha":%q},"head":{"sha":%q}}`, baseSHA, headSHA2)
+	}))
+	defer srv2.Close()
+	md.autoReviewAPIBase = srv2.URL
+	outcome2, err := st.TryClaim("tree-db/demo", 78, headSHA2, autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeDryRun,
+		Runner:  config.AutoReviewRunnerPi,
+	})
+	if err != nil || !outcome2.Claimed {
+		t.Fatalf("TryClaim #78: claimed=%v err=%v", outcome2.Claimed, err)
+	}
+	if _, err := st.MarkResult(outcome2.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Mode:       config.AutoReviewModeDryRun,
+		Error:      "autoreview: retryable runner error: transient",
+		RetryCount: 1,
+		RetryAfter: time.Now().UTC().Add(-5 * time.Second).Unix(),
+	}); err != nil {
+		t.Fatalf("MarkResult #78: %v", err)
+	}
+	expRec, expStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 78, config.AutoReviewModeComment)
+	if err != nil || expStatus != http.StatusAccepted || expRec.Mode != config.AutoReviewModeComment {
+		t.Fatalf("expected explicit-first queued mode=comment status=202, got status=%d mode=%q err=%v", expStatus, expRec.Mode, err)
+	}
+	impDupRec, impDupStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 78, "")
+	if err != nil || impDupStatus != http.StatusAccepted || impDupRec.Mode != config.AutoReviewModeComment {
+		t.Fatalf("expected explicit-first retained mode=comment on implicit dup, got status=%d mode=%q err=%v", impDupStatus, impDupRec.Mode, err)
+	}
+	got, found, err := st.Get(outcome.Record.ID)
+	if err != nil || !found || got.Mode != config.AutoReviewModeDryRun {
+		t.Fatalf("expected stored record to retain mode=dry_run, found=%v rec=%+v err=%v", found, got, err)
+	}
+
+	// Background-first submission of a due dry_run failure under comment-mode config
+	// must record dry_run as the retained display mode for subsequent duplicate triggers.
+	headSHA3 := strings.Repeat("4", 40)
+	srv3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"title":"t","body":"b","html_url":"https://github.com/tree-db/demo/pull/79","state":"open","draft":false,"user":{"login":"dev","type":"User"},"base":{"sha":%q},"head":{"sha":%q}}`, baseSHA, headSHA3)
+	}))
+	defer srv3.Close()
+	md.autoReviewAPIBase = srv3.URL
+	cand3 := autoreview.PRCandidate{Repo: "tree-db/demo", PRNumber: 79, BaseSHA: baseSHA, HeadSHA: headSHA3}
+	outcome3, err := st.TryClaim(cand3.Repo, cand3.PRNumber, cand3.HeadSHA, autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeDryRun,
+		Runner:  config.AutoReviewRunnerPi,
+	})
+	if err != nil || !outcome3.Claimed {
+		t.Fatalf("TryClaim #79: claimed=%v err=%v", outcome3.Claimed, err)
+	}
+	if _, err := st.MarkResult(outcome3.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Mode:       config.AutoReviewModeDryRun,
+		Error:      "autoreview: retryable runner error: transient",
+		RetryCount: 1,
+		RetryAfter: time.Now().UTC().Add(-5 * time.Second).Unix(),
+	}); err != nil {
+		t.Fatalf("MarkResult #79: %v", err)
+	}
+	if res, _ := mgr.TrySubmitWithDisplayMode(cand3, md.resolveBackgroundDisplayMode(cand3, cfg)); res != autoreview.SubmitQueued {
+		t.Fatalf("expected background submit queued, got %q", res)
+	}
+	bgDupRec, bgDupStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 79, config.AutoReviewModeComment)
+	if err != nil || bgDupStatus != http.StatusAccepted || bgDupRec.Mode != config.AutoReviewModeDryRun {
+		t.Fatalf("expected background-first retained mode=dry_run on dup trigger, got status=%d mode=%q err=%v", bgDupStatus, bgDupRec.Mode, err)
+	}
+}

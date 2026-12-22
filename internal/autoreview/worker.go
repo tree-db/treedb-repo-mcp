@@ -65,6 +65,7 @@ type ManagerConfig struct {
 
 type pendingReleaseEntry struct {
 	record    ReviewRecord
+	restore   *ReviewRecord
 	flushOnly bool
 }
 
@@ -195,16 +196,20 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		}
 	} else if runner == nil {
 		runner = &CLIRunner{
-			Runner:      cfg.Config.EffectiveRunner(),
-			Bin:         strings.TrimSpace(cfg.Config.RunnerBin),
-			PrefixArgs:  append([]string(nil), cfg.Config.RunnerPrefixArgs...),
-			Model:       strings.TrimSpace(cfg.Config.RunnerModel),
-			Args:        append([]string(nil), cfg.Config.RunnerArgs...),
-			MCPBaseURL:  strings.TrimSpace(cfg.MCPBaseURL),
-			MCPProfile:  cfg.Config.EffectiveMCPProfile(),
-			SkillPrompt: cfg.SkillPrompt,
-			Timeout:     timeout,
-			Logf:        cfg.Logf,
+			Runner:            cfg.Config.EffectiveRunner(),
+			Bin:               strings.TrimSpace(cfg.Config.RunnerBin),
+			PrefixArgs:        append([]string(nil), cfg.Config.RunnerPrefixArgs...),
+			Provider:          strings.TrimSpace(cfg.Config.RunnerProvider),
+			Model:             strings.TrimSpace(cfg.Config.RunnerModel),
+			Effort:            strings.TrimSpace(cfg.Config.RunnerEffort),
+			Extension:         strings.TrimSpace(cfg.Config.RunnerExtension),
+			MaxFollowupRounds: cfg.Config.MaxFollowupRounds,
+			Args:              append([]string(nil), cfg.Config.RunnerArgs...),
+			MCPBaseURL:        strings.TrimSpace(cfg.MCPBaseURL),
+			MCPProfile:        cfg.Config.EffectiveMCPProfile(),
+			SkillPrompt:       cfg.SkillPrompt,
+			Timeout:           timeout,
+			Logf:              cfg.Logf,
 		}
 	}
 
@@ -484,6 +489,13 @@ const (
 // fresh enqueues from duplicates (returning the retained mode), queue exhaustion,
 // closed manager, or invalid inputs.
 func (m *Manager) TrySubmit(cand PRCandidate) (SubmitResult, string) {
+	return m.TrySubmitWithDisplayMode(cand, "")
+}
+
+// TrySubmitWithDisplayMode behaves like TrySubmit while recording displayMode
+// (if non-empty) as the retained effective mode returned to duplicate callers.
+// cand.Mode itself is preserved unchanged for RunOnce.
+func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string) (SubmitResult, string) {
 	if m == nil {
 		return SubmitClosed, ""
 	}
@@ -492,7 +504,10 @@ func (m *Manager) TrySubmit(cand PRCandidate) (SubmitResult, string) {
 		return SubmitInvalid, ""
 	}
 	recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
-	effMode := strings.ToLower(strings.TrimSpace(cand.Mode))
+	effMode := strings.ToLower(strings.TrimSpace(displayMode))
+	if effMode == "" {
+		effMode = strings.ToLower(strings.TrimSpace(cand.Mode))
+	}
 	if effMode == "" {
 		effMode = m.cfg.EffectiveMode()
 	}
@@ -611,10 +626,12 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	}
 
 	mode := m.cfg.EffectiveMode()
+	hasExplicitMode := false
 	if ovMode := strings.ToLower(strings.TrimSpace(cand.Mode)); ovMode != "" {
 		switch ovMode {
 		case config.AutoReviewModeDryRun, config.AutoReviewModeShadow, config.AutoReviewModeComment:
 			mode = ovMode
+			hasExplicitMode = true
 		default:
 			return ReviewRecord{}, fmt.Errorf("autoreview: invalid mode override %q", cand.Mode)
 		}
@@ -649,6 +666,14 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 				return existing, nil
 			}
 			isExistingStaleRunning = true
+		} else if IsRetryableFailedRecord(existing, m.store.now()) {
+			// On automatic retries, pick the more restrictive of the persisted and
+			// currently configured modes so dry_run/shadow never promotes to comment
+			// and comment never overrides a subsequent downgrade to shadow/dry_run.
+			if !hasExplicitMode && strings.TrimSpace(existing.Mode) != "" {
+				mode = MoreRestrictiveReviewMode(mode, existing.Mode)
+			}
+			// Fall through to preflight marker check and TryClaim(AllowRetryFailed: true).
 		} else {
 			if existing.Status == StatusFailed && existing.StaleReclaimed && mode == config.AutoReviewModeComment {
 				posted, pErr := m.poster.HasPostedReview(ctx, normRepo, cand.PRNumber, headNorm)
@@ -688,14 +713,15 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	}
 
 	outcome, err := m.store.TryClaim(normRepo, cand.PRNumber, headNorm, ClaimOptions{
-		BaseSHA:  baseNorm,
-		PRTitle:  cand.PRTitle,
-		PRAuthor: cand.PRAuthor,
-		PRURL:    cand.PRURL,
-		Mode:     mode,
-		Runner:   runnerName,
-		Model:    modelName,
-		Timeout:  leaseTimeout,
+		BaseSHA:          baseNorm,
+		PRTitle:          cand.PRTitle,
+		PRAuthor:         cand.PRAuthor,
+		PRURL:            cand.PRURL,
+		Mode:             mode,
+		Runner:           runnerName,
+		Model:            modelName,
+		Timeout:          leaseTimeout,
+		AllowRetryFailed: true,
 	})
 	if err != nil {
 		return ReviewRecord{}, err
@@ -725,9 +751,14 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		return outcome.Record, nil
 	}
 
+	if outcome.PreviousFailed != nil && !hasExplicitMode && strings.TrimSpace(outcome.PreviousFailed.Mode) != "" {
+		// Re-sync mode in case another caller/race reclaimed between pre-read and TryClaim.
+		mode = MoreRestrictiveReviewMode(mode, outcome.PreviousFailed.Mode)
+	}
+
 	releaseCanceledClaim := func(cErr error) (ReviewRecord, error) {
-		if deleted, relErr := releaseRunningClaim(m.store, outcome.Record); relErr != nil {
-			m.recordPendingRelease(outcome.Record, deleted)
+		if acted, relErr := releaseOrRestoreRunningClaim(m.store, outcome.Record, outcome.PreviousFailed); relErr != nil {
+			m.recordPendingRelease(outcome.Record, outcome.PreviousFailed, acted)
 			return ReviewRecord{}, errors.Join(cErr, fmt.Errorf("autoreview: release canceled claim %s: %w", outcome.Record.ID, relErr))
 		}
 		return ReviewRecord{}, cErr
@@ -777,6 +808,16 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		if mdl == "" {
 			mdl = modelName
 		}
+		retryCount := outcome.Record.RetryCount
+		var retryAfter int64
+		if IsRetryableInfraError(stepErr) && retryCount < maxInfraRetries {
+			retryCount++
+			retryAfter = m.store.now().Add(infraRetryBackoff(retryCount)).Unix()
+			var ghErr *GitHubAPIError
+			if errors.As(stepErr, &ghErr) && ghErr.IsRateLimited && !ghErr.RateLimitReset.IsZero() && ghErr.RateLimitReset.Unix() > retryAfter {
+				retryAfter = ghErr.RateLimitReset.Unix()
+			}
+		}
 		rec, mErr := m.store.MarkResult(recID, ResultUpdate{
 			Status:         StatusFailed,
 			Mode:           mode,
@@ -790,6 +831,8 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 			OutputTokens:   out.OutputTokens,
 			DurationMs:     durMs,
 			Error:          stepErr.Error(),
+			RetryCount:     retryCount,
+			RetryAfter:     retryAfter,
 		})
 		if mErr != nil {
 			return outcome.Record, fmt.Errorf("%w (also failed to persist failure state: %v)", stepErr, mErr)
@@ -1016,7 +1059,59 @@ const (
 	minClaimLeaseTimeout      = 150 * time.Millisecond
 	maxClaimHeartbeatInterval = 30 * time.Second
 	maxPendingReleaseEntries  = 64
+	maxInfraRetries           = 3
 )
+
+func infraRetryBackoff(attempt int) time.Duration {
+	switch attempt {
+	case 1:
+		return 30 * time.Second
+	case 2:
+		return 2 * time.Minute
+	default:
+		return 10 * time.Minute
+	}
+}
+
+func reviewModeRank(mode string) int {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case config.AutoReviewModeDryRun:
+		return 0
+	case config.AutoReviewModeShadow:
+		return 1
+	case config.AutoReviewModeComment:
+		return 2
+	default:
+		return 0
+	}
+}
+
+// MoreRestrictiveReviewMode returns the more restrictive of review modes a and b
+// (dry_run < shadow < comment).
+func MoreRestrictiveReviewMode(a, b string) string {
+	normA := strings.ToLower(strings.TrimSpace(a))
+	normB := strings.ToLower(strings.TrimSpace(b))
+	if normA == "" {
+		return normB
+	}
+	if normB == "" {
+		return normA
+	}
+	if reviewModeRank(normB) < reviewModeRank(normA) {
+		return normB
+	}
+	return normA
+}
+
+// IsRetryableFailedRecord reports whether rec is a persisted retryable failed
+// review whose backoff window has elapsed and retry budget remains available.
+func IsRetryableFailedRecord(rec ReviewRecord, now time.Time) bool {
+	return rec.Status == StatusFailed &&
+		!rec.StaleReclaimed &&
+		rec.RetryCount <= maxInfraRetries &&
+		rec.RetryAfter > 0 &&
+		now.Unix() >= rec.RetryAfter
+}
 
 type reviewV2Runner interface {
 	ReviewV2(ctx context.Context, req ReviewRequest) (ReviewReportV2, ReviewOutput, error)
@@ -1041,7 +1136,7 @@ func claimLeasePolicy(runTimeout time.Duration) (leaseTimeout, heartbeatInterval
 	return leaseTimeout, heartbeatInterval
 }
 
-func (m *Manager) recordPendingRelease(claimed ReviewRecord, flushOnly bool) {
+func (m *Manager) recordPendingRelease(claimed ReviewRecord, restore *ReviewRecord, flushOnly bool) {
 	if m == nil || claimed.ID == "" {
 		return
 	}
@@ -1053,7 +1148,7 @@ func (m *Manager) recordPendingRelease(claimed ReviewRecord, flushOnly bool) {
 			break
 		}
 	}
-	m.pendingReleases[claimed.ID] = pendingReleaseEntry{record: claimed, flushOnly: flushOnly}
+	m.pendingReleases[claimed.ID] = pendingReleaseEntry{record: claimed, restore: restore, flushOnly: flushOnly}
 }
 
 func (m *Manager) retryPendingRelease(recKey string) error {
@@ -1070,8 +1165,8 @@ func (m *Manager) retryPendingRelease(recKey string) error {
 		if err := flushReleasedClaim(m.store, recKey); err != nil {
 			return fmt.Errorf("autoreview: retry flush of canceled claim %s: %w", recKey, err)
 		}
-	} else if deleted, err := releaseRunningClaim(m.store, pending.record); err != nil {
-		if deleted {
+	} else if acted, err := releaseOrRestoreRunningClaim(m.store, pending.record, pending.restore); err != nil {
+		if acted {
 			m.mu.Lock()
 			if cur, exists := m.pendingReleases[recKey]; exists && cur.record.CreatedAtISO == pending.record.CreatedAtISO {
 				cur.flushOnly = true
@@ -1265,6 +1360,13 @@ func flushReleasedClaim(s *Store, recKey string) error {
 // belongs to claimed (matching StatusRunning + CreatedAtISO). Returns whether
 // the record was deleted in-store plus any read/decode/delete/flush/closed error.
 func releaseRunningClaim(s *Store, claimed ReviewRecord) (bool, error) {
+	return releaseOrRestoreRunningClaim(s, claimed, nil)
+}
+
+// releaseOrRestoreRunningClaim deletes claimed when restore is nil, or restores
+// *restore (preserving retry count, backoff, mode, and error) when releasing a
+// canceled reclaimed retry attempt.
+func releaseOrRestoreRunningClaim(s *Store, claimed ReviewRecord, restore *ReviewRecord) (bool, error) {
 	if s == nil {
 		return false, ErrStoreClosed
 	}
@@ -1275,8 +1377,8 @@ func releaseRunningClaim(s *Store, claimed ReviewRecord) (bool, error) {
 	defer s.closeMu.RUnlock()
 
 	var (
-		deleted bool
-		opErr   error
+		acted bool
+		opErr error
 	)
 	func() {
 		unlock := s.lockWriteHoldingClose()
@@ -1301,19 +1403,31 @@ func releaseRunningClaim(s *Store, claimed ReviewRecord) (bool, error) {
 		if cur.Status != StatusRunning || cur.CreatedAtISO != claimed.CreatedAtISO {
 			return
 		}
-		if dErr := deleteDocumentWithRetry(s.reviewsCol, []byte(claimed.ID)); dErr != nil {
-			opErr = fmt.Errorf("autoreview: delete claim %q for release: %w", claimed.ID, dErr)
-			return
+		if restore != nil {
+			payload, mErr := jsoncodec.Marshal(*restore)
+			if mErr != nil {
+				opErr = fmt.Errorf("autoreview: encode restored claim %q: %w", claimed.ID, mErr)
+				return
+			}
+			if uErr := upsertJSONWithRetry(s.reviewsCol, []byte(claimed.ID), payload); uErr != nil {
+				opErr = fmt.Errorf("autoreview: restore claim %q for release: %w", claimed.ID, uErr)
+				return
+			}
+		} else {
+			if dErr := deleteDocumentWithRetry(s.reviewsCol, []byte(claimed.ID)); dErr != nil {
+				opErr = fmt.Errorf("autoreview: delete claim %q for release: %w", claimed.ID, dErr)
+				return
+			}
 		}
-		deleted = true
+		acted = true
 	}()
 	if opErr != nil {
 		return false, opErr
 	}
-	if deleted {
+	if acted {
 		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
 			return true, fmt.Errorf("autoreview: flush released claim %q: %w", claimed.ID, fErr)
 		}
 	}
-	return deleted, nil
+	return acted, nil
 }
