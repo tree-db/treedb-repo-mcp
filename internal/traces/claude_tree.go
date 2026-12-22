@@ -163,9 +163,7 @@ func mergeClaudePairs(nodes []*SpanNode, events []claudeEvent, members []int, re
 		n := nodes[i]
 		n.MergedSpanIDs = []string{nodes[first].Span.SpanID}
 		if ev.name == claudeHookComplete {
-			n.Span.DurationMs = (n.Span.StartNs - nodes[first].Span.StartNs) / int64(time.Millisecond)
-		}
-		if ev.name == claudeHookComplete || n.Span.DurationMs <= 0 {
+			n.Span.DurationMs = ceilMs(n.Span.StartNs - nodes[first].Span.StartNs)
 			n.Span.StartNs = nodes[first].Span.StartNs
 		}
 		if !redacted {
@@ -230,6 +228,11 @@ func claudeViewNode(traceID, key, name string, children []*SpanNode) *SpanNode {
 		end = max(end, c.Span.StartNs+c.Span.DurationMs*int64(time.Millisecond))
 	}
 	n.Span.StartNs = start
-	n.Span.DurationMs = (end - start) / int64(time.Millisecond)
+	n.Span.DurationMs = ceilMs(end - start)
 	return n
+}
+
+// ceilMs rounds up, so that zooming to a parent shows its last child too.
+func ceilMs(ns int64) int64 {
+	return (ns + int64(time.Millisecond) - 1) / int64(time.Millisecond)
 }

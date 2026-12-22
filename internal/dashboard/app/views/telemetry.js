@@ -1580,7 +1580,8 @@ function renderTracesTab(ctx) {
       ),
   ));
 
-  ctx.ui.setSearchSummary(traces.length, Number(st.tracesData?.total_traces ?? traces.length), 'traces');
+  const total = Number(st.tracesData?.total_traces ?? traces.length);
+  ctx.ui.setSearchSummary(traces.length, st.tracesData?.total_partial ? `${total}+` : total, 'traces');
   clearAndAppend(st.bodyEl, nodes);
 }
 

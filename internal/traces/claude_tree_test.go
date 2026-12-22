@@ -245,9 +245,30 @@ func TestGetTraceTurns_KeepsUnusualPairs(t *testing.T) {
 		t.Fatal(err)
 	}
 	tree, found, err := ts.GetTraceTurns(ctx, "sess-1", nil)
-	want := "Turn 1[early r1 r2 d3 Hooks (1)[hook-end]] Session events[broken]"
+	want := "Turn 1[early d3 r1 r2 Hooks (1)[hook-end]] Session events[broken]"
 	if got := outline(mustTree(t, tree, found, err).Roots); got != want {
 		t.Fatalf("shape\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestGetTraceTurns_KeepsLastEventInside(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+	at := func(event string) map[string]string {
+		return map[string]string{"event.name": event, "prompt.id": "p", "tool_use_id": "call"}
+	}
+	last := claudeLog("result", 12, at("tool_result"), func(sp *SpanRecord) { sp.StartNs += 1500 * int64(time.Microsecond) })
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{claudeLog("prompt", 10, at("user_prompt"), nil), claudeLog("decision", 11, at("tool_decision"), nil), last}); err != nil {
+		t.Fatal(err)
+	}
+	tree, found, err := ts.GetTraceTurns(ctx, "sess-1", nil)
+	turn := mustTree(t, tree, found, err).Roots[0]
+	result := turn.Children[len(turn.Children)-1]
+	if result.Span.StartNs != last.StartNs || len(result.MergedSpanIDs) != 1 {
+		t.Errorf("a result without a duration must stay at its own time: %+v", result)
+	}
+	if end := turn.Span.StartNs + turn.Span.DurationMs*int64(time.Millisecond); end < last.StartNs || tree.EndNs < last.StartNs {
+		t.Errorf("turn ends at %d, trace at %d, before the last event at %d", end, tree.EndNs, last.StartNs)
 	}
 }
 
