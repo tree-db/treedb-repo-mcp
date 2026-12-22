@@ -82,17 +82,21 @@ func TestCompactReachArena_MatchesStreamingExact(t *testing.T) {
 	// Verify Turkish dotted-I fold-equivalence edge case ("pkg.İ" vs "pkg.i"
 	// share ToLower output "pkg.i" in Go/Unicode lowercasing, or differ under
 	// strings.EqualFold): capped reach must match streaming exactly.
+	// Also verify whitespace-padded unqualified frontier symbols (" Padded ")
+	// match streaming's nativeBareSymbolName normalization.
 	foldEdges := []NativeCodeGraphEdge{
 		mk("CallerDot", "f.CallerDot", "func", "i", "pkg.İ", "pkg/a_fold.go", 1, false, "pkg.İ()"),
 		mk("CallerPlain", "f.CallerPlain", "func", "i", "pkg.i", "pkg/z_fold.go", 2, false, "pkg.i()"),
 		mk("FoldEntry", "pkg.i", "func", "helper", "pkg.helper", "pkg/z_fold.go", 3, false, "pkg.helper()"),
+		mk("PaddedHop1", " Padded ", "func", "padseed", "padseed", "pkg/pad.go", 10, false, "padseed()"),
+		mk("PaddedHop2", "padtop", "func", "padded", "padded", "pkg/pad.go", 20, false, "padded()"),
 	}
 	updates[EncodeParentID("pkg/fold.go")] = foldEdges
 	if err := st.ReplaceFileCodeGraphEdgesBatch(updates, nil, nil); err != nil {
 		t.Fatalf("ReplaceFileCodeGraphEdgesBatch: %v", err)
 	}
 
-	probeSyms := []string{"target", "mida", "midb", "top", "sym~1", "ωtarget", "hub", "usehubexact", "helper", "i"}
+	probeSyms := []string{"target", "mida", "midb", "top", "sym~1", "ωtarget", "hub", "usehubexact", "helper", "i", "padseed"}
 	// Ensure the default budget actually exercises the arena path and budget=1
 	// exercises the streaming fallback without exceeding the budget.
 	st.codeGraphMu.RLock()

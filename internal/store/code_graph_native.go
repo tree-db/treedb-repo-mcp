@@ -2900,20 +2900,26 @@ func (s *Store) scanCompactReachArenaLocked(ctx context.Context, budget int64) (
 // sorts each reverse-edge partition by (pathRank, line), and builds the callee
 // lookup map. It runs outside codeGraphMu so writers are never blocked.
 func (a *compactReachArena) finalize(budget int64) bool {
-	// Drop interning hash maps immediately to reclaim transient memory
-	// before allocating ranking scratch and building reach records.
+	nPaths := len(a.pathPool.spans)
+	var calleeNameBytes int64
+	for i := range a.callees {
+		calleeNameBytes += int64(a.strPool.spans[a.callees[i].calleeStrID].len)
+	}
+	// Check BEFORE dropping interning maps (GC may not have reclaimed them yet)
+	// and include buildAll's calleeByStr map + bareIdxCache lookup scratch.
+	rankScratch := int64(nPaths)*24 + int64(cap(a.pathPool.buf)) +
+		int64(len(a.callees))*96 + calleeNameBytes +
+		int64(len(a.strPool.spans))*4
+	if a.approxBytes()+rankScratch > budget {
+		return false
+	}
+
+	// Drop interning hash maps immediately to release references before
+	// allocating ranking scratch and building reach records.
 	a.strPool.dropMaps()
 	a.pathPool.dropMaps()
 	a.smallPool.dropMaps()
 	a.snipPool.dropMaps()
-
-	nPaths := len(a.pathPool.spans)
-	// Account for order, idToRank, pathByRank headers + copied path strings,
-	// and calleeByLowerID map before allocating them.
-	rankScratch := int64(nPaths)*24 + int64(cap(a.pathPool.buf)) + int64(len(a.callees))*48
-	if a.approxBytes()+rankScratch > budget {
-		return false
-	}
 
 	// Compute lexicographic path ranks so callerEdgeLess compares paths
 	// with a single uint32 comparison.
@@ -3007,14 +3013,16 @@ func (a *compactReachArena) buildAll(
 			return uint32(cached), true
 		}
 		b := a.strPool.bytes(symID)
-		hasSep := false
-		for i := 0; i < len(b); i++ {
-			if b[i] == '.' || (b[i] == ':' && i+1 < len(b) && b[i+1] == ':') {
-				hasSep = true
-				break
+		needsNorm := len(bytes.TrimSpace(b)) != len(b)
+		if !needsNorm {
+			for i := 0; i < len(b); i++ {
+				if b[i] == '.' || (b[i] == ':' && i+1 < len(b) && b[i+1] == ':') {
+					needsNorm = true
+					break
+				}
 			}
 		}
-		if !hasSep {
+		if !needsNorm {
 			lowID := a.strPool.lowerID[symID]
 			if idx, ok := a.calleeByLowerID[lowID]; ok {
 				bareIdxCache[symID] = int32(idx)
