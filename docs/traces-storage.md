@@ -82,7 +82,7 @@ Blocks hold no error text. The `sample_message` of a group is read from its newe
 
 **Accuracy:** counts, tokens and distinct traces are exact. `p50_latency_ms` and `p95_latency_ms` are within `latency_error_pct` (1%) of the exact value.
 
-**Covered period:** rollups and time series return `covered_from`, `covered_to` and `complete`. A query reads at most 20,000 spans that no block counts, newest first. If there are more, `complete` is false and everything before `covered_from` is left out. `truncated` is the opposite of `complete`. The preset windows start on a full UTC hour; an explicit `since` is exact.
+**Covered period:** rollups and time series return `covered_from`, `covered_to` and `complete`. A query reads at most 20,000 spans that no block counts, newest first. If there are more, `complete` is false and everything before `covered_from` is left out. Rollups with a repo, model, agent or tool filter then try the index of that filter, which can still find every match. `truncated` is the opposite of `complete`. The preset windows start on a full UTC hour; an explicit `since` is exact.
 
 **`GET /api/traces/timeseries`** takes the parameters of rollups except `session_id`, and:
 
