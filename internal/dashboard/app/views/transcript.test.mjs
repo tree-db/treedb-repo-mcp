@@ -87,6 +87,7 @@ test('a step keeps text that only its merged event has', () => {
   const decision = { output_text: 'claude_code.tool_decision', tool_args_json: '{"command":"ls"}', tool_result_text: 'other' };
   assert.equal(stepText('tool', withMergedText(result, [decision])), 'Arguments:\n{\n  "command": "ls"\n}\n\nResult:\ndone');
   assert.deepEqual(withMergedText(result, []), result);
+  assert.equal(stepText('tool', { input_text: 'ls -l', output_text: 'a.txt' }), 'Arguments:\nls -l\n\na.txt');
 });
 
 test('a long subagent call is paged like the transcript itself', () => {
