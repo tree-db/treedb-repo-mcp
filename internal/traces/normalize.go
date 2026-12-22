@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -227,7 +228,7 @@ func normalizeSpan(resMeta otlpResourceMeta, resAttrs []otlpAttr, sp otlpSpan) (
 
 	var extra map[string]any
 	addExtra := func(a otlpAttr) {
-		if a.Key == "" {
+		if a.Key == "" || isAccountIdentifierKey(a.Key) {
 			return
 		}
 		if extra == nil {
@@ -313,7 +314,7 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLo
 
 	var extra map[string]any
 	addExtra := func(a otlpAttr) {
-		if a.Key == "" {
+		if a.Key == "" || isAccountIdentifierKey(a.Key) {
 			return
 		}
 		if extra == nil {
@@ -428,6 +429,18 @@ func isKnownResourceKey(k string) bool {
 	}
 }
 
+// isAccountIdentifierKey reports attributes that identify a person or their
+// account. Clients send them by default and traces do not need them, so they
+// are dropped before storage.
+func isAccountIdentifierKey(k string) bool {
+	switch k {
+	case "user.email", "user.id", "user.account_id", "user.account_uuid", "organization.id":
+		return true
+	default:
+		return false
+	}
+}
+
 // applySemanticAttr maps OTel GenAI, OpenInference, Codex CLI, and TreeDB
 // attributes onto canonical SpanRecord fields. Returns true if the attribute
 // was consumed by a dedicated field.
@@ -472,13 +485,14 @@ func applySemanticAttr(rec *SpanRecord, a otlpAttr) bool {
 			rec.CacheReadTokens = v
 		}
 		return true
-	case "gen_ai.usage.cache_creation.input_tokens":
+	case "gen_ai.usage.cache_creation.input_tokens", "cache_creation_tokens":
 		if v, ok := a.asInt64(); ok {
 			rec.CacheCreateTokens = v
 		}
 		return true
-	case "gen_ai.cost.usd", "gen_ai.usage.cost":
-		if v, ok := a.asFloat64(); ok {
+	case "gen_ai.cost.usd", "gen_ai.usage.cost", "cost_usd":
+		// Ignore negative, NaN and infinite costs: one bad value would spoil every total.
+		if v, ok := a.asFloat64(); ok && v >= 0 && !math.IsInf(v, 0) {
 			rec.CostUSD = v
 		}
 		return true

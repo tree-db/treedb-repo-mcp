@@ -146,6 +146,9 @@ func TestGetTraceTurns_GroupsClaudeSession(t *testing.T) {
 		call.Span.DurationMs != 2500 || call.Span.Status != "error" || call.Span.StartNs != 15*int64(time.Second) {
 		t.Fatalf("merged tool call: %+v", call)
 	}
+	if got := byID["log-t2d"].Decision; got != "reject" {
+		t.Fatalf("a refused call must show its decision, got %q", got)
+	}
 	hook := byID["log-h1e"]
 	if hook.Label != "PreToolUse:Bash" || hook.Span.DurationMs != 2000 || hook.Span.StartNs != 11*int64(time.Second) {
 		t.Fatalf("merged hook: %+v", hook)

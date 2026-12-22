@@ -229,6 +229,7 @@ globalThis.document = {
 };
 
 const components = await import('../components.js');
+globalThis.CSS ??= { escape: (v) => String(v) };
 const { default: telemetryView, fmtCost, summarizeCall } = await import('./telemetry.js');
 
 function makeCtx(overrides = {}) {
@@ -1379,7 +1380,13 @@ test('span payloads load on selection, late replies are ignored, and errors can 
   assert.match(inspector(), /text of b/);
   assert.equal(spanCalls(), 2, 'a loaded span is kept, and a span without payload is not requested');
 
+  // The reply to "a" arrives while a span without payload is selected.
   await pick('a');
+  await pick('bare');
+  waiting.get('a').resolve({ span: { span_id: 'a', output_text: 'late text' } });
+  await tick();
+  await pick('a');
+  assert.equal(spanCalls(), 4, 'a dropped reply is requested again');
   waiting.get('a').reject(new Error('span fetch failed'));
   await tick();
   assert.match(inspector(), /span fetch failed/);
@@ -1426,6 +1433,15 @@ test('a 10,000-span trace draws few rows, and find, collapse and keys still reac
 
   row('p900').querySelector('[data-toggle-span]').click();
   assert.equal(row('p900').getAttribute('aria-expanded'), 'false');
+
+  // The selected row is now hidden. Keys act on the row that has focus.
+  const key = (name) => row('p900').closest('.waterfall-list').dispatchEvent({
+    type: 'keydown', key: name, target: row('p900'), preventDefault() {},
+  });
+  key('ArrowRight');
+  assert.equal(row('p900').getAttribute('aria-expanded'), 'true');
+  key('ArrowUp');
+  assert.equal(row('p899').getAttribute('aria-selected'), 'true');
   telemetryView.unmount(ctx);
 });
 
@@ -1436,20 +1452,30 @@ test('a grouped Claude session shows event names and the permission decision', a
     children: [
       { span: span('log-a', 'log_event'), label: 'user_prompt' },
       { span: span('log-b', 'execute_tool', { tool_name: 'Bash' }), decision: 'accept', merged_span_ids: ['log-c'] },
+      { span: span('log-h', 'log_event', { duration_ms: 2000 }), label: 'Stop', merged_span_ids: ['log-g'], has_payload: true },
     ],
   }];
   const { ctx } = makeCtx({
     state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
-    responder: (path) => (path.startsWith('/api/traces/t5') ? { enabled: true, trace_id: 't5', roots } : { enabled: true, traces: [] }),
+    responder: (path) => {
+      if (path.includes('/spans/log-h')) return { span: span('log-h', 'log_event', { duration_ms: 0, output_text: 'hook text' }) };
+      return path.startsWith('/api/traces/t5') ? { enabled: true, trace_id: 't5', roots } : { enabled: true, traces: [] };
+    },
   });
   await telemetryView.mount(ctx);
   await telemetryView.refresh(ctx);
   await new Promise((r) => setTimeout(r, 0));
-  assert.deepEqual(ctx.root.querySelectorAll('.waterfall-op').map((n) => n.textContent), ['Turn 1', 'user_prompt', 'execute_tool:Bash']);
+  assert.deepEqual(ctx.root.querySelectorAll('.waterfall-op').map((n) => n.textContent), ['Turn 1', 'user_prompt', 'execute_tool:Bash', 'Stop']);
   ctx.root.querySelector('[data-span-id="log-b"]').click();
   assert.match(ctx.root.querySelector('.span-inspector').textContent, /Permissionaccept/);
   ctx.root.querySelector('[data-span-id="log-a"]').click();
   assert.match(ctx.root.querySelector('.span-inspector').textContent, /Span Inspector · user_prompt/);
+  ctx.root.querySelector('[data-span-id="log-h"]').click();
+  const before = ctx.root.querySelector('.span-inspector').textContent.match(/Duration(.*?)(?=Loading|Tokens|$)/)[1];
+  await new Promise((r) => setTimeout(r, 0));
+  const loaded = ctx.root.querySelector('.span-inspector').textContent;
+  assert.match(loaded, /hook text/);
+  assert.ok(loaded.includes(`Duration${before}`), 'loading the texts must not replace the combined duration');
   telemetryView.unmount(ctx);
 });
 
