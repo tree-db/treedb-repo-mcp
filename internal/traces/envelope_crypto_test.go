@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -331,3 +332,49 @@ func TestTraceStore_RollupsZeroDecryptCalls(t *testing.T) {
 		t.Fatalf("expected 0 Decrypt calls for metadata-only rollups without errors, got %d", got)
 	}
 }
+
+// A span the caller may not see must look missing, even when it cannot be decrypted.
+func TestGetSpanScoped_ChecksScopeBeforeDecrypting(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{PayloadCipher: &reversePayloadCipher{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{{TraceID: "t", SpanID: "s", TenantID: "tenant-a", OpName: "chat", Status: "ok", StartNs: 1, InputText: "hello"}}); err != nil {
+		t.Fatal(err)
+	}
+	if rec, found, err := ts.GetSpanScoped(ctx, "t", "s", &SecurityContext{TenantID: "tenant-a"}); err != nil || !found || rec.InputText != "hello" {
+		t.Fatalf("with the key: %+v found=%v err=%v", rec, found, err)
+	}
+	if err := ts.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if ts, err = OpenTraceStore(dir, TraceStoreOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+	if _, found, err := ts.GetSpanScoped(ctx, "t", "s", &SecurityContext{TenantID: "tenant-b"}); err != nil || found {
+		t.Fatalf("another tenant: found=%v err=%v, want not found and no error", found, err)
+	}
+	if _, _, err := ts.GetSpanScoped(ctx, "t", "s", &SecurityContext{TenantID: "tenant-a"}); err == nil {
+		t.Fatal("the owner must still see the decryption error")
+	}
+	if rec, found, err := ts.GetSpanScoped(ctx, "t", "s", &SecurityContext{TenantID: "tenant-a", RedactPayloads: true}); err != nil || !found || rec.InputText != "" {
+		t.Fatalf("a redacted caller needs no key: %+v found=%v err=%v", rec, found, err)
+	}
+}
+
+type reversePayloadCipher struct{}
+
+func (reversePayloadCipher) Encrypt(_ context.Context, _, text []byte) ([]byte, error) {
+	out := slices.Clone(text)
+	slices.Reverse(out)
+	return out, nil
+}
+
+func (c reversePayloadCipher) Decrypt(ctx context.Context, aad, text []byte) ([]byte, error) {
+	return c.Encrypt(ctx, aad, text)
+}
+func (reversePayloadCipher) Algorithm() string                                   { return "test" }
+func (reversePayloadCipher) ActiveKeyID(context.Context, string) (string, error) { return "k", nil }

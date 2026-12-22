@@ -181,6 +181,9 @@ type ListTracesResult struct {
 type SpanNode struct {
 	Span     SpanRecord  `json:"span"`
 	Children []*SpanNode `json:"children,omitempty"`
+	// HasPayload is set only by OmitPayloads: the span has payload text that was
+	// left out of this response. It is never stored.
+	HasPayload bool `json:"has_payload,omitempty"`
 }
 
 // TraceTree is the full cycle-safe nested span tree for one trace_id.
@@ -1619,4 +1622,32 @@ func intersectSpanIDs(sets [][][]byte) [][]byte {
 		out = append(out, id)
 	}
 	return out
+}
+
+// GetSpanScoped returns one span under the same scope and redaction rules as
+// GetTraceTree. A span the scope may not see is reported as not found.
+func (s *TraceStore) GetSpanScoped(ctx context.Context, traceID, spanID string, scope *SecurityContext) (SpanRecord, bool, error) {
+	if s == nil {
+		return SpanRecord{}, false, errors.New("traces: nil TraceStore")
+	}
+	cs := compileScope(scope)
+	return s.getSpan(s.rlsScopeContext(ctx, cs), traceID, spanID, cs)
+}
+
+// OmitPayloads clears payload text from every span to keep the response small,
+// and marks the spans that had some. Counts, timing and tokens are unchanged.
+func (t *TraceTree) OmitPayloads() {
+	if t == nil {
+		return
+	}
+	stack := append([]*SpanNode(nil), t.Roots...)
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = append(stack[:len(stack)-1], n.Children...)
+		sp := &n.Span
+		n.HasPayload = sp.InputText != "" || sp.OutputText != "" || sp.ToolArgsJSON != "" ||
+			sp.ToolResultText != "" || sp.ErrorMessage != "" || sp.AttributesJSON != ""
+		sp.InputText, sp.OutputText, sp.ToolArgsJSON = "", "", ""
+		sp.ToolResultText, sp.ErrorMessage, sp.AttributesJSON = "", "", ""
+	}
 }

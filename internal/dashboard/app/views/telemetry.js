@@ -2,7 +2,7 @@
 // Safe DOM construction only; all interactions use delegated addEventListener.
 
 import { costTitle, fmtCost, prettyPayload } from './telemetry-format.js';
-import { renderTracePanel, revealInspector, scrollRowIntoView } from './trace-view.js';
+import { flattenSpanTree, renderTracePanel, revealInspector, scrollRowIntoView } from './trace-view.js';
 
 export { flattenSpanTree } from './trace-view.js';
 export { fmtCost };
@@ -247,6 +247,8 @@ function createInitialState() {
     traceTreeError: '',
     traceTreeData: null,
     selectedSpanId: '',
+    spanCache: new Map(),
+    spanRequest: null,
     traceScrollTop: 0,
   };
 }
@@ -1161,6 +1163,45 @@ function renderSessionsTab(ctx) {
   clearAndAppend(st.bodyEl, nodes);
 }
 
+// The tree comes without payload text. Load it for the selected span, keep the
+// last few, and ignore replies for a span that is no longer selected.
+const SPAN_CACHE_MAX = 20;
+
+function spanDetail(ctx) {
+  const id = st.selectedSpanId;
+  if (!id || !st.traceTreeData) return null;
+  if (st.spanCache.has(id)) return { span: st.spanCache.get(id) };
+  if (!flattenSpanTree(st.traceTreeData.roots).some((row) => row.span.span_id === id && row.hasPayload)) return null;
+  if (st.spanRequest?.id !== id) void loadSpan(ctx, id);
+  return { loading: !st.spanRequest.error, error: st.spanRequest.error, onRetry: () => void loadSpan(ctx, id, true) };
+}
+
+async function loadSpan(ctx, id, redraw = false) {
+  const stateRef = st;
+  const request = { id, error: '' };
+  // A reply for a span that is no longer selected is dropped, so choosing that
+  // span again has to ask again.
+  const current = () => {
+    if (st !== stateRef || !st.mounted || st.spanRequest !== request) return false;
+    if (st.selectedSpanId === id) return true;
+    st.spanRequest = null;
+    return false;
+  };
+  st.spanRequest = request;
+  if (redraw) renderActiveTab(ctx);
+  try {
+    const data = await ctx.api.get(`/api/traces/${encodeURIComponent(st.activeTraceId)}/spans/${encodeURIComponent(id)}`);
+    if (!current()) return;
+    if (!data?.span) throw new Error('Span details unavailable');
+    st.spanCache.set(id, data.span);
+    if (st.spanCache.size > SPAN_CACHE_MAX) st.spanCache.delete(st.spanCache.keys().next().value);
+  } catch (err) {
+    if (!current()) return;
+    request.error = err?.message || 'Failed to load span details';
+  }
+  if (st.activeSub === 'traces') renderActiveTab(ctx);
+}
+
 function renderTracePage(ctx) {
   const oldList = st.bodyEl.querySelector('.waterfall-list');
   const oldInspector = st.bodyEl.querySelector('.span-inspector');
@@ -1179,6 +1220,7 @@ function renderTracePage(ctx) {
     error: st.traceTreeError,
     selectedSpanId: st.selectedSpanId,
     onRetry: () => void loadTraceTree(ctx, st.activeTraceId, st.selectedSpanId),
+    detail: spanDetail(ctx),
   }));
 
   const list = st.bodyEl.querySelector('.waterfall-list');
@@ -1601,12 +1643,14 @@ async function loadTraceTree(ctx, traceId, spanId = '') {
   st.traceTreeLoading = true;
   st.traceTreeError = '';
   st.traceTreeData = null;
+  st.spanCache.clear();
+  st.spanRequest = null;
   st.selectedSpanId = spanId;
   st.traceScrollTop = 0;
   renderActiveTab(ctx);
   showTraceHeading();
   try {
-    const data = await ctx.api.get(`/api/traces/${encodeURIComponent(traceId)}`);
+    const data = await ctx.api.get(`/api/traces/${encodeURIComponent(traceId)}?payloads=0`);
     if (st !== stateRef || !st.mounted || gen !== st.traceDetailGen || st.activeTraceId !== traceId) return;
     st.traceTreeData = data;
     st.traceTreeLoading = false;
