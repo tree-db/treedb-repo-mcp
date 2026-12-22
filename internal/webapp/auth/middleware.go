@@ -2,11 +2,11 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"treedb.dev/collections"
 )
 
@@ -251,6 +251,8 @@ func (m *Middleware) authenticateSession(rawToken string, now time.Time) (Princi
 }
 
 // RequireRole ensures the authenticated caller meets or exceeds min Role.
+// For admin-role routes accessed via bearer API tokens, the token must also
+// carry an explicit admin scope ("admin" or "*").
 func (m *Middleware) RequireRole(min Role, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, ok := PrincipalFromContext(r.Context())
@@ -260,6 +262,30 @@ func (m *Middleware) RequireRole(min Role, next http.Handler) http.Handler {
 		}
 		if !p.HasRole(min) {
 			m.auditDeny(r, p, "auth.role_denied", string(min), "insufficient role")
+			writeJSONError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		if min == RoleAdmin && p.AuthMethod == AuthMethodToken && !tokenScopesAllow(p.TokenScopes, ActionAdmin) {
+			m.auditDeny(r, p, "auth.scope_denied", string(min), "token lacks admin scope")
+			writeJSONError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RequireSessionOrAdminToken restricts credential-management routes to
+// interactive session callers or bearer tokens carrying an explicit admin
+// scope ("admin" or "*").
+func (m *Middleware) RequireSessionOrAdminToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, ok := PrincipalFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if p.AuthMethod == AuthMethodToken && !tokenScopesAllow(p.TokenScopes, ActionAdmin) {
+			m.auditDeny(r, p, "auth.scope_denied", "admin", "token management requires session or admin-scoped token")
 			writeJSONError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -338,7 +364,7 @@ func isMutatingMethod(method string) bool {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_ = jsoncodec.NewEncoder(w).Encode(v)
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {

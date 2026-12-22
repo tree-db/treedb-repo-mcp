@@ -1,12 +1,15 @@
 package auth
 
 import (
-	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/buger/jsonparser"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 const maxAdminRequestBodyBytes = 64 << 10 // 64 KiB
@@ -29,6 +32,9 @@ func (a *AdminAPI) RegisterRoutes(mux *http.ServeMux) {
 	adminOnly := func(h http.HandlerFunc) http.Handler {
 		return authed(a.mw.RequireRole(RoleAdmin, h))
 	}
+	tokenMgmt := func(h http.HandlerFunc) http.Handler {
+		return authed(a.mw.RequireSessionOrAdminToken(h))
+	}
 
 	mux.Handle("GET /auth/me", authed(http.HandlerFunc(a.handleMe)))
 	mux.Handle("POST /auth/logout", authed(http.HandlerFunc(a.handleLogout)))
@@ -41,9 +47,9 @@ func (a *AdminAPI) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /admin/grants", adminOnly(a.handleCreateGrant))
 	mux.Handle("DELETE /admin/grants/{id}", adminOnly(a.handleDeleteGrant))
 
-	mux.Handle("GET /admin/tokens", authed(http.HandlerFunc(a.handleListTokens)))
-	mux.Handle("POST /admin/tokens", authed(http.HandlerFunc(a.handleCreateToken)))
-	mux.Handle("DELETE /admin/tokens/{id}", authed(http.HandlerFunc(a.handleDeleteToken)))
+	mux.Handle("GET /admin/tokens", tokenMgmt(a.handleListTokens))
+	mux.Handle("POST /admin/tokens", tokenMgmt(a.handleCreateToken))
+	mux.Handle("DELETE /admin/tokens/{id}", tokenMgmt(a.handleDeleteToken))
 
 	mux.Handle("GET /admin/audit", adminOnly(a.handleListAudit))
 }
@@ -69,11 +75,18 @@ func (a *AdminAPI) recordAudit(r *http.Request, actor Principal, action, targetT
 	})
 }
 
-func decodeJSONBody(r *http.Request, dst any) error {
+func decodeJSONObjectStrict(r *http.Request, fn func(key string, value []byte, dt jsonparser.ValueType) error) error {
 	defer r.Body.Close()
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxAdminRequestBodyBytes))
-	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
+	body, err := jsoncodec.ReadAllAndTrim(http.MaxBytesReader(nil, r.Body, maxAdminRequestBodyBytes), 0)
+	if err != nil {
+		return err
+	}
+	if len(body) == 0 {
+		return jsoncodec.ErrInvalidJSON
+	}
+	return jsoncodec.DecodeObjectStrict(body, func(key, value []byte, dt jsonparser.ValueType) error {
+		return fn(string(key), value, dt)
+	})
 }
 
 func (a *AdminAPI) handleMe(w http.ResponseWriter, r *http.Request) {
@@ -120,13 +133,50 @@ func (a *AdminAPI) handleListUsers(w http.ResponseWriter, _ *http.Request) {
 func (a *AdminAPI) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	actor, _ := PrincipalFromContext(r.Context())
 	var req struct {
-		Email       string `json:"email"`
-		DisplayName string `json:"display_name"`
-		TenantID    string `json:"tenant_id"`
-		Role        Role   `json:"role"`
-		Provider    string `json:"provider"`
+		Email       string
+		DisplayName string
+		TenantID    string
+		Role        Role
+		Provider    string
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
+	var scratch []byte
+	if err := decodeJSONObjectStrict(r, func(key string, value []byte, dt jsonparser.ValueType) error {
+		switch key {
+		case "email":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			req.Email = s
+		case "display_name":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			req.DisplayName = s
+		case "tenant_id":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			req.TenantID = s
+		case "role":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			req.Role = Role(s)
+		case "provider":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			req.Provider = s
+		default:
+			return fmt.Errorf("unknown field %q", key)
+		}
+		return nil
+	}); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -173,10 +223,34 @@ func (a *AdminAPI) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Role     *Role `json:"role"`
-		Disabled *bool `json:"disabled"`
+		Role     *Role
+		Disabled *bool
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
+	var scratch []byte
+	if err := decodeJSONObjectStrict(r, func(key string, value []byte, dt jsonparser.ValueType) error {
+		switch key {
+		case "role":
+			if dt == jsonparser.Null {
+				req.Role = nil
+				return nil
+			}
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			role := Role(s)
+			req.Role = &role
+		case "disabled":
+			b, err := jsoncodec.BoolPtr(value, dt)
+			if err != nil {
+				return err
+			}
+			req.Disabled = b
+		default:
+			return fmt.Errorf("unknown field %q", key)
+		}
+		return nil
+	}); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -245,13 +319,50 @@ func (a *AdminAPI) handleListGrants(w http.ResponseWriter, r *http.Request) {
 func (a *AdminAPI) handleCreateGrant(w http.ResponseWriter, r *http.Request) {
 	actor, _ := PrincipalFromContext(r.Context())
 	var req struct {
-		UserID    string     `json:"user_id"`
-		Repo      string     `json:"repo"`
-		Namespace string     `json:"namespace"`
-		Action    Action     `json:"action"`
-		ExpiresAt *time.Time `json:"expires_at"`
+		UserID    string
+		Repo      string
+		Namespace string
+		Action    Action
+		ExpiresAt *time.Time
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
+	var scratch []byte
+	if err := decodeJSONObjectStrict(r, func(key string, value []byte, dt jsonparser.ValueType) error {
+		switch key {
+		case "user_id":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			req.UserID = s
+		case "repo":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			req.Repo = s
+		case "namespace":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			req.Namespace = s
+		case "action":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			req.Action = Action(s)
+		case "expires_at":
+			t, err := jsoncodec.DecodeTimePtr(value, dt)
+			if err != nil {
+				return err
+			}
+			req.ExpiresAt = t
+		default:
+			return fmt.Errorf("unknown field %q", key)
+		}
+		return nil
+	}); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -323,16 +434,86 @@ func (a *AdminAPI) handleListTokens(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"tokens": tokens})
 }
 
+func repoPatternCoveredByAllowlist(allowlist []string, requested string) bool {
+	req := strings.TrimSpace(requested)
+	if req == "" {
+		return false
+	}
+	for _, raw := range allowlist {
+		pat := strings.TrimSpace(raw)
+		if pat == "*" || pat == req {
+			return true
+		}
+		if strings.HasSuffix(pat, "/*") {
+			prefix := strings.TrimSuffix(pat, "*")
+			if strings.HasPrefix(req, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func scopeRequiredAction(scope string) (Action, bool) {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "admin", "*":
+		return ActionAdmin, true
+	case "write", "repo:write":
+		return ActionWrite, true
+	case "read", "repo:read":
+		return ActionRead, true
+	default:
+		return "", false
+	}
+}
+
 func (a *AdminAPI) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	actor, _ := PrincipalFromContext(r.Context())
 	var req struct {
-		UserID    string     `json:"user_id"`
-		Name      string     `json:"name"`
-		Scopes    []string   `json:"scopes"`
-		Repos     []string   `json:"repos"`
-		ExpiresAt *time.Time `json:"expires_at"`
+		UserID    string
+		Name      string
+		Scopes    []string
+		Repos     []string
+		ExpiresAt *time.Time
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
+	var scratch []byte
+	if err := decodeJSONObjectStrict(r, func(key string, value []byte, dt jsonparser.ValueType) error {
+		switch key {
+		case "user_id":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			req.UserID = s
+		case "name":
+			s, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			req.Name = s
+		case "scopes":
+			ss, err := jsoncodec.StringSlice(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			req.Scopes = ss
+		case "repos":
+			rs, err := jsoncodec.StringSlice(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			req.Repos = rs
+		case "expires_at":
+			t, err := jsoncodec.DecodeTimePtr(value, dt)
+			if err != nil {
+				return err
+			}
+			req.ExpiresAt = t
+		default:
+			return fmt.Errorf("unknown field %q", key)
+		}
+		return nil
+	}); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -345,24 +526,50 @@ func (a *AdminAPI) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		}
 		targetUserID = req.UserID
 	}
-	// Prevent non-admins from minting tokens with scopes exceeding their role.
-	if !actor.HasRole(RoleAdmin) {
+	if len(req.Scopes) == 0 {
+		req.Scopes = []string{"repo:read"}
+	}
+	// When authenticated with a bearer token, require explicit admin scope and
+	// ensure the minted token cannot exceed the caller's own scopes or repo restrictions.
+	if actor.AuthMethod == AuthMethodToken {
+		if !tokenScopesAllow(actor.TokenScopes, ActionAdmin) {
+			a.recordAudit(r, actor, "token.escalate_denied", "user", targetUserID, "deny", map[string]string{"reason": "token lacks admin scope"})
+			writeJSONError(w, http.StatusForbidden, "forbidden")
+			return
+		}
 		for _, sc := range req.Scopes {
-			s := strings.ToLower(strings.TrimSpace(sc))
-			if s == "admin" || s == "*" {
+			needed, ok := scopeRequiredAction(sc)
+			if !ok || !tokenScopesAllow(actor.TokenScopes, needed) {
 				a.recordAudit(r, actor, "token.escalate_denied", "user", targetUserID, "deny", map[string]string{"scope": sc})
-				writeJSONError(w, http.StatusForbidden, "cannot mint token with admin scope")
-				return
-			}
-			if (s == "write" || s == "repo:write") && !actor.Role.AllowsAction(ActionWrite) {
-				a.recordAudit(r, actor, "token.escalate_denied", "user", targetUserID, "deny", map[string]string{"scope": sc})
-				writeJSONError(w, http.StatusForbidden, "cannot mint token with write scope")
+				writeJSONError(w, http.StatusForbidden, "cannot mint token with scope exceeding caller token")
 				return
 			}
 		}
+		if len(actor.TokenRepos) > 0 {
+			if len(req.Repos) == 0 {
+				a.recordAudit(r, actor, "token.escalate_denied", "user", targetUserID, "deny", map[string]string{"reason": "repo-restricted token cannot mint unrestricted token"})
+				writeJSONError(w, http.StatusForbidden, "cannot mint token without repo restrictions")
+				return
+			}
+			for _, repo := range req.Repos {
+				if !repoPatternCoveredByAllowlist(actor.TokenRepos, repo) {
+					a.recordAudit(r, actor, "token.escalate_denied", "user", targetUserID, "deny", map[string]string{"repo": repo})
+					writeJSONError(w, http.StatusForbidden, "cannot mint token for repo outside caller token allowlist")
+					return
+				}
+			}
+		}
 	}
-	if len(req.Scopes) == 0 {
-		req.Scopes = []string{"repo:read"}
+	// Prevent non-admins from minting tokens with scopes exceeding their role.
+	if !actor.HasRole(RoleAdmin) {
+		for _, sc := range req.Scopes {
+			needed, ok := scopeRequiredAction(sc)
+			if !ok || !actor.Role.AllowsAction(needed) {
+				a.recordAudit(r, actor, "token.escalate_denied", "user", targetUserID, "deny", map[string]string{"scope": sc})
+				writeJSONError(w, http.StatusForbidden, "cannot mint token with scope exceeding caller role")
+				return
+			}
+		}
 	}
 
 	raw, err := GenerateOpaqueToken(32)

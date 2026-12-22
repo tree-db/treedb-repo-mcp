@@ -646,3 +646,176 @@ func TestRLSScopeAndCollectionsPolicy(t *testing.T) {
 		t.Fatalf("expected admin bypass write allowed, got %v", err)
 	}
 }
+
+func TestBearerScopesOnAdminAndTokenRoutes(t *testing.T) {
+	env := newTestEnv(t)
+	admin := env.createUser(t, "admin@acme.dev", "tenant-a", RoleAdmin)
+	member := env.createUser(t, "member@acme.dev", "tenant-a", RoleMember)
+
+	// Admin bearer tokens with insufficient scopes must be denied on admin & token routes.
+	adminReadRaw, _ := env.createToken(t, admin.ID, "adm-ro", []string{"repo:read"}, nil, nil)
+	adminReadHdr := map[string]string{"Authorization": "Bearer " + adminReadRaw}
+
+	adminWriteRaw, _ := env.createToken(t, admin.ID, "adm-rw", []string{"repo:write"}, nil, nil)
+	adminWriteHdr := map[string]string{"Authorization": "Bearer " + adminWriteRaw}
+
+	adminScopeRaw, _ := env.createToken(t, admin.ID, "adm-full", []string{"admin"}, nil, nil)
+	adminScopeHdr := map[string]string{"Authorization": "Bearer " + adminScopeRaw}
+
+	adminRepoRaw, _ := env.createToken(t, admin.ID, "adm-repo", []string{"admin"}, []string{"acme/alpha"}, nil)
+	adminRepoHdr := map[string]string{"Authorization": "Bearer " + adminRepoRaw}
+
+	memberWriteRaw, memberTok := env.createToken(t, member.ID, "mem-rw", []string{"repo:write"}, nil, nil)
+	memberWriteHdr := map[string]string{"Authorization": "Bearer " + memberWriteRaw}
+
+	// Non-admin and under-scoped admin tokens rejected on adminOnly routes.
+	for _, hdr := range []map[string]string{adminReadHdr, adminWriteHdr, memberWriteHdr} {
+		for _, tc := range []struct{ method, path string }{
+			{http.MethodGet, "/admin/users"},
+			{http.MethodGet, "/admin/grants"},
+			{http.MethodGet, "/admin/audit"},
+			{http.MethodGet, "/admin/tokens"},
+			{http.MethodPost, "/admin/tokens"},
+			{http.MethodDelete, "/admin/tokens/" + memberTok.ID},
+		} {
+			if rec := doReq(env.mux, tc.method, tc.path, map[string]any{"name": "x"}, nil, hdr); rec.Code != http.StatusForbidden {
+				t.Errorf("%s %s with under-scoped token: got %d, want 403", tc.method, tc.path, rec.Code)
+			}
+		}
+	}
+
+	// Admin-scoped bearer token allowed on admin routes and token management.
+	if rec := doReq(env.mux, http.MethodGet, "/admin/users", nil, nil, adminScopeHdr); rec.Code != http.StatusOK {
+		t.Fatalf("admin-scoped token GET /admin/users: got %d, want 200", rec.Code)
+	}
+	if rec := doReq(env.mux, http.MethodGet, "/admin/tokens", nil, nil, adminScopeHdr); rec.Code != http.StatusOK {
+		t.Fatalf("admin-scoped token GET /admin/tokens: got %d, want 200", rec.Code)
+	}
+	if rec := doReq(env.mux, http.MethodPost, "/admin/tokens", map[string]any{
+		"name":   "sub-ro",
+		"scopes": []string{"repo:read"},
+	}, nil, adminScopeHdr); rec.Code != http.StatusCreated {
+		t.Fatalf("admin-scoped token POST /admin/tokens: got %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Repo-restricted admin token cannot mint unrestricted or out-of-allowlist tokens.
+	for _, body := range []map[string]any{
+		{"name": "unrestricted", "scopes": []string{"repo:read"}},
+		{"name": "other-repo", "scopes": []string{"repo:read"}, "repos": []string{"acme/beta"}},
+		{"name": "wildcard", "scopes": []string{"repo:read"}, "repos": []string{"*"}},
+	} {
+		if rec := doReq(env.mux, http.MethodPost, "/admin/tokens", body, nil, adminRepoHdr); rec.Code != http.StatusForbidden {
+			t.Errorf("repo-restricted admin token mint %v: got %d, want 403", body, rec.Code)
+		}
+	}
+	// Repo-restricted admin token CAN mint a token within its repo allowlist.
+	if rec := doReq(env.mux, http.MethodPost, "/admin/tokens", map[string]any{
+		"name":   "subset",
+		"scopes": []string{"repo:read"},
+		"repos":  []string{"acme/alpha"},
+	}, nil, adminRepoHdr); rec.Code != http.StatusCreated {
+		t.Fatalf("repo-restricted admin token mint subset: got %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Strict JSON decoding rejects unknown fields.
+	if rec := doReq(env.mux, http.MethodPost, "/admin/users", map[string]any{
+		"email":   "extra@acme.dev",
+		"unknown": "field",
+	}, nil, adminScopeHdr); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field in POST /admin/users: got %d, want 400", rec.Code)
+	}
+
+	// Member session cannot mint unknown/escalated scope strings.
+	mRaw, mSess := env.createSession(t, member.ID, time.Hour)
+	mCookie := &http.Cookie{Name: DefaultSessionCookieName, Value: mRaw}
+	mCSRF := map[string]string{DefaultCSRFHeaderName: mSess.CSRFToken}
+	if rec := doReq(env.mux, http.MethodPost, "/admin/tokens", map[string]any{
+		"name":   "bad-scope",
+		"scopes": []string{"repo:admin"},
+	}, mCookie, mCSRF); rec.Code != http.StatusForbidden {
+		t.Fatalf("member session mint repo:admin: got %d, want 403", rec.Code)
+	}
+}
+
+func TestRLSTenantOnlyTokenScopesAndRepoRestrictions(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	docNoRepo := []byte(`{"tenant_id":"tenant-a","title":"global-note"}`)
+	docOtherTenant := []byte(`{"tenant_id":"tenant-b","title":"global-note"}`)
+
+	cases := []struct {
+		name      string
+		principal Principal
+		doc       []byte
+		wantRead  bool
+		wantWrite bool
+	}{
+		{
+			name: "read-only token allowed read, denied write on repo-less doc",
+			principal: Principal{
+				UserID: "u1", Role: RoleMember, TenantID: "tenant-a",
+				AuthMethod: AuthMethodToken, TokenScopes: []string{"repo:read"},
+			},
+			doc: docNoRepo, wantRead: true, wantWrite: false,
+		},
+		{
+			name: "empty-scope token denied read and write on repo-less doc",
+			principal: Principal{
+				UserID: "u1", Role: RoleMember, TenantID: "tenant-a",
+				AuthMethod: AuthMethodToken, TokenScopes: nil,
+			},
+			doc: docNoRepo, wantRead: false, wantWrite: false,
+		},
+		{
+			name: "repo-constrained token denied on repo-less doc even with admin scope",
+			principal: Principal{
+				UserID: "u1", Role: RoleAdmin, TenantID: "tenant-a",
+				AuthMethod: AuthMethodToken, TokenScopes: []string{"admin"}, TokenRepos: []string{"acme/alpha"},
+			},
+			doc: docNoRepo, wantRead: false, wantWrite: false,
+		},
+		{
+			name: "wildcard repo write token allowed on repo-less doc in same tenant",
+			principal: Principal{
+				UserID: "u1", Role: RoleMember, TenantID: "tenant-a",
+				AuthMethod: AuthMethodToken, TokenScopes: []string{"repo:write"}, TokenRepos: []string{"*"},
+			},
+			doc: docNoRepo, wantRead: true, wantWrite: true,
+		},
+		{
+			name: "unrestricted admin token allowed on repo-less doc in same tenant",
+			principal: Principal{
+				UserID: "u1", Role: RoleAdmin, TenantID: "tenant-a",
+				AuthMethod: AuthMethodToken, TokenScopes: []string{"admin"},
+			},
+			doc: docNoRepo, wantRead: true, wantWrite: true,
+		},
+		{
+			name: "unrestricted admin token denied on repo-less doc in other tenant",
+			principal: Principal{
+				UserID: "u1", Role: RoleAdmin, TenantID: "tenant-a",
+				AuthMethod: AuthMethodToken, TokenScopes: []string{"admin"},
+			},
+			doc: docOtherTenant, wantRead: false, wantWrite: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := NewRLSScope(tc.principal, now)
+			gotRead, err := scope.CanReadDoc(tc.doc)
+			if err != nil {
+				t.Fatalf("CanReadDoc unexpected err: %v", err)
+			}
+			if gotRead != tc.wantRead {
+				t.Errorf("CanReadDoc: got %v, want %v", gotRead, tc.wantRead)
+			}
+			wErr := scope.CanWriteDoc(tc.doc)
+			if tc.wantWrite && wErr != nil {
+				t.Errorf("CanWriteDoc: unexpected err %v", wErr)
+			}
+			if !tc.wantWrite && !errors.Is(wErr, collections.ErrRLSDenied) {
+				t.Errorf("CanWriteDoc: got err=%v, want ErrRLSDenied", wErr)
+			}
+		})
+	}
+}
