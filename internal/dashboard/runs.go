@@ -218,7 +218,7 @@ func (p *runParts) row(opt joinOptions) *runRow {
 		end = opt.Now
 	}
 	r.Quiet = opt.CheckQuiet && r.Status == "working" && r.LastActivityAt > 0 &&
-		opt.Now.Sub(end) <= quietAfter && // an older period says nothing about now
+		opt.Now.Sub(end) <= time.Minute && // an older period says nothing about now
 		end.Unix()-r.LastActivityAt > int64(quietAfter/time.Second)
 	return r
 }

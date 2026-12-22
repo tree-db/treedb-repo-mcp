@@ -185,6 +185,8 @@ func TestJoinRuns_Quiet(t *testing.T) {
 		{"heartbeat only", "working", 0, nil, false},
 		{"not working", "idle", now - limit - 1, nil, false},
 		{"a source failed", "working", now - limit - 1, func(o *joinOptions) { o.CheckQuiet = false }, false},
+		{"a period that ended a moment ago", "working", now - limit - 61, func(o *joinOptions) { o.Until = runsNow.Add(-time.Minute) }, true},
+		{"later events are not in the period", "working", now - 7200, func(o *joinOptions) { o.Until = runsNow.Add(-2 * time.Minute) }, false},
 		{"an older period", "working", now - 7200, func(o *joinOptions) { o.Until = runsNow.Add(-time.Hour) }, false},
 	} {
 		if got := run(c.status, c.last, c.change); got.Quiet != c.want {
