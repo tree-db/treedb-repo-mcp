@@ -747,7 +747,7 @@ test('Trace Explorer renders cycle-safe Span Waterfall and opens Span Payload in
   };
   childSpan.children.push(rootSpan); // Cycle!
 
-  const { ctx, calls } = makeCtx({
+  const { ctx, calls, navigateCalls } = makeCtx({
     state: { subview: 'traces', window: '24h' },
     responder: (path) => {
       if (path.startsWith('/api/traces/rollups')) {
@@ -821,9 +821,14 @@ test('Trace Explorer renders cycle-safe Span Waterfall and opens Span Payload in
   const traceTrigger = ctx.root.querySelector('[data-trace-id="tr-1"]');
   assert.ok(traceTrigger);
   traceTrigger.click();
-  await new Promise((r) => setTimeout(r, 15));
 
-  assert.ok(calls.includes('/api/traces/tr-1'));
+  // The click only changes the URL. The refresh that follows loads the trace, once.
+  assert.deepEqual(navigateCalls, [{ view: 'telemetry', opts: { subview: 'traces', params: { trace_id: 'tr-1' } } }]);
+  assert.equal(calls.filter((p) => p === '/api/traces/tr-1').length, 0);
+  await telemetryView.refresh(ctx);
+  await telemetryView.refresh(ctx);
+  assert.equal(calls.filter((p) => p === '/api/traces/tr-1').length, 1);
+  assert.equal(ctx.root.querySelector('.traces-table'), null, 'an open trace replaces the list');
   const spanRows = ctx.root.querySelectorAll('[data-span-id]');
   assert.equal(spanRows.length, 2, 'cycle-safe traversal must visit each span exactly once');
 
@@ -839,6 +844,41 @@ test('Trace Explorer renders cycle-safe Span Waterfall and opens Span Payload in
   assert.equal(inspector.querySelector('script'), null);
   assert.equal(inspector.querySelector('img'), null);
 
+  // Shortcuts select a span without a request, and the row list keeps its place on refresh.
+  const requests = calls.length;
+  assert.equal(ctx.root.querySelector('[data-jump-kind="error"]').dataset.jumpSpan, 'sp-child');
+  ctx.root.querySelector('[data-jump-kind="slowest"]').click();
+  assert.equal(calls.length, requests);
+  ctx.root.querySelector('.waterfall-list').scrollTop = 420;
+  await telemetryView.refresh(ctx);
+  assert.equal(ctx.root.querySelector('.waterfall-list').scrollTop, 420);
+
+  // Back removes only trace_id and returns to the list.
+  ctx.state.params.agent_id = 'agent-1';
+  ctx.root.querySelector('[data-action="close-waterfall"]').click();
+  assert.deepEqual(navigateCalls.at(-1).opts.params, { agent_id: 'agent-1' });
+  await telemetryView.refresh(ctx);
+  assert.equal(ctx.root.querySelector('.waterfall-panel'), null);
+  assert.ok(ctx.root.querySelector('.traces-table'));
+
+  telemetryView.unmount(ctx);
+});
+
+test('an unknown trace shows the API error with Retry and Back', async () => {
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 'missing' } },
+    responder: (path) => {
+      if (path === '/api/traces/missing') throw new Error('trace not found');
+      return path.startsWith('/api/traces?') ? { enabled: true, traces: [] } : {};
+    },
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 5));
+  const panel = ctx.root.querySelector('.waterfall-panel');
+  assert.match(panel.textContent, /trace not found/);
+  assert.match(panel.textContent, /Retry/);
+  assert.ok(panel.querySelector('[data-action="close-waterfall"]'));
   telemetryView.unmount(ctx);
 });
 
