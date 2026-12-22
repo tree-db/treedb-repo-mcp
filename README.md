@@ -200,6 +200,13 @@ Supported embedding environment variables (matching `--embed-*` flags): `TREEDB_
 
 See **[`docs/clients.md`](docs/clients.md)** for full setup snippets across **Claude Code**, **OpenAI Codex**, **Cursor**, **Pi (`setup --client pi` with hybrid `toolExposure` + `@snissn/pi-treedb`)**, and shared Streamable HTTP daemons, plus [`server.json`](server.json) for Official MCP Registry metadata and [`scripts/demo.sh`](scripts/demo.sh) for a zero-network local walkthrough.
 
+**Claude Code** also has a plugin that adds dashboard presence and live peer messages. See **[`docs/claude-code.md`](docs/claude-code.md)**:
+
+```sh
+claude plugin marketplace add tree-db/treedb-repo-mcp
+claude plugin install treedb@treedb --config server_url=http://127.0.0.1:7337/mcp
+```
+
 ### Multi-Repo Stdio (Claude Code / Codex / Cursor / Pi)
 
 ```json
