@@ -766,7 +766,7 @@ test('Trace Explorer renders cycle-safe Span Waterfall and opens Span Payload in
           top_errors: [{ error_type: 'tool_error', count: 1, sample_trace_id: 'tr-1', sample_message: xssPayload }],
         };
       }
-      if (path === '/api/traces/tr-1') {
+      if (path === '/api/traces/tr-1?payloads=0') {
         return {
           enabled: true,
           trace_id: 'tr-1',
@@ -824,10 +824,10 @@ test('Trace Explorer renders cycle-safe Span Waterfall and opens Span Payload in
 
   // The click only changes the URL. The refresh that follows loads the trace, once.
   assert.deepEqual(navigateCalls, [{ view: 'telemetry', opts: { subview: 'traces', params: { trace_id: 'tr-1' } } }]);
-  assert.equal(calls.filter((p) => p === '/api/traces/tr-1').length, 0);
+  assert.equal(calls.filter((p) => p === '/api/traces/tr-1?payloads=0').length, 0);
   await telemetryView.refresh(ctx);
   await telemetryView.refresh(ctx);
-  assert.equal(calls.filter((p) => p === '/api/traces/tr-1').length, 1);
+  assert.equal(calls.filter((p) => p === '/api/traces/tr-1?payloads=0').length, 1);
   assert.equal(ctx.root.querySelector('.traces-table'), null, 'an open trace replaces the list');
   const spanRows = ctx.root.querySelectorAll('[data-span-id]');
   assert.equal(spanRows.length, 2, 'cycle-safe traversal must visit each span exactly once');
@@ -868,7 +868,7 @@ test('an unknown trace shows the API error with Retry and Back', async () => {
   const { ctx } = makeCtx({
     state: { subview: 'traces', window: '24h', params: { trace_id: 'missing' } },
     responder: (path) => {
-      if (path === '/api/traces/missing') throw new Error('trace not found');
+      if (path === '/api/traces/missing?payloads=0') throw new Error('trace not found');
       return path.startsWith('/api/traces?') ? { enabled: true, traces: [] } : {};
     },
   });
@@ -1177,7 +1177,7 @@ test('Traces subview auto-loads trace waterfall when trace_id deep-link param is
     responder: (path) => {
       calls.push(path);
       if (path.startsWith('/api/traces/rollups')) return { total_spans: 0 };
-      if (path === `/api/traces/${tid}`) {
+      if (path === `/api/traces/${tid}?payloads=0`) {
         return {
           trace_id: tid,
           roots: [
@@ -1197,7 +1197,7 @@ test('Traces subview auto-loads trace waterfall when trace_id deep-link param is
   await telemetryView.refresh(ctx);
   await new Promise((r) => setTimeout(r, 20));
 
-  assert.ok(calls.includes(`/api/traces/${tid}`), `expected /api/traces/${tid} fetch, got ${calls.join(', ')}`);
+  assert.ok(calls.includes(`/api/traces/${tid}?payloads=0`), `expected /api/traces/${tid} fetch, got ${calls.join(', ')}`);
   assert.equal(ctx.root.querySelectorAll('[data-span-id="sp-root"]').length, 1);
 
   telemetryView.unmount(ctx);
@@ -1368,10 +1368,10 @@ test('a refresh replaces a search that is still waiting to start', async () => {
 
 test('Back between spans selects without a request, also while the trace is loading', async () => {
   let release;
-  const spans = ['a', 'b'].map((id) => ({ span: { trace_id: 't', span_id: id, op_name: id, start_ns: 1, duration_ms: 1 } }));
+  const spans = ['a', 'b'].map((id) => ({ span: { trace_id: 't', span_id: id, op_name: id, start_ns: 1, duration_ms: 1 }, has_payload: false }));
   const { ctx, calls } = makeCtx({
     state: { subview: 'traces', params: { trace_id: 't', span_id: 'b' } },
-    responder: (path) => (path === '/api/traces/t' ? new Promise((r) => { release = () => r({ trace_id: 't', roots: spans }); }) : { enabled: true, traces: [] }),
+    responder: (path) => (path.startsWith('/api/traces/t?') ? new Promise((r) => { release = () => r({ trace_id: 't', roots: spans }); }) : { enabled: true, traces: [] }),
   });
   await telemetryView.mount(ctx);
   await telemetryView.refresh(ctx);
@@ -1388,5 +1388,58 @@ test('Back between spans selects without a request, also while the trace is load
   go('b');
   assert.equal(selected(), 'b');
   assert.equal(calls.length, requests);
+  telemetryView.unmount(ctx);
+});
+
+test('span payloads load on selection, late replies are ignored, and errors can be retried', async () => {
+  const calls = [];
+  const waiting = new Map();
+  const span = (id) => ({ span: { span_id: id, op_name: 'chat', status: 'ok', duration_ms: 5 }, has_payload: id !== 'bare' });
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
+    responder: (path) => {
+      calls.push(path);
+      const m = path.match(/^\/api\/traces\/t5\/spans\/(\w+)$/);
+      if (m) return new Promise((resolve, reject) => waiting.set(m[1], { resolve, reject }));
+      if (path.startsWith('/api/traces/t5')) return { enabled: true, trace_id: 't5', roots: ['a', 'b', 'bare'].map(span) };
+      return { enabled: true, traces: [] };
+    },
+  });
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  const pick = async (id) => { ctx.root.querySelector(`[data-span-id="${id}"]`).click(); await tick(); };
+  const inspector = () => ctx.root.querySelector('.span-inspector').textContent;
+  const spanCalls = () => calls.filter((p) => p.includes('/spans/')).length;
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await tick();
+  assert.ok(calls.includes('/api/traces/t5?payloads=0'));
+  assert.equal(spanCalls(), 0);
+
+  await pick('a');
+  assert.match(inspector(), /Loading span details/);
+  await pick('b');
+  waiting.get('a').resolve({ span: { span_id: 'a', output_text: 'late text' } });
+  await tick();
+  assert.doesNotMatch(inspector(), /late text/);
+  waiting.get('b').resolve({ span: { span_id: 'b', output_text: 'text of b' } });
+  await tick();
+  assert.match(inspector(), /text of b/);
+
+  await pick('bare');
+  assert.match(inspector(), /No payload fields/);
+  await pick('b');
+  assert.match(inspector(), /text of b/);
+  assert.equal(spanCalls(), 2, 'a loaded span is kept, and a span without payload is not requested');
+
+  // The reply to "a" arrives while a span without payload is selected.
+  await pick('a');
+  await pick('bare');
+  waiting.get('a').resolve({ span: { span_id: 'a', output_text: 'late text' } });
+  await tick();
+  await pick('a');
+  assert.equal(spanCalls(), 4, 'a dropped reply is requested again');
+  waiting.get('a').reject(new Error('span fetch failed'));
+  await tick();
+  assert.match(inspector(), /span fetch failed/);
   telemetryView.unmount(ctx);
 });
