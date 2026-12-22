@@ -139,7 +139,7 @@ func GenerateTypeScriptClient(routes []RouteMeta) string {
 		if !isEmptyType(rt.RespType) {
 			respTS = g.tsType(rt.RespType)
 		}
-		pathParams := extractPathParams(rt.Path)
+		pathParams := allocatePathParamBindings(extractPathParams(rt.Path), rt.HasReqBody)
 		pathExpr := formatTSPathExpr(rt.Path, pathParams)
 		args := make([]string, 0, len(pathParams)+1)
 		for _, p := range pathParams {
@@ -330,6 +330,109 @@ func isValidTSIdentifier(s string) bool {
 	return true
 }
 
+var tsReservedKeywords = map[string]bool{
+	"arguments":  true,
+	"await":      true,
+	"break":      true,
+	"case":       true,
+	"catch":      true,
+	"class":      true,
+	"const":      true,
+	"continue":   true,
+	"debugger":   true,
+	"default":    true,
+	"delete":     true,
+	"do":         true,
+	"else":       true,
+	"enum":       true,
+	"eval":       true,
+	"export":     true,
+	"extends":    true,
+	"false":      true,
+	"finally":    true,
+	"for":        true,
+	"function":   true,
+	"if":         true,
+	"implements": true,
+	"import":     true,
+	"in":         true,
+	"instanceof": true,
+	"interface":  true,
+	"let":        true,
+	"new":        true,
+	"null":       true,
+	"package":    true,
+	"private":    true,
+	"protected":  true,
+	"public":     true,
+	"return":     true,
+	"static":     true,
+	"super":      true,
+	"switch":     true,
+	"this":       true,
+	"throw":      true,
+	"true":       true,
+	"try":        true,
+	"typeof":     true,
+	"var":        true,
+	"void":       true,
+	"while":      true,
+	"with":       true,
+	"yield":      true,
+}
+
+func sanitizeTSIdentifier(name string) string {
+	var b strings.Builder
+	for i, r := range name {
+		if i == 0 {
+			if unicode.IsLetter(r) || r == '_' || r == '$' {
+				b.WriteRune(r)
+			} else if unicode.IsDigit(r) {
+				b.WriteByte('_')
+				b.WriteRune(r)
+			} else {
+				b.WriteByte('_')
+			}
+			continue
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '$' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "param"
+	}
+	return b.String()
+}
+
+func allocatePathParamBindings(params []string, hasReqBody bool) []string {
+	if len(params) == 0 {
+		return nil
+	}
+	used := map[string]bool{
+		"request": true,
+	}
+	if hasReqBody {
+		used["req"] = true
+	}
+	bindings := make([]string, len(params))
+	for i, p := range params {
+		candidate := sanitizeTSIdentifier(p)
+		if used[candidate] || tsReservedKeywords[candidate] {
+			base := candidate + "Param"
+			candidate = base
+			for n := 2; used[candidate] || tsReservedKeywords[candidate]; n++ {
+				candidate = fmt.Sprintf("%s%d", base, n)
+			}
+		}
+		used[candidate] = true
+		bindings[i] = candidate
+	}
+	return bindings
+}
+
 func extractPathParams(path string) []string {
 	var params []string
 	for _, seg := range strings.Split(path, "/") {
@@ -345,11 +448,13 @@ func extractPathParams(path string) []string {
 	return params
 }
 
-func formatTSPathExpr(path string, params []string) string {
-	if len(params) == 0 {
+func formatTSPathExpr(path string, bindings []string) string {
+	path = strings.TrimSuffix(path, "{$}")
+	if len(bindings) == 0 {
 		return fmt.Sprintf("%q", path)
 	}
 	segs := strings.Split(path, "/")
+	paramIdx := 0
 	for i, seg := range segs {
 		if len(seg) < 2 || seg[0] != '{' || seg[len(seg)-1] != '}' {
 			continue
@@ -358,7 +463,11 @@ func formatTSPathExpr(path string, params []string) string {
 		if name == "" || name == "$" {
 			continue
 		}
-		segs[i] = "${encodeURIComponent(" + name + ")}"
+		if paramIdx >= len(bindings) {
+			break
+		}
+		segs[i] = "${encodeURIComponent(" + bindings[paramIdx] + ")}"
+		paramIdx++
 	}
 	return "`" + strings.Join(segs, "/") + "`"
 }
