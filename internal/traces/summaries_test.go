@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -231,6 +232,10 @@ func TestTraceSummaries_NoWALFastReopenAndBackfill(t *testing.T) {
 		t.Fatalf("Close #1: %v", err)
 	}
 
+	// Simulate a crash by removing the clean-close marker before reopening.
+	if err := os.Remove(filepath.Join(dir, summariesCleanCloseFile)); err != nil {
+		t.Fatalf("remove clean-close marker: %v", err)
+	}
 	// Reopen: no_wal_fast must drop trace_summaries and rebuild in background.
 	ts2, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})
 	if err != nil {
@@ -988,4 +993,224 @@ func TestTraceSummaries_ReopensAfterFailedReset(t *testing.T) {
 		t.Fatalf("expected col reopened and ready: col=%v ready=%v", ts.summaries.col.Load() != nil, ts.SummariesReady())
 	}
 	assertSummariesMatchSpanScan(t, "after reopen", ts, ListTracesQuery{Limit: 10})
+}
+
+// Without a durable log, trace_summaries survives a clean close only.
+func TestTraceSummaries_KeptAfterCleanClose(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	opts := TraceStoreOptions{DisableColumnar: true}
+	changeIndex := func(t *testing.T, dir string) {
+		t.Helper()
+		name := filepath.Join(dir, "db", "index.db")
+		info, err := os.Stat(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(name, time.Time{}, info.ModTime().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		before func(t *testing.T, ts *TraceStore)
+		after  func(t *testing.T, dir string)
+		kept   bool
+	}{
+		{name: "clean close", kept: true},
+		{
+			name: "missing marker as after a crash",
+			after: func(t *testing.T, dir string) {
+				t.Helper()
+				if err := os.Remove(filepath.Join(dir, summariesCleanCloseFile)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:  "another version changed index.db",
+			after: changeIndex,
+		},
+		{
+			name: "pendingRebuild non-empty",
+			before: func(t *testing.T, ts *TraceStore) {
+				t.Helper()
+				ts.stopSummaries()
+				if err := ts.lockWrite(ctx); err != nil {
+					t.Fatal(err)
+				}
+				ts.summaries.pendingRebuild["t1"] = struct{}{}
+				ts.unlockWrite()
+			},
+		},
+		{
+			name: "unreadableCount non-zero",
+			before: func(t *testing.T, ts *TraceStore) {
+				t.Helper()
+				ts.stopSummaries()
+				ts.summaries.failWrite = func() error { return errors.New("storage says no") }
+				if _, err := ts.WriteSpans(ctx, []SpanRecord{{
+					TraceID: "t-unreadable", SpanID: "s1", OpName: "chat", Model: "gpt-5",
+					Status: "ok", StartNs: now.Add(-10 * time.Second).UnixNano(), InputTokens: 5,
+				}}); err != nil {
+					t.Fatalf("WriteSpans with failing summaries: %v", err)
+				}
+				if ts.summaries.unreadableCount.Load() == 0 {
+					t.Fatal("expected unreadableCount > 0")
+				}
+			},
+		},
+		{
+			name: "unreconciled prune mutation",
+			before: func(t *testing.T, ts *TraceStore) {
+				t.Helper()
+				ts.stopSummaries()
+				ts.pruneMutationGen.Add(1)
+			},
+		},
+		{
+			name: "refill pending",
+			before: func(t *testing.T, ts *TraceStore) {
+				t.Helper()
+				ts.stopSummaries()
+				ts.summaries.refill.Store(true)
+			},
+		},
+		{
+			name: "dirty row persisted on disk",
+			before: func(t *testing.T, ts *TraceStore) {
+				t.Helper()
+				ts.stopSummaries()
+				if err := ts.withSummaries(ctx, func(col *collections.Collection) error {
+					doc := traceSummaryDoc{
+						V:              traceSummaryVersion,
+						TraceID:        "t1",
+						Status:         "ok",
+						StartNs:        now.Add(-2 * time.Minute).UnixNano(),
+						LatestStartNs:  now.Add(-2 * time.Minute).UnixNano(),
+						LastSpanNsDesc: startNsDesc(now.Add(-2 * time.Minute).UnixNano()),
+						SpanCount:      999,
+					}
+					doc.setDirty(true)
+					raw, mErr := jsoncodec.Marshal(&doc)
+					if mErr != nil {
+						return mErr
+					}
+					return upsertSummariesBatch(col, [][]byte{traceSummaryKey("t1")}, [][]byte{raw})
+				}); err != nil {
+					t.Fatalf("inject dirty row: %v", err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "traces-clean-summaries")
+			ts, err := OpenTraceStore(dir, opts)
+			if err != nil {
+				t.Fatalf("OpenTraceStore #1: %v", err)
+			}
+			if _, err := ts.WriteSpans(ctx, []SpanRecord{
+				{TraceID: "t1", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now.Add(-2 * time.Minute).UnixNano(), DurationMs: 50, InputTokens: 100},
+				{TraceID: "t2", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "error", ErrorType: "timeout", StartNs: now.Add(-time.Minute).UnixNano(), DurationMs: 25, InputTokens: 40},
+			}); err != nil {
+				t.Fatalf("WriteSpans: %v", err)
+			}
+			ts.StartSummaries()
+			waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			if err := ts.WaitSummariesReady(waitCtx); err != nil {
+				t.Fatalf("WaitSummariesReady #1: %v", err)
+			}
+			if tc.before != nil {
+				tc.before(t, ts)
+			}
+			if err := ts.Close(); err != nil {
+				t.Fatalf("Close #1: %v", err)
+			}
+			if tc.before != nil {
+				if _, err := os.Stat(filepath.Join(dir, summariesCleanCloseFile)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected %s not written for untrusted state, stat err=%v", summariesCleanCloseFile, err)
+				}
+			}
+			if tc.after != nil {
+				tc.after(t, dir)
+			}
+
+			ts2, err := OpenTraceStore(dir, opts)
+			if err != nil {
+				t.Fatalf("OpenTraceStore #2: %v", err)
+			}
+			defer ts2.Close()
+			if _, err := os.Stat(filepath.Join(dir, summariesCleanCloseFile)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the clean-close marker must not outlive open: %v", err)
+			}
+			if got := ts2.summaries.hasReadyState.Load(); got != tc.kept {
+				t.Fatalf("hasReadyState=%v, want %v", got, tc.kept)
+			}
+			if got := ts2.summaries.ready.Load(); got != tc.kept {
+				t.Fatalf("ready=%v, want %v", got, tc.kept)
+			}
+
+			if tc.kept {
+				// Immediate service on StartSummaries with zero full backfill.
+				ts2.StartSummaries()
+				if !ts2.SummariesReady() {
+					t.Fatal("expected SummariesReady() == true immediately after clean reopen")
+				}
+				imm, err := ts2.ListTraces(ctx, ListTracesQuery{Limit: 5})
+				if err != nil {
+					t.Fatalf("ListTraces immediate: %v", err)
+				}
+				if imm.ExecutionPath != ExecutionPathTraceSummaries || imm.ScannedSpans != 0 || len(imm.Traces) != 2 {
+					t.Fatalf("expected immediate trace_summaries hit, got %+v", imm)
+				}
+				if gen := ts2.summaries.buildGen.Load(); gen != 0 {
+					t.Fatalf("buildGen=%d after clean reopen, want 0 (no backfill)", gen)
+				}
+				assertSummariesMatchSpanScan(t, "after clean reopen", ts2, ListTracesQuery{Limit: 10})
+
+				// Append a new span and verify a subsequent clean reopen preserves it too.
+				if _, err := ts2.WriteSpans(ctx, []SpanRecord{
+					{TraceID: "t3", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now.Add(-30 * time.Second).UnixNano(), DurationMs: 10, InputTokens: 7},
+				}); err != nil {
+					t.Fatalf("WriteSpans t3: %v", err)
+				}
+				if err := ts2.Close(); err != nil {
+					t.Fatalf("Close #2: %v", err)
+				}
+				ts3, err := OpenTraceStore(dir, opts)
+				if err != nil {
+					t.Fatalf("OpenTraceStore #3: %v", err)
+				}
+				defer ts3.Close()
+				if !ts3.summaries.ready.Load() {
+					t.Fatal("expected chained clean reopen to keep summaries ready")
+				}
+				ts3.StartSummaries()
+				chained, err := ts3.ListTraces(ctx, ListTracesQuery{Limit: 5})
+				if err != nil || chained.ExecutionPath != ExecutionPathTraceSummaries || len(chained.Traces) != 3 {
+					t.Fatalf("chained=%+v err=%v", chained, err)
+				}
+				if gen := ts3.summaries.buildGen.Load(); gen != 0 {
+					t.Fatalf("chained buildGen=%d, want 0", gen)
+				}
+				assertSummariesMatchSpanScan(t, "after chained clean reopen", ts3, ListTracesQuery{Limit: 10})
+				return
+			}
+
+			// Untrusted/crash path: must fall back until StartSummaries finishes rebuilding.
+			fb, err := ts2.ListTraces(ctx, ListTracesQuery{Limit: 5})
+			if err != nil || fb.ExecutionPath == ExecutionPathTraceSummaries {
+				t.Fatalf("expected span-scan fallback after drop, got %+v err=%v", fb, err)
+			}
+			ts2.StartSummaries()
+			waitCtx2, cancel2 := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel2()
+			if err := ts2.WaitSummariesReady(waitCtx2); err != nil {
+				t.Fatalf("WaitSummariesReady #2: %v", err)
+			}
+			assertSummariesMatchSpanScan(t, "after rebuild", ts2, ListTracesQuery{Limit: 10})
+		})
+	}
 }
