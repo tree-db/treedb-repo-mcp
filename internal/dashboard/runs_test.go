@@ -199,6 +199,26 @@ func TestJoinRuns_Quiet(t *testing.T) {
 	}
 }
 
+func TestShowQuiet(t *testing.T) {
+	for _, c := range []struct {
+		state string
+		age   time.Duration
+		want  bool
+	}{
+		{"complete", 0, true}, {"hidden", 0, true}, {"missing", 0, true}, {"failed", 0, false},
+		{"partial", quietAfter, true}, {"partial", quietAfter - time.Second, false},
+	} {
+		src := &runSources{}
+		src.states[2] = runSource{State: c.state}
+		if c.age > 0 {
+			src.states[2].CompleteSince = runsNow.Add(-c.age).UTC().Format(time.RFC3339Nano)
+		}
+		if got := src.showQuiet(runsNow); got != c.want {
+			t.Errorf("%s from %s ago: %v", c.state, c.age, got)
+		}
+	}
+}
+
 func TestJoinRuns_ServerSpansStandInForCalls(t *testing.T) {
 	now := runsNow.Unix()
 	span := traces.RunSpans{SessionKey: runSessionA, TraceID: "t", Traces: 1, ShowsWork: true, ServerCalls: 2, ServerErrors: 1, ServerLastNs: now * 1e9}
