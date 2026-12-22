@@ -2,7 +2,9 @@ package coord
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestSessionAgents_BatchLookup(t *testing.T) {
@@ -68,6 +70,31 @@ func TestSessionPresences(t *testing.T) {
 	for _, id := range []string{"", "default", " Default "} {
 		if SessionKey(id) != "" {
 			t.Errorf("%q names a session", id)
+		}
+	}
+}
+
+// An agent that moves on to another session was not in it before.
+func TestSessionPresences_SessionStart(t *testing.T) {
+	svc, done := openTestCoord(t)
+	defer done()
+	const one, two = "33333333-aaaa-bbbb-cccc-000000000001", "33333333-aaaa-bbbb-cccc-000000000002"
+	start := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Second)
+	for i, session := range []string{one, two, strings.ToUpper(two), ""} {
+		svc.SetNowFunc(func() time.Time { return start.Add(time.Duration(i) * time.Hour) })
+		if _, err := svc.TouchPresence(context.Background(), TouchPresenceInput{AgentID: "a1", SessionID: session, Repo: "example/one", Status: "working"}); err != nil {
+			t.Fatal(err)
+		}
+		want := start.Add(time.Duration(min(i, 1)) * time.Hour).Unix()
+		for _, from := range []string{"cache", "store"} {
+			if from == "store" {
+				svc.presence.cacheMu.Lock()
+				clear(svc.presence.cache)
+				svc.presence.cacheMu.Unlock()
+			}
+			if got := svc.SessionPresences(context.Background(), nil); len(got) != 1 || got[0].FirstSeenAt != want {
+				t.Fatalf("step %d, %s: %+v, want start %d", i, from, got, want)
+			}
 		}
 	}
 }
