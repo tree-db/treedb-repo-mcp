@@ -949,6 +949,26 @@ func TestTimeseries_AddsUpToRollups(t *testing.T) {
 	}
 }
 
+func TestTimeseries_TopByCost(t *testing.T) {
+	now := time.Now()
+	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
+	for g := range maxSeries + 3 {
+		for i := range 3 {
+			mustWrite(t, ts, SpanRecord{TraceID: "t", SpanID: fmt.Sprintf("%d-%d", g, i), Model: fmt.Sprintf("busy-%02d", g), StartNs: now.UnixNano() - int64(i), CostUSD: 0.01})
+		}
+	}
+	mustWrite(t, ts, SpanRecord{TraceID: "t", SpanID: "one", Model: "expensive", StartNs: now.UnixNano(), CostUSD: 5})
+	for topBy, wantFirst := range map[string]string{"": "busy-00", "spans": "busy-00", "cost": "expensive"} {
+		res, err := ts.ComputeTimeseries(context.Background(), TimeseriesQuery{Step: "hour", GroupBy: "model", TopBy: topBy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum, _ := addPoints(res); len(res.Series) != maxSeries+1 || res.Series[0].Key != wantFirst || !res.Series[maxSeries].Other || math.Abs(sum.CostUSD-5.45) > 1e-9 {
+			t.Fatalf("top_by=%q: first of %d series is %q, cost %v; want %q", topBy, len(res.Series), res.Series[0].Key, sum.CostUSD, wantFirst)
+		}
+	}
+}
+
 func TestTotalsBlock_LimitsErrorGroups(t *testing.T) {
 	b := newTotalsBuilder()
 	for i := 0; i < maxDistinctErrorGroups+5; i++ {
