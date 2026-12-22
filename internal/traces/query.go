@@ -467,6 +467,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		endNs     int64
 		hasRoot   bool
 		showsWork bool
+		checked   bool // every span that could show work was read
 		toolSeen  map[string]struct{}
 		seenSpans map[string]struct{}
 	}
@@ -751,19 +752,25 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		return found[i].sum.TraceID < found[j].sum.TraceID
 	})
 	if qLow == "" && f.hidesSpans() {
-		// The work can be in spans the filter left out. Look for it until the
-		// page is full. A trace that cannot be checked is not called internal.
-		budget := maxScan
+		// The work can be in spans the filter left out. Look for it until the page
+		// is full, with what is left of the scan limit. Traces that are not checked
+		// for lack of it are left out, and the answer is marked as truncated.
+		budget := maxScan - scanned
 		for i, kept := 0, 0; i < len(found) && kept <= offset+limit; i++ {
 			acc := found[i]
 			if !acc.showsWork {
+				if budget <= 0 {
+					truncated = true
+					break
+				}
 				works, read, err := s.traceShowsWork(ctx, &f, acc.sum.TraceID, budget)
 				if err != nil {
 					return res, err
 				}
 				budget -= read
-				truncated = truncated || budget <= 0
-				acc.showsWork = works || budget <= 0
+				scanned += read
+				acc.showsWork, acc.checked = works, budget > 0 || works
+				truncated = truncated || !acc.checked
 			}
 			if acc.showsWork || !hideInternal {
 				kept++
@@ -776,7 +783,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		if hideInternal && !acc.showsWork {
 			continue
 		}
-		acc.sum.Internal = !acc.showsWork && qLow == ""
+		acc.sum.Internal = !acc.showsWork && qLow == "" && (acc.checked || !f.hidesSpans())
 		durMs := (acc.endNs - acc.sum.StartNs) / int64(time.Millisecond)
 		if durMs < 0 {
 			durMs = 0
