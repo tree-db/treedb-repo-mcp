@@ -1,0 +1,106 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { diffLineKind, looksLikeDiff, plainText, renderInline, renderRich, safeLink } from './rich-text.js';
+import { flattenSpanTree } from './trace-rows.js';
+import { firstWindow, missingText, moveWindow, shownSteps, stepParts, stepText, transcriptSteps } from './transcript.js';
+
+// Builds plain objects, so a test sees exactly which elements and attributes are made.
+const el = (tag, attrs, ...children) => ({ tag, attrs: attrs || {}, children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) });
+const walk = (nodes) => [nodes].flat(Infinity).flatMap((n) => (typeof n === 'string' ? [] : [n, ...walk(n.children)]));
+const text = (nodes) => [nodes].flat(Infinity).map((n) => (typeof n === 'string' ? n : text(n.children))).join('');
+const tags = (raw) => walk(renderRich(el, raw)).map((n) => n.tag);
+
+const node = (span_id, fields = {}, children = [], extra = {}) => ({ span: { span_id, status: 'ok', ...fields }, children, has_payload: true, ...extra });
+
+test('hostile text stays text, and only http links work', () => {
+  const raw = '<script>x()</script> <img src=x onerror=x()> ![pic](https://example.com/p.png)\n[a](javascript:x()) [b](data:text/html,x) [c](//example.com) [d](https://example.com/ok)';
+  const nodes = walk(renderRich(el, raw));
+  assert.deepEqual([...new Set(nodes.map((n) => n.tag))].sort(), ['a', 'p']);
+  assert.deepEqual(nodes.filter((n) => n.tag === 'a').map((n) => n.attrs.href), ['https://example.com/p.png', 'https://example.com/ok']);
+  for (const a of nodes.filter((n) => n.tag === 'a')) assert.equal(a.attrs.rel, 'noopener noreferrer');
+  assert.ok(text(renderRich(el, raw)).includes('<script>x()</script>'));
+  for (const bad of ['javascript:x()', ' JaVaScRiPt:x()', 'data:text/html,x', 'file:///etc/hosts', 'nonsense']) assert.equal(safeLink(bad), '', bad);
+});
+
+test('links keep balanced brackets and drop trailing punctuation', () => {
+  const hrefs = (raw) => renderInline(el, raw).filter((n) => n.tag === 'a').map((n) => n.attrs.href);
+  assert.deepEqual(hrefs('see https://example.com/a_(b), then (https://example.com/c).'), ['https://example.com/a_(b)', 'https://example.com/c']);
+  assert.deepEqual(hrefs('[x](https://example.com/a_(b))'), ['https://example.com/a_(b)']);
+});
+
+test('Markdown blocks become elements and lose no text', () => {
+  assert.deepEqual(tags('# Title\n\npara **bold** `code`\n\n- a\n- b\n\n3. c\n\n> q\n\n| a |\n| - |'), ['p', 'p', 'strong', 'code', 'ul', 'li', 'li', 'ol', 'li', 'blockquote', 'pre']);
+  assert.equal(renderRich(el, '3. c')[0].attrs.start, '3');
+  const fenced = renderRich(el, '```js\n# not a heading\n```\nafter');
+  assert.deepEqual(fenced.map((n) => [n.tag, text(n)]), [['pre', '# not a heading'], ['p', 'after']]);
+  assert.equal(text(renderRich(el, '```\nnever closed')), 'never closed');
+});
+
+test('very long and awkward input is handled quickly', () => {
+  const started = performance.now();
+  for (const raw of ['x'.repeat(5e6), '`'.repeat(1e5), '['.repeat(1e5), '**a'.repeat(3e4), '[a]('.repeat(25000), 'https://a('.repeat(1e4), '> '.repeat(5e4), '-\n'.repeat(5e4), '\x1b]'.repeat(5e4)]) renderRich(el, raw);
+  const ms = performance.now() - started;
+  assert.ok(ms < 3000, `${Math.round(ms)} ms`);
+  assert.deepEqual(tags('x'.repeat(100001)), ['pre']);
+});
+
+test('terminal codes are removed, and reordering characters are made visible', () => {
+  assert.equal(plainText('\x1b[1;32mok\x1b[0m\r\n\x1b]0;title\x07done\x00\t.'), 'ok\ndone\t.');
+  assert.equal(plainText('a\u202eb'), 'a\ufffdb');
+});
+
+test('diffs are recognised by their headers only', () => {
+  assert.ok(looksLikeDiff('diff --git a/x b/x\n+y'));
+  assert.ok(looksLikeDiff('@@ -1,2 +1 @@\n-y'));
+  assert.ok(!looksLikeDiff('- a list\n+ a plus'));
+  assert.deepEqual(['+a', '-a', '+++ b/x', '--- a/x', '@@ -1 +1 @@', ' a'].map(diffLineKind), ['add', 'del', 'meta', 'meta', 'meta', '']);
+});
+
+const rows = () => flattenSpanTree([
+  node('u', { op_name: 'user_input' }),
+  node('a', { op_name: 'chat' }, [
+    node('t', { op_name: 'execute_tool', tool_name: 'Task' }, [
+      node('wrap', { op_name: 'internal' }, [node('sub', { op_name: 'chat' }, [node('subtool', { tool_name: 'Read' })])]),
+    ]),
+    node('t2', { op_name: 'execute_tool', tool_name: 'Bash' }),
+  ]),
+  node('view-1', { op_name: 'Turn 1' }, [node('p', { op_name: 'log_event' }, [], { label: 'user_prompt' })]),
+  node('noise', { op_name: 'log_event' }),
+  node('boom', { op_name: 'log_event', status: 'error' }),
+]);
+
+test('steps keep their order, and work inside a tool is grouped under it', () => {
+  const { steps, skipped } = transcriptSteps(rows());
+  assert.deepEqual(steps.map((s) => [s.id, s.role]), [['u', 'user'], ['a', 'agent'], ['t', 'tool'], ['t2', 'tool'], ['p', 'user'], ['boom', 'error']]);
+  assert.deepEqual(steps[2].inner.map((s) => s.id), ['sub', 'subtool']);
+  assert.equal(skipped, 2, 'internal and noise, but not the Turn heading');
+  const win = { start: 1, end: 4 };
+  assert.deepEqual(shownSteps(steps, win, new Set()).map((s) => s.id), ['a', 't', 't2']);
+  assert.deepEqual(shownSteps(steps, win, new Set(['t'])).map((s) => s.id), ['a', 't', 'sub', 'subtool', 't2']);
+  assert.deepEqual(firstWindow(steps, 'subtool'), { start: 2, end: 6 });
+  assert.deepEqual(firstWindow(steps, 'gone'), { start: 0, end: 6 });
+});
+
+test('paging covers every step and never draws more than 200', () => {
+  let win = moveWindow({ start: 0, end: 0 }, 1000, 'first');
+  assert.deepEqual(win, { start: 0, end: 20 });
+  for (let i = 0; i < 60; i += 1) {
+    const next = moveWindow(win, 1000, 'later');
+    assert.ok(next.start <= win.end && next.end - next.start <= 200);
+    win = next;
+  }
+  assert.deepEqual(win, { start: 800, end: 1000 });
+  assert.deepEqual(moveWindow(win, 1000, 'earlier'), { start: 780, end: 980 });
+  assert.deepEqual(moveWindow(win, 1000, 'last'), { start: 980, end: 1000 });
+  assert.deepEqual(moveWindow({ start: 0, end: 5 }, 5, 'later'), { start: 0, end: 5 });
+});
+
+test('a step shows only text the client sent, and says when there is none', () => {
+  assert.deepEqual(stepParts('tool', { output_text: 'claude_code.tool_result' }), []);
+  assert.deepEqual(stepParts('agent', { input_text: 'in', output_text: 'out' }).map((p) => p.as), ['closed', 'rich']);
+  assert.deepEqual(stepParts('tool', { tool_args_json: '{}', tool_result_text: 'r', output_text: 'r', error_message: 'e' }).map((p) => p.label), ['Arguments', 'Result', 'Error']);
+  assert.match(missingText('user', { client: 'claude-code' }), /OTEL_LOG_USER_PROMPTS=1/);
+  assert.match(missingText('agent', { client: 'agy' }), /No reply text/);
+  assert.equal(stepText('tool', { tool_args_json: '{"a":1}', tool_result_text: 'ok' }), 'Arguments:\n{\n  "a": 1\n}\n\nResult:\nok');
+});
