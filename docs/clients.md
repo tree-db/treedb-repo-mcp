@@ -22,6 +22,14 @@ Target a specific client with `--client claude|codex|cursor|antigravity|pi|all`,
 
 ## 2. Claude Code
 
+See **[TreeDB with Claude Code](claude-code.md)** for the plugin (dashboard presence and live peer messages), verification, good practice and troubleshooting.
+
+### Shared Streamable HTTP Daemon
+
+```sh
+claude mcp add --transport http --scope user treedb http://127.0.0.1:7337/mcp
+```
+
 ### CLI One-Liner (Multi-Repo Stdio)
 
 ```sh

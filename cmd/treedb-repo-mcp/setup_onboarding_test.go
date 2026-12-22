@@ -164,3 +164,57 @@ func TestDeriveEndpointURL_StripsCredentialsAndQuery(t *testing.T) {
 		t.Fatalf("got health=%q, want https://example.com:7337/health", health)
 	}
 }
+
+func TestBuildIDEDirectiveProfile_ClaudeTools(t *testing.T) {
+	claude := buildIDEDirectiveProfile("claude", "", "fleet")
+	if !strings.Contains(claude, "ToolSearch") || strings.Contains(claude, "EnableMCPTools") {
+		t.Fatalf("claude directive must name ToolSearch and not EnableMCPTools:\n%s", claude)
+	}
+	for _, client := range []string{"", "codex", "cursor", "pi"} {
+		other := buildIDEDirectiveProfile(client, "", "fleet")
+		if strings.Contains(other, "ToolSearch") || !strings.Contains(other, "EnableMCPTools=true") {
+			t.Fatalf("%q directive changed:\n%s", client, other)
+		}
+	}
+}
+
+func TestPrintClaudePluginHint(t *testing.T) {
+	var out bytes.Buffer
+	printClaudePluginHint(&out, "")
+	if out.Len() != 0 {
+		t.Fatalf("stdio setup must not suggest the HTTP plugin, got:\n%s", out.String())
+	}
+	printClaudePluginHint(&out, "https://user:secret@example.test/mcp?token=hidden")
+	got := out.String()
+	if !strings.Contains(got, "server_url=https://example.test/mcp\n") || strings.Contains(got, "secret") || strings.Contains(got, "hidden") {
+		t.Fatalf("unexpected hint:\n%s", got)
+	}
+}
+
+func TestRunSetupClaudeReplacesGenericDirective(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	path := filepath.Join(home, ".claude", "CLAUDE.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := "# Mine\n\n" + buildIDEDirectiveProfile("", "", "fleet") + "\nKeep me.\n"
+	if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSetup([]string{"--client", "claude", "--url", "http://127.0.0.1:7337/mcp"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(raw)
+	if strings.Contains(got, "EnableMCPTools") || !strings.Contains(got, "ToolSearch") {
+		t.Fatalf("directive was not replaced:\n%s", got)
+	}
+	if strings.Count(got, setupDirectiveStart) != 1 || !strings.HasPrefix(got, "# Mine\n") || !strings.Contains(got, "Keep me.") {
+		t.Fatalf("user text or block count changed:\n%s", got)
+	}
+}
