@@ -184,6 +184,12 @@ type SpanNode struct {
 	// HasPayload is set only by OmitPayloads: the span has payload text that was
 	// left out of this response. It is never stored.
 	HasPayload bool `json:"has_payload,omitempty"`
+
+	// Set only by GetTraceTurns, and never stored. Label and Decision come from
+	// attributes, so a redacted caller does not get them.
+	Label         string   `json:"label,omitempty"`
+	Decision      string   `json:"decision,omitempty"`
+	MergedSpanIDs []string `json:"merged_span_ids,omitempty"`
 }
 
 // TraceTree is the full cycle-safe nested span tree for one trace_id.
@@ -826,6 +832,11 @@ func (s *TraceStore) listSpanMetadataByTraceIDLocked(
 // GetTraceTree returns the cycle-safe nested span tree for traceID, applying
 // optional Stage 0 RLS Scope filtering and payload redaction.
 func (s *TraceStore) GetTraceTree(ctx context.Context, traceID string, scope *SecurityContext) (*TraceTree, bool, error) {
+	return s.readTraceTree(ctx, traceID, scope, false)
+}
+
+// readTraceTree builds the span tree. turns also groups a flat Claude Code session.
+func (s *TraceStore) readTraceTree(ctx context.Context, traceID string, scope *SecurityContext, turns bool) (*TraceTree, bool, error) {
 	if s == nil {
 		return nil, false, errors.New("traces: nil TraceStore")
 	}
@@ -839,17 +850,27 @@ func (s *TraceStore) GetTraceTree(ctx context.Context, traceID string, scope *Se
 	}
 	visible := make([]SpanRecord, 0, len(spans))
 	for i := range spans {
-		sp := spans[i]
-		if !cs.allows(&sp) {
-			continue
+		if cs.allows(&spans[i]) {
+			visible = append(visible, spans[i])
 		}
-		if cs != nil && cs.redactPayloads {
-			stripSpanPayloads(&sp)
-		}
-		visible = append(visible, sp)
 	}
 	if len(visible) == 0 {
 		return nil, false, nil
+	}
+	// Read the grouping keys before redaction clears the attributes.
+	var claudeEvents []claudeEvent
+	if turns && isFlatClaudeTrace(visible) {
+		claudeEvents = make([]claudeEvent, len(visible))
+		for i := range visible {
+			claudeEvents[i] = readClaudeEvent(visible[i].AttributesJSON)
+			claudeEvents[i].pruned = visible[i].PayloadStripped
+		}
+	}
+	redacted := cs != nil && cs.redactPayloads
+	if redacted {
+		for i := range visible {
+			stripSpanPayloads(&visible[i])
+		}
 	}
 
 	tree := &TraceTree{
@@ -923,10 +944,14 @@ func (s *TraceStore) GetTraceTree(ctx context.Context, traceID string, scope *Se
 		parent.Children = append(parent.Children, n)
 	}
 
-	sortSpanNodes(tree.Roots)
-	for _, n := range nodes {
-		if len(n.Children) > 1 {
-			sortSpanNodes(n.Children)
+	if claudeEvents != nil {
+		groupClaudeTurns(tree, nodes, claudeEvents, redacted)
+	} else {
+		sortSpanNodes(tree.Roots)
+		for _, n := range nodes {
+			if len(n.Children) > 1 {
+				sortSpanNodes(n.Children)
+			}
 		}
 	}
 

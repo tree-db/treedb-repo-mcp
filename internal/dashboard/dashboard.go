@@ -3187,7 +3187,11 @@ func (h *Handler) handleGetTraceTree(w http.ResponseWriter, r *http.Request, tra
 		})
 		return
 	}
-	tree, found, err := ts.GetTraceTree(r.Context(), traceID, h.traceScopeForRequest(r))
+	read := ts.GetTraceTree
+	if r.URL.Query().Get("view") == "turns" {
+		read = ts.GetTraceTurns
+	}
+	tree, found, err := read(r.Context(), traceID, h.traceScopeForRequest(r))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

@@ -38,12 +38,18 @@ export function flattenSpanTree(roots) {
     const depth = stack.length - 1;
     const parent = frame.row ? frame.row.index : -1;
     const index = rows.length;
-    const row = { id, span, depth, parent, index, hasPayload: Boolean(node.has_payload) };
+    const row = { id, span, label: node.label || '', decision: node.decision || '', depth, parent, index, hasPayload: Boolean(node.has_payload), mergedIds: Array.isArray(node.merged_span_ids) ? node.merged_span_ids.map(String) : [] };
     rows.push(row);
     frame.siblings.push(row);
     stack.push({ row, nodes: list(node.children), next: 0, siblings: [] });
   }
   return rows;
+}
+
+// The row that shows a span. A row can stand for two stored events, and links to either must work.
+export function rowIdFor(rows, spanId) {
+  if (!spanId || rows.some((r) => r.id === spanId)) return spanId;
+  return rows.find((r) => r.mergedIds.includes(spanId))?.id || spanId;
 }
 
 export const hasChildren = (row) => row.end > row.index + 1;
@@ -79,8 +85,8 @@ export function expandTo(rows, collapsed, id) {
 export function findSpans(rows, query) {
   const q = String(query || '').trim().toLowerCase();
   if (!q) return [];
-  return rows.filter(({ id, span }) => id
-    && [span.op_name, span.tool_name, span.model, span.status].some((v) => String(v || '').toLowerCase().includes(q)));
+  return rows.filter(({ id, span, label }) => id
+    && [label, span.op_name, span.tool_name, span.model, span.status].some((v) => String(v || '').toLowerCase().includes(q)));
 }
 
 // The next or previous match after the selected span, going round at the ends.
@@ -154,7 +160,7 @@ export function createSpanList(ctx, opts) {
     const { span } = row;
     const selected = i === selectedIndex;
     const tone = span.status === 'error' ? 'danger' : (span.tool_name ? 'info' : 'ok');
-    const name = span.tool_name ? `${span.op_name || 'tool'}:${span.tool_name}` : (span.op_name || row.id);
+    const name = row.label || (span.tool_name ? `${span.op_name || 'tool'}:${span.tool_name}` : (span.op_name || row.id));
     const parent = hasChildren(row);
     const closed = opts.collapsed.has(row.id);
 
