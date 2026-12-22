@@ -2,31 +2,7 @@
 // Safe DOM construction only; telemetry.js owns state and delegated clicks.
 
 import { fmtCost, prettyPayload } from './telemetry-format.js';
-
-const MAX_WATERFALL_DEPTH = 24;
-
-export function flattenSpanTree(roots) {
-  const rows = [];
-  const visited = new Set();
-  const walk = (node, depth) => {
-    if (!node || typeof node !== 'object') return;
-    const span = node.span || node;
-    const sid = String(span.span_id || '');
-    if (sid) {
-      if (visited.has(sid)) return;
-      visited.add(sid);
-    }
-    rows.push({ span, depth: Math.min(depth, MAX_WATERFALL_DEPTH), hasPayload: Boolean(node.has_payload) });
-    const children = Array.isArray(node.children) ? node.children : [];
-    for (const child of children) {
-      walk(child, depth + 1);
-    }
-  };
-  for (const r of Array.isArray(roots) ? roots : []) {
-    walk(r, 0);
-  }
-  return rows;
-}
+import { createSpanList, findSpans, hasChildren, timeWindow } from './trace-rows.js';
 
 // Span IDs worth jumping to, or null when nothing qualifies. "Slowest" looks only
 // at spans with no children, because a parent always outlasts the work inside it.
@@ -34,13 +10,13 @@ export function findShortcuts(flat) {
   const out = { error: null, slowest: null, costliest: null };
   let slowestMs = 0;
   let highestCost = 0;
-  flat.forEach(({ span, depth }, i) => {
+  flat.forEach((row) => {
+    const { span } = row;
     const id = String(span.span_id || '');
     if (!id) return;
     if (!out.error && span.status === 'error') out.error = id;
-    const isLeaf = !(flat[i + 1]?.depth > depth);
     const ms = Number(span.duration_ms || 0);
-    if (isLeaf && ms > slowestMs) {
+    if (!hasChildren(row) && ms > slowestMs) {
       slowestMs = ms;
       out.slowest = id;
     }
@@ -51,14 +27,6 @@ export function findShortcuts(flat) {
     }
   });
   return out;
-}
-
-// Centre a span's row inside the scrolling list without moving the page.
-export function scrollRowIntoView(root, spanId) {
-  const list = root?.querySelector('.waterfall-list');
-  if (!list) return;
-  const row = [...list.querySelectorAll('.waterfall-row')].find((n) => n.dataset.spanId === spanId);
-  if (row) list.scrollTop = Math.max(0, row.offsetTop - (list.clientHeight - row.offsetHeight) / 2);
 }
 
 // On narrow screens the details sit above the rows, so a click can open them off
@@ -121,34 +89,41 @@ function renderSpanInspector(ctx, listed, detail) {
   );
 }
 
-function renderSpanRow(ctx, { span, depth }, trace, selected) {
-  const { el, fmtDur } = ctx.ui;
-  const sid = String(span.span_id || '');
-  const startNs = Number(span.start_ns || trace.startNs);
-  const durNs = Math.max(0, Number(span.duration_ms || 0) * 1e6);
-  const leftPct = Math.max(0, Math.min(100, ((startNs - trace.startNs) / trace.durNs) * 100));
-  const widthPct = Math.max(1.5, Math.min(100 - leftPct, (durNs / trace.durNs) * 100));
-  const tone = span.status === 'error' ? 'danger' : (span.tool_name ? 'info' : 'ok');
-  const name = span.tool_name ? `${span.op_name || 'tool'}:${span.tool_name}` : (span.op_name || sid);
+export function matchLabel(rows, query, selectedId) {
+  if (!String(query || '').trim()) return '';
+  const matches = findSpans(rows, query);
+  if (matches.length === 0) return 'No matches';
+  const at = matches.findIndex((r) => r.id === selectedId);
+  return at < 0 ? `${matches.length} match${matches.length === 1 ? '' : 'es'}` : `${at + 1} of ${matches.length}`;
+}
 
-  const bar = el('div', { class: `waterfall-bar tone-${tone}` });
-  bar.style.left = `${leftPct.toFixed(2)}%`;
-  bar.style.width = `${widthPct.toFixed(2)}%`;
-  const label = el('div', { class: 'waterfall-label' },
-    el('span', { class: `sdot ${tone}`, 'aria-hidden': 'true' }),
-    el('span', { class: 'mono waterfall-op', title: name }, name),
-  );
-  label.style.paddingLeft = `${depth * 16}px`;
-
-  return el('button', {
+function renderTraceTools(ctx, model, selected, win) {
+  const { el } = ctx.ui;
+  const button = (action, text, label) => el('button', {
     type: 'button',
-    class: `waterfall-row${selected ? ' is-selected' : ''}`,
-    dataset: { spanId: sid },
-    'aria-pressed': String(selected),
-  },
-    label,
-    el('div', { class: 'waterfall-track' }, bar),
-    el('span', { class: 'waterfall-dur mono tabular' }, fmtDur(span.duration_ms)),
+    class: 'btn btn-ghost btn-sm',
+    'aria-label': label,
+    dataset: { action },
+  }, text);
+  const find = el('input', {
+    type: 'search',
+    class: 'trace-find',
+    placeholder: 'Find operation, tool, model or status',
+    'aria-label': 'Find in this trace',
+    onInput: model.onFind,
+    onKeydown: model.onFindKey,
+  });
+  find.value = model.query;
+  return el('div', { class: 'waterfall-summary trace-tools' },
+    find,
+    button('trace-find-prev', '↑', 'Previous match'),
+    button('trace-find-next', '↓', 'Next match'),
+    el('span', { class: 'muted text-xs trace-find-count', role: 'status' }, matchLabel(model.rows, model.query, model.selectedSpanId)),
+    model.rows.some(hasChildren)
+      ? [button('trace-collapse-all', 'Collapse all'), button('trace-expand-all', 'Expand all')]
+      : null,
+    Number(selected?.duration_ms || 0) > 0 ? button('trace-zoom', 'Zoom to span') : null,
+    win.zoomed ? button('trace-zoom-reset', 'Reset zoom') : null,
   );
 }
 
@@ -159,16 +134,11 @@ function renderTraceBody(ctx, model) {
   if (!model.tree) return emptyState('Trace details unavailable');
 
   const { tree } = model;
-  const flat = flattenSpanTree(tree.roots);
+  const flat = model.rows;
   if (flat.length === 0) return emptyState('No spans found in this trace');
 
-  const startNs = Number(tree.start_ns || 0);
-  const trace = {
-    startNs,
-    durNs: Math.max(1, Number(tree.end_ns || 0) - startNs || Number(tree.duration_ms || 0) * 1e6 || 1),
-  };
-  const isSelected = (span) => Boolean(model.selectedSpanId) && String(span.span_id || '') === model.selectedSpanId;
-  const selected = flat.find(({ span }) => isSelected(span))?.span;
+  const win = timeWindow(tree, flat, model.zoomId);
+  const selected = model.selectedSpanId ? flat.find((row) => row.id === model.selectedSpanId)?.span : null;
   const shortcuts = findShortcuts(flat);
 
   return el('div', null,
@@ -189,10 +159,17 @@ function renderTraceBody(ctx, model) {
           : null
       )),
     ),
+    renderTraceTools(ctx, model, selected, win),
     el('div', { class: 'trace-columns' },
-      el('div', { class: 'waterfall-list', role: 'group', 'aria-label': 'Spans' },
-        flat.map((row) => renderSpanRow(ctx, row, trace, isSelected(row.span))),
-      ),
+      createSpanList(ctx, {
+        rows: flat,
+        collapsed: model.collapsed,
+        selectedId: model.selectedSpanId,
+        query: model.query,
+        win,
+        scrollTop: model.scrollTop,
+        onKey: model.onKey,
+      }),
       selected
         ? renderSpanInspector(ctx, selected, model.detail)
         : el('p', { class: 'muted text-xs waterfall-hint' }, 'Select a span to see its details here.'),
@@ -200,7 +177,8 @@ function renderTraceBody(ctx, model) {
   );
 }
 
-// model: { traceId, tree, loading, error, selectedSpanId, onRetry, detail }
+// model: { traceId, tree, rows, loading, error, selectedSpanId, collapsed, query, zoomId,
+//   scrollTop, detail, onRetry, onKey, onFind, onFindKey }
 export function renderTracePanel(ctx, model) {
   const { el } = ctx.ui;
   return el('div', { class: 'panel-card waterfall-panel', 'data-waterfall-trace': model.traceId },

@@ -2,9 +2,12 @@
 // Safe DOM construction only; all interactions use delegated addEventListener.
 
 import { costTitle, fmtCost, prettyPayload } from './telemetry-format.js';
-import { flattenSpanTree, renderTracePanel, revealInspector, scrollRowIntoView } from './trace-view.js';
+import {
+  expandTo, findSpans, flattenSpanTree, hasChildren, highlightRows, keyAction, redrawRows, showRow, stepMatch,
+} from './trace-rows.js';
+import { matchLabel, renderTracePanel, revealInspector } from './trace-view.js';
 
-export { flattenSpanTree } from './trace-view.js';
+export { flattenSpanTree } from './trace-rows.js';
 export { fmtCost };
 
 const VALID_SUBVIEWS = ['calls', 'health', 'failures', 'clients', 'sessions', 'traces'];
@@ -247,6 +250,11 @@ function createInitialState() {
     traceTreeData: null,
     selectedSpanId: '',
     spanCache: new Map(),
+    spanSettleTimer: null,
+    traceRows: [],
+    traceCollapsed: new Set(),
+    traceFind: '',
+    traceZoomId: '',
     spanRequest: null,
     traceScrollTop: 0,
   };
@@ -1170,7 +1178,8 @@ function spanDetail(ctx) {
   const id = st.selectedSpanId;
   if (!id || !st.traceTreeData) return null;
   if (st.spanCache.has(id)) return { span: st.spanCache.get(id) };
-  if (!flattenSpanTree(st.traceTreeData.roots).some((row) => row.span.span_id === id && row.hasPayload)) return null;
+  if (!st.traceRows.some((row) => row.id === id && row.hasPayload)) return null;
+  if (st.spanSettleTimer) return { loading: true };
   if (st.spanRequest?.id !== id) void loadSpan(ctx, id);
   return { loading: !st.spanRequest.error, error: st.spanRequest.error, onRetry: () => void loadSpan(ctx, id, true) };
 }
@@ -1199,27 +1208,95 @@ function renderTracePage(ctx) {
   const oldInspector = st.bodyEl.querySelector('.span-inspector');
   if (oldList) st.traceScrollTop = oldList.scrollTop || 0;
   const inspectorTop = oldInspector?.dataset.inspectSpan === st.selectedSpanId ? oldInspector.scrollTop : 0;
-  const focused = document.activeElement?.closest?.('.waterfall-row, .trace-shortcut, .trace-back');
+  const focused = document.activeElement?.closest?.('.waterfall-panel button, .trace-find');
   const focusSel = focused?.dataset.spanId
     ? `.waterfall-row[data-span-id="${CSS.escape(focused.dataset.spanId)}"]`
-    : (focused?.dataset.jumpKind ? `[data-jump-kind="${focused.dataset.jumpKind}"]` : (focused ? '.trace-back' : ''));
+    : (focused?.dataset.jumpKind ? `[data-jump-kind="${focused.dataset.jumpKind}"]`
+      : (focused?.dataset.action ? `[data-action="${focused.dataset.action}"]` : (focused ? '.trace-find' : '')));
+  const caret = focused?.selectionStart;
 
   ctx.ui.setSearchSummary(0, null);
   ctx.ui.clearAndAppend(st.bodyEl, renderTracePanel(ctx, {
     traceId: st.activeTraceId,
     tree: st.traceTreeData,
+    rows: st.traceRows,
+    collapsed: st.traceCollapsed,
+    query: st.traceFind,
+    zoomId: st.traceZoomId,
+    scrollTop: st.traceScrollTop,
     loading: st.traceTreeLoading,
     error: st.traceTreeError,
     selectedSpanId: st.selectedSpanId,
     onRetry: () => void loadTraceTree(ctx, st.activeTraceId, st.selectedSpanId),
     detail: spanDetail(ctx),
+    onKey: (ev) => handleRowKey(ctx, ev),
+    onFind: (ev) => findInTrace(ev.target.value),
+    onFindKey: (ev) => {
+      if (ev.key !== 'Enter') return;
+      ev.preventDefault();
+      goToMatch(ctx, ev.shiftKey ? -1 : 1);
+    },
   }));
 
   const list = st.bodyEl.querySelector('.waterfall-list');
-  if (list) list.scrollTop = st.traceScrollTop;
+  if (list) {
+    list.scrollTop = st.traceScrollTop;
+    redrawRows(st.bodyEl);
+  }
   const inspector = st.bodyEl.querySelector('.span-inspector');
   if (inspector && inspectorTop) inspector.scrollTop = inspectorTop;
-  if (focusSel) st.bodyEl.querySelector(focusSel)?.focus?.({ preventScroll: true });
+  if (focusSel) {
+    // Reset zoom goes away once used, so fall back to the button beside it.
+    const again = st.bodyEl.querySelector(focusSel) || st.bodyEl.querySelector('[data-action="trace-zoom"]');
+    again?.focus?.({ preventScroll: true });
+    if (again && typeof caret === 'number') again.setSelectionRange?.(caret, caret);
+  }
+}
+
+function findInTrace(query) {
+  st.traceFind = query;
+  highlightRows(st.bodyEl, query);
+  const count = st.bodyEl.querySelector('.trace-find-count');
+  if (count) count.textContent = matchLabel(st.traceRows, query, st.selectedSpanId);
+}
+
+function goToMatch(ctx, step) {
+  const id = stepMatch(st.traceRows, findSpans(st.traceRows, st.traceFind), st.selectedSpanId, step);
+  if (id) selectSpan(ctx, id);
+}
+
+// Holding an arrow key passes many spans. Load one and record it in the URL only
+// once the keys stop.
+const SPAN_SETTLE_MS = 200;
+
+function handleRowKey(ctx, ev) {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+  const at = st.selectedSpanId || ev.target?.dataset?.spanId || '';
+  const action = keyAction(st.traceRows, st.traceCollapsed, at, ev.key);
+  if (!action) return;
+  ev.preventDefault();
+  if (action.collapse) st.traceCollapsed.add(action.collapse);
+  if (action.expand) st.traceCollapsed.delete(action.expand);
+  if (action.select) {
+    clearTimeout(st.spanSettleTimer);
+    st.selectedSpanId = action.select;
+    const stateRef = st;
+    st.spanSettleTimer = setTimeout(() => {
+      if (st !== stateRef || !st.mounted) return;
+      st.spanSettleTimer = null;
+      rememberSpan(ctx, st.selectedSpanId);
+      if (st.activeSub === 'traces') renderActiveTab(ctx);
+    }, SPAN_SETTLE_MS);
+  }
+  renderActiveTab(ctx);
+  const id = st.selectedSpanId || at;
+  showRow(st.bodyEl, id, { centre: false });
+  st.bodyEl.querySelector(`.waterfall-row[data-span-id="${CSS.escape(id)}"]`)?.focus?.({ preventScroll: true });
+}
+
+function stopSettling() {
+  clearTimeout(st.spanSettleTimer);
+  st.spanSettleTimer = null;
 }
 
 function renderTracesTab(ctx) {
@@ -1637,6 +1714,11 @@ async function loadTraceTree(ctx, traceId, spanId = '') {
   st.traceTreeData = null;
   st.spanCache.clear();
   st.spanRequest = null;
+  stopSettling();
+  st.traceRows = [];
+  st.traceCollapsed = new Set();
+  st.traceFind = '';
+  st.traceZoomId = '';
   st.selectedSpanId = spanId;
   st.traceScrollTop = 0;
   renderActiveTab(ctx);
@@ -1645,9 +1727,10 @@ async function loadTraceTree(ctx, traceId, spanId = '') {
     const data = await ctx.api.get(`/api/traces/${encodeURIComponent(traceId)}?payloads=0`);
     if (st !== stateRef || !st.mounted || gen !== st.traceDetailGen || st.activeTraceId !== traceId) return;
     st.traceTreeData = data;
+    st.traceRows = flattenSpanTree(data?.roots);
     st.traceTreeLoading = false;
     renderActiveTab(ctx);
-    if (spanId) scrollRowIntoView(st.bodyEl, spanId);
+    if (st.selectedSpanId) showRow(st.bodyEl, st.selectedSpanId);
     showTraceHeading();
   } catch (err) {
     if (st !== stateRef || !st.mounted || gen !== st.traceDetailGen || st.activeTraceId !== traceId) return;
@@ -1714,7 +1797,7 @@ function applyDeepLinkParams(ctx) {
       st.deepLinkActive = { ...st.deepLinkActive, trace_id: tid };
       void loadTraceTree(ctx, tid, spanId);
     }
-  } else if (tid && spanId !== st.selectedSpanId) {
+  } else if (tid && spanId !== st.selectedSpanId && !st.spanSettleTimer) {
     // Back or Forward between spans of the open trace.
     showSpan(ctx, spanId);
   } else if (!tid && st.deepLinkTraceId) {
@@ -1730,14 +1813,21 @@ function openTrace(ctx, traceId) {
 }
 
 function showSpan(ctx, spanId) {
+  stopSettling();
   st.selectedSpanId = spanId;
+  expandTo(st.traceRows, st.traceCollapsed, spanId);
   if (st.activeSub !== 'traces' || !st.bodyEl) return;
   renderActiveTab(ctx);
-  if (spanId) scrollRowIntoView(st.bodyEl, spanId);
+  if (spanId) showRow(st.bodyEl, spanId);
   revealInspector(st.bodyEl);
 }
 
-// Selecting a span needs no request, so only the address bar changes.
+function selectSpan(ctx, spanId) {
+  showSpan(ctx, spanId);
+  rememberSpan(ctx, spanId);
+}
+
+// Selecting a span needs no page refresh, so only the address bar changes.
 function rememberSpan(ctx, spanId) {
   if (!ctx.state) return;
   ctx.state.params = { ...(ctx.state.params || {}), span_id: spanId };
@@ -1752,12 +1842,14 @@ function leaveTrace(ctx) {
 }
 
 function closeTrace() {
+  stopSettling();
   st.traceDetailGen += 1;
   st.deepLinkTraceId = '';
   st.deepLinkActive = { ...st.deepLinkActive, trace_id: '' };
   st.activeTraceId = '';
   st.traceTreeLoading = false;
   st.traceTreeData = null;
+  st.traceRows = [];
   st.traceTreeError = '';
   st.selectedSpanId = '';
   if (st.activeSub === 'traces' && st.bodyEl) renderActiveTab(st.ctx);
@@ -1847,6 +1939,18 @@ function handleDelegatedClick(ev) {
       st.tracesFilters.agent_id = '';
       clearTraceDeepLinkParams(ctx);
       void loadTraces(ctx);
+      return;
+    }
+    if (act.startsWith('trace-')) {
+      if (act === 'trace-find-next') goToMatch(ctx, 1);
+      else if (act === 'trace-find-prev') goToMatch(ctx, -1);
+      else {
+        if (act === 'trace-collapse-all') st.traceCollapsed = new Set(st.traceRows.filter(hasChildren).map((r) => r.id));
+        else if (act === 'trace-expand-all') st.traceCollapsed.clear();
+        else if (act === 'trace-zoom') st.traceZoomId = st.selectedSpanId;
+        else if (act === 'trace-zoom-reset') st.traceZoomId = '';
+        renderActiveTab(ctx);
+      }
       return;
     }
     if (act === 'close-waterfall') {
@@ -1961,14 +2065,22 @@ function handleDelegatedClick(ev) {
   // Shortcut -> select that span and bring its row into view
   const jumpBtn = target.closest('[data-jump-span]');
   if (jumpBtn && jumpBtn.dataset.jumpSpan) {
-    showSpan(ctx, jumpBtn.dataset.jumpSpan);
-    rememberSpan(ctx, st.selectedSpanId);
+    selectSpan(ctx, jumpBtn.dataset.jumpSpan);
+    return;
+  }
+
+  // Arrow beside a parent span -> hide or show its children
+  const toggleSpan = target.closest('[data-toggle-span]')?.dataset.toggleSpan;
+  if (toggleSpan) {
+    if (!st.traceCollapsed.delete(toggleSpan)) st.traceCollapsed.add(toggleSpan);
+    renderActiveTab(ctx);
     return;
   }
 
   // Span row -> Span Payload Inspector (check before traceId in case nested)
   const spanBtn = target.closest('[data-span-id]');
   if (spanBtn && spanBtn.dataset.spanId) {
+    stopSettling();
     st.selectedSpanId = spanBtn.dataset.spanId;
     renderActiveTab(ctx);
     revealInspector(st.bodyEl);
@@ -2078,6 +2190,7 @@ export default {
 
   unmount() {
     st.mounted = false;
+    stopSettling();
     if (st.searchTimer) {
       clearTimeout(st.searchTimer);
       st.searchTimer = null;

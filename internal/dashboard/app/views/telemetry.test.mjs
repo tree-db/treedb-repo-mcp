@@ -14,6 +14,13 @@ class FakeNode {
     this.childNodes.push(child);
     return child;
   }
+  insertBefore(child, ref) {
+    if (!ref) return this.appendChild(child);
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.splice(this.childNodes.indexOf(ref), 0, child);
+    return child;
+  }
   removeChild(child) {
     const i = this.childNodes.indexOf(child);
     if (i >= 0) {
@@ -1373,5 +1380,48 @@ test('span payloads load on selection, late replies are ignored, and errors can 
   waiting.get('a').reject(new Error('span fetch failed'));
   await tick();
   assert.match(inspector(), /span fetch failed/);
+  telemetryView.unmount(ctx);
+});
+
+test('a 10,000-span trace draws few rows, and find, collapse and keys still reach the others', async () => {
+  const roots = Array.from({ length: 1000 }, (_, i) => ({
+    span: { span_id: `p${i}`, op_name: 'chat', status: 'ok', duration_ms: 90 },
+    children: Array.from({ length: 9 }, (__, j) => ({
+      span: { span_id: `p${i}c${j}`, op_name: 'execute_tool', status: i === 900 && j === 4 ? 'error' : 'ok', duration_ms: 5 },
+    })),
+  }));
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
+    responder: (path) => (path.startsWith('/api/traces/t5') ? { enabled: true, trace_id: 't5', roots } : { enabled: true, traces: [] }),
+  });
+  const rows = () => ctx.root.querySelectorAll('.waterfall-row');
+  const row = (id) => ctx.root.querySelector(`[data-span-id="${id}"]`);
+  const act = (name) => ctx.root.querySelector(`[data-action="${name}"]`).click();
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(rows().length > 10 && rows().length < 150, `${rows().length} rows drawn`);
+  assert.equal(row('p900c4'), null);
+  assert.equal(row('p0').getAttribute('aria-expanded'), 'true');
+  assert.equal(row('p0c3').getAttribute('aria-level'), '2');
+  assert.equal(row('p0c3').getAttribute('aria-posinset'), '4');
+  assert.equal(row('p0c3').getAttribute('aria-setsize'), '9');
+
+  act('trace-collapse-all');
+  assert.equal(row('p0c3'), null);
+  assert.equal(row('p0').getAttribute('aria-expanded'), 'false');
+
+  const find = ctx.root.querySelector('.trace-find');
+  find.value = 'error';
+  find.dispatchEvent({ type: 'input' });
+  assert.equal(ctx.root.querySelector('.trace-find-count').textContent, '1 match');
+  act('trace-find-next');
+  assert.equal(row('p900c4').getAttribute('aria-selected'), 'true');
+  assert.equal(ctx.root.querySelector('.trace-find').value, 'error');
+  assert.equal(ctx.root.querySelector('.trace-find-count').textContent, '1 of 1');
+  assert.ok(rows().length < 150, `${rows().length} rows drawn`);
+
+  row('p900').querySelector('[data-toggle-span]').click();
+  assert.equal(row('p900').getAttribute('aria-expanded'), 'false');
   telemetryView.unmount(ctx);
 });
