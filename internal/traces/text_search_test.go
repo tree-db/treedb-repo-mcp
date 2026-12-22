@@ -95,6 +95,13 @@ func TestListTraces_TextSearchCoversAllTime(t *testing.T) {
 		scoped.Search.Indexed || scoped.Search.SinceNs != 0 || scoped.Search.OlderUntil != "" {
 		t.Fatalf("scoped search: %+v err=%v", scoped, err)
 	}
+	// Whether a word is rare among all callers must make no difference either.
+	for _, word := range []string{"rareword", "commonword"} {
+		res, err := ts.ListTraces(ctx, ListTracesQuery{Query: word, Scope: &SecurityContext{TenantID: "tenant-a"}})
+		if err != nil || res.Search.Indexed || res.Search.RecentSpans == 0 || (word == "rareword") != (len(res.Traces) == 0) {
+			t.Fatalf("scoped %q: %d traces, %+v err=%v", word, len(res.Traces), res.Search, err)
+		}
+	}
 	// Payload text is neither searched nor quoted for a redacted caller.
 	redacted, err := ts.ListTraces(ctx, ListTracesQuery{Query: "commonword", Scope: &SecurityContext{RedactPayloads: true}, Snippets: true})
 	if err != nil || len(redacted.Traces) != 0 || redacted.Search.Indexed {

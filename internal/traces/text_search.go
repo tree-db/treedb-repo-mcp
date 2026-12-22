@@ -86,6 +86,11 @@ func (s *TraceStore) searchIndexedSpans(ctx context.Context, rawQuery string, f 
 	if !s.bm25Enabled || !f.needPayloads || !hasWord {
 		return 0, 0, false, nil
 	}
+	if cs := f.scope; cs != nil && (len(cs.allowedRepos) > 0 || len(cs.aclGroups) > 0 || (cs.tenantID != "" && !s.opts.EnableEngineRLS)) {
+		// The index cannot leave out spans this caller may not see. They would
+		// decide what is found and how far the search gets.
+		return 0, 0, false, nil
+	}
 	if f.sinceNs > 0 && f.untilNs > 0 && f.sinceNs > f.untilNs {
 		return 0, 0, true, nil
 	}
@@ -138,12 +143,6 @@ func (s *TraceStore) searchIndexedSpans(ctx context.Context, rawQuery string, f 
 			}
 		}
 		return matched, 0, true, nil
-	}
-
-	if cs := f.scope; cs != nil && (len(cs.allowedRepos) > 0 || len(cs.aclGroups) > 0 || (cs.tenantID != "" && !s.opts.EnableEngineRLS)) {
-		// The index cannot leave out spans this caller may not see. They would
-		// decide how far a sliced search gets, and the caller is told that.
-		return 0, 0, false, nil
 	}
 
 	// The word is common, or the query has no searchable word. In the second case
