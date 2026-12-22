@@ -372,7 +372,13 @@ test('cleanAgentTitle removes prompt markup and headlineForAgent falls back to t
   assert.equal(cleanAgentTitle('<USER_REQUEST> hi </USER_REQUEST> <ADDITIONAL_METADATA> The cur…'), 'hi');
   assert.equal(cleanAgentTitle('<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA> Fix the <b>cache</b>'), 'Fix the cache');
   assert.equal(cleanAgentTitle('Keep a < b and 3 > 2'), 'Keep a < b and 3 > 2');
-  assert.equal(cleanAgentTitle('Fix cache <ADDITIONAL_META'), 'Fix cache');
+  for (const clipped of ['<ADDITIONAL_META', '<ADDITIONAL_META...', '<ADDITIONAL_META…', '</USER_REQ...']) {
+    assert.equal(cleanAgentTitle(`Fix cache ${clipped}`), 'Fix cache');
+  }
+  assert.equal(cleanAgentTitle('<system-reminder>note</system-reminder> <a href="x">docs</a>'), 'note docs');
+  for (const kept of ['Fix Vec<T> inference', 'Check low<value && high>limit', 'Use Map<user_id, Row>', 'Fix low<value', 'Wait for it...']) {
+    assert.equal(cleanAgentTitle(kept), kept);
+  }
   assert.equal(headlineForAgent({ display_name: '<ADDITIONAL_METADATA> only metadata', agent_id: 'a1' }), 'a1');
 });
 

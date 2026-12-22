@@ -12,12 +12,19 @@ export function shortWork(text, maxLen = 96) {
   return (sp >= Math.floor(maxLen * 0.6) ? cut.slice(0, sp) : cut) + '…';
 }
 
+// Prompt wrappers have a "_" or "-" in their name. A tag right after a word is
+// code, such as Vec<T>, so it stays. Closing tags and simple formatting go too.
+const PROMPT_TAG = /<\/[a-z_][\w-]*\s*>|(?<!\w)<[a-z]+[-_][\w-]*(?:\s+[\w-]+=[^<>]*)?\s*\/?>|(?<!\w)<(?:a|b|br|code|em|i|p|pre|strong|system|user)(?:\s+[\w-]+=[^<>]*)?\s*\/?>/gi;
+// Titles are clipped with "..." or "…", which can cut a tag in half.
+const CLIPPED_TAG = /(?:<\/|(?<!\w)<)[a-z_][\w-]*(?:\.\.\.|…)?$/i;
+
 // Session titles can hold raw prompt markup. Keep only the words a person wrote.
 export function cleanAgentTitle(text) {
   return shortWork(String(text || '')
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?(?:<\/ADDITIONAL_METADATA>|$)/gi, ' ')
-    .replace(/<\/?[a-z_][^<>]*>/gi, ' ')
-    .replace(/<\/?[a-z_][\w-]*$/i, ' '));
+    .replace(PROMPT_TAG, ' ')
+    .trim()
+    .replace(CLIPPED_TAG, ' '));
 }
 
 export function headlineForAgent(agent) {
