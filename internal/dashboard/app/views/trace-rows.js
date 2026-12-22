@@ -123,7 +123,7 @@ export function barBox(span, win) {
 
 const lists = new WeakMap();
 
-// opts: { rows, collapsed, selectedId, query, win, scrollTop, onKey }
+// opts: { rows, collapsed, selectedId, query, win, scrollTop, onKey, onKeyUp }
 export function createSpanList(ctx, opts) {
   const { el, fmtDur } = ctx.ui;
   const shown = visibleRows(opts.rows, opts.collapsed);
@@ -194,6 +194,7 @@ export function createSpanList(ctx, opts) {
       if (!frame) frame = requestAnimationFrame(() => { frame = 0; draw(); });
     },
     onKeydown: opts.onKey,
+    onKeyup: opts.onKeyUp,
   }, ruler, holder);
 
   // Add and remove only what changed, so focus stays on a row that is still drawn.
@@ -204,6 +205,8 @@ export function createSpanList(ctx, opts) {
     // The selected and first rows stay, so the Tab key can always reach the list.
     if (selectedIndex >= 0) wanted.add(selectedIndex);
     else if (shown.length > 0) wanted.add(0);
+    // So does the row with focus, or the next key press would go nowhere.
+    for (const [i, node] of drawn) if (node === document.activeElement) wanted.add(i);
     for (const [i, node] of drawn) {
       if (wanted.has(i)) continue;
       holder.removeChild(node);
@@ -243,6 +246,12 @@ export function createSpanList(ctx, opts) {
     },
   });
   draw(opts.scrollTop || 0);
+  if (typeof ResizeObserver === 'function') {
+    // A taller window shows more rows without a scroll. Removing the list is a
+    // size change too, and ends the watch.
+    const observer = new ResizeObserver(() => (list.isConnected ? draw() : observer.disconnect()));
+    observer.observe(list);
+  }
   return list;
 }
 

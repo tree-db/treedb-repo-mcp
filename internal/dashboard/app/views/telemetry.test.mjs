@@ -1412,6 +1412,15 @@ test('Back between spans selects without a request, also while the trace is load
   await new Promise((r) => { setTimeout(r, 260); });
   assert.equal(selected(), undefined);
   assert.equal(ctx.state.params.span_id, '');
+
+  // A held key has not settled when its first repeat is late. Letting go settles it.
+  go('a');
+  press('ArrowDown');
+  await new Promise((r) => { setTimeout(r, 260); });
+  assert.equal(ctx.state.params.span_id, 'a');
+  ctx.root.querySelector('.waterfall-list').dispatchEvent({ type: 'keyup', key: 'ArrowDown' });
+  await new Promise((r) => { setTimeout(r, 260); });
+  assert.equal(ctx.state.params.span_id, 'b');
   telemetryView.unmount(ctx);
 });
 

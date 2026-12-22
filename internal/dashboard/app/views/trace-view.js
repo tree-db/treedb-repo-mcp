@@ -169,6 +169,7 @@ function renderTraceBody(ctx, model) {
         win,
         scrollTop: model.scrollTop,
         onKey: model.onKey,
+        onKeyUp: model.onKeyUp,
       }),
       selected
         ? renderSpanInspector(ctx, selected, model.detail)
@@ -178,7 +179,7 @@ function renderTraceBody(ctx, model) {
 }
 
 // model: { traceId, tree, rows, loading, error, selectedSpanId, collapsed, query, zoomId,
-//   scrollTop, detail, onRetry, onKey, onFind, onFindKey }
+//   scrollTop, detail, onRetry, onKey, onKeyUp, onFind, onFindKey }
 export function renderTracePanel(ctx, model) {
   const { el } = ctx.ui;
   return el('div', { class: 'panel-card waterfall-panel', 'data-waterfall-trace': model.traceId },
