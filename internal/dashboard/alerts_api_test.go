@@ -161,6 +161,35 @@ func TestAlertsAPI(t *testing.T) {
 	getJSON(t, h, "/api/alerts", http.StatusForbidden)
 }
 
+// On a busy server only the newest events are read.
+func TestAlertQuietRun_NotAllRead(t *testing.T) {
+	h, md := newOutcomeTestHandler(t)
+	now := time.Now()
+	if _, err := md.ControlStore().RecordTurn(context.Background(), telemetry.TurnInput{AgentID: "agent-a", SessionID: outcomeSession(1), Repo: "example/one", Status: "working", Summary: "Example"}); err != nil {
+		t.Fatal(err)
+	}
+	busy := func(age time.Duration) {
+		spans := make([]traces.SpanRecord, maxRunSpans+1)
+		for i := range spans {
+			spans[i] = traces.SpanRecord{TraceID: "busy", SpanID: fmt.Sprint(age, i), OpName: "chat", Model: "m", Status: "ok", StartNs: now.Add(-age).UnixNano(), DurationMs: 1}
+		}
+		if _, err := md.TraceStore().WriteSpans(context.Background(), spans); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := md.TraceStore().WriteSpans(context.Background(), []traces.SpanRecord{{TraceID: "t", SpanID: "a", SessionID: outcomeSession(1), OpName: "chat", Model: "m", Status: "ok", StartNs: now.Add(-30 * time.Minute).UnixNano(), DurationMs: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	busy(20 * time.Minute)
+	if c := h.checkQuietRuns(context.Background(), now); !c.Complete || len(c.Findings) != 0 || len(c.Holds) != 1 {
+		t.Fatalf("an alert must not end when the last event was not read: %+v", c)
+	}
+	busy(time.Minute)
+	if c := h.checkQuietRuns(context.Background(), now); c.Complete {
+		t.Fatalf("less than 10 minutes were read: %+v", c)
+	}
+}
+
 func TestAlertQuietRun(t *testing.T) {
 	h, md := newOutcomeTestHandler(t)
 	now := time.Now()

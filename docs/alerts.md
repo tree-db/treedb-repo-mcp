@@ -36,7 +36,7 @@ The server can send alerts to Slack or another webhook. The **Settings** page of
 - **New errors:** once for each error, and again when it returns after it was resolved. Errors from before the first check are not sent. After a restart, the check waits until the older hours were counted.
 - **Error rate:** needs at least 50 steps in the last hour. It ends below 80% of the limit.
 - **Cost per day:** once a day. Estimated cost counts, and the message then says "about".
-- **Quiet agents:** ends when the agent has an event again or is no longer working.
+- **Quiet agents:** ends when the agent has an event again or is no longer working. On a very busy server only the newest events are read. If they cover less than 10 minutes, the rule is not checked.
 - When the data of a rule is not complete, nothing begins or ends for it. Settings says so.
 
 ## Messages

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -166,16 +167,18 @@ func (h *Handler) checkQuietRuns(ctx context.Context, now time.Time) alerts.Chec
 	}
 	since := now.Add(-alertRunPeriod)
 	src := h.readRunSources(r, nil, since, now)
-	for _, s := range src.states {
-		if s.State == "failed" {
-			return c
-		}
+	if !src.showQuiet(now) {
+		return c
 	}
 	c.Complete = true
+	partial := slices.ContainsFunc(src.states[:], func(s runSource) bool { return s.State == "partial" })
 	for _, row := range joinRuns(src.agents, src.spans, src.calls, joinOptions{
 		Now: now, Since: since, Until: now, Canonical: h.runRepoNamer(nil), CallsRead: src.states[2].State != "missing", CheckQuiet: true,
 	}) {
 		if !row.Quiet {
+			if partial && row.Status == "working" && row.LastActivityAt == 0 {
+				c.Holds = append(c.Holds, row.Key) // its last event is older than what was read
+			}
 			continue
 		}
 		name := row.SessionID

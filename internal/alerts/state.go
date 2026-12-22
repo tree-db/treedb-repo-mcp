@@ -14,7 +14,7 @@ import (
 
 const stateVersion = 1
 
-// state is what a restart must not forget. It has at most maxDeliveries messages
+// state is what a restart must not forget. It has about maxDeliveries messages
 // and the findings of the last two days, so one small file is enough.
 type state struct {
 	Version    int        `json:"version"`

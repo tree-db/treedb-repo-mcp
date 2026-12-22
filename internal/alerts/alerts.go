@@ -39,7 +39,7 @@ const (
 	checkEvery    = time.Minute
 	forgetAfter   = 48 * time.Hour // longer than any period that a rule looks at
 	maxItems      = 10             // in one message
-	maxDeliveries = 50             // in the log
+	maxDeliveries = 50             // in the log, or more while they wait to be sent
 	maxAttempts   = 5
 	testEvery     = 10 * time.Second
 )
@@ -286,11 +286,18 @@ func (m *Manager) record(checks []Check) {
 	m.save()
 }
 
+// addDelivery drops the oldest messages that are done from a full log. The others
+// are done after a few hours at most.
 func (m *Manager) addDelivery(d Delivery) {
 	m.st.Deliveries = append(m.st.Deliveries, d)
-	if n := len(m.st.Deliveries) - maxDeliveries; n > 0 {
-		m.st.Deliveries = slices.Delete(m.st.Deliveries, 0, n)
-	}
+	n := len(m.st.Deliveries) - maxDeliveries
+	m.st.Deliveries = slices.DeleteFunc(m.st.Deliveries, func(old Delivery) bool {
+		drop := n > 0 && old.State != Pending && old.ID != d.ID
+		if drop {
+			n--
+		}
+		return drop
+	})
 }
 
 func (m *Manager) save() error {
@@ -314,6 +321,9 @@ func (m *Manager) sendDue(ctx context.Context) {
 	}
 	m.mu.Unlock()
 	for _, d := range due {
+		if !m.isPending(d.ID) {
+			continue // muted since then
+		}
 		res := m.target.send(ctx, d)
 		if ctx.Err() != nil {
 			return // stopping is not a failed attempt
@@ -321,7 +331,11 @@ func (m *Manager) sendDue(ctx context.Context) {
 		m.mu.Lock()
 		if i := slices.IndexFunc(m.st.Deliveries, func(x Delivery) bool { return x.ID == d.ID }); i >= 0 {
 			sent := &m.st.Deliveries[i]
+			muted := sent.State == Muted
 			res.apply(sent, m.now())
+			if muted && sent.State != Sent {
+				sent.State, sent.NextAt = Muted, 0 // no other attempt
+			}
 			if sent.State != Pending {
 				sent.dropText()
 			}
@@ -332,6 +346,12 @@ func (m *Manager) sendDue(ctx context.Context) {
 		}
 		m.mu.Unlock()
 	}
+}
+
+func (m *Manager) isPending(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.ContainsFunc(m.st.Deliveries, func(d Delivery) bool { return d.ID == id && d.State == Pending })
 }
 
 // Test sends a message now, also while alerts are muted. It is not repeated.

@@ -249,6 +249,28 @@ func TestMute(t *testing.T) {
 	}
 }
 
+func TestMuteWhileSending(t *testing.T) {
+	for _, code := range []int{200, 500} {
+		f := newFixture(t, nil)
+		f.record([]Check{condition(true, "a")})
+		f.record([]Check{condition(true, "a", "b")})
+		attempts := 0
+		f.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts++
+			if err := f.Mute(time.Hour); err != nil {
+				t.Error(err)
+			}
+			w.WriteHeader(code)
+		})
+		f.sendDue(context.Background())
+		f.after(30*time.Minute, condition(true, "a", "b"))
+		want := map[int]string{200: Sent, 500: Muted}[code]
+		if d := f.Status().Deliveries; attempts != 1 || len(d) != 2 || d[0].State != Muted || d[1].State != want || d[1].NextAt != 0 {
+			t.Fatalf("%d: %d attempts, deliveries = %+v", code, attempts, d)
+		}
+	}
+}
+
 func TestTestMessage(t *testing.T) {
 	f := newFixture(t, nil)
 	f.answers = []int{503}
@@ -391,6 +413,20 @@ func TestState_RoundTrip(t *testing.T) {
 	got, err := loadState(path)
 	if err != nil || fmt.Sprintf("%+v", got) != fmt.Sprintf("%+v", want) {
 		t.Fatalf("got %+v, %v\nwant %+v", got, err, want)
+	}
+}
+
+func TestWaitingMessagesStayInAFullLog(t *testing.T) {
+	f := newFixture(t, nil)
+	f.answers = []int{500}
+	f.after(0, condition(true, "waits"))
+	f.st.Deliveries[0].NextAt = f.clock.Add(2 * time.Hour).Unix()
+	for i := range maxDeliveries + 5 {
+		f.after(time.Minute, condition(true, fmt.Sprint(i)))
+	}
+	d := f.Status().Deliveries
+	if last := d[len(d)-1]; len(d) != maxDeliveries || last.State != Pending || last.Items[0].Title != "Rate waits" {
+		t.Fatalf("%d deliveries, oldest %+v", len(d), last)
 	}
 }
 
