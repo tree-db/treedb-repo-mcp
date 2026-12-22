@@ -980,3 +980,15 @@ test('Knowledge count uses the real total and marks a capped, filtered list', as
   assert.deepEqual(calls.setSearchSummary.at(-1), { shown: 25, total: '200+', unit: 'memories' });
   knowledgeView.unmount(ctx);
 });
+
+test('Knowledge count is a minimum when one store returned its cap', async () => {
+  const memories = Array.from({ length: 100 }, (_, i) => ({ id: `m-${i}`, repo: 'global', title: `Fact ${i}`, body: 'x' }));
+  const { root, calls, ctx } = makeHarness({
+    getImpl: async () => ({ memories, summary: { total: 100, truncated: true } }),
+  });
+  await knowledgeView.mount(ctx);
+  await knowledgeView.refresh(ctx);
+  assert.deepEqual(calls.setSearchSummary.at(-1), { shown: 25, total: '100+', unit: 'memories' });
+  assert.match(root.querySelector('#memoryPanel').textContent, /Loaded the first 100 of 100\+ memories/);
+  knowledgeView.unmount(ctx);
+});

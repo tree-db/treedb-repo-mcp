@@ -124,10 +124,11 @@ function logTypeBadgeClass(type) {
   }
 }
 
-// The list request is capped, so its length is not always the real total.
+// The request is capped, and so is each memory store, so show "+" for a minimum.
 function memoryTotal(rows, summary, filtered) {
-  if (!filtered && Number(summary?.total) > rows.length) return Number(summary.total);
-  return rows.length >= KB_FETCH_LIMIT ? `${KB_FETCH_LIMIT}+` : rows.length;
+  const total = filtered ? rows.length : Math.max(rows.length, Number(summary?.total) || 0);
+  const more = summary?.truncated || (filtered && rows.length >= KB_FETCH_LIMIT);
+  return more ? `${total}+` : total;
 }
 
 function buildMemoriesURL(kbFilters, search) {
