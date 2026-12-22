@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/buger/jsonparser"
+	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
@@ -57,14 +59,11 @@ func (c *ControlStore) ListSessionWork(ctx context.Context, sessionIDs []string,
 			}
 		}
 		key := strings.ToLower(sessionID)
-		ids, err := c.turnsCol.FindByIndexValue("session_id", sessionID)
+		ids, more, err := c.newestTurnIDsLocked(sessionID, maxTurns)
 		if err != nil {
 			return res, fmt.Errorf("telemetry: find turns: %w", err)
 		}
-		if len(ids) > maxTurns {
-			// The IDs start with the time.
-			slices.SortFunc(ids, func(a, b []byte) int { return slices.Compare(b, a) })
-			ids = ids[:maxTurns]
+		if more {
 			res.Unread[key] = true
 		}
 		maxTurns -= len(ids)
@@ -97,6 +96,27 @@ func (c *ControlStore) ListSessionWork(ctx context.Context, sessionIDs []string,
 		}
 	}
 	return res, nil
+}
+
+// newestTurnIDsLocked returns at most limit turns of a session, and whether there are
+// more. The IDs start with the time, so the index lists the oldest first. Only what
+// fits is kept while it is read.
+func (c *ControlStore) newestTurnIDsLocked(sessionID string, limit int) (ids [][]byte, more bool, err error) {
+	session := collections.IndexRangeBound{Value: sessionID, Inclusive: true}
+	_, err = c.turnsCol.ScanIndexRange("session_id", collections.IndexRangeOptions{Lower: session, Upper: session, BorrowIDs: true}, func(id []byte) (bool, error) {
+		if limit <= 0 {
+			more = true
+			return false, nil
+		}
+		if len(ids) == limit {
+			more = true
+			ids[0] = nil
+			ids = ids[1:]
+		}
+		ids = append(ids, bytes.Clone(id))
+		return true, nil
+	})
+	return ids, more, err
 }
 
 func decodeSessionWork(data []byte) (w SessionWork, err error) {
