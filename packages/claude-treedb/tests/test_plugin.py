@@ -212,7 +212,11 @@ class MonitorTest(PluginTest):
         self.assertEqual(monitor.wait(timeout=10), 0)
 
     def test_disabled_or_unreachable_stays_silent(self):
-        for settings in ({"CLAUDE_PLUGIN_OPTION_PEER_MESSAGES": "false"}, {"url": "http://127.0.0.1:9/mcp"}):
+        for settings in (
+            {"CLAUDE_PLUGIN_OPTION_PEER_MESSAGES": "false"},
+            {"CLAUDE_PLUGIN_OPTION_PRESENCE": "false"},
+            {"url": "http://127.0.0.1:9/mcp"},
+        ):
             with self.subTest(settings):
                 monitor = self.start(**settings)
                 time.sleep(1)

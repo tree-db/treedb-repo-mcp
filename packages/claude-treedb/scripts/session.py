@@ -22,6 +22,10 @@ def agent_id_for(session_id):
     return explicit or f"claude-{short}"
 
 
+def enabled(option):
+    return os.environ.get(f"CLAUDE_PLUGIN_OPTION_{option}", "true") == "true"
+
+
 def display_url(url):
     """The URL without credentials or query, safe to show the model."""
     parts = urlsplit(url)
@@ -73,7 +77,8 @@ def main():
                 "session_id": session_id,
                 "agent_id": agent_id,
                 "url": url,
-                "peer_messages": os.environ.get("CLAUDE_PLUGIN_OPTION_PEER_MESSAGES", "true") == "true",
+                # The server lists every listening session, so no presence means no stream.
+                "peer_messages": enabled("PRESENCE") and enabled("PEER_MESSAGES"),
             })
         context = (
             f"The TreeDB plugin is configured for {display_url(url)}. {tools} "

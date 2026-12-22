@@ -26,12 +26,12 @@ Change these with `claude plugin configure treedb@treedb`, then start a new sess
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `server_url` | `http://127.0.0.1:7337/mcp` | Your server's MCP endpoint |
-| `presence` | `true` | Report session status to the server |
-| `peer_messages` | `true` | Listen for messages while a session is open |
+| `presence` | `true` | Report session status to the server. `false` also turns off peer messages |
+| `peer_messages` | `true` | Listen for messages while a session is open. Needs `presence`, because the server lists every listening session |
 
 ## What is sent
 
-**Presence** sends the session ID, host name, repository, branch, status, model, the name of the last tool used, and token totals read from the local transcript. It never sends prompts, replies or tool arguments. A server without TLS receives this unencrypted, so use one on your machine or a network you trust.
+**Presence** sends the session ID, host name, repository, branch, status, model, the name of the last tool used, and token totals read from the local transcript. It never sends prompts, replies or tool arguments. With `presence` off, the plugin sends nothing in the background. A server without TLS receives this unencrypted, so use one on your machine or a network you trust.
 
 **Tool calls** send whatever Claude puts in them, as with any MCP server.
 
