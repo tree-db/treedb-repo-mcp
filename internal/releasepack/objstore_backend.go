@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/buger/jsonparser"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"treedb.dev/objstore"
 )
 
@@ -357,6 +358,25 @@ type PublishPackResult struct {
 	BytesUploaded    int64
 }
 
+// RollbackPointerError is returned by PublishPack when the live manifest
+// commit succeeded but updating the rollback pointer failed. Callers can
+// detect it via errors.As, inspect the committed PublishPackResult, and retry
+// only the rollback pointer write.
+type RollbackPointerError struct {
+	SnapshotID string
+	ETag       string
+	Key        string
+	Err        error
+}
+
+func (e *RollbackPointerError) Error() string {
+	return fmt.Sprintf("releasepack: snapshot %q committed (etag %q) but update rollback pointer %q failed: %v", e.SnapshotID, e.ETag, e.Key, e.Err)
+}
+
+func (e *RollbackPointerError) Unwrap() error {
+	return e.Err
+}
+
 // PublishPack uploads a built releasepack.PackResult using treedb.dev/objstore's
 // GC-native layout (<prefix>/snapshots/<snapID>/... and
 // <prefix>/objects/<2-hex>/<64-hex>/...), stores the companion
@@ -380,6 +400,18 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 		return out, fmt.Errorf("releasepack: invalid snapshot_id %q", snapID)
 	}
 
+	// Reject unsupported promotion fences before uploading any object.
+	expectedETag := strings.TrimSpace(opts.ExpectedETag)
+	condBackend, hasCondInterface := a.backend.(objstore.ConditionalBackend)
+	supportsCond := hasCondInterface && objstore.SupportsConditional(a.backend)
+	if !supportsCond && !opts.AllowUnconditional {
+		if expectedETag != "" {
+			return out, errors.New("releasepack: backend does not support conditional publish for ExpectedETag; set AllowUnconditional to proceed unfenced")
+		}
+		return out, errors.New("releasepack: backend does not support conditional publish; set AllowUnconditional to proceed unfenced")
+	}
+	useConditional := supportsCond && !opts.AllowUnconditional
+
 	createdAt := opts.CreatedAt.UTC()
 	if createdAt.IsZero() {
 		if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(res.Manifest.BuiltAt)); err == nil {
@@ -394,8 +426,7 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 	if strings.TrimSpace(opts.RollbackPointerKey) != "" {
 		raw, err := a.backend.Get(ctx, a.joinKey(DefaultLiveManifestKey))
 		if err == nil {
-			var prevManifest objstore.SnapshotManifest
-			if jsonErr := json.Unmarshal(raw, &prevManifest); jsonErr == nil && prevManifest.SnapshotID != "" && prevManifest.SnapshotID != snapID {
+			if prevManifest, jsonErr := decodeSnapshotManifestJSON(raw); jsonErr == nil && prevManifest.SnapshotID != "" && prevManifest.SnapshotID != snapID {
 				prevLiveRaw = raw
 			}
 		} else if !errors.Is(err, objstore.ErrNotFound) {
@@ -420,25 +451,41 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 	if metaName == "" {
 		metaName = filepath.Base(metaPath)
 	}
+	metaData, err := os.ReadFile(metaPath)
+	if err != nil {
+		return out, fmt.Errorf("releasepack: read meta archive %q: %w", metaPath, err)
+	}
 	if metaSHA == "" || metaBytes <= 0 {
-		sha, sz, err := hashLocalFile(metaPath)
-		if err != nil {
-			return out, err
-		}
-		metaSHA = sha
-		metaBytes = sz
+		sum := sha256.Sum256(metaData)
+		metaSHA = hex.EncodeToString(sum[:])
+		metaBytes = int64(len(metaData))
 	}
 
-	metaKey := a.snapshotAssetKey(snapID, metaName)
-	uploaded, nBytes, err := a.putFileIfNeeded(ctx, metaKey, metaPath, metaBytes, "application/zstd")
+	// Prepare companion manifest bytes and verify immutability of existing
+	// snapshot metadata objects before uploading anything.
+	packManifestBytes, err := EncodeManifestJSON(res.Manifest)
 	if err != nil {
-		return out, fmt.Errorf("releasepack: upload meta archive %q: %w", metaKey, err)
+		return out, fmt.Errorf("releasepack: marshal companion manifest: %w", err)
 	}
-	if uploaded {
-		out.ObjectsUploaded++
-		out.BytesUploaded += nBytes
-	} else {
+	metaKey := a.snapshotAssetKey(snapID, metaName)
+	metaExists, err := a.verifyImmutableBytesOrAbsent(ctx, metaKey, metaData)
+	if err != nil {
+		return out, fmt.Errorf("releasepack: immutable check meta archive %q: %w", metaKey, err)
+	}
+	packManifestKey := a.snapshotPackManifestKey(snapID)
+	packExists, err := a.verifyImmutableBytesOrAbsent(ctx, packManifestKey, packManifestBytes)
+	if err != nil {
+		return out, fmt.Errorf("releasepack: immutable check companion manifest %q: %w", packManifestKey, err)
+	}
+
+	if metaExists {
 		out.ObjectsReused++
+	} else {
+		if err := a.backend.Put(ctx, metaKey, metaData, "application/zstd"); err != nil {
+			return out, fmt.Errorf("releasepack: upload meta archive %q: %w", metaKey, err)
+		}
+		out.ObjectsUploaded++
+		out.BytesUploaded += int64(len(metaData))
 	}
 
 	// Upload content-addressed remote segments & column assets.
@@ -485,16 +532,15 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 	}
 
 	// Upload companion releasepack treedb-index-manifest.json under the versioned snapshot prefix.
-	packManifestBytes, err := EncodeManifestJSON(res.Manifest)
-	if err != nil {
-		return out, fmt.Errorf("releasepack: marshal companion manifest: %w", err)
+	if packExists {
+		out.ObjectsReused++
+	} else {
+		if err := a.backend.Put(ctx, packManifestKey, packManifestBytes, "application/json"); err != nil {
+			return out, fmt.Errorf("releasepack: upload companion manifest %q: %w", packManifestKey, err)
+		}
+		out.ObjectsUploaded++
+		out.BytesUploaded += int64(len(packManifestBytes))
 	}
-	packManifestKey := a.snapshotPackManifestKey(snapID)
-	if err := a.backend.Put(ctx, packManifestKey, packManifestBytes, "application/json"); err != nil {
-		return out, fmt.Errorf("releasepack: upload companion manifest %q: %w", packManifestKey, err)
-	}
-	out.ObjectsUploaded++
-	out.BytesUploaded += int64(len(packManifestBytes))
 
 	blockSize := opts.BlockSize
 	if blockSize <= 0 {
@@ -513,38 +559,70 @@ func (a *ObjectStoreSnapshotAdapter) PublishPack(ctx context.Context, res PackRe
 	}
 
 	var newETag string
-	if cb, ok := a.backend.(objstore.ConditionalBackend); ok && objstore.SupportsConditional(a.backend) && !opts.AllowUnconditional {
-		newETag, err = objstore.PublishManifestConditional(ctx, cb, a.prefix, objManifest, strings.TrimSpace(opts.ExpectedETag))
+	if useConditional {
+		newETag, err = objstore.PublishManifestConditional(ctx, condBackend, a.prefix, objManifest, expectedETag)
 		if err != nil {
 			return out, fmt.Errorf("releasepack: conditional publish manifest: %w", err)
 		}
-	} else if opts.AllowUnconditional || !objstore.SupportsConditional(a.backend) {
+	} else {
 		if err := objstore.PublishManifest(ctx, a.backend, a.prefix, objManifest); err != nil {
 			return out, fmt.Errorf("releasepack: publish manifest: %w", err)
 		}
-	} else {
-		return out, errors.New("releasepack: backend does not support conditional publish; set AllowUnconditional to proceed")
 	}
+
+	// Populate committed manifest and ETag before rollback pointer update so
+	// callers can inspect the committed result and retry only the rollback write.
+	out.SnapshotManifest = objManifest
+	out.ETag = newETag
 
 	// Update rollback pointer only after live pointer promotion succeeded so a
 	// failed CAS never clobbers the prior rollback target.
 	if len(prevLiveRaw) > 0 && strings.TrimSpace(opts.RollbackPointerKey) != "" {
 		rbKey := a.joinKey(opts.RollbackPointerKey)
 		if err := a.backend.Put(ctx, rbKey, prevLiveRaw, "application/json"); err != nil {
-			return out, fmt.Errorf("releasepack: update rollback pointer %q: %w", rbKey, err)
+			return out, &RollbackPointerError{
+				SnapshotID: snapID,
+				ETag:       newETag,
+				Key:        rbKey,
+				Err:        err,
+			}
 		}
 	}
 
-	out.SnapshotManifest = objManifest
-	out.ETag = newETag
 	return out, nil
+}
+
+// verifyImmutableBytesOrAbsent checks whether key exists in the backend. If it
+// does not exist, returns (false, nil). If it exists with identical bytes,
+// returns (true, nil). If it exists with different size or content, returns an
+// immutability collision error without mutating the stored object.
+func (a *ObjectStoreSnapshotAdapter) verifyImmutableBytesOrAbsent(ctx context.Context, key string, data []byte) (exists bool, err error) {
+	meta, err := a.backend.Stat(ctx, key)
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if meta.Size != int64(len(data)) {
+		return true, fmt.Errorf("immutable object collision for %q: existing size %d != %d", key, meta.Size, len(data))
+	}
+	existing, err := a.backend.Get(ctx, key)
+	if err != nil {
+		return true, err
+	}
+	if !bytes.Equal(existing, data) {
+		return true, fmt.Errorf("immutable object collision for %q: existing content differs", key)
+	}
+	return true, nil
 }
 
 func (a *ObjectStoreSnapshotAdapter) putFileIfNeeded(ctx context.Context, key, localPath string, expectedBytes int64, contentType string) (uploaded bool, nBytes int64, err error) {
 	if meta, err := a.backend.Stat(ctx, key); err == nil {
-		if expectedBytes <= 0 || meta.Size == expectedBytes {
-			return false, 0, nil
+		if expectedBytes > 0 && meta.Size != expectedBytes {
+			return false, 0, fmt.Errorf("immutable object collision for %q: existing size %d != %d", key, meta.Size, expectedBytes)
 		}
+		return false, 0, nil
 	} else if !errors.Is(err, objstore.ErrNotFound) {
 		return false, 0, err
 	}
@@ -621,8 +699,8 @@ func (a *ObjectStoreSnapshotAdapter) PullManifest(ctx context.Context, opts Pull
 	if err != nil {
 		return nil, nil, "", err
 	}
-	var snapManifest objstore.SnapshotManifest
-	if err := json.Unmarshal(raw, &snapManifest); err != nil {
+	snapManifest, err := decodeSnapshotManifestJSON(raw)
+	if err != nil {
 		return nil, nil, "", fmt.Errorf("releasepack: parse objstore manifest %q: %w", key, err)
 	}
 	if snapManifest.SnapshotID == "" {
@@ -812,8 +890,8 @@ func (a *ObjectStoreSnapshotAdapter) GarbageCollect(ctx context.Context, opts Ob
 				return objstore.GCStats{}, fmt.Errorf("releasepack: gc read rollback pointer %q: %w", fullKey, err)
 			}
 		} else {
-			var rbManifest objstore.SnapshotManifest
-			if err := json.Unmarshal(raw, &rbManifest); err != nil {
+			rbManifest, err := decodeSnapshotManifestJSON(raw)
+			if err != nil {
 				return objstore.GCStats{}, fmt.Errorf("releasepack: gc parse rollback pointer %q: %w", fullKey, err)
 			}
 			if rbManifest.SnapshotID == "" {
@@ -832,4 +910,88 @@ func appendUnique(dst []string, val string) []string {
 		}
 	}
 	return append(dst, val)
+}
+
+func decodeSnapshotManifestJSON(raw []byte) (objstore.SnapshotManifest, error) {
+	var m objstore.SnapshotManifest
+	var scratch []byte
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return m, errors.New("empty snapshot manifest JSON")
+	}
+	err := jsoncodec.DecodeObjectStrict(trimmed, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "schema_version":
+			m.SchemaVersion, fErr = jsoncodec.Int(val, dt)
+		case "snapshot_id":
+			m.SnapshotID, fErr = jsoncodec.String(val, dt, &scratch)
+		case "created_at_utc":
+			m.CreatedAtUTC, fErr = jsoncodec.String(val, dt, &scratch)
+		case "meta_file":
+			m.MetaFile, fErr = jsoncodec.String(val, dt, &scratch)
+		case "meta_sha256":
+			m.MetaSHA256, fErr = jsoncodec.String(val, dt, &scratch)
+		case "meta_bytes":
+			m.MetaBytes, fErr = jsoncodec.Int64(val, dt)
+		case "block_size":
+			m.BlockSize, fErr = jsoncodec.Int64(val, dt)
+		case "remote_segments":
+			m.RemoteSegments, fErr = decodeRemoteObjectRefs(val, dt, &scratch)
+		case "remote_column_assets":
+			m.RemoteColumnAssets, fErr = decodeRemoteObjectRefs(val, dt, &scratch)
+		case "partition_id":
+			m.PartitionID, fErr = jsoncodec.String(val, dt, &scratch)
+		case "consensus_epoch":
+			m.ConsensusEpoch, fErr = jsoncodec.Uint64(val, dt)
+		case "consensus_term":
+			m.ConsensusTerm, fErr = jsoncodec.Uint64(val, dt)
+		case "consensus_index":
+			m.ConsensusIndex, fErr = jsoncodec.Uint64(val, dt)
+		case "gc_generation":
+			m.GCGeneration, fErr = jsoncodec.Uint64(val, dt)
+		case "gc_lease_id":
+			m.GCLeaseID, fErr = jsoncodec.String(val, dt, &scratch)
+		case "gc_lease_expires_at_utc":
+			m.GCLeaseExpiresAtUTC, fErr = jsoncodec.String(val, dt, &scratch)
+		}
+		return fErr
+	})
+	return m, err
+}
+
+func decodeRemoteObjectRefs(val []byte, dt jsonparser.ValueType, scratch *[]byte) ([]objstore.RemoteObjectRef, error) {
+	if dt == jsonparser.Null {
+		return nil, nil
+	}
+	var refs []objstore.RemoteObjectRef
+	err := jsoncodec.DecodeArray(val, func(elem []byte, elemType jsonparser.ValueType) error {
+		if elemType != jsonparser.Object {
+			return fmt.Errorf("expected object in remote object refs array, got %s", elemType)
+		}
+		var ref objstore.RemoteObjectRef
+		if err := jsoncodec.DecodeObject(elem, func(k, v []byte, vt jsonparser.ValueType) error {
+			var fErr error
+			switch string(k) {
+			case "path":
+				ref.Path, fErr = jsoncodec.String(v, vt, scratch)
+			case "object_key":
+				ref.ObjectKey, fErr = jsoncodec.String(v, vt, scratch)
+			case "bytes":
+				ref.Bytes, fErr = jsoncodec.Int64(v, vt)
+			case "sha256":
+				ref.SHA256, fErr = jsoncodec.String(v, vt, scratch)
+			case "etag":
+				ref.ETag, fErr = jsoncodec.String(v, vt, scratch)
+			case "mod_time_unix_nano":
+				ref.ModTimeUnixNano, fErr = jsoncodec.Int64(v, vt)
+			}
+			return fErr
+		}); err != nil {
+			return err
+		}
+		refs = append(refs, ref)
+		return nil
+	})
+	return refs, err
 }
