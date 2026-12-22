@@ -1172,7 +1172,7 @@ test('fmtCost shows a dash when no cost was reported', () => {
 });
 
 test('Traces tab says when totals or the list are partial', async () => {
-  const render = async ({ rollTruncated, listTruncated }) => {
+  const render = async ({ rollTruncated, listTruncated, hasMore = false, rows = 1 }) => {
     const { ctx } = makeCtx({
       state: { subview: 'traces', window: '24h' },
       responder: (path) => {
@@ -1180,7 +1180,8 @@ test('Traces tab says when totals or the list are partial', async () => {
           return { enabled: true, total_spans: 20000, total_traces: 9, truncated: rollTruncated, top_errors: [] };
         }
         if (path.startsWith('/api/traces')) {
-          return { enabled: true, truncated: listTruncated, total_traces: 1, traces: [{ trace_id: 't1', status: 'ok', span_count: 1 }] };
+          const traces = Array.from({ length: rows }, (_, i) => ({ trace_id: `t${i}`, status: 'ok', span_count: 1 }));
+          return { enabled: true, truncated: listTruncated, has_more: hasMore, total_traces: rows, traces };
         }
         return {};
       },
@@ -1194,13 +1195,16 @@ test('Traces tab says when totals or the list are partial', async () => {
   };
 
   const both = await render({ rollTruncated: true, listTruncated: true });
-  assert.equal(both.note, 'Partial data: totals cover the newest 20,000 spans scanned, not the full window.');
+  assert.equal(both.note, 'Partial data: totals cover the newest 20,000 spans scanned, not the full window. Partial list: older matching traces may be missing.');
   assert.equal(both.role, 'status');
   assert.doesNotMatch(both.text, /\$0\.00/);
 
   const listOnly = await render({ rollTruncated: false, listTruncated: true });
   assert.equal(listOnly.note, 'Partial list: older matching traces may be missing.');
 
-  const complete = await render({ rollTruncated: false, listTruncated: false });
+  const moreRows = await render({ rollTruncated: false, listTruncated: false, hasMore: true, rows: 50 });
+  assert.equal(moreRows.note, 'The list shows the newest 50 matching traces. Older ones exist.');
+
+  const complete = await render({ rollTruncated: false, listTruncated: false, rows: 50 });
   assert.equal(complete.note, '');
 });
