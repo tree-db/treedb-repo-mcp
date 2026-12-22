@@ -216,12 +216,16 @@ type RollupQuery struct {
 	ForceColumnar bool // force typed_column_part columnar scan even for windows <= DefaultAdaptiveColumnarMinWindow
 }
 
-// ErrorGroup summarizes recurring span errors in a rollup window.
+// ErrorGroup summarizes recurring span errors in a rollup window. Spans group by
+// normalized error message, or by error type alone when the message is empty,
+// encrypted, or redacted by Scope. Encrypted and plain errors never share a group.
 type ErrorGroup struct {
-	ErrorType     string `json:"error_type"`
-	Count         int    `json:"count"`
-	SampleTraceID string `json:"sample_trace_id"`
-	SampleMessage string `json:"sample_message,omitempty"`
+	ErrorType     string   `json:"error_type"`            // most common type in the group
+	ErrorTypes    []string `json:"error_types,omitempty"` // most common first, at most maxErrorTypesPerGroup
+	Fingerprint   string   `json:"fingerprint"`           // stable group ID, or OtherErrorGroup for the overflow group
+	Count         int      `json:"count"`
+	SampleTraceID string   `json:"sample_trace_id"`
+	SampleMessage string   `json:"sample_message,omitempty"` // message of the newest span in the group
 }
 
 // TraceRollups holds aggregated KPI metrics over a time window.
@@ -239,6 +243,7 @@ type TraceRollups struct {
 	CostUSD           float64           `json:"cost_usd"`
 	P50LatencyMs      float64           `json:"p50_latency_ms"`
 	P95LatencyMs      float64           `json:"p95_latency_ms"`
+	LatencySamples    int               `json:"latency_samples"` // spans with duration_ms > 0; the percentiles mean nothing when 0
 	TopErrors         []ErrorGroup      `json:"top_errors"`
 	Truncated         bool              `json:"truncated"`
 	ColumnarAggUsed   bool              `json:"columnar_agg_used,omitempty"`

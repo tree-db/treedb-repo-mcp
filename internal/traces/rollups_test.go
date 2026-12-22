@@ -2,11 +2,18 @@ package traces
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"math/rand"
 	"path/filepath"
+	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/crypto"
 )
 
 func assertRollupParity(t *testing.T, label string, got, want TraceRollups) {
@@ -47,6 +54,9 @@ func assertRollupParity(t *testing.T, label string, got, want TraceRollups) {
 	if got.P95LatencyMs != want.P95LatencyMs {
 		t.Fatalf("%s P95LatencyMs=%v, want %v", label, got.P95LatencyMs, want.P95LatencyMs)
 	}
+	if got.LatencySamples != want.LatencySamples {
+		t.Fatalf("%s LatencySamples=%d, want %d", label, got.LatencySamples, want.LatencySamples)
+	}
 	if got.Truncated != want.Truncated {
 		t.Fatalf("%s Truncated=%v, want %v", label, got.Truncated, want.Truncated)
 	}
@@ -55,7 +65,7 @@ func assertRollupParity(t *testing.T, label string, got, want TraceRollups) {
 	}
 	for i := range want.TopErrors {
 		g, w := got.TopErrors[i], want.TopErrors[i]
-		if g.ErrorType != w.ErrorType || g.Count != w.Count || g.SampleTraceID != w.SampleTraceID || g.SampleMessage != w.SampleMessage {
+		if !reflect.DeepEqual(g, w) {
 			t.Fatalf("%s TopErrors[%d]=%+v, want %+v", label, i, g, w)
 		}
 	}
@@ -278,8 +288,8 @@ func TestRollups_ColumnarParityWithRowScan(t *testing.T) {
 			if tc.wantZeroDocFetch && got.DocFetches != 0 {
 				t.Fatalf("expected DocFetches=0, got %d", got.DocFetches)
 			}
-			if tc.wantColumnar && got.DocFetches > len(got.TopErrors) {
-				t.Fatalf("expected DocFetches (%d) <= len(TopErrors) (%d)", got.DocFetches, len(got.TopErrors))
+			if tc.wantColumnar && got.DocFetches > got.ErrorSpans {
+				t.Fatalf("expected DocFetches (%d) <= matching error spans (%d)", got.DocFetches, got.ErrorSpans)
 			}
 			if tc.wantExecutionPath != "" && got.ExecutionPath != tc.wantExecutionPath {
 				t.Fatalf("ExecutionPath=%q, want %q", got.ExecutionPath, tc.wantExecutionPath)
@@ -1030,5 +1040,498 @@ func TestRollups_AdaptiveWindowRouting(t *testing.T) {
 				t.Fatalf("TotalSpans=%d, want %d", got.TotalSpans, tc.wantSpans)
 			}
 		})
+	}
+}
+
+var rollupQualityBase = time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+
+func rollupQualityQuery(forceColumnar bool, scope *SecurityContext) RollupQuery {
+	return RollupQuery{
+		SinceNs:       rollupQualityBase.Add(-48 * time.Hour).UnixNano(),
+		UntilNs:       rollupQualityBase.Add(time.Hour).UnixNano(),
+		Scope:         scope,
+		ForceColumnar: forceColumnar,
+	}
+}
+
+// openRollupStores writes the same spans to a row-only and a columnar store.
+func openRollupStores(t *testing.T, opts TraceStoreOptions, spans []SpanRecord) (rowStore, colStore *TraceStore) {
+	t.Helper()
+	open := func(name string, disableColumnar bool) *TraceStore {
+		o := opts
+		o.DisableColumnar = disableColumnar
+		ts, err := OpenTraceStore(filepath.Join(t.TempDir(), name), o)
+		if err != nil {
+			t.Fatalf("OpenTraceStore %s: %v", name, err)
+		}
+		t.Cleanup(func() { _ = ts.Close() })
+		if _, err := ts.WriteSpans(context.Background(), append([]SpanRecord(nil), spans...)); err != nil {
+			t.Fatalf("WriteSpans %s: %v", name, err)
+		}
+		return ts
+	}
+	return open("row-db", true), open("col-db", false)
+}
+
+// rollupBothPaths runs one query through both execution paths, checks that they
+// agree and that the columnar path read at most one document per error span.
+func rollupBothPaths(t *testing.T, opts TraceStoreOptions, spans []SpanRecord, scope *SecurityContext) TraceRollups {
+	t.Helper()
+	rowStore, colStore := openRollupStores(t, opts, spans)
+	row, err := rowStore.ComputeRollups(context.Background(), rollupQualityQuery(false, scope))
+	if err != nil {
+		t.Fatalf("row scan: %v", err)
+	}
+	col, err := colStore.ComputeRollups(context.Background(), rollupQualityQuery(true, scope))
+	if err != nil {
+		t.Fatalf("columnar: %v", err)
+	}
+	if row.ColumnarAggUsed || !col.ColumnarAggUsed {
+		t.Fatalf("unexpected paths: row=%q col=%q", row.ExecutionPath, col.ExecutionPath)
+	}
+	if col.DocFetches > col.ErrorSpans {
+		t.Fatalf("columnar DocFetches=%d, want <= %d matching error spans", col.DocFetches, col.ErrorSpans)
+	}
+	assertRollupParity(t, "columnar vs row scan", col, row)
+	return col
+}
+
+func rollupErrSpan(i int, errType, msg string) SpanRecord {
+	return SpanRecord{
+		TraceID:      fmt.Sprintf("tr-%05d", i),
+		SpanID:       fmt.Sprintf("sp-%05d", i),
+		Status:       "error",
+		ErrorType:    errType,
+		ErrorMessage: msg,
+		StartNs:      rollupQualityBase.Add(-time.Duration(i) * time.Second).UnixNano(),
+		DurationMs:   10,
+	}
+}
+
+func TestRollups_LatencyIgnoresSpansWithoutDuration(t *testing.T) {
+	logEvents := make([]SpanRecord, 0, 100)
+	for i := 0; i < 90; i++ {
+		sp := rollupErrSpan(i, "", "")
+		sp.Status = "ok"
+		sp.OpName = "log_event"
+		sp.DurationMs = 0
+		logEvents = append(logEvents, sp)
+	}
+	withCalls := logEvents
+	for i := 90; i < 100; i++ {
+		sp := rollupErrSpan(i, "", "")
+		sp.Status = "ok"
+		sp.OpName = "chat"
+		sp.DurationMs = 100
+		withCalls = append(withCalls, sp)
+	}
+
+	got := rollupBothPaths(t, TraceStoreOptions{}, withCalls, nil)
+	if got.P50LatencyMs != 100 || got.P95LatencyMs != 100 || got.LatencySamples != 10 || got.TotalSpans != 100 {
+		t.Fatalf("p50=%v p95=%v samples=%d spans=%d, want 100 100 10 100", got.P50LatencyMs, got.P95LatencyMs, got.LatencySamples, got.TotalSpans)
+	}
+	none := rollupBothPaths(t, TraceStoreOptions{}, logEvents, nil)
+	if none.P50LatencyMs != 0 || none.LatencySamples != 0 || none.TotalSpans != 90 || none.DocFetches != 0 {
+		t.Fatalf("log events only: %+v, want no samples and no document reads", none)
+	}
+}
+
+func TestRollups_GroupErrorsByMessage(t *testing.T) {
+	got := rollupBothPaths(t, TraceStoreOptions{}, []SpanRecord{
+		rollupErrSpan(1, "timeout", "Shard 7  timed out after 30s"),
+		rollupErrSpan(2, "deadline", "shard 12 timed out after 5s"),
+		rollupErrSpan(3, "deadline", "shard 9 timed out\nafter 5s"),
+		rollupErrSpan(4, "timeout", "connection refused"),
+		rollupErrSpan(5, "timeout", ""),
+		rollupErrSpan(6, "", "   "),
+		rollupErrSpan(7, "timeout", ""),
+	}, nil)
+	if len(got.TopErrors) != 4 {
+		t.Fatalf("got %d groups, want 4: %+v", len(got.TopErrors), got.TopErrors)
+	}
+	first := got.TopErrors[0]
+	if first.Count != 3 || first.ErrorType != "deadline" || !reflect.DeepEqual(first.ErrorTypes, []string{"deadline", "timeout"}) {
+		t.Fatalf("shard group = %+v, want count 3, type deadline, types [deadline timeout]", first)
+	}
+	if first.SampleTraceID != "tr-00001" || first.SampleMessage != "Shard 7  timed out after 30s" {
+		t.Fatalf("shard group sample = %+v, want the newest span", first)
+	}
+	if g := got.TopErrors[1]; g.ErrorType != "timeout" || g.Count != 2 || g.SampleMessage != "" {
+		t.Fatalf("spans without a message = %+v, want the timeout type group", g)
+	}
+	if g := got.TopErrors[2]; g.ErrorType != "error" || g.Count != 1 {
+		t.Fatalf("span with no type or message = %+v, want type error", g)
+	}
+	if g := got.TopErrors[3]; g.SampleMessage != "connection refused" || g.Count != 1 {
+		t.Fatalf("unrelated message = %+v, want its own group", g)
+	}
+	seen := map[string]bool{}
+	for _, g := range got.TopErrors {
+		if g.Fingerprint == "" || seen[g.Fingerprint] {
+			t.Fatalf("empty or repeated fingerprint in %+v", got.TopErrors)
+		}
+		seen[g.Fingerprint] = true
+	}
+	if got.DocFetches != 7 {
+		t.Fatalf("DocFetches=%d, want one per error span (7)", got.DocFetches)
+	}
+}
+
+func TestRollups_ErrorSampleTieBreak(t *testing.T) {
+	// Same start time and message: the lowest trace ID, then span ID, is the sample.
+	spans := make([]SpanRecord, 0, 6)
+	for i := 5; i >= 0; i-- {
+		sp := rollupErrSpan(0, "timeout", fmt.Sprintf("failed (try %d)", i))
+		sp.TraceID = fmt.Sprintf("tr-%d", i/2)
+		sp.SpanID = fmt.Sprintf("sp-%d", i)
+		spans = append(spans, sp)
+	}
+	got := rollupBothPaths(t, TraceStoreOptions{}, spans, nil)
+	if len(got.TopErrors) != 1 || got.TopErrors[0].Count != 6 ||
+		got.TopErrors[0].SampleTraceID != "tr-0" || got.TopErrors[0].SampleMessage != "failed (try 0)" {
+		t.Fatalf("TopErrors=%+v, want one group sampled from tr-0/sp-0", got.TopErrors)
+	}
+}
+
+// letterWord spells i with letters only, so normalization keeps each one distinct.
+func letterWord(i int) string {
+	return "w" + strings.NewReplacer("0", "g", "1", "h", "2", "i", "3", "j", "4", "k", "5", "l", "6", "m", "7", "n", "8", "o", "9", "p").Replace(fmt.Sprintf("%05d", i))
+}
+
+func TestRollups_CapsDistinctErrorGroups(t *testing.T) {
+	// 1,000 newest distinct messages, then 30 older spans over 15 more messages,
+	// then a repeat of an admitted one.
+	spans := make([]SpanRecord, 0, 1031)
+	for i := 0; i < 1000; i++ {
+		spans = append(spans, rollupErrSpan(i, "timeout", "failed "+letterWord(i)))
+	}
+	for i := 1000; i < 1030; i++ {
+		spans = append(spans, rollupErrSpan(i, "late", "failed "+letterWord(1000+i%15)))
+	}
+	spans = append(spans, rollupErrSpan(1030, "timeout", "failed "+letterWord(500)))
+
+	got := rollupBothPaths(t, TraceStoreOptions{}, spans, nil)
+	if len(got.TopErrors) != maxTopErrorGroups+1 {
+		t.Fatalf("got %d groups, want %d plus other", len(got.TopErrors), maxTopErrorGroups)
+	}
+	if g := got.TopErrors[0]; g.Count != 2 || g.SampleTraceID != "tr-00500" {
+		t.Fatalf("first group = %+v, want the repeated admitted message", g)
+	}
+	other := got.TopErrors[maxTopErrorGroups]
+	if other.ErrorType != OtherErrorGroup || other.Fingerprint != OtherErrorGroup || other.Count != 30 ||
+		other.SampleMessage != "" || other.SampleTraceID != "" {
+		t.Fatalf("other = %+v, want 30 spans and no sample", other)
+	}
+}
+
+// rollupCipher counts Decrypt calls and can fail them.
+type rollupCipher struct {
+	xorQueryTestCipher
+	decrypts *atomic.Int64
+	err      error
+}
+
+func (c rollupCipher) Decrypt(ctx context.Context, aad, ciphertext []byte) ([]byte, error) {
+	c.decrypts.Add(1)
+	if c.err != nil {
+		return nil, c.err
+	}
+	return c.xorQueryTestCipher.Decrypt(ctx, aad, ciphertext)
+}
+
+func secretSpans(word string) []SpanRecord {
+	return []SpanRecord{
+		rollupErrSpan(1, "timeout", word+" newest"),
+		rollupErrSpan(2, "timeout", word+" older"),
+		rollupErrSpan(3, "rate_limit", word+" newest"),
+	}
+}
+
+// assertGroupedByTypeOnly checks for one group per type whose fingerprint does
+// not depend on the message, so it cannot be used to guess the text.
+func assertGroupedByTypeOnly(t *testing.T, got, otherText TraceRollups) {
+	t.Helper()
+	if len(got.TopErrors) != 2 || got.TopErrors[0].ErrorType != "timeout" || got.TopErrors[0].Count != 2 || got.TopErrors[1].ErrorType != "rate_limit" {
+		t.Fatalf("TopErrors=%+v, want one group per type", got.TopErrors)
+	}
+	for i, g := range got.TopErrors {
+		if g.Fingerprint == "" || g.Fingerprint != otherText.TopErrors[i].Fingerprint {
+			t.Fatalf("fingerprint depends on the message: %+v vs %+v", g, otherText.TopErrors[i])
+		}
+	}
+}
+
+func TestRollups_RedactedScopeSeesNoErrorText(t *testing.T) {
+	var decrypts atomic.Int64
+	for name, opts := range map[string]TraceStoreOptions{
+		"plain":     {},
+		"encrypted": {PayloadCipher: rollupCipher{xorQueryTestCipher{key: 0x5a}, &decrypts, nil}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			scope := &SecurityContext{RedactPayloads: true}
+			got := rollupBothPaths(t, opts, secretSpans("zebrafish"), scope)
+			assertGroupedByTypeOnly(t, got, rollupBothPaths(t, opts, secretSpans("quokka"), scope))
+			for _, g := range got.TopErrors {
+				if g.SampleMessage != "" {
+					t.Fatalf("sample exposed: %+v", g)
+				}
+			}
+			if got.DocFetches != 0 || decrypts.Load() != 0 {
+				t.Fatalf("DocFetches=%d decrypts=%d, want 0 and 0", got.DocFetches, decrypts.Load())
+			}
+		})
+	}
+}
+
+func TestRollups_EncryptedErrorsGroupByType(t *testing.T) {
+	var decrypts atomic.Int64
+	opts := TraceStoreOptions{PayloadCipher: rollupCipher{xorQueryTestCipher{key: 0x5a}, &decrypts, nil}}
+	got := rollupBothPaths(t, opts, secretSpans("zebrafish"), nil)
+	if n := decrypts.Load(); n != 4 {
+		t.Fatalf("decrypts=%d, want one per returned group on each path (4)", n)
+	}
+	assertGroupedByTypeOnly(t, got, rollupBothPaths(t, opts, secretSpans("quokka"), nil))
+	for _, g := range got.TopErrors {
+		if g.SampleMessage != "zebrafish newest" {
+			t.Fatalf("group %+v, want the newest message decrypted", g)
+		}
+	}
+}
+
+func TestRollups_EncryptedSampleFailures(t *testing.T) {
+	var decrypts atomic.Int64
+	open := func(t *testing.T, dir string, cipher PayloadCipher) *TraceStore {
+		ts, err := OpenTraceStore(dir, TraceStoreOptions{PayloadCipher: cipher})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ts.Close() })
+		return ts
+	}
+	for _, tc := range []struct {
+		name   string
+		cipher PayloadCipher
+		want   string
+		err    bool
+	}{
+		{"revoked key", rollupCipher{xorQueryTestCipher{key: 0x5a}, &decrypts, crypto.ErrKeyRevoked}, CryptoShreddedPlaceholder, false},
+		{"no cipher", nil, "", false},
+		{"decrypt error", rollupCipher{xorQueryTestCipher{key: 0x5a}, &decrypts, errors.New("cipher down")}, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "db")
+			w := open(t, dir, xorQueryTestCipher{key: 0x5a})
+			if _, err := w.WriteSpans(context.Background(), secretSpans("zebrafish")); err != nil {
+				t.Fatal(err)
+			}
+			sp, found, err := w.GetSpan(context.Background(), "tr-00001", "sp-00001")
+			if err != nil || !found || sp.PayloadEncAlg == "" {
+				t.Fatalf("span not encrypted: %+v found=%v err=%v", sp, found, err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			ts := open(t, dir, tc.cipher)
+			for _, forceColumnar := range []bool{false, true} {
+				q := rollupQualityQuery(forceColumnar, nil)
+				if !forceColumnar {
+					q.SinceNs = rollupQualityBase.Add(-time.Hour).UnixNano() // short window: row scan
+				}
+				got, err := ts.ComputeRollups(context.Background(), q)
+				if tc.err {
+					if err == nil || strings.Contains(err.Error(), "zebrafish") {
+						t.Fatalf("columnar=%v err=%v, want an error without message text", forceColumnar, err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.ColumnarAggUsed != forceColumnar || len(got.TopErrors) != 2 {
+					t.Fatalf("columnar=%v got %+v, want 2 type groups", forceColumnar, got)
+				}
+				for _, g := range got.TopErrors {
+					if g.SampleMessage != tc.want {
+						t.Fatalf("columnar=%v sample=%q, want %q", forceColumnar, g.SampleMessage, tc.want)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Encrypted errors must not change the groups that plain errors of the same type get.
+func TestRollups_EncryptedAndPlainErrorsStayApart(t *testing.T) {
+	ctx := context.Background()
+	plain := []SpanRecord{
+		rollupErrSpan(11, "timeout", "plain failure"),
+		rollupErrSpan(12, "timeout", ""),
+	}
+	want := rollupBothPaths(t, TraceStoreOptions{}, plain, nil).TopErrors
+
+	for _, disableColumnar := range []bool{true, false} {
+		dir := filepath.Join(t.TempDir(), "db")
+		write := func(cipher PayloadCipher, spans []SpanRecord) *TraceStore {
+			ts, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: disableColumnar, PayloadCipher: cipher})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ts.WriteSpans(ctx, spans); err != nil {
+				t.Fatal(err)
+			}
+			return ts
+		}
+		if err := write(nil, plain).Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Same type, one with the very same text; both newer than the plain spans.
+		ts := write(xorQueryTestCipher{key: 0x5a}, []SpanRecord{
+			rollupErrSpan(1, "timeout", "plain failure"),
+			rollupErrSpan(2, "timeout", "zebrafish"),
+		})
+		got, err := ts.ComputeRollups(ctx, rollupQualityQuery(!disableColumnar, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.ColumnarAggUsed == disableColumnar || len(got.TopErrors) != 3 {
+			t.Fatalf("path=%q TopErrors=%+v, want 3 groups", got.ExecutionPath, got.TopErrors)
+		}
+		if enc := got.TopErrors[0]; enc.Count != 2 || enc.SampleTraceID != "tr-00001" {
+			t.Fatalf("encrypted group = %+v, want its own 2 spans", enc)
+		}
+		if !reflect.DeepEqual(got.TopErrors[1:], want) {
+			t.Fatalf("plain groups = %+v, want them unchanged: %+v", got.TopErrors[1:], want)
+		}
+		if err := ts.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRollups_ColumnarErrorReadsHonourCancellation(t *testing.T) {
+	_, colStore := openRollupStores(t, TraceStoreOptions{}, []SpanRecord{
+		rollupErrSpan(1, "timeout", "a"), rollupErrSpan(2, "timeout", "b"),
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	beforeErrorDocReads = cancel
+	defer func() { beforeErrorDocReads = nil }()
+	if _, err := colStore.ComputeRollups(ctx, rollupQualityQuery(true, nil)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v, want context.Canceled", err)
+	}
+}
+
+// A span removed or stripped between the column scan and its document read must
+// give the same answer as a row scan run after the change.
+func TestRollups_ErrorDocChangesMidRead(t *testing.T) {
+	spans := []SpanRecord{
+		rollupErrSpan(1, "timeout", "first failure"),
+		rollupErrSpan(2, "timeout", "second failure"),
+		rollupErrSpan(3, "rate_limit", "third failure"),
+	}
+	cases := []struct {
+		name string
+		opts TraceStoreOptions
+		now  time.Time
+		want int
+	}{
+		{"stripped", TraceStoreOptions{RawPayloadTTL: time.Hour, MetadataTTL: 1000 * time.Hour}, rollupQualityBase.Add(2 * time.Hour), 3},
+		{"deleted", TraceStoreOptions{RawPayloadTTL: time.Hour, MetadataTTL: 2 * time.Hour}, rollupQualityBase.Add(2*time.Hour - 1500*time.Millisecond), 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rowStore, colStore := openRollupStores(t, tc.opts, spans)
+			if _, err := rowStore.Prune(context.Background(), tc.now); err != nil {
+				t.Fatal(err)
+			}
+			row, err := rowStore.ComputeRollups(context.Background(), rollupQualityQuery(false, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			beforeErrorDocReads = func() {
+				if calls++; calls == 1 {
+					if _, err := colStore.Prune(context.Background(), tc.now); err != nil {
+						t.Errorf("Prune: %v", err)
+					}
+				}
+			}
+			defer func() { beforeErrorDocReads = nil }()
+			col, err := colStore.ComputeRollups(context.Background(), rollupQualityQuery(true, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calls == 0 || row.TotalSpans != tc.want {
+				t.Fatalf("calls=%d row spans=%d, want the hook to run and %d spans", calls, row.TotalSpans, tc.want)
+			}
+			assertRollupParity(t, tc.name, col, row)
+		})
+	}
+}
+
+// Row scans through an equality index do not run newest first, so grouping must
+// not depend on the order in which spans arrive, even beyond the group cap.
+func TestErrorGrouper_ArrivalOrderDoesNotMatter(t *testing.T) {
+	const n = 3 * maxDistinctErrorGroups
+	group := func(order []int) []ErrorGroup {
+		var g errorGrouper
+		for _, i := range order {
+			sp := rollupErrSpan(i, "timeout", "failed "+letterWord(i*7%(2*maxDistinctErrorGroups)))
+			g.add(errorSpan{startNs: sp.StartNs, traceID: sp.TraceID, spanID: sp.SpanID, errorType: sp.ErrorType}, sp.ErrorMessage+fmt.Sprintf(" #%d", i), "", "")
+		}
+		if len(g.samples) > maxDistinctErrorGroups {
+			t.Fatalf("kept %d samples, want at most %d", len(g.samples), maxDistinctErrorGroups)
+		}
+		out, err := g.groups(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	newestFirst := make([]int, n)
+	oldestFirst := make([]int, n)
+	for i := range newestFirst {
+		newestFirst[i] = i
+		oldestFirst[i] = n - 1 - i
+	}
+	want := group(newestFirst)
+	if len(want) != maxTopErrorGroups+1 || want[0].SampleMessage == "" {
+		t.Fatalf("groups=%+v, want the top groups with samples, and other", want)
+	}
+	orders := [][]int{oldestFirst}
+	for seed := int64(1); seed <= 3; seed++ {
+		orders = append(orders, rand.New(rand.NewSource(seed)).Perm(n))
+	}
+	for i, order := range orders {
+		if got := group(order); !reflect.DeepEqual(got, want) {
+			t.Fatalf("order %d:\ngot  %+v\nwant %+v", i, got, want)
+		}
+	}
+}
+
+func TestNormalizeErrorMessage(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"", ""},
+		{" \t\n", ""},
+		{"  Connection\t\nREFUSED  ", "connection refused"},
+		{"span 3F2504E0-4F89-41D3-9A0C-0305E82C3301 gone", "span <uuid> gone"},
+		{"commit deadbeef01 missing", "commit <hex> missing"},
+		{"at 0x7ffe12", "at <hex>"},
+		{"req_9f8e7d6c5b4a", "req_<hex>"},
+		{"retry 3 of 12345678 in 1.5s", "retry <n> of <n> in <n>s"},
+		{"shard7 abcdefab", "shard<n> <hex>"},
+		{"decade facade", "decade facade"},
+		{"ÉCHEC réseau 5", "échec réseau <n>"},
+	}
+	for _, tc := range cases {
+		if got := normalizeErrorMessage(tc.in); got != tc.want {
+			t.Errorf("normalizeErrorMessage(%q)=%q, want %q", tc.in, got, tc.want)
+		}
+	}
+	for _, in := range []string{strings.Repeat("é", 500), strings.Repeat("x ", 500), strings.Repeat("7 ", 500)} {
+		got := normalizeErrorMessage(in)
+		if len(got) > maxNormalizedErrorBytes || len(got) < maxNormalizedErrorBytes-5 || strings.ToValidUTF8(got, "?") != got {
+			t.Errorf("cap: got %d bytes %q", len(got), got)
+		}
 	}
 }
