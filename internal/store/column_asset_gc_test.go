@@ -388,31 +388,75 @@ func TestStore_RebuildVectorIndexesContext_HealsUnknownSegmentsAndFailsClosedOnF
 		t.Fatalf("initial Maintain: %v", err)
 	}
 
-	// (a) Unpublished trailing bytes on canonical segment-000001.tca:
-	// Insert an incremental doc so segment-000001.tca holds a live ref, then
-	// append unpublished trailing bytes and verify ForceRebuildVectorIndexesContext
+	// (a) Unpublished trailing bytes on a live non-owned canonical segment:
+	// Insert an incremental doc, discover a live canonical segment whose
+	// reachability plan flags trailing bytes (shared segment-000001.tca prior
+	// to tree-db/treedb#851, or a non-owned live segment such as a vector-index
+	// segment post-#851 where isolated write segments are ownership-protected),
+	// append unpublished trailing bytes, and verify ForceRebuildVectorIndexesContext
 	// heals it cleanly via TruncateUnpublishedTails: true.
 	insertGHItem("issue:tail", "Tail Issue", "incremental body before unpublished tail")
-	f, err := os.OpenFile(seg000001, os.O_WRONLY|os.O_APPEND, 0)
+	dryBeforeTail, err := st.GHItems.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true, SegmentDetails: true})
 	if err != nil {
-		t.Fatalf("open %s for tail append: %v", seg000001, err)
+		t.Fatalf("dry-run before tail append: %v", err)
 	}
-	if _, err := f.Write([]byte("unpublished-trailing-append-bytes-from-interrupted-write")); err != nil {
-		_ = f.Close()
-		t.Fatalf("append unpublished tail: %v", err)
+	candidates := make([]collections.ColumnAssetReachabilitySegmentEntry, 0, len(dryBeforeTail.Plan.SegmentEntries))
+	for _, entry := range dryBeforeTail.Plan.SegmentEntries {
+		if entry.FileID == 1 && entry.Status == collections.ColumnAssetReachabilitySegmentProtected && entry.ProtectedBytes > 0 {
+			candidates = append(candidates, entry)
+		}
 	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("close %s: %v", seg000001, err)
+	for _, entry := range dryBeforeTail.Plan.SegmentEntries {
+		if entry.FileID != 1 && entry.FileID != 0 && entry.Status == collections.ColumnAssetReachabilitySegmentProtected && entry.ProtectedBytes > 0 {
+			candidates = append(candidates, entry)
+		}
 	}
-	dryTail, err := st.GHItems.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true, SegmentDetails: true})
-	if err != nil {
-		t.Fatalf("dry-run after tail append: %v", err)
+	const tailPayload = "unpublished-trailing-append-bytes-from-interrupted-write"
+	var (
+		tailSegPath  string
+		tailOrigSize int64
+		dryTail      collections.ColumnAssetGCStats
+	)
+	for _, candidate := range candidates {
+		f, err := os.OpenFile(candidate.Path, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatalf("open %s for tail append: %v", candidate.Path, err)
+		}
+		if _, err := f.Write([]byte(tailPayload)); err != nil {
+			_ = f.Close()
+			t.Fatalf("append unpublished tail to %s: %v", candidate.Path, err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close %s: %v", candidate.Path, err)
+		}
+		probe, err := st.GHItems.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true, SegmentDetails: true})
+		if err != nil {
+			_ = os.Truncate(candidate.Path, candidate.Bytes)
+			t.Fatalf("dry-run after tail append to %s: %v", candidate.Path, err)
+		}
+		if !probe.Plan.Complete && probe.Plan.Segments.Unknown == 1 {
+			tailSegPath = candidate.Path
+			tailOrigSize = candidate.Bytes
+			dryTail = probe
+			break
+		}
+		if err := os.Truncate(candidate.Path, candidate.Bytes); err != nil {
+			t.Fatalf("restore %s after owned-segment probe: %v", candidate.Path, err)
+		}
+	}
+	if tailSegPath == "" {
+		t.Fatalf("expected at least one live canonical segment to report unknown_segments=1 after tail append (candidates=%d)", len(candidates))
 	}
 	if dryTail.Plan.Complete || dryTail.Plan.Segments.Unknown != 1 {
-		t.Fatalf("expected unknown_segments=1 after tail append, got complete=%t segments=%+v", dryTail.Plan.Complete, dryTail.Plan.Segments)
+		t.Fatalf("expected unknown_segments=1 after tail append to %s, got complete=%t segments=%+v", tailSegPath, dryTail.Plan.Complete, dryTail.Plan.Segments)
 	}
 	if err := st.ForceRebuildVectorIndexesContext(ctx, st.GHItems); err != nil {
-		t.Fatalf("ForceRebuildVectorIndexesContext should heal unpublished tail: %v", err)
+		t.Fatalf("ForceRebuildVectorIndexesContext should heal unpublished tail on %s: %v", tailSegPath, err)
+	}
+	if info, statErr := os.Stat(tailSegPath); statErr == nil && info.Size() != tailOrigSize {
+		t.Fatalf("expected %s truncated to %d bytes after tail heal, got %d", tailSegPath, tailOrigSize, info.Size())
+	} else if statErr != nil && !os.IsNotExist(statErr) {
+		t.Fatalf("stat %s after tail heal: %v", tailSegPath, statErr)
 	}
 	snap := st.InspectStorageHygiene(ctx)
 	if snap.UnknownColumnSegments != 0 || snap.IncompleteColumnReachability != 0 || snap.ReclaimableColumnSegments != 0 {
@@ -423,10 +467,18 @@ func TestStore_RebuildVectorIndexesContext_HealsUnknownSegmentsAndFailsClosedOnF
 		t.Fatalf("expected issue:tail readable after tail heal, len=%d err=%v", len(raw), err)
 	}
 
-	// (b) Pre-poisoned dead prefix in canonical segment-000001.tca (cannot be
-	// fixed by tail truncation alone because live ref starts at offset > 0):
-	// First force-evacuate segment-000001.tca so it is absent, write dead prefix
-	// bytes into segment-000001.tca, then insert a live doc after that dead prefix.
+	// (b) Pre-poisoned dead prefix in canonical segment-000001.tca:
+	// First force-evacuate/ensure segment-000001.tca is absent, write dead
+	// prefix bytes into segment-000001.tca, then insert a live doc.
+	// - Pre-tree-db/treedb#851 (v0.1.24): the insert appends after the dead
+	//   prefix in segment-000001.tca (unknown_segments=1, protected_bytes>0),
+	//   requiring forced evacuation self-heal.
+	// - Post-tree-db/treedb#851: direct-view writes use isolated O_EXCL
+	//   segments so segment-000001.tca stays unreferenced (reclaimable=1,
+	//   unknown=0) and is reclaimed directly by ColumnAssetGC. (Evacuation of
+	//   pre-poisoned segment-000001.tca post-#851 is covered by treedb's
+	//   TestCompactStorage_SelfHealsPrePoisonedSharedSegment000001 and by
+	//   TestCanEvacuateUnknownColumnSegments here.)
 	if _, err := st.GHItems.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{Force: true}); err != nil {
 		t.Fatalf("ColumnStoreCompact(Force) before dead-prefix test: %v", err)
 	}
@@ -444,14 +496,34 @@ func TestStore_RebuildVectorIndexesContext_HealsUnknownSegmentsAndFailsClosedOnF
 	if err != nil {
 		t.Fatalf("dry-run after dead prefix: %v", err)
 	}
-	if dryPrefix.Plan.Complete || dryPrefix.Plan.Segments.Unknown != 1 {
-		t.Fatalf("expected unknown_segments=1 after dead prefix, got complete=%t segments=%+v", dryPrefix.Plan.Complete, dryPrefix.Plan.Segments)
+	var seg1Entry collections.ColumnAssetReachabilitySegmentEntry
+	foundSeg1 := false
+	for _, entry := range dryPrefix.Plan.SegmentEntries {
+		if entry.FileID == 1 {
+			seg1Entry = entry
+			foundSeg1 = true
+			break
+		}
+	}
+	if !foundSeg1 {
+		t.Fatalf("expected segment-000001.tca in dry-run plan after dead prefix, got %+v", dryPrefix.Plan.SegmentEntries)
+	}
+	if seg1Entry.ProtectedBytes > 0 {
+		if dryPrefix.Plan.Complete || dryPrefix.Plan.Segments.Unknown != 1 || seg1Entry.Status != collections.ColumnAssetReachabilitySegmentUnknown {
+			t.Fatalf("expected shared segment-000001.tca unknown_segments=1 after dead prefix, got complete=%t segments=%+v entry=%+v",
+				dryPrefix.Plan.Complete, dryPrefix.Plan.Segments, seg1Entry)
+		}
+	} else {
+		if !dryPrefix.Plan.Complete || dryPrefix.Plan.Segments.Unknown != 0 || dryPrefix.Plan.Segments.Reclaimable != 1 || seg1Entry.Status != collections.ColumnAssetReachabilitySegmentReclaimable {
+			t.Fatalf("expected isolated unreferenced segment-000001.tca reclaimable=1 after dead prefix, got complete=%t segments=%+v entry=%+v",
+				dryPrefix.Plan.Complete, dryPrefix.Plan.Segments, seg1Entry)
+		}
 	}
 	if err := st.ForceRebuildVectorIndexesContext(ctx, st.GHItems); err != nil {
-		t.Fatalf("ForceRebuildVectorIndexesContext should evacuate & heal dead-prefix segment-000001: %v", err)
+		t.Fatalf("ForceRebuildVectorIndexesContext should heal/reclaim dead-prefix segment-000001: %v", err)
 	}
 	if _, err := os.Stat(seg000001); !os.IsNotExist(err) {
-		t.Fatalf("expected %s deleted after evacuation self-heal, got err=%v", seg000001, err)
+		t.Fatalf("expected %s deleted after heal/reclaim, got err=%v", seg000001, err)
 	}
 	snap = st.InspectStorageHygiene(ctx)
 	if snap.UnknownColumnSegments != 0 || snap.IncompleteColumnReachability != 0 || snap.ReclaimableColumnSegments != 0 {
