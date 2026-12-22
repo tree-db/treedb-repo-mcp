@@ -135,11 +135,13 @@ type ListTracesQuery struct {
 	Query        string
 	Limit        int // default 50, hard cap 500
 	Offset       int // default 0
-	MaxScanSpans int // default 20,000
+	MaxScanSpans int // default 20,000; a search answered by the text index has its own bounds
 	Scope        *SecurityContext
 	// HideInternal leaves out internal traces before the limit is applied. It
 	// has no effect with Query: a text search returns every match.
 	HideInternal bool
+	// Snippets adds the text around the match to each listed trace.
+	Snippets bool
 }
 
 // TraceSummary aggregates one trace from matched spans for list views.
@@ -173,6 +175,12 @@ type TraceSummary struct {
 	// call in any matching span. It is never set for a text search, which sees
 	// only the spans that matched the text.
 	Internal bool `json:"internal,omitempty"`
+
+	// Set only when Snippets is asked for: the text around a match in the newest
+	// matching span, and the field it is from.
+	MatchField   string `json:"match_field,omitempty"`
+	MatchSnippet string `json:"match_snippet,omitempty"`
+	matchSpanID  string
 }
 
 // spanShowsWork reports whether a span makes its trace more than client plumbing.
@@ -185,12 +193,13 @@ func spanShowsWork(rec *SpanRecord) bool {
 
 // ListTracesResult holds paginated trace summaries and scan bounds telemetry.
 type ListTracesResult struct {
-	Traces       []TraceSummary `json:"traces"`
-	TotalTraces  int            `json:"total_traces"`
-	ScannedSpans int            `json:"scanned_spans"`
-	Truncated    bool           `json:"truncated"`
-	HasMore      bool           `json:"has_more,omitempty"`
-	BM25Used     bool           `json:"bm25_used,omitempty"`
+	Traces       []TraceSummary   `json:"traces"`
+	TotalTraces  int              `json:"total_traces"`
+	ScannedSpans int              `json:"scanned_spans"`
+	Truncated    bool             `json:"truncated"`
+	HasMore      bool             `json:"has_more,omitempty"`
+	BM25Used     bool             `json:"bm25_used,omitempty"`
+	Search       *TraceSearchInfo `json:"search,omitempty"` // set only for a text query
 }
 
 // SpanNode represents one span and its ordered children in a reconstructed trace tree.
@@ -470,8 +479,9 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		if rec.StartNs < acc.sum.StartNs {
 			acc.sum.StartNs = rec.StartNs
 		}
-		if rec.StartNs > acc.sum.LatestStartNs {
+		if rec.StartNs >= acc.sum.LatestStartNs {
 			acc.sum.LatestStartNs = rec.StartNs
+			acc.sum.matchSpanID = rec.SpanID
 		}
 		spanEnd := rec.StartNs + rec.DurationMs*int64(time.Millisecond)
 		if spanEnd > acc.endNs {
@@ -712,16 +722,22 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	var truncated bool
 	var bm25Used bool
 	var err error
-	if f.queryLower != "" && s.bm25Enabled && f.needPayloads {
-		scanned, truncated, bm25Used, err = s.scanBM25Spans(ctx, strings.TrimSpace(q.Query), f, visitSpan)
+	if qLow != "" {
+		var sinceNs int64
+		scanned, sinceNs, bm25Used, err = s.searchIndexedSpans(ctx, strings.TrimSpace(q.Query), f, offset+limit+1, func() int { return len(byTrace) }, visitSpan)
 		if err != nil {
 			return res, err
 		}
+		truncated = sinceNs > 0
+		res.Search = &TraceSearchInfo{Indexed: s.bm25Enabled && f.needPayloads, SinceNs: sinceNs}
 	}
 	if !bm25Used {
 		scanned, truncated, err = s.scanFilteredSpansOrderedStoppable(ctx, f, visitSpanOrdered, completeSelectedTraces)
 		if err != nil {
 			return res, err
+		}
+		if res.Search != nil {
+			res.Search.RecentSpans = f.maxScanSpans
 		}
 	}
 	res.BM25Used = bm25Used
@@ -757,6 +773,25 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		end := min(offset+limit, len(all))
 		res.Traces = all[offset:end]
 		res.HasMore = sawExtraDistinctTrace || end < len(all)
+	}
+	if res.Search != nil && bm25Used {
+		if next := offset + limit; next < len(all) {
+			res.Search.OlderUntil = searchCursor(all[next].LatestStartNs)
+		} else if res.Search.SinceNs > 0 {
+			res.Search.OlderUntil = searchCursor(res.Search.SinceNs - 1)
+		}
+	}
+	if q.Snippets && needPayloads {
+		for i := range res.Traces[:min(len(res.Traces), maxSnippetsPerQuery)] {
+			t := &res.Traces[i]
+			rec, found, err := s.GetSpanScoped(ctx, t.TraceID, t.matchSpanID, q.Scope)
+			if err != nil {
+				return res, err
+			}
+			if found {
+				t.MatchField, t.MatchSnippet = matchSnippet(&rec, q.Query)
+			}
+		}
 	}
 	return res, nil
 }
@@ -1025,146 +1060,6 @@ func sortSpanNodes(nodes []*SpanNode) {
 		}
 		return nodes[i].Span.SpanID < nodes[j].Span.SpanID
 	})
-}
-
-// scanBM25Spans executes full-text prompt/output/error search via TreeDB's
-// native text_v2 BM25 index (`spans_text`), enforcing all structured filters
-// and Stage 0 RLS Scope predicates on fetched candidates. It returns
-// bm25Used=false if the query cannot be answered via BM25 so callers can fall
-// back cleanly to scanFilteredSpans.
-func (s *TraceStore) scanBM25Spans(ctx context.Context, rawQuery string, f spanScanFilter, visit func(*SpanRecord)) (int, bool, bool, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	col := s.spansCollection()
-	if s.closed || col == nil {
-		return 0, false, false, errors.New("traces: store is closed")
-	}
-	if !s.bm25Enabled || !f.needPayloads {
-		return 0, false, false, nil
-	}
-	if f.sinceNs > 0 && f.untilNs > 0 && f.sinceNs > f.untilNs {
-		return 0, false, true, nil
-	}
-
-	topK := f.maxScanSpans
-	if topK <= 0 {
-		topK = DefaultMaxScanSpans
-	}
-	candidateLimit := topK * 4
-	if candidateLimit < 2048 {
-		candidateLimit = 2048
-	}
-	rlsCtx := s.rlsScopeContext(ctx, f.scope)
-	textOpts := collections.TextSearchOptions{
-		IndexName:        SpanTextIndexName,
-		Query:            rawQuery,
-		Operator:         collections.TextSearchOperatorAND,
-		TopK:             topK,
-		CandidateLimit:   candidateLimit,
-		ResultMode:       collections.TextSearchResultModeScoreOnly,
-		IncludeDocuments: false,
-	}
-	var resp collections.TextSearchResponse
-	var err error
-	if s.opts.EnableEngineRLS {
-		resp, err = col.SearchTextContext(rlsCtx, textOpts)
-	} else {
-		resp, err = col.SearchText(textOpts)
-	}
-	if err != nil {
-		// Fall back cleanly on non-fatal text query errors (e.g. punctuation-only
-		// query with zero analyzed tokens or fail-closed candidate limit).
-		return 0, false, false, nil
-	}
-	if len(resp.Results) == 0 {
-		// Fall back to scanFilteredSpans so metadata-only queries (trace_id,
-		// tool_name, model, etc.) and non-indexed payload fields still match.
-		return 0, false, false, nil
-	}
-
-	reader, err := doccodec.NewReader(col)
-	if err != nil {
-		return 0, false, false, err
-	}
-	defer reader.Close()
-
-	var rawBuf, scratch []byte
-	var rec SpanRecord
-	topKSaturated := len(resp.Results) >= topK
-	hasFilters := f.hasStructuredFilters()
-
-	// collections.TextSearchOptions does not support pre-filter predicates. When
-	// structured filters are active and SearchText saturated its TopK cap, higher-
-	// scoring out-of-scope spans may have displaced in-scope matches. Buffer
-	// matches and fall back cleanly to scanFilteredSpans if we cannot satisfy
-	// f.maxScanSpans in-scope matches without invoking visit prematurely.
-	if topKSaturated && hasFilters {
-		buffered := make([]SpanRecord, 0, min(len(resp.Results), f.maxScanSpans))
-		for _, hit := range resp.Results {
-			if err := ctx.Err(); err != nil {
-				return 0, false, false, err
-			}
-			doc, buf, found, err := reader.GetIntoJSONContext(rlsCtx, hit.DocumentID, rawBuf)
-			rawBuf = buf
-			if err != nil {
-				return 0, false, false, err
-			}
-			if !found || len(doc) == 0 {
-				continue
-			}
-			if err := decodeSpanMetadataWithScratch(doc, &rec, &scratch); err != nil {
-				return 0, false, false, err
-			}
-			if !f.matchesStructured(&rec) {
-				continue
-			}
-			if len(buffered) >= f.maxScanSpans {
-				break
-			}
-			buffered = append(buffered, rec)
-		}
-		if len(buffered) < f.maxScanSpans {
-			return 0, false, false, nil
-		}
-		for i := range buffered {
-			visit(&buffered[i])
-		}
-		return len(buffered), true, true, nil
-	}
-
-	matched := 0
-	truncated := topKSaturated
-	for _, hit := range resp.Results {
-		if err := ctx.Err(); err != nil {
-			return matched, truncated, true, err
-		}
-		doc, buf, found, err := reader.GetIntoJSONContext(rlsCtx, hit.DocumentID, rawBuf)
-		rawBuf = buf
-		if err != nil {
-			return matched, truncated, true, err
-		}
-		if !found || len(doc) == 0 {
-			continue
-		}
-		if err := decodeSpanMetadataWithScratch(doc, &rec, &scratch); err != nil {
-			return matched, truncated, true, err
-		}
-		if !f.matchesStructured(&rec) {
-			continue
-		}
-		if matched >= f.maxScanSpans {
-			truncated = true
-			break
-		}
-		matched++
-		visit(&rec)
-	}
-	if matched == 0 {
-		// No in-scope BM25 hits: fall back to scanFilteredSpans so metadata-only
-		// and non-indexed payload queries still return exact matches.
-		return 0, false, false, nil
-	}
-	return matched, truncated, true, nil
 }
 
 // scanFilteredSpans executes an index-assisted bounded scan of spans in newest-first

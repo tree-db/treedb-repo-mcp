@@ -756,45 +756,23 @@ func TestTraceQuery_BM25OutOfScopeHighScoreDoesNotHideInScopeMatch(t *testing.T)
 		t.Fatalf("WriteSpans: %v", err)
 	}
 
-	// With MaxScanSpans=1, Tenant B's higher-scoring span saturates BM25 TopK=1.
-	// Tenant A must still find its in-scope match via clean fallback.
-	res1, err := ts.ListTraces(ctx, ListTracesQuery{
-		Query:        "hyperion_shared_needle",
-		Scope:        &SecurityContext{TenantID: "tenant-a"},
-		MaxScanSpans: 1,
-	})
-	if err != nil {
-		t.Fatalf("ListTraces MaxScanSpans=1: %v", err)
-	}
-	if res1.BM25Used {
-		t.Fatalf("expected BM25Used=false when out-of-scope hit saturated TopK=1")
-	}
-	if len(res1.Traces) != 1 || res1.Traces[0].TraceID != "tr-tenant-a-low-1" {
-		t.Fatalf("expected [tr-tenant-a-low-1], got %+v", res1.Traces)
-	}
-
-	// With MaxScanSpans=3, BM25 TopK=3 returns 2 Tenant B spans + 1 Tenant A span
-	// (matched=1 < maxScanSpans=3). Fallback must run without duplicating or
-	// dropping the second Tenant A span.
-	res3, err := ts.ListTraces(ctx, ListTracesQuery{
-		Query:        "hyperion_shared_needle",
-		Scope:        &SecurityContext{TenantID: "tenant-a"},
-		MaxScanSpans: 3,
-	})
-	if err != nil {
-		t.Fatalf("ListTraces MaxScanSpans=3: %v", err)
-	}
-	if res3.BM25Used {
-		t.Fatalf("expected BM25Used=false when TopK=3 saturated with out-of-scope spans")
-	}
-	if len(res3.Traces) != 2 {
-		t.Fatalf("expected 2 tenant-a traces, got %d (%+v)", len(res3.Traces), res3.Traces)
-	}
-	if res3.Traces[0].TraceID != "tr-tenant-a-low-1" || res3.Traces[1].TraceID != "tr-tenant-a-low-2" {
-		t.Fatalf("unexpected tenant-a traces: %+v", res3.Traces)
-	}
-	if res3.Traces[0].SpanCount != 1 || res3.Traces[1].SpanCount != 1 {
-		t.Fatalf("unexpected SpanCount (possible duplicate visit): %+v", res3.Traces)
+	// Tenant B's spans score higher. However small the scan limit is, Tenant A must
+	// still find both of its matches, once each.
+	for _, maxScan := range []int{1, 3, 0} {
+		res, err := ts.ListTraces(ctx, ListTracesQuery{
+			Query:        "hyperion_shared_needle",
+			Scope:        &SecurityContext{TenantID: "tenant-a"},
+			MaxScanSpans: maxScan,
+		})
+		if err != nil {
+			t.Fatalf("ListTraces MaxScanSpans=%d: %v", maxScan, err)
+		}
+		if len(res.Traces) != 2 || res.Traces[0].TraceID != "tr-tenant-a-low-1" || res.Traces[1].TraceID != "tr-tenant-a-low-2" {
+			t.Fatalf("MaxScanSpans=%d: unexpected tenant-a traces: %+v", maxScan, res.Traces)
+		}
+		if res.Traces[0].SpanCount != 1 || res.Traces[1].SpanCount != 1 {
+			t.Fatalf("MaxScanSpans=%d: unexpected SpanCount (possible duplicate visit): %+v", maxScan, res.Traces)
+		}
 	}
 }
 

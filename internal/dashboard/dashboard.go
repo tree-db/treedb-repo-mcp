@@ -3174,6 +3174,7 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		Scope:     scope,
 
 		HideInternal: hideInternal,
+		Snippets:     true,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -3186,6 +3187,7 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		"scanned_spans": res.ScannedSpans,
 		"truncated":     res.Truncated,
 		"has_more":      res.HasMore,
+		"search":        res.Search,
 	})
 }
 

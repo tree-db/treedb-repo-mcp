@@ -1306,6 +1306,41 @@ test('Call Log rows show the summary, and Inspect keeps the full text', async ()
   telemetryView.unmount(ctx);
 });
 
+test('a text search marks matches, says what it covered, and continues with older ones', async () => {
+  let search = { indexed: true, since_ns: 1734000000000000000, older_until: '2024-12-12T10:39:59.999999999Z' };
+  const row = { trace_id: 't1', root_op_name: 'chat', status: 'ok', match_field: 'reply', match_snippet: 'a Cache <img src=x> miss (cache)' };
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'traces', search: 'cache (' },
+    responder: (path) => (path.startsWith('/api/traces?') ? { enabled: true, traces: search.recent_spans ? [] : [row], truncated: true, has_more: true, search } : { enabled: true }),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  assert.deepEqual(ctx.root.querySelectorAll('mark').map((n) => n.textContent), ['Cache', '(', 'cache']);
+  assert.equal(ctx.root.querySelector('img'), null);
+  assert.match(ctx.root.textContent, /In the reply: .*Searched back to|Searched back to.*In the reply: /s);
+  assert.doesNotMatch(ctx.root.textContent, /Partial list|Older ones exist/);
+
+  const act = (name) => ctx.root.querySelector(`[data-action="${name}"]`);
+  act('traces-search-older').click();
+  await settle();
+  assert.match(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=2024-12-12T10%3A39%3A59\.999999999Z/);
+  assert.match(ctx.root.textContent, /Showing matches before/);
+  await telemetryView.refresh(ctx);
+  assert.match(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=/, 'a refresh stays on the older page');
+  act('traces-search-newest').click();
+  await settle();
+  assert.doesNotMatch(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=/);
+
+  act('traces-search-older').click();
+  await settle();
+  ctx.state.search = 'other';
+  search = { indexed: true, recent_spans: 2000 };
+  await telemetryView.refresh(ctx);
+  assert.doesNotMatch(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), /until=/, 'a new search starts at the newest');
+  assert.match(ctx.root.textContent, /No matching prompt, reply or error.*newest 2,000 spans only/);
+  telemetryView.unmount(ctx);
+});
+
 test('a trace link shows the setup notice when tracing is off', async () => {
   const { ctx } = makeCtx({
     state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
