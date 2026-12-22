@@ -43,13 +43,14 @@ type TraceStore struct {
 	issues          issueTimes
 	summaries       traceSummaries
 
-	closeMu      sync.Mutex    // serializes Close() across async queue drain and DB teardown
-	mu           sync.RWMutex  // RLock for active operations; Lock ONLY for Close()
-	writeSem     chan struct{} // 1-buffered semaphore serializing span mutations (context-cancellable)
-	writeWaiters atomic.Int64  // count of callers blocked waiting on writeSem (signals Prune to yield)
-	encMu        sync.Mutex    // serializes reusable TemplateV1Encoder + batch insert
-	compactMu    sync.Mutex    // serializes explicit CompactIfNeeded / CompactColumnParts / MaintainTextIndexes
-	syncSem      chan struct{} // 1-buffered semaphore serializing FlushAll + Checkpoint (context-cancellable)
+	closeMu      sync.Mutex                     // serializes Close() across async queue drain and DB teardown
+	mu           sync.RWMutex                   // RLock for active operations; Lock ONLY for Close()
+	writeSem     chan struct{}                  // 1-buffered semaphore serializing span mutations (context-cancellable)
+	writeWaiters atomic.Int64                   // count of callers blocked waiting on writeSem (signals Prune to yield)
+	writeHolder  atomic.Pointer[writeSemHolder] // active writeSem holder for timeout diagnostics
+	encMu        sync.Mutex                     // serializes reusable TemplateV1Encoder + batch insert
+	compactMu    sync.Mutex                     // serializes explicit CompactIfNeeded / CompactColumnParts / MaintainTextIndexes
+	syncSem      chan struct{}                  // 1-buffered semaphore serializing FlushAll + Checkpoint (context-cancellable)
 	closed       bool
 
 	asyncQueueMu         sync.Mutex
@@ -170,7 +171,7 @@ func buildTraceStoreTreeDBOptions(profile treedb.Profile, dbDir string, opts Tra
 			}
 		}
 	}
-	if opts.EnableBM25 && opts.PayloadCipher == nil {
+	if opts.EnableBM25 {
 		tdbOpts.FlushThreshold = 8 << 20
 	}
 	if opts.EncryptionKeyRing != nil {
@@ -575,15 +576,28 @@ func needsStartNsDescBackfill(raw []byte) (bool, error) {
 	return !hasDesc || curDesc != expected, nil
 }
 
+type writeSemHolder struct {
+	op        string
+	startedNs int64
+}
+
 func (s *TraceStore) lockWrite(ctx context.Context) error {
+	return s.lockWriteOp(ctx, "unspecified")
+}
+
+func (s *TraceStore) lockWriteOp(ctx context.Context, op string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return s.wrapWriteWaitErr("lock_write", err)
+	}
+	if op == "" {
+		op = "unspecified"
 	}
 	select {
 	case s.writeSem <- struct{}{}:
+		s.writeHolder.Store(&writeSemHolder{op: op, startedNs: time.Now().UnixNano()})
 		return nil
 	default:
 	}
@@ -591,13 +605,29 @@ func (s *TraceStore) lockWrite(ctx context.Context) error {
 	defer s.writeWaiters.Add(-1)
 	select {
 	case s.writeSem <- struct{}{}:
+		s.writeHolder.Store(&writeSemHolder{op: op, startedNs: time.Now().UnixNano()})
 		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return s.wrapWriteWaitErr("lock_write", ctx.Err())
 	}
 }
 
+func (s *TraceStore) wrapWriteWaitErr(phase string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if h := s.writeHolder.Load(); h != nil && h.op != "" {
+		heldFor := time.Since(time.Unix(0, h.startedNs)).Round(time.Millisecond)
+		if heldFor < 0 {
+			heldFor = 0
+		}
+		return fmt.Errorf("traces: %s (held_by=%q held_for=%s): %w", phase, h.op, heldFor, err)
+	}
+	return fmt.Errorf("traces: %s: %w", phase, err)
+}
+
 func (s *TraceStore) unlockWrite() {
+	s.writeHolder.Store(nil)
 	<-s.writeSem
 }
 
@@ -644,7 +674,12 @@ func (s *TraceStore) subtractUnflushedBytes(flushed int64) {
 const (
 	defaultAsyncQueueBatchSize     = 64
 	defaultAsyncQueueFlushInterval = 50 * time.Millisecond
-	defaultAsyncQueueFlushTimeout  = 2 * time.Second
+	// Keep per-attempt FlushTimeout strictly below asyncShutdownTimeout (5s) so
+	// a single stalled batch times out during Close() without exhausting the
+	// drain window for healthy batches behind it, while MaxRetries sustains ~60s
+	// of transient writeSem contention during normal operation.
+	defaultAsyncQueueFlushTimeout = 2 * time.Second
+	defaultAsyncQueueMaxRetries   = 20
 )
 
 // EnqueueAsync buffers spans into a bounded non-blocking background
@@ -685,6 +720,7 @@ func (s *TraceStore) EnqueueAsync(spans []SpanRecord) (enqueued int, dropped int
 			BatchSize:         defaultAsyncQueueBatchSize,
 			FlushInterval:     defaultAsyncQueueFlushInterval,
 			FlushTimeout:      flushTimeout,
+			MaxRetries:        defaultAsyncQueueMaxRetries,
 			DropOnFull:        true,
 			IsolateSpanErrors: true,
 			Logf:              logf,
@@ -790,6 +826,9 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 					}
 					continue
 				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return res, fmt.Errorf("traces: encrypt_payloads: %w", err)
+				}
 				return res, err
 			}
 		} else {
@@ -824,16 +863,22 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		return res, nil
 	}
 
-	if err := s.lockWrite(ctx); err != nil {
+	if err := s.lockWriteOp(ctx, fmt.Sprintf("WriteSpans(batch=%d)", len(ids))); err != nil {
 		return res, err
 	}
 	if err := s.removeTotals(ctx, changed); err != nil {
 		s.unlockWrite()
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return res, fmt.Errorf("traces: remove_totals: %w", err)
+		}
 		return res, err
 	}
 	summaryPlan, err := s.prepareSummariesWrite(ctx, acceptedSpans, ids)
 	if err != nil {
 		s.unlockWrite()
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return res, fmt.Errorf("traces: prepare_summaries: %w", err)
+		}
 		return res, err
 	}
 
@@ -842,7 +887,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	for attempt := 0; attempt < maxWriteAttempts; attempt++ {
 		if cErr := ctx.Err(); cErr != nil {
 			s.unlockWrite()
-			return res, cErr
+			return res, fmt.Errorf("traces: insert_retry (attempt=%d): %w", attempt, cErr)
 		}
 		err = s.insertBatchEncoded(writeCtx, ids, rawJSONDocs)
 		if err == nil {
@@ -865,7 +910,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		select {
 		case <-ctx.Done():
 			s.unlockWrite()
-			return res, ctx.Err()
+			return res, fmt.Errorf("traces: insert_backoff (attempt=%d): %w", attempt, ctx.Err())
 		case <-time.After(backoff):
 		}
 	}

@@ -135,7 +135,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 				return res, err
 			}
 			end := min(off+pruneDeleteChunk, len(expiredIDs))
-			if err := s.lockWrite(ctx); err != nil {
+			if err := s.lockWriteOp(ctx, fmt.Sprintf("Prune(delete=%d)", end-off)); err != nil {
 				return res, err
 			}
 			col := s.spansCollection()
@@ -241,7 +241,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					if err := ctx.Err(); err != nil {
 						return res, err
 					}
-					if err := s.lockWrite(ctx); err != nil {
+					if err := s.lockWriteOp(ctx, "Prune(strip)"); err != nil {
 						return res, err
 					}
 					col := s.spansCollection()
@@ -475,7 +475,7 @@ func (s *TraceStore) CompactColumnParts(ctx context.Context) (collections.Column
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		if err := s.lockWrite(ctx); err != nil {
+		if err := s.lockWriteOp(ctx, "CompactColumnParts"); err != nil {
 			return stats, err
 		}
 		col := s.spansCollection()
@@ -545,7 +545,7 @@ func (s *TraceStore) MaintainTextIndexes(ctx context.Context) (collections.TextI
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		if err := s.lockWrite(ctx); err != nil {
+		if err := s.lockWriteOp(ctx, "MaintainTextIndexes"); err != nil {
 			return stats, err
 		}
 		err := s.syncDurable()
