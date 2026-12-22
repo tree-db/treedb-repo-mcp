@@ -16,7 +16,7 @@ import {
   post,
 } from './api.js';
 import * as components from './components.js';
-import { headerModel, showsFleetSummary } from './header-model.js';
+import { headerModel, pillDestination, showsFleetSummary } from './header-model.js';
 
 const { el, clearAndAppend, fmtTokens, relTime, copyToClipboard, paletteIcon } = components;
 
@@ -163,6 +163,9 @@ function initShell() {
     // Follow the view at once, before its data loads, so the summary does not flash.
     if (fleetKpiBar) fleetKpiBar.hidden = !showsFleetSummary(st.view);
     if (triageStrip && !showsFleetSummary(st.view)) triageStrip.hidden = true;
+    if (headerHealthPill?.dataset.kind) {
+      headerHealthPill.href = buildURL(location.pathname, { ...st, ...pillDestination(headerHealthPill.dataset.kind) });
+    }
     if (fleetKpiBar) {
       for (const card of fleetKpiBar.querySelectorAll('.kpi-card')) {
         if (!card.dataset.kpiDest) continue;
@@ -235,12 +238,11 @@ function initShell() {
       const { pill } = model;
       headerHealthPill.hidden = !pill;
       if (pill) {
-        const dest = pill.kind === 'alert'
-          ? { view: 'repos', subview: 'storage', anchor: 'storageHygieneSection' }
-          : { view: 'repos', subview: 'list', anchor: '' };
+        const dest = pillDestination(pill.kind);
+        headerHealthPill.dataset.kind = pill.kind;
         headerHealthPill.className = `app-health-pill tone-${pill.tone}`;
         headerHealthPill.textContent = pill.text;
-        headerHealthPill.href = buildURL(location.pathname, { ...store.getState(), ...dest, params: {} });
+        headerHealthPill.href = buildURL(location.pathname, { ...store.getState(), ...dest });
         headerHealthPill.onclick = (ev) => {
           if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
           ev.preventDefault();

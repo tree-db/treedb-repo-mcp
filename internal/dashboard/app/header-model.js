@@ -15,6 +15,13 @@ export function showsFleetSummary(view) {
   return view === 'agents';
 }
 
+// Where the pill goes. Combined with the current filters each time they change.
+export function pillDestination(kind) {
+  return kind === 'alert'
+    ? { view: 'repos', subview: 'storage', anchor: 'storageHygieneSection', params: {} }
+    : { view: 'repos', subview: 'list', anchor: '', params: {} };
+}
+
 export function headerModel(overview, view, mode = overview?.mode) {
   const ov = overview || {};
   const standalone = mode === 'memory-serve';
