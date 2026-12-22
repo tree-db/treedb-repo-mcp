@@ -2,14 +2,34 @@ import { outcomes } from '../../outcomes.mjs';
 
 const SAFE_REPO_SLUG = /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i;
 
-export function shortWork(text, maxLen = 96) {
+// One line of at most maxLen characters, cut at a word where possible.
+function clipLine(text, maxLen = 96) {
   const s = String(text || '').trim().replace(/\s+/g, ' ');
-  if (!s) return '';
-  const first = s.split(/\n|[!?;]\s|\.\s/, 1)[0].trim();
-  if (first.length <= maxLen) return first;
-  const cut = first.slice(0, maxLen - 1);
+  if (s.length <= maxLen) return s;
+  const cut = s.slice(0, maxLen - 1);
   const sp = cut.lastIndexOf(' ');
   return (sp >= Math.floor(maxLen * 0.6) ? cut.slice(0, sp) : cut) + '…';
+}
+
+// The first sentence of a longer status text.
+export function shortWork(text, maxLen = 96) {
+  const s = String(text || '').trim().replace(/\s+/g, ' ');
+  return clipLine(s.split(/[!?;]\s|\.\s/, 1)[0], maxLen);
+}
+
+// Prompt wrappers have a "_" or "-" in their name. A tag right after a word is
+// code, such as Vec<T>, so it stays. Closing tags and simple formatting go too.
+const PROMPT_TAG = /<\/[a-z_][\w-]*\s*>|(?<!\w)<[a-z]+[-_][\w-]*(?:\s+[\w-]+=[^<>]*)?\s*\/?>|(?<!\w)<(?:a|b|br|code|em|i|p|pre|strong|system|user)(?:\s+[\w-]+=[^<>]*)?\s*\/?>/gi;
+// Titles are clipped with "..." or "…", which can cut a tag in half.
+const CLIPPED_TAG = /(?:<\/|(?<!\w)<)[a-z_][\w-]*(?:\.\.\.|…)?$/i;
+
+// Session titles can hold raw prompt markup. Keep only the words a person wrote.
+export function cleanAgentTitle(text) {
+  return clipLine(String(text || '')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?(?:<\/ADDITIONAL_METADATA>|$)/gi, ' ')
+    .replace(PROMPT_TAG, ' ')
+    .trim()
+    .replace(CLIPPED_TAG, ' '));
 }
 
 export function headlineForAgent(agent) {
@@ -17,7 +37,7 @@ export function headlineForAgent(agent) {
   return (
     String(agent.lane || '').trim() ||
     shortWork(agent.current_work) ||
-    String(agent.display_name || '').trim() ||
+    cleanAgentTitle(agent.display_name) ||
     String(agent.agent_id || '').trim() ||
     'Agent'
   );
@@ -32,14 +52,24 @@ export function shortModel(model) {
     .replace(/-\d{8}$/, '');
 }
 
-export function formatTransportBadge(agent) {
+function transportName(agent) {
   const transports = Array.isArray(agent?.push_transports)
     ? agent.push_transports.map((t) => String(t || '').toLowerCase())
     : [];
   if (agent?.watch_connected || transports.includes('watch')) return 'live · watch';
   if (agent?.push_connected || transports.includes('sse') || agent?.delivery_channel === 'live_push') return 'live · sse';
-  if (agent?.delivery_channel === 'piggyback') return 'piggyback';
   return 'piggyback';
+}
+
+export function formatTransportBadge(agent) {
+  return transportName(agent).startsWith('live') ? 'Live' : 'On next call';
+}
+
+function transportTitle(agent) {
+  const name = transportName(agent);
+  return name.startsWith('live')
+    ? `Messages reach this agent right away (${name})`
+    : `Messages arrive with this agent's next tool call (${name})`;
 }
 
 export function hasFollowUps(agent) {
@@ -193,6 +223,7 @@ export function matchesAgentSearch(agent, query) {
     cls.bucket,
     cls.label,
     transport,
+    transportName(agent),
     ...(Array.isArray(agent.next_steps) ? agent.next_steps : []),
   ];
   const hay = fields.filter(Boolean).join(' ').toLowerCase();
@@ -586,8 +617,13 @@ function renderAgentCard(ctx, node) {
       : `${agent.active_lease_count} lease${agent.active_lease_count === 1 ? '' : 's'}`;
     metaItems.push(makeBadge(ctx.ui, leaseLabel, stale > 0 ? 'warn' : ''));
   }
-  const transportTone = transport.startsWith('live') ? 'ok' : '';
-  metaItems.push(makeBadge(ctx.ui, transport, transportTone));
+  metaItems.push(el('span', {
+    class: transport === 'Live' ? 'badge badge-ok' : 'badge',
+    title: transportTitle(agent),
+  }, transport));
+  if (agent.last_tool) {
+    metaItems.push(el('span', { class: 'meta-item mono', title: 'Last tool used' }, `Last: ${agent.last_tool}`));
+  }
   if (agent.last_seen_at || agent.last_seen_iso) {
     const ts = agent.last_seen_at || agent.last_seen_iso;
     metaItems.push(
