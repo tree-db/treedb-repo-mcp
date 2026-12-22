@@ -58,17 +58,20 @@ func buildIDEDirectiveProfile(client, httpURL, profile string) string {
 		endpointNote = fmt.Sprintf("the `treedb` MCP server (`%s`)", safeURL)
 	}
 	agentIDExamples := "`agy-wave5-coordinator`, `codex-es-compat`, `claude-dashboard-ui`, `cursor-vlog-gc`"
-	piCodemodeTip := ""
+	subagentRule := "When defining/spawning subagents, enable MCP tool access (`EnableMCPTools=true`) and pass their assigned remote host or `treedb` MCP instructions explicitly."
+	clientTip := ""
 	switch strings.ToLower(strings.TrimSpace(client)) {
 	case "cursor":
 		agentIDExamples = "`cursor-<repo-or-feature>` (e.g. `cursor-vlog-gc`)"
 	case "claude":
 		agentIDExamples = "`claude-<repo-or-feature>` (e.g. `claude-dashboard-ui`)"
+		subagentRule = "Subagents inherit the `treedb` tools unless their definition restricts `tools`; pass them their assigned remote host explicitly."
+		clientTip = "- **Claude Code tool loading:** `treedb` tools may be deferred. If one is listed without a schema, load it with `ToolSearch` (query `treedb`) instead of falling back to local scans.\n"
 	case "codex":
 		agentIDExamples = "`codex-<repo-or-feature>` (e.g. `codex-es-compat`)"
 	case "pi":
 		agentIDExamples = "`pi-<repo-or-feature>` (e.g. `pi-treedb-setup`)"
-		piCodemodeTip = "- **Pi `codemode` tip:** Call hot tools (`batch_query`, `find_symbol`, `search_code`, `code_graph`, `memory_pack`) directly; in `codemode` snippets use top-level `await` and parse MCP JSON text with `JSON.parse(r.content[0].text)`.\n"
+		clientTip = "- **Pi `codemode` tip:** Call hot tools (`batch_query`, `find_symbol`, `search_code`, `code_graph`, `memory_pack`) directly; in `codemode` snippets use top-level `await` and parse MCP JSON text with `JSON.parse(r.content[0].text)`.\n"
 	}
 	base := setupDirectiveStart + "\n" +
 		setupDirectiveHeader + "\n\n" +
@@ -77,14 +80,27 @@ func buildIDEDirectiveProfile(client, httpURL, profile string) string {
 		"- Follow the 3-Step workflow: (1 — Discover & Graph) `find_symbol(defs_only=true, include_body=true)`, `code_graph(symbols=[...], mode=\"call_tree\", path_prefix=...)` for 2-hop upstream callers + downstream callees with resolved `Receiver.Method` targets, and `phrase_search(response_mode=\"locations\", top_k=20)` / `search_code(response_mode=\"locations\", top_k=12)` for unique-file discovery; (2 — Batch Outlines & Reads) `find_symbol(paths=[...])` for complete AST file outlines without reading whole files, then one batched `get_file_context(paths=[{\"path\":...,\"start_line\":...,\"end_line\":...}])` call; (3 — GitHub & Commit Verification) `search_github(exclude_bots=true)` + `get_github_thread` and `ref=\"HEAD\"` for commit-exact verification.\n" +
 		"- **When NOT to use remote MCP:** Do not rely on a remote/shared MCP server for uncommitted local working-tree edits, untracked files, or unpushed commits (remote mirrors only index pushed git commits) or for reading exact lines of a single local file you already have open for editing — use local file reads directly (or run a local stdio daemon with `fsnotify` for live dirty-tree indexing).\n" +
 		"- Use embedded Agentic Memory the right way: call `memory_pack` at task start, `memory_retain` (with `linked_paths`/`linked_symbols`) for timeless repo invariants/decisions (verify `[STALE CODE]` warnings against `HEAD`), and scope active bug/incident handoffs (`memory_handoff` → `memory_pack`) to the current branch or `namespace=\"incident:<id>\"` when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents).\n" +
-		piCodemodeTip +
+		clientTip +
 		setupDirectiveEnd + "\n"
 	if isFleet {
 		fleetExtra := "- **Peer Overlap Handshake & Live Presence (mandatory at task start):** Always use a distinct, descriptive `agent_id` (" + agentIDExamples + " — never generic `agent`, `claude`, or `codex`). Call `agent_activity(limit=20)` first and inspect active peers' descriptions and owned paths; if any peer might overlap on repo, files, or roadmap, send a direct `agent_message` asking for (a) non-overlap confirmation and (b) quick feedback on your tentative plan before editing. Call `register_turn(status=\"working\", summary=\"Goal: ... | Repos: ... | Owned Paths: ... | Non-Overlap: ...\")` once at task start (and `status=\"done\"|\"idle\"|\"blocked\"|\"failed\"` at task end) so `/dashboard` renders your structured plan cleanly; use optional `agent_lease` (`acquire`/`heartbeat`/`release`/`override`) for shared-file claims.\n" +
-			"- **Hardware Compute Leasing & Trace Search:** Before heavy builds, `-race` tests, or benchmarks, call `compute_lease(action=\"acquire\", agent_id=<id>, auto_pick=true, workload=\"go-test-race\"|\"go-build\"|\"bench\", repo=<owner/repo>, reason=...)`, run on the assigned host with `recommended_go_p`, and call `compute_lease(action=\"release\", lease_id=...)` when done. Use `search_traces(q=...)` and `get_trace(trace_id=..., op_name=\"chat\", tail=5)` to inspect peer agent sessions without blowing up context. When defining/spawning subagents, enable MCP tool access (`EnableMCPTools=true`) and pass their assigned remote host or `treedb` MCP instructions explicitly.\n"
-		return strings.Replace(base, piCodemodeTip+setupDirectiveEnd+"\n", fleetExtra+"\n"+piCodemodeTip+setupDirectiveEnd+"\n", 1)
+			"- **Hardware Compute Leasing & Trace Search:** Before heavy builds, `-race` tests, or benchmarks, call `compute_lease(action=\"acquire\", agent_id=<id>, auto_pick=true, workload=\"go-test-race\"|\"go-build\"|\"bench\", repo=<owner/repo>, reason=...)`, run on the assigned host with `recommended_go_p`, and call `compute_lease(action=\"release\", lease_id=...)` when done. Use `search_traces(q=...)` and `get_trace(trace_id=..., op_name=\"chat\", tail=5)` to inspect peer agent sessions without blowing up context. " + subagentRule + "\n"
+		return strings.Replace(base, clientTip+setupDirectiveEnd+"\n", fleetExtra+"\n"+clientTip+setupDirectiveEnd+"\n", 1)
 	}
 	return base
+}
+
+// printClaudePluginHint names the optional plugin for users of an HTTP server.
+// Stdio users get nothing: the plugin would add a second server.
+func printClaudePluginHint(w io.Writer, httpURL string) {
+	safeURL := sanitizeDirectiveURL(httpURL)
+	if safeURL == "" {
+		return
+	}
+	fmt.Fprintf(w, `Optional: dashboard presence and live peer messages in Claude Code (docs/claude-code.md):
+  claude plugin marketplace add tree-db/treedb-repo-mcp
+  claude plugin install treedb@treedb --config server_url=%s
+`, safeURL)
 }
 
 func buildCursorRuleTemplate(httpURL string) string {
@@ -296,6 +312,7 @@ func runSetup(args []string) error {
 		}
 	}
 	directive := buildIDEDirectiveProfile("", url, directiveProfile)
+	claudeDirective := buildIDEDirectiveProfile("claude", url, directiveProfile)
 
 	for _, c := range clients {
 		switch c {
@@ -370,7 +387,7 @@ func runSetup(args []string) error {
 				return err
 			}
 			if !*noDirective {
-				if err := ensureDirectiveFile(filepath.Join(home, ".claude", "CLAUDE.md"), directive, *dryRun); err != nil {
+				if err := ensureDirectiveFile(filepath.Join(home, ".claude", "CLAUDE.md"), claudeDirective, *dryRun); err != nil {
 					return err
 				}
 			}
@@ -379,6 +396,7 @@ func runSetup(args []string) error {
 					return err
 				}
 			}
+			printClaudePluginHint(os.Stdout, url)
 		case "cursor":
 			p := filepath.Join(home, ".cursor", "mcp.json")
 			entry := jsonMCPEntry(url, regArg, false)
