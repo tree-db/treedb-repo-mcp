@@ -519,7 +519,6 @@ table.data-table tbody tr.row-selected {
   .span-inspector {
     position: static;
     max-height: 45vh;
-    scroll-margin-top: 12px;
   }
 }
 

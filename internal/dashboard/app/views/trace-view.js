@@ -61,12 +61,16 @@ export function scrollRowIntoView(root, spanId) {
   if (row) list.scrollTop = Math.max(0, row.offsetTop - (list.clientHeight - row.offsetHeight) / 2);
 }
 
-// On a phone the details sit above the rows, so a tap can open them off screen.
+// On narrow screens the details sit above the rows, so a click can open them off
+// screen or under the page header, which stays at the top on some widths.
 export function revealInspector(root) {
   const box = root?.querySelector('.span-inspector');
   const rect = box?.getBoundingClientRect?.();
   if (!rect) return;
-  if (rect.top < 0 || rect.top > globalThis.innerHeight - 80) box.scrollIntoView({ block: 'start' });
+  const headerBottom = Math.max(0, document.querySelector('.app-header')?.getBoundingClientRect?.().bottom || 0);
+  if (rect.top >= headerBottom && rect.top <= globalThis.innerHeight - 80) return;
+  box.style.scrollMarginTop = `${Math.round(headerBottom) + 12}px`;
+  box.scrollIntoView({ block: 'start' });
 }
 
 function renderSpanInspector(ctx, span) {
@@ -199,7 +203,7 @@ export function renderTracePanel(ctx, model) {
       ),
       el('button', {
         type: 'button',
-        class: 'btn btn-ghost btn-sm',
+        class: 'btn btn-ghost btn-sm trace-back',
         dataset: { action: 'close-waterfall' },
       }, 'Back to traces'),
     ),

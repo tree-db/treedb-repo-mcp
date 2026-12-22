@@ -1274,15 +1274,57 @@ test('Call Log rows show the summary, and Inspect keeps the full text', async ()
   const preview = JSON.stringify({ repo: 'example/engine', query: 'leaf page', response_mode: 'passage' });
   const { ctx } = makeCtx({
     state: { subview: 'calls' },
-    responder: (path) => (path.startsWith('/api/events') ? { events: [{ id: 'e1', tool: 'search_code', query_preview: preview }] } : {}),
+    responder: (path) => (path.startsWith('/api/events') ? { events: [
+      { id: 'e1', tool: 'search_code', query_preview: preview },
+      { id: 'e2', tool: 'search_code', query_preview: preview, is_error: true, error_msg: 'deadline exceeded' },
+    ] } : {}),
   });
   await telemetryView.mount(ctx);
   await telemetryView.refresh(ctx);
   const cell = ctx.root.querySelector('.query-preview-text');
   assert.equal(cell.textContent, 'leaf page');
   assert.equal(cell.getAttribute('title'), preview);
+  const failed = ctx.root.querySelectorAll('.query-preview-text')[1];
+  assert.equal(failed.textContent, 'deadline exceeded · leaf page');
+  assert.equal(failed.getAttribute('title'), `deadline exceeded\n${preview}`);
   assert.equal(ctx.root.querySelector('.call-inspector-box'), null);
   ctx.root.querySelector('[data-toggle-event="e1"]').click();
   assert.match(ctx.root.querySelector('.call-inspector-box').textContent, /response_mode/);
+  telemetryView.unmount(ctx);
+});
+
+test('a trace link shows the setup notice when tracing is off', async () => {
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
+    responder: (path) => (path.startsWith('/api/traces') ? { enabled: false, traces: [], roots: [] } : {}),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.match(ctx.root.textContent, /trace storage is not enabled/);
+  assert.doesNotMatch(ctx.root.textContent, /No spans found/);
+  telemetryView.unmount(ctx);
+});
+
+test('an open trace stays on screen while its list is still failing to load', async () => {
+  let hold = null;
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
+    responder: (path) => {
+      if (path.startsWith('/api/traces/t5')) {
+        return { enabled: true, trace_id: 't5', total_spans: 1, roots: [{ span_id: 's1', op_name: 'chat', duration_ms: 5 }] };
+      }
+      if (hold) return hold;
+      throw new Error('list unavailable');
+    },
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(ctx.root.querySelector('.waterfall-row'), 'trace is drawn');
+  hold = new Promise(() => {});
+  void telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(ctx.root.querySelector('.waterfall-row'), 'trace is not replaced by a skeleton');
   telemetryView.unmount(ctx);
 });
