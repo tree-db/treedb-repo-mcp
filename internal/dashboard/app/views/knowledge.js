@@ -209,7 +209,7 @@ function createViewInstance() {
   let kbVisibleCount = KB_PAGE_SIZE;
   const kbExpanded = new Set();
   const kbDriftOpen = new Set();
-  const kbInvalidating = new Set();
+  const kbInvalidating = new Map(); // memory ID -> the reason typed so far
   let kbAddOpen = false;
   let kbConsolidateResult = null;
   let kbConsolidateError = '';
@@ -613,7 +613,7 @@ function createViewInstance() {
             'data-kb-invalidate': id,
             onClick: () => {
               if (kbInvalidating.has(id)) kbInvalidating.delete(id);
-              else kbInvalidating.add(id);
+              else kbInvalidating.set(id, '');
               renderKBTable();
             },
           }, invalidating ? 'Cancel' : 'Invalidate'),
@@ -627,7 +627,9 @@ function createViewInstance() {
           placeholder: 'Reason (optional)',
           'aria-label': `Invalidation reason for ${m.title || id}`,
           'data-kb-invalidate-reason': id,
+          onInput: () => kbInvalidating.set(id, reasonInput.value),
         });
+        reasonInput.value = kbInvalidating.get(id);
         const invForm = el('form', {
           class: 'kb-invalidate-form',
           onSubmit: (ev) => {
