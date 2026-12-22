@@ -278,9 +278,6 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						if !hasStrippablePayload(&rec) {
 							continue
 						}
-						if rec.OpName == "log_event" && isPromptEvent(rec.AttributesJSON) {
-							rec.OpName = "user_input" // an old prompt event; only its attributes say so
-						}
 						rec.InputText = ""
 						rec.OutputText = ""
 						rec.ToolArgsJSON = ""

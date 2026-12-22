@@ -8,6 +8,7 @@ import {
 } from './trace-rows.js';
 import { cleanAgentTitle } from './agents.js';
 import { matchLabel, renderTracePanel, revealInspector } from './trace-view.js';
+import { MAX_INNER_STEPS, closeOverflow, firstWindow, moveWindow, shownSteps, stepText, transcriptSteps, withMergedText } from './transcript.js';
 
 export { flattenSpanTree } from './trace-rows.js';
 export { fmtCost };
@@ -262,6 +263,8 @@ function createInitialState() {
     traceFind: '',
     traceZoomId: '',
     spanRequest: null,
+    traceTab: 'timeline',
+    transcript: null,
     traceScrollTop: 0,
   };
 }
@@ -1190,6 +1193,18 @@ function spanDetail(ctx) {
   return { loading: !st.spanRequest.error, error: st.spanRequest.error, onRetry: () => void loadSpan(ctx, id, true) };
 }
 
+// A row's stored span, and any earlier event merged into it.
+async function fetchRowSpans(ctx, id) {
+  const mergedIds = st.traceRows.find((row) => row.id === id)?.mergedIds || [];
+  const base = `/api/traces/${encodeURIComponent(st.activeTraceId)}/spans/`;
+  const [span, ...merged] = await Promise.all([id, ...mergedIds].map(async (spanId) => {
+    const data = await ctx.api.get(base + encodeURIComponent(spanId));
+    if (!data?.span) throw new Error('Span details unavailable');
+    return data.span;
+  }));
+  return { span, merged };
+}
+
 async function loadSpan(ctx, id, redraw = false) {
   const stateRef = st;
   const request = { id, error: '' };
@@ -1204,15 +1219,9 @@ async function loadSpan(ctx, id, redraw = false) {
   st.spanRequest = request;
   if (redraw) renderActiveTab(ctx);
   try {
-    const mergedIds = st.traceRows.find((row) => row.id === id)?.mergedIds || [];
-    const base = `/api/traces/${encodeURIComponent(st.activeTraceId)}/spans/`;
-    const [span, ...merged] = await Promise.all([id, ...mergedIds].map(async (spanId) => {
-      const data = await ctx.api.get(base + encodeURIComponent(spanId));
-      if (!data?.span) throw new Error('Span details unavailable');
-      return data.span;
-    }));
+    const loaded = await fetchRowSpans(ctx, id);
     if (!current()) return;
-    st.spanCache.set(id, { span, merged });
+    st.spanCache.set(id, loaded);
     if (st.spanCache.size > SPAN_CACHE_MAX) st.spanCache.delete(st.spanCache.keys().next().value);
   } catch (err) {
     if (!current()) return;
@@ -1221,16 +1230,182 @@ async function loadSpan(ctx, id, redraw = false) {
   if (st.activeSub === 'traces') renderActiveTab(ctx);
 }
 
+// The transcript shows many steps, so their texts load a few at a time, and only
+// for steps on the page.
+const STEP_LOADS = 5;
+const STEP_TEXTS_MAX = 400;
+
+function openTranscript() {
+  if (!st.transcript) {
+    const { steps, skipped } = transcriptSteps(st.traceRows);
+    st.transcript = {
+      steps,
+      skipped,
+      win: firstWindow(steps, st.selectedSpanId),
+      texts: new Map(), // step id -> { span } or { error }
+      loading: new Set(),
+      open: new Set(),
+      full: new Set(),
+      changed: true,
+      timer: null,
+    };
+  }
+  return st.transcript;
+}
+
+const transcriptOpen = (t) => st.transcript === t && st.mounted && st.activeSub === 'traces' && st.traceTab === 'transcript';
+
+function redrawTranscript(ctx) {
+  if (!st.transcript) return;
+  st.transcript.changed = true;
+  renderActiveTab(ctx);
+}
+
+function loadSteps(ctx) {
+  const t = st.transcript;
+  const shown = shownSteps(t.steps, t.win, t.open);
+  if (t.texts.size > STEP_TEXTS_MAX) {
+    const keep = new Set(shown.map((s) => s.id));
+    for (const id of t.texts.keys()) if (!keep.has(id)) t.texts.delete(id);
+  }
+  for (const step of shown) {
+    if (t.loading.size >= STEP_LOADS) return;
+    if (step.loads && !t.texts.has(step.id) && !t.loading.has(step.id)) void loadStep(ctx, t, step.id);
+  }
+}
+
+async function loadStep(ctx, t, id) {
+  t.loading.add(id);
+  let result;
+  try {
+    const { span, merged } = await fetchRowSpans(ctx, id);
+    result = { span: withMergedText(span, merged) };
+  } catch (err) {
+    result = { error: err?.message || 'Failed to load this step' };
+  }
+  t.loading.delete(id);
+  t.texts.set(id, result);
+  if (!transcriptOpen(t)) return;
+  loadSteps(ctx);
+  // Replies that arrive together are drawn once.
+  t.changed = true;
+  t.timer ??= setTimeout(() => {
+    t.timer = null;
+    if (transcriptOpen(t)) renderActiveTab(ctx);
+  }, 60);
+}
+
+function setTraceTab(ctx, tab) {
+  if (tab === st.traceTab) return;
+  stopSettling();
+  st.traceTab = tab;
+  const params = { ...(ctx.state?.params || {}) };
+  if (tab === 'transcript') params.tab = tab;
+  else delete params.tab;
+  // The arrow keys may have moved the selection just before.
+  if (st.selectedSpanId) params.span_id = st.urlSpanId = st.selectedSpanId;
+  if (ctx.state) ctx.state.params = params;
+  ctx.ui.setTraceParams?.(st.activeTraceId, { tab: params.tab || '', span_id: params.span_id });
+  showSpan(ctx, st.selectedSpanId);
+}
+
+// Draw the step and bring it into view. Steps inside a tool open with it.
+function showStep(ctx, id) {
+  const t = openTranscript();
+  const at = t.steps.findIndex((s) => s.id === id || s.inner.some((x) => x.id === id));
+  if (at >= 0) {
+    if (at < t.win.start || at >= t.win.end) t.win = firstWindow(t.steps, id);
+    const step = t.steps[at];
+    if (step.id !== id) {
+      t.open.add(step.id);
+      if (!step.inner.slice(step.win.start, step.win.end).some((x) => x.id === id)) step.win = firstWindow(step.inner, id);
+    }
+    closeOverflow(t.steps, t.win, t.open, step.id);
+  }
+  redrawTranscript(ctx);
+  if (at >= 0) st.bodyEl.querySelector(`[data-step="${CSS.escape(id)}"]`)?.scrollIntoView?.({ block: 'start' });
+}
+
+function handleStepClick(ctx, target) {
+  const t = st.transcript;
+  const data = target.closest('.transcript-pane button')?.dataset;
+  if (!t || !data) return false;
+  const flip = (set, key) => { if (!set.delete(key)) set.add(key); };
+  if (data.stepMove) {
+    const [move, ...tool] = data.stepMove.split('|');
+    const step = tool.length > 0 ? t.steps.find((s) => s.id === tool.join('|')) : null;
+    if (step) step.win = moveWindow(step.win, step.inner.length, move, MAX_INNER_STEPS);
+    else t.win = moveWindow(t.win, t.steps.length, move);
+    closeOverflow(t.steps, t.win, t.open, step?.id);
+  } else if (data.stepToggle) {
+    flip(t.open, data.stepToggle);
+    closeOverflow(t.steps, t.win, t.open, data.stepToggle);
+  }
+  else if (data.stepFull) t.full.add(data.stepFull);
+  else if (data.stepDetails) {
+    st.selectedSpanId = data.stepDetails;
+    rememberSpan(ctx, st.selectedSpanId);
+    setTraceTab(ctx, 'timeline');
+    return true;
+  } else if (data.stepCopy) {
+    const step = shownSteps(t.steps, t.win, t.open).find((s) => s.id === data.stepCopy);
+    if (step) void copyStep(ctx, stepText(step.role, t.texts.get(step.id)?.span || {}), 'Copied the step');
+    return true;
+  } else if (data.stepLink) {
+    const url = new URL(location.href);
+    url.searchParams.set('tab', 'transcript');
+    url.searchParams.set('span_id', data.stepLink);
+    void copyStep(ctx, url.href, 'Copied a link to this step');
+    return true;
+  } else return false;
+  redrawTranscript(ctx);
+  return true;
+}
+
+async function copyStep(ctx, text, done) {
+  const ok = await ctx.ui.copyToClipboard(text);
+  ctx.ui.emitToast?.(ok ? done : 'Nothing was copied', ok ? 'ok' : 'warn');
+}
+
+// Buttons keep keyboard focus when the page redraws. Each is found again by the
+// attribute that says what it does.
+const FOCUS_KEYS = ['data-span-id', 'data-jump-kind', 'data-action', 'data-trace-tab', 'data-step-toggle', 'data-step-full',
+  'data-step-move', 'data-step-copy', 'data-step-link', 'data-step-details'];
+
+function focusSelector(node) {
+  if (!node) return '';
+  for (const key of FOCUS_KEYS) {
+    const value = node.getAttribute(key);
+    if (value) return `${key === 'data-span-id' ? '.waterfall-row' : ''}[${key}="${CSS.escape(value)}"]`;
+  }
+  return '.trace-find';
+}
+
+// The first step on screen, so that text arriving above it does not move the page.
+function topStep() {
+  for (const node of st.bodyEl.querySelectorAll('[data-step]')) {
+    const top = node.getBoundingClientRect?.().top;
+    if (top >= 0) return { id: node.dataset.step, top };
+  }
+  return null;
+}
+
 function renderTracePage(ctx) {
+  const transcript = st.traceTab === 'transcript' && st.traceRows.length > 0 ? openTranscript() : null;
+  if (transcript) {
+    loadSteps(ctx);
+    // Redrawing would drop the reader's text selection, so do it only for a change.
+    if (!transcript.changed && st.bodyEl.querySelector('.transcript-pane')) return;
+    transcript.changed = false;
+  }
+  const anchor = transcript ? topStep() : null;
   const oldList = st.bodyEl.querySelector('.waterfall-list');
   const oldInspector = st.bodyEl.querySelector('.span-inspector');
   if (oldList) st.traceScrollTop = oldList.scrollTop || 0;
   const inspectorTop = oldInspector?.dataset.inspectSpan === st.selectedSpanId ? oldInspector.scrollTop : 0;
   const focused = document.activeElement?.closest?.('.waterfall-panel button, .trace-find');
-  const focusSel = focused?.dataset.spanId
-    ? `.waterfall-row[data-span-id="${CSS.escape(focused.dataset.spanId)}"]`
-    : (focused?.dataset.jumpKind ? `[data-jump-kind="${focused.dataset.jumpKind}"]`
-      : (focused?.dataset.action ? `[data-action="${focused.dataset.action}"]` : (focused ? '.trace-find' : '')));
+  const focusSel = focusSelector(focused);
+  const focusStep = focused?.closest('[data-step]')?.dataset.step;
   const caret = focused?.selectionStart;
 
   ctx.ui.setSearchSummary(0, null);
@@ -1246,7 +1421,15 @@ function renderTracePage(ctx) {
     error: st.traceTreeError,
     selectedSpanId: st.selectedSpanId,
     onRetry: () => void loadTraceTree(ctx, st.activeTraceId, st.selectedSpanId),
-    detail: spanDetail(ctx),
+    detail: transcript ? null : spanDetail(ctx),
+    transcript: transcript && {
+      ...transcript,
+      selectedId: st.selectedSpanId,
+      onRetry: (id) => {
+        transcript.texts.delete(id);
+        redrawTranscript(ctx);
+      },
+    },
     onKey: (ev) => handleRowKey(ctx, ev),
     onKeyUp: () => { if (st.spanSettleTimer) settleSoon(ctx, SPAN_SETTLE_MS); },
     onFind: (ev) => findInTrace(ev.target.value),
@@ -1266,9 +1449,15 @@ function renderTracePage(ctx) {
   if (inspector && inspectorTop) inspector.scrollTop = inspectorTop;
   if (focusSel) {
     // Reset zoom goes away once used, so fall back to the button beside it.
-    const again = st.bodyEl.querySelector(focusSel) || st.bodyEl.querySelector('[data-action="trace-zoom"]');
+    const again = st.bodyEl.querySelector(focusSel) || st.bodyEl.querySelector('[data-action="trace-zoom"]')
+      || (focusStep && st.bodyEl.querySelector(`[data-step="${CSS.escape(focusStep)}"] button`))
+      || st.bodyEl.querySelector('[data-step-move]');
     again?.focus?.({ preventScroll: true });
     if (again && typeof caret === 'number') again.setSelectionRange?.(caret, caret);
+  }
+  if (anchor) {
+    const now = st.bodyEl.querySelector(`[data-step="${CSS.escape(anchor.id)}"]`)?.getBoundingClientRect?.().top;
+    if (typeof now === 'number' && Math.abs(now - anchor.top) > 1) globalThis.scrollBy?.(0, now - anchor.top);
   }
 }
 
@@ -1766,6 +1955,7 @@ async function loadTraceTree(ctx, traceId, spanId = '') {
   st.traceTreeData = null;
   st.spanCache.clear();
   st.spanRequest = null;
+  st.transcript = null;
   stopSettling();
   st.traceRows = [];
   st.traceCollapsed = new Set();
@@ -1784,6 +1974,10 @@ async function loadTraceTree(ctx, traceId, spanId = '') {
     st.traceTreeLoading = false;
     renderActiveTab(ctx);
     // Back or Forward may have chosen another span while this loaded.
+    if (st.traceTab === 'transcript' && st.selectedSpanId) {
+      showStep(ctx, st.selectedSpanId);
+      return;
+    }
     if (st.selectedSpanId) showRow(st.bodyEl, st.selectedSpanId);
     showTraceHeading();
   } catch (err) {
@@ -1840,6 +2034,9 @@ function applyDeepLinkParams(ctx) {
   const tid = String(ctx.state?.params?.trace_id || '').trim();
   const spanId = String(ctx.state?.params?.span_id || '').trim();
   const sig = `${sid}|${aid}`;
+  const tab = ctx.state?.params?.tab === 'transcript' ? 'transcript' : 'timeline';
+  const tabChanged = tab !== st.traceTab;
+  st.traceTab = tab;
   if ((sid || aid) && sig !== st.deepLinkSig) {
     st.deepLinkSig = sig;
     st.deepLinkActive = { ...st.deepLinkActive, session_id: sid, agent_id: aid };
@@ -1859,7 +2056,8 @@ function applyDeepLinkParams(ctx) {
       st.deepLinkActive = { ...st.deepLinkActive, trace_id: tid };
       void loadTraceTree(ctx, tid, spanId);
     }
-  } else if (tid && rowIdFor(st.traceRows, spanId) !== st.selectedSpanId && (spanId !== st.urlSpanId || !st.spanSettleTimer)) {
+  } else if (tid && (tabChanged
+      || (rowIdFor(st.traceRows, spanId) !== st.selectedSpanId && (spanId !== st.urlSpanId || !st.spanSettleTimer)))) {
     // Back or Forward between spans of the open trace. It also ends a keyboard move
     // that has not reached the URL yet; an ordinary refresh during one does not.
     showSpan(ctx, spanId);
@@ -1873,6 +2071,7 @@ function applyDeepLinkParams(ctx) {
 function openTrace(ctx, traceId) {
   const params = { ...(ctx.state?.params || {}), trace_id: traceId };
   delete params.span_id;
+  delete params.tab;
   ctx.ui.navigate('telemetry', { subview: 'traces', params });
 }
 
@@ -1882,13 +2081,22 @@ function showSpan(ctx, requestedId) {
   st.selectedSpanId = spanId;
   expandTo(st.traceRows, st.traceCollapsed, spanId);
   if (st.activeSub !== 'traces' || !st.bodyEl) return;
+  if (st.traceTab === 'transcript' && st.traceRows.length > 0) {
+    showStep(ctx, spanId);
+    return;
+  }
   renderActiveTab(ctx);
   if (spanId) showRow(st.bodyEl, spanId);
   revealInspector(st.bodyEl);
 }
 
+// The transcript leaves out client internals, so those are shown in the timeline.
 function selectSpan(ctx, spanId) {
-  showSpan(ctx, spanId);
+  if (st.traceTab === 'transcript' && st.traceRows.some((r) => r.id === spanId)
+      && !openTranscript().steps.some((s) => s.id === spanId || s.inner.some((x) => x.id === spanId))) {
+    st.selectedSpanId = spanId;
+    setTraceTab(ctx, 'timeline');
+  } else showSpan(ctx, spanId);
   rememberSpan(ctx, spanId);
 }
 
@@ -1903,6 +2111,7 @@ function leaveTrace(ctx) {
   const params = { ...(ctx.state?.params || {}) };
   delete params.trace_id;
   delete params.span_id;
+  delete params.tab;
   ctx.ui.navigate('telemetry', { subview: 'traces', params });
 }
 
@@ -1915,6 +2124,7 @@ function closeTrace() {
   st.traceTreeLoading = false;
   st.traceTreeData = null;
   st.traceRows = [];
+  st.transcript = null;
   st.traceTreeError = '';
   st.selectedSpanId = '';
   if (st.activeSub === 'traces' && st.bodyEl) renderActiveTab(st.ctx);
@@ -1929,6 +2139,7 @@ function clearTraceDeepLinkParams(ctx) {
   delete nextParams.session_id;
   delete nextParams.trace_id;
   delete nextParams.span_id;
+  delete nextParams.tab;
   if (typeof ctx.ui?.navigate === 'function') {
     ctx.ui.navigate('telemetry', { subview: 'traces', params: nextParams });
   }
@@ -2129,6 +2340,13 @@ function handleDelegatedClick(ev) {
     void loadSessionCalls(ctx, sessBtn.dataset.sessionId);
     return;
   }
+
+  const traceTab = target.closest('[data-trace-tab]')?.dataset.traceTab;
+  if (traceTab) {
+    setTraceTab(ctx, traceTab);
+    return;
+  }
+  if (handleStepClick(ctx, target)) return;
 
   // Shortcut -> select that span and bring its row into view
   const jumpBtn = target.closest('[data-jump-span]');
