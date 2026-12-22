@@ -838,14 +838,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		res.HasMore = sawExtraDistinctTrace || end < len(all)
 	}
 	if res.Search != nil {
-		if next := offset + limit; next < len(all) {
-			res.Search.OlderUntil = searchCursor(all[next].LatestStartNs)
-			if last := &all[next-1]; last.LatestStartNs == all[next].LatestStartNs {
-				res.Search.OlderAfter = last.TraceID
-			}
-		} else if res.Search.SinceNs > 0 {
-			res.Search.OlderUntil = searchCursor(res.Search.SinceNs - 1)
-		}
+		res.Search.setOlder(all, offset+limit)
 	}
 	if q.Snippets && needPayloads {
 		for i := range res.Traces[:min(len(res.Traces), maxSnippetsPerQuery)] {

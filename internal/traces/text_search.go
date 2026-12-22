@@ -50,6 +50,22 @@ type TraceSearchInfo struct {
 	RecentSpans int `json:"recent_spans,omitempty"`
 }
 
+// setOlder says where the next page starts. next is the index in all of the first
+// trace that did not fit on this page.
+func (info *TraceSearchInfo) setOlder(all []TraceSummary, next int) {
+	switch {
+	case next < len(all) && all[next].LatestStartNs >= info.SinceNs:
+		info.OlderUntil = searchCursor(all[next].LatestStartNs)
+		if last := &all[next-1]; last.LatestStartNs == all[next].LatestStartNs {
+			info.OlderAfter = last.TraceID
+		}
+	case info.SinceNs > 0:
+		// Matches found without the index can be older than this. Going on from one
+		// of them would skip a period that the index has not covered.
+		info.OlderUntil = searchCursor(info.SinceNs - 1)
+	}
+}
+
 func searchCursor(untilNs int64) string {
 	return time.Unix(0, untilNs).UTC().Format(time.RFC3339Nano)
 }

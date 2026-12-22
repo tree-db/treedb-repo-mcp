@@ -306,7 +306,8 @@ function sessionsScopeKey(state, filters) {
 
 // "Search older" belongs to one search. Changing the text or a filter starts at the newest again.
 function olderPage(state, filters) {
-  return st.tracesOlder?.scope === buildTracesQuery(state, filters) ? st.tracesOlder : null;
+  if (st.tracesOlder && st.tracesOlder.scope !== buildTracesQuery(state, filters)) st.tracesOlder = null;
+  return st.tracesOlder;
 }
 
 function tracesScopeKey(state, filters) {

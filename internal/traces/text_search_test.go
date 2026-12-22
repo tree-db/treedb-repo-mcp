@@ -169,6 +169,26 @@ func TestListTraces_TextSearchCrowdedTimes(t *testing.T) {
 	}
 }
 
+func TestSearchInfoOlderPage(t *testing.T) {
+	all := []TraceSummary{{TraceID: "a", LatestStartNs: 90}, {TraceID: "b", LatestStartNs: 90}, {TraceID: "c", LatestStartNs: 40}}
+	for _, tc := range []struct {
+		next         int
+		sinceNs      int64
+		until, after string
+	}{
+		{1, 50, searchCursor(90), "a"}, // the next trace starts at the same instant
+		{2, 0, searchCursor(40), ""},   // everything was searched
+		{2, 50, searchCursor(49), ""},  // the next trace is older than what the index covered
+		{3, 50, searchCursor(49), ""},
+		{3, 0, "", ""},
+	} {
+		info := TraceSearchInfo{SinceNs: tc.sinceNs}
+		if info.setOlder(all, tc.next); info.OlderUntil != tc.until || info.OlderAfter != tc.after {
+			t.Errorf("next=%d since=%d: until=%q after=%q", tc.next, tc.sinceNs, info.OlderUntil, info.OlderAfter)
+		}
+	}
+}
+
 func TestMatchSnippet(t *testing.T) {
 	long := strings.Repeat("é", 200) + "needle here" + strings.Repeat("ü", 200)
 	field, got := matchSnippet(&SpanRecord{InputText: long, ToolArgsJSON: "needle"}, "NEEDLE")
