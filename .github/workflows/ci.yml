@@ -5,19 +5,172 @@ on:
     branches:
       - main
   pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip_draft: ${{ steps.detect.outputs.skip_draft }}
+      run_go: ${{ steps.detect.outputs.run_go }}
+      go_shards: ${{ steps.detect.outputs.go_shards }}
+      dashboard: ${{ steps.detect.outputs.dashboard }}
+      pi: ${{ steps.detect.outputs.pi }}
+      claude: ${{ steps.detect.outputs.claude }}
+    steps:
+      - name: Skip heavy CI on draft PRs
+        id: draft
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
+        run: echo "skip=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.draft.outputs.skip != 'true' && github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+
+      - name: Detect affected CI jobs
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SKIP_DRAFT: ${{ steps.draft.outputs.skip }}
+        run: |
+          all_on() {
+            echo "skip_draft=false" >> "$GITHUB_OUTPUT"
+            echo "run_go=true" >> "$GITHUB_OUTPUT"
+            echo 'go_shards=["cmd","mcpserver","daemon","rest"]' >> "$GITHUB_OUTPUT"
+            echo "dashboard=true" >> "$GITHUB_OUTPUT"
+            echo "pi=true" >> "$GITHUB_OUTPUT"
+            echo "claude=true" >> "$GITHUB_OUTPUT"
+          }
+
+          if [ "$SKIP_DRAFT" = "true" ]; then
+            echo "Draft PR detected; deferring CI until ready_for_review."
+            echo "skip_draft=true" >> "$GITHUB_OUTPUT"
+            echo "run_go=false" >> "$GITHUB_OUTPUT"
+            echo 'go_shards=[]' >> "$GITHUB_OUTPUT"
+            echo "dashboard=false" >> "$GITHUB_OUTPUT"
+            echo "pi=false" >> "$GITHUB_OUTPUT"
+            echo "claude=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+            all_on
+            exit 0
+          fi
+
+          if ! changed="$(git diff --no-renames --name-only "${BASE_SHA}...${HEAD_SHA}")"; then
+            echo "git diff failed; falling back to running all jobs."
+            all_on
+            exit 0
+          fi
+
+          if [ -z "$changed" ]; then
+            all_on
+            exit 0
+          fi
+
+          echo "Changed files:"
+          while IFS= read -r f; do
+            [ -n "$f" ] && printf '  %s\n' "$f"
+          done <<< "$changed"
+
+          dashboard=false
+          pi=false
+          claude=false
+          go_full=false
+          go_mcpserver=false
+
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            case "$f" in
+              .github/workflows/ci.yml)
+                go_full=true
+                dashboard=true
+                pi=true
+                claude=true
+                ;;
+              skills/*)
+                go_full=true
+                pi=true
+                claude=true
+                ;;
+              internal/okf/testdata/*)
+                go_full=true
+                ;;
+              packages/pi-treedb/skills/*)
+                pi=true
+                go_full=true
+                ;;
+              packages/claude-treedb/skills/*|packages/claude-treedb/scripts/treedb-agent-hook.sh)
+                claude=true
+                go_full=true
+                ;;
+              packages/pi-treedb/*)
+                pi=true
+                ;;
+              packages/claude-treedb/*|.claude-plugin/*)
+                claude=true
+                ;;
+              internal/dashboard/app/*|internal/dashboard/site/*|internal/dashboard/outcomes.mjs|internal/dashboard/outcomes.test.mjs)
+                dashboard=true
+                go_mcpserver=true
+                ;;
+              internal/dashboard/*)
+                dashboard=true
+                go_full=true
+                ;;
+              scripts/sync-agent-site.mjs)
+                dashboard=true
+                ;;
+              docs/*|*.md)
+                ;;
+              *)
+                go_full=true
+                ;;
+            esac
+          done <<< "$changed"
+
+          if [ "$go_full" = "true" ]; then
+            run_go=true
+            go_shards='["cmd","mcpserver","daemon","rest"]'
+          elif [ "$go_mcpserver" = "true" ]; then
+            run_go=true
+            go_shards='["mcpserver"]'
+          else
+            run_go=false
+            go_shards='[]'
+          fi
+
+          echo "skip_draft=false" >> "$GITHUB_OUTPUT"
+          echo "run_go=${run_go}" >> "$GITHUB_OUTPUT"
+          echo "go_shards=${go_shards}" >> "$GITHUB_OUTPUT"
+          echo "dashboard=${dashboard}" >> "$GITHUB_OUTPUT"
+          echo "pi=${pi}" >> "$GITHUB_OUTPUT"
+          echo "claude=${claude}" >> "$GITHUB_OUTPUT"
+          echo "Selected: run_go=${run_go} go_shards=${go_shards} dashboard=${dashboard} pi=${pi} claude=${claude}"
+
   test-shard:
+    needs: [changes]
+    if: needs.changes.outputs.skip_draft != 'true' && needs.changes.outputs.run_go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        shard: [cmd, mcpserver, daemon, rest]
+        shard: ${{ fromJSON(needs.changes.outputs.go_shards) }}
     env:
       GOPROXY: https://proxy.golang.org,direct
       GOWORK: "off"
@@ -89,18 +242,29 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [test-shard]
-    if: always()
+    needs: [changes, test-shard]
+    if: always() && needs.changes.outputs.skip_draft != 'true'
     steps:
       - name: Check shard results
         run: |
+          echo "changes result: ${{ needs.changes.result }} (run_go=${{ needs.changes.outputs.run_go }})"
           echo "test-shard result: ${{ needs.test-shard.result }}"
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "Change detection job failed or was cancelled" >&2
+            exit 1
+          fi
+          if [ "${{ needs.changes.outputs.run_go }}" = "false" ] && [ "${{ needs.test-shard.result }}" = "skipped" ]; then
+            echo "No Go-affecting changes; test-shard intentionally skipped."
+            exit 0
+          fi
           if [ "${{ needs.test-shard.result }}" != "success" ]; then
             echo "One or more test shards failed or were cancelled" >&2
             exit 1
           fi
 
   pi-treedb:
+    needs: [changes]
+    if: needs.changes.outputs.skip_draft != 'true' && needs.changes.outputs.pi == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -120,6 +284,8 @@ jobs:
           npm test
 
   claude-treedb:
+    needs: [changes]
+    if: needs.changes.outputs.skip_draft != 'true' && needs.changes.outputs.claude == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -136,6 +302,8 @@ jobs:
           claude plugin validate --strict .
 
   dashboard:
+    needs: [changes]
+    if: needs.changes.outputs.skip_draft != 'true' && needs.changes.outputs.dashboard == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
