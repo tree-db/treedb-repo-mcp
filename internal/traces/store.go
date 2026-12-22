@@ -97,6 +97,7 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 	tdbOpts := buildTraceStoreTreeDBOptions(profile, dbDir, opts)
 
 	keepTotals := profile == treedb.ProfileCommandWALDurable || takeCleanClose(dir)
+	keepSummaries := profile == treedb.ProfileCommandWALDurable || takeCleanCloseFile(dir, summariesCleanCloseFile)
 	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(tdbOpts)
 	if err != nil {
 		return nil, fmt.Errorf("traces: open treedb %q: %w", dbDir, err)
@@ -125,11 +126,14 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 			return nil, fmt.Errorf("traces: drop collection %q: %w", ColTotals, err)
 		}
 	}
-	if !ts.durableLog {
+	if !keepSummaries {
 		if _, err := mgr.DropCollection(ColTraceSummaries); err != nil {
 			_ = ts.Close()
 			return nil, fmt.Errorf("traces: drop collection %q: %w", ColTraceSummaries, err)
 		}
+	}
+	if !ts.durableLog && keepSummaries {
+		ts.summaries.keptClean.Store(true)
 	}
 	if err := errors.Join(ts.openTotals(), ts.openIssues()); err != nil {
 		_ = ts.Close()
@@ -1329,7 +1333,8 @@ func (s *TraceStore) Close() error {
 		return errors.Join(errs...)
 	}
 	s.closed = true
-	before := len(errs) // spans lost while draining do not matter to the totals
+	before := len(errs) // spans lost while draining do not matter to totals or summaries
+	summariesClean := false
 	if s.manager != nil {
 		_ = s.lockSync(context.Background())
 		if err := s.flushAllWithRetry(); err != nil {
@@ -1341,6 +1346,9 @@ func (s *TraceStore) Close() error {
 			}
 		}
 		s.unlockSync()
+		if !s.durableLog && len(errs) == before {
+			summariesClean = s.summariesTrusted()
+		}
 		if err := s.manager.Close(); err != nil {
 			errs = append(errs, err)
 		}
@@ -1350,9 +1358,16 @@ func (s *TraceStore) Close() error {
 			errs = append(errs, err)
 		}
 	}
-	if !s.durableLog && len(errs) == before && s.totalsTrusted() {
-		if err := putCleanClose(s.dir); err != nil && s.opts.NotifyError != nil {
-			s.opts.NotifyError(fmt.Errorf("traces: hourly totals will be built again after the restart: %w", err))
+	if !s.durableLog && len(errs) == before {
+		if s.totalsTrusted() {
+			if err := putCleanClose(s.dir); err != nil && s.opts.NotifyError != nil {
+				s.opts.NotifyError(fmt.Errorf("traces: hourly totals will be built again after the restart: %w", err))
+			}
+		}
+		if summariesClean {
+			if err := putCleanCloseFile(s.dir, summariesCleanCloseFile); err != nil && s.opts.NotifyError != nil {
+				s.opts.NotifyError(fmt.Errorf("traces: trace summaries will be built again after the restart: %w", err))
+			}
 		}
 	}
 	return errors.Join(errs...)
