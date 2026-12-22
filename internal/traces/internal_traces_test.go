@@ -105,6 +105,11 @@ func TestListTraces_FilterDoesNotHideWork(t *testing.T) {
 			t.Fatalf("%+v: got %+v, want the matching span of mixed", q, res.Traces)
 		}
 	}
+	// Checking uses what the scan left of the limit, and says when that ran out.
+	short, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", Scope: scope, HideInternal: true, MaxScanSpans: 11})
+	if err != nil || !short.Truncated || short.ScannedSpans > 11 || len(short.Traces) != 0 {
+		t.Fatalf("got %+v err=%v, want a truncated answer within 11 spans", short, err)
+	}
 	// Work before the listed period does not count, whichever way the list is read.
 	for _, q := range []ListTracesQuery{{Limit: 1}, {Limit: 1, MaxScanSpans: 1000}, {Status: "ok"}} {
 		q.Scope, q.HideInternal, q.SinceNs = scope, true, 15

@@ -1435,10 +1435,15 @@ test('Back between spans selects without a request, also while the trace is load
   assert.equal(calls.length, requests);
 
   // A refresh leaves a keyboard move alone; Back during it wins and is not undone later.
+  let kept = 0;
   const press = (name) => ctx.root.querySelector('.waterfall-list').dispatchEvent({
-    type: 'keydown', key: name, target: ctx.root.querySelector(`[data-span-id="${selected()}"]`), preventDefault() {},
+    type: 'keydown', key: name, target: ctx.root.querySelector(`[data-span-id="${selected()}"]`), preventDefault() { kept += 1; },
   });
   press('ArrowUp');
+  press('ArrowUp');
+  assert.equal(kept, 2, 'a key with nowhere to go must not scroll the page');
+  press('x');
+  assert.equal(kept, 2);
   await telemetryView.refresh(ctx);
   assert.equal(selected(), 'a');
   press('ArrowDown');
