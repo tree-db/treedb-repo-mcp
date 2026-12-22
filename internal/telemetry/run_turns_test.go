@@ -50,4 +50,12 @@ func TestListSessionWork(t *testing.T) {
 	if err != nil || !res.Unread[one] || res.Unread[two] || len(res.BySession[two]) != 1 {
 		t.Errorf("limit: %+v %v", res, err)
 	}
+	res, err = cs.ListSessionWork(ctx, []string{one, two}, 1)
+	if err != nil || !res.Unread[one] || !res.Unread[two] || len(res.BySession) != 0 {
+		t.Errorf("only the newest turn, which names no repo, and then nothing: %+v %v", res, err)
+	}
+	res, err = cs.ListSessionWork(ctx, []string{one}, 3)
+	if got := res.BySession[one]; err != nil || !res.Unread[one] || len(got) != 1 || got[0].Repo != "example/two" {
+		t.Errorf("the newest three: %+v %v", res, err)
+	}
 }
