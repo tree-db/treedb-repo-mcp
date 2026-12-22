@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"treedb.dev/collections"
@@ -20,9 +21,11 @@ const (
 	rareWordMatches     = 1000      // at most this many matches are read in one go
 	textSliceMatches    = 500       // matches read per slice
 	textSliceSpans      = 32 * 1024 // spans, matching or not, that one slice may cover
-	textSliceBudget     = 16        // index lookups per search
+	textSliceBudget     = 16        // slices per search, without those spent closing in on a crowded time
+	textSliceTries      = 64        // halving an hour down to one instant takes 42
 	textSliceFirst      = time.Hour
-	textSliceMin        = time.Second
+	textSliceShrink     = 4 // after a slice with too many matches
+	textSliceMaxGrow    = 256
 	snippetBefore       = 60 // bytes of context before a match
 	snippetMax          = 240
 	maxSnippetsPerQuery = 100
@@ -39,6 +42,9 @@ type TraceSearchInfo struct {
 	// OlderUntil is the until value (RFC 3339) that continues this search with
 	// older matches. It is empty when there is nothing older to search.
 	OlderUntil string `json:"older_until,omitempty"`
+	// OlderAfter goes with OlderUntil. It is the last listed trace, when the next
+	// one has the same time.
+	OlderAfter string `json:"older_after,omitempty"`
 	// RecentSpans is how many of the newest spans were read for a match in any
 	// field, such as tool arguments and IDs, which the index does not hold.
 	RecentSpans int `json:"recent_spans,omitempty"`
@@ -50,16 +56,18 @@ func searchCursor(untilNs int64) string {
 
 // searchIndexedSpans visits spans whose prompt, reply or error matches rawQuery.
 // distinct returns the number of traces visited so far, and the search may stop
-// once it reaches want. used is false when the index cannot answer or found
-// nothing, and then no span was visited.
-func (s *TraceStore) searchIndexedSpans(ctx context.Context, rawQuery string, f spanScanFilter, want int, distinct func() int, visit func(*SpanRecord)) (matched int, sinceNs int64, used bool, err error) {
+// once it reaches want. sinceNs is the oldest time searched, or 0 when the search
+// reached the start of the period. answered is false when the index could not be
+// used, as for a query without words.
+func (s *TraceStore) searchIndexedSpans(ctx context.Context, rawQuery string, f spanScanFilter, want int, distinct func() int, visit func(*SpanRecord)) (matched int, sinceNs int64, answered bool, err error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	col := s.spansCollection()
 	if s.closed || col == nil {
 		return 0, 0, false, errors.New("traces: store is closed")
 	}
-	if !s.bm25Enabled || !f.needPayloads {
+	hasWord := strings.ContainsFunc(rawQuery, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) })
+	if !s.bm25Enabled || !f.needPayloads || !hasWord {
 		return 0, 0, false, nil
 	}
 	if f.sinceNs > 0 && f.untilNs > 0 && f.sinceNs > f.untilNs {
@@ -110,10 +118,10 @@ func (s *TraceStore) searchIndexedSpans(ctx context.Context, rawQuery string, f 
 	if err == nil && len(rare.Results) < rareWordMatches {
 		for _, hit := range rare.Results {
 			if err := read(hit.DocumentID); err != nil {
-				return matched, 0, matched > 0, err
+				return matched, 0, false, err
 			}
 		}
-		return matched, 0, matched > 0, nil
+		return matched, 0, true, nil
 	}
 
 	// The word is common, or the query has no searchable word. In the second case
@@ -123,14 +131,23 @@ func (s *TraceStore) searchIndexedSpans(ctx context.Context, rawQuery string, f 
 		newest = time.Now().UnixNano()
 	}
 	oldest := max(f.sinceNs, 0)
+	if newest < oldest {
+		return 0, 0, true, nil
+	}
 	end := newest
 	reached := int64(0) // everything from here on was searched
 	width := int64(textSliceFirst)
-	for lookups := 0; lookups < textSliceBudget; lookups++ {
+	crowded := int64(-1) // a slice from end back to here had too many matches
+	steps := 0
+	for tries := 0; tries < textSliceTries && steps < textSliceBudget; tries++ {
 		if err := ctx.Err(); err != nil {
-			return matched, reached, reached > 0, err
+			return matched, reached, false, err
 		}
 		start := max(end-width, oldest)
+		topK := textSliceMatches
+		if start == end {
+			topK = textSliceSpans // one instant cannot be split further
+		}
 		bounds := collections.IndexRangeOptions{
 			Lower: collections.IndexRangeBound{Value: startNsDesc(end), Inclusive: true},
 			Upper: collections.IndexRangeBound{Value: startNsDesc(start), Inclusive: true},
@@ -140,7 +157,7 @@ func (s *TraceStore) searchIndexedSpans(ctx context.Context, rawQuery string, f 
 		}
 		res, err := col.SearchHybrid(collections.HybridSearchOptions{
 			Context: rlsCtx,
-			TopK:    textSliceMatches,
+			TopK:    topK,
 			Text: &collections.HybridTextQuery{
 				IndexName:      SpanTextIndexName,
 				Query:          rawQuery,
@@ -151,9 +168,12 @@ func (s *TraceStore) searchIndexedSpans(ctx context.Context, rawQuery string, f 
 			ScalarFilterStrategy: collections.HybridScalarFilterStrategyPrefilter,
 			ResultMode:           collections.HybridResultModeScoreOnly,
 		})
-		if (err != nil || len(res.Results) >= textSliceMatches) && end-start > int64(textSliceMin) {
-			// Too much for one lookup, or a write moved the snapshot: take a smaller slice.
-			width = max((end-start)/4, int64(textSliceMin))
+		if errors.Is(err, collections.ErrHybridSearchStaleIndex) {
+			continue // a write got in between; try again
+		}
+		if (err != nil || len(res.Results) >= topK) && end > start {
+			// Only the best-ranked matches came back, or too many spans were covered.
+			crowded, width = start, (end-start)/textSliceShrink
 			continue
 		}
 		if err != nil {
@@ -161,19 +181,24 @@ func (s *TraceStore) searchIndexedSpans(ctx context.Context, rawQuery string, f 
 		}
 		for _, hit := range res.Results {
 			if err := read(hit.ID); err != nil {
-				return matched, reached, reached > 0 || matched > 0, err
+				return matched, reached, false, err
 			}
 		}
 		reached = start
 		if start <= oldest {
-			return matched, 0, matched > 0, nil
+			return matched, 0, true, nil
 		}
 		if distinct() >= want {
 			break
 		}
 		end = start - 1
-		if len(res.Results) < textSliceMatches/4 {
-			width *= 4
+		grow := int64(max(min(textSliceMatches/2/(len(res.Results)+1), textSliceMaxGrow), 1))
+		width = min(max(width, 1), (end-oldest)/grow+1) * grow // cannot overflow
+		if end > crowded && crowded >= 0 {
+			width = min(width, (end-crowded)/2) // close in on the crowd
+		} else {
+			crowded = -1
+			steps++
 		}
 	}
 	return matched, reached, reached > 0, nil

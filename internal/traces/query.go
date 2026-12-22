@@ -140,6 +140,9 @@ type ListTracesQuery struct {
 	// HideInternal leaves out internal traces before the limit is applied. It
 	// has no effect with Query: a text search returns every match.
 	HideInternal bool
+	// AfterTraceID leaves out traces whose latest match is exactly at UntilNs and
+	// whose ID is not after it. See TraceSearchInfo.
+	AfterTraceID string
 	// Snippets adds the text around the match to each listed trace.
 	Snippets bool
 }
@@ -724,18 +727,22 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	var err error
 	if qLow != "" {
 		var sinceNs int64
-		scanned, sinceNs, bm25Used, err = s.searchIndexedSpans(ctx, strings.TrimSpace(q.Query), f, offset+limit+1, func() int { return len(byTrace) }, visitSpan)
+		var answered bool
+		scanned, sinceNs, answered, err = s.searchIndexedSpans(ctx, strings.TrimSpace(q.Query), f, offset+limit+1, func() int { return len(byTrace) }, visitSpan)
 		if err != nil {
 			return res, err
 		}
+		bm25Used = scanned > 0
 		truncated = sinceNs > 0
-		res.Search = &TraceSearchInfo{Indexed: s.bm25Enabled && f.needPayloads, SinceNs: sinceNs}
+		res.Search = &TraceSearchInfo{Indexed: answered, SinceNs: sinceNs}
 	}
 	if !bm25Used {
-		scanned, truncated, err = s.scanFilteredSpansOrderedStoppable(ctx, f, visitSpanOrdered, completeSelectedTraces)
+		var scanTruncated bool
+		scanned, scanTruncated, err = s.scanFilteredSpansOrderedStoppable(ctx, f, visitSpanOrdered, completeSelectedTraces)
 		if err != nil {
 			return res, err
 		}
+		truncated = truncated || scanTruncated
 		if res.Search != nil {
 			res.Search.RecentSpans = f.maxScanSpans
 		}
@@ -745,6 +752,9 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	all := make([]TraceSummary, 0, len(byTrace))
 	for _, acc := range byTrace {
 		if hideInternal && !acc.showsWork {
+			continue
+		}
+		if q.AfterTraceID != "" && acc.sum.LatestStartNs == q.UntilNs && acc.sum.TraceID <= q.AfterTraceID {
 			continue
 		}
 		acc.sum.Internal = !acc.showsWork && qLow == ""
@@ -774,9 +784,12 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		res.Traces = all[offset:end]
 		res.HasMore = sawExtraDistinctTrace || end < len(all)
 	}
-	if res.Search != nil && bm25Used {
+	if res.Search != nil {
 		if next := offset + limit; next < len(all) {
 			res.Search.OlderUntil = searchCursor(all[next].LatestStartNs)
+			if last := &all[next-1]; last.LatestStartNs == all[next].LatestStartNs {
+				res.Search.OlderAfter = last.TraceID
+			}
 		} else if res.Search.SinceNs > 0 {
 			res.Search.OlderUntil = searchCursor(res.Search.SinceNs - 1)
 		}

@@ -54,7 +54,7 @@ func TestListTraces_TextSearchCoversAllTime(t *testing.T) {
 	}
 
 	// A common word is paged newest first, and the pages leave no gap.
-	seen := map[string]bool{}
+	seen, matches := map[string]bool{}, map[string]bool{}
 	q := ListTracesQuery{Query: "commonword", Limit: 500}
 	last := int64(0)
 	for page := 0; ; page++ {
@@ -67,8 +67,11 @@ func TestListTraces_TextSearchCoversAllTime(t *testing.T) {
 		}
 		for i := range res.Traces {
 			tr := &res.Traces[i]
-			if seen[tr.TraceID] || (last > 0 && tr.LatestStartNs > last) {
+			// A trace can come back with an older match, but never with the same one.
+			if match := fmt.Sprint(tr.TraceID, tr.LatestStartNs); matches[match] || (last > 0 && tr.LatestStartNs > last) {
 				t.Fatalf("page %d: %s is repeated or out of order", page, tr.TraceID)
+			} else {
+				matches[match] = true
 			}
 			seen[tr.TraceID], last = true, tr.LatestStartNs
 		}
@@ -79,7 +82,7 @@ func TestListTraces_TextSearchCoversAllTime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		q.UntilNs = until.UnixNano()
+		q.UntilNs, q.AfterTraceID = until.UnixNano(), res.Search.OlderAfter
 	}
 	if len(seen) != commonTraces {
 		t.Fatalf("pages covered %d traces, want %d", len(seen), commonTraces)
@@ -100,8 +103,64 @@ func TestListTraces_TextSearchCoversAllTime(t *testing.T) {
 	if err != nil || len(none.Traces) != 0 || !none.Search.Indexed || none.Search.SinceNs != 0 || none.Search.RecentSpans == 0 {
 		t.Fatalf("no match: %+v err=%v", none.Search, err)
 	}
-	if _, err := ts.ListTraces(ctx, ListTracesQuery{Query: "!?"}); err != nil {
-		t.Fatalf("a query without words must fall back: %v", err)
+	if res, err := ts.ListTraces(ctx, ListTracesQuery{Query: "!?"}); err != nil || res.Search.Indexed || res.Search.RecentSpans == 0 {
+		t.Fatalf("a query without words must fall back to a scan: %+v err=%v", res.Search, err)
+	}
+}
+
+// Matches that share an instant, or crowd into less than a second, are paged like
+// any others, and a match outside the index is found when filters leave nothing in it.
+func TestListTraces_TextSearchCrowdedTimes(t *testing.T) {
+	ctx := context.Background()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{EnableBM25: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+	now := time.Now().Add(-time.Minute).UnixNano()
+	var spans []SpanRecord
+	add := func(id string, startNs int64) {
+		spans = append(spans, SpanRecord{TraceID: id, SpanID: "s-" + id, OpName: "chat", Client: "codex", Status: "ok", StartNs: startNs, InputText: "crowdword"})
+	}
+	for i := range 700 {
+		add(fmt.Sprintf("same%04d", i), now)
+		add(fmt.Sprintf("burst%04d", i), now-int64(time.Second)-int64(i)*int64(time.Microsecond))
+	}
+	add("old", now-int64(48*time.Hour))
+	spans = append(spans, SpanRecord{TraceID: "args", SpanID: "s-args", OpName: "execute_tool", Client: "pi", Status: "ok", StartNs: now, ToolArgsJSON: `{"q":"crowdword"}`})
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatal(err)
+	}
+
+	seen := map[string]bool{}
+	q := ListTracesQuery{Query: "crowdword", Limit: 50}
+	for page := 0; ; page++ {
+		res, err := ts.ListTraces(ctx, q)
+		if err != nil || page > 60 {
+			t.Fatalf("page %d: %v", page, err)
+		}
+		for i := range res.Traces {
+			if seen[res.Traces[i].TraceID] {
+				t.Fatalf("page %d repeats %s", page, res.Traces[i].TraceID)
+			}
+			seen[res.Traces[i].TraceID] = true
+		}
+		if res.Search.OlderUntil == "" {
+			break
+		}
+		until, err := time.Parse(time.RFC3339Nano, res.Search.OlderUntil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q.UntilNs, q.AfterTraceID = until.UnixNano(), res.Search.OlderAfter
+	}
+	if len(seen) != 1401 {
+		t.Fatalf("pages covered %d traces, want 1401", len(seen))
+	}
+
+	res, err := ts.ListTraces(ctx, ListTracesQuery{Query: "crowdword", Client: "pi"})
+	if err != nil || len(res.Traces) != 1 || res.Traces[0].TraceID != "args" {
+		t.Fatalf("a match in tool arguments must still be found: %+v err=%v", res, err)
 	}
 }
 

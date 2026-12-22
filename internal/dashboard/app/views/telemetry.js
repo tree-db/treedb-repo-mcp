@@ -97,7 +97,8 @@ export function buildSessionCallsQuery(state, sessionId) {
   return '/api/sessions/calls?' + sp.toString();
 }
 
-export function buildTracesQuery(state, filters, until = '') {
+// older: { until, after } continues a text search with older matches.
+export function buildTracesQuery(state, filters, older = null) {
   const { window: win } = clampTraceWindow(state.window);
   const sp = new URLSearchParams();
   if (filters.client) sp.set('client', filters.client);
@@ -110,7 +111,8 @@ export function buildTracesQuery(state, filters, until = '') {
   if (state.search && state.search.trim()) sp.set('q', state.search.trim());
   if (!filters.show_internal) sp.set('include_internal', '0');
   sp.set('window', win);
-  if (until) sp.set('until', until);
+  if (older?.until) sp.set('until', older.until);
+  if (older?.after) sp.set('after', older.after);
   sp.set('limit', '50');
   return '/api/traces?' + sp.toString();
 }
@@ -303,12 +305,12 @@ function sessionsScopeKey(state, filters) {
 }
 
 // "Search older" belongs to one search. Changing the text or a filter starts at the newest again.
-function olderUntil(state, filters) {
-  return st.tracesOlder?.scope === buildTracesQuery(state, filters) ? st.tracesOlder.until : '';
+function olderPage(state, filters) {
+  return st.tracesOlder?.scope === buildTracesQuery(state, filters) ? st.tracesOlder : null;
 }
 
 function tracesScopeKey(state, filters) {
-  return buildTracesQuery(state, filters, olderUntil(state, filters));
+  return buildTracesQuery(state, filters, olderPage(state, filters));
 }
 
 function rollupsScopeKey(state, filters) {
@@ -1766,17 +1768,17 @@ function renderTracesTab(ctx) {
 // What a text search looked at, so a short or empty list is not read as complete.
 function renderSearchCoverage(ctx, list) {
   const { el, fmtLocalTime } = ctx.ui;
-  const until = olderUntil(ctx.state, st.tracesFilters);
+  const until = olderPage(ctx.state, st.tracesFilters)?.until;
   const info = list?.search;
   if (!info && !until) return null;
   const notes = [];
-  if (until) notes.push(`Showing matches before ${fmtLocalTime(Date.parse(until))}.`);
+  if (until) notes.push(`Showing matches up to ${fmtLocalTime(Date.parse(until))}.`);
   if (info?.since_ns) notes.push(`Searched back to ${fmtLocalTime(nsToMs(info.since_ns))}.`);
   if (info?.recent_spans) {
     const n = Number(info.recent_spans).toLocaleString('en-US');
     notes.push(info.indexed
-      ? `No matching prompt, reply or error. IDs, names and tool data were checked in the newest ${n} spans only.`
-      : `Only the newest ${n} spans were searched, because the text index is not available.`);
+      ? `No matching prompt, reply or error${info.since_ns ? ' in that time' : ''}. IDs, names and tool data were checked in the newest ${n} spans only.`
+      : `Only the newest ${n} spans were searched, because the text index could not be used.`);
   }
   if (notes.length === 0 && !info?.older_until) return null;
   const button = (action, text) => el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { action } }, text);
@@ -2221,8 +2223,8 @@ function handleDelegatedClick(ev) {
       return;
     }
     if (act === 'traces-search-older' || act === 'traces-search-newest') {
-      const until = act === 'traces-search-older' ? st.tracesData?.search?.older_until : '';
-      st.tracesOlder = until ? { scope: buildTracesQuery(ctx.state, st.tracesFilters), until } : null;
+      const { older_until: until, older_after: after } = (act === 'traces-search-older' && st.tracesData?.search) || {};
+      st.tracesOlder = until ? { scope: buildTracesQuery(ctx.state, st.tracesFilters), until, after } : null;
       void loadTraces(ctx);
       return;
     }

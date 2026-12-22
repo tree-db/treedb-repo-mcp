@@ -3174,6 +3174,7 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		Scope:     scope,
 
 		HideInternal: hideInternal,
+		AfterTraceID: strings.TrimSpace(q.Get("after")),
 		Snippets:     true,
 	})
 	if err != nil {
