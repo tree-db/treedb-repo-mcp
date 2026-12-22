@@ -1,0 +1,379 @@
+package dashboard
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/webapp/auth"
+	"github.com/tree-db/treedb-repo-mcp/internal/webapp/push"
+	"github.com/tree-db/treedb-repo-mcp/internal/webapp/rpc"
+)
+
+type stubLoginProvider struct{ name string }
+
+func (p stubLoginProvider) Name() string                       { return p.name }
+func (p stubLoginProvider) BeginLogin(string) (string, error)  { return "", nil }
+func (p stubLoginProvider) CompleteLogin(context.Context, string, string, string) (auth.LoginIdentity, error) {
+	return auth.LoginIdentity{}, nil
+}
+
+func TestWebAppCoreAssetsReachable(t *testing.T) {
+	if err := VerifyCoreAppAssets(); err != nil {
+		t.Fatalf("VerifyCoreAppAssets failed: %v", err)
+	}
+	h := NewStandalone(nil, nil)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	for _, assetPath := range CoreAppAssetPaths() {
+		resp, err := http.Get(srv.URL + assetPath)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", assetPath, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d want 200", assetPath, resp.StatusCode)
+		}
+		if len(body) == 0 {
+			t.Fatalf("GET %s returned empty body", assetPath)
+		}
+	}
+}
+
+func TestWebAppDisabledPreservesLegacyBehavior(t *testing.T) {
+	h := NewStandalone(nil, nil)
+	h.SetWebAppConfig(WebAppConfig{})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// Legacy dashboard route still serves 200 HTML.
+	resp, err := http.Get(srv.URL + "/dashboard")
+	if err != nil {
+		t.Fatalf("GET /dashboard failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /dashboard status=%d want 200", resp.StatusCode)
+	}
+
+	// New webapp routes are not mounted when config is empty.
+	for _, p := range []string{"/api/v2/meta", "/auth/me", "/admin/users", "/api/v2/stream", "/api/v2/rpc/echo"} {
+		r, err := http.Get(srv.URL + p)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", p, err)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s status=%d want 404 when disabled", p, r.StatusCode)
+		}
+	}
+}
+
+func TestWebAppIntegrationEndToEnd(t *testing.T) {
+	now := time.Now().UTC()
+	store := auth.NewMemoryStore()
+	mw := auth.NewMiddleware(auth.MiddlewareConfig{
+		Store:             store,
+		InsecureAllowHTTP: true,
+	})
+
+	adminUser, err := store.CreateUser(auth.User{
+		Email:          "admin@acme.test",
+		DisplayName:    "Admin",
+		TenantID:       "acme",
+		Provider:       "local",
+		ProviderUserID: "admin-1",
+		Role:           auth.RoleAdmin,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	})
+	if err != nil {
+		t.Fatalf("create admin user: %v", err)
+	}
+	viewerUser, err := store.CreateUser(auth.User{
+		Email:          "viewer@beta.test",
+		DisplayName:    "Viewer",
+		TenantID:       "beta",
+		Provider:       "local",
+		ProviderUserID: "viewer-1",
+		Role:           auth.RoleViewer,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	})
+	if err != nil {
+		t.Fatalf("create viewer user: %v", err)
+	}
+
+	makeSessionCookie := func(userID string) *http.Cookie {
+		t.Helper()
+		rawToken, err := auth.GenerateOpaqueToken(32)
+		if err != nil {
+			t.Fatalf("generate session token: %v", err)
+		}
+		csrf, err := auth.GenerateOpaqueToken(16)
+		if err != nil {
+			t.Fatalf("generate csrf token: %v", err)
+		}
+		if _, err := store.CreateSession(auth.Session{
+			UserID:    userID,
+			TokenHash: auth.HashToken(rawToken),
+			CSRFToken: csrf,
+			CreatedAt: now,
+			ExpiresAt: now.Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		return &http.Cookie{
+			Name:  auth.DefaultSessionCookieName,
+			Value: rawToken,
+			Path:  "/",
+		}
+	}
+
+	adminCookie := makeSessionCookie(adminUser.ID)
+	viewerCookie := makeSessionCookie(viewerUser.ID)
+
+	hub := push.NewHub(push.Config{
+		Filter:            push.TenantRLSFilter,
+		HeartbeatInterval: 10 * time.Second,
+		RetryInterval:     time.Second,
+	})
+	defer hub.Close()
+
+	type echoReq struct {
+		Message string `json:"message"`
+	}
+	type echoResp struct {
+		Message string `json:"message"`
+		UserID  string `json:"user_id"`
+	}
+	router := rpc.NewRouter(rpc.RouterOptions{
+		AuthFunc: func(r *http.Request, _ rpc.RouteMeta) (context.Context, error) {
+			cookie, err := r.Cookie(auth.DefaultSessionCookieName)
+			if err != nil || cookie.Value == "" {
+				return nil, rpc.ErrUnauthorized("missing session cookie")
+			}
+			sess, err := store.GetSessionByTokenHash(auth.HashToken(cookie.Value))
+			if err != nil || !sess.IsActive(time.Now().UTC()) {
+				return nil, rpc.ErrUnauthorized("invalid session")
+			}
+			u, err := store.GetUser(sess.UserID)
+			if err != nil {
+				return nil, rpc.ErrUnauthorized("user not found")
+			}
+			return auth.WithPrincipal(r.Context(), auth.Principal{
+				UserID:     u.ID,
+				Email:      u.Email,
+				Role:       u.Role,
+				TenantID:   u.TenantID,
+				AuthMethod: auth.AuthMethodSession,
+				SessionID:  sess.ID,
+			}), nil
+		},
+	})
+	rpc.Handle(router, http.MethodPost, "/echo", func(ctx context.Context, req echoReq) (echoResp, error) {
+		p, ok := auth.PrincipalFromContext(ctx)
+		if !ok {
+			return echoResp{}, rpc.ErrUnauthorized("missing principal")
+		}
+		return echoResp{Message: req.Message, UserID: p.UserID}, nil
+	}, rpc.WithName("echo"), rpc.WithScope("repo:read"))
+
+	h := NewStandalone(nil, nil)
+	h.SetWebAppConfig(WebAppConfig{
+		AuthStore:      store,
+		AuthMiddleware: mw,
+		PushHub:        hub,
+		RPCRouter:      router,
+		LoginProviders: []auth.LoginProvider{stubLoginProvider{name: "github"}},
+		Version:        "v1-test",
+	})
+
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	client := srv.Client()
+
+	doReq := func(method, path string, cookie *http.Cookie, body []byte) *http.Response {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
+		}
+		req, err := http.NewRequest(method, srv.URL+path, rdr)
+		if err != nil {
+			t.Fatalf("new request %s %s: %v", method, path, err)
+		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// 1. /auth/me unauthenticated -> 401; authenticated -> 200 with principal.
+	unauthMe := doReq(http.MethodGet, "/auth/me", nil, nil)
+	unauthMe.Body.Close()
+	if unauthMe.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth GET /auth/me status=%d want 401", unauthMe.StatusCode)
+	}
+
+	adminMe := doReq(http.MethodGet, "/auth/me", adminCookie, nil)
+	var mePayload struct {
+		Email string    `json:"email"`
+		Role  auth.Role `json:"role"`
+	}
+	if err := json.NewDecoder(adminMe.Body).Decode(&mePayload); err != nil {
+		adminMe.Body.Close()
+		t.Fatalf("decode /auth/me: %v", err)
+	}
+	adminMe.Body.Close()
+	if adminMe.StatusCode != http.StatusOK || mePayload.Email != adminUser.Email || mePayload.Role != auth.RoleAdmin {
+		t.Fatalf("admin /auth/me status=%d payload=%+v", adminMe.StatusCode, mePayload)
+	}
+
+	// 2. /admin/users: admin allowed (200), viewer forbidden (403).
+	adminUsers := doReq(http.MethodGet, "/admin/users", adminCookie, nil)
+	adminUsers.Body.Close()
+	if adminUsers.StatusCode != http.StatusOK {
+		t.Fatalf("admin GET /admin/users status=%d want 200", adminUsers.StatusCode)
+	}
+
+	viewerUsers := doReq(http.MethodGet, "/admin/users", viewerCookie, nil)
+	viewerUsers.Body.Close()
+	if viewerUsers.StatusCode != http.StatusForbidden {
+		t.Fatalf("viewer GET /admin/users status=%d want 403", viewerUsers.StatusCode)
+	}
+
+	// 3. /api/v2/rpc/echo: typed call succeeds, unknown field returns uniform error envelope.
+	rpcOK := doReq(http.MethodPost, "/api/v2/rpc/echo", adminCookie, []byte(`{"message":"hello"}`))
+	var gotEcho echoResp
+	if err := json.NewDecoder(rpcOK.Body).Decode(&gotEcho); err != nil {
+		rpcOK.Body.Close()
+		t.Fatalf("decode rpc echo: %v", err)
+	}
+	rpcOK.Body.Close()
+	if rpcOK.StatusCode != http.StatusOK || gotEcho.Message != "hello" || gotEcho.UserID != adminUser.ID {
+		t.Fatalf("rpc echo status=%d resp=%+v", rpcOK.StatusCode, gotEcho)
+	}
+
+	rpcBad := doReq(http.MethodPost, "/api/v2/rpc/echo", adminCookie, []byte(`{"message":"hi","unknown":true}`))
+	var env rpc.ErrorEnvelope
+	if err := json.NewDecoder(rpcBad.Body).Decode(&env); err != nil {
+		rpcBad.Body.Close()
+		t.Fatalf("decode rpc error envelope: %v", err)
+	}
+	rpcBad.Body.Close()
+	if rpcBad.StatusCode != http.StatusBadRequest || env.Error.Code != "bad_request" || env.Error.RequestID == "" {
+		t.Fatalf("rpc bad request status=%d env=%+v", rpcBad.StatusCode, env)
+	}
+
+	rpcUnauth := doReq(http.MethodPost, "/api/v2/rpc/echo", nil, []byte(`{"message":"hi"}`))
+	rpcUnauth.Body.Close()
+	if rpcUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("rpc unauth status=%d want 401", rpcUnauth.StatusCode)
+	}
+
+	// 4. /api/v2/meta exposes routes, version, providers, and core assets.
+	metaResp := doReq(http.MethodGet, "/api/v2/meta", nil, nil)
+	var meta WebAppMeta
+	if err := json.NewDecoder(metaResp.Body).Decode(&meta); err != nil {
+		metaResp.Body.Close()
+		t.Fatalf("decode /api/v2/meta: %v", err)
+	}
+	metaResp.Body.Close()
+	if metaResp.StatusCode != http.StatusOK || meta.Version != "v1-test" || !meta.AuthEnabled || !meta.PushEnabled || !meta.RPCEnabled {
+		t.Fatalf("unexpected meta status=%d meta=%+v", metaResp.StatusCode, meta)
+	}
+	if len(meta.RPCRoutes) != 1 || meta.RPCRoutes[0].Name != "echo" {
+		t.Fatalf("unexpected meta rpc routes: %+v", meta.RPCRoutes)
+	}
+	if len(meta.LoginProviders) != 1 || meta.LoginProviders[0] != "github" {
+		t.Fatalf("unexpected meta login providers: %+v", meta.LoginProviders)
+	}
+	if len(meta.CoreAssets) != len(coreAppAssetFiles) {
+		t.Fatalf("unexpected meta core assets: %+v", meta.CoreAssets)
+	}
+
+	// 5. /api/v2/stream SSE event filtered by tenant ACL (admin=acme sees acme, not beta).
+	sseUnauth := doReq(http.MethodGet, "/api/v2/stream", nil, nil)
+	sseUnauth.Body.Close()
+	if sseUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth SSE status=%d want 401", sseUnauth.StatusCode)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	sseReq, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v2/stream", nil)
+	if err != nil {
+		t.Fatalf("new SSE request: %v", err)
+	}
+	sseReq.AddCookie(adminCookie)
+	sseReq.Header.Set("Accept-Encoding", "gzip") // ensure gzip is skipped for SSE
+	sseResp, err := client.Do(sseReq)
+	if err != nil {
+		t.Fatalf("SSE connect failed: %v", err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status=%d want 200", sseResp.StatusCode)
+	}
+	if ce := sseResp.Header.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("SSE Content-Encoding=%q want empty (no gzip buffering)", ce)
+	}
+
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		hub.Publish(push.Event{
+			Type:   "notice",
+			Topic:  "updates",
+			Tenant: "beta",
+			Data:   []byte(`{"secret":"beta-only"}`),
+		})
+		hub.Publish(push.Event{
+			Type:   "notice",
+			Topic:  "updates",
+			Tenant: "acme",
+			Data:   []byte(`{"msg":"acme-visible"}`),
+		})
+	}()
+
+	scanner := bufio.NewScanner(sseResp.Body)
+	var gotData string
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.Contains(line, "beta-only") {
+			t.Fatalf("RLS leak: admin(acme) received beta event: %q", line)
+		}
+		if strings.HasPrefix(line, "data:") && strings.Contains(line, "acme-visible") {
+			gotData = line
+			break
+		}
+	}
+	if gotData == "" {
+		t.Fatalf("expected acme-visible SSE event, err=%v", scanner.Err())
+	}
+
+	// 6. Legacy dashboard routes remain unaffected.
+	for _, p := range []string{"/dashboard", "/favicon.svg", "/dashboard/app/core/shell.js"} {
+		legacy := doReq(http.MethodGet, p, nil, nil)
+		legacy.Body.Close()
+		if legacy.StatusCode != http.StatusOK {
+			t.Fatalf("legacy GET %s status=%d want 200", p, legacy.StatusCode)
+		}
+	}
+}
