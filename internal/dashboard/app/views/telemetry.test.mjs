@@ -1521,8 +1521,9 @@ test('a grouped Claude session shows event names and the permission decision', a
   const { ctx } = makeCtx({
     state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
     responder: (path) => {
+      if (path.includes('/spans/log-g')) return { span: span('log-g', 'log_event', { attributes_json: '{"hook":"start text"}' }) };
       if (path.includes('/spans/log-h')) return { span: span('log-h', 'log_event', { duration_ms: 0, output_text: 'hook text' }) };
-      return path.startsWith('/api/traces/t5') ? { enabled: true, trace_id: 't5', roots } : { enabled: true, traces: [] };
+      return /traces\/t[56]/.test(path) ? { enabled: true, trace_id: 't5', roots } : { enabled: true, traces: [] };
     },
   });
   await telemetryView.mount(ctx);
@@ -1538,6 +1539,18 @@ test('a grouped Claude session shows event names and the permission decision', a
   await new Promise((r) => setTimeout(r, 0));
   const loaded = ctx.root.querySelector('.span-inspector').textContent;
   assert.match(loaded, /hook text/);
+  assert.match(loaded, /earlier event in this step \(log-g\).*start text/s);
   assert.ok(loaded.includes(`Duration${before}`), 'loading the texts must not replace the combined duration');
+
+  // A link to the event that was merged away opens the row that stands for it.
+  const selected = () => ctx.root.querySelectorAll('[data-span-id]').find((n) => n.getAttribute('aria-selected') === 'true')?.dataset.spanId;
+  ctx.state.params = { trace_id: 't5', span_id: 'log-c' };
+  telemetryView.onSpanChange(ctx);
+  assert.equal(selected(), 'log-b');
+  ctx.state.params = { trace_id: 't6', span_id: 'log-g' };
+  roots[0].children.reverse();
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(selected(), 'log-h');
   telemetryView.unmount(ctx);
 });
