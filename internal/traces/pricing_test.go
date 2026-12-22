@@ -41,6 +41,8 @@ func TestSetCostSource(t *testing.T) {
 		"claude cache lifetimes":          {SpanRecord{Client: "claude-code", Model: "claude-opus-5-6", StartNs: now, CacheCreateTokens: 3 * m, AttributesJSON: `{"cache_creation_1h_tokens":"1000000"}`}, 2*5 + 8, costEstimated},
 		"claude lifetime unknown":         {SpanRecord{Client: "claude-code", Model: "claude-opus-5-6", StartNs: now, CacheCreateTokens: m}, 0, ""},
 		"claude fast mode":                {SpanRecord{Client: "claude-code", Model: "claude-opus-5-6", StartNs: now, InputTokens: m, AttributesJSON: `{"speed":"fast"}`}, 0, ""},
+		"escaped text is still read":      {SpanRecord{Client: "claude-code", Model: "claude-opus-5-6", StartNs: now, InputTokens: m, AttributesJSON: `{"speed":"f\u0061st"}`}, 0, ""},
+		"unreadable attributes":           {codex(1000, 0, 0, `{"service_tier":`), 0, ""},
 		"unknown client with cache":       {SpanRecord{Client: "x", Model: "gpt-6.2-sol", StartNs: now, InputTokens: m, CacheReadTokens: 1}, 0, ""},
 		"unknown model":                   {SpanRecord{Client: "agy", Model: "gemini-helium-pro", StartNs: now, InputTokens: m}, 0, ""},
 		"similar name is not a match":     {SpanRecord{Client: "x", Model: "gpt-6.2-sol-mini", StartNs: now, InputTokens: m}, 0, ""},

@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/buger/jsonparser"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 // Values of SpanRecord.CostSource.
@@ -102,13 +104,13 @@ func estimateCost(sp *SpanRecord) (float64, bool) {
 	if !ok {
 		return 0, false
 	}
-	attrs := []byte(sp.AttributesJSON)
-	switch strings.ToLower(attrText(attrs, "service_tier")) {
-	case "", "auto", "default", "standard":
-	default:
+	attrs, ok := readPriceAttrs(sp.AttributesJSON)
+	if !ok || strings.EqualFold(attrs.speed, "fast") {
 		return 0, false
 	}
-	if strings.EqualFold(attrText(attrs, "speed"), "fast") {
+	switch strings.ToLower(attrs.tier) {
+	case "", "auto", "default", "standard":
+	default:
 		return 0, false
 	}
 
@@ -122,15 +124,16 @@ func estimateCost(sp *SpanRecord) (float64, bool) {
 		}
 		// Its input count includes cached and written tokens. It never asks for
 		// the long lifetime.
-		if n, ok := attrInt(attrs, "cache_write_token_count"); ok {
-			written = n
+		if attrs.codexCacheWrite != 0 {
+			written = attrs.codexCacheWrite
 		}
 		fresh -= read + written
 	case claudeClient:
 		if written > 0 {
-			if writtenLong, ok = attrInt(attrs, "cache_creation_1h_tokens"); !ok {
+			if !attrs.hasClaudeLongTTL {
 				return 0, false
 			}
+			writtenLong = attrs.claudeLongWrite
 			written -= writtenLong
 		}
 	case "agy", "pi":
@@ -197,18 +200,47 @@ func trimSnapshotDate(name string) string {
 	return name
 }
 
-func attrText(attrs []byte, key string) string {
-	if len(attrs) == 0 {
-		return ""
-	}
-	v, _, _, err := jsonparser.Get(attrs, key)
-	if err != nil {
-		return ""
-	}
-	return string(v)
+// priceAttrs are the attributes that change what a request costs.
+type priceAttrs struct {
+	tier, speed      string
+	codexCacheWrite  int64
+	claudeLongWrite  int64
+	hasClaudeLongTTL bool
 }
 
-func attrInt(attrs []byte, key string) (int64, bool) {
-	n, err := strconv.ParseInt(attrText(attrs, key), 10, 64)
-	return n, err == nil
+// readPriceAttrs returns false if the attributes cannot be read, because a paid
+// tier could then be missed.
+func readPriceAttrs(attributesJSON string) (priceAttrs, bool) {
+	var a priceAttrs
+	if attributesJSON == "" {
+		return a, true
+	}
+	err := jsoncodec.DecodeObject([]byte(attributesJSON), func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "service_tier":
+			a.tier, err = jsoncodec.String(val, dt, nil)
+		case "speed":
+			a.speed, err = jsoncodec.String(val, dt, nil)
+		case "cache_write_token_count":
+			a.codexCacheWrite, err = tokenCount(val, dt)
+		case "cache_creation_1h_tokens":
+			a.claudeLongWrite, err = tokenCount(val, dt)
+			a.hasClaudeLongTTL = err == nil
+		}
+		return err
+	})
+	return a, err == nil
+}
+
+// tokenCount reads a count sent as a number or as text.
+func tokenCount(val []byte, dt jsonparser.ValueType) (int64, error) {
+	if dt != jsonparser.String {
+		return jsoncodec.Int64(val, dt)
+	}
+	text, err := jsoncodec.String(val, dt, nil)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(text, 10, 64)
 }
