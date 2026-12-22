@@ -127,11 +127,17 @@ function fmtPct(v) {
 
 // Totals and lists stop at a scan limit. Say so instead of looking complete.
 function partialDataNote(roll, list) {
+  const notes = [];
   if (roll?.truncated) {
     const n = Number(roll.total_spans || 0).toLocaleString('en-US');
-    return `Partial data: totals cover the newest ${n} spans scanned, not the full window.`;
+    notes.push(`Partial data: totals cover the newest ${n} spans scanned, not the full window.`);
   }
-  return list?.truncated ? 'Partial list: older matching traces may be missing.' : '';
+  if (list?.has_more) {
+    notes.push(`The list shows the newest ${list.traces?.length || 0} matching traces. Older ones exist.`);
+  } else if (list?.truncated) {
+    notes.push('Partial list: older matching traces may be missing.');
+  }
+  return notes.join(' ');
 }
 
 function nsToMs(ns) {
