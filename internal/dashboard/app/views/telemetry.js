@@ -157,11 +157,27 @@ function fmtPct(v) {
   return `${n.toFixed(1)}%`;
 }
 
-function fmtCost(usd) {
+const NO_COST = '—';
+
+// A missing or zero cost means nobody reported one, not that the work was free.
+export function fmtCost(usd) {
   const n = Number(usd || 0);
-  if (!Number.isFinite(n) || n <= 0) return '$0.00';
+  if (!Number.isFinite(n) || n <= 0) return NO_COST;
   if (n < 0.01) return `$${n.toFixed(4)}`;
   return `$${n.toFixed(3)}`;
+}
+
+function costTitle(usd) {
+  return fmtCost(usd) === NO_COST ? 'No cost reported' : null;
+}
+
+// Totals and lists stop at a scan limit. Say so instead of looking complete.
+function partialDataNote(roll, list) {
+  if (roll?.truncated) {
+    const n = Number(roll.total_spans || 0).toLocaleString('en-US');
+    return `Partial data: totals cover the newest ${n} spans scanned, not the full window.`;
+  }
+  return list?.truncated ? 'Partial list: older matching traces may be missing.' : '';
 }
 
 function nsToMs(ns) {
@@ -1318,6 +1334,10 @@ function renderTracesTab(ctx) {
 
   // Compact Trace KPI Strip from /api/traces/rollups (strictly scoped to current query)
   const roll = hasRollupsForScope ? st.rollupsData : null;
+  const partialNote = partialDataNote(roll, hasTracesForScope ? st.tracesData : null);
+  if (partialNote) {
+    nodes.push(el('div', { class: 'trace-partial-note', role: 'status' }, partialNote));
+  }
   if (roll) {
     nodes.push(el('div', { class: 'trace-kpi-strip' },
       el('div', { class: 'trace-kpi-item' },
@@ -1342,7 +1362,7 @@ function renderTracesTab(ctx) {
       ),
       el('div', { class: 'trace-kpi-item' },
         el('span', { class: 'kpi-label' }, 'Cache Hit / Cost'),
-        el('strong', { class: 'trace-kpi-val tabular' }, `${fmtPct(roll.cache_hit_pct)} · ${fmtCost(roll.cost_usd)}`),
+        el('strong', { class: 'trace-kpi-val tabular', title: costTitle(roll.cost_usd) }, `${fmtPct(roll.cache_hit_pct)} · ${fmtCost(roll.cost_usd)}`),
       ),
     ));
   }
@@ -1468,7 +1488,7 @@ function renderTracesTab(ctx) {
                 el('td', { class: 'num tabular' }, String(tr.span_count || 0)),
                 el('td', { class: 'num tabular' }, fmtTokens(totalTok)),
                 el('td', { class: 'num tabular' }, fmtDur(tr.duration_ms)),
-                el('td', { class: 'num tabular' }, fmtCost(tr.cost_usd)),
+                el('td', { class: 'num tabular', title: costTitle(tr.cost_usd) }, fmtCost(tr.cost_usd)),
                 el('td', null,
                   tr.status === 'error' || Number(tr.error_count || 0) > 0
                     ? el('span', { class: 'badge badge-danger' }, tr.error_type || `${tr.error_count || 1} err`)

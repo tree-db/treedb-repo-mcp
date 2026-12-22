@@ -222,7 +222,7 @@ globalThis.document = {
 };
 
 const components = await import('../components.js');
-const { default: telemetryView } = await import('./telemetry.js');
+const { default: telemetryView, fmtCost } = await import('./telemetry.js');
 
 function makeCtx(overrides = {}) {
   const root = document.createElement('div');
@@ -1161,4 +1161,46 @@ test('Traces subview auto-loads trace waterfall when trace_id deep-link param is
   assert.equal(ctx.root.querySelectorAll('[data-span-id="sp-root"]').length, 1);
 
   telemetryView.unmount(ctx);
+});
+
+test('fmtCost shows a dash when no cost was reported', () => {
+  for (const missing of [0, undefined, null, '', -1, NaN, Infinity]) {
+    assert.equal(fmtCost(missing), '—', String(missing));
+  }
+  assert.equal(fmtCost(18.28), '$18.280');
+  assert.equal(fmtCost(0.0042), '$0.0042');
+});
+
+test('Traces tab says when totals or the list are partial', async () => {
+  const render = async ({ rollTruncated, listTruncated }) => {
+    const { ctx } = makeCtx({
+      state: { subview: 'traces', window: '24h' },
+      responder: (path) => {
+        if (path.startsWith('/api/traces/rollups')) {
+          return { enabled: true, total_spans: 20000, total_traces: 9, truncated: rollTruncated, top_errors: [] };
+        }
+        if (path.startsWith('/api/traces')) {
+          return { enabled: true, truncated: listTruncated, total_traces: 1, traces: [{ trace_id: 't1', status: 'ok', span_count: 1 }] };
+        }
+        return {};
+      },
+    });
+    await telemetryView.mount(ctx);
+    await telemetryView.refresh(ctx);
+    const note = ctx.root.querySelector('.trace-partial-note');
+    const out = { note: note?.textContent || '', role: note?.getAttribute('role') || '', text: ctx.root.textContent };
+    telemetryView.unmount(ctx);
+    return out;
+  };
+
+  const both = await render({ rollTruncated: true, listTruncated: true });
+  assert.equal(both.note, 'Partial data: totals cover the newest 20,000 spans scanned, not the full window.');
+  assert.equal(both.role, 'status');
+  assert.doesNotMatch(both.text, /\$0\.00/);
+
+  const listOnly = await render({ rollTruncated: false, listTruncated: true });
+  assert.equal(listOnly.note, 'Partial list: older matching traces may be missing.');
+
+  const complete = await render({ rollTruncated: false, listTruncated: false });
+  assert.equal(complete.note, '');
 });
