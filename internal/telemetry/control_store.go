@@ -247,6 +247,8 @@ type ControlStore struct {
 	usageCount          atomic.Int64
 	trendsCount         atomic.Int64
 	leafPackUnsupported atomic.Bool
+	// compactStorageFn replaces manager.CompactStorage in tests; nil otherwise.
+	compactStorageFn    func(context.Context, collections.CompactStorageOptions) (collections.CompactStorageStats, error)
 	repoCanonicalizer   atomic.Pointer[func(string) string]
 	repoAliasesResolver atomic.Pointer[func(string) []string]
 }
@@ -840,13 +842,60 @@ func isTransientCompactConflict(err error) bool {
 	if isRetriableRootPublishErr(err) ||
 		errors.Is(err, collections.ErrConcurrentMutation) ||
 		errors.Is(err, backenddb.ErrCompactStorageAuditStale) ||
-		errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+		errors.Is(err, backenddb.ErrRecoverableRootSetStale) ||
+		isCheckpointRefreshOvertaken(err) {
 		return true
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "buffered root base mismatch") ||
 		strings.Contains(msg, "concurrent mutation") ||
 		strings.Contains(msg, "concurrent schema modification detected")
+}
+
+// isCheckpointRefreshOvertaken reports whether a live flush overtook the
+// checkpoint root refresh that CompactStorage runs after leaf GC and index
+// vacuum (#776). The refresh samples AppliedCommandLSN and republishes the
+// current roots at that LSN. Its lock stops new WAL appends, but not FlushAll
+// publishing a command that is already in the WAL, so either can go first:
+//
+//   - Flush first: the refresh is rejected with ErrCommandWALAppliedLSNRegression
+//     before it changes any root.
+//   - Refresh first: both roots are durable, and the check afterwards finds the
+//     flushed root selected and the refreshed root as the fallback.
+//
+// Neither case loses or reorders a write; only the rest of the pass is skipped,
+// so planning again picks up whatever debt is left. Anything else, including
+// these errors joined with another failure, stays a hard error.
+func isCheckpointRefreshOvertaken(err error) bool {
+	leaf := err
+	for leaf != nil {
+		if leaf == backenddb.ErrCommandWALAppliedLSNRegression {
+			return true
+		}
+		if _, joined := leaf.(interface{ Unwrap() []error }); joined {
+			return false
+		}
+		next := errors.Unwrap(leaf)
+		if next == nil {
+			break
+		}
+		leaf = next
+	}
+	// TreeDB does not export this sentinel, so match its text and require the
+	// reported LSNs to show that a newer root was selected.
+	const refreshNotConverged = "command WAL checkpoint fallback refresh did not converge"
+	if leaf == nil || leaf.Error() != refreshNotConverged {
+		return false
+	}
+	_, detail, ok := strings.Cut(err.Error(), refreshNotConverged+": ")
+	if !ok {
+		return false
+	}
+	var selected, fallback, want uint64
+	if _, scanErr := fmt.Sscanf(detail, "selected_lsn=%d fallback_lsn=%d want_lsn=%d", &selected, &fallback, &want); scanErr != nil {
+		return false
+	}
+	return selected > want && fallback >= want
 }
 
 // MaintainTextIndexes runs debt-gated TreeDB text_v2 logical maintenance on
@@ -971,7 +1020,13 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 		ValueLogRewriteMinSegmentStaleBytes: 1,
 	}
 
+	compactStorage := c.manager.CompactStorage
+	if c.compactStorageFn != nil {
+		compactStorage = c.compactStorageFn
+	}
+
 	const maxAttempts = 8
+	compactStarted := false
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return stats, err
@@ -1003,11 +1058,19 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 			continue
 		}
 
-		stats.BeforeDebt = plan.Storage.RemainingDebt
+		if !compactStarted {
+			stats.BeforeDebt = plan.Storage.RemainingDebt
+		}
 		stats.RemainingDebt = plan.Storage.RemainingDebt
 		ignoreLeafPack := c.leafPackUnsupported.Load()
 		stats.LeafPackUnsupported = ignoreLeafPack
 		if !hasActionableCompactDebt(plan.Storage.RemainingDebt, ignoreLeafPack) {
+			if compactStarted {
+				// An earlier attempt cleared the debt before a transient
+				// conflict interrupted it, so this pass did compact.
+				stats.Compacted = true
+				break
+			}
 			stats.DurationMs = time.Since(start).Milliseconds()
 			return stats, nil
 		}
@@ -1015,7 +1078,8 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 			return stats, err
 		}
 
-		compactRes, compactErr := c.manager.CompactStorage(ctx, opts)
+		compactStarted = true
+		compactRes, compactErr := compactStorage(ctx, opts)
 		recheckPlan := false
 		if compactErr == nil && ctx.Err() == nil {
 			recheckPlan = c.settleRetiringLeafGenerationsLocked(ctx, &compactRes.Storage)
@@ -1037,7 +1101,7 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 				}
 				c.syncMu.Unlock()
 			}
-			followRes, followErr := c.manager.CompactStorage(ctx, opts)
+			followRes, followErr := compactStorage(ctx, opts)
 			followRecheck := false
 			if followErr == nil && ctx.Err() == nil {
 				followRecheck = c.settleRetiringLeafGenerationsLocked(ctx, &followRes.Storage)
