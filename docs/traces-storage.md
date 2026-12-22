@@ -73,6 +73,8 @@ GOWORK=off go test -v -run=^$ -bench=BenchmarkTracesWedge -benchmem -count=3 -ti
 | **24h** | 1,667 | `12.10 ms` | `19.32 ms` | `0.63×` *(note 1)* | `1,667` → **`4`** | `26,348` → `69,364` |
 | **1h** | 70 | `0.47 ms` | `20.01 ms` | `0.02×` *(note 1)* | `70` → **`3`** | `1,243` → `69,190` |
 
+This table predates error grouping by message. The columnar path now reads one document per matching error span. In this corpus 5% of spans are errors, so on a 10-core Linux host the columnar rollup went from `9.8 ms` to `13.5 ms` for `7d` (`4` → `583` doc fetches) and from `14.0 ms` to `30.8 ms` for `30d` (`4` → `2,500`). The row scan reads the same documents as before (`50.9 ms` → `52.8 ms` and `221.0 ms` → `233.9 ms`).
+
 ### 2. Full-Text Prompt & Error Search (`ListTraces(Query: "...")`, 50,000 spans, 25 matches)
 
 | Query | `linear_scan` (Baseline) | `bm25_text_v2` (After) | Speedup | `B/op` (`linear` → `bm25`) | `allocs/op` (`linear` → `bm25`) |
