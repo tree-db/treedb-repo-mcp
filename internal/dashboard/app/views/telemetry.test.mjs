@@ -14,6 +14,13 @@ class FakeNode {
     this.childNodes.push(child);
     return child;
   }
+  insertBefore(child, ref) {
+    if (!ref) return this.appendChild(child);
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.splice(this.childNodes.indexOf(ref), 0, child);
+    return child;
+  }
   removeChild(child) {
     const i = this.childNodes.indexOf(child);
     if (i >= 0) {
@@ -222,6 +229,7 @@ globalThis.document = {
 };
 
 const components = await import('../components.js');
+globalThis.CSS ??= { escape: (v) => String(v) };
 const { default: telemetryView, fmtCost, summarizeCall } = await import('./telemetry.js');
 
 function makeCtx(overrides = {}) {
@@ -1380,7 +1388,7 @@ test('Back between spans selects without a request, also while the trace is load
     ctx.state.params = { trace_id: 't', span_id: span };
     telemetryView.onSpanChange(ctx);
   };
-  const selected = () => ctx.root.querySelectorAll('[data-span-id]').find((n) => n.getAttribute('aria-pressed') === 'true')?.dataset.spanId;
+  const selected = () => ctx.root.querySelectorAll('[data-span-id]').find((n) => n.getAttribute('aria-selected') === 'true')?.dataset.spanId;
   go('a');
   release();
   await settle();
@@ -1388,6 +1396,36 @@ test('Back between spans selects without a request, also while the trace is load
   go('b');
   assert.equal(selected(), 'b');
   assert.equal(calls.length, requests);
+
+  // A refresh leaves a keyboard move alone; Back during it wins and is not undone later.
+  let kept = 0;
+  const press = (name) => ctx.root.querySelector('.waterfall-list').dispatchEvent({
+    type: 'keydown', key: name, target: ctx.root.querySelector(`[data-span-id="${selected()}"]`), preventDefault() { kept += 1; },
+  });
+  press('ArrowUp');
+  press('ArrowUp');
+  assert.equal(kept, 2, 'a key with nowhere to go must not scroll the page');
+  press('x');
+  assert.equal(kept, 2);
+  await telemetryView.refresh(ctx);
+  assert.equal(selected(), 'a');
+  press('ArrowDown');
+  go('a');
+  press('ArrowDown');
+  assert.equal(selected(), 'b');
+  go('');
+  await new Promise((r) => { setTimeout(r, 260); });
+  assert.equal(selected(), undefined);
+  assert.equal(ctx.state.params.span_id, '');
+
+  // A held key has not settled when its first repeat is late. Letting go settles it.
+  go('a');
+  press('ArrowDown');
+  await new Promise((r) => { setTimeout(r, 260); });
+  assert.equal(ctx.state.params.span_id, 'a');
+  ctx.root.querySelector('.waterfall-list').dispatchEvent({ type: 'keyup', key: 'ArrowDown' });
+  await new Promise((r) => { setTimeout(r, 260); });
+  assert.equal(ctx.state.params.span_id, 'b');
   telemetryView.unmount(ctx);
 });
 
@@ -1441,5 +1479,57 @@ test('span payloads load on selection, late replies are ignored, and errors can 
   waiting.get('a').reject(new Error('span fetch failed'));
   await tick();
   assert.match(inspector(), /span fetch failed/);
+  telemetryView.unmount(ctx);
+});
+
+test('a 10,000-span trace draws few rows, and find, collapse and keys still reach the others', async () => {
+  const roots = Array.from({ length: 1000 }, (_, i) => ({
+    span: { span_id: `p${i}`, op_name: 'chat', status: 'ok', duration_ms: 90 },
+    children: Array.from({ length: 9 }, (__, j) => ({
+      span: { span_id: `p${i}c${j}`, op_name: 'execute_tool', status: i === 900 && j === 4 ? 'error' : 'ok', duration_ms: 5 },
+    })),
+  }));
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h', params: { trace_id: 't5' } },
+    responder: (path) => (path.startsWith('/api/traces/t5') ? { enabled: true, trace_id: 't5', roots } : { enabled: true, traces: [] }),
+  });
+  const rows = () => ctx.root.querySelectorAll('.waterfall-row');
+  const row = (id) => ctx.root.querySelector(`[data-span-id="${id}"]`);
+  const act = (name) => ctx.root.querySelector(`[data-action="${name}"]`).click();
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(rows().length > 10 && rows().length < 150, `${rows().length} rows drawn`);
+  assert.equal(row('p900c4'), null);
+  assert.equal(row('p0').getAttribute('aria-expanded'), 'true');
+  assert.equal(row('p0c3').getAttribute('aria-level'), '2');
+  assert.equal(row('p0c3').getAttribute('aria-posinset'), '4');
+  assert.equal(row('p0c3').getAttribute('aria-setsize'), '9');
+
+  act('trace-collapse-all');
+  assert.equal(row('p0c3'), null);
+  assert.equal(row('p0').getAttribute('aria-expanded'), 'false');
+
+  const find = ctx.root.querySelector('.trace-find');
+  find.value = 'error';
+  find.dispatchEvent({ type: 'input' });
+  assert.equal(ctx.root.querySelector('.trace-find-count').textContent, '1 match');
+  act('trace-find-next');
+  assert.equal(row('p900c4').getAttribute('aria-selected'), 'true');
+  assert.equal(ctx.root.querySelector('.trace-find').value, 'error');
+  assert.equal(ctx.root.querySelector('.trace-find-count').textContent, '1 of 1');
+  assert.ok(rows().length < 150, `${rows().length} rows drawn`);
+
+  row('p900').querySelector('[data-toggle-span]').click();
+  assert.equal(row('p900').getAttribute('aria-expanded'), 'false');
+
+  // The selected row is now hidden. Keys act on the row that has focus.
+  const key = (name) => row('p900').closest('.waterfall-list').dispatchEvent({
+    type: 'keydown', key: name, target: row('p900'), preventDefault() {},
+  });
+  key('ArrowRight');
+  assert.equal(row('p900').getAttribute('aria-expanded'), 'true');
+  key('ArrowUp');
+  assert.equal(row('p899').getAttribute('aria-selected'), 'true');
   telemetryView.unmount(ctx);
 });
