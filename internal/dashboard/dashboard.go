@@ -3397,7 +3397,7 @@ func (h *Handler) handleTraceTimeseries(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "step": q.Get("step"), "group_by": q.Get("group_by"), "series": []traces.TimeseriesSeries{}})
 		return
 	}
-	res, err := ts.ComputeTimeseries(r.Context(), traces.TimeseriesQuery{RollupQuery: query, Step: q.Get("step"), GroupBy: q.Get("group_by")})
+	res, err := ts.ComputeTimeseries(r.Context(), traces.TimeseriesQuery{RollupQuery: query, Step: q.Get("step"), GroupBy: q.Get("group_by"), TopBy: q.Get("top_by")})
 	if errors.Is(err, traces.ErrInvalidQuery) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
