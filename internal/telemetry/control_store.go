@@ -1107,6 +1107,7 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 				followRecheck = c.settleRetiringLeafGenerationsLocked(ctx, &followRes.Storage)
 			}
 			if followErr != nil {
+				compactErr = followErr
 				break
 			}
 			compactRes.Storage.RemainingDebt = followRes.Storage.RemainingDebt

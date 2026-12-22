@@ -1170,4 +1170,54 @@ func TestControlStore_CompactIfNeeded_RefreshOvertaken(t *testing.T) {
 			t.Fatalf("err=%v after %d attempts, want an error after 1", err, calls)
 		}
 	})
+
+	t.Run("follow-up transient conflict retries and finishes", func(t *testing.T) {
+		dir, cs := setup(t)
+		calls := 0
+		cs.compactStorageFn = func(ctx context.Context, opts collections.CompactStorageOptions) (collections.CompactStorageStats, error) {
+			calls++
+			switch calls {
+			case 1:
+				var res collections.CompactStorageStats
+				res.Storage.RemainingDebt.ValueLogRewriteSegments = 1
+				return res, nil
+			case 2:
+				record(t, cs, kept/2)
+				return collections.CompactStorageStats{}, ciRefreshNotConverged(4891, 4890, 4890)
+			default:
+				return cs.manager.CompactStorage(ctx, opts)
+			}
+		}
+		st, err := cs.CompactIfNeeded(ctx)
+		if err != nil {
+			t.Fatalf("CompactIfNeeded: %v", err)
+		}
+		if calls < 3 {
+			t.Fatalf("compactStorage calls = %d, want >= 3 (initial, failed follow-up, retry)", calls)
+		}
+		if !st.Compacted || !hasActionableCompactDebt(st.BeforeDebt, false) || st.ReclaimedBytes <= 0 {
+			t.Fatalf("retried follow-up pass must report compaction: %+v", st)
+		}
+		record(t, cs, kept/2)
+		verifyReopen(t, dir, cs)
+	})
+
+	t.Run("follow-up hard error is returned", func(t *testing.T) {
+		_, cs := setup(t)
+		calls := 0
+		wantErr := ciRefreshNotConverged(4890, 4890, 4890)
+		cs.compactStorageFn = func(context.Context, collections.CompactStorageOptions) (collections.CompactStorageStats, error) {
+			calls++
+			if calls == 1 {
+				var res collections.CompactStorageStats
+				res.Storage.RemainingDebt.ValueLogRewriteSegments = 1
+				return res, nil
+			}
+			return collections.CompactStorageStats{}, wantErr
+		}
+		_, err := cs.CompactIfNeeded(ctx)
+		if err == nil || calls != 2 || !strings.Contains(err.Error(), wantErr.Error()) {
+			t.Fatalf("CompactIfNeeded err=%v after %d calls, want %v after 2", err, calls, wantErr)
+		}
+	})
 }
