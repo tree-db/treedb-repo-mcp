@@ -19,6 +19,7 @@ import (
 // in-process Pi --mode json NDJSON event stream into traces-db SpanRecords.
 type PiStreamMeta struct {
 	TraceID         string    // optional explicit 32-hex trace_id; derived from SessionID if empty
+	ParentSpanID    string    // optional parent span_id for top-level chat spans (e.g. review root span)
 	SessionID       string    // logical session identifier (e.g. review record ID)
 	AgentID         string    // agent identifier recorded on resource attributes (default "autoreview-pi")
 	Repo            string    // canonical "owner/repo"
@@ -290,7 +291,11 @@ func ConvertPiJSONStreamToSpans(raw []byte, meta PiStreamMeta) ([]SpanRecord, er
 	if err != nil {
 		return nil, fmt.Errorf("traces: decode pi stream OTLP payload: %w", err)
 	}
+	parentSpanID := strings.ToLower(strings.TrimSpace(meta.ParentSpanID))
 	for i := range records {
+		if parentSpanID != "" && records[i].ParentSpanID == "" {
+			records[i].ParentSpanID = parentSpanID
+		}
 		if strings.HasSuffix(records[i].InputText, TruncationMarker) ||
 			strings.HasSuffix(records[i].OutputText, TruncationMarker) ||
 			strings.HasSuffix(records[i].ToolArgsJSON, TruncationMarker) ||

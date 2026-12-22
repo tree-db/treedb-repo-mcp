@@ -144,13 +144,38 @@ fi
 		t.Fatalf("unexpected traceparent header: %q", hdrs["traceparent"])
 	}
 
-	// Verify spans persisted in traces-db across initial + follow-up rounds.
+	// Verify spans persisted in traces-db under the single review root span
+	// referenced by the traceparent correlation header.
+	wantRootID := traces.DeriveRootSpanID("autoreview:" + traceID)
+	// Also write a synthetic correlated server-side MCP span using the header parent ID.
+	if _, err := ts.WriteSpans(context.Background(), []traces.SpanRecord{{
+		TraceID:      traceID,
+		SpanID:       "0123456789abcdef",
+		ParentSpanID: wantRootID,
+		Client:       "treedb-mcp",
+		OpName:       "execute_tool",
+		ToolName:     "review_context",
+		Status:       "ok",
+		StartNs:      time.Now().UTC().UnixNano(),
+	}}); err != nil {
+		t.Fatalf("WriteSpans mcp span: %v", err)
+	}
 	spans, err := ts.ListByTraceID(context.Background(), traceID)
 	if err != nil {
 		t.Fatalf("ListByTraceID: %v", err)
 	}
-	if len(spans) != 3 {
-		t.Fatalf("expected 3 persisted spans (round0 chat + tool + round1 chat), got %d", len(spans))
+	if len(spans) != 5 {
+		t.Fatalf("expected 5 persisted spans (root + round0 chat + tool + round1 chat + mcp tool), got %d", len(spans))
+	}
+	tree, found, err := ts.GetTraceTree(context.Background(), traceID, nil)
+	if err != nil || !found || tree == nil {
+		t.Fatalf("GetTraceTree: found=%v err=%v", found, err)
+	}
+	if len(tree.Roots) != 1 || tree.Roots[0].Span.SpanID != wantRootID || tree.Roots[0].Span.OpName != "autoreview" {
+		t.Fatalf("expected single autoreview root span %s, got %d roots: %+v", wantRootID, len(tree.Roots), tree.Roots)
+	}
+	if len(tree.Roots[0].Children) != 3 {
+		t.Fatalf("expected 3 children under root (round0 chat, round1 chat, correlated mcp tool), got %d", len(tree.Roots[0].Children))
 	}
 }
 

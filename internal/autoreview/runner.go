@@ -512,7 +512,7 @@ type claudeMCPConfigFile struct {
 // Review runs the configured CLI reviewer with a secret-scrubbed environment,
 // sandboxed MCP config, bounded timeout + process-group kill, strict JSON
 // parsing, and head_sha citation grounding.
-func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput, error) {
+func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut ReviewOutput, retErr error) {
 	if r == nil {
 		return ReviewOutput{}, errors.New("autoreview: nil CLIRunner")
 	}
@@ -580,6 +580,11 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 	defer cancel()
 
 	start := time.Now()
+	if kind == config.AutoReviewRunnerPi && r.TraceStore != nil && traceID != "" {
+		defer func() {
+			r.persistPiReviewRootSpan(ctx, req, traceID, start, retOut, retErr)
+		}()
+	}
 	cmd := exec.CommandContext(runCtx, hCmd.Bin, hCmd.Args...)
 	cmd.Env = env
 	if strings.TrimSpace(req.RepoDir) != "" {

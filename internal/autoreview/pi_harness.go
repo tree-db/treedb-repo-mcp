@@ -328,22 +328,25 @@ func (r *CLIRunner) persistPiTraceSpans(ctx context.Context, req ReviewRequest, 
 	if r == nil || r.TraceStore == nil || len(bytes.TrimSpace(raw)) == 0 {
 		return
 	}
+	normTID := traces.DeriveTraceID(traceID)
+	rootSpanID := traces.DeriveRootSpanID("autoreview:" + normTID)
 	sessionID := ""
 	if strings.TrimSpace(req.Repo) != "" && req.PRNumber > 0 && strings.TrimSpace(req.HeadSHA) != "" {
 		sessionID = ReviewRecordID(req.Repo, req.PRNumber, req.HeadSHA)
-	} else if traceID != "" {
-		sessionID = traceID
+	} else if normTID != "" {
+		sessionID = normTID
 	}
 	spans, err := traces.ConvertPiJSONStreamToSpans(raw, traces.PiStreamMeta{
-		TraceID:   traceID,
-		SessionID: sessionID,
-		AgentID:   "autoreview-pi",
-		Repo:      NormalizeRepoPattern(req.Repo),
-		Provider:  strings.TrimSpace(r.Provider),
-		Model:     strings.TrimSpace(r.Model),
-		Prompt:    prompt,
-		StartTime: start,
-		Round:     round,
+		TraceID:      normTID,
+		ParentSpanID: rootSpanID,
+		SessionID:    sessionID,
+		AgentID:      "autoreview-pi",
+		Repo:         NormalizeRepoPattern(req.Repo),
+		Provider:     strings.TrimSpace(r.Provider),
+		Model:        strings.TrimSpace(r.Model),
+		Prompt:       prompt,
+		StartTime:    start,
+		Round:        round,
 	})
 	if err != nil {
 		if r.Logf != nil {
@@ -358,6 +361,64 @@ func (r *CLIRunner) persistPiTraceSpans(ctx context.Context, req ReviewRequest, 
 	defer cancel()
 	if _, err := r.TraceStore.WriteSpans(wCtx, spans); err != nil && r.Logf != nil {
 		r.Logf("autoreview: persist pi trace spans failed (round=%d): %v", round, err)
+	}
+}
+
+func (r *CLIRunner) persistPiReviewRootSpan(ctx context.Context, req ReviewRequest, traceID string, start time.Time, out ReviewOutput, retErr error) {
+	if r == nil || r.TraceStore == nil || strings.TrimSpace(traceID) == "" {
+		return
+	}
+	normTID := traces.DeriveTraceID(traceID)
+	rootSpanID := traces.DeriveRootSpanID("autoreview:" + normTID)
+	sessionID := ""
+	if strings.TrimSpace(req.Repo) != "" && req.PRNumber > 0 && strings.TrimSpace(req.HeadSHA) != "" {
+		sessionID = ReviewRecordID(req.Repo, req.PRNumber, req.HeadSHA)
+	} else {
+		sessionID = normTID
+	}
+	durMs := out.DurationMs
+	if durMs <= 0 {
+		durMs = time.Since(start).Milliseconds()
+	}
+	if durMs < 0 {
+		durMs = 0
+	}
+	status := "ok"
+	errMsg := ""
+	if retErr != nil {
+		status = "error"
+		errMsg = retErr.Error()
+	}
+	model := strings.TrimSpace(out.Model)
+	if model == "" {
+		model = strings.TrimSpace(r.Model)
+	}
+	provider := strings.TrimSpace(out.Provider)
+	if provider == "" {
+		provider = strings.TrimSpace(r.Provider)
+	}
+	wCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, err := r.TraceStore.WriteSpans(wCtx, []traces.SpanRecord{{
+		TraceID:         normTID,
+		SpanID:          rootSpanID,
+		SessionID:       sessionID,
+		AgentID:         "autoreview-pi",
+		Client:          "pi",
+		Repo:            NormalizeRepoPattern(req.Repo),
+		OpName:          "autoreview",
+		Provider:        provider,
+		Model:           model,
+		Status:          status,
+		StartNs:         start.UTC().UnixNano(),
+		DurationMs:      durMs,
+		InputTokens:     out.InputTokens,
+		OutputTokens:    out.OutputTokens,
+		CacheReadTokens: out.CacheReadTokens,
+		ReasoningTokens: out.ReasoningTokens,
+		ErrorMessage:    errMsg,
+	}}); err != nil && r.Logf != nil {
+		r.Logf("autoreview: persist pi review root span failed: %v", err)
 	}
 }
 
