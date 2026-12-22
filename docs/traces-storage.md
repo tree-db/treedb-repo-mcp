@@ -47,7 +47,7 @@ treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.0.0.1
 - **Account identifiers are not stored:** `user.email`, `user.id`, `user.account_id`, `user.account_uuid` and `organization.id` are dropped from span, log and resource attributes before write. Use `treedb.owner_id` to record ownership. Spans stored by an earlier version keep them until the raw payload TTL strips `attributes_json`.
 - **Reported cost:** `cost_usd` (Claude Code logs), `gen_ai.cost.usd` and `gen_ai.usage.cost` fill the typed `cost_usd` column. Negative and non-finite values are ignored.
 - **Estimated cost:** when no cost is reported, `WriteSpans` estimates one from the public list prices in `internal/traces/pricing.go`. `cost_source` is `reported` or `estimated`, and empty on spans stored before this field existed. A trace has `cost_estimated` if any part is estimated. Rollup totals include estimates and do not separate them.
-  - Nothing is estimated when the model is not in the table, the service tier or cache lifetime has another or unknown price, or it is unclear whether the client's input count includes cached tokens.
+  - Nothing is estimated when the model is not in the table, the service tier or cache lifetime has another or unknown price (`auto` counts as unknown unless the answer names the tier), or it is unclear whether the client's token counts include cached or thinking tokens.
   - Codex sends the same token counts on a log event and a span, so only the log event is priced.
   - Prices can change. Edit the table and add a `from` date; stored spans keep their old estimate.
 
