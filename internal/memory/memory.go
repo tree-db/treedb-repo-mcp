@@ -204,6 +204,10 @@ type RecallResponse struct {
 	RelatedEdges        []EdgeView   `json:"related_edges,omitempty"`
 	RelatedMemories     []MemoryView `json:"related_memories,omitempty"`
 	Notes               []string     `json:"notes,omitempty"`
+
+	// TextWindowFull reports that a text search filled its candidate window or
+	// posting budget before the other filters ran, so matches may be missing.
+	TextWindowFull bool `json:"-"`
 }
 
 // InvalidateInput configures memory_invalidate.
@@ -1628,6 +1632,8 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		}
 		fused := make(map[string]*candEntry, fetchK*2)
 		const (
+			recallMaxPostings = 262144
+
 			memRRFK       = 60.0
 			memTextWeight = 1.02
 			memVecWeight  = 1.00
@@ -1704,7 +1710,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 							Operator:           collections.TextSearchOperatorOR,
 							Fuzzy:              collections.TextSearchFuzzyAuto,
 							CandidateLimit:     4096,
-							MaxPostingsScanned: 262144,
+							MaxPostingsScanned: recallMaxPostings,
 						},
 					}
 					if f != nil {
@@ -1724,6 +1730,9 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 					}
 					if err != nil {
 						return RecallResponse{}, fmt.Errorf("search agent_memories: %w", err)
+					}
+					if len(hResp.Results) >= fetchK || hResp.Stats.TextPostingsScanned >= recallMaxPostings {
+						resp.TextWindowFull = true
 					}
 					if err := doccodec.MaterializeHybridResults(s.store.AgentMemories, hResp.Results); err != nil {
 						return RecallResponse{}, fmt.Errorf("materialize agent_memories: %w", err)
@@ -1798,6 +1807,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 					return hits[i].id < hits[j].id
 				})
 				if len(hits) > fetchK {
+					resp.TextWindowFull = true
 					hits = hits[:fetchK]
 				}
 				for i, h := range hits {

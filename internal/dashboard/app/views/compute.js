@@ -764,7 +764,7 @@ function renderWaitlistPanel(ctx, needle) {
   );
 
   if (combined.length === 0) {
-    clearAndAppend(st.els.waitlistBody, emptyState('FIFO waitlist is empty', 'Queued compute requests and pending_ack offers appear here.'));
+    clearAndAppend(st.els.waitlistBody, emptyState('No agents are waiting.', 'Requests for a busy host appear here.'));
   } else if (visible.length === 0) {
     clearAndAppend(st.els.waitlistBody, emptyState('No matching waitlist entries', `No queued requests matched "${st.search}".`));
   } else {
@@ -1559,13 +1559,13 @@ function mount(ctx) {
     poolBody,
   );
 
-  // Panel 2: FIFO Waitlist Queue
+  // Panel 2: agents waiting for a host (first in, first out)
   const waitlistSummary = el('div', { class: 'panel-summary-badges' });
   const waitlistBody = el('div', { class: 'panel-body' }, skeletonRows(1));
   const waitlistPanel = el('section', { class: 'panel-card', id: 'computeWaitlistPanel' },
     el('div', { class: 'panel-head' },
       el('div', { class: 'panel-head-left' },
-        el('h2', { class: 'panel-title' }, 'FIFO Waitlist Queue'),
+        el('h2', { class: 'panel-title' }, 'Waiting for a host'),
         waitlistSummary,
       ),
     ),

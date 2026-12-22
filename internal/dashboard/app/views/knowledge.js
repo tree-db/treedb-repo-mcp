@@ -3,6 +3,7 @@
 // Sub-tab 2: Unified Activity Log (#turnsSection)
 
 const KB_PAGE_SIZE = 25;
+const KB_FETCH_LIMIT = 200;
 const LOG_PAGE_SIZE = 30;
 
 const VALID_KINDS = Object.freeze([
@@ -123,6 +124,13 @@ function logTypeBadgeClass(type) {
   }
 }
 
+// The request is capped, and so is each memory store, so show "+" for a minimum.
+function memoryTotal(rows, summary, filtered) {
+  const total = filtered ? rows.length : Math.max(rows.length, Number(summary?.total) || 0);
+  const more = summary?.truncated || (filtered && rows.length >= KB_FETCH_LIMIT);
+  return more ? `${total}+` : total;
+}
+
 function buildMemoriesURL(kbFilters, search) {
   const sp = new URLSearchParams();
   if (kbFilters.repo) sp.set('repo', kbFilters.repo);
@@ -134,7 +142,7 @@ function buildMemoriesURL(kbFilters, search) {
   if (kbFilters.staleOnly) sp.set('stale_only', 'true');
   const q = String(search || '').trim();
   if (q) sp.set('q', q);
-  sp.set('limit', '200');
+  sp.set('limit', String(KB_FETCH_LIMIT));
   const qs = sp.toString();
   return '/api/memories' + (qs ? '?' + qs : '');
 }
@@ -198,6 +206,7 @@ function createViewInstance() {
   let kbData = null; // { memories, summary }
   let kbVisibleCount = KB_PAGE_SIZE;
   const kbExpanded = new Set();
+  const kbDriftOpen = new Set();
   const kbInvalidating = new Set();
   let kbAddOpen = false;
   let kbConsolidateResult = null;
@@ -419,7 +428,7 @@ function createViewInstance() {
       el('span', { class: 'badge tabular' }, `Total ${summary.total ?? 0}`),
       el('span', { class: 'badge badge-ok tabular' }, `Verified ${summary.verified_count ?? 0}`),
       el('span', { class: 'badge badge-warn tabular' }, `Unverified ${summary.unverified_count ?? 0}`),
-      el('span', { class: (summary.stale_count || 0) > 0 ? 'badge badge-danger tabular' : 'badge tabular' }, `Stale drift ${summary.stale_count ?? 0}`),
+      el('span', { class: 'badge tabular' }, `Linked code changed ${summary.stale_count ?? 0}`),
       el('span', { class: 'badge tabular' }, `Global ${summary.global_count ?? 0}`),
     ];
     if ((summary.injection_flagged_count || 0) > 0) {
@@ -451,7 +460,11 @@ function createViewInstance() {
     }
 
     const visible = rows.slice(0, kbVisibleCount);
-    ctxRef.ui.setSearchSummary(visible.length, rows.length, 'memories');
+    // Repo is a scope, not a filter: the server's summary already follows it.
+    const filtered = Boolean(kbFilters.kind || kbFilters.tier || kbFilters.verification
+      || kbFilters.staleOnly || String(ctxRef.state?.search || '').trim());
+    const total = memoryTotal(rows, kbData?.summary, filtered);
+    ctxRef.ui.setSearchSummary(visible.length, total, 'memories');
 
     const tbody = el('tbody');
     for (const m of visible) {
@@ -460,18 +473,24 @@ function createViewInstance() {
       const expanded = kbExpanded.has(id);
       const invalidating = kbInvalidating.has(id);
 
-      // Drift callout when stale_code_warning is flagged
+      // One quiet line when linked code changed; expands to the reason and files
       let driftBox = null;
       if (m.stale_code_warning) {
         const changed = Array.isArray(m.changed_paths) ? m.changed_paths : [];
-        driftBox = el('div', { class: 'kb-drift-callout' },
-          el('div', { class: 'kb-drift-head' },
-            el('span', { class: 'badge badge-danger' }, '[STALE CODE]'),
-            m.stale_code_reason ? el('span', { class: 'kb-drift-reason' }, m.stale_code_reason) : null,
-          ),
+        const files = changed.length > 0 ? ` (${changed.length} file${changed.length === 1 ? '' : 's'})` : '';
+        driftBox = el('details', {
+          class: 'kb-drift',
+          open: kbDriftOpen.has(id),
+          onToggle: (ev) => {
+            if (ev.currentTarget.open) kbDriftOpen.add(id);
+            else kbDriftOpen.delete(id);
+          },
+        },
+          el('summary', null, `Linked code changed${files}`),
+          m.stale_code_reason ? el('div', { class: 'kb-drift-reason' }, m.stale_code_reason) : null,
           changed.length > 0
             ? el('div', { class: 'kb-chip-row' },
-                ...changed.map((p) => el('span', { class: 'kb-chip kb-chip-stale mono' }, p)),
+                ...changed.map((p) => el('span', { class: 'kb-chip mono' }, p)),
               )
             : null,
         );
@@ -648,7 +667,12 @@ function createViewInstance() {
       renderKBTable();
     });
 
-    clearAndAppend(dom.kbBody, tableWrap, pag);
+    // The request is capped, so say when more entries exist than can be shown here.
+    const capNote = total !== rows.length
+      ? el('div', { class: 'pagination-bar muted text-xs' },
+        `Loaded the first ${rows.length} of ${total} memories. Search or filter to find the rest.`)
+      : null;
+    clearAndAppend(dom.kbBody, tableWrap, pag, capNote);
   }
 
   function renderLogCounts(counts) {
@@ -1022,6 +1046,7 @@ function createViewInstance() {
     kbData = null;
     kbVisibleCount = KB_PAGE_SIZE;
     kbExpanded.clear();
+    kbDriftOpen.clear();
     kbInvalidating.clear();
     kbAddOpen = false;
     kbConsolidateResult = null;
@@ -1119,7 +1144,7 @@ function createViewInstance() {
         kbVisibleCount = KB_PAGE_SIZE;
         void fetchActiveTab(ctxRef);
       },
-    }, 'Stale drift only');
+    }, 'Linked code changed');
 
     // Slide-down + Add Knowledge form
     const addRepoSelect = el('select', { name: 'repo', 'aria-label': 'Target scope' });
