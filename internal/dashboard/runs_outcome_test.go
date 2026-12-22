@@ -429,6 +429,12 @@ func TestRateRun(t *testing.T) {
 		t.Errorf("a caller without access changed the note: %s", got)
 	}
 
+	for _, i := range []int{3, 4} {
+		if code, body := post(i, `,"note":"Private words"`); code != 200 {
+			t.Fatalf("%d %s", code, body)
+		}
+	}
+
 	// Nobody can rate, or find out about, a run that is not in the own list.
 	for _, c := range []struct {
 		scope traces.SecurityContext
@@ -444,6 +450,12 @@ func TestRateRun(t *testing.T) {
 			}
 			if code, body := post(c.own, `,"rating":"good"`); code != 200 {
 				t.Errorf("scope %+v: %d %s", c.scope, code, body)
+			}
+			if code, _ := post(c.own, `,"note":"New"`); code != 403 {
+				t.Errorf("scope %+v changed the note: %d", c.scope, code)
+			}
+			if got, raw := getRuns(t, h, "?since="+since); strings.Contains(raw, "Private words") || got.Outcome.TextAllowed {
+				t.Errorf("scope %+v reads the note: %s", c.scope, raw)
 			}
 		})
 	}

@@ -283,13 +283,14 @@ func (s *TraceStore) computeIssues(ctx context.Context, q *IssueQuery, only uint
 	}
 
 	issues := make([]Issue, 0, len(accs))
+	historyComplete := period.FirstSeenComplete
 	for group, acc := range accs {
 		rec := recs[group]
 		if everything && rec.Last > 0 {
 			acc.widen(rec.First, rec.Last)
 		}
 		acc.Resolved = rec.Resolved
-		partial := !period.FirstSeenComplete || damaged[group] != nil
+		partial := !historyComplete || damaged[group] != nil
 		issue := Issue{
 			Fingerprint: fingerprint(group), ErrorTypes: []string{}, Count: acc.count,
 			FirstSeen: formatNs(acc.First), LastSeen: formatNs(acc.Last), FirstSeenPartial: partial,
