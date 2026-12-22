@@ -831,6 +831,15 @@ test('long message disclosure, filter controls, and repo-scoped agents batch pat
   assert.equal(disclosures.length, 1);
   assert.match(disclosures[0].querySelector('summary').textContent, /Full message/);
   assert.equal(disclosures[0].querySelector('.msg-full-body').textContent, longBody);
+  // An open message stays open when the list refreshes, and closes when the reader closes it.
+  for (const open of [true, false]) {
+    const box = h.root.querySelector('.msg-full-disclosure');
+    box.open = open;
+    await messagesView.refresh(h.ctx);
+    const next = h.root.querySelector('.msg-full-disclosure');
+    assert.ok(next !== box);
+    assert.equal(Boolean(next.open), open);
+  }
 
   // Delivery & Acks formatting
   const deliveryCells = h.root.querySelectorAll('.msg-delivery-cell');

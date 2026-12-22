@@ -1,6 +1,7 @@
 // Telemetry View — 6-tab MCP Analytics Suite & Interactive Span Waterfall Trace Explorer.
 // Safe DOM construction only; all interactions use delegated addEventListener.
 
+import { tableArea } from '../components.js';
 import { costTitle, fmtCost, prettyPayload } from './telemetry-format.js';
 import {
   expandTo, findSpans, flattenSpanTree, hasChildren, highlightRows, keyAction, redrawRows, rowIdFor, showRow, stepMatch,
@@ -414,31 +415,31 @@ function renderCallInspectorBlock(ctx, ev) {
   if (ev.args_sanitized) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Arguments'),
-      el('pre', { class: 'json-pre' }, prettyPayload(ev.args_sanitized)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Arguments', dataset: { payload: 'arguments' } }, prettyPayload(ev.args_sanitized)),
     ));
   }
   if (ev.query_preview && !String(ev.args_sanitized || '').startsWith(ev.query_preview)) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Query'),
-      el('pre', { class: 'json-pre' }, prettyPayload(ev.query_preview)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Query', dataset: { payload: 'query' } }, prettyPayload(ev.query_preview)),
     ));
   }
   if (ev.response_preview) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Response Preview'),
-      el('pre', { class: 'json-pre' }, prettyPayload(ev.response_preview)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Response preview', dataset: { payload: 'response' } }, prettyPayload(ev.response_preview)),
     ));
   }
   if (ev.fallback_note) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, 'Fallback Note'),
-      el('pre', { class: 'json-pre' }, String(ev.fallback_note)),
+      el('pre', { class: 'json-pre', role: 'group', 'aria-label': 'Fallback note', dataset: { payload: 'note' } }, String(ev.fallback_note)),
     ));
   }
   if (ev.is_error || ev.error_msg || ev.error_type) {
     parts.push(el('div', { class: 'inspector-field' },
       el('div', { class: 'inspector-label' }, `Error${ev.error_type ? ` (${ev.error_type})` : ''}`),
-      el('pre', { class: 'json-pre json-pre-danger' }, String(ev.error_msg || ev.error_type || 'Unknown error')),
+      el('pre', { class: 'json-pre json-pre-danger', role: 'group', 'aria-label': 'Error', dataset: { payload: 'error' } }, String(ev.error_msg || ev.error_type || 'Unknown error')),
     ));
   }
   if (parts.length === 0) {
@@ -625,7 +626,7 @@ function renderCallsTab(ctx) {
       const clientLabel = [ev.client_name, ev.agent_id].filter(Boolean).join(' · ') || '—';
       const totalTokens = Number(ev.est_req_tokens || 0) + Number(ev.est_resp_tokens || 0);
 
-      tbodyRows.push(el('tr', { class: ev.is_error ? 'row-error' : '' },
+      tbodyRows.push(el('tr', { class: ev.is_error ? 'row-error' : '', dataset: { row: ev.id } },
         el('td', { class: 'mono col-time', title: fmtLocalTime(ev.created_at_iso || ev.created_at) }, relTime(ev.created_at_iso || ev.created_at)),
         el('td', { class: 'mono col-tool' },
           el('button', { type: 'button', class: 'link-btn mono', dataset: { tool: ev.tool || '' } }, ev.tool || '—'),
@@ -669,19 +670,19 @@ function renderCallsTab(ctx) {
       : null;
 
     return el('div', null,
-      el('div', { class: 'table-wrap' },
+      el('div', tableArea('Calls'),
         el('table', { class: 'data-table calls-table' },
           el('thead', null,
             el('tr', null,
-              el('th', { class: 'col-time' }, 'Time'),
-              el('th', { class: 'col-tool' }, 'Tool'),
-              el('th', { class: 'col-repo' }, 'Repo'),
-              el('th', { class: 'col-query' }, 'Query / Call Inspector'),
-              el('th', { class: 'col-client' }, 'Client / Agent'),
-              el('th', { class: 'num col-hits' }, 'Hits'),
-              el('th', { class: 'num col-tokens' }, 'Tokens'),
-              el('th', { class: 'num col-lat' }, 'Latency'),
-              el('th', { class: 'col-status' }, 'Status'),
+              el('th', { scope: 'col', class: 'col-time' }, 'Time'),
+              el('th', { scope: 'col', class: 'col-tool' }, 'Tool'),
+              el('th', { scope: 'col', class: 'col-repo' }, 'Repo'),
+              el('th', { scope: 'col', class: 'col-query' }, 'Query / Call Inspector'),
+              el('th', { scope: 'col', class: 'col-client' }, 'Client / Agent'),
+              el('th', { scope: 'col', class: 'num col-hits' }, 'Hits'),
+              el('th', { scope: 'col', class: 'num col-tokens' }, 'Tokens'),
+              el('th', { scope: 'col', class: 'num col-lat' }, 'Latency'),
+              el('th', { scope: 'col', class: 'col-status' }, 'Status'),
             ),
           ),
           el('tbody', null, tbodyRows),
@@ -733,7 +734,7 @@ function renderHealthTab(ctx) {
 
   const sortHeader = (id, label, isNum = true) => {
     const arrow = col === id ? (dir === 'asc' ? ' ↑' : ' ↓') : '';
-    return el('th', { class: isNum ? 'num' : '' },
+    return el('th', { scope: 'col', class: isNum ? 'num' : '' },
       el('button', { type: 'button', class: 'sort-btn', dataset: { sortCol: id } }, `${label}${arrow}`),
     );
   };
@@ -742,12 +743,12 @@ function renderHealthTab(ctx) {
   if (sorted.length === 0) {
     content = emptyState('No tool metrics recorded in this window', 'Invoke MCP tools or widen the global window to populate tool health.');
   } else {
-    content = el('div', { class: 'table-wrap' },
+    content = el('div', tableArea('Tool health'),
       el('table', { class: 'data-table health-table' },
         el('thead', null,
-          el('tr', null,
+          el('tr', { dataset: { row: 'headings' } },
             sortHeader('tool', 'Tool', false),
-            el('th', { class: 'col-desc' }, 'Description'),
+            el('th', { scope: 'col', class: 'col-desc' }, 'Description'),
             sortHeader('count', 'Calls'),
             sortHeader('errors', 'Errors'),
             sortHeader('error_rate_pct', 'Error %'),
@@ -761,7 +762,7 @@ function renderHealthTab(ctx) {
           sorted.map((t) => {
             const totalTok = Number(t.total_req_tokens || 0) + Number(t.total_resp_tokens || 0);
             const errRate = Number(t.error_rate_pct || 0);
-            return el('tr', null,
+            return el('tr', { dataset: { row: t.tool } },
               el('td', { class: 'mono' },
                 el('button', { type: 'button', class: 'link-btn mono', dataset: { tool: t.tool || '' } }, t.tool || '—'),
               ),
@@ -832,20 +833,20 @@ function renderFailuresTab(ctx) {
   if (filtered.length === 0) {
     content = emptyState('No failure groups in this window', 'All recorded MCP tool calls succeeded or no errors matched your search.');
   } else {
-    content = el('div', { class: 'table-wrap' },
+    content = el('div', tableArea('Failure groups'),
       el('table', { class: 'data-table failures-table' },
         el('thead', null,
           el('tr', null,
-            el('th', { class: 'col-err-type' }, 'Error Type'),
-            el('th', { class: 'col-tool' }, 'Affected Tool'),
-            el('th', { class: 'num col-count' }, 'Count'),
-            el('th', { class: 'col-sample' }, 'Sample Message'),
-            el('th', { class: 'col-time' }, 'Last Seen'),
-            el('th', { class: 'col-action' }, 'Action'),
+            el('th', { scope: 'col', class: 'col-err-type' }, 'Error Type'),
+            el('th', { scope: 'col', class: 'col-tool' }, 'Affected Tool'),
+            el('th', { scope: 'col', class: 'num col-count' }, 'Count'),
+            el('th', { scope: 'col', class: 'col-sample' }, 'Sample Message'),
+            el('th', { scope: 'col', class: 'col-time' }, 'Last Seen'),
+            el('th', { scope: 'col', class: 'col-action' }, 'Action'),
           ),
         ),
         el('tbody', null,
-          filtered.map((g) => el('tr', null,
+          filtered.map((g) => el('tr', { dataset: { row: `${g.error_type} ${g.tool}` } },
             el('td', null, el('span', { class: 'badge badge-danger' }, g.error_type || 'error')),
             el('td', { class: 'mono' }, g.tool || '—'),
             el('td', { class: 'num tabular' }, String(g.count || 0)),
@@ -909,21 +910,21 @@ function renderClientsTab(ctx) {
     ),
     clients.length === 0
       ? emptyState('No client metrics recorded')
-      : el('div', { class: 'table-wrap' },
+      : el('div', tableArea('Clients'),
         el('table', { class: 'data-table breakdown-table' },
           el('thead', null,
             el('tr', null,
-              el('th', null, 'Client'),
-              el('th', { class: 'num' }, 'Calls'),
-              el('th', { class: 'num' }, 'Errors'),
-              el('th', { class: 'num' }, 'P50 / P95'),
-              el('th', { class: 'num' }, 'Tokens'),
+              el('th', { scope: 'col' }, 'Client'),
+              el('th', { scope: 'col', class: 'num' }, 'Calls'),
+              el('th', { scope: 'col', class: 'num' }, 'Errors'),
+              el('th', { scope: 'col', class: 'num' }, 'P50 / P95'),
+              el('th', { scope: 'col', class: 'num' }, 'Tokens'),
             ),
           ),
           el('tbody', null,
             clients.map((c) => {
               const totalTok = Number(c.total_req_tokens || 0) + Number(c.total_resp_tokens || 0);
-              return el('tr', null,
+              return el('tr', { dataset: { row: `${c.client_name} ${c.harness || ''}` } },
                 el('td', null,
                   el('button', { type: 'button', class: 'link-btn mono', dataset: { clientFilter: c.client_name || '' } }, c.client_name || 'unknown'),
                   c.harness ? el('div', { class: 'muted text-xs' }, c.harness) : null,
@@ -950,21 +951,21 @@ function renderClientsTab(ctx) {
     ),
     models.length === 0
       ? emptyState('No model metrics recorded')
-      : el('div', { class: 'table-wrap' },
+      : el('div', tableArea('Models'),
         el('table', { class: 'data-table breakdown-table' },
           el('thead', null,
             el('tr', null,
-              el('th', null, 'Model'),
-              el('th', { class: 'num' }, 'Calls'),
-              el('th', { class: 'num' }, 'Errors'),
-              el('th', { class: 'num' }, 'P50 / P95'),
-              el('th', { class: 'num' }, 'Tokens'),
+              el('th', { scope: 'col' }, 'Model'),
+              el('th', { scope: 'col', class: 'num' }, 'Calls'),
+              el('th', { scope: 'col', class: 'num' }, 'Errors'),
+              el('th', { scope: 'col', class: 'num' }, 'P50 / P95'),
+              el('th', { scope: 'col', class: 'num' }, 'Tokens'),
             ),
           ),
           el('tbody', null,
             models.map((m) => {
               const totalTok = Number(m.total_req_tokens || 0) + Number(m.total_resp_tokens || 0);
-              return el('tr', null,
+              return el('tr', { dataset: { row: m.model } },
                 el('td', { class: 'mono' },
                   el('button', { type: 'button', class: 'link-btn mono', dataset: { modelFilter: m.model || '' } }, m.model || 'unknown'),
                 ),
@@ -1002,24 +1003,24 @@ function renderSessionDrawer(ctx) {
     if (calls.length === 0) {
       body = emptyState('No calls recorded for this session');
     } else {
-      body = el('div', { class: 'table-wrap' },
+      body = el('div', tableArea('Calls in this session'),
         el('table', { class: 'data-table calls-table' },
           el('thead', null,
             el('tr', null,
-              el('th', { class: 'col-time' }, 'Time'),
-              el('th', { class: 'col-tool' }, 'Tool'),
-              el('th', { class: 'col-repo' }, 'Repo'),
-              el('th', { class: 'col-query' }, 'Query / Payload'),
-              el('th', { class: 'num col-hits' }, 'Hits'),
-              el('th', { class: 'num col-lat' }, 'Latency'),
-              el('th', { class: 'col-status' }, 'Status'),
+              el('th', { scope: 'col', class: 'col-time' }, 'Time'),
+              el('th', { scope: 'col', class: 'col-tool' }, 'Tool'),
+              el('th', { scope: 'col', class: 'col-repo' }, 'Repo'),
+              el('th', { scope: 'col', class: 'col-query' }, 'Query / Payload'),
+              el('th', { scope: 'col', class: 'num col-hits' }, 'Hits'),
+              el('th', { scope: 'col', class: 'num col-lat' }, 'Latency'),
+              el('th', { scope: 'col', class: 'col-status' }, 'Status'),
             ),
           ),
           el('tbody', null,
             calls.map((c, idx) => {
               const key = `sess-${c.id || idx}`;
               const expanded = st.expandedSessionCalls.has(key);
-              return el('tr', { class: c.is_error ? 'row-error' : '' },
+              return el('tr', { class: c.is_error ? 'row-error' : '', dataset: { row: c.id } },
                 el('td', { class: 'mono col-time', title: fmtLocalTime(c.created_at_iso || c.created_at) }, relTime(c.created_at_iso || c.created_at)),
                 el('td', { class: 'mono col-tool' }, c.tool || '—'),
                 el('td', { class: 'mono col-repo' }, c.repo || '—'),
@@ -1121,19 +1122,19 @@ function renderSessionsTab(ctx) {
     ),
     sessions.length === 0
       ? emptyState('No sessions found in this window', 'Try widening the global window or clearing filters.')
-      : el('div', { class: 'table-wrap' },
+      : el('div', tableArea('Sessions'),
         el('table', { class: 'data-table sessions-table' },
           el('thead', null,
             el('tr', null,
-              el('th', null, 'Session'),
-              el('th', null, 'Agent / Client'),
-              el('th', null, 'Model'),
-              el('th', null, 'Repos'),
-              el('th', { class: 'num' }, 'Calls'),
-              el('th', { class: 'num' }, 'Errors'),
-              el('th', { class: 'num' }, 'Duration'),
-              el('th', { class: 'num' }, 'Tokens'),
-              el('th', null, 'Last Seen'),
+              el('th', { scope: 'col' }, 'Session'),
+              el('th', { scope: 'col' }, 'Agent / Client'),
+              el('th', { scope: 'col' }, 'Model'),
+              el('th', { scope: 'col' }, 'Repos'),
+              el('th', { scope: 'col', class: 'num' }, 'Calls'),
+              el('th', { scope: 'col', class: 'num' }, 'Errors'),
+              el('th', { scope: 'col', class: 'num' }, 'Duration'),
+              el('th', { scope: 'col', class: 'num' }, 'Tokens'),
+              el('th', { scope: 'col' }, 'Last Seen'),
             ),
           ),
           el('tbody', null,
@@ -1141,7 +1142,7 @@ function renderSessionsTab(ctx) {
               const sid = s.session_id || '';
               const active = st.activeSessionId === sid;
               const totalTok = Number(s.total_req_tokens || 0) + Number(s.total_resp_tokens || 0);
-              return el('tr', { class: active ? 'row-selected' : '' },
+              return el('tr', { class: active ? 'row-selected' : '', dataset: { row: sid } },
                 el('td', { class: 'mono' },
                   el('button', {
                     type: 'button',
@@ -1531,19 +1532,19 @@ function renderTracesTab(ctx) {
       ? emptyState('No traces matched in this window', st.tracesFilters.show_internal
         ? 'Try widening the window or clearing filters.'
         : 'Try widening the window, clearing filters or showing internals.')
-      : el('div', { class: 'table-wrap' },
+      : el('div', tableArea('Traces'),
         el('table', { class: 'data-table traces-table' },
           el('thead', null,
             el('tr', null,
-              el('th', { class: 'col-time' }, 'Started'),
-              el('th', { class: 'col-trace' }, 'Trace'),
-              el('th', { class: 'col-agent' }, 'Agent / Client'),
-              el('th', { class: 'col-model' }, 'Model / Repo'),
-              el('th', { class: 'num col-spans' }, 'Spans'),
-              el('th', { class: 'num col-tokens' }, 'Tokens'),
-              el('th', { class: 'num col-dur' }, 'Duration'),
-              el('th', { class: 'num col-cost' }, 'Cost'),
-              el('th', { class: 'col-status' }, 'Status'),
+              el('th', { scope: 'col', class: 'col-time' }, 'Started'),
+              el('th', { scope: 'col', class: 'col-trace' }, 'Trace'),
+              el('th', { scope: 'col', class: 'col-agent' }, 'Agent / Client'),
+              el('th', { scope: 'col', class: 'col-model' }, 'Model / Repo'),
+              el('th', { scope: 'col', class: 'num col-spans' }, 'Spans'),
+              el('th', { scope: 'col', class: 'num col-tokens' }, 'Tokens'),
+              el('th', { scope: 'col', class: 'num col-dur' }, 'Duration'),
+              el('th', { scope: 'col', class: 'num col-cost' }, 'Cost'),
+              el('th', { scope: 'col', class: 'col-status' }, 'Status'),
             ),
           ),
           el('tbody', null,
@@ -1552,7 +1553,7 @@ function renderTracesTab(ctx) {
               const title = cleanAgentTitle(tr.title);
               const startMs = nsToMs(tr.start_ns);
               const totalTok = Number(tr.input_tokens || 0) + Number(tr.output_tokens || 0);
-              return el('tr', { class: tr.status === 'error' ? 'row-error' : '' },
+              return el('tr', { class: tr.status === 'error' ? 'row-error' : '', dataset: { row: tid } },
                 el('td', { class: 'mono col-time', title: fmtLocalTime(startMs) }, relTime(startMs)),
                 el('td', null,
                   el('button', {

@@ -586,10 +586,14 @@ test('KB renders a collapsed linked-code line, [injection] badge, expandable det
   assert.ok(invBtn, 'Invalidate button must exist');
   invBtn.click();
 
+  const typed = root.querySelector('[data-kb-invalidate-reason="mem-stale-1"]');
+  typed.value = 'superseded by D7';
+  typed.dispatchEvent({ type: 'input' });
+  await knowledgeView.refresh(ctx);
   const reasonInput = root.querySelector('[data-kb-invalidate-reason="mem-stale-1"]');
   const confirmBtn = root.querySelector('[data-kb-invalidate-confirm="mem-stale-1"]');
-  assert.ok(reasonInput && confirmBtn, 'inline reason input and confirm button must appear');
-  reasonInput.value = 'superseded by D7';
+  assert.ok(reasonInput !== typed && confirmBtn, 'the refresh draws the form again');
+  assert.equal(reasonInput.value, 'superseded by D7', 'and keeps the typed reason');
   confirmBtn.click();
   await flushMicrotasks();
 

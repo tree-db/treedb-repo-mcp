@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { flattenSpanTree } from './trace-rows.js';
-import { findShortcuts } from './trace-view.js';
+import { findShortcuts, spanCost } from './trace-view.js';
 
 const node = (span_id, fields = {}, children = []) => ({ span: { span_id, status: 'ok', ...fields }, children });
 
@@ -28,4 +28,11 @@ test('findShortcuts returns nulls when nothing stands out', () => {
   const none = { error: null, slowest: null, costliest: null };
   assert.deepEqual(findShortcuts([]), none);
   assert.deepEqual(findShortcuts(flattenSpanTree([node('a', { duration_ms: 0 }, [node('b')])])), none);
+});
+
+test('a reported cost of zero is shown, an unknown cost is not', () => {
+  assert.equal(spanCost({ cost_source: 'reported' }), '$0.00');
+  assert.equal(spanCost({ cost_source: 'reported', cost_usd: 0 }), '$0.00');
+  assert.equal(spanCost({}), '');
+  assert.match(spanCost({ cost_source: 'estimated', cost_usd: 0.25 }), /0\.25/);
 });
