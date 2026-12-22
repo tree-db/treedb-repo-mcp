@@ -124,7 +124,7 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, ev := range replay {
-		if r.Context().Err() != nil {
+		if r.Context().Err() != nil || isSubDone(sub) {
 			return
 		}
 		if err := writeSSEEvent(w, ev); err != nil {
@@ -143,9 +143,12 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for {
+		if r.Context().Err() != nil || isSubDone(sub) {
+			return
+		}
 		select {
 		case ev, open := <-sub.Ch:
-			if !open {
+			if !open || isSubDone(sub) {
 				return
 			}
 			if err := writeSSEEvent(w, ev); err != nil {
@@ -157,6 +160,9 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case <-sub.Done():
 			return
 		case <-hbCh:
+			if isSubDone(sub) {
+				return
+			}
 			if _, err := fmt.Fprintf(w, ": keepalive %d\n\n", time.Now().UTC().Unix()); err != nil {
 				return
 			}
@@ -166,6 +172,15 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		}
+	}
+}
+
+func isSubDone(sub *Subscriber) bool {
+	select {
+	case <-sub.Done():
+		return true
+	default:
+		return false
 	}
 }
 
