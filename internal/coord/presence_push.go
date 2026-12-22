@@ -354,6 +354,9 @@ type ActiveAgentsOptions struct {
 	Unlimited               bool // Return every match; the caller orders and trims.
 	ExternalSessions        []ExternalSessionHint
 	IncludeSubagentChildren string // "" / "all" | "active_only" | "none"
+	// AllowRepo leaves out agents of other repos before the agents of one session
+	// are merged, so that they do not affect its status.
+	AllowRepo func(repo string) bool
 }
 
 // AgentSummary is the unified view of one active or recent agent across
@@ -414,6 +417,9 @@ type AgentSummary struct {
 	ResumeCommand           string         `json:"resume_command,omitempty"`
 	LastSeenAt              int64          `json:"last_seen_at"`
 	LastSeenISO             string         `json:"last_seen_iso"`
+
+	FirstSeenAt int64           `json:"-"`
+	Members     []*AgentSummary `json:"-"` // the merged agents, newest first; empty when there is one
 }
 
 // AgentListSummary aggregates top-level active/inactive agent counts for KPI cards.
@@ -4956,6 +4962,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		a.ResumeCommand = rec.ResumeCommand
 		a.LastSeenAt = rec.LastSeenAt
 		a.LastSeenISO = rec.LastSeenISO
+		a.FirstSeenAt = rec.FirstSeenAt
 	}
 
 	// 1b. Overlay freshest entries from bounded ephemeral passive-throttle buffer.
@@ -4972,6 +4979,9 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		a := ensure(rec.AgentID)
 		if a == nil {
 			continue
+		}
+		if a.FirstSeenAt == 0 {
+			a.FirstSeenAt = rec.FirstSeenAt
 		}
 		if rec.LastSeenAt >= a.LastSeenAt {
 			a.LastSeenAt = rec.LastSeenAt
@@ -5184,6 +5194,14 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		}
 		if a.Summary == "" && l.Summary != "" {
 			a.Summary = l.Summary
+		}
+	}
+
+	if opts.AllowRepo != nil {
+		for id, a := range byAgent {
+			if !opts.AllowRepo(a.Repo) {
+				delete(byAgent, id)
+			}
 		}
 	}
 
