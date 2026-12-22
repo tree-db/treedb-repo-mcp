@@ -292,16 +292,16 @@ function renderRow(ctx, run, data) {
   const links = [];
   if (run.traces > 0) {
     const params = run.trace_session_id ? { session_id: run.trace_session_id } : { trace_id: run.trace_id };
-    links.push(linkButton(el, plural(run.traces, 'trace'), title, `traces ${run.key}`, open('telemetry', { subview: 'traces', params })));
+    links.push(linkButton(el, plural(run.traces, 'trace'), title, 'traces', open('telemetry', { subview: 'traces', params })));
   }
   if (run.mcp_session_id) {
-    links.push(linkButton(el, plural(run.mcp_calls, 'MCP call'), title, `calls ${run.key}`, open('telemetry', { subview: 'sessions', params: { session_id: run.mcp_session_id } })));
+    links.push(linkButton(el, plural(run.mcp_calls, 'MCP call'), title, 'calls', open('telemetry', { subview: 'sessions', params: { session_id: run.mcp_session_id } })));
   }
 
   const [agent, ...others] = run.agents || [];
   const more = (list, shown = 1) => (list.length > shown ? el('div', { class: 'muted runs-sub' }, list.slice(shown).join(', ')) : null);
   const agentName = agent && (agent.registered
-    ? linkButton(el, agent.agent_id, 'open agent', `agent ${agent.agent_id}`, open('agents', { search: agent.agent_id }))
+    ? linkButton(el, agent.agent_id, 'open agent', 'agent', open('agents', { search: agent.agent_id }))
     : el('span', { title: 'Named by a trace or an MCP call. No agent registered with this ID.' }, agent.agent_id));
 
   const cost = costCell(run, data);
@@ -314,7 +314,7 @@ function renderRow(ctx, run, data) {
     run.last_seen_at && `Agent last seen ${fmtLocalTime(run.last_seen_at)}`,
   ].filter(Boolean).join('\n');
 
-  return el('tr', { class: run.status === 'blocked' ? 'row-error' : '' },
+  return el('tr', { class: run.status === 'blocked' ? 'row-error' : '', dataset: { row: run.key } },
     el('td', { class: 'runs-title' },
       el('div', null, title),
       links.length ? el('div', { class: 'runs-sub runs-links' }, links) : null,

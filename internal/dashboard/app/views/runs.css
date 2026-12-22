@@ -29,9 +29,9 @@
   color: var(--danger-text);
 }
 
-table.runs-table { min-width: 1040px; table-layout: fixed; }
+table.runs-table { min-width: 1180px; table-layout: fixed; }
 .runs-table td { vertical-align: top; overflow-wrap: anywhere; }
-.runs-table th:nth-child(1) { width: 25%; }
+.runs-table th:nth-child(1) { width: 21%; }
 .runs-table th:nth-child(5) { width: 16%; }
 .runs-table th:nth-child(6) { width: 11%; }
 .runs-table th:nth-child(7) { width: 9%; }

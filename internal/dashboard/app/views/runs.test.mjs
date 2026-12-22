@@ -161,6 +161,12 @@ test('rows show the status, quiet runs and links', async () => {
   assert.doesNotMatch(heartbeat, /Quiet/);
   assert.match(trace, /No agent registered/);
   assert.equal(page.summary(), '3/3');
+  for (const row of page.root.all().filter((n) => n.tagName === 'tr').slice(1)) {
+    assert.ok(row.dataset.row, 'a refresh finds the focused control by its row');
+    const targets = row.all().filter((n) => n.tagName === 'button').map((n) => n.dataset.target);
+    assert.equal(new Set(targets).size, targets.length);
+    assert.ok(targets.every(Boolean));
+  }
 
   page.button('2 traces').fire('click');
   page.button('1 MCP call').fire('click');
