@@ -1188,7 +1188,14 @@ function spanDetail(ctx) {
 async function loadSpan(ctx, id, redraw = false) {
   const stateRef = st;
   const request = { id, error: '' };
-  const current = () => st === stateRef && st.mounted && st.spanRequest === request && st.selectedSpanId === id;
+  // A reply for a span that is no longer selected is dropped, so choosing that
+  // span again has to ask again.
+  const current = () => {
+    if (st !== stateRef || !st.mounted || st.spanRequest !== request) return false;
+    if (st.selectedSpanId === id) return true;
+    st.spanRequest = null;
+    return false;
+  };
   st.spanRequest = request;
   if (redraw) renderActiveTab(ctx);
   try {
@@ -1272,7 +1279,8 @@ const SPAN_SETTLE_MS = 200;
 
 function handleRowKey(ctx, ev) {
   if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
-  const at = st.selectedSpanId || ev.target?.dataset?.spanId || '';
+  // The focused row can differ from the selected one, whose row may be hidden.
+  const at = ev.target?.dataset?.spanId || st.selectedSpanId || '';
   const action = keyAction(st.traceRows, st.traceCollapsed, at, ev.key);
   if (!action) return;
   ev.preventDefault();
@@ -1290,7 +1298,7 @@ function handleRowKey(ctx, ev) {
     }, SPAN_SETTLE_MS);
   }
   renderActiveTab(ctx);
-  const id = st.selectedSpanId || at;
+  const id = action.select || at;
   showRow(st.bodyEl, id, { centre: false });
   st.bodyEl.querySelector(`.waterfall-row[data-span-id="${CSS.escape(id)}"]`)?.focus?.({ preventScroll: true });
 }

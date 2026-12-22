@@ -229,6 +229,7 @@ globalThis.document = {
 };
 
 const components = await import('../components.js');
+globalThis.CSS ??= { escape: (v) => String(v) };
 const { default: telemetryView, fmtCost, summarizeCall } = await import('./telemetry.js');
 
 function makeCtx(overrides = {}) {
@@ -1379,7 +1380,13 @@ test('span payloads load on selection, late replies are ignored, and errors can 
   assert.match(inspector(), /text of b/);
   assert.equal(spanCalls(), 2, 'a loaded span is kept, and a span without payload is not requested');
 
+  // The reply to "a" arrives while a span without payload is selected.
   await pick('a');
+  await pick('bare');
+  waiting.get('a').resolve({ span: { span_id: 'a', output_text: 'late text' } });
+  await tick();
+  await pick('a');
+  assert.equal(spanCalls(), 4, 'a dropped reply is requested again');
   waiting.get('a').reject(new Error('span fetch failed'));
   await tick();
   assert.match(inspector(), /span fetch failed/);
@@ -1426,6 +1433,15 @@ test('a 10,000-span trace draws few rows, and find, collapse and keys still reac
 
   row('p900').querySelector('[data-toggle-span]').click();
   assert.equal(row('p900').getAttribute('aria-expanded'), 'false');
+
+  // The selected row is now hidden. Keys act on the row that has focus.
+  const key = (name) => row('p900').closest('.waterfall-list').dispatchEvent({
+    type: 'keydown', key: name, target: row('p900'), preventDefault() {},
+  });
+  key('ArrowRight');
+  assert.equal(row('p900').getAttribute('aria-expanded'), 'true');
+  key('ArrowUp');
+  assert.equal(row('p899').getAttribute('aria-selected'), 'true');
   telemetryView.unmount(ctx);
 });
 
