@@ -183,11 +183,15 @@ export function createStore(initial = {}) {
     return update(next);
   }
 
-  // Record params in the URL only. Listeners must not refetch for this change.
-  function setParams(params) {
-    state.params = { ...params };
+  // Record params of the open trace in the URL only. Listeners must not refetch for
+  // this change. A page still showing a trace the user has left cannot change the URL.
+  function setTraceParams(traceId, patch) {
+    if (state.view !== 'telemetry' || state.subview !== 'traces' || !traceId || state.params.trace_id !== traceId) return false;
+    const params = { ...state.params, ...patch };
+    for (const key of Object.keys(patch)) if (!params[key]) delete params[key];
+    state.params = params;
     notify({ urlParams: true });
-    return getState();
+    return true;
   }
 
   function setSubview(subview) {
@@ -238,7 +242,7 @@ export function createStore(initial = {}) {
     update,
     navigate,
     restore,
-    setParams,
+    setTraceParams,
     setSubview,
     setRepo,
     setWindow,
