@@ -65,7 +65,8 @@ type joinOptions struct {
 	Canonical         func(repo string) string
 	ShowTitles        bool
 	// CallsRead is false when the MCP calls are not available. The spans that this
-	// server wrote for its own calls then stand in for them.
+	// server wrote for its own calls then stand in for them. Otherwise they are
+	// ignored: they do not name every repo that a call used.
 	CallsRead bool
 	// CheckQuiet is false when a source could not be read.
 	CheckQuiet bool
@@ -103,9 +104,6 @@ func joinRuns(agents []coord.SessionPresence, spans []traces.RunSpans, calls []t
 		s := &spans[i]
 		key := "session:" + s.SessionKey
 		if s.SessionKey == "" {
-			if opt.CallsRead && s.LastNs == 0 {
-				continue // only calls to this server; the call list has them
-			}
 			key = "trace:" + s.TraceID
 		}
 		part(key).spans = s
@@ -122,8 +120,8 @@ func joinRuns(agents []coord.SessionPresence, spans []traces.RunSpans, calls []t
 	rows := make([]*runRow, 0, len(order))
 	for _, p := range order {
 		if p.calls == nil {
-			if p.presence == nil && !p.spans.ShowsWork {
-				continue // internal client plumbing
+			if p.presence == nil && (!p.spans.ShowsWork || (opt.CallsRead && p.spans.LastNs == 0)) {
+				continue // internal client plumbing, or calls that are listed or hidden elsewhere
 			}
 			if p.spans == nil && (p.presence.LastSeenAt < opt.Since.Unix() || p.presence.FirstSeenAt > opt.Until.Unix()) {
 				continue // the agent was not there in the period
@@ -198,7 +196,7 @@ func (p *runParts) row(opt joinOptions) *runRow {
 			r.CostUSD, r.CostEstimated = &cost, s.CostEstimated
 		}
 		r.TraceErrors = s.Errors
-		if s.SessionKey != "" || !opt.CallsRead { // else they are in another row, or counted as unlisted
+		if !opt.CallsRead {
 			r.MCPCalls, r.MCPErrors = s.ServerCalls, s.ServerErrors
 		}
 	}
@@ -209,8 +207,7 @@ func (p *runParts) row(opt joinOptions) *runRow {
 		}
 		addNames(c.AgentIDs, c.Repos, c.Models, c.Clients)
 		addActivity(c.FirstAt, c.LastAt)
-		// The spans of this server are copies of these calls.
-		r.MCPCalls, r.MCPErrors = max(r.MCPCalls, c.Calls), max(r.MCPErrors, c.Errors)
+		r.MCPCalls, r.MCPErrors = c.Calls, c.Errors
 	}
 
 	end := opt.Until
