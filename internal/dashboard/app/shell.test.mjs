@@ -8,7 +8,7 @@ import {
   isViewVisibleInMode,
   parseRoute,
 } from './state.js';
-import { headerModel } from './header-model.js';
+import { headerModel, pillDestination } from './header-model.js';
 import {
   ApiError,
   batch,
@@ -210,6 +210,14 @@ test('headerModel shows the fleet summary only on Agents and never pairs green w
   const two = headerModel({ ...alerting, storage_alerts: [{}, {}] }, 'repos');
   assert.equal(two.pill.text, '2 alerts');
   assert.equal(two.reposHint, '2.0 GiB · 2 storage alerts');
+});
+
+test('the header pill link keeps the current filters and drops view parameters', () => {
+  const state = { view: 'telemetry', subview: 'traces', repo: 'example/engine', window: '7d', search: 'slow', params: { trace_id: 't1' } };
+  assert.equal(buildURL('/dashboard', { ...state, ...pillDestination('alert') }),
+    '/dashboard?view=repos&subview=storage&repo=example%2Fengine&window=7d&q=slow#storageHygieneSection');
+  assert.equal(buildURL('/dashboard', { ...state, search: 'new', ...pillDestination('repos') }),
+    '/dashboard?view=repos&subview=list&repo=example%2Fengine&window=7d&q=new');
 });
 
 test('headerModel keeps the healthy pill and hides it in standalone mode', () => {
