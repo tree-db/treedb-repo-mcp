@@ -41,7 +41,8 @@ export function revealInspector(root) {
   box.scrollIntoView({ block: 'start' });
 }
 
-// detail: { loading, error, onRetry, span }. span carries the payload text once loaded.
+// detail: { loading, error, onRetry, span, merged }. Once loaded, span carries the payload text
+// and merged lists the other stored events this row stands for.
 const PAYLOAD_FIELDS = ['error_message', 'tool_args_json', 'tool_result_text', 'input_text', 'output_text', 'attributes_json'];
 
 function renderSpanInspector(ctx, listed, detail, { label, decision }) {
@@ -63,21 +64,21 @@ function renderSpanInspector(ctx, listed, detail, { label, decision }) {
     { label: 'Cost', value: span.cost_usd ? fmtCost(span.cost_usd) : '' },
   ];
 
-  const payloadBlocks = [];
-  const fields = [
-    ['Error Message', span.error_message, true],
-    ['Tool Arguments', span.tool_args_json, false],
-    ['Tool Result', span.tool_result_text, false],
-    ['Input', span.input_text, false],
-    ['Output', span.output_text, false],
-    ['Attributes', span.attributes_json, false],
-  ];
-  for (const [label, val, isDanger] of fields) {
-    if (!val) continue;
-    payloadBlocks.push(el('div', { class: 'inspector-field' },
-      el('div', { class: 'inspector-label' }, label),
-      el('pre', { class: isDanger ? 'json-pre json-pre-danger' : 'json-pre' }, prettyPayload(val)),
-    ));
+  const blocksOf = (source) => [
+    ['Error Message', source.error_message, true],
+    ['Tool Arguments', source.tool_args_json, false],
+    ['Tool Result', source.tool_result_text, false],
+    ['Input', source.input_text, false],
+    ['Output', source.output_text, false],
+    ['Attributes', source.attributes_json, false],
+  ].filter(([, val]) => val).map(([label, val, isDanger]) => el('div', { class: 'inspector-field' },
+    el('div', { class: 'inspector-label' }, label),
+    el('pre', { class: isDanger ? 'json-pre json-pre-danger' : 'json-pre' }, prettyPayload(val)),
+  ));
+  const payloadBlocks = blocksOf(span);
+  for (const other of detail?.merged || []) {
+    const blocks = blocksOf(other);
+    if (blocks.length) payloadBlocks.push(el('p', { class: 'muted text-xs' }, `From the earlier event in this step (${other.span_id})`), ...blocks);
   }
 
   const renderPayloads = () => {
