@@ -3224,6 +3224,7 @@ func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
 			"cost_usd":            0,
 			"p50_latency_ms":      0,
 			"p95_latency_ms":      0,
+			"latency_samples":     0,
 			"top_errors":          []traces.ErrorGroup{},
 			"truncated":           false,
 		})
@@ -3260,6 +3261,7 @@ func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
 		"cost_usd":            roll.CostUSD,
 		"p50_latency_ms":      roll.P50LatencyMs,
 		"p95_latency_ms":      roll.P95LatencyMs,
+		"latency_samples":     roll.LatencySamples,
 		"top_errors":          roll.TopErrors,
 		"truncated":           roll.Truncated,
 		"columnar_agg_used":   roll.ColumnarAggUsed,
