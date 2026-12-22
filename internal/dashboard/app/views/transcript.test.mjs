@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { diffLineKind, looksLikeDiff, plainText, renderInline, renderRich, safeLink } from './rich-text.js';
+import { diffLineKind, looksLikeDiff, plainText, renderDiff, renderInline, renderRich, safeLink } from './rich-text.js';
 import { flattenSpanTree } from './trace-rows.js';
-import { MAX_INNER_STEPS, closeOverflow, firstWindow, missingText, moveWindow, shownSteps, stepParts, stepText, transcriptSteps, withMergedText } from './transcript.js';
+import { MAX_INNER_STEPS, closeOverflow, firstWindow, missingText, moveWindow, shownSteps, renderArgs, stepParts, stepText, transcriptSteps, withMergedText } from './transcript.js';
 
 // Builds plain objects, so a test sees exactly which elements and attributes are made.
 const el = (tag, attrs, ...children) => ({ tag, attrs: attrs || {}, children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) });
@@ -83,6 +83,18 @@ test('steps keep their order, and work inside a tool is grouped under it', () =>
   assert.deepEqual(shownSteps(steps, win, new Set(['t'])).map((s) => s.id), ['a', 't', 'sub', 'subtool', 't2']);
   assert.deepEqual(firstWindow(steps, 'subtool'), { start: 2, end: 6 });
   assert.deepEqual(firstWindow(steps, 'gone'), { start: 0, end: 6 });
+});
+
+test('a large diff or argument list stays a small number of elements', () => {
+  const small = renderDiff(el, '@@ -1 +1 @@\n-a\n-b\n+c\n d');
+  assert.deepEqual(small.children.map((n) => (typeof n === 'string' ? n : [n.attrs.class, text(n)])), [['rt-meta', '@@ -1 +1 @@\n'], ['rt-del', '-a\n-b\n'], ['rt-add', '+c\n'], ' d\n']);
+  const lines = '+a\n-b\n'.repeat(20000);
+  assert.deepEqual(renderDiff(el, lines).children, [lines]);
+  const step = (count) => {
+    const args = JSON.stringify(Object.fromEntries(Array.from({ length: count }, (_, i) => [`k${i}`, 1])));
+    return renderArgs(el, args);
+  };
+  assert.deepEqual([step(3), step(5000)].map((n) => n.tag), ['dl', 'pre']);
 });
 
 test('steps of different branches are in time order', () => {
