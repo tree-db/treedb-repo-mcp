@@ -96,6 +96,7 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 
 	tdbOpts := buildTraceStoreTreeDBOptions(profile, dbDir, opts)
 
+	keepTotals := profile == treedb.ProfileCommandWALDurable || takeCleanClose(dir)
 	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(tdbOpts)
 	if err != nil {
 		return nil, fmt.Errorf("traces: open treedb %q: %w", dbDir, err)
@@ -116,12 +117,15 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 		return nil, err
 	}
 	// Without one ordered log, a crash can keep a block and lose the removal that
-	// a changed span caused. So such a store builds its blocks again.
-	if !ts.durableLog {
+	// a changed span caused. So such a store builds its blocks again, unless it was
+	// closed cleanly.
+	if !keepTotals {
 		if _, err := mgr.DropCollection(ColTotals); err != nil {
 			_ = ts.Close()
 			return nil, fmt.Errorf("traces: drop collection %q: %w", ColTotals, err)
 		}
+	}
+	if !ts.durableLog {
 		if _, err := mgr.DropCollection(ColTraceSummaries); err != nil {
 			_ = ts.Close()
 			return nil, fmt.Errorf("traces: drop collection %q: %w", ColTraceSummaries, err)
@@ -1325,6 +1329,7 @@ func (s *TraceStore) Close() error {
 		return errors.Join(errs...)
 	}
 	s.closed = true
+	before := len(errs) // spans lost while draining do not matter to the totals
 	if s.manager != nil {
 		_ = s.lockSync(context.Background())
 		if err := s.flushAllWithRetry(); err != nil {
@@ -1343,6 +1348,11 @@ func (s *TraceStore) Close() error {
 	if s.closeDB != nil {
 		if err := s.closeDB(); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	if !s.durableLog && len(errs) == before && s.totalsTrusted() {
+		if err := putCleanClose(s.dir); err != nil && s.opts.NotifyError != nil {
+			s.opts.NotifyError(fmt.Errorf("traces: hourly totals will be built again after the restart: %w", err))
 		}
 	}
 	return errors.Join(errs...)
