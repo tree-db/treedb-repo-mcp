@@ -961,3 +961,55 @@ func TestLogoutHandlesRevokeSessionError(t *testing.T) {
 		}
 	})
 }
+
+func TestRLSRejectsNonStringFields(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	member := Principal{
+		UserID:     "u1",
+		Role:       RoleMember,
+		TenantID:   "tenant-a",
+		AuthMethod: AuthMethodSession,
+		Grants: []ACLGrant{
+			{ID: "g1", UserID: "u1", Repo: "acme/alpha", Action: ActionWrite, CreatedAt: now},
+		},
+	}
+	scope := NewRLSScope(member, now)
+
+	malformed := []struct {
+		name  string
+		field string
+		doc   []byte
+	}{
+		{"tenant_id number", "tenant_id", []byte(`{"tenant_id":123,"repo":"acme/alpha"}`)},
+		{"tenant_id null", "tenant_id", []byte(`{"tenant_id":null,"repo":"acme/alpha"}`)},
+		{"repo number", "repo", []byte(`{"tenant_id":"tenant-a","repo":42}`)},
+		{"repo bool", "repo", []byte(`{"tenant_id":"tenant-a","repo":true}`)},
+		{"repo null", "repo", []byte(`{"tenant_id":"tenant-a","repo":null}`)},
+		{"repo array", "repo", []byte(`{"tenant_id":"tenant-a","repo":["acme/alpha"]}`)},
+		{"repo object", "repo", []byte(`{"tenant_id":"tenant-a","repo":{"name":"acme/alpha"}}`)},
+		{"namespace number", "namespace", []byte(`{"tenant_id":"tenant-a","repo":"acme/alpha","namespace":7}`)},
+		{"namespace null", "namespace", []byte(`{"tenant_id":"tenant-a","repo":"acme/alpha","namespace":null}`)},
+	}
+	for _, tc := range malformed {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseDocRLSFields(tc.doc, collections.DefaultRLSTenantField, DefaultRepoField, DefaultNamespaceField); err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Errorf("parseDocRLSFields(%s): got err=%v, want error mentioning %q", tc.doc, err, tc.field)
+			}
+			if ok, err := scope.CanReadDoc(tc.doc); err != nil || ok {
+				t.Errorf("CanReadDoc(%s): got ok=%v err=%v, want false, nil", tc.doc, ok, err)
+			}
+			if err := scope.CanWriteDoc(tc.doc); !errors.Is(err, collections.ErrRLSDenied) {
+				t.Errorf("CanWriteDoc(%s): got err=%v, want ErrRLSDenied", tc.doc, err)
+			}
+		})
+	}
+
+	// Omitting repo still falls back to tenant-level access, and non-RLS fields may be non-strings.
+	docNoRepo := []byte(`{"tenant_id":"tenant-a","count":42,"tags":["a"],"meta":{"ok":true}}`)
+	if ok, err := scope.CanReadDoc(docNoRepo); err != nil || !ok {
+		t.Fatalf("CanReadDoc(docNoRepo): got ok=%v err=%v, want true, nil", ok, err)
+	}
+	if err := scope.CanWriteDoc(docNoRepo); err != nil {
+		t.Fatalf("CanWriteDoc(docNoRepo): unexpected err=%v", err)
+	}
+}
