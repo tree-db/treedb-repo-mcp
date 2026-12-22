@@ -96,10 +96,15 @@ type RepoSyncOptions struct {
 	Logf             func(format string, args ...any)
 }
 
+// testBeforeRepoVectorRebuild is an optional hook used by unit tests to
+// observe committed sync_state right before RebuildVectorIndexesContext runs.
+var testBeforeRepoVectorRebuild func()
+
 // SyncRepo performs an incremental sync of all tracked + non-ignored files in
 // cfg.RepoDir into st, deleting chunks for removed/excluded files and
 // re-indexing only files whose SHA-256 changed.
 func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoSyncStats, error) {
+	totalStart := time.Now()
 	cfg := st.Config()
 	useEmbeddings := st.HasEmbedder() && !opts.SkipEmbeddings
 	callerBatchChunks := opts.BatchChunks
@@ -120,10 +125,12 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	}
 	defer repoRoot.Close()
 
+	listStart := time.Now()
 	files, err := listRepoFiles(cfg.RepoDir)
 	if err != nil {
 		return stats, fmt.Errorf("list repo files: %w", err)
 	}
+	listDur := time.Since(listStart)
 	stats.TotalSeen = len(files)
 	if callerBatchChunks <= 0 && !useEmbeddings {
 		switch {
@@ -179,6 +186,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 			break
 		}
 	}
+	delStart := time.Now()
 	if len(toDelete) > 0 {
 		deleted, err := deleteRepoFiles(st, toDelete, existingMeta)
 		if err != nil {
@@ -186,34 +194,27 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		}
 		stats.FilesDeleted = deleted
 	}
+	delDur := time.Since(delStart)
 
+	syncStart := time.Now()
 	if err := syncFileList(ctx, st, repoRoot, changedPaths, allRepoFiles, existingMeta, &stats, opts); err != nil {
 		return stats, err
 	}
+	syncDur := time.Since(syncStart)
+	ciStart := time.Now()
 	if err := syncCITopology(st, repoRoot, allRepoFiles, prevWorkflowSHAs, existingMeta, workflowsDeleted); err != nil {
 		return stats, fmt.Errorf("update ci topology: %w", err)
 	}
+	ciDur := time.Since(ciStart)
 
-	if useEmbeddings {
-		needsVectorRebuild := stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0
-		if !needsVectorRebuild && st.RepoChunks != nil {
-			var liveDocs uint64
-			if ts, tsErr := st.RepoChunks.TextIndexStatus(store.TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed {
-				liveDocs = ts.LiveDocuments
-			}
-			if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || store.ShouldRebuildVectorIndex(vs, liveDocs, false) {
-				needsVectorRebuild = true
-			}
-		}
-		if needsVectorRebuild {
-			if err := st.RebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
-				return stats, fmt.Errorf("rebuild repo vector index: %w", err)
-			}
-		}
-	}
-
-	// Persist repo sync watermark & totals directly from the in-memory existingMeta map
-	// (kept coherent by deleteRepoFiles and upsertRepoFileMetasBatch) without a second full disk scan.
+	// Persist repo sync watermark & clear BaseInvalidated BEFORE running
+	// RebuildVectorIndexesContext so commit-pinned overlay queries immediately
+	// see the coherent new HeadSHA instead of failing closed for the entire
+	// vector-index rebuild/GC window (which can take 2-3+ min on large repos).
+	// Vector/hybrid search handles transient delta/rebuild windows cleanly, and
+	// if RebuildVectorIndexesContext fails or is canceled, SyncRepo still
+	// returns that error so the next poll retries and self-heals the index.
+	stateStart := time.Now()
 	totalIndexed, totalChunks, totalSymbols, totalEdges := 0, 0, 0, 0
 	for _, m := range existingMeta {
 		if m.ChunkCount > 0 {
@@ -271,10 +272,62 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	if err := st.PutSyncState("repo", rec); err != nil {
 		return stats, fmt.Errorf("save repo sync state: %w", err)
 	}
+	stateDur := time.Since(stateStart)
+
+	var (
+		vecDur      time.Duration
+		cochangeDur time.Duration
+	)
+	logSyncTimings := func(resErr error) {
+		if opts.Logf == nil {
+			return
+		}
+		totalDur := time.Since(totalStart)
+		if totalDur < 5*time.Second && resErr == nil {
+			return
+		}
+		headShort := stats.HeadSHA
+		if len(headShort) > 10 {
+			headShort = headShort[:10]
+		}
+		opts.Logf("[ingest] SyncRepo timings: head=%s indexed=%d deleted=%d chunks=%d total=%s list=%s del=%s sync=%s ci=%s state=%s vec=%s cochange=%s err=%v",
+			headShort, stats.FilesIndexed, stats.FilesDeleted, stats.ChunksWritten,
+			totalDur.Round(time.Millisecond), listDur.Round(time.Millisecond), delDur.Round(time.Millisecond),
+			syncDur.Round(time.Millisecond), ciDur.Round(time.Millisecond), stateDur.Round(time.Millisecond),
+			vecDur.Round(time.Millisecond), cochangeDur.Round(time.Millisecond), resErr)
+	}
+
+	if testBeforeRepoVectorRebuild != nil {
+		testBeforeRepoVectorRebuild()
+	}
+	if useEmbeddings {
+		vecStart := time.Now()
+		needsVectorRebuild := stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0
+		if !needsVectorRebuild && st.RepoChunks != nil {
+			liveDocs, definitelyEmpty := store.CollectionLiveDocsForVectorPolicy(st.RepoChunks)
+			if !definitelyEmpty {
+				if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || store.ShouldRebuildVectorIndex(vs, liveDocs, false) {
+					needsVectorRebuild = true
+				}
+			}
+		}
+		if needsVectorRebuild {
+			if err := st.RebuildVectorIndexesContextWithLogf(ctx, opts.Logf, st.RepoChunks); err != nil {
+				vecDur = time.Since(vecStart)
+				logSyncTimings(err)
+				return stats, fmt.Errorf("rebuild repo vector index: %w", err)
+			}
+		}
+		vecDur = time.Since(vecStart)
+	}
+
 	if stats.HeadSHA != "" {
+		cochangeStart := time.Now()
 		// Evolutionary co-change mining is fail-open on missing git history/shallow clones.
 		_, _ = MineCoChanges(ctx, st, cfg.RepoDir, CoChangeMineOptions{})
+		cochangeDur = time.Since(cochangeStart)
 	}
+	logSyncTimings(nil)
 	symbols.ReleaseIdlePools()
 	debug.FreeOSMemory()
 	return stats, nil
@@ -450,23 +503,8 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 			return stats, fmt.Errorf("rebuild native code graph reach index: %w", err)
 		}
 	}
-	if useEmbeddings {
-		needsVectorRebuild := stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0
-		if !needsVectorRebuild && st.RepoChunks != nil {
-			var liveDocs uint64
-			if ts, tsErr := st.RepoChunks.TextIndexStatus(store.TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed {
-				liveDocs = ts.LiveDocuments
-			}
-			if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || store.ShouldRebuildVectorIndex(vs, liveDocs, false) {
-				needsVectorRebuild = true
-			}
-		}
-		if needsVectorRebuild {
-			if err := st.RebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
-				return stats, fmt.Errorf("rebuild repo vector index: %w", err)
-			}
-		}
-	}
+	// Persist sync_state before RebuildVectorIndexesContext so commit-pinned
+	// overlay queries do not stay blinded across a slow vector rebuild/GC pass.
 	prev, hasPrev, _ := st.GetSyncState("repo")
 	didInvalidate := hasPrev && prev.BaseInvalidated && !priorBaseInvalidated
 	if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || didInvalidate {
@@ -533,6 +571,22 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		}
 		if err := st.PutSyncState("repo", prev); err != nil {
 			return stats, fmt.Errorf("save repo sync state: %w", err)
+		}
+	}
+	if useEmbeddings {
+		needsVectorRebuild := stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0
+		if !needsVectorRebuild && st.RepoChunks != nil {
+			liveDocs, definitelyEmpty := store.CollectionLiveDocsForVectorPolicy(st.RepoChunks)
+			if !definitelyEmpty {
+				if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || store.ShouldRebuildVectorIndex(vs, liveDocs, false) {
+					needsVectorRebuild = true
+				}
+			}
+		}
+		if needsVectorRebuild {
+			if err := st.RebuildVectorIndexesContextWithLogf(ctx, opts.Logf, st.RepoChunks); err != nil {
+				return stats, fmt.Errorf("rebuild repo vector index: %w", err)
+			}
 		}
 	}
 	return stats, nil
