@@ -381,7 +381,7 @@ function initShell() {
         setSearchSummary,
         setSubview: (sub) => store.setSubview(sub),
         navigate: (v, opts) => store.navigate(v, opts),
-        setParams: (params) => store.setParams(params),
+        setTraceParams: (traceId, patch) => store.setTraceParams(traceId, patch),
         refreshOverview: () => refreshOverview(activeController?.signal),
         pauseAutoRefreshWhileEditing,
       },
