@@ -16,11 +16,15 @@ export function flattenSpanTree(roots) {
       if (visited.has(sid)) return;
       visited.add(sid);
     }
-    rows.push({ span, depth: Math.min(depth, MAX_WATERFALL_DEPTH), hasPayload: Boolean(node.has_payload) });
     const children = Array.isArray(node.children) ? node.children : [];
+    const row = {
+      span, depth: Math.min(depth, MAX_WATERFALL_DEPTH), leaf: true, hasPayload: Boolean(node.has_payload),
+    };
+    const count = rows.push(row);
     for (const child of children) {
       walk(child, depth + 1);
     }
+    row.leaf = rows.length === count;
   };
   for (const r of Array.isArray(roots) ? roots : []) {
     walk(r, 0);
@@ -34,13 +38,12 @@ export function findShortcuts(flat) {
   const out = { error: null, slowest: null, costliest: null };
   let slowestMs = 0;
   let highestCost = 0;
-  flat.forEach(({ span, depth }, i) => {
+  flat.forEach(({ span, leaf }) => {
     const id = String(span.span_id || '');
     if (!id) return;
     if (!out.error && span.status === 'error') out.error = id;
-    const isLeaf = !(flat[i + 1]?.depth > depth);
     const ms = Number(span.duration_ms || 0);
-    if (isLeaf && ms > slowestMs) {
+    if (leaf && ms > slowestMs) {
       slowestMs = ms;
       out.slowest = id;
     }
