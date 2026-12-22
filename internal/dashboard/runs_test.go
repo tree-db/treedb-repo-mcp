@@ -91,6 +91,14 @@ func TestJoinRuns_CallWithoutClientSessionIsOneRow(t *testing.T) {
 	if rows[0].MCPCalls != 2 || rows[1].MCPCalls != 0 || rows[1].MCPErrors != 0 {
 		t.Errorf("a call counts in one row: %+v, %+v", rows[0], rows[1])
 	}
+	// The call list leaves out calls that also used a repo the caller may not see.
+	hidden := []traces.RunSpans{
+		{SessionKey: runSessionA, TraceID: "t", Traces: 1, ShowsWork: true, LastNs: now * 1e9, ServerCalls: 3, ServerErrors: 1},
+		{SessionKey: "other", TraceID: "u", Traces: 1, ShowsWork: true, ServerCalls: 1},
+	}
+	if rows := testJoin(nil, hidden, nil); len(rows) != 1 || rows[0].MCPCalls != 0 || rows[0].MCPErrors != 0 {
+		t.Errorf("a span must not bring a hidden call back: %s", rowKeys(rows))
+	}
 	rows = joinRuns(nil, spans, nil, joinOptions{Now: runsNow, Until: runsNow, Canonical: strings.TrimSpace})
 	if len(rows) != 2 || rows[0].MCPCalls != 1 || rows[1].MCPCalls != 1 {
 		t.Errorf("without the call list, the spans stand in: %s", rowKeys(rows))
