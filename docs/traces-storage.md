@@ -27,7 +27,7 @@ treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.0.0.1
 ```
 
 - **Ingest endpoints:** `POST /v1/traces` and `POST /v1/logs` (`application/json` and `application/x-protobuf`, optional `Content-Encoding: gzip`, 16 MiB decompressed cap); `POST /v1/metrics` returns deterministic `200 OK` `{}`.
-- **Query & Dashboard APIs:** `GET /api/traces`, `GET /api/traces/{trace_id}` (add `payloads=0` to leave out payload text), `GET /api/traces/{trace_id}/spans/{span_id}`, `GET /api/traces/rollups?window=1h|24h|7d|30d` (plus `/dashboard` Trace Explorer waterfall and Active Agents UX).
+- **Query & Dashboard APIs:** `GET /api/traces`, `GET /api/traces/{trace_id}` (add `payloads=0` to leave out payload text, and `view=turns` to group a flat Claude Code session by prompt), `GET /api/traces/{trace_id}/spans/{span_id}`, `GET /api/traces/rollups?window=1h|24h|7d|30d` (plus `/dashboard` Trace Explorer waterfall and Active Agents UX).
 - **Fleet capture:**
   - **AGY tailer:** `treedb-repo-mcp trace-tail --brain-dir ~/.gemini/antigravity-cli/brain --endpoint http://127.0.0.1:7337` (incremental byte-offset + inode/mtime cursor, client-side secret redaction, presence heartbeats).
   - **Claude Code & Codex CLI:** `treedb-repo-mcp setup --client claude,codex --url http://127.0.0.1:7337/mcp --emit-otlp` (supports `--dry-run`, atomic fail-closed config merges).

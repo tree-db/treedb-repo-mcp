@@ -41,15 +41,22 @@ export function revealInspector(root) {
   box.scrollIntoView({ block: 'start' });
 }
 
-// detail: { loading, error, onRetry, span }. span carries the payload text once loaded.
-function renderSpanInspector(ctx, listed, detail) {
+// detail: { loading, error, onRetry, span, merged }. Once loaded, span carries the payload text
+// and merged lists the other stored events this row stands for.
+const PAYLOAD_FIELDS = ['error_message', 'tool_args_json', 'tool_result_text', 'input_text', 'output_text', 'attributes_json'];
+
+function renderSpanInspector(ctx, listed, detail, { label, decision }) {
   const { el, definitionGrid, errorState, fmtDur, fmtTokens } = ctx.ui;
-  const span = detail?.span || listed;
+  // The listed row can combine two stored events, so only the texts come from the
+  // loaded span.
+  const span = { ...listed };
+  if (detail?.span) for (const key of PAYLOAD_FIELDS) span[key] = detail.span[key];
   const meta = [
     { label: 'Span ID', value: span.span_id, mono: true },
     { label: 'Parent Span', value: span.parent_span_id || 'root', mono: true },
     { label: 'Operation', value: span.op_name || '—', mono: true },
     { label: 'Tool', value: span.tool_name || '', mono: true },
+    { label: 'Permission', value: decision },
     { label: 'Model', value: span.model || '', mono: true },
     { label: 'Status', value: span.status || 'ok' },
     { label: 'Duration', value: fmtDur(span.duration_ms) },
@@ -57,21 +64,21 @@ function renderSpanInspector(ctx, listed, detail) {
     { label: 'Cost', value: span.cost_usd ? fmtCost(span.cost_usd) : '' },
   ];
 
-  const payloadBlocks = [];
-  const fields = [
-    ['Error Message', span.error_message, true],
-    ['Tool Arguments', span.tool_args_json, false],
-    ['Tool Result', span.tool_result_text, false],
-    ['Input', span.input_text, false],
-    ['Output', span.output_text, false],
-    ['Attributes', span.attributes_json, false],
-  ];
-  for (const [label, val, isDanger] of fields) {
-    if (!val) continue;
-    payloadBlocks.push(el('div', { class: 'inspector-field' },
-      el('div', { class: 'inspector-label' }, label),
-      el('pre', { class: isDanger ? 'json-pre json-pre-danger' : 'json-pre' }, prettyPayload(val)),
-    ));
+  const blocksOf = (source) => [
+    ['Error Message', source.error_message, true],
+    ['Tool Arguments', source.tool_args_json, false],
+    ['Tool Result', source.tool_result_text, false],
+    ['Input', source.input_text, false],
+    ['Output', source.output_text, false],
+    ['Attributes', source.attributes_json, false],
+  ].filter(([, val]) => val).map(([label, val, isDanger]) => el('div', { class: 'inspector-field' },
+    el('div', { class: 'inspector-label' }, label),
+    el('pre', { class: isDanger ? 'json-pre json-pre-danger' : 'json-pre' }, prettyPayload(val)),
+  ));
+  const payloadBlocks = blocksOf(span);
+  for (const other of detail?.merged || []) {
+    const blocks = blocksOf(other);
+    if (blocks.length) payloadBlocks.push(el('p', { class: 'muted text-xs' }, `From the earlier event in this step (${other.span_id})`), ...blocks);
   }
 
   const renderPayloads = () => {
@@ -83,7 +90,7 @@ function renderSpanInspector(ctx, listed, detail) {
   };
 
   return el('div', { class: 'span-inspector', dataset: { inspectSpan: span.span_id || '' } },
-    el('h4', { class: 'panel-subtitle' }, `Span Inspector · ${span.op_name || span.span_id}`),
+    el('h4', { class: 'panel-subtitle' }, `Span Inspector · ${label || span.op_name || span.span_id}`),
     definitionGrid(meta),
     renderPayloads(),
   );
@@ -138,7 +145,8 @@ function renderTraceBody(ctx, model) {
   if (flat.length === 0) return emptyState('No spans found in this trace');
 
   const win = timeWindow(tree, flat, model.zoomId);
-  const selected = model.selectedSpanId ? flat.find((row) => row.id === model.selectedSpanId)?.span : null;
+  const selectedRow = model.selectedSpanId ? flat.find((row) => row.id === model.selectedSpanId) : null;
+  const selected = selectedRow?.span;
   const shortcuts = findShortcuts(flat);
 
   return el('div', null,
@@ -172,7 +180,7 @@ function renderTraceBody(ctx, model) {
         onKeyUp: model.onKeyUp,
       }),
       selected
-        ? renderSpanInspector(ctx, selected, model.detail)
+        ? renderSpanInspector(ctx, selected, model.detail, selectedRow)
         : el('p', { class: 'muted text-xs waterfall-hint' }, 'Select a span to see its details here.'),
     ),
   );

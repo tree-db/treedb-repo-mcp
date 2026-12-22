@@ -3,7 +3,7 @@
 
 import { costTitle, fmtCost, prettyPayload } from './telemetry-format.js';
 import {
-  expandTo, findSpans, flattenSpanTree, hasChildren, highlightRows, keyAction, redrawRows, showRow, stepMatch,
+  expandTo, findSpans, flattenSpanTree, hasChildren, highlightRows, keyAction, redrawRows, rowIdFor, showRow, stepMatch,
 } from './trace-rows.js';
 import { matchLabel, renderTracePanel, revealInspector } from './trace-view.js';
 
@@ -1179,7 +1179,7 @@ const SPAN_CACHE_MAX = 20;
 function spanDetail(ctx) {
   const id = st.selectedSpanId;
   if (!id || !st.traceTreeData) return null;
-  if (st.spanCache.has(id)) return { span: st.spanCache.get(id) };
+  if (st.spanCache.has(id)) return st.spanCache.get(id);
   if (!st.traceRows.some((row) => row.id === id && row.hasPayload)) return null;
   if (st.spanSettleTimer) return { loading: true };
   if (st.spanRequest?.id !== id) void loadSpan(ctx, id);
@@ -1200,10 +1200,15 @@ async function loadSpan(ctx, id, redraw = false) {
   st.spanRequest = request;
   if (redraw) renderActiveTab(ctx);
   try {
-    const data = await ctx.api.get(`/api/traces/${encodeURIComponent(st.activeTraceId)}/spans/${encodeURIComponent(id)}`);
+    const mergedIds = st.traceRows.find((row) => row.id === id)?.mergedIds || [];
+    const base = `/api/traces/${encodeURIComponent(st.activeTraceId)}/spans/`;
+    const [span, ...merged] = await Promise.all([id, ...mergedIds].map(async (spanId) => {
+      const data = await ctx.api.get(base + encodeURIComponent(spanId));
+      if (!data?.span) throw new Error('Span details unavailable');
+      return data.span;
+    }));
     if (!current()) return;
-    if (!data?.span) throw new Error('Span details unavailable');
-    st.spanCache.set(id, data.span);
+    st.spanCache.set(id, { span, merged });
     if (st.spanCache.size > SPAN_CACHE_MAX) st.spanCache.delete(st.spanCache.keys().next().value);
   } catch (err) {
     if (!current()) return;
@@ -1749,10 +1754,11 @@ async function loadTraceTree(ctx, traceId, spanId = '') {
   renderActiveTab(ctx);
   showTraceHeading();
   try {
-    const data = await ctx.api.get(`/api/traces/${encodeURIComponent(traceId)}?payloads=0`);
+    const data = await ctx.api.get(`/api/traces/${encodeURIComponent(traceId)}?payloads=0&view=turns`);
     if (st !== stateRef || !st.mounted || gen !== st.traceDetailGen || st.activeTraceId !== traceId) return;
     st.traceTreeData = data;
     st.traceRows = flattenSpanTree(data?.roots);
+    st.selectedSpanId = rowIdFor(st.traceRows, st.selectedSpanId);
     st.traceTreeLoading = false;
     renderActiveTab(ctx);
     // Back or Forward may have chosen another span while this loaded.
@@ -1830,7 +1836,7 @@ function applyDeepLinkParams(ctx) {
       st.deepLinkActive = { ...st.deepLinkActive, trace_id: tid };
       void loadTraceTree(ctx, tid, spanId);
     }
-  } else if (tid && spanId !== st.selectedSpanId && (spanId !== st.urlSpanId || !st.spanSettleTimer)) {
+  } else if (tid && rowIdFor(st.traceRows, spanId) !== st.selectedSpanId && (spanId !== st.urlSpanId || !st.spanSettleTimer)) {
     // Back or Forward between spans of the open trace. It also ends a keyboard move
     // that has not reached the URL yet; an ordinary refresh during one does not.
     showSpan(ctx, spanId);
@@ -1847,8 +1853,9 @@ function openTrace(ctx, traceId) {
   ctx.ui.navigate('telemetry', { subview: 'traces', params });
 }
 
-function showSpan(ctx, spanId) {
+function showSpan(ctx, requestedId) {
   stopSettling();
+  const spanId = rowIdFor(st.traceRows, requestedId);
   st.selectedSpanId = spanId;
   expandTo(st.traceRows, st.traceCollapsed, spanId);
   if (st.activeSub !== 'traces' || !st.bodyEl) return;
