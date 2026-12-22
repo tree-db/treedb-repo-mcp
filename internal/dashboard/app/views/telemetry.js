@@ -1282,16 +1282,19 @@ const SPAN_SETTLE_MS = 200;
 // key release was missed, for example because the window lost focus.
 const KEY_HELD_MS = 1500;
 
+const ROW_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End']);
+
 function handleRowKey(ctx, ev) {
   if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
   // The focused row can differ from the selected one, whose row may be hidden.
   const at = ev.target?.dataset?.spanId || st.selectedSpanId || '';
   const action = keyAction(st.traceRows, st.traceCollapsed, at, ev.key);
+  // At the end of the list too, or the browser would scroll away from the row.
+  if (ROW_KEYS.has(ev.key)) ev.preventDefault();
   if (!action) {
     if (ev.repeat && st.spanSettleTimer) settleSoon(ctx, KEY_HELD_MS); // held at the end of the list
     return;
   }
-  ev.preventDefault();
   if (action.collapse) st.traceCollapsed.add(action.collapse);
   if (action.expand) st.traceCollapsed.delete(action.expand);
   if (action.select) {

@@ -9,29 +9,40 @@ const RULER_HEIGHT = 26;
 const MIN_BAR_PCT = 1.5;
 
 // Rows in display order. end is the index just past a row's last descendant.
+// It keeps its own stack, because a very deep trace would overflow the call stack.
 export function flattenSpanTree(roots) {
   const rows = [];
   const visited = new Set();
-  const number = (siblings) => siblings.forEach((row, i) => {
-    row.pos = i + 1;
-    row.setSize = siblings.length;
-  });
-  const walk = (node, depth, parent) => {
-    if (!node || typeof node !== 'object') return null;
+  const list = (nodes) => (Array.isArray(nodes) ? nodes : []);
+  const stack = [{ row: null, nodes: list(roots), next: 0, siblings: [] }];
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame.next >= frame.nodes.length) {
+      frame.siblings.forEach((row, i) => {
+        row.pos = i + 1;
+        row.setSize = frame.siblings.length;
+      });
+      if (frame.row) frame.row.end = rows.length;
+      stack.pop();
+      continue;
+    }
+    const node = frame.nodes[frame.next];
+    frame.next += 1;
+    if (!node || typeof node !== 'object') continue;
     const span = node.span || node;
     const id = String(span.span_id || '');
     if (id) {
-      if (visited.has(id)) return null;
+      if (visited.has(id)) continue;
       visited.add(id);
     }
+    const depth = stack.length - 1;
+    const parent = frame.row ? frame.row.index : -1;
     const index = rows.length;
     const row = { id, span, depth, parent, index, hasPayload: Boolean(node.has_payload) };
     rows.push(row);
-    number((Array.isArray(node.children) ? node.children : []).map((c) => walk(c, depth + 1, index)).filter(Boolean));
-    row.end = rows.length;
-    return row;
-  };
-  number((Array.isArray(roots) ? roots : []).map((r) => walk(r, 0, -1)).filter(Boolean));
+    frame.siblings.push(row);
+    stack.push({ row, nodes: list(node.children), next: 0, siblings: [] });
+  }
   return rows;
 }
 

@@ -71,6 +71,16 @@ test('arrow keys move, collapse and expand', () => {
   assert.equal(keyAction([], open, '', 'ArrowDown'), null);
 });
 
+test('a very deep trace is flattened in order', () => {
+  const depth = 50000;
+  let chain = null;
+  for (let i = depth - 1; i >= 0; i -= 1) chain = node(`d${i}`, {}, chain ? [chain] : []);
+  const rows = flattenSpanTree([chain, node('after')]);
+  assert.equal(rows.length, depth + 1);
+  assert.deepEqual([rows[0].end, rows[0].setSize, rows[depth - 1].depth, rows[depth - 1].parent], [depth, 2, depth - 1, depth - 2]);
+  assert.deepEqual([rows[depth].id, rows[depth].depth, rows[depth].parent, rows[depth].pos], ['after', 0, -1, 2]);
+});
+
 test('zoom changes the time window, and bars outside it are not drawn', () => {
   const ms = 1e6;
   const rows = flattenSpanTree([
