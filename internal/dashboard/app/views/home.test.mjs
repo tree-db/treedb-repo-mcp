@@ -115,9 +115,9 @@ test('attention lists blocked agents that are active, storage alerts and new err
   const items = attentionItems({
     agents: [{ agent_id: 'a', status: 'blocked', is_active: true }, { agent_id: 'old', status: 'blocked' }, { agent_id: 'b', status: 'working', is_active: true }],
     alerts: [{ target: 'example/engine', message: 'large' }],
-    errors: [{ error_type: 'timeout', count: 3, certain: true, sample_trace_id: 't1' }],
+    errors: [{ error_type: 'timeout', count: 3, certain: true, fingerprint: 'f1' }],
   });
   assert.deepEqual(items.map((i) => [i.kind, i.name]), [['Blocked agent', 'a'], ['Storage', 'example/engine'], ['New error', 'timeout']]);
-  assert.equal(items[2].to.params.trace_id, 't1');
+  assert.deepEqual(items[2].to, { view: 'issues', params: { issue: 'f1' } });
   assert.deepEqual(attentionItems({}), []);
 });

@@ -16,7 +16,7 @@ import (
 const (
 	// totalsBlockVersion is the format of a stored block. A block with another
 	// version counts as missing and is built again.
-	totalsBlockVersion = 1
+	totalsBlockVersion = 2
 
 	hourNs = int64(time.Hour)
 
@@ -120,7 +120,7 @@ type totalsErrorKey struct {
 }
 
 type totalsErrorCount struct {
-	count, newestNs int64
+	count, newestNs, oldestNs int64
 }
 
 type totalsBuildRow struct {
@@ -165,7 +165,7 @@ func (b *totalsBuilder) add(rec *SpanRecord) {
 	if isErrorSpan(rec) {
 		sums.errorSpans = 1
 		errorType, group, _ := errorGroupOf(rec.ErrorType, rec.ErrorMessage, rec.PayloadEncAlg, rec.ErrorGroup, false)
-		b.addError(totalsErrorKey{key, errorType, group}, totalsErrorCount{1, rec.StartNs})
+		b.addError(totalsErrorKey{key, errorType, group}, totalsErrorCount{1, rec.StartNs, rec.StartNs})
 	}
 	row.add(&sums)
 }
@@ -173,11 +173,12 @@ func (b *totalsBuilder) add(rec *SpanRecord) {
 func (b *totalsBuilder) addError(key totalsErrorKey, n totalsErrorCount) {
 	cur := b.errs[key]
 	if cur == nil {
-		cur = &totalsErrorCount{newestNs: n.newestNs}
+		cur = &totalsErrorCount{newestNs: n.newestNs, oldestNs: n.oldestNs}
 		b.errs[key] = cur
 	}
 	cur.count += n.count
 	cur.newestNs = max(cur.newestNs, n.newestNs)
+	cur.oldestNs = min(cur.oldestNs, n.oldestNs)
 }
 
 // limitGroups moves the spans of all but the maxDistinctErrorGroups newest
@@ -268,6 +269,7 @@ func (b *totalsBuilder) encode() []byte {
 		body = binary.LittleEndian.AppendUint64(body, key.group)
 		body = binary.AppendUvarint(body, uint64(n.count))
 		body = binary.AppendUvarint(body, uint64(n.newestNs%hourNs))
+		body = binary.AppendUvarint(body, uint64(n.newestNs-n.oldestNs))
 	}
 
 	out := []byte{totalsBlockVersion}
@@ -424,7 +426,7 @@ func decodeTotalsBlock(raw []byte, startNs, untilNs int64) (*totalsBlock, error)
 			return nil, errTotalsBlock
 		}
 	}
-	const minErrorBytes = 1 + 1 + 8 + 1 + 1
+	const minErrorBytes = 1 + 1 + 8 + 1 + 1 + 1
 	block.errs = make([]totalsError, r.length(minErrorBytes))
 	for i := range block.errs {
 		e := &block.errs[i]
@@ -437,10 +439,12 @@ func decodeTotalsBlock(raw []byte, startNs, untilNs int64) (*totalsBlock, error)
 		e.group = r.fixed64()
 		e.count = r.uint()
 		offset := r.uint()
-		if offset >= hourNs {
+		earlier := r.uint()
+		if offset >= hourNs || earlier > offset {
 			return nil, errTotalsBlock
 		}
 		e.newestNs = startNs - startNs%hourNs + offset
+		e.oldestNs = e.newestNs - earlier
 	}
 	if r.failed || len(r.b) > 0 {
 		return nil, errTotalsBlock
@@ -453,10 +457,15 @@ func decodeTotalsBlock(raw []byte, startNs, untilNs int64) (*totalsBlock, error)
 func (f *spanScanFilter) matchesRow(row *totalsRow) bool {
 	untimed := *f
 	untimed.sinceNs, untimed.untilNs = 0, 0
-	return untimed.matchesStructured(&SpanRecord{
-		TenantID: row.key.tenant, Repo: row.key.repo, Client: row.key.client,
-		Model: row.key.model, AgentID: row.key.agent, ACLGroups: row.aclGroups,
-	})
+	var rec SpanRecord
+	row.describe(&rec)
+	return untimed.matchesStructured(&rec)
+}
+
+// describe sets the fields that all spans of a row share.
+func (row *totalsRow) describe(rec *SpanRecord) {
+	rec.TenantID, rec.Repo, rec.Client = row.key.tenant, row.key.repo, row.key.client
+	rec.Model, rec.AgentID, rec.ACLGroups = row.key.model, row.key.agent, row.aclGroups
 }
 
 // latencyHistogram counts durations by bucket.
