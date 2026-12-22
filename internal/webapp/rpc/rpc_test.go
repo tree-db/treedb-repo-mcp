@@ -454,6 +454,57 @@ func TestGenerateTypeScriptClientNonJSONErrorAndWildcardRoutes(t *testing.T) {
 	}
 }
 
+func TestGenerateTypeScriptClientParamCollisionsAndExactEndRoutes(t *testing.T) {
+	r := NewRouter(RouterOptions{})
+	Handle(r, http.MethodPost, "/api/reqs/{req}", func(ctx context.Context, req echoReq) (echoResp, error) {
+		return echoResp{}, nil
+	}, WithName("postReqCollision"))
+	Handle(r, http.MethodPost, "/api/reqs/{req}/{reqParam}", func(ctx context.Context, req echoReq) (echoResp, error) {
+		return echoResp{}, nil
+	}, WithName("postReqCollisionUnique"))
+	Handle(r, http.MethodGet, "/api/helpers/{request}", func(ctx context.Context, _ Empty) (echoResp, error) {
+		return echoResp{}, nil
+	}, WithName("getRequestCollision"))
+	Handle(r, http.MethodGet, "/api/kw/{default}/{class}", func(ctx context.Context, _ Empty) (echoResp, error) {
+		return echoResp{}, nil
+	}, WithName("getKeywordCollision"))
+	Handle(r, http.MethodGet, "/docs/{$}", func(ctx context.Context, _ Empty) (echoResp, error) {
+		return echoResp{}, nil
+	}, WithName("getDocsRoot"))
+	Handle(r, http.MethodGet, "/docs/{id}/{$}", func(ctx context.Context, _ Empty) (echoResp, error) {
+		return echoResp{}, nil
+	}, WithName("getDocExact"))
+
+	ts := r.GenerateTypeScriptClient()
+
+	requiredSnippets := []string{
+		"postReqCollision(reqParam: string, req: echoReq): Promise<echoResp>",
+		"return request<echoResp>(\"POST\", `/api/reqs/${encodeURIComponent(reqParam)}`, req);",
+		"postReqCollisionUnique(reqParam: string, reqParamParam: string, req: echoReq): Promise<echoResp>",
+		"return request<echoResp>(\"POST\", `/api/reqs/${encodeURIComponent(reqParam)}/${encodeURIComponent(reqParamParam)}`, req);",
+		"getRequestCollision(requestParam: string): Promise<echoResp>",
+		"return request<echoResp>(\"GET\", `/api/helpers/${encodeURIComponent(requestParam)}`);",
+		"getKeywordCollision(defaultParam: string, classParam: string): Promise<echoResp>",
+		"return request<echoResp>(\"GET\", `/api/kw/${encodeURIComponent(defaultParam)}/${encodeURIComponent(classParam)}`);",
+		"getDocsRoot(): Promise<echoResp>",
+		`return request<echoResp>("GET", "/docs/");`,
+		"getDocExact(id: string): Promise<echoResp>",
+		"return request<echoResp>(\"GET\", `/docs/${encodeURIComponent(id)}/`);",
+	}
+	for _, s := range requiredSnippets {
+		if !strings.Contains(ts, s) {
+			t.Errorf("generated TS missing %q\n---\n%s", s, ts)
+		}
+	}
+	clientIdx := strings.Index(ts, "export function createClient(")
+	if clientIdx == -1 {
+		t.Fatalf("generated TS missing createClient function")
+	}
+	if strings.Contains(ts[clientIdx:], "{$}") {
+		t.Errorf("generated TS client URL expressions must strip trailing {$}\n---\n%s", ts[clientIdx:])
+	}
+}
+
 func TestConcurrentRequestsRace(t *testing.T) {
 	var mu sync.Mutex
 	seen := make(map[string]int)
