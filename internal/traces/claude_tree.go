@@ -115,6 +115,14 @@ func groupClaudeTurns(tree *TraceTree, nodes []*SpanNode, events []claudeEvent, 
 		tree.Roots = append(tree.Roots, claudeViewNode(tree.TraceID, "turn|"+t.promptID, name, children))
 	}
 	sortSpanNodes(tree.Roots)
+	// Bars were moved to when the work ran, so the trace covers that time.
+	for i, r := range tree.Roots {
+		end := r.Span.StartNs + r.Span.DurationMs*int64(time.Millisecond)
+		if i == 0 {
+			tree.StartNs, tree.EndNs = r.Span.StartNs, end
+		}
+		tree.StartNs, tree.EndNs = min(tree.StartNs, r.Span.StartNs), max(tree.EndNs, end)
+	}
 }
 
 // mergeClaudePairs joins each tool decision with its result and each hook start
