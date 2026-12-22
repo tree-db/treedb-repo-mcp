@@ -347,6 +347,65 @@ func costSourceReads(t *testing.T, ts *TraceStore, q RollupQuery, res TraceRollu
 	return reads
 }
 
+func TestRollupsColumnar_CostEstimated(t *testing.T) {
+	ctx := context.Background()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+	now := time.Now()
+	spans := []SpanRecord{{TraceID: "old", SpanID: "s", Client: "claude-code", Model: "claude-opus-5-6", InputTokens: 1000, StartNs: now.Add(-time.Hour).UnixNano()}}
+	for i := range 60 {
+		spans = append(spans, SpanRecord{TraceID: "new", SpanID: fmt.Sprint(i), Client: "other", StartNs: now.Add(-time.Minute).UnixNano() + int64(i)})
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatal(err)
+	}
+
+	// The scan for the estimate stops at the newer spans of the other client.
+	q := RollupQuery{Window: 24 * time.Hour, Client: "claude-code"}
+	f := q.filter(now)
+	f.maxScanSpans = 5
+	res, fallback, err := ts.computeRollupsColumnar(ctx, f)
+	if err != nil || fallback || res.TotalSpans != 1 || res.CostUSD == 0 || !res.CostEstimated {
+		t.Fatalf("fallback=%v spans=%d cost=%v estimated=%v err=%v", fallback, res.TotalSpans, res.CostUSD, res.CostEstimated, err)
+	}
+
+	// Close waits for the write side of the lock. A rollup that takes the read side
+	// twice would then wait for Close, and Close for the rollup.
+	stop, done := make(chan struct{}), make(chan error, 1)
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				ts.mu.Lock()
+				ts.mu.Unlock() //nolint:staticcheck // only waits like Close does
+			}
+		}
+	}()
+	go func() {
+		for range 300 {
+			if _, _, err := ts.computeRollupsColumnar(ctx, f); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("a rollup and a waiting writer block each other")
+	}
+}
+
 func TestRollups_AdaptiveSelectivityRouterAndColumnPartCompaction(t *testing.T) {
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "traces-db")

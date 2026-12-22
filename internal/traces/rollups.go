@@ -608,6 +608,13 @@ func (s *TraceStore) computeRollupsColumnar(ctx context.Context, f spanScanFilte
 			}
 			continue
 		}
+		if err == nil && !fallback && res.CostUSD != 0 {
+			// The source of a cost is not in the columns.
+			var reads int
+			res.CostEstimated, reads, err = s.anyCostEstimated(ctx, f)
+			res.DocFetches += reads
+			res.MetricPaths["cost_estimated"] = ExecutionPathRowScan
+		}
 		return res, fallback, err
 	}
 	return TraceRollups{TopErrors: []ErrorGroup{}}, true, nil
@@ -1045,15 +1052,6 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 	}
 
 	res.MetricPaths = columnarMetricPaths(docFetches)
-	if res.CostUSD != 0 {
-		// The source of a cost is not in the columns.
-		var reads int
-		if res.CostEstimated, reads, err = s.anyCostEstimated(ctx, f); err != nil {
-			return res, false, err
-		}
-		docFetches += reads
-		res.MetricPaths["cost_estimated"] = ExecutionPathRowScan
-	}
 	res.ColumnarAggUsed = true
 	res.DocFetches = docFetches
 	if len(errSpans) == 0 || (f.scope != nil && f.scope.redactPayloads) {
@@ -1064,13 +1062,15 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 	return res, false, nil
 }
 
-// anyCostEstimated reads matching spans until one has an estimated cost.
+// anyCostEstimated reads matching spans until one has an estimated cost. It also
+// returns true when the scan stops early, because an estimate cannot be ruled out.
+// The caller must not hold s.mu.
 func (s *TraceStore) anyCostEstimated(ctx context.Context, f spanScanFilter) (found bool, reads int, err error) {
-	_, reads, _, err = s.scanFilteredSpansWithStatsStoppable(ctx, f, func(rec *SpanRecord, _ bool) bool {
+	_, reads, truncated, err := s.scanFilteredSpansWithStatsStoppable(ctx, f, func(rec *SpanRecord, _ bool) bool {
 		found = found || rec.CostSource == costEstimated
 		return !found
 	}, nil)
-	return found, reads, err
+	return found || truncated, reads, err
 }
 
 // errorDocReader reads the documents of error spans and counts the reads.
