@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { axisMax, change, fillSteps, runs } from './chart.js';
-import { attentionItems, beforePeriod, comparable, costRows, MEASURES, newErrors, periodFor, previousPeriod } from './home.js';
+import { attentionItems, allClear, beforePeriod, comparable, costRows, coverage, MEASURES, newErrors, periodFor, previousPeriod } from './home.js';
 
 const H = 3_600_000;
 const at = (hour) => new Date(hour * H).toISOString();
@@ -88,6 +88,19 @@ test('an error is new only when the period before is known not to have it', () =
   assert.deepEqual(newErrors(now, { ...before, complete: false }), []);
   const full = { complete: true, total_spans: 5, top_errors: Array.from({ length: 10 }, (_, i) => ({ fingerprint: `x${i}` })) };
   assert.equal(newErrors(now, full)[0].certain, false);
+  const withRest = { ...before, top_errors: [{ fingerprint: 'a' }, { fingerprint: 'other' }] };
+  assert.equal(newErrors(now, withRest)[0].certain, false, 'the remainder can hold it');
+});
+
+test('an answer that covers less than the period says so', () => {
+  assert.equal(coverage({ complete: true, covered_from: at(1), covered_to: at(2) }), '');
+  assert.equal(coverage(null), '');
+  assert.match(coverage({ complete: false, covered_from: at(1), covered_to: at(2) }), / to /);
+});
+
+test('a failed check is not an all-clear', () => {
+  assert.equal(allClear([]), 'Nothing needs attention.');
+  assert.equal(allClear(['agents', 'storage']), 'Could not check agents and storage.');
 });
 
 test('attention lists blocked agents that are active, storage alerts and new errors', () => {
