@@ -1244,6 +1244,7 @@ function renderTracePage(ctx) {
     onRetry: () => void loadTraceTree(ctx, st.activeTraceId, st.selectedSpanId),
     detail: spanDetail(ctx),
     onKey: (ev) => handleRowKey(ctx, ev),
+    onKeyUp: () => { if (st.spanSettleTimer) settleSoon(ctx, SPAN_SETTLE_MS); },
     onFind: (ev) => findInTrace(ev.target.value),
     onFindKey: (ev) => {
       if (ev.key !== 'Enter') return;
@@ -1282,31 +1283,42 @@ function goToMatch(ctx, step) {
 // Holding an arrow key passes many spans. Load one and record it in the URL only
 // once the keys stop.
 const SPAN_SETTLE_MS = 200;
+// Longer than the pause before a held key starts to repeat. It also ends a move whose
+// key release was missed, for example because the window lost focus.
+const KEY_HELD_MS = 1500;
 
 function handleRowKey(ctx, ev) {
   if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
   // The focused row can differ from the selected one, whose row may be hidden.
   const at = ev.target?.dataset?.spanId || st.selectedSpanId || '';
   const action = keyAction(st.traceRows, st.traceCollapsed, at, ev.key);
-  if (!action) return;
+  if (!action) {
+    if (ev.repeat && st.spanSettleTimer) settleSoon(ctx, KEY_HELD_MS); // held at the end of the list
+    return;
+  }
   ev.preventDefault();
   if (action.collapse) st.traceCollapsed.add(action.collapse);
   if (action.expand) st.traceCollapsed.delete(action.expand);
   if (action.select) {
-    clearTimeout(st.spanSettleTimer);
     st.selectedSpanId = action.select;
-    const stateRef = st;
-    st.spanSettleTimer = setTimeout(() => {
-      if (st !== stateRef || !st.mounted) return;
-      st.spanSettleTimer = null;
-      rememberSpan(ctx, st.selectedSpanId);
-      if (st.activeSub === 'traces') renderActiveTab(ctx);
-    }, SPAN_SETTLE_MS);
+    settleSoon(ctx, KEY_HELD_MS);
   }
   renderActiveTab(ctx);
   const id = action.select || at;
   showRow(st.bodyEl, id, { centre: false });
   st.bodyEl.querySelector(`.waterfall-row[data-span-id="${CSS.escape(id)}"]`)?.focus?.({ preventScroll: true });
+}
+
+// Load the span and record it in the URL once the keys have been still for a moment.
+function settleSoon(ctx, delay) {
+  clearTimeout(st.spanSettleTimer);
+  const stateRef = st;
+  st.spanSettleTimer = setTimeout(() => {
+    if (st !== stateRef || !st.mounted) return;
+    st.spanSettleTimer = null;
+    rememberSpan(ctx, st.selectedSpanId);
+    if (st.activeSub === 'traces') renderActiveTab(ctx);
+  }, delay);
 }
 
 function stopSettling() {
