@@ -94,6 +94,7 @@ type Server struct {
 	prGateMu            sync.Mutex
 	prGate              *coord.PRGateWatcher
 	traceStore          atomic.Pointer[traces.TraceStore]
+	traceIdentDropped   atomic.Int64
 	ctrl                SyncController
 	multiMode           bool
 	memoryOnly          bool
@@ -1053,12 +1054,17 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 		// all admitted strings off oversized backing allocations.
 		const maxMCPSpanIdentBytes = 4096
 		if len(sessionID)+len(agentID)+len(host)+len(repo)+len(model)+len(name) > maxMCPSpanIdentBytes {
+			if n := s.traceIdentDropped.Add(1); n == 1 || n%100 == 0 {
+				if s.slowLogf != nil {
+					s.slowLogf("[traces] dropped MCP span due to oversized identifiers (total=%d tool=%q)", n, name)
+				}
+			}
 			return
 		}
 		_, _, _ = ts.EnqueueAsync([]traces.SpanRecord{{
-			TraceID:        reqMeta.TraceID,
+			TraceID:        strings.Clone(reqMeta.TraceID),
 			SpanID:         spanID,
-			ParentSpanID:   reqMeta.ParentSpanID,
+			ParentSpanID:   strings.Clone(reqMeta.ParentSpanID),
 			SessionID:      strings.Clone(sessionID),
 			AgentID:        strings.Clone(agentID),
 			Client:         "treedb-mcp",
