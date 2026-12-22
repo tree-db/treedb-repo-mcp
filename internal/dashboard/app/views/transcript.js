@@ -86,7 +86,8 @@ export function stepParts(role, span) {
   const parts = [];
   const add = (label, text, as) => { if (text) parts.push({ label, text, as }); };
   if (role === 'tool') {
-    add('Arguments', content(span.tool_args_json), 'args');
+    // OpenInference and GenAI clients send a tool's arguments as its input.
+    add('Arguments', content(span.tool_args_json) || content(span.input_text), 'args');
     add('Result', content(span.tool_result_text), 'output');
   } else {
     const input = content(span.input_text);
