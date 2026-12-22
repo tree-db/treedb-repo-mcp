@@ -398,7 +398,7 @@ function initShell() {
   function scrollToAnchor() {
     const { view, anchor } = store.getState();
     const target = anchorPending && anchor && activeModule?.id === view && document.getElementById(anchor);
-    if (!target) return;
+    if (!target || !target.getClientRects().length) return; // not there yet, or in a hidden tab
     anchorPending = false;
     target.scrollIntoView({ block: 'start' });
   }
