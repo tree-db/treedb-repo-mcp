@@ -97,15 +97,14 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 	f := q.filter(now)
 	var hourly *TraceRollups
 	if s.totals.inUse.Load() && !q.ForceColumnar && f.sessionID == "" && f.sinceNs > 0 && !s.engineScoped(ctx, f.scope) {
-		aligned := f
-		aligned.alignSince(q)
-		if aligned.untilNs <= 0 {
-			aligned.untilNs = now.UnixNano() // like ComputeTimeseries
+		f.alignSince(q)
+		if f.untilNs <= 0 {
+			f.untilNs = now.UnixNano() // like ComputeTimeseries
 		}
-		if totals, ok, err := s.computeRollupsHourly(ctx, aligned, now); err != nil {
+		if totals, ok, err := s.computeRollupsHourly(ctx, f, now); err != nil {
 			return res, err
 		} else if ok {
-			totals.setCovered(aligned, now)
+			totals.setCovered(f, now)
 			if indexed := f.repo != "" || f.model != "" || f.agentID != "" || f.toolName != ""; totals.Complete || !indexed {
 				return totals, nil
 			}
