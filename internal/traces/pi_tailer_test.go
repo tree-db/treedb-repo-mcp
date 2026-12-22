@@ -3540,3 +3540,22 @@ func TestPiTailer_CursorFileDoesNotLeakRawSHA256StateOrTrailingSecret(t *testing
 		t.Fatalf("expected content_sha256 digest persisted in cursor file: %s", cursorText)
 	}
 }
+
+func TestParsePiCostObject(t *testing.T) {
+	for raw, want := range map[string]struct {
+		cost float64
+		has  bool
+	}{
+		`{"total":0,"input":0.02}`:    {0, true},
+		`{"total":0.03,"input":-1}`:   {0.03, true},
+		`{"total":-1,"input":0.02}`:   {0.02, true},
+		`{"input":0.25,"output":0.5}`: {0.75, true},
+		`{"total":-1,"input":-1}`:     {0, false},
+		`{"input":0.02,"output":-1}`:  {0, false},
+		`{"currency":"USD"}`:          {0, false},
+	} {
+		if cost, has, err := parsePiCostObject([]byte(raw)); cost != want.cost || has != want.has || err != nil {
+			t.Errorf("%s: got %v %v %v, want %+v", raw, cost, has, err, want)
+		}
+	}
+}

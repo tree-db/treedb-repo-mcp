@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func traceIDs(list []TraceSummary) []string {
@@ -175,6 +176,18 @@ func TestListTraces_OldPromptEventIsWork(t *testing.T) {
 	res, err := ts.ListTraces(ctx, ListTracesQuery{HideInternal: true})
 	if err != nil || !reflect.DeepEqual(traceIDs(res.Traces), []string{"prompt"}) {
 		t.Fatalf("got %+v err=%v, want the prompt", res.Traces, err)
+	}
+	// Retention deletes the attributes, but not what the event was.
+	if _, err := ts.Prune(ctx, time.Unix(1, 0).Add(ts.opts.RawPayloadTTL)); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := ts.GetSpan(ctx, "prompt", "prompt-0")
+	if err != nil || !got.PayloadStripped || got.OpName != "user_input" {
+		t.Fatalf("after pruning: %+v err=%v", got, err)
+	}
+	res, err = ts.ListTraces(ctx, ListTracesQuery{HideInternal: true})
+	if err != nil || !reflect.DeepEqual(traceIDs(res.Traces), []string{"prompt"}) {
+		t.Fatalf("after pruning got %+v err=%v, want the prompt", res.Traces, err)
 	}
 }
 
