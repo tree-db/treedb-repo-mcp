@@ -6,7 +6,6 @@ import (
 	"errors"
 	"math"
 	"regexp"
-	"slices"
 	"strconv"
 
 	"github.com/buger/jsonparser"
@@ -57,38 +56,46 @@ func (e *Engine) PullRequestsSince(ctx context.Context, since int64, maxItems in
 		return res, err
 	}
 	res.Synced = true
+	if maxItems <= 0 {
+		res.CompleteSince = math.MaxInt64
+		return res, nil
+	}
 	col := e.store.GHItems
-	open, err := col.FindByIndexValue("state", "open")
-	if err != nil {
-		return res, err
-	}
-	updated, _, err := col.FindByIndexRange("updated_at", collections.IndexRangeOptions{
-		Lower: collections.IndexRangeBound{Value: since, Inclusive: true},
-		Upper: collections.IndexRangeBound{Unbounded: true},
-	})
-	if err != nil {
-		return res, err
-	}
-	slices.Reverse(updated)
 
-	// A long body is stored in several chunks, "pr:12#0", "pr:12#1" and so on.
+	// A long body is stored in several chunks, "pr:12#0", "pr:12#1" and so on, which
+	// follow each other in both indexes. The scans stop at the limit, so that a repo
+	// with a long history costs no more.
 	chunks := make(map[int][][]byte)
-	seen := make(map[string]bool, len(open)+len(updated))
+	seen := make(map[string]bool)
 	var order []int // the open ones, then the others, newest first
-	for _, id := range append(open, updated...) {
+	truncated := false
+	add := func(id []byte) (bool, error) {
 		number := pullRequestOfChunk(id)
 		if number == 0 || seen[string(id)] {
-			continue
+			return true, ctx.Err()
 		}
-		seen[string(id)] = true
 		if chunks[number] == nil {
+			if len(order) == maxItems {
+				truncated = true
+				return false, nil
+			}
 			order = append(order, number)
 		}
-		chunks[number] = append(chunks[number], id)
+		seen[string(id)] = true
+		chunks[number] = append(chunks[number], bytes.Clone(id))
+		return true, nil
 	}
-	truncated := len(order) > maxItems
-	if truncated {
-		order = order[:max(maxItems, 0)]
+	open := collections.IndexRangeBound{Value: "open", Inclusive: true}
+	_, err := col.ScanIndexRange("state", collections.IndexRangeOptions{Lower: open, Upper: open, BorrowIDs: true}, add)
+	if err == nil && !truncated {
+		_, err = col.ScanIndexRange("updated_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: since, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+			Desc:  true, BorrowIDs: true,
+		}, add)
+	}
+	if err != nil {
+		return res, err
 	}
 	var ids [][]byte
 	for _, number := range order {
@@ -116,10 +123,8 @@ func (e *Engine) PullRequestsSince(ctx context.Context, since int64, maxItems in
 	}
 	if truncated {
 		res.CompleteSince = math.MaxInt64 // not even all open ones
-		if len(order) > 0 {
-			if last := byNumber[order[len(order)-1]]; last != nil && last.State != "open" {
-				res.CompleteSince = last.UpdatedAt + 1
-			}
+		if last := byNumber[order[len(order)-1]]; last != nil && last.State != "open" {
+			res.CompleteSince = last.UpdatedAt + 1
 		}
 	}
 	return res, nil
