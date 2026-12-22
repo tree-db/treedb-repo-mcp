@@ -134,7 +134,7 @@ function initShell() {
     syncStatus.title = lastElapsedMs > 0 ? `Updated ${local} · ${Math.round(lastElapsedMs)}ms` : `Updated ${local}`;
   }
 
-  function syncChromeFromState(st) {
+  function syncChromeFromState(st, changed = {}) {
     const standalone = st.mode === 'memory-serve';
     if (modeBadge) modeBadge.textContent = standalone ? 'Memory & Coordination' : 'Control Plane';
     document.title = `${activeModule?.title || 'Control Plane'} · TreeDB.ai`;
@@ -198,7 +198,9 @@ function initShell() {
     // URL sync
     const targetURL = buildURL(location.pathname, st);
     if (location.pathname + location.search + location.hash !== targetURL) {
-      const mode = restoringHistory ? 'replace' : historyMode(syncedState, st);
+      // Learning the server's mode can move the page off a hidden view. That is not a step to go Back to.
+      const automatic = restoringHistory || 'overview' in changed;
+      const mode = automatic ? 'replace' : historyMode(syncedState, st);
       if (mode === 'push') history.pushState(null, '', targetURL);
       else history.replaceState(null, '', targetURL);
     }
@@ -476,13 +478,16 @@ function initShell() {
   });
 
   store.subscribe((st, changed) => {
-    syncChromeFromState(st);
-    if ('view' in changed) {
+    syncChromeFromState(st, changed);
+    if ('spanParam' in changed && activeModule?.id === st.view && activeModule.onSpanChange) {
+      // The open trace already holds every span, so nothing needs to be fetched.
+      activeModule.onSpanChange(buildCtx());
+    } else if ('view' in changed) {
       renderTriageAndKPIs(st.overview);
       viewChangedPending = true;
       activeController?.abort();
       void poll.runNow();
-    } else if ('subview' in changed || 'repo' in changed || 'window' in changed || 'params' in changed) {
+    } else if ('subview' in changed || 'repo' in changed || 'window' in changed || 'params' in changed || 'spanParam' in changed) {
       activeController?.abort();
       void poll.runNow();
     } else if ('search' in changed) {
