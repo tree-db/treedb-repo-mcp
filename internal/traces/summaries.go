@@ -59,7 +59,8 @@ type traceSummaries struct {
 	col           atomic.Pointer[collections.Collection] // nil when unavailable
 	inUse         atomic.Bool                            // StartSummaries() was called
 	ready         atomic.Bool                            // backfill finished and no fatal error
-	hasReadyState atomic.Bool                            // m:state on disk had v==1 && ready==true on open
+	hasReadyState atomic.Bool                            // m:state on disk had v==traceSummaryVersion && ready==true
+	keptClean     atomic.Bool                            // no_wal_fast reopen matched .summaries_clean_v1
 	backfilling   atomic.Bool                            // full backfill currently scanning spans
 
 	reconciledPruneGen atomic.Uint64
@@ -538,6 +539,16 @@ func (s *TraceStore) openTraceSummaries() error {
 	s.summaries.col.Store(col)
 	if st, found, err := s.readSummariesState(context.Background()); err == nil && found && st.V == traceSummaryVersion && st.Ready {
 		s.summaries.hasReadyState.Store(true)
+		if s.summaries.keptClean.Load() {
+			dirtyIDs, _, dErr := col.FindByIndexValueLimit("dirty", int64(1), 1)
+			if dErr == nil && len(dirtyIDs) == 0 {
+				s.markSummariesReady(true)
+			} else {
+				s.summaries.keptClean.Store(false)
+			}
+		}
+	} else {
+		s.summaries.keptClean.Store(false)
 	}
 	return nil
 }
@@ -619,6 +630,7 @@ func (s *TraceStore) resetSummaries(cause error) error {
 	}
 	s.summaries.col.Store(nil)
 	s.summaries.resetGen.Add(1)
+	s.summaries.keptClean.Store(false)
 	s.summaries.hasReadyState.Store(false)
 	s.markSummariesReady(false)
 	s.summaries.reconciledPruneGen.Store(0)
@@ -663,6 +675,42 @@ func (s *TraceStore) clearSummaryUnreadable(traceID string) {
 			}
 		}
 	}
+}
+
+// summariesTrusted reports whether the stored trace_summaries collection is
+// complete and matches spans. State such as pendingRebuild, activeRebuilds,
+// unreadable entries, and unreconciled prunes is only known in memory. The
+// caller holds s.mu.Lock() with summaries stopped and manager still open.
+func (s *TraceStore) summariesTrusted() bool {
+	col := s.summaries.col.Load()
+	if col == nil || s.summaries.refill.Load() || s.summaries.backfilling.Load() {
+		return false
+	}
+	if !s.summaries.hasReadyState.Load() {
+		return false
+	}
+	if s.summaries.inUse.Load() && !s.summaries.ready.Load() {
+		return false
+	}
+	if s.summaries.unreadableCount.Load() > 0 {
+		return false
+	}
+	trusted := true
+	s.summaries.unreadable.Range(func(_, _ any) bool {
+		trusted = false
+		return false
+	})
+	if !trusted {
+		return false
+	}
+	if len(s.summaries.pendingRebuild) > 0 || len(s.summaries.activeRebuilds) > 0 {
+		return false
+	}
+	if s.pruneMutationGen.Load() != s.summaries.reconciledPruneGen.Load() {
+		return false
+	}
+	dirtyIDs, _, err := col.FindByIndexValueLimit("dirty", int64(1), 1)
+	return err == nil && len(dirtyIDs) == 0
 }
 
 func (s *TraceStore) reopenSummariesCollection() error {
@@ -883,9 +931,15 @@ func (s *TraceStore) runSummaries(ctx context.Context) {
 }
 
 func (s *TraceStore) ensureSummariesReady(ctx context.Context) error {
-	// Always run a full O(1)-RAM rebuild on startup so summaries are exact even
-	// if a previous process ran Prune with a non-wall-clock cutoff or crashed
-	// mid-prune (internal/traces/prune.go stays untouched).
+	if s.summaries.keptClean.Swap(false) && s.summaries.ready.Load() && s.summaries.hasReadyState.Load() && !s.summaries.refill.Load() {
+		if s.summaries.unreadableCount.Load() == 0 && s.pruneMutationGen.Load() == s.summaries.reconciledPruneGen.Load() {
+			return s.reconcileDirtySummaries(ctx)
+		}
+		s.markSummariesReady(false)
+	}
+	// Otherwise run a full O(1)-RAM rebuild on startup so summaries are exact
+	// even if a previous process ran Prune with a non-wall-clock cutoff or
+	// crashed mid-prune (internal/traces/prune.go stays untouched).
 	return s.backfillAllSummaries(ctx)
 }
 
