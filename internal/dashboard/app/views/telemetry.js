@@ -8,7 +8,7 @@ import {
 } from './trace-rows.js';
 import { cleanAgentTitle } from './agents.js';
 import { matchLabel, renderTracePanel, revealInspector } from './trace-view.js';
-import { MAX_INNER_STEPS, firstWindow, moveWindow, shownSteps, stepText, transcriptSteps, withMergedText } from './transcript.js';
+import { MAX_INNER_STEPS, closeOverflow, firstWindow, moveWindow, shownSteps, stepText, transcriptSteps, withMergedText } from './transcript.js';
 
 export { flattenSpanTree } from './trace-rows.js';
 export { fmtCost };
@@ -1318,6 +1318,7 @@ function showStep(ctx, id) {
       t.open.add(step.id);
       if (!step.inner.slice(step.win.start, step.win.end).some((x) => x.id === id)) step.win = firstWindow(step.inner, id);
     }
+    closeOverflow(t.steps, t.win, t.open, step.id);
   }
   redrawTranscript(ctx);
   if (at >= 0) st.bodyEl.querySelector(`[data-step="${CSS.escape(id)}"]`)?.scrollIntoView?.({ block: 'start' });
@@ -1333,8 +1334,11 @@ function handleStepClick(ctx, target) {
     const step = tool.length > 0 ? t.steps.find((s) => s.id === tool.join('|')) : null;
     if (step) step.win = moveWindow(step.win, step.inner.length, move, MAX_INNER_STEPS);
     else t.win = moveWindow(t.win, t.steps.length, move);
+    closeOverflow(t.steps, t.win, t.open, step?.id);
+  } else if (data.stepToggle) {
+    flip(t.open, data.stepToggle);
+    closeOverflow(t.steps, t.win, t.open, data.stepToggle);
   }
-  else if (data.stepToggle) flip(t.open, data.stepToggle);
   else if (data.stepFull) t.full.add(data.stepFull);
   else if (data.stepDetails) {
     st.selectedSpanId = data.stepDetails;

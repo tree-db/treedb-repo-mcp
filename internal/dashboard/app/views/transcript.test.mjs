@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { diffLineKind, looksLikeDiff, plainText, renderInline, renderRich, safeLink } from './rich-text.js';
 import { flattenSpanTree } from './trace-rows.js';
-import { MAX_INNER_STEPS, firstWindow, missingText, moveWindow, shownSteps, stepParts, stepText, transcriptSteps, withMergedText } from './transcript.js';
+import { MAX_INNER_STEPS, closeOverflow, firstWindow, missingText, moveWindow, shownSteps, stepParts, stepText, transcriptSteps, withMergedText } from './transcript.js';
 
 // Builds plain objects, so a test sees exactly which elements and attributes are made.
 const el = (tag, attrs, ...children) => ({ tag, attrs: attrs || {}, children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) });
@@ -101,16 +101,35 @@ test('a long subagent call is paged like the transcript itself', () => {
   assert.equal(steps[0].win.end, 1000, 'every step can be reached');
 });
 
-test('paging covers every step and never draws more than 200', () => {
+test('opening many tool calls keeps the page within 200 steps', () => {
+  const list = [];
+  for (let c = 0; c < 20; c += 1) {
+    const at = list.length;
+    list.push({ id: `t${c}`, span: { op_name: 'execute_tool' }, parent: -1, index: at, end: at + 21, label: '' });
+    for (let i = 1; i <= 20; i += 1) list.push({ id: `t${c}-${i}`, span: { op_name: 'chat' }, parent: at, index: at + i, end: at + i + 1, label: '' });
+  }
+  const { steps } = transcriptSteps(list);
+  assert.equal(steps.length, 20, 'a tool call without a name is still a tool call');
+  const win = { start: 0, end: 20 };
+  const open = new Set(['t3|0']); // an opened prompt is not a tool call
+  for (const step of steps) {
+    open.add(step.id);
+    closeOverflow(steps, win, open, step.id);
+    assert.ok(open.has(step.id) && shownSteps(steps, win, open).length <= 200);
+  }
+  assert.deepEqual([...open], ['t3|0', ...steps.slice(-9).map((s) => s.id)], 'the calls opened first are closed');
+});
+
+test('paging covers every step and leaves room for an open tool call', () => {
   let win = moveWindow({ start: 0, end: 0 }, 1000, 'first');
   assert.deepEqual(win, { start: 0, end: 20 });
   for (let i = 0; i < 60; i += 1) {
     const next = moveWindow(win, 1000, 'later');
-    assert.ok(next.start <= win.end && next.end - next.start <= 200);
+    assert.ok(next.start <= win.end && next.end - next.start <= 140);
     win = next;
   }
-  assert.deepEqual(win, { start: 800, end: 1000 });
-  assert.deepEqual(moveWindow(win, 1000, 'earlier'), { start: 780, end: 980 });
+  assert.deepEqual(win, { start: 860, end: 1000 });
+  assert.deepEqual(moveWindow(win, 1000, 'earlier'), { start: 840, end: 980 });
   assert.deepEqual(moveWindow(win, 1000, 'last'), { start: 980, end: 1000 });
   assert.deepEqual(moveWindow({ start: 0, end: 5 }, 5, 'later'), { start: 0, end: 5 });
 });
@@ -118,6 +137,7 @@ test('paging covers every step and never draws more than 200', () => {
 test('a step shows only text the client sent, and says when there is none', () => {
   assert.deepEqual(stepParts('tool', { output_text: 'claude_code.tool_result' }), []);
   assert.deepEqual(stepParts('agent', { input_text: 'in', output_text: 'out' }).map((p) => p.as), ['closed', 'rich']);
+  assert.deepEqual(stepParts('agent', { client: 'pi', input_text: 'in', output_text: 'out' }).map((p) => [p.label, p.as]), [['User', 'rich'], ['', 'rich']]);
   assert.deepEqual(stepParts('tool', { tool_args_json: '{}', tool_result_text: 'r', output_text: 'r', error_message: 'e' }).map((p) => p.label), ['Arguments', 'Result', 'Error']);
   assert.match(missingText('user', { client: 'claude-code' }), /OTEL_LOG_USER_PROMPTS=1/);
   assert.match(missingText('agent', { client: 'agy' }), /No reply text/);

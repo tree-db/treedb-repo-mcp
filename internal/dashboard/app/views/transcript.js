@@ -7,15 +7,16 @@ import { fmtCost, costTitle, prettyPayload } from './telemetry-format.js';
 import { looksLikeDiff, plainText, renderDiff, renderRich } from './rich-text.js';
 
 export const STEP_PAGE = 20;
-const MAX_STEPS = 200; // drawn at once
+const MAX_STEPS = 200; // drawn at once, with those inside opened tool calls
 export const MAX_INNER_STEPS = 60; // drawn at once inside one tool call
+const MAX_OUTER_STEPS = MAX_STEPS - MAX_INNER_STEPS; // so that one call can always be open
 const CLIP = 6000;
 
 const ROLE_NAMES = { user: 'User', agent: 'Agent', tool: 'Tool', result: 'Tool output', system: 'System', error: 'Error' };
 
 // Which part of a conversation a span is, or '' for client internals.
 export function stepRole({ span, label }) {
-  if (span.tool_name) return 'tool';
+  if (span.tool_name || span.op_name === 'execute_tool') return 'tool';
   if (span.op_name === 'user_input' || label === 'user_prompt') return 'user';
   if (span.op_name === 'chat') return 'agent';
   if (span.op_name === 'generic') return 'result'; // agy does not say which call it answers
@@ -52,7 +53,7 @@ export function firstWindow(steps, id) {
   return { start: at, end: Math.min(steps.length, at + STEP_PAGE) };
 }
 
-export function moveWindow({ start, end }, count, move, max = MAX_STEPS) {
+export function moveWindow({ start, end }, count, move, max = MAX_OUTER_STEPS) {
   if (move === 'first') return { start: 0, end: Math.min(count, STEP_PAGE) };
   if (move === 'last') return { start: Math.max(0, count - STEP_PAGE), end: count };
   if (move === 'earlier') {
@@ -66,6 +67,16 @@ export function moveWindow({ start, end }, count, move, max = MAX_STEPS) {
 // Steps on screen, with those inside opened tools.
 export function shownSteps(steps, win, open) {
   return steps.slice(win.start, win.end).flatMap((s) => (open.has(s.id) ? [s, ...s.inner.slice(s.win.start, s.win.end)] : [s]));
+}
+
+// Close the tool calls that were opened first until the page is within its limit.
+// keep is the call the reader is using now.
+export function closeOverflow(steps, win, open, keep = '') {
+  const calls = new Set(steps.slice(win.start, win.end).filter((s) => s.inner.length > 0).map((s) => s.id));
+  for (const id of [...open]) {
+    if (shownSteps(steps, win, open).length <= MAX_STEPS) return;
+    if (id !== keep && calls.has(id)) open.delete(id);
+  }
 }
 
 // Claude Code repeats its event name as the text of the event. That is not content.
@@ -91,8 +102,10 @@ export function stepParts(role, span) {
     add('Result', content(span.tool_result_text), 'output');
   } else {
     const input = content(span.input_text);
-    // A model call often repeats its whole prompt, so that part starts closed.
-    if (role === 'agent') add('Prompt sent to the model', input, 'closed');
+    // Pi sends the user's message with the first reply to it. Other clients send all
+    // that the model was given, often the whole conversation, so that starts closed.
+    if (role === 'agent' && span.client === 'pi') add('User', input, 'rich');
+    else if (role === 'agent') add('Prompt sent to the model', input, 'closed');
     else add('', input, 'rich');
   }
   if (!parts.some((p) => p.label === 'Result')) add('', content(span.output_text), role === 'agent' || role === 'user' ? 'rich' : 'output');
