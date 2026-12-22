@@ -55,7 +55,8 @@ func compareTotalsKeys(a, b totalsKey) int {
 	)
 }
 
-// aclSetKey joins the normalized, sorted, distinct groups with a zero byte.
+// aclSetKey joins the normalized, sorted, distinct groups. Each has its length in
+// front, because a name can hold any byte. splitACLSet is the reverse.
 func aclSetKey(groups []string) string {
 	if len(groups) == 0 {
 		return ""
@@ -67,7 +68,19 @@ func aclSetKey(groups []string) string {
 		}
 	}
 	slices.Sort(set)
-	return strings.Join(slices.Compact(set), "\x00")
+	var key []byte
+	for _, g := range slices.Compact(set) {
+		key = append(binary.AppendUvarint(key, uint64(len(g))), g...)
+	}
+	return string(key)
+}
+
+func splitACLSet(key string) (groups []string, ok bool) {
+	r := &totalsReader{b: []byte(key)}
+	for len(r.b) > 0 {
+		groups = append(groups, string(r.take(r.uint())))
+	}
+	return groups, !r.failed
 }
 
 // totalsSums are the values of a row that can be added up.
@@ -377,8 +390,9 @@ func decodeTotalsBlock(raw []byte, startNs, untilNs int64) (*totalsBlock, error)
 	}
 	aclSets := make([][]string, len(lists[5]))
 	for i, set := range lists[5] {
-		if set != "" {
-			aclSets[i] = strings.Split(set, "\x00")
+		var ok bool
+		if aclSets[i], ok = splitACLSet(set); !ok {
+			return nil, errTotalsBlock
 		}
 	}
 

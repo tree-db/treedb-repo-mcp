@@ -453,7 +453,7 @@ func TestTotals_UnreadableDocuments(t *testing.T) {
 func TestTotals_ACLScopes(t *testing.T) {
 	now := time.Now()
 	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
-	groups := [][]string{{"a"}, {"A ", "b"}, {"b", "a", "a"}, nil, {"c"}}
+	groups := [][]string{{"a"}, {"A ", "b"}, {"b", "a", "a"}, nil, {"c"}, {"a\x00c"}}
 	for i, g := range groups {
 		mustWrite(t, ts, SpanRecord{TraceID: "t", SpanID: strconv.Itoa(i), ACLGroups: g, StartNs: now.Add(-3 * time.Hour).UnixNano()})
 	}
@@ -461,7 +461,7 @@ func TestTotals_ACLScopes(t *testing.T) {
 	for _, tc := range []struct {
 		groups []string
 		want   int
-	}{{[]string{"a", "b"}, 3}, {[]string{"a"}, 3}, {[]string{"b"}, 2}, {[]string{"c"}, 1}, {[]string{"d"}, 0}, {nil, 5}} {
+	}{{[]string{"a", "b"}, 3}, {[]string{"a"}, 3}, {[]string{"b"}, 2}, {[]string{"c"}, 1}, {[]string{"d"}, 0}, {[]string{"a\x00c"}, 1}, {nil, 6}} {
 		got := hourlyRollups(t, ts, RollupQuery{Window: 24 * time.Hour, AlignHour: true, Scope: &SecurityContext{ACLGroups: tc.groups}})
 		if got.TotalSpans != tc.want || got.DocFetches != 0 {
 			t.Fatalf("groups %v: spans=%d reads=%d, want %d and 0", tc.groups, got.TotalSpans, got.DocFetches, tc.want)

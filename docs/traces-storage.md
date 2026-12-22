@@ -72,7 +72,7 @@ A marker or block that cannot be read counts as missing: queries read the spans 
 `data` is base64. Integers are unsigned varints unless noted:
 
 1. The version, one byte.
-2. Seven string lists, each a count and then length and bytes: tenant, repo, client, model, agent, ACL set, error type. An ACL set is the sorted, distinct, lower-case group list joined with a zero byte.
+2. Seven string lists, each a count and then length and bytes: tenant, repo, client, model, agent, ACL set, error type. An ACL set is the sorted, distinct, lower-case group list, each group with its length in front.
 3. The row count, then for each row: six list positions; spans, error spans, latency samples and spans with an estimated cost; input, output, reasoning, cache read and cache create tokens as signed varints; the cost as a little-endian 64-bit float; the latency histogram as a count and pairs of bucket gap and span count; the distinct traces as a count and 8-byte `xxh3` hashes.
 4. The error row count, then for each: row position, error type position, 8-byte error group hash, count, and newest start within the hour. An hour keeps its 1,000 newest groups. Later ones have hash 0 and are returned as `other`.
 
