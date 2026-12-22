@@ -222,7 +222,7 @@ globalThis.document = {
 };
 
 const components = await import('../components.js');
-const { default: telemetryView, fmtCost } = await import('./telemetry.js');
+const { default: telemetryView, fmtCost, summarizeCall } = await import('./telemetry.js');
 
 function makeCtx(overrides = {}) {
   const root = document.createElement('div');
@@ -1203,4 +1203,42 @@ test('Traces tab says when totals or the list are partial', async () => {
 
   const complete = await render({ rollTruncated: false, listTruncated: false });
   assert.equal(complete.note, '');
+});
+
+test('summarizeCall gives one short line and never throws', () => {
+  const q = (o, extra) => summarizeCall({ query_preview: JSON.stringify(o), ...extra });
+  assert.equal(q({ repo: 'example/engine', query: 'leaf  page\ncache', top_k: 5 }), 'leaf page cache');
+  assert.equal(q({ repo: 'example/engine', names: ['Open', 'Close'] }), 'Open, Close');
+  assert.equal(q({ paths: [{ path: 'a.go', start_line: 1 }, 'b.go'] }), 'a.go, b.go');
+  assert.equal(q({ query: '', repo: 'example/engine' }), 'example/engine');
+  assert.equal(q({ limit: 5 }), '{"limit":5}');
+
+  const cut = '{"repo":"example/engine","query":"leaf pa';
+  assert.equal(summarizeCall({ query_preview: cut }), cut);
+  assert.equal(summarizeCall({ query_preview: cut, args_sanitized: '{"query":"leaf page"}' }), 'leaf page');
+
+  assert.equal(q({ query: 'x' }, { is_error: true, error_msg: 'deadline exceeded' }), 'deadline exceeded · x');
+  assert.equal(summarizeCall({ is_error: true, error_msg: 'boom' }), 'boom');
+  for (const empty of [{}, null, { query_preview: '  ' }, { query_preview: 'null' }.missing]) {
+    assert.equal(summarizeCall(empty), '—');
+  }
+  const long = summarizeCall({ query_preview: 'word '.repeat(80) });
+  assert.ok(long.length <= 120 && long.endsWith('…'), long);
+});
+
+test('Call Log rows show the summary, and Inspect keeps the full text', async () => {
+  const preview = JSON.stringify({ repo: 'example/engine', query: 'leaf page', response_mode: 'passage' });
+  const { ctx } = makeCtx({
+    state: { subview: 'calls' },
+    responder: (path) => (path.startsWith('/api/events') ? { events: [{ id: 'e1', tool: 'search_code', query_preview: preview }] } : {}),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  const cell = ctx.root.querySelector('.query-preview-text');
+  assert.equal(cell.textContent, 'leaf page');
+  assert.equal(cell.getAttribute('title'), preview);
+  assert.equal(ctx.root.querySelector('.call-inspector-box'), null);
+  ctx.root.querySelector('[data-toggle-event="e1"]').click();
+  assert.match(ctx.root.querySelector('.call-inspector-box').textContent, /response_mode/);
+  telemetryView.unmount(ctx);
 });
