@@ -831,6 +831,97 @@ func TestTraceStore_CloseReportsDrainFlushTimeoutFailures(t *testing.T) {
 	}
 }
 
+func TestTraceStore_AutoFlushDuringPausedSyncDoesNotBlockWriteSem(t *testing.T) {
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{
+		AutoFlushBytes: 128,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	// Hold syncSem to simulate an in-flight Prune syncDurable checkpoint.
+	if err := ts.lockSync(context.Background()); err != nil {
+		t.Fatalf("lockSync: %v", err)
+	}
+	defer ts.unlockSync()
+
+	// Start a WriteSpans that crosses AutoFlushBytes and therefore blocks on
+	// syncSem after releasing writeSem.
+	autoFlushDone := make(chan error, 1)
+	go func() {
+		wCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, wErr := ts.WriteSpans(wCtx, []SpanRecord{{
+			TraceID:   "autoflush-tr",
+			SpanID:    "autoflush-sp",
+			StartNs:   time.Now().UTC().UnixNano(),
+			InputText: strings.Repeat("a", 256),
+		}})
+		autoFlushDone <- wErr
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+
+	// A concurrent writer whose context expires quickly must still acquire
+	// writeSem immediately (not stall behind the autoflush waiting on syncSem).
+	smallCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := ts.lockWrite(smallCtx); err != nil {
+		t.Fatalf("writeSem remained blocked while autoflush waited on syncSem: %v", err)
+	}
+	ts.unlockWrite()
+
+	// Verify the autoflush writer honors its context deadline on syncSem.
+	if err := <-autoFlushDone; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("autoflush WriteSpans err = %v, want context.DeadlineExceeded", err)
+	}
+	if ts.unflushedBytes.Load() == 0 {
+		t.Fatal("expected unflushedBytes preserved when autoflush timed out")
+	}
+}
+
+func TestTraceStore_CloseAbortsWorkerBlockedOnAutoFlushSync(t *testing.T) {
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{
+		AutoFlushBytes: 64,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	ts.asyncShutdownTimeout = 80 * time.Millisecond
+	ts.asyncFlushTimeout = 5 * time.Second
+
+	if err := ts.lockSync(context.Background()); err != nil {
+		t.Fatalf("lockSync: %v", err)
+	}
+	if _, _, err := ts.EnqueueAsync([]SpanRecord{{
+		TraceID:   "af-close-tr",
+		SpanID:    "af-close-sp",
+		StartNs:   time.Now().UTC().UnixNano(),
+		InputText: strings.Repeat("b", 128),
+	}}); err != nil {
+		ts.unlockSync()
+		t.Fatalf("EnqueueAsync: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	// Release syncSem shortly after Close begins so Close can serialize teardown
+	// with the aborted autoflush worker and finish cleanly well under 2s.
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		ts.unlockSync()
+	}()
+
+	start := time.Now()
+	closeErr := ts.Close()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Close blocked for %v while worker waited on autoflush syncSem", elapsed)
+	}
+	if !errors.Is(closeErr, context.DeadlineExceeded) {
+		t.Fatalf("Close err = %v, want context.DeadlineExceeded", closeErr)
+	}
+}
+
 func TestTraceStore_CompactStorageOptionsAllowsCoalesceAndSmallLaneConsolidation(t *testing.T) {
 	opts := traceStoreCompactStorageOptions()
 	if opts.Mode != backenddb.CompactStorageFull {

@@ -95,6 +95,7 @@ type Server struct {
 	prGate              *coord.PRGateWatcher
 	traceStore          atomic.Pointer[traces.TraceStore]
 	traceIdentDropped   atomic.Int64
+	traceQueueDropped   atomic.Int64
 	ctrl                SyncController
 	multiMode           bool
 	memoryOnly          bool
@@ -1061,7 +1062,7 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 			}
 			return
 		}
-		_, _, _ = ts.EnqueueAsync([]traces.SpanRecord{{
+		_, dropped, enqErr := ts.EnqueueAsync([]traces.SpanRecord{{
 			TraceID:        strings.Clone(reqMeta.TraceID),
 			SpanID:         spanID,
 			ParentSpanID:   strings.Clone(reqMeta.ParentSpanID),
@@ -1081,6 +1082,14 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 			ToolResultText: boundUTF8BytesClone(telemetry.SanitizeTextPreview(respText, 4096), 4096),
 			ErrorMessage:   boundedSpanErrorPreview(errMsg, 4096),
 		}})
+		if dropped > 0 || enqErr != nil {
+			total := s.traceQueueDropped.Add(int64(max(dropped, 1)))
+			if total == 1 || total%100 == 0 {
+				if s.slowLogf != nil {
+					s.slowLogf("[traces] dropped MCP span(s) on enqueue (total=%d dropped=%d err=%v tool=%q)", total, dropped, enqErr, name)
+				}
+			}
+		}
 	}
 }
 

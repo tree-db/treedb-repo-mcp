@@ -45,7 +45,7 @@ type TraceStore struct {
 	writeWaiters atomic.Int64  // count of callers blocked waiting on writeSem (signals Prune to yield)
 	encMu        sync.Mutex    // serializes reusable TemplateV1Encoder + batch insert
 	compactMu    sync.Mutex    // serializes explicit CompactIfNeeded / CompactColumnParts / MaintainTextIndexes
-	syncMu       sync.Mutex    // serializes FlushAll + Checkpoint
+	syncSem      chan struct{} // 1-buffered semaphore serializing FlushAll + Checkpoint (context-cancellable)
 	closed       bool
 
 	asyncQueueMu         sync.Mutex
@@ -57,7 +57,7 @@ type TraceStore struct {
 	asyncShutdownTimeout time.Duration // 0 defaults to 5s
 
 	tmplEnc             collections.TemplateV1Encoder
-	unflushedBytes      int64
+	unflushedBytes      atomic.Int64
 	leafPackUnsupported atomic.Bool
 	pruneMutationGen    atomic.Uint64
 	pruneSyncedGen      atomic.Uint64
@@ -104,6 +104,7 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 		closeDB:  closeFn,
 		manager:  mgr,
 		writeSem: make(chan struct{}, 1),
+		syncSem:  make(chan struct{}, 1),
 	}
 	if err := ts.ensureCollections(); err != nil {
 		_ = ts.Close()
@@ -567,6 +568,46 @@ func (s *TraceStore) unlockWrite() {
 	<-s.writeSem
 }
 
+func (s *TraceStore) lockSync(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case s.syncSem <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case s.syncSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *TraceStore) unlockSync() {
+	<-s.syncSem
+}
+
+func (s *TraceStore) subtractUnflushedBytes(flushed int64) {
+	if flushed <= 0 {
+		return
+	}
+	for {
+		cur := s.unflushedBytes.Load()
+		next := cur - flushed
+		if next < 0 {
+			next = 0
+		}
+		if s.unflushedBytes.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
 const (
 	defaultAsyncQueueBatchSize     = 64
 	defaultAsyncQueueFlushInterval = 50 * time.Millisecond
@@ -745,13 +786,13 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	if err := s.lockWrite(ctx); err != nil {
 		return res, err
 	}
-	defer s.unlockWrite()
 
 	const maxWriteAttempts = 16
 	writeCtx := s.rlsWriteContext(ctx, spans)
 	var err error
 	for attempt := 0; attempt < maxWriteAttempts; attempt++ {
 		if cErr := ctx.Err(); cErr != nil {
+			s.unlockWrite()
 			return res, cErr
 		}
 		err = s.insertBatchEncoded(writeCtx, ids, rawJSONDocs)
@@ -764,7 +805,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		// Self-heal a poisoned buffered write domain or transient root-publish
 		// conflict (e.g. after compaction or concurrent root advance) by
 		// reopening the collection handle on current catalog roots under
-		// exclusive writeMu and retrying with bounded jittered backoff.
+		// exclusive writeSem and retrying with bounded jittered backoff.
 		if s.manager != nil {
 			if reopened, rErr := s.manager.OpenCollection(ColSpans); rErr == nil && reopened != nil {
 				s.applyEngineRLSPolicy(reopened)
@@ -774,23 +815,29 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		backoff := writeSpanRetryBackoff(attempt)
 		select {
 		case <-ctx.Done():
+			s.unlockWrite()
 			return res, ctx.Err()
 		case <-time.After(backoff):
 		}
 	}
 	if err != nil {
+		s.unlockWrite()
 		return res, err
 	}
 	var batchBytes int64
 	for _, raw := range rawJSONDocs {
 		batchBytes += int64(len(raw))
 	}
-	s.unflushedBytes += batchBytes
-	if s.opts.AutoFlushBytes > 0 && s.unflushedBytes >= s.opts.AutoFlushBytes {
-		if flushErr := s.syncDurable(); flushErr != nil {
+	totalUnflushed := s.unflushedBytes.Add(batchBytes)
+	needAutoFlush := s.opts.AutoFlushBytes > 0 && totalUnflushed >= s.opts.AutoFlushBytes
+	// Release writeSem before waiting on syncSem/checkpoint so a concurrent
+	// prune sync cannot stall unrelated foreground writers behind autoflush.
+	s.unlockWrite()
+	if needAutoFlush {
+		if flushErr := s.syncDurableContext(ctx); flushErr != nil {
 			return res, flushErr
 		}
-		s.unflushedBytes = 0
+		s.subtractUnflushedBytes(totalUnflushed)
 	}
 	res.Accepted = len(ids)
 	return res, nil
@@ -1026,11 +1073,20 @@ func (s *TraceStore) SyncDurable() error {
 }
 
 func (s *TraceStore) syncDurable() error {
+	return s.syncDurableContext(context.Background())
+}
+
+func (s *TraceStore) syncDurableContext(ctx context.Context) error {
 	if s.closed {
 		return nil
 	}
-	s.syncMu.Lock()
-	defer s.syncMu.Unlock()
+	if err := s.lockSync(ctx); err != nil {
+		return err
+	}
+	defer s.unlockSync()
+	if s.closed {
+		return nil
+	}
 	mutGen := s.pruneMutationGen.Load()
 	if s.syncDurableHook != nil {
 		if err := s.syncDurableHook(); err != nil {
@@ -1189,7 +1245,7 @@ func (s *TraceStore) Close() error {
 	}
 	s.closed = true
 	if s.manager != nil {
-		s.syncMu.Lock()
+		_ = s.lockSync(context.Background())
 		if err := s.flushAllWithRetry(); err != nil {
 			errs = append(errs, err)
 		}
@@ -1198,7 +1254,7 @@ func (s *TraceStore) Close() error {
 				errs = append(errs, err)
 			}
 		}
-		s.syncMu.Unlock()
+		s.unlockSync()
 		if err := s.manager.Close(); err != nil {
 			errs = append(errs, err)
 		}
