@@ -63,6 +63,17 @@ export function previousPeriod(rollups) {
   return { since: new Date(2 * from - to).toISOString(), until: new Date(from - 1).toISOString() };
 }
 
+// The 30 days before a period, to see whether recording had started by then.
+export function beforePeriod({ since }) {
+  const from = Date.parse(since);
+  return { since: new Date(from - 30 * DAY).toISOString(), until: new Date(from - 1).toISOString() };
+}
+
+// Totals are compared only with a period that was recorded from its start.
+export function comparable(previous, earlier) {
+  return previous?.complete && earlier?.total_spans > 0 ? previous : null;
+}
+
 // Cost of each group, largest first. Groups without a cost are left out.
 export function costRows(series) {
   const all = (series || []).map((s) => ({
@@ -85,7 +96,7 @@ export function costRows(series) {
 // Error groups that the period before did not have. previous is null when it is
 // not known, and then nothing can be called new.
 export function newErrors(current, previous) {
-  if (!previous?.complete) return [];
+  if (!previous?.complete || !(previous.total_spans > 0)) return [];
   const before = previous.top_errors || [];
   const known = new Set(before.map((g) => g.fingerprint));
   const certain = before.length < MAX_ERROR_GROUPS; // a full list may leave some out
@@ -180,7 +191,7 @@ function showMessage(node) {
 
 function drawDelta(card, period, current, previous) {
   const now = card.m.total(current);
-  const diff = previous?.complete && now !== null ? change(now, card.m.total(previous)) : null;
+  const diff = previous && now !== null ? change(now, card.m.total(previous)) : null;
   card.delta.textContent = diff ? `${diff.text} from the previous ${period.name}` : '';
   card.delta.classList.toggle('is-worse', card.m.id === 'errors' && diff?.direction === 'up');
 }
@@ -272,16 +283,17 @@ async function refresh(ctx, signal) {
   }
 
   const before = previousPeriod(current);
-  let previous = null;
+  let previous = null; // the page is useful without a comparison
+  let earlier = null;
   if (before) {
-    try {
-      previous = await api.get(tracePath('/api/traces/rollups', state, before), { signal });
-    } catch {
-      previous = null; // the page is useful without a comparison
-    }
+    const past = await api.batch([
+      { id: 'previous', path: tracePath('/api/traces/rollups', state, before) },
+      { id: 'earlier', path: tracePath('/api/traces/rollups', state, beforePeriod(before)) },
+    ], { signal });
     if (signal?.aborted || !view) return;
+    [previous, earlier] = ['previous', 'earlier'].map((id) => (isSubOK(past.results[id]) ? past.results[id].body : null));
   }
-  for (const card of view.cards) drawDelta(card, period, current, previous);
+  for (const card of view.cards) drawDelta(card, period, current, comparable(previous, earlier));
   const items = attentionItems({ agents: ok('agents')?.agents, alerts: ok('overview')?.storage_alerts, errors: newErrors(current, previous) });
   replaceIfNew(view.attention, [state.repo, state.window, items], () => attentionList(ctx, items));
   view.scope = scope;

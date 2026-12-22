@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { axisMax, change, fillSteps, runs } from './chart.js';
-import { attentionItems, costRows, MEASURES, newErrors, periodFor, previousPeriod } from './home.js';
+import { attentionItems, beforePeriod, comparable, costRows, MEASURES, newErrors, periodFor, previousPeriod } from './home.js';
 
 const H = 3_600_000;
 const at = (hour) => new Date(hour * H).toISOString();
@@ -55,6 +55,12 @@ test('changes are compared with a complete period of the same length', () => {
   assert.deepEqual(previousPeriod({ complete: true, covered_from: at(100), covered_to: at(124) }), { since: at(76), until: new Date(100 * H - 1).toISOString() });
   assert.equal(previousPeriod({ complete: false, covered_from: at(100), covered_to: at(124) }), null);
   assert.equal(previousPeriod({ complete: true }), null);
+  assert.deepEqual(beforePeriod({ since: at(1000) }), { since: at(280), until: new Date(1000 * H - 1).toISOString() });
+  const previous = { complete: true, total_spans: 5 };
+  assert.equal(comparable(previous, { total_spans: 1 }), previous);
+  assert.equal(comparable(previous, { total_spans: 0 }), null, 'recording started during that period');
+  assert.equal(comparable(previous, null), null);
+  assert.equal(comparable({ ...previous, complete: false }, { total_spans: 1 }), null);
 });
 
 test('short and unlimited windows use the nearest period and say so', () => {
@@ -75,11 +81,12 @@ test('cost rows are ranked, and small groups are added up', () => {
 
 test('an error is new only when the period before is known not to have it', () => {
   const now = { top_errors: [{ fingerprint: 'a', count: 1 }, { fingerprint: 'b', count: 2 }, { fingerprint: 'other', count: 9 }] };
-  const before = { complete: true, top_errors: [{ fingerprint: 'a' }] };
+  const before = { complete: true, total_spans: 5, top_errors: [{ fingerprint: 'a' }] };
   assert.deepEqual(newErrors(now, before).map((g) => [g.fingerprint, g.certain]), [['b', true]]);
   assert.deepEqual(newErrors(now, null), []);
+  assert.deepEqual(newErrors(now, { complete: true, total_spans: 0 }), [], 'nothing was recorded before');
   assert.deepEqual(newErrors(now, { ...before, complete: false }), []);
-  const full = { complete: true, top_errors: Array.from({ length: 10 }, (_, i) => ({ fingerprint: `x${i}` })) };
+  const full = { complete: true, total_spans: 5, top_errors: Array.from({ length: 10 }, (_, i) => ({ fingerprint: `x${i}` })) };
   assert.equal(newErrors(now, full)[0].certain, false);
 });
 
