@@ -325,23 +325,29 @@ func parseDocRLSFields(doc []byte, tenantField, repoField, namespaceField string
 	var f docRLSFields
 	var scratch []byte
 	err := jsoncodec.DecodeObjectStrict(doc, func(key, value []byte, dt jsonparser.ValueType) error {
-		if dt != jsonparser.String {
-			return nil
-		}
 		switch string(key) {
 		case tenantField:
+			if dt != jsonparser.String {
+				return fmt.Errorf("RLS field %q must be a string", tenantField)
+			}
 			v, err := jsoncodec.String(value, dt, &scratch)
 			if err != nil {
 				return err
 			}
 			f.tenantID = v
 		case repoField:
+			if dt != jsonparser.String {
+				return fmt.Errorf("RLS field %q must be a string", repoField)
+			}
 			v, err := jsoncodec.String(value, dt, &scratch)
 			if err != nil {
 				return err
 			}
 			f.repo = v
 		case namespaceField:
+			if dt != jsonparser.String {
+				return fmt.Errorf("RLS field %q must be a string", namespaceField)
+			}
 			v, err := jsoncodec.String(value, dt, &scratch)
 			if err != nil {
 				return err
