@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1090,8 +1091,12 @@ func rollupBothPaths(t *testing.T, opts TraceStoreOptions, spans []SpanRecord, s
 	if row.ColumnarAggUsed || !col.ColumnarAggUsed {
 		t.Fatalf("unexpected paths: row=%q col=%q", row.ExecutionPath, col.ExecutionPath)
 	}
-	if col.DocFetches > col.ErrorSpans {
-		t.Fatalf("columnar DocFetches=%d, want <= %d matching error spans", col.DocFetches, col.ErrorSpans)
+	maxReads := col.ErrorSpans
+	if opts.PayloadCipher != nil {
+		maxReads += min(len(col.TopErrors), maxTopErrorGroups) // one more per returned encrypted group
+	}
+	if col.DocFetches > maxReads {
+		t.Fatalf("columnar DocFetches=%d, want <= %d", col.DocFetches, maxReads)
 	}
 	assertRollupParity(t, "columnar vs row scan", col, row)
 	return col
@@ -1401,6 +1406,134 @@ func TestRollups_EncryptedSampleFailures(t *testing.T) {
 	}
 }
 
+// Ciphertext cannot be clipped, so none may be kept while grouping.
+func TestErrorGrouper_KeepsNoCiphertext(t *testing.T) {
+	const types, size = 500, 256 << 10
+	heap := func() uint64 {
+		var ms runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&ms)
+		return ms.HeapAlloc
+	}
+	before := heap()
+	var g errorGrouper
+	for i := 0; i < types; i++ {
+		g.add(errorSpan{startNs: int64(i), traceID: "tr", spanID: fmt.Sprint(i), errorType: fmt.Sprintf("type-%d", i)},
+			strings.Repeat(string(rune('a'+i%26)), size), "aead")
+	}
+	if after := heap(); after > before+(8<<20) {
+		t.Fatalf("heap grew by %d MiB after %d ciphertexts of %d KiB", (after-before)>>20, types, size>>10)
+	}
+	if len(g.samples) != 0 || len(g.spans) != types {
+		t.Fatalf("samples=%d spans=%d, want 0 and %d", len(g.samples), len(g.spans), types)
+	}
+}
+
+func TestRollups_ManyEncryptedTypesReadOnlyReturnedSamples(t *testing.T) {
+	const types = maxDistinctErrorGroups + 100
+	spans := make([]SpanRecord, types)
+	for i := range spans {
+		spans[i] = rollupErrSpan(i, fmt.Sprintf("type-%04d", i), fmt.Sprintf("secret %d", i))
+	}
+	var decrypts atomic.Int64
+	got := rollupBothPaths(t, TraceStoreOptions{PayloadCipher: rollupCipher{xorQueryTestCipher{key: 0x5a}, &decrypts, nil}}, spans, nil)
+	if len(got.TopErrors) != maxTopErrorGroups+1 || got.TopErrors[maxTopErrorGroups].Count != 100 {
+		t.Fatalf("TopErrors=%+v, want %d groups and 100 in other", got.TopErrors, maxTopErrorGroups)
+	}
+	for i, g := range got.TopErrors[:maxTopErrorGroups] {
+		if g.SampleMessage != fmt.Sprintf("secret %d", i) {
+			t.Fatalf("group %d = %+v, want its own decrypted sample", i, g)
+		}
+	}
+	if got.DocFetches != types+maxTopErrorGroups || decrypts.Load() != 2*maxTopErrorGroups {
+		t.Fatalf("columnar DocFetches=%d decrypts=%d, want %d and %d on two paths", got.DocFetches, decrypts.Load(), types+maxTopErrorGroups, 2*maxTopErrorGroups)
+	}
+}
+
+// The document of an encrypted sample may go away or change after grouping. The
+// group stays, without a sample, unless the scan holds a snapshot that has it.
+func TestRollups_EncryptedSampleDocChanges(t *testing.T) {
+	ctx := context.Background()
+	opts := TraceStoreOptions{
+		PayloadCipher: xorQueryTestCipher{key: 0x5a},
+		RawPayloadTTL: time.Hour,
+		MetadataTTL:   2 * time.Hour,
+	}
+	span := rollupErrSpan(1, "timeout", "zebrafish")
+	span.AgentID = "agent-1"
+	changes := map[string]func(*TraceStore) error{
+		"deleted": func(ts *TraceStore) error {
+			res, err := ts.Prune(ctx, rollupQualityBase.Add(3*time.Hour))
+			if err == nil && res.DeletedSpans != 1 {
+				err = fmt.Errorf("deleted %d spans, want 1", res.DeletedSpans)
+			}
+			return err
+		},
+		"stripped": func(ts *TraceStore) error {
+			res, err := ts.Prune(ctx, rollupQualityBase.Add(90*time.Minute))
+			if err == nil && res.StrippedPayloads != 1 {
+				err = fmt.Errorf("stripped %d spans, want 1", res.StrippedPayloads)
+			}
+			return err
+		},
+		"deleted and written again": func(ts *TraceStore) error {
+			if _, err := ts.Prune(ctx, rollupQualityBase.Add(3*time.Hour)); err != nil {
+				return err
+			}
+			sp := span
+			sp.ErrorMessage = "quokka"
+			_, err := ts.WriteSpans(ctx, []SpanRecord{sp})
+			return err
+		},
+	}
+	paths := []struct {
+		name            string
+		disableColumnar bool
+		agentID         string
+		want            string
+	}{
+		{"columnar", false, "", ""},
+		{"row scan by index", true, "agent-1", ""},
+		{"row scan in a snapshot", true, "", "zebrafish"},
+	}
+	for name, change := range changes {
+		for _, path := range paths {
+			t.Run(name+"/"+path.name, func(t *testing.T) {
+				o := opts
+				o.DisableColumnar = path.disableColumnar
+				ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "db"), o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ts.Close()
+				if _, err := ts.WriteSpans(ctx, []SpanRecord{span}); err != nil {
+					t.Fatal(err)
+				}
+				calls := 0
+				beforeEncryptedSampleRead = func() {
+					calls++
+					if err := change(ts); err != nil {
+						t.Errorf("change: %v", err)
+					}
+				}
+				defer func() { beforeEncryptedSampleRead = nil }()
+				q := rollupQualityQuery(!path.disableColumnar, nil)
+				q.AgentID = path.agentID
+				got, err := ts.ComputeRollups(ctx, q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if calls != 1 || got.ColumnarAggUsed == path.disableColumnar || got.DocFetches != 2 {
+					t.Fatalf("calls=%d path=%q DocFetches=%d, want 1 call and 2 reads", calls, got.ExecutionPath, got.DocFetches)
+				}
+				if len(got.TopErrors) != 1 || got.TopErrors[0].Count != 1 || got.TopErrors[0].SampleMessage != path.want {
+					t.Fatalf("TopErrors=%+v, want one timeout group with sample %q", got.TopErrors, path.want)
+				}
+			})
+		}
+	}
+}
+
 // Encrypted errors must not change the groups that plain errors of the same type get.
 func TestRollups_EncryptedAndPlainErrorsStayApart(t *testing.T) {
 	ctx := context.Background()
@@ -1518,12 +1651,12 @@ func TestErrorGrouper_ArrivalOrderDoesNotMatter(t *testing.T) {
 		var g errorGrouper
 		for _, i := range order {
 			sp := rollupErrSpan(i, "timeout", "failed "+letterWord(i*7%(2*maxDistinctErrorGroups)))
-			g.add(errorSpan{startNs: sp.StartNs, traceID: sp.TraceID, spanID: sp.SpanID, errorType: sp.ErrorType}, sp.ErrorMessage+fmt.Sprintf(" #%d", i), "", "")
+			g.add(errorSpan{startNs: sp.StartNs, traceID: sp.TraceID, spanID: sp.SpanID, errorType: sp.ErrorType}, sp.ErrorMessage+fmt.Sprintf(" #%d", i), "")
 		}
 		if len(g.samples) > maxDistinctErrorGroups {
 			t.Fatalf("kept %d samples, want at most %d", len(g.samples), maxDistinctErrorGroups)
 		}
-		out, err := g.groups(context.Background(), nil)
+		out, err := g.groups(nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -46,6 +46,10 @@ var defaultMaxScanSpans = DefaultMaxScanSpans
 // column scan and the error document reads. It is always nil in production.
 var beforeErrorDocReads func()
 
+// beforeEncryptedSampleRead is a package-internal test hook that runs before the
+// document of an encrypted group is read again. It is always nil in production.
+var beforeEncryptedSampleRead func()
+
 const (
 	// OtherErrorGroup is the error_type and fingerprint of the group that counts
 	// error spans beyond the maxDistinctErrorGroups distinct groups of a request.
@@ -250,6 +254,10 @@ type errorSpan struct {
 	spanID    string
 	errorType string
 	key       string // group key, see errorGrouper.add
+
+	// cipherHash identifies the ciphertext of an encrypted message, to notice a
+	// change before it is read again. It must not leave this package.
+	cipherHash uint64
 }
 
 // compareErrorSpans is the fixed order in which both execution paths group
@@ -262,14 +270,10 @@ func compareErrorSpans(a, b errorSpan) int {
 	)
 }
 
-// errorSample is the newest message seen for a group key. A plain text is already
-// clipped. An encrypted text is whole, because part of a ciphertext cannot be
-// decrypted; there is at most one per encrypted error type.
+// errorSample is the newest plain message seen for a group key, already clipped.
 type errorSample struct {
-	span      errorSpan
-	text      string
-	encrypted bool
-	tenantID  string
+	span errorSpan
+	text string
 }
 
 // errorGrouper turns error spans, added in any order, into top error groups.
@@ -285,17 +289,21 @@ type errorGrouper struct {
 //   - "msg:" + normalized message, for a plain message
 //   - "enc:" + error type, for an encrypted message
 //   - "type:" + error type, for an empty message or a redacted scope
-func (g *errorGrouper) add(sp errorSpan, message, encAlg, tenantID string) {
+//
+// Ciphertext is not kept: part of one cannot be decrypted, and whole ones are
+// large. groups reads it again for the groups it returns.
+func (g *errorGrouper) add(sp errorSpan, message, encAlg string) {
 	if sp.errorType = strings.TrimSpace(sp.errorType); sp.errorType == "" {
 		sp.errorType = "error"
 	}
-	encrypted := message != "" && encAlg != ""
 	sp.key = "type:" + sp.errorType
 	switch {
 	case g.redact:
 		message = ""
-	case encrypted:
+	case message != "" && encAlg != "":
 		sp.key = "enc:" + sp.errorType
+		sp.cipherHash = xxh3.HashString(message)
+		message = ""
 	default:
 		if norm := normalizeErrorMessage(message); norm != "" {
 			sp.key = "msg:" + norm
@@ -305,10 +313,7 @@ func (g *errorGrouper) add(sp errorSpan, message, encAlg, tenantID string) {
 	}
 	g.spans = append(g.spans, sp)
 	if message != "" {
-		if !encrypted {
-			message = clipSampleMessage(message)
-		}
-		g.keepSample(errorSample{span: sp, text: message, encrypted: encrypted, tenantID: tenantID})
+		g.keepSample(errorSample{span: sp, text: clipSampleMessage(message)})
 	}
 }
 
@@ -348,13 +353,13 @@ func (g *errorGrouper) keepSample(s errorSample) {
 
 // groups returns the maxTopErrorGroups largest groups. The first
 // maxDistinctErrorGroups distinct keys in the fixed order get a group; spans of
-// any later key are counted in one trailing OtherErrorGroup. Only the samples of
-// returned groups are decrypted.
-func (g *errorGrouper) groups(ctx context.Context, cipher PayloadCipher) ([]ErrorGroup, error) {
+// any later key are counted in one trailing OtherErrorGroup. encryptedSample is
+// called for the newest span of each returned encrypted group.
+func (g *errorGrouper) groups(encryptedSample func(errorSpan) (string, error)) ([]ErrorGroup, error) {
 	type groupAcc struct {
-		key   string
-		types map[string]int
-		out   ErrorGroup
+		newest errorSpan
+		types  map[string]int
+		out    ErrorGroup
 	}
 	slices.SortFunc(g.spans, compareErrorSpans)
 	byKey := make(map[string]*groupAcc)
@@ -369,8 +374,8 @@ func (g *errorGrouper) groups(ctx context.Context, cipher PayloadCipher) ([]Erro
 				continue
 			}
 			acc = &groupAcc{
-				key:   sp.key,
-				types: make(map[string]int, 1),
+				newest: *sp,
+				types:  make(map[string]int, 1),
 				out: ErrorGroup{
 					Fingerprint:   fmt.Sprintf("%016x", xxh3.HashString(sp.key)),
 					SampleTraceID: sp.traceID,
@@ -404,16 +409,12 @@ func (g *errorGrouper) groups(ctx context.Context, cipher PayloadCipher) ([]Erro
 
 	out := make([]ErrorGroup, 0, len(ranked)+1)
 	for _, acc := range ranked {
-		if s, ok := g.samples[acc.key]; ok {
-			switch {
-			case !s.encrypted:
-				acc.out.SampleMessage = s.text
-			case cipher != nil:
-				dec, err := decryptSpanField(ctx, cipher, s.tenantID, s.span.traceID, s.span.spanID, "error_message", s.text)
-				if err != nil {
-					return nil, err
-				}
-				acc.out.SampleMessage = clipSampleMessage(dec)
+		if !strings.HasPrefix(acc.newest.key, "enc:") {
+			acc.out.SampleMessage = g.samples[acc.newest.key].text
+		} else {
+			var err error
+			if acc.out.SampleMessage, err = encryptedSample(acc.newest); err != nil {
+				return nil, err
 			}
 		}
 		out = append(out, acc.out)
@@ -984,13 +985,27 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 		grouper := errorGrouper{redact: f.scope != nil && f.scope.redactPayloads}
 		if grouper.redact {
 			for _, sp := range errSpans {
-				grouper.add(sp, "", "", "")
+				grouper.add(sp, "", "")
 			}
-		} else if docFetches, err = readErrorMessages(rlsCtx, col, errSpans, &grouper); err != nil {
-			return res, false, err
-		}
-		if res.TopErrors, err = grouper.groups(ctx, s.opts.PayloadCipher); err != nil {
-			return res, false, err
+			if res.TopErrors, err = grouper.groups(nil); err != nil {
+				return res, false, err
+			}
+		} else {
+			reader, err := doccodec.NewReader(col)
+			if err != nil {
+				return res, false, err
+			}
+			defer reader.Close()
+			docs := errorDocReader{ctx: rlsCtx, reader: reader}
+			if err := docs.addMessages(errSpans, &grouper); err != nil {
+				return res, false, err
+			}
+			if res.TopErrors, err = grouper.groups(func(sp errorSpan) (string, error) {
+				return docs.encryptedSample(s.opts.PayloadCipher, sp)
+			}); err != nil {
+				return res, false, err
+			}
+			docFetches = docs.reads
 		}
 	}
 
@@ -1005,41 +1020,95 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 	return res, false, nil
 }
 
-// readErrorMessages adds each span to g with the message from its document,
-// newest first, and returns the number of documents read: at most one per span.
-func readErrorMessages(ctx context.Context, col *collections.Collection, spans []errorSpan, g *errorGrouper) (int, error) {
+// errorDocReader reads the documents of error spans and counts the reads.
+type errorDocReader struct {
+	ctx    context.Context // carries the RLS principal
+	reader *doccodec.Reader
+	view   *collections.CollectionReadView // snapshot of the scan, or nil to read the latest state
+	reads  int
+
+	key, rawBuf, scratch []byte
+}
+
+// read returns the stored error message of sp. found is false when the document
+// no longer exists.
+func (r *errorDocReader) read(sp errorSpan) (msg, encAlg, tenantID string, found bool, err error) {
+	if err := r.ctx.Err(); err != nil {
+		return "", "", "", false, err
+	}
+	r.key = appendSpanKey(r.key[:0], sp.traceID, sp.spanID)
+	r.reads++
+	var doc []byte
+	if r.view != nil {
+		r.rawBuf, _, found, err = r.view.GetIntoWithFormat(r.key, r.rawBuf[:0])
+		if err == nil && found {
+			doc, err = r.reader.JSON(r.rawBuf)
+		}
+	} else {
+		doc, r.rawBuf, found, err = r.reader.GetIntoJSONContext(r.ctx, r.key, r.rawBuf)
+	}
+	if err != nil || !found || len(doc) == 0 {
+		return "", "", "", false, err
+	}
+	msg, encAlg, tenantID, err = extractErrorMessageEncAlgAndTenant(doc, &r.scratch)
+	return msg, encAlg, tenantID, err == nil, err
+}
+
+// addMessages adds each span to g with the message from its document, newest first.
+func (r *errorDocReader) addMessages(spans []errorSpan, g *errorGrouper) error {
 	if beforeErrorDocReads != nil {
 		beforeErrorDocReads()
+	}
+	slices.SortFunc(spans, compareErrorSpans)
+	g.spans = make([]errorSpan, 0, len(spans))
+	for _, sp := range spans {
+		msg, encAlg, _, found, err := r.read(sp)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return errErrorDocMissing
+		}
+		g.add(sp, msg, encAlg)
+	}
+	return nil
+}
+
+// encryptedSample reads the document of sp again and decrypts its message. It
+// returns "" without a cipher, or when the document is gone or its message has
+// changed since it was grouped.
+func (r *errorDocReader) encryptedSample(cipher PayloadCipher, sp errorSpan) (string, error) {
+	if cipher == nil {
+		return "", nil
+	}
+	if beforeEncryptedSampleRead != nil {
+		beforeEncryptedSampleRead()
+	}
+	msg, encAlg, tenantID, found, err := r.read(sp)
+	if err != nil || !found || encAlg == "" || xxh3.HashString(msg) != sp.cipherHash {
+		return "", err
+	}
+	dec, err := decryptSpanField(r.ctx, cipher, tenantID, sp.traceID, sp.spanID, "error_message", msg)
+	if err != nil {
+		return "", err
+	}
+	return clipSampleMessage(dec), nil
+}
+
+// withErrorDocReader calls fn with a reader of the latest state.
+func (s *TraceStore) withErrorDocReader(ctx context.Context, scope *compiledScope, fn func(errorDocReader) (int, error)) (int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	col := s.spansCollection()
+	if s.closed || col == nil {
+		return 0, errors.New("traces: store is closed")
 	}
 	reader, err := doccodec.NewReader(col)
 	if err != nil {
 		return 0, err
 	}
 	defer reader.Close()
-
-	slices.SortFunc(spans, compareErrorSpans)
-	g.spans = make([]errorSpan, 0, len(spans))
-	var key, rawBuf, scratch []byte
-	for i, sp := range spans {
-		if err := ctx.Err(); err != nil {
-			return i, err
-		}
-		key = appendSpanKey(key[:0], sp.traceID, sp.spanID)
-		doc, buf, found, err := reader.GetIntoJSONContext(ctx, key, rawBuf)
-		rawBuf = buf
-		if err != nil {
-			return i + 1, err
-		}
-		if !found || len(doc) == 0 {
-			return i + 1, errErrorDocMissing
-		}
-		msg, encAlg, tenantID, err := extractErrorMessageEncAlgAndTenant(doc, &scratch)
-		if err != nil {
-			return i + 1, err
-		}
-		g.add(sp, msg, encAlg, tenantID)
-	}
-	return len(spans), nil
+	return fn(errorDocReader{ctx: s.rlsScopeContext(ctx, scope), reader: reader})
 }
 
 func columnarMetricPaths(docFetches int) map[string]string {
@@ -1075,7 +1144,17 @@ func (s *TraceStore) computeRollupsRowScan(ctx context.Context, f spanScanFilter
 	durations := make([]int64, 0, 256)
 	grouper := errorGrouper{redact: f.scope != nil && f.scope.redactPayloads}
 
-	_, docFetches, truncated, err := s.scanFilteredSpansWithStats(ctx, f, func(rec *SpanRecord) {
+	grouped := false
+	groupErrors := func(docs errorDocReader) (int, error) {
+		grouped = true
+		var err error
+		res.TopErrors, err = grouper.groups(func(sp errorSpan) (string, error) {
+			return docs.encryptedSample(s.opts.PayloadCipher, sp)
+		})
+		return docs.reads, err
+	}
+
+	_, docFetches, truncated, err := s.scanFilteredSpansWithStatsStoppable(ctx, f, func(rec *SpanRecord, _ bool) bool {
 		res.TotalSpans++
 		traceIDs[rec.TraceID] = struct{}{}
 		res.InputTokens += rec.InputTokens
@@ -1094,11 +1173,23 @@ func (s *TraceStore) computeRollupsRowScan(ctx context.Context, f spanScanFilter
 				traceID:   rec.TraceID,
 				spanID:    rec.SpanID,
 				errorType: rec.ErrorType,
-			}, rec.ErrorMessage, rec.PayloadEncAlg, rec.TenantID)
+			}, rec.ErrorMessage, rec.PayloadEncAlg)
 		}
+		return true
+	}, func(_ *collections.Collection, reader *doccodec.Reader, rlsCtx context.Context, view *collections.CollectionReadView, _ int) (int, bool, error) {
+		reads, err := groupErrors(errorDocReader{ctx: rlsCtx, reader: reader, view: view})
+		return reads, false, err
 	})
 	if err != nil {
 		return res, err
+	}
+	if !grouped {
+		// Scans through an equality index hold no snapshot and skip the hook above.
+		reads, err := s.withErrorDocReader(ctx, f.scope, groupErrors)
+		if err != nil {
+			return res, err
+		}
+		docFetches += reads
 	}
 
 	res.TotalTraces = len(traceIDs)
@@ -1117,9 +1208,6 @@ func (s *TraceStore) computeRollupsRowScan(ctx context.Context, f spanScanFilter
 		res.P95LatencyMs = float64(percentileInt64(durations, 0.95))
 	}
 
-	if res.TopErrors, err = grouper.groups(ctx, s.opts.PayloadCipher); err != nil {
-		return res, err
-	}
 	return res, nil
 }
 
