@@ -1580,3 +1580,40 @@ test('a grouped Claude session shows event names and the permission decision', a
   assert.equal(selected(), 'log-h');
   telemetryView.unmount(ctx);
 });
+
+test('trace rows show their title, and internals are hidden until asked for', async () => {
+  const calls = [];
+  const { ctx } = makeCtx({
+    state: { subview: 'traces', window: '24h' },
+    responder: (path) => {
+      calls.push(path);
+      return path.startsWith('/api/traces?')
+        ? { enabled: true, traces: [
+          { trace_id: 't-1', title: '<b>Search ranking</b>', root_op_name: 'chat' },
+          { trace_id: 't-2', root_op_name: 'chat', session_agent_id: 'agent-a', session_repo: 'example/one' },
+          { trace_id: 't-3', agent_id: 'agent-b', session_agent_id: 'agent-a' },
+        ] }
+        : { enabled: true };
+    },
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(ctx.root.querySelectorAll('[data-trace-id]').map((n) => n.textContent), ['Search ranking', 'chat', 't-3']);
+  const cell = (n, col) => ctx.root.querySelectorAll('[data-trace-id]')[n].closest('tr').querySelectorAll('td')[col];
+  assert.equal(cell(1, 2).textContent, 'agent-a');
+  assert.match(cell(1, 2).getAttribute('title'), /filters match only what the trace itself recorded/);
+  assert.equal(cell(1, 3).textContent, 'example/one');
+  assert.equal(cell(2, 2).textContent, 'agent-b');
+  const lists = () => calls.filter((p) => p.startsWith('/api/traces?'));
+  assert.match(lists().at(-1), /include_internal=0/);
+
+  const before = lists().length;
+  const box = ctx.root.querySelector('[data-filter="traces-show_internal"]');
+  box.checked = true;
+  box.dispatchEvent({ type: 'change', target: box });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(lists().length, before + 1);
+  assert.doesNotMatch(lists().at(-1), /include_internal/);
+  telemetryView.unmount(ctx);
+});

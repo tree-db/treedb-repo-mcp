@@ -377,6 +377,8 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLo
 		case rec.Model != "" || rec.InputTokens > 0 || rec.OutputTokens > 0 ||
 			strings.Contains(evLower, "api_request") || strings.Contains(evLower, "chat") || strings.Contains(evLower, "sse_event"):
 			rec.OpName = "chat"
+		case strings.HasSuffix(evLower, "user_prompt"):
+			rec.OpName = "user_input" // also when the client leaves out the text
 		default:
 			rec.OpName = "log_event"
 		}
