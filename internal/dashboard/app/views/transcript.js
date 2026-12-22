@@ -139,15 +139,18 @@ export function stepText(role, span) {
 }
 
 export function renderArgs(el, text) {
-  let args = null;
-  try { args = hasLongNumber(text) ? null : JSON.parse(text); } catch { /* shown as text below */ }
-  if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length > MAX_ARGS) {
-    return el('pre', { class: 'json-pre' }, plainText(text));
-  }
+  let entries = null;
+  try {
+    const args = hasLongNumber(text) ? null : JSON.parse(text);
+    if (args && typeof args === 'object' && !Array.isArray(args)) {
+      entries = Object.entries(args).map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value, null, 2)]);
+    }
+  } catch { /* not JSON, or nested too deeply to format */ }
+  if (!entries || entries.length > MAX_ARGS) return el('pre', { class: 'json-pre' }, plainText(text));
   // One entry per argument keeps line breaks in commands and edits readable.
-  return el('dl', { class: 'step-args' }, Object.entries(args).map(([key, value]) => [
+  return el('dl', { class: 'step-args' }, entries.map(([key, value]) => [
     el('dt', null, key),
-    el('dd', null, el('pre', { class: 'json-pre' }, plainText(typeof value === 'string' ? value : JSON.stringify(value, null, 2)))),
+    el('dd', null, el('pre', { class: 'json-pre' }, plainText(value))),
   ]));
 }
 

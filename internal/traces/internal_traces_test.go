@@ -200,6 +200,24 @@ func TestListTraces_OldPromptEventIsWork(t *testing.T) {
 	}
 }
 
+func TestGetTraceTree_OldPromptEventEncrypted(t *testing.T) {
+	ctx := context.Background()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{PayloadCipher: &reversePayloadCipher{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+	sp := plumbing("prompt", 0, 10)
+	sp.OpName, sp.AttributesJSON = "log_event", `{"event.name":"claude_code.user_prompt"}`
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{sp}); err != nil {
+		t.Fatal(err)
+	}
+	tree, found, err := ts.GetTraceTree(ctx, "prompt", nil)
+	if got := mustTree(t, tree, found, err).Roots[0].Span; got.OpName != "user_input" {
+		t.Errorf("op=%q", got.OpName)
+	}
+}
+
 // Engine RLS looks spans up in another way. The answer and the limit are the same.
 func TestFindSpanIDs_EngineRLS(t *testing.T) {
 	ctx := context.Background()
