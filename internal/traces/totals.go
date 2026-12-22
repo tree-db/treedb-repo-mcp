@@ -55,12 +55,15 @@ type hourlyTotals struct {
 	building *totalsBuild       // there is only one builder
 	removed  map[int64]struct{} // hours to build again soon
 
+	refill atomic.Bool // the collection was replaced, so every hour is missing
+
 	// unreadable holds the hours whose marker or block could not be read. They
 	// count as missing until they are built again.
 	unreadable sync.Map
 
 	wake      chan struct{}
 	afterRead func(hour int64) // optional test hook, called unlocked before a block is stored
+	failWrite func() error     // optional test hook, called before each removal and flush
 
 	mu      sync.Mutex // guards the fields below
 	stopped bool
@@ -166,8 +169,10 @@ func (s *TraceStore) openTotals() error {
 // compaction or another write can cause.
 func (s *TraceStore) withTotals(ctx context.Context, fn func(*collections.Collection) error) error {
 	for attempt := 0; ; attempt++ {
-		err := fn(s.totals.col.Load())
-		if err == nil || !isRetriableWriteSpanErr(err) || attempt == 15 {
+		col := s.totals.col.Load()
+		err := fn(col)
+		// Another goroutine may have replaced the collection, see resetTotals.
+		if err == nil || attempt == 15 || (!isRetriableWriteSpanErr(err) && s.totals.col.Load() == col) {
 			return err
 		}
 		_ = s.openTotals()
@@ -175,6 +180,51 @@ func (s *TraceStore) withTotals(ctx context.Context, fn func(*collections.Collec
 			return err
 		}
 	}
+}
+
+// flushTotals stores the buffered changes of trace_totals. Storage maintenance
+// can move the stored collection while changes are buffered. Storage then refuses
+// every later flush, and with it the checkpoints of the whole store. So changes
+// do not stay buffered, and a collection that is stuck is replaced. The caller
+// holds the write lock.
+func (s *TraceStore) flushTotals(ctx context.Context) error {
+	err := s.withTotals(ctx, func(col *collections.Collection) error {
+		if s.totals.failWrite != nil {
+			if err := s.totals.failWrite(); err != nil {
+				return err
+			}
+		}
+		return col.Flush()
+	})
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	return s.resetTotals(err)
+}
+
+// resetTotals replaces trace_totals with an empty collection when cause says that
+// storage keeps refusing its buffered changes. The builder fills it again. Any
+// other cause is returned. The caller holds the write lock.
+//
+// A store with a durable log keeps the collection, because there storage flushes
+// before it drops, which fails for the same reason.
+func (s *TraceStore) resetTotals(cause error) error {
+	if s.durableLog || !isRetriableReadSpanErr(cause) {
+		return cause
+	}
+	if _, err := s.manager.DropCollection(ColTotals); err != nil {
+		return errors.Join(cause, fmt.Errorf("traces: drop collection %q: %w", ColTotals, err))
+	}
+	if err := s.openTotals(); err != nil {
+		return errors.Join(cause, err)
+	}
+	s.totals.unreadable.Clear()
+	if s.opts.NotifyError != nil {
+		s.opts.NotifyError(fmt.Errorf("traces: hourly totals are built again, because storage failed: %w", cause))
+	}
+	s.totals.refill.Store(true)
+	s.wakeTotals()
+	return nil
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {
@@ -210,10 +260,32 @@ func (s *TraceStore) wakeTotals() {
 
 // removeTotals removes every block that counts one of the changed spans. The
 // caller holds the write lock and changes the spans afterwards.
+//
+// Totals can be counted again and spans cannot, so failing storage of the totals
+// does not stop the caller. The blocks are then ignored until they are replaced.
+// A store with a durable log keeps its blocks after a restart, so there it is an
+// error.
 func (s *TraceStore) removeTotals(ctx context.Context, changed totalsChange) error {
 	if s.totals.col.Load() == nil || len(changed) == 0 {
 		return nil
 	}
+	err := s.removeTotalsBlocks(ctx, changed)
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	if b := s.totals.building; b != nil {
+		b.changed = true
+	}
+	if err = s.resetTotals(err); err == nil || s.durableLog {
+		return err
+	}
+	for hour := range changed {
+		s.totalsUnreadable(hour, err)
+	}
+	return nil
+}
+
+func (s *TraceStore) removeTotalsBlocks(ctx context.Context, changed totalsChange) error {
 	var ids [][]byte
 	again := make([]int64, 0, len(changed))
 	for hour, oldest := range changed {
@@ -232,9 +304,17 @@ func (s *TraceStore) removeTotals(ctx context.Context, changed totalsChange) err
 	}
 	if len(ids) > 0 {
 		if err := s.withTotals(ctx, func(col *collections.Collection) error {
+			if s.totals.failWrite != nil {
+				if err := s.totals.failWrite(); err != nil {
+					return err
+				}
+			}
 			_, err := col.DeleteBatch(ids)
 			return err
 		}); err != nil {
+			return fmt.Errorf("traces: remove totals: %w", err)
+		}
+		if err := s.flushTotals(ctx); err != nil {
 			return fmt.Errorf("traces: remove totals: %w", err)
 		}
 	}
@@ -328,6 +408,20 @@ func (s *TraceStore) runTotals(ctx context.Context) {
 // hours go first, also between two older hours. With pause set, it rests after
 // each older hour for as long as that took.
 func (s *TraceStore) buildDueTotals(ctx context.Context, now func() time.Time, pause bool) error {
+	flush := func() error {
+		if err := s.lockWrite(ctx); err != nil {
+			return err
+		}
+		defer s.unlockWrite()
+		if err := s.flushTotals(ctx); err != nil {
+			return fmt.Errorf("traces: flush totals: %w", err)
+		}
+		return nil
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	s.totals.refill.Store(false)
 	older, oldest, err := s.missingTotals(ctx, now())
 	if err != nil {
 		return err
@@ -341,6 +435,14 @@ func (s *TraceStore) buildDueTotals(ctx context.Context, now func() time.Time, p
 		}
 	}
 	for {
+		if err := flush(); err != nil {
+			return err
+		}
+		if s.totals.refill.Swap(false) {
+			if older, oldest, err = s.missingTotals(ctx, now()); err != nil {
+				return err
+			}
+		}
 		if err := s.lockWrite(ctx); err != nil {
 			return err
 		}
@@ -526,7 +628,7 @@ func (s *TraceStore) buildTotals(ctx context.Context, hour int64, now time.Time)
 		return err
 	}
 	s.totals.unreadable.Delete(hour)
-	return nil
+	return s.flushTotals(ctx)
 }
 
 // countSpans counts the stored spans that start in [startNs, untilNs). It reads
@@ -596,7 +698,9 @@ func (s *TraceStore) storedTotals(ctx context.Context, sinceNs, untilNs int64) (
 			if err != nil {
 				return false, err
 			}
-			docs = append(docs, storedBlock{hour, bytes.Clone(rec.Document)})
+			if _, unreadable := s.totals.unreadable.Load(hour); !unreadable {
+				docs = append(docs, storedBlock{hour, bytes.Clone(rec.Document)})
+			}
 			return true, ctx.Err()
 		}); err != nil {
 			return err
