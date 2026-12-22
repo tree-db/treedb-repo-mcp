@@ -338,6 +338,55 @@ func TestGenerateTypeScriptClientDeterministic(t *testing.T) {
 	}
 }
 
+func TestWildcardPathValueInAuthFunc(t *testing.T) {
+	type itemKey struct{}
+	var authItemID string
+
+	r := NewRouter(RouterOptions{
+		AuthFunc: func(r *http.Request, meta RouteMeta) (context.Context, error) {
+			authItemID = r.PathValue("id")
+			if authItemID == "" {
+				return nil, ErrBadRequest("missing path param id in auth")
+			}
+			if authItemID == "forbidden-id" {
+				return nil, ErrForbidden("access denied")
+			}
+			return context.WithValue(r.Context(), itemKey{}, authItemID), nil
+		},
+	})
+
+	Handle(r, http.MethodGet, "/api/items/{id}", func(ctx context.Context, _ Empty) (echoResp, error) {
+		id, _ := ctx.Value(itemKey{}).(string)
+		return echoResp{Echoed: id, RequestID: RequestIDFromContext(ctx)}, nil
+	}, WithName("getItem"))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/items/item-42", nil)
+	req.Header.Set("X-Request-Id", "req-wild-1")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if authItemID != "item-42" {
+		t.Fatalf("AuthFunc PathValue(id) = %q, want %q", authItemID, "item-42")
+	}
+	var resp echoResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Echoed != "item-42" {
+		t.Fatalf("handler received id %q, want %q", resp.Echoed, "item-42")
+	}
+
+	// Forbidden wildcard value rejected by AuthFunc
+	forbReq := httptest.NewRequest(http.MethodGet, "/api/items/forbidden-id", nil)
+	forbReq.Header.Set("X-Request-Id", "req-wild-2")
+	forbRec := httptest.NewRecorder()
+	r.ServeHTTP(forbRec, forbReq)
+	assertErrorEnvelope(t, forbRec, http.StatusForbidden, "forbidden", "access denied", "req-wild-2")
+}
+
 func TestConcurrentRequestsRace(t *testing.T) {
 	var mu sync.Mutex
 	seen := make(map[string]int)

@@ -251,40 +251,12 @@ func (h *Hub) Publish(ev Event) Event {
 }
 
 // Subscribe registers a new subscriber and enqueues any matching replay events
-// into sub.Ch. If replay exceeds QueueSize, the subscriber is evicted and
-// ErrEvicted is returned. Use SubscribeWithReplay when streaming large replays.
+// into sub.Ch atomically before live events can be delivered. If replay exceeds
+// QueueSize, the subscriber is evicted and ErrEvicted is returned. Use
+// SubscribeWithReplay when streaming large replays.
 func (h *Hub) Subscribe(opts SubscribeOptions) (*Subscriber, func(), error) {
-	sub, replay, unsub, err := h.SubscribeWithReplay(opts)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(replay) == 0 {
-		return sub, unsub, nil
-	}
-	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
-		unsub()
-		return nil, nil, ErrHubClosed
-	}
-	if _, ok := h.subs[sub.ID]; !ok {
-		h.mu.Unlock()
-		unsub()
-		return nil, nil, ErrEvicted
-	}
-	if len(replay) > cap(sub.ch)-len(sub.ch) {
-		sub.evicted.Store(true)
-		h.evicted.Add(1)
-		h.removeLocked(sub)
-		h.mu.Unlock()
-		return nil, nil, ErrEvicted
-	}
-	for _, ev := range replay {
-		sub.ch <- ev
-		h.delivered.Add(1)
-	}
-	h.mu.Unlock()
-	return sub, unsub, nil
+	sub, _, unsub, err := h.subscribe(opts, true)
+	return sub, unsub, err
 }
 
 // SubscribeWithReplay atomically snapshots matching Last-Event-ID replay events
@@ -292,6 +264,10 @@ func (h *Hub) Subscribe(opts SubscribeOptions) (*Subscriber, func(), error) {
 // Callers must drain the returned replay slice before reading from sub.Ch to
 // preserve FIFO ordering with zero missed or duplicate events.
 func (h *Hub) SubscribeWithReplay(opts SubscribeOptions) (*Subscriber, []Event, func(), error) {
+	return h.subscribe(opts, false)
+}
+
+func (h *Hub) subscribe(opts SubscribeOptions, enqueueReplay bool) (*Subscriber, []Event, func(), error) {
 	var topicSet map[string]struct{}
 	if len(opts.Topics) > 0 {
 		topicSet = make(map[string]struct{}, len(opts.Topics))
@@ -328,6 +304,21 @@ func (h *Hub) SubscribeWithReplay(opts SubscribeOptions) (*Subscriber, []Event, 
 	var replay []Event
 	if lastID := strings.TrimSpace(opts.LastEventID); lastID != "" {
 		replay = h.replayLocked(sub, lastID)
+	}
+
+	if enqueueReplay && len(replay) > 0 {
+		if len(replay) > cap(sub.ch) {
+			sub.evicted.Store(true)
+			h.evicted.Add(1)
+			sub.closeChannels()
+			h.mu.Unlock()
+			return nil, nil, nil, ErrEvicted
+		}
+		for _, ev := range replay {
+			sub.ch <- ev
+			h.delivered.Add(1)
+		}
+		replay = nil
 	}
 
 	h.subs[sub.ID] = sub

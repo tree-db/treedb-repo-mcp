@@ -1,9 +1,10 @@
 package rpc
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 // ErrorBody is the inner payload of the uniform JSON error envelope.
@@ -107,7 +108,7 @@ func writeError(w http.ResponseWriter, requestID string, err error) int {
 	apiErr := toAPIError(err)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(apiErr.Status)
-	_ = json.NewEncoder(w).Encode(ErrorEnvelope{
+	_ = jsoncodec.NewEncoder(w).Encode(ErrorEnvelope{
 		Error: ErrorBody{
 			Code:      apiErr.Code,
 			Message:   apiErr.Message,
