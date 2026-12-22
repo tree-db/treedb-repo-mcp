@@ -85,6 +85,16 @@ test('steps keep their order, and work inside a tool is grouped under it', () =>
   assert.deepEqual(firstWindow(steps, 'gone'), { start: 0, end: 6 });
 });
 
+test('long numbers are shown and copied exactly', () => {
+  for (const args of ['{"id":9007199254740993}', '{"x":[0.12345678901234567]}', '{"x":1e400}', '{"x":-1234567890123456789}']) {
+    const shown = renderArgs(el, args);
+    assert.deepEqual([shown.tag, text(shown)], ['pre', args]);
+    assert.ok(stepText('tool', { tool_args_json: args }).includes(args));
+  }
+  // Digits inside text are no numbers, and short ones are formatted as before.
+  for (const args of ['{"id":"9007199254740993","note":"a \\"9007199254740993\\" b"}', '{"n":123456789012345,"x":1.5e10}']) assert.equal(renderArgs(el, args).tag, 'dl');
+});
+
 test('a large diff or argument list stays a small number of elements', () => {
   const small = renderDiff(el, '@@ -1 +1 @@\n-a\n-b\n+c\n d');
   assert.deepEqual(small.children.map((n) => (typeof n === 'string' ? n : [n.attrs.class, text(n)])), [['rt-meta', '@@ -1 +1 @@\n'], ['rt-del', '-a\n-b\n'], ['rt-add', '+c\n'], ' d\n']);
@@ -180,6 +190,7 @@ test('a step shows only text the client sent, and says when there is none', () =
   assert.deepEqual(stepParts('agent', { client: 'pi', input_text: 'in', output_text: 'out' }).map((p) => [p.label, p.as]), [['User', 'rich'], ['', 'rich']]);
   assert.deepEqual(stepParts('tool', { tool_args_json: '{}', tool_result_text: 'r', output_text: 'r', error_message: 'e' }).map((p) => p.label), ['Arguments', 'Result', 'Error']);
   assert.match(missingText('user', { client: 'claude-code' }), /OTEL_LOG_USER_PROMPTS=1/);
+  assert.match(missingText('user', { client: 'claude-code', payload_stripped: true }), /^The text of this step is not available/);
   assert.match(missingText('agent', { client: 'agy' }), /No reply text/);
   assert.equal(stepText('tool', { tool_args_json: '{"a":1}', tool_result_text: 'ok' }), 'Arguments:\n{\n  "a": 1\n}\n\nResult:\nok');
 });

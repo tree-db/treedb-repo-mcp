@@ -1,10 +1,18 @@
 // Formatting shared by the Telemetry tabs and the trace page.
 
+// JSON.parse rounds a number with more digits than JavaScript keeps, such as a
+// large ID, so JSON with one must be shown as it is.
+export function hasLongNumber(json) {
+  const bare = json.replace(/"[^"\\]*(?:\\[^][^"\\]*)*"/g, '""');
+  return (bare.match(/\d[\d.]*(?:[eE][+-]?\d+)?/g) || []).some((n) => n.replace(/[eE].*|\D/g, '').length > 15 || /[eE][+-]?\d{3}/.test(n));
+}
+
 export function prettyPayload(raw) {
   if (raw === undefined || raw === null) return '';
   const str = String(raw).trim();
   if (!str) return '';
   if (str.startsWith('{') || str.startsWith('[')) {
+    if (hasLongNumber(str)) return str;
     try {
       return JSON.stringify(JSON.parse(str), null, 2);
     } catch {

@@ -3,7 +3,7 @@
 // Safe DOM construction only; telemetry.js owns state, loading and clicks.
 
 import { hasChildren } from './trace-rows.js';
-import { fmtCost, costTitle, prettyPayload } from './telemetry-format.js';
+import { fmtCost, costTitle, hasLongNumber, prettyPayload } from './telemetry-format.js';
 import { looksLikeDiff, plainText, renderDiff, renderRich } from './rich-text.js';
 
 export const STEP_PAGE = 20;
@@ -125,6 +125,7 @@ export function stepParts(role, span) {
 }
 
 export function missingText(role, span) {
+  if (span?.payload_stripped) return 'The text of this step is not available. It was deleted after its retention period, or your access leaves it out.';
   if (span?.client === 'claude-code') {
     if (role === 'user') return 'Claude Code did not send this prompt. It does only when OTEL_LOG_USER_PROMPTS=1 is set.';
     if (role === 'tool') return 'Claude Code did not send the arguments or result.';
@@ -139,7 +140,7 @@ export function stepText(role, span) {
 
 export function renderArgs(el, text) {
   let args = null;
-  try { args = JSON.parse(text); } catch { /* shown as text below */ }
+  try { args = hasLongNumber(text) ? null : JSON.parse(text); } catch { /* shown as text below */ }
   if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length > MAX_ARGS) {
     return el('pre', { class: 'json-pre' }, plainText(text));
   }
