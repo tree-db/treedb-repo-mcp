@@ -102,10 +102,11 @@ export function costRows(series) {
   return rows.map((r) => ({ ...r, share: r.cost / total, width: r.cost / top }));
 }
 
-// Error groups that the period before did not have. previous is null when it is
-// not known, and then nothing can be called new.
+// Error groups that the period before did not have. previous comes from comparable:
+// it is null when it is not known, and then nothing can be called new. A quiet
+// period without any span is known.
 export function newErrors(current, previous) {
-  if (!previous?.complete || !(previous.total_spans > 0)) return [];
+  if (!previous) return [];
   const before = previous.top_errors || [];
   const known = new Set(before.map((g) => g.fingerprint));
   // A full list, or one with a remainder, may leave out the error in question.
