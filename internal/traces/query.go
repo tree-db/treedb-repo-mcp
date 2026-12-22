@@ -863,6 +863,7 @@ func (s *TraceStore) readTraceTree(ctx context.Context, traceID string, scope *S
 		claudeEvents = make([]claudeEvent, len(visible))
 		for i := range visible {
 			claudeEvents[i] = readClaudeEvent(visible[i].AttributesJSON)
+			claudeEvents[i].pruned = visible[i].PayloadStripped
 		}
 	}
 	redacted := cs != nil && cs.redactPayloads
