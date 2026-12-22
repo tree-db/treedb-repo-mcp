@@ -77,6 +77,26 @@ func TestJoinRuns_AllSourcesOneRow(t *testing.T) {
 	}
 }
 
+func TestJoinRuns_CallWithoutClientSessionIsOneRow(t *testing.T) {
+	now := runsNow.Unix()
+	spans := []traces.RunSpans{
+		{TraceID: "server-only", Traces: 1, Spans: 1, ShowsWork: true, ServerCalls: 1, ServerLastNs: now * 1e9},
+		{TraceID: "both", Traces: 1, Spans: 2, ShowsWork: true, FirstNs: now * 1e9, LastNs: now * 1e9, ServerCalls: 1, ServerErrors: 1},
+	}
+	calls := []telemetry.RunCalls{{SessionID: "transport", Calls: 2, Errors: 1, FirstAt: now, LastAt: now}}
+	rows := testJoin(nil, spans, calls)
+	if got := rowKeys(rows); got != "mcp:transport trace:both" {
+		t.Fatalf("rows: %s", got)
+	}
+	if rows[0].MCPCalls != 2 || rows[1].MCPCalls != 0 || rows[1].MCPErrors != 0 {
+		t.Errorf("a call counts in one row: %+v, %+v", rows[0], rows[1])
+	}
+	rows = joinRuns(nil, spans, nil, joinOptions{Now: runsNow, Until: runsNow, Canonical: strings.TrimSpace})
+	if len(rows) != 2 || rows[0].MCPCalls != 1 || rows[1].MCPCalls != 1 {
+		t.Errorf("without the call list, the spans stand in: %s", rowKeys(rows))
+	}
+}
+
 func TestJoinRuns_MissingSourcesAndSessions(t *testing.T) {
 	now := runsNow.Unix()
 	agent := presence(runSessionA, "idle", now-5, coord.SessionAgent{AgentID: "a", LastSeenAt: now - 5})

@@ -385,3 +385,15 @@ test('without a store for ratings nothing can be rated', async () => {
   assert.equal(page.button('Rate'), undefined);
   assert.doesNotMatch(page.root.textContent, /No link known/);
 });
+
+test('an answer for the page before it was left does not fill the new one', async () => {
+  const waiting = [];
+  start('?view=runs', () => new Promise((resolve) => { waiting.push(resolve); }));
+  runsView.unmount();
+  const page = start('?view=runs', async () => answer([run({ title: 'New page' })]));
+  await page.settle();
+  waiting[0](answer([run({ title: 'Page before' })]));
+  await new Promise((resolve) => { setTimeout(resolve, 5); });
+  assert.match(page.root.textContent, /New page/);
+  assert.doesNotMatch(page.root.textContent, /Page before/);
+});
