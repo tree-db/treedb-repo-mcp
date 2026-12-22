@@ -1077,7 +1077,7 @@ function renderAutoReviewsSubview(ctx) {
       const tokSub = [];
       if (Number(r.cache_read_tokens || 0) > 0) tokSub.push(`cache ${fmtTokens(r.cache_read_tokens)}`);
       if (Number(r.reasoning_tokens || 0) > 0) tokSub.push(`rsn ${fmtTokens(r.reasoning_tokens)}`);
-      return el('tr', null,
+      return el('tr', { dataset: { row: r.id } },
         el('td', null,
           safeGitHubPRLink(el, r.repo, r.pr_number),
           r.pr_title ? el('div', { class: 'muted repos-subline' }, r.pr_title) : null,

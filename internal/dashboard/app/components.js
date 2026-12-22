@@ -64,7 +64,7 @@ export function tableArea(label) {
   return { class: 'table-wrap', role: 'region', tabindex: '0', 'aria-label': label };
 }
 
-const CONTROLS = 'button, a, input, select';
+const CONTROLS = 'button, a, input, select, summary';
 
 // What a control does and to what, from its data attributes or link. Empty when
 // they do not say. Its text is no help: it can change on use, or be the same in every row.
@@ -74,7 +74,12 @@ function controlKey(node) {
   return href || Object.keys(data).length ? JSON.stringify([node.tagName, data, href]) : '';
 }
 
-const rowKeys = (node) => [...(node.closest('tr')?.querySelectorAll(CONTROLS) || [node])].map(controlKey).filter(Boolean);
+// A row with data-row is known by that. Any other is known by its controls.
+function rowKeys(node) {
+  const row = node.closest('tr');
+  if (row?.dataset.row) return [`row ${row.dataset.row}`];
+  return [...(row?.querySelectorAll(CONTROLS) || [node])].map(controlKey).filter(Boolean);
+}
 
 // How to find a control again. marks are the keys that only its row has; the row
 // must still have all of them, as another row can share one of them later.
