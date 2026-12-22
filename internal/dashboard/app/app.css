@@ -703,7 +703,8 @@ table.data-table tbody tr:hover { background: var(--selected); }
 /* Phones: keep columns readable and let the table, not the page, scroll sideways.
  * :where() adds no weight, so a view can still ask for a wider table. */
 @media (max-width: 640px) {
-  :where(table.data-table) { min-width: 720px; }
+  /* The message feed stacks its cells on phones, so it needs no minimum. */
+  :where(table.data-table:not(.messages-table)) { min-width: 720px; }
   table.data-table { table-layout: auto; }
   table.data-table td { overflow-wrap: break-word; }
   table.data-table.calls-table { min-width: 1080px; }
