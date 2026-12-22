@@ -1073,79 +1073,67 @@ func (s *TraceStore) reconcilePrunedSummaries(ctx context.Context, now time.Time
 		return nil
 	}
 	cutoff := now.Add(-s.opts.MetadataTTL).UnixNano()
-	lower := collections.IndexRangeBound{Unbounded: true}
-	seen := make(map[string]struct{})
+	var afterID []byte
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var pageIDs [][]byte
-		var trunc bool
+		var rebuildIDs []string
+		var lastID []byte
+		var more bool
 		err := s.withSummaries(ctx, func(col *collections.Collection) error {
-			var fErr error
-			pageIDs, trunc, fErr = col.FindByIndexRange("start_ns", collections.IndexRangeOptions{
-				Lower: lower,
-				Upper: collections.IndexRangeBound{Value: cutoff, Inclusive: false},
-				Limit: summaryPruneSweepBatch,
+			reader, rErr := doccodec.NewReader(col)
+			if rErr != nil {
+				return rErr
+			}
+			defer reader.Close()
+			opts := collections.PrimaryKeyRangeScanOptions{
+				Start:          summaryKeyPrefix,
+				HasStart:       true,
+				StartInclusive: true,
+				End:            []byte("s;"),
+				HasEnd:         true,
+				EndInclusive:   false,
+			}
+			if len(afterID) > 0 {
+				opts.Start = afterID
+				opts.StartInclusive = false
+			}
+			var scanErr error
+			more, scanErr = col.ScanBorrowedDocumentsRangeFunc(opts, summaryPruneSweepBatch, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+				lastID = append(lastID[:0], rec.ID...)
+				if !bytes.HasPrefix(rec.ID, summaryKeyPrefix) {
+					return true, nil
+				}
+				doc, jErr := reader.JSON(rec.Document)
+				if jErr != nil {
+					return true, nil
+				}
+				d, dErr := decodeTraceSummaryDoc(doc)
+				if dErr != nil || d.V != traceSummaryVersion || d.Dirty || d.StartNs < cutoff {
+					if tid := string(rec.ID[len(summaryKeyPrefix):]); tid != "" {
+						rebuildIDs = append(rebuildIDs, tid)
+					}
+				}
+				return true, nil
 			})
-			return fErr
+			return scanErr
 		})
 		if err != nil {
 			return err
 		}
-		var nextIDs []string
-		var maxStartNs int64
-		hasMaxStart := false
-		for _, id := range pageIDs {
-			if !bytes.HasPrefix(id, summaryKeyPrefix) {
-				continue
-			}
-			tid := string(id[len(summaryKeyPrefix):])
-			if tid == "" {
-				continue
-			}
-			if _, dup := seen[tid]; dup {
-				continue
-			}
-			seen[tid] = struct{}{}
-			nextIDs = append(nextIDs, tid)
-		}
-		if len(nextIDs) == 0 {
-			if !trunc {
-				break
-			}
-			return fmt.Errorf("traces: prune sweep stalled at same start_ns with %d rows", len(pageIDs))
-		}
-		for _, tid := range nextIDs {
+		for _, tid := range rebuildIDs {
 			if err := ctx.Err(); err != nil {
 				return err
-			}
-			var st int64
-			var found bool
-			_ = s.withSummaries(ctx, func(col *collections.Collection) error {
-				raw, gErr := doccodec.GetJSON(col, traceSummaryKey(tid))
-				if gErr == nil && len(raw) > 0 {
-					if d, dErr := decodeTraceSummaryDoc(raw); dErr == nil {
-						st = d.StartNs
-						found = true
-					}
-				}
-				return nil
-			})
-			if found && (!hasMaxStart || st > maxStartNs) {
-				maxStartNs = st
-				hasMaxStart = true
 			}
 			if err := s.rebuildSingleSummary(ctx, tid); err != nil {
 				return err
 			}
 		}
-		if !trunc {
+		if !more || len(lastID) == 0 {
 			break
 		}
-		if hasMaxStart {
-			lower = collections.IndexRangeBound{Value: maxStartNs, Inclusive: true}
-		}
+		afterID = append(afterID[:0], lastID...)
 	}
 	s.summaries.reconciledPruneGen.Store(targetGen)
 	return nil
@@ -1478,7 +1466,7 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 	if q.SinceNs > 0 {
 		upperBound = collections.IndexRangeBound{Value: startNsDesc(q.SinceNs), Inclusive: true}
 	}
-	remainingLimit := max(want*4, maxSummaryScanLimit)
+	remainingLimit := maxSummaryScanLimit
 	rangeTruncated := false
 	hasCutoff := false
 	needFallback := false
@@ -1581,7 +1569,11 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 			}
 			idx := len(rows)
 			rows = append(rows, d.toTraceSummary())
-			if q.SinceNs > 0 && d.StartNs < q.SinceNs && d.SpanCount <= summarySmallRecompute {
+			if q.SinceNs > 0 && d.StartNs < q.SinceNs {
+				if d.SpanCount > summarySmallRecompute {
+					needFallback = true
+					return false, nil
+				}
 				straddles = append(straddles, straddleRef{idx: idx, traceID: d.TraceID})
 			}
 			if !roundCutoff && len(rows) >= want {
@@ -1612,14 +1604,15 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 				if rErr != nil {
 					return zero, false, rErr
 				}
-				if ok {
-					if q.HideInternal && recomputed.Internal {
-						drop[st.idx] = true
-						droppedAny = true
-						continue
-					}
-					rows[st.idx] = recomputed
+				if !ok {
+					return zero, false, nil
 				}
+				if q.HideInternal && recomputed.Internal {
+					drop[st.idx] = true
+					droppedAny = true
+					continue
+				}
+				rows[st.idx] = recomputed
 			}
 			if droppedAny {
 				filtered := rows[:0]
@@ -1648,6 +1641,9 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 			continue
 		}
 		break
+	}
+	if rangeTruncated && len(rows) < want {
+		return zero, false, nil
 	}
 
 	sort.Slice(rows, func(i, j int) bool {

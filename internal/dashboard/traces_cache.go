@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"treedb.dev/collections"
+
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
@@ -99,6 +101,10 @@ type tracesCacheKey struct {
 	allowedRepos   string
 	aclGroups      string
 	redactPayloads bool
+
+	hasPrincipal         bool
+	principalAllowBypass bool
+	principalTenantID    string
 }
 
 func encodeScopeList(in []string) string {
@@ -126,7 +132,7 @@ func encodeScopeList(in []string) string {
 	return b.String()
 }
 
-func makeTracesCacheKey(store *traces.TraceStore, req traces.ListTracesQuery, winLabel string) tracesCacheKey {
+func makeTracesCacheKey(ctx context.Context, store *traces.TraceStore, req traces.ListTracesQuery, winLabel string) tracesCacheKey {
 	sinceNs := req.SinceNs
 	if winLabel != "" {
 		// Relative window timestamps advance every nanosecond; key on winLabel so
@@ -161,6 +167,11 @@ func makeTracesCacheKey(store *traces.TraceStore, req traces.ListTracesQuery, wi
 		k.allowedRepos = encodeScopeList(req.Scope.AllowedRepos)
 		k.aclGroups = encodeScopeList(req.Scope.ACLGroups)
 		k.redactPayloads = req.Scope.RedactPayloads
+	}
+	if p, ok := collections.PrincipalFromContext(ctx); ok {
+		k.hasPrincipal = true
+		k.principalAllowBypass = p.AllowBypass
+		k.principalTenantID = p.TenantID
 	}
 	return k
 }

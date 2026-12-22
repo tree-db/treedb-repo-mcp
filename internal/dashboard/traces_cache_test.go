@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/collections"
+
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
@@ -171,13 +173,23 @@ func TestTracesListCache_RLSScopeIsolation(t *testing.T) {
 	}
 
 	// Raw authorization presence differences used by titleTraces must produce distinct cache keys.
-	kEmpty := makeTracesCacheKey(ts, traces.ListTracesQuery{Limit: 10, Scope: &traces.SecurityContext{}}, "24h")
-	kBlankTenant := makeTracesCacheKey(ts, traces.ListTracesQuery{Limit: 10, Scope: &traces.SecurityContext{TenantID: " "}}, "24h")
-	kBlankRepo := makeTracesCacheKey(ts, traces.ListTracesQuery{Limit: 10, Scope: &traces.SecurityContext{AllowedRepos: []string{" "}}}, "24h")
-	kBlankACL := makeTracesCacheKey(ts, traces.ListTracesQuery{Limit: 10, Scope: &traces.SecurityContext{ACLGroups: []string{" "}}}, "24h")
+	kEmpty := makeTracesCacheKey(context.Background(), ts, traces.ListTracesQuery{Limit: 10, Scope: &traces.SecurityContext{}}, "24h")
+	kBlankTenant := makeTracesCacheKey(context.Background(), ts, traces.ListTracesQuery{Limit: 10, Scope: &traces.SecurityContext{TenantID: " "}}, "24h")
+	kBlankRepo := makeTracesCacheKey(context.Background(), ts, traces.ListTracesQuery{Limit: 10, Scope: &traces.SecurityContext{AllowedRepos: []string{" "}}}, "24h")
+	kBlankACL := makeTracesCacheKey(context.Background(), ts, traces.ListTracesQuery{Limit: 10, Scope: &traces.SecurityContext{ACLGroups: []string{" "}}}, "24h")
 	if kEmpty == kBlankTenant || kEmpty == kBlankRepo || kEmpty == kBlankACL {
 		t.Fatalf("expected distinct cache keys for raw titleTraces auth flags: empty=%+v tenant=%+v repo=%+v acl=%+v",
 			kEmpty, kBlankTenant, kBlankRepo, kBlankACL)
+	}
+
+	// Engine RLS Principal in request context must partition cache keys.
+	kNoPrin := makeTracesCacheKey(context.Background(), ts, traces.ListTracesQuery{Limit: 10}, "24h")
+	kPrinA := makeTracesCacheKey(collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "tenant-a"}), ts, traces.ListTracesQuery{Limit: 10}, "24h")
+	kPrinB := makeTracesCacheKey(collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "tenant-b"}), ts, traces.ListTracesQuery{Limit: 10}, "24h")
+	kBypass := makeTracesCacheKey(collections.WithPrincipal(context.Background(), collections.Principal{AllowBypass: true}), ts, traces.ListTracesQuery{Limit: 10}, "24h")
+	if kNoPrin == kPrinA || kPrinA == kPrinB || kPrinA == kBypass || kNoPrin == kBypass {
+		t.Fatalf("expected distinct cache keys for engine RLS principals: none=%+v a=%+v b=%+v bypass=%+v",
+			kNoPrin, kPrinA, kPrinB, kBypass)
 	}
 }
 
