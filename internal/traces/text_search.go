@@ -40,7 +40,8 @@ type TraceSearchInfo struct {
 	// SinceNs is the oldest time searched. 0 means the whole requested period.
 	SinceNs int64 `json:"since_ns,omitempty"`
 	// OlderUntil is the until value (RFC 3339) that continues this search with
-	// older matches. It is empty when there is nothing older to search.
+	// older matches. It is empty when there is nothing older to search. A trace
+	// with several matches can come back there, listed by its older one.
 	OlderUntil string `json:"older_until,omitempty"`
 	// OlderAfter goes with OlderUntil. It is the last listed trace, when the next
 	// one has the same time.
@@ -60,8 +61,6 @@ func (info *TraceSearchInfo) setOlder(all []TraceSummary, next int) {
 			info.OlderAfter = last.TraceID
 		}
 	case info.SinceNs > 0:
-		// Matches found without the index can be older than this. Going on from one
-		// of them would skip a period that the index has not covered.
 		info.OlderUntil = searchCursor(info.SinceNs - 1)
 	}
 }
@@ -71,7 +70,7 @@ func searchCursor(untilNs int64) string {
 }
 
 // searchIndexedSpans visits spans whose prompt, reply or error matches rawQuery.
-// distinct returns the number of traces visited so far, and the search may stop
+// distinct returns the number of traces found for this page, and the search may stop
 // once it reaches want. sinceNs is the oldest time searched, or 0 when the search
 // reached the start of the period. answered is false when the index could not be
 // used, as for a query without words.

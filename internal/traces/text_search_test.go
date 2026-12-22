@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -134,7 +135,7 @@ func TestListTraces_TextSearchCrowdedTimes(t *testing.T) {
 	add := func(id string, startNs int64) {
 		spans = append(spans, SpanRecord{TraceID: id, SpanID: "s-" + id, OpName: "chat", Client: "codex", Status: "ok", StartNs: startNs, InputText: "crowdword"})
 	}
-	for i := range 700 {
+	for i := range 720 { // not a multiple of the page size
 		add(fmt.Sprintf("same%04d", i), now)
 		add(fmt.Sprintf("burst%04d", i), now-int64(time.Second)-int64(i)*int64(time.Microsecond))
 	}
@@ -151,6 +152,9 @@ func TestListTraces_TextSearchCrowdedTimes(t *testing.T) {
 		if err != nil || page > 60 {
 			t.Fatalf("page %d: %v", page, err)
 		}
+		if res.Search.OlderUntil != "" && len(res.Traces) != 50 {
+			t.Fatalf("page %d has %d traces, although there are more", page, len(res.Traces))
+		}
 		for i := range res.Traces {
 			if seen[res.Traces[i].TraceID] {
 				t.Fatalf("page %d repeats %s", page, res.Traces[i].TraceID)
@@ -166,13 +170,70 @@ func TestListTraces_TextSearchCrowdedTimes(t *testing.T) {
 		}
 		q.UntilNs, q.AfterTraceID = until.UnixNano(), res.Search.OlderAfter
 	}
-	if len(seen) != 1401 {
-		t.Fatalf("pages covered %d traces, want 1401", len(seen))
+	if len(seen) != 1441 {
+		t.Fatalf("pages covered %d traces, want 1441", len(seen))
 	}
 
 	res, err := ts.ListTraces(ctx, ListTracesQuery{Query: "crowdword", Client: "pi"})
 	if err != nil || len(res.Traces) != 1 || res.Traces[0].TraceID != "args" {
 		t.Fatalf("a match in tool arguments must still be found: %+v err=%v", res, err)
+	}
+}
+
+// Filters can leave nothing of what the index finds. The scan that then looks for
+// other matches must stop where the index did, or the next page repeats them.
+func TestListTraces_TextSearchFilteredPages(t *testing.T) {
+	ctx := context.Background()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{EnableBM25: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+	now := time.Now().Add(-time.Minute).UnixNano()
+	var spans []SpanRecord
+	// Closing in on a crowded time takes many tries, so a search does not get past
+	// all of these bursts. The scan could read the whole store.
+	for burst := range 8 {
+		at := now - int64(burst)*int64(10*time.Hour)
+		for i := range 600 {
+			spans = append(spans, SpanRecord{TraceID: fmt.Sprintf("t%d-%d", burst, i), SpanID: "s", OpName: "chat", Client: "codex", Status: "ok", StartNs: at - int64(i)*int64(time.Microsecond), InputText: "crowdword"})
+		}
+		spans = append(spans, SpanRecord{TraceID: fmt.Sprintf("args%d", burst), SpanID: "s", OpName: "execute_tool", Client: "pi", Status: "ok", StartNs: at - int64(5*time.Hour), ToolArgsJSON: `{"q":"crowdword"}`})
+	}
+	for len(spans) > 0 {
+		n := min(len(spans), 1000)
+		if _, err := ts.WriteSpans(ctx, spans[:n]); err != nil {
+			t.Fatal(err)
+		}
+		spans = spans[n:]
+	}
+	var got []string
+	q := ListTracesQuery{Query: "crowdword", Client: "pi", MaxScanSpans: 10000}
+	for page := 0; ; page++ {
+		res, err := ts.ListTraces(ctx, q)
+		if err != nil || page > 20 {
+			t.Fatalf("page %d: %v", page, err)
+		}
+		if page == 0 && res.Search.SinceNs == 0 {
+			t.Fatal("the test needs a search that stops before the end of the period")
+		}
+		if len(res.Traces) > 0 && res.Traces[len(res.Traces)-1].LatestStartNs < res.Search.SinceNs {
+			t.Fatalf("page %d lists a match older than %d", page, res.Search.SinceNs)
+		}
+		for i := range res.Traces {
+			got = append(got, res.Traces[i].TraceID)
+		}
+		if res.Search.OlderUntil == "" {
+			break
+		}
+		until, err := time.Parse(time.RFC3339Nano, res.Search.OlderUntil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q.UntilNs, q.AfterTraceID = until.UnixNano(), res.Search.OlderAfter
+	}
+	if want := []string{"args0", "args1", "args2", "args3", "args4", "args5", "args6", "args7"}; !slices.Equal(got, want) {
+		t.Fatalf("pages listed %v, want %v", got, want)
 	}
 }
 

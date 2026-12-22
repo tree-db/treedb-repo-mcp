@@ -744,16 +744,29 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	var truncated bool
 	var bm25Used bool
 	var err error
+	onEarlierPage := func(acc *traceAcc) bool {
+		return q.AfterTraceID != "" && acc.sum.LatestStartNs == q.UntilNs && acc.sum.TraceID <= q.AfterTraceID
+	}
 	if qLow != "" {
+		forThisPage := func() (n int) {
+			for _, acc := range byTrace {
+				if !onEarlierPage(acc) {
+					n++
+				}
+			}
+			return n
+		}
 		var sinceNs int64
 		var answered bool
-		scanned, sinceNs, answered, err = s.searchIndexedSpans(ctx, strings.TrimSpace(q.Query), f, offset+limit+1, func() int { return len(byTrace) }, visitSpan)
+		scanned, sinceNs, answered, err = s.searchIndexedSpans(ctx, strings.TrimSpace(q.Query), f, offset+limit+1, forThisPage, visitSpan)
 		if err != nil {
 			return res, err
 		}
 		bm25Used = scanned > 0
 		truncated = sinceNs > 0
 		res.Search = &TraceSearchInfo{Indexed: answered, SinceNs: sinceNs}
+		// The next page goes on from here, also with the scan below.
+		f.sinceNs = max(f.sinceNs, sinceNs)
 	}
 	if !bm25Used {
 		var scanTruncated bool
@@ -816,7 +829,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		if hideInternal && !acc.showsWork {
 			continue
 		}
-		if q.AfterTraceID != "" && acc.sum.LatestStartNs == q.UntilNs && acc.sum.TraceID <= q.AfterTraceID {
+		if onEarlierPage(acc) {
 			continue
 		}
 		// A scan that hit its limit may have stopped before a span that shows work.
