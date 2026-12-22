@@ -44,7 +44,7 @@ test('the page has one heading, and it names each view', () => {
 });
 
 test('a refresh keeps the focus on the same control of the same row', () => {
-  const saved = [globalThis.document, globalThis.Node];
+  const saved = [globalThis.document, globalThis.Node, globalThis.innerHeight];
   class Fake {
     constructor(tagName, dataset = {}, children = []) {
       Object.assign(this, { tagName, dataset, children, scrollLeft: 0 });
@@ -56,11 +56,14 @@ test('a refresh keeps the focus on the same control of the same row', () => {
     closest() { return this.tagName === 'TR' ? this : this.parent?.closest(); }
     getAttribute(name) { return name === 'aria-label' && this.tagName === 'DIV' ? 'Calls' : null; }
     focus() { document.activeElement = this; }
+    getBoundingClientRect() { return { top: this.top || 0, bottom: (this.top || 0) + 20 }; }
+    scrollIntoView() { this.revealed = true; }
   }
   const row = (id) => new Fake('TR', {}, [new Fake('BUTTON', { tool: 'search' }), new Fake('BUTTON', { toggleEvent: id }), new Fake('BUTTON')]);
   const table = (...ids) => new Fake('DIV', {}, ids.map(row));
   globalThis.Node = Fake;
-  globalThis.document = { activeElement: null };
+  globalThis.document = { activeElement: null, querySelector: () => null };
+  globalThis.innerHeight = 600;
   try {
     let area = table('a', 'b');
     const box = { querySelectorAll: () => [area], replaceChildren: (next) => { area = next; } };
@@ -77,8 +80,27 @@ test('a refresh keeps the focus on the same control of the same row', () => {
       clearAndAppend(box, table(...next));
       assert.equal(document.activeElement, area, why);
     }
+    clearAndAppend(box, table('a'));
+    area.children[0].children[0].focus();
+    clearAndAppend(box, table('new'));
+    assert.equal(document.activeElement, area, 'a new row that shares only the tool is another row');
+
+    // A control that new rows push out of the window comes back into view. One that
+    // the user had scrolled away from does not pull the page back.
+    let header = 60;
+    document.querySelector = () => ({ getBoundingClientRect: () => ({ bottom: header }) });
+    for (const [before, after, revealed, bottom = 60] of [[100, 900, true], [100, 30, true], [100, 300, undefined], [900, 1200, undefined], [100, -500, true, -800]]) {
+      header = bottom;
+      clearAndAppend(box, table('a'));
+      area.children[0].children[1].top = before;
+      area.children[0].children[1].focus();
+      const next = table('new', 'a');
+      next.children[1].children[1].top = after;
+      clearAndAppend(box, next);
+      assert.equal(document.activeElement.revealed, revealed, `${before} -> ${after}`);
+    }
   } finally {
-    [globalThis.document, globalThis.Node] = saved;
+    [globalThis.document, globalThis.Node, globalThis.innerHeight] = saved;
   }
 });
 

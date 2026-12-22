@@ -222,6 +222,8 @@ function installFakeDOM() {
     }
 
     focus() { document.activeElement = this; }
+    getBoundingClientRect() { return { top: 0, bottom: 20 }; }
+    scrollIntoView() {}
     closest(selector) {
       let cur = this;
       while (cur && cur.nodeType === 1) {
@@ -261,6 +263,7 @@ function installFakeDOM() {
 
   globalThis.Node = FakeNode;
   globalThis.document = {
+    querySelector: () => null,
     createElement(tag) {
       return new FakeNode(1, String(tag).toUpperCase(), 'http://www.w3.org/1999/xhtml');
     },
