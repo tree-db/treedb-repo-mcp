@@ -3,8 +3,8 @@ package traces
 import (
 	"fmt"
 	"math"
-	"strings"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/buger/jsonparser"
