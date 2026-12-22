@@ -125,17 +125,19 @@ func groupClaudeTurns(tree *TraceTree, nodes []*SpanNode, events []claudeEvent, 
 	}
 }
 
-// mergeClaudePairs joins each tool decision with its result and each hook start
-// with its completion. An event with no partner is kept as it is.
+// mergeClaudePairs joins each tool approval with its result and each hook start
+// with its completion. An event with no certain partner is kept as it is.
 func mergeClaudePairs(nodes []*SpanNode, events []claudeEvent, members []int, redacted bool) (children, hooks []*SpanNode) {
 	decisions := make(map[string][]int)
 	starts := make(map[string][]int)
+	unclear := make(map[string]int)
+	hookKey := func(ev *claudeEvent) string { return ev.hook + "|" + ev.toolUseID }
 	for _, i := range members {
 		switch ev := &events[i]; {
-		case ev.name == claudeDecision && ev.toolUseID != "":
+		case ev.name == claudeDecision && ev.toolUseID != "" && ev.decision != "reject": // a refused call has no result
 			decisions[ev.toolUseID] = append(decisions[ev.toolUseID], i)
 		case ev.name == claudeHookStart && ev.hook != "":
-			starts[ev.hook] = append(starts[ev.hook], i)
+			starts[hookKey(ev)] = append(starts[hookKey(ev)], i)
 		}
 	}
 
@@ -148,13 +150,26 @@ func mergeClaudePairs(nodes []*SpanNode, events []claudeEvent, members []int, re
 		case ev.name == claudeResult && ev.toolUseID != "":
 			waiting, key = decisions, ev.toolUseID
 		case ev.name == claudeHookComplete && ev.hook != "":
-			waiting, key = starts, ev.hook
+			waiting, key = starts, hookKey(ev)
 		default:
 			continue
 		}
 		queue := waiting[key]
 		if len(queue) == 0 || nodes[queue[0]].Span.StartNs > nodes[i].Span.StartNs {
 			continue
+		}
+		if ev.name == claudeHookComplete {
+			open := 0
+			for open < len(queue) && nodes[queue[open]].Span.StartNs <= nodes[i].Span.StartNs {
+				open++
+			}
+			if open > 1 {
+				// Hooks that ran at the same time: nothing says which one this is.
+				if unclear[key]++; unclear[key] == open {
+					starts[key], unclear[key] = queue[open:], 0
+				}
+				continue
+			}
 		}
 		first := queue[0]
 		waiting[key] = queue[1:]

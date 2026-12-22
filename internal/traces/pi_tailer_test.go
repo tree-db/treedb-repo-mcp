@@ -354,11 +354,14 @@ func TestPiTailer_EndToEndTraceStorePresencePartialLineAndRedaction(t *testing.T
 
 func TestPiTailer_SendsReportedZeroCost(t *testing.T) {
 	for cost, want := range map[string]string{
-		`,"cost":{"total":0}`:            costReported,
-		`,"cost":{"input":0,"output":0}`: costReported,
-		`,"cost":0`:                      costReported,
-		`,"cost":{}`:                     costEstimated,
-		``:                               costEstimated,
+		`,"cost":{"total":0}`:             costReported,
+		`,"cost":{"input":0,"output":0}`:  costReported,
+		`,"cost":0`:                       costReported,
+		`,"cost":{}`:                      costEstimated,
+		`,"cost":-1`:                      costEstimated,
+		`,"cost":{"total":-1}`:            costEstimated,
+		`,"cost":{"input":-1,"output":0}`: costEstimated,
+		``:                                costEstimated,
 	} {
 		var scratch []byte
 		line, ok := parsePiSessionLine([]byte(`{"type":"message","id":"a","message":{"role":"assistant","model":"gpt-6.2-sol","usage":{"input":1000`+cost+`},"content":[]}}`), &scratch)
