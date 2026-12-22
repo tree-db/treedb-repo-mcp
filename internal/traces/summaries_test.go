@@ -3,15 +3,18 @@ package traces
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
@@ -688,4 +691,254 @@ func BenchmarkTraceSummaries_ListTracesGiantSessions(b *testing.B) {
 		b.ReportMetric(float64(totalScanned)/float64(b.N), "scanned_spans/op")
 		b.ReportMetric(float64(totalSummaries)/float64(b.N), "summaries_read/op")
 	})
+}
+
+// makeSummariesStuck leaves buffered writes in trace_summaries whose base is no
+// longer the stored one, as storage maintenance can. Storage then refuses every flush.
+func makeSummariesStuck(t *testing.T, ts *TraceStore) {
+	t.Helper()
+	insert := func(col *collections.Collection, key string, desc int64) error {
+		doc := fmt.Sprintf(`{"v":%d,"trace_id":%q,"status":"ok","last_span_ns_desc":%d,"start_ns":1,"dirty_flag":0}`, traceSummaryVersion, key, desc)
+		_, err := doccodec.InsertBatchJSON(col, [][]byte{[]byte("s:" + key)}, [][]byte{[]byte(doc)})
+		return err
+	}
+	if err := insert(ts.summaries.col.Load(), "stuck-buffered", 10); err != nil {
+		t.Fatal(err)
+	}
+	other, err := collections.NewCollectionManager(ts.backend).OpenCollection(ColTraceSummaries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := insert(other, "stuck-other", 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.SyncDurable(); !errors.Is(err, collections.ErrConcurrentMutation) || !strings.Contains(err.Error(), ColTraceSummaries) {
+		t.Fatalf("SyncDurable = %v, want a conflict in %s", err, ColTraceSummaries)
+	}
+}
+
+func assertSummariesMatchSpanScan(t *testing.T, label string, ts *TraceStore, q ListTracesQuery) {
+	t.Helper()
+	ctx := context.Background()
+	fromSum, err := ts.ListTraces(ctx, q)
+	if err != nil {
+		t.Fatalf("%s: ListTraces(summaries): %v", label, err)
+	}
+	if fromSum.ExecutionPath != ExecutionPathTraceSummaries {
+		t.Fatalf("%s: ExecutionPath = %q, want %q", label, fromSum.ExecutionPath, ExecutionPathTraceSummaries)
+	}
+	// Force span scan by setting MaxScanSpans.
+	scanQ := q
+	scanQ.MaxScanSpans = DefaultMaxScanSpans
+	fromScan, err := ts.ListTraces(ctx, scanQ)
+	if err != nil {
+		t.Fatalf("%s: ListTraces(span_scan): %v", label, err)
+	}
+	if len(fromSum.Traces) != len(fromScan.Traces) {
+		t.Fatalf("%s: traces count = %d (summaries) vs %d (scan)", label, len(fromSum.Traces), len(fromScan.Traces))
+	}
+	for i := range fromSum.Traces {
+		a, b := fromSum.Traces[i], fromScan.Traces[i]
+		if a.TraceID != b.TraceID || a.SpanCount != b.SpanCount || a.ErrorCount != b.ErrorCount ||
+			a.InputTokens != b.InputTokens || a.OutputTokens != b.OutputTokens {
+			t.Fatalf("%s: trace[%d] mismatch:\nsum =%+v\nscan=%+v", label, i, a, b)
+		}
+	}
+}
+
+func TestTraceSummaries_StuckCollectionDoesNotStopWrites(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var notes []string
+	now := time.Now().UTC()
+
+	for _, tc := range []struct {
+		name string
+		heal func(t *testing.T, ts *TraceStore)
+	}{
+		{"write", func(t *testing.T, ts *TraceStore) {
+			if _, err := ts.WriteSpans(ctx, []SpanRecord{{
+				TraceID: "t-after", SpanID: "s1", OpName: "chat", Model: "gpt-5",
+				Status: "ok", StartNs: now.Add(-10 * time.Second).UnixNano(), InputTokens: 7,
+			}}); err != nil {
+				t.Fatalf("WriteSpans after stuck collection: %v", err)
+			}
+		}},
+		{"builder", func(t *testing.T, ts *TraceStore) {
+			if err := ts.backfillAllSummaries(ctx); err != nil {
+				t.Fatalf("backfillAllSummaries after stuck collection: %v", err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := TraceStoreOptions{
+				DisableColumnar: true, // profile without a durable log
+				NotifyError: func(err error) {
+					mu.Lock()
+					defer mu.Unlock()
+					notes = append(notes, err.Error())
+				},
+			}
+			ts, err := OpenTraceStore(t.TempDir(), opts)
+			if err != nil {
+				t.Fatalf("OpenTraceStore: %v", err)
+			}
+			defer ts.Close()
+			ts.summaries.inUse.Store(true)
+
+			seed := []SpanRecord{
+				{TraceID: "t1", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now.Add(-3 * time.Minute).UnixNano(), InputTokens: 10},
+				{TraceID: "t2", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "error", ErrorType: "timeout", StartNs: now.Add(-2 * time.Minute).UnixNano(), InputTokens: 20},
+			}
+			if _, err := ts.WriteSpans(ctx, seed); err != nil {
+				t.Fatalf("WriteSpans seed: %v", err)
+			}
+			if err := ts.backfillAllSummaries(ctx); err != nil {
+				t.Fatalf("backfillAllSummaries seed: %v", err)
+			}
+			makeSummariesStuck(t, ts)
+
+			tc.heal(t, ts)
+			if err := ts.SyncDurable(); err != nil {
+				t.Fatalf("SyncDurable after repair: %v", err)
+			}
+			if err := ts.backfillAllSummaries(ctx); err != nil {
+				t.Fatalf("backfillAllSummaries after repair: %v", err)
+			}
+			if !ts.SummariesReady() {
+				t.Fatal("SummariesReady() = false after rebuild")
+			}
+			assertSummariesMatchSpanScan(t, "after repair", ts, ListTracesQuery{Limit: 10})
+		})
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(notes) != 2 || !strings.Contains(notes[0], "built again") || !strings.Contains(notes[1], "built again") {
+		t.Fatalf("reported errors = %q, want one reset report for each repair", notes)
+	}
+}
+
+// A summary that cannot be marked dirty or updated in no_wal_fast must not stop
+// WriteSpans and must never be served stale or omit newly written traces.
+func TestTraceSummaries_UnwritableSummaryFallsBack(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	var mu sync.Mutex
+	var notes []string
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{
+		DisableColumnar: true,
+		NotifyError: func(err error) {
+			mu.Lock()
+			defer mu.Unlock()
+			notes = append(notes, err.Error())
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+	ts.summaries.inUse.Store(true)
+
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "t1", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now.Add(-2 * time.Minute).UnixNano(), InputTokens: 10},
+	}); err != nil {
+		t.Fatalf("WriteSpans seed: %v", err)
+	}
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries seed: %v", err)
+	}
+
+	fail := errors.New("storage says no")
+	ts.summaries.failWrite = func() error { return fail }
+	// Update an existing trace twice and add a brand-new trace while summary writes fail.
+	for i := range 2 {
+		if _, err := ts.WriteSpans(ctx, []SpanRecord{
+			{TraceID: "t1", SpanID: fmt.Sprintf("s-extra-%d", i), OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now.Add(-time.Duration(60-i) * time.Second).UnixNano(), InputTokens: 5},
+			{TraceID: "t-new", SpanID: fmt.Sprintf("n-%d", i), OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now.Add(-time.Duration(30-i) * time.Second).UnixNano(), InputTokens: 3},
+		}); err != nil {
+			t.Fatalf("WriteSpans while failWrite active: %v", err)
+		}
+	}
+	res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListTraces while failWrite active: %v", err)
+	}
+	if res.ExecutionPath == ExecutionPathTraceSummaries {
+		t.Fatalf("ListTraces served trace_summaries while summaries are unreadable: %+v", res)
+	}
+	if len(res.Traces) != 2 || res.Traces[0].TraceID != "t-new" || res.Traces[0].SpanCount != 2 || res.Traces[1].TraceID != "t1" || res.Traces[1].SpanCount != 3 {
+		t.Fatalf("unexpected fallback traces: %+v", res.Traces)
+	}
+	mu.Lock()
+	gotNotes := len(notes)
+	mu.Unlock()
+	if gotNotes != 2 {
+		t.Fatalf("reported errors = %d (%q), want one per affected trace", gotNotes, notes)
+	}
+
+	ts.summaries.failWrite = nil
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries recovery: %v", err)
+	}
+	if got := ts.summaries.unreadableCount.Load(); got != 0 {
+		t.Fatalf("unreadableCount = %d after recovery, want 0", got)
+	}
+	assertSummariesMatchSpanScan(t, "after storage works again", ts, ListTracesQuery{Limit: 10})
+}
+
+func TestTraceSummaries_DurableLogReturnsError(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+	if !ts.durableLog {
+		t.Fatal("expected durableLog=true for default ProfileCommandWALDurable store")
+	}
+	ts.summaries.inUse.Store(true)
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "t1", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now.UnixNano(), InputTokens: 10},
+	}); err != nil {
+		t.Fatalf("WriteSpans seed: %v", err)
+	}
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries: %v", err)
+	}
+
+	// A durable-log store must never drop trace_summaries on concurrent mutation,
+	// because storage flushes before dropping and the conflict would persist.
+	conflict := fmt.Errorf("concurrent root modification in %s: %w", ColTraceSummaries, collections.ErrConcurrentMutation)
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resetErr := ts.resetSummaries(conflict)
+	ts.unlockWrite()
+	if !errors.Is(resetErr, collections.ErrConcurrentMutation) {
+		t.Fatalf("resetSummaries on durable-log store = %v, want ErrConcurrentMutation", resetErr)
+	}
+	if ts.summaries.resetGen.Load() != 0 {
+		t.Fatalf("resetGen = %d, durable-log store must not drop %s", ts.summaries.resetGen.Load(), ColTraceSummaries)
+	}
+	if raw, err := doccodec.GetJSON(ts.summaries.col.Load(), traceSummaryKey("t1")); err != nil || len(raw) == 0 {
+		t.Fatalf("summary row t1 missing after durable resetSummaries refusal: len=%d err=%v", len(raw), err)
+	}
+
+	fail := errors.New("storage says no")
+	ts.summaries.failWrite = func() error { return fail }
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "t2", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now.Add(time.Second).UnixNano(), InputTokens: 5},
+	}); !errors.Is(err, fail) {
+		t.Fatalf("WriteSpans on failing durable-log trace_summaries = %v, want %v", err, fail)
+	}
+	if ts.summaries.unreadableCount.Load() != 0 {
+		t.Fatalf("unreadableCount = %d on durable-log store, want 0", ts.summaries.unreadableCount.Load())
+	}
+	if _, found, err := ts.GetSpan(ctx, "t2", "s1"); err != nil || found {
+		t.Fatalf("span t2/s1 written despite prepareSummariesWrite error: found=%v err=%v", found, err)
+	}
 }

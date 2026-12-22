@@ -69,7 +69,13 @@ type traceSummaries struct {
 	pendingRebuild map[string]struct{}
 	activeRebuilds map[string]*activeRebuild // only populated while a single-trace rebuild is scanning unlocked
 
-	wake chan struct{}
+	refill          atomic.Bool   // the collection was replaced, so all summaries must be rebuilt
+	resetGen        atomic.Uint64 // bumped every time resetSummaries replaces trace_summaries
+	unreadable      sync.Map      // trace IDs whose dirty mark or update could not be persisted
+	unreadableCount atomic.Int64  // count of entries in unreadable
+
+	wake      chan struct{}
+	failWrite func() error // optional test hook, called before each summary mutation and flush
 
 	mu      sync.Mutex
 	stopped bool
@@ -543,12 +549,110 @@ func (s *TraceStore) withSummaries(ctx context.Context, fn func(*collections.Col
 			return errors.New("traces: trace_summaries collection unavailable")
 		}
 		err := fn(col)
-		if err == nil || !isRetriableWriteSpanErr(err) || attempt == 15 {
+		// Another goroutine may have replaced the collection, see resetSummaries.
+		if err == nil || attempt == 15 || (!isRetriableWriteSpanErr(err) && s.summaries.col.Load() == col) {
 			return err
 		}
 		_ = s.reopenSummariesCollection()
 		if err := sleepContext(ctx, writeSpanRetryBackoff(attempt)); err != nil {
 			return err
+		}
+	}
+}
+
+func (s *TraceStore) mutateSummaries(ctx context.Context, fn func(*collections.Collection) error) error {
+	return s.withSummaries(ctx, func(col *collections.Collection) error {
+		if s.summaries.failWrite != nil {
+			if err := s.summaries.failWrite(); err != nil {
+				return err
+			}
+		}
+		return fn(col)
+	})
+}
+
+// flushSummaries stores the buffered changes of trace_summaries so they do not
+// wedge later flushes or checkpoints if storage maintenance moves the stored
+// root. A stuck collection is replaced in stores without a durable log. The
+// caller holds writeSem.
+func (s *TraceStore) flushSummaries(ctx context.Context) error {
+	err := s.mutateSummaries(ctx, func(col *collections.Collection) error {
+		return col.Flush()
+	})
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	return s.resetSummaries(err)
+}
+
+func (s *TraceStore) flushSummariesLocked(ctx context.Context) error {
+	if err := s.lockWrite(ctx); err != nil {
+		return err
+	}
+	defer s.unlockWrite()
+	if err := s.flushSummaries(ctx); err != nil {
+		return fmt.Errorf("traces: flush summaries: %w", err)
+	}
+	return nil
+}
+
+// resetSummaries replaces trace_summaries with an empty collection when cause
+// says that storage keeps refusing its buffered changes. The builder fills it
+// again. Any other cause is returned. The caller holds writeSem.
+//
+// A store with a durable log keeps the collection, because there storage
+// flushes before it drops, which fails for the same reason.
+func (s *TraceStore) resetSummaries(cause error) error {
+	if s.durableLog || !isRetriableReadSpanErr(cause) {
+		return cause
+	}
+	if _, err := s.manager.DropCollection(ColTraceSummaries); err != nil {
+		return errors.Join(cause, fmt.Errorf("traces: drop collection %q: %w", ColTraceSummaries, err))
+	}
+	s.summaries.col.Store(nil)
+	s.summaries.resetGen.Add(1)
+	s.summaries.hasReadyState.Store(false)
+	s.markSummariesReady(false)
+	s.summaries.reconciledPruneGen.Store(0)
+	s.summaries.unreadable.Clear()
+	s.summaries.unreadableCount.Store(0)
+	clear(s.summaries.pendingRebuild)
+	for _, ar := range s.summaries.activeRebuilds {
+		ar.dirty = true
+	}
+	if err := s.openTraceSummaries(); err != nil {
+		return errors.Join(cause, err)
+	}
+	if s.opts.NotifyError != nil {
+		s.opts.NotifyError(fmt.Errorf("traces: trace summaries are built again, because storage failed: %w", cause))
+	}
+	s.summaries.refill.Store(true)
+	s.wakeSummaries()
+	return nil
+}
+
+func (s *TraceStore) markSummaryUnreadable(traceID string, cause error) {
+	if traceID == "" {
+		return
+	}
+	if _, loaded := s.summaries.unreadable.LoadOrStore(traceID, struct{}{}); !loaded {
+		s.summaries.unreadableCount.Add(1)
+		if s.opts.NotifyError != nil {
+			s.opts.NotifyError(fmt.Errorf("traces: trace summary for %q cannot be updated, falling back to span scan: %w", traceID, cause))
+		}
+	}
+}
+
+func (s *TraceStore) clearSummaryUnreadable(traceID string) {
+	if _, loaded := s.summaries.unreadable.LoadAndDelete(traceID); loaded {
+		for {
+			cur := s.summaries.unreadableCount.Load()
+			if cur <= 0 {
+				return
+			}
+			if s.summaries.unreadableCount.CompareAndSwap(cur, cur-1) {
+				return
+			}
 		}
 	}
 }
@@ -617,14 +721,22 @@ func upsertSummariesBatch(col *collections.Collection, ids, docs [][]byte) error
 	return nil
 }
 
+// writeSummariesState writes and flushes m:state. The caller holds writeSem.
 func (s *TraceStore) writeSummariesState(ctx context.Context, st traceSummariesStateDoc) error {
 	raw, err := jsoncodec.Marshal(&st)
 	if err != nil {
 		return err
 	}
-	return s.withSummaries(ctx, func(col *collections.Collection) error {
+	err = s.mutateSummaries(ctx, func(col *collections.Collection) error {
 		return upsertSummariesBatch(col, [][]byte{summaryStateKey}, [][]byte{raw})
 	})
+	if err == nil {
+		return s.flushSummaries(ctx)
+	}
+	if ctx.Err() != nil {
+		return err
+	}
+	return s.resetSummaries(err)
 }
 
 func (s *TraceStore) summariesActive() bool {
@@ -715,6 +827,9 @@ func (s *TraceStore) stopSummaries() {
 }
 
 func (s *TraceStore) runSummaries(ctx context.Context) {
+	if err := s.flushSummariesLocked(ctx); err != nil && ctx.Err() == nil && s.opts.NotifyError != nil {
+		s.opts.NotifyError(fmt.Errorf("traces: summary flush: %w", err))
+	}
 	if err := s.ensureSummariesReady(ctx); err != nil && ctx.Err() == nil && s.opts.NotifyError != nil {
 		s.opts.NotifyError(fmt.Errorf("traces: summary startup: %w", err))
 	}
@@ -722,7 +837,10 @@ func (s *TraceStore) runSummaries(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !s.summaries.ready.Load() {
+		if err := s.flushSummariesLocked(ctx); err != nil && ctx.Err() == nil && s.opts.NotifyError != nil {
+			s.opts.NotifyError(fmt.Errorf("traces: summary flush: %w", err))
+		}
+		if !s.summaries.ready.Load() || s.summaries.refill.Load() {
 			if err := s.ensureSummariesReady(ctx); err != nil && ctx.Err() == nil && s.opts.NotifyError != nil {
 				s.opts.NotifyError(fmt.Errorf("traces: summary backfill: %w", err))
 			}
@@ -772,28 +890,44 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 	}()
 
 	// Fence any in-flight WriteSpans that checked summariesActive() and got a
-	// nil plan before StartSummaries set inUse=true so it commits before we scan.
+	// nil plan before StartSummaries set inUse=true so it commits before we scan,
+	// and flush any buffered changes (replacing a stuck collection in no_wal_fast).
 	if err := s.lockWrite(ctx); err != nil {
 		return err
 	}
-	s.unlockWrite()
-
+	flushErr := s.flushSummaries(ctx)
+	startResetGen := s.summaries.resetGen.Load()
+	if flushErr == nil {
+		s.summaries.refill.Store(false)
+	}
 	// Capture pruneMutationGen BEFORE scanning spans so any overlapping Prune
 	// is reconciled instead of acknowledged as already swept.
 	startPruneGen := s.pruneMutationGen.Load()
-
-	if err := s.writeSummariesState(ctx, traceSummariesStateDoc{
+	if flushErr != nil {
+		s.unlockWrite()
+		return flushErr
+	}
+	stateErr := s.writeSummariesState(ctx, traceSummariesStateDoc{
 		V:     traceSummaryVersion,
 		Ready: false,
-	}); err != nil {
-		return err
+	})
+	resetDuringState := s.summaries.resetGen.Load() != startResetGen
+	s.unlockWrite()
+	if stateErr != nil {
+		return stateErr
+	}
+	if resetDuringState {
+		return nil
 	}
 	s.summaries.hasReadyState.Store(false)
 	s.markSummariesReady(false)
 
 	// Clear any stale entries from an older version before scanning spans.
-	if err := s.clearSummaryRows(ctx); err != nil {
+	if err := s.clearSummaryRows(ctx, startResetGen); err != nil {
 		return err
+	}
+	if s.summaries.resetGen.Load() != startResetGen {
+		return nil
 	}
 
 	// Scan all spans in primary-key order! Because SpanKey is
@@ -805,15 +939,37 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 
 	flushIDs := make([][]byte, 0, summaryBackfillPage)
 	flushDocs := make([][]byte, 0, summaryBackfillPage)
+	flushTraceIDs := make([]string, 0, summaryBackfillPage)
 	flushBatch := func() error {
 		if len(flushIDs) == 0 {
 			return nil
 		}
-		err := s.withSummaries(ctx, func(col *collections.Collection) error {
+		if err := s.lockWrite(ctx); err != nil {
+			return err
+		}
+		defer s.unlockWrite()
+		if s.summaries.resetGen.Load() != startResetGen {
+			flushIDs = flushIDs[:0]
+			flushDocs = flushDocs[:0]
+			flushTraceIDs = flushTraceIDs[:0]
+			return nil
+		}
+		err := s.mutateSummaries(ctx, func(col *collections.Collection) error {
 			return upsertSummariesBatch(col, flushIDs, flushDocs)
 		})
+		if err == nil {
+			err = s.flushSummaries(ctx)
+		} else if ctx.Err() == nil {
+			err = s.resetSummaries(err)
+		}
+		if err == nil && s.summaries.resetGen.Load() == startResetGen {
+			for _, tid := range flushTraceIDs {
+				s.clearSummaryUnreadable(tid)
+			}
+		}
 		flushIDs = flushIDs[:0]
 		flushDocs = flushDocs[:0]
+		flushTraceIDs = flushTraceIDs[:0]
 		return err
 	}
 	appendCur := func() error {
@@ -827,6 +983,7 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 		}
 		flushIDs = append(flushIDs, traceSummaryKey(curID))
 		flushDocs = append(flushDocs, raw)
+		flushTraceIDs = append(flushTraceIDs, curID)
 		hasCur = false
 		if len(flushIDs) >= summaryBackfillPage {
 			return flushBatch()
@@ -913,10 +1070,16 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 	if err := flushBatch(); err != nil {
 		return err
 	}
+	if s.summaries.resetGen.Load() != startResetGen {
+		return nil
+	}
 
 	// Reconcile any traces written concurrently during the backfill scan.
 	if err := s.reconcileDirtySummaries(ctx); err != nil {
 		return err
+	}
+	if s.summaries.resetGen.Load() != startResetGen {
+		return nil
 	}
 
 	settledPruneGen := startPruneGen
@@ -925,29 +1088,51 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 		// the worker immediately re-runs backfillAllSummaries and reads fall back.
 		s.wakeSummaries()
 	}
-	if err := s.writeSummariesState(ctx, traceSummariesStateDoc{
-		V:         traceSummaryVersion,
-		Ready:     settledPruneGen == s.pruneMutationGen.Load(),
-		RebuiltAt: time.Now().UTC().UnixNano(),
-		PruneGen:  settledPruneGen,
-	}); err != nil {
+	if err := s.lockWrite(ctx); err != nil {
 		return err
 	}
+	if s.summaries.resetGen.Load() != startResetGen {
+		s.unlockWrite()
+		return nil
+	}
+	// Do not mark ready while any trace summary remains unreadable on disk.
+	ready := settledPruneGen == s.pruneMutationGen.Load() && s.summaries.unreadableCount.Load() == 0
+	stateErr = s.writeSummariesState(ctx, traceSummariesStateDoc{
+		V:         traceSummaryVersion,
+		Ready:     ready,
+		RebuiltAt: time.Now().UTC().UnixNano(),
+		PruneGen:  settledPruneGen,
+	})
+	resetAfterState := s.summaries.resetGen.Load() != startResetGen
+	s.unlockWrite()
+	if stateErr != nil {
+		return stateErr
+	}
+	if resetAfterState {
+		return nil
+	}
 	s.summaries.reconciledPruneGen.Store(settledPruneGen)
-	if settledPruneGen == s.pruneMutationGen.Load() {
+	if ready {
 		s.summaries.hasReadyState.Store(true)
 		s.markSummariesReady(true)
 	}
 	return nil
 }
 
-func (s *TraceStore) clearSummaryRows(ctx context.Context) error {
+func (s *TraceStore) clearSummaryRows(ctx context.Context, startResetGen uint64) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		var delIDs [][]byte
-		err := s.withSummaries(ctx, func(col *collections.Collection) error {
+		if err := s.lockWrite(ctx); err != nil {
+			return err
+		}
+		if s.summaries.resetGen.Load() != startResetGen {
+			s.unlockWrite()
+			return nil
+		}
+		err := s.mutateSummaries(ctx, func(col *collections.Collection) error {
 			_, sErr := col.ScanBorrowedDocumentsRangeFunc(collections.PrimaryKeyRangeScanOptions{
 				Start:          summaryKeyPrefix,
 				HasStart:       true,
@@ -965,10 +1150,17 @@ func (s *TraceStore) clearSummaryRows(ctx context.Context) error {
 			_, sErr = col.DeleteBatch(delIDs)
 			return sErr
 		})
+		if err == nil && len(delIDs) > 0 {
+			err = s.flushSummaries(ctx)
+		} else if err != nil && ctx.Err() == nil {
+			err = s.resetSummaries(err)
+		}
+		resetNow := s.summaries.resetGen.Load() != startResetGen
+		s.unlockWrite()
 		if err != nil {
 			return err
 		}
-		if len(delIDs) < summaryBackfillPage {
+		if resetNow || len(delIDs) < summaryBackfillPage {
 			return nil
 		}
 	}
@@ -984,6 +1176,7 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 		if err := s.lockWrite(ctx); err != nil {
 			return err
 		}
+		startResetGen := s.summaries.resetGen.Load()
 		for tid := range s.summaries.pendingRebuild {
 			if _, seen := attempted[tid]; seen {
 				continue
@@ -998,6 +1191,21 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 		}
 		s.unlockWrite()
 
+		// Also pick up any unreadable traces whose prior dirty/update write failed.
+		if len(traceIDs) < summaryBackfillPage && s.summaries.unreadableCount.Load() > 0 {
+			s.summaries.unreadable.Range(func(k, _ any) bool {
+				tid, ok := k.(string)
+				if !ok || tid == "" || slices.Contains(traceIDs, tid) {
+					return true
+				}
+				if _, seen := attempted[tid]; seen {
+					return true
+				}
+				traceIDs = append(traceIDs, tid)
+				return len(traceIDs) < summaryBackfillPage
+			})
+		}
+
 		// Also pick up any persisted dirty_flag == 1 rows left by a crash.
 		if len(traceIDs) < summaryBackfillPage {
 			var indexedIDs [][]byte
@@ -1007,6 +1215,9 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 				return fErr
 			})
 			if err != nil {
+				if s.summaries.resetGen.Load() != startResetGen {
+					return nil
+				}
 				return err
 			}
 			for _, id := range indexedIDs {
@@ -1026,6 +1237,9 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 			return nil
 		}
 		for _, tid := range traceIDs {
+			if s.summaries.resetGen.Load() != startResetGen {
+				return nil
+			}
 			attempted[tid] = struct{}{}
 			if err := s.rebuildSingleSummary(ctx, tid); err != nil {
 				return err
@@ -1168,21 +1382,46 @@ func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) e
 	}
 	defer s.unlockWrite()
 
+	startResetGen := s.summaries.resetGen.Load()
 	key := traceSummaryKey(traceID)
+	var writeErr error
 	if !hasAny {
-		return s.withSummaries(ctx, func(sc *collections.Collection) error {
+		writeErr = s.mutateSummaries(ctx, func(sc *collections.Collection) error {
 			_, err := sc.DeleteBatch([][]byte{key})
 			return err
 		})
+	} else {
+		doc.setDirty(false)
+		raw, mErr := jsoncodec.Marshal(&doc)
+		if mErr != nil {
+			s.summaries.pendingRebuild[traceID] = struct{}{}
+			return mErr
+		}
+		writeErr = s.mutateSummaries(ctx, func(sc *collections.Collection) error {
+			return upsertSummariesBatch(sc, [][]byte{key}, [][]byte{raw})
+		})
 	}
-	doc.setDirty(false)
-	raw, err := jsoncodec.Marshal(&doc)
-	if err != nil {
-		return err
+	if writeErr == nil {
+		writeErr = s.flushSummaries(ctx)
+	} else if ctx.Err() == nil {
+		writeErr = s.resetSummaries(writeErr)
 	}
-	return s.withSummaries(ctx, func(sc *collections.Collection) error {
-		return upsertSummariesBatch(sc, [][]byte{key}, [][]byte{raw})
-	})
+	if writeErr == nil {
+		if s.summaries.resetGen.Load() == startResetGen {
+			s.clearSummaryUnreadable(traceID)
+		}
+		return nil
+	}
+	if ctx.Err() != nil {
+		s.summaries.pendingRebuild[traceID] = struct{}{}
+		return writeErr
+	}
+	if !s.durableLog {
+		s.markSummaryUnreadable(traceID, writeErr)
+	}
+	s.summaries.pendingRebuild[traceID] = struct{}{}
+	s.wakeSummaries()
+	return writeErr
 }
 
 type summaryWritePlan struct {
@@ -1282,9 +1521,10 @@ func (s *TraceStore) prepareSummariesWrite(ctx context.Context, spans []SpanReco
 		}
 	}
 
+	startResetGen := s.summaries.resetGen.Load()
 	dirtyIDs := make([][]byte, 0, len(plan.traceIDs))
 	dirtyDocs := make([][]byte, 0, len(plan.traceIDs))
-	if err := s.withSummaries(ctx, func(col *collections.Collection) error {
+	err := s.mutateSummaries(ctx, func(col *collections.Collection) error {
 		dirtyIDs = dirtyIDs[:0]
 		dirtyDocs = dirtyDocs[:0]
 		for _, tid := range plan.traceIDs {
@@ -1341,8 +1581,28 @@ func (s *TraceStore) prepareSummariesWrite(ctx context.Context, spans []SpanReco
 			dirtyDocs = append(dirtyDocs, enc)
 		}
 		return upsertSummariesBatch(col, dirtyIDs, dirtyDocs)
-	}); err != nil {
-		return nil, fmt.Errorf("traces: mark summaries dirty: %w", err)
+	})
+	if err == nil {
+		err = s.flushSummaries(ctx)
+	} else if ctx.Err() == nil {
+		err = s.resetSummaries(err)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if s.durableLog {
+			return nil, fmt.Errorf("traces: mark summaries dirty: %w", err)
+		}
+		for _, tid := range plan.traceIDs {
+			s.markSummaryUnreadable(tid, err)
+			s.summaries.pendingRebuild[tid] = struct{}{}
+		}
+		s.wakeSummaries()
+		return nil, nil
+	}
+	if s.summaries.resetGen.Load() != startResetGen {
+		return nil, nil
 	}
 	return plan, nil
 }
@@ -1397,14 +1657,39 @@ func (s *TraceStore) finishSummariesWrite(ctx context.Context, plan *summaryWrit
 			docs = append(docs, raw)
 		}
 		if len(ids) > 0 {
-			if err := s.withSummaries(ctx, func(col *collections.Collection) error {
+			startResetGen := s.summaries.resetGen.Load()
+			err := s.mutateSummaries(ctx, func(col *collections.Collection) error {
 				return upsertSummariesBatch(col, ids, docs)
-			}); err != nil {
+			})
+			if err == nil {
+				err = s.flushSummaries(ctx)
+			} else if ctx.Err() == nil {
+				err = s.resetSummaries(err)
+			}
+			if err != nil {
+				if ctx.Err() != nil {
+					for tid := range merged {
+						s.summaries.pendingRebuild[tid] = struct{}{}
+					}
+					s.wakeSummaries()
+					return err
+				}
+				if s.durableLog {
+					for tid := range merged {
+						s.summaries.pendingRebuild[tid] = struct{}{}
+					}
+					s.wakeSummaries()
+					return err
+				}
 				for tid := range merged {
+					s.markSummaryUnreadable(tid, err)
 					s.summaries.pendingRebuild[tid] = struct{}{}
 				}
 				s.wakeSummaries()
-				return err
+				return nil
+			}
+			if s.summaries.resetGen.Load() != startResetGen {
+				return nil
 			}
 		}
 	}
@@ -1468,7 +1753,12 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 	if s == nil || !s.SummariesReady() {
 		return zero, false, nil
 	}
+	if s.summaries.unreadableCount.Load() > 0 {
+		s.wakeSummaries()
+		return zero, false, nil
+	}
 	genAtStart := s.summaries.buildGen.Load()
+	resetGenAtStart := s.summaries.resetGen.Load()
 	pruneAtStart := s.pruneMutationGen.Load()
 	// If Prune ran since the last summary reconciliation, fall back until the
 	// background worker completes a full rebuild (Prune may use any cutoff).
@@ -1592,6 +1882,11 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 				needFallback = true
 				return false, nil
 			}
+			if _, unreadable := s.summaries.unreadable.Load(tid); unreadable {
+				s.wakeSummaries()
+				needFallback = true
+				return false, nil
+			}
 			if d.ToolsCapped {
 				needFallback = true
 				return false, nil
@@ -1649,6 +1944,9 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 		_ = reader.Close()
 		s.mu.RUnlock()
 		if scanErr != nil {
+			if s.summaries.resetGen.Load() != resetGenAtStart {
+				return zero, false, nil
+			}
 			return zero, false, scanErr
 		}
 		if needFallback {
@@ -1715,7 +2013,9 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 	if rangeTruncated && hasCutoff && lastCutoffDescKey == math.MaxInt64 {
 		return zero, false, nil
 	}
-	if !s.SummariesReady() || s.summaries.buildGen.Load() != genAtStart ||
+	if !s.SummariesReady() || s.summaries.unreadableCount.Load() > 0 ||
+		s.summaries.resetGen.Load() != resetGenAtStart ||
+		s.summaries.buildGen.Load() != genAtStart ||
 		s.pruneMutationGen.Load() != pruneAtStart ||
 		s.pruneMutationGen.Load() != s.summaries.reconciledPruneGen.Load() {
 		return zero, false, nil
