@@ -242,7 +242,7 @@ func readPriceAttrs(attributesJSON string) (priceAttrs, bool) {
 			a.codexCacheWrite, err = tokenCount(val, dt)
 		case "cache_creation_1h_tokens":
 			a.claudeLongWrite, err = tokenCount(val, dt)
-			a.hasClaudeLongTTL = err == nil
+			a.hasClaudeLongTTL = err == nil && dt != jsonparser.Null
 		}
 		return err
 	})
