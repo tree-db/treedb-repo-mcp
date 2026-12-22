@@ -1066,9 +1066,24 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 			DurationMs:     dur.Milliseconds(),
 			ToolArgsJSON:   telemetry.SanitizeJSONPayload(args, 4096),
 			ToolResultText: telemetry.SanitizeTextPreview(respText, 4096),
-			ErrorMessage:   errMsg,
+			ErrorMessage:   boundedSpanErrorPreview(errMsg, 4096),
 		}})
 	}
+}
+
+func boundedSpanErrorPreview(raw string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	s := telemetry.SanitizeTextPreview(raw, maxBytes)
+	if len(s) <= maxBytes {
+		return strings.Clone(s)
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.Clone(s[:cut])
 }
 
 func isValidNonZeroHexID(s string, wantLen int) bool {

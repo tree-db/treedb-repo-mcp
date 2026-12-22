@@ -202,3 +202,22 @@ func TestMCPServer_MCPCallsNeverBlockOnSlowTraceStore(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 }
+
+func TestBoundedSpanErrorPreview(t *testing.T) {
+	// ASCII oversized error is truncated to maxBytes and cloned (no backing retention).
+	longASCII := strings.Repeat("x", 10000)
+	got := boundedSpanErrorPreview(longASCII, 4096)
+	if len(got) != 4096 {
+		t.Fatalf("len(got) = %d, want 4096", len(got))
+	}
+
+	// Multibyte UTF-8 error respects byte cap and ends on a valid rune boundary.
+	longUTF8 := strings.Repeat("é", 3000)
+	gotUTF8 := boundedSpanErrorPreview(longUTF8, 4096)
+	if len(gotUTF8) > 4096 {
+		t.Fatalf("len(gotUTF8) = %d, want <= 4096", len(gotUTF8))
+	}
+	if len(gotUTF8)%2 != 0 {
+		t.Fatalf("expected valid 2-byte UTF-8 boundary, got len=%d", len(gotUTF8))
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -790,6 +791,38 @@ func TestIngestQueue_FlushTimeoutUnblocksNextBatch(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("second batch never flushed after first batch FlushTimeout; stats=%+v", q.Stats())
+}
+
+func TestTraceStore_CloseReportsDrainFlushTimeoutFailures(t *testing.T) {
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	ts.asyncFlushTimeout = 50 * time.Millisecond
+	ts.asyncShutdownTimeout = 2 * time.Second
+
+	if err := ts.lockWrite(context.Background()); err != nil {
+		t.Fatalf("lockWrite: %v", err)
+	}
+	if enq, drop, err := ts.EnqueueAsync([]SpanRecord{{
+		TraceID:   "drain-ft-tr",
+		SpanID:    "drain-ft-sp",
+		StartNs:   time.Now().UTC().UnixNano(),
+		InputText: "hits flush timeout during drain",
+	}}); err != nil || enq != 1 || drop != 0 {
+		ts.unlockWrite()
+		t.Fatalf("EnqueueAsync = (%d, %d, %v), want (1, 0, nil)", enq, drop, err)
+	}
+
+	closeErr := ts.Close()
+	ts.unlockWrite()
+	if closeErr == nil || !strings.Contains(closeErr.Error(), "failed 1 span(s) during drain") {
+		t.Fatalf("Close err = %v, want drain failure error for 1 span", closeErr)
+	}
+	stats := ts.AsyncQueueStats()
+	if stats.FailedSpans != 1 || stats.EnqueuedSpans != 1 {
+		t.Fatalf("AsyncQueueStats after Close = %+v, want EnqueuedSpans=1 FailedSpans=1", stats)
+	}
 }
 
 func TestTraceStore_CompactStorageOptionsAllowsCoalesceAndSmallLaneConsolidation(t *testing.T) {

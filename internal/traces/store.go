@@ -51,6 +51,8 @@ type TraceStore struct {
 	asyncQueueMu         sync.Mutex
 	asyncQueue           *IngestQueue
 	asyncClosed          atomic.Bool
+	lastAsyncQueueStats  IngestQueueStats
+	asyncFlushTimeout    time.Duration // 0 defaults to defaultAsyncQueueFlushTimeout (2s)
 	asyncShutdownTimeout time.Duration // 0 defaults to 5s
 
 	tmplEnc             collections.TemplateV1Encoder
@@ -588,11 +590,15 @@ func (s *TraceStore) EnqueueAsync(spans []SpanRecord) (enqueued int, dropped int
 	}
 	q := s.asyncQueue
 	if q == nil {
+		flushTimeout := s.asyncFlushTimeout
+		if flushTimeout <= 0 {
+			flushTimeout = defaultAsyncQueueFlushTimeout
+		}
 		q = NewIngestQueue(s, IngestQueueOptions{
 			Capacity:          DefaultIngestQueueCapacity,
 			BatchSize:         defaultAsyncQueueBatchSize,
 			FlushInterval:     defaultAsyncQueueFlushInterval,
-			FlushTimeout:      defaultAsyncQueueFlushTimeout,
+			FlushTimeout:      flushTimeout,
 			DropOnFull:        true,
 			IsolateSpanErrors: true,
 		})
@@ -603,14 +609,19 @@ func (s *TraceStore) EnqueueAsync(spans []SpanRecord) (enqueued int, dropped int
 }
 
 // AsyncQueueStats returns a point-in-time snapshot of the lazy async ingest
-// queue counters (zero value if EnqueueAsync has never been called).
+// queue counters (zero value if EnqueueAsync has never been called, or the
+// final drained counters after Close).
 func (s *TraceStore) AsyncQueueStats() IngestQueueStats {
 	if s == nil {
 		return IngestQueueStats{}
 	}
 	s.asyncQueueMu.Lock()
 	q := s.asyncQueue
+	finalStats := s.lastAsyncQueueStats
 	s.asyncQueueMu.Unlock()
+	if q == nil {
+		return finalStats
+	}
 	return q.Stats()
 }
 
@@ -1113,6 +1124,7 @@ func (s *TraceStore) Close() error {
 	s.asyncQueue = nil
 	s.asyncQueueMu.Unlock()
 	if asyncQ != nil {
+		failedBefore := asyncQ.Stats().FailedSpans
 		timeout := s.asyncShutdownTimeout
 		if timeout <= 0 {
 			timeout = 5 * time.Second
@@ -1126,6 +1138,13 @@ func (s *TraceStore) Close() error {
 			errs = append(errs, fmt.Errorf("traces: shutdown async queue: %w", err))
 		}
 		cancel()
+		finalStats := asyncQ.Stats()
+		s.asyncQueueMu.Lock()
+		s.lastAsyncQueueStats = finalStats
+		s.asyncQueueMu.Unlock()
+		if drainFailed := finalStats.FailedSpans - failedBefore; drainFailed > 0 {
+			errs = append(errs, fmt.Errorf("traces: async queue failed %d span(s) during drain", drainFailed))
+		}
 	}
 
 	s.mu.Lock()
