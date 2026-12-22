@@ -49,7 +49,7 @@ test('can() enforces global roles, disabled/unauthenticated checks, and per-repo
   assert.equal(can(admin, 'write'), true);
   assert.equal(can(admin, 'manage_acl'), true);
 
-  // Per-repo grants as object map with namespace wildcard and explicit deny.
+  // Global role cap applies and non-admin repo actions require a matching grant.
   const granted = {
     id: 'u4',
     role: 'viewer',
@@ -59,25 +59,38 @@ test('can() enforces global roles, disabled/unauthenticated checks, and per-repo
       'secret/private': 'none',
     },
   };
-  assert.equal(can(granted, 'write', 'tree-db/treedb-repo-mcp'), true);
+  // Viewer role cap prevents write even with a member grant.
+  assert.equal(can(granted, 'write', 'tree-db/treedb-repo-mcp'), false);
+  assert.equal(can(granted, 'read', 'tree-db/treedb-repo-mcp'), true);
   assert.equal(can(granted, 'write', 'tree-db/other'), false);
   assert.equal(can(granted, 'read', 'tree-db/other'), true);
   assert.equal(can(granted, 'read', 'secret/private'), false);
+  // No fallback to global role when no grant matches the repo.
+  assert.equal(can(member, 'read', 'org/ungranted'), false);
+  assert.equal(can(member, 'write', 'org/ungranted'), false);
 
-  // Per-repo grants as array of grant records.
-  const scoped = {
+  // Server ACLGrant shape: singular action, namespace scoping, expiry, and role cap.
+  const nowMs = Date.parse('2026-06-01T12:00:00Z');
+  const serverMember = {
     id: 'u5',
-    role: 'viewer',
-    repo_scoped: true,
+    role: 'member',
     grants: [
-      { repo: 'org/alpha', role: 'member' },
-      { repo: 'org/beta', actions: ['read', 'review'] },
+      { repo: 'org/alpha', namespace: 'docs/*', action: 'write' },
+      { repo: 'org/beta', action: 'admin' }, // capped by member role
+      { repo: 'org/expired', action: 'read', expires_at: '2026-06-01T11:59:59Z' },
+      { repo: 'org/future', action: 'read', expires_at: '2026-06-01T12:00:01Z' },
     ],
   };
-  assert.equal(can(scoped, 'write', 'org/alpha'), true);
-  assert.equal(can(scoped, 'review', 'org/beta'), true);
-  assert.equal(can(scoped, 'write', 'org/beta'), false);
-  assert.equal(can(scoped, 'read', 'org/gamma'), false);
+  assert.equal(can(serverMember, 'write', 'org/alpha', { namespace: 'docs/api', now: nowMs }), true);
+  assert.equal(can(serverMember, 'read', 'org/alpha', { namespace: 'docs/api', now: nowMs }), true);
+  assert.equal(can(serverMember, 'read', 'org/alpha', { namespace: 'private/x', now: nowMs }), false);
+  assert.equal(can(serverMember, 'read', 'org/alpha', { now: nowMs }), false);
+  // Member capped below admin even with action: 'admin' grant.
+  assert.equal(can(serverMember, 'write', 'org/beta', { now: nowMs }), true);
+  assert.equal(can(serverMember, 'delete', 'org/beta', { now: nowMs }), false);
+  // Expiry enforced.
+  assert.equal(can(serverMember, 'read', 'org/expired', { now: nowMs }), false);
+  assert.equal(can(serverMember, 'read', 'org/future', { now: nowMs }), true);
 });
 
 test('login gate reducer and deriveGateStatus transition cleanly', () => {
@@ -106,14 +119,15 @@ test('login gate reducer and deriveGateStatus transition cleanly', () => {
   assert.equal(state.principal, null);
 });
 
-test('createAuthClient handles 200, 401, 403, and logout', async () => {
+test('createAuthClient defaults to /auth/me & /auth/logout, sends CSRF header, and clears state only on ok/401', async () => {
   const seen = [];
   let mode = 'ok';
+  let logoutStatus = 200;
   const fetchImpl = async (url, init) => {
-    seen.push({ url, method: init.method });
-    if (url.endsWith('/logout')) return new Response(null, { status: 204 });
+    seen.push({ url, method: init.method, headers: init.headers || {} });
+    if (url.endsWith('/auth/logout')) return new Response(null, { status: logoutStatus });
     if (mode === 'ok') {
-      return new Response(JSON.stringify({ principal: { id: 'alice', role: 'member' } }), {
+      return new Response(JSON.stringify({ user_id: 'alice', role: 'member', csrf_token: 'csrf-123' }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
@@ -130,6 +144,20 @@ test('createAuthClient handles 200, 401, 403, and logout', async () => {
   assert.equal(auth.can('write'), true);
   assert.equal(auth.can('admin'), false);
 
+  // Failed logout (e.g., 500) must preserve local authenticated state.
+  logoutStatus = 500;
+  await auth.logout();
+  assert.equal(auth.getState().status, 'authenticated');
+
+  // Confirmed logout (200) sends X-CSRF-Token and clears local state.
+  logoutStatus = 200;
+  await auth.logout();
+  assert.equal(auth.getState().status, 'anonymous');
+
+  // Reload session and verify 401 on logout also clears local state.
+  await auth.loadSession();
+  assert.equal(auth.getState().status, 'authenticated');
+  logoutStatus = 401;
   await auth.logout();
   assert.equal(auth.getState().status, 'anonymous');
 
@@ -143,7 +171,11 @@ test('createAuthClient handles 200, 401, 403, and logout', async () => {
 
   assert.ok(statuses.includes('loading'));
   assert.ok(statuses.includes('authenticated'));
-  assert.ok(seen.some((r) => r.method === 'POST' && r.url.endsWith('/logout')));
+  assert.ok(seen.some((r) => r.method === 'GET' && r.url === '/auth/me'));
+  const logoutReqs = seen.filter((r) => r.method === 'POST' && r.url === '/auth/logout');
+  assert.equal(logoutReqs.length, 3);
+  assert.equal(logoutReqs[0].headers['X-CSRF-Token'], 'csrf-123');
+  assert.equal(logoutReqs[1].headers['X-CSRF-Token'], 'csrf-123');
 });
 
 test('RPCError parses Layer 3 {error: {code, message, request_id}} envelope and fallbacks', async () => {
@@ -319,6 +351,69 @@ test('createPushClient reconnects with Last-Event-ID and closes cleanly without 
   process.off('unhandledRejection', onUnhandled);
 });
 
+test('createPushClient ignores stale attempt after close()+start()', async () => {
+  const events = [];
+  const errors = [];
+  const signals = [];
+  let resolveFirst;
+  let call = 0;
+
+  const fetchImpl = async (_url, init) => {
+    call += 1;
+    signals.push(init.signal);
+    if (call === 1) {
+      // Stale attempt ignores abort and resolves later with stale data.
+      return new Promise((resolve) => {
+        resolveFirst = () => resolve(new Response(
+          'id: stale-1\nevent: update\ndata: stale\n\n',
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        ));
+      });
+    }
+    const enc = new TextEncoder();
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(enc.encode('id: live-1\nevent: update\ndata: live\n\n'));
+        init.signal.addEventListener('abort', () => {
+          try { controller.close(); } catch { /* already closed */ }
+        });
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  };
+
+  const client = createPushClient({
+    url: '/api/v2/stream',
+    fetchImpl,
+    onEvent: (evt) => events.push(evt),
+    onError: (err) => errors.push(err),
+  });
+
+  client.start();
+  client.close();
+  assert.equal(signals[0].aborted, true);
+
+  // Immediately restart before attempt 1 settles.
+  client.start();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(events.length, 1);
+  assert.equal(events[0].id, 'live-1');
+
+  // Now let stale attempt 1 resolve and finish; it must not emit or clobber attempt 2.
+  resolveFirst();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(events.length, 1);
+  assert.equal(errors.length, 0);
+  assert.equal(client.getLastEventId(), 'live-1');
+  assert.equal(signals[1].aborted, false);
+
+  client.close();
+  assert.equal(signals[1].aborted, true);
+});
+
 test('shell helpers filter nav by ACL, render gates/banners, and escape HTML', () => {
   const nav = [
     { id: 'overview', label: 'Overview', href: '/overview', action: 'read' },
@@ -339,7 +434,10 @@ test('shell helpers filter nav by ACL, render gates/banners, and escape HTML', (
   assert.match(banner, /role="alert"/);
   assert.match(banner, /data-banner-dismiss/);
 
-  assert.match(renderAuthGate({ state: { status: 'anonymous' }, appName: 'Demo' }), /Sign in to Demo/);
+  const anonGate = renderAuthGate({ state: { status: 'anonymous' }, appName: 'Demo' });
+  assert.match(anonGate, /Sign in to Demo/);
+  assert.doesNotMatch(anonGate, /href=/);
+  assert.match(renderAuthGate({ state: { status: 'anonymous' }, appName: 'Demo', loginHref: '/login' }), /href="\/login"/);
   assert.match(renderAuthGate({ state: { status: 'authenticated', principal: viewer }, requiredAction: 'manage_acl' }), /Access denied/);
   assert.equal(renderAuthGate({ state: { status: 'authenticated', principal: viewer }, requiredAction: 'read' }), '');
 

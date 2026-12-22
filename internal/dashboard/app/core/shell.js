@@ -65,7 +65,7 @@ export function renderStatusBanner({ tone = 'info', title = '', message = '', di
 export function renderAuthGate({
   state = null,
   appName = 'TreeDB',
-  loginHref = '/auth/login',
+  loginHref = '',
   requiredAction = '',
   repo = '',
 } = {}) {
@@ -101,10 +101,12 @@ export function renderAuthGate({
     </section>`;
   }
 
+  const actionHTML = loginHref
+    ? `\n    <a class="core-auth-gate-action" href="${escapeHTML(loginHref)}">Sign in</a>`
+    : '';
   return `<section class="core-auth-gate core-auth-gate--anonymous">
     <h2>Sign in to ${escapeHTML(appName)}</h2>
-    <p>Authentication is required to continue.</p>
-    <a class="core-auth-gate-action" href="${escapeHTML(loginHref)}">Sign in</a>
+    <p>Authentication is required to continue.</p>${actionHTML}
   </section>`;
 }
 
@@ -119,7 +121,7 @@ export function renderAppShell({
   principal = null,
   banner = null,
   authState = null,
-  loginHref = '/auth/login',
+  loginHref = '',
   requiredAction = '',
   repo = '',
   content = '',

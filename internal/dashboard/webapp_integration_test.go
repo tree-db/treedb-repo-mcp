@@ -190,12 +190,16 @@ func TestWebAppIntegrationEndToEnd(t *testing.T) {
 
 	h := NewStandalone(nil, nil)
 	h.SetWebAppConfig(WebAppConfig{
-		AuthStore:      store,
-		AuthMiddleware: mw,
-		PushHub:        hub,
-		RPCRouter:      router,
-		LoginProviders: []auth.LoginProvider{stubLoginProvider{name: "github"}},
-		Version:        "v1-test",
+		AuthStore:              store,
+		AuthMiddleware:         mw,
+		PushHub:                hub,
+		RPCRouter:              router,
+		LoginProviders:         []auth.LoginProvider{stubLoginProvider{name: "github"}},
+		LoginURL:               "/login",
+		Version:                "v1-test",
+		StreamPolicy:           StreamPolicyProtected,
+		StreamFilterConfigured: true,
+		RPCAuthConfigured:      true,
 	})
 
 	srv := httptest.NewServer(h)
@@ -302,8 +306,8 @@ func TestWebAppIntegrationEndToEnd(t *testing.T) {
 	if len(meta.RPCRoutes) != 1 || meta.RPCRoutes[0].Name != "echo" {
 		t.Fatalf("unexpected meta rpc routes: %+v", meta.RPCRoutes)
 	}
-	if len(meta.LoginProviders) != 1 || meta.LoginProviders[0] != "github" {
-		t.Fatalf("unexpected meta login providers: %+v", meta.LoginProviders)
+	if meta.LoginURL != "/login" || len(meta.LoginProviders) != 1 || meta.LoginProviders[0] != "github" {
+		t.Fatalf("unexpected meta login info: url=%q providers=%+v", meta.LoginURL, meta.LoginProviders)
 	}
 	if len(meta.CoreAssets) != len(coreAppAssetFiles) {
 		t.Fatalf("unexpected meta core assets: %+v", meta.CoreAssets)
@@ -375,5 +379,214 @@ func TestWebAppIntegrationEndToEnd(t *testing.T) {
 		if legacy.StatusCode != http.StatusOK {
 			t.Fatalf("legacy GET %s status=%d want 200", p, legacy.StatusCode)
 		}
+	}
+}
+
+func TestWebAppStreamPolicyFailClosedAndMiddlewarePreserved(t *testing.T) {
+	hub := push.NewHub(push.Config{
+		Filter:            push.TenantRLSFilter,
+		HeartbeatInterval: 10 * time.Second,
+		RetryInterval:     time.Second,
+	})
+	defer hub.Close()
+
+	// 1. Unset StreamPolicy fails closed.
+	unsetMux := http.NewServeMux()
+	MountWebApp(unsetMux, WebAppConfig{PushHub: hub})
+	unsetSrv := httptest.NewServer(unsetMux)
+	defer unsetSrv.Close()
+
+	resp, err := http.Get(unsetSrv.URL + "/api/v2/stream")
+	if err != nil {
+		t.Fatalf("GET unset stream: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unset stream policy status=%d want 404", resp.StatusCode)
+	}
+	var unsetMeta WebAppMeta
+	metaResp, err := http.Get(unsetSrv.URL + "/api/v2/meta")
+	if err != nil {
+		t.Fatalf("GET unset meta: %v", err)
+	}
+	_ = json.NewDecoder(metaResp.Body).Decode(&unsetMeta)
+	metaResp.Body.Close()
+	if unsetMeta.PushEnabled {
+		t.Fatalf("expected PushEnabled=false when StreamPolicy unset")
+	}
+
+	// 2. Protected stream without StreamFilterConfigured fails closed.
+	store := auth.NewMemoryStore()
+	mw := auth.NewMiddleware(auth.MiddlewareConfig{Store: store, InsecureAllowHTTP: true})
+	noFilterMux := http.NewServeMux()
+	MountWebApp(noFilterMux, WebAppConfig{
+		AuthStore:      store,
+		AuthMiddleware: mw,
+		PushHub:        hub,
+		StreamPolicy:   StreamPolicyProtected,
+	})
+	noFilterSrv := httptest.NewServer(noFilterMux)
+	defer noFilterSrv.Close()
+
+	resp, err = http.Get(noFilterSrv.URL + "/api/v2/stream")
+	if err != nil {
+		t.Fatalf("GET no-filter stream: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("protected stream without filter status=%d want 404", resp.StatusCode)
+	}
+
+	// 3. Protected stream with custom ExtractPrincipal still preserves AuthMiddleware.
+	customExtractorCalled := false
+	mwMux := http.NewServeMux()
+	MountWebApp(mwMux, WebAppConfig{
+		AuthStore:              store,
+		AuthMiddleware:         mw,
+		PushHub:                hub,
+		StreamPolicy:           StreamPolicyProtected,
+		StreamFilterConfigured: true,
+		SSEOptions: &push.SSEOptions{
+			ExtractPrincipal: func(_ *http.Request) (push.Principal, error) {
+				customExtractorCalled = true
+				return push.Principal{Subject: "custom", Tenant: "acme"}, nil
+			},
+		},
+	})
+	mwSrv := httptest.NewServer(mwMux)
+	defer mwSrv.Close()
+
+	resp, err = http.Get(mwSrv.URL + "/api/v2/stream")
+	if err != nil {
+		t.Fatalf("GET protected custom-extractor stream: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated protected stream status=%d want 401", resp.StatusCode)
+	}
+	if customExtractorCalled {
+		t.Fatalf("AuthMiddleware should reject unauthenticated request before custom ExtractPrincipal")
+	}
+
+	// 4. Explicit public stream policy allows unauthenticated access.
+	pubMux := http.NewServeMux()
+	MountWebApp(pubMux, WebAppConfig{
+		PushHub:      hub,
+		StreamPolicy: StreamPolicyPublic,
+	})
+	pubSrv := httptest.NewServer(pubMux)
+	defer pubSrv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, pubSrv.URL+"/api/v2/stream", nil)
+	resp, err = pubSrv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET public stream: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("public stream status=%d want 200", resp.StatusCode)
+	}
+}
+
+func TestWebAppRPCAuthPolicyFailClosed(t *testing.T) {
+	type msgResp struct {
+		OK bool `json:"ok"`
+	}
+	router := rpc.NewRouter(rpc.RouterOptions{})
+	rpc.Handle(router, http.MethodGet, "/public", func(context.Context, rpc.Empty) (msgResp, error) {
+		return msgResp{OK: true}, nil
+	}, rpc.WithPublic(), rpc.WithName("public"))
+	rpc.Handle(router, http.MethodGet, "/private", func(context.Context, rpc.Empty) (msgResp, error) {
+		return msgResp{OK: true}, nil
+	}, rpc.WithName("private"))
+
+	// Without AuthMiddleware or RPCAuthConfigured: only public route is mounted.
+	anonMux := http.NewServeMux()
+	MountWebApp(anonMux, WebAppConfig{RPCRouter: router})
+	anonSrv := httptest.NewServer(anonMux)
+	defer anonSrv.Close()
+
+	pubResp, err := http.Get(anonSrv.URL + "/api/v2/rpc/public")
+	if err != nil {
+		t.Fatalf("GET public rpc: %v", err)
+	}
+	pubResp.Body.Close()
+	if pubResp.StatusCode != http.StatusOK {
+		t.Fatalf("public rpc status=%d want 200", pubResp.StatusCode)
+	}
+
+	privResp, err := http.Get(anonSrv.URL + "/api/v2/rpc/private")
+	if err != nil {
+		t.Fatalf("GET private rpc: %v", err)
+	}
+	privResp.Body.Close()
+	if privResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("private rpc without auth status=%d want 404", privResp.StatusCode)
+	}
+
+	var anonMeta WebAppMeta
+	metaResp, err := http.Get(anonSrv.URL + "/api/v2/meta")
+	if err != nil {
+		t.Fatalf("GET meta: %v", err)
+	}
+	_ = json.NewDecoder(metaResp.Body).Decode(&anonMeta)
+	metaResp.Body.Close()
+	if len(anonMeta.RPCRoutes) != 1 || anonMeta.RPCRoutes[0].Name != "public" {
+		t.Fatalf("expected only public route in meta, got %+v", anonMeta.RPCRoutes)
+	}
+
+	// With AuthMiddleware and no RPCAuthConfigured: public is anonymous, private requires auth (401).
+	store := auth.NewMemoryStore()
+	mw := auth.NewMiddleware(auth.MiddlewareConfig{Store: store, InsecureAllowHTTP: true})
+	guardedMux := http.NewServeMux()
+	MountWebApp(guardedMux, WebAppConfig{
+		AuthStore:      store,
+		AuthMiddleware: mw,
+		RPCRouter:      router,
+	})
+	guardedSrv := httptest.NewServer(guardedMux)
+	defer guardedSrv.Close()
+
+	pubResp, err = http.Get(guardedSrv.URL + "/api/v2/rpc/public")
+	if err != nil {
+		t.Fatalf("GET guarded public rpc: %v", err)
+	}
+	pubResp.Body.Close()
+	if pubResp.StatusCode != http.StatusOK {
+		t.Fatalf("guarded public rpc status=%d want 200", pubResp.StatusCode)
+	}
+
+	privResp, err = http.Get(guardedSrv.URL + "/api/v2/rpc/private")
+	if err != nil {
+		t.Fatalf("GET guarded private rpc: %v", err)
+	}
+	privResp.Body.Close()
+	if privResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("guarded private rpc status=%d want 401", privResp.StatusCode)
+	}
+}
+
+func TestWebAppLoginProvidersHiddenWithoutLoginURL(t *testing.T) {
+	mux := http.NewServeMux()
+	MountWebApp(mux, WebAppConfig{
+		LoginProviders: []auth.LoginProvider{stubLoginProvider{name: "github"}},
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/v2/meta")
+	if err != nil {
+		t.Fatalf("GET meta: %v", err)
+	}
+	var meta WebAppMeta
+	if err := json.NewDecoder(resp.Body).Decode(&meta); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode meta: %v", err)
+	}
+	resp.Body.Close()
+	if meta.LoginURL != "" || len(meta.LoginProviders) != 0 {
+		t.Fatalf("expected login_url and login_providers omitted without configured LoginURL, got %+v", meta)
 	}
 }

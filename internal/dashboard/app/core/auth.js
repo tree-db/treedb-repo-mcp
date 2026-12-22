@@ -50,63 +50,126 @@ function normalizeRepo(repo) {
   return repo.trim().toLowerCase();
 }
 
+const ACTION_TIER = Object.freeze({
+  viewer: 'read',
+  member: 'write',
+  admin: 'admin',
+  read: 'read',
+  write: 'write',
+});
+
+function actionToServerAction(requiredRole) {
+  return ACTION_TIER[requiredRole] || 'admin';
+}
+
+function grantActionCovers(grantAction, neededAction) {
+  if (typeof grantAction !== 'string') return false;
+  const g = grantAction.trim().toLowerCase();
+  const n = actionToServerAction(neededAction);
+  if (g === 'admin') return true;
+  if (g === 'write') return n === 'read' || n === 'write';
+  if (g === 'read') return n === 'read';
+  return false;
+}
+
+function isGrantExpired(grant, nowMs) {
+  const raw = grant?.expires_at ?? grant?.expiresAt;
+  if (raw === undefined || raw === null || raw === '') return false;
+  const expMs = typeof raw === 'number' ? raw : Date.parse(String(raw));
+  if (!Number.isFinite(expMs)) return true; // fail closed on invalid expiry
+  return nowMs >= expMs;
+}
+
 function matchRepoPattern(pattern, target) {
   const p = normalizeRepo(pattern);
   const t = normalizeRepo(target);
-  if (!p) return 0;
+  if (p === '*') return 1; // global wildcard
+  if (!p || !t) return 0;
   if (p === t) return 3; // exact match
   if (p.endsWith('/*')) {
     const prefix = p.slice(0, -1); // keep trailing '/'
     if (t.startsWith(prefix)) return 2; // namespace wildcard
   }
-  if (p === '*') return 1; // global wildcard
   return 0;
 }
 
-function extractGrantEntry(principal, repo) {
-  const grants = principal?.grants;
-  if (!grants || !repo) return null;
+function grantMatchesNamespace(grant, targetNamespace) {
+  const raw = grant?.namespace;
+  if (raw === undefined || raw === null) return true;
+  const ns = normalizeRepo(raw);
+  if (ns === '' || ns === '*') return true;
+  return matchRepoPattern(ns, targetNamespace) > 0;
+}
 
-  let bestScore = 0;
-  let bestGrant = null;
+function grantAllowsAction(grant, act, requiredRole) {
+  if (!grant || typeof grant !== 'object') return false;
+  if (typeof grant.action === 'string' && grant.action.trim() !== '') {
+    return grantActionCovers(grant.action, requiredRole);
+  }
+  if (Array.isArray(grant.actions)) {
+    const normalized = grant.actions.map((a) => String(a).trim().toLowerCase());
+    return normalized.includes('*') || normalized.includes(act);
+  }
+  if (typeof grant.role === 'string') {
+    const grantRole = normalizeRole(grant.role);
+    if (!grantRole || grantRole === 'none') return false;
+    return ROLE_RANK[grantRole] >= ROLE_RANK[requiredRole];
+  }
+  return false;
+}
+
+function evaluateGrantsForRepo(grants, targetRepo, targetNamespace, act, requiredRole, nowMs) {
+  if (!grants || !targetRepo) return false;
 
   if (Array.isArray(grants)) {
     for (const g of grants) {
       if (!g || typeof g !== 'object') continue;
-      const pattern = g.repo ?? g.namespace ?? g.scope ?? '';
-      const score = matchRepoPattern(pattern, repo);
-      if (score > bestScore) {
-        bestScore = score;
-        bestGrant = typeof g === 'string' ? { role: g } : g;
-      }
+      if (isGrantExpired(g, nowMs)) continue;
+      const pattern = g.repo ?? g.scope ?? '';
+      if (matchRepoPattern(pattern, targetRepo) === 0) continue;
+      if (!grantMatchesNamespace(g, targetNamespace)) continue;
+      if (grantAllowsAction(g, act, requiredRole)) return true;
     }
-    return bestGrant;
+    return false;
   }
 
   if (typeof grants === 'object') {
+    let bestScore = 0;
+    let bestGrant = null;
     for (const [pattern, value] of Object.entries(grants)) {
-      const score = matchRepoPattern(pattern, repo);
+      const score = matchRepoPattern(pattern, targetRepo);
+      if (score === 0) continue;
+      let entry = null;
+      if (typeof value === 'string') {
+        entry = { role: value };
+      } else if (Array.isArray(value)) {
+        entry = { actions: value };
+      } else if (value && typeof value === 'object') {
+        entry = value;
+      }
+      if (!entry) continue;
+      if (isGrantExpired(entry, nowMs)) continue;
+      if (!grantMatchesNamespace(entry, targetNamespace)) continue;
       if (score > bestScore) {
         bestScore = score;
-        if (typeof value === 'string') {
-          bestGrant = { role: value };
-        } else if (Array.isArray(value)) {
-          bestGrant = { actions: value };
-        } else if (value && typeof value === 'object') {
-          bestGrant = value;
-        }
+        bestGrant = entry;
       }
     }
+    if (!bestGrant) return false;
+    return grantAllowsAction(bestGrant, act, requiredRole);
   }
 
-  return bestGrant;
+  return false;
 }
 
 /**
  * Evaluate whether `principal` may perform `action` (optionally scoped to `repo`).
- * Mirrors Layer 1's global role + per-repo/namespace grant semantics.
+ * Mirrors Layer 1's global role cap + per-repo/namespace ACL grant semantics:
+ * - Global admins have full access across all repos and actions.
+ * - Global role caps apply (e.g., viewers cannot write even with a write grant).
+ * - Non-admin repo-scoped checks require at least one matching non-expired grant.
  */
-export function can(principal, action, repo = '') {
+export function can(principal, action, repo = '', options = {}) {
   if (!principal || typeof principal !== 'object') return false;
   if (principal.authenticated === false || principal.disabled === true) return false;
 
@@ -121,28 +184,31 @@ export function can(principal, action, repo = '') {
   // Global admins have full access across all repos and actions.
   if (globalRank >= ROLE_RANK.admin) return true;
 
-  // Check explicit action allow-list on principal if present.
-  if (Array.isArray(principal.actions) && principal.actions.some((a) => String(a).trim().toLowerCase() === act)) {
-    if (!repo || !principal.repo_scoped) return true;
-  }
+  // Global role cap: viewers can never write/admin; members cannot admin.
+  if (globalRank < requiredRank) return false;
 
   const targetRepo = normalizeRepo(repo);
   if (targetRepo) {
-    const grant = extractGrantEntry(principal, targetRepo);
-    if (grant) {
-      if (Array.isArray(grant.actions)) {
-        const normalized = grant.actions.map((a) => String(a).trim().toLowerCase());
-        if (normalized.includes('*') || normalized.includes(act)) return true;
-      }
-      const grantRole = normalizeRole(grant.role);
-      if (grantRole === 'none') return false;
-      if (grantRole && ROLE_RANK[grantRole] >= requiredRank) return true;
-      // Grant exists with lower role than required: deny if repo-scoped or grant is lower than global
-      if (grantRole && ROLE_RANK[grantRole] < requiredRank) {
-        return false;
-      }
-    }
-    if (principal.repo_scoped) return false;
+    const targetNamespace = typeof options === 'string'
+      ? normalizeRepo(options)
+      : normalizeRepo(options?.namespace);
+    const nowRaw = options && typeof options === 'object' ? options.now : undefined;
+    const nowMs = nowRaw === undefined
+      ? Date.now()
+      : (nowRaw instanceof Date ? nowRaw.getTime() : Number(nowRaw));
+    return evaluateGrantsForRepo(
+      principal.grants,
+      targetRepo,
+      targetNamespace,
+      act,
+      requiredRole,
+      nowMs,
+    );
+  }
+
+  // Check explicit action allow-list on principal if present.
+  if (Array.isArray(principal.actions) && principal.actions.some((a) => String(a).trim().toLowerCase() === act)) {
+    return !principal.repo_scoped;
   }
 
   return globalRank >= requiredRank;
@@ -229,13 +295,15 @@ export function deriveGateStatus({ status, principal, requiredAction = '', repo 
  */
 export function createAuthClient({
   baseUrl = '',
-  sessionPath = '/api/auth/session',
-  logoutPath = '/api/auth/logout',
+  sessionPath = '/auth/me',
+  logoutPath = '/auth/logout',
+  csrfHeaderName = 'X-CSRF-Token',
   credentials = 'same-origin',
   fetchImpl = globalThis.fetch,
   onChange = null,
 } = {}) {
   let state = createLoginGateState();
+  let csrfToken = '';
   const listeners = new Set();
   if (typeof onChange === 'function') listeners.add(onChange);
 
@@ -267,19 +335,23 @@ export function createAuthClient({
         headers: { Accept: 'application/json' },
       });
       if (resp.status === 401) {
+        csrfToken = '';
         return setState(reduceLoginGate(state, { type: 'SESSION_LOADED', principal: null }));
       }
       if (resp.status === 403) {
         return setState(reduceLoginGate(state, { type: 'SESSION_FORBIDDEN', error: 'Forbidden' }));
       }
       if (!resp.ok) {
+        csrfToken = '';
         return setState(reduceLoginGate(state, { type: 'SESSION_ERROR', error: `HTTP ${resp.status}` }));
       }
       const data = await resp.json();
       const principal = data?.principal ?? (data?.authenticated === false ? null : data);
+      csrfToken = principal ? String(data?.csrf_token ?? principal?.csrf_token ?? '') : '';
       return setState(reduceLoginGate(state, { type: 'SESSION_LOADED', principal }));
     } catch (err) {
       if (signal?.aborted) return state;
+      csrfToken = '';
       return setState(reduceLoginGate(state, {
         type: 'SESSION_ERROR',
         error: err?.message || 'Session check failed',
@@ -288,15 +360,24 @@ export function createAuthClient({
   }
 
   async function logout({ signal } = {}) {
+    const headers = { Accept: 'application/json' };
+    if (csrfToken) {
+      headers[csrfHeaderName] = csrfToken;
+    }
     try {
-      await fetchImpl(resolveUrl(logoutPath), {
+      const resp = await fetchImpl(resolveUrl(logoutPath), {
         method: 'POST',
         credentials,
         cache: 'no-store',
         signal,
+        headers,
       });
-    } finally {
-      setState(reduceLoginGate(state, { type: 'LOGOUT' }));
+      if (resp.ok || resp.status === 401) {
+        csrfToken = '';
+        setState(reduceLoginGate(state, { type: 'LOGOUT' }));
+      }
+    } catch {
+      // Keep local auth state until logout is confirmed or server reports 401.
     }
     return state;
   }
@@ -312,6 +393,6 @@ export function createAuthClient({
     subscribe,
     loadSession,
     logout,
-    can: (action, repo = '') => can(state.principal, action, repo),
+    can: (action, repo = '', options = {}) => can(state.principal, action, repo, options),
   };
 }

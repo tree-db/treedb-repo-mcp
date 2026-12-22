@@ -171,8 +171,13 @@ export function createPushClient({
   let lastError = null;
   let retryOverrideMs = null;
   let active = false;
+  let generation = 0;
   let controller = null;
   let reconnectTimer = null;
+
+  function isCurrent(gen) {
+    return active && gen === generation;
+  }
 
   function setStatus(next, err = null) {
     status = next;
@@ -193,10 +198,11 @@ export function createPushClient({
     }
   }
 
-  function scheduleReconnect(err) {
-    if (!active) return;
+  function scheduleReconnect(err, gen = generation) {
+    if (!isCurrent(gen)) return;
     if (attempt >= maxRetries) {
       active = false;
+      generation += 1;
       setStatus('closed', err || lastError);
       return;
     }
@@ -212,15 +218,16 @@ export function createPushClient({
     setStatus('reconnecting', err || null);
     reconnectTimer = setTimeoutImpl(() => {
       reconnectTimer = null;
-      if (active) {
-        void connectOnce();
+      if (isCurrent(gen)) {
+        void connectOnce(gen);
       }
     }, delay);
   }
 
-  async function connectOnce() {
-    if (!active) return;
-    controller = new AbortController();
+  async function connectOnce(gen = generation) {
+    if (!isCurrent(gen)) return;
+    const localController = new AbortController();
+    controller = localController;
     setStatus(attempt > 0 ? 'reconnecting' : 'connecting', null);
 
     const reqHeaders = {
@@ -235,9 +242,11 @@ export function createPushClient({
     const parser = createSSEParser({
       initialLastEventId: lastEventId,
       onRetry: (ms) => {
+        if (!isCurrent(gen)) return;
         retryOverrideMs = ms;
       },
       onEvent: (evt) => {
+        if (!isCurrent(gen)) return;
         lastEventId = parser.getLastEventId();
         if (typeof onEvent === 'function') {
           try {
@@ -255,15 +264,15 @@ export function createPushClient({
         method: 'GET',
         credentials,
         cache: 'no-store',
-        signal: controller.signal,
+        signal: localController.signal,
         headers: reqHeaders,
       });
-      if (!active) return;
+      if (!isCurrent(gen)) return;
       if (!resp.ok) {
         const httpErr = new Error(`SSE HTTP ${resp.status}`);
         httpErr.status = resp.status;
         if (typeof onError === 'function') onError(httpErr);
-        scheduleReconnect(httpErr);
+        scheduleReconnect(httpErr, gen);
         return;
       }
 
@@ -272,34 +281,34 @@ export function createPushClient({
 
       if (!resp.body || typeof resp.body.getReader !== 'function') {
         const text = await resp.text();
-        if (!active) return;
+        if (!isCurrent(gen)) return;
         parser.feed(text);
         lastEventId = parser.getLastEventId();
-        scheduleReconnect(null);
+        scheduleReconnect(null, gen);
         return;
       }
 
       reader = resp.body.getReader();
       const decoder = new TextDecoder();
-      while (active) {
+      while (isCurrent(gen)) {
         const { value, done } = await reader.read();
-        if (!active) break;
+        if (!isCurrent(gen)) break;
         if (done) break;
         parser.feed(decoder.decode(value, { stream: true }));
         lastEventId = parser.getLastEventId();
       }
-      const tail = decoder.decode();
-      if (tail) {
-        parser.feed(tail);
-        lastEventId = parser.getLastEventId();
-      }
-      if (active) {
-        scheduleReconnect(null);
+      if (isCurrent(gen)) {
+        const tail = decoder.decode();
+        if (tail) {
+          parser.feed(tail);
+          lastEventId = parser.getLastEventId();
+        }
+        scheduleReconnect(null, gen);
       }
     } catch (err) {
-      if (!active || controller?.signal?.aborted) return;
+      if (!isCurrent(gen) || localController.signal.aborted) return;
       if (typeof onError === 'function') onError(err);
-      scheduleReconnect(err);
+      scheduleReconnect(err, gen);
     } finally {
       if (reader) {
         try {
@@ -308,18 +317,23 @@ export function createPushClient({
           // Ignore cancel errors on already-closed streams.
         }
       }
-      controller = null;
+      if (controller === localController) {
+        controller = null;
+      }
     }
   }
 
   function start() {
     if (active) return;
+    generation += 1;
+    const gen = generation;
     active = true;
     clearReconnectTimer();
-    void connectOnce();
+    void connectOnce(gen);
   }
 
   function close() {
+    generation += 1;
     active = false;
     clearReconnectTimer();
     if (controller) {
