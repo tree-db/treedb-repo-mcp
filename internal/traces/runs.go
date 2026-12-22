@@ -48,7 +48,7 @@ type RunSpans struct {
 	ServerCalls, ServerErrors int
 	ServerLastNs              int64
 
-	sessionNs, traceNs int64
+	sessionNs, traceNs, rootNs int64
 }
 
 // RunSpansResult holds the totals per session and what the scan covered.
@@ -163,8 +163,8 @@ func (r *RunSpans) addSpan(rec *SpanRecord) {
 	if r.TraceID == "" || rec.StartNs > r.traceNs {
 		r.TraceID, r.traceNs = rec.TraceID, rec.StartNs
 	}
-	if r.RootOpName == "" && rec.ParentSpanID == "" && namesWork(rec.OpName) {
-		r.RootOpName = rec.OpName
+	if rec.ParentSpanID == "" && namesWork(rec.OpName) && (r.RootOpName == "" || rec.StartNs > r.rootNs) {
+		r.RootOpName, r.rootNs = rec.OpName, rec.StartNs
 	}
 	r.AgentIDs = addName(r.AgentIDs, rec.AgentID)
 	r.Repos = addName(r.Repos, rec.Repo)
@@ -211,8 +211,11 @@ func (r *RunSpans) addPeriod(first, last int64) {
 // merge adds the spans of o, which belong to a trace that r already counts.
 func (r *RunSpans) merge(o *RunSpans) {
 	r.Spans += o.Spans
-	if r.RootOpName == "" {
-		r.RootOpName = o.RootOpName
+	if o.traceNs > r.traceNs {
+		r.TraceID, r.traceNs = o.TraceID, o.traceNs
+	}
+	if o.RootOpName != "" && (r.RootOpName == "" || o.rootNs > r.rootNs) {
+		r.RootOpName, r.rootNs = o.RootOpName, o.rootNs
 	}
 	for _, list := range []struct {
 		dst *[]string

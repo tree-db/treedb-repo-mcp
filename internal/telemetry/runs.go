@@ -1,10 +1,10 @@
 package telemetry
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -179,6 +179,10 @@ func (c *ControlStore) newestEventIDsLocked(ctx context.Context, since, until in
 	return out, false, nil
 }
 
+// The arguments are JSON inside a JSON string. The lease tools ignore the case and the
+// space around an action.
+var presenceActionRe = regexp.MustCompile(`(?i)\\"action\\"\s*:\s*\\"\s*(?:heartbeat|renew|affirm)\s*\\"`)
+
 // isPresenceCall reports whether a call only tells that the agent is there: a
 // registered turn or the heartbeat of a lease.
 func isPresenceCall(tool string, doc []byte) bool {
@@ -186,11 +190,7 @@ func isPresenceCall(tool string, doc []byte) bool {
 	case "register_turn":
 		return true
 	case "agent_lease", "compute_lease":
-		for _, action := range []string{"heartbeat", "renew", "affirm"} {
-			if bytes.Contains(doc, []byte(`\"action\":\"`+action+`\"`)) {
-				return true
-			}
-		}
+		return presenceActionRe.Match(doc)
 	}
 	return false
 }

@@ -241,9 +241,10 @@ function applyRange() {
   if (!error) go(vs.ctx, { since: String(since), until: String(until) });
 }
 
-// The value a datetime-local field needs: local time without a zone.
-function localInput(sec) {
-  const d = new Date(sec * 1000);
+// The value a datetime-local field needs: local time without a zone. An address has
+// Unix seconds or an ISO time, as the API does.
+export function localInput(time) {
+  const d = new Date(/^\d+$/.test(time) ? time * 1000 : time);
   if (Number.isNaN(d.getTime())) return '';
   const two = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}T${two(d.getHours())}:${two(d.getMinutes())}`;
@@ -259,8 +260,8 @@ function drawFilters(ctx) {
   for (const b of vs.windowButtons) b.setAttribute('aria-pressed', String(!custom && b.dataset.window === current));
   vs.customButton.setAttribute('aria-pressed', String(custom));
   if (custom && vs.shownRange !== vs.range) {
-    vs.since.value = localInput(Number(params.since));
-    vs.until.value = localInput(Number(params.until));
+    vs.since.value = localInput(params.since);
+    vs.until.value = localInput(params.until);
     showRange(true);
   }
   vs.shownRange = vs.range;
