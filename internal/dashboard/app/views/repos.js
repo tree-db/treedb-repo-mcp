@@ -102,11 +102,12 @@ function registerDisposer(fn) {
 
 function flushDisposers() {
   if (!state) return;
-  // Blur any focused form element inside bodyEl before removing focusout listeners
-  // so shell editPauseDepth decrements cleanly on Enter-submit rerenders.
+  // Blur whatever is focused inside bodyEl before removing focusout listeners, so
+  // shell editPauseDepth decrements cleanly. A form's buttons count too. A table's
+  // scroll area is never in a form, and keeps its focus across the redraw.
   try {
     const active = typeof document !== 'undefined' ? document.activeElement : null;
-    if (/^(INPUT|SELECT|TEXTAREA)$/.test(active?.tagName) && state.bodyEl && state.bodyEl.contains?.(active) && typeof active.blur === 'function') {
+    if (active && !active.classList?.contains('table-wrap') && state.bodyEl && state.bodyEl.contains?.(active) && typeof active.blur === 'function') {
       active.blur();
     }
   } catch {}

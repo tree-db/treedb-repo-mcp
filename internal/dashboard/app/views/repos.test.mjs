@@ -157,6 +157,11 @@ function installFakeDOM() {
       this.parentNode = null;
     }
 
+    contains(node) {
+      for (let cur = node; cur; cur = cur.parentNode) if (cur === this) return true;
+      return false;
+    }
+
     addEventListener(type, fn) {
       const list = this.listeners.get(type) || [];
       list.push(fn);
@@ -460,9 +465,20 @@ test('Repositories sub-tab renders OCR status (running/sleeping), doc_outlines_c
   const addToggle = h.root.querySelector('[data-action="toggle-add-repo"]');
   assert.ok(addToggle, 'missing Add Repo toggle');
   addToggle.click();
-  const addForm = h.root.querySelector('#addRepoForm');
+  let addForm = h.root.querySelector('#addRepoForm');
   assert.ok(addForm && !addForm.hidden, 'Add Repo form should be visible');
   assert.ok(h.getEditPauseRegistrations() >= 1, 'should register pauseAutoRefreshWhileEditing');
+
+  // Closing the form must blur its button first, or the refresh pause never ends.
+  const cancel = [...addForm.querySelectorAll('button')].find((b) => b.textContent === 'Cancel');
+  let blurred = 0;
+  cancel.blur = () => { blurred++; };
+  document.activeElement = cancel;
+  cancel.click();
+  document.activeElement = null;
+  assert.equal(blurred, 1, 'the focused button should be blurred before the form is removed');
+  h.root.querySelector('[data-action="toggle-add-repo"]').click();
+  addForm = h.root.querySelector('#addRepoForm');
 
   addForm.querySelector('#newRepoSlug').value = 'snissn/gomap';
   addForm.querySelector('#newRepoPin').checked = true;

@@ -180,14 +180,14 @@
 
 /* Fixed-Layout Table Column Widths */
 .calls-table .col-time { width: 88px; }
-.calls-table .col-tool { width: 145px; }
+.calls-table .col-tool { width: 172px; }
 .calls-table .col-repo { width: 155px; }
 .calls-table .col-query { width: auto; }
 .calls-table .col-client { width: 150px; }
 .calls-table .col-hits { width: 58px; }
 .calls-table .col-tokens { width: 74px; }
 .calls-table .col-lat { width: 78px; }
-.calls-table .col-status { width: 92px; }
+.calls-table .col-status { width: 140px; }
 
 .health-table .col-desc { width: 28%; }
 
