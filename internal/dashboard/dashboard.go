@@ -3183,6 +3183,7 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		"enabled":       true,
 		"traces":        h.titleTraces(res.Traces, scope),
 		"total_traces":  res.TotalTraces,
+		"total_partial": res.TotalPartial,
 		"scanned_spans": res.ScannedSpans,
 		"truncated":     res.Truncated,
 		"has_more":      res.HasMore,

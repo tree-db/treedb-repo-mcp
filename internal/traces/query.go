@@ -169,15 +169,15 @@ type TraceSummary struct {
 	CostUSD           float64  `json:"cost_usd,omitempty"`
 	CostEstimated     bool     `json:"cost_estimated,omitempty"` // any part is estimated
 	Tools             []string `json:"tools,omitempty"`
-	// Internal marks client plumbing: no model, tokens, errors, chat or tool
-	// call in any span of the listed period. It is never set for a text search,
+	// Internal marks client plumbing: no prompt, model, tokens, errors, chat or
+	// tool call in any span of the listed period. It is never set for a text search,
 	// which sees only the spans that matched the text.
 	Internal bool `json:"internal,omitempty"`
 }
 
 // spanShowsWork reports whether a span makes its trace more than client plumbing.
 func spanShowsWork(rec *SpanRecord) bool {
-	return rec.Model != "" || rec.ToolName != "" || rec.OpName == "chat" || rec.OpName == "execute_tool" ||
+	return rec.Model != "" || rec.ToolName != "" || rec.OpName == "chat" || rec.OpName == "execute_tool" || rec.OpName == "user_input" ||
 		rec.ErrorType != "" || strings.EqualFold(rec.Status, "error") ||
 		rec.InputTokens != 0 || rec.OutputTokens != 0 || rec.ReasoningTokens != 0 ||
 		rec.CacheReadTokens != 0 || rec.CacheCreateTokens != 0
@@ -187,6 +187,7 @@ func spanShowsWork(rec *SpanRecord) bool {
 type ListTracesResult struct {
 	Traces       []TraceSummary `json:"traces"`
 	TotalTraces  int            `json:"total_traces"`
+	TotalPartial bool           `json:"total_partial,omitempty"` // there can be more than TotalTraces
 	ScannedSpans int            `json:"scanned_spans"`
 	Truncated    bool           `json:"truncated"`
 	HasMore      bool           `json:"has_more,omitempty"`
@@ -754,26 +755,31 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		}
 		return found[i].sum.TraceID < found[j].sum.TraceID
 	})
+	allChecked := true
 	if qLow == "" && f.hidesSpans() {
 		// The work can be in spans the filter left out. Look for it until the page
 		// is full, with what is left of the scan limit. Traces that are not checked
 		// for lack of it are left out, and the answer is marked as truncated.
 		budget := maxScan - scanned
-		for i, kept := 0, 0; i < len(found) && kept <= offset+limit; i++ {
-			acc := found[i]
+		kept := 0
+		for _, acc := range found {
+			if kept > offset+limit {
+				allChecked = !hideInternal
+				break
+			}
 			if !acc.showsWork {
 				if budget <= 0 {
 					truncated = true
 					break
 				}
-				works, read, err := s.traceShowsWork(ctx, &f, acc.sum.TraceID, budget)
+				works, known, read, err := s.traceShowsWork(ctx, &f, acc.sum.TraceID, budget)
 				if err != nil {
 					return res, err
 				}
 				budget -= read
 				scanned += read
-				acc.showsWork, acc.checked = works, budget > 0 || works
-				truncated = truncated || !acc.checked
+				acc.showsWork, acc.checked = works, known
+				truncated = truncated || !known
 			}
 			if acc.showsWork || !hideInternal {
 				kept++
@@ -799,6 +805,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	}
 
 	res.TotalTraces = len(all)
+	res.TotalPartial = truncated || sawExtraDistinctTrace || !allChecked
 	res.ScannedSpans = scanned
 	res.Truncated = truncated
 	if offset < len(all) {
@@ -810,56 +817,58 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 }
 
 // traceShowsWork looks for a model or tool call, or an error, in every span of the
-// trace that f's scope and period allow. It reads at most maxRead spans.
-func (s *TraceStore) traceShowsWork(ctx context.Context, f *spanScanFilter, traceID string, maxRead int) (works bool, read int, err error) {
+// trace that f's scope and period allow. It reads at most maxRead spans. known is
+// false when it found none and some spans were left unread.
+func (s *TraceStore) traceShowsWork(ctx context.Context, f *spanScanFilter, traceID string, maxRead int) (works, known bool, read int, err error) {
 	if maxRead <= 0 {
-		return false, 0, nil
+		return false, false, 0, nil
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	col := s.spansCollection()
 	if s.closed || col == nil {
-		return false, 0, errors.New("traces: store is closed")
+		return false, false, 0, errors.New("traces: store is closed")
 	}
 	rlsCtx := s.rlsScopeContext(ctx, f.scope)
 	var ids [][]byte
+	var more bool
 	if s.opts.EnableEngineRLS {
 		set, evalErr := col.EvaluateIndexPredicate(rlsCtx, collections.IndexedScalarPredicate{IndexName: "trace_id", Op: collections.IndexedPredicateEq, Value: traceID})
-		ids, err = set.IDs[:min(len(set.IDs), maxRead)], evalErr
+		ids, more, err = set.IDs[:min(len(set.IDs), maxRead)], len(set.IDs) > maxRead, evalErr
 	} else {
-		ids, _, err = col.FindByIndexValueLimit("trace_id", traceID, maxRead)
+		ids, more, err = col.FindByIndexValueLimit("trace_id", traceID, maxRead)
 	}
 	if err != nil {
-		return false, 0, fmt.Errorf("traces: find by trace_id: %w", err)
+		return false, false, 0, fmt.Errorf("traces: find by trace_id: %w", err)
 	}
 	reader, err := doccodec.NewReader(col)
 	if err != nil {
-		return false, 0, err
+		return false, false, 0, err
 	}
 	defer reader.Close()
 	var rawBuf, scratch []byte
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
-			return false, read, err
+			return false, false, read, err
 		}
 		doc, buf, found, err := reader.GetIntoJSONContext(rlsCtx, id, rawBuf)
 		rawBuf = buf
 		read++
 		if err != nil {
-			return false, read, err
+			return false, false, read, err
 		}
 		if !found || len(doc) == 0 {
 			continue
 		}
 		var rec SpanRecord
 		if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, false); err != nil {
-			return false, read, err
+			return false, false, read, err
 		}
 		if f.countsAsWork(&rec) {
-			return true, read, nil
+			return true, true, read, nil
 		}
 	}
-	return false, read, nil
+	return false, !more, read, nil
 }
 
 // listSpanMetadataByTraceIDLocked returns metadata-only SpanRecords for traceID
