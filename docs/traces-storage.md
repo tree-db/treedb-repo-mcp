@@ -80,14 +80,15 @@ A marker or block that cannot be read counts as missing: queries read the spans 
 
 Blocks hold no error text. The `sample_message` of a group is read from its newest span.
 
-**Accuracy:** counts, tokens and distinct traces are exact. `p50_latency_ms` and `p95_latency_ms` are within `latency_error_pct` (1%) of the exact value.
+**Accuracy:** counts, tokens and distinct traces are exact. `p50_latency_ms` and `p95_latency_ms` are within `latency_error_pct` (1%) of the exact value. A duration above 40 days counts as 40 days.
 
-**Covered period:** rollups and time series return `covered_from`, `covered_to` and `complete`. A query reads at most 20,000 spans that no block counts, newest first. If there are more, `complete` is false and everything before `covered_from` is left out. `truncated` is the opposite of `complete`. The preset windows start on a full UTC hour; an explicit `since` is exact.
+**Covered period:** rollups and time series return `covered_from`, `covered_to` and `complete`. A query reads at most 20,000 spans that no block counts, newest first. If there are more, `complete` is false and everything before `covered_from` is left out. Rollups with a repo, model, agent or tool filter then try the index of that filter, which can still find every match. `truncated` is the opposite of `complete`. The preset windows start on a full UTC hour; an explicit `since` is exact.
 
 **`GET /api/traces/timeseries`** takes the parameters of rollups except `session_id`, and:
 
 - `step=hour` for at most 8 days, or `step=day` for at most 366 days. Days are UTC.
-- `group_by=client|model|repo|agent`, optional. The 12 largest groups by spans get a series each. The rest are merged into one with `other: true` and an empty `key`.
+- `group_by=client|model|repo|agent`, optional. The 12 largest groups get a series each, largest first. The rest are merged into one with `other: true` and an empty `key`.
+- `top_by=spans|cost`, default `spans`: what makes a group large.
 
 Each point has the start of its step `t`, `spans`, `traces`, `error_spans`, the five token counts, `cost_usd`, `cost_estimated` (left out when false), `latency_samples` and the two percentiles. `traces` is the number of distinct traces in that step and series. One trace can be in several, so these numbers cannot be added up. A covered step without spans has zeros. Steps outside the covered period are left out.
 

@@ -965,7 +965,7 @@ function renderClientsTab(ctx) {
     ),
     models.length === 0
       ? emptyState('No models here', 'MCP calls do not name a model. The Overview page shows cost by model from traces.',
-        el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onClick: () => ctx.ui.navigate('home') }, 'Open Overview'))
+        { label: 'Open Overview', onClick: () => ctx.ui.navigate('home') })
       : el('div', tableArea('Models'),
         el('table', { class: 'data-table breakdown-table' },
           el('thead', null,
@@ -2177,11 +2177,7 @@ function clearTraceDeepLinkParams(ctx) {
   st.deepLinkTraceId = '';
   st.deepLinkActive = { session_id: '', agent_id: '', trace_id: '' };
   const nextParams = { ...(ctx.state?.params || {}) };
-  delete nextParams.agent_id;
-  delete nextParams.session_id;
-  delete nextParams.trace_id;
-  delete nextParams.span_id;
-  delete nextParams.tab;
+  for (const key of [...LINK_FILTERS, 'trace_id', 'span_id', 'tab']) delete nextParams[key];
   if (typeof ctx.ui?.navigate === 'function') {
     ctx.ui.navigate('telemetry', { subview: 'traces', params: nextParams });
   }
