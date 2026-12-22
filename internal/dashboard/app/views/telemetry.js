@@ -1576,7 +1576,7 @@ async function loadTraces(ctx, signal) {
 function showTraceHeading() {
   const panel = st.bodyEl?.querySelector('.waterfall-panel');
   const top = panel?.getBoundingClientRect?.().top;
-  if (top < 0 || top > window.innerHeight / 2) panel.scrollIntoView({ block: 'start' });
+  if (top < 0 || top > globalThis.innerHeight / 2) panel.scrollIntoView({ block: 'start' });
 }
 
 async function loadTraceTree(ctx, traceId) {

@@ -66,7 +66,7 @@ export function revealInspector(root) {
   const box = root?.querySelector('.span-inspector');
   const rect = box?.getBoundingClientRect?.();
   if (!rect) return;
-  if (rect.top < 0 || rect.top > window.innerHeight - 80) box.scrollIntoView({ block: 'start' });
+  if (rect.top < 0 || rect.top > globalThis.innerHeight - 80) box.scrollIntoView({ block: 'start' });
 }
 
 function renderSpanInspector(ctx, span) {
