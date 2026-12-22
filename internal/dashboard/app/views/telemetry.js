@@ -1311,7 +1311,7 @@ function setTraceTab(ctx, tab) {
   if (tab === 'transcript') params.tab = tab;
   else delete params.tab;
   if (ctx.state) ctx.state.params = params;
-  ctx.ui.setParams?.(params);
+  ctx.ui.setTraceParams?.(st.activeTraceId, { tab: params.tab || '' });
   showSpan(ctx, st.selectedSpanId);
 }
 
@@ -2109,10 +2109,9 @@ function selectSpan(ctx, spanId) {
 
 // Selecting a span needs no page refresh, so only the address bar changes.
 function rememberSpan(ctx, spanId) {
-  if (!ctx.state) return;
+  if (!ctx.state || ctx.ui.setTraceParams?.(st.activeTraceId, { span_id: spanId }) === false) return;
   st.urlSpanId = spanId;
   ctx.state.params = { ...(ctx.state.params || {}), span_id: spanId };
-  ctx.ui.setParams?.(ctx.state.params);
 }
 
 function leaveTrace(ctx) {
