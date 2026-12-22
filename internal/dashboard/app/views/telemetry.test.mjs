@@ -1749,3 +1749,19 @@ test('a session link opens its calls above the list, once', async () => {
   assert.ok(text.indexOf('No calls recorded for this session') < text.indexOf('Call-by-Call Sessions'));
   telemetryView.unmount(ctx);
 });
+
+test('the calls of a long session say that only the newest are shown', async () => {
+  for (const [n, want] of [[199, false], [200, true]]) {
+    const { ctx } = makeCtx({
+      state: { subview: 'sessions', window: '24h', params: { session_id: 'long' } },
+      responder: (path) => (path.startsWith('/api/sessions/calls')
+        ? { calls: Array.from({ length: n }, (_, i) => ({ id: `c${i}`, tool: 'search_code' })) } : { sessions: [] }),
+    });
+    await telemetryView.mount(ctx);
+    await telemetryView.refresh(ctx);
+    await new Promise((r) => { setTimeout(r, 15); });
+    assert.equal(ctx.root.querySelectorAll('tr').length > n, true);
+    assert.equal(/The newest 200 calls/.test(ctx.root.textContent), want, `${n} calls`);
+    telemetryView.unmount?.(ctx);
+  }
+});
