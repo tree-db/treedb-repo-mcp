@@ -1,4 +1,5 @@
 import { cleanAgentTitle, shortModel } from './agents.js';
+import { openRating, outcomeCell, outcomeNotes, outcomeSummary, ratingCell } from './run-outcomes.js';
 import { costTitle, fmtCost } from './telemetry-format.js';
 
 const PAGE_SIZE = 50;
@@ -326,7 +327,22 @@ function renderRow(ctx, run, data) {
     el('td', { class: 'tabular', title: times }, relTime(seen), run.last_activity_at || !run.last_seen_at ? null : el('div', { class: 'muted runs-sub' }, 'agent seen')),
     el('td', { class: 'num tabular', title: cost.title }, cost.text, tokens ? el('div', { class: 'muted runs-sub' }, `${fmtTokens(tokens)} tokens`) : null),
     el('td', { class: 'num tabular', title: errors.title }, errors.count > 0 ? el('span', { class: 'badge badge-danger' }, errors.text) : errors.text),
+    el('td', null, outcomeCell(el, run, data)),
+    el('td', null, ratingCell(el, run, data, title, () => rate(run, title))),
   );
+}
+
+function rate(run, title) {
+  openRating(vs.ctx, {
+    host: vs.dialogEl, run, title, data: vs.data, drafts: vs.drafts,
+    onSaved: () => { if (vs.mounted) void load(vs.ctx); },
+    // The browser gives the focus back to the button that opened the form. A refresh
+    // may have replaced it.
+    onClosed: () => {
+      const row = [...vs.listEl.querySelectorAll('tr')].find((tr) => tr.dataset.row === run.key);
+      row?.querySelector('[data-target="rate"]')?.focus();
+    },
+  });
 }
 
 function renderStatus(ctx, run, data) {
@@ -357,10 +373,11 @@ function drawList(ctx, query) {
     clearAndAppend(vs.listEl, errorState(vs.error, () => void load(vs.ctx)));
     return;
   }
-  const notes = sourceNotes(data, fmtLocalTime);
+  const notes = [...sourceNotes(data, fmtLocalTime), ...outcomeNotes(data)];
   clearAndAppend(vs.notesEl,
     vs.error ? el('div', { class: 'runs-note runs-note-error', role: 'alert' }, `${vs.error} The list is from the last successful refresh.`) : null,
     notes.length ? el('div', { class: 'runs-note', role: 'status' }, notes.map((n) => el('div', null, n))) : null,
+    outcomeSummary(el, data),
   );
   const total = data.total_partial ? `${data.total}+` : data.total;
   setSearchSummary(data.runs.length, total, 'runs');
@@ -393,6 +410,8 @@ function drawList(ctx, query) {
           el('th', { scope: 'col' }, 'Last activity'),
           el('th', { scope: 'col', class: 'num' }, 'Cost'),
           el('th', { scope: 'col', class: 'num' }, 'Errors'),
+          el('th', { scope: 'col' }, 'Outcome'),
+          el('th', { scope: 'col' }, 'Rating'),
         )),
         el('tbody', null, data.runs.map((run) => renderRow(ctx, run, data))),
       ),
@@ -409,12 +428,13 @@ export default {
   mount(ctx) {
     const { el, clearAndAppend, skeletonRows } = ctx.ui;
     for (const key of Object.keys(vs)) delete vs[key];
-    Object.assign(vs, { ctx, mounted: true, gen: 0, selects: {}, data: null, error: '' });
+    Object.assign(vs, { ctx, mounted: true, gen: 0, selects: {}, data: null, error: '', drafts: new Map() });
     vs.clampEl = el('div', { class: 'runs-note', role: 'status', hidden: true });
     vs.notesEl = el('div', { class: 'runs-notes' });
+    vs.dialogEl = el('div');
     vs.listEl = el('div', { class: 'runs-list' }, skeletonRows(5));
     clearAndAppend(ctx.root, el('section', { class: 'panel-card runs-view', 'data-view': 'runs' },
-      buildFilters(ctx), vs.clampEl, vs.notesEl, vs.listEl));
+      buildFilters(ctx), vs.clampEl, vs.notesEl, vs.listEl, vs.dialogEl));
   },
 
   refresh(ctx, signal) {

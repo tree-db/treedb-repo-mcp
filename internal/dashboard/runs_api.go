@@ -38,6 +38,7 @@ type runsResponse struct {
 	Sources      []runSource             `json:"sources"`
 	Unlisted     int                     `json:"unlisted_mcp_calls"` // calls that name no session
 	Facets       map[string][]facetValue `json:"facets"`
+	Outcome      *runOutcome             `json:"outcome"`
 }
 
 // handleListRuns serves GET /api/runs.
@@ -118,14 +119,19 @@ func (h *Handler) handleListRuns(w http.ResponseWriter, r *http.Request) {
 		Now: now, Since: since, Until: until, Canonical: repoName, ShowTitles: scopeShowsTitles(scope),
 		CallsRead: src.states[2].State == "complete" || src.states[2].State == "partial", CheckQuiet: !failed,
 	}), filter)
+	outcome := h.addOutcomes(r.Context(), scope, rows, src)
 	page := []*runRow{}
 	if offset < len(rows) {
 		page = rows[offset:min(len(rows), offset+limit)]
 	}
+	h.addFindings(page, outcome)
+	if r.Context().Err() != nil {
+		return
+	}
 	writeJSON(w, http.StatusOK, runsResponse{
 		Runs: page, Total: len(rows), TotalPartial: partial, Limit: limit, Offset: offset,
 		Since: since.Format(time.RFC3339Nano), Until: until.Format(time.RFC3339Nano),
-		Sources: src.states[:], Unlisted: src.noSession, Facets: facets,
+		Sources: src.states[:], Unlisted: src.noSession, Facets: facets, Outcome: outcome,
 	})
 }
 
@@ -135,6 +141,9 @@ type runSources struct {
 	calls     []telemetry.RunCalls
 	noSession int
 	states    [3]runSource // agents, traces, mcp_calls
+
+	ratings      map[string]coord.RunRating
+	ratingsState string
 }
 
 // readRunSources reads each source once, all at the same time.
@@ -143,6 +152,7 @@ func (h *Handler) readRunSources(r *http.Request, scope *traces.SecurityContext,
 	src := &runSources{states: [3]runSource{
 		{Name: "agents", State: "missing"}, {Name: "traces", State: "missing"}, {Name: "mcp_calls", State: "missing"},
 	}}
+	src.ratingsState = "missing"
 	var allowRepo func(string) bool
 	if scope != nil && len(scope.AllowedRepos) > 0 {
 		allowRepo = func(repo string) bool { return scopeAllowsRepo(scope, repo) }
@@ -161,6 +171,12 @@ func (h *Handler) readRunSources(r *http.Request, scope *traces.SecurityContext,
 
 	var wg sync.WaitGroup
 	if svc := h.coordService(); svc != nil {
+		wg.Go(func() {
+			ratings, err := svc.RunRatings()
+			if src.ratings, src.ratingsState = ratings, "complete"; err != nil {
+				src.ratingsState = "failed"
+			}
+		})
 		if hidden {
 			src.states[0].State = "hidden"
 		} else {

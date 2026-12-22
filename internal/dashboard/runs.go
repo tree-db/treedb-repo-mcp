@@ -52,6 +52,9 @@ type runRow struct {
 	MCPCalls     int    `json:"mcp_calls"`
 	MCPErrors    int    `json:"mcp_errors"`
 	MCPSessionID string `json:"mcp_session_id,omitempty"` // the session ID as the calls store it
+
+	Links  []*runLink `json:"links,omitempty"`
+	Rating *runRating `json:"rating,omitempty"`
 }
 
 type runAgent struct {
