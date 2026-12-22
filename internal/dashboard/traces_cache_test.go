@@ -1,0 +1,235 @@
+package dashboard
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
+)
+
+func TestTracesListCache_SingleflightTTLAndErrors(t *testing.T) {
+	var cache tracesListCache
+	now := time.Date(2026, 12, 22, 18, 0, 0, 0, time.UTC)
+	cache.nowFn = func() time.Time { return now }
+
+	key := tracesCacheKey{limit: 5, window: "24h"}
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	// 1. 12 concurrent misses coalesce into exactly 1 loader call.
+	var wg sync.WaitGroup
+	errs := make(chan error, 12)
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			payload, _, err := cache.getOrLoad(context.Background(), key, func(context.Context) ([]byte, error) {
+				if calls.Add(1) == 1 {
+					close(started)
+				}
+				<-release
+				return []byte(`{"ok":true}`), nil
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			if string(payload) != `{"ok":true}` {
+				errs <- fmt.Errorf("unexpected payload %q", payload)
+			}
+		}()
+	}
+	<-started
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("singleflight loader calls=%d want 1", got)
+	}
+
+	// 2. Subsequent hit within TTL does not reload.
+	now = now.Add(tracesCacheTTL - time.Millisecond)
+	if p, hit, err := cache.getOrLoad(context.Background(), key, func(context.Context) ([]byte, error) {
+		calls.Add(1)
+		return []byte(`{"ok":"stale"}`), nil
+	}); err != nil || !hit || string(p) != `{"ok":true}` {
+		t.Fatalf("expected cache hit: hit=%v err=%v payload=%q", hit, err, p)
+	}
+
+	// 3. After TTL expires, next call reloads.
+	now = now.Add(2 * time.Millisecond)
+	if p, hit, err := cache.getOrLoad(context.Background(), key, func(context.Context) ([]byte, error) {
+		calls.Add(1)
+		return []byte(`{"ok":2}`), nil
+	}); err != nil || hit || string(p) != `{"ok":2}` {
+		t.Fatalf("expected cache reload: hit=%v err=%v payload=%q", hit, err, p)
+	}
+
+	// 4. Errors are never cached.
+	errKey := tracesCacheKey{limit: 10, window: "1h"}
+	if _, _, err := cache.getOrLoad(context.Background(), errKey, func(context.Context) ([]byte, error) {
+		return nil, errors.New("boom")
+	}); err == nil {
+		t.Fatal("expected error from loader")
+	}
+	if p, hit, err := cache.getOrLoad(context.Background(), errKey, func(context.Context) ([]byte, error) {
+		return []byte(`{"recovered":true}`), nil
+	}); err != nil || hit || string(p) != `{"recovered":true}` {
+		t.Fatalf("error should not be cached: hit=%v err=%v payload=%q", hit, err, p)
+	}
+
+	// 5. Bounded cache eviction keeps len <= maxTracesCacheEntries.
+	for i := 0; i < maxTracesCacheEntries+20; i++ {
+		k := tracesCacheKey{limit: i + 1}
+		if _, _, err := cache.getOrLoad(context.Background(), k, func(context.Context) ([]byte, error) {
+			return []byte(`{"x":1}`), nil
+		}); err != nil {
+			t.Fatalf("put %d: %v", i, err)
+		}
+	}
+	cache.mu.Lock()
+	n := len(cache.entries)
+	cache.mu.Unlock()
+	if n > maxTracesCacheEntries {
+		t.Fatalf("cache grew to %d entries, max=%d", n, maxTracesCacheEntries)
+	}
+}
+
+func TestTracesListCache_RLSScopeIsolation(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := traces.OpenTraceStore(dir, traces.TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	now := time.Now().UTC().UnixNano()
+	if _, err := ts.WriteSpans(context.Background(), []traces.SpanRecord{
+		{TraceID: "alpha", SpanID: "s1", TenantID: "tenant-a", Repo: "org/a", ACLGroups: []string{"g-a"}, OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now},
+		{TraceID: "beta", SpanID: "s1", TenantID: "tenant-b", Repo: "org/b", ACLGroups: []string{"g-b"}, OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now},
+	}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	h := NewStandalone(nil, nil)
+	h.SetTraceStore(ts)
+	h.traceScopeFn = func(r *http.Request) *traces.SecurityContext {
+		tid := r.Header.Get("X-Tenant")
+		if tid == "" {
+			return nil
+		}
+		return &traces.SecurityContext{TenantID: tid}
+	}
+
+	getTraces := func(tenant string) []string {
+		req := httptest.NewRequest(http.MethodGet, "/api/traces?window=24h&limit=10", nil)
+		if tenant != "" {
+			req.Header.Set("X-Tenant", tenant)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Traces []traces.TraceSummary `json:"traces"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		ids := make([]string, 0, len(out.Traces))
+		for _, tr := range out.Traces {
+			ids = append(ids, tr.TraceID)
+		}
+		return ids
+	}
+
+	if got := getTraces("tenant-a"); len(got) != 1 || got[0] != "alpha" {
+		t.Fatalf("tenant-a got %v want [alpha]", got)
+	}
+	if got := getTraces("tenant-b"); len(got) != 1 || got[0] != "beta" {
+		t.Fatalf("tenant-b got %v want [beta]", got)
+	}
+	if got := getTraces(""); len(got) != 2 {
+		t.Fatalf("unscoped got %v want 2 traces", got)
+	}
+}
+
+func TestTracesHTTPErrorLogging_DirectAndBatch(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-closed")
+	ts, err := traces.OpenTraceStore(dir, traces.TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	// Close the store so trace endpoints deterministically return HTTP 500.
+	if err := ts.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	var logMu sync.Mutex
+	var logs []string
+	h := NewStandalone(nil, nil)
+	h.SetTraceStore(ts)
+	h.slowLogf = func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+
+	// Direct requests (including q=secret to confirm redaction).
+	for _, path := range []string{
+		"/api/traces?limit=5&q=super-secret-prompt",
+		"/api/traces/rollups?window=24h",
+		"/api/traces/timeseries?window=24h&step=hour",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("GET %s status=%d want 500", path, rec.Code)
+		}
+	}
+
+	// Batch sub-requests.
+	batchBody := `{"requests":[{"id":"t","path":"/api/traces?limit=5"},{"id":"r","path":"/api/traces/rollups?window=24h"}]}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/batch", bytes.NewBufferString(batchBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/batch status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	logMu.Lock()
+	joined := strings.Join(logs, "\n")
+	logMu.Unlock()
+
+	if strings.Contains(joined, "super-secret-prompt") {
+		t.Fatalf("raw search query leaked into HTTP error log:\n%s", joined)
+	}
+	for _, want := range []string{
+		"[http-error] method=GET path=/api/traces status=500 batch=false",
+		"q=%5Bredacted%5D",
+		"[http-error] method=GET path=/api/traces/rollups status=500 batch=false",
+		"[http-error] method=GET path=/api/traces/timeseries status=500 batch=false",
+		"[http-error] method=GET path=/api/traces status=500 batch=true",
+		"[http-error] method=GET path=/api/traces/rollups status=500 batch=true",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing expected log substring %q in:\n%s", want, joined)
+		}
+	}
+}

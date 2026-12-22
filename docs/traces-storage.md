@@ -93,6 +93,20 @@ Each point has the start of its step `t`, `spans`, `traces`, `error_spans`, the 
 
 **Going back to a version without this collection:** that version does not remove blocks. Delete `trace_totals` before using a newer version again, or old totals can be wrong. A store without a durable log does this by itself.
 
+## Trace summaries (`trace_summaries`)
+
+Trace list views (`GET /api/traces` and `TraceStore.ListTraces`) read one compact summary document per trace from the `trace_summaries` TreeDB collection instead of scanning thousands of spans in long sessions. `execution_path` is then `trace_summaries`, `scanned_spans` is `0`, and `summaries_read` reports how many summary rows were read.
+
+**Collection:** `template-v1`, zero payload text and zero ciphertext, primary key `s:<trace_id>` (plus versioned state marker `m:state`), and scalar secondary indexes on `last_span_ns_desc`, `start_ns`, and `dirty_flag`.
+
+**Crash safety & `no_wal_fast`:** Under `ProfileCommandWALDurable`, `WriteSpans` marks each affected `s:<trace_id>` row `dirty: true` (`dirty_flag: 1`, conservative `last_span_ns_desc`) before mutating `spans` under the write lock, then applies an O(1) incremental update for clean new-span batches (or queues overwritten traces for background rebuild). If the process crashes between the `spans` write and the clean summary update, the row stays marked dirty so queries fall back cleanly and the background worker rebuilds it from `spans`. Under `no_wal_fast`, a crash can reorder writes across collections, so `OpenTraceStore` drops `trace_summaries` on open and rebuilds it in the background from `spans` without blocking startup or reads (exact same contract as `trace_totals`).
+
+**When it is used:** `TraceStore.StartSummaries` must have been called, which the multi-repo daemon does. Until the background backfill finishes, `ListTraces` falls back cleanly to the span scan. Queries with a text `Query`, custom `MaxScanSpans`, `UntilNs`, per-span filters (`agent_id`, `session_id`, `client`, `model`, `tool_name`, `status`), engine-enforced tenant RLS scopes (`engineScoped`), mixed-tenant/repo/ACL traces under `Scope`, or dirty/unreconciled-prune rows also fall back cleanly to the span scan. For `SinceNs > 0` without `UntilNs`, summaries match by `last_span_ns_desc` (recomputing small straddling traces of `<= 128` spans for exact window counts while keeping large active sessions fast).
+
+**Going back to a version without this collection:** that version does not mark or update `trace_summaries`. Delete `trace_summaries` before using a newer version again, or summaries can be stale. A store without a durable log does this by itself.
+
+**Dashboard cache & error logging:** `GET /api/traces` uses a bounded (64-entry), 4-second singleflight cache keyed by all query filters (using the relative `window` label when no explicit `since` is given), pagination, and the full RLS `SecurityContext` (`tenant_id`, sorted `allowed_repos`, sorted `acl_groups`, `redact_payloads`). Errors are never cached. Any HTTP 500 from `/api/traces`, `/api/traces/{trace_id}`, `/api/traces/{trace_id}/spans/{span_id}`, `/api/traces/rollups`, or `/api/traces/timeseries` (including inside `POST /api/batch`) is logged as `[http-error]` with redacted `q`.
+
 ## Two-Tier TTL Pruning & TreeDB Self-Maintenance
 
 The multi-repo daemon runs only pure application-level TTL pruning (`TraceStore.Prune`, daily). Storage compaction (value-log rewrite/GC, leaf-generation pack/GC, `index.db` online vacuum), `typed_column_part` compaction, and `text_v2` BM25 index maintenance are handled automatically inside TreeDB by its built-in background maintainers (`bgStorageMaintainWorker` + `CollectionManager` auto-maintenance hooks + `bgVac`):

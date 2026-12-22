@@ -267,7 +267,7 @@ func (h *Handler) handleBatch(w http.ResponseWriter, r *http.Request) {
 		i, req := i, req
 		go func() {
 			defer wg.Done()
-			subReq, reqErr := http.NewRequestWithContext(r.Context(), http.MethodGet, req.Path, nil)
+			subReq, reqErr := http.NewRequestWithContext(withBatchSubRequest(r.Context()), http.MethodGet, req.Path, nil)
 			if reqErr != nil {
 				subResults[i] = batchSubResult{
 					Status:    http.StatusBadRequest,
