@@ -713,8 +713,10 @@ func (s *TraceStore) AsyncQueueStats() IngestQueueStats {
 // SpanRecords. Spans missing non-empty trace_id or span_id are skipped
 // (incrementing WriteResult.Rejected and recording WriteResult.FirstErr).
 // When at least one span is accepted (Accepted > 0), err is nil even if some
-// spans in a mixed batch were rejected. When Accepted == 0 && Rejected > 0,
-// WriteSpans returns an error wrapping ErrInvalidSpan.
+// spans in a mixed batch were rejected — unless the optional post-insert
+// auto-flush sync fails, in which case Accepted still reports the stored spans
+// alongside the sync error. When Accepted == 0 && Rejected > 0, WriteSpans
+// returns an error wrapping ErrInvalidSpan.
 func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteResult, error) {
 	return s.writeSpans(ctx, spans, false)
 }
@@ -878,13 +880,16 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	// Release writeSem before waiting on syncSem/checkpoint so a concurrent
 	// prune sync cannot stall unrelated foreground writers behind autoflush.
 	s.unlockWrite()
+	// Record accepted count once insertBatchEncoded has committed so a
+	// subsequent auto-flush failure does not cause callers to retry or miscount
+	// already-stored spans as failed.
+	res.Accepted = len(ids)
 	if needAutoFlush {
 		if flushErr := s.syncDurableContext(ctx); flushErr != nil {
 			return res, flushErr
 		}
 		s.subtractUnflushedBytes(totalUnflushed)
 	}
-	res.Accepted = len(ids)
 	return res, nil
 }
 
@@ -1217,6 +1222,19 @@ func isRetriableWriteSpanErr(err error) bool {
 	return isBufferedRootBaseMismatchErr(err) ||
 		isRetriableRootPublishErr(err) ||
 		isTransientCompactConflict(err)
+}
+
+func isRetriableQueueFlushErr(err error) bool {
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if backenddb.CommitPublicationAccepted(err) ||
+		errors.Is(err, collections.ErrCommitAmbiguous) ||
+		errors.Is(err, collections.ErrRecoveryRequired) ||
+		errors.Is(err, backenddb.ErrRecoveryRequired) {
+		return false
+	}
+	return true
 }
 
 func isRetriableReadSpanErr(err error) bool {
