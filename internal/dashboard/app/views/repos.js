@@ -252,6 +252,17 @@ function healthTone(health) {
   return 'neutral';
 }
 
+// Text for a repo's sync line. A real problem outranks an empty index.
+function syncLabel(r) {
+  if (r.lag_unknown) return { text: 'lag unknown' };
+  if (Number(r.lag_commits || 0) > 0) return { text: `${r.lag_commits} behind` };
+  const tone = healthTone(r.health);
+  if (Number(r.files_indexed || 0) === 0 && tone !== 'danger' && tone !== 'info') {
+    return { text: 'Empty index', tone: 'warn' };
+  }
+  return { text: 'up to date' };
+}
+
 function reviewStatusTone(status) {
   const s = String(status || '').toLowerCase();
   if (s === 'completed') return 'ok';
@@ -539,9 +550,7 @@ function renderRepositoriesSubview(ctx) {
       const shaSummary = idxShort && headShort
         ? (idxShort === headShort ? idxShort : `${idxShort} / ${headShort}`)
         : (headShort || idxShort || '—');
-      const lagLabel = r.lag_unknown
-        ? 'lag unknown'
-        : (Number(r.lag_commits || 0) > 0 ? `${r.lag_commits} behind` : 'up to date');
+      const lag = syncLabel(r);
       const diskBytes = Number(r.disk_mib || 0) * 1024 * 1024;
       const outlines = Number(r.doc_outlines_count || 0);
 
@@ -630,7 +639,10 @@ function renderRepositoriesSubview(ctx) {
         ),
         el('td', null,
           el('div', { class: 'mono repos-subline' }, shaSummary),
-          el('div', { class: 'muted repos-subline' }, `${lagLabel} · ${r.watcher_state || 'idle'} · ${relTime(r.last_repo_sync)}`),
+          el('div', { class: 'muted repos-subline' },
+            lag.tone ? el('span', { class: `badge badge-${lag.tone}` }, lag.text) : lag.text,
+            ` · ${r.watcher_state || 'idle'} · ${relTime(r.last_repo_sync)}`,
+          ),
         ),
         el('td', { class: 'num' },
           el('div', { class: 'tabular' }, fmtBytes(diskBytes)),

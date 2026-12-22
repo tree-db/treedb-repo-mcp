@@ -872,3 +872,82 @@ func TestNativeCodeGraph_ReachIndexMultiBatchBoundaryAndCacheLRU(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestNativeCodeGraph_ReachIndexPreservedOnNoOpAndEdgeUnchangedUpdates(t *testing.T) {
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+
+	pCode := store.EncodeParentID("pkg/code.go")
+	pDoc := store.EncodeParentID("docs/README.md")
+	edge := store.NativeCodeGraphEdge{
+		CallerName:          "Caller",
+		CallerLower:         "caller",
+		CallerQualifiedName: "pkg.Caller",
+		CallerKind:          "func",
+		CallerStartLine:     5,
+		CallerEndLine:       9,
+		CalleeName:          "Callee",
+		CalleeLower:         "callee",
+		CalleeQualifiedName: "pkg.Callee",
+		Lang:                "go",
+		Path:                "pkg/code.go",
+		TopDir:              "pkg",
+		ParentID:            pCode,
+		Line:                7,
+		Snippet:             "Callee()",
+	}
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]store.NativeCodeGraphEdge{pCode: {edge}}, nil, nil); err != nil {
+		t.Fatalf("initial insert: %v", err)
+	}
+	if err := st.MarkNativeCodeGraphReady(); err != nil {
+		t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected reach index ready after MarkNativeCodeGraphReady")
+	}
+
+	// 1. Deleting an edge-free file (e.g. markdown doc) must NOT invalidate m\x1freach.
+	if err := st.ReplaceFileCodeGraphEdgesBatch(nil, nil, []string{pDoc}); err != nil {
+		t.Fatalf("delete edge-free doc: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected reach index preserved when deleting edge-free file")
+	}
+
+	// 2. Replacing a code file with byte-identical edges must NOT invalidate m\x1freach.
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]store.NativeCodeGraphEdge{pCode: {edge}}, []string{pCode}, nil); err != nil {
+		t.Fatalf("edge-unchanged replace: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected reach index preserved when call-graph edges are unchanged")
+	}
+
+	// 3. Changing even a line number/snippet MUST invalidate m\x1freach.
+	changed := edge
+	changed.Line = 8
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]store.NativeCodeGraphEdge{pCode: {changed}}, []string{pCode}, nil); err != nil {
+		t.Fatalf("edge-changed replace: %v", err)
+	}
+	if st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected reach index invalidated when call-graph edge line changed")
+	}
+
+	// 4. Rebuild and confirm deleting a file WITH edges invalidates m\x1freach.
+	if _, err := st.RebuildCodeGraphReachIndex(); err != nil {
+		t.Fatalf("RebuildCodeGraphReachIndex: %v", err)
+	}
+	if err := st.ReplaceFileCodeGraphEdgesBatch(nil, nil, []string{pCode}); err != nil {
+		t.Fatalf("delete file with edges: %v", err)
+	}
+	if st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected reach index invalidated when deleting file with edges")
+	}
+}
