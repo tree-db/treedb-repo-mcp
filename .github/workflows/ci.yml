@@ -114,7 +114,7 @@ jobs:
                 pi=true
                 go_full=true
                 ;;
-              packages/claude-treedb/skills/*)
+              packages/claude-treedb/skills/*|packages/claude-treedb/scripts/treedb-agent-hook.sh)
                 claude=true
                 go_full=true
                 ;;
