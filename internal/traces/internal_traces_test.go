@@ -28,7 +28,7 @@ func TestListTraces_HideInternalBeforeLimit(t *testing.T) {
 		spans = append(spans, plumbing(fmt.Sprintf("internal-%02d", i), 0, int64(1000+i)))
 	}
 	useful := []SpanRecord{
-		{OpName: "chat"}, {OpName: "execute_tool"}, {OpName: "x", Model: "m"}, {OpName: "x", CacheReadTokens: 1}, {OpName: "x", Status: "error"}, {OpName: "tool.call", ToolName: "search"},
+		{OpName: "chat"}, {OpName: "execute_tool"}, {OpName: "x", Model: "m"}, {OpName: "x", CacheReadTokens: 1}, {OpName: "x", Status: "error"}, {OpName: "tool.call", ToolName: "search"}, {OpName: "user_input"},
 	}
 	for i, sp := range useful {
 		sp.TraceID, sp.SpanID, sp.StartNs = fmt.Sprintf("useful-%d", i), "work", int64(100+i)
@@ -43,11 +43,11 @@ func TestListTraces_HideInternalBeforeLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 6, HideInternal: true})
+	res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 7, HideInternal: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"useful-4", "useful-5", "useful-3", "useful-2", "useful-1", "useful-0"}
+	want := []string{"useful-4", "useful-6", "useful-5", "useful-3", "useful-2", "useful-1", "useful-0"}
 	if got := traceIDs(res.Traces); !reflect.DeepEqual(got, want) || res.HasMore || res.Truncated {
 		t.Fatalf("got %v has_more=%v truncated=%v, want %v", got, res.HasMore, res.Truncated, want)
 	}
@@ -105,6 +105,15 @@ func TestListTraces_FilterDoesNotHideWork(t *testing.T) {
 			t.Fatalf("%+v: got %+v, want the matching span of mixed", q, res.Traces)
 		}
 	}
+	// Ending exactly at the limit is still a complete answer.
+	all, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", Scope: scope, HideInternal: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exact, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", Scope: scope, HideInternal: true, MaxScanSpans: all.ScannedSpans})
+	if err != nil || exact.Truncated || exact.TotalPartial || !reflect.DeepEqual(exact.Traces, all.Traces) {
+		t.Fatalf("got %+v err=%v, want a complete answer within %d spans", exact, err, all.ScannedSpans)
+	}
 	// Checking uses what the scan left of the limit, and says when that ran out.
 	short, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", Scope: scope, HideInternal: true, MaxScanSpans: 11})
 	if err != nil || !short.Truncated || short.ScannedSpans > 11 || len(short.Traces) != 0 {
@@ -124,6 +133,28 @@ func TestListTraces_FilterDoesNotHideWork(t *testing.T) {
 	for _, tr := range res.Traces {
 		if tr.Internal != (tr.TraceID != "mixed") {
 			t.Errorf("%s: internal=%v", tr.TraceID, tr.Internal)
+		}
+	}
+}
+
+// Checking stops when the page is full, so the total is then only a lower bound.
+func TestListTraces_TotalSaysWhenPartial(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+	var spans []SpanRecord
+	for i := 0; i < 3; i++ {
+		id := fmt.Sprintf("t%d", i)
+		failed := plumbing(id, 1, int64(10+i))
+		failed.Status = "error"
+		spans = append(spans, plumbing(id, 0, int64(20+i)), failed)
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatal(err)
+	}
+	for limit, partial := range map[int]bool{1: true, 3: false} {
+		res, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", HideInternal: true, Limit: limit})
+		if err != nil || res.TotalPartial != partial || res.HasMore != partial || (!partial && res.TotalTraces != 3) {
+			t.Errorf("limit %d: total=%d partial=%v more=%v err=%v", limit, res.TotalTraces, res.TotalPartial, res.HasMore, err)
 		}
 	}
 }
