@@ -1047,20 +1047,26 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 		spanID := hex.EncodeToString(spanIDBytes[:])
 		// Enqueue non-blockingly onto traces-db's bounded background ingest
 		// queue so slow traces-db maintenance, pruning, or checkpoints can
-		// never stall live MCP tool calls. Bound and clone variable-length
-		// fields so queued spans never retain oversized backing allocations.
+		// never stall live MCP tool calls. Preserve exact identifiers (never
+		// truncate IDs that are matched verbatim by trace queries); drop the
+		// span if total identifier bytes exceed the admission bound, and clone
+		// all admitted strings off oversized backing allocations.
+		const maxMCPSpanIdentBytes = 4096
+		if len(sessionID)+len(agentID)+len(host)+len(repo)+len(model)+len(name) > maxMCPSpanIdentBytes {
+			return
+		}
 		_, _, _ = ts.EnqueueAsync([]traces.SpanRecord{{
 			TraceID:        reqMeta.TraceID,
 			SpanID:         spanID,
 			ParentSpanID:   reqMeta.ParentSpanID,
-			SessionID:      boundUTF8BytesClone(sessionID, 256),
-			AgentID:        boundUTF8BytesClone(agentID, 256),
+			SessionID:      strings.Clone(sessionID),
+			AgentID:        strings.Clone(agentID),
 			Client:         "treedb-mcp",
-			Host:           boundUTF8BytesClone(host, 256),
-			Repo:           boundUTF8BytesClone(repo, 256),
+			Host:           strings.Clone(host),
+			Repo:           strings.Clone(repo),
 			OpName:         "execute_tool",
-			Model:          boundUTF8BytesClone(model, 256),
-			ToolName:       boundUTF8BytesClone(name, 256),
+			Model:          strings.Clone(model),
+			ToolName:       strings.Clone(name),
 			Status:         status,
 			ErrorType:      errType,
 			StartNs:        startNs,

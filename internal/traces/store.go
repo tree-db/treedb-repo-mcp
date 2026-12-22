@@ -1142,7 +1142,6 @@ func (s *TraceStore) Close() error {
 	s.asyncQueueMu.Lock()
 	s.asyncClosed.Store(true)
 	asyncQ := s.asyncQueue
-	s.asyncQueue = nil
 	s.asyncQueueMu.Unlock()
 	if asyncQ != nil {
 		failedBefore := asyncQ.Stats().FailedSpans
@@ -1151,25 +1150,35 @@ func (s *TraceStore) Close() error {
 			timeout = 5 * time.Second
 		}
 		shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
-		if err := asyncQ.Shutdown(shutCtx); err != nil {
+		shutErr := asyncQ.Shutdown(shutCtx)
+		cancel()
+		if shutErr != nil {
 			// Explicitly abort the store-owned queue worker so any in-flight
 			// WriteSpans blocked on lockWrite releases s.mu.RLock() promptly
-			// instead of deadlocking s.mu.Lock() below.
+			// instead of deadlocking s.mu.Lock() below. Keep s.asyncQueue live
+			// so AsyncQueueStats() continues reporting real-time counters
+			// rather than freezing a stale pre-exit snapshot.
 			asyncQ.Abort()
-			errs = append(errs, fmt.Errorf("traces: shutdown async queue: %w", err))
-		}
-		cancel()
-		finalStats := asyncQ.Stats()
-		finalStats.ClosedRejectedSpans = s.asyncClosedRejected.Load()
-		s.asyncQueueMu.Lock()
-		s.lastAsyncQueueStats = finalStats
-		s.asyncQueueMu.Unlock()
-		if drainFailed := finalStats.FailedSpans - failedBefore; drainFailed > 0 {
-			errs = append(errs, fmt.Errorf("traces: async queue failed %d span(s) during drain", drainFailed))
-		}
-		if notify := s.opts.NotifyError; notify != nil && (finalStats.DroppedSpans > 0 || finalStats.FailedSpans > 0) {
-			notify(fmt.Errorf("[traces/queue] async shutdown summary: dropped=%d failed=%d closed_rejected=%d",
-				finalStats.DroppedSpans, finalStats.FailedSpans, finalStats.ClosedRejectedSpans))
+			errs = append(errs, fmt.Errorf("traces: shutdown async queue: %w", shutErr))
+			if notify := s.opts.NotifyError; notify != nil {
+				st := asyncQ.Stats()
+				notify(fmt.Errorf("[traces/queue] async shutdown timed out: dropped=%d failed=%d pending=%d closed_rejected=%d",
+					st.DroppedSpans, st.FailedSpans, st.QueueDepth, s.asyncClosedRejected.Load()))
+			}
+		} else {
+			finalStats := asyncQ.Stats()
+			finalStats.ClosedRejectedSpans = s.asyncClosedRejected.Load()
+			s.asyncQueueMu.Lock()
+			s.lastAsyncQueueStats = finalStats
+			s.asyncQueue = nil
+			s.asyncQueueMu.Unlock()
+			if drainFailed := finalStats.FailedSpans - failedBefore; drainFailed > 0 {
+				errs = append(errs, fmt.Errorf("traces: async queue failed %d span(s) during drain", drainFailed))
+			}
+			if notify := s.opts.NotifyError; notify != nil && (finalStats.DroppedSpans > 0 || finalStats.FailedSpans > 0) {
+				notify(fmt.Errorf("[traces/queue] async shutdown summary: dropped=%d failed=%d closed_rejected=%d",
+					finalStats.DroppedSpans, finalStats.FailedSpans, finalStats.ClosedRejectedSpans))
+			}
 		}
 	}
 
