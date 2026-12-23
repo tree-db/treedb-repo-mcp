@@ -2,7 +2,7 @@
 import { relTime } from '@app/components.js';
 import { effectiveStateTone, FREED_ALL, fmtSec, hostStatusTone, leaseTiming, matchesHost, matchesWaiting, poolTotals, specsOf, swapToneClass, targetOf, taskOf, waitDurationSec, waitingFor } from '@app/views/compute-rules.js';
 import { EmptyState, namesOf } from '../../shared/parts';
-import { ActButton, Confirm, useActs } from './act';
+import { ActButton, Confirm, useActs } from '../../shared/act';
 
 export interface HostLease {
   lease_id: string;

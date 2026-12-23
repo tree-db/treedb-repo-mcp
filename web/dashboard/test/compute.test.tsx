@@ -543,3 +543,28 @@ test('missing lists and names', async () => {
   await show(pool(), { leases: [held('x', { holder_agent_id: null, repo: null })], summary: null });
   expect($$('[data-action="retire-lease"]').length).toBe(1);
 });
+
+test('an impatient second click does not press the button of the next row', async () => {
+  const click = async (n: number, x: number, y: number, detail = 1) => { act('cancel-waiter', n).dispatchEvent(new MouseEvent('click', { bubbles: true, detail, clientX: x, clientY: y })); await tick(); };
+  const queue = (...ids: string[]) => ({ hosts: [], waitlist: ids.map((id) => waiter(id)) });
+  await show(queue('a', 'b', 'c', 'd', 'e'));
+  api.batch.mockResolvedValue(answer(queue('b', 'c', 'd', 'e'), leasesOf()));
+  const slow = later();
+  ui.refreshOverview.mockReturnValueOnce(slow.promise as Promise<void>);
+  await click(0, 500, 300);
+  await click(0, 503, 302); // the row is gone, but not everything is read again
+  slow.done(null);
+  await tick();
+  Object.defineProperty(window, 'scrollY', { value: 50, configurable: true }); // a message above has moved the page
+  await click(0, 503, 302);
+  expect(api.post).toHaveBeenCalledTimes(1);
+  await click(1, 500, 340);
+  await click(2, 500, 340, 0); // the keyboard has no place
+  await click(3, 500, 420);
+  expect(api.post).toHaveBeenCalledTimes(4);
+  await click(0, 500, 340); // still the place of "c", also after others were pressed
+  expect(api.post).toHaveBeenCalledTimes(4);
+  clock += 1000;
+  await click(0, 500, 340);
+  expect(api.post.mock.calls.map((c) => c[1].waiter_id)).toEqual(['a', 'c', 'd', 'e', 'b']);
+});

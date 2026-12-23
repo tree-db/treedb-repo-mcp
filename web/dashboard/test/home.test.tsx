@@ -91,7 +91,10 @@ test('leaving the page cancels both parts', async () => {
   const stop = new AbortController();
   api.batch.mockResolvedValueOnce(answers(first())).mockResolvedValueOnce(past());
   await page.refresh(t.frame, stop.signal);
-  expect(api.batch.mock.calls.map(([, opts]) => opts.signal)).toEqual([stop.signal, stop.signal]);
+  const stopped = () => api.batch.mock.calls.map(([, opts]) => opts.signal.aborted);
+  expect(stopped()).toEqual([false, false]);
+  stop.abort();
+  expect(stopped()).toEqual([true, true]);
 });
 
 test('another project is marked as on its way until all of it is there', async () => {

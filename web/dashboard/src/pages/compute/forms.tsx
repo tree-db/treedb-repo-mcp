@@ -1,7 +1,7 @@
 // The forms that register a host and claim a lease.
 import { type FormEvent, type ReactNode, useRef, useState } from 'react';
 import { useFrame } from '../../shared/page';
-import { useActs, useHere } from './act';
+import { useActs, useHere } from '../../shared/act';
 
 type Values = (name: string) => string;
 interface Props { onClose: () => void }
