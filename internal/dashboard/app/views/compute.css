@@ -324,6 +324,14 @@
   white-space: nowrap;
 }
 
+/* The host, with its whole name in the title. */
+.waitlist-row > .badge[title] {
+  display: block;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .waitlist-workload {
   display: inline-flex;
   align-items: center;
@@ -336,7 +344,6 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  white-space: nowrap;
 }
 
 /* Cooperative Leases & Heartbeats */
@@ -476,8 +483,18 @@
 }
 
 @media (max-width: 1200px) {
-  .waitlist-actions.inline-confirm {
-    grid-column: 1 / -1;
+  .waitlist-row {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .waitlist-agent {
+    flex: 1 1 90px;
+  }
+  .waitlist-task {
+    flex: 1 0 100%;
+  }
+  .waitlist-actions {
+    margin-left: auto;
   }
 }
 
@@ -494,13 +511,6 @@
   }
   .compute-lease-actions {
     margin-left: auto;
-  }
-  .waitlist-row {
-    grid-template-columns: auto minmax(90px, 1fr) auto auto;
-  }
-  .waitlist-id,
-  .waitlist-task {
-    grid-column: 1 / -1;
   }
   .coop-lease-row {
     grid-template-columns: 1fr;
