@@ -305,6 +305,24 @@ test('an ID can be looked up again at once after a change, and the newest answer
   expect([went().params, $('.traces-find button').textContent]).toEqual([{ agent_id: 'agent-1' }, 'Find']);
 });
 
+test('the first of three lookups is not taken for the last, although both ask the same', async () => {
+  const slow = [later(), later(), later()];
+  let n = 0;
+  await show({ '/api/traces/find': () => slow[n++].promise });
+  await type(ID, 'agent-1');
+  for (const window of ['24h', '7d', '24h']) {
+    await show({}, { window });
+    await find();
+  }
+  expect(n).toBe(3);
+  slow[0].fail(new Error('too slow'));
+  await tick();
+  expect($('.traces-find-error')).toBe(null);
+  slow[2].done({ found: true, field: 'agent_id', value: 'agent-1' });
+  await tick();
+  expect(went().params).toEqual({ agent_id: 'agent-1' });
+});
+
 test('a filter that is changed elsewhere is put back, and can be applied again', async () => {
   await show();
   await type(CLIENT, 'codex');
