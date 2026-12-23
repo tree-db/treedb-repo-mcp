@@ -37,7 +37,7 @@ type PRCandidate struct {
 	UpdatedAt        time.Time
 	Mode             string // optional override ("dry_run", "shadow", "comment"); defaults to Config.EffectiveMode()
 	Force            bool
-	ForceRetryFailed bool // manually re-claim terminal StatusFailed or StatusSkipped records via TryClaim
+	ForceRetryFailed bool // manually re-claim terminal non-stale-reclaimed StatusFailed or StatusSkipped records via TryClaim
 }
 
 // ManagerConfig configures an auto-review Manager.
@@ -671,7 +671,6 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	// - Stale StatusRunning skips preflight GitHub lookup so TryClaim transitions
 	//   it atomically into the stale-reconciliation path.
 	isExistingStaleRunning := false
-	preAlreadyPostedChecked := false
 	preAlreadyPosted := false
 	if existing, found, gErr := m.store.Get(recKey); gErr == nil && found {
 		if existing.Status == StatusRunning {
@@ -688,32 +687,14 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 				mode = MoreRestrictiveReviewMode(mode, existing.Mode)
 			}
 			// Fall through to preflight marker check and TryClaim(AllowRetryFailed: true).
-		} else if cand.ForceRetryFailed && (existing.Status == StatusFailed || existing.Status == StatusSkipped) {
-			// Preserve stale-reclaimed comment-mode marker reconciliation so a forced
-			// retry never double-posts an already-published GitHub review.
-			if existing.Status == StatusFailed && existing.StaleReclaimed && mode == config.AutoReviewModeComment {
-				posted, pErr := m.poster.HasPostedReview(ctx, normRepo, cand.PRNumber, headNorm)
-				if pErr != nil {
-					if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
-						(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != existing.UpdatedAtISO) {
-						return cur, nil
-					}
-					return existing, pErr
-				}
-				if posted {
-					updated, _, mErr := reconcileStaleClaimAsPosted(m.store, existing, mode)
-					if mErr != nil {
-						return existing, mErr
-					}
-					return updated, nil
-				}
-				preAlreadyPostedChecked = true
-				preAlreadyPosted = false
-			}
+		} else if cand.ForceRetryFailed && ((existing.Status == StatusFailed && !existing.StaleReclaimed) || existing.Status == StatusSkipped) {
+			// Apply the stored restrictive mode before any comment-mode GitHub marker
+			// check so dry_run/shadow retries never fail on unnecessary GitHub lookups
+			// or get finalized as skipped_already_posted.
 			if !hasExplicitMode && strings.TrimSpace(existing.Mode) != "" {
 				mode = MoreRestrictiveReviewMode(mode, existing.Mode)
 			}
-			// Fall through to preflight marker check (if needed) and TryClaim(ForceRetryFailed: true).
+			// Fall through to preflight marker check (if resulting mode is comment) and TryClaim(ForceRetryFailed: true).
 		} else {
 			if existing.Status == StatusFailed && existing.StaleReclaimed && mode == config.AutoReviewModeComment {
 				posted, pErr := m.poster.HasPostedReview(ctx, normRepo, cand.PRNumber, headNorm)
@@ -743,7 +724,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	// In comment mode for a new claim, resolve trusted GitHub identity and check
 	// for an existing review marker BEFORE claiming the head in Store so transient
 	// GitHub/identity lookup errors (e.g. 502 on GET /user) never poison the head.
-	if mode == config.AutoReviewModeComment && !isExistingStaleRunning && !preAlreadyPostedChecked {
+	if mode == config.AutoReviewModeComment && !isExistingStaleRunning {
 		posted, pErr := m.poster.HasPostedReview(ctx, normRepo, cand.PRNumber, headNorm)
 		if pErr != nil {
 			return ReviewRecord{}, pErr

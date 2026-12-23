@@ -123,7 +123,7 @@ type ClaimOptions struct {
 	Timeout          time.Duration // defaults to config.DefaultAutoReviewTimeout (8m) if <= 0
 	Now              time.Time     // defaults to current UTC time if zero
 	AllowRetryFailed bool
-	ForceRetryFailed bool // manually re-claim StatusFailed (even exhausted/stale-reclaimed) or StatusSkipped; never steals active StatusRunning or overwrites completed/shadow/dry_run/skipped_already_posted
+	ForceRetryFailed bool // manually re-claim non-stale-reclaimed StatusFailed (even exhausted/future-backoff) or StatusSkipped; never steals active StatusRunning or overwrites completed/shadow/dry_run/skipped_already_posted
 }
 
 // ClaimOutcome reports the result of an atomic TryClaim call.
@@ -681,7 +681,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 				return nil
 			}
 		}
-		canRetryFailed := existing.Status == StatusFailed && (opts.ForceRetryFailed || (opts.AllowRetryFailed && IsRetryableFailedRecord(existing, now)))
+		canRetryFailed := existing.Status == StatusFailed && !existing.StaleReclaimed && (opts.ForceRetryFailed || (opts.AllowRetryFailed && IsRetryableFailedRecord(existing, now)))
 		canRetrySkipped := existing.Status == StatusSkipped && opts.ForceRetryFailed
 		if canRetryFailed || canRetrySkipped {
 			prevCopy := existing

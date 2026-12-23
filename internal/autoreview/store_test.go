@@ -901,7 +901,7 @@ func TestStore_TryClaim_ForceRetryFailed(t *testing.T) {
 		t.Fatalf("expected ForceRetryFailed to reclaim exhausted failure preserving RetryCount=3, out=%+v err=%v", out, err)
 	}
 
-	// 2. StaleReclaimed failed record can be force-reclaimed (clearing StaleReclaimed).
+	// 2. StaleReclaimed failed record is NOT force-reclaimed (original worker may still be running without claim-token fencing).
 	head2 := strings.Repeat("2", 40)
 	c2, err := st.TryClaim("tree-db/demo", 2, head2, autoreview.ClaimOptions{BaseSHA: baseSHA, Mode: "comment", Now: t0})
 	if err != nil || !c2.Claimed {
@@ -921,8 +921,8 @@ func TestStore_TryClaim_ForceRetryFailed(t *testing.T) {
 		Mode:             "comment",
 		ForceRetryFailed: true,
 		Now:              t0.Add(time.Minute),
-	}); err != nil || !out.Claimed || out.Record.StaleReclaimed {
-		t.Fatalf("expected ForceRetryFailed to reclaim StaleReclaimed failure, out=%+v err=%v", out, err)
+	}); err != nil || out.Claimed || !out.Record.StaleReclaimed {
+		t.Fatalf("expected ForceRetryFailed not to bypass StaleReclaimed failure, out=%+v err=%v", out, err)
 	}
 
 	// 3. StatusSkipped can be force-reclaimed, but non-forced stays blocked.

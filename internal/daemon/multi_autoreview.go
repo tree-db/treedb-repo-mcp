@@ -617,9 +617,10 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 
 // TriggerAutoReview hydrates a single GitHub PR via REST and enqueues it
 // asynchronously for review, returning the queued summary, HTTP status code, and error.
-// When force is true, terminal StatusFailed (including exhausted/stale-reclaimed)
-// and StatusSkipped records may be re-claimed without stealing active non-stale
-// StatusRunning records or overwriting completed/shadow/dry_run/skipped_already_posted.
+// When force is true, terminal non-stale-reclaimed StatusFailed (including
+// exhausted/future-backoff) and StatusSkipped records may be re-claimed without
+// stealing active non-stale StatusRunning records, bypassing stale-reclaimed
+// reconciliation, or overwriting completed/shadow/dry_run/skipped_already_posted.
 func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prNumber int, modeOverride string, force bool) (autoreview.ReviewRecord, int, error) {
 	if m == nil {
 		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, ErrAutoReviewUnavailable
@@ -651,7 +652,7 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	recID := autoreview.ReviewRecordID(normRepo, prNumber, cand.HeadSHA)
 	if st := m.AutoReviewStore(); st != nil && recID != "" {
 		if existing, ok, gErr := st.Get(recID); gErr == nil && ok {
-			canForceExisting := force && (existing.Status == autoreview.StatusFailed || existing.Status == autoreview.StatusSkipped)
+			canForceExisting := force && ((existing.Status == autoreview.StatusFailed && !existing.StaleReclaimed) || existing.Status == autoreview.StatusSkipped)
 			if !canForceExisting && m.autoReviewShouldSkipPoll(cand, cfg) {
 				return existing, http.StatusOK, nil
 			}
