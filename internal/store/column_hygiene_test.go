@@ -677,3 +677,43 @@ func TestStore_RebuildVectorIndexesContext_IsolatesOpportunisticSoftBudgetErrors
 		t.Fatalf("expected clean MaintainColumnHygieneIfNeeded after removing foreign file, got %v", err)
 	}
 }
+
+func TestStore_ColumnHygiene_DetectsInsertOnlyLivePartFragmentation(t *testing.T) {
+	ctx := context.Background()
+	st := openColumnHygieneTestStore(t)
+
+	// Insert 18 pure insert-only batches (0 deletes/mutations) into GHItems so
+	// PhysicalMutationParts stays 0 while LivePartsBefore reaches 18 (>= 16).
+	for batch := 0; batch < 18; batch++ {
+		id := fmt.Sprintf("issue:ins-%02d#0", batch+1)
+		body := fmt.Sprintf("Insert-only batch %d testing live-part threshold detection", batch+1)
+		vecs, err := st.EmbedTexts(ctx, [][]byte{[]byte(body)})
+		if err != nil {
+			t.Fatalf("batch %d EmbedTexts: %v", batch, err)
+		}
+		if err := st.InsertBatchWithVectors(st.GHItems, [][]byte{[]byte(id)}, [][]byte{makeHygieneGHItemDoc(t, id, batch+1, "InsertOnly", body)}, vecs); err != nil {
+			t.Fatalf("batch %d InsertBatchWithVectors: %v", batch, err)
+		}
+	}
+	if err := st.Manager().FlushAll(); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+
+	if !st.CollectionNeedsColumnHygiene(ctx, st.GHItems) {
+		t.Fatalf("expected CollectionNeedsColumnHygiene=true for 18 insert-only live parts")
+	}
+	didWork, err := st.MaintainColumnHygieneIfNeeded(ctx)
+	if err != nil {
+		t.Fatalf("MaintainColumnHygieneIfNeeded: %v", err)
+	}
+	if !didWork {
+		t.Fatalf("expected MaintainColumnHygieneIfNeeded didWork=true for 18 insert-only live parts")
+	}
+	hygiene := telemetry.InspectStoreStorageHygiene(ctx, "snissn/insert-only", st)
+	if len(hygiene.Warnings) != 0 {
+		t.Fatalf("expected 0 storage hygiene warnings after insert-only compaction, got %+v", hygiene.Warnings)
+	}
+	if ts := hygiene.TypedStorageDebt[store.ColGHItems]; ts.LivePartsBefore >= store.DefaultTypedStorageCompactThreshold {
+		t.Fatalf("expected LivePartsBefore < %d after compaction, got %d", store.DefaultTypedStorageCompactThreshold, ts.LivePartsBefore)
+	}
+}
