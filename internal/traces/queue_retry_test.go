@@ -222,7 +222,38 @@ func TestIngestQueue_PersistentDeadlineExceededExhaustsRetriesAndUnblocksNext(t 
 			logMu.Unlock()
 		},
 	})
+	enteredBackoff := make(chan struct{})
+	releaseBackoff := make(chan time.Time)
+	var enteredOnce sync.Once
+	var releaseOnce sync.Once
+	unlockBackoff := func() {
+		releaseOnce.Do(func() {
+			close(releaseBackoff)
+		})
+	}
+	q.retryBackoffTimer = func(delay time.Duration) (<-chan time.Time, func()) {
+		first := false
+		enteredOnce.Do(func() {
+			first = true
+			close(enteredBackoff)
+		})
+		if first {
+			// Hold the first retry in backoff until after QueueDepth is checked.
+			return releaseBackoff, nil
+		}
+		rt := time.NewTimer(delay)
+		stop := func() {
+			if !rt.Stop() {
+				select {
+				case <-rt.C:
+				default:
+				}
+			}
+		}
+		return rt.C, stop
+	}
 	defer func() {
+		unlockBackoff()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = q.Shutdown(ctx)
@@ -233,15 +264,16 @@ func TestIngestQueue_PersistentDeadlineExceededExhaustsRetriesAndUnblocksNext(t 
 		t.Fatalf("Enqueue #1: %v", err)
 	}
 	select {
-	case <-cipher.stalled:
+	case <-enteredBackoff:
 	case <-time.After(2 * time.Second):
-		t.Fatal("first batch did not enter Encrypt")
+		t.Fatal("first batch did not enter retry backoff")
 	}
 
 	// QueueDepth must remain bounded while batch 1 is held for retry.
 	if st := q.Stats(); st.QueueDepth != 1 {
 		t.Fatalf("QueueDepth while retrying = %d, want 1", st.QueueDepth)
 	}
+	unlockBackoff()
 
 	st := waitForQueueDepthZero(t, q, 2*time.Second)
 	if st.FailedSpans != 1 || st.RetriedSpans != 2 || st.FlushedSpans != 0 || st.QueueDepth != 0 {

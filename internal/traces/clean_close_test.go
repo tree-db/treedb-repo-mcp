@@ -73,6 +73,16 @@ func TestTraceStore_OwnerLockBlocksCompetingOpenAndPreservesMarkers(t *testing.T
 		}
 	}
 
+	// Start summaries on ts1 before closing so Windows (where OpenTraceStore #2
+	// rejects the clean marker because directory Sync is unsupported and drops
+	// the collection) rebuilds and persists ready state before Close #2.
+	ts1.StartSummaries()
+	waitCtx1, cancel1 := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel1()
+	if err := ts1.WaitSummariesReady(waitCtx1); err != nil {
+		t.Fatalf("WaitSummariesReady #2: %v", err)
+	}
+
 	if err := ts1.Close(); err != nil {
 		t.Fatalf("Close #2: %v", err)
 	}
