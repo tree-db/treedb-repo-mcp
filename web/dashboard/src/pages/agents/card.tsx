@@ -4,7 +4,7 @@ import { agentFacts, attention, runOf, statusAge } from '@app/views/agent-facts.
 import { classifyAgent, cleanAgentTitle, clipLine, headlineForAgent, runLink, shortModel, shortWork, tracesLink, transportTitle } from '@app/views/agent-rules.js';
 import { type ReactNode, useRef } from 'react';
 import { type Place, useFrame } from '../../shared/page';
-import { CopyButton, Facts } from '../../shared/parts';
+import { CopyButton, Facts, namesOf } from '../../shared/parts';
 import { type ChangeDraft, type Draft, newDraft, QuickPush } from './push';
 
 export interface Agent { // see AgentView in internal/dashboard
@@ -41,17 +41,6 @@ export interface RunsOfDay { index: Map<string, any> | null; data: any; error: s
 interface Fact { id: string; label: string; value?: string; title?: string; since?: number; note?: string; tone?: string; open?: Place; links?: { text: string; open: Place }[]; prs?: { text: string; state: string; title: string; url: string }[] }
 
 const Badge = ({ tone, children }: { tone?: string; children: ReactNode }) => <span className={tone ? `badge badge-${tone}` : 'badge'}>{children}</span>;
-
-// The name of each row, once.
-export function namesOf<T>(items: T[], name: (item: T) => string) {
-  const seen = new Map<string, number>();
-  return items.map((item) => {
-    const own = name(item);
-    const n = (seen.get(own) || 0) + 1;
-    seen.set(own, n);
-    return n > 1 ? `${own}#${n}` : own;
-  });
-}
 
 function FactRow({ fact }: { fact: Fact }) {
   const { ui } = useFrame();

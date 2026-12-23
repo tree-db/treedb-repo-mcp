@@ -53,7 +53,7 @@ function AgentsPage({ loaded }: PageProps<Tabs>) {
   const { live, checkpoints } = loaded?.data || {};
   const shown = live?.path === PATH.live(state) ? live : undefined;
   const done = checkpoints?.path === PATH.checkpoints(state) ? checkpoints : undefined;
-  const { active_repo: repo = '', agents } = state.overview || {};
+  const { asked_repo: repo = '', agents } = state.overview || {};
   const count = shown?.data ? buildAgentTree(shown.data).length : repo === state.repo ? Number(agents?.active_total_count ?? agents?.active_count ?? 0) : 0;
 
   const button = (id: string, text: string) => (
@@ -87,5 +87,5 @@ export default definePage<Tabs>({
   Page: AgentsPage,
   keyOf: pathOf,
   load,
-  searches: 'loaded',
+  searches: () => false,
 });

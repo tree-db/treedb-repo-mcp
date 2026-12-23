@@ -274,9 +274,9 @@ test('a link sets the recipient, the thread and the agent once', async () => {
   expect(values('msgTo', 'msgFilterAgent')).toEqual(['max', 'max']);
 });
 
-test('the search filters what is there, then asks the server', async () => {
+test.each(['7d', 'all'])('the search filters what is there, then asks the server (%s)', async (window) => {
   vi.useFakeTimers();
-  await show(answer([message('a', { body: 'Needle' }), message('b')]));
+  await show(answer([message('a', { body: 'Needle' }), message('b')]), { window });
   const next = later();
   api.batch.mockReturnValueOnce(next.promise);
   page.onSearch(at({ search: 'needle' }));

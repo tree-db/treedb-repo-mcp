@@ -5,7 +5,7 @@ import {
   ackAgent, BODY_PREVIEW_MAX, buildAgentsPath, buildMessagesPath, deliveryOf, matchesActiveScopeFilters, matchesSearch, PAGE_SIZE,
 } from '@app/views/message-rules.js';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { definePage, type Frame, type Loaded, type Loading, type PageProps, useFrame } from '../shared/page';
+import { definePage, type Frame, type Loaded, type Loading, type PageProps, useFrame, withoutSearch } from '../shared/page';
 import { EmptyState, ErrorState, RefLink, ShowMore, Skeleton, TableArea, TextFilter } from '../shared/parts';
 import { type Agent, Composer, type ComposerHandle } from './messages/composer';
 
@@ -52,8 +52,6 @@ function follow(frame: Frame) {
 }
 
 const keyOf = (frame: Frame): string => buildMessagesPath(frame, filters);
-const withoutSearch = (path: string) => path.replace(/&q=[^&]*/, '');
-
 // What still counts at another address. Somebody could answer a message or write to an agent, so
 // messages stay only when nothing but the search changed, and agents only in the same project.
 function still(loaded: Loaded<Feed> | null, frame: Frame): Feed {
@@ -275,8 +273,8 @@ const page = definePage<Feed>({
   Page: MessagesPage,
   keyOf,
   load,
-  searches: true,
-}) as Required<ReturnType<typeof definePage<Feed>>> & { onSearch(frame: Frame): void };
+  searches: () => true,
+});
 
 const again = () => void page.refresh(now);
 // The page, and the numbers around it. What was done stays done when one of them fails.
