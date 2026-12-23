@@ -614,7 +614,7 @@ function renderFact(ctx, fact) {
   return el('div', { class: 'agent-fact', 'data-fact': fact.id },
     el('dt', null, fact.label),
     el('dd', { class: cls, title: fact.title || (fact.since ? fmtLocalTime(fact.since) : null) }, value),
-    fact.links ? el('dd', { class: 'agent-fact-note' }, fact.links.map((l) => el('span', { class: 'agent-pr' }, link(l.text, l.open, `${l.text}, open them`)))) : null,
+    fact.links ? el('dd', { class: 'agent-fact-note' }, fact.links.map((l) => el('span', { class: 'agent-pr' }, link(l.text, l.open, `Errors ${l.text.replace('In', 'in')}, open them`)))) : null,
     fact.note ? el('dd', { class: 'agent-fact-note', title: fact.note }, clipLine(fact.note, 80)) : null,
   );
 }

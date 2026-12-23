@@ -69,6 +69,15 @@ func (s *TraceStore) FindID(ctx context.Context, text string, visible func(Named
 	if visible == nil {
 		visible = func(NamedID) (bool, error) { return true, nil }
 	}
+	if p, limited := collections.PrincipalFromContext(ctx); s.opts.EnableEngineRLS && limited && !p.AllowBypass {
+		allowed := visible
+		visible = func(id NamedID) (bool, error) {
+			if ok, err := s.CanSeeID(ctx, id, nil); err != nil || !ok {
+				return false, err
+			}
+			return allowed(id)
+		}
+	}
 	for _, field := range fields {
 		found, err := s.hasID(ctx, field, text)
 		if found && err == nil {
@@ -100,6 +109,7 @@ func (s *TraceStore) FindID(ctx context.Context, text string, visible func(Named
 }
 
 // CanSeeID reports whether scope may read any span with this ID. It stops at the first.
+// It returns an error if there are too many spans to be sure that none is readable.
 func (s *TraceStore) CanSeeID(ctx context.Context, id NamedID, scope *SecurityContext) (bool, error) {
 	cs := compileScope(scope)
 	s.mu.RLock()
@@ -109,7 +119,7 @@ func (s *TraceStore) CanSeeID(ctx context.Context, id NamedID, scope *SecurityCo
 		return false, errors.New("traces: store is closed")
 	}
 	rlsCtx := s.rlsScopeContext(ctx, cs)
-	spanIDs, _, err := s.findSpanIDsLocked(rlsCtx, col, id.Field, id.Value, DefaultMaxScanSpans)
+	spanIDs, more, err := s.findSpanIDsLocked(rlsCtx, col, id.Field, id.Value, maxPeriodIDs)
 	if err != nil || len(spanIDs) == 0 {
 		return false, err
 	}
@@ -138,6 +148,9 @@ func (s *TraceStore) CanSeeID(ctx context.Context, id NamedID, scope *SecurityCo
 		if cs.allows(&rec) {
 			return true, nil
 		}
+	}
+	if more {
+		return false, errors.New("traces: too many spans have this ID")
 	}
 	return false, nil
 }
@@ -186,8 +199,12 @@ func (s *TraceStore) nextIDWithPrefix(ctx context.Context, field, prefix string,
 		return "", false, err
 	}
 	defer reader.Close()
-	// visible decides what the caller may know of, so this looks at all of them.
-	return s.firstWithPrefix(s.rlsScopeContext(ctx, nil), col, reader, field, prefix, from)
+	// A tenant's view cannot be scanned by range, so this looks at the IDs of all.
+	// FindID asks visible about each before the caller learns of it.
+	if s.opts.EnableEngineRLS {
+		ctx = collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true})
+	}
+	return s.firstWithPrefix(ctx, col, reader, field, prefix, from)
 }
 
 // firstWithPrefix returns the first value of an index from lower on, if it starts with prefix.

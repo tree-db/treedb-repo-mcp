@@ -1568,6 +1568,34 @@ test('a redraw keeps the field that somebody types in', () => {
   }
 });
 
+test('a late answer about an ID is ignored by someone who typed on or went elsewhere', async () => {
+  let answer;
+  const { ctx, navigateCalls } = makeCtx({
+    state: { subview: 'traces' },
+    responder: (path) => (path.startsWith('/api/traces/find') ? new Promise((resolve) => { answer = resolve; }) : { enabled: true, traces: [] }),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  const input = () => ctx.root.querySelector('[data-filter="traces-id"]');
+  const type = (text) => { const i = input(); i.value = text; i.dispatchEvent({ type: 'input', target: i }); };
+  const submit = () => ctx.root.querySelector('.traces-find').dispatchEvent({ type: 'submit', preventDefault() {} });
+  for (const found of [{ found: true, field: 'trace_id', value: 'tr-1' }, { found: false }]) {
+    type('first-id');
+    submit();
+    type('second-id');
+    answer(found);
+    await settle();
+    assert.equal(navigateCalls.length, 0);
+    assert.equal(input().value, 'second-id');
+    assert.equal(ctx.root.querySelector('[role="alert"]'), null);
+  }
+  submit();
+  answer({ found: true, field: 'trace_id', value: 'tr-2' });
+  await settle();
+  assert.equal(navigateCalls.length, 1);
+  telemetryView.unmount(ctx);
+});
+
 test('an ID opens what it names, from its own field and from the search', async () => {
   const answers = {
     'tr-12345678': { found: true, field: 'trace_id', value: 'tr-12345678' },

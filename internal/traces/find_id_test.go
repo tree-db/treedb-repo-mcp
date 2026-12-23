@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"treedb.dev/collections"
 )
 
 func findTestStore(t *testing.T, spans []SpanRecord, opts ...TraceStoreOptions) *TraceStore {
@@ -83,6 +85,17 @@ func TestFindID_EngineRLS(t *testing.T) {
 		got, ok, err := ts.FindID(ctx, tc.text, visible, "trace_id", "session_id", "agent_id")
 		if err != nil || got.Value != tc.want || ok != (tc.want != "") {
 			t.Errorf("FindID(%q) for %+v = %+v, %v, %v; want %q", tc.text, tc.scope, got, ok, err, tc.want)
+		}
+		if tc.scope == nil || tc.scope.AllowedRepos != nil {
+			continue
+		}
+		// The tenant can also come with the request, with or without a check by the caller.
+		asTenant := collections.WithPrincipal(ctx, collections.Principal{TenantID: tc.scope.TenantID})
+		for _, check := range []func(NamedID) (bool, error){nil, func(id NamedID) (bool, error) { return ts.CanSeeID(asTenant, id, nil) }} {
+			got, ok, err := ts.FindID(asTenant, tc.text, check, "trace_id", "session_id", "agent_id")
+			if err != nil || got.Value != tc.want || ok != (tc.want != "") {
+				t.Errorf("FindID(%q) as %+v = %+v, %v, %v; want %q", tc.text, tc.scope, got, ok, err, tc.want)
+			}
 		}
 	}
 }

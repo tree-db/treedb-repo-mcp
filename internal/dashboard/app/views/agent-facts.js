@@ -80,7 +80,11 @@ function errorFact(run, data, now) {
     return { value: 'None found', title: 'Not everything was read, so there can be errors' };
   }
   const inTraces = { subview: 'traces', params: { session_id: run.trace_session_id || run.session_id, status: 'error' } };
-  const inCalls = { subview: 'sessions', params: { session_id: run.mcp_session_id || run.session_id } };
+  // Without the records of MCP calls, the server counts them from its own spans.
+  const callsRead = ['complete', 'partial'].includes(data.sources?.find((s) => s.name === 'mcp_calls')?.state);
+  const inCalls = callsRead || run.mcp_session_id
+    ? { subview: 'sessions', params: { session_id: run.mcp_session_id || run.session_id } }
+    : { subview: 'traces', params: { ...inTraces.params, client: 'treedb-mcp' } };
   const both = run.trace_errors > 0 && run.mcp_errors > 0;
   const what = run.last_error_tool ? `${run.last_error_tool} failed` : run.last_error_type;
   return {
@@ -91,8 +95,9 @@ function errorFact(run, data, now) {
     // Traces and MCP calls are on two pages.
     open: both ? null : (run.trace_errors > 0 ? inTraces : inCalls),
     links: both ? [
-      { text: `${run.trace_errors} in traces`, open: inTraces },
-      { text: `${run.mcp_errors} in MCP calls`, open: inCalls },
+      // No numbers: the traces can hold failed MCP calls too.
+      { text: 'In traces', open: inTraces },
+      { text: 'In MCP calls', open: inCalls },
     ] : null,
   };
 }

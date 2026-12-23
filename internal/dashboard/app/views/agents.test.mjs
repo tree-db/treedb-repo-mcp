@@ -572,7 +572,10 @@ test('agentFacts says how long, what failed, what it cost and which pull request
   assert.deepEqual([f.activity.value, f.activity.note, f.activity.tone], ['25 min ago', 'edit', 'warn']);
   assert.deepEqual([f.errors.value, f.errors.note, f.errors.tone], ['3+', 'Last 5 min ago: search_code failed', 'danger']);
   assert.equal(f.errors.open, null);
-  assert.deepEqual(f.errors.links.map((l) => [l.text, l.open.subview, l.open.params.status]), [['2 in traces', 'traces', 'error'], ['1 in MCP calls', 'sessions', undefined]]);
+  assert.deepEqual(f.errors.links.map((l) => [l.text, l.open.subview, l.open.params.status]), [['In traces', 'traces', 'error'], ['In MCP calls', 'traces', 'error']]);
+  assert.equal(f.errors.links[1].open.params.client, 'treedb-mcp', 'without records of calls they are in the traces of the server');
+  const withCalls = { ...data, sources: [...data.sources, { name: 'mcp_calls', state: 'complete' }] };
+  assert.deepEqual(by(agentFacts({}, { ...run, session_id: 'S' }, withCalls, 'ready', now)).errors.links[1].open, { subview: 'sessions', params: { session_id: 'S' } });
   const onlyTraces = by(agentFacts({}, { ...run, mcp_errors: 0 }, data, 'ready', now)).errors;
   assert.deepEqual([onlyTraces.open, onlyTraces.links], [{ subview: 'traces', params: { session_id: 'S-1', status: 'error' } }, null]);
   assert.equal(f.cost.value, '~$7.38+');

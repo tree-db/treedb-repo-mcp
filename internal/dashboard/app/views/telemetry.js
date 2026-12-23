@@ -1569,16 +1569,21 @@ async function findId(ctx) {
   find.busy = true;
   find.error = '';
   renderActiveTab(ctx);
+  const { activeTraceId } = st;
   let found = null;
+  let error = '';
   try {
     found = await ctx.api.get(`/api/traces/find?id=${encodeURIComponent(text)}`);
-    if (!found?.found) find.error = `No trace, session or agent is called “${text}”.`;
+    if (!found?.found) error = `No trace, session or agent is called “${text}”.`;
   } catch (err) {
-    find.error = err?.message || 'The ID could not be looked up';
+    error = err?.message || 'The ID could not be looked up';
   }
   find.busy = false;
   if (!st.mounted || st.traceFindId !== find) return;
-  if (found?.found) {
+  // Someone who types on or goes elsewhere no longer waits for this answer.
+  const waiting = find.text.trim() === text && st.activeSub === 'traces' && st.activeTraceId === activeTraceId;
+  if (waiting) find.error = error;
+  if (waiting && found?.found) {
     find.text = '';
     goToTraces(ctx, placeOf(found, currentParams(ctx)), { search: '' });
   } else renderActiveTab(st.ctx || ctx);
