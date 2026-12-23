@@ -181,12 +181,13 @@ export function ReviewPanel({ data, active, admin, slug, filter, onFilter }: { d
   const names = namesOf(reviews, (r) => r.id);
   useLayoutEffect(() => { if (active) ui.setSearchSummary(reviews.length, all.length, 'reviews'); });
   const target = useRef<HTMLInputElement>(null);
-  const offered = useRef(slug);
+  const project = useRef(slug); // the one of the page
+  const offered = useRef(slug); // the one that was put into the field last; anything else was typed
   const [first] = useState(slug); // when the default of a field changes, the browser can put it over the project of a draft
   useLayoutEffect(() => {
     const pr = target.current!.form!.elements.namedItem('triggerReviewPR') as HTMLInputElement;
-    if (target.current!.value === offered.current && !pr.value) target.current!.value = slug;
-    offered.current = slug;
+    project.current = slug;
+    if (target.current!.value === offered.current && !pr.value) target.current!.value = offered.current = slug;
   }, [slug]); // what somebody has typed stays
   const run = (text: (field: string) => string, form: HTMLFormElement, unchanged: () => boolean) => {
     const [repo, mode, pr] = [text('triggerReviewRepo'), text('triggerReviewMode'), Number(text('triggerReviewPR'))];
@@ -199,9 +200,9 @@ export function ReviewPanel({ data, active, admin, slug, filter, onFilter }: { d
         const done = status === 'already_queued' ? `Review already queued for ${what}.` : `Review queued (${status}) for ${what}.`;
         setSaid({ tone: 'ok', text: done });
         ui.emitToast(done, 'ok');
-        if (unchanged()) {
+        if (target.current && unchanged()) { // the form can have gone
           form.reset();
-          target.current!.value = offered.current;
+          target.current.value = offered.current = project.current;
         } // unless the next one is being typed
       },
       onError: (reason) => setSaid({ tone: 'danger', text: reason }),

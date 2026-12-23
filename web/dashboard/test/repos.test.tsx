@@ -576,6 +576,46 @@ test('the first overview of the frame is used at once, without another request',
   page.mount(t.frame);
 });
 
+test('new numbers for the schema are kept when the tab was left meanwhile', async () => {
+  await showStorage({ embedding_telemetry: { recent: [{ repo: 'org/a' }] } }, { indexed_queries: 5 });
+  const [schema, reviews] = [later(), later()];
+  api.get.mockReturnValueOnce(schema.promise);
+  await press(act('refresh-schema'));
+  api.get.mockReturnValueOnce(reviews.promise);
+  const refresh = page.refresh(at(REVIEWS));
+  schema.done({ indexed_queries: 9 });
+  await tick();
+  reviews.done({ items: [review('a')] });
+  await refresh;
+  const shown = () => [$('#schemaPanel .repos-subline').textContent!.slice(0, 10), $$('.embed-recent-table tbody tr').length];
+  expect([shown(), $$('.reviews-table tbody tr').length]).toEqual([['Indexed: 9', 1], 1]);
+  await showStorage({}, { indexed_queries: 7 }); // this one is newer
+  await show({ items: [] }, REVIEWS);
+  expect(shown()).toEqual(['Indexed: 7', 0]);
+  // Nothing of it is left when the page is opened again.
+  api.get.mockResolvedValueOnce({ indexed_queries: 9 });
+  await press(act('refresh-schema'));
+  page.unmount();
+  page.mount(t.frame);
+  api.batch.mockReset();
+  await show({ items: [] }, REVIEWS);
+  expect($('#schemaPanel')).toBe(null);
+});
+
+test('a review that was queued is not reported as failed when its form has gone', async () => {
+  await show({ items: [] }, { ...REVIEWS, repo: 'org/a' });
+  await press(act('toggle-trigger-review'));
+  write('#triggerReviewPR', '7');
+  const slow = later();
+  api.post.mockReturnValueOnce(slow.promise);
+  await submit('#triggerReviewForm');
+  await show(new Error('gone'), { ...REVIEWS, repo: 'org/b' });
+  expect($('#triggerReviewForm')).toBe(null);
+  slow.done({});
+  await tick();
+  expect(ui.emitToast.mock.calls).toEqual([['Review queued (queued) for org/a#7 (default).', 'ok']]);
+});
+
 test('a review is asked for the project that is open, unless something else was typed', async () => {
   const to = async (name: string) => { await show({ items: [] }, { ...REVIEWS, repo: name }); return valueOf('#triggerReviewRepo'); };
   expect([await to('org/a'), await to('org/b')]).toEqual(['org/a', 'org/b']);
@@ -585,12 +625,19 @@ test('a review is asked for the project that is open, unless something else was 
   expect(await to('org/b')).toBe('org/a');
   await submit('#triggerReviewForm');
   expect([api.post.mock.calls.at(-1)![1], valueOf('#triggerReviewRepo')]).toEqual([{ repo: 'org/a', pr: 7 }, 'org/b']);
+  expect([await to('org/c'), await to('org/b')]).toEqual(['org/c', 'org/b']);
   // The same after a review was sent.
   write('#triggerReviewPR', '8');
   expect(await to('org/a')).toBe('org/b');
   await submit('#triggerReviewForm');
   expect([api.post.mock.calls.at(-1)![1], valueOf('#triggerReviewRepo')]).toEqual([{ repo: 'org/b', pr: 8 }, 'org/a']);
   expect(await to('org/b')).toBe('org/b');
+  // A number that is corrected does not change the project. Without one, the next project counts again.
+  write('#triggerReviewPR', '9');
+  expect(await to('org/a')).toBe('org/b');
+  write('#triggerReviewPR', '');
+  await show({ items: [] });
+  expect([valueOf('#triggerReviewRepo'), await to('org/c')]).toEqual(['org/b', 'org/c']);
   write('#triggerReviewRepo', 'org/other');
   expect(await to('org/a')).toBe('org/other');
 });

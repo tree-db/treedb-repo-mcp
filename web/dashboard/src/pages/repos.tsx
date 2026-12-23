@@ -47,7 +47,7 @@ async function readStorage({ api }: Frame, signal: AbortSignal | undefined, befo
     const { status = 0, body } = results[id] || {};
     return { ok: status >= 200 && status < 300, body };
   });
-  if (fresh) Object.assign(schema, { ok: true, body: fresh });
+  if (fresh) schema.ok = true; // `load` puts it in
   const reason = (!dash.ok && dash.body?.error) || (!schema.ok && schema.body?.error);
   if (!dash.ok && !schema.ok) throw new Error(reason || 'Failed to load storage telemetry');
   return {
@@ -65,6 +65,8 @@ async function load(frame: Frame, { signal, shown }: Loading<Answers>): Promise<
     tab === 'storage' ? readStorage(frame, signal, shown?.data.storage?.data) : { data: await frame.api.get(path, { signal }) || {} }
   ), formatApiErr);
   const answers: Answers = { ...shown?.data, [tab]: part };
+  // The storage tab can have been left while its schema was read on its own.
+  if (fresh && answers.storage?.data) answers.storage = { ...answers.storage, data: { ...answers.storage.data, schema: fresh } };
   lists = [answers.list?.data?.repos, (answers.storage?.data?.dash as Repos | undefined)?.repos];
   return answers;
 }
@@ -139,6 +141,7 @@ export default {
   mount(frame: Frame) {
     filter = NO_FILTER;
     lists = [];
+    fresh = null;
     now = frame;
     page.mount(frame);
   },
