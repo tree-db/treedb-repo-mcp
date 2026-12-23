@@ -2,9 +2,9 @@
 import { fmtLocalTime, relTime } from '@app/components.js';
 import { periodFor } from '@app/views/home.js';
 import { affected, apiPath, count, filterCount, FILTERS, isLow, NAMES, notesFor, orEarlier, PAGE, paramsFor, placeFrom, showCount, STATES, trendSteps } from '@app/views/issue-rules.js';
-import { type RefObject, useLayoutEffect, useRef, useState } from 'react';
+import { type ReactNode, type RefObject, useLayoutEffect, useRef, useState } from 'react';
 import { Chart, Sparkline } from '../shared/chart';
-import { definePage, type Frame, type PageProps, useFrame } from '../shared/page';
+import { definePage, Elsewhere, type Frame, type PageProps, useFrame } from '../shared/page';
 import { EmptyState, ErrorState, Link, Skeleton, TableArea, When } from '../shared/parts';
 
 interface Names { total: number; top: { name: string; count: number }[] }
@@ -44,7 +44,7 @@ const placeOf = (frame: Frame) => placeFrom(frame.state.params);
 const periodOf = (frame: Frame) => periodFor(frame.state.window);
 const go = (frame: Frame, place: { issue?: string; filter?: string; page?: number }) => frame.ui.navigate('issues', { params: paramsFor(place) });
 
-async function load(frame: Frame, signal?: AbortSignal): Promise<Answer | undefined> {
+async function load(frame: Frame, signal?: AbortSignal): Promise<Answer | Elsewhere> {
   const place = placeOf(frame);
   const period = periodOf(frame);
   // Hours of a week are too fine for the small charts of the list.
@@ -58,9 +58,8 @@ async function load(frame: Frame, signal?: AbortSignal): Promise<Answer | undefi
   }
   if (data.enabled === false) return { kind: 'off' };
   if (place.issue) return { kind: 'issue', data };
-  if (data.issues.length === 0 && data.total > 0 && !signal?.aborted) {
-    go(frame, { ...place, page: Math.ceil(data.total / PAGE) }); // the list got shorter
-    return undefined;
+  if (data.issues.length === 0 && data.total > 0) { // the list got shorter
+    return new Elsewhere(() => go(frame, { ...place, page: Math.ceil(data.total / PAGE) }));
   }
   return { kind: 'list', data };
 }
@@ -192,31 +191,7 @@ function Samples({ data }: { data: Detail }) {
   );
 }
 
-// Resolves or reopens the open error. The button stays usable for the focus.
-function StateButton({ state, stale, change }: { state: string; stale: boolean; change: (action: 'resolve' | 'reopen') => Promise<void> }) {
-  const { ui } = useFrame();
-  const [saving, setSaving] = useState(false);
-  const action = state === 'resolved' ? 'reopen' : 'resolve';
-  const onClick = async () => {
-    if (saving || stale) return; // another error is on its way
-    setSaving(true);
-    try {
-      await change(action);
-      ui.emitToast(action === 'resolve' ? 'Marked as resolved' : 'Opened again', 'ok');
-    } catch (err) {
-      ui.emitToast(`Could not ${action} this error: ${(err as Error)?.message || 'request failed'}`, 'danger');
-    } finally {
-      setSaving(false);
-    }
-  };
-  return (
-    <button type="button" className="btn" aria-disabled={saving || undefined} title={action === 'reopen' ? 'Show it as open again' : 'It returns by itself when it is seen again'} onClick={() => void onClick()}>
-      {action === 'reopen' ? 'Reopen' : 'Resolve'}
-    </button>
-  );
-}
-
-function IssueDetail({ data, frame, stale, title, change }: { data: Detail; frame: Frame; stale: boolean; title: RefObject<HTMLHeadingElement | null>; change: (action: string) => Promise<void> }) {
+function IssueDetail({ data, frame, stale, title, button }: { data: Detail; frame: Frame; stale: boolean; title: RefObject<HTMLHeadingElement | null>; button: ReactNode }) {
   const { issue } = data;
   const low = isLow(data);
   const facts = [
@@ -235,7 +210,7 @@ function IssueDetail({ data, frame, stale, title, change }: { data: Detail; fram
             <h2 className="panel-title" tabIndex={-1} ref={title}>{issue.error_type || 'Error without a type in this period'}</h2>
             <StateBadge state={issue.state} />
           </div>
-          {data.can_resolve && <StateButton key={issue.fingerprint} state={issue.state} stale={stale} change={change} />}
+          {data.can_resolve && button}
         </div>
         {issue.sample_message && <pre className="issue-message" tabIndex={0} role="region" aria-label="Message">{issue.sample_message}</pre>}
         <dl className="def-grid">{facts.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
@@ -266,6 +241,7 @@ function IssuesPage({ loaded, stale, failure, replace }: PageProps<Answer>) {
   const message = useRef<HTMLDivElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
   const seen = useRef<string>(undefined); // the error that was open before, '' for the list
+  const [saving, setSaving] = useState(false); // for the whole page, so that going back and forth does not unlock it
   const answer = failure ? null : loaded?.data;
 
   // Opening or closing an error moves the focus along, unless it is on something outside of this page.
@@ -283,12 +259,28 @@ function IssuesPage({ loaded, stale, failure, replace }: PageProps<Answer>) {
     target?.focus();
   }, [loaded, failure]);
 
-  const change = async (action: string) => {
+  // Resolves or reopens the open error. The button stays usable for the focus.
+  const action = answer?.kind === 'issue' && answer.data.issue.state === 'resolved' ? 'reopen' : 'resolve';
+  const change = async () => {
+    if (saving || stale) return; // another error is on its way
     const from = loaded!;
     const period = periodOf(from.frame);
-    const data = await frame.api.post(apiPath(from.frame.state, period, placeOf(from.frame), period.step), { action });
-    replace(from, { kind: 'issue', data });
+    setSaving(true);
+    try {
+      const data = await frame.api.post(apiPath(from.frame.state, period, placeOf(from.frame), period.step), { action });
+      replace(from, { kind: 'issue', data });
+      frame.ui.emitToast(action === 'resolve' ? 'Marked as resolved' : 'Opened again', 'ok');
+    } catch (err) {
+      frame.ui.emitToast(`Could not ${action} this error: ${(err as Error)?.message || 'request failed'}`, 'danger');
+    } finally {
+      setSaving(false);
+    }
   };
+  const button = (
+    <button type="button" className="btn" aria-disabled={saving || undefined} title={action === 'reopen' ? 'Show it as open again' : 'It returns by itself when it is seen again'} onClick={() => void change()}>
+      {action === 'reopen' ? 'Reopen' : 'Resolve'}
+    </button>
+  );
   const counted = answer?.kind === 'list' || answer?.kind === 'issue';
   const note = counted ? notesFor(answer.data, periodOf(loaded!.frame)) : '';
   return (
@@ -310,7 +302,7 @@ function IssuesPage({ loaded, stale, failure, replace }: PageProps<Answer>) {
         </div>
       )}
       {answer?.kind === 'list' && <IssueList data={answer.data} frame={loaded!.frame} stale={stale} />}
-      {answer?.kind === 'issue' && <IssueDetail data={answer.data} frame={loaded!.frame} stale={stale} title={title} change={change} />}
+      {answer?.kind === 'issue' && <IssueDetail data={answer.data} frame={loaded!.frame} stale={stale} title={title} button={button} />}
     </section>
   );
 }

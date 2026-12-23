@@ -72,6 +72,24 @@ test('a refresh changes the numbers and leaves the focus and the table alone', a
   expect($('.issue-note').textContent).toMatch(/can be higher/);
 });
 
+test('when a refresh removes what has the focus, the focus stays close', async () => {
+  await show({}, list([issue('f1'), issue('f2')]));
+  $('[data-row="f2"] a').focus();
+  await show({}, list([issue('f1')]));
+  expect(document.activeElement).toBe($('[aria-label="Errors"]'));
+  await show({}, list([]));
+  expect(document.activeElement).toBe(root().firstElementChild);
+
+  await show({ issue: 'f1' }, detail(issue('f1')));
+  $('.issue-samples a').focus();
+  await show({ issue: 'f1' }, detail(issue('f1'), { samples: [{ trace_id: 't2', seen: steps[2] }] }));
+  expect(document.activeElement).toBe($('[aria-label="Traces"]'));
+
+  document.getElementById('elsewhere')!.focus();
+  await show({ issue: 'f1' }, detail(issue('f1'), { samples: [] }));
+  expect(document.activeElement!.id).toBe('elsewhere');
+});
+
 test('opening an error moves the focus to it, and closing it moves it back', async () => {
   await show({}, list([issue('f1'), issue('f2')]));
   $('[data-row="f2"] a').focus();
@@ -199,6 +217,24 @@ test('resolving shows the new state, and an older answer does not undo it', asyn
   expect(button('Reopen').hasAttribute('aria-disabled')).toBe(false);
 });
 
+test('an error that is being saved cannot be changed again, also after going back to the list', async () => {
+  await show({ issue: 'f1' }, detail(issue('f1')));
+  const saved = later();
+  post.mockReturnValueOnce(saved.promise);
+  button('Resolve').click();
+  await show({}, list([issue('f1')]));
+  await show({ issue: 'f1' }, detail(issue('f1', { state: 'resolved' })));
+  expect(button('Reopen').getAttribute('aria-disabled')).toBe('true');
+  button('Reopen').click();
+  expect(post).toHaveBeenCalledOnce();
+  saved.done(detail(issue('f1', { state: 'resolved' })));
+  await tick();
+  post.mockResolvedValueOnce(detail(issue('f1')));
+  button('Reopen').click();
+  await tick();
+  expect($('.badge').textContent).toBe('Open');
+});
+
 test('an answer to resolving is dropped when another error was opened meanwhile', async () => {
   await show({ issue: 'f1' }, detail(issue('f1')));
   const saved = later();
@@ -208,6 +244,24 @@ test('an answer to resolving is dropped when another error was opened meanwhile'
   saved.done(detail(issue('f1', { state: 'resolved' })));
   await tick();
   expect($('h2').textContent).toBe('type f2');
+});
+
+test('an answer to resolving is dropped when the page was left and opened again meanwhile', async () => {
+  await show({ issue: 'f1' }, detail(issue('f1')));
+  const [saved, refresh] = [later(), later()];
+  post.mockReturnValueOnce(saved.promise);
+  button('Resolve').click();
+  page.unmount();
+  page.mount(frame);
+  await show({ issue: 'f1' }, detail(issue('f1', { count: 5 })));
+  get.mockReturnValueOnce(refresh.promise);
+  const pending = page.refresh(frame);
+  saved.done(detail(issue('f1', { state: 'resolved' })));
+  await tick();
+  expect($('.badge').textContent).toBe('Open');
+  refresh.done(detail(issue('f1', { count: 7 })));
+  await pending;
+  expect($('.def-grid dd').textContent).toBe('7');
 });
 
 test('the chart can be read with the keyboard and as a table', async () => {
@@ -232,6 +286,16 @@ test('a mistake while drawing is shown, and the next refresh recovers', async ()
   await show({}, list([issue('f1')]));
   expect($('.issue-name').textContent).toBe('type f1');
   log.mockRestore();
+});
+
+test('a late answer changes the address no more once the page was left', async () => {
+  const slow = later();
+  get.mockReturnValueOnce(slow.promise);
+  const pending = page.refresh(at({ page: '9' }));
+  page.unmount();
+  slow.done(list([], { total: 60 }));
+  await pending;
+  expect(frame.ui.navigate).not.toHaveBeenCalled();
 });
 
 test('leaving the page empties it, and an answer that comes later is ignored', async () => {

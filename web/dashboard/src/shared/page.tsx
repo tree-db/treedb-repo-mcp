@@ -38,11 +38,15 @@ interface Options<D> {
   Page: ComponentType<PageProps<D>>;
   // Names what the address asks for. Answers with the same name replace each other.
   keyOf(frame: Frame): string;
-  // Undefined when it went to another address instead.
-  load(frame: Frame, signal?: AbortSignal): Promise<D | undefined>;
+  load(frame: Frame, signal?: AbortSignal): Promise<D | Elsewhere>;
 }
 
-interface State<D> { frame: Frame; key: string; loaded: Loaded<D> | null; failure: Error | null }
+// The answer of load when the page should go to another address instead.
+export class Elsewhere {
+  constructor(readonly go: () => void) {}
+}
+
+type State<D> = Pick<PageProps<D>, 'loaded' | 'failure' | 'replace'> & { frame: Frame; key: string }
 
 const FrameContext = createContext<Frame | null>(null);
 export const useFrame = () => useContext(FrameContext)!;
@@ -60,13 +64,17 @@ class Guard extends Component<{ state: unknown; retry: () => void; children: Rea
 }
 
 export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load }: Options<D>) {
+  let host: HTMLElement;
   let root: Root | null = null;
   let state: State<D>;
   let turn = 0; // the newest request; older answers are ignored
 
   function draw(patch: Partial<State<D>>) {
     state = { ...state, ...patch };
-    const { frame, key, loaded, failure } = state;
+    const { frame, key, loaded, failure, replace } = state;
+    const held = document.activeElement;
+    const area = held?.closest('.table-wrap')?.getAttribute('aria-label');
+    const inside = host.contains(held);
     // The frame expects the page to be there when this returns, for example to scroll to a part of it.
     flushSync(() => root!.render(
       <FrameContext value={frame}>
@@ -75,12 +83,11 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load 
         </Guard>
       </FrameContext>,
     ));
-  }
-
-  function replace(from: Loaded<D>, data: D) {
-    if (!root || from.key !== state.key) return;
-    turn += 1; // an answer still on its way can be older
-    draw({ loaded: { key: state.key, frame: state.frame, data }, failure: null });
+    // What had the focus can be gone. The focus then goes to its table, or else to the page.
+    if (inside && !held!.isConnected && document.activeElement === document.body) {
+      const near = [...host.querySelectorAll<HTMLElement>('.table-wrap')].find((node) => node.getAttribute('aria-label') === area);
+      (near || host).focus({ preventScroll: true });
+    }
   }
 
   return {
@@ -88,10 +95,16 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load 
     title,
     searchPlaceholder,
     mount(frame: Frame) {
-      const host = document.createElement('div');
+      host = document.createElement('div');
+      host.tabIndex = -1;
       frame.root.replaceChildren(host);
-      root = createRoot(host);
-      state = { frame, key: keyOf(frame), loaded: null, failure: null };
+      const mounted = root = createRoot(host);
+      const replace = (from: Loaded<D>, data: D) => {
+        if (root !== mounted || from.key !== state.key) return; // the page was left, or shows another address
+        turn += 1; // an answer still on its way can be older
+        draw({ loaded: { key: state.key, frame: state.frame, data }, failure: null });
+      };
+      state = { frame, key: keyOf(frame), loaded: null, failure: null, replace };
       draw({});
     },
     async refresh(frame: Frame, signal?: AbortSignal) {
@@ -101,7 +114,9 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load 
       const current = () => root !== null && turn === mine && !signal?.aborted;
       try {
         const data = await load(frame, signal);
-        if (current() && data !== undefined) draw({ loaded: { key, frame, data }, failure: null });
+        if (!current()) return;
+        if (data instanceof Elsewhere) data.go();
+        else draw({ loaded: { key, frame, data }, failure: null });
       } catch (err) {
         if (!current()) return;
         if (state.loaded?.key === key && !state.failure) throw err; // keep the data; the frame says that the refresh failed
@@ -111,6 +126,7 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load 
     unmount() {
       root?.unmount();
       root = null;
+      turn += 1;
     },
   };
 }
