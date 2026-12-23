@@ -1,33 +1,8 @@
-// What came out of a run: its pull requests, and what a person said about it.
-import { fmtCost } from './telemetry-format.js';
-
-const MAX_LINKS = 3;
-const MAX_NOTE = 60;
-const STATE = {
-  merged: ['Merged', 'badge badge-ok'],
-  open: ['Open', 'badge badge-info'],
-  closed: ['Closed', 'badge'],
-  reverted: ['Reverted', 'badge badge-danger'],
-};
-const UNCERTAIN = {
-  several_pull_requests: 'More than one pull request fits the branch of this run.',
-  task_ref_only: 'Only the task of this run names it. The branch does not match.',
-  close_time_not_known: 'It may have been closed before this run started.',
-  not_all_read: 'Not all pull requests were read, so another one can fit too.',
-};
-const RATING = { good: ['Good', 'badge badge-ok'], bad: ['Bad', 'badge badge-danger'] };
-
-const plural = (n, one, many = `${one}s`) => `${Number(n).toLocaleString('en-US')} ${n === 1 ? one : many}`;
-const stateOf = (data, name) => data.outcome?.sources?.find((s) => s.name === name)?.state;
-
-function findingsText(link, data) {
-  if (link.findings === undefined) return stateOf(data, 'reviews') === 'failed' ? 'Review not known' : 'No review';
-  const count = link.findings === 0 ? 'No findings' : plural(link.findings, 'finding');
-  return link.findings_outdated ? `${count} (older commit)` : count;
-}
+// Draws what came out of a run, for the older Runs page (runs.js).
+import { findingsText, LINK_STATE, MAX_LINKS, MAX_NOTE, outcomeNumbers, outcomeState as stateOf, RATING, splitLabels, UNCERTAIN } from './run-rules.js';
 
 function renderLink(el, link, data) {
-  const [label, cls] = STATE[link.state] || [link.state, 'badge'];
+  const [label, cls] = LINK_STATE[link.state] || [link.state, 'badge'];
   const name = `#${link.number}`;
   const title = `${link.repo}#${link.number}`;
   return el('div', { class: 'runs-outcome' },
@@ -71,59 +46,11 @@ export function ratingCell(el, run, data, title, onRate) {
   ];
 }
 
-// The numbers over all runs that match the filters.
-export function outcomeNumbers(data) {
-  const o = data.outcome;
-  const out = [];
-  if (!o) return out;
-  if (o.rated > 0) {
-    out.push({
-      label: 'Success rate',
-      value: `${Number(((100 * o.good) / o.rated).toFixed(1))}%`,
-      detail: `${o.good} good of ${plural(o.rated, 'rated run')}${data.total_partial ? '. Not all runs were read.' : ''}`,
-    });
-  }
-  if (o.merged_prs > 0) {
-    const known = o.merged_cost_usd !== undefined;
-    const cost = known ? o.merged_cost_usd / o.merged_prs : 0;
-    const without = o.merged_runs_without_cost || 0;
-    out.push({
-      label: 'Cost per merged pull request',
-      value: !known ? 'Not known' : cost > 0 ? fmtCost(cost, o.cost_estimated) : '$0.00',
-      detail: [
-        `${plural(o.merged_prs, 'pull request')}, ${plural(o.merged_runs, 'run')}`,
-        known && o.cost_estimated && 'Estimated',
-        known && o.partial && 'Partial, the real number can differ',
-        known && without > 0 && `${plural(without, 'run has', 'runs have')} no known cost`,
-      ].filter(Boolean).join('. '),
-    });
-  }
-  return out;
-}
-
 export function outcomeSummary(el, data) {
   const numbers = outcomeNumbers(data);
   return numbers.length === 0 ? null : el('dl', { class: 'runs-numbers' }, numbers.map((n) => el('div', null,
     el('dt', null, n.label), el('dd', null, el('strong', { class: 'tabular' }, n.value), ' ', el('span', { class: 'muted' }, n.detail)))));
 }
-
-export function outcomeNotes(data) {
-  const o = data.outcome;
-  if (!o) return [];
-  return [
-    {
-      partial: 'Not all registered turns or pull requests were read. Links can be missing or uncertain.',
-      failed: 'Pull requests could not be read, so links are missing.',
-      missing: 'Runs are not linked to pull requests on this server.',
-      hidden: 'Your access does not include links to pull requests.',
-    }[stateOf(data, 'pull_requests')],
-    { failed: 'Ratings could not be read.', missing: 'Ratings are not available on this server.' }[stateOf(data, 'ratings')],
-    stateOf(data, 'reviews') === 'failed' && 'Review findings could not be read.',
-    o.repos_without_prs > 0 && `No pull request data for ${plural(o.repos_without_prs, 'repo')} that runs worked in, so links can be missing.`,
-  ].filter(Boolean);
-}
-
-const splitLabels = (text) => text.split(',').map((s) => s.trim()).filter(Boolean);
 
 // Opens the form for one run. It stands outside the list, so a refresh does not touch it.
 // Text of a form that was closed by accident is kept in drafts, by run key.

@@ -4,10 +4,10 @@ import assert from 'node:assert/strict';
 import * as components from '../components.js';
 import { createStore, parseRoute, buildURL } from '../state.js';
 import { runLink } from './agents.js';
-import runsView, {
-  buildRunsQuery, costCell, errorCell, linkWindow, localInput, rangeSeconds, runTitle, runsWindow, sourceNotes,
-} from './runs.js';
-import { outcomeNotes, outcomeNumbers } from './run-outcomes.js';
+import {
+  buildRunsQuery, costCell, errorCell, linkWindow, localInput, outcomeNotes, outcomeNumbers, rangeSeconds, runTitle, runsWindow, sourceNotes,
+} from './run-rules.js';
+import runsView from './runs.js';
 
 class FakeNode {
   constructor() { this.childNodes = []; }

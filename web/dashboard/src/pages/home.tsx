@@ -4,7 +4,7 @@ import { change, fillSteps } from '@app/views/chart.js';
 import { allClear, attentionItems, beforePeriod, comparable, costRows, coverage, errorsChecked, GROUPS, MAX_ATTENTION, MEASURES, money, newErrors, periodFor, previousPeriod, tracePath } from '@app/views/home-rules.js';
 import { costTitle } from '@app/views/telemetry-format.js';
 import { Chart } from '../shared/chart';
-import { definePage, type Frame, type Loaded, type PageProps, useFrame } from '../shared/page';
+import { definePage, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';
 import { EmptyState, ErrorState, Link } from '../shared/parts';
 
 type Period = ReturnType<typeof periodFor> & { step: 'hour' | 'day' };
@@ -27,7 +27,7 @@ interface Overview {
 
 const keyOf = ({ state }: Frame) => `${periodFor(state.window).window}\n${state.repo}`;
 
-async function load(frame: Frame, signal: AbortSignal | undefined, show: (data: Overview) => void, shown: Loaded<Overview> | null): Promise<Overview> {
+async function load(frame: Frame, { signal, show, shown }: Loading<Overview>): Promise<Overview> {
   const { state, api } = frame;
   const period = periodFor(state.window) as Period;
   const series = (extra: object) => tracePath('/api/traces/timeseries', state, { window: period.window, step: period.step, ...extra });
