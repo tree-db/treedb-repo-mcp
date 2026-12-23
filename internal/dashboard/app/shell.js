@@ -22,7 +22,7 @@ import { headerModel, pillDestination, showsFleetSummary } from './header-model.
 const { el, clearAndAppend, fmtTokens, relTime, copyToClipboard, paletteIcon } = components;
 
 // Pages made with React, built from web/dashboard. The others are in views/.
-const BUILT_VIEWS = new Set(['agents', 'compute', 'home', 'issues', 'messages', 'runs', 'settings', 'telemetry']);
+const BUILT_VIEWS = new Set(['agents', 'compute', 'home', 'issues', 'knowledge', 'messages', 'runs', 'settings', 'telemetry']);
 const loadedViewModules = new Map();
 const loadedViewCSS = new Set();
 

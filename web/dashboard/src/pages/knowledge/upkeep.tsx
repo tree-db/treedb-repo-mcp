@@ -1,0 +1,139 @@
+// Adding a memory, and tidying up those that are there.
+import { VALID_KINDS } from '@app/views/knowledge-rules.js';
+import { fmtDur } from '@app/components.js';
+import { type FormEvent, useRef, useState } from 'react';
+import { useActs, useHere } from '../../shared/act';
+import { useFrame } from '../../shared/page';
+import { namesOf } from '../../shared/parts';
+
+export function Options({ items }: { items: readonly { value: string; label: string }[] }) {
+  return items.map((item) => <option key={item.value} value={item.value}>{item.label}</option>);
+}
+
+// The projects to choose from, and the chosen one also when it is not among them.
+export function Projects({ names, chosen }: { names: string[]; chosen: string }) {
+  const all = ['global', ...names];
+  if (chosen && !all.includes(chosen)) all.push(chosen);
+  return <Options items={all.map((name) => ({ value: name, label: name }))} />;
+}
+
+// It stays there while it is closed, so that a draft is not lost.
+export function AddForm({ open, repo, onRepo, projects, onClose }: { open: boolean; repo: string; onRepo: (repo: string) => void; projects: string[]; onClose: () => void }) {
+  const { api, ui } = useFrame();
+  const { again } = useActs();
+  const here = useHere();
+  const running = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const send = async (ev: FormEvent<HTMLFormElement>) => {
+    ev.preventDefault();
+    if (running.current) return;
+    const form = ev.currentTarget;
+    const given = new FormData(form);
+    const text = (name: string) => String(given.get(name) ?? '').trim();
+    if (!text('body')) return setError('Body is required.');
+    running.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      await api.post('/api/memories/retain', {
+        repo, kind: text('kind'), title: text('title'), linked_paths: text('linked_paths').split(',').map((path) => path.trim()).filter(Boolean), body: text('body'),
+      });
+    } catch (err) {
+      return setError((err as Error)?.message || 'Failed to save knowledge entry');
+    } finally {
+      running.current = false;
+      setBusy(false);
+    }
+    if (!here.current) return;
+    for (const name of ['title', 'linked_paths', 'body']) (form.elements.namedItem(name) as HTMLInputElement).value = '';
+    onClose();
+    ui.emitToast('Knowledge entry saved', 'ok');
+    await again();
+  };
+  return (
+    <form className="compose-panel kb-add-form" data-kb-add-form="true" hidden={!open} onSubmit={(ev) => void send(ev)}>
+      <div className="form-row">
+        <select name="repo" aria-label="Target scope" value={repo} onChange={(ev) => onRepo(ev.target.value)}><Projects names={projects} chosen={repo} /></select>
+        <select name="kind" aria-label="Entry kind" defaultValue="invariant"><Options items={VALID_KINDS} /></select>
+        <input type="text" name="title" placeholder="Concise title (e.g. TreeDB-native storage invariant)" className="kb-input-grow" />
+      </div>
+      <div className="form-row"><input type="text" name="linked_paths" placeholder="Linked file paths (comma-separated, e.g. internal/memory/memory.go)" className="kb-input-grow" /></div>
+      <div className="form-row"><textarea name="body" placeholder="Evergreen knowledge body (architecture rule, gotcha, runbook, or verified fact)…" rows={3} className="kb-textarea-full" /></div>
+      <div className="kb-form-error" role="alert" hidden={!error}>{error}</div>
+      <div className="form-row kb-form-actions">
+        <button type="submit" className="btn btn-primary btn-sm" aria-disabled={busy || undefined}>Save Knowledge</button>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+interface Report {
+  scanned?: number;
+  duplicates_archived?: number;
+  stale_decayed?: number;
+  promotion_candidates?: unknown[];
+  elapsed_ms?: number;
+  actions?: { action?: string; memory_id?: string; reason?: string }[];
+}
+export type Outcome = { error: string } | { error?: undefined; dry: boolean; repo: string; report: Report };
+
+// Merges duplicates and lets old memories fade; "dry" only tells what would be done.
+export function useConsolidate(repo: string) {
+  const { api, ui } = useFrame();
+  const { again } = useActs();
+  const here = useHere();
+  const running = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const consolidate = async (dry: boolean) => {
+    if (running.current) return;
+    running.current = true;
+    setBusy(true);
+    try {
+      const report = await api.post('/api/memories/consolidate', { repo, dry_run: dry });
+      if (!here.current) return;
+      setOutcome({ dry, repo, report: report || {} });
+      if (dry) return;
+      ui.emitToast('Consolidation complete', 'ok');
+      await again();
+    } catch (err) {
+      if (!here.current) return;
+      const error = (err as Error)?.message || 'Consolidation failed';
+      setOutcome({ error });
+      ui.emitToast(error, 'danger');
+    } finally {
+      running.current = false;
+      setBusy(false);
+    }
+  };
+  return { consolidate, busy, outcome, dismiss: () => setOutcome(null) };
+}
+
+export function OutcomeBanner({ outcome, onDismiss }: { outcome: Outcome | null; onDismiss: () => void }) {
+  if (!outcome) return null;
+  const dismiss = <button type="button" className="btn btn-ghost btn-sm" aria-label="Dismiss consolidation summary" onClick={onDismiss}>×</button>;
+  if (outcome.error !== undefined) {
+    return (
+      <div className="kb-banner kb-banner-danger" data-kb-consolidate-banner="true">
+        <div className="kb-banner-main"><strong>Consolidation failed: </strong><span>{outcome.error}</span></div>
+        {dismiss}
+      </div>
+    );
+  }
+  const { dry, repo, report: r } = outcome;
+  const actions = (r.actions || []).slice(0, 5).map((a) => `${a.action || 'action'}: ${a.memory_id || ''}${a.reason ? ` (${a.reason})` : ''}`);
+  const names = namesOf(actions, String);
+  return (
+    <div className={`kb-banner ${dry ? 'kb-banner-info' : 'kb-banner-ok'}`} data-kb-consolidate-banner="true">
+      <div className="kb-banner-main">
+        <div className="kb-banner-title">
+          {`${dry ? 'Dry-Run Preview' : 'Consolidation Complete'} (${repo}): scanned ${r.scanned ?? 0}, duplicates archived ${r.duplicates_archived ?? 0}, stale decayed ${r.stale_decayed ?? 0}, promotion candidates ${r.promotion_candidates?.length || 0}${r.elapsed_ms ? ` · ${fmtDur(r.elapsed_ms)}` : ''}`}
+        </div>
+        {actions.length > 0 && <ul className="kb-banner-actions">{actions.map((text, i) => <li key={names[i]} className="mono">{text}</li>)}</ul>}
+      </div>
+      {dismiss}
+    </div>
+  );
+}

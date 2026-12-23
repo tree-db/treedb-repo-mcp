@@ -4,7 +4,7 @@ import { isAbandoned, LEASE_STATUS_OPTIONS, leasesPath } from '@app/views/comput
 import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
 import { definePage, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';
 import { EmptyState, ErrorState, Skeleton, TextFilter } from '../shared/parts';
-import { ActsProvider, onlyOnce, useNewActs } from './compute/act';
+import { ActsProvider, onlyOnce, useNewActs } from '../shared/act';
 import { ClaimLease, RegisterHost } from './compute/forms';
 import { countsOf, type Held, HeldBadges, type HeldLease, HeldList, heldOf } from './compute/held';
 import { Hosts, hostsOf, type Pool, PoolBadges, WaitingBadges, WaitingList, waitingOf } from './compute/hosts';

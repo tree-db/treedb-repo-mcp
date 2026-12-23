@@ -1,6 +1,6 @@
 // Buttons that change something: once at a time for each host or lease, and with a question before what cannot be undone.
 import { type ComponentProps, createContext, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { useFrame } from '../../shared/page';
+import { useFrame } from './page';
 
 interface Task {
   about: string; // the host or lease, by its key
@@ -28,6 +28,8 @@ export interface Acts {
   // When the buttons of a host or lease last changed. A second Enter would otherwise press what is there now:
   // "Confirm", or the opposite of what was just done.
   moved: RefObject<Map<string, number>>;
+  // Where the last button was pressed. When its row goes away, the next one is there, and an impatient second click would press that.
+  spot: RefObject<{ about: string; x: number; y: number }>;
 }
 const SETTLE = 800; // ms
 
@@ -57,6 +59,7 @@ export function useNewActs(again: () => Promise<void>): Acts {
   const [draft, setDraft] = useState<Draft | null>(null);
   const back = useRef('');
   const moved = useRef(new Map<string, number>());
+  const spot = useRef({ about: '', x: 0, y: 0 });
   const move = (about: string) => { moved.current.set(about, performance.now()); };
   const ask = (next: Question | null) => {
     if (next) move(next.about);
@@ -83,15 +86,23 @@ export function useNewActs(again: () => Promise<void>): Acts {
       setBusy(new Set(running.current));
     }
   };
-  return { act, again, here, busy, question, ask, draft, setDraft, back, moved };
+  return { act, again, here, busy, question, ask, draft, setDraft, back, moved, spot };
 }
 
 // A button of one host or lease. It is not turned off with "disabled", which would lose the focus.
 export function ActButton({ about, look = 'ghost', action, onPress, children, ...data }: { about: string; look?: string; action?: string; onPress: () => void; children: ReactNode } & ComponentProps<'button'>) {
-  const { busy, back, moved } = useActs();
+  const { busy, back, moved, spot } = useActs();
   const button = useRef<HTMLButtonElement>(null);
   // "detail" counts the clicks at one place: more than one is a double click, also when another button is there by now.
-  const press = (ev: MouseEvent) => { if (!busy.has(about) && ev.detail < 2 && !(performance.now() - moved.current.get(about)! <= SETTLE)) onPress(); };
+  const waits = (who: string) => busy.has(who) || performance.now() - moved.current.get(who)! <= SETTLE;
+  const press = (ev: MouseEvent) => {
+    const last = spot.current;
+    const [x, y] = [ev.clientX + window.scrollX, ev.clientY + window.scrollY];
+    const samePlace = ev.detail > 0 && Math.hypot(x - last.x, y - last.y) < 10;
+    if (waits(about) || ev.detail > 1 || (samePlace && waits(last.about))) return;
+    spot.current = { about, x, y };
+    onPress();
+  };
   // After "Cancel", the button that opened the question has the focus again.
   useLayoutEffect(() => {
     if (!action || back.current !== `${action} ${about}`) return;
