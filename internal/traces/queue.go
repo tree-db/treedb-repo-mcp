@@ -95,6 +95,11 @@ type IngestQueue struct {
 	workerCtx    context.Context
 	cancelWorker context.CancelFunc
 
+	// retryBackoffTimer is an optional test hook (must be set before Enqueue)
+	// invoked after closed-state checks to obtain the backoff timer channel and
+	// optional stop function. When nil, time.NewTimer(delay) is used.
+	retryBackoffTimer func(delay time.Duration) (<-chan time.Time, func())
+
 	enqueued atomic.Int64
 	flushed  atomic.Int64
 	dropped  atomic.Int64
@@ -302,17 +307,29 @@ func (q *IngestQueue) waitRetryBackoff(delay time.Duration) bool {
 	if delay <= 0 {
 		return true
 	}
-	rt := time.NewTimer(delay)
-	defer func() {
-		if !rt.Stop() {
-			select {
-			case <-rt.C:
-			default:
+	var (
+		timerCh <-chan time.Time
+		stop    func()
+	)
+	if q.retryBackoffTimer != nil {
+		timerCh, stop = q.retryBackoffTimer(delay)
+	} else {
+		rt := time.NewTimer(delay)
+		timerCh = rt.C
+		stop = func() {
+			if !rt.Stop() {
+				select {
+				case <-rt.C:
+				default:
+				}
 			}
 		}
-	}()
+	}
+	if stop != nil {
+		defer stop()
+	}
 	select {
-	case <-rt.C:
+	case <-timerCh:
 		return q.workerCtx.Err() == nil && !q.IsClosed()
 	case <-q.workerCtx.Done():
 		return false
