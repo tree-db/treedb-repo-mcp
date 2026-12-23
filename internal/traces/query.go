@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -126,20 +127,23 @@ func stripSpanPayloads(rec *SpanRecord) {
 
 // ListTracesQuery configures filtered, bounded trace listing.
 type ListTracesQuery struct {
-	AgentID      string
-	SessionID    string
-	Repo         string
-	Client       string
-	Model        string
-	ToolName     string
-	Status       string
-	SinceNs      int64 // inclusive lower bound on start_ns (0 = unbounded)
-	UntilNs      int64 // inclusive upper bound on start_ns (0 = unbounded)
-	Query        string
-	Limit        int // default 50, hard cap 500
-	Offset       int // default 0
-	MaxScanSpans int // default 20,000; a search answered by the text index has its own bounds
-	Scope        *SecurityContext
+	AgentID string
+	// AgentSessions are the sessions of AgentID. Their spans match AgentID as well,
+	// because most clients do not record which agent they are.
+	AgentSessions []string
+	SessionID     string
+	Repo          string
+	Client        string
+	Model         string
+	ToolName      string
+	Status        string
+	SinceNs       int64 // inclusive lower bound on start_ns (0 = unbounded)
+	UntilNs       int64 // inclusive upper bound on start_ns (0 = unbounded)
+	Query         string
+	Limit         int // default 50, hard cap 500
+	Offset        int // default 0
+	MaxScanSpans  int // default 20,000; a search answered by the text index has its own bounds
+	Scope         *SecurityContext
 	// HideInternal leaves out internal traces before the limit is applied. It
 	// has no effect with Query: a text search returns every match.
 	HideInternal bool
@@ -255,6 +259,7 @@ type RollupQuery struct {
 	Client        string
 	Model         string
 	AgentID       string
+	AgentSessions []string // see ListTracesQuery
 	SessionID     string
 	MaxScanSpans  int // default 20,000; with hourly totals, the limit on spans read next to them
 	Scope         *SecurityContext
@@ -319,34 +324,36 @@ func (q *RollupQuery) filter(now time.Time) spanScanFilter {
 		maxScan = defaultMaxScanSpans
 	}
 	return spanScanFilter{
-		agentID:      strings.TrimSpace(q.AgentID),
-		sessionID:    strings.TrimSpace(q.SessionID),
-		repo:         strings.TrimSpace(q.Repo),
-		client:       strings.TrimSpace(q.Client),
-		model:        strings.TrimSpace(q.Model),
-		sinceNs:      sinceNs,
-		untilNs:      q.UntilNs,
-		maxScanSpans: maxScan,
-		needPayloads: false, // metadata-only scan: never allocate heavy payload strings
-		scope:        compileScope(q.Scope),
+		agentID:       strings.TrimSpace(q.AgentID),
+		agentSessions: q.AgentSessions,
+		sessionID:     strings.TrimSpace(q.SessionID),
+		repo:          strings.TrimSpace(q.Repo),
+		client:        strings.TrimSpace(q.Client),
+		model:         strings.TrimSpace(q.Model),
+		sinceNs:       sinceNs,
+		untilNs:       q.UntilNs,
+		maxScanSpans:  maxScan,
+		needPayloads:  false, // metadata-only scan: never allocate heavy payload strings
+		scope:         compileScope(q.Scope),
 	}
 }
 
 type spanScanFilter struct {
-	agentID      string
-	sessionID    string
-	repo         string
-	client       string
-	model        string
-	toolName     string
-	status       string
-	sinceNs      int64
-	untilNs      int64
-	queryLower   string
-	maxScanSpans int
-	needPayloads bool
-	scope        *compiledScope
-	coverage     *scanCoverage // filled in by a text scan, if set
+	agentID       string
+	agentSessions []string // spans of these sessions match agentID too
+	sessionID     string
+	repo          string
+	client        string
+	model         string
+	toolName      string
+	status        string
+	sinceNs       int64
+	untilNs       int64
+	queryLower    string
+	maxScanSpans  int
+	needPayloads  bool
+	scope         *compiledScope
+	coverage      *scanCoverage // filled in by a text scan, if set
 }
 
 // scanCoverage says how far a newest-first scan got.
@@ -374,7 +381,7 @@ func (f *spanScanFilter) matchesStructured(rec *SpanRecord) bool {
 	if f.untilNs > 0 && rec.StartNs > f.untilNs {
 		return false
 	}
-	if f.agentID != "" && rec.AgentID != f.agentID {
+	if f.agentID != "" && rec.AgentID != f.agentID && !(rec.SessionID != "" && slices.Contains(f.agentSessions, rec.SessionID)) {
 		return false
 	}
 	if f.sessionID != "" && rec.SessionID != f.sessionID {
@@ -392,10 +399,17 @@ func (f *spanScanFilter) matchesStructured(rec *SpanRecord) bool {
 	if f.toolName != "" && rec.ToolName != f.toolName {
 		return false
 	}
+	if strings.EqualFold(f.status, "error") {
+		return spanFailed(rec) // as errors are counted
+	}
 	if f.status != "" && !strings.EqualFold(rec.Status, f.status) {
 		return false
 	}
 	return true
+}
+
+func spanFailed(rec *SpanRecord) bool {
+	return rec.ErrorType != "" || strings.EqualFold(rec.Status, "error")
 }
 
 func (f *spanScanFilter) hasStructuredFilters() bool {
@@ -529,19 +543,20 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	needPayloads := qLow != "" && (cs == nil || !cs.redactPayloads)
 
 	f := spanScanFilter{
-		agentID:      strings.TrimSpace(q.AgentID),
-		sessionID:    strings.TrimSpace(q.SessionID),
-		repo:         strings.TrimSpace(q.Repo),
-		client:       strings.TrimSpace(q.Client),
-		model:        strings.TrimSpace(q.Model),
-		toolName:     strings.TrimSpace(q.ToolName),
-		status:       strings.TrimSpace(q.Status),
-		sinceNs:      q.SinceNs,
-		untilNs:      q.UntilNs,
-		queryLower:   qLow,
-		maxScanSpans: maxScan,
-		needPayloads: needPayloads,
-		scope:        cs,
+		agentID:       strings.TrimSpace(q.AgentID),
+		agentSessions: q.AgentSessions,
+		sessionID:     strings.TrimSpace(q.SessionID),
+		repo:          strings.TrimSpace(q.Repo),
+		client:        strings.TrimSpace(q.Client),
+		model:         strings.TrimSpace(q.Model),
+		toolName:      strings.TrimSpace(q.ToolName),
+		status:        strings.TrimSpace(q.Status),
+		sinceNs:       q.SinceNs,
+		untilNs:       q.UntilNs,
+		queryLower:    qLow,
+		maxScanSpans:  maxScan,
+		needPayloads:  needPayloads,
+		scope:         cs,
 	}
 
 	type traceAcc struct {
@@ -1372,13 +1387,37 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 	eqLimit := f.maxScanSpans
 	var completeSets [][][]byte
 	emptyResult := false
+	bounded := f.sinceNs > 0 && !s.opts.EnableEngineRLS // spansInPeriodLocked can be used
+	find := func(indexName, val string) ([][]byte, bool, error) {
+		limit := eqLimit
+		// Reading the texts of a long session takes long. The scan by time below has
+		// a limit for that.
+		readsTexts := f.needPayloads && f.queryLower != ""
+		if bounded && !readsTexts && (indexName == "session_id" || indexName == "agent_id") {
+			limit = max(limit, maxPeriodIDs)
+		}
+		ids, more, err := s.findSpanIDsLocked(rlsCtx, col, indexName, val, limit)
+		if err != nil {
+			err = fmt.Errorf("traces: index %s: %w", indexName, err)
+		}
+		return ids, more, err
+	}
 	addEqIdx := func(indexName, val string) error {
 		if val == "" || emptyResult {
 			return nil
 		}
-		ids, more, err := s.findSpanIDsLocked(rlsCtx, col, indexName, val, eqLimit)
+		ids, more, err := find(indexName, val)
 		if err != nil {
-			return fmt.Errorf("traces: index %s: %w", indexName, err)
+			return err
+		}
+		if indexName == "agent_id" {
+			for _, session := range f.agentSessions {
+				own, ownMore, err := find("session_id", session)
+				if err != nil {
+					return err
+				}
+				ids, more = unionSpanIDs(ids, own), more || ownMore
+			}
 		}
 		if len(ids) == 0 {
 			emptyResult = true
@@ -1417,8 +1456,24 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 		return 0, 0, false, nil
 	}
 
-	if len(completeSets) > 0 {
-		candidateIDs := intersectSpanIDs(completeSets)
+	useIDs := len(completeSets) > 0
+	candidateIDs := intersectSpanIDs(completeSets)
+	// A session can go on for weeks. Do not read all of it for the last hour.
+	newestFirst := false
+	if useIDs && bounded && len(candidateIDs) > min(minPeriodIDs, f.maxScanSpans) {
+		inPeriod, ok, err := s.spansInPeriodLocked(ctx, col, candidateIDs, f.sinceNs, f.untilNs)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		if ok {
+			candidateIDs, newestFirst = inPeriod, true
+		}
+	}
+	if !newestFirst && len(candidateIDs) > f.maxScanSpans {
+		// The limit would keep any of them, not the newest. Read by time instead.
+		useIDs = false
+	}
+	if useIDs {
 		if len(candidateIDs) == 0 {
 			return 0, 0, false, nil
 		}
@@ -1451,10 +1506,19 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 			if !f.matches(&rec) {
 				continue
 			}
+			if matched >= f.maxScanSpans {
+				return matched, docFetches, true, nil
+			}
+			if !visit(&rec, newestFirst) {
+				break // the page is full
+			}
 			matched++
-			visit(&rec, false)
 		}
-		return matched, docFetches, false, nil
+		if after == nil {
+			return matched, docFetches, false, nil
+		}
+		extra, truncated, err := after(col, reader, rlsCtx, nil, matched)
+		return matched + extra, docFetches + extra, truncated, err
 	}
 
 	// 2. Stream candidate IDs in newest-first order via the descending timestamp
@@ -1612,7 +1676,9 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 				pushEq("tenant_id", f.scope.tenantID)
 			}
 			pushEq("session_id", f.sessionID)
-			pushEq("agent_id", f.agentID)
+			if len(f.agentSessions) == 0 {
+				pushEq("agent_id", f.agentID)
+			}
 			pushEq("tool_name", f.toolName)
 			pushEq("repo", f.repo)
 			pushEq("model", f.model)
@@ -1814,6 +1880,23 @@ func decodeSpanMetadataWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte)
 	return err
 }
 
+// unionSpanIDs adds those of b that a does not have.
+func unionSpanIDs(a, b [][]byte) [][]byte {
+	if len(a) == 0 || len(b) == 0 {
+		return append(a, b...)
+	}
+	have := make(map[string]struct{}, len(a))
+	for _, id := range a {
+		have[string(id)] = struct{}{}
+	}
+	for _, id := range b {
+		if _, dup := have[string(id)]; !dup {
+			a = append(a, id)
+		}
+	}
+	return a
+}
+
 func intersectSpanIDs(sets [][][]byte) [][]byte {
 	if len(sets) == 0 {
 		return nil
@@ -1849,9 +1932,13 @@ func intersectSpanIDs(sets [][][]byte) [][]byte {
 			return nil
 		}
 	}
+	// In the order of the index, so that a scan which stops early reads the same every time.
 	out := make([][]byte, 0, len(cur))
-	for _, id := range cur {
-		out = append(out, id)
+	for _, id := range sets[smallest] {
+		if _, ok := cur[string(id)]; ok {
+			out = append(out, id)
+			delete(cur, string(id))
+		}
 	}
 	return out
 }

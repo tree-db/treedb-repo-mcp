@@ -260,7 +260,7 @@ func coalesceAgentsBySession(byAgent map[string]*AgentSummary) []*AgentSummary {
 				merged.Lane = m.Lane
 			}
 			if merged.CurrentWork == "" && m.CurrentWork != "" && authStatus != "done" && authStatus != "idle" && authStatus != "offline" {
-				merged.CurrentWork = m.CurrentWork
+				merged.CurrentWork, merged.WorkUpdatedAt = m.CurrentWork, m.WorkUpdatedAt
 			}
 			if merged.WorkSummary == "" && m.WorkSummary != "" {
 				merged.WorkSummary = m.WorkSummary

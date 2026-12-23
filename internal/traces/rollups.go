@@ -96,7 +96,7 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 	now := time.Now().UTC()
 	f := q.filter(now)
 	var hourly *TraceRollups
-	if s.totals.inUse.Load() && !q.ForceColumnar && f.sessionID == "" && f.sinceNs > 0 && !s.engineScoped(ctx, f.scope) {
+	if s.totals.inUse.Load() && !q.ForceColumnar && f.sessionID == "" && len(f.agentSessions) == 0 && f.sinceNs > 0 && !s.engineScoped(ctx, f.scope) {
 		f.alignSince(q)
 		if f.untilNs <= 0 {
 			f.untilNs = now.UnixNano() // like ComputeTimeseries
@@ -134,7 +134,8 @@ func (s *TraceStore) computeRollupsScan(ctx context.Context, q RollupQuery, f sp
 	// and Stage 0 RLS Scope does not require array-valued ACLGroups matching.
 	// Never uses unsafe unfiltered metadata-direct shortcuts when Scope != nil:
 	// every row is checked against Scope predicates on projected columns.
-	columnarEligible := s.columnarEnabled && (cs == nil || len(cs.aclGroups) == 0)
+	// The column scan compares one value per column, so it cannot match agentSessions.
+	columnarEligible := s.columnarEnabled && (cs == nil || len(cs.aclGroups) == 0) && len(f.agentSessions) == 0
 	useColumnarFirst := shouldUseColumnarRollups(q, sinceNs, nowNs)
 	if columnarEligible && useColumnarFirst && !q.ForceColumnar && s.isSelectiveEqualityFilter(ctx, f, DefaultAdaptiveSelectiveSpanThreshold) {
 		useColumnarFirst = false

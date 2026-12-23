@@ -79,21 +79,22 @@ func (h *Handler) logHTTPError(r *http.Request, status int, err error) {
 type tracesCacheKey struct {
 	storePtr *traces.TraceStore
 
-	agentID      string
-	sessionID    string
-	repo         string
-	client       string
-	model        string
-	toolName     string
-	status       string
-	window       string
-	sinceNs      int64
-	untilNs      int64
-	query        string
-	limit        int
-	offset       int
-	hideInternal bool
-	afterTraceID string
+	agentID       string
+	sessionID     string
+	repo          string
+	client        string
+	model         string
+	toolName      string
+	status        string
+	window        string
+	sinceNs       int64
+	untilNs       int64
+	query         string
+	limit         int
+	offset        int
+	hideInternal  bool
+	afterTraceID  string
+	agentSessions string
 
 	hasScope       bool
 	rawHasTenant   bool
@@ -142,22 +143,23 @@ func makeTracesCacheKey(ctx context.Context, store *traces.TraceStore, req trace
 		sinceNs = 0
 	}
 	k := tracesCacheKey{
-		storePtr:     store,
-		agentID:      req.AgentID,
-		sessionID:    req.SessionID,
-		repo:         req.Repo,
-		client:       req.Client,
-		model:        req.Model,
-		toolName:     req.ToolName,
-		status:       req.Status,
-		window:       winLabel,
-		sinceNs:      sinceNs,
-		untilNs:      req.UntilNs,
-		query:        req.Query,
-		limit:        req.Limit,
-		offset:       req.Offset,
-		hideInternal: req.HideInternal,
-		afterTraceID: req.AfterTraceID,
+		storePtr:      store,
+		agentID:       req.AgentID,
+		agentSessions: strings.Join(req.AgentSessions, "\n"),
+		sessionID:     req.SessionID,
+		repo:          req.Repo,
+		client:        req.Client,
+		model:         req.Model,
+		toolName:      req.ToolName,
+		status:        req.Status,
+		window:        winLabel,
+		sinceNs:       sinceNs,
+		untilNs:       req.UntilNs,
+		query:         req.Query,
+		limit:         req.Limit,
+		offset:        req.Offset,
+		hideInternal:  req.HideInternal,
+		afterTraceID:  req.AfterTraceID,
 	}
 	if req.Scope != nil {
 		k.hasScope = true

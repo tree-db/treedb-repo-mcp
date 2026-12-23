@@ -90,6 +90,9 @@ func TestListRunSpans_JoinsBySession(t *testing.T) {
 	if a.CostUSD != 3 || !a.CostKnown || !a.CostEstimated || a.Errors != 1 {
 		t.Errorf("cost and errors: %+v", a)
 	}
+	if a.LastErrorNs != 201*sec || a.LastErrorType != "" {
+		t.Errorf("newest error: %d %q", a.LastErrorNs, a.LastErrorType)
+	}
 	if a.FirstNs != 100*sec || a.LastNs != 201*sec {
 		t.Errorf("activity runs from the first start to the last end: %d %d", a.FirstNs, a.LastNs)
 	}
@@ -99,7 +102,8 @@ func TestListRunSpans_JoinsBySession(t *testing.T) {
 	if runs["m"].Spans != 1 || runs["real-b"].Spans != 1 || runs["real-c"].Spans != 1 {
 		t.Errorf("a trace with two sessions: %+v", runs)
 	}
-	if d := runs["real-d"]; d.Errors != 0 || d.ServerErrors != 1 || d.ServerCalls != 2 || d.LastNs != 0 || d.ServerLastNs != 400*sec || len(d.Clients) != 0 {
+	if d := runs["real-d"]; d.Errors != 0 || d.ServerErrors != 1 || d.ServerCalls != 2 || d.LastNs != 0 || d.ServerLastNs != 400*sec || len(d.Clients) != 0 ||
+		d.LastErrorNs != 0 || d.ServerLastErrorNs != 400*sec || d.ServerLastErrorTool != "search_code" {
 		t.Errorf("calls of this server: %+v", d)
 	}
 	if runs["x"].ShowsWork {

@@ -6,7 +6,9 @@ import { costTitle, fmtCost, markMatches, prettyPayload } from './telemetry-form
 import {
   expandTo, findSpans, flattenSpanTree, hasChildren, highlightRows, keyAction, redrawRows, rowIdFor, showRow, stepMatch,
 } from './trace-rows.js';
-import { cleanAgentTitle } from './agents.js';
+import { cleanAgentTitle, shortModel } from './agents.js';
+import { duration } from './agent-facts.js';
+import { NO_FILTERS, changeFilters, emptyHint, filtersFrom, ignoresRepo, keepField, looksLikeId, placeOf, renderFilters, renderScope, shortId } from './trace-filters.js';
 import { matchLabel, renderTracePanel, revealInspector } from './trace-view.js';
 import { MAX_INNER_STEPS, closeOverflow, firstWindow, moveWindow, shownSteps, stepText, transcriptSteps, withMergedText } from './transcript.js';
 
@@ -105,7 +107,7 @@ export function buildTracesQuery(state, filters, older = null) {
   if (filters.tool_name) sp.set('tool_name', filters.tool_name);
   if (filters.agent_id) sp.set('agent_id', filters.agent_id);
   if (filters.session_id) sp.set('session_id', filters.session_id);
-  if (state.repo) sp.set('repo', state.repo);
+  if (state.repo && !ignoresRepo(filters)) sp.set('repo', state.repo);
   if (filters.model) sp.set('model', filters.model);
   if (filters.status) sp.set('status', filters.status);
   if (state.search && state.search.trim()) sp.set('q', state.search.trim());
@@ -121,7 +123,7 @@ export function buildTraceRollupsQuery(state, filters) {
   const { window: win } = clampTraceWindow(state.window);
   const sp = new URLSearchParams();
   sp.set('window', win);
-  if (state.repo) sp.set('repo', state.repo);
+  if (state.repo && !ignoresRepo(filters)) sp.set('repo', state.repo);
   if (filters.client) sp.set('client', filters.client);
   if (filters.model) sp.set('model', filters.model);
   if (filters.agent_id) sp.set('agent_id', filters.agent_id);
@@ -243,18 +245,13 @@ function createInitialState() {
     rollupsKey: '',
     rollupsError: '',
     rollupsData: null,
-    tracesFilters: {
-      client: '',
-      tool_name: '',
-      model: '',
-      status: '',
-      agent_id: '',
-      session_id: '',
-      show_internal: false,
-    },
-    deepLinkSig: '',
+    tracesFilters: filtersFrom({}),
+    traceChoices: { clients: [], models: [], agents: [], key: '' },
+    nextParams: null, // from a change until the page is refreshed with it
+    traceFindId: { text: '', error: '', busy: false },
+    idMatchGen: 0,
+    idMatch: null, // what the search text identifies
     deepLinkTraceId: '',
-    deepLinkActive: { session_id: '', agent_id: '', trace_id: '' },
     activeTraceId: '',
     traceTreeLoading: false,
     traceTreeError: '',
@@ -1540,7 +1537,103 @@ function stopSettling() {
   st.spanSettleTimer = null;
 }
 
-const FROM_SESSION = 'Taken from the agent registered for this session. The filters match only what the trace itself recorded.';
+const FROM_SESSION = 'Taken from the agent registered for this session. The trace itself does not record it.';
+
+const MAX_TOP_ERRORS = 3;
+
+function agentCell(ctx, tr) {
+  const name = tr.agent_id || tr.session_agent_id;
+  if (!name) return '—';
+  if (st.tracesFilters.agent_id || st.tracesFilters.session_id) return name;
+  return ctx.ui.el('button', { type: 'button', class: 'link-btn', dataset: { traceAgent: name }, 'aria-label': `Show only traces of ${name}` }, name);
+}
+
+function setTraceFilters(ctx, patch) {
+  st.traceFindId.error = '';
+  goToTraces(ctx, changeFilters(currentParams(ctx), patch));
+}
+
+// The parameters after the last change, which the page may not have been drawn with yet.
+const currentParams = (ctx) => st.nextParams || (st.ctx || ctx).state?.params;
+
+function goToTraces(ctx, params, opts) {
+  st.nextParams = params;
+  (st.ctx || ctx).ui.navigate('telemetry', { subview: 'traces', ...opts, params });
+}
+
+// Opens what the ID field names.
+async function findId(ctx) {
+  const find = st.traceFindId;
+  const text = find.text.trim();
+  if (!text || find.busy) return;
+  find.busy = true;
+  find.error = '';
+  renderActiveTab(ctx);
+  const { activeTraceId } = st;
+  let found = null;
+  let error = '';
+  try {
+    found = await ctx.api.get(`/api/traces/find?id=${encodeURIComponent(text)}`);
+    if (!found?.found) error = `No trace, session or agent is called “${text}”.`;
+  } catch (err) {
+    error = err?.message || 'The ID could not be looked up';
+  }
+  find.busy = false;
+  if (!st.mounted || st.traceFindId !== find) return;
+  // Someone who types on or goes elsewhere no longer waits for this answer.
+  const waiting = find.text.trim() === text && st.activeSub === 'traces' && st.activeTraceId === activeTraceId;
+  if (waiting) find.error = error;
+  if (waiting && found?.found) {
+    find.text = '';
+    goToTraces(ctx, placeOf(found, currentParams(ctx)), { search: '' });
+  } else renderActiveTab(st.ctx || ctx);
+}
+
+// Says so when the search text is an ID, because a text search looks at texts first.
+async function matchSearchId(ctx, signal) {
+  const text = String(ctx.state.search || '').trim();
+  const stateRef = st;
+  if (!looksLikeId(text) || st.idMatch?.text === text) return;
+  st.idMatch = null;
+  const gen = ++st.idMatchGen;
+  try {
+    const found = await ctx.api.get(`/api/traces/find?id=${encodeURIComponent(text)}`, { signal });
+    if (st !== stateRef || !st.mounted || gen !== st.idMatchGen || !found?.found) return;
+    st.idMatch = { text, field: found.field, value: found.value };
+    if (st.tracesLoaded && st.activeSub === 'traces') renderActiveTab(st.ctx || ctx);
+  } catch { /* The text search still runs. */ }
+}
+
+// The clients, models and agents to choose from.
+async function loadTraceChoices(ctx, signal) {
+  const { window: win } = clampTraceWindow(ctx.state.window);
+  const stateRef = st;
+  if (st.traceChoices.key === win) return;
+  st.traceChoices.key = win;
+  const series = (by) => `/api/traces/timeseries?window=${win}&step=day&group_by=${by}`;
+  try {
+    const res = await fetchBatchOrParallel(ctx.api, [
+      { id: 'clients', path: series('client') },
+      { id: 'models', path: series('model') },
+      { id: 'agents', path: '/api/agents?view=now&limit=300' },
+    ], signal);
+    if (st !== stateRef || !st.mounted) return;
+    const body = (id) => (isSubOK(res?.results?.[id]) ? res.results[id].body : null);
+    const keys = (id) => body(id)?.series?.filter((x) => x.key && !x.other).map((x) => x.key).sort();
+    const agents = body('agents')?.agents?.filter((a) => a.agent_id).map((a) => ({ id: a.agent_id, label: cleanAgentTitle(a.lane || a.display_name) }));
+    const old = st.traceChoices;
+    // What failed keeps its old values, and the next refresh asks again.
+    st.traceChoices = {
+      key: body('clients') && body('models') && body('agents') ? win : '',
+      clients: keys('clients') || old.clients,
+      models: keys('models') || old.models,
+      agents: agents || old.agents,
+    };
+    if (st.tracesLoaded && st.activeSub === 'traces' && !st.activeTraceId) renderActiveTab(st.ctx || ctx);
+  } catch {
+    if (st === stateRef) st.traceChoices.key = '';
+  }
+}
 
 function renderTracesTab(ctx) {
   // With tracing off, fall through to the setup notice instead of an empty trace.
@@ -1548,7 +1641,7 @@ function renderTracesTab(ctx) {
     renderTracePage(ctx);
     return;
   }
-  const { el, clearAndAppend, fmtDur, fmtTokens, relTime, fmtLocalTime, emptyState, errorState } = ctx.ui;
+  const { el, clearAndAppend, fmtDur, fmtTokens, relTime, fmtLocalTime, emptyState, errorState, skeletonRows } = ctx.ui;
   const nodes = [];
   const trScope = tracesScopeKey(ctx.state, st.tracesFilters);
   const roScope = rollupsScopeKey(ctx.state, st.tracesFilters);
@@ -1590,40 +1683,46 @@ function renderTracesTab(ctx) {
     nodes.push(el('div', { class: 'trace-clamp-note', role: 'status' }, clamp.note));
   }
 
-  // Active Agent->Traces deep-link chip(s) with Clear
-  const hasDeepLink = Boolean(st.deepLinkActive.session_id || st.deepLinkActive.agent_id);
-  if (hasDeepLink) {
-    nodes.push(el('div', { class: 'deeplink-bar' },
-      el('span', { class: 'muted text-xs' }, 'Deep-linked filter:'),
-      st.deepLinkActive.agent_id ? el('span', { class: 'badge badge-info active-filter-chip' }, `agent_id: ${st.deepLinkActive.agent_id}`) : null,
-      st.deepLinkActive.session_id ? el('span', { class: 'badge badge-info active-filter-chip' }, `session_id: ${st.deepLinkActive.session_id}`) : null,
-      el('button', {
-        type: 'button',
-        class: 'btn btn-ghost btn-sm',
-        dataset: { action: 'clear-trace-deeplink' },
-      }, 'Clear'),
+  const traces = Array.isArray(st.tracesData?.traces) ? st.tracesData.traces : [];
+  const filters = st.tracesFilters;
+  nodes.push(renderFilters(ctx, filters, st.traceChoices, st.traceFindId, {
+    find: () => void findId(ctx),
+    change: (patch) => setTraceFilters(ctx, patch),
+  }));
+  nodes.push(renderScope(ctx, filters, hasTracesForScope ? traces : []));
+  if (st.idMatch && st.idMatch.text === String(ctx.state.search || '').trim()) {
+    const kind = { trace_id: 'a trace', session_id: 'a session', agent_id: 'an agent' }[st.idMatch.field];
+    nodes.push(el('div', { class: 'deeplink-bar', role: 'status' },
+      el('span', null, el('strong', null, st.idMatch.value), ` is ${kind}.`),
+      el('button', { type: 'button', class: 'btn btn-primary btn-sm', dataset: { action: 'traces-open-match' } }, st.idMatch.field === 'trace_id' ? 'Open it' : 'Show its traces'),
     ));
   }
 
   // Compact Trace KPI Strip from /api/traces/rollups (strictly scoped to current query)
   const roll = hasRollupsForScope ? st.rollupsData : null;
   const partialNote = partialDataNote(roll, hasTracesForScope ? st.tracesData : null);
-  if (partialNote) {
-    nodes.push(el('div', { class: 'trace-partial-note', role: 'status' }, partialNote));
+  const narrowed = filters.status || filters.tool_name || String(ctx.state.search || '').trim();
+  const listNotes = [
+    partialNote,
+    roll && narrowed ? 'The totals are for all traces of this period, not only for the ones listed.' : '',
+    ctx.state.repo && !ignoresRepo(filters) ? 'Traces that do not record a project are not included.' : '',
+  ].filter(Boolean);
+  if (listNotes.length) {
+    nodes.push(el('div', { class: 'trace-partial-note', role: 'status' }, listNotes.join(' ')));
   }
   if (roll) {
     nodes.push(el('div', { class: 'trace-kpi-strip' },
       el('div', { class: 'trace-kpi-item' },
         el('span', { class: 'kpi-label' }, 'Traces'),
-        el('strong', { class: 'trace-kpi-val tabular' }, String(roll.total_traces || 0)),
+        el('strong', { class: 'trace-kpi-val tabular' }, Number(roll.total_traces || 0).toLocaleString('en-US')),
       ),
       el('div', { class: 'trace-kpi-item' },
-        el('span', { class: 'kpi-label' }, 'Spans'),
-        el('strong', { class: 'trace-kpi-val tabular' }, String(roll.total_spans || 0)),
+        el('span', { class: 'kpi-label' }, 'Steps'),
+        el('strong', { class: 'trace-kpi-val tabular' }, Number(roll.total_spans || 0).toLocaleString('en-US')),
       ),
       el('div', { class: 'trace-kpi-item' },
-        el('span', { class: 'kpi-label' }, 'Error Spans'),
-        el('strong', { class: `trace-kpi-val tabular${Number(roll.error_spans || 0) > 0 ? ' text-danger' : ''}` }, String(roll.error_spans || 0)),
+        el('span', { class: 'kpi-label' }, 'Errors'),
+        el('strong', { class: `trace-kpi-val tabular${Number(roll.error_spans || 0) > 0 ? ' text-danger' : ''}` }, Number(roll.error_spans || 0).toLocaleString('en-US')),
       ),
       el('div', { class: 'trace-kpi-item' },
         el('span', { class: 'kpi-label' }, 'P50 / P95'),
@@ -1637,8 +1736,12 @@ function renderTracesTab(ctx) {
         el('strong', { class: 'trace-kpi-val tabular' }, `${fmtTokens(roll.input_tokens)} / ${fmtTokens(roll.output_tokens)}`),
       ),
       el('div', { class: 'trace-kpi-item' },
-        el('span', { class: 'kpi-label' }, 'Cache Hit / Cost (incl. estimates)'),
-        el('strong', { class: 'trace-kpi-val tabular', title: costTitle(roll.cost_usd) }, `${fmtPct(roll.cache_hit_pct)} · ${fmtCost(roll.cost_usd)}`),
+        el('span', { class: 'kpi-label' }, 'Cache hits'),
+        el('strong', { class: 'trace-kpi-val tabular' }, fmtPct(roll.cache_hit_pct)),
+      ),
+      el('div', { class: 'trace-kpi-item' },
+        el('span', { class: 'kpi-label' }, 'Cost'),
+        el('strong', { class: 'trace-kpi-val tabular', title: costTitle(roll.cost_usd, roll.cost_estimated) }, fmtCost(roll.cost_usd, roll.cost_estimated)),
       ),
     ));
   }
@@ -1647,112 +1750,46 @@ function renderTracesTab(ctx) {
   const topErrors = Array.isArray(roll?.top_errors) ? roll.top_errors : [];
   if (topErrors.length > 0) {
     nodes.push(el('div', { class: 'trace-errors-strip' },
-      el('span', { class: 'kpi-label' }, 'Top Errors:'),
-      topErrors.map((eg) => el('button', {
+      el('span', { class: 'kpi-label' }, 'Most frequent errors'),
+      topErrors.slice(0, MAX_TOP_ERRORS).map((eg) => el('button', {
         type: 'button',
         class: 'trace-error-chip',
         dataset: { traceId: eg.sample_trace_id || '' },
-        title: eg.sample_message || eg.error_type,
+        title: `${eg.sample_message || eg.error_type || 'error'}\nOpen an example`,
       },
-        el('span', { class: 'badge badge-danger' }, `${eg.error_type || 'error'} (${eg.count || 0})`),
-        eg.sample_message ? el('span', { class: 'trace-error-msg mono' }, eg.sample_message) : null,
+        el('strong', { class: 'tabular' }, `${Number(eg.count || 0).toLocaleString('en-US')} ×`),
+        el('span', { class: 'trace-error-msg' }, eg.sample_message || eg.error_type || 'error'),
       )),
+      el('button', { type: 'button', class: 'link-btn', onClick: () => ctx.ui.navigate('issues') }, 'All errors'),
     ));
   }
-
-  // Filter bar & Trace List table
-  const traces = Array.isArray(st.tracesData?.traces) ? st.tracesData.traces : [];
-  const hasTraceFilter = Boolean(
-    st.tracesFilters.client || st.tracesFilters.tool_name || st.tracesFilters.model ||
-    st.tracesFilters.status || st.tracesFilters.agent_id || st.tracesFilters.session_id,
-  );
 
   nodes.push(el('div', { class: 'panel-card' },
     el('div', { class: 'panel-head' },
       el('h3', { class: 'panel-title' }, 'Traces'),
-      hasTraceFilter
-        ? el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { action: 'clear-traces-filters' } }, 'Clear filters')
-        : null,
-    ),
-    el('form', { class: 'form-row telemetry-filter-bar', onSubmit: (ev) => ev.preventDefault() },
-      el('input', {
-        type: 'text',
-        placeholder: 'Client',
-        value: st.tracesFilters.client,
-        dataset: { filter: 'traces-client' },
-        'aria-label': 'Filter traces by client',
-      }),
-      el('input', {
-        type: 'text',
-        placeholder: 'Tool name',
-        value: st.tracesFilters.tool_name,
-        dataset: { filter: 'traces-tool_name' },
-        'aria-label': 'Filter traces by tool name',
-      }),
-      el('input', {
-        type: 'text',
-        placeholder: 'Model',
-        value: st.tracesFilters.model,
-        dataset: { filter: 'traces-model' },
-        'aria-label': 'Filter traces by model',
-      }),
-      el('select', {
-        dataset: { filter: 'traces-status' },
-        'aria-label': 'Filter traces by status',
-      },
-        el('option', { value: '', selected: !st.tracesFilters.status }, 'All statuses'),
-        el('option', { value: 'ok', selected: st.tracesFilters.status === 'ok' }, 'ok'),
-        el('option', { value: 'error', selected: st.tracesFilters.status === 'error' }, 'error'),
-      ),
-      el('input', {
-        type: 'text',
-        placeholder: 'Agent ID',
-        value: st.tracesFilters.agent_id,
-        dataset: { filter: 'traces-agent_id' },
-        'aria-label': 'Filter traces by agent ID',
-      }),
-      el('input', {
-        type: 'text',
-        placeholder: 'Session ID',
-        value: st.tracesFilters.session_id,
-        dataset: { filter: 'traces-session_id' },
-        'aria-label': 'Filter traces by session ID',
-      }),
-      el('label', { class: 'check-label', title: 'Client traces with no model, tokens, errors or tool calls' },
-        el('input', {
-          type: 'checkbox',
-          checked: Boolean(st.tracesFilters.show_internal),
-          dataset: { filter: 'traces-show_internal' },
-          onChange: () => { readTracesFilterInputs(); void loadTraces(ctx); },
-        }),
-        'Show internals',
-      ),
-      el('button', {
-        type: 'button',
-        class: 'btn btn-primary btn-sm',
-        dataset: { action: 'apply-traces-filters' },
-      }, 'Apply'),
+      !hasTracesForScope && !st.tracesError ? el('span', { class: 'muted', role: 'status' }, 'Loading…') : null,
     ),
     renderSearchCoverage(ctx, hasTracesForScope ? st.tracesData : null),
     (st.tracesError && !hasTracesForScope)
       ? errorState(st.tracesError, () => void loadTraces(ctx))
       : traces.length === 0
-      ? emptyState('No traces matched in this window', st.tracesFilters.show_internal
-        ? 'Try widening the window or clearing filters.'
-        : 'Try widening the window, clearing filters or showing internals.')
+      ? (hasTracesForScope
+        ? emptyState(ignoresRepo(filters) ? 'No traces of this agent or session in this period' : 'No traces matched in this window', emptyHint(ctx, filters, ignoresRepo(filters)))
+        : skeletonRows(3))
       : el('div', tableArea('Traces'),
         el('table', { class: 'data-table traces-table' },
           el('thead', null,
             el('tr', null,
               el('th', { scope: 'col', class: 'col-time' }, 'Started'),
               el('th', { scope: 'col', class: 'col-trace' }, 'Trace'),
-              el('th', { scope: 'col', class: 'col-agent' }, 'Agent / Client'),
-              el('th', { scope: 'col', class: 'col-model' }, 'Model / Repo'),
-              el('th', { scope: 'col', class: 'num col-spans' }, 'Spans'),
+              el('th', { scope: 'col', class: 'col-agent' }, 'Agent'),
+              el('th', { scope: 'col', class: 'col-model' }, 'Client and model'),
+              el('th', { scope: 'col', class: 'col-repo' }, 'Project'),
+              el('th', { scope: 'col', class: 'num col-spans' }, 'Steps'),
               el('th', { scope: 'col', class: 'num col-tokens' }, 'Tokens'),
               el('th', { scope: 'col', class: 'num col-dur' }, 'Duration'),
               el('th', { scope: 'col', class: 'num col-cost' }, 'Cost'),
-              el('th', { scope: 'col', class: 'col-status' }, 'Status'),
+              el('th', { scope: 'col', class: 'col-status' }, 'Errors'),
             ),
           ),
           el('tbody', null,
@@ -1769,21 +1806,22 @@ function renderTracesTab(ctx) {
                     class: title ? 'link-btn' : 'link-btn mono',
                     dataset: { traceId: tid },
                   }, title || tr.root_op_name || tid || '—'),
-                  el('div', { class: 'muted mono text-xs' }, [title && tr.root_op_name, tid].filter(Boolean).join(' · ')),
+                  el('div', { class: 'muted mono text-xs', title: tid }, [title && tr.root_op_name, shortId(tid)].filter(Boolean).join(' · ')),
                   tr.match_snippet
                     ? el('div', { class: 'trace-match text-xs' }, el('span', { class: 'muted' }, `In the ${tr.match_field}: `), markMatches(el, tr.match_snippet, ctx.state.search))
                     : null,
                 ),
-                el('td', { title: !tr.agent_id && tr.session_agent_id ? FROM_SESSION : null }, [tr.agent_id || tr.session_agent_id, tr.client].filter(Boolean).join(' · ') || '—'),
-                el('td', { class: 'mono', title: !tr.repo && tr.session_repo ? FROM_SESSION : null }, [tr.model, tr.repo || tr.session_repo].filter(Boolean).join(' · ') || '—'),
+                el('td', { title: !tr.agent_id && tr.session_agent_id ? FROM_SESSION : null }, agentCell(ctx, tr)),
+                el('td', null, tr.client || '—', tr.model ? el('div', { class: 'muted text-xs' }, shortModel(tr.model)) : null),
+                el('td', { title: !tr.repo && tr.session_repo ? FROM_SESSION : null }, tr.repo || tr.session_repo || '—'),
                 el('td', { class: 'num tabular' }, String(tr.span_count || 0)),
                 el('td', { class: 'num tabular' }, fmtTokens(totalTok)),
-                el('td', { class: 'num tabular' }, fmtDur(tr.duration_ms)),
+                el('td', { class: 'num tabular' }, tr.duration_ms >= 3_600_000 ? duration(tr.duration_ms / 1000) : fmtDur(tr.duration_ms)),
                 el('td', { class: 'num tabular', title: costTitle(tr.cost_usd, tr.cost_estimated) }, fmtCost(tr.cost_usd, tr.cost_estimated)),
                 el('td', null,
                   tr.status === 'error' || Number(tr.error_count || 0) > 0
-                    ? el('span', { class: 'badge badge-danger' }, tr.error_type || `${tr.error_count || 1} err`)
-                    : el('span', { class: 'badge badge-ok' }, 'ok'),
+                    ? el('span', { class: 'badge badge-danger', title: tr.error_type || null }, String(tr.error_count || 1))
+                    : el('span', { class: 'muted' }, 'None'),
                 ),
               );
             }),
@@ -1837,7 +1875,7 @@ function renderActiveTab(ctx) {
       renderSessionsTab(ctx);
       break;
     case 'traces':
-      renderTracesTab(ctx);
+      keepField(st.bodyEl, () => renderTracesTab(ctx));
       break;
     case 'calls':
     default:
@@ -2060,48 +2098,17 @@ function readSessionsFilterInputs() {
   };
 }
 
-function readTracesFilterInputs() {
-  if (!st.bodyEl) return;
-  const val = (k) => String(st.bodyEl.querySelector(`[data-filter="${k}"]`)?.value ?? '').trim();
-  st.tracesFilters = {
-    client: val('traces-client'),
-    tool_name: val('traces-tool_name'),
-    model: val('traces-model'),
-    status: val('traces-status'),
-    agent_id: val('traces-agent_id'),
-    session_id: val('traces-session_id'),
-    show_internal: Boolean(st.bodyEl.querySelector('[data-filter="traces-show_internal"]')?.checked),
-  };
-}
-
-// Trace filters that a link can set.
-const LINK_FILTERS = ['session_id', 'agent_id', 'client', 'model'];
-
 function applyDeepLinkParams(ctx) {
-  const linked = Object.fromEntries(LINK_FILTERS.map((k) => [k, String(ctx.state?.params?.[k] || '').trim()]));
+  st.nextParams = null;
+  st.tracesFilters = filtersFrom(ctx.state?.params);
   const tid = String(ctx.state?.params?.trace_id || '').trim();
   const spanId = String(ctx.state?.params?.span_id || '').trim();
-  const hasLink = Object.values(linked).some(Boolean);
-  const sig = JSON.stringify(linked);
   const tab = ctx.state?.params?.tab === 'transcript' ? 'transcript' : 'timeline';
   const tabChanged = tab !== st.traceTab;
   st.traceTab = tab;
-  if (hasLink && sig !== st.deepLinkSig) {
-    st.deepLinkSig = sig;
-    Object.assign(st.deepLinkActive, linked);
-    Object.assign(st.tracesFilters, linked);
-  } else if (!hasLink && st.deepLinkSig) {
-    // The link's filters left the URL. Keep a filter the user has typed over one.
-    for (const key of LINK_FILTERS) {
-      if (st.tracesFilters[key] === st.deepLinkActive[key]) st.tracesFilters[key] = '';
-    }
-    st.deepLinkSig = '';
-    Object.assign(st.deepLinkActive, linked);
-  }
   if (tid && tid !== st.deepLinkTraceId) {
     if (st.activeSub === 'traces' && st.bodyEl) {
       st.deepLinkTraceId = tid;
-      st.deepLinkActive = { ...st.deepLinkActive, trace_id: tid };
       void loadTraceTree(ctx, tid, spanId);
     }
   } else if (tid && (tabChanged
@@ -2167,7 +2174,6 @@ function closeTrace() {
   stopSettling();
   st.traceDetailGen += 1;
   st.deepLinkTraceId = '';
-  st.deepLinkActive = { ...st.deepLinkActive, trace_id: '' };
   st.activeTraceId = '';
   st.traceTreeLoading = false;
   st.traceTreeData = null;
@@ -2176,17 +2182,6 @@ function closeTrace() {
   st.traceTreeError = '';
   st.selectedSpanId = '';
   if (st.activeSub === 'traces' && st.bodyEl) renderActiveTab(st.ctx);
-}
-
-function clearTraceDeepLinkParams(ctx) {
-  st.deepLinkSig = '';
-  st.deepLinkTraceId = '';
-  st.deepLinkActive = { session_id: '', agent_id: '', trace_id: '' };
-  const nextParams = { ...(ctx.state?.params || {}) };
-  for (const key of [...LINK_FILTERS, 'trace_id', 'span_id', 'tab']) delete nextParams[key];
-  if (typeof ctx.ui?.navigate === 'function') {
-    ctx.ui.navigate('telemetry', { subview: 'traces', params: nextParams });
-  }
 }
 
 function handleDelegatedClick(ev) {
@@ -2243,18 +2238,12 @@ function handleDelegatedClick(ev) {
       renderActiveTab(ctx);
       return;
     }
-    if (act === 'apply-traces-filters') {
-      readTracesFilterInputs();
-      void loadTraces(ctx);
+    if (act === 'clear-traces-filters') {
+      setTraceFilters(ctx, NO_FILTERS);
       return;
     }
-    if (act === 'clear-traces-filters') {
-      st.tracesFilters = {
-        client: '', tool_name: '', model: '', status: '', agent_id: '', session_id: '',
-        show_internal: st.tracesFilters.show_internal,
-      };
-      clearTraceDeepLinkParams(ctx);
-      void loadTraces(ctx);
+    if (act === 'traces-open-match') {
+      goToTraces(ctx, placeOf(st.idMatch, currentParams(ctx)), { search: '' });
       return;
     }
     if (act === 'traces-search-older' || act === 'traces-search-newest') {
@@ -2266,10 +2255,7 @@ function handleDelegatedClick(ev) {
       return;
     }
     if (act === 'clear-trace-deeplink') {
-      st.tracesFilters.session_id = '';
-      st.tracesFilters.agent_id = '';
-      clearTraceDeepLinkParams(ctx);
-      void loadTraces(ctx);
+      setTraceFilters(ctx, { session_id: '', agent_id: '' });
       return;
     }
     if (act.startsWith('trace-')) {
@@ -2426,6 +2412,12 @@ function handleDelegatedClick(ev) {
     return;
   }
 
+  const agentName = target.closest('[data-trace-agent]')?.dataset.traceAgent;
+  if (agentName) {
+    setTraceFilters(ctx, { agent_id: agentName });
+    return;
+  }
+
   // Trace row or Error Group chip -> trace page
   const traceBtn = target.closest('[data-trace-id]');
   if (traceBtn && traceBtn.dataset.traceId) {
@@ -2513,6 +2505,8 @@ export default {
       return;
     }
     if (nextSub === 'traces') {
+      void loadTraceChoices(ctx, signal);
+      void matchSearchId(ctx, signal);
       await loadTraces(ctx, signal);
     }
   },
@@ -2535,7 +2529,10 @@ export default {
       if (!st.mounted) return;
       if (st.activeSub === 'calls') void loadCoreBatch(ctx);
       else if (st.activeSub === 'sessions') void loadSessions(ctx);
-      else if (st.activeSub === 'traces') void loadTraces(ctx);
+      else if (st.activeSub === 'traces') {
+        void matchSearchId(ctx);
+        void loadTraces(ctx);
+      }
     }, 150);
   },
 

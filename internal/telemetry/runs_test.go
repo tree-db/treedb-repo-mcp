@@ -64,6 +64,9 @@ func TestListRunCalls(t *testing.T) {
 		t.Fatalf("%+v", res)
 	}
 	a := runs["real-a"]
+	if a.LastErrorAt != 200 || a.LastErrorTool != "a" {
+		t.Errorf("newest error: %+v", a)
+	}
 	if a.Calls != 5 || a.Errors != 1 || a.FirstAt != 100 || a.LastAt != 200 {
 		t.Errorf("presence calls count but are no activity: %+v", a)
 	}

@@ -100,9 +100,9 @@ func (h *Handler) handleListRuns(w http.ResponseWriter, r *http.Request) {
 		Query:  q.Get("q"),
 	}
 	switch filter.Status {
-	case "", "working", "blocked", "done", "idle", "inactive", noRunStatus:
+	case "", "working", "blocked", "done", "idle", "inactive", noRunStatus, registeredRunStatus:
 	default:
-		fail("invalid status parameter (expected working|blocked|done|idle|inactive|none)")
+		fail("invalid status parameter (expected working|blocked|done|idle|inactive|none|registered)")
 		return
 	}
 
