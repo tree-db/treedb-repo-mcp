@@ -367,3 +367,39 @@ test('the focus stays on its row when another one comes above it', async () => {
   await show(answer(memory('new'), memory('a'), memory('b')));
   expect(document.activeElement).toBe(data('kb-verify', 'b'));
 });
+
+test('an entry that is written while another one is saved stays', async () => {
+  await show(answer());
+  await press(action('toggle-add'));
+  const [body, form] = [$<HTMLTextAreaElement>('[name=body]'), $('.kb-add-form')];
+  for (const failed of [false, true]) {
+    body.value = 'first';
+    const slow = later();
+    api.post.mockReturnValueOnce(slow.promise);
+    await submit('.kb-add-form');
+    body.value = 'second';
+    const before = api.get.mock.calls.length;
+    if (failed) slow.fail(new Error('disk full')); else slow.done({});
+    await tick();
+    expect([body.value, form.hidden, $('.kb-form-error').hidden, ui.emitToast.mock.calls.at(-1), api.get.mock.calls.length - before]).toEqual(['second', false, true, failed ? ['disk full', 'danger'] : ['Knowledge entry saved', 'ok'], failed ? 0 : 1]);
+  }
+});
+
+test('a request that nobody waits for any more is stopped', async () => {
+  const signals: AbortSignal[] = [];
+  const stopped = () => signals.map((signal) => signal.aborted);
+  api.get.mockImplementation((_: string, opts: { signal: AbortSignal }) => { signals.push(opts.signal); return new Promise(() => {}); });
+  const frame = new AbortController();
+  void page.refresh(t.frame, frame.signal);
+  await choose(data('kb-filter', 'kind'), 'gotcha');
+  expect(stopped()).toEqual([true, false]);
+  void page.refresh(t.frame, frame.signal);
+  frame.abort();
+  expect(stopped()).toEqual([true, true, true]);
+  void page.refresh(t.frame, frame.signal); // the frame has given up already
+  expect(stopped().at(-1)).toBe(true);
+  void page.refresh(t.frame);
+  page.unmount();
+  expect(stopped()).toEqual([true, true, true, true, true]);
+  page.mount(t.frame);
+});

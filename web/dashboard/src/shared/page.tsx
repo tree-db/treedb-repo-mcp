@@ -93,6 +93,7 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
   let state: State<D>;
   let asked: Frame; // the one of the newest refresh; the page can already show another search text
   let turn = 0; // the newest request; older answers are ignored
+  let asking = new AbortController(); // stops that request when nobody waits for it any more
   let typing: ReturnType<typeof setTimeout> | undefined;
 
   // What has the focus can go away, or into a tab that is not shown. The function that this gives
@@ -139,21 +140,27 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
       const replace = (from: Loaded<D>, data: D) => {
         if (root !== mounted || from.key !== state.key) return; // the page was left, or shows another address
         turn += 1; // an answer still on its way can be older
+        asking.abort();
         draw({ loaded: { key: state.key, frame: state.frame, data }, failure: null });
       };
       state = { frame, key: keyOf(frame), loaded: null, failure: null, replace };
       asked = frame;
       draw({});
     },
-    async refresh(frame: Frame, signal?: AbortSignal) {
+    async refresh(frame: Frame, stop?: AbortSignal) {
       clearTimeout(typing);
       if (!root) return; // the page was left
       const mine = ++turn;
+      asking.abort();
+      const own = asking = new AbortController();
+      const { signal } = own;
+      if (stop?.aborted) own.abort();
+      stop?.addEventListener('abort', () => own.abort(), { signal });
       const key = keyOf(frame);
       const before = asked;
       asked = frame;
       draw({ frame, key });
-      const current = () => root !== null && turn === mine && !signal?.aborted;
+      const current = () => root !== null && turn === mine && !signal.aborted;
       const show = (data: D) => { if (current()) draw({ loaded: { key, frame, data }, failure: null }); };
       try {
         const data = await load(frame, { signal, before, shown: state.loaded, show });
@@ -184,6 +191,7 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
       root = null;
       left?.unmount();
       turn += 1;
+      asking.abort();
     },
   };
   return page;

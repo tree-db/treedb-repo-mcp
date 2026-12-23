@@ -17,6 +17,8 @@ export function Projects({ names, chosen }: { names: string[]; chosen: string })
   return <Options items={all.map((name) => ({ value: name, label: name }))} />;
 }
 
+const DRAFT = ['title', 'linked_paths', 'body'];
+
 // It stays there while it is closed, so that a draft is not lost.
 export function AddForm({ open, repo, onRepo, projects, onClose }: { open: boolean; repo: string; onRepo: (repo: string) => void; projects: string[]; onClose: () => void }) {
   const { api, ui } = useFrame();
@@ -29,8 +31,11 @@ export function AddForm({ open, repo, onRepo, projects, onClose }: { open: boole
     ev.preventDefault();
     if (running.current) return;
     const form = ev.currentTarget;
-    const given = new FormData(form);
-    const text = (name: string) => String(given.get(name) ?? '').trim();
+    const read = () => Object.fromEntries(new FormData(form)) as Record<string, string>;
+    const given = read();
+    const text = (name: string) => given[name].trim();
+    // Somebody can close the form while it is sent, and write the next one.
+    const unchanged = () => { const at = read(); return DRAFT.every((name) => at[name] === given[name]); };
     if (!text('body')) return setError('Body is required.');
     running.current = true;
     setBusy(true);
@@ -40,14 +45,19 @@ export function AddForm({ open, repo, onRepo, projects, onClose }: { open: boole
         repo, kind: text('kind'), title: text('title'), linked_paths: text('linked_paths').split(',').map((path) => path.trim()).filter(Boolean), body: text('body'),
       });
     } catch (err) {
-      return setError((err as Error)?.message || 'Failed to save knowledge entry');
+      const reason = (err as Error)?.message || 'Failed to save knowledge entry';
+      if (unchanged()) setError(reason);
+      else if (here.current) ui.emitToast(reason, 'danger');
+      return;
     } finally {
       running.current = false;
       setBusy(false);
     }
     if (!here.current) return;
-    for (const name of ['title', 'linked_paths', 'body']) (form.elements.namedItem(name) as HTMLInputElement).value = '';
-    onClose();
+    if (unchanged()) {
+      for (const name of DRAFT) (form.elements.namedItem(name) as HTMLInputElement).value = '';
+      onClose();
+    }
     ui.emitToast('Knowledge entry saved', 'ok');
     await again();
   };
