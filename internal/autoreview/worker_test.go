@@ -3438,19 +3438,10 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		// Start installs and runs the startup overflow recovery scan on the 2 seeded
+		// due records with maxRetryTimers=1, hitting hookEntered on unscheduled=1.
 		mgr.Start(ctx)
 		defer mgr.Close()
-
-		mgr.mu.Lock()
-		mgr.retryOverflowPending = true
-		mgr.retryOverflowGen = 1
-		mgr.mu.Unlock()
-
-		refillDone := make(chan struct{})
-		go func() {
-			defer close(refillDone)
-			mgr.refillRetryTimersFromStore()
-		}()
 
 		<-hookEntered
 		// Wait until PR 1211's 0ms timer fires while the outer refill still holds
@@ -3472,7 +3463,6 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 		}
 
 		unblockHook()
-		<-refillDone
 
 		rec1ID := ReviewRecordID("tree-db/demo", 1211, fix1.HeadSHA)
 		rec2ID := ReviewRecordID("tree-db/demo", 1212, fix2.HeadSHA)
@@ -3504,26 +3494,6 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 			t.Fatalf("Open: %v", err)
 		}
 		t.Cleanup(func() { _ = st.Close() })
-
-		now := st.now()
-		claim, err := st.TryClaim("tree-db/demo", 1221, fix.HeadSHA, ClaimOptions{
-			BaseSHA: fix.BaseSHA,
-			Mode:    config.AutoReviewModeComment,
-			Timeout: time.Minute,
-		})
-		if err != nil || !claim.Claimed {
-			t.Fatalf("TryClaim: claim=%+v err=%v", claim, err)
-		}
-		initialFailed, err := st.MarkResult(claim.Record.ID, ResultUpdate{
-			Status:     StatusFailed,
-			Mode:       config.AutoReviewModeComment,
-			Error:      "transient failure 1",
-			RetryCount: 1,
-			RetryAfter: now.Add(-time.Second).Unix(),
-		})
-		if err != nil {
-			t.Fatalf("MarkResult: %v", err)
-		}
 
 		inPreflight := make(chan struct{})
 		releasePreflight := make(chan struct{})
@@ -3565,6 +3535,42 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 		defer cancel()
 		mgr.Start(ctx)
 		defer mgr.Close()
+
+		// Wait for initial empty-store startup recovery scan to complete before
+		// seeding initialFailed so only our explicit RunOnce enters HasPostedReview.
+		startupDL := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			settled := !mgr.retryOverflowPending && !mgr.retryRefilling
+			mgr.mu.Unlock()
+			if settled {
+				break
+			}
+			if time.Now().After(startupDL) {
+				t.Fatal("timed out waiting for empty startup scan to settle")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		now := st.now()
+		claim, err := st.TryClaim("tree-db/demo", 1221, fix.HeadSHA, ClaimOptions{
+			BaseSHA: fix.BaseSHA,
+			Mode:    config.AutoReviewModeComment,
+			Timeout: time.Minute,
+		})
+		if err != nil || !claim.Claimed {
+			t.Fatalf("TryClaim: claim=%+v err=%v", claim, err)
+		}
+		initialFailed, err := st.MarkResult(claim.Record.ID, ResultUpdate{
+			Status:     StatusFailed,
+			Mode:       config.AutoReviewModeComment,
+			Error:      "transient failure 1",
+			RetryCount: 1,
+			RetryAfter: now.Add(-time.Second).Unix(),
+		})
+		if err != nil {
+			t.Fatalf("MarkResult: %v", err)
+		}
 
 		cand := PRCandidate{Repo: "tree-db/demo", PRNumber: 1221, BaseSHA: fix.BaseSHA, HeadSHA: fix.HeadSHA}
 		staleDone := make(chan error, 1)
@@ -3653,7 +3659,10 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 
 		var pr1232Calls atomic.Int32
 		var backoffNs atomic.Int64
-		backoffNs.Store(int64(80 * time.Millisecond))
+		// Use a multi-second initial pre-claim timer for PR 1231 so slow CI VMs
+		// running git fetch inside PR 1232's RunOnce never race past PR 1231's timer
+		// before the eviction assertion, then expedite PR 1231 after asserting.
+		backoffNs.Store(int64(15 * time.Second))
 
 		mgr, err := NewManager(ManagerConfig{
 			Store: st,
@@ -3687,7 +3696,7 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 		mgr.Start(ctx)
 		defer mgr.Close()
 
-		// Step A: PR 1231 fails pre-claim 502 (no persisted Store record, allowUnclaimed=true, 80ms timer).
+		// Step A: PR 1231 fails pre-claim 502 (no persisted Store record, allowUnclaimed=true, 15s timer).
 		cand1231 := PRCandidate{Repo: "tree-db/demo", PRNumber: 1231, BaseSHA: fix1.BaseSHA, HeadSHA: fix1.HeadSHA}
 		rec1231ID := ReviewRecordID(cand1231.Repo, cand1231.PRNumber, cand1231.HeadSHA)
 		if _, err := mgr.RunOnce(ctx, cand1231); err == nil {
@@ -3715,6 +3724,11 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 			t.Fatalf("expected allowUnclaimed PR 1231 protected in single slot with overflow=true; entry=%+v overflow=%v live=%d",
 				protectedEntry, overflow, live)
 		}
+
+		// Expedite PR 1231's unclaimed timer now that cap protection was verified.
+		cand1231Retry := cand1231
+		cand1231Retry.preClaimRetries = 1
+		mgr.scheduleRetryAt(cand1231Retry, rec1231ID, fix1.HeadSHA, st.now().Add(5*time.Millisecond), 0, true, true, false)
 
 		// Both PR 1231 (unclaimed timer) and PR 1232 (overflow refill) must complete.
 		dl := time.Now().Add(10 * time.Second)
@@ -3770,7 +3784,7 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 		cand := PRCandidate{Repo: "tree-db/demo", PRNumber: 1241, BaseSHA: fix.BaseSHA, HeadSHA: fix.HeadSHA}
 		recID := ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
 		queueBackoffFireAt := st.now().Add(25 * time.Second)
-		if _, inserted, armed := mgr.scheduleRetryAt(cand, recID, fix.HeadSHA, queueBackoffFireAt, 4, false, true); !inserted || !armed {
+		if _, inserted, armed := mgr.scheduleRetryAt(cand, recID, fix.HeadSHA, queueBackoffFireAt, 4, false, true, false); !inserted || !armed {
 			t.Fatalf("initial scheduleRetryAt failed: inserted=%v armed=%v", inserted, armed)
 		}
 		mgr.mu.Lock()
@@ -3782,7 +3796,7 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 
 		// Simulate overflow refill attempting to schedule from a stale scan snapshot.
 		staleScanFireAt := st.now().Add(10 * time.Millisecond)
-		if _, inserted, armed := mgr.scheduleRetryAt(cand, recID, fix.HeadSHA, staleScanFireAt, 0, false, false); inserted || !armed {
+		if _, inserted, armed := mgr.scheduleRetryAt(cand, recID, fix.HeadSHA, staleScanFireAt, 0, false, false, true); inserted || !armed {
 			t.Fatalf("expected insert-if-absent to report inserted=false armed=true, got inserted=%v armed=%v", inserted, armed)
 		}
 		mgr.mu.Lock()
@@ -3794,6 +3808,345 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 				origSeq, origFireAt, origCalls, afterEntry, afterCalls)
 		}
 	})
+
+	// 12. Closing one Manager during retry backoff and starting a second Manager
+	// against the same Store recovers and completes persisted retries without
+	// any new Submit or open-PR poll.
+	t.Run("startup_recovers_persisted_retries_after_restart", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		fix := newTestGitFixture(t, 1251)
+		st, err := Open(filepath.Join(tmp, "ar-db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		var nowNano atomic.Int64
+		t0 := time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)
+		nowNano.Store(t0.UnixNano())
+		st.nowFn = func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }
+
+		mgr1, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:   true,
+				Allowlist: []string{"tree-db/demo"},
+				Mode:      config.AutoReviewModeShadow,
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fix.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				return ReviewOutput{}, fmt.Errorf("%w: transient outage before restart", ErrRetryableRunner)
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager mgr1: %v", err)
+		}
+		mgr1.retryBackoffFn = func(int, error) time.Duration { return 30 * time.Second }
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		mgr1.Start(ctx1)
+
+		cand := PRCandidate{Repo: "tree-db/demo", PRNumber: 1251, BaseSHA: fix.BaseSHA, HeadSHA: fix.HeadSHA}
+		recID := ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
+		if !mgr1.Submit(cand) {
+			t.Fatal("mgr1.Submit failed")
+		}
+		failDL := time.Now().Add(5 * time.Second)
+		for {
+			got, ok, _ := st.Get(recID)
+			if ok && got.Status == StatusFailed && got.RetryAfter > 0 {
+				break
+			}
+			if time.Now().After(failDL) {
+				t.Fatalf("timed out waiting for mgr1 StatusFailed persistence; last=%+v", got)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		// Shut down mgr1 while PR 1251 is mid-backoff (canceling mgr1's in-memory timer).
+		mgr1.Close()
+
+		// Advance clock past RetryAfter and start mgr2 without re-submitting PR 1251.
+		nowNano.Store(t0.Add(35 * time.Second).UnixNano())
+		mgr2, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:   true,
+				Allowlist: []string{"tree-db/demo"},
+				Mode:      config.AutoReviewModeShadow,
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fix.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				return ReviewOutput{Summary: "Recovered on startup after restart."}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager mgr2: %v", err)
+		}
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		mgr2.Start(ctx2)
+		defer mgr2.Close()
+
+		recDL := time.Now().Add(10 * time.Second)
+		for {
+			got, ok, _ := st.Get(recID)
+			if ok && got.Status == StatusShadow {
+				if got.Summary != "Recovered on startup after restart." {
+					t.Fatalf("unexpected summary after startup recovery: %+v", got)
+				}
+				break
+			}
+			if time.Now().After(recDL) {
+				t.Fatalf("timed out waiting for mgr2 startup retry recovery; last=%+v", got)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
+
+	// 13. Overflow refill never re-arms an already-dequeued in-flight retry
+	// before TryClaim transitions the record out of StatusFailed.
+	t.Run("overflow_refill_skips_inflight_retry_handoffs", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		fix1 := newTestGitFixture(t, 1261)
+		fix2 := newTestGitFixture(t, 1262)
+		runGitTest(t, fix2.WorkDir, "push", fix1.OriginDir, "HEAD:refs/pull/1262/head")
+		runGitTest(t, fix2.WorkDir, "push", fix1.OriginDir, fix2.BaseSHA+":refs/heads/base1262")
+
+		st, err := Open(filepath.Join(tmp, "ar-db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		inPreflight1261 := make(chan struct{})
+		releasePreflight1261 := make(chan struct{})
+		var release1261Once sync.Once
+		unblock1261 := func() { release1261Once.Do(func() { close(releasePreflight1261) }) }
+		defer unblock1261()
+
+		var preflight1261Once sync.Once
+		poster := &infFlightPreflightPoster{
+			onHasPostedPR: func(pr int) (bool, error) {
+				if pr == 1261 {
+					preflight1261Once.Do(func() {
+						close(inPreflight1261)
+						<-releasePreflight1261
+					})
+				}
+				return false, nil
+			},
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Allowlist:      []string{"tree-db/demo"},
+				Mode:           config.AutoReviewModeComment,
+				MaxConcurrency: 2,
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fix1.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+				return ReviewOutput{Summary: fmt.Sprintf("PR %d done", req.PRNumber)}, nil
+			}),
+			Poster: poster,
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.maxRetryTimers = 1
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		// Wait for empty startup scan to settle.
+		settleDL := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			settled := !mgr.retryOverflowPending && !mgr.retryRefilling
+			mgr.mu.Unlock()
+			if settled {
+				break
+			}
+			if time.Now().After(settleDL) {
+				t.Fatal("timed out waiting for startup scan")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Seed both PR 1261 (due now) and PR 1262 (due in +20s) as retryable StatusFailed.
+		now := st.now()
+		rec1261ID := ReviewRecordID("tree-db/demo", 1261, fix1.HeadSHA)
+		rec1262ID := ReviewRecordID("tree-db/demo", 1262, fix2.HeadSHA)
+		for _, item := range []struct {
+			pr         int
+			fx         *testGitFixture
+			retryAfter int64
+		}{
+			{pr: 1261, fx: fix1, retryAfter: now.Add(-time.Second).Unix()},
+			{pr: 1262, fx: fix2, retryAfter: now.Add(20 * time.Second).Unix()},
+		} {
+			cl, cErr := st.TryClaim("tree-db/demo", item.pr, item.fx.HeadSHA, ClaimOptions{
+				BaseSHA: item.fx.BaseSHA,
+				Mode:    config.AutoReviewModeComment,
+				Timeout: time.Minute,
+			})
+			if cErr != nil || !cl.Claimed {
+				t.Fatalf("TryClaim %d: %+v %v", item.pr, cl, cErr)
+			}
+			if _, mErr := st.MarkResult(cl.Record.ID, ResultUpdate{
+				Status:     StatusFailed,
+				Mode:       config.AutoReviewModeComment,
+				Error:      "transient",
+				RetryCount: 1,
+				RetryAfter: item.retryAfter,
+			}); mErr != nil {
+				t.Fatalf("MarkResult %d: %v", item.pr, mErr)
+			}
+		}
+
+		// Enqueue PR 1261 -> workerLoop dequeues it (deleting inQueued[rec1261ID])
+		// and pauses inside HasPostedReview BEFORE TryClaim transitions StatusFailed -> StatusRunning.
+		if !mgr.Submit(PRCandidate{Repo: "tree-db/demo", PRNumber: 1261, BaseSHA: fix1.BaseSHA, HeadSHA: fix1.HeadSHA}) {
+			t.Fatal("Submit PR 1261 failed")
+		}
+		<-inPreflight1261
+
+		// Trigger overflow refill while PR 1261 is in flight before TryClaim with maxRetryTimers=1.
+		// Refill must skip in-flight PR 1261 and arm PR 1262 into the single timer slot.
+		mgr.mu.Lock()
+		mgr.retryOverflowPending = true
+		mgr.retryOverflowGen++
+		mgr.mu.Unlock()
+		mgr.refillRetryTimersFromStore()
+
+		mgr.mu.Lock()
+		dup1261 := mgr.retryTimers[rec1261ID]
+		armed1262 := mgr.retryTimers[rec1262ID]
+		mgr.mu.Unlock()
+		if dup1261 != nil {
+			t.Fatalf("expected in-flight PR 1261 to be excluded from overflow refill, got timer=%+v", dup1261)
+		}
+		if armed1262 == nil {
+			t.Fatal("expected PR 1262 to occupy the single timer slot instead of in-flight PR 1261")
+		}
+		unblock1261()
+	})
+
+	// 14. A transient Store.List failure during overflow refill with zero armed
+	// timers schedules one coalesced retry that recovers deferred records once Store recovers.
+	t.Run("overflow_refill_retries_transient_scan_error_with_zero_timers", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		fix := newTestGitFixture(t, 1271)
+		st, err := Open(filepath.Join(tmp, "ar-db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		now := st.now()
+		cl, err := st.TryClaim("tree-db/demo", 1271, fix.HeadSHA, ClaimOptions{
+			BaseSHA: fix.BaseSHA,
+			Mode:    config.AutoReviewModeShadow,
+			Timeout: time.Minute,
+		})
+		if err != nil || !cl.Claimed {
+			t.Fatalf("TryClaim: %+v %v", cl, err)
+		}
+		if _, err := st.MarkResult(cl.Record.ID, ResultUpdate{
+			Status:     StatusFailed,
+			Mode:       config.AutoReviewModeShadow,
+			Error:      "transient runner error",
+			RetryCount: 1,
+			RetryAfter: now.Add(-time.Second).Unix(),
+		}); err != nil {
+			t.Fatalf("MarkResult: %v", err)
+		}
+
+		var listCalls atomic.Int32
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:   true,
+				Allowlist: []string{"tree-db/demo"},
+				Mode:      config.AutoReviewModeShadow,
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fix.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				return ReviewOutput{Summary: "Recovered after transient scan error."}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.retryRefillRetryDelay = 15 * time.Millisecond
+		mgr.retryListFailedFn = func(f ListFilter) ([]ReviewRecord, error) {
+			if listCalls.Add(1) == 1 {
+				return nil, errors.New("injected transient store list error")
+			}
+			return st.List(f)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		dl := time.Now().Add(10 * time.Second)
+		for {
+			got, ok, _ := st.Get(cl.Record.ID)
+			mgr.mu.Lock()
+			overflow := mgr.retryOverflowPending
+			mgr.mu.Unlock()
+			if ok && got.Status == StatusShadow && !overflow {
+				if listCalls.Load() < 2 || got.Summary != "Recovered after transient scan error." {
+					t.Fatalf("unexpected recovery state: listCalls=%d rec=%+v", listCalls.Load(), got)
+				}
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("deferred PR 1271 stranded after transient scan error with 0 timers: listCalls=%d rec=%+v overflow=%v",
+					listCalls.Load(), got, overflow)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
+}
+
+type infFlightPreflightPoster struct {
+	onHasPostedPR func(pr int) (bool, error)
+}
+
+func (p *infFlightPreflightPoster) HasPostedReview(_ context.Context, _ string, pr int, _ string) (bool, error) {
+	if p != nil && p.onHasPostedPR != nil {
+		return p.onHasPostedPR(pr)
+	}
+	return false, nil
+}
+
+func (p *infFlightPreflightPoster) PostReview(_ context.Context, req PostRequest) (PostResult, error) {
+	return PostResult{
+		FindingsCount:   len(req.Findings),
+		GitHubCommentID: int64(8000 + req.PRNumber),
+		PostedURL:       fmt.Sprintf("https://github.com/tree-db/demo/pull/%d#issuecomment-1", req.PRNumber),
+	}, nil
 }
 
 type flakyPreflightTestPoster struct {

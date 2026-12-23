@@ -2326,5 +2326,43 @@ esac
 		if _, err := rOutageRefusal.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 1098}); !errors.Is(err, ErrRetryableRunner) {
 			t.Fatalf("expected confirmed MCP outage followed by refusal retry to fail with ErrRetryableRunner, got: %v", err)
 		}
+
+		// Unfinished pending tool call on attempt 1 (without ConfirmedFailure) followed
+		// by empty non-Pi output on retry attempt 2 MUST still fail with ErrRetryableRunner.
+		cntPendingThenEmpty := filepath.Join(sub, "calls-pending-empty.txt")
+		fakePendingThenEmpty := filepath.Join(sub, "fake-pi-pending-then-empty")
+		pendingEmptyScript := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+case "$n" in
+  1)
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"high\",\"title\":\"Bug\",\"body\":\"desc\"}]}"}]}}'
+    ;;
+  2)
+    echo '{"type":"tool_execution_start","toolCallId":"t_hang","toolName":"mcp__treedb__get_file_context"}'
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[]}}'
+    ;;
+  3)
+    exit 0
+    ;;
+esac
+`, cntPendingThenEmpty, cntPendingThenEmpty, cntPendingThenEmpty)
+		if err := os.WriteFile(fakePendingThenEmpty, []byte(pendingEmptyScript), 0o755); err != nil {
+			t.Fatalf("write fakePendingThenEmpty: %v", err)
+		}
+		rPendingEmpty := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakePendingThenEmpty,
+			MaxFollowupRounds:  1,
+			RealHome:           realHome,
+			Timeout:            5 * time.Second,
+			followUpRetryDelay: -1,
+		}
+		if _, err := rPendingEmpty.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 1099}); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected pending tool failure followed by empty retry output to fail with ErrRetryableRunner, got: %v", err)
+		}
 	})
 }

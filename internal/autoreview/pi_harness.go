@@ -570,7 +570,7 @@ func runPiFollowUpRounds(
 			}
 
 			isRefusal := isFollowUpContentPolicyRefusal(tel, roundPiErr, stderr.String())
-			if tel.ConfirmedFailure && !isRefusal {
+			if !isRefusal && confirmedFailureErr == nil {
 				confirmedFailureErr = roundPiErr
 			}
 			canRetry := attempt < maxPiFollowUpInfraRetries &&
