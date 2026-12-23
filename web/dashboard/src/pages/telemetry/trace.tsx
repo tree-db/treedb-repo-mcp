@@ -15,8 +15,9 @@ export interface Row { id: string; span: any; label: string; decision: string; d
 // What a row holds: its stored event, and any earlier one that it stands for too.
 export interface Stored { span: any; merged: any[] }
 export type Read = (row: Row) => Promise<Stored>;
-// A step to bring into view. Each one is followed once.
-export interface Goal { id: string; scroll?: 'centre' | 'near'; focus?: boolean; details?: boolean }
+// A step to bring into view. Each one is followed once, or again after the browser has put back the
+// scroll position of an earlier page, which it does after Back and Forward.
+export interface Goal { id: string; scroll?: 'centre' | 'near'; focus?: boolean; details?: boolean; again?: boolean }
 
 const NO_ROWS: Row[] = [];
 const TABS = [['timeline', 'Timeline'], ['transcript', 'Transcript']];
@@ -35,6 +36,7 @@ export function Trace({ id: traceId, onBack }: { id: string; onBack: () => void 
   const [loaded, setLoaded] = useState<{ tree?: any; rows: Row[]; error: string } | null>(null);
   const [tab, setTab] = useState(inAddress.tab);
   const [selected, setSelected] = useState(inAddress.step);
+  const latest = useRef({ id: selected, tab }); // also when an answer and an address come together
   const [collapsed, setCollapsed] = useState(() => new Set<string>());
   const [goal, setGoal] = useState<Goal | null>(null);
   const [opened] = useState(() => new Set<string>());
@@ -83,24 +85,29 @@ export function Trace({ id: traceId, onBack }: { id: string; onBack: () => void 
   };
   useEffect(() => stop, []);
 
+  const choose = (id: string, on = latest.current.tab) => {
+    latest.current = { id, tab: on };
+    setSelected(id);
+    setTab(on);
+  };
   // Choosing a step needs no refresh, so only the address changes.
   const remember = (id: string) => {
     if (ui.setTraceParams(traceId, { span_id: id }) !== false) known.current = id;
   };
   const openTalk = () => (talk.current ??= newTalk(rows, selected));
-  const show = (name: string, on = tab) => {
+  const show = (name: string, on = tab, fromAddress = false) => {
     stop();
     const id = rowIdFor(rows, name);
-    setSelected(id);
+    choose(id, on);
     const open = new Set(collapsed);
     expandTo(rows, open, id);
     setCollapsed(open);
-    if (on === 'transcript' && rows.length > 0) goToStep(openTalk(), id);
-    setGoal({ id, scroll: 'centre', details: true });
+    // Steps that were already on the page are found where the reader left them.
+    const moved = on === 'transcript' && rows.length > 0 ? goToStep(openTalk(), id) : true;
+    setGoal({ id, scroll: 'centre', details: true, again: fromAddress && moved });
   };
   const turnTo = (next: string, id = selected) => {
     if (next === tab) return;
-    setTab(next);
     if (id) known.current = id;
     ui.setTraceParams(traceId, { tab: next === 'transcript' ? next : '', ...(id ? { span_id: id } : {}) });
     show(id, next);
@@ -118,7 +125,7 @@ export function Trace({ id: traceId, onBack }: { id: string; onBack: () => void 
   };
   const pick = (id: string) => {
     stop();
-    setSelected(id);
+    choose(id);
     setGoal({ id, details: true });
     remember(id);
   };
@@ -134,7 +141,7 @@ export function Trace({ id: traceId, onBack }: { id: string; onBack: () => void 
       return;
     }
     if (action.select) {
-      setSelected(action.select);
+      choose(action.select);
       settle(action.select, KEY_HELD_MS);
     } else toggle(at);
     setGoal({ id: action.select || at, scroll: 'near', focus: true });
@@ -144,8 +151,7 @@ export function Trace({ id: traceId, onBack }: { id: string; onBack: () => void 
   useLayoutEffect(() => {
     const { step } = inAddress;
     if (inAddress.tab !== tab || (rowIdFor(rows, step) !== selected && (step !== known.current || !moving.current))) {
-      setTab(inAddress.tab);
-      show(step, inAddress.tab);
+      show(step, inAddress.tab, true);
     }
     known.current = step;
   }, [frame]);
@@ -154,15 +160,24 @@ export function Trace({ id: traceId, onBack }: { id: string; onBack: () => void 
   useLayoutEffect(() => {
     if (shown.current === loaded) return;
     shown.current = loaded;
-    const id: string = rowIdFor(rows, selected);
+    const id: string = rowIdFor(rows, latest.current.id);
     if (rows.length > 0 && id) {
-      setSelected(id);
+      choose(id);
       setGoal({ id, scroll: 'centre' });
-      if (tab === 'transcript') return goToStep(openTalk(), id);
+      if (latest.current.tab === 'transcript') {
+        goToStep(openTalk(), id);
+        return;
+      }
     }
     const { top } = panel.current!.getBoundingClientRect();
     if (top < 0 || top > window.innerHeight / 2) panel.current!.scrollIntoView({ block: 'start' });
   }, [loaded]);
+  // The button that opened a step in the timeline is out of sight then.
+  useLayoutEffect(() => {
+    if (tab !== 'timeline' || !document.activeElement?.closest('.transcript-pane')) return;
+    const find = (css: string) => panel.current!.querySelector<HTMLElement>(css);
+    (find('[data-zoom]') || find('.waterfall-row[aria-selected="true"]'))?.focus({ preventScroll: true });
+  }, [tab]);
 
   let body;
   if (!loaded) body = <Skeleton rows={5} />;

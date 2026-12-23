@@ -6,6 +6,7 @@ import { barBox, findSpans, fmtTick, hasChildren, ROW_HEIGHT, stepMatch, timeWin
 import { matchLabel, revealInspector, spanCost } from '@app/views/trace-view.js';
 import { type KeyboardEvent, memo, type MouseEvent, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { ErrorState, Facts } from '../../shared/parts';
+import { follow } from './parts';
 import type { Goal, Read, Row, Stored } from './trace';
 
 const MAX_INDENT = 24;
@@ -36,7 +37,7 @@ const SpanRow = memo(function SpanRow({ row, at, win, selected, reachable, match
     >
       {/* The arrow stays at the left edge, so it can be reached at any depth and width. */}
       <span className="waterfall-label">
-        <span className="waterfall-toggle" aria-hidden="true" data-toggle={parent || undefined}>{parent && (closed ? '▸' : '▾')}</span>
+        <span className="waterfall-toggle" aria-hidden="true" data-toggle-span={parent ? row.id : undefined}>{parent && (closed ? '▸' : '▾')}</span>
         <span className={`sdot ${tone}`} aria-hidden="true" style={{ marginLeft: `min(${Math.min(row.depth, MAX_INDENT) * 16}px, 50%)` }} />
         <span className="mono waterfall-op" title={name}>{name}</span>
         {closed && parent && <span className="muted text-xs">{`+${row.end - row.index - 1}`}</span>}
@@ -100,7 +101,7 @@ function SpanList({ rows, collapsed, selected, goal, onToggle, onPick, onKey, on
   const onClick = (ev: MouseEvent) => {
     const at = ev.target as HTMLElement;
     const id = at.closest<HTMLElement>('.waterfall-row')?.dataset.spanId;
-    if (id) (at.closest('[data-toggle]') ? onToggle : onPick)(id);
+    if (id) (at.closest('[data-toggle-span]') ? onToggle : onPick)(id);
   };
   const onFocus = (ev: { target: Element }) => setHeld(Number(shown.find((row) => row.id === (ev.target as HTMLElement).dataset.spanId)?.index ?? -1));
   return (
@@ -204,12 +205,16 @@ export function Timeline({ tree, settling, read, onCollapse, onSelect, ...list }
   const matches = useMemo(() => new Set(found.map((row) => row.id)), [found]);
   const row = selected ? rows.find((r) => r.id === selected) : undefined;
   const detail = useDetail(row, settling, read);
+  const retry = detail.retry && (() => { // the button goes away
+    columns.current!.querySelector<HTMLElement>('.waterfall-row[aria-selected="true"]')?.focus({ preventScroll: true });
+    detail.retry!();
+  });
 
   const followed = useRef<Goal | null>(null);
   useLayoutEffect(() => {
     if (followed.current === goal) return;
     followed.current = goal;
-    if (goal?.details) revealInspector(columns.current);
+    if (goal?.details) follow(goal, () => { if (followed.current === goal) revealInspector(columns.current); });
   }, [goal]);
 
   const turn = (step: number) => {
@@ -242,12 +247,12 @@ export function Timeline({ tree, settling, read, onCollapse, onSelect, ...list }
             {button('Expand all', () => onCollapse(new Set()))}
           </>
         )}
-        {Number(row?.span.duration_ms || 0) > 0 && <button ref={zoom} type="button" className="btn btn-ghost btn-sm" onClick={() => setZoomed(selected)}>Zoom to span</button>}
+        {Number(row?.span.duration_ms || 0) > 0 && <button ref={zoom} type="button" className="btn btn-ghost btn-sm" data-zoom onClick={() => setZoomed(selected)}>Zoom to span</button>}
         {win.zoomed && button('Reset zoom', () => { setZoomed(''); zoom.current?.focus(); })}
       </div>
       <div ref={columns} className="trace-columns">
         <SpanList {...list} win={win} matches={matches} />
-        {row ? <Details key={row.id} row={row} detail={detail} /> : <p className="muted text-xs waterfall-hint">Select a span to see its details here.</p>}
+        {row ? <Details key={row.id} row={row} detail={{ ...detail, retry }} /> : <p className="muted text-xs waterfall-hint">Select a span to see its details here.</p>}
       </div>
     </>
   );

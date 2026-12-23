@@ -8,6 +8,7 @@ import { createElement, Fragment, type ReactNode, useEffect, useLayoutEffect, us
 import { flushSync } from 'react-dom';
 import { useFrame } from '../../shared/page';
 import { EmptyState, ErrorState } from '../../shared/parts';
+import { follow } from './parts';
 import type { Goal, Read, Row } from './trace';
 
 const LOADS = 5; // at once
@@ -30,10 +31,11 @@ export function newTalk(rows: Row[], id: string): Talk {
 const placeOf = (steps: Step[], id: string) => steps.findIndex((step) => step.id === id || step.inner.some((x) => x.id === id));
 export const hasStep = (talk: Talk, id: string) => placeOf(talk.steps, id) >= 0;
 
-// Puts a step on the page. A tool call opens with a step inside it.
-export function goToStep(talk: Talk, id: string) {
+// Puts a step on the page, and says whether it was not there. A tool call opens with a step inside it.
+export function goToStep(talk: Talk, id: string): boolean {
   const at = placeOf(talk.steps, id);
-  if (at < 0) return;
+  if (at < 0) return false;
+  const there = shownSteps(talk.steps, talk.win, talk.open).some((step: Step) => step.id === id);
   if (at < talk.win.start || at >= talk.win.end) talk.win = firstWindow(talk.steps, id);
   const step = talk.steps[at];
   if (step.id !== id) {
@@ -41,6 +43,7 @@ export function goToStep(talk: Talk, id: string) {
     if (!step.inner.slice(step.win.start, step.win.end).some((x) => x.id === id)) step.win = firstWindow(step.inner, id);
   }
   closeOverflow(talk.steps, talk.win, talk.open, step.id);
+  return !there;
 }
 
 // What the functions that both versions share make elements with.
@@ -102,11 +105,18 @@ export function Transcript({ talk, selected, goal, read, onDetails }: Props) {
   const visible = useRef(false);
   const waiting = useRef<ReturnType<typeof setTimeout>>(undefined);
 
-  // What changes above the reader does not move what they read.
+  // What changes above the reader does not move what they read. When the button that was pressed goes
+  // away, the focus goes to the first one of its step, or else to one that shows other steps.
   const change = (what?: () => void) => {
     const before = topStep(pane.current);
+    const held = document.activeElement;
+    const inside = pane.current?.contains(held) ? held!.closest('[data-step]') : undefined;
     what?.();
     flushSync(redraw);
+    if (inside !== undefined && !held!.isConnected) {
+      const near = (inside?.isConnected && inside.querySelector('button')) || pane.current?.querySelector<HTMLElement>('[data-move]');
+      if (near) near.focus({ preventScroll: true });
+    }
     if (!before?.node.isConnected) return;
     const by = before.node.getBoundingClientRect().top - before.top;
     if (Math.abs(by) > 1) window.scrollBy(0, by);
@@ -152,7 +162,8 @@ export function Transcript({ talk, selected, goal, read, onDetails }: Props) {
   useLayoutEffect(() => {
     if (!goal || followed.current === goal) return;
     followed.current = goal;
-    [...pane.current?.querySelectorAll<HTMLElement>('[data-step]') || []].find((node) => node.dataset.step === goal.id)?.scrollIntoView({ block: 'start' });
+    const step = [...pane.current?.querySelectorAll<HTMLElement>('[data-step]') || []].find((node) => node.dataset.step === goal.id);
+    follow(goal, () => { if (followed.current === goal) step?.scrollIntoView({ block: 'start' }); });
   }, [goal]);
 
   const toggle = (key: string) => change(() => {
@@ -227,6 +238,7 @@ export function Transcript({ talk, selected, goal, read, onDetails }: Props) {
       <button
         type="button"
         className="btn btn-ghost btn-sm"
+        data-move={to}
         onClick={() => change(() => {
           if (owner) owner.win = moveWindow(owner.win, steps.length, to, MAX_INNER_STEPS);
           else talk.win = moveWindow(talk.win, steps.length, to);

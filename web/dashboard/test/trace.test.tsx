@@ -46,6 +46,10 @@ const find = async (text: string) => {
   field.dispatchEvent(new Event('input', { bubbles: true }));
   await tick();
 };
+// Where scrollIntoView went.
+const went = () => (Element.prototype.scrollIntoView as any).mock.contexts.map((el: HTMLElement) => el.dataset.step || el.className) as string[];
+const twoFrames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+const focused = () => { const at = document.activeElement as HTMLElement; return [at.closest<HTMLElement>('[data-step]')?.dataset.step || '', at.dataset.spanId || at.textContent!.slice(0, 20)]; };
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 beforeEach(() => {
@@ -125,6 +129,80 @@ test('Back between steps asks for nothing, also while the trace loads', async ()
   go({});
   expect(selected()).toEqual([]);
   expect(api.get.mock.calls.length).toBe(before);
+});
+
+test('an answer and another address that come together: the address wins', async () => {
+  const slow = later();
+  await show({ [TREE]: () => slow.promise }, { params: { trace_id: 't', span_id: 'b' } });
+  await show({}, { subview: 'calls' });
+  slow.done({ roots: [node('a'), node('b')] }); // it is drawn when the trace is shown again
+  await tick();
+  await show({}, { params: { trace_id: 't', span_id: 'a' } });
+  expect(selected()).toEqual(['a']);
+});
+
+test('a held key at the end of the list, a click and leaving the trace end a move', async () => {
+  await open(['a', 'b', 'c'].map((id) => node(id)), { span_id: 'b' });
+  const written = () => ui.setTraceParams.mock.calls.length;
+  row('b')!.focus();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const down = (repeat = false) => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true, repeat }));
+  const later1 = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+  down();
+  await later1(1000);
+  down(true); // still held, and there is nothing below
+  await later1(1000);
+  expect([selected(), inAddress().span_id]).toEqual([['c'], 'b']);
+  await later1(600); // the release was missed
+  expect(inAddress().span_id).toBe('c');
+
+  row('b')!.focus();
+  down();
+  await later1(10);
+  row('a')!.click();
+  const after = written();
+  await later1(2000);
+  expect([selected(), inAddress().span_id, written()]).toEqual([['a'], 'a', after]);
+
+  row('a')!.focus();
+  down();
+  await later1(10);
+  void page.refresh(at({ params: { trace_id: 'other' } }));
+  await later1(2000);
+  expect(written()).toBe(after);
+});
+
+test('the chosen row comes to the middle, and a move by key scrolls just enough', async () => {
+  await open(Array.from({ length: 100 }, (_, i) => node(`r${i}`, i === 50 ? { duration_ms: 900 } : {})));
+  const top = () => $('.waterfall-list').scrollTop;
+  await press(button('Slowest step'));
+  expect([selected(), top()]).toEqual([['r50'], 1531]); // 50 rows of 36, less half of what else fits
+  row('r50')!.focus();
+  for (let i = 0; i < 7; i += 1) await key('ArrowDown');
+  expect(top()).toBe(1531);
+  await key('ArrowDown');
+  expect([selected(), top()]).toEqual([['r58'], 1550]);
+  for (let i = 0; i < 14; i += 1) await key('ArrowUp');
+  expect(top()).toBe(1550);
+  await key('ArrowUp');
+  expect([selected(), top()]).toEqual([['r43'], 1548]);
+  await press(row('r45')!); // it is in sight already
+  expect(top()).toBe(1548);
+});
+
+test('a taller window shows more rows, and an opened trace starts at its top', async () => {
+  let grow = () => {};
+  vi.stubGlobal('ResizeObserver', class { constructor(readonly told: () => void) {} observe() { grow = this.told; } disconnect() {} });
+  const rect = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue({ top: -100 } as DOMRect);
+  await open(Array.from({ length: 200 }, (_, i) => node(`r${i}`)));
+  rect.mockRestore();
+  expect(went().some((name) => name.includes('waterfall-panel'))).toBe(true);
+  const before = $$('.waterfall-row').length;
+  Object.defineProperty($('.waterfall-list'), 'clientHeight', { value: 1800 });
+  grow();
+  await tick();
+  expect($$('.waterfall-row').length).toBeGreaterThan(before + 20);
+  vi.unstubAllGlobals();
 });
 
 test('keys move, and only where they stop is loaded and put in the address', async () => {
@@ -220,7 +298,7 @@ test('10,000 steps are few rows, and find, collapse and keys still reach the oth
   await find('nothing like it');
   expect($('.trace-find-count').textContent).toBe('No matches');
 
-  await press(row('p900')!.querySelector('[data-toggle]')!);
+  await press(row('p900')!.querySelector('[data-toggle-span]')!);
   expect([row('p900')!.getAttribute('aria-expanded'), row('p900c4')]).toEqual(['false', undefined]);
   row('p900')!.focus(); // the chosen row is hidden, so keys act on the one with the focus
   await key('ArrowRight');
@@ -278,8 +356,11 @@ test('on a narrow page a chosen step brings its details into view', async () => 
     return { left: 0, right: 300, top: this.matches('.span-inspector') ? 2000 : 0, bottom: this.matches('.span-inspector') ? 2400 : 400 } as DOMRect;
   });
   await press(row('b')!);
-  rect.mockRestore();
   expect(seen()).toBe(1);
+  row('b')!.focus();
+  await key('ArrowUp'); // would pull the page away from the list
+  expect([selected(), seen()]).toEqual([['a'], 1]);
+  rect.mockRestore();
 });
 
 test('zoom to a step and back', async () => {
@@ -366,6 +447,67 @@ test('texts of a conversation load five at a time, for the steps on the page', a
   expect(new Set(steps()).size).toBe(20);
   await press(button('Retry'));
   expect(steps().at(-1)).toBe('s1');
+});
+
+test('Back goes to a step again after the browser has put back the old scroll position', async () => {
+  await open(talk(60).map((s) => ({ ...s, has_payload: false })), { tab: 'transcript', span_id: 's8' });
+  await press(button('Show earlier'));
+  go({ tab: 'transcript', span_id: 's59' });
+  await twoFrames();
+  const times = (id: string) => went().filter((name) => name === id).length;
+  const before = times('s8');
+  go({ tab: 'transcript', span_id: 's8' }); // its steps have to be put on the page
+  expect(times('s8')).toBe(before + 1);
+  await twoFrames();
+  expect(times('s8')).toBe(before + 2);
+  go({ tab: 'transcript', span_id: 's9' }); // it is there, so the reader finds the page as it was
+  await twoFrames();
+  expect(times('s9')).toBe(1);
+  go({ tab: 'transcript', span_id: 's40' });
+  go({ tab: 'transcript', span_id: 's8' }); // only the last one counts
+  await twoFrames();
+  expect(times('s40')).toBe(1);
+});
+
+test('the focus stays near a button that goes away', async () => {
+  const text = { span: { output_text: 'x'.repeat(7000) } };
+  for (let i = 0; i < 60; i += 1) server[`/spans/s${i}`] = i === 1 ? new Error('no text') : text;
+  await open(talk(60, { duration_ms: 5 }), { tab: 'transcript' });
+  await wait(80);
+  const use = async (what: HTMLElement) => { what.focus(); await press(what); return focused(); };
+  const inStep = (id: string, name: string) => [...step(id)!.querySelectorAll('button')].find((b) => b.textContent!.startsWith(name))!;
+  expect(await use(inStep('s0', 'Show all'))).toEqual(['s0', 'Copy text']);
+  expect(await use(inStep('s1', 'Retry'))).toEqual(['s1', 'Copy link']);
+  expect(await use(button('Latest'))).toEqual(['', 'First']);
+  expect(await use(button('First'))).toEqual(['', 'Latest']);
+  expect(await use(inStep('s2', 'Details'))).toEqual(['', 'Zoom to span']);
+  expect(selected()).toEqual(['s2']);
+  await press(button('Transcript'));
+  document.querySelector<HTMLElement>('#elsewhere')!.focus();
+  await press(button('Latest'));
+  expect(document.activeElement!.id).toBe('elsewhere'); // nobody was in the page
+
+  await press(button('Timeline'));
+  await press(row('s1')!);
+  expect(await use(button('Retry'))).toEqual(['', 's1']);
+});
+
+test('never more than 200 steps, however many calls are opened', async () => {
+  const calls = Array.from({ length: 15 }, (_, i) => node(`c${i}`, { op_name: 'execute_tool', start_ns: i * 1000 }, {
+    children: Array.from({ length: 70 }, (__, j) => node(`c${i}x${j}`, { start_ns: i * 1000 + j + 1 })),
+  }));
+  await open(calls, { tab: 'transcript' });
+  const count = () => $$('[data-step]').length;
+  const toggle = (i: number) => step(`c${i}`)!.querySelector<HTMLElement>('.step-inner button')!;
+  for (let i = 0; i < 9; i += 1) await press(toggle(i));
+  expect(count()).toBe(195);
+  await press(toggle(9));
+  expect([count(), toggle(0).textContent, Boolean(step('c9x0'))]).toEqual([195, 'Show 70 steps inside this call', true]);
+  const more = () => [...step('c9')!.querySelectorAll<HTMLElement>('.step-inner button')].find((b) => b.textContent === 'Show more')!;
+  await press(more());
+  expect([count() <= 200, Boolean(step('c9x25')), step('c1x0')]).toEqual([true, true, undefined]);
+  go({ tab: 'transcript', span_id: 'c12x3' });
+  expect([count() <= 200, Boolean(step('c12x3'))]).toEqual([true, true]);
 });
 
 test('the steps of a long conversation come part by part', async () => {
