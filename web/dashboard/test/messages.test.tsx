@@ -325,6 +325,24 @@ test('a search that fails keeps the messages it chose from', async () => {
   expect([rows(), Boolean($('.error-state'))]).toEqual([[], true]);
 });
 
+test('the recipients of another project are not offered', async () => {
+  const names = () => $$('.msg-rail-btn').map((b) => b.dataset.target);
+  await show(answer([], [agent('ann')]), { repo: 'org/one' });
+  await show(answer([], null));
+  expect(names()).toEqual(['*', 'ann']);
+  const next = later();
+  api.batch.mockReturnValueOnce(next.promise);
+  const refreshed = page.refresh(at({ repo: 'org/two' }));
+  expect(names()).toEqual(['*']);
+  next.done(answer([], null));
+  await refreshed;
+  expect(names()).toEqual(['*']);
+  await show(answer([], [agent('bob')]));
+  api.batch.mockRejectedValueOnce(new Error('offline'));
+  await page.refresh(at({ repo: 'org/three' }));
+  expect(names()).toEqual(['*']);
+});
+
 test('a late answer for the filters before is ignored', async () => {
   const slow = later();
   api.batch.mockReturnValueOnce(slow.promise);

@@ -5,7 +5,7 @@ import {
   ackAgent, BODY_PREVIEW_MAX, buildAgentsPath, buildMessagesPath, deliveryOf, matchesActiveScopeFilters, matchesSearch, PAGE_SIZE,
 } from '@app/views/message-rules.js';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { definePage, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';
+import { definePage, type Frame, type Loaded, type Loading, type PageProps, useFrame } from '../shared/page';
 import { EmptyState, ErrorState, RefLink, ShowMore, Skeleton, TableArea, TextFilter } from '../shared/parts';
 import { type Agent, Composer, type ComposerHandle } from './messages/composer';
 
@@ -53,10 +53,12 @@ function follow(frame: Frame) {
 
 const keyOf = (frame: Frame): string => buildMessagesPath(frame, filters);
 const withoutSearch = (path: string) => path.replace(/&q=[^&]*/, '');
+// A button for an agent also fills in its project, so the agents of another project are not offered.
+const agentsOf = (loaded: Loaded<Feed> | null, { state: { repo } }: Frame) => (loaded?.frame.state.repo === repo ? loaded.data.agents : []);
 
 async function load(frame: Frame, { signal, shown }: Loading<Feed>): Promise<Feed> {
   const path = keyOf(frame);
-  const agents = shown?.data.agents || [];
+  const agents = agentsOf(shown, frame);
   // For when the messages cannot be read. The page searches in these by itself.
   const kept = shown && withoutSearch(shown.key) === withoutSearch(path) ? shown.data.messages : null;
   try {
@@ -143,7 +145,7 @@ function Row({ message: m, reply, ack, thread }: { message: Message; reply: () =
 function MessagesPage({ loaded, failure }: PageProps<Feed>) {
   const frame = useFrame();
   const { ui, state } = frame;
-  const { messages = null, agents = [], error = '' } = loaded?.data || {};
+  const { messages = null, error = '' } = loaded?.data || {};
   const [limit, setLimit] = useState(PAGE_SIZE);
   const composer = useRef<ComposerHandle>(null);
   const here = useRef(true);
@@ -221,7 +223,7 @@ function MessagesPage({ loaded, failure }: PageProps<Feed>) {
 
   return (
     <section id="messagesPanel" className="messages-view" data-view="messages">
-      <Composer ref={composer} agents={agents} link={link} onSent={everything} />
+      <Composer ref={composer} agents={agentsOf(loaded, frame)} link={link} onSent={everything} />
       <div className="panel-card">
         <div className="panel-head">
           <h2 className="panel-title">Message Feed</h2>
