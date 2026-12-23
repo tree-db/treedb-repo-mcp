@@ -3,8 +3,11 @@ package store_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"treedb.dev/collections"
@@ -559,5 +562,92 @@ func TestStore_ColumnHygiene_ReclaimsOutOfBandHNSWGenerationsPinnedByPreparedCac
 	}
 	if didWork {
 		t.Fatalf("expected MaintainColumnHygieneIfNeeded didWork=false on clean store")
+	}
+}
+
+func TestStore_RebuildVectorIndexesContext_IsolatesOpportunisticSoftBudgetErrorsFromRequestedSync(t *testing.T) {
+	ctx := context.Background()
+	st := openColumnHygieneTestStore(t)
+
+	// Push total DB .tca segment files past DefaultColumnAssetSegmentsSoftBudget (56)
+	// across GHItems and GHComments so RepoChunks sync pulls GHItems in as an
+	// opportunistic softBudgetOnly collection.
+	for step := 0; step < 30; step++ {
+		itemID := fmt.Sprintf("issue:%d#0", step+1)
+		cmID := fmt.Sprintf("cm:%d#0", step+1)
+		body := fmt.Sprintf("Soft budget isolation seed step %d", step+1)
+		vecs, err := st.EmbedTexts(ctx, [][]byte{[]byte(body)})
+		if err != nil {
+			t.Fatalf("seed step %d EmbedTexts: %v", step, err)
+		}
+		if err := st.InsertBatchWithVectors(st.GHItems, [][]byte{[]byte(itemID)}, [][]byte{makeHygieneGHItemDoc(t, itemID, step+1, "Issue", body)}, vecs); err != nil {
+			t.Fatalf("seed step %d GHItems: %v", step, err)
+		}
+		if err := st.InsertBatchWithVectors(st.GHComments, [][]byte{[]byte(cmID)}, [][]byte{makeHygieneGHCommentDoc(t, cmID, step+1, body)}, vecs); err != nil {
+			t.Fatalf("seed step %d GHComments: %v", step, err)
+		}
+	}
+	if err := st.Manager().FlushAll(); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+
+	// Inject a foreign file inside gh_items's column_assets segments directory so
+	// ColumnAssetGC on GHItems fails closed with ErrColumnAssetReachabilityIncomplete.
+	ghSegDir := filepath.Join(st.Config().DBDir(), "column_assets", store.ColGHItems, "column-assets", "assets", "segments")
+	if err := os.MkdirAll(ghSegDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", ghSegDir, err)
+	}
+	foreignPath := filepath.Join(ghSegDir, "foreign-unreferenced.tca")
+	if err := os.WriteFile(foreignPath, []byte("foreign-payload"), 0o644); err != nil {
+		t.Fatalf("WriteFile(%s): %v", foreignPath, err)
+	}
+
+	segsBefore, err := store.CountDBColumnAssetSegmentFilesContext(ctx, st.Config().DBDir())
+	if err != nil {
+		t.Fatalf("CountDBColumnAssetSegmentFilesContext: %v", err)
+	}
+	if segsBefore <= store.DefaultColumnAssetSegmentsSoftBudget {
+		t.Fatalf("expected segsBefore > %d, got %d", store.DefaultColumnAssetSegmentsSoftBudget, segsBefore)
+	}
+
+	// Insert RepoChunks documents and run an explicit RepoChunks sync: the
+	// unrequested GHItems soft-budget GC error must NOT fail the RepoChunks sync,
+	// and RepoChunks must build its base vector graph cleanly.
+	ids := make([][]byte, 16)
+	docs := make([][]byte, 16)
+	texts := make([][]byte, 16)
+	for i := 0; i < 16; i++ {
+		p := fmt.Sprintf("pkg/iso_%02d.go", i)
+		id := fmt.Sprintf("%s#0", store.EncodeParentID(p))
+		body := fmt.Sprintf("package iso\nfunc Isolated%02d() int { return %d }\n", i, i)
+		ids[i] = []byte(id)
+		docs[i] = makeHygieneRepoChunkDoc(t, id, p, body)
+		texts[i] = []byte(body)
+	}
+	vecs, err := st.EmbedTexts(ctx, texts)
+	if err != nil {
+		t.Fatalf("EmbedTexts: %v", err)
+	}
+	if err := st.InsertBatchWithVectors(st.RepoChunks, ids, docs, vecs); err != nil {
+		t.Fatalf("InsertBatchWithVectors: %v", err)
+	}
+
+	var logged []string
+	if err := st.RebuildVectorIndexesContextWithLogf(ctx, func(format string, args ...any) {
+		logged = append(logged, fmt.Sprintf(format, args...))
+	}, st.RepoChunks); err != nil {
+		t.Fatalf("expected requested RepoChunks sync to isolate softBudgetOnly GHItems error, got: %v", err)
+	}
+	vs, err := st.RepoChunks.VectorIndexStatus(store.VectorIndexName)
+	if err != nil || vs.BaseGraphGeneration == 0 {
+		t.Fatalf("expected RepoChunks BaseGraphGeneration > 0, got gen=%d err=%v", vs.BaseGraphGeneration, err)
+	}
+	if !strings.Contains(strings.Join(logged, "\n"), "soft_budget_gc_err") {
+		t.Fatalf("expected soft_budget_gc_err diagnostic log when softBudgetOnly collection failed GC, got %v", logged)
+	}
+
+	// Direct caller-requested maintenance on GHItems must still fail closed.
+	if err := st.RebuildVectorIndexesContext(ctx, st.GHItems); !errors.Is(err, collections.ErrColumnAssetReachabilityIncomplete) {
+		t.Fatalf("expected direct RebuildVectorIndexesContext(GHItems) to fail closed with ErrColumnAssetReachabilityIncomplete, got %v", err)
 	}
 }

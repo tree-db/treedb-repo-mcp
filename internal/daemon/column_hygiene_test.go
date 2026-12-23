@@ -225,3 +225,90 @@ func TestMultiDaemon_MaintainFleetColumnHygiene_HealsRepoAndGlobalMemoryBeforeHy
 	}
 	md.maintainFleetColumnHygiene(ctx)
 }
+
+func TestMultiDaemon_TryAcquireMaintainSlot_NonBlockingWhenBusy(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	initTestGitRepo(t, repoDir, map[string]string{
+		"pkg/busy.go": "package pkg\nfunc Busy() int { return 1 }\n",
+	})
+
+	noGH := true
+	noWatch := true
+	embCfg := config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 32,
+	}
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:     "org/busy",
+		ControlDBDir:    filepath.Join(tmp, "control-db"),
+		DisableTracesDB: true,
+		Defaults: config.RepoSettings{
+			DisableGitHub: &noGH,
+			DisableWatch:  &noWatch,
+			Embedding:     &embCfg,
+		},
+		Repos: []config.RepoEntry{{
+			Name:    "org/busy",
+			Path:    repoDir,
+			DataDir: filepath.Join(tmp, "data", "busy-db"),
+			Pinned:  true,
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatalf("ResolveRepoConfigs: %v", err)
+	}
+	md, err := NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	mr, err := md.GetRepo("org/busy")
+	if err != nil {
+		t.Fatalf("GetRepo: %v", err)
+	}
+	if _, err := mr.Daemon.TriggerSync(ctx, true, false, false); err != nil {
+		t.Fatalf("TriggerSync: %v", err)
+	}
+
+	// Induce column hygiene debt on org/busy, then hold the shared fleet
+	// maintenance semaphore token; maintainFleetColumnHygiene must skip
+	// immediately without blocking while notifyAndPruneLeasesOnce remains fast.
+	st := mr.ActiveStore()
+	warmStoreRepoChunksPreparedSearch(t, st, "func Busy")
+	if _, err := st.RepoChunks.RebuildVectorIndex(store.VectorIndexName); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	if !st.NeedsColumnHygiene(ctx) {
+		t.Fatalf("expected NeedsColumnHygiene=true before busy sweep")
+	}
+
+	releaseSem, ok := mr.Daemon.acquireMaintainSlot(ctx)
+	if !ok {
+		t.Fatalf("acquireMaintainSlot failed")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		md.maintainFleetColumnHygiene(ctx)
+		md.notifyAndPruneLeasesOnce(ctx)
+	}()
+	<-done
+	releaseSem()
+
+	// Debt was deferred while the token was held, and heals as soon as the token frees.
+	if !st.NeedsColumnHygiene(ctx) {
+		t.Fatalf("expected NeedsColumnHygiene to remain true when maintainSem was busy")
+	}
+	md.maintainFleetColumnHygiene(ctx)
+	if st.NeedsColumnHygiene(ctx) {
+		t.Fatalf("expected NeedsColumnHygiene=false once maintainSem freed")
+	}
+}
