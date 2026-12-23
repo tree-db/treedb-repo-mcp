@@ -85,21 +85,22 @@ type retryTimerEntry struct {
 // Manager orchestrates bounded concurrent PR auto-review workers backed by Store,
 // safe PR-ref fetching, sandboxed CLI MCP execution, and GitHub posting.
 type Manager struct {
-	store                 *Store
-	cfg                   config.AutoReviewConfig
-	mcpBaseURL            string
-	repoDirResolver       RepoDirResolver
-	staticAnalyzers       *AnalyzerRegistry
-	runner                Runner
-	poster                Poster
-	remediationDispatcher RemediationDispatcher
-	remediationRecipient  string
-	logf                  func(string, ...any)
-	maxConcurrency        int
-	timeout               time.Duration
-	retryBackoffFn        func(attempt int, err error) time.Duration // optional override for tests
-	retryQueueFullWait    time.Duration                              // optional override for tests
-	maxRetryTimers        int                                        // optional override for tests
+	store                        *Store
+	cfg                          config.AutoReviewConfig
+	mcpBaseURL                   string
+	repoDirResolver              RepoDirResolver
+	staticAnalyzers              *AnalyzerRegistry
+	runner                       Runner
+	poster                       Poster
+	remediationDispatcher        RemediationDispatcher
+	remediationRecipient         string
+	logf                         func(string, ...any)
+	maxConcurrency               int
+	timeout                      time.Duration
+	retryBackoffFn               func(attempt int, err error) time.Duration // optional override for tests
+	retryQueueFullWait           time.Duration                              // optional override for tests
+	maxRetryTimers               int                                        // optional override for tests
+	retryRefillAfterScheduleHook func(unscheduled int)                      // optional interleaving hook for tests
 
 	queue  chan PRCandidate
 	stopCh chan struct{}
@@ -119,6 +120,7 @@ type Manager struct {
 	retryOverflowPending bool
 	retryOverflowGen     uint64
 	retryRefilling       bool
+	retryRefillRequested bool
 	wg                   sync.WaitGroup
 }
 
@@ -777,14 +779,16 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	// for an existing review marker BEFORE claiming the head in Store so transient
 	// GitHub/identity lookup errors (e.g. 502 on GET /user) never poison the head.
 	if mode == config.AutoReviewModeComment && !isExistingStaleRunning {
+		preflightSeq := m.currentRetryTimerSeq()
 		posted, pErr := m.poster.HasPostedReview(ctx, normRepo, cand.PRNumber, headNorm)
 		if pErr != nil {
 			if ctx.Err() == nil {
 				if IsRetryableInfraError(pErr) {
 					m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, pErr)
 				} else if isDueRetryableExisting {
-					_, _, _ = advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, pErr.Error())
-					m.cancelRetryTimer(recKey)
+					if _, matched, uErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, pErr.Error()); uErr == nil && matched {
+						m.cancelRetryTimerMaxSeq(recKey, preflightSeq)
+					}
 				}
 			}
 			return ReviewRecord{}, pErr
@@ -867,6 +871,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	retryCand.preClaimRetries = 0
 
 	if preAlreadyPosted {
+		preMarkSeq := m.currentRetryTimerSeq()
 		rec, mErr := m.store.MarkResult(recID, ResultUpdate{
 			Status:     StatusSkippedAlreadyPosted,
 			Mode:       mode,
@@ -875,7 +880,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 			DurationMs: time.Since(start).Milliseconds(),
 		})
 		if mErr == nil {
-			m.cancelRetryTimer(recID)
+			m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
 		}
 		return rec, mErr
 	}
@@ -923,6 +928,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 			retryCount++
 			retryAt, retryAfter = m.computeNextRetryDeadline(retryCount, stepErr)
 		}
+		preMarkSeq := m.currentRetryTimerSeq()
 		rec, mErr := m.store.MarkResult(recID, ResultUpdate{
 			Status:          StatusFailed,
 			Mode:            mode,
@@ -954,7 +960,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		if rec.RetryAfter > 0 && rec.RetryCount <= maxInfraRetries {
 			m.scheduleRetry(retryCand, rec, retryAt, maxInfraRetries)
 		} else {
-			m.cancelRetryTimer(recID)
+			m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
 		}
 		return rec, stepErr
 	}
@@ -995,6 +1001,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 				m.log("autoreview: PR ref lag for %s#%d@%s (retry %d/%d scheduled): %v", normRepo, cand.PRNumber, shortSHA(headNorm), retryCount, maxHeadSHAMismatchRetries, err)
 				return rec, err
 			}
+			preMarkSeq := m.currentRetryTimerSeq()
 			rec, mErr := m.store.MarkResult(recID, ResultUpdate{
 				Status:     StatusSkipped,
 				Mode:       mode,
@@ -1006,7 +1013,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 			if mErr != nil {
 				return outcome.Record, errors.Join(err, mErr)
 			}
-			m.cancelRetryTimer(recID)
+			m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
 			return rec, err
 		}
 		return handleStepErr(err, ReviewOutput{}, nil, "")
@@ -1191,6 +1198,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	}
 
 	stopHeartbeat()
+	preMarkSeq := m.currentRetryTimerSeq()
 	rec, err := m.store.MarkResult(recID, ResultUpdate{
 		Status:          status,
 		Mode:            mode,
@@ -1220,7 +1228,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	if err != nil {
 		return rec, err
 	}
-	m.cancelRetryTimer(recID)
+	m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
 	return rec, nil
 }
 
@@ -1293,8 +1301,19 @@ func (m *Manager) cancelRetryTimers() {
 	m.mu.Unlock()
 }
 
+func (m *Manager) currentRetryTimerSeq() uint64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	seq := m.retryTimerSeq
+	m.mu.Unlock()
+	return seq
+}
+
 func (m *Manager) cancelRetryTimersLocked() {
 	m.retryOverflowPending = false
+	m.retryRefillRequested = false
 	for id, entry := range m.retryTimers {
 		if entry != nil && entry.timer != nil && entry.timer.Stop() {
 			m.wg.Done()
@@ -1304,12 +1323,16 @@ func (m *Manager) cancelRetryTimersLocked() {
 }
 
 func (m *Manager) cancelRetryTimer(recID string) {
+	m.cancelRetryTimerMaxSeq(recID, ^uint64(0))
+}
+
+func (m *Manager) cancelRetryTimerMaxSeq(recID string, maxSeq uint64) {
 	if m == nil || recID == "" {
 		return
 	}
 	removed := false
 	m.mu.Lock()
-	if entry, ok := m.retryTimers[recID]; ok {
+	if entry, ok := m.retryTimers[recID]; ok && (entry == nil || entry.seq <= maxSeq) {
 		if entry != nil && entry.timer != nil && entry.timer.Stop() {
 			m.wg.Done()
 		}
@@ -1343,20 +1366,16 @@ func (m *Manager) ensureRetryTimerForRecord(cand PRCandidate, normRepo, baseNorm
 	if m == nil || rec.ID == "" || rec.RetryAfter <= 0 || rec.RetryCount > maxInfraRetries {
 		return
 	}
-	m.mu.Lock()
-	_, armed := m.retryTimers[rec.ID]
-	canSchedule := m.started && !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil)
-	m.mu.Unlock()
-	if armed || !canSchedule {
-		return
-	}
 	retryCand := cand
 	retryCand.Repo = normRepo
 	retryCand.BaseSHA = baseNorm
 	retryCand.HeadSHA = headNorm
 	retryCand.ForceRetryFailed = false
 	fireAt := time.Unix(rec.RetryAfter, 0).Add(10 * time.Millisecond)
-	m.scheduleRetry(retryCand, rec, fireAt, maxInfraRetries)
+	if delay, inserted, _ := m.scheduleRetryAt(retryCand, rec.ID, rec.HeadSHA, fireAt, 0, false, false); inserted {
+		m.log("autoreview: scheduled retry %d/%d for %s#%d@%s in %s",
+			rec.RetryCount, maxInfraRetries, retryCand.Repo, retryCand.PRNumber, shortSHA(rec.HeadSHA), delay.Round(time.Millisecond))
+	}
 }
 
 func (m *Manager) rearmPreClaimRetry(
@@ -1386,6 +1405,7 @@ func (m *Manager) rearmPreClaimRetry(
 			nextCount++
 			retryAt, retryAfter = m.computeNextRetryDeadline(nextCount, preErr)
 		}
+		preAdvanceSeq := m.currentRetryTimerSeq()
 		updated, matched, uErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, nextCount, retryAfter, preErr.Error())
 		if uErr == nil {
 			if !matched {
@@ -1394,7 +1414,7 @@ func (m *Manager) rearmPreClaimRetry(
 			if updated.RetryAfter > 0 && updated.RetryCount <= maxInfraRetries {
 				m.scheduleRetry(retryCand, updated, retryAt, maxInfraRetries)
 			} else {
-				m.cancelRetryTimer(recKey)
+				m.cancelRetryTimerMaxSeq(recKey, preAdvanceSeq)
 			}
 			return
 		}
@@ -1411,7 +1431,7 @@ func (m *Manager) rearmPreClaimRetry(
 	if !hasExistingRecord && cand.preClaimRetries < maxInfraRetries {
 		retryCand.preClaimRetries = cand.preClaimRetries + 1
 		retryAt, _ := m.computeNextRetryDeadline(retryCand.preClaimRetries, preErr)
-		if delay, ok := m.scheduleRetryAt(retryCand, recKey, headNorm, retryAt, 0, true); ok {
+		if delay, inserted, _ := m.scheduleRetryAt(retryCand, recKey, headNorm, retryAt, 0, true, true); inserted {
 			m.log("autoreview: scheduled pre-claim retry %d/%d for %s#%d@%s in %s: %v",
 				retryCand.preClaimRetries, maxInfraRetries, normRepo, cand.PRNumber, shortSHA(headNorm), delay.Round(time.Millisecond), preErr)
 		}
@@ -1497,15 +1517,15 @@ func (m *Manager) scheduleRetry(cand PRCandidate, rec ReviewRecord, fireAt time.
 	if m == nil || rec.ID == "" || rec.RetryAfter <= 0 || rec.RetryCount > maxInfraRetries {
 		return
 	}
-	if delay, ok := m.scheduleRetryAt(cand, rec.ID, rec.HeadSHA, fireAt, 0, false); ok {
+	if delay, inserted, _ := m.scheduleRetryAt(cand, rec.ID, rec.HeadSHA, fireAt, 0, false, true); inserted {
 		m.log("autoreview: scheduled retry %d/%d for %s#%d@%s in %s",
 			rec.RetryCount, maxTries, cand.Repo, cand.PRNumber, shortSHA(rec.HeadSHA), delay.Round(time.Millisecond))
 	}
 }
 
-func (m *Manager) scheduleRetryAt(cand PRCandidate, recID, expectedHeadSHA string, fireAt time.Time, queueFullAttempt int, allowUnclaimed bool) (time.Duration, bool) {
+func (m *Manager) scheduleRetryAt(cand PRCandidate, recID, expectedHeadSHA string, fireAt time.Time, queueFullAttempt int, allowUnclaimed, replaceExisting bool) (time.Duration, bool, bool) {
 	if m == nil || recID == "" || expectedHeadSHA == "" {
-		return 0, false
+		return 0, false, false
 	}
 	now := m.store.now()
 	delay := fireAt.Sub(now)
@@ -1521,20 +1541,28 @@ func (m *Manager) scheduleRetryAt(cand PRCandidate, recID, expectedHeadSHA strin
 	m.mu.Lock()
 	if !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 		m.mu.Unlock()
-		return 0, false
+		return 0, false, false
 	}
-	m.retryScheduleCalls++
 	if prev, exists := m.retryTimers[recID]; exists {
+		if !replaceExisting {
+			m.mu.Unlock()
+			return 0, false, true
+		}
+		m.retryScheduleCalls++
 		if prev != nil && prev.timer != nil && prev.timer.Stop() {
 			m.wg.Done()
 		}
 		delete(m.retryTimers, recID)
 	} else if len(m.retryTimers) >= limit {
+		m.retryScheduleCalls++
 		var (
 			victimID    string
 			victimEntry *retryTimerEntry
 		)
 		for id, entry := range m.retryTimers {
+			if entry == nil || entry.allowUnclaimed {
+				continue
+			}
 			if victimEntry == nil || entry.fireAt.After(victimEntry.fireAt) || (entry.fireAt.Equal(victimEntry.fireAt) && entry.seq > victimEntry.seq) {
 				victimID = id
 				victimEntry = entry
@@ -1544,13 +1572,13 @@ func (m *Manager) scheduleRetryAt(cand PRCandidate, recID, expectedHeadSHA strin
 			m.retryOverflowPending = true
 			m.retryOverflowGen++
 		}
-		if victimEntry == nil || !fireAt.Before(victimEntry.fireAt) {
+		if victimEntry == nil || (!allowUnclaimed && !fireAt.Before(victimEntry.fireAt)) {
 			deferredAt = !allowUnclaimed
 			m.mu.Unlock()
 			if deferredAt {
 				m.log("autoreview: retry timer cap (%d) reached; deferred %s to persisted overflow recovery", limit, recID)
 			}
-			return delay, false
+			return delay, false, false
 		}
 		if victimID != "" {
 			if victimEntry.timer != nil && victimEntry.timer.Stop() {
@@ -1563,6 +1591,8 @@ func (m *Manager) scheduleRetryAt(cand PRCandidate, recID, expectedHeadSHA strin
 			delete(m.retryTimers, victimID)
 			evictedID = victimID
 		}
+	} else {
+		m.retryScheduleCalls++
 	}
 
 	m.retryTimerSeq++
@@ -1583,7 +1613,7 @@ func (m *Manager) scheduleRetryAt(cand PRCandidate, recID, expectedHeadSHA strin
 	if evictedID != "" {
 		m.log("autoreview: retry timer cap (%d) reached; moved %s to persisted overflow recovery", limit, evictedID)
 	}
-	return delay, true
+	return delay, true, true
 }
 
 func (m *Manager) refillRetryTimersFromStore() {
@@ -1593,25 +1623,39 @@ func (m *Manager) refillRetryTimersFromStore() {
 	limit := m.effectiveMaxRetryTimers()
 
 	m.mu.Lock()
-	if m.retryRefilling || !m.retryOverflowPending || !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) || len(m.retryTimers) >= limit {
+	if !m.retryOverflowPending || !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		m.mu.Unlock()
+		return
+	}
+	if m.retryRefilling {
+		m.retryRefillRequested = true
+		m.mu.Unlock()
+		return
+	}
+	if len(m.retryTimers) >= limit {
 		m.mu.Unlock()
 		return
 	}
 	m.retryRefilling = true
+	m.retryRefillRequested = false
 	m.mu.Unlock()
 
-	defer func() {
+	finishRefill := func() {
 		m.mu.Lock()
 		m.retryRefilling = false
+		m.retryRefillRequested = false
 		m.mu.Unlock()
-	}()
+	}
 
 	for {
 		m.mu.Lock()
 		if !m.retryOverflowPending || !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) || len(m.retryTimers) >= limit {
+			m.retryRefilling = false
+			m.retryRefillRequested = false
 			m.mu.Unlock()
 			return
 		}
+		m.retryRefillRequested = false
 		gen := m.retryOverflowGen
 		m.mu.Unlock()
 
@@ -1620,12 +1664,15 @@ func (m *Manager) refillRetryTimersFromStore() {
 			if !errors.Is(err, ErrStoreClosed) {
 				m.log("autoreview: overflow retry timer scan failed: %v", err)
 			}
+			finishRefill()
 			return
 		}
 
 		now := m.store.now()
 		m.mu.Lock()
 		if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+			m.retryRefilling = false
+			m.retryRefillRequested = false
 			m.mu.Unlock()
 			return
 		}
@@ -1634,7 +1681,15 @@ func (m *Manager) refillRetryTimersFromStore() {
 			if rec.Status != StatusFailed || rec.StaleReclaimed || rec.RetryAfter <= 0 || rec.RetryCount > maxInfraRetries {
 				continue
 			}
-			if NormalizeRepoPattern(rec.Repo) == "" || rec.PRNumber <= 0 || !IsValidCommitSHA(rec.HeadSHA) || !IsValidCommitSHA(rec.BaseSHA) {
+			normRepo := NormalizeRepoPattern(rec.Repo)
+			if strings.TrimSpace(rec.ID) == "" || normRepo == "" || rec.PRNumber <= 0 || !IsValidCommitSHA(rec.HeadSHA) || !IsValidCommitSHA(rec.BaseSHA) {
+				continue
+			}
+			if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&
+				!MatchAllowlist(normRepo, m.cfg.Allowlist, m.cfg.Denylist) {
+				continue
+			}
+			if m.cfg.EffectiveSkipBots() && strings.HasSuffix(strings.ToLower(strings.TrimSpace(rec.PRAuthor)), "[bot]") {
 				continue
 			}
 			if _, armed := m.retryTimers[rec.ID]; armed {
@@ -1661,6 +1716,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 			stopped := m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
 			m.mu.Unlock()
 			if stopped {
+				finishRefill()
 				return
 			}
 			if full {
@@ -1671,33 +1727,52 @@ func (m *Manager) refillRetryTimersFromStore() {
 			if fireAt.Before(now) {
 				fireAt = now
 			}
+			normRepo := NormalizeRepoPattern(rec.Repo)
 			cand := PRCandidate{
-				Repo:     rec.Repo,
+				Repo:     normRepo,
 				PRNumber: rec.PRNumber,
 				BaseSHA:  rec.BaseSHA,
 				HeadSHA:  rec.HeadSHA,
 				PRTitle:  rec.PRTitle,
 				PRAuthor: rec.PRAuthor,
 				PRURL:    rec.PRURL,
-				Force:    true,
+				IsBot:    strings.HasSuffix(strings.ToLower(strings.TrimSpace(rec.PRAuthor)), "[bot]"),
 			}
-			if _, ok := m.scheduleRetryAt(cand, rec.ID, rec.HeadSHA, fireAt, 0, false); !ok {
+			if _, _, armed := m.scheduleRetryAt(cand, rec.ID, rec.HeadSHA, fireAt, 0, false, false); !armed {
 				unscheduled++
 			}
 		}
 
+		if m.retryRefillAfterScheduleHook != nil {
+			m.retryRefillAfterScheduleHook(unscheduled)
+		}
+
 		m.mu.Lock()
-		if unscheduled == 0 && m.retryOverflowGen == gen {
+		stopped := !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
+		if stopped {
+			m.retryRefilling = false
+			m.retryRefillRequested = false
+			m.mu.Unlock()
+			return
+		}
+		hasPending := unscheduled > 0 || m.retryOverflowGen != gen || m.retryRefillRequested
+		if !hasPending {
 			m.retryOverflowPending = false
+			m.retryRefilling = false
+			m.retryRefillRequested = false
 			m.mu.Unlock()
 			return
 		}
-		if len(m.retryTimers) >= limit || m.retryOverflowGen == gen {
-			m.retryOverflowPending = unscheduled > 0 || m.retryOverflowGen != gen
+		m.retryOverflowPending = true
+		if len(m.retryTimers) < limit && hasPending {
+			m.retryRefillRequested = false
 			m.mu.Unlock()
-			return
+			continue
 		}
+		m.retryRefilling = false
+		m.retryRefillRequested = false
 		m.mu.Unlock()
+		return
 	}
 }
 
@@ -1736,7 +1811,7 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 		if subRes == SubmitQueueFull {
 			wait := m.effectiveRetryQueueFullWait(queueFullAttempt)
 			nextAttempt := min(queueFullAttempt+1, 32)
-			m.scheduleRetryAt(cand, recID, expectedHeadSHA, m.store.now().Add(wait), nextAttempt, true)
+			m.scheduleRetryAt(cand, recID, expectedHeadSHA, m.store.now().Add(wait), nextAttempt, true, true)
 			return
 		}
 		m.refillRetryTimersFromStore()
@@ -1757,7 +1832,7 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 		if !nextAt.After(now) {
 			nextAt = now.Add(10 * time.Millisecond)
 		}
-		m.scheduleRetryAt(cand, recID, expectedHeadSHA, nextAt, queueFullAttempt, false)
+		m.scheduleRetryAt(cand, recID, expectedHeadSHA, nextAt, queueFullAttempt, false, true)
 		m.refillRetryTimersFromStore()
 		return
 	}
@@ -1776,7 +1851,7 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 	if subRes == SubmitQueueFull {
 		wait := m.effectiveRetryQueueFullWait(queueFullAttempt)
 		nextAttempt := min(queueFullAttempt+1, 32)
-		m.scheduleRetryAt(cand, recID, expectedHeadSHA, m.store.now().Add(wait), nextAttempt, false)
+		m.scheduleRetryAt(cand, recID, expectedHeadSHA, m.store.now().Add(wait), nextAttempt, false, true)
 		return
 	}
 	m.refillRetryTimersFromStore()

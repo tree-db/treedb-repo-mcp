@@ -599,13 +599,17 @@ func runPiFollowUpRounds(
 				cleanupBak()
 				return ReviewOutput{}, ctx.Err()
 			}
-			if isRefusal {
+			if isRefusal && confirmedFailureErr == nil {
 				if r.Logf != nil {
 					r.Logf("autoreview: pi follow-up round %d (%s) hit content/safety policy refusal after %d attempt(s); keeping %d accumulated finding(s): %v",
 						round, stage, attempt+1, len(out.Findings), roundPiErr)
 				}
 				stopFollowUps = true
 				break
+			}
+			if confirmedFailureErr != nil {
+				cleanupBak()
+				return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, confirmedFailureErr)
 			}
 			cleanupBak()
 			return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, roundPiErr)

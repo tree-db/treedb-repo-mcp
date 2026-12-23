@@ -2286,5 +2286,45 @@ fi
 		if len(longOut.Findings) != 1 || longOut.Findings[0].Title != "Long refusal kept" {
 			t.Fatalf("expected preserved finding on >300B refusal, got %+v", longOut.Findings)
 		}
+
+		// Confirmed MCP outage on attempt 1 followed by provider content-policy refusal
+		// on retry attempt 2 MUST still fail with ErrRetryableRunner (never mask outage).
+		cntOutageThenRefusal := filepath.Join(sub, "calls-outage-refusal.txt")
+		fakeOutageThenRefusal := filepath.Join(sub, "fake-pi-outage-then-refusal")
+		outageRefusalScript := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+case "$n" in
+  1)
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"high\",\"title\":\"Bug\",\"body\":\"desc\"}]}"}]}}'
+    ;;
+  2)
+    echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__get_file_context"}'
+    echo '{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"HTTP 503 Service Unavailable"}]}}'
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true}"}]}}'
+    ;;
+  3)
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"Codex error: This content was flagged for possible cybersecurity risk."}}'
+    exit 1
+    ;;
+esac
+`, cntOutageThenRefusal, cntOutageThenRefusal, cntOutageThenRefusal)
+		if err := os.WriteFile(fakeOutageThenRefusal, []byte(outageRefusalScript), 0o755); err != nil {
+			t.Fatalf("write fakeOutageThenRefusal: %v", err)
+		}
+		rOutageRefusal := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakeOutageThenRefusal,
+			MaxFollowupRounds:  1,
+			RealHome:           realHome,
+			Timeout:            5 * time.Second,
+			followUpRetryDelay: -1,
+		}
+		if _, err := rOutageRefusal.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 1098}); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected confirmed MCP outage followed by refusal retry to fail with ErrRetryableRunner, got: %v", err)
+		}
 	})
 }
