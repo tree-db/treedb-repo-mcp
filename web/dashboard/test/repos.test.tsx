@@ -585,6 +585,12 @@ test('a review is asked for the project that is open, unless something else was 
   expect(await to('org/b')).toBe('org/a');
   await submit('#triggerReviewForm');
   expect([api.post.mock.calls.at(-1)![1], valueOf('#triggerReviewRepo')]).toEqual([{ repo: 'org/a', pr: 7 }, 'org/b']);
+  // The same after a review was sent.
+  write('#triggerReviewPR', '8');
+  expect(await to('org/a')).toBe('org/b');
+  await submit('#triggerReviewForm');
+  expect([api.post.mock.calls.at(-1)![1], valueOf('#triggerReviewRepo')]).toEqual([{ repo: 'org/b', pr: 8 }, 'org/a']);
+  expect(await to('org/b')).toBe('org/b');
   write('#triggerReviewRepo', 'org/other');
   expect(await to('org/a')).toBe('org/other');
 });
