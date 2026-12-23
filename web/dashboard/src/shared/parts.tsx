@@ -1,6 +1,6 @@
 // Parts that every page is made of. They look like those of the older pages, whose styles they use.
-import { fmtLocalTime, relTime } from '@app/components.js';
-import { type ComponentProps, type MouseEvent, type ReactNode, useEffect, useLayoutEffect, useRef } from 'react';
+import { fmtLocalTime, githubRef, relTime } from '@app/components.js';
+import { type ComponentProps, type MouseEvent, type ReactNode, useLayoutEffect, useRef } from 'react';
 import { type Place, useFrame } from './page';
 
 // A link inside the dashboard. It keeps the chosen project and time window.
@@ -18,6 +18,13 @@ export function Link({ view, to = {}, ...rest }: { view: string; to?: Place } & 
     ui.navigate(view, { subview: subview || '', anchor, params, window: to.window, repo: to.repo });
   };
   return <a {...rest} href={`?${query}`} onClick={go} />;
+}
+
+// An issue, a pull request or a commit that a text names.
+export function RefLink({ repo = '', text }: { repo?: string; text: string }) {
+  const { href, label } = githubRef(repo, text)!;
+  if (!href) return <span className="ref-text">{label}</span>;
+  return <a className="ref-link" href={href} target="_blank" rel="noreferrer noopener">{label}</a>;
 }
 
 // A table that scrolls sideways on its own. The keyboard can reach it, and the label,
@@ -58,6 +65,17 @@ export function ErrorState({ message, retry }: { message?: string; retry: () => 
   );
 }
 
+// "Show more" below a list of which only the first part is shown.
+export function ShowMore({ shown, total, onMore }: { shown: number; total: number; onMore: () => void }) {
+  if (shown >= total) return null;
+  return (
+    <div className="pagination-bar">
+      <span className="muted">{`Showing ${shown} of ${total}`}</span>
+      <button type="button" className="btn btn-ghost btn-sm" onClick={onMore}>{`Show more (${total - shown} remaining)`}</button>
+    </div>
+  );
+}
+
 // A text field for a filter. It tells its text when somebody is done with it (Enter, or leaving the
 // field), and a refresh does not take away what is being typed.
 export function TextFilter({ value, onDone, ...rest }: { value: string; onDone: (text: string) => void } & Omit<ComponentProps<'input'>, 'value' | 'onChange'>) {
@@ -67,8 +85,9 @@ export function TextFilter({ value, onDone, ...rest }: { value: string; onDone: 
     done.current = onDone;
     if (document.activeElement !== field.current) field.current!.value = value;
   });
-  // React's onChange is for every letter. The browser's own event is for the finished text.
-  useEffect(() => {
+  // React's onChange is for every letter. The browser's own event is for the finished text. It also
+  // comes when the page is left and the field goes away, but a layout effect ends before that.
+  useLayoutEffect(() => {
     const node = field.current!;
     const tell = () => done.current(node.value.trim());
     node.addEventListener('change', tell);

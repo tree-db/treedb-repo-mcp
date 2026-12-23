@@ -19,6 +19,7 @@ export interface Frame {
   ui: {
     navigate(view: string, place?: Place): void;
     refresh(): void;
+    refreshOverview(): Promise<unknown>; // the numbers in the frame
     emitToast(text: string, tone?: string): void;
     setSearchSummary(shown: number, total: number | string | null, unit?: string): void;
   };
@@ -78,6 +79,7 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
   let host: HTMLElement;
   let root: Root | null = null;
   let state: State<D>;
+  let asked: Frame; // the one of the newest refresh; the page can already show another search text
   let turn = 0; // the newest request; older answers are ignored
   let typing: ReturnType<typeof setTimeout> | undefined;
 
@@ -117,13 +119,16 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
         draw({ loaded: { key: state.key, frame: state.frame, data }, failure: null });
       };
       state = { frame, key: keyOf(frame), loaded: null, failure: null, replace };
+      asked = frame;
       draw({});
     },
     async refresh(frame: Frame, signal?: AbortSignal) {
       clearTimeout(typing);
+      if (!root) return; // the page was left
       const mine = ++turn;
       const key = keyOf(frame);
-      const before = state.frame;
+      const before = asked;
+      asked = frame;
       draw({ frame, key });
       const current = () => root !== null && turn === mine && !signal?.aborted;
       const show = (data: D) => { if (current()) draw({ loaded: { key, frame, data }, failure: null }); };
@@ -139,8 +144,9 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
     },
     unmount() {
       clearTimeout(typing);
-      root?.unmount();
+      const left = root;
       root = null;
+      left?.unmount();
       turn += 1;
     },
   };
@@ -151,6 +157,8 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
     // it would first wait for a refresh that is under way.
     onSearch(frame: Frame) {
       clearTimeout(typing);
+      if (!root) return;
+      draw({ frame, key: keyOf(frame) });
       typing = setTimeout(() => {
         page.refresh(frame).catch((err: Error) => frame.ui.emitToast(`Search failed: ${err.message}`, 'danger'));
       }, SEARCH_DELAY);
