@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { fmtCost } from './telemetry-format.js';
-import { buildEventsQuery, buildSessionCallsQuery, buildSessionsQuery, buildTraceRollupsQuery, buildTracesQuery, summarizeCall } from './telemetry-rules.js';
+import { buildEventsQuery, buildSessionCallsQuery, buildSessionsQuery, buildTraceRollupsQuery, buildTracesQuery, callTitle, getToolHealthList, summarizeCall } from './telemetry-rules.js';
 import { changeFilters, filtersFrom } from './trace-filters.js';
 
 const asked = (path) => { const u = new URL(path, 'http://localhost'); return [u.pathname, Object.fromEntries(u.searchParams)]; };
@@ -36,6 +36,22 @@ test('the filters of the traces are in the address', () => {
   assert.deepEqual(filtersFrom(params), { ...rest, show_internal: true });
   assert.equal(filtersFrom({}).show_internal, false);
   assert.deepEqual(changeFilters({ ...params, trace_id: 'x', span_id: 'y', tab: 'z' }, { client: '', internals: '' }), { session_id: 's', agent_id: 'a', model: 'm', status: 'error', tool_name: 't' });
+});
+
+test('the hover text of a call has the whole error and the whole query', () => {
+  const query = `{"query":"${'word '.repeat(80)}"}`;
+  assert.equal(callTitle({ is_error: true, error_msg: ' deadline exceeded ', query_preview: query }), `deadline exceeded\n${query}`);
+  assert.equal(callTitle({ query_preview: query }), query);
+  assert.equal(callTitle({ is_error: true, error_msg: 'boom' }), 'boom', 'not twice');
+  assert.equal(callTitle({}), null);
+});
+
+test('the list of tools comes from whichever list the server sends', () => {
+  const [health, breakdown] = [[{ tool: 'a' }], [{ tool: 'b' }]];
+  assert.equal(getToolHealthList({ overview: { tool_health: health, tool_breakdown: breakdown } }), health);
+  assert.equal(getToolHealthList({ overview: { tool_health: [], tool_breakdown: breakdown } }), breakdown);
+  assert.equal(getToolHealthList({ overview: { tool_breakdown: breakdown } }), breakdown);
+  for (const nothing of [null, {}, { overview: 'x' }, { overview: {} }]) assert.deepEqual(getToolHealthList(nothing), []);
 });
 
 test('fmtCost shows a dash when no cost was reported', () => {
