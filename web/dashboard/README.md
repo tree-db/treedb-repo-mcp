@@ -25,6 +25,7 @@ After a merge conflict in it, build again instead of merging.
 - `src/shared` has the parts that pages are made of. Use those before making new ones.
 - `@app/...` means a file in `internal/dashboard/app`. The browser loads it as it is, so changing it
   needs no new build. `views/*-rules.js` and the files next to them say what a page asks for and what
-  its numbers mean. They draw no pages, and their tests (`*.test.mjs`) run without a browser.
+  its numbers mean. They draw no pages. Their tests
+  (`*.test.mjs` next to them) run with `node --test`; what a page does with them is tested here.
 - Styles are in `internal/dashboard/app`. Colors, fonts and icons come from TreeDB.ai
   through `scripts/sync-agent-site.mjs`.

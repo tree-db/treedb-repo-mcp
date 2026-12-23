@@ -1,5 +1,5 @@
 // The rules of the Overview page: its periods, how it compares and ranks the numbers, and what needs
-// attention. The page itself is web/dashboard/src/pages/home.tsx; home.js is the older one.
+// attention. The page itself is web/dashboard/src/pages/home.tsx.
 
 import { fmtDur, fmtLocalTime, fmtTokens } from '../components.js';
 import { classifyAgent } from './agent-rules.js';

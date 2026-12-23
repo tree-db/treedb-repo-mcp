@@ -1,4 +1,4 @@
-// What the Compute & Leases page says about hosts, waiting agents and leases. Both versions of the page use it.
+// What the Compute & Leases page says about hosts, waiting agents and leases.
 import { relTime } from '../components.js';
 
 export const LEASE_STATUS_OPTIONS = ['open', 'active', 'stale', 'overridden', 'released', 'all'];

@@ -1,4 +1,4 @@
-// What the Settings page says about alerts. Both versions of the page use it.
+// What the Settings page says about alerts.
 
 export const MUTES = [{ hours: 1, label: '1 hour' }, { hours: 8, label: '8 hours' }, { hours: 24, label: '1 day' }];
 
