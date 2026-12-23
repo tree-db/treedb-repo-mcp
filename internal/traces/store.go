@@ -68,6 +68,8 @@ type TraceStore struct {
 	pruneSyncedGen        atomic.Uint64
 	pruneStripGen         atomic.Uint64
 	pruneStripSyncedGen   atomic.Uint64
+	pruneStrippedUntilNs  atomic.Int64                   // exclusive start_ns watermark already verified stripped
+	pruneStripRollbackGen atomic.Uint64                  // bumped whenever a late strippable span rolls back pruneStrippedUntilNs
 	syncDurableHook       func() error                   // optional test hook for syncDurable failure injection
 	pruneAfterChunkHook   func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
 	ownerUnlock           func()                         // releases per-directory ownership lock after clean-close marker publication
@@ -835,6 +837,9 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		}
 		if hasStrippablePayload(&sp) {
 			sp.PayloadStripped = false
+			if sp.StartNs > 0 {
+				s.rollbackPruneStripWatermark(sp.StartNs)
+			}
 		}
 		if s.opts.PayloadCipher != nil {
 			if err := encryptSpanPayloads(ctx, s.opts.PayloadCipher, s.opts.PayloadEncAlg, s.opts.PayloadKeyID, &sp); err != nil {

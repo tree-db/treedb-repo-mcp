@@ -28,8 +28,43 @@ const (
 	pruneStripRLSScanChunk   = 32
 	pruneStripPrepBudget     = 250 * time.Millisecond
 	pruneStripSlowHoldLog    = 2 * time.Second
+	pruneStripScanWindow     = 6 * time.Hour
 	pruneWriterYieldWait     = 5 * time.Millisecond
 )
+
+func (s *TraceStore) rollbackPruneStripWatermark(startNs int64) {
+	if s == nil || startNs <= 0 {
+		return
+	}
+	for {
+		cur := s.pruneStrippedUntilNs.Load()
+		if cur == 0 || startNs >= cur {
+			return
+		}
+		s.pruneStripRollbackGen.Add(1)
+		if s.pruneStrippedUntilNs.CompareAndSwap(cur, startNs) {
+			return
+		}
+	}
+}
+
+func (s *TraceStore) advancePruneStripWatermark(winEnd int64, rollbackGenBefore uint64) {
+	if s == nil || winEnd <= 0 {
+		return
+	}
+	for {
+		if s.pruneStripRollbackGen.Load() != rollbackGenBefore {
+			return
+		}
+		cur := s.pruneStrippedUntilNs.Load()
+		if cur >= winEnd {
+			return
+		}
+		if s.pruneStrippedUntilNs.CompareAndSwap(cur, winEnd) {
+			return
+		}
+	}
+}
 
 func yieldPruneBetweenChunks(ctx context.Context, waiters *atomic.Int64) error {
 	if err := ctx.Err(); err != nil {
@@ -224,25 +259,52 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 	if s.opts.RawPayloadTTL > 0 {
 		payloadCutoff := now.Add(-s.opts.RawPayloadTTL).UnixNano()
 		if s.opts.MetadataTTL <= 0 || payloadCutoff > metaCutoff {
-			lower := collections.IndexRangeBound{Unbounded: true}
-			if s.opts.MetadataTTL > 0 {
-				lower = collections.IndexRangeBound{Value: metaCutoff, Inclusive: true}
+			type stripWindow struct {
+				lower collections.IndexRangeBound
+				upper collections.IndexRangeBound
+				endNs int64 // >0 when eligible to advance pruneStrippedUntilNs
 			}
-			candidateIDs, err := s.findIDsByStartNsRange(
-				ctx,
-				bypassCtx,
-				lower,
-				collections.IndexRangeBound{Value: payloadCutoff, Inclusive: false},
-			)
-			if err != nil {
-				return res, fmt.Errorf("traces: prune tier-1 scan: %w", err)
+			var windows []stripWindow
+			if s.opts.MetadataTTL <= 0 {
+				windows = []stripWindow{{
+					lower: collections.IndexRangeBound{Unbounded: true},
+					upper: collections.IndexRangeBound{Value: payloadCutoff, Inclusive: false},
+				}}
+			} else {
+				stripStart := metaCutoff
+				if wm := s.pruneStrippedUntilNs.Load(); wm > stripStart {
+					stripStart = wm
+				}
+				stepNs := int64(pruneStripScanWindow)
+				for winStart := stripStart; winStart < payloadCutoff; {
+					winEnd := winStart + stepNs
+					if winEnd > payloadCutoff || winEnd <= winStart {
+						winEnd = payloadCutoff
+					}
+					windows = append(windows, stripWindow{
+						lower: collections.IndexRangeBound{Value: winStart, Inclusive: true},
+						upper: collections.IndexRangeBound{Value: winEnd, Inclusive: false},
+						endNs: winEnd,
+					})
+					winStart = winEnd
+				}
 			}
-			if len(candidateIDs) > 0 {
-				toStripIDs := make([][]byte, 0, pruneStripUpdateChunk)
-				updIDs := make([][]byte, 0, pruneStripUpdateChunk)
-				updDocs := make([][]byte, 0, pruneStripUpdateChunk)
-				var rawBuf, scratch, opScratch []byte
 
+			toStripIDs := make([][]byte, 0, pruneStripUpdateChunk)
+			updIDs := make([][]byte, 0, pruneStripUpdateChunk)
+			updDocs := make([][]byte, 0, pruneStripUpdateChunk)
+			var rawBuf, scratch, opScratch []byte
+			stripCursorBase := 0
+
+			for _, win := range windows {
+				if err := ctx.Err(); err != nil {
+					return res, err
+				}
+				rollbackGenBefore := s.pruneStripRollbackGen.Load()
+				candidateIDs, err := s.findIDsByStartNsRange(ctx, bypassCtx, win.lower, win.upper)
+				if err != nil {
+					return res, fmt.Errorf("traces: prune tier-1 scan: %w", err)
+				}
 				for idx := 0; idx < len(candidateIDs); {
 					if err := ctx.Err(); err != nil {
 						return res, err
@@ -330,7 +392,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 								prepDur, rlsEnabled, scanned, newReaderDur, getDur, decodeDur, closeDur)
 						}
 						if s.pruneAfterChunkHook != nil {
-							s.pruneAfterChunkHook("strip", idx)
+							s.pruneAfterChunkHook("strip", stripCursorBase+idx)
 						}
 						if idx < len(candidateIDs) {
 							if err := yieldPruneBetweenChunks(ctx, &s.writeWaiters); err != nil {
@@ -473,13 +535,18 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						return res, chunkErr
 					}
 					if s.pruneAfterChunkHook != nil {
-						s.pruneAfterChunkHook("strip", idx)
+						s.pruneAfterChunkHook("strip", stripCursorBase+idx)
 					}
 					if idx < len(candidateIDs) {
 						if err := yieldPruneBetweenChunks(ctx, &s.writeWaiters); err != nil {
 							return res, err
 						}
 					}
+				}
+				stripCursorBase += len(candidateIDs)
+				candidateIDs = nil
+				if win.endNs > 0 {
+					s.advancePruneStripWatermark(win.endNs, rollbackGenBefore)
 				}
 			}
 		}

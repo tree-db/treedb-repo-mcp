@@ -1247,3 +1247,63 @@ func TestTraceStore_PruneStripSkipsWriteSemWhenAlreadyStripped(t *testing.T) {
 		t.Fatalf("StrippedPayloads = %d, want 0", pr.StrippedPayloads)
 	}
 }
+
+func TestTraceStore_PruneStripWindowedWatermarkAndLateBackfillRollback(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{
+		RawPayloadTTL:   14 * 24 * time.Hour,
+		MetadataTTL:     90 * 24 * time.Hour,
+		EnableEngineRLS: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	// Two spans in distinct 6-hour windows (20d ago and 15d ago).
+	t1 := now.Add(-20 * 24 * time.Hour).UnixNano()
+	t2 := now.Add(-15 * 24 * time.Hour).UnixNano()
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "wm-tr-1", SpanID: "sp1", TenantID: "tenant-a", StartNs: t1, InputText: "payload-1"},
+		{TraceID: "wm-tr-2", SpanID: "sp2", TenantID: "tenant-a", StartNs: t2, InputText: "payload-2"},
+	}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	pr1, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune(1): %v", err)
+	}
+	if pr1.StrippedPayloads != 2 {
+		t.Fatalf("Prune(1) StrippedPayloads=%d, want 2", pr1.StrippedPayloads)
+	}
+	wantWM := now.Add(-14 * 24 * time.Hour).UnixNano()
+	if got := ts.pruneStrippedUntilNs.Load(); got != wantWM {
+		t.Fatalf("pruneStrippedUntilNs=%d, want %d", got, wantWM)
+	}
+
+	// Late-arriving strippable span older than the watermark must roll it back
+	// so the next Prune strips it instead of skipping it.
+	lateTs := now.Add(-18 * 24 * time.Hour).UnixNano()
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "wm-tr-late", SpanID: "sp-late", TenantID: "tenant-a", StartNs: lateTs, InputText: "late-payload"},
+	}); err != nil {
+		t.Fatalf("WriteSpans(late): %v", err)
+	}
+	if got := ts.pruneStrippedUntilNs.Load(); got > lateTs {
+		t.Fatalf("expected watermark rolled back <= %d, got %d", lateTs, got)
+	}
+	pr2, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune(2): %v", err)
+	}
+	if pr2.StrippedPayloads != 1 {
+		t.Fatalf("Prune(2) StrippedPayloads=%d, want 1", pr2.StrippedPayloads)
+	}
+	gotLate, ok, err := ts.GetSpan(ctx, "wm-tr-late", "sp-late")
+	if err != nil || !ok || !gotLate.PayloadStripped || gotLate.InputText != "" {
+		t.Fatalf("late span not stripped: ok=%v err=%v got=%+v", ok, err, gotLate)
+	}
+}
