@@ -3,6 +3,7 @@ import { relTime } from '../components.js';
 
 export const LEASE_STATUS_OPTIONS = ['open', 'active', 'stale', 'overridden', 'released', 'all'];
 export const FREED = 'Expired or missed affirmation; slot already freed. Auto-clears during maintenance 24h after original expiry.';
+export const FREED_ALL = FREED.replace('slot already', 'slots already');
 export const UNLOCKED = 'Expired without explicit release; lock already freed. Auto-clears after 24h.';
 
 const list = (value) => (Array.isArray(value) ? value : []);

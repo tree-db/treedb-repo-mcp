@@ -4,7 +4,7 @@
 // The older version of this page. web/dashboard/src/pages/compute.tsx is in use.
 
 import {
-  effectiveStateTone, fmtSec, FREED, heldLeaseBadge, heldLeaseFacts, heldLeaseTiming, hostStatusTone, isAbandoned, LEASE_STATUS_OPTIONS, leasesPath, leaseTiming,
+  effectiveStateTone, fmtSec, FREED_ALL, heldLeaseBadge, heldLeaseFacts, heldLeaseTiming, hostStatusTone, isAbandoned, LEASE_STATUS_OPTIONS, leasesPath, leaseTiming,
   matchesHost, matchesLease, matchesWaiting, poolTotals, specsOf, swapToneClass, targetOf, taskOf, UNLOCKED, waitDurationSec, waitingFor,
 } from './compute-rules.js';
 
@@ -544,7 +544,7 @@ function renderComputePool(ctx, needle) {
     el('span', { class: 'badge badge-ok tabular' }, `${totals.active} active`),
     totals.stale > 0 ? el('span', {
       class: 'badge tabular',
-      title: FREED,
+      title: FREED_ALL,
     }, `${totals.stale} abandoned`) : null,
   );
 

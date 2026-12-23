@@ -1,6 +1,6 @@
 // The hosts, what runs on them, and the agents that wait for one.
 import { relTime } from '@app/components.js';
-import { effectiveStateTone, FREED, fmtSec, hostStatusTone, leaseTiming, matchesHost, matchesWaiting, poolTotals, specsOf, swapToneClass, targetOf, taskOf, waitDurationSec, waitingFor } from '@app/views/compute-rules.js';
+import { effectiveStateTone, FREED_ALL, fmtSec, hostStatusTone, leaseTiming, matchesHost, matchesWaiting, poolTotals, specsOf, swapToneClass, targetOf, taskOf, waitDurationSec, waitingFor } from '@app/views/compute-rules.js';
 import { EmptyState, namesOf } from '../../shared/parts';
 import { ActButton, Confirm, useActs } from './act';
 
@@ -161,7 +161,7 @@ export function PoolBadges({ pool }: { pool: Pool }) {
       <span className="badge tabular">{`${hosts} host${hosts === 1 ? '' : 's'}`}</span>
       <span className="badge tabular">{`${used}/${slots} slots`}</span>
       <span className="badge badge-ok tabular">{`${active} active`}</span>
-      {stale > 0 && <span className="badge tabular" title={FREED}>{`${stale} abandoned`}</span>}
+      {stale > 0 && <span className="badge tabular" title={FREED_ALL}>{`${stale} abandoned`}</span>}
     </>
   );
 }

@@ -1,4 +1,4 @@
-import { expect, test, vi } from 'vitest';
+import { beforeEach, expect, test, vi } from 'vitest';
 import page from '../src/pages/compute';
 import { inFrame, later, tick } from './tools';
 
@@ -18,7 +18,11 @@ const pool = (...hosts: object[]) => ({ hosts, waitlist: [] });
 const leasesOf = (...leases: { state: string }[]) => ({ leases, summary: { active_count: leases.filter((l) => l.state === 'active').length, stale_count: leases.filter((l) => l.state === 'stale').length } });
 const show = async (compute: object | null = pool(host()), leases: object | null = leasesOf()) => { api.batch.mockResolvedValue(answer(compute, leases)); await page.refresh(t.frame); };
 const act = (name: string, n = 0) => $$(`[data-action="${name}"]`)[n] as HTMLButtonElement;
-const press = async (name: string, n = 0) => { act(name, n).click(); await tick(); };
+// Buttons wait a moment after they have changed. Tests press them later than that, unless they say otherwise.
+let clock = 0;
+beforeEach(() => { vi.spyOn(performance, 'now').mockImplementation(() => clock); });
+const press = async (name: string, n = 0) => { clock += 1000; act(name, n).click(); await tick(); };
+const again = async (name: string, detail = 0) => { act(name).dispatchEvent(new MouseEvent('click', { bubbles: true, detail })); await tick(); };
 const paths = () => api.batch.mock.calls.map((c) => c[0].map((r: { path: string }) => r.path));
 const leasePath = () => paths().at(-1)![1];
 const refused = () => Object.assign(new Error('active lease'), { status: 409 });
@@ -453,4 +457,76 @@ test('failures and forms that end after the page was left say nothing', async ()
     await leave(() => press('release-all-stale'), get, how);
   }
   expect([api.post.mock.calls.length, api.get.mock.calls.length, ui.emitToast.mock.calls, ui.refreshOverview.mock.calls]).toEqual([4, 2, [], []]);
+});
+
+test('pressing twice does not do the opposite', async () => {
+  await show(pool(host()));
+  api.batch.mockResolvedValue(answer(pool(host({}, { status: 'draining' })), leasesOf()));
+  await press('toggle-host-status');
+  expect(act('toggle-host-status').textContent).toBe('Activate');
+  clock += 800;
+  await again('toggle-host-status');
+  expect(api.post).toHaveBeenCalledTimes(1);
+  clock += 1;
+  await again('toggle-host-status');
+  expect(api.post.mock.calls.map((c) => c[1].status)).toEqual(['draining', 'active']);
+});
+
+test('a double click does not answer the question it opened', async () => {
+  await show(pool(host({ active_leases: [lease('a')] })));
+  await press('remove-host');
+  await again('confirm-remove-host');
+  clock += 1000;
+  await again('confirm-remove-host', 2);
+  button('Cancel').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }));
+  await tick();
+  expect(api.post).not.toHaveBeenCalled();
+  expect($('.confirm-label')).not.toBe(null);
+  await again('confirm-remove-host', 1);
+  expect(api.post).toHaveBeenCalledTimes(1);
+});
+
+test('a key that is held down presses a button once', async () => {
+  await show();
+  await press('toggle-claim-lease');
+  const stopped = (css: string, more: object) => {
+    const ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...more });
+    $(css).dispatchEvent(ev);
+    return ev.defaultPrevented;
+  };
+  const toggle = '[data-action="toggle-host-status"]';
+  expect([stopped(toggle, { repeat: true }), stopped(toggle, {}), stopped(toggle, { repeat: true, key: 'Tab' })]).toEqual([true, false, false]);
+  expect(stopped('#leasesPanel form [name=resource]', { repeat: true })).toBe(false);
+});
+
+test('the question names who holds the lease now, and closes when another lease takes its place', async () => {
+  await show(pool(), leasesOf(abandoned('x', { holder_agent_id: 'before' })));
+  button('all').click();
+  await tick();
+  api.post.mockRejectedValueOnce(Object.assign(refused(), { body: { result: { current_holder: 'later' } } }));
+  await press('retire-lease');
+  expect(texts('.confirm-label')).toEqual(['Active lease (later). Force release?']);
+  await show(pool(), leasesOf(held('x', { lease_id: 'other', holder_agent_id: 'later' })));
+  expect($('.confirm-label')).toBe(null);
+});
+
+test('abandoned leases are not retired while the list of a new filter is on its way', async () => {
+  await show(pool(), leasesOf(abandoned('a')));
+  const slow = later();
+  api.batch.mockReturnValueOnce(slow.promise);
+  button('all').click();
+  await tick();
+  expect(act('release-all-stale').getAttribute('aria-disabled')).toBe('true');
+  await press('release-all-stale');
+  expect(api.get).not.toHaveBeenCalled();
+  slow.done(answer(pool(), leasesOf(abandoned('a'))));
+  await tick();
+  expect(act('release-all-stale').getAttribute('aria-disabled')).toBe(null);
+});
+
+test('missing lists and names', async () => {
+  await show(pool(), { leases: null, summary: null });
+  expect($('#leasesPanel .error-state')).toBe(null);
+  await show(pool(), { leases: [held('x', { holder_agent_id: null, repo: null })], summary: null });
+  expect($$('[data-action="retire-lease"]').length).toBe(1);
 });

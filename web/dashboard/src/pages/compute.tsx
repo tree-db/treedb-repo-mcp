@@ -4,7 +4,7 @@ import { isAbandoned, LEASE_STATUS_OPTIONS, leasesPath } from '@app/views/comput
 import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
 import { definePage, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';
 import { EmptyState, ErrorState, Skeleton, TextFilter } from '../shared/parts';
-import { ActsProvider, useNewActs } from './compute/act';
+import { ActsProvider, onlyOnce, useNewActs } from './compute/act';
 import { ClaimLease, RegisterHost } from './compute/forms';
 import { countsOf, type Held, HeldBadges, type HeldLease, HeldList, heldOf } from './compute/held';
 import { Hosts, hostsOf, type Pool, PoolBadges, WaitingBadges, WaitingList, waitingOf } from './compute/hosts';
@@ -73,7 +73,7 @@ function Panel({ id, title, badges, actions, children }: { id: string; title: st
   );
 }
 
-function ComputePage({ loaded, failure }: PageProps<Answer>) {
+function ComputePage({ loaded, stale, failure }: PageProps<Answer>) {
   const { state, ui } = useFrame();
   const acts = useNewActs(everything);
   const { here } = acts;
@@ -90,7 +90,7 @@ function ComputePage({ loaded, failure }: PageProps<Answer>) {
 
   // Each lease on its own, so that one that fails does not stop the others.
   const retireAll = async () => {
-    if (retiring.current) return;
+    if (retiring.current || stale) return; // the number on the button is not yet the one of the new filter
     retiring.current = true;
     setBusy(true);
     setOutcome(null);
@@ -132,14 +132,14 @@ function ComputePage({ loaded, failure }: PageProps<Answer>) {
   const waiting = pool ? waitingOf(pool, needle) : { all: [], shown: [] };
   const leases = held ? heldOf(held, data!.status, needle) : { all: [], shown: [] };
   useLayoutEffect(() => {
-    ui.setSearchSummary(hosts.length + waiting.shown.length + leases.shown.length, (pool?.hosts?.length || 0) + waiting.all.length + leases.all.length, 'items');
+    if (data) ui.setSearchSummary(hosts.length + waiting.shown.length + leases.shown.length, (pool?.hosts?.length || 0) + waiting.all.length + leases.all.length, 'items');
   });
 
   const old = [poolError && pool && `Compute Pool: ${poolError}`, heldError && held && `Cooperative Leases: ${heldError}`].filter(Boolean).join(' · ');
   const abandoned = held ? countsOf(held).stale : 0;
   return (
     <ActsProvider value={acts}>
-      <div className="compute-view" id="computePanel" data-view="compute">
+      <div className="compute-view" id="computePanel" data-view="compute" onKeyDown={onlyOnce}>
         {old && (
           <div className="compute-error-host">
             <div className="compute-error-banner" role="alert">
@@ -171,7 +171,7 @@ function ComputePage({ loaded, failure }: PageProps<Answer>) {
             <>
               {abandoned > 0 && (
                 <button
-                  type="button" className={`btn btn-sm ${toRetire ? 'btn-warn-highlight' : 'btn-ghost'}`} aria-disabled={busy || undefined}
+                  type="button" className={`btn btn-sm ${toRetire ? 'btn-warn-highlight' : 'btn-ghost'}`} aria-disabled={busy || stale || undefined}
                   title="Explicitly retires abandoned leases via audited override (notifies previous holder). They otherwise auto-clear after 24h without action."
                   data-action="release-all-stale" data-highlight={toRetire} onClick={() => void retireAll()}
                 >

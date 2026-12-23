@@ -32,7 +32,7 @@ function TakeOver({ about, lease }: { about: string; lease: HeldLease }) {
       about, path: OVERRIDE, body: { resource, repo: lease.repo || '', agent_id: 'owner', reason, force: false },
       done: `Took over lease ${resource}`, failed: `Override failed for ${resource}`,
       after: () => setDraft(null),
-      held: () => { setDraft(null); ask({ about, kind: 'override', reason }); },
+      held: (holder) => { setDraft(null); ask({ about, kind: 'override', reason, holder }); },
     });
   };
   return (
@@ -46,7 +46,11 @@ function TakeOver({ about, lease }: { about: string; lease: HeldLease }) {
 
 function HeldActions({ about, lease }: { about: string; lease: HeldLease }) {
   const { act, question, ask, draft, setDraft } = useActs();
-  const { resource, repo = '', holder_agent_id: holder = '' } = lease;
+  const { resource } = lease;
+  const repo = lease.repo || '';
+  const holder = lease.holder_agent_id || '';
+  // The page can be older than the lease: another agent may hold it by now.
+  const holds = `Active lease (${question?.holder || holder}).`;
   const data = { 'data-resource': resource };
   const stale = isAbandoned(lease);
   const release = (force: boolean) => ({ about, path: OVERRIDE, body: { resource, repo, agent_id: 'owner', reason: 'released via dashboard', force, release_only: true } });
@@ -67,7 +71,7 @@ function HeldActions({ about, lease }: { about: string; lease: HeldLease }) {
   if (question?.about === about && question.kind === 'release') {
     return (
       <div className="coop-lease-actions inline-confirm">
-        <Confirm about={about} text={`Active lease (${holder}). Force release?`} action="confirm-force-retire" opener="retire-lease" label="Confirm Force Release" data={data}
+        <Confirm about={about} text={`${holds} Force release?`} action="confirm-force-retire" opener="retire-lease" label="Confirm Force Release" data={data}
           onPress={() => void act({ ...release(true), done: `Force-released lease ${resource}`, failed: `Force release failed for ${resource}`, after: () => ask(null) })} />
       </div>
     );
@@ -75,7 +79,7 @@ function HeldActions({ about, lease }: { about: string; lease: HeldLease }) {
   if (question?.about === about && question.kind === 'override') {
     return (
       <div className="coop-lease-actions inline-confirm">
-        <Confirm about={about} text={`Active lease (${holder}). Force override?`} action="confirm-force-override" opener="start-override-lease" label="Confirm Force Override" data={data}
+        <Confirm about={about} text={`${holds} Force override?`} action="confirm-force-override" opener="start-override-lease" label="Confirm Force Override" data={data}
           onPress={() => void act({
             about, path: OVERRIDE, body: { resource, repo, agent_id: 'owner', reason: question.reason || REASON, force: true },
             done: `Force-overrode lease ${resource}`, failed: `Force override failed for ${resource}`, after: () => ask(null),
@@ -86,7 +90,7 @@ function HeldActions({ about, lease }: { about: string; lease: HeldLease }) {
   if (draft?.about === about) return <TakeOver about={about} lease={lease} />;
   return (
     <div className="coop-lease-actions">
-      <ActButton about={about} action="retire-lease" {...data} onPress={() => void act({ ...release(false), done: `Released lease ${resource}`, failed: `Failed to release ${resource}`, held: () => ask({ about, kind: 'release' }) })}>
+      <ActButton about={about} action="retire-lease" {...data} onPress={() => void act({ ...release(false), done: `Released lease ${resource}`, failed: `Failed to release ${resource}`, held: (now) => ask({ about, kind: 'release', holder: now }) })}>
         {stale ? 'Retire' : 'Release'}
       </ActButton>
       <ActButton about={about} action="start-override-lease" {...data} onPress={() => { ask(null); setDraft({ about, reason: REASON }); }}>Override</ActButton>
@@ -120,8 +124,8 @@ function HeldRow({ about, lease }: { about: string; lease: HeldLease }) {
   );
 }
 
-export function countsOf({ leases = [], summary = {} }: Held) {
-  return { active: Number(summary.active_count ?? 0), stale: Number(summary.stale_count ?? leases.filter(isAbandoned).length) };
+export function countsOf({ leases, summary }: Held) {
+  return { active: Number(summary?.active_count ?? 0), stale: Number(summary?.stale_count ?? (leases || []).filter(isAbandoned).length) };
 }
 
 export function HeldBadges({ held }: { held: Held }) {
