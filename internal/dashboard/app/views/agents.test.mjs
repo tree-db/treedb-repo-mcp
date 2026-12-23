@@ -5,7 +5,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import agentsView, {
+import agentsView from './agents.js';
+import {
   buildAgentTree,
   buildCheckpointsURL,
   buildInactiveAgentsURL,
@@ -17,7 +18,7 @@ import agentsView, {
   headlineForAgent,
   matchesAgentSearch,
   shortModel,
-} from './agents.js';
+} from './agent-rules.js';
 
 // Minimal zero-dependency DOM shim for exercising mount/refresh/interactions in node --test.
 class FakeNode {
