@@ -80,10 +80,12 @@ type traceSummaries struct {
 	wake      chan struct{}
 	failWrite func() error // optional test hook, called before each summary mutation and flush
 
-	mu      sync.Mutex
-	stopped bool
-	cancel  context.CancelFunc
-	done    chan struct{}
+	mu       sync.Mutex
+	stopped  bool
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopCh   chan struct{}
+	stopOnce sync.Once
 
 	readyMu sync.Mutex
 	readyCh chan struct{}
@@ -537,6 +539,7 @@ func (s *TraceStore) openTraceSummaries() error {
 		s.summaries.pendingRebuild = make(map[string]struct{})
 		s.summaries.activeRebuilds = make(map[string]*activeRebuild)
 		s.summaries.readyCh = make(chan struct{})
+		s.summaries.stopCh = make(chan struct{})
 	}
 	s.summaries.col.Store(col)
 	if st, found, err := s.readSummariesState(context.Background()); err == nil && found && st.V == traceSummaryVersion && st.Ready {
@@ -878,9 +881,42 @@ func (s *TraceStore) stopSummaries() {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	sm.stopped = true
+	if sm.stopCh != nil {
+		sm.stopOnce.Do(func() { close(sm.stopCh) })
+	}
 	if sm.done != nil {
 		sm.cancel()
 		<-sm.done
+	}
+}
+
+// lockWriteUntilStop acquires writeSem unless stopCh closes first, keeping
+// summary cleanup and pending restoration from blocking Close() on a stalled
+// writeSem holder while still preserving memory-only state on non-shutdown
+// cancellations.
+func (s *TraceStore) lockWriteUntilStop(stopCh <-chan struct{}, op string) bool {
+	if stopCh == nil {
+		return s.lockWriteOp(context.Background(), op) == nil
+	}
+	select {
+	case <-stopCh:
+		return false
+	default:
+	}
+	select {
+	case s.writeSem <- struct{}{}:
+		s.writeHolder.Store(&writeSemHolder{op: op, startedNs: time.Now().UnixNano()})
+		return true
+	default:
+	}
+	s.writeWaiters.Add(1)
+	defer s.writeWaiters.Add(-1)
+	select {
+	case s.writeSem <- struct{}{}:
+		s.writeHolder.Store(&writeSemHolder{op: op, startedNs: time.Now().UnixNano()})
+		return true
+	case <-stopCh:
+		return false
 	}
 }
 
@@ -1234,6 +1270,7 @@ func (s *TraceStore) clearSummaryRows(ctx context.Context, startResetGen uint64)
 
 func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 	attempted := make(map[string]struct{})
+	var errs []error
 	for rounds := 0; rounds < 4; rounds++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1269,7 +1306,7 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 			if s.summaries.resetGen.Load() != startResetGen {
 				return
 			}
-			if err := s.lockWriteOp(context.Background(), "summaries:requeue_pending"); err != nil {
+			if !s.lockWriteUntilStop(s.summaries.stopCh, "summaries:requeue_pending") {
 				return
 			}
 			defer s.unlockWrite()
@@ -1330,10 +1367,9 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 			}
 		}
 		if len(traceIDs) == 0 {
-			return nil
+			return errors.Join(errs...)
 		}
 		var failed []string
-		var errs []error
 		for i, tid := range traceIDs {
 			if s.summaries.resetGen.Load() != startResetGen {
 				return nil
@@ -1359,12 +1395,11 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 		}
 		if len(failed) > 0 {
 			requeuePending(failed)
-			return errors.Join(errs...)
 		}
 	}
 	// Deferred traces remain marked dirty on disk and are retried in later worker passes.
 	s.wakeSummaries()
-	return nil
+	return errors.Join(errs...)
 }
 
 func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) error {
@@ -1386,7 +1421,9 @@ func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) e
 	ar.refs++
 	s.unlockWrite()
 	releaseActive := func() (dirty bool) {
-		_ = s.lockWriteOp(context.Background(), "summaries:rebuild_unregister")
+		if !s.lockWriteUntilStop(s.summaries.stopCh, "summaries:rebuild_unregister") {
+			return false
+		}
 		dirty = ar.dirty
 		ar.refs--
 		if ar.refs == 0 {

@@ -1513,3 +1513,89 @@ func TestTraceSummaries_ReconcileDirtyRequeuesOnAbort(t *testing.T) {
 		t.Fatalf("expected both clean-on-disk pending traces requeued on cancellation: req-1=%v req-2=%v", has1, has2)
 	}
 }
+
+func TestTraceSummaries_ReconcileDirtyContinuesAcrossRoundsAfterError(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-dirty-rounds")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	const total = summaryDirtyRepairPage + 10 // forces 2 rounds
+	batch := make([]SpanRecord, total)
+	for i := range batch {
+		batch[i] = SpanRecord{
+			TraceID: fmt.Sprintf("rnd-%04d", i),
+			SpanID:  "s1",
+			OpName:  "chat",
+			Status:  "ok",
+			StartNs: now.Add(-time.Duration(i+1) * time.Second).UnixNano(),
+		}
+	}
+	if _, err := ts.WriteSpans(ctx, batch); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	const badID = "rnd-0000"
+	injectedErr := errors.New("persistent trace-local failure")
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := range batch {
+		ts.summaries.pendingRebuild[batch[i].TraceID] = struct{}{}
+	}
+	ts.summaries.rebuildHook = func(tid string) error {
+		if tid == badID {
+			return injectedErr
+		}
+		return nil
+	}
+	ts.unlockWrite()
+
+	if err := ts.reconcileDirtySummaries(ctx); !errors.Is(err, injectedErr) {
+		t.Fatalf("reconcileDirtySummaries err = %v, want injected error", err)
+	}
+
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	remaining := len(ts.summaries.pendingRebuild)
+	_, hasBad := ts.summaries.pendingRebuild[badID]
+	ts.summaries.rebuildHook = nil
+	ts.unlockWrite()
+	if remaining != 1 || !hasBad {
+		t.Fatalf("expected only %s requeued after multi-round repair, got remaining=%d hasBad=%v", badID, remaining, hasBad)
+	}
+}
+
+func TestTraceSummaries_LockWriteUntilStopUnblocksOnStop(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-stop-unblock")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	if err := ts.lockWrite(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer ts.unlockWrite()
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- ts.lockWriteUntilStop(ts.summaries.stopCh, "summaries:requeue_pending")
+	}()
+	time.Sleep(20 * time.Millisecond)
+	ts.stopSummaries()
+
+	select {
+	case acquired := <-done:
+		if acquired {
+			t.Fatal("expected lockWriteUntilStop to return false on stopCh close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("lockWriteUntilStop blocked shutdown while writeSem was held")
+	}
+}
