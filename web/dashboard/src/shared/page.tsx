@@ -14,6 +14,7 @@ export interface Frame {
   api: {
     get(path: string, opts?: { signal?: AbortSignal }): Promise<any>;
     post(path: string, body: unknown): Promise<any>;
+    del(path: string): Promise<any>;
     batch(requests: { id: string; path: string }[], opts?: { signal?: AbortSignal }): Promise<{ results: Record<string, any> }>;
   };
   ui: {
@@ -33,7 +34,7 @@ export interface Loaded<D> { key: string; frame: Frame; data: D }
 export interface Loading<D> {
   signal?: AbortSignal;
   before: Frame; // the one of the refresh before this, or of the mount
-  shown: Loaded<D> | null; // what is on the page now
+  readonly shown: Loaded<D> | null; // what is on the page now, also later while loading
   show(data: D): void; // for a page that asks more than once: what it has so far
 }
 
@@ -41,7 +42,10 @@ export interface PageProps<D> {
   loaded: Loaded<D> | null; // the newest answer
   stale: boolean; // that answer is for another address, and the right one is on its way
   failure: Error | null; // nothing could be loaded for the address
-  replace(from: Loaded<D>, data: D): void; // newer data for the same address
+  // Newer data for the same address. An answer still on its way is older, and is dropped unless
+  // `part` says that this is only a part of it; `load` then has to keep that part. A part is also
+  // taken while another address is on its way.
+  replace(from: Loaded<D>, data: D, part?: boolean): void;
 }
 
 interface Options<D> {
@@ -137,11 +141,13 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
       host.addEventListener('click', () => setTimeout(holdFocus()), true);
       frame.root.replaceChildren(host);
       const mounted = root = createRoot(host);
-      const replace = (from: Loaded<D>, data: D) => {
-        if (root !== mounted || from.key !== state.key) return; // the page was left, or shows another address
-        turn += 1; // an answer still on its way can be older
-        asking.abort();
-        draw({ loaded: { key: state.key, frame: state.frame, data }, failure: null });
+      const replace = (from: Loaded<D>, data: D, part = false) => {
+        if (root !== mounted || from.key !== (part ? state.loaded?.key : state.key)) return; // the page was left, or shows another address
+        if (!part) {
+          turn += 1;
+          asking.abort();
+        }
+        draw({ loaded: { key: from.key, frame: state.frame, data }, failure: null });
       };
       state = { frame, key: keyOf(frame), loaded: null, failure: null, replace };
       asked = frame;
@@ -163,7 +169,7 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
       const current = () => root !== null && turn === mine && !signal.aborted;
       const show = (data: D) => { if (current()) draw({ loaded: { key, frame, data }, failure: null }); };
       try {
-        const data = await load(frame, { signal, before, shown: state.loaded, show });
+        const data = await load(frame, { signal, before, get shown() { return state.loaded; }, show });
         if (!(data instanceof Elsewhere)) show(data);
         else if (current()) data.go();
       } catch (err) {
@@ -174,6 +180,9 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
     },
     // Shows another address for which nothing has to be loaded.
     look(frame: Frame) { if (root) draw({ frame, key: keyOf(frame) }); },
+    // The frame's first overview can come after the page was drawn. It says what may be changed, and names the
+    // projects. When it also changes what has to be loaded, that is up to the page.
+    onOverview(frame: Frame) { if (root && keyOf(frame) === state.key) draw({ frame }); },
     // The frame does not refresh when only the search text changes. It is not asked to, because
     // it would first wait for a refresh that is under way.
     onSearch(frame: Frame) {

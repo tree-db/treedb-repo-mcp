@@ -222,6 +222,10 @@ export default {
     follow(frame);
     page.onSearch(frame);
   },
+  onOverview(frame: Frame) {
+    follow(frame);
+    page.onOverview(frame);
+  },
   // Back or Forward to another step of the open trace, which holds all of them.
   onSpanChange(frame: Frame) {
     follow(frame);

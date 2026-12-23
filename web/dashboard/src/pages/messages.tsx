@@ -299,4 +299,8 @@ export default {
     now = frame;
     page.onSearch(frame);
   },
+  onOverview(frame: Frame) {
+    now = frame;
+    page.onOverview(frame);
+  },
 };
