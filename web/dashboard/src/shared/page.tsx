@@ -1,5 +1,5 @@
 // Puts a React page into the dashboard's frame (internal/dashboard/app/shell.js). The frame
-// decides when to refresh and shows how that went, the same way as for the older pages.
+// decides when to refresh and shows how that went.
 import { Component, createContext, type ComponentType, type ReactNode, useContext } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';

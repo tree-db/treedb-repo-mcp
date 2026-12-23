@@ -1,4 +1,4 @@
-// Parts that every page is made of. They look like those of the older pages, whose styles they use.
+// Parts that every page is made of. Their styles are in internal/dashboard/app.
 import { copyToClipboard, fmtLocalTime, githubRef, relTime } from '@app/components.js';
 import { type ComponentProps, Fragment, type MouseEvent, type ReactNode, useLayoutEffect, useRef } from 'react';
 import { type Place, useFrame } from './page';
