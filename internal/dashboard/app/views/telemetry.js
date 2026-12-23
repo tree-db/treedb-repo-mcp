@@ -145,11 +145,13 @@ function partialDataNote(roll, list) {
     notes.push(`Partial data: totals cover the newest ${n} spans scanned, not the full window.`);
   }
   // A text search explains its own coverage next to its results.
-  if (list?.has_more && !list.search) {
+  if (list?.has_more && !list.search && !list.older_until) {
     notes.push(`The list shows the newest ${list.traces?.length || 0} matching traces. Older ones exist.`);
   }
   if (list?.truncated && !list.search) {
-    notes.push('Partial list: the scan stopped early, so traces may be missing and row totals may be low.');
+    notes.push(list.older_until
+      ? 'Not all steps were read, so the numbers of long traces may be too low.'
+      : 'Partial list: the scan stopped early, so traces may be missing and row totals may be low.');
   }
   return notes.join(' ');
 }
@@ -302,7 +304,9 @@ function sessionsScopeKey(state, filters) {
   return buildSessionsQuery(state, filters);
 }
 
-// "Search older" belongs to one search. Changing the text or a filter starts at the newest again.
+// An older page belongs to one list. Changing the text or a filter starts at the newest again.
+// It holds { scope, until, after }, and in a list without a text search also the number of
+// the page, the traces of the pages before, and the page before.
 function olderPage(state, filters) {
   if (st.tracesOlder && st.tracesOlder.scope !== buildTracesQuery(state, filters)) st.tracesOlder = null;
   return st.tracesOlder;
@@ -1540,6 +1544,7 @@ function stopSettling() {
 const FROM_SESSION = 'Taken from the agent registered for this session. The trace itself does not record it.';
 
 const MAX_TOP_ERRORS = 3;
+const MAX_EMPTY_PAGES = 10;
 
 function agentCell(ctx, tr) {
   const name = tr.agent_id || tr.session_agent_id;
@@ -1683,7 +1688,7 @@ function renderTracesTab(ctx) {
     nodes.push(el('div', { class: 'trace-clamp-note', role: 'status' }, clamp.note));
   }
 
-  const traces = Array.isArray(st.tracesData?.traces) ? st.tracesData.traces : [];
+  const traces = newOnPage(st.tracesData, olderPage(ctx.state, st.tracesFilters));
   const filters = st.tracesFilters;
   nodes.push(renderFilters(ctx, filters, st.traceChoices, st.traceFindId, {
     find: () => void findId(ctx),
@@ -1766,7 +1771,7 @@ function renderTracesTab(ctx) {
 
   nodes.push(el('div', { class: 'panel-card' },
     el('div', { class: 'panel-head' },
-      el('h3', { class: 'panel-title' }, 'Traces'),
+      el('h3', { class: 'panel-title', id: 'tracesHeading', tabindex: '-1' }, 'Traces'),
       !hasTracesForScope && !st.tracesError ? el('span', { class: 'muted', role: 'status' }, 'Loading…') : null,
     ),
     renderSearchCoverage(ctx, hasTracesForScope ? st.tracesData : null),
@@ -1828,6 +1833,7 @@ function renderTracesTab(ctx) {
           ),
         ),
       ),
+    renderTracePager(ctx, hasTracesForScope ? st.tracesData : null),
   ));
 
   const total = Number(st.tracesData?.total_traces ?? traces.length);
@@ -1857,6 +1863,37 @@ function renderSearchCoverage(ctx, list) {
     info?.older_until ? button('traces-search-older', 'Search older') : null,
     until ? button('traces-search-newest', 'Back to newest') : null,
   );
+}
+
+// A long trace has spans in the time of several pages. It is listed on the first.
+function newOnPage(list, page) {
+  const traces = Array.isArray(list?.traces) ? list.traces : [];
+  return page?.seen ? traces.filter((t) => !page.seen.has(t.trace_id)) : traces;
+}
+
+function renderTracePager(ctx, list) {
+  const { el, fmtLocalTime } = ctx.ui;
+  const page = olderPage(ctx.state, st.tracesFilters);
+  if (list?.search || (!page && !list?.older_until)) return null;
+  const button = (action, text, off) => el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { action }, disabled: off }, text);
+  return el('nav', { class: 'pagination-bar', 'aria-label': 'Pages of traces' },
+    el('span', { class: 'muted' }, page ? `Page ${page.number}, up to ${fmtLocalTime(Date.parse(page.until))}` : 'Page 1, newest traces'),
+    el('span', { class: 'traces-pager-buttons' },
+      page?.number > 2 ? button('traces-newest', 'Newest') : null,
+      button('traces-newer', 'Newer', !page),
+      button('traces-older', 'Older', !list?.older_until),
+    ),
+  );
+}
+
+// Goes to another page of the list and starts reading at its top.
+async function openTracePage(ctx, page) {
+  st.tracesOlder = page;
+  renderActiveTab(ctx); // says that it is loading
+  await loadTraces(ctx);
+  const heading = st.bodyEl?.querySelector?.('#tracesHeading');
+  heading?.focus?.({ preventScroll: true });
+  heading?.scrollIntoView?.({ block: 'nearest' });
 }
 
 function renderActiveTab(ctx) {
@@ -1978,7 +2015,7 @@ async function loadSessionCalls(ctx, sessionId) {
   }
 }
 
-async function loadTraces(ctx, signal) {
+async function loadTraces(ctx, signal, skipped = 0) {
   const { clearAndAppend, skeletonRows } = ctx.ui;
   const stateRef = st;
   const gen = ++st.tracesReqGen;
@@ -1997,6 +2034,14 @@ async function loadTraces(ctx, signal) {
     const trSub = res?.results?.traces;
     const roSub = res?.results?.rollups;
     if (isSubOK(trSub)) {
+      const page = olderPage(ctx.state, st.tracesFilters);
+      const { older_until: until, older_after: after } = trSub.body;
+      // Only long traces that are listed already. What is older comes after them.
+      if (page?.seen && until && newOnPage(trSub.body, page).length === 0 && skipped < MAX_EMPTY_PAGES) {
+        Object.assign(page, { until, after });
+        await loadTraces(ctx, signal, skipped + 1);
+        return;
+      }
       st.tracesData = trSub.body;
       st.tracesKey = trScope;
       st.tracesError = '';
@@ -2244,6 +2289,24 @@ function handleDelegatedClick(ev) {
     }
     if (act === 'traces-open-match') {
       goToTraces(ctx, placeOf(st.idMatch, currentParams(ctx)), { search: '' });
+      return;
+    }
+    if (act === 'traces-newest' || act === 'traces-newer') {
+      void openTracePage(ctx, (act === 'traces-newer' && st.tracesOlder?.before) || null);
+      return;
+    }
+    if (act === 'traces-older') {
+      const before = olderPage(ctx.state, st.tracesFilters);
+      const list = st.tracesData;
+      if (st.tracesKey !== tracesScopeKey(ctx.state, st.tracesFilters) || !list?.older_until) return;
+      void openTracePage(ctx, {
+        scope: buildTracesQuery(ctx.state, st.tracesFilters),
+        until: list.older_until,
+        after: list.older_after,
+        number: (before?.number || 1) + 1,
+        seen: new Set([...(before?.seen || []), ...list.traces.map((t) => t.trace_id)]),
+        before,
+      });
       return;
     }
     if (act === 'traces-search-older' || act === 'traces-search-newest') {

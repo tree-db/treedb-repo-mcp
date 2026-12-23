@@ -213,6 +213,12 @@ type ListTracesResult struct {
 	HasMore       bool             `json:"has_more,omitempty"`
 	BM25Used      bool             `json:"bm25_used,omitempty"`
 	Search        *TraceSearchInfo `json:"search,omitempty"` // set only for a text query
+	// OlderUntil is the until value (RFC 3339) that continues this list with older
+	// traces, and OlderAfter, if set, goes with it. Both are empty at the end of the
+	// list, and for a text search, which has its own in Search. A trace that also has
+	// older spans can come back there.
+	OlderUntil string `json:"older_until,omitempty"`
+	OlderAfter string `json:"older_after,omitempty"`
 }
 
 // SpanNode represents one span and its ordered children in a reconstructed trace tree.
@@ -353,7 +359,7 @@ type spanScanFilter struct {
 	maxScanSpans  int
 	needPayloads  bool
 	scope         *compiledScope
-	coverage      *scanCoverage // filled in by a text scan, if set
+	coverage      *scanCoverage // filled in by the scan, if set
 }
 
 // scanCoverage says how far a newest-first scan got.
@@ -361,6 +367,43 @@ type scanCoverage struct {
 	spans  int   // spans checked, without those the caller may not see
 	lastNs int64 // start of the last span read
 	hidden bool  // the caller may not see that span
+}
+
+// resumeNs returns the oldest time that a scan which stopped early has covered in full.
+func (c scanCoverage) resumeNs(untilNs int64) int64 {
+	// More spans can have the time of the last one, so the next page starts with
+	// that time, unless this page did not get past it.
+	stopped, past := c.lastNs+1, c.lastNs
+	if c.hidden {
+		// Do not tell the caller the time of a span of others.
+		past -= past % int64(time.Second)
+		stopped = past + int64(time.Second)
+	}
+	if untilNs > 0 && stopped > untilNs {
+		stopped = past
+	}
+	return stopped
+}
+
+// setOlder says where the next page starts. gapNs is the time of the newest trace that
+// was found but not checked, stoppedNs what a scan that stopped early covered, or 0.
+func (res *ListTracesResult) setOlder(q *ListTracesQuery, gapNs, stoppedNs int64) {
+	var next int64
+	after := ""
+	if n := len(res.Traces); res.HasMore && n > 0 {
+		next, after = res.Traces[n-1].LatestStartNs, res.Traces[n-1].TraceID
+	} else if stoppedNs > 0 {
+		next = stoppedNs - 1
+	}
+	if gapNs > next {
+		next, after = gapNs, ""
+		if q.UntilNs > 0 && next >= q.UntilNs {
+			next = q.UntilNs - 1 // or the next page would be this one again
+		}
+	}
+	if next > 0 && next >= q.SinceNs {
+		res.OlderUntil, res.OlderAfter = searchCursor(next), after
+	}
 }
 
 // alignSince starts a preset window on a full UTC hour, so that its first hour
@@ -643,10 +686,20 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 
 	hideInternal := q.HideInternal && qLow == ""
 	byTrace := make(map[string]*traceAcc)
-	workTraces := 0 // traces in byTrace that show work
+	workTraces := 0                           // traces in byTrace that show work
+	listedBefore := make(map[string]struct{}) // on the page before, at its last time
 	visitSpan := func(rec *SpanRecord) {
 		acc, ok := byTrace[rec.TraceID]
 		if !ok {
+			if qLow == "" && q.AfterTraceID != "" {
+				if _, skip := listedBefore[rec.TraceID]; skip {
+					return
+				}
+				if rec.StartNs == q.UntilNs && rec.TraceID <= q.AfterTraceID {
+					listedBefore[rec.TraceID] = struct{}{}
+					return
+				}
+			}
 			acc = &traceAcc{
 				sum: TraceSummary{
 					TraceID:       rec.TraceID,
@@ -853,6 +906,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		f.sinceNs = max(f.sinceNs, sinceNs)
 		resumeNs = sinceNs
 	}
+	stoppedNs := int64(0)
 	if !bm25Used {
 		var scanTruncated bool
 		var coverage scanCoverage
@@ -865,19 +919,10 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		if res.Search != nil {
 			res.Search.RecentSpans = coverage.spans
 			if scanTruncated && coverage.lastNs > 0 {
-				// More spans can have the time of the last one, so the next page
-				// starts with that time, unless this page did not get past it.
-				stopped, past := coverage.lastNs+1, coverage.lastNs
-				if coverage.hidden {
-					// Do not tell the caller the time of a span of others.
-					past -= past % int64(time.Second)
-					stopped = past + int64(time.Second)
-				}
-				if f.untilNs > 0 && stopped > f.untilNs {
-					stopped = past
-				}
-				resumeNs = max(resumeNs, stopped)
+				resumeNs = max(resumeNs, coverage.resumeNs(f.untilNs))
 			}
+		} else if scanTruncated && coverage.lastNs > 0 {
+			stoppedNs = coverage.resumeNs(f.untilNs)
 		}
 	}
 	res.BM25Used = bm25Used
@@ -894,6 +939,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	})
 	scanTruncated := truncated
 	allChecked := true
+	gapNs := int64(0)
 	if qLow == "" && f.hidesSpans() {
 		// The work can be in spans the filter left out. Look for it until the page
 		// is full, with what is left of the scan limit. Traces that are not checked
@@ -907,7 +953,9 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 			}
 			if !acc.showsWork && !acc.checked {
 				if budget <= 0 {
-					truncated = truncated || hideInternal
+					if hideInternal {
+						truncated, gapNs = true, acc.sum.LatestStartNs
+					}
 					break
 				}
 				works, known, read, err := s.traceShowsWork(ctx, &f, acc.sum.TraceID, budget)
@@ -957,6 +1005,8 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	}
 	if res.Search != nil {
 		res.Search.setOlder(all, offset+limit, resumeNs)
+	} else {
+		res.setOlder(&q, gapNs, stoppedNs)
 	}
 	if q.Snippets && needPayloads {
 		for i := range res.Traces[:min(len(res.Traces), maxSnippetsPerQuery)] {
@@ -1507,6 +1557,9 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 				continue
 			}
 			if matched >= f.maxScanSpans {
+				if f.coverage != nil {
+					f.coverage.lastNs = rec.StartNs
+				}
 				return matched, docFetches, true, nil
 			}
 			if !visit(&rec, newestFirst) {
@@ -1585,6 +1638,7 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
 				return false, err
 			}
+			coverage.lastNs, coverage.hidden = rec.StartNs, !f.scope.allows(&rec)
 		}
 		if !f.matches(&rec) {
 			return true, nil

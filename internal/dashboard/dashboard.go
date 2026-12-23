@@ -3258,6 +3258,12 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 			"has_more":      res.HasMore,
 			"search":        res.Search,
 		}
+		if res.OlderUntil != "" {
+			body["older_until"] = res.OlderUntil
+			if res.OlderAfter != "" {
+				body["older_after"] = res.OlderAfter
+			}
+		}
 		if res.SummariesRead > 0 {
 			body["summaries_read"] = res.SummariesRead
 		}
