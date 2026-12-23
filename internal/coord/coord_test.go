@@ -3,6 +3,7 @@ package coord
 import (
 	"context"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -165,6 +166,92 @@ func TestLeaseLifecycleHeartbeatStaleTakeoverAndOverride(t *testing.T) {
 	})
 	if err != nil || !rel.OK || !rel.Released || rel.Lease.State != "released" {
 		t.Fatalf("release C failed: res=%+v err=%v", rel, err)
+	}
+}
+
+func TestOverrideLease_OnlyTheLeaseThatWasSeen(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	svc.nowFn = func() time.Time { return now }
+
+	const resource = "example/repo#PR-1"
+	acquire := func(agent string) LeaseRecord {
+		t.Helper()
+		res, err := svc.AcquireLease(ctx, AcquireLeaseInput{Resource: resource, Repo: "example/repo", AgentID: agent, TTLSec: 60})
+		if err != nil || !res.OK || res.Lease == nil {
+			t.Fatalf("AcquireLease(%s): res=%+v err=%v", agent, res, err)
+		}
+		return *res.Lease
+	}
+	release := func(agent string, lease LeaseRecord) {
+		t.Helper()
+		if res, err := svc.ReleaseLease(ctx, ReleaseLeaseInput{Resource: resource, AgentID: agent, LeaseID: lease.LeaseID}); err != nil || !res.Released {
+			t.Fatalf("ReleaseLease(%s): res=%+v err=%v", agent, res, err)
+		}
+	}
+	retire := func(id string, fence int64, force bool) LeaseResult {
+		t.Helper()
+		res, err := svc.OverrideLease(ctx, OverrideLeaseInput{
+			Resource: resource, AgentID: "owner", Reason: "test", Force: force, ReleaseOnly: true,
+			ExpectedLeaseID: id, ExpectedFenceToken: fence,
+		})
+		if err != nil {
+			t.Fatalf("OverrideLease: %v", err)
+		}
+		return res
+	}
+	// refused checks that the stored lease is the same as before.
+	refused := func(name string, id string, fence int64, force bool) {
+		t.Helper()
+		before, err := svc.InspectLease(ctx, resource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := retire(id, fence, force)
+		if res.OK || res.Overridden || res.Conflict != "LEASE_CHANGED" || res.Guidance == "" {
+			t.Fatalf("%s: want LEASE_CHANGED, got %+v", name, res)
+		}
+		after, err := svc.InspectLease(ctx, resource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(before, after) || !reflect.DeepEqual(res.CurrentHolder, before) {
+			t.Fatalf("%s: lease changed\nbefore %+v\nafter  %+v\nanswer %+v", name, before, after, res.CurrentHolder)
+		}
+	}
+
+	refused("no lease at all", "lease-x", 0, true)
+
+	first := acquire("agent-a")
+	release("agent-a", first)
+	refused("released", first.LeaseID, first.FenceToken, true)
+
+	second := acquire("agent-b")
+	refused("taken by another agent", first.LeaseID, first.FenceToken, true)
+	refused("another fence token only", "", first.FenceToken, true)
+	refused("another id only", first.LeaseID, 0, false)
+	release("agent-b", second)
+
+	// The same agent with a new lease is another lease, too.
+	third := acquire("agent-b")
+	refused("the same agent, a new lease", second.LeaseID, second.FenceToken, true)
+
+	// The one that was seen: "force" is still needed while it is active.
+	if res := retire(third.LeaseID, third.FenceToken, false); res.Conflict != "OVERRIDE_REQUIRES_FORCE" {
+		t.Fatalf("active lease without force: %+v", res)
+	}
+	now = now.Add(2 * time.Minute)
+	if res := retire(" "+third.LeaseID+" ", third.FenceToken, false); !res.OK || !res.Overridden || res.Lease.FenceToken != third.FenceToken+1 {
+		t.Fatalf("abandoned lease: %+v", res)
+	}
+	refused("retired twice", third.LeaseID, third.FenceToken, false)
+	refused("retired twice, by its id only", third.LeaseID, 0, false)
+
+	// Without the new fields it is as it was.
+	if res := retire("", 0, false); !res.OK || len(res.Lease.OverrideHistory) != 2 {
+		t.Fatalf("without an expected lease: %+v", res)
 	}
 }
 

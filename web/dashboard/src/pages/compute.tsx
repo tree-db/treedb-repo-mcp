@@ -4,9 +4,9 @@ import { isAbandoned, LEASE_STATUS_OPTIONS, leasesPath } from '@app/views/comput
 import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
 import { definePage, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';
 import { EmptyState, ErrorState, Skeleton, TextFilter } from '../shared/parts';
-import { ActsProvider, onlyOnce, useNewActs } from '../shared/act';
+import { ActsProvider, type HeldLease, onlyOnce, useNewActs } from '../shared/act';
 import { ClaimLease, RegisterHost } from './compute/forms';
-import { countsOf, type Held, HeldBadges, type HeldLease, HeldList, heldOf } from './compute/held';
+import { countsOf, type Held, HeldBadges, HeldList, heldOf, OVERRIDE, overrideOf } from './compute/held';
 import { Hosts, hostsOf, type Pool, PoolBadges, WaitingBadges, WaitingList, waitingOf } from './compute/hosts';
 
 interface Filters { status: string; repo: string; holder: string }
@@ -17,7 +17,7 @@ interface Answer {
   heldError: string;
   status: string; // the one that the leases were asked for
 }
-interface Outcome { released: number; total: number; failures: { resource: string; error: string }[] }
+interface Outcome { text: string; failures: { resource: string; error: string }[] }
 
 const NONE: Filters = { status: 'open', repo: '', holder: '' };
 
@@ -100,18 +100,21 @@ function ComputePage({ loaded, stale, failure }: PageProps<Answer>) {
       const answer = await now.api.get(leasesPath(wanted, 500));
       const leases: HeldLease[] = (answer?.leases || []).filter((lease: HeldLease) => isAbandoned(lease) && (!holder || String(lease.holder_agent_id || '').trim() === holder));
       const failures: Outcome['failures'] = [];
-      for (const { resource, repo = '' } of leases) {
+      let skipped = 0; // held again, taken by another agent, or retired by somebody else in the meantime
+      for (const lease of leases) {
         if (!here.current) return;
         try {
-          await now.api.post('/api/leases/override', { resource, repo, agent_id: 'owner', reason: 'stale lease cleanup via dashboard', force: false, release_only: true });
+          await now.api.post(OVERRIDE, { ...overrideOf(lease, 'stale lease cleanup via dashboard', false), release_only: true });
         } catch (err) {
-          failures.push({ resource, error: (err as Error)?.message || 'failed' });
+          if ((err as { status?: number })?.status === 409) skipped += 1;
+          else failures.push({ resource: lease.resource, error: (err as Error)?.message || 'failed' });
         }
       }
       if (!here.current) return;
       const [total, failed] = [leases.length, failures.length];
-      setOutcome({ released: total - failed, total, failures });
-      ui.emitToast(`Released ${total - failed} of ${total} stale leases${failed ? ` (${failed} failed)` : ''}`, failed ? 'danger' : 'ok');
+      const text = `Released ${total - failed - skipped} of ${total} stale leases${skipped ? `, skipped ${skipped} that changed meanwhile` : ''}`;
+      setOutcome({ text, failures });
+      ui.emitToast(`${text}${failed ? ` (${failed} failed)` : ''}`, failed ? 'danger' : 'ok');
       await everything();
     } catch (err) {
       if (here.current) ui.emitToast((err as Error)?.message || 'Failed to load stale leases', 'danger');
@@ -199,7 +202,7 @@ function ComputePage({ loaded, stale, failure }: PageProps<Answer>) {
           {outcome && (
             <div className="leases-outcome-host">
               <div className={`release-outcome-banner${outcome.failures.length ? ' has-errors' : ''}`} role="status">
-                <span>{`Released ${outcome.released} of ${outcome.total} stale leases${outcome.failures.length ? ` — failed: ${outcome.failures.map((f) => `${f.resource}: ${f.error}`).join('; ')}` : ''}`}</span>
+                <span>{`${outcome.text}${outcome.failures.length ? ` — failed: ${outcome.failures.map((f) => `${f.resource}: ${f.error}`).join('; ')}` : ''}`}</span>
                 <button type="button" className="btn btn-sm btn-ghost" onClick={() => setOutcome(null)}>Dismiss</button>
               </div>
             </div>

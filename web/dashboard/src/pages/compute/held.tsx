@@ -2,23 +2,15 @@
 import { heldLeaseBadge, heldLeaseFacts, heldLeaseTiming, isAbandoned, matchesLease, UNLOCKED } from '@app/views/compute-rules.js';
 import { useFrame } from '../../shared/page';
 import { EmptyState, namesOf } from '../../shared/parts';
-import { ActButton, CancelButton, Confirm, useActs, useNextFocus } from '../../shared/act';
+import { ActButton, CancelButton, Confirm, type HeldLease, useActs, useNextFocus } from '../../shared/act';
 
-export interface HeldLease {
-  resource: string;
-  repo?: string;
-  lease_id?: string;
-  fence_token?: number;
-  holder_agent_id?: string;
-  summary?: string;
-  state?: string;
-  is_stale?: boolean;
-  release_reason?: string;
-}
 export interface Held { leases?: HeldLease[]; summary?: { active_count?: number; stale_count?: number } }
 
-const OVERRIDE = '/api/leases/override';
+export const OVERRIDE = '/api/leases/override';
 const REASON = 'override via dashboard';
+// The server changes nothing when the resource has another lease by now than the one that was shown.
+export const overrideOf = ({ resource, repo = '', lease_id, fence_token }: HeldLease, reason: string, force: boolean) =>
+  ({ resource, repo, agent_id: 'owner', reason, force, expected_lease_id: lease_id, expected_fence_token: fence_token });
 
 function TakeOver({ about, lease }: { about: string; lease: HeldLease }) {
   const { ui } = useFrame();
@@ -29,10 +21,10 @@ function TakeOver({ about, lease }: { about: string; lease: HeldLease }) {
     const reason = draft!.reason.trim();
     if (!reason) return ui.emitToast('Override reason is required', 'danger');
     void act({
-      about, path: OVERRIDE, body: { resource, repo: lease.repo || '', agent_id: 'owner', reason, force: false },
+      about, path: OVERRIDE, body: overrideOf(lease, reason, false),
       done: `Took over lease ${resource}`, failed: `Override failed for ${resource}`,
       after: () => setDraft(null),
-      held: (holder) => { setDraft(null); ask({ about, kind: 'override', reason, holder }); },
+      held: (now) => { setDraft(null); ask({ about, kind: 'override', reason, lease: now }); },
     });
   };
   return (
@@ -47,13 +39,14 @@ function TakeOver({ about, lease }: { about: string; lease: HeldLease }) {
 function HeldActions({ about, lease }: { about: string; lease: HeldLease }) {
   const { act, question, ask, draft, setDraft } = useActs();
   const { resource } = lease;
-  const repo = lease.repo || '';
   const holder = lease.holder_agent_id || '';
-  // The page can be older than the lease: another agent may hold it by now.
-  const holds = `Active lease (${question?.holder || holder}).`;
+  // The page can be older than the lease: another agent may hold it by now. The question is about that one.
+  const asked = question?.lease || lease;
+  const holds = `${asked.state === 'stale' && asked !== lease ? 'Abandoned' : 'Active'} lease (${asked.holder_agent_id || holder}).`;
+  const askAgain = (now?: HeldLease) => ask({ ...question!, lease: now });
   const data = { 'data-resource': resource };
   const stale = isAbandoned(lease);
-  const release = (force: boolean) => ({ about, path: OVERRIDE, body: { resource, repo, agent_id: 'owner', reason: 'released via dashboard', force, release_only: true } });
+  const release = (which: HeldLease, force: boolean) => ({ about, path: OVERRIDE, body: { ...overrideOf(which, 'released via dashboard', force), release_only: true } });
 
   if (!stale && String(lease.state || '').toLowerCase() !== 'active') {
     return <div className="coop-lease-actions"><span className="muted">{lease.release_reason || '—'}</span></div>;
@@ -72,7 +65,7 @@ function HeldActions({ about, lease }: { about: string; lease: HeldLease }) {
     return (
       <div className="coop-lease-actions inline-confirm">
         <Confirm about={about} text={`${holds} Force release?`} action="confirm-force-retire" opener="retire-lease" label="Confirm Force Release" data={data}
-          onPress={() => void act({ ...release(true), done: `Force-released lease ${resource}`, failed: `Force release failed for ${resource}`, after: () => ask(null) })} />
+          onPress={() => void act({ ...release(asked, true), done: `Force-released lease ${resource}`, failed: `Force release failed for ${resource}`, after: () => ask(null), held: askAgain })} />
       </div>
     );
   }
@@ -81,8 +74,8 @@ function HeldActions({ about, lease }: { about: string; lease: HeldLease }) {
       <div className="coop-lease-actions inline-confirm">
         <Confirm about={about} text={`${holds} Force override?`} action="confirm-force-override" opener="start-override-lease" label="Confirm Force Override" data={data}
           onPress={() => void act({
-            about, path: OVERRIDE, body: { resource, repo, agent_id: 'owner', reason: question.reason || REASON, force: true },
-            done: `Force-overrode lease ${resource}`, failed: `Force override failed for ${resource}`, after: () => ask(null),
+            about, path: OVERRIDE, body: overrideOf(asked, question.reason || REASON, true),
+            done: `Force-overrode lease ${resource}`, failed: `Force override failed for ${resource}`, after: () => ask(null), held: askAgain,
           })} />
       </div>
     );
@@ -90,7 +83,7 @@ function HeldActions({ about, lease }: { about: string; lease: HeldLease }) {
   if (draft?.about === about) return <TakeOver about={about} lease={lease} />;
   return (
     <div className="coop-lease-actions">
-      <ActButton about={about} action="retire-lease" {...data} onPress={() => void act({ ...release(false), done: `Released lease ${resource}`, failed: `Failed to release ${resource}`, held: (now) => ask({ about, kind: 'release', holder: now }) })}>
+      <ActButton about={about} action="retire-lease" {...data} onPress={() => void act({ ...release(lease, false), done: `Released lease ${resource}`, failed: `Failed to release ${resource}`, held: (now) => ask({ about, kind: 'release', lease: now }) })}>
         {stale ? 'Retire' : 'Release'}
       </ActButton>
       <ActButton about={about} action="start-override-lease" {...data} onPress={() => { ask(null); setDraft({ about, reason: REASON }); }}>Override</ActButton>

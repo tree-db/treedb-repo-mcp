@@ -8,7 +8,7 @@ const now = Math.floor(Date.now() / 1000);
 const lease = (id: string, more = {}) => ({ lease_id: id, host_id: 'h1', holder_agent_id: `agent-${id}`, workload: 'go-build', slots: 1, state: 'active', affirm_in_sec: 90, repo: 'org/repo', task_ref: '#1', ...more });
 const host = (more = {}, own = {}) => ({ host: { host_id: 'h1', status: 'active', max_slots: 4, cores: 8, os: 'linux', arch: 'amd64', kind: 'lan', ...own }, used_slots: 1, active_leases: [], stale_leases: [], ...more });
 const waiter = (id: string, more = {}) => ({ waiter_id: id, agent_id: `agent-${id}`, workload: 'bench', created_at: now - 95, ...more });
-const held = (resource: string, more = {}) => ({ resource, repo: 'org/repo', lease_id: `l-${resource}`, holder_agent_id: 'worker', state: 'active', expires_in_sec: 420, ...more });
+const held = (resource: string, more = {}) => ({ resource, repo: 'org/repo', lease_id: `l-${resource}`, fence_token: 3, holder_agent_id: 'worker', state: 'active', expires_in_sec: 420, ...more });
 const abandoned = (resource: string, more = {}) => held(resource, { state: 'stale', is_stale: true, stale_for_sec: 640, ...more });
 const answer = (compute: object | null, leases: object | null) => ({ results: {
   compute: compute ? { status: 200, body: compute } : { status: 500, body: { error: 'pool down' } },
@@ -25,7 +25,9 @@ const press = async (name: string, n = 0) => { clock += 1000; act(name, n).click
 const again = async (name: string, detail = 0) => { act(name).dispatchEvent(new MouseEvent('click', { bubbles: true, detail })); await tick(); };
 const paths = () => api.batch.mock.calls.map((c) => c[0].map((r: { path: string }) => r.path));
 const leasePath = () => paths().at(-1)![1];
-const refused = () => Object.assign(new Error('active lease'), { status: 409 });
+const refused = (result?: object) => Object.assign(new Error('active lease'), { status: 409, body: { result } });
+const changed = (current_holder?: object) => refused({ conflict: 'LEASE_CHANGED', current_holder });
+const seen = (resource: string) => ({ expected_lease_id: `l-${resource}`, expected_fence_token: 3 });
 const type = (css: string, text: string, how: string) => { const field = $<HTMLInputElement>(css); field.focus(); field.value = text; field.dispatchEvent(new Event(how, { bubbles: true })); };
 // As typing does it: React sees only a change that did not come from the page itself.
 const write = (css: string, text: string) => { const field = $<HTMLInputElement>(css); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, text); field.dispatchEvent(new Event('input', { bubbles: true })); };
@@ -166,18 +168,18 @@ test('agents that wait, and hosts that are offered to one', async () => {
 test('what agents have claimed', async () => {
   await show(pool(), { leases: [
     held('issue:1', { branch: 'b', task_ref: '#1', holder_host: 'h', heartbeat_count: 4, last_heartbeat_at: now - 60, fence_token: 3, summary: 'the work' }), abandoned('issue:2', { repo: '' }),
-    held('issue:3', { state: 'released', released_at: now - 120, release_reason: 'done' }), held('issue:4', { state: 'overridden' }),
+    held('issue:3', { state: 'released', released_at: now - 120, release_reason: 'done' }), held('issue:4', { state: 'overridden', fence_token: 0 }),
   ], summary: { active_count: 1, stale_count: 2 } });
   expect(texts('#leasesPanel .panel-summary-badges .badge')).toEqual(['1 active', '2 abandoned', '1 open']);
   expect(texts('.coop-lease-row')).toEqual([
     'activeissue:1org/repo#3the workworker · branch:b · #1 · @h · 4 hb · last 1m agoexpires in 7mReleaseOverride',
-    'releasedissue:3org/repoworkerreleased 2m agodone', 'overriddenissue:4org/repoworkeroverridden—',
+    'releasedissue:3org/repo#3workerreleased 2m agodone', 'overriddenissue:4org/repoworkeroverridden—',
   ]);
   button('all').click();
   await tick();
   expect(leasePath()).toBe('/api/leases?status=all&limit=200');
   expect($$('[aria-pressed=true]').map((b) => b.textContent)).toEqual(['all']);
-  expect($('.coop-lease-row.is-stale').textContent).toBe('abandonedissue:2workernot closed cleanly · 10m 40sRetireOverride');
+  expect($('.coop-lease-row.is-stale').textContent).toBe('abandonedissue:2#3workernot closed cleanly · 10m 40sRetireOverride');
 });
 
 test('releasing: my own, one of an agent, and one that is still active', async () => {
@@ -187,7 +189,7 @@ test('releasing: my own, one of an agent, and one that is still active', async (
   api.post.mockRejectedValueOnce(refused());
   act('retire-lease').focus();
   await press('retire-lease');
-  const body = { resource: 'theirs', repo: 'org/repo', agent_id: 'owner', reason: 'released via dashboard', release_only: true };
+  const body = { resource: 'theirs', repo: 'org/repo', agent_id: 'owner', reason: 'released via dashboard', release_only: true, ...seen('theirs') };
   expect(api.post.mock.calls[1]).toEqual(['/api/leases/override', { ...body, force: false }]);
   expect([ui.emitToast.mock.calls.length, $('.confirm-label').textContent, document.activeElement!.textContent]).toEqual([1, 'Active lease (worker). Force release?', 'Cancel']);
   await press('confirm-force-retire');
@@ -212,7 +214,7 @@ test('taking a lease over: a reason, and a question when it is still active', as
   expect([$('.override-reason-input'), field.value]).toEqual([field, ' urgent ']);
   api.post.mockRejectedValueOnce(refused());
   await press('submit-override-lease');
-  const body = { resource: 'x', repo: 'org/repo', agent_id: 'owner', reason: 'urgent' };
+  const body = { resource: 'x', repo: 'org/repo', agent_id: 'owner', reason: 'urgent', ...seen('x') };
   expect($('.confirm-label').textContent).toBe('Active lease (worker). Force override?');
   await press('confirm-force-override');
   expect(api.post.mock.calls).toEqual([['/api/leases/override', { ...body, force: false }], ['/api/leases/override', { ...body, force: true }]]);
@@ -256,7 +258,7 @@ test('retiring all abandoned leases, one after the other', async () => {
   api.post.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('held again'));
   slow.done({ leases: [abandoned('a'), held('b'), abandoned('c', { holder_agent_id: 'worker-2' }), abandoned('d')] });
   await tick();
-  expect(api.post.mock.calls.map((c) => c[1])).toEqual(['a', 'd'].map((resource) => ({ resource, repo: 'org/repo', agent_id: 'owner', reason: 'stale lease cleanup via dashboard', force: false, release_only: true })));
+  expect(api.post.mock.calls.map((c) => c[1])).toEqual(['a', 'd'].map((resource) => ({ resource, repo: 'org/repo', agent_id: 'owner', reason: 'stale lease cleanup via dashboard', force: false, release_only: true, ...seen(resource) })));
   expect($('.release-outcome-banner.has-errors span').textContent).toBe('Released 1 of 2 stale leases — failed: d: held again');
   expect(ui.emitToast.mock.lastCall).toEqual(['Released 1 of 2 stale leases (1 failed)', 'danger']);
   expect(api.batch.mock.calls.length).toBe(3); // the first one, the filter, and after the work
@@ -518,11 +520,62 @@ test('the question names who holds the lease now, and closes when another lease 
   await show(pool(), leasesOf(abandoned('x', { holder_agent_id: 'before' })));
   button('all').click();
   await tick();
-  api.post.mockRejectedValueOnce(Object.assign(refused(), { body: { error: 'active lease', result: { current_holder: { ...held('x'), holder_agent_id: 'later' } } } }));
+  api.post.mockRejectedValueOnce(refused({ conflict: 'OVERRIDE_REQUIRES_FORCE', current_holder: held('x', { holder_agent_id: 'later' }) }));
   await press('retire-lease');
   expect(texts('.confirm-label')).toEqual(['Active lease (later). Force release?']);
   await show(pool(), leasesOf(held('x', { lease_id: 'other', holder_agent_id: 'later' })));
   expect($('.confirm-label')).toBe(null);
+});
+
+test('a lease that another agent took meanwhile: the question is about that one', async () => {
+  await show(pool(), leasesOf(held('x')));
+  const ids = () => api.post.mock.calls.map((c) => [c[1].force, c[1].expected_lease_id, c[1].expected_fence_token]);
+  const other = (n: number, more = {}) => held('x', { lease_id: `other-${n}`, fence_token: 3 + n, holder_agent_id: `agent-${n}`, ...more });
+  // Released, between the question and the answer more than once.
+  api.post.mockRejectedValueOnce(refused()).mockRejectedValueOnce(changed(other(1))).mockRejectedValueOnce(changed(other(2, { state: 'stale' })));
+  await press('retire-lease');
+  await press('confirm-force-retire');
+  expect(texts('.confirm-label')).toEqual(['Active lease (agent-1). Force release?']);
+  await press('confirm-force-retire');
+  expect(texts('.confirm-label')).toEqual(['Abandoned lease (agent-2). Force release?']);
+  expect(ui.emitToast).not.toHaveBeenCalled();
+  await press('confirm-force-retire');
+  expect(ids()).toEqual([[false, 'l-x', 3], [true, 'l-x', 3], [true, 'other-1', 4], [true, 'other-2', 5]]);
+  expect([$('.confirm-label'), ui.emitToast.mock.lastCall]).toEqual([null, ['Force-released lease x', 'ok']]);
+  // Taken over, with the reason that was written.
+  api.post.mockClear();
+  api.post.mockRejectedValueOnce(changed(other(1))).mockRejectedValueOnce(changed(other(2)));
+  await press('start-override-lease');
+  write('.override-reason-input', 'urgent');
+  await press('submit-override-lease');
+  expect(texts('.confirm-label')).toEqual(['Active lease (agent-1). Force override?']);
+  await press('confirm-force-override');
+  expect(texts('.confirm-label')).toEqual(['Active lease (agent-2). Force override?']);
+  await press('confirm-force-override');
+  expect(ids()).toEqual([[false, 'l-x', 3], [true, 'other-1', 4], [true, 'other-2', 5]]);
+  expect(api.post.mock.calls.map((c) => c[1].reason)).toEqual(['urgent', 'urgent', 'urgent']);
+});
+
+test('a lease that ended meanwhile: the reason, and the new list', async () => {
+  for (const now of [held('x', { state: 'released' }), undefined]) {
+    await show(pool(), leasesOf(held('x')));
+    api.post.mockRejectedValueOnce(refused()).mockRejectedValueOnce(changed(now));
+    await press('retire-lease');
+    api.batch.mockResolvedValue(answer(pool(), leasesOf()));
+    await press('confirm-force-retire');
+    expect([ui.emitToast.mock.lastCall, $('.confirm-label'), act('retire-lease')]).toEqual([['active lease', 'danger'], null, undefined]);
+  }
+});
+
+test('retiring all: what changed meanwhile is skipped, and is no failure', async () => {
+  await show(pool(), leasesOf(abandoned('a')));
+  api.get.mockResolvedValueOnce({ leases: [abandoned('a'), abandoned('b'), abandoned('c')] });
+  api.post.mockResolvedValueOnce({}).mockRejectedValueOnce(changed(held('b'))).mockRejectedValueOnce(refused());
+  button('abandoned').click();
+  await tick();
+  await press('release-all-stale');
+  expect([$('.release-outcome-banner').className, $('.release-outcome-banner span').textContent]).toEqual(['release-outcome-banner', 'Released 1 of 3 stale leases, skipped 2 that changed meanwhile']);
+  expect(ui.emitToast.mock.lastCall).toEqual(['Released 1 of 3 stale leases, skipped 2 that changed meanwhile', 'ok']);
 });
 
 test('abandoned leases are not retired while the list of a new filter is on its way', async () => {
