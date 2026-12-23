@@ -201,7 +201,7 @@ test('the chosen row comes to the middle, and a move by key scrolls just enough'
 });
 
 test('a taller window shows more rows, and an opened trace starts at its top', async () => {
-  let grow = () => {};
+  let grow: (() => void) | undefined;
   vi.stubGlobal('ResizeObserver', class { constructor(readonly told: () => void) {} observe() { grow = this.told; } disconnect() {} });
   const rect = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue({ top: -100 } as DOMRect);
   await open(Array.from({ length: 200 }, (_, i) => node(`r${i}`)));
@@ -209,9 +209,8 @@ test('a taller window shows more rows, and an opened trace starts at its top', a
   expect(went().some((name) => name.includes('waterfall-panel'))).toBe(true);
   const before = $$('.waterfall-row').length;
   Object.defineProperty($('.waterfall-list'), 'clientHeight', { value: 1800 });
-  grow();
-  await tick();
-  expect($$('.waterfall-row').length).toBeGreaterThan(before + 20);
+  await vi.waitFor(() => grow!()); // once, as soon as the page listens
+  await vi.waitFor(() => expect($$('.waterfall-row').length).toBeGreaterThan(before + 20));
   vi.unstubAllGlobals();
 });
 

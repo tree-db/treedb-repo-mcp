@@ -236,6 +236,7 @@ test('resolving shows the new state, and an older answer does not undo it', asyn
   expect(button('Resolve').getAttribute('aria-disabled')).toBe('true');
   saved.done(detail(issue('f1', { state: 'resolved' })));
   await tick();
+  expect(get.mock.calls.at(-1)![1].signal.aborted).toBe(true);
   refresh.done(detail(issue('f1')));
   await pending;
   expect($('.badge').textContent).toBe('Resolved');

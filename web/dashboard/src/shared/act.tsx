@@ -1,14 +1,16 @@
 // Buttons that change something: once at a time for each host or lease, and with a question before what cannot be undone.
 import { type ComponentProps, createContext, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { useFrame } from '../../shared/page';
+import { useFrame } from './page';
 
 interface Task {
   about: string; // the host or lease, by its key
   path: string;
   body: object;
-  done: string;
+  done?: string; // nothing is said without it
   failed: string; // when the server gives no reason
-  after?: () => void; // once it is done
+  after?: (answer: any) => void; // once it is done
+  onError?: (reason: string) => void; // for a page that also shows it
+  changes?: boolean; // false when there is nothing to read again
   held?: (holder: string) => void; // when an agent still holds the lease
 }
 // The question about a host or lease that is open now.
@@ -28,6 +30,8 @@ export interface Acts {
   // When the buttons of a host or lease last changed. A second Enter would otherwise press what is there now:
   // "Confirm", or the opposite of what was just done.
   moved: RefObject<Map<string, number>>;
+  // Where each of them was last clicked. When its row goes away, the next one is there, and an impatient second click would press that.
+  spots: RefObject<Map<string, [number, number]>>;
 }
 const SETTLE = 800; // ms
 
@@ -57,41 +61,53 @@ export function useNewActs(again: () => Promise<void>): Acts {
   const [draft, setDraft] = useState<Draft | null>(null);
   const back = useRef('');
   const moved = useRef(new Map<string, number>());
+  const spots = useRef(new Map<string, [number, number]>());
   const move = (about: string) => { moved.current.set(about, performance.now()); };
   const ask = (next: Question | null) => {
     if (next) move(next.about);
     setQuestion(next);
   };
-  const act = async ({ about, path, body, done, failed, after, held }: Task) => {
+  const act = async ({ about, path, body, done, failed, after, onError, changes = true, held }: Task) => {
     if (running.current.has(about)) return;
     running.current.add(about);
     setBusy(new Set(running.current));
     try {
-      await api.post(path, body);
+      const answer = await api.post(path, body);
       if (!here.current) return;
-      after?.();
-      ui.emitToast(done, 'ok');
-      await again();
+      after?.(answer);
+      if (done) ui.emitToast(done, 'ok');
+      if (changes) await again();
       move(about);
     } catch (err) {
       if (!here.current) return;
       const { status, body: answer } = (err || {}) as { status?: number; body?: any };
-      if (held && status === 409) held(answer?.result?.current_holder?.holder_agent_id || '');
-      else ui.emitToast((err as Error)?.message || failed, 'danger');
+      if (held && status === 409) return held(answer?.result?.current_holder?.holder_agent_id || '');
+      const reason = (err as Error)?.message || failed;
+      onError?.(reason);
+      ui.emitToast(reason, 'danger');
     } finally {
       running.current.delete(about);
       setBusy(new Set(running.current));
     }
   };
-  return { act, again, here, busy, question, ask, draft, setDraft, back, moved };
+  return { act, again, here, busy, question, ask, draft, setDraft, back, moved, spots };
 }
 
 // A button of one host or lease. It is not turned off with "disabled", which would lose the focus.
-export function ActButton({ about, look = 'ghost', action, onPress, children, ...data }: { about: string; look?: string; action?: string; onPress: () => void; children: ReactNode } & ComponentProps<'button'>) {
-  const { busy, back, moved } = useActs();
+// With type="submit", it sends its form, also when somebody presses Enter in a field.
+export function ActButton({ about, look = 'ghost', action, onPress, children, ...data }: { about: string; look?: string; action?: string; onPress?: () => void; children: ReactNode } & ComponentProps<'button'>) {
+  const { busy, back, moved, spots } = useActs();
   const button = useRef<HTMLButtonElement>(null);
   // "detail" counts the clicks at one place: more than one is a double click, also when another button is there by now.
-  const press = (ev: MouseEvent) => { if (!busy.has(about) && ev.detail < 2 && !(performance.now() - moved.current.get(about)! <= SETTLE)) onPress(); };
+  const waits = (who: string) => busy.has(who) || performance.now() - moved.current.get(who)! <= SETTLE;
+  const press = (ev: MouseEvent) => {
+    // On the screen, not on the page: a message above can move everything, while the pointer stays where it is.
+    const { clientX: x, clientY: y, detail } = ev; // detail is 0 for a key
+    const taken = detail > 0 && [...spots.current].some(([who, at]) => waits(who) && Math.hypot(x - at[0], y - at[1]) < 10);
+    if (waits(about) || detail > 1 || taken) return ev.preventDefault();
+    spots.current.set(about, [x, y]);
+    onPress?.();
+  };
   // After "Cancel", the button that opened the question has the focus again.
   useLayoutEffect(() => {
     if (!action || back.current !== `${action} ${about}`) return;

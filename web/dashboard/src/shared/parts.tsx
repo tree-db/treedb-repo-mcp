@@ -149,3 +149,7 @@ export function TextFilter({ value, onDone, ...rest }: { value: string; onDone: 
   }, []);
   return <input type="text" {...rest} ref={field} />;
 }
+
+export function StatusDot({ tone, children }: { tone: string; children: string }) {
+  return <span className="status-inline"><span className={`sdot ${tone}`} aria-hidden="true" /><span className="status-inline-text">{children}</span></span>;
+}

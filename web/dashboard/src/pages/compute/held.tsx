@@ -2,7 +2,7 @@
 import { heldLeaseBadge, heldLeaseFacts, heldLeaseTiming, isAbandoned, matchesLease, UNLOCKED } from '@app/views/compute-rules.js';
 import { useFrame } from '../../shared/page';
 import { EmptyState, namesOf } from '../../shared/parts';
-import { ActButton, CancelButton, Confirm, useActs, useNextFocus } from './act';
+import { ActButton, CancelButton, Confirm, useActs, useNextFocus } from '../../shared/act';
 
 export interface HeldLease {
   resource: string;
