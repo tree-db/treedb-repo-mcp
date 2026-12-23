@@ -63,6 +63,16 @@ func TestCommitOverlayCache_ByteBudgetTTLAndStaleBase(t *testing.T) {
 		t.Fatal("expected k2 retained")
 	}
 
+	// Single entry exceeding maxBytes must not be admitted or evict k2.
+	kHuge := overlayKey{repoDir: "/r", baseSHA: "base1", targetSHA: "huge"}
+	c.put(kHuge, makeOverlay(5000))
+	if _, ok := c.get(kHuge); ok {
+		t.Fatal("expected oversized entry rejected from cache")
+	}
+	if _, ok := c.get(k2); !ok {
+		t.Fatal("expected k2 retained after rejecting oversized entry")
+	}
+
 	// Advancing baseSHA prunes superseded entries for that repo only.
 	kOther := overlayKey{repoDir: "/other", baseSHA: "base1", targetSHA: "t3"}
 	c.put(kOther, makeOverlay(100))

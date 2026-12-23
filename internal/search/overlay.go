@@ -74,6 +74,7 @@ type overlayFile struct {
 	TopDir            string
 	SubDir            string
 	OKFIsConcept      bool
+	OKFIsBundleIndex  bool
 	OKFBundle         string
 	OKFType           string
 	OKFTags           []string
@@ -286,6 +287,12 @@ func (c *commitOverlayCache) put(k overlayKey, val *commitOverlay) {
 	now := c.now()
 	c.evictExpiredLocked(now)
 	approx := estimateCommitOverlayBytes(val)
+	if c.maxBytes > 0 && approx > c.maxBytes {
+		if el, ok := c.entries[k]; ok {
+			c.removeLocked(el)
+		}
+		return
+	}
 	if el, ok := c.entries[k]; ok {
 		item := el.Value.(*overlayCacheItem)
 		c.bytes -= item.approxBytes
@@ -1536,8 +1543,11 @@ func buildOverlayFileWithOKFAndChunks(cfg config.Config, spec store.TextAnalyzer
 			if parsedOKF.EffectiveTitle != "" {
 				chunkTitle = sanitizeOverlayUTF8(parsedOKF.EffectiveTitle)
 			}
-		} else if parsedOKF.Role == okf.RoleBundleIndex && parsedOKF.EffectiveTitle != "" {
-			chunkTitle = sanitizeOverlayUTF8(parsedOKF.EffectiveTitle)
+		} else if parsedOKF.Role == okf.RoleBundleIndex {
+			f.OKFIsBundleIndex = true
+			if parsedOKF.EffectiveTitle != "" {
+				chunkTitle = sanitizeOverlayUTF8(parsedOKF.EffectiveTitle)
+			}
 		}
 	}
 
@@ -1911,7 +1921,7 @@ func (e *Engine) searchOverlayCode(
 			clear(pathTerms)
 			totalTerms := fillTermFreqs(spec, ch.Body, bodyTerms)
 			fillTermFreqs(spec, ch.Path, pathTerms)
-			if f.OKFIsConcept && ch.Title != "" {
+			if (f.OKFIsConcept || f.OKFIsBundleIndex) && ch.Title != "" {
 				fillTermFreqs(spec, ch.Title, pathTerms)
 			}
 			excluded := false
