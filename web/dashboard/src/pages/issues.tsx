@@ -152,7 +152,7 @@ function NameTable({ title, param, names, low }: { title: string; param: string;
           <thead><tr><th scope="col">Name</th><th scope="col" className="num issue-col-count">Errors</th></tr></thead>
           <tbody>
             {top.map((n) => (
-              <tr key={n.name.toLowerCase()} data-row={n.name || '-'}>
+              <tr key={n.name} data-row={n.name || '-'}>
                 <td>
                   {n.name && param
                     ? <Link view="telemetry" to={{ subview: 'traces', params: { [param]: n.name } }}>{n.name}</Link>

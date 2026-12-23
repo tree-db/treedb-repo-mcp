@@ -18,6 +18,7 @@ const detail = (one: object, more = {}) => ({ ...counted, issue: one, samples: [
 let frame: Frame;
 let get: ReturnType<typeof vi.fn>;
 let post: ReturnType<typeof vi.fn>;
+let log: ReturnType<typeof vi.spyOn>; // React reports mistakes there, such as two rows with the same key
 const root = () => frame.root;
 const at = (params: Record<string, string> = {}) => { frame = { ...frame, state: { ...frame.state, params } }; return frame; };
 const show = async (params: Record<string, string>, answer: unknown) => { get.mockResolvedValueOnce(answer); await page.refresh(at(params)); };
@@ -27,6 +28,7 @@ const later = () => { let done!: (v: unknown) => void; const promise = new Promi
 const tick = () => new Promise((r) => setTimeout(r));
 
 beforeEach(() => {
+  log = vi.spyOn(console, 'error');
   document.body.innerHTML = '<a id="elsewhere" href="#x">x</a><main></main>';
   get = vi.fn();
   post = vi.fn();
@@ -38,7 +40,12 @@ beforeEach(() => {
   } as unknown as Frame;
   page.mount(frame);
 });
-afterEach(() => page.unmount());
+afterEach(() => {
+  page.unmount();
+  const reported = log.mock.calls;
+  log.mockRestore();
+  expect(reported).toEqual([]);
+});
 
 test('the list shows each error, and its links keep the filter, project and window', async () => {
   expect($('.skeleton-stack')).toBeTruthy();
@@ -121,11 +128,13 @@ test('the page itself counts as inside, for example after a click on plain text 
   expect(document.activeElement).toBe($('[data-row="f1"] a'));
 });
 
-test('a name that changes its case keeps the focus', async () => {
-  await show({ issue: 'f1' }, detail(issue('f1')));
-  $('[aria-label="Agents"] a').focus();
-  await show({ issue: 'f1' }, detail(issue('f1', { agents: names(['Ann', 3]) })));
-  expect(document.activeElement!.textContent).toBe('Ann');
+test('names that differ only in case are different names', async () => {
+  const agents = (...top: [string, number][]) => show({ issue: 'f1' }, detail(issue('f1', { agents: names(...top) })));
+  const shown = () => [...root().querySelectorAll('[aria-label="Agents"] tbody tr')].map((tr) => tr.textContent);
+  await agents(['Ann', 5], ['ann', 4]);
+  expect(shown()).toEqual(['Ann5', 'ann4']);
+  await agents(['bob', 9]);
+  expect(shown()).toEqual(['bob9']);
 });
 
 test('closing an error that the list no longer has moves the focus to the filter', async () => {
@@ -303,12 +312,13 @@ test('the chart can be read with the keyboard and as a table', async () => {
 });
 
 test('a mistake while drawing is shown, and the next refresh recovers', async () => {
-  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  log.mockImplementation(() => {});
   await show({}, list([issue('f1', { agents: null, trend: null })]));
   expect($('[role="alert"]')).toBeTruthy();
   await show({}, list([issue('f1')]));
   expect($('.issue-name').textContent).toBe('type f1');
-  log.mockRestore();
+  expect(log).toHaveBeenCalled();
+  log.mockClear();
 });
 
 test('a late answer changes the address no more once the page was left', async () => {
