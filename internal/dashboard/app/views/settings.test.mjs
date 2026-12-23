@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { notesFor, outcomeOf, placeOf, RULES } from './settings.js';
+import { notesFor, outcomeOf, placeOf, RULES } from './settings-rules.js';
 import { link } from './home.js';
 
 test('an alert opens its page inside the dashboard', () => {

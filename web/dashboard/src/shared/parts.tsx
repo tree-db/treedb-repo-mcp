@@ -33,7 +33,7 @@ export function TableArea({ label, className = '', ...rest }: { label: string } 
   return <div className={`table-wrap ${className}`.trim()} role="region" tabIndex={0} aria-label={label} {...rest} />;
 }
 
-export function When({ at, children }: { at: string; children?: ReactNode }) {
+export function When({ at, children }: { at: string | number; children?: ReactNode }) {
   return <span title={fmtLocalTime(at)}>{children ?? relTime(at)}</span>;
 }
 
