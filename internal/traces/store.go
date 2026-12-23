@@ -66,6 +66,8 @@ type TraceStore struct {
 	leafPackUnsupported   atomic.Bool
 	pruneMutationGen      atomic.Uint64
 	pruneSyncedGen        atomic.Uint64
+	pruneStripGen         atomic.Uint64
+	pruneStripSyncedGen   atomic.Uint64
 	syncDurableHook       func() error                   // optional test hook for syncDurable failure injection
 	pruneAfterChunkHook   func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
 	ownerUnlock           func()                         // releases per-directory ownership lock after clean-close marker publication
@@ -1232,6 +1234,7 @@ func (s *TraceStore) syncDurableContext(ctx context.Context) error {
 		return nil
 	}
 	mutGen := s.pruneMutationGen.Load()
+	stripGen := s.pruneStripGen.Load()
 	if s.syncDurableHook != nil {
 		if err := s.syncDurableHook(); err != nil {
 			return err
@@ -1243,6 +1246,12 @@ func (s *TraceStore) syncDurableContext(ctx context.Context) error {
 	if s.backend != nil {
 		if err := s.backend.Checkpoint(); err != nil {
 			return err
+		}
+	}
+	for {
+		cur := s.pruneStripSyncedGen.Load()
+		if cur >= stripGen || s.pruneStripSyncedGen.CompareAndSwap(cur, stripGen) {
+			break
 		}
 	}
 	for {

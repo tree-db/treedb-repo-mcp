@@ -29,13 +29,14 @@ const (
 	// is answered directly from the trace_summaries collection.
 	ExecutionPathTraceSummaries = "trace_summaries"
 
-	traceSummaryVersion   int64 = 3
-	maxSummaryTools             = 64
-	maxSummaryScanLimit         = 2000
-	summaryBackfillPage         = 256
-	summaryIdleWait             = 30 * time.Second
-	summaryRemovedWait          = 250 * time.Millisecond
-	summarySmallRecompute       = 128
+	traceSummaryVersion    int64 = 3
+	maxSummaryTools              = 64
+	maxSummaryScanLimit          = 2000
+	summaryBackfillPage          = 32
+	summaryDirtyRepairPage       = 256
+	summaryIdleWait              = 30 * time.Second
+	summaryRemovedWait           = 250 * time.Millisecond
+	summarySmallRecompute        = 128
 )
 
 var (
@@ -56,19 +57,21 @@ type activeRebuild struct {
 }
 
 type traceSummaries struct {
-	col           atomic.Pointer[collections.Collection] // nil when unavailable
-	inUse         atomic.Bool                            // StartSummaries() was called
-	ready         atomic.Bool                            // backfill finished and no fatal error
-	hasReadyState atomic.Bool                            // m:state on disk had v==traceSummaryVersion && ready==true
-	keptClean     atomic.Bool                            // no_wal_fast reopen matched .summaries_clean_v1
-	backfilling   atomic.Bool                            // full backfill currently scanning spans
+	col            atomic.Pointer[collections.Collection] // nil when unavailable
+	inUse          atomic.Bool                            // StartSummaries() was called
+	ready          atomic.Bool                            // backfill finished and no fatal error
+	hasReadyState  atomic.Bool                            // m:state on disk had v==traceSummaryVersion && ready==true
+	keptClean      atomic.Bool                            // no_wal_fast reopen matched .summaries_clean_v1
+	backfilling    atomic.Bool                            // full backfill currently scanning spans
+	droppedPending atomic.Bool                            // shutdown abandoned pending/active summary cleanup without writeSem
 
 	reconciledPruneGen atomic.Uint64
 	buildGen           atomic.Uint64 // bumped at start and end of every backfillAllSummaries
 
 	// Guarded by write lock (s.writeSem).
 	pendingRebuild map[string]struct{}
-	activeRebuilds map[string]*activeRebuild // only populated while a single-trace rebuild is scanning unlocked
+	rebuildHook    func(traceID string) error // optional test hook for rebuild failure injection
+	activeRebuilds map[string]*activeRebuild  // only populated while a single-trace rebuild is scanning unlocked
 
 	refill          atomic.Bool   // the collection was replaced, so all summaries must be rebuilt
 	resetGen        atomic.Uint64 // bumped every time resetSummaries replaces trace_summaries
@@ -78,10 +81,12 @@ type traceSummaries struct {
 	wake      chan struct{}
 	failWrite func() error // optional test hook, called before each summary mutation and flush
 
-	mu      sync.Mutex
-	stopped bool
-	cancel  context.CancelFunc
-	done    chan struct{}
+	mu       sync.Mutex
+	stopped  bool
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopCh   chan struct{}
+	stopOnce sync.Once
 
 	readyMu sync.Mutex
 	readyCh chan struct{}
@@ -535,6 +540,7 @@ func (s *TraceStore) openTraceSummaries() error {
 		s.summaries.pendingRebuild = make(map[string]struct{})
 		s.summaries.activeRebuilds = make(map[string]*activeRebuild)
 		s.summaries.readyCh = make(chan struct{})
+		s.summaries.stopCh = make(chan struct{})
 	}
 	s.summaries.col.Store(col)
 	if st, found, err := s.readSummariesState(context.Background()); err == nil && found && st.V == traceSummaryVersion && st.Ready {
@@ -692,7 +698,7 @@ func (s *TraceStore) summariesTrusted() bool {
 	if s.summaries.inUse.Load() && !s.summaries.ready.Load() {
 		return false
 	}
-	if s.summaries.unreadableCount.Load() > 0 {
+	if s.summaries.unreadableCount.Load() > 0 || s.summaries.droppedPending.Load() {
 		return false
 	}
 	trusted := true
@@ -876,9 +882,42 @@ func (s *TraceStore) stopSummaries() {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	sm.stopped = true
+	if sm.stopCh != nil {
+		sm.stopOnce.Do(func() { close(sm.stopCh) })
+	}
 	if sm.done != nil {
 		sm.cancel()
 		<-sm.done
+	}
+}
+
+// lockWriteUntilStop acquires writeSem unless stopCh closes first, keeping
+// summary cleanup and pending restoration from blocking Close() on a stalled
+// writeSem holder while still preserving memory-only state on non-shutdown
+// cancellations.
+func (s *TraceStore) lockWriteUntilStop(stopCh <-chan struct{}, op string) bool {
+	if stopCh == nil {
+		return s.lockWriteOp(context.Background(), op) == nil
+	}
+	select {
+	case <-stopCh:
+		return false
+	default:
+	}
+	select {
+	case s.writeSem <- struct{}{}:
+		s.writeHolder.Store(&writeSemHolder{op: op, startedNs: time.Now().UnixNano()})
+		return true
+	default:
+	}
+	s.writeWaiters.Add(1)
+	defer s.writeWaiters.Add(-1)
+	select {
+	case s.writeSem <- struct{}{}:
+		s.writeHolder.Store(&writeSemHolder{op: op, startedNs: time.Now().UnixNano()})
+		return true
+	case <-stopCh:
+		return false
 	}
 }
 
@@ -1232,11 +1271,13 @@ func (s *TraceStore) clearSummaryRows(ctx context.Context, startResetGen uint64)
 
 func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 	attempted := make(map[string]struct{})
+	var errs []error
 	for rounds := 0; rounds < 4; rounds++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		var traceIDs []string
+		var fromPending map[string]struct{}
 		if err := s.lockWriteOp(ctx, "summaries:drain_dirty"); err != nil {
 			return err
 		}
@@ -1246,17 +1287,50 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 				continue
 			}
 			traceIDs = append(traceIDs, tid)
-			if len(traceIDs) >= summaryBackfillPage {
+			if len(traceIDs) >= summaryDirtyRepairPage {
 				break
 			}
 		}
-		for _, tid := range traceIDs {
-			delete(s.summaries.pendingRebuild, tid)
+		if len(traceIDs) > 0 {
+			fromPending = make(map[string]struct{}, len(traceIDs))
+			for _, tid := range traceIDs {
+				delete(s.summaries.pendingRebuild, tid)
+				fromPending[tid] = struct{}{}
+			}
 		}
 		s.unlockWrite()
 
+		requeuePending := func(ids []string) {
+			if len(fromPending) == 0 || len(ids) == 0 {
+				return
+			}
+			if s.summaries.resetGen.Load() != startResetGen {
+				return
+			}
+			if !s.lockWriteUntilStop(s.summaries.stopCh, "summaries:requeue_pending") {
+				s.summaries.droppedPending.Store(true)
+				return
+			}
+			defer s.unlockWrite()
+			if s.summaries.resetGen.Load() != startResetGen {
+				return
+			}
+			if s.closed {
+				s.summaries.droppedPending.Store(true)
+				return
+			}
+			if s.summaries.pendingRebuild == nil {
+				s.summaries.pendingRebuild = make(map[string]struct{}, len(ids))
+			}
+			for _, id := range ids {
+				if _, ok := fromPending[id]; ok {
+					s.summaries.pendingRebuild[id] = struct{}{}
+				}
+			}
+		}
+
 		// Also pick up any unreadable traces whose prior dirty/update write failed.
-		if len(traceIDs) < summaryBackfillPage && s.summaries.unreadableCount.Load() > 0 {
+		if len(traceIDs) < summaryDirtyRepairPage && s.summaries.unreadableCount.Load() > 0 {
 			s.summaries.unreadable.Range(func(k, _ any) bool {
 				tid, ok := k.(string)
 				if !ok || tid == "" || slices.Contains(traceIDs, tid) {
@@ -1266,22 +1340,23 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 					return true
 				}
 				traceIDs = append(traceIDs, tid)
-				return len(traceIDs) < summaryBackfillPage
+				return len(traceIDs) < summaryDirtyRepairPage
 			})
 		}
 
 		// Also pick up any persisted dirty_flag == 1 rows left by a crash.
-		if len(traceIDs) < summaryBackfillPage {
+		if len(traceIDs) < summaryDirtyRepairPage {
 			var indexedIDs [][]byte
 			err := s.withSummaries(ctx, func(col *collections.Collection) error {
 				var fErr error
-				indexedIDs, _, fErr = col.FindByIndexValueLimit("dirty", int64(1), summaryBackfillPage)
+				indexedIDs, _, fErr = col.FindByIndexValueLimit("dirty", int64(1), summaryDirtyRepairPage)
 				return fErr
 			})
 			if err != nil {
 				if s.summaries.resetGen.Load() != startResetGen {
 					return nil
 				}
+				requeuePending(traceIDs)
 				return err
 			}
 			for _, id := range indexedIDs {
@@ -1298,24 +1373,47 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 			}
 		}
 		if len(traceIDs) == 0 {
-			return nil
+			return errors.Join(errs...)
 		}
-		for _, tid := range traceIDs {
+		var failed []string
+		for i, tid := range traceIDs {
 			if s.summaries.resetGen.Load() != startResetGen {
 				return nil
 			}
-			attempted[tid] = struct{}{}
-			if err := s.rebuildSingleSummary(ctx, tid); err != nil {
+			if err := ctx.Err(); err != nil {
+				requeuePending(failed)
+				requeuePending(traceIDs[i:])
 				return err
 			}
+			attempted[tid] = struct{}{}
+			if err := s.rebuildSingleSummary(ctx, tid); err != nil {
+				if s.summaries.resetGen.Load() != startResetGen {
+					return nil
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					requeuePending(failed)
+					requeuePending(traceIDs[i:])
+					return err
+				}
+				failed = append(failed, tid)
+				errs = append(errs, err)
+			}
+		}
+		if len(failed) > 0 {
+			requeuePending(failed)
 		}
 	}
 	// Deferred traces remain marked dirty on disk and are retried in later worker passes.
 	s.wakeSummaries()
-	return nil
+	return errors.Join(errs...)
 }
 
 func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) error {
+	if s.summaries.rebuildHook != nil {
+		if err := s.summaries.rebuildHook(traceID); err != nil {
+			return err
+		}
+	}
 	// Register an active rebuild entry under writeSem only for the duration of
 	// this unlocked scan so heap usage stays bounded to active rebuilds.
 	if err := s.lockWriteOp(ctx, "summaries:rebuild_register"); err != nil {
@@ -1329,7 +1427,10 @@ func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) e
 	ar.refs++
 	s.unlockWrite()
 	releaseActive := func() (dirty bool) {
-		_ = s.lockWriteOp(context.Background(), "summaries:rebuild_unregister")
+		if !s.lockWriteUntilStop(s.summaries.stopCh, "summaries:rebuild_unregister") {
+			s.summaries.droppedPending.Store(true)
+			return false
+		}
 		dirty = ar.dirty
 		ar.refs--
 		if ar.refs == 0 {
