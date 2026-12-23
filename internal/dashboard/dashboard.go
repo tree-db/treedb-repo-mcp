@@ -3169,6 +3169,10 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if sinceNs > 0 && untilNs > 0 && sinceNs > untilNs {
+		if winLabel != "" { // an old page that the window has moved past
+			writeJSON(w, http.StatusOK, map[string]any{"enabled": h.traceStoreRef() != nil, "traces": []traces.TraceSummary{}, "total_traces": 0})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "since must be <= until"})
 		return
 	}
@@ -3257,6 +3261,12 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 			"truncated":     res.Truncated,
 			"has_more":      res.HasMore,
 			"search":        res.Search,
+		}
+		if res.OlderUntil != "" {
+			body["older_until"] = res.OlderUntil
+			if res.OlderAfter != "" {
+				body["older_after"] = res.OlderAfter
+			}
 		}
 		if res.SummariesRead > 0 {
 			body["summaries_read"] = res.SummariesRead

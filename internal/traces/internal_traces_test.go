@@ -115,10 +115,11 @@ func TestListTraces_FilterDoesNotHideWork(t *testing.T) {
 	if err != nil || exact.Truncated || exact.TotalPartial || !reflect.DeepEqual(exact.Traces, all.Traces) {
 		t.Fatalf("got %+v err=%v, want a complete answer within %d spans", exact, err, all.ScannedSpans)
 	}
-	// Checking uses what the scan left of the limit, and says when that ran out.
+	// Checking uses what the scan left of the limit, or a quarter of it if that is more,
+	// and says when that ran out.
 	short, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", Scope: scope, HideInternal: true, MaxScanSpans: 11})
-	if err != nil || !short.Truncated || short.ScannedSpans > 11 || len(short.Traces) != 0 {
-		t.Fatalf("got %+v err=%v, want a truncated answer within 11 spans", short, err)
+	if err != nil || !short.Truncated || short.ScannedSpans > 12 || len(short.Traces) != 0 || short.OlderUntil == "" {
+		t.Fatalf("got %+v err=%v, want a truncated answer within 12 spans", short, err)
 	}
 	// Without hiding, every row is listed and only its mark is uncertain.
 	shown, err := ts.ListTraces(ctx, ListTracesQuery{Status: "ok", Scope: scope, MaxScanSpans: 11})

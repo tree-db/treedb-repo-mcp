@@ -646,3 +646,7 @@ table.data-table tbody tr.row-selected {
     grid-template-columns: 1fr;
   }
 }
+
+.traces-pager-buttons { display: flex; gap: 6px; }
+#tracesHeading { scroll-margin-top: 140px; }
+#tracesHeading:focus { outline: none; }
