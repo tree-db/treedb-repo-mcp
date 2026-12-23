@@ -162,6 +162,21 @@ test('a project is removed only after a question, with what was checked for it',
   expect($('.remove-confirm-bar')).toBe(null);
 });
 
+test('taking away one project leaves the question about another one open', async () => {
+  await show();
+  await press(act('remove-repo', 'org/a'));
+  const slow = later();
+  api.del.mockReturnValueOnce(slow.promise);
+  await press(act('confirm-remove'));
+  await press(act('remove-repo', 'org/b'));
+  if (!$('.remove-confirm-bar') || texts('.remove-confirm-bar > span')[0] !== 'Remove org/b?') await press(act('remove-repo', 'org/b'));
+  await press($('[data-field=delete_data]'));
+  api.get.mockResolvedValue(listOf(repo('org/b')));
+  slow.done({});
+  await tick();
+  expect([texts('.remove-confirm-bar > span'), $$('[data-field]').map((box) => (box as HTMLInputElement).checked)]).toEqual([['Remove org/b?'], [false, true]]);
+});
+
 test('an impatient second click does not reach the next project', async () => {
   const click = async (node: HTMLElement, detail = 1) => { node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail, clientX: 500, clientY: 300 })); await tick(); };
   await show();
@@ -217,6 +232,30 @@ test('what is typed while a project is added stays', async () => {
   slow.done({});
   await tick();
   expect([said(), $('#addRepoForm').hidden, valueOf('#newRepoSlug')]).toEqual([['Added org/one'], false, 'org/two']);
+});
+
+test('a form that was opened while the other one is sent stays open', async () => {
+  await show();
+  for (const [one, field, other, form] of [['toggle-add-repo', '#newRepoSlug', 'toggle-mount-local', '#mountLocalForm'], ['toggle-mount-local', '#mountLocalPath', 'toggle-add-repo', '#addRepoForm']]) {
+    await press(act(one));
+    write(field, 'x');
+    const slow = later();
+    api.post.mockReturnValueOnce(slow.promise);
+    await press($(field).closest('form')!.querySelector('[type=submit]')!);
+    await press(act(other));
+    slow.done({});
+    await tick();
+    expect([$(form).hidden, valueOf(field)]).toEqual([false, '']);
+    await press(act(other));
+  }
+});
+
+test('a key that is held in a field sends a form once', async () => {
+  await show();
+  await press(act('toggle-add-repo'));
+  const key = (more: KeyboardEventInit, on = $('#newRepoSlug')) => { const ev = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...more }); on.dispatchEvent(ev); return ev.defaultPrevented; };
+  expect([key({ key: 'Enter' }), key({ key: 'Enter', repeat: true }), key({ key: ' ', repeat: true }), key({ key: 'a', repeat: true })]).toEqual([false, true, false, false]);
+  expect(key({ key: 'Enter', repeat: true }, act('sync-repo'))).toBe(true);
 });
 
 test('a folder is mounted, and only one form is open', async () => {

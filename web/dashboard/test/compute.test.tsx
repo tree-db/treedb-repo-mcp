@@ -509,7 +509,9 @@ test('a key that is held down presses a button once', async () => {
   };
   const toggle = '[data-action="toggle-host-status"]';
   expect([stopped(toggle, { repeat: true }), stopped(toggle, {}), stopped(toggle, { repeat: true, key: 'Tab' })]).toEqual([true, false, false]);
-  expect(stopped('#leasesPanel form [name=resource]', { repeat: true })).toBe(false);
+  // In a field, Enter would send the form again. Letters may repeat.
+  const field = '#leasesPanel form [name=resource]';
+  expect([stopped(field, { repeat: true }), stopped(field, {}), stopped(field, { repeat: true, key: 'a' })]).toEqual([true, false, false]);
 });
 
 test('the question names who holds the lease now, and closes when another lease takes its place', async () => {

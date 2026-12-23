@@ -35,8 +35,8 @@ export interface Acts {
 }
 const SETTLE = 800; // ms
 
-// A key that is held down presses a button only once.
-export const onlyOnce = (ev: KeyboardEvent) => { if (ev.repeat && ev.key === 'Enter' && (ev.target as HTMLElement).tagName === 'BUTTON') ev.preventDefault(); };
+// A key that is held down presses a button only once, and sends the form of a field only once.
+export const onlyOnce = (ev: KeyboardEvent) => { if (ev.repeat && ev.key === 'Enter' && ['BUTTON', 'INPUT'].includes((ev.target as HTMLElement).tagName)) ev.preventDefault(); };
 
 const ActsContext = createContext<Acts | null>(null);
 export const ActsProvider = ActsContext.Provider;

@@ -1,7 +1,7 @@
 // The projects that this server reads: how far each one is, and adding, pinning, reading again and removing them.
 import { fmtBytes, relTime } from '@app/components.js';
 import { ADMIN_DISABLED_TIP, filterRepos, formatApiErr, healthTone, syncLabel } from '@app/views/repos-rules.js';
-import { useLayoutEffect, useRef, useState } from 'react';
+import { type Dispatch, type SetStateAction, useLayoutEffect, useRef, useState } from 'react';
 import { ActButton, CancelButton, useActs } from '../../shared/act';
 import { useFrame } from '../../shared/page';
 import { EmptyState, namesOf, TableArea } from '../../shared/parts';
@@ -47,7 +47,7 @@ function OcrPill({ ocr }: { ocr: Ocr }) {
   return <span id="ocrRuntimePill" className={running ? 'badge badge-ok' : 'badge'} title={title}>{`LightOnOCR-3: ${running ? 'running' : 'sleeping'}`}</span>;
 }
 
-function Row({ repo: r, admin, removing, onRemoving, onSaid }: { repo: Repo; admin: boolean; removing: Removing | null; onRemoving: (next: Removing | null) => void; onSaid: (said: Said) => void }) {
+function Row({ repo: r, admin, removing, onRemoving, onSaid }: { repo: Repo; admin: boolean; removing: Removing | null; onRemoving: Dispatch<SetStateAction<Removing | null>>; onSaid: (said: Said) => void }) {
   const { state, ui } = useFrame();
   const { act } = useActs();
   const row = useRef<HTMLTableRowElement>(null);
@@ -63,7 +63,7 @@ function Row({ repo: r, admin, removing, onRemoving, onSaid }: { repo: Repo; adm
     const said = tell(`Removed ${name}`);
     void act({
       ...said, path: `/api/repos?repo=${encodeURIComponent(name)}&force=${force}&delete_data=${delete_data}`,
-      after: () => { said.after(); onRemoving(null); void ui.refreshOverview(); },
+      after: () => { said.after(); onRemoving((open) => (open?.name === name ? null : open)); void ui.refreshOverview(); },
     });
   };
   const cancel = () => {
@@ -152,7 +152,7 @@ export function RepoPanel({ data, active, admin }: { data: Repos; active: boolea
     about, path: '/api/repos', body, done, failed: formatApiErr,
     after: () => {
       setSaid({ tone: 'ok', text: `${short} ${sent}` });
-      if (stillThere()) { clear(); setForm(''); }
+      if (stillThere()) { clear(); setForm((open) => (open === about ? '' : open)); }
       void ui.refreshOverview();
     },
     onError: (text) => setSaid({ tone: 'danger', text }),
