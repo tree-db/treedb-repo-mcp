@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -460,14 +461,11 @@ func TestPregatherPiReviewDossierWithWait_MidSyncRecoveryTimeoutAndCancel(t *tes
 
 	// 3. Context cancellation while waiting returns context.Canceled cleanly.
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(15 * time.Millisecond)
-		cancel()
-	}()
+	defer cancel()
 	if _, err := pregatherPiReviewDossierWithOpts(
 		ctx, alwaysSyncSrv.URL, "", "",
 		ReviewRequest{Repo: "tree-db/demo", PRNumber: 827, BaseSHA: baseSHA, HeadSHA: headSHA},
-		2*time.Second, pollBase, piDossierTimeout, nil,
+		2*time.Second, pollBase, piDossierTimeout, func(string, ...any) { cancel() }, // logs when the wait begins
 	); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled during mid-sync wait, got: %v", err)
 	}
@@ -491,6 +489,8 @@ func TestPregatherPiReviewDossierWithWait_MidSyncRecoveryTimeoutAndCancel(t *tes
 	}
 
 	// 5. Probe timeout during wait MUST NOT abandon a known invalidation: returns ErrRetryableRunner on budget expiry.
+	// The probe is cut off by the short wait budget. The call timeout stays long, because the
+	// first answer must arrive within it, also on a busy machine.
 	var probePhase atomic.Bool
 	timeoutProbeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !probePhase.Load() {
@@ -498,8 +498,9 @@ func TestPregatherPiReviewDossierWithWait_MidSyncRecoveryTimeoutAndCancel(t *tes
 			writeSyncErr(w)
 			return
 		}
+		_, _ = io.Copy(io.Discard, r.Body) // else the server does not notice that the client is gone
 		select {
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(10 * time.Second):
 		case <-r.Context().Done():
 		}
 	}))
@@ -507,7 +508,7 @@ func TestPregatherPiReviewDossierWithWait_MidSyncRecoveryTimeoutAndCancel(t *tes
 	if d, err := pregatherPiReviewDossierWithOpts(
 		context.Background(), timeoutProbeSrv.URL, "", "",
 		ReviewRequest{Repo: "tree-db/demo", PRNumber: 827, BaseSHA: baseSHA, HeadSHA: headSHA},
-		60*time.Millisecond, pollBase, 25*time.Millisecond, nil,
+		60*time.Millisecond, pollBase, time.Second, nil,
 	); d != "" || !errors.Is(err, ErrRetryableRunner) || !strings.Contains(err.Error(), "invalidated by an in-progress") {
 		t.Fatalf("expected ErrRetryableRunner when outline probe times out during known invalidation, got dossier=%q err=%v", d, err)
 	}
