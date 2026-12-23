@@ -863,9 +863,10 @@ func TestTraceStore_AutoFlushDuringPausedSyncDoesNotBlockWriteSem(t *testing.T) 
 
 	time.Sleep(40 * time.Millisecond)
 
-	// A concurrent writer whose context expires quickly must still acquire
-	// writeSem immediately (not stall behind the autoflush waiting on syncSem).
-	smallCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	// A concurrent writer must still acquire writeSem long before the autoflush
+	// gives up waiting on syncSem (2s). The first write itself can take some
+	// hundred milliseconds with the race detector on a busy machine.
+	smallCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if err := ts.lockWrite(smallCtx); err != nil {
 		t.Fatalf("writeSem remained blocked while autoflush waited on syncSem: %v", err)
