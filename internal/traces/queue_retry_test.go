@@ -36,6 +36,38 @@ func (c *countingStallCipher) Decrypt(_ context.Context, _, ciphertext []byte) (
 	return append([]byte(nil), ciphertext...), nil
 }
 
+type immediateErrCipher struct {
+	err   error
+	calls atomic.Int32
+}
+
+func (c *immediateErrCipher) Encrypt(_ context.Context, _, plaintext []byte) ([]byte, error) {
+	c.calls.Add(1)
+	if c.err != nil {
+		return nil, c.err
+	}
+	return append([]byte(nil), plaintext...), nil
+}
+
+func (c *immediateErrCipher) Decrypt(_ context.Context, _, ciphertext []byte) ([]byte, error) {
+	return append([]byte(nil), ciphertext...), nil
+}
+
+func waitForQueueDepthZero(t *testing.T, q *IngestQueue, timeout time.Duration) IngestQueueStats {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		st := q.Stats()
+		if st.QueueDepth == 0 {
+			return st
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("timed out waiting for QueueDepth == 0; stats=%+v", st)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestIngestQueue_RetriesTransientDeadlineExceeded(t *testing.T) {
 	cipher := &countingStallCipher{stalled: make(chan struct{})}
 	cipher.failCount.Store(2)
@@ -74,15 +106,7 @@ func TestIngestQueue_RetriesTransientDeadlineExceeded(t *testing.T) {
 		t.Fatalf("Enqueue: %v", err)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if q.Stats().FlushedSpans == 2 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	st := q.Stats()
+	st := waitForQueueDepthZero(t, q, 2*time.Second)
 	if st.FlushedSpans != 2 || st.FailedSpans != 0 || st.RetriedSpans != 4 || st.QueueDepth != 0 {
 		t.Fatalf("Stats = %+v, want Flushed=2 Failed=0 Retried=4 Depth=0", st)
 	}
@@ -106,6 +130,12 @@ func TestIngestQueue_RetriesTransientWriteSemContention(t *testing.T) {
 	if err := ts.lockWrite(context.Background()); err != nil {
 		t.Fatalf("lockWrite: %v", err)
 	}
+	var releaseOnce sync.Once
+	releaseWrite := func() {
+		releaseOnce.Do(ts.unlockWrite)
+	}
+	retryEntered := make(chan struct{})
+	var retryOnce sync.Once
 
 	var logCalls atomic.Int32
 	q := NewIngestQueue(ts, IngestQueueOptions{
@@ -119,35 +149,37 @@ func TestIngestQueue_RetriesTransientWriteSemContention(t *testing.T) {
 			logCalls.Add(1)
 		},
 	})
+	q.onRetryBackoffWait = func(time.Duration) {
+		releaseWrite()
+		retryOnce.Do(func() {
+			close(retryEntered)
+		})
+	}
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = q.Shutdown(ctx)
 	}()
+	// Release writeSem before q.Shutdown runs on any early failure exit.
+	defer releaseWrite()
 
 	now := time.Now().UTC().UnixNano()
 	if _, _, err := q.Enqueue([]SpanRecord{
 		{TraceID: "ws-1", SpanID: "s-1", StartNs: now, InputText: "survives writeSem contention"},
 	}); err != nil {
-		ts.unlockWrite()
 		t.Fatalf("Enqueue: %v", err)
 	}
 
-	// Hold writeSem long enough to force at least one FlushTimeout before releasing.
-	time.Sleep(75 * time.Millisecond)
-	ts.unlockWrite()
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if q.Stats().FlushedSpans == 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	// Keep writeSem held until the first attempt times out and enters retry backoff.
+	select {
+	case <-retryEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first attempt did not enter retry backoff while writeSem was held")
 	}
 
-	st := q.Stats()
-	if st.FlushedSpans != 1 || st.FailedSpans != 0 || st.RetriedSpans < 1 {
-		t.Fatalf("Stats = %+v, want Flushed=1 Failed=0 Retried>=1", st)
+	st := waitForQueueDepthZero(t, q, 2*time.Second)
+	if st.FlushedSpans != 1 || st.FailedSpans != 0 || st.RetriedSpans < 1 || st.QueueDepth != 0 {
+		t.Fatalf("Stats = %+v, want Flushed=1 Failed=0 Retried>=1 Depth=0", st)
 	}
 	if logCalls.Load() != 0 {
 		t.Fatalf("expected 0 error logs after transient recovery, got %d", logCalls.Load())
@@ -205,15 +237,7 @@ func TestIngestQueue_PersistentDeadlineExceededExhaustsRetriesAndUnblocksNext(t 
 		t.Fatalf("QueueDepth while retrying = %d, want 1", st.QueueDepth)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if q.Stats().FailedSpans == 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	st := q.Stats()
+	st := waitForQueueDepthZero(t, q, 2*time.Second)
 	if st.FailedSpans != 1 || st.RetriedSpans != 2 || st.FlushedSpans != 0 || st.QueueDepth != 0 {
 		t.Fatalf("Stats after exhaustion = %+v, want Failed=1 Retried=2 Flushed=0 Depth=0", st)
 	}
@@ -236,7 +260,7 @@ func TestIngestQueue_PersistentDeadlineExceededExhaustsRetriesAndUnblocksNext(t 
 	if _, _, err := q.Enqueue([]SpanRecord{{TraceID: "pe-2", SpanID: "s-2", StartNs: now, InputText: "ok"}}); err != nil {
 		t.Fatalf("Enqueue #2: %v", err)
 	}
-	deadline = time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if got, ok, err := ts.GetSpan(context.Background(), "pe-2", "s-2"); err == nil && ok && got.InputText == "ok" {
 			return
@@ -347,15 +371,7 @@ func TestIngestQueue_AutoFlushTimeoutDoesNotRetryOrCountAcceptedAsFailed(t *test
 		t.Fatalf("Enqueue: %v", err)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if q.Stats().FlushedSpans == 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	st := q.Stats()
+	st := waitForQueueDepthZero(t, q, 2*time.Second)
 	if st.FlushedSpans != 1 || st.FailedSpans != 0 || st.RetriedSpans != 0 || st.QueueDepth != 0 {
 		t.Fatalf("Stats = %+v, want Flushed=1 Failed=0 Retried=0 Depth=0", st)
 	}
@@ -375,8 +391,7 @@ func TestIngestQueue_AutoFlushTimeoutDoesNotRetryOrCountAcceptedAsFailed(t *test
 }
 
 func TestIngestQueue_ShutdownWakesDuringRetryBackoffSleep(t *testing.T) {
-	cipher := &countingStallCipher{stalled: make(chan struct{})}
-	cipher.failCount.Store(-1)
+	cipher := &immediateErrCipher{err: context.DeadlineExceeded}
 
 	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{
 		PayloadCipher: cipher,
@@ -386,31 +401,59 @@ func TestIngestQueue_ShutdownWakesDuringRetryBackoffSleep(t *testing.T) {
 	}
 	defer ts.Close()
 
+	enteredBackoff := make(chan time.Duration, 1)
+	var enteredOnce sync.Once
 	q := NewIngestQueue(ts, IngestQueueOptions{
 		Capacity:      8,
 		BatchSize:     1,
 		FlushInterval: 10 * time.Millisecond,
-		FlushTimeout:  50 * time.Millisecond,
+		FlushTimeout:  0, // keep effective backoff at maxIngestRetryBackoff
 		MaxRetries:    3,
-		RetryBackoff:  5 * time.Second, // capped to FlushTimeout (50ms) unless FlushTimeout=0; test prompt exit anyway
+		RetryBackoff:  5 * time.Second,
 	})
-	// Use direct waitRetryBackoff check with a 5s timer to verify instant wakeup.
-	wakeStart := time.Now()
-	done := make(chan bool, 1)
-	go func() {
-		done <- q.waitRetryBackoff(5 * time.Second)
+	q.onRetryBackoffWait = func(delay time.Duration) {
+		enteredOnce.Do(func() {
+			enteredBackoff <- delay
+		})
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = q.Shutdown(ctx)
 	}()
-	time.Sleep(25 * time.Millisecond)
+
+	now := time.Now().UTC().UnixNano()
+	if _, _, err := q.Enqueue([]SpanRecord{{TraceID: "backoff-shut-1", SpanID: "s-1", StartNs: now, InputText: "x"}}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	var effectiveBackoff time.Duration
+	select {
+	case effectiveBackoff = <-enteredBackoff:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not enter retry backoff wait")
+	}
+	if effectiveBackoff != maxIngestRetryBackoff {
+		t.Fatalf("effective backoff = %v, want %v", effectiveBackoff, maxIngestRetryBackoff)
+	}
+
+	// Graceful Shutdown (without Abort) must wake the worker via shuttingDown
+	// before the effective backoff expires and without starting a retry.
+	shutStart := time.Now()
 	shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := q.Shutdown(shutCtx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
-	if ok := <-done; ok {
-		t.Fatal("waitRetryBackoff returned true after Shutdown")
+	if elapsed := time.Since(shutStart); elapsed >= effectiveBackoff-200*time.Millisecond {
+		t.Fatalf("Shutdown took %v during %v retry backoff; expected prompt wakeup via shuttingDown", elapsed, effectiveBackoff)
 	}
-	if elapsed := time.Since(wakeStart); elapsed > time.Second {
-		t.Fatalf("waitRetryBackoff took %v to wake on Shutdown", elapsed)
+	st := q.Stats()
+	if st.RetriedSpans != 0 || st.FailedSpans != 1 || st.FlushedSpans != 0 || st.QueueDepth != 0 {
+		t.Fatalf("Stats after Shutdown in backoff = %+v, want Retried=0 Failed=1 Flushed=0 Depth=0", st)
+	}
+	if calls := cipher.calls.Load(); calls != 1 {
+		t.Fatalf("Encrypt calls = %d, want 1 (no retry started)", calls)
 	}
 }
 

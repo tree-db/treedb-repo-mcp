@@ -95,6 +95,11 @@ type IngestQueue struct {
 	workerCtx    context.Context
 	cancelWorker context.CancelFunc
 
+	// onRetryBackoffWait is an optional test hook (must be set before Enqueue)
+	// invoked after closed-state checks and immediately before blocking in the
+	// retry backoff select.
+	onRetryBackoffWait func(delay time.Duration)
+
 	enqueued atomic.Int64
 	flushed  atomic.Int64
 	dropped  atomic.Int64
@@ -311,6 +316,9 @@ func (q *IngestQueue) waitRetryBackoff(delay time.Duration) bool {
 			}
 		}
 	}()
+	if q.onRetryBackoffWait != nil {
+		q.onRetryBackoffWait(delay)
+	}
 	select {
 	case <-rt.C:
 		return q.workerCtx.Err() == nil && !q.IsClosed()
