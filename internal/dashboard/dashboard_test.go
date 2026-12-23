@@ -217,6 +217,24 @@ func TestDashboardHTMLAndAPIs(t *testing.T) {
 		t.Fatalf("expected 409 when overriding active lease without force, got code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
+	// Override of another lease than the one there is now -> 409 Conflict that names it, also with force
+	for _, expected := range []string{`"expected_lease_id":"lease-before"`, `"expected_fence_token":7`} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/leases/override", strings.NewReader(`{"resource":"pr:3848","agent_id":"owner","reason":"urgent hotfix","force":true,`+expected+`}`)))
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"LEASE_CHANGED"`) || !strings.Contains(rec.Body.String(), `"agent-a"`) {
+			t.Fatalf("expected 409 LEASE_CHANGED for %s, got code=%d body=%s", expected, rec.Code, rec.Body.String())
+		}
+	}
+
+	// An empty expectation -> 400: it must not turn the check off
+	for _, expected := range []string{`"expected_lease_id":""`, `"expected_lease_id":" "`, `"expected_lease_id":null`, `"expected_fence_token":0`, `"expected_fence_token":-1`, `"expected_fence_token":null`} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/leases/override", strings.NewReader(`{"resource":"pr:3848","agent_id":"owner","reason":"urgent hotfix","force":true,`+expected+`}`)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got code=%d body=%s", expected, rec.Code, rec.Body.String())
+		}
+	}
+
 	// Override active lease with force -> 200 OK & notifies displaced holder
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/leases/override", strings.NewReader(`{"resource":"pr:3848","agent_id":"owner","reason":"urgent hotfix","force":true}`)))
