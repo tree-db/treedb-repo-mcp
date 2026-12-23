@@ -1142,3 +1142,64 @@ func TestTraceStore_PruneStripSkipsMutationGenAndRetriesSyncGen(t *testing.T) {
 		t.Fatalf("syncCalls after third Prune = %d, want 2 (no-op)", syncCalls.Load())
 	}
 }
+
+func TestTraceStore_PruneStripLegacyPromptBumpsMutationGen(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{
+		RawPayloadTTL: 14 * 24 * time.Hour,
+		MetadataTTL:   90 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	oldTs := now.Add(-20 * 24 * time.Hour).UnixNano()
+	rec := SpanRecord{
+		TraceID:        "t-legacy-prompt",
+		SpanID:         "s-1",
+		OpName:         "log_event",
+		Status:         "ok",
+		StartNs:        oldTs,
+		StartNsDesc:    startNsDesc(oldTs),
+		AttributesJSON: `{"event.name":"codex.USER_PROMPT"}`,
+	}
+	raw, err := marshalSpanForStorage(&rec)
+	if err != nil {
+		t.Fatalf("marshalSpanForStorage: %v", err)
+	}
+	col := ts.spansCollection()
+	if _, err := doccodec.InsertBatchJSON(col, [][]byte{SpanKey(rec.TraceID, rec.SpanID)}, [][]byte{raw}); err != nil {
+		t.Fatalf("InsertBatchJSON legacy span: %v", err)
+	}
+	// Seed a summary with stale RootOpName="log_event" and verify Prune bumps
+	// pruneMutationGen so summaries are reconciled after stripping attributes.
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries: %v", err)
+	}
+	mutBefore := ts.pruneMutationGen.Load()
+
+	pr, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if pr.StrippedPayloads != 1 {
+		t.Fatalf("StrippedPayloads = %d, want 1", pr.StrippedPayloads)
+	}
+	if got := ts.pruneMutationGen.Load(); got <= mutBefore {
+		t.Fatalf("pruneMutationGen = %d, want > %d when stripping rewrites log_event -> user_input", got, mutBefore)
+	}
+	got, ok, err := ts.GetSpan(ctx, rec.TraceID, rec.SpanID)
+	if err != nil || !ok || !got.PayloadStripped || got.OpName != "user_input" {
+		t.Fatalf("after Prune: ok=%v err=%v got=%+v", ok, err, got)
+	}
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries post-prune: %v", err)
+	}
+	listed, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 10})
+	if err != nil || len(listed.Traces) != 1 || listed.Traces[0].RootOpName != "user_input" {
+		t.Fatalf("expected RootOpName=user_input after prune+reconcile, got %+v err=%v", listed.Traces, err)
+	}
+}

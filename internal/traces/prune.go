@@ -277,8 +277,10 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						return res, rErr
 					}
 					changed := make(totalsChange)
+					opNameRewritten := false
 					var chunkErr error
 					var scanned int
+					var opScratch []byte
 					prepDeadline := holdStart.Add(pruneStripPrepBudget)
 					for ; idx < len(candidateIDs) && scanned < scanLimit && len(updIDs) < updateLimit; idx, scanned = idx+1, scanned+1 {
 						if scanned > 0 && time.Now().After(prepDeadline) {
@@ -309,6 +311,19 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						}
 						if !hasStrippablePayload(&rec) {
 							continue
+						}
+						// decodeSpanRecordWithScratch renames legacy log_event prompt
+						// rows to user_input; bump pruneMutationGen when stripping
+						// persists such a rewrite so trace_summaries drops log_event.
+						if !opNameRewritten && rec.OpName == "user_input" {
+							storedOp, opErr := spanOpNameFromJSON(doc, &opScratch)
+							if opErr != nil {
+								chunkErr = opErr
+								break
+							}
+							if storedOp != rec.OpName {
+								opNameRewritten = true
+							}
 						}
 						group := rec.errorGroup()
 						if keepErrorGroup && rec.PayloadEncAlg == "" && rec.ErrorMessage != "" && isErrorSpan(&rec) {
@@ -356,9 +371,9 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 							res.StrippedPayloads += updatedCount
 							s.pruneStripGen.Add(1)
 							// Only bump pruneMutationGen when summary/totals metadata
-							// actually changed (error group changed); ordinary payload
-							// strips leave trace_summaries fields untouched.
-							if len(changed) > 0 {
+							// actually changed (error group or normalized op_name changed);
+							// ordinary payload strips leave trace_summaries fields untouched.
+							if len(changed) > 0 || opNameRewritten {
 								s.pruneMutationGen.Add(1)
 							}
 						}
@@ -409,6 +424,21 @@ func spanStartNsFromJSON(raw []byte) (int64, error) {
 		return nil
 	})
 	return startNs, err
+}
+
+func spanOpNameFromJSON(raw []byte, scratch *[]byte) (string, error) {
+	var opName string
+	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		if string(key) == "op_name" {
+			v, err := jsoncodec.String(val, dt, scratch)
+			if err != nil {
+				return err
+			}
+			opName = v
+		}
+		return nil
+	})
+	return opName, err
 }
 
 func hasStrippablePayload(rec *SpanRecord) bool {
