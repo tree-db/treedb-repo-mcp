@@ -1,133 +1,13 @@
-import { cleanAgentTitle, shortModel } from './agents.js';
-import { openRating, outcomeCell, outcomeNotes, outcomeSummary, ratingCell } from './run-outcomes.js';
-import { costTitle, fmtCost } from './telemetry-format.js';
-
-const PAGE_SIZE = 50;
-const WINDOWS = { '1h': 3600, '24h': 86400, '7d': 7 * 86400, '30d': 30 * 86400 };
-const STATUS = {
-  working: ['Working', 'badge badge-ok'],
-  blocked: ['Blocked', 'badge badge-danger'],
-  done: ['Done', 'badge'],
-  idle: ['Idle', 'badge'],
-  inactive: ['Inactive', 'badge'],
-};
-const NO_AGENT = 'No agent registered';
-const FILTERS = ['client', 'model', 'agent', 'status'];
-
-// The API lists runs for 1 hour to 30 days.
-export function runsWindow(raw) {
-  if (raw === 'all') return { window: '30d', note: 'Runs window capped to 30d' };
-  if (raw === '15m') return { window: '1h', note: 'Runs window widened to 1h' };
-  return { window: WINDOWS[raw] ? raw : '24h', note: '' };
-}
-
-const pageOf = (params) => Math.max(1, Math.floor(Number(params?.page)) || 1);
-const isCustom = (params) => Boolean(params?.since && params?.until);
-
-export function buildRunsQuery(state) {
-  const p = state.params || {};
-  const page = pageOf(p);
-  const sp = new URLSearchParams();
-  if (isCustom(p)) {
-    sp.set('since', p.since);
-    sp.set('until', p.until);
-  } else {
-    sp.set('window', runsWindow(state.window).window);
-    // Later pages end where the first one did, so that new runs do not move them.
-    if (page > 1 && p.end) sp.set('until', p.end);
-  }
-  if (state.repo) sp.set('repo', state.repo);
-  for (const f of FILTERS) if (p[f]) sp.set(f, p[f]);
-  if (state.search?.trim()) sp.set('q', state.search.trim());
-  sp.set('limit', String(PAGE_SIZE));
-  if (page > 1) sp.set('offset', String((page - 1) * PAGE_SIZE));
-  return `/api/runs?${sp}`;
-}
-
-const shortID = (id) => (id.length > 13 ? `${id.slice(0, 13)}…` : id);
-
-export function runTitle(run) {
-  const title = cleanAgentTitle(run.title);
-  if (title) return title;
-  if (run.session_id) return `Session ${shortID(run.session_id)}`;
-  if (run.agents?.[0]?.registered) return run.agents[0].agent_id;
-  if (run.mcp_session_id) return `MCP session ${shortID(run.mcp_session_id)}`;
-  return `Trace ${shortID(run.trace_id || '')}`;
-}
-
-// The window to open a linked page with: the current one if it goes back far enough.
-export function linkWindow(run, state, nowSec = Date.now() / 1000) {
-  const from = run.first_activity_at || run.last_seen_at || nowSec;
-  const { window: current } = runsWindow(state.window);
-  if (!isCustom(state.params) && !state.params?.end && WINDOWS[current] >= nowSec - from) return current;
-  return Object.keys(WINDOWS).find((w) => WINDOWS[w] >= nowSec - from) || '30d';
-}
-
-const plural = (n, one, many = `${one}s`) => `${Number(n).toLocaleString('en-US')} ${n === 1 ? one : many}`;
-
-// What the list may be missing, one sentence per source.
-export function sourceNotes(data, fmtTime) {
-  const notes = [];
-  const add = (name, texts) => {
-    const src = data.sources?.find((s) => s.name === name);
-    const text = texts[src?.state];
-    if (text) notes.push(text.replace('{time}', fmtTime(src.complete_since)));
-  };
-  add('traces', {
-    partial: 'Partial data: not all traces before {time} were read. Runs can be missing, and costs and errors can be too low.',
-    failed: 'Traces could not be read. Runs, costs and errors are missing.',
-    missing: 'Traces are not set up on this server, so costs, tokens and trace errors are not known.',
-  });
-  add('mcp_calls', {
-    partial: 'Partial data: not all MCP calls before {time} were read. Runs can be missing, and errors can be too low.',
-    failed: 'MCP calls could not be read. Runs and errors are missing.',
-    missing: 'MCP calls are not recorded on this server.',
-    hidden: 'Your access does not include MCP calls.',
-  });
-  add('agents', {
-    partial: 'Agents last seen before {time} are not included.',
-    failed: 'Agents could not be read, so titles and statuses are missing.',
-    missing: 'Coordination is not set up on this server, so no agent or status is known.',
-    hidden: 'Your access does not include agents and their statuses.',
-  });
-  if (data.unlisted_mcp_calls > 0) notes.push(`${plural(data.unlisted_mcp_calls, 'MCP call names', 'MCP calls name')} no session and ${data.unlisted_mcp_calls === 1 ? 'is' : 'are'} not listed.`);
-  return notes;
-}
-
-const stateOf = (data, name) => data.sources?.find((s) => s.name === name)?.state;
-const mayBeLow = (state) => state === 'partial' || state === 'failed';
-
-// The sum of both kinds of errors, with a "+" when it can be too low.
-export function errorCell(run, data) {
-  const trace = Number(run.trace_errors || 0);
-  const mcp = Number(run.mcp_errors || 0);
-  const low = mayBeLow(stateOf(data, 'traces')) || mayBeLow(stateOf(data, 'mcp_calls'));
-  return {
-    count: trace + mcp,
-    text: `${trace + mcp}${low ? '+' : ''}`,
-    title: `${plural(trace, 'trace error')}, ${plural(mcp, 'failed MCP call')}${low ? '. Not everything was read, so there can be more.' : ''}`,
-  };
-}
-
-export function costCell(run, data) {
-  const low = mayBeLow(stateOf(data, 'traces'));
-  if (run.cost_usd === undefined) return { text: '—', title: costTitle(0) };
-  const text = run.cost_usd > 0 ? fmtCost(run.cost_usd, run.cost_estimated) : '$0.00';
-  return {
-    text: low ? `${text}+` : text,
-    title: [run.cost_usd > 0 ? costTitle(run.cost_usd, run.cost_estimated) : 'Reported as zero', low && 'Not everything was read, so it can be more.'].filter(Boolean).join(' ') || null,
-  };
-}
+// The older Runs page. The one in use is web/dashboard/src/pages/runs.tsx; this one is loaded when
+// 'runs' is taken out of BUILT_VIEWS in ../shell.js.
+import { shortModel } from './agents.js';
+import { openRating, outcomeCell, outcomeSummary, ratingCell } from './run-outcomes.js';
+import { buildRunsQuery, costCell, errorCell, FILTERS, isCustom, keepRange, linkWindow, localInput, NO_AGENT, outcomeNotes, pageOf, plural, rangeSeconds, runsWindow, runTitle, scopeOf, sourceNotes, stateOf, STATUS, WINDOWS } from './run-rules.js';
 
 const vs = {};
 // Counts on when the page is opened again, so that a late answer for the page before
 // is not taken for a new one.
 let generation = 0;
-
-function scopeOf(state) {
-  const { page: _page, end: _end, ...filters } = state.params || {};
-  return JSON.stringify([state.repo, state.window, state.search, Object.entries(filters).sort()]);
-}
 
 // Changes parameters of this page. Every change but a page turn starts at page 1.
 function go(ctx, params, opts = {}) {
@@ -221,33 +101,15 @@ function buildFilters(ctx) {
   ];
 }
 
-const keepRange = (params) => (isCustom(params) ? { since: params.since, until: params.until } : {});
-
 function showRange(open) {
   vs.rangeRow.hidden = !open;
   vs.customButton.setAttribute('aria-expanded', String(open));
-}
-
-export function rangeSeconds(from, to) {
-  const [since, until] = [Date.parse(from), Date.parse(to)].map((ms) => Math.floor(ms / 1000));
-  if (!Number.isFinite(since) || !Number.isFinite(until)) return { error: 'Enter both times.' };
-  if (since >= until) return { error: 'The start must be before the end.' };
-  return { since, until };
 }
 
 function applyRange() {
   const { error, since, until } = rangeSeconds(vs.since.value, vs.until.value);
   vs.rangeError.textContent = error || '';
   if (!error) go(vs.ctx, { since: String(since), until: String(until) });
-}
-
-// The value a datetime-local field needs: local time without a zone. An address has
-// Unix seconds or an ISO time, as the API does.
-export function localInput(time) {
-  const d = new Date(/^\d+$/.test(time) ? time * 1000 : time);
-  if (Number.isNaN(d.getTime())) return '';
-  const two = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}T${two(d.getHours())}:${two(d.getMinutes())}`;
 }
 
 // The controls stay in the page. A refresh only updates them, so it does not take the

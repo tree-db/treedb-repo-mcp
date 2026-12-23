@@ -1,6 +1,6 @@
 // The facts about an agent's session that its card shows: how long it runs, when it last
 // did something, its errors, its cost and its pull requests. They come from /api/runs.
-import { costCell, errorCell } from './runs.js';
+import { costCell, errorCell } from './run-rules.js';
 
 const HOUR = 3600;
 // An error this recent is marked.
