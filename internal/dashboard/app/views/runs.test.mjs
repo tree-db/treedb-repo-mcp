@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import * as components from '../components.js';
 import { createStore, parseRoute, buildURL } from '../state.js';
-import { runLink } from './agents.js';
+import { runLink } from './agent-rules.js';
 import {
   buildRunsQuery, costCell, errorCell, linkWindow, localInput, outcomeNotes, outcomeNumbers, rangeSeconds, runTitle, runsWindow, sourceNotes,
 } from './run-rules.js';

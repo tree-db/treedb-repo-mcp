@@ -2,7 +2,7 @@
 // attention. The page itself is web/dashboard/src/pages/home.tsx; home.js is the older one.
 
 import { fmtDur, fmtLocalTime, fmtTokens } from '../components.js';
-import { classifyAgent } from './agents.js';
+import { classifyAgent } from './agent-rules.js';
 import { STEP_MS } from './chart.js';
 import { fmtCost } from './telemetry-format.js';
 

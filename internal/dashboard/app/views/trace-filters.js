@@ -1,6 +1,6 @@
 // The filters of the Traces page. They live in the URL, so that a link, the Back button
 // and the controls always agree.
-import { cleanAgentTitle } from './agents.js';
+import { cleanAgentTitle } from './agent-rules.js';
 
 const KEYS = ['session_id', 'agent_id', 'client', 'model', 'status', 'tool_name'];
 

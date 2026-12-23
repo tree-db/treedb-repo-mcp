@@ -1,6 +1,6 @@
 // Runs: what agents did, with its cost, errors, outcome and rating.
 import { fmtLocalTime, fmtTokens, relTime } from '@app/components.js';
-import { shortModel } from '@app/views/agents.js';
+import { shortModel } from '@app/views/agent-rules.js';
 import {
   buildRunsQuery, costCell, errorCell, FILTERS, findingsText, isCustom, keepRange, LINK_STATE, linkWindow, localInput, MAX_LINKS, MAX_NOTE, NO_AGENT, outcomeNotes,
   outcomeNumbers, outcomeState, pageOf, plural, rangeSeconds, RATING, runsWindow, runTitle, scopeOf, sourceNotes, stateOf, STATUS, UNCERTAIN, WINDOWS,

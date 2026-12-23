@@ -2,7 +2,7 @@
 // what came out of a run. The cards of the Agents page use them too. The page itself is
 // web/dashboard/src/pages/runs.tsx; runs.js is the older one.
 
-import { cleanAgentTitle } from './agents.js';
+import { cleanAgentTitle } from './agent-rules.js';
 import { costTitle, fmtCost } from './telemetry-format.js';
 
 const PAGE_SIZE = 50;

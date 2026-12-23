@@ -1,6 +1,6 @@
 // The older Runs page. The one in use is web/dashboard/src/pages/runs.tsx; this one is loaded when
 // 'runs' is taken out of BUILT_VIEWS in ../shell.js.
-import { shortModel } from './agents.js';
+import { shortModel } from './agent-rules.js';
 import { openRating, outcomeCell, outcomeSummary, ratingCell } from './run-outcomes.js';
 import { buildRunsQuery, costCell, errorCell, FILTERS, isCustom, keepRange, linkWindow, localInput, NO_AGENT, outcomeNotes, pageOf, plural, rangeSeconds, runsWindow, runTitle, scopeOf, sourceNotes, stateOf, STATUS, WINDOWS } from './run-rules.js';
 

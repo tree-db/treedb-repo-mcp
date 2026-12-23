@@ -189,6 +189,7 @@ func TestUnifiedAppShellRoutesAndGuards(t *testing.T) {
 		{"/dashboard/app/views/home.css", "text/css", `@import 'chart.css'`},
 		{"/dashboard/app/views/chart.css", "text/css", `.chart-plot`},
 		{"/dashboard/app/views/issues.css", "text/css", `@import 'chart.css'`},
+		{"/dashboard/app/built/agents.js", "text/javascript", `/dashboard/app/views/agent-rules.js`},
 		{"/dashboard/app/built/home.js", "text/javascript", `/dashboard/app/views/home-rules.js`},
 		{"/dashboard/app/built/issues.js", "text/javascript", `/dashboard/app/views/issue-rules.js`},
 		{"/dashboard/app/built/messages.js", "text/javascript", `/dashboard/app/views/message-rules.js`},
