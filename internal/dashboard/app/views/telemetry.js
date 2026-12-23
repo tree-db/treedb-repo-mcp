@@ -1836,15 +1836,19 @@ function renderTracesTab(ctx) {
     renderTracePager(ctx, hasTracesForScope ? st.tracesData : null),
   ));
 
-  const total = Number(st.tracesData?.total_traces ?? traces.length);
-  ctx.ui.setSearchSummary(traces.length, st.tracesData?.total_partial ? `${total}+` : total, 'traces');
+  // Where the list has pages, the server does not count the traces on the others.
+  const paged = olderPage(ctx.state, st.tracesFilters)?.number || st.tracesData?.older_until;
+  const total = hasTracesForScope && !paged ? Number(st.tracesData?.total_traces ?? traces.length) : null;
+  ctx.ui.setSearchSummary(traces.length, total !== null && st.tracesData?.total_partial ? `${total}+` : total, 'traces');
   clearAndAppend(st.bodyEl, nodes);
 }
 
 // What a text search looked at, so a short or empty list is not read as complete.
 function renderSearchCoverage(ctx, list) {
   const { el, fmtLocalTime } = ctx.ui;
-  const until = olderPage(ctx.state, st.tracesFilters)?.until;
+  const page = olderPage(ctx.state, st.tracesFilters);
+  if (page?.number) return null; // the page buttons below the list say it
+  const until = page?.until;
   const info = list?.search;
   if (!info && !until) return null;
   const notes = [];

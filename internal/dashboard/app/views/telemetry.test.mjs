@@ -1383,14 +1383,20 @@ test('older traces come page by page, and a long trace is listed once', async ()
   assert.equal(button('newer').disabled, true);
   assert.doesNotMatch(ctx.root.textContent, /Older ones exist/);
 
+  const summary = [];
+  ctx.ui.setSearchSummary = (...args) => summary.push(args);
   button('older').click();
   assert.match(ctx.root.textContent, /Loading….*Page 2/s);
+  assert.doesNotMatch(ctx.root.textContent, /Showing matches up to|Back to newest/, 'that belongs to a text search');
+  assert.equal(summary.at(-1)[1], null, 'no count of traces');
   assert.equal(button('older').disabled, true, 'not before the page is there');
   await settle();
   await settle();
   assert.equal(asked().get('after'), 'a');
   assert.equal(rows(), 1, 'the long trace is on page 1');
   assert.match(ctx.root.textContent, /Page 2, up to/);
+  assert.doesNotMatch(ctx.root.textContent, /Showing matches up to/);
+  assert.equal(summary.at(-1)[1], null);
   await telemetryView.refresh(ctx);
   assert.equal(asked().get('until'), '2024-01-03T00:00:00Z', 'a refresh stays on the page');
 
