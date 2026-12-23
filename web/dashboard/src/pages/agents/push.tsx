@@ -19,7 +19,7 @@ export function useDrafts(): [Map<string, Draft>, (key: string) => ChangeDraft] 
   })];
 }
 
-export function QuickPush({ to, draft, onDraft, onClose }: { to: string; draft: Draft; onDraft: ChangeDraft; onClose: () => void }) {
+export function QuickPush({ to, repo, draft, onDraft, onClose }: { to: string; repo: string; draft: Draft; onDraft: ChangeDraft; onClose: () => void }) {
   const { api, root, ui } = useFrame();
   const page = useRef(root.firstElementChild); // gone when somebody went to another page
   // Not after the form was closed, also when there is a new one by then.
@@ -50,7 +50,7 @@ export function QuickPush({ to, draft, onDraft, onClose }: { to: string; draft: 
   return (
     <form className="compose-panel quick-push-form" onSubmit={(ev) => void send(ev)}>
       <div className="compose-head">
-        <strong>{to === '*' ? 'Broadcast to all active agents (*)' : `Quick Push → ${to}`}</strong>
+        <strong>{to === '*' ? 'Broadcast to all active agents (*)' : `Quick Push → ${to}${draft.repo && draft.repo !== repo ? ` · for ${draft.repo}` : ''}`}</strong>
         <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>Close</button>
       </div>
       <div className="form-row">

@@ -72,7 +72,7 @@ export function Fleet({ part }: { part?: Part<Agent[]> }) {
   const [helpers, setHelpers] = useState(() => new Set<string>());
   // Kept here, so that a search or a filter that hides a card does not lose what was written in it.
   const [drafts, onDraft] = useDrafts();
-  // To all agents of a project: each project has its own, and the form is open for one of them.
+  // To all agents of a project. The form is open for one of them.
   const [broadcasts, onBroadcast] = useDrafts();
   const [writing, setWriting] = useState<string | null>(null);
   const broadcast = writing === state.repo && broadcasts.get(state.repo);
@@ -117,6 +117,7 @@ export function Fleet({ part }: { part?: Part<Agent[]> }) {
             <div className="agents-card-list">
               {visible.map(({ agent, children }) => {
                 const key: string = agent.agent_id || agent.session_id || headlineForAgent(agent);
+                const draft = `${state.repo} ${key}`; // the same agent can be in another project too
                 return (
                   <Card
                     key={key}
@@ -127,8 +128,8 @@ export function Fleet({ part }: { part?: Part<Agent[]> }) {
                     onOpen={() => setDetails(toggled(details, key))}
                     helpersOpen={helpers.has(key)}
                     onHelpers={() => setHelpers(toggled(helpers, key))}
-                    draft={drafts.get(key)}
-                    onDraft={onDraft(key)}
+                    draft={drafts.get(draft)}
+                    onDraft={onDraft(draft)}
                   />
                 );
               })}
@@ -159,7 +160,7 @@ export function Fleet({ part }: { part?: Part<Agent[]> }) {
           {broadcast ? 'Close Broadcast' : '+ Broadcast (*)'}
         </button>
       </div>
-      {broadcast && <QuickPush key={state.repo} to="*" draft={broadcast} onDraft={onBroadcast(state.repo)} onClose={() => { setWriting(null); toAll.current!.focus(); }} />}
+      {broadcast && <QuickPush key={state.repo} to="*" repo={state.repo} draft={broadcast} onDraft={onBroadcast(state.repo)} onClose={() => { setWriting(null); toAll.current!.focus(); }} />}
       {content}
       <div className="agents-drawers">
         <Inactive refreshed={part} />

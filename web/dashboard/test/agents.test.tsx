@@ -166,8 +166,14 @@ test('a message goes to the project that it was started for', async () => {
 
   await press(button('Message'));
   await type(body(), 'about one');
-  await show(live(agent('ann', { repo: 'org/two' })), { repo: '' }); // the agent went on to another project
+  await show(live(agent('ann', { repo: 'org/two' })), { repo: 'org/two' });
+  expect(body()).toBe(null);
+  await show(live(agent('ann', { repo: 'org/one' })), { repo: 'org/one' });
   expect(body().value).toBe('about one');
+  expect($('.compose-head').textContent).toBe('Quick Push → annClose');
+  await show(live(agent('ann', { repo: 'org/two' }))); // the agent went on to another project
+  expect(body().value).toBe('about one');
+  expect($('.compose-head').textContent).toBe('Quick Push → ann · for org/oneClose');
   await submit();
   expect(api.post.mock.calls.map(([, sent]) => [sent.to_agent_id, sent.repo, sent.body])).toEqual([['*', 'org/one', 'for one'], ['ann', 'org/one', 'about one']]);
 });
