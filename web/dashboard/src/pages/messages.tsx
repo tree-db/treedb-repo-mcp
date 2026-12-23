@@ -53,14 +53,21 @@ function follow(frame: Frame) {
 
 const keyOf = (frame: Frame): string => buildMessagesPath(frame, filters);
 const withoutSearch = (path: string) => path.replace(/&q=[^&]*/, '');
-// Somebody could answer or write to an agent, so nothing of another project stays on the page.
-const ofProject = (loaded: Loaded<Feed> | null, { state: { repo } }: Frame) => (loaded?.frame.state.repo === repo ? loaded.data : null);
+
+// What still counts at another address. Somebody could answer a message or write to an agent, so
+// messages stay only when nothing but the search changed, and agents only in the same project.
+function still(loaded: Loaded<Feed> | null, frame: Frame): Feed {
+  const same = loaded !== null && withoutSearch(loaded.key) === withoutSearch(keyOf(frame));
+  return {
+    messages: same ? loaded.data.messages : null,
+    agents: loaded?.frame.state.repo === frame.state.repo ? loaded.data.agents : [],
+    error: same ? loaded.data.error : '',
+  };
+}
 
 async function load(frame: Frame, { signal, shown }: Loading<Feed>): Promise<Feed> {
   const path = keyOf(frame);
-  const agents = ofProject(shown, frame)?.agents || [];
-  // For when the messages cannot be read. The page searches in these by itself.
-  const kept = shown && withoutSearch(shown.key) === withoutSearch(path) ? shown.data.messages : null;
+  const { messages: kept, agents } = still(shown, frame); // for when they cannot be read
   try {
     const { results } = await frame.api.batch([{ id: 'messages', path }, { id: 'agents', path: buildAgentsPath(frame) }], { signal });
     const [found, people] = [results.messages, results.agents];
@@ -145,7 +152,7 @@ function Row({ message: m, reply, ack, thread }: { message: Message; reply: () =
 function MessagesPage({ loaded, failure }: PageProps<Feed>) {
   const frame = useFrame();
   const { ui, state } = frame;
-  const { messages = null, agents = [], error = '' } = ofProject(loaded, frame) || {};
+  const { messages, agents, error } = still(loaded, frame);
   const [limit, setLimit] = useState(PAGE_SIZE);
   const composer = useRef<ComposerHandle>(null);
   const here = useRef(true);

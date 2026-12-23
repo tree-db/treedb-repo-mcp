@@ -343,6 +343,20 @@ test('messages and recipients of another project are not offered', async () => {
   expect(names()).toEqual(['*']);
 });
 
+test('messages that a new filter may leave out are not shown while it loads', async () => {
+  await show(answer([message('a'), message('b')]));
+  const next = later();
+  api.batch.mockReturnValueOnce(next.promise);
+  await type('msgFilterPriority', 'urgent', 'change');
+  expect([rows(), Boolean($('.skeleton-stack'))]).toEqual([[], true]);
+  next.done(answer([message('c', { priority: 'urgent' })]));
+  await tick();
+  expect(rows()).toEqual(['c']);
+  api.batch.mockReturnValueOnce(later().promise);
+  await press('[data-row="c"] .msg-thread-btn');
+  expect([rows(), $('.skeleton-stack') === null]).toEqual([[], false]);
+});
+
 test('a late answer for the filters before is ignored', async () => {
   const slow = later();
   api.batch.mockReturnValueOnce(slow.promise);
