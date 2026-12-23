@@ -3,6 +3,7 @@ import { prettyPayload } from '@app/views/telemetry-format.js';
 import { callTitle, summarizeCall } from '@app/views/telemetry-rules.js';
 import { type FormEvent, useLayoutEffect, useState } from 'react';
 import { useFrame } from '../../shared/page';
+import type { Goal } from './trace';
 
 // One answer of the server. data is null when it could not be read; the error is of the newest refresh.
 export interface Part<T = any> { path: string; data: T | null; error: string }
@@ -21,6 +22,12 @@ export function useOpen(): [Set<string>, (name: string) => void] {
     if (!next.delete(name)) next.add(name);
     setOpen(next);
   }];
+}
+
+// Brings the step of a goal into view, and again once the browser has put back an earlier scroll position.
+export function follow({ again }: Goal, go: () => void) {
+  go();
+  if (again) requestAnimationFrame(() => requestAnimationFrame(go));
 }
 
 export function Banner({ error, retry }: { error: string; retry: () => void }) {

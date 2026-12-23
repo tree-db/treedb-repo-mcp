@@ -17,7 +17,7 @@ export function inFrame(page: Page, state: Partial<Frame['state']> = {}) {
   const t = {
     frame: null as unknown as Frame,
     api: { get: vi.fn(), post: vi.fn(), batch: vi.fn() },
-    ui: { navigate: vi.fn(), setSubview: vi.fn(), refresh: vi.fn(), emitToast: vi.fn(), setSearchSummary: vi.fn(), refreshOverview: vi.fn(async () => {}) },
+    ui: { navigate: vi.fn(), setSubview: vi.fn(), refresh: vi.fn(), emitToast: vi.fn(), setSearchSummary: vi.fn(), setTraceParams: vi.fn(), refreshOverview: vi.fn(async () => {}) },
     log: null as unknown as ReturnType<typeof vi.spyOn>,
     root: () => t.frame.root,
     $: <E extends HTMLElement = HTMLElement>(css: string) => t.root().querySelector<E>(css)!,

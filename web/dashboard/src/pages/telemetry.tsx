@@ -1,5 +1,4 @@
-// Telemetry: the calls that agents made, how the tools did, the sessions and the traces. The page of
-// one trace follows (#866); until then the frame uses the older page.
+// Telemetry: the calls that agents made, how the tools did, the sessions and the traces.
 import { CORE_SUBVIEWS, MAX_EMPTY_PAGES, buildDashboardQuery, buildEventsQuery, buildSessionsQuery, buildTraceRollupsQuery, buildTracesQuery, newOnPage, normalizeSubview } from '@app/views/telemetry-rules.js';
 import { changeFilters, filtersFrom, placeOf } from '@app/views/trace-filters.js';
 import { Activity, type ReactNode, useState } from 'react';
@@ -9,6 +8,7 @@ import { type CallFilters, Calls, NO_CALL_FILTERS } from './telemetry/calls';
 import { type Part, useSummary } from './telemetry/parts';
 import { NO_SESSION_FILTERS, Sessions } from './telemetry/sessions';
 import { Clients, Failures, Health } from './telemetry/totals';
+import { Trace } from './telemetry/trace';
 import type { Finding } from './telemetry/trace-filters';
 import { type OlderPage, Traces } from './telemetry/traces';
 
@@ -136,7 +136,11 @@ function TelemetryPage({ loaded }: PageProps<Answers>) {
   const totals = { dash: still(dash, PATH.dash(frame)), retry, onCalls: showCalls };
   const failures = totals.dash?.data?.overview?.failure_groups?.length || 0;
   // A tab keeps its filters, open rows and order while another one is shown.
-  const pane = (id: string, node: ReactNode) => opened.has(id) && <Activity mode={tab === id ? 'visible' : 'hidden'}>{node}</Activity>;
+  const pane = (id: string, node: ReactNode, visible = tab === id) => opened.has(id) && <Activity mode={visible ? 'visible' : 'hidden'}>{node}</Activity>;
+  // With tracing off, the list says so instead of an empty trace. It stays as it was behind an open trace,
+  // and an open trace while another tab is shown.
+  const trace = traces?.data?.enabled !== false ? (state.params?.trace_id || '').trim() : '';
+  if (tab === 'traces' && !trace) opened.add('list');
   return (
     <section id="eventsSection" className="telemetry-view" data-view="telemetry">
       <div className="subtab-bar" role="tablist" aria-label="Telemetry sections">
@@ -163,7 +167,8 @@ function TelemetryPage({ loaded }: PageProps<Answers>) {
         {pane('failures', <Failures {...totals} />)}
         {pane('clients', <Clients {...totals} />)}
         {pane('sessions', <Sessions part={still(sessions, PATH.sessions(frame))} applied={filters.sessions} linked={linked} onApply={(next) => change({ sessions: next })} retry={retry} />)}
-        {pane('traces', state.params?.trace_id && traces?.data?.enabled !== false ? null : (
+        {pane('traces', trace && <Trace key={trace} id={trace} onBack={() => filterTraces({})} />)}
+        {pane('list', (
           <Traces
             part={still(traces, PATH.traces(frame))}
             path={PATH.traces(frame)}
@@ -176,7 +181,7 @@ function TelemetryPage({ loaded }: PageProps<Answers>) {
             onPage={turnTo}
             retry={retry}
           />
-        ))}
+        ), tab === 'traces' && !trace)}
       </div>
     </section>
   );
@@ -216,5 +221,10 @@ export default {
   onSearch(frame: Frame) {
     follow(frame);
     page.onSearch(frame);
+  },
+  // Back or Forward to another step of the open trace, which holds all of them.
+  onSpanChange(frame: Frame) {
+    follow(frame);
+    page.look(frame);
   },
 };
