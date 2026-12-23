@@ -61,13 +61,15 @@ type TraceStore struct {
 	asyncFlushTimeout    time.Duration // 0 defaults to defaultAsyncQueueFlushTimeout (2s)
 	asyncShutdownTimeout time.Duration // 0 defaults to 5s
 
-	tmplEnc             collections.TemplateV1Encoder
-	unflushedBytes      atomic.Int64
-	leafPackUnsupported atomic.Bool
-	pruneMutationGen    atomic.Uint64
-	pruneSyncedGen      atomic.Uint64
-	syncDurableHook     func() error                   // optional test hook for syncDurable failure injection
-	pruneAfterChunkHook func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
+	tmplEnc               collections.TemplateV1Encoder
+	unflushedBytes        atomic.Int64
+	leafPackUnsupported   atomic.Bool
+	pruneMutationGen      atomic.Uint64
+	pruneSyncedGen        atomic.Uint64
+	syncDurableHook       func() error                   // optional test hook for syncDurable failure injection
+	pruneAfterChunkHook   func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
+	ownerUnlock           func()                         // releases per-directory ownership lock after clean-close marker publication
+	closeAfterBackendHook func()                         // optional test hook called after backend close and before clean-close marker publication
 }
 
 // OpenTraceStore opens or creates a dedicated TreeDB trace store at dir.
@@ -83,6 +85,19 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 	if err := os.MkdirAll(dbDir, 0o755); err != nil {
 		return nil, fmt.Errorf("traces: create dir: %w", err)
 	}
+	// Hold per-directory ownership across clean-close marker consumption,
+	// backend open/lifetime/close, and clean-close marker publication so a
+	// competing opener cannot consume markers or open mid-close.
+	ownerUnlock, err := tryLockTraceStoreDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	releaseOwner := ownerUnlock
+	defer func() {
+		if releaseOwner != nil {
+			releaseOwner()
+		}
+	}()
 
 	persisted, hasPersisted, err := backenddb.LoadPersistedDurabilityProfile(dbDir)
 	if err != nil {
@@ -105,15 +120,17 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 	}
 	mgr := collections.NewCollectionManager(backend)
 	ts := &TraceStore{
-		dir:        dir,
-		opts:       opts,
-		backend:    backend,
-		closeDB:    closeFn,
-		manager:    mgr,
-		durableLog: profile == treedb.ProfileCommandWALDurable,
-		writeSem:   make(chan struct{}, 1),
-		syncSem:    make(chan struct{}, 1),
+		dir:         dir,
+		opts:        opts,
+		backend:     backend,
+		closeDB:     closeFn,
+		manager:     mgr,
+		durableLog:  profile == treedb.ProfileCommandWALDurable,
+		writeSem:    make(chan struct{}, 1),
+		syncSem:     make(chan struct{}, 1),
+		ownerUnlock: ownerUnlock,
 	}
+	releaseOwner = nil
 	if err := ts.ensureCollections(); err != nil {
 		_ = ts.Close()
 		return nil, err
@@ -1386,6 +1403,11 @@ func (s *TraceStore) Close() error {
 		return errors.Join(errs...)
 	}
 	s.closed = true
+	unlockOwner := s.ownerUnlock
+	s.ownerUnlock = nil
+	if unlockOwner != nil {
+		defer unlockOwner()
+	}
 	before := len(errs) // spans lost while draining do not matter to totals or summaries
 	summariesClean := false
 	if s.manager != nil {
@@ -1410,6 +1432,9 @@ func (s *TraceStore) Close() error {
 		if err := s.closeDB(); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if s.closeAfterBackendHook != nil {
+		s.closeAfterBackendHook()
 	}
 	if !s.durableLog && len(errs) == before {
 		if s.totalsTrusted() {
