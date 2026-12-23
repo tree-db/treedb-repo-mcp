@@ -56,6 +56,7 @@ type AgentPresenceRecord struct {
 	Summary             string         `json:"summary,omitempty"`
 	Lane                string         `json:"lane,omitempty"`
 	CurrentWork         string         `json:"current_work,omitempty"`
+	WorkUpdatedAt       int64          `json:"work_updated_at,omitempty"` // when CurrentWork was last reported; 0 in older records
 	WorkSummary         string         `json:"work_summary,omitempty"`
 	NextSteps           []string       `json:"next_steps,omitempty"`
 	NextStepsSet        bool           `json:"-"`
@@ -379,6 +380,7 @@ type AgentSummary struct {
 	Summary                 string         `json:"summary,omitempty"`
 	Lane                    string         `json:"lane,omitempty"`
 	CurrentWork             string         `json:"current_work,omitempty"`
+	WorkUpdatedAt           int64          `json:"work_updated_at,omitempty"` // when CurrentWork was last reported, if known
 	WorkSummary             string         `json:"work_summary,omitempty"`
 	NextSteps               []string       `json:"next_steps,omitempty"`
 	HasFollowUps            bool           `json:"has_follow_ups"`
@@ -2348,10 +2350,10 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	if strings.TrimSpace(in.CurrentWork) != "" {
 		cleaned, _ := memory.RedactSecrets(in.CurrentWork)
 		if v := trimRunes(cleaned, 300); v != "" {
-			rec.CurrentWork = v
+			rec.CurrentWork, rec.WorkUpdatedAt = v, nowUnix
 		}
 	} else if strings.TrimSpace(in.Status) != "" && (rec.Status == "done" || rec.Status == "idle" || rec.Status == "offline") {
-		rec.CurrentWork = ""
+		rec.CurrentWork, rec.WorkUpdatedAt = "", 0
 	}
 	if strings.TrimSpace(in.WorkSummary) != "" {
 		cleaned, _ := memory.RedactSecrets(in.WorkSummary)
@@ -4938,7 +4940,7 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		a.Status = rec.Status
 		a.Summary = rec.Summary
 		a.Lane = rec.Lane
-		a.CurrentWork = rec.CurrentWork
+		a.CurrentWork, a.WorkUpdatedAt = rec.CurrentWork, rec.WorkUpdatedAt
 		a.WorkSummary = rec.WorkSummary
 		if len(rec.NextSteps) > 0 {
 			a.NextSteps = append([]string(nil), rec.NextSteps...)
@@ -5023,9 +5025,9 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 				a.Lane = rec.Lane
 			}
 			if rec.CurrentWork != "" {
-				a.CurrentWork = rec.CurrentWork
+				a.CurrentWork, a.WorkUpdatedAt = rec.CurrentWork, rec.WorkUpdatedAt
 			} else if rec.Status == "done" || rec.Status == "idle" || rec.Status == "offline" {
-				a.CurrentWork = ""
+				a.CurrentWork, a.WorkUpdatedAt = "", 0
 			}
 			if rec.WorkSummary != "" {
 				a.WorkSummary = rec.WorkSummary

@@ -29,6 +29,8 @@ type runRow struct {
 	Models  []string   `json:"models"`  // same order
 	Clients []string   `json:"clients"` // same order
 
+	RegisteredAt int64 `json:"registered_at,omitempty"` // when an agent was first seen in this session, in Unix seconds
+
 	Status string `json:"status,omitempty"` // the agent's activity state; empty when no agent registered
 	Quiet  bool   `json:"quiet,omitempty"`
 
@@ -52,6 +54,12 @@ type runRow struct {
 	MCPCalls     int    `json:"mcp_calls"`
 	MCPErrors    int    `json:"mcp_errors"`
 	MCPSessionID string `json:"mcp_session_id,omitempty"` // the session ID as the calls store it
+
+	// The newest of the errors that are counted here, in Unix seconds, and either
+	// the error type of a trace or the MCP tool that failed.
+	LastErrorAt   int64  `json:"last_error_at,omitempty"`
+	LastErrorType string `json:"last_error_type,omitempty"`
+	LastErrorTool string `json:"last_error_tool,omitempty"`
 
 	Links  []*runLink `json:"links,omitempty"`
 	Rating *runRating `json:"rating,omitempty"`
@@ -169,7 +177,7 @@ func (p *runParts) row(opt joinOptions) *runRow {
 	}
 
 	if a := p.presence; a != nil {
-		r.SessionID, r.Status, r.LastSeenAt = a.SessionID, a.Status, a.LastSeenAt
+		r.SessionID, r.Status, r.LastSeenAt, r.RegisteredAt = a.SessionID, a.Status, a.LastSeenAt, a.FirstSeenAt
 		for _, agent := range a.Agents {
 			r.Agents = append(r.Agents, runAgent{AgentID: agent.AgentID, Registered: true, LastSeenAt: agent.LastSeenAt})
 			addNames(nil, []string{agent.Repo}, []string{agent.Model}, []string{agent.Client})
@@ -199,8 +207,12 @@ func (p *runParts) row(opt joinOptions) *runRow {
 			r.CostUSD, r.CostEstimated = &cost, s.CostEstimated
 		}
 		r.TraceErrors = s.Errors
+		r.LastErrorAt, r.LastErrorType = min(s.LastErrorNs/int64(time.Second), opt.Now.Unix()), s.LastErrorType
 		if !opt.CallsRead {
 			r.MCPCalls, r.MCPErrors = s.ServerCalls, s.ServerErrors
+			if s.ServerLastErrorNs > s.LastErrorNs {
+				r.LastErrorAt, r.LastErrorType, r.LastErrorTool = min(s.ServerLastErrorNs/int64(time.Second), opt.Now.Unix()), "", s.ServerLastErrorTool
+			}
 		}
 	}
 	if c := p.calls; c != nil {
@@ -211,6 +223,9 @@ func (p *runParts) row(opt joinOptions) *runRow {
 		addNames(c.AgentIDs, c.Repos, c.Models, c.Clients)
 		addActivity(c.FirstAt, c.LastAt)
 		r.MCPCalls, r.MCPErrors = c.Calls, c.Errors
+		if c.LastErrorAt > r.LastErrorAt {
+			r.LastErrorAt, r.LastErrorType, r.LastErrorTool = c.LastErrorAt, "", c.LastErrorTool
+		}
 	}
 
 	end := opt.Until
@@ -250,6 +265,9 @@ type runFilter struct {
 // noRunStatus is the status filter for runs that no agent registered.
 const noRunStatus = "none"
 
+// registeredRunStatus is the status filter for runs that an agent registered.
+const registeredRunStatus = "registered"
+
 // facetValue is a filter value and how many runs have it.
 type facetValue struct {
 	Value string `json:"value"`
@@ -262,6 +280,10 @@ const maxFacetValues = 50
 // from. Their counts respect the other filters but not the filter itself.
 func filterRuns(rows []*runRow, f runFilter) ([]*runRow, map[string][]facetValue) {
 	names := [...]string{"repo", "client", "model", "status"}
+	registeredOnly := f.Status == registeredRunStatus
+	if registeredOnly {
+		f.Status = ""
+	}
 	wanted := [...]string{f.Repo, f.Client, f.Model, f.Status}
 	var counts [len(names)]map[string]*facetValue
 	for i := range counts {
@@ -270,7 +292,7 @@ func filterRuns(rows []*runRow, f runFilter) ([]*runRow, map[string][]facetValue
 	query := strings.ToLower(strings.TrimSpace(f.Query))
 	matched := make([]*runRow, 0, len(rows))
 	for _, r := range rows {
-		if !r.hasAgent(f.Agent) || !r.mentions(query) {
+		if !r.hasAgent(f.Agent) || !r.mentions(query) || (registeredOnly && r.Status == "") {
 			continue
 		}
 		values := [...][]string{r.Repos, r.Clients, r.Models, {cmp.Or(r.Status, noRunStatus)}}

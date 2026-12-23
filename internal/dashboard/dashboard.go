@@ -29,7 +29,6 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
-	"treedb.dev/collections"
 )
 
 //go:embed assets/favicon.svg
@@ -1026,6 +1025,13 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.handleListTraces(w, r)
+
+	case "/api/traces/find":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleFindTraceID(w, r)
 
 	case "/api/traces/rollups":
 		if r.Method != http.MethodGet {
@@ -3231,6 +3237,7 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		AfterTraceID: strings.TrimSpace(q.Get("after")),
 		Snippets:     true,
 	}
+	listQuery.AgentSessions = h.agentSessions(r, listQuery.AgentID, scope)
 	cacheKey := makeTracesCacheKey(r.Context(), ts, listQuery, winLabel)
 	payload, _, err := h.tracesCache.getOrLoad(r.Context(), cacheKey, func(loadCtx context.Context) ([]byte, error) {
 		execQuery := listQuery
@@ -3241,29 +3248,9 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		if lErr != nil {
 			return nil, lErr
 		}
-		titleScope := scope
-		if p, ok := collections.PrincipalFromContext(loadCtx); ok && !p.AllowBypass {
-			if p.TenantID != "" {
-				if titleScope == nil {
-					titleScope = &traces.SecurityContext{TenantID: p.TenantID}
-				} else if titleScope.TenantID == "" {
-					cp := *titleScope
-					cp.TenantID = p.TenantID
-					titleScope = &cp
-				}
-			} else if titleScope == nil || titleScope.TenantID == "" {
-				// Non-bypass principal with no tenant cannot read untenant-scoped coord metadata.
-				cp := traces.SecurityContext{TenantID: "__engine_rls_restricted__"}
-				if titleScope != nil {
-					cp = *titleScope
-					cp.TenantID = "__engine_rls_restricted__"
-				}
-				titleScope = &cp
-			}
-		}
 		body := map[string]any{
 			"enabled":       true,
-			"traces":        h.titleTraces(res.Traces, titleScope),
+			"traces":        h.titleTraces(res.Traces, coordinationScope(loadCtx, scope)),
 			"total_traces":  res.TotalTraces,
 			"total_partial": res.TotalPartial,
 			"scanned_spans": res.ScannedSpans,
@@ -3386,6 +3373,7 @@ func (h *Handler) handleTraceRollups(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	query.AgentSessions = h.agentSessions(r, query.AgentID, query.Scope)
 	roll, err := ts.ComputeRollups(r.Context(), query)
 	if err != nil {
 		h.logHTTPError(r, http.StatusInternalServerError, err)

@@ -1,5 +1,7 @@
 import { outcomes } from '../../outcomes.mjs';
+import { agentFacts, attention, fetchRuns, indexRuns, runOf, statusAge } from './agent-facts.js';
 
+const RUNS_EVERY_MS = 30_000;
 const SAFE_REPO_SLUG = /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i;
 
 // One line of at most maxLen characters, cut at a word where possible.
@@ -24,12 +26,12 @@ const PROMPT_TAG = /<\/[a-z_][\w-]*\s*>|(?<!\w)<[a-z]+[-_][\w-]*(?:\s+[\w-]+=[^<
 const CLIPPED_TAG = /(?:<\/|(?<!\w)<)[a-z_][\w-]*(?:\.\.\.|…)?$/i;
 
 // Session titles can hold raw prompt markup. Keep only the words a person wrote.
-export function cleanAgentTitle(text) {
+export function cleanAgentTitle(text, maxLen) {
   return clipLine(String(text || '')
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?(?:<\/ADDITIONAL_METADATA>|$)/gi, ' ')
     .replace(PROMPT_TAG, ' ')
     .trim()
-    .replace(CLIPPED_TAG, ' '));
+    .replace(CLIPPED_TAG, ' '), maxLen);
 }
 
 export function headlineForAgent(agent) {
@@ -53,6 +55,19 @@ export function runLink(agent, currentWindow, nowSec = Date.now() / 1000) {
     search: sessionId.length >= 16 ? sessionId : '',
     window: age <= hours * 3600 ? currentWindow : age <= 86400 ? '24h' : age <= 7 * 86400 ? '7d' : '30d',
     params: { agent: agent?.agent_id || '' },
+  };
+}
+
+// Opens the traces of an agent. Its session can have worked in any repo. The server
+// knows the sessions of an agent, also if the traces write them in another letter case.
+export function tracesLink(agent, run) {
+  return {
+    subview: 'traces',
+    repo: '',
+    search: '',
+    params: agent?.agent_id
+      ? { session_id: '', agent_id: agent.agent_id }
+      : { session_id: run?.trace_session_id || agent?.session_id || '', agent_id: '' },
   };
 }
 
@@ -296,22 +311,6 @@ export function filterCheckpoints(items, { withMeasurements = false, subsystem =
   });
 }
 
-function hasExpandedDetails(agent) {
-  if (!agent) return false;
-  return Boolean(
-    String(agent.work_summary || '').trim() ||
-    (Array.isArray(agent.next_steps) && agent.next_steps.length > 0) ||
-    Number(agent.token_total || 0) > 0 ||
-    Number(agent.active_lease_count || 0) > 0 ||
-    (Array.isArray(agent.leased_resources) && agent.leased_resources.length > 0) ||
-    String(agent.latest_prompt_preview || '').trim() ||
-    String(agent.task_ref || '').trim() ||
-    String(agent.last_tool || '').trim() ||
-    String(agent.client || '').trim() ||
-    (Array.isArray(agent.alias_ids) && agent.alias_ids.length > 0),
-  );
-}
-
 function makeBadge(ui, text, tone = '') {
   if (typeof ui.badge === 'function') return ui.badge(text, tone);
   const cls = tone ? `badge badge-${tone}` : 'badge';
@@ -346,6 +345,12 @@ function createViewState() {
     liveSummary: null,
     liveLoaded: false,
     liveError: null,
+    // Runs of the last day: what the cards say about time, errors, cost and pull requests
+    runs: null,
+    runsData: null,
+    runsAt: 0,
+    runsError: '',
+    runsAbort: null,
     statusFilter: 'all',
     expandedCards: new Set(),
     expandedSubagents: new Set(),
@@ -587,64 +592,67 @@ function renderSubagentList(ctx, parentKey, children) {
   return el('div', { class: 'subagent-section' }, toggleBtn, listNode);
 }
 
+function renderFact(ctx, fact) {
+  const { el, fmtLocalTime, navigate } = ctx.ui;
+  const cls = `agent-fact-value tabular${fact.tone ? ` tone-${fact.tone}` : ''}`;
+  const link = (text, open, label) => el('button', {
+    type: 'button',
+    class: 'link-btn',
+    'aria-label': label,
+    onClick: () => navigate('telemetry', { repo: '', search: '', window: '24h', ...open }),
+  }, text);
+  let value;
+  if (fact.prs) {
+    value = fact.prs.map((pr) => el('span', { class: 'agent-pr', title: pr.title },
+      pr.url ? el('a', { href: pr.url, target: '_blank', rel: 'noopener noreferrer', 'aria-label': `Pull request ${pr.title}` }, pr.text) : pr.text,
+      ` ${pr.state}`));
+  } else if (fact.open) {
+    value = link(fact.value, fact.open, `${fact.value} errors, open them`);
+  } else {
+    value = fact.value;
+  }
+  return el('div', { class: 'agent-fact', 'data-fact': fact.id },
+    el('dt', null, fact.label),
+    el('dd', { class: cls, title: fact.title || (fact.since ? fmtLocalTime(fact.since) : null) }, value),
+    fact.links ? el('dd', { class: 'agent-fact-note' }, fact.links.map((l) => el('span', { class: 'agent-pr' }, link(l.text, l.open, `Errors ${l.text.replace('In', 'in')}, open them`)))) : null,
+    fact.note ? el('dd', { class: 'agent-fact-note', title: fact.note }, clipLine(fact.note, 80)) : null,
+  );
+}
+
+// What the agent works on. Without a status text, its last prompt or result says the most.
+function renderWork(ctx, agent, headline) {
+  const { el } = ctx.ui;
+  const work = String(agent.current_work || '').trim();
+  const age = statusAge(agent);
+  const ageNode = work && age ? el('span', { class: `agent-work-age${age.old ? ' tone-warn' : ''}` }, age.text) : null;
+  if (work && work !== headline) return el('p', { class: 'agent-work' }, work, ageNode && ' ', ageNode);
+  if (work) return ageNode ? el('p', { class: 'agent-work' }, ageNode) : null;
+  const prompt = cleanAgentTitle(agent.latest_prompt_preview, 220);
+  if (prompt) return el('p', { class: 'agent-work' }, el('span', { class: 'muted' }, 'Last prompt: '), prompt);
+  const result = shortWork(agent.work_summary, 220);
+  if (result) return el('p', { class: 'agent-work' }, el('span', { class: 'muted' }, 'Last result: '), result);
+  return el('p', { class: 'agent-work muted' }, 'This agent has not said what it is working on.');
+}
+
 function renderAgentCard(ctx, node) {
   const { agent, children } = node;
-  const { el, fmtTokens, relTime, fmtLocalTime, copyToClipboard, emitToast, navigate, definitionGrid } = ctx.ui;
+  const { el, fmtTokens, copyToClipboard, emitToast, navigate, definitionGrid } = ctx.ui;
   const cls = classifyAgent(agent);
   const key = agent.agent_id || agent.session_id || headlineForAgent(agent);
   const headline = headlineForAgent(agent);
-  const currentWork = String(agent.current_work || '').trim();
-  const showSubhead = Boolean(currentWork && currentWork !== headline);
-  const transport = formatTransportBadge(agent);
   const expanded = vs.expandedCards.has(key);
-  const canExpand = hasExpandedDetails(agent);
   const composerDraft = vs.openComposers.get(key) || null;
-
-  const metaItems = [];
-  if (agent.agent_id) {
-    metaItems.push(el('code', { class: 'agent-id-code' }, agent.agent_id));
-  }
-  if (agent.repo) {
-    metaItems.push(el('span', { class: 'meta-item meta-repo' }, agent.repo));
-  }
-  if (agent.branch) {
-    metaItems.push(el('span', { class: 'meta-item mono meta-branch', title: agent.branch }, `⎇ ${agent.branch}`));
-  }
-  if (agent.host) {
-    metaItems.push(el('span', { class: 'meta-item mono' }, `@${agent.host}`));
-  }
-  const mShort = shortModel(agent.model);
-  if (mShort) {
-    metaItems.push(el('span', { class: 'meta-item mono' }, `◆ ${mShort}`));
-  }
-  if (Number(agent.token_total || 0) > 0) {
-    const cachePct = Math.round(Number(agent.token_cache_hit_pct || 0));
-    metaItems.push(
-      el('span', { class: 'meta-item tabular' }, `${cachePct}% cache · ${fmtTokens(agent.token_total)} tok`),
-    );
-  }
-  if (Number(agent.active_lease_count || 0) > 0) {
-    const stale = Number(agent.stale_lease_count || 0);
-    const leaseLabel = stale > 0
-      ? `${agent.active_lease_count} lease${agent.active_lease_count === 1 ? '' : 's'} (${stale} stale)`
-      : `${agent.active_lease_count} lease${agent.active_lease_count === 1 ? '' : 's'}`;
-    metaItems.push(makeBadge(ctx.ui, leaseLabel, stale > 0 ? 'warn' : ''));
-  }
-  metaItems.push(el('span', {
-    class: transport === 'Live' ? 'badge badge-ok' : 'badge',
-    title: transportTitle(agent),
-  }, transport));
-  if (agent.last_tool) {
-    metaItems.push(el('span', { class: 'meta-item mono', title: 'Last tool used' }, `Last: ${agent.last_tool}`));
-  }
-  if (agent.last_seen_at || agent.last_seen_iso) {
-    const ts = agent.last_seen_at || agent.last_seen_iso;
-    metaItems.push(
-      el('span', { class: 'meta-item muted tabular', title: fmtLocalTime ? fmtLocalTime(ts) : '' }, relTime(ts)),
-    );
-  }
+  const run = runOf(agent, vs.runs);
+  const reasons = attention(agent, run).filter((r) => r.id !== 'blocked');
+  const unread = Number(agent.unread_count || 0);
+  const runsState = vs.runs ? 'ready' : vs.runsError ? 'failed' : 'loading';
 
   const actions = [
+    el('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm',
+      onClick: () => navigate('telemetry', tracesLink(agent, run)),
+    }, 'Traces'),
     el('button', {
       type: 'button',
       class: 'btn btn-ghost btn-sm btn-msg-toggle',
@@ -666,43 +674,8 @@ function renderAgentCard(ctx, node) {
         }
         renderView(ctx);
       },
-    }, composerDraft ? 'Close Msg' : 'Msg'),
+    }, composerDraft ? 'Close message' : 'Message'),
     el('button', {
-      type: 'button',
-      class: 'btn btn-ghost btn-sm',
-      onClick: () => navigate('telemetry', {
-        subview: 'traces',
-        params: { session_id: agent.session_id || '', agent_id: agent.agent_id || '' },
-      }),
-    }, 'Traces'),
-    el('button', {
-      type: 'button',
-      class: 'btn btn-ghost btn-sm',
-      onClick: () => navigate('runs', runLink(agent, ctx.state.window)),
-    }, 'Run'),
-  ];
-
-  if (agent.resume_command) {
-    actions.push(el('button', {
-      type: 'button',
-      class: 'btn btn-ghost btn-sm',
-      onClick: async () => {
-        const ok = await copyToClipboard(agent.resume_command);
-        emitToast(ok ? 'Copied resume command' : 'Copy failed', ok ? 'ok' : 'danger');
-      },
-    }, 'Copy resume'));
-  }
-
-  if (agent.repo && agent.repo !== ctx.state.repo) {
-    actions.push(el('button', {
-      type: 'button',
-      class: 'btn btn-ghost btn-sm',
-      onClick: () => navigate('agents', { repo: agent.repo }),
-    }, 'Scope'));
-  }
-
-  if (canExpand) {
-    actions.push(el('button', {
       type: 'button',
       class: 'btn btn-ghost btn-sm btn-details-toggle',
       'aria-expanded': String(expanded),
@@ -711,29 +684,67 @@ function renderAgentCard(ctx, node) {
         else vs.expandedCards.add(key);
         renderView(ctx);
       },
-    }, expanded ? 'Details ▾' : 'Details ▸'));
-  }
+    }, expanded ? 'Details ▾' : 'Details ▸'),
+  ];
+
+  const about = [
+    agent.agent_id && agent.agent_id !== headline ? el('span', { class: 'mono' }, agent.agent_id) : null,
+    agent.repo ? el('span', null, agent.repo) : null,
+    agent.branch ? el('span', { class: 'meta-branch', title: agent.branch }, `⎇ ${agent.branch}`) : null,
+    shortModel(agent.model) ? el('span', null, shortModel(agent.model)) : null,
+  ];
 
   let detailsPanel = null;
-  if (expanded && canExpand) {
+  if (expanded) {
     const defItems = [];
     if (agent.session_id) defItems.push({ label: 'Session', value: agent.session_id, mono: true });
     if (agent.client) defItems.push({ label: 'Client', value: agent.client });
+    if (agent.host) defItems.push({ label: 'Host', value: agent.host, mono: true });
     if (agent.task_ref) defItems.push({ label: 'Task', value: agent.task_ref, mono: true });
     if (agent.last_tool) defItems.push({ label: 'Last tool', value: agent.last_tool, mono: true });
+    defItems.push({ label: 'Messages', value: transportTitle(agent) });
     if (Number(agent.token_total || 0) > 0) {
       const tokDetail = `${fmtTokens(agent.token_total)} total · ${fmtTokens(agent.token_cache_read || 0)} cache read · ${fmtTokens(agent.token_output_total || 0)} out (${Number(agent.token_cache_hit_pct || 0).toFixed(1)}% hit)`;
       defItems.push({ label: 'Tokens / Cache', value: tokDetail });
     }
-    if (Array.isArray(agent.leased_resources) && agent.leased_resources.length > 0) {
-      defItems.push({ label: 'Leases', value: agent.leased_resources.join(', '), mono: true });
+    if (Number(agent.active_lease_count || 0) > 0 || agent.leased_resources?.length) {
+      const stale = Number(agent.stale_lease_count || 0);
+      const count = Number(agent.active_lease_count || 0);
+      const names = (agent.leased_resources || []).join(', ');
+      defItems.push({ label: 'Leases', value: [names || `${count}`, stale > 0 ? `${stale} expired` : ''].filter(Boolean).join(' · '), mono: true });
     }
     if (Array.isArray(agent.alias_ids) && agent.alias_ids.length > 0) {
-      defItems.push({ label: 'Aliases', value: agent.alias_ids.join(', '), mono: true });
+      defItems.push({ label: 'Other names', value: agent.alias_ids.join(', '), mono: true });
     }
 
+    const more = [
+      el('button', {
+        type: 'button',
+        class: 'btn btn-ghost btn-sm',
+        onClick: () => navigate('runs', runLink(agent, ctx.state.window)),
+      }, 'Open run'),
+      agent.resume_command ? el('button', {
+        type: 'button',
+        class: 'btn btn-ghost btn-sm',
+        onClick: async () => {
+          const ok = await copyToClipboard(agent.resume_command);
+          emitToast(ok ? 'Copied resume command' : 'Copy failed', ok ? 'ok' : 'danger');
+        },
+      }, 'Copy resume command') : null,
+      agent.repo && agent.repo !== ctx.state.repo ? el('button', {
+        type: 'button',
+        class: 'btn btn-ghost btn-sm',
+        onClick: () => navigate('agents', { repo: agent.repo }),
+      }, 'Show only this repo') : null,
+    ];
+
     detailsPanel = el('div', { class: 'agent-details-panel' },
-      agent.work_summary ? el('p', { class: 'agent-summary-prose' }, agent.work_summary) : null,
+      agent.work_summary
+        ? el('div', null,
+            el('div', { class: 'details-sublabel' }, 'Last reported result'),
+            el('p', { class: 'agent-summary-prose' }, agent.work_summary),
+          )
+        : null,
       Array.isArray(agent.next_steps) && agent.next_steps.length > 0
         ? el('div', { class: 'agent-next-steps' },
             el('div', { class: 'details-sublabel' }, 'Follow-ups'),
@@ -746,7 +757,8 @@ function renderAgentCard(ctx, node) {
             el('p', { class: 'muted' }, agent.latest_prompt_preview),
           )
         : null,
-      defItems.length > 0 ? definitionGrid(defItems) : null,
+      definitionGrid(defItems),
+      el('div', { class: 'agent-actions' }, more),
     );
   }
 
@@ -766,21 +778,18 @@ function renderAgentCard(ctx, node) {
 
   return el('article', { class: `agent-card tone-${cls.tone}`, 'data-agent-id': agent.agent_id || '' },
     el('div', { class: 'agent-card-top' },
-      el('div', { class: 'agent-headline-group' },
-        el('div', { class: 'agent-title-row' },
-          el('span', { class: `sdot ${cls.tone}`, 'aria-hidden': 'true' }),
-          el('h3', { class: 'agent-headline' }, headline),
-          makeBadge(ctx.ui, cls.label, cls.tone === 'neutral' ? '' : cls.tone),
-          agent.subagent_role ? makeBadge(ctx.ui, `↳ ${agent.subagent_role}`, 'info') : null,
-          Number(agent.unread_count || 0) > 0
-            ? makeBadge(ctx.ui, `${agent.unread_count} unread`, Number(agent.urgent_unread_count || 0) > 0 ? 'danger' : 'warn')
-            : null,
-        ),
-        showSubhead ? el('p', { class: 'agent-subhead' }, currentWork) : null,
+      el('div', { class: 'agent-title-row' },
+        el('h3', { class: 'agent-headline' }, headline),
+        makeBadge(ctx.ui, cls.label, cls.tone === 'neutral' ? '' : cls.tone),
+        reasons.map((r) => makeBadge(ctx.ui, r.text, r.tone)),
+        agent.subagent_role ? makeBadge(ctx.ui, `Subagent: ${agent.subagent_role}`, 'info') : null,
+        unread > 0 && !(Number(agent.urgent_unread_count || 0) > 0) ? makeBadge(ctx.ui, `${unread} unread`, '') : null,
       ),
       el('div', { class: 'agent-actions' }, actions),
     ),
-    el('div', { class: 'agent-meta-strip' }, metaItems),
+    renderWork(ctx, agent, headline),
+    el('dl', { class: 'agent-facts' }, agentFacts(agent, run, vs.runsData, runsState).map((f) => renderFact(ctx, f))),
+    el('div', { class: 'agent-about muted' }, about),
     renderSubagentList(ctx, key, children),
     composerNode,
     detailsPanel,
@@ -880,10 +889,7 @@ function renderInactiveDrawer(ctx) {
                   el('button', {
                     type: 'button',
                     class: 'btn btn-ghost btn-sm',
-                    onClick: () => navigate('telemetry', {
-                      subview: 'traces',
-                      params: { session_id: a.session_id || '', agent_id: a.agent_id || '' },
-                    }),
+                    onClick: () => navigate('telemetry', tracesLink(a)),
                   }, 'Traces'),
                   el('button', {
                     type: 'button',
@@ -948,15 +954,20 @@ function renderLiveFleet(ctx) {
   const tree = buildAgentTree(vs.liveAgents);
 
   // Filter counts across top-level agents
-  const counts = { all: tree.length, working: 0, blocked: 0, waiting: 0, followups: 0, idle: 0 };
+  const counts = { all: tree.length, attention: 0, working: 0, blocked: 0, waiting: 0, followups: 0, idle: 0 };
+  const needsAttention = (node) => attention(node.agent, runOf(node.agent, vs.runs)).length > 0;
   for (const node of tree) {
     const b = classifyAgent(node.agent).bucket;
     if (b in counts) counts[b]++;
     if (hasFollowUps(node.agent)) counts.followups++;
+    if (needsAttention(node)) counts.attention++;
   }
+  // The sort keeps the order of equal ones.
+  tree.sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a)));
 
   const filterDefs = [
     { id: 'all', label: 'All active', count: counts.all },
+    { id: 'attention', label: 'Needs attention', count: counts.attention },
     { id: 'working', label: 'Working', count: counts.working },
     { id: 'blocked', label: 'Blocked', count: counts.blocked },
     { id: 'waiting', label: 'Waiting', count: counts.waiting },
@@ -966,7 +977,7 @@ function renderLiveFleet(ctx) {
 
   const filterBar = el('div', { class: 'agents-toolbar' },
     el('div', { class: 'filter-strip agents-status-filters', role: 'group', 'aria-label': 'Agent status filter' },
-      filterDefs.map((f) =>
+      filterDefs.filter((f) => f.count > 0 || ['all', 'attention', vs.statusFilter].includes(f.id)).map((f) =>
         el('button', {
           type: 'button',
           class: 'filter-pill',
@@ -1008,6 +1019,8 @@ function renderLiveFleet(ctx) {
     const cls = classifyAgent(node.agent);
     if (vs.statusFilter === 'followups') {
       if (!hasFollowUps(node.agent)) return false;
+    } else if (vs.statusFilter === 'attention') {
+      if (!needsAttention(node)) return false;
     } else if (vs.statusFilter !== 'all' && cls.bucket !== vs.statusFilter) {
       return false;
     }
@@ -1076,6 +1089,9 @@ function renderLiveFleet(ctx) {
     } else {
       content = el('div', { class: 'agents-list-wrap' },
         errBanner,
+        vs.runsError ? el('p', { class: 'agents-note', role: 'status' }, vs.runs
+          ? 'Times, errors, costs and pull requests are from the last successful refresh.'
+          : 'Times, errors, costs and pull requests could not be read.') : null,
         el('div', { class: 'agents-card-list' }, visible.map((node) => renderAgentCard(ctx, node))),
       );
     }
@@ -1317,7 +1333,7 @@ function renderView(ctx) {
 
   const subtitle = sub === 'checkpoints'
     ? 'Completed agent turns grouped by project, subsystem, and reported measurements.'
-    : 'Live sessions, subagents, leases, and direct message push across active worktrees.';
+    : 'What each active agent is working on, for how long, and what needs your attention.';
 
   const modeSwitcher = el('div', { class: 'agents-mode-header' },
     el('div', { class: 'subtab-bar agents-mode-tabs', role: 'tablist', 'aria-label': 'Agents mode' },
@@ -1355,6 +1371,33 @@ function mount(ctx) {
   vs.mounted = true;
   vs.latestCtx = ctx;
   renderView(ctx);
+}
+
+// Reads a day of traces, so it comes after the cards and not on every refresh.
+// The next refresh does not cancel it, or a slow answer would never arrive.
+async function loadRuns(ctx) {
+  const state = vs;
+  if (state.runsLoading || Date.now() - state.runsAt < RUNS_EVERY_MS) return;
+  state.runsLoading = true;
+  const { signal } = state.runsAbort = new AbortController();
+  try {
+    const data = await fetchRuns(ctx.api, signal);
+    state.runsData = data;
+    state.runs = indexRuns(data);
+    state.runsAt = Date.now();
+    state.runsError = '';
+  } catch (err) {
+    if (!signal?.aborted) state.runsError = err?.message || 'Failed to load runs';
+  } finally {
+    state.runsLoading = false;
+  }
+  // A redraw would take the focus from somebody who writes a message. The next one shows the runs.
+  if (vs === state && state.mounted && !isWriting() && activeSubview(vs.latestCtx || ctx) === 'live') renderView(ctx);
+}
+
+function isWriting() {
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  return Boolean(active) && vs.formCleanups.some((entry) => entry?.form && isElementInside(entry.form, active));
 }
 
 async function refresh(ctx, signal) {
@@ -1404,6 +1447,7 @@ async function refresh(ctx, signal) {
   }
   if (myGen !== mountGen || myRefGen !== vs.refreshGen || !vs.mounted || signal?.aborted) return;
   renderView(ctx);
+  if (vs.liveAgents.length > 0) void loadRuns(ctx);
 
   // Only refresh Inactive drawer if the user has already expanded it and scope changed
   if (vs.inactiveOpen) {
@@ -1422,6 +1466,7 @@ function onSearch(ctx) {
 
 function unmount() {
   mountGen++;
+  vs.runsAbort?.abort();
   abortInactiveFetch();
   clearFormCleanups();
   vs = createViewState();

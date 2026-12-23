@@ -1,7 +1,11 @@
 package dashboard
 
 import (
+	"cmp"
+	"context"
 	"strings"
+
+	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
@@ -52,6 +56,21 @@ func (h *Handler) titleTraces(list []traces.TraceSummary, scope *traces.Security
 		}
 	}
 	return out
+}
+
+// coordinationScope adds the tenant of the engine's principal to scope.
+func coordinationScope(ctx context.Context, scope *traces.SecurityContext) *traces.SecurityContext {
+	p, ok := collections.PrincipalFromContext(ctx)
+	if !ok || p.AllowBypass || (scope != nil && scope.TenantID != "") {
+		return scope
+	}
+	cp := traces.SecurityContext{}
+	if scope != nil {
+		cp = *scope
+	}
+	// A principal with no tenant cannot read coordination metadata without one.
+	cp.TenantID = cmp.Or(p.TenantID, "__engine_rls_restricted__")
+	return &cp
 }
 
 // scopeHidesCoordination: agents and MCP calls have no tenant or access groups, so

@@ -9,7 +9,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/mcpserver"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
@@ -357,4 +359,38 @@ func TestMCPServer_SearchTracesAndGetTrace(t *testing.T) {
 	}
 	t.Logf("tools/list wire budget: total=%d B (%d tools), search_traces+get_trace delta=+%d B (baseline=%d B)",
 		len(rawList), len(listParsed.Result.Tools), traceToolsBytes, len(rawList)-traceToolsBytes)
+}
+
+func TestMCPServer_SearchTracesByRegisteredAgent(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{DataDir: filepath.Join(tmp, "mem-db"), DisableGitHub: true, DisableWatch: true}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ts, err := traces.OpenTraceStore(filepath.Join(tmp, "traces-db"), traces.TraceStoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+	srv := mcpserver.New(st, nil)
+	srv.SetTraceStore(ts)
+
+	const session = "11111111-aaaa-bbbb-cccc-000000000001"
+	if txt, isErr := callMCPToolJSON(t, srv, "register_turn", map[string]any{"agent_id": "search-worker", "session_id": session, "status": "working", "lane": "Search"}); isErr {
+		t.Fatal(txt)
+	}
+	if _, err := ts.WriteSpans(context.Background(), []traces.SpanRecord{
+		{TraceID: "mine", SpanID: "a", SessionID: session, AgentID: "auto-1", OpName: "chat", Status: "ok", StartNs: time.Now().UnixNano()},
+		{TraceID: "other", SpanID: "b", SessionID: "another", OpName: "chat", Status: "ok", StartNs: time.Now().UnixNano()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	txt, isErr := callMCPToolJSON(t, srv, "search_traces", map[string]any{"agent_id": "search-worker", "since": "1h"})
+	var res struct {
+		Traces []traces.TraceSummary `json:"traces"`
+	}
+	if err := json.Unmarshal([]byte(txt), &res); isErr || err != nil || len(res.Traces) != 1 || res.Traces[0].TraceID != "mine" {
+		t.Errorf("got %s (%v)", txt, err)
+	}
 }

@@ -2730,18 +2730,26 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if err != nil {
 			return errToolResult("invalid until for search_traces: " + err.Error())
 		}
+		// An agent looks for its traces by the name it registered with.
+		var agentSessions []string
+		if svc, err := s.activeCoord(); err == nil && svc != nil && params.AgentID != "" {
+			if a, ok := svc.RegisteredAgent(params.AgentID); ok {
+				agentSessions = a.Sessions()
+			}
+		}
 		res, err := ts.ListTraces(ctx, traces.ListTracesQuery{
-			AgentID:   params.AgentID,
-			SessionID: params.SessionID,
-			Repo:      params.Repo,
-			Client:    params.Client,
-			Model:     params.Model,
-			ToolName:  params.ToolName,
-			Status:    params.Status,
-			Query:     params.Q,
-			SinceNs:   sinceNs,
-			UntilNs:   untilNs,
-			Limit:     limit,
+			AgentID:       params.AgentID,
+			AgentSessions: agentSessions,
+			SessionID:     params.SessionID,
+			Repo:          params.Repo,
+			Client:        params.Client,
+			Model:         params.Model,
+			ToolName:      params.ToolName,
+			Status:        params.Status,
+			Query:         params.Q,
+			SinceNs:       sinceNs,
+			UntilNs:       untilNs,
+			Limit:         limit,
 
 			AfterTraceID: strings.TrimSpace(params.After),
 		})

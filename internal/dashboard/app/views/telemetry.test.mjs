@@ -1,3 +1,4 @@
+import { keepField } from './trace-filters.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -554,9 +555,10 @@ test('exact endpoint query param mapping across /api/events, /api/sessions, and 
   const trTool = ctx.root.querySelector('[data-filter="traces-tool_name"]');
   assert.ok(trClient && trTool);
   trClient.value = 'claude-code';
+  trClient.dispatchEvent({ type: 'change', target: trClient });
   trTool.value = 'find_symbol';
-  ctx.root.querySelector('[data-action="apply-traces-filters"]').click();
-  await new Promise((r) => setTimeout(r, 10));
+  trTool.dispatchEvent({ type: 'change', target: trTool });
+  await telemetryView.refresh(ctx);
 
   const lastTraceUrl = [...calls].reverse().find((p) => p.startsWith('/api/traces?'));
   const trParams = new URL(lastTraceUrl, 'http://localhost').searchParams;
@@ -600,11 +602,12 @@ test('traces window clamping: window=all -> 30d and window=15m -> 1h with inline
   telemetryView.unmount(ctx);
 });
 
-test('Agent->Traces deep-link pre-fills session_id and agent_id, renders active filter chips, and supports Clear', async () => {
+test('a link to the traces of an agent says whose they are, ignores the project, and can be left', async () => {
   const { ctx, calls } = makeCtx({
     state: {
       subview: 'traces',
       window: '24h',
+      repo: 'example/one',
       params: { session_id: 'sess-deep-42', agent_id: 'agent-deep-7' },
     },
     responder: (path) => {
@@ -621,18 +624,22 @@ test('Agent->Traces deep-link pre-fills session_id and agent_id, renders active 
   const sp = new URL(trUrl, 'http://localhost').searchParams;
   assert.equal(sp.get('session_id'), 'sess-deep-42');
   assert.equal(sp.get('agent_id'), 'agent-deep-7');
-  assert.match(ctx.root.textContent, /sess-deep-42/);
-  assert.match(ctx.root.textContent, /agent-deep-7/);
+  assert.equal(sp.get('repo'), null, 'an agent can work in several projects');
+  assert.equal(new URL(calls.find((p) => p.startsWith('/api/traces/rollups?')), 'http://localhost').searchParams.get('repo'), null);
+  assert.match(ctx.root.textContent, /Traces of agent agent-deep-7, session sess-deep-42In all projects/);
+  assert.match(ctx.root.textContent, /No traces of this agent or session in this period/);
 
   const clearChipBtn = ctx.root.querySelector('[data-action="clear-trace-deeplink"]');
   assert.ok(clearChipBtn, 'Clear deep-link button should be rendered');
   clearChipBtn.click();
-  await new Promise((r) => setTimeout(r, 10));
+  await telemetryView.refresh(ctx);
 
   const afterClearUrl = [...calls].reverse().find((p) => p.startsWith('/api/traces?'));
   const spAfter = new URL(afterClearUrl, 'http://localhost').searchParams;
   assert.equal(spAfter.get('session_id'), null);
   assert.equal(spAfter.get('agent_id'), null);
+  assert.equal(spAfter.get('repo'), 'example/one');
+  assert.match(ctx.root.textContent, /Traces that do not record a project are not included/);
 
   telemetryView.unmount(ctx);
 });
@@ -1436,23 +1443,204 @@ test('an open trace stays on screen while its list is still failing to load', as
 
 const settle = () => new Promise((resolve) => { setTimeout(resolve, 0); });
 
-test('leaving an agent link clears its filter, but keeps one typed over it', async () => {
-  const { ctx, calls } = makeCtx({ state: { subview: 'traces', params: { agent_id: 'agent-1', session_id: 's-1' } }, responder: () => ({ enabled: true, traces: [] }) });
+test('trace filters are read from the URL and written to it', async () => {
+  const params = { agent_id: 'agent-1', session_id: 's-1', status: 'error', other: 'x' };
+  const { ctx, calls, navigateCalls } = makeCtx({
+    state: { subview: 'traces', params },
+    responder: (path) => (path.includes('group_by=client')
+      ? { series: [{ key: 'pi' }, { key: 'codex' }, { key: '' }, { key: 'rest', other: true }] }
+      : { enabled: true, traces: [{ trace_id: 't-1', agent_id: 'agent-1', status: 'error', error_count: 2 }] }),
+  });
   await telemetryView.mount(ctx);
   await telemetryView.refresh(ctx);
-  const field = (name) => ctx.root.querySelector(`[data-filter="traces-${name}"]`);
-  assert.equal(field('agent_id').value, 'agent-1');
-  field('session_id').value = 'typed';
-  ctx.root.querySelector('[data-action="apply-traces-filters"]').click();
   await settle();
+  const field = (name) => ctx.root.querySelector(`[data-filter="traces-${name}"]`);
+  assert.equal(field('status').value, 'error');
+  assert.deepEqual(ctx.root.querySelector('#traces-client-values').querySelectorAll('option').map((o) => o.getAttribute('value')), ['codex', 'pi']);
+  assert.match(ctx.root.textContent, /totals are for all traces/);
+  const list = () => new URL(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), 'http://localhost').searchParams;
+  assert.equal(list().get('status'), 'error');
 
+  // Typing waits for Enter. A chosen suggestion does not, nor does a value that is not suggested.
+  const before = navigateCalls.length;
+  const client = field('client');
+  client.value = 'pi';
+  client.dispatchEvent({ type: 'input', inputType: 'insertText', target: client });
+  assert.equal(navigateCalls.length, before);
+  client.dispatchEvent({ type: 'input', target: client });
+  assert.deepEqual(navigateCalls.at(-1).opts.params, { ...params, client: 'pi' });
+  client.value = 'rare-client';
+  client.dispatchEvent({ type: 'change', target: client });
+  assert.deepEqual(navigateCalls.at(-1).opts.params, { ...params, client: 'rare-client' });
+
+  // Back
   ctx.state.params = {};
-  calls.length = 0;
   await telemetryView.refresh(ctx);
-  assert.equal(field('agent_id').value, '');
-  assert.equal(field('session_id').value, 'typed');
-  assert.equal(ctx.root.querySelector('.active-filter-chip'), null);
-  assert.ok(calls.length > 0 && calls.every((p) => !p.includes('agent-1')));
+  assert.equal(field('status').value, '');
+  assert.equal(list().get('agent_id'), null);
+  assert.equal(ctx.root.querySelector('[data-action="clear-trace-deeplink"]'), null);
+
+  // The name in a row filters by it.
+  ctx.root.querySelector('[data-trace-agent]').click();
+  assert.deepEqual(navigateCalls.at(-1).opts.params, { agent_id: 'agent-1' });
+  telemetryView.unmount(ctx);
+});
+
+test('two quick filter changes both count, and a late ID answer does not replace a newer one', async () => {
+  const waiting = {};
+  const { ctx, navigateCalls } = makeCtx({
+    state: { subview: 'traces', params: {}, search: '' },
+    responder: (path) => (path.startsWith('/api/traces/find')
+      ? new Promise((r) => { waiting[new URL(path, 'http://localhost').searchParams.get('id')] = r; })
+      : { enabled: true, traces: [] }),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  const change = (name, value) => {
+    const node = ctx.root.querySelector(`[data-filter="traces-${name}"]`);
+    node.value = value;
+    node.dispatchEvent({ type: 'change', target: node });
+  };
+  change('client', 'pi');
+  change('status', 'error');
+  assert.deepEqual(navigateCalls.at(-1).opts.params, { client: 'pi', status: 'error' });
+
+  ctx.state.search = 'aaaa-1111';
+  await telemetryView.refresh(ctx);
+  ctx.state.search = 'bbbb-2222';
+  await telemetryView.refresh(ctx);
+  waiting['bbbb-2222']({ found: true, field: 'session_id', value: 'bbbb-2222' });
+  await settle();
+  waiting['aaaa-1111']({ found: true, field: 'session_id', value: 'aaaa-1111' });
+  await settle();
+  assert.match(ctx.root.textContent, /bbbb-2222 is a session/);
+  telemetryView.unmount(ctx);
+});
+
+test('a failed list of clients is asked for again, and does not empty the one shown', async () => {
+  let fail = false;
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'traces', window: '1h' },
+    responder: (path) => {
+      if (fail && path.includes('group_by=')) throw new Error('busy');
+      return path.includes('group_by=client') ? { series: [{ key: 'pi' }] } : { enabled: true, traces: [], series: [], agents: [] };
+    },
+  });
+  const asked = () => calls.filter((p) => p.includes('group_by=client')).length;
+  const names = () => ctx.root.querySelector('#traces-client-values')?.querySelectorAll('option').map((o) => o.getAttribute('value'));
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  await settle();
+  const first = asked();
+  await telemetryView.refresh(ctx);
+  await settle();
+  assert.equal(asked(), first, 'read once for each period');
+  fail = true;
+  ctx.state.window = '24h';
+  await telemetryView.refresh(ctx);
+  await settle();
+  assert.equal(asked(), first + 1);
+  assert.deepEqual(names(), ['pi']);
+  await telemetryView.refresh(ctx);
+  await settle();
+  assert.equal(asked(), first + 2, 'asked again after a failure');
+  telemetryView.unmount(ctx);
+});
+
+test('a redraw keeps the field that somebody types in', () => {
+  const had = globalThis.document;
+  const node = (filter, value, applied) => ({ dataset: { filter, applied }, value, type: 'search', selectionStart: 2, selectionEnd: 2, focus() { this.focused = true; }, setSelectionRange(...r) { this.range = r; } });
+  try {
+    const run = (old, now) => {
+      globalThis.document = { activeElement: old };
+      let drawn = false;
+      keepField({ contains: () => true, querySelector: () => (drawn ? now : null) }, () => { drawn = true; });
+      return now;
+    };
+    const typing = run(node('traces-tool_name', 'gre', ''), node('traces-tool_name', '', ''));
+    assert.deepEqual([typing.value, typing.focused, typing.range], ['gre', true, [2, 2]]);
+    const back = run(node('traces-tool_name', 'grep', 'grep'), node('traces-tool_name', '', ''));
+    assert.deepEqual([back.value, back.focused], ['', undefined], 'the page changed the filter');
+    const found = run(node('traces-id', 'abc'), node('traces-id', ''));
+    assert.deepEqual([found.value, found.focused], ['', undefined]);
+  } finally {
+    globalThis.document = had;
+  }
+});
+
+test('a late answer about an ID is ignored by someone who typed on or went elsewhere', async () => {
+  let answer;
+  const { ctx, navigateCalls } = makeCtx({
+    state: { subview: 'traces' },
+    responder: (path) => (path.startsWith('/api/traces/find') ? new Promise((resolve) => { answer = resolve; }) : { enabled: true, traces: [] }),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  const input = () => ctx.root.querySelector('[data-filter="traces-id"]');
+  const type = (text) => { const i = input(); i.value = text; i.dispatchEvent({ type: 'input', target: i }); };
+  const submit = () => ctx.root.querySelector('.traces-find').dispatchEvent({ type: 'submit', preventDefault() {} });
+  for (const found of [{ found: true, field: 'trace_id', value: 'tr-1' }, { found: false }]) {
+    type('first-id');
+    submit();
+    type('second-id');
+    answer(found);
+    await settle();
+    assert.equal(navigateCalls.length, 0);
+    assert.equal(input().value, 'second-id');
+    assert.equal(ctx.root.querySelector('[role="alert"]'), null);
+  }
+  submit();
+  answer({ found: true, field: 'trace_id', value: 'tr-2' });
+  await settle();
+  assert.equal(navigateCalls.length, 1);
+  telemetryView.unmount(ctx);
+});
+
+test('an ID opens what it names, from its own field and from the search', async () => {
+  const answers = {
+    'tr-12345678': { found: true, field: 'trace_id', value: 'tr-12345678' },
+    '76520e1c': { found: true, field: 'session_id', value: '76520e1c-long' },
+    'worker-one': { found: true, field: 'agent_id', value: 'Worker-One' },
+  };
+  const { ctx, calls, navigateCalls } = makeCtx({
+    state: { subview: 'traces', params: { agent_id: 'before', client: 'pi' } },
+    responder: (path) => (path.startsWith('/api/traces/find')
+      ? answers[new URL(path, 'http://localhost').searchParams.get('id')] || { found: false }
+      : { enabled: true, traces: [] }),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  const find = async (text) => {
+    const input = ctx.root.querySelector('[data-filter="traces-id"]');
+    input.value = text;
+    input.dispatchEvent({ type: 'input', target: input });
+    ctx.root.querySelector('.traces-find').dispatchEvent({ type: 'submit', preventDefault() {} });
+    await settle();
+    return navigateCalls.at(-1)?.opts.params;
+  };
+  await find('nothing-here');
+  assert.equal(navigateCalls.length, 0);
+  assert.match(ctx.root.querySelector('[role="alert"]').textContent, /No trace, session or agent is called “nothing-here”/);
+  assert.deepEqual(await find('worker-one'), { client: 'pi', agent_id: 'Worker-One' });
+  assert.deepEqual(await find('76520e1c'), { client: 'pi', session_id: '76520e1c-long' });
+
+  // The search box takes IDs too, but does not leave the page while somebody types.
+  const before = navigateCalls.length;
+  ctx.state.params = {};
+  ctx.state.search = 'plain words';
+  await telemetryView.refresh(ctx);
+  const finds = () => calls.filter((p) => p.startsWith('/api/traces/find')).length;
+  const count = finds();
+  ctx.state.search = '76520e1c';
+  await telemetryView.refresh(ctx);
+  await settle();
+  assert.equal(finds(), count + 1);
+  assert.equal(navigateCalls.length, before);
+  assert.match(ctx.root.textContent, /76520e1c-long is a session/);
+  ctx.root.querySelector('[data-action="traces-open-match"]').click();
+  assert.deepEqual(navigateCalls.at(-1).opts, { subview: 'traces', search: '', params: { session_id: '76520e1c-long' } });
+
+  assert.deepEqual(await find('tr-12345678'), { session_id: '76520e1c-long', trace_id: 'tr-12345678' });
   telemetryView.unmount(ctx);
 });
 
@@ -1703,8 +1891,8 @@ test('trace rows show their title, and internals are hidden until asked for', as
   assert.match(costs[0].getAttribute('title'), /Estimated/);
   const cell = (n, col) => ctx.root.querySelectorAll('[data-trace-id]')[n].closest('tr').querySelectorAll('td')[col];
   assert.equal(cell(1, 2).textContent, 'agent-a');
-  assert.match(cell(1, 2).getAttribute('title'), /filters match only what the trace itself recorded/);
-  assert.equal(cell(1, 3).textContent, 'example/one');
+  assert.match(cell(1, 2).getAttribute('title'), /The trace itself does not record it/);
+  assert.equal(cell(1, 4).textContent, 'example/one');
   assert.equal(cell(2, 2).textContent, 'agent-b');
   const lists = () => calls.filter((p) => p.startsWith('/api/traces?'));
   assert.match(lists().at(-1), /include_internal=0/);
@@ -1713,7 +1901,7 @@ test('trace rows show their title, and internals are hidden until asked for', as
   const box = ctx.root.querySelector('[data-filter="traces-show_internal"]');
   box.checked = true;
   box.dispatchEvent({ type: 'change', target: box });
-  await new Promise((r) => setTimeout(r, 0));
+  await telemetryView.refresh(ctx);
   assert.equal(lists().length, before + 1);
   assert.doesNotMatch(lists().at(-1), /include_internal/);
   telemetryView.unmount(ctx);
