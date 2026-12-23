@@ -29,7 +29,8 @@ func DefaultLightOnOCRSpec(cacheDir string) Spec {
 		MMProjURL:       LightOnOCR3MMProjURL,
 		MMProjSHA256:    LightOnOCR3MMProjSHA256,
 		ServerMode:      ServerModeChat,
-		ContextTokens:   8192,
+		ContextTokens:   8192, // per slot: a 150 DPI page costs ~2,200 before any output
+		ParallelSlots:   4,    // two PDFs at once, two pages each
 		IdleTTL:         DefaultIdleTTL,
 		CacheDir:        strings.TrimSpace(cacheDir),
 		ExtraServerArgs: []string{"--reasoning-format", "none", "--reasoning-budget", "0"},

@@ -13,8 +13,10 @@ const (
 	DefaultMaxExtractedBytes = 16 << 20 // 16 MiB
 	DefaultOCRConcurrency    = 2
 	DefaultOCRMaxPages       = 200
-	DefaultOCRTimeout        = 60 * time.Second
-	DefaultOCRDPI            = 150
+	// DefaultOCRTimeout is per request: 4,096 tokens at about 41 tokens/s, the
+	// measured speed with four pages at once, plus reading the image.
+	DefaultOCRTimeout = 120 * time.Second
+	DefaultOCRDPI     = 150
 )
 
 var (
@@ -39,6 +41,16 @@ var (
 	// server, timeout, empty response, or non-zero harness exit) so callers can
 	// retain prior indexed chunks and retry on the next sync.
 	ErrOCRTransient = errors.New("pdf ocr transient error")
+
+	// ErrOCRPageFailed indicates that this one page cannot be read and that
+	// asking again later would not help. Always reported together with
+	// ErrOCRTransient; an error with only ErrOCRTransient may work later.
+	ErrOCRPageFailed = errors.New("page not readable")
+
+	// ErrOCRUnavailable indicates that the OCR backend could not be reached or
+	// started, so other pages would fail as well. Always reported together with
+	// ErrOCRTransient.
+	ErrOCRUnavailable = errors.New("ocr backend unavailable")
 
 	// ErrOCRRecursionGuard indicates the CLI OCR harness refused execution
 	// because TREEDB_PDF_OCR_CHILD=1 is already set in the environment.
