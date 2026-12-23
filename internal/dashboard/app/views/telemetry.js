@@ -1,4 +1,5 @@
-// Telemetry View — 6-tab MCP Analytics Suite & Interactive Span Waterfall Trace Explorer.
+// The older Telemetry page. The one in use is web/dashboard/src/pages/telemetry.tsx; this one is loaded when
+// 'telemetry' is taken out of BUILT_VIEWS in ../shell.js.
 // Safe DOM construction only; all interactions use delegated addEventListener.
 
 import { tableArea } from '../components.js';

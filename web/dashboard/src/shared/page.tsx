@@ -22,6 +22,8 @@ export interface Frame {
     refresh(): void;
     refreshOverview(): Promise<unknown>; // the numbers in the frame
     emitToast(text: string, tone?: string): void;
+    // Puts the chosen step of an open trace in the address, without a refresh. False when another place is open.
+    setTraceParams(trace: string, params: Record<string, string>): boolean;
     setSearchSummary(shown: number, total: number | string | null, unit?: string): void;
   };
 }
@@ -163,12 +165,14 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
         draw({ failure: err as Error });
       }
     },
+    // Shows another address for which nothing has to be loaded.
+    look(frame: Frame) { if (root) draw({ frame, key: keyOf(frame) }); },
     // The frame does not refresh when only the search text changes. It is not asked to, because
     // it would first wait for a refresh that is under way.
     onSearch(frame: Frame) {
       clearTimeout(typing);
       if (!root || !searches) return;
-      draw({ frame, key: keyOf(frame) });
+      page.look(frame);
       if (!searches(frame)) return;
       typing = setTimeout(() => {
         page.refresh(frame).catch((err: Error) => frame.ui.emitToast(`Search failed: ${err.message}`, 'danger'));
