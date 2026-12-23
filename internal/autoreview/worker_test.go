@@ -2545,3 +2545,96 @@ func TestChangedFileLinesFromDiffAndPrimaryLanguage(t *testing.T) {
 		t.Fatalf("DetectPrimaryPRLanguage(fallback) = %q, want python (lines=%+v)", got, fallback)
 	}
 }
+
+func TestManager_DuplicateSubmitMergesForceRetryFailed(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	fix := newTestGitFixture(t, 841)
+	st, err := Open(filepath.Join(tmp, "ar-db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var runnerCalls atomic.Int32
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:   true,
+			Allowlist: []string{"tree-db/demo"},
+			Mode:      config.AutoReviewModeShadow,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fix.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			runnerCalls.Add(1)
+			return ReviewOutput{Summary: "ok after forced dup"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Pre-seed an exhausted terminal failed record in shadow mode.
+	claim, err := st.TryClaim("tree-db/demo", 841, fix.HeadSHA, ClaimOptions{
+		BaseSHA: fix.BaseSHA,
+		Mode:    config.AutoReviewModeShadow,
+	})
+	if err != nil || !claim.Claimed {
+		t.Fatalf("seed TryClaim: claimed=%v err=%v", claim.Claimed, err)
+	}
+	if _, err := st.MarkResult(claim.Record.ID, ResultUpdate{
+		Status:     StatusFailed,
+		Mode:       config.AutoReviewModeShadow,
+		Error:      "exhausted",
+		RetryCount: 3,
+		RetryAfter: 0,
+	}); err != nil {
+		t.Fatalf("seed MarkResult: %v", err)
+	}
+
+	cand := PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 841,
+		BaseSHA:  fix.BaseSHA,
+		HeadSHA:  fix.HeadSHA,
+	}
+	// Enqueue non-forced candidate first, then duplicate with ForceRetryFailed=true.
+	if res, _ := mgr.TrySubmitWithDisplayMode(cand, config.AutoReviewModeShadow); res != SubmitQueued {
+		t.Fatalf("expected initial queued, got %q", res)
+	}
+	candForce := cand
+	candForce.ForceRetryFailed = true
+	if res, retained := mgr.TrySubmitWithDisplayMode(candForce, config.AutoReviewModeComment); res != SubmitDuplicate || retained != config.AutoReviewModeShadow {
+		t.Fatalf("expected duplicate retaining shadow, got res=%q retained=%q", res, retained)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		got, ok, _ := st.Get(claim.Record.ID)
+		if ok && got.Status == StatusShadow {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for forced duplicate retry to complete; last=%+v runnerCalls=%d", got, runnerCalls.Load())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if runnerCalls.Load() != 1 {
+		t.Fatalf("expected runner to execute once, got %d", runnerCalls.Load())
+	}
+	mgr.mu.Lock()
+	leftover := len(mgr.inQueuedForce)
+	mgr.mu.Unlock()
+	if leftover != 0 {
+		t.Fatalf("expected inQueuedForce to be drained after dequeue, got %d entries", leftover)
+	}
+}

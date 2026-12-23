@@ -591,4 +591,32 @@ func TestMultiDaemon_TriggerAutoReview_ForceRetry(t *testing.T) {
 	if err != nil || stDoneForce != http.StatusOK || recDoneForce.Status != autoreview.StatusCompleted {
 		t.Fatalf("expected force=true on completed to return 200 completed, got status=%d rec=%+v err=%v", stDoneForce, recDoneForce, err)
 	}
+
+	// #14: duplicate force=true while a non-forced candidate is queued preserves
+	// ForceRetryFailed without changing the retained display mode.
+	head14 := strings.Repeat("5", 40)
+	cand14 := autoreview.PRCandidate{Repo: "tree-db/demo", PRNumber: 14, BaseSHA: baseSHA, HeadSHA: head14}
+	out14, err := st.TryClaim(cand14.Repo, cand14.PRNumber, cand14.HeadSHA, autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeShadow,
+	})
+	if err != nil || !out14.Claimed {
+		t.Fatalf("TryClaim #14: claimed=%v err=%v", out14.Claimed, err)
+	}
+	if _, err := st.MarkResult(out14.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Mode:       config.AutoReviewModeShadow,
+		RetryCount: 1,
+		RetryAfter: time.Now().UTC().Add(10 * time.Minute).Unix(),
+	}); err != nil {
+		t.Fatalf("MarkResult #14: %v", err)
+	}
+	if res, _ := mgr.TrySubmitWithDisplayMode(cand14, config.AutoReviewModeShadow); res != autoreview.SubmitQueued {
+		t.Fatalf("expected initial non-forced submit queued, got %q", res)
+	}
+	cand14Force := cand14
+	cand14Force.ForceRetryFailed = true
+	if res, retained := mgr.TrySubmitWithDisplayMode(cand14Force, config.AutoReviewModeComment); res != autoreview.SubmitDuplicate || retained != config.AutoReviewModeShadow {
+		t.Fatalf("expected duplicate retaining shadow mode, got res=%q retained=%q", res, retained)
+	}
 }

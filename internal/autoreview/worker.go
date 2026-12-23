@@ -99,6 +99,7 @@ type Manager struct {
 	workerCtx       context.Context
 	cancel          context.CancelFunc
 	inQueued        map[string]string
+	inQueuedForce   map[string]bool
 	pendingReleases map[string]pendingReleaseEntry
 	wg              sync.WaitGroup
 }
@@ -252,6 +253,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		queue:                 make(chan PRCandidate, queueSize),
 		stopCh:                make(chan struct{}),
 		inQueued:              make(map[string]string),
+		inQueuedForce:         make(map[string]bool),
 		pendingReleases:       make(map[string]pendingReleaseEntry),
 	}, nil
 }
@@ -472,6 +474,10 @@ func (m *Manager) workerLoop(ctx context.Context) {
 			recID := ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
 			m.mu.Lock()
 			delete(m.inQueued, recID)
+			if m.inQueuedForce[recID] {
+				cand.ForceRetryFailed = true
+				delete(m.inQueuedForce, recID)
+			}
 			m.mu.Unlock()
 
 			if ctx.Err() != nil {
@@ -528,11 +534,17 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 		return SubmitClosed, ""
 	}
 	if existingMode, exists := m.inQueued[recID]; exists {
+		if cand.ForceRetryFailed {
+			m.inQueuedForce[recID] = true
+		}
 		return SubmitDuplicate, existingMode
 	}
 	select {
 	case m.queue <- cand:
 		m.inQueued[recID] = effMode
+		if cand.ForceRetryFailed {
+			m.inQueuedForce[recID] = true
+		}
 		return SubmitQueued, effMode
 	default:
 		return SubmitQueueFull, ""
