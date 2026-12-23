@@ -174,14 +174,15 @@ func (o *commitOverlay) enclosingSpan(path string, line int) (int, int, string, 
 
 // commitOverlayCache is a bounded thread-safe LRU cache of immutable git-diff overlays.
 type commitOverlayCache struct {
-	mu       sync.Mutex
-	maxCap   int
-	maxBytes int64
-	ttl      time.Duration
-	bytes    int64
-	now      func() time.Time
-	ll       *list.List
-	entries  map[overlayKey]*list.Element
+	mu        sync.Mutex
+	maxCap    int
+	maxBytes  int64
+	ttl       time.Duration
+	bytes     int64
+	now       func() time.Time
+	reapTimer *time.Timer
+	ll        *list.List
+	entries   map[overlayKey]*list.Element
 }
 
 type overlayCacheItem struct {
@@ -246,6 +247,43 @@ func (c *commitOverlayCache) removeLocked(el *list.Element) {
 	}
 	c.ll.Remove(el)
 	delete(c.entries, item.key)
+	if c.ll.Len() == 0 && c.reapTimer != nil {
+		c.reapTimer.Stop()
+		c.reapTimer = nil
+	}
+}
+
+func (c *commitOverlayCache) scheduleReapLocked(now time.Time) {
+	if c.ttl <= 0 || c.ll.Len() == 0 {
+		if c.reapTimer != nil {
+			c.reapTimer.Stop()
+			c.reapTimer = nil
+		}
+		return
+	}
+	var earliest time.Time
+	for el := c.ll.Back(); el != nil; el = el.Prev() {
+		exp := el.Value.(*overlayCacheItem).storedAt.Add(c.ttl)
+		if earliest.IsZero() || exp.Before(earliest) {
+			earliest = exp
+		}
+	}
+	delay := earliest.Sub(now)
+	if delay < time.Millisecond {
+		delay = time.Millisecond
+	}
+	if c.reapTimer != nil {
+		c.reapTimer.Stop()
+	}
+	c.reapTimer = time.AfterFunc(delay, c.reapExpired)
+}
+
+func (c *commitOverlayCache) reapExpired() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	c.evictExpiredLocked(now)
+	c.scheduleReapLocked(now)
 }
 
 func (c *commitOverlayCache) evictExpiredLocked(now time.Time) {
@@ -332,6 +370,7 @@ func (c *commitOverlayCache) put(k overlayKey, val *commitOverlay) {
 		}
 		c.removeLocked(tail)
 	}
+	c.scheduleReapLocked(now)
 }
 
 func validateCommitRefArg(ref string) (string, error) {
@@ -575,6 +614,9 @@ func (e *Engine) resolveCommitOverlay(ctx context.Context, ref string) (*commitO
 		return nil, fmt.Errorf("commit-pinned ref failed closed: %w", err)
 	}
 	if targetSHA == baseSHA {
+		if e.overlays != nil {
+			e.overlays.pruneStaleBase(repoDir, baseSHA, rec.SyncedAt)
+		}
 		return &commitOverlay{
 			BaseSHA:      baseSHA,
 			BaseSyncedAt: rec.SyncedAt,

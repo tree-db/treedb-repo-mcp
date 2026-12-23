@@ -89,4 +89,26 @@ func TestCommitOverlayCache_ByteBudgetTTLAndStaleBase(t *testing.T) {
 	if _, ok := c.get(kOther); ok {
 		t.Fatal("expected kOther evicted after TTL")
 	}
+
+	// Timer-driven TTL reclamation releases idle entries without another get/put.
+	cReal := newCommitOverlayCache(16)
+	cReal.ttl = 25 * time.Millisecond
+	kIdle := overlayKey{repoDir: "/idle", baseSHA: "b1", targetSHA: "t1"}
+	cReal.put(kIdle, makeOverlay(100))
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		cReal.mu.Lock()
+		n := len(cReal.entries)
+		cReal.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cReal.mu.Lock()
+	rem := len(cReal.entries)
+	cReal.mu.Unlock()
+	if rem != 0 {
+		t.Fatalf("expected background TTL timer to reclaim idle overlay, still have %d entries", rem)
+	}
 }
