@@ -238,21 +238,17 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 				return res, fmt.Errorf("traces: prune tier-1 scan: %w", err)
 			}
 			if len(candidateIDs) > 0 {
+				toStripIDs := make([][]byte, 0, pruneStripUpdateChunk)
 				updIDs := make([][]byte, 0, pruneStripUpdateChunk)
 				updDocs := make([][]byte, 0, pruneStripUpdateChunk)
-				var rawBuf, scratch []byte
+				var rawBuf, scratch, opScratch []byte
 
 				for idx := 0; idx < len(candidateIDs); {
 					if err := ctx.Err(); err != nil {
 						return res, err
 					}
-					if err := s.lockWriteOp(ctx, "Prune(strip)"); err != nil {
-						return res, err
-					}
-					holdStart := time.Now()
 					col := s.spansCollection()
 					if col == nil {
-						s.unlockWrite()
 						return res, nil
 					}
 					// When engine RLS is enabled, UpdateBatchJSONContext executes each
@@ -266,50 +262,134 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						scanLimit = pruneStripRLSScanChunk
 						updateLimit = pruneStripRLSUpdateChunk
 					}
-					// Scope doccodec.Reader (and its underlying TreeDB snapshot)
-					// strictly to reading each bounded chunk so UpdateBatchJSONContext
-					// never commits while a snapshot pins COW B+Tree freelist
-					// reclamation, and bound scanned candidates so already-stripped
-					// spans cannot pin writeSem or snapshots indefinitely.
+
+					// Phase 1 (unlocked): scan and filter candidates outside writeSem so
+					// already-stripped spans and slow TreeDB snapshot/read stalls never
+					// block foreground WriteSpans. Phase 2 re-reads only toStripIDs under
+					// writeSem for exact TOCTOU safety before updating.
+					prepStart := time.Now()
+					var newReaderDur, getDur, decodeDur, closeDur time.Duration
+					tNewReader := time.Now()
 					reader, rErr := doccodec.NewReader(col)
+					newReaderDur = time.Since(tNewReader)
 					if rErr != nil {
-						s.unlockWrite()
 						return res, rErr
 					}
-					changed := make(totalsChange)
-					opNameRewritten := false
-					var chunkErr error
+					var prepErr error
 					var scanned int
-					var opScratch []byte
-					prepDeadline := holdStart.Add(pruneStripPrepBudget)
-					for ; idx < len(candidateIDs) && scanned < scanLimit && len(updIDs) < updateLimit; idx, scanned = idx+1, scanned+1 {
+					toStripIDs = toStripIDs[:0]
+					prepDeadline := prepStart.Add(pruneStripPrepBudget)
+					for ; idx < len(candidateIDs) && scanned < scanLimit && len(toStripIDs) < updateLimit; idx, scanned = idx+1, scanned+1 {
 						if scanned > 0 && time.Now().After(prepDeadline) {
 							break
 						}
 						if err := ctx.Err(); err != nil {
-							chunkErr = err
+							prepErr = err
 							break
 						}
 						id := candidateIDs[idx]
+						tGet := time.Now()
 						var doc []byte
 						var found bool
-						doc, rawBuf, found, chunkErr = reader.GetIntoJSONContext(bypassCtx, id, rawBuf)
-						if chunkErr != nil {
+						doc, rawBuf, found, prepErr = reader.GetIntoJSONContext(bypassCtx, id, rawBuf)
+						getDur += time.Since(tGet)
+						if prepErr != nil {
 							break
 						}
 						if !found || len(doc) == 0 {
 							continue
 						}
+						tDec := time.Now()
 						var rec SpanRecord
-						if chunkErr = decodeSpanRecordWithScratch(doc, &rec, &scratch); chunkErr != nil {
+						prepErr = decodeSpanRecordWithScratch(doc, &rec, &scratch)
+						decodeDur += time.Since(tDec)
+						if prepErr != nil {
+							break
+						}
+						if rec.StartNs >= payloadCutoff || !hasStrippablePayload(&rec) {
+							continue
+						}
+						idCopy := make([]byte, len(id))
+						copy(idCopy, id)
+						toStripIDs = append(toStripIDs, idCopy)
+					}
+					tClose := time.Now()
+					_ = reader.Close()
+					closeDur = time.Since(tClose)
+					prepDur := time.Since(prepStart)
+					if prepErr != nil {
+						if prepDur >= pruneStripSlowHoldLog {
+							log.Printf("traces: slow Prune(strip) prep=%s rls=%v scanned=%d matched=%d new_reader=%s get=%s decode=%s close=%s err=%v",
+								prepDur, rlsEnabled, scanned, len(toStripIDs), newReaderDur, getDur, decodeDur, closeDur, prepErr)
+						}
+						return res, prepErr
+					}
+					if len(toStripIDs) == 0 {
+						if prepDur >= pruneStripSlowHoldLog {
+							log.Printf("traces: slow Prune(strip) prep=%s rls=%v scanned=%d matched=0 new_reader=%s get=%s decode=%s close=%s err=<nil>",
+								prepDur, rlsEnabled, scanned, newReaderDur, getDur, decodeDur, closeDur)
+						}
+						if s.pruneAfterChunkHook != nil {
+							s.pruneAfterChunkHook("strip", idx)
+						}
+						if idx < len(candidateIDs) {
+							if err := yieldPruneBetweenChunks(ctx, &s.writeWaiters); err != nil {
+								return res, err
+							}
+						}
+						continue
+					}
+
+					// Phase 2 (locked): re-read only the matched IDs for TOCTOU safety,
+					// compute totals delta, and commit stripped replacements.
+					if err := s.lockWriteOp(ctx, "Prune(strip)"); err != nil {
+						return res, err
+					}
+					holdStart := time.Now()
+					col = s.spansCollection()
+					if col == nil {
+						s.unlockWrite()
+						return res, nil
+					}
+					tLockNR := time.Now()
+					lockReader, lrErr := doccodec.NewReader(col)
+					lockNewReaderDur := time.Since(tLockNR)
+					if lrErr != nil {
+						s.unlockWrite()
+						return res, lrErr
+					}
+					changed := make(totalsChange)
+					opNameRewritten := false
+					var chunkErr error
+					var lockGetDur, lockDecodeDur time.Duration
+					for _, id := range toStripIDs {
+						if err := ctx.Err(); err != nil {
+							chunkErr = err
+							break
+						}
+						tGet := time.Now()
+						doc, nextRaw, found, gErr := lockReader.GetIntoJSONContext(bypassCtx, id, rawBuf)
+						rawBuf = nextRaw
+						lockGetDur += time.Since(tGet)
+						if gErr != nil {
+							chunkErr = gErr
+							break
+						}
+						if !found || len(doc) == 0 {
+							continue
+						}
+						tDec := time.Now()
+						var rec SpanRecord
+						dErr := decodeSpanRecordWithScratch(doc, &rec, &scratch)
+						lockDecodeDur += time.Since(tDec)
+						if dErr != nil {
+							chunkErr = dErr
 							break
 						}
 						// TOCTOU guard: a concurrent WriteSpans may have refreshed this
-						// span to a newer timestamp since the unlocked index scan.
-						if rec.StartNs >= payloadCutoff {
-							continue
-						}
-						if !hasStrippablePayload(&rec) {
+						// span to a newer timestamp (or another prune stripped it) since
+						// the unlocked prep pass.
+						if rec.StartNs >= payloadCutoff || !hasStrippablePayload(&rec) {
 							continue
 						}
 						// decodeSpanRecordWithScratch renames legacy log_event prompt
@@ -342,18 +422,17 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						if isErrorSpan(&rec) && rec.errorGroup() != group {
 							changed.note(rec.StartNs)
 						}
-
 						raw, mErr := marshalSpanForStorage(&rec)
 						if mErr != nil {
 							chunkErr = mErr
 							break
 						}
-						idCopy := make([]byte, len(id))
-						copy(idCopy, id)
-						updIDs = append(updIDs, idCopy)
+						updIDs = append(updIDs, id)
 						updDocs = append(updDocs, raw)
 					}
-					_ = reader.Close()
+					tLockClose := time.Now()
+					_ = lockReader.Close()
+					lockCloseDur := time.Since(tLockClose)
 					scanDur := time.Since(holdStart)
 					var totalsDur, updateDur time.Duration
 					if chunkErr == nil && len(changed) > 0 {
@@ -383,9 +462,12 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					updDocs = updDocs[:0]
 					holdDur := time.Since(holdStart)
 					s.unlockWrite()
-					if holdDur >= pruneStripSlowHoldLog {
-						log.Printf("traces: slow Prune(strip) hold=%s rls=%v scanned=%d updated=%d totals_changed=%d scan=%s totals=%s update=%s err=%v",
-							holdDur, rlsEnabled, scanned, updatedCount, len(changed), scanDur, totalsDur, updateDur, chunkErr)
+					if holdDur >= pruneStripSlowHoldLog || prepDur >= pruneStripSlowHoldLog {
+						log.Printf("traces: slow Prune(strip) hold=%s prep=%s rls=%v scanned=%d matched=%d updated=%d totals_changed=%d prep_new_reader=%s prep_get=%s prep_decode=%s prep_close=%s scan=%s new_reader=%s get=%s decode=%s close=%s totals=%s update=%s err=%v",
+							holdDur, prepDur, rlsEnabled, scanned, len(toStripIDs), updatedCount, len(changed),
+							newReaderDur, getDur, decodeDur, closeDur,
+							scanDur, lockNewReaderDur, lockGetDur, lockDecodeDur, lockCloseDur,
+							totalsDur, updateDur, chunkErr)
 					}
 					if chunkErr != nil {
 						return res, chunkErr
