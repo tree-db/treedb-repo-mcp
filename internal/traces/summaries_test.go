@@ -1599,3 +1599,57 @@ func TestTraceSummaries_LockWriteUntilStopUnblocksOnStop(t *testing.T) {
 		t.Fatal("lockWriteUntilStop blocked shutdown while writeSem was held")
 	}
 }
+
+func TestTraceSummaries_DroppedPendingRejectsSummariesTrusted(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-dropped-pending")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{{
+		TraceID: "dp-1",
+		SpanID:  "s1",
+		OpName:  "chat",
+		Status:  "ok",
+		StartNs: now.Add(-time.Minute).UnixNano(),
+	}}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries: %v", err)
+	}
+	ts.mu.Lock()
+	if !ts.summariesTrusted() {
+		ts.mu.Unlock()
+		t.Fatal("expected summariesTrusted() == true before shutdown drops pending repair")
+	}
+	ts.mu.Unlock()
+
+	// Stop summaries so stopCh is closed; when reconcileDirtySummaries pops dp-1
+	// and hits cancellation, requeuePending must skip writeSem, set droppedPending,
+	// and cause summariesTrusted() to reject the clean-close marker.
+	ts.stopSummaries()
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ts.summaries.pendingRebuild["dp-1"] = struct{}{}
+	ts.summaries.rebuildHook = func(string) error { return context.Canceled }
+	ts.unlockWrite()
+
+	if err := ts.reconcileDirtySummaries(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("reconcileDirtySummaries err = %v, want context.Canceled", err)
+	}
+	if !ts.summaries.droppedPending.Load() {
+		t.Fatal("expected droppedPending == true after requeuePending skipped closed stopCh")
+	}
+	ts.mu.Lock()
+	trusted := ts.summariesTrusted()
+	ts.mu.Unlock()
+	if trusted {
+		t.Fatal("expected summariesTrusted() == false when droppedPending is set")
+	}
+}

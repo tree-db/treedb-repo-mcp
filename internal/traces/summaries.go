@@ -57,12 +57,13 @@ type activeRebuild struct {
 }
 
 type traceSummaries struct {
-	col           atomic.Pointer[collections.Collection] // nil when unavailable
-	inUse         atomic.Bool                            // StartSummaries() was called
-	ready         atomic.Bool                            // backfill finished and no fatal error
-	hasReadyState atomic.Bool                            // m:state on disk had v==traceSummaryVersion && ready==true
-	keptClean     atomic.Bool                            // no_wal_fast reopen matched .summaries_clean_v1
-	backfilling   atomic.Bool                            // full backfill currently scanning spans
+	col            atomic.Pointer[collections.Collection] // nil when unavailable
+	inUse          atomic.Bool                            // StartSummaries() was called
+	ready          atomic.Bool                            // backfill finished and no fatal error
+	hasReadyState  atomic.Bool                            // m:state on disk had v==traceSummaryVersion && ready==true
+	keptClean      atomic.Bool                            // no_wal_fast reopen matched .summaries_clean_v1
+	backfilling    atomic.Bool                            // full backfill currently scanning spans
+	droppedPending atomic.Bool                            // shutdown abandoned pending/active summary cleanup without writeSem
 
 	reconciledPruneGen atomic.Uint64
 	buildGen           atomic.Uint64 // bumped at start and end of every backfillAllSummaries
@@ -697,7 +698,7 @@ func (s *TraceStore) summariesTrusted() bool {
 	if s.summaries.inUse.Load() && !s.summaries.ready.Load() {
 		return false
 	}
-	if s.summaries.unreadableCount.Load() > 0 {
+	if s.summaries.unreadableCount.Load() > 0 || s.summaries.droppedPending.Load() {
 		return false
 	}
 	trusted := true
@@ -1307,10 +1308,15 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 				return
 			}
 			if !s.lockWriteUntilStop(s.summaries.stopCh, "summaries:requeue_pending") {
+				s.summaries.droppedPending.Store(true)
 				return
 			}
 			defer s.unlockWrite()
-			if s.closed || s.summaries.resetGen.Load() != startResetGen {
+			if s.summaries.resetGen.Load() != startResetGen {
+				return
+			}
+			if s.closed {
+				s.summaries.droppedPending.Store(true)
 				return
 			}
 			if s.summaries.pendingRebuild == nil {
@@ -1422,6 +1428,7 @@ func (s *TraceStore) rebuildSingleSummary(ctx context.Context, traceID string) e
 	s.unlockWrite()
 	releaseActive := func() (dirty bool) {
 		if !s.lockWriteUntilStop(s.summaries.stopCh, "summaries:rebuild_unregister") {
+			s.summaries.droppedPending.Store(true)
 			return false
 		}
 		dirty = ar.dirty
