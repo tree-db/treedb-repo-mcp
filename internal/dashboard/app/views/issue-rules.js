@@ -1,5 +1,5 @@
 // The rules of the Errors page: what its address means, what it asks for and how it words the
-// numbers. The page itself is web/dashboard/src/pages/issues.tsx; issues.js is the older one.
+// numbers. The page itself is web/dashboard/src/pages/issues.tsx.
 
 import { fmtLocalTime } from '../components.js';
 import { fillSteps } from './chart.js';

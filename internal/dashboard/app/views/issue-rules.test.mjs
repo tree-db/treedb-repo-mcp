@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { periodFor } from './home.js';
+import { periodFor } from './home-rules.js';
 import { affected, filterCount, FILTERS, isLow, notesFor, paramsFor, placeFrom, showCount, trendSteps } from './issue-rules.js';
 
 const whole = { complete: true, other: 0, first_seen_complete: true, grouped_by: 'message', steps: ['2026-12-01T00:00:00Z'], covered_from: '2026-12-01T00:00:00Z', covered_to: '2026-12-08T01:00:00Z' };

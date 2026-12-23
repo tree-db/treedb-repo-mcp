@@ -10,10 +10,11 @@ export interface Place { subview?: string; params?: Record<string, string>; anch
 // What the frame gives to every page. Each refresh brings a new one.
 export interface Frame {
   root: HTMLElement;
-  state: { repo: string; window: string; params?: Record<string, string> };
+  state: { repo: string; window: string; search?: string; params?: Record<string, string> };
   api: {
     get(path: string, opts?: { signal?: AbortSignal }): Promise<any>;
     post(path: string, body: unknown): Promise<any>;
+    batch(requests: { id: string; path: string }[], opts?: { signal?: AbortSignal }): Promise<{ results: Record<string, any> }>;
   };
   ui: {
     navigate(view: string, place?: Place): void;
@@ -38,7 +39,8 @@ interface Options<D> {
   Page: ComponentType<PageProps<D>>;
   // Names what the address asks for. Answers with the same name replace each other.
   keyOf(frame: Frame): string;
-  load(frame: Frame, signal?: AbortSignal): Promise<D | Elsewhere>;
+  // A page that asks more than once can show what it has so far. shown is what is there now.
+  load(frame: Frame, signal: AbortSignal | undefined, show: (data: D) => void, shown: Loaded<D> | null): Promise<D | Elsewhere>;
 }
 
 // The answer of load when the page should go to another address instead.
@@ -112,11 +114,11 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load 
       const key = keyOf(frame);
       draw({ frame, key });
       const current = () => root !== null && turn === mine && !signal?.aborted;
+      const show = (data: D) => { if (current()) draw({ loaded: { key, frame, data }, failure: null }); };
       try {
-        const data = await load(frame, signal);
-        if (!current()) return;
-        if (data instanceof Elsewhere) data.go();
-        else draw({ loaded: { key, frame, data }, failure: null });
+        const data = await load(frame, signal, show, state.loaded);
+        if (!(data instanceof Elsewhere)) show(data);
+        else if (current()) data.go();
       } catch (err) {
         if (!current()) return;
         if (state.loaded?.key === key && !state.failure) throw err; // keep the data; the frame says that the refresh failed

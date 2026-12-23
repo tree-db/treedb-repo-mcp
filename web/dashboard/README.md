@@ -18,8 +18,8 @@ After a merge conflict in it, build again instead of merging.
 ## How a page works
 
 - `src/pages/<id>.tsx` becomes `built/<id>.js`. The frame (`internal/dashboard/app/shell.js`) loads
-  it instead of `views/<id>.js` when the ID is in `BUILT_VIEWS`. Taking the ID out brings the older
-  page back.
+  it instead of `views/<id>.js` when the ID is in `BUILT_VIEWS`. While the older file is
+  still there, taking the ID out brings that page back.
 - A page is made with `definePage` in `src/shared/page.tsx`. It says how to load its data and how
   to show it. When to refresh, what to do with late answers, and what to show when a refresh fails
   is the same for every page.
