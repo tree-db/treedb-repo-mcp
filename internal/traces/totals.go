@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,12 +37,15 @@ const (
 	// part of the first hour is read from the spans.
 	alignPresetWindows = true
 
-	totalsSettleTime  = 2 * time.Minute // a span may arrive this late without removing a block
-	totalsOpenStep    = 5 * time.Minute // how often the block of the current hour grows
-	totalsIdleWait    = 30 * time.Second
-	totalsRemovedWait = time.Second
-	totalsReadPage    = 2000
+	totalsSettleTime        = 2 * time.Minute // a span may arrive this late without removing a block
+	totalsOpenStep          = 5 * time.Minute // how often the block of the current hour grows
+	totalsIdleWait          = 30 * time.Second
+	totalsRemovedWait       = time.Second
+	totalsReadPage          = 2000
+	maxTotalsRefillsPerPass = 3 // bound rebuild restarts per pass when conflicts recur
 )
+
+var errTotalsRefillLimit = errors.New("traces: totals rebuild deferred after repeated refills")
 
 // hourlyTotals is the state of the trace_totals collection of a store.
 //
@@ -198,6 +202,9 @@ func (s *TraceStore) resetTotals(cause error) error {
 	if err := s.openTotals(); err != nil {
 		return errors.Join(cause, err)
 	}
+	if b := s.totals.building; b != nil {
+		b.changed = true
+	}
 	s.totals.unreadable.Clear()
 	if s.opts.NotifyError != nil {
 		s.opts.NotifyError(fmt.Errorf("traces: hourly totals are built again, because storage failed: %w", cause))
@@ -205,6 +212,29 @@ func (s *TraceStore) resetTotals(cause error) error {
 	s.totals.refill.Store(true)
 	s.wakeTotals()
 	return nil
+}
+
+// isTotalsFlushConflict reports whether a durability flush failed because of a
+// retryable conflict in trace_totals.
+func isTotalsFlushConflict(err error) bool {
+	return isRetriableReadSpanErr(err) && strings.Contains(err.Error(), ColTotals)
+}
+
+// recoverTotalsFlushConflict repairs a stuck trace_totals collection after a
+// durability flush reports a retryable conflict in it. The caller must not hold
+// writeSem or syncSem so lock ordering stays writeSem -> syncSem.
+func (s *TraceStore) recoverTotalsFlushConflict(ctx context.Context, cause error) bool {
+	if s.durableLog || s.totals.col.Load() == nil || !isTotalsFlushConflict(cause) {
+		return false
+	}
+	if err := s.lockWriteOp(ctx, "totals:recover_flush_conflict"); err != nil {
+		return false
+	}
+	defer s.unlockWrite()
+	if s.totals.col.Load() == nil {
+		return false
+	}
+	return s.flushTotals(ctx) == nil
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {
@@ -425,13 +455,21 @@ func (s *TraceStore) buildDueTotals(ctx context.Context, now func() time.Time, p
 			}
 		}
 	}
+	refills := 0
 	for {
 		if err := flush(); err != nil {
 			return err
 		}
-		if s.totals.refill.Swap(false) {
-			if older, oldest, err = s.missingTotals(ctx, now()); err != nil {
-				return err
+		if s.totals.refill.Load() {
+			if refills >= maxTotalsRefillsPerPass {
+				s.wakeTotals()
+				return errors.Join(append(errs, errTotalsRefillLimit)...)
+			}
+			if s.totals.refill.Swap(false) {
+				refills++
+				if older, oldest, err = s.missingTotals(ctx, now()); err != nil {
+					return err
+				}
 			}
 		}
 		if err := s.lockWrite(ctx); err != nil {

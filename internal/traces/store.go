@@ -941,7 +941,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	// already-stored spans as failed.
 	res.Accepted = len(ids)
 	if needAutoFlush {
-		if flushErr := s.syncDurableContext(ctx); flushErr != nil {
+		if flushErr := s.syncDurableRecoveringTotals(ctx); flushErr != nil {
 			return res, flushErr
 		}
 		s.subtractUnflushedBytes(totalUnflushed)
@@ -1188,11 +1188,19 @@ func (s *TraceStore) SyncDurable() error {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.syncDurable()
+	return s.syncDurableRecoveringTotals(context.Background())
 }
 
 func (s *TraceStore) syncDurable() error {
 	return s.syncDurableContext(context.Background())
+}
+
+func (s *TraceStore) syncDurableRecoveringTotals(ctx context.Context) error {
+	err := s.syncDurableContext(ctx)
+	if !s.recoverTotalsFlushConflict(ctx, err) {
+		return err
+	}
+	return s.syncDurableContext(ctx)
 }
 
 func (s *TraceStore) syncDurableContext(ctx context.Context) error {
