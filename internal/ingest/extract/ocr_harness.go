@@ -83,7 +83,7 @@ func (h *HarnessPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum 
 	}
 	rawPNG, err := readBoundedOCRImage(srcPath)
 	if err != nil {
-		return "", fmt.Errorf("%w: page %d: %v", ErrOCRTransient, pageNum, err)
+		return "", fmt.Errorf("%w: page %d: %w", ErrOCRTransient, pageNum, err)
 	}
 
 	// Mandatory workspace isolation: create a fresh temp directory containing ONLY the page PNG.

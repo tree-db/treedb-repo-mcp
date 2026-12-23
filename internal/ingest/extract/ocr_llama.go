@@ -8,11 +8,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image"
 	"image/color"
 	"image/png"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -29,8 +31,6 @@ const (
 
 	defaultLlamaOCRMaxRespBytes     = 16 << 20         // 16 MiB
 	defaultLlamaOCRProvisionTimeout = 30 * time.Minute // bounded one-time download/boot deadline
-
-	llamaOCRHealthTimeout = 10 * time.Second
 
 	// llamaOCRMaxTokens bounds the output of one page. A dense page needs about
 	// 2,500 tokens; a model that never stops is cut off here instead of running
@@ -186,12 +186,12 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 	if err != nil {
 		return "", mayWorkLater(err)
 	}
-	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(rawPNG)
+	dataURL := ocrImageDataURL(rawPNG)
 
 	delays := o.effectiveRetryDelays()
 	var normal *llamaOCRError // why the normal request was given up for the altered one
 	for retries := 0; ; {
-		reqBody, err := o.encodeRequest(dataURL, normal != nil)
+		reqBody, err := o.encodeRequest(dataURL, normal != nil, llamaOCRMaxTokens)
 		if err != nil {
 			return "", pageErr(ErrOCRPageFailed, fmt.Errorf("encode chat request: %w", err))
 		}
@@ -223,15 +223,11 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 			return "", pageErr(ErrOCRPageFailed, err)
 		case llamaOCRServerError, llamaOCRNoServer:
 			if retries < len(delays) {
-				timer := time.NewTimer(delays[retries])
-				retries++
-				select {
-				case <-timer.C:
-					continue
-				case <-ctx.Done():
-					timer.Stop()
-					return "", ctx.Err()
+				if err := waitOCRRetry(ctx, delays[retries]); err != nil {
+					return "", err
 				}
+				retries++
+				continue
 			}
 			if outcome == llamaOCRNoServer {
 				return "", pageErr(ErrOCRUnavailable, err)
@@ -243,6 +239,91 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 			return "", pageErr(ErrOCRPageFailed, err)
 		}
 	}
+}
+
+// CheckBackend asks the server, started if needed, to read a blank page of normal
+// size. That takes as much memory as a real page, unlike a health request.
+func (o *LlamaPageOCR) CheckBackend(ctx context.Context, cause error) error {
+	var oe *llamaOCRError
+	if errors.As(cause, &oe) && oe.outcome == llamaOCRNoStart {
+		return cause // it was just tried
+	}
+	blank, err := blankOCRPage()
+	if err != nil {
+		return err
+	}
+	reqBody, err := o.encodeRequest(blank, false, 16)
+	if err != nil {
+		return err
+	}
+	delays := o.effectiveRetryDelays()
+	for retries := 0; ; retries++ {
+		_, err := o.requestPage(ctx, reqBody)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !errors.As(err, &oe) {
+			return err
+		}
+		switch oe.outcome {
+		case llamaOCREmpty, llamaOCRCutOff, llamaOCRPageFault:
+			return nil // it answered
+		case llamaOCRNoServer:
+			// The crashed process may not be known as ended yet.
+			if retries < len(delays) {
+				if err := waitOCRRetry(ctx, delays[retries]); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		return err
+	}
+}
+
+// blankOCRPage is a white A4 page at DefaultOCRDPI as a data URL.
+var blankOCRPage = sync.OnceValues(func() (string, error) {
+	img := image.NewGray(image.Rect(0, 0, DefaultOCRDPI*827/100, DefaultOCRDPI*1169/100))
+	for i := range img.Pix {
+		img.Pix[i] = 0xff
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return "", err
+	}
+	return ocrImageDataURL(buf.Bytes()), nil
+})
+
+func ocrImageDataURL(rawPNG []byte) string {
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(rawPNG)
+}
+
+func waitOCRRetry(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// withEndpoint calls fn with the fixed endpoint or with the managed server.
+func (o *LlamaPageOCR) withEndpoint(ctx context.Context, fn func(baseURL string) error) error {
+	if ep := strings.TrimSpace(o.EndpointURL); ep != "" {
+		return fn(ep)
+	}
+	mgr := o.Manager
+	if mgr == nil {
+		mgr = localembed.DefaultManager()
+	}
+	spec := o.effectiveSpec()
+	spec.StartTimeout = defaultLlamaOCRProvisionTimeout
+	return mgr.WithEndpoint(ctx, spec, fn)
 }
 
 // isBlankPNG reports whether the image has one brightness apart from a few specks
@@ -283,48 +364,9 @@ func isBlankPNG(raw []byte) bool {
 	return other <= b.Dx()*b.Dy()/40000
 }
 
-// CheckBackend starts the managed server if needed and asks for its health.
-func (o *LlamaPageOCR) CheckBackend(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, defaultLlamaOCRProvisionTimeout)
-	defer cancel()
-	return o.withEndpoint(ctx, func(baseURL string) error {
-		ctx, cancel := context.WithTimeout(ctx, llamaOCRHealthTimeout)
-		defer cancel()
-		base := strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(baseURL), "/"), "/v1/chat/completions")
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
-		if err != nil {
-			return err
-		}
-		resp, err := o.effectiveHTTPClient().Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		// Any other server that answers is up, whether or not it has this path.
-		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
-			return fmt.Errorf("HTTP %d from /health", resp.StatusCode)
-		}
-		return nil
-	})
-}
-
-// withEndpoint calls fn with the fixed endpoint or with the managed server.
-func (o *LlamaPageOCR) withEndpoint(ctx context.Context, fn func(baseURL string) error) error {
-	if ep := strings.TrimSpace(o.EndpointURL); ep != "" {
-		return fn(ep)
-	}
-	mgr := o.Manager
-	if mgr == nil {
-		mgr = localembed.DefaultManager()
-	}
-	spec := o.effectiveSpec()
-	spec.StartTimeout = defaultLlamaOCRProvisionTimeout
-	return mgr.WithEndpoint(ctx, spec, fn)
-}
-
 // encodeRequest builds the chat request. The normal request is deterministic;
 // altered adds a little randomness and a repetition penalty.
-func (o *LlamaPageOCR) encodeRequest(dataURL string, altered bool) ([]byte, error) {
+func (o *LlamaPageOCR) encodeRequest(dataURL string, altered bool, maxTokens int) ([]byte, error) {
 	modelName := strings.TrimSpace(o.effectiveSpec().Model)
 	if modelName == "" {
 		modelName = localembed.LightOnOCR3Model
@@ -332,7 +374,7 @@ func (o *LlamaPageOCR) encodeRequest(dataURL string, altered bool) ([]byte, erro
 	payload := map[string]any{
 		"model":       modelName,
 		"temperature": 0,
-		"max_tokens":  llamaOCRMaxTokens,
+		"max_tokens":  maxTokens,
 		"messages": []map[string]any{
 			{
 				"role": "user",

@@ -2,12 +2,15 @@ package extract_test
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +18,7 @@ import (
 	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest/extract"
+	"github.com/tree-db/treedb-repo-mcp/internal/localembed"
 )
 
 // scriptedOCR answers with what fn returns for a page.
@@ -140,6 +144,13 @@ esac
 func TestHarnessPageOCRErrorKinds(t *testing.T) {
 	tmp := t.TempDir()
 	png := writeFakePNG(t, tmp, "p.png", "x")
+	empty := filepath.Join(tmp, "empty.png")
+	if err := os.WriteFile(empty, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&extract.HarnessPageOCR{Command: "cat {image}"}).OCRPage(context.Background(), empty, 1); !errors.Is(err, extract.ErrOCRPageFailed) {
+		t.Errorf("an empty image: %v", err)
+	}
 	hang := writeExecutableScript(t, tmp, "hang", "#!/bin/sh\nexec sleep 30\n")
 	fail := writeExecutableScript(t, tmp, "fail", "#!/bin/sh\nexit 3\n")
 	if _, err := os.Stat(hang); err != nil {
@@ -169,7 +180,7 @@ type checkedOCR struct {
 	down atomic.Bool
 }
 
-func (o *checkedOCR) CheckBackend(context.Context) error {
+func (o *checkedOCR) CheckBackend(context.Context, error) error {
 	if o.down.Load() {
 		return errors.New("still down")
 	}
@@ -208,8 +219,8 @@ func TestOCRPageThatCrashesTheBackend(t *testing.T) {
 	opts.OCRConcurrency = 1
 	before := ocr.calls.Load()
 	doc, err := ext.Extract(context.Background(), pdf, opts)
-	if n := ocr.calls.Load() - before; err != nil || doc.OCRFailedPages != 6 || doc.OCRUnavailable || n != 2 {
-		t.Fatalf("all pages crash: %+v, %v after %d requests, want 2", doc, err, n)
+	if n := ocr.calls.Load() - before; err != nil || doc.OCRFailedPages != 6 || doc.OCRUnavailable || n != 6 {
+		t.Fatalf("all pages crash: %+v, %v after %d requests, want two for each of three pages", doc, err, n)
 	}
 
 	// The same errors from a backend that stays down are an outage.
@@ -220,26 +231,137 @@ func TestOCRPageThatCrashesTheBackend(t *testing.T) {
 }
 
 func TestLlamaPageOCRCheckBackend(t *testing.T) {
+	const read = `{"choices":[{"message":{"content":"x"},"finish_reason":"stop"}]}`
 	var status atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/health" {
-			t.Errorf("path %s", r.URL.Path)
-		}
+	var body atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(int(status.Load()))
+		_, _ = w.Write([]byte(body.Load().(string)))
 	}))
 	defer srv.Close()
-	for _, url := range []string{srv.URL, srv.URL + "/v1/chat/completions"} {
-		ocr := &extract.LlamaPageOCR{EndpointURL: url}
-		for code, up := range map[int32]bool{200: true, 404: true, 502: false, 503: false} {
-			status.Store(code)
-			if err := ocr.CheckBackend(context.Background()); (err == nil) != up {
-				t.Errorf("%s, HTTP %d: %v", url, code, err)
-			}
+	ocr := &extract.LlamaPageOCR{EndpointURL: srv.URL, RetryDelays: []time.Duration{time.Millisecond}}
+	for _, tc := range []struct {
+		status int32
+		body   string
+		works  bool
+	}{
+		{200, read, true},
+		{200, strings.Replace(read, "stop", "length", 1), true},
+		{200, strings.Replace(read, `"x"`, `""`, 1), true},
+		{400, "", true},
+		{500, "", false},
+		{503, "", false},
+	} {
+		status.Store(tc.status)
+		body.Store(tc.body)
+		if err := ocr.CheckBackend(context.Background(), nil); (err == nil) != tc.works {
+			t.Errorf("HTTP %d %s: %v", tc.status, tc.body, err)
 		}
 	}
 	srv.Close()
-	if err := (&extract.LlamaPageOCR{EndpointURL: srv.URL}).CheckBackend(context.Background()); err == nil {
+	if err := ocr.CheckBackend(context.Background(), nil); err == nil {
 		t.Error("a closed server counts as working")
+	}
+}
+
+// TestFakeLlamaServer is no test: TestOCRManagedServerCrash runs this binary again
+// as the managed server. It dies during any page whose image contains "crash".
+func TestFakeLlamaServer(t *testing.T) {
+	if os.Getenv("TREEDB_TEST_FAKE_LLAMA") == "" {
+		t.Skip("helper process")
+	}
+	port := ""
+	for i, a := range os.Args {
+		if a == "--port" {
+			port = os.Args[i+1]
+		}
+	}
+	err := http.ListenAndServe("127.0.0.1:"+port, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if _, rest, ok := strings.Cut(string(raw), "base64,"); ok {
+			data, _, _ := strings.Cut(rest, `"`)
+			if img, _ := base64.StdEncoding.DecodeString(data); strings.Contains(string(img), "crash") {
+				os.Exit(3)
+			}
+			time.Sleep(20 * time.Millisecond) // so that pages run beside each other
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"read"},"finish_reason":"stop"}]}`))
+	}))
+	t.Fatal(err)
+}
+
+func TestOCRManagedServerCrash(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell scripts")
+	}
+	tmp := t.TempDir()
+	pdf := writeDummyPDF(t, tmp, "six.pdf")
+	t.Setenv("TREEDB_LLAMA_SERVER_BIN", writeExecutableScript(t, tmp, "llama-server",
+		"#!/bin/sh\nTREEDB_TEST_FAKE_LLAMA=1 exec '"+os.Args[0]+"' -test.run='^TestFakeLlamaServer$' -- \"$@\"\n"))
+	// Six scanned pages; the named ones crash the server.
+	lit := func(name string, pages int, crash ...int) *extract.LiteParseExtractor {
+		var complexity, text []string
+		for p := 1; p <= pages; p++ {
+			complexity = append(complexity, fmt.Sprintf(`{"page_number":%d,"needs_ocr":true,"reasons":["scanned"]}`, p))
+			text = append(text, fmt.Sprintf(`{"page":%d,"text":"own %d"}`, p, p))
+		}
+		script := `#!/bin/sh
+case "$1" in
+--version) echo "lit 2.21.5 (liteparse)" ;;
+is-complex) echo '[` + strings.Join(complexity, ",") + `]'; exit 1 ;;
+parse) echo '{"total_pages":` + fmt.Sprint(pages) + `,"pages":[` + strings.Join(text, ",") + `]}' ;;
+screenshot)
+  while [ $# -gt 0 ]; do
+    [ "$1" = "-o" ] && out=$2
+    [ "$1" = "--target-pages" ] && pages=$2
+    shift
+  done
+  mkdir -p "$out"
+  for p in $(echo "$pages" | tr , ' '); do
+    word=fine
+    case " ` + strings.Trim(fmt.Sprint(crash), "[]") + ` " in *" $p "*) word=crash ;; esac
+    printf '\211PNG\r\n\032\n%s' "$word" > "$out/page_$p.png"
+  done ;;
+esac
+`
+		return &extract.LiteParseExtractor{BinPath: writeExecutableScript(t, tmp, name, script), DisableAutoDownload: true, SkipPATH: true}
+	}
+	mgr := localembed.NewManager()
+	defer mgr.Shutdown()
+	model := filepath.Join(tmp, "model.gguf")
+	if err := os.WriteFile(model, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := extract.LimitOCROutage(&extract.LlamaPageOCR{
+		Manager: mgr, RetryDelays: []time.Duration{time.Millisecond, time.Millisecond},
+		Spec: localembed.Spec{Model: "fake", ArtifactFile: model, ParallelSlots: 4},
+	})
+	opts := extract.ExtractOptions{OCRMode: "auto", OCR: run, OCRConcurrency: 2}
+
+	// While one document crashes the server again and again, another one with a
+	// single page is read beside it.
+	bad, small := lit("lit-bad", 6, 3, 5), lit("lit-small", 1)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if doc, err := small.Extract(context.Background(), pdf, opts); err != nil || doc.OCRReadPages != 1 {
+				t.Errorf("the document beside it: %+v, %v", doc, err)
+				return
+			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	doc, err := bad.Extract(context.Background(), pdf, opts)
+	close(stop)
+	<-done
+	if err != nil || doc.OCRReadPages != 4 || doc.OCRFailedPages != 2 || doc.OCRRetryablePages != 2 || doc.OCRUnavailable ||
+		!doc.Pages[2].OCRFailed || !doc.Pages[4].OCRFailed || doc.Pages[5].Text != "read" {
+		t.Fatalf("Extract = %+v, %v; want only pages 3 and 5 lost", doc, err)
 	}
 }
 

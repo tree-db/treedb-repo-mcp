@@ -52,9 +52,9 @@ var (
 	// ErrOCRTransient.
 	ErrOCRUnavailable = errors.New("ocr backend unavailable")
 
-	// errOCRConnectionLost: the backend stopped answering during a page but works
-	// again. That page may have crashed it, or one that ran beside it.
-	errOCRConnectionLost = errors.New("ocr backend restarted during the page")
+	// errOCRCrash: the backend works, but stopped answering during this page even
+	// when no other page ran.
+	errOCRCrash = errors.New("ocr backend crashed on the page")
 
 	// ErrOCRRecursionGuard indicates the CLI OCR harness refused execution
 	// because TREEDB_PDF_OCR_CHILD=1 is already set in the environment.
@@ -100,10 +100,11 @@ type selfTimedPageOCR interface {
 	managesOwnTimeout() bool
 }
 
-// checkedPageOCR is implemented by backends that can say whether they work apart
-// from any page. CheckBackend starts the backend if necessary.
+// checkedPageOCR is implemented by backends that a page can crash. CheckBackend
+// starts the backend if necessary and returns nil if it can read a page at all;
+// cause is the error that raised the question.
 type checkedPageOCR interface {
-	CheckBackend(ctx context.Context) error
+	CheckBackend(ctx context.Context, cause error) error
 }
 
 // ExtractOptions bounds PDF extraction cost and configures optional OCR.

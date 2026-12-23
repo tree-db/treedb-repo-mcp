@@ -14,15 +14,16 @@ const (
 	// counted, end OCR for one document. A document full of pages that time out
 	// must not take hours, and must not affect other documents.
 	ocrDocumentFailuresInRow = 3
-	// ocrDocumentLostRounds is how many rounds of parallel pages in a row may
-	// lose their connection before OCR ends for the document.
-	ocrDocumentLostRounds = 2
 )
 
 // ocrOutageLimit stops asking a backend that is down. Without it every remaining
 // page of every document would wait for its own failure.
 type ocrOutageLimit struct {
 	PageOCR
+
+	// alone is held for reading by every page and for writing by a page that is
+	// asked again after the backend stopped answering.
+	alone sync.RWMutex
 
 	mu    sync.Mutex
 	inRow int
@@ -31,9 +32,12 @@ type ocrOutageLimit struct {
 
 // LimitOCROutage wraps ocr for one sync run. After repeated ErrOCRUnavailable in
 // a row, every further page fails at once with ErrOCRUnavailable. Any answer
-// from the backend, also a failed page, resets the count. A backend that can be
-// checked counts as unavailable only if the check fails too: otherwise a page
-// that crashes it would look like an outage.
+// from the backend, also a failed page, resets the count.
+//
+// One page that crashes the backend looks like an outage and takes the pages
+// beside it down, also those of other documents. If the backend can be checked,
+// a page that got no answer therefore waits until it is the only one, and is
+// asked once more if the backend works. Only the page at fault then fails.
 func LimitOCROutage(ocr PageOCR) PageOCR {
 	if ocr == nil {
 		return nil
@@ -50,21 +54,13 @@ func (l *ocrOutageLimit) managesOwnTimeout() bool {
 }
 
 func (l *ocrOutageLimit) OCRPage(ctx context.Context, imagePath string, pageNum int) (string, error) {
-	l.mu.Lock()
-	cause := l.cause
-	l.mu.Unlock()
-	if cause != nil {
-		return "", fmt.Errorf("%w: page %d: %w: not asked again in this run after: %v", ErrOCRTransient, pageNum, ErrOCRUnavailable, cause)
+	if err := l.closed(pageNum); err != nil {
+		return "", err
 	}
-
-	text, err := l.PageOCR.OCRPage(ctx, imagePath, pageNum)
+	text, err := l.askBesideOthers(ctx, imagePath, pageNum)
 	if errors.Is(err, ErrOCRUnavailable) {
 		if b, ok := l.PageOCR.(checkedPageOCR); ok {
-			if checkErr := b.CheckBackend(ctx); checkErr == nil {
-				err = fmt.Errorf("%w: page %d: %w: %v", ErrOCRTransient, pageNum, errOCRConnectionLost, err)
-			} else if ctx.Err() != nil {
-				return "", ctx.Err()
-			}
+			text, err = l.askAlone(ctx, b, imagePath, pageNum, err)
 		}
 	}
 
@@ -83,42 +79,71 @@ func (l *ocrOutageLimit) OCRPage(ctx context.Context, imagePath string, pageNum 
 	return text, err
 }
 
+// closed returns the error for a page that is no longer asked for, or nil.
+func (l *ocrOutageLimit) closed(pageNum int) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.cause == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: page %d: %w: not asked again in this run after: %v", ErrOCRTransient, pageNum, ErrOCRUnavailable, l.cause)
+}
+
+func (l *ocrOutageLimit) askBesideOthers(ctx context.Context, imagePath string, pageNum int) (string, error) {
+	l.alone.RLock()
+	defer l.alone.RUnlock()
+	return l.PageOCR.OCRPage(ctx, imagePath, pageNum)
+}
+
+func (l *ocrOutageLimit) askAlone(ctx context.Context, b checkedPageOCR, imagePath string, pageNum int, cause error) (string, error) {
+	l.alone.Lock()
+	defer l.alone.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := l.closed(pageNum); err != nil {
+		return "", err
+	}
+	if err := b.CheckBackend(ctx, cause); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", cause
+	}
+	text, err := l.PageOCR.OCRPage(ctx, imagePath, pageNum)
+	if errors.Is(err, ErrOCRUnavailable) {
+		err = fmt.Errorf("%w: page %d: %w: %v", ErrOCRTransient, pageNum, errOCRCrash, err)
+	}
+	return text, err
+}
+
 // ocrDocumentLimit counts failures in a row within one document.
 type ocrDocumentLimit struct {
-	workers int // pages that can lose their connection to one crash
-
-	mu     sync.Mutex
-	inRow  int
-	lost   int // connections lost in a row
-	closed bool
-	last   error
+	mu    sync.Mutex
+	inRow int
+	last  error
 }
 
 // skip returns the error for a page that is no longer asked for, or nil.
 func (l *ocrDocumentLimit) skip(pageNum int) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !l.closed {
+	if l.inRow < ocrDocumentFailuresInRow {
 		return nil
 	}
-	return fmt.Errorf("%w: page %d: not asked after %d failures in a row: %w", ErrOCRTransient, pageNum, l.inRow+l.lost, l.last)
+	return fmt.Errorf("%w: page %d: not asked after %d failures in a row: %w", ErrOCRTransient, pageNum, l.inRow, l.last)
 }
 
 func (l *ocrDocumentLimit) note(err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	switch {
-	case l.closed:
-		// A page that was still running does not reopen it.
+	case l.inRow >= ocrDocumentFailuresInRow:
+		// Closed; a page that was still running does not reopen it.
 	case err == nil || errors.Is(err, ErrOCRPageFailed):
-		l.inRow, l.lost = 0, 0
-	case errors.Is(err, errOCRConnectionLost):
-		l.lost++
-		l.last = err
-		l.closed = l.lost >= ocrDocumentLostRounds*l.workers
+		l.inRow = 0
 	default:
 		l.inRow++
 		l.last = err
-		l.closed = l.inRow >= ocrDocumentFailuresInRow
 	}
 }
