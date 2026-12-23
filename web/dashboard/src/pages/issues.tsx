@@ -4,7 +4,7 @@ import { periodFor } from '@app/views/home-rules.js';
 import { affected, apiPath, count, filterCount, FILTERS, isLow, NAMES, notesFor, orEarlier, PAGE, paramsFor, placeFrom, showCount, STATES, trendSteps } from '@app/views/issue-rules.js';
 import { type ReactNode, type RefObject, useLayoutEffect, useRef, useState } from 'react';
 import { Chart, Sparkline } from '../shared/chart';
-import { definePage, Elsewhere, type Frame, type PageProps, useFrame } from '../shared/page';
+import { definePage, Elsewhere, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';
 import { EmptyState, ErrorState, Link, Skeleton, TableArea, When } from '../shared/parts';
 
 interface Names { total: number; top: { name: string; count: number }[] }
@@ -44,7 +44,7 @@ const placeOf = (frame: Frame) => placeFrom(frame.state.params);
 const periodOf = (frame: Frame) => periodFor(frame.state.window);
 const go = (frame: Frame, place: { issue?: string; filter?: string; page?: number }) => frame.ui.navigate('issues', { params: paramsFor(place) });
 
-async function load(frame: Frame, signal?: AbortSignal): Promise<Answer | Elsewhere> {
+async function load(frame: Frame, { signal }: Loading<Answer>): Promise<Answer | Elsewhere> {
   const place = placeOf(frame);
   const period = periodOf(frame);
   // Hours of a week are too fine for the small charts of the list.

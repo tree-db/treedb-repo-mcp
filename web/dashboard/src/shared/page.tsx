@@ -5,7 +5,7 @@ import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { ErrorState } from './parts';
 
-export interface Place { subview?: string; params?: Record<string, string>; anchor?: string; window?: string; repo?: string }
+export interface Place { subview?: string; params?: Record<string, string>; anchor?: string; window?: string; repo?: string; search?: string }
 
 // What the frame gives to every page. Each refresh brings a new one.
 export interface Frame {
@@ -20,10 +20,18 @@ export interface Frame {
     navigate(view: string, place?: Place): void;
     refresh(): void;
     emitToast(text: string, tone?: string): void;
+    setSearchSummary(shown: number, total: number | string | null, unit?: string): void;
   };
 }
 
 export interface Loaded<D> { key: string; frame: Frame; data: D }
+
+export interface Loading<D> {
+  signal?: AbortSignal;
+  before: Frame; // the one of the refresh before this, or of the mount
+  shown: Loaded<D> | null; // what is on the page now
+  show(data: D): void; // for a page that asks more than once: what it has so far
+}
 
 export interface PageProps<D> {
   loaded: Loaded<D> | null; // the newest answer
@@ -39,8 +47,8 @@ interface Options<D> {
   Page: ComponentType<PageProps<D>>;
   // Names what the address asks for. Answers with the same name replace each other.
   keyOf(frame: Frame): string;
-  // A page that asks more than once can show what it has so far. shown is what is there now.
-  load(frame: Frame, signal: AbortSignal | undefined, show: (data: D) => void, shown: Loaded<D> | null): Promise<D | Elsewhere>;
+  load(frame: Frame, loading: Loading<D>): Promise<D | Elsewhere>;
+  searches?: boolean; // the search field above the page is for this page
 }
 
 // The answer of load when the page should go to another address instead.
@@ -50,6 +58,7 @@ export class Elsewhere {
 
 type State<D> = Pick<PageProps<D>, 'loaded' | 'failure' | 'replace'> & { frame: Frame; key: string }
 
+const SEARCH_DELAY = 200;
 const FrameContext = createContext<Frame | null>(null);
 export const useFrame = () => useContext(FrameContext)!;
 
@@ -65,11 +74,12 @@ class Guard extends Component<{ state: unknown; retry: () => void; children: Rea
   }
 }
 
-export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load }: Options<D>) {
+export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load, searches }: Options<D>) {
   let host: HTMLElement;
   let root: Root | null = null;
   let state: State<D>;
   let turn = 0; // the newest request; older answers are ignored
+  let typing: ReturnType<typeof setTimeout> | undefined;
 
   function draw(patch: Partial<State<D>>) {
     state = { ...state, ...patch };
@@ -92,7 +102,7 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load 
     }
   }
 
-  return {
+  const page = {
     id,
     title,
     searchPlaceholder,
@@ -110,13 +120,15 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load 
       draw({});
     },
     async refresh(frame: Frame, signal?: AbortSignal) {
+      clearTimeout(typing);
       const mine = ++turn;
       const key = keyOf(frame);
+      const before = state.frame;
       draw({ frame, key });
       const current = () => root !== null && turn === mine && !signal?.aborted;
       const show = (data: D) => { if (current()) draw({ loaded: { key, frame, data }, failure: null }); };
       try {
-        const data = await load(frame, signal, show, state.loaded);
+        const data = await load(frame, { signal, before, shown: state.loaded, show });
         if (!(data instanceof Elsewhere)) show(data);
         else if (current()) data.go();
       } catch (err) {
@@ -126,9 +138,22 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load 
       }
     },
     unmount() {
+      clearTimeout(typing);
       root?.unmount();
       root = null;
       turn += 1;
+    },
+  };
+  if (!searches) return page;
+  return {
+    ...page,
+    // The frame does not refresh when only the search text changes. It is not asked to, because
+    // it would first wait for a refresh that is under way.
+    onSearch(frame: Frame) {
+      clearTimeout(typing);
+      typing = setTimeout(() => {
+        page.refresh(frame).catch((err: Error) => frame.ui.emitToast(`Search failed: ${err.message}`, 'danger'));
+      }, SEARCH_DELAY);
     },
   };
 }

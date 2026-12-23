@@ -1,6 +1,6 @@
 // Parts that every page is made of. They look like those of the older pages, whose styles they use.
 import { fmtLocalTime, relTime } from '@app/components.js';
-import type { ComponentProps, MouseEvent, ReactNode } from 'react';
+import { type ComponentProps, type MouseEvent, type ReactNode, useEffect, useLayoutEffect, useRef } from 'react';
 import { type Place, useFrame } from './page';
 
 // A link inside the dashboard. It keeps the chosen project and time window.
@@ -56,4 +56,23 @@ export function ErrorState({ message, retry }: { message?: string; retry: () => 
       <button type="button" className="btn btn-primary btn-sm" onClick={retry}>Retry</button>
     </div>
   );
+}
+
+// A text field for a filter. It tells its text when somebody is done with it (Enter, or leaving the
+// field), and a refresh does not take away what is being typed.
+export function TextFilter({ value, onDone, ...rest }: { value: string; onDone: (text: string) => void } & Omit<ComponentProps<'input'>, 'value' | 'onChange'>) {
+  const field = useRef<HTMLInputElement>(null);
+  const done = useRef(onDone);
+  useLayoutEffect(() => {
+    done.current = onDone;
+    if (document.activeElement !== field.current) field.current!.value = value;
+  });
+  // React's onChange is for every letter. The browser's own event is for the finished text.
+  useEffect(() => {
+    const node = field.current!;
+    const tell = () => done.current(node.value.trim());
+    node.addEventListener('change', tell);
+    return () => node.removeEventListener('change', tell);
+  }, []);
+  return <input type="text" {...rest} ref={field} />;
 }
