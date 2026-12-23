@@ -141,6 +141,16 @@ test('an answer and another address that come together: the address wins', async
   expect(selected()).toEqual(['a']);
 });
 
+test('the same for the tab: a step of the conversation is put on the page', async () => {
+  const slow = later();
+  await show({ [TREE]: () => slow.promise }, { params: { trace_id: 't', span_id: 's1' } });
+  await show({}, { subview: 'calls' });
+  slow.done({ roots: talk(60).map((s) => ({ ...s, has_payload: false })) });
+  await tick();
+  await show({}, { params: { trace_id: 't', span_id: 's45', tab: 'transcript' } });
+  expect([Boolean(step('s45')), $('.step-selected').dataset.step]).toEqual([true, 's45']);
+});
+
 test('a held key at the end of the list, a click and leaving the trace end a move', async () => {
   await open(['a', 'b', 'c'].map((id) => node(id)), { span_id: 'b' });
   const written = () => ui.setTraceParams.mock.calls.length;
@@ -360,6 +370,16 @@ test('on a narrow page a chosen step brings its details into view', async () => 
   row('b')!.focus();
   await key('ArrowUp'); // would pull the page away from the list
   expect([selected(), seen()]).toEqual([['a'], 1]);
+  await key('ArrowUp', undefined, 'keyup');
+  await wait(260);
+  go({ span_id: 'b' }); // Back: now, and once the browser has put back the scroll position
+  expect(seen()).toBe(2);
+  await twoFrames();
+  expect(seen()).toBe(3);
+  go({ span_id: 'a' });
+  go({ span_id: 'b' }); // two at once, and only the last one again
+  await twoFrames();
+  expect(seen()).toBe(6);
   rect.mockRestore();
 });
 
@@ -467,6 +487,11 @@ test('Back goes to a step again after the browser has put back the old scroll po
   go({ tab: 'transcript', span_id: 's8' }); // only the last one counts
   await twoFrames();
   expect(times('s40')).toBe(1);
+
+  await press(button('Slowest step')); // nothing is put back after a click
+  await twoFrames();
+  const slowest = selected()[0] || $('.step-selected').dataset.step!;
+  expect(times(slowest)).toBe(1);
 });
 
 test('the focus stays near a button that goes away', async () => {
@@ -482,7 +507,8 @@ test('the focus stays near a button that goes away', async () => {
   expect(await use(button('First'))).toEqual(['', 'Latest']);
   expect(await use(inStep('s2', 'Details'))).toEqual(['', 'Zoom to span']);
   expect(selected()).toEqual(['s2']);
-  await press(button('Transcript'));
+  go({ tab: 'transcript', span_id: 's2' }); // Back
+  expect(focused()).toEqual(['', 'Latest']);
   document.querySelector<HTMLElement>('#elsewhere')!.focus();
   await press(button('Latest'));
   expect(document.activeElement!.id).toBe('elsewhere'); // nobody was in the page

@@ -172,11 +172,14 @@ export function Trace({ id: traceId, onBack }: { id: string; onBack: () => void 
     const { top } = panel.current!.getBoundingClientRect();
     if (top < 0 || top > window.innerHeight / 2) panel.current!.scrollIntoView({ block: 'start' });
   }, [loaded]);
-  // The button that opened a step in the timeline is out of sight then.
+  // What had the focus in the other tab is out of sight now, for example the button that led here.
   useLayoutEffect(() => {
-    if (tab !== 'timeline' || !document.activeElement?.closest('.transcript-pane')) return;
     const find = (css: string) => panel.current!.querySelector<HTMLElement>(css);
-    (find('[data-zoom]') || find('.waterfall-row[aria-selected="true"]'))?.focus({ preventScroll: true });
+    const from = (css: string) => document.activeElement?.closest(css);
+    let next;
+    if (tab === 'timeline' && from('.transcript-pane')) next = find('[data-zoom]') || find('.waterfall-row[aria-selected="true"]');
+    else if (tab === 'transcript' && from('.trace-tools, .trace-columns')) next = find('.transcript-pane [data-move]');
+    next?.focus({ preventScroll: true });
   }, [tab]);
 
   let body;

@@ -272,9 +272,9 @@ test('a late answer about an ID is ignored by somebody who typed on or went else
 });
 
 test('a late answer about an ID does not leave another project, time or filter', async () => {
-  for (const change of [{ repo: 'org/two' }, { window: '7d' }, { params: { status: 'error' } }]) {
+  for (const change of [{ repo: 'org/two' }, { window: '7d' }, { search: 'text' }, { params: { status: 'error' } }]) {
     const slow = later();
-    await show({ '/api/traces/find': () => slow.promise }, { repo: '', window: '24h', params: {} });
+    await show({ '/api/traces/find': () => slow.promise }, { repo: '', window: '24h', search: '', params: {} });
     await type(ID, 'agent-1');
     await find();
     await show(); // the same address
@@ -284,6 +284,53 @@ test('a late answer about an ID does not leave another project, time or filter',
     await tick();
     expect([change, ui.navigate.mock.calls]).toEqual([change, []]);
   }
+});
+
+test('an ID can be looked up again at once after a change, and the newest answer counts', async () => {
+  const slow = [later(), later()];
+  let n = 0;
+  await show({ '/api/traces/find': () => slow[n++].promise });
+  await type(ID, 'agent-1');
+  await find();
+  await find(); // the same again
+  expect(n).toBe(1);
+  await show({}, { window: '7d' });
+  await find();
+  expect(n).toBe(2);
+  slow[0].done({ found: false });
+  await tick();
+  expect([$('.traces-find button').textContent, $('.traces-find-error')]).toEqual(['Looking…', null]);
+  slow[1].done({ found: true, field: 'agent_id', value: 'agent-1' });
+  await tick();
+  expect([went().params, $('.traces-find button').textContent]).toEqual([{ agent_id: 'agent-1' }, 'Find']);
+});
+
+test('a filter that is changed elsewhere is put back, and can be applied again', async () => {
+  await show();
+  await type(CLIENT, 'codex');
+  await done(CLIENT);
+  await show({}, { params: { client: 'codex' } });
+  await show({}, { params: {} }); // Back
+  expect(field(CLIENT).value).toBe('');
+  ui.navigate.mockClear();
+  await type(CLIENT, 'codex');
+  await done(CLIENT);
+  expect(ui.navigate.mock.calls.map(([, to]) => to.params)).toEqual([{ client: 'codex' }]);
+
+  await show(); // a refresh that does not have it yet puts back the field
+  expect(field(CLIENT).value).toBe('');
+  await type(CLIENT, 'codex');
+  await done(CLIENT);
+  expect(ui.navigate).toHaveBeenCalledTimes(2);
+
+  // The same while somebody is in the field, so its text is not put back.
+  await show({}, { params: { client: 'codex' } });
+  field(CLIENT).focus();
+  await show({}, { params: {} });
+  expect(field(CLIENT).value).toBe('codex');
+  ui.navigate.mockClear();
+  await done(CLIENT);
+  expect(ui.navigate).toHaveBeenCalledTimes(1);
 });
 
 test('a search text that is an ID is offered, and asked for once', async () => {

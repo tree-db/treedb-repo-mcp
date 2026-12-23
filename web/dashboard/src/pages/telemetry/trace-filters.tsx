@@ -51,6 +51,7 @@ function Find({ agents, text, onFind, onOpen }: { agents: Choices['agents']; tex
   const [busy, setBusy] = useState(false);
   // Somebody who types on or goes elsewhere no longer waits for the answer.
   const latest = useRef<string | null>(null);
+  const asking = useRef(''); // the newest lookup
   const waitingFor = (id: string) => JSON.stringify([id, state.repo, state.window, state.search, state.params]);
   useLayoutEffect(() => {
     latest.current = waitingFor(text.trim());
@@ -59,8 +60,9 @@ function Find({ agents, text, onFind, onOpen }: { agents: Choices['agents']; tex
 
   const find = async (typed: string) => {
     const id = typed.trim();
-    if (!id || busy) return;
     const mine = waitingFor(id);
+    if (!id || asking.current === mine) return;
+    asking.current = mine;
     setBusy(true);
     onFind({ error: '' });
     let found: any = null;
@@ -71,6 +73,8 @@ function Find({ agents, text, onFind, onOpen }: { agents: Choices['agents']; tex
     } catch (err) {
       problem = (err as Error)?.message || 'The ID could not be looked up';
     }
+    if (asking.current !== mine) return;
+    asking.current = '';
     setBusy(false);
     if (latest.current !== mine) return;
     onFind(problem ? { error: problem } : { text: '' });
