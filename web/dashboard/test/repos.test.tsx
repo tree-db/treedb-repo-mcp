@@ -715,6 +715,23 @@ test('the GitHub name of a project is put in when it comes later, and never that
   expect(valueOf('#triggerReviewRepo')).toBe('short');
 });
 
+test('an alias in the address stands for its project', async () => {
+  const overview = { allow_repo_admin: true, asked_repo: 'old/name', active_repo: 'short', repos_list: [{ name: 'short', github_repo: 'org/full' }] };
+  await show({ items: [] }, { ...REVIEWS, repo: 'old/name' });
+  await page.onOverview(at({ overview }));
+  expect([paths(), valueOf('#triggerReviewRepo')]).toEqual([['/api/auto-reviews?limit=50&repo=old%2Fname', '/api/auto-reviews?limit=50&repo=org%2Ffull'], 'org/full']);
+  // Not for another project, while the overview is still the one of before, and not for what was typed.
+  await show({ items: [] }, { repo: 'org/b' });
+  expect([paths().at(-1), valueOf('#triggerReviewRepo')]).toEqual(['/api/auto-reviews?limit=50&repo=org%2Fb', 'org/b']);
+  $<HTMLInputElement>('#autoReviewRepoFilter').value = 'old/name';
+  $('#autoReviewRepoFilter').dispatchEvent(new Event('change', { bubbles: true }));
+  await tick();
+  expect(paths().at(-1)).toBe('/api/auto-reviews?limit=50&repo=old%2Fname');
+  // The overview of all projects has no name for "all".
+  await show({ items: [] }, { repo: '', overview: { ...overview, asked_repo: '', active_repo: '' } });
+  expect(valueOf('#triggerReviewRepo')).toBe('');
+});
+
 test('a list that could not be read, or is not waited for, does not take the GitHub names away', async () => {
   await show(listOf({ ...repo('short'), github_repo: 'org/full' }));
   api.get.mockImplementationOnce((_path: string, { signal }: any) => new Promise((_, reject) => { signal.addEventListener('abort', () => reject(new Error('stopped'))); }));

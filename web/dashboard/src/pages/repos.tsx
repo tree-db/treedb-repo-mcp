@@ -21,7 +21,11 @@ let now: Frame; // the newest one, for work that takes a while
 let fresh: Storage['schema'] | null = null; // read on its own while the storage is being read; it is the newer one
 
 const tabOf = (frame: Frame) => normalizeSubview(frame.state.subview) as Tab;
-const slugOf = (frame: Frame, name = frame.state.repo) => githubSlug(name, [...lists, frame.state.overview?.repos_list]);
+// The address can have an alias. The overview says which project that is, by the name that the lists have.
+function slugOf({ state }: Frame, name = state.repo) {
+  const { asked_repo, active_repo, repos_list } = state.overview || {};
+  return githubSlug(name === asked_repo ? active_repo : name, [...lists, repos_list]);
+}
 
 const PATH: Record<Tab, (frame: Frame) => string> = {
   list({ state }) {
