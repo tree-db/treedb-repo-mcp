@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -353,5 +354,139 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 	}
 	if !strings.Contains(string(rawExtStdin), "Execution Efficiency (Parallel & Batched Tool Calls)") {
 		t.Fatal("expected parallel/batch guidance even when pi-treedb extension is attached")
+	}
+}
+
+func TestPregatherPiReviewDossierWithWait_MidSyncRecoveryTimeoutAndCancel(t *testing.T) {
+	t.Parallel()
+
+	const pollBase = 5 * time.Millisecond
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	const syncMsg = "commit-pinned ref failed closed: base index at aaaaaaaaaaaa is invalidated by an in-progress or interrupted sync (wait for sync to finish or run sync again)"
+
+	writeSyncErr := func(w http.ResponseWriter) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": syncMsg}}},
+		})
+	}
+	writeOK := func(w http.ResponseWriter, view string) {
+		snap := map[string]any{"drift": false, "base_commit": baseSHA, "verified_commit": headSHA}
+		body := map[string]any{"snapshot": snap, "view": view}
+		if view == "evidence" {
+			body["files"] = []map[string]any{{"path": "caller.go", "status": "indexed", "start_line": 1, "end_line": 5, "content": "A()"}}
+			body["relations"] = []map[string]any{{"symbol": "Caller", "file_index": 0}}
+		}
+		inner, _ := json.Marshal(body)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  map[string]any{"isError": false, "content": []map[string]any{{"type": "text", "text": string(inner)}}},
+		})
+	}
+
+	// 1. Initial mid-sync responses clear on second outline poll -> returns full coherent dossier.
+	var outlineCalls int32
+	var hunksAfterClear int32
+	var evidenceAfterClear int32
+	var syncCleared atomic.Bool
+	recoverSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Arguments struct {
+					View string `json:"view"`
+				} `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		if !syncCleared.Load() {
+			if rpc.Params.Arguments.View == "outline" {
+				if atomic.AddInt32(&outlineCalls, 1) >= 3 {
+					syncCleared.Store(true)
+					writeOK(w, "outline")
+					return
+				}
+			}
+			writeSyncErr(w)
+			return
+		}
+		switch rpc.Params.Arguments.View {
+		case "hunks":
+			atomic.AddInt32(&hunksAfterClear, 1)
+		case "evidence":
+			atomic.AddInt32(&evidenceAfterClear, 1)
+		}
+		writeOK(w, rpc.Params.Arguments.View)
+	}))
+	defer recoverSrv.Close()
+
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	dossier, err := pregatherPiReviewDossierWithPoll(
+		context.Background(), recoverSrv.URL, "", "",
+		ReviewRequest{Repo: "tree-db/demo", PRNumber: 827, BaseSHA: baseSHA, HeadSHA: headSHA},
+		2*time.Second, pollBase, logf,
+	)
+	if err != nil {
+		t.Fatalf("expected recovery without error, got: %v", err)
+	}
+	for _, want := range []string{"<outline>", "<hunks-page-1>", "<evidence-page-1>"} {
+		if !strings.Contains(dossier, want) {
+			t.Fatalf("expected recovered dossier to contain %s, got:\n%s", want, dossier)
+		}
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0], "mid-sync") {
+		t.Fatalf("expected 1 mid-sync wait log, got: %v", logs)
+	}
+	if atomic.LoadInt32(&hunksAfterClear) == 0 || atomic.LoadInt32(&evidenceAfterClear) == 0 {
+		t.Fatalf("expected post-sync hunks and evidence fetches, got hunks=%d evidence=%d", hunksAfterClear, evidenceAfterClear)
+	}
+
+	// 2. Always invalidated -> fails closed with ErrRetryableRunner after syncWaitMax.
+	alwaysSyncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeSyncErr(w)
+	}))
+	defer alwaysSyncSrv.Close()
+
+	if d, err := pregatherPiReviewDossierWithPoll(
+		context.Background(), alwaysSyncSrv.URL, "", "",
+		ReviewRequest{Repo: "tree-db/demo", PRNumber: 827, BaseSHA: baseSHA, HeadSHA: headSHA},
+		40*time.Millisecond, pollBase, nil,
+	); d != "" || !errors.Is(err, ErrRetryableRunner) || !strings.Contains(err.Error(), "invalidated by an in-progress") {
+		t.Fatalf("expected retryable mid-sync error on timeout, got dossier=%q err=%v", d, err)
+	}
+
+	// 3. Context cancellation while waiting returns context.Canceled cleanly.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+	}()
+	if _, err := pregatherPiReviewDossierWithPoll(
+		ctx, alwaysSyncSrv.URL, "", "",
+		ReviewRequest{Repo: "tree-db/demo", PRNumber: 827, BaseSHA: baseSHA, HeadSHA: headSHA},
+		2*time.Second, pollBase, nil,
+	); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled during mid-sync wait, got: %v", err)
+	}
+
+	// 4. Mid-sync followed by a non-sync tool error degrades gracefully to ("", nil).
+	var switched atomic.Bool
+	nonSyncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if switched.CompareAndSwap(false, true) {
+			writeSyncErr(w)
+			return
+		}
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer nonSyncSrv.Close()
+	if d, err := pregatherPiReviewDossierWithPoll(
+		context.Background(), nonSyncSrv.URL, "", "",
+		ReviewRequest{Repo: "tree-db/demo", PRNumber: 827, BaseSHA: baseSHA, HeadSHA: headSHA},
+		2*time.Second, pollBase, nil,
+	); d != "" || err != nil {
+		t.Fatalf("expected graceful degradation on non-sync error after wait, got dossier=%q err=%v", d, err)
 	}
 }

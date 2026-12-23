@@ -836,7 +836,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		var retryAfter int64
 		if IsRetryableInfraError(stepErr) && retryCount < maxInfraRetries {
 			retryCount++
-			retryAfter = m.store.now().Add(infraRetryBackoff(retryCount)).Unix()
+			retryAfter = m.store.now().Add(infraRetryBackoffForError(retryCount, stepErr)).Unix()
 			var ghErr *GitHubAPIError
 			if errors.As(stepErr, &ghErr) && ghErr.IsRateLimited && !ghErr.RateLimitReset.IsZero() && ghErr.RateLimitReset.Unix() > retryAfter {
 				retryAfter = ghErr.RateLimitReset.Unix()
@@ -1148,6 +1148,20 @@ func infraRetryBackoff(attempt int) time.Duration {
 	default:
 		return 10 * time.Minute
 	}
+}
+
+func infraRetryBackoffForError(attempt int, err error) time.Duration {
+	if err != nil && isMidSyncBaseInvalidation(err.Error()) {
+		switch attempt {
+		case 1:
+			return 15 * time.Second
+		case 2:
+			return 30 * time.Second
+		default:
+			return 60 * time.Second
+		}
+	}
+	return infraRetryBackoff(attempt)
 }
 
 func reviewModeRank(mode string) int {

@@ -723,6 +723,161 @@ func isTreeDBMCPToolName(name string) bool {
 	return strings.HasPrefix(low, "mcp__treedb__") || strings.HasPrefix(low, "treedb__") || strings.HasPrefix(low, "treedb_")
 }
 
+func treeDBMCPToolBaseName(name string) string {
+	low := strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range []string{"mcp__treedb__", "treedb__", "treedb_"} {
+		if strings.HasPrefix(low, prefix) {
+			return strings.TrimPrefix(low, prefix)
+		}
+	}
+	return ""
+}
+
+// isCommitPinCheckedTreeDBTool reports whether name is a TreeDB MCP read tool
+// that enforces clean, non-invalidated commit-pinned base state when given ref.
+func isCommitPinCheckedTreeDBTool(name string) bool {
+	switch treeDBMCPToolBaseName(name) {
+	case "review_context", "get_file_context", "search_code", "phrase_search", "find_symbol", "code_graph", "doc_graph", "batch_query":
+		return true
+	default:
+		return false
+	}
+}
+
+// isMidSyncBaseInvalidation reports whether text matches the transient
+// fail-closed error emitted while a repository's base index is mid-sync.
+func isMidSyncBaseInvalidation(text string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(text)), "invalidated by an in-progress")
+}
+
+// isPureMidSyncBaseInvalidation reports whether text reflects only a transient
+// mid-sync base-index invalidation (with no dirty-tree, server-outage, or
+// unrelated permanent/HTTP failure markers combined in the same message).
+func isPureMidSyncBaseInvalidation(text string) bool {
+	low := strings.ToLower(strings.TrimSpace(text))
+	if !strings.Contains(low, "invalidated by an in-progress") {
+		return false
+	}
+	if strings.Count(low, "failed closed") > 1 {
+		return false
+	}
+	if claimsMCPUnavailable(low) {
+		return false
+	}
+	for _, other := range []string{
+		"clean git working tree",
+		"mcp tools unavailable",
+		"retryable runner error",
+		"http 500", "500 internal server error", "status 500",
+		"http 502", "502 bad gateway", "status 502",
+		"http 503", "503 service unavailable", "status 503",
+		"http 504", "504 gateway timeout", "status 504",
+		"http 429", "rate limit",
+		"connection refused", "econnrefused",
+		"connection reset", "econnreset",
+		"fetch failed",
+		"timeout", "timed out", "deadline exceeded",
+	} {
+		if strings.Contains(low, other) {
+			return false
+		}
+	}
+	return true
+}
+
+func jsonObjectHasVerifiedCommitSnapshot(raw []byte) bool {
+	var (
+		hasSnap        bool
+		hasDrift       bool
+		drift          bool
+		verifiedCommit string
+		scratch        []byte
+	)
+	if err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		if string(key) != "snapshot" || dt != jsonparser.Object {
+			return nil
+		}
+		hasSnap = true
+		return jsoncodec.DecodeObject(val, func(sk, sv []byte, sdt jsonparser.ValueType) error {
+			switch string(sk) {
+			case "drift":
+				if sdt == jsonparser.Boolean {
+					drift, _ = jsoncodec.Bool(sv, sdt)
+					hasDrift = true
+				}
+			case "verified_commit":
+				if sdt == jsonparser.String {
+					verifiedCommit, _ = jsoncodec.String(sv, sdt, &scratch)
+				}
+			}
+			return nil
+		})
+	}); err != nil {
+		return false
+	}
+	return hasSnap && hasDrift && !drift && strings.TrimSpace(verifiedCommit) != ""
+}
+
+// resultHasVerifiedCommitSnapshot confirms a successful tool result carries a
+// non-drifting verified_commit snapshot (directly or inside batch_query results)
+// and contains no mid-sync invalidation error in any sub-result.
+func resultHasVerifiedCommitSnapshot(text string) bool {
+	raw := bytes.TrimSpace([]byte(text))
+	if len(raw) == 0 || raw[0] != '{' || !jsoncodec.Valid(raw) {
+		return false
+	}
+	if jsonObjectHasVerifiedCommitSnapshot(raw) {
+		return true
+	}
+	var (
+		sawVerified   bool
+		sawSyncErr    bool
+		hasResultsArr bool
+		scratch       []byte
+	)
+	_ = jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		if string(key) != "results" || dt != jsonparser.Array {
+			return nil
+		}
+		hasResultsArr = true
+		return jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
+			if edt != jsonparser.Object {
+				return nil
+			}
+			var (
+				ok     bool
+				errStr string
+				subRes []byte
+			)
+			_ = jsoncodec.DecodeObject(elem, func(ek, ev []byte, svdt jsonparser.ValueType) error {
+				switch string(ek) {
+				case "ok":
+					if svdt == jsonparser.Boolean {
+						ok, _ = jsoncodec.Bool(ev, svdt)
+					}
+				case "error":
+					if svdt == jsonparser.String {
+						errStr, _ = jsoncodec.String(ev, svdt, &scratch)
+					}
+				case "result":
+					if svdt == jsonparser.Object {
+						subRes = ev
+					}
+				}
+				return nil
+			})
+			if !ok && isMidSyncBaseInvalidation(errStr) {
+				sawSyncErr = true
+			}
+			if ok && len(subRes) > 0 && jsonObjectHasVerifiedCommitSnapshot(subRes) {
+				sawVerified = true
+			}
+			return nil
+		})
+	})
+	return hasResultsArr && sawVerified && !sawSyncErr
+}
+
 // isBadRequestedGitRefError reports whether low reflects a caller/model-supplied
 // invalid or nonexistent git ref (e.g. `resolve git ref "v0.1.24": ... Needed a
 // single revision`) rather than a transient sync, invalidation, missing PR ref,
@@ -870,11 +1025,13 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	seenTreeDBIDs := make(map[string]struct{})
 	succeededTreeDBIDs := make(map[string]struct{})
 	pendingToolIDs := make(map[string]struct{})
+	toolNameByID := make(map[string]string)
 	anonToolExecCount := 0
 	anonTreeDBExecCount := 0
 	anonTreeDBSuccessCount := 0
 	treeDBToolErrorCount := 0
 	firstTreeDBError := ""
+	pendingSyncInvalidation := ""
 	anonPendingDelta := 0
 	msgToolCallCount := 0
 	msgTreeDBToolCallCount := 0
@@ -1021,6 +1178,11 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				return nil
 			})
 			if toolCallID != "" {
+				if toolName != "" {
+					toolNameByID[toolCallID] = toolName
+				} else if known, ok := toolNameByID[toolCallID]; ok {
+					toolName = known
+				}
 				seenToolIDs[toolCallID] = struct{}{}
 				if typ == "tool_execution_start" {
 					pendingToolIDs[toolCallID] = struct{}{}
@@ -1033,6 +1195,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 						succeededTreeDBIDs[toolCallID] = struct{}{}
 						sawMCPOutageReport = false
 						sawStructuredOutageSummary = false
+						if pendingSyncInvalidation != "" && isCommitPinCheckedTreeDBTool(toolName) && resultHasVerifiedCommitSnapshot(resText) {
+							pendingSyncInvalidation = ""
+						}
 					}
 				}
 			} else if typ == "tool_execution_start" {
@@ -1049,6 +1214,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 					anonTreeDBSuccessCount++
 					sawMCPOutageReport = false
 					sawStructuredOutageSummary = false
+					if pendingSyncInvalidation != "" && isCommitPinCheckedTreeDBTool(toolName) && resultHasVerifiedCommitSnapshot(resText) {
+						pendingSyncInvalidation = ""
+					}
 				}
 			}
 			if typ == "tool_execution_end" && isErr {
@@ -1066,8 +1234,12 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				if reason == "" && isTreeDBMCPToolName(toolName) && (IsRetryableInfraError(errors.New(resText)) || claimsMCPUnavailable(resText)) {
 					reason = strings.TrimSpace(resText)
 				}
-				if reason != "" && tel.MCPFailureReason == "" {
-					tel.MCPFailureReason = reason
+				if reason != "" {
+					if isPureMidSyncBaseInvalidation(reason) {
+						pendingSyncInvalidation = reason
+					} else if tel.MCPFailureReason == "" {
+						tel.MCPFailureReason = reason
+					}
 				}
 			}
 		}
@@ -1075,6 +1247,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 
 	if !isPi {
 		return PiTelemetry{}, false, nil
+	}
+	if tel.MCPFailureReason == "" && pendingSyncInvalidation != "" {
+		tel.MCPFailureReason = pendingSyncInvalidation
 	}
 
 	if hasToolExecEvents {
