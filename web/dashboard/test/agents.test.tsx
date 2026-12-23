@@ -148,6 +148,37 @@ test('a message to all agents says when it was only queued or cut', async () => 
   expect(document.activeElement).toBe(button('+ Broadcast (*)'));
 });
 
+test('a message goes to the project that it was started for', async () => {
+  const body = () => $<HTMLTextAreaElement>('[name="body"]');
+  await show(live(agent('ann', { repo: 'org/one' })), { repo: 'org/one' });
+  await press(button('+ Broadcast (*)'));
+  await type(body(), 'for one');
+  await show(live(), { repo: 'org/two' });
+  expect(body()).toBe(null);
+  await press(button('+ Broadcast (*)'));
+  expect(body().value).toBe('');
+  await press(button('Close'));
+  await show(live(agent('ann', { repo: 'org/one' })), { repo: 'org/one' });
+  await press(button('+ Broadcast (*)'));
+  expect(body().value).toBe('for one');
+  await submit();
+  await press(button('Close'));
+
+  await press(button('Message'));
+  await type(body(), 'about one');
+  await show(live(agent('ann', { repo: 'org/two' })), { repo: '' }); // the agent went on to another project
+  expect(body().value).toBe('about one');
+  await submit();
+  expect(api.post.mock.calls.map(([, sent]) => [sent.to_agent_id, sent.repo, sent.body])).toEqual([['*', 'org/one', 'for one'], ['ann', 'org/one', 'about one']]);
+});
+
+test('an agent can have any name', async () => {
+  await show(live(agent('constructor')));
+  expect($('form')).toBe(null);
+  await press(button('Message'));
+  expect($<HTMLTextAreaElement>('[name="body"]').value).toBe('');
+});
+
 test('closing a form while its message is on the way does not open it again', async () => {
   await show(live(agent('ann')));
   await press(button('Message'));

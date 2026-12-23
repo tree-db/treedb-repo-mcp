@@ -197,7 +197,7 @@ export function Card({ agent, helpers, runs, open, onOpen, helpersOpen, onHelper
             type="button"
             className="btn btn-ghost btn-sm btn-msg-toggle"
             aria-expanded={Boolean(draft)}
-            onClick={() => onDraft((old) => (old ? undefined : newDraft(agent.task_ref)))}
+            onClick={() => onDraft((old) => (old ? undefined : newDraft(agent.repo || state.repo || '', agent.task_ref)))}
           >
             {draft ? 'Close message' : 'Message'}
           </button>
@@ -213,7 +213,7 @@ export function Card({ agent, helpers, runs, open, onOpen, helpersOpen, onHelper
         {shortModel(agent.model) && <span>{shortModel(agent.model)}</span>}
       </div>
       <Helpers agents={helpers} open={helpersOpen} onToggle={onHelpers} />
-      {draft && <QuickPush to={agent.agent_id!} repo={agent.repo || state.repo || ''} draft={draft} onDraft={onDraft} onClose={() => { onDraft(() => undefined); message.current!.focus(); }} />}
+      {draft && <QuickPush to={agent.agent_id!} draft={draft} onDraft={onDraft} onClose={() => { onDraft(() => undefined); message.current!.focus(); }} />}
       {open && <Details agent={agent} />}
     </article>
   );

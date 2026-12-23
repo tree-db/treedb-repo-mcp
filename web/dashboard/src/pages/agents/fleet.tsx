@@ -6,7 +6,7 @@ import { useFrame } from '../../shared/page';
 import { EmptyState, ErrorBar, ErrorState, Skeleton } from '../../shared/parts';
 import type { Part } from '../agents';
 import { type Agent, Card, type RunsOfDay } from './card';
-import { type Draft, newDraft, QuickPush } from './push';
+import { newDraft, QuickPush, useDrafts } from './push';
 import { Connect, Inactive } from './drawers';
 
 interface Node { agent: Agent; children: Agent[] }
@@ -71,9 +71,11 @@ export function Fleet({ part }: { part?: Part<Agent[]> }) {
   const [details, setDetails] = useState(() => new Set<string>());
   const [helpers, setHelpers] = useState(() => new Set<string>());
   // Kept here, so that a search or a filter that hides a card does not lose what was written in it.
-  const [drafts, setDrafts] = useState<Record<string, Draft | undefined>>({});
-  const [broadcast, setBroadcast] = useState(newDraft);
-  const [writing, setWriting] = useState(false);
+  const [drafts, onDraft] = useDrafts();
+  // To all agents of a project: each project has its own, and the form is open for one of them.
+  const [broadcasts, onBroadcast] = useDrafts();
+  const [writing, setWriting] = useState<string | null>(null);
+  const broadcast = writing === state.repo && broadcasts.get(state.repo);
   const toAll = useRef<HTMLButtonElement>(null);
 
   const reasons = (node: Node) => attention(node.agent, runOf(node.agent, runs.index)).length > 0;
@@ -92,6 +94,11 @@ export function Fleet({ part }: { part?: Part<Agent[]> }) {
   const pills = [['all', 'All active'], ['attention', 'Needs attention'], ['working', 'Working'], ['blocked', 'Blocked'], ['waiting', 'Waiting'], ['followups', 'Has follow-ups'], ['idle', 'Idle / connected']]
     .map(([id, label]) => ({ id, label, count: tree.filter(matches(id)).length }))
     .filter((f) => f.count > 0 || ['all', 'attention', filter].includes(f.id));
+
+  const write = () => {
+    if (!broadcast) onBroadcast(state.repo)((old) => old || newDraft(state.repo));
+    setWriting(broadcast ? null : state.repo);
+  };
 
   let content;
   if (!part) content = <Skeleton rows={3} />;
@@ -120,8 +127,8 @@ export function Fleet({ part }: { part?: Part<Agent[]> }) {
                     onOpen={() => setDetails(toggled(details, key))}
                     helpersOpen={helpers.has(key)}
                     onHelpers={() => setHelpers(toggled(helpers, key))}
-                    draft={drafts[key]}
-                    onDraft={(change) => setDrafts((old) => ({ ...old, [key]: change(old[key]) }))}
+                    draft={drafts.get(key)}
+                    onDraft={onDraft(key)}
                   />
                 );
               })}
@@ -148,11 +155,11 @@ export function Fleet({ part }: { part?: Part<Agent[]> }) {
         <div className="filter-strip agents-status-filters" role="group" aria-label="Agent status filter">
           {pills.map((f) => <button key={f.id} type="button" className="filter-pill" aria-pressed={filter === f.id} onClick={() => setFilter(f.id)}>{`${f.label} (${f.count})`}</button>)}
         </div>
-        <button ref={toAll} type="button" className="btn btn-primary btn-sm broadcast-btn" aria-expanded={writing} onClick={() => setWriting(!writing)}>
-          {writing ? 'Close Broadcast' : '+ Broadcast (*)'}
+        <button ref={toAll} type="button" className="btn btn-primary btn-sm broadcast-btn" aria-expanded={Boolean(broadcast)} onClick={write}>
+          {broadcast ? 'Close Broadcast' : '+ Broadcast (*)'}
         </button>
       </div>
-      {writing && <QuickPush to="*" repo={state.repo} draft={broadcast} onDraft={(change) => setBroadcast((old) => change(old) || old)} onClose={() => { setWriting(false); toAll.current!.focus(); }} />}
+      {broadcast && <QuickPush key={state.repo} to="*" draft={broadcast} onDraft={onBroadcast(state.repo)} onClose={() => { setWriting(null); toAll.current!.focus(); }} />}
       {content}
       <div className="agents-drawers">
         <Inactive refreshed={part} />

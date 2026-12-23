@@ -1,13 +1,25 @@
 // The short form that writes to one agent, or to all.
-import { type FormEvent, useRef } from 'react';
+import { type FormEvent, useRef, useState } from 'react';
 import { useFrame } from '../../shared/page';
 
-export interface Draft { id: number; priority: string; subject: string; task_ref: string; body: string; sending: boolean; error: string; receipt: string; warning: string }
+// The project is the one that the message was started for. The agent, or the page, can go to another one.
+export interface Draft { id: number; repo: string; priority: string; subject: string; task_ref: string; body: string; sending: boolean; error: string; receipt: string; warning: string }
 let drafts = 0;
-export const newDraft = (taskRef = ''): Draft => ({ id: drafts += 1, priority: 'normal', subject: '', task_ref: taskRef, body: '', sending: false, error: '', receipt: '', warning: '' });
+export const newDraft = (repo: string, taskRef = ''): Draft => ({ id: drafts += 1, repo, priority: 'normal', subject: '', task_ref: taskRef, body: '', sending: false, error: '', receipt: '', warning: '' });
 export type ChangeDraft = (change: (old?: Draft) => Draft | undefined) => void;
 
-export function QuickPush({ to, repo, draft, onDraft, onClose }: { to: string; repo: string; draft: Draft; onDraft: ChangeDraft; onClose: () => void }) {
+export function useDrafts(): [Map<string, Draft>, (key: string) => ChangeDraft] {
+  const [all, setAll] = useState(() => new Map<string, Draft>());
+  return [all, (key) => (change) => setAll((old) => {
+    const draft = change(old.get(key));
+    const next = new Map(old);
+    if (draft) next.set(key, draft);
+    else next.delete(key);
+    return next;
+  })];
+}
+
+export function QuickPush({ to, draft, onDraft, onClose }: { to: string; draft: Draft; onDraft: ChangeDraft; onClose: () => void }) {
   const { api, root, ui } = useFrame();
   const page = useRef(root.firstElementChild); // gone when somebody went to another page
   // Not after the form was closed, also when there is a new one by then.
@@ -22,7 +34,7 @@ export function QuickPush({ to, repo, draft, onDraft, onClose }: { to: string; r
     if (!body) return change({ error: 'Message body is required.', receipt: '', warning: '' });
     change({ sending: true, error: '', receipt: '', warning: '' });
     try {
-      const res = await api.post('/api/messages', { from_agent_id: 'owner', to_agent_id: to, priority: draft.priority, repo, task_ref: draft.task_ref.trim(), subject: draft.subject.trim(), body });
+      const res = await api.post('/api/messages', { from_agent_id: 'owner', to_agent_id: to, priority: draft.priority, repo: draft.repo, task_ref: draft.task_ref.trim(), subject: draft.subject.trim(), body });
       if (!page.current!.isConnected) return;
       const live = res?.delivery_mode === 'live_push' || Number(res?.pushed_live_count || 0) > 0 || Boolean(res?.delivered_live);
       const receipt = `Delivered to ${to} via ${live ? 'live push' : 'inbox queued'}${res?.id ? ` (${res.id})` : ''}`;
