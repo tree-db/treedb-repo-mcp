@@ -59,7 +59,10 @@ func waitForQueueDepthZero(t *testing.T, q *IngestQueue, timeout time.Duration) 
 	for {
 		st := q.Stats()
 		if st.QueueDepth == 0 {
-			return st
+			// Stats loads outcome counters before QueueDepth; re-read once
+			// zero depth is observed so final counters published before the
+			// depth decrement are guaranteed visible.
+			return q.Stats()
 		}
 		if !time.Now().Before(deadline) {
 			t.Fatalf("timed out waiting for QueueDepth == 0; stats=%+v", st)
@@ -149,11 +152,14 @@ func TestIngestQueue_RetriesTransientWriteSemContention(t *testing.T) {
 			logCalls.Add(1)
 		},
 	})
-	q.onRetryBackoffWait = func(time.Duration) {
+	q.retryBackoffTimer = func(time.Duration) (<-chan time.Time, func()) {
 		releaseWrite()
 		retryOnce.Do(func() {
 			close(retryEntered)
 		})
+		ch := make(chan time.Time)
+		close(ch)
+		return ch, nil
 	}
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -402,7 +408,14 @@ func TestIngestQueue_ShutdownWakesDuringRetryBackoffSleep(t *testing.T) {
 	defer ts.Close()
 
 	enteredBackoff := make(chan time.Duration, 1)
+	timerCh := make(chan time.Time)
 	var enteredOnce sync.Once
+	var closeTimerOnce sync.Once
+	closeTimer := func() {
+		closeTimerOnce.Do(func() {
+			close(timerCh)
+		})
+	}
 	q := NewIngestQueue(ts, IngestQueueOptions{
 		Capacity:      8,
 		BatchSize:     1,
@@ -411,12 +424,17 @@ func TestIngestQueue_ShutdownWakesDuringRetryBackoffSleep(t *testing.T) {
 		MaxRetries:    3,
 		RetryBackoff:  5 * time.Second,
 	})
-	q.onRetryBackoffWait = func(delay time.Duration) {
+	q.retryBackoffTimer = func(delay time.Duration) (<-chan time.Time, func()) {
 		enteredOnce.Do(func() {
 			enteredBackoff <- delay
 		})
+		// Keep timerCh unreadable until after Shutdown returns so only the
+		// shuttingDown select arm can wake the worker.
+		return timerCh, nil
 	}
 	defer func() {
+		// Unblock worker before final Shutdown wait if the test exits early.
+		closeTimer()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = q.Shutdown(ctx)
@@ -438,16 +456,13 @@ func TestIngestQueue_ShutdownWakesDuringRetryBackoffSleep(t *testing.T) {
 	}
 
 	// Graceful Shutdown (without Abort) must wake the worker via shuttingDown
-	// before the effective backoff expires and without starting a retry.
-	shutStart := time.Now()
+	// even though timerCh never fires.
 	shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := q.Shutdown(shutCtx); err != nil {
-		t.Fatalf("Shutdown: %v", err)
+		t.Fatalf("Shutdown did not wake worker from retry backoff: %v", err)
 	}
-	if elapsed := time.Since(shutStart); elapsed >= effectiveBackoff-200*time.Millisecond {
-		t.Fatalf("Shutdown took %v during %v retry backoff; expected prompt wakeup via shuttingDown", elapsed, effectiveBackoff)
-	}
+	closeTimer()
 	st := q.Stats()
 	if st.RetriedSpans != 0 || st.FailedSpans != 1 || st.FlushedSpans != 0 || st.QueueDepth != 0 {
 		t.Fatalf("Stats after Shutdown in backoff = %+v, want Retried=0 Failed=1 Flushed=0 Depth=0", st)
