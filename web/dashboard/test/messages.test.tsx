@@ -325,15 +325,15 @@ test('a search that fails keeps the messages it chose from', async () => {
   expect([rows(), Boolean($('.error-state'))]).toEqual([[], true]);
 });
 
-test('the recipients of another project are not offered', async () => {
+test('messages and recipients of another project are not offered', async () => {
   const names = () => $$('.msg-rail-btn').map((b) => b.dataset.target);
-  await show(answer([], [agent('ann')]), { repo: 'org/one' });
-  await show(answer([], null));
-  expect(names()).toEqual(['*', 'ann']);
+  await show(answer([message('a')], [agent('ann')]), { repo: 'org/one' });
+  await show(answer('busy', null));
+  expect([names(), rows()]).toEqual([['*', 'ann'], ['a']]);
   const next = later();
   api.batch.mockReturnValueOnce(next.promise);
   const refreshed = page.refresh(at({ repo: 'org/two' }));
-  expect(names()).toEqual(['*']);
+  expect([names(), rows(), $('.msg-inline-error'), Boolean($('.skeleton-stack'))]).toEqual([['*'], [], null, true]);
   next.done(answer([], null));
   await refreshed;
   expect(names()).toEqual(['*']);
