@@ -86,6 +86,35 @@ test('runs that cannot be read are said to be missing, and are asked for again',
   expect(asked('/api/runs').length).toBe(2);
 });
 
+test('runs are read also when the agents cannot be refreshed', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  await show(live(agent('ann')));
+  vi.setSystemTime(Date.now() + 31_000);
+  await show({ '/api/agents?view=now': new Error('down') });
+  expect([cards(), asked('/api/runs').length]).toEqual([['ann'], 2]);
+});
+
+test('a card stays while somebody writes in it, also when it no longer matches the filter', async () => {
+  const quiet = { key: 'session:s-ann', session_id: 'S-ann', quiet: true, last_activity_at: NOW - 1200 };
+  const message = (id: string) => $$(`[data-agent-id="${id}"] button`).find((b) => b.textContent === 'Message')!;
+  vi.useFakeTimers({ toFake: ['Date'] });
+  await show({ ...live(agent('ann'), agent('bob', { status: 'blocked' }), agent('cat', { status: 'blocked' })), '/api/runs': { runs: [quiet], sources: [] } });
+  await press(button('Needs attention (3)'));
+  await press(message('ann'));
+  const body = $('[name="body"]');
+  body.focus();
+  await type(body, 'half a sen');
+  vi.setSystemTime(Date.now() + 31_000);
+  await show({ ...live(agent('ann'), agent('bob'), agent('cat', { status: 'blocked' })), '/api/runs': NO_RUNS });
+  expect([cards().sort(), document.activeElement === body]).toEqual([['ann', 'cat'], true]);
+  await press(button('Cancel'));
+  expect(cards()).toEqual(['cat']);
+
+  await press(message('cat'));
+  await press(button('Working (2)')); // another filter is a choice to see other cards
+  expect(cards()).toEqual(['ann', 'bob']);
+});
+
 test('a search and a filter only choose from what is there', async () => {
   await show(live(agent('ann'), agent('bob', { status: 'blocked' }), agent('kid', { parent_agent_id: 'ann' })));
   expect(texts('.agents-status-filters button')).toEqual(['All active (2)', 'Needs attention (1)', 'Working (1)', 'Blocked (1)']);

@@ -10,6 +10,7 @@ import { newDraft, QuickPush, useDrafts } from './push';
 import { Connect, Inactive } from './drawers';
 
 interface Node { agent: Agent; children: Agent[] }
+const keyOf = (agent: Agent): string => agent.agent_id || agent.session_id || headlineForAgent(agent);
 
 // The runs of the last day: what the cards say about time, errors, cost and pull requests. Reads a
 // day of traces, so it comes after the cards and not on every refresh. The next refresh does not
@@ -20,7 +21,7 @@ function useRuns(part?: Part<Agent[]>): RunsOfDay {
   const at = useRef(0);
   const reading = useRef<AbortController | null>(null);
   useEffect(() => {
-    if (part?.error || !part?.data?.length || reading.current || Date.now() - at.current < RUNS_EVERY_MS) return;
+    if (!part?.data?.length || reading.current || Date.now() - at.current < RUNS_EVERY_MS) return;
     const mine = reading.current = new AbortController();
     fetchRuns(api, mine.signal).then((data: unknown) => {
       if (mine.signal.aborted) return;
@@ -78,6 +79,8 @@ export function Fleet({ part }: { part?: Part<Agent[]> }) {
   const broadcast = writing === state.repo && broadcasts.get(state.repo);
   const toAll = useRef<HTMLButtonElement>(null);
 
+  const draftOf = (key: string) => `${state.repo} ${key}`; // the same agent can be in another project too
+
   const reasons = (node: Node) => attention(node.agent, runOf(node.agent, runs.index)).length > 0;
   const is: Record<string, (node: Node) => boolean> = {
     all: () => true,
@@ -88,8 +91,15 @@ export function Fleet({ part }: { part?: Part<Agent[]> }) {
   const tree: Node[] = buildAgentTree(part?.data || []);
   // The sort keeps the order of equal ones.
   tree.sort((a, b) => Number(reasons(b)) - Number(reasons(a)));
-  const visible = tree.filter(matches(filter)).filter((node) => [node.agent, ...node.children].some((a) => matchesAgentSearch(a, state.search)));
-  useLayoutEffect(() => { ui.setSearchSummary(visible.length, tree.length, 'agents'); });
+  // A card does not go away under somebody who writes in it, unless they choose another filter or search.
+  const choice = [state.repo, filter, state.search].join('\n');
+  const shown = useRef({ choice, keys: new Set<string>() });
+  const stays = (key: string) => shown.current.choice === choice && shown.current.keys.has(key) && drafts.has(draftOf(key));
+  const visible = tree.filter((node) => stays(keyOf(node.agent)) || (matches(filter)(node) && [node.agent, ...node.children].some((a) => matchesAgentSearch(a, state.search))));
+  useLayoutEffect(() => {
+    shown.current = { choice, keys: new Set(visible.map((node) => keyOf(node.agent))) };
+    ui.setSearchSummary(visible.length, tree.length, 'agents');
+  });
 
   const pills = [['all', 'All active'], ['attention', 'Needs attention'], ['working', 'Working'], ['blocked', 'Blocked'], ['waiting', 'Waiting'], ['followups', 'Has follow-ups'], ['idle', 'Idle / connected']]
     .map(([id, label]) => ({ id, label, count: tree.filter(matches(id)).length }))
@@ -116,8 +126,7 @@ export function Fleet({ part }: { part?: Part<Agent[]> }) {
             )}
             <div className="agents-card-list">
               {visible.map(({ agent, children }) => {
-                const key: string = agent.agent_id || agent.session_id || headlineForAgent(agent);
-                const draft = `${state.repo} ${key}`; // the same agent can be in another project too
+                const key = keyOf(agent);
                 return (
                   <Card
                     key={key}
@@ -128,8 +137,8 @@ export function Fleet({ part }: { part?: Part<Agent[]> }) {
                     onOpen={() => setDetails(toggled(details, key))}
                     helpersOpen={helpers.has(key)}
                     onHelpers={() => setHelpers(toggled(helpers, key))}
-                    draft={drafts.get(draft)}
-                    onDraft={onDraft(draft)}
+                    draft={drafts.get(draftOf(key))}
+                    onDraft={onDraft(draftOf(key))}
                   />
                 );
               })}
