@@ -327,8 +327,8 @@ func (o *LlamaPageOCR) withEndpoint(ctx context.Context, fn func(baseURL string)
 }
 
 // isBlankPNG reports whether the image has one brightness apart from a few specks
-// (about 50 pixels on a page at 150 dpi, less than a page number has). In doubt
-// it is not blank.
+// (21 pixels on an A4 page at 150 dpi; a single small digit has about 30). In
+// doubt it is not blank.
 func isBlankPNG(raw []byte) bool {
 	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
 	if err != nil || int64(cfg.Width)*int64(cfg.Height) > 64<<20 {
@@ -361,7 +361,7 @@ func isBlankPNG(raw []byte) bool {
 			other += n
 		}
 	}
-	return other <= b.Dx()*b.Dy()/40000
+	return other <= b.Dx()*b.Dy()/100000
 }
 
 // encodeRequest builds the chat request. The normal request is deterministic;

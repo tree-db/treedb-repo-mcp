@@ -147,10 +147,10 @@ func TestLlamaPageOCRRequestPayloadDecodeTimeoutAndLazyZeroWake(t *testing.T) {
 		alpha uint8
 		blank bool
 	}{
-		"white":            {0, 255, true},
-		"specks":           {40, 255, true},
-		"page number only": {120, 255, false},
-		"transparent":      {0, 0, false},
+		"white":           {0, 255, true},
+		"specks":          {15, 255, true},
+		"one small digit": {30, 255, false},
+		"transparent":     {0, 0, false},
 	} {
 		img := image.NewNRGBA(image.Rect(0, 0, 1240, 1753))
 		for i := range img.Pix {

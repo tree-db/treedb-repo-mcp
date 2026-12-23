@@ -119,7 +119,7 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.pdfOCRCmd, "pdf-ocr-cmd", "", "External CLI OCR harness command template (use {image} placeholder or omit to pass PNG as final arg)")
 	fs.IntVar(&f.pdfOCRConcurrency, "pdf-ocr-concurrency", config.DefaultPDFOCRConcurrency, "Maximum concurrent OCR page requests per PDF")
 	fs.IntVar(&f.pdfOCRMaxPages, "pdf-ocr-max-pages", config.DefaultPDFOCRMaxPages, "Maximum pages OCR'd per PDF document")
-	fs.DurationVar(&f.pdfOCRTimeout, "pdf-ocr-timeout", config.DefaultPDFOCRTimeout, "Time limit of one attempt to read a page with OCR (a page that runs into it is tried once more)")
+	fs.DurationVar(&f.pdfOCRTimeout, "pdf-ocr-timeout", config.DefaultPDFOCRTimeout, "Time limit of one attempt to read a page with OCR (the built-in model tries such a page once more)")
 	fs.IntVar(&f.pdfMaxPages, "pdf-max-pages", config.DefaultPDFMaxPages, "Maximum PDF pages extracted per document")
 	fs.IntVar(&f.pdfChunkSize, "pdf-chunk-size", config.DefaultPDFChunkSizeRunes, "Target PDF chunk size in runes")
 	fs.IntVar(&f.pdfChunkOverlap, "pdf-chunk-overlap", config.DefaultPDFChunkOverlapRunes, "PDF chunk overlap in runes")
