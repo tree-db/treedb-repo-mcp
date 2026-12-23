@@ -19,7 +19,8 @@ const data = (name: string, value?: string) => $<HTMLButtonElement>(value === un
 const press = async (node: HTMLElement) => { clock += 1000; node.click(); await tick(); };
 const choose = async (node: HTMLElement, value: string) => { (node as HTMLSelectElement).value = value; node.dispatchEvent(new Event('change', { bubbles: true })); await tick(); };
 const write = (node: HTMLElement, text: string) => { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value')!.set!.call(node, text); node.dispatchEvent(new Event('input', { bubbles: true })); };
-const submit = async (css: string) => { $(css).dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); await tick(); };
+// As Enter in a field does it: the browser presses the button that sends the form.
+const submit = async (css: string) => { clock += 1000; $(`${css} [type=submit]`).click(); await tick(); };
 const action = (name: string) => data('kb-action', name);
 
 test('each tab asks only for its own list, and keeps it while the other one is open', async () => {
@@ -226,8 +227,10 @@ test('a refresh that fails keeps the rows, but rows of another filter are not sh
     at({ search: `other${subview}` });
     await page.refresh(t.frame);
     expect([$(`${css} .error-detail`).textContent, $(css).textContent!.includes(text)]).toEqual([subview ? 'Failed to load activity log' : 'Failed to load knowledge base', false]);
+    expect(ui.setSearchSummary.mock.calls.at(-1)).toEqual([0, null]);
     await press(button('Retry'));
     expect($(css).textContent).toContain(text);
+    expect(ui.setSearchSummary.mock.calls.at(-1)!.slice(0, 2)).toEqual([1, 1]);
   }
 });
 
@@ -246,6 +249,8 @@ test('more rows on demand, and a note when the server has more', async () => {
   expect($$('#memoryPanel tbody tr').length).toBe(50);
   await choose(data('kb-filter', 'kind'), 'gotcha');
   expect([$$('#memoryPanel tbody tr').length, $$('#memoryPanel .pagination-bar').length]).toEqual([25, 1]);
+  await choose(data('kb-filter', 'kind'), '');
+  expect($$('#memoryPanel tbody tr').length).toBe(25);
   await showLog(...many(40, entry));
   expect($$('#turnsSection tbody tr').length).toBe(30);
   await press($('#turnsSection .pagination-bar button'));
@@ -289,4 +294,65 @@ test('a key that is held down saves only once', async () => {
   const held = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true });
   button('Save Knowledge').dispatchEvent(held);
   expect(held.defaultPrevented).toBe(true);
+});
+
+test('what is open or typed in a row comes back with the row, and not after the page was left', async () => {
+  const all = answer(memory('a', { stale_code_warning: true }), memory('b'));
+  await show(all);
+  await press(data('kb-expand', 'a'));
+  await press(data('kb-invalidate', 'a'));
+  write(data('kb-invalidate-reason', 'a'), 'wrong');
+  const drift = $<HTMLDetailsElement>('.kb-drift');
+  drift.open = true;
+  drift.dispatchEvent(new Event('toggle'));
+  await tick();
+  await show(answer(memory('b')));
+  expect([$('.kb-invalidate-form'), $('.kb-full-body')]).toEqual([null, null]);
+  all.memories.push(memory('c', { stale_code_warning: true })); // a new row starts closed
+  await show(all);
+  const seen = () => [$$('.kb-invalidate-input').map((node) => (node as HTMLInputElement).value).join(), $$('.kb-full-body').length, $$('.kb-drift').filter((node) => (node as HTMLDetailsElement).open).length];
+  expect(seen()).toEqual(['wrong', 1, 1]);
+  const slow = later();
+  api.post.mockReturnValueOnce(slow.promise);
+  await submit('.kb-invalidate-form');
+  await show(answer(memory('b')));
+  slow.done({});
+  await tick();
+  await show(all);
+  expect(seen()).toEqual(['', 1, 1]);
+  await showLog(entry('x', { files_touched: ['a.go'] }));
+  await press(data('log-files', 'x'));
+  await showLog();
+  await showLog(entry('x', { files_touched: ['a.go'] }));
+  expect($$('.log-files-chips').length).toBe(1);
+  api.get.mockRejectedValueOnce(new Error('down'));
+  at({ search: 'word' });
+  await page.refresh(t.frame);
+  at({ subview: '', search: '' });
+  await show(all);
+  expect([seen(), ui.setSearchSummary.mock.calls.at(-1)]).toEqual([['', 1, 1], [3, 3, 'memories']]);
+  page.unmount();
+  page.mount(t.frame);
+  await show(all);
+  expect(seen()).toEqual(['', 0, 0]);
+});
+
+test('an impatient second press does nothing', async () => {
+  await show(answer(memory('a'), memory('b')));
+  const click = async (node: HTMLElement, detail: number) => { node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail, clientX: 500, clientY: 300 })); await tick(); };
+  clock += 1000;
+  await click(action('consolidate-live'), 0);
+  await click(action('consolidate-live'), 0);
+  expect(api.post).toHaveBeenCalledTimes(1);
+  await press(data('kb-invalidate', 'a'));
+  await press(data('kb-invalidate', 'b'));
+  await click(data('kb-invalidate-confirm', 'b'), 2); // the second half of a double click
+  expect(api.post).toHaveBeenCalledTimes(1);
+  await click(data('kb-invalidate-confirm', 'a'), 1);
+  await click(data('kb-verify', 'b'), 1); // it is where the one before was
+  await click(data('kb-invalidate-confirm', 'b'), 1);
+  expect(api.post.mock.calls.slice(1).map((c) => [c[0], c[1].id])).toEqual([['/api/memories/invalidate', 'a']]);
+  clock += 1000;
+  await click(data('kb-verify', 'b'), 1);
+  expect(api.post).toHaveBeenCalledTimes(3);
 });

@@ -1,9 +1,10 @@
 // What agents did: their checkpoints, handoffs and leases, newest first.
 import { fmtLocalTime, relTime } from '@app/components.js';
 import { logStatusTone, logTypeBadgeClass } from '@app/views/knowledge-rules.js';
-import { useLayoutEffect, useState } from 'react';
+import { useLayoutEffect } from 'react';
 import { useFrame } from '../../shared/page';
 import { EmptyState, namesOf, RefLink, ShowMore, StatusDot, TableArea } from '../../shared/parts';
+import { useKept } from './kept';
 import { Chips } from './memories';
 
 export interface Entry {
@@ -23,8 +24,8 @@ export interface Entry {
 }
 export interface Log { entries?: Entry[]; counts?: { total?: number; checkpoint?: number; handoff?: number; lease?: number; embed?: number } }
 
-function Row({ entry }: { entry: Entry }) {
-  const [open, setOpen] = useState(false);
+function Row({ name, entry }: { name: string; entry: Entry }) {
+  const [open, setOpen] = useKept(`files ${name}`, false);
   const { repo, branch, task_ref: task = '', files_touched: files } = entry;
   const id = entry.id || '';
   const at = entry.created_at || entry.created_at_iso;
@@ -84,7 +85,7 @@ export function EntryTable({ entries, limit, onMore, active }: { entries: Entry[
       <TableArea label="Activity log">
         <table className="data-table log-table">
           <thead><tr>{COLUMNS.map(([id, name]) => <th key={id} scope="col" className={`log-col-${id}`}>{name}</th>)}</tr></thead>
-          <tbody>{rows.map((entry, i) => <Row key={names[i]} entry={entry} />)}</tbody>
+          <tbody>{rows.map((entry, i) => <Row key={names[i]} name={names[i]} entry={entry} />)}</tbody>
         </table>
       </TableArea>
       <ShowMore shown={rows.length} total={entries.length} onMore={onMore} />

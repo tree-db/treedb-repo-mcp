@@ -555,6 +555,7 @@ test('an impatient second click does not press the button of the next row', asyn
   await click(0, 503, 302); // the row is gone, but not everything is read again
   slow.done(null);
   await tick();
+  Object.defineProperty(window, 'scrollY', { value: 50, configurable: true }); // a message above has moved the page
   await click(0, 503, 302);
   expect(api.post).toHaveBeenCalledTimes(1);
   await click(1, 500, 340);

@@ -1,10 +1,11 @@
 // What agents have learned about a project, whether that is confirmed, and whether the code it is about has changed.
 import { fmtLocalTime, relTime } from '@app/components.js';
 import { memoryTotal, previewText, verificationTone } from '@app/views/knowledge-rules.js';
-import { type FormEvent, type ReactNode, useLayoutEffect, useState } from 'react';
+import { type FormEvent, type ReactNode, useLayoutEffect } from 'react';
 import { ActButton, useActs } from '../../shared/act';
 import { useFrame } from '../../shared/page';
 import { EmptyState, namesOf, RefLink, ShowMore, StatusDot, TableArea } from '../../shared/parts';
+import { useKept } from './kept';
 
 export interface Memory {
   id?: string;
@@ -63,10 +64,11 @@ function Details({ memory: m, repo }: { memory: Memory; repo: string }) {
 }
 
 // One quiet line when the code that a memory is about has changed. It opens to the reason and the files.
-function Drift({ memory: m, id }: { memory: Memory; id: string }) {
+function Drift({ about, memory: m, id }: { about: string; memory: Memory; id: string }) {
+  const [open, setOpen] = useKept(`drift ${about}`, false);
   const changed = m.changed_paths || [];
   return (
-    <details className="kb-drift">
+    <details className="kb-drift" open={open} onToggle={(ev) => setOpen(ev.currentTarget.open)}>
       <summary data-drift={id}>{`Linked code changed${changed.length ? ` (${changed.length} file${changed.length === 1 ? '' : 's'})` : ''}`}</summary>
       {m.stale_code_reason && <div className="kb-drift-reason">{m.stale_code_reason}</div>}
       {changed.length > 0 && <Chips items={changed} />}
@@ -75,8 +77,8 @@ function Drift({ memory: m, id }: { memory: Memory; id: string }) {
 }
 
 function Actions({ about, memory: m, confirmed }: { about: string; memory: Memory; confirmed: boolean }) {
-  const { act, busy } = useActs();
-  const [reason, setReason] = useState<string | null>(null); // while somebody writes why the memory is wrong
+  const { act } = useActs();
+  const [reason, setReason] = useKept<string | null>(`reason ${about}`, null); // while somebody writes why the memory is wrong
   const id = m.id || '';
   const which = { repo: m.repo || 'global', id };
   const invalidate = (ev: FormEvent) => {
@@ -100,7 +102,7 @@ function Actions({ about, memory: m, confirmed }: { about: string; memory: Memor
       {reason !== null && (
         <form className="kb-invalidate-form" onSubmit={invalidate}>
           <input type="text" className="kb-invalidate-input" placeholder="Reason (optional)" aria-label={`Invalidation reason for ${m.title || id}`} data-kb-invalidate-reason={id} value={reason} onChange={(ev) => setReason(ev.target.value)} />
-          <button type="submit" className="btn btn-danger btn-sm" data-kb-invalidate-confirm={id} aria-disabled={busy.has(about) || undefined}>Confirm</button>
+          <ActButton about={about} type="submit" look="danger" data-kb-invalidate-confirm={id}>Confirm</ActButton>
         </form>
       )}
     </td>
@@ -108,7 +110,7 @@ function Actions({ about, memory: m, confirmed }: { about: string; memory: Memor
 }
 
 function Row({ about, memory: m }: { about: string; memory: Memory }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useKept(`details ${about}`, false);
   const id = m.id || '';
   const repo = m.repo || 'global';
   const status = m.verification_status || 'unverified';
@@ -122,7 +124,7 @@ function Row({ about, memory: m }: { about: string; memory: Memory }) {
           <button type="button" className="btn btn-ghost btn-sm kb-expand-btn" data-kb-expand={id} aria-expanded={open} onClick={() => setOpen(!open)}>{open ? 'Hide' : 'Details'}</button>
         </div>
         {!open && m.body && <p className="kb-body-preview muted">{previewText(m.body)}</p>}
-        {m.stale_code_warning && <Drift memory={m} id={id} />}
+        {m.stale_code_warning && <Drift about={about} memory={m} id={id} />}
         {open && <Details memory={m} repo={repo} />}
       </td>
       <td className="kb-col-scope">

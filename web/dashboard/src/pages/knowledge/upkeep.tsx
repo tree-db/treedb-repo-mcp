@@ -2,7 +2,7 @@
 import { VALID_KINDS } from '@app/views/knowledge-rules.js';
 import { fmtDur } from '@app/components.js';
 import { type FormEvent, useRef, useState } from 'react';
-import { useActs, useHere } from '../../shared/act';
+import { ActButton, useActs, useHere } from '../../shared/act';
 import { useFrame } from '../../shared/page';
 import { namesOf } from '../../shared/parts';
 
@@ -79,36 +79,19 @@ interface Report {
 }
 export type Outcome = { error: string } | { error?: undefined; dry: boolean; repo: string; report: Report };
 
-// Merges duplicates and lets old memories fade; "dry" only tells what would be done.
-export function useConsolidate(repo: string) {
-  const { api, ui } = useFrame();
-  const { again } = useActs();
-  const here = useHere();
-  const running = useRef(false);
-  const [busy, setBusy] = useState(false);
-  const [outcome, setOutcome] = useState<Outcome | null>(null);
-  const consolidate = async (dry: boolean) => {
-    if (running.current) return;
-    running.current = true;
-    setBusy(true);
-    try {
-      const report = await api.post('/api/memories/consolidate', { repo, dry_run: dry });
-      if (!here.current) return;
-      setOutcome({ dry, repo, report: report || {} });
-      if (dry) return;
-      ui.emitToast('Consolidation complete', 'ok');
-      await again();
-    } catch (err) {
-      if (!here.current) return;
-      const error = (err as Error)?.message || 'Consolidation failed';
-      setOutcome({ error });
-      ui.emitToast(error, 'danger');
-    } finally {
-      running.current = false;
-      setBusy(false);
-    }
-  };
-  return { consolidate, busy, outcome, dismiss: () => setOutcome(null) };
+// Merges duplicates and lets old memories fade. The first button only tells what would be done.
+export function ConsolidateButtons({ repo, onOutcome }: { repo: string; onOutcome: (outcome: Outcome) => void }) {
+  const { act } = useActs();
+  const consolidate = (dry: boolean) => void act({
+    about: 'consolidate', path: '/api/memories/consolidate', body: { repo, dry_run: dry }, done: dry ? undefined : 'Consolidation complete', failed: 'Consolidation failed',
+    after: (report) => onOutcome({ dry, repo, report: report || {} }), onError: (error) => onOutcome({ error }), changes: !dry,
+  });
+  return (
+    <>
+      <ActButton about="consolidate" data-kb-action="consolidate-dry" onPress={() => consolidate(true)}>Dry-Run Consolidate</ActButton>
+      <ActButton about="consolidate" data-kb-action="consolidate-live" onPress={() => consolidate(false)}>Consolidate</ActButton>
+    </>
+  );
 }
 
 export function OutcomeBanner({ outcome, onDismiss }: { outcome: Outcome | null; onDismiss: () => void }) {

@@ -2,13 +2,14 @@
 import {
   buildActivityLogURL, buildMemoriesURL, getRepoNames, isStandaloneMode, KB_PAGE_SIZE, LOG_PAGE_SIZE, LOG_STATUSES, LOG_TYPES_FULL, VALID_KINDS, VALID_TIERS, VALID_VERIFICATIONS,
 } from '@app/views/knowledge-rules.js';
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useLayoutEffect, useState } from 'react';
 import { ActsProvider, onlyOnce, useNewActs } from '../shared/act';
 import { definePage, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';
 import { ErrorState, Skeleton, TextFilter } from '../shared/parts';
 import { Counts, EntryTable, type Log } from './knowledge/entries';
+import { KeepRows } from './knowledge/kept';
 import { type Memories, MemoryTable, Totals } from './knowledge/memories';
-import { AddForm, Options, OutcomeBanner, Projects, useConsolidate } from './knowledge/upkeep';
+import { AddForm, ConsolidateButtons, Options, type Outcome, OutcomeBanner, Projects } from './knowledge/upkeep';
 
 type Tab = 'kb' | 'log';
 interface Part<D> { path: string; data: D | null; error: string } // the data is null when it could not be read
@@ -56,8 +57,8 @@ async function load(frame: Frame, { signal, shown }: Loading<Answers>): Promise<
 // How many rows are shown. It starts again when something else is asked for.
 function useLimit(path: string, size: number): [number, () => void] {
   const [{ of, limit }, set] = useState({ of: path, limit: size });
-  const shown = of === path ? limit : size;
-  return [shown, () => set({ of: path, limit: shown + size })];
+  if (of !== path) set({ of: path, limit: size }); // React draws again at once
+  return [limit, () => set({ of: path, limit: limit + size })];
 }
 
 function ErrorBanner({ children, ...rest }: { children: string }) {
@@ -70,7 +71,10 @@ function ErrorBanner({ children, ...rest }: { children: string }) {
   );
 }
 
-function Body<D>({ part, children }: { part?: Part<D>; children: (data: D) => ReactNode }) {
+function Body<D>({ part, active, children }: { part?: Part<D>; active: boolean; children: (data: D) => ReactNode }) {
+  const { ui } = useFrame();
+  const failed = active && Boolean(part && !part.data);
+  useLayoutEffect(() => { if (failed) ui.setSearchSummary(0, null); }); // not the number of the answer before
   if (part?.data) return children(part.data);
   return part ? <ErrorState message={part.error} retry={again} /> : <Skeleton rows={5} />;
 }
@@ -80,7 +84,7 @@ function KnowledgeBase({ part, active }: { part?: Part<Memories>; active: boolea
   const projects = getRepoNames(state.overview);
   const [adding, setAdding] = useState(false);
   const [target, setTarget] = useState(kb.repo || 'global');
-  const { consolidate, busy, outcome, dismiss } = useConsolidate(kb.repo || 'global');
+  const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [limit, more] = useLimit(PATH.kb(now), KB_PAGE_SIZE);
   const change = (patch: Partial<typeof NO_KB>) => { kb = { ...kb, ...patch }; again(); };
   const toggleForm = () => {
@@ -95,12 +99,11 @@ function KnowledgeBase({ part, active }: { part?: Part<Memories>; active: boolea
         <div className="kb-head-title"><h2 className="panel-title">Knowledge Base & Drift Explorer</h2><Totals summary={part?.data?.summary} /></div>
         <div className="kb-head-actions">
           <button type="button" className="btn btn-primary btn-sm" data-kb-action="toggle-add" onClick={toggleForm}>+ Add Knowledge</button>
-          <button type="button" className="btn btn-ghost btn-sm" data-kb-action="consolidate-dry" aria-disabled={busy || undefined} onClick={() => void consolidate(true)}>Dry-Run Consolidate</button>
-          <button type="button" className="btn btn-ghost btn-sm" data-kb-action="consolidate-live" aria-disabled={busy || undefined} onClick={() => void consolidate(false)}>Consolidate</button>
+          <ConsolidateButtons repo={kb.repo || 'global'} onOutcome={setOutcome} />
         </div>
       </div>
       <AddForm open={adding} repo={target} onRepo={setTarget} projects={projects} onClose={() => setAdding(false)} />
-      <OutcomeBanner outcome={outcome} onDismiss={dismiss} />
+      <OutcomeBanner outcome={outcome} onDismiss={() => setOutcome(null)} />
       <ErrorBanner data-kb-error-banner="true">{part?.data ? part.error : ''}</ErrorBanner>
       <div className="filter-strip kb-filters">
         <select aria-label="Knowledge scope" data-kb-filter="repo" value={kb.repo} onChange={(ev) => change({ repo: ev.target.value })}>
@@ -116,7 +119,7 @@ function KnowledgeBase({ part, active }: { part?: Part<Memories>; active: boolea
         <button type="button" className="filter-pill" data-kb-filter="stale" aria-pressed={kb.staleOnly} onClick={() => change({ staleOnly: !kb.staleOnly })}>Linked code changed</button>
       </div>
       <div className="kb-body">
-        <Body part={part}>{(data) => <MemoryTable data={data} filtered={filtered} limit={limit} onMore={more} active={active} />}</Body>
+        <Body part={part} active={active}>{(data) => <MemoryTable data={data} filtered={filtered} limit={limit} onMore={more} active={active} />}</Body>
       </div>
     </section>
   );
@@ -142,7 +145,7 @@ function ActivityLog({ part, active }: { part?: Part<Log>; active: boolean }) {
         <TextFilter className="log-agent-input" placeholder="Filter by agent…" aria-label="Filter by agent" data-log-filter="agent" value={log.agent} onDone={(agent) => change({ agent })} />
       </div>
       <div className="log-body">
-        <Body part={part}>{(data) => <EntryTable entries={data.entries || []} limit={limit} onMore={more} active={active} />}</Body>
+        <Body part={part} active={active}>{(data) => <EntryTable entries={data.entries || []} limit={limit} onMore={more} active={active} />}</Body>
       </div>
     </section>
   );
@@ -162,8 +165,10 @@ function KnowledgePage({ loaded }: PageProps<Answers>) {
             <button key={id} type="button" className="subtab-btn" role="tab" data-subtab={id} aria-selected={tab === id} aria-controls={panel} onClick={() => { if (tab !== id) frame.ui.setSubview(id); }}>{name}</button>
           ))}
         </div>
-        <KnowledgeBase part={loaded?.data.kb} active={tab === 'kb'} />
-        <ActivityLog part={loaded?.data.log} active={tab === 'log'} />
+        <KeepRows>
+          <KnowledgeBase part={loaded?.data.kb} active={tab === 'kb'} />
+          <ActivityLog part={loaded?.data.log} active={tab === 'log'} />
+        </KeepRows>
       </div>
     </ActsProvider>
   );
