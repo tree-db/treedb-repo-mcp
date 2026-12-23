@@ -250,6 +250,45 @@ test('a form that was opened while the other one is sent stays open', async () =
   }
 });
 
+test('an option that was changed while a form is sent stays', async () => {
+  const sending = async (form: string, change: () => void) => {
+    const slow = later();
+    api.post.mockReturnValueOnce(slow.promise);
+    await submit(form);
+    change();
+    slow.done({});
+    await tick();
+  };
+  await show();
+  await press(act('toggle-add-repo'));
+  write('#newRepoSlug', 'org/new');
+  await sending('#addRepoForm', () => $('#newRepoPin').click());
+  expect([valueOf('#newRepoSlug'), $<HTMLInputElement>('#newRepoPin').checked, $('#addRepoForm').hidden]).toEqual(['org/new', true, false]);
+  await show({ items: [] }, { ...REVIEWS, repo: 'org/a' });
+  await press(act('toggle-trigger-review'));
+  write('#triggerReviewPR', '7');
+  await sending('#triggerReviewForm', () => write('#triggerReviewMode', 'shadow'));
+  expect([valueOf('#triggerReviewPR'), valueOf('#triggerReviewMode')]).toEqual(['7', 'shadow']);
+});
+
+test('what was done stays done when the numbers around the page cannot be read', async () => {
+  const lost: unknown[] = [];
+  const note = (reason: unknown) => lost.push(reason);
+  process.on('unhandledRejection', note);
+  let asked = 0; // not a mock, which would handle the error itself
+  t.frame = { ...t.frame, ui: { ...t.frame.ui, refreshOverview: async () => { asked += 1; throw new Error('gone'); } } } as typeof t.frame;
+  await show();
+  await press(act('toggle-add-repo'));
+  write('#newRepoSlug', 'org/new');
+  await submit('#addRepoForm');
+  expect(said()).toEqual(['Added org/new']);
+  await press(act('remove-repo', 'org/a'));
+  await press(act('confirm-remove'));
+  await tick();
+  process.off('unhandledRejection', note);
+  expect([said(), asked, lost]).toEqual([['Removed org/a'], 2, []]);
+});
+
 test('a key that is held in a field sends a form once', async () => {
   await show();
   await press(act('toggle-add-repo'));

@@ -187,7 +187,7 @@ export function ReviewPanel({ data, active, admin, slug, filter, onFilter }: { d
     if (target.current!.value === offered.current && !pr.value) target.current!.value = slug;
     offered.current = slug;
   }, [slug]); // what somebody has typed stays
-  const run = (text: (field: string) => string, form: HTMLFormElement) => {
+  const run = (text: (field: string) => string, form: HTMLFormElement, unchanged: () => boolean) => {
     const [repo, mode, pr] = [text('triggerReviewRepo'), text('triggerReviewMode'), Number(text('triggerReviewPR'))];
     if (!repo || !Number.isInteger(pr) || pr <= 0) return setSaid({ tone: 'danger', text: 'Enter a valid owner/repo and positive PR number.' });
     void act({
@@ -198,7 +198,7 @@ export function ReviewPanel({ data, active, admin, slug, filter, onFilter }: { d
         const done = status === 'already_queued' ? `Review already queued for ${what}.` : `Review queued (${status}) for ${what}.`;
         setSaid({ tone: 'ok', text: done });
         ui.emitToast(done, 'ok');
-        if (text('triggerReviewRepo') === repo && Number(text('triggerReviewPR')) === pr) form.reset(); // unless the next one is being typed
+        if (unchanged()) form.reset(); // unless the next one is being typed
       },
       onError: (reason) => setSaid({ tone: 'danger', text: reason }),
     });

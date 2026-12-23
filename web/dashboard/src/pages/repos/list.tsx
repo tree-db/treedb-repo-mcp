@@ -3,7 +3,7 @@ import { fmtBytes, relTime } from '@app/components.js';
 import { ADMIN_DISABLED_TIP, filterRepos, formatApiErr, healthTone, syncLabel } from '@app/views/repos-rules.js';
 import { type Dispatch, type SetStateAction, useLayoutEffect, useRef, useState } from 'react';
 import { ActButton, CancelButton, useActs } from '../../shared/act';
-import { useFrame } from '../../shared/page';
+import { type Frame, useFrame } from '../../shared/page';
 import { EmptyState, namesOf, TableArea } from '../../shared/parts';
 import { Feedback, type Said, SlideForm } from './forms';
 
@@ -31,6 +31,8 @@ interface Ocr { state?: string; model?: string; backend?: string; pid?: number; 
 export interface Repos { repos?: Repo[]; ocr_runtime?: Ocr; allow_repo_admin?: boolean }
 interface Removing { name: string; force: boolean; delete_data: boolean }
 
+// The numbers around the page. What was done stays done when they cannot be read; the frame reads them again soon.
+const renew = (ui: Frame['ui']) => void ui.refreshOverview().catch(() => {});
 const short = (sha?: string) => (sha || '').slice(0, 8);
 
 // The program that reads scanned documents. It sleeps until there is one.
@@ -63,7 +65,7 @@ function Row({ repo: r, admin, removing, onRemoving, onSaid }: { repo: Repo; adm
     const said = tell(`Removed ${name}`);
     void act({
       ...said, path: `/api/repos?repo=${encodeURIComponent(name)}&force=${force}&delete_data=${delete_data}`,
-      after: () => { said.after(); onRemoving((open) => (open?.name === name ? null : open)); void ui.refreshOverview(); },
+      after: () => { said.after(); onRemoving((open) => (open?.name === name ? null : open)); renew(ui); },
     });
   };
   const cancel = () => {
@@ -148,12 +150,12 @@ export function RepoPanel({ data, active, admin }: { data: Repos; active: boolea
   useLayoutEffect(() => { if (active) ui.setSearchSummary(repos.length, all.length, 'repos'); });
   const toggle = (which: string) => setForm(form === which ? '' : which);
   // Both forms: a draft stays when it does not work, or when something else was typed meanwhile.
-  const send = (about: string, sent: string, stillThere: () => boolean, clear: () => void, body: object, short: string, done: string) => void act({
+  const send = (about: string, sent: string, form: HTMLFormElement, unchanged: () => boolean, body: object, short: string, done: string) => void act({
     about, path: '/api/repos', body, done, failed: formatApiErr,
     after: () => {
       setSaid({ tone: 'ok', text: `${short} ${sent}` });
-      if (stillThere()) { clear(); setForm((open) => (open === about ? '' : open)); }
-      void ui.refreshOverview();
+      if (unchanged()) { form.reset(); setForm((open) => (open === about ? '' : open)); }
+      renew(ui);
     },
     onError: (text) => setSaid({ tone: 'danger', text }),
   });
@@ -173,10 +175,10 @@ export function RepoPanel({ data, active, admin }: { data: Repos; active: boolea
       </div>
       <SlideForm
         id="addRepoForm" about="add" open={form === 'add'} admin={admin} submit="Add Repo" onClose={() => setForm('')}
-        onSend={(text, element) => {
+        onSend={(text, element, unchanged) => {
           const slug = text('newRepoSlug');
           const pinned = (element.elements.namedItem('newRepoPin') as HTMLInputElement).checked;
-          if (slug) send('add', slug, () => text('newRepoSlug') === slug, () => element.reset(), { github_repo: slug, pinned, wait_lexical_sec: 15 }, 'Added', `Added repository ${slug}`);
+          if (slug) send('add', slug, element, unchanged, { github_repo: slug, pinned, wait_lexical_sec: 15 }, 'Added', `Added repository ${slug}`);
         }}
       >
         <span className="badge badge-info">GitHub Repo</span>
@@ -185,9 +187,9 @@ export function RepoPanel({ data, active, admin }: { data: Repos; active: boolea
       </SlideForm>
       <SlideForm
         id="mountLocalForm" about="mount" open={form === 'mount'} admin={admin} submit="Mount Folder" onClose={() => setForm('')}
-        onSend={(text, element) => {
+        onSend={(text, element, unchanged) => {
           const [path, name] = [text('mountLocalPath'), text('mountLocalName')];
-          if (path) send('mount', name || path, () => text('mountLocalPath') === path && text('mountLocalName') === name, () => element.reset(), { path, name, source_kind: 'corpus', index_pdfs: true, index_rich_docs: true, pdf_ocr: 'auto' }, 'Mounted local folder', `Mounted local corpus ${name || path}`);
+          if (path) send('mount', name || path, element, unchanged, { path, name, source_kind: 'corpus', index_pdfs: true, index_rich_docs: true, pdf_ocr: 'auto' }, 'Mounted local folder', `Mounted local corpus ${name || path}`);
         }}
         below={<p className="muted repos-form-hint">Loopback clients only (127.0.0.1 / ::1). Mounts with source_kind="corpus", index_pdfs=true, index_rich_docs=true, pdf_ocr="auto".</p>}
       >
