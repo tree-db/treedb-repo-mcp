@@ -1,6 +1,6 @@
 // The rules of the Runs page: what its address means, what it asks for, how it words the numbers and
 // what came out of a run. The cards of the Agents page use them too. The page itself is
-// web/dashboard/src/pages/runs.tsx; runs.js is the older one.
+// web/dashboard/src/pages/runs.tsx.
 
 import { cleanAgentTitle } from './agent-rules.js';
 import { costTitle, fmtCost } from './telemetry-format.js';

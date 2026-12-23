@@ -16,13 +16,9 @@ import {
   get,
   post,
 } from './api.js';
-import * as components from './components.js';
+import { clearAndAppend, copyToClipboard, el, errorState, fmtTokens, paletteIcon, relTime, skeletonRows } from './components.js';
 import { headerModel, pillDestination, showsFleetSummary } from './header-model.js';
 
-const { el, clearAndAppend, fmtTokens, relTime, copyToClipboard, paletteIcon } = components;
-
-// Pages made with React, built from web/dashboard. The others are in views/.
-const BUILT_VIEWS = new Set(['agents', 'compute', 'home', 'issues', 'knowledge', 'messages', 'repos', 'runs', 'settings', 'telemetry']);
 const loadedViewModules = new Map();
 const loadedViewCSS = new Set();
 
@@ -38,7 +34,7 @@ function loadViewCSS(viewId) {
 async function loadViewModule(viewId) {
   loadViewCSS(viewId);
   if (loadedViewModules.has(viewId)) return loadedViewModules.get(viewId);
-  const mod = await import(BUILT_VIEWS.has(viewId) ? `./built/${viewId}.js` : `./views/${viewId}.js`);
+  const mod = await import(`./built/${viewId}.js`); // from web/dashboard/src/pages
   const def = mod.default || mod;
   loadedViewModules.set(viewId, def);
   return def;
@@ -82,7 +78,6 @@ function initShell() {
   let anchorShown = false; // the page went to the section, and nobody has scrolled since
   let rendered = false; // the view shows what the address asks for
   let manualFreshPending = false;
-  let editPauseDepth = 0;
   let syncedState = null;
   let restoringHistory = false;
 
@@ -97,7 +92,6 @@ function initShell() {
   }
 
   function isUserEditing() {
-    if (editPauseDepth > 0) return true;
     const active = document.activeElement;
     if (!active) return false;
     if (active === globalSearch) return false;
@@ -106,18 +100,6 @@ function initShell() {
       return Boolean(active.closest('form, .compose-panel'));
     }
     return false;
-  }
-
-  function pauseAutoRefreshWhileEditing(formEl) {
-    if (!formEl) return () => {};
-    const onFocusIn = () => { editPauseDepth++; };
-    const onFocusOut = () => { editPauseDepth = Math.max(0, editPauseDepth - 1); };
-    formEl.addEventListener('focusin', onFocusIn);
-    formEl.addEventListener('focusout', onFocusOut);
-    return () => {
-      formEl.removeEventListener('focusin', onFocusIn);
-      formEl.removeEventListener('focusout', onFocusOut);
-    };
   }
 
   function setSearchSummary(shown, total, unit = '') {
@@ -392,7 +374,6 @@ function initShell() {
       state: store.getState(),
       api: { get, post, del, batch },
       ui: {
-        ...components,
         emitToast,
         setSearchSummary,
         setSubview: (sub) => store.setSubview(sub),
@@ -400,7 +381,6 @@ function initShell() {
         setTraceParams: (traceId, patch) => store.setTraceParams(traceId, patch),
         refresh: () => void poll.runNow(), // the way for a page to try again: it is cancelled like any other refresh
         refreshOverview: () => refreshOverview(activeController?.signal),
-        pauseAutoRefreshWhileEditing,
       },
     };
   }
@@ -443,7 +423,7 @@ function initShell() {
         }
         viewLoaded = false;
         setSearchSummary(0, null);
-        if (viewRoot) clearAndAppend(viewRoot, components.skeletonRows(3));
+        if (viewRoot) clearAndAppend(viewRoot, skeletonRows(3));
         const mod = await loadViewModule(st.view);
         if (controller.signal.aborted) return;
         activeModule = mod;
@@ -487,7 +467,7 @@ function initShell() {
         }
         activeModule = null;
         anchorPending ||= anchorShown; // the section is gone again
-        clearAndAppend(viewRoot, components.errorState(err?.message || 'Request failed', () => poll.runNow()));
+        clearAndAppend(viewRoot, errorState(err?.message || 'Request failed', () => poll.runNow()));
       }
     } finally {
       if (activeController === controller && viewRoot) {

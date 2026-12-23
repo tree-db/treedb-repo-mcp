@@ -8,7 +8,7 @@ const pages = resolve(import.meta.dirname, 'src/pages');
 // Every file in src/pages becomes one file in internal/dashboard/app/built, which is
 // checked in, so building or installing the program needs no Node.
 export default defineConfig(({ mode }) => ({
-  // Files of the older pages (@app/...) are loaded by the browser as they are, not copied
+  // The rules and helpers in @app/... are loaded by the browser as they are, not copied
   // in. Only the tests need to find them on disk.
   resolve: { alias: mode === 'test' ? [{ find: '@app', replacement: app }] : [] },
     build: {

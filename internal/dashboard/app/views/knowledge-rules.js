@@ -1,4 +1,4 @@
-// Rules of the Knowledge page, for its older version (knowledge.js) and the one in React (web/dashboard).
+// Rules of the Knowledge page.
 
 export const KB_PAGE_SIZE = 25;
 export const KB_FETCH_LIMIT = 200;
