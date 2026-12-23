@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -9,9 +10,9 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
-	"github.com/tree-db/treedb-repo-mcp/internal/config"
 )
 
 func TestShouldRetryColumnAssetGC(t *testing.T) {
@@ -475,10 +476,12 @@ func TestStore_RebuildVectorIndexesContext_HealsUnknownSegmentsAndFailsClosedOnF
 	//   requiring forced evacuation self-heal.
 	// - Post-tree-db/treedb#851: direct-view writes use isolated O_EXCL
 	//   segments so segment-000001.tca stays unreferenced (reclaimable=1,
-	//   unknown=0) and is reclaimed directly by ColumnAssetGC. (Evacuation of
-	//   pre-poisoned segment-000001.tca post-#851 is covered by treedb's
-	//   TestCompactStorage_SelfHealsPrePoisonedSharedSegment000001 and by
-	//   TestCanEvacuateUnknownColumnSegments here.)
+	//   unknown=0) and is reclaimed directly by ColumnAssetGC. Dead-prefix
+	//   evacuation on a non-direct-view collection is covered on both v0.1.24
+	//   and post-#851 TreeDB by
+	//   TestStore_GCColumnAssets_EvacuatesLegacyDeadPrefixSegment below (and
+	//   vector-graph evacuation post-#851 by treedb's
+	//   TestCompactStorage_SelfHealsPrePoisonedSharedSegment000001).
 	if _, err := st.GHItems.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{Force: true}); err != nil {
 		t.Fatalf("ColumnStoreCompact(Force) before dead-prefix test: %v", err)
 	}
@@ -561,5 +564,162 @@ func TestStore_RebuildVectorIndexesContext_HealsUnknownSegmentsAndFailsClosedOnF
 	}
 	if _, statErr := os.Stat(foreignPath); statErr != nil {
 		t.Fatalf("foreign file %s must remain untouched on fail-closed error: %v", foreignPath, statErr)
+	}
+}
+
+func TestStore_GCColumnAssets_EvacuatesLegacyDeadPrefixSegment(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Config{
+		DataDir: filepath.Join(t.TempDir(), "legacy-store"),
+		Embedding: config.EmbeddingConfig{
+			Provider:   "hashing",
+			Dimensions: 16,
+		},
+	}
+	st, err := Open(cfg, false)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Use a legacy non-direct-view ColumnStore schema (no TypedStorageOwnerColumnPart
+	// fixed-width/vector column) so normal writes still append to shared
+	// segment-000001.tca even when tree-db/treedb#851 isolated writes are enabled.
+	// Note: column_graph VectorIndex collections always require a non-nullable
+	// TypedStorageOwnerColumnPart float32_vector column, which forces isolated
+	// writes post-#851; therefore this fixture omits VectorIndexes and calls
+	// gcColumnAssets directly to keep deterministic end-to-end coverage of
+	// forced compaction, durable fallback advancement, and GC retry across
+	// both v0.1.24 and post-#851 TreeDB releases.
+	const legacyColName = "legacy_dead_prefix"
+	if _, err := st.Manager().CreateCollection(&collections.CollectionMeta{
+		Name: legacyColName,
+		Options: collections.CollectionOptions{
+			DocumentFormat:          collections.DocumentFormatJSON,
+			DataRootStoragePolicy:   collections.RootStorageDefault,
+			IndexStateStoragePolicy: collections.RootStorageDefault,
+			ColumnStore: &collections.ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: collections.ColumnRetainedPayloadNonColumn,
+				Columns: []collections.ColumnStoreColumn{
+					{
+						Name:      "kind",
+						Path:      "kind",
+						Owner:     collections.TypedStorageOwnerRowAsset,
+						ValueType: collections.ColumnStoreValueString,
+					},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection(%s): %v", legacyColName, err)
+	}
+	legacyCol, err := st.Manager().OpenCollection(legacyColName)
+	if err != nil {
+		t.Fatalf("OpenCollection(%s): %v", legacyColName, err)
+	}
+
+	insertLegacy := func(id, title, body string) {
+		t.Helper()
+		raw, err := json.Marshal(struct {
+			ID    string `json:"id"`
+			Kind  string `json:"kind"`
+			Title string `json:"title"`
+			Body  string `json:"body"`
+		}{
+			ID:    id,
+			Kind:  "issue",
+			Title: title,
+			Body:  body,
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal(%s): %v", id, err)
+		}
+		if _, err := legacyCol.InsertBatch([][]byte{[]byte(id)}, [][]byte{raw}); err != nil {
+			t.Fatalf("InsertBatch(%s): %v", id, err)
+		}
+	}
+
+	segDir := filepath.Join(cfg.DBDir(), "column_assets", legacyColName, "column-assets", "assets", "segments")
+	seg000001 := filepath.Join(segDir, "segment-000001.tca")
+
+	// Seed initial docs, force-compact, advance durable fallback, and GC so
+	// segment-000001.tca is absent before injecting the dead prefix.
+	for i := 0; i < 4; i++ {
+		insertLegacy(fmt.Sprintf("issue:%d", i), fmt.Sprintf("Issue %d", i), fmt.Sprintf("initial body %d", i))
+	}
+	if _, err := legacyCol.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{Force: true}); err != nil {
+		t.Fatalf("initial ColumnStoreCompact(Force): %v", err)
+	}
+	if err := legacyCol.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		t.Fatalf("initial AdvanceColumnAssetDurableFallback: %v", err)
+	}
+	if _, err := legacyCol.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{}); err != nil {
+		t.Fatalf("initial ColumnAssetGC: %v", err)
+	}
+	if _, err := os.Stat(seg000001); !os.IsNotExist(err) {
+		t.Fatalf("expected %s absent after forced evacuation, got err=%v", seg000001, err)
+	}
+
+	// Write dead prefix bytes into segment-000001.tca and insert a live doc
+	// whose refs land after the dead prefix.
+	if err := os.WriteFile(seg000001, []byte("dead-prefix-bytes-from-prior-generation-0123456789"), 0o600); err != nil {
+		t.Fatalf("write dead prefix to %s: %v", seg000001, err)
+	}
+	insertLegacy("issue:prefix", "Prefix Issue", "live doc appended after dead prefix in segment-000001")
+
+	dryBefore, err := legacyCol.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true, SegmentDetails: true})
+	if err != nil {
+		t.Fatalf("dry-run before evacuation: %v", err)
+	}
+	var seg1Entry collections.ColumnAssetReachabilitySegmentEntry
+	foundSeg1 := false
+	for _, entry := range dryBefore.Plan.SegmentEntries {
+		if entry.FileID == 1 {
+			seg1Entry = entry
+			foundSeg1 = true
+			break
+		}
+	}
+	if !foundSeg1 {
+		t.Fatalf("expected segment-000001.tca in dry-run plan before evacuation, got %+v", dryBefore.Plan.SegmentEntries)
+	}
+	if dryBefore.Plan.Complete || dryBefore.Plan.Segments.Unknown != 1 || seg1Entry.Status != collections.ColumnAssetReachabilitySegmentUnknown || seg1Entry.ProtectedBytes == 0 {
+		t.Fatalf("expected incomplete plan with 1 unknown canonical segment and protected_bytes>0 before evacuation, got complete=%t segments=%+v entry=%+v",
+			dryBefore.Plan.Complete, dryBefore.Plan.Segments, seg1Entry)
+	}
+
+	// gcColumnAssets must fall back to forced compaction, durable fallback
+	// advancement, and GC retry.
+	st.maintainMu.Lock()
+	err = st.gcColumnAssets(ctx, legacyCol)
+	st.maintainMu.Unlock()
+	if err != nil {
+		t.Fatalf("gcColumnAssets should evacuate legacy dead-prefix segment-000001: %v", err)
+	}
+	if _, err := os.Stat(seg000001); !os.IsNotExist(err) {
+		t.Fatalf("expected %s removed after evacuation heal, got err=%v", seg000001, err)
+	}
+	dryAfter, err := legacyCol.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true, SegmentDetails: true})
+	if err != nil {
+		t.Fatalf("dry-run after evacuation: %v", err)
+	}
+	if !dryAfter.Plan.Complete || dryAfter.Plan.Segments.Unknown != 0 || dryAfter.Plan.Segments.Reclaimable != 0 {
+		t.Fatalf("expected clean reachability after evacuation heal, got complete=%t segments=%+v",
+			dryAfter.Plan.Complete, dryAfter.Plan.Segments)
+	}
+	raw, err := legacyCol.Get([]byte("issue:prefix"))
+	if err != nil || len(raw) == 0 {
+		t.Fatalf("expected issue:prefix readable after evacuation heal, len=%d err=%v", len(raw), err)
+	}
+	var got struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal issue:prefix after evacuation heal: %v", err)
+	}
+	if got.ID != "issue:prefix" || got.Title != "Prefix Issue" {
+		t.Fatalf("unexpected issue:prefix payload after evacuation heal: %+v", got)
 	}
 }
