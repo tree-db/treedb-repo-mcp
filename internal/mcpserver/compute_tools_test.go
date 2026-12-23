@@ -559,6 +559,29 @@ func TestMCPAgentAndComputeLeaseListIncludeStale(t *testing.T) {
 			t.Fatalf("agent_lease list limit=1 include_stale=%v expected count=1 stale_count=1, got %+v", includeStale, agentList)
 		}
 	}
+
+	// 10. agent_lease(action="override") for another lease than the one there is now changes nothing.
+	for name, value := range map[string]any{"expected_lease_id": "lease-before", "expected_fence_token": 7} {
+		txt, isErr = call("agent_lease", map[string]any{
+			"action": "override", "resource": "issue:active-2", "agent_id": "agy-other", "reason": "test", "force": true, name: value,
+		})
+		if isErr || !strings.Contains(txt, `"conflict":"LEASE_CHANGED"`) || !strings.Contains(txt, `"holder_agent_id":"agy-active-2"`) {
+			t.Fatalf("agent_lease override with %s: want LEASE_CHANGED, got isErr=%v body=%s", name, isErr, txt)
+		}
+	}
+	for _, empty := range []map[string]any{{"expected_lease_id": ""}, {"expected_lease_id": nil}, {"expected_fence_token": 0}, {"expected_fence_token": nil}} {
+		args := map[string]any{"action": "override", "resource": "issue:active-2", "agent_id": "agy-other", "reason": "test", "force": true}
+		for name, value := range empty {
+			args[name] = value
+		}
+		if txt, isErr = call("agent_lease", args); !isErr {
+			t.Fatalf("agent_lease override with %v: want an error, got %s", empty, txt)
+		}
+	}
+	// Other actions do not care: some clients send every field.
+	if txt, isErr = call("agent_lease", map[string]any{"action": "list", "expected_lease_id": "", "expected_fence_token": 0}); isErr {
+		t.Fatalf("agent_lease list with empty expectations: %s", txt)
+	}
 }
 
 func TestMCPComputeLeaseMultiHostAndTagSelectors(t *testing.T) {

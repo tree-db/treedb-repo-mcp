@@ -250,6 +250,22 @@ type OverrideLeaseInput struct {
 	Reason      string   `json:"reason"`
 	Force       bool     `json:"force,omitempty"`        // required when overriding an active (non-stale) lease
 	ReleaseOnly bool     `json:"release_only,omitempty"` // revoke/retire without acquiring for AgentID
+
+	// The lease that the caller has seen, both optional. When the resource has another one by now, or
+	// when this one has ended, nothing changes and the result is a LEASE_CHANGED conflict.
+	// An empty value is an error: it must not turn the check off.
+	ExpectedLeaseID    *string `json:"expected_lease_id,omitempty"`
+	ExpectedFenceToken *int64  `json:"expected_fence_token,omitempty"`
+}
+
+// leaseChanged says whether a lease is not, or not any more, the open one that the caller has seen.
+func (in OverrideLeaseInput) leaseChanged(rec LeaseRecord, exists bool) bool {
+	if in.ExpectedLeaseID == nil && in.ExpectedFenceToken == nil {
+		return false
+	}
+	return !exists || (rec.State != "active" && rec.State != "stale") ||
+		(in.ExpectedLeaseID != nil && rec.LeaseID != strings.TrimSpace(*in.ExpectedLeaseID)) ||
+		(in.ExpectedFenceToken != nil && rec.FenceToken != *in.ExpectedFenceToken)
 }
 
 // LeaseFilter filters ListLeases queries.
@@ -2750,6 +2766,12 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 	if reason == "" {
 		return LeaseResult{}, errors.New("reason is required for lease override (audited)")
 	}
+	if in.ExpectedLeaseID != nil && strings.TrimSpace(*in.ExpectedLeaseID) == "" {
+		return LeaseResult{}, errors.New("expected_lease_id must not be empty (leave it out to override any lease)")
+	}
+	if in.ExpectedFenceToken != nil && *in.ExpectedFenceToken <= 0 {
+		return LeaseResult{}, errors.New("expected_fence_token must be positive (leave it out to override any lease)")
+	}
 	summary := trimRunes(in.Summary, 400)
 	repo := trimRunes(s.canonicalizeRepo(in.Repo), 160)
 	branch := trimRunes(in.Branch, 160)
@@ -2791,6 +2813,22 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 			}
 			existing = hydrateLease(existing, now)
 			hasExisting = true
+		}
+
+		if in.leaseChanged(existing, hasExisting) {
+			res = LeaseResult{Conflict: "LEASE_CHANGED"}
+			switch {
+			case !hasExisting:
+				res.Guidance = fmt.Sprintf("Nothing was changed: there is no lease on %q any more.", resource)
+			case existing.State != "active" && existing.State != "stale":
+				res.CurrentHolder = &existing
+				res.Guidance = fmt.Sprintf("Nothing was changed: the lease on %q has already ended (%s).", existing.Resource, existing.State)
+			default:
+				res.CurrentHolder = &existing
+				res.Guidance = fmt.Sprintf("Nothing was changed: %q has another lease by now (held by %s, lease_id=%s, fence_token=%d).",
+					existing.Resource, existing.HolderAgentID, existing.LeaseID, existing.FenceToken)
+			}
+			return
 		}
 
 		if hasExisting && existing.State == "active" && !in.Force {

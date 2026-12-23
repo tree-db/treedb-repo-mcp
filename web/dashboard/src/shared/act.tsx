@@ -11,10 +11,21 @@ interface Task {
   after?: (answer: any) => void; // once it is done
   onError?: (reason: string) => void; // for a page that also shows it
   changes?: boolean; // false when there is nothing to read again
-  held?: (holder: string) => void; // when an agent still holds the lease
+  held?: (lease?: HeldLease) => void; // when an agent still holds the lease, or another one by now
+}
+export interface HeldLease {
+  resource: string;
+  repo?: string;
+  lease_id?: string;
+  fence_token?: number;
+  holder_agent_id?: string;
+  summary?: string;
+  state?: string;
+  is_stale?: boolean;
+  release_reason?: string;
 }
 // The question about a host or lease that is open now.
-interface Question { about: string; kind: string; reason?: string; holder?: string }
+interface Question { about: string; kind: string; reason?: string; lease?: HeldLease }
 interface Draft { about: string; reason: string }
 
 export interface Acts {
@@ -71,9 +82,16 @@ export function useNewActs(again: () => Promise<void>): Acts {
     if (running.current.has(about)) return;
     running.current.add(about);
     setBusy(new Set(running.current));
+    // Its own question, also when that has moved to the new row of its lease. One that was opened meanwhile, about something else, stays.
+    const close = () => {
+      const sent = (body as { expected_lease_id?: string } | undefined)?.expected_lease_id;
+      setQuestion((open) => (open?.about === about || (sent && open?.lease?.lease_id === sent) ? null : open));
+      setDraft((open) => (open?.about === about ? null : open));
+    };
     try {
       const answer = await (body ? api.post(path, body) : api.del(path));
       if (!here.current) return;
+      close();
       after?.(answer);
       if (done) ui.emitToast(done, 'ok');
       if (changes) await again();
@@ -81,10 +99,18 @@ export function useNewActs(again: () => Promise<void>): Acts {
     } catch (err) {
       if (!here.current) return;
       const { status, body: answer } = (err || {}) as { status?: number; body?: any };
-      if (held && status === 409) return held(answer?.result?.current_holder?.holder_agent_id || '');
+      const { conflict, current_holder: lease } = answer?.result || {};
+      const over = conflict === 'LEASE_CHANGED' && !['active', 'stale'].includes(lease?.state);
       const reason = typeof failed === 'function' ? failed(err as Error) : (err as Error)?.message || failed;
+      if (held && status === 409 && !over) {
+        if (conflict === 'LEASE_CHANGED') ui.emitToast(reason, 'danger'); // the question alone would only change a name
+        return held(lease);
+      }
       onError?.(reason);
       ui.emitToast(reason, 'danger');
+      if (!over) return;
+      close();
+      await again();
     } finally {
       running.current.delete(about);
       setBusy(new Set(running.current));
