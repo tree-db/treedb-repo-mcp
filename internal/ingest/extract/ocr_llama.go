@@ -180,7 +180,7 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 	}
 	rawPNG, err := readBoundedOCRImage(imgPath)
 	if err != nil {
-		return "", pageErr(ErrOCRPageFailed, err)
+		return "", mayWorkLater(err)
 	}
 	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(rawPNG)
 

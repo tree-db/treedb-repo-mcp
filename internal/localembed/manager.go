@@ -449,8 +449,19 @@ func (inst *managedInstance) resetIdleTimerLocked(m *Manager) {
 }
 
 func (m *Manager) ensureAwake(ctx context.Context, inst *managedInstance) (string, error) {
+	// Callers that wait for another caller's start wake up when ctx ends.
+	stop := context.AfterFunc(ctx, func() {
+		inst.mu.Lock()
+		inst.startCond.Broadcast()
+		inst.mu.Unlock()
+	})
+	defer stop()
 	inst.mu.Lock()
 	for {
+		if err := ctx.Err(); err != nil {
+			inst.mu.Unlock()
+			return "", err
+		}
 		if inst.closed {
 			inst.mu.Unlock()
 			return "", errors.New("localembed: manager is shut down")

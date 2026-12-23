@@ -409,7 +409,24 @@ func TestWithEndpointFreesSlot(t *testing.T) {
 	}
 
 	inst := mgr.getOrCreate(spec)
+	// While another caller starts the server, a waiting one still keeps its limit
+	// and can be cancelled.
 	inst.mu.Lock()
+	inst.starting = true
+	inst.mu.Unlock()
+	if err := mgr.WithEndpoint(ctx, spec, func(string) error { return nil }); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("waiting for another start: %v, want the start limit", err)
+	}
+	patient := spec
+	patient.StartTimeout = 0
+	leaving, leave := context.WithCancel(ctx)
+	time.AfterFunc(30*time.Millisecond, leave)
+	if err := mgr.WithEndpoint(leaving, patient, func(string) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled while waiting for another start: %v", err)
+	}
+
+	inst.mu.Lock()
+	inst.starting = false
 	inst.cmd, inst.baseURL = &exec.Cmd{}, "http://127.0.0.1:1"
 	inst.mu.Unlock()
 	func() {

@@ -712,6 +712,18 @@ func TestLlamaPageOCRTimeoutCancelAndNoStart(t *testing.T) {
 		t.Fatalf("timeout, then empty: %v", err)
 	}
 
+	// An unusable image is final, a failed read is not.
+	empty := filepath.Join(t.TempDir(), "empty.png")
+	if err := os.WriteFile(empty, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{empty, empty + ".missing"} {
+		if _, err := slow.OCRPage(context.Background(), path, 1); !errors.Is(err, extract.ErrOCRTransient) ||
+			errors.Is(err, extract.ErrOCRPageFailed) != (path == empty) {
+			t.Fatalf("%s: %v", path, err)
+		}
+	}
+
 	// The caller's own cancellation is not a page failure, also between attempts.
 	ctx, cancel := context.WithCancel(context.Background())
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

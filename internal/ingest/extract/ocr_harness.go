@@ -184,6 +184,8 @@ func (h *HarnessPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum 
 	return strings.TrimSpace(string(rawOut)), nil
 }
 
+// readBoundedOCRImage reads a rendered page. An unusable image wraps
+// ErrOCRPageFailed; a failed read does not, because it may work later.
 func readBoundedOCRImage(imgPath string) ([]byte, error) {
 	f, err := os.Open(imgPath)
 	if err != nil {
@@ -195,10 +197,10 @@ func readBoundedOCRImage(imgPath string) ([]byte, error) {
 		return nil, fmt.Errorf("read image: %v", err)
 	}
 	if len(raw) == 0 {
-		return nil, fmt.Errorf("empty PNG image")
+		return nil, fmt.Errorf("%w: empty PNG image", ErrOCRPageFailed)
 	}
 	if int64(len(raw)) > maxOCRImageBytes {
-		return nil, fmt.Errorf("PNG image exceeded %d-byte limit", maxOCRImageBytes)
+		return nil, fmt.Errorf("%w: PNG image exceeded %d-byte limit", ErrOCRPageFailed, maxOCRImageBytes)
 	}
 	return raw, nil
 }
