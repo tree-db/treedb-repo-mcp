@@ -217,7 +217,8 @@ export function fmtDur(ms) {
 const SAFE_REPO_SLUG = /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i;
 const SAFE_SHA = /^[a-f0-9]{7,40}$/i;
 
-export function githubRefLink(repo, refText) {
+// What a text such as "#12" or a commit ID leads to. The address is empty when that is not known.
+export function githubRef(repo, refText) {
   const cleanRepo = String(repo || '').trim();
   const cleanRef = String(refText || '').trim();
   if (!cleanRef) return null;
@@ -240,6 +241,13 @@ export function githubRefLink(repo, refText) {
     }
   }
 
+  return { href, label };
+}
+
+export function githubRefLink(repo, refText) {
+  const ref = githubRef(repo, refText);
+  if (!ref) return null;
+  const { href, label } = ref;
   if (!href) {
     return el('span', { class: 'ref-text' }, label);
   }

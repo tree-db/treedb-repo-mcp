@@ -413,7 +413,8 @@ function createHarness({
   };
 }
 
-import messagesView, { buildMessagesPath } from './messages.js';
+import messagesView from './messages.js';
+import { buildMessagesPath } from './message-rules.js';
 
 test('module metadata and buildMessagesPath query contract (including omitting window=all)', () => {
   assert.equal(messagesView.id, 'messages');
