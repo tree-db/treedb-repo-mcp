@@ -1,0 +1,82 @@
+package search
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
+	"treedb.dev/collections"
+)
+
+func TestAnalyzeTermFreqs_SinkParity(t *testing.T) {
+	spec := store.TextAnalyzerSpec{Analyzer: collections.TextAnalyzerCode}
+	text := "func buildOverlayFile(cfg config.Config) { return cfg.MaxFileBytes + cfg.MaxFileBytes }"
+	got := analyzeTermFreqs(spec, text)
+
+	toks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, text)
+	if err != nil {
+		t.Fatalf("AnalyzeTextWithOptions: %v", err)
+	}
+	want := make(map[string]int)
+	for _, tok := range toks {
+		if tok.Term != "" {
+			want[tok.Term]++
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("len(got)=%d want=%d (got=%v want=%v)", len(got), len(want), got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("term %q: got=%d want=%d", k, got[k], v)
+		}
+	}
+}
+
+func TestCommitOverlayCache_ByteBudgetTTLAndStaleBase(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := newCommitOverlayCache(16)
+	c.now = func() time.Time { return now }
+	c.maxBytes = 2000
+	c.ttl = 5 * time.Minute
+
+	makeOverlay := func(bodyLen int) *commitOverlay {
+		return &commitOverlay{
+			Files: map[string]*overlayFile{
+				"a.go": {
+					Status: "indexed",
+					Chunks: []overlayChunk{{Body: strings.Repeat("x", bodyLen)}},
+				},
+			},
+		}
+	}
+
+	k1 := overlayKey{repoDir: "/r", baseSHA: "base1", targetSHA: "t1"}
+	k2 := overlayKey{repoDir: "/r", baseSHA: "base1", targetSHA: "t2"}
+	c.put(k1, makeOverlay(900))
+	c.put(k2, makeOverlay(900))
+	if _, ok := c.get(k1); ok {
+		t.Fatal("expected k1 evicted when byte budget exceeded even below maxCap")
+	}
+	if _, ok := c.get(k2); !ok {
+		t.Fatal("expected k2 retained")
+	}
+
+	// Advancing baseSHA prunes superseded entries for that repo only.
+	kOther := overlayKey{repoDir: "/other", baseSHA: "base1", targetSHA: "t3"}
+	c.put(kOther, makeOverlay(100))
+	c.pruneStaleBase("/r", "base2")
+	if _, ok := c.get(k2); ok {
+		t.Fatal("expected k2 pruned when repo baseSHA advanced")
+	}
+	if _, ok := c.get(kOther); !ok {
+		t.Fatal("expected unrelated repo entry retained")
+	}
+
+	// TTL expiry evicts idle entries.
+	now = now.Add(6 * time.Minute)
+	if _, ok := c.get(kOther); ok {
+		t.Fatal("expected kOther evicted after TTL")
+	}
+}

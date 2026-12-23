@@ -35,8 +35,10 @@ import (
 
 const (
 	defaultMaxOverlayFiles      = 500
-	defaultMaxOverlayTotalBytes = 32 << 20 // 32 MiB aggregate eligible delta budget
-	defaultOverlayCacheCap      = 16
+	defaultMaxOverlayTotalBytes = 32 << 20         // 32 MiB aggregate eligible delta budget
+	defaultMaxOverlayCacheBytes = 64 << 20         // 64 MiB estimated retained heap budget per repo cache
+	defaultOverlayCacheCap      = 16               // max distinct overlays per repo cache
+	defaultOverlayCacheTTL      = 10 * time.Minute // idle/age eviction for cached commit overlays
 )
 
 type overlayKey struct {
@@ -60,9 +62,6 @@ type overlayChunk struct {
 	ChunkOrdinal int
 	ChunkCount   int
 	Body         string
-	BodyTerms    map[string]int
-	PathTerms    map[string]int
-	TotalTerms   int
 }
 
 type overlayFile struct {
@@ -174,15 +173,41 @@ func (o *commitOverlay) enclosingSpan(path string, line int) (int, int, string, 
 
 // commitOverlayCache is a bounded thread-safe LRU cache of immutable git-diff overlays.
 type commitOverlayCache struct {
-	mu      sync.Mutex
-	maxCap  int
-	ll      *list.List
-	entries map[overlayKey]*list.Element
+	mu       sync.Mutex
+	maxCap   int
+	maxBytes int64
+	ttl      time.Duration
+	bytes    int64
+	now      func() time.Time
+	ll       *list.List
+	entries  map[overlayKey]*list.Element
 }
 
 type overlayCacheItem struct {
-	key overlayKey
-	val *commitOverlay
+	key         overlayKey
+	val         *commitOverlay
+	approxBytes int64
+	storedAt    time.Time
+}
+
+func estimateCommitOverlayBytes(ov *commitOverlay) int64 {
+	if ov == nil {
+		return 0
+	}
+	var total int64 = 128
+	for path, f := range ov.Files {
+		total += int64(len(path)) + 256
+		if f == nil {
+			continue
+		}
+		for _, ch := range f.Chunks {
+			total += int64(len(ch.Body)+len(ch.Heading)+len(ch.Title)+len(ch.ID)) + 160
+		}
+		total += int64(len(f.Symbols)) * 256
+		total += int64(len(f.Edges)) * 256
+		total += int64(len(f.Contracts)) * 192
+	}
+	return total
 }
 
 func newCommitOverlayCache(maxCap int) *commitOverlayCache {
@@ -190,18 +215,67 @@ func newCommitOverlayCache(maxCap int) *commitOverlayCache {
 		maxCap = defaultOverlayCacheCap
 	}
 	return &commitOverlayCache{
-		maxCap:  maxCap,
-		ll:      list.New(),
-		entries: make(map[overlayKey]*list.Element, maxCap),
+		maxCap:   maxCap,
+		maxBytes: defaultMaxOverlayCacheBytes,
+		ttl:      defaultOverlayCacheTTL,
+		now:      time.Now,
+		ll:       list.New(),
+		entries:  make(map[overlayKey]*list.Element, maxCap),
+	}
+}
+
+func (c *commitOverlayCache) removeLocked(el *list.Element) {
+	if el == nil {
+		return
+	}
+	item := el.Value.(*overlayCacheItem)
+	c.bytes -= item.approxBytes
+	if c.bytes < 0 {
+		c.bytes = 0
+	}
+	c.ll.Remove(el)
+	delete(c.entries, item.key)
+}
+
+func (c *commitOverlayCache) evictExpiredLocked(now time.Time) {
+	if c.ttl <= 0 {
+		return
+	}
+	for el := c.ll.Back(); el != nil; {
+		prev := el.Prev()
+		item := el.Value.(*overlayCacheItem)
+		if now.Sub(item.storedAt) >= c.ttl {
+			c.removeLocked(el)
+		}
+		el = prev
+	}
+}
+
+func (c *commitOverlayCache) pruneStaleBase(repoDir, currentBaseSHA string) {
+	if c == nil || currentBaseSHA == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for el := c.ll.Back(); el != nil; {
+		prev := el.Prev()
+		item := el.Value.(*overlayCacheItem)
+		if item.key.repoDir == repoDir && item.key.baseSHA != currentBaseSHA {
+			c.removeLocked(el)
+		}
+		el = prev
 	}
 }
 
 func (c *commitOverlayCache) get(k overlayKey) (*commitOverlay, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.now()
+	c.evictExpiredLocked(now)
 	if el, ok := c.entries[k]; ok {
+		item := el.Value.(*overlayCacheItem)
 		c.ll.MoveToFront(el)
-		return el.Value.(*overlayCacheItem).val, true
+		return item.val, true
 	}
 	return nil, false
 }
@@ -209,20 +283,31 @@ func (c *commitOverlayCache) get(k overlayKey) (*commitOverlay, bool) {
 func (c *commitOverlayCache) put(k overlayKey, val *commitOverlay) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.now()
+	c.evictExpiredLocked(now)
+	approx := estimateCommitOverlayBytes(val)
 	if el, ok := c.entries[k]; ok {
-		el.Value.(*overlayCacheItem).val = val
+		item := el.Value.(*overlayCacheItem)
+		c.bytes -= item.approxBytes
+		if c.bytes < 0 {
+			c.bytes = 0
+		}
+		item.val = val
+		item.approxBytes = approx
+		item.storedAt = now
+		c.bytes += approx
 		c.ll.MoveToFront(el)
-		return
+	} else {
+		el := c.ll.PushFront(&overlayCacheItem{key: k, val: val, approxBytes: approx, storedAt: now})
+		c.entries[k] = el
+		c.bytes += approx
 	}
-	el := c.ll.PushFront(&overlayCacheItem{key: k, val: val})
-	c.entries[k] = el
-	for c.ll.Len() > c.maxCap {
+	for c.ll.Len() > c.maxCap || (c.maxBytes > 0 && c.bytes > c.maxBytes && c.ll.Len() > 1) {
 		tail := c.ll.Back()
 		if tail == nil {
 			break
 		}
-		c.ll.Remove(tail)
-		delete(c.entries, tail.Value.(*overlayCacheItem).key)
+		c.removeLocked(tail)
 	}
 }
 
@@ -484,6 +569,7 @@ func (e *Engine) resolveCommitOverlay(ctx context.Context, ref string) (*commitO
 		chunkConfig: cfg.ChunkConfigFingerprint(),
 	}
 	if e.overlays != nil {
+		e.overlays.pruneStaleBase(repoDir, baseSHA)
 		if cached, found := e.overlays.get(key); found {
 			// Copy struct with current BaseSyncedAt for stability check without mutating cached pointer.
 			cp := *cached
@@ -1346,7 +1432,15 @@ func buildOverlayFile(cfg config.Config, spec store.TextAnalyzerSpec, normPath s
 	return buildOverlayFileWithOKF(cfg, spec, normPath, raw, okf.BundleInfo{}, false, nil)
 }
 
+func buildOverlayFileReviewOnly(cfg config.Config, spec store.TextAnalyzerSpec, normPath string, raw []byte) *overlayFile {
+	return buildOverlayFileWithOKFAndChunks(cfg, spec, normPath, raw, okf.BundleInfo{}, false, nil, false)
+}
+
 func buildOverlayFileWithOKF(cfg config.Config, spec store.TextAnalyzerSpec, normPath string, raw []byte, bundleInfo okf.BundleInfo, inBundle bool, existsInRepo func(string) bool) *overlayFile {
+	return buildOverlayFileWithOKFAndChunks(cfg, spec, normPath, raw, bundleInfo, inBundle, existsInRepo, true)
+}
+
+func buildOverlayFileWithOKFAndChunks(cfg config.Config, spec store.TextAnalyzerSpec, normPath string, raw []byte, bundleInfo okf.BundleInfo, inBundle bool, existsInRepo func(string) bool, includeChunks bool) *overlayFile {
 	ext, lang, include, reason := cfg.ClassifyRepoFile(normPath)
 	topDir, subDir := overlayTopAndSubDir(normPath)
 	f := &overlayFile{
@@ -1447,45 +1541,27 @@ func buildOverlayFileWithOKF(cfg config.Config, spec store.TextAnalyzerSpec, nor
 		}
 	}
 
-	pathTerms := analyzeTermFreqs(spec, normPath)
-	if parsedOKF != nil && chunkTitle != "" {
-		if titleTerms := analyzeTermFreqs(spec, chunkTitle); len(titleTerms) > 0 {
-			if pathTerms == nil {
-				pathTerms = titleTerms
-			} else {
-				for term, count := range titleTerms {
-					pathTerms[term] += count
-				}
-			}
-		}
-	}
 	parentID := store.EncodeParentID(normPath)
 	f.Status = "indexed"
-	f.Chunks = make([]overlayChunk, 0, len(chunks))
-	for i, ch := range chunks {
-		bodyTerms := analyzeTermFreqs(spec, ch.text)
-		total := 0
-		for _, n := range bodyTerms {
-			total += n
+	if includeChunks {
+		f.Chunks = make([]overlayChunk, 0, len(chunks))
+		for i, ch := range chunks {
+			f.Chunks = append(f.Chunks, overlayChunk{
+				ID:           chunking.ChildDocumentID(parentID, i),
+				Path:         normPath,
+				Title:        chunkTitle,
+				Heading:      ch.heading,
+				Ext:          ext,
+				Lang:         lang,
+				TopDir:       topDir,
+				SubDir:       subDir,
+				StartLine:    ch.startLine,
+				EndLine:      ch.endLine,
+				ChunkOrdinal: i,
+				ChunkCount:   len(chunks),
+				Body:         ch.text,
+			})
 		}
-		f.Chunks = append(f.Chunks, overlayChunk{
-			ID:           chunking.ChildDocumentID(parentID, i),
-			Path:         normPath,
-			Title:        chunkTitle,
-			Heading:      ch.heading,
-			Ext:          ext,
-			Lang:         lang,
-			TopDir:       topDir,
-			SubDir:       subDir,
-			StartLine:    ch.startLine,
-			EndLine:      ch.endLine,
-			ChunkOrdinal: i,
-			ChunkCount:   len(chunks),
-			Body:         ch.text,
-			BodyTerms:    bodyTerms,
-			PathTerms:    pathTerms,
-			TotalTerms:   total,
-		})
 	}
 
 	extracted, extractedEdges, _ := symbols.ExtractWithEdges(lang, normPath, raw)
@@ -1643,17 +1719,38 @@ func analyzeTermFreqs(spec store.TextAnalyzerSpec, text string) map[string]int {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
-	toks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, text)
-	if err != nil || len(toks) == 0 {
+	var m map[string]int
+	err := collections.AnalyzeTextToSinkWithOptions(spec.Analyzer, spec.Options, text, collections.TextTokenSinkFunc(func(tok collections.TextToken) error {
+		if tok.Term == "" {
+			return nil
+		}
+		if m == nil {
+			m = make(map[string]int)
+		}
+		m[tok.Term]++
+		return nil
+	}))
+	if err != nil || len(m) == 0 {
 		return nil
 	}
-	m := make(map[string]int, len(toks))
-	for _, tok := range toks {
-		if tok.Term != "" {
-			m[tok.Term]++
-		}
-	}
 	return m
+}
+
+func fillTermFreqs(spec store.TextAnalyzerSpec, text string, dst map[string]int) int {
+	if strings.TrimSpace(text) == "" {
+		return 0
+	}
+	total := 0
+	if err := collections.AnalyzeTextToSinkWithOptions(spec.Analyzer, spec.Options, text, collections.TextTokenSinkFunc(func(tok collections.TextToken) error {
+		if tok.Term != "" {
+			dst[tok.Term]++
+			total++
+		}
+		return nil
+	})); err != nil {
+		return 0
+	}
+	return total
 }
 
 type overlayPhraseClause struct {
@@ -1762,6 +1859,8 @@ func (e *Engine) searchOverlayCode(
 	}
 
 	nowUnix := time.Now().UTC().Unix()
+	bodyTerms := make(map[string]int)
+	pathTerms := make(map[string]int)
 	var rawHits []Hit
 	for _, f := range ov.Files {
 		if f == nil || f.Status != "indexed" || len(f.Chunks) == 0 {
@@ -1808,9 +1907,16 @@ func (e *Engine) searchOverlayCode(
 
 		var fileHits []Hit
 		for _, ch := range f.Chunks {
+			clear(bodyTerms)
+			clear(pathTerms)
+			totalTerms := fillTermFreqs(spec, ch.Body, bodyTerms)
+			fillTermFreqs(spec, ch.Path, pathTerms)
+			if f.OKFIsConcept && ch.Title != "" {
+				fillTermFreqs(spec, ch.Title, pathTerms)
+			}
 			excluded := false
 			for _, nt := range notTerms {
-				if ch.BodyTerms[nt] > 0 || ch.PathTerms[nt] > 0 {
+				if bodyTerms[nt] > 0 || pathTerms[nt] > 0 {
 					excluded = true
 					break
 				}
@@ -1829,7 +1935,7 @@ func (e *Engine) searchOverlayCode(
 
 			missingMust := false
 			for _, mt := range mustTerms {
-				if ch.BodyTerms[mt] == 0 && ch.PathTerms[mt] == 0 {
+				if bodyTerms[mt] == 0 && pathTerms[mt] == 0 {
 					missingMust = true
 					break
 				}
@@ -1858,7 +1964,7 @@ func (e *Engine) searchOverlayCode(
 				}
 				if !anyClause {
 					for _, stTerm := range shouldTerms {
-						if ch.BodyTerms[stTerm] > 0 || ch.PathTerms[stTerm] > 0 {
+						if bodyTerms[stTerm] > 0 || pathTerms[stTerm] > 0 {
 							anyClause = true
 							break
 						}
@@ -1871,16 +1977,16 @@ func (e *Engine) searchOverlayCode(
 
 			matched := make([]string, 0, len(uniqueTerms))
 			score := 0.0
-			dl := float64(max(ch.TotalTerms, 1))
+			dl := float64(max(totalTerms, 1))
 			const avgDL = 250.0
 			const k1 = 1.2
 			const b = 0.75
 			for _, term := range uniqueTerms {
-				tfBody := ch.BodyTerms[term]
-				tfPath := ch.PathTerms[term]
+				tfBody := bodyTerms[term]
+				tfPath := pathTerms[term]
 				fuzzyHit := false
 				if tfBody == 0 && tfPath == 0 && fuzzyMode != "off" && len(term) >= 5 {
-					tfBody, tfPath = fuzzyOverlayTermFreq(ch.BodyTerms, ch.PathTerms, term)
+					tfBody, tfPath = fuzzyOverlayTermFreq(bodyTerms, pathTerms, term)
 					fuzzyHit = tfBody > 0 || tfPath > 0
 				}
 				if tfBody == 0 && tfPath == 0 {

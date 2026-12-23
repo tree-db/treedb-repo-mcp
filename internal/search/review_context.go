@@ -1216,6 +1216,7 @@ func (e *Engine) resolveReviewOverlay(ctx context.Context, cfg config.Config, re
 		chunkConfig: cfg.ChunkConfigFingerprint() + "|review",
 	}
 	if e.overlays != nil {
+		e.overlays.pruneStaleBase(repoDir, baseSHA)
 		if cached, found := e.overlays.get(fullKey); found {
 			cp := *cached
 			cp.BaseSyncedAt = rec.SyncedAt
@@ -1410,7 +1411,7 @@ func (e *Engine) buildReviewOverlayScrubbed(ctx context.Context, cfg config.Conf
 		if !exists {
 			return nil, fmt.Errorf("commit-pinned ref failed closed: expected blob %s for %q could not be read at %s", c.oid, c.path, targetSHA)
 		}
-		ov.Files[c.path] = buildOverlayFile(cfg, spec, c.path, blob)
+		ov.Files[c.path] = buildOverlayFileReviewOnly(cfg, spec, c.path, blob)
 	}
 	return ov, nil
 }
