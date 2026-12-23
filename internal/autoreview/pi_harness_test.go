@@ -9,11 +9,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
 func TestPiHarness_IsolatedAgentDir_AuthSymlink_AndFlags(t *testing.T) {
@@ -1853,4 +1855,514 @@ func TestInfraRetryBackoffForError(t *testing.T) {
 			t.Fatalf("default backoff attempt %d = %v, want %v", attempt, got, want)
 		}
 	}
+}
+
+func TestIsContentPolicyRefusalError(t *testing.T) {
+	t.Parallel()
+
+	refusals := []error{
+		fmt.Errorf("%w: Codex error: This content was flagged for possible cybersecurity risk.", ErrRetryableRunner),
+		errors.New("request blocked due to cybersecurity risk"),
+		errors.New("pi stream ended with non-terminal stop reason \"content_filter\""),
+		errors.New("error code: content_policy_violation"),
+		errors.New("Your prompt was flagged as potentially violating our usage policy."),
+		errors.New("blocked by content policy"),
+		errors.New("Request rejected as a result of our safety system."),
+	}
+	for _, err := range refusals {
+		if !isContentPolicyRefusalError(err) {
+			t.Fatalf("expected content policy refusal match for %v", err)
+		}
+	}
+
+	nonRefusals := []error{
+		nil,
+		errors.New("HTTP 503 Service Unavailable"),
+		fmt.Errorf("%w: pi MCP tool failed: commit-pinned read failed closed", ErrRetryableRunner),
+		context.DeadlineExceeded,
+		errors.New("rate limit exceeded"),
+	}
+	for _, err := range nonRefusals {
+		if isContentPolicyRefusalError(err) {
+			t.Fatalf("did not expect content policy refusal match for %v", err)
+		}
+	}
+}
+
+func TestPiHarness_FollowUpRetryAndContentPolicyFallback(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	realHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(filepath.Join(realHome, ".pi", "agent"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realHome, ".pi", "agent", "auth.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write auth.json: %v", err)
+	}
+
+	fx := newTestGitFixture(t, 1093)
+	if err := FetchPRHead(context.Background(), fx.MirrorDir, 1093, fx.BaseSHA, fx.HeadSHA); err != nil {
+		t.Fatalf("FetchPRHead: %v", err)
+	}
+
+	// (a) Transient retryable follow-up failure retries once with restored review.jsonl
+	// session state and persists distinct trace spans for both attempts.
+	t.Run("transient_followup_retries_once_and_restores_session", func(t *testing.T) {
+		sub := t.TempDir()
+		ts, err := traces.OpenTraceStore(filepath.Join(sub, "traces-db"), traces.TraceStoreOptions{})
+		if err != nil {
+			t.Fatalf("OpenTraceStore: %v", err)
+		}
+		t.Cleanup(func() { _ = ts.Close() })
+
+		cntFile := filepath.Join(sub, "calls.txt")
+		fakePi := filepath.Join(sub, "fake-pi-retry-ok")
+		script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+session_file=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--session" ]; then
+    session_file="$a"
+  fi
+  prev="$a"
+done
+cat >/dev/null
+case "$n" in
+  1)
+    printf '{"stage":0}\n' > "$session_file"
+    echo '{"type":"message_end","timestamp":"2026-12-22T19:00:01Z","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","usage":{"input":100,"output":20},"content":[{"type":"text","text":"{\"summary\":\"Stage 0.\",\"findings\":[{\"path\":\"added.go\",\"line\":1,\"severity\":\"low\",\"title\":\"False pos\",\"body\":\"bogus\"},{\"path\":\"added.go\",\"line\":3,\"severity\":\"high\",\"title\":\"Real bug\",\"body\":\"grounded\"}]}"}]}}'
+    ;;
+  2)
+    printf 'CORRUPTED_PARTIAL_TURN\n' >> "$session_file"
+    echo '{"type":"message_end","timestamp":"2026-12-22T19:00:02Z","message":{"role":"assistant","model":"gpt-5.4","stopReason":"error","errorMessage":"HTTP 503 Service Unavailable","usage":{"input":30,"output":5},"content":[]}}'
+    exit 1
+    ;;
+  3)
+    if grep -q "CORRUPTED_PARTIAL_TURN" "$session_file"; then
+      echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"error","errorMessage":"session was not restored before retry"}}'
+      exit 1
+    fi
+    echo '{"type":"message_end","timestamp":"2026-12-22T19:00:03Z","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","usage":{"input":50,"output":15},"content":[{"type":"text","text":"{\"remove\":[{\"id\":\"f1\",\"reason\":\"disproved\"}],\"review_confirmed\":true,\"summary\":\"Confirmed after retry.\"}"}]}}'
+    ;;
+esac
+`, cntFile, cntFile, cntFile)
+		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake-pi: %v", err)
+		}
+
+		traceID := traces.DeriveTraceID("autoreview:tree-db/demo#1093@retry-ok")
+		r := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakePi,
+			Model:              "gpt-5.4",
+			MaxFollowupRounds:  2,
+			TraceStore:         ts,
+			RealHome:           realHome,
+			Timeout:            10 * time.Second,
+			followUpRetryDelay: time.Millisecond,
+		}
+		out, err := r.Review(context.Background(), ReviewRequest{
+			Repo:     "tree-db/demo",
+			RepoDir:  fx.MirrorDir,
+			PRNumber: 1093,
+			BaseSHA:  fx.BaseSHA,
+			HeadSHA:  fx.HeadSHA,
+			TraceID:  traceID,
+		})
+		if err != nil {
+			t.Fatalf("expected follow-up 1-retry recovery, got: %v", err)
+		}
+		if out.Summary != "Confirmed after retry." || out.FollowupRounds != 1 || out.RemovedCount != 1 {
+			t.Fatalf("unexpected output after retry: %+v", out)
+		}
+		if len(out.Findings) != 1 || out.Findings[0].Line != 3 || out.Findings[0].Title != "Real bug" {
+			t.Fatalf("expected surviving finding at added.go:3, got %+v", out.Findings)
+		}
+		rawCalls, _ := os.ReadFile(cntFile)
+		if strings.TrimSpace(string(rawCalls)) != "3" {
+			t.Fatalf("expected 3 subprocess calls (stage0 + failed round1 + retried round1), got %q", strings.TrimSpace(string(rawCalls)))
+		}
+		spans, err := ts.ListByTraceID(context.Background(), traceID)
+		if err != nil {
+			t.Fatalf("ListByTraceID: %v", err)
+		}
+		if len(spans) != 4 {
+			t.Fatalf("expected 4 spans (root + stage0 + failed attempt + retry attempt) without SpanID collision, got %d", len(spans))
+		}
+	})
+
+	// (b) Persistent OpenAI/Codex cybersecurity content refusal in follow-up round 1
+	// retries once, logs a clear warning, and preserves verified Stage-0 findings.
+	t.Run("content_policy_refusal_in_round1_preserves_stage0_findings", func(t *testing.T) {
+		sub := t.TempDir()
+		cntFile := filepath.Join(sub, "calls.txt")
+		fakePi := filepath.Join(sub, "fake-pi-cyber-r1")
+		script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","usage":{"input":120,"output":25},"content":[{"type":"text","text":"{\"summary\":\"Stage 0 found 1 defect.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"high\",\"title\":\"Missing nil guard\",\"body\":\"Verified at head.\"}]}"}]}}'
+else
+  echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"error","errorMessage":"Codex error: This content was flagged for possible cybersecurity risk.","usage":{"input":40,"output":0},"content":[]}}'
+  exit 1
+fi
+`, cntFile, cntFile, cntFile)
+		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake-pi: %v", err)
+		}
+
+		var logMu sync.Mutex
+		var logs []string
+		r := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakePi,
+			Model:              "gpt-5.4",
+			MaxFollowupRounds:  2,
+			RealHome:           realHome,
+			Timeout:            10 * time.Second,
+			followUpRetryDelay: time.Millisecond,
+			Logf: func(format string, args ...any) {
+				logMu.Lock()
+				logs = append(logs, fmt.Sprintf(format, args...))
+				logMu.Unlock()
+			},
+		}
+		out, err := r.Review(context.Background(), ReviewRequest{
+			Repo:     "tree-db/demo",
+			RepoDir:  fx.MirrorDir,
+			PRNumber: 1093,
+			BaseSHA:  fx.BaseSHA,
+			HeadSHA:  fx.HeadSHA,
+		})
+		if err != nil {
+			t.Fatalf("expected content refusal in follow-up round 1 to preserve Stage-0 findings, got err: %v", err)
+		}
+		rawCalls, _ := os.ReadFile(cntFile)
+		if strings.TrimSpace(string(rawCalls)) != "3" {
+			t.Fatalf("expected 3 calls (stage0 + round1 attempt + 1 retry, skipping round2), got %q", strings.TrimSpace(string(rawCalls)))
+		}
+		if out.Summary != "Stage 0 found 1 defect." || out.FollowupRounds != 0 {
+			t.Fatalf("unexpected summary/rounds: %+v", out)
+		}
+		if len(out.Findings) != 1 || out.Findings[0].Path != "added.go" || out.Findings[0].Line != 3 {
+			t.Fatalf("expected preserved & grounded Stage-0 finding at added.go:3, got %+v", out.Findings)
+		}
+		joinedLogs := strings.Join(logs, "\n")
+		if !strings.Contains(joinedLogs, "hit content/safety policy refusal after 2 attempt(s); keeping 1 accumulated finding(s)") {
+			t.Fatalf("expected content-policy preservation warning in logs, got:\n%s", joinedLogs)
+		}
+	})
+
+	// (c) Content policy refusal in Round 2 (cross_file) preserves Stage 0 + Round 1 (confirm) findings.
+	t.Run("content_policy_refusal_in_round2_preserves_round1_delta", func(t *testing.T) {
+		sub := t.TempDir()
+		cntFile := filepath.Join(sub, "calls.txt")
+		fakePi := filepath.Join(sub, "fake-pi-cyber-r2")
+		script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+case "$n" in
+  1)
+    echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0.\",\"findings\":[{\"path\":\"added.go\",\"line\":1,\"severity\":\"low\",\"title\":\"Drop me\",\"body\":\"fp\"},{\"path\":\"added.go\",\"line\":3,\"severity\":\"medium\",\"title\":\"Keep me\",\"body\":\"real\"}]}"}]}}'
+    ;;
+  2)
+    echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","content":[{"type":"text","text":"{\"remove\":[{\"id\":\"f1\",\"reason\":\"fp\"}],\"update\":[{\"id\":\"f2\",\"severity\":\"high\"}],\"review_confirmed\":false,\"summary\":\"Round 1 refined.\"}"}]}}'
+    ;;
+  *)
+    echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"content_filter","content":[]}}'
+    ;;
+esac
+`, cntFile, cntFile, cntFile)
+		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake-pi: %v", err)
+		}
+
+		r := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakePi,
+			Model:              "gpt-5.4",
+			MaxFollowupRounds:  2,
+			RealHome:           realHome,
+			Timeout:            10 * time.Second,
+			followUpRetryDelay: time.Millisecond,
+		}
+		out, err := r.Review(context.Background(), ReviewRequest{
+			Repo:     "tree-db/demo",
+			RepoDir:  fx.MirrorDir,
+			PRNumber: 1093,
+			BaseSHA:  fx.BaseSHA,
+			HeadSHA:  fx.HeadSHA,
+		})
+		if err != nil {
+			t.Fatalf("expected round-2 content_filter refusal to preserve round-1 findings, got: %v", err)
+		}
+		if out.FollowupRounds != 1 || out.RemovedCount != 1 || out.Summary != "Round 1 refined." {
+			t.Fatalf("unexpected preserved state from round 1: %+v", out)
+		}
+		if len(out.Findings) != 1 || out.Findings[0].Severity != "high" || out.Findings[0].Line != 3 {
+			t.Fatalf("expected refined high finding at added.go:3, got %+v", out.Findings)
+		}
+	})
+
+	// (d) Stage-0 content policy refusal still fails normally (no findings exist yet),
+	// and MCP tool failures in follow-up rounds still fail after 1 retry.
+	t.Run("stage0_content_refusal_and_followup_mcp_failure_still_fail", func(t *testing.T) {
+		sub := t.TempDir()
+		fakeStage0 := filepath.Join(sub, "fake-pi-cyber-s0")
+		s0Script := `#!/bin/sh
+cat >/dev/null
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"Codex error: This content was flagged for possible cybersecurity risk."}}'
+exit 1
+`
+		if err := os.WriteFile(fakeStage0, []byte(s0Script), 0o755); err != nil {
+			t.Fatalf("write fakeStage0: %v", err)
+		}
+		rS0 := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakeStage0,
+			MaxFollowupRounds:  2,
+			RealHome:           realHome,
+			Timeout:            5 * time.Second,
+			followUpRetryDelay: -1,
+		}
+		if _, err := rS0.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 1094}); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected Stage-0 content refusal to return ErrRetryableRunner, got: %v", err)
+		}
+
+		cntMCP := filepath.Join(sub, "calls-mcp.txt")
+		fakeMCP := filepath.Join(sub, "fake-pi-mcp-cyber-text")
+		mcpScript := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0.\",\"findings\":[]}"}]}}'
+else
+  echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__get_file_context"}'
+  echo '{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"commit-pinned read failed closed: content_filter"}]}}'
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true}"}]}}'
+fi
+`, cntMCP, cntMCP, cntMCP)
+		if err := os.WriteFile(fakeMCP, []byte(mcpScript), 0o755); err != nil {
+			t.Fatalf("write fakeMCP: %v", err)
+		}
+		rMCP := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakeMCP,
+			MaxFollowupRounds:  1,
+			RealHome:           realHome,
+			Timeout:            5 * time.Second,
+			followUpRetryDelay: -1,
+		}
+		if _, err := rMCP.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 1095}); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected MCP tool failure to return ErrRetryableRunner even if text mentions content_filter, got: %v", err)
+		}
+
+		// Confirmed MCP failure on attempt 1 followed by empty stdout / no Pi events on
+		// retry attempt 2 MUST still fail with ErrRetryableRunner (never swallow outage).
+		cntEmptyRetry := filepath.Join(sub, "calls-empty-retry.txt")
+		fakeEmptyRetry := filepath.Join(sub, "fake-pi-empty-retry")
+		emptyRetryScript := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+case "$n" in
+  1)
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"high\",\"title\":\"Bug\",\"body\":\"desc\"}]}"}]}}'
+    ;;
+  2)
+    echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__get_file_context"}'
+    echo '{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"HTTP 503 Service Unavailable"}]}}'
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true}"}]}}'
+    ;;
+  3)
+    exit 0
+    ;;
+esac
+`, cntEmptyRetry, cntEmptyRetry, cntEmptyRetry)
+		if err := os.WriteFile(fakeEmptyRetry, []byte(emptyRetryScript), 0o755); err != nil {
+			t.Fatalf("write fakeEmptyRetry: %v", err)
+		}
+		rEmptyRetry := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakeEmptyRetry,
+			MaxFollowupRounds:  1,
+			RealHome:           realHome,
+			Timeout:            5 * time.Second,
+			followUpRetryDelay: -1,
+		}
+		if _, err := rEmptyRetry.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 1096}); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected confirmed MCP failure followed by empty-event retry to fail with ErrRetryableRunner, got: %v", err)
+		}
+
+		// Parser-classified MCP failure with MCPFailureReason=="" (1 successful TreeDB
+		// call + 1 unclassified failed TreeDB call mentioning "content_filter" +
+		// structured MCP outage summary) MUST be excluded from refusal fallback.
+		fakeMixedMCP := filepath.Join(sub, "fake-pi-mixed-mcp-outage")
+		mixedMCPScript := `#!/bin/sh
+cat >/dev/null
+echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}'
+echo '{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}'
+echo '{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__get_file_context"}'
+echo '{"type":"tool_execution_end","toolCallId":"t2","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"unclassified tool failure on content_filter symbol"}]}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"MCP tools were unavailable.\",\"findings\":[]}"}]}}'
+`
+		if err := os.WriteFile(fakeMixedMCP, []byte(mixedMCPScript), 0o755); err != nil {
+			t.Fatalf("write fakeMixedMCP: %v", err)
+		}
+		cntMixed := filepath.Join(sub, "calls-mixed.txt")
+		fakeMixedWrapper := filepath.Join(sub, "fake-pi-mixed-wrapper")
+		mixedWrapScript := fmt.Sprintf("#!/bin/sh\nn=0\n[ -f %q ] && n=$(cat %q)\nn=$((n+1))\necho \"$n\" > %q\nif [ \"$n\" -eq 1 ]; then\ncat >/dev/null\necho '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"summary\\\":\\\"Stage 0.\\\",\\\"findings\\\":[{\\\"path\\\":\\\"added.go\\\",\\\"line\\\":3,\\\"severity\\\":\\\"high\\\",\\\"title\\\":\\\"Bug\\\",\\\"body\\\":\\\"desc\\\"}]}\"}]}}'\nelse\nexec %q\nfi\n",
+			cntMixed, cntMixed, cntMixed, fakeMixedMCP)
+		if err := os.WriteFile(fakeMixedWrapper, []byte(mixedWrapScript), 0o755); err != nil {
+			t.Fatalf("write fakeMixedWrapper: %v", err)
+		}
+		rMixed := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakeMixedWrapper,
+			MaxFollowupRounds:  1,
+			RealHome:           realHome,
+			Timeout:            5 * time.Second,
+			followUpRetryDelay: -1,
+		}
+		if _, err := rMixed.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 1097}); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected parser-classified MCP outage with content_filter tool text to fail with ErrRetryableRunner, got: %v", err)
+		}
+
+		// Provider refusal whose refusal phrase appears beyond byte 300 of errorMessage
+		// (truncated in piErr) MUST still be classified from full tel.ErrorMessage.
+		longPrefix := strings.Repeat("provider diagnostic context ", 15) // > 400 bytes
+		cntLong := filepath.Join(sub, "calls-long.txt")
+		fakeLongRefusal := filepath.Join(sub, "fake-pi-long-refusal")
+		longScript := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0 kept.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"high\",\"title\":\"Long refusal kept\",\"body\":\"grounded\"}]}"}]}}'
+else
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"%s — This content was flagged for possible cybersecurity risk."}}'
+  exit 1
+fi
+`, cntLong, cntLong, cntLong, longPrefix)
+		if err := os.WriteFile(fakeLongRefusal, []byte(longScript), 0o755); err != nil {
+			t.Fatalf("write fakeLongRefusal: %v", err)
+		}
+		rLong := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakeLongRefusal,
+			MaxFollowupRounds:  1,
+			RealHome:           realHome,
+			Timeout:            5 * time.Second,
+			followUpRetryDelay: -1,
+		}
+		longOut, err := rLong.Review(context.Background(), ReviewRequest{
+			Repo:     "tree-db/demo",
+			RepoDir:  fx.MirrorDir,
+			PRNumber: 1093,
+			BaseSHA:  fx.BaseSHA,
+			HeadSHA:  fx.HeadSHA,
+		})
+		if err != nil {
+			t.Fatalf("expected long errorMessage refusal (>300 bytes) to preserve Stage-0 findings, got: %v", err)
+		}
+		if len(longOut.Findings) != 1 || longOut.Findings[0].Title != "Long refusal kept" {
+			t.Fatalf("expected preserved finding on >300B refusal, got %+v", longOut.Findings)
+		}
+
+		// Confirmed MCP outage on attempt 1 followed by provider content-policy refusal
+		// on retry attempt 2 MUST still fail with ErrRetryableRunner (never mask outage).
+		cntOutageThenRefusal := filepath.Join(sub, "calls-outage-refusal.txt")
+		fakeOutageThenRefusal := filepath.Join(sub, "fake-pi-outage-then-refusal")
+		outageRefusalScript := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+case "$n" in
+  1)
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"high\",\"title\":\"Bug\",\"body\":\"desc\"}]}"}]}}'
+    ;;
+  2)
+    echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__get_file_context"}'
+    echo '{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"HTTP 503 Service Unavailable"}]}}'
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true}"}]}}'
+    ;;
+  3)
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"Codex error: This content was flagged for possible cybersecurity risk."}}'
+    exit 1
+    ;;
+esac
+`, cntOutageThenRefusal, cntOutageThenRefusal, cntOutageThenRefusal)
+		if err := os.WriteFile(fakeOutageThenRefusal, []byte(outageRefusalScript), 0o755); err != nil {
+			t.Fatalf("write fakeOutageThenRefusal: %v", err)
+		}
+		rOutageRefusal := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakeOutageThenRefusal,
+			MaxFollowupRounds:  1,
+			RealHome:           realHome,
+			Timeout:            5 * time.Second,
+			followUpRetryDelay: -1,
+		}
+		if _, err := rOutageRefusal.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 1098}); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected confirmed MCP outage followed by refusal retry to fail with ErrRetryableRunner, got: %v", err)
+		}
+
+		// Unfinished pending tool call on attempt 1 (without ConfirmedFailure) followed
+		// by empty non-Pi output on retry attempt 2 MUST still fail with ErrRetryableRunner.
+		cntPendingThenEmpty := filepath.Join(sub, "calls-pending-empty.txt")
+		fakePendingThenEmpty := filepath.Join(sub, "fake-pi-pending-then-empty")
+		pendingEmptyScript := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+case "$n" in
+  1)
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"high\",\"title\":\"Bug\",\"body\":\"desc\"}]}"}]}}'
+    ;;
+  2)
+    echo '{"type":"tool_execution_start","toolCallId":"t_hang","toolName":"mcp__treedb__get_file_context"}'
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[]}}'
+    ;;
+  3)
+    exit 0
+    ;;
+esac
+`, cntPendingThenEmpty, cntPendingThenEmpty, cntPendingThenEmpty)
+		if err := os.WriteFile(fakePendingThenEmpty, []byte(pendingEmptyScript), 0o755); err != nil {
+			t.Fatalf("write fakePendingThenEmpty: %v", err)
+		}
+		rPendingEmpty := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakePendingThenEmpty,
+			MaxFollowupRounds:  1,
+			RealHome:           realHome,
+			Timeout:            5 * time.Second,
+			followUpRetryDelay: -1,
+		}
+		if _, err := rPendingEmpty.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 1099}); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected pending tool failure followed by empty retry output to fail with ErrRetryableRunner, got: %v", err)
+		}
+	})
 }
