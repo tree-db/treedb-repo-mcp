@@ -32,38 +32,65 @@ const (
 	pruneWriterYieldWait     = 5 * time.Millisecond
 )
 
-func (s *TraceStore) rollbackPruneStripWatermark(startNs int64) {
+func (s *TraceStore) noteStrippableWrite(startNs int64) {
 	if s == nil || startNs <= 0 {
 		return
 	}
-	for {
-		cur := s.pruneStrippedUntilNs.Load()
-		if cur == 0 || startNs >= cur {
-			return
+	s.pruneWatermarkMu.Lock()
+	if s.pruneStrippedUntilNs > 0 && startNs < s.pruneStrippedUntilNs {
+		s.pruneStrippedUntilNs = startNs
+		s.pruneWatermarkGen++
+	} else if s.pruneStripActivePasses > 0 && startNs < s.pruneStripActiveMaxCutoff {
+		s.pruneWatermarkGen++
+	}
+	s.pruneWatermarkMu.Unlock()
+}
+
+func (s *TraceStore) beginPruneStripPass(metaCutoff, payloadCutoff int64) (stripStart int64, genBefore uint64, finish func()) {
+	s.pruneWatermarkMu.Lock()
+	s.pruneStripActivePasses++
+	if payloadCutoff > s.pruneStripActiveMaxCutoff {
+		s.pruneStripActiveMaxCutoff = payloadCutoff
+	}
+	stripStart = metaCutoff
+	if s.pruneStrippedUntilNs > stripStart {
+		stripStart = s.pruneStrippedUntilNs
+	}
+	genBefore = s.pruneWatermarkGen
+	s.pruneWatermarkMu.Unlock()
+	return stripStart, genBefore, func() {
+		s.pruneWatermarkMu.Lock()
+		s.pruneStripActivePasses--
+		if s.pruneStripActivePasses <= 0 {
+			s.pruneStripActivePasses = 0
+			s.pruneStripActiveMaxCutoff = 0
 		}
-		s.pruneStripRollbackGen.Add(1)
-		if s.pruneStrippedUntilNs.CompareAndSwap(cur, startNs) {
-			return
-		}
+		s.pruneWatermarkMu.Unlock()
 	}
 }
 
-func (s *TraceStore) advancePruneStripWatermark(winEnd int64, rollbackGenBefore uint64) {
+func (s *TraceStore) advancePruneStripWatermark(winEnd int64, genBefore uint64) bool {
 	if s == nil || winEnd <= 0 {
-		return
+		return false
 	}
-	for {
-		if s.pruneStripRollbackGen.Load() != rollbackGenBefore {
-			return
-		}
-		cur := s.pruneStrippedUntilNs.Load()
-		if cur >= winEnd {
-			return
-		}
-		if s.pruneStrippedUntilNs.CompareAndSwap(cur, winEnd) {
-			return
-		}
+	s.pruneWatermarkMu.Lock()
+	defer s.pruneWatermarkMu.Unlock()
+	if s.pruneWatermarkGen != genBefore {
+		return false
 	}
+	if winEnd > s.pruneStrippedUntilNs {
+		s.pruneStrippedUntilNs = winEnd
+	}
+	return true
+}
+
+func (s *TraceStore) pruneStripWatermark() int64 {
+	if s == nil {
+		return 0
+	}
+	s.pruneWatermarkMu.Lock()
+	defer s.pruneWatermarkMu.Unlock()
+	return s.pruneStrippedUntilNs
 }
 
 func yieldPruneBetweenChunks(ctx context.Context, waiters *atomic.Int64) error {
@@ -265,16 +292,16 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 				endNs int64 // >0 when eligible to advance pruneStrippedUntilNs
 			}
 			var windows []stripWindow
+			var passGenBefore uint64
 			if s.opts.MetadataTTL <= 0 {
 				windows = []stripWindow{{
 					lower: collections.IndexRangeBound{Unbounded: true},
 					upper: collections.IndexRangeBound{Value: payloadCutoff, Inclusive: false},
 				}}
 			} else {
-				stripStart := metaCutoff
-				if wm := s.pruneStrippedUntilNs.Load(); wm > stripStart {
-					stripStart = wm
-				}
+				stripStart, genBefore, finishStripPass := s.beginPruneStripPass(metaCutoff, payloadCutoff)
+				defer finishStripPass()
+				passGenBefore = genBefore
 				stepNs := int64(pruneStripScanWindow)
 				for winStart := stripStart; winStart < payloadCutoff; {
 					winEnd := winStart + stepNs
@@ -300,7 +327,6 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 				if err := ctx.Err(); err != nil {
 					return res, err
 				}
-				rollbackGenBefore := s.pruneStripRollbackGen.Load()
 				candidateIDs, err := s.findIDsByStartNsRange(ctx, bypassCtx, win.lower, win.upper)
 				if err != nil {
 					return res, fmt.Errorf("traces: prune tier-1 scan: %w", err)
@@ -546,7 +572,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 				stripCursorBase += len(candidateIDs)
 				candidateIDs = nil
 				if win.endNs > 0 {
-					s.advancePruneStripWatermark(win.endNs, rollbackGenBefore)
+					s.advancePruneStripWatermark(win.endNs, passGenBefore)
 				}
 			}
 		}

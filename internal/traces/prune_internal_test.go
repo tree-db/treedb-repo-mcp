@@ -1280,7 +1280,7 @@ func TestTraceStore_PruneStripWindowedWatermarkAndLateBackfillRollback(t *testin
 		t.Fatalf("Prune(1) StrippedPayloads=%d, want 2", pr1.StrippedPayloads)
 	}
 	wantWM := now.Add(-14 * 24 * time.Hour).UnixNano()
-	if got := ts.pruneStrippedUntilNs.Load(); got != wantWM {
+	if got := ts.pruneStripWatermark(); got != wantWM {
 		t.Fatalf("pruneStrippedUntilNs=%d, want %d", got, wantWM)
 	}
 
@@ -1292,7 +1292,7 @@ func TestTraceStore_PruneStripWindowedWatermarkAndLateBackfillRollback(t *testin
 	}); err != nil {
 		t.Fatalf("WriteSpans(late): %v", err)
 	}
-	if got := ts.pruneStrippedUntilNs.Load(); got > lateTs {
+	if got := ts.pruneStripWatermark(); got > lateTs {
 		t.Fatalf("expected watermark rolled back <= %d, got %d", lateTs, got)
 	}
 	pr2, err := ts.Prune(ctx, now)
@@ -1305,5 +1305,68 @@ func TestTraceStore_PruneStripWindowedWatermarkAndLateBackfillRollback(t *testin
 	gotLate, ok, err := ts.GetSpan(ctx, "wm-tr-late", "sp-late")
 	if err != nil || !ok || !gotLate.PayloadStripped || gotLate.InputText != "" {
 		t.Fatalf("late span not stripped: ok=%v err=%v got=%+v", ok, err, gotLate)
+	}
+}
+
+func TestTraceStore_PruneStripWatermarkInvalidatesActiveWindowAndLaterWindows(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{
+		RawPayloadTTL:   14 * 24 * time.Hour,
+		MetadataTTL:     90 * 24 * time.Hour,
+		EnableEngineRLS: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	// Seed two spans in separate 6h windows on initial prune (watermark == 0).
+	t1 := now.Add(-20 * 24 * time.Hour).UnixNano()
+	t2 := now.Add(-15 * 24 * time.Hour).UnixNano()
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "aw-tr-1", SpanID: "sp1", TenantID: "tenant-a", StartNs: t1, InputText: "p1"},
+		{TraceID: "aw-tr-2", SpanID: "sp2", TenantID: "tenant-a", StartNs: t2, InputText: "p2"},
+	}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	// During the first prune (cur == 0), inject a late span inside an already-scanned
+	// window (t1 + 1s) right after window 1's strip chunk completes. Neither window 1
+	// nor window 2 may advance the watermark past it, so Prune(2) must strip it.
+	inWindowTs := t1 + int64(time.Second)
+	var injected atomic.Bool
+	ts.pruneAfterChunkHook = func(phase string, _ int) {
+		if phase == "strip" && injected.CompareAndSwap(false, true) {
+			if _, wErr := ts.WriteSpans(ctx, []SpanRecord{
+				{TraceID: "aw-tr-late", SpanID: "sp-late", TenantID: "tenant-a", StartNs: inWindowTs, InputText: "concurrent-late"},
+			}); wErr != nil {
+				t.Errorf("concurrent WriteSpans: %v", wErr)
+			}
+		}
+	}
+	pr1, err := ts.Prune(ctx, now)
+	ts.pruneAfterChunkHook = nil
+	if err != nil {
+		t.Fatalf("Prune(1): %v", err)
+	}
+	if pr1.StrippedPayloads != 2 {
+		t.Fatalf("Prune(1) StrippedPayloads=%d, want 2", pr1.StrippedPayloads)
+	}
+	if got := ts.pruneStripWatermark(); got > inWindowTs {
+		t.Fatalf("watermark advanced past concurrent active-window write: got=%d > inWindowTs=%d", got, inWindowTs)
+	}
+
+	pr2, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune(2): %v", err)
+	}
+	if pr2.StrippedPayloads != 1 {
+		t.Fatalf("Prune(2) StrippedPayloads=%d, want 1", pr2.StrippedPayloads)
+	}
+	gotLate, ok, err := ts.GetSpan(ctx, "aw-tr-late", "sp-late")
+	if err != nil || !ok || !gotLate.PayloadStripped || gotLate.InputText != "" {
+		t.Fatalf("concurrent active-window span not stripped: ok=%v err=%v got=%+v", ok, err, gotLate)
 	}
 }

@@ -61,19 +61,22 @@ type TraceStore struct {
 	asyncFlushTimeout    time.Duration // 0 defaults to defaultAsyncQueueFlushTimeout (2s)
 	asyncShutdownTimeout time.Duration // 0 defaults to 5s
 
-	tmplEnc               collections.TemplateV1Encoder
-	unflushedBytes        atomic.Int64
-	leafPackUnsupported   atomic.Bool
-	pruneMutationGen      atomic.Uint64
-	pruneSyncedGen        atomic.Uint64
-	pruneStripGen         atomic.Uint64
-	pruneStripSyncedGen   atomic.Uint64
-	pruneStrippedUntilNs  atomic.Int64                   // exclusive start_ns watermark already verified stripped
-	pruneStripRollbackGen atomic.Uint64                  // bumped whenever a late strippable span rolls back pruneStrippedUntilNs
-	syncDurableHook       func() error                   // optional test hook for syncDurable failure injection
-	pruneAfterChunkHook   func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
-	ownerUnlock           func()                         // releases per-directory ownership lock after clean-close marker publication
-	closeAfterBackendHook func()                         // optional test hook called after backend close and before clean-close marker publication
+	tmplEnc                   collections.TemplateV1Encoder
+	unflushedBytes            atomic.Int64
+	leafPackUnsupported       atomic.Bool
+	pruneMutationGen          atomic.Uint64
+	pruneSyncedGen            atomic.Uint64
+	pruneStripGen             atomic.Uint64
+	pruneStripSyncedGen       atomic.Uint64
+	pruneWatermarkMu          sync.Mutex
+	pruneStrippedUntilNs      int64                          // exclusive start_ns watermark already verified stripped
+	pruneWatermarkGen         uint64                         // bumped on any strippable write affecting an active strip pass or rewinding watermark
+	pruneStripActivePasses    int                            // active Prune Tier-1 strip passes
+	pruneStripActiveMaxCutoff int64                          // max payloadCutoff among active Tier-1 strip passes
+	syncDurableHook           func() error                   // optional test hook for syncDurable failure injection
+	pruneAfterChunkHook       func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
+	ownerUnlock               func()                         // releases per-directory ownership lock after clean-close marker publication
+	closeAfterBackendHook     func()                         // optional test hook called after backend close and before clean-close marker publication
 }
 
 // OpenTraceStore opens or creates a dedicated TreeDB trace store at dir.
@@ -814,6 +817,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	acceptedSpans := make([]SpanRecord, 0, len(spans))
 	rawJSONDocs := make([][]byte, 0, len(spans))
 	var keyArena []byte
+	var minStrippableStartNs int64
 	changed := make(totalsChange)
 	for i := range spans {
 		sp := spans[i]
@@ -837,8 +841,8 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		}
 		if hasStrippablePayload(&sp) {
 			sp.PayloadStripped = false
-			if sp.StartNs > 0 {
-				s.rollbackPruneStripWatermark(sp.StartNs)
+			if sp.StartNs > 0 && (minStrippableStartNs == 0 || sp.StartNs < minStrippableStartNs) {
+				minStrippableStartNs = sp.StartNs
 			}
 		}
 		if s.opts.PayloadCipher != nil {
@@ -937,6 +941,9 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 			return res, fmt.Errorf("traces: insert_backoff (attempt=%d): %w", attempt, ctx.Err())
 		case <-time.After(backoff):
 		}
+	}
+	if minStrippableStartNs > 0 {
+		s.noteStrippableWrite(minStrippableStartNs)
 	}
 	if err != nil {
 		if summaryPlan != nil {
