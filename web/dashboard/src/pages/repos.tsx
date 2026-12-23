@@ -1,6 +1,6 @@
 // Repos: the projects that this server reads, its reviews of pull requests, and its storage.
 import { adminAllowed, formatApiErr, githubSlug, isStandalone, normalizeSubview, SUBVIEWS } from '@app/views/repos-rules.js';
-import { type ReactNode, useLayoutEffect, useRef } from 'react';
+import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
 import { ActsProvider, onlyOnce, useNewActs } from '../shared/act';
 import { definePage, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';
 import { Body, type Part, readPart } from '../shared/tabs';
@@ -83,14 +83,19 @@ function Standalone() {
   );
 }
 
-function Panel({ part, active, children }: { part?: Part<unknown>; active: boolean; children: ReactNode }) {
-  if (!part && !active) return null;
+function Panel({ tab, part, children }: { tab: Tab; part?: Part<unknown>; children: ReactNode }) {
+  const active = tabOf(useFrame()) === tab;
+  // What is done here can end when another tab is open. That one is not read again for it, and this one is when it is opened.
+  const acts = useNewActs(async () => { if (tabOf(now) === tab) await page.refresh(now); });
+  const [opened, setOpened] = useState(active); // once it was, it stays with what is typed in it
+  if (active && !opened) setOpened(true);
+  if (!part && !opened && !active) return null;
   return (
     <div className="repos-subview-body" hidden={!active}>
       {Boolean(part?.data) && part?.error && (
         <div className="repos-inline-error" role="alert"><span>{part.error}</span><button type="button" className="btn btn-ghost btn-sm" onClick={again}>Retry</button></div>
       )}
-      {children}
+      <ActsProvider value={acts}>{children}</ActsProvider>
     </div>
   );
 }
@@ -99,7 +104,6 @@ function ReposPage({ loaded, replace }: PageProps<Answers>) {
   const frame = useFrame();
   const newest = useRef(loaded);
   useLayoutEffect(() => { newest.current = loaded; });
-  const acts = useNewActs(() => page.refresh(now));
   if (isStandalone(frame)) return <Standalone />;
   const tab = tabOf(frame);
   const { list, reviews, storage } = loaded?.data || {};
@@ -111,22 +115,20 @@ function ReposPage({ loaded, replace }: PageProps<Answers>) {
     replace(at, { ...at.data, storage: { path: STORAGE, data: { dash, schema: schema || before }, error } }, true);
   };
   return (
-    <ActsProvider value={acts}>
-      <div className="repos-view" data-view="repos" onKeyDown={onlyOnce}>
-        <div className="subtab-bar" role="tablist" aria-label="Repositories sections">
-          {SUBVIEWS.map(({ id, label }) => <button key={id} type="button" className="subtab-btn" role="tab" data-subview={id} aria-selected={tab === id} onClick={() => { if (tab !== id) frame.ui.setSubview(id); }}>{label}</button>)}
-        </div>
-        <Panel part={list} active={tab === 'list'}>
-          <Body part={list} active={tab === 'list'} retry={again}>{(data) => <RepoPanel data={data} active={tab === 'list'} admin={admin} />}</Body>
-        </Panel>
-        <Panel part={reviews} active={tab === 'reviews'}>
-          <ReviewPanel part={reviews} active={tab === 'reviews'} admin={admin} slug={slugOf(frame)} filter={filter} onFilter={(patch) => { filter = { ...filter, ...patch }; again(); }} />
-        </Panel>
-        <Panel part={storage} active={tab === 'storage'}>
-          <Body part={storage} active={tab === 'storage'} retry={again}>{(data) => <StoragePanels data={data} active={tab === 'storage'} onSchema={keepSchema} />}</Body>
-        </Panel>
+    <div className="repos-view" data-view="repos" onKeyDown={onlyOnce}>
+      <div className="subtab-bar" role="tablist" aria-label="Repositories sections">
+        {SUBVIEWS.map(({ id, label }) => <button key={id} type="button" className="subtab-btn" role="tab" data-subview={id} aria-selected={tab === id} onClick={() => { if (tab !== id) frame.ui.setSubview(id); }}>{label}</button>)}
       </div>
-    </ActsProvider>
+      <Panel tab="list" part={list}>
+        <Body part={list} active={tab === 'list'} retry={again}>{(data) => <RepoPanel data={data} active={tab === 'list'} admin={admin} />}</Body>
+      </Panel>
+      <Panel tab="reviews" part={reviews}>
+        <ReviewPanel part={reviews} active={tab === 'reviews'} admin={admin} slug={slugOf(frame)} filter={filter} onFilter={(patch) => { filter = { ...filter, ...patch }; again(); }} />
+      </Panel>
+      <Panel tab="storage" part={storage}>
+        <Body part={storage} active={tab === 'storage'} retry={again}>{(data) => <StoragePanels data={data} active={tab === 'storage'} onSchema={keepSchema} />}</Body>
+      </Panel>
+    </div>
   );
 }
 

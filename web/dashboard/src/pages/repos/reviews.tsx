@@ -202,14 +202,17 @@ export function ReviewPanel({ part, active, admin, slug, filter, onFilter }: { p
   const [open, setOpen] = useState(false);
   const [said, setSaid] = useState<Said | null>(null);
   const target = useRef<HTMLInputElement>(null);
-  const project = useRef(slug); // the one of the page
-  const offered = useRef(slug); // the one that was put into the field last; anything else was typed
+  const project = useRef({ name: state.repo, slug }); // the one of the page
+  const offered = useRef(project.current); // the one that was put into the field last; anything else was typed
   const [first] = useState(slug); // when the default of a field changes, the browser can put it over the project of a draft
   useLayoutEffect(() => {
     const pr = target.current!.form!.elements.namedItem('triggerReviewPR') as HTMLInputElement;
-    project.current = slug;
-    if (target.current!.value === offered.current && !pr.value) target.current!.value = offered.current = slug;
-  }, [slug]); // what somebody has typed stays
+    project.current = { name: state.repo, slug };
+    // What somebody has typed stays. With a number, only the GitHub name of the same project may still come.
+    if (target.current!.value !== offered.current.slug || (pr.value && state.repo !== offered.current.name)) return;
+    offered.current = project.current;
+    target.current!.value = slug;
+  }, [state.repo, slug]);
   const run = (text: (field: string) => string, form: HTMLFormElement, unchanged: () => boolean) => {
     const [repo, mode, pr] = [text('triggerReviewRepo'), text('triggerReviewMode'), Number(text('triggerReviewPR'))];
     if (!repo || !Number.isInteger(pr) || pr <= 0) return setSaid({ tone: 'danger', text: 'Enter a valid owner/repo and positive PR number.' });
@@ -223,7 +226,8 @@ export function ReviewPanel({ part, active, admin, slug, filter, onFilter }: { p
         ui.emitToast(done, 'ok');
         if (unchanged()) {
           form.reset();
-          target.current!.value = offered.current = project.current;
+          offered.current = project.current;
+          target.current!.value = project.current.slug;
         } // unless the next one is being typed
       },
       onError: (reason) => setSaid({ tone: 'danger', text: reason }),

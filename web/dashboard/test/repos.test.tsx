@@ -661,6 +661,69 @@ test('the filters and the form of the reviews stay when these cannot be read', a
   expect([$('.error-detail'), $$('tr[data-row]').length]).toEqual([null, 1]);
 });
 
+test('the GitHub name of a project is put in when it comes later, and never that of another one', async () => {
+  const names = { repos_list: [{ name: 'short', github_repo: 'org/full' }, { name: 'other', github_repo: 'org/other' }] };
+  await show({ items: [] }, { ...REVIEWS, repo: 'short', overview: { allow_repo_admin: true } });
+  await press(act('toggle-trigger-review'));
+  write('#triggerReviewPR', '7');
+  expect(valueOf('#triggerReviewRepo')).toBe('short');
+  await show({ items: [] }, { overview: { allow_repo_admin: true, ...names } });
+  expect(valueOf('#triggerReviewRepo')).toBe('org/full');
+  await show({ items: [] }, { repo: 'other' });
+  expect(valueOf('#triggerReviewRepo')).toBe('org/full');
+  await submit('#triggerReviewForm');
+  expect([api.post.mock.calls.map((call) => call[1]), valueOf('#triggerReviewRepo')]).toEqual([[{ repo: 'org/full', pr: 7 }], 'org/other']);
+  // Another project whose name comes late does not get the number of the one before.
+  await show({ items: [] }, { repo: 'late' });
+  write('#triggerReviewPR', '8');
+  await show({ items: [] }, { repo: 'other' });
+  await show({ items: [] }, { overview: { allow_repo_admin: true, repos_list: [...names.repos_list, { name: 'late', github_repo: 'org/late' }] } });
+  expect(valueOf('#triggerReviewRepo')).toBe('late');
+});
+
+test('what was done on one tab does not start the reading of another one again', async () => {
+  await show({ items: [review('a')] }, { ...REVIEWS, repo: 'org/a', overview: { allow_repo_admin: true } });
+  await press(act('toggle-trigger-review'));
+  write('#triggerReviewPR', '7');
+  const [sent, read] = [later(), later()];
+  api.post.mockReturnValueOnce(sent.promise);
+  await submit('#triggerReviewForm');
+  api.batch.mockReturnValueOnce(read.promise);
+  const asked = paths().length;
+  void page.refresh(at(STORAGE));
+  sent.done({});
+  await tick();
+  expect([api.batch.mock.calls.length, api.batch.mock.calls[0][1].signal.aborted, paths().length - asked]).toEqual([1, false, 0]);
+  expect(ui.emitToast.mock.calls).toEqual([['Review queued (queued) for org/a#7 (default).', 'ok']]);
+  read.done({ results: { dash: part({}), schema: part({ indexed_queries: 4 }) } });
+  await tick();
+  expect($('#schemaPanel').textContent).toContain('Indexed: 4');
+  // The tab where it was done is read again when it is opened, and at once when it is still open.
+  await show({ items: [review('a'), review('b')] }, REVIEWS);
+  expect($$('#autoReviewsPanel tr[data-row]').length).toBe(2);
+  const before = paths().length;
+  write('#triggerReviewPR', '8');
+  await submit('#triggerReviewForm');
+  expect(paths().length - before).toBe(1);
+});
+
+test('a review that was typed stays when the tab is left before the first reviews are there', async () => {
+  api.get.mockReturnValueOnce(new Promise(() => {}));
+  void page.refresh(at({ ...REVIEWS, repo: 'org/a', overview: { allow_repo_admin: true } }));
+  await press(act('toggle-trigger-review'));
+  write('#triggerReviewPR', '7');
+  const slow = later();
+  api.post.mockReturnValueOnce(slow.promise);
+  await submit('#triggerReviewForm');
+  await show(undefined, { subview: 'list' });
+  slow.fail(failure(409, 'busy'));
+  await tick();
+  expect([valueOf('#triggerReviewPR'), ui.emitToast.mock.calls.length]).toEqual(['7', 1]);
+  await submit('#triggerReviewForm');
+  expect([valueOf('#triggerReviewPR'), ui.emitToast.mock.calls.at(-1)]).toEqual(['', ['Review queued (queued) for org/a#7 (default).', 'ok']]);
+  expect($$('.repos-subview-body').length).toBe(2); // the storage was never opened
+});
+
 test('a review is asked for the project that is open, unless something else was typed', async () => {
   const to = async (name: string) => { await show({ items: [] }, { ...REVIEWS, repo: name }); return valueOf('#triggerReviewRepo'); };
   expect([await to('org/a'), await to('org/b')]).toEqual(['org/a', 'org/b']);
