@@ -1112,8 +1112,8 @@ func makeTotalsStuck(t *testing.T, ts *TraceStore, now time.Time) {
 	if err := other.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if err := ts.SyncDurable(); !errors.Is(err, collections.ErrConcurrentMutation) || !strings.Contains(err.Error(), ColTotals) {
-		t.Fatalf("SyncDurable = %v, want a conflict in %s", err, ColTotals)
+	if err := ts.manager.FlushAll(); !errors.Is(err, collections.ErrConcurrentMutation) || !strings.Contains(err.Error(), ColTotals) {
+		t.Fatalf("FlushAll = %v, want a conflict in %s", err, ColTotals)
 	}
 }
 
@@ -1164,6 +1164,144 @@ func TestTotals_StuckCollectionDoesNotStopWrites(t *testing.T) {
 	defer mu.Unlock()
 	if len(notes) != 2 || !strings.Contains(notes[0], "built again") {
 		t.Fatalf("reported errors = %q, want one for each repair", notes)
+	}
+}
+
+func TestTotals_AutoFlushRepairsStuckTotalsWithoutOverlappingMarker(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	r := rand.New(rand.NewPCG(13, 13))
+
+	t.Run("no log repairs on auto-flush and SyncDurable", func(t *testing.T) {
+		var mu sync.Mutex
+		var notes []string
+		opts := totalsTestOptions
+		opts.DisableColumnar = true
+		opts.AutoFlushBytes = 1
+		opts.NotifyError = func(err error) {
+			mu.Lock()
+			defer mu.Unlock()
+			notes = append(notes, err.Error())
+		}
+		ts := openTotalsStore(t, t.TempDir(), opts)
+		mustWrite(t, ts, randomSpans(r, 0, 200, now, 6*24*time.Hour)...)
+		buildAllTotals(t, ts)
+
+		// Pick an hour with no totals marker (older than MetadataTTL) so removeTotals
+		// has no IDs to delete and skips flushTotals.
+		sp := randomSpan(r, 9001, now.Add(-10*24*time.Hour), time.Second)
+		if hasTotalsBlock(t, ts, sp.StartNs) {
+			t.Fatalf("expected no marker for hour %d", sp.StartNs/hourNs)
+		}
+
+		makeTotalsStuck(t, ts, now)
+		res, err := ts.WriteSpans(ctx, []SpanRecord{sp})
+		if err != nil || res.Accepted != 1 {
+			t.Fatalf("WriteSpans = %+v, %v; want accepted=1 and nil err", res, err)
+		}
+		if err := ts.SyncDurable(); err != nil {
+			t.Fatalf("SyncDurable after auto-flush repair: %v", err)
+		}
+		buildAllTotals(t, ts)
+		if assertBlocksEqualSpans(t, ts) == 0 {
+			t.Fatal("no block was built again")
+		}
+		assertTotalsMatchFullCount(t, "after auto-flush repair", ts, now)
+
+		// Direct SyncDurable on a stuck collection without any overlapping write also repairs.
+		makeTotalsStuck(t, ts, now)
+		if err := ts.SyncDurable(); err != nil {
+			t.Fatalf("SyncDurable repair: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(notes) != 2 || !strings.Contains(notes[0], "built again") || !strings.Contains(notes[1], "built again") {
+			t.Fatalf("reported errors = %q, want one for each repair", notes)
+		}
+	})
+
+	t.Run("durable log preserves conflict error", func(t *testing.T) {
+		var notes []string
+		opts := totalsTestOptions
+		opts.NotifyError = func(err error) { notes = append(notes, err.Error()) }
+		ts := openTotalsStore(t, t.TempDir(), opts)
+		mustWrite(t, ts, randomSpans(r, 0, 100, now, 6*24*time.Hour)...)
+		buildAllTotals(t, ts)
+
+		sp := randomSpan(r, 9002, now.Add(-10*24*time.Hour), time.Second)
+		if hasTotalsBlock(t, ts, sp.StartNs) {
+			t.Fatalf("expected no marker for hour %d", sp.StartNs/hourNs)
+		}
+
+		conflict := fmt.Errorf("flush %s: %w", ColTotals, collections.ErrConcurrentMutation)
+		ts.opts.AutoFlushBytes = 1
+		ts.syncDurableHook = func() error { return conflict }
+		res, err := ts.WriteSpans(ctx, []SpanRecord{sp})
+		if res.Accepted != 1 || !errors.Is(err, collections.ErrConcurrentMutation) || !strings.Contains(err.Error(), ColTotals) {
+			t.Fatalf("WriteSpans = %+v, %v; want accepted=1 and %s conflict", res, err, ColTotals)
+		}
+		if err := ts.SyncDurable(); !errors.Is(err, collections.ErrConcurrentMutation) || !strings.Contains(err.Error(), ColTotals) {
+			t.Fatalf("SyncDurable = %v, want %s conflict", err, ColTotals)
+		}
+		if len(notes) != 0 {
+			t.Fatalf("reported errors = %q, want none on durable-log store", notes)
+		}
+	})
+}
+
+func TestTotals_BuildDueTotalsBoundsRefillRestarts(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Now().Truncate(time.Hour).Add(30 * time.Minute)
+	current := settledTotals(fixedNow) / hourNs
+	opts := totalsTestOptions
+	opts.DisableColumnar = true
+	ts := openTotalsStore(t, t.TempDir(), opts)
+
+	const numHours = 8
+	for h := 0; h < numHours; h++ {
+		at := fixedNow.Add(-time.Duration(h+2) * time.Hour).UnixNano()
+		mustWrite(t, ts, SpanRecord{TraceID: "t", SpanID: fmt.Sprintf("s-%d", h), StartNs: at})
+	}
+	// Finish current and current-1 so afterRead only fires on the missing older hours.
+	for _, hour := range []int64{current, current - 1} {
+		if err := ts.buildTotals(ctx, hour, fixedNow); err != nil {
+			t.Fatalf("buildTotals(%d): %v", hour, err)
+		}
+	}
+	missingBefore, _, err := ts.missingTotals(ctx, fixedNow)
+	if err != nil || len(missingBefore) != numHours {
+		t.Fatalf("missingBefore = %v (%d), err = %v; want %d", missingBefore, len(missingBefore), err, numHours)
+	}
+
+	var calls int
+	ts.totals.afterRead = func(int64) {
+		calls++
+		ts.totals.refill.Store(true)
+	}
+	err = ts.buildDueTotals(ctx, func() time.Time { return fixedNow }, false)
+	if !errors.Is(err, errTotalsRefillLimit) {
+		t.Fatalf("buildDueTotals err = %v, want %v", err, errTotalsRefillLimit)
+	}
+	if wantCalls := maxTotalsRefillsPerPass + 1; calls != wantCalls {
+		t.Fatalf("afterRead calls = %d, want %d", calls, wantCalls)
+	}
+	if !ts.totals.refill.Load() {
+		t.Fatal("expected refill to stay pending when buildDueTotals yields")
+	}
+
+	ts.totals.afterRead = nil
+	if err := ts.buildDueTotals(ctx, func() time.Time { return fixedNow }, false); err != nil {
+		t.Fatalf("follow-up buildDueTotals err = %v", err)
+	}
+	if ts.totals.refill.Load() {
+		t.Fatal("expected refill to be cleared after follow-up build")
+	}
+	if left, _, err := ts.missingTotals(ctx, fixedNow); err != nil || len(left) != 0 {
+		t.Fatalf("missing after follow-up = %v, err = %v; want none", left, err)
+	}
+	// Expect numHours blocks plus the pre-built current and current-1 hours.
+	if blocks := assertBlocksEqualSpans(t, ts); blocks != numHours+2 {
+		t.Fatalf("built %d blocks, want %d", blocks, numHours+2)
 	}
 }
 
