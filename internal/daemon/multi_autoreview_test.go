@@ -369,18 +369,18 @@ func TestMultiDaemon_TriggerAutoReview_OmitsDefaultModeOverride(t *testing.T) {
 
 	// Trigger without modeOverride -> response reports the effective retry mode (dry_run),
 	// and stored record retains dry_run.
-	queuedRec, statusCode, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 77, "")
+	queuedRec, statusCode, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 77, "", false)
 	if err != nil || statusCode != http.StatusAccepted {
 		t.Fatalf("TriggerAutoReview: status=%d err=%v", statusCode, err)
 	}
 	if queuedRec.Mode != config.AutoReviewModeDryRun {
 		t.Fatalf("expected queued response mode=dry_run, got %q", queuedRec.Mode)
 	}
-	dupRec, dupStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 77, "")
+	dupRec, dupStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 77, "", false)
 	if err != nil || dupStatus != http.StatusAccepted || dupRec.Mode != config.AutoReviewModeDryRun {
 		t.Fatalf("expected duplicate response mode=dry_run status=202, got status=%d mode=%q err=%v", dupStatus, dupRec.Mode, err)
 	}
-	dupExplicit, dupExplicitStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 77, config.AutoReviewModeComment)
+	dupExplicit, dupExplicitStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 77, config.AutoReviewModeComment, false)
 	if err != nil || dupExplicitStatus != http.StatusAccepted || dupExplicit.Mode != config.AutoReviewModeDryRun {
 		t.Fatalf("expected implicit-first retained mode=dry_run on explicit dup, got status=%d mode=%q err=%v", dupExplicitStatus, dupExplicit.Mode, err)
 	}
@@ -410,11 +410,11 @@ func TestMultiDaemon_TriggerAutoReview_OmitsDefaultModeOverride(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("MarkResult #78: %v", err)
 	}
-	expRec, expStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 78, config.AutoReviewModeComment)
+	expRec, expStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 78, config.AutoReviewModeComment, false)
 	if err != nil || expStatus != http.StatusAccepted || expRec.Mode != config.AutoReviewModeComment {
 		t.Fatalf("expected explicit-first queued mode=comment status=202, got status=%d mode=%q err=%v", expStatus, expRec.Mode, err)
 	}
-	impDupRec, impDupStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 78, "")
+	impDupRec, impDupStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 78, "", false)
 	if err != nil || impDupStatus != http.StatusAccepted || impDupRec.Mode != config.AutoReviewModeComment {
 		t.Fatalf("expected explicit-first retained mode=comment on implicit dup, got status=%d mode=%q err=%v", impDupStatus, impDupRec.Mode, err)
 	}
@@ -453,8 +453,142 @@ func TestMultiDaemon_TriggerAutoReview_OmitsDefaultModeOverride(t *testing.T) {
 	if res, _ := mgr.TrySubmitWithDisplayMode(cand3, md.resolveBackgroundDisplayMode(cand3, cfg)); res != autoreview.SubmitQueued {
 		t.Fatalf("expected background submit queued, got %q", res)
 	}
-	bgDupRec, bgDupStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 79, config.AutoReviewModeComment)
+	bgDupRec, bgDupStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 79, config.AutoReviewModeComment, false)
 	if err != nil || bgDupStatus != http.StatusAccepted || bgDupRec.Mode != config.AutoReviewModeDryRun {
 		t.Fatalf("expected background-first retained mode=dry_run on dup trigger, got status=%d mode=%q err=%v", bgDupStatus, bgDupRec.Mode, err)
+	}
+}
+
+func TestMultiDaemon_TriggerAutoReview_ForceRetry(t *testing.T) {
+	st, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	baseSHA := strings.Repeat("a", 40)
+	shaMap := map[string]string{
+		"/repos/tree-db/demo/pulls/10": strings.Repeat("1", 40),
+		"/repos/tree-db/demo/pulls/11": strings.Repeat("2", 40),
+		"/repos/tree-db/demo/pulls/12": strings.Repeat("3", 40),
+		"/repos/tree-db/demo/pulls/13": strings.Repeat("4", 40),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headSHA, ok := shaMap[r.URL.Path]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"title":"t","body":"b","html_url":"https://github.com/tree-db/demo/pull/1","state":"open","draft":false,"user":{"login":"dev","type":"User"},"base":{"sha":%q},"head":{"sha":%q}}`, baseSHA, headSHA)
+	}))
+	defer srv.Close()
+
+	cfg := config.AutoReviewConfig{
+		Enabled:   true,
+		Mode:      config.AutoReviewModeComment,
+		Allowlist: []string{"tree-db/*"},
+	}
+	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
+		Store:           st,
+		Config:          cfg,
+		RepoDirResolver: func(context.Context, string) (string, error) { return "", nil },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	md := &MultiDaemon{
+		regConfig:            config.RegistryConfig{AutoReview: &cfg},
+		autoReviewStore:      st,
+		autoReviewMgr:        mgr,
+		autoReviewAPIBase:    srv.URL,
+		autoReviewHTTPClient: srv.Client(),
+	}
+
+	// #10: exhausted terminal failed record (RetryCount=3, RetryAfter=0, shadow mode).
+	out10, err := st.TryClaim("tree-db/demo", 10, shaMap["/repos/tree-db/demo/pulls/10"], autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeShadow,
+		Runner:  config.AutoReviewRunnerPi,
+	})
+	if err != nil || !out10.Claimed {
+		t.Fatalf("TryClaim #10: claimed=%v err=%v", out10.Claimed, err)
+	}
+	if _, err := st.MarkResult(out10.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Mode:       config.AutoReviewModeShadow,
+		Error:      "terminal failure",
+		RetryCount: 3,
+		RetryAfter: 0,
+	}); err != nil {
+		t.Fatalf("MarkResult #10: %v", err)
+	}
+	// force=false remains blocked (returns 200 existing failed record).
+	recNoForce, stNoForce, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 10, "", false)
+	if err != nil || stNoForce != http.StatusOK || recNoForce.Status != autoreview.StatusFailed {
+		t.Fatalf("expected force=false to return 200 failed, got status=%d recStatus=%q err=%v", stNoForce, recNoForce.Status, err)
+	}
+	// force=true bypasses skip and queues while retaining more restrictive mode (shadow < comment).
+	recForce, stForce, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 10, "", true)
+	if err != nil || stForce != http.StatusAccepted || recForce.Status != "queued" || recForce.Mode != config.AutoReviewModeShadow {
+		t.Fatalf("expected force=true to queue shadow, got status=%d rec=%+v err=%v", stForce, recForce, err)
+	}
+
+	// #11: skipped record can be forced.
+	out11, err := st.TryClaim("tree-db/demo", 11, shaMap["/repos/tree-db/demo/pulls/11"], autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeShadow,
+	})
+	if err != nil || !out11.Claimed {
+		t.Fatalf("TryClaim #11: claimed=%v err=%v", out11.Claimed, err)
+	}
+	if _, err := st.MarkResult(out11.Record.ID, autoreview.ResultUpdate{
+		Status: autoreview.StatusSkipped,
+		Mode:   config.AutoReviewModeShadow,
+		Error:  "superseded",
+	}); err != nil {
+		t.Fatalf("MarkResult #11: %v", err)
+	}
+	recSkipNoForce, stSkipNoForce, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 11, "", false)
+	if err != nil || stSkipNoForce != http.StatusOK || recSkipNoForce.Status != autoreview.StatusSkipped {
+		t.Fatalf("expected force=false on skipped to return 200 skipped, got status=%d rec=%+v err=%v", stSkipNoForce, recSkipNoForce, err)
+	}
+	recSkipForce, stSkipForce, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 11, "", true)
+	if err != nil || stSkipForce != http.StatusAccepted || recSkipForce.Status != "queued" {
+		t.Fatalf("expected force=true on skipped to queue, got status=%d rec=%+v err=%v", stSkipForce, recSkipForce, err)
+	}
+
+	// #12: active non-stale running record is NEVER stolen even with force=true.
+	out12, err := st.TryClaim("tree-db/demo", 12, shaMap["/repos/tree-db/demo/pulls/12"], autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeShadow,
+	})
+	if err != nil || !out12.Claimed {
+		t.Fatalf("TryClaim #12: claimed=%v err=%v", out12.Claimed, err)
+	}
+	recRunForce, stRunForce, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 12, "", true)
+	if err != nil || stRunForce != http.StatusOK || recRunForce.Status != autoreview.StatusRunning {
+		t.Fatalf("expected force=true on active running to return 200 running, got status=%d rec=%+v err=%v", stRunForce, recRunForce, err)
+	}
+
+	// #13: completed record is NOT overwritten even with force=true.
+	out13, err := st.TryClaim("tree-db/demo", 13, shaMap["/repos/tree-db/demo/pulls/13"], autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeComment,
+	})
+	if err != nil || !out13.Claimed {
+		t.Fatalf("TryClaim #13: claimed=%v err=%v", out13.Claimed, err)
+	}
+	if _, err := st.MarkResult(out13.Record.ID, autoreview.ResultUpdate{
+		Status: autoreview.StatusCompleted,
+		Mode:   config.AutoReviewModeComment,
+	}); err != nil {
+		t.Fatalf("MarkResult #13: %v", err)
+	}
+	recDoneForce, stDoneForce, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 13, "", true)
+	if err != nil || stDoneForce != http.StatusOK || recDoneForce.Status != autoreview.StatusCompleted {
+		t.Fatalf("expected force=true on completed to return 200 completed, got status=%d rec=%+v err=%v", stDoneForce, recDoneForce, err)
 	}
 }

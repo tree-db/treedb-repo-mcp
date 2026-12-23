@@ -21,13 +21,19 @@ import (
 func TestDashboardAutoReviewsAPIAndHTMLSafety(t *testing.T) {
 	tmp := t.TempDir()
 	headSHA := strings.Repeat("a", 40)
+	headSHA8 := strings.Repeat("c", 40)
 	baseSHA := strings.Repeat("b", 40)
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 
 	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/repos/tree-db/demo/pulls/7" {
+		switch r.URL.Path {
+		case "/repos/tree-db/demo/pulls/7":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"number":7,"title":"PR 7","html_url":"https://github.com/tree-db/demo/pull/7","draft":false,"created_at":%q,"updated_at":%q,"head":{"sha":%q},"base":{"sha":%q},"user":{"login":"alice","type":"User"}}`, nowISO, nowISO, headSHA, baseSHA)
+			return
+		case "/repos/tree-db/demo/pulls/8":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"number":8,"title":"PR 8","html_url":"https://github.com/tree-db/demo/pull/8","draft":false,"created_at":%q,"updated_at":%q,"head":{"sha":%q},"base":{"sha":%q},"user":{"login":"alice","type":"User"}}`, nowISO, nowISO, headSHA8, baseSHA)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -190,5 +196,48 @@ func TestDashboardAutoReviewsAPIAndHTMLSafety(t *testing.T) {
 	}
 	if strings.Contains(recHTML.Body.String(), "onclick=") || strings.Contains(reposJS, "onclick=") {
 		t.Fatal("expected unified dashboard and repos.js to have zero inline onclick= handlers")
+	}
+
+	// 5. Verify optional "force" boolean on POST /api/auto-reviews/run using isolated PR #8.
+	reqBadForce := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/run", bytes.NewBufferString(`{"repo":"tree-db/demo","pr":8,"force":"yes"}`))
+	reqBadForce.Header.Set("Content-Type", "application/json")
+	recBadForce := httptest.NewRecorder()
+	hAdmin.ServeHTTP(recBadForce, reqBadForce)
+	if recBadForce.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on non-boolean force, got %d: %s", recBadForce.Code, recBadForce.Body.String())
+	}
+
+	arStore := mdAdmin.AutoReviewStore()
+	recID8 := autoreview.ReviewRecordID("tree-db/demo", 8, headSHA8)
+	if _, err := arStore.TryClaim("tree-db/demo", 8, headSHA8, autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeShadow,
+	}); err != nil {
+		t.Fatalf("seed TryClaim #8: %v", err)
+	}
+	if _, err := arStore.MarkResult(recID8, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Mode:       config.AutoReviewModeShadow,
+		Error:      "exhausted terminal failure",
+		RetryCount: 3,
+		RetryAfter: 0,
+	}); err != nil {
+		t.Fatalf("seed MarkResult #8: %v", err)
+	}
+
+	reqNoForce := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/run", bytes.NewBufferString(`{"repo":"tree-db/demo","pr":8}`))
+	reqNoForce.Header.Set("Content-Type", "application/json")
+	recNoForce := httptest.NewRecorder()
+	hAdmin.ServeHTTP(recNoForce, reqNoForce)
+	if recNoForce.Code != http.StatusOK {
+		t.Fatalf("expected 200 on exhausted failed record without force, got %d: %s", recNoForce.Code, recNoForce.Body.String())
+	}
+
+	reqForce := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/run", bytes.NewBufferString(`{"repo":"tree-db/demo","pr":8,"force":true}`))
+	reqForce.Header.Set("Content-Type", "application/json")
+	recForce := httptest.NewRecorder()
+	hAdmin.ServeHTTP(recForce, reqForce)
+	if recForce.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on exhausted failed record with force=true, got %d: %s", recForce.Code, recForce.Body.String())
 	}
 }

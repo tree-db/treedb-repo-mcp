@@ -3,7 +3,9 @@ package autoreview_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -848,6 +850,146 @@ func TestStore_MultiHandleStaleReclaimVsMarkResultSerialization(t *testing.T) {
 		}
 		if got.Status != autoreview.StatusCompleted || got.GitHubReviewID != int64(500+i) || got.StaleReclaimed {
 			t.Fatalf("iter %d completed record was clobbered by stale reclaim: %+v", i, got)
+		}
+	}
+}
+
+func TestStore_TryClaim_ForceRetryFailed(t *testing.T) {
+	t.Parallel()
+
+	st, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	t0 := time.Date(2026, 12, 23, 2, 0, 0, 0, time.UTC)
+	baseSHA := strings.Repeat("a", 40)
+
+	// 1. Exhausted terminal failed record (RetryCount=3, RetryAfter=0).
+	head1 := strings.Repeat("1", 40)
+	c1, err := st.TryClaim("tree-db/demo", 1, head1, autoreview.ClaimOptions{BaseSHA: baseSHA, Mode: "shadow", Now: t0})
+	if err != nil || !c1.Claimed {
+		t.Fatalf("seed c1: claimed=%v err=%v", c1.Claimed, err)
+	}
+	if _, err := st.MarkResult(c1.Record.ID, autoreview.ResultUpdate{
+		Status:     autoreview.StatusFailed,
+		Mode:       "shadow",
+		Error:      "exhausted",
+		RetryCount: 3,
+		RetryAfter: 0,
+		Now:        t0,
+	}); err != nil {
+		t.Fatalf("MarkResult c1: %v", err)
+	}
+	if out, err := st.TryClaim("tree-db/demo", 1, head1, autoreview.ClaimOptions{
+		BaseSHA:          baseSHA,
+		Mode:             "shadow",
+		AllowRetryFailed: true,
+		ForceRetryFailed: false,
+		Now:              t0.Add(time.Hour),
+	}); err != nil || out.Claimed {
+		t.Fatalf("expected non-forced retry on exhausted failure to stay blocked, claimed=%v err=%v", out.Claimed, err)
+	}
+	if out, err := st.TryClaim("tree-db/demo", 1, head1, autoreview.ClaimOptions{
+		BaseSHA:          baseSHA,
+		Mode:             "shadow",
+		AllowRetryFailed: true,
+		ForceRetryFailed: true,
+		Now:              t0.Add(time.Hour),
+	}); err != nil || !out.Claimed || out.Record.Status != autoreview.StatusRunning || out.Record.RetryCount != 3 || out.PreviousFailed == nil {
+		t.Fatalf("expected ForceRetryFailed to reclaim exhausted failure preserving RetryCount=3, out=%+v err=%v", out, err)
+	}
+
+	// 2. StaleReclaimed failed record can be force-reclaimed (clearing StaleReclaimed).
+	head2 := strings.Repeat("2", 40)
+	c2, err := st.TryClaim("tree-db/demo", 2, head2, autoreview.ClaimOptions{BaseSHA: baseSHA, Mode: "comment", Now: t0})
+	if err != nil || !c2.Claimed {
+		t.Fatalf("seed c2: claimed=%v err=%v", c2.Claimed, err)
+	}
+	if _, err := st.MarkResult(c2.Record.ID, autoreview.ResultUpdate{
+		Status:         autoreview.StatusFailed,
+		Mode:           "comment",
+		StaleReclaimed: true,
+		Error:          "stale",
+		Now:            t0,
+	}); err != nil {
+		t.Fatalf("MarkResult c2: %v", err)
+	}
+	if out, err := st.TryClaim("tree-db/demo", 2, head2, autoreview.ClaimOptions{
+		BaseSHA:          baseSHA,
+		Mode:             "comment",
+		ForceRetryFailed: true,
+		Now:              t0.Add(time.Minute),
+	}); err != nil || !out.Claimed || out.Record.StaleReclaimed {
+		t.Fatalf("expected ForceRetryFailed to reclaim StaleReclaimed failure, out=%+v err=%v", out, err)
+	}
+
+	// 3. StatusSkipped can be force-reclaimed, but non-forced stays blocked.
+	head3 := strings.Repeat("3", 40)
+	c3, err := st.TryClaim("tree-db/demo", 3, head3, autoreview.ClaimOptions{BaseSHA: baseSHA, Mode: "shadow", Now: t0})
+	if err != nil || !c3.Claimed {
+		t.Fatalf("seed c3: claimed=%v err=%v", c3.Claimed, err)
+	}
+	if _, err := st.MarkResult(c3.Record.ID, autoreview.ResultUpdate{
+		Status: autoreview.StatusSkipped,
+		Mode:   "shadow",
+		Error:  "superseded",
+		Now:    t0,
+	}); err != nil {
+		t.Fatalf("MarkResult c3: %v", err)
+	}
+	if out, err := st.TryClaim("tree-db/demo", 3, head3, autoreview.ClaimOptions{
+		BaseSHA:          baseSHA,
+		Mode:             "shadow",
+		AllowRetryFailed: true,
+		ForceRetryFailed: false,
+		Now:              t0.Add(time.Minute),
+	}); err != nil || out.Claimed {
+		t.Fatalf("expected non-forced retry on skipped to stay blocked, claimed=%v err=%v", out.Claimed, err)
+	}
+	if out, err := st.TryClaim("tree-db/demo", 3, head3, autoreview.ClaimOptions{
+		BaseSHA:          baseSHA,
+		Mode:             "shadow",
+		ForceRetryFailed: true,
+		Now:              t0.Add(time.Minute),
+	}); err != nil || !out.Claimed || out.Record.Status != autoreview.StatusRunning {
+		t.Fatalf("expected ForceRetryFailed to reclaim skipped record, out=%+v err=%v", out, err)
+	}
+
+	// 4. Active non-stale StatusRunning is NEVER stolen.
+	if out, err := st.TryClaim("tree-db/demo", 3, head3, autoreview.ClaimOptions{
+		BaseSHA:          baseSHA,
+		Mode:             "shadow",
+		Timeout:          8 * time.Minute,
+		ForceRetryFailed: true,
+		Now:              t0.Add(2 * time.Minute),
+	}); err != nil || out.Claimed {
+		t.Fatalf("expected active running record not to be stolen, out=%+v err=%v", out, err)
+	}
+
+	// 5. Terminal non-failed/non-skipped statuses are NEVER overwritten.
+	for i, status := range []string{
+		autoreview.StatusCompleted,
+		autoreview.StatusShadow,
+		autoreview.StatusDryRun,
+		autoreview.StatusSkippedAlreadyPosted,
+	} {
+		head := fmt.Sprintf("%040x", 0x10+i)
+		c, err := st.TryClaim("tree-db/demo", 10+i, head, autoreview.ClaimOptions{BaseSHA: baseSHA, Mode: "shadow", Now: t0})
+		if err != nil || !c.Claimed {
+			t.Fatalf("seed %s: claimed=%v err=%v", status, c.Claimed, err)
+		}
+		if _, err := st.MarkResult(c.Record.ID, autoreview.ResultUpdate{Status: status, Mode: "shadow", Now: t0}); err != nil {
+			t.Fatalf("MarkResult %s: %v", status, err)
+		}
+		if out, err := st.TryClaim("tree-db/demo", 10+i, head, autoreview.ClaimOptions{
+			BaseSHA:          baseSHA,
+			Mode:             "shadow",
+			ForceRetryFailed: true,
+			Now:              t0.Add(time.Hour),
+		}); err != nil || out.Claimed || out.Record.Status != status {
+			t.Fatalf("expected ForceRetryFailed not to overwrite %s, out=%+v err=%v", status, out, err)
 		}
 	}
 }

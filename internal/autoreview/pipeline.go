@@ -267,12 +267,26 @@ func (m *MultiPassRunner) ReviewV2(ctx context.Context, req ReviewRequest) (retR
 			effProvider = p
 		}
 	}
+	reviewCtx := ctx
+	var collector *piTraceCollector
 	if m.TraceStore != nil && traceID != "" {
+		if existing, ok := piTraceCollectorFromContext(ctx); ok {
+			collector = existing
+		} else {
+			collector = &piTraceCollector{}
+			reviewCtx = withPiTraceCollector(ctx, collector)
+		}
 		defer func() {
-			if !anyPiSpanPersisted && !usedPiPass {
+			reviewEnd := time.Now()
+			deferred := collector.drain()
+			if len(deferred) == 0 && !anyPiSpanPersisted && !usedPiPass {
 				return
 			}
-			reviewEnd := time.Now()
+			for _, pt := range deferred {
+				if persistPiTraceSpansWithWriteFn(ctx, pt.traceStore, pt.provider, pt.model, pt.logf, pt.req, pt.traceID, pt.round, pt.start, pt.prompt, pt.raw, collector.writeFn) {
+					anyPiSpanPersisted = true
+				}
+			}
 			provider := strings.TrimSpace(effProvider)
 			if provider == "" {
 				provider = strings.TrimSpace(m.Config.RunnerProvider)
@@ -281,7 +295,7 @@ func (m *MultiPassRunner) ReviewV2(ctx context.Context, req ReviewRequest) (retR
 			if model == "" {
 				model = strings.TrimSpace(m.Config.RunnerModel)
 			}
-			rootPersisted := persistPiReviewRootSpan(ctx, m.TraceStore, req, traceID, start, reviewEnd, provider, model, retErr, m.Logf)
+			rootPersisted := persistPiReviewRootSpanWithWriteFn(ctx, m.TraceStore, req, traceID, start, reviewEnd, provider, model, retErr, m.Logf, collector.writeFn)
 			if anyPiSpanPersisted || rootPersisted {
 				retOut.TraceID = traces.DeriveTraceID(traceID)
 			} else {
@@ -290,13 +304,13 @@ func (m *MultiPassRunner) ReviewV2(ctx context.Context, req ReviewRequest) (retR
 		}()
 	}
 
-	pass1, p1Raw, err := m.pass1Decompose(ctx, req)
+	pass1, p1Raw, err := m.pass1Decompose(reviewCtx, req)
 	recordPassTrace(p1Raw.usedPi, p1Raw.tracePersisted, p1Raw.provider)
 	if err != nil {
 		return ReviewReportV2{}, ReviewOutput{Runner: p1Raw.runner, Provider: effProvider, Model: p1Raw.model}, fmt.Errorf("autoreview: pass1 decompose: %w", err)
 	}
 
-	report, p2Out, p2Raw, err := m.pass2Audit(ctx, req, pass1)
+	report, p2Out, p2Raw, err := m.pass2Audit(reviewCtx, req, pass1)
 	recordPassTrace(p2Raw.usedPi, p2Raw.tracePersisted, p2Raw.provider)
 	if err != nil {
 		return ReviewReportV2{}, ReviewOutput{Runner: p2Raw.runner, Provider: effProvider, Model: p2Raw.model}, fmt.Errorf("autoreview: pass2 audit: %w", err)
@@ -313,7 +327,7 @@ func (m *MultiPassRunner) ReviewV2(ctx context.Context, req ReviewRequest) (retR
 	if m.Pass3 != nil && len(report.Findings) > 0 {
 		p3Cfg := m.Config.EffectivePassConfig(3)
 		p3Start := time.Now()
-		p3Res, p3Err := m.Pass3.Defend(ctx, Pass3DefendRequest{
+		p3Res, p3Err := m.Pass3.Defend(reviewCtx, Pass3DefendRequest{
 			ReviewRequest: req,
 			Pass1:         pass1,
 			Pass2:         report,
@@ -852,7 +866,22 @@ func runRawCLIPrompt(ctx context.Context, r *CLIRunner, req ReviewRequest, promp
 	}
 	if kind == config.AutoReviewRunnerPi && r.TraceStore != nil && traceID != "" && stdout.buf.Len() > 0 {
 		rawCopy := append([]byte(nil), stdout.buf.Bytes()...)
-		if r.persistPiTraceSpans(ctx, req, traceID, round, start, prompt, rawCopy) {
+		if collector, ok := piTraceCollectorFromContext(ctx); ok {
+			// Defer trace persistence off the shared multipass review deadline so a
+			// slow TraceStore never starves subsequent passes or citation grounding.
+			collector.add(piDeferredPassTrace{
+				traceStore: r.TraceStore,
+				provider:   r.Provider,
+				model:      r.Model,
+				logf:       r.Logf,
+				req:        req,
+				traceID:    traceID,
+				round:      round,
+				start:      start,
+				prompt:     prompt,
+				raw:        rawCopy,
+			})
+		} else if r.persistPiTraceSpans(ctx, req, traceID, round, start, prompt, rawCopy) {
 			meta.tracePersisted = true
 		}
 	}
