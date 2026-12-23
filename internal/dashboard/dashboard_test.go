@@ -1227,9 +1227,9 @@ func TestDashboard_TraceAPIsAndDisabledFallback(t *testing.T) {
 	assets := readAllEmbeddedAppAssets(t)
 	for _, marker := range []string{
 		"Trace Explorer",
-		"data-trace-id",
-		"data-span-id",
-		"data-session-id",
+		"trace_id",
+		"span_id",
+		"session_id",
 		"display_name",
 		"latest_prompt_preview",
 		"active_repo",
@@ -1255,15 +1255,10 @@ func TestDashboardTraceExplorerAndAgentsNoInlineOnclickXSS(t *testing.T) {
 		t.Fatalf("XSS regression: found inline onclick= handler in unified dashboard assets")
 	}
 
-	// Verify delegated click listeners and data-* attributes are wired for Trace Explorer & Sessions.
-	for _, required := range []string{
-		`addEventListener('click'`,
-		`data-trace-id`,
-		`data-span-id`,
-		`data-session-id`,
-	} {
-		if !strings.Contains(assets, required) {
-			t.Fatalf("expected delegated data-* wiring %q in unified dashboard assets", required)
+	// Names and texts come from agents. They are added as text, never as HTML.
+	for _, forbidden := range []string{"dangerouslySetInnerHTML", ".innerHTML", ".outerHTML", "insertAdjacentHTML", "document.write"} {
+		if strings.Contains(assets, forbidden) {
+			t.Fatalf("XSS regression: found %q in unified dashboard assets", forbidden)
 		}
 	}
 }
