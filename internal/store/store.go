@@ -2496,7 +2496,7 @@ func (s *Store) MaintainColumnHygieneIfNeeded(ctx context.Context) (bool, error)
 	if skip {
 		return false, nil
 	}
-	return s.rebuildVectorIndexesContextLockedWithWork(ctx, false, false, nil, false, s.allColumnStoreCollections()...)
+	return s.rebuildVectorIndexesContextLockedWithWork(ctx, false, false, nil, false, true, s.allColumnStoreCollections()...)
 }
 
 func (s *Store) compactCollectionColumnStoreLocked(ctx context.Context, col *collections.Collection, opts collections.ColumnStoreCompactOptions) (collections.ColumnStoreCompactStats, error) {
@@ -2545,16 +2545,16 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, force bool, gcA
 	}
 	s.maintainMu.Lock()
 	defer s.maintainMu.Unlock()
-	_, err := s.rebuildVectorIndexesContextLockedWithWork(ctx, force, gcAll, logf, true, cols...)
+	_, err := s.rebuildVectorIndexesContextLockedWithWork(ctx, force, gcAll, logf, true, false, cols...)
 	return err
 }
 
 func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), cols ...*collections.Collection) error {
-	_, err := s.rebuildVectorIndexesContextLockedWithWork(ctx, force, gcAll, logf, true, cols...)
+	_, err := s.rebuildVectorIndexesContextLockedWithWork(ctx, force, gcAll, logf, true, false, cols...)
 	return err
 }
 
-func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), allowPendingExplicit bool, cols ...*collections.Collection) (bool, error) {
+func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), allowPendingExplicit bool, isolateColErrors bool, cols ...*collections.Collection) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -2680,8 +2680,9 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		}
 	}
 
-	handleSoftBudgetColErr := func(col *collections.Collection, colName, phase string, err error) bool {
-		if isFatalStoreMaintenanceError(ctx, err) {
+	var isolatedColErrs []error
+	handleIsolatedColErr := func(col *collections.Collection, colName, phase string, softOnly bool, err error) bool {
+		if (!softOnly && !isolateColErrors) || isFatalStoreMaintenanceError(ctx, err) {
 			return false
 		}
 		softBudgetWarnAny = true
@@ -2689,7 +2690,14 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		if col == s.RepoChunks {
 			s.InvalidateRepoVectorPolicyCache()
 		}
-		reasons = append(reasons, fmt.Sprintf("%s:soft_budget_%s_err(%v)", colName, phase, err))
+		tag := "isolated"
+		if softOnly {
+			tag = "soft_budget"
+		}
+		reasons = append(reasons, fmt.Sprintf("%s:%s_%s_err(%v)", colName, tag, phase, err))
+		if !softOnly {
+			isolatedColErrs = append(isolatedColErrs, fmt.Errorf("%s (%s): %w", colName, phase, err))
+		}
 		return true
 	}
 
@@ -2720,7 +2728,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 				s.InvalidateRepoVectorPolicyCache()
 			}
 			if err := it.col.CloseVectorIndexPreparedSearchCache(); err != nil {
-				if it.softBudgetOnly && handleSoftBudgetColErr(it.col, it.colName, "close_cache", err) {
+				if handleIsolatedColErr(it.col, it.colName, "close_cache", it.softBudgetOnly, err) {
 					it.softBudgetSkipped = true
 					continue
 				}
@@ -2757,7 +2765,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		it.probedGC = true
 		it.dry, it.dryErr, it.baseGraphGen, it.baseGraphGenKnown, closeErr = s.probeColumnAssetGCDryRun(ctx, it.col, it.hasStamp, it.stamp)
 		if closeErr != nil {
-			if it.softBudgetOnly && handleSoftBudgetColErr(it.col, it.colName, "probe_cache", closeErr) {
+			if handleIsolatedColErr(it.col, it.colName, "probe_cache", it.softBudgetOnly, closeErr) {
 				it.softBudgetSkipped = true
 				continue
 			}
@@ -2785,7 +2793,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		}
 		plan, planErr := it.col.CompactStoragePlan(ctx, CompactStoragePlanOptionsForHygiene(HygieneMetadataOnlyThresholdBytes))
 		if planErr != nil {
-			if it.softBudgetOnly && handleSoftBudgetColErr(it.col, it.colName, "plan", planErr) {
+			if handleIsolatedColErr(it.col, it.colName, "plan", it.softBudgetOnly, planErr) {
 				it.softBudgetSkipped = true
 				it.needsGC = false
 				continue
@@ -2885,7 +2893,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 			})
 			compactDur += time.Since(cStart)
 			if cErr != nil {
-				if it.softBudgetOnly && handleSoftBudgetColErr(it.col, it.colName, "compact", cErr) {
+				if handleIsolatedColErr(it.col, it.colName, "compact", it.softBudgetOnly, cErr) {
 					continue
 				}
 				if it.col == s.RepoChunks {
@@ -2933,7 +2941,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 				}
 			}
 			if err != nil {
-				if it.softBudgetOnly && handleSoftBudgetColErr(it.col, it.colName, "rebuild", err) {
+				if handleIsolatedColErr(it.col, it.colName, "rebuild", it.softBudgetOnly, err) {
 					if didColCompact {
 						addGCCol(it.col)
 					}
@@ -3002,8 +3010,9 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 	}
 	if len(gcCols) == 0 {
 		updateRepoVectorHealthy()
-		emitLog(nil)
-		return compactedAny || rebuiltAny, nil
+		joinedErr := errors.Join(isolatedColErrs...)
+		emitLog(joinedErr)
+		return compactedAny || rebuiltAny, joinedErr
 	}
 	if err := ctx.Err(); err != nil {
 		if repoChunksChecked {
@@ -3074,7 +3083,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		// quantized mmap views) before running ColumnAssetGC so stale generation
 		// assets are not pinned against reclamation.
 		if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
-			if isSoftOnly && handleSoftBudgetColErr(col, col.Meta().Name, "gc_cache", err) {
+			if handleIsolatedColErr(col, col.Meta().Name, "gc_cache", isSoftOnly, err) {
 				continue
 			}
 			if repoChunksChecked {
@@ -3090,7 +3099,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		}
 		if err != nil {
 			s.clearColHygieneStamp(col)
-			if isSoftOnly && handleSoftBudgetColErr(col, col.Meta().Name, "gc", err) {
+			if handleIsolatedColErr(col, col.Meta().Name, "gc", isSoftOnly, err) {
 				continue
 			}
 			if repoChunksChecked {
@@ -3129,8 +3138,9 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 	}
 	gcDur = time.Since(gcStart)
 	updateRepoVectorHealthy()
-	emitLog(nil)
-	return compactedAny || rebuiltAny || didGCWork, nil
+	joinedErr := errors.Join(isolatedColErrs...)
+	emitLog(joinedErr)
+	return compactedAny || rebuiltAny || didGCWork, joinedErr
 }
 
 // isRetryableVectorIndexRebuildError reports whether err is a strictly

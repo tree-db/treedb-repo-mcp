@@ -650,4 +650,30 @@ func TestStore_RebuildVectorIndexesContext_IsolatesOpportunisticSoftBudgetErrors
 	if err := st.RebuildVectorIndexesContext(ctx, st.GHItems); !errors.Is(err, collections.ErrColumnAssetReachabilityIncomplete) {
 		t.Fatalf("expected direct RebuildVectorIndexesContext(GHItems) to fail closed with ErrColumnAssetReachabilityIncomplete, got %v", err)
 	}
+
+	// Background MaintainColumnHygieneIfNeeded must report the GHItems error
+	// while still continuing past GHItems to reclaim superseded RepoChunks HNSW
+	// generations in the same sweep.
+	if len(searchQuantizedVector(t, st, st.RepoChunks, "Isolated00").Results) == 0 {
+		t.Fatalf("expected RepoChunks quantized search hits before out-of-band rebuild")
+	}
+	if _, err := st.RepoChunks.RebuildVectorIndex(store.VectorIndexName); err != nil {
+		t.Fatalf("out-of-band RepoChunks RebuildVectorIndex: %v", err)
+	}
+	if !st.CollectionNeedsColumnHygiene(ctx, st.RepoChunks) {
+		t.Fatalf("expected RepoChunks CollectionNeedsColumnHygiene=true before MaintainColumnHygieneIfNeeded")
+	}
+	didWork, mErr := st.MaintainColumnHygieneIfNeeded(ctx)
+	if !errors.Is(mErr, collections.ErrColumnAssetReachabilityIncomplete) {
+		t.Fatalf("expected MaintainColumnHygieneIfNeeded to surface GHItems reachability error, got %v", mErr)
+	}
+	if !didWork {
+		t.Fatalf("expected MaintainColumnHygieneIfNeeded didWork=true after reclaiming RepoChunks assets despite GHItems error")
+	}
+	if err := os.Remove(foreignPath); err != nil {
+		t.Fatalf("Remove(%s): %v", foreignPath, err)
+	}
+	if _, err := st.MaintainColumnHygieneIfNeeded(ctx); err != nil {
+		t.Fatalf("expected clean MaintainColumnHygieneIfNeeded after removing foreign file, got %v", err)
+	}
 }

@@ -2381,11 +2381,11 @@ func (m *MultiDaemon) maintainFleetColumnHygiene(ctx context.Context) {
 
 	anyDidWork := false
 	if m.globalMem != nil {
-		if stats, err := m.globalMem.MaintainIfNeeded(passCtx); err != nil {
+		if stats, acquired, err := m.globalMem.TryMaintainIfNeeded(passCtx); err != nil {
 			if passCtx.Err() == nil {
 				m.logf("[global-memory] maintain column hygiene warning: %v", err)
 			}
-		} else if stats.Compacted {
+		} else if acquired && stats.Compacted {
 			anyDidWork = true
 		}
 	}
@@ -2398,9 +2398,6 @@ func (m *MultiDaemon) maintainFleetColumnHygiene(ctx context.Context) {
 		}
 		st := mr.ActiveStore()
 		if st == nil || st.ReadOnly() || !st.HasEmbedder() {
-			continue
-		}
-		if !st.NeedsColumnHygiene(passCtx) {
 			continue
 		}
 		repoCtx, cancel := mr.repoContext(passCtx)
@@ -2417,16 +2414,16 @@ func (m *MultiDaemon) maintainFleetColumnHygiene(ctx context.Context) {
 		})
 		release()
 		cancel()
+		if didWork {
+			anyDidWork = true
+			mr.Daemon.invalidateStorageCache()
+			m.logf("[%s] column hygiene compacted/reclaimed column_assets", mr.Name)
+		}
 		if err != nil {
 			if passCtx.Err() == nil {
 				m.logf("[%s] maintain column hygiene warning: %v", mr.Name, err)
 			}
 			continue
-		}
-		if didWork {
-			anyDidWork = true
-			mr.Daemon.invalidateStorageCache()
-			m.logf("[%s] column hygiene compacted/reclaimed column_assets", mr.Name)
 		}
 	}
 	if anyDidWork {
