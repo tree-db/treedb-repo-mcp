@@ -1003,7 +1003,6 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 
 	flushIDs := make([][]byte, 0, summaryBackfillPage)
 	flushDocs := make([][]byte, 0, summaryBackfillPage)
-	flushTraceIDs := make([]string, 0, summaryBackfillPage)
 	flushBatch := func() error {
 		if len(flushIDs) == 0 {
 			return nil
@@ -1015,7 +1014,6 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 		if s.summaries.resetGen.Load() != startResetGen {
 			flushIDs = flushIDs[:0]
 			flushDocs = flushDocs[:0]
-			flushTraceIDs = flushTraceIDs[:0]
 			return nil
 		}
 		err := s.mutateSummaries(ctx, func(col *collections.Collection) error {
@@ -1026,14 +1024,11 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 		} else if ctx.Err() == nil {
 			err = s.resetSummaries(err)
 		}
-		if err == nil && s.summaries.resetGen.Load() == startResetGen {
-			for _, tid := range flushTraceIDs {
-				s.clearSummaryUnreadable(tid)
-			}
-		}
+		// Do not clear unreadable markers here: a write that failed after this
+		// trace was scanned would not be included in this batch. Leave clearing
+		// to rebuildSingleSummary after its activeRebuilds check and flush.
 		flushIDs = flushIDs[:0]
 		flushDocs = flushDocs[:0]
-		flushTraceIDs = flushTraceIDs[:0]
 		return err
 	}
 	appendCur := func() error {
@@ -1047,7 +1042,6 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 		}
 		flushIDs = append(flushIDs, traceSummaryKey(curID))
 		flushDocs = append(flushDocs, raw)
-		flushTraceIDs = append(flushTraceIDs, curID)
 		hasCur = false
 		if len(flushIDs) >= summaryBackfillPage {
 			return flushBatch()
@@ -1138,46 +1132,53 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 		return nil
 	}
 
-	// Reconcile any traces written concurrently during the backfill scan.
-	if err := s.reconcileDirtySummaries(ctx); err != nil {
-		return err
-	}
-	if s.summaries.resetGen.Load() != startResetGen {
-		return nil
-	}
-
-	settledPruneGen := startPruneGen
-	if s.pruneMutationGen.Load() != startPruneGen {
-		// A prune overlapped this backfill; leave PruneGen at startPruneGen so
-		// the worker immediately re-runs backfillAllSummaries and reads fall back.
-		s.wakeSummaries()
-	}
-	if err := s.lockWriteOp(ctx, "summaries:backfill_finish"); err != nil {
-		return err
-	}
-	if s.summaries.resetGen.Load() != startResetGen {
-		s.unlockWrite()
-		return nil
-	}
-	// Do not mark ready while any trace summary remains unreadable on disk.
-	ready := settledPruneGen == s.pruneMutationGen.Load() && s.summaries.unreadableCount.Load() == 0
-	stateErr = s.writeSummariesState(ctx, traceSummariesStateDoc{
-		V:         traceSummaryVersion,
-		Ready:     ready,
-		RebuiltAt: time.Now().UTC().UnixNano(),
-		PruneGen:  settledPruneGen,
-	})
-	resetAfterState := s.summaries.resetGen.Load() != startResetGen
-	if stateErr == nil && !resetAfterState {
-		s.summaries.reconciledPruneGen.Store(settledPruneGen)
-		if ready {
-			s.summaries.hasReadyState.Store(true)
-			s.markSummariesReady(true)
+	// Reconcile any traces written concurrently during the backfill scan in
+	// bounded passes, and verify under writeSem that no unreadable marker or
+	// trace rebuild remains before publishing readiness.
+	const maxBackfillDrainPasses = 4
+	for drainPass := 0; drainPass < maxBackfillDrainPasses; drainPass++ {
+		if err := s.reconcileDirtySummaries(ctx); err != nil {
+			return err
 		}
-	}
-	s.unlockWrite()
-	if stateErr != nil {
-		return stateErr
+		if s.summaries.resetGen.Load() != startResetGen {
+			return nil
+		}
+		if err := s.lockWriteOp(ctx, "summaries:backfill_finish"); err != nil {
+			return err
+		}
+		if s.summaries.resetGen.Load() != startResetGen {
+			s.unlockWrite()
+			return nil
+		}
+		pruneSettled := startPruneGen == s.pruneMutationGen.Load()
+		repairPending := s.summaries.unreadableCount.Load() > 0 ||
+			len(s.summaries.pendingRebuild) > 0 ||
+			len(s.summaries.activeRebuilds) > 0
+		if !pruneSettled || !repairPending || drainPass == maxBackfillDrainPasses-1 {
+			// Do not mark ready while any prune, unreadable marker, or trace
+			// rebuild remains pending.
+			ready := pruneSettled && !repairPending
+			if !ready {
+				s.wakeSummaries()
+			}
+			stateErr = s.writeSummariesState(ctx, traceSummariesStateDoc{
+				V:         traceSummaryVersion,
+				Ready:     ready,
+				RebuiltAt: time.Now().UTC().UnixNano(),
+				PruneGen:  startPruneGen,
+			})
+			resetAfterState := s.summaries.resetGen.Load() != startResetGen
+			if stateErr == nil && !resetAfterState {
+				s.summaries.reconciledPruneGen.Store(startPruneGen)
+				if ready {
+					s.summaries.hasReadyState.Store(true)
+					s.markSummariesReady(true)
+				}
+			}
+			s.unlockWrite()
+			return stateErr
+		}
+		s.unlockWrite()
 	}
 	return nil
 }
