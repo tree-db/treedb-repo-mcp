@@ -1390,3 +1390,94 @@ func TestTraceSummaries_BackfillNotReadyWhilePendingRebuild(t *testing.T) {
 	}
 	assertSummariesMatchSpanScan(t, "after pending rebuild drained", ts, ListTracesQuery{Limit: 10})
 }
+
+func TestTraceSummaries_ReconcileDirtyPreserves1024Budget(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-dirty-budget")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	const total = 520 // > 4 * 128 (old coupled budget) and > 512
+	batch := make([]SpanRecord, total)
+	for i := range batch {
+		batch[i] = SpanRecord{
+			TraceID: fmt.Sprintf("budget-%04d", i),
+			SpanID:  "s1",
+			OpName:  "chat",
+			Status:  "ok",
+			StartNs: now.Add(-time.Duration(i+1) * time.Second).UnixNano(),
+		}
+	}
+	if _, err := ts.WriteSpans(ctx, batch); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := range batch {
+		ts.summaries.pendingRebuild[batch[i].TraceID] = struct{}{}
+	}
+	ts.unlockWrite()
+
+	if err := ts.reconcileDirtySummaries(ctx); err != nil {
+		t.Fatalf("reconcileDirtySummaries: %v", err)
+	}
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	remaining := len(ts.summaries.pendingRebuild)
+	ts.unlockWrite()
+	if remaining != 0 {
+		t.Fatalf("pendingRebuild remaining = %d, want 0 (summaryDirtyRepairPage must stay decoupled from summaryBackfillPage=%d)", remaining, summaryBackfillPage)
+	}
+}
+
+func TestTraceSummaries_ReconcileDirtyRequeuesOnAbort(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-dirty-requeue")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "req-1", SpanID: "s1", OpName: "chat", Status: "ok", StartNs: now.Add(-2 * time.Minute).UnixNano()},
+		{TraceID: "req-2", SpanID: "s1", OpName: "chat", Status: "ok", StartNs: now.Add(-1 * time.Minute).UnixNano()},
+	}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	// Backfill first so both on-disk summaries are clean (dirty == 0).
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries: %v", err)
+	}
+
+	injectedErr := errors.New("injected rebuild failure")
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ts.summaries.pendingRebuild["req-1"] = struct{}{}
+	ts.summaries.pendingRebuild["req-2"] = struct{}{}
+	ts.summaries.rebuildHook = func(string) error { return injectedErr }
+	ts.unlockWrite()
+
+	if err := ts.reconcileDirtySummaries(ctx); !errors.Is(err, injectedErr) {
+		t.Fatalf("reconcileDirtySummaries err = %v, want injected error", err)
+	}
+
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, has1 := ts.summaries.pendingRebuild["req-1"]
+	_, has2 := ts.summaries.pendingRebuild["req-2"]
+	ts.summaries.rebuildHook = nil
+	ts.unlockWrite()
+	if !has1 || !has2 {
+		t.Fatalf("expected both clean-on-disk pending traces requeued on abort: req-1=%v req-2=%v", has1, has2)
+	}
+}
