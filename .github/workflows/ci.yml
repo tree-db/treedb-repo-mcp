@@ -132,7 +132,7 @@ jobs:
                 dashboard=true
                 go_full=true
                 ;;
-              scripts/sync-agent-site.mjs)
+              scripts/sync-agent-site.mjs|web/dashboard/*)
                 dashboard=true
                 ;;
               docs/*|*.md)
@@ -317,4 +317,7 @@ jobs:
         with:
           node-version: "22"
       - run: node scripts/sync-agent-site.mjs --check design-source
+      # The React pages: types, tests, and that the checked-in build is that of the source.
+      - run: npm ci --ignore-scripts --no-audit --no-fund && npm run check
+        working-directory: web/dashboard
       - run: bash -c 'shopt -s nullglob; node --test internal/dashboard/outcomes.test.mjs internal/dashboard/app/shell.test.mjs internal/dashboard/app/views/*.test.mjs'
