@@ -1,19 +1,27 @@
-// Telemetry: the calls that agents made, how the tools did, and the sessions. The list of traces (#865)
-// and the page of one trace (#866) follow; until then the frame uses the older page.
-import { CORE_SUBVIEWS, buildDashboardQuery, buildEventsQuery, buildSessionsQuery, normalizeSubview } from '@app/views/telemetry-rules.js';
+// Telemetry: the calls that agents made, how the tools did, the sessions and the traces. The page of
+// one trace follows (#866); until then the frame uses the older page.
+import { CORE_SUBVIEWS, MAX_EMPTY_PAGES, buildDashboardQuery, buildEventsQuery, buildSessionsQuery, buildTraceRollupsQuery, buildTracesQuery, newOnPage, normalizeSubview } from '@app/views/telemetry-rules.js';
+import { changeFilters, filtersFrom, placeOf } from '@app/views/trace-filters.js';
 import { Activity, type ReactNode, useState } from 'react';
-import { definePage, type Frame, type Loading, type PageProps, useFrame, withoutSearch } from '../shared/page';
+import { definePage, type Frame, type Loading, type PageProps, type Place, useFrame, withoutSearch } from '../shared/page';
 import { EmptyState } from '../shared/parts';
 import { type CallFilters, Calls, NO_CALL_FILTERS } from './telemetry/calls';
 import { type Part, useSummary } from './telemetry/parts';
 import { NO_SESSION_FILTERS, Sessions } from './telemetry/sessions';
 import { Clients, Failures, Health } from './telemetry/totals';
+import type { Finding } from './telemetry/trace-filters';
+import { type OlderPage, Traces } from './telemetry/traces';
 
-interface Answers { events?: Part; dash?: Part; sessions?: Part }
+interface Answers { events?: Part; dash?: Part; sessions?: Part; traces?: Part; rollups?: Part }
+type Params = Record<string, string>;
 
 const NONE = { calls: NO_CALL_FILTERS, sessions: NO_SESSION_FILTERS };
 let filters = NONE; // the applied ones; the server is asked for them
 let now: Frame;
+// In Traces the filters are in the address. A change is there before the page is refreshed with it.
+let nextParams: Params | null = null;
+let older: OlderPage | null = null; // the page of the list of traces, when it is not the first
+let loads = 0; // one that was overtaken no longer moves that page
 
 const tabOf = ({ state }: Frame): string => normalizeSubview(state.subview);
 const memoryOnly = ({ state }: Frame) => state.overview?.mode === 'memory-serve';
@@ -21,37 +29,51 @@ const PATH = {
   events: ({ state }: Frame): string => buildEventsQuery(state, filters.calls),
   dash: ({ state }: Frame): string => buildDashboardQuery(state),
   sessions: ({ state }: Frame): string => buildSessionsQuery(state, filters.sessions),
+  traces: ({ state }: Frame): string => buildTracesQuery(state, filtersFrom(state.params), older as any),
+  rollups: ({ state }: Frame): string => buildTraceRollupsQuery(state, filtersFrom(state.params)),
 };
+type Id = keyof typeof PATH;
 // What a tab cannot do without.
-const mainOf = (tab: string) => (tab === 'calls' ? 'events' : tab === 'sessions' ? 'sessions' : 'dash');
-const FAILED = { events: 'Failed to load MCP call events', dash: 'Failed to load telemetry summary', sessions: 'Failed to load sessions' };
+const mainOf = (tab: string): Id => (tab === 'calls' ? 'events' : tab === 'sessions' || tab === 'traces' ? tab : 'dash');
+const WITH: Record<string, Id[]> = { sessions: ['sessions'], traces: ['traces', 'rollups'] };
+const FAILED = { events: 'Failed to load MCP call events', dash: 'Failed to load telemetry summary', sessions: 'Failed to load sessions', traces: 'Failed to load traces', rollups: 'Failed to load trace rollups' };
 
 async function load(frame: Frame, { signal, before, shown }: Loading<Answers>): Promise<Answers> {
   const tab = tabOf(frame);
   const have = shown?.data || {};
-  if (memoryOnly(frame) || tab === 'traces') return have;
+  if (memoryOnly(frame)) return have;
   const main = mainOf(tab);
   const ready = have[main]?.path === PATH[main](frame) && !have[main].error;
   // These four tabs are loaded together, so going from one to another does not ask again.
   if (ready && CORE_SUBVIEWS.has(tab) && CORE_SUBVIEWS.has(tabOf(before)) && tab !== tabOf(before)) return have;
 
-  const wanted = tab === 'sessions' ? ['sessions'] as const : ['events', 'dash'] as const;
-  let results: Record<string, any> = {};
-  let failed = '';
-  try {
-    ({ results } = await frame.api.batch(wanted.map((id) => ({ id, path: PATH[id](frame) })), { signal }));
-  } catch (err) {
-    failed = (err as Error)?.message;
+  const read = async (ids: Id[]): Promise<Answers> => {
+    const paths = ids.map((id) => ({ id, path: PATH[id](frame) }));
+    let results: Record<string, any> = {};
+    let failed = '';
+    try {
+      ({ results } = await frame.api.batch(paths, { signal }));
+    } catch (err) {
+      failed = (err as Error)?.message;
+    }
+    return Object.fromEntries(paths.map(({ id, path }) => {
+      const { status, body } = results[id] || {};
+      return [id, status >= 200 && status < 300 && body
+        ? { path, data: body, error: '' }
+        : { path, data: have[id]?.path === path ? have[id].data : null, error: failed || body?.error || FAILED[id] }];
+    }));
+  };
+  const page = older;
+  const mine = loads += 1;
+  let answers = await read(WITH[tab] || ['events', 'dash']);
+  // A page can have only long traces that were listed before. What is older comes after them.
+  for (let i = 0; i < MAX_EMPTY_PAGES && page?.seen && older === page && loads === mine && !signal?.aborted; i += 1) {
+    const { data } = answers.traces || {};
+    if (!data?.older_until || newOnPage(data, page).length > 0) break;
+    Object.assign(page, { until: data.older_until, after: data.older_after });
+    answers = { ...answers, ...await read(['traces']) };
   }
-  const answers = { ...have };
-  for (const id of wanted) {
-    const path = PATH[id](frame);
-    const { status, body } = results[id] || {};
-    answers[id] = status >= 200 && status < 300 && body
-      ? { path, data: body, error: '' }
-      : { path, data: have[id]?.path === path ? have[id].data : null, error: failed || body?.error || FAILED[id] };
-  }
-  return answers;
+  return { ...have, ...answers };
 }
 
 // Nothing of other filters, another project or another time stays on the page. Rows of another search do, until the new ones come.
@@ -68,6 +90,19 @@ function showCalls(more: Partial<CallFilters>) {
   if (tabOf(now) === 'calls') return change({ calls });
   filters = { ...filters, calls };
   now.ui.setSubview('calls');
+}
+
+function goToTraces(params: Params, place: Place = {}) {
+  nextParams = params;
+  now.ui.navigate('telemetry', { subview: 'traces', ...place, params });
+}
+const params = (): Params => nextParams || now.state.params || {};
+const filterTraces = (patch: Params) => goToTraces(changeFilters(params(), patch));
+const openFound = (found: { field: string; value: string }, place?: Place) => goToTraces(placeOf(found, params()), place);
+
+function turnTo(page: OlderPage | null) {
+  older = page;
+  void showPage();
 }
 
 function MemoryOnly() {
@@ -91,11 +126,13 @@ function TelemetryPage({ loaded }: PageProps<Answers>) {
   const [opened] = useState(() => new Set<string>());
   opened.add(tab);
   const [linked, setLinked] = useState('');
+  const [finding, setFinding] = useState<Finding>({ text: '', error: '' });
+  const find = (patch: Partial<Finding>) => setFinding((old) => ({ ...old, ...patch }));
   const named = (state.params?.session_id || '').trim();
   if (tab === 'sessions' && named !== linked) setLinked(named); // in Traces, the same name is a filter
   if (memoryOnly(frame)) return <MemoryOnly />;
 
-  const { events, dash, sessions } = loaded?.data || {};
+  const { events, dash, sessions, traces, rollups } = loaded?.data || {};
   const totals = { dash: still(dash, PATH.dash(frame)), retry, onCalls: showCalls };
   const failures = totals.dash?.data?.overview?.failure_groups?.length || 0;
   // A tab keeps its filters, open rows and order while another one is shown.
@@ -126,6 +163,20 @@ function TelemetryPage({ loaded }: PageProps<Answers>) {
         {pane('failures', <Failures {...totals} />)}
         {pane('clients', <Clients {...totals} />)}
         {pane('sessions', <Sessions part={still(sessions, PATH.sessions(frame))} applied={filters.sessions} linked={linked} onApply={(next) => change({ sessions: next })} retry={retry} />)}
+        {pane('traces', state.params?.trace_id && traces?.data?.enabled !== false ? null : (
+          <Traces
+            part={still(traces, PATH.traces(frame))}
+            path={PATH.traces(frame)}
+            rollups={still(rollups, PATH.rollups(frame))}
+            page={older}
+            finding={finding}
+            onFind={find}
+            onFilter={(patch) => { filterTraces(patch); if (finding.error) find({ error: '' }); }}
+            onOpen={openFound}
+            onPage={turnTo}
+            retry={retry}
+          />
+        ))}
       </div>
     </section>
   );
@@ -136,25 +187,34 @@ const page = definePage<Answers>({
   title: 'Telemetry',
   searchPlaceholder: 'Filter tools, calls, errors, sessions, or traces…',
   Page: TelemetryPage,
-  keyOf: (frame) => (tabOf(frame) === 'traces' ? 'traces' : PATH[mainOf(tabOf(frame))](frame)),
+  keyOf: (frame) => PATH[mainOf(tabOf(frame))](frame),
   load,
-  searches: (frame) => !memoryOnly(frame) && ['calls', 'sessions'].includes(tabOf(frame)), // the other tabs choose from what is there
+  searches: (frame) => !memoryOnly(frame) && ['calls', 'sessions', 'traces'].includes(tabOf(frame)), // the other tabs choose from what is there
 });
 const retry = () => void page.refresh(now);
+const showPage = () => page.refresh(now);
+
+function follow(frame: Frame) {
+  now = frame;
+  // An older page belongs to one list. Another text or filter starts at the newest again.
+  if (tabOf(frame) === 'traces' && older && older.scope !== buildTracesQuery(frame.state, filtersFrom(frame.state.params))) older = null;
+}
 
 export default {
   ...page,
   mount(frame: Frame) {
     filters = NONE;
-    now = frame;
+    older = nextParams = null;
+    follow(frame);
     page.mount(frame);
   },
   refresh(frame: Frame, signal?: AbortSignal) {
-    now = frame;
+    nextParams = null;
+    follow(frame);
     return page.refresh(frame, signal);
   },
   onSearch(frame: Frame) {
-    now = frame;
+    follow(frame);
     page.onSearch(frame);
   },
 };

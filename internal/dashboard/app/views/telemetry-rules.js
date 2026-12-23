@@ -8,6 +8,9 @@ const TRACE_VALID_WINDOWS = new Set(['1h', '24h', '7d', '30d']);
 export const CALLS_PAGE_SIZE = 30;
 const CALL_SUMMARY_KEYS = ['query', 'phrase', 'name', 'names', 'symbols', 'path', 'paths', 'trace_id', 'repo'];
 const CALL_SUMMARY_MAX = 120;
+export const FROM_SESSION = 'Taken from the agent registered for this session. The trace itself does not record it.';
+export const MAX_TOP_ERRORS = 3;
+export const MAX_EMPTY_PAGES = 10;
 
 export function normalizeSubview(raw) {
   const s = String(raw || '').trim().toLowerCase();
@@ -169,4 +172,35 @@ export function summarizeCall(ev) {
   text = text.replace(/\s+/g, ' ').trim();
   if (!text) return '—';
   return text.length > CALL_SUMMARY_MAX ? `${text.slice(0, CALL_SUMMARY_MAX - 1).trimEnd()}…` : text;
+}
+
+// Totals and lists stop at a scan limit. Say so instead of looking complete.
+export function partialDataNote(roll, list) {
+  const notes = [];
+  if (roll?.truncated) {
+    const n = Number(roll.total_spans || 0).toLocaleString('en-US');
+    notes.push(`Partial data: totals cover the newest ${n} spans scanned, not the full window.`);
+  }
+  // A text search explains its own coverage next to its results.
+  if (list?.has_more && !list.search && !list.older_until) {
+    notes.push(`The list shows the newest ${list.traces?.length || 0} matching traces. Older ones exist.`);
+  }
+  if (list?.truncated && !list.search) {
+    notes.push(list.older_until
+      ? 'Not all steps were read, so the numbers of long traces may be too low.'
+      : 'Partial list: the scan stopped early, so traces may be missing and row totals may be low.');
+  }
+  return notes.join(' ');
+}
+
+export function nsToMs(ns) {
+  const v = Number(ns || 0);
+  if (!Number.isFinite(v) || v <= 0) return 0;
+  return v / 1e6;
+}
+
+// A long trace has spans in the time of several pages. It is listed on the first.
+export function newOnPage(list, page) {
+  const traces = Array.isArray(list?.traces) ? list.traces : [];
+  return page?.seen ? traces.filter((t) => !page.seen.has(t.trace_id)) : traces;
 }
