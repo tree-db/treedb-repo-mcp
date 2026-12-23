@@ -1214,3 +1214,179 @@ func TestTraceSummaries_KeptAfterCleanClose(t *testing.T) {
 		})
 	}
 }
+
+// Finding 1 (#839): backfillAllSummaries must not clear unreadable markers in
+// flushBatch because a failed WriteSpans after the scan may not be included in
+// that batch. The marker stays set until rebuildSingleSummary completes its
+// activeRebuilds check and flushes successfully.
+func TestTraceSummaries_BackfillKeepsUnreadableUntilRebuild(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{DisableColumnar: true})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+	ts.summaries.inUse.Store(true)
+
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "t1", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now.Add(-2 * time.Minute).UnixNano(), InputTokens: 10},
+	}); err != nil {
+		t.Fatalf("WriteSpans seed: %v", err)
+	}
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries seed: %v", err)
+	}
+
+	// Simulate a non-resetting summary write failure on WriteSpans: s2 commits
+	// to trace_spans while t1 is marked unreadable and queued in pendingRebuild.
+	fail := errors.New("storage says no")
+	ts.summaries.failWrite = func() error { return fail }
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "t1", SpanID: "s2", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now.Add(-time.Minute).UnixNano(), InputTokens: 20},
+	}); err != nil {
+		t.Fatalf("WriteSpans while failWrite active: %v", err)
+	}
+	ts.summaries.failWrite = nil
+	if ts.summaries.unreadableCount.Load() != 1 {
+		t.Fatalf("unreadableCount = %d, want 1", ts.summaries.unreadableCount.Load())
+	}
+
+	// Pin an overlapping dirty activeRebuild so reconciliation defers t1 while
+	// backfillAllSummaries' flushBatch succeeds with resetGen unchanged.
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ar := &activeRebuild{refs: 1, dirty: true}
+	ts.summaries.activeRebuilds["t1"] = ar
+	ts.unlockWrite()
+
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries with deferred unreadable trace: %v", err)
+	}
+	if _, stillUnreadable := ts.summaries.unreadable.Load("t1"); !stillUnreadable || ts.summaries.unreadableCount.Load() != 1 {
+		t.Fatalf("flushBatch cleared unreadable marker prematurely: present=%v count=%d", stillUnreadable, ts.summaries.unreadableCount.Load())
+	}
+	if ts.SummariesReady() {
+		t.Fatal("SummariesReady() = true while t1 remains unreadable and pending rebuild")
+	}
+	fb, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListTraces fallback: %v", err)
+	}
+	if fb.ExecutionPath == ExecutionPathTraceSummaries {
+		t.Fatalf("ListTraces served trace_summaries while t1 is unreadable: %+v", fb)
+	}
+	if len(fb.Traces) != 1 || fb.Traces[0].TraceID != "t1" || fb.Traces[0].SpanCount != 2 || fb.Traces[0].InputTokens != 30 {
+		t.Fatalf("unexpected fallback traces: %+v", fb.Traces)
+	}
+
+	// Release the overlapping rebuild pin; the next backfill drains t1 via
+	// rebuildSingleSummary, clears the unreadable marker, and publishes readiness.
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	delete(ts.summaries.activeRebuilds, "t1")
+	ts.unlockWrite()
+
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries recovery: %v", err)
+	}
+	if got := ts.summaries.unreadableCount.Load(); got != 0 {
+		t.Fatalf("unreadableCount = %d after rebuild, want 0", got)
+	}
+	if !ts.SummariesReady() {
+		t.Fatal("SummariesReady() = false after rebuild completed")
+	}
+	assertSummariesMatchSpanScan(t, "after unreadable rebuild", ts, ListTracesQuery{Limit: 10})
+}
+
+// Finding 2 (#839): backfillAllSummaries must not publish readiness while
+// pendingRebuild or activeRebuilds is non-empty, even when all storage writes
+// succeed and unreadableCount is zero.
+func TestTraceSummaries_BackfillNotReadyWhilePendingRebuild(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{DisableColumnar: true})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+	ts.summaries.inUse.Store(true)
+
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "t1", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now.Add(-2 * time.Minute).UnixNano(), InputTokens: 10},
+	}); err != nil {
+		t.Fatalf("WriteSpans seed: %v", err)
+	}
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries seed: %v", err)
+	}
+
+	// Queue t1 in pendingRebuild and simulate an overlapping dirty rebuild so
+	// bounded reconciliation leaves t1 pending with unreadableCount == 0.
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ts.summaries.pendingRebuild["t1"] = struct{}{}
+	ts.summaries.activeRebuilds["t1"] = &activeRebuild{refs: 1, dirty: true}
+	ts.unlockWrite()
+
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries with pending rebuild: %v", err)
+	}
+	if ts.summaries.unreadableCount.Load() != 0 {
+		t.Fatalf("unreadableCount = %d, want 0", ts.summaries.unreadableCount.Load())
+	}
+	if ts.SummariesReady() || ts.summaries.hasReadyState.Load() {
+		t.Fatalf("expected not ready while pendingRebuild is non-empty: ready=%v hasReadyState=%v", ts.SummariesReady(), ts.summaries.hasReadyState.Load())
+	}
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, stillPending := ts.summaries.pendingRebuild["t1"]
+	ts.unlockWrite()
+	if !stillPending {
+		t.Fatal("expected t1 to remain queued in pendingRebuild")
+	}
+
+	// Even with a newer span written and flushed cleanly over the summary row,
+	// ListTraces must stay on the span path while repair work remains.
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "t1", SpanID: "s2", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: now.Add(-time.Minute).UnixNano(), InputTokens: 25},
+	}); err != nil {
+		t.Fatalf("WriteSpans concurrent: %v", err)
+	}
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries with concurrent span: %v", err)
+	}
+	if ts.SummariesReady() {
+		t.Fatal("SummariesReady() = true while t1 rebuild is still deferred")
+	}
+	fb, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListTraces fallback: %v", err)
+	}
+	if fb.ExecutionPath == ExecutionPathTraceSummaries {
+		t.Fatalf("ListTraces served trace_summaries while rebuild pending: %+v", fb)
+	}
+	if len(fb.Traces) != 1 || fb.Traces[0].TraceID != "t1" || fb.Traces[0].SpanCount != 2 || fb.Traces[0].InputTokens != 35 {
+		t.Fatalf("unexpected fallback traces: %+v", fb.Traces)
+	}
+
+	// Once the overlapping rebuild finishes and pendingRebuild drains,
+	// backfillAllSummaries publishes readiness and matches span scan.
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	delete(ts.summaries.activeRebuilds, "t1")
+	ts.unlockWrite()
+
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries after drain: %v", err)
+	}
+	if !ts.SummariesReady() || !ts.summaries.hasReadyState.Load() {
+		t.Fatalf("expected ready after pendingRebuild drained: ready=%v hasReadyState=%v", ts.SummariesReady(), ts.summaries.hasReadyState.Load())
+	}
+	assertSummariesMatchSpanScan(t, "after pending rebuild drained", ts, ListTracesQuery{Limit: 10})
+}
