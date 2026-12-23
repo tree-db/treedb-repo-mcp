@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -96,9 +97,14 @@ func TestTraceStore_OwnerLockBlocksCompetingOpenAndPreservesMarkers(t *testing.T
 		t.Fatalf("OpenTraceStore #3: %v", err)
 	}
 	defer ts2.Close()
-	if !ts2.summaries.keptClean.Load() {
-		t.Fatal("expected clean reopen after Close #2 to keep trace_summaries")
-	}
+	t.Run("reuses_clean_marker", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("takeCleanCloseFile requires directory Sync, which is unsupported on Windows")
+		}
+		if !ts2.summaries.keptClean.Load() {
+			t.Fatal("expected clean reopen after Close #2 to keep trace_summaries")
+		}
+	})
 }
 
 func TestTraceStore_CloseHoldsOwnerLockThroughMarkerPublication(t *testing.T) {
@@ -202,9 +208,14 @@ func TestTraceStore_CloseHoldsOwnerLockThroughMarkerPublication(t *testing.T) {
 		t.Fatalf("OpenTraceStore #2: %v", err)
 	}
 	defer ts2.Close()
-	if !ts2.summaries.keptClean.Load() {
-		t.Fatal("expected reopen after serialized close to keep trace_summaries")
-	}
+	t.Run("reuses_clean_marker", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("takeCleanCloseFile requires directory Sync, which is unsupported on Windows")
+		}
+		if !ts2.summaries.keptClean.Load() {
+			t.Fatal("expected reopen after serialized close to keep trace_summaries")
+		}
+	})
 }
 
 func TestTraceStore_OwnerLockReleasedOnOpenFailure(t *testing.T) {
