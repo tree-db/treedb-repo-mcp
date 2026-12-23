@@ -2341,6 +2341,71 @@ func (m *MultiDaemon) StorageHistory(days int) []telemetry.StorageTrendSample {
 	return samples
 }
 
+func (m *MultiDaemon) maintainFleetColumnHygiene(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	anyDidWork := false
+	if m.globalMem != nil {
+		if stats, err := m.globalMem.MaintainIfNeeded(ctx); err != nil {
+			if ctx.Err() == nil {
+				m.logf("[global-memory] maintain column hygiene warning: %v", err)
+			}
+		} else if stats.Compacted {
+			anyDidWork = true
+		}
+	}
+	for _, mr := range m.Repos() {
+		if ctx.Err() != nil {
+			return
+		}
+		if mr == nil || mr.Daemon == nil {
+			continue
+		}
+		st := mr.ActiveStore()
+		if st == nil || st.ReadOnly() || !st.HasEmbedder() {
+			continue
+		}
+		if !st.NeedsColumnHygiene(ctx) {
+			continue
+		}
+		repoCtx, cancel := mr.repoContext(ctx)
+		release, ok := mr.Daemon.acquireMaintainSlotAndSyncMu(repoCtx, true)
+		if !ok {
+			cancel()
+			continue
+		}
+		var didWork bool
+		err := mr.Daemon.runStoreWriteLocked(repoCtx, func(active *store.Store) error {
+			var mErr error
+			didWork, mErr = active.MaintainColumnHygieneIfNeeded(repoCtx)
+			return mErr
+		})
+		release()
+		cancel()
+		if err != nil {
+			if ctx.Err() == nil {
+				m.logf("[%s] maintain column hygiene warning: %v", mr.Name, err)
+			}
+			continue
+		}
+		if didWork {
+			anyDidWork = true
+			mr.Daemon.invalidateStorageCache()
+			m.logf("[%s] column hygiene compacted/reclaimed column_assets", mr.Name)
+		}
+	}
+	if anyDidWork {
+		m.invalidateStatusCache()
+	}
+}
+
 func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 	ticker := time.NewTicker(1 * time.Hour)
 	defer ticker.Stop()
@@ -2354,6 +2419,10 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 		if doPrune {
 			lastPrune = now
 		}
+		if ctx.Err() != nil {
+			return
+		}
+		m.maintainFleetColumnHygiene(ctx)
 		if ctx.Err() != nil {
 			return
 		}

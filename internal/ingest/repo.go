@@ -330,7 +330,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		} else if st.RepoChunks != nil {
 			liveDocs, definitelyEmpty := store.CollectionLiveDocsForVectorPolicy(st.RepoChunks)
 			if !definitelyEmpty && !st.IsRepoVectorPolicyHealthy(liveDocs) {
-				if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || store.ShouldRebuildVectorIndex(vs, liveDocs, false) {
+				if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || store.ShouldRebuildVectorIndex(vs, liveDocs, false) || st.CollectionNeedsColumnHygiene(ctx, st.RepoChunks) {
 					needsVectorRebuild = true
 				} else {
 					st.MarkRepoVectorPolicyHealthy(liveDocs)
@@ -607,7 +607,7 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		} else if st.RepoChunks != nil {
 			liveDocs, definitelyEmpty := store.CollectionLiveDocsForVectorPolicy(st.RepoChunks)
 			if !definitelyEmpty && !st.IsRepoVectorPolicyHealthy(liveDocs) {
-				if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || store.ShouldRebuildVectorIndex(vs, liveDocs, false) {
+				if vs, vsErr := st.RepoChunks.VectorIndexStatus(store.VectorIndexName); vsErr != nil || store.ShouldRebuildVectorIndex(vs, liveDocs, false) || st.CollectionNeedsColumnHygiene(ctx, st.RepoChunks) {
 					needsVectorRebuild = true
 				} else {
 					st.MarkRepoVectorPolicyHealthy(liveDocs)
