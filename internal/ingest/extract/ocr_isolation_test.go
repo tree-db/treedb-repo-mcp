@@ -333,7 +333,7 @@ esac
 		t.Fatal(err)
 	}
 	run := extract.LimitOCROutage(&extract.LlamaPageOCR{
-		Manager: mgr, RetryDelays: []time.Duration{time.Millisecond, time.Millisecond},
+		Manager: mgr, RetryDelays: []time.Duration{50 * time.Millisecond, 200 * time.Millisecond},
 		Spec: localembed.Spec{Model: "fake", ArtifactFile: model, ParallelSlots: 4},
 	})
 	opts := extract.ExtractOptions{OCRMode: "auto", OCR: run, OCRConcurrency: 2}
