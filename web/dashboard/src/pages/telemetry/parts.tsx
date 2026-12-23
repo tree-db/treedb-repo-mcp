@@ -8,7 +8,7 @@ import { useFrame } from '../../shared/page';
 export interface Part<T = any> { path: string; data: T | null; error: string }
 
 // The numbers beside the search field. A tab that is still loading leaves them alone.
-export function useSummary(ready: boolean, shown: number, total: number | null, unit?: string) {
+export function useSummary(ready: boolean, shown: number, total: number | string | null, unit?: string) {
   const { ui } = useFrame();
   useLayoutEffect(() => { if (ready) ui.setSearchSummary(shown, total, unit); });
 }

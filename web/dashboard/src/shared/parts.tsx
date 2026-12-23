@@ -117,22 +117,34 @@ export function ShowMore({ shown, total, onMore }: { shown: number; total: numbe
   );
 }
 
-// A text field for a filter. It tells its text when somebody is done with it (Enter, or leaving the
-// field), and a refresh does not take away what is being typed.
+// Choosing a suggestion fills a field without typing, and so does its clear button.
+export const isTyped = (ev: Event) => { const { inputType } = ev as InputEvent; return Boolean(inputType) && inputType !== 'insertReplacementText'; };
+
+// A text field for a filter. It tells its text when somebody is done with it (Enter, leaving the field,
+// or in a search field a suggestion), and a refresh does not take away what is being typed.
 export function TextFilter({ value, onDone, ...rest }: { value: string; onDone: (text: string) => void } & Omit<ComponentProps<'input'>, 'value' | 'onChange'>) {
   const field = useRef<HTMLInputElement>(null);
   const done = useRef(onDone);
+  const told = useRef(value);
   useLayoutEffect(() => {
     done.current = onDone;
+    told.current = value;
     if (document.activeElement !== field.current) field.current!.value = value;
   });
   // React's onChange is for every letter. The browser's own event is for the finished text. It also
   // comes when the page is left and the field goes away, but a layout effect ends before that.
   useLayoutEffect(() => {
     const node = field.current!;
-    const tell = () => done.current(node.value.trim());
+    const tell = () => {
+      const text = node.value.trim();
+      if (text === told.current) return;
+      told.current = text;
+      done.current(text);
+    };
+    const input = (ev: Event) => { if (node.type === 'search' && !isTyped(ev)) tell(); };
     node.addEventListener('change', tell);
-    return () => node.removeEventListener('change', tell);
+    node.addEventListener('input', input);
+    return () => { node.removeEventListener('change', tell); node.removeEventListener('input', input); };
   }, []);
   return <input type="text" {...rest} ref={field} />;
 }
