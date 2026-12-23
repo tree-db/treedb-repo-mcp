@@ -2226,11 +2226,11 @@ func (s *Store) scopeEmbeddingPendingForCol(col *collections.Collection) bool {
 	}
 }
 
-func (s *Store) canRebuildVectorIndexForCol(col *collections.Collection) bool {
+func (s *Store) canRebuildVectorIndexForCol(col *collections.Collection, allowPendingScope bool) bool {
 	if s == nil || s.readOnly || !s.HasEmbedder() || col == nil || len(col.Meta().VectorIndexes) == 0 {
 		return false
 	}
-	if s.scopeEmbeddingPendingForCol(col) {
+	if !allowPendingScope && s.scopeEmbeddingPendingForCol(col) {
 		return false
 	}
 	if col == s.AgentMemories {
@@ -2319,7 +2319,8 @@ func (s *Store) collectionNeedsColumnHygieneAtSnapshot(ctx context.Context, col 
 	if closeErr != nil || dryErr != nil || dry.SegmentsEligible > 0 || !dry.Plan.Complete {
 		return true
 	}
-	if !s.scopeEmbeddingPendingForCol(col) && !isPartCompactionUnmergeableAtCurrentGen(cs, hasStamp, stamp) {
+	pendingScope := s.scopeEmbeddingPendingForCol(col)
+	if !pendingScope && !isPartCompactionUnmergeableAtCurrentGen(cs, hasStamp, stamp) {
 		possiblePerCol := mutationPartsBefore >= DefaultTypedStorageCompactThreshold ||
 			dry.Plan.Segments.Total >= DefaultTypedStorageCompactThreshold
 		possibleSoft := (!dbSegsOK || dbSegs > DefaultColumnAssetSegmentsSoftBudget) &&
@@ -2342,9 +2343,10 @@ func (s *Store) collectionNeedsColumnHygieneAtSnapshot(ctx context.Context, col 
 			}
 		}
 	}
-	// Latch clean stamp only when 0 debt and 0 snapshot pins were confirmed and
-	// no concurrent commit mutated the collection's manifest during the probe.
-	if colSegsOK && dry.Plan.Sources.PinnedRefs == 0 {
+	// Latch clean stamp only when 0 debt and 0 snapshot pins were confirmed,
+	// scope embeddings are not pending backfill, and no concurrent commit
+	// mutated the collection's manifest during the probe.
+	if !pendingScope && colSegsOK && dry.Plan.Sources.PinnedRefs == 0 {
 		csNow := col.Meta().Options.ColumnStore
 		colSegsNow, segOKNow, _ := countColumnAssetSegmentsInDir(ctx, colDir)
 		if segOKNow && colSegsNow == colSegs && csNow != nil && csNow.ActiveManifest != nil &&
@@ -2448,7 +2450,7 @@ func (s *Store) MaintainColumnHygieneIfNeeded(ctx context.Context) (bool, error)
 	if skip {
 		return false, nil
 	}
-	return s.rebuildVectorIndexesContextLockedWithWork(ctx, false, false, nil, s.allColumnStoreCollections()...)
+	return s.rebuildVectorIndexesContextLockedWithWork(ctx, false, false, nil, false, s.allColumnStoreCollections()...)
 }
 
 func (s *Store) compactCollectionColumnStoreLocked(ctx context.Context, col *collections.Collection, opts collections.ColumnStoreCompactOptions) (collections.ColumnStoreCompactStats, error) {
@@ -2497,16 +2499,16 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, force bool, gcA
 	}
 	s.maintainMu.Lock()
 	defer s.maintainMu.Unlock()
-	_, err := s.rebuildVectorIndexesContextLockedWithWork(ctx, force, gcAll, logf, cols...)
+	_, err := s.rebuildVectorIndexesContextLockedWithWork(ctx, force, gcAll, logf, true, cols...)
 	return err
 }
 
 func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), cols ...*collections.Collection) error {
-	_, err := s.rebuildVectorIndexesContextLockedWithWork(ctx, force, gcAll, logf, cols...)
+	_, err := s.rebuildVectorIndexesContextLockedWithWork(ctx, force, gcAll, logf, true, cols...)
 	return err
 }
 
-func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), cols ...*collections.Collection) (bool, error) {
+func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), allowPendingExplicit bool, cols ...*collections.Collection) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -2563,6 +2565,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		col               *collections.Collection
 		colName           string
 		softBudgetOnly    bool
+		allowPending      bool
 		liveDocs          uint64
 		definitelyEmpty   bool
 		csEnabled         bool
@@ -2605,8 +2608,9 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		}
 		seenInput[col] = struct{}{}
 		items = append(items, colWorkItem{
-			col:     col,
-			colName: col.Meta().Name,
+			col:          col,
+			colName:      col.Meta().Name,
+			allowPending: allowPendingExplicit,
 		})
 	}
 	if !force && (!dbSegsOK || dbSegs > DefaultColumnAssetSegmentsSoftBudget) {
@@ -2698,7 +2702,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 				totalEligibleGCSegments += it.dry.SegmentsEligible
 			}
 		}
-		if s.scopeEmbeddingPendingForCol(it.col) || isPartCompactionUnmergeableAtCurrentGen(cs, it.hasStamp, it.stamp) {
+		if (!it.allowPending && s.scopeEmbeddingPendingForCol(it.col)) || isPartCompactionUnmergeableAtCurrentGen(cs, it.hasStamp, it.stamp) {
 			continue
 		}
 		possiblePerCol := it.mutationParts >= DefaultTypedStorageCompactThreshold ||
@@ -2815,7 +2819,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 				reasons = append(reasons, fmt.Sprintf("%s:column_compact(parts=%d->%d,mut=%d->%d)",
 					it.colName, cStats.PartsBefore, cStats.PartsAfter, cStats.MutationPartsBefore, cStats.MutationPartsAfter))
 				addGCCol(it.col)
-				if s.canRebuildVectorIndexForCol(it.col) {
+				if s.canRebuildVectorIndexForCol(it.col, it.allowPending) {
 					forceColRebuild = true
 				}
 			} else if csNow := it.col.Meta().Options.ColumnStore; csNow != nil && csNow.ActiveManifest != nil && csNow.PhysicalMutationParts == 0 {
@@ -2825,7 +2829,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 
 		rebuilt := false
 		reason := ""
-		if (!it.softBudgetOnly || forceColRebuild) && s.canRebuildVectorIndexForCol(it.col) {
+		if (!it.softBudgetOnly || forceColRebuild) && s.canRebuildVectorIndexForCol(it.col, it.allowPending) {
 			var (
 				cStatusDur  time.Duration
 				cRebuildDur time.Duration
@@ -2859,7 +2863,8 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		if it.csEnabled {
 			if rebuilt || didColCompact || it.needsGC {
 				addGCCol(it.col)
-			} else if it.probedGC && it.dryErr == nil && it.dry.Plan.Complete &&
+			} else if (it.allowPending || !s.scopeEmbeddingPendingForCol(it.col)) &&
+				it.probedGC && it.dryErr == nil && it.dry.Plan.Complete &&
 				it.dry.SegmentsEligible == 0 && it.dry.Plan.Sources.PinnedRefs == 0 {
 				csNow := it.col.Meta().Options.ColumnStore
 				colSegsNow, segOKNow, _ := countColumnAssetSegmentsInDir(ctx, filepath.Join(assetRootDir, it.colName))
@@ -2931,9 +2936,13 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		fallbackDur = time.Since(fallbackStart)
 	}
 	unmergeableByCol := make(map[*collections.Collection]uint64, len(items))
+	allowPendingByCol := make(map[*collections.Collection]bool, len(items))
 	for i := range items {
 		if items[i].unmergeableAtGen != 0 {
 			unmergeableByCol[items[i].col] = items[i].unmergeableAtGen
+		}
+		if items[i].allowPending {
+			allowPendingByCol[items[i].col] = true
 		}
 	}
 	gcStart := time.Now()
@@ -2958,7 +2967,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 			emitLog(err)
 			return false, fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
 		}
-		gcClean, deletedAny, err := s.gcColumnAssetsDetailed(ctx, col)
+		gcClean, deletedAny, err := s.gcColumnAssetsDetailed(ctx, col, allowPendingByCol[col])
 		if deletedAny {
 			didGCWork = true
 		}
@@ -2971,7 +2980,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 			emitLog(err)
 			return false, fmt.Errorf("column asset gc on %s: %w", col.Meta().Name, err)
 		}
-		if gcClean {
+		if gcClean && (allowPendingByCol[col] || !s.scopeEmbeddingPendingForCol(col)) {
 			csNow := col.Meta().Options.ColumnStore
 			colSegsNow, segOKNow, _ := countColumnAssetSegmentsInDir(ctx, filepath.Join(assetRootDir, col.Meta().Name))
 			if segOKNow && csNow != nil && csNow.ActiveManifest != nil {
@@ -3322,11 +3331,11 @@ func columnAssetGCStatsClean(stats collections.ColumnAssetGCStats) bool {
 // evacuation pass via ColumnStoreCompact(Force: true) before retrying GC once.
 // Caller must hold s.maintainMu.
 func (s *Store) gcColumnAssets(ctx context.Context, col *collections.Collection) error {
-	_, _, err := s.gcColumnAssetsDetailed(ctx, col)
+	_, _, err := s.gcColumnAssetsDetailed(ctx, col, false)
 	return err
 }
 
-func (s *Store) gcColumnAssetsDetailed(ctx context.Context, col *collections.Collection) (clean bool, deletedAny bool, err error) {
+func (s *Store) gcColumnAssetsDetailed(ctx context.Context, col *collections.Collection, allowPendingScope bool) (clean bool, deletedAny bool, err error) {
 	stats, err := s.gcColumnAssetsWithRetry(ctx, col)
 	if stats.SegmentsDeleted > 0 {
 		deletedAny = true
@@ -3370,7 +3379,7 @@ func (s *Store) gcColumnAssetsDetailed(ctx context.Context, col *collections.Col
 		return false, deletedAny, fmt.Errorf("evacuate unknown column segment: %w", compactErr)
 	}
 	deletedAny = true
-	if s.canRebuildVectorIndexForCol(col) {
+	if s.canRebuildVectorIndexForCol(col, allowPendingScope) {
 		liveDocs, definitelyEmpty := CollectionLiveDocsForVectorPolicy(col)
 		if !definitelyEmpty {
 			if _, rebuildErr := s.rebuildCollectionVectorIndexLocked(ctx, col, liveDocs, true); rebuildErr != nil {
