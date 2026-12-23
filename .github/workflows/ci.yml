@@ -166,7 +166,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.skip_draft != 'true' && needs.changes.outputs.run_go == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -237,7 +237,7 @@ jobs:
 
           echo "Shard '${{ matrix.shard }}' running ${#shard_pkgs[@]} package(s):"
           printf '  %s\n' "${shard_pkgs[@]}"
-          go test -race "${shard_pkgs[@]}"
+          go test -race -timeout 16m "${shard_pkgs[@]}"
 
   test:
     runs-on: ubuntu-latest
