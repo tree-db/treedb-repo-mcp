@@ -13,8 +13,9 @@ interface Point { t: string; [measure: string]: unknown }
 interface Series { complete?: boolean; series: { key?: string; other?: boolean; points: Point[] }[] }
 interface CostRow { key: string; other: boolean; cost: number; estimated: boolean; share: number; width: number }
 interface Totals { complete: boolean; covered_from: string; covered_to: string; cost_estimated?: boolean } // and the measures
+type Scope = Pick<Frame['state'], 'repo' | 'window'>; // rows can still be of the address before, and so are their links
 // What needs the period before, which is asked for later than the rest.
-interface Compared { address: string; deltas: Record<string, { text: string; worse: boolean }>; items: Item[]; unchecked: string[] }
+interface Compared { address: string; scope: Scope; deltas: Record<string, { text: string; worse: boolean }>; items: Item[]; unchecked: string[] }
 interface Overview {
   period: Period;
   totals: Totals | null;
@@ -66,6 +67,7 @@ async function load(frame: Frame, signal: AbortSignal | undefined, show: (data: 
     ...data,
     compared: {
       address: keyOf(frame),
+      scope: { repo: state.repo, window: state.window },
       deltas: Object.fromEntries(MEASURES.map((m) => {
         const now = totals && m.total(totals);
         const diff = previous && now !== null ? change(now, m.total(previous)) : null;
@@ -114,7 +116,7 @@ function Card({ measure: m, data, hidden }: { measure: (typeof MEASURES)[number]
   );
 }
 
-function CostList({ by, series, period }: { by: string; series: Series | null; period: Period }) {
+function CostList({ by, series, period, repo }: { by: string; series: Series | null; period: Period; repo: string }) {
   if (!series) return <EmptyState title="Not available" />;
   const rows: CostRow[] = costRows(series.series);
   const covered = coverage(series);
@@ -130,7 +132,7 @@ function CostList({ by, series, period }: { by: string; series: Series | null; p
               <li key={r.other ? 'other' : `:${r.key}`}>
                 {/* The page's own repo filter is a list of known repos, so repos are not links. */}
                 {!r.other && r.key && by !== 'repo'
-                  ? <Link className="cost-name" view="telemetry" to={{ subview: 'traces', params: { [by]: r.key }, window: period.window }}>{name}</Link>
+                  ? <Link className="cost-name" view="telemetry" to={{ subview: 'traces', params: { [by]: r.key }, window: period.window, repo }}>{name}</Link>
                   : <span className="cost-name">{name}</span>}
                 <span className="cost-value tabular" title={costTitle(r.cost, r.estimated) || undefined}>{money(r.cost, r.estimated)}</span>
                 <span className="cost-share muted tabular">{`${(r.share * 100).toFixed(r.share < 0.1 ? 1 : 0)}%`}</span>
@@ -155,7 +157,7 @@ function withKeys(items: Item[]) {
   });
 }
 
-function Attention({ items, unchecked }: Pick<Compared, 'items' | 'unchecked'>) {
+function Attention({ items, unchecked, scope }: Omit<Compared, 'address' | 'deltas'>) {
   if (items.length === 0) return <p className="home-clear">{allClear(unchecked)}</p>;
   return (
     <>
@@ -163,7 +165,7 @@ function Attention({ items, unchecked }: Pick<Compared, 'items' | 'unchecked'>) 
         {withKeys(items).slice(0, MAX_ATTENTION).map((it) => (
           <li key={it.key}>
             <span className="badge badge-danger">{it.kind}</span>
-            <Link className="attention-name" view={it.view} to={it.to}>{it.name}</Link>
+            <Link className="attention-name" view={it.view} to={{ ...it.to, ...scope }}>{it.name}</Link>
             <span className="attention-detail" title={it.detail}>{it.detail}</span>
           </li>
         ))}
@@ -194,14 +196,14 @@ function OverviewPage({ loaded, stale, failure }: PageProps<Overview>) {
           {MEASURES.map((m) => <Card key={m.id} measure={m} data={data} hidden={hidden} />)}
           <section className="panel-card home-card" aria-label="Needs attention">
             <h2 className="panel-title">Needs attention</h2>
-            <div className="home-list">{data?.compared && <Attention items={data.compared.items} unchecked={data.compared.unchecked} />}</div>
+            <div className="home-list">{data?.compared && <Attention items={data.compared.items} unchecked={data.compared.unchecked} scope={data.compared.scope} />}</div>
           </section>
         </div>
         <div className="home-costs" hidden={hidden}>
           {GROUPS.map((g) => (
             <section key={g.by} className="panel-card" aria-label={g.title}>
               <h2 className="panel-title">{g.title}</h2>
-              <div className="home-list">{data?.totals && <CostList by={g.by} series={data.costs[g.by]} period={data.period} />}</div>
+              <div className="home-list">{data?.totals && <CostList by={g.by} series={data.costs[g.by]} period={data.period} repo={loaded!.frame.state.repo} />}</div>
             </section>
           ))}
         </div>

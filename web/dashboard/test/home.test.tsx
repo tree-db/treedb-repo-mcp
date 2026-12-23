@@ -107,6 +107,31 @@ test('another project is marked as on its way until all of it is there', async (
   expect($('.home-body').classList).not.toContain('is-stale');
 });
 
+test('links of old rows keep the project and window that they are of', async () => {
+  const hrefs = () => [...new Set($$('.home-costs a, .attention-name').map((a) => a.getAttribute('href')!.replace(/^.*&(repo=.*)$/, '$1')))];
+  const busy = first({ agents: { agents: [blocked('ann')] } });
+  at({ repo: '' });
+  await show(busy);
+  expect($('.attention-name').getAttribute('href')).toBe('?view=agents&window=7d');
+  at({ repo: 'org/one' });
+  await show(busy);
+  expect(hrefs()).toEqual(['repo=org%2Fone&window=7d']);
+
+  const [one, two] = [later(), later()];
+  api.batch.mockReset().mockReturnValueOnce(one.promise).mockReturnValueOnce(two.promise);
+  const pending = page.refresh(at({ repo: 'org/two', window: '24h' }));
+  expect(hrefs()).toEqual(['repo=org%2Fone&window=7d']);
+  one.done(answers(busy));
+  await tick();
+  expect($('.home-costs a').getAttribute('href')).toMatch(/repo=org%2Ftwo&window=24h$/);
+  expect($('.attention-name').getAttribute('href')).toMatch(/repo=org%2Fone&window=7d$/);
+  $('.attention-name').click();
+  expect(ui.navigate).toHaveBeenLastCalledWith('agents', expect.objectContaining({ repo: 'org/one', window: '7d' }));
+  two.done(past());
+  await pending;
+  expect(hrefs()).toEqual(['repo=org%2Ftwo&window=24h']);
+});
+
 test('an answer for the address before is ignored, also its second part', async () => {
   const [one, two] = [later(), later()];
   api.batch.mockResolvedValueOnce(answers(first({ rollups: totals({ cost_usd: 1 }) }))).mockReturnValueOnce(one.promise);
