@@ -288,6 +288,12 @@
 .confirm-label {
   font: 600 0.78rem/1.2 var(--font-body);
   color: var(--warn-text);
+  white-space: nowrap;
+}
+
+/* It names an agent, which can be long. */
+.coop-lease-actions .confirm-label {
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 
