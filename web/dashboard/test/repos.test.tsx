@@ -578,12 +578,12 @@ test('the first overview of the frame is used at once, without another request',
   expect([act('toggle-trigger-review').disabled, paths().length]).toEqual([true, 1]);
   page.onOverview(at({ overview: { allow_repo_admin: true } }));
   expect(act('toggle-trigger-review').disabled).toBe(false);
-  // This one changes what has to be asked. The page stays as it is until the next refresh.
+  // This one changes what has to be asked, and that is done at once. What is typed stays.
   await show({ items: [review('a')] }, { ...REVIEWS, repo: 'short' });
-  const before = t.root().innerHTML;
+  write('#triggerReviewPR', '7');
   page.onOverview(at({ overview: { allow_repo_admin: false, repos_list: [{ name: 'short', github_repo: 'org/full' }] } }));
-  expect([t.root().innerHTML === before, paths().length]).toEqual([true, 2]);
-  await page.refresh(t.frame);
+  await tick();
+  expect([paths().length, valueOf('#triggerReviewRepo'), valueOf('#triggerReviewPR')]).toEqual([3, 'org/full', '7']);
   expect([paths().at(-1), act('toggle-trigger-review').disabled]).toEqual(['/api/auto-reviews?limit=50&repo=org%2Ffull', true]);
   page.unmount();
   page.onOverview(t.frame); // it is too late
@@ -673,12 +673,25 @@ test('the GitHub name of a project is put in when it comes later, and never that
   expect(valueOf('#triggerReviewRepo')).toBe('org/full');
   await submit('#triggerReviewForm');
   expect([api.post.mock.calls.map((call) => call[1]), valueOf('#triggerReviewRepo')]).toEqual([[{ repo: 'org/full', pr: 7 }], 'org/other']);
-  // Another project whose name comes late does not get the number of the one before.
+  // It also comes for a draft whose project is not the one of the page any more, and does not go away again.
   await show({ items: [] }, { repo: 'late' });
   write('#triggerReviewPR', '8');
   await show({ items: [] }, { repo: 'other' });
   await show({ items: [] }, { overview: { allow_repo_admin: true, repos_list: [...names.repos_list, { name: 'late', github_repo: 'org/late' }] } });
-  expect(valueOf('#triggerReviewRepo')).toBe('late');
+  expect(valueOf('#triggerReviewRepo')).toBe('org/late');
+  await show({ items: [] }, { overview: { allow_repo_admin: true, ...names } });
+  expect(valueOf('#triggerReviewRepo')).toBe('org/late');
+  // With a number, a GitHub name that is known does not become another one.
+  const moved = { allow_repo_admin: true, repos_list: [{ name: 'late', github_repo: 'org/moved' }] };
+  await show({ items: [] }, { repo: 'late', overview: moved });
+  expect(valueOf('#triggerReviewRepo')).toBe('org/late');
+  write('#triggerReviewPR', '');
+  await show({ items: [] });
+  expect(valueOf('#triggerReviewRepo')).toBe('org/moved');
+  // What was typed is not a project of the page, also when it looks like one.
+  write('#triggerReviewRepo', 'short');
+  await show({ items: [] });
+  expect(valueOf('#triggerReviewRepo')).toBe('short');
 });
 
 test('the forms of the list stay when the projects cannot be read', async () => {
@@ -699,6 +712,22 @@ test('the forms of the list stay when the projects cannot be read', async () => 
   expect([said(), valueOf('#newRepoSlug'), texts('.error-detail')]).toEqual([['Added org/new'], '', ['HTTP 500: gone']]);
   await show();
   expect([$('.error-detail'), $$('tr[data-row]').length, valueOf('#mountLocalPath')]).toEqual([null, 2, '/docs']);
+});
+
+test('that new numbers for the schema could not be read is still said when the tab was left meanwhile', async () => {
+  await showStorage({}, { indexed_queries: 5 });
+  const [schema, reviews] = [later(), later()];
+  api.get.mockReturnValueOnce(schema.promise);
+  await press(act('refresh-schema'));
+  api.get.mockReturnValueOnce(reviews.promise);
+  const refresh = page.refresh(at(REVIEWS));
+  schema.fail(failure(503, 'busy'));
+  await tick();
+  reviews.done({ items: [review('a')] });
+  await refresh;
+  expect([texts('.repos-inline-error span'), $$('#autoReviewsPanel tr[data-row]').length]).toEqual([['HTTP 503: busy'], 1]);
+  await showStorage({}, { indexed_queries: 6 });
+  expect($('.repos-inline-error')).toBe(null);
 });
 
 test('new numbers for the schema are shown at once, also when the tab was just opened again', async () => {
@@ -800,9 +829,14 @@ test('a review is asked for the project that is open, unless something else was 
   // A number that is corrected does not change the project. Without one, the next project counts again.
   write('#triggerReviewPR', '9');
   expect(await to('org/a')).toBe('org/b');
-  write('#triggerReviewPR', '');
-  await show({ items: [] });
-  expect([valueOf('#triggerReviewRepo'), await to('org/c')]).toEqual(['org/b', 'org/c']);
+  const number = (text: string) => { write('#triggerReviewPR', text); $('#triggerReviewPR').dispatchEvent(new Event('input', { bubbles: true })); return valueOf('#triggerReviewRepo'); };
+  expect([number('10'), number(''), number('11'), await to('org/c'), number('')]).toEqual(['org/b', 'org/a', 'org/a', 'org/a', 'org/c']);
+  // The project of the page is there at once after a review was sent, and not when the reviews were read again.
+  number('12');
+  expect(await to('org/a')).toBe('org/c');
+  api.get.mockReturnValueOnce(new Promise(() => {}));
+  await submit('#triggerReviewForm');
+  expect([api.post.mock.calls.at(-1)![1], valueOf('#triggerReviewRepo')]).toEqual([{ repo: 'org/c', pr: 12 }, 'org/a']);
   write('#triggerReviewRepo', 'org/other');
-  expect(await to('org/a')).toBe('org/other');
+  expect(await to('org/b')).toBe('org/other');
 });

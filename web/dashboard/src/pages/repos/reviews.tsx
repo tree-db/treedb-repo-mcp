@@ -196,25 +196,31 @@ function Results({ data, active }: { data: Reviews; active: boolean }) {
 }
 
 // The filters and the form stay when the reviews cannot be read, so that another filter can be tried.
-export function ReviewPanel({ part, active, admin, slug, filter, onFilter }: { part?: Part<Reviews>; active: boolean; admin: boolean; slug: string; filter: ReviewFilter; onFilter: (patch: Partial<ReviewFilter>) => void }) {
+export function ReviewPanel({ part, active, admin, slugOf, filter, onFilter }: { part?: Part<Reviews>; active: boolean; admin: boolean; slugOf: (name: string) => string; filter: ReviewFilter; onFilter: (patch: Partial<ReviewFilter>) => void }) {
   const { state, ui } = useFrame();
   const { act, again, busy } = useActs();
   const sending = busy.has('review');
   const [open, setOpen] = useState(false);
   const [said, setSaid] = useState<Said | null>(null);
   const target = useRef<HTMLInputElement>(null);
-  const project = useRef({ name: state.repo, slug }); // the one of the page
-  const offered = useRef(project.current); // the one that was put into the field last; anything else was typed
-  const [first] = useState(slug); // when the default of a field changes, the browser can put it over the project of a draft
+  const number = useRef<HTMLInputElement>(null);
+  const [first] = useState(() => ({ name: state.repo, slug: slugOf(state.repo) }));
+  const offered = useRef(first); // the project that was put into the field last; anything else was typed
+  const newest = useRef({ name: state.repo, slugOf });
+  // What somebody has typed stays. Otherwise the field has the project of the page, or with a number the one
+  // where that was typed. Its GitHub name can still come then, but a name that is known does not change any more.
+  const follow = () => {
+    const { name: was, slug: before } = offered.current;
+    const draft = number.current!.value !== '';
+    if (target.current!.value !== before || (draft && before !== was)) return;
+    const name = draft ? was : newest.current.name;
+    offered.current = { name, slug: newest.current.slugOf(name) };
+    target.current!.value = offered.current.slug;
+  };
   useLayoutEffect(() => {
-    const pr = target.current!.form!.elements.namedItem('triggerReviewPR') as HTMLInputElement;
-    project.current = { name: state.repo, slug };
-    if (sending) return; // the form is compared with what was sent
-    // What somebody has typed stays. With a number, only the GitHub name of the same project may still come.
-    if (target.current!.value !== offered.current.slug || (pr.value && state.repo !== offered.current.name)) return;
-    offered.current = project.current;
-    target.current!.value = slug;
-  }, [state.repo, slug, sending]);
+    newest.current = { name: state.repo, slugOf };
+    if (!sending) follow(); // the form is compared with what was sent
+  });
   const run = (text: (field: string) => string, form: HTMLFormElement, unchanged: () => boolean) => {
     const [repo, mode, pr] = [text('triggerReviewRepo'), text('triggerReviewMode'), Number(text('triggerReviewPR'))];
     if (!repo || !Number.isInteger(pr) || pr <= 0) return setSaid({ tone: 'danger', text: 'Enter a valid owner/repo and positive PR number.' });
@@ -228,8 +234,8 @@ export function ReviewPanel({ part, active, admin, slug, filter, onFilter }: { p
         ui.emitToast(done, 'ok');
         if (unchanged()) {
           form.reset();
-          offered.current = project.current;
-          target.current!.value = project.current.slug;
+          target.current!.value = offered.current.slug;
+          follow();
         } // unless the next one is being typed
       },
       onError: (reason) => setSaid({ tone: 'danger', text: reason }),
@@ -253,8 +259,8 @@ export function ReviewPanel({ part, active, admin, slug, filter, onFilter }: { p
       <Rollups rollups={part?.data?.rollups?.by_runner_model || []} />
       <SlideForm id="triggerReviewForm" about="review" open={open} admin={admin} submit="Run Review" close="Close" onClose={() => setOpen(false)} onSend={run} below={<Feedback id="triggerReviewMsg" said={said} />}>
         <span className="badge badge-info">Manual Review</span>
-        <input ref={target} id="triggerReviewRepo" type="text" placeholder="owner/repo" defaultValue={first} required />
-        <input id="triggerReviewPR" type="number" min="1" placeholder="PR #" required />
+        <input ref={target} id="triggerReviewRepo" type="text" placeholder="owner/repo" defaultValue={first.slug} required />
+        <input ref={number} id="triggerReviewPR" type="number" onInput={follow} min="1" placeholder="PR #" required />
         <select id="triggerReviewMode">
           <option value="">Default mode</option>
           {['shadow', 'comment', 'dry_run'].map((mode) => <option key={mode} value={mode}>{mode}</option>)}

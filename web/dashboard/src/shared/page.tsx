@@ -34,7 +34,7 @@ export interface Loaded<D> { key: string; frame: Frame; data: D }
 export interface Loading<D> {
   signal?: AbortSignal;
   before: Frame; // the one of the refresh before this, or of the mount
-  shown: Loaded<D> | null; // what is on the page now
+  readonly shown: Loaded<D> | null; // what is on the page now, also later while loading
   show(data: D): void; // for a page that asks more than once: what it has so far
 }
 
@@ -169,7 +169,7 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
       const current = () => root !== null && turn === mine && !signal.aborted;
       const show = (data: D) => { if (current()) draw({ loaded: { key, frame, data }, failure: null }); };
       try {
-        const data = await load(frame, { signal, before, shown: state.loaded, show });
+        const data = await load(frame, { signal, before, get shown() { return state.loaded; }, show });
         if (!(data instanceof Elsewhere)) show(data);
         else if (current()) data.go();
       } catch (err) {
@@ -181,7 +181,7 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
     // Shows another address for which nothing has to be loaded.
     look(frame: Frame) { if (root) draw({ frame, key: keyOf(frame) }); },
     // The frame's first overview can come after the page was drawn. It says what may be changed, and names the
-    // projects. When it also changes what has to be loaded, that waits for the next refresh.
+    // projects. When it also changes what has to be loaded, that is up to the page.
     onOverview(frame: Frame) { if (root && keyOf(frame) === state.key) draw({ frame }); },
     // The frame does not refresh when only the search text changes. It is not asked to, because
     // it would first wait for a refresh that is under way.

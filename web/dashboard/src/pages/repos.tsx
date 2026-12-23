@@ -21,7 +21,7 @@ let now: Frame; // the newest one, for work that takes a while
 let fresh: Storage['schema'] | null = null; // read on its own while the storage is being read; it is the newer one
 
 const tabOf = (frame: Frame) => normalizeSubview(frame.state.subview) as Tab;
-const slugOf = (frame: Frame) => githubSlug(frame.state.repo, [...lists, frame.state.overview?.repos_list]);
+const slugOf = (frame: Frame, name = frame.state.repo) => githubSlug(name, [...lists, frame.state.overview?.repos_list]);
 
 const PATH: Record<Tab, (frame: Frame) => string> = {
   list({ state }) {
@@ -38,6 +38,8 @@ const PATH: Record<Tab, (frame: Frame) => string> = {
   },
   storage: () => STORAGE,
 };
+
+const keyOf = (frame: Frame) => PATH[tabOf(frame)](frame);
 
 // The storage has two sources. When one cannot be read, its last answer stays.
 async function readStorage({ api }: Frame, signal: AbortSignal | undefined, before?: Storage | null): Promise<{ data: Storage; error: string }> {
@@ -58,15 +60,15 @@ async function readStorage({ api }: Frame, signal: AbortSignal | undefined, befo
 }
 
 // Reads the open tab. The others keep what they have.
-async function load(frame: Frame, { signal, shown }: Loading<Answers>): Promise<Answers> {
+async function load(frame: Frame, loading: Loading<Answers>): Promise<Answers> {
+  const { signal, shown } = loading;
   if (isStandalone(frame)) return {};
   const tab = tabOf(frame);
   const path = PATH[tab](frame);
   const part = await readPart<any>(path, shown?.data[tab], async () => (
     tab === 'storage' ? readStorage(frame, signal, shown?.data.storage?.data) : { data: await frame.api.get(path, { signal }) || {} }
   ), formatApiErr);
-  const answers: Answers = { ...shown?.data, [tab]: part };
-  // The storage tab can have been left while its schema was read on its own.
+  const answers: Answers = { ...loading.shown?.data, [tab]: part }; // the storage can have changed meanwhile
   if (fresh && answers.storage?.data) answers.storage = { ...answers.storage, data: { ...answers.storage.data, schema: fresh } };
   lists = [answers.list?.data?.repos, (answers.storage?.data?.dash as Repos | undefined)?.repos];
   return answers;
@@ -123,7 +125,7 @@ function ReposPage({ loaded, replace }: PageProps<Answers>) {
         <RepoPanel part={list} active={tab === 'list'} admin={admin} />
       </Panel>
       <Panel tab="reviews" part={reviews}>
-        <ReviewPanel part={reviews} active={tab === 'reviews'} admin={admin} slug={slugOf(frame)} filter={filter} onFilter={(patch) => { filter = { ...filter, ...patch }; again(); }} />
+        <ReviewPanel part={reviews} active={tab === 'reviews'} admin={admin} slugOf={(name) => slugOf(frame, name)} filter={filter} onFilter={(patch) => { filter = { ...filter, ...patch }; again(); }} />
       </Panel>
       <Panel tab="storage" part={storage}>
         <Body part={storage} active={tab === 'storage'} retry={again}>{(data) => <StoragePanels data={data} active={tab === 'storage'} onSchema={keepSchema} />}</Body>
@@ -137,7 +139,7 @@ const page = definePage<Answers>({
   title: 'Repos',
   searchPlaceholder: 'Filter mounted repositories, auto reviews, storage, or collections…',
   Page: ReposPage,
-  keyOf: (frame) => PATH[tabOf(frame)](frame),
+  keyOf,
   load,
   searches: () => false,
 });
@@ -161,7 +163,9 @@ export default {
     page.onSearch(frame);
   },
   onOverview(frame: Frame) {
+    const same = keyOf(now) === keyOf(frame);
     now = frame;
-    page.onOverview(frame);
+    if (same) page.onOverview(frame);
+    else again(); // it brings the GitHub name, by which the reviews are asked for
   },
 };
