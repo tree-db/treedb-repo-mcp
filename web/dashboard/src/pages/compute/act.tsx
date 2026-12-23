@@ -25,9 +25,9 @@ export interface Acts {
   draft: Draft | null; // the reason for taking over a lease, while it is written
   setDraft(draft: Draft | null): void;
   back: RefObject<string>;
-  // When an action last moved or changed the buttons. The second click of a double click, or a second
-  // Enter, would otherwise press what is there now: "Confirm", the opposite, or the button of the next row.
-  moved: RefObject<number>;
+  // When the buttons of a host or lease last changed. A second Enter would otherwise press what is there now:
+  // "Confirm", or the opposite of what was just done.
+  moved: RefObject<Map<string, number>>;
 }
 const SETTLE = 800; // ms
 
@@ -56,9 +56,12 @@ export function useNewActs(again: () => Promise<void>): Acts {
   const [question, setQuestion] = useState<Question | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const back = useRef('');
-  const moved = useRef(-Infinity);
-  const move = () => { moved.current = performance.now(); };
-  const ask = (next: Question | null) => { move(); setQuestion(next); };
+  const moved = useRef(new Map<string, number>());
+  const move = (about: string) => { moved.current.set(about, performance.now()); };
+  const ask = (next: Question | null) => {
+    if (next) move(next.about);
+    setQuestion(next);
+  };
   const act = async ({ about, path, body, done, failed, after, held }: Task) => {
     if (running.current.has(about)) return;
     running.current.add(about);
@@ -69,11 +72,11 @@ export function useNewActs(again: () => Promise<void>): Acts {
       after?.();
       ui.emitToast(done, 'ok');
       await again();
-      move();
+      move(about);
     } catch (err) {
       if (!here.current) return;
       const { status, body: answer } = (err || {}) as { status?: number; body?: any };
-      if (held && status === 409) held(answer?.result?.current_holder || '');
+      if (held && status === 409) held(answer?.result?.current_holder?.holder_agent_id || '');
       else ui.emitToast((err as Error)?.message || failed, 'danger');
     } finally {
       running.current.delete(about);
@@ -88,7 +91,7 @@ export function ActButton({ about, look = 'ghost', action, onPress, children, ..
   const { busy, back, moved } = useActs();
   const button = useRef<HTMLButtonElement>(null);
   // "detail" counts the clicks at one place: more than one is a double click, also when another button is there by now.
-  const press = (ev: MouseEvent) => { if (!busy.has(about) && ev.detail < 2 && performance.now() - moved.current > SETTLE) onPress(); };
+  const press = (ev: MouseEvent) => { if (!busy.has(about) && ev.detail < 2 && !(performance.now() - moved.current.get(about)! <= SETTLE)) onPress(); };
   // After "Cancel", the button that opened the question has the focus again.
   useLayoutEffect(() => {
     if (!action || back.current !== `${action} ${about}`) return;

@@ -486,6 +486,19 @@ test('a double click does not answer the question it opened', async () => {
   expect(api.post).toHaveBeenCalledTimes(1);
 });
 
+test('only the buttons of the same host or lease wait', async () => {
+  await show(pool(), leasesOf(held('x'), held('y')));
+  await press('retire-lease');
+  act('retire-lease').click();
+  act('retire-lease', 1).click();
+  await tick();
+  expect(api.post.mock.calls.map((c) => c[1].resource)).toEqual(['x', 'y']);
+  clock += 1000;
+  await again('start-override-lease');
+  await again('submit-override-lease');
+  expect(api.post).toHaveBeenCalledTimes(3);
+});
+
 test('a key that is held down presses a button once', async () => {
   await show();
   await press('toggle-claim-lease');
@@ -503,7 +516,7 @@ test('the question names who holds the lease now, and closes when another lease 
   await show(pool(), leasesOf(abandoned('x', { holder_agent_id: 'before' })));
   button('all').click();
   await tick();
-  api.post.mockRejectedValueOnce(Object.assign(refused(), { body: { result: { current_holder: 'later' } } }));
+  api.post.mockRejectedValueOnce(Object.assign(refused(), { body: { error: 'active lease', result: { current_holder: { ...held('x'), holder_agent_id: 'later' } } } }));
   await press('retire-lease');
   expect(texts('.confirm-label')).toEqual(['Active lease (later). Force release?']);
   await show(pool(), leasesOf(held('x', { lease_id: 'other', holder_agent_id: 'later' })));
