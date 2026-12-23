@@ -145,8 +145,7 @@ test('adding a memory keeps the draft until it is saved', async () => {
   await press(button('Cancel'));
   expect([form.hidden, field('body').value]).toEqual([true, ' text ']);
   await press(action('toggle-add'));
-  expect(field('repo').value).toBe('org/repo');
-  await choose(field('repo'), 'global');
+  expect(field('repo').value).toBe('global');
   api.post.mockRejectedValueOnce(new Error('looks like a secret'));
   await submit('.kb-add-form');
   expect([error(), field('body').value, form.hidden]).toEqual(['looks like a secret', ' text ', false]);
@@ -383,6 +382,47 @@ test('an entry that is written while another one is saved stays', async () => {
     await tick();
     expect([body.value, form.hidden, $('.kb-form-error').hidden, ui.emitToast.mock.calls.at(-1), api.get.mock.calls.length - before]).toEqual(['second', false, true, failed ? ['disk full', 'danger'] : ['Knowledge entry saved', 'ok'], failed ? 0 : 1]);
   }
+});
+
+test('an entry stays when its project or kind was changed while it was saved', async () => {
+  at({ overview: { repos_list: ['org/a'] } });
+  await show(answer());
+  await press(action('toggle-add'));
+  const field = (name: string) => $<HTMLSelectElement>(`.kb-add-form [name=${name}]`);
+  for (const [name, value] of [['repo', 'org/a'], ['kind', 'gotcha']]) {
+    field('body').value = 'text';
+    const slow = later();
+    api.post.mockReturnValueOnce(slow.promise);
+    await submit('.kb-add-form');
+    await choose(field(name), value);
+    slow.done({});
+    await tick();
+    expect([field('body').value, field(name).value, $('.kb-add-form').hidden]).toEqual(['text', value, false]);
+  }
+  expect(api.post.mock.calls.map(([, body]) => [body.repo, body.kind])).toEqual([['global', 'invariant'], ['org/a', 'invariant']]);
+});
+
+test('a draft keeps its project, and a new one takes that of the page', async () => {
+  at({ overview: { repos_list: ['org/a'] } });
+  await show(answer());
+  const field = (name: string) => $<HTMLSelectElement>(`.kb-add-form [name=${name}]`);
+  const toggle = () => press(action('toggle-add'));
+  await toggle();
+  await choose(field('repo'), 'org/a');
+  field('body').value = 'text';
+  await toggle();
+  await toggle();
+  expect([field('repo').value, field('body').value]).toEqual(['org/a', 'text']);
+  await submit('.kb-add-form'); // it is saved, so the next one is new
+  expect($('.kb-add-form').hidden).toBe(true);
+  await toggle();
+  expect(field('repo').value).toBe('global');
+  await toggle();
+  await choose(data('kb-filter', 'repo'), 'org/a');
+  await toggle();
+  expect(field('repo').value).toBe('org/a');
+  await choose(data('kb-filter', 'repo'), ''); // not while it is open
+  expect(field('repo').value).toBe('org/a');
 });
 
 test('a request that nobody waits for any more is stopped', async () => {

@@ -1,7 +1,7 @@
 // Adding a memory, and tidying up those that are there.
 import { VALID_KINDS } from '@app/views/knowledge-rules.js';
 import { fmtDur } from '@app/components.js';
-import { type FormEvent, useRef, useState } from 'react';
+import { type FormEvent, useLayoutEffect, useRef, useState } from 'react';
 import { ActButton, useActs, useHere } from '../../shared/act';
 import { useFrame } from '../../shared/page';
 import { namesOf } from '../../shared/parts';
@@ -17,16 +17,22 @@ export function Projects({ names, chosen }: { names: string[]; chosen: string })
   return <Options items={all.map((name) => ({ value: name, label: name }))} />;
 }
 
-const DRAFT = ['title', 'linked_paths', 'body'];
+const TEXTS = ['title', 'linked_paths', 'body'];
 
-// It stays there while it is closed, so that a draft is not lost.
-export function AddForm({ open, repo, onRepo, projects, onClose }: { open: boolean; repo: string; onRepo: (repo: string) => void; projects: string[]; onClose: () => void }) {
+// It stays there while it is closed, so that a draft is not lost. `scope` is the project for a new draft.
+export function AddForm({ open, scope, projects, onClose }: { open: boolean; scope: string; projects: string[]; onClose: () => void }) {
   const { api, ui } = useFrame();
   const { again } = useActs();
   const here = useHere();
   const running = useRef(false);
+  const element = useRef<HTMLFormElement>(null);
+  const [repo, setRepo] = useState(scope);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  useLayoutEffect(() => {
+    const given = new FormData(element.current!);
+    if (TEXTS.every((name) => !given.get(name))) setRepo(scope);
+  }, [open]); // a draft keeps the project that was chosen for it
   const send = async (ev: FormEvent<HTMLFormElement>) => {
     ev.preventDefault();
     if (running.current) return;
@@ -35,7 +41,7 @@ export function AddForm({ open, repo, onRepo, projects, onClose }: { open: boole
     const given = read();
     const text = (name: string) => given[name].trim();
     // Somebody can close the form while it is sent, and write the next one.
-    const unchanged = () => { const at = read(); return DRAFT.every((name) => at[name] === given[name]); };
+    const unchanged = () => Object.entries(read()).every(([name, value]) => value === given[name]);
     if (!text('body')) return setError('Body is required.');
     running.current = true;
     setBusy(true);
@@ -55,16 +61,16 @@ export function AddForm({ open, repo, onRepo, projects, onClose }: { open: boole
     }
     if (!here.current) return;
     if (unchanged()) {
-      for (const name of DRAFT) (form.elements.namedItem(name) as HTMLInputElement).value = '';
+      for (const name of TEXTS) (form.elements.namedItem(name) as HTMLInputElement).value = '';
       onClose();
     }
     ui.emitToast('Knowledge entry saved', 'ok');
     await again();
   };
   return (
-    <form className="compose-panel kb-add-form" data-kb-add-form="true" hidden={!open} onSubmit={(ev) => void send(ev)}>
+    <form ref={element} className="compose-panel kb-add-form" data-kb-add-form="true" hidden={!open} onSubmit={(ev) => void send(ev)}>
       <div className="form-row">
-        <select name="repo" aria-label="Target scope" value={repo} onChange={(ev) => onRepo(ev.target.value)}><Projects names={projects} chosen={repo} /></select>
+        <select name="repo" aria-label="Target scope" value={repo} onChange={(ev) => setRepo(ev.target.value)}><Projects names={projects} chosen={repo} /></select>
         <select name="kind" aria-label="Entry kind" defaultValue="invariant"><Options items={VALID_KINDS} /></select>
         <input type="text" name="title" placeholder="Concise title (e.g. TreeDB-native storage invariant)" className="kb-input-grow" />
       </div>

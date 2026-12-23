@@ -83,14 +83,9 @@ function KnowledgeBase({ part, active }: { part?: Part<Memories>; active: boolea
   const { state } = useFrame();
   const projects = getRepoNames(state.overview);
   const [adding, setAdding] = useState(false);
-  const [target, setTarget] = useState(kb.repo || 'global');
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [limit, more] = useLimit(PATH.kb(now), KB_PAGE_SIZE);
   const change = (patch: Partial<typeof NO_KB>) => { kb = { ...kb, ...patch }; again(); };
-  const toggleForm = () => {
-    if (!adding) setTarget(kb.repo || 'global');
-    setAdding(!adding);
-  };
   // The project is a scope and not a filter: the server's totals follow it.
   const filtered = Boolean(kb.kind || kb.tier || kb.verification || kb.staleOnly || (state.search || '').trim());
   return (
@@ -98,11 +93,11 @@ function KnowledgeBase({ part, active }: { part?: Part<Memories>; active: boolea
       <div className="panel-head">
         <div className="kb-head-title"><h2 className="panel-title">Knowledge Base & Drift Explorer</h2><Totals summary={part?.data?.summary} /></div>
         <div className="kb-head-actions">
-          <button type="button" className="btn btn-primary btn-sm" data-kb-action="toggle-add" onClick={toggleForm}>+ Add Knowledge</button>
+          <button type="button" className="btn btn-primary btn-sm" data-kb-action="toggle-add" onClick={() => setAdding(!adding)}>+ Add Knowledge</button>
           <ConsolidateButtons repo={kb.repo || 'global'} onOutcome={setOutcome} />
         </div>
       </div>
-      <AddForm open={adding} repo={target} onRepo={setTarget} projects={projects} onClose={() => setAdding(false)} />
+      <AddForm open={adding} scope={kb.repo || 'global'} projects={projects} onClose={() => setAdding(false)} />
       <OutcomeBanner outcome={outcome} onDismiss={() => setOutcome(null)} />
       <ErrorBanner data-kb-error-banner="true">{part?.data ? part.error : ''}</ErrorBanner>
       <div className="filter-strip kb-filters">
