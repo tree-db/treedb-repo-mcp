@@ -314,6 +314,17 @@ test('a failed refresh keeps the messages of the same address and says so', asyn
   expect([rows(), $('.error-state').textContent]).toEqual([[], expect.stringMatching(/gone/)]);
 });
 
+test('a search that fails keeps the messages it chose from', async () => {
+  await show(answer([message('apple'), message('pear')]));
+  await show(answer('busy'), { search: 'apple' });
+  expect([rows(), $('.msg-inline-error').textContent]).toEqual([['apple'], expect.stringContaining('busy')]);
+  api.batch.mockRejectedValueOnce(new Error('offline'));
+  await page.refresh(at({ search: '' }));
+  expect([rows(), $('.msg-inline-error').textContent]).toEqual([['apple', 'pear'], expect.stringContaining('offline')]);
+  await show(answer('busy'), { repo: 'org/other' });
+  expect([rows(), Boolean($('.error-state'))]).toEqual([[], true]);
+});
+
 test('a late answer for the filters before is ignored', async () => {
   const slow = later();
   api.batch.mockReturnValueOnce(slow.promise);

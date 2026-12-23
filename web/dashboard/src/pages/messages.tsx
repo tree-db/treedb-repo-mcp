@@ -52,11 +52,13 @@ function follow(frame: Frame) {
 }
 
 const keyOf = (frame: Frame): string => buildMessagesPath(frame, filters);
+const withoutSearch = (path: string) => path.replace(/&q=[^&]*/, '');
 
 async function load(frame: Frame, { signal, shown }: Loading<Feed>): Promise<Feed> {
   const path = keyOf(frame);
   const agents = shown?.data.agents || [];
-  const kept = shown?.key === path ? shown.data.messages : null;
+  // For when the messages cannot be read. The page searches in these by itself.
+  const kept = shown && withoutSearch(shown.key) === withoutSearch(path) ? shown.data.messages : null;
   try {
     const { results } = await frame.api.batch([{ id: 'messages', path }, { id: 'agents', path: buildAgentsPath(frame) }], { signal });
     const [found, people] = [results.messages, results.agents];
