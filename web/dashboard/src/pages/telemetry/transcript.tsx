@@ -20,7 +20,7 @@ const ROLE_NAMES: Record<string, string> = { user: 'User', agent: 'Agent', tool:
 interface Part { start: number; end: number }
 interface Step { id: string; role: string; row: Row; loads: boolean; inner: Step[]; win: Part }
 interface Text { span?: any; error?: string }
-// The rules that both versions of this page use change it in place.
+// The rules in views/transcript.js change it in place.
 export interface Talk { steps: Step[]; skipped: number; win: Part; texts: Map<string, Text>; loading: Set<string>; open: Set<string>; full: Set<string> }
 
 export function newTalk(rows: Row[], id: string): Talk {
@@ -46,7 +46,7 @@ export function goToStep(talk: Talk, id: string): boolean {
   return !there;
 }
 
-// What the functions that both versions share make elements with.
+// What the functions in views/ that make elements make them with.
 const h = (tag: string, props: Record<string, any> | null, ...children: any[]): ReactNode => {
   const { class: className, ...rest } = props || {};
   return createElement(tag, { ...rest, className }, ...children.flat(Infinity));

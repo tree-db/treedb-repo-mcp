@@ -1,7 +1,7 @@
 # React pages of the dashboard
 
-The dashboard is moving to React one page at a time. The pages that have moved are here. The
-others, and the frame around all of them, are still in `internal/dashboard/app`.
+All pages of the dashboard are here. The frame around them, their styles and the rules they follow
+are plain files in `internal/dashboard/app`.
 
 ```
 npm ci --ignore-scripts
@@ -18,13 +18,14 @@ After a merge conflict in it, build again instead of merging.
 ## How a page works
 
 - `src/pages/<id>.tsx` becomes `built/<id>.js`. The frame (`internal/dashboard/app/shell.js`) loads
-  it instead of `views/<id>.js` when the ID is in `BUILT_VIEWS`. While the older file is
-  still there, taking the ID out brings that page back.
+  it, together with `views/<id>.css`, when somebody opens the page.
 - A page is made with `definePage` in `src/shared/page.tsx`. It says how to load its data and how
   to show it. When to refresh, what to do with late answers, and what to show when a refresh fails
   is the same for every page.
 - `src/shared` has the parts that pages are made of. Use those before making new ones.
 - `@app/...` means a file in `internal/dashboard/app`. The browser loads it as it is, so changing it
-  needs no new build.
-- Styles are still in `internal/dashboard/app`. Colors, fonts and icons come from TreeDB.ai
+  needs no new build. `views/*-rules.js` and the files next to them say what a page asks for and what
+  its numbers mean. They draw no pages. Their tests
+  (`*.test.mjs` next to them) run with `node --test`; what a page does with them is tested here.
+- Styles are in `internal/dashboard/app`. Colors, fonts and icons come from TreeDB.ai
   through `scripts/sync-agent-site.mjs`.

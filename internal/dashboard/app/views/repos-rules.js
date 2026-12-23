@@ -1,4 +1,4 @@
-// Rules of the Repos page, for its older version (repos.js) and the one in React (web/dashboard).
+// Rules of the Repos page.
 
 export const SAFE_REPO_SLUG = /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i;
 export const SAFE_TRACE_ID = /^[0-9a-f]{16,64}$/i;

@@ -1,4 +1,4 @@
-// Rules of the Telemetry page: what it asks the server, and how it words a call. Both versions of the page use them.
+// Rules of the Telemetry page: what it asks the server, and how it words a call.
 
 import { ignoresRepo } from './trace-filters.js';
 

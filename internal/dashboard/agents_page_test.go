@@ -14,7 +14,7 @@ func TestAgentLanding(t *testing.T) {
 		"/dashboard?repo=org/project":         "/dashboard/app/shell.js",
 		"/dashboard/?window=7d":               "/dashboard/app/app.css",
 		"/dashboard/operations":               `id="viewRoot"`,
-		"/dashboard/app/views/agents.js":      "/api/agents?view=now",
+		"/dashboard/app/views/agent-rules.js": "/api/agents?",
 		"/dashboard/outcomes.mjs":             "export",
 		"/dashboard/site/site.css":            ".topbar",
 		"/dashboard/site/theme.css":           "--accent-ink",

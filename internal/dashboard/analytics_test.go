@@ -104,7 +104,7 @@ func TestDashboardToolCallAnalyticsAPIsAndHTML(t *testing.T) {
 		"failure_groups",
 		"client_breakdown",
 		"model_breakdown",
-		"data-session-id",
+		"/api/sessions/calls",
 		"Trace Explorer",
 	} {
 		if !strings.Contains(assets, marker) {
