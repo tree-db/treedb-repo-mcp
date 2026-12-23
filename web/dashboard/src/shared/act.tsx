@@ -5,9 +5,9 @@ import { useFrame } from './page';
 interface Task {
   about: string; // the host or lease, by its key
   path: string;
-  body: object;
+  body?: object; // without it, the request deletes what is at the path
   done?: string; // nothing is said without it
-  failed: string; // when the server gives no reason
+  failed: string | ((err: Error) => string); // when the server gives no reason, or how to tell it
   after?: (answer: any) => void; // once it is done
   onError?: (reason: string) => void; // for a page that also shows it
   changes?: boolean; // false when there is nothing to read again
@@ -72,7 +72,7 @@ export function useNewActs(again: () => Promise<void>): Acts {
     running.current.add(about);
     setBusy(new Set(running.current));
     try {
-      const answer = await api.post(path, body);
+      const answer = await (body ? api.post(path, body) : api.del(path));
       if (!here.current) return;
       after?.(answer);
       if (done) ui.emitToast(done, 'ok');
@@ -82,7 +82,7 @@ export function useNewActs(again: () => Promise<void>): Acts {
       if (!here.current) return;
       const { status, body: answer } = (err || {}) as { status?: number; body?: any };
       if (held && status === 409) return held(answer?.result?.current_holder?.holder_agent_id || '');
-      const reason = (err as Error)?.message || failed;
+      const reason = typeof failed === 'function' ? failed(err as Error) : (err as Error)?.message || failed;
       onError?.(reason);
       ui.emitToast(reason, 'danger');
     } finally {
@@ -124,7 +124,7 @@ export function useNextFocus<E extends HTMLElement>() {
   return next;
 }
 
-export function CancelButton({ about, opener, onPress, focused = false }: { about: string; opener: string; onPress: () => void; focused?: boolean }) {
+export function CancelButton({ about, opener, onPress, focused = false, ...data }: { about: string; opener: string; onPress: () => void; focused?: boolean } & ComponentProps<'button'>) {
   const { back } = useActs();
   const button = useNextFocus<HTMLButtonElement>();
   const cancel = (ev: MouseEvent) => {
@@ -132,7 +132,7 @@ export function CancelButton({ about, opener, onPress, focused = false }: { abou
     back.current = `${opener} ${about}`;
     onPress();
   };
-  return <button ref={focused ? button : undefined} type="button" className="btn btn-sm btn-ghost" onClick={cancel}>Cancel</button>;
+  return <button ref={focused ? button : undefined} type="button" className="btn btn-sm btn-ghost" onClick={cancel} {...data}>Cancel</button>;
 }
 
 // Asks before something that cannot be undone. The focus is on "Cancel", so that pressing Enter twice does no harm.

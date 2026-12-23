@@ -2,17 +2,17 @@
 import {
   buildActivityLogURL, buildMemoriesURL, getRepoNames, isStandaloneMode, KB_PAGE_SIZE, LOG_PAGE_SIZE, LOG_STATUSES, LOG_TYPES_FULL, VALID_KINDS, VALID_TIERS, VALID_VERIFICATIONS,
 } from '@app/views/knowledge-rules.js';
-import { type ReactNode, useLayoutEffect, useState } from 'react';
+import { useState } from 'react';
 import { ActsProvider, onlyOnce, useNewActs } from '../shared/act';
 import { definePage, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';
-import { ErrorState, Skeleton, TextFilter } from '../shared/parts';
+import { TextFilter } from '../shared/parts';
+import { Body, type Part, readPart } from '../shared/tabs';
 import { Counts, EntryTable, type Log } from './knowledge/entries';
 import { KeepRows } from './knowledge/kept';
 import { type Memories, MemoryTable, Totals } from './knowledge/memories';
 import { AddForm, ConsolidateButtons, Options, type Outcome, OutcomeBanner, Projects } from './knowledge/upkeep';
 
 type Tab = 'kb' | 'log';
-interface Part<D> { path: string; data: D | null; error: string } // the data is null when it could not be read
 interface Answers { kb?: Part<Memories>; log?: Part<Log> }
 
 const NO_KB = { repo: '', kind: '', tier: '', verification: '', staleOnly: false };
@@ -44,13 +44,7 @@ const FAILED: Record<Tab, string> = { kb: 'Failed to load knowledge base', log: 
 async function load(frame: Frame, { signal, shown }: Loading<Answers>): Promise<Answers> {
   const tab = tabOf(frame);
   const path = PATH[tab](frame);
-  const have = shown?.data[tab];
-  let part;
-  try {
-    part = { path, data: await frame.api.get(path, { signal }) || {}, error: '' };
-  } catch (err) {
-    part = { path, data: have?.path === path ? have.data : null, error: (err as Error)?.message || FAILED[tab] };
-  }
+  const part = await readPart<Memories | Log>(path, shown?.data[tab], async () => ({ data: await frame.api.get(path, { signal }) || {} }), (err) => err?.message || FAILED[tab]);
   return { ...shown?.data, [tab]: part };
 }
 
@@ -69,14 +63,6 @@ function ErrorBanner({ children, ...rest }: { children: string }) {
       <button type="button" className="btn btn-ghost btn-sm" onClick={again}>Retry</button>
     </div>
   );
-}
-
-function Body<D>({ part, active, children }: { part?: Part<D>; active: boolean; children: (data: D) => ReactNode }) {
-  const { ui } = useFrame();
-  const failed = active && Boolean(part && !part.data);
-  useLayoutEffect(() => { if (failed) ui.setSearchSummary(0, null); }); // not the number of the answer before
-  if (part?.data) return children(part.data);
-  return part ? <ErrorState message={part.error} retry={again} /> : <Skeleton rows={5} />;
 }
 
 function KnowledgeBase({ part, active }: { part?: Part<Memories>; active: boolean }) {
@@ -114,7 +100,7 @@ function KnowledgeBase({ part, active }: { part?: Part<Memories>; active: boolea
         <button type="button" className="filter-pill" data-kb-filter="stale" aria-pressed={kb.staleOnly} onClick={() => change({ staleOnly: !kb.staleOnly })}>Linked code changed</button>
       </div>
       <div className="kb-body">
-        <Body part={part} active={active}>{(data) => <MemoryTable data={data} filtered={filtered} limit={limit} onMore={more} active={active} />}</Body>
+        <Body part={part} active={active} retry={again}>{(data) => <MemoryTable data={data} filtered={filtered} limit={limit} onMore={more} active={active} />}</Body>
       </div>
     </section>
   );
@@ -140,7 +126,7 @@ function ActivityLog({ part, active }: { part?: Part<Log>; active: boolean }) {
         <TextFilter className="log-agent-input" placeholder="Filter by agent…" aria-label="Filter by agent" data-log-filter="agent" value={log.agent} onDone={(agent) => change({ agent })} />
       </div>
       <div className="log-body">
-        <Body part={part} active={active}>{(data) => <EntryTable entries={data.entries || []} limit={limit} onMore={more} active={active} />}</Body>
+        <Body part={part} active={active} retry={again}>{(data) => <EntryTable entries={data.entries || []} limit={limit} onMore={more} active={active} />}</Body>
       </div>
     </section>
   );

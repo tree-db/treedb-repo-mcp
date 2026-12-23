@@ -14,6 +14,7 @@ export interface Frame {
   api: {
     get(path: string, opts?: { signal?: AbortSignal }): Promise<any>;
     post(path: string, body: unknown): Promise<any>;
+    del(path: string): Promise<any>;
     batch(requests: { id: string; path: string }[], opts?: { signal?: AbortSignal }): Promise<{ results: Record<string, any> }>;
   };
   ui: {
@@ -174,6 +175,9 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
     },
     // Shows another address for which nothing has to be loaded.
     look(frame: Frame) { if (root) draw({ frame, key: keyOf(frame) }); },
+    // The frame's first overview can come after the page was drawn. It says what may be changed, and names the
+    // projects. When it also changes what has to be loaded, that waits for the next refresh.
+    onOverview(frame: Frame) { if (root && keyOf(frame) === state.key) draw({ frame }); },
     // The frame does not refresh when only the search text changes. It is not asked to, because
     // it would first wait for a refresh that is under way.
     onSearch(frame: Frame) {
