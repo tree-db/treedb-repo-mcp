@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,6 +61,7 @@ type PiTelemetry struct {
 	StopReason                  string
 	ErrorMessage                string
 	MCPFailureReason            string
+	MCPFailure                  bool
 	ConfirmedFailure            bool
 }
 
@@ -276,6 +278,154 @@ func applyPiTelemetry(out *ReviewOutput, tel PiTelemetry, isPi bool, elapsedMs i
 	}
 }
 
+const (
+	maxPiFollowUpInfraRetries     = 1
+	defaultPiFollowUpRetryBackoff = 1 * time.Second
+	piFollowUpRetryTraceStride    = 100
+)
+
+func (r *CLIRunner) effectiveFollowUpRetryDelay() time.Duration {
+	if r == nil || r.followUpRetryDelay == 0 {
+		return defaultPiFollowUpRetryBackoff
+	}
+	if r.followUpRetryDelay < 0 {
+		return 0
+	}
+	return r.followUpRetryDelay
+}
+
+func sleepFollowUpRetry(ctx, runCtx context.Context, d time.Duration) error {
+	if d <= 0 {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return ctx.Err()
+		}
+		return runCtx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-runCtx.Done():
+		return runCtx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func copyRegularFileAtomic(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	tmpDst := dst + ".tmp"
+	out, err := os.OpenFile(tmpDst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		_ = in.Close()
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeInErr := in.Close()
+	closeOutErr := out.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmpDst)
+		return copyErr
+	}
+	if closeInErr != nil {
+		_ = os.Remove(tmpDst)
+		return closeInErr
+	}
+	if closeOutErr != nil {
+		_ = os.Remove(tmpDst)
+		return closeOutErr
+	}
+	if err := os.Rename(tmpDst, dst); err != nil {
+		_ = os.Remove(tmpDst)
+		return err
+	}
+	return nil
+}
+
+func snapshotPiSessionFile(tempDir string, round int) (hasSession bool, bakPath string, err error) {
+	sessionPath := filepath.Join(tempDir, "review.jsonl")
+	fi, err := os.Lstat(sessionPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return false, "", fmt.Errorf("session path %q is not a regular file", sessionPath)
+	}
+	bak := filepath.Join(tempDir, fmt.Sprintf("review.jsonl.round%d.bak", round))
+	if err := copyRegularFileAtomic(sessionPath, bak); err != nil {
+		return false, "", err
+	}
+	return true, bak, nil
+}
+
+func restorePiSessionFile(tempDir string, hasSession bool, bakPath string) error {
+	sessionPath := filepath.Join(tempDir, "review.jsonl")
+	if !hasSession {
+		if err := os.Remove(sessionPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return copyRegularFileAtomic(bakPath, sessionPath)
+}
+
+// isContentPolicyRefusalError reports whether err reflects an LLM provider
+// content, safety, usage, or cybersecurity policy refusal.
+func isContentPolicyRefusalError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"flagged for possible cybersecurity risk",
+		"cybersecurity risk",
+		"cybersecurity policy",
+		"content_filter",
+		"content_policy_violation",
+		"content policy",
+		"usage policy",
+		"usage policies",
+		"safety system",
+		"safety_system",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isFollowUpContentPolicyRefusal(tel PiTelemetry, piErr error, stderr string) bool {
+	if piErr == nil || tel.MCPFailure || tel.MCPFailureReason != "" || tel.PendingToolCalls > 0 {
+		return false
+	}
+	errStr := piErr.Error()
+	if tel.TreeDBToolErrorCount > 0 && (tel.TreeDBToolSuccessCount == 0 || strings.Contains(errStr, "treedb MCP tool failure")) {
+		return false
+	}
+	if claimsMCPUnavailable(errStr) || strings.Contains(errStr, "reported MCP tools unavailable") {
+		return false
+	}
+	if isContentPolicyRefusalError(piErr) {
+		return true
+	}
+	if strings.TrimSpace(tel.ErrorMessage) != "" {
+		return isContentPolicyRefusalError(errors.New(tel.ErrorMessage))
+	}
+	if (tel.StopReason == "error" || tel.StopReason == "aborted") &&
+		strings.TrimSpace(stderr) != "" {
+		return isContentPolicyRefusalError(errors.New(stderr))
+	}
+	return false
+}
+
 // runPiFollowUpRounds executes up to 2 bounded delta follow-up rounds
 // (FollowUpConfirm then FollowUpCrossFile — never Stage 3) against the same
 // isolated tempDir and session file, updating out via FindingAccumulator.
@@ -319,86 +469,168 @@ func runPiFollowUpRounds(
 		prompt := BuildDeltaFollowUpPrompt(stage, req.Repo, req.HeadSHA, acc.CompactIndex())
 		fuCmd := (piHarness{}).buildFollowUpCommand(r, tempDir, prompt)
 
-		start := time.Now()
-		cmd := exec.CommandContext(runCtx, fuCmd.Bin, fuCmd.Args...)
-		cmd.Env = env
-		if strings.TrimSpace(req.RepoDir) != "" {
-			cmd.Dir = req.RepoDir
-		}
-		cmd.Stdin = bytes.NewReader(fuCmd.StdinData)
-		configureProcessGroup(cmd)
-
-		stdout := &limitedBuffer{limit: maxRunnerStdoutBytes}
-		stderr := &limitedBuffer{limit: maxRunnerStderrBytes}
-		cmd.Stdout = stdout
-		cmd.Stderr = stderr
-
-		runErr := cmd.Run()
-		elapsedMs := time.Since(start).Milliseconds()
-
-		// Capture trace payload now and flush after deadline-bound review work
-		// so a slow TraceStore never steals budget from subsequent follow-up rounds.
-		if pendingTraces != nil && r.TraceStore != nil && stdout.buf.Len() > 0 {
-			rawCopy := append([]byte(nil), stdout.buf.Bytes()...)
-			*pendingTraces = append(*pendingTraces, piPendingTrace{
-				round:  round,
-				start:  start,
-				prompt: prompt,
-				raw:    rawCopy,
-			})
-		}
-
-		// Parse captured Pi events once and accumulate available billable usage
-		// before branching on exit error, structured error, or deadline timeout.
-		tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes())
-		applyPiTelemetry(&out, tel, isPi, elapsedMs)
-		if isPi {
-			totalToolCalls += tel.ToolCallCount
-		}
-
-		if ovErr := extractPiStdoutOverflowError(stdout.truncated); ovErr != nil {
-			return out, ovErr
-		}
-		if runErr != nil {
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return ReviewOutput{}, ctx.Err()
+		hasSession, sessionBak, sessionSnapErr := snapshotPiSessionFile(tempDir, round)
+		cleanupBak := func() {
+			if sessionBak != "" {
+				_ = os.Remove(sessionBak)
 			}
-			if isPi && piErr != nil {
-				if !errors.Is(runCtx.Err(), context.DeadlineExceeded) || tel.ConfirmedFailure {
-					return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, piErr)
+		}
+
+		var (
+			finalTel            PiTelemetry
+			attemptSucceeded    bool
+			stopFollowUps       bool
+			confirmedFailureErr error
+		)
+		for attempt := 0; attempt <= maxPiFollowUpInfraRetries; attempt++ {
+			start := time.Now()
+			cmd := exec.CommandContext(runCtx, fuCmd.Bin, fuCmd.Args...)
+			cmd.Env = env
+			if strings.TrimSpace(req.RepoDir) != "" {
+				cmd.Dir = req.RepoDir
+			}
+			cmd.Stdin = bytes.NewReader(fuCmd.StdinData)
+			configureProcessGroup(cmd)
+
+			stdout := &limitedBuffer{limit: maxRunnerStdoutBytes}
+			stderr := &limitedBuffer{limit: maxRunnerStderrBytes}
+			cmd.Stdout = stdout
+			cmd.Stderr = stderr
+
+			runErr := cmd.Run()
+			elapsedMs := time.Since(start).Milliseconds()
+
+			// Capture trace payload now and flush after deadline-bound review work
+			// so a slow TraceStore never steals budget from subsequent follow-up rounds.
+			// Offset trace round on retries so deterministic SpanIDs do not collide.
+			if pendingTraces != nil && r.TraceStore != nil && stdout.buf.Len() > 0 {
+				rawCopy := append([]byte(nil), stdout.buf.Bytes()...)
+				*pendingTraces = append(*pendingTraces, piPendingTrace{
+					round:  round + attempt*piFollowUpRetryTraceStride,
+					start:  start,
+					prompt: prompt,
+					raw:    rawCopy,
+				})
+			}
+
+			// Parse captured Pi events once and accumulate available billable usage
+			// before branching on exit error, structured error, or deadline timeout.
+			tel, isPi, piErr := parsePiJSONStream(stdout.buf.Bytes())
+			applyPiTelemetry(&out, tel, isPi, elapsedMs)
+			if isPi {
+				totalToolCalls += tel.ToolCallCount
+			}
+
+			if ovErr := extractPiStdoutOverflowError(stdout.truncated); ovErr != nil {
+				cleanupBak()
+				return out, ovErr
+			}
+
+			var roundPiErr error
+			if runErr != nil {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					cleanupBak()
+					return ReviewOutput{}, ctx.Err()
 				}
-			}
-			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+				if isPi && piErr != nil && (!errors.Is(runCtx.Err(), context.DeadlineExceeded) || tel.ConfirmedFailure) {
+					roundPiErr = piErr
+				} else {
+					if confirmedFailureErr != nil {
+						cleanupBak()
+						return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, confirmedFailureErr)
+					}
+					if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+						if r.Logf != nil {
+							r.Logf("autoreview: pi follow-up round %d (%s) timed out; keeping accumulated findings", round, stage)
+						}
+					} else if r.Logf != nil {
+						r.Logf("autoreview: pi follow-up round %d (%s) exited %v; keeping accumulated findings", round, stage, runErr)
+					}
+					stopFollowUps = true
+					break
+				}
+			} else if !isPi {
+				if confirmedFailureErr != nil {
+					cleanupBak()
+					return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, confirmedFailureErr)
+				}
 				if r.Logf != nil {
-					r.Logf("autoreview: pi follow-up round %d (%s) timed out; keeping accumulated findings", round, stage)
+					r.Logf("autoreview: pi follow-up round %d (%s) emitted no Pi events; keeping accumulated findings", round, stage)
 				}
+				stopFollowUps = true
+				break
+			} else if piErr != nil {
+				roundPiErr = piErr
+			}
+
+			if roundPiErr == nil {
+				finalTel = tel
+				attemptSucceeded = true
 				break
 			}
-			if r.Logf != nil {
-				r.Logf("autoreview: pi follow-up round %d (%s) exited %v; keeping accumulated findings", round, stage, runErr)
+
+			isRefusal := isFollowUpContentPolicyRefusal(tel, roundPiErr, stderr.String())
+			if !isRefusal && confirmedFailureErr == nil {
+				confirmedFailureErr = roundPiErr
 			}
+			canRetry := attempt < maxPiFollowUpInfraRetries &&
+				sessionSnapErr == nil &&
+				(IsRetryableInfraError(roundPiErr) || isRefusal) &&
+				ctx.Err() == nil &&
+				runCtx.Err() == nil
+			if canRetry {
+				if r.Logf != nil {
+					r.Logf("autoreview: pi follow-up round %d (%s) transient failure (retrying %d/%d): %v",
+						round, stage, attempt+1, maxPiFollowUpInfraRetries, roundPiErr)
+				}
+				if sErr := sleepFollowUpRetry(ctx, runCtx, r.effectiveFollowUpRetryDelay()); sErr == nil {
+					if rErr := restorePiSessionFile(tempDir, hasSession, sessionBak); rErr == nil {
+						continue
+					} else if r.Logf != nil {
+						r.Logf("autoreview: pi follow-up round %d (%s) session restore failed before retry: %v", round, stage, rErr)
+					}
+				} else if errors.Is(ctx.Err(), context.Canceled) {
+					cleanupBak()
+					return ReviewOutput{}, ctx.Err()
+				}
+			}
+
+			if errors.Is(ctx.Err(), context.Canceled) {
+				cleanupBak()
+				return ReviewOutput{}, ctx.Err()
+			}
+			if isRefusal && confirmedFailureErr == nil {
+				if r.Logf != nil {
+					r.Logf("autoreview: pi follow-up round %d (%s) hit content/safety policy refusal after %d attempt(s); keeping %d accumulated finding(s): %v",
+						round, stage, attempt+1, len(out.Findings), roundPiErr)
+				}
+				stopFollowUps = true
+				break
+			}
+			if confirmedFailureErr != nil {
+				cleanupBak()
+				return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, confirmedFailureErr)
+			}
+			cleanupBak()
+			return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, roundPiErr)
+		}
+		cleanupBak()
+		if stopFollowUps || !attemptSucceeded {
 			break
 		}
 
-		if !isPi {
-			if r.Logf != nil {
-				r.Logf("autoreview: pi follow-up round %d (%s) emitted no Pi events; keeping accumulated findings", round, stage)
-			}
-			break
-		}
-		if piErr != nil {
-			return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, piErr)
-		}
-
-		out.FollowupRounds++
-
-		delta, dErr := ParseStrictFindingDelta([]byte(tel.LastAssistantText))
+		delta, dErr := ParseStrictFindingDelta([]byte(finalTel.LastAssistantText))
 		if dErr != nil {
+			if confirmedFailureErr != nil {
+				return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, confirmedFailureErr)
+			}
+			out.FollowupRounds++
 			if r.Logf != nil {
 				r.Logf("autoreview: pi follow-up round %d (%s) delta parse warning: %v; keeping accumulated findings", round, stage, dErr)
 			}
 			break
 		}
+		out.FollowupRounds++
 		stats := acc.Apply(delta)
 		out.RemovedCount += stats.Removed
 		out.Findings = acc.Findings()
@@ -1503,26 +1735,32 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	}
 
 	if tel.MCPFailureReason != "" {
+		tel.MCPFailure = true
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: pi MCP tool failed: %s", ErrRetryableRunner, truncateErrSnippet(tel.MCPFailureReason, 300))
 	}
 	if tel.TreeDBToolSuccessCount == 0 && treeDBToolErrorCount > 0 {
+		tel.MCPFailure = true
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: %d treedb MCP tool call(s) failed with 0 successful calls", ErrRetryableRunner, treeDBToolErrorCount)
 	}
 	if treeDBToolErrorCount > 0 && sawStructuredOutageSummary {
+		tel.MCPFailure = true
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: treedb MCP tool failure with outage summary: %s", ErrRetryableRunner, truncateErrSnippet(firstTreeDBError, 300))
 	}
 	if sawMCPOutageReport {
+		tel.MCPFailure = true
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with no subsequent successful treedb tool call", ErrRetryableRunner)
 	}
 	if sawStructuredOutageSummary {
+		tel.MCPFailure = true
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: pi summary reported MCP tools unavailable with no subsequent successful treedb tool call", ErrRetryableRunner)
 	}
 	if tel.TreeDBToolSuccessCount == 0 && textLooksUnstructuredMCPOutage(tel.LastAssistantText) {
+		tel.MCPFailure = true
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with 0 successful treedb tool calls", ErrRetryableRunner)
 	}

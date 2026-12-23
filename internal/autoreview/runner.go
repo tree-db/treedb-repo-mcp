@@ -96,26 +96,27 @@ type Runner interface {
 // codex-alpha, gemini, opencode, pi, or command) attached to TreeDB MCP with
 // secret-scrubbed environment and bounded timeout.
 type CLIRunner struct {
-	Runner            string
-	Bin               string
-	PrefixArgs        []string
-	Provider          string
-	Model             string
-	Effort            string
-	Extension         string
-	MaxFollowupRounds int
-	Args              []string
-	MCPBaseURL        string
-	MCPProfile        string
-	MCPAuthHeader     string
-	SkillPrompt       string
-	TraceStore        *traces.TraceStore
-	Timeout           time.Duration
-	Env               []string // optional override for tests; defaults to os.Environ()
-	AllowedEnv        []string // optional extra env var names to forward for custom runners (credentials remain blocked)
-	RealHome          string   // optional override for tests; defaults to os.UserHomeDir()
-	GOOS              string   // optional override for tests; defaults to runtime.GOOS
-	Logf              func(string, ...any)
+	Runner             string
+	Bin                string
+	PrefixArgs         []string
+	Provider           string
+	Model              string
+	Effort             string
+	Extension          string
+	MaxFollowupRounds  int
+	Args               []string
+	MCPBaseURL         string
+	MCPProfile         string
+	MCPAuthHeader      string
+	SkillPrompt        string
+	TraceStore         *traces.TraceStore
+	Timeout            time.Duration
+	Env                []string // optional override for tests; defaults to os.Environ()
+	AllowedEnv         []string // optional extra env var names to forward for custom runners (credentials remain blocked)
+	RealHome           string   // optional override for tests; defaults to os.UserHomeDir()
+	GOOS               string   // optional override for tests; defaults to runtime.GOOS
+	Logf               func(string, ...any)
+	followUpRetryDelay time.Duration // optional override for tests; 0 uses defaultPiFollowUpRetryBackoff, <0 skips sleep
 }
 
 // neverForwardEnvKeys are unconditionally blocked from every LLM review subprocess,

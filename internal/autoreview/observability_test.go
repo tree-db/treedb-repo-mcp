@@ -210,13 +210,14 @@ fi
 		t.Fatal(err)
 	}
 	rNoTS := &CLIRunner{
-		Runner:            config.AutoReviewRunnerPi,
-		Bin:               fakePiFailFU,
-		Provider:          "openai-codex",
-		Model:             "gpt-6.2-sol",
-		MaxFollowupRounds: 1,
-		RealHome:          realHome,
-		Timeout:           5 * time.Second,
+		Runner:             config.AutoReviewRunnerPi,
+		Bin:                fakePiFailFU,
+		Provider:           "openai-codex",
+		Model:              "gpt-6.2-sol",
+		MaxFollowupRounds:  1,
+		RealHome:           realHome,
+		Timeout:            5 * time.Second,
+		followUpRetryDelay: -1,
 	}
 	failOut, fErr := rNoTS.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 78, TraceID: traceID})
 	if fErr == nil {
@@ -225,8 +226,12 @@ fi
 	if failOut.TraceID != "" {
 		t.Fatalf("expected empty TraceID when TraceStore is nil, got %q", failOut.TraceID)
 	}
-	if failOut.InputTokens != 155 || failOut.OutputTokens != 35 || failOut.CacheReadTokens != 15 || failOut.ReasoningTokens != 5 || failOut.Turns != 2 || failOut.FollowupRounds != 0 {
-		t.Fatalf("expected failed follow-up billable usage accumulated without incrementing FollowupRounds, got %+v", failOut)
+	rawFailFUCalls, _ := os.ReadFile(cntFailFU)
+	if strings.TrimSpace(string(rawFailFUCalls)) != "3" {
+		t.Fatalf("expected 3 calls (initial + follow-up attempt + 1 retry), got %q", strings.TrimSpace(string(rawFailFUCalls)))
+	}
+	if failOut.InputTokens != 210 || failOut.OutputTokens != 50 || failOut.CacheReadTokens != 30 || failOut.ReasoningTokens != 10 || failOut.Turns != 3 || failOut.FollowupRounds != 0 {
+		t.Fatalf("expected failed follow-up + retry billable usage accumulated without incrementing FollowupRounds, got %+v", failOut)
 	}
 
 	// Verify failed initial Pi run preserves billable usage too.
