@@ -3,9 +3,9 @@ import { fmtLocalTime, relTime } from '@app/components.js';
 import { filterCheckpoints, SAFE_REPO_SLUG } from '@app/views/agent-rules.js';
 import { type ReactNode, useLayoutEffect, useState } from 'react';
 import { useFrame } from '../../shared/page';
-import { EmptyState, ErrorBar, ErrorState, Facts, RefLink, Skeleton } from '../../shared/parts';
+import { EmptyState, ErrorBar, ErrorState, Facts, namesOf, RefLink, Skeleton } from '../../shared/parts';
 import type { Done, Part } from '../agents';
-import { namesOf, NextSteps } from './card';
+import { NextSteps } from './card';
 import { toggled } from './fleet';
 
 interface Turn { id?: string; agent_id?: string; branch?: string; head_sha?: string; task_ref?: string; created_at?: number; created_at_iso?: string; next_steps?: string[]; files_touched?: string[] }

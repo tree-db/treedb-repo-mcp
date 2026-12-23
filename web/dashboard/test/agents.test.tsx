@@ -345,7 +345,7 @@ test('each tab keeps what was opened and written in it', async () => {
   await show({}, { subview: 'checkpoints' });
   expect($('.checkpoint-details')).toBeTruthy();
   // The number of another project is not this one's.
-  const counts = (repo: string, n: number) => ({ overview: { active_repo: repo, agents: { active_total_count: n } } });
+  const counts = (repo: string, n: number) => ({ overview: { asked_repo: repo, agents: { active_total_count: n } } });
   await show({}, { repo: 'org/two', ...counts('', 3) });
   expect($('[role="tab"]').textContent).toBe('Live Fleet');
   await show({}, counts('org/two', 5));
@@ -366,6 +366,20 @@ test('a subsystem that is no longer there is not chosen again when it comes back
   expect(chosen()).toEqual(['All subsystems (1)']);
   await show({ '/api/turns': { turns: [kv, sql] } });
   expect(chosen()).toEqual(['All subsystems (2)']);
+});
+
+test('checkpoints of another time do not stay while the right ones load', async () => {
+  const turn = { status: 'done', repo: 'org/one', agent_id: 'ann', created_at: NOW, work_summary: 'Done.' };
+  await show({ '/api/turns': { turns: [turn] } }, { subview: 'checkpoints' });
+  expect($$('.checkpoint-card').length).toBe(1);
+  const next = later();
+  const reading = show({ '/api/turns': () => next.promise }, { window: '7d' });
+  await tick();
+  expect($$('.checkpoint-card').length).toBe(0);
+  expect($$('.skeleton-stack').filter((node) => !node.closest('[style*="display: none"]')).length).toBe(1);
+  next.done({ turns: [turn, { ...turn, agent_id: 'bob' }] });
+  await reading;
+  expect($$('.checkpoint-card').length).toBe(2);
 });
 
 test('checkpoints are grouped by project, filtered, and show their measurements', async () => {

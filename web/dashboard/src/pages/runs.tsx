@@ -377,5 +377,5 @@ export default definePage<Answer>({
   Page: RunsPage,
   keyOf: (frame) => buildRunsQuery(frame.state),
   load,
-  searches: true,
+  searches: () => true,
 });
