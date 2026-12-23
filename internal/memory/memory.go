@@ -311,18 +311,39 @@ type MaintainStats struct {
 // actionable compaction, typed-storage part fragmentation, or reclaimable/unknown
 // column-asset debt exists, runs Store.Maintain(ctx, false, true) under s.writeMu.
 func (s *Service) MaintainIfNeeded(ctx context.Context) (MaintainStats, error) {
+	stats, _, err := s.maintainIfNeeded(ctx, false)
+	return stats, err
+}
+
+// TryMaintainIfNeeded behaves like MaintainIfNeeded except that when actionable
+// debt exists and a concurrent writer already holds s.writeMu, it returns
+// acquired=false without blocking so periodic fleet sweeps never stall behind
+// long memory writes.
+func (s *Service) TryMaintainIfNeeded(ctx context.Context) (MaintainStats, bool, error) {
+	return s.maintainIfNeeded(ctx, true)
+}
+
+func (s *Service) maintainIfNeeded(ctx context.Context, tryOnly bool) (MaintainStats, bool, error) {
 	if s == nil || s.store == nil || s.store.ReadOnly() {
-		return MaintainStats{}, nil
+		return MaintainStats{}, true, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return MaintainStats{}, err
+		return MaintainStats{}, false, err
+	}
+	if tryOnly {
+		// Fast pre-check before running InspectStorageHygiene so an active
+		// writer never stalls fleet maintenance on writeMu.
+		if !s.writeMu.TryLock() {
+			return MaintainStats{}, false, nil
+		}
+		s.writeMu.Unlock()
 	}
 	snap := s.store.InspectStorageHygiene(ctx)
 	if err := ctx.Err(); err != nil {
-		return MaintainStats{}, err
+		return MaintainStats{}, false, err
 	}
 	// Note: repairable unknown-segment states (live protected bytes inside an
 	// unknown segment) are already signaled via ts.RemainingPartCompactionDebt
@@ -347,21 +368,27 @@ func (s *Service) MaintainIfNeeded(ctx context.Context) (MaintainStats, error) {
 		return MaintainStats{
 			BeforeBytes: snap.TotalBytes,
 			AfterBytes:  snap.TotalBytes,
-		}, nil
+		}, true, nil
 	}
 
 	start := time.Now()
-	s.writeMu.Lock()
+	if tryOnly {
+		if !s.writeMu.TryLock() {
+			return MaintainStats{}, false, nil
+		}
+	} else {
+		s.writeMu.Lock()
+	}
 	defer s.writeMu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return MaintainStats{}, err
+		return MaintainStats{}, false, err
 	}
 	beforeBytes := s.store.DiskUsageBytes()
 	if _, err := s.store.Maintain(ctx, false, true); err != nil {
 		return MaintainStats{
 			BeforeBytes: beforeBytes,
 			DurationMs:  time.Since(start).Milliseconds(),
-		}, err
+		}, true, err
 	}
 	afterBytes := s.store.DiskUsageBytes()
 	reclaimed := beforeBytes - afterBytes
@@ -374,7 +401,7 @@ func (s *Service) MaintainIfNeeded(ctx context.Context) (MaintainStats, error) {
 		AfterBytes:     afterBytes,
 		ReclaimedBytes: reclaimed,
 		DurationMs:     time.Since(start).Milliseconds(),
-	}, nil
+	}, true, nil
 }
 
 func (s *Service) cachedSubdirPrefix(ctx context.Context, repoDir string) string {

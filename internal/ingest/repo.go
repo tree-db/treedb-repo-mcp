@@ -336,6 +336,9 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 					st.MarkRepoVectorPolicyHealthy(liveDocs)
 				}
 			}
+			if !needsVectorRebuild && st.CollectionNeedsColumnHygiene(ctx, st.RepoChunks) {
+				needsVectorRebuild = true
+			}
 		}
 		if needsVectorRebuild {
 			if err := st.RebuildVectorIndexesContextWithLogf(ctx, opts.Logf, st.RepoChunks); err != nil {
@@ -612,6 +615,9 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 				} else {
 					st.MarkRepoVectorPolicyHealthy(liveDocs)
 				}
+			}
+			if !needsVectorRebuild && st.CollectionNeedsColumnHygiene(ctx, st.RepoChunks) {
+				needsVectorRebuild = true
 			}
 		}
 		if needsVectorRebuild {

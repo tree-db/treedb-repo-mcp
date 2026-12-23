@@ -81,6 +81,22 @@ const (
 	ColdLeafPageReadCacheEntries  = 2048
 	ColdGroupedFrameCacheEntries  = 256
 	ColdGroupedFrameCacheMaxBytes = int64(8 << 20)
+
+	// DefaultTypedStorageCompactThreshold matches TreeDB's per-collection
+	// typed-storage part compaction threshold (16). Compacting once live or
+	// mutation parts reach 16 prevents collections from crossing telemetry's >16
+	// typed_storage_part_fragmentation warning threshold while keeping small
+	// incremental delta polls zero-copy.
+	DefaultTypedStorageCompactThreshold = collections.DefaultTypedStorageCompactPartThreshold
+
+	// DefaultColumnAssetSegmentsSoftBudget triggers opportunistic multi-part
+	// compaction across ColumnStore collections before total column_assets
+	// segment files cross telemetry's >64 warning threshold.
+	DefaultColumnAssetSegmentsSoftBudget = 56
+
+	// minPartsForSoftSegmentBudgetCompaction avoids rewriting a large collection
+	// with only 2-3 parts when relieving DB-wide segment file pressure.
+	minPartsForSoftSegmentBudgetCompaction = 4
 )
 
 // ErrEmbeddingBackfillPending indicates a scope has been indexed lexically on a
@@ -113,6 +129,15 @@ var ConservativeStopWords = []string{
 type repoVectorPolicyStamp struct {
 	liveDocs    uint64
 	manifestGen uint64
+}
+
+type colHygieneStamp struct {
+	manifestGen       uint64
+	mutationParts     uint64
+	baseGraphGen      uint64
+	colSegmentFiles   int
+	unmergeableAtGen  uint64
+	baseGraphGenKnown bool
 }
 
 // Store owns the TreeDB database handle, collection handles, and optional
@@ -148,6 +173,8 @@ type Store struct {
 	maintainMu           sync.Mutex
 	leafPackUnsupported  atomic.Bool
 	repoVectorHealthy    atomic.Pointer[repoVectorPolicyStamp]
+	hygieneStampMu       sync.RWMutex
+	colHygieneHealthy    map[*collections.Collection]colHygieneStamp
 
 	RepoChunks    *collections.Collection
 	RepoSymbols   *collections.Collection
@@ -482,6 +509,7 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 		syncStateCache:       make(map[string]SyncStateRecord, 2),
 		syncStateLoaded:      make(map[string]bool, 2),
 		syncStatePersistedAt: make(map[string]time.Time, 2),
+		colHygieneHealthy:    make(map[*collections.Collection]colHygieneStamp, 4),
 	}
 	if len(cfg.Aliases) > 0 {
 		cp := append([]string(nil), cfg.Aliases...)
@@ -2043,19 +2071,22 @@ func (s *Store) RebuildVectorIndexes(cols ...*collections.Collection) error {
 	return s.RebuildVectorIndexesContext(context.Background(), cols...)
 }
 
-// RebuildVectorIndexesContext flushes pending collection writes, rebuilds any
-// vector graph index that requires a full rebuild under the online_delta policy
-// (initial build, overflow, >= 1024 delta vectors, >= 15% tombstones, or legacy
-// non-delta index), and runs ColumnAssetGC on collections whose vector graph
-// was rebuilt. Small delta-served polls perform zero rebuild, Checkpoint, or
-// ColumnAssetGC work.
+// RebuildVectorIndexesContext flushes pending collection writes, compacts
+// fragmented typed-storage parts when per-collection or DB-wide segment
+// thresholds are exceeded, rebuilds any vector graph index that requires a full
+// rebuild under the online_delta policy (initial build, overflow, >= 1024 delta
+// vectors, >= 15% tombstones, legacy non-delta index, or post-part-compaction
+// serving continuity), and runs ColumnAssetGC whenever superseded column/graph
+// asset segments are eligible for reclamation. Small delta-served polls below
+// thresholds perform zero rebuild, Checkpoint, or ColumnAssetGC work.
 func (s *Store) RebuildVectorIndexesContext(ctx context.Context, cols ...*collections.Collection) error {
 	return s.rebuildVectorIndexesContext(ctx, false, false, nil, cols...)
 }
 
 // RebuildVectorIndexesContextWithLogf behaves like RebuildVectorIndexesContext
 // and emits structured phase-timing and rebuild-reason diagnostics via logf
-// when a vector graph rebuild runs or when total wall time reaches 5s.
+// when a vector graph rebuild or column compaction runs or when total wall time
+// reaches 5s.
 func (s *Store) RebuildVectorIndexesContextWithLogf(ctx context.Context, logf func(format string, args ...any), cols ...*collections.Collection) error {
 	return s.rebuildVectorIndexesContext(ctx, false, false, logf, cols...)
 }
@@ -2065,6 +2096,457 @@ func (s *Store) RebuildVectorIndexesContextWithLogf(ctx context.Context, logf fu
 // single-generation ColumnAssetGC for every non-clean collection in cols.
 func (s *Store) ForceRebuildVectorIndexesContext(ctx context.Context, cols ...*collections.Collection) error {
 	return s.rebuildVectorIndexesContext(ctx, true, true, nil, cols...)
+}
+
+type colHygieneProbeSnapshot struct {
+	valid             bool
+	manifestGen       uint64
+	mutationParts     uint64
+	baseGraphGen      uint64
+	baseGraphGenKnown bool
+}
+
+func snapshotColHygieneState(col *collections.Collection) colHygieneProbeSnapshot {
+	if col == nil {
+		return colHygieneProbeSnapshot{}
+	}
+	cs := col.Meta().Options.ColumnStore
+	if cs == nil || !cs.Enabled || cs.ActiveManifest == nil {
+		return colHygieneProbeSnapshot{}
+	}
+	snap := colHygieneProbeSnapshot{
+		valid:         true,
+		manifestGen:   cs.ActiveManifest.Generation,
+		mutationParts: cs.PhysicalMutationParts,
+	}
+	if len(col.Meta().VectorIndexes) > 0 {
+		if vs, err := col.VectorIndexStatus(VectorIndexName); err == nil {
+			snap.baseGraphGen = vs.BaseGraphGeneration
+			snap.baseGraphGenKnown = true
+		}
+	}
+	return snap
+}
+
+func isFatalStoreMaintenanceError(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, collections.ErrCommitAmbiguous) ||
+		errors.Is(err, backenddb.ErrClosed) ||
+		errors.Is(err, backenddb.ErrReadOnly) ||
+		errors.Is(err, backenddb.ErrRecoveryRequired) ||
+		errors.Is(err, os.ErrClosed)
+}
+
+func (s *Store) getColHygieneStamp(col *collections.Collection) (colHygieneStamp, bool) {
+	if s == nil || col == nil {
+		return colHygieneStamp{}, false
+	}
+	s.hygieneStampMu.RLock()
+	defer s.hygieneStampMu.RUnlock()
+	if s.colHygieneHealthy == nil {
+		return colHygieneStamp{}, false
+	}
+	st, ok := s.colHygieneHealthy[col]
+	return st, ok
+}
+
+func (s *Store) setColHygieneStamp(col *collections.Collection, st colHygieneStamp) {
+	if s == nil || col == nil {
+		return
+	}
+	s.hygieneStampMu.Lock()
+	if s.colHygieneHealthy == nil {
+		s.colHygieneHealthy = make(map[*collections.Collection]colHygieneStamp, 4)
+	}
+	s.colHygieneHealthy[col] = st
+	s.hygieneStampMu.Unlock()
+}
+
+func (s *Store) clearColHygieneStamp(col *collections.Collection) {
+	if s == nil || col == nil {
+		return
+	}
+	s.hygieneStampMu.Lock()
+	if s.colHygieneHealthy != nil {
+		delete(s.colHygieneHealthy, col)
+	}
+	s.hygieneStampMu.Unlock()
+}
+
+func (s *Store) columnAssetRootDir() string {
+	if s != nil && s.backend != nil {
+		if dir := strings.TrimSpace(s.backend.ColumnAssetRootDir()); dir != "" {
+			return filepath.Clean(dir)
+		}
+	}
+	if s == nil {
+		return ""
+	}
+	cleanDir := filepath.Clean(strings.TrimSpace(s.cfg.DBDir()))
+	if cleanDir == "" || cleanDir == "." {
+		return ""
+	}
+	if IsLiveNestedMainDBLayout(cleanDir) {
+		return filepath.Join(cleanDir, "maindb", "column_assets")
+	}
+	return filepath.Join(cleanDir, "column_assets")
+}
+
+func countColumnAssetSegmentsInDir(ctx context.Context, dir string) (int, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	cleanDir := filepath.Clean(strings.TrimSpace(dir))
+	if cleanDir == "" || cleanDir == "." {
+		return 0, true, nil
+	}
+	if _, err := os.Stat(cleanDir); err != nil {
+		if os.IsNotExist(err) {
+			return 0, true, nil
+		}
+		return 0, false, err
+	}
+	count := 0
+	walkOK := true
+	walkErr := filepath.WalkDir(cleanDir, func(path string, d fs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil {
+			if !os.IsNotExist(err) {
+				walkOK = false
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		nameLow := strings.ToLower(d.Name())
+		if strings.HasSuffix(nameLow, ".tca") || filepath.Base(filepath.Dir(path)) == "segments" {
+			count++
+		}
+		return nil
+	})
+	if walkErr != nil && ctx.Err() != nil {
+		return count, false, ctx.Err()
+	}
+	return count, walkOK, nil
+}
+
+// CountDBColumnAssetSegmentFilesContext counts .tca / segments files under
+// dbDir's column_assets directory without walking leaf_vlog or value_vlog.
+func CountDBColumnAssetSegmentFilesContext(ctx context.Context, dbDir string) (int, error) {
+	cleanDir := filepath.Clean(strings.TrimSpace(dbDir))
+	if cleanDir == "" || cleanDir == "." {
+		return 0, nil
+	}
+	root := filepath.Join(cleanDir, "column_assets")
+	if IsLiveNestedMainDBLayout(cleanDir) {
+		root = filepath.Join(cleanDir, "maindb", "column_assets")
+	}
+	n, _, err := countColumnAssetSegmentsInDir(ctx, root)
+	return n, err
+}
+
+func (s *Store) scopeEmbeddingPendingForCol(col *collections.Collection) bool {
+	if s == nil || col == nil {
+		return false
+	}
+	switch col {
+	case s.RepoChunks:
+		return s.EmbeddingPending("repo")
+	case s.GHItems, s.GHComments:
+		return s.EmbeddingPending("github")
+	default:
+		return false
+	}
+}
+
+func (s *Store) canRebuildVectorIndexForCol(col *collections.Collection, allowPendingScope bool) bool {
+	if s == nil || s.readOnly || !s.HasEmbedder() || col == nil || len(col.Meta().VectorIndexes) == 0 {
+		return false
+	}
+	if !allowPendingScope && s.scopeEmbeddingPendingForCol(col) {
+		return false
+	}
+	if col == s.AgentMemories {
+		return s.HasMemoryVectors()
+	}
+	return true
+}
+
+func (s *Store) allColumnStoreCollections() []*collections.Collection {
+	if s == nil {
+		return nil
+	}
+	candidates := []*collections.Collection{s.GHItems, s.GHComments, s.AgentMemories, s.RepoChunks}
+	out := make([]*collections.Collection, 0, len(candidates))
+	for _, col := range candidates {
+		if col == nil {
+			continue
+		}
+		if cs := col.Meta().Options.ColumnStore; cs != nil && cs.Enabled {
+			out = append(out, col)
+		}
+	}
+	return out
+}
+
+func isPartCompactionUnmergeableAtCurrentGen(cs *collections.ColumnStoreConfig, hasStamp bool, stamp colHygieneStamp) bool {
+	if !hasStamp || cs == nil || cs.ActiveManifest == nil {
+		return false
+	}
+	return cs.PhysicalMutationParts == 0 &&
+		stamp.unmergeableAtGen != 0 &&
+		stamp.unmergeableAtGen == cs.ActiveManifest.Generation
+}
+
+// reachabilityLivePartUpperBound returns an authoritative upper bound on live
+// manifest parts from a ColumnAssetReachabilityPlan. Multiple insert-only parts
+// can share one .tca segment file (Segments.Total < LivePartsBefore), whereas
+// every live TCS1PartImage part contributes a manifest record and active ref.
+func reachabilityLivePartUpperBound(plan collections.ColumnAssetReachabilityPlan) int {
+	ub := plan.Segments.Total
+	if plan.Sources.ActiveManifestRefs > ub {
+		ub = plan.Sources.ActiveManifestRefs
+	}
+	if plan.Sources.ManifestRecords > ub {
+		ub = plan.Sources.ManifestRecords
+	}
+	return ub
+}
+
+func (s *Store) probeColumnAssetGCDryRun(ctx context.Context, col *collections.Collection, hasStamp bool, stamp colHygieneStamp) (collections.ColumnAssetGCStats, error, uint64, bool, error) {
+	var (
+		baseGraphGen      uint64
+		baseGraphGenKnown bool
+	)
+	if len(col.Meta().VectorIndexes) > 0 {
+		if vs, vsErr := col.VectorIndexStatus(VectorIndexName); vsErr == nil {
+			baseGraphGen = vs.BaseGraphGeneration
+			baseGraphGenKnown = true
+		}
+	}
+	if hasStamp && stamp.baseGraphGenKnown && baseGraphGenKnown && baseGraphGen != stamp.baseGraphGen {
+		if cErr := col.CloseVectorIndexPreparedSearchCache(); cErr != nil {
+			return collections.ColumnAssetGCStats{}, nil, baseGraphGen, baseGraphGenKnown, cErr
+		}
+	}
+	dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true})
+	if !hasStamp && dryErr == nil && dry.SegmentsEligible == 0 && len(col.Meta().VectorIndexes) > 0 &&
+		(dry.Plan.Sources.PreparedRefs > 0 || dry.Plan.Sources.PreparedQueryRefs > 0 || dry.Plan.Sources.MappedResourcePins > 0) {
+		// On the initial uncached probe for a handle, close any potentially
+		// stale prepared search cache once and re-probe so a superseded HNSW or
+		// scalar_u8 generation from an out-of-band RebuildVectorIndex cannot
+		// mask eligible segments as protected.
+		if cErr := col.CloseVectorIndexPreparedSearchCache(); cErr != nil {
+			return dry, dryErr, baseGraphGen, baseGraphGenKnown, cErr
+		}
+		dry, dryErr = col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true})
+	}
+	return dry, dryErr, baseGraphGen, baseGraphGenKnown, nil
+}
+
+func (s *Store) collectionNeedsColumnHygieneAtSnapshot(ctx context.Context, col *collections.Collection, dbSegs int, dbSegsOK bool) bool {
+	if s == nil || col == nil || ctx.Err() != nil {
+		return false
+	}
+	cs := col.Meta().Options.ColumnStore
+	if cs == nil || !cs.Enabled || cs.ActiveManifest == nil {
+		return false
+	}
+	manifestGenBefore := cs.ActiveManifest.Generation
+	mutationPartsBefore := cs.PhysicalMutationParts
+	stamp, hasStamp := s.getColHygieneStamp(col)
+	colDir := filepath.Join(s.columnAssetRootDir(), col.Meta().Name)
+	colSegs, colSegsOK, _ := countColumnAssetSegmentsInDir(ctx, colDir)
+	if hasStamp && dbSegsOK && dbSegs <= DefaultColumnAssetSegmentsSoftBudget && colSegsOK &&
+		stamp.manifestGen == manifestGenBefore &&
+		stamp.mutationParts == mutationPartsBefore &&
+		stamp.colSegmentFiles == colSegs {
+		return false
+	}
+	dry, dryErr, baseGraphGen, baseGraphGenKnown, closeErr := s.probeColumnAssetGCDryRun(ctx, col, hasStamp, stamp)
+	if closeErr != nil || dryErr != nil || dry.SegmentsEligible > 0 || !dry.Plan.Complete {
+		return true
+	}
+	pendingScope := s.scopeEmbeddingPendingForCol(col)
+	if !pendingScope && !isPartCompactionUnmergeableAtCurrentGen(cs, hasStamp, stamp) {
+		partUB := reachabilityLivePartUpperBound(dry.Plan)
+		possiblePerCol := mutationPartsBefore >= DefaultTypedStorageCompactThreshold ||
+			partUB >= DefaultTypedStorageCompactThreshold
+		possibleSoft := (!dbSegsOK || dbSegs > DefaultColumnAssetSegmentsSoftBudget) &&
+			partUB >= minPartsForSoftSegmentBudgetCompaction
+		if possiblePerCol || possibleSoft {
+			if _, definitelyEmpty := CollectionLiveDocsForVectorPolicy(col); !definitelyEmpty {
+				plan, planErr := col.CompactStoragePlan(ctx, CompactStoragePlanOptionsForHygiene(HygieneMetadataOnlyThresholdBytes))
+				if planErr != nil {
+					return true
+				}
+				if ts, ok := plan.TypedStorage[col.Meta().Name]; ok && ts.Enabled {
+					if ts.LivePartsBefore >= DefaultTypedStorageCompactThreshold || ts.MutationPartsBefore >= DefaultTypedStorageCompactThreshold {
+						return true
+					}
+					if (!dbSegsOK || dbSegs > DefaultColumnAssetSegmentsSoftBudget) &&
+						ts.LivePartsBefore >= minPartsForSoftSegmentBudgetCompaction {
+						return true
+					}
+				}
+			}
+		}
+	}
+	// Latch clean stamp only when 0 debt and 0 snapshot pins were confirmed,
+	// scope embeddings are not pending backfill, and no concurrent commit
+	// mutated the collection's manifest during the probe.
+	if !pendingScope && colSegsOK && dry.Plan.Sources.PinnedRefs == 0 {
+		csNow := col.Meta().Options.ColumnStore
+		colSegsNow, segOKNow, _ := countColumnAssetSegmentsInDir(ctx, colDir)
+		if segOKNow && colSegsNow == colSegs && csNow != nil && csNow.ActiveManifest != nil &&
+			csNow.ActiveManifest.Generation == manifestGenBefore &&
+			csNow.PhysicalMutationParts == mutationPartsBefore {
+			unmergeableGen := uint64(0)
+			if hasStamp && stamp.unmergeableAtGen == manifestGenBefore && mutationPartsBefore == 0 {
+				unmergeableGen = stamp.unmergeableAtGen
+			}
+			s.setColHygieneStamp(col, colHygieneStamp{
+				manifestGen:       manifestGenBefore,
+				mutationParts:     mutationPartsBefore,
+				baseGraphGen:      baseGraphGen,
+				colSegmentFiles:   colSegsNow,
+				unmergeableAtGen:  unmergeableGen,
+				baseGraphGenKnown: baseGraphGenKnown,
+			})
+		}
+	}
+	return false
+}
+
+// CollectionNeedsColumnHygiene reports whether col has reclaimable/incomplete
+// column_assets segments or actionable typed-storage part fragmentation without
+// mutating on-disk storage.
+func (s *Store) CollectionNeedsColumnHygiene(ctx context.Context, col *collections.Collection) bool {
+	if s == nil || col == nil {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readOnly || s.manager == nil {
+		return false
+	}
+	dbSegs, dbSegsOK, _ := countColumnAssetSegmentsInDir(ctx, s.columnAssetRootDir())
+	return s.collectionNeedsColumnHygieneAtSnapshot(ctx, col, dbSegs, dbSegsOK)
+}
+
+// NeedsColumnHygiene reports whether any ColumnStore collection in s has
+// reclaimable/incomplete column_assets segments or actionable typed-storage
+// part fragmentation.
+func (s *Store) NeedsColumnHygiene(ctx context.Context) bool {
+	if s == nil {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.readOnly || s.manager == nil || !s.HasEmbedder() {
+		return false
+	}
+	dbSegs, dbSegsOK, _ := countColumnAssetSegmentsInDir(ctx, s.columnAssetRootDir())
+	for _, col := range s.allColumnStoreCollections() {
+		if s.collectionNeedsColumnHygieneAtSnapshot(ctx, col, dbSegs, dbSegsOK) {
+			return true
+		}
+	}
+	return false
+}
+
+// MaintainColumnHygieneIfNeeded inspects ColumnStore collections without
+// blocking when clean and, when actionable typed-storage part fragmentation or
+// reclaimable/incomplete column_assets segments exist, compacts fragmented
+// parts, maintains vector serving continuity, advances durable fallback when
+// required, and runs ColumnAssetGC.
+func (s *Store) MaintainColumnHygieneIfNeeded(ctx context.Context) (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	s.closeMu.RLock()
+	skip := s.closed || s.readOnly || s.manager == nil || !s.HasEmbedder()
+	s.closeMu.RUnlock()
+	if skip {
+		return false, nil
+	}
+	if !s.NeedsColumnHygiene(ctx) {
+		return false, nil
+	}
+	s.maintainMu.Lock()
+	defer s.maintainMu.Unlock()
+	s.closeMu.RLock()
+	skip = s.closed || s.readOnly || s.manager == nil || !s.HasEmbedder()
+	s.closeMu.RUnlock()
+	if skip {
+		return false, nil
+	}
+	return s.rebuildVectorIndexesContextLockedWithWork(ctx, false, false, nil, false, true, s.allColumnStoreCollections()...)
+}
+
+func (s *Store) compactCollectionColumnStoreLocked(ctx context.Context, col *collections.Collection, opts collections.ColumnStoreCompactOptions) (collections.ColumnStoreCompactStats, error) {
+	const maxAttempts = 6
+	var (
+		stats collections.ColumnStoreCompactStats
+		err   error
+	)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err = ctx.Err(); err != nil {
+			return stats, err
+		}
+		if attempt > 0 {
+			if fErr := s.manager.FlushAll(); fErr != nil {
+				return stats, fErr
+			}
+		}
+		stats, err = col.ColumnStoreCompact(ctx, opts)
+		if err == nil {
+			return stats, nil
+		}
+		if !isRetryableMaintainError(err) || attempt+1 >= maxAttempts {
+			return stats, err
+		}
+		if isRetryableColumnAssetGCError(err) && s.backend != nil {
+			if cpErr := s.backend.Checkpoint(); cpErr != nil {
+				return stats, cpErr
+			}
+		}
+		if waitErr := waitRetryBackoff(ctx, attempt); waitErr != nil {
+			return stats, waitErr
+		}
+	}
+	return stats, err
 }
 
 func (s *Store) rebuildVectorIndexesContext(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), cols ...*collections.Collection) error {
@@ -2079,116 +2561,474 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, force bool, gcA
 	}
 	s.maintainMu.Lock()
 	defer s.maintainMu.Unlock()
-	return s.rebuildVectorIndexesContextLocked(ctx, force, gcAll, logf, cols...)
+	_, err := s.rebuildVectorIndexesContextLockedWithWork(ctx, force, gcAll, logf, true, false, cols...)
+	return err
 }
 
 func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), cols ...*collections.Collection) error {
+	_, err := s.rebuildVectorIndexesContextLockedWithWork(ctx, force, gcAll, logf, true, false, cols...)
+	return err
+}
+
+func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), allowPendingExplicit bool, isolateColErrors bool, cols ...*collections.Collection) (bool, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	totalStart := time.Now()
 	flushStart := time.Now()
 	if err := s.manager.FlushAll(); err != nil {
-		return err
+		return false, err
 	}
 	flushDur := time.Since(flushStart)
 	var (
 		gcCols             []*collections.Collection
+		gcColSeen          = make(map[*collections.Collection]struct{}, len(cols)+4)
 		rebuiltAny         bool
+		compactedAny       bool
+		rebuiltReqAny      bool
+		compactedReqAny    bool
+		softBudgetWarnAny  bool
+		compactDur         time.Duration
 		statusDur          time.Duration
 		rebuildDur         time.Duration
 		fallbackDur        time.Duration
 		gcDur              time.Duration
 		reasons            []string
 		repoChunksChecked  bool
-		repoChunksRebuilt  bool
+		repoChunksMutated  bool
 		repoChunksLiveDocs uint64
 		repoChunksReason   string
 	)
+	addGCCol := func(col *collections.Collection) {
+		if col == nil {
+			return
+		}
+		if _, ok := gcColSeen[col]; ok {
+			return
+		}
+		gcColSeen[col] = struct{}{}
+		gcCols = append(gcCols, col)
+	}
 	emitLog := func(resErr error) {
 		if logf == nil {
 			return
 		}
 		totalDur := time.Since(totalStart)
-		if !rebuiltAny && resErr == nil && totalDur < 5*time.Second {
+		if !rebuiltAny && !compactedAny && !softBudgetWarnAny && resErr == nil && totalDur < 5*time.Second {
 			return
 		}
 		reasonStr := strings.Join(reasons, ";")
 		if reasonStr == "" {
 			reasonStr = "none"
 		}
-		logf("[store] vector index sync: rebuilt=%t total=%s flush=%s status=%s rebuild=%s fallback=%s gc=%s reasons=[%s] err=%v",
-			rebuiltAny, totalDur.Round(time.Millisecond), flushDur.Round(time.Millisecond), statusDur.Round(time.Millisecond),
-			rebuildDur.Round(time.Millisecond), fallbackDur.Round(time.Millisecond), gcDur.Round(time.Millisecond), reasonStr, resErr)
+		logf("[store] vector index sync: rebuilt=%t compacted=%t total=%s flush=%s compact=%s status=%s rebuild=%s fallback=%s gc=%s reasons=[%s] err=%v",
+			rebuiltAny, compactedAny, totalDur.Round(time.Millisecond), flushDur.Round(time.Millisecond), compactDur.Round(time.Millisecond),
+			statusDur.Round(time.Millisecond), rebuildDur.Round(time.Millisecond), fallbackDur.Round(time.Millisecond), gcDur.Round(time.Millisecond), reasonStr, resErr)
 	}
+
+	type colWorkItem struct {
+		col               *collections.Collection
+		colName           string
+		softBudgetOnly    bool
+		softBudgetSkipped bool
+		allowPending      bool
+		liveDocs          uint64
+		definitelyEmpty   bool
+		csEnabled         bool
+		hasActiveManifest bool
+		manifestGen       uint64
+		mutationParts     uint64
+		stamp             colHygieneStamp
+		hasStamp          bool
+		colSegs           int
+		colSegsOK         bool
+		fastCleanHygiene  bool
+		probedGC          bool
+		dry               collections.ColumnAssetGCStats
+		dryErr            error
+		baseGraphGen      uint64
+		baseGraphGenKnown bool
+		needsGC           bool
+		hasTSPlan         bool
+		ts                collections.TypedStorageCompactionStats
+		compactParts      bool
+		unmergeableAtGen  uint64
+		partCleanGen      uint64
+	}
+
+	assetRootDir := s.columnAssetRootDir()
+	dbSegs, dbSegsOK, _ := countColumnAssetSegmentsInDir(ctx, assetRootDir)
+
+	seenInput := make(map[*collections.Collection]struct{}, len(cols)+4)
+	items := make([]colWorkItem, 0, len(cols)+4)
 	for _, col := range cols {
+		if col == nil {
+			continue
+		}
+		if _, dup := seenInput[col]; dup {
+			continue
+		}
+		cs := col.Meta().Options.ColumnStore
+		csEnabled := cs != nil && cs.Enabled
+		if len(col.Meta().VectorIndexes) == 0 && !csEnabled {
+			continue
+		}
+		seenInput[col] = struct{}{}
+		items = append(items, colWorkItem{
+			col:          col,
+			colName:      col.Meta().Name,
+			allowPending: allowPendingExplicit,
+		})
+	}
+	if !force && dbSegsOK && dbSegs > DefaultColumnAssetSegmentsSoftBudget {
+		for _, extra := range s.allColumnStoreCollections() {
+			if _, dup := seenInput[extra]; dup {
+				continue
+			}
+			if s.scopeEmbeddingPendingForCol(extra) {
+				continue
+			}
+			seenInput[extra] = struct{}{}
+			items = append(items, colWorkItem{
+				col:            extra,
+				colName:        extra.Meta().Name,
+				softBudgetOnly: true,
+			})
+		}
+	}
+
+	var isolatedColErrs []error
+	handleIsolatedColErr := func(col *collections.Collection, colName, phase string, softOnly bool, err error) bool {
+		if (!softOnly && !isolateColErrors) || isFatalStoreMaintenanceError(ctx, err) {
+			return false
+		}
+		softBudgetWarnAny = true
+		s.clearColHygieneStamp(col)
+		if col == s.RepoChunks {
+			s.InvalidateRepoVectorPolicyCache()
+		}
+		tag := "isolated"
+		if softOnly {
+			tag = "soft_budget"
+		}
+		reasons = append(reasons, fmt.Sprintf("%s:%s_%s_err(%v)", colName, tag, phase, err))
+		if !softOnly {
+			isolatedColErrs = append(isolatedColErrs, fmt.Errorf("%s (%s): %w", colName, phase, err))
+		}
+		return true
+	}
+
+	totalEligibleGCSegments := 0
+	for i := range items {
+		it := &items[i]
 		if err := ctx.Err(); err != nil {
-			if col == s.RepoChunks {
+			if it.col == s.RepoChunks {
 				s.InvalidateRepoVectorPolicyCache()
 			}
 			emitLog(err)
-			return err
+			return false, err
 		}
-		if col == nil || len(col.Meta().VectorIndexes) == 0 {
-			continue
+		it.liveDocs, it.definitelyEmpty = CollectionLiveDocsForVectorPolicy(it.col)
+		cs := it.col.Meta().Options.ColumnStore
+		it.csEnabled = cs != nil && cs.Enabled
+		if it.csEnabled && cs.ActiveManifest != nil {
+			it.hasActiveManifest = true
+			it.manifestGen = cs.ActiveManifest.Generation
+			it.mutationParts = cs.PhysicalMutationParts
 		}
-		liveDocs, definitelyEmpty := CollectionLiveDocsForVectorPolicy(col)
-		// Skip vector index rebuild on empty collections (0 live docs): SearchCode/SearchGitHub
-		// already short-circuit empty collections via TextIndexStatus, and gomap's
-		// per_granule_alpha quantized asset builder rejects 0-row scalar alpha parts.
-		if definitelyEmpty {
-			if col == s.RepoChunks {
+		it.stamp, it.hasStamp = s.getColHygieneStamp(it.col)
+		if it.hasStamp {
+			it.unmergeableAtGen = it.stamp.unmergeableAtGen
+		}
+		if it.definitelyEmpty {
+			if it.col == s.RepoChunks && !it.softBudgetOnly {
 				s.InvalidateRepoVectorPolicyCache()
 			}
-			// Release any cached prepared search handles (O(1) no-op if empty) and,
-			// if a previously populated collection has an active column manifest,
-			// allow dry-run-gated ColumnAssetGC to reclaim superseded segments.
-			if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+			if err := it.col.CloseVectorIndexPreparedSearchCache(); err != nil {
+				if handleIsolatedColErr(it.col, it.colName, "close_cache", it.softBudgetOnly, err) {
+					it.softBudgetSkipped = true
+					continue
+				}
 				emitLog(err)
-				return fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
+				return false, fmt.Errorf("close vector prepared search cache on %s: %w", it.colName, err)
 			}
-			if cs := col.Meta().Options.ColumnStore; gcAll && cs != nil && cs.Enabled && cs.ActiveManifest != nil {
-				if dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true}); dryErr != nil || dry.SegmentsEligible > 0 || !dry.Plan.Complete {
-					gcCols = append(gcCols, col)
+			if it.hasActiveManifest {
+				it.probedGC = true
+				it.dry, it.dryErr = it.col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true})
+				if it.dryErr != nil || it.dry.SegmentsEligible > 0 || !it.dry.Plan.Complete {
+					it.needsGC = true
+					if it.dryErr == nil && it.dry.SegmentsEligible > 0 {
+						totalEligibleGCSegments += it.dry.SegmentsEligible
+					}
 				}
 			}
 			continue
 		}
-		rebuilt, cStatusDur, cRebuildDur, reason, err := s.rebuildCollectionVectorIndexLockedDetailed(ctx, col, liveDocs, force)
-		statusDur += cStatusDur
-		rebuildDur += cRebuildDur
-		if reason != "" {
-			reasons = append(reasons, col.Meta().Name+":"+reason)
+		if !it.hasActiveManifest {
+			continue
 		}
-		if rebuilt {
-			rebuiltAny = true
+		it.colSegs, it.colSegsOK, _ = countColumnAssetSegmentsInDir(ctx, filepath.Join(assetRootDir, it.colName))
+		if !force && !gcAll && dbSegsOK && dbSegs <= DefaultColumnAssetSegmentsSoftBudget && it.colSegsOK &&
+			it.hasStamp &&
+			it.stamp.manifestGen == it.manifestGen &&
+			it.stamp.mutationParts == it.mutationParts &&
+			it.stamp.colSegmentFiles == it.colSegs {
+			it.fastCleanHygiene = true
+			it.baseGraphGen = it.stamp.baseGraphGen
+			it.baseGraphGenKnown = it.stamp.baseGraphGenKnown
+			it.partCleanGen = it.manifestGen
+			continue
 		}
-		if err != nil {
-			if col == s.RepoChunks {
+		var closeErr error
+		it.probedGC = true
+		it.dry, it.dryErr, it.baseGraphGen, it.baseGraphGenKnown, closeErr = s.probeColumnAssetGCDryRun(ctx, it.col, it.hasStamp, it.stamp)
+		if closeErr != nil {
+			if handleIsolatedColErr(it.col, it.colName, "probe_cache", it.softBudgetOnly, closeErr) {
+				it.softBudgetSkipped = true
+				continue
+			}
+			if it.col == s.RepoChunks {
+				s.InvalidateRepoVectorPolicyCache()
+			}
+			emitLog(closeErr)
+			return false, fmt.Errorf("close vector prepared search cache on %s: %w", it.colName, closeErr)
+		}
+		if it.dryErr != nil || it.dry.SegmentsEligible > 0 || !it.dry.Plan.Complete {
+			it.needsGC = true
+			if it.dryErr == nil && it.dry.SegmentsEligible > 0 {
+				totalEligibleGCSegments += it.dry.SegmentsEligible
+			}
+		}
+		if !it.allowPending && s.scopeEmbeddingPendingForCol(it.col) {
+			continue
+		}
+		if isPartCompactionUnmergeableAtCurrentGen(cs, it.hasStamp, it.stamp) {
+			it.partCleanGen = it.manifestGen
+			continue
+		}
+		partUB := reachabilityLivePartUpperBound(it.dry.Plan)
+		possiblePerCol := it.mutationParts >= DefaultTypedStorageCompactThreshold ||
+			partUB >= DefaultTypedStorageCompactThreshold
+		possibleSoft := (!dbSegsOK || dbSegs > DefaultColumnAssetSegmentsSoftBudget) &&
+			partUB >= minPartsForSoftSegmentBudgetCompaction
+		if !possiblePerCol && !possibleSoft {
+			it.partCleanGen = it.manifestGen
+			continue
+		}
+		plan, planErr := it.col.CompactStoragePlan(ctx, CompactStoragePlanOptionsForHygiene(HygieneMetadataOnlyThresholdBytes))
+		if planErr != nil {
+			if handleIsolatedColErr(it.col, it.colName, "plan", it.softBudgetOnly, planErr) {
+				it.softBudgetSkipped = true
+				it.needsGC = false
+				continue
+			}
+			if it.col == s.RepoChunks {
+				s.InvalidateRepoVectorPolicyCache()
+			}
+			emitLog(planErr)
+			return false, fmt.Errorf("plan typed storage compaction on %s: %w", it.colName, planErr)
+		}
+		if ts, ok := plan.TypedStorage[it.colName]; ok && ts.Enabled {
+			it.hasTSPlan = true
+			it.ts = ts
+			if ts.LivePartsBefore < DefaultTypedStorageCompactThreshold && ts.MutationPartsBefore < DefaultTypedStorageCompactThreshold {
+				it.partCleanGen = it.manifestGen
+			}
+		} else {
+			it.partCleanGen = it.manifestGen
+		}
+	}
+
+	projectedDBSegments := dbSegs - totalEligibleGCSegments
+	if projectedDBSegments < 0 {
+		projectedDBSegments = 0
+	}
+	for i := range items {
+		it := &items[i]
+		if it.definitelyEmpty || !it.hasTSPlan {
+			continue
+		}
+		if it.ts.LivePartsBefore >= DefaultTypedStorageCompactThreshold || it.ts.MutationPartsBefore >= DefaultTypedStorageCompactThreshold {
+			it.compactParts = true
+			if saved := it.ts.LivePartsBefore - 1; saved > 0 {
+				projectedDBSegments -= saved
+			}
+		}
+	}
+	if !dbSegsOK || projectedDBSegments > DefaultColumnAssetSegmentsSoftBudget {
+		var softIdx []int
+		for i := range items {
+			it := &items[i]
+			if it.definitelyEmpty || it.compactParts || !it.hasTSPlan {
+				continue
+			}
+			if it.ts.LivePartsBefore >= minPartsForSoftSegmentBudgetCompaction {
+				softIdx = append(softIdx, i)
+			}
+		}
+		sort.Slice(softIdx, func(a, b int) bool {
+			ia, ib := &items[softIdx[a]], &items[softIdx[b]]
+			if ia.ts.LivePartsBefore != ib.ts.LivePartsBefore {
+				return ia.ts.LivePartsBefore > ib.ts.LivePartsBefore
+			}
+			if ia.ts.MutationPartsBefore != ib.ts.MutationPartsBefore {
+				return ia.ts.MutationPartsBefore > ib.ts.MutationPartsBefore
+			}
+			if ia.ts.ColumnAssetsTotalBytes != ib.ts.ColumnAssetsTotalBytes {
+				return ia.ts.ColumnAssetsTotalBytes < ib.ts.ColumnAssetsTotalBytes
+			}
+			return ia.colName < ib.colName
+		})
+		for _, idx := range softIdx {
+			if dbSegsOK && projectedDBSegments <= DefaultColumnAssetSegmentsSoftBudget {
+				break
+			}
+			it := &items[idx]
+			it.compactParts = true
+			if saved := it.ts.LivePartsBefore - 1; saved > 0 {
+				projectedDBSegments -= saved
+			}
+		}
+	}
+
+	for i := range items {
+		it := &items[i]
+		if err := ctx.Err(); err != nil {
+			if it.col == s.RepoChunks {
 				s.InvalidateRepoVectorPolicyCache()
 			}
 			emitLog(err)
-			return fmt.Errorf("rebuild vector index on %s: %w", col.Meta().Name, err)
+			return false, err
 		}
-		if col == s.RepoChunks {
+		if it.softBudgetSkipped {
+			continue
+		}
+		if it.definitelyEmpty {
+			if it.needsGC {
+				addGCCol(it.col)
+			}
+			continue
+		}
+		if it.softBudgetOnly && !it.compactParts && !it.needsGC {
+			continue
+		}
+
+		forceColRebuild := force && !it.softBudgetOnly
+		didColCompact := false
+		if it.compactParts {
+			cStart := time.Now()
+			cStats, cErr := s.compactCollectionColumnStoreLocked(ctx, it.col, collections.ColumnStoreCompactOptions{
+				MergeInsertOnlyParts: true,
+			})
+			compactDur += time.Since(cStart)
+			if cErr != nil {
+				if handleIsolatedColErr(it.col, it.colName, "compact", it.softBudgetOnly, cErr) {
+					continue
+				}
+				if it.col == s.RepoChunks {
+					s.InvalidateRepoVectorPolicyCache()
+				}
+				emitLog(cErr)
+				return false, fmt.Errorf("compact column store on %s: %w", it.colName, cErr)
+			}
+			if cStats.Compacted {
+				didColCompact = true
+				compactedAny = true
+				if !it.softBudgetOnly {
+					compactedReqAny = true
+				}
+				it.unmergeableAtGen = 0
+				it.partCleanGen = 0
+				if cStats.PartsAfter < DefaultTypedStorageCompactThreshold && cStats.MutationPartsAfter < DefaultTypedStorageCompactThreshold {
+					if postSnap := snapshotColHygieneState(it.col); postSnap.valid {
+						it.partCleanGen = postSnap.manifestGen
+					}
+				}
+				reasons = append(reasons, fmt.Sprintf("%s:column_compact(parts=%d->%d,mut=%d->%d)",
+					it.colName, cStats.PartsBefore, cStats.PartsAfter, cStats.MutationPartsBefore, cStats.MutationPartsAfter))
+				addGCCol(it.col)
+				if s.canRebuildVectorIndexForCol(it.col, it.allowPending) {
+					forceColRebuild = true
+				}
+			} else if csNow := it.col.Meta().Options.ColumnStore; csNow != nil && csNow.ActiveManifest != nil && csNow.PhysicalMutationParts == 0 {
+				it.unmergeableAtGen = csNow.ActiveManifest.Generation
+				it.partCleanGen = csNow.ActiveManifest.Generation
+			} else {
+				it.partCleanGen = 0
+			}
+		}
+
+		rebuilt := false
+		reason := ""
+		if (!it.softBudgetOnly || forceColRebuild) && s.canRebuildVectorIndexForCol(it.col, it.allowPending) {
+			var (
+				cStatusDur  time.Duration
+				cRebuildDur time.Duration
+				err         error
+			)
+			rebuilt, cStatusDur, cRebuildDur, reason, err = s.rebuildCollectionVectorIndexLockedDetailed(ctx, it.col, it.liveDocs, forceColRebuild)
+			statusDur += cStatusDur
+			rebuildDur += cRebuildDur
+			if reason != "" {
+				reasons = append(reasons, it.colName+":"+reason)
+			}
+			if rebuilt {
+				rebuiltAny = true
+				if !it.softBudgetOnly {
+					rebuiltReqAny = true
+				}
+			}
+			if err != nil {
+				if handleIsolatedColErr(it.col, it.colName, "rebuild", it.softBudgetOnly, err) {
+					if didColCompact {
+						addGCCol(it.col)
+					}
+					continue
+				}
+				if it.col == s.RepoChunks {
+					s.InvalidateRepoVectorPolicyCache()
+				}
+				emitLog(err)
+				return false, fmt.Errorf("rebuild vector index on %s: %w", it.colName, err)
+			}
+		}
+
+		if it.col == s.RepoChunks && (!it.softBudgetOnly || didColCompact || rebuilt) {
 			repoChunksChecked = true
-			repoChunksRebuilt = rebuilt
-			repoChunksLiveDocs = liveDocs
+			repoChunksMutated = didColCompact || rebuilt
+			repoChunksLiveDocs = it.liveDocs
 			repoChunksReason = reason
 		}
-		if col.Meta().Options.ColumnStore != nil && col.Meta().Options.ColumnStore.Enabled {
-			if rebuilt {
-				gcCols = append(gcCols, col)
-			} else if gcAll {
-				// Avoid evicting warm mmap search caches on idle Maintain calls unless
-				// there are actually unreferenced column/vector asset segments to reclaim
-				// or an incomplete reachability plan requiring tail-truncation/evacuation.
-				if dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true}); dryErr != nil || dry.SegmentsEligible > 0 || !dry.Plan.Complete {
-					gcCols = append(gcCols, col)
+
+		if it.csEnabled {
+			if rebuilt || didColCompact || it.needsGC {
+				addGCCol(it.col)
+			} else if (it.allowPending || !s.scopeEmbeddingPendingForCol(it.col)) &&
+				it.partCleanGen != 0 && it.partCleanGen == it.manifestGen &&
+				it.probedGC && it.dryErr == nil && it.dry.Plan.Complete &&
+				it.dry.SegmentsEligible == 0 && it.dry.Plan.Sources.PinnedRefs == 0 {
+				colSegsNow, segOKNow, _ := countColumnAssetSegmentsInDir(ctx, filepath.Join(assetRootDir, it.colName))
+				afterSnap := snapshotColHygieneState(it.col)
+				if it.hasActiveManifest && it.colSegsOK && segOKNow && colSegsNow == it.colSegs &&
+					afterSnap.valid &&
+					afterSnap.manifestGen == it.manifestGen &&
+					afterSnap.mutationParts == it.mutationParts &&
+					(!it.baseGraphGenKnown || (afterSnap.baseGraphGenKnown && afterSnap.baseGraphGen == it.baseGraphGen)) {
+					s.setColHygieneStamp(it.col, colHygieneStamp{
+						manifestGen:       it.manifestGen,
+						mutationParts:     it.mutationParts,
+						baseGraphGen:      afterSnap.baseGraphGen,
+						colSegmentFiles:   colSegsNow,
+						unmergeableAtGen:  it.unmergeableAtGen,
+						baseGraphGenKnown: afterSnap.baseGraphGenKnown,
+					})
+				} else {
+					s.clearColHygieneStamp(it.col)
 				}
 			}
 		}
 	}
+
 	updateRepoVectorHealthy := func() {
 		if !repoChunksChecked {
 			return
@@ -2197,7 +3037,7 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 			s.InvalidateRepoVectorPolicyCache()
 			return
 		}
-		if repoChunksRebuilt {
+		if repoChunksMutated {
 			if liveDocs, definitelyEmpty := CollectionLiveDocsForVectorPolicy(s.RepoChunks); !definitelyEmpty {
 				s.MarkRepoVectorPolicyHealthy(liveDocs)
 			} else {
@@ -2209,30 +3049,69 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 	}
 	if len(gcCols) == 0 {
 		updateRepoVectorHealthy()
-		emitLog(nil)
-		return nil
+		joinedErr := errors.Join(isolatedColErrs...)
+		emitLog(joinedErr)
+		return compactedAny || rebuiltAny, joinedErr
 	}
 	if err := ctx.Err(); err != nil {
 		if repoChunksChecked {
 			s.InvalidateRepoVectorPolicyCache()
 		}
 		emitLog(err)
-		return err
+		return false, err
 	}
-	// Advance the shared durable fallback root past superseded column/graph
-	// generations so ColumnAssetGC physically reclaims old HNSW assets and
-	// leaves at most one active graph generation on disk.
-	fallbackStart := time.Now()
-	if err := gcCols[0].AdvanceColumnAssetDurableFallback(ctx); err != nil {
-		if repoChunksChecked {
-			s.InvalidateRepoVectorPolicyCache()
+	unmergeableByCol := make(map[*collections.Collection]uint64, len(items))
+	partCleanGenByCol := make(map[*collections.Collection]uint64, len(items))
+	allowPendingByCol := make(map[*collections.Collection]bool, len(items))
+	softBudgetOnlyByCol := make(map[*collections.Collection]bool, len(items))
+	for i := range items {
+		if items[i].unmergeableAtGen != 0 {
+			unmergeableByCol[items[i].col] = items[i].unmergeableAtGen
 		}
-		fallbackDur = time.Since(fallbackStart)
-		emitLog(err)
-		return fmt.Errorf("advance column asset durable fallback: %w", err)
+		if items[i].partCleanGen != 0 {
+			partCleanGenByCol[items[i].col] = items[i].partCleanGen
+		}
+		if items[i].allowPending {
+			allowPendingByCol[items[i].col] = true
+		}
+		if items[i].softBudgetOnly {
+			softBudgetOnlyByCol[items[i].col] = true
+		}
 	}
-	fallbackDur = time.Since(fallbackStart)
+	if rebuiltAny || compactedAny {
+		// Advance the shared durable fallback root past newly superseded
+		// column/graph generations once before sweeping gcCols so ColumnAssetGC
+		// physically reclaims old HNSW and part assets in a single pass.
+		fallbackCol := gcCols[0]
+		for _, c := range gcCols {
+			if !softBudgetOnlyByCol[c] {
+				fallbackCol = c
+				break
+			}
+		}
+		fallbackStart := time.Now()
+		fbErr := fallbackCol.AdvanceColumnAssetDurableFallback(ctx)
+		fallbackDur = time.Since(fallbackStart)
+		if fbErr != nil {
+			if !rebuiltReqAny && !compactedReqAny && !isFatalStoreMaintenanceError(ctx, fbErr) {
+				softBudgetWarnAny = true
+				reasons = append(reasons, fmt.Sprintf("soft_budget_fallback_err(%v)", fbErr))
+				for _, c := range gcCols {
+					if softBudgetOnlyByCol[c] {
+						s.clearColHygieneStamp(c)
+					}
+				}
+			} else {
+				if repoChunksChecked {
+					s.InvalidateRepoVectorPolicyCache()
+				}
+				emitLog(fbErr)
+				return false, fmt.Errorf("advance column asset durable fallback: %w", fbErr)
+			}
+		}
+	}
 	gcStart := time.Now()
+	didGCWork := false
 	for _, col := range gcCols {
 		if err := ctx.Err(); err != nil {
 			if repoChunksChecked {
@@ -2240,32 +3119,76 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 			}
 			gcDur = time.Since(gcStart)
 			emitLog(err)
-			return err
+			return false, err
 		}
+		isSoftOnly := softBudgetOnlyByCol[col]
 		// Release any superseded prepared search handles (including scalar_u8
 		// quantized mmap views) before running ColumnAssetGC so stale generation
 		// assets are not pinned against reclamation.
 		if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+			if handleIsolatedColErr(col, col.Meta().Name, "gc_cache", isSoftOnly, err) {
+				continue
+			}
 			if repoChunksChecked {
 				s.InvalidateRepoVectorPolicyCache()
 			}
 			gcDur = time.Since(gcStart)
 			emitLog(err)
-			return fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
+			return false, fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
 		}
-		if err := s.gcColumnAssets(ctx, col); err != nil {
+		gcClean, deletedAny, gcSnap, evacuatedCleanGen, err := s.gcColumnAssetsDetailed(ctx, col, allowPendingByCol[col])
+		if deletedAny {
+			didGCWork = true
+		}
+		if err != nil {
+			s.clearColHygieneStamp(col)
+			if handleIsolatedColErr(col, col.Meta().Name, "gc", isSoftOnly, err) {
+				continue
+			}
 			if repoChunksChecked {
 				s.InvalidateRepoVectorPolicyCache()
 			}
 			gcDur = time.Since(gcStart)
 			emitLog(err)
-			return fmt.Errorf("column asset gc on %s: %w", col.Meta().Name, err)
+			return false, fmt.Errorf("column asset gc on %s: %w", col.Meta().Name, err)
+		}
+		assessedPartGen := partCleanGenByCol[col]
+		if evacuatedCleanGen != 0 {
+			assessedPartGen = evacuatedCleanGen
+		}
+		if gcClean && gcSnap.valid && assessedPartGen != 0 && gcSnap.manifestGen == assessedPartGen &&
+			(allowPendingByCol[col] || !s.scopeEmbeddingPendingForCol(col)) {
+			colSegsNow, segOKNow, _ := countColumnAssetSegmentsInDir(ctx, filepath.Join(assetRootDir, col.Meta().Name))
+			afterSnap := snapshotColHygieneState(col)
+			if segOKNow && afterSnap.valid &&
+				afterSnap.manifestGen == gcSnap.manifestGen &&
+				afterSnap.mutationParts == gcSnap.mutationParts &&
+				afterSnap.baseGraphGenKnown == gcSnap.baseGraphGenKnown &&
+				afterSnap.baseGraphGen == gcSnap.baseGraphGen {
+				unmergeableGen := uint64(0)
+				if uGen := unmergeableByCol[col]; uGen != 0 && uGen == gcSnap.manifestGen && gcSnap.mutationParts == 0 {
+					unmergeableGen = uGen
+				}
+				s.setColHygieneStamp(col, colHygieneStamp{
+					manifestGen:       gcSnap.manifestGen,
+					mutationParts:     gcSnap.mutationParts,
+					baseGraphGen:      gcSnap.baseGraphGen,
+					colSegmentFiles:   colSegsNow,
+					unmergeableAtGen:  unmergeableGen,
+					baseGraphGenKnown: gcSnap.baseGraphGenKnown,
+				})
+			} else {
+				s.clearColHygieneStamp(col)
+			}
+		} else {
+			s.clearColHygieneStamp(col)
 		}
 	}
 	gcDur = time.Since(gcStart)
 	updateRepoVectorHealthy()
-	emitLog(nil)
-	return nil
+	joinedErr := errors.Join(isolatedColErrs...)
+	emitLog(joinedErr)
+	return compactedAny || rebuiltAny || didGCWork, joinedErr
 }
 
 // isRetryableVectorIndexRebuildError reports whether err is a strictly
@@ -2526,95 +3449,139 @@ func canEvacuateUnknownColumnSegments(plan collections.ColumnAssetReachabilityPl
 // truncation) with bounded retries on transient recoverable-root or
 // plan-identity churn, checkpointing before each retry and returning any
 // persistent, sync/I/O, ambiguous, or non-transient error without swallowing it.
-func (s *Store) gcColumnAssetsWithRetry(ctx context.Context, col *collections.Collection) (collections.ColumnAssetGCStats, error) {
+func (s *Store) gcColumnAssetsWithRetry(ctx context.Context, col *collections.Collection) (collections.ColumnAssetGCStats, colHygieneProbeSnapshot, error) {
 	const maxAttempts = 8
 	var (
 		lastStats collections.ColumnAssetGCStats
+		lastSnap  colHygieneProbeSnapshot
 		lastErr   error
 	)
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return lastStats, err
+			return lastStats, lastSnap, err
 		}
+		snapBefore := snapshotColHygieneState(col)
 		stats, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{
 			TruncateUnpublishedTails: true,
 		})
 		if err == nil {
-			return stats, nil
+			return stats, snapBefore, nil
 		}
 		lastStats = stats
+		lastSnap = snapBefore
 		lastErr = err
 		if !shouldRetryColumnAssetGC(stats, err) {
-			return stats, err
+			return stats, snapBefore, err
 		}
 		if attempt+1 < maxAttempts {
 			if s.backend != nil {
 				if err := ctx.Err(); err != nil {
-					return lastStats, err
+					return lastStats, lastSnap, err
 				}
 				if cpErr := s.backend.Checkpoint(); cpErr != nil {
-					return lastStats, cpErr
+					return lastStats, lastSnap, cpErr
 				}
 			}
 			if waitErr := waitRetryBackoff(ctx, attempt); waitErr != nil {
-				return lastStats, waitErr
+				return lastStats, lastSnap, waitErr
 			}
 		}
 	}
-	return lastStats, lastErr
+	return lastStats, lastSnap, lastErr
 }
 
-// gcColumnAssets runs ColumnAssetGC with safe unpublished-tail truncation and,
-// if reachability still fails closed solely because live refs reside in
-// canonical unknown segments (for example, shared segment-000001.tca with a
-// dead prefix/gap), executes a single bounded evacuation pass via
-// ColumnStoreCompact(Force: true) before retrying GC once. Caller must hold
-// s.maintainMu.
+func columnAssetGCStatsClean(stats collections.ColumnAssetGCStats) bool {
+	return stats.Plan.Complete &&
+		stats.SegmentsDeleted == stats.SegmentsEligible &&
+		stats.SegmentsRetainedByRecoverableRoots == 0 &&
+		stats.SegmentsRetainedByExternalPins == 0 &&
+		stats.Plan.Sources.PinnedRefs == 0
+}
+
+// gcColumnAssets runs ColumnAssetGC with safe unpublished-tail truncation,
+// advances the durable fallback root if eligible segments were retained only by
+// a previous recoverable root, and, if reachability still fails closed solely
+// because live refs reside in canonical unknown segments (for example, shared
+// segment-000001.tca with a dead prefix/gap), executes a single bounded
+// evacuation pass via ColumnStoreCompact(Force: true) before retrying GC once.
+// Caller must hold s.maintainMu.
 func (s *Store) gcColumnAssets(ctx context.Context, col *collections.Collection) error {
-	_, err := s.gcColumnAssetsWithRetry(ctx, col)
+	_, _, _, _, err := s.gcColumnAssetsDetailed(ctx, col, false)
+	return err
+}
+
+func (s *Store) gcColumnAssetsDetailed(ctx context.Context, col *collections.Collection, allowPendingScope bool) (clean bool, deletedAny bool, gcSnap colHygieneProbeSnapshot, evacuatedCleanGen uint64, err error) {
+	stats, snap, err := s.gcColumnAssetsWithRetry(ctx, col)
+	if stats.SegmentsDeleted > 0 {
+		deletedAny = true
+	}
 	if err == nil {
-		return nil
+		if stats.SegmentsRetainedByRecoverableRoots > 0 {
+			if fbErr := col.AdvanceColumnAssetDurableFallback(ctx); fbErr != nil {
+				return false, deletedAny, colHygieneProbeSnapshot{}, 0, fmt.Errorf("advance column asset durable fallback for retained segments: %w", fbErr)
+			}
+			if cacheErr := col.CloseVectorIndexPreparedSearchCache(); cacheErr != nil {
+				return false, deletedAny, colHygieneProbeSnapshot{}, 0, fmt.Errorf("close vector prepared search cache for retained segments: %w", cacheErr)
+			}
+			retryStats, retrySnap, retryErr := s.gcColumnAssetsWithRetry(ctx, col)
+			if retryStats.SegmentsDeleted > 0 {
+				deletedAny = true
+			}
+			if retryErr != nil {
+				return false, deletedAny, colHygieneProbeSnapshot{}, 0, retryErr
+			}
+			return columnAssetGCStatsClean(retryStats), deletedAny, retrySnap, 0, nil
+		}
+		return columnAssetGCStatsClean(stats), deletedAny, snap, 0, nil
 	}
 	if !errors.Is(err, collections.ErrColumnAssetReachabilityIncomplete) {
-		return err
+		return false, deletedAny, colHygieneProbeSnapshot{}, 0, err
 	}
 	cs := col.Meta().Options.ColumnStore
 	if cs == nil || !cs.Enabled {
-		return err
+		return false, deletedAny, colHygieneProbeSnapshot{}, 0, err
 	}
 	dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{
 		DryRun:         true,
 		SegmentDetails: true,
 	})
 	if dryErr != nil || !canEvacuateUnknownColumnSegments(dry.Plan) {
-		return err
+		return false, deletedAny, colHygieneProbeSnapshot{}, 0, err
 	}
-	if _, compactErr := col.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{
+	cStats, compactErr := s.compactCollectionColumnStoreLocked(ctx, col, collections.ColumnStoreCompactOptions{
 		Force: true,
-	}); compactErr != nil {
-		return fmt.Errorf("evacuate unknown column segment: %w", compactErr)
+	})
+	if compactErr != nil {
+		return false, deletedAny, colHygieneProbeSnapshot{}, 0, fmt.Errorf("evacuate unknown column segment: %w", compactErr)
 	}
-	if len(col.Meta().VectorIndexes) > 0 {
-		var liveDocs uint64
-		skipRebuild := false
-		if ts, tsErr := col.TextIndexStatus(TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed {
-			liveDocs = ts.LiveDocuments
-			skipRebuild = ts.LiveDocuments == 0
+	deletedAny = true
+	if cStats.PartsAfter < DefaultTypedStorageCompactThreshold && cStats.MutationPartsAfter < DefaultTypedStorageCompactThreshold {
+		if postEvacSnap := snapshotColHygieneState(col); postEvacSnap.valid {
+			evacuatedCleanGen = postEvacSnap.manifestGen
 		}
-		if !skipRebuild {
+	}
+	if s.canRebuildVectorIndexForCol(col, allowPendingScope) {
+		liveDocs, definitelyEmpty := CollectionLiveDocsForVectorPolicy(col)
+		if !definitelyEmpty {
 			if _, rebuildErr := s.rebuildCollectionVectorIndexLocked(ctx, col, liveDocs, true); rebuildErr != nil {
-				return fmt.Errorf("rebuild vector index after unknown segment evacuation: %w", rebuildErr)
+				return false, deletedAny, colHygieneProbeSnapshot{}, 0, fmt.Errorf("rebuild vector index after unknown segment evacuation: %w", rebuildErr)
 			}
 		}
 	}
 	if fbErr := col.AdvanceColumnAssetDurableFallback(ctx); fbErr != nil {
-		return fmt.Errorf("advance column asset durable fallback after evacuation: %w", fbErr)
+		return false, deletedAny, colHygieneProbeSnapshot{}, 0, fmt.Errorf("advance column asset durable fallback after evacuation: %w", fbErr)
 	}
 	if cacheErr := col.CloseVectorIndexPreparedSearchCache(); cacheErr != nil {
-		return fmt.Errorf("close vector prepared search cache after evacuation: %w", cacheErr)
+		return false, deletedAny, colHygieneProbeSnapshot{}, 0, fmt.Errorf("close vector prepared search cache after evacuation: %w", cacheErr)
 	}
-	_, retryErr := s.gcColumnAssetsWithRetry(ctx, col)
-	return retryErr
+	retryStats, retrySnap, retryErr := s.gcColumnAssetsWithRetry(ctx, col)
+	if retryStats.SegmentsDeleted > 0 {
+		deletedAny = true
+	}
+	if retryErr != nil {
+		return false, deletedAny, colHygieneProbeSnapshot{}, 0, retryErr
+	}
+	return columnAssetGCStatsClean(retryStats), deletedAny, retrySnap, evacuatedCleanGen, nil
 }
 
 // EmbeddingPending reports whether scope ("repo" or "github") has been indexed
