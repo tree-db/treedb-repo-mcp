@@ -94,8 +94,11 @@ export function useNewActs(again: () => Promise<void>): Acts {
       const { status, body: answer } = (err || {}) as { status?: number; body?: any };
       const { conflict, current_holder: lease } = answer?.result || {};
       const over = conflict === 'LEASE_CHANGED' && !['active', 'stale'].includes(lease?.state);
-      if (held && status === 409 && !over) return held(lease);
       const reason = typeof failed === 'function' ? failed(err as Error) : (err as Error)?.message || failed;
+      if (held && status === 409 && !over) {
+        if (conflict === 'LEASE_CHANGED') ui.emitToast(reason, 'danger'); // the question alone would only change a name
+        return held(lease);
+      }
       onError?.(reason);
       ui.emitToast(reason, 'danger');
       if (!over) return;

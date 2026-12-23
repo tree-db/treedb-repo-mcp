@@ -42,8 +42,12 @@ function HeldActions({ about, lease }: { about: string; lease: HeldLease }) {
   const holder = lease.holder_agent_id || '';
   // The page can be older than the lease: another agent may hold it by now. The question is about that one.
   const asked = question?.lease || lease;
-  const holds = `${asked.state === 'stale' && asked !== lease ? 'Abandoned' : 'Active'} lease (${asked.holder_agent_id || holder}).`;
-  const askAgain = (now?: HeldLease) => ask({ ...question!, lease: now });
+  const force = question?.lease?.state !== 'stale'; // without it, the server asks again when the agent is back
+  const holds = `${force ? 'Active' : 'Abandoned'} lease (${asked.holder_agent_id || holder}).`;
+  // After a refresh, the lease that the question is about has a row of its own.
+  const open = question && (question.about === about || (question.lease?.lease_id && question.lease.lease_id === lease.lease_id)) ? question.kind : '';
+  const askAgain = (now?: HeldLease) => ask({ ...question!, about, lease: now });
+  const key = `${asked.lease_id} ${asked.state}`; // another question starts with the focus on "Cancel" again
   const data = { 'data-resource': resource };
   const stale = isAbandoned(lease);
   const release = (which: HeldLease, force: boolean) => ({ about, path: OVERRIDE, body: { ...overrideOf(which, 'released via dashboard', force), release_only: true } });
@@ -61,20 +65,20 @@ function HeldActions({ about, lease }: { about: string; lease: HeldLease }) {
       </div>
     );
   }
-  if (question?.about === about && question.kind === 'release') {
+  if (open === 'release') {
     return (
       <div className="coop-lease-actions inline-confirm">
-        <Confirm about={about} text={`${holds} Force release?`} action="confirm-force-retire" opener="retire-lease" label="Confirm Force Release" data={data}
-          onPress={() => void act({ ...release(asked, true), done: `Force-released lease ${resource}`, failed: `Force release failed for ${resource}`, after: () => ask(null), held: askAgain })} />
+        <Confirm key={key} about={about} text={`${holds} ${force ? 'Force release' : 'Release'}?`} action="confirm-force-retire" opener="retire-lease" label={`Confirm ${force ? 'Force ' : ''}Release`} data={data}
+          onPress={() => void act({ ...release(asked, force), done: `Force-released lease ${resource}`, failed: `Force release failed for ${resource}`, after: () => ask(null), held: askAgain })} />
       </div>
     );
   }
-  if (question?.about === about && question.kind === 'override') {
+  if (open === 'override') {
     return (
       <div className="coop-lease-actions inline-confirm">
-        <Confirm about={about} text={`${holds} Force override?`} action="confirm-force-override" opener="start-override-lease" label="Confirm Force Override" data={data}
+        <Confirm key={key} about={about} text={`${holds} ${force ? 'Force override' : 'Override'}?`} action="confirm-force-override" opener="start-override-lease" label={`Confirm ${force ? 'Force ' : ''}Override`} data={data}
           onPress={() => void act({
-            about, path: OVERRIDE, body: overrideOf(asked, question.reason || REASON, true),
+            about, path: OVERRIDE, body: overrideOf(asked, question!.reason || REASON, force),
             done: `Force-overrode lease ${resource}`, failed: `Force override failed for ${resource}`, after: () => ask(null), held: askAgain,
           })} />
       </div>
