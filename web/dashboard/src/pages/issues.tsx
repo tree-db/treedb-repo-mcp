@@ -152,7 +152,7 @@ function NameTable({ title, param, names, low }: { title: string; param: string;
           <thead><tr><th scope="col">Name</th><th scope="col" className="num issue-col-count">Errors</th></tr></thead>
           <tbody>
             {top.map((n) => (
-              <tr key={n.name} data-row={n.name || '-'}>
+              <tr key={n.name.toLowerCase()} data-row={n.name || '-'}>
                 <td>
                   {n.name && param
                     ? <Link view="telemetry" to={{ subview: 'traces', params: { [param]: n.name } }}>{n.name}</Link>
@@ -252,7 +252,7 @@ function IssuesPage({ loaded, stale, failure, replace }: PageProps<Answer>) {
     seen.current = place.issue;
     if (before === undefined || before === place.issue) return;
     const held = document.activeElement;
-    if (held && held !== document.body && !page.current!.contains(held)) return;
+    if (held && held !== document.body && !frame.root.contains(held)) return;
     const row = [...page.current!.querySelectorAll<HTMLElement>('.issue-table tr')].find((tr) => tr.dataset.row === before);
     const target = title.current || message.current || row?.querySelector('a')
       || page.current!.querySelector<HTMLElement>(`[data-filter="${place.filter}"]`);

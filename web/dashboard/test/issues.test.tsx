@@ -105,6 +105,29 @@ test('opening an error moves the focus to it, and closing it moves it back', asy
   expect(document.activeElement!.id).toBe('elsewhere');
 });
 
+test('the page itself counts as inside, for example after a click on plain text or a retry', async () => {
+  root().tabIndex = -1;
+  await show({ issue: 'f1' }, detail(issue('f1')));
+  root().focus();
+  await show({}, list([issue('f1')]));
+  expect(document.activeElement).toBe($('[data-row="f1"] a'));
+
+  get.mockRejectedValueOnce(new Error('down'));
+  await page.refresh(at({ issue: 'f1' }));
+  button('Retry').focus();
+  await show({ issue: 'f1' }, detail(issue('f1')));
+  expect(root().contains(document.activeElement)).toBe(true);
+  await show({}, list([issue('f1')]));
+  expect(document.activeElement).toBe($('[data-row="f1"] a'));
+});
+
+test('a name that changes its case keeps the focus', async () => {
+  await show({ issue: 'f1' }, detail(issue('f1')));
+  $('[aria-label="Agents"] a').focus();
+  await show({ issue: 'f1' }, detail(issue('f1', { agents: names(['Ann', 3]) })));
+  expect(document.activeElement!.textContent).toBe('Ann');
+});
+
 test('closing an error that the list no longer has moves the focus to the filter', async () => {
   await show({ issue: 'f9', state: 'new' }, detail(issue('f9')));
   await show({ state: 'new' }, list([]));
