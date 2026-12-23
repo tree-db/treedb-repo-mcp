@@ -174,6 +174,7 @@ func (h *Handler) handleAutoReviewsRun(w http.ResponseWriter, r *http.Request) {
 		repo    string
 		prNum   int
 		mode    string
+		force   bool
 		scratch []byte
 	)
 	if err := jsoncodec.DecodeObjectStrict(body, func(key, val []byte, dt jsonparser.ValueType) error {
@@ -185,6 +186,8 @@ func (h *Handler) handleAutoReviewsRun(w http.ResponseWriter, r *http.Request) {
 			prNum, dErr = jsoncodec.Int(val, dt)
 		case "mode":
 			mode, dErr = jsoncodec.String(val, dt, &scratch)
+		case "force":
+			force, dErr = jsoncodec.Bool(val, dt)
 		default:
 			return errors.New("unknown field " + string(key))
 		}
@@ -209,7 +212,7 @@ func (h *Handler) handleAutoReviewsRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rec, status, err := h.md.TriggerAutoReview(r.Context(), normRepo, prNum, mode)
+	rec, status, err := h.md.TriggerAutoReview(r.Context(), normRepo, prNum, mode, force)
 	if err != nil {
 		if errors.Is(err, daemon.ErrAutoReviewUnavailable) {
 			writeAutoReviewError(w, http.StatusServiceUnavailable, err.Error())

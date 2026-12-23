@@ -544,3 +544,159 @@ func TestWritePiTraceSpansWithRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestMultiPass_DeferredTraceFlushOffReviewDeadline(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	realHome := setupFakePiHome(t, tmp)
+	fix := newTestGitFixture(t, 801)
+
+	ts, err := traces.OpenTraceStore(filepath.Join(tmp, "traces-db"), traces.TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	t.Cleanup(func() { _ = ts.Close() })
+
+	counterPath := filepath.Join(tmp, "calls.txt")
+	fakePi := filepath.Join(tmp, "fake-pi-deferred")
+	script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+if [ $n -eq 1 ]; then
+  echo '{"type":"message_end","timestamp":"2026-12-22T02:00:01Z","message":{"role":"assistant","provider":"openai-codex","model":"gpt-6.2-sol","stopReason":"stop","usage":{"input":10,"output":5},"content":[{"type":"text","text":"{\"change_layers\":[],\"before_boundary_summary\":\"a\",\"after_boundary_summary\":\"b\",\"claim_ledger\":[]}"}]}}'
+else
+  echo '{"type":"message_end","timestamp":"2026-12-22T02:00:02Z","message":{"role":"assistant","provider":"openai-codex","model":"gpt-6.2-sol","stopReason":"stop","usage":{"input":20,"output":7},"content":[{"type":"text","text":"{\"schema_version\":2,\"summary\":\"clean\",\"findings\":[]}"}]}}'
+fi
+`, counterPath, counterPath, counterPath)
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		writeCalls atomic.Int32
+		invCalls   atomic.Int32
+	)
+	collector := &piTraceCollector{
+		writeFn: func(wCtx context.Context, store *traces.TraceStore, spans []traces.SpanRecord) (traces.WriteResult, error) {
+			writeCalls.Add(1)
+			return store.WriteSpans(wCtx, spans)
+		},
+	}
+
+	mp := &MultiPassRunner{
+		Config: config.AutoReviewConfig{
+			PipelineMode:   config.AutoReviewPipelineMultipass,
+			Runner:         config.AutoReviewRunnerPi,
+			RunnerProvider: "openai-codex",
+			RunnerModel:    "gpt-6.2-sol",
+		},
+		TraceStore: ts,
+		RunnerFactory: func(pass int, pc config.PassConfig) Runner {
+			return &CLIRunner{
+				Runner:   pc.Runner,
+				Bin:      fakePi,
+				Provider: "openai-codex",
+				Model:    "gpt-6.2-sol",
+				RealHome: realHome,
+				Timeout:  5 * time.Second,
+			}
+		},
+		InvariantMatcher: func(ctx context.Context, _ ReviewRequest) ([]TouchedInvariant, error) {
+			invCalls.Add(1)
+			if got := writeCalls.Load(); got != 0 {
+				t.Errorf("expected 0 trace writes before Pass 2 starts, got %d", got)
+			}
+			if ctx.Err() != nil {
+				t.Errorf("expected live review ctx when Pass 2 starts, got %v", ctx.Err())
+			}
+			return nil, nil
+		},
+	}
+
+	traceID := traces.DeriveTraceID("autoreview:deferred-801-ok")
+	reqCtx, cancel := context.WithTimeout(withPiTraceCollector(context.Background(), collector), 5*time.Second)
+	defer cancel()
+	_, out, err := mp.ReviewV2(reqCtx, ReviewRequest{
+		Repo:     "tree-db/demo",
+		RepoDir:  fix.MirrorDir,
+		PRNumber: 801,
+		BaseSHA:  fix.BaseSHA,
+		HeadSHA:  fix.HeadSHA,
+		TraceID:  traceID,
+	})
+	if err != nil {
+		t.Fatalf("ReviewV2: %v", err)
+	}
+	if invCalls.Load() != 1 {
+		t.Fatalf("expected InvariantMatcher to run once, got %d", invCalls.Load())
+	}
+	// Expect 3 write batches flushed on return: Pass 1, Pass 2, and synthetic root.
+	if got := writeCalls.Load(); got != 3 {
+		t.Fatalf("expected 3 deferred trace writes on ReviewV2 return, got %d", got)
+	}
+	if out.TraceID != traceID {
+		t.Fatalf("expected TraceID=%q when spans persisted, got %q", traceID, out.TraceID)
+	}
+
+	// Verify TraceID is cleared when all child and root trace writes fail with Accepted == 0.
+	mp.InvariantMatcher = nil
+	_ = os.Remove(counterPath)
+	failCollector := &piTraceCollector{
+		writeFn: func(context.Context, *traces.TraceStore, []traces.SpanRecord) (traces.WriteResult, error) {
+			return traces.WriteResult{}, errors.New("trace store down")
+		},
+	}
+	failTID := traces.DeriveTraceID("autoreview:deferred-801-fail-all")
+	_, failOut, err := mp.ReviewV2(withPiTraceCollector(context.Background(), failCollector), ReviewRequest{
+		Repo:     "tree-db/demo",
+		RepoDir:  fix.MirrorDir,
+		PRNumber: 802,
+		BaseSHA:  fix.BaseSHA,
+		HeadSHA:  fix.HeadSHA,
+		TraceID:  failTID,
+	})
+	if err != nil {
+		t.Fatalf("ReviewV2 (trace store down): %v", err)
+	}
+	if failOut.TraceID != "" {
+		t.Fatalf("expected empty TraceID when no spans were accepted, got %q", failOut.TraceID)
+	}
+
+	// Verify TraceID is preserved when a child span is accepted even if the root span fails.
+	_ = os.Remove(counterPath)
+	var childOnlyCalls atomic.Int32
+	mp.InvariantMatcher = func(ctx context.Context, _ ReviewRequest) ([]TouchedInvariant, error) {
+		if got := childOnlyCalls.Load(); got != 0 {
+			t.Errorf("expected 0 partial trace writes before Pass 2 starts, got %d", got)
+		}
+		return nil, nil
+	}
+	partialCollector := &piTraceCollector{
+		writeFn: func(wCtx context.Context, store *traces.TraceStore, spans []traces.SpanRecord) (traces.WriteResult, error) {
+			childOnlyCalls.Add(1)
+			if len(spans) > 0 && spans[0].OpName == "autoreview" {
+				return traces.WriteResult{}, errors.New("root write rejected")
+			}
+			return store.WriteSpans(wCtx, spans)
+		},
+	}
+	partialTID := traces.DeriveTraceID("autoreview:deferred-801-child-only")
+	_, partialOut, err := mp.ReviewV2(withPiTraceCollector(context.Background(), partialCollector), ReviewRequest{
+		Repo:     "tree-db/demo",
+		RepoDir:  fix.MirrorDir,
+		PRNumber: 803,
+		BaseSHA:  fix.BaseSHA,
+		HeadSHA:  fix.HeadSHA,
+		TraceID:  partialTID,
+	})
+	if err != nil {
+		t.Fatalf("ReviewV2 (child accepted, root failed): %v", err)
+	}
+	if partialOut.TraceID != partialTID {
+		t.Fatalf("expected TraceID=%q when child span accepted and root failed, got %q", partialTID, partialOut.TraceID)
+	}
+}

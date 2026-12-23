@@ -617,7 +617,11 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 
 // TriggerAutoReview hydrates a single GitHub PR via REST and enqueues it
 // asynchronously for review, returning the queued summary, HTTP status code, and error.
-func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prNumber int, modeOverride string) (autoreview.ReviewRecord, int, error) {
+// When force is true, terminal non-stale-reclaimed StatusFailed (including
+// exhausted/future-backoff) and StatusSkipped records may be re-claimed without
+// stealing active non-stale StatusRunning records, bypassing stale-reclaimed
+// reconciliation, or overwriting completed/shadow/dry_run/skipped_already_posted.
+func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prNumber int, modeOverride string, force bool) (autoreview.ReviewRecord, int, error) {
 	if m == nil {
 		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, ErrAutoReviewUnavailable
 	}
@@ -648,16 +652,19 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	recID := autoreview.ReviewRecordID(normRepo, prNumber, cand.HeadSHA)
 	if st := m.AutoReviewStore(); st != nil && recID != "" {
 		if existing, ok, gErr := st.Get(recID); gErr == nil && ok {
-			if m.autoReviewShouldSkipPoll(cand, cfg) {
+			canForceExisting := force && ((existing.Status == autoreview.StatusFailed && !existing.StaleReclaimed) || existing.Status == autoreview.StatusSkipped)
+			if !canForceExisting && m.autoReviewShouldSkipPoll(cand, cfg) {
 				return existing, http.StatusOK, nil
 			}
-			if explicitMode == "" && autoreview.IsRetryableFailedRecord(existing, time.Now().UTC()) && strings.TrimSpace(existing.Mode) != "" {
+			if explicitMode == "" && strings.TrimSpace(existing.Mode) != "" &&
+				(canForceExisting || autoreview.IsRetryableFailedRecord(existing, time.Now().UTC())) {
 				mode = autoreview.MoreRestrictiveReviewMode(mode, existing.Mode)
 			}
 		}
 	}
 	cand.Mode = explicitMode
 	cand.Force = true
+	cand.ForceRetryFailed = force
 	statusLabel := "queued"
 	subRes, retainedMode := mgr.TrySubmitWithDisplayMode(cand, mode)
 	switch subRes {
