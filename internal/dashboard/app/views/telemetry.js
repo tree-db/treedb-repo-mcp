@@ -1891,6 +1891,8 @@ async function openTracePage(ctx, page) {
   st.tracesOlder = page;
   renderActiveTab(ctx); // says that it is loading
   await loadTraces(ctx);
+  const focused = globalThis.document?.activeElement;
+  if (focused && focused !== globalThis.document.body) return; // someone went on elsewhere
   const heading = st.bodyEl?.querySelector?.('#tracesHeading');
   heading?.focus?.({ preventScroll: true });
   heading?.scrollIntoView?.({ block: 'nearest' });

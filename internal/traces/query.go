@@ -386,8 +386,9 @@ func (c scanCoverage) resumeNs(untilNs int64) int64 {
 }
 
 // setOlder says where the next page starts. gapNs is the time of the newest trace that
-// was found but not checked, stoppedNs what a scan that stopped early covered, or 0.
-func (res *ListTracesResult) setOlder(q *ListTracesQuery, gapNs, stoppedNs int64) {
+// was found but not checked, and gapAfter the ID of the one before it if that has the
+// same time. stoppedNs is what a scan that stopped early covered. Both times can be 0.
+func (res *ListTracesResult) setOlder(q *ListTracesQuery, gapNs int64, gapAfter string, stoppedNs int64) {
 	var next int64
 	after := ""
 	if n := len(res.Traces); res.HasMore && n > 0 {
@@ -395,11 +396,8 @@ func (res *ListTracesResult) setOlder(q *ListTracesQuery, gapNs, stoppedNs int64
 	} else if stoppedNs > 0 {
 		next = stoppedNs - 1
 	}
-	if gapNs > next {
-		next, after = gapNs, ""
-		if q.UntilNs > 0 && next >= q.UntilNs {
-			next = q.UntilNs - 1 // or the next page would be this one again
-		}
+	if gapNs > next || (gapNs > 0 && gapNs == next && gapAfter < after) {
+		next, after = gapNs, gapAfter
 	}
 	if next > 0 && next >= q.SinceNs {
 		res.OlderUntil, res.OlderAfter = searchCursor(next), after
@@ -471,10 +469,10 @@ func (f *spanScanFilter) hasStructuredFilters() bool {
 }
 
 // countsAsWork reports whether a span of a listed trace shows work that the caller
-// may see, in the listed period.
+// may see. It can be newer than the listed period: the end of that can be the start of
+// a page, and the pages before do not have this trace.
 func (f *spanScanFilter) countsAsWork(rec *SpanRecord) bool {
-	return f.scope.allows(rec) && (f.sinceNs <= 0 || rec.StartNs >= f.sinceNs) &&
-		(f.untilNs <= 0 || rec.StartNs <= f.untilNs) && spanShowsWork(rec)
+	return f.scope.allows(rec) && (f.sinceNs <= 0 || rec.StartNs >= f.sinceNs) && spanShowsWork(rec)
 }
 
 // hidesSpans reports whether a trace can have spans that this filter leaves out,
@@ -608,6 +606,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 		hasRoot   bool
 		showsWork bool
 		checked   bool // every span that could show work was read
+		unsure    bool // too long to check, so it is listed
 		toolSeen  map[string]struct{}
 		seenSpans map[string]struct{}
 	}
@@ -939,24 +938,24 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	})
 	scanTruncated := truncated
 	allChecked := true
-	gapNs := int64(0)
+	gapNs, gapAfter := int64(0), ""
 	if qLow == "" && f.hidesSpans() {
 		// The work can be in spans the filter left out. Look for it until the page
-		// is full, with what is left of the scan limit. Traces that are not checked
-		// for lack of it are left out, and the answer is marked as truncated.
+		// is full, with what is left of the scan limit. Traces that are not checked for
+		// lack of it are left to the next page, and the answer is marked as truncated.
 		budget := maxScan - scanned
+		if hideInternal {
+			budget = max(budget, maxScan/4) // or a page could have only one trace
+		}
 		kept := 0
-		for _, acc := range found {
+		for i, acc := range found {
 			if kept > offset+limit {
 				allChecked = !hideInternal
 				break
 			}
 			if !acc.showsWork && !acc.checked {
-				if budget <= 0 {
-					if hideInternal {
-						truncated, gapNs = true, acc.sum.LatestStartNs
-					}
-					break
+				if budget <= 0 && !hideInternal {
+					break // the row is listed anyway
 				}
 				works, known, read, err := s.traceShowsWork(ctx, &f, acc.sum.TraceID, budget)
 				if err != nil {
@@ -965,9 +964,19 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 				budget -= read
 				scanned += read
 				acc.showsWork, acc.checked = works, known
-				truncated = truncated || (hideInternal && !known) // otherwise the row is listed anyway
+				if hideInternal && !known {
+					truncated = true
+					if i > 0 {
+						gapNs = acc.sum.LatestStartNs
+						if before := &found[i-1].sum; before.LatestStartNs == gapNs {
+							gapAfter = before.TraceID
+						}
+						break
+					}
+					acc.unsure = true // the next page would not get past it either
+				}
 			}
-			if acc.showsWork || !hideInternal {
+			if acc.showsWork || acc.unsure || !hideInternal {
 				kept++
 			}
 		}
@@ -975,7 +984,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 
 	all := make([]TraceSummary, 0, len(found))
 	for _, acc := range found {
-		if hideInternal && !acc.showsWork {
+		if hideInternal && !acc.showsWork && !acc.unsure {
 			continue
 		}
 		if onEarlierPage(acc) || (resumeNs > 0 && acc.sum.LatestStartNs < resumeNs) {
@@ -1006,7 +1015,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	if res.Search != nil {
 		res.Search.setOlder(all, offset+limit, resumeNs)
 	} else {
-		res.setOlder(&q, gapNs, stoppedNs)
+		res.setOlder(&q, gapNs, gapAfter, stoppedNs)
 	}
 	if q.Snippets && needPayloads {
 		for i := range res.Traces[:min(len(res.Traces), maxSnippetsPerQuery)] {
@@ -1552,6 +1561,13 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 			}
 			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
 				return matched, docFetches, false, err
+			}
+			if newestFirst && f.queryLower == "" && docFetches > max(5*f.maxScanSpans, 50) {
+				// Few spans of a very long session match.
+				if f.coverage != nil {
+					f.coverage.lastNs, f.coverage.hidden = rec.StartNs, !f.scope.allows(&rec)
+				}
+				return matched, docFetches, true, nil
 			}
 			if !f.matches(&rec) {
 				continue

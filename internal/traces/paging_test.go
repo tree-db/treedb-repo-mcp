@@ -138,42 +138,102 @@ func testOlderPages(t *testing.T, opts TraceStoreOptions) {
 	}
 }
 
-// A trace whose work is in spans that the filter leaves out takes more reading. Those
-// that one request has no reads left for must be on the next page.
-func TestListTraces_OlderPagesReachUncheckedTraces(t *testing.T) {
+// The work of a trace can be in spans that the filter leaves out, and finding it takes
+// more reading. Whatever one request can read, each such trace must be on some page.
+func TestListTraces_OlderPagesReachTracesWithHiddenWork(t *testing.T) {
 	const n = 40
 	now := time.Now().UnixNano()
+	for name, tc := range map[string]struct {
+		workAt time.Duration // of the hidden span, from the listed one
+		plain  int           // more listed spans without work, later than the work
+	}{
+		"older":           {-time.Second, 0},
+		"newer":           {time.Second, 0},
+		"on another page": {10 * time.Minute, 0},
+		"many steps":      {-time.Second, 5},
+	} {
+		var spans []SpanRecord
+		for i := range n {
+			id := fmt.Sprintf("t%02d", (i*7)%n)
+			at := now - int64(time.Hour) - int64(i/3)*int64(time.Minute) // three at a time
+			for j := range 1 + tc.plain {
+				spans = append(spans, SpanRecord{TraceID: id, SpanID: fmt.Sprintf("%s-%d", id, j), Client: "one", OpName: "auth", Status: "ok", StartNs: at - int64(j)})
+			}
+			spans = append(spans, SpanRecord{TraceID: id, SpanID: id + "-work", Client: "two", OpName: "chat", Status: "ok", StartNs: at + int64(tc.workAt)})
+			// Shows its work, and has its place after the others of the same time.
+			spans = append(spans, SpanRecord{TraceID: "y" + id, SpanID: id + "-y", Client: "one", OpName: "chat", Status: "ok", StartNs: at})
+			// Shows no work at all, so it must not take the place of others.
+			spans = append(spans, SpanRecord{TraceID: "x" + id, SpanID: id + "-x", Client: "one", OpName: "auth", Status: "ok", StartNs: at})
+		}
+		ts := findTestStore(t, spans)
+		for _, limit := range []int{1, 3, 50} {
+			for _, maxScan := range []int{0, 10, 11, 50, 51, 52, 53, 100, 101, 130} {
+				q := ListTracesQuery{Client: "one", HideInternal: true, SinceNs: now - int64(24*time.Hour), Limit: limit, MaxScanSpans: maxScan}
+				seen := make(map[string]bool)
+				for page := 0; ; page++ {
+					if page > 20*n {
+						t.Fatalf("%s, limit %d, scan %d: no end", name, limit, maxScan)
+					}
+					res, err := ts.ListTraces(context.Background(), q)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, tr := range res.Traces {
+						if tr.TraceID[0] != 'x' {
+							seen[tr.TraceID] = true
+						} else if maxScan == 0 || maxScan > 50 {
+							t.Errorf("%s, limit %d, scan %d: %s shows no work", name, limit, maxScan, tr.TraceID)
+						}
+					}
+					if res.OlderUntil == "" {
+						break
+					}
+					until, err := time.Parse(time.RFC3339Nano, res.OlderUntil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					q.UntilNs, q.AfterTraceID = until.UnixNano(), res.OlderAfter
+				}
+				if len(seen) != 2*n {
+					t.Errorf("%s, limit %d, scan %d: %d traces, want %d", name, limit, maxScan, len(seen), 2*n)
+				}
+			}
+		}
+	}
+}
+
+// Few spans of a long session match, so one request stops and the next goes on.
+func TestListTraces_OlderPagesOfLongSession(t *testing.T) {
+	now := time.Now().UnixNano()
 	var spans []SpanRecord
-	for i := range n {
-		id := fmt.Sprintf("t%02d", i)
-		at := now - int64(i/2)*int64(time.Minute) // two at a time
-		spans = append(spans,
-			SpanRecord{TraceID: id, SpanID: id + "a", Client: "one", OpName: "auth", Status: "ok", StartNs: at},
-			SpanRecord{TraceID: id, SpanID: id + "b", Client: "two", OpName: "chat", Status: "ok", StartNs: at - 1})
+	want := 0
+	for i := range 1500 {
+		rec := SpanRecord{TraceID: fmt.Sprintf("t%04d", i), SpanID: "a", SessionID: "s", OpName: "chat", Status: "ok", StartNs: now - int64(i)*int64(time.Second)}
+		if i%300 == 299 {
+			rec.Status = "error"
+			want++
+		}
+		spans = append(spans, rec)
 	}
 	ts := findTestStore(t, spans)
-	for _, limit := range []int{3, 50} {
-		q := ListTracesQuery{Client: "one", HideInternal: true, SinceNs: now - int64(24*time.Hour), Limit: limit, MaxScanSpans: 50}
-		seen := make(map[string]bool)
-		for page := 0; page < 10*n; page++ {
-			res, err := ts.ListTraces(context.Background(), q)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, tr := range res.Traces {
-				seen[tr.TraceID] = true
-			}
-			if res.OlderUntil == "" {
-				break
-			}
-			until, err := time.Parse(time.RFC3339Nano, res.OlderUntil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			q.UntilNs, q.AfterTraceID = until.UnixNano(), res.OlderAfter
+	q := ListTracesQuery{SessionID: "s", Status: "error", SinceNs: now - int64(24*time.Hour), MaxScanSpans: 20}
+	got, pages := 0, 0
+	for ; pages < 100; pages++ {
+		res, err := ts.ListTraces(context.Background(), q)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if len(seen) != n {
-			t.Errorf("limit %d: %d traces, want %d", limit, len(seen), n)
+		if res.ScannedSpans > 100 {
+			t.Fatalf("read %d spans", res.ScannedSpans)
 		}
+		got += len(res.Traces)
+		if res.OlderUntil == "" {
+			break
+		}
+		until, _ := time.Parse(time.RFC3339Nano, res.OlderUntil)
+		q.UntilNs, q.AfterTraceID = until.UnixNano(), res.OlderAfter
+	}
+	if got != want || pages < 5 {
+		t.Errorf("%d traces on %d pages, want %d on several", got, pages+1, want)
 	}
 }
