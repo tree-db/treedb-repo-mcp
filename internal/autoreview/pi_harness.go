@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -785,13 +786,18 @@ func isPureMidSyncBaseInvalidation(text string) bool {
 	return true
 }
 
-func jsonObjectHasVerifiedCommitSnapshot(raw []byte) bool {
+type verifiedCommitSnapshot struct {
+	repo           string
+	verifiedCommit string
+}
+
+func parseVerifiedCommitSnapshot(raw []byte) (verifiedCommitSnapshot, bool) {
 	var (
-		hasSnap        bool
-		hasDrift       bool
-		drift          bool
-		verifiedCommit string
-		scratch        []byte
+		hasSnap  bool
+		hasDrift bool
+		drift    bool
+		snap     verifiedCommitSnapshot
+		scratch  []byte
 	)
 	if err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		if string(key) != "snapshot" || dt != jsonparser.Object {
@@ -807,47 +813,99 @@ func jsonObjectHasVerifiedCommitSnapshot(raw []byte) bool {
 				}
 			case "verified_commit":
 				if sdt == jsonparser.String {
-					verifiedCommit, _ = jsoncodec.String(sv, sdt, &scratch)
+					snap.verifiedCommit, _ = jsoncodec.String(sv, sdt, &scratch)
+				}
+			case "repo":
+				if sdt == jsonparser.String {
+					snap.repo, _ = jsoncodec.String(sv, sdt, &scratch)
 				}
 			}
 			return nil
 		})
 	}); err != nil {
-		return false
+		return verifiedCommitSnapshot{}, false
 	}
-	return hasSnap && hasDrift && !drift && strings.TrimSpace(verifiedCommit) != ""
+	if !hasSnap || !hasDrift || drift || strings.TrimSpace(snap.verifiedCommit) == "" {
+		return verifiedCommitSnapshot{}, false
+	}
+	snap.repo = normalizeRepoKey(snap.repo)
+	return snap, true
 }
 
-// resultHasVerifiedCommitSnapshot confirms a successful tool result carries a
-// non-drifting verified_commit snapshot (directly or inside batch_query results)
-// and contains no mid-sync invalidation error in any sub-result.
-func resultHasVerifiedCommitSnapshot(text string) bool {
+func normalizeRepoKey(repo string) string {
+	return strings.ToLower(strings.TrimSpace(repo))
+}
+
+func extractRepoFromToolArgs(val []byte, dt jsonparser.ValueType) string {
+	var (
+		repo    string
+		scratch []byte
+	)
+	if dt == jsonparser.String {
+		s, err := jsoncodec.String(val, dt, &scratch)
+		if err != nil {
+			return ""
+		}
+		raw := bytes.TrimSpace([]byte(s))
+		if len(raw) == 0 || raw[0] != '{' || !jsoncodec.Valid(raw) {
+			return ""
+		}
+		val = raw
+		dt = jsonparser.Object
+	}
+	if dt != jsonparser.Object {
+		return ""
+	}
+	_ = jsoncodec.DecodeObject(val, func(k, v []byte, vdt jsonparser.ValueType) error {
+		if string(k) == "repo" && vdt == jsonparser.String {
+			repo, _ = jsoncodec.String(v, vdt, &scratch)
+		}
+		return nil
+	})
+	return normalizeRepoKey(repo)
+}
+
+type batchSyncOutcome struct {
+	verifiedRepos map[string]struct{}
+	syncFailures  map[string]string
+	permFailure   string
+}
+
+// inspectToolResultSyncOutcome inspects a successful outer tool result for
+// verified non-drifting commit-pinned snapshots (directly or inside batch_query
+// results[]) and records any nested mid-sync invalidations inside batch_query
+// sub-results (which return ok:false even when the outer MCP call succeeded).
+func inspectToolResultSyncOutcome(text, callRepo string) batchSyncOutcome {
+	out := batchSyncOutcome{}
 	raw := bytes.TrimSpace([]byte(text))
 	if len(raw) == 0 || raw[0] != '{' || !jsoncodec.Valid(raw) {
-		return false
+		return out
 	}
-	if jsonObjectHasVerifiedCommitSnapshot(raw) {
-		return true
+	normCallRepo := normalizeRepoKey(callRepo)
+	if snap, ok := parseVerifiedCommitSnapshot(raw); ok {
+		r := snap.repo
+		if r == "" {
+			r = normCallRepo
+		}
+		if r != "" {
+			out.verifiedRepos = map[string]struct{}{r: {}}
+		}
+		return out
 	}
-	var (
-		sawVerified   bool
-		sawSyncErr    bool
-		hasResultsArr bool
-		scratch       []byte
-	)
+	var scratch []byte
 	_ = jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		if string(key) != "results" || dt != jsonparser.Array {
 			return nil
 		}
-		hasResultsArr = true
 		return jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
 			if edt != jsonparser.Object {
 				return nil
 			}
 			var (
-				ok     bool
-				errStr string
-				subRes []byte
+				ok       bool
+				errStr   string
+				elemRepo string
+				subRes   []byte
 			)
 			_ = jsoncodec.DecodeObject(elem, func(ek, ev []byte, svdt jsonparser.ValueType) error {
 				switch string(ek) {
@@ -859,6 +917,10 @@ func resultHasVerifiedCommitSnapshot(text string) bool {
 					if svdt == jsonparser.String {
 						errStr, _ = jsoncodec.String(ev, svdt, &scratch)
 					}
+				case "repo":
+					if svdt == jsonparser.String {
+						elemRepo, _ = jsoncodec.String(ev, svdt, &scratch)
+					}
 				case "result":
 					if svdt == jsonparser.Object {
 						subRes = ev
@@ -866,16 +928,41 @@ func resultHasVerifiedCommitSnapshot(text string) bool {
 				}
 				return nil
 			})
-			if !ok && isMidSyncBaseInvalidation(errStr) {
-				sawSyncErr = true
+			subRepo := normalizeRepoKey(elemRepo)
+			if subRepo == "" {
+				subRepo = normCallRepo
 			}
-			if ok && len(subRes) > 0 && jsonObjectHasVerifiedCommitSnapshot(subRes) {
-				sawVerified = true
+			if !ok {
+				if isMidSyncBaseInvalidation(errStr) {
+					if isPureMidSyncBaseInvalidation(errStr) {
+						if out.syncFailures == nil {
+							out.syncFailures = make(map[string]string)
+						}
+						out.syncFailures[subRepo] = strings.TrimSpace(errStr)
+					} else if out.permFailure == "" {
+						out.permFailure = strings.TrimSpace(errStr)
+					}
+				}
+				return nil
+			}
+			if len(subRes) > 0 {
+				if snap, sOK := parseVerifiedCommitSnapshot(subRes); sOK {
+					r := snap.repo
+					if r == "" {
+						r = subRepo
+					}
+					if r != "" {
+						if out.verifiedRepos == nil {
+							out.verifiedRepos = make(map[string]struct{})
+						}
+						out.verifiedRepos[r] = struct{}{}
+					}
+				}
 			}
 			return nil
 		})
 	})
-	return hasResultsArr && sawVerified && !sawSyncErr
+	return out
 }
 
 // isBadRequestedGitRefError reports whether low reflects a caller/model-supplied
@@ -1026,12 +1113,13 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	succeededTreeDBIDs := make(map[string]struct{})
 	pendingToolIDs := make(map[string]struct{})
 	toolNameByID := make(map[string]string)
+	toolRepoByID := make(map[string]string)
 	anonToolExecCount := 0
 	anonTreeDBExecCount := 0
 	anonTreeDBSuccessCount := 0
 	treeDBToolErrorCount := 0
 	firstTreeDBError := ""
-	pendingSyncInvalidation := ""
+	pendingSyncInvalidations := make(map[string]string)
 	anonPendingDelta := 0
 	msgToolCallCount := 0
 	msgTreeDBToolCallCount := 0
@@ -1104,7 +1192,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 						durMs, _ = jsoncodec.Int64(val, dt)
 					}
 				case "content":
-					text, tcCount, tdbCount = extractPiAssistantContent(val, dt)
+					text, tcCount, tdbCount = extractPiAssistantContentWithMeta(val, dt, toolNameByID, toolRepoByID)
 				case "usage":
 					if dt == jsonparser.Object {
 						inTok, outTok, crTok, cwTok, rTok := decodePiUsageObject(val)
@@ -1149,6 +1237,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 			var (
 				toolCallID string
 				toolName   string
+				callRepo   string
 				isErr      bool
 				resText    string
 			)
@@ -1161,6 +1250,10 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				case "toolName", "tool_name", "name", "tool":
 					if dt == jsonparser.String && toolName == "" {
 						toolName, _ = jsoncodec.String(val, dt, &scratch)
+					}
+				case "args", "arguments", "input":
+					if callRepo == "" {
+						callRepo = extractRepoFromToolArgs(val, dt)
 					}
 				case "isError", "is_error":
 					if dt == jsonparser.Boolean {
@@ -1183,6 +1276,11 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				} else if known, ok := toolNameByID[toolCallID]; ok {
 					toolName = known
 				}
+				if callRepo != "" {
+					toolRepoByID[toolCallID] = callRepo
+				} else if known, ok := toolRepoByID[toolCallID]; ok {
+					callRepo = known
+				}
 				seenToolIDs[toolCallID] = struct{}{}
 				if typ == "tool_execution_start" {
 					pendingToolIDs[toolCallID] = struct{}{}
@@ -1195,8 +1293,21 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 						succeededTreeDBIDs[toolCallID] = struct{}{}
 						sawMCPOutageReport = false
 						sawStructuredOutageSummary = false
-						if pendingSyncInvalidation != "" && isCommitPinCheckedTreeDBTool(toolName) && resultHasVerifiedCommitSnapshot(resText) {
-							pendingSyncInvalidation = ""
+						if isCommitPinCheckedTreeDBTool(toolName) {
+							outcome := inspectToolResultSyncOutcome(resText, callRepo)
+							if outcome.permFailure != "" && tel.MCPFailureReason == "" {
+								tel.MCPFailureReason = outcome.permFailure
+							}
+							for r := range outcome.verifiedRepos {
+								if r != "" {
+									if _, failedInBatch := outcome.syncFailures[r]; !failedInBatch {
+										delete(pendingSyncInvalidations, r)
+									}
+								}
+							}
+							for r, msg := range outcome.syncFailures {
+								pendingSyncInvalidations[r] = msg
+							}
 						}
 					}
 				}
@@ -1214,8 +1325,21 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 					anonTreeDBSuccessCount++
 					sawMCPOutageReport = false
 					sawStructuredOutageSummary = false
-					if pendingSyncInvalidation != "" && isCommitPinCheckedTreeDBTool(toolName) && resultHasVerifiedCommitSnapshot(resText) {
-						pendingSyncInvalidation = ""
+					if isCommitPinCheckedTreeDBTool(toolName) {
+						outcome := inspectToolResultSyncOutcome(resText, callRepo)
+						if outcome.permFailure != "" && tel.MCPFailureReason == "" {
+							tel.MCPFailureReason = outcome.permFailure
+						}
+						for r := range outcome.verifiedRepos {
+							if r != "" {
+								if _, failedInBatch := outcome.syncFailures[r]; !failedInBatch {
+									delete(pendingSyncInvalidations, r)
+								}
+							}
+						}
+						for r, msg := range outcome.syncFailures {
+							pendingSyncInvalidations[r] = msg
+						}
 					}
 				}
 			}
@@ -1236,7 +1360,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				}
 				if reason != "" {
 					if isPureMidSyncBaseInvalidation(reason) {
-						pendingSyncInvalidation = reason
+						pendingSyncInvalidations[callRepo] = reason
 					} else if tel.MCPFailureReason == "" {
 						tel.MCPFailureReason = reason
 					}
@@ -1248,8 +1372,13 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	if !isPi {
 		return PiTelemetry{}, false, nil
 	}
-	if tel.MCPFailureReason == "" && pendingSyncInvalidation != "" {
-		tel.MCPFailureReason = pendingSyncInvalidation
+	if tel.MCPFailureReason == "" && len(pendingSyncInvalidations) > 0 {
+		keys := make([]string, 0, len(pendingSyncInvalidations))
+		for k := range pendingSyncInvalidations {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		tel.MCPFailureReason = pendingSyncInvalidations[keys[0]]
 	}
 
 	if hasToolExecEvents {
@@ -1505,6 +1634,10 @@ func extractGracefulPiPartialOutput(raw []byte, runCtxErr error) (ReviewOutput, 
 }
 
 func extractPiAssistantContent(val []byte, dt jsonparser.ValueType) (text string, toolCalls, treeDBCalls int) {
+	return extractPiAssistantContentWithMeta(val, dt, nil, nil)
+}
+
+func extractPiAssistantContentWithMeta(val []byte, dt jsonparser.ValueType, toolNameByID, toolRepoByID map[string]string) (text string, toolCalls, treeDBCalls int) {
 	var scratch []byte
 	switch dt {
 	case jsonparser.String:
@@ -1518,7 +1651,7 @@ func extractPiAssistantContent(val []byte, dt jsonparser.ValueType) (text string
 			if edt != jsonparser.Object {
 				return nil
 			}
-			var bType, bText, bName string
+			var bType, bText, bName, bID, bRepo string
 			_ = jsoncodec.DecodeObject(elem, func(k, v []byte, vdt jsonparser.ValueType) error {
 				switch string(k) {
 				case "type":
@@ -1533,6 +1666,14 @@ func extractPiAssistantContent(val []byte, dt jsonparser.ValueType) (text string
 					if vdt == jsonparser.String {
 						bName, _ = jsoncodec.String(v, vdt, &scratch)
 					}
+				case "id":
+					if vdt == jsonparser.String {
+						bID, _ = jsoncodec.String(v, vdt, &scratch)
+					}
+				case "arguments", "args", "input":
+					if bRepo == "" {
+						bRepo = extractRepoFromToolArgs(v, vdt)
+					}
 				}
 				return nil
 			})
@@ -1545,6 +1686,14 @@ func extractPiAssistantContent(val []byte, dt jsonparser.ValueType) (text string
 				toolCalls++
 				if isTreeDBMCPToolName(bName) {
 					treeDBCalls++
+				}
+				if bID != "" {
+					if toolNameByID != nil && bName != "" {
+						toolNameByID[bID] = bName
+					}
+					if toolRepoByID != nil && bRepo != "" {
+						toolRepoByID[bID] = bRepo
+					}
 				}
 			}
 			return nil

@@ -1596,12 +1596,21 @@ func TestPiHarness_MidSyncInvalidationRecoveryAndFailClosed(t *testing.T) {
 	t.Parallel()
 
 	const syncErrMsg = "commit-pinned ref failed closed: base index at 4042a3b7d865 is invalidated by an in-progress or interrupted sync (wait for sync to finish or run sync again)"
-	const verifiedSnap = `{\"snapshot\":{\"verified_commit\":\"605b2184e13c62a65dc7353bc854d5d45dd76100\",\"drift\":false},\"content\":\"ok\"}`
-	const driftedSnap = `{\"snapshot\":{\"verified_commit\":\"605b2184e13c62a65dc7353bc854d5d45dd76100\",\"drift\":true},\"content\":\"ok\"}`
+	const repoA = "tree-db/repo-a"
+	const repoB = "tree-db/repo-b"
+	const verifiedSnapA = `{\"snapshot\":{\"repo\":\"tree-db/repo-a\",\"verified_commit\":\"605b2184e13c62a65dc7353bc854d5d45dd76100\",\"drift\":false},\"content\":\"ok\"}`
+	const verifiedSnapB = `{\"snapshot\":{\"repo\":\"tree-db/repo-b\",\"verified_commit\":\"605b2184e13c62a65dc7353bc854d5d45dd76100\",\"drift\":false},\"content\":\"ok\"}`
+	const driftedSnapA = `{\"snapshot\":{\"repo\":\"tree-db/repo-a\",\"verified_commit\":\"605b2184e13c62a65dc7353bc854d5d45dd76100\",\"drift\":true},\"content\":\"ok\"}`
 	const cleanReview = `{\"summary\":\"Clean after post-sync verification.\",\"findings\":[]}`
 
 	buildStream := func(lines ...string) []byte {
 		return []byte(strings.Join(lines, "\n"))
+	}
+	startEvent := func(id, tool, repo string) string {
+		if repo == "" {
+			return fmt.Sprintf(`{"type":"tool_execution_start","toolCallId":%q,"toolName":%q}`, id, tool)
+		}
+		return fmt.Sprintf(`{"type":"tool_execution_start","toolCallId":%q,"toolName":%q,"args":{"repo":%q}}`, id, tool, repo)
 	}
 	syncFailEvent := func(id, tool string) string {
 		return fmt.Sprintf(`{"type":"tool_execution_end","toolCallId":%q,"toolName":%q,"isError":true,"result":{"content":[{"type":"text","text":%q}]}}`, id, tool, syncErrMsg)
@@ -1613,12 +1622,12 @@ func TestPiHarness_MidSyncInvalidationRecoveryAndFailClosed(t *testing.T) {
 		return fmt.Sprintf(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"%s"}],"stopReason":"stop"}}`, text)
 	}
 
-	// 1. Mid-sync failure followed by verified commit-pinned get_file_context succeeds in both parsers.
+	// 1. Mid-sync failure on repo A followed by verified commit-pinned read on repo A succeeds in both parsers.
 	recovered := buildStream(
-		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__search_code"}`,
+		startEvent("t1", "mcp__treedb__search_code", repoA),
 		syncFailEvent("t1", "mcp__treedb__search_code"),
-		`{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__get_file_context"}`,
-		okEvent("t2", "mcp__treedb__get_file_context", verifiedSnap),
+		startEvent("t2", "mcp__treedb__get_file_context", repoA),
+		okEvent("t2", "mcp__treedb__get_file_context", verifiedSnapA),
 		endMsg(cleanReview),
 	)
 	if out, err := ParseRunnerOutput(recovered); err != nil || out.Summary != "Clean after post-sync verification." {
@@ -1628,40 +1637,64 @@ func TestPiHarness_MidSyncInvalidationRecoveryAndFailClosed(t *testing.T) {
 		t.Fatalf("expected recovered extractRawRunnerEnvelope success, got: %v", err)
 	}
 
-	// 2. tool_execution_end omitting toolName inherits toolName from tool_execution_start.
+	// 2. tool_execution_end omitting toolName inherits toolName & repo from message_end / tool_execution_start.
 	inheritedName := buildStream(
-		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
-		syncFailEvent("t1", "mcp__treedb__review_context"),
-		`{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__get_file_context"}`,
-		fmt.Sprintf(`{"type":"tool_execution_end","toolCallId":"t2","isError":false,"result":{"content":[{"type":"text","text":"%s"}]}}`, verifiedSnap),
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"t1","name":"mcp__treedb__review_context","arguments":{"repo":"tree-db/repo-a"}},{"type":"toolCall","id":"t2","name":"mcp__treedb__get_file_context","arguments":{"repo":"tree-db/repo-a"}}],"stopReason":"stop"}}`,
+		fmt.Sprintf(`{"type":"tool_execution_end","toolCallId":"t1","isError":true,"result":{"content":[{"type":"text","text":%q}]}}`, syncErrMsg),
+		fmt.Sprintf(`{"type":"tool_execution_end","toolCallId":"t2","isError":false,"result":{"content":[{"type":"text","text":"%s"}]}}`, verifiedSnapA),
 		endMsg(cleanReview),
 	)
 	if _, err := ParseRunnerOutput(inheritedName); err != nil {
-		t.Fatalf("expected recovery when tool_execution_end omits toolName, got: %v", err)
+		t.Fatalf("expected recovery when tool_execution_end omits toolName/args, got: %v", err)
 	}
 
-	// 3. batch_query with all sub-results ok and verified snapshot recovers;
-	//    batch_query with a nested mid-sync error stays failed closed.
-	batchOK := `{\"results\":[{\"ok\":true,\"result\":{\"snapshot\":{\"verified_commit\":\"605b2184e13c62a65dc7353bc854d5d45dd76100\",\"drift\":false}}}]}`
+	// 3. batch_query with all sub-results ok and verified snapshot for repo A recovers;
+	//    batch_query with nested mid-sync error (even as the FIRST failure with outer isError=false) records it.
+	batchOKA := `{\"results\":[{\"ok\":true,\"result\":{\"snapshot\":{\"repo\":\"tree-db/repo-a\",\"verified_commit\":\"605b2184e13c62a65dc7353bc854d5d45dd76100\",\"drift\":false}}}]}`
 	batchOKStream := buildStream(
+		startEvent("t1", "mcp__treedb__search_code", repoA),
 		syncFailEvent("t1", "mcp__treedb__search_code"),
-		okEvent("t2", "mcp__treedb__batch_query", batchOK),
+		startEvent("t2", "mcp__treedb__batch_query", repoA),
+		okEvent("t2", "mcp__treedb__batch_query", batchOKA),
 		endMsg(cleanReview),
 	)
 	if _, err := ParseRunnerOutput(batchOKStream); err != nil {
 		t.Fatalf("expected batch_query verified snapshot recovery, got: %v", err)
 	}
-	batchMixed := `{\"results\":[{\"ok\":true,\"result\":{\"snapshot\":{\"verified_commit\":\"605b2184e13c62a65dc7353bc854d5d45dd76100\",\"drift\":false}}},{\"ok\":false,\"error\":\"commit-pinned ref failed closed: base index at 4042a3b7d865 is invalidated by an in-progress or interrupted sync\"}]}`
+	batchNestedFailOnly := `{\"results\":[{\"ok\":false,\"repo\":\"tree-db/repo-a\",\"error\":\"commit-pinned ref failed closed: base index at 4042a3b7d865 is invalidated by an in-progress or interrupted sync\"}]}`
+	batchNestedOnlyStream := buildStream(
+		startEvent("t1", "mcp__treedb__batch_query", repoA),
+		okEvent("t1", "mcp__treedb__batch_query", batchNestedFailOnly),
+		endMsg(cleanReview),
+	)
+	if _, err := ParseRunnerOutput(batchNestedOnlyStream); !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected outer-ok batch_query with nested mid-sync error to be recorded and fail closed, got: %v", err)
+	}
+	// Nested mid-sync error in batch_query followed by verified repo-A read recovers cleanly.
+	batchNestedThenRecovered := buildStream(
+		startEvent("t1", "mcp__treedb__batch_query", repoA),
+		okEvent("t1", "mcp__treedb__batch_query", batchNestedFailOnly),
+		startEvent("t2", "mcp__treedb__get_file_context", repoA),
+		okEvent("t2", "mcp__treedb__get_file_context", verifiedSnapA),
+		endMsg(cleanReview),
+	)
+	if _, err := ParseRunnerOutput(batchNestedThenRecovered); err != nil {
+		t.Fatalf("expected nested batch mid-sync error to recover on subsequent verified repo-A read, got: %v", err)
+	}
+	// Mixed batch_query (subquery ok for repo A + subquery mid-sync fail for repo A) stays failed closed.
+	batchMixedSameRepo := `{\"results\":[{\"ok\":true,\"result\":{\"snapshot\":{\"repo\":\"tree-db/repo-a\",\"verified_commit\":\"605b2184e13c62a65dc7353bc854d5d45dd76100\",\"drift\":false}}},{\"ok\":false,\"repo\":\"tree-db/repo-a\",\"error\":\"commit-pinned ref failed closed: base index at 4042a3b7d865 is invalidated by an in-progress or interrupted sync\"}]}`
 	batchMixedStream := buildStream(
+		startEvent("t1", "mcp__treedb__search_code", repoA),
 		syncFailEvent("t1", "mcp__treedb__search_code"),
-		okEvent("t2", "mcp__treedb__batch_query", batchMixed),
+		startEvent("t2", "mcp__treedb__batch_query", repoA),
+		okEvent("t2", "mcp__treedb__batch_query", batchMixedSameRepo),
 		endMsg(cleanReview),
 	)
 	if _, err := ParseRunnerOutput(batchMixedStream); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected mixed batch_query with nested mid-sync error to fail closed, got: %v", err)
 	}
 
-	// 4. All unrecovered / unsafe cases MUST fail closed with ErrRetryableRunner.
+	// 4. All unrecovered / cross-repo / unknown-repo / unsafe cases MUST fail closed with ErrRetryableRunner.
 	failCases := []struct {
 		name string
 		raw  []byte
@@ -1669,22 +1702,57 @@ func TestPiHarness_MidSyncInvalidationRecoveryAndFailClosed(t *testing.T) {
 		{
 			name: "no-subsequent-success",
 			raw: buildStream(
+				startEvent("t1", "mcp__treedb__review_context", repoA),
 				syncFailEvent("t1", "mcp__treedb__review_context"),
+				endMsg(cleanReview),
+			),
+		},
+		{
+			name: "different-repo-does-not-clear",
+			raw: buildStream(
+				startEvent("t1", "mcp__treedb__review_context", repoA),
+				syncFailEvent("t1", "mcp__treedb__review_context"),
+				startEvent("t2", "mcp__treedb__get_file_context", repoB),
+				okEvent("t2", "mcp__treedb__get_file_context", verifiedSnapB),
+				endMsg(cleanReview),
+			),
+		},
+		{
+			name: "unknown-failed-repo-never-cleared",
+			raw: buildStream(
+				startEvent("t1", "mcp__treedb__review_context", ""),
+				syncFailEvent("t1", "mcp__treedb__review_context"),
+				startEvent("t2", "mcp__treedb__get_file_context", repoA),
+				okEvent("t2", "mcp__treedb__get_file_context", verifiedSnapA),
+				endMsg(cleanReview),
+			),
+		},
+		{
+			name: "batch-other-repo-does-not-clear",
+			raw: buildStream(
+				startEvent("t1", "mcp__treedb__review_context", repoA),
+				syncFailEvent("t1", "mcp__treedb__review_context"),
+				startEvent("t2", "mcp__treedb__batch_query", repoB),
+				okEvent("t2", "mcp__treedb__batch_query", `{\"results\":[{\"ok\":true,\"result\":{\"snapshot\":{\"repo\":\"tree-db/repo-b\",\"verified_commit\":\"605b2184e13c62a65dc7353bc854d5d45dd76100\",\"drift\":false}}}]}`),
 				endMsg(cleanReview),
 			),
 		},
 		{
 			name: "unrelated-tool-success",
 			raw: buildStream(
+				startEvent("t1", "mcp__treedb__review_context", repoA),
 				syncFailEvent("t1", "mcp__treedb__review_context"),
-				okEvent("t2", "mcp__treedb__list_repos", verifiedSnap),
+				startEvent("t2", "mcp__treedb__list_repos", repoA),
+				okEvent("t2", "mcp__treedb__list_repos", verifiedSnapA),
 				endMsg(cleanReview),
 			),
 		},
 		{
 			name: "unpinned-success-without-snapshot",
 			raw: buildStream(
+				startEvent("t1", "mcp__treedb__review_context", repoA),
 				syncFailEvent("t1", "mcp__treedb__review_context"),
+				startEvent("t2", "mcp__treedb__get_file_context", repoA),
 				okEvent("t2", "mcp__treedb__get_file_context", `{\"status\":\"indexed\"}`),
 				endMsg(cleanReview),
 			),
@@ -1692,16 +1760,21 @@ func TestPiHarness_MidSyncInvalidationRecoveryAndFailClosed(t *testing.T) {
 		{
 			name: "drifted-snapshot",
 			raw: buildStream(
+				startEvent("t1", "mcp__treedb__review_context", repoA),
 				syncFailEvent("t1", "mcp__treedb__review_context"),
-				okEvent("t2", "mcp__treedb__get_file_context", driftedSnap),
+				startEvent("t2", "mcp__treedb__get_file_context", repoA),
+				okEvent("t2", "mcp__treedb__get_file_context", driftedSnapA),
 				endMsg(cleanReview),
 			),
 		},
 		{
 			name: "later-mid-sync-failure-after-recovery",
 			raw: buildStream(
+				startEvent("t1", "mcp__treedb__review_context", repoA),
 				syncFailEvent("t1", "mcp__treedb__review_context"),
-				okEvent("t2", "mcp__treedb__get_file_context", verifiedSnap),
+				startEvent("t2", "mcp__treedb__get_file_context", repoA),
+				okEvent("t2", "mcp__treedb__get_file_context", verifiedSnapA),
+				startEvent("t3", "mcp__treedb__search_code", repoA),
 				syncFailEvent("t3", "mcp__treedb__search_code"),
 				endMsg(cleanReview),
 			),
@@ -1709,25 +1782,32 @@ func TestPiHarness_MidSyncInvalidationRecoveryAndFailClosed(t *testing.T) {
 		{
 			name: "combined-permanent-dirty-tree-error",
 			raw: buildStream(
+				startEvent("t1", "mcp__treedb__review_context", repoA),
 				`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"was not synced from a clean git working tree; invalidated by an in-progress sync"}]}}`,
-				okEvent("t2", "mcp__treedb__get_file_context", verifiedSnap),
+				startEvent("t2", "mcp__treedb__get_file_context", repoA),
+				okEvent("t2", "mcp__treedb__get_file_context", verifiedSnapA),
 				endMsg(cleanReview),
 			),
 		},
 		{
 			name: "separate-permanent-mcp-error",
 			raw: buildStream(
+				startEvent("t1", "mcp__treedb__search_code", repoA),
 				syncFailEvent("t1", "mcp__treedb__search_code"),
+				startEvent("t2", "mcp__treedb__review_context", repoA),
 				`{"type":"tool_execution_end","toolCallId":"t2","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"HTTP 500 Internal Server Error"}]}}`,
-				okEvent("t3", "mcp__treedb__get_file_context", verifiedSnap),
+				startEvent("t3", "mcp__treedb__get_file_context", repoA),
+				okEvent("t3", "mcp__treedb__get_file_context", verifiedSnapA),
 				endMsg(cleanReview),
 			),
 		},
 		{
 			name: "outage-summary-after-recovery",
 			raw: buildStream(
+				startEvent("t1", "mcp__treedb__search_code", repoA),
 				syncFailEvent("t1", "mcp__treedb__search_code"),
-				okEvent("t2", "mcp__treedb__get_file_context", verifiedSnap),
+				startEvent("t2", "mcp__treedb__get_file_context", repoA),
+				okEvent("t2", "mcp__treedb__get_file_context", verifiedSnapA),
 				endMsg(`{\"summary\":\"MCP tools were unavailable.\",\"findings\":[]}`),
 			),
 		},

@@ -424,10 +424,10 @@ func TestPregatherPiReviewDossierWithWait_MidSyncRecoveryTimeoutAndCancel(t *tes
 
 	var logs []string
 	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
-	dossier, err := pregatherPiReviewDossierWithPoll(
+	dossier, err := pregatherPiReviewDossierWithOpts(
 		context.Background(), recoverSrv.URL, "", "",
 		ReviewRequest{Repo: "tree-db/demo", PRNumber: 827, BaseSHA: baseSHA, HeadSHA: headSHA},
-		2*time.Second, pollBase, logf,
+		2*time.Second, pollBase, piDossierTimeout, logf,
 	)
 	if err != nil {
 		t.Fatalf("expected recovery without error, got: %v", err)
@@ -450,10 +450,10 @@ func TestPregatherPiReviewDossierWithWait_MidSyncRecoveryTimeoutAndCancel(t *tes
 	}))
 	defer alwaysSyncSrv.Close()
 
-	if d, err := pregatherPiReviewDossierWithPoll(
+	if d, err := pregatherPiReviewDossierWithOpts(
 		context.Background(), alwaysSyncSrv.URL, "", "",
 		ReviewRequest{Repo: "tree-db/demo", PRNumber: 827, BaseSHA: baseSHA, HeadSHA: headSHA},
-		40*time.Millisecond, pollBase, nil,
+		40*time.Millisecond, pollBase, piDossierTimeout, nil,
 	); d != "" || !errors.Is(err, ErrRetryableRunner) || !strings.Contains(err.Error(), "invalidated by an in-progress") {
 		t.Fatalf("expected retryable mid-sync error on timeout, got dossier=%q err=%v", d, err)
 	}
@@ -464,10 +464,10 @@ func TestPregatherPiReviewDossierWithWait_MidSyncRecoveryTimeoutAndCancel(t *tes
 		time.Sleep(15 * time.Millisecond)
 		cancel()
 	}()
-	if _, err := pregatherPiReviewDossierWithPoll(
+	if _, err := pregatherPiReviewDossierWithOpts(
 		ctx, alwaysSyncSrv.URL, "", "",
 		ReviewRequest{Repo: "tree-db/demo", PRNumber: 827, BaseSHA: baseSHA, HeadSHA: headSHA},
-		2*time.Second, pollBase, nil,
+		2*time.Second, pollBase, piDossierTimeout, nil,
 	); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled during mid-sync wait, got: %v", err)
 	}
@@ -482,11 +482,106 @@ func TestPregatherPiReviewDossierWithWait_MidSyncRecoveryTimeoutAndCancel(t *tes
 		http.Error(w, "boom", http.StatusInternalServerError)
 	}))
 	defer nonSyncSrv.Close()
-	if d, err := pregatherPiReviewDossierWithPoll(
+	if d, err := pregatherPiReviewDossierWithOpts(
 		context.Background(), nonSyncSrv.URL, "", "",
 		ReviewRequest{Repo: "tree-db/demo", PRNumber: 827, BaseSHA: baseSHA, HeadSHA: headSHA},
-		2*time.Second, pollBase, nil,
+		2*time.Second, pollBase, piDossierTimeout, nil,
 	); d != "" || err != nil {
 		t.Fatalf("expected graceful degradation on non-sync error after wait, got dossier=%q err=%v", d, err)
+	}
+
+	// 5. Probe timeout during wait MUST NOT abandon a known invalidation: returns ErrRetryableRunner on budget expiry.
+	var probePhase atomic.Bool
+	timeoutProbeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !probePhase.Load() {
+			probePhase.Store(true)
+			writeSyncErr(w)
+			return
+		}
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+	}))
+	defer timeoutProbeSrv.Close()
+	if d, err := pregatherPiReviewDossierWithOpts(
+		context.Background(), timeoutProbeSrv.URL, "", "",
+		ReviewRequest{Repo: "tree-db/demo", PRNumber: 827, BaseSHA: baseSHA, HeadSHA: headSHA},
+		60*time.Millisecond, pollBase, 25*time.Millisecond, nil,
+	); d != "" || !errors.Is(err, ErrRetryableRunner) || !strings.Contains(err.Error(), "invalidated by an in-progress") {
+		t.Fatalf("expected ErrRetryableRunner when outline probe times out during known invalidation, got dossier=%q err=%v", d, err)
+	}
+
+	// 6. Follow-up hunks invalidation after matching outline probe re-enters wait loop and recovers.
+	var followUpHit atomic.Bool
+	var followUpOutline int32
+	followUpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Arguments struct {
+					View string `json:"view"`
+				} `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		if rpc.Params.Arguments.View == "outline" {
+			n := atomic.AddInt32(&followUpOutline, 1)
+			if n == 1 {
+				writeSyncErr(w)
+				return
+			}
+			writeOK(w, "outline")
+			return
+		}
+		if rpc.Params.Arguments.View == "hunks" && followUpHit.CompareAndSwap(false, true) {
+			writeSyncErr(w)
+			return
+		}
+		writeOK(w, rpc.Params.Arguments.View)
+	}))
+	defer followUpSrv.Close()
+	if d, err := pregatherPiReviewDossierWithOpts(
+		context.Background(), followUpSrv.URL, "", "",
+		ReviewRequest{Repo: "tree-db/demo", PRNumber: 827, BaseSHA: baseSHA, HeadSHA: headSHA},
+		2*time.Second, pollBase, piDossierTimeout, nil,
+	); err != nil || !strings.Contains(d, "<hunks-page-1>") || !strings.Contains(d, "<evidence-page-1>") {
+		t.Fatalf("expected follow-up hunks invalidation to re-wait and recover, got dossier=%q err=%v", d, err)
+	}
+
+	// 7. Initial-success path hitting invalidation on hunks page 2 enters wait loop and recovers.
+	var page2Hit atomic.Bool
+	page2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Arguments struct {
+					View   string `json:"view"`
+					Offset int    `json:"offset"`
+				} `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		if rpc.Params.Arguments.View == "hunks" && rpc.Params.Arguments.Offset == 0 {
+			snap := map[string]any{"drift": false, "base_commit": baseSHA, "verified_commit": headSHA}
+			inner, _ := json.Marshal(map[string]any{"snapshot": snap, "view": "hunks", "next_offset": 1, "page_token": "tok"})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  map[string]any{"isError": false, "content": []map[string]any{{"type": "text", "text": string(inner)}}},
+			})
+			return
+		}
+		if rpc.Params.Arguments.View == "hunks" && rpc.Params.Arguments.Offset > 0 && page2Hit.CompareAndSwap(false, true) {
+			writeSyncErr(w)
+			return
+		}
+		writeOK(w, rpc.Params.Arguments.View)
+	}))
+	defer page2Srv.Close()
+	if d, err := pregatherPiReviewDossierWithOpts(
+		context.Background(), page2Srv.URL, "", "",
+		ReviewRequest{Repo: "tree-db/demo", PRNumber: 827, BaseSHA: baseSHA, HeadSHA: headSHA},
+		2*time.Second, pollBase, piDossierTimeout, nil,
+	); err != nil || !strings.Contains(d, "<hunks-page-2>") {
+		t.Fatalf("expected hunks-page-2 invalidation to wait and recover, got dossier=%q err=%v", d, err)
 	}
 }
