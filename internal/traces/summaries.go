@@ -1332,15 +1332,34 @@ func (s *TraceStore) reconcileDirtySummaries(ctx context.Context) error {
 		if len(traceIDs) == 0 {
 			return nil
 		}
+		var failed []string
+		var errs []error
 		for i, tid := range traceIDs {
 			if s.summaries.resetGen.Load() != startResetGen {
 				return nil
 			}
-			attempted[tid] = struct{}{}
-			if err := s.rebuildSingleSummary(ctx, tid); err != nil {
+			if err := ctx.Err(); err != nil {
+				requeuePending(failed)
 				requeuePending(traceIDs[i:])
 				return err
 			}
+			attempted[tid] = struct{}{}
+			if err := s.rebuildSingleSummary(ctx, tid); err != nil {
+				if s.summaries.resetGen.Load() != startResetGen {
+					return nil
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					requeuePending(failed)
+					requeuePending(traceIDs[i:])
+					return err
+				}
+				failed = append(failed, tid)
+				errs = append(errs, err)
+			}
+		}
+		if len(failed) > 0 {
+			requeuePending(failed)
+			return errors.Join(errs...)
 		}
 	}
 	// Deferred traces remain marked dirty on disk and are retried in later worker passes.

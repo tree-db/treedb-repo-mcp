@@ -1463,7 +1463,12 @@ func TestTraceSummaries_ReconcileDirtyRequeuesOnAbort(t *testing.T) {
 	}
 	ts.summaries.pendingRebuild["req-1"] = struct{}{}
 	ts.summaries.pendingRebuild["req-2"] = struct{}{}
-	ts.summaries.rebuildHook = func(string) error { return injectedErr }
+	ts.summaries.rebuildHook = func(tid string) error {
+		if tid == "req-1" {
+			return injectedErr
+		}
+		return nil
+	}
 	ts.unlockWrite()
 
 	if err := ts.reconcileDirtySummaries(ctx); !errors.Is(err, injectedErr) {
@@ -1477,7 +1482,34 @@ func TestTraceSummaries_ReconcileDirtyRequeuesOnAbort(t *testing.T) {
 	_, has2 := ts.summaries.pendingRebuild["req-2"]
 	ts.summaries.rebuildHook = nil
 	ts.unlockWrite()
+	if !has1 || has2 {
+		t.Fatalf("expected failing trace req-1 requeued and healthy trace req-2 repaired: req-1=%v req-2=%v", has1, has2)
+	}
+
+	// Also verify context cancellation requeues the entire unattempted suffix.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ts.summaries.pendingRebuild["req-1"] = struct{}{}
+	ts.summaries.pendingRebuild["req-2"] = struct{}{}
+	ts.summaries.rebuildHook = func(string) error {
+		cancel()
+		return context.Canceled
+	}
+	ts.unlockWrite()
+
+	if err := ts.reconcileDirtySummaries(cancelCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("reconcileDirtySummaries cancel err = %v, want context.Canceled", err)
+	}
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, has1 = ts.summaries.pendingRebuild["req-1"]
+	_, has2 = ts.summaries.pendingRebuild["req-2"]
+	ts.summaries.rebuildHook = nil
+	ts.unlockWrite()
 	if !has1 || !has2 {
-		t.Fatalf("expected both clean-on-disk pending traces requeued on abort: req-1=%v req-2=%v", has1, has2)
+		t.Fatalf("expected both clean-on-disk pending traces requeued on cancellation: req-1=%v req-2=%v", has1, has2)
 	}
 }

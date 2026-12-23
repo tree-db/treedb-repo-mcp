@@ -998,12 +998,42 @@ func TestTraceStore_PruneStripRLSChunksSingleDocAndYields(t *testing.T) {
 		}
 	}
 
+	// Also launch an overlapping writer goroutine while Prune(strip) runs so
+	// its deadline covers any writeSem hold during the RLS strip chunks (not
+	// only the unlocked between-chunk hook window).
+	overlapStarted := make(chan struct{})
+	overlapErr := make(chan error, 1)
+	go func() {
+		close(overlapStarted)
+		opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if _, err := ts.WriteSpans(opCtx, []SpanRecord{{
+			TraceID:   "rls-overlap-tr",
+			SpanID:    "sp-overlap",
+			TenantID:  "tenant-a",
+			StartNs:   now.UnixNano(),
+			InputText: "live overlapping rls strip",
+		}}); err != nil {
+			overlapErr <- fmt.Errorf("overlapping WriteSpans: %w", err)
+			return
+		}
+		overlapErr <- nil
+	}()
+	<-overlapStarted
+
 	pr, err := ts.Prune(ctx, now)
 	if err != nil {
 		t.Fatalf("Prune: %v", err)
 	}
+	if wErr := <-overlapErr; wErr != nil {
+		t.Fatal(wErr)
+	}
 	if v := hookErr.Load(); v != nil {
 		t.Fatal(v)
+	}
+	overlap, ok, err := ts.GetSpan(ctx, "rls-overlap-tr", "sp-overlap")
+	if err != nil || !ok || overlap.InputText != "live overlapping rls strip" {
+		t.Fatalf("overlapping live span lost: ok=%v err=%v got=%+v", ok, err, overlap)
 	}
 	if pr.StrippedPayloads != total {
 		t.Fatalf("StrippedPayloads = %d, want %d", pr.StrippedPayloads, total)
