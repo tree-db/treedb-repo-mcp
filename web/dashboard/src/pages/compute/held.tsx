@@ -23,7 +23,6 @@ function TakeOver({ about, lease }: { about: string; lease: HeldLease }) {
     void act({
       about, path: OVERRIDE, body: overrideOf(lease, reason, false),
       done: `Took over lease ${resource}`, failed: `Override failed for ${resource}`,
-      after: () => setDraft(null),
       held: (now) => { setDraft(null); ask({ about, kind: 'override', reason, lease: now }); },
     });
   };
@@ -69,7 +68,7 @@ function HeldActions({ about, lease }: { about: string; lease: HeldLease }) {
     return (
       <div className="coop-lease-actions inline-confirm">
         <Confirm key={key} about={about} text={`${holds} ${force ? 'Force release' : 'Release'}?`} action="confirm-force-retire" opener="retire-lease" label={`Confirm ${force ? 'Force ' : ''}Release`} data={data}
-          onPress={() => void act({ ...release(asked, force), done: `${force ? 'Force-released' : 'Released'} lease ${resource}`, failed: `Failed to release ${resource}`, after: () => ask(null), held: askAgain })} />
+          onPress={() => void act({ ...release(asked, force), done: `${force ? 'Force-released' : 'Released'} lease ${resource}`, failed: `Failed to release ${resource}`, held: askAgain })} />
       </div>
     );
   }
@@ -79,7 +78,7 @@ function HeldActions({ about, lease }: { about: string; lease: HeldLease }) {
         <Confirm key={key} about={about} text={`${holds} ${force ? 'Force override' : 'Override'}?`} action="confirm-force-override" opener="start-override-lease" label={`Confirm ${force ? 'Force ' : ''}Override`} data={data}
           onPress={() => void act({
             about, path: OVERRIDE, body: overrideOf(asked, question!.reason || REASON, force),
-            done: `${force ? 'Force-overrode' : 'Took over'} lease ${resource}`, failed: `Override failed for ${resource}`, after: () => ask(null), held: askAgain,
+            done: `${force ? 'Force-overrode' : 'Took over'} lease ${resource}`, failed: `Override failed for ${resource}`, held: askAgain,
           })} />
       </div>
     );

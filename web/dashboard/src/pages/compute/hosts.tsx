@@ -58,7 +58,7 @@ function LeaseActions({ lease, stale }: { lease: HostLease; stale?: boolean }) {
     return (
       <div className="compute-lease-actions inline-confirm">
         <Confirm about={about} text={`Force release ${lease.holder_agent_id}?`} action="confirm-release-compute-lease" opener="release-compute-lease" data={{ 'data-lease-id': id }}
-          onPress={() => void act({ about, path: RELEASE, body, done: `Force-released compute lease ${id}`, failed: 'Failed to release compute lease', after: () => ask(null) })} />
+          onPress={() => void act({ about, path: RELEASE, body, done: `Force-released compute lease ${id}`, failed: 'Failed to release compute lease' })} />
       </div>
     );
   }
@@ -95,7 +95,7 @@ function HostActions({ id, active, leases }: { id: string; active: boolean; leas
       </ActButton>
       {question?.about === about ? (
         <Confirm about={about} text={leases > 0 ? `Remove with ${leases} active?` : `Remove ${id}?`} action="confirm-remove-host" opener="remove-host" label="Confirm Remove" data={{ 'data-host-id': id }}
-          onPress={() => void act({ about, path: '/api/compute/hosts/remove', body: { host_id: id }, done: `Removed host ${id}`, failed: `Failed to remove ${id}`, after: () => ask(null) })} />
+          onPress={() => void act({ about, path: '/api/compute/hosts/remove', body: { host_id: id }, done: `Removed host ${id}`, failed: `Failed to remove ${id}` })} />
       ) : <ActButton about={about} look="danger" action="remove-host" data-host-id={id} onPress={() => ask({ about, kind: 'host' })}>Remove</ActButton>}
     </div>
   );
@@ -191,7 +191,7 @@ function WaitingActions({ item }: { item: Waiting }) {
     return (
       <div className="waitlist-actions inline-confirm">
         <Confirm about={about} text={`Release offer ${lease}?`} action="confirm-release-offer" opener="release-offer" data={{ 'data-lease-id': lease }}
-          onPress={() => void act({ about, path: RELEASE, body: { lease_id: lease, agent_id: 'owner', force: true }, done: `Released pending_ack offer ${lease}`, failed: 'Failed to release offer', after: () => ask(null) })} />
+          onPress={() => void act({ about, path: RELEASE, body: { lease_id: lease, agent_id: 'owner', force: true }, done: `Released pending_ack offer ${lease}`, failed: 'Failed to release offer' })} />
       </div>
     );
   }

@@ -609,6 +609,21 @@ test('an abandoned lease that another agent had: released without force', async 
   expect([api.post.mock.lastCall![1].force, ui.emitToast.mock.lastCall]).toEqual([false, ['Took over lease x', 'ok']]);
 });
 
+test('an action that ends closes its own question, not the one of another row', async () => {
+  await show(pool(host({ active_leases: [lease('c')] })), leasesOf(held('a'), held('b')));
+  api.post.mockRejectedValueOnce(refused());
+  await press('retire-lease', 0);
+  const slow = later();
+  api.post.mockReturnValueOnce(slow.promise).mockRejectedValueOnce(refused());
+  await press('confirm-force-retire');
+  await press('retire-lease', 0); // the one of "b": "a" has no such button while its question is open
+  expect(texts('.confirm-label').length).toBe(1);
+  slow.done({});
+  await tick();
+  expect([ui.emitToast.mock.lastCall, texts('.confirm-label')]).toEqual([['Force-released lease a', 'ok'], ['Active lease #3 (worker). Force release?']]);
+  expect(act('confirm-force-retire').dataset.resource).toBe('b');
+});
+
 test('a lease that ended meanwhile: the reason, and the new list', async () => {
   for (const now of [held('x', { state: 'released' }), undefined]) {
     await show(pool(), leasesOf(held('x')));

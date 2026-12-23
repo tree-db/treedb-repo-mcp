@@ -82,9 +82,16 @@ export function useNewActs(again: () => Promise<void>): Acts {
     if (running.current.has(about)) return;
     running.current.add(about);
     setBusy(new Set(running.current));
+    // Its own question, also when that has moved to the new row of its lease. One that was opened meanwhile, about something else, stays.
+    const close = () => {
+      const sent = (body as { expected_lease_id?: string } | undefined)?.expected_lease_id;
+      setQuestion((open) => (open?.about === about || (sent && open?.lease?.lease_id === sent) ? null : open));
+      setDraft((open) => (open?.about === about ? null : open));
+    };
     try {
       const answer = await (body ? api.post(path, body) : api.del(path));
       if (!here.current) return;
+      close();
       after?.(answer);
       if (done) ui.emitToast(done, 'ok');
       if (changes) await again();
@@ -102,10 +109,7 @@ export function useNewActs(again: () => Promise<void>): Acts {
       onError?.(reason);
       ui.emitToast(reason, 'danger');
       if (!over) return;
-      // The question can have moved to the new row of its lease. One that was opened meanwhile, about another lease, stays.
-      const { expected_lease_id: sent } = body as { expected_lease_id?: string };
-      setQuestion((open) => (open?.about === about || (sent && open?.lease?.lease_id === sent) ? null : open));
-      setDraft((open) => (open?.about === about ? null : open));
+      close();
       await again();
     } finally {
       running.current.delete(about);
