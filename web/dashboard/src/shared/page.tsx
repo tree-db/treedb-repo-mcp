@@ -10,7 +10,7 @@ export interface Place { subview?: string; params?: Record<string, string>; anch
 // What the frame gives to every page. Each refresh brings a new one.
 export interface Frame {
   root: HTMLElement;
-  state: { repo: string; window: string; search?: string; params?: Record<string, string> };
+  state: { repo: string; window: string; search?: string; subview?: string; params?: Record<string, string>; overview?: any };
   api: {
     get(path: string, opts?: { signal?: AbortSignal }): Promise<any>;
     post(path: string, body: unknown): Promise<any>;
@@ -18,6 +18,7 @@ export interface Frame {
   };
   ui: {
     navigate(view: string, place?: Place): void;
+    setSubview(subview: string): void;
     refresh(): void;
     refreshOverview(): Promise<unknown>; // the numbers in the frame
     emitToast(text: string, tone?: string): void;
@@ -49,7 +50,8 @@ interface Options<D> {
   // Names what the address asks for. Answers with the same name replace each other.
   keyOf(frame: Frame): string;
   load(frame: Frame, loading: Loading<D>): Promise<D | Elsewhere>;
-  searches?: boolean; // the search field above the page is for this page
+  // The search field above the page is for this page. 'loaded': only for what is already there.
+  searches?: boolean | 'loaded';
 }
 
 // The answer of load when the page should go to another address instead.
@@ -159,6 +161,7 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
       clearTimeout(typing);
       if (!root) return;
       draw({ frame, key: keyOf(frame) });
+      if (searches === 'loaded') return;
       typing = setTimeout(() => {
         page.refresh(frame).catch((err: Error) => frame.ui.emitToast(`Search failed: ${err.message}`, 'danger'));
       }, SEARCH_DELAY);

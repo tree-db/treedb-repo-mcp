@@ -1,6 +1,6 @@
 // Parts that every page is made of. They look like those of the older pages, whose styles they use.
-import { fmtLocalTime, githubRef, relTime } from '@app/components.js';
-import { type ComponentProps, type MouseEvent, type ReactNode, useLayoutEffect, useRef } from 'react';
+import { copyToClipboard, fmtLocalTime, githubRef, relTime } from '@app/components.js';
+import { type ComponentProps, Fragment, type MouseEvent, type ReactNode, useLayoutEffect, useRef } from 'react';
 import { type Place, useFrame } from './page';
 
 // A link inside the dashboard. It keeps the chosen project and time window.
@@ -63,6 +63,36 @@ export function ErrorState({ message, retry }: { message?: string; retry: () => 
       <button type="button" className="btn btn-primary btn-sm" onClick={retry}>Retry</button>
     </div>
   );
+}
+
+// Names and values. Those without a value are left out.
+export function Facts({ items }: { items: { label: string; value?: ReactNode; mono?: boolean }[] }) {
+  return (
+    <dl className="def-grid">
+      {items.filter((item) => item.value).map((item) => (
+        <Fragment key={item.label}><dt>{item.label}</dt><dd className={item.mono ? 'mono' : ''}>{item.value}</dd></Fragment>
+      ))}
+    </dl>
+  );
+}
+
+// A row about a refresh that failed, above data from the one before.
+export function ErrorBar({ children, retry }: { children: string; retry: () => void }) {
+  return (
+    <div className="inline-error-bar" role="alert">
+      <span>{children}</span>
+      <button type="button" className="btn btn-ghost btn-sm btn-retry" onClick={retry}>Retry</button>
+    </div>
+  );
+}
+
+export function CopyButton({ text, name, children }: { text: string; name: string; children: string }) {
+  const { ui } = useFrame();
+  const copy = async () => {
+    const ok = await copyToClipboard(text);
+    ui.emitToast(ok ? `Copied ${name}` : 'Copy failed', ok ? 'ok' : 'danger');
+  };
+  return <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copy()}>{children}</button>;
 }
 
 // "Show more" below a list of which only the first part is shown.

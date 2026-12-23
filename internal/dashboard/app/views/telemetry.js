@@ -6,7 +6,7 @@ import { costTitle, fmtCost, markMatches, prettyPayload } from './telemetry-form
 import {
   expandTo, findSpans, flattenSpanTree, hasChildren, highlightRows, keyAction, redrawRows, rowIdFor, showRow, stepMatch,
 } from './trace-rows.js';
-import { cleanAgentTitle, shortModel } from './agents.js';
+import { cleanAgentTitle, shortModel } from './agent-rules.js';
 import { duration } from './agent-facts.js';
 import { NO_FILTERS, changeFilters, emptyHint, filtersFrom, ignoresRepo, keepField, looksLikeId, placeOf, renderFilters, renderScope, shortId } from './trace-filters.js';
 import { matchLabel, renderTracePanel, revealInspector } from './trace-view.js';
