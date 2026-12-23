@@ -2,6 +2,7 @@ package ingest_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
@@ -314,5 +316,166 @@ func TestLegacyV1FingerprintMetadataUpgradeZeroReindex(t *testing.T) {
 	}
 	if embedCalls.Load() != 0 {
 		t.Fatalf("expected 0 embedder calls after second endpoint move, got %d", embedCalls.Load())
+	}
+}
+
+func TestLexicalFirstThenBackfillGitHubEmbeddings(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		fromCacheOnly bool
+	}{
+		{name: "cache_only", fromCacheOnly: true},
+		{name: "live_fetch", fromCacheOnly: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tmp := t.TempDir()
+			repoDir := filepath.Join(tmp, "repo")
+			if err := os.MkdirAll(repoDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.DefaultConfig(repoDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.DataDir = filepath.Join(tmp, "db")
+			cfg.GitHubRepo = "tree-db/treedb-repo-mcp"
+			cfg.DisableGitHub = false
+			cfg.DisableWatch = true
+			cfg.Embedding = config.EmbeddingConfig{
+				Provider:   "hashing",
+				Dimensions: 32,
+				Normalize:  true,
+			}
+
+			st, err := store.Open(cfg, false)
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			defer st.Close()
+
+			t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+			seedItems := make([]ingest.GitHubItem, 0, 18)
+			for i := 1; i <= 18; i++ {
+				ts := t0.Add(time.Duration(i) * time.Minute)
+				seedItems = append(seedItems, ingest.GitHubItem{
+					Kind:      "issue",
+					NodeID:    fmt.Sprintf("I_%d", i),
+					Number:    i,
+					Title:     fmt.Sprintf("Column asset durable fallback issue %d", i),
+					Body:      fmt.Sprintf("Ensure SyncGitHubWithOptions builds base HNSW graph before saving watermark (%d)", i),
+					State:     "open",
+					Author:    "alice",
+					URL:       fmt.Sprintf("https://github.com/tree-db/treedb-repo-mcp/issues/%d", i),
+					CreatedAt: ts.Add(-time.Hour),
+					UpdatedAt: ts,
+					Comments: []ingest.GitHubComment{{
+						ID:          fmt.Sprintf("IC_%d", i),
+						CommentKind: "issue_comment",
+						Author:      "bob",
+						Body:        fmt.Sprintf("Comment %d on column asset durable fallback and vector backfill", i),
+						URL:         fmt.Sprintf("https://github.com/tree-db/treedb-repo-mcp/issues/%d#issuecomment-%d", i, i),
+						CreatedAt:   ts,
+						UpdatedAt:   ts,
+					}},
+				})
+			}
+			if err := ingest.AppendGitHubCache(cfg.GitHubCacheDir(), seedItems); err != nil {
+				t.Fatalf("AppendGitHubCache: %v", err)
+			}
+
+			// Stage 1: lexical-first GitHub ingest (SkipEmbeddings=true).
+			if _, err := ingest.SyncGitHubWithOptions(ctx, st, nil, true, ingest.GitHubSyncOptions{
+				SkipEmbeddings: true,
+			}); err != nil {
+				t.Fatalf("Stage 1 SyncGitHubWithOptions(SkipEmbeddings=true): %v", err)
+			}
+			if !st.EmbeddingPending("github") {
+				t.Fatalf("expected EmbeddingPending(github)=true after Stage 1")
+			}
+
+			// Idle periodic column hygiene must preserve pending-scope protection and
+			// avoid building a vector graph over placeholder unit vectors.
+			didWork, err := st.MaintainColumnHygieneIfNeeded(ctx)
+			if err != nil {
+				t.Fatalf("Stage 1 MaintainColumnHygieneIfNeeded: %v", err)
+			}
+			if didWork {
+				t.Fatalf("expected MaintainColumnHygieneIfNeeded=false while github embeddings pending")
+			}
+			if vs, err := st.GHItems.VectorIndexStatus(store.VectorIndexName); err != nil || vs.BaseGraphGeneration != 0 {
+				t.Fatalf("expected GHItems BaseGraphGeneration=0 during pending Stage 1, got gen=%d err=%v", vs.BaseGraphGeneration, err)
+			}
+			if vs, err := st.GHComments.VectorIndexStatus(store.VectorIndexName); err != nil || vs.BaseGraphGeneration != 0 {
+				t.Fatalf("expected GHComments BaseGraphGeneration=0 during pending Stage 1, got gen=%d err=%v", vs.BaseGraphGeneration, err)
+			}
+
+			var client *ingest.GitHubClient
+			if !tc.fromCacheOnly {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, rErr := io.ReadAll(r.Body)
+					if rErr != nil {
+						http.Error(w, rErr.Error(), http.StatusBadRequest)
+						return
+					}
+					q := string(body)
+					w.Header().Set("Content-Type", "application/json")
+					switch {
+					case strings.Contains(q, "issues(first: 1,") && strings.Contains(q, "pullRequests(first: 5,"):
+						_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4999},"repository":{"issues":{"nodes":[{"updatedAt":%q}]},"pullRequests":{"nodes":[]}}}}`,
+							t0.Add(18*time.Minute).Format(time.RFC3339))
+					case strings.Contains(q, "pullRequests("):
+						_, _ = fmt.Fprint(w, `{"data":{"rateLimit":{"cost":1,"remaining":4999},"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}`)
+					default:
+						_, _ = fmt.Fprint(w, `{"data":{"rateLimit":{"cost":1,"remaining":4998},"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}`)
+					}
+				}))
+				defer srv.Close()
+				client = &ingest.GitHubClient{
+					Endpoint:   srv.URL,
+					Token:      "test-token",
+					HTTPClient: srv.Client(),
+				}
+			}
+
+			// Stage 2: embedding backfill (SkipEmbeddings=false). SyncGitHubWithOptions
+			// invokes RebuildVectorIndexesContext before persisting the embedding-ready
+			// sync_state watermark, so explicit sync must build the base graphs and GC
+			// Stage 1 placeholder segments immediately without requiring Maintain.
+			if _, err := ingest.SyncGitHubWithOptions(ctx, st, client, tc.fromCacheOnly, ingest.GitHubSyncOptions{
+				SkipEmbeddings: false,
+			}); err != nil {
+				t.Fatalf("Stage 2 SyncGitHubWithOptions(SkipEmbeddings=false): %v", err)
+			}
+			if st.EmbeddingPending("github") {
+				t.Fatalf("expected EmbeddingPending(github)=false after Stage 2")
+			}
+			if vs, err := st.GHItems.VectorIndexStatus(store.VectorIndexName); err != nil || vs.BaseGraphGeneration == 0 {
+				t.Fatalf("expected GHItems BaseGraphGeneration > 0 immediately after Stage 2 backfill, got gen=%d err=%v", vs.BaseGraphGeneration, err)
+			}
+			if vs, err := st.GHComments.VectorIndexStatus(store.VectorIndexName); err != nil || vs.BaseGraphGeneration == 0 {
+				t.Fatalf("expected GHComments BaseGraphGeneration > 0 immediately after Stage 2 backfill, got gen=%d err=%v", vs.BaseGraphGeneration, err)
+			}
+			snap := st.InspectStorageHygiene(ctx)
+			if snap.ReclaimableColumnSegments != 0 {
+				t.Fatalf("expected 0 reclaimable column segments after Stage 2 GitHub backfill, got %d (%d bytes)",
+					snap.ReclaimableColumnSegments, snap.ReclaimableColumnBytes)
+			}
+
+			eng := search.NewEngine(st)
+			for _, mode := range []string{"vector", "hybrid"} {
+				resp, err := eng.SearchGitHub(ctx, search.GitHubOptions{
+					Query: "column asset durable fallback",
+					Mode:  mode,
+					TopK:  5,
+				})
+				if err != nil {
+					t.Fatalf("Stage 2 SearchGitHub(mode=%q) failed: %v", mode, err)
+				}
+				if resp.Mode != mode || len(resp.Hits) == 0 {
+					t.Fatalf("Stage 2 SearchGitHub(mode=%q) mode=%q hits=%d", mode, resp.Mode, len(resp.Hits))
+				}
+			}
+		})
 	}
 }

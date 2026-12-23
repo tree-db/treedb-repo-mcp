@@ -2341,6 +2341,119 @@ func (m *MultiDaemon) StorageHistory(days int) []telemetry.StorageTrendSample {
 	return samples
 }
 
+const defaultFleetColumnHygienePassTimeout = 2 * time.Minute
+
+func (d *Daemon) tryAcquireMaintainSlotAndSyncMu(ctx context.Context) (func(), bool) {
+	if d == nil || (ctx != nil && ctx.Err() != nil) {
+		return nil, false
+	}
+	releaseSlot := func() {}
+	if d.maintainSem != nil {
+		select {
+		case d.maintainSem <- struct{}{}:
+			releaseSlot = func() { <-d.maintainSem }
+		default:
+			return nil, false
+		}
+	}
+	if !d.syncMu.TryLock() {
+		releaseSlot()
+		return nil, false
+	}
+	return func() {
+		d.syncMu.Unlock()
+		releaseSlot()
+	}, true
+}
+
+func (m *MultiDaemon) maintainFleetColumnHygiene(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	passCtx, passCancel := context.WithTimeout(ctx, defaultFleetColumnHygienePassTimeout)
+	defer passCancel()
+
+	anyDidWork := false
+	if m.globalMem != nil {
+		if stats, acquired, err := m.globalMem.TryMaintainIfNeeded(passCtx); err != nil {
+			if passCtx.Err() == nil {
+				m.logf("[global-memory] maintain column hygiene warning: %v", err)
+			}
+		} else if acquired && stats.Compacted {
+			anyDidWork = true
+		}
+	}
+	for _, mr := range m.Repos() {
+		if passCtx.Err() != nil {
+			break
+		}
+		if mr == nil || mr.Daemon == nil {
+			continue
+		}
+		st := mr.ActiveStore()
+		if st == nil || st.ReadOnly() || !st.HasEmbedder() {
+			continue
+		}
+		repoCtx, cancel := mr.repoContext(passCtx)
+		release, ok := mr.Daemon.tryAcquireMaintainSlotAndSyncMu(repoCtx)
+		if !ok {
+			cancel()
+			continue
+		}
+		var didWork bool
+		err := mr.Daemon.runStoreWriteLocked(repoCtx, func(active *store.Store) error {
+			var mErr error
+			didWork, mErr = active.MaintainColumnHygieneIfNeeded(repoCtx)
+			return mErr
+		})
+		release()
+		cancel()
+		if didWork {
+			anyDidWork = true
+			mr.Daemon.invalidateStorageCache()
+			m.logf("[%s] column hygiene compacted/reclaimed column_assets", mr.Name)
+		}
+		if err != nil {
+			if passCtx.Err() == nil {
+				m.logf("[%s] maintain column hygiene warning: %v", mr.Name, err)
+			}
+			continue
+		}
+	}
+	if anyDidWork {
+		m.invalidateStatusCache()
+	}
+}
+
+func (m *MultiDaemon) notifyAndPruneLeasesOnce(ctx context.Context) {
+	if m != nil && m.control != nil && m.control.Coord() != nil {
+		m.control.Coord().NotifyExpiringLeases(ctx, 5*time.Minute)
+		_, _ = m.control.Coord().PruneStaleLeases(ctx, 0)
+	}
+}
+
+func (m *MultiDaemon) runLeaseMonitor(ctx context.Context) {
+	// Check expiring/expired leases every 60s on a dedicated goroutine so
+	// periodic storage maintenance or idle repo eviction never delays the
+	// 5-minute lease warning window.
+	leaseTicker := time.NewTicker(60 * time.Second)
+	defer leaseTicker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-leaseTicker.C:
+			m.notifyAndPruneLeasesOnce(ctx)
+		}
+	}
+}
+
 func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 	ticker := time.NewTicker(1 * time.Hour)
 	defer ticker.Stop()
@@ -2354,6 +2467,10 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 		if doPrune {
 			lastPrune = now
 		}
+		if ctx.Err() != nil {
+			return
+		}
+		m.maintainFleetColumnHygiene(ctx)
 		if ctx.Err() != nil {
 			return
 		}
@@ -2397,13 +2514,17 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 		}
 	}
 
+	var subWG sync.WaitGroup
+	subWG.Add(1)
+	go func() {
+		defer subWG.Done()
+		m.runLeaseMonitor(ctx)
+	}()
+	defer subWG.Wait()
+
 	// One delayed pass 5 minutes after boot so stale repos from before restart are cleaned up.
 	bootTimer := time.NewTimer(5 * time.Minute)
 	defer bootTimer.Stop()
-	// Check expiring/expired leases every 60s and send a single wake-up ping
-	// via treedb-lease-monitor so silent agents renew or release cleanly.
-	leaseTicker := time.NewTicker(60 * time.Second)
-	defer leaseTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -2412,11 +2533,6 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 			runOnce()
 		case <-ticker.C:
 			runOnce()
-		case <-leaseTicker.C:
-			if m.control != nil && m.control.Coord() != nil {
-				m.control.Coord().NotifyExpiringLeases(ctx, 5*time.Minute)
-				_, _ = m.control.Coord().PruneStaleLeases(ctx, 0)
-			}
 		}
 	}
 }
