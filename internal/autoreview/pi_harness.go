@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/buger/jsonparser"
@@ -194,6 +195,62 @@ type piPendingTrace struct {
 	start  time.Time
 	prompt string
 	raw    []byte
+}
+
+type piDeferredPassTrace struct {
+	traceStore *traces.TraceStore
+	provider   string
+	model      string
+	logf       func(string, ...any)
+	req        ReviewRequest
+	traceID    string
+	round      int
+	start      time.Time
+	prompt     string
+	raw        []byte
+}
+
+type piTraceCollector struct {
+	mu      sync.Mutex
+	entries []piDeferredPassTrace
+	writeFn func(context.Context, *traces.TraceStore, []traces.SpanRecord) (traces.WriteResult, error)
+}
+
+func (c *piTraceCollector) add(entry piDeferredPassTrace) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.entries = append(c.entries, entry)
+	c.mu.Unlock()
+}
+
+func (c *piTraceCollector) drain() []piDeferredPassTrace {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	out := c.entries
+	c.entries = nil
+	c.mu.Unlock()
+	return out
+}
+
+type piTraceCollectorKey struct{}
+
+func withPiTraceCollector(ctx context.Context, c *piTraceCollector) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, piTraceCollectorKey{}, c)
+}
+
+func piTraceCollectorFromContext(ctx context.Context) (*piTraceCollector, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	c, ok := ctx.Value(piTraceCollectorKey{}).(*piTraceCollector)
+	return c, ok && c != nil
 }
 
 func applyPiTelemetry(out *ReviewOutput, tel PiTelemetry, isPi bool, elapsedMs int64) {
@@ -433,7 +490,26 @@ func writePiTraceSpansWithRetry(
 }
 
 func (r *CLIRunner) persistPiTraceSpans(ctx context.Context, req ReviewRequest, traceID string, round int, start time.Time, prompt string, raw []byte) bool {
-	if r == nil || r.TraceStore == nil || len(bytes.TrimSpace(raw)) == 0 {
+	if r == nil {
+		return false
+	}
+	return persistPiTraceSpansWithWriteFn(ctx, r.TraceStore, r.Provider, r.Model, r.Logf, req, traceID, round, start, prompt, raw, nil)
+}
+
+func persistPiTraceSpansWithWriteFn(
+	ctx context.Context,
+	ts *traces.TraceStore,
+	provider, model string,
+	logf func(string, ...any),
+	req ReviewRequest,
+	traceID string,
+	round int,
+	start time.Time,
+	prompt string,
+	raw []byte,
+	writeOverride func(context.Context, *traces.TraceStore, []traces.SpanRecord) (traces.WriteResult, error),
+) bool {
+	if ts == nil || len(bytes.TrimSpace(raw)) == 0 {
 		return false
 	}
 	normTID := traces.DeriveTraceID(traceID)
@@ -450,37 +526,43 @@ func (r *CLIRunner) persistPiTraceSpans(ctx context.Context, req ReviewRequest, 
 		SessionID:    sessionID,
 		AgentID:      "autoreview-pi",
 		Repo:         NormalizeRepoPattern(req.Repo),
-		Provider:     strings.TrimSpace(r.Provider),
-		Model:        strings.TrimSpace(r.Model),
+		Provider:     strings.TrimSpace(provider),
+		Model:        strings.TrimSpace(model),
 		Prompt:       prompt,
 		StartTime:    start,
 		Round:        round,
 	})
 	if err != nil {
-		if r.Logf != nil {
-			r.Logf("autoreview: convert pi trace spans failed (round=%d): %v", round, err)
+		if logf != nil {
+			logf("autoreview: convert pi trace spans failed (round=%d): %v", round, err)
 		}
 		return false
 	}
 	if len(spans) == 0 {
 		return false
 	}
+	writeFn := ts.WriteSpans
+	if writeOverride != nil {
+		writeFn = func(wCtx context.Context, batch []traces.SpanRecord) (traces.WriteResult, error) {
+			return writeOverride(wCtx, ts, batch)
+		}
+	}
 	wRes, attempts, err := writePiTraceSpansWithRetry(
 		ctx,
-		r.TraceStore.WriteSpans,
+		writeFn,
 		spans,
 		piTraceWriteTimeout,
 		piTraceWriteMaxRetries,
 		piTraceWriteBaseBackoff,
 	)
 	if err != nil {
-		if r.Logf != nil {
+		if logf != nil {
 			if wRes.Accepted > 0 {
-				r.Logf("autoreview: persist pi trace spans post-insert error (round=%d, accepted=%d): %v", round, wRes.Accepted, err)
+				logf("autoreview: persist pi trace spans post-insert error (round=%d, accepted=%d): %v", round, wRes.Accepted, err)
 			} else if attempts > 1 {
-				r.Logf("autoreview: persist pi trace spans failed (round=%d) after %d attempts: %v", round, attempts, err)
+				logf("autoreview: persist pi trace spans failed (round=%d) after %d attempts: %v", round, attempts, err)
 			} else {
-				r.Logf("autoreview: persist pi trace spans failed (round=%d): %v", round, err)
+				logf("autoreview: persist pi trace spans failed (round=%d): %v", round, err)
 			}
 		}
 		return wRes.Accepted > 0
@@ -513,6 +595,20 @@ func persistPiReviewRootSpan(
 	retErr error,
 	logf func(string, ...any),
 ) bool {
+	return persistPiReviewRootSpanWithWriteFn(ctx, ts, req, traceID, start, end, provider, model, retErr, logf, nil)
+}
+
+func persistPiReviewRootSpanWithWriteFn(
+	ctx context.Context,
+	ts *traces.TraceStore,
+	req ReviewRequest,
+	traceID string,
+	start, end time.Time,
+	provider, model string,
+	retErr error,
+	logf func(string, ...any),
+	writeOverride func(context.Context, *traces.TraceStore, []traces.SpanRecord) (traces.WriteResult, error),
+) bool {
 	if ts == nil || strings.TrimSpace(traceID) == "" {
 		return false
 	}
@@ -539,9 +635,15 @@ func persistPiReviewRootSpan(
 	}
 	// Leave token counters unset on the synthetic root span so GetTraceTree and
 	// trace rollups do not double-count usage recorded on child Pi chat spans.
+	writeFn := ts.WriteSpans
+	if writeOverride != nil {
+		writeFn = func(wCtx context.Context, batch []traces.SpanRecord) (traces.WriteResult, error) {
+			return writeOverride(wCtx, ts, batch)
+		}
+	}
 	wRes, attempts, err := writePiTraceSpansWithRetry(
 		ctx,
-		ts.WriteSpans,
+		writeFn,
 		[]traces.SpanRecord{{
 			TraceID:      normTID,
 			SpanID:       rootSpanID,

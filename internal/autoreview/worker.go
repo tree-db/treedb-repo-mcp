@@ -23,20 +23,21 @@ type RepoDirResolver = func(ctx context.Context, repo string) (string, error)
 
 // PRCandidate describes one GitHub pull request head commit queued for automated review.
 type PRCandidate struct {
-	Repo      string
-	PRNumber  int
-	BaseSHA   string
-	HeadSHA   string
-	PRTitle   string
-	PRBody    string
-	PRAuthor  string
-	PRURL     string
-	IsDraft   bool
-	IsBot     bool
-	CreatedAt time.Time
-	UpdatedAt time.Time
-	Mode      string // optional override ("dry_run", "shadow", "comment"); defaults to Config.EffectiveMode()
-	Force     bool
+	Repo             string
+	PRNumber         int
+	BaseSHA          string
+	HeadSHA          string
+	PRTitle          string
+	PRBody           string
+	PRAuthor         string
+	PRURL            string
+	IsDraft          bool
+	IsBot            bool
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+	Mode             string // optional override ("dry_run", "shadow", "comment"); defaults to Config.EffectiveMode()
+	Force            bool
+	ForceRetryFailed bool // manually re-claim terminal non-stale-reclaimed StatusFailed or StatusSkipped records via TryClaim
 }
 
 // ManagerConfig configures an auto-review Manager.
@@ -98,6 +99,7 @@ type Manager struct {
 	workerCtx       context.Context
 	cancel          context.CancelFunc
 	inQueued        map[string]string
+	inQueuedForce   map[string]bool
 	pendingReleases map[string]pendingReleaseEntry
 	wg              sync.WaitGroup
 }
@@ -251,6 +253,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		queue:                 make(chan PRCandidate, queueSize),
 		stopCh:                make(chan struct{}),
 		inQueued:              make(map[string]string),
+		inQueuedForce:         make(map[string]bool),
 		pendingReleases:       make(map[string]pendingReleaseEntry),
 	}, nil
 }
@@ -471,6 +474,10 @@ func (m *Manager) workerLoop(ctx context.Context) {
 			recID := ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
 			m.mu.Lock()
 			delete(m.inQueued, recID)
+			if m.inQueuedForce[recID] {
+				cand.ForceRetryFailed = true
+				delete(m.inQueuedForce, recID)
+			}
 			m.mu.Unlock()
 
 			if ctx.Err() != nil {
@@ -527,11 +534,17 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 		return SubmitClosed, ""
 	}
 	if existingMode, exists := m.inQueued[recID]; exists {
+		if cand.ForceRetryFailed {
+			m.inQueuedForce[recID] = true
+		}
 		return SubmitDuplicate, existingMode
 	}
 	select {
 	case m.queue <- cand:
 		m.inQueued[recID] = effMode
+		if cand.ForceRetryFailed {
+			m.inQueuedForce[recID] = true
+		}
 		return SubmitQueued, effMode
 	default:
 		return SubmitQueueFull, ""
@@ -670,6 +683,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	// - Stale StatusRunning skips preflight GitHub lookup so TryClaim transitions
 	//   it atomically into the stale-reconciliation path.
 	isExistingStaleRunning := false
+	preAlreadyPosted := false
 	if existing, found, gErr := m.store.Get(recKey); gErr == nil && found {
 		if existing.Status == StatusRunning {
 			refTime := recordReferenceTime(existing)
@@ -685,6 +699,14 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 				mode = MoreRestrictiveReviewMode(mode, existing.Mode)
 			}
 			// Fall through to preflight marker check and TryClaim(AllowRetryFailed: true).
+		} else if cand.ForceRetryFailed && ((existing.Status == StatusFailed && !existing.StaleReclaimed) || existing.Status == StatusSkipped) {
+			// Apply the stored restrictive mode before any comment-mode GitHub marker
+			// check so dry_run/shadow retries never fail on unnecessary GitHub lookups
+			// or get finalized as skipped_already_posted.
+			if !hasExplicitMode && strings.TrimSpace(existing.Mode) != "" {
+				mode = MoreRestrictiveReviewMode(mode, existing.Mode)
+			}
+			// Fall through to preflight marker check (if resulting mode is comment) and TryClaim(ForceRetryFailed: true).
 		} else {
 			if existing.Status == StatusFailed && existing.StaleReclaimed && mode == config.AutoReviewModeComment {
 				posted, pErr := m.poster.HasPostedReview(ctx, normRepo, cand.PRNumber, headNorm)
@@ -714,7 +736,6 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	// In comment mode for a new claim, resolve trusted GitHub identity and check
 	// for an existing review marker BEFORE claiming the head in Store so transient
 	// GitHub/identity lookup errors (e.g. 502 on GET /user) never poison the head.
-	preAlreadyPosted := false
 	if mode == config.AutoReviewModeComment && !isExistingStaleRunning {
 		posted, pErr := m.poster.HasPostedReview(ctx, normRepo, cand.PRNumber, headNorm)
 		if pErr != nil {
@@ -735,6 +756,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		Effort:           effortName,
 		Timeout:          leaseTimeout,
 		AllowRetryFailed: true,
+		ForceRetryFailed: cand.ForceRetryFailed,
 	})
 	if err != nil {
 		return ReviewRecord{}, err
