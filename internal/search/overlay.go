@@ -202,6 +202,10 @@ func estimateCommitOverlayBytes(ov *commitOverlay) int64 {
 		if f == nil {
 			continue
 		}
+		total += int64(len(f.Path) + len(f.Status) + len(f.SkipReason) + len(f.Detail) + len(f.Ext) + len(f.Lang) + len(f.TopDir) + len(f.SubDir) + len(f.OKFBundle) + len(f.OKFType) + len(f.OKFStatus) + len(f.OKFTrust) + len(f.OKFSupersededBy))
+		for _, tag := range f.OKFTags {
+			total += int64(len(tag)) + 16
+		}
 		for _, ch := range f.Chunks {
 			total += int64(len(ch.Body)+len(ch.Heading)+len(ch.Title)+len(ch.ID)) + 160
 		}

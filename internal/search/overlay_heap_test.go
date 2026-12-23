@@ -112,3 +112,49 @@ func TestCommitOverlayCache_ByteBudgetTTLAndStaleBase(t *testing.T) {
 		t.Fatalf("expected background TTL timer to reclaim idle overlay, still have %d entries", rem)
 	}
 }
+
+func TestCommitOverlayCache_AccountsOKFMetadataWithoutChunks(t *testing.T) {
+	c := newCommitOverlayCache(16)
+	c.maxBytes = 2000
+
+	makeMetaOnlyOverlay := func(tagBytes int) *commitOverlay {
+		return &commitOverlay{
+			Files: map[string]*overlayFile{
+				"docs/concept.md": {
+					Path:            "docs/concept.md",
+					Status:          "indexed",
+					OKFParsed:       true,
+					OKFBundle:       strings.Repeat("b", 128),
+					OKFType:         "concept",
+					OKFStatus:       "active",
+					OKFTrust:        "high",
+					OKFSupersededBy: strings.Repeat("s", 128),
+					OKFTags:         []string{strings.Repeat("t", tagBytes), "second-tag"},
+				},
+			},
+		}
+	}
+
+	kSmall := overlayKey{repoDir: "/r", baseSHA: "b1", targetSHA: "t1"}
+	c.put(kSmall, makeMetaOnlyOverlay(400))
+	if _, ok := c.get(kSmall); !ok {
+		t.Fatal("expected small metadata-only overlay admitted")
+	}
+
+	// Metadata-heavy overlay with zero chunks exceeding maxBytes must be rejected.
+	kOversize := overlayKey{repoDir: "/r", baseSHA: "b1", targetSHA: "t2"}
+	c.put(kOversize, makeMetaOnlyOverlay(2500))
+	if _, ok := c.get(kOversize); ok {
+		t.Fatal("expected metadata-heavy chunkless overlay exceeding maxBytes to be rejected")
+	}
+
+	// Second metadata-only overlay that pushes total over maxBytes must evict kSmall.
+	kEvictor := overlayKey{repoDir: "/r", baseSHA: "b1", targetSHA: "t3"}
+	c.put(kEvictor, makeMetaOnlyOverlay(900))
+	if _, ok := c.get(kSmall); ok {
+		t.Fatal("expected kSmall evicted when OKF metadata bytes exceeded maxBytes")
+	}
+	if _, ok := c.get(kEvictor); !ok {
+		t.Fatal("expected kEvictor retained")
+	}
+}
