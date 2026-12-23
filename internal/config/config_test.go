@@ -300,8 +300,8 @@ func TestPDFOCRConfigAndRegistrySettings(t *testing.T) {
 	if cfg.EffectivePDFOCRMaxPages() != DefaultPDFOCRMaxPages || cfg.EffectivePDFOCRMaxPages() != 200 {
 		t.Fatalf("default EffectivePDFOCRMaxPages = %d, want 200", cfg.EffectivePDFOCRMaxPages())
 	}
-	if cfg.EffectivePDFOCRTimeout() != DefaultPDFOCRTimeout || cfg.EffectivePDFOCRTimeout() != 60*time.Second {
-		t.Fatalf("default EffectivePDFOCRTimeout = %v, want 60s", cfg.EffectivePDFOCRTimeout())
+	if cfg.EffectivePDFOCRTimeout() != DefaultPDFOCRTimeout || cfg.EffectivePDFOCRTimeout() != 120*time.Second {
+		t.Fatalf("default EffectivePDFOCRTimeout = %v, want 120s", cfg.EffectivePDFOCRTimeout())
 	}
 
 	// Setting PDFOCRCmd without explicit PDFOCR selects "cmd" automatically

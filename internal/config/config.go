@@ -41,7 +41,7 @@ const (
 	DefaultPDFChunkOverlapRunes  int           = 220
 	DefaultPDFOCRConcurrency     int           = 2
 	DefaultPDFOCRMaxPages        int           = 200
-	DefaultPDFOCRTimeout         time.Duration = 60 * time.Second
+	DefaultPDFOCRTimeout         time.Duration = 120 * time.Second
 )
 
 // EmbeddingConfig selects an optional semantic embedding backend registered in
@@ -860,7 +860,7 @@ func (c Config) EffectivePDFOCRMaxPages() int {
 	return DefaultPDFOCRMaxPages
 }
 
-// EffectivePDFOCRTimeout returns the per-page OCR execution timeout.
+// EffectivePDFOCRTimeout returns the time limit of one attempt to read a page with OCR.
 func (c Config) EffectivePDFOCRTimeout() time.Duration {
 	if c.PDFOCRTimeout > 0 {
 		return c.PDFOCRTimeout
