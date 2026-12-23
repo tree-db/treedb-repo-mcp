@@ -560,8 +560,11 @@ test('an impatient second click does not press the button of the next row', asyn
   expect(api.post).toHaveBeenCalledTimes(1);
   await click(1, 500, 340);
   await click(2, 500, 340, 0); // the keyboard has no place
-  expect(api.post).toHaveBeenCalledTimes(3);
+  await click(3, 500, 420);
+  expect(api.post).toHaveBeenCalledTimes(4);
+  await click(0, 500, 340); // still the place of "c", also after others were pressed
+  expect(api.post).toHaveBeenCalledTimes(4);
   clock += 1000;
   await click(0, 500, 340);
-  expect(api.post.mock.calls.map((c) => c[1].waiter_id)).toEqual(['a', 'c', 'd', 'b']);
+  expect(api.post.mock.calls.map((c) => c[1].waiter_id)).toEqual(['a', 'c', 'd', 'e', 'b']);
 });

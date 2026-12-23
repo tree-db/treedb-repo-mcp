@@ -30,8 +30,8 @@ export interface Acts {
   // When the buttons of a host or lease last changed. A second Enter would otherwise press what is there now:
   // "Confirm", or the opposite of what was just done.
   moved: RefObject<Map<string, number>>;
-  // Where the last button was pressed. When its row goes away, the next one is there, and an impatient second click would press that.
-  spot: RefObject<{ about: string; x: number; y: number }>;
+  // Where each of them was last clicked. When its row goes away, the next one is there, and an impatient second click would press that.
+  spots: RefObject<Map<string, [number, number]>>;
 }
 const SETTLE = 800; // ms
 
@@ -61,7 +61,7 @@ export function useNewActs(again: () => Promise<void>): Acts {
   const [draft, setDraft] = useState<Draft | null>(null);
   const back = useRef('');
   const moved = useRef(new Map<string, number>());
-  const spot = useRef({ about: '', x: 0, y: 0 });
+  const spots = useRef(new Map<string, [number, number]>());
   const move = (about: string) => { moved.current.set(about, performance.now()); };
   const ask = (next: Question | null) => {
     if (next) move(next.about);
@@ -90,23 +90,22 @@ export function useNewActs(again: () => Promise<void>): Acts {
       setBusy(new Set(running.current));
     }
   };
-  return { act, again, here, busy, question, ask, draft, setDraft, back, moved, spot };
+  return { act, again, here, busy, question, ask, draft, setDraft, back, moved, spots };
 }
 
 // A button of one host or lease. It is not turned off with "disabled", which would lose the focus.
 // With type="submit", it sends its form, also when somebody presses Enter in a field.
 export function ActButton({ about, look = 'ghost', action, onPress, children, ...data }: { about: string; look?: string; action?: string; onPress?: () => void; children: ReactNode } & ComponentProps<'button'>) {
-  const { busy, back, moved, spot } = useActs();
+  const { busy, back, moved, spots } = useActs();
   const button = useRef<HTMLButtonElement>(null);
   // "detail" counts the clicks at one place: more than one is a double click, also when another button is there by now.
   const waits = (who: string) => busy.has(who) || performance.now() - moved.current.get(who)! <= SETTLE;
   const press = (ev: MouseEvent) => {
-    const last = spot.current;
     // On the screen, not on the page: a message above can move everything, while the pointer stays where it is.
-    const [x, y] = [ev.clientX, ev.clientY];
-    const samePlace = ev.detail > 0 && Math.hypot(x - last.x, y - last.y) < 10;
-    if (waits(about) || ev.detail > 1 || (samePlace && waits(last.about))) return ev.preventDefault();
-    spot.current = { about, x, y };
+    const { clientX: x, clientY: y, detail } = ev; // detail is 0 for a key
+    const taken = detail > 0 && [...spots.current].some(([who, at]) => waits(who) && Math.hypot(x - at[0], y - at[1]) < 10);
+    if (waits(about) || detail > 1 || taken) return ev.preventDefault();
+    spots.current.set(about, [x, y]);
     onPress?.();
   };
   // After "Cancel", the button that opened the question has the focus again.

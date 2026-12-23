@@ -316,8 +316,12 @@ test('what is open or typed in a row comes back with the row, and not after the 
   api.post.mockReturnValueOnce(slow.promise);
   await submit('.kb-invalidate-form');
   await show(answer(memory('b')));
+  await show(all); // another row than the one that was sent
+  expect(seen()).toEqual(['wrong', 1, 1]);
+  api.get.mockRejectedValueOnce(new Error('down')); // so the list stays as it is
   slow.done({});
   await tick();
+  expect(seen()).toEqual(['', 1, 1]);
   await show(all);
   expect(seen()).toEqual(['', 1, 1]);
   await showLog(entry('x', { files_touched: ['a.go'] }));
@@ -355,4 +359,11 @@ test('an impatient second press does nothing', async () => {
   clock += 1000;
   await click(data('kb-verify', 'b'), 1);
   expect(api.post).toHaveBeenCalledTimes(3);
+});
+
+test('the focus stays on its row when another one comes above it', async () => {
+  await show(answer(memory('a'), memory('b')));
+  data('kb-verify', 'b').focus();
+  await show(answer(memory('new'), memory('a'), memory('b')));
+  expect(document.activeElement).toBe(data('kb-verify', 'b'));
 });
