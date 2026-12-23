@@ -1893,6 +1893,7 @@ function renderTracePager(ctx, list) {
 // Goes to another page of the list and starts reading at its top.
 async function openTracePage(ctx, page) {
   st.tracesOlder = page;
+  st.tracesData = null; // its rows would be shown under the number of the new page
   renderActiveTab(ctx); // says that it is loading
   await loadTraces(ctx);
   const focused = globalThis.document?.activeElement;

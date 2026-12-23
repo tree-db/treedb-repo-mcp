@@ -1405,8 +1405,13 @@ test('older traces come page by page, and a long trace is listed once', async ()
   assert.match(ctx.root.textContent, /Page 3/);
   assert.equal(button('older').disabled, true);
 
-  await go('newer');
+  button('newer').click();
+  assert.match(ctx.root.textContent, /Loading….*Page 2/s);
+  assert.equal(ctx.root.querySelectorAll('tr').length, 0, 'not the traces of page 3');
+  await settle();
+  await settle();
   assert.match(ctx.root.textContent, /Page 2/);
+  assert.equal(rows(), 1);
   await go('newer');
   assert.equal(asked().get('until'), null);
   assert.match(ctx.root.textContent, /Page 1/);
