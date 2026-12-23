@@ -51,15 +51,16 @@ function Find({ agents, text, onFind, onOpen }: { agents: Choices['agents']; tex
   const [busy, setBusy] = useState(false);
   // Somebody who types on or goes elsewhere no longer waits for the answer.
   const latest = useRef<string | null>(null);
+  const waitingFor = (id: string) => JSON.stringify([id, state.repo, state.window, state.search, state.params]);
   useLayoutEffect(() => {
-    latest.current = JSON.stringify([text.trim(), state.params?.trace_id || '']);
+    latest.current = waitingFor(text.trim());
     return () => { latest.current = null; };
   });
 
   const find = async (typed: string) => {
     const id = typed.trim();
     if (!id || busy) return;
-    const mine = JSON.stringify([id, state.params?.trace_id || '']);
+    const mine = waitingFor(id);
     setBusy(true);
     onFind({ error: '' });
     let found: any = null;

@@ -126,10 +126,11 @@ export function TextFilter({ value, onDone, ...rest }: { value: string; onDone: 
   const field = useRef<HTMLInputElement>(null);
   const done = useRef(onDone);
   const told = useRef(value);
+  // What was told can come back only after a refresh with the value of before.
+  useLayoutEffect(() => { told.current = value; }, [value]);
   useLayoutEffect(() => {
     done.current = onDone;
-    told.current = value;
-    if (document.activeElement !== field.current) field.current!.value = value;
+    if (document.activeElement !== field.current && field.current!.value !== value) told.current = field.current!.value = value;
   });
   // React's onChange is for every letter. The browser's own event is for the finished text. It also
   // comes when the page is left and the field goes away, but a layout effect ends before that.

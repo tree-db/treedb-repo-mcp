@@ -159,16 +159,32 @@ test('a text search marks matches, says what it covered, and goes on with older 
 
 test('rows of another search stay while it loads, those of another filter do not', async () => {
   await show();
-  const next = later();
-  serve({ '/api/traces?': () => next.promise });
+  const [ofSearch, ofFilter] = [later(), later()];
+  serve({ '/api/traces?': (path: string) => (path.includes('status=error') ? ofFilter : ofSearch).promise });
   await search('x');
   expect([rows().length, $('.panel-head [role="status"]').textContent]).toEqual([1, 'Loading…']);
   void page.refresh(at({ params: { status: 'error' } }));
   await tick();
   expect([rows().length, $$('.skeleton-stack').length]).toEqual([0, 1]);
-  next.done({ traces: [row('a'), row('b')] });
+  ofFilter.done({ traces: [row('a', { title: 'With an error' }), row('b')] });
   await tick();
-  expect(rows().length).toBe(2);
+  expect([rows().length, rows()[0]]).toEqual([2, expect.stringContaining('With an error')]);
+  ofSearch.done({ traces: [row('late', { title: 'Of the search' })] }); // nobody waits for it any more
+  await tick();
+  expect([rows().length, rows()[0]]).toEqual([2, expect.stringContaining('With an error')]);
+});
+
+test('a filter that was just applied can be cleared before the address has it', async () => {
+  await show();
+  field(CLIENT).focus();
+  await type(CLIENT, 'codex');
+  await done(CLIENT);
+  expect(went().params).toEqual({ client: 'codex' });
+  await show(); // an ordinary refresh with the address of before
+  ui.navigate.mockClear();
+  await choose(CLIENT, ''); // its clear button
+  expect(ui.navigate).toHaveBeenCalledTimes(1);
+  expect(went().params.client || '').toBe('');
 });
 
 test('filters are read from the address and written to it', async () => {
@@ -253,6 +269,21 @@ test('a late answer about an ID is ignored by somebody who typed on or went else
   slow.done({ found: true, field: 'trace_id', value: 'tr-1' });
   await tick();
   expect(ui.navigate).not.toHaveBeenCalled();
+});
+
+test('a late answer about an ID does not leave another project, time or filter', async () => {
+  for (const change of [{ repo: 'org/two' }, { window: '7d' }, { params: { status: 'error' } }]) {
+    const slow = later();
+    await show({ '/api/traces/find': () => slow.promise }, { repo: '', window: '24h', params: {} });
+    await type(ID, 'agent-1');
+    await find();
+    await show(); // the same address
+    await show({}, change);
+    ui.navigate.mockClear();
+    slow.done({ found: true, field: 'agent_id', value: 'agent-1' });
+    await tick();
+    expect([change, ui.navigate.mock.calls]).toEqual([change, []]);
+  }
 });
 
 test('a search text that is an ID is offered, and asked for once', async () => {
