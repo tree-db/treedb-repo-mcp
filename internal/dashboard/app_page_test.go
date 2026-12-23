@@ -10,8 +10,11 @@ import (
 	"testing"
 )
 
+// reactLibrary holds React itself, which the rules for our own page code are not about.
+const reactLibrary = "app/built/react.js"
+
 // readAllEmbeddedAppAssets returns unifiedAppPage concatenated with every
-// non-test file embedded under internal/dashboard/app/**.
+// non-test file embedded under internal/dashboard/app/**, except reactLibrary.
 func readAllEmbeddedAppAssets(t *testing.T) string {
 	t.Helper()
 	var sb strings.Builder
@@ -21,7 +24,7 @@ func readAllEmbeddedAppAssets(t *testing.T) string {
 		if err != nil || d.IsDir() {
 			return err
 		}
-		if strings.HasSuffix(p, ".test.mjs") {
+		if strings.HasSuffix(p, ".test.mjs") || p == reactLibrary {
 			return nil
 		}
 		raw, rErr := appFiles.ReadFile(p)
@@ -135,7 +138,7 @@ func TestEmbeddedAppZeroMotionNoClampNoInlineOnclick(t *testing.T) {
 		if ext != ".html" && ext != ".css" && ext != ".js" && ext != ".mjs" {
 			return nil
 		}
-		if strings.HasSuffix(p, ".test.mjs") {
+		if strings.HasSuffix(p, ".test.mjs") || p == reactLibrary {
 			return nil
 		}
 		checked++
@@ -187,6 +190,9 @@ func TestUnifiedAppShellRoutesAndGuards(t *testing.T) {
 		{"/dashboard/app/views/chart.css", "text/css", `.chart-plot`},
 		{"/dashboard/app/views/issues.js", "text/javascript", `id: 'issues'`},
 		{"/dashboard/app/views/issues.css", "text/css", `@import 'chart.css'`},
+		{"/dashboard/app/built/issues.js", "text/javascript", `/dashboard/app/views/issue-rules.js`},
+		{"/dashboard/app/built/shared.js", "text/javascript", `./react.js`},
+		{"/dashboard/app/built/react.js", "text/javascript", ``},
 		{"/dashboard/app/views/settings.js", "text/javascript", `id: 'settings'`},
 		{"/dashboard/app/views/settings.css", "text/css", `.settings-line`},
 		{"/dashboard/app/views/agents.js", "text/javascript", `id: 'agents'`},

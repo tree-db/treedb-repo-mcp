@@ -21,6 +21,8 @@ import { headerModel, pillDestination, showsFleetSummary } from './header-model.
 
 const { el, clearAndAppend, fmtTokens, relTime, copyToClipboard, paletteIcon } = components;
 
+// Pages made with React, built from web/dashboard. The others are in views/.
+const BUILT_VIEWS = new Set(['issues']);
 const loadedViewModules = new Map();
 const loadedViewCSS = new Set();
 
@@ -36,7 +38,7 @@ function loadViewCSS(viewId) {
 async function loadViewModule(viewId) {
   loadViewCSS(viewId);
   if (loadedViewModules.has(viewId)) return loadedViewModules.get(viewId);
-  const mod = await import(`./views/${viewId}.js`);
+  const mod = await import(BUILT_VIEWS.has(viewId) ? `./built/${viewId}.js` : `./views/${viewId}.js`);
   const def = mod.default || mod;
   loadedViewModules.set(viewId, def);
   return def;
