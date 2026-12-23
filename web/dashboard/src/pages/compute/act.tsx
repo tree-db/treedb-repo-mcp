@@ -1,0 +1,132 @@
+// Buttons that change something: once at a time for each host or lease, and with a question before what cannot be undone.
+import { type ComponentProps, createContext, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useFrame } from '../../shared/page';
+
+interface Task {
+  about: string; // the host or lease, by its key
+  path: string;
+  body: object;
+  done: string;
+  failed: string; // when the server gives no reason
+  after?: () => void; // once it is done
+  held?: (holder: string) => void; // when an agent still holds the lease
+}
+// The question about a host or lease that is open now.
+interface Question { about: string; kind: string; reason?: string; holder?: string }
+interface Draft { about: string; reason: string }
+
+export interface Acts {
+  act(task: Task): Promise<void>;
+  again(): Promise<void>; // reads everything again, after a change
+  here: RefObject<boolean>;
+  busy: ReadonlySet<string>;
+  question: Question | null;
+  ask(question: Question | null): void;
+  draft: Draft | null; // the reason for taking over a lease, while it is written
+  setDraft(draft: Draft | null): void;
+  back: RefObject<string>;
+  // When the buttons of a host or lease last changed. A second Enter would otherwise press what is there now:
+  // "Confirm", or the opposite of what was just done.
+  moved: RefObject<Map<string, number>>;
+}
+const SETTLE = 800; // ms
+
+// A key that is held down presses a button only once.
+export const onlyOnce = (ev: KeyboardEvent) => { if (ev.repeat && ev.key === 'Enter' && (ev.target as HTMLElement).tagName === 'BUTTON') ev.preventDefault(); };
+
+const ActsContext = createContext<Acts | null>(null);
+export const ActsProvider = ActsContext.Provider;
+export const useActs = () => useContext(ActsContext)!;
+
+// Whether the page is still there, for work that takes a while.
+export function useHere() {
+  const here = useRef(true);
+  useEffect(() => {
+    here.current = true;
+    return () => { here.current = false; };
+  }, []);
+  return here;
+}
+
+export function useNewActs(again: () => Promise<void>): Acts {
+  const { api, ui } = useFrame();
+  const running = useRef(new Set<string>()); // at once, also for a second click before the page is drawn
+  const here = useHere();
+  const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
+  const [question, setQuestion] = useState<Question | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const back = useRef('');
+  const moved = useRef(new Map<string, number>());
+  const move = (about: string) => { moved.current.set(about, performance.now()); };
+  const ask = (next: Question | null) => {
+    if (next) move(next.about);
+    setQuestion(next);
+  };
+  const act = async ({ about, path, body, done, failed, after, held }: Task) => {
+    if (running.current.has(about)) return;
+    running.current.add(about);
+    setBusy(new Set(running.current));
+    try {
+      await api.post(path, body);
+      if (!here.current) return;
+      after?.();
+      ui.emitToast(done, 'ok');
+      await again();
+      move(about);
+    } catch (err) {
+      if (!here.current) return;
+      const { status, body: answer } = (err || {}) as { status?: number; body?: any };
+      if (held && status === 409) held(answer?.result?.current_holder?.holder_agent_id || '');
+      else ui.emitToast((err as Error)?.message || failed, 'danger');
+    } finally {
+      running.current.delete(about);
+      setBusy(new Set(running.current));
+    }
+  };
+  return { act, again, here, busy, question, ask, draft, setDraft, back, moved };
+}
+
+// A button of one host or lease. It is not turned off with "disabled", which would lose the focus.
+export function ActButton({ about, look = 'ghost', action, onPress, children, ...data }: { about: string; look?: string; action?: string; onPress: () => void; children: ReactNode } & ComponentProps<'button'>) {
+  const { busy, back, moved } = useActs();
+  const button = useRef<HTMLButtonElement>(null);
+  // "detail" counts the clicks at one place: more than one is a double click, also when another button is there by now.
+  const press = (ev: MouseEvent) => { if (!busy.has(about) && ev.detail < 2 && !(performance.now() - moved.current.get(about)! <= SETTLE)) onPress(); };
+  // After "Cancel", the button that opened the question has the focus again.
+  useLayoutEffect(() => {
+    if (!action || back.current !== `${action} ${about}`) return;
+    back.current = '';
+    button.current!.focus();
+  }, []);
+  return <button ref={button} type="button" className={`btn btn-sm btn-${look}`} data-action={action} aria-disabled={busy.has(about) || undefined} onClick={press} {...data}>{children}</button>;
+}
+
+// The button that had the focus is gone when its row changes. The focus then goes to this one.
+export function useNextFocus<E extends HTMLElement>() {
+  const next = useRef<E>(null);
+  useLayoutEffect(() => { if (document.activeElement === document.body) next.current?.focus(); }, []);
+  return next;
+}
+
+export function CancelButton({ about, opener, onPress, focused = false }: { about: string; opener: string; onPress: () => void; focused?: boolean }) {
+  const { back } = useActs();
+  const button = useNextFocus<HTMLButtonElement>();
+  const cancel = (ev: MouseEvent) => {
+    if (ev.detail > 1) return; // the second half of the double click that opened this
+    back.current = `${opener} ${about}`;
+    onPress();
+  };
+  return <button ref={focused ? button : undefined} type="button" className="btn btn-sm btn-ghost" onClick={cancel}>Cancel</button>;
+}
+
+// Asks before something that cannot be undone. The focus is on "Cancel", so that pressing Enter twice does no harm.
+export function Confirm({ about, text, action, opener, label = 'Confirm', data, onPress }: { about: string; text: string; action: string; opener: string; label?: string; data: Record<string, string>; onPress: () => void }) {
+  const { ask } = useActs();
+  return (
+    <>
+      <span className="confirm-label">{text}</span>
+      <ActButton about={about} look="danger" action={action} onPress={onPress} {...data}>{label}</ActButton>
+      <CancelButton about={about} opener={opener} onPress={() => ask(null)} focused />
+    </>
+  );
+}
