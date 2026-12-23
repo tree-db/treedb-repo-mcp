@@ -269,10 +269,13 @@ function Notes({ data, error }: Answer) {
 
 const totalOf = (data: Runs) => (data.total_partial ? `${data.total}+` : data.total);
 
-// page is the one that the rows are of. The address can already name the next one.
-function List({ data, page, rate }: { data: Runs; page: number; rate: (run: Run) => void }) {
+// from is what the rows are of. The address can already name another page, which the buttons then
+// count from. With other filters there is nothing to count from until their rows are here.
+function List({ data, from, rate }: { data: Runs; from: Frame; rate: (run: Run) => void }) {
   const frame = useFrame();
-  const turn = (to: number) => go(frame, to > 1 ? { page: String(to), end: isCustom(paramsOf(frame)) ? '' : data.until } : {});
+  const page = pageOf(paramsOf(from));
+  const wait = scopeOf(frame.state) !== scopeOf(from.state) || undefined;
+  const turn = (to: number) => { if (!wait) go(frame, to > 1 ? { page: String(to), end: isCustom(paramsOf(frame)) ? '' : data.until } : {}); };
   const last = data.offset + data.runs.length;
   let body: ReactNode;
   if (data.runs.length > 0) {
@@ -290,7 +293,7 @@ function List({ data, page, rate }: { data: Runs; page: number; rate: (run: Run)
       </TableArea>
     );
   } else if (data.total > 0) {
-    body = <EmptyState title="This page is empty" action={<button type="button" className="btn btn-ghost btn-sm" onClick={() => turn(1)}>First page</button>}>Go back to newer runs.</EmptyState>;
+    body = <EmptyState title="This page is empty" action={<button type="button" className="btn btn-ghost btn-sm" aria-disabled={wait} onClick={() => turn(1)}>First page</button>}>Go back to newer runs.</EmptyState>;
   } else if (isFiltered(frame)) {
     body = <EmptyState title="No runs match these filters">Try a longer time range or clear the filters.</EmptyState>;
   } else {
@@ -301,11 +304,11 @@ function List({ data, page, rate }: { data: Runs; page: number; rate: (run: Run)
       {body}
       {data.total > 0 && (
         <div className="runs-pager" role="group" aria-label="Pages">
-          <button type="button" className="btn btn-ghost btn-sm" data-action="newer" disabled={page <= 1} onClick={() => turn(page - 1)}>Newer</button>
+          <button type="button" className="btn btn-ghost btn-sm" data-action="newer" disabled={page <= 1} aria-disabled={wait} onClick={() => turn(page - 1)}>Newer</button>
           <span className="muted tabular">
             {data.runs.length > 0 ? `${data.offset + 1}–${last} of ${totalOf(data)}${page > 1 ? `, up to ${fmtLocalTime(data.until)}` : ''}` : `0 of ${totalOf(data)}`}
           </span>
-          <button type="button" className="btn btn-ghost btn-sm" data-action="older" disabled={last >= data.total} onClick={() => turn(page + 1)}>Older</button>
+          <button type="button" className="btn btn-ghost btn-sm" data-action="older" disabled={last >= data.total} aria-disabled={wait} onClick={() => turn(page + 1)}>Older</button>
         </div>
       )}
     </>
@@ -344,7 +347,7 @@ function RunsPage({ loaded, failure }: PageProps<Answer>) {
       <div className="runs-list">
         {failure && <ErrorState message={failure.message || 'Failed to load runs'} retry={() => ui.refresh()} />}
         {!failure && !answer && <Skeleton rows={5} />}
-        {answer && <List data={answer.data} page={pageOf(loaded!.frame.state.params)} rate={(run) => setForm({ run, title: runTitle(run), data: answer.data })} />}
+        {answer && <List data={answer.data} from={loaded!.frame} rate={(run) => setForm({ run, title: runTitle(run), data: answer.data })} />}
       </div>
       <div>
         {form && (

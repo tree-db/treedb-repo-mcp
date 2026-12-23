@@ -56,6 +56,30 @@ test('without agent data a missing status is not called unregistered', async () 
   expect($('.runs-notes').textContent).toMatch(/Your access does not include agents/);
 });
 
+test('the page buttons wait for the list of a new filter, and not for that of another page', async () => {
+  const click = (name: string) => { button(name).click(); return ui.navigate.mock.lastCall?.[1].params.page; };
+  await show(answer([run('a')], { total: 120, offset: 50 }), { params: { page: '2', end: 'E' } });
+  const changes: Partial<Frame['state']>[] = [{ params: { client: 'x' } }, { params: {}, repo: 'org/new' }, { params: {}, window: '7d' }];
+  for (const change of changes) {
+    const before = t.frame.state;
+    api.get.mockReturnValueOnce(later().promise);
+    void page.refresh(at(change));
+    expect([click('Older'), click('Newer')]).toEqual([undefined, undefined]);
+    expect(button('Older').getAttribute('aria-disabled')).toBe('true');
+    await show(answer([run('a')], { total: 120, offset: 50 }), before);
+  }
+  api.get.mockReturnValueOnce(later().promise);
+  void page.refresh(at({ params: { page: '1' } }));
+  expect(click('Older')).toBe('3');
+
+  await show(answer([], { total: 120, offset: 200 }), { params: { page: '5', end: 'E' } });
+  ui.navigate.mockReset();
+  api.get.mockReturnValueOnce(later().promise);
+  void page.refresh(at({ params: {}, repo: 'org/new' }));
+  click('First page');
+  expect(ui.navigate).not.toHaveBeenCalled();
+});
+
 test('pages keep the end of the first one, and a filter goes back to page 1', async () => {
   await show(answer([run('a')], { total: 120, total_partial: true }));
   expect($('.runs-pager').textContent).toBe('Newer1–1 of 120+Older');
