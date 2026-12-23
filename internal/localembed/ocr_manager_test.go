@@ -4,12 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -56,7 +60,13 @@ func TestDefaultLightOnOCRSpecPinsAndCLIArgs(t *testing.T) {
 	assertHasPair("--mmproj", "/models/LightOnOCR-3-0.8B.mmproj-bf16.gguf")
 	assertHasPair("--reasoning-format", "none")
 	assertHasPair("--reasoning-budget", "0")
-	assertHasPair("-c", "8192")
+	// Every slot gets the full 8192 tokens of its own: a shared cache makes pages
+	// that are read at the same time fail with "Context size has been exceeded".
+	assertHasPair("-c", "32768")
+	assertHasPair("--parallel", "4")
+	if !slices.Contains(args, "--no-kv-unified") {
+		t.Fatalf("expected --no-kv-unified in args: %v", args)
+	}
 	assertHasPair("--host", "127.0.0.1")
 	assertHasPair("--port", "18080")
 
@@ -83,7 +93,7 @@ func TestDefaultLightOnOCRSpecPinsAndCLIArgs(t *testing.T) {
 	if !slices.Contains(embArgs, "--pooling") || !slices.Contains(embArgs, "last") {
 		t.Fatalf("embedding spec must contain --pooling last: %v", embArgs)
 	}
-	for _, unexpected := range []string{"--mmproj", "--reasoning-format", "--reasoning-budget"} {
+	for _, unexpected := range []string{"--mmproj", "--reasoning-format", "--reasoning-budget", "--parallel", "--no-kv-unified"} {
 		if slices.Contains(embArgs, unexpected) {
 			t.Fatalf("embedding spec must NOT contain %q: %v", unexpected, embArgs)
 		}
@@ -294,5 +304,79 @@ func TestManagerStatusReportsServerModeAndBackendWithoutWaking(t *testing.T) {
 	}
 	if byMode[ServerModeEmbedding].Preset != "qwen3-0.6b" {
 		t.Fatalf("expected embedding server_mode for qwen3-0.6b, got %+v", byMode)
+	}
+}
+
+// TestWithEndpointAdmitsParallelSlots checks that one server never gets more
+// requests at once than it has slots, and that a waiting caller can leave.
+func TestWithEndpointAdmitsParallelSlots(t *testing.T) {
+	mgr := NewManager()
+	spec := DefaultLightOnOCRSpec(t.TempDir())
+	spec.ParallelSlots = 2
+	// Stand in for a running child so that no process is needed.
+	inst := mgr.getOrCreate(spec)
+	inst.cmd, inst.baseURL = &exec.Cmd{}, "http://127.0.0.1:1"
+
+	started := make(chan struct{}, 6)
+	release := make(chan struct{})
+	var now, most atomic.Int32
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := mgr.WithEndpoint(context.Background(), spec, func(string) error {
+				n := now.Add(1)
+				for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+				}
+				started <- struct{}{}
+				<-release
+				now.Add(-1)
+				return nil
+			}); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	<-started
+	<-started
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := mgr.WithEndpoint(ctx, spec, func(string) error { return nil }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting caller got %v, want its own deadline", err)
+	}
+	// The start limit begins only once a slot is held: queueing is no failed start.
+	queued := spec
+	queued.StartTimeout = time.Millisecond
+	early := make(chan error, 1)
+	go func() {
+		early <- mgr.WithEndpoint(context.Background(), queued, func(string) error { return nil })
+	}()
+	select {
+	case err := <-early:
+		t.Fatalf("queued caller returned early: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	wg.Wait()
+	if err := <-early; err != nil {
+		t.Fatalf("queued caller: %v", err)
+	}
+	if most.Load() != 2 {
+		t.Fatalf("%d requests at once, want 2", most.Load())
+	}
+	inst.mu.Lock()
+	if inst.inFlight != 0 {
+		t.Errorf("%d requests still counted", inst.inFlight)
+	}
+	inst.idleTimer.Stop()
+	inst.cmd = nil
+	inst.mu.Unlock()
+
+	if one := (Spec{ServerMode: ServerModeChat, ParallelSlots: 1}); one.instanceKey() == (Spec{ServerMode: ServerModeChat, ParallelSlots: 2}).instanceKey() {
+		t.Error("servers with different slot counts share a key")
+	}
+	if (Spec{ParallelSlots: 3}).effectiveParallelSlots() != 0 {
+		t.Error("embedding servers must keep the server default")
 	}
 }

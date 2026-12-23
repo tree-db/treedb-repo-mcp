@@ -33,7 +33,7 @@ const (
 // parameter passing (no filename shell injection), and per-page timeouts.
 type HarnessPageOCR struct {
 	Command string        // shell command template; "{image}" is replaced with safely quoted "$1"
-	Timeout time.Duration // per-page timeout (default 60s)
+	Timeout time.Duration // per-page timeout (default DefaultOCRTimeout)
 }
 
 // Name returns the PageOCR backend identifier.

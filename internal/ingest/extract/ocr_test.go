@@ -60,10 +60,10 @@ func TestLlamaPageOCRRequestPayloadDecodeTimeoutAndLazyZeroWake(t *testing.T) {
 	var gotPath string
 	var mode atomic.Int32 // 0=ok string, 1=ok array content, 2=empty, 3=slow timeout, 4=finish_reason length
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		gotBody, _ = io.ReadAll(r.Body)
+		body, _ := io.ReadAll(r.Body)
 		switch mode.Load() {
 		case 0:
+			gotPath, gotBody = r.URL.Path, body
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"# Theorem 1\n\n$$E = mc^2$$\n\n| A | B |\n|---|---|\n| 1 | 2 |"}}]}`))
 		case 1:
@@ -106,6 +106,12 @@ func TestLlamaPageOCRRequestPayloadDecodeTimeoutAndLazyZeroWake(t *testing.T) {
 	if temp, ok := reqMap["temperature"].(float64); !ok || temp != 0 {
 		t.Fatalf("expected temperature=0, got %#v", reqMap["temperature"])
 	}
+	if n, ok := reqMap["max_tokens"].(float64); !ok || n != 4096 {
+		t.Fatalf("expected max_tokens=4096, got %#v", reqMap["max_tokens"])
+	}
+	if _, ok := reqMap["repeat_penalty"]; ok {
+		t.Fatalf("first request must not change sampling, got %#v", reqMap["repeat_penalty"])
+	}
 	msgs, ok := reqMap["messages"].([]any)
 	if !ok || len(msgs) != 1 {
 		t.Fatalf("expected 1 user message, got %#v", reqMap["messages"])
@@ -130,10 +136,10 @@ func TestLlamaPageOCRRequestPayloadDecodeTimeoutAndLazyZeroWake(t *testing.T) {
 		t.Fatalf("array content decode = %q, err=%v", gotArr, err)
 	}
 
-	// 4. Empty content fails closed with ErrOCRTransient.
+	// 4. A page that stays empty has nothing to read: no error, no text.
 	mode.Store(2)
-	if _, err := ocr.OCRPage(context.Background(), pngPath, 3); !errors.Is(err, extract.ErrOCRTransient) {
-		t.Fatalf("expected ErrOCRTransient on empty content, got %v", err)
+	if got, err := ocr.OCRPage(context.Background(), pngPath, 3); err != nil || got != "" {
+		t.Fatalf("empty page = %q, %v; want no text and no error", got, err)
 	}
 
 	// 5. Truncated completion (finish_reason=length) fails closed with ErrOCRTransient.
@@ -581,5 +587,137 @@ func TestLlamaPageOCRStripsEmptyThinkWrapper(t *testing.T) {
 	}
 	if got2 != nonEmpty {
 		t.Fatalf("OCRPage unicode non-empty think = %q, want %q", got2, nonEmpty)
+	}
+}
+
+// TestLlamaPageOCRRetries pins, for every kind of failure, how often a page is
+// requested and how the final error is classified.
+func TestLlamaPageOCRRetries(t *testing.T) {
+	pngPath := writeFakePNG(t, t.TempDir(), "page_1.png", "x")
+	const okBody = `{"choices":[{"finish_reason":"stop","message":{"content":"page text"}}]}`
+	const cutBody = `{"choices":[{"finish_reason":"length","message":{"content":"and and and"}}]}`
+	const emptyBody = `{"choices":[{"finish_reason":"stop","message":{"content":""}}]}`
+	const ctxFull = `{"error":{"code":500,"message":"Context size has been exceeded.","type":"server_error"}}`
+	type reply struct {
+		status int
+		body   string
+	}
+	drop := reply{status: -1} // close the connection without an answer
+	for _, tc := range []struct {
+		name     string
+		replies  []reply // the last one repeats
+		want     string
+		wantErr  error
+		requests int
+		altered  int // requests with changed sampling
+	}{
+		{"context full, then fine", []reply{{500, ctxFull}, {200, okBody}}, "page text", nil, 2, 0},
+		{"context full every time", []reply{{500, ctxFull}}, "", extract.ErrOCRTransient, 3, 0},
+		{"too many requests, then fine", []reply{{429, ""}, {429, ""}, {200, okBody}}, "page text", nil, 3, 0},
+		{"still loading", []reply{{503, "loading model"}}, "", extract.ErrOCRUnavailable, 3, 0},
+		{"connection dropped, then fine", []reply{drop, {200, okBody}}, "page text", nil, 2, 0},
+		{"connection always dropped", []reply{drop}, "", extract.ErrOCRUnavailable, 3, 0},
+		{"answer breaks off, then fine", []reply{{status: -2}, {200, okBody}}, "page text", nil, 2, 0},
+		{"bad request", []reply{{400, "bad image"}}, "", extract.ErrOCRPageFailed, 1, 0},
+		{"answer not understood", []reply{{200, `{"choices":[]}`}}, "", extract.ErrOCRPageFailed, 1, 0},
+		{"cut off, then fine", []reply{{200, cutBody}, {200, okBody}}, "page text", nil, 2, 1},
+		{"cut off twice", []reply{{200, cutBody}}, "", extract.ErrOCRPageFailed, 2, 1},
+		{"empty, then text", []reply{{200, emptyBody}, {200, okBody}}, "page text", nil, 2, 1},
+		{"empty twice", []reply{{200, emptyBody}}, "", nil, 2, 1},
+		{"every kind at once stays bounded", []reply{{500, ""}, {200, cutBody}, {500, ""}, {500, ""}}, "", extract.ErrOCRTransient, 4, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests, altered atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(body), `"repeat_penalty"`) {
+					altered.Add(1)
+				}
+				rep := tc.replies[min(int(requests.Add(1)), len(tc.replies))-1]
+				if rep.status == -2 {
+					w.Header().Set("Content-Length", "100")
+					_, _ = io.WriteString(w, "{")
+					return
+				}
+				if rep.status < 0 {
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err == nil {
+						_ = conn.Close()
+					}
+					return
+				}
+				w.WriteHeader(rep.status)
+				_, _ = io.WriteString(w, rep.body)
+			}))
+			defer srv.Close()
+			ocr := &extract.LlamaPageOCR{EndpointURL: srv.URL, Timeout: 5 * time.Second, RetryDelays: []time.Duration{0, 0}}
+			got, err := ocr.OCRPage(context.Background(), pngPath, 1)
+			if got != tc.want || (tc.wantErr == nil) != (err == nil) {
+				t.Fatalf("got %q, %v; want %q, %v", got, err, tc.want, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, extract.ErrOCRTransient) {
+					t.Fatalf("not reported as an OCR error: %v", err)
+				}
+				for _, kind := range []error{extract.ErrOCRPageFailed, extract.ErrOCRUnavailable} {
+					if errors.Is(err, kind) != (tc.wantErr == kind) {
+						t.Fatalf("wrong kind of error: %v, want %v", err, tc.wantErr)
+					}
+				}
+			}
+			if int(requests.Load()) != tc.requests || int(altered.Load()) != tc.altered {
+				t.Fatalf("%d requests (%d altered), want %d (%d)", requests.Load(), altered.Load(), tc.requests, tc.altered)
+			}
+		})
+	}
+}
+
+func TestLlamaPageOCRTimeoutCancelAndNoStart(t *testing.T) {
+	pngPath := writeFakePNG(t, t.TempDir(), "page_1.png", "x")
+	var requests, altered atomic.Int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if body, _ := io.ReadAll(r.Body); strings.Contains(string(body), `"repeat_penalty"`) {
+			altered.Add(1)
+		}
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	// A page that takes too long is tried once more with other sampling, because
+	// a model that repeats itself runs into the timeout first.
+	slow := &extract.LlamaPageOCR{EndpointURL: srv.URL, Timeout: 50 * time.Millisecond}
+	_, err := slow.OCRPage(context.Background(), pngPath, 1)
+	if !errors.Is(err, extract.ErrOCRTransient) || errors.Is(err, extract.ErrOCRPageFailed) || errors.Is(err, extract.ErrOCRUnavailable) ||
+		!errors.Is(err, context.DeadlineExceeded) || requests.Load() != 2 || altered.Load() != 1 {
+		t.Fatalf("timeout: %v after %d requests (%d altered)", err, requests.Load(), altered.Load())
+	}
+
+	// The caller's own cancellation is not a page failure, also between attempts.
+	ctx, cancel := context.WithCancel(context.Background())
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		time.AfterFunc(30*time.Millisecond, cancel)
+	}))
+	defer bad.Close()
+	waiting := &extract.LlamaPageOCR{EndpointURL: bad.URL, RetryDelays: []time.Duration{time.Hour}}
+	if _, err := waiting.OCRPage(ctx, pngPath, 1); !errors.Is(err, context.Canceled) || errors.Is(err, extract.ErrOCRTransient) {
+		t.Fatalf("cancel between attempts: %v", err)
+	}
+
+	// A server that cannot be started is a backend problem, not three starts.
+	t.Setenv("TREEDB_LLAMA_SERVER_BIN", filepath.Join(t.TempDir(), "missing"))
+	mgr := localembed.NewManager()
+	defer mgr.Shutdown()
+	noStart := &extract.LlamaPageOCR{Manager: mgr, RetryDelays: []time.Duration{time.Hour}}
+	noStart.Spec = localembed.DefaultLightOnOCRSpec(t.TempDir())
+	noStart.Spec.ArtifactFile = pngPath
+	noStart.Spec.ExpectedSHA256 = ""
+	noStart.Spec.MMProjFilename = pngPath
+	noStart.Spec.MMProjSHA256 = ""
+	if _, err := noStart.OCRPage(context.Background(), pngPath, 1); !errors.Is(err, extract.ErrOCRUnavailable) {
+		t.Fatalf("server that does not start: %v", err)
 	}
 }

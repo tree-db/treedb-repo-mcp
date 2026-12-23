@@ -34,8 +34,13 @@ const (
 	// providing >1,000 tokens of headroom above default 3000-rune chunks.
 	DefaultMaxEmbeddingContextTokens = 4096
 
-	// DefaultMaxChatContextTokens caps managed llama-server chat/vision context.
+	// DefaultMaxChatContextTokens caps the chat/vision context of one request
+	// (one llama-server slot when Spec.ParallelSlots is set).
 	DefaultMaxChatContextTokens = 8192
+
+	// maxChatParallelSlots bounds Spec.ParallelSlots: every slot reserves its
+	// own context memory.
+	maxChatParallelSlots = 8
 
 	// ServerModeEmbedding runs llama-server in embedding mode (--embedding --pooling).
 	ServerModeEmbedding = "embedding"
@@ -57,13 +62,21 @@ type Spec struct {
 	ExtraServerArgs []string // optional additional llama-server CLI arguments
 	Pooling         string   // "mean" (default) or "last" (embedding mode only)
 	ContextTokens   int
-	Dimensions      int
-	SendDimensions  bool
-	Normalize       bool
-	BatchSize       int
-	IdleTTL         time.Duration
-	CacheDir        string
-	UseGPU          *bool // nil => auto (true on darwin/arm64, false otherwise)
+	// ParallelSlots (chat mode only) gives the server this many slots, each
+	// with its own ContextTokens, and admits at most as many requests at once.
+	// Without it llama-server picks several slots that share one ContextTokens
+	// cache, so requests running side by side can exhaust each other's context.
+	ParallelSlots  int
+	Dimensions     int
+	SendDimensions bool
+	Normalize      bool
+	BatchSize      int
+	IdleTTL        time.Duration
+	// StartTimeout bounds one start including model downloads (0 = no limit).
+	// Waiting for a free slot is not part of it.
+	StartTimeout time.Duration
+	CacheDir     string
+	UseGPU       *bool // nil => auto (true on darwin/arm64, false otherwise)
 }
 
 func (s Spec) effectiveServerMode() string {
@@ -103,6 +116,15 @@ func (s Spec) effectiveContextTokens() int {
 	return ctxTokens
 }
 
+// effectiveParallelSlots returns the explicit slot count, or 0 when the server
+// default applies (always for embedding mode).
+func (s Spec) effectiveParallelSlots() int {
+	if !s.isChatMode() || s.ParallelSlots <= 0 {
+		return 0
+	}
+	return min(s.ParallelSlots, maxChatParallelSlots)
+}
+
 func (s Spec) effectiveBatchSize() int {
 	if s.BatchSize > 0 {
 		return s.BatchSize
@@ -132,8 +154,8 @@ func (s Spec) instanceKey() string {
 	if mode == ServerModeEmbedding && mmproj == "" && len(s.ExtraServerArgs) == 0 {
 		return base
 	}
-	return fmt.Sprintf("%s|mode=%s|mmproj=%s|args=%s",
-		base, mode, mmproj, strings.Join(s.ExtraServerArgs, "\x00"))
+	return fmt.Sprintf("%s|mode=%s|slots=%d|mmproj=%s|args=%s",
+		base, mode, s.effectiveParallelSlots(), mmproj, strings.Join(s.ExtraServerArgs, "\x00"))
 }
 
 // InstanceStatus reports the live runtime state of a managed llama-server child.
@@ -151,6 +173,8 @@ type InstanceStatus struct {
 type managedInstance struct {
 	key  string
 	spec Spec
+	// slots admits at most spec.ParallelSlots requests at once (nil = no limit).
+	slots chan struct{}
 
 	mu        sync.Mutex
 	cmd       *exec.Cmd
@@ -208,6 +232,9 @@ func (m *Manager) getOrCreate(spec Spec) *managedInstance {
 		key:  key,
 		spec: spec,
 	}
+	if n := spec.effectiveParallelSlots(); n > 0 {
+		inst.slots = make(chan struct{}, n)
+	}
 	inst.startCond = sync.NewCond(&inst.mu)
 	m.instances[key] = inst
 	return inst
@@ -229,13 +256,27 @@ func (m *Manager) Warmup(ctx context.Context, spec Spec) (InstanceStatus, error)
 
 // WithEndpoint lazily starts or wakes the managed llama-server for spec,
 // holds an in-flight lease while invoking fn(baseURL), and resets the idle
-// auto-sleep timer once fn completes.
+// auto-sleep timer once fn completes. With Spec.ParallelSlots set it first waits
+// for a free slot, so time spent queueing is never part of fn.
 func (m *Manager) WithEndpoint(ctx context.Context, spec Spec, fn func(baseURL string) error) error {
 	if fn == nil {
 		return nil
 	}
 	inst := m.getOrCreate(spec)
-	baseURL, err := m.acquireForRequest(ctx, inst)
+	if inst.slots != nil {
+		select {
+		case inst.slots <- struct{}{}:
+			defer func() { <-inst.slots }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	startCtx, cancel := ctx, context.CancelFunc(func() {})
+	if spec.StartTimeout > 0 {
+		startCtx, cancel = context.WithTimeout(ctx, spec.StartTimeout)
+	}
+	baseURL, err := m.acquireForRequest(startCtx, inst)
+	cancel()
 	if err != nil {
 		return err
 	}
@@ -476,8 +517,16 @@ func buildLlamaServerArgs(modelPath, mmprojPath string, port int, spec Spec) []s
 		if strings.TrimSpace(mmprojPath) != "" {
 			args = append(args, "--mmproj", mmprojPath)
 		}
+		if slots := spec.effectiveParallelSlots(); slots > 0 {
+			args = append(args,
+				"-c", strconv.Itoa(ctxTokens*slots),
+				"--parallel", strconv.Itoa(slots),
+				"--no-kv-unified",
+			)
+		} else {
+			args = append(args, "-c", strconv.Itoa(ctxTokens))
+		}
 		args = append(args,
-			"-c", strconv.Itoa(ctxTokens),
 			"--host", "127.0.0.1",
 			"--port", strconv.Itoa(port),
 		)

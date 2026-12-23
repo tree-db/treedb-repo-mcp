@@ -27,7 +27,16 @@ const (
 
 	defaultLlamaOCRMaxRespBytes     = 16 << 20         // 16 MiB
 	defaultLlamaOCRProvisionTimeout = 30 * time.Minute // bounded one-time download/boot deadline
+
+	// llamaOCRMaxTokens bounds the output of one page. A dense page needs about
+	// 2,500 tokens; a model that never stops is cut off here instead of running
+	// until its context is full.
+	llamaOCRMaxTokens = 4096
 )
+
+// llamaOCRRetryDelays are the waits before the second and third attempt at one
+// page after a server or connection error.
+var llamaOCRRetryDelays = []time.Duration{500 * time.Millisecond, 2 * time.Second}
 
 // LlamaPageOCR implements PageOCR by calling loopback POST /v1/chat/completions
 // on a managed LightOnOCR-3-0.8B llama-server instance (or an injected test
@@ -39,8 +48,9 @@ type LlamaPageOCR struct {
 	EndpointURL string              // optional explicit base URL (e.g. httptest.Server)
 	Manager     *localembed.Manager // optional manager override (defaults to DefaultManager lazily)
 	Spec        localembed.Spec     // optional spec override (defaults to DefaultLightOnOCRSpec)
-	Timeout     time.Duration       // per-page inference timeout (default 60s)
+	Timeout     time.Duration       // timeout of one request (default DefaultOCRTimeout)
 	HTTPClient  *http.Client        // optional HTTP client override
+	RetryDelays []time.Duration     // optional waits between attempts (default 0.5s, 2s)
 	Prompt      string              // optional prompt override (default LightOnOCRVerbatimPrompt)
 }
 
@@ -112,8 +122,42 @@ func (o *LlamaPageOCR) effectiveHTTPClient() *http.Client {
 	return http.DefaultClient
 }
 
-// OCRPage reads imagePath (PNG), encodes it as a base64 data URL, and invokes
-// POST /v1/chat/completions with temperature=0 and the verbatim prompt.
+func (o *LlamaPageOCR) effectiveRetryDelays() []time.Duration {
+	if o != nil && o.RetryDelays != nil {
+		return o.RetryDelays
+	}
+	return llamaOCRRetryDelays
+}
+
+// llamaOCROutcome says what one failed request means for the page.
+type llamaOCROutcome int
+
+const (
+	llamaOCRPageFault   llamaOCROutcome = iota // this page cannot be read; asking again changes nothing
+	llamaOCRTimeout                            // no answer in time; the model may be repeating itself
+	llamaOCRServerError                        // the server answered with an error that may pass
+	llamaOCRNoServer                           // the server did not answer; may pass (restart, loading)
+	llamaOCRNoStart                            // the server could not be started; do not start it again for this page
+	llamaOCRCutOff                             // output hit the token limit; other sampling may help
+	llamaOCREmpty                              // no text; other sampling may help
+)
+
+type llamaOCRError struct {
+	outcome llamaOCROutcome
+	err     error
+}
+
+func (e *llamaOCRError) Error() string { return e.err.Error() }
+func (e *llamaOCRError) Unwrap() error { return e.err }
+
+// OCRPage reads imagePath (PNG) and transcribes it through POST
+// /v1/chat/completions. Server and connection errors are retried after
+// RetryDelays; a late, cut-off or empty transcription is retried once with
+// slightly different sampling, because the first request is deterministic. A page
+// that is empty both times has nothing to read and returns "". Failures wrap
+// ErrOCRTransient, plus ErrOCRPageFailed if asking later cannot help, or
+// ErrOCRUnavailable if the backend is down; cancellation of ctx is returned as it
+// is.
 func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum int) (string, error) {
 	if o == nil {
 		return "", fmt.Errorf("%w: nil LlamaPageOCR", ErrOCRTransient)
@@ -124,25 +168,89 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	pageErr := func(kind error, err error) error {
+		return fmt.Errorf("%w: page %d: %w: %w", ErrOCRTransient, pageNum, kind, err)
+	}
+	mayWorkLater := func(err error) error {
+		return fmt.Errorf("%w: page %d: %w", ErrOCRTransient, pageNum, err)
+	}
 	imgPath := strings.TrimSpace(imagePath)
 	if imgPath == "" {
-		return "", fmt.Errorf("%w: page %d: empty image path", ErrOCRTransient, pageNum)
+		return "", pageErr(ErrOCRPageFailed, errors.New("empty image path"))
 	}
 	rawPNG, err := readBoundedOCRImage(imgPath)
 	if err != nil {
-		return "", fmt.Errorf("%w: page %d: %v", ErrOCRTransient, pageNum, err)
-	}
-
-	spec := o.effectiveSpec()
-	modelName := strings.TrimSpace(spec.Model)
-	if modelName == "" {
-		modelName = localembed.LightOnOCR3Model
+		return "", pageErr(ErrOCRPageFailed, err)
 	}
 	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(rawPNG)
 
+	delays := o.effectiveRetryDelays()
+	altered := false
+	for retries := 0; ; {
+		reqBody, err := o.encodeRequest(dataURL, altered)
+		if err != nil {
+			return "", pageErr(ErrOCRPageFailed, fmt.Errorf("encode chat request: %w", err))
+		}
+		text, err := o.requestPage(ctx, reqBody)
+		if err == nil {
+			return text, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		outcome := llamaOCRPageFault
+		var oe *llamaOCRError
+		if errors.As(err, &oe) {
+			outcome = oe.outcome
+		}
+		switch outcome {
+		case llamaOCRCutOff, llamaOCREmpty, llamaOCRTimeout:
+			if !altered {
+				altered = true
+				continue
+			}
+			switch outcome {
+			case llamaOCREmpty:
+				return "", nil
+			case llamaOCRTimeout:
+				return "", mayWorkLater(err)
+			}
+			return "", pageErr(ErrOCRPageFailed, err)
+		case llamaOCRServerError, llamaOCRNoServer:
+			if retries < len(delays) {
+				timer := time.NewTimer(delays[retries])
+				retries++
+				select {
+				case <-timer.C:
+					continue
+				case <-ctx.Done():
+					timer.Stop()
+					return "", ctx.Err()
+				}
+			}
+			if outcome == llamaOCRNoServer {
+				return "", pageErr(ErrOCRUnavailable, err)
+			}
+			return "", mayWorkLater(err)
+		case llamaOCRNoStart:
+			return "", pageErr(ErrOCRUnavailable, err)
+		default:
+			return "", pageErr(ErrOCRPageFailed, err)
+		}
+	}
+}
+
+// encodeRequest builds the chat request. The normal request is deterministic;
+// altered adds a little randomness and a repetition penalty.
+func (o *LlamaPageOCR) encodeRequest(dataURL string, altered bool) ([]byte, error) {
+	modelName := strings.TrimSpace(o.effectiveSpec().Model)
+	if modelName == "" {
+		modelName = localembed.LightOnOCR3Model
+	}
 	payload := map[string]any{
 		"model":       modelName,
 		"temperature": 0,
+		"max_tokens":  llamaOCRMaxTokens,
 		"messages": []map[string]any{
 			{
 				"role": "user",
@@ -161,88 +269,97 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 			},
 		},
 	}
-	reqBody, err := jsoncodec.Marshal(payload)
-	if err != nil {
-		return "", fmt.Errorf("%w: page %d: encode chat request: %v", ErrOCRTransient, pageNum, err)
+	if altered {
+		payload["temperature"] = 0.2
+		payload["repeat_penalty"] = 1.1
 	}
+	return jsoncodec.Marshal(payload)
+}
 
-	var text string
-	callEndpoint := func(baseURL string) error {
-		endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-		if !strings.HasSuffix(endpoint, "/v1/chat/completions") {
-			endpoint += "/v1/chat/completions"
-		}
-		// Enforce per-page inference timeout strictly around the loopback HTTP
-		// request so one-time lazy model downloads and llama-server boot are
-		// governed by the parent context rather than a 60s per-page timeout.
-		reqCtx, cancel := context.WithTimeout(ctx, o.effectiveTimeout())
-		defer cancel()
-
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
-		if err != nil {
-			return fmt.Errorf("%w: page %d: build request: %v", ErrOCRTransient, pageNum, err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err := o.effectiveHTTPClient().Do(req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return fmt.Errorf("%w: page %d: POST %s: %v", ErrOCRTransient, pageNum, endpoint, err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-			return fmt.Errorf("%w: page %d: HTTP %d from /v1/chat/completions: %s", ErrOCRTransient, pageNum, resp.StatusCode, strings.TrimSpace(string(errBody)))
-		}
-		rawResp, err := io.ReadAll(io.LimitReader(resp.Body, defaultLlamaOCRMaxRespBytes+1))
-		if err != nil {
-			return fmt.Errorf("%w: page %d: read response: %v", ErrOCRTransient, pageNum, err)
-		}
-		if len(rawResp) > defaultLlamaOCRMaxRespBytes {
-			return fmt.Errorf("%w: page %d: /v1/chat/completions response exceeded %d-byte limit", ErrOCRTransient, pageNum, defaultLlamaOCRMaxRespBytes)
-		}
-		respRaw := bytes.TrimSpace(rawResp)
-		decoded, finishReason, decErr := decodeChatCompletionContent(respRaw)
-		if decErr != nil {
-			return fmt.Errorf("%w: page %d: decode response: %v", ErrOCRTransient, pageNum, decErr)
-		}
-		if strings.EqualFold(strings.TrimSpace(finishReason), "length") {
-			return fmt.Errorf("%w: page %d: truncated OCR completion (finish_reason=length)", ErrOCRTransient, pageNum)
-		}
-		decoded = strings.TrimSpace(stripEmptyThinkWrapper(decoded))
-		if decoded == "" {
-			return fmt.Errorf("%w: page %d: empty transcription from /v1/chat/completions", ErrOCRTransient, pageNum)
-		}
-		text = decoded
-		return nil
-	}
-
+// requestPage makes one attempt, starting the managed server if needed.
+func (o *LlamaPageOCR) requestPage(ctx context.Context, reqBody []byte) (string, error) {
 	if ep := strings.TrimSpace(o.EndpointURL); ep != "" {
-		if err := callEndpoint(ep); err != nil {
-			return "", err
-		}
-		return text, nil
+		return o.postPage(ctx, ep, reqBody)
 	}
-
 	mgr := o.Manager
 	if mgr == nil {
 		mgr = localembed.DefaultManager()
 	}
-	provCtx, provCancel := context.WithTimeout(ctx, defaultLlamaOCRProvisionTimeout)
-	defer provCancel()
-	if err := mgr.WithEndpoint(provCtx, spec, callEndpoint); err != nil {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		if errors.Is(err, ErrOCRTransient) {
-			return "", err
-		}
-		return "", fmt.Errorf("%w: page %d: %v", ErrOCRTransient, pageNum, err)
+	spec := o.effectiveSpec()
+	spec.StartTimeout = defaultLlamaOCRProvisionTimeout
+	var text string
+	reached := false
+	err := mgr.WithEndpoint(ctx, spec, func(baseURL string) error {
+		reached = true
+		var postErr error
+		text, postErr = o.postPage(ctx, baseURL, reqBody)
+		return postErr
+	})
+	if err != nil && !reached {
+		return "", &llamaOCRError{llamaOCRNoStart, err}
 	}
-	return text, nil
+	return text, err
+}
+
+// postPage sends one request to a running server.
+func (o *LlamaPageOCR) postPage(ctx context.Context, baseURL string, reqBody []byte) (string, error) {
+	endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if !strings.HasSuffix(endpoint, "/v1/chat/completions") {
+		endpoint += "/v1/chat/completions"
+	}
+	// The per-page timeout covers only this request. One-time model downloads,
+	// server start and waiting for a free slot are governed by the parent context.
+	reqCtx, cancel := context.WithTimeout(ctx, o.effectiveTimeout())
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
+	if err != nil {
+		return "", &llamaOCRError{llamaOCRPageFault, fmt.Errorf("build request: %w", err)}
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	connErr := func(what string, err error) error {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+			return &llamaOCRError{llamaOCRTimeout, fmt.Errorf("%s: no answer within %s: %w", what, o.effectiveTimeout(), context.DeadlineExceeded)}
+		}
+		return &llamaOCRError{llamaOCRNoServer, fmt.Errorf("%s: %w", what, err)}
+	}
+	resp, err := o.effectiveHTTPClient().Do(req)
+	if err != nil {
+		return "", connErr("POST "+endpoint, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		outcome := llamaOCRPageFault
+		switch {
+		case resp.StatusCode == http.StatusServiceUnavailable:
+			outcome = llamaOCRNoServer
+		case resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests:
+			outcome = llamaOCRServerError
+		}
+		return "", &llamaOCRError{outcome, fmt.Errorf("HTTP %d from /v1/chat/completions: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))}
+	}
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, defaultLlamaOCRMaxRespBytes+1))
+	if err != nil {
+		return "", connErr("read response", err)
+	}
+	if len(rawResp) > defaultLlamaOCRMaxRespBytes {
+		return "", &llamaOCRError{llamaOCRPageFault, fmt.Errorf("/v1/chat/completions response exceeded %d-byte limit", defaultLlamaOCRMaxRespBytes)}
+	}
+	decoded, finishReason, err := decodeChatCompletionContent(bytes.TrimSpace(rawResp))
+	if err != nil {
+		return "", &llamaOCRError{llamaOCRPageFault, fmt.Errorf("decode response: %w", err)}
+	}
+	if strings.EqualFold(strings.TrimSpace(finishReason), "length") {
+		return "", &llamaOCRError{llamaOCRCutOff, errors.New("truncated OCR completion (finish_reason=length)")}
+	}
+	decoded = strings.TrimSpace(stripEmptyThinkWrapper(decoded))
+	if decoded == "" {
+		return "", &llamaOCRError{llamaOCREmpty, errors.New("empty transcription from /v1/chat/completions")}
+	}
+	return decoded, nil
 }
 
 // stripEmptyThinkWrapper removes a leading empty <think>...</think> block that
