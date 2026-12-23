@@ -694,6 +694,19 @@ test('the GitHub name of a project is put in when it comes later, and never that
   expect(valueOf('#triggerReviewRepo')).toBe('short');
 });
 
+test('a list that could not be read, or is not waited for, does not take the GitHub names away', async () => {
+  await show(listOf({ ...repo('short'), github_repo: 'org/full' }));
+  api.get.mockImplementationOnce((_path: string, { signal }: any) => new Promise((_, reject) => { signal.addEventListener('abort', () => reject(new Error('stopped'))); }));
+  void page.refresh(at({ window: '30d' }));
+  await show({ items: [] }, { ...REVIEWS, repo: 'short' });
+  await tick();
+  await show({ items: [] });
+  expect(paths().at(-1)).toBe('/api/auto-reviews?limit=50&repo=org%2Ffull');
+  await show(failure(500, 'gone'), { subview: 'list', window: '24h' });
+  await show({ items: [] }, REVIEWS);
+  expect([paths().at(-1), valueOf('#triggerReviewRepo')]).toEqual(['/api/auto-reviews?limit=50&repo=org%2Ffull', 'org/full']);
+});
+
 test('the forms of the list stay when the projects cannot be read', async () => {
   api.get.mockReturnValueOnce(new Promise(() => {}));
   void page.refresh(at({ overview: { allow_repo_admin: false } }));

@@ -70,7 +70,8 @@ async function load(frame: Frame, loading: Loading<Answers>): Promise<Answers> {
   ), formatApiErr);
   const answers: Answers = { ...loading.shown?.data, [tab]: part }; // the storage can have changed meanwhile
   if (fresh && answers.storage?.data) answers.storage = { ...answers.storage, data: { ...answers.storage.data, schema: fresh } };
-  lists = [answers.list?.data?.repos, (answers.storage?.data?.dash as Repos | undefined)?.repos];
+  // What could not be read, or was stopped, says nothing about the names.
+  lists = [answers.list?.data?.repos || lists[0], (answers.storage?.data?.dash as Repos | undefined)?.repos || lists[1]];
   return answers;
 }
 
