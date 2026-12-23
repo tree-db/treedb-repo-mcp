@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
@@ -97,4 +99,33 @@ func TestDocRetryLoop(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("loop does not stop")
 	}
+}
+
+// TestDocRetryAfterRestart: a time stored by an earlier process is enough.
+func TestDocRetryAfterRestart(t *testing.T) {
+	d, _ := newReopenTestDaemon(t, true)
+	d.docRetryMinDelay = 10 * time.Millisecond
+	raw, err := jsoncodec.Marshal(ingest.RepoFileMeta{Path: "a.pdf", RetryKey: "k", RetryAttempts: 1, RetryAt: 1_800_000_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := doccodec.UpsertJSON(d.Store().RepoFilesMeta, []byte(store.EncodeParentID("a.pdf")), raw); err != nil {
+		t.Fatal(err)
+	}
+	d.nowFn = func() time.Time { return time.Unix(1_800_000_000, 0) }
+	synced := make(chan struct{}, 10)
+	d.syncRepoFn = func(context.Context, *store.Store, ingest.RepoSyncOptions) (ingest.RepoSyncStats, error) {
+		synced <- struct{}{}
+		return ingest.RepoSyncStats{}, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); d.runDocRetryLoop(ctx) }()
+	select {
+	case <-synced:
+	case <-time.After(10 * time.Second):
+		t.Error("the stored retry is forgotten after a restart")
+	}
+	cancel()
+	<-done
 }

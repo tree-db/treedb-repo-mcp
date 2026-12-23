@@ -67,4 +67,13 @@ esac
 			}
 		}
 	}
+
+	// Without --sync, pack uses the store that the sync above left behind.
+	err := runPackWithWriters(context.Background(), []string{"--dir", corpus, "--data-dir", filepath.Join(tmp, "data-sync"), "--out", out("stored")}, io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "1 PDF files could not be read") {
+		t.Fatalf("pack without a sync: %v", err)
+	}
+	if made, _ := filepath.Glob(filepath.Join(out("stored"), "*")); len(made) != 0 {
+		t.Fatalf("pack without a sync published %v", made)
+	}
 }

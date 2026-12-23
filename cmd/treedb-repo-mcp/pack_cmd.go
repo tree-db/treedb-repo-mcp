@@ -206,6 +206,10 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 		if err != nil {
 			return err
 		}
+		if err := ingest.IncompletePDFs(st); err != nil {
+			_ = st.Close()
+			return err
+		}
 		if *doCheckpoint {
 			if err := st.PreparePortableSnapshot(ctx); err != nil {
 				_ = st.Close()

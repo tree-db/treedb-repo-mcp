@@ -526,7 +526,7 @@ func runSelectiveOCR(
 	pageErrs = make([]error, len(targetPageNums))
 	perPageTimeout := opts.EffectiveOCRTimeout()
 	maxWorkers := opts.EffectiveOCRConcurrency()
-	limit := &ocrDocumentLimit{}
+	limit := &ocrDocumentLimit{workers: maxWorkers}
 
 	// Process in 32-page windows so at most one window of rendered PNGs resides
 	// on disk at a time instead of materializing up to 200 PNGs up front.
@@ -603,7 +603,10 @@ func runSelectiveOCRBatch(
 ) error {
 	batchDir, err := os.MkdirTemp("", "treedb-pdf-ocr-*")
 	if err != nil {
-		return fmt.Errorf("%w: create ocr render temp dir: %v", ErrOCRTransient, err)
+		for i, pageNum := range batchPages {
+			batchErrs[i] = fmt.Errorf("%w: page %d: create ocr render temp dir: %v", ErrOCRTransient, pageNum, err)
+		}
+		return ctx.Err()
 	}
 	defer os.RemoveAll(batchDir)
 
@@ -617,6 +620,35 @@ func runSelectiveOCRBatch(
 	// Only the recursion guard stops the other pages: it is a wrong setup.
 	workCtx, cancelWork := context.WithCancel(ctx)
 	defer cancelWork()
+
+	readPage := func(i int) {
+		pageNum := batchPages[i]
+		if batchErrs[i] = limit.skip(pageNum); batchErrs[i] != nil {
+			return
+		}
+		pngPath := strings.TrimSpace(rendered[pageNum])
+		if pngPath == "" {
+			cause := renderErr
+			if cause == nil {
+				cause = errors.New("missing rendered PNG")
+			}
+			batchErrs[i] = fmt.Errorf("%w: page %d: render page for ocr: %v", ErrOCRTransient, pageNum, cause)
+			return
+		}
+		text, pageErr := invokePageOCRSafe(workCtx, ocr, pngPath, pageNum, perPageTimeout)
+		limit.note(pageErr)
+		if pageErr != nil {
+			if !errors.Is(pageErr, ErrOCRTransient) {
+				pageErr = fmt.Errorf("%w: page %d: %w", ErrOCRTransient, pageNum, pageErr)
+			}
+			batchErrs[i] = pageErr
+			if errors.Is(pageErr, ErrOCRRecursionGuard) {
+				cancelWork()
+			}
+			return
+		}
+		batchResults[i] = text
+	}
 
 	jobs := make(chan int, len(batchPages))
 	for i := range batchPages {
@@ -633,36 +665,21 @@ func runSelectiveOCRBatch(
 				if workCtx.Err() != nil {
 					return
 				}
-				pageNum := batchPages[i]
-				if batchErrs[i] = limit.skip(pageNum); batchErrs[i] != nil {
-					continue
-				}
-				pngPath := strings.TrimSpace(rendered[pageNum])
-				if pngPath == "" {
-					cause := renderErr
-					if cause == nil {
-						cause = errors.New("missing rendered PNG")
-					}
-					batchErrs[i] = fmt.Errorf("%w: page %d: render page for ocr: %v", ErrOCRTransient, pageNum, cause)
-					continue
-				}
-				text, pageErr := invokePageOCRSafe(workCtx, ocr, pngPath, pageNum, perPageTimeout)
-				limit.note(pageErr)
-				if pageErr != nil {
-					if !errors.Is(pageErr, ErrOCRTransient) {
-						pageErr = fmt.Errorf("%w: page %d: %w", ErrOCRTransient, pageNum, pageErr)
-					}
-					batchErrs[i] = pageErr
-					if errors.Is(pageErr, ErrOCRRecursionGuard) {
-						cancelWork()
-					}
-					continue
-				}
-				batchResults[i] = text
+				readPage(i)
 			}
 		}()
 	}
 	wg.Wait()
+
+	// One page that crashes the backend takes the pages beside it down. Asked
+	// again one at a time, only that page fails.
+	if workers > 1 {
+		for i := range batchPages {
+			if workCtx.Err() == nil && errors.Is(batchErrs[i], errOCRConnectionLost) {
+				readPage(i)
+			}
+		}
+	}
 
 	for _, pageErr := range batchErrs {
 		if errors.Is(pageErr, ErrOCRRecursionGuard) {

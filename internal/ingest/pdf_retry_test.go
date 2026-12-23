@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest/extract"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
@@ -317,4 +319,94 @@ func TestPDFRetryWithEmbeddingBackfill(t *testing.T) {
 	f.now = f.now.Add(10 * time.Minute)
 	f.wantRetryIn("due", f.sync("due", 1), 0)
 	f.wantFound("due", "wordcomplete", true)
+}
+
+// TestPDFDeferredKeepsCallGraph: a new file that waits must not make the store
+// look as if its code had not been analysed.
+func TestPDFDeferredKeepsCallGraph(t *testing.T) {
+	f := newPDFFolder(t, nil)
+	if err := os.WriteFile(filepath.Join(f.dir, "a.go"), []byte("package a\n\nfunc Callee() {}\n\nfunc Caller() { Callee() }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.write("scan.pdf", "scan", pdfNothingRead(pdfOutage))
+	if s := f.sync("first", 1); s.FilesDeferred != 1 {
+		t.Fatalf("first: %+v", s)
+	}
+	if !f.st.HasNativeCodeGraph() {
+		t.Fatal("the call graph is not used while a PDF waits")
+	}
+}
+
+// TestPDFDueButNotReadable: a waiting file whose new content still cannot be read
+// for another reason stays reported.
+func TestPDFDueButNotReadable(t *testing.T) {
+	f := newPDFFolder(t, nil)
+	f.write("a.pdf", "a", pdfText("wordgood", 5, 0))
+	f.sync("first", 1)
+	f.write("a.pdf", "b", pdfNothingRead())
+	f.sync("new content unreadable", 1)
+	f.now = f.now.Add(10 * time.Minute)
+	f.read["b"] = func() (*extract.ExtractedDoc, error) { return nil, extract.ErrExtractorUnavailable }
+	if s := f.sync("no extractor", 1); s.FilesDeferred != 1 || s.IncompleteError() == nil || ingest.IncompletePDFs(f.st) == nil {
+		t.Fatalf("no extractor: %+v", s)
+	}
+	f.wantFound("no extractor", "wordgood", true)
+}
+
+// TestPDFIncompleteReadKeepsCitations: renewing the citations of a finished file
+// needs the whole text.
+func TestPDFIncompleteReadKeepsCitations(t *testing.T) {
+	f := newPDFFolder(t, nil)
+	cited := "wordgood, see arXiv:1706.03762"
+	f.write("a.pdf", "a", pdfText(cited, 5, 0))
+	f.sync("first", 1)
+	id := []byte(store.EncodeParentID("a.pdf"))
+	meta := func() ingest.RepoFileMeta {
+		t.Helper()
+		var m ingest.RepoFileMeta
+		raw, err := doccodec.GetJSON(f.st.RepoFilesMeta, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ingest.DecodeRepoFileMeta(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	wantEdge := func(step string) {
+		t.Helper()
+		if ids, err := f.st.DocEdges.FindByIndexValue("source_path", "a.pdf"); err != nil || len(ids) != 1 {
+			t.Fatalf("%s: %d citations, %v", step, len(ids), err)
+		}
+	}
+	wantEdge("first")
+	old := meta()
+	old.DocCitationsVersion = "older"
+	raw, err := jsoncodec.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := doccodec.UpsertJSON(f.st.RepoFilesMeta, id, raw); err != nil {
+		t.Fatal(err)
+	}
+
+	f.read["a"] = pdfText("wordworse", 3, 2)
+	for i, wait := range []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour, 6 * time.Hour, 6 * time.Hour} {
+		step := fmt.Sprintf("incomplete %d", i+1)
+		s := f.sync(step, 1)
+		f.wantRetryIn(step, s, wait)
+		wantEdge(step)
+		if s.OCRPagesFailed != 2 || meta().DocCitationsVersion != "older" {
+			t.Fatalf("%s: %+v, citations %q", step, s, meta().DocCitationsVersion)
+		}
+		f.sync(step+", not due", 0)
+		f.now = f.now.Add(wait)
+	}
+	f.read["a"] = pdfText(cited, 5, 0)
+	f.wantRetryIn("complete", f.sync("complete", 1), 0)
+	wantEdge("complete")
+	if v := meta().DocCitationsVersion; v != ingest.DocCitationsVersion {
+		t.Fatalf("complete: citations %q", v)
+	}
+	f.sync("finished", 0)
 }

@@ -167,6 +167,22 @@ func NextPDFRetry(st *store.Store) (int64, error) {
 	return nextRetryAt(metas), nil
 }
 
+// IncompletePDFs reports the same as RepoSyncStats.IncompleteError for a store
+// that is used without a sync.
+func IncompletePDFs(st *store.Store) error {
+	metas, err := loadAllRepoFileMeta(st)
+	if err != nil {
+		return err
+	}
+	var stats RepoSyncStats
+	for _, m := range metas {
+		if m.RetryDeferred {
+			stats.FilesDeferred++
+		}
+	}
+	return stats.IncompleteError()
+}
+
 // IncompleteError reports PDFs whose present content is not indexed, for callers
 // whose result must be complete. It is nil if there are none.
 func (s RepoSyncStats) IncompleteError() error {

@@ -30,6 +30,8 @@ const (
 	defaultLlamaOCRMaxRespBytes     = 16 << 20         // 16 MiB
 	defaultLlamaOCRProvisionTimeout = 30 * time.Minute // bounded one-time download/boot deadline
 
+	llamaOCRHealthTimeout = 10 * time.Second
+
 	// llamaOCRMaxTokens bounds the output of one page. A dense page needs about
 	// 2,500 tokens; a model that never stops is cut off here instead of running
 	// until its context is full.
@@ -281,6 +283,45 @@ func isBlankPNG(raw []byte) bool {
 	return other <= b.Dx()*b.Dy()/40000
 }
 
+// CheckBackend starts the managed server if needed and asks for its health.
+func (o *LlamaPageOCR) CheckBackend(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, defaultLlamaOCRProvisionTimeout)
+	defer cancel()
+	return o.withEndpoint(ctx, func(baseURL string) error {
+		ctx, cancel := context.WithTimeout(ctx, llamaOCRHealthTimeout)
+		defer cancel()
+		base := strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(baseURL), "/"), "/v1/chat/completions")
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := o.effectiveHTTPClient().Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		// Any other server that answers is up, whether or not it has this path.
+		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
+			return fmt.Errorf("HTTP %d from /health", resp.StatusCode)
+		}
+		return nil
+	})
+}
+
+// withEndpoint calls fn with the fixed endpoint or with the managed server.
+func (o *LlamaPageOCR) withEndpoint(ctx context.Context, fn func(baseURL string) error) error {
+	if ep := strings.TrimSpace(o.EndpointURL); ep != "" {
+		return fn(ep)
+	}
+	mgr := o.Manager
+	if mgr == nil {
+		mgr = localembed.DefaultManager()
+	}
+	spec := o.effectiveSpec()
+	spec.StartTimeout = defaultLlamaOCRProvisionTimeout
+	return mgr.WithEndpoint(ctx, spec, fn)
+}
+
 // encodeRequest builds the chat request. The normal request is deterministic;
 // altered adds a little randomness and a repetition penalty.
 func (o *LlamaPageOCR) encodeRequest(dataURL string, altered bool) ([]byte, error) {
@@ -319,18 +360,9 @@ func (o *LlamaPageOCR) encodeRequest(dataURL string, altered bool) ([]byte, erro
 
 // requestPage makes one attempt, starting the managed server if needed.
 func (o *LlamaPageOCR) requestPage(ctx context.Context, reqBody []byte) (string, error) {
-	if ep := strings.TrimSpace(o.EndpointURL); ep != "" {
-		return o.postPage(ctx, ep, reqBody)
-	}
-	mgr := o.Manager
-	if mgr == nil {
-		mgr = localembed.DefaultManager()
-	}
-	spec := o.effectiveSpec()
-	spec.StartTimeout = defaultLlamaOCRProvisionTimeout
 	var text string
 	reached := false
-	err := mgr.WithEndpoint(ctx, spec, func(baseURL string) error {
+	err := o.withEndpoint(ctx, func(baseURL string) error {
 		reached = true
 		var postErr error
 		text, postErr = o.postPage(ctx, baseURL, reqBody)

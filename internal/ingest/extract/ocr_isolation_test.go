@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -157,5 +160,97 @@ func TestHarnessPageOCRErrorKinds(t *testing.T) {
 			tc.usual && !strings.Contains(err.Error(), "harness failed") {
 			t.Errorf("%s: %v", tc.name, err)
 		}
+	}
+}
+
+// checkedOCR is a backend that can be asked whether it works.
+type checkedOCR struct {
+	scriptedOCR
+	down atomic.Bool
+}
+
+func (o *checkedOCR) CheckBackend(context.Context) error {
+	if o.down.Load() {
+		return errors.New("still down")
+	}
+	return nil
+}
+
+// TestOCRPageThatCrashesTheBackend: page 3 always takes the server down, and with
+// it the pages that run at the same time.
+func TestOCRPageThatCrashesTheBackend(t *testing.T) {
+	tmp := t.TempDir()
+	pdf := writeDummyPDF(t, tmp, "ten.pdf")
+	ext := &extract.LiteParseExtractor{BinPath: writeFakeTenPageLit(t, tmp, []int{1, 2, 3, 4, 5, 6}, filepath.Join(tmp, "shots")), DisableAutoDownload: true, SkipPATH: true}
+	lost := fmt.Errorf("%w: %w: connection reset", extract.ErrOCRTransient, extract.ErrOCRUnavailable)
+	var mu sync.Mutex
+	asked := map[int]int{}
+	ocr := &checkedOCR{}
+	ocr.fn = func(_ context.Context, page int) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if asked[page]++; page == 3 || page <= 4 && asked[page] == 1 {
+			return "", lost
+		}
+		return fmt.Sprintf("read %d", page), nil
+	}
+	run := extract.LimitOCROutage(ocr)
+	opts := extract.ExtractOptions{OCRMode: "auto", OCR: run, OCRConcurrency: 4}
+	for i := range 2 { // the second document finds a backend that is not given up
+		doc, err := ext.Extract(context.Background(), pdf, opts)
+		if err != nil || doc.OCRReadPages != 5 || doc.OCRFailedPages != 1 || doc.OCRRetryablePages != 1 || doc.OCRUnavailable || !doc.Pages[2].OCRFailed {
+			t.Fatalf("document %d: %+v, %v; want only page 3 lost and no outage", i, doc, err)
+		}
+	}
+
+	// Every page crashes it: the document ends early, the run does not.
+	ocr.fn = func(context.Context, int) (string, error) { return "", lost }
+	opts.OCRConcurrency = 1
+	before := ocr.calls.Load()
+	doc, err := ext.Extract(context.Background(), pdf, opts)
+	if n := ocr.calls.Load() - before; err != nil || doc.OCRFailedPages != 6 || doc.OCRUnavailable || n != 2 {
+		t.Fatalf("all pages crash: %+v, %v after %d requests, want 2", doc, err, n)
+	}
+
+	// The same errors from a backend that stays down are an outage.
+	ocr.down.Store(true)
+	if doc, err = ext.Extract(context.Background(), pdf, opts); err != nil || !doc.OCRUnavailable || doc.OCRFailedPages != 6 {
+		t.Fatalf("backend down: %+v, %v", doc, err)
+	}
+}
+
+func TestLlamaPageOCRCheckBackend(t *testing.T) {
+	var status atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			t.Errorf("path %s", r.URL.Path)
+		}
+		w.WriteHeader(int(status.Load()))
+	}))
+	defer srv.Close()
+	for _, url := range []string{srv.URL, srv.URL + "/v1/chat/completions"} {
+		ocr := &extract.LlamaPageOCR{EndpointURL: url}
+		for code, up := range map[int32]bool{200: true, 404: true, 502: false, 503: false} {
+			status.Store(code)
+			if err := ocr.CheckBackend(context.Background()); (err == nil) != up {
+				t.Errorf("%s, HTTP %d: %v", url, code, err)
+			}
+		}
+	}
+	srv.Close()
+	if err := (&extract.LlamaPageOCR{EndpointURL: srv.URL}).CheckBackend(context.Background()); err == nil {
+		t.Error("a closed server counts as working")
+	}
+}
+
+func TestOCRWithoutTempDirKeepsText(t *testing.T) {
+	tmp := t.TempDir()
+	pdf := writeDummyPDF(t, tmp, "ten.pdf")
+	ext := &extract.LiteParseExtractor{BinPath: writeFakeTenPageLit(t, tmp, []int{2}, filepath.Join(tmp, "shots")), DisableAutoDownload: true, SkipPATH: true}
+	ocr := &scriptedOCR{fn: func(context.Context, int) (string, error) { return "read", nil }}
+	t.Setenv("TMPDIR", filepath.Join(tmp, "missing"))
+	doc, err := ext.Extract(context.Background(), pdf, extract.ExtractOptions{OCRMode: "auto", OCR: ocr})
+	if err != nil || doc.OCRFailedPages != 1 || doc.OCRRetryablePages != 1 || strings.TrimSpace(doc.Pages[0].Text) == "" {
+		t.Fatalf("Extract = %+v, %v; want the text of the other pages", doc, err)
 	}
 }

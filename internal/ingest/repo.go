@@ -1466,7 +1466,8 @@ func syncFileList(
 			return processedRepoFile{norm: norm, skipped: true, markStale: true}
 		}
 		if err != nil {
-			return processedRepoFile{norm: norm, markStale: os.IsNotExist(err)}
+			gone := os.IsNotExist(err)
+			return processedRepoFile{norm: norm, markStale: gone, deferred: !gone && prevMetaSnap[norm].RetryDeferred}
 		}
 		if len(raw) == 0 {
 			return processedRepoFile{norm: norm, skipped: true, markStale: true}
@@ -1499,7 +1500,8 @@ func syncFileList(
 		matches := hadPrev && prev.SHA256 == shaHex && extractorMatches && extractCfgMatches && embedMatches && chunkMatches &&
 			(prev.ChunkCount > 0 || isSkippedQuality)
 		if matches && !pdfRetryDue(prev, retryKey, now()) {
-			if docCitationsMatch {
+			// An incomplete read cannot renew the citations; its retry can.
+			if docCitationsMatch || (prev.RetryAt > 0 && pdfRetryWaiting(prev, retryKey, now())) {
 				if hasEmbedder && !isSkippedQuality && prev.EmbedFingerprint != wantEmbedFP {
 					updatedMeta := prev
 					updatedMeta.EmbedFingerprint = wantEmbedFP
@@ -1620,11 +1622,20 @@ func syncFileList(
 				// the unchanged test compares must match, or every sync reads again.
 				res.unchanged = true
 				res.meta.ExtractorVersion, res.meta.ExtractConfigFingerprint = wantExtractorVersion, wantExtractCfg
-				if hasDocEdges {
-					res.meta.DocCitationsVersion = DocCitationsVersion
+				if !docCitationsMatch && rec.RetryAt == pdfNoRetry {
+					// The citations are older and need a complete read.
+					res.meta.RetryAt = now().Add(pdfRetryWaits[len(pdfRetryWaits)-1]).Unix()
 				}
 			case pdfDefer:
 				res.deferred = true
+				// A PDF has no symbols or calls. Without this it would count as not
+				// yet analysed, and the call graph would not be used.
+				if hasSymbols {
+					res.meta.SymbolsVersion = symbols.SymbolsVersion
+				}
+				if hasEdges {
+					res.meta.EdgesVersion = symbols.EdgesVersion
+				}
 				if !hadPrev {
 					res.meta.Path, res.meta.SizeBytes, res.meta.Ext, res.meta.Lang = norm, info.Size(), ext, lang
 					res.meta.TopDir, res.meta.SubDir, res.meta.UpdatedAt = topDir, subDir, updatedAt
@@ -1648,7 +1659,7 @@ func syncFileList(
 
 		if extErr != nil {
 			if citationsBackfillOnly && errors.Is(extErr, extract.ErrExtractorUnavailable) {
-				return processedRepoFile{norm: norm, skipped: true}
+				return processedRepoFile{norm: norm, skipped: true, deferred: prev.RetryDeferred}
 			}
 			pageCount := 0
 			if doc != nil {
@@ -1658,7 +1669,7 @@ func syncFileList(
 			case errors.Is(extErr, extract.ErrExtractorUnavailable):
 				// Preserve previously indexed chunks/outlines if the extractor becomes temporarily unavailable.
 				if hadPrev && prev.ChunkCount > 0 {
-					return processedRepoFile{norm: norm, skipped: true}
+					return processedRepoFile{norm: norm, skipped: true, deferred: prev.RetryDeferred}
 				}
 				return buildSkippedPDFMeta("extractor_unavailable", pageCount)
 			case errors.Is(extErr, extract.ErrScannedNoText):
@@ -1682,7 +1693,7 @@ func syncFileList(
 		if doc == nil {
 			return buildSkippedPDFMeta("scanned_no_text", 0)
 		}
-		if citationsBackfillOnly {
+		if citationsBackfillOnly && doc.OCRFailedPages == 0 && prev.OCRFailedPages == 0 {
 			// Backfill doc_edges + doc_outlines.doc_ids without re-chunking or re-embedding!
 			docTitle := doc.Title
 			if docTitle == "" {
