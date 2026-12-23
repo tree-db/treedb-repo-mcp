@@ -590,6 +590,27 @@ test('the first overview of the frame is used at once, without another request',
   page.mount(t.frame);
 });
 
+test('the frame waits for what its first overview has changed, and can stop it', async () => {
+  const names = { repos_list: [{ name: 'short', github_repo: 'org/full' }] };
+  void page.refresh(at({ ...REVIEWS, repo: 'short' }));
+  const read = later();
+  api.get.mockReturnValueOnce(read.promise);
+  let done = false;
+  const all = Promise.resolve(page.onOverview(at({ overview: names }), new AbortController().signal)).then(() => { done = true; });
+  await tick();
+  expect(done).toBe(false);
+  read.done({ items: [review('a')] });
+  await all;
+  expect($$('tr[data-row]').length).toBe(1);
+  page.unmount();
+  page.mount(at({ overview: undefined }));
+  const stop = new AbortController();
+  api.get.mockReturnValueOnce(new Promise(() => {}));
+  void page.onOverview(at({ overview: names }), stop.signal);
+  stop.abort();
+  expect(api.get.mock.calls.at(-1)![1].signal.aborted).toBe(true);
+});
+
 test('new numbers for the schema are kept when the tab was left meanwhile', async () => {
   await showStorage({ embedding_telemetry: { recent: [{ repo: 'org/a' }] } }, { indexed_queries: 5 });
   const [schema, reviews] = [later(), later()];

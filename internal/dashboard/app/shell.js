@@ -382,7 +382,7 @@ function initShell() {
     store.setOverview(ov);
     populateRepoDropdown(ov);
     renderTriageAndKPIs(ov);
-    if (!before) activeModule?.onOverview?.(buildCtx());
+    if (!before) await activeModule?.onOverview?.(buildCtx(), signal); // a page can have to ask again
     return ov;
   }
 

@@ -163,10 +163,10 @@ export default {
     now = frame;
     page.onSearch(frame);
   },
-  onOverview(frame: Frame) {
+  onOverview(frame: Frame, signal?: AbortSignal) {
     const same = keyOf(now) === keyOf(frame);
     now = frame;
-    if (same) page.onOverview(frame);
-    else again(); // it brings the GitHub name, by which the reviews are asked for
+    // It can bring the GitHub name, by which the reviews are asked for.
+    return same ? page.onOverview(frame) : page.refresh(frame, signal);
   },
 };
