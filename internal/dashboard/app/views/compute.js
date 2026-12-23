@@ -1,87 +1,15 @@
 // Compute & Leases View (D5 #470)
 // Unified Compute Pool, FIFO Waitlist Queue, and Cooperative Leases panel.
 // Safe DOM construction only via ctx.ui.el / clearAndAppend.
+// The older version of this page. web/dashboard/src/pages/compute.tsx is in use.
 
-const LEASE_STATUS_OPTIONS = ['open', 'active', 'stale', 'overridden', 'released', 'all'];
-
-function fmtSec(sec) {
-  const v = Math.max(0, Math.round(Number(sec || 0)));
-  if (v < 60) return `${v}s`;
-  if (v < 3600) {
-    const m = Math.floor(v / 60);
-    const s = v % 60;
-    return s > 0 ? `${m}m ${s}s` : `${m}m`;
-  }
-  const h = Math.floor(v / 3600);
-  const m = Math.floor((v % 3600) / 60);
-  return m > 0 ? `${h}h ${m}m` : `${h}h`;
-}
-
-function waitDurationSec(createdAt) {
-  const ts = Number(createdAt || 0);
-  if (!Number.isFinite(ts) || ts <= 0) return 0;
-  const sec = ts > 1e12 ? ts / 1000 : ts;
-  return Math.max(0, Math.floor(Date.now() / 1000 - sec));
-}
+import {
+  effectiveStateTone, fmtSec, FREED, heldLeaseBadge, heldLeaseFacts, heldLeaseTiming, hostStatusTone, isAbandoned, LEASE_STATUS_OPTIONS, leasesPath, leaseTiming,
+  matchesHost, matchesLease, matchesWaiting, poolTotals, specsOf, swapToneClass, targetOf, taskOf, UNLOCKED, waitDurationSec, waitingFor,
+} from './compute-rules.js';
 
 function isSubOK(sub) {
   return Boolean(sub && sub.status >= 200 && sub.status < 300 && sub.body && typeof sub.body === 'object');
-}
-
-function hostStatusTone(status) {
-  switch (String(status || '').toLowerCase()) {
-    case 'active': return 'ok';
-    case 'draining': return 'warn';
-    case 'offline': return 'danger';
-    default: return 'neutral';
-  }
-}
-
-function effectiveStateTone(state) {
-  switch (String(state || '').toLowerCase()) {
-    case 'ready': return 'badge-ok';
-    case 'busy': return 'badge-info';
-    case 'bench_lock':
-    case 'draining': return 'badge-warn';
-    case 'overloaded':
-    case 'unreachable':
-    case 'offline':
-    case 'expired': return 'badge-danger';
-    default: return '';
-  }
-}
-
-function leaseStateBadgeClass(state) {
-  switch (String(state || '').toLowerCase()) {
-    case 'active': return 'badge-ok';
-    case 'stale': return 'badge';
-    case 'overridden': return 'badge-info';
-    default: return '';
-  }
-}
-
-function swapToneClass(swap) {
-  switch (String(swap || '').toLowerCase()) {
-    case 'critical': return 'badge-danger';
-    case 'warn': return 'badge-warn';
-    case 'normal': return 'badge-ok';
-    default: return '';
-  }
-}
-
-function matchesNeedle(needle, fields) {
-  if (!needle) return true;
-  for (const f of fields) {
-    if (f === undefined || f === null) continue;
-    if (Array.isArray(f)) {
-      for (const item of f) {
-        if (String(item || '').toLowerCase().includes(needle)) return true;
-      }
-    } else if (String(f).toLowerCase().includes(needle)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function createViewState() {
@@ -195,15 +123,8 @@ function registerEditPause(ctx, formEl, cleanupKey) {
   if (typeof cleanup === 'function') st[cleanupKey] = cleanup;
 }
 
-function buildLeasesPath(ctx) {
-  const sp = new URLSearchParams();
-  sp.set('status', st.leaseStatus || 'open');
-  sp.set('limit', '200');
-  const effRepo = (st.leaseRepo || ctx?.state?.repo || '').trim();
-  if (effRepo) sp.set('repo', effRepo);
-  const effHolder = (st.leaseHolder || '').trim();
-  if (effHolder) sp.set('agent_id', effHolder);
-  return '/api/leases?' + sp.toString();
+function leaseFilters(ctx) {
+  return { status: st.leaseStatus, repo: st.leaseRepo || ctx?.state?.repo || '', holder: st.leaseHolder || '' };
 }
 
 function applyDeepLinkParams(ctx) {
@@ -221,34 +142,6 @@ function applyDeepLinkParams(ctx) {
     st.lastAppliedParamStatus = '';
   }
   return false;
-}
-
-function collectPendingOffers(computeSnap) {
-  const offers = [];
-  const hosts = Array.isArray(computeSnap?.hosts) ? computeSnap.hosts : [];
-  for (const hs of hosts) {
-    const active = Array.isArray(hs?.active_leases) ? hs.active_leases : [];
-    for (const l of active) {
-      if (String(l?.state || '').toLowerCase() === 'pending_ack') {
-        offers.push({
-          isOffer: true,
-          state: 'pending_ack',
-          lease_id: l.lease_id,
-          waiter_id: l.pending_waiter_id || l.lease_id,
-          agent_id: l.holder_agent_id,
-          host_id: l.host_id || hs.host?.host_id || '',
-          workload: l.workload,
-          repo: l.repo || '',
-          task_ref: l.task_ref || '',
-          slots: l.slots || 1,
-          exclusive: Boolean(l.exclusive),
-          ack_in_sec: Number(l.ack_in_sec || 0),
-          created_at: l.created_at || 0,
-        });
-      }
-    }
-  }
-  return offers;
 }
 
 function renderTopErrorBanner(ctx) {
@@ -371,29 +264,10 @@ function renderRegisterHostForm(ctx) {
 
 function renderComputeLeaseRow(ctx, lease, isStale) {
   const { el } = ctx.ui;
-  const stateLower = String(lease.state || (isStale ? 'stale' : 'active')).toLowerCase();
-  const stale = Boolean(isStale || lease.is_stale || stateLower === 'stale');
-  const pendingAck = stateLower === 'pending_ack';
-
-  let timingNode;
-  if (stale) {
-    timingNode = el('span', {
-      class: 'badge tabular',
-      title: 'Expired or missed affirmation; slot already freed. Auto-clears during maintenance 24h after original expiry.',
-    }, `abandoned ${fmtSec(lease.stale_for_sec)}`);
-  } else if (pendingAck) {
-    timingNode = el('span', { class: 'badge badge-info tabular' }, `offer ${fmtSec(lease.ack_in_sec)} left`);
-  } else if (Number(lease.affirm_in_sec) > 0) {
-    timingNode = el('span', { class: 'badge tabular', title: 'Next 20m affirm check-in' }, `affirm in ${fmtSec(lease.affirm_in_sec)}`);
-  } else if (Number(lease.affirm_deadline) > 0) {
-    timingNode = el('span', { class: 'badge badge-warn tabular', title: 'Affirm check-in overdue' }, 'affirm overdue');
-  } else if (Number(lease.expires_in_sec) > 0) {
-    timingNode = el('span', { class: 'badge tabular' }, `ttl ${fmtSec(lease.expires_in_sec)}`);
-  } else {
-    timingNode = el('span', { class: 'badge' }, stateLower);
-  }
-
-  const repoTask = [lease.repo, lease.task_ref].filter(Boolean).join(' · ') || '—';
+  const timing = leaseTiming(lease, isStale);
+  const { stale, offer } = timing;
+  const timingNode = el('span', { class: `badge ${timing.tone}`, title: timing.title }, timing.text);
+  const repoTask = taskOf(lease);
   const confirmKey = `compute-lease:${lease.lease_id}`;
   const isConfirming = st.pendingConfirm?.kind === 'compute-lease' && st.pendingConfirm?.key === confirmKey;
 
@@ -477,7 +351,7 @@ function renderComputeLeaseRow(ctx, lease, isStale) {
   }
 
   return el('div', {
-    class: `compute-lease-row${stale ? ' is-stale' : ''}${pendingAck ? ' is-offer' : ''}`,
+    class: `compute-lease-row${stale ? ' is-stale' : ''}${offer ? ' is-offer' : ''}`,
     dataset: { leaseId: lease.lease_id },
   },
     el('span', { class: 'badge compute-lease-workload' }, lease.workload || 'custom'),
@@ -583,16 +457,6 @@ function renderHostCard(ctx, hs) {
     );
   }
 
-  // Specs & tags
-  const specParts = [];
-  if (host.cores) specParts.push(`${host.cores} cores`);
-  if (host.mem_total_gb) specParts.push(`${Number(host.mem_total_gb).toFixed(0)} GiB RAM`);
-  const osArch = [host.os, host.arch].filter(Boolean).join('/');
-  if (osArch) specParts.push(osArch);
-  if (host.kind) specParts.push(host.kind);
-  if (hs.recommended_go_p) specParts.push(`-p ${hs.recommended_go_p}`);
-  if (host.ssh_target) specParts.push(host.ssh_target);
-
   const tags = Array.isArray(host.tags) ? host.tags : [];
 
   // Pressure hint
@@ -642,7 +506,7 @@ function renderHostCard(ctx, hs) {
       el('div', { class: 'host-actions' }, hostActions),
     ),
     el('div', { class: 'host-meta-row' },
-      el('span', { class: 'host-specs muted' }, specParts.join(' · ') || '—'),
+      el('span', { class: 'host-specs muted' }, specsOf(hs)),
       tags.length > 0
         ? el('div', { class: 'host-tags' }, tags.map((t) => el('span', { class: 'badge' }, t)))
         : null,
@@ -671,36 +535,20 @@ function renderComputePool(ctx, needle) {
   }
 
   const hosts = Array.isArray(snap.hosts) ? snap.hosts : [];
-  const derivedTotalSlots = hosts.reduce((acc, hs) => acc + Number(hs?.host?.max_slots || 0), 0);
-  const derivedUsedSlots = hosts.reduce((acc, hs) => acc + Number(hs?.used_slots || 0), 0);
-  const derivedActive = hosts.reduce((acc, hs) => acc + (Array.isArray(hs?.active_leases) ? hs.active_leases.length : 0), 0);
-  const derivedStale = hosts.reduce((acc, hs) => acc + (Array.isArray(hs?.stale_leases) ? hs.stale_leases.length : 0), 0);
-  const totalSlots = snap.total_slots != null ? Number(snap.total_slots) : derivedTotalSlots;
-  const usedSlots = snap.used_slots != null ? Number(snap.used_slots) : derivedUsedSlots;
-  const activeCount = snap.active_leases != null ? Number(snap.active_leases) : derivedActive;
-  const staleCount = snap.stale_leases != null ? Number(snap.stale_leases) : derivedStale;
+  const totals = poolTotals(snap);
 
   clearAndAppend(
     st.els.poolSummary,
     el('span', { class: 'badge tabular' }, `${hosts.length} host${hosts.length === 1 ? '' : 's'}`),
-    el('span', { class: 'badge tabular' }, `${usedSlots}/${totalSlots} slots`),
-    el('span', { class: 'badge badge-ok tabular' }, `${activeCount} active`),
-    staleCount > 0 ? el('span', {
+    el('span', { class: 'badge tabular' }, `${totals.used}/${totals.slots} slots`),
+    el('span', { class: 'badge badge-ok tabular' }, `${totals.active} active`),
+    totals.stale > 0 ? el('span', {
       class: 'badge tabular',
-      title: 'Expired or missed affirmation; slots already freed. Auto-clears during maintenance 24h after original expiry.',
-    }, `${staleCount} abandoned`) : null,
+      title: FREED,
+    }, `${totals.stale} abandoned`) : null,
   );
 
-  const visibleHosts = hosts.filter((hs) => {
-    if (!needle) return true;
-    const h = hs.host || {};
-    const leases = [...(hs.active_leases || []), ...(hs.stale_leases || [])];
-    const leaseFields = leases.flatMap((l) => [l.holder_agent_id, l.workload, l.repo, l.task_ref, l.lease_id, l.state]);
-    return matchesNeedle(needle, [
-      h.host_id, h.ssh_target, h.os, h.arch, h.kind, h.status, h.notes, h.tags,
-      hs.effective_state, ...leaseFields,
-    ]);
-  });
+  const visibleHosts = hosts.filter((hs) => matchesHost(needle, hs));
 
   if (hosts.length === 0) {
     clearAndAppend(st.els.poolBody, emptyState('No compute hosts registered', 'Register a Linux or local compute host to enable slot scheduling.'));
@@ -728,40 +576,15 @@ function renderWaitlistPanel(ctx, needle) {
     return { shown: 0, total: 0 };
   }
 
-  const offers = collectPendingOffers(snap);
-  const rawWaitlist = Array.isArray(snap.waitlist) ? snap.waitlist : [];
-  const offerByWaiterId = new Map(offers.map((o) => [o.waiter_id, o]));
-
-  // Combine standalone pending_ack offers (not duplicated in waitlist) + waitlist items
-  const waitlistIds = new Set(rawWaitlist.map((w) => w.waiter_id));
-  const standaloneOffers = offers.filter((o) => !waitlistIds.has(o.waiter_id));
-
-  const combined = [
-    ...standaloneOffers,
-    ...rawWaitlist.map((w, idx) => {
-      const matchedOffer = offerByWaiterId.get(w.waiter_id);
-      return {
-        ...w,
-        queue_position: w.queue_position || idx + 1,
-        isOffer: Boolean(matchedOffer || String(w.state || '').toLowerCase() === 'pending_ack' || Number(w.ack_in_sec) > 0),
-        ack_in_sec: matchedOffer ? matchedOffer.ack_in_sec : Number(w.ack_in_sec || 0),
-        lease_id: matchedOffer ? matchedOffer.lease_id : w.lease_id,
-      };
-    }),
-  ];
+  const { queued, offers, items: combined } = waitingFor(snap);
 
   clearAndAppend(
     st.els.waitlistSummary,
-    el('span', { class: 'badge tabular' }, `${rawWaitlist.length} queued`),
-    offers.length > 0 ? el('span', { class: 'badge badge-info tabular' }, `${offers.length} pending_ack`) : null,
+    el('span', { class: 'badge tabular' }, `${queued} queued`),
+    offers > 0 ? el('span', { class: 'badge badge-info tabular' }, `${offers} pending_ack`) : null,
   );
 
-  const visible = combined.filter((item) =>
-    matchesNeedle(needle, [
-      item.agent_id, item.waiter_id, item.host_id || 'auto', item.workload, item.repo, item.task_ref,
-      item.isOffer ? 'pending_ack offer' : 'queued',
-    ]),
-  );
+  const visible = combined.filter((item) => matchesWaiting(needle, item));
 
   if (combined.length === 0) {
     clearAndAppend(st.els.waitlistBody, emptyState('No agents are waiting.', 'Requests for a busy host appear here.'));
@@ -769,8 +592,8 @@ function renderWaitlistPanel(ctx, needle) {
     clearAndAppend(st.els.waitlistBody, emptyState('No matching waitlist entries', `No queued requests matched "${st.search}".`));
   } else {
     const rows = visible.map((item) => {
-      const repoTask = [item.repo, item.task_ref].filter(Boolean).join(' · ') || '—';
-      const isOffer = Boolean(item.isOffer || String(item.state || '').toLowerCase() === 'pending_ack');
+      const repoTask = taskOf(item);
+      const { isOffer } = item;
       const posLabel = isOffer ? 'OFFER' : `#${item.queue_position}`;
       const waitLabel = isOffer
         ? `pending_ack · ${fmtSec(item.ack_in_sec)} left`
@@ -862,22 +685,7 @@ function renderWaitlistPanel(ctx, needle) {
         actionNode = el('div', { class: 'waitlist-actions' }, cancelBtn);
       }
 
-      let hostTarget = item.host_id || '';
-      if (!hostTarget && Array.isArray(item.host_ids) && item.host_ids.length) {
-        hostTarget = item.host_ids.join('|');
-      }
-      if (!hostTarget) {
-        if (Array.isArray(item.require_tags) && item.require_tags.length) {
-          hostTarget = `tags:${item.require_tags.join('&')}`;
-        } else if (Array.isArray(item.require_any_tags) && item.require_any_tags.length) {
-          hostTarget = `any-tag:${item.require_any_tags.join('|')}`;
-        } else {
-          hostTarget = 'auto';
-        }
-      }
-      if (Array.isArray(item.exclude_hosts) && item.exclude_hosts.length) {
-        hostTarget += ` (-${item.exclude_hosts.join(',')})`;
-      }
+      const hostTarget = targetOf(item);
 
       return el('div', {
         class: `waitlist-row${isOffer ? ' waitlist-row-offer' : ''}`,
@@ -983,17 +791,13 @@ async function runReleaseAllStale(ctx) {
   renderAll(originSt.ctx || ctx);
 
   try {
-    const sp = new URLSearchParams({ status: 'stale', limit: '500' });
-    const effRepo = (st.leaseRepo || ctx.state?.repo || '').trim();
-    if (effRepo) sp.set('repo', effRepo);
-    const effHolder = (st.leaseHolder || '').trim();
-    if (effHolder) sp.set('agent_id', effHolder);
-    const res = await ctx.api.get('/api/leases?' + sp.toString());
+    const filters = leaseFilters(ctx);
+    const effHolder = filters.holder.trim();
+    const res = await ctx.api.get(leasesPath({ ...filters, status: 'stale' }, 500));
     if (st !== originSt || !originSt.mounted) return;
     const fetched = Array.isArray(res?.leases) ? res.leases : [];
     const staleLeases = fetched.filter((l) => {
-      const isStale = String(l.state || '').toLowerCase() === 'stale' || Boolean(l.is_stale);
-      if (!isStale) return false;
+      if (!isAbandoned(l)) return false;
       if (effHolder && String(l.holder_agent_id || '').trim() !== effHolder) return false;
       return true;
     });
@@ -1046,9 +850,9 @@ async function runReleaseAllStale(ctx) {
 }
 
 function renderCoopLeaseRow(ctx, lease) {
-  const { el, relTime } = ctx.ui;
+  const { el } = ctx.ui;
   const stateLower = String(lease.state || '').toLowerCase();
-  const isStale = stateLower === 'stale' || Boolean(lease.is_stale);
+  const isStale = isAbandoned(lease);
   const isOpen = stateLower === 'active' || isStale;
   const isOwner = String(lease.holder_agent_id || '').trim() === 'owner';
   const resKey = lease.resource;
@@ -1057,16 +861,7 @@ function renderCoopLeaseRow(ctx, lease) {
   const confirmForceOverride = st.pendingConfirm?.kind === 'force-override' && st.pendingConfirm?.key === resKey;
   const isDraftingOverride = st.overrideDraft?.resource === resKey;
 
-  let timingText;
-  if (isStale) {
-    timingText = `not closed cleanly · ${fmtSec(lease.stale_for_sec)}`;
-  } else if (stateLower === 'active') {
-    timingText = `expires in ${fmtSec(lease.expires_in_sec)}`;
-  } else if (lease.released_at) {
-    timingText = `${stateLower} ${relTime(lease.released_at)}`;
-  } else {
-    timingText = stateLower || '—';
-  }
+  const timingText = heldLeaseTiming(lease);
 
   let actionsNode = null;
   if (isOpen) {
@@ -1292,13 +1087,7 @@ function renderCoopLeaseRow(ctx, lease) {
     );
   }
 
-  const metaBits = [
-    lease.branch ? `branch:${lease.branch}` : '',
-    lease.task_ref || '',
-    lease.holder_host ? `@${lease.holder_host}` : '',
-    lease.heartbeat_count ? `${lease.heartbeat_count} hb` : '',
-    lease.last_heartbeat_at ? `last ${relTime(lease.last_heartbeat_at)}` : '',
-  ].filter(Boolean);
+  const facts = heldLeaseFacts(lease);
 
   return el('div', {
     class: `coop-lease-row${isStale ? ' is-stale' : ''}`,
@@ -1307,8 +1096,8 @@ function renderCoopLeaseRow(ctx, lease) {
     el('div', { class: 'coop-lease-main' },
       el('div', { class: 'coop-lease-top' },
         el('span', {
-          class: `badge ${leaseStateBadgeClass(stateLower)}`,
-          title: isStale ? 'Expired without explicit release; lock already freed. Auto-clears after 24h.' : '',
+          class: `badge ${heldLeaseBadge(stateLower)}`,
+          title: isStale ? UNLOCKED : '',
         }, isStale ? 'abandoned' : (stateLower || 'unknown')),
         el('strong', { class: 'coop-lease-resource mono' }, resKey || '—'),
         lease.repo ? el('span', { class: 'badge' }, lease.repo) : null,
@@ -1317,13 +1106,13 @@ function renderCoopLeaseRow(ctx, lease) {
       lease.summary ? el('p', { class: 'coop-lease-summary' }, lease.summary) : null,
       el('div', { class: 'coop-lease-meta muted' },
         el('span', { class: 'mono' }, lease.holder_agent_id || '—'),
-        metaBits.length > 0 ? el('span', null, ` · ${metaBits.join(' · ')}`) : null,
+        facts ? el('span', null, ` · ${facts}`) : null,
       ),
     ),
     el('div', { class: 'coop-lease-timing' },
       el('span', {
         class: 'badge tabular',
-        title: isStale ? 'Expired without explicit release; lock already freed. Auto-clears after 24h.' : '',
+        title: isStale ? UNLOCKED : '',
       }, timingText),
     ),
     actionsNode,
@@ -1481,14 +1270,10 @@ function renderCoopLeasesPanel(ctx, needle) {
   clearAndAppend(st.els.leasesActions, actionBtns);
 
   const filteredByStatus = st.leaseStatus === 'open'
-    ? leases.filter((l) => String(l.state || '').toLowerCase() !== 'stale' && !l.is_stale)
+    ? leases.filter((l) => !isAbandoned(l))
     : leases;
 
-  const visible = filteredByStatus.filter((l) =>
-    matchesNeedle(needle, [
-      l.resource, l.repo, l.holder_agent_id, l.branch, l.task_ref, l.summary, l.state, l.lease_id, l.holder_host,
-    ]),
-  );
+  const visible = filteredByStatus.filter((l) => matchesLease(needle, l));
 
   if (filteredByStatus.length === 0) {
     const emptyTitle = st.leaseStatus === 'stale'
@@ -1634,7 +1419,7 @@ async function refresh(ctx, signal) {
 
   const requests = [
     { id: 'compute', path: '/api/compute' },
-    { id: 'leases', path: buildLeasesPath(ctx) },
+    { id: 'leases', path: leasesPath(leaseFilters(ctx)) },
   ];
 
   try {
