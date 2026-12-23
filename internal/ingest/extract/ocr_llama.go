@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"strings"
@@ -153,8 +155,8 @@ func (e *llamaOCRError) Unwrap() error { return e.err }
 // OCRPage reads imagePath (PNG) and transcribes it through POST
 // /v1/chat/completions. Server and connection errors are retried after
 // RetryDelays; a late, cut-off or empty transcription is retried once with
-// slightly different sampling, because the first request is deterministic. A page
-// that is empty both times has nothing to read and returns "". Failures wrap
+// slightly different sampling, because the first request is deterministic. No text
+// both times is "" if the image is blank and a failed page if it is not. Failures wrap
 // ErrOCRTransient, plus ErrOCRPageFailed if asking later cannot help, or
 // ErrOCRUnavailable if the backend is down; cancellation of ctx is returned as it
 // is.
@@ -201,11 +203,10 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 		oe := &llamaOCRError{llamaOCRPageFault, err}
 		errors.As(err, &oe)
 		if oe.outcome == llamaOCREmpty && normal != nil {
-			// Empty twice: nothing to read. But after a cut-off or a timeout an
-			// empty answer proves nothing, so the first failure stands.
-			if normal.outcome == llamaOCREmpty {
+			if isBlankPNG(rawPNG) {
 				return "", nil
 			}
+			// The page has content, so the first failure stands.
 			oe, err = normal, normal
 		}
 		switch outcome := oe.outcome; outcome {
@@ -240,6 +241,44 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 			return "", pageErr(ErrOCRPageFailed, err)
 		}
 	}
+}
+
+// isBlankPNG reports whether the image has one brightness apart from a few specks
+// (about 50 pixels on a page at 150 dpi, less than a page number has). In doubt
+// it is not blank.
+func isBlankPNG(raw []byte) bool {
+	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || int64(cfg.Width)*int64(cfg.Height) > 64<<20 {
+		return false
+	}
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return false
+	}
+	var levels [256]int
+	b := img.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			c := img.At(x, y)
+			if _, _, _, alpha := c.RGBA(); alpha != 0xffff {
+				return false
+			}
+			levels[color.GrayModel.Convert(c).(color.Gray).Y]++
+		}
+	}
+	paper := 0
+	for level, n := range levels {
+		if n > levels[paper] {
+			paper = level
+		}
+	}
+	other := 0
+	for level, n := range levels {
+		if level < paper-32 || level > paper+32 {
+			other += n
+		}
+	}
+	return other <= b.Dx()*b.Dy()/40000
 }
 
 // encodeRequest builds the chat request. The normal request is deterministic;

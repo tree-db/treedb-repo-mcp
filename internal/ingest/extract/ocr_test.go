@@ -1,11 +1,15 @@
 package extract_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -136,10 +140,39 @@ func TestLlamaPageOCRRequestPayloadDecodeTimeoutAndLazyZeroWake(t *testing.T) {
 		t.Fatalf("array content decode = %q, err=%v", gotArr, err)
 	}
 
-	// 4. A page that stays empty has nothing to read: no error, no text.
+	// 4. No text is no error if the page is blank. Otherwise the page was not read.
 	mode.Store(2)
-	if got, err := ocr.OCRPage(context.Background(), pngPath, 3); err != nil || got != "" {
-		t.Fatalf("empty page = %q, %v; want no text and no error", got, err)
+	for name, page := range map[string]struct {
+		ink   int
+		alpha uint8
+		blank bool
+	}{
+		"white":            {0, 255, true},
+		"specks":           {40, 255, true},
+		"page number only": {120, 255, false},
+		"transparent":      {0, 0, false},
+	} {
+		img := image.NewNRGBA(image.Rect(0, 0, 1240, 1753))
+		for i := range img.Pix {
+			img.Pix[i] = 250
+			if i%4 == 3 {
+				img.Pix[i] = page.alpha
+			}
+		}
+		for x := range page.ink {
+			img.Set(100+x, 100, color.Black)
+		}
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(tmp, "blank.png")
+		if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := ocr.OCRPage(context.Background(), path, 3); got != "" || (err == nil) != page.blank || (err != nil && !errors.Is(err, extract.ErrOCRPageFailed)) {
+			t.Errorf("%s: %q, %v; blank = %v", name, got, err, page.blank)
+		}
 	}
 
 	// 5. Truncated completion (finish_reason=length) fails closed with ErrOCRTransient.
@@ -623,7 +656,7 @@ func TestLlamaPageOCRRetries(t *testing.T) {
 		{"cut off, then fine", []reply{{200, cutBody}, {200, okBody}}, "page text", nil, 2, 1},
 		{"cut off twice", []reply{{200, cutBody}}, "", extract.ErrOCRPageFailed, 2, 1},
 		{"empty, then text", []reply{{200, emptyBody}, {200, okBody}}, "page text", nil, 2, 1},
-		{"empty twice", []reply{{200, emptyBody}}, "", nil, 2, 1},
+		{"empty twice, page not blank", []reply{{200, emptyBody}}, "", extract.ErrOCRPageFailed, 2, 1},
 		{"cut off, then empty", []reply{{200, cutBody}, {200, emptyBody}}, "", extract.ErrOCRPageFailed, 2, 1},
 		{"cut off, server error, then empty", []reply{{200, cutBody}, {500, ""}, {200, emptyBody}}, "", extract.ErrOCRPageFailed, 3, 2},
 		{"every kind at once stays bounded", []reply{{500, ""}, {200, cutBody}, {500, ""}, {500, ""}}, "", extract.ErrOCRTransient, 4, 2},

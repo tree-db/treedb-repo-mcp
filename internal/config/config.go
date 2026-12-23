@@ -860,7 +860,7 @@ func (c Config) EffectivePDFOCRMaxPages() int {
 	return DefaultPDFOCRMaxPages
 }
 
-// EffectivePDFOCRTimeout returns the per-page OCR execution timeout.
+// EffectivePDFOCRTimeout returns the time limit of one attempt to read a page with OCR.
 func (c Config) EffectivePDFOCRTimeout() time.Duration {
 	if c.PDFOCRTimeout > 0 {
 		return c.PDFOCRTimeout
