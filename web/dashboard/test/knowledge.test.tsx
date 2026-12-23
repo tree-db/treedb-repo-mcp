@@ -384,6 +384,21 @@ test('an entry that is written while another one is saved stays', async () => {
   }
 });
 
+test('a failed save is told also when the form was closed meanwhile', async () => {
+  await show(answer());
+  await press(action('toggle-add'));
+  $<HTMLTextAreaElement>('[name=body]').value = 'text';
+  const slow = later();
+  api.post.mockReturnValueOnce(slow.promise);
+  await submit('.kb-add-form');
+  await press(button('Cancel'));
+  slow.fail(new Error('disk full'));
+  await tick();
+  expect(ui.emitToast.mock.calls).toEqual([['disk full', 'danger']]);
+  await press(action('toggle-add'));
+  expect([$<HTMLTextAreaElement>('[name=body]').value, $('.kb-form-error').textContent, $('.kb-form-error').hidden]).toEqual(['text', 'disk full', false]);
+});
+
 test('an entry stays when its project or kind was changed while it was saved', async () => {
   at({ overview: { repos_list: ['org/a'] } });
   await show(answer());

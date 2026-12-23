@@ -53,7 +53,7 @@ export function AddForm({ open, scope, projects, onClose }: { open: boolean; sco
     } catch (err) {
       const reason = (err as Error)?.message || 'Failed to save knowledge entry';
       if (unchanged()) setError(reason);
-      else if (here.current) ui.emitToast(reason, 'danger');
+      if (here.current && (form.hidden || !unchanged())) ui.emitToast(reason, 'danger');
       return;
     } finally {
       running.current = false;
