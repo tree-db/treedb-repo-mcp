@@ -197,10 +197,10 @@ func TestAlertsAPI(t *testing.T) {
 // On a busy server only the newest events are read.
 func TestAlertQuietRun_NotAllRead(t *testing.T) {
 	h, md := newOutcomeTestHandler(t)
-	now := time.Now()
 	if _, err := md.ControlStore().RecordTurn(context.Background(), telemetry.TurnInput{AgentID: "agent-a", SessionID: outcomeSession(1), Repo: "example/one", Status: "working", Summary: "Example"}); err != nil {
 		t.Fatal(err)
 	}
+	now := time.Now() // not before the agent registered, or it was not there yet
 	busy := func(age time.Duration) {
 		spans := make([]traces.SpanRecord, maxRunSpans+1)
 		for i := range spans {
