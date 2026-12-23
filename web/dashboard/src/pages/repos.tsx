@@ -41,13 +41,14 @@ const PATH: Record<Tab, (frame: Frame) => string> = {
 
 // The storage has two sources. When one cannot be read, its last answer stays.
 async function readStorage({ api }: Frame, signal: AbortSignal | undefined, before?: Storage | null): Promise<{ data: Storage; error: string }> {
-  fresh = null;
+  const earlier = fresh;
   const { results = {} } = await api.batch([{ id: 'dash', path: STORAGE }, { id: 'schema', path: '/api/schema-health' }], { signal }) || {};
   const [dash, schema] = ['dash', 'schema'].map((id) => {
     const { status = 0, body } = results[id] || {};
     return { ok: status >= 200 && status < 300, body };
   });
-  if (fresh) schema.ok = true; // `load` puts it in
+  if (fresh !== earlier) schema.ok = true; // it came meanwhile; `load` puts it in
+  else if (schema.ok) fresh = null; // this one is newer
   const reason = (!dash.ok && dash.body?.error) || (!schema.ok && schema.body?.error);
   if (!dash.ok && !schema.ok) throw new Error(reason || 'Failed to load storage telemetry');
   return {
@@ -82,14 +83,14 @@ function Standalone() {
   );
 }
 
-function Panel<D>({ part, active, children }: { part?: Part<D>; active: boolean; children: (data: D) => ReactNode }) {
+function Panel({ part, active, children }: { part?: Part<unknown>; active: boolean; children: ReactNode }) {
   if (!part && !active) return null;
   return (
     <div className="repos-subview-body" hidden={!active}>
-      {part?.data && part.error && (
+      {Boolean(part?.data) && part?.error && (
         <div className="repos-inline-error" role="alert"><span>{part.error}</span><button type="button" className="btn btn-ghost btn-sm" onClick={again}>Retry</button></div>
       )}
-      <Body part={part} active={active} retry={again}>{children}</Body>
+      {children}
     </div>
   );
 }
@@ -115,11 +116,15 @@ function ReposPage({ loaded, replace }: PageProps<Answers>) {
         <div className="subtab-bar" role="tablist" aria-label="Repositories sections">
           {SUBVIEWS.map(({ id, label }) => <button key={id} type="button" className="subtab-btn" role="tab" data-subview={id} aria-selected={tab === id} onClick={() => { if (tab !== id) frame.ui.setSubview(id); }}>{label}</button>)}
         </div>
-        <Panel part={list} active={tab === 'list'}>{(data) => <RepoPanel data={data} active={tab === 'list'} admin={admin} />}</Panel>
-        <Panel part={reviews} active={tab === 'reviews'}>
-          {(data) => <ReviewPanel data={data} active={tab === 'reviews'} admin={admin} slug={slugOf(frame)} filter={filter} onFilter={(patch) => { filter = { ...filter, ...patch }; again(); }} />}
+        <Panel part={list} active={tab === 'list'}>
+          <Body part={list} active={tab === 'list'} retry={again}>{(data) => <RepoPanel data={data} active={tab === 'list'} admin={admin} />}</Body>
         </Panel>
-        <Panel part={storage} active={tab === 'storage'}>{(data) => <StoragePanels data={data} active={tab === 'storage'} onSchema={keepSchema} />}</Panel>
+        <Panel part={reviews} active={tab === 'reviews'}>
+          <ReviewPanel part={reviews} active={tab === 'reviews'} admin={admin} slug={slugOf(frame)} filter={filter} onFilter={(patch) => { filter = { ...filter, ...patch }; again(); }} />
+        </Panel>
+        <Panel part={storage} active={tab === 'storage'}>
+          <Body part={storage} active={tab === 'storage'} retry={again}>{(data) => <StoragePanels data={data} active={tab === 'storage'} onSchema={keepSchema} />}</Body>
+        </Panel>
       </div>
     </ActsProvider>
   );

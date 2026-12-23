@@ -489,6 +489,20 @@ test('the schema, and the search in all of it', async () => {
   expect(texts('.empty-title')).toEqual(['No storage hygiene data', 'No collection metadata available']);
 });
 
+test('a tab that could not be read does not take the count of the open one, and each can be read again', async () => {
+  await show(new Error('gone'), { subview: 'list' });
+  await showStorage(null, null);
+  await show({ items: [review('a')] }, REVIEWS);
+  ui.setSearchSummary.mockClear();
+  await show({ items: [review('a')] }, REVIEWS);
+  expect(new Set(ui.setSearchSummary.mock.calls.map((call) => JSON.stringify(call)))).toEqual(new Set(['[1,1,"reviews"]']));
+  at(STORAGE);
+  await showStorage(null, null);
+  const asked = api.batch.mock.calls.length;
+  await press($$('.repos-subview-body').find((body) => !body.hidden)!.querySelector('button')!);
+  expect(api.batch.mock.calls.length - asked).toBe(1);
+});
+
 test('one of the two sources of the storage cannot be read', async () => {
   await showStorage(null, null);
   expect(texts('.error-detail')).toEqual(['store down']);
@@ -592,6 +606,19 @@ test('new numbers for the schema are kept when the tab was left meanwhile', asyn
   await showStorage({}, { indexed_queries: 7 }); // this one is newer
   await show({ items: [] }, REVIEWS);
   expect(shown()).toEqual(['Indexed: 7', 0]);
+  // It counts until a newer one was really read, also when the storage was the last that was shown.
+  await showStorage({}, { indexed_queries: 7 });
+  const again = later();
+  api.get.mockReturnValueOnce(again.promise);
+  await press(act('refresh-schema'));
+  api.get.mockReturnValueOnce(new Promise(() => {}));
+  void page.refresh(at(REVIEWS));
+  again.done({ indexed_queries: 9 });
+  await tick();
+  await showStorage({}, null);
+  expect([shown(), texts('.repos-inline-error span')]).toEqual([['Indexed: 9', 0], ['store down']]);
+  await showStorage({}, { indexed_queries: 8 });
+  expect(shown()).toEqual(['Indexed: 8', 0]);
   // Nothing of it is left when the page is opened again.
   api.get.mockResolvedValueOnce({ indexed_queries: 9 });
   await press(act('refresh-schema'));
@@ -600,20 +627,38 @@ test('new numbers for the schema are kept when the tab was left meanwhile', asyn
   api.batch.mockReset();
   await show({ items: [] }, REVIEWS);
   expect($('#schemaPanel')).toBe(null);
+  await showStorage({}, null);
+  expect(shown()).toEqual(['Indexed: 0', 0]);
 });
 
-test('a review that was queued is not reported as failed when its form has gone', async () => {
-  await show({ items: [] }, { ...REVIEWS, repo: 'org/a' });
+test('the filters and the form of the reviews stay when these cannot be read', async () => {
+  api.get.mockReturnValueOnce(new Promise(() => {}));
+  void page.refresh(at({ ...REVIEWS, repo: 'org/a' }));
+  expect([valueOf('#autoReviewRepoFilter'), $$('#autoReviewsPanel .skeleton-row').length]).toEqual(['org/a', 5]);
+  await show({ items: [review('a')], rollups: { by_runner_model: [{ total: 1 }] } });
   await press(act('toggle-trigger-review'));
   write('#triggerReviewPR', '7');
   const slow = later();
   api.post.mockReturnValueOnce(slow.promise);
   await submit('#triggerReviewForm');
-  await show(new Error('gone'), { ...REVIEWS, repo: 'org/b' });
-  expect($('#triggerReviewForm')).toBe(null);
-  slow.done({});
+  api.get.mockRejectedValue(failure(400, 'unknown repo'));
+  const field = $<HTMLInputElement>('#autoReviewRepoFilter');
+  field.value = 'wrong';
+  field.dispatchEvent(new Event('change', { bubbles: true }));
   await tick();
-  expect(ui.emitToast.mock.calls).toEqual([['Review queued (queued) for org/a#7 (default).', 'ok']]);
+  expect([texts('.error-detail'), summary(), $$('tr[data-row]').length, $('#autoReviewRollups'), valueOf('#autoReviewRepoFilter')]).toEqual([['HTTP 400: unknown repo'], [0, null], 0, null, 'wrong']);
+  expect($('.repos-inline-error')).toBe(null); // it is told once
+  slow.done({}); // and what was sent is answered as usual
+  await tick();
+  expect([ui.emitToast.mock.calls, valueOf('#triggerReviewPR')]).toEqual([[['Review queued (queued) for org/a#7 (default).', 'ok']], '']);
+  const asked = paths().length;
+  await press(button('Retry'));
+  expect([paths().length - asked, texts('.error-detail')]).toEqual([1, ['HTTP 400: unknown repo']]);
+  api.get.mockResolvedValue({ items: [review('a')] });
+  $<HTMLInputElement>('#autoReviewRepoFilter').value = 'org/a';
+  $('#autoReviewRepoFilter').dispatchEvent(new Event('change', { bubbles: true }));
+  await tick();
+  expect([$('.error-detail'), $$('tr[data-row]').length]).toEqual([null, 1]);
 });
 
 test('a review is asked for the project that is open, unless something else was typed', async () => {

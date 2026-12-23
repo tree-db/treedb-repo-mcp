@@ -4,6 +4,7 @@ import { ADMIN_DISABLED_TIP, filterReviews, formatApiErr, pullRequest, reviewSta
 import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
 import { useActs } from '../../shared/act';
 import { useFrame } from '../../shared/page';
+import { Body, type Part } from '../../shared/tabs';
 import { EmptyState, Link, namesOf, TableArea, TextFilter } from '../../shared/parts';
 import { Feedback, type Said, SlideForm } from './forms';
 
@@ -171,15 +172,35 @@ function Row({ review: r }: { review: Review }) {
   );
 }
 
-export function ReviewPanel({ data, active, admin, slug, filter, onFilter }: { data: Reviews; active: boolean; admin: boolean; slug: string; filter: ReviewFilter; onFilter: (patch: Partial<ReviewFilter>) => void }) {
+function Results({ data, active }: { data: Reviews; active: boolean }) {
   const { state, ui } = useFrame();
-  const { act, again } = useActs();
-  const [open, setOpen] = useState(false);
-  const [said, setSaid] = useState<Said | null>(null);
   const all = data.items || [];
   const reviews: Review[] = filterReviews(all, state.search);
   const names = namesOf(reviews, (r) => r.id);
   useLayoutEffect(() => { if (active) ui.setSearchSummary(reviews.length, all.length, 'reviews'); });
+  return (
+    <>
+      {reviews.length === 0 && all.length === 0 && <EmptyState title="No auto-review runs recorded yet">Trigger a manual review or enable [auto_review] in repos.toml to review allowlisted PRs automatically.</EmptyState>}
+      {reviews.length === 0 && all.length > 0 && <EmptyState title="No review runs match your filter">Adjust the search or status filter to view other runs.</EmptyState>}
+      {reviews.length > 0 && (
+        <TableArea label="Auto reviews">
+          <table className="data-table reviews-table">
+            <colgroup>{['pr', 'sha', 'mode', 'status', 'findings', 'runner', 'tokens', 'updated'].map((col) => <col key={col} className={`col-${col}`} />)}</colgroup>
+            <thead><tr><th scope="col">Repo / PR</th><th scope="col">Head SHA</th><th scope="col">Mode</th><th scope="col">Status</th><th scope="col" className="num">Findings</th><th scope="col">Runner / Model</th><th scope="col" className="num">Tokens / Duration</th><th scope="col">Updated</th></tr></thead>
+            <tbody>{reviews.map((r, i) => <Row key={names[i]} review={r} />)}</tbody>
+          </table>
+        </TableArea>
+      )}
+    </>
+  );
+}
+
+// The filters and the form stay when the reviews cannot be read, so that another filter can be tried.
+export function ReviewPanel({ part, active, admin, slug, filter, onFilter }: { part?: Part<Reviews>; active: boolean; admin: boolean; slug: string; filter: ReviewFilter; onFilter: (patch: Partial<ReviewFilter>) => void }) {
+  const { state, ui } = useFrame();
+  const { act, again } = useActs();
+  const [open, setOpen] = useState(false);
+  const [said, setSaid] = useState<Said | null>(null);
   const target = useRef<HTMLInputElement>(null);
   const project = useRef(slug); // the one of the page
   const offered = useRef(slug); // the one that was put into the field last; anything else was typed
@@ -200,9 +221,9 @@ export function ReviewPanel({ data, active, admin, slug, filter, onFilter }: { d
         const done = status === 'already_queued' ? `Review already queued for ${what}.` : `Review queued (${status}) for ${what}.`;
         setSaid({ tone: 'ok', text: done });
         ui.emitToast(done, 'ok');
-        if (target.current && unchanged()) { // the form can have gone
+        if (unchanged()) {
           form.reset();
-          target.current.value = offered.current = project.current;
+          target.current!.value = offered.current = project.current;
         } // unless the next one is being typed
       },
       onError: (reason) => setSaid({ tone: 'danger', text: reason }),
@@ -222,8 +243,8 @@ export function ReviewPanel({ data, active, admin, slug, filter, onFilter }: { d
           <button type="button" className="btn btn-primary btn-sm" data-action="toggle-trigger-review" disabled={!admin} title={admin ? 'Trigger a manual PR auto-review' : ADMIN_DISABLED_TIP} onClick={() => setOpen(!open)}>Trigger Manual Review</button>
         </div>
       </div>
-      <Setup data={data} />
-      <Rollups rollups={data.rollups?.by_runner_model || []} />
+      {part?.data && <Setup data={part.data} />}
+      <Rollups rollups={part?.data?.rollups?.by_runner_model || []} />
       <SlideForm id="triggerReviewForm" about="review" open={open} admin={admin} submit="Run Review" close="Close" onClose={() => setOpen(false)} onSend={run} below={<Feedback id="triggerReviewMsg" said={said} />}>
         <span className="badge badge-info">Manual Review</span>
         <input ref={target} id="triggerReviewRepo" type="text" placeholder="owner/repo" defaultValue={first} required />
@@ -233,17 +254,7 @@ export function ReviewPanel({ data, active, admin, slug, filter, onFilter }: { d
           {['shadow', 'comment', 'dry_run'].map((mode) => <option key={mode} value={mode}>{mode}</option>)}
         </select>
       </SlideForm>
-      {reviews.length === 0 && all.length === 0 && <EmptyState title="No auto-review runs recorded yet">Trigger a manual review or enable [auto_review] in repos.toml to review allowlisted PRs automatically.</EmptyState>}
-      {reviews.length === 0 && all.length > 0 && <EmptyState title="No review runs match your filter">Adjust the search or status filter to view other runs.</EmptyState>}
-      {reviews.length > 0 && (
-        <TableArea label="Auto reviews">
-          <table className="data-table reviews-table">
-            <colgroup>{['pr', 'sha', 'mode', 'status', 'findings', 'runner', 'tokens', 'updated'].map((col) => <col key={col} className={`col-${col}`} />)}</colgroup>
-            <thead><tr><th scope="col">Repo / PR</th><th scope="col">Head SHA</th><th scope="col">Mode</th><th scope="col">Status</th><th scope="col" className="num">Findings</th><th scope="col">Runner / Model</th><th scope="col" className="num">Tokens / Duration</th><th scope="col">Updated</th></tr></thead>
-            <tbody>{reviews.map((r, i) => <Row key={names[i]} review={r} />)}</tbody>
-          </table>
-        </TableArea>
-      )}
+      <Body part={part} active={active} retry={() => void again()}>{(data) => <Results data={data} active={active} />}</Body>
     </section>
   );
 }
