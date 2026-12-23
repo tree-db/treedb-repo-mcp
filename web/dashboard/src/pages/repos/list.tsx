@@ -5,6 +5,7 @@ import { type Dispatch, type SetStateAction, useLayoutEffect, useRef, useState }
 import { ActButton, CancelButton, useActs } from '../../shared/act';
 import { type Frame, useFrame } from '../../shared/page';
 import { EmptyState, namesOf, TableArea } from '../../shared/parts';
+import { Body, type Part } from '../../shared/tabs';
 import { Feedback, type Said, SlideForm } from './forms';
 
 interface Repo {
@@ -138,16 +139,39 @@ function Row({ repo: r, admin, removing, onRemoving, onSaid }: { repo: Repo; adm
   );
 }
 
-export function RepoPanel({ data, active, admin }: { data: Repos; active: boolean; admin: boolean }) {
+function Listing({ data, active, admin, onSaid }: { data: Repos; active: boolean; admin: boolean; onSaid: (said: Said) => void }) {
   const { state, ui } = useFrame();
-  const { act } = useActs();
-  const [form, setForm] = useState(''); // the open one
-  const [said, setSaid] = useState<Said | null>(null);
   const [removing, setRemoving] = useState<Removing | null>(null);
   const all = data.repos || [];
   const repos: Repo[] = filterRepos(all, state.search);
   const names = namesOf(repos, (r) => r.name);
   useLayoutEffect(() => { if (active) ui.setSearchSummary(repos.length, all.length, 'repos'); });
+  return (
+    <>
+      {repos.length === 0 && all.length === 0 && <EmptyState title="No repositories mounted">Add a GitHub repository or mount a local folder to start indexing.</EmptyState>}
+      {repos.length === 0 && all.length > 0 && <EmptyState title="No repositories match the current filter">Clear the global search query to see all mounted repositories.</EmptyState>}
+      {repos.length > 0 && (
+        <TableArea label="Repositories">
+          <table className="data-table repos-table">
+            <colgroup>{['repo', 'sync', 'size', 'queries', 'retention', 'actions'].map((col) => <col key={col} className={`col-${col}`} />)}</colgroup>
+            <thead><tr><th scope="col">Repository</th><th scope="col">Index / Sync</th><th scope="col" className="num">Size / Symbols</th><th scope="col" className="num">Queries</th><th scope="col">Retention</th><th scope="col">Actions</th></tr></thead>
+            <tbody>
+              {repos.map((r, i) => <Row key={names[i]} repo={r} admin={admin} removing={removing?.name === r.name ? removing : null} onRemoving={setRemoving} onSaid={onSaid} />)}
+            </tbody>
+          </table>
+        </TableArea>
+      )}
+    </>
+  );
+}
+
+// The forms stay when the projects cannot be read, so that a draft is not lost.
+export function RepoPanel({ part, active, admin }: { part?: Part<Repos>; active: boolean; admin: boolean }) {
+  const { ui } = useFrame();
+  const { act, again } = useActs();
+  const [form, setForm] = useState(''); // the open one
+  const [said, setSaid] = useState<Said | null>(null);
+  const data = part?.data;
   const toggle = (which: string) => setForm(form === which ? '' : which);
   // Both forms: a draft stays when it does not work, or when something else was typed meanwhile.
   const send = (about: string, sent: string, form: HTMLFormElement, unchanged: () => boolean, body: object, short: string, done: string) => void act({
@@ -164,9 +188,9 @@ export function RepoPanel({ data, active, admin }: { data: Repos; active: boolea
       <div className="panel-head">
         <div className="repos-head-left">
           <h2 className="panel-title">Mounted Repositories</h2>
-          <span className="badge tabular">{all.length}</span>
-          <OcrPill ocr={data.ocr_runtime || {}} />
-          {!admin && <span className="badge badge-warn" title={ADMIN_DISABLED_TIP}>Read-only</span>}
+          {data && <span className="badge tabular">{(data.repos || []).length}</span>}
+          {data && <OcrPill ocr={data.ocr_runtime || {}} />}
+          {data && !admin && <span className="badge badge-warn" title={ADMIN_DISABLED_TIP}>Read-only</span>}
         </div>
         <div className="repos-head-actions">
           <button type="button" className="btn btn-primary btn-sm" data-action="toggle-add-repo" disabled={!admin} title={admin ? 'Clone and index a GitHub repository' : ADMIN_DISABLED_TIP} onClick={() => toggle('add')}>+ Add GitHub Repo</button>
@@ -198,19 +222,7 @@ export function RepoPanel({ data, active, admin }: { data: Repos; active: boolea
         <input id="mountLocalName" type="text" placeholder="Corpus name (optional)" />
       </SlideForm>
       {said && <Feedback said={said} />}
-      {repos.length === 0 && all.length === 0 && <EmptyState title="No repositories mounted">Add a GitHub repository or mount a local folder to start indexing.</EmptyState>}
-      {repos.length === 0 && all.length > 0 && <EmptyState title="No repositories match the current filter">Clear the global search query to see all mounted repositories.</EmptyState>}
-      {repos.length > 0 && (
-        <TableArea label="Repositories">
-          <table className="data-table repos-table">
-            <colgroup>{['repo', 'sync', 'size', 'queries', 'retention', 'actions'].map((col) => <col key={col} className={`col-${col}`} />)}</colgroup>
-            <thead><tr><th scope="col">Repository</th><th scope="col">Index / Sync</th><th scope="col" className="num">Size / Symbols</th><th scope="col" className="num">Queries</th><th scope="col">Retention</th><th scope="col">Actions</th></tr></thead>
-            <tbody>
-              {repos.map((r, i) => <Row key={names[i]} repo={r} admin={admin} removing={removing?.name === r.name ? removing : null} onRemoving={setRemoving} onSaid={setSaid} />)}
-            </tbody>
-          </table>
-        </TableArea>
-      )}
+      <Body part={part} active={active} retry={() => void again()}>{(data) => <Listing data={data} active={active} admin={admin} onSaid={setSaid} />}</Body>
     </section>
   );
 }

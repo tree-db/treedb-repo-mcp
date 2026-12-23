@@ -681,6 +681,63 @@ test('the GitHub name of a project is put in when it comes later, and never that
   expect(valueOf('#triggerReviewRepo')).toBe('late');
 });
 
+test('the forms of the list stay when the projects cannot be read', async () => {
+  api.get.mockReturnValueOnce(new Promise(() => {}));
+  void page.refresh(at({ overview: { allow_repo_admin: false } }));
+  expect([texts('h2'), $$('.skeleton-row').length, $('#reposSection .badge-warn[title]')]).toEqual([['Mounted Repositories'], 5, null]); // the list says it too
+  await show(undefined, { overview: { allow_repo_admin: true } });
+  await press(act('toggle-add-repo'));
+  write('#newRepoSlug', 'org/new');
+  write('#mountLocalPath', '/docs');
+  await show(failure(500, 'gone'), { repo: 'org/a' });
+  expect([texts('.error-detail'), summary(), $$('tr[data-row]').length, $('#reposSection h2 + .badge'), $('.repos-inline-error')]).toEqual([['HTTP 500: gone'], [0, null], 0, null, null]);
+  expect([valueOf('#newRepoSlug'), valueOf('#mountLocalPath'), $('#addRepoForm').hidden]).toEqual(['org/new', '/docs', false]);
+  const asked = paths().length;
+  await press(button('Retry'));
+  expect(paths().length - asked).toBe(1);
+  await submit('#addRepoForm'); // it also works meanwhile
+  expect([said(), valueOf('#newRepoSlug'), texts('.error-detail')]).toEqual([['Added org/new'], '', ['HTTP 500: gone']]);
+  await show();
+  expect([$('.error-detail'), $$('tr[data-row]').length, valueOf('#mountLocalPath')]).toEqual([null, 2, '/docs']);
+});
+
+test('new numbers for the schema are shown at once, also when the tab was just opened again', async () => {
+  await showStorage({ embedding_telemetry: { recent: [{ repo: 'org/a' }] } }, { indexed_queries: 5 });
+  await show({ items: [] }, REVIEWS);
+  const read = later();
+  api.batch.mockReturnValueOnce(read.promise);
+  const refresh = page.refresh(at(STORAGE));
+  api.get.mockResolvedValueOnce({ indexed_queries: 9 });
+  await press(act('refresh-schema'));
+  const shown = () => [$('#schemaPanel .repos-subline').textContent!.slice(0, 10), $$('.embed-recent-table tbody tr').length];
+  expect([shown(), api.batch.mock.calls.at(-1)![1].signal.aborted]).toEqual([['Indexed: 9', 1], false]);
+  read.done({ results: { dash: part({}), schema: part({ indexed_queries: 6 }) } });
+  await refresh;
+  expect(shown()).toEqual(['Indexed: 9', 0]);
+});
+
+test('a review that was queued leaves the form empty, also when the GitHub name came meanwhile', async () => {
+  const names = { allow_repo_admin: true, repos_list: [{ name: 'short', github_repo: 'org/full' }] };
+  await show({ items: [] }, { ...REVIEWS, repo: 'short', overview: { allow_repo_admin: true } });
+  await press(act('toggle-trigger-review'));
+  for (const refused of [true, false]) {
+    write('#triggerReviewPR', '7');
+    const sent = later();
+    api.post.mockReturnValueOnce(sent.promise);
+    await submit('#triggerReviewForm');
+    await show({ items: [] }, { overview: names });
+    if (refused) sent.fail(failure(400, 'no such project')); else sent.done({});
+    await tick();
+    expect([valueOf('#triggerReviewRepo'), valueOf('#triggerReviewPR')]).toEqual(['org/full', refused ? '7' : '']);
+    if (refused) {
+      write('#triggerReviewPR', '');
+      await show({ items: [] }, { repo: 'other', overview: { allow_repo_admin: true } });
+      await show({ items: [] }, { repo: 'short' });
+      expect(valueOf('#triggerReviewRepo')).toBe('short');
+    }
+  }
+});
+
 test('what was done on one tab does not start the reading of another one again', async () => {
   await show({ items: [review('a')] }, { ...REVIEWS, repo: 'org/a', overview: { allow_repo_admin: true } });
   await press(act('toggle-trigger-review'));

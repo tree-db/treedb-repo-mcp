@@ -120,7 +120,7 @@ function ReposPage({ loaded, replace }: PageProps<Answers>) {
         {SUBVIEWS.map(({ id, label }) => <button key={id} type="button" className="subtab-btn" role="tab" data-subview={id} aria-selected={tab === id} onClick={() => { if (tab !== id) frame.ui.setSubview(id); }}>{label}</button>)}
       </div>
       <Panel tab="list" part={list}>
-        <Body part={list} active={tab === 'list'} retry={again}>{(data) => <RepoPanel data={data} active={tab === 'list'} admin={admin} />}</Body>
+        <RepoPanel part={list} active={tab === 'list'} admin={admin} />
       </Panel>
       <Panel tab="reviews" part={reviews}>
         <ReviewPanel part={reviews} active={tab === 'reviews'} admin={admin} slug={slugOf(frame)} filter={filter} onFilter={(patch) => { filter = { ...filter, ...patch }; again(); }} />

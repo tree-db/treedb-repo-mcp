@@ -198,7 +198,8 @@ function Results({ data, active }: { data: Reviews; active: boolean }) {
 // The filters and the form stay when the reviews cannot be read, so that another filter can be tried.
 export function ReviewPanel({ part, active, admin, slug, filter, onFilter }: { part?: Part<Reviews>; active: boolean; admin: boolean; slug: string; filter: ReviewFilter; onFilter: (patch: Partial<ReviewFilter>) => void }) {
   const { state, ui } = useFrame();
-  const { act, again } = useActs();
+  const { act, again, busy } = useActs();
+  const sending = busy.has('review');
   const [open, setOpen] = useState(false);
   const [said, setSaid] = useState<Said | null>(null);
   const target = useRef<HTMLInputElement>(null);
@@ -208,11 +209,12 @@ export function ReviewPanel({ part, active, admin, slug, filter, onFilter }: { p
   useLayoutEffect(() => {
     const pr = target.current!.form!.elements.namedItem('triggerReviewPR') as HTMLInputElement;
     project.current = { name: state.repo, slug };
+    if (sending) return; // the form is compared with what was sent
     // What somebody has typed stays. With a number, only the GitHub name of the same project may still come.
     if (target.current!.value !== offered.current.slug || (pr.value && state.repo !== offered.current.name)) return;
     offered.current = project.current;
     target.current!.value = slug;
-  }, [state.repo, slug]);
+  }, [state.repo, slug, sending]);
   const run = (text: (field: string) => string, form: HTMLFormElement, unchanged: () => boolean) => {
     const [repo, mode, pr] = [text('triggerReviewRepo'), text('triggerReviewMode'), Number(text('triggerReviewPR'))];
     if (!repo || !Number.isInteger(pr) || pr <= 0) return setSaid({ tone: 'danger', text: 'Enter a valid owner/repo and positive PR number.' });

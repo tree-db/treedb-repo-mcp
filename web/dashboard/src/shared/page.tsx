@@ -43,7 +43,8 @@ export interface PageProps<D> {
   stale: boolean; // that answer is for another address, and the right one is on its way
   failure: Error | null; // nothing could be loaded for the address
   // Newer data for the same address. An answer still on its way is older, and is dropped unless
-  // `part` says that this is only a part of it; `load` then has to keep that part.
+  // `part` says that this is only a part of it; `load` then has to keep that part. A part is also
+  // taken while another address is on its way.
   replace(from: Loaded<D>, data: D, part?: boolean): void;
 }
 
@@ -141,12 +142,12 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
       frame.root.replaceChildren(host);
       const mounted = root = createRoot(host);
       const replace = (from: Loaded<D>, data: D, part = false) => {
-        if (root !== mounted || from.key !== state.key) return; // the page was left, or shows another address
+        if (root !== mounted || from.key !== (part ? state.loaded?.key : state.key)) return; // the page was left, or shows another address
         if (!part) {
           turn += 1;
           asking.abort();
         }
-        draw({ loaded: { key: state.key, frame: state.frame, data }, failure: null });
+        draw({ loaded: { key: from.key, frame: state.frame, data }, failure: null });
       };
       state = { frame, key: keyOf(frame), loaded: null, failure: null, replace };
       asked = frame;
