@@ -1216,7 +1216,7 @@ func (e *Engine) resolveReviewOverlay(ctx context.Context, cfg config.Config, re
 		chunkConfig: cfg.ChunkConfigFingerprint() + "|review",
 	}
 	if e.overlays != nil {
-		e.overlays.pruneStaleBase(repoDir, baseSHA)
+		e.overlays.pruneStaleBase(repoDir, baseSHA, rec.SyncedAt)
 		if cached, found := e.overlays.get(fullKey); found {
 			cp := *cached
 			cp.BaseSyncedAt = rec.SyncedAt

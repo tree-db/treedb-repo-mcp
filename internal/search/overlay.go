@@ -74,7 +74,7 @@ type overlayFile struct {
 	TopDir            string
 	SubDir            string
 	OKFIsConcept      bool
-	OKFIsBundleIndex  bool
+	OKFParsed         bool
 	OKFBundle         string
 	OKFType           string
 	OKFTags           []string
@@ -204,9 +204,19 @@ func estimateCommitOverlayBytes(ov *commitOverlay) int64 {
 		for _, ch := range f.Chunks {
 			total += int64(len(ch.Body)+len(ch.Heading)+len(ch.Title)+len(ch.ID)) + 160
 		}
-		total += int64(len(f.Symbols)) * 256
-		total += int64(len(f.Edges)) * 256
-		total += int64(len(f.Contracts)) * 192
+		for _, sym := range f.Symbols {
+			total += int64(len(sym.ID)+len(sym.Name)+len(sym.NameLower)+len(sym.QualifiedName)+len(sym.Kind)+len(sym.Lang)+len(sym.Path)+len(sym.TopDir)+len(sym.Sig)) + 256
+		}
+		for _, e := range f.Edges {
+			total += int64(len(e.ID)+len(e.CallerName)+len(e.CallerLower)+len(e.CallerQualifiedName)+len(e.CallerKind)+len(e.CalleeName)+len(e.CalleeLower)+len(e.CalleeQualifiedName)+len(e.Kind)+len(e.Lang)+len(e.Path)+len(e.TopDir)+len(e.Snippet)) + 256
+		}
+		for _, ct := range f.Contracts {
+			paramBytes := 0
+			for _, pn := range ct.ParamNames {
+				paramBytes += len(pn) + 16
+			}
+			total += int64(len(ct.ContractID)+len(ct.Method)+len(ct.Path)+len(ct.WirePath)+len(ct.RawPath)+paramBytes+len(ct.Framework)+len(ct.Lang)+len(ct.FilePath)+len(ct.SymbolName)+len(ct.HandlerName)) + 192
+		}
 	}
 	return total
 }
@@ -252,7 +262,7 @@ func (c *commitOverlayCache) evictExpiredLocked(now time.Time) {
 	}
 }
 
-func (c *commitOverlayCache) pruneStaleBase(repoDir, currentBaseSHA string) {
+func (c *commitOverlayCache) pruneStaleBase(repoDir, currentBaseSHA string, currentBaseSyncedAt time.Time) {
 	if c == nil || currentBaseSHA == "" {
 		return
 	}
@@ -262,6 +272,12 @@ func (c *commitOverlayCache) pruneStaleBase(repoDir, currentBaseSHA string) {
 		prev := el.Prev()
 		item := el.Value.(*overlayCacheItem)
 		if item.key.repoDir == repoDir && item.key.baseSHA != currentBaseSHA {
+			// Guard against an older-base request evicting a newer-base overlay
+			// cached concurrently after a sync advanced HEAD.
+			if !currentBaseSyncedAt.IsZero() && item.val != nil && !item.val.BaseSyncedAt.IsZero() && item.val.BaseSyncedAt.After(currentBaseSyncedAt) {
+				el = prev
+				continue
+			}
 			c.removeLocked(el)
 		}
 		el = prev
@@ -576,7 +592,7 @@ func (e *Engine) resolveCommitOverlay(ctx context.Context, ref string) (*commitO
 		chunkConfig: cfg.ChunkConfigFingerprint(),
 	}
 	if e.overlays != nil {
-		e.overlays.pruneStaleBase(repoDir, baseSHA)
+		e.overlays.pruneStaleBase(repoDir, baseSHA, rec.SyncedAt)
 		if cached, found := e.overlays.get(key); found {
 			// Copy struct with current BaseSyncedAt for stability check without mutating cached pointer.
 			cp := *cached
@@ -1520,6 +1536,7 @@ func buildOverlayFileWithOKFAndChunks(cfg config.Config, spec store.TextAnalyzer
 
 	chunkTitle := filepath.Base(normPath)
 	if parsedOKF != nil {
+		f.OKFParsed = true
 		if inBundle || parsedOKF.Role == okf.RoleConcept {
 			f.OKFBundle = bundleInfo.CanonicalBundleKey()
 		}
@@ -1543,11 +1560,8 @@ func buildOverlayFileWithOKFAndChunks(cfg config.Config, spec store.TextAnalyzer
 			if parsedOKF.EffectiveTitle != "" {
 				chunkTitle = sanitizeOverlayUTF8(parsedOKF.EffectiveTitle)
 			}
-		} else if parsedOKF.Role == okf.RoleBundleIndex {
-			f.OKFIsBundleIndex = true
-			if parsedOKF.EffectiveTitle != "" {
-				chunkTitle = sanitizeOverlayUTF8(parsedOKF.EffectiveTitle)
-			}
+		} else if parsedOKF.Role == okf.RoleBundleIndex && parsedOKF.EffectiveTitle != "" {
+			chunkTitle = sanitizeOverlayUTF8(parsedOKF.EffectiveTitle)
 		}
 	}
 
@@ -1921,7 +1935,7 @@ func (e *Engine) searchOverlayCode(
 			clear(pathTerms)
 			totalTerms := fillTermFreqs(spec, ch.Body, bodyTerms)
 			fillTermFreqs(spec, ch.Path, pathTerms)
-			if (f.OKFIsConcept || f.OKFIsBundleIndex) && ch.Title != "" {
+			if f.OKFParsed && ch.Title != "" {
 				fillTermFreqs(spec, ch.Title, pathTerms)
 			}
 			excluded := false

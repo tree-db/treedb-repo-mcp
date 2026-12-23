@@ -76,7 +76,7 @@ func TestCommitOverlayCache_ByteBudgetTTLAndStaleBase(t *testing.T) {
 	// Advancing baseSHA prunes superseded entries for that repo only.
 	kOther := overlayKey{repoDir: "/other", baseSHA: "base1", targetSHA: "t3"}
 	c.put(kOther, makeOverlay(100))
-	c.pruneStaleBase("/r", "base2")
+	c.pruneStaleBase("/r", "base2", time.Time{})
 	if _, ok := c.get(k2); ok {
 		t.Fatal("expected k2 pruned when repo baseSHA advanced")
 	}
