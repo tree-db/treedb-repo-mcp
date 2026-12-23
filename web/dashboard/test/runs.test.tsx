@@ -72,12 +72,25 @@ test('the page buttons wait for the list of a new filter, and not for that of an
   void page.refresh(at({ params: { page: '1' } }));
   expect(click('Older')).toBe('3');
 
-  await show(answer([], { total: 120, offset: 200 }), { params: { page: '5', end: 'E' } });
+  await show(answer([run('a')], { total: 120 }), { params: {} });
+  ui.navigate.mockReset();
+  search(at({ search: 'x' }));
+  expect(click('Older')).toBe(undefined);
+  await show(answer([], { total: 120, offset: 200 }), { params: { page: '5', end: 'E' }, search: '' });
   ui.navigate.mockReset();
   api.get.mockReturnValueOnce(later().promise);
   void page.refresh(at({ params: {}, repo: 'org/new' }));
   click('First page');
   expect(ui.navigate).not.toHaveBeenCalled();
+});
+
+test('a search on a later page goes back to page 1', async () => {
+  vi.useFakeTimers();
+  await show(answer([run('a')], { total: 120, offset: 50 }), { params: { page: '2', end: 'E', client: 'x' } });
+  search(at({ search: 'word' }));
+  await vi.advanceTimersByTimeAsync(300);
+  expect(ui.navigate.mock.calls).toEqual([['runs', { params: { client: 'x' } }]]);
+  expect(api.get).toHaveBeenCalledTimes(1);
 });
 
 test('pages keep the end of the first one, and a filter goes back to page 1', async () => {

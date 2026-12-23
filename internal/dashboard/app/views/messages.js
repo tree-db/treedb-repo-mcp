@@ -1,9 +1,10 @@
 import { tableArea } from '../components.js';
 import { isSubOK } from '../api.js';
+import {
+  ackAgent, BODY_PREVIEW_MAX, buildAgentsPath, buildMessagesPath, dedupeAgents, deliveryOf, formatSendReceipt, isAgentLive,
+  matchesActiveScopeFilters, matchesSearch, MAX_RAIL_LIVE_AGENTS, PAGE_SIZE, replySubject,
+} from './message-rules.js';
 
-const PAGE_SIZE = 30;
-const MAX_RAIL_LIVE_AGENTS = 8;
-const BODY_PREVIEW_MAX = 160;
 const SEARCH_DEBOUNCE_MS = 250;
 
 let mountGen = 0;
@@ -48,53 +49,6 @@ function resetState() {
     includeExpired: false,
   };
   dom = null;
-}
-
-export function buildMessagesPath(ctx, localFilters = null) {
-  const st = ctx?.state || {};
-  const f = localFilters || filters;
-  const params = new URLSearchParams();
-  params.set('limit', '100');
-  if (st.repo) params.set('repo', st.repo);
-  if (f.priority && f.priority !== 'all') params.set('priority', f.priority);
-  if (f.agent && f.agent.trim()) params.set('agent_id', f.agent.trim());
-  if (f.threadId && f.threadId.trim()) params.set('thread_id', f.threadId.trim());
-  if (st.search && st.search.trim()) params.set('q', st.search.trim());
-  if (st.window && st.window !== 'all') params.set('window', st.window);
-  if (f.includeExpired) params.set('include_expired', 'true');
-  return '/api/messages?' + params.toString();
-}
-
-function buildAgentsPath(ctx) {
-  const repo = ctx?.state?.repo || '';
-  const repoQS = repo ? '&repo=' + encodeURIComponent(repo) : '';
-  return '/api/agents?view=now&limit=300' + repoQS;
-}
-
-function isAgentLive(agent) {
-  return Boolean(agent && (agent.push_connected || agent.watch_connected || agent.connected));
-}
-
-function dedupeAgents(agents) {
-  const seen = new Set();
-  const out = [];
-  for (const a of Array.isArray(agents) ? agents : []) {
-    const id = String(a?.agent_id || '').trim();
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    out.push(a);
-  }
-  return out;
-}
-
-function formatSendReceipt(res) {
-  if (!res || typeof res !== 'object') return 'Sent.';
-  if (res.delivery_mode === 'live_push' || Number(res.pushed_live_count || 0) > 0) {
-    const n = Number(res.pushed_live_count || 1);
-    return `Sent · live push (${n})`;
-  }
-  if (res.delivery_mode === 'piggyback') return 'Sent · piggyback';
-  return 'Sent · queued';
 }
 
 function setComposeStatus(text, tone = 'neutral') {
@@ -275,25 +229,6 @@ function renderInlineError(ctx, message) {
   );
 }
 
-function matchesSearch(msg, needle) {
-  if (!needle) return true;
-  const fields = [
-    msg.id,
-    msg.from_agent_id,
-    msg.to_agent_id,
-    msg.subject,
-    msg.body,
-    msg.repo,
-    msg.task_ref,
-    msg.thread_id,
-    msg.priority,
-  ];
-  for (const f of fields) {
-    if (f && String(f).toLowerCase().includes(needle)) return true;
-  }
-  return false;
-}
-
 function renderPriorityCell(ctx, msg) {
   const { el, githubRefLink } = ctx.ui;
   const pri = String(msg.priority || 'normal').toLowerCase();
@@ -321,36 +256,10 @@ function renderPriorityCell(ctx, msg) {
 
 function renderDeliveryCell(ctx, msg) {
   const { el } = ctx.ui;
-  const ackCount = Number(msg.ack_count || 0);
-  const ackText = `${ackCount} ${ackCount === 1 ? 'ack' : 'acks'}`;
-  const ackAgents = msg.ack_by && typeof msg.ack_by === 'object' ? Object.keys(msg.ack_by) : [];
-  const ackTitle = ackAgents.length ? `Acked by: ${ackAgents.join(', ')}` : 'Not acknowledged yet';
-
-  let statusNode;
-  if (msg.delivery_mode === 'live_push' || Number(msg.pushed_live_count || 0) > 0) {
-    const liveN = Number(msg.pushed_live_count || 1);
-    statusNode = el('span', { class: 'status-inline' },
-      el('span', { class: 'sdot ok', 'aria-hidden': 'true' }),
-      el('span', { class: 'mono' }, `live (${liveN}) · ${ackText}`),
-    );
-  } else if (msg.delivery_mode === 'piggyback') {
-    statusNode = el('span', { class: 'status-inline' },
-      el('span', { class: 'sdot info', 'aria-hidden': 'true' }),
-      el('span', { class: 'mono' }, `piggyback · ${ackText}`),
-    );
-  } else if (Number(msg.delivered_count || 0) > 0) {
-    statusNode = el('span', { class: 'status-inline' },
-      el('span', { class: 'sdot info', 'aria-hidden': 'true' }),
-      el('span', { class: 'mono' }, `sent (${msg.delivered_count}) · ${ackText}`),
-    );
-  } else {
-    statusNode = el('div', { class: 'msg-delivery-queued' },
-      el('span', { class: 'badge badge-warn' }, 'queued'),
-      el('span', { class: 'mono muted' }, ackText),
-    );
-  }
-
-  return el('td', { class: 'msg-delivery-cell', title: ackTitle }, statusNode);
+  const { tone, text, title, queued } = deliveryOf(msg);
+  return el('td', { class: 'msg-delivery-cell', title }, queued
+    ? el('div', { class: 'msg-delivery-queued' }, el('span', { class: 'badge badge-warn' }, 'queued'), el('span', { class: 'mono muted' }, text))
+    : el('span', { class: 'status-inline' }, el('span', { class: `sdot ${tone}`, 'aria-hidden': 'true' }), el('span', { class: 'mono' }, text)));
 }
 
 function handleReply(msg) {
@@ -360,14 +269,7 @@ function handleReply(msg) {
   repoManuallyEdited = false;
   dom.taskRefInput.value = String(msg.task_ref || '');
   dom.threadIdInput.value = String(msg.thread_id || msg.id || '');
-  const rawSubj = String(msg.subject || '').trim();
-  if (/^re:\s*/i.test(rawSubj)) {
-    dom.subjectInput.value = rawSubj;
-  } else if (rawSubj) {
-    dom.subjectInput.value = `Re: ${rawSubj}`;
-  } else {
-    dom.subjectInput.value = 'Re: thread';
-  }
+  dom.subjectInput.value = replySubject(msg);
   updateRailSelection();
   if (dom.setComposerOpen) dom.setComposerOpen(true);
   dom.bodyInput.focus();
@@ -377,7 +279,7 @@ async function handleAck(ctx, msg, btn) {
   // A disabled button would lose the keyboard focus.
   if (!ctx || !msg?.id || btn?.getAttribute('aria-disabled')) return;
   const myGen = mountGen;
-  const agentId = msg.to_agent_id === '*' ? 'owner' : (String(msg.to_agent_id || '').trim() || 'owner');
+  const agentId = ackAgent(msg);
   btn?.setAttribute('aria-disabled', 'true');
   try {
     await ctx.api.post('/api/messages/ack', {
@@ -403,24 +305,6 @@ async function handleAck(ctx, msg, btn) {
   } catch {
     // Non-fatal: ack already succeeded; preserve ack status.
   }
-}
-
-function matchesActiveScopeFilters(msg, ctx) {
-  if (!msg || typeof msg !== 'object') return false;
-  const repo = String(ctx?.state?.repo || '').trim().toLowerCase();
-  if (repo && String(msg.repo || '').trim().toLowerCase() !== repo) return false;
-  const prio = String(filters.priority || 'all').trim().toLowerCase();
-  if (prio && prio !== 'all' && String(msg.priority || 'normal').trim().toLowerCase() !== prio) return false;
-  const agent = String(filters.agent || '').trim().toLowerCase();
-  if (agent) {
-    const from = String(msg.from_agent_id || '').trim().toLowerCase();
-    const to = String(msg.to_agent_id || '').trim().toLowerCase();
-    if (from !== agent && to !== agent) return false;
-  }
-  if (!filters.includeExpired && msg.expires_at && Number(msg.expires_at) > 0 && Number(msg.expires_at) * 1000 < Date.now()) {
-    return false;
-  }
-  return true;
 }
 
 function handleFilterThread(threadId, rootMsg = null) {
@@ -453,7 +337,7 @@ function renderFeed(ctx) {
     activeThreadRoot &&
     activeThreadId &&
     String(activeThreadRoot.id || '').trim() === activeThreadId &&
-    matchesActiveScopeFilters(activeThreadRoot, ctx) &&
+    matchesActiveScopeFilters(activeThreadRoot, ctx, filters) &&
     !lastMessages.some((m) => String(m?.id || '') === activeThreadId)
   ) {
     sourceMessages = [...lastMessages, activeThreadRoot];
@@ -989,7 +873,7 @@ async function refresh(ctx, signal) {
   applyDeepLinkParams(ctx);
 
   const reqs = [
-    { id: 'messages', path: buildMessagesPath(ctx) },
+    { id: 'messages', path: buildMessagesPath(ctx, filters) },
     { id: 'agents', path: buildAgentsPath(ctx) },
   ];
 
