@@ -1204,3 +1204,46 @@ func TestTraceStore_PruneStripLegacyPromptBumpsMutationGen(t *testing.T) {
 		t.Fatalf("expected RootOpName=user_input after prune+reconcile, got %+v err=%v", listed.Traces, err)
 	}
 }
+
+func TestTraceStore_PruneStripSkipsWriteSemWhenAlreadyStripped(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{
+		RawPayloadTTL:   14 * 24 * time.Hour,
+		MetadataTTL:     90 * 24 * time.Hour,
+		EnableEngineRLS: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	oldTs := now.Add(-20 * 24 * time.Hour).UnixNano()
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{{
+		TraceID:         "already-stripped-tr",
+		SpanID:          "already-stripped-sp",
+		TenantID:        "tenant-a",
+		StartNs:         oldTs,
+		PayloadStripped: true,
+	}}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	// Hold writeSem exclusively: scanning already-stripped spans must complete
+	// without acquiring writeSem at all.
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatalf("lockWrite: %v", err)
+	}
+	defer ts.unlockWrite()
+
+	pruneCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	pr, err := ts.Prune(pruneCtx, now)
+	if err != nil {
+		t.Fatalf("Prune while writeSem held: %v", err)
+	}
+	if pr.StrippedPayloads != 0 {
+		t.Fatalf("StrippedPayloads = %d, want 0", pr.StrippedPayloads)
+	}
+}
