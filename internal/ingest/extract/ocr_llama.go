@@ -185,9 +185,9 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(rawPNG)
 
 	delays := o.effectiveRetryDelays()
-	altered := false
+	var normal *llamaOCRError // why the normal request was given up for the altered one
 	for retries := 0; ; {
-		reqBody, err := o.encodeRequest(dataURL, altered)
+		reqBody, err := o.encodeRequest(dataURL, normal != nil)
 		if err != nil {
 			return "", pageErr(ErrOCRPageFailed, fmt.Errorf("encode chat request: %w", err))
 		}
@@ -198,21 +198,23 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		outcome := llamaOCRPageFault
-		var oe *llamaOCRError
-		if errors.As(err, &oe) {
-			outcome = oe.outcome
+		oe := &llamaOCRError{llamaOCRPageFault, err}
+		errors.As(err, &oe)
+		if oe.outcome == llamaOCREmpty && normal != nil {
+			// Empty twice: nothing to read. But after a cut-off or a timeout an
+			// empty answer proves nothing, so the first failure stands.
+			if normal.outcome == llamaOCREmpty {
+				return "", nil
+			}
+			oe, err = normal, normal
 		}
-		switch outcome {
+		switch outcome := oe.outcome; outcome {
 		case llamaOCRCutOff, llamaOCREmpty, llamaOCRTimeout:
-			if !altered {
-				altered = true
+			if normal == nil {
+				normal = oe
 				continue
 			}
-			switch outcome {
-			case llamaOCREmpty:
-				return "", nil
-			case llamaOCRTimeout:
+			if outcome == llamaOCRTimeout {
 				return "", mayWorkLater(err)
 			}
 			return "", pageErr(ErrOCRPageFailed, err)

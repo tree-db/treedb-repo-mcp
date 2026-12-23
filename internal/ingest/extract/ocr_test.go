@@ -624,6 +624,8 @@ func TestLlamaPageOCRRetries(t *testing.T) {
 		{"cut off twice", []reply{{200, cutBody}}, "", extract.ErrOCRPageFailed, 2, 1},
 		{"empty, then text", []reply{{200, emptyBody}, {200, okBody}}, "page text", nil, 2, 1},
 		{"empty twice", []reply{{200, emptyBody}}, "", nil, 2, 1},
+		{"cut off, then empty", []reply{{200, cutBody}, {200, emptyBody}}, "", extract.ErrOCRPageFailed, 2, 1},
+		{"cut off, server error, then empty", []reply{{200, cutBody}, {500, ""}, {200, emptyBody}}, "", extract.ErrOCRPageFailed, 3, 2},
 		{"every kind at once stays bounded", []reply{{500, ""}, {200, cutBody}, {500, ""}, {500, ""}}, "", extract.ErrOCRTransient, 4, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -688,11 +690,26 @@ func TestLlamaPageOCRTimeoutCancelAndNoStart(t *testing.T) {
 
 	// A page that takes too long is tried once more with other sampling, because
 	// a model that repeats itself runs into the timeout first.
-	slow := &extract.LlamaPageOCR{EndpointURL: srv.URL, Timeout: 50 * time.Millisecond}
+	slow := &extract.LlamaPageOCR{EndpointURL: srv.URL, Timeout: 250 * time.Millisecond}
 	_, err := slow.OCRPage(context.Background(), pngPath, 1)
 	if !errors.Is(err, extract.ErrOCRTransient) || errors.Is(err, extract.ErrOCRPageFailed) || errors.Is(err, extract.ErrOCRUnavailable) ||
 		!errors.Is(err, context.DeadlineExceeded) || requests.Load() != 2 || altered.Load() != 1 {
 		t.Fatalf("timeout: %v after %d requests (%d altered)", err, requests.Load(), altered.Load())
+	}
+
+	// If the second answer is empty, the page was still not read.
+	lateThenEmpty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if body, _ := io.ReadAll(r.Body); !strings.Contains(string(body), `"repeat_penalty"`) {
+			<-r.Context().Done()
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":""}}]}`)
+	}))
+	defer lateThenEmpty.Close()
+	slow.EndpointURL = lateThenEmpty.URL
+	if _, err := slow.OCRPage(context.Background(), pngPath, 1); !errors.Is(err, extract.ErrOCRTransient) ||
+		!errors.Is(err, context.DeadlineExceeded) || errors.Is(err, extract.ErrOCRPageFailed) {
+		t.Fatalf("timeout, then empty: %v", err)
 	}
 
 	// The caller's own cancellation is not a page failure, also between attempts.

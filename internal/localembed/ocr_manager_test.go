@@ -380,3 +380,48 @@ func TestWithEndpointAdmitsParallelSlots(t *testing.T) {
 		t.Error("embedding servers must keep the server default")
 	}
 }
+
+// TestWithEndpointFreesSlot: neither a server that never becomes ready nor a
+// panic in fn may cost a slot, and the start limit ends the wait for the former.
+func TestWithEndpointFreesSlot(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "llama-server")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	weights := filepath.Join(dir, "weights.gguf")
+	if err := os.WriteFile(weights, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TREEDB_LLAMA_SERVER_BIN", bin)
+	mgr := NewManager()
+	defer mgr.Shutdown()
+	spec := DefaultLightOnOCRSpec(dir)
+	spec.ArtifactFile, spec.ExpectedSHA256 = weights, ""
+	spec.MMProjFilename, spec.MMProjSHA256 = weights, ""
+	spec.ParallelSlots = 1
+	spec.StartTimeout = 300 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := mgr.WithEndpoint(ctx, spec, func(string) error { return nil }); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("server that never becomes ready: %v (caller: %v), want the start limit", err, ctx.Err())
+	}
+
+	inst := mgr.getOrCreate(spec)
+	inst.mu.Lock()
+	inst.cmd, inst.baseURL = &exec.Cmd{}, "http://127.0.0.1:1"
+	inst.mu.Unlock()
+	func() {
+		defer func() { _ = recover() }()
+		_ = mgr.WithEndpoint(ctx, spec, func(string) error { panic("fn") })
+	}()
+	called := false
+	if err := mgr.WithEndpoint(ctx, spec, func(string) error { called = true; return nil }); err != nil || !called {
+		t.Fatalf("call after a failed start and a panic: called=%v err=%v", called, err)
+	}
+	inst.mu.Lock()
+	inst.idleTimer.Stop()
+	inst.cmd = nil
+	inst.mu.Unlock()
+}
