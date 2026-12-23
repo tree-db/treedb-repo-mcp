@@ -375,8 +375,10 @@ function initShell() {
   }
 
   async function refreshOverview(signal, fresh = false) {
-    const ov = await get(buildOverviewPath(fresh), { signal });
+    const { repo } = store.getState();
+    const answer = await get(buildOverviewPath(fresh), { signal });
     if (signal?.aborted) return null;
+    const ov = { ...answer, asked_repo: repo }; // the server answers with the newest name of the project
     store.setOverview(ov);
     populateRepoDropdown(ov);
     renderTriageAndKPIs(ov);

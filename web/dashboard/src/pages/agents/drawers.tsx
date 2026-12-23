@@ -3,8 +3,8 @@ import { relTime } from '@app/components.js';
 import { buildInactiveAgentsURL, headlineForAgent, matchesAgentSearch, runLink, tracesLink } from '@app/views/agent-rules.js';
 import { type ReactNode, useEffect, useState } from 'react';
 import { useFrame } from '../../shared/page';
-import { CopyButton, EmptyState, ErrorState, Skeleton } from '../../shared/parts';
-import { type Agent, namesOf } from './card';
+import { CopyButton, EmptyState, ErrorState, namesOf, Skeleton } from '../../shared/parts';
+import type { Agent } from './card';
 
 function Drawer({ name, title, open, onToggle, children }: { name: string; title: string; open: boolean; onToggle: () => void; children: ReactNode }) {
   return (

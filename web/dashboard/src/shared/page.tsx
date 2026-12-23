@@ -50,8 +50,8 @@ interface Options<D> {
   // Names what the address asks for. Answers with the same name replace each other.
   keyOf(frame: Frame): string;
   load(frame: Frame, loading: Loading<D>): Promise<D | Elsewhere>;
-  // The search field above the page is for this page. 'loaded': only for what is already there.
-  searches?: boolean | 'loaded';
+  // For a page that uses the search field above it: does a new text ask the server, or only choose from what is there?
+  searches?(frame: Frame): boolean;
 }
 
 // The answer of load when the page should go to another address instead.
@@ -60,6 +60,14 @@ export class Elsewhere {
 }
 
 type State<D> = Pick<PageProps<D>, 'loaded' | 'failure' | 'replace'> & { frame: Frame; key: string }
+
+// An address without its search text.
+export function withoutSearch(path: string) {
+  const [start, query] = path.split('?');
+  const params = new URLSearchParams(query);
+  params.delete('q');
+  return `${start}?${params}`;
+}
 
 const SEARCH_DELAY = 200;
 const FrameContext = createContext<Frame | null>(null);
@@ -85,12 +93,25 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
   let turn = 0; // the newest request; older answers are ignored
   let typing: ReturnType<typeof setTimeout> | undefined;
 
+  // What has the focus can go away, or into a tab that is not shown. The function that this gives
+  // back then puts the focus on its table, or else on the page.
+  function holdFocus() {
+    const at = host;
+    const held = document.activeElement as HTMLElement;
+    if (!at.contains(held)) return () => {};
+    const area = held.closest('.table-wrap')?.getAttribute('aria-label');
+    const gone = (node: HTMLElement | null): boolean => node !== at && (!node || node.style.display === 'none' || gone(node.parentElement));
+    return () => {
+      if (!at.isConnected || !gone(held) || ![held, document.body].includes(document.activeElement as HTMLElement)) return;
+      const near = [...at.querySelectorAll<HTMLElement>('.table-wrap')].find((node) => node.getAttribute('aria-label') === area && !gone(node));
+      (near || at).focus({ preventScroll: true });
+    };
+  }
+
   function draw(patch: Partial<State<D>>) {
     state = { ...state, ...patch };
     const { frame, key, loaded, failure, replace } = state;
-    const held = document.activeElement;
-    const area = held?.closest('.table-wrap')?.getAttribute('aria-label');
-    const inside = host.contains(held);
+    const keepFocus = holdFocus();
     // The frame expects the page to be there when this returns, for example to scroll to a part of it.
     flushSync(() => root!.render(
       <FrameContext value={frame}>
@@ -99,11 +120,7 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
         </Guard>
       </FrameContext>,
     ));
-    // What had the focus can be gone. The focus then goes to its table, or else to the page.
-    if (inside && !held!.isConnected && document.activeElement === document.body) {
-      const near = [...host.querySelectorAll<HTMLElement>('.table-wrap')].find((node) => node.getAttribute('aria-label') === area);
-      (near || host).focus({ preventScroll: true });
-    }
+    keepFocus();
   }
 
   const page = {
@@ -113,6 +130,8 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
     mount(frame: Frame) {
       host = document.createElement('div');
       host.tabIndex = -1;
+      // A button can also change a part of the page on its own.
+      host.addEventListener('click', () => setTimeout(holdFocus()), true);
       frame.root.replaceChildren(host);
       const mounted = root = createRoot(host);
       const replace = (from: Loaded<D>, data: D) => {
@@ -144,6 +163,17 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
         draw({ failure: err as Error });
       }
     },
+    // The frame does not refresh when only the search text changes. It is not asked to, because
+    // it would first wait for a refresh that is under way.
+    onSearch(frame: Frame) {
+      clearTimeout(typing);
+      if (!root || !searches) return;
+      draw({ frame, key: keyOf(frame) });
+      if (!searches(frame)) return;
+      typing = setTimeout(() => {
+        page.refresh(frame).catch((err: Error) => frame.ui.emitToast(`Search failed: ${err.message}`, 'danger'));
+      }, SEARCH_DELAY);
+    },
     unmount() {
       clearTimeout(typing);
       const left = root;
@@ -152,19 +182,5 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
       turn += 1;
     },
   };
-  if (!searches) return page;
-  return {
-    ...page,
-    // The frame does not refresh when only the search text changes. It is not asked to, because
-    // it would first wait for a refresh that is under way.
-    onSearch(frame: Frame) {
-      clearTimeout(typing);
-      if (!root) return;
-      draw({ frame, key: keyOf(frame) });
-      if (searches === 'loaded') return;
-      typing = setTimeout(() => {
-        page.refresh(frame).catch((err: Error) => frame.ui.emitToast(`Search failed: ${err.message}`, 'danger'));
-      }, SEARCH_DELAY);
-    },
-  };
+  return page;
 }

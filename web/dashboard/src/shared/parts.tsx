@@ -95,6 +95,17 @@ export function CopyButton({ text, name, children }: { text: string; name: strin
   return <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copy()}>{children}</button>;
 }
 
+// The name of each row, once.
+export function namesOf<T>(items: T[], name: (item: T) => string) {
+  const seen = new Map<string, number>();
+  return items.map((item) => {
+    const own = name(item);
+    const n = (seen.get(own) || 0) + 1;
+    seen.set(own, n);
+    return n > 1 ? `${own}#${n}` : own;
+  });
+}
+
 // "Show more" below a list of which only the first part is shown.
 export function ShowMore({ shown, total, onMore }: { shown: number; total: number; onMore: () => void }) {
   if (shown >= total) return null;
