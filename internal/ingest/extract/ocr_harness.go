@@ -131,7 +131,7 @@ func (h *HarnessPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum 
 	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("%w: page %d: start harness: %v", ErrOCRTransient, pageNum, err)
+		return "", fmt.Errorf("%w: page %d: %w: start harness: %v", ErrOCRTransient, pageNum, ErrOCRUnavailable, err)
 	}
 
 	// Keep the cancellation watcher active until AFTER cmd.Wait() returns so
@@ -162,7 +162,7 @@ func (h *HarnessPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum 
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		return "", fmt.Errorf("%w: page %d: harness timed out after %s", ErrOCRTransient, pageNum, h.effectiveTimeout())
+		return "", fmt.Errorf("%w: page %d: harness timed out after %s: %w", ErrOCRTransient, pageNum, h.effectiveTimeout(), context.DeadlineExceeded)
 	}
 	if overflowed {
 		return "", fmt.Errorf("%w: page %d: harness stdout exceeded %d-byte limit", ErrOCRTransient, pageNum, maxHarnessStdoutBytes)
@@ -171,11 +171,15 @@ func (h *HarnessPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum 
 		return "", fmt.Errorf("%w: page %d: read harness output: %v", ErrOCRTransient, pageNum, readErr)
 	}
 	if waitErr != nil {
+		// The shell's "not executable" and "not found": no page can work.
+		if code := cmd.ProcessState.ExitCode(); code == 126 || code == 127 {
+			waitErr = fmt.Errorf("%w: %w", ErrOCRUnavailable, waitErr)
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
-			return "", fmt.Errorf("%w: page %d: harness failed (%v): %s", ErrOCRTransient, pageNum, waitErr, msg)
+			return "", fmt.Errorf("%w: page %d: harness failed (%w): %s", ErrOCRTransient, pageNum, waitErr, msg)
 		}
-		return "", fmt.Errorf("%w: page %d: harness failed: %v", ErrOCRTransient, pageNum, waitErr)
+		return "", fmt.Errorf("%w: page %d: harness failed: %w", ErrOCRTransient, pageNum, waitErr)
 	}
 
 	// Exit 0 with empty stdout is valid for blank or pure-illustration pages;

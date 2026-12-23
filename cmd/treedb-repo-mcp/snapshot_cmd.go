@@ -71,6 +71,9 @@ func runSnapshot(args []string) error {
 	}
 
 	repoStats, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{Logf: logf})
+	if err == nil {
+		err = repoStats.IncompleteError()
+	}
 	if err != nil {
 		return fmt.Errorf("sync repo: %w", err)
 	}

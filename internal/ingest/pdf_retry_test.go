@@ -1,0 +1,320 @@
+package ingest_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest/extract"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
+)
+
+// pdfFolder is a folder of PDFs whose reads are scripted: read maps the content
+// of a file to the result of the next extraction.
+type pdfFolder struct {
+	t   *testing.T
+	dir string
+	st  *store.Store
+	ext *mockPDFExtractor
+	now time.Time
+
+	read map[string]func() (*extract.ExtractedDoc, error)
+}
+
+func newPDFFolder(t *testing.T, change func(*config.Config)) *pdfFolder {
+	t.Helper()
+	f := &pdfFolder{t: t, dir: t.TempDir(), now: time.Unix(1_800_000_000, 0), read: map[string]func() (*extract.ExtractedDoc, error){}}
+	cfg, err := config.DefaultConfig(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db")
+	cfg.DisableGitHub = true
+	if change != nil {
+		change(&cfg)
+	}
+	if f.st, err = store.Open(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.st.Close() })
+	f.ext = &mockPDFExtractor{version: "v1", extractFn: func(path string) (*extract.ExtractedDoc, error) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		_, content, _ := strings.Cut(string(raw), "\n")
+		return f.read[content]()
+	}}
+	return f
+}
+
+func (f *pdfFolder) write(name, content string, read func() (*extract.ExtractedDoc, error)) {
+	f.t.Helper()
+	if err := os.WriteFile(filepath.Join(f.dir, name), []byte("%PDF-1.7\n"+content), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+	f.read[content] = read
+}
+
+func (f *pdfFolder) opts() ingest.RepoSyncOptions {
+	return ingest.RepoSyncOptions{PDFExtractor: f.ext, Logf: f.t.Logf, Now: func() time.Time { return f.now }}
+}
+
+// sync runs one full sync and checks how many files were extracted.
+func (f *pdfFolder) sync(step string, wantReads int64) ingest.RepoSyncStats {
+	f.t.Helper()
+	before := f.ext.calls.Load()
+	stats, err := ingest.SyncRepo(context.Background(), f.st, f.opts())
+	if err != nil {
+		f.t.Fatalf("%s: %v", step, err)
+	}
+	if got := f.ext.calls.Load() - before; got != wantReads {
+		f.t.Fatalf("%s: %d files extracted, want %d (%+v)", step, got, wantReads, stats)
+	}
+	if next, err := ingest.NextPDFRetry(f.st); err != nil || next != stats.NextRetryAt {
+		f.t.Fatalf("%s: stored retry %d, %v; reported %d", step, next, err, stats.NextRetryAt)
+	}
+	return stats
+}
+
+func (f *pdfFolder) wantRetryIn(step string, stats ingest.RepoSyncStats, d time.Duration) {
+	f.t.Helper()
+	want := int64(0)
+	if d > 0 {
+		want = f.now.Add(d).Unix()
+	}
+	if stats.NextRetryAt != want {
+		f.t.Fatalf("%s: next retry in %ds, want %s", step, stats.NextRetryAt-f.now.Unix(), d)
+	}
+}
+
+func (f *pdfFolder) wantFound(step, word string, want bool) {
+	f.t.Helper()
+	res, err := search.NewEngine(f.st).SearchCode(context.Background(), search.CodeOptions{Query: word, Mode: "lexical", TopK: 3})
+	if err != nil {
+		f.t.Fatalf("%s: search %s: %v", step, word, err)
+	}
+	found := false
+	for _, h := range res.Hits {
+		found = found || strings.Contains(fmt.Sprintf("%+v", h), word)
+	}
+	if found != want {
+		f.t.Fatalf("%s: %s found = %v, want %v", step, word, found, want)
+	}
+}
+
+// pdfText is a read with text: good pages read by OCR, bad ones not.
+func pdfText(word string, good, bad int, change ...func(*extract.ExtractedDoc)) func() (*extract.ExtractedDoc, error) {
+	return func() (*extract.ExtractedDoc, error) {
+		doc := &extract.ExtractedDoc{
+			Title: "Scripted", PageCount: 1, ExtractionQuality: "liteparse_ocr",
+			Pages:        []extract.ExtractedPage{{PageNum: 1, PageLabel: "1", Text: "# Part\n\nThe text says " + word + "."}},
+			OCRReadPages: good, OCRFailedPages: bad, OCRRetryablePages: bad,
+		}
+		if bad > 0 {
+			doc.OCRError = "page 7: scripted failure"
+		}
+		for _, c := range change {
+			c(doc)
+		}
+		return doc, nil
+	}
+}
+
+func pdfForGood(d *extract.ExtractedDoc) { d.OCRRetryablePages = 0 }
+func pdfOutage(d *extract.ExtractedDoc)  { d.OCRUnavailable = true }
+
+func pdfNothingRead(change ...func(*extract.ExtractedDoc)) func() (*extract.ExtractedDoc, error) {
+	return func() (*extract.ExtractedDoc, error) {
+		doc := &extract.ExtractedDoc{PageCount: 1, OCRFailedPages: 1, OCRRetryablePages: 1, OCRError: "page 1: scripted failure"}
+		for _, c := range change {
+			c(doc)
+		}
+		return doc, fmt.Errorf("%w: no text", extract.ErrOCRTransient)
+	}
+}
+
+func pdfBroken() (*extract.ExtractedDoc, error) { return nil, errors.New("scripted extractor failure") }
+
+func TestPDFRetryReadsMissingPageLater(t *testing.T) {
+	f := newPDFFolder(t, nil)
+	f.write("a.pdf", "a", pdfText("wordpartial", 4, 1))
+	s := f.sync("first", 1)
+	if s.FilesIndexed != 1 || s.OCRPagesFailed != 1 || s.FilesDeferred != 0 || s.IncompleteError() != nil {
+		t.Fatalf("first: %+v", s)
+	}
+	f.wantRetryIn("first", s, 10*time.Minute)
+	f.wantFound("first", "wordpartial", true)
+	for i := range 3 {
+		f.sync(fmt.Sprintf("not due %d", i), 0)
+	}
+
+	f.now = f.now.Add(10 * time.Minute)
+	s = f.sync("due, no better", 1)
+	f.wantRetryIn("due, no better", s, time.Hour)
+	if s.FilesUnchanged != 1 {
+		t.Fatalf("due, no better: %+v", s)
+	}
+
+	f.read["a"] = pdfText("wordcomplete", 5, 0)
+	f.sync("not due again", 0)
+	f.now = f.now.Add(time.Hour)
+	s = f.sync("due, read", 1)
+	f.wantRetryIn("due, read", s, 0)
+	f.wantFound("due, read", "wordcomplete", true)
+	f.wantFound("due, read", "wordpartial", false)
+	f.sync("finished", 0)
+}
+
+func TestPDFRetryStops(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		read  func() (*extract.ExtractedDoc, error)
+		waits []time.Duration // after every read; the last one is final
+	}{
+		{"after four attempts", pdfText("wordpartial", 4, 1), []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour, 0}},
+		{"at once if the page cannot be read", pdfText("wordpartial", 4, 1, pdfForGood), []time.Duration{0}},
+		{"no text, after four attempts", pdfNothingRead(), []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour, 0}},
+		{"no text for good", pdfNothingRead(pdfForGood), []time.Duration{0}},
+		{"broken file", pdfBroken, []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPDFFolder(t, nil)
+			f.write("a.pdf", "a", tc.read)
+			for i, wait := range tc.waits {
+				step := fmt.Sprintf("attempt %d", i+1)
+				f.wantRetryIn(step, f.sync(step, 1), wait)
+				f.now = f.now.Add(wait)
+			}
+			f.now = f.now.Add(30 * 24 * time.Hour)
+			if s := f.sync("a month later", 0); s.FilesDeferred != 0 {
+				t.Fatalf("still waiting: %+v", s)
+			}
+			// Other content starts over.
+			f.write("a.pdf", "b", tc.read)
+			f.wantRetryIn("changed", f.sync("changed", 1), tc.waits[0])
+		})
+	}
+
+	// While the backend is down nothing is used up.
+	f := newPDFFolder(t, nil)
+	f.write("a.pdf", "a", pdfText("wordpartial", 0, 5, pdfOutage))
+	for i := range 8 {
+		step := fmt.Sprintf("outage %d", i)
+		f.wantRetryIn(step, f.sync(step, 1), time.Hour)
+		f.now = f.now.Add(time.Hour)
+	}
+	f.read["a"] = pdfText("wordpartial", 4, 1)
+	f.wantRetryIn("backend is back", f.sync("backend is back", 1), 10*time.Minute)
+}
+
+func TestPDFOneBadFileDoesNotStopTheFolder(t *testing.T) {
+	f := newPDFFolder(t, nil)
+	for i := range 18 {
+		f.write(fmt.Sprintf("good%02d.pdf", i), fmt.Sprintf("good%02d", i), pdfText(fmt.Sprintf("wordgood%02d", i), 1, 0))
+	}
+	f.write("broken.pdf", "broken", pdfBroken)
+	f.write("scan.pdf", "scan", pdfNothingRead())
+	s := f.sync("first", 20)
+	if s.FilesIndexed != 18 || s.FilesDeferred != 2 || s.IncompleteError() == nil {
+		t.Fatalf("first: %+v", s)
+	}
+	f.wantFound("first", "wordgood17", true)
+	for i := range 3 {
+		if s = f.sync("waiting", 0); s.FilesDeferred != 2 || s.IncompleteError() == nil {
+			t.Fatalf("waiting %d: files that only wait are not reported: %+v", i, s)
+		}
+	}
+	// A sync of another file knows nothing about them and must not lose them.
+	f.write("extra.pdf", "extra", pdfText("wordextra", 1, 0))
+	if _, err := ingest.SyncRepoPaths(context.Background(), f.st, []string{"extra.pdf"}, f.opts()); err != nil {
+		t.Fatal(err)
+	}
+	f.wantFound("other file", "wordextra", true)
+	f.read["broken"], f.read["scan"] = pdfText("wordrepaired", 1, 0), pdfText("wordscanned", 1, 0)
+	f.now = f.now.Add(10 * time.Minute)
+	if s = f.sync("due", 2); s.FilesDeferred != 0 || s.NextRetryAt != 0 || s.IncompleteError() != nil {
+		t.Fatalf("due: %+v", s)
+	}
+	f.wantFound("due", "wordrepaired", true)
+	f.wantFound("due", "wordscanned", true)
+}
+
+func TestPDFWorseReadKeepsStoredText(t *testing.T) {
+	f := newPDFFolder(t, nil)
+	f.write("a.pdf", "a", pdfText("wordgood", 5, 0))
+	f.sync("first", 1)
+
+	// The file is replaced by a scan that cannot be read now.
+	f.write("a.pdf", "b", pdfNothingRead(pdfOutage))
+	if s := f.sync("new content unreadable", 1); s.FilesDeferred != 1 {
+		t.Fatalf("new content unreadable: %+v", s)
+	}
+	f.wantFound("new content unreadable", "wordgood", true)
+
+	// Back to the first content, but a new extractor version reads less of it.
+	f.write("a.pdf", "a", pdfText("wordworse", 2, 3))
+	f.ext.version = "v2"
+	for i, wait := range []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour, 0} {
+		step := fmt.Sprintf("worse %d", i+1)
+		s := f.sync(step, 1)
+		f.wantRetryIn(step, s, wait)
+		if (s.FilesDeferred == 1) != (wait > 0) {
+			t.Fatalf("%s: %+v", step, s)
+		}
+		f.wantFound(step, "wordgood", true)
+		f.wantFound(step, "wordworse", false)
+		f.now = f.now.Add(wait)
+	}
+	for i := range 3 {
+		f.sync(fmt.Sprintf("settled %d", i), 0)
+	}
+}
+
+func TestPDFTurningOCROnStoresNewText(t *testing.T) {
+	f := newPDFFolder(t, nil)
+	f.write("a.pdf", "a", pdfText("wordwithout", 0, 0))
+	f.sync("without OCR", 1)
+	f.ext.version = "v1+ocr"
+	f.read["a"] = pdfText("wordwith", 50, 1, pdfForGood)
+	f.wantRetryIn("with OCR", f.sync("with OCR", 1), 0)
+	f.wantFound("with OCR", "wordwith", true)
+	f.wantFound("with OCR", "wordwithout", false)
+	f.sync("settled", 0)
+}
+
+func TestPDFRetryWithEmbeddingBackfill(t *testing.T) {
+	f := newPDFFolder(t, func(cfg *config.Config) {
+		cfg.Embedding = config.EmbeddingConfig{Provider: "hashing", Dimensions: 64, Normalize: true}
+	})
+	f.write("a.pdf", "a", pdfText("wordlexical", 4, 1))
+	lexical := f.opts()
+	lexical.SkipEmbeddings = true
+	if _, err := ingest.SyncRepo(context.Background(), f.st, lexical); err != nil {
+		t.Fatal(err)
+	}
+	// The backfill comes before the retry is due and happens to read less.
+	f.read["a"] = pdfText("wordbackfill", 2, 3)
+	s := f.sync("backfill", 1)
+	f.wantRetryIn("backfill", s, 10*time.Minute)
+	if f.st.EmbeddingPending("repo") {
+		t.Fatal("vectors are still missing after the backfill")
+	}
+	res, err := search.NewEngine(f.st).SearchCode(context.Background(), search.CodeOptions{Query: "wordbackfill", Mode: "vector", TopK: 1})
+	if err != nil || len(res.Hits) != 1 {
+		t.Fatalf("vector search: %v, %+v", err, res)
+	}
+	f.sync("not due", 0)
+	f.read["a"] = pdfText("wordcomplete", 5, 0)
+	f.now = f.now.Add(10 * time.Minute)
+	f.wantRetryIn("due", f.sync("due", 1), 0)
+	f.wantFound("due", "wordcomplete", true)
+}

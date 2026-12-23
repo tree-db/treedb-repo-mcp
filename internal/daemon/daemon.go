@@ -255,7 +255,13 @@ type Daemon struct {
 	lastGitHubError    string
 	ghRateLogUntil     time.Time
 	ghPollIntervalFn   func() time.Duration
-	ghPollWakeCh       chan struct{}
+
+	// Next attempt at PDFs that could not be read completely, see doc_retry.go.
+	docRetryMu       sync.Mutex
+	docRetryAt       time.Time // zero = none
+	docRetryWakeCh   chan struct{}
+	docRetryMinDelay time.Duration
+	ghPollWakeCh     chan struct{}
 
 	storageMu          sync.Mutex
 	storageCacheValid  bool
@@ -358,6 +364,8 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 		startedAt:         time.Now().UTC(),
 		ghPollIntervalFn:  opts.GitHubPollIntervalFn,
 		ghPollWakeCh:      make(chan struct{}, 1),
+		docRetryWakeCh:    make(chan struct{}, 1),
+		docRetryMinDelay:  docRetryMinDelay,
 	}
 	if len(cfg.Aliases) > 0 {
 		cp := append([]string(nil), cfg.Aliases...)
@@ -847,17 +855,27 @@ func (d *Daemon) runStoreWriteLocked(ctx context.Context, fn func(st *store.Stor
 }
 
 func (d *Daemon) syncRepo(ctx context.Context, st *store.Store, opts ingest.RepoSyncOptions) (ingest.RepoSyncStats, error) {
-	if d != nil && d.syncRepoFn != nil {
-		return d.syncRepoFn(ctx, st, opts)
+	if d == nil {
+		return ingest.SyncRepo(ctx, st, opts)
 	}
-	return ingest.SyncRepo(ctx, st, opts)
+	syncFn := d.syncRepoFn
+	if syncFn == nil {
+		syncFn = ingest.SyncRepo
+	}
+	stats, err := syncFn(ctx, st, opts)
+	d.noteFullSync(stats, err)
+	return stats, err
 }
 
 func (d *Daemon) syncRepoPaths(ctx context.Context, st *store.Store, paths []string, opts ingest.RepoSyncOptions) (ingest.RepoSyncStats, error) {
 	if d != nil && d.syncRepoPathsFn != nil {
 		return d.syncRepoPathsFn(ctx, st, paths, opts)
 	}
-	return ingest.SyncRepoPaths(ctx, st, paths, opts)
+	stats, err := ingest.SyncRepoPaths(ctx, st, paths, opts)
+	if d != nil && err == nil {
+		d.notePartialSync(stats.NextRetryAt)
+	}
+	return stats, err
 }
 
 func (d *Daemon) syncGitHub(ctx context.Context, st *store.Store, client *ingest.GitHubClient, fromCacheOnly bool, opts ingest.GitHubSyncOptions) (ingest.GitHubSyncStats, error) {
@@ -1266,10 +1284,16 @@ func (d *Daemon) RunEmbeddingBackfill(ctx context.Context, progressFn func(done,
 
 // syncRepoLocked runs a full incremental SyncRepo while holding d.syncMu.
 func (d *Daemon) syncRepoLocked(ctx context.Context) (ingest.RepoSyncStats, error) {
+	return d.syncRepoLockedOpts(ctx, func(*store.Store) ingest.RepoSyncOptions {
+		return ingest.RepoSyncOptions{Logf: d.logf}
+	})
+}
+
+func (d *Daemon) syncRepoLockedOpts(ctx context.Context, options func(*store.Store) ingest.RepoSyncOptions) (ingest.RepoSyncStats, error) {
 	var stats ingest.RepoSyncStats
 	err := d.runStoreWriteLocked(ctx, func(st *store.Store) error {
 		var sErr error
-		stats, sErr = d.syncRepo(ctx, st, ingest.RepoSyncOptions{Logf: d.logf})
+		stats, sErr = d.syncRepo(ctx, st, options(st))
 		return sErr
 	})
 	if err != nil {
@@ -1559,6 +1583,12 @@ func (d *Daemon) StartBackgroundSync(ctx context.Context) func() {
 	go func() {
 		defer wg.Done()
 		d.runStoreReopenLoop(ctx)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		d.runDocRetryLoop(ctx)
 	}()
 
 	warmupDone := d.startVectorWarmup(ctx)

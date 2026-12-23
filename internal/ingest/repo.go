@@ -65,10 +65,19 @@ type RepoFileMeta struct {
 	ExtractionQuality        string    `json:"extraction_quality,omitempty"`
 	ComplexPageCount         int       `json:"complex_page_count,omitempty"`
 	OutlineCount             int       `json:"outline_count,omitempty"`
-	DocCitationsVersion      string    `json:"doc_citations_version,omitempty"`
-	DocEdgeCount             int       `json:"doc_edge_count,omitempty"`
-	OKFVersion               string    `json:"okf_version,omitempty"`
-	OKFBundleContext         string    `json:"okf_bundle_context,omitempty"`
+	// A PDF that could not be read completely, see pdf_retry.go. SHA256 always
+	// describes the stored chunks; RetryDeferred says that the file has newer or
+	// other content that could not be stored yet.
+	OCRReadPages        int    `json:"ocr_read_pages,omitempty"`
+	OCRFailedPages      int    `json:"ocr_failed_pages,omitempty"`
+	RetryKey            string `json:"retry_key,omitempty"`
+	RetryAttempts       int    `json:"retry_attempts,omitempty"`
+	RetryAt             int64  `json:"retry_at,omitempty"`
+	RetryDeferred       bool   `json:"retry_deferred,omitempty"`
+	DocCitationsVersion string `json:"doc_citations_version,omitempty"`
+	DocEdgeCount        int    `json:"doc_edge_count,omitempty"`
+	OKFVersion          string `json:"okf_version,omitempty"`
+	OKFBundleContext    string `json:"okf_bundle_context,omitempty"`
 }
 
 // RepoSyncStats reports the delta applied by one SyncRepo or SyncRepoPaths call.
@@ -83,6 +92,12 @@ type RepoSyncStats struct {
 	SymbolsWritten      int    `json:"symbols_written,omitempty"`
 	EdgesWritten        int    `json:"edges_written,omitempty"`
 	OversizedEmbedTexts int    `json:"oversized_embed_texts,omitempty"`
+	// FilesDeferred counts PDFs whose present content is not indexed yet;
+	// OCRPagesFailed counts pages that could not be read in this sync, and
+	// NextRetryAt is the earliest scheduled retry (Unix seconds, 0 = none).
+	FilesDeferred  int   `json:"files_deferred,omitempty"`
+	OCRPagesFailed int   `json:"ocr_pages_failed,omitempty"`
+	NextRetryAt    int64 `json:"next_retry_at,omitempty"`
 }
 
 // RepoSyncOptions configures repo ingestion logging, document extraction, and batching.
@@ -94,6 +109,7 @@ type RepoSyncOptions struct {
 	PageOCR          extract.PageOCR
 	ProgressFn       func(done, total int)
 	Logf             func(format string, args ...any)
+	Now              func() time.Time // clock for retries of incomplete PDFs (default time.Now)
 }
 
 // testBeforeRepoReachRebuild is an optional hook used by unit tests to
@@ -204,6 +220,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	if err := syncFileList(ctx, st, repoRoot, changedPaths, allRepoFiles, existingMeta, &stats, opts); err != nil {
 		return stats, err
 	}
+	stats.NextRetryAt = nextRetryAt(existingMeta)
 	syncDur := time.Since(syncStart)
 	ciStart := time.Now()
 	if err := syncCITopology(st, repoRoot, allRepoFiles, prevWorkflowSHAs, existingMeta, workflowsDeleted); err != nil {
@@ -526,6 +543,7 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		if err := syncFileList(ctx, st, repoRoot, toIndex, nil, existing, &stats, opts); err != nil {
 			return stats, err
 		}
+		stats.NextRetryAt = nextRetryAt(existing)
 	}
 	// Persist sync_state before RebuildCodeGraphReachIndexContext and
 	// RebuildVectorIndexesContext so commit-pinned overlay queries do not stay
@@ -1398,6 +1416,13 @@ func syncFileList(
 			pageOCR = buildDefaultPageOCR(cfg)
 		}
 	}
+	// One limit for the whole run: if the OCR backend is down, the remaining
+	// PDFs keep their own text and are read again later.
+	pageOCR = extract.LimitOCROutage(pageOCR)
+	now := time.Now
+	if opts.Now != nil {
+		now = opts.Now
+	}
 	richDocExtractor := opts.RichDocExtractor
 	if richDocExtractor == nil {
 		richDocExtractor = &extract.RichDocExtractor{
@@ -1426,6 +1451,9 @@ func syncFileList(
 		docEdges               []pendingDocEdge
 		outline                *pendingOutline
 		meta                   RepoFileMeta
+		deferred               bool   // present content not indexed; the stored one stays
+		pagesFailed            int    // pages OCR could not read in this sync
+		note                   string // why, for the log
 		err                    error
 	}
 
@@ -1455,6 +1483,8 @@ func syncFileList(
 		isSkippedQuality := prev.ChunkCount == 0 &&
 			(prev.ExtractionQuality == "scanned_no_text" ||
 				prev.ExtractionQuality == "truncated_no_text" ||
+				prev.ExtractionQuality == pdfNoTextQuality ||
+				prev.ExtractionQuality == pdfFailedQuality ||
 				prev.ExtractionQuality == "corrupt_pdf")
 		embedMatches := isSkippedQuality || !hasEmbedder || (prev.EmbedFingerprint != "" && cfg.Embedding.MatchesFingerprint(prev.EmbedFingerprint))
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
@@ -1462,8 +1492,13 @@ func syncFileList(
 		extractCfgMatches := prev.ExtractConfigFingerprint == wantExtractCfg
 		docCitationsMatch := !hasDocEdges || isSkippedQuality || prev.DocCitationsVersion == DocCitationsVersion
 		citationsBackfillOnly := false
-		if hadPrev && prev.SHA256 == shaHex && extractorMatches && extractCfgMatches && embedMatches && chunkMatches &&
-			(prev.ChunkCount > 0 || isSkippedQuality) {
+		retryKey := pdfRetryKey(shaHex, wantExtractorVersion, wantExtractCfg, cfg.EffectivePDFOCRTimeout())
+		if hadPrev && prev.RetryDeferred && pdfRetryWaiting(prev, retryKey, now()) {
+			return processedRepoFile{norm: norm, deferred: true}
+		}
+		matches := hadPrev && prev.SHA256 == shaHex && extractorMatches && extractCfgMatches && embedMatches && chunkMatches &&
+			(prev.ChunkCount > 0 || isSkippedQuality)
+		if matches && !pdfRetryDue(prev, retryKey, now()) {
 			if docCitationsMatch {
 				if hasEmbedder && !isSkippedQuality && prev.EmbedFingerprint != wantEmbedFP {
 					updatedMeta := prev
@@ -1546,7 +1581,8 @@ func syncFileList(
 			skipReplaceParent := replaceParent
 			skipDeleteOutline := deleteOutline
 			skipDocEdgeReplace := docEdgeReplace
-			if quality == "scanned_no_text" || quality == "corrupt_pdf" || quality == "truncated_no_text" {
+			if quality == "scanned_no_text" || quality == "corrupt_pdf" || quality == "truncated_no_text" ||
+				quality == pdfNoTextQuality || quality == pdfFailedQuality {
 				// Always purge any orphaned chunks/outlines/doc_edges on terminal skip outcomes,
 				// even if previous RepoFilesMeta was missing after an earlier partial failure.
 				skipReplaceParent = []byte(parentID)
@@ -1564,6 +1600,50 @@ func syncFileList(
 				deleteOutline:          skipDeleteOutline,
 				meta:                   meta,
 			}
+		}
+
+		// incomplete settles a read with failed pages or without a result. The
+		// second value is the record to copy the retry fields from when the new
+		// result is to be stored; then the first value is unused.
+		incomplete := func(read pdfRead, giveUpQuality, cause string) (processedRepoFile, *RepoFileMeta) {
+			decision, rec := decidePDFRead(prev, retryKey, shaHex, pdfStored{
+				current:   embedMatches && chunkMatches,
+				matches:   matches && docCitationsMatch,
+				readPages: storedOCRReadPages(prev, cfg.EffectivePDFOCRMaxPages()),
+			}, read, now())
+			res := processedRepoFile{norm: norm, metaOnly: true, meta: rec, pagesFailed: read.failedPages, note: cause}
+			switch decision {
+			case pdfStore:
+				return res, &rec
+			case pdfKeep:
+				// Settled for these settings, even if the chunks are older. All that
+				// the unchanged test compares must match, or every sync reads again.
+				res.unchanged = true
+				res.meta.ExtractorVersion, res.meta.ExtractConfigFingerprint = wantExtractorVersion, wantExtractCfg
+				if hasDocEdges {
+					res.meta.DocCitationsVersion = DocCitationsVersion
+				}
+			case pdfDefer:
+				res.deferred = true
+				if !hadPrev {
+					res.meta.Path, res.meta.SizeBytes, res.meta.Ext, res.meta.Lang = norm, info.Size(), ext, lang
+					res.meta.TopDir, res.meta.SubDir, res.meta.UpdatedAt = topDir, subDir, updatedAt
+					res.meta.IndexedAt, res.meta.SkippedReason = now().UTC(), pdfDeferredReason
+				}
+			case pdfGiveUp:
+				pageCount := 0
+				if doc != nil {
+					pageCount = doc.PageCount
+				}
+				res = buildSkippedPDFMeta(giveUpQuality, pageCount)
+				rec.OCRFailedPages = read.failedPages
+				copyPDFRetry(&res.meta, rec) // a longer time limit starts over
+				res.pagesFailed, res.note = read.failedPages, cause
+			}
+			return res, nil
+		}
+		readFrom := func(doc *extract.ExtractedDoc, noResult bool) pdfRead {
+			return pdfRead{readPages: doc.OCRReadPages, failedPages: doc.OCRFailedPages, retryable: doc.OCRRetryablePages > 0, outage: doc.OCRUnavailable, noResult: noResult}
 		}
 
 		if extErr != nil {
@@ -1587,14 +1667,16 @@ func syncFileList(
 				return buildSkippedPDFMeta("truncated_no_text", pageCount)
 			case errors.Is(extErr, extract.ErrCorruptPDF):
 				return buildSkippedPDFMeta("corrupt_pdf", pageCount)
-			case errors.Is(extErr, extract.ErrOCRTransient), errors.Is(extErr, extract.ErrOCRRecursionGuard):
-				// Transient OCR errors and recursion guard rejections must NOT wipe
-				// existing chunks/outlines AND must return an error so sync_state
-				// HeadCommit is NOT falsely marked clean past a failed PDF.
+			case errors.Is(extErr, extract.ErrOCRRecursionGuard):
+				// A wrong setup, not a bad file: nothing could be read correctly.
 				return processedRepoFile{norm: norm, err: fmt.Errorf("extract pdf %s: %w", norm, extErr)}
+			case errors.Is(extErr, extract.ErrOCRTransient) && doc != nil && doc.OCRFailedPages > 0:
+				res, _ := incomplete(readFrom(doc, true), pdfNoTextQuality, extErr.Error())
+				return res
 			default:
-				// Transient/I/O/timeout extraction failures must NOT wipe existing chunks/outlines.
-				return processedRepoFile{norm: norm, err: fmt.Errorf("extract pdf %s: %w", norm, extErr)}
+				// One file that cannot be extracted costs that file, not the sync.
+				res, _ := incomplete(pdfRead{retryable: true, noResult: true}, pdfFailedQuality, extErr.Error())
+				return res
 			}
 		}
 		if doc == nil {
@@ -1633,11 +1715,22 @@ func syncFileList(
 		if doc.ExtractorVersion == "" {
 			doc.ExtractorVersion = wantExtractorVersion
 		}
+		var retryRec *RepoFileMeta
+		if doc.OCRFailedPages > 0 {
+			var res processedRepoFile
+			if res, retryRec = incomplete(readFrom(doc, false), pdfNoTextQuality, doc.OCRError); retryRec == nil {
+				return res
+			}
+		}
 		pdfRes, chunkErr := ChunkExtractedPDF(parentID, norm, doc, cfg)
 		if chunkErr != nil {
 			return processedRepoFile{norm: norm, err: chunkErr}
 		}
 		if pdfRes == nil || len(pdfRes.Chunks) == 0 {
+			if doc.OCRFailedPages > 0 {
+				res, _ := incomplete(readFrom(doc, true), pdfNoTextQuality, doc.OCRError)
+				return res
+			}
 			if doc.Truncated {
 				return buildSkippedPDFMeta("truncated_no_text", doc.PageCount)
 			}
@@ -1749,6 +1842,10 @@ func syncFileList(
 			meta.DocCitationsVersion = DocCitationsVersion
 			meta.DocEdgeCount = len(fileDocEdges)
 		}
+		meta.OCRReadPages = doc.OCRReadPages
+		if retryRec != nil {
+			copyPDFRetry(&meta, *retryRec)
+		}
 		return processedRepoFile{
 			norm:                   norm,
 			parentToReplace:        replaceParent,
@@ -1759,7 +1856,9 @@ func syncFileList(
 				id:     []byte(parentID),
 				docRaw: outlineRaw,
 			},
-			meta: meta,
+			meta:        meta,
+			pagesFailed: doc.OCRFailedPages,
+			note:        doc.OCRError,
 		}
 	}
 
@@ -2584,8 +2683,23 @@ func syncFileList(
 		if res.err != nil {
 			return res.err
 		}
-		if res.unchanged {
-			stats.FilesUnchanged++
+		stats.OCRPagesFailed += res.pagesFailed
+		if res.note != "" && opts.Logf != nil {
+			switch {
+			case res.deferred:
+				opts.Logf("[ingest] %s: not indexed now, trying again %s: %s", res.norm, retryTimeText(res.meta.RetryAt), res.note)
+			case res.pagesFailed > 0:
+				opts.Logf("[ingest] %s: %d pages could not be read by OCR and keep their own text: %s", res.norm, res.pagesFailed, res.note)
+			default:
+				opts.Logf("[ingest] %s: skipped: %s", res.norm, res.note)
+			}
+		}
+		if res.unchanged || res.deferred {
+			if res.deferred {
+				stats.FilesDeferred++
+			} else {
+				stats.FilesUnchanged++
+			}
 			if res.metaOnly {
 				unchangedMetaUpgrades = append(unchangedMetaUpgrades, res.meta)
 				if len(unchangedMetaUpgrades) >= opts.BatchChunks {
@@ -2755,6 +2869,9 @@ func syncFileList(
 		if err := st.MarkNativeCodeGraphReadyOnly(); err != nil {
 			return fmt.Errorf("mark native code graph ready: %w", err)
 		}
+	}
+	if (stats.FilesDeferred > 0 || stats.OCRPagesFailed > 0) && opts.Logf != nil {
+		opts.Logf("[ingest] incomplete PDFs: %d files not indexed yet, %d pages not read by OCR in this sync", stats.FilesDeferred, stats.OCRPagesFailed)
 	}
 	if stats.OversizedEmbedTexts > 0 && opts.Logf != nil {
 		opts.Logf("warning: %d prepared repo embedding texts exceeded embedder context window (max_context_tokens=%d); consider lowering --chunk-size", stats.OversizedEmbedTexts, cfg.Embedding.MaxContextTokens)
