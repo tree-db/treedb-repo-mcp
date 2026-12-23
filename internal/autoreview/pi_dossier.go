@@ -3,6 +3,8 @@ package autoreview
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -21,6 +23,8 @@ import (
 const (
 	piDossierMaxChars         = 40_000
 	piDossierTimeout          = 6 * time.Second
+	piDossierSyncWaitMax      = 45 * time.Second
+	piDossierSyncPollBase     = time.Second
 	piDossierMaxResponseBytes = 256 * 1024
 )
 
@@ -42,14 +46,17 @@ type piDossierSpan struct {
 }
 
 type piReviewContextResult struct {
-	text       string
-	hasDrift   bool
-	drift      bool
-	baseCommit string
-	headCommit string
-	nextOffset int
-	pageToken  string
-	ok         bool
+	text            string
+	hasDrift        bool
+	drift           bool
+	baseCommit      string
+	headCommit      string
+	nextOffset      int
+	pageToken       string
+	ok              bool
+	syncInvalidated bool
+	timedOut        bool
+	errText         string
 }
 
 func (r piReviewContextResult) matches(baseSHA, headSHA string) bool {
@@ -87,23 +94,135 @@ func augmentPiPrompt(prompt, dossier string) string {
 // before Turn 1. Returns "" on any unavailable, mismatched, or timed-out call
 // so the review degrades gracefully.
 func pregatherPiReviewDossier(ctx context.Context, mcpURL, authHeader, traceID string, req ReviewRequest) string {
+	dossier, _ := pregatherPiReviewDossierWithWait(ctx, mcpURL, authHeader, traceID, req, 0, nil)
+	return dossier
+}
+
+func piDossierSyncPollDelay(attempt int, base time.Duration) time.Duration {
+	if base <= 0 {
+		base = piDossierSyncPollBase
+	}
+	switch attempt {
+	case 1:
+		return base
+	case 2:
+		return 2 * base
+	case 3:
+		return 3 * base
+	default:
+		return 5 * base
+	}
+}
+
+func fetchPiDossierHunksAndEvidence(
+	ctx context.Context,
+	client *http.Client,
+	urlStr string,
+	headers map[string]string,
+	repo, baseSHA, headSHA string,
+	outlineRes piReviewContextResult,
+	callTimeout time.Duration,
+) (string, string) {
+	validOutline := outlineRes.matches(baseSHA, headSHA)
+	if callTimeout <= 0 {
+		callTimeout = piDossierTimeout
+	}
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+
+	var (
+		wg          sync.WaitGroup
+		hunks1Res   piReviewContextResult
+		evidenceRes piReviewContextResult
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		hunks1Res = callReviewContextMCP(callCtx, client, urlStr, headers, repo, baseSHA, headSHA, "hunks", 0, "")
+	}()
+	go func() {
+		defer wg.Done()
+		evidenceRes = callReviewContextMCP(callCtx, client, urlStr, headers, repo, baseSHA, headSHA, "evidence", 0, "")
+	}()
+	wg.Wait()
+
+	for _, r := range []piReviewContextResult{hunks1Res, evidenceRes} {
+		if r.syncInvalidated {
+			return "", r.errText
+		}
+	}
+
+	validHunks1 := hunks1Res.matches(baseSHA, headSHA)
+	validEvidence := evidenceRes.matches(baseSHA, headSHA)
+	if !validOutline && !validHunks1 && !validEvidence {
+		return "", ""
+	}
+
+	var (
+		hunks2Res   piReviewContextResult
+		validHunks2 bool
+	)
+	if validHunks1 && hunks1Res.nextOffset > 0 && strings.TrimSpace(hunks1Res.pageToken) != "" {
+		hunks2Res = callReviewContextMCP(callCtx, client, urlStr, headers, repo, baseSHA, headSHA, "hunks", hunks1Res.nextOffset, hunks1Res.pageToken)
+		if hunks2Res.syncInvalidated {
+			return "", hunks2Res.errText
+		}
+		validHunks2 = hunks2Res.matches(baseSHA, headSHA)
+	}
+
+	return formatPiReviewDossier(
+		repo, baseSHA, headSHA,
+		outlineRes.text, validOutline,
+		hunks1Res.text, validHunks1,
+		hunks2Res.text, validHunks2,
+		evidenceRes.text, validEvidence,
+		piDossierMaxChars,
+	), ""
+}
+
+// pregatherPiReviewDossierWithWait behaves like pregatherPiReviewDossier on the
+// happy path and on non-sync errors (degrading gracefully to ""). When the MCP
+// server explicitly reports that the base index is invalidated by an in-progress
+// or interrupted sync and syncWaitMax > 0, it polls a lightweight outline probe
+// up to syncWaitMax (bounded by ctx) before fetching the dossier. If the base
+// index remains invalidated when syncWaitMax expires, it returns a retryable
+// fail-closed error so the caller does not waste LLM tokens against an
+// invalidated base index.
+func pregatherPiReviewDossierWithWait(
+	ctx context.Context,
+	mcpURL, authHeader, traceID string,
+	req ReviewRequest,
+	syncWaitMax time.Duration,
+	logf func(string, ...any),
+) (string, error) {
+	return pregatherPiReviewDossierWithOpts(ctx, mcpURL, authHeader, traceID, req, syncWaitMax, piDossierSyncPollBase, piDossierTimeout, logf)
+}
+
+func pregatherPiReviewDossierWithOpts(
+	ctx context.Context,
+	mcpURL, authHeader, traceID string,
+	req ReviewRequest,
+	syncWaitMax, pollBase, callTimeout time.Duration,
+	logf func(string, ...any),
+) (string, error) {
 	urlStr := strings.TrimSpace(mcpURL)
 	repo := strings.TrimSpace(req.Repo)
 	baseSHA := strings.ToLower(strings.TrimSpace(req.BaseSHA))
 	headSHA := strings.ToLower(strings.TrimSpace(req.HeadSHA))
 	if urlStr == "" || repo == "" || !IsValidCommitSHA(baseSHA) || !IsValidCommitSHA(headSHA) {
-		return ""
+		return "", nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return ""
+		return "", nil
 	}
-	callCtx, cancel := context.WithTimeout(ctx, piDossierTimeout)
-	defer cancel()
-
-	client := &http.Client{Timeout: piDossierTimeout}
+	if callTimeout <= 0 {
+		callTimeout = piDossierTimeout
+	}
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	client := &http.Client{Timeout: callTimeout}
 	headers := buildPiMCPHeaders(authHeader, traceID)
 
 	var (
@@ -126,12 +245,93 @@ func pregatherPiReviewDossier(ctx context.Context, mcpURL, authHeader, traceID s
 		evidenceRes = callReviewContextMCP(callCtx, client, urlStr, headers, repo, baseSHA, headSHA, "evidence", 0, "")
 	}()
 	wg.Wait()
+	cancel()
+
+	syncErrText := ""
+	for _, r := range []piReviewContextResult{outlineRes, hunks1Res, evidenceRes} {
+		if r.syncInvalidated && syncErrText == "" {
+			syncErrText = r.errText
+		}
+	}
+
+	waitForSyncClear := func(initialErr string) (string, error) {
+		errText := initialErr
+		if syncWaitMax <= 0 {
+			return "", fmt.Errorf("%w: %s", ErrRetryableRunner, truncateErrSnippet(errText, 300))
+		}
+		if cErr := ctx.Err(); cErr != nil {
+			return "", cErr
+		}
+		if logf != nil {
+			logf("autoreview: base index mid-sync for %s#%d@%s; waiting up to %s for sync to clear", repo, req.PRNumber, shortSHA(headSHA), syncWaitMax)
+		}
+		deadline := time.Now().Add(syncWaitMax)
+		for attempt := 1; ; attempt++ {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return "", fmt.Errorf("%w: %s", ErrRetryableRunner, truncateErrSnippet(errText, 300))
+			}
+			delay := piDossierSyncPollDelay(attempt, pollBase)
+			if delay > remaining {
+				delay = remaining
+			}
+			if sErr := sleepWithContext(ctx, delay); sErr != nil {
+				return "", sErr
+			}
+			probeTimeout := time.Until(deadline)
+			if probeTimeout <= 0 {
+				return "", fmt.Errorf("%w: %s", ErrRetryableRunner, truncateErrSnippet(errText, 300))
+			}
+			if probeTimeout > callTimeout {
+				probeTimeout = callTimeout
+			}
+			probeCtx, probeCancel := context.WithTimeout(ctx, probeTimeout)
+			probe := callReviewContextMCP(probeCtx, client, urlStr, headers, repo, baseSHA, headSHA, "outline", 0, "")
+			probeTimedOut := probe.timedOut || errors.Is(probeCtx.Err(), context.DeadlineExceeded)
+			probeCancel()
+			if probe.syncInvalidated {
+				if probe.errText != "" {
+					errText = probe.errText
+				}
+				continue
+			}
+			if probeTimedOut {
+				if cErr := ctx.Err(); cErr != nil {
+					return "", cErr
+				}
+				continue
+			}
+			if probe.matches(baseSHA, headSHA) {
+				followTimeout := time.Until(deadline)
+				if followTimeout <= 0 {
+					return "", fmt.Errorf("%w: %s", ErrRetryableRunner, truncateErrSnippet(errText, 300))
+				}
+				if followTimeout > callTimeout {
+					followTimeout = callTimeout
+				}
+				dossier, followSyncErr := fetchPiDossierHunksAndEvidence(ctx, client, urlStr, headers, repo, baseSHA, headSHA, probe, followTimeout)
+				if followSyncErr != "" {
+					errText = followSyncErr
+					continue
+				}
+				return dossier, nil
+			}
+			if cErr := ctx.Err(); cErr != nil {
+				return "", cErr
+			}
+			return "", nil
+		}
+	}
+
+	if syncErrText != "" && syncWaitMax > 0 {
+		return waitForSyncClear(syncErrText)
+	}
 
 	validOutline := outlineRes.matches(baseSHA, headSHA)
 	validHunks1 := hunks1Res.matches(baseSHA, headSHA)
 	validEvidence := evidenceRes.matches(baseSHA, headSHA)
 	if !validOutline && !validHunks1 && !validEvidence {
-		return ""
+		return "", nil
 	}
 
 	var (
@@ -139,7 +339,12 @@ func pregatherPiReviewDossier(ctx context.Context, mcpURL, authHeader, traceID s
 		validHunks2 bool
 	)
 	if validHunks1 && hunks1Res.nextOffset > 0 && strings.TrimSpace(hunks1Res.pageToken) != "" {
-		hunks2Res = callReviewContextMCP(callCtx, client, urlStr, headers, repo, baseSHA, headSHA, "hunks", hunks1Res.nextOffset, hunks1Res.pageToken)
+		hunks2Ctx, hunks2Cancel := context.WithTimeout(ctx, callTimeout)
+		hunks2Res = callReviewContextMCP(hunks2Ctx, client, urlStr, headers, repo, baseSHA, headSHA, "hunks", hunks1Res.nextOffset, hunks1Res.pageToken)
+		hunks2Cancel()
+		if hunks2Res.syncInvalidated && syncWaitMax > 0 {
+			return waitForSyncClear(hunks2Res.errText)
+		}
 		validHunks2 = hunks2Res.matches(baseSHA, headSHA)
 	}
 
@@ -150,7 +355,7 @@ func pregatherPiReviewDossier(ctx context.Context, mcpURL, authHeader, traceID s
 		hunks2Res.text, validHunks2,
 		evidenceRes.text, validEvidence,
 		piDossierMaxChars,
-	)
+	), nil
 }
 
 func buildPiMCPHeaders(authHeader, traceID string) map[string]string {
@@ -212,14 +417,17 @@ func callReviewContextMCP(
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return piReviewContextResult{}
+		return piReviewContextResult{timedOut: errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return piReviewContextResult{}
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, piDossierMaxResponseBytes+1))
-	if err != nil || len(raw) > piDossierMaxResponseBytes {
+	if err != nil {
+		return piReviewContextResult{timedOut: errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)}
+	}
+	if len(raw) > piDossierMaxResponseBytes {
 		return piReviewContextResult{}
 	}
 	jsonBody := extractMCPJSONBody(resp.Header.Get("Content-Type"), raw)
@@ -327,7 +535,16 @@ func parseReviewContextRPCResponse(body []byte) piReviewContextResult {
 		}
 		return nil
 	})
-	if err != nil || hasRPCError || isToolError {
+	if err != nil || hasRPCError {
+		return piReviewContextResult{}
+	}
+	if isToolError {
+		if isMidSyncBaseInvalidation(toolText) {
+			return piReviewContextResult{
+				syncInvalidated: true,
+				errText:         strings.TrimSpace(toolText),
+			}
+		}
 		return piReviewContextResult{}
 	}
 	trimmedText := strings.TrimSpace(toolText)

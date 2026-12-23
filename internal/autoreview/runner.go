@@ -566,7 +566,19 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 	if kind == config.AutoReviewRunnerPi {
 		dossier := ""
 		if mcpURL != "" && !strings.Contains(strings.ToLower(r.Extension), "pi-treedb") {
-			dossier = pregatherPiReviewDossier(runCtx, mcpURL, r.MCPAuthHeader, traceID, req)
+			var syncErr error
+			dossier, syncErr = pregatherPiReviewDossierWithWait(runCtx, mcpURL, r.MCPAuthHeader, traceID, req, piDossierSyncWaitMax, r.Logf)
+			if syncErr != nil {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					return ReviewOutput{}, ctx.Err()
+				}
+				return ReviewOutput{
+					Runner:   kind,
+					Provider: strings.TrimSpace(r.Provider),
+					Model:    strings.TrimSpace(r.Model),
+					Effort:   strings.ToLower(strings.TrimSpace(r.Effort)),
+				}, syncErr
+			}
 			if dossier != "" && r.Logf != nil {
 				r.Logf("autoreview: injected pi turn-0 dossier for %s#%d@%s (%d bytes)", req.Repo, req.PRNumber, shortSHA(req.HeadSHA), len(dossier))
 			}
