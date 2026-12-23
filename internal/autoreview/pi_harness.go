@@ -61,6 +61,7 @@ type PiTelemetry struct {
 	StopReason                  string
 	ErrorMessage                string
 	MCPFailureReason            string
+	MCPFailure                  bool
 	ConfirmedFailure            bool
 }
 
@@ -402,13 +403,24 @@ func isContentPolicyRefusalError(err error) bool {
 }
 
 func isFollowUpContentPolicyRefusal(tel PiTelemetry, piErr error, stderr string) bool {
-	if tel.MCPFailureReason != "" {
+	if piErr == nil || tel.MCPFailure || tel.MCPFailureReason != "" || tel.PendingToolCalls > 0 {
+		return false
+	}
+	errStr := piErr.Error()
+	if tel.TreeDBToolErrorCount > 0 && (tel.TreeDBToolSuccessCount == 0 || strings.Contains(errStr, "treedb MCP tool failure")) {
+		return false
+	}
+	if claimsMCPUnavailable(errStr) || strings.Contains(errStr, "reported MCP tools unavailable") {
 		return false
 	}
 	if isContentPolicyRefusalError(piErr) {
 		return true
 	}
-	if strings.TrimSpace(tel.ErrorMessage) == "" && strings.TrimSpace(stderr) != "" {
+	if strings.TrimSpace(tel.ErrorMessage) != "" {
+		return isContentPolicyRefusalError(errors.New(tel.ErrorMessage))
+	}
+	if (tel.StopReason == "error" || tel.StopReason == "aborted") &&
+		strings.TrimSpace(stderr) != "" {
 		return isContentPolicyRefusalError(errors.New(stderr))
 	}
 	return false
@@ -465,9 +477,10 @@ func runPiFollowUpRounds(
 		}
 
 		var (
-			finalTel         PiTelemetry
-			attemptSucceeded bool
-			stopFollowUps    bool
+			finalTel            PiTelemetry
+			attemptSucceeded    bool
+			stopFollowUps       bool
+			confirmedFailureErr error
 		)
 		for attempt := 0; attempt <= maxPiFollowUpInfraRetries; attempt++ {
 			start := time.Now()
@@ -522,6 +535,10 @@ func runPiFollowUpRounds(
 				if isPi && piErr != nil && (!errors.Is(runCtx.Err(), context.DeadlineExceeded) || tel.ConfirmedFailure) {
 					roundPiErr = piErr
 				} else {
+					if confirmedFailureErr != nil {
+						cleanupBak()
+						return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, confirmedFailureErr)
+					}
 					if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 						if r.Logf != nil {
 							r.Logf("autoreview: pi follow-up round %d (%s) timed out; keeping accumulated findings", round, stage)
@@ -533,6 +550,10 @@ func runPiFollowUpRounds(
 					break
 				}
 			} else if !isPi {
+				if confirmedFailureErr != nil {
+					cleanupBak()
+					return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, confirmedFailureErr)
+				}
 				if r.Logf != nil {
 					r.Logf("autoreview: pi follow-up round %d (%s) emitted no Pi events; keeping accumulated findings", round, stage)
 				}
@@ -549,6 +570,9 @@ func runPiFollowUpRounds(
 			}
 
 			isRefusal := isFollowUpContentPolicyRefusal(tel, roundPiErr, stderr.String())
+			if tel.ConfirmedFailure && !isRefusal {
+				confirmedFailureErr = roundPiErr
+			}
 			canRetry := attempt < maxPiFollowUpInfraRetries &&
 				sessionSnapErr == nil &&
 				(IsRetryableInfraError(roundPiErr) || isRefusal) &&
@@ -591,15 +615,18 @@ func runPiFollowUpRounds(
 			break
 		}
 
-		out.FollowupRounds++
-
 		delta, dErr := ParseStrictFindingDelta([]byte(finalTel.LastAssistantText))
 		if dErr != nil {
+			if confirmedFailureErr != nil {
+				return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, confirmedFailureErr)
+			}
+			out.FollowupRounds++
 			if r.Logf != nil {
 				r.Logf("autoreview: pi follow-up round %d (%s) delta parse warning: %v; keeping accumulated findings", round, stage, dErr)
 			}
 			break
 		}
+		out.FollowupRounds++
 		stats := acc.Apply(delta)
 		out.RemovedCount += stats.Removed
 		out.Findings = acc.Findings()
@@ -1704,26 +1731,32 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	}
 
 	if tel.MCPFailureReason != "" {
+		tel.MCPFailure = true
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: pi MCP tool failed: %s", ErrRetryableRunner, truncateErrSnippet(tel.MCPFailureReason, 300))
 	}
 	if tel.TreeDBToolSuccessCount == 0 && treeDBToolErrorCount > 0 {
+		tel.MCPFailure = true
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: %d treedb MCP tool call(s) failed with 0 successful calls", ErrRetryableRunner, treeDBToolErrorCount)
 	}
 	if treeDBToolErrorCount > 0 && sawStructuredOutageSummary {
+		tel.MCPFailure = true
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: treedb MCP tool failure with outage summary: %s", ErrRetryableRunner, truncateErrSnippet(firstTreeDBError, 300))
 	}
 	if sawMCPOutageReport {
+		tel.MCPFailure = true
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with no subsequent successful treedb tool call", ErrRetryableRunner)
 	}
 	if sawStructuredOutageSummary {
+		tel.MCPFailure = true
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: pi summary reported MCP tools unavailable with no subsequent successful treedb tool call", ErrRetryableRunner)
 	}
 	if tel.TreeDBToolSuccessCount == 0 && textLooksUnstructuredMCPOutage(tel.LastAssistantText) {
+		tel.MCPFailure = true
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: pi reported MCP tools unavailable with 0 successful treedb tool calls", ErrRetryableRunner)
 	}
