@@ -399,10 +399,17 @@ func (f *spanScanFilter) matchesStructured(rec *SpanRecord) bool {
 	if f.toolName != "" && rec.ToolName != f.toolName {
 		return false
 	}
+	if strings.EqualFold(f.status, "error") {
+		return spanFailed(rec) // as errors are counted
+	}
 	if f.status != "" && !strings.EqualFold(rec.Status, f.status) {
 		return false
 	}
 	return true
+}
+
+func spanFailed(rec *SpanRecord) bool {
+	return rec.ErrorType != "" || strings.EqualFold(rec.Status, "error")
 }
 
 func (f *spanScanFilter) hasStructuredFilters() bool {

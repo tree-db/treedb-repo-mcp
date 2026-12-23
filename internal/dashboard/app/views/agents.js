@@ -58,14 +58,16 @@ export function runLink(agent, currentWindow, nowSec = Date.now() / 1000) {
   };
 }
 
-// Opens the traces of an agent. Its session can have worked in any repo.
-// The traces may have the session ID in another letter case than the agent.
+// Opens the traces of an agent. Its session can have worked in any repo. The server
+// knows the sessions of an agent, also if the traces write them in another letter case.
 export function tracesLink(agent, run) {
   return {
     subview: 'traces',
     repo: '',
     search: '',
-    params: { session_id: run?.trace_session_id || agent?.session_id || '', agent_id: agent?.agent_id || '' },
+    params: agent?.agent_id
+      ? { session_id: '', agent_id: agent.agent_id }
+      : { session_id: run?.trace_session_id || agent?.session_id || '', agent_id: '' },
   };
 }
 
@@ -593,24 +595,26 @@ function renderSubagentList(ctx, parentKey, children) {
 function renderFact(ctx, fact) {
   const { el, fmtLocalTime, navigate } = ctx.ui;
   const cls = `agent-fact-value tabular${fact.tone ? ` tone-${fact.tone}` : ''}`;
+  const link = (text, open, label) => el('button', {
+    type: 'button',
+    class: 'link-btn',
+    'aria-label': label,
+    onClick: () => navigate('telemetry', { repo: '', search: '', window: '24h', ...open }),
+  }, text);
   let value;
   if (fact.prs) {
     value = fact.prs.map((pr) => el('span', { class: 'agent-pr', title: pr.title },
       pr.url ? el('a', { href: pr.url, target: '_blank', rel: 'noopener noreferrer', 'aria-label': `Pull request ${pr.title}` }, pr.text) : pr.text,
       ` ${pr.state}`));
   } else if (fact.open) {
-    value = el('button', {
-      type: 'button',
-      class: 'link-btn',
-      'aria-label': `${fact.value} errors, open them`,
-      onClick: () => navigate('telemetry', { repo: '', search: '', window: '24h', ...fact.open }),
-    }, fact.value);
+    value = link(fact.value, fact.open, `${fact.value} errors, open them`);
   } else {
     value = fact.value;
   }
   return el('div', { class: 'agent-fact', 'data-fact': fact.id },
     el('dt', null, fact.label),
     el('dd', { class: cls, title: fact.title || (fact.since ? fmtLocalTime(fact.since) : null) }, value),
+    fact.links ? el('dd', { class: 'agent-fact-note' }, fact.links.map((l) => el('span', { class: 'agent-pr' }, link(l.text, l.open, `${l.text}, open them`)))) : null,
     fact.note ? el('dd', { class: 'agent-fact-note', title: fact.note }, clipLine(fact.note, 80)) : null,
   );
 }

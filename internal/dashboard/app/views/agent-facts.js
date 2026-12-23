@@ -79,16 +79,21 @@ function errorFact(run, data, now) {
     if (states.every((s) => s !== 'complete' && s !== 'partial')) return { value: '—', title: 'Neither traces nor MCP calls could be read' };
     return { value: 'None found', title: 'Not everything was read, so there can be errors' };
   }
+  const inTraces = { subview: 'traces', params: { session_id: run.trace_session_id || run.session_id, status: 'error' } };
+  const inCalls = { subview: 'sessions', params: { session_id: run.mcp_session_id || run.session_id } };
+  const both = run.trace_errors > 0 && run.mcp_errors > 0;
   const what = run.last_error_tool ? `${run.last_error_tool} failed` : run.last_error_type;
   return {
     value: text,
     title,
     note: last ? `Last ${ago(now, last)}${what ? `: ${what}` : ''}` : '',
     tone: last && now - last < RECENT_ERROR ? 'danger' : '',
-    // The traces have the details of their errors. MCP calls are on another page.
-    open: run.trace_errors > 0
-      ? { subview: 'traces', params: { session_id: run.trace_session_id || run.session_id, status: 'error' } }
-      : { subview: 'sessions', params: { session_id: run.mcp_session_id || run.session_id } },
+    // Traces and MCP calls are on two pages.
+    open: both ? null : (run.trace_errors > 0 ? inTraces : inCalls),
+    links: both ? [
+      { text: `${run.trace_errors} in traces`, open: inTraces },
+      { text: `${run.mcp_errors} in MCP calls`, open: inCalls },
+    ] : null,
   };
 }
 

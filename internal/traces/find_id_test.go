@@ -8,9 +8,9 @@ import (
 	"time"
 )
 
-func findTestStore(t *testing.T, spans []SpanRecord) *TraceStore {
+func findTestStore(t *testing.T, spans []SpanRecord, opts ...TraceStoreOptions) *TraceStore {
 	t.Helper()
-	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{})
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), append(opts, TraceStoreOptions{})[0])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,6 +51,52 @@ func TestFindID(t *testing.T) {
 		if err != nil || got != want || ok != (want != NamedID{}) {
 			t.Errorf("FindID(%q) = %+v, %v, %v; want %+v", text, got, ok, err, want)
 		}
+	}
+}
+
+// With engine RLS a tenant finds the start of its own IDs, and learns nothing of others.
+func TestFindID_EngineRLS(t *testing.T) {
+	ctx := context.Background()
+	span := func(trace, tenant, repo string) SpanRecord {
+		return SpanRecord{TraceID: trace, SpanID: trace, SessionID: "s-" + trace, TenantID: tenant, Repo: repo, OpName: "chat", Status: "ok", StartNs: 1}
+	}
+	ts := findTestStore(t, []SpanRecord{
+		span("pair-0001-one", "one", "example/a"),
+		span("pair-0001-two", "two", "example/b"),
+		span("alone-0001-two", "two", "example/b"),
+	}, TraceStoreOptions{EnableEngineRLS: true})
+	for _, tc := range []struct {
+		scope *SecurityContext
+		text  string
+		want  string
+	}{
+		{nil, "alone-00", "alone-0001-two"},
+		{nil, "pair-0001", ""},
+		{&SecurityContext{TenantID: "one"}, "pair-0001", "pair-0001-one"},
+		{&SecurityContext{TenantID: "two"}, "pair-0001", "pair-0001-two"},
+		{&SecurityContext{TenantID: "two"}, "s-pair-0001", "s-pair-0001-two"},
+		{&SecurityContext{TenantID: "one"}, "alone-00", ""},
+		{&SecurityContext{TenantID: "one"}, "alone-0001-two", ""},
+		{&SecurityContext{TenantID: "two", AllowedRepos: []string{"example/a"}}, "pair-0001", ""},
+	} {
+		visible := func(id NamedID) (bool, error) { return ts.CanSeeID(ctx, id, tc.scope) }
+		got, ok, err := ts.FindID(ctx, tc.text, visible, "trace_id", "session_id", "agent_id")
+		if err != nil || got.Value != tc.want || ok != (tc.want != "") {
+			t.Errorf("FindID(%q) for %+v = %+v, %v, %v; want %q", tc.text, tc.scope, got, ok, err, tc.want)
+		}
+	}
+}
+
+// The error filter lists what the error counts count.
+func TestListTraces_ErrorFilterMatchesTheCount(t *testing.T) {
+	ts := findTestStore(t, []SpanRecord{
+		{TraceID: "typed", SpanID: "1", SessionID: "s", OpName: "chat", Status: "ok", ErrorType: "timeout", StartNs: 1},
+		{TraceID: "plain", SpanID: "2", SessionID: "s", OpName: "chat", Status: "Error", StartNs: 2},
+		{TraceID: "fine", SpanID: "3", SessionID: "s", OpName: "chat", Status: "ok", StartNs: 3},
+	})
+	res, err := ts.ListTraces(context.Background(), ListTracesQuery{SessionID: "s", Status: "error"})
+	if err != nil || len(res.Traces) != 2 || res.Traces[0].TraceID != "plain" || res.Traces[1].TraceID != "typed" {
+		t.Errorf("got %+v, %v", res.Traces, err)
 	}
 }
 

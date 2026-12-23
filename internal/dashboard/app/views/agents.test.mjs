@@ -571,7 +571,10 @@ test('agentFacts says how long, what failed, what it cost and which pull request
   assert.equal(f.running.value, '1 d 1 h');
   assert.deepEqual([f.activity.value, f.activity.note, f.activity.tone], ['25 min ago', 'edit', 'warn']);
   assert.deepEqual([f.errors.value, f.errors.note, f.errors.tone], ['3+', 'Last 5 min ago: search_code failed', 'danger']);
-  assert.deepEqual(f.errors.open, { subview: 'traces', params: { session_id: 'S-1', status: 'error' } });
+  assert.equal(f.errors.open, null);
+  assert.deepEqual(f.errors.links.map((l) => [l.text, l.open.subview, l.open.params.status]), [['2 in traces', 'traces', 'error'], ['1 in MCP calls', 'sessions', undefined]]);
+  const onlyTraces = by(agentFacts({}, { ...run, mcp_errors: 0 }, data, 'ready', now)).errors;
+  assert.deepEqual([onlyTraces.open, onlyTraces.links], [{ subview: 'traces', params: { session_id: 'S-1', status: 'error' } }, null]);
   assert.equal(f.cost.value, '~$7.38+');
   assert.deepEqual(f.prs.prs.map((p) => [p.text, p.state, p.url]), [['#9', 'open?', ''], ['#7', 'merged', 'https://example.com/7']]);
   assert.equal(f.prs.note, 'and 1 more');
@@ -641,7 +644,7 @@ test('the card of a quiet agent comes first, and its errors and traces open with
     first.querySelector('[data-fact="errors"]').querySelector('button').click();
     assert.deepEqual(calls.navigations.at(-1), { view: 'telemetry', opts: { repo: '', search: '', window: '24h', subview: 'traces', params: { session_id: 'S-STUCK', status: 'error' } } });
     first.querySelector('.agent-actions').querySelector('button').click();
-    assert.deepEqual(calls.navigations.at(-1).opts, { subview: 'traces', repo: '', search: '', params: { session_id: 'S-STUCK', agent_id: 'stuck' } });
+    assert.deepEqual(calls.navigations.at(-1).opts, { subview: 'traces', repo: '', search: '', params: { session_id: '', agent_id: 'stuck' } });
     agentsView.unmount(ctx);
   } finally {
     restore();

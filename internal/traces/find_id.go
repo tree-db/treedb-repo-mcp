@@ -81,7 +81,7 @@ func (s *TraceStore) FindID(ctx context.Context, text string, visible func(Named
 			return NamedID{field, text}, true, nil
 		}
 	}
-	if len(text) < minIDPrefix || s.opts.EnableEngineRLS {
+	if len(text) < minIDPrefix {
 		return id, false, nil
 	}
 	for _, field := range fields {
@@ -97,6 +97,49 @@ func (s *TraceStore) FindID(ctx context.Context, text string, visible func(Named
 		}
 	}
 	return id, false, nil
+}
+
+// CanSeeID reports whether scope may read any span with this ID. It stops at the first.
+func (s *TraceStore) CanSeeID(ctx context.Context, id NamedID, scope *SecurityContext) (bool, error) {
+	cs := compileScope(scope)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	col := s.spansCollection()
+	if s.closed || col == nil {
+		return false, errors.New("traces: store is closed")
+	}
+	rlsCtx := s.rlsScopeContext(ctx, cs)
+	spanIDs, _, err := s.findSpanIDsLocked(rlsCtx, col, id.Field, id.Value, DefaultMaxScanSpans)
+	if err != nil || len(spanIDs) == 0 {
+		return false, err
+	}
+	reader, err := doccodec.NewReader(col)
+	if err != nil {
+		return false, err
+	}
+	defer reader.Close()
+	var buf, scratch []byte
+	for _, spanID := range spanIDs {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		doc, next, found, err := reader.GetIntoJSONContext(rlsCtx, spanID, buf)
+		if err != nil {
+			return false, err
+		}
+		buf = next
+		if !found || len(doc) == 0 {
+			continue
+		}
+		var rec SpanRecord
+		if err := decodeSpanMetadataWithScratch(doc, &rec, &scratch); err != nil {
+			return false, err
+		}
+		if cs.allows(&rec) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *TraceStore) hasID(ctx context.Context, field, value string) (bool, error) {
@@ -143,22 +186,34 @@ func (s *TraceStore) nextIDWithPrefix(ctx context.Context, field, prefix string,
 		return "", false, err
 	}
 	defer reader.Close()
-	return firstWithPrefix(ctx, col, reader, field, prefix, from)
+	// visible decides what the caller may know of, so this looks at all of them.
+	return s.firstWithPrefix(s.rlsScopeContext(ctx, nil), col, reader, field, prefix, from)
 }
 
 // firstWithPrefix returns the first value of an index from lower on, if it starts with prefix.
-func firstWithPrefix(ctx context.Context, col *collections.Collection, reader *doccodec.Reader, field, prefix string, lower collections.IndexRangeBound) (value string, ok bool, err error) {
+func (s *TraceStore) firstWithPrefix(ctx context.Context, col *collections.Collection, reader *doccodec.Reader, field, prefix string, lower collections.IndexRangeBound) (value string, ok bool, err error) {
 	var id []byte
-	_, err = col.ScanIndexRange(field, collections.IndexRangeOptions{
+	opts := collections.IndexRangeOptions{
 		Lower: lower, Upper: collections.IndexRangeBound{Value: prefix + "\U0010FFFF", Inclusive: true}, Limit: 1,
-	}, func(key []byte) (bool, error) {
+	}
+	visit := func(key []byte) (bool, error) {
 		id = bytes.Clone(key)
 		return false, ctx.Err()
-	})
+	}
+	if s.opts.EnableEngineRLS {
+		view, viewErr := col.OpenCollectionReadViewContext(ctx)
+		if viewErr != nil {
+			return "", false, viewErr
+		}
+		defer view.Close()
+		_, err = view.VisitIndexRangeIDs(field, opts, visit)
+	} else {
+		_, err = col.ScanIndexRange(field, opts, visit)
+	}
 	if err != nil || id == nil {
 		return "", false, err
 	}
-	doc, _, found, err := reader.GetIntoJSON(id, nil)
+	doc, _, found, err := reader.GetIntoJSONContext(ctx, id, nil)
 	if err != nil || !found {
 		return "", false, err
 	}

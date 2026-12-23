@@ -46,7 +46,7 @@ func (h *Handler) handleFindTraceID(w http.ResponseWriter, r *http.Request) {
 	scope := h.traceScopeForRequest(r)
 	var visible func(traces.NamedID) (bool, error)
 	if scope != nil || coordinationScope(r.Context(), nil) != nil {
-		visible = func(id traces.NamedID) (bool, error) { return canSeeID(r, ts, id, scope) }
+		visible = func(id traces.NamedID) (bool, error) { return ts.CanSeeID(r.Context(), id, scope) }
 	}
 	id, found, err := ts.FindID(r.Context(), text, visible, "trace_id", "session_id", "agent_id")
 	if err != nil {
@@ -63,20 +63,4 @@ func (h *Handler) handleFindTraceID(w http.ResponseWriter, r *http.Request) {
 		id = traces.NamedID{Field: "agent_id", Value: a.AgentID}
 	}
 	writeJSON(w, http.StatusOK, answer{Enabled: true, Found: true, Field: id.Field, Value: id.Value})
-}
-
-// canSeeID reports whether a caller may read any span with this ID.
-func canSeeID(r *http.Request, ts *traces.TraceStore, id traces.NamedID, scope *traces.SecurityContext) (bool, error) {
-	if id.Field == "trace_id" {
-		_, found, err := ts.GetTraceTree(r.Context(), id.Value, scope)
-		return found, err
-	}
-	q := traces.ListTracesQuery{Limit: 1, Scope: scope}
-	if id.Field == "session_id" {
-		q.SessionID = id.Value
-	} else {
-		q.AgentID = id.Value
-	}
-	res, err := ts.ListTraces(r.Context(), q)
-	return len(res.Traces) > 0, err
 }
