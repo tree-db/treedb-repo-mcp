@@ -226,6 +226,15 @@ func TestDashboardHTMLAndAPIs(t *testing.T) {
 		}
 	}
 
+	// An empty expectation -> 400: it must not turn the check off
+	for _, expected := range []string{`"expected_lease_id":""`, `"expected_lease_id":" "`, `"expected_lease_id":null`, `"expected_fence_token":0`, `"expected_fence_token":-1`, `"expected_fence_token":null`} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/leases/override", strings.NewReader(`{"resource":"pr:3848","agent_id":"owner","reason":"urgent hotfix","force":true,`+expected+`}`)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got code=%d body=%s", expected, rec.Code, rec.Body.String())
+		}
+	}
+
 	// Override active lease with force -> 200 OK & notifies displaced holder
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/leases/override", strings.NewReader(`{"resource":"pr:3848","agent_id":"owner","reason":"urgent hotfix","force":true}`)))

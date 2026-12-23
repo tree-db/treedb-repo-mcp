@@ -191,7 +191,7 @@ test('releasing: my own, one of an agent, and one that is still active', async (
   await press('retire-lease');
   const body = { resource: 'theirs', repo: 'org/repo', agent_id: 'owner', reason: 'released via dashboard', release_only: true, ...seen('theirs') };
   expect(api.post.mock.calls[1]).toEqual(['/api/leases/override', { ...body, force: false }]);
-  expect([ui.emitToast.mock.calls.length, $('.confirm-label').textContent, document.activeElement!.textContent]).toEqual([1, 'Active lease (worker). Force release?', 'Cancel']);
+  expect([ui.emitToast.mock.calls.length, $('.confirm-label').textContent, document.activeElement!.textContent]).toEqual([1, 'Active lease #3 (worker). Force release?', 'Cancel']);
   await press('confirm-force-retire');
   expect(api.post.mock.calls[2]).toEqual(['/api/leases/override', { ...body, force: true }]);
   expect(ui.emitToast).toHaveBeenLastCalledWith('Force-released lease theirs', 'ok');
@@ -215,7 +215,7 @@ test('taking a lease over: a reason, and a question when it is still active', as
   api.post.mockRejectedValueOnce(refused());
   await press('submit-override-lease');
   const body = { resource: 'x', repo: 'org/repo', agent_id: 'owner', reason: 'urgent', ...seen('x') };
-  expect($('.confirm-label').textContent).toBe('Active lease (worker). Force override?');
+  expect($('.confirm-label').textContent).toBe('Active lease #3 (worker). Force override?');
   await press('confirm-force-override');
   expect(api.post.mock.calls).toEqual([['/api/leases/override', { ...body, force: false }], ['/api/leases/override', { ...body, force: true }]]);
   expect([$('.confirm-label'), $('.override-reason-input')]).toEqual([null, null]);
@@ -522,7 +522,7 @@ test('the question names who holds the lease now, and closes when another lease 
   await tick();
   api.post.mockRejectedValueOnce(refused({ conflict: 'OVERRIDE_REQUIRES_FORCE', current_holder: held('x', { holder_agent_id: 'later' }) }));
   await press('retire-lease');
-  expect(texts('.confirm-label')).toEqual(['Active lease (later). Force release?']);
+  expect(texts('.confirm-label')).toEqual(['Active lease #3 (later). Force release?']);
   await show(pool(), leasesOf(held('x', { lease_id: 'other', holder_agent_id: 'later' })));
   expect($('.confirm-label')).toBe(null);
 });
@@ -535,15 +535,15 @@ test('a lease that another agent took meanwhile: the question is about that one'
   api.post.mockRejectedValueOnce(refused()).mockRejectedValueOnce(changed(other(1))).mockRejectedValueOnce(changed(other(2, { state: 'stale' })));
   await press('retire-lease');
   await press('confirm-force-retire');
-  expect(texts('.confirm-label')).toEqual(['Active lease (agent-1). Force release?']);
+  expect(texts('.confirm-label')).toEqual(['Active lease #4 (agent-1). Force release?']);
   expect(ui.emitToast.mock.calls).toEqual([['active lease', 'danger']]);
   await press('confirm-force-retire');
-  expect([$('.confirm-label').textContent, act('confirm-force-retire').textContent]).toEqual(['Abandoned lease (agent-2). Release?', 'Confirm Release']);
+  expect([$('.confirm-label').textContent, act('confirm-force-retire').textContent]).toEqual(['Abandoned lease #5 (agent-2). Release?', 'Confirm Release']);
   // Its agent is back: the same lease is active again.
   api.post.mockRejectedValueOnce(refused({ conflict: 'OVERRIDE_REQUIRES_FORCE', current_holder: other(2) }));
   act('confirm-force-retire').focus();
   await press('confirm-force-retire');
-  expect([$('.confirm-label').textContent, document.activeElement!.textContent]).toEqual(['Active lease (agent-2). Force release?', 'Cancel']);
+  expect([$('.confirm-label').textContent, document.activeElement!.textContent]).toEqual(['Active lease #5 (agent-2). Force release?', 'Cancel']);
   await press('confirm-force-retire');
   expect(ids()).toEqual([[false, 'l-x', 3], [true, 'l-x', 3], [true, 'other-1', 4], [false, 'other-2', 5], [true, 'other-2', 5]]);
   expect([$('.confirm-label'), ui.emitToast.mock.lastCall]).toEqual([null, ['Force-released lease x', 'ok']]);
@@ -553,9 +553,9 @@ test('a lease that another agent took meanwhile: the question is about that one'
   await press('start-override-lease');
   write('.override-reason-input', 'urgent');
   await press('submit-override-lease');
-  expect(texts('.confirm-label')).toEqual(['Active lease (agent-1). Force override?']);
+  expect(texts('.confirm-label')).toEqual(['Active lease #4 (agent-1). Force override?']);
   await press('confirm-force-override');
-  expect(texts('.confirm-label')).toEqual(['Active lease (agent-2). Force override?']);
+  expect(texts('.confirm-label')).toEqual(['Active lease #5 (agent-2). Force override?']);
   await press('confirm-force-override');
   expect(ids()).toEqual([[false, 'l-x', 3], [true, 'other-1', 4], [true, 'other-2', 5]]);
   expect(api.post.mock.calls.map((c) => c[1].reason)).toEqual(['urgent', 'urgent', 'urgent']);
@@ -570,17 +570,43 @@ test('another question starts on "Cancel", and stays open after a refresh', asyn
     await press(first);
     act(confirm).focus();
     await press(confirm);
-    expect([$('.confirm-label').textContent, document.activeElement!.textContent]).toEqual([`Active lease (next-agent). ${text}`, 'Cancel']);
+    expect([$('.confirm-label').textContent, document.activeElement!.textContent]).toEqual([`Active lease #4 (next-agent). ${text}`, 'Cancel']);
     await show(pool(), leasesOf(next, held('y')));
-    expect([texts('.confirm-label'), document.activeElement!.textContent]).toEqual([[`Active lease (next-agent). ${text}`], 'Cancel']);
-    // Once more, now from the new row.
-    api.post.mockRejectedValueOnce(changed({ ...next, lease_id: 'last', fence_token: 5, holder_agent_id: 'last-agent' }));
+    expect([texts('.confirm-label'), document.activeElement!.textContent]).toEqual([[`Active lease #4 (next-agent). ${text}`], 'Cancel']);
+    // Once more, now from the new row, and the same agent has yet another lease: the number tells them apart.
+    api.post.mockRejectedValueOnce(changed({ ...next, lease_id: 'last', fence_token: 5, heartbeat_count: 1 }));
     await press(confirm);
-    expect(texts('.confirm-label')).toEqual([`Active lease (last-agent). ${text}`]);
+    expect(texts('.confirm-label')).toEqual([`Active lease #5 (next-agent). ${text}`]);
     await press(confirm);
     expect(api.post.mock.lastCall![1]).toMatchObject({ expected_lease_id: 'last', expected_fence_token: 5, force: true, reason: first === 'retire-lease' ? 'released via dashboard' : 'urgent' });
     expect($('.confirm-label')).toBe(null);
   }
+});
+
+test('a lease that ended after its question moved to a new row, and the list cannot be read', async () => {
+  const next = held('x', { lease_id: 'next', fence_token: 4 });
+  await show(pool(), leasesOf(held('x')));
+  api.post.mockRejectedValueOnce(changed(next)).mockRejectedValueOnce(changed({ ...next, state: 'overridden' }));
+  await press('retire-lease');
+  await show(pool(), leasesOf(next));
+  expect($$('.confirm-label').length).toBe(1);
+  api.batch.mockResolvedValue(answer(null, null));
+  await press('confirm-force-retire');
+  expect([$('.confirm-label'), act('retire-lease').textContent]).toEqual([null, 'Release']);
+});
+
+test('an abandoned lease that another agent had: released without force', async () => {
+  await show(pool(), leasesOf(held('x')));
+  api.post.mockRejectedValueOnce(changed(abandoned('x', { lease_id: 'next' }))).mockResolvedValueOnce({});
+  await press('retire-lease');
+  await press('confirm-force-retire');
+  expect([api.post.mock.lastCall![1].force, ui.emitToast.mock.lastCall]).toEqual([false, ['Released lease x', 'ok']]);
+  api.post.mockRejectedValueOnce(changed(abandoned('x', { lease_id: 'next' }))).mockResolvedValueOnce({});
+  await press('start-override-lease');
+  await press('submit-override-lease');
+  expect($('.confirm-label').textContent).toBe('Abandoned lease #3 (worker). Override?');
+  await press('confirm-force-override');
+  expect([api.post.mock.lastCall![1].force, ui.emitToast.mock.lastCall]).toEqual([false, ['Took over lease x', 'ok']]);
 });
 
 test('a lease that ended meanwhile: the reason, and the new list', async () => {

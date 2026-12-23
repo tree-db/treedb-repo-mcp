@@ -569,6 +569,19 @@ func TestMCPAgentAndComputeLeaseListIncludeStale(t *testing.T) {
 			t.Fatalf("agent_lease override with %s: want LEASE_CHANGED, got isErr=%v body=%s", name, isErr, txt)
 		}
 	}
+	for _, empty := range []map[string]any{{"expected_lease_id": ""}, {"expected_lease_id": nil}, {"expected_fence_token": 0}, {"expected_fence_token": nil}} {
+		args := map[string]any{"action": "override", "resource": "issue:active-2", "agent_id": "agy-other", "reason": "test", "force": true}
+		for name, value := range empty {
+			args[name] = value
+		}
+		if txt, isErr = call("agent_lease", args); !isErr {
+			t.Fatalf("agent_lease override with %v: want an error, got %s", empty, txt)
+		}
+	}
+	// Other actions do not care: some clients send every field.
+	if txt, isErr = call("agent_lease", map[string]any{"action": "list", "expected_lease_id": "", "expected_fence_token": 0}); isErr {
+		t.Fatalf("agent_lease list with empty expectations: %s", txt)
+	}
 }
 
 func TestMCPComputeLeaseMultiHostAndTagSelectors(t *testing.T) {

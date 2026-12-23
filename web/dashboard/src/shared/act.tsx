@@ -102,7 +102,9 @@ export function useNewActs(again: () => Promise<void>): Acts {
       onError?.(reason);
       ui.emitToast(reason, 'danger');
       if (!over) return;
-      setQuestion((open) => (open?.about === about ? null : open));
+      // The question can have moved to the new row of its lease. One that was opened meanwhile, about another lease, stays.
+      const { expected_lease_id: sent } = body as { expected_lease_id?: string };
+      setQuestion((open) => (open?.about === about || (sent && open?.lease?.lease_id === sent) ? null : open));
       setDraft((open) => (open?.about === about ? null : open));
       await again();
     } finally {

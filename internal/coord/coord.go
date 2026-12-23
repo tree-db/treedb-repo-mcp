@@ -253,19 +253,19 @@ type OverrideLeaseInput struct {
 
 	// The lease that the caller has seen, both optional. When the resource has another one by now, or
 	// when this one has ended, nothing changes and the result is a LEASE_CHANGED conflict.
-	ExpectedLeaseID    string `json:"expected_lease_id,omitempty"`
-	ExpectedFenceToken int64  `json:"expected_fence_token,omitempty"`
+	// An empty value is an error: it must not turn the check off.
+	ExpectedLeaseID    *string `json:"expected_lease_id,omitempty"`
+	ExpectedFenceToken *int64  `json:"expected_fence_token,omitempty"`
 }
 
 // leaseChanged says whether a lease is not, or not any more, the open one that the caller has seen.
 func (in OverrideLeaseInput) leaseChanged(rec LeaseRecord, exists bool) bool {
-	wantID := strings.TrimSpace(in.ExpectedLeaseID)
-	if wantID == "" && in.ExpectedFenceToken == 0 {
+	if in.ExpectedLeaseID == nil && in.ExpectedFenceToken == nil {
 		return false
 	}
 	return !exists || (rec.State != "active" && rec.State != "stale") ||
-		(wantID != "" && rec.LeaseID != wantID) ||
-		(in.ExpectedFenceToken != 0 && rec.FenceToken != in.ExpectedFenceToken)
+		(in.ExpectedLeaseID != nil && rec.LeaseID != strings.TrimSpace(*in.ExpectedLeaseID)) ||
+		(in.ExpectedFenceToken != nil && rec.FenceToken != *in.ExpectedFenceToken)
 }
 
 // LeaseFilter filters ListLeases queries.
@@ -2765,6 +2765,12 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 	}
 	if reason == "" {
 		return LeaseResult{}, errors.New("reason is required for lease override (audited)")
+	}
+	if in.ExpectedLeaseID != nil && strings.TrimSpace(*in.ExpectedLeaseID) == "" {
+		return LeaseResult{}, errors.New("expected_lease_id must not be empty (leave it out to override any lease)")
+	}
+	if in.ExpectedFenceToken != nil && *in.ExpectedFenceToken <= 0 {
+		return LeaseResult{}, errors.New("expected_fence_token must be positive (leave it out to override any lease)")
 	}
 	summary := trimRunes(in.Summary, 400)
 	repo := trimRunes(s.canonicalizeRepo(in.Repo), 160)

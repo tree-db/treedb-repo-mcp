@@ -674,9 +674,11 @@ func DecodeOverrideLeaseInput(data []byte, out *OverrideLeaseInput) error {
 		case "release_only":
 			out.ReleaseOnly, err = jsoncodec.Bool(val, dt)
 		case "expected_lease_id":
-			out.ExpectedLeaseID, err = jsoncodec.String(val, dt, &scratch)
+			out.ExpectedLeaseID = new(string)
+			*out.ExpectedLeaseID, err = jsoncodec.String(val, dt, &scratch)
 		case "expected_fence_token":
-			out.ExpectedFenceToken, err = jsoncodec.Int64(val, dt)
+			out.ExpectedFenceToken = new(int64)
+			*out.ExpectedFenceToken, err = jsoncodec.Int64(val, dt)
 		}
 		return err
 	})

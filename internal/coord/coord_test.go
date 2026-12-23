@@ -193,10 +193,14 @@ func TestOverrideLease_OnlyTheLeaseThatWasSeen(t *testing.T) {
 	}
 	retire := func(id string, fence int64, force bool) LeaseResult {
 		t.Helper()
-		res, err := svc.OverrideLease(ctx, OverrideLeaseInput{
-			Resource: resource, AgentID: "owner", Reason: "test", Force: force, ReleaseOnly: true,
-			ExpectedLeaseID: id, ExpectedFenceToken: fence,
-		})
+		in := OverrideLeaseInput{Resource: resource, AgentID: "owner", Reason: "test", Force: force, ReleaseOnly: true}
+		if id != "" {
+			in.ExpectedLeaseID = &id
+		}
+		if fence != 0 {
+			in.ExpectedFenceToken = &fence
+		}
+		res, err := svc.OverrideLease(ctx, in)
 		if err != nil {
 			t.Fatalf("OverrideLease: %v", err)
 		}
