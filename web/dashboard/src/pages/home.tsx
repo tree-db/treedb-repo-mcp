@@ -105,7 +105,7 @@ function Card({ measure: m, data, hidden }: { measure: (typeof MEASURES)[number]
       </div>
       <Chart
         title={m.title}
-        steps={totals && period ? fillSteps(series?.series?.[0]?.points, to - period.ms, to, unit, m.point) : []}
+        steps={totals && period ? fillSteps(series?.series?.[0]?.points, to - period.ms, to, unit, m.point) : null}
         unit={unit}
         format={(v) => m.show(v, undefined)}
         details={m.details}

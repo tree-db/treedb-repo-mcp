@@ -34,7 +34,9 @@ test('it asks for the period, its charts and the period before', async () => {
     agents: '/api/agents?repo=org%2Frepo',
     overview: '/api/overview?window=7d&repo=org%2Frepo',
   });
-  expect(new URLSearchParams(paths(1).previous.split('?')[1]).get('since')).toBe(time(336));
+  const range = (path: string) => [...new URLSearchParams(path.split('?')[1])].map(([name, value]) => `${name} ${value.slice(0, 16)}`);
+  expect(range(paths(1).previous)).toEqual([`since ${time(336).slice(0, 16)}`, 'until 2026-11-30T23:59', 'repo org/repo']);
+  expect(range(paths(1).earlier)).toEqual([`since ${time(336 + 720).slice(0, 16)}`, 'until 2026-11-23T23:59', 'repo org/repo']);
   expect(api.batch).toHaveBeenCalledTimes(2);
 });
 
@@ -44,6 +46,7 @@ test('totals are shown at once, and compared when the period before is there', a
   const pending = page.refresh(t.frame);
   expect($('.home-body').classList).toContain('is-stale');
   expect(texts('.home-value')).toEqual(['—', '—', '—', '—', '—']);
+  expect($('.chart-plot').getAttribute('aria-label')).toBe('Cost: loading');
   await tick();
   expect(texts('.home-value')).toEqual(['$12.00', '1.0k', '4', '2', '1.50s']);
   expect($('.home-delta').textContent).toBe('');
@@ -72,6 +75,23 @@ test('a refresh keeps the comparison and the attention list until there are new 
   await pending;
   expect(texts('.attention-name')).toEqual(['bob']);
   expect(document.activeElement).toBe(link);
+});
+
+test('a period that was recorded only in part is neither compared nor hidden', async () => {
+  const errors = { top_errors: [{ fingerprint: 'f1', error_type: 'x', count: 1 }] };
+  await show(first({ rollups: totals(errors) }), past({ earlier: { total_spans: 0 } }));
+  expect(texts('.home-delta')).toEqual(['', '', '', '', '']);
+  expect($('.home-clear').textContent).toBe('Could not check errors.');
+  await show(first({ rollups: totals({ complete: false }) }));
+  expect($('.home-note').textContent).toMatch(/^Totals cover only .* to .*\.$/);
+  expect(api.batch).toHaveBeenCalledOnce();
+});
+
+test('leaving the page cancels both parts', async () => {
+  const stop = new AbortController();
+  api.batch.mockResolvedValueOnce(answers(first())).mockResolvedValueOnce(past());
+  await page.refresh(t.frame, stop.signal);
+  expect(api.batch.mock.calls.map(([, opts]) => opts.signal)).toEqual([stop.signal, stop.signal]);
 });
 
 test('another project is marked as on its way until all of it is there', async () => {

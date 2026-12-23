@@ -38,13 +38,14 @@ function Marks({ steps, max }: { steps: Step[]; max: number }) {
 
 interface ChartProps {
   title: string;
-  steps: Step[];
+  steps: Step[] | null; // null while nothing is known yet
   unit: Unit;
   format: (v: number) => string;
   details?: (point: any) => string[]; // more lines for one step
 }
 
-export function Chart({ title, steps, unit, format, details = () => [] }: ChartProps) {
+export function Chart({ title, steps: given, unit, format, details = () => [] }: ChartProps) {
+  const steps = given || [];
   const [chosen, choose] = useState(-1);
   const active = Math.min(chosen, steps.length - 1);
   const known = steps.flatMap((s) => (s.value === null ? [] : [s.value]));
@@ -69,7 +70,7 @@ export function Chart({ title, steps, unit, format, details = () => [] }: ChartP
         tabIndex={0}
         role="img"
         aria-label={known.length === 0
-          ? `${title}: no data`
+          ? `${title}: ${given ? 'no data' : 'loading'}`
           : `${title} by ${unit}, highest ${format(Math.max(...known))}. Use the arrow keys, or the table below.`}
         onPointerMove={(ev) => {
           const box = ev.currentTarget.getBoundingClientRect();
@@ -80,7 +81,7 @@ export function Chart({ title, steps, unit, format, details = () => [] }: ChartP
         onFocus={(ev) => { if (active < 0 && ev.currentTarget.matches(':focus-visible')) choose(steps.length - 1); }}
         onKeyDown={onKeyDown}
       >
-        <svg className="chart-svg" height={HEIGHT} aria-hidden="true"><Marks steps={steps} max={max} /></svg>
+        <svg className="chart-svg" height={HEIGHT} aria-hidden="true">{given && <Marks steps={steps} max={max} />}</svg>
         {active >= 0 && (
           <>
             <div className="chart-cursor" style={{ left: `${at}%` }} />
