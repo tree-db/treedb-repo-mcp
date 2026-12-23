@@ -159,9 +159,9 @@
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
   margin-left: auto;
-  flex-shrink: 0;
 }
 
 .host-actions .btn,
@@ -274,8 +274,6 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  white-space: nowrap;
-  flex-shrink: 0;
 }
 
 .inline-confirm {
@@ -285,14 +283,10 @@
   gap: 6px;
 }
 
+/* It names an agent, a host or a lease, which can be long. */
 .confirm-label {
   font: 600 0.78rem/1.2 var(--font-body);
   color: var(--warn-text);
-  white-space: nowrap;
-}
-
-/* It names an agent, which can be long. */
-.coop-lease-actions .confirm-label {
   white-space: normal;
   overflow-wrap: anywhere;
 }
@@ -479,6 +473,12 @@
   color: var(--text);
   font: 400 0.82rem/1.2 var(--font-body);
   width: 185px;
+}
+
+@media (max-width: 1200px) {
+  .waitlist-actions.inline-confirm {
+    grid-column: 1 / -1;
+  }
 }
 
 @media (max-width: 960px) {
