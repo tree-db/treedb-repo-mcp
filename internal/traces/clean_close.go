@@ -12,7 +12,10 @@ import (
 const (
 	cleanCloseFile          = ".totals_clean_v1"
 	summariesCleanCloseFile = ".summaries_clean_v1"
+	ownerLockFile           = ".owner.lock"
 )
+
+var errTraceStoreLocked = errors.New("store directory is locked by another owner")
 
 // indexState describes the stored index. Every change of the database changes it,
 // also one by a version that does not know these files.
