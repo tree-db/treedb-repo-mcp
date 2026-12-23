@@ -937,3 +937,178 @@ func TestTraceStore_CompactStorageOptionsAllowsCoalesceAndSmallLaneConsolidation
 		t.Fatalf("ValueLogRewriteMaxSegmentBytes = %d, want 0 (keep TreeDB lane-0 consolidation default)", opts.ValueLogRewriteMaxSegmentBytes)
 	}
 }
+
+func TestTraceStore_PruneStripRLSChunksSingleDocAndYields(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{
+		RawPayloadTTL:   14 * 24 * time.Hour,
+		MetadataTTL:     90 * 24 * time.Hour,
+		EnableEngineRLS: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+	if !ts.EngineRLSEnabled() {
+		t.Fatal("expected EngineRLSEnabled() == true")
+	}
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	oldTs := now.Add(-20 * 24 * time.Hour).UnixNano()
+	const total = 4
+	batch := make([]SpanRecord, total)
+	for i := range batch {
+		batch[i] = SpanRecord{
+			TraceID:    fmt.Sprintf("rls-strip-tr-%d", i),
+			SpanID:     fmt.Sprintf("rls-strip-sp-%d", i),
+			TenantID:   "tenant-a",
+			StartNs:    oldTs + int64(i),
+			InputText:  fmt.Sprintf("old rls input %d", i),
+			OutputText: fmt.Sprintf("old rls output %d", i),
+		}
+	}
+	if _, err := ts.WriteSpans(ctx, batch); err != nil {
+		t.Fatalf("WriteSpans seed: %v", err)
+	}
+
+	var stripCursors []int
+	var mu sync.Mutex
+	var hookErr atomic.Value
+	ts.pruneAfterChunkHook = func(phase string, cursor int) {
+		if phase != "strip" {
+			return
+		}
+		mu.Lock()
+		stripCursors = append(stripCursors, cursor)
+		n := len(stripCursors)
+		mu.Unlock()
+
+		// Concurrent write while Prune yields between single-doc RLS updates.
+		opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if _, err := ts.WriteSpans(opCtx, []SpanRecord{{
+			TraceID:   fmt.Sprintf("rls-live-tr-%d", n),
+			SpanID:    "sp-live",
+			TenantID:  "tenant-a",
+			StartNs:   now.UnixNano() + int64(n),
+			InputText: "live during rls strip",
+		}}); err != nil {
+			hookErr.Store(fmt.Errorf("concurrent WriteSpans at chunk %d: %w", n, err))
+		}
+	}
+
+	pr, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if v := hookErr.Load(); v != nil {
+		t.Fatal(v)
+	}
+	if pr.StrippedPayloads != total {
+		t.Fatalf("StrippedPayloads = %d, want %d", pr.StrippedPayloads, total)
+	}
+	mu.Lock()
+	gotCursors := append([]int(nil), stripCursors...)
+	mu.Unlock()
+	if len(gotCursors) != total {
+		t.Fatalf("strip chunks = %d (%v), want %d (1 doc per lock_write hold under RLS)", len(gotCursors), gotCursors, total)
+	}
+	for i := 0; i < total; i++ {
+		if gotCursors[i] != i+1 {
+			t.Fatalf("stripCursors = %v, want [1 2 3 4]", gotCursors)
+		}
+		got, ok, err := ts.GetSpan(ctx, batch[i].TraceID, batch[i].SpanID)
+		if err != nil || !ok {
+			t.Fatalf("GetSpan(%d): ok=%v err=%v", i, ok, err)
+		}
+		if !got.PayloadStripped || got.InputText != "" || got.OutputText != "" {
+			t.Fatalf("span %d not stripped: %+v", i, got)
+		}
+		live, ok, err := ts.GetSpan(ctx, fmt.Sprintf("rls-live-tr-%d", i+1), "sp-live")
+		if err != nil || !ok || live.InputText != "live during rls strip" {
+			t.Fatalf("concurrent live span %d lost: ok=%v err=%v got=%+v", i+1, ok, err, live)
+		}
+	}
+}
+
+func TestTraceStore_PruneStripSkipsMutationGenAndRetriesSyncGen(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{
+		RawPayloadTTL: 14 * 24 * time.Hour,
+		MetadataTTL:   90 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{{
+		TraceID:    "t-strip-gen",
+		SpanID:     "s-1",
+		StartNs:    now.Add(-20 * 24 * time.Hour).UnixNano(),
+		InputText:  "to strip",
+		OutputText: "also strip",
+	}}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	mutBefore := ts.pruneMutationGen.Load()
+	stripBefore := ts.pruneStripGen.Load()
+	injectedErr := errors.New("injected strip sync failure")
+	var failNext atomic.Bool
+	failNext.Store(true)
+	var syncCalls atomic.Int32
+	ts.syncDurableHook = func() error {
+		syncCalls.Add(1)
+		if failNext.Load() {
+			return injectedErr
+		}
+		return nil
+	}
+
+	// First Prune strips payload, does not bump pruneMutationGen, bumps
+	// pruneStripGen, and fails durability sync.
+	pr1, err := ts.Prune(ctx, now)
+	if !errors.Is(err, injectedErr) {
+		t.Fatalf("first Prune err = %v, want injected sync error", err)
+	}
+	if pr1.StrippedPayloads != 1 {
+		t.Fatalf("first Prune StrippedPayloads = %d, want 1", pr1.StrippedPayloads)
+	}
+	if got := ts.pruneMutationGen.Load(); got != mutBefore {
+		t.Fatalf("pruneMutationGen = %d, want unchanged %d (ordinary strip must not trigger summary rebuild)", got, mutBefore)
+	}
+	if ts.pruneStripGen.Load() <= stripBefore {
+		t.Fatalf("pruneStripGen did not advance: before=%d after=%d", stripBefore, ts.pruneStripGen.Load())
+	}
+	if ts.pruneStripSyncedGen.Load() >= ts.pruneStripGen.Load() {
+		t.Fatalf("pruneStripSyncedGen advanced despite failed sync: synced=%d strip=%d", ts.pruneStripSyncedGen.Load(), ts.pruneStripGen.Load())
+	}
+
+	// Second Prune finds 0 rows to strip but must still retry syncDurable via pruneStripGen.
+	failNext.Store(false)
+	pr2, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("second Prune err = %v, want nil", err)
+	}
+	if pr2.StrippedPayloads != 0 || pr2.DeletedSpans != 0 {
+		t.Fatalf("second Prune mutated rows unexpectedly: %+v", pr2)
+	}
+	if syncCalls.Load() != 2 {
+		t.Fatalf("syncCalls after second Prune = %d, want 2 (retry)", syncCalls.Load())
+	}
+	if ts.pruneStripSyncedGen.Load() != ts.pruneStripGen.Load() {
+		t.Fatalf("pruneStripSyncedGen = %d, want %d", ts.pruneStripSyncedGen.Load(), ts.pruneStripGen.Load())
+	}
+
+	// Third Prune is a clean no-op and must not call syncDurable again.
+	if _, err := ts.Prune(ctx, now); err != nil {
+		t.Fatalf("third Prune err = %v", err)
+	}
+	if syncCalls.Load() != 2 {
+		t.Fatalf("syncCalls after third Prune = %d, want 2 (no-op)", syncCalls.Load())
+	}
+}

@@ -32,7 +32,7 @@ const (
 	traceSummaryVersion   int64 = 3
 	maxSummaryTools             = 64
 	maxSummaryScanLimit         = 2000
-	summaryBackfillPage         = 256
+	summaryBackfillPage         = 32
 	summaryIdleWait             = 30 * time.Second
 	summaryRemovedWait          = 250 * time.Millisecond
 	summarySmallRecompute       = 128
