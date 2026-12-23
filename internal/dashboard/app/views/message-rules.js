@@ -1,4 +1,4 @@
-// The rules of the Messages page, for its React version and the older one.
+// Rules of the Messages page.
 export const PAGE_SIZE = 30;
 export const MAX_RAIL_LIVE_AGENTS = 8;
 export const BODY_PREVIEW_MAX = 160;

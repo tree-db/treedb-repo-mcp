@@ -37,11 +37,24 @@ test('the frame shows that a page is loading, and replaces it', () => {
   expect(root.innerHTML).toBe('text<b>x</b>');
 });
 
+const src = resolve(import.meta.dirname, '../src');
+const sources = readdirSync(src, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.tsx'));
+const read = (file: string) => readFileSync(resolve(src, file), 'utf8');
+
+test('the tables of a page have names of their own', () => {
+  const pages = new Map<string, string[]>();
+  for (const file of sources.filter((f) => f.startsWith('pages'))) {
+    const page = file.split(/[\\/.]/)[1]; // pages/repos.tsx and pages/repos/list.tsx
+    pages.set(page, [...(pages.get(page) || []), ...[...read(file).matchAll(/<TableArea label="([^"]+)"/g)].map((m) => m[1])]);
+  }
+  expect([...pages.values()].flat().length).toBeGreaterThan(15);
+  for (const [page, names] of pages) expect(names, page).toEqual([...new Set(names)]);
+});
+
 test('every table header says that it heads a column or a row', () => {
-  const src = resolve(import.meta.dirname, '../src');
   let headers = 0;
-  for (const file of readdirSync(src, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.tsx'))) {
-    for (const [tag] of readFileSync(resolve(src, file), 'utf8').matchAll(/<th\b[^>]*/g)) {
+  for (const file of sources) {
+    for (const [tag] of read(file).matchAll(/<th\b[^>]*/g)) {
       headers += 1;
       expect(tag, file).toMatch(/ scope="(col|row)"/);
     }
