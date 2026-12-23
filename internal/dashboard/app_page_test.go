@@ -195,6 +195,7 @@ func TestUnifiedAppShellRoutesAndGuards(t *testing.T) {
 		{"/dashboard/app/built/home.js", "text/javascript", `/dashboard/app/views/home-rules.js`},
 		{"/dashboard/app/built/issues.js", "text/javascript", `/dashboard/app/views/issue-rules.js`},
 		{"/dashboard/app/built/messages.js", "text/javascript", `/dashboard/app/views/message-rules.js`},
+		{"/dashboard/app/built/repos.js", "text/javascript", `/dashboard/app/views/repos-rules.js`},
 		{"/dashboard/app/built/runs.js", "text/javascript", `/dashboard/app/views/run-rules.js`},
 		{"/dashboard/app/built/settings.js", "text/javascript", `/dashboard/app/views/settings-rules.js`},
 		{"/dashboard/app/built/telemetry.js", "text/javascript", `/dashboard/app/views/telemetry-rules.js`},

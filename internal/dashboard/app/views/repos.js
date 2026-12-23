@@ -1,15 +1,11 @@
+// The older version of this page. The one in use is web/dashboard/src/pages/repos.tsx.
 import { tableArea } from '../components.js';
+import {
+  ADMIN_DISABLED_TIP, SAFE_TRACE_ID, SPARK_PAD_X, SPARK_PAD_Y, SUBVIEWS, adminAllowed, filterHistoryByDays, filterRepos, filterReviews,
+  formatApiErr, githubSlug, healthTone, isStandalone, normalizeSubview, pullRequest, reviewStatusTone, sparkPoints, syncLabel,
+} from './repos-rules.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
-const SAFE_REPO_SLUG = /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i;
-const SAFE_TRACE_ID = /^[0-9a-f]{16,64}$/i;
-const ADMIN_DISABLED_TIP = 'Requires allow_repo_admin = true in repos.toml';
-
-const SUBVIEWS = [
-  { id: 'list', label: 'Repositories' },
-  { id: 'reviews', label: 'Auto Reviews' },
-  { id: 'storage', label: 'Embedding & Storage' },
-];
 
 let state = null;
 
@@ -43,56 +39,8 @@ function createViewState() {
   };
 }
 
-function normalizeSubview(raw) {
-  const s = String(raw || '').trim().toLowerCase();
-  if (s === 'reviews' || s === 'storage' || s === 'list') return s;
-  return 'list';
-}
-
-function isStandalone(ctx) {
-  return ctx?.state?.mode === 'memory-serve' || ctx?.state?.overview?.mode === 'memory-serve';
-}
-
-function resolveGitHubSlugForRepo(ctx, rawName) {
-  const name = String(rawName || '').trim();
-  if (!name) return '';
-  const lists = [
-    state?.lastGood?.list?.repos,
-    state?.lastGood?.storage?.dash?.repos,
-    ctx?.state?.overview?.repos_list,
-  ];
-  for (const list of lists) {
-    if (!Array.isArray(list)) continue;
-    for (const r of list) {
-      if (!r || typeof r !== 'object') continue;
-      if (String(r.name || '').trim().toLowerCase() === name.toLowerCase()) {
-        const gh = String(r.github_repo || '').trim();
-        if (gh) return gh;
-      }
-    }
-  }
-  return name;
-}
-
-function isAdminAllowed(ctx) {
-  if (ctx?.state?.overview && typeof ctx.state.overview.allow_repo_admin === 'boolean') {
-    return ctx.state.overview.allow_repo_admin;
-  }
-  if (state?.lastGood?.list && typeof state.lastGood.list.allow_repo_admin === 'boolean') {
-    return state.lastGood.list.allow_repo_admin;
-  }
-  if (typeof ctx?.state?.allowRepoAdmin === 'boolean') {
-    return ctx.state.allowRepoAdmin;
-  }
-  return true;
-}
-
-function formatApiErr(err) {
-  if (!err) return 'Request failed';
-  const status = err.status ? `HTTP ${err.status}: ` : '';
-  const msg = err.message || 'Request failed';
-  if (err.status && msg.includes(String(err.status))) return msg;
-  return `${status}${msg}`;
+function githubSlugOf(ctx) {
+  return githubSlug(ctx.state.repo, [state.lastGood.list?.repos, state.lastGood.storage?.dash?.repos, ctx.state.overview?.repos_list]);
 }
 
 function registerDisposer(fn) {
@@ -144,8 +92,6 @@ function buildSparklineSVG(values, {
   fill = 'color-mix(in srgb, var(--accent-secondary) 14%, transparent)',
   label = 'Trend sparkline',
 } = {}) {
-  const padX = 4;
-  const padY = 6;
   const svg = svgEl('svg', {
     class: 'repos-spark-svg',
     viewBox: `0 0 ${width} ${height}`,
@@ -155,36 +101,18 @@ function buildSparklineSVG(values, {
 
   // Baseline
   svg.appendChild(svgEl('line', {
-    x1: padX,
-    y1: height - padY,
-    x2: width - padX,
-    y2: height - padY,
+    x1: SPARK_PAD_X,
+    y1: height - SPARK_PAD_Y,
+    x2: width - SPARK_PAD_X,
+    y2: height - SPARK_PAD_Y,
     stroke: 'var(--line)',
     'stroke-width': '1',
   }));
 
-  const nums = (Array.isArray(values) ? values : [])
-    .map((v) => Number(v))
-    .filter((v) => Number.isFinite(v));
-
-  if (nums.length === 0) {
+  const points = sparkPoints(values, width, height);
+  if (points.length === 0) {
     return svg;
   }
-
-  const minV = Math.min(...nums);
-  const maxV = Math.max(...nums);
-  const span = maxV - minV;
-  const innerW = width - padX * 2;
-  const innerH = height - padY * 2;
-
-  const points = nums.map((val, idx) => {
-    const x = nums.length === 1
-      ? padX + innerW / 2
-      : padX + (idx / (nums.length - 1)) * innerW;
-    const norm = span > 0 ? (val - minV) / span : 0.5;
-    const y = padY + (1 - norm) * innerH;
-    return [Number(x.toFixed(1)), Number(y.toFixed(1))];
-  });
 
   if (points.length === 1) {
     svg.appendChild(svgEl('circle', {
@@ -197,7 +125,7 @@ function buildSparklineSVG(values, {
   }
 
   const polyPoints = points.map(([x, y]) => `${x},${y}`).join(' ');
-  const areaPoints = `${padX},${height - padY} ${polyPoints} ${points[points.length - 1][0]},${height - padY}`;
+  const areaPoints = `${SPARK_PAD_X},${height - SPARK_PAD_Y} ${polyPoints} ${points[points.length - 1][0]},${height - SPARK_PAD_Y}`;
 
   svg.appendChild(svgEl('polygon', {
     points: areaPoints,
@@ -222,18 +150,13 @@ function buildSparklineSVG(values, {
 }
 
 function safeGitHubPRLink(el, repo, prNumber) {
-  const cleanRepo = String(repo || '').trim();
-  const pr = Number(prNumber);
-  const validRepo = SAFE_REPO_SLUG.test(cleanRepo) && !cleanRepo.split('/').includes('..');
-  const validPR = Number.isInteger(pr) && pr > 0;
-  const label = validPR ? `${cleanRepo || 'unknown'}#${pr}` : (cleanRepo || '—');
-
-  if (!validRepo || !validPR) {
+  const { label, href } = pullRequest(repo, prNumber);
+  if (!href) {
     return el('span', { class: 'ref-text mono' }, label);
   }
   return el('a', {
     class: 'pr-link ref-link mono',
-    href: `https://github.com/${cleanRepo}/pull/${pr}`,
+    href,
     target: '_blank',
     rel: 'noreferrer noopener',
   }, label);
@@ -245,35 +168,6 @@ function renderInlineErrorBanner(ctx, msg, onRetry) {
     el('span', null, msg),
     el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onClick: onRetry }, 'Retry'),
   );
-}
-
-function healthTone(health) {
-  const h = String(health || '').toLowerCase();
-  if (h === 'green' || h === 'ok' || h === 'ready') return 'ok';
-  if (h === 'syncing' || h === 'backfilling' || h === 'running') return 'info';
-  if (h === 'stale' || h === 'pending' || h === 'degraded') return 'warn';
-  if (h === 'error' || h === 'failed') return 'danger';
-  return 'neutral';
-}
-
-// Text for a repo's sync line. A real problem outranks an empty index.
-function syncLabel(r) {
-  if (r.lag_unknown) return { text: 'lag unknown' };
-  if (Number(r.lag_commits || 0) > 0) return { text: `${r.lag_commits} behind` };
-  const tone = healthTone(r.health);
-  if (Number(r.files_indexed || 0) === 0 && tone !== 'danger' && tone !== 'info') {
-    return { text: 'Empty index', tone: 'warn' };
-  }
-  return { text: 'up to date' };
-}
-
-function reviewStatusTone(status) {
-  const s = String(status || '').toLowerCase();
-  if (s === 'completed') return 'ok';
-  if (s === 'running' || s === 'queued' || s === 'already_queued') return 'info';
-  if (s === 'shadow' || s === 'dry_run') return 'warn';
-  if (s === 'failed' || s === 'error') return 'danger';
-  return 'neutral';
 }
 
 function renderStandaloneNotice(ctx) {
@@ -317,23 +211,6 @@ function renderSubtabBar(ctx) {
 // Sub-Tab 1: Repositories (#reposSection)
 // ============================================================================
 
-function filterRepos(repos, search) {
-  const q = String(search || '').trim().toLowerCase();
-  if (!q) return repos;
-  return repos.filter((r) => {
-    const haystack = [
-      r.name,
-      r.github_repo,
-      r.source_kind,
-      r.health,
-      r.health_reason,
-      r.watcher_state,
-      ...(Array.isArray(r.aliases) ? r.aliases : []),
-    ].filter(Boolean).join(' ').toLowerCase();
-    return haystack.includes(q);
-  });
-}
-
 function renderRepositoriesSubview(ctx) {
   const { el, clearAndAppend, fmtBytes, relTime, statusDot, emptyState, errorState } = ctx.ui;
   flushDisposers();
@@ -349,7 +226,7 @@ function renderRepositoriesSubview(ctx) {
     return;
   }
 
-  const adminOK = isAdminAllowed(ctx);
+  const adminOK = adminAllowed(ctx.state, state.lastGood.list);
   const allRepos = Array.isArray(data.repos) ? data.repos : [];
   const filtered = filterRepos(allRepos, ctx.state.search);
   ctx.ui.setSearchSummary(filtered.length, allRepos.length, 'repos');
@@ -769,28 +646,6 @@ function renderRepositoriesSubview(ctx) {
 // Sub-Tab 2: Auto Reviews (#autoReviewsPanel — PR #463 parity)
 // ============================================================================
 
-function filterReviews(items, search) {
-  const q = String(search || '').trim().toLowerCase();
-  if (!q) return items;
-  return items.filter((r) => {
-    const hay = [
-      r.repo,
-      r.pr_number ? `#${r.pr_number}` : '',
-      r.pr_title,
-      r.head_sha,
-      r.mode,
-      r.status,
-      r.runner,
-      r.provider,
-      r.model,
-      r.effort,
-      r.trace_id,
-      r.error,
-    ].filter(Boolean).join(' ').toLowerCase();
-    return hay.includes(q);
-  });
-}
-
 function renderAutoReviewsSubview(ctx) {
   const { el, clearAndAppend, fmtTokens, fmtDur, relTime, emptyState, errorState } = ctx.ui;
   flushDisposers();
@@ -806,7 +661,7 @@ function renderAutoReviewsSubview(ctx) {
     return;
   }
 
-  const adminOK = isAdminAllowed(ctx);
+  const adminOK = adminAllowed(ctx.state, state.lastGood.list);
   const allItems = Array.isArray(data.items) ? data.items : [];
   const filtered = filterReviews(allItems, ctx.state.search);
   ctx.ui.setSearchSummary(filtered.length, allItems.length, 'reviews');
@@ -918,7 +773,7 @@ function renderAutoReviewsSubview(ctx) {
     id: 'triggerReviewRepo',
     type: 'text',
     placeholder: 'owner/repo',
-    value: resolveGitHubSlugForRepo(ctx, ctx.state.repo || ''),
+    value: githubSlugOf(ctx),
     required: true,
   });
   const triggerPRInput = el('input', {
@@ -1174,13 +1029,6 @@ function renderAutoReviewsSubview(ctx) {
 // Sub-Tab 3: Embedding & Storage
 // (#embedTelemetrySection, #storageHygieneSection, #schemaPanel)
 // ============================================================================
-
-function filterHistoryByDays(history, days) {
-  if (!Array.isArray(history) || history.length === 0) return [];
-  const latest = history.reduce((acc, s) => Math.max(acc, Number(s.timestamp_unix_ms || 0)), 0) || Date.now();
-  const cutoff = latest - days * 86400_000;
-  return history.filter((s) => Number(s.timestamp_unix_ms || 0) >= cutoff);
-}
 
 function renderEmbeddingSection(ctx, dashData, query) {
   const { el, fmtDur, relTime } = ctx.ui;
@@ -1649,7 +1497,7 @@ async function refresh(ctx, signal) {
     } else if (sub === 'reviews') {
       const sp = new URLSearchParams();
       sp.set('limit', '50');
-      const effectiveRepo = originState.reviewRepoFilter || resolveGitHubSlugForRepo(ctx, ctx.state.repo || '');
+      const effectiveRepo = originState.reviewRepoFilter || githubSlugOf(ctx);
       if (effectiveRepo) sp.set('repo', effectiveRepo);
       if (originState.reviewStatusFilter) sp.set('status', originState.reviewStatusFilter);
       const data = await ctx.api.get(`/api/auto-reviews?${sp.toString()}`, { signal });

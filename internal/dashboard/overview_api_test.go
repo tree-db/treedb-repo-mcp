@@ -71,6 +71,8 @@ func newOverviewTestMultiHandler(t *testing.T) (*Handler, *daemon.MultiDaemon, f
 				Path:    repoDir,
 				DataDir: filepath.Join(tmp, "data", "repo-a-db"),
 				Pinned:  true,
+				// Not the name, as for a project that has a short one.
+				GitHubRepo: "example/full-name",
 			},
 		},
 	}
@@ -199,8 +201,13 @@ func TestOverviewAPI_MultiRepoAndStandalone(t *testing.T) {
 			t.Fatalf("repo_count=%v, want 1", raw["repo_count"])
 		}
 		// Verify slices are [] not null.
-		if _, ok := raw["repos_list"].([]any); !ok {
-			t.Fatalf("repos_list must be JSON array, got %T", raw["repos_list"])
+		list, ok := raw["repos_list"].([]any)
+		if !ok || len(list) != 1 {
+			t.Fatalf("repos_list=%#v, want a JSON array with one project", raw["repos_list"])
+		}
+		// The dashboard asks for reviews by the GitHub name.
+		if item, _ := list[0].(map[string]any); item["name"] != "tree-db/treedb-repo-mcp" || item["github_repo"] != "example/full-name" {
+			t.Fatalf("repos_list[0]=%#v, want the name and the GitHub name", list[0])
 		}
 		if _, ok := raw["storage_alerts"].([]any); !ok {
 			t.Fatalf("storage_alerts must be JSON array, got %T", raw["storage_alerts"])

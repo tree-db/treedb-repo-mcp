@@ -151,6 +151,7 @@ func (h *Handler) overviewCacheLen() int {
 
 type overviewRepoItem struct {
 	Name       string `json:"name"`
+	GitHubRepo string `json:"github_repo,omitempty"`
 	Health     string `json:"health"`
 	LagCommits int    `json:"lag_commits"`
 }
@@ -404,6 +405,7 @@ func (h *Handler) buildOverview(
 			diskMiB += s.DiskMiB
 			reposList = append(reposList, overviewRepoItem{
 				Name:       s.Name,
+				GitHubRepo: s.GitHubRepo,
 				Health:     s.Health,
 				LagCommits: s.LagCommits,
 			})
