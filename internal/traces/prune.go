@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -20,10 +21,14 @@ import (
 )
 
 const (
-	pruneDeleteChunk      = 128
-	pruneStripScanChunk   = 128
-	pruneStripUpdateChunk = 64
-	pruneWriterYieldWait  = 5 * time.Millisecond
+	pruneDeleteChunk         = 128
+	pruneStripScanChunk      = 64
+	pruneStripUpdateChunk    = 16
+	pruneStripRLSUpdateChunk = 1
+	pruneStripRLSScanChunk   = 32
+	pruneStripPrepBudget     = 250 * time.Millisecond
+	pruneStripSlowHoldLog    = 2 * time.Second
+	pruneWriterYieldWait     = 5 * time.Millisecond
 )
 
 func yieldPruneBetweenChunks(ctx context.Context, waiters *atomic.Int64) error {
@@ -244,10 +249,22 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					if err := s.lockWriteOp(ctx, "Prune(strip)"); err != nil {
 						return res, err
 					}
+					holdStart := time.Now()
 					col := s.spansCollection()
 					if col == nil {
 						s.unlockWrite()
 						return res, nil
+					}
+					// When engine RLS is enabled, UpdateBatchJSONContext executes each
+					// replacement as an independent sequential UpdateContext commit;
+					// cap the write-lock hold to 1 update (and smaller scan chunk) so
+					// concurrent writers are never starved across dozens of commits.
+					rlsEnabled := col.RLSEnabled()
+					scanLimit := pruneStripScanChunk
+					updateLimit := pruneStripUpdateChunk
+					if rlsEnabled {
+						scanLimit = pruneStripRLSScanChunk
+						updateLimit = pruneStripRLSUpdateChunk
 					}
 					// Scope doccodec.Reader (and its underlying TreeDB snapshot)
 					// strictly to reading each bounded chunk so UpdateBatchJSONContext
@@ -260,8 +277,15 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						return res, rErr
 					}
 					changed := make(totalsChange)
+					opNameRewritten := false
 					var chunkErr error
-					for scanned := 0; idx < len(candidateIDs) && scanned < pruneStripScanChunk && len(updIDs) < pruneStripUpdateChunk; idx, scanned = idx+1, scanned+1 {
+					var scanned int
+					var opScratch []byte
+					prepDeadline := holdStart.Add(pruneStripPrepBudget)
+					for ; idx < len(candidateIDs) && scanned < scanLimit && len(updIDs) < updateLimit; idx, scanned = idx+1, scanned+1 {
+						if scanned > 0 && time.Now().After(prepDeadline) {
+							break
+						}
 						if err := ctx.Err(); err != nil {
 							chunkErr = err
 							break
@@ -287,6 +311,19 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						}
 						if !hasStrippablePayload(&rec) {
 							continue
+						}
+						// decodeSpanRecordWithScratch renames legacy log_event prompt
+						// rows to user_input; bump pruneMutationGen when stripping
+						// persists such a rewrite so trace_summaries drops log_event.
+						if !opNameRewritten && rec.OpName == "user_input" {
+							storedOp, opErr := spanOpNameFromJSON(doc, &opScratch)
+							if opErr != nil {
+								chunkErr = opErr
+								break
+							}
+							if storedOp != rec.OpName {
+								opNameRewritten = true
+							}
 						}
 						group := rec.errorGroup()
 						if keepErrorGroup && rec.PayloadEncAlg == "" && rec.ErrorMessage != "" && isErrorSpan(&rec) {
@@ -317,20 +354,39 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						updDocs = append(updDocs, raw)
 					}
 					_ = reader.Close()
-					if chunkErr == nil {
+					scanDur := time.Since(holdStart)
+					var totalsDur, updateDur time.Duration
+					if chunkErr == nil && len(changed) > 0 {
+						t0 := time.Now()
 						chunkErr = s.removeTotals(ctx, changed)
+						totalsDur = time.Since(t0)
 					}
+					updatedCount := 0
 					if chunkErr == nil && len(updIDs) > 0 {
+						t0 := time.Now()
 						if uErr := doccodec.UpdateBatchJSONContext(bypassCtx, col, updIDs, updDocs); uErr != nil {
 							chunkErr = fmt.Errorf("traces: prune tier-1 update: %w", uErr)
 						} else {
-							s.pruneMutationGen.Add(1)
-							res.StrippedPayloads += len(updIDs)
+							updatedCount = len(updIDs)
+							res.StrippedPayloads += updatedCount
+							s.pruneStripGen.Add(1)
+							// Only bump pruneMutationGen when summary/totals metadata
+							// actually changed (error group or normalized op_name changed);
+							// ordinary payload strips leave trace_summaries fields untouched.
+							if len(changed) > 0 || opNameRewritten {
+								s.pruneMutationGen.Add(1)
+							}
 						}
+						updateDur = time.Since(t0)
 					}
 					updIDs = updIDs[:0]
 					updDocs = updDocs[:0]
+					holdDur := time.Since(holdStart)
 					s.unlockWrite()
+					if holdDur >= pruneStripSlowHoldLog {
+						log.Printf("traces: slow Prune(strip) hold=%s rls=%v scanned=%d updated=%d totals_changed=%d scan=%s totals=%s update=%s err=%v",
+							holdDur, rlsEnabled, scanned, updatedCount, len(changed), scanDur, totalsDur, updateDur, chunkErr)
+					}
 					if chunkErr != nil {
 						return res, chunkErr
 					}
@@ -347,7 +403,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 		}
 	}
 
-	if res.StrippedPayloads > 0 || res.DeletedSpans > 0 || s.pruneMutationGen.Load() > s.pruneSyncedGen.Load() {
+	if res.StrippedPayloads > 0 || res.DeletedSpans > 0 || s.pruneStripGen.Load() > s.pruneStripSyncedGen.Load() || s.pruneMutationGen.Load() > s.pruneSyncedGen.Load() {
 		if err := s.syncDurable(); err != nil {
 			return res, fmt.Errorf("traces: prune sync: %w", err)
 		}
@@ -368,6 +424,21 @@ func spanStartNsFromJSON(raw []byte) (int64, error) {
 		return nil
 	})
 	return startNs, err
+}
+
+func spanOpNameFromJSON(raw []byte, scratch *[]byte) (string, error) {
+	var opName string
+	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		if string(key) == "op_name" {
+			v, err := jsoncodec.String(val, dt, scratch)
+			if err != nil {
+				return err
+			}
+			opName = v
+		}
+		return nil
+	})
+	return opName, err
 }
 
 func hasStrippablePayload(rec *SpanRecord) bool {

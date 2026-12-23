@@ -1390,3 +1390,266 @@ func TestTraceSummaries_BackfillNotReadyWhilePendingRebuild(t *testing.T) {
 	}
 	assertSummariesMatchSpanScan(t, "after pending rebuild drained", ts, ListTracesQuery{Limit: 10})
 }
+
+func TestTraceSummaries_ReconcileDirtyPreserves1024Budget(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-dirty-budget")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	const total = 520 // > 4 * 128 (old coupled budget) and > 512
+	batch := make([]SpanRecord, total)
+	for i := range batch {
+		batch[i] = SpanRecord{
+			TraceID: fmt.Sprintf("budget-%04d", i),
+			SpanID:  "s1",
+			OpName:  "chat",
+			Status:  "ok",
+			StartNs: now.Add(-time.Duration(i+1) * time.Second).UnixNano(),
+		}
+	}
+	if _, err := ts.WriteSpans(ctx, batch); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := range batch {
+		ts.summaries.pendingRebuild[batch[i].TraceID] = struct{}{}
+	}
+	ts.unlockWrite()
+
+	if err := ts.reconcileDirtySummaries(ctx); err != nil {
+		t.Fatalf("reconcileDirtySummaries: %v", err)
+	}
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	remaining := len(ts.summaries.pendingRebuild)
+	ts.unlockWrite()
+	if remaining != 0 {
+		t.Fatalf("pendingRebuild remaining = %d, want 0 (summaryDirtyRepairPage must stay decoupled from summaryBackfillPage=%d)", remaining, summaryBackfillPage)
+	}
+}
+
+func TestTraceSummaries_ReconcileDirtyRequeuesOnAbort(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-dirty-requeue")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "req-1", SpanID: "s1", OpName: "chat", Status: "ok", StartNs: now.Add(-2 * time.Minute).UnixNano()},
+		{TraceID: "req-2", SpanID: "s1", OpName: "chat", Status: "ok", StartNs: now.Add(-1 * time.Minute).UnixNano()},
+	}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	// Backfill first so both on-disk summaries are clean (dirty == 0).
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries: %v", err)
+	}
+
+	injectedErr := errors.New("injected rebuild failure")
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ts.summaries.pendingRebuild["req-1"] = struct{}{}
+	ts.summaries.pendingRebuild["req-2"] = struct{}{}
+	ts.summaries.rebuildHook = func(tid string) error {
+		if tid == "req-1" {
+			return injectedErr
+		}
+		return nil
+	}
+	ts.unlockWrite()
+
+	if err := ts.reconcileDirtySummaries(ctx); !errors.Is(err, injectedErr) {
+		t.Fatalf("reconcileDirtySummaries err = %v, want injected error", err)
+	}
+
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, has1 := ts.summaries.pendingRebuild["req-1"]
+	_, has2 := ts.summaries.pendingRebuild["req-2"]
+	ts.summaries.rebuildHook = nil
+	ts.unlockWrite()
+	if !has1 || has2 {
+		t.Fatalf("expected failing trace req-1 requeued and healthy trace req-2 repaired: req-1=%v req-2=%v", has1, has2)
+	}
+
+	// Also verify context cancellation requeues the entire unattempted suffix.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ts.summaries.pendingRebuild["req-1"] = struct{}{}
+	ts.summaries.pendingRebuild["req-2"] = struct{}{}
+	ts.summaries.rebuildHook = func(string) error {
+		cancel()
+		return context.Canceled
+	}
+	ts.unlockWrite()
+
+	if err := ts.reconcileDirtySummaries(cancelCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("reconcileDirtySummaries cancel err = %v, want context.Canceled", err)
+	}
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, has1 = ts.summaries.pendingRebuild["req-1"]
+	_, has2 = ts.summaries.pendingRebuild["req-2"]
+	ts.summaries.rebuildHook = nil
+	ts.unlockWrite()
+	if !has1 || !has2 {
+		t.Fatalf("expected both clean-on-disk pending traces requeued on cancellation: req-1=%v req-2=%v", has1, has2)
+	}
+}
+
+func TestTraceSummaries_ReconcileDirtyContinuesAcrossRoundsAfterError(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-dirty-rounds")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	const total = summaryDirtyRepairPage + 10 // forces 2 rounds
+	batch := make([]SpanRecord, total)
+	for i := range batch {
+		batch[i] = SpanRecord{
+			TraceID: fmt.Sprintf("rnd-%04d", i),
+			SpanID:  "s1",
+			OpName:  "chat",
+			Status:  "ok",
+			StartNs: now.Add(-time.Duration(i+1) * time.Second).UnixNano(),
+		}
+	}
+	if _, err := ts.WriteSpans(ctx, batch); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	const badID = "rnd-0000"
+	injectedErr := errors.New("persistent trace-local failure")
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := range batch {
+		ts.summaries.pendingRebuild[batch[i].TraceID] = struct{}{}
+	}
+	ts.summaries.rebuildHook = func(tid string) error {
+		if tid == badID {
+			return injectedErr
+		}
+		return nil
+	}
+	ts.unlockWrite()
+
+	if err := ts.reconcileDirtySummaries(ctx); !errors.Is(err, injectedErr) {
+		t.Fatalf("reconcileDirtySummaries err = %v, want injected error", err)
+	}
+
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	remaining := len(ts.summaries.pendingRebuild)
+	_, hasBad := ts.summaries.pendingRebuild[badID]
+	ts.summaries.rebuildHook = nil
+	ts.unlockWrite()
+	if remaining != 1 || !hasBad {
+		t.Fatalf("expected only %s requeued after multi-round repair, got remaining=%d hasBad=%v", badID, remaining, hasBad)
+	}
+}
+
+func TestTraceSummaries_LockWriteUntilStopUnblocksOnStop(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-stop-unblock")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	if err := ts.lockWrite(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer ts.unlockWrite()
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- ts.lockWriteUntilStop(ts.summaries.stopCh, "summaries:requeue_pending")
+	}()
+	time.Sleep(20 * time.Millisecond)
+	ts.stopSummaries()
+
+	select {
+	case acquired := <-done:
+		if acquired {
+			t.Fatal("expected lockWriteUntilStop to return false on stopCh close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("lockWriteUntilStop blocked shutdown while writeSem was held")
+	}
+}
+
+func TestTraceSummaries_DroppedPendingRejectsSummariesTrusted(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-dropped-pending")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{{
+		TraceID: "dp-1",
+		SpanID:  "s1",
+		OpName:  "chat",
+		Status:  "ok",
+		StartNs: now.Add(-time.Minute).UnixNano(),
+	}}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	if err := ts.backfillAllSummaries(ctx); err != nil {
+		t.Fatalf("backfillAllSummaries: %v", err)
+	}
+	ts.mu.Lock()
+	if !ts.summariesTrusted() {
+		ts.mu.Unlock()
+		t.Fatal("expected summariesTrusted() == true before shutdown drops pending repair")
+	}
+	ts.mu.Unlock()
+
+	// Stop summaries so stopCh is closed; when reconcileDirtySummaries pops dp-1
+	// and hits cancellation, requeuePending must skip writeSem, set droppedPending,
+	// and cause summariesTrusted() to reject the clean-close marker.
+	ts.stopSummaries()
+	if err := ts.lockWrite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ts.summaries.pendingRebuild["dp-1"] = struct{}{}
+	ts.summaries.rebuildHook = func(string) error { return context.Canceled }
+	ts.unlockWrite()
+
+	if err := ts.reconcileDirtySummaries(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("reconcileDirtySummaries err = %v, want context.Canceled", err)
+	}
+	if !ts.summaries.droppedPending.Load() {
+		t.Fatal("expected droppedPending == true after requeuePending skipped closed stopCh")
+	}
+	ts.mu.Lock()
+	trusted := ts.summariesTrusted()
+	ts.mu.Unlock()
+	if trusted {
+		t.Fatal("expected summariesTrusted() == false when droppedPending is set")
+	}
+}
