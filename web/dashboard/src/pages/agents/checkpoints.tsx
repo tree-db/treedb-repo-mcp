@@ -84,6 +84,7 @@ export function Checkpoints({ part }: { part?: Part<Done> }) {
   const subsystems = new Map<string, number>();
   for (const item of items) subsystems.set(item.subsystem, (subsystems.get(item.subsystem) || 0) + 1);
   const subsystem = subsystems.has(chosen) ? chosen : 'all';
+  if (part?.data && chosen !== subsystem) setSubsystem(subsystem); // it does not come back on its own
   const found: Checkpoint[] = filterCheckpoints(items, { withMeasurements: measured, subsystem, search: state.search });
   useLayoutEffect(() => { if (part?.data) ui.setSearchSummary(found.length, items.length, 'checkpoints'); });
 

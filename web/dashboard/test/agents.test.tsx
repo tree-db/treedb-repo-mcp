@@ -323,6 +323,22 @@ test('each tab keeps what was opened and written in it', async () => {
   expect($('[role="tab"]').textContent).toBe('Live Fleet (5)');
 });
 
+test('a subsystem that is no longer there is not chosen again when it comes back', async () => {
+  const turn = (file: string) => ({ status: 'done', repo: 'tree-db/treedb', agent_id: file, created_at: NOW, files_touched: [file], work_summary: 'Done.' });
+  const [kv, sql] = [turn('engine/kv/api.go'), turn('engine/sql/plan.go')];
+  const chosen = () => $$('.subsystem-filter-group button').filter((b) => b.getAttribute('aria-pressed') === 'true').map((b) => b.textContent);
+  await show({ '/api/turns': { turns: [kv, sql] } }, { subview: 'checkpoints' });
+  await press($$('.subsystem-filter-group button')[1]);
+  expect([chosen()[0], $$('.checkpoint-card').length]).toEqual([expect.stringMatching(/\(1\)$/), 1]);
+  const kept = $('.checkpoint-card').textContent;
+  await show({ '/api/turns': new Error('busy') });
+  expect($('.checkpoint-card').textContent).toBe(kept);
+  await show({ '/api/turns': { turns: [kept.includes('kv') ? sql : kv] } });
+  expect(chosen()).toEqual(['All subsystems (1)']);
+  await show({ '/api/turns': { turns: [kv, sql] } });
+  expect(chosen()).toEqual(['All subsystems (2)']);
+});
+
 test('checkpoints are grouped by project, filtered, and show their measurements', async () => {
   const bad = '<img src=x>';
   const turns = [
