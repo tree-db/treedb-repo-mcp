@@ -183,4 +183,8 @@ export default {
     follow(frame);
     page.onSearch(frame);
   },
+  onOverview(frame: Frame) {
+    follow(frame);
+    page.onOverview(frame);
+  },
 };

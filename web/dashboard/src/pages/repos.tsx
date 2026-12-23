@@ -18,6 +18,7 @@ const STORAGE = '/api/dashboard?compact=1&memory=skip';
 let filter = NO_FILTER;
 let lists: (object[] | undefined)[] = []; // of the projects, as far as they were read; they know the GitHub names
 let now: Frame; // the newest one, for work that takes a while
+let fresh: Storage['schema'] | null = null; // read on its own while the storage is being read; it is the newer one
 
 const tabOf = (frame: Frame) => normalizeSubview(frame.state.subview) as Tab;
 const slugOf = (frame: Frame) => githubSlug(frame.state.repo, [...lists, frame.state.overview?.repos_list]);
@@ -40,11 +41,13 @@ const PATH: Record<Tab, (frame: Frame) => string> = {
 
 // The storage has two sources. When one cannot be read, its last answer stays.
 async function readStorage({ api }: Frame, signal: AbortSignal | undefined, before?: Storage | null): Promise<{ data: Storage; error: string }> {
+  fresh = null;
   const { results = {} } = await api.batch([{ id: 'dash', path: STORAGE }, { id: 'schema', path: '/api/schema-health' }], { signal }) || {};
   const [dash, schema] = ['dash', 'schema'].map((id) => {
     const { status = 0, body } = results[id] || {};
     return { ok: status >= 200 && status < 300, body };
   });
+  if (fresh) Object.assign(schema, { ok: true, body: fresh });
   const reason = (!dash.ok && dash.body?.error) || (!schema.ok && schema.body?.error);
   if (!dash.ok && !schema.ok) throw new Error(reason || 'Failed to load storage telemetry');
   return {
@@ -101,7 +104,8 @@ function ReposPage({ loaded, replace }: PageProps<Answers>) {
   const keepSchema: OnSchema = ({ schema, error }) => {
     const at = newest.current!;
     const { dash = {}, schema: before = {} } = at.data.storage?.data || {};
-    replace(at, { ...at.data, storage: { path: STORAGE, data: { dash, schema: schema || before }, error } });
+    if (schema) fresh = schema;
+    replace(at, { ...at.data, storage: { path: STORAGE, data: { dash, schema: schema || before }, error } }, true);
   };
   return (
     <ActsProvider value={acts}>
@@ -145,5 +149,9 @@ export default {
   onSearch(frame: Frame) {
     now = frame;
     page.onSearch(frame);
+  },
+  onOverview(frame: Frame) {
+    now = frame;
+    page.onOverview(frame);
   },
 };

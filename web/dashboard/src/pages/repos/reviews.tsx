@@ -1,7 +1,7 @@
 // Reviews of pull requests that this server makes on its own.
 import { fmtDur, fmtTokens, relTime } from '@app/components.js';
 import { ADMIN_DISABLED_TIP, filterReviews, formatApiErr, pullRequest, reviewStatusTone, SAFE_TRACE_ID } from '@app/views/repos-rules.js';
-import { type ReactNode, useLayoutEffect, useState } from 'react';
+import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
 import { useActs } from '../../shared/act';
 import { useFrame } from '../../shared/page';
 import { EmptyState, Link, namesOf, TableArea, TextFilter } from '../../shared/parts';
@@ -180,6 +180,13 @@ export function ReviewPanel({ data, active, admin, slug, filter, onFilter }: { d
   const reviews: Review[] = filterReviews(all, state.search);
   const names = namesOf(reviews, (r) => r.id);
   useLayoutEffect(() => { if (active) ui.setSearchSummary(reviews.length, all.length, 'reviews'); });
+  const target = useRef<HTMLInputElement>(null);
+  const offered = useRef(slug);
+  useLayoutEffect(() => {
+    const pr = target.current!.form!.elements.namedItem('triggerReviewPR') as HTMLInputElement;
+    if (target.current!.value === offered.current && !pr.value) target.current!.value = slug;
+    offered.current = slug;
+  }, [slug]); // what somebody has typed stays
   const run = (text: (field: string) => string, form: HTMLFormElement) => {
     const [repo, mode, pr] = [text('triggerReviewRepo'), text('triggerReviewMode'), Number(text('triggerReviewPR'))];
     if (!repo || !Number.isInteger(pr) || pr <= 0) return setSaid({ tone: 'danger', text: 'Enter a valid owner/repo and positive PR number.' });
@@ -214,7 +221,7 @@ export function ReviewPanel({ data, active, admin, slug, filter, onFilter }: { d
       <Rollups rollups={data.rollups?.by_runner_model || []} />
       <SlideForm id="triggerReviewForm" about="review" open={open} admin={admin} submit="Run Review" close="Close" onClose={() => setOpen(false)} onSend={run} below={<Feedback id="triggerReviewMsg" said={said} />}>
         <span className="badge badge-info">Manual Review</span>
-        <input id="triggerReviewRepo" type="text" placeholder="owner/repo" defaultValue={slug} required />
+        <input ref={target} id="triggerReviewRepo" type="text" placeholder="owner/repo" defaultValue={slug} required />
         <input id="triggerReviewPR" type="number" min="1" placeholder="PR #" required />
         <select id="triggerReviewMode">
           <option value="">Default mode</option>

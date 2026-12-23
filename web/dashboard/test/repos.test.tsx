@@ -441,11 +441,21 @@ test('new numbers for the schema', async () => {
   await tick();
   const shown = () => [$('#schemaPanel .repos-subline').textContent!.slice(0, 10), $$('.embed-recent-table tbody tr').length, texts('.repos-inline-error span'), act('refresh-schema').textContent];
   expect([shown(), ui.emitToast.mock.calls]).toEqual([['Indexed: 9', 1, [], 'Refresh Index Stats'], [['Refreshed TreeDB schema & storage hygiene stats', 'ok']]]);
-  api.batch.mockReturnValueOnce(new Promise(() => {}));
-  void page.refresh(t.frame);
+  // A refresh of all the numbers goes on, and brings the others. The schema that was read on its own is newer.
+  for (const schema of [{ indexed_queries: 7 }, null]) {
+    const all = later();
+    api.batch.mockReturnValueOnce(all.promise);
+    const refresh = page.refresh(t.frame);
+    api.get.mockResolvedValueOnce({ indexed_queries: 9 });
+    await press(act('refresh-schema'));
+    all.done({ results: { dash: part({ embedding_telemetry: { recent: [{ repo: 'org/a' }, { repo: 'org/b' }] } }), schema: part(schema) } });
+    await refresh;
+    expect([shown()[0], $$('.embed-recent-table tbody tr').length, $('.repos-inline-error')]).toEqual(['Indexed: 9', 2, null]);
+  }
+  await showStorage({ embedding_telemetry: { recent: [{ repo: 'org/a' }] } }, { indexed_queries: 8 }); // and this one is newer again
+  expect(shown()[0]).toBe('Indexed: 8');
   api.get.mockResolvedValueOnce({ indexed_queries: 9 });
   await press(act('refresh-schema'));
-  expect(api.batch.mock.calls.at(-1)![1].signal.aborted).toBe(true);
   api.get.mockRejectedValueOnce(failure(503, 'busy'));
   await press(act('refresh-schema'));
   expect([shown(), ui.emitToast.mock.calls.at(-1)]).toEqual([['Indexed: 9', 1, ['HTTP 503: busy'], 'Refresh Index Stats'], ['HTTP 503: busy', 'danger']]);
@@ -486,4 +496,17 @@ test('the first overview of the frame is used at once, without another request',
   page.unmount();
   page.onOverview(t.frame); // it is too late
   page.mount(t.frame);
+});
+
+test('a review is asked for the project that is open, unless something else was typed', async () => {
+  const to = async (name: string) => { await show({ items: [] }, { ...REVIEWS, repo: name }); return valueOf('#triggerReviewRepo'); };
+  expect([await to('org/a'), await to('org/b')]).toEqual(['org/a', 'org/b']);
+  await press(act('toggle-trigger-review'));
+  expect(await to('org/a')).toBe('org/a');
+  write('#triggerReviewPR', '7'); // now it is a draft
+  expect(await to('org/b')).toBe('org/a');
+  await submit('#triggerReviewForm');
+  expect([api.post.mock.calls.at(-1)![1], valueOf('#triggerReviewRepo')]).toEqual([{ repo: 'org/a', pr: 7 }, 'org/b']);
+  write('#triggerReviewRepo', 'org/other');
+  expect(await to('org/a')).toBe('org/other');
 });
