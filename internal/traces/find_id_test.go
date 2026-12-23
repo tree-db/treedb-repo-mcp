@@ -122,6 +122,11 @@ func TestListTraces_LongSessionReadsOnlyThePeriod(t *testing.T) {
 	if matched, _, truncated, _ := count(now-int64(72*time.Hour), since, DefaultMaxScanSpans); matched != old || truncated {
 		t.Errorf("the days before: %d matched, truncated=%v; want %d", matched, truncated, old)
 	}
+	// A full page is enough. The rest of the session is not read.
+	res, err := ts.ListTraces(ctx, ListTracesQuery{SessionID: "long", SinceNs: now - int64(72*time.Hour), Limit: 5})
+	if err != nil || len(res.Traces) != 5 || res.Traces[0].TraceID != spans[old].TraceID || !res.HasMore || res.ScannedSpans > 20 {
+		t.Errorf("one page: %d traces, more=%v, %d read (%v)", len(res.Traces), res.HasMore, res.ScannedSpans, err)
+	}
 	// Reading texts takes long, so a text search in a long session has a limit.
 	f := spanScanFilter{sessionID: "long", sinceNs: now - int64(72*time.Hour), maxScanSpans: 60, queryLower: "not in any text", needPayloads: true}
 	if _, docs, truncated, err := ts.scanFilteredSpansWithStats(ctx, f, func(*SpanRecord) {}); err != nil || docs > 60 || !truncated {

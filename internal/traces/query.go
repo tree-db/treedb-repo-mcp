@@ -1502,10 +1502,16 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 			if matched >= f.maxScanSpans {
 				return matched, docFetches, true, nil
 			}
+			if !visit(&rec, newestFirst) {
+				break // the page is full
+			}
 			matched++
-			visit(&rec, false)
 		}
-		return matched, docFetches, false, nil
+		if after == nil {
+			return matched, docFetches, false, nil
+		}
+		extra, truncated, err := after(col, reader, rlsCtx, nil, matched)
+		return matched + extra, docFetches + extra, truncated, err
 	}
 
 	// 2. Stream candidate IDs in newest-first order via the descending timestamp
@@ -1919,9 +1925,13 @@ func intersectSpanIDs(sets [][][]byte) [][]byte {
 			return nil
 		}
 	}
+	// In the order of the index, so that a scan which stops early reads the same every time.
 	out := make([][]byte, 0, len(cur))
-	for _, id := range cur {
-		out = append(out, id)
+	for _, id := range sets[smallest] {
+		if _, ok := cur[string(id)]; ok {
+			out = append(out, id)
+			delete(cur, string(id))
+		}
 	}
 	return out
 }
