@@ -36,7 +36,15 @@ function Marks({ steps, max }: { steps: Step[]; max: number }) {
   );
 }
 
-export function Chart({ title, steps, unit, format }: { title: string; steps: Step[]; unit: Unit; format: (v: number) => string }) {
+interface ChartProps {
+  title: string;
+  steps: Step[];
+  unit: Unit;
+  format: (v: number) => string;
+  details?: (point: any) => string[]; // more lines for one step
+}
+
+export function Chart({ title, steps, unit, format, details = () => [] }: ChartProps) {
   const [chosen, choose] = useState(-1);
   const active = Math.min(chosen, steps.length - 1);
   const known = steps.flatMap((s) => (s.value === null ? [] : [s.value]));
@@ -44,7 +52,7 @@ export function Chart({ title, steps, unit, format }: { title: string; steps: St
   const ends = steps.length > 1 ? [steps[0], steps[Math.floor(steps.length / 2)], steps[steps.length - 1]] : steps;
   const describe = (s: Step) => {
     if (!s.point) return ['No data'];
-    return [s.value === null ? 'Nothing measured' : format(s.value), ...(s.soFar ? ['so far'] : [])];
+    return [s.value === null ? 'Nothing measured' : format(s.value), ...details(s.point), ...(s.soFar ? ['so far'] : [])];
   };
   const onKeyDown = (ev: KeyboardEvent) => {
     const to = ({ ArrowLeft: Math.max(0, active - 1), ArrowRight: active + 1, Home: 0, End: steps.length - 1 } as Record<string, number>)[ev.key];

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { axisMax, change, fillSteps, runs } from './chart.js';
-import { attentionItems, allClear, beforePeriod, comparable, costRows, coverage, errorsChecked, MEASURES, newErrors, periodFor, previousPeriod } from './home.js';
+import { attentionItems, allClear, beforePeriod, comparable, costRows, coverage, errorsChecked, MEASURES, newErrors, periodFor, previousPeriod } from './home-rules.js';
 
 const H = 3_600_000;
 const at = (hour) => new Date(hour * H).toISOString();
