@@ -1358,6 +1358,60 @@ test('Call Log rows show the summary, and Inspect keeps the full text', async ()
   telemetryView.unmount(ctx);
 });
 
+test('older traces come page by page, and a long trace is listed once', async () => {
+  const row = (id) => ({ trace_id: id, status: 'ok' });
+  // The last time of a page leads to the next one.
+  const pages = {
+    '': { traces: [row('long'), row('a')], older_until: '2024-01-03T00:00:00Z', older_after: 'a' },
+    '2024-01-03T00:00:00Z': { traces: [row('b'), row('long')], older_until: '2024-01-02T00:00:00Z' },
+    '2024-01-02T00:00:00Z': { traces: [row('long')], older_until: '2024-01-01T00:00:00Z' },
+    '2024-01-01T00:00:00Z': { traces: [row('c')] },
+  };
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'traces' },
+    responder: (path) => (path.startsWith('/api/traces?')
+      ? { enabled: true, has_more: true, ...pages[new URL(path, 'http://localhost').searchParams.get('until') || ''] }
+      : { enabled: true }),
+  });
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+  const button = (name) => ctx.root.querySelector(`[data-action="traces-${name}"]`);
+  const go = async (name) => { button(name).click(); await settle(); await settle(); };
+  const rows = () => ctx.root.querySelectorAll('tr').length - 1; // without the heading
+  const asked = () => new URL(calls.filter((p) => p.startsWith('/api/traces?')).at(-1), 'http://localhost').searchParams;
+  assert.equal(rows(), 2);
+  assert.equal(button('newer').disabled, true);
+  assert.doesNotMatch(ctx.root.textContent, /Older ones exist/);
+
+  button('older').click();
+  assert.match(ctx.root.textContent, /Loading….*Page 2/s);
+  assert.equal(button('older').disabled, true, 'not before the page is there');
+  await settle();
+  await settle();
+  assert.equal(asked().get('after'), 'a');
+  assert.equal(rows(), 1, 'the long trace is on page 1');
+  assert.match(ctx.root.textContent, /Page 2, up to/);
+  await telemetryView.refresh(ctx);
+  assert.equal(asked().get('until'), '2024-01-03T00:00:00Z', 'a refresh stays on the page');
+
+  await go('older');
+  assert.equal(asked().get('until'), '2024-01-01T00:00:00Z', 'a page with nothing new is passed over');
+  assert.match(ctx.root.textContent, /Page 3/);
+  assert.equal(button('older').disabled, true);
+
+  await go('newer');
+  assert.match(ctx.root.textContent, /Page 2/);
+  await go('newer');
+  assert.equal(asked().get('until'), null);
+  assert.match(ctx.root.textContent, /Page 1/);
+
+  await go('older');
+  ctx.state.params = { client: 'pi' };
+  await telemetryView.refresh(ctx);
+  assert.equal(asked().get('until'), null, 'another filter starts at the newest');
+  telemetryView.unmount(ctx);
+});
+
 test('a text search marks matches, says what it covered, and continues with older ones', async () => {
   let search = { indexed: true, since_ns: 1734000000000000000, older_until: '2024-12-12T10:39:59.999999999Z', older_after: 't1' };
   const row = { trace_id: 't1', root_op_name: 'chat', status: 'ok', match_field: 'reply', match_snippet: 'a Cache <img src=x> miss (cache)' };

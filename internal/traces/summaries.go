@@ -2105,6 +2105,7 @@ func (s *TraceStore) listTracesFromSummaries(ctx context.Context, q ListTracesQu
 		res.Traces = rows[offset:end]
 		res.HasMore = end < len(rows)
 	}
+	res.setOlder(&q, 0, "", 0)
 	return res, true, nil
 }
 

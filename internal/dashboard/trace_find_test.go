@@ -142,3 +142,25 @@ func TestTracesOfRegisteredAgent(t *testing.T) {
 		t.Errorf("empty id: %d %s", rec.Code, rec.Body)
 	}
 }
+
+// A page of older traces stays open while its window moves on.
+func TestListTraces_PageOlderThanWindow(t *testing.T) {
+	ts, err := traces.OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), traces.TraceStoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+	h := NewStandalone(nil, nil)
+	h.SetTraceStore(ts)
+	until := time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339Nano)
+	for query, want := range map[string]int{
+		"window=1h&until=" + until: http.StatusOK,
+		"since=" + time.Now().Add(-time.Hour).UTC().Format(time.RFC3339) + "&until=" + until: http.StatusBadRequest,
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/traces?"+query, nil))
+		if rec.Code != want || (want == http.StatusOK && !strings.Contains(rec.Body.String(), `"traces":[]`)) {
+			t.Errorf("%s: %d %s", query, rec.Code, rec.Body)
+		}
+	}
+}
