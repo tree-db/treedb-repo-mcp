@@ -1099,40 +1099,20 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 	if err := ctx.Err(); err != nil {
 		return collections.TextIndexMaintenanceManagerStats{}, err
 	}
-	const maxMaintainAttempts = columnAssetGCMaxRetryAttempts
-	var (
-		stats collections.TextIndexMaintenanceManagerStats
-		err   error
-	)
-	for attempt := 0; attempt < maxMaintainAttempts; attempt++ {
-		if err = ctx.Err(); err != nil {
-			return stats, err
+	stats, err := runMaintainRetryLoop(ctx, func(ctx context.Context) (collections.TextIndexMaintenanceManagerStats, error) {
+		if flushErr := s.manager.FlushAll(); flushErr != nil {
+			return collections.TextIndexMaintenanceManagerStats{}, flushErr
 		}
-		if err = s.manager.FlushAll(); err == nil {
-			opts := collections.TextIndexMaintenanceOptions{
-				Force:                             force,
-				RunStorageCompaction:              compact,
-				RunStorageCompactionOnStorageDebt: compact,
-				StorageCompactionOptions:          defaultStorageCompactionOptions(),
-			}
-			stats, err = s.manager.MaintainTextIndexes(ctx, opts)
-			if err == nil {
-				break
-			}
+		opts := collections.TextIndexMaintenanceOptions{
+			Force:                             force,
+			RunStorageCompaction:              compact,
+			RunStorageCompactionOnStorageDebt: compact,
+			StorageCompactionOptions:          defaultStorageCompactionOptions(),
 		}
-		if !isRetryableMaintainError(err) || attempt+1 >= maxMaintainAttempts {
-			return stats, err
-		}
-		// Avoid calling s.backend.Checkpoint() between stale-plan retries:
-		// under concurrent vector compaction it adds durable-root churn and
-		// slows retries without resolving live concurrent publication races.
-		waitFn := waitRetryBackoff
-		if isRetryableColumnAssetGCError(err) {
-			waitFn = waitColumnAssetGCRetryBackoff
-		}
-		if waitErr := waitFn(ctx, attempt); waitErr != nil {
-			return stats, waitErr
-		}
+		return s.manager.MaintainTextIndexes(ctx, opts)
+	}, nil)
+	if err != nil {
+		return stats, err
 	}
 	if stats.StorageCompacted && stats.StorageCompaction != nil {
 		if err := s.settleRetiringLeafGenerations(ctx, &stats.StorageCompaction.Storage); err != nil {
@@ -3562,7 +3542,70 @@ func canEvacuateUnknownColumnSegments(plan collections.ColumnAssetReachabilityPl
 // durable-root publication churn under concurrent vector compaction;
 // gcColumnAssetsDetailed already advances the durable fallback root explicitly
 // whenever SegmentsRetainedByRecoverableRoots > 0).
-const columnAssetGCMaxRetryAttempts = 16
+const (
+	maxMaintainNonGCAttempts       = 8
+	maxMaintainTotalAttempts       = 16
+	columnAssetGCMaxRetryAttempts  = 16
+	columnAssetGCMaxProgressPasses = 128
+)
+
+func maintainRetryPolicy(err error) (isGC bool, maxAttempts int, waitFn func(context.Context, int) error) {
+	if isRetryableColumnAssetGCError(err) {
+		return true, columnAssetGCMaxRetryAttempts, waitColumnAssetGCRetryBackoff
+	}
+	return false, maxMaintainNonGCAttempts, waitRetryBackoff
+}
+
+// runMaintainRetryLoop retries Maintain with class-specific failure budgets
+// and backoff counters while enforcing an overall attempt cap so maintainMu
+// cannot be held past maxMaintainTotalAttempts. It intentionally avoids
+// calling s.backend.Checkpoint() between stale-plan retries: under concurrent
+// vector compaction that adds durable-root churn without resolving live
+// publication races.
+func runMaintainRetryLoop(
+	ctx context.Context,
+	step func(context.Context) (collections.TextIndexMaintenanceManagerStats, error),
+	waitFn func(isGC bool, ctx context.Context, classAttempt int) error,
+) (collections.TextIndexMaintenanceManagerStats, error) {
+	var (
+		stats      collections.TextIndexMaintenanceManagerStats
+		err        error
+		gcFailures int
+		nonGCFails int
+		totalTries int
+	)
+	for {
+		if err = ctx.Err(); err != nil {
+			return stats, err
+		}
+		stats, err = step(ctx)
+		if err == nil || !isRetryableMaintainError(err) {
+			return stats, err
+		}
+		totalTries++
+		isGC, maxAttempts, defaultWait := maintainRetryPolicy(err)
+		var classAttempt int
+		if isGC {
+			classAttempt = gcFailures
+			gcFailures++
+		} else {
+			classAttempt = nonGCFails
+			nonGCFails++
+		}
+		if classAttempt+1 >= maxAttempts || totalTries >= maxMaintainTotalAttempts {
+			return stats, err
+		}
+		if waitFn != nil {
+			if waitErr := waitFn(isGC, ctx, classAttempt); waitErr != nil {
+				return stats, waitErr
+			}
+			continue
+		}
+		if waitErr := defaultWait(ctx, classAttempt); waitErr != nil {
+			return stats, waitErr
+		}
+	}
+}
 
 func waitColumnAssetGCRetryBackoff(ctx context.Context, attempt int) error {
 	shift := attempt
@@ -3585,15 +3628,19 @@ func waitColumnAssetGCRetryBackoff(ctx context.Context, attempt int) error {
 
 func (s *Store) gcColumnAssetsWithRetry(ctx context.Context, col *collections.Collection) (collections.ColumnAssetGCStats, colHygieneProbeSnapshot, error) {
 	var (
-		lastStats collections.ColumnAssetGCStats
-		lastSnap  colHygieneProbeSnapshot
-		lastErr   error
+		lastStats              collections.ColumnAssetGCStats
+		lastSnap               colHygieneProbeSnapshot
+		lastErr                error
+		cumulativeDeleted      int
+		cumulativeBytesDeleted int64
+		stalledAttempts        int
+		totalPasses            int
 	)
 	opts := collections.ColumnAssetGCOptions{
 		TruncateUnpublishedTails: true,
 		MaxStalePlanRetries:      0,
 	}
-	for attempt := 0; attempt < columnAssetGCMaxRetryAttempts; attempt++ {
+	for {
 		if err := ctx.Err(); err != nil {
 			return lastStats, lastSnap, err
 		}
@@ -3607,22 +3654,50 @@ func (s *Store) gcColumnAssetsWithRetry(ctx context.Context, col *collections.Co
 		} else {
 			stats, err = col.ColumnAssetGC(ctx, opts)
 		}
+		passDeleted := stats.SegmentsDeleted
+		priorDeleted := cumulativeDeleted
+		priorBytesDeleted := cumulativeBytesDeleted
+		if passDeleted > 0 {
+			cumulativeDeleted += passDeleted
+			if stats.BytesDeleted > 0 {
+				cumulativeBytesDeleted += stats.BytesDeleted
+			}
+		}
+		if priorDeleted > 0 {
+			stats.SegmentsDeleted = priorDeleted + max(passDeleted, 0)
+			stats.BytesDeleted = priorBytesDeleted + max(stats.BytesDeleted, 0)
+			stats.SegmentsEligible = priorDeleted + stats.SegmentsEligible
+			stats.BytesEligible = priorBytesDeleted + stats.BytesEligible
+		}
 		if err == nil {
 			return stats, snapBefore, nil
 		}
 		lastStats = stats
 		lastSnap = snapBefore
 		lastErr = err
+		totalPasses++
 		if !shouldRetryColumnAssetGC(stats, err) {
 			return stats, snapBefore, err
 		}
-		if attempt+1 < columnAssetGCMaxRetryAttempts {
-			if waitErr := waitColumnAssetGCRetryBackoff(ctx, attempt); waitErr != nil {
-				return lastStats, lastSnap, waitErr
-			}
+		if passDeleted > 0 {
+			// Real forward progress (validated, directory-synced unlinks) must
+			// not consume the stalled-retry budget when a concurrent writer or
+			// compaction advances the recoverable root set mid-sweep.
+			stalledAttempts = 0
+		} else {
+			stalledAttempts++
+		}
+		if stalledAttempts >= columnAssetGCMaxRetryAttempts || totalPasses >= columnAssetGCMaxProgressPasses {
+			return lastStats, lastSnap, lastErr
+		}
+		waitAttempt := stalledAttempts - 1
+		if waitAttempt < 0 {
+			waitAttempt = 0
+		}
+		if waitErr := waitColumnAssetGCRetryBackoff(ctx, waitAttempt); waitErr != nil {
+			return lastStats, lastSnap, waitErr
 		}
 	}
-	return lastStats, lastSnap, lastErr
 }
 
 func columnAssetGCStatsClean(stats collections.ColumnAssetGCStats) bool {
