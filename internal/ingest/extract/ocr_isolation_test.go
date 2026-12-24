@@ -95,6 +95,17 @@ func TestOCRTimeoutsEndOnlyTheirDocument(t *testing.T) {
 	}
 	opts.OCRAttempt = 0
 
+	// Quick failures of single pages do not end the document.
+	opts.OCR = &scriptedOCR{fn: func(_ context.Context, page int) (string, error) {
+		if page <= 4 {
+			return "", fmt.Errorf("%w: exit status 1", extract.ErrOCRTransient)
+		}
+		return fmt.Sprintf("read %d", page), nil
+	}}
+	if doc, err = ext.Extract(context.Background(), pdf, opts); err != nil || doc.OCRReadPages != 2 || doc.OCRRetryablePages != 4 {
+		t.Fatalf("quick failures: %+v, %v", doc, err)
+	}
+
 	// Pages that cannot be read do not count as "in a row".
 	unreadable := &scriptedOCR{fn: func(context.Context, int) (string, error) {
 		return "", fmt.Errorf("%w: %w", extract.ErrOCRTransient, extract.ErrOCRPageFailed)

@@ -398,6 +398,28 @@ func TestPDFDueButNotReadable(t *testing.T) {
 	f.wantFound("extractor is back", "wordlate", true)
 }
 
+// TestPDFChangedWhileExtractorMissing: the new content of a complete file waits
+// until the extractor is back.
+func TestPDFChangedWhileExtractorMissing(t *testing.T) {
+	f := newPDFFolder(t, nil)
+	f.write("a.pdf", "a", pdfText("wordold", 5, 0))
+	f.sync("first", 1)
+	f.write("a.pdf", "b", func() (*extract.ExtractedDoc, error) { return nil, extract.ErrExtractorUnavailable })
+	s := f.sync("changed, no extractor", 1)
+	if s.FilesDeferred != 1 || s.IncompleteError() == nil {
+		t.Fatalf("changed, no extractor: %+v", s)
+	}
+	f.wantRetryIn("changed, no extractor", s, time.Hour)
+	f.wantFound("changed, no extractor", "wordold", true)
+	f.now = f.now.Add(time.Hour)
+	f.read["b"] = pdfText("wordnew", 5, 0)
+	if s := f.sync("extractor back", 1); s.FilesIndexed != 1 || s.FilesDeferred != 0 || s.NextRetryAt != 0 {
+		t.Fatalf("extractor back: %+v", s)
+	}
+	f.wantFound("extractor back", "wordnew", true)
+	f.wantFound("extractor back", "wordold", false)
+}
+
 // TestPDFReadingSwitchedOff: what waits for a retry does not block the store when
 // PDF reading is switched off, and is read when it is switched on again.
 func TestPDFReadingSwitchedOff(t *testing.T) {

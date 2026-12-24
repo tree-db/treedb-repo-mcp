@@ -581,8 +581,8 @@ var (
 // renderPagesForOCR renders a batch of pages. If pages are missing afterwards,
 // one of them may be the reason, so the missing ones are rendered again in two
 // halves, and so on, wider ranges first. After a timeout, which also hits many
-// slow pages together, they are rendered one by one. A page is given up only on
-// its own.
+// slow pages together, they are rendered one by one, not in page order, so that
+// a few neighboring pages that hang do not use up ocrRenderIdle.
 func renderPagesForOCR(ctx context.Context, litBin, pdfPath string, batchPages []int, outDir string) (map[int]string, error) {
 	rendered := make(map[int]string, len(batchPages))
 	var firstErr error
@@ -611,11 +611,16 @@ func renderPagesForOCR(ctx context.Context, litBin, pdfPath string, batchPages [
 		if len(missing) == 0 || len(pages) < 2 {
 			continue
 		}
-		size := (len(missing) + 1) / 2
 		if errors.Is(err, context.DeadlineExceeded) {
-			size = 1
+			const step = 8
+			for first := range min(step, len(missing)) {
+				for i := first; i < len(missing); i += step {
+					queue = append(queue, missing[i:i+1])
+				}
+			}
+			continue
 		}
-		for part := range slices.Chunk(missing, size) {
+		for part := range slices.Chunk(missing, (len(missing)+1)/2) {
 			queue = append(queue, part)
 		}
 	}
@@ -681,8 +686,9 @@ func runSelectiveOCRBatch(
 					batchErrs[i] = fmt.Errorf("%w: page %d: render page for ocr: %v", ErrOCRTransient, pageNum, cause)
 					continue
 				}
+				started := time.Now()
 				text, pageErr := invokePageOCRSafe(workCtx, ocr, pngPath, pageNum, perPageTimeout)
-				limit.note(pageErr)
+				limit.note(pageErr, time.Since(started))
 				if pageErr != nil {
 					if !errors.Is(pageErr, ErrOCRTransient) {
 						pageErr = fmt.Errorf("%w: page %d: %w", ErrOCRTransient, pageNum, pageErr)

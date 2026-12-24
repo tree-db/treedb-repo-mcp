@@ -5,15 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
 
 const (
 	// ocrOutageAfter is how many backend errors in a row end OCR for a sync run.
 	ocrOutageAfter = 2
-	// ocrDocumentFailuresInRow is how many failures in a row, final ones not
-	// counted, end OCR for one document. A document full of pages that time out
-	// must not take hours, and must not affect other documents.
+	// ocrDocumentFailuresInRow is how many costly failures in a row end OCR for
+	// one document. A document full of pages that time out must not take hours,
+	// and must not affect other documents.
 	ocrDocumentFailuresInRow = 3
+	// ocrQuickFailure is the time below which a failure is not costly, unless it
+	// was a timeout or took the backend down.
+	ocrQuickFailure = 10 * time.Second
 )
 
 // ocrOutageLimit stops asking a backend that is down. Without it every remaining
@@ -117,7 +121,7 @@ func (l *ocrOutageLimit) askAlone(ctx context.Context, b checkedPageOCR, imagePa
 	return text, err
 }
 
-// ocrDocumentLimit counts failures in a row within one document.
+// ocrDocumentLimit counts costly failures in a row within one document.
 type ocrDocumentLimit struct {
 	mu    sync.Mutex
 	inRow int
@@ -134,7 +138,9 @@ func (l *ocrDocumentLimit) skip(pageNum int) error {
 	return fmt.Errorf("%w: page %d: not asked after %d failures in a row: %w", ErrOCRTransient, pageNum, l.inRow, l.last)
 }
 
-func (l *ocrDocumentLimit) note(err error) {
+// note takes the result of one page and how long it took.
+func (l *ocrDocumentLimit) note(err error, took time.Duration) {
+	costly := took >= ocrQuickFailure || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrOCRUnavailable) || errors.Is(err, errOCRCrash)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	switch {
@@ -142,7 +148,7 @@ func (l *ocrDocumentLimit) note(err error) {
 		// Closed; a page that was still running does not reopen it.
 	case err == nil || errors.Is(err, ErrOCRPageFailed):
 		l.inRow = 0
-	default:
+	case costly:
 		l.inRow++
 		l.last = err
 	}

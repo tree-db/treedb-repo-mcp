@@ -1695,6 +1695,11 @@ func syncFileList(
 					rec.RetryKey, rec.RetryAttempts, rec.RetryAt, rec.RetryDeferred = "", max(1, prev.RetryAttempts), pdfNoRetry, false
 					return processedRepoFile{norm: norm, unchanged: true, metaOnly: true, meta: rec, oldText: oldText}
 				}
+				if oldText && !off {
+					// Like an OCR backend that is down: not an attempt.
+					res, _ := incomplete(pdfRead{outage: true, noResult: true}, pdfFailedQuality, extErr.Error())
+					return res
+				}
 				if hadPrev && (prev.ChunkCount > 0 || (prev.RetryDeferred && !off)) {
 					return processedRepoFile{norm: norm, skipped: true, deferred: prev.RetryDeferred, oldText: oldText}
 				}

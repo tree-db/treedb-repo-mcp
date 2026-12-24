@@ -2,6 +2,9 @@ package search_test
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,6 +39,29 @@ func (e contentExtractor) Extract(_ context.Context, pdfPath string, _ extract.E
 // TestPinnedReadsHideOldPDFText: if a changed PDF cannot be read, its older text
 // must not appear as text of the new commit. Everything else stays available.
 func TestPinnedReadsHideOldPDFText(t *testing.T) {
+	embed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Input []string }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		type item struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		}
+		data := make([]item, len(req.Input))
+		for i, text := range req.Input {
+			vec := []float32{0, 0, 0, 1}
+			for j, word := range []string{"oldwordalpha", "otherwordbeta"} {
+				if strings.Contains(text, word) {
+					vec = []float32{0, 0, 0, 0.1}
+					vec[j] = 1
+				}
+			}
+			data[i] = item{i, vec}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer embed.Close()
 	for name, failure := range map[string]error{"failed": context.DeadlineExceeded, "unavailable": extract.ErrExtractorUnavailable} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -59,6 +85,7 @@ func TestPinnedReadsHideOldPDFText(t *testing.T) {
 			cfg.DataDir = filepath.Join(t.TempDir(), "db")
 			cfg.DisableGitHub = true
 			cfg.SetIndexPDFs(true)
+			cfg.Embedding = config.EmbeddingConfig{Provider: "openai_compat", Dimensions: 4, BaseURL: embed.URL + "/v1", Model: "m"}
 			st, err := store.Open(cfg, false)
 			if err != nil {
 				t.Fatal(err)
@@ -102,6 +129,25 @@ func TestPinnedReadsHideOldPDFText(t *testing.T) {
 				want(step, "HEAD", "codewordgamma", true)
 				if _, err := eng.GetFileContextWithOptions(context.Background(), search.FileContextOptions{Path: "changed.pdf", Ref: "HEAD"}); err == nil {
 					t.Errorf("%s: older text returned for HEAD", step)
+				}
+			}
+
+			// The hidden file does not stop searches that cannot look into changed files.
+			for word, opts := range map[string]search.CodeOptions{
+				"by page":   {Query: "otherwordbeta", Mode: "lexical", PageMin: 1, PageMax: 1},
+				"by vector": {Query: "oldwordalpha", Mode: "vector"},
+			} {
+				opts.Ref, opts.TopK = "HEAD", 5
+				resp, err := eng.SearchCode(context.Background(), opts)
+				if err != nil {
+					t.Fatalf("%s: %v", word, err)
+				}
+				found := map[string]bool{}
+				for _, h := range resp.Hits {
+					found[h.Path] = true
+				}
+				if !found["other.pdf"] || found["changed.pdf"] {
+					t.Errorf("%s: found %v, want other.pdf and not changed.pdf", word, found)
 				}
 			}
 

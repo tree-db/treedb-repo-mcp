@@ -1193,11 +1193,12 @@ func (e *Engine) resolveReviewOverlay(ctx context.Context, cfg config.Config, re
 		return nil, fmt.Errorf("commit-pinned ref failed closed: %w", err)
 	}
 	if targetSHA == baseSHA {
-		return &commitOverlay{
+		ov := &commitOverlay{
 			BaseSHA:      baseSHA,
 			BaseSyncedAt: rec.SyncedAt,
 			TargetSHA:    targetSHA,
-		}, nil
+		}
+		return ov.hideOldText(rec.OldTextDocs), nil
 	}
 	if _, err := gitResolveCommitSHAScrubbed(ctx, repoDir, baseSHA); err != nil {
 		return nil, fmt.Errorf("commit-pinned ref failed closed: indexed base commit %s is unavailable in git (%w); run sync first", baseSHA, err)
@@ -1220,12 +1221,12 @@ func (e *Engine) resolveReviewOverlay(ctx context.Context, cfg config.Config, re
 		if cached, found := e.overlays.get(fullKey); found {
 			cp := *cached
 			cp.BaseSyncedAt = rec.SyncedAt
-			return &cp, nil
+			return cp.hideOldText(rec.OldTextDocs), nil
 		}
 		if cached, found := e.overlays.get(reviewKey); found {
 			cp := *cached
 			cp.BaseSyncedAt = rec.SyncedAt
-			return &cp, nil
+			return cp.hideOldText(rec.OldTextDocs), nil
 		}
 	}
 
@@ -1236,7 +1237,7 @@ func (e *Engine) resolveReviewOverlay(ctx context.Context, cfg config.Config, re
 	if e.overlays != nil {
 		e.overlays.put(reviewKey, ov)
 	}
-	return ov, nil
+	return ov.hideOldText(rec.OldTextDocs), nil
 }
 
 func (e *Engine) buildReviewOverlayScrubbed(ctx context.Context, cfg config.Config, repoDir, baseSHA, targetSHA string, baseSyncedAt time.Time) (*commitOverlay, error) {

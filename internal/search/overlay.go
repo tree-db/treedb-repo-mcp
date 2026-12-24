@@ -104,6 +104,9 @@ func (o *commitOverlay) isFastPath() bool {
 	return o == nil || len(o.MaskedPaths) == 0
 }
 
+// oldTextSkipReason marks a file that hideOldText hides.
+const oldTextSkipReason = "extract_deferred"
+
 // hideOldText hides documents whose stored text is older than the indexed commit
 // (a changed PDF that could not be read yet), as if they differed from it.
 func (o *commitOverlay) hideOldText(paths []string) *commitOverlay {
@@ -124,7 +127,7 @@ func (o *commitOverlay) hideOldText(paths []string) *commitOverlay {
 		hidden.Files[p] = &overlayFile{
 			Path:       p,
 			Status:     "excluded",
-			SkipReason: "extract_deferred",
+			SkipReason: oldTextSkipReason,
 			Detail:     "the content at this commit could not be read yet; the stored text is older",
 			TopDir:     topDir,
 			SubDir:     subDir,
@@ -133,11 +136,25 @@ func (o *commitOverlay) hideOldText(paths []string) *commitOverlay {
 	return &hidden
 }
 
+// onlyHides reports whether the overlay has no content of its own to search:
+// everything it masks is hidden by hideOldText.
+func (o *commitOverlay) onlyHides() bool {
+	if o == nil {
+		return true
+	}
+	for p := range o.MaskedPaths {
+		if f := o.Files[p]; f == nil || f.SkipReason != oldTextSkipReason {
+			return false
+		}
+	}
+	return true
+}
+
 // firstChangedStructuredDoc returns the first lexicographically sorted PDF or
 // rich-document path (.pdf, .docx, .xlsx, .pptx, .epub, plus .html/.htm when
 // includeHTML is true) that was added, modified, or renamed-in relative to the
-// indexed base commit. Pure deletions are excluded because base-result masking
-// already removes them.
+// indexed base commit. Pure deletions and documents hidden by hideOldText are
+// excluded because base-result masking already removes them.
 func (o *commitOverlay) firstChangedStructuredDoc(includeHTML bool) (string, bool) {
 	if o == nil || len(o.MaskedPaths) == 0 {
 		return "", false
@@ -147,7 +164,7 @@ func (o *commitOverlay) firstChangedStructuredDoc(includeHTML bool) (string, boo
 		if !isPDFPath(p) && !isRichDocBinaryPath(p) && !(includeHTML && isHTMLDocPath(p)) {
 			continue
 		}
-		if f, ok := o.Files[p]; ok && f != nil && f.Status == "deleted" {
+		if f, ok := o.Files[p]; ok && f != nil && (f.Status == "deleted" || f.SkipReason == oldTextSkipReason) {
 			continue
 		}
 		if changed == "" || p < changed {

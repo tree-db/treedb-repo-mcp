@@ -1688,7 +1688,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 				res.Snapshot = ov.stampSnapshot(res.Snapshot)
 				return res, nil
 			}
-			if mode == "vector" {
+			if mode == "vector" && !ov.onlyHides() {
 				return Response{}, errors.New("commit-pinned ref failed closed: pure vector mode cannot search uncommitted/diffed overlay files without drift; use lexical or hybrid mode")
 			}
 			hasPDFMetaFilter := strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0
@@ -3090,7 +3090,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 		if ovErr != nil {
 			return Response{}, ovErr
 		}
-		if mode == "vector" && needEmbed && !ov.isFastPath() {
+		if mode == "vector" && needEmbed && !ov.onlyHides() {
 			return Response{}, errors.New("commit-pinned ref failed closed: pure vector mode cannot search uncommitted/diffed overlay files without drift; use lexical or hybrid mode")
 		}
 		if !ov.isFastPath() && (strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0) {

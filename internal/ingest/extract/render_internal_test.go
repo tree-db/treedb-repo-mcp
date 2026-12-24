@@ -49,13 +49,19 @@ done
 
 	// Four pages together exceed the limit of a call, and all calls together the
 	// limit without progress, but every page succeeds alone.
-	ocrRenderIdle, ocrRenderTimeout = 2500*time.Millisecond, 2*time.Second
+	ocrRenderIdle, ocrRenderTimeout = 4*time.Second, 2*time.Second
 	if got, n := render("exec 2>&-; sleep 0.7", 1, 2, 3, 4); len(got) != 4 || n != 5 {
 		t.Errorf("slow pages: %d of 4 rendered in %d calls, want all in 5", len(got), n)
 	}
 
+	// The first five pages hang; the others must still get their turn.
+	ocrRenderIdle, ocrRenderTimeout = 1500*time.Millisecond, 500*time.Millisecond
+	if got, _ := render("[ $p -le 5 ] && exec sleep 30", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16); len(got) != 11 {
+		t.Errorf("hanging pages: %d rendered, want the other 11", len(got))
+	}
+
 	ocrRenderIdle, ocrRenderTimeout = 500*time.Millisecond, 300*time.Millisecond
-	if got, n := render("exec sleep 30", 1, 2, 3, 4, 5, 6, 7, 8); len(got) != 0 || n != 2 {
-		t.Errorf("hanging renderer: %d pages in %d calls, want none in 2", len(got), n)
+	if got, n := render("exec sleep 30", 1, 2, 3, 4, 5, 6, 7, 8); len(got) != 0 || n > 3 {
+		t.Errorf("hanging renderer: %d pages in %d calls, want none and an early end", len(got), n)
 	}
 }
