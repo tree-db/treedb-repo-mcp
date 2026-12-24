@@ -1,22 +1,21 @@
 package traces
 
 import (
+	"cmp"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/buger/jsonparser"
-	"github.com/zeebo/xxh3"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
-
-var logRecordSeq atomic.Uint64
 
 type otlpValKind uint8
 
@@ -303,7 +302,7 @@ func normalizeSpan(resMeta otlpResourceMeta, resAttrs []otlpAttr, sp otlpSpan) (
 	return rec, true
 }
 
-func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLogRecord, idx int) (SpanRecord, bool) {
+func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLogRecord, seen map[[32]byte]uint64) (SpanRecord, bool) {
 	rec := SpanRecord{
 		TraceID:      normalizeID(lr.TraceID),
 		ParentSpanID: normalizeID(lr.SpanID),
@@ -353,26 +352,27 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLo
 		// Reject log records that have neither trace_id nor session_id.
 		return SpanRecord{}, false
 	}
-	// Always assign an independent record ID for log-originated spans so
-	// multiple logs correlated to the same active span never collide with each
-	// other (e.g. during batch dedupe) or with the parent span itself.
+	if !hasSemanticEvent && lr.Body == "" && len(lr.Attrs) == 0 {
+		return SpanRecord{}, false
+	}
+	// Always assign an independent, deterministic content-based record ID for
+	// log-originated spans so multiple logs correlated to the same active span
+	// never collide with each other or with the parent span, while repeated
+	// deliveries of the same export produce identical IDs and are deduplicated.
+	// Identical log records within a single export are disambiguated by their
+	// per-export occurrence count.
 	// The correlated active span ID, if any, is preserved in rec.ParentSpanID.
-	seq := logRecordSeq.Add(1)
-	h := xxh3.New()
-	_, _ = h.WriteString(rec.TraceID)
-	_, _ = h.WriteString("|")
-	_, _ = h.WriteString(rec.ParentSpanID)
-	_, _ = h.WriteString("|")
-	_, _ = h.WriteString(lr.EventName)
-	_, _ = h.WriteString("|")
-	var numBuf [24]byte
-	binary.LittleEndian.PutUint64(numBuf[:8], uint64(rec.StartNs))
-	binary.LittleEndian.PutUint64(numBuf[8:16], uint64(idx))
-	binary.LittleEndian.PutUint64(numBuf[16:24], seq)
-	_, _ = h.Write(numBuf[:])
-	var sum [8]byte
-	binary.BigEndian.PutUint64(sum[:], h.Sum64())
-	rec.SpanID = "log-" + hex.EncodeToString(sum[:])
+	fp := logRecordContentHash(rec.TraceID, rec.ParentSpanID, lr, resAttrs)
+	var occ uint64
+	if seen != nil {
+		occ = seen[fp]
+		seen[fp] = occ + 1
+	}
+	var idInput [40]byte
+	copy(idInput[:32], fp[:])
+	binary.LittleEndian.PutUint64(idInput[32:], occ)
+	idSum := sha256.Sum256(idInput[:])
+	rec.SpanID = "log-" + hex.EncodeToString(idSum[:16])
 
 	if rec.OpName == "" {
 		evLower := strings.ToLower(lr.EventName)
@@ -409,9 +409,6 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLo
 		}
 		extra["event.name"] = lr.EventName
 	}
-	if !hasSemanticEvent && lr.Body == "" && len(lr.Attrs) == 0 {
-		return SpanRecord{}, false
-	}
 	for _, ra := range resAttrs {
 		// What the request itself says wins over a default for the whole process.
 		if _, set := extra[ra.Key]; !set && !isKnownResourceKey(ra.Key) {
@@ -424,6 +421,105 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLo
 		}
 	}
 	return rec, true
+}
+
+func canonicalFloat64Bits(v float64) uint64 {
+	switch {
+	case math.IsNaN(v):
+		return 0x7ff8000000000001
+	case v == 0:
+		return 0 // normalize -0.0 and +0.0
+	default:
+		return math.Float64bits(v)
+	}
+}
+
+func compareOTLPAttr(a, b otlpAttr) int {
+	if c := strings.Compare(a.Key, b.Key); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
+		return c
+	}
+	switch a.Kind {
+	case otlpValString, otlpValJSON:
+		return strings.Compare(a.StrVal, b.StrVal)
+	case otlpValInt:
+		return cmp.Compare(a.IntVal, b.IntVal)
+	case otlpValDouble:
+		return cmp.Compare(canonicalFloat64Bits(a.FltVal), canonicalFloat64Bits(b.FltVal))
+	case otlpValBool:
+		if a.BoolVal == b.BoolVal {
+			return 0
+		}
+		if !a.BoolVal {
+			return -1
+		}
+		return 1
+	default:
+		return 0
+	}
+}
+
+func logRecordContentHash(traceID, parentSpanID string, lr otlpLogRecord, resAttrs []otlpAttr) [32]byte {
+	h := sha256.New()
+	writeString := func(s string) {
+		var lenBuf [8]byte
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(s))
+	}
+	writeInt64 := func(v int64) {
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], uint64(v))
+		_, _ = h.Write(buf[:])
+	}
+	writeAttrs := func(attrs []otlpAttr) {
+		var lenBuf [8]byte
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(attrs)))
+		_, _ = h.Write(lenBuf[:])
+		if len(attrs) == 0 {
+			return
+		}
+		sorted := make([]otlpAttr, len(attrs))
+		copy(sorted, attrs)
+		sort.Slice(sorted, func(i, j int) bool {
+			return compareOTLPAttr(sorted[i], sorted[j]) < 0
+		})
+		for _, a := range sorted {
+			writeString(a.Key)
+			_, _ = h.Write([]byte{byte(a.Kind)})
+			switch a.Kind {
+			case otlpValString, otlpValJSON:
+				writeString(a.StrVal)
+			case otlpValInt:
+				writeInt64(a.IntVal)
+			case otlpValDouble:
+				writeInt64(int64(canonicalFloat64Bits(a.FltVal)))
+			case otlpValBool:
+				if a.BoolVal {
+					_, _ = h.Write([]byte{1})
+				} else {
+					_, _ = h.Write([]byte{0})
+				}
+			}
+		}
+	}
+
+	writeString(traceID)
+	writeString(parentSpanID)
+	writeString(lr.EventName)
+	writeInt64(lr.TimeNs)
+	writeInt64(lr.ObservedTimeNs)
+	writeInt64(int64(lr.SeverityNumber))
+	writeString(lr.SeverityText)
+	writeString(lr.Body)
+	writeAttrs(lr.Attrs)
+	writeAttrs(resAttrs)
+
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 func isKnownResourceKey(k string) bool {
@@ -802,6 +898,7 @@ func DecodeOTLPLogsJSON(raw []byte) ([]SpanRecord, int, error) {
 	var out []SpanRecord
 	var rejected int
 	var scratch []byte
+	seen := make(map[[32]byte]uint64)
 
 	err := jsoncodec.DecodeObjectStrict(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		switch string(key) {
@@ -816,7 +913,7 @@ func DecodeOTLPLogsJSON(raw []byte) ([]SpanRecord, int, error) {
 				if edt != jsonparser.Object {
 					return fmt.Errorf("%w: resourceLogs element must be an object", jsoncodec.ErrInvalidJSON)
 				}
-				return decodeJSONResourceLogs(elem, &scratch, &out, &rejected)
+				return decodeJSONResourceLogs(elem, &scratch, seen, &out, &rejected)
 			})
 		}
 		return nil
@@ -889,7 +986,7 @@ func decodeJSONResourceSpans(raw []byte, scratch *[]byte, out *[]SpanRecord, rej
 	})
 }
 
-func decodeJSONResourceLogs(raw []byte, scratch *[]byte, out *[]SpanRecord, rejected *int) error {
+func decodeJSONResourceLogs(raw []byte, scratch *[]byte, seen map[[32]byte]uint64, out *[]SpanRecord, rejected *int) error {
 	var resAttrs []otlpAttr
 	var scopeLogsRaw []byte
 
@@ -917,7 +1014,6 @@ func decodeJSONResourceLogs(raw []byte, scratch *[]byte, out *[]SpanRecord, reje
 		return nil
 	}
 	resMeta := extractResourceMeta(resAttrs)
-	logIdx := 0
 	return jsoncodec.DecodeArray(scopeLogsRaw, func(elem []byte, edt jsonparser.ValueType) error {
 		if edt != jsonparser.Object {
 			return fmt.Errorf("%w: scopeLogs element must be an object", jsoncodec.ErrInvalidJSON)
@@ -938,8 +1034,7 @@ func decodeJSONResourceLogs(raw []byte, scratch *[]byte, out *[]SpanRecord, reje
 					if err != nil {
 						return err
 					}
-					rec, ok := normalizeLogRecord(resMeta, resAttrs, lr, logIdx)
-					logIdx++
+					rec, ok := normalizeLogRecord(resMeta, resAttrs, lr, seen)
 					if !ok {
 						*rejected++
 					} else {

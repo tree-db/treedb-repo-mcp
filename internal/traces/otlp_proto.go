@@ -59,6 +59,7 @@ func DecodeOTLPTracesProto(raw []byte) ([]SpanRecord, int, error) {
 func DecodeOTLPLogsProto(raw []byte) ([]SpanRecord, int, error) {
 	var out []SpanRecord
 	var rejected int
+	seen := make(map[[32]byte]uint64)
 	pos := 0
 	for pos < len(raw) {
 		fieldNum, wireType, n, err := consumePBTag(raw[pos:])
@@ -72,7 +73,7 @@ func DecodeOTLPLogsProto(raw []byte) ([]SpanRecord, int, error) {
 				return nil, 0, err
 			}
 			pos += m
-			if err := decodePBResourceLogs(msg, &out, &rejected); err != nil {
+			if err := decodePBResourceLogs(msg, seen, &out, &rejected); err != nil {
 				return nil, 0, err
 			}
 			continue
@@ -368,7 +369,7 @@ func decodePBStatus(raw []byte) (int, string, error) {
 	return code, msg, nil
 }
 
-func decodePBResourceLogs(raw []byte, out *[]SpanRecord, rejected *int) error {
+func decodePBResourceLogs(raw []byte, seen map[[32]byte]uint64, out *[]SpanRecord, rejected *int) error {
 	var resAttrs []otlpAttr
 	var scopeLogsChunks [][]byte
 
@@ -407,16 +408,15 @@ func decodePBResourceLogs(raw []byte, out *[]SpanRecord, rejected *int) error {
 	}
 
 	resMeta := extractResourceMeta(resAttrs)
-	var logIdx int
 	for _, sl := range scopeLogsChunks {
-		if err := decodePBScopeLogs(sl, resMeta, resAttrs, &logIdx, out, rejected); err != nil {
+		if err := decodePBScopeLogs(sl, resMeta, resAttrs, seen, out, rejected); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func decodePBScopeLogs(raw []byte, resMeta otlpResourceMeta, resAttrs []otlpAttr, logIdx *int, out *[]SpanRecord, rejected *int) error {
+func decodePBScopeLogs(raw []byte, resMeta otlpResourceMeta, resAttrs []otlpAttr, seen map[[32]byte]uint64, out *[]SpanRecord, rejected *int) error {
 	pos := 0
 	for pos < len(raw) {
 		fieldNum, wireType, n, err := consumePBTag(raw[pos:])
@@ -434,8 +434,7 @@ func decodePBScopeLogs(raw []byte, resMeta otlpResourceMeta, resAttrs []otlpAttr
 			if err != nil {
 				return err
 			}
-			rec, ok := normalizeLogRecord(resMeta, resAttrs, lr, *logIdx)
-			*logIdx++
+			rec, ok := normalizeLogRecord(resMeta, resAttrs, lr, seen)
 			if !ok {
 				*rejected++
 			} else {
