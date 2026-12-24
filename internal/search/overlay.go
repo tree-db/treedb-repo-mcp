@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os/exec"
 	"path/filepath"
@@ -103,11 +104,57 @@ func (o *commitOverlay) isFastPath() bool {
 	return o == nil || len(o.MaskedPaths) == 0
 }
 
+// oldTextSkipReason marks a file that hideOldText hides.
+const oldTextSkipReason = "extract_deferred"
+
+// hideOldText hides documents whose stored text is older than the indexed commit
+// (a changed PDF that could not be read yet), as if they differed from it.
+func (o *commitOverlay) hideOldText(paths []string) *commitOverlay {
+	if len(paths) == 0 {
+		return o
+	}
+	hidden := *o // o may be cached
+	hidden.MaskedPaths = make(map[string]struct{}, len(o.MaskedPaths)+len(paths))
+	maps.Copy(hidden.MaskedPaths, o.MaskedPaths)
+	hidden.Files = make(map[string]*overlayFile, len(o.Files)+len(paths))
+	maps.Copy(hidden.Files, o.Files)
+	for _, p := range paths {
+		if _, changed := o.MaskedPaths[p]; changed {
+			continue
+		}
+		topDir, subDir := overlayTopAndSubDir(p)
+		hidden.MaskedPaths[p] = struct{}{}
+		hidden.Files[p] = &overlayFile{
+			Path:       p,
+			Status:     "excluded",
+			SkipReason: oldTextSkipReason,
+			Detail:     "the content at this commit could not be read yet; the stored text is older",
+			TopDir:     topDir,
+			SubDir:     subDir,
+		}
+	}
+	return &hidden
+}
+
+// onlyHides reports whether the overlay has no content of its own to search:
+// everything it masks is hidden by hideOldText.
+func (o *commitOverlay) onlyHides() bool {
+	if o == nil {
+		return true
+	}
+	for p := range o.MaskedPaths {
+		if f := o.Files[p]; f == nil || f.SkipReason != oldTextSkipReason {
+			return false
+		}
+	}
+	return true
+}
+
 // firstChangedStructuredDoc returns the first lexicographically sorted PDF or
 // rich-document path (.pdf, .docx, .xlsx, .pptx, .epub, plus .html/.htm when
 // includeHTML is true) that was added, modified, or renamed-in relative to the
-// indexed base commit. Pure deletions are excluded because base-result masking
-// already removes them.
+// indexed base commit. Pure deletions and documents hidden by hideOldText are
+// excluded because base-result masking already removes them.
 func (o *commitOverlay) firstChangedStructuredDoc(includeHTML bool) (string, bool) {
 	if o == nil || len(o.MaskedPaths) == 0 {
 		return "", false
@@ -117,7 +164,7 @@ func (o *commitOverlay) firstChangedStructuredDoc(includeHTML bool) (string, boo
 		if !isPDFPath(p) && !isRichDocBinaryPath(p) && !(includeHTML && isHTMLDocPath(p)) {
 			continue
 		}
-		if f, ok := o.Files[p]; ok && f != nil && f.Status == "deleted" {
+		if f, ok := o.Files[p]; ok && f != nil && (f.Status == "deleted" || f.SkipReason == oldTextSkipReason) {
 			continue
 		}
 		if changed == "" || p < changed {
@@ -621,11 +668,12 @@ func (e *Engine) resolveCommitOverlay(ctx context.Context, ref string) (*commitO
 		if e.overlays != nil {
 			e.overlays.pruneStaleBase(repoDir, baseSHA, rec.SyncedAt)
 		}
-		return &commitOverlay{
+		ov := &commitOverlay{
 			BaseSHA:      baseSHA,
 			BaseSyncedAt: rec.SyncedAt,
 			TargetSHA:    targetSHA,
-		}, nil
+		}
+		return ov.hideOldText(rec.OldTextDocs), nil
 	}
 	if _, err := gitResolveCommitSHA(ctx, repoDir, baseSHA); err != nil {
 		return nil, fmt.Errorf("commit-pinned ref failed closed: indexed base commit %s is unavailable in git (%w); run sync first", baseSHA, err)
@@ -643,7 +691,7 @@ func (e *Engine) resolveCommitOverlay(ctx context.Context, ref string) (*commitO
 			// Copy struct with current BaseSyncedAt for stability check without mutating cached pointer.
 			cp := *cached
 			cp.BaseSyncedAt = rec.SyncedAt
-			return &cp, nil
+			return cp.hideOldText(rec.OldTextDocs), nil
 		}
 	}
 
@@ -654,7 +702,7 @@ func (e *Engine) resolveCommitOverlay(ctx context.Context, ref string) (*commitO
 	if e.overlays != nil {
 		e.overlays.put(key, ov)
 	}
-	return ov, nil
+	return ov.hideOldText(rec.OldTextDocs), nil
 }
 
 type rawDiffEntry struct {

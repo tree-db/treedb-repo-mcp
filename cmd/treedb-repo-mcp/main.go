@@ -119,7 +119,7 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.pdfOCRCmd, "pdf-ocr-cmd", "", "External CLI OCR harness command template (use {image} placeholder or omit to pass PNG as final arg)")
 	fs.IntVar(&f.pdfOCRConcurrency, "pdf-ocr-concurrency", config.DefaultPDFOCRConcurrency, "Maximum concurrent OCR page requests per PDF")
 	fs.IntVar(&f.pdfOCRMaxPages, "pdf-ocr-max-pages", config.DefaultPDFOCRMaxPages, "Maximum pages OCR'd per PDF document")
-	fs.DurationVar(&f.pdfOCRTimeout, "pdf-ocr-timeout", config.DefaultPDFOCRTimeout, "Time limit of one attempt to read a page with OCR (a page that runs into it is tried once more)")
+	fs.DurationVar(&f.pdfOCRTimeout, "pdf-ocr-timeout", config.DefaultPDFOCRTimeout, "Time limit of one attempt to read a page with OCR (the built-in model tries such a page once more)")
 	fs.IntVar(&f.pdfMaxPages, "pdf-max-pages", config.DefaultPDFMaxPages, "Maximum PDF pages extracted per document")
 	fs.IntVar(&f.pdfChunkSize, "pdf-chunk-size", config.DefaultPDFChunkSizeRunes, "Target PDF chunk size in runes")
 	fs.IntVar(&f.pdfChunkOverlap, "pdf-chunk-overlap", config.DefaultPDFChunkOverlapRunes, "PDF chunk overlap in runes")
@@ -837,6 +837,7 @@ func runSync(args []string) error {
 
 	freshBefore := isFreshColdSyncStore(st)
 	filesDeleted := 0
+	var incomplete error // reported at the end: everything else is still synced
 
 	if !*skipRepo {
 		start := time.Now()
@@ -845,6 +846,7 @@ func runSync(args []string) error {
 			return fmt.Errorf("sync repo: %w", err)
 		}
 		filesDeleted = rStats.FilesDeleted
+		incomplete = rStats.IncompleteError()
 		logf("[sync] repo complete in %s: seen=%d indexed=%d unchanged=%d deleted=%d skipped=%d chunks=%d head=%s",
 			time.Since(start).Round(time.Millisecond), rStats.TotalSeen, rStats.FilesIndexed, rStats.FilesUnchanged,
 			rStats.FilesDeleted, rStats.FilesSkipped, rStats.ChunksWritten, rStats.HeadSHA)
@@ -922,7 +924,7 @@ func runSync(args []string) error {
 	}
 	b, _ := jsoncodec.MarshalIndent(rep, "", "  ")
 	fmt.Println(string(b))
-	return nil
+	return incomplete
 }
 
 func resolveCLIProfile(profileFlag string, codeOnly bool) (string, error) {

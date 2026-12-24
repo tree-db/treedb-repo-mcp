@@ -147,10 +147,10 @@ func TestLlamaPageOCRRequestPayloadDecodeTimeoutAndLazyZeroWake(t *testing.T) {
 		alpha uint8
 		blank bool
 	}{
-		"white":            {0, 255, true},
-		"specks":           {40, 255, true},
-		"page number only": {120, 255, false},
-		"transparent":      {0, 0, false},
+		"white":           {0, 255, true},
+		"specks":          {15, 255, true},
+		"one small digit": {30, 255, false},
+		"transparent":     {0, 0, false},
 	} {
 		img := image.NewNRGBA(image.Rect(0, 0, 1240, 1753))
 		for i := range img.Pix {
@@ -546,24 +546,34 @@ func TestSelectiveOCROrchestrationModesConcurrencyAndCaps(t *testing.T) {
 		t.Fatalf("off mode ExtractorVersion must not include +ocr:, got %q", docOff.ExtractorVersion)
 	}
 
-	// (e) Transient OCR error on a page with digital text returns wrapped ErrOCRTransient cleanly.
+	// (e) A page that OCR cannot read costs that page: it keeps its own text and is
+	// marked, page 3 is read as usual.
 	ocrFail := &recordingPageOCR{version: "rec-v1", failPage: 8}
-	if _, err := extMixed.Extract(ctx, pdfPath, extract.ExtractOptions{
+	docFail, err := extMixed.Extract(ctx, pdfPath, extract.ExtractOptions{
 		OCRMode: "auto",
 		OCR:     ocrFail,
-	}); !errors.Is(err, extract.ErrOCRTransient) {
-		t.Fatalf("expected ErrOCRTransient when OCR fails on page 8, got %v", err)
+	})
+	if err != nil {
+		t.Fatalf("Extract with one failing page: %v", err)
+	}
+	if p3, p8 := docFail.Pages[2], docFail.Pages[7]; !p3.OCRUsed || p3.OCRFailed || p3.Text != "OCR_TRANSCRIPTION_PAGE_3" ||
+		p8.OCRUsed || !p8.OCRFailed || !strings.Contains(p8.Text, "Digital text for page 8") {
+		t.Fatalf("one failing page: page 3 = %+v, page 8 = %+v", p3, p8)
+	}
+	if docFail.OCRReadPages != 1 || docFail.OCRFailedPages != 1 || docFail.OCRRetryablePages != 1 || docFail.OCRUnavailable ||
+		docFail.ExtractionQuality != "liteparse_ocr_partial" || !strings.Contains(docFail.OCRError, "page 8") {
+		t.Fatalf("one failing page is reported as %+v", docFail)
 	}
 
 	// (f) Slow injected PageOCR is stopped by ExtractOptions.OCRTimeout.
 	ocrSlow := &recordingPageOCR{version: "rec-slow", delay: 400 * time.Millisecond}
 	slowStart := time.Now()
-	if _, err := extMixed.Extract(ctx, pdfPath, extract.ExtractOptions{
+	if docSlow, err := extMixed.Extract(ctx, pdfPath, extract.ExtractOptions{
 		OCRMode:    "auto",
 		OCR:        ocrSlow,
 		OCRTimeout: 50 * time.Millisecond,
-	}); !errors.Is(err, extract.ErrOCRTransient) {
-		t.Fatalf("expected ErrOCRTransient on slow injected PageOCR timeout, got %v", err)
+	}); err != nil || docSlow.OCRFailedPages != 2 {
+		t.Fatalf("slow injected PageOCR = %+v, %v; want 2 failed pages", docSlow, err)
 	}
 	if elapsed := time.Since(slowStart); elapsed >= 350*time.Millisecond {
 		t.Fatalf("expected OCRTimeout=50ms to cancel slow injected PageOCR promptly, took %v", elapsed)

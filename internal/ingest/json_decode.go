@@ -1020,6 +1020,18 @@ func decodeRepoFileMeta(data []byte, m *RepoFileMeta) error {
 			m.ExtractionQuality, err = jsoncodec.String(val, dt, &scratch)
 		case "complex_page_count":
 			m.ComplexPageCount, err = jsoncodec.Int(val, dt)
+		case "ocr_read_pages":
+			m.OCRReadPages, err = jsoncodec.Int(val, dt)
+		case "ocr_failed_pages":
+			m.OCRFailedPages, err = jsoncodec.Int(val, dt)
+		case "retry_key":
+			m.RetryKey, err = jsoncodec.String(val, dt, &scratch)
+		case "retry_attempts":
+			m.RetryAttempts, err = jsoncodec.Int(val, dt)
+		case "retry_at":
+			m.RetryAt, err = jsoncodec.Int64(val, dt)
+		case "retry_deferred":
+			m.RetryDeferred, err = jsoncodec.Bool(val, dt)
 		case "outline_count":
 			m.OutlineCount, err = jsoncodec.Int(val, dt)
 		case "doc_citations_version":
