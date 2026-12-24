@@ -549,3 +549,376 @@ func TestOTLPLogExport_AttributeOrderCanonical(t *testing.T) {
 		t.Fatalf("SpanID depended on attribute order: %q vs %q", spans1[0].SpanID, spans2[0].SpanID)
 	}
 }
+
+func buildPBScope(name, version string, attrs [][]byte) []byte {
+	var sc []byte
+	if name != "" {
+		sc = pbAppendString(sc, 1, name)
+	}
+	if version != "" {
+		sc = pbAppendString(sc, 2, version)
+	}
+	for _, kv := range attrs {
+		sc = pbAppendBytes(sc, 3, kv)
+	}
+	return sc
+}
+
+func buildLogExportProtoWithScope(t *testing.T, resAttrs [][]byte, scope []byte, logRecords [][]byte) []byte {
+	t.Helper()
+	var res []byte
+	for _, kv := range resAttrs {
+		res = pbAppendBytes(res, 1, kv)
+	}
+	var sl []byte
+	if len(scope) > 0 {
+		sl = pbAppendBytes(sl, 1, scope)
+	}
+	for _, lr := range logRecords {
+		sl = pbAppendBytes(sl, 2, lr)
+	}
+	var rl []byte
+	if len(res) > 0 {
+		rl = pbAppendBytes(rl, 1, res)
+	}
+	rl = pbAppendBytes(rl, 2, sl)
+	var req []byte
+	req = pbAppendBytes(req, 1, rl)
+	return req
+}
+
+func buildPBLogRecordWithBodyAV(t *testing.T, traceIDHex, eventName string, timeNs uint64, bodyAV []byte) []byte {
+	t.Helper()
+	var lr []byte
+	if timeNs != 0 {
+		lr = pbAppendFixed64(lr, 1, timeNs)
+	}
+	if len(bodyAV) > 0 {
+		lr = pbAppendBytes(lr, 5, bodyAV)
+	}
+	if traceIDHex != "" {
+		tid, err := hex.DecodeString(traceIDHex)
+		if err != nil {
+			t.Fatalf("decode traceIDHex: %v", err)
+		}
+		lr = pbAppendBytes(lr, 9, tid)
+	}
+	if eventName != "" {
+		lr = pbAppendString(lr, 12, eventName)
+	}
+	return lr
+}
+
+func TestOTLPLogExport_UntimestampedRecordsNotDeduplicatedAcrossExports(t *testing.T) {
+	const traceID = "55556666777788889999aaaabbbbcccc"
+
+	jsonPayload := []byte(`{
+		"resourceLogs": [{
+			"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "claude-code"}}]},
+			"scopeLogs": [{
+				"logRecords": [{
+					"traceId": "` + traceID + `",
+					"eventName": "claude_code.user_prompt",
+					"body": {"stringValue": "yes"}
+				}]
+			}]
+		}]
+	}`)
+
+	protoPayload := buildLogExportProto(t,
+		[][]byte{pbKVString("service.name", "claude-code")},
+		[][]byte{buildPBLogRecord(t, traceID, "", "claude_code.user_prompt", "yes", 0, nil)},
+	)
+
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		decode  func([]byte) ([]SpanRecord, int, error)
+	}{
+		{"json", jsonPayload, DecodeOTLPLogsJSON},
+		{"protobuf", protoPayload, DecodeOTLPLogsProto},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{})
+			if err != nil {
+				t.Fatalf("OpenTraceStore: %v", err)
+			}
+			defer ts.Close()
+
+			spans1, rej1, err := tc.decode(tc.payload)
+			if err != nil || rej1 != 0 || len(spans1) != 1 {
+				t.Fatalf("first decode: spans=%d rej=%d err=%v", len(spans1), rej1, err)
+			}
+			spans2, rej2, err := tc.decode(tc.payload)
+			if err != nil || rej2 != 0 || len(spans2) != 1 {
+				t.Fatalf("second decode: spans=%d rej=%d err=%v", len(spans2), rej2, err)
+			}
+			if spans1[0].SpanID == spans2[0].SpanID {
+				t.Fatalf("untimestamped log records collided across separate exports on SpanID %q", spans1[0].SpanID)
+			}
+
+			res1, err := ts.WriteSpans(ctx, spans1)
+			if err != nil || res1.Accepted != 1 || res1.Duplicates != 0 {
+				t.Fatalf("first WriteSpans: res=%+v err=%v", res1, err)
+			}
+			res2, err := ts.WriteSpans(ctx, spans2)
+			if err != nil || res2.Accepted != 1 || res2.Duplicates != 0 {
+				t.Fatalf("second WriteSpans: res=%+v err=%v", res2, err)
+			}
+
+			records, err := ts.ListByTraceID(ctx, traceID)
+			if err != nil {
+				t.Fatalf("ListByTraceID: %v", err)
+			}
+			if len(records) != 2 {
+				t.Fatalf("persisted records = %d, want 2", len(records))
+			}
+		})
+	}
+}
+
+func TestOTLPLogExport_TypedBodyValuesStayDistinct(t *testing.T) {
+	const (
+		traceID = "6666777788889999aaaabbbbccccdddd"
+		tsNs    = uint64(1700000600000000000)
+	)
+
+	wrapJSON := func(bodyField string) []byte {
+		return []byte(`{
+			"resourceLogs": [{
+				"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "claude-code"}}]},
+				"scopeLogs": [{
+					"logRecords": [{
+						"timeUnixNano": "1700000600000000000",
+						"traceId": "` + traceID + `",
+						"eventName": "test.typed_body",
+						` + bodyField + `
+					}]
+				}]
+			}]
+		}`)
+	}
+
+	var pbInt1, pbStr1, pbBytesYWJj, pbStrYWJj []byte
+	pbInt1 = pbAppendVarint(pbInt1, 3, 1)
+	pbStr1 = pbAppendString(pbStr1, 1, "1")
+	pbBytesYWJj = pbAppendBytes(pbBytesYWJj, 7, []byte("abc")) // base64 "YWJj"
+	pbStrYWJj = pbAppendString(pbStrYWJj, 1, "YWJj")
+
+	for _, tc := range []struct {
+		name     string
+		payloads [][]byte
+		decode   func([]byte) ([]SpanRecord, int, error)
+	}{
+		{
+			name: "json",
+			payloads: [][]byte{
+				wrapJSON(`"body": {"intValue": "1"}`),
+				wrapJSON(`"body": {"stringValue": "1"}`),
+				wrapJSON(`"body": {"bytesValue": "YWJj"}`),
+				wrapJSON(`"body": {"stringValue": "YWJj"}`),
+			},
+			decode: DecodeOTLPLogsJSON,
+		},
+		{
+			name: "protobuf",
+			payloads: [][]byte{
+				buildLogExportProto(t, [][]byte{pbKVString("service.name", "claude-code")}, [][]byte{buildPBLogRecordWithBodyAV(t, traceID, "test.typed_body", tsNs, pbInt1)}),
+				buildLogExportProto(t, [][]byte{pbKVString("service.name", "claude-code")}, [][]byte{buildPBLogRecordWithBodyAV(t, traceID, "test.typed_body", tsNs, pbStr1)}),
+				buildLogExportProto(t, [][]byte{pbKVString("service.name", "claude-code")}, [][]byte{buildPBLogRecordWithBodyAV(t, traceID, "test.typed_body", tsNs, pbBytesYWJj)}),
+				buildLogExportProto(t, [][]byte{pbKVString("service.name", "claude-code")}, [][]byte{buildPBLogRecordWithBodyAV(t, traceID, "test.typed_body", tsNs, pbStrYWJj)}),
+			},
+			decode: DecodeOTLPLogsProto,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{})
+			if err != nil {
+				t.Fatalf("OpenTraceStore: %v", err)
+			}
+			defer ts.Close()
+
+			seenIDs := make(map[string]int, len(tc.payloads))
+			for i, p := range tc.payloads {
+				spans, rej, err := tc.decode(p)
+				if err != nil || rej != 0 || len(spans) != 1 {
+					t.Fatalf("payload[%d] decode: spans=%d rej=%d err=%v", i, len(spans), rej, err)
+				}
+				if prev, dup := seenIDs[spans[0].SpanID]; dup {
+					t.Fatalf("payload[%d] collided with payload[%d] on SpanID %q", i, prev, spans[0].SpanID)
+				}
+				seenIDs[spans[0].SpanID] = i
+
+				res, err := ts.WriteSpans(ctx, spans)
+				if err != nil || res.Accepted != 1 || res.Duplicates != 0 {
+					t.Fatalf("payload[%d] WriteSpans: res=%+v err=%v", i, res, err)
+				}
+			}
+
+			records, err := ts.ListByTraceID(ctx, traceID)
+			if err != nil {
+				t.Fatalf("ListByTraceID: %v", err)
+			}
+			if len(records) != len(tc.payloads) {
+				t.Fatalf("persisted records = %d, want %d", len(records), len(tc.payloads))
+			}
+		})
+	}
+}
+
+func TestOTLPLogExport_DifferentScopesStaySeparateAndReplayDeduplicates(t *testing.T) {
+	const (
+		traceID = "777788889999aaaabbbbccccddddeeee"
+		tsNs    = uint64(1700000700000000000)
+	)
+
+	jsonScopeA := []byte(`{
+		"resourceLogs": [{
+			"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "claude-code"}}]},
+			"scopeLogs": [{
+				"scope": {
+					"name": "scope.alpha",
+					"version": "1.0.0",
+					"attributes": [
+						{"key": "s.a", "value": {"stringValue": "1"}},
+						{"key": "s.b", "value": {"stringValue": "2"}}
+					]
+				},
+				"logRecords": [{
+					"timeUnixNano": "1700000700000000000",
+					"traceId": "` + traceID + `",
+					"eventName": "claude_code.api_request",
+					"body": {"stringValue": "same-record"},
+					"attributes": [{"key": "input_tokens", "value": {"intValue": "100"}}]
+				}]
+			}]
+		}]
+	}`)
+
+	// Same scope as jsonScopeA but with scope attributes in reversed order and "scope" after "logRecords".
+	jsonScopeAReplay := []byte(`{
+		"resourceLogs": [{
+			"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "claude-code"}}]},
+			"scopeLogs": [{
+				"logRecords": [{
+					"timeUnixNano": "1700000700000000000",
+					"traceId": "` + traceID + `",
+					"eventName": "claude_code.api_request",
+					"body": {"stringValue": "same-record"},
+					"attributes": [{"key": "input_tokens", "value": {"intValue": "100"}}]
+				}],
+				"scope": {
+					"name": "scope.alpha",
+					"version": "1.0.0",
+					"attributes": [
+						{"key": "s.b", "value": {"stringValue": "2"}},
+						{"key": "s.a", "value": {"stringValue": "1"}}
+					]
+				}
+			}]
+		}]
+	}`)
+
+	jsonScopeB := []byte(`{
+		"resourceLogs": [{
+			"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "claude-code"}}]},
+			"scopeLogs": [{
+				"scope": {
+					"name": "scope.beta",
+					"version": "1.0.0",
+					"attributes": [
+						{"key": "s.a", "value": {"stringValue": "1"}},
+						{"key": "s.b", "value": {"stringValue": "2"}}
+					]
+				},
+				"logRecords": [{
+					"timeUnixNano": "1700000700000000000",
+					"traceId": "` + traceID + `",
+					"eventName": "claude_code.api_request",
+					"body": {"stringValue": "same-record"},
+					"attributes": [{"key": "input_tokens", "value": {"intValue": "100"}}]
+				}]
+			}]
+		}]
+	}`)
+
+	lrPB := buildPBLogRecord(t, traceID, "", "claude_code.api_request", "same-record", tsNs, [][]byte{
+		pbKVInt("input_tokens", 100),
+	})
+	protoScopeA := buildLogExportProtoWithScope(t,
+		[][]byte{pbKVString("service.name", "claude-code")},
+		buildPBScope("scope.alpha", "1.0.0", [][]byte{pbKVString("s.a", "1"), pbKVString("s.b", "2")}),
+		[][]byte{lrPB},
+	)
+	protoScopeAReplay := buildLogExportProtoWithScope(t,
+		[][]byte{pbKVString("service.name", "claude-code")},
+		buildPBScope("scope.alpha", "1.0.0", [][]byte{pbKVString("s.b", "2"), pbKVString("s.a", "1")}),
+		[][]byte{lrPB},
+	)
+	protoScopeB := buildLogExportProtoWithScope(t,
+		[][]byte{pbKVString("service.name", "claude-code")},
+		buildPBScope("scope.beta", "1.0.0", [][]byte{pbKVString("s.a", "1"), pbKVString("s.b", "2")}),
+		[][]byte{lrPB},
+	)
+
+	for _, tc := range []struct {
+		name         string
+		scopeA       []byte
+		scopeAReplay []byte
+		scopeB       []byte
+		decode       func([]byte) ([]SpanRecord, int, error)
+	}{
+		{"json", jsonScopeA, jsonScopeAReplay, jsonScopeB, DecodeOTLPLogsJSON},
+		{"protobuf", protoScopeA, protoScopeAReplay, protoScopeB, DecodeOTLPLogsProto},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{})
+			if err != nil {
+				t.Fatalf("OpenTraceStore: %v", err)
+			}
+			defer ts.Close()
+
+			spansA, rej, err := tc.decode(tc.scopeA)
+			if err != nil || rej != 0 || len(spansA) != 1 {
+				t.Fatalf("scopeA decode: spans=%d rej=%d err=%v", len(spansA), rej, err)
+			}
+			spansB, rej, err := tc.decode(tc.scopeB)
+			if err != nil || rej != 0 || len(spansB) != 1 {
+				t.Fatalf("scopeB decode: spans=%d rej=%d err=%v", len(spansB), rej, err)
+			}
+			if spansA[0].SpanID == spansB[0].SpanID {
+				t.Fatalf("different scopes collided on SpanID %q", spansA[0].SpanID)
+			}
+
+			if res, err := ts.WriteSpans(ctx, spansA); err != nil || res.Accepted != 1 || res.Duplicates != 0 {
+				t.Fatalf("WriteSpans(scopeA): res=%+v err=%v", res, err)
+			}
+			if res, err := ts.WriteSpans(ctx, spansB); err != nil || res.Accepted != 1 || res.Duplicates != 0 {
+				t.Fatalf("WriteSpans(scopeB): res=%+v err=%v", res, err)
+			}
+
+			// Replaying scopeA (even with reordered scope attributes) must deduplicate.
+			spansAReplay, rej, err := tc.decode(tc.scopeAReplay)
+			if err != nil || rej != 0 || len(spansAReplay) != 1 {
+				t.Fatalf("scopeAReplay decode: spans=%d rej=%d err=%v", len(spansAReplay), rej, err)
+			}
+			if spansAReplay[0].SpanID != spansA[0].SpanID {
+				t.Fatalf("scopeAReplay SpanID = %q, want %q", spansAReplay[0].SpanID, spansA[0].SpanID)
+			}
+			if res, err := ts.WriteSpans(ctx, spansAReplay); err != nil || res.Accepted != 0 || res.Duplicates != 1 {
+				t.Fatalf("WriteSpans(scopeAReplay): res=%+v err=%v", res, err)
+			}
+
+			records, err := ts.ListByTraceID(ctx, traceID)
+			if err != nil {
+				t.Fatalf("ListByTraceID: %v", err)
+			}
+			if len(records) != 2 {
+				t.Fatalf("persisted records = %d, want 2", len(records))
+			}
+		})
+	}
+}

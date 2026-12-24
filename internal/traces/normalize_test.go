@@ -98,7 +98,7 @@ func TestNormalizeKeepsAttributesBesideNaN(t *testing.T) {
 
 func TestNormalizePromptEventIsWork(t *testing.T) {
 	for _, event := range []string{"claude_code.user_prompt", "user_prompt", "codex.user_prompt"} {
-		rec, ok := normalizeLogRecord(otlpResourceMeta{}, nil, otlpLogRecord{TimeNs: 1, TraceID: "abcdef0123456789abcdef0123456789", EventName: event}, nil)
+		rec, ok := normalizeLogRecord(otlpResourceMeta{}, nil, otlpScope{}, otlpLogRecord{TimeNs: 1, TraceID: "abcdef0123456789abcdef0123456789", EventName: event}, nil)
 		if !ok || rec.OpName != "user_input" || !spanShowsWork(&rec) {
 			t.Errorf("%s: op=%q ok=%v", event, rec.OpName, ok)
 		}
