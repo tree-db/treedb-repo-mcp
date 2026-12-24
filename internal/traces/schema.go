@@ -165,10 +165,11 @@ type SpanRecord struct {
 
 // WriteResult summarizes a TraceStore.WriteSpans batch execution.
 type WriteResult struct {
-	Accepted int
-	Rejected int
-	Redacted int
-	FirstErr error
+	Accepted   int
+	Duplicates int
+	Rejected   int
+	Redacted   int
+	FirstErr   error
 }
 
 // PruneResult summarizes a TraceStore.Prune two-tier TTL maintenance pass.

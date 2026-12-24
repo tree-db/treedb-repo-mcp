@@ -231,9 +231,9 @@ func testTotalsMatchFullCount(t *testing.T, opts TraceStoreOptions, keepsBlocks 
 	buildAllTotals(t, ts)
 	assertTotalsMatchFullCount(t, "after late spans and rebuild", ts, now)
 
-	// A repeated span is refused and changes nothing.
-	if _, err := ts.WriteSpans(ctx, []SpanRecord{late[0]}); err == nil {
-		t.Fatal("the repeated span was accepted")
+	// A repeated span is skipped as a duplicate and changes nothing.
+	if dupRes, err := ts.WriteSpans(ctx, []SpanRecord{late[0]}); err != nil || dupRes.Accepted != 0 || dupRes.Duplicates != 1 || dupRes.Rejected != 0 {
+		t.Fatalf("repeated span WriteSpans = %+v, err=%v; want Accepted=0 Duplicates=1 Rejected=0 err=nil", dupRes, err)
 	}
 	assertTotalsMatchFullCount(t, "after a repeated span", ts, now)
 	buildAllTotals(t, ts)

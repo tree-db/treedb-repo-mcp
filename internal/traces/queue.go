@@ -72,6 +72,7 @@ func (o IngestQueueOptions) withDefaults() IngestQueueOptions {
 type IngestQueueStats struct {
 	EnqueuedSpans       int64 `json:"enqueued_spans"`
 	FlushedSpans        int64 `json:"flushed_spans"`
+	DuplicateSpans      int64 `json:"duplicate_spans,omitempty"`
 	DroppedSpans        int64 `json:"dropped_spans"`
 	FailedSpans         int64 `json:"failed_spans"`
 	RetriedSpans        int64 `json:"retried_spans,omitempty"`
@@ -100,12 +101,13 @@ type IngestQueue struct {
 	// optional stop function. When nil, time.NewTimer(delay) is used.
 	retryBackoffTimer func(delay time.Duration) (<-chan time.Time, func())
 
-	enqueued atomic.Int64
-	flushed  atomic.Int64
-	dropped  atomic.Int64
-	failed   atomic.Int64
-	retried  atomic.Int64
-	depth    atomic.Int64
+	enqueued   atomic.Int64
+	flushed    atomic.Int64
+	duplicates atomic.Int64
+	dropped    atomic.Int64
+	failed     atomic.Int64
+	retried    atomic.Int64
+	depth      atomic.Int64
 }
 
 // NewIngestQueue starts a bounded async batching writer goroutine for store.
@@ -142,13 +144,14 @@ func (q *IngestQueue) Stats() IngestQueueStats {
 		return IngestQueueStats{}
 	}
 	return IngestQueueStats{
-		EnqueuedSpans: q.enqueued.Load(),
-		FlushedSpans:  q.flushed.Load(),
-		DroppedSpans:  q.dropped.Load(),
-		FailedSpans:   q.failed.Load(),
-		RetriedSpans:  q.retried.Load(),
-		QueueDepth:    q.depth.Load(),
-		Capacity:      q.opts.Capacity,
+		EnqueuedSpans:  q.enqueued.Load(),
+		FlushedSpans:   q.flushed.Load(),
+		DuplicateSpans: q.duplicates.Load(),
+		DroppedSpans:   q.dropped.Load(),
+		FailedSpans:    q.failed.Load(),
+		RetriedSpans:   q.retried.Load(),
+		QueueDepth:     q.depth.Load(),
+		Capacity:       q.opts.Capacity,
 	}
 }
 
@@ -256,29 +259,6 @@ func (q *IngestQueue) Shutdown(ctx context.Context) error {
 	}
 }
 
-type spanBatchKey struct {
-	traceID string
-	spanID  string
-}
-
-func dedupeBatchInPlace(batch []SpanRecord, seen map[spanBatchKey]int) []SpanRecord {
-	if len(batch) <= 1 {
-		return batch
-	}
-	clear(seen)
-	out := batch[:0]
-	for i := range batch {
-		k := spanBatchKey{traceID: batch[i].TraceID, spanID: batch[i].SpanID}
-		if idx, dup := seen[k]; dup {
-			out[idx] = batch[i]
-			continue
-		}
-		seen[k] = len(out)
-		out = append(out, batch[i])
-	}
-	return out
-}
-
 func (q *IngestQueue) retryBackoff(attempt int) time.Duration {
 	delay := q.opts.RetryBackoff
 	if delay <= 0 {
@@ -343,7 +323,6 @@ func (q *IngestQueue) run() {
 	defer q.cancelWorker()
 
 	batch := make([]SpanRecord, 0, q.opts.BatchSize)
-	seen := make(map[spanBatchKey]int, q.opts.BatchSize)
 	timer := time.NewTimer(q.opts.FlushInterval)
 	if !timer.Stop() {
 		select {
@@ -370,7 +349,6 @@ func (q *IngestQueue) run() {
 			return
 		}
 		rawLen := len(batch)
-		deduped := dedupeBatchInPlace(batch, seen)
 		if q.store != nil {
 			maxRetries := q.opts.MaxRetries
 			if maxRetries < 0 {
@@ -388,7 +366,7 @@ func (q *IngestQueue) run() {
 				if q.opts.FlushTimeout > 0 {
 					flushCtx, cancelFlush = context.WithTimeout(q.workerCtx, q.opts.FlushTimeout)
 				}
-				res, err = q.store.writeSpans(flushCtx, deduped, q.opts.IsolateSpanErrors)
+				res, err = q.store.writeSpans(flushCtx, batch, q.opts.IsolateSpanErrors)
 				if cancelFlush != nil {
 					cancelFlush()
 				}
@@ -398,19 +376,19 @@ func (q *IngestQueue) run() {
 				if !q.waitRetryBackoff(q.retryBackoff(attempt)) {
 					break
 				}
-				q.retried.Add(int64(len(deduped)))
+				q.retried.Add(int64(len(batch)))
 			}
 			if err != nil {
-				if failedCount := len(deduped) - res.Accepted; failedCount > 0 {
+				if failedCount := len(batch) - res.Accepted - res.Duplicates; failedCount > 0 {
 					q.failed.Add(int64(failedCount))
 				}
 				if q.opts.Logf != nil {
 					if res.Accepted > 0 {
-						q.opts.Logf("[traces/queue] WriteSpans batch (%d) post-insert error (accepted=%d): %v", len(deduped), res.Accepted, err)
+						q.opts.Logf("[traces/queue] WriteSpans batch (%d) post-insert error (accepted=%d duplicates=%d): %v", len(batch), res.Accepted, res.Duplicates, err)
 					} else if attempts > 1 {
-						q.opts.Logf("[traces/queue] WriteSpans batch (%d) error after %d attempts: %v", len(deduped), attempts, err)
+						q.opts.Logf("[traces/queue] WriteSpans batch (%d) error after %d attempts: %v", len(batch), attempts, err)
 					} else {
-						q.opts.Logf("[traces/queue] WriteSpans batch (%d) error: %v", len(deduped), err)
+						q.opts.Logf("[traces/queue] WriteSpans batch (%d) error: %v", len(batch), err)
 					}
 				}
 			} else if res.Rejected > 0 {
@@ -418,6 +396,9 @@ func (q *IngestQueue) run() {
 			}
 			if res.Accepted > 0 {
 				q.flushed.Add(int64(res.Accepted))
+			}
+			if res.Duplicates > 0 {
+				q.duplicates.Add(int64(res.Duplicates))
 			}
 		}
 		q.depth.Add(-int64(rawLen))
