@@ -2,7 +2,6 @@ package traces
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -42,9 +41,9 @@ func issueBenchSpans(r *rand.Rand, zipf *rand.Zipf, from, n int, until time.Time
 	return spans
 }
 
-// BenchmarkIssues times the list and one issue with 50,000 spans, or as many as in
-// TREEDB_ISSUES_BENCH_SPANS. With TREEDB_ISSUES_BENCH_DIR the store stays, and a
-// second run with the same TREEDB_ISSUES_BENCH_UNTIL (RFC 3339) uses it again.
+// BenchmarkIssues times live 2-pass columnar ListIssues and GetIssue over
+// 50,000 spans (or TREEDB_ISSUES_BENCH_SPANS) with zero background totals builds
+// and zero trace_issues writes on ingest.
 func BenchmarkIssues(b *testing.B) {
 	ctx := context.Background()
 	total := 50_000
@@ -63,7 +62,11 @@ func BenchmarkIssues(b *testing.B) {
 	if _, err := os.Stat(dir); err == nil {
 		total = 0 // it has its spans
 	}
-	ts := openTotalsStore(b, dir, TraceStoreOptions{})
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = ts.Close() })
 	r := rand.New(rand.NewPCG(761, 2))
 	zipf := rand.NewZipf(r, 1.2, 8, 2999)
 	const batch = 2000
@@ -72,13 +75,12 @@ func BenchmarkIssues(b *testing.B) {
 		mustWrite(b, ts, issueBenchSpans(r, zipf, i, batch, until)...)
 	}
 	wrote := time.Since(start)
-	start = time.Now()
-	if err := ts.buildDueTotals(ctx, func() time.Time { return until }, false); err != nil {
-		b.Fatal(err)
-	}
 	records := 0
 	forEachIssue(b, ts, func(string, issueRecord, string) { records++ })
-	b.Logf("wrote %d spans in %s, built the blocks in %s, %d records", total, wrote.Round(time.Second), time.Since(start).Round(time.Millisecond), records)
+	if records != 0 {
+		b.Fatalf("expected 0 trace_issues records after ingest, got %d", records)
+	}
+	b.Logf("wrote %d spans in %s, %d override records (zero ingest mirroring)", total, wrote.Round(time.Millisecond), records)
 
 	since := func(days int) int64 {
 		return until.Add(-time.Duration(days)*24*time.Hour).UnixNano() / hourNs * hourNs
@@ -98,8 +100,8 @@ func BenchmarkIssues(b *testing.B) {
 		b.Run("list/"+tc.name, func(b *testing.B) {
 			reportQuantiles(b, func() {
 				var err error
-				if list, err = ts.ListIssues(ctx, q); err != nil || !list.Complete || list.Total == 0 {
-					b.Fatalf("total=%d complete=%v err=%v", list.Total, list.Complete, err)
+				if list, err = ts.ListIssues(ctx, q); err != nil || !list.Complete || !list.FirstSeenComplete || list.Total == 0 {
+					b.Fatalf("total=%d complete=%v first_seen_complete=%v err=%v", list.Total, list.Complete, list.FirstSeenComplete, err)
 				}
 			})
 			b.ReportMetric(float64(list.Total), "issues")
@@ -115,49 +117,36 @@ func BenchmarkIssues(b *testing.B) {
 	}
 }
 
-// BenchmarkIssuesWiden times the records of one hour with 1,000 groups, and how
-// long the write lock is held at a time.
+// BenchmarkIssuesWiden measures user-override persistence latency on
+// trace_issues (resolve/reopen), replacing the retired hourly mirror writer
+// that previously ran under writeSem for every 1,000 error groups.
 func BenchmarkIssuesWiden(b *testing.B) {
 	ctx := context.Background()
-	ts := openTotalsStore(b, b.TempDir(), TraceStoreOptions{})
-	for _, name := range []string{"new", "seen_again", "unchanged"} {
-		b.Run(name, func(b *testing.B) {
-			var held []time.Duration
-			reportQuantiles(b, func() {
-				seen := make(map[uint64]issueRecord)
-				now := time.Now().UnixNano()
-				if name == "unchanged" {
-					now = 1
-				}
-				for i := 0; i < maxDistinctErrorGroups; i++ {
-					group := groupOfMessage(letterWord(i))
-					if name == "new" {
-						group = rand.Uint64()
-					}
-					seen[group] = issueRecord{First: now, Last: now}
-				}
-				groups := make([]uint64, 0, len(seen))
-				for g := range seen {
-					groups = append(groups, g)
-				}
-				slices.Sort(groups)
-				for chunk := range slices.Chunk(groups, issueWriteChunk) {
-					if err := ts.lockWrite(ctx); err != nil {
-						b.Fatal(err)
-					}
-					start := time.Now()
-					damaged, err := ts.widenIssueChunk(ctx, chunk, seen)
-					held = append(held, time.Since(start))
-					ts.unlockWrite()
-					if err != nil || len(damaged) > 0 {
-						b.Fatal(errors.Join(err, fmt.Errorf("%d damaged", len(damaged))))
-					}
-				}
-			})
-			slices.Sort(held)
-			ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
-			b.ReportMetric(ms(held[len(held)*95/100]), "held_p95_ms")
-			b.ReportMetric(ms(held[len(held)-1]), "held_max_ms")
-		})
+	ts, err := OpenTraceStore(b.TempDir(), TraceStoreOptions{})
+	if err != nil {
+		b.Fatal(err)
 	}
+	b.Cleanup(func() { _ = ts.Close() })
+	now := time.Now()
+	sp := errorSpanAt("override-bench", now.Add(-time.Hour), "override bench error")
+	mustWrite(b, ts, sp)
+	group := groupOfMessage("override bench error")
+	rq := RollupQuery{Window: 24 * time.Hour}
+
+	b.Run("override_resolve_reopen", func(b *testing.B) {
+		var held []time.Duration
+		resolved := true
+		reportQuantiles(b, func() {
+			start := time.Now()
+			if err := ts.SetIssueResolved(ctx, rq, group, resolved); err != nil {
+				b.Fatal(err)
+			}
+			held = append(held, time.Since(start))
+			resolved = !resolved
+		})
+		slices.Sort(held)
+		ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
+		b.ReportMetric(ms(held[len(held)*95/100]), "held_p95_ms")
+		b.ReportMetric(ms(held[len(held)-1]), "held_max_ms")
+	})
 }

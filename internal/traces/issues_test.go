@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zeebo/xxh3"
 	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
@@ -139,8 +140,7 @@ func listIssues(t testing.TB, ts *TraceStore, q IssueQuery) IssueList {
 	return got
 }
 
-// The queries end now, so that the times of an issue do not depend on who asks.
-func assertIssuesMatchFullCount(t *testing.T, label string, ts *TraceStore, now time.Time, seen []SpanRecord, historyKnown bool) {
+func assertIssuesMatchFullCount(t *testing.T, label string, ts *TraceStore, now time.Time) {
 	t.Helper()
 	stored := storedSpans(t, ts)
 	for name, rq := range totalsQueries(now) {
@@ -153,34 +153,18 @@ func assertIssuesMatchFullCount(t *testing.T, label string, ts *TraceStore, now 
 		}
 		got := listIssues(t, ts, q)
 		step := map[string]int64{"hour": hourNs, "day": 24 * hourNs}[got.Step]
-		spans := stored
-		// The queries with a scope read every span, so nothing older is left to know.
-		limited, historyKnown := q.Scope != nil, historyKnown || q.Scope != nil
-		if !limited {
-			spans = append(slices.Clone(stored), seen...) // the records remember deleted spans
-		}
-		if !historyKnown { // only the period is known
-			spans = slices.DeleteFunc(slices.Clone(spans), func(sp SpanRecord) bool { return sp.StartNs < rq.SinceNs || sp.StartNs > rq.UntilNs })
-		}
 		want := countIssues(stored, q, step)
-		times := countIssues(spans, q, step)
-		if limited && rq.UntilNs < now.UnixNano() {
-			t.Fatalf("%s: limited queries must end now", name)
-		}
-		for g, w := range want {
-			w.first, w.last = times[g].first, times[g].last
-		}
 		assertIssuesEqual(t, label+", "+name, got, want)
-		if got.FirstSeenComplete != historyKnown {
-			t.Fatalf("%s, %s: first_seen_complete=%v", label, name, got.FirstSeenComplete)
+		if !got.FirstSeenComplete {
+			t.Fatalf("%s, %s: first_seen_complete=false, want true", label, name)
 		}
 		for _, is := range got.Issues {
 			w := want[is.Fingerprint]
 			state := IssueOpen
-			if historyKnown && w.first >= q.SinceNs {
+			if w.first >= q.SinceNs {
 				state = IssueNew
 			}
-			if is.State != state || is.FirstSeenPartial == historyKnown {
+			if is.State != state || is.FirstSeenPartial {
 				t.Fatalf("%s, %s: state=%s partial=%v, want %s", label, name, is.State, is.FirstSeenPartial, state)
 			}
 			detail, err := ts.GetIssue(context.Background(), q, mustFingerprint(t, is.Fingerprint))
@@ -201,12 +185,274 @@ func mustFingerprint(t testing.TB, s string) uint64 {
 	return g
 }
 
-// Stores with and without a write-ahead log keep the same records.
+// Stores with and without a write-ahead log (columnar vs row-scan fallback)
+// produce identical live issue results and preserve user overrides.
 func withAndWithoutLog(t *testing.T, opts TraceStoreOptions, test func(*testing.T, TraceStoreOptions)) {
 	for name, off := range map[string]bool{"log": false, "no log": true} {
 		opts.DisableColumnar = off
 		t.Run(name, func(t *testing.T) { test(t, opts) })
 	}
+}
+
+func openIssuesStore(t testing.TB, dir string, opts TraceStoreOptions) *TraceStore {
+	t.Helper()
+	ts, err := OpenTraceStore(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ts.Close() })
+	return ts
+}
+
+func countIssueOverrideRows(t testing.TB, ts *TraceStore) int {
+	t.Helper()
+	n := 0
+	forEachIssue(t, ts, func(string, issueRecord, string) { n++ })
+	return n
+}
+
+// TestIssues_WriteSpansZeroIssueWrites verifies that ingesting plain and
+// encrypted error spans (and even running background totals builds) performs
+// zero writes to trace_issues, while explicit resolve/reopen writes only the
+// mutated override record.
+func TestIssues_WriteSpansZeroIssueWrites(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+
+	t.Run("plain", func(t *testing.T) {
+		ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
+		var spans []SpanRecord
+		for i := range 200 {
+			spans = append(spans, errorSpanAt(fmt.Sprintf("p-%d", i), now.Add(-time.Duration(i)*time.Minute), fmt.Sprintf("error kind %d", i%30)))
+		}
+		mustWrite(t, ts, spans...)
+		if n := countIssueOverrideRows(t, ts); n != 0 {
+			t.Fatalf("WriteSpans wrote %d rows to trace_issues, want 0", n)
+		}
+		// Even running totals build must perform zero writes to trace_issues.
+		buildAllTotals(t, ts)
+		if n := countIssueOverrideRows(t, ts); n != 0 {
+			t.Fatalf("buildDueTotals wrote %d rows to trace_issues, want 0", n)
+		}
+
+		// Resolving writes exactly 1 override record.
+		grp := groupOfMessage("error kind 0")
+		if err := ts.SetIssueResolved(ctx, RollupQuery{Window: 24 * time.Hour}, grp, true); err != nil {
+			t.Fatalf("SetIssueResolved(resolve): %v", err)
+		}
+		if n := countIssueOverrideRows(t, ts); n != 1 {
+			t.Fatalf("after resolve: %d rows in trace_issues, want 1", n)
+		}
+		rec, found, err := ts.readIssue(ctx, grp)
+		if err != nil || !found || rec.Resolved <= 0 || rec.Reopened != 0 {
+			t.Fatalf("resolved record = %+v, found=%v, err=%v", rec, found, err)
+		}
+
+		// Reopening updates that 1 override record with reopened_at > 0 and resolved_at == 0.
+		if err := ts.SetIssueResolved(ctx, RollupQuery{Window: 24 * time.Hour}, grp, false); err != nil {
+			t.Fatalf("SetIssueResolved(reopen): %v", err)
+		}
+		if n := countIssueOverrideRows(t, ts); n != 1 {
+			t.Fatalf("after reopen: %d rows in trace_issues, want 1", n)
+		}
+		rec, found, err = ts.readIssue(ctx, grp)
+		if err != nil || !found || rec.Resolved != 0 || rec.Reopened <= 0 {
+			t.Fatalf("reopened record = %+v, found=%v, err=%v", rec, found, err)
+		}
+	})
+
+	t.Run("encrypted", func(t *testing.T) {
+		ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{PayloadCipher: &reversePayloadCipher{}})
+		mustWrite(t, ts,
+			errorSpanAt("e-1", now.Add(-2*time.Hour), "secret token alpha"),
+			errorSpanAt("e-2", now.Add(-time.Hour), "secret token beta"),
+		)
+		if n := countIssueOverrideRows(t, ts); n != 0 {
+			t.Fatalf("encrypted WriteSpans wrote %d rows to trace_issues, want 0", n)
+		}
+	})
+}
+
+// TestIssues_ColumnarParityFirstSeenAndRedaction verifies the full 2-pass
+// native columnar contract: exact IssueNew vs IssueOpen across prior-window
+// spans without StartTotals, IssueResolved/IssueReturned/reopen transitions,
+// Scope.RedactPayloads (GroupedBy: "error_type"), encrypted spans ("enc:"+type),
+// legacy pre-B4 spans with empty error_group, and DocFetches <= Limit.
+func TestIssues_ColumnarParityFirstSeenAndRedaction(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+
+	t.Run("first_seen_states_redaction_legacy_and_doc_fetches", func(t *testing.T) {
+		ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{})
+		if !ts.ColumnarEnabled() {
+			t.Fatal("expected columnar sidecars enabled")
+		}
+
+		// Prior-window error ("seen-before") + in-window-only error ("brand-new").
+		mustWrite(t, ts,
+			errorSpanAt("old-prior", now.Add(-72*time.Hour), "seen before msg"),
+			errorSpanAt("old-win", now.Add(-2*time.Hour), "seen before msg"),
+			errorSpanAt("new-win-1", now.Add(-3*time.Hour), "brand new secret msg"),
+			errorSpanAt("new-win-2", now.Add(-time.Hour), "brand new secret msg"),
+		)
+
+		// Pre-B4 legacy spans with empty ErrorGroup on disk: one prior to window,
+		// one inside window -> must merge cleanly and classify as IssueOpen!
+		for _, spec := range []struct {
+			id  string
+			age time.Duration
+		}{
+			{"legacy-prior", 80 * time.Hour},
+			{"legacy-win", 90 * time.Minute},
+		} {
+			sp := SpanRecord{
+				TraceID: "tr-" + spec.id, SpanID: spec.id, AgentID: "agent-legacy",
+				Status: "error", ErrorType: "rate_limit", ErrorMessage: "legacy shard 7 timeout",
+				ErrorGroup: "", StartNs: now.Add(-spec.age).UnixNano(),
+				StartNsDesc: startNsDesc(now.Add(-spec.age).UnixNano()),
+			}
+			raw, err := marshalSpanForStorage(&sp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := doccodec.InsertBatchJSON(ts.spansCollection(), [][]byte{SpanKey(sp.TraceID, sp.SpanID)}, [][]byte{raw}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Verify 0 trace_issues rows before any user action.
+		if n := countIssueOverrideRows(t, ts); n != 0 {
+			t.Fatalf("got %d trace_issues rows before user override, want 0", n)
+		}
+
+		q := IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour}}
+		list := listIssues(t, ts, q)
+		if !list.Complete || !list.FirstSeenComplete || list.GroupedBy != "message" || list.Total != 3 {
+			t.Fatalf("list = %+v, want complete=true first_seen_complete=true grouped_by=message total=3", list)
+		}
+
+		byFP := make(map[string]Issue, len(list.Issues))
+		for _, is := range list.Issues {
+			byFP[is.Fingerprint] = is
+		}
+		_, legacyGrp, _ := errorGroupOf("rate_limit", "legacy shard 7 timeout", "", "", false)
+		seenBeforeFP := fingerprint(groupOfMessage("seen before msg"))
+		brandNewFP := fingerprint(groupOfMessage("brand new secret msg"))
+		legacyFP := fingerprint(legacyGrp)
+
+		if got := byFP[seenBeforeFP]; got.State != IssueOpen || got.FirstSeenPartial || got.Count != 1 {
+			t.Fatalf("seen-before = %+v, want open/complete/count=1", got)
+		}
+		if got := byFP[brandNewFP]; got.State != IssueNew || got.FirstSeenPartial || got.Count != 2 {
+			t.Fatalf("brand-new = %+v, want new/complete/count=2", got)
+		}
+		if got := byFP[legacyFP]; got.State != IssueOpen || got.FirstSeenPartial || got.Count != 1 || got.SampleTraceID != "tr-legacy-win" {
+			t.Fatalf("legacy = %+v, want open/complete/count=1/sample=tr-legacy-win", got)
+		}
+
+		// Resolve -> IssueResolved; new span -> IssueReturned; Reopen -> IssueNew.
+		brandNewGrp := groupOfMessage("brand new secret msg")
+		if err := ts.SetIssueResolved(ctx, q.RollupQuery, brandNewGrp, true); err != nil {
+			t.Fatalf("resolve: %v", err)
+		}
+		if d, err := ts.GetIssue(ctx, q, brandNewGrp); err != nil || d.Issue.State != IssueResolved || d.Issue.ResolvedAt == "" {
+			t.Fatalf("after resolve detail = %+v, err=%v", d, err)
+		}
+		mustWrite(t, ts, errorSpanAt("new-win-returned", time.Now(), "brand new secret msg"))
+		if d, err := ts.GetIssue(ctx, q, brandNewGrp); err != nil || d.Issue.State != IssueReturned {
+			t.Fatalf("after returned span detail = %+v, err=%v", d, err)
+		}
+		if err := ts.SetIssueResolved(ctx, q.RollupQuery, brandNewGrp, false); err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		if d, err := ts.GetIssue(ctx, q, brandNewGrp); err != nil || d.Issue.State != IssueNew || d.Issue.ResolvedAt != "" {
+			t.Fatalf("after reopen detail = %+v, err=%v", d, err)
+		}
+
+		// Redacted scope: ignores error_group, groups strictly by error_type,
+		// GroupedBy == "error_type", zero message/fingerprint leak, zero doc fetches.
+		var redactedFetches int
+		hook := func(n int) { redactedFetches = n }
+		onIssueListDocFetches.Store(&hook)
+		defer onIssueListDocFetches.Store(nil)
+
+		rq := q
+		rq.Scope = &SecurityContext{RedactPayloads: true}
+		rList := listIssues(t, ts, rq)
+		if rList.GroupedBy != "error_type" || rList.CanResolve || !rList.Complete || !rList.FirstSeenComplete || rList.Total != 2 {
+			t.Fatalf("redacted list = %+v", rList)
+		}
+		if redactedFetches > len(rList.Issues) {
+			t.Fatalf("redacted ListIssues fetched %d docs for %d issues, want <= %d", redactedFetches, len(rList.Issues), len(rList.Issues))
+		}
+		rJSON := asJSON(t, rList)
+		for _, forbidden := range []string{"secret", "brand new", "seen before", brandNewFP, seenBeforeFP, legacyFP} {
+			if strings.Contains(rJSON, forbidden) {
+				t.Fatalf("redacted response leaked %q: %s", forbidden, rJSON)
+			}
+		}
+
+		// DocFetches <= Limit even with hundreds of error spans across many groups.
+		var bulk []SpanRecord
+		for i := range 300 {
+			bulk = append(bulk, errorSpanAt(fmt.Sprintf("bulk-%d", i), now.Add(-time.Duration(i+1)*time.Second), fmt.Sprintf("bulk failure %s", letterWord(i%40))))
+		}
+		mustWrite(t, ts, bulk...)
+		var fetches int
+		fetchHook := func(n int) { fetches = n }
+		onIssueListDocFetches.Store(&fetchHook)
+		paged, err := ts.ListIssues(ctx, IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour}, Limit: 5})
+		if err != nil {
+			t.Fatalf("paged ListIssues: %v", err)
+		}
+		if len(paged.Issues) != 5 || fetches > 5 {
+			t.Fatalf("paged len=%d docFetches=%d, want len=5 and docFetches<=5", len(paged.Issues), fetches)
+		}
+	})
+
+	t.Run("encrypted_spans", func(t *testing.T) {
+		ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{PayloadCipher: &reversePayloadCipher{}})
+		mustWrite(t, ts,
+			errorSpanAt("enc-old", now.Add(-60*time.Hour), "secret prior alpha"),
+			errorSpanAt("enc-win-1", now.Add(-2*time.Hour), "secret win alpha"),
+			errorSpanAt("enc-win-2", now.Add(-time.Hour), "secret win beta"),
+		)
+		spNew := errorSpanAt("enc-new", now.Add(-30*time.Minute), "secret rate limit")
+		spNew.ErrorType = "rate_limit"
+		mustWrite(t, ts, spNew)
+
+		q := IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour}}
+		list := listIssues(t, ts, q)
+		if !list.Complete || !list.FirstSeenComplete || list.Total != 2 {
+			t.Fatalf("encrypted list = %+v", list)
+		}
+		encTimeoutFP := fingerprint(xxh3.HashString("enc:timeout"))
+		encRateFP := fingerprint(xxh3.HashString("enc:rate_limit"))
+		byFP := make(map[string]Issue, len(list.Issues))
+		for _, is := range list.Issues {
+			byFP[is.Fingerprint] = is
+		}
+		if got := byFP[encTimeoutFP]; got.Count != 2 || got.State != IssueOpen || got.SampleMessage != "secret win beta" {
+			t.Fatalf("encrypted timeout = %+v, want count=2 open sample='secret win beta'", got)
+		}
+		if got := byFP[encRateFP]; got.Count != 1 || got.State != IssueNew || got.SampleMessage != "secret rate limit" {
+			t.Fatalf("encrypted rate_limit = %+v, want count=1 new sample='secret rate limit'", got)
+		}
+
+		// Redacted scope must group encrypted spans by "type:" + error_type and leak no sample.
+		rq := q
+		rq.Scope = &SecurityContext{RedactPayloads: true}
+		rList := listIssues(t, ts, rq)
+		if rList.GroupedBy != "error_type" || rList.Total != 2 {
+			t.Fatalf("redacted encrypted list = %+v", rList)
+		}
+		rJSON := asJSON(t, rList)
+		for _, forbidden := range []string{"secret", encTimeoutFP, encRateFP} {
+			if strings.Contains(rJSON, forbidden) {
+				t.Fatalf("redacted encrypted response leaked %q: %s", forbidden, rJSON)
+			}
+		}
+	})
 }
 
 func TestIssues_MatchFullCount(t *testing.T) {
@@ -217,38 +463,31 @@ func testIssuesMatchFullCount(t *testing.T, opts TraceStoreOptions) {
 	r := rand.New(rand.NewPCG(761, 1))
 	now := time.Now()
 	dir := t.TempDir()
-	ts := openTotalsStore(t, dir, opts)
+	ts := openIssuesStore(t, dir, opts)
 	spans := randomSpans(r, 0, 3000, now, 7*24*time.Hour)
 	mustWrite(t, ts, spans...)
-	assertIssuesMatchFullCount(t, "without blocks", ts, now, nil, false)
-	buildAllTotals(t, ts)
-	assertIssuesMatchFullCount(t, "with blocks", ts, now, nil, true)
+	if n := countIssueOverrideRows(t, ts); n != 0 {
+		t.Fatalf("WriteSpans wrote %d rows to trace_issues, want 0", n)
+	}
+	assertIssuesMatchFullCount(t, "initial", ts, now)
 
 	late := randomSpans(r, 3000, 60, now.Add(-24*time.Hour), 6*24*time.Hour)
 	mustWrite(t, ts, late...)
-	buildAllTotals(t, ts)
-	assertIssuesMatchFullCount(t, "after late spans", ts, now, nil, true)
+	assertIssuesMatchFullCount(t, "after late spans", ts, now)
 
-	seen := storedSpans(t, ts)
 	if res, err := ts.Prune(context.Background(), now.Add(3*24*time.Hour)); err != nil || res.DeletedSpans == 0 || res.StrippedPayloads == 0 {
 		t.Fatalf("Prune = %+v, %v", res, err)
 	}
-	buildAllTotals(t, ts)
-	assertIssuesMatchFullCount(t, "after prune", ts, now, seen, true)
+	assertIssuesMatchFullCount(t, "after prune", ts, now)
 
 	if err := ts.Close(); err != nil {
 		t.Fatal(err)
 	}
-	ts = openTotalsStore(t, dir, opts)
-	if listIssues(t, ts, IssueQuery{RollupQuery: totalsQueries(now)["repo"]}).FirstSeenComplete {
-		t.Fatal("the history is complete before the builder has checked it")
-	}
-	buildAllTotals(t, ts)
-	assertIssuesMatchFullCount(t, "after reopen", ts, now, seen, true)
-	assertIssuesCoverBlocks(t, ts)
+	ts = openIssuesStore(t, dir, opts)
+	assertIssuesMatchFullCount(t, "after reopen", ts, now)
 }
 
-// forEachIssue visits every stored record.
+// forEachIssue visits every stored override record.
 func forEachIssue(t testing.TB, ts *TraceStore, fn func(id string, rec issueRecord, raw string)) {
 	t.Helper()
 	if err := doccodec.ForEachJSON(ts.issues.col.Load(), 64, func(id, doc []byte) error {
@@ -261,28 +500,6 @@ func forEachIssue(t testing.TB, ts *TraceStore, fn func(id string, rec issueReco
 	}); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// assertIssuesCoverBlocks checks that no block counts an error that its record
-// does not know.
-func assertIssuesCoverBlocks(t testing.TB, ts *TraceStore) (rows int) {
-	t.Helper()
-	recs := make(map[string]issueRecord)
-	forEachIssue(t, ts, func(id string, rec issueRecord, _ string) { recs[id] = rec })
-	forEachTotalsBlock(t, ts, func(m totalsMarkerDoc, data []byte) {
-		b, err := decodeTotalsBlock(data, m.Hour*hourNs, m.Until)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, e := range b.errs {
-			rec, found := recs[fingerprint(e.group)]
-			if e.group != 0 && (!found || rec.First > e.oldestNs || rec.Last < e.newestNs) {
-				t.Fatalf("the record %+v (found=%v) does not cover %+v", rec, found, e.totalsErrorCount)
-			}
-			rows++
-		}
-	})
-	return rows
 }
 
 func errorSpanAt(id string, at time.Time, message string) SpanRecord {
@@ -300,43 +517,37 @@ func testIssuesStates(t *testing.T, opts TraceStoreOptions) {
 	ctx := context.Background()
 	now := time.Now()
 	dir := t.TempDir()
-	ts := openTotalsStore(t, dir, opts)
+	ts := openIssuesStore(t, dir, opts)
 	n := 0
 	see := func(message string, at time.Time) {
 		t.Helper()
 		n++
 		mustWrite(t, ts, errorSpanAt(strconv.Itoa(n), at, message))
 	}
-	day := IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour, AlignHour: true}}
+	day := IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour}}
 	check := func(label string, want map[string]string) {
 		t.Helper()
-		check := func(label string) {
-			t.Helper()
-			got := listIssues(t, ts, day)
-			states := map[string]int{IssueNew: 0, IssueOpen: 0, IssueResolved: 0, IssueReturned: 0}
-			for message, state := range want {
-				fp := fingerprint(groupOfMessage(message))
-				i := slices.IndexFunc(got.Issues, func(is Issue) bool { return is.Fingerprint == fp })
-				if i < 0 || got.Issues[i].State != state || (got.Issues[i].ResolvedAt != "") != (state == IssueResolved || state == IssueReturned) {
-					t.Fatalf("%s: %q is not %s in %+v", label, message, state, got.Issues)
-				}
-				states[state]++
+		got := listIssues(t, ts, day)
+		states := map[string]int{IssueNew: 0, IssueOpen: 0, IssueResolved: 0, IssueReturned: 0}
+		for message, state := range want {
+			fp := fingerprint(groupOfMessage(message))
+			i := slices.IndexFunc(got.Issues, func(is Issue) bool { return is.Fingerprint == fp })
+			if i < 0 || got.Issues[i].State != state || (got.Issues[i].ResolvedAt != "") != (state == IssueResolved || state == IssueReturned) {
+				t.Fatalf("%s: %q is not %s in %+v", label, message, state, got.Issues)
 			}
-			if !reflect.DeepEqual(got.Counts, states) || got.Total != len(want) {
-				t.Fatalf("%s: counts=%v total=%d, want %v", label, got.Counts, got.Total, states)
-			}
-			for state, n := range map[string]int{IssueNew: states[IssueNew], IssueOpen: states[IssueOpen], IssueResolved: states[IssueResolved],
-				IssueReturned: states[IssueReturned], issueUnresolved: len(want) - states[IssueResolved]} {
-				q := day
-				q.State = state
-				if l := listIssues(t, ts, q); l.Total != n || len(l.Issues) != n || !reflect.DeepEqual(l.Counts, states) {
-					t.Fatalf("%s: state=%s lists %d of %d, want %d", label, state, len(l.Issues), l.Total, n)
-				}
+			states[state]++
+		}
+		if !reflect.DeepEqual(got.Counts, states) || got.Total != len(want) {
+			t.Fatalf("%s: counts=%v total=%d, want %v", label, got.Counts, got.Total, states)
+		}
+		for state, n := range map[string]int{IssueNew: states[IssueNew], IssueOpen: states[IssueOpen], IssueResolved: states[IssueResolved],
+			IssueReturned: states[IssueReturned], issueUnresolved: len(want) - states[IssueResolved]} {
+			q := day
+			q.State = state
+			if l := listIssues(t, ts, q); l.Total != n || len(l.Issues) != n || !reflect.DeepEqual(l.Counts, states) {
+				t.Fatalf("%s: state=%s lists %d of %d, want %d", label, state, len(l.Issues), l.Total, n)
 			}
 		}
-		check(label + ", before the build")
-		buildAllTotals(t, ts)
-		check(label + ", after the build")
 	}
 	set := func(message string, resolved bool) {
 		t.Helper()
@@ -346,13 +557,11 @@ func testIssuesStates(t *testing.T, opts TraceStoreOptions) {
 	}
 
 	see("old", now.Add(-72*time.Hour))
-	buildAllTotals(t, ts)
 	see("old", now.Add(-5*time.Hour))
 	see("fresh", now.Add(-4*time.Hour))
 	see("fresh", now.Add(-3*time.Hour))
 	check("first", map[string]string{"old": IssueOpen, "fresh": IssueNew})
 
-	// An issue that the builder has not seen yet can be resolved, too.
 	see("live", now.Add(-time.Second))
 	set("live", true)
 	set("old", true)
@@ -379,8 +588,7 @@ func testIssuesStates(t *testing.T, opts TraceStoreOptions) {
 	if err := ts.Close(); err != nil {
 		t.Fatal(err)
 	}
-	ts = openTotalsStore(t, dir, opts)
-	buildAllTotals(t, ts)
+	ts = openIssuesStore(t, dir, opts)
 	check("after reopen", map[string]string{"old": IssueOpen, "live": IssueNew, "fresh": IssueResolved})
 
 	if err := ts.SetIssueResolved(ctx, day.RollupQuery, groupOfMessage("unknown"), true); !errors.Is(err, ErrIssueNotFound) {
@@ -402,27 +610,32 @@ func testIssuesStates(t *testing.T, opts TraceStoreOptions) {
 	}
 }
 
-// A record goes when the last span of its group goes, and not before.
+// An override record goes when the last span of its group goes, and not before.
 func TestIssues_Prune(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
-	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{RawPayloadTTL: 24 * time.Hour, MetadataTTL: 10 * 24 * time.Hour})
+	ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{RawPayloadTTL: 24 * time.Hour, MetadataTTL: 10 * 24 * time.Hour})
 	day := func(n int) time.Time { return now.Add(-time.Duration(n) * 24 * time.Hour) }
 	mustWrite(t, ts,
 		errorSpanAt("1", day(9), "gone"), errorSpanAt("2", day(8), "gone"),
 		errorSpanAt("3", day(9), "resolved and gone"),
 		errorSpanAt("4", day(9), "stays"), errorSpanAt("5", day(3), "stays"),
-		errorSpanAt("6", day(9), "resolved and stays"), errorSpanAt("7", day(3), "resolved and stays"))
-	buildAllTotals(t, ts)
+		errorSpanAt("6", day(9), "resolved and stays"), errorSpanAt("7", day(3), "resolved and stays"),
+		errorSpanAt("10", day(9), "resolved then returned"))
 	q := IssueQuery{RollupQuery: RollupQuery{SinceNs: day(12).UnixNano()}}
-	for _, m := range []string{"resolved and gone", "resolved and stays"} {
+	for _, m := range []string{"resolved and gone", "resolved and stays", "resolved then returned"} {
 		if err := ts.SetIssueResolved(ctx, q.RollupQuery, groupOfMessage(m), true); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// A newer span arrives for "resolved then returned" AFTER its override was recorded
+	// with rec.Last == day(9): Prune at cutoff=day(5) must NOT drop its override because
+	// it still has a live span at day(2).
+	mustWrite(t, ts, errorSpanAt("11", day(2), "resolved then returned"))
+
 	messages := func() (out []string) {
 		names := map[string]string{}
-		for _, m := range []string{"gone", "resolved and gone", "stays", "resolved and stays"} {
+		for _, m := range []string{"gone", "resolved and gone", "stays", "resolved and stays", "resolved then returned"} {
 			names[fingerprint(groupOfMessage(m))] = m
 		}
 		forEachIssue(t, ts, func(id string, _ issueRecord, raw string) {
@@ -435,140 +648,47 @@ func TestIssues_Prune(t *testing.T) {
 		return out
 	}
 
-	// Stripping the text changes no issue.
+	// Only explicit user overrides exist (never "gone" or "stays").
+	if got := messages(); !slices.Equal(got, []string{"resolved and gone", "resolved and stays", "resolved then returned"}) {
+		t.Fatalf("initial override records = %q", got)
+	}
+
+	// Stripping payload text changes no issue or override.
 	if _, err := ts.Prune(ctx, now); err != nil {
 		t.Fatal(err)
 	}
-	if got := messages(); len(got) != 4 {
-		t.Fatalf("records = %q", got)
+	if got := messages(); !slices.Equal(got, []string{"resolved and gone", "resolved and stays", "resolved then returned"}) {
+		t.Fatalf("records after Tier-1 strip = %q", got)
 	}
-	// Now all spans before day 5 are over their time.
-	if res, err := ts.Prune(ctx, now.Add(5*24*time.Hour)); err != nil || res.DeletedSpans != 5 {
+
+	// Now all spans before day 5 are over MetadataTTL (6 spans at day 9/8 deleted).
+	if res, err := ts.Prune(ctx, now.Add(5*24*time.Hour)); err != nil || res.DeletedSpans != 6 {
 		t.Fatalf("Prune = %+v, %v", res, err)
 	}
-	if got := messages(); !slices.Equal(got, []string{"resolved and stays", "stays"}) {
-		t.Fatalf("records = %q", got)
+	if got := messages(); !slices.Equal(got, []string{"resolved and stays", "resolved then returned"}) {
+		t.Fatalf("records after Tier-2 prune = %q", got)
 	}
-	buildAllTotals(t, ts)
-	if got := messages(); !slices.Equal(got, []string{"resolved and stays", "stays"}) {
-		t.Fatalf("records after the build = %q", got)
-	}
-	// The oldest traces are gone, but the issue still knows its first time.
+
+	// Retained spans stay visible with exact retained first_seen and sample trace.
 	list := listIssues(t, ts, q)
-	if list.Total != 2 || list.Issues[0].Count != 1 || list.Issues[0].FirstSeen != formatNs(day(9).UnixNano()) || list.Issues[0].SampleTraceID == "" {
-		t.Fatalf("list = %+v", list)
+	if list.Total != 3 {
+		t.Fatalf("list = %+v, want 3 surviving issues", list)
 	}
 	if err := ts.SetIssueResolved(ctx, q.RollupQuery, groupOfMessage("gone"), true); !errors.Is(err, ErrIssueNotFound) {
 		t.Fatalf("resolve a deleted issue: %v", err)
 	}
 
-	// When the errors return, they are new.
+	// When the pruned errors return, they are new.
 	mustWrite(t, ts, errorSpanAt("8", now.Add(-time.Hour), "gone"), errorSpanAt("9", now.Add(-time.Hour), "resolved and gone"))
-	buildAllTotals(t, ts)
 	list = listIssues(t, ts, IssueQuery{RollupQuery: RollupQuery{SinceNs: day(1).UnixNano()}, State: IssueNew})
 	if list.Total != 2 {
 		t.Fatalf("list = %+v, want 2 new issues", list)
 	}
 
-	// Seen before the period only: the detail still answers.
+	// Seen before the period only: GetIssue still answers from retained history.
 	d, err := ts.GetIssue(ctx, IssueQuery{RollupQuery: RollupQuery{SinceNs: day(1).UnixNano()}}, groupOfMessage("stays"))
 	if err != nil || d.Issue.Count != 0 || d.Issue.LastSeen != formatNs(day(3).UnixNano()) || len(d.Samples) != 0 || d.Issue.State != IssueOpen {
 		t.Fatalf("detail = %+v, %v", d, err)
-	}
-}
-
-// Prune may delete the spans of an hour while the builder holds their counts.
-func TestIssues_BuildDuringPruneLeavesNoRecord(t *testing.T) {
-	ctx := context.Background()
-	now := time.Now()
-	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
-	old := errorSpanAt("1", now.Add(-5*time.Hour), "gone")
-	mustWrite(t, ts, old)
-	ts.totals.afterRead = func(hour int64) {
-		if hour != old.StartNs/hourNs {
-			return
-		}
-		ts.totals.afterRead = nil
-		if res, err := ts.Prune(ctx, now.Add(ts.opts.MetadataTTL-time.Hour)); err != nil || res.DeletedSpans != 1 {
-			t.Errorf("Prune = %+v, %v", res, err)
-		}
-	}
-	if err := ts.buildTotals(ctx, old.StartNs/hourNs, now); err != nil {
-		t.Fatal(err)
-	}
-	buildAllTotals(t, ts)
-	forEachIssue(t, ts, func(id string, rec issueRecord, _ string) { t.Fatalf("record %s %+v is left", id, rec) })
-}
-
-// The builder and Prune run at the same time. In the end every record has a span.
-func TestIssues_BuildAndPruneTogether(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	now := time.Now()
-	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
-	var spans []SpanRecord
-	for i := 0; i < 600; i++ {
-		spans = append(spans, errorSpanAt(strconv.Itoa(i), now.Add(-time.Duration(i)*6*time.Minute), letterWord(i/3)))
-	}
-	mustWrite(t, ts, spans...)
-	built := make(chan error, 1)
-	go func() {
-		var err error
-		for err == nil && ctx.Err() == nil {
-			err = ts.buildDueTotals(ctx, time.Now, false)
-		}
-		built <- err
-	}()
-	var cutoff int64
-	for hours := 60; hours >= 10; hours -= 2 {
-		cutoff = now.Add(-time.Duration(hours) * time.Hour).UnixNano()
-		if _, err := ts.Prune(ctx, time.Unix(0, cutoff).Add(ts.opts.MetadataTTL)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	cancel()
-	if err := <-built; err != nil && !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-	left := make(map[string]bool)
-	for _, sp := range storedSpans(t, ts) {
-		left[fingerprint(sp.errorGroup())] = true
-	}
-	records := 0
-	forEachIssue(t, ts, func(id string, rec issueRecord, _ string) {
-		records++
-		if !left[id] {
-			t.Fatalf("record %s was last seen %s and has no span", id, formatNs(rec.Last))
-		}
-	})
-	if records == 0 || len(left) == 0 {
-		t.Fatal("nothing is left to check")
-	}
-	buildAllTotals(t, ts)
-	assertIssuesCoverBlocks(t, ts)
-}
-
-// Blocks of an older version have no records. To build them again adds these.
-func TestIssues_OldBlocksAreBuiltAgain(t *testing.T) {
-	now := time.Now()
-	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
-	sp := errorSpanAt("1", now.Add(-5*time.Hour), "old block")
-	mustWrite(t, ts, sp)
-	buildAllTotals(t, ts)
-	hour := sp.StartNs / hourNs
-	doc := []byte(fmt.Sprintf(`{"v":%d,"hour":%d,"until":%d}`, totalsBlockVersion-1, hour, (hour+1)*hourNs))
-	if _, err := doccodec.UpdateBatchJSON(ts.totals.col.Load(), [][]byte{totalsMarkerKey(hour), totalsBlockKey(hour)}, [][]byte{doc, doc}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ts.issues.col.Load().DeleteBatch([][]byte{[]byte(fingerprint(groupOfMessage("old block")))}); err != nil {
-		t.Fatal(err)
-	}
-	q := IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour}}
-	if l := listIssues(t, ts, q); l.Total != 1 || !l.Complete {
-		t.Fatalf("list = %+v, want the issue from its span", l)
-	}
-	buildAllTotals(t, ts)
-	if rows := assertIssuesCoverBlocks(t, ts); rows != 1 {
-		t.Fatalf("rows = %d", rows)
 	}
 }
 
@@ -576,19 +696,20 @@ func TestIssues_DamagedRecord(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 	reports := 0
-	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{NotifyError: func(error) { reports++ }})
+	ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{NotifyError: func(error) { reports++ }})
 	mustWrite(t, ts, errorSpanAt("1", now.Add(-5*time.Hour), "damaged"), errorSpanAt("2", now.Add(-5*time.Hour), "healthy"))
-	buildAllTotals(t, ts)
 	group := groupOfMessage("damaged")
+	if err := ts.SetIssueResolved(ctx, RollupQuery{Window: 24 * time.Hour}, group, true); err != nil {
+		t.Fatal(err)
+	}
 	key := []byte(fingerprint(group))
 	for _, doc := range []string{`{}`, `{"v":9,"first_seen":1,"last_seen":2,"resolved_at":0}`, `{"v":1,"first_seen":"x","last_seen":2}`, `{"v":1,"first_seen":3,"last_seen":2,"resolved_at":0}`} {
 		if _, err := doccodec.UpdateBatchJSON(ts.issues.col.Load(), [][]byte{key}, [][]byte{[]byte(doc)}); err != nil {
 			t.Fatal(err)
 		}
-		reports = 0
 		mustWrite(t, ts, errorSpanAt(doc, now.Add(-4*time.Hour), "damaged"))
-		buildAllTotals(t, ts)
-		for range 20 { // in whatever order the groups come
+		for range 5 {
+			reports = 0
 			l := listIssues(t, ts, IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour}})
 			if l.Total != 2 || l.Issues[0].State != IssueOpen || !l.Issues[0].FirstSeenPartial || l.FirstSeenComplete || reports != 1 {
 				t.Fatalf("%s: list = %+v, reports=%d", doc, l, reports)
@@ -633,7 +754,7 @@ func TestIssues_LimitedCallers(t *testing.T) {
 		"engine RLS": {opts: TraceStoreOptions{EnableEngineRLS: true}, scope: SecurityContext{TenantID: "tenant-mine"}, mine: func(sp *SpanRecord) { sp.TenantID = "tenant-mine" }},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ts := openTotalsStore(t, t.TempDir(), tc.opts)
+			ts := openIssuesStore(t, t.TempDir(), tc.opts)
 			add := func(id string, at time.Time, message string, mine bool) SpanRecord {
 				sp := errorSpanAt(id, at, message)
 				sp.AgentID, sp.Client = "agent-hidden", "client-hidden"
@@ -655,8 +776,7 @@ func TestIssues_LimitedCallers(t *testing.T) {
 			hiddenSpans = append(hiddenSpans, add("hidden-last", at(0.001), "shared", false))
 			shared, hiddenGroup := groupOfMessage("shared"), groupOfMessage("not for everybody")
 
-			q := IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour, AlignHour: true, Scope: &tc.scope}}
-			engine := tc.opts.EnableEngineRLS
+			q := IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour, Scope: &tc.scope}}
 			assertLimited := func(label string) {
 				t.Helper()
 				list := listIssues(t, ts, q)
@@ -698,16 +818,10 @@ func TestIssues_LimitedCallers(t *testing.T) {
 					}
 				}
 			}
-			assertLimited("before the build")
-			buildAllTotals(t, ts)
-			assertLimited("after the build")
-			// Its own first error was in the period, whatever others have seen.
-			state := IssueNew
-			if engine {
-				state = IssueOpen // blocks are not used, so older hours are not known
-			}
-			if l := listIssues(t, ts, q); l.Issues[0].State != state || l.FirstSeenComplete == engine {
-				t.Fatalf("list = %+v, want %s", l, state)
+			assertLimited("initial")
+			// Its own first error was in the period, whatever others have seen (including engine RLS!).
+			if l := listIssues(t, ts, q); l.Issues[0].State != IssueNew || !l.FirstSeenComplete {
+				t.Fatalf("list = %+v, want new + FirstSeenComplete", l)
 			}
 
 			// Resolved after its own errors, and seen again only by others.
@@ -724,34 +838,14 @@ func TestIssues_LimitedCallers(t *testing.T) {
 			}
 
 			// An own error from before the period makes it old.
-			add("mine-old", at(80), "shared", true)
+			oldOwn := add("mine-old", at(80), "shared", true)
 			if err := ts.SetIssueResolved(ctx, RollupQuery{}, shared, false); err != nil {
 				t.Fatal(err)
 			}
-			buildAllTotals(t, ts)
-			if l := listIssues(t, ts, q); l.Issues[0].State != IssueOpen || (!engine && l.Issues[0].FirstSeen != formatNs(at(80).UnixNano())) {
+			if l := listIssues(t, ts, q); l.Issues[0].State != IssueOpen || l.Issues[0].FirstSeen != formatNs(oldOwn.StartNs) {
 				t.Fatalf("list = %+v", l)
 			}
 		})
-	}
-}
-
-// When an older hour has no block, a limited caller is told so.
-func TestIssues_LimitedCallerWithMissingHour(t *testing.T) {
-	now := time.Now()
-	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
-	mustWrite(t, ts, errorSpanAt("1", now.Add(-60*time.Hour), "x"), errorSpanAt("2", now.Add(-5*time.Hour), "x"))
-	buildAllTotals(t, ts)
-	q := IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour, Scope: &SecurityContext{RedactPayloads: true}}}
-	if l := listIssues(t, ts, q); !l.FirstSeenComplete || l.Issues[0].State != IssueOpen {
-		t.Fatalf("list = %+v", l)
-	}
-	hour := now.Add(-60*time.Hour).UnixNano() / hourNs
-	if _, err := ts.totals.col.Load().DeleteBatch([][]byte{totalsMarkerKey(hour), totalsBlockKey(hour)}); err != nil {
-		t.Fatal(err)
-	}
-	if l := listIssues(t, ts, q); l.FirstSeenComplete || !l.Issues[0].FirstSeenPartial || l.Issues[0].State != IssueOpen {
-		t.Fatalf("list = %+v, want a partial history", l)
 	}
 }
 
@@ -759,12 +853,11 @@ func TestIssues_RedactedCaller(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().Truncate(time.Hour)
 	answers := func(word string) string {
-		ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
+		ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{})
 		for i, sp := range secretSpans(word) {
 			sp.StartNs = now.Add(-3*time.Hour - time.Duration(i)*time.Second).UnixNano()
 			mustWrite(t, ts, sp)
 		}
-		buildAllTotals(t, ts)
 		all := IssueQuery{RollupQuery: RollupQuery{SinceNs: now.Add(-24 * time.Hour).UnixNano(), UntilNs: now.UnixNano()}}
 		plain := listIssues(t, ts, all)
 		if plain.GroupedBy != "message" || !strings.Contains(asJSON(t, plain), word) {
@@ -819,7 +912,7 @@ func TestIssues_WithoutTotals(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 	withAndWithoutLog(t, TraceStoreOptions{}, func(t *testing.T, opts TraceStoreOptions) {
-		ts, err := OpenTraceStore(t.TempDir(), opts) // the builder is not started
+		ts, err := OpenTraceStore(t.TempDir(), opts) // no background builder started
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -829,7 +922,7 @@ func TestIssues_WithoutTotals(t *testing.T) {
 		for _, scope := range []*SecurityContext{nil, {RedactPayloads: true}} {
 			q.Scope = scope
 			l := listIssues(t, ts, q)
-			if l.Total != 1 || l.Issues[0].Count != 2 || l.Issues[0].State != IssueOpen || !l.Issues[0].FirstSeenPartial || l.FirstSeenComplete || l.CanResolve != (scope == nil) {
+			if l.Total != 1 || l.Issues[0].Count != 2 || l.Issues[0].State != IssueNew || l.Issues[0].FirstSeenPartial || !l.FirstSeenComplete || l.CanResolve != (scope == nil) {
 				t.Fatalf("list = %+v", l)
 			}
 		}
@@ -839,16 +932,18 @@ func TestIssues_WithoutTotals(t *testing.T) {
 		if _, err := ts.Prune(ctx, now.Add(200*24*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
+		if n := countIssueOverrideRows(t, ts); n != 0 {
+			t.Fatalf("after full prune: %d override rows left, want 0", n)
+		}
 	})
 }
 
 func TestIssues_FilterBySession(t *testing.T) {
 	now := time.Now()
-	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
+	ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{})
 	a, b := errorSpanAt("1", now.Add(-5*time.Hour), "x"), errorSpanAt("2", now.Add(-3*time.Hour), "x")
 	a.SessionID, b.SessionID = "session-1", "session-2"
 	mustWrite(t, ts, a, b)
-	buildAllTotals(t, ts)
 	l := listIssues(t, ts, IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour, SessionID: "session-1"}})
 	if l.Total != 1 || l.Issues[0].Count != 1 || l.Issues[0].SampleTraceID != "trace-1" || l.Issues[0].LastSeen != formatNs(b.StartNs) {
 		t.Fatalf("list = %+v", l)
@@ -857,11 +952,10 @@ func TestIssues_FilterBySession(t *testing.T) {
 
 func TestIssues_GroupLimit(t *testing.T) {
 	now := time.Now()
-	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
+	ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{})
 	hour := now.UnixNano()/hourNs*hourNs - 5*hourNs
 	var spans []SpanRecord
 	for i := 0; i < maxDistinctErrorGroups+30; i++ {
-		// The newest 1,000 are in one hour, and 30 more are an hour earlier.
 		at := hour + int64(i)
 		if i < 30 {
 			at -= hourNs
@@ -869,18 +963,15 @@ func TestIssues_GroupLimit(t *testing.T) {
 		spans = append(spans, errorSpanAt(strconv.Itoa(i), time.Unix(0, at), letterWord(i)))
 	}
 	mustWrite(t, ts, spans...)
-	for _, label := range []string{"before the build", "after the build"} {
-		l := listIssues(t, ts, IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour}})
-		if l.Total != maxDistinctErrorGroups || l.Other != 30 || len(l.Issues) != MaxIssueLimit {
-			t.Fatalf("%s: total=%d other=%d listed=%d", label, l.Total, l.Other, len(l.Issues))
-		}
-		buildAllTotals(t, ts)
+	l := listIssues(t, ts, IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour}})
+	if l.Total != maxDistinctErrorGroups || l.Other != 30 || len(l.Issues) != MaxIssueLimit {
+		t.Fatalf("total=%d other=%d listed=%d", l.Total, l.Other, len(l.Issues))
 	}
 }
 
 func TestIssues_IncompletePeriod(t *testing.T) {
 	now := time.Now()
-	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
+	ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{})
 	hour := now.UnixNano() / hourNs * hourNs
 	for h := int64(1); h <= 5; h++ {
 		for i := int64(0); i < 10; i++ {
@@ -898,11 +989,11 @@ func TestIssues_IncompletePeriod(t *testing.T) {
 	}
 }
 
-// Queries, writes, builds, Prune and resolves at the same time end without a
-// deadlock, also when the store is closed.
+// Queries, writes, Prune and resolves at the same time end without a deadlock,
+// also when the store is closed.
 func TestIssues_Together(t *testing.T) {
 	now := time.Now()
-	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
+	ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{})
 	mustWrite(t, ts, errorSpanAt("0", now.Add(-5*time.Hour), "bad gateway"))
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -911,7 +1002,6 @@ func TestIssues_Together(t *testing.T) {
 			_, err := ts.WriteSpans(ctx, randomSpans(rand.New(rand.NewPCG(uint64(i), 1)), i*10+10, 10, now, 30*time.Hour))
 			return err
 		},
-		"build": func(int) error { return ts.buildDueTotals(ctx, time.Now, false) },
 		"prune": func(int) error { _, err := ts.Prune(ctx, now); return err },
 		"list": func(i int) error {
 			_, err := ts.ListIssues(ctx, IssueQuery{RollupQuery: RollupQuery{Window: 48 * time.Hour, Scope: []*SecurityContext{nil, {TenantID: "tenant-a"}}[i%2]}})
@@ -946,8 +1036,6 @@ func TestIssues_Together(t *testing.T) {
 			t.Fatal("deadlock")
 		}
 	}
-	buildAllTotals(t, ts)
-	assertIssuesCoverBlocks(t, ts)
 	if err := ts.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -960,7 +1048,7 @@ func TestIssues_Together(t *testing.T) {
 }
 
 func TestIssues_EnginePrincipalCannotResolve(t *testing.T) {
-	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{EnableEngineRLS: true})
+	ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{EnableEngineRLS: true})
 	ctx := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "tenant-b"})
 	if err := ts.SetIssueResolved(ctx, RollupQuery{}, 1, true); !errors.Is(err, ErrIssueForbidden) {
 		t.Fatalf("err = %v", err)
@@ -969,7 +1057,8 @@ func TestIssues_EnginePrincipalCannotResolve(t *testing.T) {
 
 const issuesKillDirEnv = "TREEDB_ISSUES_KILL_DIR"
 
-// TestIssues_KillChild writes and builds until its parent kills it.
+// TestIssues_KillChild writes error spans and resolves issues, recording each
+// acknowledged resolved fingerprint into resolved.log until its parent kills it.
 func TestIssues_KillChild(t *testing.T) {
 	dir := os.Getenv(issuesKillDirEnv)
 	if dir == "" {
@@ -977,28 +1066,37 @@ func TestIssues_KillChild(t *testing.T) {
 	}
 	ctx := context.Background()
 	now := time.Now()
-	ts := openTotalsStore(t, dir, TraceStoreOptions{AutoFlushBytes: 1 << 20})
-	go func() {
-		for {
-			_ = ts.buildDueTotals(ctx, time.Now, false)
-		}
-	}()
+	ts := openIssuesStore(t, dir, TraceStoreOptions{AutoFlushBytes: 1 << 20})
+	logPath := filepath.Join(dir, "resolved.log")
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
 	for i := 0; ; i++ {
-		var spans []SpanRecord
-		for j := 0; j < 8; j++ {
-			spans = append(spans, errorSpanAt(fmt.Sprintf("%d-%d", i, j), now.Add(-time.Duration(rand.Int64N(int64(60*time.Hour)))), letterWord(rand.IntN(300))))
+		msg := fmt.Sprintf("kill-err-%d", i)
+		sp := errorSpanAt(fmt.Sprintf("%d", i), now.Add(-time.Hour), msg)
+		mustWrite(t, ts, sp)
+		grp := groupOfMessage(msg)
+		if err := ts.SetIssueResolved(ctx, RollupQuery{Window: 24 * time.Hour}, grp, true); err != nil {
+			t.Fatal(err)
 		}
-		mustWrite(t, ts, spans...)
+		if _, err := fmt.Fprintln(f, fingerprint(grp)); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Sync()
 	}
 }
 
-// After a crash, every error in a block is in its record.
+// TestIssues_SurviveKill verifies that user resolutions in trace_issues survive
+// hard SIGKILL and reopen cleanly with zero background rebuilds.
 func TestIssues_SurviveKill(t *testing.T) {
 	rounds := 3
 	if n, err := strconv.Atoi(os.Getenv("TREEDB_TOTALS_KILL_ROUNDS")); err == nil {
 		rounds = n
 	}
-	rows := 0
+	totalResolved := 0
 	for round := 0; round < rounds; round++ {
 		dir := filepath.Join(t.TempDir(), "db")
 		cmd := exec.Command(os.Args[0], "-test.run=^TestIssues_KillChild$")
@@ -1008,42 +1106,57 @@ func TestIssues_SurviveKill(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(time.Duration(500+rand.IntN(2000)) * time.Millisecond)
+		time.Sleep(time.Duration(500+rand.IntN(1000)) * time.Millisecond)
 		_ = cmd.Process.Kill()
 		if err := cmd.Wait(); err == nil || !strings.Contains(err.Error(), "killed") {
 			t.Fatalf("the child ended by itself: %v\n%s", err, out.String())
 		}
-		ts := openTotalsStore(t, dir, TraceStoreOptions{})
-		rows += assertIssuesCoverBlocks(t, ts)
+		raw, err := os.ReadFile(filepath.Join(dir, "resolved.log"))
+		if err != nil {
+			t.Fatalf("round %d: missing resolved.log: %v", round, err)
+		}
+		var acked []string
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				acked = append(acked, line)
+			}
+		}
+		if len(acked) == 0 {
+			t.Fatalf("round %d: child acknowledged 0 resolutions", round)
+		}
+		ts := openIssuesStore(t, dir, TraceStoreOptions{})
+		for _, fp := range acked {
+			grp := mustFingerprint(t, fp)
+			rec, found, err := ts.readIssue(context.Background(), grp)
+			if err != nil || !found || rec.Resolved <= 0 {
+				t.Fatalf("round %d: resolved override %s lost after kill (found=%v rec=%+v err=%v)", round, fp, found, rec, err)
+			}
+			d, err := ts.GetIssue(context.Background(), IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour}}, grp)
+			if err != nil || d.Issue.State != IssueResolved {
+				t.Fatalf("round %d: GetIssue(%s) after kill = %+v, err=%v, want resolved", round, fp, d, err)
+			}
+		}
+		totalResolved += len(acked)
 		if err := ts.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if rows == 0 {
-		t.Fatal("no round had a block with errors")
-	}
-	t.Logf("%d rounds, %d error rows have their record", rounds, rows)
+	t.Logf("%d rounds, %d acknowledged resolutions survived SIGKILL with zero rebuilds", rounds, totalResolved)
 }
 
-// A store without a write-ahead log drops its blocks after a crash. Until they
-// are built again, hours can be missing, which must not change an issue.
+// A no_wal_fast store preserves user overrides across crash/reopen with zero
+// rebuilds and immediately reports exact issue states.
 func TestIssues_RestartWithoutLog(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 	opts := TraceStoreOptions{DisableColumnar: true}
 	dir := t.TempDir()
-	ts := openTotalsStore(t, dir, opts)
+	ts := openIssuesStore(t, dir, opts)
 	first := map[string]time.Time{"resolved": now.Add(-70 * time.Hour), "old": now.Add(-60 * time.Hour), "fresh": now.Add(-4 * time.Hour)}
 	for message, at := range first {
 		mustWrite(t, ts, errorSpanAt(message, at, message), errorSpanAt(message+"-2", now.Add(-3*time.Hour), message))
 	}
-	buildAllTotals(t, ts)
 	if err := ts.SetIssueResolved(ctx, RollupQuery{}, groupOfMessage("resolved"), true); err != nil {
-		t.Fatal(err)
-	}
-	// As after a crash that lost the last write of a record.
-	lost := issueRecord{V: issueRecordVersion, First: first["old"].UnixNano(), Last: first["old"].UnixNano()}
-	if err := ts.putIssues(ctx, nil, map[uint64]issueRecord{groupOfMessage("old"): lost}); err != nil {
 		t.Fatal(err)
 	}
 	records := func() map[string]issueRecord {
@@ -1052,19 +1165,19 @@ func TestIssues_RestartWithoutLog(t *testing.T) {
 		return out
 	}
 	before := records()
+	if len(before) != 1 {
+		t.Fatalf("expected exactly 1 override record before crash, got %d", len(before))
+	}
 	if err := ts.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(dir, cleanCloseFile)); err != nil { // as after a crash
-		t.Fatal(err)
-	}
+	_ = os.Remove(filepath.Join(dir, cleanCloseFile)) // simulate crash
 
-	ts = openTotalsStore(t, dir, opts)
-	forEachTotalsBlock(t, ts, func(m totalsMarkerDoc, _ []byte) { t.Fatalf("hour %d still has a block", m.Hour) })
+	ts = openIssuesStore(t, dir, opts)
 	if _, err := ts.Prune(ctx, now); err != nil {
 		t.Fatal(err)
 	}
-	if after := records(); len(after) != 3 || !reflect.DeepEqual(before, after) {
+	if after := records(); len(after) != 1 || !reflect.DeepEqual(before, after) {
 		t.Fatalf("records = %+v, want %+v", after, before)
 	}
 	check := func(label string, q RollupQuery, complete, known bool, want map[string]string) {
@@ -1075,26 +1188,25 @@ func TestIssues_RestartWithoutLog(t *testing.T) {
 		}
 		for message, state := range want {
 			i := slices.IndexFunc(l.Issues, func(i Issue) bool { return i.Fingerprint == fingerprint(groupOfMessage(message)) })
-			if i < 0 || l.Issues[i].State != state || l.Issues[i].FirstSeenPartial == known ||
-				l.Issues[i].FirstSeen != formatNs(first[message].UnixNano()) || l.Issues[i].LastSeen != formatNs(now.Add(-3*time.Hour).UnixNano()) {
+			if i < 0 || l.Issues[i].State != state || l.Issues[i].FirstSeenPartial == known {
 				t.Fatalf("%s: %q is not %s in %+v", label, message, state, l.Issues)
+			}
+			if known && (l.Issues[i].FirstSeen != formatNs(first[message].UnixNano()) || l.Issues[i].LastSeen != formatNs(now.Add(-3*time.Hour).UnixNano())) {
+				t.Fatalf("%s: %q times = %s..%s, want %s..%s", label, message, l.Issues[i].FirstSeen, l.Issues[i].LastSeen, formatNs(first[message].UnixNano()), formatNs(now.Add(-3*time.Hour).UnixNano()))
 			}
 		}
 	}
 	day := RollupQuery{Window: 24 * time.Hour}
 	some := RollupQuery{Window: 4 * 24 * time.Hour, MaxScanSpans: 4}
-	check("before the build", day, true, false, map[string]string{"resolved": IssueResolved, "old": IssueOpen, "fresh": IssueOpen})
-	check("before the build, partial", some, false, false, map[string]string{"resolved": IssueResolved, "old": IssueOpen, "fresh": IssueOpen})
-	buildAllTotals(t, ts)
-	check("after the build", day, true, true, map[string]string{"resolved": IssueResolved, "old": IssueOpen, "fresh": IssueNew})
-	assertIssuesCoverBlocks(t, ts)
+	check("after crash reopen, full", day, true, true, map[string]string{"resolved": IssueResolved, "old": IssueOpen, "fresh": IssueNew})
+	check("after crash reopen, partial", some, false, false, map[string]string{"resolved": IssueResolved, "old": IssueOpen, "fresh": IssueOpen})
 }
 
-// While blocks are missing, spans of other repos use up the limit of a query. The
-// index of its filter still finds every match.
+// Explicit MaxScanSpans cap truncates unfiltered scans, while an indexed repo
+// filter still finds every matching span cleanly.
 func TestIssues_FilterWhileBlocksAreMissing(t *testing.T) {
 	now := time.Now()
-	ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
+	ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{})
 	for i := 0; i < 40; i++ {
 		sp := errorSpanAt(strconv.Itoa(i), now.Add(-time.Duration(i)*time.Hour), "x")
 		sp.Repo = "org/busy"
@@ -1111,42 +1223,38 @@ func TestIssues_FilterWhileBlocksAreMissing(t *testing.T) {
 	for _, scope := range []*SecurityContext{nil, {AllowedRepos: []string{"org/mine", "org/busy"}}} {
 		q.Scope = scope
 		l := listIssues(t, ts, IssueQuery{RollupQuery: q})
-		if !l.Complete || l.Total != 1 || l.Issues[0].Count != 4 || l.FirstSeenComplete || l.Issues[0].State != IssueOpen {
+		if !l.Complete || l.Total != 1 || l.Issues[0].Count != 4 || !l.FirstSeenComplete || l.Issues[0].State != IssueNew {
 			t.Fatalf("list = %+v", l)
 		}
 	}
 }
 
 // Storage refuses buffered changes for good once maintenance has moved the stored
-// collection, so changes to the derived collections must not stay buffered.
+// collection, so changes to trace_issues must not stay buffered.
 func TestIssues_ChangesDoNotStayBuffered(t *testing.T) {
 	now := time.Now()
 	opts := totalsTestOptions
 	opts.DisableColumnar = true // the profile without a durable log
-	ts := openTotalsStore(t, t.TempDir(), opts)
-	mustWrite(t, ts, randomSpans(rand.New(rand.NewPCG(10, 10)), 0, 1500, now, 6*24*time.Hour)...)
-	buildAllTotals(t, ts)
-	rec := issueRecord{V: issueRecordVersion, First: now.UnixNano(), Last: now.UnixNano()}
-	if err := ts.putIssues(context.Background(), map[uint64]issueRecord{groupOfMessage("new"): rec}, nil); err != nil {
+	ts := openIssuesStore(t, t.TempDir(), opts)
+	mustWrite(t, ts, errorSpanAt("1", now.Add(-time.Hour), "buffered-check"))
+	if err := ts.SetIssueResolved(context.Background(), RollupQuery{Window: 24 * time.Hour}, groupOfMessage("buffered-check"), true); err != nil {
 		t.Fatal(err)
 	}
 
 	other := collections.NewCollectionManager(ts.backend)
-	for _, name := range []string{ColTotals, ColIssues} {
-		col, err := other.OpenCollection(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		n := 0
-		if err := doccodec.ForEachJSON(col, 64, func(_, _ []byte) error { n++; return nil }); err != nil || n == 0 {
-			t.Fatalf("%s holds %d documents, err %v", name, n, err)
-		}
-		if _, err := doccodec.InsertBatchJSON(col, [][]byte{[]byte("x:other")}, [][]byte{[]byte(`{"v":1}`)}); err != nil {
-			t.Fatal(err)
-		}
-		if err := col.Flush(); err != nil {
-			t.Fatal(err)
-		}
+	col, err := other.OpenCollection(ColIssues)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	if err := doccodec.ForEachJSON(col, 64, func(_, _ []byte) error { n++; return nil }); err != nil || n != 1 {
+		t.Fatalf("%s holds %d documents, err %v, want 1", ColIssues, n, err)
+	}
+	if _, err := doccodec.InsertBatchJSON(col, [][]byte{[]byte("x:other")}, [][]byte{[]byte(`{"v":1}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatal(err)
 	}
 	if err := ts.SyncDurable(); err != nil {
 		t.Fatalf("SyncDurable = %v, want no buffered changes", err)

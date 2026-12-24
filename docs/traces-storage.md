@@ -116,15 +116,17 @@ Each point has the start of its step `t`, `spans`, `traces`, `error_spans`, the 
 
 ## Errors as issues (`trace_issues`)
 
-An issue is one error group: errors of the same kind that share a fingerprint. Its counts, trend, error types, agents, repos and clients come from the hourly totals and the spans that no block counts yet, like rollups. The access rules are checked on every row before it is added.
+An issue is one error group: errors of the same kind that share a fingerprint. `ListIssues` and `GetIssue` compute live error counts, trends, error types, agents, repos, clients, and exact all-time `first_seen` directly from the `spans` collection using a **2-pass native columnar query** (`ScanProjectedColumnsParallel` with `EnforceRLS: true`, falling back to row scan only when columnar sidecars are disabled, `Scope.ACLGroups` requires array matching, or an explicit `MaxScanSpans` cap is requested) with **zero dependency on `trace_totals`**:
 
-**Collection:** `template-v1`, no secondary indexes, one document per fingerprint: `v`, `first_seen`, `last_seen` and `resolved_at` in nanoseconds (0 when it is not resolved). It holds no message text and no names.
+- **Pass 1 (Window aggregation):** Scans `spans` in `[since, until]` with query and scope filters, prefiltering non-error granules via `status` / `error_type` and grouping by the projected `error_group` column (or strictly by `error_type` when `Scope.RedactPayloads == true`, ignoring `error_group`; encrypted spans group by `"enc:" + error_type`; pre-evolution legacy spans with empty `error_group` fall back cleanly).
+- **Pass 2 (Bounded all-time `first_seen` & scoped `last_seen`):** For only the bounded surviving candidate groups (`<= 1,000`, or the single target group in `GetIssue`), scans retained history visible to the caller's `Scope` (`start_ns < since` + `error_group IN (...)` when unfiltered up to `now`, or scoped all-time when a query filter or historical `until` is active) to compute exact `min(start_ns)` and `max(start_ns)` per group. Any group with a prior span before `since` is `open`; any group with zero prior spans is `new` (`first_seen_complete: true`).
+- **Sample fetching (`DocFetches <= Limit`):** `ListIssues` sorts and slices to the requested page before fetching at most one sample `error_message` document per returned page item (and zero documents when `Scope.RedactPayloads == true` or for empty-message groups). `GetIssue` fetches at most 5 distinct-trace samples directly by `(trace_id, span_id)`.
 
-**Rule:** before the builder stores a block, it widens `first_seen` and `last_seen` of the groups in that hour. The two times never get narrower. It writes at most 128 records at a time under the write lock, and stops when a counted span was changed or deleted meanwhile.
+**Collection (`trace_issues` — user overrides only):** `template-v1`, no secondary indexes, persisting **only** explicit user-mutated override records written by `SetIssueResolved` (`resolve` / `reopen`), keyed by fingerprint: `v`, `last_seen`, `resolved_at`, `reopened_at`, and optional `note` / `actor`. It holds no error message text and no names. Normal `WriteSpans` ingestion performs **zero** writes to `trace_issues`.
 
-**How long a record lives:** `Prune` deletes a record when its `last_seen` is older than the metadata TTL, in the same step that deletes such spans. This includes resolved ones. If the error comes back after that, it is new again. Without a metadata TTL no record is deleted.
+**How long an override lives:** `Prune` deletes an override record once its recorded `last_seen` is older than `MetadataTTL` and no live error span of that group remains at or after the cutoff (and always deletes damaged records). If the error returns after all its spans and its override were pruned, it is `new` again. Without a `MetadataTTL` no override record is deleted.
 
-**Without a durable log** (`no_wal_fast`), a crash can lose the newest writes: a time can then be too old until its hour is counted again, and somebody may have to resolve an error once more. The collection stays when such a store opens. Only `trace_totals` is dropped and filled again. Until then no issue is called `new`, and `complete` is false when not every hour could be counted.
+**Crash recovery & `no_wal_fast`:** `trace_issues` is never dropped on reopen and requires zero background rebuilds; user resolutions survive crash/reopen directly on disk.
 
 **States:**
 
@@ -135,7 +137,7 @@ An issue is one error group: errors of the same kind that share a fingerprint. I
 | `resolved` | no error started after it was resolved |
 | `returned` | an error started after it was resolved |
 
-The state is computed for each request. No job reopens an issue. A span that arrives late but started before the resolved time does not reopen it.
+The state is computed live for each request by joining Pass 1/Pass 2 bounds against the tiny `trace_issues` override map in memory. No background job reopens an issue. A span that arrives late but started before `resolved_at` does not reopen it.
 
 **`GET /api/issues`** takes the filters and periods of rollups, and:
 
@@ -149,14 +151,12 @@ It lists the groups that have an error in the period, largest first: `count`, `f
 
 **What is left out:**
 
-- `covered_from`, `covered_to` and `complete` mean the same as in rollups, and a filter uses its index in the same way.
-- `other` counts the errors past 1,000 groups per hour, or per request. They are in no issue, so counts can be too low when it is not 0.
-- `first_seen_partial` on an issue means that older errors were not all checked. Such an issue is `open` and not `new`. This is so until the builder has gone through all hours once after a start. `first_seen_complete` is false when an issue has it.
-- `last_seen` can be later than the end of the asked period, because it comes from the record.
+- `covered_from`, `covered_to` and `complete` report whether the full requested period was scanned (an explicit caller `MaxScanSpans` cap can truncate and set `complete: false`, `first_seen_complete: false`).
+- `other` counts the errors past 1,000 distinct groups per request. They are in no issue, so counts can be too low when it is not 0.
+- `first_seen_partial` on an issue means older history could not be verified (e.g., an explicit `MaxScanSpans` cap truncated the scan, or the group's override record is damaged). Such an issue is `open` and not `new`. `first_seen_complete` is false when any issue has it.
+- `last_seen` can be later than `until` when querying a historical period or filtered subset, because `first_seen` and `last_seen` span all retained errors visible to the caller's `Scope`.
 
-**Limited callers** (tenant, access groups, repos or engine RLS) get `first_seen` and `last_seen` only from rows they may see, never from the record. `last_seen` then ends with the period. They see whether an issue is resolved, but `can_resolve` is false and `POST` returns 403. An issue they may not see returns the same 404 as one that does not exist. **Callers with redacted payloads** get one group per error type (`grouped_by` is `error_type`) without a message or a resolved state, and cannot resolve.
-
-**Going back to a version without this collection:** keep `trace_issues`, or it is no longer known what was resolved. When `trace_totals` is built again, the records get the times of the errors that the older version stored, and the next `Prune` deletes the expired ones.
+**Limited callers** (tenant, access groups, repos or engine RLS) get `first_seen` and `last_seen` strictly from spans their `Scope` may read. They see whether an issue is resolved (against their own scoped `last_seen`), `can_resolve` is false, and `POST` returns 403. An issue they may not see returns the same 404 as one that does not exist. **Callers with redacted payloads** ignore `error_group`, get one group per `error_type` (`grouped_by` is `error_type`) with zero sample messages and no resolved state, and cannot resolve.
 
 ## Trace summaries (`trace_summaries`)
 
