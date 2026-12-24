@@ -3,6 +3,7 @@ package doccodec_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	treedb "treedb.dev"
@@ -307,5 +308,113 @@ func TestScanChunkChildIDsByPrefix_SkipsKeysBeforeHash(t *testing.T) {
 	afterChildren, err := doccodec.ChunkChildren(col, []byte("p1"))
 	if err != nil || len(afterChildren) != 0 {
 		t.Fatalf("ChunkChildren after delete: len=%d err=%v", len(afterChildren), err)
+	}
+}
+
+func TestUpdateBatchJSONContext_RLSAtomicBatch(t *testing.T) {
+	for _, format := range []collections.DocumentFormat{
+		collections.DocumentFormatJSON,
+		collections.DocumentFormatTemplateV1,
+	} {
+		t.Run(string(format), func(t *testing.T) {
+			opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, t.TempDir())
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			opts.BackgroundIndexVacuumInterval = -1
+			opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+
+			backend, closeDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+			if err != nil {
+				t.Fatalf("open backend: %v", err)
+			}
+			defer closeDB()
+
+			mgr := collections.NewCollectionManager(backend)
+			defer mgr.Close()
+
+			meta := &collections.CollectionMeta{
+				Name:    "rls_batch_" + string(format),
+				Options: collections.CollectionOptions{DocumentFormat: format},
+			}
+			if _, err := mgr.CreateCollection(meta); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection(meta.Name)
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			ids := [][]byte{[]byte("a1"), []byte("a2"), []byte("b1")}
+			docs := [][]byte{
+				[]byte(`{"id":"a1","tenant_id":"tenant-a","v":"1"}`),
+				[]byte(`{"id":"a2","tenant_id":"tenant-a","v":"1"}`),
+				[]byte(`{"id":"b1","tenant_id":"tenant-b","v":"1"}`),
+			}
+			if _, err := doccodec.InsertBatchJSON(col, ids, docs); err != nil {
+				t.Fatalf("InsertBatchJSON: %v", err)
+			}
+			col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+			ctxBypass := collections.WithPrincipal(context.Background(), collections.Principal{AllowBypass: true})
+			ctxA := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "tenant-a"})
+
+			// Bypass updates multiple documents atomically in a single UpdateBatchContext call.
+			if err := doccodec.UpdateBatchJSONContext(ctxBypass, col,
+				[][]byte{[]byte("a1"), []byte("a2")},
+				[][]byte{
+					[]byte(`{"id":"a1","tenant_id":"tenant-a","v":"2"}`),
+					[]byte(`{"id":"a2","tenant_id":"tenant-a","v":"2"}`),
+				},
+			); err != nil {
+				t.Fatalf("UpdateBatchJSONContext(bypass): %v", err)
+			}
+			if stats := col.LastUpdateStats(); stats.Matched != 2 || stats.Modified != 2 {
+				t.Fatalf("expected single atomic batch of 2 updates, got stats=%+v", stats)
+			}
+
+			// Tenant-scoped caller updates its own rows and skips hidden b1 without modifying it.
+			// Place hidden b1 and a missing ID BEFORE a1 with a brand-new JSON shape so
+			// TemplateV1 verifies each replacement carries its own template definition.
+			if err := doccodec.UpdateBatchJSONContext(ctxA, col,
+				[][]byte{[]byte("missing"), []byte("b1"), []byte("a1")},
+				[][]byte{
+					[]byte(`{"id":"missing","tenant_id":"tenant-a","brand_new_shape":"x","v":"3"}`),
+					[]byte(`{"id":"b1","tenant_id":"tenant-a","brand_new_shape":"hijack","v":"hijack"}`),
+					[]byte(`{"id":"a1","tenant_id":"tenant-a","brand_new_shape":"ok","v":"3"}`),
+				},
+			); err != nil {
+				t.Fatalf("UpdateBatchJSONContext(tenant-a): %v", err)
+			}
+			if stats := col.LastUpdateStats(); stats.Matched != 1 || stats.Modified != 1 {
+				t.Fatalf("expected tenant-a matched=1 modified=1, got stats=%+v", stats)
+			}
+			rawB1, err := doccodec.GetJSONContext(ctxBypass, col, []byte("b1"))
+			if err != nil {
+				t.Fatalf("GetJSONContext(b1): %v", err)
+			}
+			var obj map[string]any
+			if err := json.Unmarshal(rawB1, &obj); err != nil || obj["v"] != "1" {
+				t.Fatalf("hidden tenant-b row mutated: %q err=%v", string(rawB1), err)
+			}
+
+			// Canceled contexts must fail without mutating rows on both RLS-bypass
+			// and non-RLS paths.
+			canceledBypass, cancelBypass := context.WithCancel(ctxBypass)
+			cancelBypass()
+			if err := doccodec.UpdateBatchJSONContext(canceledBypass, col,
+				[][]byte{[]byte("a1")},
+				[][]byte{[]byte(`{"id":"a1","tenant_id":"tenant-a","v":"canceled"}`)},
+			); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled on RLS bypass path, got %v", err)
+			}
+			col.SetRLSPolicy(collections.RLSPolicy{})
+			canceledNoRLS, cancelNoRLS := context.WithCancel(context.Background())
+			cancelNoRLS()
+			if err := doccodec.UpdateBatchJSONContext(canceledNoRLS, col,
+				[][]byte{[]byte("a1")},
+				[][]byte{[]byte(`{"id":"a1","tenant_id":"tenant-a","v":"canceled-norls"}`)},
+			); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled on non-RLS path, got %v", err)
+			}
+		})
 	}
 }
