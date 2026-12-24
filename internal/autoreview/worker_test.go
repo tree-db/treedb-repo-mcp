@@ -3393,7 +3393,7 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 				Mode:       config.AutoReviewModeShadow,
 				Error:      "transient runner error",
 				RetryCount: 1,
-				RetryAfter: now.Add(-time.Second).Unix(),
+				RetryAfter: now.Add(time.Duration(2+i) * time.Second).Unix(),
 			}); mErr != nil {
 				t.Fatalf("MarkResult PR %d: %v", prNum, mErr)
 			}
@@ -3443,10 +3443,14 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 		mgr.Start(ctx)
 		defer mgr.Close()
 
-		<-hookEntered
-		// Wait until PR 1211's 0ms timer fires while the outer refill still holds
+		select {
+		case <-hookEntered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for retryRefillAfterScheduleHook(1)")
+		}
+		// Wait until PR 1211's timer fires while the outer refill still holds
 		// retryRefilling=true, deleting its timer entry and setting retryRefillRequested=true.
-		interleaveDL := time.Now().Add(5 * time.Second)
+		interleaveDL := time.Now().Add(8 * time.Second)
 		for {
 			mgr.mu.Lock()
 			refilling := mgr.retryRefilling
