@@ -70,6 +70,10 @@ func TestDecidePDFRead(t *testing.T) {
 	if n := storedOCRReadPages(old, 200); n != 200 {
 		t.Errorf("record from before the field: %d pages, want the limit", n)
 	}
+	all := RepoFileMeta{ExtractionQuality: "liteparse_ocr", ExtractorVersion: "liteparse-v2+ocr:all:s1", PageCount: 50}
+	if n := storedOCRReadPages(all, 200); n != 50 {
+		t.Errorf("older record with OCR of all pages: %d pages, want 50", n)
+	}
 	if n := storedOCRReadPages(RepoFileMeta{ExtractionQuality: "liteparse", ComplexPageCount: 300}, 200); n != 0 {
 		t.Errorf("record without OCR: %d pages, want 0", n)
 	}

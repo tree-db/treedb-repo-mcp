@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
@@ -222,7 +223,7 @@ func TestPDFSelectiveOCRUnchangedSyncSkipsAndRetentionGuardPreservesChunks(t *te
 	if err != nil || !ok || ssB.HeadSHA != commitB {
 		t.Fatalf("sync_state HeadSHA = %+v, want %s", ssB, commitB)
 	}
-	if at, err := ingest.NextPDFRetry(gitStore); err != nil || at != sB.NextRetryAt {
+	if at, err := ingest.NextPDFRetry(gitStore, time.Time{}); err != nil || at != sB.NextRetryAt {
 		t.Fatalf("stored retry = %d, %v; want %d", at, err, sB.NextRetryAt)
 	}
 }

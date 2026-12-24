@@ -82,7 +82,7 @@ func (f *pdfFolder) sync(step string, wantReads int64) ingest.RepoSyncStats {
 	if got := f.ext.calls.Load() - before; got != wantReads {
 		f.t.Fatalf("%s: %d files extracted, want %d (%+v)", step, got, wantReads, stats)
 	}
-	if next, err := ingest.NextPDFRetry(f.st); err != nil || next != stats.NextRetryAt {
+	if next, err := ingest.NextPDFRetry(f.st, f.now); err != nil || next != stats.NextRetryAt {
 		f.t.Fatalf("%s: stored retry %d, %v; reported %d", step, next, err, stats.NextRetryAt)
 	}
 	return stats
@@ -418,6 +418,37 @@ func TestPDFChangedWhileExtractorMissing(t *testing.T) {
 	}
 	f.wantFound("extractor back", "wordnew", true)
 	f.wantFound("extractor back", "wordold", false)
+
+	// Changed and changed back: the stored text is current, nothing waits.
+	f = newPDFFolder(t, nil)
+	f.write("a.pdf", "a", pdfText("wordold", 5, 0))
+	f.sync("first", 1)
+	missing := func() (*extract.ExtractedDoc, error) { return nil, extract.ErrExtractorUnavailable }
+	f.write("a.pdf", "b", missing)
+	f.sync("changed", 1)
+	f.write("a.pdf", "a", missing)
+	if s := f.sync("changed back", 1); s.FilesDeferred != 0 || s.NextRetryAt != 0 || s.IncompleteError() != nil || ingest.IncompletePDFs(f.st) != nil {
+		t.Fatalf("changed back: %+v", s)
+	}
+	f.sync("changed back, again", 0)
+	f.wantFound("changed back", "wordold", true)
+}
+
+// TestPDFOverdueFileDoesNotDelayOthers: a file that stays overdue is tried again
+// later, the others at their own time.
+func TestPDFOverdueFileDoesNotDelayOthers(t *testing.T) {
+	f := newPDFFolder(t, nil)
+	f.write("a.pdf", "a", pdfText("worda", 5, 1))
+	f.sync("first", 1)
+	f.now = f.now.Add(5 * time.Minute)
+	f.write("b.pdf", "b", pdfText("wordb", 5, 1))
+	f.sync("second file", 1)
+	f.now = f.now.Add(5 * time.Minute)
+	f.read["a"] = func() (*extract.ExtractedDoc, error) { return nil, extract.ErrExtractorUnavailable }
+	f.wantRetryIn("a overdue, b due soon", f.sync("a overdue", 1), 5*time.Minute)
+	f.read["b"] = pdfText("wordb", 6, 0)
+	f.now = f.now.Add(5 * time.Minute)
+	f.wantRetryIn("only a, overdue", f.sync("b complete", 2), time.Hour)
 }
 
 // TestPDFReadingSwitchedOff: what waits for a retry does not block the store when

@@ -69,7 +69,7 @@ func (d *Daemon) wakeDocRetry() {
 func (d *Daemon) runDocRetryLoop(ctx context.Context) {
 	if st := d.Store(); st != nil && d.cfg.EffectiveIndexPDFs() {
 		// A restart without a sync must not forget what was scheduled.
-		if at, err := ingest.NextPDFRetry(st); err != nil {
+		if at, err := ingest.NextPDFRetry(st, time.Time{}); err != nil {
 			d.logf("[daemon] read scheduled PDF retries: %v", err)
 		} else {
 			d.notePartialSync(at)

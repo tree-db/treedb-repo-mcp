@@ -523,7 +523,7 @@ func runSelectiveOCR(
 	}
 
 	n := len(targetPageNums)
-	first := opts.OCRAttempt * n / 4 % n
+	first := ocrFirstPage(n, opts.OCRAttempt)
 	targetIndices = slices.Concat(targetIndices[first:], targetIndices[:first])
 	targetPageNums = slices.Concat(targetPageNums[first:], targetPageNums[:first])
 
@@ -578,6 +578,20 @@ var (
 	ocrRenderTimeout = defaultScreenshotTimeout
 )
 
+// ocrRenderStep is how far apart single pages are rendered after a timeout.
+const ocrRenderStep = 8
+
+// ocrFirstPage returns where an attempt starts among n pages. A quarter of the
+// document that is a multiple of ocrRenderStep would make every attempt begin
+// with the same pages.
+func ocrFirstPage(n, attempt int) int {
+	first := attempt * n / 4
+	if n/4%ocrRenderStep == 0 {
+		first += attempt
+	}
+	return first % n
+}
+
 // renderPagesForOCR renders a batch of pages. If pages are missing afterwards,
 // one of them may be the reason, so the missing ones are rendered again in two
 // halves, and so on, wider ranges first. After a timeout, which also hits many
@@ -612,9 +626,8 @@ func renderPagesForOCR(ctx context.Context, litBin, pdfPath string, batchPages [
 			continue
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			const step = 8
-			for first := range min(step, len(missing)) {
-				for i := first; i < len(missing); i += step {
+			for first := range min(ocrRenderStep, len(missing)) {
+				for i := first; i < len(missing); i += ocrRenderStep {
 					queue = append(queue, missing[i:i+1])
 				}
 			}

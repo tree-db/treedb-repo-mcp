@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
@@ -78,6 +79,9 @@ func storedOCRReadPages(prev RepoFileMeta, maxPages int) int {
 	if prev.OCRReadPages > 0 || prev.ExtractionQuality != "liteparse_ocr" {
 		return prev.OCRReadPages
 	}
+	if strings.Contains(prev.ExtractorVersion, "+ocr:all:") {
+		return min(prev.PageCount, maxPages) // read every page, not only complex ones
+	}
 	return min(prev.ComplexPageCount, maxPages)
 }
 
@@ -144,25 +148,33 @@ func copyPDFRetry(meta *RepoFileMeta, rec RepoFileMeta) {
 	meta.RetryKey, meta.RetryAttempts, meta.RetryAt, meta.RetryDeferred = rec.RetryKey, rec.RetryAttempts, rec.RetryAt, rec.RetryDeferred
 }
 
-// nextRetryAt returns the earliest scheduled retry (Unix seconds), or 0.
-func nextRetryAt(metas map[string]RepoFileMeta) int64 {
+// nextRetryAt returns the earliest scheduled retry (Unix seconds), or 0. A file
+// that is still overdue after a sync at now could not be read for another reason.
+// It counts as due later, so that it neither repeats the sync at once nor delays
+// the other files.
+func nextRetryAt(metas map[string]RepoFileMeta, now time.Time) int64 {
 	var next int64
 	for _, m := range metas {
-		if m.RetryAt > 0 && (next == 0 || m.RetryAt < next) {
-			next = m.RetryAt
+		at := m.RetryAt
+		if at > 0 && at <= now.Unix() {
+			at = now.Add(pdfOutageWait).Unix()
+		}
+		if at > 0 && (next == 0 || at < next) {
+			next = at
 		}
 	}
 	return next
 }
 
 // NextPDFRetry reads the earliest scheduled retry of a store (Unix seconds, 0 =
-// none).
-func NextPDFRetry(st *store.Store) (int64, error) {
+// none). syncedAt is the time of the sync that just ended; if it is zero, overdue
+// times are returned as they are.
+func NextPDFRetry(st *store.Store, syncedAt time.Time) (int64, error) {
 	metas, err := loadAllRepoFileMeta(st)
 	if err != nil {
 		return 0, err
 	}
-	return nextRetryAt(metas), nil
+	return nextRetryAt(metas, syncedAt), nil
 }
 
 // IncompletePDFs reports the same as RepoSyncStats.IncompleteError for a store

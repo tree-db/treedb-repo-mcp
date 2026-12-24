@@ -2,6 +2,8 @@ package extract
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -63,5 +65,45 @@ done
 	ocrRenderIdle, ocrRenderTimeout = 500*time.Millisecond, 300*time.Millisecond
 	if got, n := render("exec sleep 30", 1, 2, 3, 4, 5, 6, 7, 8); len(got) != 0 || n > 3 {
 		t.Errorf("hanging renderer: %d pages in %d calls, want none and an early end", len(got), n)
+	}
+}
+
+// TestOCRFirstPage: the attempts at a document begin with different pages, also
+// if pages are then rendered in steps.
+func TestOCRFirstPage(t *testing.T) {
+	for n := 4; n <= 200; n++ {
+		starts, groups := map[int]bool{}, map[int]bool{}
+		for attempt := range 4 {
+			first := ocrFirstPage(n, attempt)
+			if first < 0 || first >= n {
+				t.Fatalf("%d pages, attempt %d: starts at %d", n, attempt, first)
+			}
+			starts[first], groups[first%ocrRenderStep] = true, true
+		}
+		if len(starts) != 4 || (n >= 2*ocrRenderStep && len(groups) < 2) {
+			t.Errorf("%d pages: starts %v", n, starts)
+		}
+	}
+}
+
+func TestOCRDocumentLimitQuickFailures(t *testing.T) {
+	failed := fmt.Errorf("%w: HTTP 500", ErrOCRTransient)
+	limit := &ocrDocumentLimit{}
+	for range 10 {
+		limit.note(failed, 5*time.Second)
+	}
+	limit.note(nil, time.Second)
+	for i := range 12 {
+		if err := limit.skip(1); err != nil {
+			t.Fatalf("closed after %d quick failures: %v", i, err)
+		}
+		limit.note(failed, 5*time.Second)
+	}
+	if err := limit.skip(1); !errors.Is(err, ErrOCRTransient) {
+		t.Fatalf("still open after a minute of failures: %v", err)
+	}
+	limit.note(nil, time.Second)
+	if limit.skip(1) == nil {
+		t.Fatal("a late page reopened it")
 	}
 }

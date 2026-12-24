@@ -114,6 +114,13 @@ type RepoSyncOptions struct {
 	Now              func() time.Time // clock for retries of incomplete PDFs (default time.Now)
 }
 
+func (o RepoSyncOptions) now() time.Time {
+	if o.Now != nil {
+		return o.Now()
+	}
+	return time.Now()
+}
+
 // testBeforeRepoReachRebuild is an optional hook used by unit tests to
 // observe committed sync_state right before RebuildCodeGraphReachIndexContext runs.
 var testBeforeRepoReachRebuild func()
@@ -222,7 +229,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	if err := syncFileList(ctx, st, repoRoot, changedPaths, allRepoFiles, existingMeta, &stats, opts); err != nil {
 		return stats, err
 	}
-	stats.NextRetryAt = nextRetryAt(existingMeta)
+	stats.NextRetryAt = nextRetryAt(existingMeta, opts.now())
 	syncDur := time.Since(syncStart)
 	ciStart := time.Now()
 	if err := syncCITopology(st, repoRoot, allRepoFiles, prevWorkflowSHAs, existingMeta, workflowsDeleted); err != nil {
@@ -546,7 +553,7 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		if err := syncFileList(ctx, st, repoRoot, toIndex, nil, existing, &stats, opts); err != nil {
 			return stats, err
 		}
-		stats.NextRetryAt = nextRetryAt(existing)
+		stats.NextRetryAt = nextRetryAt(existing, opts.now())
 	}
 	// Persist sync_state before RebuildCodeGraphReachIndexContext and
 	// RebuildVectorIndexesContext so commit-pinned overlay queries do not stay
@@ -1426,10 +1433,7 @@ func syncFileList(
 	// One limit for the whole run: if the OCR backend is down, the remaining
 	// PDFs keep their own text and are read again later.
 	pageOCR = extract.LimitOCROutage(pageOCR)
-	now := time.Now
-	if opts.Now != nil {
-		now = opts.Now
-	}
+	now := opts.now
 	richDocExtractor := opts.RichDocExtractor
 	if richDocExtractor == nil {
 		richDocExtractor = &extract.RichDocExtractor{
@@ -1699,6 +1703,15 @@ func syncFileList(
 					// Like an OCR backend that is down: not an attempt.
 					res, _ := incomplete(pdfRead{outage: true, noResult: true}, pdfFailedQuality, extErr.Error())
 					return res
+				}
+				if prev.RetryDeferred && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches && chunkMatches {
+					// The file was changed back: its stored text is current again.
+					rec := prev
+					rec.RetryKey, rec.RetryAttempts, rec.RetryAt, rec.RetryDeferred = "", 0, pdfNoRetry, false
+					if prev.OCRFailedPages > 0 {
+						rec.RetryKey, rec.RetryAt = retryKey, now().Add(pdfOutageWait).Unix()
+					}
+					return processedRepoFile{norm: norm, unchanged: true, metaOnly: true, meta: rec}
 				}
 				if hadPrev && (prev.ChunkCount > 0 || (prev.RetryDeferred && !off)) {
 					return processedRepoFile{norm: norm, skipped: true, deferred: prev.RetryDeferred, oldText: oldText}

@@ -18,6 +18,9 @@ const (
 	// ocrQuickFailure is the time below which a failure is not costly, unless it
 	// was a timeout or took the backend down.
 	ocrQuickFailure = 10 * time.Second
+	// ocrQuickFailuresTotal is how long quick failures in a row may take in all,
+	// for a backend that answers every page with an error.
+	ocrQuickFailuresTotal = time.Minute
 )
 
 // ocrOutageLimit stops asking a backend that is down. Without it every remaining
@@ -121,21 +124,23 @@ func (l *ocrOutageLimit) askAlone(ctx context.Context, b checkedPageOCR, imagePa
 	return text, err
 }
 
-// ocrDocumentLimit counts costly failures in a row within one document.
+// ocrDocumentLimit watches the failures in a row within one document.
 type ocrDocumentLimit struct {
-	mu    sync.Mutex
-	inRow int
-	last  error
+	mu     sync.Mutex
+	inRow  int           // costly ones
+	quick  time.Duration // time spent on the others
+	last   error
+	closed bool
 }
 
 // skip returns the error for a page that is no longer asked for, or nil.
 func (l *ocrDocumentLimit) skip(pageNum int) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.inRow < ocrDocumentFailuresInRow {
+	if !l.closed {
 		return nil
 	}
-	return fmt.Errorf("%w: page %d: not asked after %d failures in a row: %w", ErrOCRTransient, pageNum, l.inRow, l.last)
+	return fmt.Errorf("%w: page %d: not asked after too many failures in a row: %w", ErrOCRTransient, pageNum, l.last)
 }
 
 // note takes the result of one page and how long it took.
@@ -143,13 +148,18 @@ func (l *ocrDocumentLimit) note(err error, took time.Duration) {
 	costly := took >= ocrQuickFailure || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrOCRUnavailable) || errors.Is(err, errOCRCrash)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	switch {
-	case l.inRow >= ocrDocumentFailuresInRow:
-		// Closed; a page that was still running does not reopen it.
-	case err == nil || errors.Is(err, ErrOCRPageFailed):
-		l.inRow = 0
-	case costly:
-		l.inRow++
-		l.last = err
+	if l.closed {
+		return // a page that was still running does not reopen it
 	}
+	if err == nil || errors.Is(err, ErrOCRPageFailed) {
+		l.inRow, l.quick = 0, 0
+		return
+	}
+	if costly {
+		l.inRow++
+	} else {
+		l.quick += took
+	}
+	l.last = err
+	l.closed = l.inRow >= ocrDocumentFailuresInRow || l.quick >= ocrQuickFailuresTotal
 }
