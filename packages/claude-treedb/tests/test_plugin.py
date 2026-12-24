@@ -505,6 +505,29 @@ class SyncScriptTest(unittest.TestCase):
         self.assertEqual(list(outside.iterdir()), [])
         self.assertEqual(list(staged_hook2.parent.glob(".treedb-agent-hook.sh.tmp.*")), [])
 
+    def test_concurrent_sync_fails_cleanly_when_lock_held(self):
+        root = self.make_temp_repo()
+        canonical_md = root / "skills" / "treedb-agent-memory" / "SKILL.md"
+        staged_md = root / "packages" / "claude-treedb" / "skills" / "treedb-agent-memory" / "SKILL.md"
+        original_staged = staged_md.read_bytes()
+        canonical_md.write_text(canonical_md.read_text(encoding="utf-8") + "\n<!-- concurrent -->\n", encoding="utf-8")
+
+        lock_dir = root / "packages" / "claude-treedb" / ".sync-claude-plugin.lock"
+        lock_dir.mkdir()
+
+        blocked = self.run_sync("--root", str(root))
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("lock", blocked.stdout + blocked.stderr)
+        self.assertTrue(lock_dir.is_dir())
+        self.assertEqual(staged_md.read_bytes(), original_staged)
+
+        lock_dir.rmdir()
+        synced = self.run_sync("--root", str(root))
+        self.assertEqual(synced.returncode, 0, synced.stdout + synced.stderr)
+        self.assertFalse(lock_dir.exists())
+        check_res = self.run_sync("--root", str(root), "--check")
+        self.assertEqual(check_res.returncode, 0, check_res.stdout + check_res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -88,6 +88,8 @@ PENDING_BACKUP_WRAP=""
 PENDING_BACKUP_DIR=""
 PENDING_DST_DIR=""
 WORK_TMP_DIR=""
+LOCK_DIR=""
+LOCK_HELD=0
 
 cleanup_tmp() {
 	# Restore a live staged skill from its backup sibling if replacement
@@ -122,6 +124,25 @@ cleanup_tmp() {
 		rm -rf "$WORK_TMP_DIR"
 	fi
 	WORK_TMP_DIR=""
+
+	# Release the per-plugin lock only after rollback and cleanup complete.
+	if [ "$LOCK_HELD" -eq 1 ] && [ -n "$LOCK_DIR" ]; then
+		rmdir "$LOCK_DIR" 2>/dev/null || true
+		LOCK_HELD=0
+	fi
+}
+
+acquire_sync_lock() {
+	if [ ! -d "$PLUGIN_DIR" ]; then
+		mkdir -p "$PLUGIN_DIR"
+		chmod 0755 "$PLUGIN_DIR"
+	fi
+	LOCK_DIR="$PLUGIN_DIR/.sync-claude-plugin.lock"
+	if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+		echo "error: another sync-claude-plugin.sh process holds lock $LOCK_DIR (if no sync is running, remove it and retry)" >&2
+		exit 1
+	fi
+	LOCK_HELD=1
 }
 
 on_signal() {
@@ -343,6 +364,11 @@ sync_skill() {
 		mv "$dst_dir" "$backup_dir"
 	fi
 
+	if [ -e "$dst_dir" ] || [ -L "$dst_dir" ]; then
+		echo "error: refusing to publish staged skill into existing destination: $dst_dir" >&2
+		exit 1
+	fi
+
 	if ! mv "$tmp_dir" "$dst_dir"; then
 		echo "error: failed to publish staged skill directory: $dst_dir" >&2
 		exit 1
@@ -468,6 +494,7 @@ if [ -L "$CANONICAL_HOOK" ] || [ ! -f "$CANONICAL_HOOK" ]; then
 	echo "error: canonical hook missing or symlink: $CANONICAL_HOOK" >&2
 	exit 1
 fi
+acquire_sync_lock
 copy_file_deterministic "$CANONICAL_HOOK" "$STAGED_HOOK"
 for skill in $SHARED_SKILLS; do
 	sync_skill "$skill"
