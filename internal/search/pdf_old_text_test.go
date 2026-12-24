@@ -168,3 +168,157 @@ func TestPinnedReadsHideOldPDFText(t *testing.T) {
 		})
 	}
 }
+
+// TestReviewContextHidesOldPDFText verifies that resolveReviewOverlay hides a
+// changed PDF whose stored text is older than the indexed commit across every
+// return path: base == target, uncached overlay build, cached reviewKey, and
+// cached fullKey (populated by SearchCode).
+func TestReviewContextHidesOldPDFText(t *testing.T) {
+	embed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Input []string }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		type item struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		}
+		data := make([]item, len(req.Input))
+		for i, text := range req.Input {
+			vec := []float32{0, 0, 0, 1}
+			if strings.Contains(text, "oldwordalpha") {
+				vec = []float32{1, 0, 0, 0.1}
+			}
+			data[i] = item{i, vec}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer embed.Close()
+
+	dir := t.TempDir()
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitOut := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	cfg, err := config.DefaultConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db")
+	cfg.DisableGitHub = true
+	cfg.SetIndexPDFs(true)
+	cfg.Embedding = config.EmbeddingConfig{Provider: "openai_compat", Dimensions: 4, BaseURL: embed.URL + "/v1", Model: "m"}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := search.NewEngine(st)
+
+	sync := func(failure error) {
+		t.Helper()
+		if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{PDFExtractor: contentExtractor{err: failure}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	helperFunc := func(name string) string {
+		// >= 8 lines so selectSemanticCloneCandidates includes the added function.
+		return "\nfunc " + name + "(s string) string {\n" +
+			"\t// oldwordalpha\n" +
+			"\ta := strings.TrimSpace(s)\n" +
+			"\tb := strings.ToLower(a)\n" +
+			"\tc := strings.ReplaceAll(b, \" \", \"-\")\n" +
+			"\td := strings.Trim(c, \"-\")\n" +
+			"\treturn d\n" +
+			"}\n"
+	}
+	checkReview := func(step, baseRef, ref string) {
+		t.Helper()
+		resp, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+			BaseRef: baseRef,
+			Ref:     ref,
+		})
+		if err != nil {
+			t.Fatalf("%s: ReviewContext(%s..%s): %v", step, baseRef, ref, err)
+		}
+		found := map[string]bool{}
+		for _, c := range resp.PotentialClones {
+			found[c.MatchPath] = true
+		}
+		if !found["other.pdf"] || found["changed.pdf"] {
+			t.Errorf("%s: PotentialClones match paths = %v (clones=%+v), want other.pdf and not changed.pdf", step, found, resp.PotentialClones)
+		}
+	}
+
+	gitOut("init", "-q")
+	mainSrc := "package main\n\nimport \"strings\"\n\nfunc main() { _ = strings.TrimSpace(\"\") }\n"
+	write("changed.pdf", "%PDF-1.7\noldwordalpha")
+	write("other.pdf", "%PDF-1.7\noldwordalpha")
+	write("main.go", mainSrc)
+	gitOut("add", ".")
+	gitOut("commit", "-qm", "c1: initial readable pdfs")
+	sync(nil)
+
+	// c2: changed.pdf is modified and fails extraction, so its older text stays
+	// in the index and is recorded in OldTextDocs.
+	write("changed.pdf", "%PDF-1.7\nbroken newworddelta")
+	gitOut("add", ".")
+	gitOut("commit", "-qm", "c2: broken changed.pdf")
+	c2 := gitOut("rev-parse", "HEAD")
+	sync(context.DeadlineExceeded)
+
+	// c3: add a Go helper without touching changed.pdf, then sync so indexed
+	// baseSHA == c3 while changed.pdf remains in OldTextDocs.
+	mainSrc += helperFunc("HelperSameCommit")
+	write("main.go", mainSrc)
+	gitOut("add", ".")
+	gitOut("commit", "-qm", "c3: helper at indexed head")
+	c3 := gitOut("rev-parse", "HEAD")
+	sync(context.DeadlineExceeded)
+
+	// 1. Base and target at the same commit (indexed baseSHA == targetSHA == c3).
+	checkReview("same commit (base == target)", c2, c3)
+
+	// c4: unindexed commit touching only main.go (baseSHA c3 != targetSHA c4).
+	mainSrc += helperFunc("HelperUncachedAndReviewCache")
+	write("main.go", mainSrc)
+	gitOut("add", ".")
+	gitOut("commit", "-qm", "c4: unindexed helper for review overlay")
+	c4 := gitOut("rev-parse", "HEAD")
+
+	// 2. First call (uncached overlay resolution).
+	checkReview("first call (uncached)", c3, c4)
+
+	// 3. Second call (cached reviewKey).
+	checkReview("cached call (reviewKey)", c3, c4)
+
+	// c5: unindexed commit whose fullKey overlay is warmed by SearchCode before ReviewContext.
+	mainSrc += helperFunc("HelperFullCache")
+	write("main.go", mainSrc)
+	gitOut("add", ".")
+	gitOut("commit", "-qm", "c5: unindexed helper for full overlay cache")
+	c5 := gitOut("rev-parse", "HEAD")
+
+	if _, err := eng.SearchCode(context.Background(), search.CodeOptions{
+		Query: "oldwordalpha",
+		Mode:  "lexical",
+		Ref:   c5,
+		TopK:  5,
+	}); err != nil {
+		t.Fatalf("warm fullKey overlay: %v", err)
+	}
+	// 4. Cached call hitting fullKey.
+	checkReview("cached call (fullKey)", c4, c5)
+}
