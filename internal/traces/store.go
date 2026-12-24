@@ -61,25 +61,41 @@ type TraceStore struct {
 	asyncFlushTimeout    time.Duration // 0 defaults to defaultAsyncQueueFlushTimeout (2s)
 	asyncShutdownTimeout time.Duration // 0 defaults to 5s
 
-	tmplEnc                   collections.TemplateV1Encoder
-	unflushedBytes            atomic.Int64
-	leafPackUnsupported       atomic.Bool
-	pruneMutationGen          atomic.Uint64
-	pruneSyncedGen            atomic.Uint64
-	pruneStripGen             atomic.Uint64
-	pruneStripSyncedGen       atomic.Uint64
-	pruneWatermarkMu          sync.Mutex
-	hasPruneStripWatermark    bool                           // true once [pruneStripCoveredFromNs, pruneStrippedUntilNs) is initialized
-	pruneStripCoveredFromNs   int64                          // inclusive lower start_ns bound already verified stripped
-	pruneStrippedUntilNs      int64                          // exclusive upper start_ns bound already verified stripped
-	pruneWatermarkGen         uint64                         // bumped on any strippable write affecting an active strip pass or rewinding watermark
-	pruneStripActivePasses    int                            // active Prune Tier-1 strip passes
-	pruneStripActiveMaxCutoff int64                          // max payloadCutoff among active Tier-1 strip passes
-	syncDurableHook           func() error                   // optional test hook for syncDurable failure injection
-	pruneAfterChunkHook       func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
-	ownerUnlock               func()                         // releases per-directory ownership lock after clean-close marker publication
-	closeAfterBackendHook     func()                         // optional test hook called after backend close and before clean-close marker publication
-	sessionRepoLookup         atomic.Pointer[SessionRepoBatchLookup]
+	tmplEnc                          collections.TemplateV1Encoder
+	unflushedBytes                   atomic.Int64
+	leafPackUnsupported              atomic.Bool
+	pruneMutationGen                 atomic.Uint64
+	pruneSyncedGen                   atomic.Uint64
+	pruneStripGen                    atomic.Uint64
+	pruneStripSyncedGen              atomic.Uint64
+	pruneWatermarkMu                 sync.Mutex
+	pruneWatermarkPersistMu          sync.Mutex
+	pruneWatermarkLoaded             bool
+	pruneWatermarkPendingRewind      bool
+	pruneWatermarkDirty              bool
+	hasPersistedPruneStripWatermark  bool
+	persistedPruneStripCoveredFromNs int64
+	persistedPruneStrippedUntilNs    int64
+	hasPruneStripWatermark           bool                   // true once [pruneStripCoveredFromNs, pruneStrippedUntilNs) is initialized
+	pruneStripCoveredFromNs          int64                  // inclusive lower start_ns bound already verified stripped
+	pruneStrippedUntilNs             int64                  // exclusive upper start_ns bound already verified stripped
+	pruneWatermarkGen                uint64                 // bumped on any strippable write affecting an active strip pass or rewinding watermark
+	pruneStrippableInFlight          int                    // active WriteSpans batches with strippable spans between BeforeInsert and AfterInsert
+	pruneStripActivePasses           int                    // active Prune Tier-1 strip passes
+	pruneStripActiveMaxCutoff        int64                  // max payloadCutoff among active Tier-1 strip passes
+	pruneStripCursor                 pruneStripWindowCursor // in-memory mid-window resume cursor across budget pauses
+	pruneFinalSyncMu                 sync.Mutex
+	pruneFinalSyncClosing            atomic.Bool
+	pruneFinalSyncWG                 sync.WaitGroup
+	issuePruneMu                     sync.Mutex
+	issuePruneCursor                 []byte
+	issuePrunePending                []uint64
+	issuePrunePendingEnd             []byte
+	syncDurableHook                  func() error                   // optional test hook for syncDurable failure injection
+	pruneAfterChunkHook              func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
+	ownerUnlock                      func()                         // releases per-directory ownership lock after clean-close marker publication
+	closeAfterBackendHook            func()                         // optional test hook called after backend close and before clean-close marker publication
+	sessionRepoLookup                atomic.Pointer[SessionRepoBatchLookup]
 }
 
 // OpenTraceStore opens or creates a dedicated TreeDB trace store at dir.
@@ -901,8 +917,6 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	if len(spans) > 1 {
 		seenKeys = make(map[spanBatchKey]string, len(spans))
 	}
-	var hasStrippableStartNs bool
-	var minStrippableStartNs int64
 	changed := make(totalsChange)
 	var sessionRepoMap map[string][]SessionRepoCandidate
 	if lookupSessionRepos := s.lookupSessionReposFn(); lookupSessionRepos != nil && !s.opts.EnableEngineRLS {
@@ -1036,10 +1050,6 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		if redactedFlags != nil {
 			redactedFlags = append(redactedFlags, wasRedacted)
 		}
-		if hasStrippablePayload(&sp) && (!hasStrippableStartNs || sp.StartNs < minStrippableStartNs) {
-			hasStrippableStartNs = true
-			minStrippableStartNs = sp.StartNs
-		}
 		start := len(keyArena)
 		keyArena = appendSpanKey(keyArena, tid, sid)
 		ids = append(ids, keyArena[start:len(keyArena):len(keyArena)])
@@ -1079,6 +1089,50 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	writeCtx := s.rlsWriteContext(ctx, acceptedSpans)
 	storedDuplicates := 0
 	dupRounds := 0
+
+	// If any strippable span in this batch falls inside the existing Tier-1
+	// prune strip watermark (e.g. a replay/backfill), filter visible already-
+	// stored duplicates under writeSem BEFORE rewinding the persisted watermark
+	// so replaying already-stripped spans never triggers unnecessary watermark
+	// rewinds or disk syncs while preserving RLS cross-tenant conflict behavior.
+	if s.batchNeedsWatermarkRewind(acceptedSpans) {
+		var dropped, droppedRedacted int
+		var dropErr error
+		ids, acceptedSpans, rawJSONDocs, redactedFlags, dropped, droppedRedacted, dropErr = s.dropStoredDuplicateSpans(
+			ctx, writeCtx, ids, acceptedSpans, rawJSONDocs, redactedFlags, summaryPlan,
+		)
+		if dropErr != nil {
+			s.unlockWrite()
+			return res, dropErr
+		}
+		if dropped > 0 {
+			storedDuplicates += dropped
+			res.Redacted -= droppedRedacted
+			if res.Redacted < 0 {
+				res.Redacted = 0
+			}
+			if len(ids) == 0 {
+				if sumErr := s.finishSummariesWrite(ctx, summaryPlan, nil); sumErr != nil && s.opts.NotifyError != nil {
+					s.opts.NotifyError(fmt.Errorf("traces: update trace_summaries: %w", sumErr))
+				}
+				s.unlockWrite()
+				res.Duplicates = inBatchDuplicates + storedDuplicates
+				return res, nil
+			}
+			writeCtx = s.rlsWriteContext(ctx, acceptedSpans)
+		}
+	}
+
+	// Before inserting spans into TreeDB, durably rewind any persisted Tier-1
+	// prune strip watermark that covers any strippable span in this batch and
+	// block concurrent watermark publication while the backfill is in flight so
+	// a crash or concurrent empty scan can never hide a backfilled payload.
+	releaseStrippableInFlight, err := s.noteStrippableWritesBeforeInsert(acceptedSpans)
+	if err != nil {
+		s.unlockWrite()
+		return res, fmt.Errorf("traces: rewind prune watermark: %w", err)
+	}
+	defer releaseStrippableInFlight()
 	for attempt := 0; attempt < maxWriteAttempts; attempt++ {
 		if cErr := ctx.Err(); cErr != nil {
 			s.unlockWrite()
@@ -1152,16 +1206,6 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		case <-time.After(backoff):
 		}
 	}
-	if storedDuplicates > 0 {
-		hasStrippableStartNs = false
-		minStrippableStartNs = 0
-		for i := range acceptedSpans {
-			if hasStrippablePayload(&acceptedSpans[i]) && (!hasStrippableStartNs || acceptedSpans[i].StartNs < minStrippableStartNs) {
-				hasStrippableStartNs = true
-				minStrippableStartNs = acceptedSpans[i].StartNs
-			}
-		}
-	}
 	if err != nil {
 		if summaryPlan != nil {
 			for _, tid := range summaryPlan.traceIDs {
@@ -1172,9 +1216,8 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		s.unlockWrite()
 		return res, err
 	}
-	if hasStrippableStartNs {
-		s.noteStrippableWrite(minStrippableStartNs)
-	}
+	s.noteStrippableWritesAfterInsert(acceptedSpans)
+	releaseStrippableInFlight()
 	if sumErr := s.finishSummariesWrite(ctx, summaryPlan, acceptedSpans); sumErr != nil && s.opts.NotifyError != nil {
 		s.opts.NotifyError(fmt.Errorf("traces: update trace_summaries: %w", sumErr))
 	}
@@ -1710,6 +1753,10 @@ func (s *TraceStore) Close() error {
 	defer s.closeMu.Unlock()
 	s.stopSummaries()
 	s.stopTotals()
+	s.pruneFinalSyncMu.Lock()
+	s.pruneFinalSyncClosing.Store(true)
+	s.pruneFinalSyncMu.Unlock()
+	s.pruneFinalSyncWG.Wait()
 
 	var errs []error
 	s.asyncQueueMu.Lock()

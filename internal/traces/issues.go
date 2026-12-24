@@ -274,61 +274,216 @@ func (s *TraceStore) widenIssueChunk(ctx context.Context, groups []uint64, seen 
 	return damaged, s.putIssues(ctx, added, changed)
 }
 
+const issuePruneScanPage = 2048
+
 // pruneIssues deletes the records of the errors last seen before cutoffNs. The
 // caller has deleted the spans that start before it, and holds the read lock but not
-// the write lock.
-func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) error {
+// the write lock. Scans in bounded pages with a persistent continuation cursor
+// and bounded budget share so issue pruning can never starve Tier-1 payload stripping.
+// Returns incomplete=true when its sub-budget expired before reaching the end of
+// the issues collection so the daemon retries on the next tick while still letting
+// Tier-1 run in the current tick.
+func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, error) {
 	// A damaged record has no time. It goes too, so that none stays for good.
 	expired := func(rec issueRecord, err error) bool { return err != nil || rec.Last < cutoffNs }
-	var old []uint64
-	if err := s.withIssues(ctx, func(col *collections.Collection) error {
-		old = nil
-		reader, err := doccodec.NewReader(col)
-		if err != nil {
-			return err
-		}
-		defer reader.Close()
-		_, err = col.ScanBorrowedDocumentsRangeFunc(collections.PrimaryKeyRangeScanOptions{}, 1<<30, func(doc collections.BorrowedDocumentRecord) (bool, error) {
-			if group, ok := ParseFingerprint(string(doc.ID)); ok && expired(readIssueRecord(reader, doc.Document)) {
-				old = append(old, group)
+	issueCtx := ctx
+	var cancelIssue context.CancelFunc
+	if s.opts.RawPayloadTTL > 0 {
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl)
+			if rem > 200*time.Millisecond {
+				share := rem / 3
+				if share > 5*time.Second {
+					share = 5 * time.Second
+				}
+				if share < 100*time.Millisecond {
+					share = 100 * time.Millisecond
+				}
+				issueCtx, cancelIssue = context.WithTimeout(ctx, share)
+				defer cancelIssue()
 			}
-			return true, ctx.Err()
-		})
-		return err
-	}); err != nil {
-		return fmt.Errorf("traces: list issues: %w", err)
+		}
 	}
-	for chunk := range slices.Chunk(old, issueWriteChunk) {
-		if err := s.lockWrite(ctx); err != nil {
-			return err
-		}
-		// The error may have been seen again since the list was made.
-		recs, damaged, err := s.issueRecords(ctx, chunk)
-		var ids [][]byte
-		for _, g := range chunk {
-			if rec, found := recs[g]; damaged[g] != nil || (found && expired(rec, nil)) {
-				ids = append(ids, []byte(fingerprint(g)))
+
+	deletePendingIssues := func(candidates []uint64) (remaining []uint64, timedOut bool, err error) {
+		for off := 0; off < len(candidates); off += issueWriteChunk {
+			end := min(off+issueWriteChunk, len(candidates))
+			chunk := candidates[off:end]
+			if err := s.lockWrite(issueCtx); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+					return append([]uint64(nil), candidates[off:]...), true, nil
+				}
+				return nil, false, err
+			}
+			// The error may have been seen again since the list was made.
+			recs, damaged, err := s.issueRecords(issueCtx, chunk)
+			var ids [][]byte
+			for _, g := range chunk {
+				if rec, found := recs[g]; damaged[g] != nil || (found && expired(rec, nil)) {
+					ids = append(ids, []byte(fingerprint(g)))
+				}
+			}
+			if err == nil && len(ids) > 0 {
+				err = s.withIssues(issueCtx, func(col *collections.Collection) error {
+					_, err := col.DeleteBatch(ids)
+					return err
+				})
+				if err == nil {
+					err = s.flushIssues(issueCtx)
+				}
+				s.pruneMutationGen.Add(1)
+			}
+			s.unlockWrite()
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+					return append([]uint64(nil), candidates[off:]...), true, nil
+				}
+				return nil, false, fmt.Errorf("traces: delete issues: %w", err)
+			}
+			if err := yieldPruneBetweenChunks(issueCtx, &s.writeWaiters, len(ids) > 0); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+					return append([]uint64(nil), candidates[end:]...), true, nil
+				}
+				return nil, false, err
 			}
 		}
-		if err == nil && len(ids) > 0 {
-			err = s.withIssues(ctx, func(col *collections.Collection) error {
-				_, err := col.DeleteBatch(ids)
+		return nil, false, nil
+	}
+
+	// First drain any expired issue candidates carried over from a previous
+	// mid-page timeout before scanning further, committing the cursor past them
+	// only after all pending candidates have been handled.
+	s.issuePruneMu.Lock()
+	carried := append([]uint64(nil), s.issuePrunePending...)
+	carriedEnd := append([]byte(nil), s.issuePrunePendingEnd...)
+	s.issuePruneMu.Unlock()
+	if len(carried) > 0 {
+		rem, timedOut, err := deletePendingIssues(carried)
+		if err != nil {
+			return false, err
+		}
+		if timedOut {
+			s.issuePruneMu.Lock()
+			s.issuePrunePending = rem
+			if len(rem) == 0 && len(carriedEnd) > 0 {
+				s.issuePruneCursor = append(s.issuePruneCursor[:0], carriedEnd...)
+				s.issuePrunePendingEnd = nil
+			}
+			s.issuePruneMu.Unlock()
+			return true, nil
+		}
+		s.issuePruneMu.Lock()
+		s.issuePrunePending = nil
+		if len(carriedEnd) > 0 {
+			s.issuePruneCursor = append(s.issuePruneCursor[:0], carriedEnd...)
+		}
+		s.issuePrunePendingEnd = nil
+		s.issuePruneMu.Unlock()
+	}
+
+	for {
+		if err := issueCtx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				return true, nil
+			}
+			return false, err
+		}
+		s.issuePruneMu.Lock()
+		startAfter := append([]byte(nil), s.issuePruneCursor...)
+		s.issuePruneMu.Unlock()
+
+		var (
+			old         []uint64
+			scanned     int
+			lastID      []byte
+			lastCleanID []byte
+			sawExpired  bool
+			stopped     bool
+		)
+		if err := s.withIssues(issueCtx, func(col *collections.Collection) error {
+			old = nil
+			scanned = 0
+			lastID = nil
+			lastCleanID = nil
+			sawExpired = false
+			stopped = false
+			reader, err := doccodec.NewReader(col)
+			if err != nil {
 				return err
-			})
-			if err == nil {
-				err = s.flushIssues(ctx)
 			}
-			s.pruneMutationGen.Add(1)
-		}
-		s.unlockWrite()
-		if err != nil {
-			return fmt.Errorf("traces: delete issues: %w", err)
-		}
-		if err := yieldPruneBetweenChunks(ctx, &s.writeWaiters); err != nil {
+			defer reader.Close()
+			scanOpts := collections.PrimaryKeyRangeScanOptions{}
+			if len(startAfter) > 0 {
+				scanOpts.Start = startAfter
+				scanOpts.HasStart = true
+				scanOpts.StartInclusive = false
+			}
+			_, err = col.ScanBorrowedDocumentsRangeFunc(scanOpts, issuePruneScanPage, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+				if cErr := issueCtx.Err(); cErr != nil {
+					stopped = true
+					return false, cErr
+				}
+				scanned++
+				lastID = append(lastID[:0], doc.ID...)
+				if group, ok := ParseFingerprint(string(doc.ID)); ok && expired(readIssueRecord(reader, doc.Document)) {
+					old = append(old, group)
+					sawExpired = true
+				} else if !sawExpired {
+					// Only advance the safe clean prefix before the first expired
+					// issue so a mid-page timeout never skips undeleted issues.
+					lastCleanID = append(lastCleanID[:0], doc.ID...)
+				}
+				return true, nil
+			})
 			return err
+		}); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				s.issuePruneMu.Lock()
+				if len(old) > 0 {
+					// Carry collected expired fingerprints and scan position
+					// into the next tick so repeated timeouts still make progress.
+					s.issuePrunePending = append([]uint64(nil), old...)
+					s.issuePrunePendingEnd = append([]byte(nil), lastID...)
+				}
+				if len(lastCleanID) > 0 {
+					s.issuePruneCursor = append(s.issuePruneCursor[:0], lastCleanID...)
+				}
+				s.issuePruneMu.Unlock()
+				return true, nil
+			}
+			return false, fmt.Errorf("traces: list issues: %w", err)
+		}
+		if len(old) > 0 {
+			rem, timedOut, err := deletePendingIssues(old)
+			if err != nil {
+				return false, err
+			}
+			if timedOut {
+				s.issuePruneMu.Lock()
+				if len(rem) > 0 {
+					s.issuePrunePending = rem
+					s.issuePrunePendingEnd = append([]byte(nil), lastID...)
+				} else if len(lastID) > 0 {
+					s.issuePruneCursor = append(s.issuePruneCursor[:0], lastID...)
+				}
+				s.issuePruneMu.Unlock()
+				return true, nil
+			}
+		}
+		// Only advance cursor past this page once every expired candidate on
+		// the page has been deleted/revalidated.
+		if !stopped && scanned < issuePruneScanPage {
+			s.issuePruneMu.Lock()
+			s.issuePruneCursor = nil
+			s.issuePruneMu.Unlock()
+			return false, nil
+		}
+		if len(lastID) > 0 {
+			s.issuePruneMu.Lock()
+			s.issuePruneCursor = append(s.issuePruneCursor[:0], lastID...)
+			s.issuePruneMu.Unlock()
 		}
 	}
-	return nil
 }
 
 // ParseFingerprint reads the fingerprint of an error group.

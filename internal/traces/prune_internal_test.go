@@ -1485,3 +1485,117 @@ func TestTraceStore_PruneRLSStripBatches16SpansPerCommit(t *testing.T) {
 		}
 	}
 }
+
+func TestTraceStore_PrunePersistedWatermarkAcrossReopenAndRewind(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	opts := TraceStoreOptions{
+		RawPayloadTTL:   14 * 24 * time.Hour,
+		MetadataTTL:     90 * 24 * time.Hour,
+		EnableEngineRLS: true,
+	}
+	ts, err := OpenTraceStore(dir, opts)
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	oldTs := now.Add(-20 * 24 * time.Hour).UnixNano()
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "persist-wm-1", SpanID: "sp-1", TenantID: "tenant-a", StartNs: oldTs, InputText: "payload-1"},
+	}); err != nil {
+		_ = ts.Close()
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	pr1, err := ts.Prune(ctx, now)
+	if err != nil {
+		_ = ts.Close()
+		t.Fatalf("Prune(1): %v", err)
+	}
+	if pr1.StrippedPayloads != 1 {
+		_ = ts.Close()
+		t.Fatalf("Prune(1) StrippedPayloads=%d, want 1", pr1.StrippedPayloads)
+	}
+	wantWM := now.Add(-14 * 24 * time.Hour).UnixNano()
+	if err := ts.Close(); err != nil {
+		t.Fatalf("Close(1): %v", err)
+	}
+
+	// Reopen: watermark must load from disk without rescanning 30d history.
+	ts2, err := OpenTraceStore(dir, opts)
+	if err != nil {
+		t.Fatalf("OpenTraceStore(2): %v", err)
+	}
+	gotWM, ok := ts2.pruneStripWatermark()
+	if !ok || gotWM != wantWM {
+		_ = ts2.Close()
+		t.Fatalf("reopened pruneStripWatermark=(%d,%v), want (%d,true)", gotWM, ok, wantWM)
+	}
+	// Late backfill older than persisted watermark must rewind and persist.
+	lateTs := now.Add(-18 * 24 * time.Hour).UnixNano()
+	if _, err := ts2.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "persist-wm-late", SpanID: "sp-late", TenantID: "tenant-a", StartNs: lateTs, InputText: "late-payload"},
+	}); err != nil {
+		_ = ts2.Close()
+		t.Fatalf("WriteSpans(late): %v", err)
+	}
+	if err := ts2.Close(); err != nil {
+		t.Fatalf("Close(2): %v", err)
+	}
+
+	// Third reopen: rewound watermark must survive restart and strip late span.
+	ts3, err := OpenTraceStore(dir, opts)
+	if err != nil {
+		t.Fatalf("OpenTraceStore(3): %v", err)
+	}
+	defer ts3.Close()
+	gotWM3, ok3 := ts3.pruneStripWatermark()
+	if !ok3 || gotWM3 > lateTs {
+		t.Fatalf("reopened rewound watermark=(%d,%v), want <= %d", gotWM3, ok3, lateTs)
+	}
+	pr3, err := ts3.Prune(WithPruneBackgroundPacing(ctx, time.Millisecond), now)
+	if err != nil {
+		t.Fatalf("Prune(3): %v", err)
+	}
+	if pr3.StrippedPayloads != 1 {
+		t.Fatalf("Prune(3) StrippedPayloads=%d, want 1", pr3.StrippedPayloads)
+	}
+	if err := ts3.Close(); err != nil {
+		t.Fatalf("Close(3): %v", err)
+	}
+
+	// Reopen 4: backfill at exact CoveredFromNs (metaCutoff) must invalidate
+	// the saved watermark completely across reopen, and a mixed batch containing
+	// both an older-than-CoveredFromNs span and an in-range span must still
+	// rewind for the in-range span.
+	ts4, err := OpenTraceStore(dir, opts)
+	if err != nil {
+		t.Fatalf("OpenTraceStore(4): %v", err)
+	}
+	exactCoveredFrom := now.Add(-90 * 24 * time.Hour).UnixNano()
+	if _, err := ts4.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "persist-wm-pre-covered", SpanID: "sp-pre", TenantID: "tenant-a", StartNs: exactCoveredFrom - int64(time.Hour), InputText: "too-old"},
+		{TraceID: "persist-wm-exact-covered", SpanID: "sp-exact", TenantID: "tenant-a", StartNs: exactCoveredFrom, InputText: "exact-covered"},
+	}); err != nil {
+		_ = ts4.Close()
+		t.Fatalf("WriteSpans(exact covered): %v", err)
+	}
+	if err := ts4.Close(); err != nil {
+		t.Fatalf("Close(4): %v", err)
+	}
+
+	ts5, err := OpenTraceStore(dir, opts)
+	if err != nil {
+		t.Fatalf("OpenTraceStore(5): %v", err)
+	}
+	defer ts5.Close()
+	if _, ok := ts5.pruneStripWatermark(); ok {
+		t.Fatalf("expected persisted watermark to be removed after full rewind to CoveredFromNs")
+	}
+	pr5, err := ts5.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune(5): %v", err)
+	}
+	if pr5.DeletedSpans != 1 || pr5.StrippedPayloads != 1 {
+		t.Fatalf("Prune(5) deleted=%d stripped=%d, want deleted=1 stripped=1", pr5.DeletedSpans, pr5.StrippedPayloads)
+	}
+}

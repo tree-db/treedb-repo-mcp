@@ -191,6 +191,7 @@ type PruneResult struct {
 	StrippedPayloads int
 	DeletedSpans     int
 	ReclaimedBytes   int64
+	Incomplete       bool
 }
 
 // CompactStats summarizes a TraceStore.CompactIfNeeded execution.
