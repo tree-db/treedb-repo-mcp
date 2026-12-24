@@ -388,6 +388,88 @@ class SyncScriptTest(unittest.TestCase):
         self.assertNotEqual(check_res.returncode, 0)
         self.assertIn("symlink", check_res.stdout + check_res.stderr)
 
+    def test_sync_sets_world_readable_dir_and_file_modes_under_restrictive_umask(self):
+        root = self.make_temp_repo()
+        result = subprocess.run(
+            ["sh", "-c", 'umask 077 && exec sh "$1" --root "$2"', "_", str(SYNC_SCRIPT), str(root)],
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        check_res = self.run_sync("--root", str(root), "--check")
+        self.assertEqual(check_res.returncode, 0, check_res.stdout + check_res.stderr)
+
+        for skill in self.SHARED_SKILLS:
+            skill_dir = root / "packages" / "claude-treedb" / "skills" / skill
+            self.assertEqual(stat.S_IMODE(skill_dir.stat().st_mode), 0o755, f"{skill_dir} mode")
+            self.assertEqual(stat.S_IMODE((skill_dir / "SKILL.md").stat().st_mode), 0o644)
+
+        search_dir = root / "packages" / "claude-treedb" / "skills" / "treedb-repo-mcp-search"
+        self.assertEqual(stat.S_IMODE((search_dir / "references").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((search_dir / "scripts").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((search_dir / "references" / "tool-reference.md").stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE((search_dir / "scripts" / "mcp_call.py").stat().st_mode), 0o755)
+
+        staged_hook = root / "packages" / "claude-treedb" / "scripts" / "treedb-agent-hook.sh"
+        self.assertEqual(stat.S_IMODE(staged_hook.stat().st_mode), 0o755)
+
+    def test_atomic_hook_copy_preserves_existing_hook_on_copy_failure(self):
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses file permission checks")
+        root = self.make_temp_repo()
+        canonical_hook = root / "scripts" / "treedb-agent-hook.sh"
+        staged_hook = root / "packages" / "claude-treedb" / "scripts" / "treedb-agent-hook.sh"
+        original_staged = staged_hook.read_bytes()
+
+        canonical_hook.chmod(0o000)
+        self.addCleanup(lambda: canonical_hook.chmod(0o755))
+
+        result = self.run_sync("--root", str(root))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(staged_hook.read_bytes(), original_staged)
+        leftovers = list((root / "packages" / "claude-treedb" / "scripts").glob(".treedb-agent-hook.sh.tmp.*"))
+        self.assertEqual(leftovers, [])
+
+    def test_skill_swap_restores_backup_if_publish_rename_fails(self):
+        root = self.make_temp_repo()
+        staged_skill_dir = root / "packages" / "claude-treedb" / "skills" / "treedb-agent-memory"
+        staged_skill_md = staged_skill_dir / "SKILL.md"
+        original_bytes = staged_skill_md.read_bytes()
+        # Mutate canonical skill so we can confirm the restored tree is the original pre-sync tree.
+        canonical_md = root / "skills" / "treedb-agent-memory" / "SKILL.md"
+        canonical_md.write_text(canonical_md.read_text(encoding="utf-8") + "\n<!-- new -->\n", encoding="utf-8")
+
+        real_mv = shutil.which("mv")
+        self.assertIsNotNone(real_mv)
+        shim_bin = root / "shim-bin"
+        shim_bin.mkdir()
+        mv_shim = shim_bin / "mv"
+        mv_shim.write_text(
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            '  */.treedb-agent-memory.tmp.*)\n'
+            '    echo "simulated rename failure" >&2\n'
+            '    exit 1\n'
+            '    ;;\n'
+            'esac\n'
+            f'exec "{real_mv}" "$@"\n',
+            encoding="utf-8",
+        )
+        mv_shim.chmod(0o755)
+
+        env = dict(os.environ)
+        env["PATH"] = f"{shim_bin}:{env.get('PATH', '')}"
+        result = subprocess.run(
+            ["sh", str(SYNC_SCRIPT), "--root", str(root)],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(staged_skill_dir.is_dir())
+        self.assertEqual(staged_skill_md.read_bytes(), original_bytes)
+        skills_parent = root / "packages" / "claude-treedb" / "skills"
+        self.assertEqual(list(skills_parent.glob(".treedb-agent-memory.tmp.*")), [])
+        self.assertEqual(list(skills_parent.glob(".treedb-agent-memory.bak.*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

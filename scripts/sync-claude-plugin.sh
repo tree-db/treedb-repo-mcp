@@ -83,17 +83,63 @@ status
 
 ERRORS=0
 ACTIVE_TMP_DIR=""
+ACTIVE_TMP_FILE=""
+PENDING_BACKUP_WRAP=""
+PENDING_BACKUP_DIR=""
+PENDING_DST_DIR=""
 WORK_TMP_DIR=""
 
 cleanup_tmp() {
+	# Restore a live staged skill from its backup sibling if replacement
+	# failed or was interrupted before the replacement was published.
+	if [ -n "$PENDING_BACKUP_DIR" ] && [ -n "$PENDING_DST_DIR" ]; then
+		if [ -e "$PENDING_BACKUP_DIR" ] || [ -L "$PENDING_BACKUP_DIR" ]; then
+			if [ ! -e "$PENDING_DST_DIR" ] && [ ! -L "$PENDING_DST_DIR" ]; then
+				mv "$PENDING_BACKUP_DIR" "$PENDING_DST_DIR" 2>/dev/null || true
+			fi
+		fi
+	fi
+	if [ -n "$PENDING_BACKUP_WRAP" ] && [ -d "$PENDING_BACKUP_WRAP" ]; then
+		if [ -z "$PENDING_BACKUP_DIR" ] || { [ ! -e "$PENDING_BACKUP_DIR" ] && [ ! -L "$PENDING_BACKUP_DIR" ]; }; then
+			rm -rf "$PENDING_BACKUP_WRAP"
+		fi
+	fi
+	PENDING_BACKUP_WRAP=""
+	PENDING_BACKUP_DIR=""
+	PENDING_DST_DIR=""
+
+	if [ -n "$ACTIVE_TMP_FILE" ] && { [ -e "$ACTIVE_TMP_FILE" ] || [ -L "$ACTIVE_TMP_FILE" ]; }; then
+		rm -f "$ACTIVE_TMP_FILE"
+	fi
+	ACTIVE_TMP_FILE=""
+
 	if [ -n "$ACTIVE_TMP_DIR" ] && [ -d "$ACTIVE_TMP_DIR" ]; then
 		rm -rf "$ACTIVE_TMP_DIR"
 	fi
+	ACTIVE_TMP_DIR=""
+
 	if [ -n "$WORK_TMP_DIR" ] && [ -d "$WORK_TMP_DIR" ]; then
 		rm -rf "$WORK_TMP_DIR"
 	fi
+	WORK_TMP_DIR=""
 }
-trap cleanup_tmp EXIT HUP INT TERM
+
+on_signal() {
+	sig="$1"
+	cleanup_tmp
+	trap - EXIT HUP INT TERM
+	case "$sig" in
+	HUP) exit 129 ;;
+	INT) exit 130 ;;
+	TERM) exit 143 ;;
+	*) exit 1 ;;
+	esac
+}
+
+trap cleanup_tmp EXIT
+trap 'on_signal HUP' HUP
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
 
 WORK_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sync-claude-plugin.XXXXXX")"
 
@@ -172,22 +218,31 @@ write_entry_list() {
 	return 0
 }
 
+# Atomically publish a file via a sibling temp file so the destination is never
+# missing or truncated if copy or chmod fails.
 copy_file_deterministic() {
 	src="$1"
 	dst="$2"
 	dst_parent="$(dirname -- "$dst")"
+	dst_base="$(basename -- "$dst")"
 	if [ -L "$dst_parent" ]; then
 		echo "error: refusing to write through symlinked directory: $dst_parent" >&2
 		exit 1
 	fi
-	mkdir -p "$dst_parent"
-	rm -f "$dst"
-	cp "$src" "$dst"
-	if [ -x "$src" ]; then
-		chmod 0755 "$dst"
-	else
-		chmod 0644 "$dst"
+	if [ ! -d "$dst_parent" ]; then
+		mkdir -p "$dst_parent"
+		chmod 0755 "$dst_parent"
 	fi
+	tmp_file="$(mktemp "$dst_parent/.${dst_base}.tmp.XXXXXX")"
+	ACTIVE_TMP_FILE="$tmp_file"
+	cp "$src" "$tmp_file"
+	if [ -x "$src" ]; then
+		chmod 0755 "$tmp_file"
+	else
+		chmod 0644 "$tmp_file"
+	fi
+	mv -f "$tmp_file" "$dst"
+	ACTIVE_TMP_FILE=""
 }
 
 check_file_parity() {
@@ -236,7 +291,10 @@ sync_skill() {
 		exit 1
 	fi
 
-	mkdir -p "$PLUGIN_DIR/skills"
+	if [ ! -d "$PLUGIN_DIR/skills" ]; then
+		mkdir -p "$PLUGIN_DIR/skills"
+		chmod 0755 "$PLUGIN_DIR/skills"
+	fi
 	tmp_dir="$(mktemp -d "$PLUGIN_DIR/skills/.${skill}.tmp.XXXXXX")"
 	ACTIVE_TMP_DIR="$tmp_dir"
 
@@ -251,6 +309,7 @@ sync_skill() {
 			exit 1
 		elif [ -d "$src_path" ]; then
 			mkdir -p "$dst_path"
+			chmod 0755 "$dst_path"
 		elif [ -f "$src_path" ]; then
 			copy_file_deterministic "$src_path" "$dst_path"
 		else
@@ -259,9 +318,36 @@ sync_skill() {
 		fi
 	done <"$list_file"
 
-	rm -rf "$dst_dir"
-	mv "$tmp_dir" "$dst_dir"
+	# Explicitly set 0755 on the staged skill root (mktemp -d uses 0700)
+	# before publishing.
+	chmod 0755 "$tmp_dir"
+
+	# Preserve the previous live skill in a sibling backup wrapper until the
+	# new tree is published so rename failure or interruption rolls back cleanly.
+	backup_wrap=""
+	backup_dir=""
+	if [ -e "$dst_dir" ] || [ -L "$dst_dir" ]; then
+		backup_wrap="$(mktemp -d "$PLUGIN_DIR/skills/.${skill}.bak.XXXXXX")"
+		backup_dir="$backup_wrap/$skill"
+		PENDING_BACKUP_WRAP="$backup_wrap"
+		PENDING_BACKUP_DIR="$backup_dir"
+		PENDING_DST_DIR="$dst_dir"
+		mv "$dst_dir" "$backup_dir"
+	fi
+
+	if ! mv "$tmp_dir" "$dst_dir"; then
+		echo "error: failed to publish staged skill directory: $dst_dir" >&2
+		exit 1
+	fi
+
+	# Published: disarm rollback and remove the superseded backup wrapper.
 	ACTIVE_TMP_DIR=""
+	PENDING_BACKUP_DIR=""
+	PENDING_DST_DIR=""
+	if [ -n "$backup_wrap" ]; then
+		rm -rf "$backup_wrap"
+		PENDING_BACKUP_WRAP=""
+	fi
 }
 
 check_skill() {
