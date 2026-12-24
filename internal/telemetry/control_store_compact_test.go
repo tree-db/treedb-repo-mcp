@@ -197,6 +197,11 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 		t.Fatalf("SyncDurable after keep batch: %v", err)
 	}
 
+	// Snapshot value-log usage before Prune: deleting 4,000 records individually
+	// takes long enough under -race that TreeDB background maintenance can
+	// already reclaim sealed old-cohort segments before preUsage below.
+	prePruneUsage := store.ScanDBDirStorageUsage(dbDir)
+
 	// Prune exactly the old 80% (4,000 records).
 	pruneNow := time.Unix(cutUnix, 0).UTC().Add(time.Hour)
 	delEvents, delTurns, err := cs.Prune(pruneNow, time.Hour, time.Hour)
@@ -224,8 +229,8 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 	postUsage := store.ScanDBDirStorageUsage(dbDir)
 	postBytes := dirTotalBytesForTest(t, dbDir)
 	reductionPct := float64(preBytes-postBytes) * 100.0 / float64(preBytes)
-	t.Logf("control-db 5000-churn compaction: pre=%d B (idx=%d leaf=%d vlog=%d) post=%d B (idx=%d leaf=%d vlog=%d) reduction=%.1f%% leafPackUnsupported=%v beforeDebt=%+v remainingDebt=%+v",
-		preBytes, preUsage.IndexDBBytes, preUsage.LeafLogBytes, preUsage.ValueLogBytes,
+	t.Logf("control-db 5000-churn compaction: pre=%d B (idx=%d leaf=%d prePruneVlog=%d preCompactVlog=%d) post=%d B (idx=%d leaf=%d vlog=%d) reduction=%.1f%% leafPackUnsupported=%v beforeDebt=%+v remainingDebt=%+v",
+		preBytes, preUsage.IndexDBBytes, preUsage.LeafLogBytes, prePruneUsage.ValueLogBytes, preUsage.ValueLogBytes,
 		postBytes, postUsage.IndexDBBytes, postUsage.LeafLogBytes, postUsage.ValueLogBytes,
 		reductionPct, stats.LeafPackUnsupported, stats.BeforeDebt, stats.RemainingDebt)
 	if runtime.GOOS == "linux" && stats.LeafPackUnsupported {
@@ -295,8 +300,8 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 	}
 
 	finalUsage := store.ScanDBDirStorageUsage(dbDir)
-	if finalUsage.ValueLogBytes >= preUsage.ValueLogBytes {
-		t.Fatalf("expected value-log reclamation after pruning the sealed cohort: before=%d after=%d", preUsage.ValueLogBytes, finalUsage.ValueLogBytes)
+	if finalUsage.ValueLogBytes >= prePruneUsage.ValueLogBytes {
+		t.Fatalf("expected value-log reclamation after pruning the sealed cohort: prePrune=%d preCompact=%d after=%d", prePruneUsage.ValueLogBytes, preUsage.ValueLogBytes, finalUsage.ValueLogBytes)
 	}
 	// Verify all remaining records are readable.
 	turns, err := cs.ListTurns(TurnFilter{Limit: keepTurns + 50})
