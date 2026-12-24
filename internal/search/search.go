@@ -575,7 +575,7 @@ func searchTextWithBudgetRetry(col *collections.Collection, opts collections.Tex
 }
 
 func searchHybridWithRetry(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
-	const maxAttempts = 3
+	const maxAttempts = 8
 	var (
 		resp collections.HybridSearchResponse
 		err  error
@@ -594,6 +594,20 @@ func searchHybridWithRetry(col *collections.Collection, opts collections.HybridS
 				}
 			}
 			return resp, err
+		}
+		if attempt >= 2 && attempt+1 < maxAttempts {
+			delay := time.Duration(attempt-1) * 2 * time.Millisecond
+			if opts.Context != nil {
+				timer := time.NewTimer(delay)
+				select {
+				case <-opts.Context.Done():
+					timer.Stop()
+					return collections.HybridSearchResponse{}, opts.Context.Err()
+				case <-timer.C:
+				}
+			} else {
+				time.Sleep(delay)
+			}
 		}
 	}
 	return resp, err

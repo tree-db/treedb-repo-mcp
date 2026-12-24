@@ -92,6 +92,8 @@ type RepoSyncStats struct {
 	SymbolsWritten      int    `json:"symbols_written,omitempty"`
 	EdgesWritten        int    `json:"edges_written,omitempty"`
 	OversizedEmbedTexts int    `json:"oversized_embed_texts,omitempty"`
+	ReachIncremental    bool   `json:"reach_incremental,omitempty"`
+	ReachFallbackReason string `json:"reach_fallback_reason,omitempty"`
 	// FilesDeferred counts PDFs whose present content is not indexed yet;
 	// OCRPagesFailed counts pages that could not be read in this sync, and
 	// NextRetryAt is the earliest scheduled retry (Unix seconds, 0 = none).
@@ -349,6 +351,8 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 			logSyncTimings(err)
 			return stats, fmt.Errorf("rebuild native code graph reach index: %w", err)
 		}
+		stats.ReachIncremental = rStats.Incremental
+		stats.ReachFallbackReason = rStats.FallbackReason
 		if rStats.Incremental {
 			reachMode = "inc"
 		} else if rStats.FallbackReason != "" {
