@@ -710,6 +710,10 @@ func TestStore_ColumnHygiene_DetectsInsertOnlyLivePartFragmentation(t *testing.T
 		t.Fatalf("expected MaintainColumnHygieneIfNeeded didWork=true for 18 insert-only live parts")
 	}
 	hygiene := telemetry.InspectStoreStorageHygiene(ctx, "snissn/insert-only", st)
+	if store.DefaultColumnAssetSegmentsWarnBudget != telemetry.StorageWarnColumnAssetSegmentFiles {
+		t.Fatalf("DefaultColumnAssetSegmentsWarnBudget=%d != telemetry.StorageWarnColumnAssetSegmentFiles=%d",
+			store.DefaultColumnAssetSegmentsWarnBudget, telemetry.StorageWarnColumnAssetSegmentFiles)
+	}
 	if len(hygiene.Warnings) != 0 {
 		t.Fatalf("expected 0 storage hygiene warnings after insert-only compaction, got %+v", hygiene.Warnings)
 	}

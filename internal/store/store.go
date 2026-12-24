@@ -97,9 +97,16 @@ const (
 	// headroom without thrashing HNSW rebuilds every few polls.
 	DefaultColumnAssetSegmentsSoftBudget = 80
 
+	// DefaultColumnAssetSegmentsWarnBudget matches telemetry's column_assets
+	// segment warning threshold (96). When projected segment count remains above
+	// this budget after GC and cheaper soft-budget candidates, mixed-part
+	// collections with 1..7 mutation parts are admitted so hygiene does not leave
+	// segment-pressure warnings unresolved.
+	DefaultColumnAssetSegmentsWarnBudget = 96
+
 	// minPartsForSoftSegmentBudgetCompaction avoids rewriting a large collection
 	// with only a few mutation parts (and forcing a full HNSW rebuild) when
-	// relieving DB-wide segment file pressure.
+	// relieving DB-wide segment file pressure below the warning threshold.
 	minPartsForSoftSegmentBudgetCompaction = 8
 )
 
@@ -2868,39 +2875,21 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		}
 	}
 	if !dbSegsOK || projectedDBSegments > DefaultColumnAssetSegmentsSoftBudget {
-		var softIdx []int
+		cands := make([]softBudgetCompactionCandidate, 0, len(items))
 		for i := range items {
 			it := &items[i]
 			if it.definitelyEmpty || it.compactParts || !it.hasTSPlan {
 				continue
 			}
-			// Insert-only compaction (MutationPartsBefore == 0) merges parts cheaply
-			// without rewriting the collection or forcing a full vector rebuild, so
-			// require LivePartsBefore >= 8; when mutation parts are present, also
-			// require MutationPartsBefore >= 8 so a few mutations never trigger a
-			// full collection rewrite + HNSW rebuild under soft-budget pressure.
-			if it.ts.LivePartsBefore >= minPartsForSoftSegmentBudgetCompaction &&
-				(it.ts.MutationPartsBefore == 0 || it.ts.MutationPartsBefore >= minPartsForSoftSegmentBudgetCompaction) {
-				softIdx = append(softIdx, i)
-			}
+			cands = append(cands, softBudgetCompactionCandidate{
+				index:         i,
+				colName:       it.colName,
+				liveParts:     it.ts.LivePartsBefore,
+				mutationParts: it.ts.MutationPartsBefore,
+				totalBytes:    it.ts.ColumnAssetsTotalBytes,
+			})
 		}
-		sort.Slice(softIdx, func(a, b int) bool {
-			ia, ib := &items[softIdx[a]], &items[softIdx[b]]
-			if ia.ts.LivePartsBefore != ib.ts.LivePartsBefore {
-				return ia.ts.LivePartsBefore > ib.ts.LivePartsBefore
-			}
-			if ia.ts.MutationPartsBefore != ib.ts.MutationPartsBefore {
-				return ia.ts.MutationPartsBefore > ib.ts.MutationPartsBefore
-			}
-			if ia.ts.ColumnAssetsTotalBytes != ib.ts.ColumnAssetsTotalBytes {
-				return ia.ts.ColumnAssetsTotalBytes < ib.ts.ColumnAssetsTotalBytes
-			}
-			return ia.colName < ib.colName
-		})
-		for _, idx := range softIdx {
-			if dbSegsOK && projectedDBSegments <= DefaultColumnAssetSegmentsSoftBudget {
-				break
-			}
+		for _, idx := range selectSoftBudgetCompactionIndexes(cands, projectedDBSegments, dbSegsOK) {
 			it := &items[idx]
 			it.compactParts = true
 			if saved := it.ts.LivePartsBefore - 1; saved > 0 {
@@ -2965,7 +2954,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 				reasons = append(reasons, fmt.Sprintf("%s:column_compact(parts=%d->%d,mut=%d->%d)",
 					it.colName, cStats.PartsBefore, cStats.PartsAfter, cStats.MutationPartsBefore, cStats.MutationPartsAfter))
 				addGCCol(it.col)
-				if s.canRebuildVectorIndexForCol(it.col, it.allowPending) {
+				if shouldForceVectorRebuildAfterCompact(cStats, s.canRebuildVectorIndexForCol(it.col, it.allowPending)) {
 					forceColRebuild = true
 				}
 			} else if csNow := it.col.Meta().Options.ColumnStore; csNow != nil && csNow.ActiveManifest != nil && csNow.PhysicalMutationParts == 0 {
@@ -2978,7 +2967,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 
 		rebuilt := false
 		reason := ""
-		if (!it.softBudgetOnly || forceColRebuild) && s.canRebuildVectorIndexForCol(it.col, it.allowPending) {
+		if (!it.softBudgetOnly || didColCompact || forceColRebuild) && s.canRebuildVectorIndexForCol(it.col, it.allowPending) {
 			var (
 				cStatusDur  time.Duration
 				cRebuildDur time.Duration
@@ -3298,6 +3287,82 @@ func waitRetryBackoff(ctx context.Context, attempt int) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+func shouldForceVectorRebuildAfterCompact(cStats collections.ColumnStoreCompactStats, canRebuild bool) bool {
+	if !canRebuild || !cStats.Compacted {
+		return false
+	}
+	// Mutation rewrites replace row sets and should force a vector rebuild.
+	// Insert-only merges (MutationPartsBefore == 0) defer to
+	// ShouldRebuildVectorIndexReason so if the engine invalidates the base graph
+	// (RebuildNeeded=true) it still rebuilds, whereas if the graph remains valid
+	// with an active online delta below threshold it avoids an unnecessary HNSW
+	// rebuild.
+	return cStats.MutationPartsBefore > 0
+}
+
+type softBudgetCompactionCandidate struct {
+	index         int
+	colName       string
+	liveParts     int
+	mutationParts int
+	totalBytes    int64
+}
+
+// selectSoftBudgetCompactionIndexes chooses collections to compact under
+// DB-wide column_assets segment pressure. Pass 1 (target <= 80) selects
+// collections with >=8 live parts that are either insert-only (0 mutations) or
+// have >=8 mutation parts so a few mutations never trigger full rewrites under
+// ordinary pressure. If projected segments still exceed the warning threshold
+// (>96), Pass 2 admits mixed-part collections with 1..7 mutation parts down to
+// <=96 so telemetry warnings are resolved.
+func selectSoftBudgetCompactionIndexes(cands []softBudgetCompactionCandidate, projectedDBSegments int, dbSegsOK bool) []int {
+	if len(cands) == 0 || (dbSegsOK && projectedDBSegments <= DefaultColumnAssetSegmentsSoftBudget) {
+		return nil
+	}
+	selected := make([]bool, len(cands))
+	var out []int
+	runPass := func(targetBudget int, allowLowMutation bool) {
+		var eligible []int
+		for i, c := range cands {
+			if selected[i] || c.liveParts < minPartsForSoftSegmentBudgetCompaction {
+				continue
+			}
+			if !allowLowMutation && c.mutationParts > 0 && c.mutationParts < minPartsForSoftSegmentBudgetCompaction {
+				continue
+			}
+			eligible = append(eligible, i)
+		}
+		sort.Slice(eligible, func(a, b int) bool {
+			ia, ib := cands[eligible[a]], cands[eligible[b]]
+			if ia.liveParts != ib.liveParts {
+				return ia.liveParts > ib.liveParts
+			}
+			if ia.mutationParts != ib.mutationParts {
+				return ia.mutationParts > ib.mutationParts
+			}
+			if ia.totalBytes != ib.totalBytes {
+				return ia.totalBytes < ib.totalBytes
+			}
+			return ia.colName < ib.colName
+		})
+		for _, pos := range eligible {
+			if dbSegsOK && projectedDBSegments <= targetBudget {
+				break
+			}
+			selected[pos] = true
+			out = append(out, cands[pos].index)
+			if saved := cands[pos].liveParts - 1; saved > 0 {
+				projectedDBSegments -= saved
+			}
+		}
+	}
+	runPass(DefaultColumnAssetSegmentsSoftBudget, false)
+	if dbSegsOK && projectedDBSegments > DefaultColumnAssetSegmentsWarnBudget {
+		runPass(DefaultColumnAssetSegmentsWarnBudget, true)
+	}
+	return out
 }
 
 func (s *Store) rebuildCollectionVectorIndexLocked(ctx context.Context, col *collections.Collection, liveDocs uint64, force bool) (bool, error) {

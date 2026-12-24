@@ -604,11 +604,11 @@ func searchHybridWithRetryFunc(
 		}
 		attemptOpts := opts
 		var cancel context.CancelFunc
-		// Preserve both attempt 0 and an immediate first retry (attempt 1)
-		// under the caller's context so a slow initial query interrupted by a
-		// single concurrent write always gets one fresh retry. Apply the
-		// 150 ms budget to later retries (attempt >= 2).
-		if attempt >= 2 {
+		// Preserve attempts 0..2 immediately under the caller's context
+		// (matching the previous 3-attempt behavior) so slow queries interrupted
+		// by concurrent writes keep full caller-deadline coverage. Apply
+		// backoff and the 150 ms helper budget to later retries (attempt >= 3).
+		if attempt >= 3 {
 			if retryDeadline.IsZero() {
 				retryDeadline = time.Now().Add(maxLateRetryDur)
 			}
@@ -616,7 +616,7 @@ func searchHybridWithRetryFunc(
 			if remaining <= 0 {
 				return resp, lastErr
 			}
-			delay := time.Duration(attempt-1) * 2 * time.Millisecond
+			delay := time.Duration(attempt-2) * 2 * time.Millisecond
 			if delay > remaining {
 				delay = remaining
 			}
@@ -647,7 +647,7 @@ func searchHybridWithRetryFunc(
 			cancel()
 		}
 		if err == nil || !errors.Is(err, collections.ErrHybridSearchStaleIndex) {
-			if err != nil && attempt >= 2 && errors.Is(err, context.DeadlineExceeded) && (baseCtx == nil || baseCtx.Err() == nil) {
+			if err != nil && attempt >= 3 && errors.Is(err, context.DeadlineExceeded) && (baseCtx == nil || baseCtx.Err() == nil) {
 				return resp, lastErr
 			}
 			if err == nil && opts.IncludeDocuments && col != nil {
