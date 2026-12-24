@@ -313,12 +313,13 @@ func TestTraceSummaries_IncrementalWriteOverwriteAndCrashDirty(t *testing.T) {
 		t.Fatalf("unexpected summary after append: %+v", afterAppend.Traces[0])
 	}
 
-	// Simulate an attempted duplicate write: must fail cleanly (document already exists)
-	// and must not double-count or corrupt the trace summary.
-	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+	// Simulate a duplicate write: must skip the repeat cleanly (err==nil,
+	// Accepted==0, Duplicates==1, Rejected==0) and must not double-count or
+	// corrupt the trace summary.
+	if dupRes, err := ts.WriteSpans(ctx, []SpanRecord{
 		{TraceID: "inc-1", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: baseNs, DurationMs: 100, InputTokens: 70, OutputTokens: 25},
-	}); err == nil {
-		t.Fatal("expected duplicate WriteSpans to fail")
+	}); err != nil || dupRes.Accepted != 0 || dupRes.Duplicates != 1 || dupRes.Rejected != 0 {
+		t.Fatalf("duplicate WriteSpans = %+v, err=%v; want Accepted=0 Duplicates=1 Rejected=0 err=nil", dupRes, err)
 	}
 	if err := ts.reconcileDirtySummaries(ctx); err != nil {
 		t.Fatalf("reconcileDirtySummaries: %v", err)
