@@ -75,7 +75,7 @@ function Panel({ id, title, badges, actions, children }: { id: string; title: st
 }
 
 function ComputePage({ loaded, stale, failure }: PageProps<Answer>) {
-  const { state, ui } = useFrame();
+  const { root, state, ui } = useFrame();
   const acts = useNewActs(everything);
   const { here } = acts;
   const [form, setForm] = useState({ host: false, lease: false });
@@ -138,6 +138,13 @@ function ComputePage({ loaded, stale, failure }: PageProps<Answer>) {
   useLayoutEffect(() => {
     if (data) ui.setSearchSummary(hosts.length + waiting.shown.length + leases.shown.length, (pool?.hosts?.length || 0) + waiting.all.length + leases.all.length, 'items');
   });
+  useLayoutEffect(() => {
+    if (!toLeases || !loaded || stale) return;
+    const panel = root.querySelector('#leasesPanel');
+    if (!panel) return;
+    toLeases = false;
+    panel.scrollIntoView({ block: 'start' });
+  }, [loaded, stale, root]);
 
   const old = [poolError && pool && `Compute Pool: ${poolError}`, heldError && held && `Cooperative Leases: ${heldError}`].filter(Boolean).join(' · ');
   const abandoned = held ? countsOf(held).stale : 0;
@@ -242,12 +249,9 @@ export default {
     follow(frame);
     page.mount(frame);
   },
-  async refresh(frame: Frame, signal?: AbortSignal) {
+  refresh(frame: Frame, signal?: AbortSignal) {
     follow(frame);
-    await page.refresh(frame, signal);
-    if (signal?.aborted || !toLeases) return;
-    toLeases = false;
-    frame.root.querySelector('#leasesPanel')?.scrollIntoView({ block: 'start' });
+    return page.refresh(frame, signal);
   },
   onSearch(frame: Frame) {
     now = frame;

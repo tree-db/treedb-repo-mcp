@@ -879,6 +879,67 @@ describe('AppShell React SPA', () => {
     expect(reviewRequests).toContain('tree-db/canonical-repo');
   });
 
+  test('scrolls #leasesPanel into view on lazy Compute route after React commits abandoned leases', async () => {
+    const origScroll = HTMLElement.prototype.scrollIntoView;
+    const scrolled: { id: string; hasAbandonBtn: boolean }[] = [];
+    HTMLElement.prototype.scrollIntoView = function scrollIntoViewMock() {
+      scrolled.push({
+        id: this.id,
+        hasAbandonBtn: Boolean(this.querySelector('[data-action="release-all-stale"]')),
+      });
+    };
+
+    try {
+      const baseFake = makeFakeFetch();
+      const staleLeasesPayload = {
+        leases: [{
+          lease_id: 'l-stale-1',
+          resource: 'pr:948',
+          repo: 'tree-db/treedb-repo-mcp',
+          holder_agent_id: 'old-worker',
+          state: 'stale',
+          is_stale: true,
+          stale_for_sec: 120,
+        }],
+        counts: { active: 0, stale: 1, open: 1 },
+      };
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const clean = url.split('?')[0];
+        if (clean === '/api/batch' && init?.method === 'POST') {
+          const reqBody = JSON.parse(String(init.body || '{}')) as { requests?: { id: string; path: string }[] };
+          const results: Record<string, { status: number; body: unknown }> = {};
+          for (const item of reqBody.requests || []) {
+            if (item.path.split('?')[0] === '/api/leases') {
+              results[item.id] = { status: 200, body: staleLeasesPayload };
+            } else {
+              const sub = await baseFake.mock(item.path, { method: 'GET' });
+              results[item.id] = { status: sub.status, body: await sub.json() };
+            }
+          }
+          return jsonResp({ results });
+        }
+        if (clean === '/api/leases') return jsonResp(staleLeasesPayload);
+        return baseFake.mock(input, init);
+      }) as unknown as typeof fetch;
+
+      history.replaceState(null, '', '/dashboard?view=compute&status=stale');
+      await act(async () => {
+        root = createRoot(container);
+        root.render(<AppShell />);
+      });
+      for (let i = 0; i < 40; i += 1) {
+        if (scrolled.some((s) => s.id === 'leasesPanel')) break;
+        await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+      }
+
+      // Must scroll only after #leasesPanel and its abandoned-lease Retire button are committed to DOM.
+      expect(scrolled).toEqual([{ id: 'leasesPanel', hasAbandonBtn: true }]);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = origScroll;
+    }
+  });
+
   test('zero legacy app-alias externals remain in web/dashboard config or source', () => {
     const legacyPrefix = ['@', 'app/'].join('');
     const dashDir = resolve(import.meta.dirname, '..');
