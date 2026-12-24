@@ -12,7 +12,7 @@ require (
 	github.com/zeebo/xxh3 v1.2.0
 	golang.org/x/sys v0.48.0
 	gopkg.in/yaml.v3 v3.0.1
-	treedb.dev v0.1.24
+	treedb.dev v0.1.25-0.20261224014956-602cf0ac7871
 )
 
 require (
@@ -27,6 +27,7 @@ require (
 	github.com/parquet-go/jsonlite v1.5.7 // indirect
 	github.com/parquet-go/parquet-go v0.33.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.36-0.20261212211254-8812da3e29e4 // indirect
+	github.com/prince776/go-dst-kit v0.4.0 // indirect
 	github.com/tidwall/btree v1.8.1 // indirect
 	github.com/tidwall/gjson v1.14.3 // indirect
 	github.com/tidwall/match v1.1.1 // indirect

@@ -939,7 +939,7 @@ func TestTraceStore_CompactStorageOptionsAllowsCoalesceAndSmallLaneConsolidation
 	}
 }
 
-func TestTraceStore_PruneStripRLSChunksSingleDocAndYields(t *testing.T) {
+func TestTraceStore_PruneStripRLSChunksBatchesAndYields(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "traces-db")
 	ts, err := OpenTraceStore(dir, TraceStoreOptions{
 		RawPayloadTTL:   14 * 24 * time.Hour,
@@ -957,7 +957,7 @@ func TestTraceStore_PruneStripRLSChunksSingleDocAndYields(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	oldTs := now.Add(-20 * 24 * time.Hour).UnixNano()
-	const total = 4
+	const total = pruneStripRLSUpdateChunk + 4
 	batch := make([]SpanRecord, total)
 	for i := range batch {
 		batch[i] = SpanRecord{
@@ -1042,13 +1042,11 @@ func TestTraceStore_PruneStripRLSChunksSingleDocAndYields(t *testing.T) {
 	mu.Lock()
 	gotCursors := append([]int(nil), stripCursors...)
 	mu.Unlock()
-	if len(gotCursors) != total {
-		t.Fatalf("strip chunks = %d (%v), want %d (1 doc per lock_write hold under RLS)", len(gotCursors), gotCursors, total)
+	wantCursors := []int{pruneStripRLSUpdateChunk, total}
+	if len(gotCursors) != len(wantCursors) || gotCursors[0] != wantCursors[0] || gotCursors[1] != wantCursors[1] {
+		t.Fatalf("strip chunks = %v, want %v (batched UpdateBatchContext chunks under RLS)", gotCursors, wantCursors)
 	}
 	for i := 0; i < total; i++ {
-		if gotCursors[i] != i+1 {
-			t.Fatalf("stripCursors = %v, want [1 2 3 4]", gotCursors)
-		}
 		got, ok, err := ts.GetSpan(ctx, batch[i].TraceID, batch[i].SpanID)
 		if err != nil || !ok {
 			t.Fatalf("GetSpan(%d): ok=%v err=%v", i, ok, err)
@@ -1056,6 +1054,8 @@ func TestTraceStore_PruneStripRLSChunksSingleDocAndYields(t *testing.T) {
 		if !got.PayloadStripped || got.InputText != "" || got.OutputText != "" {
 			t.Fatalf("span %d not stripped: %+v", i, got)
 		}
+	}
+	for i := range wantCursors {
 		live, ok, err := ts.GetSpan(ctx, fmt.Sprintf("rls-live-tr-%d", i+1), "sp-live")
 		if err != nil || !ok || live.InputText != "live during rls strip" {
 			t.Fatalf("concurrent live span %d lost: ok=%v err=%v got=%+v", i+1, ok, err, live)
@@ -1423,5 +1423,57 @@ func TestTraceStore_PruneStripWatermarkCrossesEpochAndRewindsOnZeroTimestamp(t *
 	}
 	if pr2.StrippedPayloads != 1 {
 		t.Fatalf("Prune(2) StrippedPayloads=%d, want 1 (epoch-zero backfill must rewind watermark)", pr2.StrippedPayloads)
+	}
+}
+
+func TestTraceStore_PruneRLSStripBatches16SpansPerCommit(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{
+		RawPayloadTTL:   7 * 24 * time.Hour,
+		MetadataTTL:     30 * 24 * time.Hour,
+		EnableEngineRLS: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	oldStart := now.Add(-10 * 24 * time.Hour).UnixNano()
+
+	const total = 16
+	spans := make([]SpanRecord, total)
+	for i := 0; i < total; i++ {
+		spans[i] = SpanRecord{
+			TraceID:   fmt.Sprintf("rls-batch-tr-%02d", i),
+			SpanID:    fmt.Sprintf("sp-%02d", i),
+			TenantID:  "tenant-a",
+			StartNs:   oldStart + int64(i)*int64(time.Second),
+			InputText: fmt.Sprintf("payload-%02d", i),
+		}
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	genBefore := ts.pruneStripGen.Load()
+	pr, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if pr.StrippedPayloads != total {
+		t.Fatalf("StrippedPayloads=%d, want %d", pr.StrippedPayloads, total)
+	}
+	// All 16 spans must commit in a single atomic UpdateBatchContext chunk
+	// (pruneStripGen increments once per chunk, not 16 times).
+	if gotBatches := ts.pruneStripGen.Load() - genBefore; gotBatches != 1 {
+		t.Fatalf("RLS Prune(strip) executed %d update commits for %d spans, want 1 batched commit", gotBatches, total)
+	}
+	for i := 0; i < total; i++ {
+		got, ok, err := ts.GetSpan(ctx, spans[i].TraceID, spans[i].SpanID)
+		if err != nil || !ok || !got.PayloadStripped || got.InputText != "" {
+			t.Fatalf("span %d not stripped cleanly: ok=%v err=%v stripped=%v input=%q", i, ok, err, got.PayloadStripped, got.InputText)
+		}
 	}
 }

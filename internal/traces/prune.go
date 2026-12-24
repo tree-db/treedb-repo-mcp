@@ -24,8 +24,8 @@ const (
 	pruneDeleteChunk         = 128
 	pruneStripScanChunk      = 64
 	pruneStripUpdateChunk    = 16
-	pruneStripRLSUpdateChunk = 1
-	pruneStripRLSScanChunk   = 32
+	pruneStripRLSUpdateChunk = 16
+	pruneStripRLSScanChunk   = 64
 	pruneStripPrepBudget     = 250 * time.Millisecond
 	pruneStripSlowHoldLog    = 2 * time.Second
 	pruneStripScanWindow     = 6 * time.Hour
@@ -404,10 +404,10 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					if col == nil {
 						return res, nil
 					}
-					// When engine RLS is enabled, UpdateBatchJSONContext executes each
-					// replacement as an independent sequential UpdateContext commit;
-					// cap the write-lock hold to 1 update (and smaller scan chunk) so
-					// concurrent writers are never starved across dozens of commits.
+					// UpdateBatchJSONContext now executes all replacements in a single
+					// atomic Collection.UpdateBatchContext commit (matching non-RLS
+					// UpdateBatch), so RLS pruning uses the same 16-span update chunk
+					// and 64-span scan chunk to cut commit & rootpublication churn 16x.
 					rlsEnabled := col.RLSEnabled()
 					scanLimit := pruneStripScanChunk
 					updateLimit := pruneStripUpdateChunk

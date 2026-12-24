@@ -285,22 +285,20 @@ func InsertBatchJSON(col *collections.Collection, ids, rawJSONDocs [][]byte) ([]
 	return col.InsertBatchWithTemplateV1Encoder(ids, encoded, &enc)
 }
 
-// UpdateBatchJSON replaces a batch of documents in col with rawJSONDocs,
-// encoding each replacement for TemplateV1 when col uses DocumentFormatTemplateV1.
-func UpdateBatchJSON(col *collections.Collection, ids, rawJSONDocs [][]byte) ([]collections.UpdateBatchResult, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	if len(ids) != len(rawJSONDocs) {
-		return nil, fmt.Errorf("doccodec: UpdateBatchJSON id/doc count mismatch (%d vs %d)", len(ids), len(rawJSONDocs))
-	}
+func buildUpdateBatchItems(ctx context.Context, col *collections.Collection, ids, rawJSONDocs [][]byte) ([]collections.UpdateBatchItem, error) {
 	templateV1 := IsTemplateV1(col)
+	var enc collections.TemplateV1Encoder
 	items := make([]collections.UpdateBatchItem, len(ids))
 	for i := range ids {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		doc := rawJSONDocs[i]
 		if templateV1 {
 			var err error
-			doc, err = collections.EncodeTemplateV1DocumentJSON(doc)
+			doc, err = enc.EncodeDocumentJSON(doc)
 			if err != nil {
 				return nil, fmt.Errorf("doccodec: encode template-v1 update %d: %w", i, err)
 			}
@@ -313,14 +311,36 @@ func UpdateBatchJSON(col *collections.Collection, ids, rawJSONDocs [][]byte) ([]
 			},
 		}
 	}
+	return items, nil
+}
+
+// UpdateBatchJSON replaces a batch of documents in col with rawJSONDocs,
+// encoding each replacement for TemplateV1 when col uses DocumentFormatTemplateV1.
+func UpdateBatchJSON(col *collections.Collection, ids, rawJSONDocs [][]byte) ([]collections.UpdateBatchResult, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if len(ids) != len(rawJSONDocs) {
+		return nil, fmt.Errorf("doccodec: UpdateBatchJSON id/doc count mismatch (%d vs %d)", len(ids), len(rawJSONDocs))
+	}
+	items, err := buildUpdateBatchItems(nil, col, ids, rawJSONDocs)
+	if err != nil {
+		return nil, err
+	}
 	return col.UpdateBatch(items)
 }
 
 // UpdateBatchJSONContext replaces a batch of documents in col with rawJSONDocs
-// using ctx for engine-level RLS authorization when RLS is enabled on col.
+// in a single atomic Collection.UpdateBatchContext commit using ctx for
+// engine-level RLS authorization when RLS is enabled on col.
 func UpdateBatchJSONContext(ctx context.Context, col *collections.Collection, ids, rawJSONDocs [][]byte) error {
 	if len(ids) == 0 {
 		return nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	if !col.RLSEnabled() {
 		_, err := UpdateBatchJSON(col, ids, rawJSONDocs)
@@ -329,27 +349,12 @@ func UpdateBatchJSONContext(ctx context.Context, col *collections.Collection, id
 	if len(ids) != len(rawJSONDocs) {
 		return fmt.Errorf("doccodec: UpdateBatchJSONContext id/doc count mismatch (%d vs %d)", len(ids), len(rawJSONDocs))
 	}
-	templateV1 := IsTemplateV1(col)
-	for i := range ids {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		doc := rawJSONDocs[i]
-		if templateV1 {
-			var err error
-			doc, err = collections.EncodeTemplateV1DocumentJSON(doc)
-			if err != nil {
-				return fmt.Errorf("doccodec: encode template-v1 update %d: %w", i, err)
-			}
-		}
-		replacement := doc
-		if _, _, err := col.UpdateContext(ctx, ids[i], func([]byte) ([]byte, bool, error) {
-			return replacement, true, nil
-		}); err != nil {
-			return err
-		}
+	items, err := buildUpdateBatchItems(ctx, col, ids, rawJSONDocs)
+	if err != nil {
+		return err
 	}
-	return nil
+	_, err = col.UpdateBatchContext(ctx, items)
+	return err
 }
 
 // GetJSON reads a single document from col and materializes it to JSON when

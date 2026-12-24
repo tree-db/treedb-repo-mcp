@@ -309,3 +309,88 @@ func TestScanChunkChildIDsByPrefix_SkipsKeysBeforeHash(t *testing.T) {
 		t.Fatalf("ChunkChildren after delete: len=%d err=%v", len(afterChildren), err)
 	}
 }
+
+func TestUpdateBatchJSONContext_RLSAtomicBatch(t *testing.T) {
+	for _, format := range []collections.DocumentFormat{
+		collections.DocumentFormatJSON,
+		collections.DocumentFormatTemplateV1,
+	} {
+		t.Run(string(format), func(t *testing.T) {
+			opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, t.TempDir())
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			opts.BackgroundIndexVacuumInterval = -1
+			opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+
+			backend, closeDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+			if err != nil {
+				t.Fatalf("open backend: %v", err)
+			}
+			defer closeDB()
+
+			mgr := collections.NewCollectionManager(backend)
+			defer mgr.Close()
+
+			meta := &collections.CollectionMeta{
+				Name:    "rls_batch_" + string(format),
+				Options: collections.CollectionOptions{DocumentFormat: format},
+			}
+			if _, err := mgr.CreateCollection(meta); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection(meta.Name)
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			ids := [][]byte{[]byte("a1"), []byte("a2"), []byte("b1")}
+			docs := [][]byte{
+				[]byte(`{"id":"a1","tenant_id":"tenant-a","v":"1"}`),
+				[]byte(`{"id":"a2","tenant_id":"tenant-a","v":"1"}`),
+				[]byte(`{"id":"b1","tenant_id":"tenant-b","v":"1"}`),
+			}
+			if _, err := doccodec.InsertBatchJSON(col, ids, docs); err != nil {
+				t.Fatalf("InsertBatchJSON: %v", err)
+			}
+			col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+			ctxBypass := collections.WithPrincipal(context.Background(), collections.Principal{AllowBypass: true})
+			ctxA := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "tenant-a"})
+
+			// Bypass updates multiple documents atomically in a single UpdateBatchContext call.
+			if err := doccodec.UpdateBatchJSONContext(ctxBypass, col,
+				[][]byte{[]byte("a1"), []byte("a2")},
+				[][]byte{
+					[]byte(`{"id":"a1","tenant_id":"tenant-a","v":"2"}`),
+					[]byte(`{"id":"a2","tenant_id":"tenant-a","v":"2"}`),
+				},
+			); err != nil {
+				t.Fatalf("UpdateBatchJSONContext(bypass): %v", err)
+			}
+			if stats := col.LastUpdateStats(); stats.Matched != 2 || stats.Modified != 2 {
+				t.Fatalf("expected single atomic batch of 2 updates, got stats=%+v", stats)
+			}
+
+			// Tenant-scoped caller updates its own rows and skips hidden b1 without modifying it.
+			if err := doccodec.UpdateBatchJSONContext(ctxA, col,
+				[][]byte{[]byte("a1"), []byte("b1")},
+				[][]byte{
+					[]byte(`{"id":"a1","tenant_id":"tenant-a","v":"3"}`),
+					[]byte(`{"id":"b1","tenant_id":"tenant-a","v":"hijack"}`),
+				},
+			); err != nil {
+				t.Fatalf("UpdateBatchJSONContext(tenant-a): %v", err)
+			}
+			if stats := col.LastUpdateStats(); stats.Matched != 1 || stats.Modified != 1 {
+				t.Fatalf("expected tenant-a matched=1 modified=1, got stats=%+v", stats)
+			}
+			rawB1, err := doccodec.GetJSONContext(ctxBypass, col, []byte("b1"))
+			if err != nil {
+				t.Fatalf("GetJSONContext(b1): %v", err)
+			}
+			var obj map[string]any
+			if err := json.Unmarshal(rawB1, &obj); err != nil || obj["v"] != "1" {
+				t.Fatalf("hidden tenant-b row mutated: %q err=%v", string(rawB1), err)
+			}
+		})
+	}
+}
