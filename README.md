@@ -350,6 +350,16 @@ For browser verification, install Playwright Core in a parent directory and run 
 
 `GET /api/agents?view=now&limit=100` returns current presence (up to 300), including online agents, active leases, and live connections, using the six-minute activity cutoff without running session history or opportunistic pruning. `GET /api/dashboard?compact=1&memory=skip` returns a compact snapshot without running memory recall. Active views batch their API reads via `POST /api/batch` and wait for in-flight refreshes to settle before scheduling the next tick.
 
+#### TreeDB Web App Framework v1 (`#734`, opt-in)
+
+Backward-compatible, opt-in building blocks mounted via `(*dashboard.Handler).SetWebAppConfig` (`/auth/*`, `/admin/*`, `/api/v2/stream`, `/api/v2/rpc/`, `/api/v2/meta`):
+
+- `internal/webapp/auth/` — login providers, hashed sessions/tokens, CSRF, RBAC/ACL, `RLSScope`, and admin API.
+- `internal/webapp/push/` — generic RLS-filtered SSE push hub with `Last-Event-ID` resume and revocation.
+- `internal/webapp/rpc/` — typed RPC/HTTP router, uniform error envelope, and TypeScript client generator.
+- `internal/dashboard/app/core/` — reusable zero-dependency `tokens.css`, `auth.js`, `rpc.js`, `push.js`, and `shell.js`.
+- `internal/releasepack/objstore_backend.go` — R2/S3/Express/MinIO/GCS snapshot adapter.
+
 ## CLI Quick Query
 
 ```bash
