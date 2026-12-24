@@ -229,6 +229,10 @@ copy_file_deterministic() {
 		echo "error: refusing to write through symlinked directory: $dst_parent" >&2
 		exit 1
 	fi
+	if [ -L "$dst" ] || [ -d "$dst" ]; then
+		echo "error: refusing to publish file over directory or symlink destination: $dst" >&2
+		exit 1
+	fi
 	if [ ! -d "$dst_parent" ]; then
 		mkdir -p "$dst_parent"
 		chmod 0755 "$dst_parent"
@@ -256,6 +260,10 @@ check_file_parity() {
 	fi
 	if [ -L "$dst" ]; then
 		fail "$label is a symlink (Claude plugin validation requires regular files inside packages/claude-treedb/)"
+		return
+	fi
+	if [ -d "$dst" ]; then
+		fail "$label is a directory (expected a regular file matching $src)"
 		return
 	fi
 	if [ ! -f "$dst" ]; then

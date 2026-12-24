@@ -470,6 +470,41 @@ class SyncScriptTest(unittest.TestCase):
         self.assertEqual(list(skills_parent.glob(".treedb-agent-memory.tmp.*")), [])
         self.assertEqual(list(skills_parent.glob(".treedb-agent-memory.bak.*")), [])
 
+    def test_rejects_directory_and_symlink_hook_destinations(self):
+        # 1. Directory at staged hook path must be rejected in both sync and check mode
+        # without moving a temp file into the directory.
+        root = self.make_temp_repo()
+        staged_hook = root / "packages" / "claude-treedb" / "scripts" / "treedb-agent-hook.sh"
+        staged_hook.unlink()
+        staged_hook.mkdir()
+
+        check_dir = self.run_sync("--root", str(root), "--check")
+        self.assertNotEqual(check_dir.returncode, 0)
+        self.assertIn("directory", check_dir.stdout + check_dir.stderr)
+
+        sync_dir = self.run_sync("--root", str(root))
+        self.assertNotEqual(sync_dir.returncode, 0)
+        self.assertEqual(list(staged_hook.iterdir()), [])
+        self.assertEqual(list(staged_hook.parent.glob(".treedb-agent-hook.sh.tmp.*")), [])
+
+        # 2. Directory symlink at staged hook path must be rejected in both sync and check mode
+        # without writing anything into the target directory.
+        root2 = self.make_temp_repo()
+        outside = root2 / "outside-hook-dir"
+        outside.mkdir()
+        staged_hook2 = root2 / "packages" / "claude-treedb" / "scripts" / "treedb-agent-hook.sh"
+        staged_hook2.unlink()
+        staged_hook2.symlink_to(outside)
+
+        check_link = self.run_sync("--root", str(root2), "--check")
+        self.assertNotEqual(check_link.returncode, 0)
+        self.assertIn("symlink", check_link.stdout + check_link.stderr)
+
+        sync_link = self.run_sync("--root", str(root2))
+        self.assertNotEqual(sync_link.returncode, 0)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(list(staged_hook2.parent.glob(".treedb-agent-hook.sh.tmp.*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
