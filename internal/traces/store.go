@@ -75,12 +75,19 @@ type TraceStore struct {
 	hasPersistedPruneStripWatermark  bool
 	persistedPruneStripCoveredFromNs int64
 	persistedPruneStrippedUntilNs    int64
-	hasPruneStripWatermark           bool                           // true once [pruneStripCoveredFromNs, pruneStrippedUntilNs) is initialized
-	pruneStripCoveredFromNs          int64                          // inclusive lower start_ns bound already verified stripped
-	pruneStrippedUntilNs             int64                          // exclusive upper start_ns bound already verified stripped
-	pruneWatermarkGen                uint64                         // bumped on any strippable write affecting an active strip pass or rewinding watermark
-	pruneStripActivePasses           int                            // active Prune Tier-1 strip passes
-	pruneStripActiveMaxCutoff        int64                          // max payloadCutoff among active Tier-1 strip passes
+	hasPruneStripWatermark           bool                   // true once [pruneStripCoveredFromNs, pruneStrippedUntilNs) is initialized
+	pruneStripCoveredFromNs          int64                  // inclusive lower start_ns bound already verified stripped
+	pruneStrippedUntilNs             int64                  // exclusive upper start_ns bound already verified stripped
+	pruneWatermarkGen                uint64                 // bumped on any strippable write affecting an active strip pass or rewinding watermark
+	pruneStrippableInFlight          int                    // active WriteSpans batches with strippable spans between BeforeInsert and AfterInsert
+	pruneStripActivePasses           int                    // active Prune Tier-1 strip passes
+	pruneStripActiveMaxCutoff        int64                  // max payloadCutoff among active Tier-1 strip passes
+	pruneStripCursor                 pruneStripWindowCursor // in-memory mid-window resume cursor across budget pauses
+	pruneFinalSyncMu                 sync.Mutex
+	pruneFinalSyncClosing            atomic.Bool
+	pruneFinalSyncWG                 sync.WaitGroup
+	issuePruneMu                     sync.Mutex
+	issuePruneCursor                 []byte
 	syncDurableHook                  func() error                   // optional test hook for syncDurable failure injection
 	pruneAfterChunkHook              func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
 	ownerUnlock                      func()                         // releases per-directory ownership lock after clean-close marker publication
@@ -1075,13 +1082,15 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	}
 
 	// Before inserting spans into TreeDB, durably rewind any persisted Tier-1
-	// prune strip watermark that covers any strippable span in this batch so a
-	// crash after insert can never leave a new backfilled payload hidden behind
-	// an older watermark.
-	if err := s.noteStrippableWritesBeforeInsert(acceptedSpans); err != nil {
+	// prune strip watermark that covers any strippable span in this batch and
+	// block concurrent watermark publication while the backfill is in flight so
+	// a crash or concurrent empty scan can never hide a backfilled payload.
+	releaseStrippableInFlight, err := s.noteStrippableWritesBeforeInsert(acceptedSpans)
+	if err != nil {
 		s.unlockWrite()
 		return res, fmt.Errorf("traces: rewind prune watermark: %w", err)
 	}
+	defer releaseStrippableInFlight()
 
 	const maxWriteAttempts = 16
 	const maxDuplicateResolveRounds = 2
@@ -1172,6 +1181,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		return res, err
 	}
 	s.noteStrippableWritesAfterInsert(acceptedSpans)
+	releaseStrippableInFlight()
 	if sumErr := s.finishSummariesWrite(ctx, summaryPlan, acceptedSpans); sumErr != nil && s.opts.NotifyError != nil {
 		s.opts.NotifyError(fmt.Errorf("traces: update trace_summaries: %w", sumErr))
 	}
@@ -1707,6 +1717,10 @@ func (s *TraceStore) Close() error {
 	defer s.closeMu.Unlock()
 	s.stopSummaries()
 	s.stopTotals()
+	s.pruneFinalSyncMu.Lock()
+	s.pruneFinalSyncClosing.Store(true)
+	s.pruneFinalSyncMu.Unlock()
+	s.pruneFinalSyncWG.Wait()
 
 	var errs []error
 	s.asyncQueueMu.Lock()
