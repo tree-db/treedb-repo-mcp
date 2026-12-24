@@ -1527,24 +1527,47 @@ func (m *MultiDaemon) maintainControlStore(ctx context.Context, now time.Time, d
 	}
 }
 
-func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doPrune bool) {
+const (
+	tracePruneBackgroundBudget     = 30 * time.Second
+	tracePruneBackgroundChunkDelay = 25 * time.Millisecond
+)
+
+func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doPrune bool) bool {
 	if m == nil || m.traces == nil || !doPrune {
-		return
+		return true
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return
+		return false
 	}
-	pr, err := m.traces.Prune(ctx, now)
+	pruneCtx, cancel := context.WithTimeout(
+		traces.WithPruneBackgroundPacing(ctx, tracePruneBackgroundChunkDelay),
+		tracePruneBackgroundBudget,
+	)
+	defer cancel()
+	pr, err := m.traces.Prune(pruneCtx, now)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, traces.ErrPruneSync) && ctx.Err() == nil {
+			m.logf("[traces] prune traces-db paused at %s budget (stripped=%d payloads, deleted=%d expired spans); resuming next tick",
+				tracePruneBackgroundBudget, pr.StrippedPayloads, pr.DeletedSpans)
+			return false
+		}
 		if ctx.Err() == nil {
 			m.logf("[traces] prune traces-db failed: %v", err)
 		}
-	} else if pr.StrippedPayloads > 0 || pr.DeletedSpans > 0 {
+		return false
+	}
+	if pr.Incomplete {
+		m.logf("[traces] prune traces-db partially completed (stripped=%d payloads, deleted=%d expired spans); resuming next tick",
+			pr.StrippedPayloads, pr.DeletedSpans)
+		return false
+	}
+	if pr.StrippedPayloads > 0 || pr.DeletedSpans > 0 {
 		m.logf("[traces] pruned traces-db: stripped=%d payloads, deleted=%d expired spans", pr.StrippedPayloads, pr.DeletedSpans)
 	}
+	return true
 }
 
 const (
@@ -2487,15 +2510,19 @@ func (m *MultiDaemon) runLeaseMonitor(ctx context.Context) {
 func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 	ticker := time.NewTicker(1 * time.Hour)
 	defer ticker.Stop()
-	lastPrune := time.Time{}
+	lastControlPrune := time.Time{}
+	lastTracePrune := time.Time{}
 
 	runOnce := func() {
 		now := time.Now().UTC()
-		doPrune := lastPrune.IsZero() || now.Sub(lastPrune) >= 24*time.Hour
-		m.maintainControlStore(ctx, now, doPrune)
-		m.maintainTraceStore(ctx, now, doPrune)
-		if doPrune {
-			lastPrune = now
+		doControlPrune := lastControlPrune.IsZero() || now.Sub(lastControlPrune) >= 24*time.Hour
+		m.maintainControlStore(ctx, now, doControlPrune)
+		if doControlPrune {
+			lastControlPrune = now
+		}
+		doTracePrune := lastTracePrune.IsZero() || now.Sub(lastTracePrune) >= 24*time.Hour
+		if m.maintainTraceStore(ctx, now, doTracePrune) && doTracePrune {
+			lastTracePrune = now
 		}
 		if ctx.Err() != nil {
 			return
