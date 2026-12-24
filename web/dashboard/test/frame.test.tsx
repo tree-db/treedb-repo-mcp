@@ -1,45 +1,85 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { expect, test, vi } from 'vitest';
-import * as components from '@app/components.js';
+import { holdFocusIn } from '../src/shared/page';
+import { ErrorState, Skeleton } from '../src/shared/parts';
+import { VALID_VIEWS, viewHeading } from '../src/shell/state';
 
-const { clearAndAppend, el, errorState, skeletonRows }: Record<string, (...args: any[]) => any> = components;
-
-// The frame around the pages is made without React.
-test('el makes an element with its attributes, listeners and children', () => {
-  const click = vi.fn();
-  const node: HTMLElement = el('a', { class: 'one two', href: '/x', 'aria-label': 'X', hidden: true, title: null, rel: false, dataset: { kind: 'k', none: null }, onClick: click },
-    'text', 7, [el('b', null, 'bold'), null, false, undefined], '<i>x</i>');
-  expect(node.outerHTML).toBe('<a class="one two" href="/x" aria-label="X" hidden="" data-kind="k">text7<b>bold</b>&lt;i&gt;x&lt;/i&gt;</a>');
-  expect(el('p', { text: 'only text' }).textContent).toBe('only text');
-  expect(click).not.toHaveBeenCalled();
-  node.dispatchEvent(new Event('click'));
-  expect(click).toHaveBeenCalledTimes(1);
-});
-
-test('the error of the frame says what went wrong, and tries again', () => {
-  const again = vi.fn();
-  const box: HTMLElement = errorState('the store is down', again);
-  expect(box.getAttribute('role')).toBe('alert');
-  expect(box.textContent).toContain('the store is down');
-  const button = box.querySelector('button')!;
-  expect(button.textContent).toBe('Retry');
-  button.click();
-  expect(again).toHaveBeenCalledTimes(1);
-  expect(errorState('x').querySelector('button')).toBe(null);
-});
-
-test('the frame shows that a page is loading, and replaces it', () => {
-  const root = document.createElement('main');
-  clearAndAppend(root, skeletonRows(3));
-  expect(root.querySelectorAll('[aria-label="Loading"] > .skeleton-row')).toHaveLength(3);
-  clearAndAppend(root, 'text', [null, el('b', null, 'x')]);
-  expect(root.innerHTML).toBe('text<b>x</b>');
-});
+(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
 const src = resolve(import.meta.dirname, '../src');
 const sources = readdirSync(src, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.tsx'));
+const cssFiles = readdirSync(src, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.css'));
 const read = (file: string) => readFileSync(resolve(src, file), 'utf8');
+const lineOf = (text: string, index: number) => text.slice(0, index).split('\n').length;
+
+test('ErrorState says what went wrong and retries on click', async () => {
+  const again = vi.fn();
+  const box = document.createElement('div');
+  document.body.appendChild(box);
+  const root = createRoot(box);
+  await act(async () => { root.render(<ErrorState message="the store is down" retry={again} />); });
+  const alert = box.querySelector('[role="alert"]')!;
+  expect(alert.textContent).toContain('the store is down');
+  const button = alert.querySelector('button')!;
+  expect(button.textContent).toBe('Retry');
+  await act(async () => { button.click(); });
+  expect(again).toHaveBeenCalledTimes(1);
+  await act(async () => { root.unmount(); });
+  box.remove();
+});
+
+test('Skeleton renders loading rows', async () => {
+  const box = document.createElement('div');
+  document.body.appendChild(box);
+  const root = createRoot(box);
+  await act(async () => { root.render(<Skeleton rows={3} />); });
+  expect(box.querySelectorAll('[aria-label="Loading"] > .skeleton-row')).toHaveLength(3);
+  await act(async () => { root.unmount(); });
+  box.remove();
+});
+
+test('holdFocusIn restores focus to table or container only when the focused control disappears', () => {
+  document.body.innerHTML = '<div id="host" tabindex="-1"><div class="table-wrap" tabindex="0" aria-label="Rows"><button id="gone">x</button></div></div><button id="elsewhere">y</button>';
+  const host = document.getElementById('host') as HTMLElement;
+  const table = host.querySelector('.table-wrap') as HTMLElement;
+  const gone = document.getElementById('gone') as HTMLButtonElement;
+  const elsewhere = document.getElementById('elsewhere') as HTMLButtonElement;
+
+  gone.focus();
+  const restore = holdFocusIn(host);
+  gone.remove();
+  restore();
+  expect(document.activeElement).toBe(table);
+
+  elsewhere.focus();
+  const restoreElsewhere = holdFocusIn(host);
+  table.remove();
+  restoreElsewhere();
+  expect(document.activeElement).toBe(elsewhere);
+});
+
+test('no text in dashboard CSS is smaller than 0.75rem', () => {
+  expect(cssFiles.length).toBeGreaterThanOrEqual(12);
+  for (const file of cssFiles) {
+    const css = read(file);
+    for (const m of css.matchAll(/font(?:-size)?:[^;}]*?(?<![\d.])(\d*\.?\d+)rem/g)) {
+      expect(Number(m[1]), `${file}:${lineOf(css, m.index ?? 0)} ${m[0]}`).toBeGreaterThanOrEqual(0.75);
+    }
+  }
+});
+
+test('the SPA shell has one heading and it names each view uniquely', () => {
+  const shellSrc = read('shell/AppShell.tsx');
+  expect(shellSrc.match(/<h1\b/g)).toHaveLength(1);
+  const names = VALID_VIEWS.map((view) => viewHeading({ view }));
+  names.push(viewHeading({ view: 'telemetry', subview: 'traces' }));
+  expect(new Set(names).size).toBe(VALID_VIEWS.length + 1);
+  expect(names).not.toContain('Control Plane');
+  expect(names.at(-1)).toBe('Traces');
+});
 
 test('the tables of a page have names of their own', () => {
   const pages = new Map<string, string[]>();

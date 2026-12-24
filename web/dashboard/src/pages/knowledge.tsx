@@ -1,7 +1,8 @@
 // Knowledge: what agents have learned, and a log of what they did.
+import './knowledge.css';
 import {
   buildActivityLogURL, buildMemoriesURL, getRepoNames, isStandaloneMode, KB_PAGE_SIZE, LOG_PAGE_SIZE, LOG_STATUSES, LOG_TYPES_FULL, VALID_KINDS, VALID_TIERS, VALID_VERIFICATIONS,
-} from '@app/views/knowledge-rules.js';
+} from '../rules/knowledge-rules';
 import { useState } from 'react';
 import { ActsProvider, onlyOnce, useNewActs } from '../shared/act';
 import { definePage, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';

@@ -1,6 +1,6 @@
 // Call Log: the newest calls, with filters, below the tools that are used most.
-import { fmtDur, fmtLocalTime, fmtTokens, relTime } from '@app/components.js';
-import { CALLS_PAGE_SIZE, getToolHealthList } from '@app/views/telemetry-rules.js';
+import { fmtDur, fmtLocalTime, fmtTokens, relTime } from '../../shared/format';
+import { CALLS_PAGE_SIZE, getToolHealthList } from '../../rules/telemetry-rules';
 import { useState } from 'react';
 import { useFrame } from '../../shared/page';
 import { EmptyState, ErrorState, namesOf, ShowMore, Skeleton, TableArea } from '../../shared/parts';

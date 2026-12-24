@@ -1,6 +1,6 @@
 // What the tabs of Telemetry share.
-import { prettyPayload } from '@app/views/telemetry-format.js';
-import { callTitle, summarizeCall } from '@app/views/telemetry-rules.js';
+import { prettyPayload } from '../../rules/telemetry-format';
+import { callTitle, summarizeCall } from '../../rules/telemetry-rules';
 import { type FormEvent, useLayoutEffect, useState } from 'react';
 import { useFrame } from '../../shared/page';
 import type { Goal } from './trace';

@@ -92,7 +92,7 @@ func TestUnifiedDashboardRoutingAndBookmarks(t *testing.T) {
 			t.Fatalf("GET %s: Cache-Control=%q, want no-store", p, cc)
 		}
 		body := rec.Body.String()
-		for _, marker := range []string{`id="viewRoot"`, `TreeDB.ai home`, `/dashboard/site/studio.css`, `/dashboard/app/app.css`, `/dashboard/app/shell.js`} {
+		for _, marker := range []string{`id="root"`, `TreeDB.ai home`, `/dashboard/site/studio.css`, `/dashboard/app/built/index.css`, `/dashboard/app/built/index.js`} {
 			if !strings.Contains(body, marker) {
 				t.Fatalf("GET %s: missing marker %q", p, marker)
 			}
@@ -170,7 +170,7 @@ func TestUnifiedAppShellRoutesAndGuards(t *testing.T) {
 		ct     string
 		marker string
 	}{
-		{"/dashboard", "text/html", `id="viewRoot"`},
+		{"/dashboard", "text/html", `id="root"`},
 		{"/dashboard/operations", "text/html", `TreeDB.ai home`},
 		{"/dashboard/outcomes.mjs", "text/javascript", `export`},
 		{"/dashboard/site/site.css", "text/css", `.topbar`},
@@ -179,35 +179,33 @@ func TestUnifiedAppShellRoutesAndGuards(t *testing.T) {
 		{"/dashboard/site/theme.css", "text/css", `--accent-ink`},
 		{"/dashboard/site/fonts.css", "text/css", `@font-face`},
 		{"/dashboard/site/space-grotesk.woff2", "font/woff2", `wOF2`},
-		{"/dashboard/app/app.css", "text/css", `--ok:`},
-		{"/dashboard/app/state.js", "text/javascript", `LEGACY_HASH_TO_VIEW`},
-		{"/dashboard/app/api.js", "text/javascript", `export async function del(`},
-		{"/dashboard/app/components.js", "text/javascript", `export function githubRef(`},
-		{"/dashboard/app/shell.js", "text/javascript", `__treedbNavigate`},
-		{"/dashboard/app/views/chart.js", "text/javascript", `export function axisMax(`},
-		{"/dashboard/app/views/home.css", "text/css", `@import 'chart.css'`},
-		{"/dashboard/app/views/chart.css", "text/css", `.chart-plot`},
-		{"/dashboard/app/views/issues.css", "text/css", `@import 'chart.css'`},
-		{"/dashboard/app/built/agents.js", "text/javascript", `/dashboard/app/views/agent-rules.js`},
-		{"/dashboard/app/built/compute.js", "text/javascript", `/dashboard/app/views/compute-rules.js`},
-		{"/dashboard/app/built/knowledge.js", "text/javascript", `/dashboard/app/views/knowledge-rules.js`},
-		{"/dashboard/app/built/home.js", "text/javascript", `/dashboard/app/views/home-rules.js`},
-		{"/dashboard/app/built/issues.js", "text/javascript", `/dashboard/app/views/issue-rules.js`},
-		{"/dashboard/app/built/messages.js", "text/javascript", `/dashboard/app/views/message-rules.js`},
-		{"/dashboard/app/built/repos.js", "text/javascript", `/dashboard/app/views/repos-rules.js`},
-		{"/dashboard/app/built/runs.js", "text/javascript", `/dashboard/app/views/run-rules.js`},
-		{"/dashboard/app/built/settings.js", "text/javascript", `/dashboard/app/views/settings-rules.js`},
-		{"/dashboard/app/built/telemetry.js", "text/javascript", `/dashboard/app/views/telemetry-rules.js`},
-		{"/dashboard/app/built/shared.js", "text/javascript", `./react.js`},
+		{"/dashboard/app/core/tokens.css", "text/css", `/dashboard/site/theme.css`},
+		{"/dashboard/app/core/shell.js", "text/javascript", `export`},
+		{"/dashboard/app/built/index.html", "text/html", `/dashboard/app/built/index.js`},
+		{"/dashboard/app/built/index.css", "text/css", `--ok:`},
+		{"/dashboard/app/built/index.js", "text/javascript", `./shared.js`},
+		{"/dashboard/app/built/shared.js", "text/javascript", `__treedbNavigate`},
 		{"/dashboard/app/built/react.js", "text/javascript", ``},
-		{"/dashboard/app/views/settings.css", "text/css", `.settings-line`},
-		{"/dashboard/app/views/agents.css", "text/css", ``},
-		{"/dashboard/app/views/runs.css", "text/css", ``},
-		{"/dashboard/app/views/compute.css", "text/css", ``},
-		{"/dashboard/app/views/messages.css", "text/css", ``},
-		{"/dashboard/app/views/knowledge.css", "text/css", ``},
-		{"/dashboard/app/views/repos.css", "text/css", ``},
-		{"/dashboard/app/views/telemetry.css", "text/css", ``},
+		{"/dashboard/app/built/agents.js", "text/javascript", `active_total_count`},
+		{"/dashboard/app/built/compute.js", "text/javascript", `leasesPanel`},
+		{"/dashboard/app/built/knowledge.js", "text/javascript", `memoryPanel`},
+		{"/dashboard/app/built/home.js", "text/javascript", `/api/traces/rollups`},
+		{"/dashboard/app/built/issues.js", "text/javascript", `issues`},
+		{"/dashboard/app/built/messages.js", "text/javascript", `/api/messages`},
+		{"/dashboard/app/built/repos.js", "text/javascript", `/api/auto-reviews`},
+		{"/dashboard/app/built/runs.js", "text/javascript", `runs-table`},
+		{"/dashboard/app/built/settings.js", "text/javascript", `/api/alerts`},
+		{"/dashboard/app/built/telemetry.js", "text/javascript", `eventsSection`},
+		{"/dashboard/app/built/home.css", "text/css", `.chart-plot`},
+		{"/dashboard/app/built/issues.css", "text/css", `.chart-plot`},
+		{"/dashboard/app/built/settings.css", "text/css", `.settings-line`},
+		{"/dashboard/app/built/agents.css", "text/css", ``},
+		{"/dashboard/app/built/runs.css", "text/css", ``},
+		{"/dashboard/app/built/compute.css", "text/css", ``},
+		{"/dashboard/app/built/messages.css", "text/css", ``},
+		{"/dashboard/app/built/knowledge.css", "text/css", ``},
+		{"/dashboard/app/built/repos.css", "text/css", ``},
+		{"/dashboard/app/built/telemetry.css", "text/css", ``},
 	}
 
 	for _, tc := range routes {
@@ -222,12 +220,20 @@ func TestUnifiedAppShellRoutesAndGuards(t *testing.T) {
 		if tc.marker != "" && !strings.Contains(rec.Body.String(), tc.marker) {
 			t.Fatalf("GET %s: missing marker %q", tc.path, tc.marker)
 		}
+		if strings.HasPrefix(tc.path, "/dashboard/app/built/") && strings.HasSuffix(tc.path, ".js") {
+			if strings.Contains(rec.Body.String(), "/dashboard/app/views/") || strings.Contains(rec.Body.String(), "@app/") {
+				t.Fatalf("GET %s: contains forbidden legacy external import", tc.path)
+			}
+		}
 	}
 
-	// Traversal and missing files must return 404.
+	// Traversal, missing files, and retired legacy vanilla shell/view files must return 404.
 	for _, bad := range []string{
 		"/dashboard/app/../site/brand.html",
 		"/dashboard/app/does-not-exist.js",
+		"/dashboard/app/shell.js",
+		"/dashboard/app/app.css",
+		"/dashboard/app/views/agent-rules.js",
 		"/dashboard/site/../outcomes.mjs",
 		"/dashboard/site/does-not-exist.css",
 	} {
@@ -274,21 +280,21 @@ func TestEmbeddedAppStrictPaletteParity(t *testing.T) {
 		t.Fatal("expected at least one embedded CSS file to be checked")
 	}
 
-	// Ensure index.html loads treedb.ai/palette's studio.css directly and components.js shares icons.mjs.
-	idxBytes, err := appFiles.ReadFile("app/index.html")
+	// Ensure built index.html loads treedb.ai/palette's studio.css directly and shared.js bundles icons.mjs.
+	idxBytes, err := appFiles.ReadFile("app/built/index.html")
 	if err != nil {
-		t.Fatalf("read app/index.html: %v", err)
+		t.Fatalf("read app/built/index.html: %v", err)
 	}
 	for _, want := range []string{`/dashboard/site/theme.css`, `/dashboard/site/fonts.css`, `/dashboard/site/studio.css`} {
 		if !strings.Contains(string(idxBytes), want) {
-			t.Errorf("app/index.html missing shared palette asset %q", want)
+			t.Errorf("app/built/index.html missing shared palette asset %q", want)
 		}
 	}
-	compBytes, err := appFiles.ReadFile("app/components.js")
+	sharedBytes, err := appFiles.ReadFile("app/built/shared.js")
 	if err != nil {
-		t.Fatalf("read app/components.js: %v", err)
+		t.Fatalf("read app/built/shared.js: %v", err)
 	}
-	if !strings.Contains(string(compBytes), `../site/icons.mjs`) {
-		t.Errorf("app/components.js must import shared TreeDB.ai icons from ../site/icons.mjs")
+	if !strings.Contains(string(sharedBytes), `m12 3 10 17H2L12 3Zm0 6v5m0 3h.01`) {
+		t.Errorf("app/built/shared.js must bundle shared TreeDB.ai icons from internal/dashboard/site/icons.mjs")
 	}
 }

@@ -1,0 +1,1 @@
+import{n as e,t}from"./react.js";import{li as n}from"./shared.js";var r=e(),i=t(),a=document.getElementById(`root`);a&&r.createRoot(a).render(i.jsx(n,{}));

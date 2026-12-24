@@ -12,7 +12,7 @@ import (
 var appFiles embed.FS
 
 var unifiedAppPage = func() []byte {
-	page, _ := appFiles.ReadFile("app/index.html")
+	page, _ := appFiles.ReadFile("app/built/index.html")
 	brand, _ := appFiles.ReadFile("site/brand.html")
 	return bytes.Replace(page, []byte("<!--brand-->"), brand, 1)
 }()

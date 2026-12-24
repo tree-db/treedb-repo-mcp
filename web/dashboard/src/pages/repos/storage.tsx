@@ -1,6 +1,6 @@
 // What the search by meaning is working on, and how much room the databases take.
-import { fmtBytes, fmtDur, relTime } from '@app/components.js';
-import { filterHistoryByDays, formatApiErr, SPARK_PAD_X, SPARK_PAD_Y, sparkPoints } from '@app/views/repos-rules.js';
+import { fmtBytes, fmtDur, relTime } from '../../shared/format';
+import { filterHistoryByDays, formatApiErr, SPARK_PAD_X, SPARK_PAD_Y, sparkPoints } from '../../rules/repos-rules';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { useHere } from '../../shared/act';
 import { useFrame } from '../../shared/page';

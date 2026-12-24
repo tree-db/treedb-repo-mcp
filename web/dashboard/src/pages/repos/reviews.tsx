@@ -1,6 +1,6 @@
 // Reviews of pull requests that this server makes on its own.
-import { fmtDur, fmtTokens, relTime } from '@app/components.js';
-import { ADMIN_DISABLED_TIP, filterReviews, formatApiErr, pullRequest, reviewStatusTone, SAFE_TRACE_ID } from '@app/views/repos-rules.js';
+import { fmtDur, fmtTokens, relTime } from '../../shared/format';
+import { ADMIN_DISABLED_TIP, filterReviews, formatApiErr, pullRequest, reviewStatusTone, SAFE_TRACE_ID } from '../../rules/repos-rules';
 import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
 import { useActs } from '../../shared/act';
 import { useFrame } from '../../shared/page';

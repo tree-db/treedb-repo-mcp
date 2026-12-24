@@ -1,6 +1,6 @@
 // The three tabs that sum up the calls of a period: by tool, by kind of failure, and by client and model.
-import { fmtDur, fmtLocalTime, fmtTokens, relTime } from '@app/components.js';
-import { fmtPct, getToolHealthList } from '@app/views/telemetry-rules.js';
+import { fmtDur, fmtLocalTime, fmtTokens, relTime } from '../../shared/format';
+import { fmtPct, getToolHealthList } from '../../rules/telemetry-rules';
 import { type ReactNode, useState } from 'react';
 import { useFrame } from '../../shared/page';
 import { EmptyState, ErrorState, namesOf, Skeleton, TableArea } from '../../shared/parts';

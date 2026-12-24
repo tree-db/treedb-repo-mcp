@@ -1,34 +1,35 @@
-import { readdirSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { defineConfig } from 'vitest/config';
 
-const app = resolve(import.meta.dirname, '../../internal/dashboard/app');
-const pages = resolve(import.meta.dirname, 'src/pages');
+const builtDir = resolve(import.meta.dirname, '../../internal/dashboard/app/built');
 
-// Every file in src/pages becomes one file in internal/dashboard/app/built, which is
-// checked in, so building or installing the program needs no Node.
-export default defineConfig(({ mode }) => ({
-  // The rules and helpers in @app/... are loaded by the browser as they are, not copied
-  // in. Only the tests need to find them on disk.
-  resolve: { alias: mode === 'test' ? [{ find: '@app', replacement: app }] : [] },
-    build: {
-    outDir: resolve(app, 'built'),
+// Single-entry React 19 + TypeScript SPA with React.lazy route chunks emitted into
+// internal/dashboard/app/built (zero external vanilla modules).
+export default defineConfig({
+  base: '/dashboard/app/built/',
+  build: {
+    outDir: builtDir,
     emptyOutDir: true,
     target: 'es2023',
+    // Keep CSS color tokens verbatim (prevents lightningcss from rewriting `transparent` to `#0000`).
+    cssMinify: false,
     modulePreload: false,
     license: { fileName: 'licenses.md' }, // of the libraries in react.js
     rolldownOptions: {
-      input: Object.fromEntries(readdirSync(pages).filter((f) => f.endsWith('.tsx')).map((f) => [basename(f, '.tsx'), resolve(pages, f)])),
-      preserveEntrySignatures: 'strict',
-      external: (id) => id.startsWith('@app/'),
+      input: resolve(import.meta.dirname, 'index.html'),
       output: {
         format: 'es',
         entryFileNames: '[name].js',
         chunkFileNames: '[name].js',
-        paths: (id) => id.replace('@app/', '/dashboard/app/'),
-        codeSplitting: { groups: [{ name: 'react', test: /node_modules/ }, { name: 'shared', test: /src\/shared/ }] },
+        assetFileNames: '[name][extname]',
+        codeSplitting: {
+          groups: [
+            { name: 'react', test: /node_modules/ },
+            { name: 'shared', test: /src\/(shared|api|shell|rules)\// },
+          ],
+        },
       },
     },
   },
-  test: { environment: 'jsdom', include: ['test/**/*.test.tsx'] },
-}));
+  test: { environment: 'jsdom', include: ['test/**/*.test.{ts,tsx}'] },
+});

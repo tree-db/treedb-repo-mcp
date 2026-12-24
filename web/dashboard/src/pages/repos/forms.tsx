@@ -1,5 +1,5 @@
 // What the forms of the Repos page share.
-import { ADMIN_DISABLED_TIP } from '@app/views/repos-rules.js';
+import { ADMIN_DISABLED_TIP } from '../../rules/repos-rules';
 import type { ReactNode } from 'react';
 import { ActButton } from '../../shared/act';
 

@@ -1,9 +1,9 @@
 // The steps of a trace as rows with bars, and the details of the chosen one. Only rows near the visible
 // part are on the page, so a trace with thousands of steps stays fast.
-import { fmtDur, fmtTokens } from '@app/components.js';
-import { prettyPayload } from '@app/views/telemetry-format.js';
-import { barBox, findSpans, fmtTick, hasChildren, ROW_HEIGHT, stepMatch, timeWindow, visibleRange, visibleRows } from '@app/views/trace-rows.js';
-import { matchLabel, revealInspector, spanCost } from '@app/views/trace-view.js';
+import { fmtDur, fmtTokens } from '../../shared/format';
+import { prettyPayload } from '../../rules/telemetry-format';
+import { barBox, findSpans, fmtTick, hasChildren, ROW_HEIGHT, stepMatch, timeWindow, visibleRange, visibleRows } from '../../rules/trace-rows';
+import { matchLabel, revealInspector, spanCost } from '../../rules/trace-view';
 import { type KeyboardEvent, memo, type MouseEvent, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { ErrorState, Facts } from '../../shared/parts';
 import { follow } from './parts';

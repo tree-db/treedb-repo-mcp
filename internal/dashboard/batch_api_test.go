@@ -306,7 +306,7 @@ func TestDashboardHTML_BatchRefreshMarkersAndInvariants(t *testing.T) {
 	assets := readAllEmbeddedAppAssets(t)
 
 	for _, marker := range []string{
-		`'/api/batch'`,
+		`/api/batch`,
 		`doc_outlines_count`,
 		`treedb-theme`,
 		`computePanel`,

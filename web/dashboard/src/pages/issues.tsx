@@ -1,7 +1,8 @@
 // Errors: groups of equal errors, their history, and whether they are resolved.
-import { fmtLocalTime, relTime } from '@app/components.js';
-import { periodFor } from '@app/views/home-rules.js';
-import { affected, apiPath, count, filterCount, FILTERS, isLow, NAMES, notesFor, orEarlier, PAGE, paramsFor, placeFrom, showCount, STATES, trendSteps } from '@app/views/issue-rules.js';
+import './issues.css';
+import { fmtLocalTime, relTime } from '../shared/format';
+import { periodFor } from '../rules/home-rules';
+import { affected, apiPath, count, filterCount, FILTERS, isLow, NAMES, notesFor, orEarlier, PAGE, paramsFor, placeFrom, showCount, STATES, trendSteps } from '../rules/issue-rules';
 import { type ReactNode, type RefObject, useLayoutEffect, useRef, useState } from 'react';
 import { Chart, Sparkline } from '../shared/chart';
 import { definePage, Elsewhere, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';

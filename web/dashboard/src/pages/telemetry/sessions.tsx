@@ -1,6 +1,6 @@
 // Sessions, and the calls of the one that is open.
-import { fmtDur, fmtLocalTime, fmtTokens, relTime } from '@app/components.js';
-import { buildSessionCallsQuery } from '@app/views/telemetry-rules.js';
+import { fmtDur, fmtLocalTime, fmtTokens, relTime } from '../../shared/format';
+import { buildSessionCallsQuery } from '../../rules/telemetry-rules';
 import { type ReactNode, useEffect, useState } from 'react';
 import { useFrame } from '../../shared/page';
 import { EmptyState, ErrorState, namesOf, Skeleton, TableArea } from '../../shared/parts';

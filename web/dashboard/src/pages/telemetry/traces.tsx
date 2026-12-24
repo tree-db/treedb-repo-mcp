@@ -1,10 +1,10 @@
 // The list of traces: totals of the period, the most frequent errors, and the traces page by page.
-import { fmtDur, fmtLocalTime, fmtTokens, relTime } from '@app/components.js';
-import { duration } from '@app/views/agent-facts.js';
-import { cleanAgentTitle, shortModel } from '@app/views/agent-rules.js';
-import { costTitle, fmtCost, markMatches } from '@app/views/telemetry-format.js';
-import { buildTracesQuery, clampTraceWindow, fmtPct, FROM_SESSION, MAX_TOP_ERRORS, newOnPage, nsToMs, partialDataNote } from '@app/views/telemetry-rules.js';
-import { emptyHint, filtersFrom, ignoresRepo, shortId } from '@app/views/trace-filters.js';
+import { fmtDur, fmtLocalTime, fmtTokens, relTime } from '../../shared/format';
+import { duration } from '../../rules/agent-facts';
+import { cleanAgentTitle, shortModel } from '../../rules/agent-rules';
+import { costTitle, fmtCost, markMatches } from '../../rules/telemetry-format';
+import { buildTracesQuery, clampTraceWindow, fmtPct, FROM_SESSION, MAX_TOP_ERRORS, newOnPage, nsToMs, partialDataNote } from '../../rules/telemetry-rules';
+import { emptyHint, filtersFrom, ignoresRepo, shortId } from '../../rules/trace-filters';
 import { createElement, Fragment, type ReactNode, useRef } from 'react';
 import { type Place, useFrame } from '../../shared/page';
 import { EmptyState, ErrorState, namesOf, Skeleton, TableArea } from '../../shared/parts';

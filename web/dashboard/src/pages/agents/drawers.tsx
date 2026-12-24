@@ -1,6 +1,6 @@
 // The two parts below the cards: agents that are not active, and how to connect one.
-import { relTime } from '@app/components.js';
-import { buildInactiveAgentsURL, headlineForAgent, matchesAgentSearch, runLink, tracesLink } from '@app/views/agent-rules.js';
+import { relTime } from '../../shared/format';
+import { buildInactiveAgentsURL, headlineForAgent, matchesAgentSearch, runLink, tracesLink } from '../../rules/agent-rules';
 import { type ReactNode, useEffect, useState } from 'react';
 import { useFrame } from '../../shared/page';
 import { CopyButton, EmptyState, ErrorState, namesOf, Skeleton } from '../../shared/parts';

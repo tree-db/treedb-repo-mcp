@@ -1,6 +1,6 @@
 // What finished turns reported, by project.
-import { fmtLocalTime, relTime } from '@app/components.js';
-import { filterCheckpoints, SAFE_REPO_SLUG } from '@app/views/agent-rules.js';
+import { fmtLocalTime, relTime } from '../../shared/format';
+import { filterCheckpoints, SAFE_REPO_SLUG } from '../../rules/agent-rules';
 import { type ReactNode, useLayoutEffect, useState } from 'react';
 import { useFrame } from '../../shared/page';
 import { EmptyState, ErrorBar, ErrorState, Facts, namesOf, RefLink, Skeleton } from '../../shared/parts';

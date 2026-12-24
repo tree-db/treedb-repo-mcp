@@ -1,5 +1,5 @@
 // The form that rates one run.
-import { splitLabels } from '@app/views/run-rules.js';
+import { splitLabels } from '../../rules/run-rules';
 import { type FormEvent, useLayoutEffect, useRef, useState } from 'react';
 import { useFrame } from '../../shared/page';
 import type { Run, Runs } from '../runs';

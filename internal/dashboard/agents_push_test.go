@@ -246,7 +246,8 @@ func TestDashboardStructuredAgentCardsAndPeerSyncBadges(t *testing.T) {
 	assets := readAllEmbeddedAppAssets(t)
 
 	for _, marker := range []string{
-		"buildAgentTree",
+		"subagent_children",
+		"parent_agent_id",
 		"current_work",
 		"work_summary",
 		"next_steps",

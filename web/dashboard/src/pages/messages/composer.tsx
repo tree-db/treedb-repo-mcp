@@ -1,5 +1,5 @@
 // The form that sends a message, with buttons for the agents that would get it at once.
-import { dedupeAgents, formatSendReceipt, isAgentLive, MAX_RAIL_LIVE_AGENTS, replySubject } from '@app/views/message-rules.js';
+import { dedupeAgents, formatSendReceipt, isAgentLive, MAX_RAIL_LIVE_AGENTS, replySubject } from '../../rules/message-rules';
 import { type FormEvent, type ReactNode, type Ref, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { useFrame } from '../../shared/page';

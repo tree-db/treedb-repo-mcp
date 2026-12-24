@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TreeDB.ai · Control Plane</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<script>
+(function(){
+  try {
+    var stored = localStorage.getItem('treedb-theme');
+    if (stored === 'light' || stored === 'dark') {
+      document.documentElement.dataset.theme = stored;
+      return;
+    }
+    var mql = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)');
+    document.documentElement.dataset.theme = (mql && mql.matches) ? 'light' : 'dark';
+  } catch (_) {}
+})();
+</script>
+<link rel="stylesheet" href="/dashboard/site/theme.css">
+<link rel="stylesheet" href="/dashboard/site/fonts.css">
+<link rel="stylesheet" href="/dashboard/site/studio.css">
+  <script type="module" crossorigin src="/dashboard/app/built/index.js"></script>
+  <link rel="stylesheet" crossorigin href="/dashboard/app/built/index.css">
+</head>
+<body>
+<template id="brandTemplate"><!--brand--></template>
+<div id="root"></div>
+</body>
+</html>

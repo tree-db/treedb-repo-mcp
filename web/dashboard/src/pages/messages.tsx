@@ -1,9 +1,10 @@
 // Messages: what agents write to each other, and a form to write to them.
-import { isSubOK } from '@app/api.js';
-import { fmtLocalTime, relTime } from '@app/components.js';
+import './messages.css';
+import { isSubOK } from '../api/client';
+import { fmtLocalTime, relTime } from '../shared/format';
 import {
   ackAgent, BODY_PREVIEW_MAX, buildAgentsPath, buildMessagesPath, deliveryOf, matchesActiveScopeFilters, matchesSearch, PAGE_SIZE,
-} from '@app/views/message-rules.js';
+} from '../rules/message-rules';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { definePage, type Frame, type Loaded, type Loading, type PageProps, useFrame, withoutSearch } from '../shared/page';
 import { EmptyState, ErrorState, RefLink, ShowMore, Skeleton, TableArea, TextFilter } from '../shared/parts';

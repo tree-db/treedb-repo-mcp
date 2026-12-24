@@ -188,8 +188,7 @@ jobs:
         working-directory: mcp
         run: |
           node scripts/sync-agent-site.mjs --check ../design-source
-          shopt -s nullglob
-          node --test internal/dashboard/outcomes.test.mjs internal/dashboard/app/shell.test.mjs internal/dashboard/app/views/*.test.mjs
+          node --test internal/dashboard/outcomes.test.mjs internal/dashboard/app/core/core.test.mjs
       - name: Bind UI evidence to the qualifying job
         run: |
           python3 mcp/.github/release/h/qualify.py record --source mcp --engine engine \

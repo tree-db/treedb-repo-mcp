@@ -1,5 +1,5 @@
 // Parts that every page is made of. Their styles are in internal/dashboard/app.
-import { copyToClipboard, fmtLocalTime, githubRef, relTime } from '@app/components.js';
+import { copyToClipboard, fmtLocalTime, githubRef, relTime } from './format';
 import { type ComponentProps, Fragment, type MouseEvent, type ReactNode, useLayoutEffect, useRef } from 'react';
 import { type Place, useFrame } from './page';
 
@@ -55,12 +55,19 @@ export function EmptyState({ title, children, action }: { title: string; childre
   );
 }
 
-export function ErrorState({ message, retry }: { message?: string; retry: () => void }) {
+export function ErrorState({ message, retry, extraAction }: { message?: string; retry: () => void; extraAction?: ReactNode }) {
   return (
     <div className="error-state" role="alert">
       <p className="error-title">Unable to load this section</p>
       <p className="error-detail">{message || 'Unexpected server error'}</p>
-      <button type="button" className="btn btn-primary btn-sm" onClick={retry}>Retry</button>
+      {extraAction ? (
+        <div className="form-row">
+          <button type="button" className="btn btn-primary btn-sm" onClick={retry}>Retry</button>
+          {extraAction}
+        </div>
+      ) : (
+        <button type="button" className="btn btn-primary btn-sm" onClick={retry}>Retry</button>
+      )}
     </div>
   );
 }

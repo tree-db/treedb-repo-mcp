@@ -1,6 +1,6 @@
 // What agents have learned about a project, whether that is confirmed, and whether the code it is about has changed.
-import { fmtLocalTime, relTime } from '@app/components.js';
-import { memoryTotal, previewText, verificationTone } from '@app/views/knowledge-rules.js';
+import { fmtLocalTime, relTime } from '../../shared/format';
+import { memoryTotal, previewText, verificationTone } from '../../rules/knowledge-rules';
 import { type FormEvent, type ReactNode, useLayoutEffect } from 'react';
 import { ActButton, useActs } from '../../shared/act';
 import { useFrame } from '../../shared/page';

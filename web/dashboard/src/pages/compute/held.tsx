@@ -1,5 +1,5 @@
 // The leases that agents hold on issues, pull requests and files, so that they do not edit the same thing.
-import { heldLeaseBadge, heldLeaseFacts, heldLeaseTiming, isAbandoned, matchesLease, UNLOCKED } from '@app/views/compute-rules.js';
+import { heldLeaseBadge, heldLeaseFacts, heldLeaseTiming, isAbandoned, matchesLease, UNLOCKED } from '../../rules/compute-rules';
 import { useFrame } from '../../shared/page';
 import { EmptyState, namesOf } from '../../shared/parts';
 import { ActButton, CancelButton, Confirm, type HeldLease, useActs, useNextFocus } from '../../shared/act';

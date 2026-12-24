@@ -1,8 +1,9 @@
 // Overview: totals over time, what needs attention, and where the cost goes.
-import { isSubOK } from '@app/api.js';
-import { change, fillSteps } from '@app/views/chart.js';
-import { allClear, attentionItems, beforePeriod, comparable, costRows, coverage, errorsChecked, GROUPS, MAX_ATTENTION, MEASURES, money, newErrors, periodFor, previousPeriod, tracePath } from '@app/views/home-rules.js';
-import { costTitle } from '@app/views/telemetry-format.js';
+import './home.css';
+import { isSubOK } from '../api/client';
+import { change, fillSteps } from '../rules/chart';
+import { allClear, attentionItems, beforePeriod, comparable, costRows, coverage, errorsChecked, GROUPS, MAX_ATTENTION, MEASURES, money, newErrors, periodFor, previousPeriod, tracePath } from '../rules/home-rules';
+import { costTitle } from '../rules/telemetry-format';
 import { Chart } from '../shared/chart';
 import { definePage, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';
 import { EmptyState, ErrorState, Link } from '../shared/parts';

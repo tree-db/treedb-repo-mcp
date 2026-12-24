@@ -1,6 +1,7 @@
 // Telemetry: the calls that agents made, how the tools did, the sessions and the traces.
-import { CORE_SUBVIEWS, MAX_EMPTY_PAGES, buildDashboardQuery, buildEventsQuery, buildSessionsQuery, buildTraceRollupsQuery, buildTracesQuery, newOnPage, normalizeSubview } from '@app/views/telemetry-rules.js';
-import { changeFilters, filtersFrom, placeOf } from '@app/views/trace-filters.js';
+import './telemetry.css';
+import { CORE_SUBVIEWS, MAX_EMPTY_PAGES, buildDashboardQuery, buildEventsQuery, buildSessionsQuery, buildTraceRollupsQuery, buildTracesQuery, newOnPage, normalizeSubview } from '../rules/telemetry-rules';
+import { changeFilters, filtersFrom, placeOf } from '../rules/trace-filters';
 import { Activity, type ReactNode, useState } from 'react';
 import { definePage, type Frame, type Loading, type PageProps, type Place, useFrame, withoutSearch } from '../shared/page';
 import { EmptyState } from '../shared/parts';
