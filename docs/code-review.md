@@ -1,6 +1,6 @@
 # Automated PR Code Review (`review_context` & `[auto_review]`)
 
-`treedb-repo-mcp` includes a self-hosted, model-agnostic PR code-review engine that runs locally in your IDE (`--profile=review`) or autonomously across a GitHub organization (`[auto_review]`). It combines a commit-exact, sub-second structural context assembler (`review_context`, `52–253 ms` p50 across `treedb-repo-mcp`, `grafana/grafana`, and `sentry`) with a multi-pass review pipeline, an adversarial false-positive defender, and `[STALE CODE]`-checked invariant memory.
+`treedb-repo-mcp` includes a self-hosted, model-agnostic PR code-review engine that runs locally in your IDE (`--profile=review`) or autonomously across a GitHub organization (`[auto_review]`). It combines a commit-exact, sub-second structural context-assembly workflow (`review_context` plus a batched `get_file_context` caller-source fetch when caller spans are present: `52.0–253.1 ms` p50 across `treedb-repo-mcp`, `grafana/grafana`, and `sentry`) with a multi-pass review pipeline, an adversarial false-positive defender, and `[STALE CODE]`-checked invariant memory.
 
 For measured benchmarks, billed-USD prefix-cache forensics, and honest negative results across iterations, see **[`benchmarks/code-review/RESULTS.md`](../benchmarks/code-review/RESULTS.md)**. For the website overview, see **[`treedb.ai/code-review`](https://treedb.ai/code-review)**.
 
@@ -23,7 +23,8 @@ GitHub PR (Webhook / Org Discovery) or IDE MCP Client (--profile=review)
                          │
                          ▼
 ┌──────────────────────────────────────────────────────────────────────┐
-│ 1. Commit-Exact Structural Context  (review_context, 52–253 ms p50)  │
+│ 1. Commit-Exact Structural Context (review_context + batched fetch,  │
+│    52.0–253.1 ms p50 end-to-end context-assembly workflow)           │
 │  • Diff hunks & AST symbol / signature / callee deltas               │
 │  • Untouched callers (same-file, cross-file & cross-repo fleet)      │
 │  • Cross-package boundary diff & public-API tagging (#537)           │
@@ -67,7 +68,7 @@ GitHub PR (Webhook / Org Discovery) or IDE MCP Client (--profile=review)
 
 ## Single-Call & Paged `review_context` (`internal/search/review_context*.go`)
 
-`review_context(repo, base_ref, ref)` assembles a commit-exact PR bundle in one MCP round trip (`52–253 ms` p50 across `treedb-repo-mcp`, `grafana/grafana`, and `sentry`, `279×–6,988×` smaller than naive `git diff` / `git grep` + full-file caller reads).
+`review_context(repo, base_ref, ref)`—paired with a batched `get_file_context` caller-source fetch when caller spans are present—assembles a commit-exact PR bundle in `52.0–253.1 ms` p50 across `treedb-repo-mcp`, `grafana/grafana`, and `sentry` (`279.4×–6,987.7×` smaller than naive `git diff` / `git grep` + full-file caller reads).
 
 For clients with bounded tool-output windows (such as Pi’s 20 KiB window), `review_context` exposes **strict `<= 16,384 B` UTF-8 paged views** (see [`docs/review-pages.md`](review-pages.md)):
 
@@ -140,6 +141,8 @@ Run `treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.
 
 Start in `mode = "shadow"` (runs the full pipeline and stores grounded JSON findings in `control.db` without posting to GitHub), inspect results via `GET /api/auto-reviews` or `/dashboard`, then flip to `mode = "comment"`.
 
+> **Prerequisite:** This snippet extends an existing `repos.toml` that already has at least one registered `[[repos]]` entry (for a first-time setup, register a seed repository with `treedb-repo-mcp repo add /path/to/your/repo` before starting the daemon; multi-repo startup rejects an empty repository list before `org_discovery` runs even when `allow_repo_admin = true`).
+
 ```toml
 allow_repo_admin = true # required for org_discovery auto-mount and POST /api/auto-reviews/run
 
@@ -153,7 +156,7 @@ private_key_file = "/home/<user>/.config/treedb-mcp/github-app.pem" # absolute p
 enabled = true
 mode = "shadow" # switch to "comment" after verifying findings on /dashboard
 allowlist = ["github.com/<your-org>/*"]
-poll_interval = "15m" # safety-net fallback when HMAC webhooks are active
+poll_interval = "15m" # recurring discovery poll interval (webhooks trigger immediately between polls)
 webhook_secret_env = "TREEDB_GITHUB_WEBHOOK_SECRET"
 max_concurrency = 2
 runner = "pi" # pi | codex-alpha | codex | claude | gemini | opencode | agy | command
@@ -169,7 +172,7 @@ org_discovery = true
 # static_analysis_enabled = true
 ```
 
-- **Dedicated GitHub App & HMAC webhooks:** Isolate auto-review API limits (`5,000+` req/hr) from personal `GITHUB_TOKEN` limits and receive instant PR triggers with zero REST discovery polls. See **[`docs/github-app-and-webhooks.md`](github-app-and-webhooks.md)** and **[`examples/pr-review-demo/repos.github-app.example.toml`](../examples/pr-review-demo/repos.github-app.example.toml)**.
+- **Dedicated GitHub App & HMAC webhooks:** Isolate auto-review API limits (`5,000+` req/hr) from personal `GITHUB_TOKEN` limits and trigger reviews from webhook deliveries without waiting for the next poll, while configured discovery polling continues (subject to the quota governor). See **[`docs/github-app-and-webhooks.md`](github-app-and-webhooks.md)** and **[`examples/pr-review-demo/repos.github-app.example.toml`](../examples/pr-review-demo/repos.github-app.example.toml)**.
 - **Built-in quota & noise safety:** Conditional ETag (`If-None-Match` / `304 Not Modified`) caching (`etag_cache.go`), an adaptive process-wide quota governor (`quota_governor.go`), exact-`head_sha` deduplication (`<!-- treedb-code-review:v1 ... -->`), and **0 inline review threads on clean PRs** (keeping PR merge gates clean).
 - **Observability & manual retry:** Inspect live runs, cost/token rollups, and correlated MCP span waterfalls in `/dashboard` (`?view=repos` and `?view=telemetry`), or trigger a manual re-run via `POST /api/auto-reviews/run` (with optional `force: true`, `#841`).
 
