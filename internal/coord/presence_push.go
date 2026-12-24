@@ -2308,6 +2308,7 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	if v := trimRunes(in.SessionID, 120); v != "" {
 		if normalizePresenceSessionKey(v) != normalizePresenceSessionKey(rec.SessionID) {
 			rec.SessionSinceAt = nowUnix
+			rec.RegisteredRepo = ""
 		}
 		rec.SessionID = v
 	}

@@ -117,4 +117,31 @@ func TestService_SessionRepo(t *testing.T) {
 	if got := svc.SessionRepo(turnSess, "turn-worker"); got != "org/turn-repo" {
 		t.Fatalf("after RecordTurn: got %q, want org/turn-repo", got)
 	}
+
+	// Changing sessions clears any prior RegisteredRepo so passive presence in a
+	// new session cannot inherit the previous session's registered repo.
+	const newSess = "44444444-aaaa-bbbb-cccc-000000000044"
+	svc.TouchPresencePassive(TouchPresenceInput{
+		AgentID:   "turn-worker",
+		SessionID: newSess,
+		Repo:      "org/passive-in-new-session",
+		LastTool:  "search_code",
+		IncCalls:  true,
+	})
+	if got := svc.SessionRepo(newSess, "turn-worker"); got != "" {
+		t.Fatalf("passive touch after session change: got %q, want empty", got)
+	}
+	// Explicit registration in the new session sets the new session's repo.
+	if _, err := svc.RecordTurn(ctx, TurnInput{
+		AgentID:   "turn-worker",
+		SessionID: newSess,
+		Repo:      "org/new-session-repo",
+		Status:    "working",
+		Summary:   "registered in new session",
+	}); err != nil {
+		t.Fatalf("RecordTurn(newSess): %v", err)
+	}
+	if got := svc.SessionRepo(newSess, "turn-worker"); got != "org/new-session-repo" {
+		t.Fatalf("after RecordTurn in new session: got %q, want org/new-session-repo", got)
+	}
 }
