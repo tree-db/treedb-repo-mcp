@@ -1,14 +1,26 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { defineConfig } from 'vitest/config';
 
-const builtDir = resolve(import.meta.dirname, '../../internal/dashboard/app/built');
+const distDir = resolve(import.meta.dirname, '../../internal/dashboard/dist');
+
+function preserveDistGitkeep() {
+  return {
+    name: 'preserve-dist-gitkeep',
+    closeBundle() {
+      mkdirSync(distDir, { recursive: true });
+      writeFileSync(resolve(distDir, '.gitkeep'), '');
+    },
+  };
+}
 
 // Single-entry React 19 + TypeScript SPA with React.lazy route chunks emitted into
-// internal/dashboard/app/built (zero external vanilla modules).
+// gitignored internal/dashboard/dist (preserving .gitkeep so git status stays clean).
 export default defineConfig({
-  base: '/dashboard/app/built/',
+  base: '/dashboard/dist/',
+  plugins: [preserveDistGitkeep()],
   build: {
-    outDir: builtDir,
+    outDir: distDir,
     emptyOutDir: true,
     target: 'es2023',
     // Keep CSS color tokens verbatim (prevents lightningcss from rewriting `transparent` to `#0000`).

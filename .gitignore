@@ -3,3 +3,5 @@
 *.out
 *.prof
 .treedb-repo-mcp/
+internal/dashboard/dist/*
+!internal/dashboard/dist/.gitkeep

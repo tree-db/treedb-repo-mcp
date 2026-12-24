@@ -7,7 +7,7 @@
     "build": "tsc && vite build",
     "watch": "vite build --watch",
     "test": "vitest run",
-    "check": "npm run build && npm test && git status --short -- ../../internal/dashboard/app/built && test -z \"$(git status --porcelain -- ../../internal/dashboard/app/built)\""
+    "check": "tsc --noEmit && npm run build && npm test"
   },
   "dependencies": {
     "react": "19.3.1",

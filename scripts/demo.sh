@@ -55,8 +55,14 @@ resolve_bin() {
     return
   fi
   if [ -f "./cmd/treedb-repo-mcp/main.go" ] && command -v go >/dev/null 2>&1; then
+    if [ ! -s "./internal/dashboard/dist/index.html" ] && [ -f "./web/dashboard/package.json" ] && command -v npm >/dev/null 2>&1; then
+      if [ ! -f "./web/dashboard/node_modules/.package-lock.json" ] || [ -n "$(find ./web/dashboard/package-lock.json -newer ./web/dashboard/node_modules/.package-lock.json 2>/dev/null)" ]; then
+        npm --prefix web/dashboard ci --ignore-scripts >&2
+      fi
+      npm --prefix web/dashboard run build >&2
+    fi
     built="${WORK}/treedb-repo-mcp"
-    go build -o "$built" ./cmd/treedb-repo-mcp
+    GOWORK=off go build -o "$built" ./cmd/treedb-repo-mcp
     printf '%s' "$built"
     return
   fi

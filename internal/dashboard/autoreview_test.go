@@ -182,17 +182,17 @@ func TestDashboardAutoReviewsAPIAndHTMLSafety(t *testing.T) {
 	recHTML := httptest.NewRecorder()
 	hAdmin.ServeHTTP(recHTML, reqHTML)
 	if recHTML.Code != http.StatusOK {
-		t.Fatalf("GET /dashboard status=%d", recHTML.Code)
+		t.Fatalf("GET /dashboard status=%d body=%s", recHTML.Code, recHTML.Body.String())
 	}
-	reqReposJS := httptest.NewRequest(http.MethodGet, "/dashboard/app/built/repos.js", nil)
+	reqReposJS := httptest.NewRequest(http.MethodGet, "/dashboard/dist/repos.js", nil)
 	recReposJS := httptest.NewRecorder()
 	hAdmin.ServeHTTP(recReposJS, reqReposJS)
 	if recReposJS.Code != http.StatusOK {
-		t.Fatalf("GET /dashboard/app/built/repos.js status=%d", recReposJS.Code)
+		t.Fatalf("GET /dashboard/dist/repos.js status=%d", recReposJS.Code)
 	}
 	reposJS := recReposJS.Body.String()
 	if !strings.Contains(reposJS, "autoReviewsPanel") || !strings.Contains(reposJS, "/api/auto-reviews") {
-		t.Fatal("expected /dashboard/app/built/repos.js to contain autoReviewsPanel and /api/auto-reviews")
+		t.Fatal("expected /dashboard/dist/repos.js to contain autoReviewsPanel and /api/auto-reviews")
 	}
 	if strings.Contains(recHTML.Body.String(), "onclick=") || strings.Contains(reposJS, "onclick=") {
 		t.Fatal("expected unified dashboard and repos.js to have zero inline onclick= handlers")
