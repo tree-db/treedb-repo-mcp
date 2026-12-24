@@ -7,11 +7,12 @@
 
 Commit-exact local code search, pure-Go AST symbols & call-graph/blast-radius (`code_graph`), GitHub issue/PR history, and code-linked agent memory in one static Go binary backed by **[TreeDB](https://treedb.dev)** — no JVM, no external database cluster, and zero stale-branch drift.
 
-**[Website (`treedb.dev/agents`)](https://treedb.dev/agents)** · **[Benchmarks (`treedb.dev/benchmarks`)](https://treedb.dev/benchmarks)** · **[Client Setup (`docs/clients.md`)](docs/clients.md)** · **[`llms.txt`](https://treedb.dev/llms.txt)**
+**[Website (`treedb.ai`)](https://treedb.ai)** · **[Code Review (`treedb.ai/code-review`)](https://treedb.ai/code-review)** · **[Benchmarks (`treedb.ai/benchmarks`)](https://treedb.ai/benchmarks)** · **[Client Setup (`docs/clients.md`)](docs/clients.md)** · **[`llms.txt`](https://treedb.ai/llms.txt)**
 
 ## Highlights
 
 - **Commit-pinned fail-closed overlay search (`ref`):** Pass any commit SHA, branch, or tag (`ref="HEAD"`) to verify exact feature-branch state via in-memory `git diff-tree` / `git cat-file` delta overlays (`verified_commit`, `drift: false`).
+- **Automated PR code review (`review_context` & `[auto_review]`):** Single-call commit-exact PR context (`52–253 ms` p50, `279×–6,988×` smaller payload than grep/read, `0` drift) with `<= 16 KiB` paged views (`outline`, `evidence`, `hunks`), cross-package boundaries, static test-reachability, cached CI-gate topology, co-change siblings, semantic clones, cross-repo fleet callers, opt-in Go `go/types` / `-gcflags=-m` static analyzers, and a Gen-2 3-pass pipeline with an Adversarial Static Defender (`pipeline_mode = "multipass"`). Runs locally in your IDE (`--profile=review`) or autonomously across your GitHub org via 8 CLI harnesses (`pi`, `codex-alpha`, `codex`, `claude`, `gemini`, `opencode`, `agy`, `command`) with GitHub App auth + HMAC webhooks. See **[`docs/code-review.md`](docs/code-review.md)** and **[`benchmarks/code-review/RESULTS.md`](benchmarks/code-review/RESULTS.md)**.
 - **Zero external models or services required:** Native TreeDB `text-v2` BM25F with Block-Max WAND pruning, streaming exact-phrase/proximity search, pure-Go AST symbol definitions (`go/parser` + `gotreesitter`), and packed v2 AST call-graph / blast-radius traversal (`code_graph`) run out of the box in ~`47 MiB` idle RAM.
 - **Optional zero-dependency C99 CLI shim (`treedb-cli`):** Build via `make cli-shim` (`~30 KB` binary, `1.5–1.6 MiB` client RSS) for `1.11–1.83 ms` warm Unix-socket CLI queries without Go runtime startup overhead.
 - **Code-linked agent memory & multi-agent coordination (`agent_memories`, `agent_leases`, `agent_messages`):** Persist namespace-scoped decisions, handoffs, and entity graphs (`memory_pack`, `memory_retain`, `memory_recall`, `memory_handoff`, `memory_graph`, `memory_invalidate`) with a fail-closed secret-scanning gate and automatic `stale_code_warning` flags when linked files change — plus canonical repo-alias normalization, compact peer discovery (`agent_activity`), session-bound unified inbox & `GET /mcp` Streamable HTTP SSE push (`agent_message`), optional cooperative heartbeat leases with `lease_id`-only ops, path-overlap checks, audited overrides, and automatic semantic overlap warnings on vector-enabled repos (`agent_lease`, `register_turn`), and an embedded web `/dashboard` UI (in both multi-repo `daemon --http` and standalone `memory-serve --http`).
@@ -233,6 +234,15 @@ claude plugin install treedb@treedb --config server_url=http://127.0.0.1:7337/mc
 ```
 
 ## Benchmarks
+
+### Automated PR Code Review (`review_context`, Model Ablation & Billed-USD Forensics)
+
+Reproducible 3-track evaluation suite plus matched provider-USD prefix-cache forensics across `treedb-repo-mcp`, `grafana/grafana`, `sentry`, and live `tree-db/*` PRs. See **[`benchmarks/code-review/RESULTS.md`](benchmarks/code-review/RESULTS.md)** and **[`docs/code-review.md`](docs/code-review.md)**:
+
+- **Deterministic PR-review context (`run_systems_bench.py`, `host185` NVMe, `0` drift):** Single-call `review_context` cuts PR context payloads **`279.4×–6,987.7×`** vs. `git diff`/`git grep` + full-file reads (`28.5–35.1 KB` vs. `9.81–217.66 MB`) and runs **`9.1×–88.3×` faster** (`52.0–253.1 ms` p50).
+- **Clean-PR false-positive control (`fresh_and_clean_n20.json`, `claude-sonnet-5-5`):** Diff-only review (`arm0`) flagged `50%–70%` of clean control PRs; repo-aware TreeDB cut Clean-PR FP to **`10%`** (`1/10`), and `0%` on targeted Wave 5 / `#556` clean-control repeats.
+- **Live 5-PR ablation vs. hosted Codex & CodeRabbit (`#256, #247, #480, #478, #152`):** With identical `review_context` + `--profile=review`, `gpt-6.3-astra (medium)` found **`10/10` verified bugs** (`4` `HIGH`, `0` FP, `78.7 s` median) and older `gpt-6.2-sol (medium)` found **`14/14` verified bugs** (`0` FP) vs. hosted Codex (`4` exact-head / `9` all pushes) and CodeRabbit (`7` exact-head / `32` all pushes, `78%` Minor nits). All 5 TreeDB configs caught a cross-repo `HIGH` sandbox-bypass bug on `tree-db/treedb-site#152` missed by both hosted bots.
+- **Billed-USD & prefix-cache forensics (`#556` / `#560`, `review_cost.py` + `review_turns.py`):** Pairing `<= 16 KiB` `review_context(view="evidence")` with Turn-1 parallel kickoff (`#588`) and Turn-0 `<treedb-review-dossier>` pre-gather (`#634`/`#724`) cut model requests **`-33%` to `-43%`**, cached input **`-38%` to `-43%`**, and actual provider USD **`-39.7%`** (`100%` verified MCP calls, `0` spills) while preserving/lifting recall (`mistral-5-nano low`: `3/3` real defects on `treedb#490` at `$0.038`).
 
 ### Realistic LLM-in-the-Loop Agent Evals (`ORCA-Bench`, `SWE-bench Verified`, & `Token-Diet v2`)
 
