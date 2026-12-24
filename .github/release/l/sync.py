@@ -20,7 +20,7 @@ SLOTS = ("mcp-engine", "mcp-ui", "mcp-packaging")
 CHECKS = ("install-idempotent", "four-hooks", "session-routing", "active-reminder",
           "no-idle-broadcast", "no-replayed-direct", "single-armed-direct", "service-removal")
 TARGETS = ("darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64")
-CONTRACT = "afbddbab883ac5c7a258291c63108cb00e93b21ec8a6bfc8955acdb671491147"
+CONTRACT = "180fc0a998983ecbada3f16d6239fe227afd456b5de6a375a3581f842bdc1bdd"
 TAG = r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 SHA = r"[0-9a-f]{40}"
 
@@ -209,7 +209,7 @@ def propose(tag):
     if not prs:
         command("git", "switch", "-c", branch)
         command("git", "add", "go.mod", "go.sum")
-        command("git", "-c", "user.name=TreeDB sync", "-c", "user.email=sync@users.noreply.github.com",
+        command("git", "-c", "user.name=TreeDB sync", "-c", "user.email=sync@treedb.dev",
                 "commit", "-m", title)
         payload = command("gh", "auth", "token").strip()
         import base64
