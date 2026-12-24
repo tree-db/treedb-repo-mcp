@@ -69,7 +69,9 @@ type TraceStore struct {
 	pruneStripGen             atomic.Uint64
 	pruneStripSyncedGen       atomic.Uint64
 	pruneWatermarkMu          sync.Mutex
-	pruneStrippedUntilNs      int64                          // exclusive start_ns watermark already verified stripped
+	hasPruneStripWatermark    bool                           // true once [pruneStripCoveredFromNs, pruneStrippedUntilNs) is initialized
+	pruneStripCoveredFromNs   int64                          // inclusive lower start_ns bound already verified stripped
+	pruneStrippedUntilNs      int64                          // exclusive upper start_ns bound already verified stripped
 	pruneWatermarkGen         uint64                         // bumped on any strippable write affecting an active strip pass or rewinding watermark
 	pruneStripActivePasses    int                            // active Prune Tier-1 strip passes
 	pruneStripActiveMaxCutoff int64                          // max payloadCutoff among active Tier-1 strip passes
@@ -817,6 +819,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	acceptedSpans := make([]SpanRecord, 0, len(spans))
 	rawJSONDocs := make([][]byte, 0, len(spans))
 	var keyArena []byte
+	var hasStrippableStartNs bool
 	var minStrippableStartNs int64
 	changed := make(totalsChange)
 	for i := range spans {
@@ -841,7 +844,8 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		}
 		if hasStrippablePayload(&sp) {
 			sp.PayloadStripped = false
-			if sp.StartNs > 0 && (minStrippableStartNs == 0 || sp.StartNs < minStrippableStartNs) {
+			if !hasStrippableStartNs || sp.StartNs < minStrippableStartNs {
+				hasStrippableStartNs = true
 				minStrippableStartNs = sp.StartNs
 			}
 		}
@@ -942,7 +946,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		case <-time.After(backoff):
 		}
 	}
-	if minStrippableStartNs > 0 {
+	if hasStrippableStartNs {
 		s.noteStrippableWrite(minStrippableStartNs)
 	}
 	if err != nil {

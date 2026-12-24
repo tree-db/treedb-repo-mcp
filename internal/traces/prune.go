@@ -32,12 +32,18 @@ const (
 	pruneWriterYieldWait     = 5 * time.Millisecond
 )
 
+type pruneStripSpanRange struct {
+	startNs  int64
+	endNs    int64
+	backward bool // true when extending pruneStripCoveredFromNs downward so each window stays contiguous
+}
+
 func (s *TraceStore) noteStrippableWrite(startNs int64) {
-	if s == nil || startNs <= 0 {
+	if s == nil {
 		return
 	}
 	s.pruneWatermarkMu.Lock()
-	if s.pruneStrippedUntilNs > 0 && startNs < s.pruneStrippedUntilNs {
+	if s.hasPruneStripWatermark && startNs >= s.pruneStripCoveredFromNs && startNs < s.pruneStrippedUntilNs {
 		s.pruneStrippedUntilNs = startNs
 		s.pruneWatermarkGen++
 	} else if s.pruneStripActivePasses > 0 && startNs < s.pruneStripActiveMaxCutoff {
@@ -46,19 +52,38 @@ func (s *TraceStore) noteStrippableWrite(startNs int64) {
 	s.pruneWatermarkMu.Unlock()
 }
 
-func (s *TraceStore) beginPruneStripPass(metaCutoff, payloadCutoff int64) (stripStart int64, genBefore uint64, finish func()) {
+func (s *TraceStore) beginPruneStripPass(metaCutoff, payloadCutoff int64) (ranges []pruneStripSpanRange, genBefore uint64, finish func()) {
 	s.pruneWatermarkMu.Lock()
 	s.pruneStripActivePasses++
-	if payloadCutoff > s.pruneStripActiveMaxCutoff {
+	if s.pruneStripActivePasses == 1 || payloadCutoff > s.pruneStripActiveMaxCutoff {
 		s.pruneStripActiveMaxCutoff = payloadCutoff
 	}
-	stripStart = metaCutoff
-	if s.pruneStrippedUntilNs > stripStart {
-		stripStart = s.pruneStrippedUntilNs
+	switch {
+	case !s.hasPruneStripWatermark || metaCutoff >= s.pruneStrippedUntilNs || payloadCutoff <= s.pruneStripCoveredFromNs:
+		ranges = []pruneStripSpanRange{{startNs: metaCutoff, endNs: payloadCutoff}}
+	default:
+		if metaCutoff < s.pruneStripCoveredFromNs {
+			hi := s.pruneStripCoveredFromNs
+			if payloadCutoff < hi {
+				hi = payloadCutoff
+			}
+			if metaCutoff < hi {
+				ranges = append(ranges, pruneStripSpanRange{startNs: metaCutoff, endNs: hi, backward: true})
+			}
+		}
+		if s.pruneStrippedUntilNs < payloadCutoff {
+			lo := s.pruneStrippedUntilNs
+			if metaCutoff > lo {
+				lo = metaCutoff
+			}
+			if lo < payloadCutoff {
+				ranges = append(ranges, pruneStripSpanRange{startNs: lo, endNs: payloadCutoff})
+			}
+		}
 	}
 	genBefore = s.pruneWatermarkGen
 	s.pruneWatermarkMu.Unlock()
-	return stripStart, genBefore, func() {
+	return ranges, genBefore, func() {
 		s.pruneWatermarkMu.Lock()
 		s.pruneStripActivePasses--
 		if s.pruneStripActivePasses <= 0 {
@@ -69,8 +94,8 @@ func (s *TraceStore) beginPruneStripPass(metaCutoff, payloadCutoff int64) (strip
 	}
 }
 
-func (s *TraceStore) advancePruneStripWatermark(winEnd int64, genBefore uint64) bool {
-	if s == nil || winEnd <= 0 {
+func (s *TraceStore) advancePruneStripWatermark(winStart, winEnd int64, genBefore uint64) bool {
+	if s == nil || winEnd <= winStart {
 		return false
 	}
 	s.pruneWatermarkMu.Lock()
@@ -78,19 +103,36 @@ func (s *TraceStore) advancePruneStripWatermark(winEnd int64, genBefore uint64) 
 	if s.pruneWatermarkGen != genBefore {
 		return false
 	}
+	if !s.hasPruneStripWatermark {
+		s.hasPruneStripWatermark = true
+		s.pruneStripCoveredFromNs = winStart
+		s.pruneStrippedUntilNs = winEnd
+		return true
+	}
+	if winStart > s.pruneStrippedUntilNs || winEnd < s.pruneStripCoveredFromNs {
+		// Disjoint newer retention window (e.g. metaCutoff advanced past prior watermark).
+		if winStart > s.pruneStrippedUntilNs {
+			s.pruneStripCoveredFromNs = winStart
+			s.pruneStrippedUntilNs = winEnd
+		}
+		return true
+	}
+	if winStart < s.pruneStripCoveredFromNs {
+		s.pruneStripCoveredFromNs = winStart
+	}
 	if winEnd > s.pruneStrippedUntilNs {
 		s.pruneStrippedUntilNs = winEnd
 	}
 	return true
 }
 
-func (s *TraceStore) pruneStripWatermark() int64 {
+func (s *TraceStore) pruneStripWatermark() (int64, bool) {
 	if s == nil {
-		return 0
+		return 0, false
 	}
 	s.pruneWatermarkMu.Lock()
 	defer s.pruneWatermarkMu.Unlock()
-	return s.pruneStrippedUntilNs
+	return s.pruneStrippedUntilNs, s.hasPruneStripWatermark
 }
 
 func yieldPruneBetweenChunks(ctx context.Context, waiters *atomic.Int64) error {
@@ -287,9 +329,11 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 		payloadCutoff := now.Add(-s.opts.RawPayloadTTL).UnixNano()
 		if s.opts.MetadataTTL <= 0 || payloadCutoff > metaCutoff {
 			type stripWindow struct {
-				lower collections.IndexRangeBound
-				upper collections.IndexRangeBound
-				endNs int64 // >0 when eligible to advance pruneStrippedUntilNs
+				lower     collections.IndexRangeBound
+				upper     collections.IndexRangeBound
+				startNs   int64
+				endNs     int64
+				hasBounds bool // true when eligible to advance [coveredFrom, strippedUntil)
 			}
 			var windows []stripWindow
 			var passGenBefore uint64
@@ -299,21 +343,42 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					upper: collections.IndexRangeBound{Value: payloadCutoff, Inclusive: false},
 				}}
 			} else {
-				stripStart, genBefore, finishStripPass := s.beginPruneStripPass(metaCutoff, payloadCutoff)
+				uncoveredRanges, genBefore, finishStripPass := s.beginPruneStripPass(metaCutoff, payloadCutoff)
 				defer finishStripPass()
 				passGenBefore = genBefore
 				stepNs := int64(pruneStripScanWindow)
-				for winStart := stripStart; winStart < payloadCutoff; {
-					winEnd := winStart + stepNs
-					if winEnd > payloadCutoff || winEnd <= winStart {
-						winEnd = payloadCutoff
+				for _, r := range uncoveredRanges {
+					if r.backward {
+						for winEnd := r.endNs; winEnd > r.startNs; {
+							winStart := winEnd - stepNs
+							if winStart < r.startNs || winStart >= winEnd {
+								winStart = r.startNs
+							}
+							windows = append(windows, stripWindow{
+								lower:     collections.IndexRangeBound{Value: winStart, Inclusive: true},
+								upper:     collections.IndexRangeBound{Value: winEnd, Inclusive: false},
+								startNs:   winStart,
+								endNs:     winEnd,
+								hasBounds: true,
+							})
+							winEnd = winStart
+						}
+						continue
 					}
-					windows = append(windows, stripWindow{
-						lower: collections.IndexRangeBound{Value: winStart, Inclusive: true},
-						upper: collections.IndexRangeBound{Value: winEnd, Inclusive: false},
-						endNs: winEnd,
-					})
-					winStart = winEnd
+					for winStart := r.startNs; winStart < r.endNs; {
+						winEnd := winStart + stepNs
+						if winEnd > r.endNs || winEnd <= winStart {
+							winEnd = r.endNs
+						}
+						windows = append(windows, stripWindow{
+							lower:     collections.IndexRangeBound{Value: winStart, Inclusive: true},
+							upper:     collections.IndexRangeBound{Value: winEnd, Inclusive: false},
+							startNs:   winStart,
+							endNs:     winEnd,
+							hasBounds: true,
+						})
+						winStart = winEnd
+					}
 				}
 			}
 
@@ -571,8 +636,8 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 				}
 				stripCursorBase += len(candidateIDs)
 				candidateIDs = nil
-				if win.endNs > 0 {
-					s.advancePruneStripWatermark(win.endNs, passGenBefore)
+				if win.hasBounds {
+					s.advancePruneStripWatermark(win.startNs, win.endNs, passGenBefore)
 				}
 			}
 		}

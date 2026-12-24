@@ -1280,8 +1280,19 @@ func TestTraceStore_PruneStripWindowedWatermarkAndLateBackfillRollback(t *testin
 		t.Fatalf("Prune(1) StrippedPayloads=%d, want 2", pr1.StrippedPayloads)
 	}
 	wantWM := now.Add(-14 * 24 * time.Hour).UnixNano()
-	if got := ts.pruneStripWatermark(); got != wantWM {
-		t.Fatalf("pruneStrippedUntilNs=%d, want %d", got, wantWM)
+	if got, ok := ts.pruneStripWatermark(); !ok || got != wantWM {
+		t.Fatalf("pruneStrippedUntilNs=(%d,%t), want (%d,true)", got, ok, wantWM)
+	}
+
+	// Tier-2-only backfill older than metaCutoff must NOT rewind Tier-1 progress.
+	tier2OnlyTs := now.Add(-100 * 24 * time.Hour).UnixNano()
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "wm-tr-tier2", SpanID: "sp-tier2", TenantID: "tenant-a", StartNs: tier2OnlyTs, InputText: "expired-payload"},
+	}); err != nil {
+		t.Fatalf("WriteSpans(tier2): %v", err)
+	}
+	if got, ok := ts.pruneStripWatermark(); !ok || got != wantWM {
+		t.Fatalf("Tier-2-only backfill unexpectedly rewound watermark: got=(%d,%t) want (%d,true)", got, ok, wantWM)
 	}
 
 	// Late-arriving strippable span older than the watermark must roll it back
@@ -1292,8 +1303,8 @@ func TestTraceStore_PruneStripWindowedWatermarkAndLateBackfillRollback(t *testin
 	}); err != nil {
 		t.Fatalf("WriteSpans(late): %v", err)
 	}
-	if got := ts.pruneStripWatermark(); got > lateTs {
-		t.Fatalf("expected watermark rolled back <= %d, got %d", lateTs, got)
+	if got, ok := ts.pruneStripWatermark(); !ok || got > lateTs {
+		t.Fatalf("expected watermark rolled back <= %d, got (%d,%t)", lateTs, got, ok)
 	}
 	pr2, err := ts.Prune(ctx, now)
 	if err != nil {
@@ -1354,7 +1365,7 @@ func TestTraceStore_PruneStripWatermarkInvalidatesActiveWindowAndLaterWindows(t 
 	if pr1.StrippedPayloads != 2 {
 		t.Fatalf("Prune(1) StrippedPayloads=%d, want 2", pr1.StrippedPayloads)
 	}
-	if got := ts.pruneStripWatermark(); got > inWindowTs {
+	if got, ok := ts.pruneStripWatermark(); ok && got > inWindowTs {
 		t.Fatalf("watermark advanced past concurrent active-window write: got=%d > inWindowTs=%d", got, inWindowTs)
 	}
 
@@ -1368,5 +1379,49 @@ func TestTraceStore_PruneStripWatermarkInvalidatesActiveWindowAndLaterWindows(t 
 	gotLate, ok, err := ts.GetSpan(ctx, "aw-tr-late", "sp-late")
 	if err != nil || !ok || !gotLate.PayloadStripped || gotLate.InputText != "" {
 		t.Fatalf("concurrent active-window span not stripped: ok=%v err=%v got=%+v", ok, err, gotLate)
+	}
+}
+
+func TestTraceStore_PruneStripWatermarkCrossesEpochAndRewindsOnZeroTimestamp(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{
+		RawPayloadTTL:   14 * 24 * time.Hour,
+		MetadataTTL:     90 * 24 * time.Hour,
+		EnableEngineRLS: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	// Retention window crosses Unix epoch: metaCutoff < 0 < payloadCutoff.
+	now := time.Unix(20*24*3600, 0).UTC()
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "ep-tr-neg", SpanID: "sp-neg", TenantID: "tenant-a", StartNs: -1000, InputText: "pre-epoch"},
+	}); err != nil {
+		t.Fatalf("WriteSpans(neg): %v", err)
+	}
+
+	pr1, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune(1): %v", err)
+	}
+	if pr1.StrippedPayloads != 1 {
+		t.Fatalf("Prune(1) StrippedPayloads=%d, want 1 (pre-epoch span must not be skipped)", pr1.StrippedPayloads)
+	}
+
+	// Now write an epoch (StartNs == 0) span after a positive watermark is established.
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "ep-tr-zero", SpanID: "sp-zero", TenantID: "tenant-a", StartNs: 0, InputText: "epoch-zero"},
+	}); err != nil {
+		t.Fatalf("WriteSpans(zero): %v", err)
+	}
+	pr2, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune(2): %v", err)
+	}
+	if pr2.StrippedPayloads != 1 {
+		t.Fatalf("Prune(2) StrippedPayloads=%d, want 1 (epoch-zero backfill must rewind watermark)", pr2.StrippedPayloads)
 	}
 }
