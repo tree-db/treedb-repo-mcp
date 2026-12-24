@@ -39,7 +39,6 @@ type TraceStore struct {
 	columnarEnabled bool
 	bm25Enabled     bool
 	durableLog      bool // one ordered log covers all collections
-	totals          hourlyTotals
 	issues          issueTimes
 	summaries       traceSummaries
 
@@ -140,7 +139,6 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 
 	tdbOpts := buildTraceStoreTreeDBOptions(profile, dbDir, opts)
 
-	keepTotals := profile == treedb.ProfileCommandWALDurable || takeCleanClose(dir)
 	keepSummaries := profile == treedb.ProfileCommandWALDurable || takeCleanCloseFile(dir, summariesCleanCloseFile)
 	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(tdbOpts)
 	if err != nil {
@@ -166,15 +164,19 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 		_ = ts.Close()
 		return nil, err
 	}
-	// Without one ordered log, a crash can keep a block and lose the removal that
-	// a changed span caused. So such a store builds its blocks again, unless it was
-	// closed cleanly.
-	if !keepTotals {
-		if _, err := mgr.DropCollection(ColTotals); err != nil {
-			_ = ts.Close()
-			return nil, fmt.Errorf("traces: drop collection %q: %w", ColTotals, err)
-		}
+	// One-time legacy upgrade cleanup: trace_totals was retired in favor of
+	// native typed_column_part columnar rollups and timeseries.
+	if _, err := mgr.DropCollection("trace_totals"); err != nil {
+		_ = ts.Close()
+		return nil, fmt.Errorf("traces: drop legacy collection %q: %w", "trace_totals", err)
 	}
+	if err := os.Remove(filepath.Join(dir, ".totals_clean_v1")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		_ = ts.Close()
+		return nil, fmt.Errorf("traces: remove legacy clean-close marker: %w", err)
+	}
+	// Without one ordered log, a crash can keep a summary row and lose the
+	// invalidation that a changed span caused. So such a store builds its
+	// summaries again, unless it was closed cleanly.
 	if !keepSummaries {
 		if _, err := mgr.DropCollection(ColTraceSummaries); err != nil {
 			_ = ts.Close()
@@ -184,7 +186,7 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 	if !ts.durableLog && keepSummaries {
 		ts.summaries.keptClean.Store(true)
 	}
-	if err := errors.Join(ts.openTotals(), ts.openIssues()); err != nil {
+	if err := ts.openIssues(); err != nil {
 		_ = ts.Close()
 		return nil, err
 	}
@@ -931,7 +933,6 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	if len(spans) > 1 {
 		seenKeys = make(map[spanBatchKey]string, len(spans))
 	}
-	changed := make(totalsChange)
 	var sessionRepoMap map[string][]SessionRepoCandidate
 	if lookupSessionRepos := s.lookupSessionReposFn(); lookupSessionRepos != nil && !s.opts.EnableEngineRLS {
 		var needSessions []string
@@ -1069,7 +1070,6 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		ids = append(ids, keyArena[start:len(keyArena):len(keyArena)])
 		acceptedSpans = append(acceptedSpans, sp)
 		rawJSONDocs = append(rawJSONDocs, raw)
-		changed.note(sp.StartNs)
 	}
 
 	if len(ids) == 0 {
@@ -1080,13 +1080,6 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	}
 
 	if err := s.lockWriteOp(ctx, fmt.Sprintf("WriteSpans(batch=%d)", len(ids))); err != nil {
-		return res, err
-	}
-	if err := s.removeTotals(ctx, changed); err != nil {
-		s.unlockWrite()
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return res, fmt.Errorf("traces: remove_totals: %w", err)
-		}
 		return res, err
 	}
 	summaryPlan, err := s.prepareSummariesWrite(ctx, acceptedSpans, ids)
@@ -1262,7 +1255,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	res.Accepted = len(ids)
 	res.Duplicates = inBatchDuplicates + storedDuplicates
 	if needAutoFlush {
-		if flushErr := s.syncDurableRecoveringTotals(ctx); flushErr != nil {
+		if flushErr := s.syncDurableContext(ctx); flushErr != nil {
 			return res, flushErr
 		}
 		s.subtractUnflushedBytes(totalUnflushed)
@@ -1621,19 +1614,33 @@ func (s *TraceStore) SyncDurable() error {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.syncDurableRecoveringTotals(context.Background())
+	return s.syncDurableContext(context.Background())
 }
 
 func (s *TraceStore) syncDurable() error {
 	return s.syncDurableContext(context.Background())
 }
 
-func (s *TraceStore) syncDurableRecoveringTotals(ctx context.Context) error {
-	err := s.syncDurableContext(ctx)
-	if !s.recoverTotalsFlushConflict(ctx, err) {
-		return err
+// engineScoped reports whether the engine has to enforce the caller's tenant.
+func (s *TraceStore) engineScoped(ctx context.Context, scope *compiledScope) bool {
+	if !s.opts.EnableEngineRLS {
+		return false
 	}
-	return s.syncDurableContext(ctx)
+	if p, ok := collections.PrincipalFromContext(ctx); ok {
+		return !p.AllowBypass
+	}
+	return scope != nil && scope.tenantID != ""
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (s *TraceStore) syncDurableContext(ctx context.Context) error {
@@ -1774,7 +1781,6 @@ func (s *TraceStore) Close() error {
 	s.closeMu.Lock()
 	defer s.closeMu.Unlock()
 	s.stopSummaries()
-	s.stopTotals()
 	s.pruneFinalSyncMu.Lock()
 	s.pruneFinalSyncClosing.Store(true)
 	s.pruneFinalSyncMu.Unlock()
@@ -1835,7 +1841,7 @@ func (s *TraceStore) Close() error {
 	if unlockOwner != nil {
 		defer unlockOwner()
 	}
-	before := len(errs) // spans lost while draining do not matter to totals or summaries
+	before := len(errs) // spans lost while draining do not matter to summaries
 	summariesClean := false
 	if s.manager != nil {
 		_ = s.lockSync(context.Background())
@@ -1864,11 +1870,6 @@ func (s *TraceStore) Close() error {
 		s.closeAfterBackendHook()
 	}
 	if !s.durableLog && len(errs) == before {
-		if s.totalsTrusted() {
-			if err := putCleanClose(s.dir); err != nil && s.opts.NotifyError != nil {
-				s.opts.NotifyError(fmt.Errorf("traces: hourly totals will be built again after the restart: %w", err))
-			}
-		}
 		if summariesClean {
 			if err := putCleanCloseFile(s.dir, summariesCleanCloseFile); err != nil && s.opts.NotifyError != nil {
 				s.opts.NotifyError(fmt.Errorf("traces: trace summaries will be built again after the restart: %w", err))

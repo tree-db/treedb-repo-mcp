@@ -2837,7 +2837,7 @@ func TestEnsureCollections_ReconcileColumnSidecarsOnlineUpgrade(t *testing.T) {
 			t.Fatalf("%s org/new got spans=%d estimated=%v, want 1/false", phase, gotNew.TotalSpans, gotNew.CostEstimated)
 		}
 
-		// Native columnar ComputeTimeseries parity (without calling StartTotals!).
+		// Native columnar ComputeTimeseries parity.
 		tsQ := TimeseriesQuery{RollupQuery: q, Step: "hour", GroupBy: "repo"}
 		wantTS, err := rowStore.ComputeTimeseries(ctx, tsQ)
 		if err != nil {

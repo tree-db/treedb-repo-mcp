@@ -25,7 +25,20 @@ import (
 const (
 	defaultWedgeBenchSpans = 50000
 	wedgeBenchBatchSize    = 500
+
+	histogramBuckets = 1100
+	histogramGrowth  = (1 + 1/100.0) / (1 - 1/100.0)
 )
+
+var logHistogramGrowth = math.Log(histogramGrowth)
+
+func histogramBucket(durationMs int64) int {
+	return min(int(math.Ceil(math.Log(float64(durationMs))/logHistogramGrowth)), histogramBuckets-1)
+}
+
+func histogramValue(bucket int) float64 {
+	return 2 * math.Pow(histogramGrowth, float64(bucket)) / (histogramGrowth + 1)
+}
 
 func wedgeBenchSpanCount() int {
 	if raw := strings.TrimSpace(os.Getenv("TREEDB_TRACES_BENCH_SPANS")); raw != "" {
@@ -738,7 +751,7 @@ func reportBenchLatencyAndStats(b *testing.B, durs []time.Duration, stats collec
 
 // protoColumnarRollup executes a pure ScanProjectedColumnsParallel rollup over
 // [sinceNs, untilNs] comparing exact sort.Slice(durations) vs O(1)-memory
-// log-histogram latency sketching (matching totals_block.go's 1%-error buckets).
+// log-histogram latency sketching (1%-error buckets).
 func protoColumnarRollup(ctx context.Context, ts *TraceStore, sinceNs, untilNs int64, useSketch bool) (spans int, p50, p95 float64, stats collections.ColumnarBatchScanStats, err error) {
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
@@ -1334,9 +1347,9 @@ func BenchmarkTraceRollupsColumnar(b *testing.B) {
 }
 
 // BenchmarkTraceTimeseriesColumnar benchmarks the production native columnar
-// TraceStore.ComputeTimeseries API (without calling StartTotals()) across 50k,
-// 250k, and 1M spans for 7d hourly and 30d daily windows (unfiltered, grouped
-// by model, agentSessions IN, and Engine RLS tenant).
+// TraceStore.ComputeTimeseries API across 50k, 250k, and 1M spans for 7d hourly
+// and 30d daily windows (unfiltered, grouped by model, agentSessions IN, and
+// Engine RLS tenant).
 //
 // Run on leased compute (host111/host171):
 //

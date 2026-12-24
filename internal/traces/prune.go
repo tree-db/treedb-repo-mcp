@@ -990,7 +990,6 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					return res, rErr
 				}
 				delIDs = delIDs[:0]
-				changed := make(totalsChange)
 				var chunkErr error
 				for _, id := range expiredIDs[off:end] {
 					if cErr := tier2Ctx.Err(); cErr != nil {
@@ -1015,12 +1014,8 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						continue
 					}
 					delIDs = append(delIDs, id)
-					changed.note(startNs)
 				}
 				_ = reader.Close()
-				if chunkErr == nil {
-					chunkErr = s.removeTotals(tier2Ctx, changed)
-				}
 				var n int
 				if chunkErr == nil && len(delIDs) > 0 {
 					if s.opts.EnableEngineRLS {
@@ -1324,7 +1319,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					}
 
 					// Phase 2 (locked): re-read only the matched IDs for TOCTOU safety,
-					// compute totals delta, and commit stripped replacements.
+					// preserve error-group fingerprints, and commit stripped replacements.
 					if err := s.lockWriteOp(ctx, "Prune(strip)"); err != nil {
 						return finishPrune(err)
 					}
@@ -1341,7 +1336,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						s.unlockWrite()
 						return res, lrErr
 					}
-					changed := make(totalsChange)
+					errorGroupChanged := false
 					opNameRewritten := false
 					var chunkErr error
 					var lockGetDur, lockDecodeDur time.Duration
@@ -1389,7 +1384,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 							}
 						}
 						group := rec.errorGroup()
-						if keepErrorGroup && rec.PayloadEncAlg == "" && rec.ErrorMessage != "" && isErrorSpan(&rec) {
+						if rec.PayloadEncAlg == "" && rec.ErrorMessage != "" && isErrorSpan(&rec) {
 							rec.ErrorGroup = fingerprint(group)
 						}
 						rec.InputText = ""
@@ -1403,7 +1398,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						rec.PayloadStripped = true
 						rec.StartNsDesc = startNsDesc(rec.StartNs)
 						if isErrorSpan(&rec) && rec.errorGroup() != group {
-							changed.note(rec.StartNs)
+							errorGroupChanged = true
 						}
 						raw, mErr := marshalSpanForStorage(&rec)
 						if mErr != nil {
@@ -1417,12 +1412,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					_ = lockReader.Close()
 					lockCloseDur := time.Since(tLockClose)
 					scanDur := time.Since(holdStart)
-					var totalsDur, updateDur time.Duration
-					if chunkErr == nil && len(changed) > 0 {
-						t0 := time.Now()
-						chunkErr = s.removeTotals(ctx, changed)
-						totalsDur = time.Since(t0)
-					}
+					var updateDur time.Duration
 					updatedCount := 0
 					if chunkErr == nil && len(updIDs) > 0 {
 						t0 := time.Now()
@@ -1432,10 +1422,10 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 							updatedCount = len(updIDs)
 							res.StrippedPayloads += updatedCount
 							s.pruneStripGen.Add(1)
-							// Only bump pruneMutationGen when summary/totals metadata
+							// Only bump pruneMutationGen when summary metadata
 							// actually changed (error group or normalized op_name changed);
 							// ordinary payload strips leave trace_summaries fields untouched.
-							if len(changed) > 0 || opNameRewritten {
+							if errorGroupChanged || opNameRewritten {
 								s.pruneMutationGen.Add(1)
 							}
 						}
@@ -1446,11 +1436,11 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					holdDur := time.Since(holdStart)
 					s.unlockWrite()
 					if holdDur >= pruneStripSlowHoldLog || prepDur >= pruneStripSlowHoldLog {
-						log.Printf("traces: slow Prune(strip) hold=%s prep=%s rls=%v scanned=%d matched=%d updated=%d totals_changed=%d prep_new_reader=%s prep_get=%s prep_decode=%s prep_close=%s scan=%s new_reader=%s get=%s decode=%s close=%s totals=%s update=%s err=%v",
-							holdDur, prepDur, rlsEnabled, scanned, len(toStripIDs), updatedCount, len(changed),
+						log.Printf("traces: slow Prune(strip) hold=%s prep=%s rls=%v scanned=%d matched=%d updated=%d err_group_changed=%v prep_new_reader=%s prep_get=%s prep_decode=%s prep_close=%s scan=%s new_reader=%s get=%s decode=%s close=%s update=%s err=%v",
+							holdDur, prepDur, rlsEnabled, scanned, len(toStripIDs), updatedCount, errorGroupChanged,
 							newReaderDur, getDur, decodeDur, closeDur,
 							scanDur, lockNewReaderDur, lockGetDur, lockDecodeDur, lockCloseDur,
-							totalsDur, updateDur, chunkErr)
+							updateDur, chunkErr)
 					}
 					if chunkErr != nil {
 						return finishPrune(chunkErr)
@@ -1824,9 +1814,6 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 			if reopened, rErr := s.manager.OpenCollection(ColSpans); rErr == nil && reopened != nil {
 				s.applyEngineRLSPolicy(reopened)
 				s.setSpansCollection(reopened)
-			}
-			if s.totals.col.Load() != nil {
-				_ = s.openTotals() // a failed reopen is retried by withTotals
 			}
 		}
 		if recheckPlan && ctx.Err() == nil {

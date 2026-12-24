@@ -25,6 +25,68 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 )
 
+var issueTestOptions = TraceStoreOptions{RawPayloadTTL: 3 * 24 * time.Hour, MetadataTTL: 8 * 24 * time.Hour}
+
+func mustWrite(t testing.TB, ts *TraceStore, spans ...SpanRecord) {
+	t.Helper()
+	if _, err := ts.WriteSpans(context.Background(), append([]SpanRecord(nil), spans...)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func pick(r *rand.Rand, list ...string) string { return list[r.IntN(len(list))] }
+
+// randomSpan starts at most maxAge before now.
+func randomSpan(r *rand.Rand, i int, now time.Time, maxAge time.Duration) SpanRecord {
+	sp := SpanRecord{
+		TraceID:           fmt.Sprintf("trace-%d", i/7),
+		SpanID:            fmt.Sprintf("span-%d", i),
+		AgentID:           pick(r, "", "agent-1", "agent-2", "agent-3"),
+		Client:            pick(r, "", "Codex", "codex", "pi"),
+		Repo:              pick(r, "", "org/a", "Org/B", "org/c"),
+		Model:             pick(r, "", "claude-sonnet-5", "model-x"),
+		TenantID:          pick(r, "", "tenant-a", "tenant-b"),
+		Status:            "ok",
+		StartNs:           now.UnixNano() - r.Int64N(int64(maxAge)),
+		InputTokens:       r.Int64N(5000),
+		OutputTokens:      r.Int64N(900),
+		ReasoningTokens:   r.Int64N(100),
+		CacheReadTokens:   r.Int64N(9000),
+		CacheCreateTokens: max(0, r.Int64N(600)-300), // without any, some costs are estimated
+		InputText:         "some prompt",
+	}
+	if r.IntN(4) > 0 {
+		sp.DurationMs = 1 + int64(math.Exp(r.Float64()*14))
+	}
+	if r.IntN(3) == 0 {
+		sp.CostUSD = r.Float64()
+	}
+	if r.IntN(40) == 0 {
+		sp.InputTokens = -r.Int64N(50) // OTLP can deliver this
+	}
+	for _, g := range []string{"team-a", " Team-B ", "team-c"} {
+		if r.IntN(3) == 0 {
+			sp.ACLGroups = append(sp.ACLGroups, g)
+		}
+	}
+	if r.IntN(5) == 0 {
+		sp.Status = pick(r, "error", "ERROR")
+		sp.ErrorType = pick(r, "", "timeout", "rate_limit")
+		sp.ErrorMessage = pick(r, "", "  ", "read "+strconv.Itoa(i)+" failed", "bad gateway", "zebrafish "+letterWord(r.IntN(9)))
+	} else if r.IntN(50) == 0 {
+		sp.ErrorType = " odd "
+	}
+	return sp
+}
+
+func randomSpans(r *rand.Rand, from, n int, now time.Time, maxAge time.Duration) []SpanRecord {
+	spans := make([]SpanRecord, n)
+	for i := range spans {
+		spans[i] = randomSpan(r, from+i, now, maxAge)
+	}
+	return spans
+}
+
 // plainIssue is an issue counted in the simplest way from a list of spans.
 type plainIssue struct {
 	count, first, last int64
@@ -141,10 +203,40 @@ func listIssues(t testing.TB, ts *TraceStore, q IssueQuery) IssueList {
 	return got
 }
 
+func issueTestQueries(now time.Time) map[string]RollupQuery {
+	ago := func(d time.Duration) int64 { return now.Add(-d).UnixNano() }
+	full := ago(9*24*time.Hour) / hourNs * hourNs
+	all := func(q RollupQuery) RollupQuery {
+		q.SinceNs, q.UntilNs = full, now.UnixNano()
+		return q
+	}
+	scoped := func(s SecurityContext) RollupQuery { return all(RollupQuery{Scope: &s}) }
+	return map[string]RollupQuery{
+		"all":               all(RollupQuery{}),
+		"open end":          {SinceNs: full, UntilNs: now.Add(time.Hour).UnixNano()},
+		"partial hours":     {SinceNs: ago(50*time.Hour + 17*time.Minute), UntilNs: ago(3*time.Hour + 11*time.Minute)},
+		"inside one hour":   {SinceNs: full + 80*hourNs + hourNs/4, UntilNs: full + 80*hourNs + hourNs/2},
+		"current hour":      {SinceNs: now.UnixNano() / hourNs * hourNs, UntilNs: now.UnixNano()},
+		"empty":             {SinceNs: ago(400 * time.Hour), UntilNs: ago(399 * time.Hour)},
+		"repo":              all(RollupQuery{Repo: "org/a"}),
+		"client":            all(RollupQuery{Client: "CODEX"}),
+		"model":             all(RollupQuery{Model: "claude-sonnet-5"}),
+		"agent":             all(RollupQuery{AgentID: "agent-2"}),
+		"agent and repo":    all(RollupQuery{AgentID: "agent-2", Repo: "org/c"}),
+		"unknown repo":      all(RollupQuery{Repo: "org/none"}),
+		"tenant":            scoped(SecurityContext{TenantID: "tenant-a"}),
+		"allowed repos":     scoped(SecurityContext{AllowedRepos: []string{" ORG/A", "org/b"}}),
+		"one ACL group":     scoped(SecurityContext{ACLGroups: []string{"TEAM-B"}}),
+		"two ACL groups":    scoped(SecurityContext{ACLGroups: []string{"team-a", "team-b"}}),
+		"redacted":          scoped(SecurityContext{RedactPayloads: true}),
+		"redacted and more": scoped(SecurityContext{RedactPayloads: true, TenantID: "tenant-b", ACLGroups: []string{"team-c"}}),
+	}
+}
+
 func assertIssuesMatchFullCount(t *testing.T, label string, ts *TraceStore, now time.Time) {
 	t.Helper()
 	stored := storedSpans(t, ts)
-	for name, rq := range totalsQueries(now) {
+	for name, rq := range issueTestQueries(now) {
 		if rq.UntilNs < now.UnixNano() && name != "inside one hour" && name != "partial hours" {
 			continue
 		}
@@ -213,15 +305,14 @@ func countIssueOverrideRows(t testing.TB, ts *TraceStore) int {
 }
 
 // TestIssues_WriteSpansZeroIssueWrites verifies that ingesting plain and
-// encrypted error spans (and even running background totals builds) performs
-// zero writes to trace_issues, while explicit resolve/reopen writes only the
-// mutated override record.
+// encrypted error spans performs zero writes to trace_issues, while explicit
+// resolve/reopen writes only the mutated override record.
 func TestIssues_WriteSpansZeroIssueWrites(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 
 	t.Run("plain", func(t *testing.T) {
-		ts := openTotalsStore(t, t.TempDir(), TraceStoreOptions{})
+		ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{})
 		var spans []SpanRecord
 		for i := range 200 {
 			spans = append(spans, errorSpanAt(fmt.Sprintf("p-%d", i), now.Add(-time.Duration(i)*time.Minute), fmt.Sprintf("error kind %d", i%30)))
@@ -229,11 +320,6 @@ func TestIssues_WriteSpansZeroIssueWrites(t *testing.T) {
 		mustWrite(t, ts, spans...)
 		if n := countIssueOverrideRows(t, ts); n != 0 {
 			t.Fatalf("WriteSpans wrote %d rows to trace_issues, want 0", n)
-		}
-		// Even running totals build must perform zero writes to trace_issues.
-		buildAllTotals(t, ts)
-		if n := countIssueOverrideRows(t, ts); n != 0 {
-			t.Fatalf("buildDueTotals wrote %d rows to trace_issues, want 0", n)
 		}
 
 		// Resolving writes exactly 1 override record.
@@ -276,7 +362,7 @@ func TestIssues_WriteSpansZeroIssueWrites(t *testing.T) {
 
 // TestIssues_ColumnarParityFirstSeenAndRedaction verifies the full 2-pass
 // native columnar contract: exact IssueNew vs IssueOpen across prior-window
-// spans without StartTotals, IssueResolved/IssueReturned/reopen transitions,
+// spans, IssueResolved/IssueReturned/reopen transitions,
 // Scope.RedactPayloads (GroupedBy: "error_type"), encrypted spans ("enc:"+type),
 // legacy pre-B4 spans with empty error_group, and DocFetches <= Limit.
 func TestIssues_ColumnarParityFirstSeenAndRedaction(t *testing.T) {
@@ -458,7 +544,7 @@ func TestIssues_ColumnarParityFirstSeenAndRedaction(t *testing.T) {
 }
 
 func TestIssues_MatchFullCount(t *testing.T) {
-	withAndWithoutLog(t, totalsTestOptions, testIssuesMatchFullCount)
+	withAndWithoutLog(t, issueTestOptions, testIssuesMatchFullCount)
 }
 
 func testIssuesMatchFullCount(t *testing.T, opts TraceStoreOptions) {
@@ -1178,7 +1264,7 @@ func TestIssues_RestartWithoutLog(t *testing.T) {
 	if err := ts.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Remove(filepath.Join(dir, cleanCloseFile)) // simulate crash
+	_ = os.Remove(filepath.Join(dir, summariesCleanCloseFile)) // simulate crash
 
 	ts = openIssuesStore(t, dir, opts)
 	if _, err := ts.Prune(ctx, now); err != nil {
@@ -1240,7 +1326,7 @@ func TestIssues_FilterWhileBlocksAreMissing(t *testing.T) {
 // collection, so changes to trace_issues must not stay buffered.
 func TestIssues_ChangesDoNotStayBuffered(t *testing.T) {
 	now := time.Now()
-	opts := totalsTestOptions
+	opts := issueTestOptions
 	opts.DisableColumnar = true // the profile without a durable log
 	ts := openIssuesStore(t, t.TempDir(), opts)
 	mustWrite(t, ts, errorSpanAt("1", now.Add(-time.Hour), "buffered-check"))

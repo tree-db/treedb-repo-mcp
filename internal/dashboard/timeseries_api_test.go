@@ -26,8 +26,8 @@ func getJSON(t *testing.T, h *Handler, path string, wantCode int) map[string]any
 	return body
 }
 
-func TestTraceTotalsAPI(t *testing.T) {
-	now := time.Now()
+func TestTimeseriesAndRollupsAPI(t *testing.T) {
+	now := time.Now().UTC()
 	var spans []traces.SpanRecord
 	for i := 0; i < 6; i++ {
 		spans = append(spans, traces.SpanRecord{
@@ -37,31 +37,31 @@ func TestTraceTotalsAPI(t *testing.T) {
 		})
 	}
 	h := payloadTraceHandler(t, spans)
-	h.traceStoreRef().StartTotals()
 
 	body := getJSON(t, h, "/api/traces/rollups?window=7d", http.StatusOK)
-	if body["execution_path"] != traces.ExecutionPathHourlyTotals || body["total_spans"] != 6.0 || body["total_traces"] != 3.0 ||
+	if body["execution_path"] != traces.ExecutionPathTypedColumnPart || body["total_spans"] != 6.0 || body["total_traces"] != 3.0 ||
 		body["complete"] != true || body["truncated"] != false || body["cost_estimated"] != true || body["latency_error_pct"] != 1.0 {
 		t.Fatalf("rollups = %v", body)
 	}
-	from, err := time.Parse(time.RFC3339, body["covered_from"].(string))
-	if err != nil || !from.Equal(from.Truncate(time.Hour)) {
-		t.Fatalf("covered_from = %v, %v, want a full hour", body["covered_from"], err)
+	from, err := time.Parse(time.RFC3339Nano, body["covered_from"].(string))
+	if err != nil {
+		t.Fatalf("covered_from = %v, %v", body["covered_from"], err)
 	}
-	if to, err := time.Parse(time.RFC3339, body["covered_to"].(string)); err != nil || to.Before(now) {
-		t.Fatalf("covered_to = %v, %v", body["covered_to"], err)
+	to, err := time.Parse(time.RFC3339Nano, body["covered_to"].(string))
+	if err != nil || to.Before(now.Add(-time.Second)) || !from.Before(to) {
+		t.Fatalf("covered_from=%v covered_to=%v err=%v", body["covered_from"], body["covered_to"], err)
 	}
 	if body := getJSON(t, h, "/api/traces/rollups?window=7d&model=unknown-model", http.StatusOK); body["total_spans"] != 3.0 || body["cost_estimated"] != nil {
 		t.Fatalf("rollups without estimates = %v", body)
 	}
 	session := getJSON(t, h, "/api/traces/rollups?window=7d&session_id=none", http.StatusOK)
-	if session["complete"] != true || session["latency_error_pct"] != 0.0 || session["execution_path"] == traces.ExecutionPathHourlyTotals {
+	if session["complete"] != true || session["latency_error_pct"] != 0.0 || session["total_spans"] != 0.0 {
 		t.Fatalf("rollups of a session = %v", session)
 	}
 
 	countSpans := func(body map[string]any) (spans, traceCount float64, estimated bool) {
 		t.Helper()
-		if body["enabled"] != true || body["complete"] != true {
+		if body["enabled"] != true || body["complete"] != true || body["latency_error_pct"] != 1.0 {
 			t.Fatalf("time series = %v", body)
 		}
 		for _, s := range body["series"].([]any) {

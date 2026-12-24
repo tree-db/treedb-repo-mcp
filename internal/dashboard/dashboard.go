@@ -3477,7 +3477,6 @@ func (h *Handler) parseRollupQuery(w http.ResponseWriter, r *http.Request) (quer
 	}
 	return traces.RollupQuery{
 		Window:    winDur,
-		AlignHour: true,
 		SinceNs:   sinceNs,
 		UntilNs:   untilNs,
 		Repo:      h.canonicalRepoFilter(q.Get("repo")),

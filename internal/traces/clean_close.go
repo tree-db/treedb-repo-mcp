@@ -7,10 +7,9 @@ import (
 	"path/filepath"
 )
 
-// A store without a durable log leaves these files when it was closed cleanly, so
-// that the next open can keep trace_totals and trace_summaries.
+// A store without a durable log leaves this file when it was closed cleanly, so
+// that the next open can keep trace_summaries.
 const (
-	cleanCloseFile          = ".totals_clean_v1"
 	summariesCleanCloseFile = ".summaries_clean_v1"
 	ownerLockFile           = ".owner.lock"
 )
@@ -27,11 +26,6 @@ func indexState(dir string) (string, error) {
 	return fmt.Sprintf("%d %d\n", info.Size(), info.ModTime().UnixNano()), nil
 }
 
-// putCleanClose records that the closed database in dir is complete.
-func putCleanClose(dir string) error {
-	return putCleanCloseFile(dir, cleanCloseFile)
-}
-
 // putCleanCloseFile records that the closed database in dir is complete for the
 // collection associated with file.
 func putCleanCloseFile(dir, file string) error {
@@ -45,13 +39,6 @@ func putCleanCloseFile(dir, file string) error {
 	}
 	_, err = f.WriteString(state)
 	return errors.Join(err, f.Sync(), f.Close())
-}
-
-// takeCleanClose reports whether the database in dir is still as putCleanClose saw
-// it. It must be called before the database is opened. The record is removed first,
-// because it says nothing about a later crash.
-func takeCleanClose(dir string) bool {
-	return takeCleanCloseFile(dir, cleanCloseFile)
 }
 
 // takeCleanCloseFile reports whether the database in dir is still as

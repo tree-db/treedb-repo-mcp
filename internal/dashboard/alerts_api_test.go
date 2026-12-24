@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tree-db/treedb-repo-mcp/internal/alerts"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
@@ -111,11 +110,7 @@ func TestAlertNewErrors_Many(t *testing.T) {
 	}
 	h := payloadTraceHandler(t, spans)
 	ts := h.traceStoreRef()
-	ts.StartTotals()
-	var c alerts.Check
-	for deadline := time.Now().Add(20 * time.Second); !c.Complete && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		c = checkNewErrors(context.Background(), ts)
-	}
+	c := checkNewErrors(context.Background(), ts)
 	keys := make(map[string]bool)
 	for _, f := range c.Findings {
 		keys[f.Key] = true

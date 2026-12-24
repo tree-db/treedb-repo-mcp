@@ -771,7 +771,6 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 				_ = md.Close()
 				return nil, fmt.Errorf("multi-daemon: open traces store: %w", err)
 			}
-			ts.StartTotals()
 			ts.StartSummaries()
 			md.traces = ts
 		}
