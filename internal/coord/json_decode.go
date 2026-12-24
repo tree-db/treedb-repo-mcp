@@ -348,6 +348,8 @@ func DecodeAgentPresenceRecord(data []byte, rec *AgentPresenceRecord) error {
 			rec.Repo, err = jsoncodec.String(val, dt, &scratch)
 		case "repo_lower":
 			rec.RepoLower, err = jsoncodec.String(val, dt, &scratch)
+		case "registered_repo":
+			rec.RegisteredRepo, err = jsoncodec.String(val, dt, &scratch)
 		case "branch":
 			rec.Branch, err = jsoncodec.String(val, dt, &scratch)
 		case "task_ref":
