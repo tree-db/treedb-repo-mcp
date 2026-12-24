@@ -287,7 +287,7 @@ func TestGCColumnAssetsWithRetry_RetriesStalePlanIdentityChanged(t *testing.T) {
 		attempts := 0
 		st.columnAssetGCFn = func(_ context.Context, _ *collections.Collection, _ collections.ColumnAssetGCOptions) (collections.ColumnAssetGCStats, error) {
 			attempts++
-			if attempts == 1 {
+			if attempts == 2 {
 				return collections.ColumnAssetGCStats{
 					SegmentsDeleted: 16,
 					BytesDeleted:    1600,
@@ -300,10 +300,11 @@ func TestGCColumnAssetsWithRetry_RetriesStalePlanIdentityChanged(t *testing.T) {
 		if !errors.Is(err, collections.ErrColumnAssetGCPlanStale) {
 			t.Fatalf("expected ErrColumnAssetGCPlanStale, got %v", err)
 		}
-		// 1 progress pass (resets stalledAttempts to 0) + 16 stalled passes.
-		wantAttempts := 1 + columnAssetGCMaxRetryAttempts
+		// 1 stalled pass (stalledAttempts=1) + 1 progress pass (resets
+		// stalledAttempts from 1 to 0) + 16 stalled passes.
+		wantAttempts := 2 + columnAssetGCMaxRetryAttempts
 		if attempts != wantAttempts {
-			t.Fatalf("expected %d attempts (1 progress + %d stalled), got %d", wantAttempts, columnAssetGCMaxRetryAttempts, attempts)
+			t.Fatalf("expected %d attempts (1 stalled + 1 progress + %d stalled), got %d", wantAttempts, columnAssetGCMaxRetryAttempts, attempts)
 		}
 		if stats.SegmentsDeleted != 16 {
 			t.Fatalf("expected cumulative SegmentsDeleted=16, got %d", stats.SegmentsDeleted)
