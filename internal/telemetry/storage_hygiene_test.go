@@ -77,7 +77,8 @@ func TestStorageHygiene_DetectsOrphanedDirsAndSegmentBloat(t *testing.T) {
 	if err := os.MkdirAll(segDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 70; i++ {
+	wantSegs := StorageWarnColumnAssetSegmentFiles + 6
+	for i := 0; i < wantSegs; i++ {
 		name := filepath.Join(segDir, fmt.Sprintf("seg_%04d.tca", i))
 		if err := os.WriteFile(name, []byte("dummy-tca-segment"), 0o644); err != nil {
 			t.Fatal(err)
@@ -92,8 +93,8 @@ func TestStorageHygiene_DetectsOrphanedDirsAndSegmentBloat(t *testing.T) {
 	if len(ctrlRep.OrphanedDirs) != 1 || ctrlRep.OrphanedDirs[0].Path != ctrlOrphan || ctrlRep.OrphanedDirs[0].SizeBytes != 4096 {
 		t.Fatalf("unexpected control-db orphaned dirs: %+v", ctrlRep.OrphanedDirs)
 	}
-	if repoRep.ColumnAssetSegmentFiles != 70 {
-		t.Fatalf("expected 70 column_assets segment files, got %d", repoRep.ColumnAssetSegmentFiles)
+	if repoRep.ColumnAssetSegmentFiles != wantSegs {
+		t.Fatalf("expected %d column_assets segment files, got %d", wantSegs, repoRep.ColumnAssetSegmentFiles)
 	}
 	if len(repoRep.OrphanedDirs) != 2 {
 		t.Fatalf("expected 2 orphaned dirs in repo DB (treedb.bak.20261202 + dictdb), got %+v", repoRep.OrphanedDirs)
@@ -111,7 +112,7 @@ func TestStorageHygiene_DetectsOrphanedDirsAndSegmentBloat(t *testing.T) {
 			foundRepoBackup = true
 		case w.Target == "org/alpha" && w.Kind == "orphaned_dir" && w.Path == repoDictOrphan && w.Bytes == 2048:
 			foundRepoDict = true
-		case w.Target == "org/alpha" && w.Kind == "column_asset_segments" && w.Count == 70:
+		case w.Target == "org/alpha" && w.Kind == "column_asset_segments" && w.Count == wantSegs:
 			foundSegWarn = true
 		}
 	}

@@ -569,10 +569,10 @@ func TestStore_RebuildVectorIndexesContext_IsolatesOpportunisticSoftBudgetErrors
 	ctx := context.Background()
 	st := openColumnHygieneTestStore(t)
 
-	// Push total DB .tca segment files past DefaultColumnAssetSegmentsSoftBudget (56)
+	// Push total DB .tca segment files past DefaultColumnAssetSegmentsSoftBudget (80)
 	// across GHItems and GHComments so RepoChunks sync pulls GHItems in as an
 	// opportunistic softBudgetOnly collection.
-	for step := 0; step < 30; step++ {
+	for step := 0; step < 42; step++ {
 		itemID := fmt.Sprintf("issue:%d#0", step+1)
 		cmID := fmt.Sprintf("cm:%d#0", step+1)
 		body := fmt.Sprintf("Soft budget isolation seed step %d", step+1)
@@ -710,6 +710,10 @@ func TestStore_ColumnHygiene_DetectsInsertOnlyLivePartFragmentation(t *testing.T
 		t.Fatalf("expected MaintainColumnHygieneIfNeeded didWork=true for 18 insert-only live parts")
 	}
 	hygiene := telemetry.InspectStoreStorageHygiene(ctx, "snissn/insert-only", st)
+	if store.DefaultColumnAssetSegmentsWarnBudget != telemetry.StorageWarnColumnAssetSegmentFiles {
+		t.Fatalf("DefaultColumnAssetSegmentsWarnBudget=%d != telemetry.StorageWarnColumnAssetSegmentFiles=%d",
+			store.DefaultColumnAssetSegmentsWarnBudget, telemetry.StorageWarnColumnAssetSegmentFiles)
+	}
 	if len(hygiene.Warnings) != 0 {
 		t.Fatalf("expected 0 storage hygiene warnings after insert-only compaction, got %+v", hygiene.Warnings)
 	}

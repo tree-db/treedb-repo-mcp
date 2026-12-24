@@ -136,6 +136,84 @@ func TestShouldRetryColumnAssetGC(t *testing.T) {
 	}
 }
 
+func TestGCColumnAssetsWithRetry_RetriesStalePlanIdentityChanged(t *testing.T) {
+	staleErr := errors.Join(
+		collections.ErrColumnAssetGCPlanStale,
+		errors.Join(backenddb.ErrRecoverableRootSetStale, errors.New("invalid root publication candidate")),
+	)
+
+	t.Run("eventual_success", func(t *testing.T) {
+		st := &Store{}
+		attempts := 0
+		st.columnAssetGCFn = func(_ context.Context, _ *collections.Collection, opts collections.ColumnAssetGCOptions) (collections.ColumnAssetGCStats, error) {
+			attempts++
+			if !opts.TruncateUnpublishedTails {
+				t.Fatalf("expected TruncateUnpublishedTails=true")
+			}
+			if opts.MaxStalePlanRetries != 0 {
+				t.Fatalf("expected single end-to-end budget (MaxStalePlanRetries=0), got %d", opts.MaxStalePlanRetries)
+			}
+			if attempts == 1 {
+				return collections.ColumnAssetGCStats{}, staleErr
+			}
+			return collections.ColumnAssetGCStats{
+				SegmentsDeleted:  2,
+				SegmentsEligible: 2,
+				Plan:             collections.ColumnAssetReachabilityPlan{Complete: true},
+			}, nil
+		}
+
+		stats, _, err := st.gcColumnAssetsWithRetry(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("gcColumnAssetsWithRetry: %v", err)
+		}
+		if attempts != 2 {
+			t.Fatalf("expected 2 attempts (1 stale + 1 success), got %d", attempts)
+		}
+		if stats.SegmentsDeleted != 2 {
+			t.Fatalf("expected SegmentsDeleted=2, got %d", stats.SegmentsDeleted)
+		}
+	})
+
+	t.Run("persistent_churn_bounded", func(t *testing.T) {
+		st := &Store{}
+		attempts := 0
+		st.columnAssetGCFn = func(_ context.Context, _ *collections.Collection, opts collections.ColumnAssetGCOptions) (collections.ColumnAssetGCStats, error) {
+			attempts++
+			if opts.MaxStalePlanRetries != 0 {
+				t.Fatalf("expected MaxStalePlanRetries=0, got %d", opts.MaxStalePlanRetries)
+			}
+			return collections.ColumnAssetGCStats{}, staleErr
+		}
+
+		_, _, err := st.gcColumnAssetsWithRetry(context.Background(), nil)
+		if !errors.Is(err, collections.ErrColumnAssetGCPlanStale) {
+			t.Fatalf("expected ErrColumnAssetGCPlanStale, got %v", err)
+		}
+		if attempts != columnAssetGCMaxRetryAttempts {
+			t.Fatalf("expected bounded %d attempts under persistent churn, got %d", columnAssetGCMaxRetryAttempts, attempts)
+		}
+	})
+
+	t.Run("joined_close_error_not_retried", func(t *testing.T) {
+		st := &Store{}
+		attempts := 0
+		joinedIOErr := errors.Join(staleErr, &os.PathError{Op: "close", Path: "/tmp/seg", Err: syscall.EIO})
+		st.columnAssetGCFn = func(_ context.Context, _ *collections.Collection, _ collections.ColumnAssetGCOptions) (collections.ColumnAssetGCStats, error) {
+			attempts++
+			return collections.ColumnAssetGCStats{}, joinedIOErr
+		}
+
+		_, _, err := st.gcColumnAssetsWithRetry(context.Background(), nil)
+		if !errors.Is(err, syscall.EIO) {
+			t.Fatalf("expected joined syscall.EIO to surface immediately, got %v", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("expected 1 attempt without retrying joined I/O error, got %d", attempts)
+		}
+	})
+}
+
 func TestIsRetryableMaintainError(t *testing.T) {
 	invalidCandidateErr := errors.New("invalid root publication candidate")
 	cases := []struct {
