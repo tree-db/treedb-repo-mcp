@@ -782,13 +782,22 @@ func (s *TraceStore) AsyncQueueStats() IngestQueueStats {
 	return st
 }
 
+type spanBatchKey struct {
+	traceID string
+	spanID  string
+}
+
 // WriteSpans validates, redacts, optionally encrypts, and persists a batch of
 // SpanRecords. Spans missing non-empty trace_id or span_id are skipped
 // (incrementing WriteResult.Rejected and recording WriteResult.FirstErr).
-// When at least one span is accepted (Accepted > 0), err is nil even if some
-// spans in a mixed batch were rejected — unless the optional post-insert
-// auto-flush sync fails, in which case Accepted still reports the stored spans
-// alongside the sync error. When Accepted == 0 && Rejected > 0, WriteSpans
+// Repeated span IDs (within the same batch or already stored) are skipped
+// (keeping the first occurrence / existing stored span and incrementing
+// WriteResult.Duplicates) rather than failing the batch or counting as
+// rejected. When at least one span is accepted or skipped as a duplicate
+// (Accepted > 0 || Duplicates > 0), err is nil even if some spans in a mixed
+// batch were rejected — unless the optional post-insert auto-flush sync fails,
+// in which case Accepted still reports the stored spans alongside the sync
+// error. When Accepted == 0 && Duplicates == 0 && Rejected > 0, WriteSpans
 // returns an error wrapping ErrInvalidSpan.
 func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteResult, error) {
 	return s.writeSpans(ctx, spans, false)
@@ -815,10 +824,34 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		return res, errors.New("traces: store is closed")
 	}
 
+	var (
+		callerPrincipal    collections.Principal
+		hasCallerPrincipal bool
+	)
+	if s.opts.EnableEngineRLS {
+		callerPrincipal, hasCallerPrincipal = collections.PrincipalFromContext(ctx)
+		if hasCallerPrincipal && !callerPrincipal.AllowBypass {
+			if len(callerPrincipal.EffectiveTenantIDs()) == 0 {
+				return res, collections.ErrRLSMissingPrincipal
+			}
+			if callerPrincipal.TenantID == "" {
+				return res, collections.ErrRLSDenied
+			}
+		}
+	}
+
 	ids := make([][]byte, 0, len(spans))
 	acceptedSpans := make([]SpanRecord, 0, len(spans))
 	rawJSONDocs := make([][]byte, 0, len(spans))
-	var keyArena []byte
+	var (
+		keyArena          []byte
+		seenKeys          map[spanBatchKey]string
+		inBatchDuplicates int
+		redactedFlags     []bool
+	)
+	if len(spans) > 1 {
+		seenKeys = make(map[spanBatchKey]string, len(spans))
+	}
 	var hasStrippableStartNs bool
 	var minStrippableStartNs int64
 	changed := make(totalsChange)
@@ -833,21 +866,34 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 			}
 			continue
 		}
+		// Authorize every valid-ID span against an explicit non-bypass RLS
+		// principal before deduplicating by (trace_id, span_id) so a
+		// mismatched-tenant repeat is rejected with ErrRLSDenied rather than
+		// skipped as a successful duplicate.
+		if s.opts.EnableEngineRLS && hasCallerPrincipal && !callerPrincipal.AllowBypass {
+			if sp.TenantID != callerPrincipal.TenantID {
+				return WriteResult{}, collections.ErrRLSDenied
+			}
+		}
+		if seenKeys != nil {
+			k := spanBatchKey{traceID: tid, spanID: sid}
+			if prevTenant, dup := seenKeys[k]; dup {
+				if s.opts.EnableEngineRLS && prevTenant != strings.TrimSpace(sp.TenantID) {
+					return WriteResult{}, collections.ErrRLSDenied
+				}
+				inBatchDuplicates++
+				continue
+			}
+		}
 		sp.TraceID = tid
 		sp.SpanID = sid
 		sp.StartNsDesc = startNsDesc(sp.StartNs)
 
 		sp.ErrorGroup = "" // only Prune sets it
 		setCostSource(&sp)
-		if sanitizeSpanPayloads(&sp, s.opts.MaxPayloadBytes) {
-			res.Redacted++
-		}
+		wasRedacted := sanitizeSpanPayloads(&sp, s.opts.MaxPayloadBytes)
 		if hasStrippablePayload(&sp) {
 			sp.PayloadStripped = false
-			if !hasStrippableStartNs || sp.StartNs < minStrippableStartNs {
-				hasStrippableStartNs = true
-				minStrippableStartNs = sp.StartNs
-			}
 		}
 		if s.opts.PayloadCipher != nil {
 			if err := encryptSpanPayloads(ctx, s.opts.PayloadCipher, s.opts.PayloadEncAlg, s.opts.PayloadKeyID, &sp); err != nil {
@@ -879,6 +925,22 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 				continue
 			}
 			return res, mErr
+		}
+		if seenKeys != nil {
+			seenKeys[spanBatchKey{traceID: tid, spanID: sid}] = strings.TrimSpace(sp.TenantID)
+		}
+		if wasRedacted {
+			res.Redacted++
+			if redactedFlags == nil {
+				redactedFlags = make([]bool, len(ids), len(spans))
+			}
+		}
+		if redactedFlags != nil {
+			redactedFlags = append(redactedFlags, wasRedacted)
+		}
+		if hasStrippablePayload(&sp) && (!hasStrippableStartNs || sp.StartNs < minStrippableStartNs) {
+			hasStrippableStartNs = true
+			minStrippableStartNs = sp.StartNs
 		}
 		start := len(keyArena)
 		keyArena = appendSpanKey(keyArena, tid, sid)
@@ -915,7 +977,10 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	}
 
 	const maxWriteAttempts = 16
-	writeCtx := s.rlsWriteContext(ctx, spans)
+	const maxDuplicateResolveRounds = 2
+	writeCtx := s.rlsWriteContext(ctx, acceptedSpans)
+	storedDuplicates := 0
+	dupRounds := 0
 	for attempt := 0; attempt < maxWriteAttempts; attempt++ {
 		if cErr := ctx.Err(); cErr != nil {
 			s.unlockWrite()
@@ -924,6 +989,49 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		err = s.insertBatchEncoded(writeCtx, ids, rawJSONDocs)
 		if err == nil {
 			break
+		}
+		if errors.Is(err, collections.ErrDocumentExists) {
+			if dupRounds >= maxDuplicateResolveRounds {
+				if s.opts.EnableEngineRLS {
+					err = collections.ErrRLSDenied
+				}
+				break
+			}
+			dupRounds++
+			var (
+				dropped         int
+				droppedRedacted int
+				dropErr         error
+			)
+			ids, acceptedSpans, rawJSONDocs, redactedFlags, dropped, droppedRedacted, dropErr = s.dropStoredDuplicateSpans(
+				ctx, writeCtx, ids, acceptedSpans, rawJSONDocs, redactedFlags, summaryPlan,
+			)
+			if dropErr != nil {
+				err = dropErr
+				break
+			}
+			if dropped == 0 {
+				// Under engine RLS, a primary-key conflict with zero visible
+				// matching documents means the key belongs to another tenant.
+				// Return ErrRLSDenied so callers never learn that another
+				// tenant's span exists.
+				if s.opts.EnableEngineRLS {
+					err = collections.ErrRLSDenied
+				}
+				break
+			}
+			storedDuplicates += dropped
+			res.Redacted -= droppedRedacted
+			if res.Redacted < 0 {
+				res.Redacted = 0
+			}
+			if len(ids) == 0 {
+				err = nil
+				break
+			}
+			writeCtx = s.rlsWriteContext(ctx, acceptedSpans)
+			attempt--
+			continue
 		}
 		if !isRetriableWriteSpanErr(err) || attempt+1 == maxWriteAttempts {
 			break
@@ -946,8 +1054,15 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		case <-time.After(backoff):
 		}
 	}
-	if hasStrippableStartNs {
-		s.noteStrippableWrite(minStrippableStartNs)
+	if storedDuplicates > 0 {
+		hasStrippableStartNs = false
+		minStrippableStartNs = 0
+		for i := range acceptedSpans {
+			if hasStrippablePayload(&acceptedSpans[i]) && (!hasStrippableStartNs || acceptedSpans[i].StartNs < minStrippableStartNs) {
+				hasStrippableStartNs = true
+				minStrippableStartNs = acceptedSpans[i].StartNs
+			}
+		}
 	}
 	if err != nil {
 		if summaryPlan != nil {
@@ -959,6 +1074,9 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		s.unlockWrite()
 		return res, err
 	}
+	if hasStrippableStartNs {
+		s.noteStrippableWrite(minStrippableStartNs)
+	}
 	if sumErr := s.finishSummariesWrite(ctx, summaryPlan, acceptedSpans); sumErr != nil && s.opts.NotifyError != nil {
 		s.opts.NotifyError(fmt.Errorf("traces: update trace_summaries: %w", sumErr))
 	}
@@ -966,15 +1084,20 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	for _, raw := range rawJSONDocs {
 		batchBytes += int64(len(raw))
 	}
-	totalUnflushed := s.unflushedBytes.Add(batchBytes)
-	needAutoFlush := s.opts.AutoFlushBytes > 0 && totalUnflushed >= s.opts.AutoFlushBytes
+	var totalUnflushed int64
+	var needAutoFlush bool
+	if batchBytes > 0 {
+		totalUnflushed = s.unflushedBytes.Add(batchBytes)
+		needAutoFlush = s.opts.AutoFlushBytes > 0 && totalUnflushed >= s.opts.AutoFlushBytes
+	}
 	// Release writeSem before waiting on syncSem/checkpoint so a concurrent
 	// prune sync cannot stall unrelated foreground writers behind autoflush.
 	s.unlockWrite()
-	// Record accepted count once insertBatchEncoded has committed so a
-	// subsequent auto-flush failure does not cause callers to retry or miscount
-	// already-stored spans as failed.
+	// Record accepted and skipped-duplicate counts once insertBatchEncoded has
+	// committed so a subsequent auto-flush failure does not cause callers to
+	// retry or miscount already-stored spans as failed.
 	res.Accepted = len(ids)
+	res.Duplicates = inBatchDuplicates + storedDuplicates
 	if needAutoFlush {
 		if flushErr := s.syncDurableRecoveringTotals(ctx); flushErr != nil {
 			return res, flushErr
@@ -982,6 +1105,109 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		s.subtractUnflushedBytes(totalUnflushed)
 	}
 	return res, nil
+}
+
+func (s *TraceStore) dropStoredDuplicateSpans(
+	ctx context.Context,
+	writeCtx context.Context,
+	ids [][]byte,
+	acceptedSpans []SpanRecord,
+	rawJSONDocs [][]byte,
+	redacted []bool,
+	summaryPlan *summaryWritePlan,
+) ([][]byte, []SpanRecord, [][]byte, []bool, int, int, error) {
+	_, hasCallerPrincipal := collections.PrincipalFromContext(ctx)
+	var (
+		newIDs          = ids[:0]
+		newSpans        = acceptedSpans[:0]
+		newDocs         = rawJSONDocs[:0]
+		newRedacted     []bool
+		dropped         int
+		droppedRedacted int
+	)
+	if redacted != nil {
+		newRedacted = redacted[:0]
+	}
+	for i := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, nil, 0, 0, err
+		}
+		lookupCtx := writeCtx
+		requireTenantless := false
+		if s.opts.EnableEngineRLS && !hasCallerPrincipal {
+			if tid := strings.TrimSpace(acceptedSpans[i].TenantID); tid != "" {
+				lookupCtx = collections.WithPrincipal(ctx, collections.Principal{TenantID: tid})
+			} else {
+				requireTenantless = true
+			}
+		}
+		exists, err := s.spanKeyExistsForWrite(ctx, lookupCtx, ids[i], requireTenantless)
+		if err != nil {
+			return nil, nil, nil, nil, 0, 0, err
+		}
+		if exists {
+			dropped++
+			if redacted != nil && redacted[i] {
+				droppedRedacted++
+			}
+			if summaryPlan != nil {
+				summaryPlan.needRebuild[acceptedSpans[i].TraceID] = true
+			}
+			continue
+		}
+		newIDs = append(newIDs, ids[i])
+		newSpans = append(newSpans, acceptedSpans[i])
+		newDocs = append(newDocs, rawJSONDocs[i])
+		if redacted != nil {
+			newRedacted = append(newRedacted, redacted[i])
+		}
+	}
+	return newIDs, newSpans, newDocs, newRedacted, dropped, droppedRedacted, nil
+}
+
+func (s *TraceStore) spanKeyExistsForWrite(ctx, lookupCtx context.Context, key []byte, requireTenantless bool) (bool, error) {
+	var (
+		raw []byte
+		err error
+	)
+	for attempt := 0; attempt < 6; attempt++ {
+		col := s.spansCollection()
+		if col == nil {
+			return false, errors.New("traces: store is closed")
+		}
+		if requireTenantless {
+			raw, err = doccodec.GetJSONContext(lookupCtx, col, key)
+		} else if s.opts.EnableEngineRLS {
+			raw, err = col.GetContext(lookupCtx, key)
+		} else {
+			raw, err = col.Get(key)
+		}
+		if err == nil {
+			if len(raw) == 0 {
+				return false, nil
+			}
+			if requireTenantless {
+				storedTenant, gErr := jsonparser.GetString(raw, "tenant_id")
+				if gErr != nil && !errors.Is(gErr, jsonparser.KeyPathNotFoundError) {
+					return false, nil
+				}
+				return strings.TrimSpace(storedTenant) == "", nil
+			}
+			return true, nil
+		}
+		if errors.Is(err, collections.ErrNotFound) {
+			return false, nil
+		}
+		if !isRetriableReadSpanErr(err) || attempt == 5 {
+			return false, err
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(writeSpanRetryBackoff(attempt)):
+		}
+	}
+	return false, err
 }
 
 func (s *TraceStore) insertBatchEncoded(writeCtx context.Context, ids, rawJSONDocs [][]byte) error {
@@ -1039,10 +1265,19 @@ func (s *TraceStore) insertBatchEncoded(writeCtx context.Context, ids, rawJSONDo
 	var err error
 	for attempt := 0; attempt < 16; attempt++ {
 		_, err = col.InsertBatchWithTemplateV1Encoder(ids, encoded, &s.tmplEnc)
-		if err == nil || !isRetriableRootPublishErr(err) {
+		if err == nil {
+			return nil
+		}
+		if !isRetriableRootPublishErr(err) {
+			// Discard any template IDs learned during this uncommitted batch so
+			// subsequent retries or inserts never reference unpersisted templates.
+			s.tmplEnc.Reset()
 			return err
 		}
 		time.Sleep(time.Duration(1<<min(attempt, 5)) * time.Microsecond)
+	}
+	if err != nil {
+		s.tmplEnc.Reset()
 	}
 	return err
 }
