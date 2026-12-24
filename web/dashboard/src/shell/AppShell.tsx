@@ -124,7 +124,7 @@ function BrandLogo() {
 
 // Catches rejected React.lazy route chunk imports or unexpected route errors without unmounting the shell.
 class RouteBoundary extends Component<
-  { onError: (error: Error) => void; onRetry: () => void; children: ReactNode },
+  { onError: (error: Error) => void; onRetry: () => void; onReload: () => void; children: ReactNode },
   { error: Error | null }
 > {
   state = { error: null as Error | null };
@@ -132,7 +132,17 @@ class RouteBoundary extends Component<
   componentDidCatch(error: Error) { this.props.onError(error); }
   render() {
     if (this.state.error) {
-      return <ErrorState message={this.state.error.message || 'Could not load view'} retry={this.props.onRetry} />;
+      return (
+        <ErrorState
+          message={this.state.error.message || 'Could not load view'}
+          retry={this.props.onRetry}
+          extraAction={(
+            <button type="button" className="btn btn-ghost btn-sm" onClick={this.props.onReload}>
+              Reload page
+            </button>
+          )}
+        />
+      );
     }
     return this.props.children;
   }
@@ -140,9 +150,10 @@ class RouteBoundary extends Component<
 
 export interface AppShellProps {
   pageLoaders?: Partial<Record<ViewId, PageLoader>>;
+  onReload?: () => void;
 }
 
-export function AppShell({ pageLoaders }: AppShellProps = {}) {
+export function AppShell({ pageLoaders, onReload }: AppShellProps = {}) {
   const storeRef = useRef<ReturnType<typeof createStore> | null>(null);
   if (!storeRef.current) {
     storeRef.current = createStore(parseRoute(location.pathname, location.search, location.hash));
@@ -168,7 +179,8 @@ export function AppShell({ pageLoaders }: AppShellProps = {}) {
   const [syncText, setSyncText] = useState('Loading…');
   const [syncTitle, setSyncTitle] = useState('');
   const [syncError, setSyncError] = useState(false);
-  const [busy, setBusy] = useState(true);
+  const [routeLoading, setRouteLoading] = useState(true);
+  const [refreshBusy, setRefreshBusy] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [routeRetryNonce, setRouteRetryNonce] = useState(0);
   const [commitTick, setCommitTick] = useState(0);
@@ -273,6 +285,7 @@ export function AppShell({ pageLoaders }: AppShellProps = {}) {
         refreshOverview: () => refreshOverviewRef.current(activeControllerRef.current?.signal),
       },
       renderInShell: renderInShell ?? activePageRef.current?.renderInShell,
+      outletHost: resolvedHost,
     };
   }, [store, emitToast, setSearchSummary, navigate]);
 
@@ -305,7 +318,7 @@ export function AppShell({ pageLoaders }: AppShellProps = {}) {
     refreshPhaseRef.current = 'loading';
     setSyncError(false);
     setSyncText(lastUpdatedMsRef.current ? 'Refreshing…' : 'Loading…');
-    setBusy(true);
+    setRefreshBusy(true);
 
     try {
       const useFresh = manualFreshPendingRef.current;
@@ -338,7 +351,7 @@ export function AppShell({ pageLoaders }: AppShellProps = {}) {
       }
     } finally {
       if (activeControllerRef.current === controller) {
-        setBusy(false);
+        setRefreshBusy(false);
       }
     }
   }, [store, buildCtx, scrollToAnchor, updateSyncLabel]);
@@ -407,6 +420,7 @@ export function AppShell({ pageLoaders }: AppShellProps = {}) {
         renderedRef.current = false;
         setLoadError(null);
         setSearchSummary(0, null);
+        setRouteLoading(active?.mod.id !== st.view);
         activeControllerRef.current?.abort();
         if (active?.mod.id === st.view) {
           void pollRef.current?.runNow();
@@ -509,6 +523,8 @@ export function AppShell({ pageLoaders }: AppShellProps = {}) {
     viewLoadedRef.current = false;
     renderedRef.current = false;
     setLoadError(null);
+    setRefreshBusy(true);
+    setRouteLoading(false);
     setSearchSummary(0, null);
     if (mod.searchPlaceholder) setSearchPlaceholder(mod.searchPlaceholder);
     mod.mount(buildCtx(renderInShell, hostEl));
@@ -620,10 +636,12 @@ export function AppShell({ pageLoaders }: AppShellProps = {}) {
 
   const activeView: ViewId = (state.view as ViewId) in PAGE_LOADERS ? (state.view as ViewId) : 'agents';
   const ActivePage = getLazyPage(activeView);
+  const busy = routeLoading || refreshBusy;
   const handleRouteChunkError = useCallback(() => {
     delete lazyCacheRef.current![activeView];
     refreshPhaseRef.current = 'error';
-    setBusy(false);
+    setRouteLoading(false);
+    setRefreshBusy(false);
     setSyncError(true);
     setSyncText(lastUpdatedMsRef.current
       ? `Refresh failed · last ${relTime(lastUpdatedMsRef.current)}`
@@ -632,9 +650,13 @@ export function AppShell({ pageLoaders }: AppShellProps = {}) {
   const handleRouteChunkRetry = useCallback(() => {
     delete lazyCacheRef.current![activeView];
     setSyncError(false);
-    setBusy(true);
+    setRouteLoading(true);
     setRouteRetryNonce((n) => n + 1);
   }, [activeView]);
+  const handleRouteChunkReload = useCallback(() => {
+    if (onReload) onReload();
+    else window.location.reload();
+  }, [onReload]);
   const pillDest = model.pill ? pillDestination(model.pill.kind) : null;
   const settingsDest = navTarget('settings', state);
 
@@ -913,6 +935,7 @@ export function AppShell({ pageLoaders }: AppShellProps = {}) {
             key={`${activeView}:${routeRetryNonce}`}
             onError={handleRouteChunkError}
             onRetry={handleRouteChunkRetry}
+            onReload={handleRouteChunkReload}
           >
             <Suspense fallback={<Skeleton rows={3} />}>
               <ActivePage key={`${activeView}:${routeRetryNonce}`} onReady={handlePageReady} onCommit={scrollToAnchor} />

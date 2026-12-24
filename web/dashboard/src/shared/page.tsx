@@ -30,6 +30,8 @@ export interface Frame {
   };
   // Provided by AppShell so pages render inside the single root React tree (zero nested createRoot).
   renderInShell?: ShellRenderer;
+  // Focusable PageOutlet container (tabIndex={-1}) inside frame.root for focus restoration.
+  outletHost?: HTMLElement;
 }
 
 export interface DashboardPage {
@@ -162,7 +164,7 @@ export function definePage<D>({ id, title, searchPlaceholder, Page, keyOf, load,
       if (frame.renderInShell) {
         shellRender = frame.renderInShell;
         root = null;
-        host = (frame.root.firstElementChild as HTMLElement) || frame.root;
+        host = frame.outletHost || frame.root.querySelector<HTMLElement>('[data-page-outlet]') || (frame.root.firstElementChild as HTMLElement) || frame.root;
       } else {
         shellRender = null;
         host = document.createElement('div');

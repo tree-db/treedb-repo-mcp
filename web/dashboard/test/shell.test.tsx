@@ -639,10 +639,11 @@ describe('AppShell React SPA', () => {
     expect(document.getElementById('viewRoot')?.textContent).toContain('worker-alpha');
   });
 
-  test('catches lazy route chunk failures without unmounting shell, allowing retry and view navigation', async () => {
+  test('catches lazy route chunk failures without unmounting shell, allowing reload, retry, and view navigation', async () => {
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       let failCompute = true;
+      const onReload = vi.fn();
       const fake = makeFakeFetch();
       globalThis.fetch = fake.mock as unknown as typeof fetch;
 
@@ -650,6 +651,7 @@ describe('AppShell React SPA', () => {
         root = createRoot(container);
         root.render(
           <AppShell
+            onReload={onReload}
             pageLoaders={{
               compute: async () => {
                 if (failCompute) throw new Error('chunk network error');
@@ -673,10 +675,15 @@ describe('AppShell React SPA', () => {
         await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
       }
 
-      // Shell chrome & navigation remain mounted; inline error state is rendered.
+      // Shell chrome & navigation remain mounted; inline error state offers Retry and Reload page.
       expect(document.getElementById('primaryNav')).not.toBeNull();
       expect(document.querySelector('#viewRoot .error-state')?.textContent).toContain('chunk network error');
       expect(document.getElementById('viewRoot')?.getAttribute('aria-busy')).toBe('false');
+      const reloadBtn = [...document.querySelectorAll<HTMLButtonElement>('#viewRoot .error-state button')]
+        .find((b) => b.textContent === 'Reload page');
+      expect(reloadBtn).toBeDefined();
+      await act(async () => { reloadBtn!.click(); });
+      expect(onReload).toHaveBeenCalledTimes(1);
 
       // User can still navigate away to another working view cleanly.
       const agentsLink = document.querySelector<HTMLAnchorElement>('#primaryNav a[data-view="agents"]')!;
@@ -697,7 +704,8 @@ describe('AppShell React SPA', () => {
       expect(document.querySelector('#viewRoot .error-state')?.textContent).toContain('chunk network error');
 
       failCompute = false;
-      const retryBtn = document.querySelector<HTMLButtonElement>('#viewRoot .error-state button')!;
+      const retryBtn = [...document.querySelectorAll<HTMLButtonElement>('#viewRoot .error-state button')]
+        .find((b) => b.textContent === 'Retry')!;
       await act(async () => { retryBtn.click(); });
       for (let i = 0; i < 40; i += 1) {
         if (!document.querySelector('#viewRoot .error-state') && document.getElementById('computePanel')) break;
@@ -708,6 +716,110 @@ describe('AppShell React SPA', () => {
     } finally {
       errSpy.mockRestore();
     }
+  });
+
+  test('keeps #viewRoot aria-busy="true" while a deferred lazy route loads even after previous refresh aborts', async () => {
+    let releaseCompute!: () => void;
+    const computeGate = new Promise<void>((resolveGate) => { releaseCompute = resolveGate; });
+    const baseFake = makeFakeFetch();
+    let holdAgents = false;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.split('?')[0] === '/api/agents' && holdAgents) {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+        });
+      }
+      return baseFake.mock(input, init);
+    }) as unknown as typeof fetch;
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(
+        <AppShell
+          pageLoaders={{
+            compute: async () => {
+              await computeGate;
+              return import('../src/pages/compute');
+            },
+          }}
+        />,
+      );
+    });
+    for (let i = 0; i < 40; i += 1) {
+      if (document.getElementById('viewRoot')?.getAttribute('aria-busy') === 'false' && document.getElementById('viewRoot')?.textContent?.includes('worker-alpha')) break;
+      await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+    }
+
+    // Trigger a manual refresh on agents that stays in-flight, then navigate to deferred compute route.
+    holdAgents = true;
+    await act(async () => { (document.getElementById('manualRefreshBtn') as HTMLButtonElement).click(); });
+    expect(document.getElementById('viewRoot')?.getAttribute('aria-busy')).toBe('true');
+
+    const computeLink = document.querySelector<HTMLAnchorElement>('#primaryNav a[data-view="compute"]')!;
+    await act(async () => { computeLink.click(); });
+    for (let i = 0; i < 5; i += 1) {
+      await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+    }
+    // Even after the old agents refresh aborted, #viewRoot must remain busy until compute resolves.
+    expect(document.getElementById('viewRoot')?.getAttribute('aria-busy')).toBe('true');
+
+    releaseCompute();
+    for (let i = 0; i < 40; i += 1) {
+      if (document.getElementById('computePanel') && document.getElementById('viewRoot')?.getAttribute('aria-busy') === 'false') break;
+      await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+    }
+    expect(document.getElementById('computePanel')).not.toBeNull();
+    expect(document.getElementById('viewRoot')?.getAttribute('aria-busy')).toBe('false');
+  });
+
+  test('restores focus to focusable PageOutlet instead of document.body when polling removes a focused control outside a table', async () => {
+    await import('../src/pages/agents');
+    vi.useFakeTimers();
+    let showAgent = true;
+    const fake = makeFakeFetch({
+      agentsTick: () => (showAgent
+        ? [{
+            agent_id: 'worker-alpha',
+            status: 'working',
+            lane: 'SPA Migration',
+            current_work: 'Running checks',
+            repo: 'tree-db/treedb-repo-mcp',
+            push_connected: true,
+            last_seen_at: Math.floor(Date.now() / 1000),
+          }]
+        : []),
+    });
+    globalThis.fetch = fake.mock as unknown as typeof fetch;
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<AppShell />);
+    });
+    for (let i = 0; i < 10; i += 1) {
+      await act(async () => { await Promise.resolve(); });
+    }
+
+    // Focus a button on worker-alpha's card (outside any .table-wrap).
+    const cardBtn = document.querySelector<HTMLButtonElement>('#viewRoot .agent-card button')!;
+    expect(cardBtn).not.toBeNull();
+    expect(cardBtn.closest('.table-wrap')).toBeNull();
+    cardBtn.focus();
+    expect(document.activeElement).toBe(cardBtn);
+
+    // Next 15s polling tick removes worker-alpha and its focused button.
+    showAgent = false;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    for (let i = 0; i < 10; i += 1) {
+      await act(async () => { await Promise.resolve(); });
+    }
+
+    const outlet = document.querySelector<HTMLElement>('#viewRoot [data-page-outlet]');
+    expect(outlet).not.toBeNull();
+    expect(document.activeElement).toBe(outlet);
+    expect(document.activeElement).not.toBe(document.body);
   });
 
   test('reapplies repository alias resolution on Auto Reviews after post-startup scope change', async () => {

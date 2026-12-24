@@ -48,6 +48,7 @@ function createPageOutlet(page: DashboardPage): ComponentType<PageOutletProps> {
       <div
         ref={hostRef}
         tabIndex={-1}
+        data-page-outlet=""
         onClickCapture={() => {
           const keep = holdFocusIn(hostRef.current);
           setTimeout(keep);
