@@ -1,47 +1,71 @@
 package traces
 
 import (
+	"cmp"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math"
+	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/buger/jsonparser"
-	"github.com/zeebo/xxh3"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
-var logRecordSeq atomic.Uint64
+// untimestampedLogRecordSeq and untimestampedLogRecordBootNonce salt log
+// records that omit both timeUnixNano and observedTimeUnixNano so distinct
+// timestamp-free events are never silently deduplicated across exports or
+// across process restarts.
+var (
+	untimestampedLogRecordSeq       atomic.Uint64
+	untimestampedLogRecordBootNonce = newUntimestampedLogRecordBootNonce()
+)
+
+func newUntimestampedLogRecordBootNonce() [16]byte {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		binary.LittleEndian.PutUint64(b[:8], uint64(time.Now().UnixNano()))
+		binary.LittleEndian.PutUint64(b[8:], uint64(os.Getpid()))
+	}
+	return b
+}
 
 type otlpValKind uint8
 
 const (
 	otlpValNone otlpValKind = iota
 	otlpValString
+	otlpValBytes
 	otlpValInt
 	otlpValDouble
 	otlpValBool
-	otlpValJSON
+	otlpValArray
+	otlpValKVList
 )
 
 type otlpAttr struct {
-	Key      string
-	Kind     otlpValKind
-	StrVal   string
-	IntVal   int64
-	FltVal   float64
-	BoolVal  bool
-	StrSlice []string
+	Key       string
+	Kind      otlpValKind
+	StrVal    string
+	IntVal    int64
+	FltVal    float64
+	BoolVal   bool
+	StrSlice  []string
+	ArrayVals []otlpAttr
+	KVVals    []otlpAttr
 }
 
 func (a otlpAttr) asString() string {
 	switch a.Kind {
-	case otlpValString, otlpValJSON:
+	case otlpValString, otlpValBytes, otlpValArray, otlpValKVList:
 		return a.StrVal
 	case otlpValInt:
 		return strconv.FormatInt(a.IntVal, 10)
@@ -87,7 +111,7 @@ func (a otlpAttr) asFloat64() (float64, bool) {
 
 func (a otlpAttr) asAny() any {
 	switch a.Kind {
-	case otlpValString:
+	case otlpValString, otlpValBytes:
 		return a.StrVal
 	case otlpValInt:
 		return a.IntVal
@@ -99,7 +123,7 @@ func (a otlpAttr) asAny() any {
 		return a.FltVal
 	case otlpValBool:
 		return a.BoolVal
-	case otlpValJSON:
+	case otlpValArray, otlpValKVList:
 		return jsoncodec.RawMessage(a.StrVal)
 	default:
 		return nil
@@ -124,12 +148,19 @@ type otlpSpan struct {
 	Events        []otlpEvent
 }
 
+type otlpScope struct {
+	Name    string
+	Version string
+	Attrs   []otlpAttr
+}
+
 type otlpLogRecord struct {
 	TimeNs         int64
 	ObservedTimeNs int64
 	SeverityNumber int
 	SeverityText   string
 	Body           string
+	BodyVal        otlpAttr
 	TraceID        string
 	SpanID         string
 	EventName      string
@@ -303,7 +334,8 @@ func normalizeSpan(resMeta otlpResourceMeta, resAttrs []otlpAttr, sp otlpSpan) (
 	return rec, true
 }
 
-func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLogRecord, idx int) (SpanRecord, bool) {
+func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, scope otlpScope, lr otlpLogRecord, seen map[[32]byte]uint64) (SpanRecord, bool) {
+	hasSourceTimestamp := lr.TimeNs > 0 || lr.ObservedTimeNs > 0
 	rec := SpanRecord{
 		TraceID:      normalizeID(lr.TraceID),
 		ParentSpanID: normalizeID(lr.SpanID),
@@ -353,26 +385,40 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLo
 		// Reject log records that have neither trace_id nor session_id.
 		return SpanRecord{}, false
 	}
+	if !hasSemanticEvent && lr.Body == "" && len(lr.Attrs) == 0 {
+		return SpanRecord{}, false
+	}
 	// Always assign an independent record ID for log-originated spans so
 	// multiple logs correlated to the same active span never collide with each
-	// other (e.g. during batch dedupe) or with the parent span itself.
+	// other or with the parent span. When a source timestamp is present, use a
+	// deterministic content hash + per-export occurrence counter so repeated
+	// deliveries of the same export produce identical IDs and are deduplicated.
+	// When both TimeNs and ObservedTimeNs are omitted, salt with a monotonic
+	// counter so distinct timestamp-free events are never silently dropped
+	// across separate exports.
 	// The correlated active span ID, if any, is preserved in rec.ParentSpanID.
-	seq := logRecordSeq.Add(1)
-	h := xxh3.New()
-	_, _ = h.WriteString(rec.TraceID)
-	_, _ = h.WriteString("|")
-	_, _ = h.WriteString(rec.ParentSpanID)
-	_, _ = h.WriteString("|")
-	_, _ = h.WriteString(lr.EventName)
-	_, _ = h.WriteString("|")
-	var numBuf [24]byte
-	binary.LittleEndian.PutUint64(numBuf[:8], uint64(rec.StartNs))
-	binary.LittleEndian.PutUint64(numBuf[8:16], uint64(idx))
-	binary.LittleEndian.PutUint64(numBuf[16:24], seq)
-	_, _ = h.Write(numBuf[:])
-	var sum [8]byte
-	binary.BigEndian.PutUint64(sum[:], h.Sum64())
-	rec.SpanID = "log-" + hex.EncodeToString(sum[:])
+	fp := logRecordContentHash(rec.TraceID, rec.ParentSpanID, scope, lr, resAttrs)
+	var idSum [32]byte
+	if hasSourceTimestamp {
+		var occ uint64
+		if seen != nil {
+			occ = seen[fp]
+			seen[fp] = occ + 1
+		}
+		var idInput [41]byte
+		copy(idInput[:32], fp[:])
+		idInput[32] = 0
+		binary.LittleEndian.PutUint64(idInput[33:], occ)
+		idSum = sha256.Sum256(idInput[:])
+	} else {
+		var idInput [57]byte
+		copy(idInput[:32], fp[:])
+		idInput[32] = 1
+		copy(idInput[33:49], untimestampedLogRecordBootNonce[:])
+		binary.LittleEndian.PutUint64(idInput[49:], untimestampedLogRecordSeq.Add(1))
+		idSum = sha256.Sum256(idInput[:])
+	}
+	rec.SpanID = "log-" + hex.EncodeToString(idSum[:16])
 
 	if rec.OpName == "" {
 		evLower := strings.ToLower(lr.EventName)
@@ -409,9 +455,6 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLo
 		}
 		extra["event.name"] = lr.EventName
 	}
-	if !hasSemanticEvent && lr.Body == "" && len(lr.Attrs) == 0 {
-		return SpanRecord{}, false
-	}
 	for _, ra := range resAttrs {
 		// What the request itself says wins over a default for the whole process.
 		if _, set := extra[ra.Key]; !set && !isKnownResourceKey(ra.Key) {
@@ -424,6 +467,156 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLo
 		}
 	}
 	return rec, true
+}
+
+func canonicalFloat64Bits(v float64) uint64 {
+	switch {
+	case math.IsNaN(v):
+		return 0x7ff8000000000001
+	case v == 0:
+		return 0 // normalize -0.0 and +0.0
+	default:
+		return math.Float64bits(v)
+	}
+}
+
+func compareOTLPAttr(a, b otlpAttr) int {
+	if c := strings.Compare(a.Key, b.Key); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
+		return c
+	}
+	switch a.Kind {
+	case otlpValString, otlpValBytes:
+		return strings.Compare(a.StrVal, b.StrVal)
+	case otlpValArray:
+		if len(a.ArrayVals) == 0 && len(b.ArrayVals) == 0 {
+			return strings.Compare(a.StrVal, b.StrVal)
+		}
+		if c := cmp.Compare(len(a.ArrayVals), len(b.ArrayVals)); c != 0 {
+			return c
+		}
+		for i := range a.ArrayVals {
+			if c := compareOTLPAttr(a.ArrayVals[i], b.ArrayVals[i]); c != 0 {
+				return c
+			}
+		}
+		return 0
+	case otlpValKVList:
+		if len(a.KVVals) == 0 && len(b.KVVals) == 0 {
+			return strings.Compare(a.StrVal, b.StrVal)
+		}
+		if c := cmp.Compare(len(a.KVVals), len(b.KVVals)); c != 0 {
+			return c
+		}
+		sa := make([]otlpAttr, len(a.KVVals))
+		copy(sa, a.KVVals)
+		sort.Slice(sa, func(i, j int) bool { return compareOTLPAttr(sa[i], sa[j]) < 0 })
+		sb := make([]otlpAttr, len(b.KVVals))
+		copy(sb, b.KVVals)
+		sort.Slice(sb, func(i, j int) bool { return compareOTLPAttr(sb[i], sb[j]) < 0 })
+		for i := range sa {
+			if c := compareOTLPAttr(sa[i], sb[i]); c != 0 {
+				return c
+			}
+		}
+		return 0
+	case otlpValInt:
+		return cmp.Compare(a.IntVal, b.IntVal)
+	case otlpValDouble:
+		return cmp.Compare(canonicalFloat64Bits(a.FltVal), canonicalFloat64Bits(b.FltVal))
+	case otlpValBool:
+		if a.BoolVal == b.BoolVal {
+			return 0
+		}
+		if !a.BoolVal {
+			return -1
+		}
+		return 1
+	default:
+		return 0
+	}
+}
+
+func logRecordContentHash(traceID, parentSpanID string, scope otlpScope, lr otlpLogRecord, resAttrs []otlpAttr) [32]byte {
+	h := sha256.New()
+	writeString := func(s string) {
+		var lenBuf [8]byte
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(s))
+	}
+	writeInt64 := func(v int64) {
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], uint64(v))
+		_, _ = h.Write(buf[:])
+	}
+	var writeVal func(a otlpAttr)
+	var writeAttrs func(attrs []otlpAttr)
+	writeVal = func(a otlpAttr) {
+		_, _ = h.Write([]byte{byte(a.Kind)})
+		switch a.Kind {
+		case otlpValString, otlpValBytes:
+			writeString(a.StrVal)
+		case otlpValArray:
+			writeInt64(int64(len(a.ArrayVals)))
+			for _, elem := range a.ArrayVals {
+				writeVal(elem)
+			}
+		case otlpValKVList:
+			writeAttrs(a.KVVals)
+		case otlpValInt:
+			writeInt64(a.IntVal)
+		case otlpValDouble:
+			writeInt64(int64(canonicalFloat64Bits(a.FltVal)))
+		case otlpValBool:
+			if a.BoolVal {
+				_, _ = h.Write([]byte{1})
+			} else {
+				_, _ = h.Write([]byte{0})
+			}
+		}
+	}
+	writeAttrs = func(attrs []otlpAttr) {
+		var lenBuf [8]byte
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(attrs)))
+		_, _ = h.Write(lenBuf[:])
+		if len(attrs) == 0 {
+			return
+		}
+		sorted := make([]otlpAttr, len(attrs))
+		copy(sorted, attrs)
+		sort.Slice(sorted, func(i, j int) bool {
+			return compareOTLPAttr(sorted[i], sorted[j]) < 0
+		})
+		for _, a := range sorted {
+			writeString(a.Key)
+			writeVal(a)
+		}
+	}
+
+	writeString(traceID)
+	writeString(parentSpanID)
+	writeString(lr.EventName)
+	writeInt64(lr.TimeNs)
+	writeInt64(lr.ObservedTimeNs)
+	writeInt64(int64(lr.SeverityNumber))
+	writeString(lr.SeverityText)
+	bodyVal := lr.BodyVal
+	if bodyVal.Kind == otlpValNone && lr.Body != "" {
+		bodyVal = otlpAttr{Kind: otlpValString, StrVal: lr.Body}
+	}
+	writeVal(bodyVal)
+	writeAttrs(lr.Attrs)
+	writeString(scope.Name)
+	writeString(scope.Version)
+	writeAttrs(scope.Attrs)
+	writeAttrs(resAttrs)
+
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 func isKnownResourceKey(k string) bool {
@@ -802,6 +995,7 @@ func DecodeOTLPLogsJSON(raw []byte) ([]SpanRecord, int, error) {
 	var out []SpanRecord
 	var rejected int
 	var scratch []byte
+	seen := make(map[[32]byte]uint64)
 
 	err := jsoncodec.DecodeObjectStrict(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		switch string(key) {
@@ -816,7 +1010,7 @@ func DecodeOTLPLogsJSON(raw []byte) ([]SpanRecord, int, error) {
 				if edt != jsonparser.Object {
 					return fmt.Errorf("%w: resourceLogs element must be an object", jsoncodec.ErrInvalidJSON)
 				}
-				return decodeJSONResourceLogs(elem, &scratch, &out, &rejected)
+				return decodeJSONResourceLogs(elem, &scratch, seen, &out, &rejected)
 			})
 		}
 		return nil
@@ -889,7 +1083,7 @@ func decodeJSONResourceSpans(raw []byte, scratch *[]byte, out *[]SpanRecord, rej
 	})
 }
 
-func decodeJSONResourceLogs(raw []byte, scratch *[]byte, out *[]SpanRecord, rejected *int) error {
+func decodeJSONResourceLogs(raw []byte, scratch *[]byte, seen map[[32]byte]uint64, out *[]SpanRecord, rejected *int) error {
 	var resAttrs []otlpAttr
 	var scopeLogsRaw []byte
 
@@ -917,40 +1111,72 @@ func decodeJSONResourceLogs(raw []byte, scratch *[]byte, out *[]SpanRecord, reje
 		return nil
 	}
 	resMeta := extractResourceMeta(resAttrs)
-	logIdx := 0
 	return jsoncodec.DecodeArray(scopeLogsRaw, func(elem []byte, edt jsonparser.ValueType) error {
 		if edt != jsonparser.Object {
 			return fmt.Errorf("%w: scopeLogs element must be an object", jsoncodec.ErrInvalidJSON)
 		}
-		return jsoncodec.DecodeObject(elem, func(k, v []byte, dt jsonparser.ValueType) error {
-			if string(k) == "logRecords" || string(k) == "log_records" {
+		var scope otlpScope
+		var logRecordsRaw []byte
+		if err := jsoncodec.DecodeObject(elem, func(k, v []byte, dt jsonparser.ValueType) error {
+			switch string(k) {
+			case "scope":
+				if dt == jsonparser.Object {
+					var err error
+					scope, err = decodeJSONScope(v, scratch)
+					return err
+				}
+			case "logRecords", "log_records":
 				if dt == jsonparser.Null {
 					return nil
 				}
 				if dt != jsonparser.Array {
 					return fmt.Errorf("%w: logRecords must be an array", jsoncodec.ErrInvalidJSON)
 				}
-				return jsoncodec.DecodeArray(v, func(lrRaw []byte, ldt jsonparser.ValueType) error {
-					if ldt != jsonparser.Object {
-						return fmt.Errorf("%w: logRecord must be an object", jsoncodec.ErrInvalidJSON)
-					}
-					lr, err := decodeJSONLogRecord(lrRaw, scratch)
-					if err != nil {
-						return err
-					}
-					rec, ok := normalizeLogRecord(resMeta, resAttrs, lr, logIdx)
-					logIdx++
-					if !ok {
-						*rejected++
-					} else {
-						*out = append(*out, rec)
-					}
-					return nil
-				})
+				logRecordsRaw = v
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if len(logRecordsRaw) == 0 {
+			return nil
+		}
+		return jsoncodec.DecodeArray(logRecordsRaw, func(lrRaw []byte, ldt jsonparser.ValueType) error {
+			if ldt != jsonparser.Object {
+				return fmt.Errorf("%w: logRecord must be an object", jsoncodec.ErrInvalidJSON)
+			}
+			lr, err := decodeJSONLogRecord(lrRaw, scratch)
+			if err != nil {
+				return err
+			}
+			rec, ok := normalizeLogRecord(resMeta, resAttrs, scope, lr, seen)
+			if !ok {
+				*rejected++
+			} else {
+				*out = append(*out, rec)
 			}
 			return nil
 		})
 	})
+}
+
+func decodeJSONScope(raw []byte, scratch *[]byte) (otlpScope, error) {
+	var sc otlpScope
+	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "name":
+			sc.Name, err = jsoncodec.String(val, dt, scratch)
+		case "version":
+			sc.Version, err = jsoncodec.String(val, dt, scratch)
+		case "attributes":
+			if dt == jsonparser.Array {
+				sc.Attrs, err = decodeJSONAttributes(val, sc.Attrs, scratch)
+			}
+		}
+		return err
+	})
+	return sc, err
 }
 
 func decodeJSONResource(raw []byte, dst []otlpAttr, scratch *[]byte) ([]otlpAttr, error) {
@@ -1082,9 +1308,13 @@ func decodeJSONLogRecord(raw []byte, scratch *[]byte) (otlpLogRecord, error) {
 				if aerr != nil {
 					return aerr
 				}
+				lr.BodyVal = av
 				lr.Body = av.asString()
 			} else if dt == jsonparser.String {
 				lr.Body, err = jsoncodec.String(val, dt, scratch)
+				if err == nil {
+					lr.BodyVal = otlpAttr{Kind: otlpValString, StrVal: lr.Body}
+				}
 			}
 		case "attributes":
 			if dt == jsonparser.Array {
@@ -1133,6 +1363,8 @@ func decodeJSONAttributesDepth(raw []byte, dst []otlpAttr, scratch *[]byte, dept
 					kv.FltVal = av.FltVal
 					kv.BoolVal = av.BoolVal
 					kv.StrSlice = av.StrSlice
+					kv.ArrayVals = av.ArrayVals
+					kv.KVVals = av.KVVals
 				}
 			}
 			return nil
@@ -1168,12 +1400,13 @@ func decodeJSONAnyValue(raw []byte, scratch *[]byte, depth int) (otlpAttr, error
 			val.Kind = otlpValDouble
 			val.FltVal, err = jsoncodec.Float64(v, dt)
 		case "bytesValue", "bytes_value":
-			val.Kind = otlpValString
+			val.Kind = otlpValBytes
 			val.StrVal, err = jsoncodec.String(v, dt, scratch)
 		case "arrayValue", "array_value":
 			if dt == jsonparser.Object {
 				var elems []any
 				var strs []string
+				var arrayVals []otlpAttr
 				allStrings := true
 				err = jsoncodec.DecodeObject(v, func(ak, av []byte, adt jsonparser.ValueType) error {
 					if string(ak) == "values" && adt == jsonparser.Array {
@@ -1191,6 +1424,7 @@ func decodeJSONAnyValue(raw []byte, scratch *[]byte, depth int) (otlpAttr, error
 								allStrings = false
 							}
 							elems = append(elems, item.asAny())
+							arrayVals = append(arrayVals, item)
 							return nil
 						})
 					}
@@ -1198,8 +1432,9 @@ func decodeJSONAnyValue(raw []byte, scratch *[]byte, depth int) (otlpAttr, error
 				})
 				if err == nil {
 					b, _ := jsoncodec.Marshal(elems)
-					val.Kind = otlpValJSON
+					val.Kind = otlpValArray
 					val.StrVal = string(b)
+					val.ArrayVals = arrayVals
 					if allStrings && len(strs) > 0 {
 						val.StrSlice = strs
 					}
@@ -1208,6 +1443,7 @@ func decodeJSONAnyValue(raw []byte, scratch *[]byte, depth int) (otlpAttr, error
 		case "kvlistValue", "kvlist_value":
 			if dt == jsonparser.Object {
 				m := make(map[string]any)
+				var kvVals []otlpAttr
 				err = jsoncodec.DecodeObject(v, func(ak, av []byte, adt jsonparser.ValueType) error {
 					if string(ak) == "values" && adt == jsonparser.Array {
 						var kvs []otlpAttr
@@ -1219,13 +1455,15 @@ func decodeJSONAnyValue(raw []byte, scratch *[]byte, depth int) (otlpAttr, error
 						for _, item := range kvs {
 							m[item.Key] = item.asAny()
 						}
+						kvVals = append(kvVals, kvs...)
 					}
 					return nil
 				})
 				if err == nil {
 					b, _ := jsoncodec.Marshal(m)
-					val.Kind = otlpValJSON
+					val.Kind = otlpValKVList
 					val.StrVal = string(b)
+					val.KVVals = kvVals
 				}
 			}
 		}

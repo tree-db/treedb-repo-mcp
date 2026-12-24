@@ -59,6 +59,7 @@ func DecodeOTLPTracesProto(raw []byte) ([]SpanRecord, int, error) {
 func DecodeOTLPLogsProto(raw []byte) ([]SpanRecord, int, error) {
 	var out []SpanRecord
 	var rejected int
+	seen := make(map[[32]byte]uint64)
 	pos := 0
 	for pos < len(raw) {
 		fieldNum, wireType, n, err := consumePBTag(raw[pos:])
@@ -72,7 +73,7 @@ func DecodeOTLPLogsProto(raw []byte) ([]SpanRecord, int, error) {
 				return nil, 0, err
 			}
 			pos += m
-			if err := decodePBResourceLogs(msg, &out, &rejected); err != nil {
+			if err := decodePBResourceLogs(msg, seen, &out, &rejected); err != nil {
 				return nil, 0, err
 			}
 			continue
@@ -368,7 +369,7 @@ func decodePBStatus(raw []byte) (int, string, error) {
 	return code, msg, nil
 }
 
-func decodePBResourceLogs(raw []byte, out *[]SpanRecord, rejected *int) error {
+func decodePBResourceLogs(raw []byte, seen map[[32]byte]uint64, out *[]SpanRecord, rejected *int) error {
 	var resAttrs []otlpAttr
 	var scopeLogsChunks [][]byte
 
@@ -407,16 +408,17 @@ func decodePBResourceLogs(raw []byte, out *[]SpanRecord, rejected *int) error {
 	}
 
 	resMeta := extractResourceMeta(resAttrs)
-	var logIdx int
 	for _, sl := range scopeLogsChunks {
-		if err := decodePBScopeLogs(sl, resMeta, resAttrs, &logIdx, out, rejected); err != nil {
+		if err := decodePBScopeLogs(sl, resMeta, resAttrs, seen, out, rejected); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func decodePBScopeLogs(raw []byte, resMeta otlpResourceMeta, resAttrs []otlpAttr, logIdx *int, out *[]SpanRecord, rejected *int) error {
+func decodePBScopeLogs(raw []byte, resMeta otlpResourceMeta, resAttrs []otlpAttr, seen map[[32]byte]uint64, out *[]SpanRecord, rejected *int) error {
+	var scope otlpScope
+	var logRecordChunks [][]byte
 	pos := 0
 	for pos < len(raw) {
 		fieldNum, wireType, n, err := consumePBTag(raw[pos:])
@@ -424,32 +426,93 @@ func decodePBScopeLogs(raw []byte, resMeta otlpResourceMeta, resAttrs []otlpAttr
 			return err
 		}
 		pos += n
-		if fieldNum == 2 && wireType == pbWireBytes {
+		switch {
+		case fieldNum == 1 && wireType == pbWireBytes:
 			msg, m, err := consumePBBytes(raw[pos:])
 			if err != nil {
 				return err
 			}
 			pos += m
-			lr, err := decodePBLogRecord(msg)
+			scope, err = decodePBScope(msg)
 			if err != nil {
 				return err
 			}
-			rec, ok := normalizeLogRecord(resMeta, resAttrs, lr, *logIdx)
-			*logIdx++
-			if !ok {
-				*rejected++
-			} else {
-				*out = append(*out, rec)
+		case fieldNum == 2 && wireType == pbWireBytes:
+			msg, m, err := consumePBBytes(raw[pos:])
+			if err != nil {
+				return err
 			}
-			continue
+			pos += m
+			logRecordChunks = append(logRecordChunks, msg)
+		default:
+			skip, err := skipPBField(raw[pos:], wireType)
+			if err != nil {
+				return err
+			}
+			pos += skip
 		}
-		skip, err := skipPBField(raw[pos:], wireType)
+	}
+	for _, msg := range logRecordChunks {
+		lr, err := decodePBLogRecord(msg)
 		if err != nil {
 			return err
 		}
-		pos += skip
+		rec, ok := normalizeLogRecord(resMeta, resAttrs, scope, lr, seen)
+		if !ok {
+			*rejected++
+		} else {
+			*out = append(*out, rec)
+		}
 	}
 	return nil
+}
+
+func decodePBScope(raw []byte) (otlpScope, error) {
+	var sc otlpScope
+	pos := 0
+	for pos < len(raw) {
+		fieldNum, wireType, n, err := consumePBTag(raw[pos:])
+		if err != nil {
+			return sc, err
+		}
+		pos += n
+		switch {
+		case fieldNum == 1 && wireType == pbWireBytes:
+			b, m, err := consumePBBytes(raw[pos:])
+			if err != nil {
+				return sc, err
+			}
+			pos += m
+			sc.Name = string(b)
+		case fieldNum == 2 && wireType == pbWireBytes:
+			b, m, err := consumePBBytes(raw[pos:])
+			if err != nil {
+				return sc, err
+			}
+			pos += m
+			sc.Version = string(b)
+		case fieldNum == 3 && wireType == pbWireBytes:
+			b, m, err := consumePBBytes(raw[pos:])
+			if err != nil {
+				return sc, err
+			}
+			pos += m
+			kv, err := decodePBKeyValue(b, 0)
+			if err != nil {
+				return sc, err
+			}
+			if kv.Key != "" {
+				sc.Attrs = append(sc.Attrs, kv)
+			}
+		default:
+			skip, err := skipPBField(raw[pos:], wireType)
+			if err != nil {
+				return sc, err
+			}
+			pos += skip
+		}
+	}
+	return sc, nil
 }
 
 func decodePBLogRecord(raw []byte) (otlpLogRecord, error) {
@@ -493,6 +556,7 @@ func decodePBLogRecord(raw []byte) (otlpLogRecord, error) {
 			if err != nil {
 				return lr, err
 			}
+			lr.BodyVal = val
 			lr.Body = val.asString()
 		case fieldNum == 6 && wireType == pbWireBytes:
 			b, m, err := consumePBBytes(raw[pos:])
@@ -614,6 +678,8 @@ func decodePBKeyValue(raw []byte, depth int) (otlpAttr, error) {
 			kv.FltVal = val.FltVal
 			kv.BoolVal = val.BoolVal
 			kv.StrSlice = val.StrSlice
+			kv.ArrayVals = val.ArrayVals
+			kv.KVVals = val.KVVals
 		default:
 			skip, err := skipPBField(raw[pos:], wireType)
 			if err != nil {
@@ -698,7 +764,7 @@ func decodePBAnyValue(raw []byte, depth int) (otlpAttr, error) {
 				return val, err
 			}
 			pos += m
-			val.Kind = otlpValString
+			val.Kind = otlpValBytes
 			val.StrVal = base64.StdEncoding.EncodeToString(b)
 		default:
 			skip, err := skipPBField(raw[pos:], wireType)
@@ -714,6 +780,7 @@ func decodePBAnyValue(raw []byte, depth int) (otlpAttr, error) {
 func decodePBArrayValue(raw []byte, depth int) (otlpAttr, error) {
 	var elems []any
 	var strs []string
+	var arrayVals []otlpAttr
 	allStrings := true
 	pos := 0
 	for pos < len(raw) {
@@ -738,6 +805,7 @@ func decodePBArrayValue(raw []byte, depth int) (otlpAttr, error) {
 				allStrings = false
 			}
 			elems = append(elems, item.asAny())
+			arrayVals = append(arrayVals, item)
 			continue
 		}
 		skip, err := skipPBField(raw[pos:], wireType)
@@ -748,8 +816,9 @@ func decodePBArrayValue(raw []byte, depth int) (otlpAttr, error) {
 	}
 	b, _ := jsoncodec.Marshal(elems)
 	out := otlpAttr{
-		Kind:   otlpValJSON,
-		StrVal: string(b),
+		Kind:      otlpValArray,
+		StrVal:    string(b),
+		ArrayVals: arrayVals,
 	}
 	if allStrings && len(strs) > 0 {
 		out.StrSlice = strs
@@ -759,6 +828,7 @@ func decodePBArrayValue(raw []byte, depth int) (otlpAttr, error) {
 
 func decodePBKVListValue(raw []byte, depth int) (otlpAttr, error) {
 	m := make(map[string]any)
+	var kvVals []otlpAttr
 	pos := 0
 	for pos < len(raw) {
 		fieldNum, wireType, n, err := consumePBTag(raw[pos:])
@@ -778,6 +848,7 @@ func decodePBKVListValue(raw []byte, depth int) (otlpAttr, error) {
 			}
 			if kv.Key != "" {
 				m[kv.Key] = kv.asAny()
+				kvVals = append(kvVals, kv)
 			}
 			continue
 		}
@@ -789,8 +860,9 @@ func decodePBKVListValue(raw []byte, depth int) (otlpAttr, error) {
 	}
 	b, _ := jsoncodec.Marshal(m)
 	return otlpAttr{
-		Kind:   otlpValJSON,
+		Kind:   otlpValKVList,
 		StrVal: string(b),
+		KVVals: kvVals,
 	}, nil
 }
 
