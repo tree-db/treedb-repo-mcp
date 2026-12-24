@@ -78,8 +78,9 @@ type traceSummaries struct {
 	unreadable      sync.Map      // trace IDs whose dirty mark or update could not be persisted
 	unreadableCount atomic.Int64  // count of entries in unreadable
 
-	wake      chan struct{}
-	failWrite func() error // optional test hook, called before each summary mutation and flush
+	wake               chan struct{}
+	failWrite          func() error // optional test hook, called before each summary mutation and flush
+	afterBackfillReady func()       // optional test hook, called after markSummariesReady(true) before return
 
 	mu       sync.Mutex
 	stopped  bool
@@ -985,9 +986,12 @@ func (s *TraceStore) ensureSummariesReady(ctx context.Context) error {
 func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 	s.summaries.backfilling.Store(true)
 	s.summaries.buildGen.Add(1)
+	finished := false
 	defer func() {
-		s.summaries.buildGen.Add(1)
-		s.summaries.backfilling.Store(false)
+		if !finished {
+			s.summaries.buildGen.Add(1)
+			s.summaries.backfilling.Store(false)
+		}
 	}()
 
 	// Fence any in-flight WriteSpans that checked summariesActive() and got a
@@ -1211,10 +1215,19 @@ func (s *TraceStore) backfillAllSummaries(ctx context.Context) error {
 				s.summaries.reconciledPruneGen.Store(startPruneGen)
 				if ready {
 					s.summaries.hasReadyState.Store(true)
+					// Finalize buildGen and backfilling before publishing ready
+					// so WaitSummariesReady callers never see a post-ready
+					// buildGen bump trigger a spurious span-scan fallback.
+					s.summaries.buildGen.Add(1)
+					s.summaries.backfilling.Store(false)
+					finished = true
 					s.markSummariesReady(true)
 				}
 			}
 			s.unlockWrite()
+			if finished && s.summaries.afterBackfillReady != nil {
+				s.summaries.afterBackfillReady()
+			}
 			return stateErr
 		}
 		s.unlockWrite()
