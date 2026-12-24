@@ -124,7 +124,9 @@ Set `pipeline_mode = "multipass"` under `[auto_review]` (default `"single"`) to 
    ```text
    Call review_context(repo="<OWNER/REPO>", base_ref="<BASE_SHA>", ref="<HEAD_SHA>", view="outline")
    and review_context(..., view="evidence") in parallel first.
-   Inspect untouched callers, test gaps, and sibling-repo callers via batched get_file_context at <HEAD_SHA>.
+   Inspect changed hunks via review_context(..., view="hunks") and read relevant changed source,
+   untouched callers, and test gaps via batched get_file_context at <HEAD_SHA> (use <BASE_SHA> for deletions/before-and-after checks).
+   For sibling-repo callers, resolve and pin a commit ref in the caller's own repository before calling get_file_context.
    Verify every stale_code_warning memory against <HEAD_SHA> before reporting.
    ```
 
