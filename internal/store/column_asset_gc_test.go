@@ -389,18 +389,88 @@ func TestMaintainRetryPolicy(t *testing.T) {
 		collections.ErrColumnAssetGCPlanStale,
 		errors.Join(backenddb.ErrRecoverableRootSetStale, errors.New("invalid root publication candidate")),
 	)
-	if got, _ := maintainRetryPolicy(gcStaleErr); got != columnAssetGCMaxRetryAttempts {
-		t.Fatalf("maintainRetryPolicy(gcStaleErr) maxAttempts = %d, want %d", got, columnAssetGCMaxRetryAttempts)
+	if isGC, got, _ := maintainRetryPolicy(gcStaleErr); !isGC || got != columnAssetGCMaxRetryAttempts {
+		t.Fatalf("maintainRetryPolicy(gcStaleErr) = (isGC=%t, maxAttempts=%d), want (true, %d)", isGC, got, columnAssetGCMaxRetryAttempts)
 	}
 	for _, err := range []error{
 		collections.ErrConcurrentMutation,
 		backenddb.ErrCompactStorageAuditStale,
 		errors.Join(collections.ErrColumnAssetGCPlanStale, errors.New("unexpected maintain error")),
 	} {
-		if got, _ := maintainRetryPolicy(err); got != maxMaintainNonGCAttempts {
-			t.Fatalf("maintainRetryPolicy(%v) maxAttempts = %d, want %d", err, got, maxMaintainNonGCAttempts)
+		if isGC, got, _ := maintainRetryPolicy(err); isGC || got != maxMaintainNonGCAttempts {
+			t.Fatalf("maintainRetryPolicy(%v) = (isGC=%t, maxAttempts=%d), want (false, %d)", err, isGC, got, maxMaintainNonGCAttempts)
 		}
 	}
+
+	t.Run("gc_failures_do_not_exhaust_non_gc_budget_or_backoff", func(t *testing.T) {
+		type waitCall struct {
+			isGC    bool
+			attempt int
+		}
+		var waits []waitCall
+		calls := 0
+		_, err := runMaintainRetryLoop(context.Background(), func(context.Context) (collections.TextIndexMaintenanceManagerStats, error) {
+			calls++
+			if calls <= 7 {
+				return collections.TextIndexMaintenanceManagerStats{}, gcStaleErr
+			}
+			if calls == 8 {
+				return collections.TextIndexMaintenanceManagerStats{}, collections.ErrConcurrentMutation
+			}
+			return collections.TextIndexMaintenanceManagerStats{}, nil
+		}, func(isGC bool, _ context.Context, classAttempt int) error {
+			waits = append(waits, waitCall{isGC: isGC, attempt: classAttempt})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("expected recovery after 7 GC stale + 1 ErrConcurrentMutation, got %v (calls=%d)", err, calls)
+		}
+		if calls != 9 {
+			t.Fatalf("expected 9 calls, got %d", calls)
+		}
+		if len(waits) != 8 {
+			t.Fatalf("expected 8 waits, got %d: %+v", len(waits), waits)
+		}
+		last := waits[len(waits)-1]
+		if last.isGC || last.attempt != 0 {
+			t.Fatalf("expected first non-GC wait to use classAttempt=0, got %+v", last)
+		}
+	})
+
+	t.Run("non_gc_cap_still_enforced_after_gc_failures", func(t *testing.T) {
+		calls := 0
+		_, err := runMaintainRetryLoop(context.Background(), func(context.Context) (collections.TextIndexMaintenanceManagerStats, error) {
+			calls++
+			if calls <= 7 {
+				return collections.TextIndexMaintenanceManagerStats{}, gcStaleErr
+			}
+			return collections.TextIndexMaintenanceManagerStats{}, collections.ErrConcurrentMutation
+		}, func(bool, context.Context, int) error { return nil })
+		if !errors.Is(err, collections.ErrConcurrentMutation) {
+			t.Fatalf("expected ErrConcurrentMutation, got %v", err)
+		}
+		wantCalls := 7 + maxMaintainNonGCAttempts
+		if calls != wantCalls {
+			t.Fatalf("expected %d calls (7 GC + %d non-GC), got %d", wantCalls, maxMaintainNonGCAttempts, calls)
+		}
+	})
+
+	t.Run("overall_attempt_cap_enforced_across_classes", func(t *testing.T) {
+		calls := 0
+		_, err := runMaintainRetryLoop(context.Background(), func(context.Context) (collections.TextIndexMaintenanceManagerStats, error) {
+			calls++
+			if calls <= 10 {
+				return collections.TextIndexMaintenanceManagerStats{}, gcStaleErr
+			}
+			return collections.TextIndexMaintenanceManagerStats{}, collections.ErrConcurrentMutation
+		}, func(bool, context.Context, int) error { return nil })
+		if !errors.Is(err, collections.ErrConcurrentMutation) {
+			t.Fatalf("expected ErrConcurrentMutation, got %v", err)
+		}
+		if calls != maxMaintainTotalAttempts {
+			t.Fatalf("expected overall cap %d calls, got %d", maxMaintainTotalAttempts, calls)
+		}
+	})
 }
 
 func TestCanEvacuateUnknownColumnSegments(t *testing.T) {
