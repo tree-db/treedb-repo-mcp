@@ -607,4 +607,62 @@ func TestNativeCodeGraph_IncrementalReachSafetyAndBudgets(t *testing.T) {
 			t.Fatalf("expected Incremental=false FallbackReason=seeds_overflow, got %+v", stats)
 		}
 	})
+
+	t.Run("multi_edge_callees_preserve_group_order_without_dirtying", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// Seed 300 distinct callees (>256 budget), each with 2 call sites from
+		// different callers so an unstable reverse-group sort would scramble
+		// intra-group order and falsely dirty unchanged callees.
+		baseEdges := make([]NativeCodeGraphEdge, 0, 600)
+		for i := 0; i < 300; i++ {
+			callee := fmt.Sprintf("MultiCallee%03d", i)
+			calleeLower := strings.ToLower(callee)
+			baseEdges = append(baseEdges,
+				NativeCodeGraphEdge{
+					CallerName: "CallerOne", CallerLower: "callerone", CallerQualifiedName: "CallerOne", CallerKind: "func",
+					CalleeName: callee, CalleeLower: calleeLower, CalleeQualifiedName: callee,
+					Lang: "go", Path: "multi.go", ParentID: "file:multi.go", Line: i*2 + 1,
+				},
+				NativeCodeGraphEdge{
+					CallerName: "CallerTwo", CallerLower: "callertwo", CallerQualifiedName: "CallerTwo", CallerKind: "func",
+					CalleeName: callee, CalleeLower: calleeLower, CalleeQualifiedName: callee,
+					Lang: "go", Path: "multi.go", ParentID: "file:multi.go", Line: i*2 + 2,
+				},
+			)
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:multi.go": baseEdges}, nil, nil); err != nil {
+			t.Fatalf("seed multi.go: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReady(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+		}
+
+		// Append 1 unrelated edge to a new callee; all 300 unchanged multi-edge
+		// reverse groups must preserve intra-group order and stay byte-identical.
+		updated := append(append([]NativeCodeGraphEdge(nil), baseEdges...), NativeCodeGraphEdge{
+			CallerName: "CallerNew", CallerLower: "callernew", CallerQualifiedName: "CallerNew", CallerKind: "func",
+			CalleeName: "BrandNewCallee", CalleeLower: "brandnewcallee", CalleeQualifiedName: "BrandNewCallee",
+			Lang: "go", Path: "multi.go", ParentID: "file:multi.go", Line: 999,
+		})
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:multi.go": updated}, []string{"file:multi.go"}, nil); err != nil {
+			t.Fatalf("update multi.go: %v", err)
+		}
+		stats, err := st.RebuildCodeGraphReachIndex()
+		if err != nil {
+			t.Fatalf("rebuild: %v", err)
+		}
+		if !stats.Incremental || stats.FallbackReason != "" {
+			t.Fatalf("expected Incremental=true without dirtying unchanged multi-edge groups, got %+v", stats)
+		}
+	})
 }

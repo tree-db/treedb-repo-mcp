@@ -625,11 +625,15 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 			idxScratch = append(idxScratch, i)
 		}
 		sort.Slice(idxScratch, func(i, j int) bool {
-			a, b := &normEdges[idxScratch[i]], &normEdges[idxScratch[j]]
+			ai, bi := idxScratch[i], idxScratch[j]
+			a, b := &normEdges[ai], &normEdges[bi]
 			if a.calleeLower != b.calleeLower {
 				return a.calleeLower < b.calleeLower
 			}
-			return !a.edge.IsTest && b.edge.IsTest
+			if a.edge.IsTest != b.edge.IsTest {
+				return !a.edge.IsTest && b.edge.IsTest
+			}
+			return ai < bi
 		})
 		for start := 0; start < len(idxScratch); {
 			first := &normEdges[idxScratch[start]]
@@ -659,7 +663,11 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 
 		// Group forward edges by callerLower via reusable sorted index slice.
 		sort.Slice(idxScratch, func(i, j int) bool {
-			return normEdges[idxScratch[i]].callerLower < normEdges[idxScratch[j]].callerLower
+			ai, bi := idxScratch[i], idxScratch[j]
+			if normEdges[ai].callerLower != normEdges[bi].callerLower {
+				return normEdges[ai].callerLower < normEdges[bi].callerLower
+			}
+			return ai < bi
 		})
 		for start := 0; start < len(idxScratch); {
 			first := &normEdges[idxScratch[start]]
