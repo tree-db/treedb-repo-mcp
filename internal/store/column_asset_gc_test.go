@@ -212,6 +212,103 @@ func TestGCColumnAssetsWithRetry_RetriesStalePlanIdentityChanged(t *testing.T) {
 			t.Fatalf("expected 1 attempt without retrying joined I/O error, got %d", attempts)
 		}
 	})
+
+	t.Run("forward_progress_resets_stalled_budget", func(t *testing.T) {
+		st := &Store{}
+		attempts := 0
+		const progressStalePasses = columnAssetGCMaxRetryAttempts + 4
+		st.columnAssetGCFn = func(_ context.Context, _ *collections.Collection, opts collections.ColumnAssetGCOptions) (collections.ColumnAssetGCStats, error) {
+			attempts++
+			if opts.MaxStalePlanRetries != 0 {
+				t.Fatalf("expected MaxStalePlanRetries=0, got %d", opts.MaxStalePlanRetries)
+			}
+			if attempts <= progressStalePasses {
+				return collections.ColumnAssetGCStats{
+					SegmentsDeleted:  16,
+					BytesDeleted:     1600,
+					SegmentsEligible: 16 * (progressStalePasses - attempts + 1),
+				}, staleErr
+			}
+			return collections.ColumnAssetGCStats{
+				SegmentsDeleted:  4,
+				BytesDeleted:     400,
+				SegmentsEligible: 4,
+				BytesEligible:    400,
+				Plan:             collections.ColumnAssetReachabilityPlan{Complete: true},
+			}, nil
+		}
+
+		stats, _, err := st.gcColumnAssetsWithRetry(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("gcColumnAssetsWithRetry failed despite forward progress: %v (attempts=%d)", err, attempts)
+		}
+		wantAttempts := progressStalePasses + 1
+		if attempts != wantAttempts {
+			t.Fatalf("expected %d attempts, got %d", wantAttempts, attempts)
+		}
+		wantDeleted := progressStalePasses*16 + 4
+		wantBytes := int64(progressStalePasses*1600 + 400)
+		if stats.SegmentsDeleted != wantDeleted || stats.SegmentsEligible != wantDeleted {
+			t.Fatalf("expected deleted=eligible=%d, got deleted=%d eligible=%d", wantDeleted, stats.SegmentsDeleted, stats.SegmentsEligible)
+		}
+		if stats.BytesDeleted != wantBytes || stats.BytesEligible != wantBytes {
+			t.Fatalf("expected bytes deleted=eligible=%d, got deleted=%d eligible=%d", wantBytes, stats.BytesDeleted, stats.BytesEligible)
+		}
+		if !columnAssetGCStatsClean(stats) {
+			t.Fatalf("expected columnAssetGCStatsClean=true after convergence, got %+v", stats)
+		}
+	})
+
+	t.Run("forward_progress_total_cap_bounded", func(t *testing.T) {
+		st := &Store{}
+		attempts := 0
+		st.columnAssetGCFn = func(_ context.Context, _ *collections.Collection, _ collections.ColumnAssetGCOptions) (collections.ColumnAssetGCStats, error) {
+			attempts++
+			return collections.ColumnAssetGCStats{
+				SegmentsDeleted: 1,
+				BytesDeleted:    100,
+			}, staleErr
+		}
+
+		stats, _, err := st.gcColumnAssetsWithRetry(context.Background(), nil)
+		if !errors.Is(err, collections.ErrColumnAssetGCPlanStale) {
+			t.Fatalf("expected ErrColumnAssetGCPlanStale, got %v", err)
+		}
+		if attempts != columnAssetGCMaxProgressPasses {
+			t.Fatalf("expected bounded %d total passes, got %d", columnAssetGCMaxProgressPasses, attempts)
+		}
+		if stats.SegmentsDeleted != columnAssetGCMaxProgressPasses {
+			t.Fatalf("expected cumulative SegmentsDeleted=%d, got %d", columnAssetGCMaxProgressPasses, stats.SegmentsDeleted)
+		}
+	})
+
+	t.Run("stalled_after_progress_still_bounded", func(t *testing.T) {
+		st := &Store{}
+		attempts := 0
+		st.columnAssetGCFn = func(_ context.Context, _ *collections.Collection, _ collections.ColumnAssetGCOptions) (collections.ColumnAssetGCStats, error) {
+			attempts++
+			if attempts == 1 {
+				return collections.ColumnAssetGCStats{
+					SegmentsDeleted: 16,
+					BytesDeleted:    1600,
+				}, staleErr
+			}
+			return collections.ColumnAssetGCStats{}, staleErr
+		}
+
+		stats, _, err := st.gcColumnAssetsWithRetry(context.Background(), nil)
+		if !errors.Is(err, collections.ErrColumnAssetGCPlanStale) {
+			t.Fatalf("expected ErrColumnAssetGCPlanStale, got %v", err)
+		}
+		// 1 progress pass (resets stalledAttempts to 0) + 16 stalled passes.
+		wantAttempts := 1 + columnAssetGCMaxRetryAttempts
+		if attempts != wantAttempts {
+			t.Fatalf("expected %d attempts (1 progress + %d stalled), got %d", wantAttempts, columnAssetGCMaxRetryAttempts, attempts)
+		}
+		if stats.SegmentsDeleted != 16 {
+			t.Fatalf("expected cumulative SegmentsDeleted=16, got %d", stats.SegmentsDeleted)
+		}
+	})
 }
 
 func TestIsRetryableMaintainError(t *testing.T) {
@@ -284,6 +381,25 @@ func TestIsRetryableMaintainError(t *testing.T) {
 				t.Fatalf("isRetryableMaintainError(%v) = %t, want %t", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestMaintainRetryPolicy(t *testing.T) {
+	gcStaleErr := errors.Join(
+		collections.ErrColumnAssetGCPlanStale,
+		errors.Join(backenddb.ErrRecoverableRootSetStale, errors.New("invalid root publication candidate")),
+	)
+	if got, _ := maintainRetryPolicy(gcStaleErr); got != columnAssetGCMaxRetryAttempts {
+		t.Fatalf("maintainRetryPolicy(gcStaleErr) maxAttempts = %d, want %d", got, columnAssetGCMaxRetryAttempts)
+	}
+	for _, err := range []error{
+		collections.ErrConcurrentMutation,
+		backenddb.ErrCompactStorageAuditStale,
+		errors.Join(collections.ErrColumnAssetGCPlanStale, errors.New("unexpected maintain error")),
+	} {
+		if got, _ := maintainRetryPolicy(err); got != maxMaintainNonGCAttempts {
+			t.Fatalf("maintainRetryPolicy(%v) maxAttempts = %d, want %d", err, got, maxMaintainNonGCAttempts)
+		}
 	}
 }
 
