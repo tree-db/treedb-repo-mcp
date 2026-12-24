@@ -307,6 +307,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 
 	var (
 		reachDur    time.Duration
+		reachMode   string
 		vecDur      time.Duration
 		cochangeDur time.Duration
 	)
@@ -322,11 +323,15 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		if len(headShort) > 10 {
 			headShort = headShort[:10]
 		}
+		reachField := reachDur.Round(time.Millisecond).String()
+		if reachMode != "" {
+			reachField += "(" + reachMode + ")"
+		}
 		opts.Logf("[ingest] SyncRepo timings: head=%s indexed=%d deleted=%d chunks=%d total=%s list=%s del=%s sync=%s ci=%s state=%s reach=%s vec=%s cochange=%s err=%v",
 			headShort, stats.FilesIndexed, stats.FilesDeleted, stats.ChunksWritten,
 			totalDur.Round(time.Millisecond), listDur.Round(time.Millisecond), delDur.Round(time.Millisecond),
 			syncDur.Round(time.Millisecond), ciDur.Round(time.Millisecond), stateDur.Round(time.Millisecond),
-			reachDur.Round(time.Millisecond), vecDur.Round(time.Millisecond), cochangeDur.Round(time.Millisecond), resErr)
+			reachField, vecDur.Round(time.Millisecond), cochangeDur.Round(time.Millisecond), resErr)
 	}
 
 	// Rebuild the precomputed native code-graph reachability index AFTER
@@ -338,12 +343,19 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 			testBeforeRepoReachRebuild()
 		}
 		reachStart := time.Now()
-		if _, err := st.RebuildCodeGraphReachIndexContext(ctx); err != nil {
-			reachDur = time.Since(reachStart)
+		rStats, err := st.RebuildCodeGraphReachIndexContext(ctx)
+		reachDur = time.Since(reachStart)
+		if err != nil {
 			logSyncTimings(err)
 			return stats, fmt.Errorf("rebuild native code graph reach index: %w", err)
 		}
-		reachDur = time.Since(reachStart)
+		if rStats.Incremental {
+			reachMode = "inc"
+		} else if rStats.FallbackReason != "" {
+			reachMode = "full:" + rStats.FallbackReason
+		} else {
+			reachMode = "full"
+		}
 	}
 
 	if testBeforeRepoVectorRebuild != nil {

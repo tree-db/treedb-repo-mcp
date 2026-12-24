@@ -26,7 +26,7 @@ import (
 const (
 	// StorageWarnColumnAssetSegmentFiles is the threshold above which
 	// column_assets segment file fragmentation emits a warning.
-	StorageWarnColumnAssetSegmentFiles = 64
+	StorageWarnColumnAssetSegmentFiles = 96
 	// StorageWarnColumnAssetReclaimBytes is the dry-run ColumnAssetGC reclaimable
 	// byte floor (>= 64 MiB) that warns about multi-generation HNSW pinning.
 	StorageWarnColumnAssetReclaimBytes int64 = 64 << 20

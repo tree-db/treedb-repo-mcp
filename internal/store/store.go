@@ -92,12 +92,15 @@ const (
 
 	// DefaultColumnAssetSegmentsSoftBudget triggers opportunistic multi-part
 	// compaction across ColumnStore collections before total column_assets
-	// segment files cross telemetry's >64 warning threshold.
-	DefaultColumnAssetSegmentsSoftBudget = 56
+	// segment files cross telemetry's >96 warning threshold. Healthy 4-collection
+	// vector-enabled repos sit around 50-55 segments at rest, so 80 provides
+	// headroom without thrashing HNSW rebuilds every few polls.
+	DefaultColumnAssetSegmentsSoftBudget = 80
 
 	// minPartsForSoftSegmentBudgetCompaction avoids rewriting a large collection
-	// with only 2-3 parts when relieving DB-wide segment file pressure.
-	minPartsForSoftSegmentBudgetCompaction = 4
+	// with only a few mutation parts (and forcing a full HNSW rebuild) when
+	// relieving DB-wide segment file pressure.
+	minPartsForSoftSegmentBudgetCompaction = 8
 )
 
 // ErrEmbeddingBackfillPending indicates a scope has been indexed lexically on a

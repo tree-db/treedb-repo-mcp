@@ -1,6 +1,8 @@
 package store
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
@@ -424,6 +426,66 @@ func TestNativeCodeGraph_IncrementalReachSafetyAndBudgets(t *testing.T) {
 		_ = view.Close()
 		if err != nil || !found || len(rec.D2) != 0 {
 			t.Fatalf("expected ς D2 to be empty after deleting A -> Middle: found=%v err=%v rec=%+v", found, err, rec)
+		}
+	})
+
+	t.Run("unchanged_callees_do_not_overflow_dirty_seed_budget", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// Seed a single file calling more unique callees than reachIncrementalMaxSeeds
+		// (simulating editing a large Go file with hundreds of unchanged fmt/error/helper calls).
+		const totalCallees = reachIncrementalMaxSeeds + 40
+		edges := make([]NativeCodeGraphEdge, 0, totalCallees+1)
+		for i := 0; i < totalCallees; i++ {
+			name := fmt.Sprintf("CommonHelper%04d", i)
+			edges = append(edges, NativeCodeGraphEdge{
+				CallerName: "BigFileFn", CallerLower: "bigfilefn", CallerQualifiedName: "BigFileFn", CallerKind: "func",
+				CalleeName: name, CalleeLower: strings.ToLower(name), CalleeQualifiedName: name,
+				Lang: "go", Path: "big.go", ParentID: "file:big.go", Line: i + 1,
+			})
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:big.go": edges}, nil, nil); err != nil {
+			t.Fatalf("seed big.go: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReady(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+		}
+
+		// Modify the file by adding just 1 new callee while keeping all 296 existing
+		// callees byte-identical. Diff-only dirty tracking must mark only the 1 new
+		// callee dirty and complete incrementally instead of overflowing 256 seeds.
+		updated := append(append([]NativeCodeGraphEdge(nil), edges...), NativeCodeGraphEdge{
+			CallerName: "BigFileFn", CallerLower: "bigfilefn", CallerQualifiedName: "BigFileFn", CallerKind: "func",
+			CalleeName: "BrandNewCallee", CalleeLower: "brandnewcallee", CalleeQualifiedName: "BrandNewCallee",
+			Lang: "go", Path: "big.go", ParentID: "file:big.go", Line: totalCallees + 10,
+		})
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:big.go": updated}, []string{"file:big.go"}, nil); err != nil {
+			t.Fatalf("update big.go: %v", err)
+		}
+		stats, err := st.RebuildCodeGraphReachIndex()
+		if err != nil {
+			t.Fatalf("rebuild: %v", err)
+		}
+		if !stats.Incremental {
+			t.Fatalf("expected Incremental=true when only 1 of %d callees changed, got %+v", totalCallees+1, stats)
+		}
+		view, err := st.AcquireNativeGraphSnapshot()
+		if err != nil {
+			t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+		}
+		rec, found, err := view.GetCodeGraphReach("brandnewcallee")
+		_ = view.Close()
+		if err != nil || !found || len(rec.D1) != 1 || rec.D1[0].CallerName != "BigFileFn" {
+			t.Fatalf("expected brandnewcallee D1=[BigFileFn], got found=%v err=%v rec=%+v", found, err, rec)
 		}
 	})
 }
