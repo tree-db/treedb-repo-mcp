@@ -89,6 +89,8 @@ type TraceStore struct {
 	pruneFinalSyncWG                 sync.WaitGroup
 	issuePruneMu                     sync.Mutex
 	issuePruneCursor                 []byte
+	issuePrunePending                []uint64
+	issuePrunePendingEnd             []byte
 	syncDurableHook                  func() error                   // optional test hook for syncDurable failure injection
 	pruneAfterChunkHook              func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
 	ownerUnlock                      func()                         // releases per-directory ownership lock after clean-close marker publication

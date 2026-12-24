@@ -305,6 +305,82 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, err
 		}
 	}
 
+	deletePendingIssues := func(candidates []uint64) (remaining []uint64, timedOut bool, err error) {
+		for off := 0; off < len(candidates); off += issueWriteChunk {
+			end := min(off+issueWriteChunk, len(candidates))
+			chunk := candidates[off:end]
+			if err := s.lockWrite(issueCtx); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+					return append([]uint64(nil), candidates[off:]...), true, nil
+				}
+				return nil, false, err
+			}
+			// The error may have been seen again since the list was made.
+			recs, damaged, err := s.issueRecords(issueCtx, chunk)
+			var ids [][]byte
+			for _, g := range chunk {
+				if rec, found := recs[g]; damaged[g] != nil || (found && expired(rec, nil)) {
+					ids = append(ids, []byte(fingerprint(g)))
+				}
+			}
+			if err == nil && len(ids) > 0 {
+				err = s.withIssues(issueCtx, func(col *collections.Collection) error {
+					_, err := col.DeleteBatch(ids)
+					return err
+				})
+				if err == nil {
+					err = s.flushIssues(issueCtx)
+				}
+				s.pruneMutationGen.Add(1)
+			}
+			s.unlockWrite()
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+					return append([]uint64(nil), candidates[off:]...), true, nil
+				}
+				return nil, false, fmt.Errorf("traces: delete issues: %w", err)
+			}
+			if err := yieldPruneBetweenChunks(issueCtx, &s.writeWaiters, len(ids) > 0); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+					return append([]uint64(nil), candidates[end:]...), true, nil
+				}
+				return nil, false, err
+			}
+		}
+		return nil, false, nil
+	}
+
+	// First drain any expired issue candidates carried over from a previous
+	// mid-page timeout before scanning further, committing the cursor past them
+	// only after all pending candidates have been handled.
+	s.issuePruneMu.Lock()
+	carried := append([]uint64(nil), s.issuePrunePending...)
+	carriedEnd := append([]byte(nil), s.issuePrunePendingEnd...)
+	s.issuePruneMu.Unlock()
+	if len(carried) > 0 {
+		rem, timedOut, err := deletePendingIssues(carried)
+		if err != nil {
+			return false, err
+		}
+		if timedOut {
+			s.issuePruneMu.Lock()
+			s.issuePrunePending = rem
+			if len(rem) == 0 && len(carriedEnd) > 0 {
+				s.issuePruneCursor = append(s.issuePruneCursor[:0], carriedEnd...)
+				s.issuePrunePendingEnd = nil
+			}
+			s.issuePruneMu.Unlock()
+			return true, nil
+		}
+		s.issuePruneMu.Lock()
+		s.issuePrunePending = nil
+		if len(carriedEnd) > 0 {
+			s.issuePruneCursor = append(s.issuePruneCursor[:0], carriedEnd...)
+		}
+		s.issuePrunePendingEnd = nil
+		s.issuePruneMu.Unlock()
+	}
+
 	for {
 		if err := issueCtx.Err(); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
@@ -362,52 +438,36 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, err
 			return err
 		}); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-				if len(lastCleanID) > 0 {
-					s.issuePruneMu.Lock()
-					s.issuePruneCursor = append(s.issuePruneCursor[:0], lastCleanID...)
-					s.issuePruneMu.Unlock()
+				s.issuePruneMu.Lock()
+				if len(old) > 0 {
+					// Carry collected expired fingerprints and scan position
+					// into the next tick so repeated timeouts still make progress.
+					s.issuePrunePending = append([]uint64(nil), old...)
+					s.issuePrunePendingEnd = append([]byte(nil), lastID...)
 				}
+				if len(lastCleanID) > 0 {
+					s.issuePruneCursor = append(s.issuePruneCursor[:0], lastCleanID...)
+				}
+				s.issuePruneMu.Unlock()
 				return true, nil
 			}
 			return false, fmt.Errorf("traces: list issues: %w", err)
 		}
-		for chunk := range slices.Chunk(old, issueWriteChunk) {
-			if err := s.lockWrite(issueCtx); err != nil {
-				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					return true, nil
-				}
-				return false, err
-			}
-			// The error may have been seen again since the list was made.
-			recs, damaged, err := s.issueRecords(issueCtx, chunk)
-			var ids [][]byte
-			for _, g := range chunk {
-				if rec, found := recs[g]; damaged[g] != nil || (found && expired(rec, nil)) {
-					ids = append(ids, []byte(fingerprint(g)))
-				}
-			}
-			if err == nil && len(ids) > 0 {
-				err = s.withIssues(issueCtx, func(col *collections.Collection) error {
-					_, err := col.DeleteBatch(ids)
-					return err
-				})
-				if err == nil {
-					err = s.flushIssues(issueCtx)
-				}
-				s.pruneMutationGen.Add(1)
-			}
-			s.unlockWrite()
+		if len(old) > 0 {
+			rem, timedOut, err := deletePendingIssues(old)
 			if err != nil {
-				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					return true, nil
-				}
-				return false, fmt.Errorf("traces: delete issues: %w", err)
-			}
-			if err := yieldPruneBetweenChunks(issueCtx, &s.writeWaiters, len(ids) > 0); err != nil {
-				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					return true, nil
-				}
 				return false, err
+			}
+			if timedOut {
+				s.issuePruneMu.Lock()
+				if len(rem) > 0 {
+					s.issuePrunePending = rem
+					s.issuePrunePendingEnd = append([]byte(nil), lastID...)
+				} else if len(lastID) > 0 {
+					s.issuePruneCursor = append(s.issuePruneCursor[:0], lastID...)
+				}
+				s.issuePruneMu.Unlock()
+				return true, nil
 			}
 		}
 		// Only advance cursor past this page once every expired candidate on

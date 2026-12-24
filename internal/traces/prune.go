@@ -349,9 +349,25 @@ func (s *TraceStore) noteStrippableWritesBeforeInsert(spans []SpanRecord) (func(
 	if s == nil || len(spans) == 0 {
 		return noop, nil
 	}
+	// Skip watermark reading/rewinding completely for payload-free batches:
+	// metadata-only spans cannot invalidate Tier-1 strip coverage, so an
+	// unreadable on-disk watermark must never block payload-free ingestion.
+	hasAny := false
+	var minAll int64
+	for i := range spans {
+		if !hasStrippablePayload(&spans[i]) {
+			continue
+		}
+		ts := spans[i].StartNs
+		if !hasAny || ts < minAll {
+			hasAny = true
+			minAll = ts
+		}
+	}
+	if !hasAny {
+		return noop, nil
+	}
 	var (
-		hasAny        bool
-		minAll        int64
 		hasLiveRewind bool
 		minLiveRewind int64
 		hasDiskRewind bool
@@ -374,10 +390,6 @@ func (s *TraceStore) noteStrippableWritesBeforeInsert(spans []SpanRecord) (func(
 			continue
 		}
 		ts := spans[i].StartNs
-		if !hasAny || ts < minAll {
-			hasAny = true
-			minAll = ts
-		}
 		if s.hasPruneStripWatermark && ts >= s.pruneStripCoveredFromNs && ts < s.pruneStrippedUntilNs {
 			if !hasLiveRewind || ts < minLiveRewind {
 				hasLiveRewind = true
@@ -390,10 +402,6 @@ func (s *TraceStore) noteStrippableWritesBeforeInsert(spans []SpanRecord) (func(
 				minDiskRewind = ts
 			}
 		}
-	}
-	if !hasAny && !s.pruneWatermarkPendingRewind {
-		s.pruneWatermarkMu.Unlock()
-		return noop, nil
 	}
 	if hasLiveRewind {
 		if minLiveRewind <= s.pruneStripCoveredFromNs {
@@ -783,8 +791,10 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 
 	finishPrune := func(retErr error) (PruneResult, error) {
 		dirtyWM, dirtyGen := s.hasUnpublishedPruneStripWatermark()
-		if retErr == nil {
-			if res.StrippedPayloads > 0 || res.DeletedSpans > 0 || !s.isPruneMutationsDurable() {
+		needSync := res.StrippedPayloads > 0 || res.DeletedSpans > 0 || !s.isPruneMutationsDurable()
+		_, hasDeadline := ctx.Deadline()
+		if retErr == nil && !hasDeadline {
+			if needSync {
 				if syncErr := s.syncDurable(); syncErr != nil {
 					return res, fmt.Errorf("%w: %w", ErrPruneSync, syncErr)
 				}
@@ -794,12 +804,12 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 			}
 			return res, nil
 		}
-		if errors.Is(retErr, context.DeadlineExceeded) {
-			// On background budget expiry, run durable sync + watermark
+		if retErr == nil || errors.Is(retErr, context.DeadlineExceeded) {
+			// For any deadline-bound call (whether scan completed, returned
+			// Incomplete, or hit DeadlineExceeded), run durable sync + watermark
 			// publication in a lifecycle-managed worker (drained by Close before
-			// DB teardown) and enforce ONE shared 5s wall-clock cap for the
-			// caller so Prune never holds s.mu.RUnlock() past the budget.
-			needSync := res.StrippedPayloads > 0 || res.DeletedSpans > 0 || !s.isPruneMutationsDurable()
+			// DB teardown) under ONE shared 5s wall-clock cap so Prune never
+			// holds s.mu.RUnlock() past the finalization budget.
 			if needSync || dirtyWM {
 				s.pruneFinalSyncMu.Lock()
 				closing := s.pruneFinalSyncClosing.Load()
@@ -807,31 +817,39 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					s.pruneFinalSyncWG.Add(1)
 				}
 				s.pruneFinalSyncMu.Unlock()
-				if !closing {
-					done := make(chan error, 1)
-					saveWM := dirtyWM
-					saveGen := dirtyGen
-					go func() {
-						defer s.pruneFinalSyncWG.Done()
-						var syncErr error
-						if needSync {
-							syncErr = s.syncDurable()
-						}
-						if syncErr == nil && saveWM {
-							_ = s.persistPruneStripWatermarkIfDurable(saveGen)
-						}
-						done <- syncErr
-					}()
-					timer := time.NewTimer(5 * time.Second)
-					select {
-					case syncErr := <-done:
-						timer.Stop()
-						if syncErr != nil {
-							return res, errors.Join(retErr, fmt.Errorf("%w: %w", ErrPruneSync, syncErr))
-						}
-					case <-timer.C:
-						// Finalization finishes cleanly in the managed worker.
+				if closing {
+					res.Incomplete = true
+					return res, retErr
+				}
+				done := make(chan error, 1)
+				saveWM := dirtyWM
+				saveGen := dirtyGen
+				go func() {
+					defer s.pruneFinalSyncWG.Done()
+					var syncErr error
+					if needSync {
+						syncErr = s.syncDurable()
 					}
+					if syncErr == nil && saveWM {
+						_ = s.persistPruneStripWatermarkIfDurable(saveGen)
+					}
+					done <- syncErr
+				}()
+				timer := time.NewTimer(5 * time.Second)
+				select {
+				case syncErr := <-done:
+					timer.Stop()
+					if syncErr != nil {
+						wrapped := fmt.Errorf("%w: %w", ErrPruneSync, syncErr)
+						if retErr != nil {
+							return res, errors.Join(retErr, wrapped)
+						}
+						return res, wrapped
+					}
+				case <-timer.C:
+					// Finalization continues in the managed worker; mark
+					// Incomplete so callers do not treat mutations as durable yet.
+					res.Incomplete = true
 				}
 			}
 		}
