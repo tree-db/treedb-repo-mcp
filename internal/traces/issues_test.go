@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -370,7 +371,8 @@ func TestIssues_ColumnarParityFirstSeenAndRedaction(t *testing.T) {
 		}
 
 		// Redacted scope: ignores error_group, groups strictly by error_type,
-		// GroupedBy == "error_type", zero message/fingerprint leak, zero doc fetches.
+		// GroupedBy == "error_type", zero message/fingerprint leak, and bounded
+		// sample trace lookups (<= len(rList.Issues)) with SampleMessage suppressed.
 		var redactedFetches int
 		hook := func(n int) { redactedFetches = n }
 		onIssueListDocFetches.Store(&hook)
@@ -1258,5 +1260,258 @@ func TestIssues_ChangesDoNotStayBuffered(t *testing.T) {
 	}
 	if err := ts.SyncDurable(); err != nil {
 		t.Fatalf("SyncDurable = %v, want no buffered changes", err)
+	}
+}
+
+// Regression test for Finding #1: Prune holds s.mu.RLock() while calling
+// pruneIssues -> liveIssueGroupsSince. Under DisableColumnar (row-scan
+// fallback), a concurrent Close() waiting on s.mu.Lock() must NOT deadlock a
+// recursive RLock acquisition.
+func TestIssues_PruneCloseNoDeadlock(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{
+		DisableColumnar: true,
+		RawPayloadTTL:   24 * time.Hour,
+		MetadataTTL:     10 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := func(n int) time.Time { return now.Add(-time.Duration(n) * 24 * time.Hour) }
+	mustWrite(t, ts,
+		errorSpanAt("old-1", day(9), "deadlock-check"),
+		errorSpanAt("keep-1", day(2), "unrelated-live"),
+	)
+	grp := groupOfMessage("deadlock-check")
+	if err := ts.SetIssueResolved(ctx, RollupQuery{SinceNs: day(12).UnixNano()}, grp, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start Close() right after Tier-2 span deletion finishes and right before
+	// pruneIssues -> liveIssueGroupsSince -> scanFilteredSpansLocked runs.
+	closeStarted := make(chan struct{})
+	closeDone := make(chan error, 1)
+	var triggered atomic.Bool
+	ts.pruneAfterChunkHook = func(phase string, _ int) {
+		if phase == "delete" && triggered.CompareAndSwap(false, true) {
+			go func() {
+				close(closeStarted)
+				closeDone <- ts.Close()
+			}()
+			<-closeStarted
+			// Give Close() time to block on s.mu.Lock() before pruneIssues enters.
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+
+	pruneDone := make(chan error, 1)
+	go func() {
+		_, err := ts.Prune(ctx, now.Add(5*24*time.Hour))
+		pruneDone <- err
+	}()
+
+	select {
+	case err := <-pruneDone:
+		if err != nil {
+			t.Fatalf("Prune failed: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("deadlock: Prune did not complete while Close waited on s.mu.Lock()")
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("deadlock: Close did not complete after Prune")
+	}
+}
+
+// Regression test for Finding #2: a pre-B4 empty-error_group span stored in an
+// older flushed columnar part must NOT be zone-pruned by Pass 2 or
+// liveIssueGroupsSince when newer parts have populated error_group values.
+func TestIssues_PreB4OlderPartAndPostB4NewerPart(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	day := func(n int) time.Time { return now.Add(-time.Duration(n) * 24 * time.Hour) }
+
+	t.Run("pass2_first_seen_across_parts", func(t *testing.T) {
+		ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{})
+		if !ts.ColumnarEnabled() {
+			t.Fatal("expected columnar sidecars enabled")
+		}
+		// 1. Insert pre-B4 legacy span (ErrorGroup == "") at now-72h and flush
+		// so it lands in its own older columnar part.
+		oldNs := now.Add(-72 * time.Hour).UnixNano()
+		legacy := SpanRecord{
+			TraceID: "tr-preb4-old", SpanID: "sp-old", AgentID: "agent-1",
+			Status: "error", ErrorType: "timeout", ErrorMessage: "cross-part legacy failure",
+			ErrorGroup: "", StartNs: oldNs, StartNsDesc: startNsDesc(oldNs),
+		}
+		raw, err := marshalSpanForStorage(&legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := doccodec.InsertBatchJSON(ts.spansCollection(), [][]byte{SpanKey(legacy.TraceID, legacy.SpanID)}, [][]byte{raw}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ts.SyncDurable(); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2. Write post-B4 span of the same error inside the 24h window and flush
+		// into a separate newer part (Pass 1 sees ONLY populated ErrorGroup -> hasLegacy == false).
+		mustWrite(t, ts, errorSpanAt("postb4-win", now.Add(-2*time.Hour), "cross-part legacy failure"))
+		if err := ts.SyncDurable(); err != nil {
+			t.Fatal(err)
+		}
+
+		list := listIssues(t, ts, IssueQuery{RollupQuery: RollupQuery{Window: 24 * time.Hour}})
+		if list.Total != 1 || !list.Complete || !list.FirstSeenComplete {
+			t.Fatalf("list = %+v, want 1 complete issue", list)
+		}
+		got := list.Issues[0]
+		if got.State != IssueOpen || got.FirstSeen != formatNs(oldNs) {
+			t.Fatalf("issue = %+v, want state=open first_seen=%s (older pre-B4 part must not be zone-pruned)", got, formatNs(oldNs))
+		}
+	})
+
+	t.Run("prune_liveIssueGroupsSince_preb4_part", func(t *testing.T) {
+		ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{RawPayloadTTL: 24 * time.Hour, MetadataTTL: 10 * 24 * time.Hour})
+		if !ts.ColumnarEnabled() {
+			t.Fatal("expected columnar sidecars enabled")
+		}
+		// Post-B4 span at day(9) -> resolve it so override has rec.Last == day(9).
+		mustWrite(t, ts, errorSpanAt("old-resolved", day(9), "legacy live survivor"))
+		if err := ts.SyncDurable(); err != nil {
+			t.Fatal(err)
+		}
+		grp := groupOfMessage("legacy live survivor")
+		if err := ts.SetIssueResolved(ctx, RollupQuery{SinceNs: day(12).UnixNano()}, grp, true); err != nil {
+			t.Fatal(err)
+		}
+
+		// Insert a pre-B4 empty-error_group live span of the same group at day(2)
+		// in its own flushed columnar part.
+		liveNs := day(2).UnixNano()
+		legacyLive := SpanRecord{
+			TraceID: "tr-preb4-live", SpanID: "sp-live", AgentID: "agent-1",
+			Status: "error", ErrorType: "timeout", ErrorMessage: "legacy live survivor",
+			ErrorGroup: "", StartNs: liveNs, StartNsDesc: startNsDesc(liveNs),
+		}
+		raw, err := marshalSpanForStorage(&legacyLive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := doccodec.InsertBatchJSON(ts.spansCollection(), [][]byte{SpanKey(legacyLive.TraceID, legacyLive.SpanID)}, [][]byte{raw}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ts.SyncDurable(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Prune with cutoff=day(5): day(9) span is deleted, rec.Last < day(5),
+		// but liveIssueGroupsSince MUST detect the day(2) empty-error_group span
+		// and preserve the override record.
+		if _, err := ts.Prune(ctx, now.Add(5*24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if rec, found, err := ts.readIssue(ctx, grp); err != nil || !found || rec.Resolved <= 0 {
+			t.Fatalf("override was falsely pruned despite live pre-B4 span: found=%v rec=%+v err=%v", found, rec, err)
+		}
+	})
+}
+
+// Regression test for Finding #3: concurrent error-span writes during
+// pruneIssues (TOCTOU between liveIssueGroupsSince and deletePendingIssues) and
+// carried pending candidates across Prune ticks must never delete an override
+// whose group now has a live error span.
+func TestIssues_PruneConcurrentWriteAndCarriedPending(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	day := func(n int) time.Time { return now.Add(-time.Duration(n) * 24 * time.Hour) }
+
+	t.Run("within_run_toctou_preserved", func(t *testing.T) {
+		ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{RawPayloadTTL: 24 * time.Hour, MetadataTTL: 10 * 24 * time.Hour})
+		mustWrite(t, ts, errorSpanAt("old", day(9), "toctou-error"))
+		grp := groupOfMessage("toctou-error")
+		if err := ts.SetIssueResolved(ctx, RollupQuery{SinceNs: day(12).UnixNano()}, grp, true); err != nil {
+			t.Fatal(err)
+		}
+
+		var injected atomic.Bool
+		ts.issuePruneBeforeDeleteHook = func() {
+			if injected.CompareAndSwap(false, true) {
+				// Concurrent error-span write lands right between liveIssueGroupsSince
+				// and deletePendingIssues -> lockWrite.
+				mustWrite(t, ts, errorSpanAt("fresh-racer", day(1), "toctou-error"))
+			}
+		}
+
+		if _, err := ts.Prune(ctx, now.Add(5*24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if !injected.Load() {
+			t.Fatal("expected issuePruneBeforeDeleteHook to fire")
+		}
+		if rec, found, err := ts.readIssue(ctx, grp); err != nil || !found || rec.Resolved <= 0 {
+			t.Fatalf("override deleted by TOCTOU race: found=%v rec=%+v err=%v", found, rec, err)
+		}
+	})
+
+	t.Run("carried_pending_reverified", func(t *testing.T) {
+		ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{RawPayloadTTL: 24 * time.Hour, MetadataTTL: 10 * 24 * time.Hour})
+		mustWrite(t, ts, errorSpanAt("old", day(9), "carried-error"))
+		grp := groupOfMessage("carried-error")
+		if err := ts.SetIssueResolved(ctx, RollupQuery{SinceNs: day(12).UnixNano()}, grp, true); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate a previous Prune tick carrying grp in issuePrunePending while
+		// a new live span arrives before the next Prune tick.
+		mustWrite(t, ts, errorSpanAt("new-live", day(1), "carried-error"))
+		ts.issuePruneMu.Lock()
+		ts.issuePrunePending = []uint64{grp}
+		ts.issuePrunePendingEnd = []byte(fingerprint(grp))
+		ts.issuePruneMu.Unlock()
+
+		if _, err := ts.Prune(ctx, now.Add(5*24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if rec, found, err := ts.readIssue(ctx, grp); err != nil || !found || rec.Resolved <= 0 {
+			t.Fatalf("carried pending override deleted despite live span: found=%v rec=%+v err=%v", found, rec, err)
+		}
+	})
+}
+
+// Regression test for Finding #5: when explicit MaxScanSpans truncates with
+// zero matching error spans, computeIssuesRowScan must advance CoveredFrom from
+// scanCoverage instead of falsely reporting CoveredFrom == sinceNs.
+func TestIssues_TruncatedZeroMatchesCoveredFrom(t *testing.T) {
+	now := time.Now()
+	ts := openIssuesStore(t, t.TempDir(), TraceStoreOptions{})
+	hour := now.UnixNano() / hourNs * hourNs
+	for h := int64(1); h <= 5; h++ {
+		for i := int64(0); i < 20; i++ {
+			sp := errorSpanAt(fmt.Sprintf("z-%d-%d", h, i), time.Unix(0, hour-h*hourNs+i), "busy")
+			sp.Client = "codex"
+			mustWrite(t, ts, sp)
+		}
+	}
+	sinceNs := hour - 8*hourNs
+	// Filter by an unindexed client that matches zero spans so the scan exhausts
+	// its max(5*MaxScanSpans, 50) inspection budget (50 < 100 spans) with 0 matches.
+	l := listIssues(t, ts, IssueQuery{RollupQuery: RollupQuery{
+		SinceNs:      sinceNs,
+		UntilNs:      hour,
+		Client:       "no-such-client",
+		MaxScanSpans: 5,
+	}})
+	if l.Complete || l.FirstSeenComplete || l.Total != 0 {
+		t.Fatalf("list = %+v, want Complete=false FirstSeenComplete=false Total=0", l)
+	}
+	if l.CoveredFrom == formatNs(sinceNs) {
+		t.Fatalf("CoveredFrom remained at full sinceNs (%s) despite MaxScanSpans truncation with 0 matches: %+v", formatNs(sinceNs), l)
 	}
 }

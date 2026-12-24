@@ -254,22 +254,33 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, err
 		}
 	}
 
-	deletePendingIssues := func(candidates []uint64) (remaining []uint64, timedOut bool, err error) {
+	deletePendingIssues := func(candidates []uint64, damagedOnly bool, requireGen uint64, hasRequireGen bool) (remaining []uint64, timedOut bool, needReverify bool, err error) {
 		for off := 0; off < len(candidates); off += issueWriteChunk {
 			end := min(off+issueWriteChunk, len(candidates))
 			chunk := candidates[off:end]
 			if err := s.lockWrite(issueCtx); err != nil {
 				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					return append([]uint64(nil), candidates[off:]...), true, nil
+					return append([]uint64(nil), candidates[off:]...), true, false, nil
 				}
-				return nil, false, err
+				return nil, false, false, err
+			}
+			// Guard against within-run TOCTOU: if a concurrent WriteSpans wrote
+			// any error span since liveIssueGroupsSince ran, do not delete
+			// non-damaged overrides without re-verifying live spans first.
+			if hasRequireGen && !damagedOnly && s.errorSpanWriteGen.Load() != requireGen {
+				s.unlockWrite()
+				return append([]uint64(nil), candidates[off:]...), false, true, nil
 			}
 			// Revalidate under write lock in case an override was refreshed meanwhile.
 			recs, damaged, err := s.issueRecords(issueCtx, chunk)
 			var ids [][]byte
 			for _, g := range chunk {
-				if rec, found := recs[g]; damaged[g] != nil || (found && rec.Last < cutoffNs) {
+				if damaged[g] != nil {
 					ids = append(ids, []byte(fingerprint(g)))
+				} else if !damagedOnly {
+					if rec, found := recs[g]; found && rec.Last < cutoffNs {
+						ids = append(ids, []byte(fingerprint(g)))
+					}
 				}
 			}
 			if err == nil && len(ids) > 0 {
@@ -285,40 +296,117 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, err
 			s.unlockWrite()
 			if err != nil {
 				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					return append([]uint64(nil), candidates[off:]...), true, nil
+					return append([]uint64(nil), candidates[off:]...), true, false, nil
 				}
-				return nil, false, fmt.Errorf("traces: delete issues: %w", err)
+				return nil, false, false, fmt.Errorf("traces: delete issues: %w", err)
 			}
 			if err := yieldPruneBetweenChunks(issueCtx, &s.writeWaiters, len(ids) > 0); err != nil {
 				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					return append([]uint64(nil), candidates[end:]...), true, nil
+					return append([]uint64(nil), candidates[end:]...), true, false, nil
 				}
-				return nil, false, err
+				return nil, false, false, err
+			}
+		}
+		return nil, false, false, nil
+	}
+
+	// deleteVerifiedMaybe deletes expired non-damaged override candidates after
+	// verifying via liveIssueGroupsSince that none still have a live error span
+	// at or after cutoffNs, re-verifying if a concurrent error-span write races
+	// between liveIssueGroupsSince and lockWrite.
+	deleteVerifiedMaybe := func(maybe []uint64) (remaining []uint64, timedOut bool, err error) {
+		pending := maybe
+		for attempt := 0; len(pending) > 0; attempt++ {
+			genBefore := s.errorSpanWriteGen.Load()
+			live, lErr := s.liveIssueGroupsSince(issueCtx, pending, cutoffNs)
+			if lErr != nil {
+				if errors.Is(lErr, context.DeadlineExceeded) && ctx.Err() == nil {
+					return append([]uint64(nil), pending...), true, nil
+				}
+				return nil, false, lErr
+			}
+			var expired []uint64
+			for _, g := range pending {
+				if !live[g] {
+					expired = append(expired, g)
+				}
+			}
+			if len(expired) == 0 {
+				return nil, false, nil
+			}
+			if s.issuePruneBeforeDeleteHook != nil {
+				s.issuePruneBeforeDeleteHook()
+			}
+			rem, to, needReverify, dErr := deletePendingIssues(expired, false, genBefore, true)
+			if dErr != nil {
+				return nil, false, dErr
+			}
+			if to {
+				return rem, true, nil
+			}
+			if !needReverify {
+				return nil, false, nil
+			}
+			pending = rem
+			if attempt >= 2 {
+				// Persistent concurrent error writes: defer remaining candidates
+				// to the next Prune tick instead of looping indefinitely.
+				return append([]uint64(nil), pending...), true, nil
 			}
 		}
 		return nil, false, nil
 	}
 
-	// Drain any expired override candidates carried over from a previous
-	// mid-page timeout before scanning further.
+	// Drain any override candidates carried over from a previous mid-page
+	// timeout before scanning further. Always re-classify and re-verify
+	// non-damaged carried items against live spans before deleting.
 	s.issuePruneMu.Lock()
 	carried := append([]uint64(nil), s.issuePrunePending...)
 	carriedEnd := append([]byte(nil), s.issuePrunePendingEnd...)
 	s.issuePruneMu.Unlock()
 	if len(carried) > 0 {
-		rem, timedOut, err := deletePendingIssues(carried)
-		if err != nil {
-			return false, err
-		}
-		if timedOut {
-			s.issuePruneMu.Lock()
-			s.issuePrunePending = rem
-			if len(rem) == 0 && len(carriedEnd) > 0 {
-				s.issuePruneCursor = append(s.issuePruneCursor[:0], carriedEnd...)
-				s.issuePrunePendingEnd = nil
+		recs, damaged, rErr := s.issueRecords(issueCtx, carried)
+		if rErr != nil {
+			if errors.Is(rErr, context.DeadlineExceeded) && ctx.Err() == nil {
+				return true, nil
 			}
-			s.issuePruneMu.Unlock()
-			return true, nil
+			return false, rErr
+		}
+		var carriedDamaged, carriedMaybe []uint64
+		for _, g := range carried {
+			if damaged[g] != nil {
+				carriedDamaged = append(carriedDamaged, g)
+			} else if rec, found := recs[g]; found && rec.Last < cutoffNs {
+				carriedMaybe = append(carriedMaybe, g)
+			}
+		}
+		if len(carriedDamaged) > 0 {
+			rem, timedOut, _, err := deletePendingIssues(carriedDamaged, true, 0, false)
+			if err != nil {
+				return false, err
+			}
+			if timedOut {
+				s.issuePruneMu.Lock()
+				s.issuePrunePending = append(rem, carriedMaybe...)
+				s.issuePruneMu.Unlock()
+				return true, nil
+			}
+		}
+		if len(carriedMaybe) > 0 {
+			rem, timedOut, err := deleteVerifiedMaybe(carriedMaybe)
+			if err != nil {
+				return false, err
+			}
+			if timedOut {
+				s.issuePruneMu.Lock()
+				s.issuePrunePending = rem
+				if len(rem) == 0 && len(carriedEnd) > 0 {
+					s.issuePruneCursor = append(s.issuePruneCursor[:0], carriedEnd...)
+					s.issuePrunePendingEnd = nil
+				}
+				s.issuePruneMu.Unlock()
+				return true, nil
+			}
 		}
 		s.issuePruneMu.Lock()
 		s.issuePrunePending = nil
@@ -398,7 +486,7 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, err
 		}); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 				s.issuePruneMu.Lock()
-				if len(damagedOld) > 0 {
+				if len(damagedOld) > 0 && len(maybeOld) == 0 {
 					s.issuePrunePending = append([]uint64(nil), damagedOld...)
 					s.issuePrunePendingEnd = append([]byte(nil), lastID...)
 				}
@@ -411,29 +499,23 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, err
 			return false, fmt.Errorf("traces: list issues: %w", err)
 		}
 
-		old := damagedOld
-		if len(maybeOld) > 0 {
-			live, err := s.liveIssueGroupsSince(issueCtx, maybeOld, cutoffNs)
+		if len(damagedOld) > 0 {
+			rem, timedOut, _, err := deletePendingIssues(damagedOld, true, 0, false)
 			if err != nil {
-				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					s.issuePruneMu.Lock()
-					if len(lastCleanID) > 0 {
-						s.issuePruneCursor = append(s.issuePruneCursor[:0], lastCleanID...)
-					}
-					s.issuePruneMu.Unlock()
-					return true, nil
-				}
 				return false, err
 			}
-			for _, g := range maybeOld {
-				if !live[g] {
-					old = append(old, g)
+			if timedOut {
+				s.issuePruneMu.Lock()
+				s.issuePrunePending = append(rem, maybeOld...)
+				if len(lastID) > 0 {
+					s.issuePrunePendingEnd = append([]byte(nil), lastID...)
 				}
+				s.issuePruneMu.Unlock()
+				return true, nil
 			}
 		}
-
-		if len(old) > 0 {
-			rem, timedOut, err := deletePendingIssues(old)
+		if len(maybeOld) > 0 {
+			rem, timedOut, err := deleteVerifiedMaybe(maybeOld)
 			if err != nil {
 				return false, err
 			}

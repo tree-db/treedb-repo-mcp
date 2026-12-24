@@ -22,13 +22,12 @@ const (
 	DefaultIssueLimit = 50
 	MaxIssueLimit     = 100
 
-	issueListNames         = 3  // agents, repos and clients listed for each issue
-	issueNames             = 20 // the same for one issue
-	issueSamples           = 5  // traces listed for one issue
-	maxSampleReads         = 20
-	maxListMessage         = 500 // bytes
-	issueAutoHourly        = 48 * time.Hour
-	issuePass2ZoneInMaxFPs = 128
+	issueListNames  = 3  // agents, repos and clients listed for each issue
+	issueNames      = 20 // the same for one issue
+	issueSamples    = 5  // traces listed for one issue
+	maxSampleReads  = 20
+	maxListMessage  = 500 // bytes
+	issueAutoHourly = 48 * time.Hour
 )
 
 // onIssueListDocFetches is a package-internal test hook that observes how many
@@ -396,10 +395,13 @@ func (s *TraceStore) computeIssuesPass1ColumnarOnce(ctx context.Context, f spanS
 			return out, false, false, nil
 		}
 
-		var accMu sync.Mutex
+		var (
+			accMu     sync.Mutex
+			extraAccs []*columnarIssueWorkerAcc
+		)
 		workerAccs := make([]*columnarIssueWorkerAcc, workers)
 		getWorkerAcc := func(workerID int) *columnarIssueWorkerAcc {
-			if workerID >= 0 && workerID < len(workerAccs) {
+			if workerID >= 0 && workerID < workers {
 				if acc := workerAccs[workerID]; acc != nil {
 					return acc
 				}
@@ -410,7 +412,7 @@ func (s *TraceStore) computeIssuesPass1ColumnarOnce(ctx context.Context, f spanS
 			accMu.Lock()
 			defer accMu.Unlock()
 			acc := newColumnarIssueWorkerAcc()
-			workerAccs = append(workerAccs, acc)
+			extraAccs = append(extraAccs, acc)
 			return acc
 		}
 
@@ -596,9 +598,9 @@ func (s *TraceStore) computeIssuesPass1ColumnarOnce(ctx context.Context, f spanS
 
 		merged := make(map[uint64]*issueAcc, 16)
 		var legacySpans []legacyIssueSpan
-		for _, w := range workerAccs {
+		mergeWorker := func(w *columnarIssueWorkerAcc) {
 			if w == nil {
-				continue
+				return
 			}
 			for g, wa := range w.groups {
 				dst := merged[g]
@@ -611,6 +613,12 @@ func (s *TraceStore) computeIssuesPass1ColumnarOnce(ctx context.Context, f spanS
 			if len(w.legacyErrSpans) > 0 {
 				legacySpans = append(legacySpans, w.legacyErrSpans...)
 			}
+		}
+		for _, w := range workerAccs {
+			mergeWorker(w)
+		}
+		for _, w := range extraAccs {
+			mergeWorker(w)
 		}
 
 		if !redact && len(legacySpans) > 0 {
@@ -783,7 +791,7 @@ func (s *TraceStore) widenIssuesPass2ColumnarOnce(
 	rlsCtx := s.rlsScopeContext(ctx, f.scope)
 	workers := columnarWorkers()
 
-	runPass2 := func(includeIDs bool, allowZoneIn bool) ([]issueSpanBounds, bool, bool, error) {
+	runPass2 := func(includeIDs bool) ([]issueSpanBounds, bool, bool, error) {
 		colNames := make([]string, 0, 10)
 		colNames = append(colNames,
 			"start_ns",   // 0
@@ -809,23 +817,16 @@ func (s *TraceStore) widenIssuesPass2ColumnarOnce(
 		if plan.emptyMatch {
 			return make([]issueSpanBounds, len(candidates)), false, false, nil
 		}
+		// Do NOT push error_group IN (...) into ZonePredicates: older pre-B4
+		// parts whose error_group column is empty/missing would be zone-pruned
+		// before the callback runs, preventing sawEmptyErrGroup from firing.
+		// Instead rely on start_ns zone pruning + PreFilterGranule (which keeps
+		// both candidate matches ci >= 0 and empty-error_group rows ci == -2).
 		if !needAllTime {
 			plan.zonePreds = append(plan.zonePreds, collections.ColumnZonePredicate{
 				Column: "start_ns",
 				Op:     collections.ColumnZoneOpLt,
 				IntVal: f.sinceNs,
-			})
-		}
-		if allowZoneIn && !redact && s.opts.PayloadCipher == nil && len(candidates) <= issuePass2ZoneInMaxFPs {
-			fps := make([]string, len(candidates))
-			for i, g := range candidates {
-				fps[i] = fingerprint(g)
-			}
-			plan.zonePreds = append(plan.zonePreds, collections.ColumnZonePredicate{
-				Column:   "error_group",
-				Op:       collections.ColumnZoneOpIn,
-				IsString: true,
-				StrSet:   fps,
 			})
 		}
 
@@ -834,10 +835,13 @@ func (s *TraceStore) widenIssuesPass2ColumnarOnce(
 			legacy   []errorSpan
 			errTypes map[string]string
 		}
-		var wMu sync.Mutex
+		var (
+			wMu         sync.Mutex
+			extraStates []*pass2Worker
+		)
 		workerStates := make([]*pass2Worker, workers)
 		getWorker := func(workerID int) *pass2Worker {
-			if workerID >= 0 && workerID < len(workerStates) {
+			if workerID >= 0 && workerID < workers {
 				if w := workerStates[workerID]; w != nil {
 					return w
 				}
@@ -854,7 +858,7 @@ func (s *TraceStore) widenIssuesPass2ColumnarOnce(
 				bounds:   make([]issueSpanBounds, len(candidates)),
 				errTypes: make(map[string]string, 8),
 			}
-			workerStates = append(workerStates, w)
+			extraStates = append(extraStates, w)
 			return w
 		}
 
@@ -1047,9 +1051,9 @@ func (s *TraceStore) widenIssuesPass2ColumnarOnce(
 
 		merged := make([]issueSpanBounds, len(candidates))
 		var legacy []errorSpan
-		for _, w := range workerStates {
+		mergePass2Worker := func(w *pass2Worker) {
 			if w == nil {
-				continue
+				return
 			}
 			for i, b := range w.bounds {
 				if b.firstNs > 0 {
@@ -1062,6 +1066,12 @@ func (s *TraceStore) widenIssuesPass2ColumnarOnce(
 			if len(w.legacy) > 0 {
 				legacy = append(legacy, w.legacy...)
 			}
+		}
+		for _, w := range workerStates {
+			mergePass2Worker(w)
+		}
+		for _, w := range extraStates {
+			mergePass2Worker(w)
 		}
 
 		if len(legacy) > 0 {
@@ -1090,12 +1100,12 @@ func (s *TraceStore) widenIssuesPass2ColumnarOnce(
 	}
 
 	needLegacyScan := !redact && (hasLegacy || s.opts.PayloadCipher != nil)
-	merged, sawEmpty, fallback, err := runPass2(needLegacyScan, !needLegacyScan)
+	merged, sawEmpty, fallback, err := runPass2(needLegacyScan)
 	if err != nil || fallback {
 		return nil, fallback, err
 	}
 	if sawEmpty && !needLegacyScan {
-		merged, _, fallback, err = runPass2(true, false)
+		merged, _, fallback, err = runPass2(true)
 		if err != nil || fallback {
 			return nil, fallback, err
 		}
@@ -1183,8 +1193,12 @@ func (s *TraceStore) computeIssuesRowScan(ctx context.Context, q *IssueQuery, f 
 		repo      string
 		client    string
 	}
-	var rows []rowErrRec
-	var oldestNs int64
+	var (
+		rows     []rowErrRec
+		coverage scanCoverage
+		oldestNs int64
+	)
+	scanF.coverage = &coverage
 	_, _, truncated, err := s.scanFilteredSpansWithStatsStoppable(ctx, scanF, func(rec *SpanRecord, _ bool) bool {
 		if oldestNs == 0 || rec.StartNs < oldestNs {
 			oldestNs = rec.StartNs
@@ -1212,10 +1226,19 @@ func (s *TraceStore) computeIssuesRowScan(ctx context.Context, q *IssueQuery, f 
 
 	res.truncated = truncated
 	coveredFrom := f.sinceNs
-	if truncated && oldestNs > 0 {
-		boundary := (oldestNs/hourNs + 1) * hourNs
-		if boundary > coveredFrom {
-			coveredFrom = boundary
+	if truncated {
+		if oldestNs > 0 {
+			boundary := (oldestNs/hourNs + 1) * hourNs
+			if boundary > coveredFrom {
+				coveredFrom = boundary
+			}
+		} else if coverage.lastNs > 0 {
+			if resume := coverage.resumeNs(f.untilNs); resume > 0 {
+				boundary := (resume/hourNs + 1) * hourNs
+				if boundary > coveredFrom {
+					coveredFrom = boundary
+				}
+			}
 		}
 	}
 	res.coveredFrom = coveredFrom
@@ -1327,28 +1350,19 @@ func (s *TraceStore) liveIssueGroupsSince(ctx context.Context, groups []uint64, 
 		if col == nil {
 			return live, nil
 		}
-		runLive := func(includeIDs bool, allowZoneIn bool) (bool, bool, error) {
+		runLive := func(includeIDs bool) (bool, bool, error) {
 			colNames := []string{"start_ns", "status", "error_type", "error_group"}
 			if includeIDs {
 				colNames = append(colNames, "trace_id", "span_id")
 			}
+			// Do NOT push error_group IN (...) into ZonePredicates so pre-B4
+			// parts with empty/missing error_group are never zone-pruned before
+			// sawEmpty can trigger the legacy doc-read pass.
 			zonePreds := []collections.ColumnZonePredicate{{
 				Column: "start_ns",
 				Op:     collections.ColumnZoneOpGte,
 				IntVal: sinceNs,
 			}}
-			if allowZoneIn && s.opts.PayloadCipher == nil && len(groups) <= issuePass2ZoneInMaxFPs {
-				fps := make([]string, len(groups))
-				for i, g := range groups {
-					fps[i] = fingerprint(g)
-				}
-				zonePreds = append(zonePreds, collections.ColumnZonePredicate{
-					Column:   "error_group",
-					Op:       collections.ColumnZoneOpIn,
-					IsString: true,
-					StrSet:   fps,
-				})
-			}
 
 			var (
 				foundMu  sync.Mutex
@@ -1365,6 +1379,33 @@ func (s *TraceStore) liveIssueGroupsSince(ctx context.Context, groups []uint64, 
 				EnforceRLS:                    s.opts.EnableEngineRLS,
 				SkipStringDictMaterialization: true,
 				ZeroCopyGranules:              !includeIDs,
+				PreFilterColumns:              []string{"status", "error_type", "error_group"},
+				PreFilterGranule: func(_ int, batch *collections.ProjectedColumnBatch) (bool, error) {
+					if batch == nil || batch.Rows == 0 || len(batch.Columns) < 3 {
+						return false, nil
+					}
+					cStatus, cErrType, cErrGrp := &batch.Columns[0], &batch.Columns[1], &batch.Columns[2]
+					statusMask, anyErrStatus := buildStringColFilterMask(cStatus, statusErrPred)
+					typeMask, anyErrType := buildStringColFilterMask(cErrType, nonEmptyBytesPred)
+					if !anyErrStatus && !anyErrType {
+						return false, nil
+					}
+					dictCand := buildCandDictLookup(cErrGrp, candIndex)
+					vis := batch.Visible
+					for r := 0; r < batch.Rows; r++ {
+						if vis != nil && !vis[r] {
+							continue
+						}
+						if (anyErrStatus && matchStringColAt(cStatus, r, statusMask, statusErrPred)) ||
+							(anyErrType && matchStringColAt(cErrType, r, typeMask, nonEmptyBytesPred)) {
+							ci := projectedCandAt(cErrGrp, r, dictCand, candIndex)
+							if ci >= 0 || ci == -2 {
+								return true, nil
+							}
+						}
+					}
+					return false, nil
+				},
 			}
 			_, err := col.ScanProjectedColumnsParallel(bypassCtx, colNames, scanOpts, func(_ int, batch *collections.ProjectedColumnBatch) error {
 				if batch == nil || batch.Rows == 0 {
@@ -1455,12 +1496,12 @@ func (s *TraceStore) liveIssueGroupsSince(ctx context.Context, groups []uint64, 
 		}
 
 		needLegacy := s.opts.PayloadCipher != nil
-		sawEmpty, fallback, err := runLive(needLegacy, !needLegacy)
+		sawEmpty, fallback, err := runLive(needLegacy)
 		if err != nil {
 			return nil, err
 		}
 		if !fallback && sawEmpty && !needLegacy {
-			_, fallback, err = runLive(true, false)
+			_, fallback, err = runLive(true)
 			if err != nil {
 				return nil, err
 			}
@@ -1470,12 +1511,14 @@ func (s *TraceStore) liveIssueGroupsSince(ctx context.Context, groups []uint64, 
 		}
 	}
 
+	// Caller (Prune -> pruneIssues) already holds s.mu.RLock(); use the locked
+	// scan helper to avoid recursive RLock deadlock when Close() waits on Lock().
 	want := make(map[uint64]struct{}, len(groups))
 	for _, g := range groups {
 		want[g] = struct{}{}
 	}
 	f := spanScanFilter{sinceNs: sinceNs, maxScanSpans: 1 << 30}
-	_, _, err := s.scanFilteredSpans(bypassCtx, f, func(rec *SpanRecord) {
+	_, _, err := s.scanFilteredSpansLocked(bypassCtx, f, func(rec *SpanRecord) {
 		if !isErrorSpan(rec) {
 			return
 		}

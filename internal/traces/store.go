@@ -91,6 +91,8 @@ type TraceStore struct {
 	issuePruneCursor                 []byte
 	issuePrunePending                []uint64
 	issuePrunePendingEnd             []byte
+	errorSpanWriteGen                atomic.Uint64
+	issuePruneBeforeDeleteHook       func()                         // optional test hook called before pruneIssues deletes expired overrides
 	syncDurableHook                  func() error                   // optional test hook for syncDurable failure injection
 	pruneAfterChunkHook              func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
 	ownerUnlock                      func()                         // releases per-directory ownership lock after clean-close marker publication
@@ -1227,6 +1229,12 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		}
 		s.unlockWrite()
 		return res, err
+	}
+	for i := range acceptedSpans {
+		if isErrorSpan(&acceptedSpans[i]) {
+			s.errorSpanWriteGen.Add(1)
+			break
+		}
 	}
 	s.noteStrippableWritesAfterInsert(acceptedSpans)
 	releaseStrippableInFlight()

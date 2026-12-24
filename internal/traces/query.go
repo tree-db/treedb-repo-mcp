@@ -1434,9 +1434,37 @@ func (s *TraceStore) scanFilteredSpansWithStatsStoppable(ctx context.Context, f 
 	return 0, 0, false, nil
 }
 
+// scanFilteredSpansLocked runs a filtered span scan while the caller already
+// holds s.mu.RLock(), avoiding recursive RLock deadlock when Close() waits on
+// s.mu.Lock() (e.g. Prune -> pruneIssues -> liveIssueGroupsSince).
+func (s *TraceStore) scanFilteredSpansLocked(ctx context.Context, f spanScanFilter, visit func(*SpanRecord)) (int, bool, error) {
+	for attempt := 0; attempt < 6; attempt++ {
+		yielded := false
+		matched, _, truncated, err := s.scanFilteredSpansWithStatsOnceLocked(ctx, f, func(rec *SpanRecord, _ bool) bool {
+			yielded = true
+			visit(rec)
+			return true
+		}, nil)
+		if err != nil && !yielded && isRetriableReadSpanErr(err) && attempt < 5 {
+			select {
+			case <-ctx.Done():
+				return 0, false, ctx.Err()
+			case <-time.After(writeSpanRetryBackoff(attempt)):
+			}
+			continue
+		}
+		return matched, truncated, err
+	}
+	return 0, false, nil
+}
+
 func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanScanFilter, visit func(*SpanRecord, bool) bool, after afterScanHook) (int, int, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.scanFilteredSpansWithStatsOnceLocked(ctx, f, visit, after)
+}
+
+func (s *TraceStore) scanFilteredSpansWithStatsOnceLocked(ctx context.Context, f spanScanFilter, visit func(*SpanRecord, bool) bool, after afterScanHook) (int, int, bool, error) {
 	col := s.spansCollection()
 	if s.closed || col == nil {
 		return 0, 0, false, errors.New("traces: store is closed")
