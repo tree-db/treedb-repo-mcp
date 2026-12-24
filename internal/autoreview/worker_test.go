@@ -3393,7 +3393,7 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 				Mode:       config.AutoReviewModeShadow,
 				Error:      "transient runner error",
 				RetryCount: 1,
-				RetryAfter: now.Add(time.Duration(2+i) * time.Second).Unix(),
+				RetryAfter: now.Add(-time.Second).Unix(),
 			}); mErr != nil {
 				t.Fatalf("MarkResult PR %d: %v", prNum, mErr)
 			}
@@ -3426,22 +3426,35 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 		var releaseHookOnce sync.Once
 		unblockHook := func() { releaseHookOnce.Do(func() { close(releaseHook) }) }
 
+		rec1ID := ReviewRecordID("tree-db/demo", 1211, fix1.HeadSHA)
+		rec2ID := ReviewRecordID("tree-db/demo", 1212, fix2.HeadSHA)
+		timerGate := make(chan struct{})
+		var timerGateOnce sync.Once
+		unblockTimerGate := func() { timerGateOnce.Do(func() { close(timerGate) }) }
+
 		mgr.retryRefillAfterScheduleHook = func(unscheduled int) {
 			if unscheduled == 1 {
 				hookOnce.Do(func() {
 					close(hookEntered)
+					unblockTimerGate()
 					<-releaseHook
 				})
+			}
+		}
+		mgr.retryTimerBeforeFireHook = func(recID string) {
+			if recID == rec1ID {
+				<-timerGate
 			}
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		// Start installs and runs the startup overflow recovery scan on the 2 seeded
-		// failed records with maxRetryTimers=1, hitting hookEntered on unscheduled=1.
+		// due records with maxRetryTimers=1, hitting hookEntered on unscheduled=1.
 		mgr.Start(ctx)
 		defer mgr.Close()
 		defer unblockHook()
+		defer unblockTimerGate()
 
 		select {
 		case <-hookEntered:
@@ -3468,8 +3481,6 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 
 		unblockHook()
 
-		rec1ID := ReviewRecordID("tree-db/demo", 1211, fix1.HeadSHA)
-		rec2ID := ReviewRecordID("tree-db/demo", 1212, fix2.HeadSHA)
 		doneDL := time.Now().Add(10 * time.Second)
 		for {
 			got1, ok1, _ := st.Get(rec1ID)

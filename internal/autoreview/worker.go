@@ -102,6 +102,7 @@ type Manager struct {
 	retryRefillRetryDelay        time.Duration                              // optional override for tests
 	maxRetryTimers               int                                        // optional override for tests
 	retryRefillAfterScheduleHook func(unscheduled int)                      // optional interleaving hook for tests
+	retryTimerBeforeFireHook     func(recID string)                         // optional interleaving hook for tests
 	retryListFailedFn            func(ListFilter) ([]ReviewRecord, error)   // optional store scan hook for tests
 
 	queue  chan PRCandidate
@@ -1906,6 +1907,9 @@ func (m *Manager) refillRetryTimersFromStore() {
 }
 
 func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHeadSHA string, queueFullAttempt int, allowUnclaimed bool) {
+	if m.retryTimerBeforeFireHook != nil {
+		m.retryTimerBeforeFireHook(recID)
+	}
 	m.mu.Lock()
 	curEntry, ok := m.retryTimers[recID]
 	active := ok && curEntry != nil && curEntry.seq == seq
