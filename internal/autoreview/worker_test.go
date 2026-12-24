@@ -3425,7 +3425,6 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 		var hookOnce sync.Once
 		var releaseHookOnce sync.Once
 		unblockHook := func() { releaseHookOnce.Do(func() { close(releaseHook) }) }
-		defer unblockHook()
 
 		mgr.retryRefillAfterScheduleHook = func(unscheduled int) {
 			if unscheduled == 1 {
@@ -3439,9 +3438,10 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		// Start installs and runs the startup overflow recovery scan on the 2 seeded
-		// due records with maxRetryTimers=1, hitting hookEntered on unscheduled=1.
+		// failed records with maxRetryTimers=1, hitting hookEntered on unscheduled=1.
 		mgr.Start(ctx)
 		defer mgr.Close()
+		defer unblockHook()
 
 		select {
 		case <-hookEntered:
