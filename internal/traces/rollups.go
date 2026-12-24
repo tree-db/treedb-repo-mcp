@@ -1382,11 +1382,6 @@ func (s *TraceStore) computeRollupsRowScan(ctx context.Context, f spanScanFilter
 	}
 
 	_, docFetches, truncated, err := s.scanFilteredSpansWithStatsStoppable(ctx, f, func(rec *SpanRecord, _ bool) bool {
-		if f.agentID == "" && len(f.agentSessions) > 0 {
-			if rec.SessionID == "" || !slices.Contains(f.agentSessions, rec.SessionID) {
-				return true
-			}
-		}
 		res.TotalSpans++
 		traceIDs[rec.TraceID] = struct{}{}
 		res.InputTokens += rec.InputTokens

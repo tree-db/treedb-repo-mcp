@@ -422,8 +422,14 @@ func (f *spanScanFilter) matchesStructured(rec *SpanRecord) bool {
 	if f.untilNs > 0 && rec.StartNs > f.untilNs {
 		return false
 	}
-	if f.agentID != "" && rec.AgentID != f.agentID && !(rec.SessionID != "" && slices.Contains(f.agentSessions, rec.SessionID)) {
-		return false
+	if f.agentID != "" {
+		if rec.AgentID != f.agentID && !(rec.SessionID != "" && slices.Contains(f.agentSessions, rec.SessionID)) {
+			return false
+		}
+	} else if len(f.agentSessions) > 0 {
+		if rec.SessionID == "" || !slices.Contains(f.agentSessions, rec.SessionID) {
+			return false
+		}
 	}
 	if f.sessionID != "" && rec.SessionID != f.sessionID {
 		return false
@@ -460,6 +466,7 @@ func (f *spanScanFilter) hasStructuredFilters() bool {
 	return f.sinceNs > 0 ||
 		f.untilNs > 0 ||
 		f.agentID != "" ||
+		len(f.agentSessions) > 0 ||
 		f.sessionID != "" ||
 		f.repo != "" ||
 		f.client != "" ||
@@ -1471,6 +1478,9 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 		}
 		if indexName == "agent_id" {
 			for _, session := range f.agentSessions {
+				if session == "" {
+					continue
+				}
 				own, ownMore, err := find("session_id", session)
 				if err != nil {
 					return err
@@ -1493,6 +1503,25 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 	}
 	if err := addEqIdx("agent_id", f.agentID); err != nil {
 		return 0, 0, false, err
+	}
+	if f.agentID == "" && len(f.agentSessions) > 0 && !emptyResult {
+		var ids [][]byte
+		more := false
+		for _, session := range f.agentSessions {
+			if session == "" {
+				continue
+			}
+			own, ownMore, err := find("session_id", session)
+			if err != nil {
+				return 0, 0, false, err
+			}
+			ids, more = unionSpanIDs(ids, own), more || ownMore
+		}
+		if len(ids) == 0 {
+			emptyResult = true
+		} else if !more {
+			completeSets = append(completeSets, ids)
+		}
 	}
 	if err := addEqIdx("tool_name", f.toolName); err != nil {
 		return 0, 0, false, err

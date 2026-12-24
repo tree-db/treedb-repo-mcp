@@ -2260,3 +2260,113 @@ func TestComputeRollups_AllowedReposMixedCaseParity(t *testing.T) {
 		t.Fatalf("buildStringColFilterMask allocated %.1f times per call (want <= 1 for mask slice, 0 per-entry string allocs)", allocs)
 	}
 }
+
+func TestComputeRollups_StandaloneAgentSessionsSharedFilterBoundsAndCostSource(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	rowStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "row-standalone-db"), TraceStoreOptions{DisableColumnar: true})
+	if err != nil {
+		t.Fatalf("OpenTraceStore row: %v", err)
+	}
+	defer rowStore.Close()
+	colStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "col-standalone-db"), TraceStoreOptions{DisableColumnar: false})
+	if err != nil {
+		t.Fatalf("OpenTraceStore col: %v", err)
+	}
+	defer colStore.Close()
+
+	// Seed 5 target spans in standalone sessions ("sess-target-a", "sess-target-b")
+	// with reported/exact costs, plus 10 NEWER spans in an unrelated session
+	// ("sess-unrelated") carrying CostSource == "estimated".
+	var spans []SpanRecord
+	for i := 0; i < 5; i++ {
+		sess := "sess-target-a"
+		if i%2 == 1 {
+			sess = "sess-target-b"
+		}
+		spans = append(spans, SpanRecord{
+			TraceID:     fmt.Sprintf("tr-target-%02d", i),
+			SpanID:      fmt.Sprintf("sp-target-%02d", i),
+			SessionID:   sess,
+			Repo:        "tree-db/treedb-repo-mcp",
+			Status:      "ok",
+			StartNs:     base.Add(-time.Duration(20+i) * time.Minute).UnixNano(),
+			DurationMs:  int64(100 + i*10),
+			InputTokens: 200,
+			CostUSD:     0.01,
+			CostSource:  costReported,
+		})
+	}
+	for i := 0; i < 10; i++ {
+		spans = append(spans, SpanRecord{
+			TraceID:     fmt.Sprintf("tr-other-%02d", i),
+			SpanID:      fmt.Sprintf("sp-other-%02d", i),
+			SessionID:   "sess-unrelated",
+			Repo:        "tree-db/treedb-repo-mcp",
+			Status:      "ok",
+			StartNs:     base.Add(-time.Duration(i+1) * time.Minute).UnixNano(),
+			DurationMs:  50,
+			InputTokens: 500,
+			CostUSD:     0.05,
+			CostSource:  costEstimated,
+		})
+	}
+	if _, err := rowStore.WriteSpans(ctx, spans); err != nil {
+		t.Fatalf("rowStore.WriteSpans: %v", err)
+	}
+	if _, err := colStore.WriteSpans(ctx, spans); err != nil {
+		t.Fatalf("colStore.WriteSpans: %v", err)
+	}
+
+	// 1. Explicit MaxScanSpans=3 on row-scan fallback with standalone AgentSessions
+	// must NOT exhaust the cap on the 10 newer unrelated spans; it must return the
+	// 3 newest matching-session spans (Truncated=true, CostEstimated=false).
+	capQ := RollupQuery{
+		SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
+		UntilNs:       base.Add(time.Hour).UnixNano(),
+		AgentSessions: []string{"sess-target-a", "sess-target-b"},
+		MaxScanSpans:  3,
+		ForceColumnar: true,
+	}
+	wantCap, err := rowStore.ComputeRollups(ctx, capQ)
+	if err != nil {
+		t.Fatalf("rowStore capQ: %v", err)
+	}
+	gotCap, err := colStore.ComputeRollups(ctx, capQ)
+	if err != nil {
+		t.Fatalf("colStore capQ: %v", err)
+	}
+	if !gotCap.Truncated || gotCap.TotalSpans != 3 {
+		t.Fatalf("standalone AgentSessions explicit MaxScanSpans=3: got truncated=%v total=%d, want true / 3", gotCap.Truncated, gotCap.TotalSpans)
+	}
+	if gotCap.CostEstimated {
+		t.Fatalf("standalone AgentSessions explicit cap leaked unrelated CostEstimated=true")
+	}
+	assertRollupParity(t, "standalone_agent_sessions_explicit_cap", gotCap, wantCap)
+
+	// 2. Uncapped columnar rollup with standalone AgentSessions must evaluate
+	// anyCostEstimated over ONLY the selected sessions (CostEstimated=false),
+	// ignoring the 10 newer estimated-cost spans in "sess-unrelated".
+	fullQ := RollupQuery{
+		SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
+		UntilNs:       base.Add(time.Hour).UnixNano(),
+		AgentSessions: []string{"sess-target-a", "sess-target-b"},
+		ForceColumnar: true,
+	}
+	wantFull, err := rowStore.ComputeRollups(ctx, fullQ)
+	if err != nil {
+		t.Fatalf("rowStore fullQ: %v", err)
+	}
+	gotFull, err := colStore.ComputeRollups(ctx, fullQ)
+	if err != nil {
+		t.Fatalf("colStore fullQ: %v", err)
+	}
+	if !gotFull.ColumnarAggUsed || gotFull.Truncated || gotFull.TotalSpans != 5 {
+		t.Fatalf("standalone AgentSessions full: got columnar=%v truncated=%v total=%d, want true/false/5", gotFull.ColumnarAggUsed, gotFull.Truncated, gotFull.TotalSpans)
+	}
+	if gotFull.CostEstimated || wantFull.CostEstimated {
+		t.Fatalf("standalone AgentSessions leaked CostEstimated from unrelated session: col=%v row=%v, want false/false", gotFull.CostEstimated, wantFull.CostEstimated)
+	}
+	assertRollupParity(t, "standalone_agent_sessions_cost_estimated", gotFull, wantFull)
+}
