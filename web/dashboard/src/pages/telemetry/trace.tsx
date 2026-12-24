@@ -1,9 +1,9 @@
 // The page of one trace: its steps on a timeline, or as a conversation. The address names the trace,
 // the chosen step and the tab.
-import { fmtDur, fmtTokens } from '@app/components.js';
-import { costTitle, fmtCost } from '@app/views/telemetry-format.js';
-import { expandTo, flattenSpanTree, keyAction, rowIdFor } from '@app/views/trace-rows.js';
-import { findShortcuts } from '@app/views/trace-view.js';
+import { fmtDur, fmtTokens } from '../../shared/format';
+import { costTitle, fmtCost } from '../../rules/telemetry-format';
+import { expandTo, flattenSpanTree, keyAction, rowIdFor } from '../../rules/trace-rows';
+import { findShortcuts } from '../../rules/trace-view';
 import { Activity, type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useFrame } from '../../shared/page';
 import { EmptyState, ErrorState, Skeleton } from '../../shared/parts';

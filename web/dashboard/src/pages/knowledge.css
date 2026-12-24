@@ -1,0 +1,369 @@
+/* Knowledge & Activity View styles (Wave 3D / D7 #472).
+ * Uses shared tokens from site/theme.css and app/app.css.
+ */
+
+.knowledge-view {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.kb-head-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.kb-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.kb-summary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.kb-filters select,
+.kb-filters input {
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--edge);
+  background: var(--input-bg);
+  color: var(--text);
+  font: 500 0.85rem/1.2 var(--font-body);
+  max-width: 240px;
+}
+
+.log-agent-input {
+  min-width: 180px;
+}
+
+/* Inline status / error / consolidation banners */
+.kb-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-elevated);
+  margin-bottom: 12px;
+  font-size: 0.86rem;
+}
+
+.kb-banner-info {
+  border-color: var(--info);
+  background: var(--info-bg);
+}
+
+.kb-banner-ok {
+  border-color: var(--ok);
+  background: var(--ok-bg);
+}
+
+.kb-banner-danger {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+
+.kb-banner-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.kb-banner-title {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.kb-banner-actions {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.kb-inline-err-text {
+  color: var(--danger-text);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+/* Slide-down + Add Knowledge form */
+.kb-add-form .kb-input-grow {
+  flex: 1 1 260px;
+  min-width: 200px;
+}
+
+.kb-add-form .kb-textarea-full {
+  width: 100%;
+  resize: vertical;
+}
+
+.kb-form-actions {
+  justify-content: flex-end;
+}
+
+.kb-form-error {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  font-size: 0.84rem;
+  font-weight: 500;
+}
+
+/* Knowledge Base fixed-layout table columns */
+.kb-table .kb-col-title { width: 42%; }
+.kb-table .kb-col-scope { width: 15%; }
+.kb-table .kb-col-kind { width: 13%; }
+.kb-table .kb-col-ver { width: 14%; }
+.kb-table .kb-col-actions { width: 16%; }
+
+.kb-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.kb-title-text {
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.kb-expand-btn {
+  margin-left: auto;
+}
+
+.kb-body-preview {
+  margin: 4px 0 0;
+  font-size: 0.84rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+/* Linked code changed: one quiet line that expands to the reason and files */
+.kb-drift {
+  margin-top: 6px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.kb-drift > summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.kb-drift > summary:hover { color: var(--copy); }
+
+.kb-drift[open] > summary { margin-bottom: 6px; }
+
+.kb-drift-reason {
+  margin-bottom: 6px;
+  color: var(--copy);
+  overflow-wrap: anywhere;
+}
+
+/* Expandable detail drawer & chips */
+.kb-detail-drawer {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kb-full-body {
+  white-space: pre-wrap;
+  font-size: 0.86rem;
+  line-height: 1.48;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.kb-detail-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.kb-detail-label {
+  font: 600 0.75rem/1.2 var(--font-code);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.kb-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.kb-chip {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.76rem;
+  line-height: 1.35;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.kb-chip-sym {
+  border-color: var(--info);
+  background: var(--info-bg);
+  color: var(--accent-secondary);
+}
+
+.kb-chip-stale {
+  border-color: var(--danger);
+  background: var(--surface);
+  color: var(--danger-text);
+}
+
+.kb-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 0.78rem;
+}
+
+.kb-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+}
+
+.kb-scope-repo {
+  font-size: 0.82rem;
+}
+
+.kb-scope-ns {
+  font-size: 0.75rem;
+  margin-top: 2px;
+}
+
+.kb-kind-stack,
+.kb-ver-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.kb-tier-label,
+.kb-time-label {
+  font-size: 0.76rem;
+}
+
+.kb-action-btns {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.kb-verified-tag {
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.kb-invalidate-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.kb-invalidate-input {
+  flex: 1 1 110px;
+  min-width: 90px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--danger);
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 0.8rem;
+}
+
+/* Activity Log fixed-layout table columns */
+.log-table .log-col-time { width: 11%; }
+.log-table .log-col-type { width: 10%; }
+.log-table .log-col-agent { width: 14%; }
+.log-table .log-col-repo { width: 22%; }
+.log-table .log-col-status { width: 11%; }
+.log-table .log-col-summary { width: 32%; }
+
+.log-repo {
+  font-size: 0.82rem;
+}
+
+.log-branch {
+  font-size: 0.76rem;
+  margin-top: 2px;
+}
+
+.log-task-ref {
+  margin-top: 2px;
+  font-size: 0.78rem;
+}
+
+.log-entry-title {
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 2px;
+}
+
+.log-entry-summary {
+  font-size: 0.86rem;
+  line-height: 1.4;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.log-next-action {
+  margin-top: 4px;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.log-files-wrap {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+@media (max-width: 960px) {
+  .kb-table .kb-col-title { width: 38%; }
+  .kb-table .kb-col-actions { width: 20%; }
+  .log-table .log-col-repo { width: 20%; }
+  .log-table .log-col-summary { width: 34%; }
+}

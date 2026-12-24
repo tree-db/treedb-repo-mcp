@@ -1,5 +1,6 @@
 // Repos: the projects that this server reads, its reviews of pull requests, and its storage.
-import { adminAllowed, formatApiErr, githubSlug, isStandalone, normalizeSubview, SUBVIEWS } from '@app/views/repos-rules.js';
+import './repos.css';
+import { adminAllowed, formatApiErr, githubSlug, isStandalone, normalizeSubview, SUBVIEWS } from '../rules/repos-rules';
 import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
 import { ActsProvider, onlyOnce, useNewActs } from '../shared/act';
 import { definePage, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';

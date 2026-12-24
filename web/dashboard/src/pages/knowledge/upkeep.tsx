@@ -1,6 +1,6 @@
 // Adding a memory, and tidying up those that are there.
-import { VALID_KINDS } from '@app/views/knowledge-rules.js';
-import { fmtDur } from '@app/components.js';
+import { VALID_KINDS } from '../../rules/knowledge-rules';
+import { fmtDur } from '../../shared/format';
 import { type FormEvent, useLayoutEffect, useRef, useState } from 'react';
 import { ActButton, useActs, useHere } from '../../shared/act';
 import { useFrame } from '../../shared/page';

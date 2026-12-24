@@ -6,7 +6,7 @@ import { extname } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const dir = 'internal/dashboard/';
-const html = readFileSync(dir + 'app/index.html', 'utf8')
+const html = readFileSync(dir + 'app/built/index.html', 'utf8')
   .replace('<!--brand-->', readFileSync(dir + 'site/brand.html', 'utf8'));
 
 const MIME = {

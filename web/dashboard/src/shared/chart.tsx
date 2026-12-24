@@ -1,6 +1,6 @@
 // Small charts for one measure over time. Positions are percentages, so they fit any
 // width without measuring it. Its rules are in views/chart.js.
-import { axisMax, runs, stepName } from '@app/views/chart.js';
+import { axisMax, runs, stepName } from '../rules/chart';
 import { type KeyboardEvent, useState } from 'react';
 import { TableArea } from './parts';
 

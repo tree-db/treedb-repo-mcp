@@ -1,6 +1,6 @@
 // The projects that this server reads: how far each one is, and adding, pinning, reading again and removing them.
-import { fmtBytes, relTime } from '@app/components.js';
-import { ADMIN_DISABLED_TIP, filterRepos, formatApiErr, healthTone, syncLabel } from '@app/views/repos-rules.js';
+import { fmtBytes, relTime } from '../../shared/format';
+import { ADMIN_DISABLED_TIP, filterRepos, formatApiErr, healthTone, syncLabel } from '../../rules/repos-rules';
 import { type Dispatch, type SetStateAction, useLayoutEffect, useRef, useState } from 'react';
 import { ActButton, CancelButton, useActs } from '../../shared/act';
 import { type Frame, useFrame } from '../../shared/page';

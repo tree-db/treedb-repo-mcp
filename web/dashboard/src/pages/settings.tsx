@@ -1,6 +1,7 @@
 // Settings: alerts that this server sends to Slack or another webhook.
-import { fmtLocalTime } from '@app/components.js';
-import { EXAMPLE, MUTES, notesFor, outcomeOf, placeOf, ruleName, RULES } from '@app/views/settings-rules.js';
+import './settings.css';
+import { fmtLocalTime } from '../shared/format';
+import { EXAMPLE, MUTES, notesFor, outcomeOf, placeOf, ruleName, RULES } from '../rules/settings-rules';
 import { useRef, useState } from 'react';
 import { definePage, type PageProps, useFrame } from '../shared/page';
 import { EmptyState, ErrorState, Link, TableArea, When } from '../shared/parts';

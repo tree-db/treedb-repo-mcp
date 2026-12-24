@@ -9,12 +9,13 @@ import (
 func TestAgentLanding(t *testing.T) {
 	h := NewStandalone(nil, nil)
 	for path, marker := range map[string]string{
-		"/dashboard":                          `id="viewRoot"`,
+		"/dashboard":                          `id="root"`,
 		"/dashboard/":                         "TreeDB.ai home",
-		"/dashboard?repo=org/project":         "/dashboard/app/shell.js",
-		"/dashboard/?window=7d":               "/dashboard/app/app.css",
-		"/dashboard/operations":               `id="viewRoot"`,
-		"/dashboard/app/views/agent-rules.js": "/api/agents?",
+		"/dashboard?repo=org/project":         "/dashboard/app/built/index.js",
+		"/dashboard/?window=7d":               "/dashboard/app/built/index.css",
+		"/dashboard/operations":               `id="root"`,
+		"/dashboard/app/built/shared.js":      "/api/agents?",
+		"/dashboard/app/built/agents.js":      "active_total_count",
 		"/dashboard/outcomes.mjs":             "export",
 		"/dashboard/site/site.css":            ".topbar",
 		"/dashboard/site/theme.css":           "--accent-ink",

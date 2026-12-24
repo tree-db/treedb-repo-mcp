@@ -1,5 +1,5 @@
 // Parts that every page is made of. Their styles are in internal/dashboard/app.
-import { copyToClipboard, fmtLocalTime, githubRef, relTime } from '@app/components.js';
+import { copyToClipboard, fmtLocalTime, githubRef, relTime } from './format';
 import { type ComponentProps, Fragment, type MouseEvent, type ReactNode, useLayoutEffect, useRef } from 'react';
 import { type Place, useFrame } from './page';
 

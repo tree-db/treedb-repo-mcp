@@ -320,4 +320,4 @@ jobs:
       # The React pages: types, tests, and that the checked-in build is that of the source.
       - run: npm ci --ignore-scripts --no-audit --no-fund && npm run check
         working-directory: web/dashboard
-      - run: bash -c 'shopt -s nullglob; node --test internal/dashboard/outcomes.test.mjs internal/dashboard/app/shell.test.mjs internal/dashboard/app/views/*.test.mjs'
+      - run: node --test internal/dashboard/outcomes.test.mjs internal/dashboard/app/core/core.test.mjs

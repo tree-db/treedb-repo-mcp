@@ -1,6 +1,6 @@
 // The hosts, what runs on them, and the agents that wait for one.
-import { relTime } from '@app/components.js';
-import { effectiveStateTone, FREED_ALL, fmtSec, hostStatusTone, leaseTiming, matchesHost, matchesWaiting, poolTotals, specsOf, swapToneClass, targetOf, taskOf, waitDurationSec, waitingFor } from '@app/views/compute-rules.js';
+import { relTime } from '../../shared/format';
+import { effectiveStateTone, FREED_ALL, fmtSec, hostStatusTone, leaseTiming, matchesHost, matchesWaiting, poolTotals, specsOf, swapToneClass, targetOf, taskOf, waitDurationSec, waitingFor } from '../../rules/compute-rules';
 import { EmptyState, namesOf } from '../../shared/parts';
 import { ActButton, Confirm, useActs } from '../../shared/act';
 

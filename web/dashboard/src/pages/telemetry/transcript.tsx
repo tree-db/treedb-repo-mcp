@@ -1,9 +1,9 @@
 // A trace as a conversation: prompts, replies and tool calls in order. A part of the steps is on the page,
 // and their texts load a few at a time.
-import { copyToClipboard, fmtDur, fmtLocalTime, fmtTokens } from '@app/components.js';
-import { looksLikeDiff, plainText, renderDiff, renderRich } from '@app/views/rich-text.js';
-import { costTitle, fmtCost, prettyPayload } from '@app/views/telemetry-format.js';
-import { closeOverflow, firstWindow, MAX_INNER_STEPS, missingText, moveWindow, renderArgs, shownSteps, stepParts, stepText, transcriptSteps, withMergedText } from '@app/views/transcript.js';
+import { copyToClipboard, fmtDur, fmtLocalTime, fmtTokens } from '../../shared/format';
+import { looksLikeDiff, plainText, renderDiff, renderRich } from '../../rules/rich-text';
+import { costTitle, fmtCost, prettyPayload } from '../../rules/telemetry-format';
+import { closeOverflow, firstWindow, MAX_INNER_STEPS, missingText, moveWindow, renderArgs, shownSteps, stepParts, stepText, transcriptSteps, withMergedText } from '../../rules/transcript';
 import { createElement, Fragment, type ReactNode, useEffect, useLayoutEffect, useMemo, useReducer, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { useFrame } from '../../shared/page';

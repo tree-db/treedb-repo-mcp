@@ -1,6 +1,7 @@
 // Compute & Leases: the hosts that agents share, who waits for one, and what agents have claimed.
-import { isSubOK } from '@app/api.js';
-import { isAbandoned, LEASE_STATUS_OPTIONS, leasesPath } from '@app/views/compute-rules.js';
+import './compute.css';
+import { isSubOK } from '../api/client';
+import { isAbandoned, LEASE_STATUS_OPTIONS, leasesPath } from '../rules/compute-rules';
 import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
 import { definePage, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';
 import { EmptyState, ErrorState, Skeleton, TextFilter } from '../shared/parts';

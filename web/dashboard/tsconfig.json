@@ -11,8 +11,7 @@
     "skipLibCheck": true,
     "allowJs": true,
     "checkJs": false,
-    "types": ["node"],
-    "paths": { "@app/*": ["../../internal/dashboard/app/*"] }
+    "types": ["node"]
   },
   "include": ["src", "test", "vite.config.ts"]
 }

@@ -1,6 +1,6 @@
 // The active agents, as cards, with a form that writes to all of them.
-import { attention, fetchRuns, indexRuns, runOf } from '@app/views/agent-facts.js';
-import { buildAgentTree, classifyAgent, hasFollowUps, headlineForAgent, matchesAgentSearch, RUNS_EVERY_MS } from '@app/views/agent-rules.js';
+import { attention, fetchRuns, indexRuns, runOf } from '../../rules/agent-facts';
+import { buildAgentTree, classifyAgent, hasFollowUps, headlineForAgent, matchesAgentSearch, RUNS_EVERY_MS } from '../../rules/agent-rules';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useFrame } from '../../shared/page';
 import { EmptyState, ErrorBar, ErrorState, Skeleton } from '../../shared/parts';

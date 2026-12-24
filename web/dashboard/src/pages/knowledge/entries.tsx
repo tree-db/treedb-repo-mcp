@@ -1,6 +1,6 @@
 // What agents did: their checkpoints, handoffs and leases, newest first.
-import { fmtLocalTime, relTime } from '@app/components.js';
-import { logStatusTone, logTypeBadgeClass } from '@app/views/knowledge-rules.js';
+import { fmtLocalTime, relTime } from '../../shared/format';
+import { logStatusTone, logTypeBadgeClass } from '../../rules/knowledge-rules';
 import { useLayoutEffect } from 'react';
 import { useFrame } from '../../shared/page';
 import { EmptyState, namesOf, RefLink, ShowMore, StatusDot, TableArea } from '../../shared/parts';

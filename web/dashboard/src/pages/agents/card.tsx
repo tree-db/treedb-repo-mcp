@@ -1,7 +1,7 @@
 // The card of one active agent.
-import { fmtLocalTime, fmtTokens, relTime } from '@app/components.js';
-import { agentFacts, attention, runOf, statusAge } from '@app/views/agent-facts.js';
-import { classifyAgent, cleanAgentTitle, clipLine, headlineForAgent, runLink, shortModel, shortWork, tracesLink, transportTitle } from '@app/views/agent-rules.js';
+import { fmtLocalTime, fmtTokens, relTime } from '../../shared/format';
+import { agentFacts, attention, runOf, statusAge } from '../../rules/agent-facts';
+import { classifyAgent, cleanAgentTitle, clipLine, headlineForAgent, runLink, shortModel, shortWork, tracesLink, transportTitle } from '../../rules/agent-rules';
 import { type ReactNode, useRef } from 'react';
 import { type Place, useFrame } from '../../shared/page';
 import { CopyButton, Facts, namesOf } from '../../shared/parts';

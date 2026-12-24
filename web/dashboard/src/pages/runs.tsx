@@ -1,10 +1,11 @@
 // Runs: what agents did, with its cost, errors, outcome and rating.
-import { fmtLocalTime, fmtTokens, relTime } from '@app/components.js';
-import { shortModel } from '@app/views/agent-rules.js';
+import './runs.css';
+import { fmtLocalTime, fmtTokens, relTime } from '../shared/format';
+import { shortModel } from '../rules/agent-rules';
 import {
   buildRunsQuery, costCell, errorCell, FILTERS, findingsText, isCustom, keepRange, LINK_STATE, linkWindow, localInput, MAX_LINKS, MAX_NOTE, NO_AGENT, outcomeNotes,
   outcomeNumbers, outcomeState, pageOf, plural, rangeSeconds, RATING, runsWindow, runTitle, scopeOf, sourceNotes, stateOf, STATUS, UNCERTAIN, WINDOWS,
-} from '@app/views/run-rules.js';
+} from '../rules/run-rules';
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { definePage, Elsewhere, type Frame, type Loading, type PageProps, type Place, useFrame } from '../shared/page';
 import { EmptyState, ErrorState, Skeleton, TableArea, TextFilter } from '../shared/parts';

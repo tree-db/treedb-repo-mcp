@@ -1,6 +1,7 @@
 // Agents: what each one works on now, and what the finished turns reported.
-import { outcomes } from '@app/../outcomes.mjs';
-import { buildAgentTree, buildCheckpointsURL, buildLiveAgentsURL } from '@app/views/agent-rules.js';
+import './agents.css';
+import { outcomes } from '../../../../internal/dashboard/outcomes.mjs';
+import { buildAgentTree, buildCheckpointsURL, buildLiveAgentsURL } from '../rules/agent-rules';
 import { Activity, type ReactNode, useState } from 'react';
 import { definePage, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';
 import { type Checkpoint, Checkpoints } from './agents/checkpoints';

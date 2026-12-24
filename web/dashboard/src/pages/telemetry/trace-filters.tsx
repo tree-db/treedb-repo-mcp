@@ -1,9 +1,9 @@
 // The filters above the list of traces. They are in the address, so that a link, the Back button and
 // the controls always agree.
-import { isSubOK } from '@app/api.js';
-import { cleanAgentTitle } from '@app/views/agent-rules.js';
-import { clampTraceWindow } from '@app/views/telemetry-rules.js';
-import { hasFilters, looksLikeId, NO_FILTERS } from '@app/views/trace-filters.js';
+import { isSubOK } from '../../api/client';
+import { cleanAgentTitle } from '../../rules/agent-rules';
+import { clampTraceWindow } from '../../rules/telemetry-rules';
+import { hasFilters, looksLikeId, NO_FILTERS } from '../../rules/trace-filters';
 import { type FormEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useFrame } from '../../shared/page';
 import { isTyped, TextFilter } from '../../shared/parts';

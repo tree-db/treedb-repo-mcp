@@ -1438,7 +1438,6 @@ func TestDashboardBrandAssetsAndThemeSwitcher(t *testing.T) {
 		`/dashboard/site/fonts.css`,
 		`/dashboard/site/theme.css`,
 		`treedb-theme`,
-		`id="themeToggle"`,
 		`TreeDB.ai home`,
 	} {
 		if !strings.Contains(html, marker) {
@@ -1449,6 +1448,9 @@ func TestDashboardBrandAssetsAndThemeSwitcher(t *testing.T) {
 		t.Fatalf("expected zero inline onclick= in /dashboard HTML")
 	}
 	assets := readAllEmbeddedAppAssets(t)
+	if !strings.Contains(assets, "themeToggle") {
+		t.Fatalf("expected themeToggle control in unified dashboard assets")
+	}
 	if strings.Contains(assets, "@keyframes") || strings.Contains(assets, "transition:") || strings.Contains(assets, "-webkit-line-clamp") {
 		t.Fatalf("expected zero CSS motion and no -webkit-line-clamp in unified dashboard assets")
 	}

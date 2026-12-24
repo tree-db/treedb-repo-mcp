@@ -162,7 +162,7 @@ func TestKnowledgeBaseVsActivityLogAndPurge(t *testing.T) {
 		t.Fatalf("GET /dashboard code=%d", rec.Code)
 	}
 	assets := readAllEmbeddedAppAssets(t)
-	for _, marker := range []string{"Activity Log", "Knowledge Base", "/api/activity-log", "buildAgentTree"} {
+	for _, marker := range []string{"Activity Log", "Knowledge Base", "/api/activity-log", "subagent_children", "parent_agent_id"} {
 		if !strings.Contains(assets, marker) {
 			t.Fatalf("expected %q in unified dashboard assets", marker)
 		}
