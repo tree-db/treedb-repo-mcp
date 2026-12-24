@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zeebo/xxh3"
@@ -177,7 +178,7 @@ func (s *TraceStore) ComputeTimeseries(ctx context.Context, q TimeseriesQuery) (
 
 	columnarEligible := s.columnarEnabled && (f.scope == nil || len(f.scope.aclGroups) == 0)
 	if columnarEligible {
-		colRes, fallback, err := s.computeTimeseriesColumnarWithRetry(ctx, q, f, step)
+		colRes, fallback, err := s.computeTimeseriesColumnarWithRetry(ctx, q, f, step, q.MaxScanSpans)
 		if err != nil {
 			return res, err
 		}
@@ -189,9 +190,9 @@ func (s *TraceStore) ComputeTimeseries(ctx context.Context, q TimeseriesQuery) (
 	return s.computeTimeseriesRowScan(ctx, q, f, step)
 }
 
-func (s *TraceStore) computeTimeseriesColumnarWithRetry(ctx context.Context, q TimeseriesQuery, f spanScanFilter, step int64) (Timeseries, bool, error) {
+func (s *TraceStore) computeTimeseriesColumnarWithRetry(ctx context.Context, q TimeseriesQuery, f spanScanFilter, step int64, explicitMaxScan int) (Timeseries, bool, error) {
 	for attempt := 0; attempt < 6; attempt++ {
-		res, fallback, err := s.computeTimeseriesColumnarOnce(ctx, q, f, step)
+		res, fallback, err := s.computeTimeseriesColumnarOnce(ctx, q, f, step, explicitMaxScan)
 		if err != nil && isRetriableReadSpanErr(err) && attempt < 5 {
 			select {
 			case <-ctx.Done():
@@ -206,8 +207,9 @@ func (s *TraceStore) computeTimeseriesColumnarWithRetry(ctx context.Context, q T
 }
 
 type columnarTimeseriesWorkerAcc struct {
-	single  []tsBucketCell
-	grouped map[string][]tsBucketCell
+	totalSpans int
+	single     []tsBucketCell
+	grouped    map[string][]tsBucketCell
 }
 
 func (a *columnarTimeseriesWorkerAcc) getOrCreateGroup(key string, numSteps int) []tsBucketCell {
@@ -215,11 +217,11 @@ func (a *columnarTimeseriesWorkerAcc) getOrCreateGroup(key string, numSteps int)
 		return cells
 	}
 	cells := make([]tsBucketCell, numSteps)
-	a.grouped[key] = cells
+	a.grouped[strings.Clone(key)] = cells
 	return cells
 }
 
-func (s *TraceStore) computeTimeseriesColumnarOnce(ctx context.Context, q TimeseriesQuery, f spanScanFilter, step int64) (Timeseries, bool, error) {
+func (s *TraceStore) computeTimeseriesColumnarOnce(ctx context.Context, q TimeseriesQuery, f spanScanFilter, step int64, explicitMaxScan int) (Timeseries, bool, error) {
 	firstStep := f.sinceNs / step
 	originNs := firstStep * step
 	numSteps := int((f.untilNs-originNs)/step) + 1
@@ -298,10 +300,13 @@ func (s *TraceStore) computeTimeseriesColumnarOnce(ctx context.Context, q Timese
 	workers := columnarWorkers()
 	grouped := idxGroup >= 0
 
-	var accMu sync.Mutex
+	var (
+		accMu     sync.Mutex
+		extraAccs []*columnarTimeseriesWorkerAcc
+	)
 	workerAccs := make([]*columnarTimeseriesWorkerAcc, workers)
 	getWorkerAcc := func(workerID int) *columnarTimeseriesWorkerAcc {
-		if workerID >= 0 && workerID < len(workerAccs) {
+		if workerID >= 0 && workerID < workers {
 			if acc := workerAccs[workerID]; acc != nil {
 				return acc
 			}
@@ -312,7 +317,7 @@ func (s *TraceStore) computeTimeseriesColumnarOnce(ctx context.Context, q Timese
 		accMu.Lock()
 		defer accMu.Unlock()
 		acc := newColumnarTimeseriesWorkerAcc(grouped, numSteps)
-		workerAccs = append(workerAccs, acc)
+		extraAccs = append(extraAccs, acc)
 		return acc
 	}
 
@@ -327,7 +332,11 @@ func (s *TraceStore) computeTimeseriesColumnarOnce(ctx context.Context, q Timese
 	}
 
 	scanOpts := plan.scanOptions(workers, s.opts.EnableEngineRLS)
+	var matchedTotal atomic.Int64
 	scanStats, err := col.ScanProjectedColumnsParallel(rlsCtx, colNames, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+		if explicitMaxScan > 0 && matchedTotal.Load() > int64(explicitMaxScan) {
+			return errColumnarCapExceeded
+		}
 		if batch == nil || batch.Rows == 0 {
 			return nil
 		}
@@ -374,6 +383,7 @@ func (s *TraceStore) computeTimeseriesColumnarOnce(ctx context.Context, q Timese
 			}
 		}
 
+		batchMatched := 0
 		for r := 0; r < rows; r++ {
 			if vis != nil && !vis[r] {
 				continue
@@ -388,6 +398,17 @@ func (s *TraceStore) computeTimeseriesColumnarOnce(ctx context.Context, q Timese
 			stepIdx := int((startNs - originNs) / step)
 			if stepIdx < 0 || stepIdx >= numSteps {
 				continue
+			}
+
+			acc.totalSpans++
+			if explicitMaxScan > 0 {
+				batchMatched++
+				if acc.totalSpans > explicitMaxScan || batchMatched >= 64 {
+					if matchedTotal.Add(int64(batchMatched)) > int64(explicitMaxScan) {
+						return errColumnarCapExceeded
+					}
+					batchMatched = 0
+				}
 			}
 
 			var cells []tsBucketCell
@@ -441,10 +462,15 @@ func (s *TraceStore) computeTimeseriesColumnarOnce(ctx context.Context, q Timese
 				cell.sketch.Add(dur)
 			}
 		}
+		if explicitMaxScan > 0 && batchMatched > 0 {
+			if matchedTotal.Add(int64(batchMatched)) > int64(explicitMaxScan) {
+				return errColumnarCapExceeded
+			}
+		}
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+		if errors.Is(err, errColumnarCapExceeded) || errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 			return res, true, nil
 		}
 		return res, false, err
@@ -453,9 +479,25 @@ func (s *TraceStore) computeTimeseriesColumnarOnce(ctx context.Context, q Timese
 		(*hook)(scanStats)
 	}
 
+	allAccs := workerAccs
+	if len(extraAccs) > 0 {
+		allAccs = append(allAccs, extraAccs...)
+	}
+	if explicitMaxScan > 0 {
+		totalMatched := 0
+		for _, acc := range allAccs {
+			if acc != nil {
+				totalMatched += acc.totalSpans
+			}
+		}
+		if totalMatched > explicitMaxScan {
+			return res, true, nil
+		}
+	}
+
 	if !grouped {
 		merged := make([]tsBucketCell, numSteps)
-		for _, acc := range workerAccs {
+		for _, acc := range allAccs {
 			if acc == nil || acc.single == nil {
 				continue
 			}
@@ -469,7 +511,7 @@ func (s *TraceStore) computeTimeseriesColumnarOnce(ctx context.Context, q Timese
 		return res, false, nil
 	}
 
-	res.Series = mergeGroupedTimeseriesWorkers(workerAccs, q.TopBy, firstStep, step, numSteps)
+	res.Series = mergeGroupedTimeseriesWorkers(allAccs, q.TopBy, firstStep, step, numSteps)
 	return res, false, nil
 }
 
@@ -617,7 +659,11 @@ func (s *TraceStore) computeTimeseriesRowScan(ctx context.Context, q TimeseriesQ
 	}
 
 	acc := newColumnarTimeseriesWorkerAcc(q.GroupBy != "", numSteps)
-	var oldestNs int64
+	var (
+		coverage scanCoverage
+		oldestNs int64
+	)
+	f.coverage = &coverage
 	_, _, truncated, err := s.scanFilteredSpansWithStatsStoppable(ctx, f, func(rec *SpanRecord, _ bool) bool {
 		if rec.StartNs < f.sinceNs || rec.StartNs > f.untilNs {
 			return true
@@ -658,8 +704,15 @@ func (s *TraceStore) computeTimeseriesRowScan(ctx context.Context, q TimeseriesQ
 	}
 
 	coveredFrom := f.sinceNs
-	if truncated && oldestNs > coveredFrom {
-		coveredFrom = oldestNs
+	if truncated {
+		if oldestNs > coveredFrom {
+			coveredFrom = oldestNs
+		} else if oldestNs == 0 && coverage.lastNs > 0 {
+			if resume := coverage.resumeNs(f.untilNs); resume > coveredFrom {
+				coveredFrom = resume
+			}
+		}
+		coveredFrom = min(coveredFrom, f.untilNs)
 	}
 	res.Complete = !truncated
 	res.CoveredFrom = formatNs(coveredFrom)

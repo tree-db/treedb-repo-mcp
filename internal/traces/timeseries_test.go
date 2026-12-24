@@ -443,6 +443,91 @@ func TestComputeTimeseries_NativeColumnarParity(t *testing.T) {
 			t.Fatalf("ComputeTimeseries(%+v) err=%v, want ErrInvalidQuery", bad, err)
 		}
 	}
+
+	// 6. Explicit MaxScanSpans > 0 parity (columnar early-stop fallback + coverage when truncated with 0 matches).
+	t.Run("explicit_max_scan_spans_parity_and_coverage", func(t *testing.T) {
+		// 6a: Explicit cap below window count triggers columnar early-stop -> newest-first row_scan fallback.
+		for _, groupBy := range []string{"", "model"} {
+			qCap := TimeseriesQuery{
+				RollupQuery: RollupQuery{SinceNs: sinceNs, UntilNs: untilNs, MaxScanSpans: 25},
+				Step:        "hour",
+				GroupBy:     groupBy,
+			}
+			wantCap, err := rowStore.ComputeTimeseries(ctx, qCap)
+			if err != nil {
+				t.Fatalf("rowStore qCap(%q): %v", groupBy, err)
+			}
+			gotCap, err := colStore.ComputeTimeseries(ctx, qCap)
+			if err != nil {
+				t.Fatalf("colStore qCap(%q): %v", groupBy, err)
+			}
+			if wantCap.Complete || gotCap.Complete {
+				t.Fatalf("qCap(%q) expected Complete=false, got row=%v col=%v", groupBy, wantCap.Complete, gotCap.Complete)
+			}
+			if gotCap.CoveredFrom != wantCap.CoveredFrom || gotCap.CoveredTo != wantCap.CoveredTo {
+				t.Fatalf("qCap(%q) covered mismatch: got=(%s..%s) want=(%s..%s)",
+					groupBy, gotCap.CoveredFrom, gotCap.CoveredTo, wantCap.CoveredFrom, wantCap.CoveredTo)
+			}
+			sumGot, _ := addPoints(gotCap)
+			if sumGot.TotalSpans != 25 {
+				t.Fatalf("qCap(%q) TotalSpans=%d, want 25", groupBy, sumGot.TotalSpans)
+			}
+			assertTimeseriesParity(t, "explicit_max_scan_"+groupBy, gotCap, wantCap)
+		}
+
+		// 6b: Explicit cap above window count stays on native columnar and returns Complete=true.
+		qAbove := TimeseriesQuery{
+			RollupQuery: RollupQuery{SinceNs: sinceNs, UntilNs: untilNs, MaxScanSpans: 500},
+			Step:        "day",
+			GroupBy:     "repo",
+		}
+		wantAbove, err := rowStore.ComputeTimeseries(ctx, qAbove)
+		if err != nil {
+			t.Fatalf("rowStore qAbove: %v", err)
+		}
+		gotAbove, err := colStore.ComputeTimeseries(ctx, qAbove)
+		if err != nil {
+			t.Fatalf("colStore qAbove: %v", err)
+		}
+		if !gotAbove.Complete {
+			t.Fatalf("qAbove expected Complete=true, got false")
+		}
+		assertTimeseriesParity(t, "explicit_max_scan_above_window", gotAbove, wantAbove)
+
+		// 6c: Row-scan budget exhaustion with 0 matches (truncated && oldestNs == 0)
+		// must advance CoveredFrom via f.coverage rather than returning stale f.sinceNs.
+		qNoMatch := TimeseriesQuery{
+			RollupQuery: RollupQuery{
+				SinceNs:      sinceNs,
+				UntilNs:      untilNs,
+				Client:       "nonexistent-client",
+				MaxScanSpans: 10, // inspection cap = max(5*10, 50) = 50 < 240 spans
+			},
+			Step: "hour",
+		}
+		gotTruncZero, err := rowStore.ComputeTimeseries(ctx, qNoMatch)
+		if err != nil {
+			t.Fatalf("rowStore qNoMatch: %v", err)
+		}
+		if gotTruncZero.Complete {
+			t.Fatalf("expected truncated=true (Complete=false) when 5*MaxScanSpans budget exhausted with 0 matches")
+		}
+		if gotTruncZero.CoveredFrom == formatNs(sinceNs) {
+			t.Fatalf("expected CoveredFrom to advance via f.coverage beyond sinceNs (%s), got %s",
+				formatNs(sinceNs), gotTruncZero.CoveredFrom)
+		}
+		covFromTime, err := time.Parse(time.RFC3339Nano, gotTruncZero.CoveredFrom)
+		if err != nil {
+			t.Fatalf("parse CoveredFrom %q: %v", gotTruncZero.CoveredFrom, err)
+		}
+		if !covFromTime.After(time.Unix(0, sinceNs)) || covFromTime.After(time.Unix(0, untilNs)) {
+			t.Fatalf("CoveredFrom=%s outside (since=%s, until=%s]",
+				gotTruncZero.CoveredFrom, formatNs(sinceNs), formatNs(untilNs))
+		}
+		if sumZero, _ := addPoints(gotTruncZero); sumZero.TotalSpans != 0 {
+			t.Fatalf("expected 0 matched spans, got %d", sumZero.TotalSpans)
+		}
+	})
 }
 
 func mustComputeTimeseries(t *testing.T, ts *TraceStore, ctx context.Context, q TimeseriesQuery) Timeseries {

@@ -1176,27 +1176,30 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 	}
 
 	workers := columnarWorkers()
-	var accMu sync.Mutex
+	var (
+		accMu     sync.Mutex
+		extraAccs []*columnarRollupWorkerAcc
+	)
 	workerAccs := make([]*columnarRollupWorkerAcc, workers)
+	newWorkerAcc := func() *columnarRollupWorkerAcc {
+		return &columnarRollupWorkerAcc{
+			errGroups: make(map[uint64]*errorGroupAcc, 16),
+			errTypes:  make(map[string]string, 8),
+		}
+	}
 	getWorkerAcc := func(workerID int) *columnarRollupWorkerAcc {
-		if workerID >= 0 && workerID < len(workerAccs) {
+		if workerID >= 0 && workerID < workers {
 			if acc := workerAccs[workerID]; acc != nil {
 				return acc
 			}
-			acc := &columnarRollupWorkerAcc{
-				errGroups: make(map[uint64]*errorGroupAcc, 16),
-				errTypes:  make(map[string]string, 8),
-			}
+			acc := newWorkerAcc()
 			workerAccs[workerID] = acc
 			return acc
 		}
 		accMu.Lock()
 		defer accMu.Unlock()
-		acc := &columnarRollupWorkerAcc{
-			errGroups: make(map[uint64]*errorGroupAcc, 16),
-			errTypes:  make(map[string]string, 8),
-		}
-		workerAccs = append(workerAccs, acc)
+		acc := newWorkerAcc()
+		extraAccs = append(extraAccs, acc)
 		return acc
 	}
 
@@ -1347,13 +1350,17 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 	}
 
 	// Merge worker-local accumulators.
+	allAccs := workerAccs
+	if len(extraAccs) > 0 {
+		allAccs = append(allAccs, extraAccs...)
+	}
 	var (
 		mergedTraces   compactHashSet
 		mergedSketch   latencySketch
 		byGroup        map[uint64]*errorGroupAcc
 		legacyErrSpans []errorSpan
 	)
-	for _, acc := range workerAccs {
+	for _, acc := range allAccs {
 		if acc == nil {
 			continue
 		}
@@ -1375,7 +1382,7 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 		return res, true, nil
 	}
 
-	for _, acc := range workerAccs {
+	for _, acc := range allAccs {
 		if acc == nil {
 			continue
 		}
