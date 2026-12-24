@@ -55,8 +55,11 @@ resolve_bin() {
     return
   fi
   if [ -f "./cmd/treedb-repo-mcp/main.go" ] && command -v go >/dev/null 2>&1; then
+    # Keep the Unix-socket CLI/MCP walkthrough strictly offline and independent
+    # of npm/network: the demo never serves /dashboard, and `make build` builds
+    # web/dashboard when the web UI is desired.
     built="${WORK}/treedb-repo-mcp"
-    go build -o "$built" ./cmd/treedb-repo-mcp
+    GOWORK=off go build -o "$built" ./cmd/treedb-repo-mcp
     printf '%s' "$built"
     return
   fi

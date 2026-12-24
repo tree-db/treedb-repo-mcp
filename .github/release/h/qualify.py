@@ -258,12 +258,27 @@ def persistent_search(work, env, out):
         require(results["before"] == results["after"], "search results changed across daemon restart")
 
 
+def build_dashboard(work, env, log_dir=None):
+    ci_log = (log_dir / "dashboard-ci.log") if log_dir is not None else None
+    build_log = (log_dir / "dashboard-build.log") if log_dir is not None else None
+    command(["npm", "--prefix", "web/dashboard", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+            work, env, 300, ci_log)
+    command(["npm", "--prefix", "web/dashboard", "run", "build"],
+            work, env, 300, build_log)
+    dist_index = work / "internal" / "dashboard" / "dist" / "index.html"
+    require(dist_index.is_file() and dist_index.stat().st_size > 0,
+            "dashboard build did not produce non-empty internal/dashboard/dist/index.html")
+    require(not git(work, "status", "--porcelain", "--", "internal/dashboard/dist"),
+            "dashboard build left tracked git changes under internal/dashboard/dist")
+
+
 def engine_suite(args, request):
     out = args.out
     out.mkdir()
     tests = {}
     try:
         with module_checkout(args.source, args.engine, request, args.mode) as (work, env):
+            build_dashboard(work, env, out)
             command(["python3", "-B", "-m", "unittest", "discover", "-s",
                      "cmd/treedb-repo-mcp/codexbridge"], work, env, 120, out / "bridge.log")
             command(["go", "vet", "./..."], work, env, 720, out / "vet.log")
@@ -287,6 +302,7 @@ def run_identity():
 
 
 def write_archive(work, env, out, version, target):
+    build_dashboard(work, env)
     os_name, arch = target.split("-")
     archive = out / name(version, target)
     with tempfile.TemporaryDirectory(prefix="mcp-build-") as temp:

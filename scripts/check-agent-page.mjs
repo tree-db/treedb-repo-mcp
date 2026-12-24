@@ -6,7 +6,7 @@ import { extname } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const dir = 'internal/dashboard/';
-const html = readFileSync(dir + 'app/built/index.html', 'utf8')
+const html = readFileSync(dir + 'dist/index.html', 'utf8')
   .replace('<!--brand-->', readFileSync(dir + 'site/brand.html', 'utf8'));
 
 const MIME = {
@@ -124,7 +124,11 @@ function makeFixtureHandlers(mode = 'multi-repo') {
     if (url.pathname === '/dashboard/outcomes.mjs') {
       return route.fulfill({ path: dir + 'outcomes.mjs', contentType: MIME['.mjs'] });
     }
-    if (url.pathname.startsWith('/dashboard/app/') || url.pathname.startsWith('/dashboard/site/')) {
+    if (
+      url.pathname.startsWith('/dashboard/dist/') ||
+      url.pathname.startsWith('/dashboard/app/') ||
+      url.pathname.startsWith('/dashboard/site/')
+    ) {
       const rel = url.pathname.slice('/dashboard/'.length);
       return route.fulfill({ path: dir + rel, contentType: MIME[extname(rel)] || 'application/octet-stream' });
     }

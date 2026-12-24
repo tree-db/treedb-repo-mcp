@@ -4,13 +4,13 @@ Single-stack React 19 + TypeScript + Vite SPA for the TreeDB dashboard (`src/mai
 
 ```
 npm ci --ignore-scripts
-npm run build   # check types and emit internal/dashboard/app/built
+npm run build   # check types and emit gitignored internal/dashboard/dist
 npm run watch   # rebuild on change
 npm test        # run the unified Vitest suite (shell, a11y, rules, and all 10 pages)
-npm run check   # build, test, and verify internal/dashboard/app/built matches git
+npm run check   # typecheck, build, and run tests
 ```
 
-**The build is currently checked in** (tracked in `internal/dashboard/app/built`). Run `npm run build` and commit `internal/dashboard/app/built` with changes here until untracked in #934.
+**Compiled bundles are not committed to git.** `internal/dashboard/dist/*` is gitignored (only `.gitkeep` is tracked). Run `make dashboard` (or `npm --prefix web/dashboard run build`) before `go build` or `go test ./internal/dashboard/...`; `make build` runs the Vite build automatically. Bare `go build ./cmd/treedb-repo-mcp` without built assets still compiles cleanly and returns `503 Service Unavailable` with a build hint on `/dashboard`.
 
 ## Architecture
 

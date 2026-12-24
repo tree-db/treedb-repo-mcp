@@ -7,15 +7,16 @@ import (
 )
 
 func TestAgentLanding(t *testing.T) {
+	requireBuiltDashboardAssets(t)
 	h := NewStandalone(nil, nil)
 	for path, marker := range map[string]string{
 		"/dashboard":                          `id="root"`,
 		"/dashboard/":                         "TreeDB.ai home",
-		"/dashboard?repo=org/project":         "/dashboard/app/built/index.js",
-		"/dashboard/?window=7d":               "/dashboard/app/built/index.css",
+		"/dashboard?repo=org/project":         "/dashboard/dist/index.js",
+		"/dashboard/?window=7d":               "/dashboard/dist/index.css",
 		"/dashboard/operations":               `id="root"`,
-		"/dashboard/app/built/shared.js":      "/api/agents?",
-		"/dashboard/app/built/agents.js":      "active_total_count",
+		"/dashboard/dist/shared.js":           "/api/agents?",
+		"/dashboard/dist/agents.js":           "active_total_count",
 		"/dashboard/outcomes.mjs":             "export",
 		"/dashboard/site/site.css":            ".topbar",
 		"/dashboard/site/theme.css":           "--accent-ink",

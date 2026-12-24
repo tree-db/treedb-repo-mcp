@@ -134,6 +134,7 @@ jobs:
                 ;;
               scripts/sync-agent-site.mjs|web/dashboard/*)
                 dashboard=true
+                go_mcpserver=true
                 ;;
               docs/*|*.md)
                 ;;
@@ -180,6 +181,19 @@ jobs:
         with:
           go-version: "1.26.3"
           cache: true
+      - name: Setup Node.js for dashboard SPA build
+        if: matrix.shard == 'mcpserver'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/dashboard/package-lock.json
+      - name: Build dashboard SPA assets
+        if: matrix.shard == 'mcpserver'
+        run: |
+          npm --prefix web/dashboard ci --ignore-scripts --no-audit --no-fund
+          npm --prefix web/dashboard run build
+          test -s internal/dashboard/dist/index.html
       - name: Test Codex bridge lifecycle
         if: matrix.shard == 'rest'
         run: python3 -B -m unittest discover -s cmd/treedb-repo-mcp/codexbridge
@@ -318,8 +332,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/dashboard/package-lock.json
       - run: node scripts/sync-agent-site.mjs --check design-source
-      # The React pages: types, tests, and that the checked-in build is that of the source.
-      - run: npm ci --ignore-scripts --no-audit --no-fund && npm run check
-        working-directory: web/dashboard
+      # The React SPA: types, build (into gitignored internal/dashboard/dist), and tests.
+      - run: |
+          npm --prefix web/dashboard ci --ignore-scripts --no-audit --no-fund
+          npm --prefix web/dashboard run check
+          test -s internal/dashboard/dist/index.html
+          test -z "$(git status --porcelain -- internal/dashboard/dist)"
       - run: node --test internal/dashboard/outcomes.test.mjs internal/dashboard/app/core/core.test.mjs

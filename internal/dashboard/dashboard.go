@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -95,6 +96,7 @@ type Handler struct {
 	overviewCache overviewSWRStore
 	tracesCache   tracesListCache
 	webAppMux     atomic.Pointer[http.ServeMux]
+	dashboardFS   fs.FS // nil defaults to embedded appFiles; overridden in tests
 
 	alerts *alerts.Manager // nil without an [alerts] section
 }
@@ -688,11 +690,15 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/dashboard/site/") {
-		serveSiteFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/site/"))
+		h.serveSiteFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/site/"))
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/dashboard/dist/") {
+		h.serveDistFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/dist/"))
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/dashboard/app/") {
-		serveAppFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/app/"))
+		h.serveAppFile(w, r, strings.TrimPrefix(r.URL.Path, "/dashboard/app/"))
 		return
 	}
 	switch r.URL.Path {
@@ -701,12 +707,33 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		page, ok := h.unifiedAppHTML()
+		if !ok {
+			serveUnbuiltDashboard(w)
+			return
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(unifiedAppPage)
+		_, _ = w.Write(page)
 	case "/dashboard/traces":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if _, ok := h.unifiedAppHTML(); !ok {
+			serveUnbuiltDashboard(w)
+			return
+		}
 		redirectToView(w, r, "telemetry", "traces")
 	case "/dashboard/agents":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if _, ok := h.unifiedAppHTML(); !ok {
+			serveUnbuiltDashboard(w)
+			return
+		}
 		// Agents has two tabs of its own. A subview of another section is dropped.
 		subview := r.URL.Query().Get("subview")
 		if subview != "live" && subview != "checkpoints" {
