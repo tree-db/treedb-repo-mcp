@@ -36,6 +36,22 @@ func TestSelectSoftBudgetCompactionIndexes_WarnThresholdFallback(t *testing.T) {
 	if !slices.Equal(gotMixed, []int{1}) {
 		t.Fatalf("expected only insert-only candidate [1] (saves 9 -> 91 <= 96), got %v", gotMixed)
 	}
+
+	// Preflight soft-budget mutation eligibility must mirror the selector:
+	// 1..7 mutation parts are skipped at ordinary soft-budget pressure (<=96)
+	// and admitted only when DB-wide segments exceed the warning budget (>96).
+	if softBudgetMutationEligible(1, 90, true) {
+		t.Fatalf("expected preflight to reject mut=1 at dbSegs=90 (<=96)")
+	}
+	if !softBudgetMutationEligible(1, 97, true) {
+		t.Fatalf("expected preflight to admit mut=1 at dbSegs=97 (>96)")
+	}
+	if !softBudgetMutationEligible(0, 90, true) {
+		t.Fatalf("expected preflight to admit insert-only mut=0 at dbSegs=90 (>80)")
+	}
+	if !softBudgetMutationEligible(8, 90, true) {
+		t.Fatalf("expected preflight to admit mut=8 at dbSegs=90 (>80)")
+	}
 }
 
 func TestShouldForceVectorRebuildAfterCompact_InsertOnlyPreservesPolicy(t *testing.T) {

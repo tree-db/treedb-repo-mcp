@@ -2405,7 +2405,8 @@ func (s *Store) collectionNeedsColumnHygieneAtSnapshot(ctx context.Context, col 
 		possiblePerCol := mutationPartsBefore >= DefaultTypedStorageCompactThreshold ||
 			partUB >= DefaultTypedStorageCompactThreshold
 		possibleSoft := (!dbSegsOK || dbSegs > DefaultColumnAssetSegmentsSoftBudget) &&
-			partUB >= minPartsForSoftSegmentBudgetCompaction
+			partUB >= minPartsForSoftSegmentBudgetCompaction &&
+			softBudgetMutationEligible(int(min(mutationPartsBefore, uint64(minPartsForSoftSegmentBudgetCompaction))), dbSegs, dbSegsOK)
 		if possiblePerCol || possibleSoft {
 			if _, definitelyEmpty := CollectionLiveDocsForVectorPolicy(col); !definitelyEmpty {
 				plan, planErr := col.CompactStoragePlan(ctx, CompactStoragePlanOptionsForHygiene(HygieneMetadataOnlyThresholdBytes))
@@ -2417,7 +2418,8 @@ func (s *Store) collectionNeedsColumnHygieneAtSnapshot(ctx context.Context, col 
 						return true
 					}
 					if (!dbSegsOK || dbSegs > DefaultColumnAssetSegmentsSoftBudget) &&
-						ts.LivePartsBefore >= minPartsForSoftSegmentBudgetCompaction {
+						ts.LivePartsBefore >= minPartsForSoftSegmentBudgetCompaction &&
+						softBudgetMutationEligible(ts.MutationPartsBefore, dbSegs, dbSegsOK) {
 						return true
 					}
 				}
@@ -3308,6 +3310,13 @@ type softBudgetCompactionCandidate struct {
 	liveParts     int
 	mutationParts int
 	totalBytes    int64
+}
+
+func softBudgetMutationEligible(mutationParts int, dbSegs int, dbSegsOK bool) bool {
+	if mutationParts == 0 || mutationParts >= minPartsForSoftSegmentBudgetCompaction {
+		return true
+	}
+	return dbSegsOK && dbSegs > DefaultColumnAssetSegmentsWarnBudget
 }
 
 // selectSoftBudgetCompactionIndexes chooses collections to compact under
