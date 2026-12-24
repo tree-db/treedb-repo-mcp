@@ -66,7 +66,6 @@ var reachTransientGraphBudget int64 = 192 << 20
 var (
 	nativeCGMetaDocID      = []byte{'m', nativeCGSep, 'r', 'e', 'a', 'd', 'y'}
 	nativeCGReachMetaDocID = []byte{'m', nativeCGSep, 'r', 'e', 'a', 'c', 'h'}
-	nativeCGFwdUnsafeDocID = []byte{'m', nativeCGSep, 'f', 'w', 'd', '_', 'u', 'n', 's', 'a', 'f', 'e'}
 )
 
 // NativeCodeGraphEdge is a compact, zero-JSON AST call-graph edge stored
@@ -595,11 +594,16 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 			if callerLower == "" || calleeLower == "" {
 				continue
 			}
+			// Both reach builders treat file-scope and test callers as terminal
+			// (never expanded past hop 1), so only traversable non-file/non-test
+			// callers need their forward key to match the normalized effective
+			// caller bare name.
+			isTerminalCaller := e.CallerKind == "file" || e.IsTest
 			effectiveCaller := e.CallerQualifiedName
 			if effectiveCaller == "" {
 				effectiveCaller = e.CallerName
 			}
-			if callerLower != strings.ToLower(nativeBareSymbolName(effectiveCaller)) ||
+			if (!isTerminalCaller && callerLower != strings.ToLower(nativeBareSymbolName(effectiveCaller))) ||
 				calleeLower != strings.ToLower(nativeBareSymbolName(e.CalleeName)) {
 				hasBareNameMismatch = true
 			}
@@ -770,16 +774,6 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 	// configured cap and accumulate only the dirty callee seeds so small
 	// incremental commits can update the affected 2-hop forward cone in-place
 	// instead of deleting and rebuilding the entire repo's reach index.
-	if hasBareNameMismatch {
-		// Persist a marker so future rebuilds (including after reopen) know the
-		// stored forward adjacency table may contain caller keys that do not
-		// match normalized effective caller bare names.
-		unsafeDoc := wrapBSONBinary([]byte{nativeCGVersion})
-		if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs([][]byte{nativeCGFwdUnsafeDocID}, [][]byte{unsafeDoc}); err != nil && !errors.Is(err, collections.ErrDocumentExists) {
-			return fmt.Errorf("persist native forward-key unsafe marker: %w", err)
-		}
-	}
-
 	if metaDoc, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
 		return fmt.Errorf("check native reach readiness marker: %w", err)
 	} else if found {
@@ -1950,6 +1944,32 @@ func (h *boundedCallerTopK) sortedEdges() []NativeCodeGraphEdge {
 	return out
 }
 
+type reachScanBudget struct {
+	ctx      context.Context
+	scanned  int
+	max      int
+	overflow bool
+	ctxErr   error
+}
+
+func (b *reachScanBudget) charge() bool {
+	if b == nil {
+		return true
+	}
+	b.scanned++
+	if b.max > 0 && b.scanned > b.max {
+		b.overflow = true
+		return false
+	}
+	if b.ctx != nil && (b.scanned == 1 || b.scanned&63 == 0) {
+		if err := b.ctx.Err(); err != nil {
+			b.ctxErr = err
+			return false
+		}
+	}
+	return true
+}
+
 // scanSortedCallersLocked streams incoming reverse adjacency edges for
 // calleeLower directly from TreeDB and selects at most remainingCap+1 distinct
 // fresh callers in the exact deterministic order expected by
@@ -1963,6 +1983,7 @@ func (s *Store) scanSortedCallersLocked(
 	seenCaller map[string]struct{},
 	remainingCap int,
 	cache *reachEdgeCache,
+	budget *reachScanBudget,
 ) ([]NativeCodeGraphEdge, error) {
 	if targetSym == "" {
 		targetSym = calleeLower
@@ -1975,6 +1996,9 @@ func (s *Store) scanSortedCallersLocked(
 	view := &NativeGraphView{col: s.CodeGraphAdj}
 	var seq uint64
 	collect := func(e NativeCodeGraphEdge) bool {
+		if !budget.charge() {
+			return false
+		}
 		cq := e.CallerQualifiedName
 		if cq == "" {
 			cq = e.CallerName
@@ -2046,6 +2070,9 @@ func (s *Store) scanSortedCallersLocked(
 	if err := scanPartition('0'); err != nil {
 		return nil, err
 	}
+	if budget != nil && (budget.overflow || budget.ctxErr != nil) {
+		return nil, nil
+	}
 	// Non-test callers always sort strictly before test callers. If fresh
 	// non-test callers alone already fill keepLimit (remainingCap+1),
 	// partition '1' can never contribute an entry before truncation triggers.
@@ -2053,6 +2080,9 @@ func (s *Store) scanSortedCallersLocked(
 		if err := scanPartition('1'); err != nil {
 			return nil, err
 		}
+	}
+	if budget != nil && (budget.overflow || budget.ctxErr != nil) {
+		return nil, nil
 	}
 	if remainingCap <= 0 {
 		if len(top.items) == 0 {
@@ -2066,7 +2096,7 @@ func (s *Store) scanSortedCallersLocked(
 // computeSeedReachLocked computes the bounded depth-1/2/3 incoming reachability
 // record for seedLower directly from TreeDB reverse adjacency prefix scans.
 // Caller must hold s.codeGraphMu (RLock or Lock).
-func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int, cache *reachEdgeCache) (NativeReachRecord, error) {
+func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int, cache *reachEdgeCache, budget *reachScanBudget) (NativeReachRecord, error) {
 	visitedSym := map[string]struct{}{seedLower: {}}
 	seenCaller := make(map[string]struct{}, 16)
 	frontier := []string{seedLower}
@@ -2077,10 +2107,16 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 	for hop := 1; hop <= 3 && len(frontier) > 0; hop++ {
 		var nextFrontier []string
 		for _, cur := range frontier {
+			if budget != nil && (budget.overflow || budget.ctxErr != nil) {
+				return rec, nil
+			}
 			curBareLower := strings.ToLower(nativeBareSymbolName(cur))
-			edges, err := s.scanSortedCallersLocked(curBareLower, cur, seedLower, seenCaller, maxEntriesPerSymbol-totalEntries, cache)
+			edges, err := s.scanSortedCallersLocked(curBareLower, cur, seedLower, seenCaller, maxEntriesPerSymbol-totalEntries, cache, budget)
 			if err != nil {
 				return rec, err
+			}
+			if budget != nil && (budget.overflow || budget.ctxErr != nil) {
+				return rec, nil
 			}
 			for _, ed := range edges {
 				callerQual := ed.CallerQualifiedName
@@ -2408,7 +2444,7 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 					buildErr = err
 					break
 				}
-				rec, err := s.computeSeedReachLocked(seedLower, maxEntriesPerSymbol, edgeCache)
+				rec, err := s.computeSeedReachLocked(seedLower, maxEntriesPerSymbol, edgeCache, nil)
 				if err != nil {
 					buildErr = err
 					break
@@ -2453,6 +2489,23 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 		}
 	}
 
+	incrementalSafe := arenaIncrementalSafe
+	if incrementalSafe {
+		fwdSafe, fwdErr := s.verifyStoredForwardKeysIncrementalSafe(ctx, startGen)
+		if errors.Is(fwdErr, errReachBuildAborted) {
+			return NativeReachStats{}, nil
+		}
+		if fwdErr != nil {
+			if errors.Is(fwdErr, context.Canceled) || errors.Is(fwdErr, context.DeadlineExceeded) {
+				return stats, fwdErr
+			}
+			// Fail safe without failing the full rebuild on transient verify error.
+			incrementalSafe = false
+		} else {
+			incrementalSafe = fwdSafe
+		}
+	}
+
 	// Step 4: Publish readiness marker atomically; abort if edges mutated concurrently
 	// or if ctx was canceled while waiting for the write lock.
 	s.codeGraphMu.Lock()
@@ -2463,13 +2516,6 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 	if s.nativeReachGen.Load() != startGen {
 		return NativeReachStats{}, nil
 	}
-	incrementalSafe := arenaIncrementalSafe
-	if incrementalSafe {
-		_, unsafeFound, unsafeErr := getIntoWithRetry(s.CodeGraphAdj, nativeCGFwdUnsafeDocID)
-		if unsafeErr != nil || unsafeFound {
-			incrementalSafe = false
-		}
-	}
 	metaPayload := encodeNativeReachMetaPayload(maxEntriesPerSymbol, incrementalSafe)
 	metaDoc := wrapBSONBinary(metaPayload)
 	if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs([][]byte{nativeCGReachMetaDocID}, [][]byte{metaDoc}); err != nil {
@@ -2477,6 +2523,108 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 	}
 	s.resetReachDirtyTrackingLocked()
 	return stats, nil
+}
+
+// verifyStoredForwardKeysIncrementalSafe scans stored `f\x1f<callerEsc>\x1f...`
+// records in bounded pages (releasing codeGraphMu.RLock between pages) and
+// verifies that every traversable (non-file, non-test) forward edge is stored
+// under the exact bare lowercase key that incremental forward traversal will
+// query. Stops immediately on the first mismatch.
+func (s *Store) verifyStoredForwardKeysIncrementalSafe(ctx context.Context, startGen uint64) (bool, error) {
+	const pageLimit = 4096
+	fwdPrefix := []byte{'f', nativeCGSep}
+	cursor := []byte{'f', nativeCGSepPrev}
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		s.codeGraphMu.RLock()
+		if s.nativeReachGen.Load() != startGen {
+			s.codeGraphMu.RUnlock()
+			return false, errReachBuildAborted
+		}
+		var (
+			mismatch  bool
+			ctxErr    error
+			count     int
+			lastID    []byte
+			doneRange bool
+		)
+		for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
+			mismatch = false
+			ctxErr = nil
+			count = 0
+			lastID = nil
+			doneRange = false
+			yielded := false
+			_, scanErr := s.CodeGraphAdj.ScanBorrowedDocumentsAfterFunc(cursor, pageLimit, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+				if !bytes.HasPrefix(rec.ID, fwdPrefix) {
+					doneRange = true
+					return false, nil
+				}
+				yielded = true
+				count++
+				if count&63 == 0 {
+					if cErr := ctx.Err(); cErr != nil {
+						ctxErr = cErr
+						return false, nil
+					}
+				}
+				lastID = append(lastID[:0], rec.ID...)
+				rest := rec.ID[len(fwdPrefix):]
+				sepIdx := bytes.IndexByte(rest, nativeCGSep)
+				if sepIdx <= 0 {
+					mismatch = true
+					return false, nil
+				}
+				fwdKey := unescapeKeyToken(string(rest[:sepIdx]))
+				payload, uErr := unwrapBSONBinary(rec.Document)
+				if uErr != nil {
+					mismatch = true
+					return false, nil
+				}
+				_, decErr := decodeNativeEdgeGroup(payload, "", func(e NativeCodeGraphEdge) bool {
+					if e.CallerKind == "file" || e.IsTest {
+						return true
+					}
+					eff := e.CallerQualifiedName
+					if eff == "" {
+						eff = e.CallerName
+					}
+					if fwdKey != strings.ToLower(nativeBareSymbolName(eff)) {
+						mismatch = true
+						return false
+					}
+					return true
+				})
+				if decErr != nil {
+					mismatch = true
+					return false, nil
+				}
+				return !mismatch, nil
+			})
+			if scanErr != nil && !yielded && isTransientNativeScanErr(scanErr) && attempt+1 < maxNativeReadRetryAttempts {
+				time.Sleep(nativeReadRetryBackoff(attempt))
+				continue
+			}
+			if scanErr != nil {
+				s.codeGraphMu.RUnlock()
+				return false, scanErr
+			}
+			break
+		}
+		s.codeGraphMu.RUnlock()
+		if ctxErr != nil {
+			return false, ctxErr
+		}
+		if mismatch {
+			return false, nil
+		}
+		if doneRange || count < pageLimit || len(lastID) == 0 {
+			return true, nil
+		}
+		cursor = lastID
+	}
 }
 
 // tryIncrementalCodeGraphReachUpdate updates only the 2-hop forward cone of
@@ -2525,11 +2673,9 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 	}
 
 	view := &NativeGraphView{col: s.CodeGraphAdj}
+	budget := &reachScanBudget{ctx: ctx, max: reachIncrementalMaxScannedEdges}
 	overflowed := false
-	scannedEdges := 0
-	var scanCtxErr error
-	maxScannedEdges := reachIncrementalMaxScannedEdges
-	for hop := 0; hop < 2 && len(frontier) > 0 && !overflowed && scanCtxErr == nil; hop++ {
+	for hop := 0; hop < 2 && len(frontier) > 0 && !overflowed && !budget.overflow && budget.ctxErr == nil; hop++ {
 		nextFrontier := make([]string, 0, len(frontier)*2)
 		for _, caller := range frontier {
 			if err := ctx.Err(); err != nil {
@@ -2537,16 +2683,8 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 				return stats, false, err
 			}
 			err := view.ScanCallees(caller, nil, func(e NativeCodeGraphEdge) bool {
-				scannedEdges++
-				if maxScannedEdges > 0 && scannedEdges > maxScannedEdges {
-					overflowed = true
+				if !budget.charge() {
 					return false
-				}
-				if scannedEdges == 1 || scannedEdges&63 == 0 {
-					if cErr := ctx.Err(); cErr != nil {
-						scanCtxErr = cErr
-						return false
-					}
 				}
 				addTarget := func(target string) bool {
 					if target == "" {
@@ -2579,21 +2717,21 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 				}
 				return true
 			})
-			if scanCtxErr != nil {
+			if budget.ctxErr != nil {
 				s.codeGraphMu.RUnlock()
-				return stats, false, scanCtxErr
+				return stats, false, budget.ctxErr
 			}
 			if err != nil {
 				s.codeGraphMu.RUnlock()
 				return stats, false, fmt.Errorf("incremental reach forward scan: %w", err)
 			}
-			if overflowed {
+			if overflowed || budget.overflow {
 				break
 			}
 		}
 		frontier = nextFrontier
 	}
-	if overflowed {
+	if overflowed || budget.overflow {
 		s.codeGraphMu.RUnlock()
 		return NativeReachStats{}, false, nil
 	}
@@ -2615,7 +2753,15 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 			s.codeGraphMu.RUnlock()
 			return stats, false, err
 		}
-		rec, err := s.computeSeedReachLocked(seedLower, maxEntriesPerSymbol, edgeCache)
+		rec, err := s.computeSeedReachLocked(seedLower, maxEntriesPerSymbol, edgeCache, budget)
+		if budget.ctxErr != nil {
+			s.codeGraphMu.RUnlock()
+			return stats, false, budget.ctxErr
+		}
+		if budget.overflow {
+			s.codeGraphMu.RUnlock()
+			return NativeReachStats{}, false, nil
+		}
 		if err != nil {
 			s.codeGraphMu.RUnlock()
 			return stats, false, fmt.Errorf("incremental build native reach record %q: %w", seedLower, err)
@@ -3123,13 +3269,18 @@ func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCalle
 		pos = p
 
 		if !a.hasBareNameMismatch {
-			effCaller := cqB
-			if len(effCaller) == 0 {
-				effCaller = cnB
+			isTerminal := isTest == '1' || string(ckB) == "file"
+			if !isTerminal {
+				effCaller := cqB
+				if len(effCaller) == 0 {
+					effCaller = cnB
+				}
+				if !strings.EqualFold(nativeBareSymbolName(string(effCaller)), string(cnB)) ||
+					!strings.EqualFold(nativeBareSymbolName(string(cnB)), string(cnB)) {
+					a.hasBareNameMismatch = true
+				}
 			}
-			if !strings.EqualFold(nativeBareSymbolName(string(effCaller)), string(cnB)) ||
-				!strings.EqualFold(nativeBareSymbolName(string(cnB)), string(cnB)) ||
-				!strings.EqualFold(nativeBareSymbolName(string(enB)), a.strPool.str(curCallee.calleeStrID)) {
+			if !strings.EqualFold(nativeBareSymbolName(string(enB)), a.strPool.str(curCallee.calleeStrID)) {
 				a.hasBareNameMismatch = true
 			}
 		}

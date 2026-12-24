@@ -225,4 +225,147 @@ func TestNativeCodeGraph_IncrementalReachSafetyAndBudgets(t *testing.T) {
 			t.Fatalf("expected Incremental=false when scanned edge budget is exceeded, got %+v", stats)
 		}
 	})
+
+	t.Run("file_scope_callers_keep_incremental_enabled", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// File-scope callers (e.g. src/app.ts -> app.ts) are terminal in reach
+		// BFS and must NOT disable incremental rebuilds.
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:src/app.ts": {{
+				CallerName: "app.ts", CallerLower: "app.ts", CallerQualifiedName: "src/app.ts", CallerKind: "file",
+				CalleeName: "boot", CalleeLower: "boot", CalleeQualifiedName: "boot", Lang: "ts", Path: "src/app.ts", ParentID: "file:src/app.ts", Line: 1,
+			}},
+		}, nil, nil); err != nil {
+			t.Fatalf("seed file-scope edge: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReady(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:src/init.ts": {{
+				CallerName: "init", CallerLower: "init", CallerQualifiedName: "init", CallerKind: "func",
+				CalleeName: "boot", CalleeLower: "boot", CalleeQualifiedName: "boot", Lang: "ts", Path: "src/init.ts", ParentID: "file:src/init.ts", Line: 5,
+			}},
+		}, nil, nil); err != nil {
+			t.Fatalf("edit: %v", err)
+		}
+		stats, err := st.RebuildCodeGraphReachIndex()
+		if err != nil {
+			t.Fatalf("rebuild: %v", err)
+		}
+		if !stats.Incremental {
+			t.Fatalf("expected file-scope callers to keep Incremental=true, got %+v", stats)
+		}
+	})
+
+	t.Run("stored_forward_key_mismatch_verified_even_when_names_match", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// CallerName == CallerQualifiedName == "Middle", but stored forward key
+		// CallerLower == "alias". Full rebuild must inspect f\x1f keys and leave
+		// incrementalSafe=false so a later Root -> Middle edit updates Leaf!
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:alias.go": {{
+				CallerName: "Middle", CallerLower: "alias", CallerQualifiedName: "Middle", CallerKind: "func",
+				CalleeName: "Leaf", CalleeLower: "leaf", CalleeQualifiedName: "Leaf", Lang: "go", Path: "alias.go", ParentID: "file:alias.go", Line: 10,
+			}},
+		}, nil, nil); err != nil {
+			t.Fatalf("seed alias fwd key: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReady(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:root.go": {{
+				CallerName: "Root", CallerLower: "root", CallerQualifiedName: "Root", CallerKind: "func",
+				CalleeName: "Middle", CalleeLower: "middle", CalleeQualifiedName: "Middle", Lang: "go", Path: "root.go", ParentID: "file:root.go", Line: 20,
+			}},
+		}, nil, nil); err != nil {
+			t.Fatalf("add root->middle: %v", err)
+		}
+		stats, err := st.RebuildCodeGraphReachIndex()
+		if err != nil {
+			t.Fatalf("rebuild: %v", err)
+		}
+		if stats.Incremental {
+			t.Fatalf("expected Incremental=false when stored f\\x1f key != effective caller bare name, got %+v", stats)
+		}
+		view, err := st.AcquireNativeGraphSnapshot()
+		if err != nil {
+			t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+		}
+		rec, found, err := view.GetCodeGraphReach("leaf")
+		_ = view.Close()
+		if err != nil || !found || len(rec.D2) != 1 || rec.D2[0].CallerName != "Root" {
+			t.Fatalf("expected Leaf D2 to reflect Root: found=%v err=%v rec=%+v", found, err, rec)
+		}
+	})
+
+	t.Run("reverse_scan_budget_falls_back_to_full_rebuild", func(t *testing.T) {
+		prev := reachIncrementalMaxScannedEdges
+		reachIncrementalMaxScannedEdges = 3
+		defer func() { reachIncrementalMaxScannedEdges = prev }()
+
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// Hub has 6 incoming callers and 0 outgoing edges, so forward scan scans
+		// 0 edges while reverse computeSeedReachLocked scans 6 > 3 edges.
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:hub.go": {
+				{CallerName: "C1", CallerLower: "c1", CallerQualifiedName: "C1", CallerKind: "func", CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "Hub", Lang: "go", Path: "hub.go", ParentID: "file:hub.go", Line: 1},
+				{CallerName: "C2", CallerLower: "c2", CallerQualifiedName: "C2", CallerKind: "func", CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "Hub", Lang: "go", Path: "hub.go", ParentID: "file:hub.go", Line: 2},
+				{CallerName: "C3", CallerLower: "c3", CallerQualifiedName: "C3", CallerKind: "func", CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "Hub", Lang: "go", Path: "hub.go", ParentID: "file:hub.go", Line: 3},
+				{CallerName: "C4", CallerLower: "c4", CallerQualifiedName: "C4", CallerKind: "func", CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "Hub", Lang: "go", Path: "hub.go", ParentID: "file:hub.go", Line: 4},
+				{CallerName: "C5", CallerLower: "c5", CallerQualifiedName: "C5", CallerKind: "func", CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "Hub", Lang: "go", Path: "hub.go", ParentID: "file:hub.go", Line: 5},
+			},
+		}, nil, nil); err != nil {
+			t.Fatalf("seed hub: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReady(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:hub2.go": {{
+				CallerName: "C6", CallerLower: "c6", CallerQualifiedName: "C6", CallerKind: "func",
+				CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "Hub", Lang: "go", Path: "hub2.go", ParentID: "file:hub2.go", Line: 6,
+			}},
+		}, nil, nil); err != nil {
+			t.Fatalf("add C6->Hub: %v", err)
+		}
+		stats, err := st.RebuildCodeGraphReachIndex()
+		if err != nil {
+			t.Fatalf("rebuild: %v", err)
+		}
+		if stats.Incremental {
+			t.Fatalf("expected Incremental=false when reverse scan exceeds edge budget, got %+v", stats)
+		}
+	})
 }
