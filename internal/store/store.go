@@ -2874,7 +2874,13 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 			if it.definitelyEmpty || it.compactParts || !it.hasTSPlan {
 				continue
 			}
-			if it.ts.LivePartsBefore >= minPartsForSoftSegmentBudgetCompaction {
+			// Insert-only compaction (MutationPartsBefore == 0) merges parts cheaply
+			// without rewriting the collection or forcing a full vector rebuild, so
+			// require LivePartsBefore >= 8; when mutation parts are present, also
+			// require MutationPartsBefore >= 8 so a few mutations never trigger a
+			// full collection rewrite + HNSW rebuild under soft-budget pressure.
+			if it.ts.LivePartsBefore >= minPartsForSoftSegmentBudgetCompaction &&
+				(it.ts.MutationPartsBefore == 0 || it.ts.MutationPartsBefore >= minPartsForSoftSegmentBudgetCompaction) {
 				softIdx = append(softIdx, i)
 			}
 		}

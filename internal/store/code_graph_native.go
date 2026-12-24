@@ -2260,7 +2260,6 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 	fallbackReason := ""
 	if s.reachDirtyOverflow {
 		fallbackReason = "seeds_overflow"
-		s.reachDirtyOverflow = false
 	} else if !s.reachDirtyBaseValid {
 		fallbackReason = "base_invalid"
 	} else if s.reachDirtyCap != maxEntriesPerSymbol {

@@ -575,7 +575,11 @@ func searchTextWithBudgetRetry(col *collections.Collection, opts collections.Tex
 }
 
 func searchHybridWithRetry(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
-	const maxAttempts = 8
+	const (
+		maxAttempts     = 8
+		maxLateRetryDur = 150 * time.Millisecond
+	)
+	started := time.Now()
 	var (
 		resp collections.HybridSearchResponse
 		err  error
@@ -593,6 +597,12 @@ func searchHybridWithRetry(col *collections.Collection, opts collections.HybridS
 					return resp, mErr
 				}
 			}
+			return resp, err
+		}
+		// Keep up to maxAttempts for fast pre-candidate stale rejections, but cap
+		// retries once substantial work has elapsed so late stale-snapshot failures
+		// under sustained writes stay strictly latency-bounded.
+		if attempt >= 1 && time.Since(started) >= maxLateRetryDur {
 			return resp, err
 		}
 		if attempt >= 2 && attempt+1 < maxAttempts {

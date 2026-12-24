@@ -647,9 +647,12 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		}
 	}
 	if st.HasNativeCodeGraph() && !st.HasCodeGraphReachIndex() {
-		if _, err := st.RebuildCodeGraphReachIndexContext(ctx); err != nil {
+		rStats, err := st.RebuildCodeGraphReachIndexContext(ctx)
+		if err != nil {
 			return stats, fmt.Errorf("rebuild native code graph reach index: %w", err)
 		}
+		stats.ReachIncremental = rStats.Incremental
+		stats.ReachFallbackReason = rStats.FallbackReason
 	}
 	if useEmbeddings {
 		needsVectorRebuild := stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0
