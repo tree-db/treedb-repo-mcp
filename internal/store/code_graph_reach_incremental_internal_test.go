@@ -368,4 +368,62 @@ func TestNativeCodeGraph_IncrementalReachSafetyAndBudgets(t *testing.T) {
 			t.Fatalf("expected Incremental=false when reverse scan exceeds edge budget, got %+v", stats)
 		}
 	})
+
+	t.Run("final_sigma_reverse_key_mismatch_forces_full_rebuild", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// Preexisting edge middle -> Σ stored under final-sigma key "ς" while
+		// strings.ToLower("Σ") produces "σ". Exact normalization check must
+		// reject incremental certification so deleting A -> middle clears A from
+		// ς's depth-2 reach record via full rebuild.
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:greek.go": {
+				{
+					CallerName: "Middle", CallerLower: "middle", CallerQualifiedName: "Middle", CallerKind: "func",
+					CalleeName: "Σ", CalleeLower: "ς", CalleeQualifiedName: "Σ", Lang: "go", Path: "greek.go", ParentID: "file:greek.go", Line: 10,
+				},
+			},
+			"file:caller.go": {
+				{
+					CallerName: "A", CallerLower: "a", CallerQualifiedName: "A", CallerKind: "func",
+					CalleeName: "Middle", CalleeLower: "middle", CalleeQualifiedName: "Middle", Lang: "go", Path: "caller.go", ParentID: "file:caller.go", Line: 20,
+				},
+			},
+		}, nil, nil); err != nil {
+			t.Fatalf("seed greek: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReady(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+		}
+
+		// Delete A -> Middle.
+		if err := st.ReplaceFileCodeGraphEdgesBatch(nil, nil, []string{"file:caller.go"}); err != nil {
+			t.Fatalf("delete caller.go: %v", err)
+		}
+		stats, err := st.RebuildCodeGraphReachIndex()
+		if err != nil {
+			t.Fatalf("rebuild: %v", err)
+		}
+		if stats.Incremental {
+			t.Fatalf("expected Incremental=false for final-sigma reverse key mismatch, got %+v", stats)
+		}
+		view, err := st.AcquireNativeGraphSnapshot()
+		if err != nil {
+			t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+		}
+		rec, found, err := view.GetCodeGraphReach("ς")
+		_ = view.Close()
+		if err != nil || !found || len(rec.D2) != 0 {
+			t.Fatalf("expected ς D2 to be empty after deleting A -> Middle: found=%v err=%v rec=%+v", found, err, rec)
+		}
+	})
 }

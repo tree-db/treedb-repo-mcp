@@ -3275,12 +3275,13 @@ func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCalle
 				if len(effCaller) == 0 {
 					effCaller = cnB
 				}
-				if !strings.EqualFold(nativeBareSymbolName(string(effCaller)), string(cnB)) ||
-					!strings.EqualFold(nativeBareSymbolName(string(cnB)), string(cnB)) {
+				cnLower := strings.ToLower(string(cnB))
+				if strings.ToLower(nativeBareSymbolName(string(effCaller))) != cnLower ||
+					strings.ToLower(nativeBareSymbolName(string(cnB))) != cnLower {
 					a.hasBareNameMismatch = true
 				}
 			}
-			if !strings.EqualFold(nativeBareSymbolName(string(enB)), a.strPool.str(curCallee.calleeStrID)) {
+			if strings.ToLower(nativeBareSymbolName(string(enB))) != a.strPool.str(curCallee.calleeStrID) {
 				a.hasBareNameMismatch = true
 			}
 		}
