@@ -580,18 +580,62 @@ func searchHybridWithRetry(col *collections.Collection, opts collections.HybridS
 		maxLateRetryDur = 150 * time.Millisecond
 	)
 	started := time.Now()
+	retryDeadline := started.Add(maxLateRetryDur)
+	baseCtx := opts.Context
 	var (
-		resp collections.HybridSearchResponse
-		err  error
+		resp    collections.HybridSearchResponse
+		err     error
+		lastErr error
 	)
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if opts.Context != nil {
-			if ctxErr := opts.Context.Err(); ctxErr != nil {
+		if baseCtx != nil {
+			if ctxErr := baseCtx.Err(); ctxErr != nil {
 				return collections.HybridSearchResponse{}, ctxErr
 			}
 		}
-		resp, err = col.SearchHybrid(opts)
+		attemptOpts := opts
+		var cancel context.CancelFunc
+		if attempt > 0 {
+			remaining := time.Until(retryDeadline)
+			if remaining <= 0 {
+				return resp, lastErr
+			}
+			if attempt >= 2 {
+				delay := time.Duration(attempt-1) * 2 * time.Millisecond
+				if delay > remaining {
+					delay = remaining
+				}
+				timer := time.NewTimer(delay)
+				if baseCtx != nil {
+					select {
+					case <-baseCtx.Done():
+						timer.Stop()
+						return collections.HybridSearchResponse{}, baseCtx.Err()
+					case <-timer.C:
+					}
+				} else {
+					<-timer.C
+				}
+				if time.Until(retryDeadline) <= 0 {
+					return resp, lastErr
+				}
+			}
+			parent := baseCtx
+			if parent == nil {
+				parent = context.Background()
+			}
+			var retryCtx context.Context
+			retryCtx, cancel = context.WithDeadline(parent, retryDeadline)
+			attemptOpts.Context = retryCtx
+		}
+		resp, err = col.SearchHybrid(attemptOpts)
+		if cancel != nil {
+			cancel()
+		}
 		if err == nil || !errors.Is(err, collections.ErrHybridSearchStaleIndex) {
+			if err != nil && attempt > 0 && errors.Is(err, context.DeadlineExceeded) && (baseCtx == nil || baseCtx.Err() == nil) {
+				return resp, lastErr
+			}
 			if err == nil && opts.IncludeDocuments {
 				if mErr := doccodec.MaterializeHybridResults(col, resp.Results); mErr != nil {
 					return resp, mErr
@@ -599,26 +643,7 @@ func searchHybridWithRetry(col *collections.Collection, opts collections.HybridS
 			}
 			return resp, err
 		}
-		// Keep up to maxAttempts for fast pre-candidate stale rejections, but cap
-		// retries once substantial work has elapsed so late stale-snapshot failures
-		// under sustained writes stay strictly latency-bounded.
-		if attempt >= 1 && time.Since(started) >= maxLateRetryDur {
-			return resp, err
-		}
-		if attempt >= 2 && attempt+1 < maxAttempts {
-			delay := time.Duration(attempt-1) * 2 * time.Millisecond
-			if opts.Context != nil {
-				timer := time.NewTimer(delay)
-				select {
-				case <-opts.Context.Done():
-					timer.Stop()
-					return collections.HybridSearchResponse{}, opts.Context.Err()
-				case <-timer.C:
-				}
-			} else {
-				time.Sleep(delay)
-			}
-		}
+		lastErr = err
 	}
 	return resp, err
 }
