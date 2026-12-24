@@ -115,7 +115,10 @@ func decidePDFRead(prev RepoFileMeta, key, contentSHA string, stored pdfStored, 
 	}
 	final := rec.RetryAt == pdfNoRetry
 	sameContent := prev.SHA256 == contentSHA && prev.ChunkCount > 0
-	worse := read.readPages < stored.readPages
+	// With merged pages, a retry with matching content and settings only adds
+	// pages and is never worse than the stored read. Only a read with a
+	// different extractor or settings can legitimately read fewer pages.
+	worse := !stored.matches && read.readPages < stored.readPages
 
 	switch {
 	case read.noResult && final && !sameContent:
@@ -129,7 +132,7 @@ func decidePDFRead(prev RepoFileMeta, key, contentSHA string, stored pdfStored, 
 		rec.RetryDeferred = true
 		return pdfDefer, rec
 	case sameContent && stored.current && (worse || read.noResult),
-		sameContent && stored.matches && read.readPages == stored.readPages:
+		sameContent && stored.matches && read.readPages <= stored.readPages:
 		return pdfKeep, rec
 	default:
 		if sameContent && worse && final && read.retryable {
@@ -140,6 +143,12 @@ func decidePDFRead(prev RepoFileMeta, key, contentSHA string, stored pdfStored, 
 		rec.OCRFailedPages = read.failedPages
 		return pdfStore, rec
 	}
+}
+
+// mayHavePDFOCRPages reports whether prev could have per-page OCR text stored
+// in ColSyncState so complete files skip extra reads and deletes.
+func mayHavePDFOCRPages(prev RepoFileMeta) bool {
+	return prev.OCRFailedPages > 0 || prev.RetryDeferred || prev.RetryAt > 0
 }
 
 // copyPDFRetry moves the retry fields of rec into a newly built record.
