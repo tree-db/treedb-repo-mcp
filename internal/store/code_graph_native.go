@@ -43,6 +43,8 @@ const (
 	reachEdgeCacheMaxEntries      = 16384
 	reachEdgeCacheMaxEdgesPerPart = 2048
 	reachNoOpCheckMaxItems        = 2048
+	reachIncrementalMaxSeeds      = 256
+	reachIncrementalMaxAffected   = 1024
 )
 
 // reachTransientGraphBudget caps the transient pointer-free arena used during
@@ -564,6 +566,7 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 	var ownedSpans [][2]int
 	var ownedIDs [][]byte
 
+	hasBareNameMismatch := false
 	for parentID, edges := range updates {
 		if parentID == "" || len(edges) == 0 {
 			continue
@@ -580,6 +583,10 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 			}
 			if callerLower == "" || calleeLower == "" {
 				continue
+			}
+			if (e.CallerQualifiedName != "" && !strings.EqualFold(nativeBareSymbolName(e.CallerQualifiedName), callerLower)) ||
+				!strings.EqualFold(nativeBareSymbolName(e.CalleeName), calleeLower) {
+				hasBareNameMismatch = true
 			}
 			normEdges = append(normEdges, normEdge{
 				edge:        e,
@@ -744,13 +751,49 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 	// Invalidate precomputed reach index readiness BEFORE mutating adjacency
 	// records so an interrupted or failed sync leaves readers on live-BFS
 	// fallback and ensures the next sync rebuilds the reach index.
-	if _, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
+	// If the existing index was clean (readiness marker present), capture its
+	// configured cap and accumulate only the dirty callee seeds so small
+	// incremental commits can update the affected 2-hop forward cone in-place
+	// instead of deleting and rebuilding the entire repo's reach index.
+	if metaDoc, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
 		return fmt.Errorf("check native reach readiness marker: %w", err)
 	} else if found {
 		if _, err := s.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
 			return fmt.Errorf("invalidate native reach readiness marker: %w", err)
 		}
+		if capVal, ok := decodeNativeReachMetaCap(metaDoc); ok && !hasBareNameMismatch {
+			s.reachDirtyBaseValid = true
+			s.reachDirtyCap = capVal
+			s.reachDirtyCallees = make(map[string]struct{}, 32)
+		} else {
+			s.resetReachDirtyTrackingLocked()
+		}
+	} else if hasBareNameMismatch {
+		s.resetReachDirtyTrackingLocked()
 	}
+
+	if s.reachDirtyBaseValid {
+		for _, id := range oldIDs {
+			if !s.recordReachDirtyIDLocked(id) {
+				break
+			}
+		}
+		if s.reachDirtyBaseValid {
+			for _, it := range items {
+				if !s.recordReachDirtyIDLocked(it.id) {
+					break
+				}
+			}
+		}
+	}
+	mutateOK := false
+	defer func() {
+		if !mutateOK {
+			// A partial write failure leaves adjacency state uncertain relative to
+			// the tracked dirty set; force a clean full rebuild on the next sync.
+			s.resetReachDirtyTrackingLocked()
+		}
+	}()
 
 	if len(items) > 0 {
 		var updateItems []collections.UpdateBatchItem
@@ -791,6 +834,7 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 		if len(insertIDs) > 0 {
 			if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(insertIDs, insertDocs); err != nil {
 				if errors.Is(err, collections.ErrDocumentExists) {
+					s.resetReachDirtyTrackingLocked()
 					// Self-heal after an interrupted prior sync: overwrite/insert all
 					// updated parents' records first, then remove stale orphans.
 					allParents := make(map[string]struct{}, len(updates))
@@ -852,6 +896,7 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 			return err
 		}
 	}
+	mutateOK = true
 	return nil
 }
 
@@ -1184,6 +1229,56 @@ type NativeReachStats struct {
 	EntriesD2        int
 	EntriesD3        int
 	TruncatedSymbols int
+	Incremental      bool
+}
+
+func decodeNativeReachMetaCap(metaDoc []byte) (int, bool) {
+	payload, err := unwrapBSONBinary(metaDoc)
+	if err != nil || len(payload) < 2 || payload[0] != nativeCGReachVersion {
+		return 0, false
+	}
+	capVal, n := binary.Uvarint(payload[1:])
+	if n <= 0 || capVal == 0 || capVal > uint64(math.MaxInt) {
+		return 0, false
+	}
+	return int(capVal), true
+}
+
+func parseNativeRevCalleeLower(id []byte) (string, bool) {
+	if len(id) < 4 || id[0] != 'r' || id[1] != nativeCGSep {
+		return "", false
+	}
+	rest := id[2:]
+	sepIdx := bytes.IndexByte(rest, nativeCGSep)
+	if sepIdx <= 0 {
+		return "", false
+	}
+	return unescapeKeyToken(string(rest[:sepIdx])), true
+}
+
+func (s *Store) resetReachDirtyTrackingLocked() {
+	s.reachDirtyBaseValid = false
+	s.reachDirtyCap = 0
+	s.reachDirtyCallees = nil
+}
+
+func (s *Store) recordReachDirtyIDLocked(id []byte) bool {
+	if !s.reachDirtyBaseValid {
+		return false
+	}
+	callee, ok := parseNativeRevCalleeLower(id)
+	if !ok || callee == "" {
+		return true
+	}
+	if s.reachDirtyCallees == nil {
+		s.reachDirtyCallees = make(map[string]struct{}, 32)
+	}
+	s.reachDirtyCallees[callee] = struct{}{}
+	if len(s.reachDirtyCallees) > reachIncrementalMaxSeeds {
+		s.resetReachDirtyTrackingLocked()
+		return false
+	}
+	return true
 }
 
 func appendNativeReachID(dst []byte, calleeLower string) []byte {
@@ -1392,6 +1487,7 @@ func (s *Store) ClearCodeGraphReachIndex() error {
 }
 
 func (s *Store) deleteAllReachRecordsLocked() error {
+	s.resetReachDirtyTrackingLocked()
 	// Both clear and rebuild must hide the index before deleting any records.
 	// An unreadable readiness marker is not evidence of absence.
 	if _, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
@@ -2062,6 +2158,37 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 	s.reachBuildMu.Lock()
 	defer s.reachBuildMu.Unlock()
 
+	// Fast incremental path: when the prior on-disk reach index was clean at
+	// maxEntriesPerSymbol and only a bounded set of callee seeds changed, update
+	// only the affected 2-hop forward cone in place instead of deleting and
+	// rebuilding the entire repository's reach index.
+	s.codeGraphMu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.codeGraphMu.Unlock()
+		return stats, err
+	}
+	startGen := s.nativeReachGen.Load()
+	var incSeeds []string
+	if s.reachDirtyBaseValid && s.reachDirtyCap == maxEntriesPerSymbol &&
+		len(s.reachDirtyCallees) > 0 && len(s.reachDirtyCallees) <= reachIncrementalMaxSeeds {
+		incSeeds = make([]string, 0, len(s.reachDirtyCallees))
+		for sym := range s.reachDirtyCallees {
+			incSeeds = append(incSeeds, sym)
+		}
+		sort.Strings(incSeeds)
+	}
+	s.codeGraphMu.Unlock()
+
+	if len(incSeeds) > 0 {
+		incStats, done, incErr := s.tryIncrementalCodeGraphReachUpdate(ctx, startGen, incSeeds, maxEntriesPerSymbol)
+		if incErr != nil {
+			return incStats, incErr
+		}
+		if done {
+			return incStats, nil
+		}
+	}
+
 	// Step 1: Hide and purge any stale reach records before streaming fresh
 	// batches so readers never observe partial or stale reach entries.
 	// Recheck ctx.Err() after acquiring both locks so a rebuild canceled while
@@ -2071,7 +2198,7 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 		s.codeGraphMu.Unlock()
 		return stats, err
 	}
-	startGen := s.nativeReachGen.Load()
+	startGen = s.nativeReachGen.Load()
 	if err := s.deleteAllReachRecordsLocked(); err != nil {
 		s.codeGraphMu.Unlock()
 		return stats, err
@@ -2301,7 +2428,218 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 	if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs([][]byte{nativeCGReachMetaDocID}, [][]byte{metaDoc}); err != nil {
 		return stats, fmt.Errorf("write native reach readiness marker: %w", err)
 	}
+	s.resetReachDirtyTrackingLocked()
 	return stats, nil
+}
+
+// tryIncrementalCodeGraphReachUpdate updates only the 2-hop forward cone of
+// dirtySeeds in place when the cone stays within reachIncrementalMaxAffected.
+//
+// Soundness: any depth-1/2/3 incoming path ending at symbol S that contains a
+// modified, added, or removed edge has a rightmost touched edge (u -> v) whose
+// callee v is in dirtySeeds; all remaining 0..2 edges from v to S are unchanged
+// and therefore present in the current forward adjacency table `f\x1f`.
+//
+// Returns done=false (with err=nil) when the affected cone exceeds the budget
+// so the caller seamlessly falls back to a full rebuild.
+func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen uint64, dirtySeeds []string, maxEntriesPerSymbol int) (NativeReachStats, bool, error) {
+	var stats NativeReachStats
+	stats.Incremental = true
+
+	type kvDoc struct {
+		id  []byte
+		doc []byte
+	}
+
+	s.codeGraphMu.RLock()
+	if err := ctx.Err(); err != nil {
+		s.codeGraphMu.RUnlock()
+		return stats, false, err
+	}
+	if s.nativeReachGen.Load() != startGen {
+		s.codeGraphMu.RUnlock()
+		return NativeReachStats{}, true, nil
+	}
+
+	affected := make(map[string]struct{}, len(dirtySeeds)*4)
+	frontier := make([]string, 0, len(dirtySeeds))
+	for _, sym := range dirtySeeds {
+		if sym == "" {
+			continue
+		}
+		if _, dup := affected[sym]; !dup {
+			affected[sym] = struct{}{}
+			frontier = append(frontier, sym)
+		}
+	}
+	if len(affected) > reachIncrementalMaxAffected {
+		s.codeGraphMu.RUnlock()
+		return NativeReachStats{}, false, nil
+	}
+
+	view := &NativeGraphView{col: s.CodeGraphAdj}
+	overflowed := false
+	for hop := 0; hop < 2 && len(frontier) > 0 && !overflowed; hop++ {
+		nextFrontier := make([]string, 0, len(frontier)*2)
+		for _, caller := range frontier {
+			if err := ctx.Err(); err != nil {
+				s.codeGraphMu.RUnlock()
+				return stats, false, err
+			}
+			err := view.ScanCallees(caller, nil, func(e NativeCodeGraphEdge) bool {
+				addTarget := func(target string) bool {
+					if target == "" {
+						return true
+					}
+					if _, dup := affected[target]; dup {
+						return true
+					}
+					affected[target] = struct{}{}
+					if len(affected) > reachIncrementalMaxAffected {
+						overflowed = true
+						return false
+					}
+					nextFrontier = append(nextFrontier, target)
+					return true
+				}
+				cLower := strings.ToLower(e.CalleeName)
+				if !addTarget(cLower) {
+					return false
+				}
+				cBare := strings.ToLower(nativeBareSymbolName(e.CalleeName))
+				if cBare != cLower && !addTarget(cBare) {
+					return false
+				}
+				if e.CalleeQualifiedName != "" {
+					qBare := strings.ToLower(nativeBareSymbolName(e.CalleeQualifiedName))
+					if qBare != cLower && qBare != cBare && !addTarget(qBare) {
+						return false
+					}
+				}
+				return true
+			})
+			if err != nil {
+				s.codeGraphMu.RUnlock()
+				return stats, false, fmt.Errorf("incremental reach forward scan: %w", err)
+			}
+			if overflowed {
+				break
+			}
+		}
+		frontier = nextFrontier
+	}
+	if overflowed {
+		s.codeGraphMu.RUnlock()
+		return NativeReachStats{}, false, nil
+	}
+
+	affectedList := make([]string, 0, len(affected))
+	for sym := range affected {
+		affectedList = append(affectedList, sym)
+	}
+	sort.Strings(affectedList)
+
+	edgeCache := newReachEdgeCache(min(reachEdgeCacheMaxBytes, 8<<20), min(reachEdgeCacheMaxEntries, 4096))
+	upserts := make([]kvDoc, 0, len(affectedList))
+	var deleteIDs [][]byte
+	var payloadScratch []byte
+	for _, seedLower := range affectedList {
+		if err := ctx.Err(); err != nil {
+			s.codeGraphMu.RUnlock()
+			return stats, false, err
+		}
+		rec, err := s.computeSeedReachLocked(seedLower, maxEntriesPerSymbol, edgeCache)
+		if err != nil {
+			s.codeGraphMu.RUnlock()
+			return stats, false, fmt.Errorf("incremental build native reach record %q: %w", seedLower, err)
+		}
+		id := encodeNativeReachID(seedLower)
+		if len(rec.D1) == 0 && len(rec.D2) == 0 && len(rec.D3) == 0 && !rec.Truncated {
+			deleteIDs = append(deleteIDs, id)
+			continue
+		}
+		stats.SymbolsIndexed++
+		stats.EntriesD1 += len(rec.D1)
+		stats.EntriesD2 += len(rec.D2)
+		stats.EntriesD3 += len(rec.D3)
+		if rec.Truncated {
+			stats.TruncatedSymbols++
+		}
+		payloadScratch = encodeNativeReachRecord(payloadScratch, rec)
+		doc := wrapBSONBinary(payloadScratch)
+		upserts = append(upserts, kvDoc{id: id, doc: doc})
+	}
+	s.codeGraphMu.RUnlock()
+
+	sort.Slice(deleteIDs, func(i, j int) bool {
+		return bytes.Compare(deleteIDs[i], deleteIDs[j]) < 0
+	})
+	sort.Slice(upserts, func(i, j int) bool {
+		return bytes.Compare(upserts[i].id, upserts[j].id) < 0
+	})
+
+	s.codeGraphMu.Lock()
+	defer s.codeGraphMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return stats, false, err
+	}
+	if s.nativeReachGen.Load() != startGen {
+		return NativeReachStats{}, true, nil
+	}
+
+	mutated := false
+	defer func() {
+		if mutated {
+			// If an error aborted mid-write before readiness was published,
+			// force a clean full rebuild on the next retry.
+			s.resetReachDirtyTrackingLocked()
+		}
+	}()
+
+	if len(deleteIDs) > 0 {
+		mutated = true
+		if _, err := s.CodeGraphAdj.DeleteBatch(deleteIDs); err != nil {
+			return stats, false, fmt.Errorf("incremental delete native reach records: %w", err)
+		}
+	}
+	if len(upserts) > 0 {
+		mutated = true
+		updateItems := make([]collections.UpdateBatchItem, len(upserts))
+		for i := range upserts {
+			docCopy := upserts[i].doc
+			updateItems[i] = collections.UpdateBatchItem{
+				DocumentID: upserts[i].id,
+				Update: func([]byte) ([]byte, bool, error) {
+					return docCopy, true, nil
+				},
+			}
+		}
+		results, err := s.CodeGraphAdj.UpdateBatch(updateItems)
+		if err != nil {
+			return stats, false, fmt.Errorf("incremental update native reach records: %w", err)
+		}
+		var insertIDs, insertDocs [][]byte
+		for i, res := range results {
+			if !res.Matched {
+				insertIDs = append(insertIDs, upserts[i].id)
+				insertDocs = append(insertDocs, upserts[i].doc)
+			}
+		}
+		if len(insertIDs) > 0 {
+			if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(insertIDs, insertDocs); err != nil {
+				return stats, false, fmt.Errorf("incremental insert native reach records: %w", err)
+			}
+		}
+	}
+
+	metaPayload := binary.AppendUvarint([]byte{nativeCGReachVersion}, uint64(maxEntriesPerSymbol))
+	metaDoc := wrapBSONBinary(metaPayload)
+	if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs([][]byte{nativeCGReachMetaDocID}, [][]byte{metaDoc}); err != nil {
+		return stats, false, fmt.Errorf("write native reach readiness marker: %w", err)
+	}
+	mutated = false
+	s.resetReachDirtyTrackingLocked()
+	return stats, true, nil
 }
 
 var errReachBuildAborted = errors.New("native reach build aborted by concurrent edge mutation")

@@ -170,6 +170,9 @@ type Store struct {
 	codeGraphMu          sync.RWMutex
 	reachBuildMu         sync.Mutex
 	nativeReachGen       atomic.Uint64
+	reachDirtyBaseValid  bool
+	reachDirtyCap        int
+	reachDirtyCallees    map[string]struct{}
 	maintainMu           sync.Mutex
 	leafPackUnsupported  atomic.Bool
 	repoVectorHealthy    atomic.Pointer[repoVectorPolicyStamp]
