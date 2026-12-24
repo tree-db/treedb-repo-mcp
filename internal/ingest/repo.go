@@ -1566,7 +1566,7 @@ func syncFileList(
 
 		ocrFP := extract.OCRFingerprint(cfg.EffectivePDFOCR(), pageOCR)
 		var knownOCRPages map[int]string
-		if mayHavePDFOCRPages(prev) && ocrFP != "" && prev.SHA256 == shaHex {
+		if mayHavePDFOCRPages(prev) && ocrFP != "" {
 			if cached, ok, loadErr := st.GetPDFOCRPages(norm, shaHex, ocrFP); loadErr == nil && ok {
 				knownOCRPages = cached
 			}

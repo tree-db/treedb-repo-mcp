@@ -306,3 +306,156 @@ func TestPDFOCRRetryReusesPagesAndCleansUp(t *testing.T) {
 		t.Fatal("giveup.pdf should not leave stored pdf_ocr_pages entry after giving up")
 	}
 }
+
+func TestPDFOCRRetryReusesDeferredPages(t *testing.T) {
+	repoDir := t.TempDir()
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db")
+	cfg.DisableGitHub = true
+	cfg.PDFOCR = "auto"
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Unix(1_800_000_000, 0)
+	ocr := &fakePageOCR{name: "fake-ocr", version: "v1"}
+	failP3 := true
+	var mu sync.Mutex
+	var calls []reusingCall
+	// Custom extractor returning blank OCR'd pages 1-2 + failed page 3 (no text, ErrOCRTransient -> pdfDefer).
+	deferredExt := &deferredReuseExtractor{
+		version: "liteparse-v1",
+		onCall: func(c reusingCall) {
+			mu.Lock()
+			calls = append(calls, c)
+			mu.Unlock()
+		},
+		failP3: func() bool { return failP3 },
+	}
+	opts := ingest.RepoSyncOptions{
+		PDFExtractor: deferredExt,
+		PageOCR:      ocr,
+		Logf:         t.Logf,
+		Now:          func() time.Time { return now },
+	}
+
+	pdfPath := filepath.Join(repoDir, "deferred.pdf")
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.7\ndocDef"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempt 1: pages 1-2 are read as blank text, page 3 fails -> pdfDefer (no text, RepoFileMeta.SHA256 stays empty).
+	stats1, err := ingest.SyncRepo(context.Background(), st, opts)
+	if err != nil {
+		t.Fatalf("sync 1: %v", err)
+	}
+	if stats1.FilesDeferred != 1 {
+		t.Fatalf("sync 1: expected 1 deferred file, got %+v", stats1)
+	}
+	if !hasRawOCRPagesKey(t, st, "deferred.pdf") {
+		t.Fatal("deferred.pdf should have saved OCRPageTexts on pdfDefer")
+	}
+	mu.Lock()
+	if len(calls) != 1 || len(calls[0].knownKeys) != 0 || !slices.Equal(calls[0].asked, []int{1, 2, 3}) {
+		mu.Unlock()
+		t.Fatalf("attempt 1 calls = %+v, want known=[] asked=[1 2 3]", calls)
+	}
+	calls = nil
+	mu.Unlock()
+
+	// Attempt 2: page 3 succeeds. Even though RepoFileMeta.SHA256 is still empty (deferred),
+	// pages 1-2 MUST be loaded from cache and only page 3 requested from OCR.
+	failP3 = false
+	now = now.Add(10 * time.Minute)
+	stats2, err := ingest.SyncRepo(context.Background(), st, opts)
+	if err != nil {
+		t.Fatalf("sync 2: %v", err)
+	}
+	if stats2.FilesDeferred != 0 {
+		t.Fatalf("sync 2: expected 0 deferred files, got %+v", stats2)
+	}
+	mu.Lock()
+	gotCalls := slices.Clone(calls)
+	mu.Unlock()
+	if len(gotCalls) != 1 || !slices.Equal(gotCalls[0].knownKeys, []int{1, 2}) || !slices.Equal(gotCalls[0].asked, []int{3}) {
+		t.Fatalf("attempt 2 calls = %+v, want known=[1 2] asked=[3]", gotCalls)
+	}
+	if hasRawOCRPagesKey(t, st, "deferred.pdf") {
+		t.Fatal("deferred.pdf should remove pdf_ocr_pages entry after completion")
+	}
+}
+
+type deferredReuseExtractor struct {
+	version string
+	onCall  func(reusingCall)
+	failP3  func() bool
+}
+
+func (e *deferredReuseExtractor) Name() string    { return "liteparse" }
+func (e *deferredReuseExtractor) Version() string { return e.version }
+func (e *deferredReuseExtractor) Extract(_ context.Context, pdfPath string, opts extract.ExtractOptions) (*extract.ExtractedDoc, error) {
+	raw, err := os.ReadFile(pdfPath)
+	if err != nil {
+		return nil, err
+	}
+	_, content, _ := strings.Cut(string(raw), "\n")
+	pageTexts := make(map[int]string, 3)
+	var knownKeys, asked []int
+	failed := 0
+	for pn := 1; pn <= 3; pn++ {
+		if txt, ok := opts.KnownOCRPages[pn]; ok {
+			knownKeys = append(knownKeys, pn)
+			pageTexts[pn] = txt
+			continue
+		}
+		asked = append(asked, pn)
+		if pn == 3 && e.failP3() {
+			failed++
+			continue
+		}
+		if pn <= 2 {
+			pageTexts[pn] = "" // blank page successfully read by OCR
+		} else {
+			pageTexts[pn] = "worddeferred_p3"
+		}
+	}
+	if e.onCall != nil {
+		e.onCall(reusingCall{content: content, knownKeys: knownKeys, asked: asked})
+	}
+	pages := make([]extract.ExtractedPage, 3)
+	for pn := 1; pn <= 3; pn++ {
+		txt, ok := pageTexts[pn]
+		pages[pn-1] = extract.ExtractedPage{
+			PageNum:   pn,
+			PageLabel: fmt.Sprintf("%d", pn),
+			Text:      txt,
+			Complex:   true,
+			OCRUsed:   ok,
+			OCRFailed: !ok,
+		}
+	}
+	doc := &extract.ExtractedDoc{
+		Title:             "Deferred",
+		PageCount:         3,
+		ComplexPageCount:  3,
+		OCRReadPages:      len(pageTexts),
+		OCRFailedPages:    failed,
+		OCRRetryablePages: failed,
+		ExtractorVersion:  extract.FormatExtractorVersionWithOCR(e.version, opts.OCRMode, opts.OCR),
+		Pages:             pages,
+	}
+	if failed > 0 {
+		doc.ExtractionQuality = "ocr_failed_no_text"
+		doc.OCRError = "page 3: transient"
+		doc.OCRPageTexts = maps.Clone(pageTexts)
+		return doc, fmt.Errorf("%w: no text, %d pages not read: %s", extract.ErrOCRTransient, failed, doc.OCRError)
+	}
+	doc.ExtractionQuality = "liteparse_ocr"
+	return doc, nil
+}
