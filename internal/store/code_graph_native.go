@@ -47,6 +47,16 @@ const (
 	reachIncrementalMaxAffected   = 1024
 )
 
+// reachIncrementalMaxStagedBytes and reachIncrementalMaxScannedEdges bound
+// transient RAM and RLock scan work during incremental reach updates before
+// falling back cleanly to the bounded full-rebuild path. Vars for test overrides.
+var (
+	reachIncrementalMaxStagedBytes  = reachBuildFlushBytes
+	reachIncrementalMaxScannedEdges = 16384
+)
+
+const nativeCGReachMetaFlagIncrementalSafe byte = 0x01
+
 // reachTransientGraphBudget caps the transient pointer-free arena used during
 // a single RebuildCodeGraphReachIndex call (discarded on return). Repos
 // exceeding this budget fall back seamlessly to the streaming bounded-LRU
@@ -56,6 +66,7 @@ var reachTransientGraphBudget int64 = 192 << 20
 var (
 	nativeCGMetaDocID      = []byte{'m', nativeCGSep, 'r', 'e', 'a', 'd', 'y'}
 	nativeCGReachMetaDocID = []byte{'m', nativeCGSep, 'r', 'e', 'a', 'c', 'h'}
+	nativeCGFwdUnsafeDocID = []byte{'m', nativeCGSep, 'f', 'w', 'd', '_', 'u', 'n', 's', 'a', 'f', 'e'}
 )
 
 // NativeCodeGraphEdge is a compact, zero-JSON AST call-graph edge stored
@@ -584,8 +595,12 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 			if callerLower == "" || calleeLower == "" {
 				continue
 			}
-			if (e.CallerQualifiedName != "" && !strings.EqualFold(nativeBareSymbolName(e.CallerQualifiedName), callerLower)) ||
-				!strings.EqualFold(nativeBareSymbolName(e.CalleeName), calleeLower) {
+			effectiveCaller := e.CallerQualifiedName
+			if effectiveCaller == "" {
+				effectiveCaller = e.CallerName
+			}
+			if callerLower != strings.ToLower(nativeBareSymbolName(effectiveCaller)) ||
+				calleeLower != strings.ToLower(nativeBareSymbolName(e.CalleeName)) {
 				hasBareNameMismatch = true
 			}
 			normEdges = append(normEdges, normEdge{
@@ -755,13 +770,23 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 	// configured cap and accumulate only the dirty callee seeds so small
 	// incremental commits can update the affected 2-hop forward cone in-place
 	// instead of deleting and rebuilding the entire repo's reach index.
+	if hasBareNameMismatch {
+		// Persist a marker so future rebuilds (including after reopen) know the
+		// stored forward adjacency table may contain caller keys that do not
+		// match normalized effective caller bare names.
+		unsafeDoc := wrapBSONBinary([]byte{nativeCGVersion})
+		if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs([][]byte{nativeCGFwdUnsafeDocID}, [][]byte{unsafeDoc}); err != nil && !errors.Is(err, collections.ErrDocumentExists) {
+			return fmt.Errorf("persist native forward-key unsafe marker: %w", err)
+		}
+	}
+
 	if metaDoc, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
 		return fmt.Errorf("check native reach readiness marker: %w", err)
 	} else if found {
 		if _, err := s.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
 			return fmt.Errorf("invalidate native reach readiness marker: %w", err)
 		}
-		if capVal, ok := decodeNativeReachMetaCap(metaDoc); ok && !hasBareNameMismatch {
+		if capVal, incSafe, ok := decodeNativeReachMeta(metaDoc); ok && incSafe && !hasBareNameMismatch {
 			s.reachDirtyBaseValid = true
 			s.reachDirtyCap = capVal
 			s.reachDirtyCallees = make(map[string]struct{}, 32)
@@ -1232,16 +1257,29 @@ type NativeReachStats struct {
 	Incremental      bool
 }
 
-func decodeNativeReachMetaCap(metaDoc []byte) (int, bool) {
+func encodeNativeReachMetaPayload(maxEntriesPerSymbol int, incrementalSafe bool) []byte {
+	payload := binary.AppendUvarint([]byte{nativeCGReachVersion}, uint64(maxEntriesPerSymbol))
+	var flags byte
+	if incrementalSafe {
+		flags |= nativeCGReachMetaFlagIncrementalSafe
+	}
+	return append(payload, flags)
+}
+
+func decodeNativeReachMeta(metaDoc []byte) (int, bool, bool) {
 	payload, err := unwrapBSONBinary(metaDoc)
 	if err != nil || len(payload) < 2 || payload[0] != nativeCGReachVersion {
-		return 0, false
+		return 0, false, false
 	}
 	capVal, n := binary.Uvarint(payload[1:])
 	if n <= 0 || capVal == 0 || capVal > uint64(math.MaxInt) {
-		return 0, false
+		return 0, false, false
 	}
-	return int(capVal), true
+	rest := payload[1+n:]
+	// Legacy markers without the trailing flags byte lack whole-graph
+	// incremental-traversal safety proof and are treated as unsafe.
+	incrementalSafe := len(rest) >= 1 && (rest[0]&nativeCGReachMetaFlagIncrementalSafe) != 0
+	return int(capVal), incrementalSafe, true
 }
 
 func parseNativeRevCalleeLower(id []byte) (string, bool) {
@@ -2285,7 +2323,9 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 			arena = nil
 		}
 	}
+	arenaIncrementalSafe := false
 	if withinBudget && arena != nil {
+		arenaIncrementalSafe = !arena.hasBareNameMismatch
 		buildErr := arena.buildAll(ctx, maxEntriesPerSymbol, func(seedLower string, rec NativeReachRecord, tiers [3][]compactPickedEdge) error {
 			stats.SymbolsIndexed++
 			stats.EntriesD1 += len(tiers[0])
@@ -2423,7 +2463,14 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 	if s.nativeReachGen.Load() != startGen {
 		return NativeReachStats{}, nil
 	}
-	metaPayload := binary.AppendUvarint([]byte{nativeCGReachVersion}, uint64(maxEntriesPerSymbol))
+	incrementalSafe := arenaIncrementalSafe
+	if incrementalSafe {
+		_, unsafeFound, unsafeErr := getIntoWithRetry(s.CodeGraphAdj, nativeCGFwdUnsafeDocID)
+		if unsafeErr != nil || unsafeFound {
+			incrementalSafe = false
+		}
+	}
+	metaPayload := encodeNativeReachMetaPayload(maxEntriesPerSymbol, incrementalSafe)
 	metaDoc := wrapBSONBinary(metaPayload)
 	if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs([][]byte{nativeCGReachMetaDocID}, [][]byte{metaDoc}); err != nil {
 		return stats, fmt.Errorf("write native reach readiness marker: %w", err)
@@ -2479,7 +2526,10 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 
 	view := &NativeGraphView{col: s.CodeGraphAdj}
 	overflowed := false
-	for hop := 0; hop < 2 && len(frontier) > 0 && !overflowed; hop++ {
+	scannedEdges := 0
+	var scanCtxErr error
+	maxScannedEdges := reachIncrementalMaxScannedEdges
+	for hop := 0; hop < 2 && len(frontier) > 0 && !overflowed && scanCtxErr == nil; hop++ {
 		nextFrontier := make([]string, 0, len(frontier)*2)
 		for _, caller := range frontier {
 			if err := ctx.Err(); err != nil {
@@ -2487,6 +2537,17 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 				return stats, false, err
 			}
 			err := view.ScanCallees(caller, nil, func(e NativeCodeGraphEdge) bool {
+				scannedEdges++
+				if maxScannedEdges > 0 && scannedEdges > maxScannedEdges {
+					overflowed = true
+					return false
+				}
+				if scannedEdges == 1 || scannedEdges&63 == 0 {
+					if cErr := ctx.Err(); cErr != nil {
+						scanCtxErr = cErr
+						return false
+					}
+				}
 				addTarget := func(target string) bool {
 					if target == "" {
 						return true
@@ -2518,6 +2579,10 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 				}
 				return true
 			})
+			if scanCtxErr != nil {
+				s.codeGraphMu.RUnlock()
+				return stats, false, scanCtxErr
+			}
 			if err != nil {
 				s.codeGraphMu.RUnlock()
 				return stats, false, fmt.Errorf("incremental reach forward scan: %w", err)
@@ -2543,6 +2608,8 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 	upserts := make([]kvDoc, 0, len(affectedList))
 	var deleteIDs [][]byte
 	var payloadScratch []byte
+	stagedBytes := 0
+	maxStagedBytes := reachIncrementalMaxStagedBytes
 	for _, seedLower := range affectedList {
 		if err := ctx.Err(); err != nil {
 			s.codeGraphMu.RUnlock()
@@ -2555,6 +2622,11 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 		}
 		id := encodeNativeReachID(seedLower)
 		if len(rec.D1) == 0 && len(rec.D2) == 0 && len(rec.D3) == 0 && !rec.Truncated {
+			stagedBytes += len(id)
+			if maxStagedBytes > 0 && stagedBytes > maxStagedBytes {
+				s.codeGraphMu.RUnlock()
+				return NativeReachStats{}, false, nil
+			}
 			deleteIDs = append(deleteIDs, id)
 			continue
 		}
@@ -2567,6 +2639,11 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 		}
 		payloadScratch = encodeNativeReachRecord(payloadScratch, rec)
 		doc := wrapBSONBinary(payloadScratch)
+		stagedBytes += len(id) + len(doc)
+		if maxStagedBytes > 0 && stagedBytes > maxStagedBytes {
+			s.codeGraphMu.RUnlock()
+			return NativeReachStats{}, false, nil
+		}
 		upserts = append(upserts, kvDoc{id: id, doc: doc})
 	}
 	s.codeGraphMu.RUnlock()
@@ -2632,7 +2709,7 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 		}
 	}
 
-	metaPayload := binary.AppendUvarint([]byte{nativeCGReachVersion}, uint64(maxEntriesPerSymbol))
+	metaPayload := encodeNativeReachMetaPayload(maxEntriesPerSymbol, true)
 	metaDoc := wrapBSONBinary(metaPayload)
 	if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs([][]byte{nativeCGReachMetaDocID}, [][]byte{metaDoc}); err != nil {
 		return stats, false, fmt.Errorf("write native reach readiness marker: %w", err)
@@ -2935,14 +3012,15 @@ type compactPickedEdge struct {
 }
 
 type compactReachArena struct {
-	strPool         *compactReachStrPool
-	pathPool        *compactReachStrPool
-	smallPool       *compactReachStrPool // langs and caller kinds
-	snipPool        *compactReachSnipPool
-	edges           []compactReachEdge
-	callees         []compactReachCallee
-	pathByRank      []string
-	calleeByLowerID map[uint32]uint32
+	strPool             *compactReachStrPool
+	pathPool            *compactReachStrPool
+	smallPool           *compactReachStrPool // langs and caller kinds
+	snipPool            *compactReachSnipPool
+	edges               []compactReachEdge
+	callees             []compactReachCallee
+	pathByRank          []string
+	calleeByLowerID     map[uint32]uint32
+	hasBareNameMismatch bool
 }
 
 func (a *compactReachArena) approxBytes() int64 {
@@ -3043,6 +3121,18 @@ func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCalle
 			return true
 		}
 		pos = p
+
+		if !a.hasBareNameMismatch {
+			effCaller := cqB
+			if len(effCaller) == 0 {
+				effCaller = cnB
+			}
+			if !strings.EqualFold(nativeBareSymbolName(string(effCaller)), string(cnB)) ||
+				!strings.EqualFold(nativeBareSymbolName(string(cnB)), string(cnB)) ||
+				!strings.EqualFold(nativeBareSymbolName(string(enB)), a.strPool.str(curCallee.calleeStrID)) {
+				a.hasBareNameMismatch = true
+			}
+		}
 
 		// Enforce the transient budget BEFORE growing any pool or edge slice,
 		// projecting combined growth across all fields that share strPool.
