@@ -90,20 +90,30 @@ PENDING_DST_DIR=""
 WORK_TMP_DIR=""
 LOCK_DIR=""
 LOCK_HELD=0
+PENDING_SIGNAL=""
 
 cleanup_tmp() {
+	cleanup_rc=0
+	set +e
+
 	# Restore a live staged skill from its backup sibling if replacement
 	# failed or was interrupted before the replacement was published.
 	if [ -n "$PENDING_BACKUP_DIR" ] && [ -n "$PENDING_DST_DIR" ]; then
 		if [ -e "$PENDING_BACKUP_DIR" ] || [ -L "$PENDING_BACKUP_DIR" ]; then
 			if [ ! -e "$PENDING_DST_DIR" ] && [ ! -L "$PENDING_DST_DIR" ]; then
-				mv "$PENDING_BACKUP_DIR" "$PENDING_DST_DIR" 2>/dev/null || true
+				if ! mv "$PENDING_BACKUP_DIR" "$PENDING_DST_DIR"; then
+					echo "warning: failed to restore backup $PENDING_BACKUP_DIR to $PENDING_DST_DIR" >&2
+					cleanup_rc=1
+				fi
 			fi
 		fi
 	fi
 	if [ -n "$PENDING_BACKUP_WRAP" ] && [ -d "$PENDING_BACKUP_WRAP" ]; then
 		if [ -z "$PENDING_BACKUP_DIR" ] || { [ ! -e "$PENDING_BACKUP_DIR" ] && [ ! -L "$PENDING_BACKUP_DIR" ]; }; then
-			rm -rf "$PENDING_BACKUP_WRAP"
+			if ! rm -rf "$PENDING_BACKUP_WRAP"; then
+				echo "warning: failed to remove backup wrapper $PENDING_BACKUP_WRAP" >&2
+				cleanup_rc=1
+			fi
 		fi
 	fi
 	PENDING_BACKUP_WRAP=""
@@ -111,25 +121,51 @@ cleanup_tmp() {
 	PENDING_DST_DIR=""
 
 	if [ -n "$ACTIVE_TMP_FILE" ] && { [ -e "$ACTIVE_TMP_FILE" ] || [ -L "$ACTIVE_TMP_FILE" ]; }; then
-		rm -f "$ACTIVE_TMP_FILE"
+		if ! rm -f "$ACTIVE_TMP_FILE"; then
+			echo "warning: failed to remove temporary file $ACTIVE_TMP_FILE" >&2
+			cleanup_rc=1
+		fi
 	fi
 	ACTIVE_TMP_FILE=""
 
 	if [ -n "$ACTIVE_TMP_DIR" ] && [ -d "$ACTIVE_TMP_DIR" ]; then
-		rm -rf "$ACTIVE_TMP_DIR"
+		if ! rm -rf "$ACTIVE_TMP_DIR"; then
+			echo "warning: failed to remove temporary directory $ACTIVE_TMP_DIR" >&2
+			cleanup_rc=1
+		fi
 	fi
 	ACTIVE_TMP_DIR=""
 
 	if [ -n "$WORK_TMP_DIR" ] && [ -d "$WORK_TMP_DIR" ]; then
-		rm -rf "$WORK_TMP_DIR"
+		if ! rm -rf "$WORK_TMP_DIR"; then
+			echo "warning: failed to remove scratch directory $WORK_TMP_DIR" >&2
+			cleanup_rc=1
+		fi
 	fi
 	WORK_TMP_DIR=""
 
-	# Release the per-plugin lock only after rollback and cleanup complete.
+	# Release the per-plugin lock only after rollback and cleanup attempts finish.
 	if [ "$LOCK_HELD" -eq 1 ] && [ -n "$LOCK_DIR" ]; then
-		rmdir "$LOCK_DIR" 2>/dev/null || true
+		if ! rmdir "$LOCK_DIR"; then
+			echo "warning: failed to release lock $LOCK_DIR" >&2
+			cleanup_rc=1
+		fi
 		LOCK_HELD=0
 	fi
+
+	return "$cleanup_rc"
+}
+
+defer_signal() {
+	if [ -z "$PENDING_SIGNAL" ]; then
+		PENDING_SIGNAL="$1"
+	fi
+}
+
+install_signal_traps() {
+	trap 'on_signal HUP' HUP
+	trap 'on_signal INT' INT
+	trap 'on_signal TERM' TERM
 }
 
 acquire_sync_lock() {
@@ -138,17 +174,42 @@ acquire_sync_lock() {
 		chmod 0755 "$PLUGIN_DIR"
 	fi
 	LOCK_DIR="$PLUGIN_DIR/.sync-claude-plugin.lock"
-	if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+	# Defer signal termination across mkdir + LOCK_HELD=1 so a winning process
+	# never exits leaving a newly created lock behind.
+	PENDING_SIGNAL=""
+	trap 'defer_signal HUP' HUP
+	trap 'defer_signal INT' INT
+	trap 'defer_signal TERM' TERM
+	if mkdir "$LOCK_DIR" 2>/dev/null; then
+		LOCK_HELD=1
+	fi
+	install_signal_traps
+	if [ -n "$PENDING_SIGNAL" ]; then
+		on_signal "$PENDING_SIGNAL"
+	fi
+	if [ "$LOCK_HELD" -ne 1 ]; then
 		echo "error: another sync-claude-plugin.sh process holds lock $LOCK_DIR (if no sync is running, remove it and retry)" >&2
 		exit 1
 	fi
-	LOCK_HELD=1
+}
+
+on_exit() {
+	exit_rc="$?"
+	set +e
+	trap - EXIT
+	cleanup_tmp
+	cleanup_status="$?"
+	if [ "$exit_rc" -ne 0 ]; then
+		exit "$exit_rc"
+	fi
+	exit "$cleanup_status"
 }
 
 on_signal() {
 	sig="$1"
-	cleanup_tmp
+	set +e
 	trap - EXIT HUP INT TERM
+	cleanup_tmp || true
 	case "$sig" in
 	HUP) exit 129 ;;
 	INT) exit 130 ;;
@@ -157,10 +218,8 @@ on_signal() {
 	esac
 }
 
-trap cleanup_tmp EXIT
-trap 'on_signal HUP' HUP
-trap 'on_signal INT' INT
-trap 'on_signal TERM' TERM
+trap on_exit EXIT
+install_signal_traps
 
 WORK_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sync-claude-plugin.XXXXXX")"
 

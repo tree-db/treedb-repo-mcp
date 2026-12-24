@@ -528,6 +528,38 @@ class SyncScriptTest(unittest.TestCase):
         check_res = self.run_sync("--root", str(root), "--check")
         self.assertEqual(check_res.returncode, 0, check_res.stdout + check_res.stderr)
 
+    def test_lock_is_released_even_when_cleanup_rm_fails(self):
+        root = self.make_temp_repo()
+        real_rm = shutil.which("rm")
+        self.assertIsNotNone(real_rm)
+        shim_bin = root / "shim-rm-bin"
+        shim_bin.mkdir()
+        rm_shim = shim_bin / "rm"
+        rm_shim.write_text(
+            "#!/bin/sh\n"
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            '    */.treedb-agent-memory.bak.*)\n'
+            '      echo "simulated backup cleanup failure" >&2\n'
+            '      exit 1\n'
+            '      ;;\n'
+            '  esac\n'
+            'done\n'
+            f'exec "{real_rm}" "$@"\n',
+            encoding="utf-8",
+        )
+        rm_shim.chmod(0o755)
+
+        env = dict(os.environ)
+        env["PATH"] = f"{shim_bin}:{env.get('PATH', '')}"
+        result = subprocess.run(
+            ["sh", str(SYNC_SCRIPT), "--root", str(root)],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        lock_dir = root / "packages" / "claude-treedb" / ".sync-claude-plugin.lock"
+        self.assertFalse(lock_dir.exists(), "lock must be released even if cleanup rm fails")
+
 
 if __name__ == "__main__":
     unittest.main()
