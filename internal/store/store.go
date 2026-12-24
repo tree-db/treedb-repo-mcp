@@ -1099,7 +1099,7 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 	if err := ctx.Err(); err != nil {
 		return collections.TextIndexMaintenanceManagerStats{}, err
 	}
-	const maxMaintainAttempts = 8
+	const maxMaintainAttempts = columnAssetGCMaxRetryAttempts
 	var (
 		stats collections.TextIndexMaintenanceManagerStats
 		err   error
@@ -1123,12 +1123,14 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 		if !isRetryableMaintainError(err) || attempt+1 >= maxMaintainAttempts {
 			return stats, err
 		}
-		if isRetryableColumnAssetGCError(err) && s.backend != nil {
-			if cpErr := s.backend.Checkpoint(); cpErr != nil {
-				return stats, cpErr
-			}
+		// Avoid calling s.backend.Checkpoint() between stale-plan retries:
+		// under concurrent vector compaction it adds durable-root churn and
+		// slows retries without resolving live concurrent publication races.
+		waitFn := waitRetryBackoff
+		if isRetryableColumnAssetGCError(err) {
+			waitFn = waitColumnAssetGCRetryBackoff
 		}
-		if waitErr := waitRetryBackoff(ctx, attempt); waitErr != nil {
+		if waitErr := waitFn(ctx, attempt); waitErr != nil {
 			return stats, waitErr
 		}
 	}
