@@ -3425,14 +3425,25 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 		var hookOnce sync.Once
 		var releaseHookOnce sync.Once
 		unblockHook := func() { releaseHookOnce.Do(func() { close(releaseHook) }) }
-		defer unblockHook()
+
+		rec1ID := ReviewRecordID("tree-db/demo", 1211, fix1.HeadSHA)
+		rec2ID := ReviewRecordID("tree-db/demo", 1212, fix2.HeadSHA)
+		timerGate := make(chan struct{})
+		var timerGateOnce sync.Once
+		unblockTimerGate := func() { timerGateOnce.Do(func() { close(timerGate) }) }
 
 		mgr.retryRefillAfterScheduleHook = func(unscheduled int) {
 			if unscheduled == 1 {
 				hookOnce.Do(func() {
 					close(hookEntered)
+					unblockTimerGate()
 					<-releaseHook
 				})
+			}
+		}
+		mgr.retryTimerBeforeFireHook = func(recID string) {
+			if recID == rec1ID {
+				<-timerGate
 			}
 		}
 
@@ -3442,11 +3453,17 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 		// due records with maxRetryTimers=1, hitting hookEntered on unscheduled=1.
 		mgr.Start(ctx)
 		defer mgr.Close()
+		defer unblockHook()
+		defer unblockTimerGate()
 
-		<-hookEntered
-		// Wait until PR 1211's 0ms timer fires while the outer refill still holds
+		select {
+		case <-hookEntered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for retryRefillAfterScheduleHook(1)")
+		}
+		// Wait until PR 1211's timer fires while the outer refill still holds
 		// retryRefilling=true, deleting its timer entry and setting retryRefillRequested=true.
-		interleaveDL := time.Now().Add(5 * time.Second)
+		interleaveDL := time.Now().Add(8 * time.Second)
 		for {
 			mgr.mu.Lock()
 			refilling := mgr.retryRefilling
@@ -3464,8 +3481,6 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 
 		unblockHook()
 
-		rec1ID := ReviewRecordID("tree-db/demo", 1211, fix1.HeadSHA)
-		rec2ID := ReviewRecordID("tree-db/demo", 1212, fix2.HeadSHA)
 		doneDL := time.Now().Add(10 * time.Second)
 		for {
 			got1, ok1, _ := st.Get(rec1ID)
