@@ -69,6 +69,8 @@ type TraceStore struct {
 	pruneStripGen             atomic.Uint64
 	pruneStripSyncedGen       atomic.Uint64
 	pruneWatermarkMu          sync.Mutex
+	pruneWatermarkPersistMu   sync.Mutex
+	pruneWatermarkLoaded      bool
 	hasPruneStripWatermark    bool                           // true once [pruneStripCoveredFromNs, pruneStrippedUntilNs) is initialized
 	pruneStripCoveredFromNs   int64                          // inclusive lower start_ns bound already verified stripped
 	pruneStrippedUntilNs      int64                          // exclusive upper start_ns bound already verified stripped

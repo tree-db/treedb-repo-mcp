@@ -1527,24 +1527,42 @@ func (m *MultiDaemon) maintainControlStore(ctx context.Context, now time.Time, d
 	}
 }
 
-func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doPrune bool) {
+const (
+	tracePruneBackgroundBudget     = 30 * time.Second
+	tracePruneBackgroundChunkDelay = 25 * time.Millisecond
+)
+
+func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doPrune bool) bool {
 	if m == nil || m.traces == nil || !doPrune {
-		return
+		return true
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return
+		return false
 	}
-	pr, err := m.traces.Prune(ctx, now)
+	pruneCtx, cancel := context.WithTimeout(
+		traces.WithPruneBackgroundPacing(ctx, tracePruneBackgroundChunkDelay),
+		tracePruneBackgroundBudget,
+	)
+	defer cancel()
+	pr, err := m.traces.Prune(pruneCtx, now)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			m.logf("[traces] prune traces-db paused at %s budget (stripped=%d payloads, deleted=%d expired spans); resuming next tick",
+				tracePruneBackgroundBudget, pr.StrippedPayloads, pr.DeletedSpans)
+			return false
+		}
 		if ctx.Err() == nil {
 			m.logf("[traces] prune traces-db failed: %v", err)
 		}
-	} else if pr.StrippedPayloads > 0 || pr.DeletedSpans > 0 {
+		return false
+	}
+	if pr.StrippedPayloads > 0 || pr.DeletedSpans > 0 {
 		m.logf("[traces] pruned traces-db: stripped=%d payloads, deleted=%d expired spans", pr.StrippedPayloads, pr.DeletedSpans)
 	}
+	return true
 }
 
 const (
@@ -2493,8 +2511,8 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 		now := time.Now().UTC()
 		doPrune := lastPrune.IsZero() || now.Sub(lastPrune) >= 24*time.Hour
 		m.maintainControlStore(ctx, now, doPrune)
-		m.maintainTraceStore(ctx, now, doPrune)
-		if doPrune {
+		tracePruneDone := m.maintainTraceStore(ctx, now, doPrune)
+		if doPrune && tracePruneDone {
 			lastPrune = now
 		}
 		if ctx.Err() != nil {

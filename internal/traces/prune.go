@@ -2,9 +2,11 @@ package traces
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -22,14 +24,131 @@ import (
 
 const (
 	pruneDeleteChunk         = 128
-	pruneStripScanChunk      = 64
-	pruneStripUpdateChunk    = 16
-	pruneStripRLSUpdateChunk = 16
-	pruneStripRLSScanChunk   = 64
+	pruneStripScanChunk      = 512
+	pruneStripUpdateChunk    = 128
+	pruneStripRLSUpdateChunk = 128
+	pruneStripRLSScanChunk   = 512
 	pruneStripSlowHoldLog    = 2 * time.Second
 	pruneStripScanWindow     = 6 * time.Hour
 	pruneWriterYieldWait     = 5 * time.Millisecond
+	pruneStripWatermarkFile  = ".prune_strip_watermark_v1"
 )
+
+type pruneBackgroundChunkDelayKey struct{}
+
+// WithPruneBackgroundPacing attaches a cooperative inter-chunk delay to ctx so
+// background Prune sweeps make steady progress without pegging a CPU core or
+// starving concurrent storage maintenance and value-log GC.
+func WithPruneBackgroundPacing(ctx context.Context, delay time.Duration) context.Context {
+	if delay <= 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, pruneBackgroundChunkDelayKey{}, delay)
+}
+
+func pruneBackgroundChunkDelay(ctx context.Context) time.Duration {
+	if ctx == nil {
+		return 0
+	}
+	if d, ok := ctx.Value(pruneBackgroundChunkDelayKey{}).(time.Duration); ok && d > 0 {
+		return d
+	}
+	return 0
+}
+
+type persistedPruneStripWatermark struct {
+	CoveredFromNs   int64 `json:"covered_from_ns"`
+	StrippedUntilNs int64 `json:"stripped_until_ns"`
+}
+
+func (s *TraceStore) pruneStripWatermarkPath() string {
+	if s == nil || strings.TrimSpace(s.dir) == "" {
+		return ""
+	}
+	return filepath.Join(s.dir, pruneStripWatermarkFile)
+}
+
+func (s *TraceStore) loadPruneStripWatermarkLocked() {
+	if s == nil || s.pruneWatermarkLoaded {
+		return
+	}
+	s.pruneWatermarkLoaded = true
+	path := s.pruneStripWatermarkPath()
+	if path == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var wm persistedPruneStripWatermark
+	if err := json.Unmarshal(raw, &wm); err != nil {
+		return
+	}
+	if wm.StrippedUntilNs <= wm.CoveredFromNs {
+		return
+	}
+	if !s.hasPruneStripWatermark {
+		s.hasPruneStripWatermark = true
+		s.pruneStripCoveredFromNs = wm.CoveredFromNs
+		s.pruneStrippedUntilNs = wm.StrippedUntilNs
+	}
+}
+
+func (s *TraceStore) persistPruneStripWatermark() {
+	if s == nil {
+		return
+	}
+	path := s.pruneStripWatermarkPath()
+	if path == "" {
+		return
+	}
+	s.pruneWatermarkPersistMu.Lock()
+	defer s.pruneWatermarkPersistMu.Unlock()
+
+	s.pruneWatermarkMu.Lock()
+	has := s.hasPruneStripWatermark
+	wm := persistedPruneStripWatermark{
+		CoveredFromNs:   s.pruneStripCoveredFromNs,
+		StrippedUntilNs: s.pruneStrippedUntilNs,
+	}
+	s.pruneWatermarkMu.Unlock()
+	if !has || wm.StrippedUntilNs <= wm.CoveredFromNs {
+		return
+	}
+	raw, err := json.Marshal(wm)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".prune_strip_watermark_v1.*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return
+	}
+	cleanup = false
+}
 
 var pruneStripPrepBudget = 250 * time.Millisecond
 
@@ -43,18 +162,25 @@ func (s *TraceStore) noteStrippableWrite(startNs int64) {
 	if s == nil {
 		return
 	}
+	rewound := false
 	s.pruneWatermarkMu.Lock()
+	s.loadPruneStripWatermarkLocked()
 	if s.hasPruneStripWatermark && startNs >= s.pruneStripCoveredFromNs && startNs < s.pruneStrippedUntilNs {
 		s.pruneStrippedUntilNs = startNs
 		s.pruneWatermarkGen++
+		rewound = true
 	} else if s.pruneStripActivePasses > 0 && startNs < s.pruneStripActiveMaxCutoff {
 		s.pruneWatermarkGen++
 	}
 	s.pruneWatermarkMu.Unlock()
+	if rewound {
+		s.persistPruneStripWatermark()
+	}
 }
 
 func (s *TraceStore) beginPruneStripPass(metaCutoff, payloadCutoff int64) (ranges []pruneStripSpanRange, genBefore uint64, finish func()) {
 	s.pruneWatermarkMu.Lock()
+	s.loadPruneStripWatermarkLocked()
 	s.pruneStripActivePasses++
 	if s.pruneStripActivePasses == 1 || payloadCutoff > s.pruneStripActiveMaxCutoff {
 		s.pruneStripActiveMaxCutoff = payloadCutoff
@@ -133,6 +259,7 @@ func (s *TraceStore) pruneStripWatermark() (int64, bool) {
 	}
 	s.pruneWatermarkMu.Lock()
 	defer s.pruneWatermarkMu.Unlock()
+	s.loadPruneStripWatermarkLocked()
 	return s.pruneStrippedUntilNs, s.hasPruneStripWatermark
 }
 
@@ -141,8 +268,12 @@ func yieldPruneBetweenChunks(ctx context.Context, waiters *atomic.Int64) error {
 		return err
 	}
 	runtime.Gosched()
-	if waiters != nil && waiters.Load() > 0 {
-		timer := time.NewTimer(pruneWriterYieldWait)
+	wait := pruneBackgroundChunkDelay(ctx)
+	if waiters != nil && waiters.Load() > 0 && pruneWriterYieldWait > wait {
+		wait = pruneWriterYieldWait
+	}
+	if wait > 0 {
+		timer := time.NewTimer(wait)
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
@@ -223,6 +354,26 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 	defer s.mu.RUnlock()
 	if s.closed || s.spansCollection() == nil {
 		return res, nil
+	}
+
+	watermarkAdvanced := false
+	stripDirtySinceSync := false
+	finishPrune := func(retErr error) (PruneResult, error) {
+		if retErr == nil || errors.Is(retErr, context.DeadlineExceeded) {
+			if res.StrippedPayloads > 0 || res.DeletedSpans > 0 || s.pruneStripGen.Load() > s.pruneStripSyncedGen.Load() || s.pruneMutationGen.Load() > s.pruneSyncedGen.Load() {
+				if syncErr := s.syncDurable(); syncErr != nil {
+					if retErr == nil {
+						return res, fmt.Errorf("traces: prune sync: %w", syncErr)
+					}
+					return res, retErr
+				}
+				stripDirtySinceSync = false
+			}
+			if watermarkAdvanced {
+				s.persistPruneStripWatermark()
+			}
+		}
+		return res, retErr
 	}
 
 	bypassCtx := s.rlsBypassContext(ctx)
@@ -391,15 +542,18 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 
 			for _, win := range windows {
 				if err := ctx.Err(); err != nil {
-					return res, err
+					return finishPrune(err)
 				}
 				candidateIDs, err := s.findIDsByStartNsRange(ctx, bypassCtx, win.lower, win.upper)
 				if err != nil {
+					if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+						return finishPrune(err)
+					}
 					return res, fmt.Errorf("traces: prune tier-1 scan: %w", err)
 				}
 				for idx := 0; idx < len(candidateIDs); {
 					if err := ctx.Err(); err != nil {
-						return res, err
+						return finishPrune(err)
 					}
 					col := s.spansCollection()
 					if col == nil {
@@ -476,7 +630,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 							log.Printf("traces: slow Prune(strip) prep=%s rls=%v scanned=%d matched=%d new_reader=%s get=%s decode=%s close=%s err=%v",
 								prepDur, rlsEnabled, scanned, len(toStripIDs), newReaderDur, getDur, decodeDur, closeDur, prepErr)
 						}
-						return res, prepErr
+						return finishPrune(prepErr)
 					}
 					if len(toStripIDs) == 0 {
 						if prepDur >= pruneStripSlowHoldLog {
@@ -488,7 +642,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						}
 						if idx < len(candidateIDs) {
 							if err := yieldPruneBetweenChunks(ctx, &s.writeWaiters); err != nil {
-								return res, err
+								return finishPrune(err)
 							}
 						}
 						continue
@@ -497,7 +651,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					// Phase 2 (locked): re-read only the matched IDs for TOCTOU safety,
 					// compute totals delta, and commit stripped replacements.
 					if err := s.lockWriteOp(ctx, "Prune(strip)"); err != nil {
-						return res, err
+						return finishPrune(err)
 					}
 					holdStart := time.Now()
 					col = s.spansCollection()
@@ -602,6 +756,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						} else {
 							updatedCount = len(updIDs)
 							res.StrippedPayloads += updatedCount
+							stripDirtySinceSync = true
 							s.pruneStripGen.Add(1)
 							// Only bump pruneMutationGen when summary/totals metadata
 							// actually changed (error group or normalized op_name changed);
@@ -624,32 +779,32 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 							totalsDur, updateDur, chunkErr)
 					}
 					if chunkErr != nil {
-						return res, chunkErr
+						return finishPrune(chunkErr)
 					}
 					if s.pruneAfterChunkHook != nil {
 						s.pruneAfterChunkHook("strip", stripCursorBase+idx)
 					}
 					if idx < len(candidateIDs) {
 						if err := yieldPruneBetweenChunks(ctx, &s.writeWaiters); err != nil {
-							return res, err
+							return finishPrune(err)
 						}
 					}
 				}
 				stripCursorBase += len(candidateIDs)
 				candidateIDs = nil
 				if win.hasBounds {
-					s.advancePruneStripWatermark(win.startNs, win.endNs, passGenBefore)
+					if s.advancePruneStripWatermark(win.startNs, win.endNs, passGenBefore) {
+						watermarkAdvanced = true
+						if !stripDirtySinceSync {
+							s.persistPruneStripWatermark()
+						}
+					}
 				}
 			}
 		}
 	}
 
-	if res.StrippedPayloads > 0 || res.DeletedSpans > 0 || s.pruneStripGen.Load() > s.pruneStripSyncedGen.Load() || s.pruneMutationGen.Load() > s.pruneSyncedGen.Load() {
-		if err := s.syncDurable(); err != nil {
-			return res, fmt.Errorf("traces: prune sync: %w", err)
-		}
-	}
-	return res, nil
+	return finishPrune(nil)
 }
 
 func spanStartNsFromJSON(raw []byte) (int64, error) {
