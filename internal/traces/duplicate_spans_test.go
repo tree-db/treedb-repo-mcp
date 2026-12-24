@@ -342,6 +342,55 @@ func TestWriteSpans_EngineRLS_DuplicateAndCrossTenantIsolation(t *testing.T) {
 	if _, ok, err := ts.GetSpan(ctxB, "tr-rls-b", "sp-b3"); err != nil || !ok {
 		t.Fatalf("tenant-b sp-b3 missing after queue flush: ok=%v err=%v", ok, err)
 	}
+
+	// 5. In-batch duplicate with mismatched tenant under explicit caller
+	// principal must be rejected with ErrRLSDenied (never skipped as a
+	// successful duplicate).
+	resInBatchCross, errInBatchCross := ts.WriteSpans(ctxA, []SpanRecord{
+		{TraceID: "tr-rls-inbatch", SpanID: "sp-1", TenantID: "tenant-a", StartNs: now + 40, InputText: "tenant-a-first"},
+		{TraceID: "tr-rls-inbatch", SpanID: "sp-1", TenantID: "tenant-b", StartNs: now + 41, InputText: "tenant-b-mismatch"},
+	})
+	if !errors.Is(errInBatchCross, collections.ErrRLSDenied) {
+		t.Fatalf("in-batch cross-tenant dup err = %v, want ErrRLSDenied", errInBatchCross)
+	}
+	if resInBatchCross.Accepted != 0 || resInBatchCross.Duplicates != 0 {
+		t.Fatalf("in-batch cross-tenant dup WriteResult = %+v, want Accepted=0 Duplicates=0", resInBatchCross)
+	}
+	if _, ok, err := ts.GetSpan(ctxA, "tr-rls-inbatch", "sp-1"); err != nil || ok {
+		t.Fatalf("in-batch cross-tenant span should not have been stored: ok=%v err=%v", ok, err)
+	}
+
+	// 6. Tenantless span without caller principal (e.g. background queue flush)
+	// colliding with a tenant-owned span must NOT inherit RLS bypass to match
+	// as a duplicate; it must fail with ErrRLSDenied.
+	resTenantlessCollision, errTenantlessCollision := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "tr-rls-a", SpanID: "sp-a", TenantID: "", StartNs: now + 50, InputText: "tenantless-probe"},
+		{TraceID: "tr-rls-tl", SpanID: "sp-tl-new", TenantID: "", StartNs: now + 51, InputText: "tenantless-new"},
+	})
+	if !errors.Is(errTenantlessCollision, collections.ErrRLSDenied) || errors.Is(errTenantlessCollision, collections.ErrDocumentExists) {
+		t.Fatalf("tenantless collision err = %v, want ErrRLSDenied (not ErrDocumentExists)", errTenantlessCollision)
+	}
+	if resTenantlessCollision.Accepted != 0 || resTenantlessCollision.Duplicates != 0 {
+		t.Fatalf("tenantless collision WriteResult = %+v, want Accepted=0 Duplicates=0", resTenantlessCollision)
+	}
+	gotAAfterTL, ok, err := ts.GetSpan(ctxA, "tr-rls-a", "sp-a")
+	if err != nil || !ok || gotAAfterTL.InputText != "tenant-a-original" || gotAAfterTL.TenantID != "tenant-a" {
+		t.Fatalf("tenant-a A modified after tenantless collision: ok=%v err=%v rec=%+v", ok, err, gotAAfterTL)
+	}
+
+	// Tenantless resend matching a tenantless stored span still deduplicates.
+	if res, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "tr-rls-tl", SpanID: "sp-tl-own", TenantID: "", StartNs: now + 60, InputText: "tenantless-original"},
+	}); err != nil || res.Accepted != 1 {
+		t.Fatalf("seed tenantless span: res=%+v err=%v", res, err)
+	}
+	resTLResend, errTLResend := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "tr-rls-tl", SpanID: "sp-tl-own", TenantID: "", StartNs: now + 61, InputText: "tenantless-resend"},
+		{TraceID: "tr-rls-tl", SpanID: "sp-tl-2", TenantID: "", StartNs: now + 62, InputText: "tenantless-2"},
+	})
+	if errTLResend != nil || resTLResend.Accepted != 1 || resTLResend.Duplicates != 1 || resTLResend.Rejected != 0 {
+		t.Fatalf("tenantless resend WriteResult = %+v err=%v, want Accepted=1 Duplicates=1 Rejected=0 err=nil", resTLResend, errTLResend)
+	}
 }
 
 func BenchmarkWriteSpans_NoRepeats(b *testing.B) {

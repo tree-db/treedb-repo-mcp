@@ -824,6 +824,22 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		return res, errors.New("traces: store is closed")
 	}
 
+	var (
+		callerPrincipal    collections.Principal
+		hasCallerPrincipal bool
+	)
+	if s.opts.EnableEngineRLS {
+		callerPrincipal, hasCallerPrincipal = collections.PrincipalFromContext(ctx)
+		if hasCallerPrincipal && !callerPrincipal.AllowBypass {
+			if len(callerPrincipal.EffectiveTenantIDs()) == 0 {
+				return res, collections.ErrRLSMissingPrincipal
+			}
+			if callerPrincipal.TenantID == "" {
+				return res, collections.ErrRLSDenied
+			}
+		}
+	}
+
 	ids := make([][]byte, 0, len(spans))
 	acceptedSpans := make([]SpanRecord, 0, len(spans))
 	rawJSONDocs := make([][]byte, 0, len(spans))
@@ -841,6 +857,15 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	changed := make(totalsChange)
 	for i := range spans {
 		sp := spans[i]
+		// Authorize every span against an explicit non-bypass RLS principal
+		// before deduplicating by (trace_id, span_id) so a mismatched-tenant
+		// repeat is rejected with ErrRLSDenied rather than skipped as a
+		// successful duplicate.
+		if s.opts.EnableEngineRLS && hasCallerPrincipal && !callerPrincipal.AllowBypass {
+			if sp.TenantID != callerPrincipal.TenantID {
+				return WriteResult{}, collections.ErrRLSDenied
+			}
+		}
 		tid := strings.TrimSpace(sp.TraceID)
 		sid := strings.TrimSpace(sp.SpanID)
 		if tid == "" || sid == "" {
@@ -1105,12 +1130,15 @@ func (s *TraceStore) dropStoredDuplicateSpans(
 			return nil, nil, nil, nil, 0, 0, err
 		}
 		lookupCtx := writeCtx
+		requireTenantless := false
 		if s.opts.EnableEngineRLS && !hasCallerPrincipal {
 			if tid := strings.TrimSpace(acceptedSpans[i].TenantID); tid != "" {
 				lookupCtx = collections.WithPrincipal(ctx, collections.Principal{TenantID: tid})
+			} else {
+				requireTenantless = true
 			}
 		}
-		exists, err := s.spanKeyExistsForWrite(ctx, lookupCtx, ids[i])
+		exists, err := s.spanKeyExistsForWrite(ctx, lookupCtx, ids[i], requireTenantless)
 		if err != nil {
 			return nil, nil, nil, nil, 0, 0, err
 		}
@@ -1134,7 +1162,7 @@ func (s *TraceStore) dropStoredDuplicateSpans(
 	return newIDs, newSpans, newDocs, newRedacted, dropped, droppedRedacted, nil
 }
 
-func (s *TraceStore) spanKeyExistsForWrite(ctx, lookupCtx context.Context, key []byte) (bool, error) {
+func (s *TraceStore) spanKeyExistsForWrite(ctx, lookupCtx context.Context, key []byte, requireTenantless bool) (bool, error) {
 	var (
 		raw []byte
 		err error
@@ -1144,13 +1172,25 @@ func (s *TraceStore) spanKeyExistsForWrite(ctx, lookupCtx context.Context, key [
 		if col == nil {
 			return false, errors.New("traces: store is closed")
 		}
-		if s.opts.EnableEngineRLS {
+		if requireTenantless {
+			raw, err = doccodec.GetJSONContext(lookupCtx, col, key)
+		} else if s.opts.EnableEngineRLS {
 			raw, err = col.GetContext(lookupCtx, key)
 		} else {
 			raw, err = col.Get(key)
 		}
 		if err == nil {
-			return len(raw) > 0, nil
+			if len(raw) == 0 {
+				return false, nil
+			}
+			if requireTenantless {
+				storedTenant, gErr := jsonparser.GetString(raw, "tenant_id")
+				if gErr != nil && !errors.Is(gErr, jsonparser.KeyPathNotFoundError) {
+					return false, nil
+				}
+				return strings.TrimSpace(storedTenant) == "", nil
+			}
+			return true, nil
 		}
 		if errors.Is(err, collections.ErrNotFound) {
 			return false, nil
