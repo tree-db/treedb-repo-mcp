@@ -42,15 +42,16 @@ const (
 	reachEdgeCacheMaxBytes        = 32 << 20
 	reachEdgeCacheMaxEntries      = 16384
 	reachEdgeCacheMaxEdgesPerPart = 2048
-	reachNoOpCheckMaxItems        = 2048
 	reachIncrementalMaxSeeds      = 256
 	reachIncrementalMaxAffected   = 2048
 )
 
-// reachIncrementalMaxStagedBytes and reachIncrementalMaxScannedEdges bound
-// transient RAM and RLock scan work during incremental reach updates before
-// falling back cleanly to the bounded full-rebuild path. Vars for test overrides.
+// reachNoOpCheckMaxItems, reachIncrementalMaxStagedBytes, and
+// reachIncrementalMaxScannedEdges bound no-op prechecks, transient RAM, and
+// RLock scan work during incremental reach updates before falling back cleanly
+// to the bounded full-rebuild path. Vars for test overrides.
 var (
+	reachNoOpCheckMaxItems          = 2048
 	reachIncrementalMaxStagedBytes  = reachBuildFlushBytes
 	reachIncrementalMaxScannedEdges = 32768
 )

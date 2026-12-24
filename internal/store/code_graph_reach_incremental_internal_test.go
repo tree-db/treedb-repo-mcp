@@ -488,4 +488,74 @@ func TestNativeCodeGraph_IncrementalReachSafetyAndBudgets(t *testing.T) {
 			t.Fatalf("expected brandnewcallee D1=[BigFileFn], got found=%v err=%v rec=%+v", found, err, rec)
 		}
 	})
+
+	t.Run("zero_dirty_seeds_above_noop_check_republishes_marker", func(t *testing.T) {
+		prevNoOpMax := reachNoOpCheckMaxItems
+		reachNoOpCheckMaxItems = 2
+		t.Cleanup(func() { reachNoOpCheckMaxItems = prevNoOpMax })
+
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		edges := []NativeCodeGraphEdge{
+			{
+				CallerName: "CallerA", CallerLower: "callera", CallerQualifiedName: "CallerA", CallerKind: "func",
+				CalleeName: "Leaf1", CalleeLower: "leaf1", CalleeQualifiedName: "Leaf1",
+				Lang: "go", Path: "noop.go", ParentID: "file:noop.go", Line: 10,
+			},
+			{
+				CallerName: "CallerA", CallerLower: "callera", CallerQualifiedName: "CallerA", CallerKind: "func",
+				CalleeName: "Leaf2", CalleeLower: "leaf2", CalleeQualifiedName: "Leaf2",
+				Lang: "go", Path: "noop.go", ParentID: "file:noop.go", Line: 20,
+			},
+			{
+				CallerName: "CallerA", CallerLower: "callera", CallerQualifiedName: "CallerA", CallerKind: "func",
+				CalleeName: "Leaf3", CalleeLower: "leaf3", CalleeQualifiedName: "Leaf3",
+				Lang: "go", Path: "noop.go", ParentID: "file:noop.go", Line: 30,
+			},
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:noop.go": edges}, nil, nil); err != nil {
+			t.Fatalf("seed noop.go: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReady(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+		}
+
+		// Replace with byte-identical edges exceeding reachNoOpCheckMaxItems=2 so
+		// the pre-mutation early-return is bypassed and m\x1freach is deleted, while
+		// UpdateBatch detects zero modified records (0 dirty seeds).
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:noop.go": edges}, []string{"file:noop.go"}, nil); err != nil {
+			t.Fatalf("noop replace: %v", err)
+		}
+		if st.HasCodeGraphReachIndex() {
+			t.Fatalf("expected readiness marker to be invalidated above reachNoOpCheckMaxItems")
+		}
+		stats, err := st.RebuildCodeGraphReachIndex()
+		if err != nil {
+			t.Fatalf("rebuild: %v", err)
+		}
+		if !stats.Incremental || stats.SymbolsIndexed != 0 {
+			t.Fatalf("expected Incremental=true with SymbolsIndexed=0 on zero-dirty-seed republish, got %+v", stats)
+		}
+		if !st.HasCodeGraphReachIndex() {
+			t.Fatalf("expected readiness marker to be restored after zero-dirty-seed republish")
+		}
+		view, err := st.AcquireNativeGraphSnapshot()
+		if err != nil {
+			t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+		}
+		rec, found, err := view.GetCodeGraphReach("leaf2")
+		_ = view.Close()
+		if err != nil || !found || len(rec.D1) != 1 || rec.D1[0].CallerName != "CallerA" {
+			t.Fatalf("expected preserved leaf2 D1=[CallerA], got found=%v err=%v rec=%+v", found, err, rec)
+		}
+	})
 }
