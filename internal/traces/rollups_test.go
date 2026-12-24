@@ -15,6 +15,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"treedb.dev/collections"
+
 	"github.com/tree-db/treedb-repo-mcp/internal/crypto"
 )
 
@@ -900,28 +902,48 @@ func TestRollups_DefaultMaxScanSpansHonoredInColumnar(t *testing.T) {
 		t.Fatalf("colStore.WriteSpans: %v", err)
 	}
 
-	// Default MaxScanSpans=0 must honor defaultMaxScanSpans identically across
-	// row-scan and columnar stores (capped at 20 with Truncated=true).
+	// Default MaxScanSpans=0 must NOT discard completed columnar results
+	// against defaultMaxScanSpans (row-scan still caps at 20 with Truncated=true,
+	// while columnar returns the exact full-window 35-span aggregate).
 	defaultQ := RollupQuery{
 		SinceNs:       base.Add(-2 * time.Hour).UnixNano(),
 		UntilNs:       base.Add(time.Hour).UnixNano(),
 		ForceColumnar: true,
 	}
-	wantTrunc, err := rowStore.ComputeRollups(ctx, defaultQ)
+	wantRowTrunc, err := rowStore.ComputeRollups(ctx, defaultQ)
 	if err != nil {
 		t.Fatalf("rowStore default ComputeRollups: %v", err)
 	}
-	gotTrunc, err := colStore.ComputeRollups(ctx, defaultQ)
+	gotColFull, err := colStore.ComputeRollups(ctx, defaultQ)
 	if err != nil {
 		t.Fatalf("colStore default ComputeRollups: %v", err)
 	}
-	if !wantTrunc.Truncated || !gotTrunc.Truncated {
-		t.Fatalf("expected Truncated=true for both stores, got row=%v col=%v", wantTrunc.Truncated, gotTrunc.Truncated)
+	if !wantRowTrunc.Truncated || wantRowTrunc.TotalSpans != 20 {
+		t.Fatalf("expected rowStore Truncated=true TotalSpans=20, got truncated=%v total=%d", wantRowTrunc.Truncated, wantRowTrunc.TotalSpans)
 	}
-	if gotTrunc.TotalSpans != 20 {
-		t.Fatalf("expected TotalSpans=20, got %d", gotTrunc.TotalSpans)
+	if !gotColFull.ColumnarAggUsed || gotColFull.Truncated || gotColFull.TotalSpans != 35 {
+		t.Fatalf("expected colStore uncapped columnar TotalSpans=35 Truncated=false, got columnar=%v truncated=%v total=%d path=%q", gotColFull.ColumnarAggUsed, gotColFull.Truncated, gotColFull.TotalSpans, gotColFull.ExecutionPath)
 	}
-	assertRollupParity(t, "default_max_scan_truncated", gotTrunc, wantTrunc)
+
+	// Explicit small MaxScanSpans > 0 preserves newest-N truncation parity across both stores.
+	capQ := RollupQuery{
+		SinceNs:       base.Add(-2 * time.Hour).UnixNano(),
+		UntilNs:       base.Add(time.Hour).UnixNano(),
+		MaxScanSpans:  15,
+		ForceColumnar: true,
+	}
+	wantTrunc, err := rowStore.ComputeRollups(ctx, capQ)
+	if err != nil {
+		t.Fatalf("rowStore cap ComputeRollups: %v", err)
+	}
+	gotTrunc, err := colStore.ComputeRollups(ctx, capQ)
+	if err != nil {
+		t.Fatalf("colStore cap ComputeRollups: %v", err)
+	}
+	if !wantTrunc.Truncated || !gotTrunc.Truncated || gotTrunc.TotalSpans != 15 {
+		t.Fatalf("expected explicit MaxScanSpans=15 truncated parity, got row=%v col=%v total=%d", wantTrunc.Truncated, gotTrunc.Truncated, gotTrunc.TotalSpans)
+	}
+	assertRollupParity(t, "explicit_small_max_scan_truncated", gotTrunc, wantTrunc)
 
 	// Explicit MaxScanSpans above the window count must stay on the columnar path.
 	fullQ := RollupQuery{
@@ -1763,5 +1785,378 @@ func TestNormalizeErrorMessage(t *testing.T) {
 		if len(got) > maxNormalizedErrorBytes || len(got) < maxNormalizedErrorBytes-5 || strings.ToValidUTF8(got, "?") != got {
 			t.Errorf("cap: got %d bytes %q", len(got), got)
 		}
+	}
+}
+
+func TestComputeRollups_ColumnarInAndEnforceRLS(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	t.Run("agent_sessions_columnar_in_and_disjunction_parity", func(t *testing.T) {
+		rowStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "row-db"), TraceStoreOptions{DisableColumnar: true})
+		if err != nil {
+			t.Fatalf("OpenTraceStore row: %v", err)
+		}
+		defer rowStore.Close()
+		colStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "col-db"), TraceStoreOptions{DisableColumnar: false})
+		if err != nil {
+			t.Fatalf("OpenTraceStore col: %v", err)
+		}
+		defer colStore.Close()
+
+		// Write 3 separate batches (3 typed_column_part parts) so zone pruning can
+		// skip non-matching parts and disjunction soundness across parts is tested.
+		batches := [][]SpanRecord{
+			// Part 0: pure session-matched spans (no agent_id recorded, like Claude/Codex clients).
+			{
+				{TraceID: "tr-s1", SpanID: "sp-1", SessionID: "sess-a", AgentID: "", Repo: "tree-db/treedb", Status: "ok", StartNs: base.Add(-10 * time.Hour).UnixNano(), DurationMs: 100, InputTokens: 500, CostUSD: 0.01},
+				{TraceID: "tr-s2", SpanID: "sp-2", SessionID: "sess-b", AgentID: "other-agent", Repo: "tree-db/treedb", Status: "error", ErrorType: "timeout", ErrorMessage: "timed out", StartNs: base.Add(-9 * time.Hour).UnixNano(), DurationMs: 250, InputTokens: 300, CostUSD: 0.02},
+			},
+			// Part 1: unrelated sessions only (should be zone-pruned when querying sess-a/sess-b without direct agent matches).
+			{
+				{TraceID: "tr-u1", SpanID: "sp-3", SessionID: "sess-z1", AgentID: "someone-else", Repo: "tree-db/treedb", Status: "ok", StartNs: base.Add(-8 * time.Hour).UnixNano(), DurationMs: 40, InputTokens: 100, CostUSD: 0.005},
+				{TraceID: "tr-u2", SpanID: "sp-4", SessionID: "sess-z2", AgentID: "", Repo: "tree-db/treedb", Status: "ok", StartNs: base.Add(-7 * time.Hour).UnixNano(), DurationMs: 60, InputTokens: 150, CostUSD: 0.005},
+			},
+			// Part 2: direct agent_id match on a different session (tests OR soundness with AgentSessions).
+			{
+				{TraceID: "tr-w1", SpanID: "sp-5", SessionID: "sess-w1", AgentID: "worker-alpha", Repo: "tree-db/treedb", Status: "ok", StartNs: base.Add(-6 * time.Hour).UnixNano(), DurationMs: 180, InputTokens: 400, CostUSD: 0.03},
+			},
+		}
+		for i, b := range batches {
+			if _, err := rowStore.WriteSpans(ctx, b); err != nil {
+				t.Fatalf("rowStore.WriteSpans(%d): %v", i, err)
+			}
+			if _, err := colStore.WriteSpans(ctx, b); err != nil {
+				t.Fatalf("colStore.WriteSpans(%d): %v", i, err)
+			}
+		}
+
+		// Case 1: registered agent with no direct agent_id spans -> ColumnZoneOpIn on session_id.
+		var inStats collections.ColumnarBatchScanStats
+		inHook := func(st collections.ColumnarBatchScanStats) { inStats = st }
+		onColumnarScanStats.Store(&inHook)
+		t.Cleanup(func() { onColumnarScanStats.Store(nil) })
+
+		qIn := RollupQuery{
+			SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
+			UntilNs:       base.Add(time.Hour).UnixNano(),
+			AgentID:       "registered-no-direct-tag",
+			AgentSessions: []string{"sess-a", "sess-b"},
+			ForceColumnar: true,
+		}
+		wantIn, err := rowStore.ComputeRollups(ctx, qIn)
+		if err != nil {
+			t.Fatalf("rowStore qIn: %v", err)
+		}
+		gotIn, err := colStore.ComputeRollups(ctx, qIn)
+		if err != nil {
+			t.Fatalf("colStore qIn: %v", err)
+		}
+		onColumnarScanStats.Store(nil)
+		if !gotIn.ColumnarAggUsed {
+			t.Fatalf("expected ColumnarAggUsed=true for agentSessions IN query, got path=%q", gotIn.ExecutionPath)
+		}
+		if gotIn.TotalSpans != 2 {
+			t.Fatalf("qIn TotalSpans=%d, want 2", gotIn.TotalSpans)
+		}
+		if inStats.PartsPruned == 0 {
+			t.Fatalf("expected ColumnZoneOpIn on session_id to prune non-matching parts (PartsTotal=%d PartsPruned=%d PartsScanned=%d)", inStats.PartsTotal, inStats.PartsPruned, inStats.PartsScanned)
+		}
+		assertRollupParity(t, "agent_sessions_in", gotIn, wantIn)
+
+		// Case 2: disjunction across parts (agent_id="worker-alpha" in Part 2 OR session_id IN {"sess-b"} in Part 0).
+		qOr := RollupQuery{
+			SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
+			UntilNs:       base.Add(time.Hour).UnixNano(),
+			AgentID:       "worker-alpha",
+			AgentSessions: []string{"sess-b"},
+			ForceColumnar: true,
+		}
+		wantOr, err := rowStore.ComputeRollups(ctx, qOr)
+		if err != nil {
+			t.Fatalf("rowStore qOr: %v", err)
+		}
+		gotOr, err := colStore.ComputeRollups(ctx, qOr)
+		if err != nil {
+			t.Fatalf("colStore qOr: %v", err)
+		}
+		if !gotOr.ColumnarAggUsed {
+			t.Fatalf("expected ColumnarAggUsed=true for agent_id OR agentSessions query, got path=%q", gotOr.ExecutionPath)
+		}
+		if gotOr.TotalSpans != 2 {
+			t.Fatalf("qOr TotalSpans=%d, want 2", gotOr.TotalSpans)
+		}
+		assertRollupParity(t, "agent_sessions_or_disjunction", gotOr, wantOr)
+	})
+
+	t.Run("engine_rls_tenant_scoped_columnar_zero_leaks", func(t *testing.T) {
+		rowStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "row-rls-db"), TraceStoreOptions{
+			DisableColumnar: true,
+			EnableEngineRLS: true,
+		})
+		if err != nil {
+			t.Fatalf("OpenTraceStore row RLS: %v", err)
+		}
+		defer rowStore.Close()
+		colStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "col-rls-db"), TraceStoreOptions{
+			DisableColumnar: false,
+			EnableEngineRLS: true,
+		})
+		if err != nil {
+			t.Fatalf("OpenTraceStore col RLS: %v", err)
+		}
+		defer colStore.Close()
+
+		// Separate tenant parts plus a mixed-tenant part to exercise both zone pruning and batch.Visible masking.
+		batches := [][]SpanRecord{
+			{
+				{TraceID: "tr-ta-1", SpanID: "sp-1", TenantID: "tenant-alpha", Repo: "tree-db/treedb", Status: "ok", StartNs: base.Add(-12 * time.Hour).UnixNano(), DurationMs: 120, InputTokens: 1000, CostUSD: 0.05},
+				{TraceID: "tr-ta-2", SpanID: "sp-2", TenantID: "tenant-alpha", Repo: "tree-db/treedb", Status: "error", ErrorType: "rate_limit", ErrorMessage: "alpha secret error", StartNs: base.Add(-11 * time.Hour).UnixNano(), DurationMs: 220, InputTokens: 400, CostUSD: 0.02},
+			},
+			{
+				{TraceID: "tr-tb-1", SpanID: "sp-3", TenantID: "tenant-beta", Repo: "tree-db/treedb", Status: "error", ErrorType: "timeout", ErrorMessage: "beta secret error", StartNs: base.Add(-10 * time.Hour).UnixNano(), DurationMs: 999, InputTokens: 9000, CostUSD: 0.99},
+			},
+			{
+				{TraceID: "tr-ta-3", SpanID: "sp-4", TenantID: "tenant-alpha", Repo: "tree-db/treedb", Status: "ok", StartNs: base.Add(-9 * time.Hour).UnixNano(), DurationMs: 80, InputTokens: 600, CostUSD: 0.03},
+				{TraceID: "tr-tb-2", SpanID: "sp-5", TenantID: "tenant-beta", Repo: "tree-db/treedb", Status: "ok", StartNs: base.Add(-8 * time.Hour).UnixNano(), DurationMs: 777, InputTokens: 7000, CostUSD: 0.77},
+			},
+		}
+		for i, b := range batches {
+			if _, err := rowStore.WriteSpans(ctx, b); err != nil {
+				t.Fatalf("rowStore.WriteSpans(%d): %v", i, err)
+			}
+			if _, err := colStore.WriteSpans(ctx, b); err != nil {
+				t.Fatalf("colStore.WriteSpans(%d): %v", i, err)
+			}
+		}
+
+		// 1. Tenant-scoped query via Scope.TenantID.
+		var rlsStats collections.ColumnarBatchScanStats
+		rlsHook := func(st collections.ColumnarBatchScanStats) { rlsStats = st }
+		onColumnarScanStats.Store(&rlsHook)
+		t.Cleanup(func() { onColumnarScanStats.Store(nil) })
+
+		qTenant := RollupQuery{
+			SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
+			UntilNs:       base.Add(time.Hour).UnixNano(),
+			Scope:         &SecurityContext{TenantID: "tenant-alpha"},
+			ForceColumnar: true,
+		}
+		wantTenant, err := rowStore.ComputeRollups(ctx, qTenant)
+		if err != nil {
+			t.Fatalf("rowStore tenant RLS: %v", err)
+		}
+		gotTenant, err := colStore.ComputeRollups(ctx, qTenant)
+		if err != nil {
+			t.Fatalf("colStore tenant RLS: %v", err)
+		}
+		onColumnarScanStats.Store(nil)
+		if !gotTenant.ColumnarAggUsed {
+			t.Fatalf("expected ColumnarAggUsed=true with EnableEngineRLS tenant scope, got path=%q", gotTenant.ExecutionPath)
+		}
+		if rlsStats.PartsPruned == 0 {
+			t.Fatalf("expected EngineRLS tenant zone pruning to prune tenant-beta part (PartsTotal=%d PartsPruned=%d PartsScanned=%d)", rlsStats.PartsTotal, rlsStats.PartsPruned, rlsStats.PartsScanned)
+		}
+		if gotTenant.TotalSpans != 3 || gotTenant.InputTokens != 2000 {
+			t.Fatalf("unexpected tenant-alpha totals: %+v", gotTenant)
+		}
+		for _, eg := range gotTenant.TopErrors {
+			if strings.Contains(eg.SampleMessage, "beta secret") || eg.ErrorType == "timeout" {
+				t.Fatalf("cross-tenant leak in TopErrors: %+v", eg)
+			}
+		}
+		assertRollupParity(t, "engine_rls_tenant_alpha", gotTenant, wantTenant)
+
+		// 2. Context-attached Principal without Scope (verifies engine RLS enforcement independent of Scope).
+		ctxAlpha := collections.WithPrincipal(ctx, collections.Principal{TenantID: "tenant-alpha"})
+		qCtxPrincipal := RollupQuery{
+			SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
+			UntilNs:       base.Add(time.Hour).UnixNano(),
+			ForceColumnar: true,
+		}
+		gotCtxPrincipal, err := colStore.ComputeRollups(ctxAlpha, qCtxPrincipal)
+		if err != nil {
+			t.Fatalf("colStore ctx principal RLS: %v", err)
+		}
+		if !gotCtxPrincipal.ColumnarAggUsed {
+			t.Fatalf("expected ColumnarAggUsed=true with context Principal RLS, got path=%q", gotCtxPrincipal.ExecutionPath)
+		}
+		assertRollupParity(t, "engine_rls_ctx_principal", gotCtxPrincipal, wantTenant)
+
+		// 3. Unscoped admin caller (Scope == nil, no ctx principal -> AllowBypass: true).
+		qAdmin := RollupQuery{
+			SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
+			UntilNs:       base.Add(time.Hour).UnixNano(),
+			ForceColumnar: true,
+		}
+		wantAdmin, err := rowStore.ComputeRollups(ctx, qAdmin)
+		if err != nil {
+			t.Fatalf("rowStore admin bypass: %v", err)
+		}
+		gotAdmin, err := colStore.ComputeRollups(ctx, qAdmin)
+		if err != nil {
+			t.Fatalf("colStore admin bypass: %v", err)
+		}
+		if !gotAdmin.ColumnarAggUsed {
+			t.Fatalf("expected ColumnarAggUsed=true for admin bypass, got path=%q", gotAdmin.ExecutionPath)
+		}
+		if gotAdmin.TotalSpans != 5 {
+			t.Fatalf("admin bypass TotalSpans=%d, want 5", gotAdmin.TotalSpans)
+		}
+		assertRollupParity(t, "engine_rls_admin_bypass", gotAdmin, wantAdmin)
+	})
+
+	t.Run("exceeds_default_max_scan_spans_returns_exact_uncapped_columnar", func(t *testing.T) {
+		prevDefault := defaultMaxScanSpans
+		defaultMaxScanSpans = 20
+		t.Cleanup(func() { defaultMaxScanSpans = prevDefault })
+
+		colStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "col-uncapped-db"), TraceStoreOptions{DisableColumnar: false})
+		if err != nil {
+			t.Fatalf("OpenTraceStore col: %v", err)
+		}
+		defer colStore.Close()
+
+		const total = 45
+		spans := make([]SpanRecord, total)
+		for i := range spans {
+			spans[i] = SpanRecord{
+				TraceID:     fmt.Sprintf("tr-u-%03d", i/3),
+				SpanID:      fmt.Sprintf("sp-u-%03d", i),
+				Repo:        "tree-db/treedb-repo-mcp",
+				Status:      "ok",
+				StartNs:     base.Add(-time.Duration(i) * time.Minute).UnixNano(),
+				DurationMs:  int64(10 + i),
+				InputTokens: 100,
+			}
+		}
+		if _, err := colStore.WriteSpans(ctx, spans); err != nil {
+			t.Fatalf("WriteSpans: %v", err)
+		}
+
+		// Default MaxScanSpans == 0 must NOT discard completed columnar aggregate.
+		got, err := colStore.ComputeRollups(ctx, RollupQuery{
+			SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
+			UntilNs:       base.Add(time.Hour).UnixNano(),
+			ForceColumnar: true,
+		})
+		if err != nil {
+			t.Fatalf("ComputeRollups default: %v", err)
+		}
+		if !got.ColumnarAggUsed {
+			t.Fatalf("expected ColumnarAggUsed=true, got path=%q", got.ExecutionPath)
+		}
+		if got.Truncated || !got.Complete {
+			t.Fatalf("expected Truncated=false Complete=true, got truncated=%v complete=%v", got.Truncated, got.Complete)
+		}
+		if got.TotalSpans != total || got.InputTokens != total*100 {
+			t.Fatalf("expected exact TotalSpans=%d InputTokens=%d, got %d / %d", total, total*100, got.TotalSpans, got.InputTokens)
+		}
+
+		// Explicit caller override MaxScanSpans > 0 is preserved.
+		gotCap, err := colStore.ComputeRollups(ctx, RollupQuery{
+			SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
+			UntilNs:       base.Add(time.Hour).UnixNano(),
+			MaxScanSpans:  12,
+			ForceColumnar: true,
+		})
+		if err != nil {
+			t.Fatalf("ComputeRollups explicit cap: %v", err)
+		}
+		if !gotCap.Truncated || gotCap.TotalSpans != 12 {
+			t.Fatalf("expected explicit MaxScanSpans=12 to truncate at 12, got truncated=%v total=%d", gotCap.Truncated, gotCap.TotalSpans)
+		}
+	})
+}
+
+func TestComputeRollups_AllowedReposMixedCaseParity(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	rowStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "row-case-db"), TraceStoreOptions{DisableColumnar: true})
+	if err != nil {
+		t.Fatalf("OpenTraceStore row: %v", err)
+	}
+	defer rowStore.Close()
+	colStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "col-case-db"), TraceStoreOptions{DisableColumnar: false})
+	if err != nil {
+		t.Fatalf("OpenTraceStore col: %v", err)
+	}
+	defer colStore.Close()
+
+	// Write each mixed-case repo in its OWN batch/part so a buggy case-sensitive
+	// ColumnZoneOpIn pushdown would falsely prune entire parts!
+	batches := [][]SpanRecord{
+		{
+			{TraceID: "tr-mc-1", SpanID: "sp-1", Repo: "Tree-DB/TreeDB-Repo-MCP", Status: "ok", StartNs: base.Add(-5 * time.Hour).UnixNano(), DurationMs: 50, InputTokens: 200},
+		},
+		{
+			{TraceID: "tr-mc-2", SpanID: "sp-2", Repo: "SNISSN/GoMap", Status: "error", ErrorType: "timeout", ErrorMessage: "mixed case err", StartNs: base.Add(-4 * time.Hour).UnixNano(), DurationMs: 150, InputTokens: 300},
+		},
+		{
+			{TraceID: "tr-mc-3", SpanID: "sp-3", Repo: "  Tree-DB/TreeDB-Repo-MCP  ", Status: "ok", StartNs: base.Add(-3 * time.Hour).UnixNano(), DurationMs: 75, InputTokens: 400},
+		},
+		{
+			{TraceID: "tr-mc-4", SpanID: "sp-4", Repo: "OtherOrg/Excluded-Repo", Status: "ok", StartNs: base.Add(-2 * time.Hour).UnixNano(), DurationMs: 999, InputTokens: 9000},
+		},
+	}
+	for i, b := range batches {
+		if _, err := rowStore.WriteSpans(ctx, b); err != nil {
+			t.Fatalf("rowStore.WriteSpans(%d): %v", i, err)
+		}
+		if _, err := colStore.WriteSpans(ctx, b); err != nil {
+			t.Fatalf("colStore.WriteSpans(%d): %v", i, err)
+		}
+	}
+
+	q := RollupQuery{
+		SinceNs: base.Add(-48 * time.Hour).UnixNano(),
+		UntilNs: base.Add(time.Hour).UnixNano(),
+		Scope: &SecurityContext{
+			AllowedRepos: []string{"tree-db/treedb-repo-mcp", "snissn/gomap"},
+		},
+		ForceColumnar: true,
+	}
+	want, err := rowStore.ComputeRollups(ctx, q)
+	if err != nil {
+		t.Fatalf("rowStore ComputeRollups: %v", err)
+	}
+	got, err := colStore.ComputeRollups(ctx, q)
+	if err != nil {
+		t.Fatalf("colStore ComputeRollups: %v", err)
+	}
+	if !got.ColumnarAggUsed {
+		t.Fatalf("expected ColumnarAggUsed=true for AllowedRepos mixed-case query, got path=%q", got.ExecutionPath)
+	}
+	if got.TotalSpans != 3 || got.InputTokens != 900 {
+		t.Fatalf("expected 3 mixed-case matching spans (900 tokens), got spans=%d tokens=%d", got.TotalSpans, got.InputTokens)
+	}
+	assertRollupParity(t, "allowed_repos_mixed_case", got, want)
+
+	// Verify buildStringColFilterMask over DictBytes performs zero per-entry string heap allocations
+	// (only the single []bool mask slice allocation).
+	dictCol := collections.ProjectedColumnSlice{
+		DictCodes: []int64{0, 1, 2, 3},
+		DictBytes: [][]byte{
+			[]byte("Tree-DB/TreeDB-Repo-MCP"),
+			[]byte("SNISSN/GoMap"),
+			[]byte("  Tree-DB/TreeDB-Repo-MCP  "),
+			[]byte("OtherOrg/Excluded-Repo"),
+		},
+	}
+	allowedSet := map[string]struct{}{
+		"tree-db/treedb-repo-mcp": {},
+		"snissn/gomap":            {},
+	}
+	pred := func(b []byte) bool { return matchLowerTrimmedSet(b, allowedSet) }
+	mask, anyMatch := buildStringColFilterMask(&dictCol, pred)
+	if !anyMatch || len(mask) != 4 || !mask[0] || !mask[1] || !mask[2] || mask[3] {
+		t.Fatalf("unexpected DictBytes mask=%v anyMatch=%v", mask, anyMatch)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _ = buildStringColFilterMask(&dictCol, pred)
+	})
+	if allocs > 1 {
+		t.Fatalf("buildStringColFilterMask allocated %.1f times per call (want <= 1 for mask slice, 0 per-entry string allocs)", allocs)
 	}
 }

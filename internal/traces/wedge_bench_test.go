@@ -8,11 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/crypto"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
@@ -538,6 +542,722 @@ func BenchmarkTracesEncryptionOverhead(b *testing.B) {
 			}
 			b.ReportMetric(float64(last.DocFetches), "doc_fetches")
 			reportMemMetrics(b)
+		})
+	}
+}
+
+type columnarBenchCorpus struct {
+	label      string
+	totalSpans int
+}
+
+func parseColumnarBenchSizes() []columnarBenchCorpus {
+	defaultSizes := []columnarBenchCorpus{
+		{label: "50k", totalSpans: 50_000},
+		{label: "250k", totalSpans: 250_000},
+		{label: "1M", totalSpans: 1_000_000},
+	}
+	raw := strings.TrimSpace(os.Getenv("TREEDB_TRACES_COL_BENCH_SIZES"))
+	if raw == "" {
+		if testing.Short() {
+			return defaultSizes[:1]
+		}
+		return defaultSizes
+	}
+	var out []columnarBenchCorpus
+	for _, tok := range strings.Split(raw, ",") {
+		tok = strings.TrimSpace(strings.ToLower(tok))
+		switch tok {
+		case "50k", "50000":
+			out = append(out, columnarBenchCorpus{label: "50k", totalSpans: 50_000})
+		case "250k", "250000":
+			out = append(out, columnarBenchCorpus{label: "250k", totalSpans: 250_000})
+		case "1m", "1000000":
+			out = append(out, columnarBenchCorpus{label: "1M", totalSpans: 1_000_000})
+		default:
+			if n, err := strconv.Atoi(tok); err == nil && n >= 1000 {
+				out = append(out, columnarBenchCorpus{label: fmt.Sprintf("%dk", n/1000), totalSpans: n})
+			}
+		}
+	}
+	if len(out) == 0 {
+		return defaultSizes
+	}
+	return out
+}
+
+// generateColumnarBenchBatch produces realistic chronological 30-day spans with
+// time-localized agent sessions (so ColumnZoneOpIn on session_id exercises real
+// part pruning) and multi-tenant data for Engine RLS evaluation.
+func generateColumnarBenchBatch(base time.Time, startSeq, count, totalSpans int) []SpanRecord {
+	repos := []string{"snissn/gomap", "tree-db/treedb-repo-mcp", "tree-db/treedb-site"}
+	clients := []string{"agy", "codex", "claude"}
+	models := []string{"claude-sonnet-4-6", "gpt-5", "gemini-2.5-pro"}
+	tenants := []string{"tenant-alpha", "tenant-beta"}
+	errTypes := []string{"timeout", "rate_limit", "context_length", "tool_failure"}
+	ops := []string{"agent.turn", "llm.chat", "tool.call"}
+
+	const windowSpan = 30 * 24 * time.Hour
+	out := make([]SpanRecord, count)
+	for i := 0; i < count; i++ {
+		seq := startSeq + i
+		frac := float64(seq) / float64(max(totalSpans-1, 1))
+		ts := base.Add(-windowSpan + time.Duration(frac*float64(windowSpan)))
+
+		// Group sessions into chronological epochs (~4000 spans per epoch, 8 sessions/epoch)
+		// matching realistic agent sessions that live for hours rather than 30 days.
+		epoch := seq / 4000
+		sessionID := fmt.Sprintf("sess-%05d", epoch*8+(seq%8))
+
+		// Partition tenants cleanly across 16k-span blocks with occasional overlap so
+		// Engine RLS exercises both part-level zone pruning and batch.Visible masking.
+		tenant := tenants[(seq/16384)%len(tenants)]
+		if seq%997 == 0 {
+			tenant = tenants[1-((seq/16384)%len(tenants))]
+		}
+
+		status := "ok"
+		errType := ""
+		errMsg := ""
+		if seq%20 == 0 {
+			status = "error"
+			errType = errTypes[(seq/20)%len(errTypes)]
+			errMsg = fmt.Sprintf("request failed (%s) on worker shard %d", errType, seq%17)
+		}
+
+		out[i] = SpanRecord{
+			TraceID:           fmt.Sprintf("tr-%07d", seq/3),
+			SpanID:            fmt.Sprintf("sp-%07d", seq),
+			SessionID:         sessionID,
+			AgentID:           fmt.Sprintf("agent-%02d", seq%16),
+			Client:            clients[seq%len(clients)],
+			Host:              "bench-host",
+			Repo:              repos[seq%len(repos)],
+			OpName:            ops[seq%len(ops)],
+			Provider:          "anthropic",
+			Model:             models[seq%len(models)],
+			Status:            status,
+			ErrorType:         errType,
+			ErrorMessage:      errMsg,
+			StartNs:           ts.UnixNano(),
+			DurationMs:        int64(20 + (seq*73)%2400),
+			InputTokens:       int64(800 + (seq%40)*50),
+			OutputTokens:      int64(150 + (seq%25)*20),
+			ReasoningTokens:   int64((seq % 6) * 40),
+			CacheReadTokens:   int64(400 + (seq%30)*40),
+			CacheCreateTokens: int64((seq % 5) * 30),
+			CostUSD:           0.002 + float64(seq%20)*0.00075,
+			CostSource:        costEstimated,
+			TenantID:          tenant,
+			InputText:         fmt.Sprintf("turn=%d repo=%s model=%s", seq, repos[seq%len(repos)], models[seq%len(models)]),
+			OutputText:        fmt.Sprintf("ok turn=%d", seq),
+		}
+	}
+	return out
+}
+
+func openOrBuildColumnarBenchStore(b *testing.B, totalSpans int, base time.Time) (*TraceStore, func()) {
+	b.Helper()
+	ctx := context.Background()
+	opts := TraceStoreOptions{
+		DisableColumnar: false,
+		EnableBM25:      false,
+		EnableEngineRLS: true,
+		AutoFlushBytes:  64 << 20,
+	}
+
+	cacheRoot := strings.TrimSpace(os.Getenv("TREEDB_TRACES_BENCH_CACHE_DIR"))
+	var dir string
+	if cacheRoot != "" {
+		dir = filepath.Join(cacheRoot, fmt.Sprintf("col-bench-%d", totalSpans))
+		readyMarker := filepath.Join(dir, ".ready")
+		if _, err := os.Stat(readyMarker); err == nil {
+			ts, err := OpenTraceStore(dir, opts)
+			if err != nil {
+				b.Fatalf("OpenTraceStore cached(%s): %v", dir, err)
+			}
+			return ts, func() { _ = ts.Close() }
+		}
+		_ = os.RemoveAll(dir)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			b.Fatalf("MkdirAll(%s): %v", dir, err)
+		}
+	} else {
+		dir = filepath.Join(b.TempDir(), fmt.Sprintf("col-bench-%d", totalSpans))
+	}
+
+	ts, err := OpenTraceStore(dir, opts)
+	if err != nil {
+		b.Fatalf("OpenTraceStore(%s): %v", dir, err)
+	}
+	const batchSize = 2000
+	for off := 0; off < totalSpans; off += batchSize {
+		n := min(batchSize, totalSpans-off)
+		batch := generateColumnarBenchBatch(base, off, n, totalSpans)
+		if _, err := ts.WriteSpans(ctx, batch); err != nil {
+			_ = ts.Close()
+			b.Fatalf("WriteSpans(off=%d): %v", off, err)
+		}
+	}
+	if err := ts.SyncDurable(); err != nil {
+		_ = ts.Close()
+		b.Fatalf("SyncDurable: %v", err)
+	}
+	if _, err := ts.CompactColumnParts(ctx); err != nil {
+		_ = ts.Close()
+		b.Fatalf("CompactColumnParts: %v", err)
+	}
+	if err := ts.SyncDurable(); err != nil {
+		_ = ts.Close()
+		b.Fatalf("SyncDurable post-compact: %v", err)
+	}
+	if cacheRoot != "" {
+		_ = os.WriteFile(filepath.Join(dir, ".ready"), []byte("ok\n"), 0o644)
+	}
+	return ts, func() { _ = ts.Close() }
+}
+
+func reportBenchLatencyAndStats(b *testing.B, durs []time.Duration, stats collections.ColumnarBatchScanStats, docFetches, spansMatched int) {
+	b.Helper()
+	if len(durs) > 0 {
+		sorted := make([]int64, len(durs))
+		for i, d := range durs {
+			sorted[i] = d.Nanoseconds()
+		}
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+		b.ReportMetric(float64(percentileInt64(sorted, 0.50))/1e6, "p50_ms")
+		b.ReportMetric(float64(percentileInt64(sorted, 0.95))/1e6, "p95_ms")
+	}
+	b.ReportMetric(float64(stats.PartsTotal), "parts_total")
+	b.ReportMetric(float64(stats.PartsPruned), "parts_pruned")
+	b.ReportMetric(float64(stats.PartsScanned), "parts_scanned")
+	b.ReportMetric(float64(docFetches), "doc_fetches")
+	b.ReportMetric(float64(spansMatched), "spans")
+	reportMemMetrics(b)
+}
+
+// protoColumnarRollup executes a pure ScanProjectedColumnsParallel rollup over
+// [sinceNs, untilNs] comparing exact sort.Slice(durations) vs O(1)-memory
+// log-histogram latency sketching (matching totals_block.go's 1%-error buckets).
+func protoColumnarRollup(ctx context.Context, ts *TraceStore, sinceNs, untilNs int64, useSketch bool) (spans int, p50, p95 float64, stats collections.ColumnarBatchScanStats, err error) {
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	col := ts.spansCollection()
+	rlsCtx := ts.rlsScopeContext(ctx, nil)
+
+	colNames := []string{
+		"start_ns",
+		"trace_id",
+		"duration_ms",
+		"input_tokens",
+		"output_tokens",
+		"reasoning_tokens",
+		"cache_read_tokens",
+		"cache_create_tokens",
+		"cost_usd",
+	}
+	zonePreds := []collections.ColumnZonePredicate{
+		{Column: "start_ns", Op: collections.ColumnZoneOpGte, IntVal: sinceNs},
+		{Column: "start_ns", Op: collections.ColumnZoneOpLte, IntVal: untilNs},
+	}
+	workers := min(max(runtime.GOMAXPROCS(0), 1), 8)
+
+	type workerAcc struct {
+		spans     int
+		inTok     int64
+		outTok    int64
+		reasTok   int64
+		cacheR    int64
+		cacheC    int64
+		costUSD   float64
+		durations []int64
+		hist      [histogramBuckets]int64
+		histCount int64
+	}
+	var mu sync.Mutex
+	accs := make([]*workerAcc, workers)
+	getAcc := func(id int) *workerAcc {
+		if id >= 0 && id < len(accs) {
+			if a := accs[id]; a != nil {
+				return a
+			}
+			a := &workerAcc{}
+			if !useSketch {
+				a.durations = make([]int64, 0, 1024)
+			}
+			accs[id] = a
+			return a
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		a := &workerAcc{}
+		accs = append(accs, a)
+		return a
+	}
+
+	stats, err = col.ScanProjectedColumnsParallel(rlsCtx, colNames, collections.ColumnarBatchScanOptions{
+		Workers:                       workers,
+		ZonePredicates:                zonePreds,
+		EnforceRLS:                    ts.opts.EnableEngineRLS,
+		SkipStringDictMaterialization: true,
+		PopulateDictHashes:            true,
+	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+		if batch == nil || batch.Rows == 0 {
+			return nil
+		}
+		acc := getAcc(workerID)
+		rows := batch.Rows
+		cols := batch.Columns
+		vis := batch.Visible
+		starts := cols[0].Int64s
+		durs := cols[2].Int64s
+		inToks := cols[3].Int64s
+		outToks := cols[4].Int64s
+		reasToks := cols[5].Int64s
+		cacheRs := cols[6].Int64s
+		cacheCs := cols[7].Int64s
+		costs := cols[8].Float64s
+
+		for r := 0; r < rows; r++ {
+			if vis != nil && !vis[r] {
+				continue
+			}
+			st := starts[r]
+			if st < sinceNs || st > untilNs {
+				continue
+			}
+			acc.spans++
+			acc.inTok += inToks[r]
+			acc.outTok += outToks[r]
+			acc.reasTok += reasToks[r]
+			acc.cacheR += cacheRs[r]
+			acc.cacheC += cacheCs[r]
+			acc.costUSD += costs[r]
+			if d := durs[r]; d > 0 {
+				if useSketch {
+					acc.hist[histogramBucket(d)]++
+					acc.histCount++
+				} else {
+					acc.durations = append(acc.durations, d)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, 0, stats, err
+	}
+
+	if useSketch {
+		var merged [histogramBuckets]int64
+		var totalSamples int64
+		for _, a := range accs {
+			if a == nil {
+				continue
+			}
+			spans += a.spans
+			totalSamples += a.histCount
+			for i := range merged {
+				merged[i] += a.hist[i]
+			}
+		}
+		if totalSamples > 0 {
+			p50Target := int64(math.Ceil(0.50 * float64(totalSamples)))
+			p95Target := int64(math.Ceil(0.95 * float64(totalSamples)))
+			var seen int64
+			for i, c := range merged {
+				if c == 0 {
+					continue
+				}
+				seen += c
+				if p50 == 0 && seen >= p50Target {
+					p50 = histogramValue(i)
+				}
+				if p95 == 0 && seen >= p95Target {
+					p95 = histogramValue(i)
+					break
+				}
+			}
+		}
+		return spans, p50, p95, stats, nil
+	}
+
+	totalDur := 0
+	for _, a := range accs {
+		if a == nil {
+			continue
+		}
+		spans += a.spans
+		totalDur += len(a.durations)
+	}
+	durations := make([]int64, 0, totalDur)
+	for _, a := range accs {
+		if a != nil {
+			durations = append(durations, a.durations...)
+		}
+	}
+	if len(durations) > 0 {
+		sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
+		p50 = float64(percentileInt64(durations, 0.50))
+		p95 = float64(percentileInt64(durations, 0.95))
+	}
+	return spans, p50, p95, stats, nil
+}
+
+// protoColumnarTimeseries benchmarks a native columnar hourly/daily timeseries
+// aggregator (start_ns / stepNs) using O(1)-memory log-histogram buckets per
+// time cell — the exact architecture proposed for B4 (#938).
+func protoColumnarTimeseries(ctx context.Context, ts *TraceStore, sinceNs, untilNs, stepNs int64) (spans, buckets int, stats collections.ColumnarBatchScanStats, err error) {
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	col := ts.spansCollection()
+	rlsCtx := ts.rlsScopeContext(ctx, nil)
+
+	firstStep := sinceNs / stepNs
+	numSteps := int(untilNs/stepNs-firstStep) + 1
+	if numSteps < 1 {
+		numSteps = 1
+	}
+
+	colNames := []string{
+		"start_ns",
+		"status",
+		"error_type",
+		"duration_ms",
+		"input_tokens",
+		"output_tokens",
+		"cache_read_tokens",
+		"cost_usd",
+	}
+	zonePreds := []collections.ColumnZonePredicate{
+		{Column: "start_ns", Op: collections.ColumnZoneOpGte, IntVal: sinceNs},
+		{Column: "start_ns", Op: collections.ColumnZoneOpLte, IntVal: untilNs},
+	}
+	workers := min(max(runtime.GOMAXPROCS(0), 1), 8)
+
+	type bucketCell struct {
+		spans   int64
+		errors  int64
+		inTok   int64
+		outTok  int64
+		cacheR  int64
+		costUSD float64
+		hist    [histogramBuckets]int64
+	}
+	var mu sync.Mutex
+	workerCells := make([][]bucketCell, workers)
+	getCells := func(id int) []bucketCell {
+		if id >= 0 && id < len(workerCells) {
+			if c := workerCells[id]; c != nil {
+				return c
+			}
+			c := make([]bucketCell, numSteps)
+			workerCells[id] = c
+			return c
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		c := make([]bucketCell, numSteps)
+		workerCells = append(workerCells, c)
+		return c
+	}
+
+	statusErrPred := func(b []byte) bool { return len(b) == 5 && strings.EqualFold(string(b), "error") }
+	nonEmptyPred := func(b []byte) bool { return len(b) > 0 }
+
+	stats, err = col.ScanProjectedColumnsParallel(rlsCtx, colNames, collections.ColumnarBatchScanOptions{
+		Workers:                       workers,
+		ZonePredicates:                zonePreds,
+		EnforceRLS:                    ts.opts.EnableEngineRLS,
+		SkipStringDictMaterialization: true,
+	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+		if batch == nil || batch.Rows == 0 {
+			return nil
+		}
+		cells := getCells(workerID)
+		rows := batch.Rows
+		cols := batch.Columns
+		vis := batch.Visible
+		starts := cols[0].Int64s
+		cStatus := &cols[1]
+		cErrType := &cols[2]
+		durs := cols[3].Int64s
+		inToks := cols[4].Int64s
+		outToks := cols[5].Int64s
+		cacheRs := cols[6].Int64s
+		costs := cols[7].Float64s
+
+		statusErrMask, _ := buildStringColFilterMask(cStatus, statusErrPred)
+		errTypeMask, _ := buildStringColFilterMask(cErrType, nonEmptyPred)
+
+		for r := 0; r < rows; r++ {
+			if vis != nil && !vis[r] {
+				continue
+			}
+			st := starts[r]
+			if st < sinceNs || st > untilNs {
+				continue
+			}
+			idx := int(st/stepNs - firstStep)
+			if idx < 0 || idx >= numSteps {
+				continue
+			}
+			cell := &cells[idx]
+			cell.spans++
+			cell.inTok += inToks[r]
+			cell.outTok += outToks[r]
+			cell.cacheR += cacheRs[r]
+			cell.costUSD += costs[r]
+			if matchStringColAt(cStatus, r, statusErrMask, statusErrPred) || matchStringColAt(cErrType, r, errTypeMask, nonEmptyPred) {
+				cell.errors++
+			}
+			if d := durs[r]; d > 0 {
+				cell.hist[histogramBucket(d)]++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, stats, err
+	}
+
+	merged := make([]bucketCell, numSteps)
+	for _, wc := range workerCells {
+		if wc == nil {
+			continue
+		}
+		for i := range wc {
+			if wc[i].spans == 0 {
+				continue
+			}
+			merged[i].spans += wc[i].spans
+			merged[i].errors += wc[i].errors
+			merged[i].inTok += wc[i].inTok
+			merged[i].outTok += wc[i].outTok
+			merged[i].cacheR += wc[i].cacheR
+			merged[i].costUSD += wc[i].costUSD
+			for bIdx, c := range wc[i].hist {
+				if c != 0 {
+					merged[i].hist[bIdx] += c
+				}
+			}
+		}
+	}
+	for i := range merged {
+		spans += int(merged[i].spans)
+	}
+	return spans, numSteps, stats, nil
+}
+
+// BenchmarkTraceRollupsColumnar benchmarks native typed_column_part rollups
+// (with ColumnZoneOpIn, EnforceRLS, zero-alloc DictBytes, and uncapped columnar
+// aggregation) across 50k, 250k, and 1M spans (24h, 7d, 30d; unfiltered, repo,
+// agentSessions IN, and Engine RLS tenant filters) PLUS native columnar hourly
+// and daily timeseries bucketing and O(1)-memory latency sketching vs sort.Slice.
+//
+// Run on leased compute (host111/host171):
+//
+//	GOWORK=off go test -run=^$ -bench=BenchmarkTraceRollupsColumnar -benchmem -count=5 -timeout=20m ./internal/traces
+//
+// Optional env vars:
+//   - TREEDB_TRACES_COL_BENCH_SIZES=50k,250k,1M
+//   - TREEDB_TRACES_BENCH_CACHE_DIR=/tmp/b3_cache (reuses populated stores across -count=5)
+func BenchmarkTraceRollupsColumnar(b *testing.B) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	corpora := parseColumnarBenchSizes()
+
+	windows := []struct {
+		name string
+		dur  time.Duration
+	}{
+		{name: "24h", dur: 24 * time.Hour},
+		{name: "7d", dur: 7 * 24 * time.Hour},
+		{name: "30d", dur: 30 * 24 * time.Hour},
+	}
+
+	for _, corpus := range corpora {
+		b.Run(corpus.label, func(b *testing.B) {
+			ts, cleanup := openOrBuildColumnarBenchStore(b, corpus.totalSpans, base)
+			defer cleanup()
+
+			// Pick 4 sessions from the newest epoch so ColumnZoneOpIn exercises real part pruning.
+			lastEpoch := max((corpus.totalSpans-1)/4000, 0)
+			targetSessions := []string{
+				fmt.Sprintf("sess-%05d", lastEpoch*8+0),
+				fmt.Sprintf("sess-%05d", lastEpoch*8+1),
+				fmt.Sprintf("sess-%05d", lastEpoch*8+2),
+				fmt.Sprintf("sess-%05d", lastEpoch*8+3),
+			}
+
+			filters := []struct {
+				name  string
+				build func(sinceNs, untilNs int64) RollupQuery
+			}{
+				{
+					name: "unfiltered_redacted",
+					build: func(sinceNs, untilNs int64) RollupQuery {
+						return RollupQuery{
+							SinceNs:       sinceNs,
+							UntilNs:       untilNs,
+							ForceColumnar: true,
+							Scope:         &SecurityContext{RedactPayloads: true},
+						}
+					},
+				},
+				{
+					name: "unfiltered_with_errdocs",
+					build: func(sinceNs, untilNs int64) RollupQuery {
+						return RollupQuery{
+							SinceNs:       sinceNs,
+							UntilNs:       untilNs,
+							ForceColumnar: true,
+						}
+					},
+				},
+				{
+					name: "repo",
+					build: func(sinceNs, untilNs int64) RollupQuery {
+						return RollupQuery{
+							SinceNs:       sinceNs,
+							UntilNs:       untilNs,
+							Repo:          "snissn/gomap",
+							ForceColumnar: true,
+							Scope:         &SecurityContext{RedactPayloads: true},
+						}
+					},
+				},
+				{
+					name: "agent_sessions_in",
+					build: func(sinceNs, untilNs int64) RollupQuery {
+						return RollupQuery{
+							SinceNs:       sinceNs,
+							UntilNs:       untilNs,
+							AgentID:       "registered-agent-in",
+							AgentSessions: targetSessions,
+							ForceColumnar: true,
+							Scope:         &SecurityContext{RedactPayloads: true},
+						}
+					},
+				},
+				{
+					name: "engine_rls_tenant",
+					build: func(sinceNs, untilNs int64) RollupQuery {
+						return RollupQuery{
+							SinceNs:       sinceNs,
+							UntilNs:       untilNs,
+							ForceColumnar: true,
+							Scope:         &SecurityContext{TenantID: "tenant-alpha", RedactPayloads: true},
+						}
+					},
+				},
+			}
+
+			for _, win := range windows {
+				sinceNs := base.Add(-win.dur).UnixNano()
+				untilNs := base.Add(time.Minute).UnixNano()
+
+				for _, flt := range filters {
+					// Run unfiltered_with_errdocs only on 30d to keep suite crisp while exposing error_doc_fetch cost.
+					if flt.name == "unfiltered_with_errdocs" && win.name != "30d" {
+						continue
+					}
+					subName := fmt.Sprintf("Rollup/%s/%s", win.name, flt.name)
+					b.Run(subName, func(b *testing.B) {
+						q := flt.build(sinceNs, untilNs)
+						var lastStats collections.ColumnarBatchScanStats
+						hook := func(st collections.ColumnarBatchScanStats) { lastStats = st }
+						onColumnarScanStats.Store(&hook)
+						defer onColumnarScanStats.Store(nil)
+
+						// Warm-up + correctness/pushdown verification.
+						warm, err := ts.ComputeRollups(ctx, q)
+						if err != nil {
+							b.Fatalf("warm ComputeRollups(%s): %v", subName, err)
+						}
+						if !warm.ColumnarAggUsed {
+							b.Fatalf("%s expected ColumnarAggUsed=true, got path=%q", subName, warm.ExecutionPath)
+						}
+						if warm.Truncated {
+							b.Fatalf("%s expected Truncated=false, got truncated=true (spans=%d)", subName, warm.TotalSpans)
+						}
+
+						durs := make([]time.Duration, 0, b.N)
+						var last TraceRollups
+						b.ReportAllocs()
+						b.ResetTimer()
+						for i := 0; i < b.N; i++ {
+							t0 := time.Now()
+							last, err = ts.ComputeRollups(ctx, q)
+							durs = append(durs, time.Since(t0))
+							if err != nil {
+								b.Fatalf("ComputeRollups(%s): %v", subName, err)
+							}
+						}
+						b.StopTimer()
+						reportBenchLatencyAndStats(b, durs, lastStats, last.DocFetches, last.TotalSpans)
+					})
+				}
+			}
+
+			since30d := base.Add(-30 * 24 * time.Hour).UnixNano()
+			until30d := base.Add(time.Minute).UnixNano()
+
+			// Prototype: pure columnar rollup sort.Slice vs O(1)-memory latency sketch.
+			for _, useSketch := range []bool{false, true} {
+				name := "Prototype/30d/sort_slice"
+				if useSketch {
+					name = "Prototype/30d/log_hist_sketch"
+				}
+				b.Run(name, func(b *testing.B) {
+					durs := make([]time.Duration, 0, b.N)
+					var lastStats collections.ColumnarBatchScanStats
+					var lastSpans int
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						t0 := time.Now()
+						spans, _, _, stats, err := protoColumnarRollup(ctx, ts, since30d, until30d, useSketch)
+						durs = append(durs, time.Since(t0))
+						if err != nil {
+							b.Fatalf("%s: %v", name, err)
+						}
+						lastSpans = spans
+						lastStats = stats
+					}
+					b.StopTimer()
+					reportBenchLatencyAndStats(b, durs, lastStats, 0, lastSpans)
+				})
+			}
+
+			// Prototype: native columnar hourly (720 buckets) and daily (30 buckets) timeseries.
+			for _, tsCase := range []struct {
+				name   string
+				stepNs int64
+			}{
+				{name: "Prototype/30d/timeseries_hourly", stepNs: hourNs},
+				{name: "Prototype/30d/timeseries_daily", stepNs: 24 * hourNs},
+			} {
+				b.Run(tsCase.name, func(b *testing.B) {
+					durs := make([]time.Duration, 0, b.N)
+					var lastStats collections.ColumnarBatchScanStats
+					var lastSpans int
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						t0 := time.Now()
+						spans, _, stats, err := protoColumnarTimeseries(ctx, ts, since30d, until30d, tsCase.stepNs)
+						durs = append(durs, time.Since(t0))
+						if err != nil {
+							b.Fatalf("%s: %v", tsCase.name, err)
+						}
+						lastSpans = spans
+						lastStats = stats
+					}
+					b.StopTimer()
+					reportBenchLatencyAndStats(b, durs, lastStats, 0, lastSpans)
+				})
+			}
 		})
 	}
 }
