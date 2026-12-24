@@ -2,6 +2,9 @@
 
 Reproducible, 3-track evaluation framework measuring how `treedb-repo-mcp` improves agentic PR code review precision, recall, cross-file bug detection, false-positive control, token cost, and infrastructure latency.
 
+- **Measured results, billed-USD forensics & negative findings:** [`RESULTS.md`](RESULTS.md)
+- **Full reviewer architecture & setup guide:** [`docs/code-review.md`](../../docs/code-review.md)
+
 ## 3 Complementary Tracks
 
 1. **Track 1 — Real-World PR Corpora (Zero-Leakage Pinned, `prepare_corpus.py`):**
