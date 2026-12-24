@@ -65,21 +65,22 @@ const (
 // TraceStoreOptions configures TraceStore payload limits, TTL retention tiers,
 // optional payload encryption, columnar sidecars, and opt-in BM25 text indexing.
 type TraceStoreOptions struct {
-	MaxPayloadBytes           int                      // default 256 KiB
-	RawPayloadTTL             time.Duration            // default 14d
-	MetadataTTL               time.Duration            // default 90d
-	PayloadCipher             PayloadCipher            // default nil (plaintext fast path)
-	PayloadEncAlg             string                   // algorithm label recorded when PayloadCipher != nil (default "aead")
-	PayloadKeyID              string                   // key identifier recorded when PayloadCipher != nil
-	EncryptionKeyRing         treedb.EncryptionKeyRing // optional Tier-3 compress-then-encrypt AEAD frame cipher keyring
-	EnableEngineRLS           bool                     // enable native TreeDB engine-level Row-Level Security on spans (tenant_id)
-	DisableColumnar           bool                     // opt-out of typed_column_part columnar sidecars (default false = enabled)
-	EnableBM25                bool                     // opt-in TreeDB text_v2 BM25 index on input_text, output_text, error_message (ignored when PayloadCipher != nil)
-	AutoFlushBytes            int64                    // unflushed span JSON bytes before auto-flush+checkpoint (0 = default 8 MiB w/ BM25 or 32 MiB; < 0 disables)
-	LeafPageReadCacheEntries  int                      // 0 = DefaultLeafPageReadCacheEntries (8192); <0 disables; >0 sets exact entry count
-	GroupedFrameCacheEntries  int                      // 0 = DefaultGroupedFrameCacheEntries (1024); <0 disables; >0 sets exact entry count
-	GroupedFrameCacheMaxBytes int64                    // 0 = DefaultGroupedFrameCacheMaxBytes (16 MiB); <0 disables; >0 sets exact byte budget
-	NotifyError               func(error)              // optional callback invoked on asynchronous TreeDB background errors
+	MaxPayloadBytes           int                                    // default 256 KiB
+	RawPayloadTTL             time.Duration                          // default 14d
+	MetadataTTL               time.Duration                          // default 90d
+	PayloadCipher             PayloadCipher                          // default nil (plaintext fast path)
+	PayloadEncAlg             string                                 // algorithm label recorded when PayloadCipher != nil (default "aead")
+	PayloadKeyID              string                                 // key identifier recorded when PayloadCipher != nil
+	EncryptionKeyRing         treedb.EncryptionKeyRing               // optional Tier-3 compress-then-encrypt AEAD frame cipher keyring
+	EnableEngineRLS           bool                                   // enable native TreeDB engine-level Row-Level Security on spans (tenant_id)
+	DisableColumnar           bool                                   // opt-out of typed_column_part columnar sidecars (default false = enabled)
+	EnableBM25                bool                                   // opt-in TreeDB text_v2 BM25 index on input_text, output_text, error_message (ignored when PayloadCipher != nil)
+	AutoFlushBytes            int64                                  // unflushed span JSON bytes before auto-flush+checkpoint (0 = default 8 MiB w/ BM25 or 32 MiB; < 0 disables)
+	LeafPageReadCacheEntries  int                                    // 0 = DefaultLeafPageReadCacheEntries (8192); <0 disables; >0 sets exact entry count
+	GroupedFrameCacheEntries  int                                    // 0 = DefaultGroupedFrameCacheEntries (1024); <0 disables; >0 sets exact entry count
+	GroupedFrameCacheMaxBytes int64                                  // 0 = DefaultGroupedFrameCacheMaxBytes (16 MiB); <0 disables; >0 sets exact byte budget
+	LookupSessionRepo         func(sessionID, agentID string) string // optional read-only lookup for deriving empty SpanRecord.Repo from a registered session
+	NotifyError               func(error)                            // optional callback invoked on asynchronous TreeDB background errors
 }
 
 func (o TraceStoreOptions) withDefaults() TraceStoreOptions {
@@ -121,6 +122,7 @@ type SpanRecord struct {
 	Client            string  `json:"client,omitempty"`
 	Host              string  `json:"host,omitempty"`
 	Repo              string  `json:"repo,omitempty"`
+	RepoDerived       bool    `json:"repo_derived,omitempty"`
 	OpName            string  `json:"op_name,omitempty"`
 	Provider          string  `json:"provider,omitempty"`
 	Model             string  `json:"model,omitempty"`
@@ -229,6 +231,7 @@ type storedSpanRecord struct {
 	Client            string   `json:"client"`
 	Host              string   `json:"host,omitempty"`
 	Repo              string   `json:"repo"`
+	RepoDerived       bool     `json:"repo_derived,omitempty"`
 	OpName            string   `json:"op_name,omitempty"`
 	Provider          string   `json:"provider,omitempty"`
 	Model             string   `json:"model"`
@@ -297,6 +300,8 @@ func decodeSpanRecordWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) e
 			rec.Host, err = jsoncodec.String(val, dt, scratch)
 		case "repo":
 			rec.Repo, err = jsoncodec.String(val, dt, scratch)
+		case "repo_derived":
+			rec.RepoDerived, err = jsoncodec.Bool(val, dt)
 		case "op_name":
 			rec.OpName, err = jsoncodec.String(val, dt, scratch)
 		case "provider":

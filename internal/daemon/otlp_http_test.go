@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
 func TestMultiDaemon_OTLPNoShadowDashboard(t *testing.T) {
@@ -202,4 +204,94 @@ func TestMultiDaemon_RegistryOTLPHTTPAndExplicitOverride(t *testing.T) {
 		t.Fatalf("expected otlpHandler to be nil when Explicit=true and Enabled=false")
 	}
 	_ = mdDisabled.Close()
+}
+
+func TestMultiDaemon_TraceStoreDerivesSessionRepo(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoADir := filepath.Join(tmp, "repo-a")
+	repoBDir := filepath.Join(tmp, "repo-b")
+	if err := os.MkdirAll(repoADir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoBDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo: "org/a",
+		Defaults:    config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{
+			{Name: "org/a", Path: repoADir, DataDir: filepath.Join(tmp, "data", "a"), Pinned: true},
+			{Name: "org/b", Path: repoBDir, DataDir: filepath.Join(tmp, "data", "b"), Pinned: true},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, _, _, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	md, err := NewMultiWithRegistryOTLP(regPath, reg, resolved, "", "", Options{
+		Logf: func(string, ...any) {},
+	}, OTLPConfig{Enabled: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistryOTLP: %v", err)
+	}
+	defer md.Close()
+
+	const sess = "aaaaaaaa-1111-2222-3333-444444444444"
+	coordSvc := md.ControlStore().Coord()
+	if _, err := coordSvc.RecordTurn(ctx, coord.TurnInput{
+		AgentID:   "worker-daemon-test",
+		SessionID: sess,
+		Repo:      "org/a",
+		Status:    "working",
+		Summary:   "working on org/a",
+	}); err != nil {
+		t.Fatalf("RecordTurn(org/a): %v", err)
+	}
+
+	now := time.Now().UnixNano()
+	if _, err := md.TraceStore().WriteSpans(ctx, []traces.SpanRecord{
+		{TraceID: "tr-before-move", SpanID: "s1", SessionID: sess, OpName: "chat", Status: "ok", StartNs: now},
+	}); err != nil {
+		t.Fatalf("WriteSpans before move: %v", err)
+	}
+
+	// Move session to org/b and emit another span with empty Repo.
+	if _, err := coordSvc.RecordTurn(ctx, coord.TurnInput{
+		AgentID:   "worker-daemon-test",
+		SessionID: sess,
+		Repo:      "org/b",
+		Status:    "working",
+		Summary:   "moved to org/b",
+	}); err != nil {
+		t.Fatalf("RecordTurn(org/b): %v", err)
+	}
+	if _, err := md.TraceStore().WriteSpans(ctx, []traces.SpanRecord{
+		{TraceID: "tr-after-move", SpanID: "s2", SessionID: sess, OpName: "chat", Status: "ok", StartNs: now + 1000},
+	}); err != nil {
+		t.Fatalf("WriteSpans after move: %v", err)
+	}
+
+	sp1, ok, err := md.TraceStore().GetSpan(ctx, "tr-before-move", "s1")
+	if err != nil || !ok {
+		t.Fatalf("GetSpan(tr-before-move): ok=%v err=%v", ok, err)
+	}
+	if sp1.Repo != "org/a" || !sp1.RepoDerived {
+		t.Fatalf("tr-before-move: got Repo=%q RepoDerived=%v, want org/a / true", sp1.Repo, sp1.RepoDerived)
+	}
+
+	sp2, ok, err := md.TraceStore().GetSpan(ctx, "tr-after-move", "s2")
+	if err != nil || !ok {
+		t.Fatalf("GetSpan(tr-after-move): ok=%v err=%v", ok, err)
+	}
+	if sp2.Repo != "org/b" || !sp2.RepoDerived {
+		t.Fatalf("tr-after-move: got Repo=%q RepoDerived=%v, want org/b / true", sp2.Repo, sp2.RepoDerived)
+	}
 }

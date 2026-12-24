@@ -45,6 +45,9 @@ func (s *Service) SessionAgents(sessionIDs []string) map[string][]SessionAgent {
 			want[normalizePresenceSessionKey(id)] = nil
 		}
 	}
+	if len(want) == 0 {
+		return nil
+	}
 	add := func(rec *AgentPresenceRecord) {
 		key := normalizePresenceSessionKey(rec.SessionID)
 		agents, ok := want[key]
@@ -103,6 +106,37 @@ func (s *Service) SessionAgents(sessionIDs []string) map[string][]SessionAgent {
 		out[key] = list
 	}
 	return out
+}
+
+// SessionRepo returns the repo currently registered for sessionID.
+// When multiple agents share a session, an agent matching agentID
+// (case-insensitive) with a non-empty repo is preferred, followed by the most
+// recently seen agent with a non-empty repo. Returns "" for unknown or
+// non-canonical sessions, or when no registered agent has a repo.
+func (s *Service) SessionRepo(sessionID, agentID string) string {
+	if s == nil || !isCanonicalSessionID(sessionID) {
+		return ""
+	}
+	bySession := s.SessionAgents([]string{sessionID})
+	agents := bySession[normalizePresenceSessionKey(sessionID)]
+	if len(agents) == 0 {
+		return ""
+	}
+	wantAgent := strings.TrimSpace(agentID)
+	var fallback string
+	for i := range agents {
+		repo := strings.TrimSpace(agents[i].Repo)
+		if repo == "" {
+			continue
+		}
+		if wantAgent != "" && strings.EqualFold(agents[i].AgentID, wantAgent) {
+			return repo
+		}
+		if fallback == "" {
+			fallback = repo
+		}
+	}
+	return fallback
 }
 
 // RegisteredAgent is the name of an agent and the session it is in.

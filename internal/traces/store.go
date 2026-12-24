@@ -79,6 +79,7 @@ type TraceStore struct {
 	pruneAfterChunkHook       func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
 	ownerUnlock               func()                         // releases per-directory ownership lock after clean-close marker publication
 	closeAfterBackendHook     func()                         // optional test hook called after backend close and before clean-close marker publication
+	sessionRepoLookup         atomic.Pointer[func(sessionID, agentID string) string]
 }
 
 // OpenTraceStore opens or creates a dedicated TreeDB trace store at dir.
@@ -138,6 +139,9 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 		writeSem:    make(chan struct{}, 1),
 		syncSem:     make(chan struct{}, 1),
 		ownerUnlock: ownerUnlock,
+	}
+	if opts.LookupSessionRepo != nil {
+		ts.SetSessionRepoLookup(opts.LookupSessionRepo)
 	}
 	releaseOwner = nil
 	if err := ts.ensureCollections(); err != nil {
@@ -787,6 +791,35 @@ type spanBatchKey struct {
 	spanID  string
 }
 
+type sessionRepoLookupKey struct {
+	sessionLower string
+	agentLower   string
+}
+
+// SetSessionRepoLookup installs or clears the read-only callback used on ingest
+// to populate an empty SpanRecord.Repo from the session's currently registered
+// project. Passing nil disables derivation.
+func (s *TraceStore) SetSessionRepoLookup(fn func(sessionID, agentID string) string) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.sessionRepoLookup.Store(nil)
+		return
+	}
+	s.sessionRepoLookup.Store(&fn)
+}
+
+func (s *TraceStore) lookupSessionRepoFn() func(sessionID, agentID string) string {
+	if s == nil {
+		return nil
+	}
+	if p := s.sessionRepoLookup.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
 // WriteSpans validates, redacts, optionally encrypts, and persists a batch of
 // SpanRecords. Spans missing non-empty trace_id or span_id are skipped
 // (incrementing WriteResult.Rejected and recording WriteResult.FirstErr).
@@ -855,6 +888,8 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	var hasStrippableStartNs bool
 	var minStrippableStartNs int64
 	changed := make(totalsChange)
+	lookupSessionRepo := s.lookupSessionRepoFn()
+	var derivedRepoCache map[sessionRepoLookupKey]string
 	for i := range spans {
 		sp := spans[i]
 		tid := strings.TrimSpace(sp.TraceID)
@@ -888,6 +923,34 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		sp.TraceID = tid
 		sp.SpanID = sid
 		sp.StartNsDesc = startNsDesc(sp.StartNs)
+
+		// Derive missing Repo on ingest from the session's currently registered
+		// project. Coordination records have no tenant or ACL groups, so never
+		// derive on tenant/ACL-scoped spans or engine-RLS stores.
+		sp.RepoDerived = false
+		if strings.TrimSpace(sp.Repo) == "" &&
+			lookupSessionRepo != nil &&
+			!s.opts.EnableEngineRLS &&
+			strings.TrimSpace(sp.TenantID) == "" &&
+			len(sp.ACLGroups) == 0 &&
+			strings.TrimSpace(sp.SessionID) != "" {
+			lk := sessionRepoLookupKey{
+				sessionLower: strings.ToLower(strings.TrimSpace(sp.SessionID)),
+				agentLower:   strings.ToLower(strings.TrimSpace(sp.AgentID)),
+			}
+			derived, cached := derivedRepoCache[lk]
+			if !cached {
+				derived = strings.TrimSpace(lookupSessionRepo(sp.SessionID, sp.AgentID))
+				if derivedRepoCache == nil {
+					derivedRepoCache = make(map[sessionRepoLookupKey]string, 4)
+				}
+				derivedRepoCache[lk] = derived
+			}
+			if derived != "" {
+				sp.Repo = derived
+				sp.RepoDerived = true
+			}
+		}
 
 		sp.ErrorGroup = "" // only Prune sets it
 		setCostSource(&sp)

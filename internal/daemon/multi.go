@@ -727,12 +727,23 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 			}
 		}
 		if tracesDir != "" {
+			var lookupSessionRepo func(sessionID, agentID string) string
+			if md.control != nil {
+				lookupSessionRepo = func(sessionID, agentID string) string {
+					svc := md.control.Coord()
+					if svc == nil {
+						return ""
+					}
+					return svc.SessionRepo(sessionID, agentID)
+				}
+			}
 			ts, err := traces.OpenTraceStore(tracesDir, traces.TraceStoreOptions{
 				RawPayloadTTL:     otlpCfg.TracesRawTTL,
 				MetadataTTL:       otlpCfg.TracesMetaTTL,
 				EncryptionKeyRing: otlpCfg.TracesEncryptionKeyRing,
 				EnableEngineRLS:   otlpCfg.TracesEngineRLS,
 				EnableBM25:        true,
+				LookupSessionRepo: lookupSessionRepo,
 				NotifyError: func(err error) {
 					md.logf("[traces-db] treedb background error: %v", err)
 				},
