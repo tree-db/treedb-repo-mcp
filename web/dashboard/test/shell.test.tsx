@@ -517,6 +517,128 @@ describe('AppShell React SPA', () => {
     expect(document.activeElement).toBe(tabBtn);
   });
 
+  test('mounts cleanly without NotFoundError when server-injected #brandTemplate is present', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      document.body.innerHTML = [
+        '<template id="brandTemplate">',
+        '<a class="brand" href="https://treedb.ai/" aria-label="TreeDB.ai home">',
+        '<svg data-testid="server-brand-svg"></svg><span>TreeDB<span>.ai</span></span>',
+        '</a>',
+        '</template>',
+        '<div id="root"></div>',
+      ].join('');
+      container = document.getElementById('root') as HTMLDivElement;
+
+      await mountShell();
+      expect(document.querySelectorAll('header .brand')).toHaveLength(1);
+      expect(document.querySelector('header [data-testid="server-brand-svg"]')).not.toBeNull();
+      expect(document.getElementById('viewRoot')?.textContent).toContain('worker-alpha');
+      expect(errSpy).not.toHaveBeenCalled();
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  test('scrolls to a section anchor after React commits freshly loaded page DOM', async () => {
+    const origRects = HTMLElement.prototype.getClientRects;
+    const origScroll = HTMLElement.prototype.scrollIntoView;
+    const scrolledIds: string[] = [];
+    HTMLElement.prototype.getClientRects = function getClientRectsMock() {
+      if (!this.isConnected || this.closest('[hidden]')) return [] as unknown as DOMRectList;
+      return [{ width: 100, height: 40 }] as unknown as DOMRectList;
+    };
+    HTMLElement.prototype.scrollIntoView = function scrollIntoViewMock() {
+      scrolledIds.push(this.id);
+    };
+
+    try {
+      history.replaceState(null, '', '/dashboard?view=repos&subview=storage#storageHygieneSection');
+      await mountShell();
+      for (let i = 0; i < 40; i += 1) {
+        if (scrolledIds.includes('storageHygieneSection')) break;
+        await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+      }
+      expect(document.getElementById('storageHygieneSection')).not.toBeNull();
+      expect(scrolledIds).toContain('storageHygieneSection');
+    } finally {
+      HTMLElement.prototype.getClientRects = origRects;
+      HTMLElement.prototype.scrollIntoView = origScroll;
+    }
+  });
+
+  test('recovers from initial load 500 via toolbar Refresh button and 15s polling tick', async () => {
+    // 1. Toolbar #manualRefreshBtn recovery
+    let failOverview = true;
+    const baseFake = makeFakeFetch();
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.split('?')[0] === '/api/overview' && failOverview) {
+        return jsonResp({ error: 'backend unavailable' }, 500);
+      }
+      return baseFake.mock(input, init);
+    }) as unknown as typeof fetch;
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<AppShell />);
+    });
+    for (let i = 0; i < 40; i += 1) {
+      if (document.querySelector('#viewRoot .error-state')) break;
+      await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+    }
+    expect(document.querySelector('#viewRoot .error-state')?.textContent).toContain('backend unavailable');
+    expect(document.getElementById('syncStatus')?.dataset.error).toBe('true');
+
+    failOverview = false;
+    const refreshBtn = document.getElementById('manualRefreshBtn') as HTMLButtonElement;
+    await act(async () => { refreshBtn.click(); });
+    for (let i = 0; i < 40; i += 1) {
+      if (!document.querySelector('#viewRoot .error-state') && document.getElementById('viewRoot')?.textContent?.includes('worker-alpha')) break;
+      await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+    }
+    expect(document.querySelector('#viewRoot .error-state')).toBeNull();
+    expect(document.querySelectorAll('#fleetKpiBar .kpi-card')).toHaveLength(6);
+    expect(document.getElementById('viewRoot')?.textContent).toContain('worker-alpha');
+
+    // Unmount and test Path 2: 15s auto-refresh timer tick recovery
+    await act(async () => { root!.unmount(); });
+    root = null;
+    document.body.innerHTML = '<div id="root"></div>';
+    container = document.getElementById('root') as HTMLDivElement;
+
+    await import('../src/pages/agents');
+    vi.useFakeTimers();
+    let failOnPoll = true;
+    const fake2 = makeFakeFetch();
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.split('?')[0] === '/api/overview' && failOnPoll) {
+        return jsonResp({ error: 'startup 500' }, 500);
+      }
+      return fake2.mock(input, init);
+    }) as unknown as typeof fetch;
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<AppShell />);
+    });
+    for (let i = 0; i < 10; i += 1) {
+      await act(async () => { await Promise.resolve(); });
+    }
+    expect(document.querySelector('#viewRoot .error-state')?.textContent).toContain('startup 500');
+
+    failOnPoll = false;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    for (let i = 0; i < 10; i += 1) {
+      await act(async () => { await Promise.resolve(); });
+    }
+    expect(document.querySelector('#viewRoot .error-state')).toBeNull();
+    expect(document.getElementById('viewRoot')?.textContent).toContain('worker-alpha');
+  });
+
   test('zero legacy app-alias externals remain in web/dashboard config or source', () => {
     const legacyPrefix = ['@', 'app/'].join('');
     const dashDir = resolve(import.meta.dirname, '..');

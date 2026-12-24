@@ -107,13 +107,14 @@ function BrandLogo() {
   }, []);
 
   return (
-    <span ref={slotRef} style={{ display: 'contents' }}>
+    <>
+      <span ref={slotRef} style={{ display: 'contents' }} />
       {!hasTemplate && (
         <a className="brand" href="https://treedb.ai/" aria-label="TreeDB.ai home">
           <span>TreeDB<span>.ai</span></span>
         </a>
       )}
-    </span>
+    </>
   );
 }
 
@@ -132,6 +133,7 @@ export function AppShell() {
   const [syncError, setSyncError] = useState(false);
   const [busy, setBusy] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [commitTick, setCommitTick] = useState(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const viewRootRef = useRef<HTMLElement>(null);
@@ -271,7 +273,7 @@ export function AppShell() {
         await active.mod.refresh(buildCtx(active.renderInShell), controller.signal);
         if (controller.signal.aborted) return;
         renderedRef.current = true;
-        scrollToAnchor();
+        setCommitTick((n) => n + 1);
       };
       await Promise.all([refreshOverviewRef.current(controller.signal, useFresh), refreshView()]);
 
@@ -441,6 +443,11 @@ export function AppShell() {
       delete window.__treedbNavigate;
     };
   }, [store]);
+
+  // Scroll to a pending section anchor after React commits the updated page DOM.
+  useLayoutEffect(() => {
+    scrollToAnchor();
+  }, [state.anchor, commitTick, scrollToAnchor]);
 
   // Keep active primary nav link scrolled into view on narrow screens.
   useLayoutEffect(() => {
@@ -844,12 +851,13 @@ export function AppShell() {
 
       <h1 className="sr-only" id="viewHeading">{heading}</h1>
       <main id="viewRoot" ref={viewRootRef} tabIndex={-1} className="rail app-main" aria-labelledby="viewHeading" aria-busy={busy ? 'true' : 'false'}>
-        {loadError ? (
-          <ErrorState message={loadError} retry={() => { setLoadError(null); void pollRef.current?.runNow(); }} />
-        ) : (
+        <div key={state.view} hidden={Boolean(loadError)}>
           <Suspense fallback={<Skeleton rows={3} />}>
-            <ActivePage key={state.view} onReady={handlePageReady} />
+            <ActivePage key={state.view} onReady={handlePageReady} onCommit={scrollToAnchor} />
           </Suspense>
+        </div>
+        {loadError && (
+          <ErrorState message={loadError} retry={() => { setLoadError(null); void pollRef.current?.runNow(); }} />
         )}
       </main>
     </>

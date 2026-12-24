@@ -15,14 +15,17 @@ import type { ViewId } from './state';
 
 export interface PageOutletProps {
   onReady(page: DashboardPage, renderInShell: ShellRenderer, hostEl: HTMLElement): () => void;
+  onCommit?: () => void;
 }
 
 function createPageOutlet(page: DashboardPage): ComponentType<PageOutletProps> {
-  return function PageOutlet({ onReady }: PageOutletProps) {
+  return function PageOutlet({ onReady, onCommit }: PageOutletProps) {
     const hostRef = useRef<HTMLDivElement>(null);
     const [slot, setSlot] = useState<{ node: ReactNode; afterRender?: () => void }>({ node: null });
     const onReadyRef = useRef(onReady);
     onReadyRef.current = onReady;
+    const onCommitRef = useRef(onCommit);
+    onCommitRef.current = onCommit;
 
     const renderInShell = useCallback<ShellRenderer>((node, afterRender) => {
       setSlot({ node, afterRender });
@@ -36,6 +39,7 @@ function createPageOutlet(page: DashboardPage): ComponentType<PageOutletProps> {
 
     useLayoutEffect(() => {
       slot.afterRender?.();
+      onCommitRef.current?.();
     }, [slot]);
 
     return (
