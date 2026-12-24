@@ -37,6 +37,25 @@ func TestSelectSoftBudgetCompactionIndexes_WarnThresholdFallback(t *testing.T) {
 		t.Fatalf("expected only insert-only candidate [1] (saves 9 -> 91 <= 96), got %v", gotMixed)
 	}
 
+	// A 6-part collection is skipped at 96 projected segments (ordinary soft
+	// budget requires >=8 live parts), but admitted at 100 projected segments
+	// (>96 warning budget, where >=4 live parts are eligible).
+	sixPartOnly := []softBudgetCompactionCandidate{
+		{index: 0, colName: ColRepoChunks, liveParts: 6, mutationParts: 0, totalBytes: 500},
+	}
+	if got := selectSoftBudgetCompactionIndexes(sixPartOnly, 96, true); len(got) != 0 {
+		t.Fatalf("expected 6-part candidate skipped at projected=96, got %v", got)
+	}
+	if got := selectSoftBudgetCompactionIndexes(sixPartOnly, 100, true); !slices.Equal(got, []int{0}) {
+		t.Fatalf("expected 6-part candidate [0] selected at projected=100 (>96), got %v", got)
+	}
+	if got := softBudgetMinLiveParts(96, true); got != minPartsForSoftSegmentBudgetCompaction {
+		t.Fatalf("softBudgetMinLiveParts(96)=%d want %d", got, minPartsForSoftSegmentBudgetCompaction)
+	}
+	if got := softBudgetMinLiveParts(100, true); got != minPartsForWarnSegmentBudgetCompaction {
+		t.Fatalf("softBudgetMinLiveParts(100)=%d want %d", got, minPartsForWarnSegmentBudgetCompaction)
+	}
+
 	// Preflight soft-budget mutation eligibility must mirror the selector:
 	// 1..7 mutation parts are skipped at ordinary soft-budget pressure (<=96)
 	// and admitted only when DB-wide segments exceed the warning budget (>96).

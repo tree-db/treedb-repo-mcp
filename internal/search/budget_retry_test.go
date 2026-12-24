@@ -228,4 +228,24 @@ func TestSearchHybridWithRetry_SlowFirstAttemptAndLateBudget(t *testing.T) {
 			t.Fatalf("expected retry budget to stop after attempt 4 (0, 1, 2, + 1 slow bounded retry), got %d", attempts)
 		}
 	})
+
+	t.Run("preserves_joined_close_error_with_late_retry_timeout", func(t *testing.T) {
+		ctx := context.Background()
+		closeErr := errors.New("read view close failed")
+		attempts := 0
+		_, err := searchHybridWithRetryFunc(nil, collections.HybridSearchOptions{Context: ctx}, func(opts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
+			attempts++
+			if attempts <= 3 {
+				return collections.HybridSearchResponse{}, collections.ErrHybridSearchStaleIndex
+			}
+			<-opts.Context.Done()
+			return collections.HybridSearchResponse{}, errors.Join(opts.Context.Err(), closeErr)
+		})
+		if !errors.Is(err, closeErr) {
+			t.Fatalf("expected joined close error to be preserved, got %v", err)
+		}
+		if errors.Is(err, collections.ErrHybridSearchStaleIndex) {
+			t.Fatalf("must not replace composite timeout+close error with ErrHybridSearchStaleIndex, got %v", err)
+		}
+	})
 }

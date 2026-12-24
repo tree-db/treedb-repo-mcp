@@ -108,6 +108,12 @@ const (
 	// with only a few mutation parts (and forcing a full HNSW rebuild) when
 	// relieving DB-wide segment file pressure below the warning threshold.
 	minPartsForSoftSegmentBudgetCompaction = 8
+
+	// minPartsForWarnSegmentBudgetCompaction allows smaller multi-part
+	// collections (4..7 live parts) to compact when projected DB-wide segment
+	// files still exceed DefaultColumnAssetSegmentsWarnBudget (>96) after GC and
+	// higher-priority soft-budget candidates.
+	minPartsForWarnSegmentBudgetCompaction = 4
 )
 
 // ErrEmbeddingBackfillPending indicates a scope has been indexed lexically on a
@@ -2404,8 +2410,9 @@ func (s *Store) collectionNeedsColumnHygieneAtSnapshot(ctx context.Context, col 
 		partUB := reachabilityLivePartUpperBound(dry.Plan)
 		possiblePerCol := mutationPartsBefore >= DefaultTypedStorageCompactThreshold ||
 			partUB >= DefaultTypedStorageCompactThreshold
+		minSoftParts := softBudgetMinLiveParts(dbSegs, dbSegsOK)
 		possibleSoft := (!dbSegsOK || dbSegs > DefaultColumnAssetSegmentsSoftBudget) &&
-			partUB >= minPartsForSoftSegmentBudgetCompaction &&
+			partUB >= minSoftParts &&
 			softBudgetMutationEligible(int(min(mutationPartsBefore, uint64(minPartsForSoftSegmentBudgetCompaction))), dbSegs, dbSegsOK)
 		if possiblePerCol || possibleSoft {
 			if _, definitelyEmpty := CollectionLiveDocsForVectorPolicy(col); !definitelyEmpty {
@@ -2418,7 +2425,7 @@ func (s *Store) collectionNeedsColumnHygieneAtSnapshot(ctx context.Context, col 
 						return true
 					}
 					if (!dbSegsOK || dbSegs > DefaultColumnAssetSegmentsSoftBudget) &&
-						ts.LivePartsBefore >= minPartsForSoftSegmentBudgetCompaction &&
+						ts.LivePartsBefore >= minSoftParts &&
 						softBudgetMutationEligible(ts.MutationPartsBefore, dbSegs, dbSegsOK) {
 						return true
 					}
@@ -2831,7 +2838,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		possiblePerCol := it.mutationParts >= DefaultTypedStorageCompactThreshold ||
 			partUB >= DefaultTypedStorageCompactThreshold
 		possibleSoft := (!dbSegsOK || dbSegs > DefaultColumnAssetSegmentsSoftBudget) &&
-			partUB >= minPartsForSoftSegmentBudgetCompaction
+			partUB >= softBudgetMinLiveParts(dbSegs, dbSegsOK)
 		if !possiblePerCol && !possibleSoft {
 			it.partCleanGen = it.manifestGen
 			continue
@@ -3312,6 +3319,13 @@ type softBudgetCompactionCandidate struct {
 	totalBytes    int64
 }
 
+func softBudgetMinLiveParts(dbSegs int, dbSegsOK bool) int {
+	if dbSegsOK && dbSegs > DefaultColumnAssetSegmentsWarnBudget {
+		return minPartsForWarnSegmentBudgetCompaction
+	}
+	return minPartsForSoftSegmentBudgetCompaction
+}
+
 func softBudgetMutationEligible(mutationParts int, dbSegs int, dbSegsOK bool) bool {
 	if mutationParts == 0 || mutationParts >= minPartsForSoftSegmentBudgetCompaction {
 		return true
@@ -3324,18 +3338,18 @@ func softBudgetMutationEligible(mutationParts int, dbSegs int, dbSegsOK bool) bo
 // collections with >=8 live parts that are either insert-only (0 mutations) or
 // have >=8 mutation parts so a few mutations never trigger full rewrites under
 // ordinary pressure. If projected segments still exceed the warning threshold
-// (>96), Pass 2 admits mixed-part collections with 1..7 mutation parts down to
-// <=96 so telemetry warnings are resolved.
+// (>96), Pass 2 admits eligible collections with >=4 live parts (including 1..7
+// mutation parts) down to <=96 so telemetry warnings are resolved.
 func selectSoftBudgetCompactionIndexes(cands []softBudgetCompactionCandidate, projectedDBSegments int, dbSegsOK bool) []int {
 	if len(cands) == 0 || (dbSegsOK && projectedDBSegments <= DefaultColumnAssetSegmentsSoftBudget) {
 		return nil
 	}
 	selected := make([]bool, len(cands))
 	var out []int
-	runPass := func(targetBudget int, allowLowMutation bool) {
+	runPass := func(targetBudget int, minLiveParts int, allowLowMutation bool) {
 		var eligible []int
 		for i, c := range cands {
-			if selected[i] || c.liveParts < minPartsForSoftSegmentBudgetCompaction {
+			if selected[i] || c.liveParts < minLiveParts {
 				continue
 			}
 			if !allowLowMutation && c.mutationParts > 0 && c.mutationParts < minPartsForSoftSegmentBudgetCompaction {
@@ -3367,9 +3381,9 @@ func selectSoftBudgetCompactionIndexes(cands []softBudgetCompactionCandidate, pr
 			}
 		}
 	}
-	runPass(DefaultColumnAssetSegmentsSoftBudget, false)
+	runPass(DefaultColumnAssetSegmentsSoftBudget, minPartsForSoftSegmentBudgetCompaction, false)
 	if dbSegsOK && projectedDBSegments > DefaultColumnAssetSegmentsWarnBudget {
-		runPass(DefaultColumnAssetSegmentsWarnBudget, true)
+		runPass(DefaultColumnAssetSegmentsWarnBudget, minPartsForWarnSegmentBudgetCompaction, true)
 	}
 	return out
 }

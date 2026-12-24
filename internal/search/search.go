@@ -603,7 +603,10 @@ func searchHybridWithRetryFunc(
 			}
 		}
 		attemptOpts := opts
-		var cancel context.CancelFunc
+		var (
+			retryCtx context.Context
+			cancel   context.CancelFunc
+		)
 		// Preserve attempts 0..2 immediately under the caller's context
 		// (matching the previous 3-attempt behavior) so slow queries interrupted
 		// by concurrent writes keep full caller-deadline coverage. Apply
@@ -638,16 +641,18 @@ func searchHybridWithRetryFunc(
 			if parent == nil {
 				parent = context.Background()
 			}
-			var retryCtx context.Context
 			retryCtx, cancel = context.WithDeadline(parent, retryDeadline)
 			attemptOpts.Context = retryCtx
 		}
 		resp, err = run(attemptOpts)
+		retryTimedOut := retryCtx != nil && errors.Is(retryCtx.Err(), context.DeadlineExceeded)
 		if cancel != nil {
 			cancel()
 		}
 		if err == nil || !errors.Is(err, collections.ErrHybridSearchStaleIndex) {
-			if err != nil && attempt >= 3 && errors.Is(err, context.DeadlineExceeded) && (baseCtx == nil || baseCtx.Err() == nil) {
+			if err != nil && retryTimedOut &&
+				isPureContextDeadlineExceeded(err) &&
+				(baseCtx == nil || baseCtx.Err() == nil) {
 				return resp, lastErr
 			}
 			if err == nil && opts.IncludeDocuments && col != nil {
@@ -660,6 +665,34 @@ func searchHybridWithRetryFunc(
 		lastErr = err
 	}
 	return resp, err
+}
+
+// isPureContextDeadlineExceeded reports whether err represents exclusively
+// context.DeadlineExceeded (possibly wrapped), returning false for composite
+// joined errors that carry any additional failure such as a read-view close error.
+func isPureContextDeadlineExceeded(err error) bool {
+	if err == nil {
+		return false
+	}
+	if err == context.DeadlineExceeded {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		for _, sub := range errs {
+			if !isPureContextDeadlineExceeded(sub) {
+				return false
+			}
+		}
+		return true
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return isPureContextDeadlineExceeded(wrapped)
+	}
+	return false
 }
 
 func searchHybridWithBudgetRetry(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, []string, error) {
