@@ -401,7 +401,7 @@ func (e *LiteParseExtractor) Extract(ctx context.Context, pdfPath string, opts E
 	if opts.OCR != nil && ocrMode != "off" {
 		targetIdx, targetPages := selectOCRPages(pages, ocrMode, opts.EffectiveOCRMaxPages())
 		if len(targetPages) > 0 {
-			pageErrs, ocrErr := runSelectiveOCR(ctx, litBin, pdfPath, pages, targetIdx, targetPages, opts)
+			pageErrs, readTexts, ocrErr := runSelectiveOCR(ctx, litBin, pdfPath, pages, targetIdx, targetPages, opts)
 			if ocrErr != nil {
 				return nil, ocrErr
 			}
@@ -418,6 +418,9 @@ func (e *LiteParseExtractor) Extract(ctx context.Context, pdfPath string, opts E
 				if errors.Is(pageErr, ErrOCRUnavailable) {
 					doc.OCRUnavailable = true
 				}
+			}
+			if doc.OCRFailedPages > 0 && len(readTexts) > 0 {
+				doc.OCRPageTexts = readTexts
 			}
 		}
 	}
@@ -507,9 +510,12 @@ func selectOCRPages(pages []ExtractedPage, ocrMode string, maxPages int) (indice
 }
 
 // runSelectiveOCR reads the target pages and writes their text into pages. A
-// page that cannot be read keeps its extracted text and is marked OCRFailed;
-// its error is returned in pageErrs, in the order of reading. The second
-// error ends the whole extraction: cancellation or the harness recursion guard.
+// page present in opts.KnownOCRPages is reused without rendering or calling the
+// OCR backend. A page that cannot be read keeps its extracted text and is
+// marked OCRFailed; its error is returned in pageErrs, in the order of reading.
+// readTexts holds the normalized text of every successfully read (or reused)
+// target page. The third error ends the whole extraction: cancellation or the
+// harness recursion guard.
 func runSelectiveOCR(
 	ctx context.Context,
 	litBin, pdfPath string,
@@ -517,35 +523,61 @@ func runSelectiveOCR(
 	targetIndices []int,
 	targetPageNums []int,
 	opts ExtractOptions,
-) (pageErrs []error, err error) {
+) (pageErrs []error, readTexts map[int]string, err error) {
 	if len(targetPageNums) == 0 || opts.OCR == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	n := len(targetPageNums)
+	readTexts = make(map[int]string, len(targetPageNums))
+	var missingIndices []int
+	var missingPageNums []int
+	if len(opts.KnownOCRPages) > 0 {
+		for i, pageNum := range targetPageNums {
+			sliceIdx := targetIndices[i]
+			if knownText, ok := opts.KnownOCRPages[pageNum]; ok {
+				normText := NormalizePageText(knownText)
+				if normText != "" {
+					pages[sliceIdx].Text = normText
+				}
+				pages[sliceIdx].OCRUsed = true
+				readTexts[pageNum] = normText
+				continue
+			}
+			missingIndices = append(missingIndices, sliceIdx)
+			missingPageNums = append(missingPageNums, pageNum)
+		}
+	} else {
+		missingIndices = targetIndices
+		missingPageNums = targetPageNums
+	}
+	if len(missingPageNums) == 0 {
+		return nil, readTexts, nil
+	}
+
+	n := len(missingPageNums)
 	first := ocrFirstPage(n, opts.OCRAttempt)
-	targetIndices = slices.Concat(targetIndices[first:], targetIndices[:first])
-	targetPageNums = slices.Concat(targetPageNums[first:], targetPageNums[:first])
+	missingIndices = slices.Concat(missingIndices[first:], missingIndices[:first])
+	missingPageNums = slices.Concat(missingPageNums[first:], missingPageNums[:first])
 
 	ocr := LimitOCROutage(opts.OCR)
-	results := make([]string, len(targetPageNums))
-	pageErrs = make([]error, len(targetPageNums))
+	results := make([]string, len(missingPageNums))
+	pageErrs = make([]error, len(missingPageNums))
 	perPageTimeout := opts.EffectiveOCRTimeout()
 	maxWorkers := opts.EffectiveOCRConcurrency()
 	limit := &ocrDocumentLimit{}
 
 	// Process in 32-page windows so at most one window of rendered PNGs resides
 	// on disk at a time instead of materializing up to 200 PNGs up front.
-	for start := 0; start < len(targetPageNums); start += DefaultLiteParseWindowPages {
+	for start := 0; start < len(missingPageNums); start += DefaultLiteParseWindowPages {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		end := min(start+DefaultLiteParseWindowPages, len(targetPageNums))
+		end := min(start+DefaultLiteParseWindowPages, len(missingPageNums))
 		if err := runSelectiveOCRBatch(
 			ctx,
 			litBin,
 			pdfPath,
-			targetPageNums[start:end],
+			missingPageNums[start:end],
 			results[start:end],
 			pageErrs[start:end],
 			ocr,
@@ -553,21 +585,23 @@ func runSelectiveOCR(
 			maxWorkers,
 			perPageTimeout,
 		); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
-	for i, sliceIdx := range targetIndices {
+	for i, sliceIdx := range missingIndices {
 		if pageErrs[i] != nil {
 			pages[sliceIdx].OCRFailed = true
 			continue
 		}
-		if normText := NormalizePageText(results[i]); normText != "" {
+		normText := NormalizePageText(results[i])
+		if normText != "" {
 			pages[sliceIdx].Text = normText
 		}
 		pages[sliceIdx].OCRUsed = true
+		readTexts[missingPageNums[i]] = normText
 	}
-	return pageErrs, nil
+	return pageErrs, readTexts, nil
 }
 
 // ocrRenderIdle ends the rendering of a batch in which no page has succeeded for

@@ -121,6 +121,10 @@ type ExtractOptions struct {
 	// another page, so that the same bad pages do not always come first and end
 	// the document before the others were tried.
 	OCRAttempt int
+	// KnownOCRPages carries already-read OCR text keyed by 1-based page number
+	// from earlier incomplete attempts with matching content SHA-256 and OCR
+	// fingerprint. Selective OCR skips rendering and reading these pages.
+	KnownOCRPages map[int]string
 }
 
 // EffectiveMaxPages returns a positive page cap.
@@ -202,6 +206,28 @@ func FormatExtractorVersionWithOCR(baseVersion, ocrMode string, ocr PageOCR) str
 	return fmt.Sprintf("%s+ocr:%s:%s", baseVersion, mode, ver)
 }
 
+// OCRFingerprint returns the part of the extractor fingerprint that affects
+// OCR results (renderer/extractor version, mode, engine version/name, and
+// render resolution). It returns "" when OCR is disabled or unavailable.
+func OCRFingerprint(baseVersion, ocrMode string, ocr PageOCR) string {
+	mode := strings.ToLower(strings.TrimSpace(ocrMode))
+	if mode == "" {
+		mode = "auto"
+	}
+	if mode == "off" || ocr == nil {
+		return ""
+	}
+	ver := strings.TrimSpace(ocr.Version())
+	if ver == "" {
+		ver = strings.TrimSpace(ocr.Name())
+	}
+	if ver == "" {
+		return ""
+	}
+	base := strings.TrimSpace(baseVersion)
+	return fmt.Sprintf("%s+ocr:%s:%s@%ddpi", base, mode, ver, DefaultOCRDPI)
+}
+
 // ExtractedDoc is the normalized document representation emitted by a PDFExtractor.
 type ExtractedDoc struct {
 	Title             string `json:"title,omitempty"`
@@ -215,14 +241,18 @@ type ExtractedDoc struct {
 	// text. OCRRetryablePages counts those that may work later, OCRUnavailable
 	// says that the backend was down for at least one, and OCRError holds the
 	// first cause.
-	OCRReadPages      int             `json:"ocr_read_pages,omitempty"`
-	OCRFailedPages    int             `json:"ocr_failed_pages,omitempty"`
-	OCRRetryablePages int             `json:"ocr_retryable_pages,omitempty"`
-	OCRUnavailable    bool            `json:"ocr_unavailable,omitempty"`
-	OCRError          string          `json:"ocr_error,omitempty"`
-	Pages             []ExtractedPage `json:"pages,omitempty"`
-	Outline           []OutlineNode   `json:"outline,omitempty"`
-	Truncated         bool            `json:"truncated,omitempty"`
+	OCRReadPages      int    `json:"ocr_read_pages,omitempty"`
+	OCRFailedPages    int    `json:"ocr_failed_pages,omitempty"`
+	OCRRetryablePages int    `json:"ocr_retryable_pages,omitempty"`
+	OCRUnavailable    bool   `json:"ocr_unavailable,omitempty"`
+	OCRError          string `json:"ocr_error,omitempty"`
+	// OCRPageTexts holds normalized OCR text per 1-based page number (including
+	// reused KnownOCRPages). Populated only when OCRFailedPages > 0 so complete
+	// documents incur no extra allocation or persistence cost.
+	OCRPageTexts map[int]string  `json:"-"`
+	Pages        []ExtractedPage `json:"pages,omitempty"`
+	Outline      []OutlineNode   `json:"outline,omitempty"`
+	Truncated    bool            `json:"truncated,omitempty"`
 }
 
 // ExtractedPage holds normalized text and layout metadata for one 1-based PDF page.

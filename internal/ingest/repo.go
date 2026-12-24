@@ -1481,10 +1481,14 @@ func syncFileList(
 		docEdges               []pendingDocEdge
 		outline                *pendingOutline
 		meta                   RepoFileMeta
-		deferred               bool   // present content not indexed; the stored one stays
-		oldText                bool   // the stored text belongs to other content
-		pagesFailed            int    // pages OCR could not read in this sync
-		note                   string // why, for the log
+		deferred               bool           // present content not indexed; the stored one stays
+		oldText                bool           // the stored text belongs to other content
+		pagesFailed            int            // pages OCR could not read in this sync
+		note                   string         // why, for the log
+		ocrPagesToSave         map[int]string // cached OCR page text for incomplete PDF retries
+		ocrPagesSHA            string
+		ocrPagesFP             string
+		deleteOCRPages         bool
 		err                    error
 	}
 
@@ -1507,9 +1511,10 @@ func syncFileList(
 
 		sum := sha256.Sum256(raw)
 		shaHex := hex.EncodeToString(sum[:])
-		wantExtractorVersion := ""
+		var baseExtractorVersion, wantExtractorVersion string
 		if pdfExtractor != nil {
-			wantExtractorVersion = extract.FormatExtractorVersionWithOCR(pdfExtractor.Version(), cfg.EffectivePDFOCR(), pageOCR)
+			baseExtractorVersion = pdfExtractor.Version()
+			wantExtractorVersion = extract.FormatExtractorVersionWithOCR(baseExtractorVersion, cfg.EffectivePDFOCR(), pageOCR)
 		}
 		wantExtractCfg := cfg.PDFExtractConfigFingerprint()
 		prev, hadPrev := prevMetaSnap[norm]
@@ -1560,6 +1565,14 @@ func syncFileList(
 		}
 		defer func() { _ = os.Remove(snapPath) }()
 
+		ocrFP := extract.OCRFingerprint(baseExtractorVersion, cfg.EffectivePDFOCR(), pageOCR)
+		var knownOCRPages map[int]string
+		if mayHavePDFOCRPages(prev) && ocrFP != "" {
+			if cached, ok, loadErr := st.GetPDFOCRPages(norm, shaHex, ocrFP); loadErr == nil && ok {
+				knownOCRPages = cached
+			}
+		}
+
 		extOpts := extract.ExtractOptions{
 			MaxPages:          cfg.EffectivePDFMaxPages(),
 			MaxExtractedBytes: cfg.EffectivePDFMaxExtractedBytes(),
@@ -1569,6 +1582,7 @@ func syncFileList(
 			OCRMaxPages:       cfg.EffectivePDFOCRMaxPages(),
 			OCRTimeout:        cfg.EffectivePDFOCRTimeout(),
 			OCRCmd:            cfg.EffectivePDFOCRCmd(),
+			KnownOCRPages:     knownOCRPages,
 		}
 		if prev.RetryKey == retryKey {
 			extOpts.OCRAttempt = prev.RetryAttempts
@@ -1639,6 +1653,7 @@ func syncFileList(
 				docEdgeParentToReplace: skipDocEdgeReplace,
 				deleteOutline:          skipDeleteOutline,
 				meta:                   meta,
+				deleteOCRPages:         mayHavePDFOCRPages(prev),
 			}
 		}
 
@@ -1654,21 +1669,37 @@ func syncFileList(
 			res := processedRepoFile{norm: norm, metaOnly: true, meta: rec, pagesFailed: read.failedPages, note: cause}
 			switch decision {
 			case pdfStore:
+				if doc != nil && doc.OCRFailedPages > 0 && len(doc.OCRPageTexts) > 0 && ocrFP != "" && rec.RetryAt != pdfNoRetry {
+					res.ocrPagesToSave, res.ocrPagesSHA, res.ocrPagesFP = doc.OCRPageTexts, shaHex, ocrFP
+				} else if mayHavePDFOCRPages(prev) {
+					res.deleteOCRPages = true
+				}
 				return res, &rec
 			case pdfKeep:
 				res.unchanged = true
-				if rec.RetryAt != pdfNoRetry {
-					break
+				if rec.RetryAt == pdfNoRetry {
+					// Settled for these settings, even if the chunks are older. All that
+					// the unchanged test compares must match, or every sync reads again.
+					res.meta.ExtractorVersion, res.meta.ExtractConfigFingerprint = wantExtractorVersion, wantExtractCfg
+					if !docCitationsMatch {
+						// The citations are older and need a complete read.
+						res.meta.RetryAt = now().Add(pdfRetryWaits[len(pdfRetryWaits)-1]).Unix()
+					}
 				}
-				// Settled for these settings, even if the chunks are older. All that
-				// the unchanged test compares must match, or every sync reads again.
-				res.meta.ExtractorVersion, res.meta.ExtractConfigFingerprint = wantExtractorVersion, wantExtractCfg
-				if !docCitationsMatch {
-					// The citations are older and need a complete read.
-					res.meta.RetryAt = now().Add(pdfRetryWaits[len(pdfRetryWaits)-1]).Unix()
+				if res.meta.RetryAt == pdfNoRetry {
+					if mayHavePDFOCRPages(prev) {
+						res.deleteOCRPages = true
+					}
+				} else if doc != nil && doc.OCRFailedPages > 0 && len(doc.OCRPageTexts) > 0 && ocrFP != "" && prev.SHA256 == shaHex {
+					res.ocrPagesToSave, res.ocrPagesSHA, res.ocrPagesFP = doc.OCRPageTexts, shaHex, ocrFP
 				}
 			case pdfDefer:
 				res.deferred, res.oldText = true, oldText
+				if res.meta.RetryAt > 0 && doc != nil && doc.OCRFailedPages > 0 && len(doc.OCRPageTexts) > 0 && ocrFP != "" {
+					res.ocrPagesToSave, res.ocrPagesSHA, res.ocrPagesFP = doc.OCRPageTexts, shaHex, ocrFP
+				} else if prev.SHA256 != shaHex && mayHavePDFOCRPages(prev) {
+					res.deleteOCRPages = true
+				}
 				// A PDF has no symbols or calls. Without this it would count as not
 				// yet analysed, and the call graph would not be used.
 				if hasSymbols {
@@ -1688,6 +1719,7 @@ func syncFileList(
 					pageCount = doc.PageCount
 				}
 				res = buildSkippedPDFMeta(giveUpQuality, pageCount)
+				res.deleteOCRPages = mayHavePDFOCRPages(prev)
 				rec.OCRFailedPages = read.failedPages
 				copyPDFRetry(&res.meta, rec) // a longer time limit starts over
 				res.pagesFailed, res.note = read.failedPages, cause
@@ -1791,11 +1823,16 @@ func syncFileList(
 			doc.ExtractorVersion = wantExtractorVersion
 		}
 		var retryRec *RepoFileMeta
+		var ocrPagesToSave map[int]string
+		var ocrPagesSHA, ocrPagesFP string
+		deleteOCRPages := mayHavePDFOCRPages(prev)
 		if doc.OCRFailedPages > 0 {
 			var res processedRepoFile
 			if res, retryRec = incomplete(readFrom(doc, false), pdfNoTextQuality, doc.OCRError); retryRec == nil {
 				return res
 			}
+			ocrPagesToSave, ocrPagesSHA, ocrPagesFP = res.ocrPagesToSave, res.ocrPagesSHA, res.ocrPagesFP
+			deleteOCRPages = res.deleteOCRPages
 		}
 		pdfRes, chunkErr := ChunkExtractedPDF(parentID, norm, doc, cfg)
 		if chunkErr != nil {
@@ -1931,9 +1968,13 @@ func syncFileList(
 				id:     []byte(parentID),
 				docRaw: outlineRaw,
 			},
-			meta:        meta,
-			pagesFailed: doc.OCRFailedPages,
-			note:        doc.OCRError,
+			meta:           meta,
+			pagesFailed:    doc.OCRFailedPages,
+			note:           doc.OCRError,
+			ocrPagesToSave: ocrPagesToSave,
+			ocrPagesSHA:    ocrPagesSHA,
+			ocrPagesFP:     ocrPagesFP,
+			deleteOCRPages: deleteOCRPages,
 		}
 	}
 
@@ -2758,6 +2799,15 @@ func syncFileList(
 		if res.err != nil {
 			return res.err
 		}
+		if len(res.ocrPagesToSave) > 0 {
+			if err := st.PutPDFOCRPages(res.norm, res.ocrPagesSHA, res.ocrPagesFP, res.ocrPagesToSave); err != nil {
+				return err
+			}
+		} else if res.deleteOCRPages {
+			if err := st.DeletePDFOCRPagesBatch([]string{res.norm}); err != nil {
+				return err
+			}
+		}
 		stats.OCRPagesFailed += res.pagesFailed
 		if res.oldText {
 			stats.oldTextDocs = append(stats.oldTextDocs, res.norm)
@@ -3035,8 +3085,17 @@ func deleteRepoFiles(st *store.Store, paths []string, existingMeta map[string]Re
 			return deleted, err
 		}
 		if existingMeta != nil {
+			var ocrToDelete []string
 			for _, p := range paths[start:end] {
+				if mayHavePDFOCRPages(existingMeta[p]) {
+					ocrToDelete = append(ocrToDelete, p)
+				}
 				delete(existingMeta, p)
+			}
+			if len(ocrToDelete) > 0 {
+				if err := st.DeletePDFOCRPagesBatch(ocrToDelete); err != nil {
+					return deleted, err
+				}
 			}
 		}
 		deleted += len(parentIDs)
