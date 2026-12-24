@@ -1831,7 +1831,8 @@ func TestComputeRollups_ColumnarInAndEnforceRLS(t *testing.T) {
 			}
 		}
 
-		// Case 1: registered agent with no direct agent_id spans -> ColumnZoneOpIn on session_id.
+		// Case 1: standalone agentSessions (AgentID == "") -> ColumnZoneOpIn on session_id
+		// with PartsPruned > 0 and zero out-of-snapshot probes.
 		var inStats collections.ColumnarBatchScanStats
 		inHook := func(st collections.ColumnarBatchScanStats) { inStats = st }
 		onColumnarScanStats.Store(&inHook)
@@ -1840,7 +1841,6 @@ func TestComputeRollups_ColumnarInAndEnforceRLS(t *testing.T) {
 		qIn := RollupQuery{
 			SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
 			UntilNs:       base.Add(time.Hour).UnixNano(),
-			AgentID:       "registered-no-direct-tag",
 			AgentSessions: []string{"sess-a", "sess-b"},
 			ForceColumnar: true,
 		}
@@ -1864,7 +1864,12 @@ func TestComputeRollups_ColumnarInAndEnforceRLS(t *testing.T) {
 		}
 		assertRollupParity(t, "agent_sessions_in", gotIn, wantIn)
 
-		// Case 2: disjunction across parts (agent_id="worker-alpha" in Part 2 OR session_id IN {"sess-b"} in Part 0).
+		// Case 2: disjunction across parts (agent_id="worker-alpha" in Part 2 OR session_id IN {"sess-b"} in Part 0),
+		// evaluated snapshot-safely via PreFilter + both projected columns.
+		var orStats collections.ColumnarBatchScanStats
+		orHook := func(st collections.ColumnarBatchScanStats) { orStats = st }
+		onColumnarScanStats.Store(&orHook)
+
 		qOr := RollupQuery{
 			SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
 			UntilNs:       base.Add(time.Hour).UnixNano(),
@@ -1880,13 +1885,99 @@ func TestComputeRollups_ColumnarInAndEnforceRLS(t *testing.T) {
 		if err != nil {
 			t.Fatalf("colStore qOr: %v", err)
 		}
+		onColumnarScanStats.Store(nil)
 		if !gotOr.ColumnarAggUsed {
 			t.Fatalf("expected ColumnarAggUsed=true for agent_id OR agentSessions query, got path=%q", gotOr.ExecutionPath)
 		}
 		if gotOr.TotalSpans != 2 {
 			t.Fatalf("qOr TotalSpans=%d, want 2", gotOr.TotalSpans)
 		}
+		if orStats.PartsPruned == 0 {
+			t.Fatalf("expected PreFilter disjunction to prune non-matching Part 1 (PartsTotal=%d PartsPruned=%d PartsScanned=%d)", orStats.PartsTotal, orStats.PartsPruned, orStats.PartsScanned)
+		}
 		assertRollupParity(t, "agent_sessions_or_disjunction", gotOr, wantOr)
+
+		// Case 3: AgentID + AgentSessions + SessionID all set simultaneously.
+		// 3a: SessionID matches a direct agent_id span whose session is NOT in AgentSessions.
+		qAllDirect := RollupQuery{
+			SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
+			UntilNs:       base.Add(time.Hour).UnixNano(),
+			AgentID:       "worker-alpha",
+			AgentSessions: []string{"sess-b"},
+			SessionID:     "sess-w1",
+			ForceColumnar: true,
+		}
+		wantAllDirect, err := rowStore.ComputeRollups(ctx, qAllDirect)
+		if err != nil {
+			t.Fatalf("rowStore qAllDirect: %v", err)
+		}
+		gotAllDirect, err := colStore.ComputeRollups(ctx, qAllDirect)
+		if err != nil {
+			t.Fatalf("colStore qAllDirect: %v", err)
+		}
+		if !gotAllDirect.ColumnarAggUsed || gotAllDirect.TotalSpans != 1 {
+			t.Fatalf("qAllDirect got columnar=%v spans=%d, want true / 1", gotAllDirect.ColumnarAggUsed, gotAllDirect.TotalSpans)
+		}
+		assertRollupParity(t, "agent_id_sessions_and_session_id_direct", gotAllDirect, wantAllDirect)
+
+		// 3b: SessionID matches a span in AgentSessions whose agent_id != AgentID.
+		qAllSess := RollupQuery{
+			SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
+			UntilNs:       base.Add(time.Hour).UnixNano(),
+			AgentID:       "worker-alpha",
+			AgentSessions: []string{"sess-b"},
+			SessionID:     "sess-b",
+			ForceColumnar: true,
+		}
+		wantAllSess, err := rowStore.ComputeRollups(ctx, qAllSess)
+		if err != nil {
+			t.Fatalf("rowStore qAllSess: %v", err)
+		}
+		gotAllSess, err := colStore.ComputeRollups(ctx, qAllSess)
+		if err != nil {
+			t.Fatalf("colStore qAllSess: %v", err)
+		}
+		if !gotAllSess.ColumnarAggUsed || gotAllSess.TotalSpans != 1 {
+			t.Fatalf("qAllSess got columnar=%v spans=%d, want true / 1", gotAllSess.ColumnarAggUsed, gotAllSess.TotalSpans)
+		}
+		assertRollupParity(t, "agent_id_sessions_and_session_id_via_sessions", gotAllSess, wantAllSess)
+
+		// 3c: Newly written direct agent_id span with explicit SessionID not in AgentSessions
+		// (verifies zero stale probe / snapshot omission when direct agent appears later).
+		qLate := RollupQuery{
+			SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
+			UntilNs:       base.Add(time.Hour).UnixNano(),
+			AgentID:       "late-direct-agent",
+			AgentSessions: []string{"sess-b"},
+			SessionID:     "sess-late",
+			ForceColumnar: true,
+		}
+		beforeLate, err := colStore.ComputeRollups(ctx, qLate)
+		if err != nil || !beforeLate.ColumnarAggUsed || beforeLate.TotalSpans != 0 {
+			t.Fatalf("beforeLate got columnar=%v spans=%d err=%v, want true/0/nil", beforeLate.ColumnarAggUsed, beforeLate.TotalSpans, err)
+		}
+		lateSpan := []SpanRecord{{
+			TraceID: "tr-late", SpanID: "sp-late", SessionID: "sess-late", AgentID: "late-direct-agent",
+			Repo: "tree-db/treedb", Status: "ok", StartNs: base.Add(-1 * time.Hour).UnixNano(), DurationMs: 90, InputTokens: 250,
+		}}
+		if _, err := rowStore.WriteSpans(ctx, lateSpan); err != nil {
+			t.Fatalf("rowStore.WriteSpans late: %v", err)
+		}
+		if _, err := colStore.WriteSpans(ctx, lateSpan); err != nil {
+			t.Fatalf("colStore.WriteSpans late: %v", err)
+		}
+		wantLate, err := rowStore.ComputeRollups(ctx, qLate)
+		if err != nil {
+			t.Fatalf("rowStore qLate: %v", err)
+		}
+		gotLate, err := colStore.ComputeRollups(ctx, qLate)
+		if err != nil {
+			t.Fatalf("colStore qLate: %v", err)
+		}
+		if !gotLate.ColumnarAggUsed || gotLate.TotalSpans != 1 {
+			t.Fatalf("afterLate got columnar=%v spans=%d, want true / 1", gotLate.ColumnarAggUsed, gotLate.TotalSpans)
+		}
+		assertRollupParity(t, "agent_id_sessions_and_session_id_after_write", gotLate, wantLate)
 	})
 
 	t.Run("engine_rls_tenant_scoped_columnar_zero_leaks", func(t *testing.T) {
@@ -2053,13 +2144,22 @@ func TestComputeRollups_ColumnarInAndEnforceRLS(t *testing.T) {
 			t.Fatalf("expected exact TotalSpans=%d InputTokens=%d, got %d / %d", total, total*100, got.TotalSpans, got.InputTokens)
 		}
 
-		// Explicit caller override MaxScanSpans > 0 is preserved.
-		gotCap, err := colStore.ComputeRollups(ctx, RollupQuery{
+		// Explicit caller override MaxScanSpans > 0 short-circuits early during
+		// the columnar scan and falls back cleanly to newest-first row_scan.
+		capQ := RollupQuery{
 			SinceNs:       base.Add(-48 * time.Hour).UnixNano(),
 			UntilNs:       base.Add(time.Hour).UnixNano(),
 			MaxScanSpans:  12,
 			ForceColumnar: true,
-		})
+		}
+		capRes, capFallback, err := colStore.computeRollupsColumnarWithCap(ctx, capQ.filter(base), capQ.MaxScanSpans)
+		if err != nil || !capFallback {
+			t.Fatalf("expected early-stop fallback for explicit MaxScanSpans=12, got fallback=%v err=%v", capFallback, err)
+		}
+		if capRes.TotalSpans != 0 || capRes.LatencySamples != 0 {
+			t.Fatalf("expected early-stop columnar cap to skip post-scan merge, got spans=%d latencySamples=%d", capRes.TotalSpans, capRes.LatencySamples)
+		}
+		gotCap, err := colStore.ComputeRollups(ctx, capQ)
 		if err != nil {
 			t.Fatalf("ComputeRollups explicit cap: %v", err)
 		}

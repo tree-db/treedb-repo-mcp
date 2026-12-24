@@ -904,10 +904,14 @@ func protoColumnarRollup(ctx context.Context, ts *TraceStore, sinceNs, untilNs i
 	return spans, p50, p95, stats, nil
 }
 
+var benchTimeseriesSink []TimeseriesPoint
+
 // protoColumnarTimeseries benchmarks a native columnar hourly/daily timeseries
 // aggregator (start_ns / stepNs) using O(1)-memory log-histogram buckets per
-// time cell — the exact architecture proposed for B4 (#938).
-func protoColumnarTimeseries(ctx context.Context, ts *TraceStore, sinceNs, untilNs, stepNs int64) (spans, buckets int, stats collections.ColumnarBatchScanStats, err error) {
+// time cell and materializing the completed []TimeseriesPoint slice (including
+// per-bucket RFC 3339 timestamps, token/cost totals, and p50/p95 quantiles) —
+// the exact end-to-end architecture proposed for B4 (#938).
+func protoColumnarTimeseries(ctx context.Context, ts *TraceStore, sinceNs, untilNs, stepNs int64) (points []TimeseriesPoint, spans int, stats collections.ColumnarBatchScanStats, err error) {
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
 	col := ts.spansCollection()
@@ -926,7 +930,9 @@ func protoColumnarTimeseries(ctx context.Context, ts *TraceStore, sinceNs, until
 		"duration_ms",
 		"input_tokens",
 		"output_tokens",
+		"reasoning_tokens",
 		"cache_read_tokens",
+		"cache_create_tokens",
 		"cost_usd",
 	}
 	zonePreds := []collections.ColumnZonePredicate{
@@ -936,13 +942,16 @@ func protoColumnarTimeseries(ctx context.Context, ts *TraceStore, sinceNs, until
 	workers := min(max(runtime.GOMAXPROCS(0), 1), 8)
 
 	type bucketCell struct {
-		spans   int64
-		errors  int64
-		inTok   int64
-		outTok  int64
-		cacheR  int64
-		costUSD float64
-		hist    [histogramBuckets]int64
+		spans          int64
+		errors         int64
+		inTok          int64
+		outTok         int64
+		reasTok        int64
+		cacheR         int64
+		cacheC         int64
+		costUSD        float64
+		latencySamples int64
+		hist           [histogramBuckets]int64
 	}
 	var mu sync.Mutex
 	workerCells := make([][]bucketCell, workers)
@@ -984,8 +993,10 @@ func protoColumnarTimeseries(ctx context.Context, ts *TraceStore, sinceNs, until
 		durs := cols[3].Int64s
 		inToks := cols[4].Int64s
 		outToks := cols[5].Int64s
-		cacheRs := cols[6].Int64s
-		costs := cols[7].Float64s
+		reasToks := cols[6].Int64s
+		cacheRs := cols[7].Int64s
+		cacheCs := cols[8].Int64s
+		costs := cols[9].Float64s
 
 		statusErrMask, _ := buildStringColFilterMask(cStatus, statusErrPred)
 		errTypeMask, _ := buildStringColFilterMask(cErrType, nonEmptyPred)
@@ -1006,19 +1017,22 @@ func protoColumnarTimeseries(ctx context.Context, ts *TraceStore, sinceNs, until
 			cell.spans++
 			cell.inTok += inToks[r]
 			cell.outTok += outToks[r]
+			cell.reasTok += reasToks[r]
 			cell.cacheR += cacheRs[r]
+			cell.cacheC += cacheCs[r]
 			cell.costUSD += costs[r]
 			if matchStringColAt(cStatus, r, statusErrMask, statusErrPred) || matchStringColAt(cErrType, r, errTypeMask, nonEmptyPred) {
 				cell.errors++
 			}
 			if d := durs[r]; d > 0 {
 				cell.hist[histogramBucket(d)]++
+				cell.latencySamples++
 			}
 		}
 		return nil
 	})
 	if err != nil {
-		return 0, 0, stats, err
+		return nil, 0, stats, err
 	}
 
 	merged := make([]bucketCell, numSteps)
@@ -1034,8 +1048,11 @@ func protoColumnarTimeseries(ctx context.Context, ts *TraceStore, sinceNs, until
 			merged[i].errors += wc[i].errors
 			merged[i].inTok += wc[i].inTok
 			merged[i].outTok += wc[i].outTok
+			merged[i].reasTok += wc[i].reasTok
 			merged[i].cacheR += wc[i].cacheR
+			merged[i].cacheC += wc[i].cacheC
 			merged[i].costUSD += wc[i].costUSD
+			merged[i].latencySamples += wc[i].latencySamples
 			for bIdx, c := range wc[i].hist {
 				if c != 0 {
 					merged[i].hist[bIdx] += c
@@ -1043,10 +1060,46 @@ func protoColumnarTimeseries(ctx context.Context, ts *TraceStore, sinceNs, until
 			}
 		}
 	}
+
+	points = make([]TimeseriesPoint, numSteps)
 	for i := range merged {
-		spans += int(merged[i].spans)
+		cell := &merged[i]
+		spans += int(cell.spans)
+		var p50, p95 float64
+		if cell.latencySamples > 0 {
+			p50Target := int64(math.Ceil(0.50 * float64(cell.latencySamples)))
+			p95Target := int64(math.Ceil(0.95 * float64(cell.latencySamples)))
+			var seen int64
+			for bIdx, c := range cell.hist {
+				if c == 0 {
+					continue
+				}
+				seen += c
+				if p50 == 0 && seen >= p50Target {
+					p50 = histogramValue(bIdx)
+				}
+				if p95 == 0 && seen >= p95Target {
+					p95 = histogramValue(bIdx)
+					break
+				}
+			}
+		}
+		points[i] = TimeseriesPoint{
+			T:                 time.Unix(0, (firstStep+int64(i))*stepNs).UTC().Format(time.RFC3339),
+			Spans:             cell.spans,
+			ErrorSpans:        cell.errors,
+			InputTokens:       cell.inTok,
+			OutputTokens:      cell.outTok,
+			ReasoningTokens:   cell.reasTok,
+			CacheReadTokens:   cell.cacheR,
+			CacheCreateTokens: cell.cacheC,
+			CostUSD:           cell.costUSD,
+			LatencySamples:    cell.latencySamples,
+			P50LatencyMs:      p50,
+			P95LatencyMs:      p95,
+		}
 	}
-	return spans, numSteps, stats, nil
+	return points, spans, stats, nil
 }
 
 // BenchmarkTraceRollupsColumnar benchmarks native typed_column_part rollups
@@ -1133,7 +1186,6 @@ func BenchmarkTraceRollupsColumnar(b *testing.B) {
 						return RollupQuery{
 							SinceNs:       sinceNs,
 							UntilNs:       untilNs,
-							AgentID:       "registered-agent-in",
 							AgentSessions: targetSessions,
 							ForceColumnar: true,
 							Scope:         &SecurityContext{RedactPayloads: true},
@@ -1230,7 +1282,8 @@ func BenchmarkTraceRollupsColumnar(b *testing.B) {
 				})
 			}
 
-			// Prototype: native columnar hourly (720 buckets) and daily (30 buckets) timeseries.
+			// Prototype: native columnar hourly (720 buckets) and daily (30 buckets) timeseries
+			// with full TimeseriesPoint materialization and per-bucket p50/p95 quantile extraction.
 			for _, tsCase := range []struct {
 				name   string
 				stepNs int64
@@ -1242,19 +1295,37 @@ func BenchmarkTraceRollupsColumnar(b *testing.B) {
 					durs := make([]time.Duration, 0, b.N)
 					var lastStats collections.ColumnarBatchScanStats
 					var lastSpans int
+					var lastPoints []TimeseriesPoint
 					b.ReportAllocs()
 					b.ResetTimer()
 					for i := 0; i < b.N; i++ {
 						t0 := time.Now()
-						spans, _, stats, err := protoColumnarTimeseries(ctx, ts, since30d, until30d, tsCase.stepNs)
+						points, spans, stats, err := protoColumnarTimeseries(ctx, ts, since30d, until30d, tsCase.stepNs)
 						durs = append(durs, time.Since(t0))
 						if err != nil {
 							b.Fatalf("%s: %v", tsCase.name, err)
 						}
+						lastPoints = points
 						lastSpans = spans
 						lastStats = stats
 					}
 					b.StopTimer()
+					benchTimeseriesSink = lastPoints
+					if len(lastPoints) == 0 {
+						b.Fatalf("%s returned 0 points", tsCase.name)
+					}
+					populated := 0
+					for _, pt := range lastPoints {
+						if pt.Spans > 0 {
+							populated++
+							if pt.T == "" || pt.LatencySamples == 0 || pt.P50LatencyMs <= 0 || pt.P95LatencyMs < pt.P50LatencyMs {
+								b.Fatalf("%s invalid materialized point: %+v", tsCase.name, pt)
+							}
+						}
+					}
+					if populated == 0 {
+						b.Fatalf("%s returned no populated points", tsCase.name)
+					}
 					reportBenchLatencyAndStats(b, durs, lastStats, 0, lastSpans)
 				})
 			}
