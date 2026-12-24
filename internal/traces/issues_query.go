@@ -127,27 +127,163 @@ type IssueDetail struct {
 	Samples []IssueSample `json:"samples"`
 }
 
-// issueAcc adds up the errors of one group.
+// countedStrings tracks string -> count with zero map allocation when a group
+// has at most 1 distinct value (the common case for error types, agents, repos,
+// clients, and high-cardinality transient groups).
+type countedStrings struct {
+	hasFirst   bool
+	firstKey   string
+	firstCount int64
+	extra      map[string]int64
+}
+
+func (c *countedStrings) add(key string, n int64) {
+	if n == 0 {
+		return
+	}
+	if c.extra != nil {
+		c.extra[key] += n
+		return
+	}
+	if !c.hasFirst {
+		c.hasFirst = true
+		c.firstKey = key
+		c.firstCount = n
+		return
+	}
+	if c.firstKey == key {
+		c.firstCount += n
+		return
+	}
+	c.extra = map[string]int64{
+		c.firstKey: c.firstCount,
+		key:        n,
+	}
+	c.hasFirst = false
+	c.firstKey = ""
+	c.firstCount = 0
+}
+
+func (c *countedStrings) merge(other *countedStrings) {
+	if other == nil {
+		return
+	}
+	if other.extra != nil {
+		for k, n := range other.extra {
+			c.add(k, n)
+		}
+		return
+	}
+	if other.hasFirst {
+		c.add(other.firstKey, other.firstCount)
+	}
+}
+
+func (c *countedStrings) forEach(fn func(key string, count int64)) {
+	if c.extra != nil {
+		for k, n := range c.extra {
+			fn(k, n)
+		}
+		return
+	}
+	if c.hasFirst {
+		fn(c.firstKey, c.firstCount)
+	}
+}
+
+func (c *countedStrings) countOf(key string) int64 {
+	if c.extra != nil {
+		return c.extra[key]
+	}
+	if c.hasFirst && c.firstKey == key {
+		return c.firstCount
+	}
+	return 0
+}
+
+// sparseTrend records per-step error counts without eagerly allocating a dense
+// numSteps slice (up to 367 int64s on 366d queries) before capIssueGroups runs.
+// Dense []int64 trend slices are materialized only for the surviving groups.
+type sparseTrend struct {
+	hasFirst   bool
+	firstStep  int32
+	firstCount int64
+	extra      map[int32]int64
+}
+
+func (t *sparseTrend) add(stepIdx int, n int64) {
+	if n == 0 || stepIdx < 0 {
+		return
+	}
+	s := int32(stepIdx)
+	if t.extra != nil {
+		t.extra[s] += n
+		return
+	}
+	if !t.hasFirst {
+		t.hasFirst = true
+		t.firstStep = s
+		t.firstCount = n
+		return
+	}
+	if t.firstStep == s {
+		t.firstCount += n
+		return
+	}
+	t.extra = map[int32]int64{
+		t.firstStep: t.firstCount,
+		s:           n,
+	}
+	t.hasFirst = false
+	t.firstStep = 0
+	t.firstCount = 0
+}
+
+func (t *sparseTrend) merge(other *sparseTrend) {
+	if other == nil {
+		return
+	}
+	if other.extra != nil {
+		for s, n := range other.extra {
+			t.add(int(s), n)
+		}
+		return
+	}
+	if other.hasFirst {
+		t.add(int(other.firstStep), other.firstCount)
+	}
+}
+
+func (t *sparseTrend) materialize(numSteps int) []int64 {
+	out := make([]int64, numSteps)
+	if t.extra != nil {
+		for s, n := range t.extra {
+			if int(s) >= 0 && int(s) < numSteps {
+				out[s] = n
+			}
+		}
+		return out
+	}
+	if t.hasFirst && int(t.firstStep) >= 0 && int(t.firstStep) < numSteps {
+		out[t.firstStep] = t.firstCount
+	}
+	return out
+}
+
+// issueAcc adds up the errors of one group using compact inline single-entry
+// storage so high-cardinality groups avoid eager dense trend slices and maps.
 type issueAcc struct {
 	issueRecord  // the times of all errors that the caller may see
 	count        int64
-	types        map[string]int
-	trend        []int64
-	names        [3]map[string]int64 // agents, repos, clients
-	newestNs     int64               // newest matching error start_ns in count
-	newestStarts []int64             // for GetIssue (only != 0), up to maxSampleReads newest distinct start_ns
+	types        countedStrings
+	trend        sparseTrend
+	names        [3]countedStrings // agents, repos, clients
+	newestNs     int64             // newest matching error start_ns in count
+	newestStarts []int64           // for GetIssue (only != 0), up to maxSampleReads newest distinct start_ns
 }
 
-func newIssueAcc(numSteps int) *issueAcc {
-	return &issueAcc{
-		types: make(map[string]int, 1),
-		trend: make([]int64, numSteps),
-		names: [3]map[string]int64{
-			make(map[string]int64),
-			make(map[string]int64),
-			make(map[string]int64),
-		},
-	}
+func newIssueAcc() *issueAcc {
+	return &issueAcc{}
 }
 
 func (a *issueAcc) addSampleStart(startNs int64) {
@@ -172,13 +308,11 @@ func (a *issueAcc) addSampleStart(startNs int64) {
 func (a *issueAcc) recordSpan(startNs int64, errorType string, stepIdx int, agent, repo, client string, collectSamples bool) {
 	a.widen(startNs, startNs)
 	a.count++
-	a.types[errorType]++
-	if stepIdx >= 0 && stepIdx < len(a.trend) {
-		a.trend[stepIdx]++
-	}
-	a.names[0][agent]++
-	a.names[1][repo]++
-	a.names[2][client]++
+	a.types.add(errorType, 1)
+	a.trend.add(stepIdx, 1)
+	a.names[0].add(agent, 1)
+	a.names[1].add(repo, 1)
+	a.names[2].add(client, 1)
 	if startNs > a.newestNs {
 		a.newestNs = startNs
 	}
@@ -193,18 +327,10 @@ func (a *issueAcc) merge(other *issueAcc, collectSamples bool) {
 	}
 	a.widen(other.First, other.Last)
 	a.count += other.count
-	for et, n := range other.types {
-		a.types[et] += n
-	}
-	for i, n := range other.trend {
-		if n != 0 && i < len(a.trend) {
-			a.trend[i] += n
-		}
-	}
+	a.types.merge(&other.types)
+	a.trend.merge(&other.trend)
 	for j := range a.names {
-		for name, n := range other.names[j] {
-			a.names[j][name] += n
-		}
+		a.names[j].merge(&other.names[j])
 	}
 	if other.newestNs > a.newestNs {
 		a.newestNs = other.newestNs
@@ -310,10 +436,10 @@ func (w *columnarIssueWorkerAcc) internString(raw []byte) string {
 	return s
 }
 
-func (w *columnarIssueWorkerAcc) getOrCreate(group uint64, numSteps int) *issueAcc {
+func (w *columnarIssueWorkerAcc) getOrCreate(group uint64) *issueAcc {
 	acc := w.groups[group]
 	if acc == nil {
-		acc = newIssueAcc(numSteps)
+		acc = newIssueAcc()
 		w.groups[group] = acc
 	}
 	return acc
@@ -578,7 +704,7 @@ func (s *TraceStore) computeIssuesPass1ColumnarOnce(ctx context.Context, f spanS
 				agent := acc.internString(projectedBytesAt(cAgent, r))
 				repo := acc.internString(projectedBytesAt(cRepo, r))
 				client := acc.internString(projectedBytesAt(cClient, r))
-				acc.getOrCreate(group, numSteps).recordSpan(startNs, et, stepIdx, agent, repo, client, collectSamples)
+				acc.getOrCreate(group).recordSpan(startNs, et, stepIdx, agent, repo, client, collectSamples)
 			}
 			return nil
 		})
@@ -647,7 +773,7 @@ func (s *TraceStore) computeIssuesPass1ColumnarOnce(ctx context.Context, f spanS
 				}
 				dst := merged[ls.span.group]
 				if dst == nil {
-					dst = newIssueAcc(numSteps)
+					dst = newIssueAcc()
 					merged[ls.span.group] = dst
 				}
 				dst.recordSpan(ls.span.startNs, ls.span.errorType, stepIdx, ls.agent, ls.repo, ls.client, collectSamples)
@@ -772,9 +898,9 @@ func (s *TraceStore) widenIssuesPass2ColumnarOnce(
 		candTypeIndex = make(map[string]int, len(candidates))
 		for i, g := range candidates {
 			if acc := accs[g]; acc != nil {
-				for et := range acc.types {
+				acc.types.forEach(func(et string, _ int64) {
 					candTypeIndex[et] = i
-				}
+				})
 			}
 		}
 	}
@@ -1022,13 +1148,6 @@ func (s *TraceStore) widenIssuesPass2ColumnarOnce(
 							w.errTypes[et] = et
 						}
 					}
-					if s.opts.PayloadCipher != nil {
-						_, encHit := candIndex[xxh3.HashString("enc:"+et)]
-						_, typeHit := candIndex[xxh3.HashString("type:"+et)]
-						if !encHit && !typeHit {
-							continue
-						}
-					}
 					w.legacy = append(w.legacy, errorSpan{
 						startNs:   startNs,
 						traceID:   strings.Clone(projectedStringAt(cTrace, r)),
@@ -1254,7 +1373,39 @@ func (s *TraceStore) computeIssuesRowScan(ctx context.Context, q *IssueQuery, f 
 		numSteps = 1
 	}
 
-	merged := make(map[uint64]*issueAcc, 16)
+	// Select surviving top maxDistinctErrorGroups newest groups first using a
+	// lightweight group -> newestNs map so dropped high-cardinality groups never
+	// allocate issueAcc accumulators or maps.
+	newestByGroup := make(map[uint64]int64, 16)
+	for i := range rows {
+		r := &rows[i]
+		if r.startNs < coveredFrom || r.startNs > f.untilNs {
+			continue
+		}
+		if r.startNs > newestByGroup[r.group] {
+			newestByGroup[r.group] = r.startNs
+		}
+	}
+	var merged map[uint64]*issueAcc
+	if only != 0 || len(newestByGroup) <= maxDistinctErrorGroups {
+		merged = make(map[uint64]*issueAcc, len(newestByGroup))
+		for g := range newestByGroup {
+			merged[g] = newIssueAcc()
+		}
+	} else {
+		groups := make([]uint64, 0, len(newestByGroup))
+		for g := range newestByGroup {
+			groups = append(groups, g)
+		}
+		slices.SortFunc(groups, func(a, b uint64) int {
+			return cmp.Or(cmp.Compare(newestByGroup[b], newestByGroup[a]), cmp.Compare(a, b))
+		})
+		merged = make(map[uint64]*issueAcc, maxDistinctErrorGroups)
+		for _, g := range groups[:maxDistinctErrorGroups] {
+			merged[g] = newIssueAcc()
+		}
+	}
+
 	collectSamples := only != 0
 	for i := range rows {
 		r := &rows[i]
@@ -1267,12 +1418,12 @@ func (s *TraceStore) computeIssuesRowScan(ctx context.Context, q *IssueQuery, f 
 		}
 		acc := merged[r.group]
 		if acc == nil {
-			acc = newIssueAcc(numSteps)
-			merged[r.group] = acc
+			res.other++
+			continue
 		}
 		acc.recordSpan(r.startNs, r.errorType, stepIdx, r.agent, r.repo, r.client, collectSamples)
 	}
-	res.accs, res.other = capIssueGroups(merged, only)
+	res.accs = merged
 
 	if truncated {
 		return res, nil, nil
@@ -1602,7 +1753,7 @@ func (s *TraceStore) computeIssues(ctx context.Context, q *IssueQuery, only uint
 	for g, b := range pass2Bounds {
 		acc := accs[g]
 		if acc == nil && only != 0 && g == only {
-			acc = newIssueAcc(len(period.Steps))
+			acc = newIssueAcc()
 			accs[g] = acc
 		}
 		if acc != nil {
@@ -1645,7 +1796,7 @@ func (s *TraceStore) computeIssues(ctx context.Context, q *IssueQuery, only uint
 			LastSeen:         formatNs(acc.Last),
 			FirstSeenPartial: partial,
 			State:            IssueOpen,
-			Trend:            acc.trend,
+			Trend:            acc.trend.materialize(len(period.Steps)),
 			acc:              acc,
 			times:            acc.issueRecord,
 		}
@@ -1662,11 +1813,11 @@ func (s *TraceStore) computeIssues(ctx context.Context, q *IssueQuery, only uint
 			issue.State = IssueNew
 		}
 		period.FirstSeenComplete = period.FirstSeenComplete && !partial
-		for et := range acc.types {
+		acc.types.forEach(func(et string, _ int64) {
 			issue.ErrorTypes = append(issue.ErrorTypes, et)
-		}
+		})
 		slices.SortFunc(issue.ErrorTypes, func(a, b string) int {
-			return cmp.Or(cmp.Compare(acc.types[b], acc.types[a]), cmp.Compare(a, b))
+			return cmp.Or(cmp.Compare(acc.types.countOf(b), acc.types.countOf(a)), cmp.Compare(a, b))
 		})
 		issue.ErrorTypes = issue.ErrorTypes[:min(len(issue.ErrorTypes), maxErrorTypesPerGroup)]
 		if len(issue.ErrorTypes) > 0 {
@@ -1896,12 +2047,12 @@ func (s *TraceStore) readIssueSamplesAt(ctx context.Context, f spanScanFilter, g
 func (i *Issue) setNames(limit int) {
 	for j, out := range [3]*IssueNames{&i.Agents, &i.Repos, &i.Clients} {
 		out.Top = []IssueName{}
-		for name, n := range i.acc.names[j] {
+		i.acc.names[j].forEach(func(name string, n int64) {
 			out.Top = append(out.Top, IssueName{name, n})
 			if name != "" {
 				out.Total++
 			}
-		}
+		})
 		slices.SortFunc(out.Top, func(a, b IssueName) int {
 			return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Name, b.Name))
 		})

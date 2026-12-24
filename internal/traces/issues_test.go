@@ -1077,8 +1077,8 @@ func TestIssues_KillChild(t *testing.T) {
 	defer f.Close()
 
 	for i := 0; ; i++ {
-		msg := fmt.Sprintf("kill-err-%d", i)
-		sp := errorSpanAt(fmt.Sprintf("%d", i), now.Add(-time.Hour), msg)
+		msg := "kill err " + letterWord(i)
+		sp := errorSpanAt(fmt.Sprintf("%d", i), now.Add(-time.Hour+time.Duration(i)*time.Millisecond), msg)
 		mustWrite(t, ts, sp)
 		grp := groupOfMessage(msg)
 		if err := ts.SetIssueResolved(ctx, RollupQuery{Window: 24 * time.Hour}, grp, true); err != nil {
@@ -1118,8 +1118,13 @@ func TestIssues_SurviveKill(t *testing.T) {
 			t.Fatalf("round %d: missing resolved.log: %v", round, err)
 		}
 		var acked []string
+		seenFP := make(map[string]struct{})
 		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
 			if line = strings.TrimSpace(line); line != "" {
+				if _, dup := seenFP[line]; dup {
+					t.Fatalf("round %d: duplicate normalized fingerprint %s in resolved.log (messages collapsed!)", round, line)
+				}
+				seenFP[line] = struct{}{}
 				acked = append(acked, line)
 			}
 		}

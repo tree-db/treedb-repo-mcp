@@ -1153,6 +1153,14 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 			return res, fmt.Errorf("traces: insert_retry (attempt=%d): %w", attempt, cErr)
 		}
 		err = s.insertBatchEncoded(writeCtx, ids, rawJSONDocs)
+		for i := range acceptedSpans {
+			if isErrorSpan(&acceptedSpans[i]) {
+				// Bump before returning any insert error so partial/accepted
+				// commits still force concurrent pruneIssues to re-verify.
+				s.errorSpanWriteGen.Add(1)
+				break
+			}
+		}
 		if err == nil {
 			break
 		}
@@ -1229,12 +1237,6 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		}
 		s.unlockWrite()
 		return res, err
-	}
-	for i := range acceptedSpans {
-		if isErrorSpan(&acceptedSpans[i]) {
-			s.errorSpanWriteGen.Add(1)
-			break
-		}
 	}
 	s.noteStrippableWritesAfterInsert(acceptedSpans)
 	releaseStrippableInFlight()

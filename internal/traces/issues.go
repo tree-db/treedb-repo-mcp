@@ -486,9 +486,14 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, err
 		}); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 				s.issuePruneMu.Lock()
-				if len(damagedOld) > 0 && len(maybeOld) == 0 {
-					s.issuePrunePending = append([]uint64(nil), damagedOld...)
-					s.issuePrunePendingEnd = append([]byte(nil), lastID...)
+				if len(damagedOld) > 0 || len(maybeOld) > 0 {
+					pending := make([]uint64, 0, len(damagedOld)+len(maybeOld))
+					pending = append(pending, damagedOld...)
+					pending = append(pending, maybeOld...)
+					s.issuePrunePending = pending
+					if len(lastID) > 0 {
+						s.issuePrunePendingEnd = append([]byte(nil), lastID...)
+					}
 				}
 				if len(lastCleanID) > 0 {
 					s.issuePruneCursor = append(s.issuePruneCursor[:0], lastCleanID...)
@@ -587,13 +592,19 @@ func (s *TraceStore) SetIssueResolved(ctx context.Context, q RollupQuery, group 
 	}
 	seenLast := existing.Last
 	if !found || resolved {
-		issue, err := s.GetIssue(ctx, IssueQuery{RollupQuery: q}, group)
+		// Query live bounds via computeIssues directly instead of GetIssue so
+		// resolving an override never performs unnecessary sample reads or fails
+		// on a sample decrypt error.
+		_, issues, _, err := s.computeIssues(ctx, &IssueQuery{RollupQuery: q}, group)
 		if err != nil {
-			if !found || !errors.Is(err, ErrIssueNotFound) {
-				return err
+			return err
+		}
+		if len(issues) == 0 {
+			if !found {
+				return ErrIssueNotFound
 			}
-		} else if issue.Issue.times.Last > seenLast {
-			seenLast = issue.Issue.times.Last
+		} else if issues[0].times.Last > seenLast {
+			seenLast = issues[0].times.Last
 		}
 	}
 
