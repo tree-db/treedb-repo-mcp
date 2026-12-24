@@ -2505,15 +2505,19 @@ func (m *MultiDaemon) runLeaseMonitor(ctx context.Context) {
 func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 	ticker := time.NewTicker(1 * time.Hour)
 	defer ticker.Stop()
-	lastPrune := time.Time{}
+	lastControlPrune := time.Time{}
+	lastTracePrune := time.Time{}
 
 	runOnce := func() {
 		now := time.Now().UTC()
-		doPrune := lastPrune.IsZero() || now.Sub(lastPrune) >= 24*time.Hour
-		m.maintainControlStore(ctx, now, doPrune)
-		tracePruneDone := m.maintainTraceStore(ctx, now, doPrune)
-		if doPrune && tracePruneDone {
-			lastPrune = now
+		doControlPrune := lastControlPrune.IsZero() || now.Sub(lastControlPrune) >= 24*time.Hour
+		m.maintainControlStore(ctx, now, doControlPrune)
+		if doControlPrune {
+			lastControlPrune = now
+		}
+		doTracePrune := lastTracePrune.IsZero() || now.Sub(lastTracePrune) >= 24*time.Hour
+		if m.maintainTraceStore(ctx, now, doTracePrune) && doTracePrune {
+			lastTracePrune = now
 		}
 		if ctx.Err() != nil {
 			return

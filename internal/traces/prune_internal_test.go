@@ -1559,4 +1559,43 @@ func TestTraceStore_PrunePersistedWatermarkAcrossReopenAndRewind(t *testing.T) {
 	if pr3.StrippedPayloads != 1 {
 		t.Fatalf("Prune(3) StrippedPayloads=%d, want 1", pr3.StrippedPayloads)
 	}
+	if err := ts3.Close(); err != nil {
+		t.Fatalf("Close(3): %v", err)
+	}
+
+	// Reopen 4: backfill at exact CoveredFromNs (metaCutoff) must invalidate
+	// the saved watermark completely across reopen, and a mixed batch containing
+	// both an older-than-CoveredFromNs span and an in-range span must still
+	// rewind for the in-range span.
+	ts4, err := OpenTraceStore(dir, opts)
+	if err != nil {
+		t.Fatalf("OpenTraceStore(4): %v", err)
+	}
+	exactCoveredFrom := now.Add(-90 * 24 * time.Hour).UnixNano()
+	if _, err := ts4.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "persist-wm-pre-covered", SpanID: "sp-pre", TenantID: "tenant-a", StartNs: exactCoveredFrom - int64(time.Hour), InputText: "too-old"},
+		{TraceID: "persist-wm-exact-covered", SpanID: "sp-exact", TenantID: "tenant-a", StartNs: exactCoveredFrom, InputText: "exact-covered"},
+	}); err != nil {
+		_ = ts4.Close()
+		t.Fatalf("WriteSpans(exact covered): %v", err)
+	}
+	if err := ts4.Close(); err != nil {
+		t.Fatalf("Close(4): %v", err)
+	}
+
+	ts5, err := OpenTraceStore(dir, opts)
+	if err != nil {
+		t.Fatalf("OpenTraceStore(5): %v", err)
+	}
+	defer ts5.Close()
+	if _, ok := ts5.pruneStripWatermark(); ok {
+		t.Fatalf("expected persisted watermark to be removed after full rewind to CoveredFromNs")
+	}
+	pr5, err := ts5.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune(5): %v", err)
+	}
+	if pr5.DeletedSpans != 1 || pr5.StrippedPayloads != 1 {
+		t.Fatalf("Prune(5) deleted=%d stripped=%d, want deleted=1 stripped=1", pr5.DeletedSpans, pr5.StrippedPayloads)
+	}
 }

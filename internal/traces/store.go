@@ -903,8 +903,6 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	if len(spans) > 1 {
 		seenKeys = make(map[spanBatchKey]string, len(spans))
 	}
-	var hasStrippableStartNs bool
-	var minStrippableStartNs int64
 	changed := make(totalsChange)
 	var sessionRepoMap map[string][]SessionRepoCandidate
 	if lookupSessionRepos := s.lookupSessionReposFn(); lookupSessionRepos != nil && !s.opts.EnableEngineRLS {
@@ -1038,10 +1036,6 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		if redactedFlags != nil {
 			redactedFlags = append(redactedFlags, wasRedacted)
 		}
-		if hasStrippablePayload(&sp) && (!hasStrippableStartNs || sp.StartNs < minStrippableStartNs) {
-			hasStrippableStartNs = true
-			minStrippableStartNs = sp.StartNs
-		}
 		start := len(keyArena)
 		keyArena = appendSpanKey(keyArena, tid, sid)
 		ids = append(ids, keyArena[start:len(keyArena):len(keyArena)])
@@ -1074,6 +1068,15 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 			return res, fmt.Errorf("traces: prepare_summaries: %w", err)
 		}
 		return res, err
+	}
+
+	// Before inserting spans into TreeDB, durably rewind any persisted Tier-1
+	// prune strip watermark that covers any strippable span in this batch so a
+	// crash after insert can never leave a new backfilled payload hidden behind
+	// an older watermark.
+	if err := s.noteStrippableWrites(acceptedSpans); err != nil {
+		s.unlockWrite()
+		return res, fmt.Errorf("traces: rewind prune watermark: %w", err)
 	}
 
 	const maxWriteAttempts = 16
@@ -1154,16 +1157,6 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		case <-time.After(backoff):
 		}
 	}
-	if storedDuplicates > 0 {
-		hasStrippableStartNs = false
-		minStrippableStartNs = 0
-		for i := range acceptedSpans {
-			if hasStrippablePayload(&acceptedSpans[i]) && (!hasStrippableStartNs || acceptedSpans[i].StartNs < minStrippableStartNs) {
-				hasStrippableStartNs = true
-				minStrippableStartNs = acceptedSpans[i].StartNs
-			}
-		}
-	}
 	if err != nil {
 		if summaryPlan != nil {
 			for _, tid := range summaryPlan.traceIDs {
@@ -1173,9 +1166,6 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		}
 		s.unlockWrite()
 		return res, err
-	}
-	if hasStrippableStartNs {
-		s.noteStrippableWrite(minStrippableStartNs)
 	}
 	if sumErr := s.finishSummariesWrite(ctx, summaryPlan, acceptedSpans); sumErr != nil && s.opts.NotifyError != nil {
 		s.opts.NotifyError(fmt.Errorf("traces: update trace_summaries: %w", sumErr))
