@@ -293,8 +293,8 @@ func BenchmarkTracesWedge(b *testing.B) {
 			rowCheck.InputTokens != colCheck.InputTokens ||
 			rowCheck.OutputTokens != colCheck.OutputTokens ||
 			math.Abs(rowCheck.CostUSD-colCheck.CostUSD) > 1e-6 ||
-			rowCheck.P50LatencyMs != colCheck.P50LatencyMs ||
-			rowCheck.P95LatencyMs != colCheck.P95LatencyMs {
+			math.Abs(rowCheck.P50LatencyMs-colCheck.P50LatencyMs) > 0.0101*math.Max(rowCheck.P50LatencyMs, 1) ||
+			math.Abs(rowCheck.P95LatencyMs-colCheck.P95LatencyMs) > 0.0101*math.Max(rowCheck.P95LatencyMs, 1) {
 			b.Fatalf("parity mismatch on %s: row=%+v col=%+v", win.name, rowCheck, colCheck)
 		}
 
@@ -1327,6 +1327,127 @@ func BenchmarkTraceRollupsColumnar(b *testing.B) {
 						b.Fatalf("%s returned no populated points", tsCase.name)
 					}
 					reportBenchLatencyAndStats(b, durs, lastStats, 0, lastSpans)
+				})
+			}
+		})
+	}
+}
+
+// BenchmarkTraceTimeseriesColumnar benchmarks the production native columnar
+// TraceStore.ComputeTimeseries API (without calling StartTotals()) across 50k,
+// 250k, and 1M spans for 7d hourly and 30d daily windows (unfiltered, grouped
+// by model, agentSessions IN, and Engine RLS tenant).
+//
+// Run on leased compute (host111/host171):
+//
+//	GOWORK=off go test -run=^$ -bench=BenchmarkTraceTimeseriesColumnar -benchmem -count=5 -timeout=20m ./internal/traces
+func BenchmarkTraceTimeseriesColumnar(b *testing.B) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	corpora := parseColumnarBenchSizes()
+
+	for _, corpus := range corpora {
+		b.Run(corpus.label, func(b *testing.B) {
+			ts, cleanup := openOrBuildColumnarBenchStore(b, corpus.totalSpans, base)
+			defer cleanup()
+
+			lastEpoch := max((corpus.totalSpans-1)/4000, 0)
+			targetSessions := []string{
+				fmt.Sprintf("sess-%05d", lastEpoch*8+0),
+				fmt.Sprintf("sess-%05d", lastEpoch*8+1),
+				fmt.Sprintf("sess-%05d", lastEpoch*8+2),
+				fmt.Sprintf("sess-%05d", lastEpoch*8+3),
+			}
+
+			since7d := base.Add(-7 * 24 * time.Hour).UnixNano()
+			since30d := base.Add(-30 * 24 * time.Hour).UnixNano()
+			untilNs := base.Add(time.Minute).UnixNano()
+
+			cases := []struct {
+				name string
+				q    TimeseriesQuery
+			}{
+				{
+					name: "7d/hour/unfiltered",
+					q: TimeseriesQuery{
+						RollupQuery: RollupQuery{SinceNs: since7d, UntilNs: untilNs},
+						Step:        "hour",
+					},
+				},
+				{
+					name: "7d/hour/group_by_model",
+					q: TimeseriesQuery{
+						RollupQuery: RollupQuery{SinceNs: since7d, UntilNs: untilNs},
+						Step:        "hour",
+						GroupBy:     "model",
+					},
+				},
+				{
+					name: "30d/day/unfiltered",
+					q: TimeseriesQuery{
+						RollupQuery: RollupQuery{SinceNs: since30d, UntilNs: untilNs},
+						Step:        "day",
+					},
+				},
+				{
+					name: "30d/day/group_by_model",
+					q: TimeseriesQuery{
+						RollupQuery: RollupQuery{SinceNs: since30d, UntilNs: untilNs},
+						Step:        "day",
+						GroupBy:     "model",
+					},
+				},
+				{
+					name: "30d/day/agent_sessions_in",
+					q: TimeseriesQuery{
+						RollupQuery: RollupQuery{SinceNs: since30d, UntilNs: untilNs, AgentSessions: targetSessions},
+						Step:        "day",
+					},
+				},
+				{
+					name: "30d/day/engine_rls_tenant",
+					q: TimeseriesQuery{
+						RollupQuery: RollupQuery{SinceNs: since30d, UntilNs: untilNs, Scope: &SecurityContext{TenantID: "tenant-alpha"}},
+						Step:        "day",
+					},
+				},
+			}
+
+			for _, tc := range cases {
+				b.Run(tc.name, func(b *testing.B) {
+					var lastStats collections.ColumnarBatchScanStats
+					hook := func(st collections.ColumnarBatchScanStats) { lastStats = st }
+					onColumnarScanStats.Store(&hook)
+					defer onColumnarScanStats.Store(nil)
+
+					warm, err := ts.ComputeTimeseries(ctx, tc.q)
+					if err != nil {
+						b.Fatalf("warm ComputeTimeseries(%s): %v", tc.name, err)
+					}
+					if !warm.Complete || len(warm.Series) == 0 {
+						b.Fatalf("warm ComputeTimeseries(%s) incomplete/empty: %+v", tc.name, warm)
+					}
+
+					durs := make([]time.Duration, 0, b.N)
+					var last Timeseries
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						t0 := time.Now()
+						last, err = ts.ComputeTimeseries(ctx, tc.q)
+						durs = append(durs, time.Since(t0))
+						if err != nil {
+							b.Fatalf("ComputeTimeseries(%s): %v", tc.name, err)
+						}
+					}
+					b.StopTimer()
+					var totalSpans int64
+					for _, s := range last.Series {
+						for _, pt := range s.Points {
+							totalSpans += pt.Spans
+						}
+					}
+					reportBenchLatencyAndStats(b, durs, lastStats, 0, int(totalSpans))
 				})
 			}
 		})

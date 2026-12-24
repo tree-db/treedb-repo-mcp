@@ -331,7 +331,25 @@ func normalizeSpan(resMeta otlpResourceMeta, resAttrs []otlpAttr, sp otlpSpan) (
 			rec.AttributesJSON = string(b)
 		}
 	}
+	setSpanErrorGroup(&rec, false)
 	return rec, true
+}
+
+// setSpanErrorGroup computes and stores SpanRecord.ErrorGroup for unencrypted
+// error spans using the canonical errorGroupOf fingerprint so columnar rollups
+// can group errors without bulk primary-document fetches. Encrypted spans
+// always leave ErrorGroup empty so plaintext message fingerprints are never
+// persisted alongside ciphertext.
+func setSpanErrorGroup(rec *SpanRecord, encrypted bool) {
+	if rec == nil {
+		return
+	}
+	if encrypted || !isErrorSpan(rec) {
+		rec.ErrorGroup = ""
+		return
+	}
+	_, group, _ := errorGroupOf(rec.ErrorType, rec.ErrorMessage, "", "", false)
+	rec.ErrorGroup = fingerprint(group)
 }
 
 func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, scope otlpScope, lr otlpLogRecord, seen map[[32]byte]uint64) (SpanRecord, bool) {
@@ -466,6 +484,7 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, scope otl
 			rec.AttributesJSON = string(b)
 		}
 	}
+	setSpanErrorGroup(&rec, false)
 	return rec, true
 }
 

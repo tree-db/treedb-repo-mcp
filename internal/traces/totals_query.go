@@ -4,10 +4,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"slices"
-	"strings"
 	"time"
 
 	"treedb.dev/collections"
@@ -188,78 +186,22 @@ func distinctTraces(hashes [][]byte) int {
 	return set.len()
 }
 
-// TimeseriesQuery asks for totals per step. Its SessionID must be empty.
-type TimeseriesQuery struct {
-	RollupQuery
-	Step    string // "hour" or "day", in UTC
-	GroupBy string // "", "client", "model", "repo" or "agent"
-	TopBy   string // which groups get a series of their own: "" or "spans", or "cost"
-}
-
-// TimeseriesPoint holds the totals of the spans that start in one step.
-type TimeseriesPoint struct {
-	T                 string  `json:"t"` // RFC 3339 start of the step
-	Spans             int64   `json:"spans"`
-	Traces            int     `json:"traces"` // distinct traces; a trace can be in several steps and series, so do not add these up
-	ErrorSpans        int64   `json:"error_spans"`
-	InputTokens       int64   `json:"input_tokens"`
-	OutputTokens      int64   `json:"output_tokens"`
-	ReasoningTokens   int64   `json:"reasoning_tokens"`
-	CacheReadTokens   int64   `json:"cache_read_tokens"`
-	CacheCreateTokens int64   `json:"cache_create_tokens"`
-	CostUSD           float64 `json:"cost_usd"`
-	CostEstimated     bool    `json:"cost_estimated,omitempty"` // any part is estimated
-	LatencySamples    int64   `json:"latency_samples"`
-	P50LatencyMs      float64 `json:"p50_latency_ms"`
-	P95LatencyMs      float64 `json:"p95_latency_ms"`
-}
-
-// TimeseriesSeries is one line of a chart.
-type TimeseriesSeries struct {
-	Key    string            `json:"key"`
-	Other  bool              `json:"other"` // all groups past the largest maxSeries, together
-	Points []TimeseriesPoint `json:"points"`
-}
-
-// Timeseries has a point for every covered step, also for steps without spans.
-type Timeseries struct {
-	Step            string             `json:"step"`
-	GroupBy         string             `json:"group_by"`
-	CoveredFrom     string             `json:"covered_from"`
-	CoveredTo       string             `json:"covered_to"`
-	Complete        bool               `json:"complete"`
-	LatencyErrorPct float64            `json:"latency_error_pct"`
-	Series          []TimeseriesSeries `json:"series"`
-}
-
-// timeseriesCell collects one point.
+// timeseriesCell collects one point when answering explicit-capped legacy
+// hourly-totals timeseries queries.
 type timeseriesCell struct {
 	totalsSums
 	histogram latencyHistogram
 	traces    [][]byte
 }
 
-// ComputeTimeseries returns totals per hour or day, from the same blocks as
-// ComputeRollups. Without blocks it covers only the newest spans.
-func (s *TraceStore) ComputeTimeseries(ctx context.Context, q TimeseriesQuery) (Timeseries, error) {
+// computeTimeseriesViaTotals answers explicit-capped legacy hourly-totals
+// timeseries queries while totals_test.go remains active until B6 retires
+// trace_totals. All normal ComputeTimeseries queries run natively via
+// internal/traces/timeseries.go without reading trace_totals.
+func (s *TraceStore) computeTimeseriesViaTotals(ctx context.Context, q TimeseriesQuery, f spanScanFilter, step int64) (Timeseries, error) {
 	res := Timeseries{Step: q.Step, GroupBy: q.GroupBy, LatencyErrorPct: latencyErrorPct, Series: []TimeseriesSeries{}}
-	if s == nil {
-		return res, errors.New("traces: nil TraceStore")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	step, maxSteps := hourNs, int64(maxHourlySteps)
-	switch q.Step {
-	case "hour":
-	case "day":
-		step, maxSteps = 24*hourNs, maxDailySteps
-	default:
-		return res, fmt.Errorf("%w: step must be hour or day", ErrInvalidQuery)
-	}
 	keyOf := func(k *totalsKey) string { return "" }
 	switch q.GroupBy {
-	case "":
 	case "client":
 		keyOf = func(k *totalsKey) string { return k.client }
 	case "model":
@@ -268,28 +210,6 @@ func (s *TraceStore) ComputeTimeseries(ctx context.Context, q TimeseriesQuery) (
 		keyOf = func(k *totalsKey) string { return k.repo }
 	case "agent":
 		keyOf = func(k *totalsKey) string { return k.agent }
-	default:
-		return res, fmt.Errorf("%w: group_by must be client, model, repo or agent", ErrInvalidQuery)
-	}
-	if q.TopBy != "" && q.TopBy != "spans" && q.TopBy != "cost" {
-		return res, fmt.Errorf("%w: top_by must be spans or cost", ErrInvalidQuery)
-	}
-	if strings.TrimSpace(q.SessionID) != "" {
-		return res, fmt.Errorf("%w: session_id is not supported", ErrInvalidQuery)
-	}
-	now := time.Now()
-	f := q.filter(now)
-	if q.AlignHour {
-		f.alignSince(q.RollupQuery)
-	}
-	if f.untilNs <= 0 {
-		f.untilNs = now.UnixNano()
-	}
-	if f.sinceNs <= 0 || f.sinceNs > f.untilNs {
-		return res, fmt.Errorf("%w: since must be before until", ErrInvalidQuery)
-	}
-	if f.untilNs-f.sinceNs > maxSteps*step {
-		return res, fmt.Errorf("%w: at most %d days with step=%s", ErrInvalidQuery, maxSteps*step/(24*hourNs), q.Step)
 	}
 
 	read, err := s.readTotals(ctx, f, s.totals.inUse.Load() && !s.engineScoped(ctx, f.scope))
