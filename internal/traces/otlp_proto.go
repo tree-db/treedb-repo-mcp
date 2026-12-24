@@ -678,6 +678,8 @@ func decodePBKeyValue(raw []byte, depth int) (otlpAttr, error) {
 			kv.FltVal = val.FltVal
 			kv.BoolVal = val.BoolVal
 			kv.StrSlice = val.StrSlice
+			kv.ArrayVals = val.ArrayVals
+			kv.KVVals = val.KVVals
 		default:
 			skip, err := skipPBField(raw[pos:], wireType)
 			if err != nil {
@@ -778,6 +780,7 @@ func decodePBAnyValue(raw []byte, depth int) (otlpAttr, error) {
 func decodePBArrayValue(raw []byte, depth int) (otlpAttr, error) {
 	var elems []any
 	var strs []string
+	var arrayVals []otlpAttr
 	allStrings := true
 	pos := 0
 	for pos < len(raw) {
@@ -802,6 +805,7 @@ func decodePBArrayValue(raw []byte, depth int) (otlpAttr, error) {
 				allStrings = false
 			}
 			elems = append(elems, item.asAny())
+			arrayVals = append(arrayVals, item)
 			continue
 		}
 		skip, err := skipPBField(raw[pos:], wireType)
@@ -812,8 +816,9 @@ func decodePBArrayValue(raw []byte, depth int) (otlpAttr, error) {
 	}
 	b, _ := jsoncodec.Marshal(elems)
 	out := otlpAttr{
-		Kind:   otlpValArray,
-		StrVal: string(b),
+		Kind:      otlpValArray,
+		StrVal:    string(b),
+		ArrayVals: arrayVals,
 	}
 	if allStrings && len(strs) > 0 {
 		out.StrSlice = strs
@@ -823,6 +828,7 @@ func decodePBArrayValue(raw []byte, depth int) (otlpAttr, error) {
 
 func decodePBKVListValue(raw []byte, depth int) (otlpAttr, error) {
 	m := make(map[string]any)
+	var kvVals []otlpAttr
 	pos := 0
 	for pos < len(raw) {
 		fieldNum, wireType, n, err := consumePBTag(raw[pos:])
@@ -842,6 +848,7 @@ func decodePBKVListValue(raw []byte, depth int) (otlpAttr, error) {
 			}
 			if kv.Key != "" {
 				m[kv.Key] = kv.asAny()
+				kvVals = append(kvVals, kv)
 			}
 			continue
 		}
@@ -855,6 +862,7 @@ func decodePBKVListValue(raw []byte, depth int) (otlpAttr, error) {
 	return otlpAttr{
 		Kind:   otlpValKVList,
 		StrVal: string(b),
+		KVVals: kvVals,
 	}, nil
 }
 

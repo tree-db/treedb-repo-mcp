@@ -922,3 +922,167 @@ func TestOTLPLogExport_DifferentScopesStaySeparateAndReplayDeduplicates(t *testi
 		})
 	}
 }
+
+func TestOTLPLogExport_UntimestampedRecordsUniqueAcrossRestarts(t *testing.T) {
+	const traceID = "88889999aaaabbbbccccddddeeeeffff"
+	payload := []byte(`{
+		"resourceLogs": [{
+			"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "claude-code"}}]},
+			"scopeLogs": [{
+				"logRecords": [{
+					"traceId": "` + traceID + `",
+					"eventName": "claude_code.user_prompt",
+					"body": {"stringValue": "hello"}
+				}]
+			}]
+		}]
+	}`)
+
+	origNonce := untimestampedLogRecordBootNonce
+	origSeq := untimestampedLogRecordSeq.Load()
+	defer func() {
+		untimestampedLogRecordBootNonce = origNonce
+		untimestampedLogRecordSeq.Store(origSeq)
+	}()
+
+	untimestampedLogRecordBootNonce = newUntimestampedLogRecordBootNonce()
+	untimestampedLogRecordSeq.Store(0)
+	spansBeforeRestart, rej1, err := DecodeOTLPLogsJSON(payload)
+	if err != nil || rej1 != 0 || len(spansBeforeRestart) != 1 {
+		t.Fatalf("before restart decode: spans=%d rej=%d err=%v", len(spansBeforeRestart), rej1, err)
+	}
+
+	// Simulate process restart: counter resets to 0, fresh boot nonce generated.
+	untimestampedLogRecordBootNonce = newUntimestampedLogRecordBootNonce()
+	untimestampedLogRecordSeq.Store(0)
+	spansAfterRestart, rej2, err := DecodeOTLPLogsJSON(payload)
+	if err != nil || rej2 != 0 || len(spansAfterRestart) != 1 {
+		t.Fatalf("after restart decode: spans=%d rej=%d err=%v", len(spansAfterRestart), rej2, err)
+	}
+
+	if spansBeforeRestart[0].SpanID == spansAfterRestart[0].SpanID {
+		t.Fatalf("untimestamped log record collided across simulated restart on SpanID %q", spansBeforeRestart[0].SpanID)
+	}
+}
+
+func TestOTLPLogExport_NestedTypedValuesStayDistinct(t *testing.T) {
+	const (
+		traceID = "9999aaaabbbbccccddddeeeeffff0000"
+		tsNs    = uint64(1700000800000000000)
+	)
+
+	wrapJSON := func(bodyField string) []byte {
+		return []byte(`{
+			"resourceLogs": [{
+				"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "claude-code"}}]},
+				"scopeLogs": [{
+					"logRecords": [{
+						"timeUnixNano": "1700000800000000000",
+						"traceId": "` + traceID + `",
+						"eventName": "test.nested_typed",
+						` + bodyField + `
+					}]
+				}]
+			}]
+		}`)
+	}
+
+	pbArrOf := func(elemAV []byte) []byte {
+		var arr []byte
+		arr = pbAppendBytes(arr, 1, elemAV)
+		var av []byte
+		av = pbAppendBytes(av, 5, arr)
+		return av
+	}
+	pbKVOf := func(kvs ...[]byte) []byte {
+		var kvl []byte
+		for _, kv := range kvs {
+			kvl = pbAppendBytes(kvl, 1, kv)
+		}
+		var av []byte
+		av = pbAppendBytes(av, 6, kvl)
+		return av
+	}
+
+	var pbInt1, pbStr1, pbBytesYWJj, pbStrYWJj []byte
+	pbInt1 = pbAppendVarint(pbInt1, 3, 1)
+	pbStr1 = pbAppendString(pbStr1, 1, "1")
+	pbBytesYWJj = pbAppendBytes(pbBytesYWJj, 7, []byte("abc"))
+	pbStrYWJj = pbAppendString(pbStrYWJj, 1, "YWJj")
+
+	pbKVBytes := func(k string, raw []byte) []byte {
+		var av []byte
+		av = pbAppendBytes(av, 7, raw)
+		var kv []byte
+		kv = pbAppendString(kv, 1, k)
+		kv = pbAppendBytes(kv, 2, av)
+		return kv
+	}
+
+	for _, tc := range []struct {
+		name     string
+		payloads [][]byte
+		canonA   []byte
+		canonB   []byte
+		decode   func([]byte) ([]SpanRecord, int, error)
+	}{
+		{
+			name: "json",
+			payloads: [][]byte{
+				wrapJSON(`"body": {"arrayValue": {"values": [{"intValue": "1"}]}}`),
+				wrapJSON(`"body": {"arrayValue": {"values": [{"stringValue": "1"}]}}`),
+				wrapJSON(`"body": {"arrayValue": {"values": [{"bytesValue": "YWJj"}]}}`),
+				wrapJSON(`"body": {"arrayValue": {"values": [{"stringValue": "YWJj"}]}}`),
+				wrapJSON(`"body": {"kvlistValue": {"values": [{"key": "k", "value": {"intValue": "1"}}]}}`),
+				wrapJSON(`"body": {"kvlistValue": {"values": [{"key": "k", "value": {"stringValue": "1"}}]}}`),
+				wrapJSON(`"body": {"kvlistValue": {"values": [{"key": "k", "value": {"bytesValue": "YWJj"}}]}}`),
+				wrapJSON(`"body": {"kvlistValue": {"values": [{"key": "k", "value": {"stringValue": "YWJj"}}]}}`),
+			},
+			canonA: wrapJSON(`"body": {"kvlistValue": {"values": [{"key": "a", "value": {"intValue": "1"}}, {"key": "b", "value": {"stringValue": "2"}}]}}`),
+			canonB: wrapJSON(`"body": {"kvlistValue": {"values": [{"key": "b", "value": {"stringValue": "2"}}, {"key": "a", "value": {"intValue": "1"}}]}}`),
+			decode: DecodeOTLPLogsJSON,
+		},
+		{
+			name: "protobuf",
+			payloads: [][]byte{
+				buildLogExportProto(t, [][]byte{pbKVString("service.name", "claude-code")}, [][]byte{buildPBLogRecordWithBodyAV(t, traceID, "test.nested_typed", tsNs, pbArrOf(pbInt1))}),
+				buildLogExportProto(t, [][]byte{pbKVString("service.name", "claude-code")}, [][]byte{buildPBLogRecordWithBodyAV(t, traceID, "test.nested_typed", tsNs, pbArrOf(pbStr1))}),
+				buildLogExportProto(t, [][]byte{pbKVString("service.name", "claude-code")}, [][]byte{buildPBLogRecordWithBodyAV(t, traceID, "test.nested_typed", tsNs, pbArrOf(pbBytesYWJj))}),
+				buildLogExportProto(t, [][]byte{pbKVString("service.name", "claude-code")}, [][]byte{buildPBLogRecordWithBodyAV(t, traceID, "test.nested_typed", tsNs, pbArrOf(pbStrYWJj))}),
+				buildLogExportProto(t, [][]byte{pbKVString("service.name", "claude-code")}, [][]byte{buildPBLogRecordWithBodyAV(t, traceID, "test.nested_typed", tsNs, pbKVOf(pbKVInt("k", 1)))}),
+				buildLogExportProto(t, [][]byte{pbKVString("service.name", "claude-code")}, [][]byte{buildPBLogRecordWithBodyAV(t, traceID, "test.nested_typed", tsNs, pbKVOf(pbKVString("k", "1")))}),
+				buildLogExportProto(t, [][]byte{pbKVString("service.name", "claude-code")}, [][]byte{buildPBLogRecordWithBodyAV(t, traceID, "test.nested_typed", tsNs, pbKVOf(pbKVBytes("k", []byte("abc"))))}),
+				buildLogExportProto(t, [][]byte{pbKVString("service.name", "claude-code")}, [][]byte{buildPBLogRecordWithBodyAV(t, traceID, "test.nested_typed", tsNs, pbKVOf(pbKVString("k", "YWJj")))}),
+			},
+			canonA: buildLogExportProto(t, [][]byte{pbKVString("service.name", "claude-code")}, [][]byte{buildPBLogRecordWithBodyAV(t, traceID, "test.nested_typed", tsNs, pbKVOf(pbKVInt("a", 1), pbKVString("b", "2")))}),
+			canonB: buildLogExportProto(t, [][]byte{pbKVString("service.name", "claude-code")}, [][]byte{buildPBLogRecordWithBodyAV(t, traceID, "test.nested_typed", tsNs, pbKVOf(pbKVString("b", "2"), pbKVInt("a", 1)))}),
+			decode: DecodeOTLPLogsProto,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seenIDs := make(map[string]int, len(tc.payloads))
+			for i, p := range tc.payloads {
+				spans, rej, err := tc.decode(p)
+				if err != nil || rej != 0 || len(spans) != 1 {
+					t.Fatalf("payload[%d] decode: spans=%d rej=%d err=%v", i, len(spans), rej, err)
+				}
+				if prev, dup := seenIDs[spans[0].SpanID]; dup {
+					t.Fatalf("nested payload[%d] collided with payload[%d] on SpanID %q", i, prev, spans[0].SpanID)
+				}
+				seenIDs[spans[0].SpanID] = i
+			}
+
+			spansA, rejA, err := tc.decode(tc.canonA)
+			if err != nil || rejA != 0 || len(spansA) != 1 {
+				t.Fatalf("canonA decode: spans=%d rej=%d err=%v", len(spansA), rejA, err)
+			}
+			spansB, rejB, err := tc.decode(tc.canonB)
+			if err != nil || rejB != 0 || len(spansB) != 1 {
+				t.Fatalf("canonB decode: spans=%d rej=%d err=%v", len(spansB), rejB, err)
+			}
+			if spansA[0].SpanID != spansB[0].SpanID {
+				t.Fatalf("nested kvlist key order affected SpanID: %q vs %q", spansA[0].SpanID, spansB[0].SpanID)
+			}
+		})
+	}
+}

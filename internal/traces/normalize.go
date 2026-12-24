@@ -2,11 +2,13 @@ package traces
 
 import (
 	"cmp"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,10 +20,23 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
-// untimestampedLogRecordSeq salts log records that omit both timeUnixNano and
-// observedTimeUnixNano so distinct timestamp-free events are never silently
-// deduplicated across separate exports.
-var untimestampedLogRecordSeq atomic.Uint64
+// untimestampedLogRecordSeq and untimestampedLogRecordBootNonce salt log
+// records that omit both timeUnixNano and observedTimeUnixNano so distinct
+// timestamp-free events are never silently deduplicated across exports or
+// across process restarts.
+var (
+	untimestampedLogRecordSeq       atomic.Uint64
+	untimestampedLogRecordBootNonce = newUntimestampedLogRecordBootNonce()
+)
+
+func newUntimestampedLogRecordBootNonce() [16]byte {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		binary.LittleEndian.PutUint64(b[:8], uint64(time.Now().UnixNano()))
+		binary.LittleEndian.PutUint64(b[8:], uint64(os.Getpid()))
+	}
+	return b
+}
 
 type otlpValKind uint8
 
@@ -37,13 +52,15 @@ const (
 )
 
 type otlpAttr struct {
-	Key      string
-	Kind     otlpValKind
-	StrVal   string
-	IntVal   int64
-	FltVal   float64
-	BoolVal  bool
-	StrSlice []string
+	Key       string
+	Kind      otlpValKind
+	StrVal    string
+	IntVal    int64
+	FltVal    float64
+	BoolVal   bool
+	StrSlice  []string
+	ArrayVals []otlpAttr
+	KVVals    []otlpAttr
 }
 
 func (a otlpAttr) asString() string {
@@ -381,21 +398,26 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, scope otl
 	// across separate exports.
 	// The correlated active span ID, if any, is preserved in rec.ParentSpanID.
 	fp := logRecordContentHash(rec.TraceID, rec.ParentSpanID, scope, lr, resAttrs)
-	var idInput [41]byte
-	copy(idInput[:32], fp[:])
+	var idSum [32]byte
 	if hasSourceTimestamp {
 		var occ uint64
 		if seen != nil {
 			occ = seen[fp]
 			seen[fp] = occ + 1
 		}
+		var idInput [41]byte
+		copy(idInput[:32], fp[:])
 		idInput[32] = 0
 		binary.LittleEndian.PutUint64(idInput[33:], occ)
+		idSum = sha256.Sum256(idInput[:])
 	} else {
+		var idInput [57]byte
+		copy(idInput[:32], fp[:])
 		idInput[32] = 1
-		binary.LittleEndian.PutUint64(idInput[33:], untimestampedLogRecordSeq.Add(1))
+		copy(idInput[33:49], untimestampedLogRecordBootNonce[:])
+		binary.LittleEndian.PutUint64(idInput[49:], untimestampedLogRecordSeq.Add(1))
+		idSum = sha256.Sum256(idInput[:])
 	}
-	idSum := sha256.Sum256(idInput[:])
 	rec.SpanID = "log-" + hex.EncodeToString(idSum[:16])
 
 	if rec.OpName == "" {
@@ -466,8 +488,40 @@ func compareOTLPAttr(a, b otlpAttr) int {
 		return c
 	}
 	switch a.Kind {
-	case otlpValString, otlpValBytes, otlpValArray, otlpValKVList:
+	case otlpValString, otlpValBytes:
 		return strings.Compare(a.StrVal, b.StrVal)
+	case otlpValArray:
+		if len(a.ArrayVals) == 0 && len(b.ArrayVals) == 0 {
+			return strings.Compare(a.StrVal, b.StrVal)
+		}
+		if c := cmp.Compare(len(a.ArrayVals), len(b.ArrayVals)); c != 0 {
+			return c
+		}
+		for i := range a.ArrayVals {
+			if c := compareOTLPAttr(a.ArrayVals[i], b.ArrayVals[i]); c != 0 {
+				return c
+			}
+		}
+		return 0
+	case otlpValKVList:
+		if len(a.KVVals) == 0 && len(b.KVVals) == 0 {
+			return strings.Compare(a.StrVal, b.StrVal)
+		}
+		if c := cmp.Compare(len(a.KVVals), len(b.KVVals)); c != 0 {
+			return c
+		}
+		sa := make([]otlpAttr, len(a.KVVals))
+		copy(sa, a.KVVals)
+		sort.Slice(sa, func(i, j int) bool { return compareOTLPAttr(sa[i], sa[j]) < 0 })
+		sb := make([]otlpAttr, len(b.KVVals))
+		copy(sb, b.KVVals)
+		sort.Slice(sb, func(i, j int) bool { return compareOTLPAttr(sb[i], sb[j]) < 0 })
+		for i := range sa {
+			if c := compareOTLPAttr(sa[i], sb[i]); c != 0 {
+				return c
+			}
+		}
+		return 0
 	case otlpValInt:
 		return cmp.Compare(a.IntVal, b.IntVal)
 	case otlpValDouble:
@@ -498,11 +552,20 @@ func logRecordContentHash(traceID, parentSpanID string, scope otlpScope, lr otlp
 		binary.LittleEndian.PutUint64(buf[:], uint64(v))
 		_, _ = h.Write(buf[:])
 	}
-	writeVal := func(a otlpAttr) {
+	var writeVal func(a otlpAttr)
+	var writeAttrs func(attrs []otlpAttr)
+	writeVal = func(a otlpAttr) {
 		_, _ = h.Write([]byte{byte(a.Kind)})
 		switch a.Kind {
-		case otlpValString, otlpValBytes, otlpValArray, otlpValKVList:
+		case otlpValString, otlpValBytes:
 			writeString(a.StrVal)
+		case otlpValArray:
+			writeInt64(int64(len(a.ArrayVals)))
+			for _, elem := range a.ArrayVals {
+				writeVal(elem)
+			}
+		case otlpValKVList:
+			writeAttrs(a.KVVals)
 		case otlpValInt:
 			writeInt64(a.IntVal)
 		case otlpValDouble:
@@ -515,7 +578,7 @@ func logRecordContentHash(traceID, parentSpanID string, scope otlpScope, lr otlp
 			}
 		}
 	}
-	writeAttrs := func(attrs []otlpAttr) {
+	writeAttrs = func(attrs []otlpAttr) {
 		var lenBuf [8]byte
 		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(attrs)))
 		_, _ = h.Write(lenBuf[:])
@@ -1300,6 +1363,8 @@ func decodeJSONAttributesDepth(raw []byte, dst []otlpAttr, scratch *[]byte, dept
 					kv.FltVal = av.FltVal
 					kv.BoolVal = av.BoolVal
 					kv.StrSlice = av.StrSlice
+					kv.ArrayVals = av.ArrayVals
+					kv.KVVals = av.KVVals
 				}
 			}
 			return nil
@@ -1341,6 +1406,7 @@ func decodeJSONAnyValue(raw []byte, scratch *[]byte, depth int) (otlpAttr, error
 			if dt == jsonparser.Object {
 				var elems []any
 				var strs []string
+				var arrayVals []otlpAttr
 				allStrings := true
 				err = jsoncodec.DecodeObject(v, func(ak, av []byte, adt jsonparser.ValueType) error {
 					if string(ak) == "values" && adt == jsonparser.Array {
@@ -1358,6 +1424,7 @@ func decodeJSONAnyValue(raw []byte, scratch *[]byte, depth int) (otlpAttr, error
 								allStrings = false
 							}
 							elems = append(elems, item.asAny())
+							arrayVals = append(arrayVals, item)
 							return nil
 						})
 					}
@@ -1367,6 +1434,7 @@ func decodeJSONAnyValue(raw []byte, scratch *[]byte, depth int) (otlpAttr, error
 					b, _ := jsoncodec.Marshal(elems)
 					val.Kind = otlpValArray
 					val.StrVal = string(b)
+					val.ArrayVals = arrayVals
 					if allStrings && len(strs) > 0 {
 						val.StrSlice = strs
 					}
@@ -1375,6 +1443,7 @@ func decodeJSONAnyValue(raw []byte, scratch *[]byte, depth int) (otlpAttr, error
 		case "kvlistValue", "kvlist_value":
 			if dt == jsonparser.Object {
 				m := make(map[string]any)
+				var kvVals []otlpAttr
 				err = jsoncodec.DecodeObject(v, func(ak, av []byte, adt jsonparser.ValueType) error {
 					if string(ak) == "values" && adt == jsonparser.Array {
 						var kvs []otlpAttr
@@ -1386,6 +1455,7 @@ func decodeJSONAnyValue(raw []byte, scratch *[]byte, depth int) (otlpAttr, error
 						for _, item := range kvs {
 							m[item.Key] = item.asAny()
 						}
+						kvVals = append(kvVals, kvs...)
 					}
 					return nil
 				})
@@ -1393,6 +1463,7 @@ func decodeJSONAnyValue(raw []byte, scratch *[]byte, depth int) (otlpAttr, error
 					b, _ := jsoncodec.Marshal(m)
 					val.Kind = otlpValKVList
 					val.StrVal = string(b)
+					val.KVVals = kvVals
 				}
 			}
 		}
