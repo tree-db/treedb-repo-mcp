@@ -2,7 +2,7 @@ CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra -Werror
 BIN_DIR ?= bin
 
-.PHONY: cli-shim build test
+.PHONY: cli-shim build test sync-plugins check-plugins
 
 cli-shim: $(BIN_DIR)/treedb-cli
 
@@ -16,3 +16,9 @@ build: cli-shim
 
 test:
 	go test -race ./...
+
+sync-plugins:
+	./scripts/sync-claude-plugin.sh
+
+check-plugins:
+	./scripts/sync-claude-plugin.sh --check
