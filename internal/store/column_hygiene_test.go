@@ -569,10 +569,10 @@ func TestStore_RebuildVectorIndexesContext_IsolatesOpportunisticSoftBudgetErrors
 	ctx := context.Background()
 	st := openColumnHygieneTestStore(t)
 
-	// Push total DB .tca segment files past DefaultColumnAssetSegmentsSoftBudget (56)
+	// Push total DB .tca segment files past DefaultColumnAssetSegmentsSoftBudget (80)
 	// across GHItems and GHComments so RepoChunks sync pulls GHItems in as an
 	// opportunistic softBudgetOnly collection.
-	for step := 0; step < 30; step++ {
+	for step := 0; step < 42; step++ {
 		itemID := fmt.Sprintf("issue:%d#0", step+1)
 		cmID := fmt.Sprintf("cm:%d#0", step+1)
 		body := fmt.Sprintf("Soft budget isolation seed step %d", step+1)

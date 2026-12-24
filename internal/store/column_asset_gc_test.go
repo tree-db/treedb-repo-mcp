@@ -136,6 +136,42 @@ func TestShouldRetryColumnAssetGC(t *testing.T) {
 	}
 }
 
+func TestGCColumnAssetsWithRetry_RetriesStalePlanIdentityChanged(t *testing.T) {
+	st := &Store{}
+	attempts := 0
+	st.columnAssetGCFn = func(_ context.Context, _ *collections.Collection, opts collections.ColumnAssetGCOptions) (collections.ColumnAssetGCStats, error) {
+		attempts++
+		if !opts.TruncateUnpublishedTails {
+			t.Fatalf("expected TruncateUnpublishedTails=true")
+		}
+		if opts.MaxStalePlanRetries <= 0 {
+			t.Fatalf("expected MaxStalePlanRetries > 0, got %d", opts.MaxStalePlanRetries)
+		}
+		if attempts == 1 {
+			return collections.ColumnAssetGCStats{}, errors.Join(
+				collections.ErrColumnAssetGCPlanStale,
+				errors.Join(backenddb.ErrRecoverableRootSetStale, errors.New("invalid root publication candidate")),
+			)
+		}
+		return collections.ColumnAssetGCStats{
+			SegmentsDeleted:  2,
+			SegmentsEligible: 2,
+			Plan:             collections.ColumnAssetReachabilityPlan{Complete: true},
+		}, nil
+	}
+
+	stats, _, err := st.gcColumnAssetsWithRetry(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("gcColumnAssetsWithRetry: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts (1 stale + 1 success), got %d", attempts)
+	}
+	if stats.SegmentsDeleted != 2 {
+		t.Fatalf("expected SegmentsDeleted=2, got %d", stats.SegmentsDeleted)
+	}
+}
+
 func TestIsRetryableMaintainError(t *testing.T) {
 	invalidCandidateErr := errors.New("invalid root publication candidate")
 	cases := []struct {

@@ -154,17 +154,20 @@ type Store struct {
 	serverMemoryCompat bool
 	durabilityProfile  treedb.Profile
 
-	backend        *backenddb.DB
-	closeDB        func() error
-	closeMu        sync.RWMutex
-	closed         bool
-	manager        *collections.CollectionManager
-	embedder       embedding.Embedder
-	embMu          sync.Mutex
-	queryEmbedder  embedding.Embedder
-	queryEmbOnce   sync.Once
-	queryEmbSem    chan struct{}
-	placeholderVec []float32
+	backend *backenddb.DB
+	closeDB func() error
+	closeMu sync.RWMutex
+	closed  bool
+	manager *collections.CollectionManager
+
+	// Optional test seam for gcColumnAssetsWithRetry; nil in production.
+	columnAssetGCFn func(ctx context.Context, col *collections.Collection, opts collections.ColumnAssetGCOptions) (collections.ColumnAssetGCStats, error)
+	embedder        embedding.Embedder
+	embMu           sync.Mutex
+	queryEmbedder   embedding.Embedder
+	queryEmbOnce    sync.Once
+	queryEmbSem     chan struct{}
+	placeholderVec  []float32
 
 	syncStateMu          sync.RWMutex
 	syncStateGen         uint64
@@ -3454,24 +3457,43 @@ func canEvacuateUnknownColumnSegments(plan collections.ColumnAssetReachabilityPl
 }
 
 // gcColumnAssetsWithRetry runs ColumnAssetGC (with safe opt-in unpublished tail
-// truncation) with bounded retries on transient recoverable-root or
-// plan-identity churn, checkpointing before each retry and returning any
-// persistent, sync/I/O, ambiguous, or non-transient error without swallowing it.
+// truncation and in-engine stale-plan retries) with bounded outer retries on
+// transient recoverable-root or plan-identity churn, returning any persistent,
+// sync/I/O, ambiguous, or non-transient error without swallowing it.
+//
+// Do not call s.backend.Checkpoint() between stale-plan retries: an extra
+// checkpoint enqueues another durable-root publication and can prolong
+// RecoverableRootSet churn under concurrent vector compaction, while
+// gcColumnAssetsDetailed already advances the durable fallback root explicitly
+// whenever SegmentsRetainedByRecoverableRoots > 0.
 func (s *Store) gcColumnAssetsWithRetry(ctx context.Context, col *collections.Collection) (collections.ColumnAssetGCStats, colHygieneProbeSnapshot, error) {
-	const maxAttempts = 8
+	const (
+		maxAttempts           = 8
+		innerStalePlanRetries = 8
+	)
 	var (
 		lastStats collections.ColumnAssetGCStats
 		lastSnap  colHygieneProbeSnapshot
 		lastErr   error
 	)
+	opts := collections.ColumnAssetGCOptions{
+		TruncateUnpublishedTails: true,
+		MaxStalePlanRetries:      innerStalePlanRetries,
+	}
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return lastStats, lastSnap, err
 		}
 		snapBefore := snapshotColHygieneState(col)
-		stats, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{
-			TruncateUnpublishedTails: true,
-		})
+		var (
+			stats collections.ColumnAssetGCStats
+			err   error
+		)
+		if s.columnAssetGCFn != nil {
+			stats, err = s.columnAssetGCFn(ctx, col, opts)
+		} else {
+			stats, err = col.ColumnAssetGC(ctx, opts)
+		}
 		if err == nil {
 			return stats, snapBefore, nil
 		}
@@ -3482,14 +3504,6 @@ func (s *Store) gcColumnAssetsWithRetry(ctx context.Context, col *collections.Co
 			return stats, snapBefore, err
 		}
 		if attempt+1 < maxAttempts {
-			if s.backend != nil {
-				if err := ctx.Err(); err != nil {
-					return lastStats, lastSnap, err
-				}
-				if cpErr := s.backend.Checkpoint(); cpErr != nil {
-					return lastStats, lastSnap, cpErr
-				}
-			}
 			if waitErr := waitRetryBackoff(ctx, attempt); waitErr != nil {
 				return lastStats, lastSnap, waitErr
 			}
