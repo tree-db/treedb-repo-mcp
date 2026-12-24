@@ -72,6 +72,7 @@ type TraceStore struct {
 	pruneWatermarkPersistMu          sync.Mutex
 	pruneWatermarkLoaded             bool
 	pruneWatermarkPendingRewind      bool
+	pruneWatermarkDirty              bool
 	hasPersistedPruneStripWatermark  bool
 	persistedPruneStripCoveredFromNs int64
 	persistedPruneStrippedUntilNs    int64
@@ -1081,6 +1082,42 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		return res, err
 	}
 
+	const maxWriteAttempts = 16
+	const maxDuplicateResolveRounds = 2
+	writeCtx := s.rlsWriteContext(ctx, acceptedSpans)
+	storedDuplicates := 0
+	dupRounds := 0
+
+	// If any strippable span in this batch falls inside the existing Tier-1
+	// prune strip watermark (e.g. a replay/backfill), filter visible already-
+	// stored duplicates under writeSem BEFORE rewinding the persisted watermark
+	// so replaying already-stripped spans never triggers unnecessary watermark
+	// rewinds or disk syncs while preserving RLS cross-tenant conflict behavior.
+	if s.batchNeedsWatermarkRewind(acceptedSpans) {
+		var dropped, droppedRedacted int
+		var dropErr error
+		ids, acceptedSpans, rawJSONDocs, redactedFlags, dropped, droppedRedacted, dropErr = s.dropStoredDuplicateSpans(
+			ctx, writeCtx, ids, acceptedSpans, rawJSONDocs, redactedFlags, summaryPlan,
+		)
+		if dropErr != nil {
+			s.unlockWrite()
+			return res, dropErr
+		}
+		if dropped > 0 {
+			storedDuplicates += dropped
+			res.Redacted -= droppedRedacted
+			if res.Redacted < 0 {
+				res.Redacted = 0
+			}
+			if len(ids) == 0 {
+				s.unlockWrite()
+				res.Duplicates = inBatchDuplicates + storedDuplicates
+				return res, nil
+			}
+			writeCtx = s.rlsWriteContext(ctx, acceptedSpans)
+		}
+	}
+
 	// Before inserting spans into TreeDB, durably rewind any persisted Tier-1
 	// prune strip watermark that covers any strippable span in this batch and
 	// block concurrent watermark publication while the backfill is in flight so
@@ -1091,12 +1128,6 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		return res, fmt.Errorf("traces: rewind prune watermark: %w", err)
 	}
 	defer releaseStrippableInFlight()
-
-	const maxWriteAttempts = 16
-	const maxDuplicateResolveRounds = 2
-	writeCtx := s.rlsWriteContext(ctx, acceptedSpans)
-	storedDuplicates := 0
-	dupRounds := 0
 	for attempt := 0; attempt < maxWriteAttempts; attempt++ {
 		if cErr := ctx.Err(); cErr != nil {
 			s.unlockWrite()

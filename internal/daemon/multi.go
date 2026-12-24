@@ -1559,6 +1559,11 @@ func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doP
 		}
 		return false
 	}
+	if pr.Incomplete {
+		m.logf("[traces] prune traces-db partially completed (stripped=%d payloads, deleted=%d expired spans); resuming next tick",
+			pr.StrippedPayloads, pr.DeletedSpans)
+		return false
+	}
 	if pr.StrippedPayloads > 0 || pr.DeletedSpans > 0 {
 		m.logf("[traces] pruned traces-db: stripped=%d payloads, deleted=%d expired spans", pr.StrippedPayloads, pr.DeletedSpans)
 	}
