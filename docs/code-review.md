@@ -1,6 +1,6 @@
 # Automated PR Code Review (`review_context` & `[auto_review]`)
 
-`treedb-repo-mcp` includes a self-hosted, model-agnostic PR code-review engine that runs locally in your IDE (`--profile=review`) or autonomously across a GitHub organization (`[auto_review]`). It combines a commit-exact, `<100 ms` structural context assembler (`review_context`) with a multi-pass review pipeline, an adversarial false-positive defender, and `[STALE CODE]`-checked invariant memory.
+`treedb-repo-mcp` includes a self-hosted, model-agnostic PR code-review engine that runs locally in your IDE (`--profile=review`) or autonomously across a GitHub organization (`[auto_review]`). It combines a commit-exact, sub-second structural context assembler (`review_context`, `52–253 ms` p50 across `treedb-repo-mcp`, `grafana/grafana`, and `sentry`) with a multi-pass review pipeline, an adversarial false-positive defender, and `[STALE CODE]`-checked invariant memory.
 
 For measured benchmarks, billed-USD prefix-cache forensics, and honest negative results across iterations, see **[`benchmarks/code-review/RESULTS.md`](../benchmarks/code-review/RESULTS.md)**. For the website overview, see **[`treedb.ai/code-review`](https://treedb.ai/code-review)**.
 
@@ -23,7 +23,7 @@ GitHub PR (Webhook / Org Discovery) or IDE MCP Client (--profile=review)
                          │
                          ▼
 ┌──────────────────────────────────────────────────────────────────────┐
-│ 1. Commit-Exact Structural Context  (review_context, <100 ms, 0 drift)│
+│ 1. Commit-Exact Structural Context  (review_context, 52–253 ms p50)  │
 │  • Diff hunks & AST symbol / signature / callee deltas               │
 │  • Untouched callers (same-file, cross-file & cross-repo fleet)      │
 │  • Cross-package boundary diff & public-API tagging (#537)           │
@@ -80,7 +80,7 @@ For clients with bounded tool-output windows (such as Pi’s 20 KiB window), `re
 | `callers` / `tests` | Untouched 1–2 hop callers (plus cross-repo fleet callers when sibling repos are mounted) and untouched test files / uncovered branch targets. |
 | `memories` | Full code-linked `agent_memories` entries and drift warnings. |
 
-Use `--profile=review` (or HTTP `?profile=review` / `X-TreeDB-Profile: review`) to expose a compact `<8.5 KB` single-repo (`<9 KB` multi-repo) read-only six-tool surface (`review_context`, `get_file_context`, `find_symbol`, `code_graph`, `search_code`, `phrase_search`).
+Use `--profile=review` (or HTTP `?profile=review` / `X-TreeDB-Profile: review`) to expose a compact `<8.5 KB` single-repo (`<9 KB` multi-repo) read-only surface of **10 tools** (`review_context`, `find_symbol`, `code_graph`, `search_code`, `phrase_search`, `get_file_context`, `batch_query`, `memory_pack`, `search_github`, `get_github_thread`, plus `list_repos` in multi-repo mode — 11 tools). Isolated Pi cost evaluations (`#556`) optionally narrow `--tools` further to the 6 core code/review tools.
 
 ---
 
@@ -94,7 +94,7 @@ Set `pipeline_mode = "multipass"` under `[auto_review]` (default `"single"`) to 
   1. An upstream caller or guard already prevents the defect,
   2. Existing PR tests already cover the exact scenario, or
   3. A PR-gated CI workflow already catches it.
-  Verdicts either uphold (`UPHOLD_VERIFIED_STATIC`) or disprove (`DISPROVED`) candidates; disproved false-positive patterns can be retained as code-linked guard memories (`retain_defender_guards = true`) so future PRs avoid repeating the same noise.
+  Verdicts either uphold (`UPHOLD_VERIFIED_STATIC` or `UPHOLD_INFERRED`) or disprove (`DISPROVED`) candidates; disproved false-positive patterns can be retained as code-linked guard memories (`retain_defender_guards = true`) so future PRs avoid repeating the same noise.
 - **Architecture Diff & Agent Remediation Packets (`mermaid_diff.go`, `remediation_packet.go`):** Optionally attaches a collapsible Before/After Mermaid package-boundary diff to the PR summary and dispatches a structured remediation packet to active coding agents via `agent_message`.
 
 ---
@@ -141,11 +141,13 @@ Run `treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml --http 127.
 Start in `mode = "shadow"` (runs the full pipeline and stores grounded JSON findings in `control.db` without posting to GitHub), inspect results via `GET /api/auto-reviews` or `/dashboard`, then flip to `mode = "comment"`.
 
 ```toml
+allow_repo_admin = true # required for org_discovery auto-mount and POST /api/auto-reviews/run
+
 [github_auth]
-mode = "app"
+mode = "github_app"
 app_id = 123456
 installation_id = 98765432
-private_key_path = "~/.config/treedb-mcp/github-app.pem"
+private_key_file = "/home/<user>/.config/treedb-mcp/github-app.pem" # absolute path (or use private_key_env)
 
 [auto_review]
 enabled = true
