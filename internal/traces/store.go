@@ -1112,6 +1112,9 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 				res.Redacted = 0
 			}
 			if len(ids) == 0 {
+				if sumErr := s.finishSummariesWrite(ctx, summaryPlan, nil); sumErr != nil && s.opts.NotifyError != nil {
+					s.opts.NotifyError(fmt.Errorf("traces: update trace_summaries: %w", sumErr))
+				}
 				s.unlockWrite()
 				res.Duplicates = inBatchDuplicates + storedDuplicates
 				return res, nil

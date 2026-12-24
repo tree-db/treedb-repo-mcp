@@ -367,6 +367,48 @@ func (s *TraceStore) noteStrippableWritesBeforeInsert(spans []SpanRecord) (func(
 	if !hasAny {
 		return noop, nil
 	}
+	// Fast path (99.99% of fresh span batches): check under pruneWatermarkMu
+	// without acquiring pruneWatermarkPersistMu so unrelated fresh writes
+	// holding writeSem never wait behind a background watermark fsync. Any span
+	// overlapping either persisted or live coverage falls through to the
+	// pruneWatermarkPersistMu slow path so it serializes with an in-flight publish.
+	s.pruneWatermarkMu.Lock()
+	if s.pruneWatermarkLoaded && !s.pruneWatermarkPendingRewind {
+		overlapsCoverage := false
+		for i := range spans {
+			if !hasStrippablePayload(&spans[i]) {
+				continue
+			}
+			ts := spans[i].StartNs
+			if (s.hasPersistedPruneStripWatermark && ts >= s.persistedPruneStripCoveredFromNs && ts < s.persistedPruneStrippedUntilNs) ||
+				(s.hasPruneStripWatermark && ts >= s.pruneStripCoveredFromNs && ts < s.pruneStrippedUntilNs) {
+				overlapsCoverage = true
+				break
+			}
+		}
+		if !overlapsCoverage {
+			if (s.pruneStripActivePasses > 0 && minAll < s.pruneStripActiveMaxCutoff) ||
+				(s.pruneStripCursor.valid && (!s.pruneStripCursor.hasBounds || minAll < s.pruneStripCursor.winEndNs)) {
+				s.pruneWatermarkGen++
+				s.pruneStripCursor = pruneStripWindowCursor{}
+			}
+			s.pruneStrippableInFlight++
+			s.pruneWatermarkMu.Unlock()
+			var released atomic.Bool
+			return func() {
+				if released.CompareAndSwap(false, true) {
+					s.pruneWatermarkMu.Lock()
+					s.pruneStrippableInFlight--
+					if s.pruneStrippableInFlight < 0 {
+						s.pruneStrippableInFlight = 0
+					}
+					s.pruneWatermarkMu.Unlock()
+				}
+			}, nil
+		}
+	}
+	s.pruneWatermarkMu.Unlock()
+
 	var (
 		hasLiveRewind bool
 		minLiveRewind int64
