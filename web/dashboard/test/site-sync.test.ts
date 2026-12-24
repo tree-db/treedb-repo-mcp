@@ -1,6 +1,16 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
@@ -291,9 +301,12 @@ describe('scripts/sync-agent-site.mjs contract', () => {
   test('rejects symlinked destination directories, dangling destination symlinks, and unexpected entries without destructive deletes', async () => {
     const mod = await import('../../../scripts/sync-agent-site.mjs');
 
-    // 1. Symlinked destination directory (and symlinked ancestor) rejected before any write.
+    // 1. Symlinked destination directory, existing target below symlink, and missing target
+    //    whose nearest existing parent sits below a symlink are all rejected before any write.
     const symlinkTargetFixture = createSiteFixture();
     const realOutsideTarget = makeTempDir('treedb-site-real-dst-');
+    const existingSubTarget = join(realOutsideTarget, 'sub', 'existing-out');
+    mkdirSync(existingSubTarget, { recursive: true });
     const linkParent = makeTempDir('treedb-site-link-parent-');
     const symlinkTarget = join(linkParent, 'site-link');
     symlinkSync(realOutsideTarget, symlinkTarget);
@@ -305,18 +318,28 @@ describe('scripts/sync-agent-site.mjs contract', () => {
         check: false,
         requireGitPin: false,
       }),
-    ).toThrow(/symlinked target directory/i);
-    expect(readdirSync(realOutsideTarget)).toEqual([]);
+    ).toThrow(/symlinked (target directory|path component)/i);
+    expect(readdirSync(realOutsideTarget)).toEqual(['sub']);
 
     expect(() =>
       mod.syncAgentSite({
         sourceDir: symlinkTargetFixture.sourceDir,
-        targetDir: join(symlinkTarget, 'nested'),
+        targetDir: join(symlinkTarget, 'sub', 'existing-out'),
         check: false,
         requireGitPin: false,
       }),
-    ).toThrow(/symlinked target ancestor/i);
-    expect(readdirSync(realOutsideTarget)).toEqual([]);
+    ).toThrow(/symlinked path component/i);
+    expect(readdirSync(existingSubTarget)).toEqual([]);
+
+    expect(() =>
+      mod.syncAgentSite({
+        sourceDir: symlinkTargetFixture.sourceDir,
+        targetDir: join(symlinkTarget, 'sub', 'missing-out'),
+        check: false,
+        requireGitPin: false,
+      }),
+    ).toThrow(/symlinked path component/i);
+    expect(existsSync(join(realOutsideTarget, 'sub', 'missing-out'))).toBe(false);
 
     // 2. Dangling destination symlink rejected without creating external target or writing siblings.
     const danglingFixture = createSiteFixture();
@@ -335,7 +358,25 @@ describe('scripts/sync-agent-site.mjs contract', () => {
     expect(existsSync(externalFile)).toBe(false);
     expect(existsSync(join(danglingFixture.targetDir, 'LICENSE.txt'))).toBe(false);
 
-    // 3. Unexpected files and directories in destination fail closed without deleting them.
+    // 3. Atomic temp+rename replaces hard-linked destination files without mutating external hard link.
+    const hardlinkFixture = createSiteFixture();
+    const hardlinkOutsideDir = makeTempDir('treedb-site-hardlink-out-');
+    const externalHardlink = join(hardlinkOutsideDir, 'shared-inode.css');
+    writeFileSync(externalHardlink, 'original external content\n');
+    linkSync(externalHardlink, join(hardlinkFixture.targetDir, 'theme.css'));
+
+    mod.syncAgentSite({
+      sourceDir: hardlinkFixture.sourceDir,
+      targetDir: hardlinkFixture.targetDir,
+      check: false,
+      requireGitPin: false,
+    });
+    expect(readFileSync(join(hardlinkFixture.targetDir, 'theme.css'), 'utf8')).toBe(
+      ':root[data-theme=dark] { --accent-ink: #0f0; }\n',
+    );
+    expect(readFileSync(externalHardlink, 'utf8')).toBe('original external content\n');
+
+    // 4. Unexpected files and directories in destination fail closed without deleting them.
     const unexpectedFixture = createSiteFixture();
     mod.syncAgentSite({
       sourceDir: unexpectedFixture.sourceDir,
@@ -359,6 +400,67 @@ describe('scripts/sync-agent-site.mjs contract', () => {
     ).toThrow(/unexpected entries[\s\S]*local-dir[\s\S]*notes\.txt/i);
     expect(readFileSync(unexpectedFile, 'utf8')).toBe('keep me\n');
     expect(readFileSync(unexpectedNestedFile, 'utf8')).toBe('nested keep\n');
+  });
+
+  test('syncs and verifies cleanly from a clean core.autocrlf=true CRLF git checkout and enforces LF via .gitattributes', async () => {
+    const mod = await import('../../../scripts/sync-agent-site.mjs');
+
+    const gitattrs = readFileSync(resolve(REPO_ROOT, '.gitattributes'), 'utf8');
+    for (const rule of [
+      'internal/dashboard/site/*.css text eol=lf',
+      'internal/dashboard/site/*.html text eol=lf',
+      'internal/dashboard/site/*.mjs text eol=lf',
+      'internal/dashboard/site/*.txt text eol=lf',
+    ]) {
+      expect(gitattrs).toContain(rule);
+    }
+
+    const crlfFixture = createSiteFixture({
+      extraFiles: {
+        'packages/ui/theme.css': ':root[data-theme=dark] {\n  --accent-ink: #0f0;\n}\n',
+      },
+    });
+    const git = (...args: string[]) =>
+      execFileSync('git', ['-C', crlfFixture.sourceDir, ...args], { encoding: 'utf8' });
+
+    git('init');
+    git('config', 'user.name', 'Test User');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'core.autocrlf', 'false');
+    git('add', '.');
+    git('commit', '-m', 'init ui kit');
+    const headSha = git('rev-parse', 'HEAD').trim();
+
+    // Simulate a clean Windows CRLF working-tree checkout.
+    git('config', 'core.autocrlf', 'true');
+    rmSync(join(crlfFixture.sourceDir, 'LICENSE'), { force: true });
+    rmSync(join(crlfFixture.sourceDir, 'packages'), { recursive: true, force: true });
+    rmSync(join(crlfFixture.sourceDir, 'public'), { recursive: true, force: true });
+    git('checkout', '--', '.');
+
+    expect(readFileSync(join(crlfFixture.sourceDir, 'packages/ui/theme.css'), 'utf8')).toContain('\r\n');
+    expect(git('status', '--porcelain').trim()).toBe('');
+
+    mod.syncAgentSite({
+      sourceDir: crlfFixture.sourceDir,
+      targetDir: crlfFixture.targetDir,
+      check: false,
+      requireGitPin: true,
+      expectedPin: headSha,
+    });
+    const syncedTheme = readFileSync(join(crlfFixture.targetDir, 'theme.css'), 'utf8');
+    expect(syncedTheme).toBe(':root[data-theme=dark] {\n  --accent-ink: #0f0;\n}\n');
+    expect(syncedTheme).not.toContain('\r\n');
+
+    expect(() =>
+      mod.syncAgentSite({
+        sourceDir: crlfFixture.sourceDir,
+        targetDir: crlfFixture.targetDir,
+        check: true,
+        requireGitPin: true,
+        expectedPin: headSha,
+      }),
+    ).not.toThrow();
   });
 
   test('CLI fails closed when git checkout pin check fails or site dir argument is omitted', () => {

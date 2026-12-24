@@ -1,0 +1,4 @@
+internal/dashboard/site/*.css text eol=lf
+internal/dashboard/site/*.html text eol=lf
+internal/dashboard/site/*.mjs text eol=lf
+internal/dashboard/site/*.txt text eol=lf

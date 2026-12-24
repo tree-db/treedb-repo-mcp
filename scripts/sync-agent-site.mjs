@@ -1,7 +1,7 @@
 // Sync public TreeDB.ai UI design assets from tree-db/treedb-site's tracked
 // packages/ui/manifest.json. Neither daemon needs Node or a CDN at run time.
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync,
   constants as fsConstants,
@@ -12,10 +12,13 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, relative, resolve, sep } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
@@ -31,6 +34,8 @@ const REPO_ROOT = resolve(SCRIPT_DIR, '..');
 const DEFAULT_TARGET = resolve(REPO_ROOT, 'internal/dashboard/site');
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const NOFOLLOW_FLAG = fsConstants.O_NOFOLLOW ?? 0;
+const GIT_SHOW_MAX_BUFFER = 64 * 1024 * 1024;
+const DARWIN_SYSTEM_SYMLINKS = new Set(['/tmp', '/var', '/etc']);
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -60,15 +65,36 @@ function readRegularFileNoFollow(filePath) {
   }
 }
 
-function writeRegularFileNoFollow(filePath, bytes, existed) {
-  const flags = existed
-    ? fsConstants.O_WRONLY | fsConstants.O_TRUNC | NOFOLLOW_FLAG
-    : fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG;
-  const fd = openSync(filePath, flags, 0o644);
+function writeRegularFileAtomic(targetReal, name, bytes) {
+  const dest = resolve(targetReal, name);
+  const tmpName = `.sync-tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
+  const tmpPath = resolve(targetReal, tmpName);
+  assert.ok(tmpPath.startsWith(targetReal + sep), `temp path escapes destination directory: ${tmpName}`);
+  let created = false;
+  let fd;
   try {
+    fd = openSync(
+      tmpPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG,
+      0o644,
+    );
+    created = true;
     writeFileSync(fd, bytes);
-  } finally {
     closeSync(fd);
+    fd = undefined;
+    renameSync(tmpPath, dest);
+    created = false;
+  } finally {
+    if (fd !== undefined) {
+      closeSync(fd);
+    }
+    if (created) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Best-effort cleanup of temp file on error.
+      }
+    }
   }
 }
 
@@ -82,18 +108,48 @@ function assertNoSymlinkUnderBase(baseDir, targetAbs) {
     if (!seg) continue;
     cur = resolve(cur, seg);
     const st = lstatIfExists(cur);
-    if (st !== null) {
-      assert.ok(!st.isSymbolicLink(), `refusing symlinked path component in target directory: ${cur}`);
-      assert.ok(st.isDirectory(), `expected directory in target path: ${cur}`);
+    if (st === null) {
+      break;
     }
+    assert.ok(!st.isSymbolicLink(), `refusing symlinked path component in target directory: ${cur}`);
+    assert.ok(st.isDirectory(), `expected directory in target path: ${cur}`);
   }
   return true;
 }
 
+function assertNoSymlinkComponentsFromRoot(absPath) {
+  const { root } = parse(absPath);
+  const rest = absPath.slice(root.length);
+  const segments = rest ? rest.split(sep).filter(Boolean) : [];
+  let cur = root;
+  for (const seg of segments) {
+    cur = resolve(cur, seg);
+    const st = lstatIfExists(cur);
+    if (st === null) {
+      break;
+    }
+    if (st.isSymbolicLink()) {
+      if (process.platform === 'darwin' && DARWIN_SYSTEM_SYMLINKS.has(cur)) {
+        continue;
+      }
+      assert.fail(`refusing symlinked path component in target directory: ${cur}`);
+    }
+    assert.ok(st.isDirectory(), `expected directory in target path: ${cur}`);
+  }
+}
+
 function validateAndPrepareTargetDir(targetDir, check) {
   const targetAbs = resolve(targetDir);
-  const underRepoRoot = assertNoSymlinkUnderBase(REPO_ROOT, targetAbs);
   const isDefaultTarget = targetAbs === DEFAULT_TARGET;
+  const underRepoRoot = assertNoSymlinkUnderBase(REPO_ROOT, targetAbs);
+
+  if (!underRepoRoot) {
+    const tmpBase = resolve(tmpdir());
+    const underTmpDir = assertNoSymlinkUnderBase(tmpBase, targetAbs);
+    if (!underTmpDir) {
+      assertNoSymlinkComponentsFromRoot(targetAbs);
+    }
+  }
 
   const existingStat = lstatIfExists(targetAbs);
   if (existingStat !== null) {
@@ -101,19 +157,6 @@ function validateAndPrepareTargetDir(targetDir, check) {
     assert.ok(existingStat.isDirectory(), `target path is not a directory: ${targetAbs}`);
   } else {
     assert.ok(!check, `target directory not found: ${targetAbs}`);
-    // Walk up to the nearest existing ancestor and refuse if it is a symlink or non-directory.
-    let probe = dirname(targetAbs);
-    while (true) {
-      const ancestorStat = lstatIfExists(probe);
-      if (ancestorStat !== null) {
-        assert.ok(!ancestorStat.isSymbolicLink(), `refusing symlinked target ancestor directory: ${probe}`);
-        assert.ok(ancestorStat.isDirectory(), `target ancestor is not a directory: ${probe}`);
-        break;
-      }
-      const parent = dirname(probe);
-      if (parent === probe) break;
-      probe = parent;
-    }
     mkdirSync(targetAbs, { recursive: true });
     const createdStat = lstatSync(targetAbs);
     assert.ok(!createdStat.isSymbolicLink() && createdStat.isDirectory(), `target path is not a real directory: ${targetAbs}`);
@@ -156,22 +199,38 @@ function assertSafeTargetFileName(name) {
   );
 }
 
-function readVerifiedSourceFile(sourceReal, relPath) {
+function readCommittedGitBlob(sourceReal, relPath) {
+  const treeLine = execFileSync('git', ['-C', sourceReal, 'ls-tree', 'HEAD', '--', relPath], {
+    encoding: 'utf8',
+  }).trim();
+  assert.ok(
+    treeLine.startsWith('100644 blob ') || treeLine.startsWith('100755 blob '),
+    `expected committed regular blob in treedb-site HEAD for ${relPath}, got: ${treeLine || '<missing>'}`,
+  );
+  return execFileSync('git', ['-C', sourceReal, 'show', `HEAD:${relPath}`], {
+    maxBuffer: GIT_SHOW_MAX_BUFFER,
+  });
+}
+
+function readVerifiedSourceFile(sourceReal, relPath, { useGitBlobs = false } = {}) {
   assertSafeSourceRelPath(relPath);
   const candidate = resolve(sourceReal, relPath);
   assert.ok(existsSync(candidate), `missing treedb-site file: ${relPath}`);
   const real = realpathSync(candidate);
   assert.ok(real.startsWith(sourceReal + sep), `symlink escapes treedb-site root: ${relPath}`);
   assert.ok(statSync(real).isFile(), `expected regular file in treedb-site: ${relPath}`);
+  if (useGitBlobs) {
+    return readCommittedGitBlob(sourceReal, relPath);
+  }
   return readFileSync(real);
 }
 
-export function loadAndVerifyManifest(sourceDir) {
+export function loadAndVerifyManifest(sourceDir, { useGitBlobs = false } = {}) {
   const sourceAbs = resolve(sourceDir);
   assert.ok(existsSync(sourceAbs) && statSync(sourceAbs).isDirectory(), `treedb-site directory not found: ${sourceAbs}`);
   const sourceReal = realpathSync(sourceAbs);
 
-  const manifestBytes = readVerifiedSourceFile(sourceReal, MANIFEST_REL_PATH);
+  const manifestBytes = readVerifiedSourceFile(sourceReal, MANIFEST_REL_PATH, { useGitBlobs });
   let manifest;
   try {
     manifest = JSON.parse(manifestBytes.toString('utf8'));
@@ -204,7 +263,7 @@ export function loadAndVerifyManifest(sourceDir) {
       typeof entry.sha256 === 'string' && SHA256_RE.test(entry.sha256),
       `manifest.files[${relPath}].sha256 must be a 64-char lowercase hex digest`,
     );
-    const buf = readVerifiedSourceFile(sourceReal, relPath);
+    const buf = readVerifiedSourceFile(sourceReal, relPath, { useGitBlobs });
     if (entry.bytes !== undefined) {
       assert.ok(
         typeof entry.bytes === 'number' && Number.isSafeInteger(entry.bytes) && entry.bytes >= 0,
@@ -237,9 +296,9 @@ export function loadAndVerifyManifest(sourceDir) {
   return { manifest, verifiedFiles };
 }
 
-function verifyGitHead(sourceDir) {
+function verifyGitHead(sourceDir, expectedPin) {
   const head = execFileSync('git', ['-C', sourceDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-  assert.equal(head, pin, `treedb-site HEAD mismatch: expected ${pin}, got ${head}`);
+  assert.equal(head, expectedPin, `treedb-site HEAD mismatch: expected ${expectedPin}, got ${head}`);
 }
 
 function verifyGitClean(sourceDir, trackedPaths) {
@@ -256,15 +315,17 @@ export function syncAgentSite({
   targetDir = DEFAULT_TARGET,
   check = false,
   requireGitPin = true,
+  expectedPin = pin,
 }) {
   assert.ok(typeof sourceDir === 'string' && sourceDir.length > 0, 'treedb-site source directory is required');
   const sourceAbs = resolve(sourceDir);
 
   if (requireGitPin) {
-    verifyGitHead(sourceAbs);
+    verifyGitHead(sourceAbs, expectedPin);
+    verifyGitClean(sourceAbs, [MANIFEST_REL_PATH]);
   }
 
-  const { manifest, verifiedFiles } = loadAndVerifyManifest(sourceAbs);
+  const { manifest, verifiedFiles } = loadAndVerifyManifest(sourceAbs, { useGitBlobs: requireGitPin });
 
   if (requireGitPin) {
     verifyGitClean(sourceAbs, [MANIFEST_REL_PATH, ...Object.keys(manifest.files)]);
@@ -299,7 +360,6 @@ export function syncAgentSite({
     return {
       name,
       dest,
-      existed: st !== null,
       expected: verifiedFiles.get(manifest.siteAssets[name]),
     };
   });
@@ -315,12 +375,12 @@ export function syncAgentSite({
       'target directory file list differs from manifest.siteAssets',
     );
   } else {
-    for (const { dest, existed, expected } of destEntries) {
-      writeRegularFileNoFollow(dest, expected, existed);
+    for (const { name, expected } of destEntries) {
+      writeRegularFileAtomic(targetReal, name, expected);
     }
   }
 
-  return { pin, assetNames };
+  return { pin: expectedPin, assetNames };
 }
 
 function parseCliArgs(argv) {
