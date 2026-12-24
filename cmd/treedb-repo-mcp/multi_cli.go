@@ -591,11 +591,15 @@ func syncOneMultiRepo(ctx context.Context, item config.NamedRepoConfig, fromCach
 	if err != nil {
 		return fmt.Errorf("%s: open store: %w", item.Name, err)
 	}
+	var incomplete error // reported at the end: everything else is still synced
 	if !skipRepo {
 		rStats, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{Logf: logf})
 		if err != nil {
 			_ = st.Close()
 			return fmt.Errorf("%s: sync repo: %w", item.Name, err)
+		}
+		if err := rStats.IncompleteError(); err != nil {
+			incomplete = fmt.Errorf("%s: sync repo: %w", item.Name, err)
 		}
 		logf("[sync:%s] repo: seen=%d indexed=%d unchanged=%d deleted=%d chunks=%d head=%s",
 			item.Name, rStats.TotalSeen, rStats.FilesIndexed, rStats.FilesUnchanged,
@@ -628,7 +632,7 @@ func syncOneMultiRepo(ctx context.Context, item config.NamedRepoConfig, fromCach
 	if err := st.Close(); err != nil {
 		return fmt.Errorf("%s: close store: %w", item.Name, err)
 	}
-	return nil
+	return incomplete
 }
 
 func runMultiSyncWithFormat(ctx context.Context, registryPath string, fromCacheOnly, skipRepo, noMaintain, asJSON bool) error {

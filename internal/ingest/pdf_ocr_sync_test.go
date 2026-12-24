@@ -2,7 +2,6 @@ package ingest_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
@@ -138,26 +138,28 @@ func TestPDFSelectiveOCRUnchangedSyncSkipsAndRetentionGuardPreservesChunks(t *te
 		t.Fatalf("sync 2 expected unchanged skip (0 new OCR calls), got stats=%+v calls=%d", s2, ocr.calls.Load())
 	}
 
-	// 3. Transient OCR failure when PDF changes returns ErrOCRTransient (so
-	// sync_state is NOT falsely marked clean) AND triggers retention guard:
-	// prior indexed chunks remain searchable instead of being wiped!
+	// 3. The PDF changes while OCR is down: its new text is indexed at once, the
+	// unread page keeps its own text, and a retry is recorded so that the gap is
+	// not taken for finished.
 	ocr.fail.Store(true)
 	if err := os.WriteFile(pdfPath, []byte("%PDF-1.7\n% modified bytes\n1 0 obj\n<<>>\nendobj\n%%EOF\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{
+	s3, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{
 		PDFExtractor: ext,
 		PageOCR:      ocr,
-	}); !errors.Is(err, extract.ErrOCRTransient) {
-		t.Fatalf("expected ErrOCRTransient from SyncRepo 3 so daemon retries, got %v", err)
+	})
+	if err != nil || s3.FilesIndexed != 1 || s3.OCRPagesFailed != 1 || s3.FilesDeferred != 0 || s3.NextRetryAt == 0 {
+		t.Fatalf("sync 3 = %+v, %v; want the file indexed, one failed page and a retry", s3, err)
 	}
-	hitsAfterFail, err := eng.SearchCode(ctx, search.CodeOptions{Query: "QUANTUM_9941", TopK: 5})
-	if err != nil || len(hitsAfterFail.Hits) == 0 {
-		t.Fatalf("retention guard failed: prior indexed PDF chunks should stay searchable after transient OCR failure, err=%v hits=%+v", err, hitsAfterFail.Hits)
+	for _, q := range []string{"intro_token_7711", "Fallback sparse page"} {
+		if hits, err := eng.SearchCode(ctx, search.CodeOptions{Query: q, TopK: 5}); err != nil || len(hits.Hits) == 0 {
+			t.Fatalf("%q not found after a failed page: err=%v hits=%+v", q, err, hits.Hits)
+		}
 	}
 
-	// 4. In a git repo, transient OCR failure on commit B must NOT advance
-	// sync_state.HeadCommit from commit A to commit B!
+	// 4. In a git repo the state moves on to commit B, because the text of B is
+	// what is indexed now. The missing page is recorded with the file.
 	gitDir := t.TempDir()
 	runGit := func(args ...string) string {
 		t.Helper()
@@ -212,12 +214,17 @@ func TestPDFSelectiveOCRUnchangedSyncSkipsAndRetentionGuardPreservesChunks(t *te
 	runGit("commit", "-m", "commit B")
 
 	ocr.fail.Store(true)
-	if _, err := ingest.SyncRepo(ctx, gitStore, ingest.RepoSyncOptions{PDFExtractor: ext, PageOCR: ocr}); !errors.Is(err, extract.ErrOCRTransient) {
-		t.Fatalf("expected ErrOCRTransient on commit B, got %v", err)
+	commitB := runGit("rev-parse", "HEAD")
+	sB, err := ingest.SyncRepo(ctx, gitStore, ingest.RepoSyncOptions{PDFExtractor: ext, PageOCR: ocr})
+	if err != nil || sB.OCRPagesFailed != 1 || sB.NextRetryAt == 0 {
+		t.Fatalf("commit B with failing OCR = %+v, %v", sB, err)
 	}
 	ssB, ok, err := gitStore.GetSyncState("repo")
-	if err != nil || !ok || ssB.HeadSHA != commitA {
-		t.Fatalf("sync_state HeadSHA must stay at %s after transient OCR failure (not advance to commit B), got %+v", commitA, ssB)
+	if err != nil || !ok || ssB.HeadSHA != commitB {
+		t.Fatalf("sync_state HeadSHA = %+v, want %s", ssB, commitB)
+	}
+	if at, err := ingest.NextPDFRetry(gitStore, time.Time{}); err != nil || at != sB.NextRetryAt {
+		t.Fatalf("stored retry = %d, %v; want %d", at, err, sB.NextRetryAt)
 	}
 }
 

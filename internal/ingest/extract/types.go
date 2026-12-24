@@ -52,6 +52,10 @@ var (
 	// ErrOCRTransient.
 	ErrOCRUnavailable = errors.New("ocr backend unavailable")
 
+	// errOCRCrash: the backend works, but stopped answering during this page even
+	// when no other page ran.
+	errOCRCrash = errors.New("ocr backend crashed on the page")
+
 	// ErrOCRRecursionGuard indicates the CLI OCR harness refused execution
 	// because TREEDB_PDF_OCR_CHILD=1 is already set in the environment.
 	ErrOCRRecursionGuard = errors.New("pdf ocr harness recursion guard: TREEDB_PDF_OCR_CHILD=1 is already set")
@@ -96,6 +100,13 @@ type selfTimedPageOCR interface {
 	managesOwnTimeout() bool
 }
 
+// checkedPageOCR is implemented by backends that a page can crash. CheckBackend
+// starts the backend if necessary and returns nil if it can read a page at all;
+// cause is the error that raised the question.
+type checkedPageOCR interface {
+	CheckBackend(ctx context.Context, cause error) error
+}
+
 // ExtractOptions bounds PDF extraction cost and configures optional OCR.
 type ExtractOptions struct {
 	MaxPages          int
@@ -106,6 +117,10 @@ type ExtractOptions struct {
 	OCRMaxPages       int
 	OCRTimeout        time.Duration
 	OCRCmd            string
+	// OCRAttempt counts the earlier attempts at this document. Each starts at
+	// another page, so that the same bad pages do not always come first and end
+	// the document before the others were tried.
+	OCRAttempt int
 }
 
 // EffectiveMaxPages returns a positive page cap.
@@ -189,12 +204,22 @@ func FormatExtractorVersionWithOCR(baseVersion, ocrMode string, ocr PageOCR) str
 
 // ExtractedDoc is the normalized document representation emitted by a PDFExtractor.
 type ExtractedDoc struct {
-	Title             string          `json:"title,omitempty"`
-	Author            string          `json:"author,omitempty"`
-	PageCount         int             `json:"page_count"`
-	ExtractorVersion  string          `json:"extractor_version,omitempty"`
-	ExtractionQuality string          `json:"extraction_quality,omitempty"`
-	ComplexPageCount  int             `json:"complex_page_count,omitempty"`
+	Title             string `json:"title,omitempty"`
+	Author            string `json:"author,omitempty"`
+	PageCount         int    `json:"page_count"`
+	ExtractorVersion  string `json:"extractor_version,omitempty"`
+	ExtractionQuality string `json:"extraction_quality,omitempty"`
+	ComplexPageCount  int    `json:"complex_page_count,omitempty"`
+	// OCRReadPages counts pages read by OCR. OCRFailedPages counts pages that
+	// needed OCR and could not be read; they keep their own extracted
+	// text. OCRRetryablePages counts those that may work later, OCRUnavailable
+	// says that the backend was down for at least one, and OCRError holds the
+	// first cause.
+	OCRReadPages      int             `json:"ocr_read_pages,omitempty"`
+	OCRFailedPages    int             `json:"ocr_failed_pages,omitempty"`
+	OCRRetryablePages int             `json:"ocr_retryable_pages,omitempty"`
+	OCRUnavailable    bool            `json:"ocr_unavailable,omitempty"`
+	OCRError          string          `json:"ocr_error,omitempty"`
 	Pages             []ExtractedPage `json:"pages,omitempty"`
 	Outline           []OutlineNode   `json:"outline,omitempty"`
 	Truncated         bool            `json:"truncated,omitempty"`
@@ -208,6 +233,7 @@ type ExtractedPage struct {
 	Complex          bool   `json:"complex,omitempty"`
 	ComplexityReason string `json:"complexity_reason,omitempty"`
 	OCRUsed          bool   `json:"ocr_used,omitempty"`
+	OCRFailed        bool   `json:"ocr_failed,omitempty"`
 	BBoxes           []BBox `json:"bboxes,omitempty"`
 }
 

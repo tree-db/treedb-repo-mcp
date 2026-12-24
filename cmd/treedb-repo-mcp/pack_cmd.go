@@ -95,6 +95,9 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 		}
 
 		repoStats, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{Logf: logf})
+		if err == nil {
+			err = repoStats.IncompleteError()
+		}
 		if err != nil {
 			_ = st.Close()
 			return fmt.Errorf("sync repo: %w", err)
@@ -201,6 +204,10 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 
 		st, err := store.Open(cfg, !*doCheckpoint)
 		if err != nil {
+			return err
+		}
+		if err := ingest.IncompletePDFs(st); err != nil {
+			_ = st.Close()
 			return err
 		}
 		if *doCheckpoint {
