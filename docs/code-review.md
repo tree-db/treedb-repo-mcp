@@ -78,7 +78,7 @@ For clients with bounded tool-output windows (such as Pi’s 20 KiB window), `re
 | `evidence` | Ranked caller/wrapper relations (including **unchanged call sites inside changed files**, `#566`) paired with deduplicated, commit-verified exact source excerpts (`<= 16` coalesced windows per fetch). |
 | `hunks` | Bounded `ExactSource` changed-hunk windows with overlap-trim cursor pagination (`#629`). |
 | `symbols` | Full AST signature and callee deltas for touched symbols. |
-| `callers` / `tests` | Untouched 1–2 hop callers (plus cross-repo fleet callers when sibling repos are mounted) and untouched test files / uncovered branch targets. |
+| `callers` / `tests` | Untouched 1–2 hop same-repo callers and untouched test files / uncovered branch targets. *(For cross-repo `fleet_impact` callers across mounted sibling repos, call `review_context` with the same `base_ref`/`ref` and no `view` in multi-repo mode; `include_fleet_impact` defaults to `true`.)* |
 | `memories` | Full code-linked `agent_memories` entries and drift warnings. |
 
 Use `--profile=review` (or HTTP `?profile=review` / `X-TreeDB-Profile: review`) to expose a compact `<8.5 KB` single-repo (`<9 KB` multi-repo) read-only surface of **10 tools** (`review_context`, `find_symbol`, `code_graph`, `search_code`, `phrase_search`, `get_file_context`, `batch_query`, `memory_pack`, `search_github`, `get_github_thread`, plus `list_repos` in multi-repo mode — 11 tools). Isolated Pi cost evaluations (`#556`) optionally narrow `--tools` further to the 6 core code/review tools.
