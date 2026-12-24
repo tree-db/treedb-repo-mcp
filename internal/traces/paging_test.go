@@ -121,13 +121,6 @@ func testOlderPages(t *testing.T, opts TraceStoreOptions) {
 		}
 	}
 	run("scan")
-	ts.StartSummaries()
-	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := ts.WaitSummariesReady(wait); err != nil {
-		t.Fatal(err)
-	}
-	run("summaries")
 
 	res, err := ts.ListTraces(ctx, ListTracesQuery{SinceNs: now - int64(24*time.Hour), Limit: MaxTraceLimit})
 	if err != nil || len(res.Traces) != n || res.OlderUntil != "" || res.HasMore {

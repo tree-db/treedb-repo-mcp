@@ -46,7 +46,6 @@ func TestWriteSpans_DerivesSessionRepoAndSupportsFiltersTotalsTimeseries(t *test
 		t.Fatalf("OpenTraceStore: %v", err)
 	}
 	defer ts.Close()
-	ts.StartSummaries()
 
 	base := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
 	t1 := base.Add(5 * time.Minute).UnixNano()

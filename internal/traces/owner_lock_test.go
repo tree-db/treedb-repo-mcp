@@ -6,50 +6,28 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 )
 
-func TestTraceStore_OwnerLockBlocksCompetingOpenAndPreservesMarkers(t *testing.T) {
+func TestTraceStore_OwnerLockBlocksCompetingOpen(t *testing.T) {
 	ctx := context.Background()
-	dir := filepath.Join(t.TempDir(), "traces-nowal")
+	dir := filepath.Join(t.TempDir(), "traces-owner-lock")
 	baseNs := time.Now().UTC().Add(-10 * time.Minute).UnixNano()
-
-	ts, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})
-	if err != nil {
-		t.Fatalf("OpenTraceStore #1: %v", err)
-	}
-	if _, err := ts.WriteSpans(ctx, []SpanRecord{
-		{TraceID: "t1", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: baseNs, DurationMs: 15, InputTokens: 50},
-	}); err != nil {
-		t.Fatalf("WriteSpans: %v", err)
-	}
-	ts.StartSummaries()
-	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := ts.WaitSummariesReady(waitCtx); err != nil {
-		t.Fatalf("WaitSummariesReady: %v", err)
-	}
-	if err := ts.Close(); err != nil {
-		t.Fatalf("Close #1: %v", err)
-	}
 
 	ts1, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})
 	if err != nil {
-		t.Fatalf("OpenTraceStore #2: %v", err)
+		t.Fatalf("OpenTraceStore #1: %v", err)
 	}
 	defer func() {
 		if ts1 != nil {
 			_ = ts1.Close()
 		}
 	}()
-
-	// Seed synthetic clean-close marker while ts1 owns the directory to verify
-	// a competing opener fails before touching it.
-	const sentinel = "sentinel-owner-lock\n"
-	if err := os.WriteFile(filepath.Join(dir, summariesCleanCloseFile), []byte(sentinel), 0o600); err != nil {
-		t.Fatalf("write sentinel %s: %v", summariesCleanCloseFile, err)
+	if _, err := ts1.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "t1", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: baseNs, DurationMs: 15, InputTokens: 50},
+	}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
 	}
 
 	competing, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})
@@ -61,59 +39,26 @@ func TestTraceStore_OwnerLockBlocksCompetingOpenAndPreservesMarkers(t *testing.T
 		t.Fatalf("expected errTraceStoreLocked, got: %v", err)
 	}
 
-	got, err := os.ReadFile(filepath.Join(dir, summariesCleanCloseFile))
-	if err != nil {
-		t.Fatalf("expected sentinel %s to remain intact, read err=%v", summariesCleanCloseFile, err)
-	}
-	if string(got) != sentinel {
-		t.Fatalf("expected sentinel %s=%q, got %q", summariesCleanCloseFile, sentinel, string(got))
-	}
-
-	// Start summaries on ts1 before closing so Windows (where OpenTraceStore #2
-	// rejects the clean marker because directory Sync is unsupported and drops
-	// the collection) rebuilds and persists ready state before Close #2.
-	ts1.StartSummaries()
-	waitCtx1, cancel1 := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel1()
-	if err := ts1.WaitSummariesReady(waitCtx1); err != nil {
-		t.Fatalf("WaitSummariesReady #2: %v", err)
-	}
-
 	if err := ts1.Close(); err != nil {
-		t.Fatalf("Close #2: %v", err)
+		t.Fatalf("Close #1: %v", err)
 	}
 	ts1 = nil
 
-	wantState, err := indexState(dir)
-	if err != nil {
-		t.Fatalf("indexState: %v", err)
-	}
-	got, err = os.ReadFile(filepath.Join(dir, summariesCleanCloseFile))
-	if err != nil {
-		t.Fatalf("expected clean-close marker %s after Close #2, err=%v", summariesCleanCloseFile, err)
-	}
-	if string(got) != wantState {
-		t.Fatalf("expected %s=%q, got %q", summariesCleanCloseFile, wantState, string(got))
-	}
-
 	ts2, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})
 	if err != nil {
-		t.Fatalf("OpenTraceStore #3: %v", err)
+		t.Fatalf("OpenTraceStore #2: %v", err)
 	}
 	defer ts2.Close()
-	t.Run("reuses_clean_marker", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("takeCleanCloseFile requires directory Sync, which is unsupported on Windows")
-		}
-		if !ts2.summaries.keptClean.Load() {
-			t.Fatal("expected clean reopen after Close #2 to keep trace_summaries")
-		}
-	})
+
+	got, ok, err := ts2.GetSpan(ctx, "t1", "s1")
+	if err != nil || !ok || got.InputTokens != 50 {
+		t.Fatalf("GetSpan after reopen: ok=%v got=%+v err=%v", ok, got, err)
+	}
 }
 
-func TestTraceStore_CloseHoldsOwnerLockThroughMarkerPublication(t *testing.T) {
+func TestTraceStore_CloseHoldsOwnerLockThroughBackendClose(t *testing.T) {
 	ctx := context.Background()
-	dir := filepath.Join(t.TempDir(), "traces-nowal-close-race")
+	dir := filepath.Join(t.TempDir(), "traces-close-lock")
 	baseNs := time.Now().UTC().Add(-10 * time.Minute).UnixNano()
 
 	ts, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})
@@ -124,12 +69,6 @@ func TestTraceStore_CloseHoldsOwnerLockThroughMarkerPublication(t *testing.T) {
 		{TraceID: "t1", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: baseNs, DurationMs: 25, InputTokens: 80},
 	}); err != nil {
 		t.Fatalf("WriteSpans: %v", err)
-	}
-	ts.StartSummaries()
-	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := ts.WaitSummariesReady(waitCtx); err != nil {
-		t.Fatalf("WaitSummariesReady: %v", err)
 	}
 
 	paused := make(chan struct{})
@@ -151,13 +90,13 @@ func TestTraceStore_CloseHoldsOwnerLockThroughMarkerPublication(t *testing.T) {
 		t.Fatal("timed out waiting for Close to reach closeAfterBackendHook")
 	}
 
-	// Backend close has completed, but clean-close markers have not been written yet.
-	// The per-directory ownership lock must still reject any competing opener.
+	// Backend close has completed, but Close has not returned yet. The
+	// per-directory ownership lock must still reject any competing opener.
 	unlock, lockErr := tryLockTraceStoreDir(dir)
 	if lockErr == nil {
 		unlock()
 		close(release)
-		t.Fatal("expected ownership lock to remain held after backend close until markers are published")
+		t.Fatal("expected ownership lock to remain held until Close finishes")
 	}
 	if !errors.Is(lockErr, errTraceStoreLocked) {
 		close(release)
@@ -168,17 +107,11 @@ func TestTraceStore_CloseHoldsOwnerLockThroughMarkerPublication(t *testing.T) {
 	if openErr == nil {
 		_ = competing.Close()
 		close(release)
-		t.Fatal("expected competing OpenTraceStore to fail while Close is between backend close and marker publication")
+		t.Fatal("expected competing OpenTraceStore to fail while Close is still in progress")
 	}
 	if !errors.Is(openErr, errTraceStoreLocked) {
 		close(release)
 		t.Fatalf("expected errTraceStoreLocked from competing OpenTraceStore, got: %v", openErr)
-	}
-
-	// Marker must not exist yet because Close paused before publishing it.
-	if _, err := os.Stat(filepath.Join(dir, summariesCleanCloseFile)); !errors.Is(err, os.ErrNotExist) {
-		close(release)
-		t.Fatalf("expected %s not yet published while Close is paused, stat err=%v", summariesCleanCloseFile, err)
 	}
 
 	close(release)
@@ -191,31 +124,11 @@ func TestTraceStore_CloseHoldsOwnerLockThroughMarkerPublication(t *testing.T) {
 		t.Fatal("timed out waiting for Close to complete")
 	}
 
-	wantState, err := indexState(dir)
-	if err != nil {
-		t.Fatalf("indexState: %v", err)
-	}
-	got, err := os.ReadFile(filepath.Join(dir, summariesCleanCloseFile))
-	if err != nil {
-		t.Fatalf("expected %s after Close returned, err=%v", summariesCleanCloseFile, err)
-	}
-	if string(got) != wantState {
-		t.Fatalf("expected %s=%q, got %q", summariesCleanCloseFile, wantState, string(got))
-	}
-
 	ts2, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})
 	if err != nil {
 		t.Fatalf("OpenTraceStore #2: %v", err)
 	}
 	defer ts2.Close()
-	t.Run("reuses_clean_marker", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("takeCleanCloseFile requires directory Sync, which is unsupported on Windows")
-		}
-		if !ts2.summaries.keptClean.Load() {
-			t.Fatal("expected reopen after serialized close to keep trace_summaries")
-		}
-	})
 }
 
 func TestTraceStore_OwnerLockReleasedOnOpenFailure(t *testing.T) {

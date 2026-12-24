@@ -3295,9 +3295,6 @@ func (h *Handler) handleListTraces(w http.ResponseWriter, r *http.Request) {
 				body["older_after"] = res.OlderAfter
 			}
 		}
-		if res.SummariesRead > 0 {
-			body["summaries_read"] = res.SummariesRead
-		}
 		if res.ExecutionPath != "" {
 			body["execution_path"] = res.ExecutionPath
 		}

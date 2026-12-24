@@ -1264,7 +1264,6 @@ func TestIssues_RestartWithoutLog(t *testing.T) {
 	if err := ts.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Remove(filepath.Join(dir, summariesCleanCloseFile)) // simulate crash
 
 	ts = openIssuesStore(t, dir, opts)
 	if _, err := ts.Prune(ctx, now); err != nil {
