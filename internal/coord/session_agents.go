@@ -11,12 +11,13 @@ import (
 
 // SessionAgent is what one agent published about itself for a session.
 type SessionAgent struct {
-	AgentID     string
-	Repo        string
-	Lane        string
-	CurrentWork string
-	DisplayName string
-	LastSeenAt  int64
+	AgentID        string
+	Repo           string
+	RegisteredRepo string
+	Lane           string
+	CurrentWork    string
+	DisplayName    string
+	LastSeenAt     int64
 
 	// Set only by SessionPresences.
 	Model  string
@@ -59,7 +60,8 @@ func (s *Service) SessionAgents(sessionIDs []string) map[string][]SessionAgent {
 			want[key] = agents
 		}
 		agents[strings.ToLower(strings.TrimSpace(rec.AgentID))] = SessionAgent{
-			AgentID: rec.AgentID, Repo: rec.Repo, Lane: rec.Lane, CurrentWork: rec.CurrentWork,
+			AgentID: rec.AgentID, Repo: rec.Repo, RegisteredRepo: rec.RegisteredRepo,
+			Lane: rec.Lane, CurrentWork: rec.CurrentWork,
 			DisplayName: rec.DisplayName, LastSeenAt: rec.LastSeenAt,
 		}
 	}
@@ -108,11 +110,13 @@ func (s *Service) SessionAgents(sessionIDs []string) map[string][]SessionAgent {
 	return out
 }
 
-// SessionRepo returns the repo currently registered for sessionID.
-// When multiple agents share a session, an agent matching agentID
-// (case-insensitive) with a non-empty repo is preferred, followed by the most
-// recently seen agent with a non-empty repo. Returns "" for unknown or
-// non-canonical sessions, or when no registered agent has a repo.
+// SessionRepo returns the repo explicitly registered for sessionID (via
+// register_turn or explicit TouchPresence; passive MCP tool touches do not set
+// or overwrite it). When multiple agents share a session, an agent matching
+// agentID (case-insensitive) with a non-empty registered repo is preferred,
+// followed by the most recently seen agent with a non-empty registered repo.
+// Returns "" for unknown or non-canonical sessions, or when no registered agent
+// has a registered repo.
 func (s *Service) SessionRepo(sessionID, agentID string) string {
 	if s == nil || !isCanonicalSessionID(sessionID) {
 		return ""
@@ -125,7 +129,7 @@ func (s *Service) SessionRepo(sessionID, agentID string) string {
 	wantAgent := strings.TrimSpace(agentID)
 	var fallback string
 	for i := range agents {
-		repo := strings.TrimSpace(agents[i].Repo)
+		repo := strings.TrimSpace(agents[i].RegisteredRepo)
 		if repo == "" {
 			continue
 		}

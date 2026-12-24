@@ -257,13 +257,32 @@ func TestMultiDaemon_TraceStoreDerivesSessionRepo(t *testing.T) {
 	}
 
 	now := time.Now().UnixNano()
+	// Cross-repo passive MCP tool call targeting org/b must NOT overwrite
+	// the session's registered org/a repo.
+	coordSvc.TouchPresencePassive(coord.TouchPresenceInput{
+		AgentID:   "worker-daemon-test",
+		SessionID: sess,
+		Repo:      "org/b",
+		LastTool:  "search_code",
+		IncCalls:  true,
+	})
+	// Passive-only session without explicit registration must NOT derive a repo.
+	const passiveSess = "bbbbbbbb-1111-2222-3333-444444444444"
+	coordSvc.TouchPresencePassive(coord.TouchPresenceInput{
+		AgentID:   "passive-only-worker",
+		SessionID: passiveSess,
+		Repo:      "org/b",
+		LastTool:  "search_code",
+		IncCalls:  true,
+	})
 	if _, err := md.TraceStore().WriteSpans(ctx, []traces.SpanRecord{
 		{TraceID: "tr-before-move", SpanID: "s1", SessionID: sess, OpName: "chat", Status: "ok", StartNs: now},
+		{TraceID: "tr-passive-only", SpanID: "s3", SessionID: passiveSess, OpName: "chat", Status: "ok", StartNs: now + 500},
 	}); err != nil {
 		t.Fatalf("WriteSpans before move: %v", err)
 	}
 
-	// Move session to org/b and emit another span with empty Repo.
+	// Move session to org/b via explicit RecordTurn and emit another span with empty Repo.
 	if _, err := coordSvc.RecordTurn(ctx, coord.TurnInput{
 		AgentID:   "worker-daemon-test",
 		SessionID: sess,
@@ -285,6 +304,14 @@ func TestMultiDaemon_TraceStoreDerivesSessionRepo(t *testing.T) {
 	}
 	if sp1.Repo != "org/a" || !sp1.RepoDerived {
 		t.Fatalf("tr-before-move: got Repo=%q RepoDerived=%v, want org/a / true", sp1.Repo, sp1.RepoDerived)
+	}
+
+	spPassive, ok, err := md.TraceStore().GetSpan(ctx, "tr-passive-only", "s3")
+	if err != nil || !ok {
+		t.Fatalf("GetSpan(tr-passive-only): ok=%v err=%v", ok, err)
+	}
+	if spPassive.Repo != "" || spPassive.RepoDerived {
+		t.Fatalf("tr-passive-only: got Repo=%q RepoDerived=%v, want empty / false", spPassive.Repo, spPassive.RepoDerived)
 	}
 
 	sp2, ok, err := md.TraceStore().GetSpan(ctx, "tr-after-move", "s2")

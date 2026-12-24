@@ -77,4 +77,44 @@ func TestService_SessionRepo(t *testing.T) {
 	if got := svc.SessionRepo(sess, "worker-2"); got != "org/repo-c" {
 		t.Fatalf("matching worker-2: got %q, want org/repo-c", got)
 	}
+
+	// Cross-repo passive MCP tool call must NOT overwrite the registered repo.
+	svc.TouchPresencePassive(TouchPresenceInput{
+		AgentID:   "worker-1",
+		SessionID: sess,
+		Repo:      "org/other-cross-repo",
+		LastTool:  "search_code",
+		IncCalls:  true,
+	})
+	if got := svc.SessionRepo(sess, "worker-1"); got != "org/repo-b" {
+		t.Fatalf("after passive cross-repo call: got %q, want org/repo-b", got)
+	}
+
+	// Passive-only session without explicit registration must NOT derive a repo.
+	const passiveSess = "22222222-aaaa-bbbb-cccc-000000000022"
+	svc.TouchPresencePassive(TouchPresenceInput{
+		AgentID:   "passive-only-agent",
+		SessionID: passiveSess,
+		Repo:      "org/passive-only",
+		LastTool:  "search_code",
+		IncCalls:  true,
+	})
+	if got := svc.SessionRepo(passiveSess, "passive-only-agent"); got != "" {
+		t.Fatalf("passive-only session: got %q, want empty", got)
+	}
+
+	// Explicit RecordTurn sets RegisteredRepo even though it updates presence passively.
+	const turnSess = "33333333-aaaa-bbbb-cccc-000000000033"
+	if _, err := svc.RecordTurn(ctx, TurnInput{
+		AgentID:   "turn-worker",
+		SessionID: turnSess,
+		Repo:      "org/turn-repo",
+		Status:    "working",
+		Summary:   "registered via RecordTurn",
+	}); err != nil {
+		t.Fatalf("RecordTurn: %v", err)
+	}
+	if got := svc.SessionRepo(turnSess, "turn-worker"); got != "org/turn-repo" {
+		t.Fatalf("after RecordTurn: got %q, want org/turn-repo", got)
+	}
 }

@@ -50,6 +50,7 @@ type AgentPresenceRecord struct {
 	Model               string         `json:"model,omitempty"`
 	Repo                string         `json:"repo,omitempty"`
 	RepoLower           string         `json:"repo_lower,omitempty"`
+	RegisteredRepo      string         `json:"registered_repo,omitempty"`
 	Branch              string         `json:"branch,omitempty"`
 	TaskRef             string         `json:"task_ref,omitempty"`
 	Status              string         `json:"status"` // online | working | idle | blocked | done | offline
@@ -2281,6 +2282,7 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	}
 
 	prevRepo := rec.RepoLower
+	prevRegisteredRepo := rec.RegisteredRepo
 	prevStatus := rec.Status
 	prevSession := rec.SessionID
 	prevTask := rec.TaskRef
@@ -2318,13 +2320,22 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	if v := trimRunes(in.Model, 80); v != "" {
 		rec.Model = v
 	}
+	explicitReg := forcePersist || in.IncTurns
 	if v := trimRunes(s.canonicalizeRepo(in.Repo), 160); v != "" {
 		rec.Repo = v
 		rec.RepoLower = strings.ToLower(v)
+		if explicitReg {
+			rec.RegisteredRepo = v
+		}
 	} else if rec.Repo != "" {
 		if canon := trimRunes(s.canonicalizeRepo(rec.Repo), 160); canon != "" {
 			rec.Repo = canon
 			rec.RepoLower = strings.ToLower(canon)
+		}
+	}
+	if rec.RegisteredRepo != "" {
+		if canon := trimRunes(s.canonicalizeRepo(rec.RegisteredRepo), 160); canon != "" {
+			rec.RegisteredRepo = canon
 		}
 	}
 	if v := trimRunes(in.Branch, 160); v != "" {
@@ -2463,6 +2474,7 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 
 	metaChanged := !hasCached ||
 		rec.RepoLower != prevRepo ||
+		rec.RegisteredRepo != prevRegisteredRepo ||
 		rec.Status != prevStatus ||
 		rec.SessionID != prevSession ||
 		rec.TaskRef != prevTask ||

@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,18 +20,27 @@ func TestWriteSpans_DerivesSessionRepoAndSupportsFiltersTotalsTimeseries(t *test
 	dir := filepath.Join(t.TempDir(), "traces-db")
 
 	var mu sync.RWMutex
-	sessionRepos := map[string]string{
-		"sess-a": "org/repo-a",
-		"sess-b": "org/repo-b",
+	sessionRepos := map[string][]SessionRepoCandidate{
+		"sess-a": {{AgentID: "agent-a", Repo: "org/repo-a"}},
+		"sess-b": {{AgentID: "agent-b", Repo: "org/repo-b"}},
 	}
-	lookup := func(sessionID, _ string) string {
+	var lookupCalls atomic.Int64
+	lookup := func(sessionIDs []string) map[string][]SessionRepoCandidate {
+		lookupCalls.Add(1)
 		mu.RLock()
 		defer mu.RUnlock()
-		return sessionRepos[sessionID]
+		out := make(map[string][]SessionRepoCandidate, len(sessionIDs))
+		for _, id := range sessionIDs {
+			k := strings.ToLower(strings.TrimSpace(id))
+			if cands := sessionRepos[k]; len(cands) > 0 {
+				out[k] = append([]SessionRepoCandidate(nil), cands...)
+			}
+		}
+		return out
 	}
 
 	ts, err := OpenTraceStore(dir, TraceStoreOptions{
-		LookupSessionRepo: lookup,
+		LookupSessionRepos: lookup,
 	})
 	if err != nil {
 		t.Fatalf("OpenTraceStore: %v", err)
@@ -73,10 +84,14 @@ func TestWriteSpans_DerivesSessionRepoAndSupportsFiltersTotalsTimeseries(t *test
 	}); err != nil {
 		t.Fatalf("WriteSpans initial: %v", err)
 	}
+	// Multi-session batch must resolve all distinct eligible sessions in ONE batched lookup call.
+	if got := lookupCalls.Load(); got != 1 {
+		t.Fatalf("initial batch lookup calls = %d, want 1", got)
+	}
 
 	// 3. After sess-a moves to org/repo-c, new spans get org/repo-c while old spans keep org/repo-a.
 	mu.Lock()
-	sessionRepos["sess-a"] = "org/repo-c"
+	sessionRepos["sess-a"] = []SessionRepoCandidate{{AgentID: "agent-a", Repo: "org/repo-c"}}
 	mu.Unlock()
 
 	if _, err := ts.WriteSpans(ctx, []SpanRecord{
@@ -227,8 +242,9 @@ func TestWriteSpans_NoDerivationForTenantACLOREngineRLS(t *testing.T) {
 	// 1. Non-RLS store: spans carrying TenantID or ACLGroups must NOT derive repo
 	// from un-tenanted coordination records.
 	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-scoped"), TraceStoreOptions{
-		LookupSessionRepo: func(sessionID, _ string) string {
-			return "org/global-coord-repo"
+		LookupSessionRepos: func(sessionIDs []string) map[string][]SessionRepoCandidate {
+			t.Errorf("LookupSessionRepos should not be called for tenant/ACL-scoped spans: %v", sessionIDs)
+			return nil
 		},
 	})
 	if err != nil {
@@ -258,8 +274,9 @@ func TestWriteSpans_NoDerivationForTenantACLOREngineRLS(t *testing.T) {
 	// tenant-a principal never sees tenant-b spans.
 	rlsStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-rls"), TraceStoreOptions{
 		EnableEngineRLS: true,
-		LookupSessionRepo: func(sessionID, _ string) string {
-			return "org/global-coord-repo"
+		LookupSessionRepos: func(sessionIDs []string) map[string][]SessionRepoCandidate {
+			t.Errorf("LookupSessionRepos should not be called on engine-RLS store: %v", sessionIDs)
+			return nil
 		},
 	})
 	if err != nil {
@@ -299,11 +316,14 @@ func TestWriteSpans_NoDerivationForTenantACLOREngineRLS(t *testing.T) {
 func TestOTLPHandler_DerivesSessionRepoOnIngest(t *testing.T) {
 	ctx := context.Background()
 	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-otlp"), TraceStoreOptions{
-		LookupSessionRepo: func(sessionID, _ string) string {
-			if sessionID == "sess-otlp-1" {
-				return "org/from-session"
+		LookupSessionRepos: func(sessionIDs []string) map[string][]SessionRepoCandidate {
+			out := make(map[string][]SessionRepoCandidate, len(sessionIDs))
+			for _, id := range sessionIDs {
+				if strings.EqualFold(strings.TrimSpace(id), "sess-otlp-1") {
+					out["sess-otlp-1"] = []SessionRepoCandidate{{AgentID: "otlp-worker", Repo: "org/from-session"}}
+				}
 			}
-			return ""
+			return out
 		},
 	})
 	if err != nil {

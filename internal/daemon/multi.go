@@ -727,23 +727,42 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 			}
 		}
 		if tracesDir != "" {
-			var lookupSessionRepo func(sessionID, agentID string) string
+			var lookupSessionRepos traces.SessionRepoBatchLookup
 			if md.control != nil {
-				lookupSessionRepo = func(sessionID, agentID string) string {
+				lookupSessionRepos = func(sessionIDs []string) map[string][]traces.SessionRepoCandidate {
 					svc := md.control.Coord()
 					if svc == nil {
-						return ""
+						return nil
 					}
-					return svc.SessionRepo(sessionID, agentID)
+					bySession := svc.SessionAgents(sessionIDs)
+					if len(bySession) == 0 {
+						return nil
+					}
+					out := make(map[string][]traces.SessionRepoCandidate, len(bySession))
+					for sessKey, agents := range bySession {
+						var cands []traces.SessionRepoCandidate
+						for i := range agents {
+							if repo := strings.TrimSpace(agents[i].RegisteredRepo); repo != "" {
+								cands = append(cands, traces.SessionRepoCandidate{
+									AgentID: agents[i].AgentID,
+									Repo:    repo,
+								})
+							}
+						}
+						if len(cands) > 0 {
+							out[sessKey] = cands
+						}
+					}
+					return out
 				}
 			}
 			ts, err := traces.OpenTraceStore(tracesDir, traces.TraceStoreOptions{
-				RawPayloadTTL:     otlpCfg.TracesRawTTL,
-				MetadataTTL:       otlpCfg.TracesMetaTTL,
-				EncryptionKeyRing: otlpCfg.TracesEncryptionKeyRing,
-				EnableEngineRLS:   otlpCfg.TracesEngineRLS,
-				EnableBM25:        true,
-				LookupSessionRepo: lookupSessionRepo,
+				RawPayloadTTL:      otlpCfg.TracesRawTTL,
+				MetadataTTL:        otlpCfg.TracesMetaTTL,
+				EncryptionKeyRing:  otlpCfg.TracesEncryptionKeyRing,
+				EnableEngineRLS:    otlpCfg.TracesEngineRLS,
+				EnableBM25:         true,
+				LookupSessionRepos: lookupSessionRepos,
 				NotifyError: func(err error) {
 					md.logf("[traces-db] treedb background error: %v", err)
 				},
