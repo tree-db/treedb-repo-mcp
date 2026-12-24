@@ -109,3 +109,26 @@ class Authorization(unittest.TestCase):
                     [fixed, dict(create, enforcement="evaluate")]):
             with self.assertRaises(ValueError):
                 sync.protected(bad, 10)
+
+    def test_verifier_accepts_transition_contract_digests_and_rejects_unreviewed(self):
+        import tempfile
+        from pathlib import Path
+        sample = b"def parse_json(b):\n    return {'ok': True}\n"
+        sample_digest = sync.sha256(sample)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Both current and previous reviewed transition digests are accepted.
+            for patch_attr in ("CONTRACT", "LEGACY_CONTRACTS"):
+                val = sample_digest if patch_attr == "CONTRACT" else frozenset({sample_digest})
+                with patch.object(sync, patch_attr, val), \
+                        patch.object(sync, "command", side_effect=[sample, b'{"schema_version":1}']):
+                    mod, pol, _ = sync.verifier(A, root)
+                    self.assertEqual(pol, {"ok": True})
+                    self.assertTrue(hasattr(mod, "parse_json"))
+            # Unreviewed digests are rejected before writing or executing contract.py.
+            unreviewed = root / "unreviewed"
+            unreviewed.mkdir()
+            with patch.object(sync, "command", return_value=b"raise RuntimeError('should not execute')\n"):
+                with self.assertRaisesRegex(ValueError, "review and repin upstream contract"):
+                    sync.verifier(A, unreviewed)
+                self.assertFalse((unreviewed / "contract.py").exists())
