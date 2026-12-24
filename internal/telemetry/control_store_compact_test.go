@@ -793,7 +793,10 @@ func TestControlStore_CompactIfNeeded_SettlesRetiringFallbackLeafGeneration(t *t
 	opts.BackgroundCheckpointIdleDuration = -1
 	opts.BackgroundIndexVacuumInterval = -1
 	opts.DisableBackgroundPrune = true
-	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+	// Enable generational leaf-segment target sizing (with the background loop
+	// disabled below) so the 8 KiB LeafSegmentTargetBytes rotates lane 0 into
+	// sealed generations even when per-worker leaf-log lanes are byte-gated.
+	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationHotWarmCold
 	// Exercise parallel leaf writers even on single-CPU runners where
 	// automatic worker selection leaves just one writable generation.
 	if prev := runtime.GOMAXPROCS(0); prev < 2 {

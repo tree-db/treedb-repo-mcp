@@ -3,6 +3,7 @@ package doccodec_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	treedb "treedb.dev"
@@ -393,6 +394,26 @@ func TestUpdateBatchJSONContext_RLSAtomicBatch(t *testing.T) {
 			var obj map[string]any
 			if err := json.Unmarshal(rawB1, &obj); err != nil || obj["v"] != "1" {
 				t.Fatalf("hidden tenant-b row mutated: %q err=%v", string(rawB1), err)
+			}
+
+			// Canceled contexts must fail without mutating rows on both RLS-bypass
+			// and non-RLS paths.
+			canceledBypass, cancelBypass := context.WithCancel(ctxBypass)
+			cancelBypass()
+			if err := doccodec.UpdateBatchJSONContext(canceledBypass, col,
+				[][]byte{[]byte("a1")},
+				[][]byte{[]byte(`{"id":"a1","tenant_id":"tenant-a","v":"canceled"}`)},
+			); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled on RLS bypass path, got %v", err)
+			}
+			col.SetRLSPolicy(collections.RLSPolicy{})
+			canceledNoRLS, cancelNoRLS := context.WithCancel(context.Background())
+			cancelNoRLS()
+			if err := doccodec.UpdateBatchJSONContext(canceledNoRLS, col,
+				[][]byte{[]byte("a1")},
+				[][]byte{[]byte(`{"id":"a1","tenant_id":"tenant-a","v":"canceled-norls"}`)},
+			); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled on non-RLS path, got %v", err)
 			}
 		})
 	}

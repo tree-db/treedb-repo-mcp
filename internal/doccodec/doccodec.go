@@ -309,6 +309,11 @@ func buildUpdateBatchItems(ctx context.Context, col *collections.Collection, ids
 		items[i] = collections.UpdateBatchItem{
 			DocumentID: ids[i],
 			Update: func([]byte) ([]byte, bool, error) {
+				if ctx != nil {
+					if err := ctx.Err(); err != nil {
+						return nil, false, err
+					}
+				}
 				return replacement, true, nil
 			},
 		}
@@ -344,15 +349,15 @@ func UpdateBatchJSONContext(ctx context.Context, col *collections.Collection, id
 			return err
 		}
 	}
-	if !col.RLSEnabled() {
-		_, err := UpdateBatchJSON(col, ids, rawJSONDocs)
-		return err
-	}
 	if len(ids) != len(rawJSONDocs) {
 		return fmt.Errorf("doccodec: UpdateBatchJSONContext id/doc count mismatch (%d vs %d)", len(ids), len(rawJSONDocs))
 	}
 	items, err := buildUpdateBatchItems(ctx, col, ids, rawJSONDocs)
 	if err != nil {
+		return err
+	}
+	if !col.RLSEnabled() {
+		_, err = col.UpdateBatch(items)
 		return err
 	}
 	_, err = col.UpdateBatchContext(ctx, items)
