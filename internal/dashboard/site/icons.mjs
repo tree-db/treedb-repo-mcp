@@ -1,4 +1,4 @@
-// Generated from TreeDB.ai src/studio/agents/Icon.astro by scripts/sync-agent-site.mjs.
+// Canonical SVG icon path map shared across TreeDB.ai (Astro) and downstream consumers.
 export const ICON_PATHS = {
   sun: "M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
   moon: "M20.8 13A9 9 0 0 1 11 3.2 9 9 0 1 0 20.8 13Z",
