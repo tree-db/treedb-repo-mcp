@@ -117,6 +117,10 @@ type ExtractOptions struct {
 	OCRMaxPages       int
 	OCRTimeout        time.Duration
 	OCRCmd            string
+	// OCRAttempt counts the earlier attempts at this document. Each starts at
+	// another page, so that the same bad pages do not always come first and end
+	// the document before the others were tried.
+	OCRAttempt int
 }
 
 // EffectiveMaxPages returns a positive page cap.

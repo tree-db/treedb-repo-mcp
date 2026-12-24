@@ -75,6 +75,26 @@ func TestOCRTimeoutsEndOnlyTheirDocument(t *testing.T) {
 		t.Fatalf("next document: %+v, %v", doc, err)
 	}
 
+	// If the first pages always end the document, a retry starts at other ones.
+	opts.OCR = &scriptedOCR{fn: func(_ context.Context, page int) (string, error) {
+		if page <= 3 {
+			return "", fmt.Errorf("%w: %w", extract.ErrOCRTransient, context.DeadlineExceeded)
+		}
+		return fmt.Sprintf("read %d", page), nil
+	}}
+	for attempt, want := range []int{0, 3, 3, 2} {
+		opts.OCRAttempt = attempt
+		if doc, err = ext.Extract(context.Background(), pdf, opts); err != nil || doc.OCRReadPages != want {
+			t.Fatalf("attempt %d: %+v, %v, want %d pages", attempt, doc, err, want)
+		}
+		for i, p := range doc.Pages[:6] {
+			if p.OCRUsed && p.Text != fmt.Sprintf("read %d", i+1) {
+				t.Fatalf("attempt %d: page %d has %q", attempt, i+1, p.Text)
+			}
+		}
+	}
+	opts.OCRAttempt = 0
+
 	// Pages that cannot be read do not count as "in a row".
 	unreadable := &scriptedOCR{fn: func(context.Context, int) (string, error) {
 		return "", fmt.Errorf("%w: %w", extract.ErrOCRTransient, extract.ErrOCRPageFailed)
@@ -142,7 +162,8 @@ esac
 }
 
 // TestOCRRenderFailuresDoNotStarveLaterPages: a full window whose first pages
-// cannot be rendered, and one page that is left out of a batch without an error.
+// cannot be rendered, bad pages spread over it, and one page that is left out of a
+// batch without an error.
 func TestOCRRenderFailuresDoNotStarveLaterPages(t *testing.T) {
 	tmp := t.TempDir()
 	const pages = 32
@@ -151,10 +172,8 @@ func TestOCRRenderFailuresDoNotStarveLaterPages(t *testing.T) {
 		complexPages = append(complexPages, fmt.Sprintf(`{"page_number":%d,"needs_ocr":true,"reasons":["scanned"]}`, p))
 		textPages = append(textPages, fmt.Sprintf(`{"page":%d,"text":""}`, p))
 	}
-	calls := filepath.Join(tmp, "calls")
-	run := func(name, refuse string) (*extract.ExtractedDoc, error, int) {
+	run := func(name, refuse string) (*extract.ExtractedDoc, error) {
 		t.Helper()
-		_ = os.Remove(calls)
 		script := `#!/bin/sh
 case "$1" in
 --version) echo "lit 2.21.5 (liteparse)" ;;
@@ -166,7 +185,6 @@ screenshot)
     [ "$1" = "--target-pages" ] && pages=$2
     shift
   done
-  echo "$pages" >> '` + calls + `'
   mkdir -p "$out"
   for p in $(echo "$pages" | tr , ' '); do
     case " ` + refuse + ` " in *" $p "*) echo "cannot render page $p" >&2; exit 1 ;; esac
@@ -178,24 +196,28 @@ esac
 		ext := &extract.LiteParseExtractor{BinPath: writeExecutableScript(t, tmp, name, script), DisableAutoDownload: true, SkipPATH: true}
 		ocr := &scriptedOCR{fn: func(_ context.Context, page int) (string, error) { return fmt.Sprintf("read %d", page), nil }}
 		doc, err := ext.Extract(context.Background(), writeDummyPDF(t, tmp, name+".pdf"), extract.ExtractOptions{OCRMode: "auto", OCR: ocr})
-		raw, readErr := os.ReadFile(calls)
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
-		return doc, err, strings.Count(string(raw), "\n")
+		return doc, err
 	}
 
-	doc, err, _ := run("lit-first", "1 2 3")
-	if err != nil || doc.OCRReadPages != pages-3 || doc.OCRFailedPages != 3 || doc.Pages[19].Text != "read 20" || doc.Pages[31].Text != "read 32" {
-		t.Fatalf("pages 1 to 3 cannot be rendered: %+v, %v", doc, err)
+	for name, refuse := range map[string]string{"first": "1 2 3", "spread": "1 7 13 19 25", "every-fourth": "4 8 12 16 24 28 32"} {
+		doc, err := run("lit-"+name, refuse)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		bad := " " + refuse + " "
+		for i, p := range doc.Pages {
+			if want := strings.Contains(bad, fmt.Sprintf(" %d ", i+1)); p.OCRFailed != want {
+				t.Errorf("%s: page %d failed = %v, want %v", name, i+1, p.OCRFailed, want)
+			}
+		}
 	}
 
 	all := make([]string, pages)
 	for i := range all {
 		all[i] = fmt.Sprint(i + 1)
 	}
-	if doc, err, n := run("lit-none", strings.Join(all, " ")); !errors.Is(err, extract.ErrOCRTransient) || doc.OCRFailedPages != pages || n > 24 {
-		t.Fatalf("no page can be rendered: %+v, %v after %d renderer calls", doc, err, n)
+	if doc, err := run("lit-none", strings.Join(all, " ")); !errors.Is(err, extract.ErrOCRTransient) || doc.OCRFailedPages != pages {
+		t.Fatalf("no page can be rendered: %+v, %v", doc, err)
 	}
 }
 

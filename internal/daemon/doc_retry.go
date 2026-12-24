@@ -26,7 +26,7 @@ func (d *Daemon) noteFullSync(stats ingest.RepoSyncStats, err error) {
 	now := d.now()
 	d.docRetryMu.Lock()
 	switch {
-	case err != nil:
+	case err != nil && stats.NextRetryAt <= 0:
 		if !d.docRetryAt.IsZero() {
 			d.docRetryAt = now.Add(docRetryAgain)
 		}

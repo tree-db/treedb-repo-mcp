@@ -98,6 +98,8 @@ type RepoSyncStats struct {
 	FilesDeferred  int   `json:"files_deferred,omitempty"`
 	OCRPagesFailed int   `json:"ocr_pages_failed,omitempty"`
 	NextRetryAt    int64 `json:"next_retry_at,omitempty"`
+
+	oldTextDocs []string // for SyncStateRecord.OldTextDocs, in no order
 }
 
 // RepoSyncOptions configures repo ingestion logging, document extraction, and batching.
@@ -274,6 +276,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		SourceKind:             cfg.ResolvedSourceKind(),
 		HeadSHA:                stats.HeadSHA,
 		WorkingTreeClean:       workingTreeClean,
+		OldTextDocs:            slices.Sorted(slices.Values(stats.oldTextDocs)),
 		CaptionAnchorsCount:    captionAnchorsCount,
 		CaptionAnchorsCountSet: true,
 		FilesIndexed:           totalIndexed,
@@ -555,6 +558,10 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		prev.RepoDir = cfg.RepoDir
 		prev.SourceKind = cfg.ResolvedSourceKind()
 		prev.HeadSHA = stats.HeadSHA
+		// Only removals: a file that is newly unreadable here differs from HEAD.
+		prev.OldTextDocs = slices.DeleteFunc(slices.Clone(prev.OldTextDocs), func(p string) bool {
+			return slices.Contains(toDelete, p) || (slices.Contains(toIndex, p) && !slices.Contains(stats.oldTextDocs, p))
+		})
 		if stats.HeadSHA != "" {
 			// Incremental path-only sync preserves clean status only if the prior
 			// sync was clean (and not invalidated) at the exact same HEAD, the
@@ -1452,6 +1459,7 @@ func syncFileList(
 		outline                *pendingOutline
 		meta                   RepoFileMeta
 		deferred               bool   // present content not indexed; the stored one stays
+		oldText                bool   // the stored text belongs to other content
 		pagesFailed            int    // pages OCR could not read in this sync
 		note                   string // why, for the log
 		err                    error
@@ -1466,8 +1474,9 @@ func syncFileList(
 			return processedRepoFile{norm: norm, skipped: true, markStale: true}
 		}
 		if err != nil {
-			gone := os.IsNotExist(err)
-			return processedRepoFile{norm: norm, markStale: gone, deferred: !gone && prevMetaSnap[norm].RetryDeferred}
+			gone, prev := os.IsNotExist(err), prevMetaSnap[norm]
+			waiting := !gone && prev.RetryDeferred
+			return processedRepoFile{norm: norm, markStale: gone, deferred: waiting, oldText: waiting && prev.ChunkCount > 0}
 		}
 		if len(raw) == 0 {
 			return processedRepoFile{norm: norm, skipped: true, markStale: true}
@@ -1494,8 +1503,9 @@ func syncFileList(
 		docCitationsMatch := !hasDocEdges || isSkippedQuality || prev.DocCitationsVersion == DocCitationsVersion
 		citationsBackfillOnly := false
 		retryKey := pdfRetryKey(shaHex, wantExtractorVersion, wantExtractCfg, cfg.EffectivePDFOCRTimeout())
+		oldText := hadPrev && prev.ChunkCount > 0 && prev.SHA256 != shaHex
 		if hadPrev && prev.RetryDeferred && pdfRetryWaiting(prev, retryKey, now()) {
-			return processedRepoFile{norm: norm, deferred: true}
+			return processedRepoFile{norm: norm, deferred: true, oldText: oldText}
 		}
 		// A better text from other settings stays until the retry is due.
 		keptUntilRetry := prev.RetryAt > 0 && pdfRetryWaiting(prev, retryKey, now())
@@ -1536,6 +1546,9 @@ func syncFileList(
 			OCRMaxPages:       cfg.EffectivePDFOCRMaxPages(),
 			OCRTimeout:        cfg.EffectivePDFOCRTimeout(),
 			OCRCmd:            cfg.EffectivePDFOCRCmd(),
+		}
+		if prev.RetryKey == retryKey {
+			extOpts.OCRAttempt = prev.RetryAttempts
 		}
 		doc, extErr := extract.SafeExtract(pipeCtx, pdfExtractor, snapPath, extOpts)
 		if pipeCtx.Err() != nil {
@@ -1632,7 +1645,7 @@ func syncFileList(
 					res.meta.RetryAt = now().Add(pdfRetryWaits[len(pdfRetryWaits)-1]).Unix()
 				}
 			case pdfDefer:
-				res.deferred = true
+				res.deferred, res.oldText = true, oldText
 				// A PDF has no symbols or calls. Without this it would count as not
 				// yet analysed, and the call graph would not be used.
 				if hasSymbols {
@@ -1674,8 +1687,16 @@ func syncFileList(
 			case errors.Is(extErr, extract.ErrExtractorUnavailable):
 				// Preserve previously indexed chunks/outlines, and a file that waits for
 				// its next attempt, if the extractor becomes temporarily unavailable.
-				if hadPrev && (prev.ChunkCount > 0 || prev.RetryDeferred) {
-					return processedRepoFile{norm: norm, skipped: true, deferred: prev.RetryDeferred}
+				// If reading was switched off on purpose, nothing waits any more; the
+				// kept attempt makes the file due when it is switched on again.
+				off := cfg.EffectivePDFExtractor() == "off"
+				if off && hadPrev && prev.ChunkCount > 0 && (prev.RetryDeferred || prev.RetryAt > 0) {
+					rec := prev
+					rec.RetryKey, rec.RetryAttempts, rec.RetryAt, rec.RetryDeferred = "", max(1, prev.RetryAttempts), pdfNoRetry, false
+					return processedRepoFile{norm: norm, unchanged: true, metaOnly: true, meta: rec, oldText: oldText}
+				}
+				if hadPrev && (prev.ChunkCount > 0 || (prev.RetryDeferred && !off)) {
+					return processedRepoFile{norm: norm, skipped: true, deferred: prev.RetryDeferred, oldText: oldText}
 				}
 				return buildSkippedPDFMeta("extractor_unavailable", pageCount)
 			case errors.Is(extErr, extract.ErrScannedNoText):
@@ -2701,6 +2722,9 @@ func syncFileList(
 			return res.err
 		}
 		stats.OCRPagesFailed += res.pagesFailed
+		if res.oldText {
+			stats.oldTextDocs = append(stats.oldTextDocs, res.norm)
+		}
 		if res.note != "" && opts.Logf != nil {
 			switch {
 			case res.deferred:

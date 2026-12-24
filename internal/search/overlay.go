@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os/exec"
 	"path/filepath"
@@ -101,6 +102,35 @@ type commitOverlay struct {
 
 func (o *commitOverlay) isFastPath() bool {
 	return o == nil || len(o.MaskedPaths) == 0
+}
+
+// hideOldText hides documents whose stored text is older than the indexed commit
+// (a changed PDF that could not be read yet), as if they differed from it.
+func (o *commitOverlay) hideOldText(paths []string) *commitOverlay {
+	if len(paths) == 0 {
+		return o
+	}
+	hidden := *o // o may be cached
+	hidden.MaskedPaths = make(map[string]struct{}, len(o.MaskedPaths)+len(paths))
+	maps.Copy(hidden.MaskedPaths, o.MaskedPaths)
+	hidden.Files = make(map[string]*overlayFile, len(o.Files)+len(paths))
+	maps.Copy(hidden.Files, o.Files)
+	for _, p := range paths {
+		if _, changed := o.MaskedPaths[p]; changed {
+			continue
+		}
+		topDir, subDir := overlayTopAndSubDir(p)
+		hidden.MaskedPaths[p] = struct{}{}
+		hidden.Files[p] = &overlayFile{
+			Path:       p,
+			Status:     "excluded",
+			SkipReason: "extract_deferred",
+			Detail:     "the content at this commit could not be read yet; the stored text is older",
+			TopDir:     topDir,
+			SubDir:     subDir,
+		}
+	}
+	return &hidden
 }
 
 // firstChangedStructuredDoc returns the first lexicographically sorted PDF or
@@ -621,11 +651,12 @@ func (e *Engine) resolveCommitOverlay(ctx context.Context, ref string) (*commitO
 		if e.overlays != nil {
 			e.overlays.pruneStaleBase(repoDir, baseSHA, rec.SyncedAt)
 		}
-		return &commitOverlay{
+		ov := &commitOverlay{
 			BaseSHA:      baseSHA,
 			BaseSyncedAt: rec.SyncedAt,
 			TargetSHA:    targetSHA,
-		}, nil
+		}
+		return ov.hideOldText(rec.OldTextDocs), nil
 	}
 	if _, err := gitResolveCommitSHA(ctx, repoDir, baseSHA); err != nil {
 		return nil, fmt.Errorf("commit-pinned ref failed closed: indexed base commit %s is unavailable in git (%w); run sync first", baseSHA, err)
@@ -643,7 +674,7 @@ func (e *Engine) resolveCommitOverlay(ctx context.Context, ref string) (*commitO
 			// Copy struct with current BaseSyncedAt for stability check without mutating cached pointer.
 			cp := *cached
 			cp.BaseSyncedAt = rec.SyncedAt
-			return &cp, nil
+			return cp.hideOldText(rec.OldTextDocs), nil
 		}
 	}
 
@@ -654,7 +685,7 @@ func (e *Engine) resolveCommitOverlay(ctx context.Context, ref string) (*commitO
 	if e.overlays != nil {
 		e.overlays.put(key, ov)
 	}
-	return ov, nil
+	return ov.hideOldText(rec.OldTextDocs), nil
 }
 
 type rawDiffEntry struct {

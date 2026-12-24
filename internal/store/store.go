@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -216,6 +217,7 @@ type SyncStateRecord struct {
 	HeadSHA                string    `json:"head_sha,omitempty"`
 	WorkingTreeClean       *bool     `json:"working_tree_clean,omitempty"`
 	BaseInvalidated        bool      `json:"base_invalidated,omitempty"`
+	OldTextDocs            []string  `json:"old_text_docs,omitempty"` // documents whose stored text is older than HeadSHA
 	FilesIndexed           int       `json:"files_indexed,omitempty"`
 	ChunksIndexed          int       `json:"chunks_indexed,omitempty"`
 	SymbolsIndexed         int       `json:"symbols_indexed,omitempty"`
@@ -3732,6 +3734,8 @@ func DecodeSyncStateRecord(raw []byte, rec *SyncStateRecord) error {
 			rec.WorkingTreeClean, err = jsoncodec.BoolPtr(val, dt)
 		case "base_invalidated":
 			rec.BaseInvalidated, err = jsoncodec.Bool(val, dt)
+		case "old_text_docs":
+			rec.OldTextDocs, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "files_indexed":
 			rec.FilesIndexed, err = jsoncodec.Int(val, dt)
 		case "chunks_indexed":
@@ -3860,6 +3864,7 @@ func SyncStateEqualExceptSyncedAt(a, b SyncStateRecord) bool {
 		a.HeadSHA == b.HeadSHA &&
 		wtEq &&
 		a.BaseInvalidated == b.BaseInvalidated &&
+		slices.Equal(a.OldTextDocs, b.OldTextDocs) &&
 		a.FilesIndexed == b.FilesIndexed &&
 		a.ChunksIndexed == b.ChunksIndexed &&
 		a.SymbolsIndexed == b.SymbolsIndexed &&

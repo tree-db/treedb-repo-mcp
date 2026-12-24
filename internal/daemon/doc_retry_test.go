@@ -35,6 +35,8 @@ func TestDocRetrySchedule(t *testing.T) {
 		{"full sync replaces", full(in(6*time.Hour), nil), in(6 * time.Hour)},
 		{"still overdue after a full sync", full(in(-time.Minute), nil), in(time.Hour)},
 		{"failed sync tries again later", full(0, errors.New("x")), in(time.Hour)},
+		{"failed sync that stored a time", full(in(10*time.Minute), errors.New("x")), in(10 * time.Minute)},
+		{"failed sync, overdue", full(in(-time.Minute), errors.New("x")), in(time.Hour)},
 		{"finished", full(0, nil), 0},
 	} {
 		tc.do()
@@ -98,6 +100,28 @@ func TestDocRetryLoop(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("loop does not stop")
+	}
+}
+
+// TestDocRetryAfterFailedSync: a time that was stored before the sync failed.
+func TestDocRetryAfterFailedSync(t *testing.T) {
+	d, _ := newReopenTestDaemon(t, true)
+	d.nowFn = func() time.Time { return time.Unix(1_800_000_000, 0) }
+	d.syncRepoFn = func(_ context.Context, st *store.Store, _ ingest.RepoSyncOptions) (ingest.RepoSyncStats, error) {
+		raw, err := jsoncodec.Marshal(ingest.RepoFileMeta{Path: "a.pdf", RetryKey: "k", RetryAttempts: 1, RetryAt: 1_800_000_600})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := doccodec.UpsertJSON(st.RepoFilesMeta, []byte(store.EncodeParentID("a.pdf")), raw); err != nil {
+			t.Fatal(err)
+		}
+		return ingest.RepoSyncStats{}, errors.New("a later step failed")
+	}
+	if _, err := d.syncRepo(context.Background(), d.Store(), ingest.RepoSyncOptions{}); err == nil {
+		t.Fatal("the error is lost")
+	}
+	if got := d.docRetryAt.Unix(); got != 1_800_000_600 {
+		t.Fatalf("scheduled %d, want the stored time", got)
 	}
 }
 

@@ -863,6 +863,12 @@ func (d *Daemon) syncRepo(ctx context.Context, st *store.Store, opts ingest.Repo
 		syncFn = ingest.SyncRepo
 	}
 	stats, err := syncFn(ctx, st, opts)
+	if err != nil && stats.NextRetryAt == 0 && d.cfg.EffectiveIndexPDFs() {
+		// Files may have been stored before the sync failed.
+		if at, readErr := ingest.NextPDFRetry(st); readErr == nil {
+			stats.NextRetryAt = at
+		}
+	}
 	d.noteFullSync(stats, err)
 	return stats, err
 }

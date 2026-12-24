@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -395,6 +396,54 @@ func TestPDFDueButNotReadable(t *testing.T) {
 		t.Fatalf("extractor is back: %+v", s)
 	}
 	f.wantFound("extractor is back", "wordlate", true)
+}
+
+// TestPDFReadingSwitchedOff: what waits for a retry does not block the store when
+// PDF reading is switched off, and is read when it is switched on again.
+func TestPDFReadingSwitchedOff(t *testing.T) {
+	f := newPDFFolder(t, nil)
+	reopen := func(mode string) {
+		t.Helper()
+		cfg := f.st.Config()
+		cfg.PDFExtractor = mode
+		if err := f.st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		if f.st, err = store.Open(cfg, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.write("indexed.pdf", "a", pdfText("wordold", 5, 0))
+	f.write("partial.pdf", "p", pdfText("wordpartial", 4, 1))
+	f.sync("first", 2)
+	f.write("indexed.pdf", "b", pdfNothingRead())
+	f.write("scan.pdf", "scan", pdfNothingRead())
+	if s := f.sync("two files wait", 2); s.FilesDeferred != 2 {
+		t.Fatalf("two files wait: %+v", s)
+	}
+
+	reopen("off")
+	read := maps.Clone(f.read)
+	for content := range f.read {
+		f.read[content] = func() (*extract.ExtractedDoc, error) { return nil, extract.ErrExtractorUnavailable }
+	}
+	if s := f.sync("off", 3); s.FilesDeferred != 0 || s.NextRetryAt != 0 || s.IncompleteError() != nil || ingest.IncompletePDFs(f.st) != nil {
+		t.Fatalf("off: %+v", s)
+	}
+	f.wantFound("off", "wordold", true)
+	f.wantFound("off", "wordpartial", true)
+
+	reopen("auto")
+	read["b"], read["p"], read["scan"] = pdfText("wordnew", 5, 0), pdfText("wordcomplete", 5, 0), pdfText("wordscan", 1, 0)
+	f.read = read
+	if s := f.sync("on again", 3); s.FilesIndexed != 3 || s.FilesDeferred != 0 {
+		t.Fatalf("on again: %+v", s)
+	}
+	for _, word := range []string{"wordnew", "wordcomplete", "wordscan"} {
+		f.wantFound("on again", word, true)
+	}
+	f.sync("settled", 0)
 }
 
 // TestPDFIncompleteReadKeepsCitations: renewing the citations of a finished file

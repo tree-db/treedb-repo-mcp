@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -507,7 +508,7 @@ func selectOCRPages(pages []ExtractedPage, ocrMode string, maxPages int) (indice
 
 // runSelectiveOCR reads the target pages and writes their text into pages. A
 // page that cannot be read keeps its extracted text and is marked OCRFailed;
-// its error is returned in pageErrs (parallel to targetPageNums). The second
+// its error is returned in pageErrs, in the order of reading. The second
 // error ends the whole extraction: cancellation or the harness recursion guard.
 func runSelectiveOCR(
 	ctx context.Context,
@@ -520,6 +521,11 @@ func runSelectiveOCR(
 	if len(targetPageNums) == 0 || opts.OCR == nil {
 		return nil, nil
 	}
+
+	n := len(targetPageNums)
+	first := opts.OCRAttempt * n / 4 % n
+	targetIndices = slices.Concat(targetIndices[first:], targetIndices[:first])
+	targetPageNums = slices.Concat(targetPageNums[first:], targetPageNums[:first])
 
 	ocr := LimitOCROutage(opts.OCR)
 	results := make([]string, len(targetPageNums))
@@ -564,28 +570,29 @@ func runSelectiveOCR(
 	return pageErrs, nil
 }
 
-// ocrRenderCalls and ocrRenderTime limit the renderer calls for one batch of
-// pages. In a full window every four pages get an attempt without the others, and
-// a few bad pages are singled out, but a broken document does not start the
-// renderer for each page, and one that hangs does not hold up the sync for long.
-const (
-	ocrRenderCalls = 24
-	ocrRenderTime  = 2 * time.Minute
+// ocrRenderIdle ends the rendering of a batch in which no page has succeeded for
+// this long. Pages that render do not count, however many others fail. A variable
+// for tests, like ocrRenderTimeout, the limit of one call.
+var (
+	ocrRenderIdle    = 2 * time.Minute
+	ocrRenderTimeout = defaultScreenshotTimeout
 )
 
 // renderPagesForOCR renders a batch of pages. If pages are missing afterwards,
 // one of them may be the reason, so the missing ones are rendered again in two
-// halves, and so on, wider ranges first. No page keeps the later ones from their
-// attempt.
+// halves, and so on, wider ranges first. After a timeout, which also hits many
+// slow pages together, they are rendered one by one. A page is given up only on
+// its own.
 func renderPagesForOCR(ctx context.Context, litBin, pdfPath string, batchPages []int, outDir string) (map[int]string, error) {
 	rendered := make(map[int]string, len(batchPages))
 	var firstErr error
 	queue := [][]int{batchPages}
-	start := time.Now()
-	for calls := 0; len(queue) > 0 && calls < ocrRenderCalls && time.Since(start) < ocrRenderTime; calls++ {
+	for last := time.Now(); len(queue) > 0 && time.Since(last) < ocrRenderIdle; {
 		pages := queue[0]
 		queue = queue[1:]
-		got, err := RenderPagesPNG(ctx, litBin, pdfPath, pages, DefaultOCRDPI, outDir)
+		callCtx, cancel := context.WithTimeout(ctx, ocrRenderTimeout)
+		got, err := RenderPagesPNG(callCtx, litBin, pdfPath, pages, DefaultOCRDPI, outDir)
+		cancel()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -596,16 +603,20 @@ func renderPagesForOCR(ctx context.Context, litBin, pdfPath string, batchPages [
 		for _, pn := range pages {
 			if path := strings.TrimSpace(got[pn]); path != "" {
 				rendered[pn] = path
+				last = time.Now()
 			} else {
 				missing = append(missing, pn)
 			}
 		}
-		switch half := len(missing) / 2; {
-		case len(pages) < 2 || len(missing) == 0:
-		case half == 0:
-			queue = append(queue, missing)
-		default:
-			queue = append(queue, missing[:half], missing[half:])
+		if len(missing) == 0 || len(pages) < 2 {
+			continue
+		}
+		size := (len(missing) + 1) / 2
+		if errors.Is(err, context.DeadlineExceeded) {
+			size = 1
+		}
+		for part := range slices.Chunk(missing, size) {
+			queue = append(queue, part)
 		}
 	}
 	return rendered, firstErr
