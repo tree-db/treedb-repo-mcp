@@ -508,6 +508,67 @@ exit 1
 	}
 }
 
+type manualDeadlineContext struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+	err  atomic.Pointer[error]
+}
+
+func newManualDeadlineContext(parent context.Context) (*manualDeadlineContext, func(error)) {
+	c := &manualDeadlineContext{
+		Context: parent,
+		done:    make(chan struct{}),
+	}
+	return c, func(cause error) {
+		c.once.Do(func() {
+			c.err.Store(&cause)
+			close(c.done)
+		})
+	}
+}
+
+func (c *manualDeadlineContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *manualDeadlineContext) Done() <-chan struct{}       { return c.done }
+func (c *manualDeadlineContext) Err() error {
+	if p := c.err.Load(); p != nil {
+		return *p
+	}
+	return c.Context.Err()
+}
+
+// deadlineOnMarkerFile returns a context that transitions to
+// context.DeadlineExceeded once markerPath appears, removing wall-clock races
+// between subprocess startup/output emission and timeout cancellation.
+func deadlineOnMarkerFile(t *testing.T, markerPath string) (context.Context, func()) {
+	t.Helper()
+	ctx, trigger := newManualDeadlineContext(context.Background())
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if _, err := os.Stat(markerPath); err == nil {
+				trigger(context.DeadlineExceeded)
+				return
+			}
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return ctx, func() {
+		close(stop)
+		trigger(context.Canceled)
+		wg.Wait()
+	}
+}
+
 func TestPiHarness_TwoStageDeltaFollowUp(t *testing.T) {
 	tmp := t.TempDir()
 	realHome := filepath.Join(tmp, "home")
@@ -655,6 +716,7 @@ esac
 		t.Fatalf("FetchPRHead: %v", err)
 	}
 	counter3 := filepath.Join(tmp, "calls3.txt")
+	ready3 := filepath.Join(tmp, "ready3")
 	fakePiHangFU := filepath.Join(tmp, "fake-pi-hang-fu")
 	hangScript := fmt.Sprintf(`#!/bin/sh
 n=0
@@ -669,10 +731,11 @@ case "$n" in
     echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Initial valid finding.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"medium\",\"title\":\"Sample\",\"body\":\"Valid finding at head.\"}]}"}],"stopReason":"stop"}}'
     ;;
   2)
-    sleep 5
+    : > %q
+    sleep 30
     ;;
 esac
-`, counter3, counter3, counter3)
+`, counter3, counter3, counter3, ready3)
 	if err := os.WriteFile(fakePiHangFU, []byte(hangScript), 0o755); err != nil {
 		t.Fatalf("write fake-pi-hang-fu: %v", err)
 	}
@@ -681,9 +744,9 @@ esac
 		Bin:               fakePiHangFU,
 		MaxFollowupRounds: 1,
 		RealHome:          realHome,
-		Timeout:           300 * time.Millisecond,
+		Timeout:           30 * time.Second,
 	}
-	hangCtx, hangCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	hangCtx, hangCancel := deadlineOnMarkerFile(t, ready3)
 	defer hangCancel()
 	hangOut, err := rHang.Review(hangCtx, ReviewRequest{
 		Repo:     "tree-db/demo",
@@ -695,12 +758,16 @@ esac
 	if err != nil {
 		t.Fatalf("expected follow-up deadline to keep & verify initial finding, got: %v", err)
 	}
+	if _, statErr := os.Stat(ready3); statErr != nil {
+		t.Fatalf("expected follow-up round 2 to reach ready marker before deadline: %v", statErr)
+	}
 	if len(hangOut.Findings) != 1 || hangOut.Findings[0].Path != "added.go" {
 		t.Fatalf("expected verified added.go finding after follow-up deadline, got: %+v", hangOut.Findings)
 	}
 
 	// Follow-up that emits a failed TreeDB MCP tool event and then hangs past deadline MUST fail loudly.
 	counter4 := filepath.Join(tmp, "calls4.txt")
+	ready4 := filepath.Join(tmp, "ready4")
 	fakePiFUMCPFail := filepath.Join(tmp, "fake-pi-fu-mcp-fail")
 	fuFailScript := fmt.Sprintf(`#!/bin/sh
 n=0
@@ -717,10 +784,11 @@ case "$n" in
   2)
     echo '{"type":"tool_execution_start","toolCallId":"tf","toolName":"mcp__treedb__get_file_context"}'
     echo '{"type":"tool_execution_end","toolCallId":"tf","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"HTTP 503 Service Unavailable"}]}}'
-    sleep 5
+    : > %q
+    sleep 30
     ;;
 esac
-`, counter4, counter4, counter4)
+`, counter4, counter4, counter4, ready4)
 	if err := os.WriteFile(fakePiFUMCPFail, []byte(fuFailScript), 0o755); err != nil {
 		t.Fatalf("write fake-pi-fu-mcp-fail: %v", err)
 	}
@@ -729,10 +797,15 @@ esac
 		Bin:               fakePiFUMCPFail,
 		MaxFollowupRounds: 1,
 		RealHome:          realHome,
-		Timeout:           300 * time.Millisecond,
+		Timeout:           30 * time.Second,
 	}
-	if _, err := rFUFail.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 47}); !errors.Is(err, ErrRetryableRunner) {
+	fuFailCtx, fuFailCancel := deadlineOnMarkerFile(t, ready4)
+	defer fuFailCancel()
+	if _, err := rFUFail.Review(fuFailCtx, ReviewRequest{Repo: "tree-db/demo", PRNumber: 47}); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected ErrRetryableRunner when follow-up emits MCP failure then times out, got: %v", err)
+	}
+	if _, statErr := os.Stat(ready4); statErr != nil {
+		t.Fatalf("expected follow-up round 2 to emit failure and reach ready marker before deadline: %v", statErr)
 	}
 
 	// Verify follow-up summary regeneration when findings change without a replacement summary
@@ -779,6 +852,7 @@ esac
 	// Follow-up that emits an unclassified TreeDB tool error ("internal error") with 0 successes
 	// and then hangs past deadline MUST also fail loudly.
 	counter5 := filepath.Join(tmp, "calls5.txt")
+	ready5 := filepath.Join(tmp, "ready5")
 	fakePiFUUnclassified := filepath.Join(tmp, "fake-pi-fu-unclassified")
 	fuUnclassScript := fmt.Sprintf(`#!/bin/sh
 n=0
@@ -795,10 +869,11 @@ case "$n" in
   2)
     echo '{"type":"tool_execution_start","toolCallId":"tu","toolName":"mcp__treedb__get_file_context"}'
     echo '{"type":"tool_execution_end","toolCallId":"tu","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"internal error"}]}}'
-    sleep 5
+    : > %q
+    sleep 30
     ;;
 esac
-`, counter5, counter5, counter5)
+`, counter5, counter5, counter5, ready5)
 	if err := os.WriteFile(fakePiFUUnclassified, []byte(fuUnclassScript), 0o755); err != nil {
 		t.Fatalf("write fake-pi-fu-unclassified: %v", err)
 	}
@@ -807,10 +882,15 @@ esac
 		Bin:               fakePiFUUnclassified,
 		MaxFollowupRounds: 1,
 		RealHome:          realHome,
-		Timeout:           300 * time.Millisecond,
+		Timeout:           30 * time.Second,
 	}
-	if _, err := rFUUnclass.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 48}); !errors.Is(err, ErrRetryableRunner) {
+	fuUnclassCtx, fuUnclassCancel := deadlineOnMarkerFile(t, ready5)
+	defer fuUnclassCancel()
+	if _, err := rFUUnclass.Review(fuUnclassCtx, ReviewRequest{Repo: "tree-db/demo", PRNumber: 48}); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected ErrRetryableRunner when follow-up emits unclassified TreeDB error then times out, got: %v", err)
+	}
+	if _, statErr := os.Stat(ready5); statErr != nil {
+		t.Fatalf("expected follow-up round 2 to emit unclassified error and reach ready marker before deadline: %v", statErr)
 	}
 }
 
