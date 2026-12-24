@@ -178,6 +178,7 @@ type Store struct {
 	reachBuildMu         sync.Mutex
 	nativeReachGen       atomic.Uint64
 	reachDirtyBaseValid  bool
+	reachDirtyOverflow   bool
 	reachDirtyCap        int
 	reachDirtyCallees    map[string]struct{}
 	maintainMu           sync.Mutex
@@ -3457,20 +3458,36 @@ func canEvacuateUnknownColumnSegments(plan collections.ColumnAssetReachabilityPl
 }
 
 // gcColumnAssetsWithRetry runs ColumnAssetGC (with safe opt-in unpublished tail
-// truncation and in-engine stale-plan retries) with bounded outer retries on
-// transient recoverable-root or plan-identity churn, returning any persistent,
-// sync/I/O, ambiguous, or non-transient error without swallowing it.
-//
-// Do not call s.backend.Checkpoint() between stale-plan retries: an extra
-// checkpoint enqueues another durable-root publication and can prolong
-// RecoverableRootSet churn under concurrent vector compaction, while
+// truncation) under a single end-to-end bounded retry budget on transient
+// recoverable-root or plan-identity churn. It keeps MaxStalePlanRetries=0 so
+// every single pass is filtered by shouldRetryColumnAssetGC (ensuring joined
+// close/sync/I/O errors are never hidden by an inner retry) and avoids calling
+// s.backend.Checkpoint() between stale-plan retries (which creates extra
+// durable-root publication churn under concurrent vector compaction;
 // gcColumnAssetsDetailed already advances the durable fallback root explicitly
-// whenever SegmentsRetainedByRecoverableRoots > 0.
+// whenever SegmentsRetainedByRecoverableRoots > 0).
+const columnAssetGCMaxRetryAttempts = 16
+
+func waitColumnAssetGCRetryBackoff(ctx context.Context, attempt int) error {
+	shift := attempt
+	if shift > 3 {
+		shift = 3
+	}
+	delay := 5 * time.Millisecond << shift
+	if delay > 25*time.Millisecond {
+		delay = 25 * time.Millisecond
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (s *Store) gcColumnAssetsWithRetry(ctx context.Context, col *collections.Collection) (collections.ColumnAssetGCStats, colHygieneProbeSnapshot, error) {
-	const (
-		maxAttempts           = 8
-		innerStalePlanRetries = 8
-	)
 	var (
 		lastStats collections.ColumnAssetGCStats
 		lastSnap  colHygieneProbeSnapshot
@@ -3478,9 +3495,9 @@ func (s *Store) gcColumnAssetsWithRetry(ctx context.Context, col *collections.Co
 	)
 	opts := collections.ColumnAssetGCOptions{
 		TruncateUnpublishedTails: true,
-		MaxStalePlanRetries:      innerStalePlanRetries,
+		MaxStalePlanRetries:      0,
 	}
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for attempt := 0; attempt < columnAssetGCMaxRetryAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return lastStats, lastSnap, err
 		}
@@ -3503,8 +3520,8 @@ func (s *Store) gcColumnAssetsWithRetry(ctx context.Context, col *collections.Co
 		if !shouldRetryColumnAssetGC(stats, err) {
 			return stats, snapBefore, err
 		}
-		if attempt+1 < maxAttempts {
-			if waitErr := waitRetryBackoff(ctx, attempt); waitErr != nil {
+		if attempt+1 < columnAssetGCMaxRetryAttempts {
+			if waitErr := waitColumnAssetGCRetryBackoff(ctx, attempt); waitErr != nil {
 				return lastStats, lastSnap, waitErr
 			}
 		}

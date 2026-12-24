@@ -558,4 +558,53 @@ func TestNativeCodeGraph_IncrementalReachSafetyAndBudgets(t *testing.T) {
 			t.Fatalf("expected preserved leaf2 D1=[CallerA], got found=%v err=%v rec=%+v", found, err, rec)
 		}
 	})
+
+	t.Run("seeds_overflow_preserves_fallback_reason", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:a.go": {{
+				CallerName: "A", CallerLower: "a", CallerQualifiedName: "A", CallerKind: "func",
+				CalleeName: "B0", CalleeLower: "b0", CalleeQualifiedName: "B0", Lang: "go", Path: "a.go", ParentID: "file:a.go", Line: 1,
+			}},
+		}, nil, nil); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReady(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+		}
+
+		// Modify reachIncrementalMaxSeeds+1 distinct callees: dirty tracking
+		// overflows and must report FallbackReason == "seeds_overflow" (not "base_invalid").
+		overflowEdges := make([]NativeCodeGraphEdge, 0, reachIncrementalMaxSeeds+1)
+		for i := 0; i <= reachIncrementalMaxSeeds; i++ {
+			callee := fmt.Sprintf("callee_%04d", i)
+			overflowEdges = append(overflowEdges, NativeCodeGraphEdge{
+				CallerName: "B", CallerLower: "b", CallerQualifiedName: "B", CallerKind: "func",
+				CalleeName: callee, CalleeLower: callee, CalleeQualifiedName: callee,
+				Lang: "go", Path: "b.go", ParentID: "file:b.go", Line: i + 1,
+			})
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:b.go": overflowEdges,
+		}, nil, nil); err != nil {
+			t.Fatalf("overflow edit: %v", err)
+		}
+		stats, err := st.RebuildCodeGraphReachIndex()
+		if err != nil {
+			t.Fatalf("rebuild: %v", err)
+		}
+		if stats.Incremental || stats.FallbackReason != "seeds_overflow" {
+			t.Fatalf("expected Incremental=false FallbackReason=seeds_overflow, got %+v", stats)
+		}
+	})
 }

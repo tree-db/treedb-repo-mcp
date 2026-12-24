@@ -783,6 +783,7 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 		}
 		if capVal, incSafe, ok := decodeNativeReachMeta(metaDoc); ok && incSafe && !hasBareNameMismatch {
 			s.reachDirtyBaseValid = true
+			s.reachDirtyOverflow = false
 			s.reachDirtyCap = capVal
 			s.reachDirtyCallees = make(map[string]struct{}, 32)
 		} else {
@@ -1292,6 +1293,7 @@ func parseNativeRevCalleeLower(id []byte) (string, bool) {
 
 func (s *Store) resetReachDirtyTrackingLocked() {
 	s.reachDirtyBaseValid = false
+	s.reachDirtyOverflow = false
 	s.reachDirtyCap = 0
 	s.reachDirtyCallees = nil
 }
@@ -1310,6 +1312,7 @@ func (s *Store) recordReachDirtyIDLocked(id []byte) bool {
 	s.reachDirtyCallees[callee] = struct{}{}
 	if len(s.reachDirtyCallees) > reachIncrementalMaxSeeds {
 		s.resetReachDirtyTrackingLocked()
+		s.reachDirtyOverflow = true
 		return false
 	}
 	return true
@@ -2247,7 +2250,10 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 	var incSeeds []string
 	var incNoOp bool
 	fallbackReason := ""
-	if !s.reachDirtyBaseValid {
+	if s.reachDirtyOverflow {
+		fallbackReason = "seeds_overflow"
+		s.reachDirtyOverflow = false
+	} else if !s.reachDirtyBaseValid {
 		fallbackReason = "base_invalid"
 	} else if s.reachDirtyCap != maxEntriesPerSymbol {
 		fallbackReason = "cap_mismatch"
