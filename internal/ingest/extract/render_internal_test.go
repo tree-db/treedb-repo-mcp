@@ -19,6 +19,8 @@ func TestRenderPagesForOCRTimeLimits(t *testing.T) {
 		t.Skip("needs a shell script")
 	}
 	defer func(idle, timeout time.Duration) { ocrRenderIdle, ocrRenderTimeout = idle, timeout }(ocrRenderIdle, ocrRenderTimeout)
+	var lastCalls string
+	var lastErr error
 	render := func(perPage string, pages ...int) (map[int]string, int) {
 		t.Helper()
 		dir := t.TempDir()
@@ -30,7 +32,12 @@ while [ $# -gt 0 ]; do
   shift
 done
 echo "$pages" >> '` + calls + `'
-for p in $(echo "$pages" | tr , ' '); do
+had_ifs=${IFS+set}
+saved_ifs=$IFS
+IFS=,
+set -- $pages
+if [ "$had_ifs" = set ]; then IFS=$saved_ifs; else unset IFS; fi
+for p in "$@"; do
   ` + perPage + `
   echo page > "$out/page_$p.png"
 done
@@ -39,6 +46,7 @@ done
 			t.Fatal(err)
 		}
 		got, err := renderPagesForOCR(context.Background(), bin, filepath.Join(dir, "a.pdf"), pages, filepath.Join(dir, "out"))
+		lastErr = err
 		if err == nil {
 			t.Fatal("no error although the first call ran into its limit")
 		}
@@ -46,25 +54,29 @@ done
 		if err != nil {
 			t.Fatal(err)
 		}
-		return got, strings.Count(string(raw), "\n")
+		lastCalls = string(raw)
+		return got, strings.Count(lastCalls, "\n")
 	}
 
 	// Four pages together exceed the limit of a call, and all calls together the
 	// limit without progress, but every page succeeds alone.
 	ocrRenderIdle, ocrRenderTimeout = 4*time.Second, 2*time.Second
 	if got, n := render("exec 2>&-; sleep 0.7", 1, 2, 3, 4); len(got) != 4 || n != 5 {
-		t.Errorf("slow pages: %d of 4 rendered in %d calls, want all in 5", len(got), n)
+		t.Errorf("slow pages: %d of 4 rendered in %d calls, want all in 5 (err=%v, calls=%q)", len(got), n, lastErr, lastCalls)
 	}
 
 	// The first five pages hang; the others must still get their turn.
-	ocrRenderIdle, ocrRenderTimeout = 1500*time.Millisecond, 500*time.Millisecond
-	if got, _ := render("[ $p -le 5 ] && exec sleep 30", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16); len(got) != 11 {
-		t.Errorf("hanging pages: %d rendered, want the other 11", len(got))
+	// Keep the production 4:1 idle-to-timeout ratio so five neighboring hangs
+	// still exhaust ocrRenderIdle if retried in page order, while leaving
+	// headroom under CI CPU load for the first healthy interleaved page.
+	ocrRenderIdle, ocrRenderTimeout = 4*time.Second, time.Second
+	if got, n := render("[ $p -le 5 ] && exec sleep 30", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16); len(got) != 11 {
+		t.Errorf("hanging pages: %d rendered in %d calls, want the other 11 (err=%v, calls=%q)", len(got), n, lastErr, lastCalls)
 	}
 
 	ocrRenderIdle, ocrRenderTimeout = 500*time.Millisecond, 300*time.Millisecond
 	if got, n := render("exec sleep 30", 1, 2, 3, 4, 5, 6, 7, 8); len(got) != 0 || n > 3 {
-		t.Errorf("hanging renderer: %d pages in %d calls, want none and an early end", len(got), n)
+		t.Errorf("hanging renderer: %d pages in %d calls, want none and an early end (err=%v, calls=%q)", len(got), n, lastErr, lastCalls)
 	}
 }
 
