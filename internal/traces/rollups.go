@@ -58,7 +58,10 @@ var beforeEncryptedSampleRead func()
 // It is always nil in production.
 var onColumnarScanStats atomic.Pointer[func(collections.ColumnarBatchScanStats)]
 
-var errorStatusBytes = []byte("error")
+var (
+	errorStatusBytes   = []byte("error")
+	estimatedCostBytes = []byte(costEstimated)
+)
 
 const (
 	// OtherErrorGroup is the error_type and fingerprint of the group that counts
@@ -609,10 +612,475 @@ type columnarRollupWorkerAcc struct {
 	cacheReadTokens   int64
 	cacheCreateTokens int64
 	costUSD           float64
-	traceHashes       map[uint64]struct{}
-	durations         []int64
-	errSpans          []errorSpan
-	errTypes          map[string]string // interned error types
+	costEstimated     bool
+	traceHashes       compactHashSet
+	sketch            latencySketch
+	errGroups         map[uint64]*errorGroupAcc
+	legacyErrSpans    []errorSpan
+	errTypes          map[string]string // interned canonical error types
+}
+
+func (acc *columnarRollupWorkerAcc) internErrorType(raw []byte) string {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return "error"
+	}
+	if et, ok := acc.errTypes[string(b)]; ok {
+		return et
+	}
+	et := string(b)
+	acc.errTypes[et] = et
+	return et
+}
+
+func (acc *columnarRollupWorkerAcc) addGroupedError(group uint64, startNs int64, et string, cTrace, cSpan *collections.ProjectedColumnSlice, r int) {
+	eg := acc.errGroups[group]
+	if eg == nil {
+		eg = &errorGroupAcc{
+			newest: errorSpan{
+				startNs:   startNs,
+				traceID:   strings.Clone(projectedStringAt(cTrace, r)),
+				spanID:    strings.Clone(projectedStringAt(cSpan, r)),
+				errorType: et,
+				group:     group,
+			},
+			types: map[string]int{et: 1},
+		}
+		acc.errGroups[group] = eg
+		return
+	}
+	eg.types[et]++
+	if startNs > eg.newest.startNs {
+		eg.newest.startNs = startNs
+		eg.newest.traceID = strings.Clone(projectedStringAt(cTrace, r))
+		eg.newest.spanID = strings.Clone(projectedStringAt(cSpan, r))
+		eg.newest.errorType = et
+		return
+	}
+	if startNs == eg.newest.startNs {
+		tb := projectedBytesAt(cTrace, r)
+		tc := compareBytesString(tb, eg.newest.traceID)
+		if tc < 0 || (tc == 0 && compareBytesString(projectedBytesAt(cSpan, r), eg.newest.spanID) < 0) {
+			eg.newest.traceID = string(tb)
+			eg.newest.spanID = strings.Clone(projectedStringAt(cSpan, r))
+			eg.newest.errorType = et
+		}
+	}
+}
+
+func compareBytesString(b []byte, s string) int {
+	n := min(len(b), len(s))
+	for i := 0; i < n; i++ {
+		if b[i] != s[i] {
+			if b[i] < s[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	return cmp.Compare(len(b), len(s))
+}
+
+func ensureProjectedColumn(colNames *[]string, name string) int {
+	for i, existing := range *colNames {
+		if existing == name {
+			return i
+		}
+	}
+	idx := len(*colNames)
+	*colNames = append(*colNames, name)
+	return idx
+}
+
+type columnarFilterPlan struct {
+	f                  spanScanFilter
+	agentSessions      []string
+	agentSessionSet    map[string]struct{}
+	useSessionInOnly   bool
+	useAgentSessionsOr bool
+	emptyMatch         bool
+
+	idxRepo      int
+	idxClient    int
+	idxModel     int
+	idxAgentID   int
+	idxSessionID int
+	idxTenantID  int
+
+	clientBytes      []byte
+	repoPred         func([]byte) bool
+	clientPred       func([]byte) bool
+	modelPred        func([]byte) bool
+	agentPred        func([]byte) bool
+	sessionPred      func([]byte) bool
+	agentSessionPred func([]byte) bool
+	tenantPred       func([]byte) bool
+
+	zonePreds []collections.ColumnZonePredicate
+}
+
+func newColumnarFilterPlan(f spanScanFilter, colNames *[]string) columnarFilterPlan {
+	p := columnarFilterPlan{
+		f:            f,
+		idxRepo:      -1,
+		idxClient:    -1,
+		idxModel:     -1,
+		idxAgentID:   -1,
+		idxSessionID: -1,
+		idxTenantID:  -1,
+	}
+	if f.sinceNs > 0 && f.untilNs > 0 && f.sinceNs > f.untilNs {
+		p.emptyMatch = true
+		return p
+	}
+	if len(f.agentSessions) > 0 {
+		p.agentSessionSet = make(map[string]struct{}, len(f.agentSessions))
+		p.agentSessions = make([]string, 0, len(f.agentSessions))
+		for _, sid := range f.agentSessions {
+			if sid == "" {
+				continue
+			}
+			if _, dup := p.agentSessionSet[sid]; !dup {
+				p.agentSessionSet[sid] = struct{}{}
+				p.agentSessions = append(p.agentSessions, sid)
+			}
+		}
+		if f.agentID == "" && len(p.agentSessions) == 0 {
+			p.emptyMatch = true
+			return p
+		}
+	}
+
+	p.useSessionInOnly = f.agentID == "" && len(p.agentSessions) > 0
+	p.useAgentSessionsOr = f.agentID != "" && len(p.agentSessions) > 0
+
+	if f.repo != "" || (f.scope != nil && len(f.scope.allowedRepos) > 0) {
+		p.idxRepo = ensureProjectedColumn(colNames, "repo")
+	}
+	if f.client != "" {
+		p.idxClient = ensureProjectedColumn(colNames, "client")
+		p.clientBytes = []byte(f.client)
+	}
+	if f.model != "" {
+		p.idxModel = ensureProjectedColumn(colNames, "model")
+	}
+	if f.agentID != "" {
+		p.idxAgentID = ensureProjectedColumn(colNames, "agent_id")
+	}
+	if f.sessionID != "" || p.useSessionInOnly || p.useAgentSessionsOr {
+		p.idxSessionID = ensureProjectedColumn(colNames, "session_id")
+	}
+	if f.scope != nil && f.scope.tenantID != "" {
+		p.idxTenantID = ensureProjectedColumn(colNames, "tenant_id")
+	}
+
+	// Zone-map predicates on non-nullable start_ns and dictionary string columns
+	// prune entire out-of-window / non-matching typed_column_part parts before
+	// decoding any column payloads.
+	//
+	// CRITICAL soundness rule: Do NOT push lowercased f.scope.allowedRepos into
+	// ColumnZoneOpIn — TreeDB's ColumnZoneOpIn is case-sensitive ASCII and would
+	// falsely prune parts containing mixed-case repo values. allowedRepos is
+	// evaluated via zero-alloc case-folded DictBytes dictionary masks instead.
+	if f.sinceNs > 0 {
+		p.zonePreds = append(p.zonePreds, collections.ColumnZonePredicate{
+			Column: "start_ns",
+			Op:     collections.ColumnZoneOpGte,
+			IntVal: f.sinceNs,
+		})
+	}
+	if f.untilNs > 0 {
+		p.zonePreds = append(p.zonePreds, collections.ColumnZonePredicate{
+			Column: "start_ns",
+			Op:     collections.ColumnZoneOpLte,
+			IntVal: f.untilNs,
+		})
+	}
+	if f.repo != "" {
+		p.zonePreds = append(p.zonePreds, collections.ColumnZonePredicate{
+			Column:   "repo",
+			Op:       collections.ColumnZoneOpEq,
+			IsString: true,
+			StrVal:   f.repo,
+		})
+	}
+	if f.model != "" {
+		p.zonePreds = append(p.zonePreds, collections.ColumnZonePredicate{
+			Column:   "model",
+			Op:       collections.ColumnZoneOpEq,
+			IsString: true,
+			StrVal:   f.model,
+		})
+	}
+	if f.agentID != "" && !p.useAgentSessionsOr {
+		p.zonePreds = append(p.zonePreds, collections.ColumnZonePredicate{
+			Column:   "agent_id",
+			Op:       collections.ColumnZoneOpEq,
+			IsString: true,
+			StrVal:   f.agentID,
+		})
+	}
+	if f.sessionID != "" {
+		p.zonePreds = append(p.zonePreds, collections.ColumnZonePredicate{
+			Column:   "session_id",
+			Op:       collections.ColumnZoneOpEq,
+			IsString: true,
+			StrVal:   f.sessionID,
+		})
+	}
+	if p.useSessionInOnly && f.sessionID == "" {
+		p.zonePreds = append(p.zonePreds, collections.ColumnZonePredicate{
+			Column:   "session_id",
+			Op:       collections.ColumnZoneOpIn,
+			IsString: true,
+			StrSet:   p.agentSessions,
+		})
+	}
+	if f.scope != nil && f.scope.tenantID != "" {
+		p.zonePreds = append(p.zonePreds, collections.ColumnZonePredicate{
+			Column:   "tenant_id",
+			Op:       collections.ColumnZoneOpEq,
+			IsString: true,
+			StrVal:   f.scope.tenantID,
+		})
+	}
+
+	p.repoPred = func(b []byte) bool {
+		if f.repo != "" && string(b) != f.repo {
+			return false
+		}
+		if f.scope != nil && len(f.scope.allowedRepos) > 0 {
+			return matchLowerTrimmedSet(b, f.scope.allowedRepos)
+		}
+		return true
+	}
+	p.clientPred = func(b []byte) bool {
+		return bytes.EqualFold(b, p.clientBytes)
+	}
+	p.modelPred = func(b []byte) bool {
+		return string(b) == f.model
+	}
+	p.agentPred = func(b []byte) bool {
+		return string(b) == f.agentID
+	}
+	p.sessionPred = func(b []byte) bool {
+		return string(b) == f.sessionID
+	}
+	p.agentSessionPred = func(b []byte) bool {
+		if len(b) == 0 {
+			return false
+		}
+		_, ok := p.agentSessionSet[string(b)]
+		return ok
+	}
+	p.tenantPred = func(b []byte) bool {
+		return string(b) == f.scope.tenantID
+	}
+	return p
+}
+
+func (p *columnarFilterPlan) scanOptions(workers int, enforceRLS bool) collections.ColumnarBatchScanOptions {
+	scanOpts := collections.ColumnarBatchScanOptions{
+		Workers:                       workers,
+		ZonePredicates:                p.zonePreds,
+		EnforceRLS:                    enforceRLS,
+		SkipStringDictMaterialization: true,
+		PopulateDictHashes:            true,
+	}
+	if p.useAgentSessionsOr {
+		scanOpts.PreFilterColumns = []string{"agent_id", "session_id"}
+		scanOpts.PreFilter = func(_ int, batch *collections.ProjectedColumnBatch, _ []bool) (bool, error) {
+			if batch == nil || batch.Rows == 0 || len(batch.Columns) < 2 {
+				return false, nil
+			}
+			if p.f.sessionID != "" {
+				sessMask, anySess := buildStringColFilterMask(&batch.Columns[1], p.sessionPred)
+				if sessMask != nil && !anySess {
+					return false, nil
+				}
+			}
+			agentMask, anyAgent := buildStringColFilterMask(&batch.Columns[0], p.agentPred)
+			agentSessMask, anyAgentSess := buildStringColFilterMask(&batch.Columns[1], p.agentSessionPred)
+			if agentMask != nil && !anyAgent && agentSessMask != nil && !anyAgentSess {
+				return false, nil
+			}
+			return true, nil
+		}
+	}
+	return scanOpts
+}
+
+type columnarBatchFilterMasks struct {
+	repoMask         []bool
+	clientMask       []bool
+	modelMask        []bool
+	agentMask        []bool
+	sessionMask      []bool
+	agentSessionMask []bool
+	tenantMask       []bool
+}
+
+func (p *columnarFilterPlan) prepareBatch(cols []collections.ProjectedColumnSlice) (columnarBatchFilterMasks, bool) {
+	var m columnarBatchFilterMasks
+	var anyAgentMatch, anyAgentSessionMatch bool
+	if p.idxRepo >= 0 {
+		var anyMatch bool
+		m.repoMask, anyMatch = buildStringColFilterMask(&cols[p.idxRepo], p.repoPred)
+		if m.repoMask != nil && !anyMatch {
+			return m, false
+		}
+	}
+	if p.idxClient >= 0 {
+		var anyMatch bool
+		m.clientMask, anyMatch = buildStringColFilterMask(&cols[p.idxClient], p.clientPred)
+		if m.clientMask != nil && !anyMatch {
+			return m, false
+		}
+	}
+	if p.idxModel >= 0 {
+		var anyMatch bool
+		m.modelMask, anyMatch = buildStringColFilterMask(&cols[p.idxModel], p.modelPred)
+		if m.modelMask != nil && !anyMatch {
+			return m, false
+		}
+	}
+	if p.idxAgentID >= 0 {
+		m.agentMask, anyAgentMatch = buildStringColFilterMask(&cols[p.idxAgentID], p.agentPred)
+		if !p.useAgentSessionsOr && m.agentMask != nil && !anyAgentMatch {
+			return m, false
+		}
+	}
+	if p.idxSessionID >= 0 {
+		if p.f.sessionID != "" {
+			var anyMatch bool
+			m.sessionMask, anyMatch = buildStringColFilterMask(&cols[p.idxSessionID], p.sessionPred)
+			if m.sessionMask != nil && !anyMatch {
+				return m, false
+			}
+		}
+		if p.useSessionInOnly || p.useAgentSessionsOr {
+			m.agentSessionMask, anyAgentSessionMatch = buildStringColFilterMask(&cols[p.idxSessionID], p.agentSessionPred)
+		}
+	}
+	if p.useSessionInOnly {
+		if m.agentSessionMask != nil && !anyAgentSessionMatch {
+			return m, false
+		}
+	} else if p.useAgentSessionsOr {
+		if m.agentMask != nil && !anyAgentMatch && m.agentSessionMask != nil && !anyAgentSessionMatch {
+			return m, false
+		}
+	}
+	if p.idxTenantID >= 0 {
+		var anyMatch bool
+		m.tenantMask, anyMatch = buildStringColFilterMask(&cols[p.idxTenantID], p.tenantPred)
+		if m.tenantMask != nil && !anyMatch {
+			return m, false
+		}
+	}
+	return m, true
+}
+
+func (p *columnarFilterPlan) matchRow(cols []collections.ProjectedColumnSlice, m *columnarBatchFilterMasks, r int) bool {
+	if p.idxTenantID >= 0 && !matchStringColAt(&cols[p.idxTenantID], r, m.tenantMask, p.tenantPred) {
+		return false
+	}
+	if p.idxRepo >= 0 && !matchStringColAt(&cols[p.idxRepo], r, m.repoMask, p.repoPred) {
+		return false
+	}
+	if p.idxClient >= 0 && !matchStringColAt(&cols[p.idxClient], r, m.clientMask, p.clientPred) {
+		return false
+	}
+	if p.idxModel >= 0 && !matchStringColAt(&cols[p.idxModel], r, m.modelMask, p.modelPred) {
+		return false
+	}
+	if p.f.sessionID != "" && !matchStringColAt(&cols[p.idxSessionID], r, m.sessionMask, p.sessionPred) {
+		return false
+	}
+	if p.useSessionInOnly {
+		if !matchStringColAt(&cols[p.idxSessionID], r, m.agentSessionMask, p.agentSessionPred) {
+			return false
+		}
+	} else if p.useAgentSessionsOr {
+		if !matchStringColAt(&cols[p.idxAgentID], r, m.agentMask, p.agentPred) &&
+			!matchStringColAt(&cols[p.idxSessionID], r, m.agentSessionMask, p.agentSessionPred) {
+			return false
+		}
+	} else if p.idxAgentID >= 0 && !matchStringColAt(&cols[p.idxAgentID], r, m.agentMask, p.agentPred) {
+		return false
+	}
+	return true
+}
+
+func parseHexUint64(b []byte) uint64 {
+	if len(b) == 0 || len(b) > 16 {
+		return 0
+	}
+	var v uint64
+	for _, c := range b {
+		var d uint64
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint64(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint64(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint64(c-'A') + 10
+		default:
+			return 0
+		}
+		v = (v << 4) | d
+	}
+	return v
+}
+
+func buildErrGroupDict(col *collections.ProjectedColumnSlice) []uint64 {
+	if len(col.DictCodes) == 0 {
+		return nil
+	}
+	n := len(col.DictBytes)
+	if len(col.Dict) > n {
+		n = len(col.Dict)
+	}
+	if n == 0 {
+		return []uint64{}
+	}
+	out := make([]uint64, n)
+	for i := 0; i < n; i++ {
+		if i < len(col.DictBytes) {
+			out[i] = parseHexUint64(col.DictBytes[i])
+		} else if i < len(col.Dict) {
+			if g, err := strconv.ParseUint(col.Dict[i], 16, 64); err == nil {
+				out[i] = g
+			}
+		}
+	}
+	return out
+}
+
+func projectedErrGroupAt(col *collections.ProjectedColumnSlice, row int, dictGroups []uint64) uint64 {
+	if (col.Valid != nil && !col.Valid[row]) || (col.Missing != nil && col.Missing[row]) {
+		return 0
+	}
+	if dictGroups != nil && len(col.DictCodes) > 0 {
+		code := int(col.DictCodes[row])
+		if code >= 0 && code < len(dictGroups) {
+			return dictGroups[code]
+		}
+		return 0
+	}
+	return parseHexUint64(projectedBytesAt(col, row))
+}
+
+func columnarWorkers() int {
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		return 1
+	}
+	if workers > 8 {
+		return 8
+	}
+	return workers
 }
 
 func (s *TraceStore) computeRollupsColumnar(ctx context.Context, f spanScanFilter) (TraceRollups, bool, error) {
@@ -640,13 +1108,6 @@ func (s *TraceStore) computeRollupsColumnarWithCap(ctx context.Context, f spanSc
 			}
 			continue
 		}
-		if err == nil && !fallback && res.CostUSD != 0 {
-			// The source of a cost is not in the columns.
-			var reads int
-			res.CostEstimated, reads, err = s.anyCostEstimated(ctx, f)
-			res.DocFetches += reads
-			res.MetricPaths["cost_estimated"] = ExecutionPathRowScan
-		}
 		return res, fallback, err
 	}
 	return TraceRollups{TopErrors: []ErrorGroup{}}, true, nil
@@ -661,55 +1122,12 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 	if s.closed || col == nil {
 		return res, false, errors.New("traces: store is closed")
 	}
-	if f.sinceNs > 0 && f.untilNs > 0 && f.sinceNs > f.untilNs {
-		res.ColumnarAggUsed = true
-		res.DocFetches = 0
-		res.ExecutionPath = ExecutionPathTypedColumnPart
-		res.MetricPaths = columnarMetricPaths(0)
-		return res, false, nil
-	}
 
+	redact := f.scope != nil && f.scope.redactPayloads
 	rlsCtx := s.rlsScopeContext(ctx, f.scope)
 
-	// Deduplicate non-empty agentSessions.
-	// - When f.agentID == "" and len(f.agentSessions) > 0, there is no direct
-	//   agent_id OR branch, so we push ColumnZoneOpIn on session_id safely
-	//   without any out-of-snapshot index probe or TOCTOU race.
-	// - When f.agentID != "" and len(f.agentSessions) > 0, we ALWAYS project
-	//   both agent_id and session_id inside the same columnar scan snapshot
-	//   (using PreFilterColumns to prune non-matching parts snapshot-safely)
-	//   and evaluate `agent_id == f.agentID || session_id IN agentSessions`.
-	var (
-		agentSessions   []string
-		agentSessionSet map[string]struct{}
-	)
-	if len(f.agentSessions) > 0 {
-		agentSessionSet = make(map[string]struct{}, len(f.agentSessions))
-		agentSessions = make([]string, 0, len(f.agentSessions))
-		for _, sid := range f.agentSessions {
-			if sid == "" {
-				continue
-			}
-			if _, dup := agentSessionSet[sid]; !dup {
-				agentSessionSet[sid] = struct{}{}
-				agentSessions = append(agentSessions, sid)
-			}
-		}
-		if f.agentID == "" && len(agentSessions) == 0 {
-			// Standalone AgentSessions containing only empty strings matches nothing.
-			res.ColumnarAggUsed = true
-			res.DocFetches = 0
-			res.ExecutionPath = ExecutionPathTypedColumnPart
-			res.MetricPaths = columnarMetricPaths(0)
-			return res, false, nil
-		}
-	}
-
-	useSessionInOnly := f.agentID == "" && len(agentSessions) > 0
-	useAgentSessionsOr := f.agentID != "" && len(agentSessions) > 0
-
-	// Always-projected metric columns (indices 0..11).
-	colNames := make([]string, 0, 18)
+	// Always-projected metric columns (indices 0..12).
+	colNames := make([]string, 0, 20)
 	colNames = append(colNames,
 		"start_ns",            // 0
 		"trace_id",            // 1
@@ -723,6 +1141,7 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 		"cache_read_tokens",   // 9
 		"cache_create_tokens", // 10
 		"cost_usd",            // 11
+		"cost_source",         // 12
 	)
 	const (
 		idxStartNs     = 0
@@ -737,119 +1156,26 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 		idxCacheRead   = 9
 		idxCacheCreate = 10
 		idxCostUSD     = 11
+		idxCostSource  = 12
 	)
 
-	idxRepo := -1
-	if f.repo != "" || (f.scope != nil && len(f.scope.allowedRepos) > 0) {
-		idxRepo = len(colNames)
-		colNames = append(colNames, "repo")
-	}
-	idxClient := -1
-	if f.client != "" {
-		idxClient = len(colNames)
-		colNames = append(colNames, "client")
-	}
-	idxModel := -1
-	if f.model != "" {
-		idxModel = len(colNames)
-		colNames = append(colNames, "model")
-	}
-	idxAgentID := -1
-	if f.agentID != "" {
-		idxAgentID = len(colNames)
-		colNames = append(colNames, "agent_id")
-	}
-	idxSessionID := -1
-	if f.sessionID != "" || useSessionInOnly || useAgentSessionsOr {
-		idxSessionID = len(colNames)
-		colNames = append(colNames, "session_id")
-	}
-	idxTenantID := -1
-	if f.scope != nil && f.scope.tenantID != "" {
-		idxTenantID = len(colNames)
-		colNames = append(colNames, "tenant_id")
+	// Only project error_group for unredacted callers; redacted scopes MUST
+	// ignore error_group completely and group strictly by "type:" + error_type.
+	idxErrGroup := -1
+	if !redact {
+		idxErrGroup = ensureProjectedColumn(&colNames, "error_group")
 	}
 
-	// Zone-map predicates on non-nullable start_ns and dictionary string columns
-	// prune entire out-of-window / non-matching typed_column_part parts before
-	// decoding any column payloads.
-	//
-	// CRITICAL soundness rule: Do NOT push lowercased f.scope.allowedRepos into
-	// ColumnZoneOpIn — TreeDB's ColumnZoneOpIn is case-sensitive ASCII and would
-	// falsely prune parts containing mixed-case repo values. allowedRepos is
-	// evaluated via zero-alloc case-folded DictBytes dictionary masks instead.
-	var zonePreds []collections.ColumnZonePredicate
-	if f.sinceNs > 0 {
-		zonePreds = append(zonePreds, collections.ColumnZonePredicate{
-			Column: "start_ns",
-			Op:     collections.ColumnZoneOpGte,
-			IntVal: f.sinceNs,
-		})
-	}
-	if f.untilNs > 0 {
-		zonePreds = append(zonePreds, collections.ColumnZonePredicate{
-			Column: "start_ns",
-			Op:     collections.ColumnZoneOpLte,
-			IntVal: f.untilNs,
-		})
-	}
-	if f.repo != "" {
-		zonePreds = append(zonePreds, collections.ColumnZonePredicate{
-			Column:   "repo",
-			Op:       collections.ColumnZoneOpEq,
-			IsString: true,
-			StrVal:   f.repo,
-		})
-	}
-	if f.model != "" {
-		zonePreds = append(zonePreds, collections.ColumnZonePredicate{
-			Column:   "model",
-			Op:       collections.ColumnZoneOpEq,
-			IsString: true,
-			StrVal:   f.model,
-		})
-	}
-	if f.agentID != "" && !useAgentSessionsOr {
-		zonePreds = append(zonePreds, collections.ColumnZonePredicate{
-			Column:   "agent_id",
-			Op:       collections.ColumnZoneOpEq,
-			IsString: true,
-			StrVal:   f.agentID,
-		})
-	}
-	if f.sessionID != "" {
-		zonePreds = append(zonePreds, collections.ColumnZonePredicate{
-			Column:   "session_id",
-			Op:       collections.ColumnZoneOpEq,
-			IsString: true,
-			StrVal:   f.sessionID,
-		})
-	}
-	if useSessionInOnly && f.sessionID == "" {
-		zonePreds = append(zonePreds, collections.ColumnZonePredicate{
-			Column:   "session_id",
-			Op:       collections.ColumnZoneOpIn,
-			IsString: true,
-			StrSet:   agentSessions,
-		})
-	}
-	if f.scope != nil && f.scope.tenantID != "" {
-		zonePreds = append(zonePreds, collections.ColumnZonePredicate{
-			Column:   "tenant_id",
-			Op:       collections.ColumnZoneOpEq,
-			IsString: true,
-			StrVal:   f.scope.tenantID,
-		})
+	plan := newColumnarFilterPlan(f, &colNames)
+	if plan.emptyMatch {
+		res.ColumnarAggUsed = true
+		res.DocFetches = 0
+		res.ExecutionPath = ExecutionPathTypedColumnPart
+		res.MetricPaths = columnarMetricPaths(0)
+		return res, false, nil
 	}
 
-	workers := runtime.GOMAXPROCS(0)
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > 8 {
-		workers = 8
-	}
-
+	workers := columnarWorkers()
 	var accMu sync.Mutex
 	workerAccs := make([]*columnarRollupWorkerAcc, workers)
 	getWorkerAcc := func(workerID int) *columnarRollupWorkerAcc {
@@ -858,9 +1184,8 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 				return acc
 			}
 			acc := &columnarRollupWorkerAcc{
-				traceHashes: make(map[uint64]struct{}, 256),
-				durations:   make([]int64, 0, 256),
-				errTypes:    make(map[string]string, 8),
+				errGroups: make(map[uint64]*errorGroupAcc, 16),
+				errTypes:  make(map[string]string, 8),
 			}
 			workerAccs[workerID] = acc
 			return acc
@@ -868,87 +1193,24 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 		accMu.Lock()
 		defer accMu.Unlock()
 		acc := &columnarRollupWorkerAcc{
-			traceHashes: make(map[uint64]struct{}, 256),
-			durations:   make([]int64, 0, 256),
-			errTypes:    make(map[string]string, 8),
+			errGroups: make(map[uint64]*errorGroupAcc, 16),
+			errTypes:  make(map[string]string, 8),
 		}
 		workerAccs = append(workerAccs, acc)
 		return acc
 	}
 
-	var clientBytes []byte
-	if f.client != "" {
-		clientBytes = []byte(f.client)
-	}
-	repoPred := func(b []byte) bool {
-		if f.repo != "" && string(b) != f.repo {
-			return false
-		}
-		if f.scope != nil && len(f.scope.allowedRepos) > 0 {
-			return matchLowerTrimmedSet(b, f.scope.allowedRepos)
-		}
-		return true
-	}
-	clientPred := func(b []byte) bool {
-		return bytes.EqualFold(b, clientBytes)
-	}
-	modelPred := func(b []byte) bool {
-		return string(b) == f.model
-	}
-	agentPred := func(b []byte) bool {
-		return string(b) == f.agentID
-	}
-	sessionPred := func(b []byte) bool {
-		return string(b) == f.sessionID
-	}
-	agentSessionPred := func(b []byte) bool {
-		if len(b) == 0 {
-			return false
-		}
-		_, ok := agentSessionSet[string(b)]
-		return ok
-	}
-	tenantPred := func(b []byte) bool {
-		return string(b) == f.scope.tenantID
-	}
 	statusErrPred := func(b []byte) bool {
 		return bytes.EqualFold(b, errorStatusBytes)
 	}
 	nonEmptyBytesPred := func(b []byte) bool {
 		return len(b) > 0
 	}
-
-	scanOpts := collections.ColumnarBatchScanOptions{
-		Workers:                       workers,
-		ZonePredicates:                zonePreds,
-		EnforceRLS:                    s.opts.EnableEngineRLS,
-		SkipStringDictMaterialization: true,
-		PopulateDictHashes:            true,
-	}
-	if useAgentSessionsOr {
-		// Evaluate the (agent_id == f.agentID || session_id IN agentSessions)
-		// disjunction snapshot-safely via PREWHERE before decoding payload columns,
-		// pruning parts where neither branch can match without any TOCTOU probe.
-		scanOpts.PreFilterColumns = []string{"agent_id", "session_id"}
-		scanOpts.PreFilter = func(_ int, batch *collections.ProjectedColumnBatch, _ []bool) (bool, error) {
-			if batch == nil || batch.Rows == 0 || len(batch.Columns) < 2 {
-				return false, nil
-			}
-			if f.sessionID != "" {
-				sessMask, anySess := buildStringColFilterMask(&batch.Columns[1], sessionPred)
-				if sessMask != nil && !anySess {
-					return false, nil
-				}
-			}
-			agentMask, anyAgent := buildStringColFilterMask(&batch.Columns[0], agentPred)
-			agentSessMask, anyAgentSess := buildStringColFilterMask(&batch.Columns[1], agentSessionPred)
-			if agentMask != nil && !anyAgent && agentSessMask != nil && !anyAgentSess {
-				return false, nil
-			}
-			return true, nil
-		}
+	costEstPred := func(b []byte) bool {
+		return bytes.Equal(b, estimatedCostBytes)
 	}
 
+	scanOpts := plan.scanOptions(workers, s.opts.EnableEngineRLS)
 	var matchedTotal atomic.Int64
 	scanStats, err := col.ScanProjectedColumnsParallel(rlsCtx, colNames, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if explicitMaxScan > 0 && matchedTotal.Load() > int64(explicitMaxScan) {
@@ -961,71 +1223,16 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 		cols := batch.Columns
 		vis := batch.Visible
 
-		// Precompute dictionary match tables per batch directly over DictBytes
-		// (zero per-entry string allocations) for fast O(1) per-row filtering.
-		// If any required filter dictionary has 0 matching codes in this part,
-		// skip the entire batch immediately.
-		var repoMask, clientMask, modelMask, agentMask, sessionMask, agentSessionMask, tenantMask []bool
-		var anyAgentMatch, anyAgentSessionMatch bool
-		if idxRepo >= 0 {
-			var anyMatch bool
-			repoMask, anyMatch = buildStringColFilterMask(&cols[idxRepo], repoPred)
-			if repoMask != nil && !anyMatch {
-				return nil
-			}
-		}
-		if idxClient >= 0 {
-			var anyMatch bool
-			clientMask, anyMatch = buildStringColFilterMask(&cols[idxClient], clientPred)
-			if clientMask != nil && !anyMatch {
-				return nil
-			}
-		}
-		if idxModel >= 0 {
-			var anyMatch bool
-			modelMask, anyMatch = buildStringColFilterMask(&cols[idxModel], modelPred)
-			if modelMask != nil && !anyMatch {
-				return nil
-			}
-		}
-		if idxAgentID >= 0 {
-			agentMask, anyAgentMatch = buildStringColFilterMask(&cols[idxAgentID], agentPred)
-			if !useAgentSessionsOr && agentMask != nil && !anyAgentMatch {
-				return nil
-			}
-		}
-		if idxSessionID >= 0 {
-			if f.sessionID != "" {
-				var anyMatch bool
-				sessionMask, anyMatch = buildStringColFilterMask(&cols[idxSessionID], sessionPred)
-				if sessionMask != nil && !anyMatch {
-					return nil
-				}
-			}
-			if useSessionInOnly || useAgentSessionsOr {
-				agentSessionMask, anyAgentSessionMatch = buildStringColFilterMask(&cols[idxSessionID], agentSessionPred)
-			}
-		}
-		if useSessionInOnly {
-			if agentSessionMask != nil && !anyAgentSessionMatch {
-				return nil
-			}
-		} else if useAgentSessionsOr {
-			if agentMask != nil && !anyAgentMatch && agentSessionMask != nil && !anyAgentSessionMatch {
-				return nil
-			}
-		}
-		if idxTenantID >= 0 {
-			var anyMatch bool
-			tenantMask, anyMatch = buildStringColFilterMask(&cols[idxTenantID], tenantPred)
-			if tenantMask != nil && !anyMatch {
-				return nil
-			}
+		masks, keep := plan.prepareBatch(cols)
+		if !keep {
+			return nil
 		}
 
-		// Precompute status == "error" and error_type != "" dictionary masks.
-		statusErrMask, _ := buildStringColFilterMask(&cols[idxStatus], statusErrPred)
-		errTypeNonEmptyMask, _ := buildStringColFilterMask(&cols[idxErrorType], nonEmptyBytesPred)
+		// Precompute status == "error", error_type != "", and cost_source == "estimated" masks.
+		statusErrMask, anyErrStatus := buildStringColFilterMask(&cols[idxStatus], statusErrPred)
+		errTypeNonEmptyMask, anyErrType := buildStringColFilterMask(&cols[idxErrorType], nonEmptyBytesPred)
+		costEstMask, anyCostEst := buildStringColFilterMask(&cols[idxCostSource], costEstPred)
+		batchMayHaveErrors := anyErrStatus || anyErrType
 
 		acc := getWorkerAcc(workerID)
 		cStart := &cols[idxStartNs]
@@ -1040,6 +1247,16 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 		cCacheR := &cols[idxCacheRead]
 		cCacheC := &cols[idxCacheCreate]
 		cCost := &cols[idxCostUSD]
+		cCostSource := &cols[idxCostSource]
+		var cErrGroup *collections.ProjectedColumnSlice
+		if idxErrGroup >= 0 {
+			cErrGroup = &cols[idxErrGroup]
+		}
+
+		var (
+			errDictReady bool
+			errGroupDict []uint64
+		)
 
 		batchMatched := 0
 		for r := 0; r < rows; r++ {
@@ -1053,31 +1270,7 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 			if f.untilNs > 0 && startNs > f.untilNs {
 				continue
 			}
-			if idxTenantID >= 0 && !matchStringColAt(&cols[idxTenantID], r, tenantMask, tenantPred) {
-				continue
-			}
-			if idxRepo >= 0 && !matchStringColAt(&cols[idxRepo], r, repoMask, repoPred) {
-				continue
-			}
-			if idxClient >= 0 && !matchStringColAt(&cols[idxClient], r, clientMask, clientPred) {
-				continue
-			}
-			if idxModel >= 0 && !matchStringColAt(&cols[idxModel], r, modelMask, modelPred) {
-				continue
-			}
-			if f.sessionID != "" && !matchStringColAt(&cols[idxSessionID], r, sessionMask, sessionPred) {
-				continue
-			}
-			if useSessionInOnly {
-				if !matchStringColAt(&cols[idxSessionID], r, agentSessionMask, agentSessionPred) {
-					continue
-				}
-			} else if useAgentSessionsOr {
-				if !matchStringColAt(&cols[idxAgentID], r, agentMask, agentPred) &&
-					!matchStringColAt(&cols[idxSessionID], r, agentSessionMask, agentSessionPred) {
-					continue
-				}
-			} else if idxAgentID >= 0 && !matchStringColAt(&cols[idxAgentID], r, agentMask, agentPred) {
+			if !plan.matchRow(cols, &masks, r) {
 				continue
 			}
 
@@ -1092,34 +1285,48 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 				}
 			}
 
-			acc.traceHashes[projectedStringHashAt(cTrace, r)] = struct{}{}
+			acc.traceHashes.Add(projectedStringHashAt(cTrace, r))
 			acc.inputTokens += projectedInt64At(cInTok, r)
 			acc.outputTokens += projectedInt64At(cOutTok, r)
 			acc.reasoningTokens += projectedInt64At(cReasTok, r)
 			acc.cacheReadTokens += projectedInt64At(cCacheR, r)
 			acc.cacheCreateTokens += projectedInt64At(cCacheC, r)
 			acc.costUSD += projectedFloat64At(cCost, r)
-
-			if dur := projectedInt64At(cDur, r); dur > 0 {
-				acc.durations = append(acc.durations, dur)
+			if !acc.costEstimated && anyCostEst && matchStringColAt(cCostSource, r, costEstMask, costEstPred) {
+				acc.costEstimated = true
 			}
 
-			isErrStatus := matchStringColAt(cStatus, r, statusErrMask, statusErrPred)
-			hasErrType := matchStringColAt(cErrType, r, errTypeNonEmptyMask, nonEmptyBytesPred)
-			if isErrStatus || hasErrType {
-				acc.errorSpans++
-				errTypeBytes := projectedBytesAt(cErrType, r)
-				et, ok := acc.errTypes[string(errTypeBytes)]
-				if !ok {
-					et = string(errTypeBytes)
-					acc.errTypes[et] = et
+			if dur := projectedInt64At(cDur, r); dur > 0 {
+				acc.sketch.Add(dur)
+			}
+
+			if batchMayHaveErrors {
+				isErrStatus := anyErrStatus && matchStringColAt(cStatus, r, statusErrMask, statusErrPred)
+				hasErrType := anyErrType && matchStringColAt(cErrType, r, errTypeNonEmptyMask, nonEmptyBytesPred)
+				if isErrStatus || hasErrType {
+					acc.errorSpans++
+					et := acc.internErrorType(projectedBytesAt(cErrType, r))
+					if redact {
+						group := xxh3.HashString("type:" + et)
+						acc.addGroupedError(group, startNs, et, cTrace, cSpan, r)
+					} else {
+						if !errDictReady {
+							errDictReady = true
+							errGroupDict = buildErrGroupDict(cErrGroup)
+						}
+						if group := projectedErrGroupAt(cErrGroup, r, errGroupDict); group != 0 {
+							acc.addGroupedError(group, startNs, et, cTrace, cSpan, r)
+						} else {
+							// Pre-B4 unbackfilled legacy span or encrypted span (ErrorGroup == "").
+							acc.legacyErrSpans = append(acc.legacyErrSpans, errorSpan{
+								startNs:   startNs,
+								traceID:   strings.Clone(projectedStringAt(cTrace, r)),
+								spanID:    strings.Clone(projectedStringAt(cSpan, r)),
+								errorType: et,
+							})
+						}
+					}
 				}
-				acc.errSpans = append(acc.errSpans, errorSpan{
-					startNs:   startNs,
-					traceID:   strings.Clone(projectedStringAt(cTrace, r)),
-					spanID:    strings.Clone(projectedStringAt(cSpan, r)),
-					errorType: et,
-				})
 			}
 		}
 		if explicitMaxScan > 0 && batchMatched > 0 {
@@ -1140,8 +1347,12 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 	}
 
 	// Merge worker-local accumulators.
-	totalDur := 0
-	totalTracesEst := 0
+	var (
+		mergedTraces   compactHashSet
+		mergedSketch   latencySketch
+		byGroup        map[uint64]*errorGroupAcc
+		legacyErrSpans []errorSpan
+	)
 	for _, acc := range workerAccs {
 		if acc == nil {
 			continue
@@ -1154,8 +1365,7 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 		res.CacheReadTokens += acc.cacheReadTokens
 		res.CacheCreateTokens += acc.cacheCreateTokens
 		res.CostUSD += acc.costUSD
-		totalDur += len(acc.durations)
-		totalTracesEst += len(acc.traceHashes)
+		res.CostEstimated = res.CostEstimated || acc.costEstimated
 	}
 
 	// Preserve explicit caller-requested MaxScanSpans > 0 truncation parity
@@ -1165,80 +1375,199 @@ func (s *TraceStore) computeRollupsColumnarOnce(ctx context.Context, f spanScanF
 		return res, true, nil
 	}
 
-	// Distinct trace count.
-	mergedTraces := make(map[uint64]struct{}, totalTracesEst)
-	durations := make([]int64, 0, totalDur)
-	errSpans := make([]errorSpan, 0, res.ErrorSpans)
 	for _, acc := range workerAccs {
 		if acc == nil {
 			continue
 		}
-		for h := range acc.traceHashes {
-			mergedTraces[h] = struct{}{}
+		mergedTraces.Merge(&acc.traceHashes)
+		mergedSketch.Merge(&acc.sketch)
+		if len(acc.errGroups) > 0 {
+			if byGroup == nil {
+				byGroup = make(map[uint64]*errorGroupAcc, len(acc.errGroups))
+			}
+			for g, weg := range acc.errGroups {
+				dst := byGroup[g]
+				if dst == nil {
+					byGroup[g] = weg
+					continue
+				}
+				if compareErrorSpans(weg.newest, dst.newest) < 0 {
+					dst.newest = weg.newest
+				}
+				for et, n := range weg.types {
+					dst.types[et] += n
+				}
+			}
 		}
-		durations = append(durations, acc.durations...)
-		errSpans = append(errSpans, acc.errSpans...)
+		if len(acc.legacyErrSpans) > 0 {
+			legacyErrSpans = append(legacyErrSpans, acc.legacyErrSpans...)
+		}
 	}
 
-	res.TotalTraces = len(mergedTraces)
+	res.TotalTraces = mergedTraces.Len()
 	res.setCacheHitPct()
 
-	res.LatencySamples = len(durations)
-	if len(durations) > 0 {
-		sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
-		res.P50LatencyMs = float64(percentileInt64(durations, 0.50))
-		res.P95LatencyMs = float64(percentileInt64(durations, 0.95))
+	res.LatencySamples = int(mergedSketch.Count())
+	if res.LatencySamples > 0 {
+		res.P50LatencyMs, res.P95LatencyMs = mergedSketch.Quantiles50And95()
+		res.LatencyErrorPct = latencySketchMaxErrorPct
 	}
 
 	docFetches := 0
-	if len(errSpans) > 0 {
-		grouper := errorGrouper{redact: f.scope != nil && f.scope.redactPayloads}
-		if grouper.redact {
-			for _, sp := range errSpans {
-				grouper.add(sp, "", "")
+	if len(byGroup) > 0 || len(legacyErrSpans) > 0 {
+		var (
+			reader           *doccodec.Reader
+			docs             errorDocReader
+			beforeReadsFired bool
+			legacySamples    map[uint64]errorSample
+		)
+		defer func() {
+			if reader != nil {
+				_ = reader.Close()
 			}
-			if res.TopErrors, err = grouper.groups(nil); err != nil {
-				return res, false, err
+		}()
+		ensureReader := func() error {
+			if reader != nil {
+				return nil
 			}
-		} else {
-			reader, err := doccodec.NewReader(col)
-			if err != nil {
-				return res, false, err
+			var rErr error
+			reader, rErr = doccodec.NewReader(col)
+			if rErr != nil {
+				return rErr
 			}
-			defer reader.Close()
-			docs := errorDocReader{ctx: rlsCtx, reader: reader}
-			if err := docs.addMessages(errSpans, &grouper); err != nil {
-				return res, false, err
-			}
-			if res.TopErrors, err = grouper.groups(func(sp errorSpan) (string, error) {
-				return docs.encryptedSample(s.opts.PayloadCipher, sp)
-			}); err != nil {
-				return res, false, err
-			}
-			docFetches = docs.reads
+			docs = errorDocReader{ctx: rlsCtx, reader: reader}
+			return nil
 		}
+
+		if !redact && len(legacyErrSpans) > 0 {
+			if err := ensureReader(); err != nil {
+				return res, false, err
+			}
+			beforeReadsFired = true
+			if beforeErrorDocReads != nil {
+				beforeErrorDocReads()
+			}
+			slices.SortFunc(legacyErrSpans, compareErrorSpans)
+			if byGroup == nil {
+				byGroup = make(map[uint64]*errorGroupAcc, min(len(legacyErrSpans), maxDistinctErrorGroups))
+			}
+			legacySamples = make(map[uint64]errorSample, min(len(legacyErrSpans), maxDistinctErrorGroups))
+			for _, sp := range legacyErrSpans {
+				doc, found, err := docs.read(sp)
+				if err != nil {
+					return res, false, err
+				}
+				if !found {
+					return res, false, errErrorDocMissing
+				}
+				var text errorTextKind
+				sp.errorType, sp.group, text = errorGroupOf(sp.errorType, doc.message, doc.encAlg, doc.group, false)
+				if text == encryptedErrorText {
+					sp.encrypted = true
+					sp.cipherHash = xxh3.HashString(doc.message)
+				}
+				dst := byGroup[sp.group]
+				if dst == nil {
+					dst = &errorGroupAcc{newest: sp, types: make(map[string]int, 1)}
+					byGroup[sp.group] = dst
+				} else if compareErrorSpans(sp, dst.newest) < 0 {
+					dst.newest = sp
+				}
+				dst.types[sp.errorType]++
+				if text == plainErrorText {
+					if cur, ok := legacySamples[sp.group]; !ok || compareErrorSpans(sp, cur.span) < 0 {
+						legacySamples[sp.group] = errorSample{span: sp, text: clipSampleMessage(doc.message)}
+					}
+				}
+			}
+		}
+
+		accs := make([]*errorGroupAcc, 0, len(byGroup))
+		for _, acc := range byGroup {
+			accs = append(accs, acc)
+		}
+		slices.SortFunc(accs, func(a, b *errorGroupAcc) int {
+			return compareErrorSpans(a.newest, b.newest)
+		})
+		other := 0
+		if len(accs) > maxDistinctErrorGroups {
+			for _, acc := range accs[maxDistinctErrorGroups:] {
+				for _, n := range acc.types {
+					other += n
+				}
+			}
+			accs = accs[:maxDistinctErrorGroups]
+		}
+
+		res.TopErrors, err = topErrorGroups(accs, other, func(acc *errorGroupAcc) (string, string, error) {
+			if redact {
+				return acc.newest.traceID, "", nil
+			}
+			if acc.newest.encrypted {
+				if err := ensureReader(); err != nil {
+					return "", "", err
+				}
+				msg, err := docs.encryptedSample(s.opts.PayloadCipher, acc.newest)
+				return acc.newest.traceID, msg, err
+			}
+			if sample, ok := legacySamples[acc.newest.group]; ok &&
+				sample.span.startNs == acc.newest.startNs &&
+				sample.span.traceID == acc.newest.traceID &&
+				sample.span.spanID == acc.newest.spanID {
+				return acc.newest.traceID, sample.text, nil
+			}
+			if acc.newest.group == xxh3.HashString("type:"+acc.newest.errorType) {
+				return acc.newest.traceID, "", nil
+			}
+			if err := ensureReader(); err != nil {
+				return "", "", err
+			}
+			if !beforeReadsFired {
+				beforeReadsFired = true
+				if beforeErrorDocReads != nil {
+					beforeErrorDocReads()
+				}
+			}
+			doc, found, err := docs.read(acc.newest)
+			if err != nil {
+				return "", "", err
+			}
+			if !found {
+				return "", "", errErrorDocMissing
+			}
+			if doc.encAlg != "" {
+				if s.opts.PayloadCipher == nil {
+					return acc.newest.traceID, "", nil
+				}
+				dec, err := decryptSpanField(rlsCtx, s.opts.PayloadCipher, doc.tenantID, acc.newest.traceID, acc.newest.spanID, "error_message", doc.message)
+				if err != nil {
+					return "", "", err
+				}
+				return acc.newest.traceID, clipSampleMessage(dec), nil
+			}
+			if doc.message == "" {
+				if sample, ok := legacySamples[acc.newest.group]; ok {
+					return acc.newest.traceID, sample.text, nil
+				}
+				return acc.newest.traceID, "", nil
+			}
+			return acc.newest.traceID, clipSampleMessage(doc.message), nil
+		})
+		if err != nil {
+			return res, false, err
+		}
+		docFetches = docs.reads
 	}
 
 	res.MetricPaths = columnarMetricPaths(docFetches)
 	res.ColumnarAggUsed = true
 	res.DocFetches = docFetches
-	if len(errSpans) == 0 || (f.scope != nil && f.scope.redactPayloads) {
+	if docFetches == 0 {
 		res.ExecutionPath = ExecutionPathTypedColumnPart
 	} else {
 		res.ExecutionPath = ExecutionPathTypedColumnPartHybrid
 	}
 	return res, false, nil
-}
-
-// anyCostEstimated reads matching spans until one has an estimated cost. It also
-// returns true when the scan stops early, because an estimate cannot be ruled out.
-// The caller must not hold s.mu.
-func (s *TraceStore) anyCostEstimated(ctx context.Context, f spanScanFilter) (found bool, reads int, err error) {
-	_, reads, truncated, err := s.scanFilteredSpansWithStatsStoppable(ctx, f, func(rec *SpanRecord, _ bool) bool {
-		found = found || rec.CostSource == costEstimated
-		return !found
-	}, nil)
-	return found || truncated, reads, err
 }
 
 // errorDocReader reads the documents of error spans and counts the reads.
@@ -1278,27 +1607,6 @@ func (r *errorDocReader) read(sp errorSpan) (out errorDoc, found bool, err error
 	}
 	out, err = decodeErrorDoc(doc, &r.scratch)
 	return out, err == nil, err
-}
-
-// addMessages adds each span to g with the message from its document, newest first.
-func (r *errorDocReader) addMessages(spans []errorSpan, g *errorGrouper) error {
-	if beforeErrorDocReads != nil {
-		beforeErrorDocReads()
-	}
-	slices.SortFunc(spans, compareErrorSpans)
-	g.spans = make([]errorSpan, 0, len(spans))
-	for _, sp := range spans {
-		doc, found, err := r.read(sp)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return errErrorDocMissing
-		}
-		sp.storedGroup = doc.group
-		g.add(sp, doc.message, doc.encAlg)
-	}
-	return nil
 }
 
 // encryptedSample reads the document of sp again and decrypts its message. It
@@ -1346,6 +1654,7 @@ func columnarMetricPaths(docFetches int) map[string]string {
 	return map[string]string{
 		"totals_and_tokens": ExecutionPathTypedColumnPart,
 		"cost_usd":          ExecutionPathTypedColumnPart,
+		"cost_estimated":    ExecutionPathTypedColumnPart,
 		"latency_quantiles": ExecutionPathTypedColumnPartQuantile,
 		"top_errors":        topErrorsPath,
 	}

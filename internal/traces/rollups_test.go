@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -15,9 +16,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/crypto"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 )
 
 func assertRollupParity(t *testing.T, label string, got, want TraceRollups) {
@@ -52,11 +55,25 @@ func assertRollupParity(t *testing.T, label string, got, want TraceRollups) {
 	if math.Abs(got.CostUSD-want.CostUSD) > 1e-9 {
 		t.Fatalf("%s CostUSD=%.12f, want %.12f", label, got.CostUSD, want.CostUSD)
 	}
-	if got.P50LatencyMs != want.P50LatencyMs {
-		t.Fatalf("%s P50LatencyMs=%v, want %v", label, got.P50LatencyMs, want.P50LatencyMs)
+	if got.CostEstimated != want.CostEstimated {
+		t.Fatalf("%s CostEstimated=%v, want %v", label, got.CostEstimated, want.CostEstimated)
 	}
-	if got.P95LatencyMs != want.P95LatencyMs {
-		t.Fatalf("%s P95LatencyMs=%v, want %v", label, got.P95LatencyMs, want.P95LatencyMs)
+	errPct := max(got.LatencyErrorPct, want.LatencyErrorPct)
+	if errPct == 0 {
+		if got.P50LatencyMs != want.P50LatencyMs {
+			t.Fatalf("%s P50LatencyMs=%v, want %v", label, got.P50LatencyMs, want.P50LatencyMs)
+		}
+		if got.P95LatencyMs != want.P95LatencyMs {
+			t.Fatalf("%s P95LatencyMs=%v, want %v", label, got.P95LatencyMs, want.P95LatencyMs)
+		}
+	} else {
+		tol := errPct/100.0 + 1e-9
+		if math.Abs(got.P50LatencyMs-want.P50LatencyMs) > tol*math.Abs(want.P50LatencyMs) {
+			t.Fatalf("%s P50LatencyMs=%v, want %v (within %.2f%%)", label, got.P50LatencyMs, want.P50LatencyMs, errPct)
+		}
+		if math.Abs(got.P95LatencyMs-want.P95LatencyMs) > tol*math.Abs(want.P95LatencyMs) {
+			t.Fatalf("%s P95LatencyMs=%v, want %v (within %.2f%%)", label, got.P95LatencyMs, want.P95LatencyMs, errPct)
+		}
 	}
 	if got.LatencySamples != want.LatencySamples {
 		t.Fatalf("%s LatencySamples=%d, want %d", label, got.LatencySamples, want.LatencySamples)
@@ -290,12 +307,14 @@ func TestRollups_ColumnarParityWithRowScan(t *testing.T) {
 				t.Fatalf("ColumnarAggUsed=%v, want %v (path=%q)", got.ColumnarAggUsed, tc.wantColumnar, got.ExecutionPath)
 			}
 			if tc.wantColumnar {
-				reads := got.DocFetches - costSourceReads(t, colStore, colQ, got)
-				if tc.wantZeroDocFetch && reads != 0 {
-					t.Fatalf("expected no reads besides the cost source, got %d", reads)
+				if got.MetricPaths["cost_estimated"] != ExecutionPathTypedColumnPart {
+					t.Fatalf("expected cost_estimated via typed_column_part, got %q", got.MetricPaths["cost_estimated"])
 				}
-				if reads > got.ErrorSpans {
-					t.Fatalf("expected reads (%d) <= matching error spans (%d)", reads, got.ErrorSpans)
+				if tc.wantZeroDocFetch && got.DocFetches != 0 {
+					t.Fatalf("expected 0 doc fetches, got %d", got.DocFetches)
+				}
+				if got.DocFetches > len(got.TopErrors) {
+					t.Fatalf("expected DocFetches (%d) <= len(TopErrors) (%d)", got.DocFetches, len(got.TopErrors))
 				}
 			}
 			if tc.wantExecutionPath != "" && got.ExecutionPath != tc.wantExecutionPath {
@@ -334,19 +353,6 @@ func TestRollups_ColumnarParityWithRowScan(t *testing.T) {
 		t.Fatalf("expected ColumnarAggUsed=true after Prune mutations, got path=%q", gotPost.ExecutionPath)
 	}
 	assertRollupParity(t, "post_prune_tenant_a", gotPost, wantPost)
-}
-
-// costSourceReads returns how many of res.DocFetches looked for an estimated cost.
-func costSourceReads(t *testing.T, ts *TraceStore, q RollupQuery, res TraceRollups) int {
-	t.Helper()
-	if res.MetricPaths["cost_estimated"] == "" {
-		return 0
-	}
-	found, reads, err := ts.anyCostEstimated(context.Background(), q.filter(time.Now()))
-	if err != nil || found != res.CostEstimated {
-		t.Fatalf("anyCostEstimated = %v, %v, want %v", found, err, res.CostEstimated)
-	}
-	return reads
 }
 
 func TestRollupsColumnar_CostEstimated(t *testing.T) {
@@ -1256,8 +1262,11 @@ func TestRollups_GroupErrorsByMessage(t *testing.T) {
 		}
 		seen[g.Fingerprint] = true
 	}
-	if got.DocFetches != 7 {
-		t.Fatalf("DocFetches=%d, want one per error span (7)", got.DocFetches)
+	if got.DocFetches > len(got.TopErrors) {
+		t.Fatalf("DocFetches=%d, want <= len(TopErrors) (%d)", got.DocFetches, len(got.TopErrors))
+	}
+	if got.DocFetches != 2 {
+		t.Fatalf("DocFetches=%d, want 2 (1 sample fetch per non-empty-message top group)", got.DocFetches)
 	}
 }
 
@@ -2369,4 +2378,492 @@ func TestComputeRollups_StandaloneAgentSessionsSharedFilterBoundsAndCostSource(t
 		t.Fatalf("standalone AgentSessions leaked CostEstimated from unrelated session: col=%v row=%v, want false/false", gotFull.CostEstimated, wantFull.CostEstimated)
 	}
 	assertRollupParity(t, "standalone_agent_sessions_cost_estimated", gotFull, wantFull)
+}
+
+func TestWriteSpans_PopulatesErrorGroupAndPreservesRedaction(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	// 1. OTLP normalizeSpan & normalizeLogRecord populate ErrorGroup for unencrypted error spans.
+	otlpErrSpan, ok := normalizeSpan(otlpResourceMeta{}, nil, otlpSpan{
+		TraceID:       "abcdef0123456789abcdef0123456789",
+		SpanID:        "1111222233334444",
+		StartNs:       base.UnixNano(),
+		StatusCode:    2,
+		StatusMessage: "Shard 7 timed out after 30s",
+		Attrs:         []otlpAttr{{Key: "error.type", Kind: otlpValString, StrVal: "timeout"}},
+	})
+	if !ok {
+		t.Fatalf("normalizeSpan failed")
+	}
+	_, wantGrp, _ := errorGroupOf("timeout", "Shard 7 timed out after 30s", "", "", false)
+	if otlpErrSpan.ErrorGroup != fingerprint(wantGrp) {
+		t.Fatalf("normalizeSpan ErrorGroup=%q, want %q", otlpErrSpan.ErrorGroup, fingerprint(wantGrp))
+	}
+	otlpOKSpan, ok := normalizeSpan(otlpResourceMeta{}, nil, otlpSpan{
+		TraceID:    "abcdef0123456789abcdef0123456789",
+		SpanID:     "1111222233334445",
+		StartNs:    base.UnixNano(),
+		StatusCode: 1,
+	})
+	if !ok || otlpOKSpan.ErrorGroup != "" {
+		t.Fatalf("normalizeSpan OK ErrorGroup=%q, want empty", otlpOKSpan.ErrorGroup)
+	}
+	otlpErrLog, ok := normalizeLogRecord(otlpResourceMeta{}, nil, otlpScope{}, otlpLogRecord{
+		TraceID:        "abcdef0123456789abcdef0123456789",
+		TimeNs:         base.UnixNano(),
+		SeverityNumber: 17,
+		Body:           "Shard 99 timed out after 12s",
+	}, nil)
+	if !ok || otlpErrLog.ErrorGroup != fingerprint(wantGrp) {
+		t.Fatalf("normalizeLogRecord ErrorGroup=%q, want %q", otlpErrLog.ErrorGroup, fingerprint(wantGrp))
+	}
+
+	// 2. Plain WriteSpans populates ErrorGroup on error spans (and overwrites untrusted caller ErrorGroup).
+	plainStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "plain-db"), TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore plain: %v", err)
+	}
+	defer plainStore.Close()
+
+	if _, err := plainStore.WriteSpans(ctx, []SpanRecord{
+		{
+			TraceID: "tr-p1", SpanID: "sp-1", Status: "error", ErrorType: "timeout",
+			ErrorMessage: "Shard 7 timed out after 30s", ErrorGroup: "deadbeefdeadbeef",
+			StartNs: base.Add(-2 * time.Minute).UnixNano(), DurationMs: 120,
+		},
+		{
+			TraceID: "tr-p2", SpanID: "sp-2", Status: "error", ErrorType: "timeout",
+			ErrorMessage: "Shard 42 timed out after 5s",
+			StartNs:      base.Add(-1 * time.Minute).UnixNano(), DurationMs: 150,
+		},
+		{
+			TraceID: "tr-ok", SpanID: "sp-3", Status: "ok", ErrorGroup: "badbadbadbadbad0",
+			StartNs: base.UnixNano(), DurationMs: 50,
+		},
+	}); err != nil {
+		t.Fatalf("plainStore.WriteSpans: %v", err)
+	}
+
+	sp1, found, err := plainStore.GetSpan(ctx, "tr-p1", "sp-1")
+	if err != nil || !found || sp1.ErrorGroup != fingerprint(wantGrp) {
+		t.Fatalf("plain sp1 ErrorGroup=%q found=%v err=%v, want %q", sp1.ErrorGroup, found, err, fingerprint(wantGrp))
+	}
+	sp2, found, err := plainStore.GetSpan(ctx, "tr-p2", "sp-2")
+	if err != nil || !found || sp2.ErrorGroup != sp1.ErrorGroup {
+		t.Fatalf("plain sp2 ErrorGroup=%q, want %q", sp2.ErrorGroup, sp1.ErrorGroup)
+	}
+	spOK, found, err := plainStore.GetSpan(ctx, "tr-ok", "sp-3")
+	if err != nil || !found || spOK.ErrorGroup != "" {
+		t.Fatalf("plain ok span ErrorGroup=%q, want empty", spOK.ErrorGroup)
+	}
+
+	// Redacted caller on GetSpanScoped and ComputeRollups MUST ignore ErrorGroup and never leak it.
+	sp1Redacted, found, err := plainStore.GetSpanScoped(ctx, "tr-p1", "sp-1", &SecurityContext{RedactPayloads: true})
+	if err != nil || !found || sp1Redacted.ErrorGroup != "" || sp1Redacted.ErrorMessage != "" {
+		t.Fatalf("redacted GetSpanScoped leaked ErrorGroup/ErrorMessage: %+v", sp1Redacted)
+	}
+	redactedRoll, err := plainStore.ComputeRollups(ctx, RollupQuery{
+		SinceNs:       base.Add(-time.Hour).UnixNano(),
+		UntilNs:       base.Add(time.Hour).UnixNano(),
+		ForceColumnar: true,
+		Scope:         &SecurityContext{RedactPayloads: true},
+	})
+	if err != nil {
+		t.Fatalf("redacted ComputeRollups: %v", err)
+	}
+	_, wantTypeGrp, _ := errorGroupOf("timeout", "", "", "", true)
+	if !redactedRoll.ColumnarAggUsed || redactedRoll.DocFetches != 0 || len(redactedRoll.TopErrors) != 1 ||
+		redactedRoll.TopErrors[0].Fingerprint != fingerprint(wantTypeGrp) ||
+		redactedRoll.TopErrors[0].SampleMessage != "" || redactedRoll.TopErrors[0].Count != 2 {
+		t.Fatalf("redacted rollup=%+v, want 0 doc fetches and type-only group %q", redactedRoll, fingerprint(wantTypeGrp))
+	}
+
+	// 3. Encrypted WriteSpans MUST NOT persist plaintext message fingerprints in ErrorGroup.
+	encStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "enc-db"), TraceStoreOptions{
+		PayloadCipher: xorQueryTestCipher{key: 0x5a},
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore enc: %v", err)
+	}
+	defer encStore.Close()
+	if _, err := encStore.WriteSpans(ctx, []SpanRecord{
+		{
+			TraceID: "tr-e1", SpanID: "sp-1", Status: "error", ErrorType: "timeout",
+			ErrorMessage: "secret zebrafish failure 1", ErrorGroup: fingerprint(wantGrp),
+			StartNs: base.Add(-time.Minute).UnixNano(), DurationMs: 80,
+		},
+	}); err != nil {
+		t.Fatalf("encStore.WriteSpans: %v", err)
+	}
+	spE1, found, err := encStore.GetSpan(ctx, "tr-e1", "sp-1")
+	if err != nil || !found || spE1.ErrorGroup != "" {
+		t.Fatalf("encrypted span leaked ErrorGroup=%q (found=%v err=%v), want empty", spE1.ErrorGroup, found, err)
+	}
+
+	// 4. Legacy pre-B4 span (ErrorGroup == "" on disk) falls back cleanly without dropping counts or panicking.
+	rawLegacy, err := marshalSpanForStorage(&SpanRecord{
+		TraceID: "tr-legacy", SpanID: "sp-legacy", Status: "error", ErrorType: "timeout",
+		ErrorMessage: "Shard 99 timed out after 1s", ErrorGroup: "",
+		StartNs: base.Add(-30 * time.Second).UnixNano(), StartNsDesc: startNsDesc(base.Add(-30 * time.Second).UnixNano()),
+		DurationMs: 200,
+	})
+	if err != nil {
+		t.Fatalf("marshal legacy span: %v", err)
+	}
+	if _, err := doccodec.InsertBatchJSON(plainStore.spansCollection(), [][]byte{SpanKey("tr-legacy", "sp-legacy")}, [][]byte{rawLegacy}); err != nil {
+		t.Fatalf("insert legacy span: %v", err)
+	}
+	mixedRoll, err := plainStore.ComputeRollups(ctx, RollupQuery{
+		SinceNs:       base.Add(-time.Hour).UnixNano(),
+		UntilNs:       base.Add(time.Hour).UnixNano(),
+		ForceColumnar: true,
+	})
+	if err != nil {
+		t.Fatalf("mixed legacy+post-B4 ComputeRollups: %v", err)
+	}
+	if mixedRoll.ErrorSpans != 3 || len(mixedRoll.TopErrors) != 1 || mixedRoll.TopErrors[0].Count != 3 ||
+		mixedRoll.TopErrors[0].Fingerprint != fingerprint(wantGrp) ||
+		mixedRoll.TopErrors[0].SampleTraceID != "tr-legacy" ||
+		mixedRoll.TopErrors[0].SampleMessage != "Shard 99 timed out after 1s" {
+		t.Fatalf("mixed legacy+post-B4 rollup=%+v, want 3 merged errors in %q sampled from tr-legacy", mixedRoll, fingerprint(wantGrp))
+	}
+}
+
+func TestComputeRollups_ErrorGroupZeroBulkDocFetches(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	rowStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "row-zero-bulk"), TraceStoreOptions{DisableColumnar: true})
+	if err != nil {
+		t.Fatalf("OpenTraceStore row: %v", err)
+	}
+	defer rowStore.Close()
+	colStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "col-zero-bulk"), TraceStoreOptions{DisableColumnar: false})
+	if err != nil {
+		t.Fatalf("OpenTraceStore col: %v", err)
+	}
+	defer colStore.Close()
+
+	// Seed 400 error spans across 4 distinct error groups + 100 ok spans, with
+	// estimated costs only on repo-est and reported costs only on repo-rep.
+	errTemplates := []struct {
+		errType string
+		fmtMsg  string
+	}{
+		{"timeout", "upstream shard %d timed out after 30s"},
+		{"rate_limit", "tenant quota exceeded for request %d"},
+		{"tool_failure", "command exited with status %d"},
+		{"context_length", "prompt exceeded limit by %d tokens"},
+	}
+	spans := make([]SpanRecord, 0, 500)
+	for i := 0; i < 500; i++ {
+		repo := "org/repo-est"
+		costSrc := costEstimated
+		if i%2 == 1 {
+			repo = "org/repo-rep"
+			costSrc = costReported
+		}
+		sp := SpanRecord{
+			TraceID:     fmt.Sprintf("tr-%04d", i/2),
+			SpanID:      fmt.Sprintf("sp-%04d", i),
+			Repo:        repo,
+			Client:      "codex",
+			Model:       "gpt-5",
+			OpName:      "chat",
+			Status:      "ok",
+			StartNs:     base.Add(-time.Duration(i) * time.Minute).UnixNano(),
+			DurationMs:  int64(25 + (i*31)%1800),
+			InputTokens: 400,
+			CostUSD:     0.01,
+			CostSource:  costSrc,
+		}
+		if i < 400 {
+			tmpl := errTemplates[i%len(errTemplates)]
+			sp.Status = "error"
+			sp.ErrorType = tmpl.errType
+			sp.ErrorMessage = fmt.Sprintf(tmpl.fmtMsg, i)
+		}
+		spans = append(spans, sp)
+	}
+	if _, err := rowStore.WriteSpans(ctx, spans); err != nil {
+		t.Fatalf("rowStore.WriteSpans: %v", err)
+	}
+	if _, err := colStore.WriteSpans(ctx, spans); err != nil {
+		t.Fatalf("colStore.WriteSpans: %v", err)
+	}
+
+	// 1. Unredacted rollup over 400 error spans in 4 groups: DocFetches MUST be <= len(TopErrors) (4),
+	// NOT 400, and cost_estimated MUST be served natively via typed_column_part (0 post-columnar scans).
+	qAll := RollupQuery{
+		SinceNs:       base.Add(-24 * time.Hour).UnixNano(),
+		UntilNs:       base.Add(time.Hour).UnixNano(),
+		ForceColumnar: true,
+	}
+	wantAll, err := rowStore.ComputeRollups(ctx, qAll)
+	if err != nil {
+		t.Fatalf("rowStore qAll: %v", err)
+	}
+	gotAll, err := colStore.ComputeRollups(ctx, qAll)
+	if err != nil {
+		t.Fatalf("colStore qAll: %v", err)
+	}
+	if !gotAll.ColumnarAggUsed {
+		t.Fatalf("expected ColumnarAggUsed=true, got path=%q", gotAll.ExecutionPath)
+	}
+	if gotAll.MetricPaths["cost_estimated"] != ExecutionPathTypedColumnPart {
+		t.Fatalf("expected cost_estimated=%q, got %q", ExecutionPathTypedColumnPart, gotAll.MetricPaths["cost_estimated"])
+	}
+	if gotAll.ErrorSpans != 400 || len(gotAll.TopErrors) != 4 {
+		t.Fatalf("expected 400 error spans in 4 groups, got errors=%d groups=%d", gotAll.ErrorSpans, len(gotAll.TopErrors))
+	}
+	if gotAll.DocFetches > len(gotAll.TopErrors) {
+		t.Fatalf("expected DocFetches (%d) <= len(TopErrors) (%d)", gotAll.DocFetches, len(gotAll.TopErrors))
+	}
+	if !gotAll.CostEstimated {
+		t.Fatalf("expected CostEstimated=true")
+	}
+	assertRollupParity(t, "zero_bulk_doc_fetches_all", gotAll, wantAll)
+
+	// 2. Reported-only subset: CostEstimated MUST be false with 0 post-columnar scans.
+	qRep := qAll
+	qRep.Repo = "org/repo-rep"
+	wantRep, err := rowStore.ComputeRollups(ctx, qRep)
+	if err != nil {
+		t.Fatalf("rowStore qRep: %v", err)
+	}
+	gotRep, err := colStore.ComputeRollups(ctx, qRep)
+	if err != nil {
+		t.Fatalf("colStore qRep: %v", err)
+	}
+	if gotRep.CostEstimated || wantRep.CostEstimated {
+		t.Fatalf("expected CostEstimated=false for reported-only repo, got col=%v row=%v", gotRep.CostEstimated, wantRep.CostEstimated)
+	}
+	if gotRep.DocFetches > len(gotRep.TopErrors) {
+		t.Fatalf("repo-rep DocFetches=%d, want <= %d", gotRep.DocFetches, len(gotRep.TopErrors))
+	}
+	assertRollupParity(t, "zero_bulk_doc_fetches_reported_only", gotRep, wantRep)
+
+	// 3. Redacted caller: MUST perform 0 doc fetches.
+	qRed := qAll
+	qRed.Scope = &SecurityContext{RedactPayloads: true}
+	gotRed, err := colStore.ComputeRollups(ctx, qRed)
+	if err != nil {
+		t.Fatalf("colStore qRed: %v", err)
+	}
+	if gotRed.DocFetches != 0 || gotRed.ExecutionPath != ExecutionPathTypedColumnPart {
+		t.Fatalf("redacted expected 0 doc fetches & typed_column_part, got fetches=%d path=%q", gotRed.DocFetches, gotRed.ExecutionPath)
+	}
+}
+
+func TestEnsureCollections_ReconcileColumnSidecarsOnlineUpgrade(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "upgrade-db")
+	dbDir := filepath.Join(dir, "db")
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	preB4Cols := spanColumnarColumns()[:18] // exact pre-B4 18-column schema without error_group, cost_source, op_name
+
+	// Step 1: Create a populated pre-B4 18-column spans collection directly using TreeDB.
+	opts := TraceStoreOptions{}.withDefaults()
+	tdbOpts := buildTraceStoreTreeDBOptions(treedb.ProfileCommandWALDurable, dbDir, opts)
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(tdbOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: ColSpans,
+		Options: collections.CollectionOptions{
+			DocumentFormat:          collections.DocumentFormatTemplateV1,
+			DataRootStoragePolicy:   collections.RootStorageDefault,
+			IndexStateStoragePolicy: collections.RootStorageDefault,
+			PrimaryLayout:           collections.PrimaryLayoutRow,
+			ColumnSidecars: &collections.ProjectedColumnSidecarsConfig{
+				Columns: preB4Cols,
+			},
+		},
+		Indexes: []collections.IndexDefinition{
+			{Name: "trace_id", Field: "trace_id", ValueType: collections.IndexValueString},
+			{Name: "session_id", Field: "session_id", ValueType: collections.IndexValueString},
+			{Name: "agent_id", Field: "agent_id", ValueType: collections.IndexValueString},
+			{Name: "repo", Field: "repo", ValueType: collections.IndexValueString},
+			{Name: "model", Field: "model", ValueType: collections.IndexValueString},
+			{Name: "tool_name", Field: "tool_name", ValueType: collections.IndexValueString},
+			{Name: "status", Field: "status", ValueType: collections.IndexValueString},
+			{Name: "start_ns", Field: "start_ns", ValueType: collections.IndexValueInt64},
+			{Name: "start_ns_desc", Field: "start_ns_desc", ValueType: collections.IndexValueInt64},
+			{Name: "tenant_id", Field: "tenant_id", ValueType: collections.IndexValueString},
+		},
+	})
+	if err != nil {
+		_ = closeFn()
+		t.Fatalf("CreateCollection pre-B4: %v", err)
+	}
+	preCol, err := mgr.OpenCollection(ColSpans)
+	if err != nil {
+		_ = closeFn()
+		t.Fatalf("OpenCollection pre-B4: %v", err)
+	}
+
+	preSpans := []SpanRecord{
+		// Pre-B4 span omitting error_group, cost_source, op_name entirely (omitempty!).
+		{
+			TraceID: "tr-pre-1", SpanID: "sp-1", Repo: "org/legacy", Client: "codex", Model: "gpt-5",
+			Status: "ok", StartNs: base.Add(-4 * time.Hour).UnixNano(), StartNsDesc: startNsDesc(base.Add(-4 * time.Hour).UnixNano()),
+			DurationMs: 110, InputTokens: 500, OutputTokens: 100, CostUSD: 0.02,
+		},
+		// Pre-B4 error span with ErrorGroup == "" on disk, CostSource == estimated, OpName == chat.
+		{
+			TraceID: "tr-pre-2", SpanID: "sp-2", Repo: "org/legacy", Client: "codex", Model: "gpt-5",
+			OpName: "chat", Status: "error", ErrorType: "timeout", ErrorMessage: "legacy shard 7 timeout",
+			StartNs: base.Add(-3 * time.Hour).UnixNano(), StartNsDesc: startNsDesc(base.Add(-3 * time.Hour).UnixNano()),
+			DurationMs: 320, InputTokens: 300, OutputTokens: 50, CostUSD: 0.015, CostSource: costEstimated,
+		},
+	}
+	preIDs := make([][]byte, len(preSpans))
+	preDocs := make([][]byte, len(preSpans))
+	for i := range preSpans {
+		preIDs[i] = SpanKey(preSpans[i].TraceID, preSpans[i].SpanID)
+		raw, mErr := marshalSpanForStorage(&preSpans[i])
+		if mErr != nil {
+			_ = closeFn()
+			t.Fatalf("marshal pre-B4 span %d: %v", i, mErr)
+		}
+		preDocs[i] = raw
+	}
+	if _, err := doccodec.InsertBatchJSON(preCol, preIDs, preDocs); err != nil {
+		_ = closeFn()
+		t.Fatalf("InsertBatchJSON pre-B4: %v", err)
+	}
+	if err := mgr.FlushAll(); err != nil {
+		_ = closeFn()
+		t.Fatalf("FlushAll pre-B4: %v", err)
+	}
+	if err := backend.Checkpoint(); err != nil {
+		_ = closeFn()
+		t.Fatalf("Checkpoint pre-B4: %v", err)
+	}
+	if err := mgr.Close(); err != nil {
+		_ = closeFn()
+		t.Fatalf("mgr.Close pre-B4: %v", err)
+	}
+	if err := closeFn(); err != nil {
+		t.Fatalf("closeFn pre-B4: %v", err)
+	}
+
+	// Step 2: Reopen via OpenTraceStore -> ensureCollections MUST call ReconcileColumnSidecars
+	// and evolve the populated 18-column collection online to 21 columns (with Nullable: true).
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore online upgrade: %v", err)
+	}
+	defer ts.Close()
+	if !ts.ColumnarEnabled() {
+		t.Fatalf("expected ColumnarEnabled=true after online upgrade")
+	}
+	cs := ts.spansCollection().MetaView().Options.ColumnStore
+	if cs == nil || len(cs.Columns) != len(spanColumnarColumns()) {
+		var got int
+		if cs != nil {
+			got = len(cs.Columns)
+		}
+		t.Fatalf("reconciled column count=%d, want %d", got, len(spanColumnarColumns()))
+	}
+
+	// Write post-B4 spans alongside pre-evolution parts.
+	postSpans := []SpanRecord{
+		{
+			TraceID: "tr-post-1", SpanID: "sp-3", Repo: "org/legacy", Client: "agy", Model: "claude-sonnet-4-6",
+			OpName: "execute_tool", Status: "error", ErrorType: "timeout", ErrorMessage: "legacy shard 99 timeout",
+			StartNs: base.Add(-2 * time.Hour).UnixNano(), DurationMs: 220, InputTokens: 400, OutputTokens: 80,
+			CostUSD: 0.03, CostSource: costReported,
+		},
+		{
+			TraceID: "tr-post-2", SpanID: "sp-4", Repo: "org/new", Client: "agy", Model: "claude-sonnet-4-6",
+			OpName: "chat", Status: "ok", StartNs: base.Add(-1 * time.Hour).UnixNano(),
+			DurationMs: 90, InputTokens: 600, OutputTokens: 120, CostUSD: 0.04, CostSource: costReported,
+		},
+	}
+	if _, err := ts.WriteSpans(ctx, postSpans); err != nil {
+		t.Fatalf("WriteSpans post-B4: %v", err)
+	}
+
+	// Build an identical row-only oracle store for exact parity checks.
+	rowStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "row-oracle"), TraceStoreOptions{DisableColumnar: true})
+	if err != nil {
+		t.Fatalf("OpenTraceStore row oracle: %v", err)
+	}
+	defer rowStore.Close()
+	allOracle := append(append([]SpanRecord(nil), preSpans...), postSpans...)
+	if _, err := rowStore.WriteSpans(ctx, allOracle); err != nil {
+		t.Fatalf("rowStore.WriteSpans: %v", err)
+	}
+
+	checkParity := func(phase string) {
+		t.Helper()
+		q := RollupQuery{
+			SinceNs:       base.Add(-6 * time.Hour).UnixNano(),
+			UntilNs:       base.Add(time.Hour).UnixNano(),
+			ForceColumnar: true,
+		}
+		wantRoll, err := rowStore.ComputeRollups(ctx, q)
+		if err != nil {
+			t.Fatalf("%s rowStore.ComputeRollups: %v", phase, err)
+		}
+		gotRoll, err := ts.ComputeRollups(ctx, q)
+		if err != nil {
+			t.Fatalf("%s ts.ComputeRollups: %v", phase, err)
+		}
+		if !gotRoll.ColumnarAggUsed {
+			t.Fatalf("%s expected ColumnarAggUsed=true, got path=%q", phase, gotRoll.ExecutionPath)
+		}
+		if !gotRoll.CostEstimated {
+			t.Fatalf("%s expected CostEstimated=true from pre-B4 span", phase)
+		}
+		assertRollupParity(t, phase+"_rollups_all", gotRoll, wantRoll)
+
+		// Reported-only post-B4 repo must have CostEstimated=false.
+		qNew := q
+		qNew.Repo = "org/new"
+		gotNew, err := ts.ComputeRollups(ctx, qNew)
+		if err != nil {
+			t.Fatalf("%s ts.ComputeRollups(org/new): %v", phase, err)
+		}
+		if gotNew.CostEstimated || gotNew.TotalSpans != 1 {
+			t.Fatalf("%s org/new got spans=%d estimated=%v, want 1/false", phase, gotNew.TotalSpans, gotNew.CostEstimated)
+		}
+
+		// Native columnar ComputeTimeseries parity (without calling StartTotals!).
+		tsQ := TimeseriesQuery{RollupQuery: q, Step: "hour", GroupBy: "repo"}
+		wantTS, err := rowStore.ComputeTimeseries(ctx, tsQ)
+		if err != nil {
+			t.Fatalf("%s rowStore.ComputeTimeseries: %v", phase, err)
+		}
+		gotTS, err := ts.ComputeTimeseries(ctx, tsQ)
+		if err != nil {
+			t.Fatalf("%s ts.ComputeTimeseries: %v", phase, err)
+		}
+		assertTimeseriesParity(t, phase+"_timeseries_by_repo", gotTS, wantTS)
+	}
+
+	// Step 3: Verify mixed pre-evolution + post-evolution parity BEFORE compaction.
+	checkParity("before_compact")
+
+	// Step 4: ColumnStoreCompact MUST succeed on evolved nullable columns and preserve exact parity.
+	if _, err := ts.CompactColumnParts(ctx); err != nil {
+		t.Fatalf("CompactColumnParts after online evolution: %v", err)
+	}
+	var compactStats collections.ColumnarBatchScanStats
+	statsHook := func(st collections.ColumnarBatchScanStats) { compactStats = st }
+	onColumnarScanStats.Store(&statsHook)
+	t.Cleanup(func() { onColumnarScanStats.Store(nil) })
+	checkParity("after_compact")
+	onColumnarScanStats.Store(nil)
+	if compactStats.DocFallbackParts != 0 {
+		t.Fatalf("expected 0 DocFallbackParts after ColumnStoreCompact, got %d", compactStats.DocFallbackParts)
+	}
 }

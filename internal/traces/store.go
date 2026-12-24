@@ -376,6 +376,13 @@ func spanColumnarColumns() []collections.ColumnStoreColumn {
 		{Name: "cache_read_tokens", Path: "cache_read_tokens", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
 		{Name: "cache_create_tokens", Path: "cache_create_tokens", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
 		{Name: "cost_usd", Path: "cost_usd", ValueType: collections.ColumnStoreValueDouble, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		// Online-evolved columns (appended in B4 #938). Declared Nullable: true
+		// because legacy persisted storedSpanRecord documents omit these keys when
+		// empty and ReconcileColumnSidecars validates existing docs against native
+		// extractors before mutating catalog metadata.
+		{Name: "error_group", Path: "error_group", ValueType: collections.ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "cost_source", Path: "cost_source", ValueType: collections.ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "op_name", Path: "op_name", ValueType: collections.ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
 	}
 }
 
@@ -451,6 +458,11 @@ func (s *TraceStore) ensureCollections() error {
 	createdStartNsDesc, err := ensureTraceIndexes(col, indexes)
 	if err != nil {
 		return fmt.Errorf("traces: reconcile indexes: %w", err)
+	}
+	if !s.opts.DisableColumnar && col.StorageLayoutSummary().HasColumnSidecars {
+		if _, err := col.ReconcileColumnSidecars(spanColumnarColumns()); err != nil {
+			return fmt.Errorf("traces: reconcile column sidecars: %w", err)
+		}
 	}
 	if wantBM25 && !hasSpanTextIndex(col, SpanTextIndexName) {
 		if _, _, err := col.CreateTextIndex(spanBM25TextIndexDef()); err != nil {
@@ -1001,9 +1013,9 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 			}
 		}
 
-		sp.ErrorGroup = "" // only Prune sets it
 		setCostSource(&sp)
 		wasRedacted := sanitizeSpanPayloads(&sp, s.opts.MaxPayloadBytes)
+		setSpanErrorGroup(&sp, s.opts.PayloadCipher != nil)
 		if hasStrippablePayload(&sp) {
 			sp.PayloadStripped = false
 		}
