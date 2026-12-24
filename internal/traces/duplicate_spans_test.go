@@ -391,6 +391,37 @@ func TestWriteSpans_EngineRLS_DuplicateAndCrossTenantIsolation(t *testing.T) {
 	if errTLResend != nil || resTLResend.Accepted != 1 || resTLResend.Duplicates != 1 || resTLResend.Rejected != 0 {
 		t.Fatalf("tenantless resend WriteResult = %+v err=%v, want Accepted=1 Duplicates=1 Rejected=0 err=nil", resTLResend, errTLResend)
 	}
+
+	// 7. Invalid span (missing trace_id/span_id) in a batch with an explicit
+	// caller principal must be rejected per-span (ErrInvalidSpan) rather than
+	// failing the valid sibling spans with ErrRLSDenied.
+	resInvalidWithRLS, errInvalidWithRLS := ts.WriteSpans(ctxA, []SpanRecord{
+		{TraceID: "", SpanID: "sp-missing-trace", TenantID: "", StartNs: now + 70},
+		{TraceID: "tr-rls-a", SpanID: "sp-valid-after-bad", TenantID: "tenant-a", StartNs: now + 71, InputText: "tenant-a-valid"},
+	})
+	if errInvalidWithRLS != nil {
+		t.Fatalf("mixed invalid+valid with RLS err = %v, want nil", errInvalidWithRLS)
+	}
+	if resInvalidWithRLS.Accepted != 1 || resInvalidWithRLS.Rejected != 1 || resInvalidWithRLS.Duplicates != 0 || !errors.Is(resInvalidWithRLS.FirstErr, ErrInvalidSpan) {
+		t.Fatalf("mixed invalid+valid with RLS WriteResult = %+v, want Accepted=1 Rejected=1 Duplicates=0 FirstErr=ErrInvalidSpan", resInvalidWithRLS)
+	}
+
+	// 8. In-batch same-key collision across different tenants without a caller
+	// principal (e.g. mixed-tenant IngestQueue flush) must fail with
+	// ErrRLSDenied rather than skipping the second tenant's span as a duplicate.
+	resMixedInBatch, errMixedInBatch := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "tr-rls-mix-inbatch", SpanID: "sp-1", TenantID: "tenant-a", StartNs: now + 80, InputText: "tenant-a-mix"},
+		{TraceID: "tr-rls-mix-inbatch", SpanID: "sp-1", TenantID: "tenant-b", StartNs: now + 81, InputText: "tenant-b-mix"},
+	})
+	if !errors.Is(errMixedInBatch, collections.ErrRLSDenied) {
+		t.Fatalf("mixed-tenant in-batch collision err = %v, want ErrRLSDenied", errMixedInBatch)
+	}
+	if resMixedInBatch.Accepted != 0 || resMixedInBatch.Duplicates != 0 {
+		t.Fatalf("mixed-tenant in-batch collision WriteResult = %+v, want Accepted=0 Duplicates=0", resMixedInBatch)
+	}
+	if _, ok, err := ts.GetSpan(ctxA, "tr-rls-mix-inbatch", "sp-1"); err != nil || ok {
+		t.Fatalf("mixed-tenant in-batch span should not have been stored: ok=%v err=%v", ok, err)
+	}
 }
 
 func BenchmarkWriteSpans_NoRepeats(b *testing.B) {

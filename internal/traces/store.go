@@ -845,27 +845,18 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	rawJSONDocs := make([][]byte, 0, len(spans))
 	var (
 		keyArena          []byte
-		seenKeys          map[spanBatchKey]struct{}
+		seenKeys          map[spanBatchKey]string
 		inBatchDuplicates int
 		redactedFlags     []bool
 	)
 	if len(spans) > 1 {
-		seenKeys = make(map[spanBatchKey]struct{}, len(spans))
+		seenKeys = make(map[spanBatchKey]string, len(spans))
 	}
 	var hasStrippableStartNs bool
 	var minStrippableStartNs int64
 	changed := make(totalsChange)
 	for i := range spans {
 		sp := spans[i]
-		// Authorize every span against an explicit non-bypass RLS principal
-		// before deduplicating by (trace_id, span_id) so a mismatched-tenant
-		// repeat is rejected with ErrRLSDenied rather than skipped as a
-		// successful duplicate.
-		if s.opts.EnableEngineRLS && hasCallerPrincipal && !callerPrincipal.AllowBypass {
-			if sp.TenantID != callerPrincipal.TenantID {
-				return WriteResult{}, collections.ErrRLSDenied
-			}
-		}
 		tid := strings.TrimSpace(sp.TraceID)
 		sid := strings.TrimSpace(sp.SpanID)
 		if tid == "" || sid == "" {
@@ -875,9 +866,21 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 			}
 			continue
 		}
+		// Authorize every valid-ID span against an explicit non-bypass RLS
+		// principal before deduplicating by (trace_id, span_id) so a
+		// mismatched-tenant repeat is rejected with ErrRLSDenied rather than
+		// skipped as a successful duplicate.
+		if s.opts.EnableEngineRLS && hasCallerPrincipal && !callerPrincipal.AllowBypass {
+			if sp.TenantID != callerPrincipal.TenantID {
+				return WriteResult{}, collections.ErrRLSDenied
+			}
+		}
 		if seenKeys != nil {
 			k := spanBatchKey{traceID: tid, spanID: sid}
-			if _, dup := seenKeys[k]; dup {
+			if prevTenant, dup := seenKeys[k]; dup {
+				if s.opts.EnableEngineRLS && prevTenant != strings.TrimSpace(sp.TenantID) {
+					return WriteResult{}, collections.ErrRLSDenied
+				}
 				inBatchDuplicates++
 				continue
 			}
@@ -924,7 +927,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 			return res, mErr
 		}
 		if seenKeys != nil {
-			seenKeys[spanBatchKey{traceID: tid, spanID: sid}] = struct{}{}
+			seenKeys[spanBatchKey{traceID: tid, spanID: sid}] = strings.TrimSpace(sp.TenantID)
 		}
 		if wasRedacted {
 			res.Redacted++
