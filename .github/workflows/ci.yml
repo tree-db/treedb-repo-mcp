@@ -114,7 +114,7 @@ jobs:
                 pi=true
                 go_full=true
                 ;;
-              packages/claude-treedb/skills/*|packages/claude-treedb/scripts/treedb-agent-hook.sh)
+              packages/claude-treedb/skills/*|packages/claude-treedb/scripts/treedb-agent-hook.sh|scripts/treedb-agent-hook.sh|scripts/sync-claude-plugin.sh)
                 claude=true
                 go_full=true
                 ;;
@@ -293,6 +293,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Check staged plugin sync
+        run: ./scripts/sync-claude-plugin.sh --check
       - name: Test plugin scripts
         run: python3 -B -m unittest discover -s packages/claude-treedb/tests
       - name: Validate plugin and marketplace

@@ -5,6 +5,8 @@ import json
 import os
 import pathlib
 import queue
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -13,7 +15,10 @@ import time
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
-SCRIPTS = pathlib.Path(__file__).resolve().parent.parent / "scripts"
+PLUGIN_ROOT = pathlib.Path(__file__).resolve().parent.parent
+REPO_ROOT = PLUGIN_ROOT.parent.parent
+SCRIPTS = PLUGIN_ROOT / "scripts"
+SYNC_SCRIPT = REPO_ROOT / "scripts" / "sync-claude-plugin.sh"
 SESSION = "abcd1234-5678"
 
 
@@ -223,6 +228,89 @@ class MonitorTest(PluginTest):
                 self.assertIsNone(monitor.poll())
                 self.assertTrue(self.lines.empty())
                 self.assertTrue(self.requests.empty())
+
+
+class SyncScriptTest(unittest.TestCase):
+    SHARED_SKILLS = (
+        "treedb-agent-memory",
+        "treedb-code-review",
+        "treedb-dependency-search",
+        "treedb-doc-corpus",
+        "treedb-repo-mcp-search",
+    )
+
+    def make_temp_repo(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        (root / "scripts").mkdir(parents=True)
+        shutil.copy2(REPO_ROOT / "scripts" / "treedb-agent-hook.sh", root / "scripts" / "treedb-agent-hook.sh")
+        for skill in self.SHARED_SKILLS:
+            shutil.copytree(REPO_ROOT / "skills" / skill, root / "skills" / skill)
+        shutil.copytree(PLUGIN_ROOT, root / "packages" / "claude-treedb")
+        return root
+
+    def run_sync(self, *args):
+        return subprocess.run(
+            ["sh", str(SYNC_SCRIPT), *args],
+            capture_output=True, text=True, timeout=20,
+        )
+
+    def test_check_passes_for_repo(self):
+        self.assertTrue(SYNC_SCRIPT.is_file(), f"missing {SYNC_SCRIPT}")
+        result = self.run_sync("--check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_sync_reconciles_drift_stale_files_symlinks_and_modes(self):
+        root = self.make_temp_repo()
+        canonical_hook = root / "scripts" / "treedb-agent-hook.sh"
+        staged_hook = root / "packages" / "claude-treedb" / "scripts" / "treedb-agent-hook.sh"
+        canonical_skill = root / "skills" / "treedb-code-review" / "SKILL.md"
+        staged_skill = root / "packages" / "claude-treedb" / "skills" / "treedb-code-review" / "SKILL.md"
+        stale_file = root / "packages" / "claude-treedb" / "skills" / "treedb-code-review" / "stale.txt"
+        staged_mcp_call = (
+            root / "packages" / "claude-treedb" / "skills" / "treedb-repo-mcp-search" / "scripts" / "mcp_call.py"
+        )
+        inbox_skill = root / "packages" / "claude-treedb" / "skills" / "inbox" / "SKILL.md"
+        status_skill = root / "packages" / "claude-treedb" / "skills" / "status" / "SKILL.md"
+        orig_inbox = inbox_skill.read_bytes()
+        orig_status = status_skill.read_bytes()
+
+        # Introduce canonical updates, stale file, symlink, and mode drift.
+        canonical_hook.write_text(canonical_hook.read_text(encoding="utf-8") + "# canonical edit\n", encoding="utf-8")
+        canonical_skill.write_text(canonical_skill.read_text(encoding="utf-8") + "\n<!-- edit -->\n", encoding="utf-8")
+        stale_file.write_text("stale\n", encoding="utf-8")
+        staged_mcp_call.unlink()
+        staged_mcp_call.symlink_to("../../../../skills/treedb-repo-mcp-search/scripts/mcp_call.py")
+        staged_hook.chmod(0o644)
+
+        check_before = self.run_sync("--root", str(root), "--check")
+        self.assertNotEqual(check_before.returncode, 0)
+        combined = check_before.stdout + check_before.stderr
+        self.assertIn("sync-plugins", combined)
+
+        synced = self.run_sync("--root", str(root))
+        self.assertEqual(synced.returncode, 0, synced.stdout + synced.stderr)
+
+        check_after = self.run_sync("--root", str(root), "--check")
+        self.assertEqual(check_after.returncode, 0, check_after.stdout + check_after.stderr)
+
+        self.assertEqual(staged_hook.read_bytes(), canonical_hook.read_bytes())
+        self.assertFalse(staged_hook.is_symlink())
+        self.assertTrue(bool(staged_hook.stat().st_mode & stat.S_IXUSR))
+        self.assertEqual(staged_skill.read_bytes(), canonical_skill.read_bytes())
+        self.assertFalse(stale_file.exists())
+        self.assertFalse(staged_mcp_call.is_symlink())
+        self.assertTrue(bool(staged_mcp_call.stat().st_mode & stat.S_IXUSR))
+        self.assertEqual(inbox_skill.read_bytes(), orig_inbox)
+        self.assertEqual(status_skill.read_bytes(), orig_status)
+
+    def test_check_fails_when_claude_only_skill_missing(self):
+        root = self.make_temp_repo()
+        (root / "packages" / "claude-treedb" / "skills" / "inbox" / "SKILL.md").unlink()
+        result = self.run_sync("--root", str(root), "--check")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("inbox", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
