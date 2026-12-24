@@ -59,7 +59,7 @@ type pdfDecision int
 
 const (
 	pdfStore  pdfDecision = iota // store the new result, including its gaps
-	pdfKeep                      // the stored chunks are as good; only note the attempt
+	pdfKeep                      // the stored chunks are as good or better; only note the attempt
 	pdfDefer                     // the new result cannot be stored yet; leave everything as it is
 	pdfGiveUp                    // record that this file has no usable content
 )
@@ -86,8 +86,9 @@ func storedOCRReadPages(prev RepoFileMeta, maxPages int) int {
 // and pdfDefer, otherwise to be copied with copyPDFRetry.
 //
 // A worse result does not replace a better one of the same content while the
-// stored chunks are current. Without current vectors the new read is stored in
-// any case; the scheduled retry then repairs its pages.
+// stored chunks are current; the file then counts as indexed. Without current
+// vectors the new read is stored in any case; the scheduled retry then repairs
+// its pages.
 func decidePDFRead(prev RepoFileMeta, key, contentSHA string, stored pdfStored, read pdfRead, now time.Time) (pdfDecision, RepoFileMeta) {
 	rec := prev
 	rec.RetryKey, rec.RetryDeferred = key, false
@@ -115,18 +116,15 @@ func decidePDFRead(prev RepoFileMeta, key, contentSHA string, stored pdfStored, 
 	switch {
 	case read.noResult && final && !sameContent:
 		return pdfGiveUp, rec
-	case read.noResult:
-		// The stored chunks are all there is of this content, so they stay, and
-		// the file is never given up.
+	case read.noResult && !(sameContent && stored.current):
+		// Either an attempt is left, or this is the present content without
+		// current vectors. Only a read can add those, so it is never given up.
 		if final {
 			rec.RetryAt = now.Add(pdfRetryWaits[len(pdfRetryWaits)-1]).Unix()
 		}
 		rec.RetryDeferred = true
 		return pdfDefer, rec
-	case sameContent && stored.current && worse && !final:
-		rec.RetryDeferred = true
-		return pdfDefer, rec
-	case sameContent && stored.current && worse,
+	case sameContent && stored.current && (worse || read.noResult),
 		sameContent && stored.matches && read.readPages == stored.readPages:
 		return pdfKeep, rec
 	default:

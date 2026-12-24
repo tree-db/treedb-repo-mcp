@@ -269,8 +269,12 @@ func TestPDFWorseReadKeepsStoredText(t *testing.T) {
 		step := fmt.Sprintf("worse %d", i+1)
 		s := f.sync(step, 1)
 		f.wantRetryIn(step, s, wait)
-		if (s.FilesDeferred == 1) != (wait > 0) {
+		// The stored text is complete, so the store may be published.
+		if s.FilesDeferred != 0 || s.IncompleteError() != nil || ingest.IncompletePDFs(f.st) != nil {
 			t.Fatalf("%s: %+v", step, s)
+		}
+		if wait > 0 {
+			f.sync(step+", not due", 0)
 		}
 		f.wantFound(step, "wordgood", true)
 		f.wantFound(step, "wordworse", false)
@@ -279,6 +283,31 @@ func TestPDFWorseReadKeepsStoredText(t *testing.T) {
 	for i := range 3 {
 		f.sync(fmt.Sprintf("settled %d", i), 0)
 	}
+
+	// A retry that reads as much with the new version replaces the older text.
+	f.read["a"] = pdfText("wordworse", 2, 3)
+	f.ext.version = "v3"
+	f.sync("v3, worse", 1)
+	f.read["a"] = pdfText("wordequal", 5, 1)
+	f.now = f.now.Add(10 * time.Minute)
+	f.sync("v3, as much", 1)
+	f.wantFound("v3, as much", "wordequal", true)
+
+	// Reads without a result end too.
+	f.read["a"] = pdfBroken
+	f.ext.version = "v4"
+	for i, wait := range []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour, 0} {
+		step := fmt.Sprintf("broken %d", i+1)
+		s := f.sync(step, 1)
+		f.wantRetryIn(step, s, wait)
+		if s.IncompleteError() != nil {
+			t.Fatalf("%s: %+v", step, s)
+		}
+		f.now = f.now.Add(wait)
+	}
+	f.now = f.now.Add(30 * 24 * time.Hour)
+	f.sync("a month later", 0)
+	f.wantFound("a month later", "wordequal", true)
 }
 
 func TestPDFTurningOCROnStoresNewText(t *testing.T) {
@@ -351,6 +380,21 @@ func TestPDFDueButNotReadable(t *testing.T) {
 		t.Fatalf("no extractor: %+v", s)
 	}
 	f.wantFound("no extractor", "wordgood", true)
+
+	// The same for a file that was never indexed.
+	f = newPDFFolder(t, nil)
+	f.write("new.pdf", "new", pdfNothingRead())
+	f.sync("never read", 1)
+	f.now = f.now.Add(10 * time.Minute)
+	f.read["new"] = func() (*extract.ExtractedDoc, error) { return nil, extract.ErrExtractorUnavailable }
+	if s := f.sync("never read, no extractor", 1); s.FilesDeferred != 1 || s.NextRetryAt == 0 || s.IncompleteError() == nil || ingest.IncompletePDFs(f.st) == nil {
+		t.Fatalf("never read, no extractor: %+v", s)
+	}
+	f.read["new"] = pdfText("wordlate", 1, 0)
+	if s := f.sync("extractor is back", 1); s.FilesDeferred != 0 || s.NextRetryAt != 0 || ingest.IncompletePDFs(f.st) != nil {
+		t.Fatalf("extractor is back: %+v", s)
+	}
+	f.wantFound("extractor is back", "wordlate", true)
 }
 
 // TestPDFIncompleteReadKeepsCitations: renewing the citations of a finished file

@@ -141,6 +141,64 @@ esac
 	}
 }
 
+// TestOCRRenderFailuresDoNotStarveLaterPages: a full window whose first pages
+// cannot be rendered, and one page that is left out of a batch without an error.
+func TestOCRRenderFailuresDoNotStarveLaterPages(t *testing.T) {
+	tmp := t.TempDir()
+	const pages = 32
+	var complexPages, textPages []string
+	for p := 1; p <= pages; p++ {
+		complexPages = append(complexPages, fmt.Sprintf(`{"page_number":%d,"needs_ocr":true,"reasons":["scanned"]}`, p))
+		textPages = append(textPages, fmt.Sprintf(`{"page":%d,"text":""}`, p))
+	}
+	calls := filepath.Join(tmp, "calls")
+	run := func(name, refuse string) (*extract.ExtractedDoc, error, int) {
+		t.Helper()
+		_ = os.Remove(calls)
+		script := `#!/bin/sh
+case "$1" in
+--version) echo "lit 2.21.5 (liteparse)" ;;
+is-complex) echo '[` + strings.Join(complexPages, ",") + `]'; exit 1 ;;
+parse) echo '{"total_pages":32,"pages":[` + strings.Join(textPages, ",") + `]}' ;;
+screenshot)
+  while [ $# -gt 0 ]; do
+    [ "$1" = "-o" ] && out=$2
+    [ "$1" = "--target-pages" ] && pages=$2
+    shift
+  done
+  echo "$pages" >> '` + calls + `'
+  mkdir -p "$out"
+  for p in $(echo "$pages" | tr , ' '); do
+    case " ` + refuse + ` " in *" $p "*) echo "cannot render page $p" >&2; exit 1 ;; esac
+    [ "$p" = 20 ] && [ "$pages" != 20 ] && continue
+    printf '\211PNG\r\n\032\npage' > "$out/page_$p.png"
+  done ;;
+esac
+`
+		ext := &extract.LiteParseExtractor{BinPath: writeExecutableScript(t, tmp, name, script), DisableAutoDownload: true, SkipPATH: true}
+		ocr := &scriptedOCR{fn: func(_ context.Context, page int) (string, error) { return fmt.Sprintf("read %d", page), nil }}
+		doc, err := ext.Extract(context.Background(), writeDummyPDF(t, tmp, name+".pdf"), extract.ExtractOptions{OCRMode: "auto", OCR: ocr})
+		raw, readErr := os.ReadFile(calls)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		return doc, err, strings.Count(string(raw), "\n")
+	}
+
+	doc, err, _ := run("lit-first", "1 2 3")
+	if err != nil || doc.OCRReadPages != pages-3 || doc.OCRFailedPages != 3 || doc.Pages[19].Text != "read 20" || doc.Pages[31].Text != "read 32" {
+		t.Fatalf("pages 1 to 3 cannot be rendered: %+v, %v", doc, err)
+	}
+
+	all := make([]string, pages)
+	for i := range all {
+		all[i] = fmt.Sprint(i + 1)
+	}
+	if doc, err, n := run("lit-none", strings.Join(all, " ")); !errors.Is(err, extract.ErrOCRTransient) || doc.OCRFailedPages != pages || n > 24 {
+		t.Fatalf("no page can be rendered: %+v, %v after %d renderer calls", doc, err, n)
+	}
+}
+
 func TestHarnessPageOCRErrorKinds(t *testing.T) {
 	tmp := t.TempDir()
 	png := writeFakePNG(t, tmp, "p.png", "x")

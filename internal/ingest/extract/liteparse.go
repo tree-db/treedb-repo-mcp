@@ -564,30 +564,51 @@ func runSelectiveOCR(
 	return pageErrs, nil
 }
 
-// renderPagesForOCR renders a batch of pages. If the batch fails as a whole, one
-// page may be the reason, so the pages are rendered one by one; after three
-// failures in a row the document counts as not renderable.
+// ocrRenderCalls and ocrRenderTime limit the renderer calls for one batch of
+// pages. In a full window every four pages get an attempt without the others, and
+// a few bad pages are singled out, but a broken document does not start the
+// renderer for each page, and one that hangs does not hold up the sync for long.
+const (
+	ocrRenderCalls = 24
+	ocrRenderTime  = 2 * time.Minute
+)
+
+// renderPagesForOCR renders a batch of pages. If pages are missing afterwards,
+// one of them may be the reason, so the missing ones are rendered again in two
+// halves, and so on, wider ranges first. No page keeps the later ones from their
+// attempt.
 func renderPagesForOCR(ctx context.Context, litBin, pdfPath string, batchPages []int, outDir string) (map[int]string, error) {
-	rendered, batchErr := RenderPagesPNG(ctx, litBin, pdfPath, batchPages, DefaultOCRDPI, outDir)
-	if batchErr == nil || ctx.Err() != nil || len(batchPages) < 2 {
-		return rendered, batchErr
-	}
-	rendered = make(map[int]string, len(batchPages))
-	for i, inRow := 0, 0; i < len(batchPages) && inRow < 3; i++ {
-		one, err := RenderPagesPNG(ctx, litBin, pdfPath, batchPages[i:i+1], DefaultOCRDPI, outDir)
+	rendered := make(map[int]string, len(batchPages))
+	var firstErr error
+	queue := [][]int{batchPages}
+	start := time.Now()
+	for calls := 0; len(queue) > 0 && calls < ocrRenderCalls && time.Since(start) < ocrRenderTime; calls++ {
+		pages := queue[0]
+		queue = queue[1:]
+		got, err := RenderPagesPNG(ctx, litBin, pdfPath, pages, DefaultOCRDPI, outDir)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if err != nil {
-			inRow++
-			continue
+		if firstErr == nil {
+			firstErr = err
 		}
-		inRow = 0
-		for pn, path := range one {
-			rendered[pn] = path
+		var missing []int
+		for _, pn := range pages {
+			if path := strings.TrimSpace(got[pn]); path != "" {
+				rendered[pn] = path
+			} else {
+				missing = append(missing, pn)
+			}
+		}
+		switch half := len(missing) / 2; {
+		case len(pages) < 2 || len(missing) == 0:
+		case half == 0:
+			queue = append(queue, missing)
+		default:
+			queue = append(queue, missing[:half], missing[half:])
 		}
 	}
-	return rendered, batchErr
+	return rendered, firstErr
 }
 
 func runSelectiveOCRBatch(

@@ -360,15 +360,16 @@ func TestPDFIngestRetainsIndexedContentOnTransientAndUnavailableFailure(t *testi
 	}
 
 	// 2. A transient failure on a version bump costs only this file: the sync goes
-	// on, reports the file as not indexed, and keeps its chunks and doc_outlines.
+	// on, keeps the chunks and doc_outlines of the same content, and schedules a
+	// retry. The content is indexed, so nothing counts as missing.
 	extTransient := &mockPDFExtractor{
 		version: "lit-v2",
 		extractFn: func(string) (*extract.ExtractedDoc, error) {
 			return nil, context.DeadlineExceeded
 		},
 	}
-	if s2, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{PDFExtractor: extTransient}); err != nil || s2.FilesDeferred != 1 || s2.IncompleteError() == nil {
-		t.Fatalf("transient failure: stats=%+v err=%v, want one deferred file", s2, err)
+	if s2, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{PDFExtractor: extTransient}); err != nil || s2.FilesUnchanged != 1 || s2.NextRetryAt == 0 || s2.IncompleteError() != nil {
+		t.Fatalf("transient failure: stats=%+v err=%v, want an unchanged file and a retry", s2, err)
 	}
 	eng := search.NewEngine(st)
 	if resp, err := eng.SearchCode(context.Background(), search.CodeOptions{Query: "theorem_alpha_9912", TopK: 5}); err != nil || len(resp.Hits) == 0 {

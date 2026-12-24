@@ -66,8 +66,8 @@ type RepoFileMeta struct {
 	ComplexPageCount         int       `json:"complex_page_count,omitempty"`
 	OutlineCount             int       `json:"outline_count,omitempty"`
 	// A PDF that could not be read completely, see pdf_retry.go. SHA256 always
-	// describes the stored chunks; RetryDeferred says that the file has newer or
-	// other content that could not be stored yet.
+	// describes the stored chunks; RetryDeferred says that the present content is
+	// not stored, or not with current vectors.
 	OCRReadPages        int    `json:"ocr_read_pages,omitempty"`
 	OCRFailedPages      int    `json:"ocr_failed_pages,omitempty"`
 	RetryKey            string `json:"retry_key,omitempty"`
@@ -1497,11 +1497,13 @@ func syncFileList(
 		if hadPrev && prev.RetryDeferred && pdfRetryWaiting(prev, retryKey, now()) {
 			return processedRepoFile{norm: norm, deferred: true}
 		}
-		matches := hadPrev && prev.SHA256 == shaHex && extractorMatches && extractCfgMatches && embedMatches && chunkMatches &&
+		// A better text from other settings stays until the retry is due.
+		keptUntilRetry := prev.RetryAt > 0 && pdfRetryWaiting(prev, retryKey, now())
+		matches := hadPrev && prev.SHA256 == shaHex && ((extractorMatches && extractCfgMatches) || keptUntilRetry) && embedMatches && chunkMatches &&
 			(prev.ChunkCount > 0 || isSkippedQuality)
 		if matches && !pdfRetryDue(prev, retryKey, now()) {
 			// An incomplete read cannot renew the citations; its retry can.
-			if docCitationsMatch || (prev.RetryAt > 0 && pdfRetryWaiting(prev, retryKey, now())) {
+			if docCitationsMatch || keptUntilRetry {
 				if hasEmbedder && !isSkippedQuality && prev.EmbedFingerprint != wantEmbedFP {
 					updatedMeta := prev
 					updatedMeta.EmbedFingerprint = wantEmbedFP
@@ -1618,11 +1620,14 @@ func syncFileList(
 			case pdfStore:
 				return res, &rec
 			case pdfKeep:
+				res.unchanged = true
+				if rec.RetryAt != pdfNoRetry {
+					break
+				}
 				// Settled for these settings, even if the chunks are older. All that
 				// the unchanged test compares must match, or every sync reads again.
-				res.unchanged = true
 				res.meta.ExtractorVersion, res.meta.ExtractConfigFingerprint = wantExtractorVersion, wantExtractCfg
-				if !docCitationsMatch && rec.RetryAt == pdfNoRetry {
+				if !docCitationsMatch {
 					// The citations are older and need a complete read.
 					res.meta.RetryAt = now().Add(pdfRetryWaits[len(pdfRetryWaits)-1]).Unix()
 				}
@@ -1667,8 +1672,9 @@ func syncFileList(
 			}
 			switch {
 			case errors.Is(extErr, extract.ErrExtractorUnavailable):
-				// Preserve previously indexed chunks/outlines if the extractor becomes temporarily unavailable.
-				if hadPrev && prev.ChunkCount > 0 {
+				// Preserve previously indexed chunks/outlines, and a file that waits for
+				// its next attempt, if the extractor becomes temporarily unavailable.
+				if hadPrev && (prev.ChunkCount > 0 || prev.RetryDeferred) {
 					return processedRepoFile{norm: norm, skipped: true, deferred: prev.RetryDeferred}
 				}
 				return buildSkippedPDFMeta("extractor_unavailable", pageCount)
@@ -2699,6 +2705,8 @@ func syncFileList(
 			switch {
 			case res.deferred:
 				opts.Logf("[ingest] %s: not indexed now, trying again %s: %s", res.norm, retryTimeText(res.meta.RetryAt), res.note)
+			case res.unchanged:
+				opts.Logf("[ingest] %s: read again without a better result, the stored text stays (next attempt %s): %s", res.norm, retryTimeText(res.meta.RetryAt), res.note)
 			case res.pagesFailed > 0:
 				opts.Logf("[ingest] %s: %d pages could not be read by OCR and keep their own text: %s", res.norm, res.pagesFailed, res.note)
 			default:
