@@ -1511,9 +1511,10 @@ func syncFileList(
 
 		sum := sha256.Sum256(raw)
 		shaHex := hex.EncodeToString(sum[:])
-		wantExtractorVersion := ""
+		var baseExtractorVersion, wantExtractorVersion string
 		if pdfExtractor != nil {
-			wantExtractorVersion = extract.FormatExtractorVersionWithOCR(pdfExtractor.Version(), cfg.EffectivePDFOCR(), pageOCR)
+			baseExtractorVersion = pdfExtractor.Version()
+			wantExtractorVersion = extract.FormatExtractorVersionWithOCR(baseExtractorVersion, cfg.EffectivePDFOCR(), pageOCR)
 		}
 		wantExtractCfg := cfg.PDFExtractConfigFingerprint()
 		prev, hadPrev := prevMetaSnap[norm]
@@ -1564,7 +1565,7 @@ func syncFileList(
 		}
 		defer func() { _ = os.Remove(snapPath) }()
 
-		ocrFP := extract.OCRFingerprint(cfg.EffectivePDFOCR(), pageOCR)
+		ocrFP := extract.OCRFingerprint(baseExtractorVersion, cfg.EffectivePDFOCR(), pageOCR)
 		var knownOCRPages map[int]string
 		if mayHavePDFOCRPages(prev) && ocrFP != "" {
 			if cached, ok, loadErr := st.GetPDFOCRPages(norm, shaHex, ocrFP); loadErr == nil && ok {
@@ -1676,24 +1677,25 @@ func syncFileList(
 				return res, &rec
 			case pdfKeep:
 				res.unchanged = true
-				if rec.RetryAt == pdfNoRetry && mayHavePDFOCRPages(prev) {
-					res.deleteOCRPages = true
+				if rec.RetryAt == pdfNoRetry {
+					// Settled for these settings, even if the chunks are older. All that
+					// the unchanged test compares must match, or every sync reads again.
+					res.meta.ExtractorVersion, res.meta.ExtractConfigFingerprint = wantExtractorVersion, wantExtractCfg
+					if !docCitationsMatch {
+						// The citations are older and need a complete read.
+						res.meta.RetryAt = now().Add(pdfRetryWaits[len(pdfRetryWaits)-1]).Unix()
+					}
+				}
+				if res.meta.RetryAt == pdfNoRetry {
+					if mayHavePDFOCRPages(prev) {
+						res.deleteOCRPages = true
+					}
 				} else if doc != nil && doc.OCRFailedPages > 0 && len(doc.OCRPageTexts) > 0 && ocrFP != "" && prev.SHA256 == shaHex {
 					res.ocrPagesToSave, res.ocrPagesSHA, res.ocrPagesFP = doc.OCRPageTexts, shaHex, ocrFP
 				}
-				if rec.RetryAt != pdfNoRetry {
-					break
-				}
-				// Settled for these settings, even if the chunks are older. All that
-				// the unchanged test compares must match, or every sync reads again.
-				res.meta.ExtractorVersion, res.meta.ExtractConfigFingerprint = wantExtractorVersion, wantExtractCfg
-				if !docCitationsMatch {
-					// The citations are older and need a complete read.
-					res.meta.RetryAt = now().Add(pdfRetryWaits[len(pdfRetryWaits)-1]).Unix()
-				}
 			case pdfDefer:
 				res.deferred, res.oldText = true, oldText
-				if doc != nil && doc.OCRFailedPages > 0 && len(doc.OCRPageTexts) > 0 && ocrFP != "" {
+				if res.meta.RetryAt > 0 && doc != nil && doc.OCRFailedPages > 0 && len(doc.OCRPageTexts) > 0 && ocrFP != "" {
 					res.ocrPagesToSave, res.ocrPagesSHA, res.ocrPagesFP = doc.OCRPageTexts, shaHex, ocrFP
 				} else if prev.SHA256 != shaHex && mayHavePDFOCRPages(prev) {
 					res.deleteOCRPages = true

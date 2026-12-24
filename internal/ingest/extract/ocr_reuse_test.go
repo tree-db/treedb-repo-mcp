@@ -13,15 +13,19 @@ import (
 
 func TestOCRFingerprintTracksModeAndEngine(t *testing.T) {
 	ocr1 := &scriptedOCR{fn: func(context.Context, int) (string, error) { return "", nil }}
-	fpAuto := extract.OCRFingerprint("auto", ocr1)
-	fpAll := extract.OCRFingerprint("all", ocr1)
+	fpAuto := extract.OCRFingerprint("liteparse-v1", "auto", ocr1)
+	fpAll := extract.OCRFingerprint("liteparse-v1", "all", ocr1)
 	if fpAuto == "" || fpAll == "" || fpAuto == fpAll {
 		t.Fatalf("expected distinct non-empty fingerprints for auto vs all: %q vs %q", fpAuto, fpAll)
 	}
-	if fpOff := extract.OCRFingerprint("off", ocr1); fpOff != "" {
+	fpRenderer := extract.OCRFingerprint("liteparse-v2", "auto", ocr1)
+	if fpRenderer == "" || fpRenderer == fpAuto {
+		t.Fatalf("expected distinct fingerprint when renderer version changes: %q vs %q", fpRenderer, fpAuto)
+	}
+	if fpOff := extract.OCRFingerprint("liteparse-v1", "off", ocr1); fpOff != "" {
 		t.Fatalf("expected empty fingerprint for off mode, got %q", fpOff)
 	}
-	if fpNil := extract.OCRFingerprint("auto", nil); fpNil != "" {
+	if fpNil := extract.OCRFingerprint("liteparse-v1", "auto", nil); fpNil != "" {
 		t.Fatalf("expected empty fingerprint for nil ocr, got %q", fpNil)
 	}
 }

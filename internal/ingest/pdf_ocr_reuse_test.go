@@ -253,7 +253,7 @@ func TestPDFOCRRetryReusesPagesAndCleansUp(t *testing.T) {
 		t.Fatalf("changed content should reuse nothing, got %+v", ext.calls)
 	}
 	// Verify cached record now reflects docB2 SHA only.
-	fp := extract.OCRFingerprint("auto", ocr)
+	fp := extract.OCRFingerprint(ext.version, "auto", ocr)
 	if _, ok, _ := st.GetPDFOCRPages("b.pdf", shaOfPDF("docB1"), fp); ok {
 		t.Fatal("old content SHA pages should not remain after content change")
 	}
@@ -275,6 +275,22 @@ func TestPDFOCRRetryReusesPagesAndCleansUp(t *testing.T) {
 	}
 	if len(b2Calls) != 1 || len(b2Calls[0].knownKeys) != 0 || !slices.Equal(b2Calls[0].asked, []int{1, 2, 3}) {
 		t.Fatalf("changed OCR settings should reuse nothing for docB2, got %+v", b2Calls)
+	}
+
+	// Changed renderer/extractor version (same OCR engine version): nothing reused for b.pdf.
+	ext.calls = nil
+	ext.version = "liteparse-v2"
+	if _, err := ingest.SyncRepo(context.Background(), st, opts); err != nil {
+		t.Fatalf("sync b2 (changed renderer version): %v", err)
+	}
+	b2Calls = nil
+	for _, c := range ext.calls {
+		if c.content == "docB2" {
+			b2Calls = append(b2Calls, c)
+		}
+	}
+	if len(b2Calls) != 1 || len(b2Calls[0].knownKeys) != 0 || !slices.Equal(b2Calls[0].asked, []int{1, 2, 3}) {
+		t.Fatalf("changed renderer version should reuse nothing for docB2, got %+v", b2Calls)
 	}
 
 	// File deletion removes stored pages.
@@ -388,6 +404,60 @@ func TestPDFOCRRetryReusesDeferredPages(t *testing.T) {
 	}
 	if hasRawOCRPagesKey(t, st, "deferred.pdf") {
 		t.Fatal("deferred.pdf should remove pdf_ocr_pages entry after completion")
+	}
+}
+
+func TestPDFOCRRetryDeletesCacheOnKeepSettled(t *testing.T) {
+	repoDir := t.TempDir()
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db")
+	cfg.DisableGitHub = true
+	cfg.PDFOCR = "auto"
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Unix(1_800_000_000, 0)
+	ocr := &fakePageOCR{name: "fake-ocr", version: "v1"}
+	ext := &reusingPDFExtractor{
+		version: "liteparse-v1",
+		failFn: func(_ string, page int) error {
+			if page == 3 {
+				return fmt.Errorf("%w: transient", extract.ErrOCRTransient)
+			}
+			return nil
+		},
+	}
+	opts := ingest.RepoSyncOptions{
+		PDFExtractor: ext,
+		PageOCR:      ocr,
+		Logf:         t.Logf,
+		Now:          func() time.Time { return now },
+	}
+
+	if err := os.WriteFile(filepath.Join(repoDir, "stuck.pdf"), []byte("%PDF-1.7\ndocStuck"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempts 1-3 keep retrying with cached pages 1-2; attempt 4 settles via pdfKeep
+	// with RetryAt == 0 and must delete the cached entry.
+	waits := []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour, 0}
+	for i, wait := range waits {
+		if _, err := ingest.SyncRepo(context.Background(), st, opts); err != nil {
+			t.Fatalf("attempt %d: %v", i+1, err)
+		}
+		got := hasRawOCRPagesKey(t, st, "stuck.pdf")
+		want := wait > 0
+		if got != want {
+			t.Fatalf("attempt %d: hasRawOCRPagesKey=%v, want %v", i+1, got, want)
+		}
+		now = now.Add(wait)
 	}
 }
 

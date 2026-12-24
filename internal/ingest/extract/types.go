@@ -207,9 +207,9 @@ func FormatExtractorVersionWithOCR(baseVersion, ocrMode string, ocr PageOCR) str
 }
 
 // OCRFingerprint returns the part of the extractor fingerprint that affects
-// OCR results (mode, engine version/name, and render resolution). It returns
-// "" when OCR is disabled or unavailable.
-func OCRFingerprint(ocrMode string, ocr PageOCR) string {
+// OCR results (renderer/extractor version, mode, engine version/name, and
+// render resolution). It returns "" when OCR is disabled or unavailable.
+func OCRFingerprint(baseVersion, ocrMode string, ocr PageOCR) string {
 	mode := strings.ToLower(strings.TrimSpace(ocrMode))
 	if mode == "" {
 		mode = "auto"
@@ -224,7 +224,8 @@ func OCRFingerprint(ocrMode string, ocr PageOCR) string {
 	if ver == "" {
 		return ""
 	}
-	return fmt.Sprintf("ocr:%s:%s@%ddpi", mode, ver, DefaultOCRDPI)
+	base := strings.TrimSpace(baseVersion)
+	return fmt.Sprintf("%s+ocr:%s:%s@%ddpi", base, mode, ver, DefaultOCRDPI)
 }
 
 // ExtractedDoc is the normalized document representation emitted by a PDFExtractor.

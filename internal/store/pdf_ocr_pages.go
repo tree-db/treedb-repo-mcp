@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"sort"
 	"strconv"
 
 	"github.com/buger/jsonparser"
@@ -13,6 +14,11 @@ import (
 // PDFOCRPagesKeyPrefix namespaces per-file cached OCR page text stored inside
 // ColSyncState for PDFs that have failed pages waiting for retry.
 const PDFOCRPagesKeyPrefix = "pdf_ocr_pages:"
+
+// DefaultMaxPDFOCRPagesBytes caps the aggregate raw text bytes cached per file
+// in ColSyncState. Whole pages are admitted in ascending page-number order;
+// any page that would exceed the budget is omitted rather than truncated.
+const DefaultMaxPDFOCRPagesBytes = 4 << 20 // 4 MiB
 
 // PDFOCRPagesRecord stores successfully read OCR text per 1-based page number
 // for an incomplete PDF so subsequent retry attempts only OCR missing pages.
@@ -55,18 +61,32 @@ func (s *Store) GetPDFOCRPages(relPath, sha256Hex, ocrFingerprint string) (map[i
 }
 
 // PutPDFOCRPages persists successfully read OCR page text for an incomplete PDF
-// natively in TreeDB ColSyncState.
+// natively in TreeDB ColSyncState, enforcing DefaultMaxPDFOCRPagesBytes across
+// whole pages in deterministic ascending page-number order.
 func (s *Store) PutPDFOCRPages(relPath, sha256Hex, ocrFingerprint string, pages map[int]string) error {
+	return s.PutPDFOCRPagesWithBudget(relPath, sha256Hex, ocrFingerprint, pages, DefaultMaxPDFOCRPagesBytes)
+}
+
+// PutPDFOCRPagesWithBudget is like PutPDFOCRPages with an explicit byte budget
+// (<= 0 falls back to DefaultMaxPDFOCRPagesBytes).
+func (s *Store) PutPDFOCRPagesWithBudget(relPath, sha256Hex, ocrFingerprint string, pages map[int]string, maxBytes int) error {
 	if s == nil || s.SyncState == nil || len(pages) == 0 || sha256Hex == "" || ocrFingerprint == "" {
 		return nil
 	}
 	if s.readOnly {
 		return errors.New("store: cannot write pdf ocr pages on read-only store")
 	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxPDFOCRPagesBytes
+	}
+	bounded := boundPDFOCRPages(pages, maxBytes)
+	if len(bounded) == 0 {
+		return nil
+	}
 	rec := PDFOCRPagesRecord{
 		SHA256:         sha256Hex,
 		OCRFingerprint: ocrFingerprint,
-		Pages:          pages,
+		Pages:          bounded,
 	}
 	raw, err := jsoncodec.Marshal(rec)
 	if err != nil {
@@ -77,6 +97,26 @@ func (s *Store) PutPDFOCRPages(relPath, sha256Hex, ocrFingerprint string, pages 
 	s.syncStateGen++
 	_, err = doccodec.UpsertJSON(s.SyncState, []byte(PDFOCRPagesKey(relPath)), raw)
 	return err
+}
+
+func boundPDFOCRPages(pages map[int]string, maxBytes int) map[int]string {
+	pageNums := make([]int, 0, len(pages))
+	for pn := range pages {
+		pageNums = append(pageNums, pn)
+	}
+	sort.Ints(pageNums)
+
+	bounded := make(map[int]string, len(pageNums))
+	used := 0
+	for _, pn := range pageNums {
+		txt := pages[pn]
+		if used+len(txt) > maxBytes {
+			continue
+		}
+		bounded[pn] = txt
+		used += len(txt)
+	}
+	return bounded
 }
 
 // DeletePDFOCRPagesBatch removes cached OCR page records for the given paths
