@@ -3,17 +3,19 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  closeSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   realpathSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, resolve, sep } from 'node:path';
+import { dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
@@ -25,8 +27,10 @@ export const EXPECTED_PACKAGE = '@tree-db/ui';
 
 const SCRIPT_PATH = import.meta.filename ?? (import.meta.url.startsWith('file:') ? fileURLToPath(import.meta.url) : '');
 const SCRIPT_DIR = import.meta.dirname ?? (SCRIPT_PATH ? dirname(SCRIPT_PATH) : process.cwd());
-const DEFAULT_TARGET = resolve(SCRIPT_DIR, '../internal/dashboard/site');
+const REPO_ROOT = resolve(SCRIPT_DIR, '..');
+const DEFAULT_TARGET = resolve(REPO_ROOT, 'internal/dashboard/site');
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const NOFOLLOW_FLAG = fsConstants.O_NOFOLLOW ?? 0;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -34,6 +38,96 @@ function isPlainObject(value) {
 
 function sha256Hex(buf) {
   return createHash('sha256').update(buf).digest('hex');
+}
+
+function lstatIfExists(filePath) {
+  try {
+    return lstatSync(filePath);
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function readRegularFileNoFollow(filePath) {
+  const fd = openSync(filePath, fsConstants.O_RDONLY | NOFOLLOW_FLAG);
+  try {
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function writeRegularFileNoFollow(filePath, bytes, existed) {
+  const flags = existed
+    ? fsConstants.O_WRONLY | fsConstants.O_TRUNC | NOFOLLOW_FLAG
+    : fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG;
+  const fd = openSync(filePath, flags, 0o644);
+  try {
+    writeFileSync(fd, bytes);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function assertNoSymlinkUnderBase(baseDir, targetAbs) {
+  const rel = relative(baseDir, targetAbs);
+  if (!rel || rel.startsWith('..') || rel.includes(`..${sep}`)) {
+    return false;
+  }
+  let cur = baseDir;
+  for (const seg of rel.split(sep)) {
+    if (!seg) continue;
+    cur = resolve(cur, seg);
+    const st = lstatIfExists(cur);
+    if (st !== null) {
+      assert.ok(!st.isSymbolicLink(), `refusing symlinked path component in target directory: ${cur}`);
+      assert.ok(st.isDirectory(), `expected directory in target path: ${cur}`);
+    }
+  }
+  return true;
+}
+
+function validateAndPrepareTargetDir(targetDir, check) {
+  const targetAbs = resolve(targetDir);
+  const underRepoRoot = assertNoSymlinkUnderBase(REPO_ROOT, targetAbs);
+  const isDefaultTarget = targetAbs === DEFAULT_TARGET;
+
+  const existingStat = lstatIfExists(targetAbs);
+  if (existingStat !== null) {
+    assert.ok(!existingStat.isSymbolicLink(), `refusing symlinked target directory: ${targetAbs}`);
+    assert.ok(existingStat.isDirectory(), `target path is not a directory: ${targetAbs}`);
+  } else {
+    assert.ok(!check, `target directory not found: ${targetAbs}`);
+    // Walk up to the nearest existing ancestor and refuse if it is a symlink or non-directory.
+    let probe = dirname(targetAbs);
+    while (true) {
+      const ancestorStat = lstatIfExists(probe);
+      if (ancestorStat !== null) {
+        assert.ok(!ancestorStat.isSymbolicLink(), `refusing symlinked target ancestor directory: ${probe}`);
+        assert.ok(ancestorStat.isDirectory(), `target ancestor is not a directory: ${probe}`);
+        break;
+      }
+      const parent = dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+    mkdirSync(targetAbs, { recursive: true });
+    const createdStat = lstatSync(targetAbs);
+    assert.ok(!createdStat.isSymbolicLink() && createdStat.isDirectory(), `target path is not a real directory: ${targetAbs}`);
+  }
+
+  const targetReal = realpathSync(targetAbs);
+  if (isDefaultTarget || underRepoRoot) {
+    const repoReal = realpathSync(REPO_ROOT);
+    assert.ok(
+      targetReal.startsWith(repoReal + sep),
+      `target directory escapes repository root: ${targetAbs} -> ${targetReal}`,
+    );
+  }
+  return targetReal;
 }
 
 function assertSafeSourceRelPath(relPath) {
@@ -176,45 +270,53 @@ export function syncAgentSite({
     verifyGitClean(sourceAbs, [MANIFEST_REL_PATH, ...Object.keys(manifest.files)]);
   }
 
-  const targetAbs = resolve(targetDir);
-  if (!check) {
-    mkdirSync(targetAbs, { recursive: true });
-  }
-  assert.ok(existsSync(targetAbs) && statSync(targetAbs).isDirectory(), `target directory not found: ${targetAbs}`);
-  const targetReal = realpathSync(targetAbs);
-
+  const targetReal = validateAndPrepareTargetDir(targetDir, check);
   const assetNames = Object.keys(manifest.siteAssets).sort();
-  for (const name of assetNames) {
-    const srcRelPath = manifest.siteAssets[name];
-    const expected = verifiedFiles.get(srcRelPath);
+  const expectedSet = new Set(assetNames);
+
+  // Preflight existing target directory entries before writing anything.
+  // Never recursively delete unknown local files or directories.
+  const existingEntries = readdirSync(targetReal).sort();
+  const unexpected = existingEntries.filter((entry) => !expectedSet.has(entry));
+  assert.equal(
+    unexpected.length,
+    0,
+    `unexpected entries in target directory (${targetReal}): ${unexpected.join(', ')}; remove them explicitly before syncing`,
+  );
+
+  // Preflight every destination path with lstat (catching dangling symlinks and non-regular files)
+  // before mutating any file on disk.
+  const destEntries = assetNames.map((name) => {
     const dest = resolve(targetReal, name);
     assert.ok(dest.startsWith(targetReal + sep), `target path escapes destination directory: ${name}`);
-
-    if (check) {
-      assert.ok(existsSync(dest), `missing synced asset: ${name}`);
-      assert.ok(lstatSync(dest).isFile(), `synced asset must be a regular file: ${name}`);
-      const actual = readFileSync(dest);
-      assert.ok(actual.equals(expected), `${name} differs from TreeDB.ai packages/ui manifest`);
-    } else {
-      if (existsSync(dest)) {
-        assert.ok(lstatSync(dest).isFile(), `refusing to overwrite non-regular target file: ${name}`);
-      }
-      writeFileSync(dest, expected);
+    const st = lstatIfExists(dest);
+    if (st !== null) {
+      assert.ok(!st.isSymbolicLink(), `refusing symlinked target file: ${name}`);
+      assert.ok(st.isFile(), `target path must be a regular file: ${name}`);
+    } else if (check) {
+      assert.fail(`missing synced asset: ${name}`);
     }
-  }
+    return {
+      name,
+      dest,
+      existed: st !== null,
+      expected: verifiedFiles.get(manifest.siteAssets[name]),
+    };
+  });
 
   if (check) {
+    for (const { name, dest, expected } of destEntries) {
+      const actual = readRegularFileNoFollow(dest);
+      assert.ok(actual.equals(expected), `${name} differs from TreeDB.ai packages/ui manifest`);
+    }
     assert.deepEqual(
-      readdirSync(targetReal).sort(),
+      existingEntries,
       assetNames,
       'target directory file list differs from manifest.siteAssets',
     );
   } else {
-    const expectedSet = new Set(assetNames);
-    for (const existing of readdirSync(targetReal)) {
-      if (!expectedSet.has(existing)) {
-        rmSync(resolve(targetReal, existing), { recursive: true, force: true });
-      }
+    for (const { dest, existed, expected } of destEntries) {
+      writeRegularFileNoFollow(dest, expected, existed);
     }
   }
 

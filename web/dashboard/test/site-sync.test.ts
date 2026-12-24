@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
@@ -286,6 +286,79 @@ describe('scripts/sync-agent-site.mjs contract', () => {
         requireGitPin: false,
       }),
     ).toThrow(/escapes|outside|symlink/i);
+  });
+
+  test('rejects symlinked destination directories, dangling destination symlinks, and unexpected entries without destructive deletes', async () => {
+    const mod = await import('../../../scripts/sync-agent-site.mjs');
+
+    // 1. Symlinked destination directory (and symlinked ancestor) rejected before any write.
+    const symlinkTargetFixture = createSiteFixture();
+    const realOutsideTarget = makeTempDir('treedb-site-real-dst-');
+    const linkParent = makeTempDir('treedb-site-link-parent-');
+    const symlinkTarget = join(linkParent, 'site-link');
+    symlinkSync(realOutsideTarget, symlinkTarget);
+
+    expect(() =>
+      mod.syncAgentSite({
+        sourceDir: symlinkTargetFixture.sourceDir,
+        targetDir: symlinkTarget,
+        check: false,
+        requireGitPin: false,
+      }),
+    ).toThrow(/symlinked target directory/i);
+    expect(readdirSync(realOutsideTarget)).toEqual([]);
+
+    expect(() =>
+      mod.syncAgentSite({
+        sourceDir: symlinkTargetFixture.sourceDir,
+        targetDir: join(symlinkTarget, 'nested'),
+        check: false,
+        requireGitPin: false,
+      }),
+    ).toThrow(/symlinked target ancestor/i);
+    expect(readdirSync(realOutsideTarget)).toEqual([]);
+
+    // 2. Dangling destination symlink rejected without creating external target or writing siblings.
+    const danglingFixture = createSiteFixture();
+    const outsideDir = makeTempDir('treedb-site-dangling-out-');
+    const externalFile = join(outsideDir, 'must-not-be-created.css');
+    symlinkSync(externalFile, join(danglingFixture.targetDir, 'theme.css'));
+
+    expect(() =>
+      mod.syncAgentSite({
+        sourceDir: danglingFixture.sourceDir,
+        targetDir: danglingFixture.targetDir,
+        check: false,
+        requireGitPin: false,
+      }),
+    ).toThrow(/symlinked target file/i);
+    expect(existsSync(externalFile)).toBe(false);
+    expect(existsSync(join(danglingFixture.targetDir, 'LICENSE.txt'))).toBe(false);
+
+    // 3. Unexpected files and directories in destination fail closed without deleting them.
+    const unexpectedFixture = createSiteFixture();
+    mod.syncAgentSite({
+      sourceDir: unexpectedFixture.sourceDir,
+      targetDir: unexpectedFixture.targetDir,
+      check: false,
+      requireGitPin: false,
+    });
+    const unexpectedFile = join(unexpectedFixture.targetDir, 'notes.txt');
+    const unexpectedNestedFile = join(unexpectedFixture.targetDir, 'local-dir', 'keep.txt');
+    writeFileSync(unexpectedFile, 'keep me\n');
+    mkdirSync(dirname(unexpectedNestedFile), { recursive: true });
+    writeFileSync(unexpectedNestedFile, 'nested keep\n');
+
+    expect(() =>
+      mod.syncAgentSite({
+        sourceDir: unexpectedFixture.sourceDir,
+        targetDir: unexpectedFixture.targetDir,
+        check: false,
+        requireGitPin: false,
+      }),
+    ).toThrow(/unexpected entries[\s\S]*local-dir[\s\S]*notes\.txt/i);
+    expect(readFileSync(unexpectedFile, 'utf8')).toBe('keep me\n');
+    expect(readFileSync(unexpectedNestedFile, 'utf8')).toBe('nested keep\n');
   });
 
   test('CLI fails closed when git checkout pin check fails or site dir argument is omitted', () => {
