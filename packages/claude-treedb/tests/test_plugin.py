@@ -312,6 +312,82 @@ class SyncScriptTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("inbox", result.stdout + result.stderr)
 
+    def test_rejects_symlinked_parent_directories(self):
+        # Symlinked destination scripts dir must be rejected without touching the symlink target.
+        root = self.make_temp_repo()
+        outside = root / "outside-scripts"
+        outside.mkdir()
+        sentinel = outside / "treedb-agent-hook.sh"
+        sentinel.write_text("outside-sentinel\n", encoding="utf-8")
+        scripts_dir = root / "packages" / "claude-treedb" / "scripts"
+        shutil.rmtree(scripts_dir)
+        scripts_dir.symlink_to(outside)
+
+        check_res = self.run_sync("--root", str(root), "--check")
+        self.assertNotEqual(check_res.returncode, 0)
+        self.assertIn("symlink", check_res.stdout + check_res.stderr)
+
+        sync_res = self.run_sync("--root", str(root))
+        self.assertNotEqual(sync_res.returncode, 0)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "outside-sentinel\n")
+
+        # Also verify symlinked plugin skills dir and canonical skills dir are rejected.
+        root2 = self.make_temp_repo()
+        outside_skills = root2 / "outside-skills"
+        shutil.copytree(root2 / "packages" / "claude-treedb" / "skills", outside_skills)
+        shutil.rmtree(root2 / "packages" / "claude-treedb" / "skills")
+        (root2 / "packages" / "claude-treedb" / "skills").symlink_to(outside_skills)
+        self.assertNotEqual(self.run_sync("--root", str(root2), "--check").returncode, 0)
+        self.assertNotEqual(self.run_sync("--root", str(root2)).returncode, 0)
+
+        root3 = self.make_temp_repo()
+        real_canonical_skills = root3 / "real-skills"
+        (root3 / "skills").rename(real_canonical_skills)
+        (root3 / "skills").symlink_to(real_canonical_skills)
+        self.assertNotEqual(self.run_sync("--root", str(root3), "--check").returncode, 0)
+        self.assertNotEqual(self.run_sync("--root", str(root3)).returncode, 0)
+
+    def test_aborts_on_enumeration_error_without_replacing_staged_skill(self):
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses directory permission checks")
+        root = self.make_temp_repo()
+        unreadable = root / "skills" / "treedb-code-review" / "unreadable"
+        unreadable.mkdir()
+        (unreadable / "secret.txt").write_text("secret\n", encoding="utf-8")
+        unreadable.chmod(0o000)
+        self.addCleanup(lambda: unreadable.chmod(0o755))
+
+        staged_skill_md = root / "packages" / "claude-treedb" / "skills" / "treedb-code-review" / "SKILL.md"
+        original_bytes = staged_skill_md.read_bytes()
+
+        sync_res = self.run_sync("--root", str(root))
+        self.assertNotEqual(sync_res.returncode, 0)
+        self.assertEqual(staged_skill_md.read_bytes(), original_bytes)
+
+        check_res = self.run_sync("--root", str(root), "--check")
+        self.assertNotEqual(check_res.returncode, 0)
+
+    def test_rejects_canonical_directory_symlink(self):
+        root = self.make_temp_repo()
+        target_dir = root / "external-dir"
+        target_dir.mkdir()
+        (target_dir / "nested.txt").write_text("nested\n", encoding="utf-8")
+
+        canonical_link = root / "skills" / "treedb-code-review" / "linked_dir"
+        canonical_link.symlink_to(target_dir)
+
+        sync_res = self.run_sync("--root", str(root))
+        self.assertNotEqual(sync_res.returncode, 0)
+        self.assertIn("symlink", sync_res.stdout + sync_res.stderr)
+        staged_link_dir = root / "packages" / "claude-treedb" / "skills" / "treedb-code-review" / "linked_dir"
+        self.assertFalse(staged_link_dir.exists())
+
+        # Even if a matching empty directory exists in staged output, --check must reject the canonical symlink.
+        staged_link_dir.mkdir()
+        check_res = self.run_sync("--root", str(root), "--check")
+        self.assertNotEqual(check_res.returncode, 0)
+        self.assertIn("symlink", check_res.stdout + check_res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

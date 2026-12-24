@@ -83,43 +83,104 @@ status
 
 ERRORS=0
 ACTIVE_TMP_DIR=""
+WORK_TMP_DIR=""
 
 cleanup_tmp() {
 	if [ -n "$ACTIVE_TMP_DIR" ] && [ -d "$ACTIVE_TMP_DIR" ]; then
 		rm -rf "$ACTIVE_TMP_DIR"
 	fi
+	if [ -n "$WORK_TMP_DIR" ] && [ -d "$WORK_TMP_DIR" ]; then
+		rm -rf "$WORK_TMP_DIR"
+	fi
 }
 trap cleanup_tmp EXIT HUP INT TERM
+
+WORK_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sync-claude-plugin.XXXXXX")"
 
 fail() {
 	echo "drift: $*" >&2
 	ERRORS=$((ERRORS + 1))
 }
 
-list_canonical_entries() {
-	(
-		cd "$1"
-		find . ! -name '.' \
-			! -name '.DS_Store' \
-			! -name '__pycache__' \
-			! -path '*/__pycache__' \
-			! -path '*/__pycache__/*' \
-			! -name '*.pyc' \
-			| sed 's|^\./||' | LC_ALL=C sort
-	)
+check_dir_not_symlink() {
+	path="$1"
+	label="$2"
+	require_exists="$3"
+	if [ -L "$path" ]; then
+		fail "$label is a symlink (symlinks are not permitted in canonical or plugin directory paths)"
+		return 1
+	fi
+	if [ -e "$path" ]; then
+		if [ ! -d "$path" ]; then
+			fail "$label exists and is not a directory"
+			return 1
+		fi
+	elif [ "$require_exists" -eq 1 ]; then
+		fail "$label directory is missing"
+		return 1
+	fi
+	return 0
 }
 
-list_staged_entries() {
-	(
-		cd "$1"
-		find . ! -name '.' | sed 's|^\./||' | LC_ALL=C sort
-	)
+validate_base_dirs() {
+	base_ok=1
+	check_dir_not_symlink "$REPO_ROOT/scripts" "scripts" 1 || base_ok=0
+	check_dir_not_symlink "$REPO_ROOT/skills" "skills" 1 || base_ok=0
+	check_dir_not_symlink "$REPO_ROOT/packages" "packages" "$CHECK" || base_ok=0
+	check_dir_not_symlink "$PLUGIN_DIR" "packages/claude-treedb" "$CHECK" || base_ok=0
+	check_dir_not_symlink "$PLUGIN_DIR/scripts" "packages/claude-treedb/scripts" "$CHECK" || base_ok=0
+	check_dir_not_symlink "$PLUGIN_DIR/skills" "packages/claude-treedb/skills" "$CHECK" || base_ok=0
+	[ "$base_ok" -eq 1 ]
+}
+
+# Enumerate entries without pipes so find/sed/sort failures are never masked.
+write_entry_list() {
+	mode="$1"
+	dir="$2"
+	out_file="$3"
+	raw_file="${out_file}.raw"
+	stripped_file="${out_file}.stripped"
+
+	if [ "$mode" = "canonical" ]; then
+		if ! (
+			cd "$dir" && find . ! -name '.' \
+				! -name '.DS_Store' \
+				! -name '__pycache__' \
+				! -path '*/__pycache__' \
+				! -path '*/__pycache__/*' \
+				! -name '*.pyc'
+		) >"$raw_file"; then
+			rm -f "$raw_file" "$stripped_file" "$out_file"
+			return 1
+		fi
+	else
+		if ! (cd "$dir" && find . ! -name '.') >"$raw_file"; then
+			rm -f "$raw_file" "$stripped_file" "$out_file"
+			return 1
+		fi
+	fi
+
+	if ! sed 's|^\./||' <"$raw_file" >"$stripped_file"; then
+		rm -f "$raw_file" "$stripped_file" "$out_file"
+		return 1
+	fi
+	if ! LC_ALL=C sort <"$stripped_file" >"$out_file"; then
+		rm -f "$raw_file" "$stripped_file" "$out_file"
+		return 1
+	fi
+	rm -f "$raw_file" "$stripped_file"
+	return 0
 }
 
 copy_file_deterministic() {
 	src="$1"
 	dst="$2"
-	mkdir -p "$(dirname -- "$dst")"
+	dst_parent="$(dirname -- "$dst")"
+	if [ -L "$dst_parent" ]; then
+		echo "error: refusing to write through symlinked directory: $dst_parent" >&2
+		exit 1
+	fi
+	mkdir -p "$dst_parent"
 	rm -f "$dst"
 	cp "$src" "$dst"
 	if [ -x "$src" ]; then
@@ -134,7 +195,7 @@ check_file_parity() {
 	dst="$2"
 	label="$3"
 
-	if [ ! -f "$src" ] || [ -L "$src" ]; then
+	if [ -L "$src" ] || [ ! -f "$src" ]; then
 		fail "canonical source missing or symlink: $src"
 		return
 	fi
@@ -164,8 +225,14 @@ sync_skill() {
 	src_dir="$REPO_ROOT/skills/$skill"
 	dst_dir="$PLUGIN_DIR/skills/$skill"
 
-	if [ ! -d "$src_dir" ] || [ -L "$src_dir" ]; then
-		echo "error: canonical skill directory missing: $src_dir" >&2
+	if [ -L "$src_dir" ] || [ ! -d "$src_dir" ]; then
+		echo "error: canonical skill directory missing or symlink: $src_dir" >&2
+		exit 1
+	fi
+
+	list_file="$WORK_TMP_DIR/sync_${skill}.list"
+	if ! write_entry_list canonical "$src_dir" "$list_file"; then
+		echo "error: failed to enumerate canonical skill directory: $src_dir" >&2
 		exit 1
 	fi
 
@@ -173,20 +240,24 @@ sync_skill() {
 	tmp_dir="$(mktemp -d "$PLUGIN_DIR/skills/.${skill}.tmp.XXXXXX")"
 	ACTIVE_TMP_DIR="$tmp_dir"
 
-	# Copy every canonical file deterministically into the temp staging dir.
-	list_canonical_entries "$src_dir" | while IFS= read -r rel; do
+	# Consume completed listing without pipes; check -L before -d so directory
+	# symlinks are rejected instead of staged as empty directories.
+	while IFS= read -r rel; do
 		[ -n "$rel" ] || continue
 		src_path="$src_dir/$rel"
 		dst_path="$tmp_dir/$rel"
-		if [ -d "$src_path" ]; then
+		if [ -L "$src_path" ]; then
+			echo "error: unsupported canonical symlink: $src_path" >&2
+			exit 1
+		elif [ -d "$src_path" ]; then
 			mkdir -p "$dst_path"
-		elif [ -f "$src_path" ] && [ ! -L "$src_path" ]; then
+		elif [ -f "$src_path" ]; then
 			copy_file_deterministic "$src_path" "$dst_path"
 		else
-			echo "error: unsupported canonical entry (symlink or special file): $src_path" >&2
+			echo "error: unsupported canonical entry (special file): $src_path" >&2
 			exit 1
 		fi
-	done
+	done <"$list_file"
 
 	rm -rf "$dst_dir"
 	mv "$tmp_dir" "$dst_dir"
@@ -198,8 +269,8 @@ check_skill() {
 	src_dir="$REPO_ROOT/skills/$skill"
 	dst_dir="$PLUGIN_DIR/skills/$skill"
 
-	if [ ! -d "$src_dir" ] || [ -L "$src_dir" ]; then
-		fail "canonical skill directory missing: $src_dir"
+	if [ -L "$src_dir" ] || [ ! -d "$src_dir" ]; then
+		fail "canonical skill directory missing or symlink: $src_dir"
 		return
 	fi
 	if [ -L "$dst_dir" ]; then
@@ -211,44 +282,52 @@ check_skill() {
 		return
 	fi
 
-	src_list="$(list_canonical_entries "$src_dir")"
-	dst_list="$(list_staged_entries "$dst_dir")"
-	if [ "$src_list" != "$dst_list" ]; then
+	src_list_file="$WORK_TMP_DIR/check_src_${skill}.list"
+	dst_list_file="$WORK_TMP_DIR/check_dst_${skill}.list"
+	if ! write_entry_list canonical "$src_dir" "$src_list_file"; then
+		fail "failed to enumerate canonical directory skills/$skill"
+		return
+	fi
+	if ! write_entry_list staged "$dst_dir" "$dst_list_file"; then
+		fail "failed to enumerate staged directory packages/claude-treedb/skills/$skill"
+		return
+	fi
+	if ! cmp -s "$src_list_file" "$dst_list_file"; then
 		fail "packages/claude-treedb/skills/$skill file tree differs from skills/$skill"
 		return
 	fi
 
-	# Avoid subshell counter loss; disable globbing while iterating paths.
-	old_ifs="$IFS"
-	IFS='
-'
-	set -f
-	for rel in $src_list; do
+	while IFS= read -r rel; do
 		[ -n "$rel" ] || continue
 		src_path="$src_dir/$rel"
 		dst_path="$dst_dir/$rel"
-		if [ -d "$src_path" ]; then
-			if [ -L "$dst_path" ] || [ ! -d "$dst_path" ]; then
+		if [ -L "$src_path" ]; then
+			fail "canonical entry is a symlink: skills/$skill/$rel"
+		elif [ -L "$dst_path" ]; then
+			fail "packages/claude-treedb/skills/$skill/$rel is a symlink (must not be a symlink)"
+		elif [ -d "$src_path" ]; then
+			if [ ! -d "$dst_path" ]; then
 				fail "packages/claude-treedb/skills/$skill/$rel is not a regular directory"
 			fi
-		else
+		elif [ -f "$src_path" ]; then
 			check_file_parity "$src_path" "$dst_path" "packages/claude-treedb/skills/$skill/$rel"
+		else
+			fail "unsupported canonical entry (special file): skills/$skill/$rel"
 		fi
-	done
-	set +f
-	IFS="$old_ifs"
+	done <"$src_list_file"
 }
 
 check_claude_only_skills() {
 	for skill in $CLAUDE_ONLY_SKILLS; do
-		dst_file="$PLUGIN_DIR/skills/$skill/SKILL.md"
-		if [ -L "$PLUGIN_DIR/skills/$skill" ] || [ -L "$dst_file" ] || [ ! -f "$dst_file" ]; then
+		dst_dir="$PLUGIN_DIR/skills/$skill"
+		dst_file="$dst_dir/SKILL.md"
+		if [ -L "$dst_dir" ] || [ ! -d "$dst_dir" ] || [ -L "$dst_file" ] || [ ! -f "$dst_file" ]; then
 			fail "Claude-only skill missing or symlink: packages/claude-treedb/skills/$skill/SKILL.md"
 		fi
 	done
 
 	# Ensure no unexpected skill directories slipped into packages/claude-treedb/skills/.
-	if [ -d "$PLUGIN_DIR/skills" ]; then
+	if [ -d "$PLUGIN_DIR/skills" ] && [ ! -L "$PLUGIN_DIR/skills" ]; then
 		for entry in "$PLUGIN_DIR/skills"/*; do
 			[ -e "$entry" ] || [ -L "$entry" ] || continue
 			base="$(basename -- "$entry")"
@@ -266,6 +345,15 @@ check_claude_only_skills() {
 	fi
 }
 
+if ! validate_base_dirs; then
+	if [ "$CHECK" -eq 1 ]; then
+		echo "" >&2
+		echo "Claude plugin staged files failed base directory validation ($ERRORS issue(s))." >&2
+		echo "Edit scripts/treedb-agent-hook.sh or skills/*, then run 'make sync-plugins' (or './scripts/sync-claude-plugin.sh')." >&2
+	fi
+	exit 1
+fi
+
 if [ "$CHECK" -eq 1 ]; then
 	check_file_parity "$CANONICAL_HOOK" "$STAGED_HOOK" "packages/claude-treedb/scripts/treedb-agent-hook.sh"
 	for skill in $SHARED_SKILLS; do
@@ -282,8 +370,8 @@ if [ "$CHECK" -eq 1 ]; then
 fi
 
 # Sync mode
-if [ ! -f "$CANONICAL_HOOK" ] || [ -L "$CANONICAL_HOOK" ]; then
-	echo "error: canonical hook missing: $CANONICAL_HOOK" >&2
+if [ -L "$CANONICAL_HOOK" ] || [ ! -f "$CANONICAL_HOOK" ]; then
+	echo "error: canonical hook missing or symlink: $CANONICAL_HOOK" >&2
 	exit 1
 fi
 copy_file_deterministic "$CANONICAL_HOOK" "$STAGED_HOOK"
