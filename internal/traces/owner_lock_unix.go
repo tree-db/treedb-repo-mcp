@@ -12,8 +12,8 @@ import (
 )
 
 // tryLockTraceStoreDir acquires a non-blocking exclusive OS advisory lock on
-// <dir>/.owner.lock. Callers hold it from before clean-close marker validation
-// and backend open through backend close and clean-close marker publication.
+// <dir>/.owner.lock. Callers hold it from before backend open through backend
+// close so competing processes cannot open the same store concurrently.
 func tryLockTraceStoreDir(dir string) (func(), error) {
 	lockPath := filepath.Join(dir, ownerLockFile)
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)

@@ -1,6 +1,7 @@
 package traces
 
 import (
+	"bytes"
 	"container/heap"
 	"context"
 	"errors"
@@ -82,7 +83,7 @@ func newTopKTraceTracker(k int, untilNs int64, afterTraceID string, bound *colle
 		h:            make(minStartNsHeap, 0, min(k+1, 256)),
 		bound:        bound,
 	}
-	if afterTraceID != "" && untilNs > 0 {
+	if afterTraceID != "" {
 		t.excludedAtUntil = make(map[string]struct{}, 8)
 	}
 	return t
@@ -210,6 +211,22 @@ func (s *TraceStore) shouldUseColumnarListTraces(ctx context.Context, q ListTrac
 }
 
 func (s *TraceStore) listTracesColumnarTopK(ctx context.Context, q ListTracesQuery, f spanScanFilter, limit, offset int) (ListTracesResult, bool, error) {
+	for attempt := 0; attempt < 6; attempt++ {
+		res, fallback, err := s.listTracesColumnarTopKOnce(ctx, q, f, limit, offset)
+		if err != nil && isRetriableReadSpanErr(err) && attempt < 5 {
+			select {
+			case <-ctx.Done():
+				return ListTracesResult{Traces: []TraceSummary{}}, false, ctx.Err()
+			case <-time.After(writeSpanRetryBackoff(attempt)):
+			}
+			continue
+		}
+		return res, fallback, err
+	}
+	return ListTracesResult{Traces: []TraceSummary{}}, true, nil
+}
+
+func (s *TraceStore) listTracesColumnarTopKOnce(ctx context.Context, q ListTracesQuery, f spanScanFilter, limit, offset int) (ListTracesResult, bool, error) {
 	res := ListTracesResult{Traces: []TraceSummary{}, ExecutionPath: ExecutionPathColumnarTopK}
 	if s == nil {
 		return res, true, nil
@@ -249,8 +266,8 @@ func (s *TraceStore) listTracesColumnarTopK(ctx context.Context, q ListTracesQue
 	scanOpts.ZeroCopyGranules = true
 
 	statusWantBytes := []byte(f.status)
-	statusErrPred := func(b []byte) bool { return equalFoldBytes(b, errorStatusBytes) }
-	statusEqPred := func(b []byte) bool { return equalFoldBytes(b, statusWantBytes) }
+	statusErrPred := func(b []byte) bool { return bytes.EqualFold(b, errorStatusBytes) }
+	statusEqPred := func(b []byte) bool { return bytes.EqualFold(b, statusWantBytes) }
 	nonEmptyPred := func(b []byte) bool { return len(b) > 0 }
 	wantErrStatus := strings.EqualFold(f.status, "error")
 
@@ -362,7 +379,11 @@ func (s *TraceStore) listTracesColumnarTopK(ctx context.Context, q ListTracesQue
 	pageCands := cands[offset:end]
 	hasMore := hasMoreTracker || end < len(cands)
 
-	// Phase 2: Complete ONLY the selected page's traces via native trace_id index.
+	// Phase 2: Complete ONLY the selected page's traces via native trace_id
+	// index under a single shared per-query scan budget. Any budget exhaustion,
+	// incomplete truncation of a candidate's newest span, cross-snapshot
+	// AfterTraceID collision, or empty page with hasMore fails closed to the
+	// pinned row-scan path.
 	reader, err := doccodec.NewReader(col)
 	if err != nil {
 		return res, false, err
@@ -376,15 +397,23 @@ func (s *TraceStore) listTracesColumnarTopK(ctx context.Context, q ListTracesQue
 		}
 	}
 
+	remaining := f.maxScanSpans
+	if remaining <= 0 {
+		remaining = DefaultMaxScanSpans
+	}
 	tracesOut := make([]TraceSummary, 0, len(pageCands))
 	scanned := 0
 	truncated := false
 	for _, c := range pageCands {
-		spans, readCount, compTrunc, lErr := s.listSpanMetadataByTraceIDLocked(ctx, col, reader, rlsCtx, view, c.traceID, DefaultMaxScanSpans)
+		if remaining <= 0 {
+			return res, true, nil
+		}
+		spans, readCount, compTrunc, lErr := s.listSpanMetadataByTraceIDLocked(ctx, col, reader, rlsCtx, view, c.traceID, remaining)
 		if lErr != nil {
 			return res, false, lErr
 		}
 		scanned += readCount
+		remaining -= readCount
 		if compTrunc {
 			truncated = true
 		}
@@ -407,8 +436,14 @@ func (s *TraceStore) listTracesColumnarTopK(ctx context.Context, q ListTracesQue
 			}
 			mergeTraceSpan(acc, sp)
 		}
+		if compTrunc && (acc == nil || acc.sum.LatestStartNs < c.startNs) {
+			return res, true, nil
+		}
 		if acc == nil {
 			continue
+		}
+		if q.AfterTraceID != "" && acc.sum.LatestStartNs == q.UntilNs && acc.sum.TraceID <= q.AfterTraceID {
+			return res, true, nil
 		}
 		for i := range spans {
 			acc.showsWork = acc.showsWork || f.countsAsWork(&spans[i])
@@ -424,6 +459,9 @@ func (s *TraceStore) listTracesColumnarTopK(ctx context.Context, q ListTracesQue
 			sort.Strings(acc.sum.Tools)
 		}
 		tracesOut = append(tracesOut, acc.sum)
+	}
+	if len(tracesOut) == 0 && hasMore {
+		return res, true, nil
 	}
 
 	sort.Slice(tracesOut, func(i, j int) bool {
@@ -441,25 +479,6 @@ func (s *TraceStore) listTracesColumnarTopK(ctx context.Context, q ListTracesQue
 	res.HasMore = hasMore
 	res.setOlder(&q, 0, "", 0)
 	return res, false, nil
-}
-
-func equalFoldBytes(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := 0; i < len(a); i++ {
-		ca, cb := a[i], b[i]
-		if ca >= 'A' && ca <= 'Z' {
-			ca += 'a' - 'A'
-		}
-		if cb >= 'A' && cb <= 'Z' {
-			cb += 'a' - 'A'
-		}
-		if ca != cb {
-			return false
-		}
-	}
-	return true
 }
 
 func clampListLimitOffset(q ListTracesQuery) (limit, offset int) {

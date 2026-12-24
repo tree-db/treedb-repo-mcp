@@ -759,6 +759,15 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	sawExtraDistinctTrace := false
 	var cutoffDescKey int64
 	visitSpanOrdered := func(rec *SpanRecord, orderedByStartDesc bool) bool {
+		if qLow == "" && q.AfterTraceID != "" {
+			if _, skip := listedBefore[rec.TraceID]; skip {
+				return true
+			}
+			if rec.StartNs == q.UntilNs && rec.TraceID <= q.AfterTraceID {
+				listedBefore[rec.TraceID] = struct{}{}
+				return true
+			}
+		}
 		if canEarlyStop && orderedByStartDesc && hasCutoff && startNsDesc(rec.StartNs) > cutoffDescKey {
 			acc, exists := byTrace[rec.TraceID]
 			isExtra := !exists
@@ -990,6 +999,10 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 			if kept > offset+limit {
 				allChecked = !hideInternal
 				break
+			}
+			if !hideInternal && kept < offset {
+				kept++
+				continue
 			}
 			if !acc.showsWork && !acc.checked {
 				if budget <= 0 && !hideInternal {

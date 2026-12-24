@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"treedb.dev/collections"
 )
 
 func TestListTraces_ColumnarTopKParityAndPagination(t *testing.T) {
@@ -207,5 +209,163 @@ func TestListTraces_ColumnarTopKParityAndPagination(t *testing.T) {
 				t.Fatalf("cursor walk saw %d unique traces, want %d", len(seen), wantCount)
 			}
 		})
+	}
+}
+
+func TestListTraces_ColumnarTopK_Phase2BudgetAndAfterTraceIDSafety(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Build 3 traces with 10 spans each so a shared Phase-2 budget of 15 spans
+	// is exhausted mid-page and must fail closed to row scan.
+	var spans []SpanRecord
+	for ti := 0; ti < 3; ti++ {
+		tid := fmt.Sprintf("tr-bud-%d", ti)
+		for si := 0; si < 10; si++ {
+			spans = append(spans, SpanRecord{
+				TraceID:    tid,
+				SpanID:     fmt.Sprintf("%s-s%02d", tid, si),
+				Repo:       "org/budget",
+				OpName:     "chat",
+				Model:      "gpt-5",
+				Status:     "ok",
+				StartNs:    now.Add(-time.Duration(ti*100+si) * time.Second).UnixNano(),
+				DurationMs: 10,
+			})
+		}
+	}
+	ts := findTestStore(t, spans)
+
+	q := ListTracesQuery{Repo: "org/budget", Limit: 3}
+	f := spanScanFilter{repo: "org/budget", maxScanSpans: 15}
+	_, fallback, err := ts.listTracesColumnarTopK(ctx, q, f, 3, 0)
+	if err != nil {
+		t.Fatalf("listTracesColumnarTopK(budget=15): %v", err)
+	}
+	if !fallback {
+		t.Fatal("expected listTracesColumnarTopK to fail closed (fallback=true) when shared Phase-2 budget is exhausted")
+	}
+
+	// Verify tracker handles AfterTraceID when untilNs == 0 (StartNs == 0 parity)
+	// and fails closed when an older span of an excluded trace tightened TopKBound.
+	boundZero := &collections.ColumnTopKBound{Column: "start_ns", Desc: true}
+	trZero := newTopKTraceTracker(2, 0, "a", boundZero)
+	trZero.mergeBatch(map[string]int64{"a": 0, "b": 0})
+	entries, _, excluded := trZero.finalize()
+	if excluded {
+		t.Fatal("unexpected excludedAfterBound for StartNs==0 tie")
+	}
+	if len(entries) != 1 || entries[0].traceID != "b" {
+		t.Fatalf("StartNs==0 tie entries = %+v, want only trace b", entries)
+	}
+
+	boundTight := &collections.ColumnTopKBound{Column: "start_ns", Desc: true}
+	trTight := newTopKTraceTracker(2, 1000, "a", boundTight)
+	// Older granule arrives first: admits ("a", 900) and ("b", 950), tightening TopKBound.
+	trTight.mergeBatch(map[string]int64{"a": 900, "b": 950})
+	// Newer granule reveals ("a", 1000) should have been excluded by AfterTraceID="a".
+	trTight.mergeBatch(map[string]int64{"a": 1000})
+	_, _, excludedAfterBound := trTight.finalize()
+	if !excludedAfterBound {
+		t.Fatal("expected excludedAfterBound=true when excluded trace previously tightened TopKBound")
+	}
+}
+
+func TestListTraces_EarlyStopSkipsListedBeforeOnFinalPage(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+	spans := []SpanRecord{
+		{TraceID: "a", SpanID: "a-new", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: 1000, DurationMs: 10},
+		{TraceID: "a", SpanID: "a-old", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: 900, DurationMs: 10},
+		{TraceID: "b", SpanID: "b-new", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: 1000, DurationMs: 10},
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	for _, hideInternal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hideInternal=%v", hideInternal), func(t *testing.T) {
+			p1, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 1, HideInternal: hideInternal})
+			if err != nil {
+				t.Fatalf("page 1: %v", err)
+			}
+			if got := traceIDs(p1.Traces); !reflect.DeepEqual(got, []string{"a"}) || !p1.HasMore || p1.OlderUntil == "" || p1.OlderAfter != "a" {
+				t.Fatalf("page 1 = %+v, want [a] hasMore=true olderAfter=a", p1)
+			}
+
+			p2, err := ts.ListTraces(ctx, ListTracesQuery{
+				Limit:        1,
+				UntilNs:      1000,
+				AfterTraceID: "a",
+				HideInternal: hideInternal,
+			})
+			if err != nil {
+				t.Fatalf("page 2: %v", err)
+			}
+			if got := traceIDs(p2.Traces); !reflect.DeepEqual(got, []string{"b"}) || p2.HasMore || p2.OlderUntil != "" || p2.OlderAfter != "" {
+				t.Fatalf("page 2 = %+v, want [b] hasMore=false olderUntil=\"\" olderAfter=\"\"", p2)
+			}
+
+			p2Off, err := ts.ListTraces(ctx, ListTracesQuery{
+				Limit:        1,
+				Offset:       1,
+				HideInternal: hideInternal,
+			})
+			if err != nil {
+				t.Fatalf("page 2 offset: %v", err)
+			}
+			if got := traceIDs(p2Off.Traces); !reflect.DeepEqual(got, []string{"b"}) || p2Off.HasMore || p2Off.OlderUntil != "" {
+				t.Fatalf("page 2 offset = %+v, want [b] hasMore=false olderUntil=\"\"", p2Off)
+			}
+		})
+	}
+}
+
+func TestListTraces_OffsetSkipsPreOffsetTraceShowsWorkBudget(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+
+	var spans []SpanRecord
+	// 3 newer traces skipped by Offset=3: each matches Status="ok" via 1 plumbing
+	// span and also has 6 error spans that would consume traceShowsWork budget if checked.
+	for i := 0; i < 3; i++ {
+		tid := fmt.Sprintf("pre-%d", i)
+		base := int64(400 - i*50)
+		spans = append(spans, SpanRecord{
+			TraceID: tid, SpanID: tid + "-ok", OpName: "fs.read_file", Status: "ok", StartNs: base, DurationMs: 1,
+		})
+		for j := 0; j < 6; j++ {
+			spans = append(spans, SpanRecord{
+				TraceID: tid, SpanID: fmt.Sprintf("%s-err-%d", tid, j), OpName: "fs.read_file", Status: "error", StartNs: base - int64(j+1), DurationMs: 1,
+			})
+		}
+	}
+	// Target trace at Offset=3: matches Status="ok" via 1 plumbing span and has
+	// 1 hidden error span showing real work.
+	spans = append(spans,
+		SpanRecord{TraceID: "target", SpanID: "target-ok", OpName: "fs.read_file", Status: "ok", StartNs: 100, DurationMs: 1},
+		SpanRecord{TraceID: "target", SpanID: "target-err", OpName: "fs.read_file", Status: "error", StartNs: 90, DurationMs: 1},
+	)
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	// MaxScanSpans=7: initial Status="ok" scan matches 4 spans, leaving only 3
+	// spans of traceShowsWork budget. Skipping pre-offset traces leaves enough
+	// budget to verify "target" is NOT internal.
+	res, err := ts.ListTraces(ctx, ListTracesQuery{
+		Status:       "ok",
+		Offset:       3,
+		Limit:        1,
+		MaxScanSpans: 7,
+	})
+	if err != nil {
+		t.Fatalf("ListTraces: %v", err)
+	}
+	if len(res.Traces) != 1 || res.Traces[0].TraceID != "target" {
+		t.Fatalf("got traces %+v, want [target]", res.Traces)
+	}
+	if res.Traces[0].Internal {
+		t.Fatalf("expected target trace Internal=false (pre-offset traces must not burn traceShowsWork budget), got %+v", res.Traces[0])
 	}
 }
