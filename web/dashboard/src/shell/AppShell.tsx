@@ -1,5 +1,9 @@
 import {
+  Component,
+  type ComponentType,
+  type LazyExoticComponent,
   type MouseEvent,
+  type ReactNode,
   Suspense,
   useCallback,
   useEffect,
@@ -13,7 +17,7 @@ import { ICON_PATHS, type IconName, copyToClipboard, fmtTokens, relTime } from '
 import type { DashboardPage, Frame, Place, ShellRenderer } from '../shared/page';
 import { ErrorState, Skeleton } from '../shared/parts';
 import { headerModel, pillDestination, showsFleetSummary } from './header-model';
-import { LAZY_PAGES } from './routes';
+import { LAZY_PAGES, PAGE_LOADERS, type PageLoader, type PageOutletProps, createLazyPage } from './routes';
 import {
   type DashboardState,
   type NavId,
@@ -118,12 +122,45 @@ function BrandLogo() {
   );
 }
 
-export function AppShell() {
+// Catches rejected React.lazy route chunk imports or unexpected route errors without unmounting the shell.
+class RouteBoundary extends Component<
+  { onError: (error: Error) => void; onRetry: () => void; children: ReactNode },
+  { error: Error | null }
+> {
+  state = { error: null as Error | null };
+  static getDerivedStateFromError(error: Error) { return { error }; }
+  componentDidCatch(error: Error) { this.props.onError(error); }
+  render() {
+    if (this.state.error) {
+      return <ErrorState message={this.state.error.message || 'Could not load view'} retry={this.props.onRetry} />;
+    }
+    return this.props.children;
+  }
+}
+
+export interface AppShellProps {
+  pageLoaders?: Partial<Record<ViewId, PageLoader>>;
+}
+
+export function AppShell({ pageLoaders }: AppShellProps = {}) {
   const storeRef = useRef<ReturnType<typeof createStore> | null>(null);
   if (!storeRef.current) {
     storeRef.current = createStore(parseRoute(location.pathname, location.search, location.hash));
   }
   const store = storeRef.current;
+
+  const lazyCacheRef = useRef<Partial<Record<ViewId, LazyExoticComponent<ComponentType<PageOutletProps>>>> | null>(null);
+  if (!lazyCacheRef.current) {
+    lazyCacheRef.current = pageLoaders ? {} : { ...LAZY_PAGES };
+  }
+  const getLazyPage = (view: ViewId) => {
+    const cache = lazyCacheRef.current!;
+    if (!cache[view]) {
+      const loader = pageLoaders?.[view] ?? PAGE_LOADERS[view];
+      cache[view] = createLazyPage(loader);
+    }
+    return cache[view]!;
+  };
 
   const [state, setState] = useState<DashboardState>(() => store.getState());
   const [searchPlaceholder, setSearchPlaceholder] = useState('Filter agents by ID, focus, task, repo, branch, host, or model…');
@@ -133,6 +170,7 @@ export function AppShell() {
   const [syncError, setSyncError] = useState(false);
   const [busy, setBusy] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [routeRetryNonce, setRouteRetryNonce] = useState(0);
   const [commitTick, setCommitTick] = useState(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -245,7 +283,10 @@ export function AppShell() {
     if (signal?.aborted) return null;
     const ov = { ...answer, asked_repo: repo };
     store.setOverview(ov);
-    if (!before && activePageRef.current) {
+    const scopeChanged = !before
+      || before.asked_repo !== repo
+      || JSON.stringify(before.repos_list ?? null) !== JSON.stringify(ov.repos_list ?? null);
+    if (scopeChanged && activePageRef.current && activePageRef.current.mod.id === store.getState().view) {
       await activePageRef.current.mod.onOverview?.(buildCtx(), signal);
     }
     return ov;
@@ -577,7 +618,23 @@ export function AppShell() {
     try { localStorage.setItem('treedb-theme', next); } catch {}
   };
 
-  const ActivePage = LAZY_PAGES[(state.view as ViewId) in LAZY_PAGES ? (state.view as ViewId) : 'agents'];
+  const activeView: ViewId = (state.view as ViewId) in PAGE_LOADERS ? (state.view as ViewId) : 'agents';
+  const ActivePage = getLazyPage(activeView);
+  const handleRouteChunkError = useCallback(() => {
+    delete lazyCacheRef.current![activeView];
+    refreshPhaseRef.current = 'error';
+    setBusy(false);
+    setSyncError(true);
+    setSyncText(lastUpdatedMsRef.current
+      ? `Refresh failed · last ${relTime(lastUpdatedMsRef.current)}`
+      : 'Could not load view');
+  }, [activeView]);
+  const handleRouteChunkRetry = useCallback(() => {
+    delete lazyCacheRef.current![activeView];
+    setSyncError(false);
+    setBusy(true);
+    setRouteRetryNonce((n) => n + 1);
+  }, [activeView]);
   const pillDest = model.pill ? pillDestination(model.pill.kind) : null;
   const settingsDest = navTarget('settings', state);
 
@@ -851,10 +908,16 @@ export function AppShell() {
 
       <h1 className="sr-only" id="viewHeading">{heading}</h1>
       <main id="viewRoot" ref={viewRootRef} tabIndex={-1} className="rail app-main" aria-labelledby="viewHeading" aria-busy={busy ? 'true' : 'false'}>
-        <div key={state.view} hidden={Boolean(loadError)}>
-          <Suspense fallback={<Skeleton rows={3} />}>
-            <ActivePage key={state.view} onReady={handlePageReady} onCommit={scrollToAnchor} />
-          </Suspense>
+        <div key={`${activeView}:${routeRetryNonce}`} hidden={Boolean(loadError)}>
+          <RouteBoundary
+            key={`${activeView}:${routeRetryNonce}`}
+            onError={handleRouteChunkError}
+            onRetry={handleRouteChunkRetry}
+          >
+            <Suspense fallback={<Skeleton rows={3} />}>
+              <ActivePage key={`${activeView}:${routeRetryNonce}`} onReady={handlePageReady} onCommit={scrollToAnchor} />
+            </Suspense>
+          </RouteBoundary>
         </div>
         {loadError && (
           <ErrorState message={loadError} retry={() => { setLoadError(null); void pollRef.current?.runNow(); }} />

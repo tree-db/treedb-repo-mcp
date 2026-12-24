@@ -13,6 +13,8 @@ import { type DashboardPage, type ShellRenderer, holdFocusIn } from '../shared/p
 import { Skeleton } from '../shared/parts';
 import type { ViewId } from './state';
 
+export type PageLoader = () => Promise<{ default: DashboardPage }>;
+
 export interface PageOutletProps {
   onReady(page: DashboardPage, renderInShell: ShellRenderer, hostEl: HTMLElement): () => void;
   onCommit?: () => void;
@@ -57,22 +59,35 @@ function createPageOutlet(page: DashboardPage): ComponentType<PageOutletProps> {
   };
 }
 
-function lazyPage(loadMod: () => Promise<{ default: DashboardPage }>): LazyExoticComponent<ComponentType<PageOutletProps>> {
+export function createLazyPage(loadMod: PageLoader): LazyExoticComponent<ComponentType<PageOutletProps>> {
   return lazy(async () => {
     const mod = await loadMod();
     return { default: createPageOutlet(mod.default) };
   });
 }
 
+export const PAGE_LOADERS: Record<ViewId, PageLoader> = {
+  home: () => import('../pages/home'),
+  agents: () => import('../pages/agents'),
+  runs: () => import('../pages/runs'),
+  compute: () => import('../pages/compute'),
+  messages: () => import('../pages/messages'),
+  knowledge: () => import('../pages/knowledge'),
+  repos: () => import('../pages/repos'),
+  telemetry: () => import('../pages/telemetry'),
+  issues: () => import('../pages/issues'),
+  settings: () => import('../pages/settings'),
+};
+
 export const LAZY_PAGES: Record<ViewId, LazyExoticComponent<ComponentType<PageOutletProps>>> = {
-  home: lazyPage(() => import('../pages/home')),
-  agents: lazyPage(() => import('../pages/agents')),
-  runs: lazyPage(() => import('../pages/runs')),
-  compute: lazyPage(() => import('../pages/compute')),
-  messages: lazyPage(() => import('../pages/messages')),
-  knowledge: lazyPage(() => import('../pages/knowledge')),
-  repos: lazyPage(() => import('../pages/repos')),
-  telemetry: lazyPage(() => import('../pages/telemetry')),
-  issues: lazyPage(() => import('../pages/issues')),
-  settings: lazyPage(() => import('../pages/settings')),
+  home: createLazyPage(PAGE_LOADERS.home),
+  agents: createLazyPage(PAGE_LOADERS.agents),
+  runs: createLazyPage(PAGE_LOADERS.runs),
+  compute: createLazyPage(PAGE_LOADERS.compute),
+  messages: createLazyPage(PAGE_LOADERS.messages),
+  knowledge: createLazyPage(PAGE_LOADERS.knowledge),
+  repos: createLazyPage(PAGE_LOADERS.repos),
+  telemetry: createLazyPage(PAGE_LOADERS.telemetry),
+  issues: createLazyPage(PAGE_LOADERS.issues),
+  settings: createLazyPage(PAGE_LOADERS.settings),
 };

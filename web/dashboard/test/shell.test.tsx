@@ -639,6 +639,134 @@ describe('AppShell React SPA', () => {
     expect(document.getElementById('viewRoot')?.textContent).toContain('worker-alpha');
   });
 
+  test('catches lazy route chunk failures without unmounting shell, allowing retry and view navigation', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      let failCompute = true;
+      const fake = makeFakeFetch();
+      globalThis.fetch = fake.mock as unknown as typeof fetch;
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          <AppShell
+            pageLoaders={{
+              compute: async () => {
+                if (failCompute) throw new Error('chunk network error');
+                return import('../src/pages/compute');
+              },
+            }}
+          />,
+        );
+      });
+      for (let i = 0; i < 40; i += 1) {
+        if (fake.getOverviewCalls() > 0 && document.getElementById('viewRoot')?.getAttribute('aria-busy') === 'false') break;
+        await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+      }
+      expect(document.getElementById('viewRoot')?.textContent).toContain('worker-alpha');
+
+      // Navigate to compute whose chunk fails to load.
+      const computeLink = document.querySelector<HTMLAnchorElement>('#primaryNav a[data-view="compute"]')!;
+      await act(async () => { computeLink.click(); });
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('#viewRoot .error-state')) break;
+        await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+      }
+
+      // Shell chrome & navigation remain mounted; inline error state is rendered.
+      expect(document.getElementById('primaryNav')).not.toBeNull();
+      expect(document.querySelector('#viewRoot .error-state')?.textContent).toContain('chunk network error');
+      expect(document.getElementById('viewRoot')?.getAttribute('aria-busy')).toBe('false');
+
+      // User can still navigate away to another working view cleanly.
+      const agentsLink = document.querySelector<HTMLAnchorElement>('#primaryNav a[data-view="agents"]')!;
+      await act(async () => { agentsLink.click(); });
+      for (let i = 0; i < 40; i += 1) {
+        if (!document.querySelector('#viewRoot .error-state') && document.getElementById('viewRoot')?.textContent?.includes('worker-alpha')) break;
+        await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+      }
+      expect(document.querySelector('#viewRoot .error-state')).toBeNull();
+      expect(document.getElementById('viewRoot')?.textContent).toContain('worker-alpha');
+
+      // Navigate to compute again while still failing, then recover via the inline Retry button.
+      await act(async () => { computeLink.click(); });
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('#viewRoot .error-state')) break;
+        await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+      }
+      expect(document.querySelector('#viewRoot .error-state')?.textContent).toContain('chunk network error');
+
+      failCompute = false;
+      const retryBtn = document.querySelector<HTMLButtonElement>('#viewRoot .error-state button')!;
+      await act(async () => { retryBtn.click(); });
+      for (let i = 0; i < 40; i += 1) {
+        if (!document.querySelector('#viewRoot .error-state') && document.getElementById('computePanel')) break;
+        await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+      }
+      expect(document.querySelector('#viewRoot .error-state')).toBeNull();
+      expect(document.getElementById('computePanel')).not.toBeNull();
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  test('reapplies repository alias resolution on Auto Reviews after post-startup scope change', async () => {
+    const reviewRequests: string[] = [];
+    const baseFake = makeFakeFetch();
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const parsed = new URL(url, 'http://localhost');
+      if (parsed.pathname === '/api/overview') {
+        const repoParam = parsed.searchParams.get('repo') || '';
+        const resolved = repoParam === 'alias-repo' ? 'canonical-repo' : repoParam;
+        const reposList = [
+          { name: 'tree-db/treedb', github_repo: 'tree-db/treedb' },
+          { name: 'canonical-repo', github_repo: 'tree-db/canonical-repo' },
+        ];
+        return jsonResp({
+          mode: 'multi-repo',
+          allow_repo_admin: true,
+          active_repo: resolved,
+          repo_count: reposList.length,
+          total_disk_mib: 1024,
+          overall_health: 'green',
+          storage_alerts: [],
+          repos_list: reposList,
+          agents: { active_total_count: 1, working_count: 1, push_connected_count: 1, blocked_count: 0 },
+          compute: { used_slots: 0, total_slots: 4, hosts_count: 1, waitlist_count: 0 },
+          leases: { active_count: 0, stale_count: 0 },
+          messages: { total_count: 0, unacked_count: 0, urgent_count: 0 },
+        });
+      }
+      if (parsed.pathname === '/api/auto-reviews') {
+        reviewRequests.push(parsed.searchParams.get('repo') || '');
+        return jsonResp({ enabled: true, mode: 'shadow', allowlist: ['tree-db/canonical-repo'], items: [] });
+      }
+      return baseFake.mock(input, init);
+    }) as unknown as typeof fetch;
+
+    // 1. Initial startup on Agents (loads initial overview without alias-repo mapping).
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<AppShell />);
+    });
+    for (let i = 0; i < 40; i += 1) {
+      if (document.getElementById('viewRoot')?.getAttribute('aria-busy') === 'false' && document.getElementById('viewRoot')?.textContent?.includes('worker-alpha')) break;
+      await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+    }
+
+    // 2. Navigate after startup to Auto Reviews with repository alias "alias-repo".
+    await act(async () => {
+      window.__treedbNavigate?.('repos', { subview: 'reviews', repo: 'alias-repo' });
+    });
+    for (let i = 0; i < 50; i += 1) {
+      if (reviewRequests.includes('tree-db/canonical-repo')) break;
+      await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+    }
+
+    expect(reviewRequests).toContain('tree-db/canonical-repo');
+  });
+
   test('zero legacy app-alias externals remain in web/dashboard config or source', () => {
     const legacyPrefix = ['@', 'app/'].join('');
     const dashDir = resolve(import.meta.dirname, '..');
