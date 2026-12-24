@@ -271,16 +271,19 @@ func (s *TraceStore) persistPruneStripWatermarkIfDurable(expectedGen uint64) err
 		return err
 	}
 	s.pruneWatermarkMu.Lock()
+	// pruneWatermarkPersistMu serializes all disk writes, so whatever
+	// writePruneStripWatermarkFile just persisted IS the exact on-disk file
+	// even if a non-overlapping write bumped pruneWatermarkGen during I/O.
+	if has && wm.StrippedUntilNs > wm.CoveredFromNs {
+		s.hasPersistedPruneStripWatermark = true
+		s.persistedPruneStripCoveredFromNs = wm.CoveredFromNs
+		s.persistedPruneStrippedUntilNs = wm.StrippedUntilNs
+	} else {
+		s.hasPersistedPruneStripWatermark = false
+		s.persistedPruneStripCoveredFromNs = 0
+		s.persistedPruneStrippedUntilNs = 0
+	}
 	if s.pruneWatermarkGen == expectedGen && !s.pruneWatermarkPendingRewind {
-		if has && wm.StrippedUntilNs > wm.CoveredFromNs {
-			s.hasPersistedPruneStripWatermark = true
-			s.persistedPruneStripCoveredFromNs = wm.CoveredFromNs
-			s.persistedPruneStrippedUntilNs = wm.StrippedUntilNs
-		} else {
-			s.hasPersistedPruneStripWatermark = false
-			s.persistedPruneStripCoveredFromNs = 0
-			s.persistedPruneStrippedUntilNs = 0
-		}
 		s.pruneWatermarkDirty = false
 	}
 	s.pruneWatermarkMu.Unlock()
