@@ -371,11 +371,14 @@ func TestUpdateBatchJSONContext_RLSAtomicBatch(t *testing.T) {
 			}
 
 			// Tenant-scoped caller updates its own rows and skips hidden b1 without modifying it.
+			// Place hidden b1 and a missing ID BEFORE a1 with a brand-new JSON shape so
+			// TemplateV1 verifies each replacement carries its own template definition.
 			if err := doccodec.UpdateBatchJSONContext(ctxA, col,
-				[][]byte{[]byte("a1"), []byte("b1")},
+				[][]byte{[]byte("missing"), []byte("b1"), []byte("a1")},
 				[][]byte{
-					[]byte(`{"id":"a1","tenant_id":"tenant-a","v":"3"}`),
-					[]byte(`{"id":"b1","tenant_id":"tenant-a","v":"hijack"}`),
+					[]byte(`{"id":"missing","tenant_id":"tenant-a","brand_new_shape":"x","v":"3"}`),
+					[]byte(`{"id":"b1","tenant_id":"tenant-a","brand_new_shape":"hijack","v":"hijack"}`),
+					[]byte(`{"id":"a1","tenant_id":"tenant-a","brand_new_shape":"ok","v":"3"}`),
 				},
 			); err != nil {
 				t.Fatalf("UpdateBatchJSONContext(tenant-a): %v", err)

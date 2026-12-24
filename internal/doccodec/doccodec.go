@@ -287,7 +287,6 @@ func InsertBatchJSON(col *collections.Collection, ids, rawJSONDocs [][]byte) ([]
 
 func buildUpdateBatchItems(ctx context.Context, col *collections.Collection, ids, rawJSONDocs [][]byte) ([]collections.UpdateBatchItem, error) {
 	templateV1 := IsTemplateV1(col)
-	var enc collections.TemplateV1Encoder
 	items := make([]collections.UpdateBatchItem, len(ids))
 	for i := range ids {
 		if ctx != nil {
@@ -298,7 +297,10 @@ func buildUpdateBatchItems(ctx context.Context, col *collections.Collection, ids
 		doc := rawJSONDocs[i]
 		if templateV1 {
 			var err error
-			doc, err = enc.EncodeDocumentJSON(doc)
+			// Encode each replacement independently (TD1I) so a skipped missing
+			// or RLS-hidden row earlier in the batch cannot drop a template
+			// definition referenced by a later row.
+			doc, err = collections.EncodeTemplateV1DocumentJSON(doc)
 			if err != nil {
 				return nil, fmt.Errorf("doccodec: encode template-v1 update %d: %w", i, err)
 			}

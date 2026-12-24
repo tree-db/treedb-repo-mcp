@@ -26,11 +26,12 @@ const (
 	pruneStripUpdateChunk    = 16
 	pruneStripRLSUpdateChunk = 16
 	pruneStripRLSScanChunk   = 64
-	pruneStripPrepBudget     = 250 * time.Millisecond
 	pruneStripSlowHoldLog    = 2 * time.Second
 	pruneStripScanWindow     = 6 * time.Hour
 	pruneWriterYieldWait     = 5 * time.Millisecond
 )
+
+var pruneStripPrepBudget = 250 * time.Millisecond
 
 type pruneStripSpanRange struct {
 	startNs  int64

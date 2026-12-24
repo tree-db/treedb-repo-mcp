@@ -940,6 +940,10 @@ func TestTraceStore_CompactStorageOptionsAllowsCoalesceAndSmallLaneConsolidation
 }
 
 func TestTraceStore_PruneStripRLSChunksBatchesAndYields(t *testing.T) {
+	prevBudget := pruneStripPrepBudget
+	pruneStripPrepBudget = 30 * time.Second
+	defer func() { pruneStripPrepBudget = prevBudget }()
+
 	dir := filepath.Join(t.TempDir(), "traces-db")
 	ts, err := OpenTraceStore(dir, TraceStoreOptions{
 		RawPayloadTTL:   14 * 24 * time.Hour,
@@ -1427,6 +1431,10 @@ func TestTraceStore_PruneStripWatermarkCrossesEpochAndRewindsOnZeroTimestamp(t *
 }
 
 func TestTraceStore_PruneRLSStripBatches16SpansPerCommit(t *testing.T) {
+	prevBudget := pruneStripPrepBudget
+	pruneStripPrepBudget = 30 * time.Second
+	defer func() { pruneStripPrepBudget = prevBudget }()
+
 	dir := filepath.Join(t.TempDir(), "traces-db")
 	ts, err := OpenTraceStore(dir, TraceStoreOptions{
 		RawPayloadTTL:   7 * 24 * time.Hour,
