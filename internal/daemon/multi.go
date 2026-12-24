@@ -1549,7 +1549,7 @@ func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doP
 	defer cancel()
 	pr, err := m.traces.Prune(pruneCtx, now)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		if errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, traces.ErrPruneSync) && ctx.Err() == nil {
 			m.logf("[traces] prune traces-db paused at %s budget (stripped=%d payloads, deleted=%d expired spans); resuming next tick",
 				tracePruneBackgroundBudget, pr.StrippedPayloads, pr.DeletedSpans)
 			return false

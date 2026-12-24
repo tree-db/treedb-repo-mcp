@@ -324,7 +324,7 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) error {
 		if err != nil {
 			return fmt.Errorf("traces: delete issues: %w", err)
 		}
-		if err := yieldPruneBetweenChunks(ctx, &s.writeWaiters); err != nil {
+		if err := yieldPruneBetweenChunks(ctx, &s.writeWaiters, len(ids) > 0); err != nil {
 			return err
 		}
 	}

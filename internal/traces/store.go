@@ -61,27 +61,31 @@ type TraceStore struct {
 	asyncFlushTimeout    time.Duration // 0 defaults to defaultAsyncQueueFlushTimeout (2s)
 	asyncShutdownTimeout time.Duration // 0 defaults to 5s
 
-	tmplEnc                   collections.TemplateV1Encoder
-	unflushedBytes            atomic.Int64
-	leafPackUnsupported       atomic.Bool
-	pruneMutationGen          atomic.Uint64
-	pruneSyncedGen            atomic.Uint64
-	pruneStripGen             atomic.Uint64
-	pruneStripSyncedGen       atomic.Uint64
-	pruneWatermarkMu          sync.Mutex
-	pruneWatermarkPersistMu   sync.Mutex
-	pruneWatermarkLoaded      bool
-	hasPruneStripWatermark    bool                           // true once [pruneStripCoveredFromNs, pruneStrippedUntilNs) is initialized
-	pruneStripCoveredFromNs   int64                          // inclusive lower start_ns bound already verified stripped
-	pruneStrippedUntilNs      int64                          // exclusive upper start_ns bound already verified stripped
-	pruneWatermarkGen         uint64                         // bumped on any strippable write affecting an active strip pass or rewinding watermark
-	pruneStripActivePasses    int                            // active Prune Tier-1 strip passes
-	pruneStripActiveMaxCutoff int64                          // max payloadCutoff among active Tier-1 strip passes
-	syncDurableHook           func() error                   // optional test hook for syncDurable failure injection
-	pruneAfterChunkHook       func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
-	ownerUnlock               func()                         // releases per-directory ownership lock after clean-close marker publication
-	closeAfterBackendHook     func()                         // optional test hook called after backend close and before clean-close marker publication
-	sessionRepoLookup         atomic.Pointer[SessionRepoBatchLookup]
+	tmplEnc                          collections.TemplateV1Encoder
+	unflushedBytes                   atomic.Int64
+	leafPackUnsupported              atomic.Bool
+	pruneMutationGen                 atomic.Uint64
+	pruneSyncedGen                   atomic.Uint64
+	pruneStripGen                    atomic.Uint64
+	pruneStripSyncedGen              atomic.Uint64
+	pruneWatermarkMu                 sync.Mutex
+	pruneWatermarkPersistMu          sync.Mutex
+	pruneWatermarkLoaded             bool
+	pruneWatermarkPendingRewind      bool
+	hasPersistedPruneStripWatermark  bool
+	persistedPruneStripCoveredFromNs int64
+	persistedPruneStrippedUntilNs    int64
+	hasPruneStripWatermark           bool                           // true once [pruneStripCoveredFromNs, pruneStrippedUntilNs) is initialized
+	pruneStripCoveredFromNs          int64                          // inclusive lower start_ns bound already verified stripped
+	pruneStrippedUntilNs             int64                          // exclusive upper start_ns bound already verified stripped
+	pruneWatermarkGen                uint64                         // bumped on any strippable write affecting an active strip pass or rewinding watermark
+	pruneStripActivePasses           int                            // active Prune Tier-1 strip passes
+	pruneStripActiveMaxCutoff        int64                          // max payloadCutoff among active Tier-1 strip passes
+	syncDurableHook                  func() error                   // optional test hook for syncDurable failure injection
+	pruneAfterChunkHook              func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
+	ownerUnlock                      func()                         // releases per-directory ownership lock after clean-close marker publication
+	closeAfterBackendHook            func()                         // optional test hook called after backend close and before clean-close marker publication
+	sessionRepoLookup                atomic.Pointer[SessionRepoBatchLookup]
 }
 
 // OpenTraceStore opens or creates a dedicated TreeDB trace store at dir.
@@ -1074,7 +1078,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 	// prune strip watermark that covers any strippable span in this batch so a
 	// crash after insert can never leave a new backfilled payload hidden behind
 	// an older watermark.
-	if err := s.noteStrippableWrites(acceptedSpans); err != nil {
+	if err := s.noteStrippableWritesBeforeInsert(acceptedSpans); err != nil {
 		s.unlockWrite()
 		return res, fmt.Errorf("traces: rewind prune watermark: %w", err)
 	}
@@ -1167,6 +1171,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		s.unlockWrite()
 		return res, err
 	}
+	s.noteStrippableWritesAfterInsert(acceptedSpans)
 	if sumErr := s.finishSummariesWrite(ctx, summaryPlan, acceptedSpans); sumErr != nil && s.opts.NotifyError != nil {
 		s.opts.NotifyError(fmt.Errorf("traces: update trace_summaries: %w", sumErr))
 	}
