@@ -92,12 +92,28 @@ const (
 
 	// DefaultColumnAssetSegmentsSoftBudget triggers opportunistic multi-part
 	// compaction across ColumnStore collections before total column_assets
-	// segment files cross telemetry's >64 warning threshold.
-	DefaultColumnAssetSegmentsSoftBudget = 56
+	// segment files cross telemetry's >96 warning threshold. Healthy 4-collection
+	// vector-enabled repos sit around 50-55 segments at rest, so 80 provides
+	// headroom without thrashing HNSW rebuilds every few polls.
+	DefaultColumnAssetSegmentsSoftBudget = 80
+
+	// DefaultColumnAssetSegmentsWarnBudget matches telemetry's column_assets
+	// segment warning threshold (96). When projected segment count remains above
+	// this budget after GC and cheaper soft-budget candidates, mixed-part
+	// collections with 1..7 mutation parts are admitted so hygiene does not leave
+	// segment-pressure warnings unresolved.
+	DefaultColumnAssetSegmentsWarnBudget = 96
 
 	// minPartsForSoftSegmentBudgetCompaction avoids rewriting a large collection
-	// with only 2-3 parts when relieving DB-wide segment file pressure.
-	minPartsForSoftSegmentBudgetCompaction = 4
+	// with only a few mutation parts (and forcing a full HNSW rebuild) when
+	// relieving DB-wide segment file pressure below the warning threshold.
+	minPartsForSoftSegmentBudgetCompaction = 8
+
+	// minPartsForWarnSegmentBudgetCompaction allows smaller multi-part
+	// collections (4..7 live parts) to compact when projected DB-wide segment
+	// files still exceed DefaultColumnAssetSegmentsWarnBudget (>96) after GC and
+	// higher-priority soft-budget candidates.
+	minPartsForWarnSegmentBudgetCompaction = 4
 )
 
 // ErrEmbeddingBackfillPending indicates a scope has been indexed lexically on a
@@ -151,17 +167,20 @@ type Store struct {
 	serverMemoryCompat bool
 	durabilityProfile  treedb.Profile
 
-	backend        *backenddb.DB
-	closeDB        func() error
-	closeMu        sync.RWMutex
-	closed         bool
-	manager        *collections.CollectionManager
-	embedder       embedding.Embedder
-	embMu          sync.Mutex
-	queryEmbedder  embedding.Embedder
-	queryEmbOnce   sync.Once
-	queryEmbSem    chan struct{}
-	placeholderVec []float32
+	backend *backenddb.DB
+	closeDB func() error
+	closeMu sync.RWMutex
+	closed  bool
+	manager *collections.CollectionManager
+
+	// Optional test seam for gcColumnAssetsWithRetry; nil in production.
+	columnAssetGCFn func(ctx context.Context, col *collections.Collection, opts collections.ColumnAssetGCOptions) (collections.ColumnAssetGCStats, error)
+	embedder        embedding.Embedder
+	embMu           sync.Mutex
+	queryEmbedder   embedding.Embedder
+	queryEmbOnce    sync.Once
+	queryEmbSem     chan struct{}
+	placeholderVec  []float32
 
 	syncStateMu          sync.RWMutex
 	syncStateGen         uint64
@@ -172,6 +191,7 @@ type Store struct {
 	reachBuildMu         sync.Mutex
 	nativeReachGen       atomic.Uint64
 	reachDirtyBaseValid  bool
+	reachDirtyOverflow   bool
 	reachDirtyCap        int
 	reachDirtyCallees    map[string]struct{}
 	maintainMu           sync.Mutex
@@ -2390,8 +2410,10 @@ func (s *Store) collectionNeedsColumnHygieneAtSnapshot(ctx context.Context, col 
 		partUB := reachabilityLivePartUpperBound(dry.Plan)
 		possiblePerCol := mutationPartsBefore >= DefaultTypedStorageCompactThreshold ||
 			partUB >= DefaultTypedStorageCompactThreshold
+		minSoftParts := softBudgetMinLiveParts(dbSegs, dbSegsOK)
 		possibleSoft := (!dbSegsOK || dbSegs > DefaultColumnAssetSegmentsSoftBudget) &&
-			partUB >= minPartsForSoftSegmentBudgetCompaction
+			partUB >= minSoftParts &&
+			softBudgetMutationEligible(int(min(mutationPartsBefore, uint64(minPartsForSoftSegmentBudgetCompaction))), dbSegs, dbSegsOK)
 		if possiblePerCol || possibleSoft {
 			if _, definitelyEmpty := CollectionLiveDocsForVectorPolicy(col); !definitelyEmpty {
 				plan, planErr := col.CompactStoragePlan(ctx, CompactStoragePlanOptionsForHygiene(HygieneMetadataOnlyThresholdBytes))
@@ -2403,7 +2425,8 @@ func (s *Store) collectionNeedsColumnHygieneAtSnapshot(ctx context.Context, col 
 						return true
 					}
 					if (!dbSegsOK || dbSegs > DefaultColumnAssetSegmentsSoftBudget) &&
-						ts.LivePartsBefore >= minPartsForSoftSegmentBudgetCompaction {
+						ts.LivePartsBefore >= minSoftParts &&
+						softBudgetMutationEligible(ts.MutationPartsBefore, dbSegs, dbSegsOK) {
 						return true
 					}
 				}
@@ -2815,7 +2838,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		possiblePerCol := it.mutationParts >= DefaultTypedStorageCompactThreshold ||
 			partUB >= DefaultTypedStorageCompactThreshold
 		possibleSoft := (!dbSegsOK || dbSegs > DefaultColumnAssetSegmentsSoftBudget) &&
-			partUB >= minPartsForSoftSegmentBudgetCompaction
+			partUB >= softBudgetMinLiveParts(dbSegs, dbSegsOK)
 		if !possiblePerCol && !possibleSoft {
 			it.partCleanGen = it.manifestGen
 			continue
@@ -2861,33 +2884,21 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		}
 	}
 	if !dbSegsOK || projectedDBSegments > DefaultColumnAssetSegmentsSoftBudget {
-		var softIdx []int
+		cands := make([]softBudgetCompactionCandidate, 0, len(items))
 		for i := range items {
 			it := &items[i]
 			if it.definitelyEmpty || it.compactParts || !it.hasTSPlan {
 				continue
 			}
-			if it.ts.LivePartsBefore >= minPartsForSoftSegmentBudgetCompaction {
-				softIdx = append(softIdx, i)
-			}
+			cands = append(cands, softBudgetCompactionCandidate{
+				index:         i,
+				colName:       it.colName,
+				liveParts:     it.ts.LivePartsBefore,
+				mutationParts: it.ts.MutationPartsBefore,
+				totalBytes:    it.ts.ColumnAssetsTotalBytes,
+			})
 		}
-		sort.Slice(softIdx, func(a, b int) bool {
-			ia, ib := &items[softIdx[a]], &items[softIdx[b]]
-			if ia.ts.LivePartsBefore != ib.ts.LivePartsBefore {
-				return ia.ts.LivePartsBefore > ib.ts.LivePartsBefore
-			}
-			if ia.ts.MutationPartsBefore != ib.ts.MutationPartsBefore {
-				return ia.ts.MutationPartsBefore > ib.ts.MutationPartsBefore
-			}
-			if ia.ts.ColumnAssetsTotalBytes != ib.ts.ColumnAssetsTotalBytes {
-				return ia.ts.ColumnAssetsTotalBytes < ib.ts.ColumnAssetsTotalBytes
-			}
-			return ia.colName < ib.colName
-		})
-		for _, idx := range softIdx {
-			if dbSegsOK && projectedDBSegments <= DefaultColumnAssetSegmentsSoftBudget {
-				break
-			}
+		for _, idx := range selectSoftBudgetCompactionIndexes(cands, projectedDBSegments, dbSegsOK) {
 			it := &items[idx]
 			it.compactParts = true
 			if saved := it.ts.LivePartsBefore - 1; saved > 0 {
@@ -2952,7 +2963,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 				reasons = append(reasons, fmt.Sprintf("%s:column_compact(parts=%d->%d,mut=%d->%d)",
 					it.colName, cStats.PartsBefore, cStats.PartsAfter, cStats.MutationPartsBefore, cStats.MutationPartsAfter))
 				addGCCol(it.col)
-				if s.canRebuildVectorIndexForCol(it.col, it.allowPending) {
+				if shouldForceVectorRebuildAfterCompact(cStats, s.canRebuildVectorIndexForCol(it.col, it.allowPending)) {
 					forceColRebuild = true
 				}
 			} else if csNow := it.col.Meta().Options.ColumnStore; csNow != nil && csNow.ActiveManifest != nil && csNow.PhysicalMutationParts == 0 {
@@ -2965,7 +2976,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 
 		rebuilt := false
 		reason := ""
-		if (!it.softBudgetOnly || forceColRebuild) && s.canRebuildVectorIndexForCol(it.col, it.allowPending) {
+		if (!it.softBudgetOnly || didColCompact || forceColRebuild) && s.canRebuildVectorIndexForCol(it.col, it.allowPending) {
 			var (
 				cStatusDur  time.Duration
 				cRebuildDur time.Duration
@@ -3287,6 +3298,96 @@ func waitRetryBackoff(ctx context.Context, attempt int) error {
 	}
 }
 
+func shouldForceVectorRebuildAfterCompact(cStats collections.ColumnStoreCompactStats, canRebuild bool) bool {
+	if !canRebuild || !cStats.Compacted {
+		return false
+	}
+	// Mutation rewrites replace row sets and should force a vector rebuild.
+	// Insert-only merges (MutationPartsBefore == 0) defer to
+	// ShouldRebuildVectorIndexReason so if the engine invalidates the base graph
+	// (RebuildNeeded=true) it still rebuilds, whereas if the graph remains valid
+	// with an active online delta below threshold it avoids an unnecessary HNSW
+	// rebuild.
+	return cStats.MutationPartsBefore > 0
+}
+
+type softBudgetCompactionCandidate struct {
+	index         int
+	colName       string
+	liveParts     int
+	mutationParts int
+	totalBytes    int64
+}
+
+func softBudgetMinLiveParts(dbSegs int, dbSegsOK bool) int {
+	if dbSegsOK && dbSegs > DefaultColumnAssetSegmentsWarnBudget {
+		return minPartsForWarnSegmentBudgetCompaction
+	}
+	return minPartsForSoftSegmentBudgetCompaction
+}
+
+func softBudgetMutationEligible(mutationParts int, dbSegs int, dbSegsOK bool) bool {
+	if mutationParts == 0 || mutationParts >= minPartsForSoftSegmentBudgetCompaction {
+		return true
+	}
+	return dbSegsOK && dbSegs > DefaultColumnAssetSegmentsWarnBudget
+}
+
+// selectSoftBudgetCompactionIndexes chooses collections to compact under
+// DB-wide column_assets segment pressure. Pass 1 (target <= 80) selects
+// collections with >=8 live parts that are either insert-only (0 mutations) or
+// have >=8 mutation parts so a few mutations never trigger full rewrites under
+// ordinary pressure. If projected segments still exceed the warning threshold
+// (>96), Pass 2 admits eligible collections with >=4 live parts (including 1..7
+// mutation parts) down to <=96 so telemetry warnings are resolved.
+func selectSoftBudgetCompactionIndexes(cands []softBudgetCompactionCandidate, projectedDBSegments int, dbSegsOK bool) []int {
+	if len(cands) == 0 || (dbSegsOK && projectedDBSegments <= DefaultColumnAssetSegmentsSoftBudget) {
+		return nil
+	}
+	selected := make([]bool, len(cands))
+	var out []int
+	runPass := func(targetBudget int, minLiveParts int, allowLowMutation bool) {
+		var eligible []int
+		for i, c := range cands {
+			if selected[i] || c.liveParts < minLiveParts {
+				continue
+			}
+			if !allowLowMutation && c.mutationParts > 0 && c.mutationParts < minPartsForSoftSegmentBudgetCompaction {
+				continue
+			}
+			eligible = append(eligible, i)
+		}
+		sort.Slice(eligible, func(a, b int) bool {
+			ia, ib := cands[eligible[a]], cands[eligible[b]]
+			if ia.liveParts != ib.liveParts {
+				return ia.liveParts > ib.liveParts
+			}
+			if ia.mutationParts != ib.mutationParts {
+				return ia.mutationParts > ib.mutationParts
+			}
+			if ia.totalBytes != ib.totalBytes {
+				return ia.totalBytes < ib.totalBytes
+			}
+			return ia.colName < ib.colName
+		})
+		for _, pos := range eligible {
+			if dbSegsOK && projectedDBSegments <= targetBudget {
+				break
+			}
+			selected[pos] = true
+			out = append(out, cands[pos].index)
+			if saved := cands[pos].liveParts - 1; saved > 0 {
+				projectedDBSegments -= saved
+			}
+		}
+	}
+	runPass(DefaultColumnAssetSegmentsSoftBudget, minPartsForSoftSegmentBudgetCompaction, false)
+	if dbSegsOK && projectedDBSegments > DefaultColumnAssetSegmentsWarnBudget {
+		runPass(DefaultColumnAssetSegmentsWarnBudget, minPartsForWarnSegmentBudgetCompaction, true)
+	}
+	return out
+}
+
 func (s *Store) rebuildCollectionVectorIndexLocked(ctx context.Context, col *collections.Collection, liveDocs uint64, force bool) (bool, error) {
 	rebuilt, _, _, _, err := s.rebuildCollectionVectorIndexLockedDetailed(ctx, col, liveDocs, force)
 	return rebuilt, err
@@ -3451,24 +3552,59 @@ func canEvacuateUnknownColumnSegments(plan collections.ColumnAssetReachabilityPl
 }
 
 // gcColumnAssetsWithRetry runs ColumnAssetGC (with safe opt-in unpublished tail
-// truncation) with bounded retries on transient recoverable-root or
-// plan-identity churn, checkpointing before each retry and returning any
-// persistent, sync/I/O, ambiguous, or non-transient error without swallowing it.
+// truncation) under a single end-to-end bounded retry budget on transient
+// recoverable-root or plan-identity churn. It keeps MaxStalePlanRetries=0 so
+// every single pass is filtered by shouldRetryColumnAssetGC (ensuring joined
+// close/sync/I/O errors are never hidden by an inner retry) and avoids calling
+// s.backend.Checkpoint() between stale-plan retries (which creates extra
+// durable-root publication churn under concurrent vector compaction;
+// gcColumnAssetsDetailed already advances the durable fallback root explicitly
+// whenever SegmentsRetainedByRecoverableRoots > 0).
+const columnAssetGCMaxRetryAttempts = 16
+
+func waitColumnAssetGCRetryBackoff(ctx context.Context, attempt int) error {
+	shift := attempt
+	if shift > 3 {
+		shift = 3
+	}
+	delay := 5 * time.Millisecond << shift
+	if delay > 25*time.Millisecond {
+		delay = 25 * time.Millisecond
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (s *Store) gcColumnAssetsWithRetry(ctx context.Context, col *collections.Collection) (collections.ColumnAssetGCStats, colHygieneProbeSnapshot, error) {
-	const maxAttempts = 8
 	var (
 		lastStats collections.ColumnAssetGCStats
 		lastSnap  colHygieneProbeSnapshot
 		lastErr   error
 	)
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	opts := collections.ColumnAssetGCOptions{
+		TruncateUnpublishedTails: true,
+		MaxStalePlanRetries:      0,
+	}
+	for attempt := 0; attempt < columnAssetGCMaxRetryAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return lastStats, lastSnap, err
 		}
 		snapBefore := snapshotColHygieneState(col)
-		stats, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{
-			TruncateUnpublishedTails: true,
-		})
+		var (
+			stats collections.ColumnAssetGCStats
+			err   error
+		)
+		if s.columnAssetGCFn != nil {
+			stats, err = s.columnAssetGCFn(ctx, col, opts)
+		} else {
+			stats, err = col.ColumnAssetGC(ctx, opts)
+		}
 		if err == nil {
 			return stats, snapBefore, nil
 		}
@@ -3478,16 +3614,8 @@ func (s *Store) gcColumnAssetsWithRetry(ctx context.Context, col *collections.Co
 		if !shouldRetryColumnAssetGC(stats, err) {
 			return stats, snapBefore, err
 		}
-		if attempt+1 < maxAttempts {
-			if s.backend != nil {
-				if err := ctx.Err(); err != nil {
-					return lastStats, lastSnap, err
-				}
-				if cpErr := s.backend.Checkpoint(); cpErr != nil {
-					return lastStats, lastSnap, cpErr
-				}
-			}
-			if waitErr := waitRetryBackoff(ctx, attempt); waitErr != nil {
+		if attempt+1 < columnAssetGCMaxRetryAttempts {
+			if waitErr := waitColumnAssetGCRetryBackoff(ctx, attempt); waitErr != nil {
 				return lastStats, lastSnap, waitErr
 			}
 		}

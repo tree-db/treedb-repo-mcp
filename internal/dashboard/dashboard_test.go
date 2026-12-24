@@ -487,7 +487,8 @@ func TestStorageHygiene_DashboardAndSchemaHealthEndpoints(t *testing.T) {
 	if err := os.MkdirAll(segDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 68; i++ {
+	wantSegs := telemetry.StorageWarnColumnAssetSegmentFiles + 4
+	for i := 0; i < wantSegs; i++ {
 		name := filepath.Join(segDir, "seg_"+strings.Repeat("0", 3)+string(rune('a'+(i%26)))+string(rune('a'+((i/26)%26)))+".tca")
 		if err := os.WriteFile(name, []byte("tca-segment"), 0o644); err != nil {
 			t.Fatal(err)
@@ -511,7 +512,7 @@ func TestStorageHygiene_DashboardAndSchemaHealthEndpoints(t *testing.T) {
 				gotCtrlOrphan = true
 			case w.Target == "org/alpha" && w.Kind == "orphaned_dir" && w.Path == repoBakDir && w.Bytes == 6144:
 				gotRepoBak = true
-			case w.Target == "org/alpha" && w.Kind == "column_asset_segments" && w.Count == 68:
+			case w.Target == "org/alpha" && w.Kind == "column_asset_segments" && w.Count == wantSegs:
 				gotSegBloat = true
 			}
 		}
@@ -594,7 +595,7 @@ func TestStorageHygiene_DashboardAndSchemaHealthEndpoints(t *testing.T) {
 		if w.Target == "org/alpha" && w.Kind == "orphaned_dir" && w.Path == repoBakDir && w.Bytes == 6144 {
 			stillHasRepoBak = true
 		}
-		if w.Target == "org/alpha" && w.Kind == "column_asset_segments" && w.Count == 68 {
+		if w.Target == "org/alpha" && w.Kind == "column_asset_segments" && w.Count == wantSegs {
 			stillHasSegBloat = true
 		}
 	}

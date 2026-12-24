@@ -575,28 +575,124 @@ func searchTextWithBudgetRetry(col *collections.Collection, opts collections.Tex
 }
 
 func searchHybridWithRetry(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
-	const maxAttempts = 3
+	return searchHybridWithRetryFunc(col, opts, func(attemptOpts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
+		return col.SearchHybrid(attemptOpts)
+	})
+}
+
+func searchHybridWithRetryFunc(
+	col *collections.Collection,
+	opts collections.HybridSearchOptions,
+	run func(collections.HybridSearchOptions) (collections.HybridSearchResponse, error),
+) (collections.HybridSearchResponse, error) {
+	const (
+		maxAttempts     = 8
+		maxLateRetryDur = 150 * time.Millisecond
+	)
+	baseCtx := opts.Context
 	var (
-		resp collections.HybridSearchResponse
-		err  error
+		retryDeadline time.Time
+		resp          collections.HybridSearchResponse
+		err           error
+		lastErr       error
 	)
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if opts.Context != nil {
-			if ctxErr := opts.Context.Err(); ctxErr != nil {
+		if baseCtx != nil {
+			if ctxErr := baseCtx.Err(); ctxErr != nil {
 				return collections.HybridSearchResponse{}, ctxErr
 			}
 		}
-		resp, err = col.SearchHybrid(opts)
+		attemptOpts := opts
+		var (
+			retryCtx context.Context
+			cancel   context.CancelFunc
+		)
+		// Preserve attempts 0..2 immediately under the caller's context
+		// (matching the previous 3-attempt behavior) so slow queries interrupted
+		// by concurrent writes keep full caller-deadline coverage. Apply
+		// backoff and the 150 ms helper budget to later retries (attempt >= 3).
+		if attempt >= 3 {
+			if retryDeadline.IsZero() {
+				retryDeadline = time.Now().Add(maxLateRetryDur)
+			}
+			remaining := time.Until(retryDeadline)
+			if remaining <= 0 {
+				return resp, lastErr
+			}
+			delay := time.Duration(attempt-2) * 2 * time.Millisecond
+			if delay > remaining {
+				delay = remaining
+			}
+			timer := time.NewTimer(delay)
+			if baseCtx != nil {
+				select {
+				case <-baseCtx.Done():
+					timer.Stop()
+					return collections.HybridSearchResponse{}, baseCtx.Err()
+				case <-timer.C:
+				}
+			} else {
+				<-timer.C
+			}
+			if time.Until(retryDeadline) <= 0 {
+				return resp, lastErr
+			}
+			parent := baseCtx
+			if parent == nil {
+				parent = context.Background()
+			}
+			retryCtx, cancel = context.WithDeadline(parent, retryDeadline)
+			attemptOpts.Context = retryCtx
+		}
+		resp, err = run(attemptOpts)
+		retryTimedOut := retryCtx != nil && errors.Is(retryCtx.Err(), context.DeadlineExceeded)
+		if cancel != nil {
+			cancel()
+		}
 		if err == nil || !errors.Is(err, collections.ErrHybridSearchStaleIndex) {
-			if err == nil && opts.IncludeDocuments {
+			if err != nil && retryTimedOut &&
+				isPureContextDeadlineExceeded(err) &&
+				(baseCtx == nil || baseCtx.Err() == nil) {
+				return resp, lastErr
+			}
+			if err == nil && opts.IncludeDocuments && col != nil {
 				if mErr := doccodec.MaterializeHybridResults(col, resp.Results); mErr != nil {
 					return resp, mErr
 				}
 			}
 			return resp, err
 		}
+		lastErr = err
 	}
 	return resp, err
+}
+
+// isPureContextDeadlineExceeded reports whether err represents exclusively
+// context.DeadlineExceeded (possibly wrapped), returning false for composite
+// joined errors that carry any additional failure such as a read-view close error.
+func isPureContextDeadlineExceeded(err error) bool {
+	if err == nil {
+		return false
+	}
+	if err == context.DeadlineExceeded {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		for _, sub := range errs {
+			if !isPureContextDeadlineExceeded(sub) {
+				return false
+			}
+		}
+		return true
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return isPureContextDeadlineExceeded(wrapped)
+	}
+	return false
 }
 
 func searchHybridWithBudgetRetry(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, []string, error) {

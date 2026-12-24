@@ -92,6 +92,8 @@ type RepoSyncStats struct {
 	SymbolsWritten      int    `json:"symbols_written,omitempty"`
 	EdgesWritten        int    `json:"edges_written,omitempty"`
 	OversizedEmbedTexts int    `json:"oversized_embed_texts,omitempty"`
+	ReachIncremental    bool   `json:"reach_incremental,omitempty"`
+	ReachFallbackReason string `json:"reach_fallback_reason,omitempty"`
 	// FilesDeferred counts PDFs whose present content is not indexed yet;
 	// OCRPagesFailed counts pages that could not be read in this sync, and
 	// NextRetryAt is the earliest scheduled retry (Unix seconds, 0 = none).
@@ -307,6 +309,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 
 	var (
 		reachDur    time.Duration
+		reachMode   string
 		vecDur      time.Duration
 		cochangeDur time.Duration
 	)
@@ -322,11 +325,15 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		if len(headShort) > 10 {
 			headShort = headShort[:10]
 		}
+		reachField := reachDur.Round(time.Millisecond).String()
+		if reachMode != "" {
+			reachField += "(" + reachMode + ")"
+		}
 		opts.Logf("[ingest] SyncRepo timings: head=%s indexed=%d deleted=%d chunks=%d total=%s list=%s del=%s sync=%s ci=%s state=%s reach=%s vec=%s cochange=%s err=%v",
 			headShort, stats.FilesIndexed, stats.FilesDeleted, stats.ChunksWritten,
 			totalDur.Round(time.Millisecond), listDur.Round(time.Millisecond), delDur.Round(time.Millisecond),
 			syncDur.Round(time.Millisecond), ciDur.Round(time.Millisecond), stateDur.Round(time.Millisecond),
-			reachDur.Round(time.Millisecond), vecDur.Round(time.Millisecond), cochangeDur.Round(time.Millisecond), resErr)
+			reachField, vecDur.Round(time.Millisecond), cochangeDur.Round(time.Millisecond), resErr)
 	}
 
 	// Rebuild the precomputed native code-graph reachability index AFTER
@@ -338,12 +345,21 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 			testBeforeRepoReachRebuild()
 		}
 		reachStart := time.Now()
-		if _, err := st.RebuildCodeGraphReachIndexContext(ctx); err != nil {
-			reachDur = time.Since(reachStart)
+		rStats, err := st.RebuildCodeGraphReachIndexContext(ctx)
+		reachDur = time.Since(reachStart)
+		if err != nil {
 			logSyncTimings(err)
 			return stats, fmt.Errorf("rebuild native code graph reach index: %w", err)
 		}
-		reachDur = time.Since(reachStart)
+		stats.ReachIncremental = rStats.Incremental
+		stats.ReachFallbackReason = rStats.FallbackReason
+		if rStats.Incremental {
+			reachMode = "inc"
+		} else if rStats.FallbackReason != "" {
+			reachMode = "full:" + rStats.FallbackReason
+		} else {
+			reachMode = "full"
+		}
 	}
 
 	if testBeforeRepoVectorRebuild != nil {
@@ -631,9 +647,12 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		}
 	}
 	if st.HasNativeCodeGraph() && !st.HasCodeGraphReachIndex() {
-		if _, err := st.RebuildCodeGraphReachIndexContext(ctx); err != nil {
+		rStats, err := st.RebuildCodeGraphReachIndexContext(ctx)
+		if err != nil {
 			return stats, fmt.Errorf("rebuild native code graph reach index: %w", err)
 		}
+		stats.ReachIncremental = rStats.Incremental
+		stats.ReachFallbackReason = rStats.FallbackReason
 	}
 	if useEmbeddings {
 		needsVectorRebuild := stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || stats.ChunksWritten > 0
