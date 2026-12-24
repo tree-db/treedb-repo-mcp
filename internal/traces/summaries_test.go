@@ -1653,3 +1653,83 @@ func TestTraceSummaries_DroppedPendingRejectsSummariesTrusted(t *testing.T) {
 		t.Fatal("expected summariesTrusted() == false when droppedPending is set")
 	}
 }
+
+func TestTraceSummaries_BackfillFinalizesBeforeReady(t *testing.T) {
+	ctx := context.Background()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{DisableColumnar: true})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	baseNs := time.Now().UTC().Add(-5 * time.Minute).UnixNano()
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{TraceID: "t1", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: baseNs, DurationMs: 50, InputTokens: 100},
+		{TraceID: "t2", SpanID: "s1", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: baseNs + int64(time.Second), DurationMs: 25, InputTokens: 40},
+	}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	reached := make(chan struct{})
+	release := make(chan struct{})
+	ts.summaries.afterBackfillReady = func() {
+		close(reached)
+		<-release
+	}
+
+	ts.summaries.inUse.Store(true)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ts.backfillAllSummaries(ctx)
+	}()
+
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := ts.WaitSummariesReady(waitCtx); err != nil {
+		close(release)
+		t.Fatalf("WaitSummariesReady: %v", err)
+	}
+	select {
+	case <-reached:
+	case <-waitCtx.Done():
+		close(release)
+		t.Fatalf("timed out waiting for afterBackfillReady: %v", waitCtx.Err())
+	}
+
+	genAtReady := ts.summaries.buildGen.Load()
+	backfillingAtReady := ts.summaries.backfilling.Load()
+
+	res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 10})
+	close(release)
+	if bfErr := <-errCh; bfErr != nil {
+		t.Fatalf("backfillAllSummaries: %v", bfErr)
+	}
+	if err != nil {
+		t.Fatalf("ListTraces: %v", err)
+	}
+	if res.ExecutionPath != ExecutionPathTraceSummaries || res.ScannedSpans != 0 || len(res.Traces) != 2 {
+		t.Fatalf("ListTraces after ready = %+v, want ExecutionPath=%q ScannedSpans=0 len=2", res, ExecutionPathTraceSummaries)
+	}
+	if backfillingAtReady {
+		t.Fatalf("backfilling = true after markSummariesReady(true), want false")
+	}
+	if genAfter := ts.summaries.buildGen.Load(); genAfter != genAtReady {
+		t.Fatalf("buildGen changed after markSummariesReady(true): got %d, want %d", genAfter, genAtReady)
+	}
+
+	// Error / early-return path must still bump buildGen at both entry and exit
+	// and clear backfilling.
+	genBeforeErr := ts.summaries.buildGen.Load()
+	ts.summaries.afterBackfillReady = nil
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	if err := ts.backfillAllSummaries(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("backfillAllSummaries(canceled) err = %v, want context.Canceled", err)
+	}
+	if ts.summaries.backfilling.Load() {
+		t.Fatal("backfilling = true after canceled backfillAllSummaries, want false")
+	}
+	if got := ts.summaries.buildGen.Load(); got != genBeforeErr+2 {
+		t.Fatalf("buildGen after canceled backfillAllSummaries = %d, want %d", got, genBeforeErr+2)
+	}
+}
