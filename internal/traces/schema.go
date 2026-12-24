@@ -62,6 +62,18 @@ const (
 	DefaultGroupedFrameCacheMaxBytes = int64(16 << 20)
 )
 
+// SessionRepoCandidate is one registered agent's project for a session,
+// ordered newest-first per session by SessionRepoBatchLookup.
+type SessionRepoCandidate struct {
+	AgentID string
+	Repo    string
+}
+
+// SessionRepoBatchLookup resolves registered project candidates for a batch of
+// session IDs in a single call. The returned map is keyed by lowercase trimmed
+// session ID, with each slice ordered newest-first.
+type SessionRepoBatchLookup func(sessionIDs []string) map[string][]SessionRepoCandidate
+
 // TraceStoreOptions configures TraceStore payload limits, TTL retention tiers,
 // optional payload encryption, columnar sidecars, and opt-in BM25 text indexing.
 type TraceStoreOptions struct {
@@ -79,6 +91,7 @@ type TraceStoreOptions struct {
 	LeafPageReadCacheEntries  int                      // 0 = DefaultLeafPageReadCacheEntries (8192); <0 disables; >0 sets exact entry count
 	GroupedFrameCacheEntries  int                      // 0 = DefaultGroupedFrameCacheEntries (1024); <0 disables; >0 sets exact entry count
 	GroupedFrameCacheMaxBytes int64                    // 0 = DefaultGroupedFrameCacheMaxBytes (16 MiB); <0 disables; >0 sets exact byte budget
+	LookupSessionRepos        SessionRepoBatchLookup   // optional read-only batch lookup for deriving empty SpanRecord.Repo from registered sessions
 	NotifyError               func(error)              // optional callback invoked on asynchronous TreeDB background errors
 }
 
@@ -121,6 +134,7 @@ type SpanRecord struct {
 	Client            string  `json:"client,omitempty"`
 	Host              string  `json:"host,omitempty"`
 	Repo              string  `json:"repo,omitempty"`
+	RepoDerived       bool    `json:"repo_derived,omitempty"`
 	OpName            string  `json:"op_name,omitempty"`
 	Provider          string  `json:"provider,omitempty"`
 	Model             string  `json:"model,omitempty"`
@@ -229,6 +243,7 @@ type storedSpanRecord struct {
 	Client            string   `json:"client"`
 	Host              string   `json:"host,omitempty"`
 	Repo              string   `json:"repo"`
+	RepoDerived       bool     `json:"repo_derived,omitempty"`
 	OpName            string   `json:"op_name,omitempty"`
 	Provider          string   `json:"provider,omitempty"`
 	Model             string   `json:"model"`
@@ -297,6 +312,8 @@ func decodeSpanRecordWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte) e
 			rec.Host, err = jsoncodec.String(val, dt, scratch)
 		case "repo":
 			rec.Repo, err = jsoncodec.String(val, dt, scratch)
+		case "repo_derived":
+			rec.RepoDerived, err = jsoncodec.Bool(val, dt)
 		case "op_name":
 			rec.OpName, err = jsoncodec.String(val, dt, scratch)
 		case "provider":
