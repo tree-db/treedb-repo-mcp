@@ -51,16 +51,10 @@ func TestAlertRules(t *testing.T) {
 	add(90, 2*time.Minute, "ok", "", 0.5)
 	h := payloadTraceHandler(t, spans)
 	ts := h.traceStoreRef()
-	if c := checkNewErrors(ctx, ts); c.Complete {
-		t.Fatalf("nothing was counted yet, but the check is complete: %+v", c)
-	}
-	ts.StartTotals()
 
-	// Whether an error is new is known when all hours were counted once.
-	var c alerts.Check
-	for deadline := time.Now().Add(20 * time.Second); !c.Complete && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		c = checkNewErrors(ctx, ts)
-	}
+	// Live 2-pass columnar issues resolve exact all-time first_seen immediately
+	// without needing background totals builds.
+	c := checkNewErrors(ctx, ts)
 	if !c.Complete || len(c.Findings) != 1 || c.Findings[0].Title != "New error: timeout" || c.Findings[0].Message != "never seen" || c.Findings[0].Detail != "9 times in 24 hours" {
 		t.Fatalf("new errors = %+v", c)
 	}

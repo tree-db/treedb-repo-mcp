@@ -491,9 +491,6 @@ func (s *TraceStore) buildDueTotals(ctx context.Context, now func() time.Time, p
 			return err
 		}
 		if len(older) == 0 {
-			if len(errs) == 0 {
-				s.issues.filled.Store(true)
-			}
 			return errors.Join(errs...)
 		}
 		start := time.Now()
@@ -593,9 +590,9 @@ func (s *TraceStore) oldestSpan(ctx context.Context, sinceNs int64) (int64, erro
 	return oldest, err
 }
 
-// buildTotals counts the stored spans of one hour, updates the issues, and then
-// stores the block, so that every counted error is in the issues. When a
-// counted span changes meanwhile, it stores nothing and the hour is built again.
+// buildTotals counts the stored spans of one hour and then stores the block.
+// When a counted span changes meanwhile, it stores nothing and the hour is
+// built again.
 func (s *TraceStore) buildTotals(ctx context.Context, hour int64, now time.Time) error {
 	startNs, untilNs := hour*hourNs, (hour+1)*hourNs
 	if now.Add(-totalsSettleTime).UnixNano() < untilNs {
@@ -620,9 +617,6 @@ func (s *TraceStore) buildTotals(ctx context.Context, hour int64, now time.Time)
 	b, readErr := s.countSpans(ctx, startNs, untilNs)
 	if s.totals.afterRead != nil {
 		s.totals.afterRead(hour)
-	}
-	if readErr == nil {
-		readErr = s.widenIssues(ctx, build, b)
 	}
 	if err := s.lockWrite(ctx); err != nil {
 		return err // the store is closing; the next build replaces s.totals.building

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -17,9 +16,11 @@ import (
 )
 
 const (
-	// ColIssues holds one small record for each error group, without any error
-	// text: when it was first and last seen, and when somebody resolved it. Prune
-	// deletes a record together with the last span of its group.
+	// ColIssues persists explicit user override records (resolved / reopened)
+	// keyed by error-group fingerprint, without any error message text. Normal
+	// span ingestion performs zero writes to ColIssues. Prune deletes an
+	// override record once no retained error span of its group remains past
+	// MetadataTTL.
 	ColIssues = "trace_issues"
 
 	issueRecordVersion = 1
@@ -34,38 +35,44 @@ var (
 
 var errIssueRecord = errors.New("malformed issue record")
 
-// issueTimes is the state of the trace_issues collection. Records are written
-// only under the write lock.
+// issueTimes is the state of the trace_issues override collection. Records are
+// written only under the write lock.
 type issueTimes struct {
-	col    atomic.Pointer[collections.Collection]
-	filled atomic.Bool // the builder has been through every stored hour
+	col atomic.Pointer[collections.Collection]
 }
 
-// issueRecord is stored under the fingerprint of its group. first and last only
-// ever move apart.
+// issueRecord persists user-mutated override state under the fingerprint of an
+// error group. It holds no error message text.
 type issueRecord struct {
-	V        int64 `json:"v"`
-	First    int64 `json:"first_seen"`  // ns, 0 when not known
-	Last     int64 `json:"last_seen"`   // ns
-	Resolved int64 `json:"resolved_at"` // ns, 0 when not resolved
+	V        int64  `json:"v"`
+	First    int64  `json:"first_seen,omitempty"`  // legacy/optional ns
+	Last     int64  `json:"last_seen,omitempty"`   // newest known error ns when override was recorded
+	Resolved int64  `json:"resolved_at,omitempty"` // ns, 0 when not resolved
+	Reopened int64  `json:"reopened_at,omitempty"` // ns, set when explicitly reopened
+	Note     string `json:"note,omitempty"`
+	Actor    string `json:"actor,omitempty"`
 }
 
-// widen reports whether it changed the record.
+// widen updates first and last bounds on an in-memory accumulator record and
+// reports whether either changed.
 func (r *issueRecord) widen(first, last int64) bool {
 	before := *r
-	if r.First == 0 || first < r.First {
+	if first > 0 && (r.First == 0 || first < r.First) {
 		r.First = first
 	}
-	r.Last = max(r.Last, last)
+	if last > r.Last {
+		r.Last = last
+	}
 	return *r != before
 }
 
-// readIssueRecord decodes a stored record. An error means that it is damaged.
+// readIssueRecord decodes a stored override record. An error means it is damaged.
 func readIssueRecord(reader *doccodec.Reader, stored []byte) (rec issueRecord, err error) {
 	raw, err := reader.JSON(stored)
 	if err != nil {
 		return rec, err
 	}
+	var scratch []byte
 	err = jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
 		var err error
 		switch string(key) {
@@ -77,10 +84,18 @@ func readIssueRecord(reader *doccodec.Reader, stored []byte) (rec issueRecord, e
 			rec.Last, err = jsoncodec.Int64(val, dt)
 		case "resolved_at":
 			rec.Resolved, err = jsoncodec.Int64(val, dt)
+		case "reopened_at":
+			rec.Reopened, err = jsoncodec.Int64(val, dt)
+		case "note":
+			rec.Note, err = jsoncodec.String(val, dt, &scratch)
+		case "actor":
+			rec.Actor, err = jsoncodec.String(val, dt, &scratch)
 		}
 		return err
 	})
-	if err == nil && (rec.V != issueRecordVersion || rec.First > rec.Last || rec.Resolved < 0) {
+	if err == nil && (rec.V != issueRecordVersion ||
+		rec.First < 0 || rec.Last < 0 || rec.Resolved < 0 || rec.Reopened < 0 ||
+		(rec.First > 0 && rec.Last > 0 && rec.First > rec.Last)) {
 		err = errIssueRecord
 	}
 	return rec, err
@@ -104,13 +119,13 @@ func (s *TraceStore) openPlainCollection(name string) (*collections.Collection, 
 	return col, nil
 }
 
-// retryCollection calls fn, and calls it again with a new handle after an error
-// that compaction or another write can cause.
+// retryCollection calls fn, and retries with a refreshed handle after transient
+// errors caused by compaction or concurrent writes.
 func retryCollection(ctx context.Context, col *atomic.Pointer[collections.Collection], reopen func() error, fn func(*collections.Collection) error) error {
 	for attempt := 0; ; attempt++ {
 		cur := col.Load()
 		err := fn(cur)
-		// Another goroutine may have replaced the collection, see resetTotals.
+		// Another goroutine may have replaced the collection handle.
 		if err == nil || attempt == 15 || (!isRetriableWriteSpanErr(err) && col.Load() == cur) {
 			return err
 		}
@@ -133,16 +148,20 @@ func (s *TraceStore) withIssues(ctx context.Context, fn func(*collections.Collec
 	return retryCollection(ctx, &s.issues.col, s.openIssues, fn)
 }
 
-// flushIssues stores the buffered changes of trace_issues, for the reason given at
-// flushTotals. A record can outlive its spans, so this collection is never replaced.
+// flushIssues flushes buffered changes of trace_issues immediately so storage
+// maintenance never rejects a checkpoint on buffered derived-collection writes.
+// Override records survive reopen across both WAL and no_wal_fast profiles.
 // The caller holds the write lock.
 func (s *TraceStore) flushIssues(ctx context.Context) error {
 	return s.withIssues(ctx, func(col *collections.Collection) error { return col.Flush() })
 }
 
-// issueRecords reads the records of some groups. The caller holds the read lock
-// or is the builder. damaged lists the groups whose record cannot be read.
+// issueRecords reads the override records of the given groups. The caller holds
+// the read lock (or write lock). damaged lists groups whose record cannot be read.
 func (s *TraceStore) issueRecords(ctx context.Context, groups []uint64) (recs map[uint64]issueRecord, damaged map[uint64]error, err error) {
+	if len(groups) == 0 {
+		return map[uint64]issueRecord{}, map[uint64]error{}, nil
+	}
 	err = s.withIssues(ctx, func(col *collections.Collection) error {
 		reader, err := doccodec.NewReader(col)
 		if err != nil {
@@ -175,7 +194,7 @@ func (s *TraceStore) issueRecords(ctx context.Context, groups []uint64) (recs ma
 	return recs, damaged, nil
 }
 
-// putIssues stores new and changed records. The caller holds the write lock.
+// putIssues stores new and changed override records. The caller holds the write lock.
 func (s *TraceStore) putIssues(ctx context.Context, added, changed map[uint64]issueRecord) error {
 	for i, recs := range []map[uint64]issueRecord{added, changed} {
 		if len(recs) == 0 {
@@ -207,85 +226,15 @@ func (s *TraceStore) putIssues(ctx context.Context, added, changed map[uint64]is
 	return nil
 }
 
-// widenIssues adds the times of the errors in b to the records of their groups. It
-// stops when a counted span was changed or deleted: Prune may be through with the
-// records, and must not get one back whose spans are gone. The caller must not hold
-// the write lock, which is taken for a few records at a time.
-func (s *TraceStore) widenIssues(ctx context.Context, build *totalsBuild, b *totalsBuilder) error {
-	b.limitGroups() // so that one bad hour cannot add more than that many records
-	seen := make(map[uint64]issueRecord)
-	for key, n := range b.errs {
-		if key.group != 0 {
-			rec := seen[key.group]
-			rec.widen(n.oldestNs, n.newestNs)
-			seen[key.group] = rec
-		}
-	}
-	groups := make([]uint64, 0, len(seen))
-	for g := range seen {
-		groups = append(groups, g)
-	}
-	slices.Sort(groups)
-	for chunk := range slices.Chunk(groups, issueWriteChunk) {
-		if err := s.lockWrite(ctx); err != nil {
-			return err
-		}
-		if build.changed {
-			s.unlockWrite()
-			return nil
-		}
-		damaged, err := s.widenIssueChunk(ctx, chunk, seen)
-		s.unlockWrite()
-		if err != nil {
-			return err
-		}
-		if s.opts.NotifyError != nil {
-			for g, err := range damaged {
-				s.opts.NotifyError(fmt.Errorf("traces: issue %s cannot be read: %w", fingerprint(g), err))
-			}
-		}
-	}
-	return nil
-}
-
-// widenIssueChunk leaves damaged records alone: a new one would forget that the
-// error was seen before.
-func (s *TraceStore) widenIssueChunk(ctx context.Context, groups []uint64, seen map[uint64]issueRecord) (damaged map[uint64]error, err error) {
-	recs, damaged, err := s.issueRecords(ctx, groups)
-	if err != nil {
-		return nil, err
-	}
-	added, changed := make(map[uint64]issueRecord), make(map[uint64]issueRecord)
-	for _, g := range groups {
-		if damaged[g] != nil {
-			continue
-		}
-		rec, found := recs[g]
-		rec.V = issueRecordVersion
-		if !rec.widen(seen[g].First, seen[g].Last) {
-			continue
-		}
-		if found {
-			changed[g] = rec
-		} else {
-			added[g] = rec
-		}
-	}
-	return damaged, s.putIssues(ctx, added, changed)
-}
-
 const issuePruneScanPage = 2048
 
-// pruneIssues deletes the records of the errors last seen before cutoffNs. The
-// caller has deleted the spans that start before it, and holds the read lock but not
-// the write lock. Scans in bounded pages with a persistent continuation cursor
-// and bounded budget share so issue pruning can never starve Tier-1 payload stripping.
-// Returns incomplete=true when its sub-budget expired before reaching the end of
-// the issues collection so the daemon retries on the next tick while still letting
-// Tier-1 run in the current tick.
+// pruneIssues deletes expired or damaged user-override records from trace_issues.
+// An override record is expired when its recorded last_seen is older than
+// cutoffNs and no live error span of that group remains at or after cutoffNs.
+// Because trace_issues holds only user-mutated override records, normal stores
+// scan at most a handful of rows. Bounded paging, sub-budgeting, and cursor
+// resumption are preserved so issue pruning can never starve Tier-1 stripping.
 func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, error) {
-	// A damaged record has no time. It goes too, so that none stays for good.
-	expired := func(rec issueRecord, err error) bool { return err != nil || rec.Last < cutoffNs }
 	issueCtx := ctx
 	var cancelIssue context.CancelFunc
 	if s.opts.RawPayloadTTL > 0 {
@@ -305,22 +254,33 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, err
 		}
 	}
 
-	deletePendingIssues := func(candidates []uint64) (remaining []uint64, timedOut bool, err error) {
+	deletePendingIssues := func(candidates []uint64, damagedOnly bool, requireGen uint64, hasRequireGen bool) (remaining []uint64, timedOut bool, needReverify bool, err error) {
 		for off := 0; off < len(candidates); off += issueWriteChunk {
 			end := min(off+issueWriteChunk, len(candidates))
 			chunk := candidates[off:end]
 			if err := s.lockWrite(issueCtx); err != nil {
 				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					return append([]uint64(nil), candidates[off:]...), true, nil
+					return append([]uint64(nil), candidates[off:]...), true, false, nil
 				}
-				return nil, false, err
+				return nil, false, false, err
 			}
-			// The error may have been seen again since the list was made.
+			// Guard against within-run TOCTOU: if a concurrent WriteSpans wrote
+			// any error span since liveIssueGroupsSince ran, do not delete
+			// non-damaged overrides without re-verifying live spans first.
+			if hasRequireGen && !damagedOnly && s.errorSpanWriteGen.Load() != requireGen {
+				s.unlockWrite()
+				return append([]uint64(nil), candidates[off:]...), false, true, nil
+			}
+			// Revalidate under write lock in case an override was refreshed meanwhile.
 			recs, damaged, err := s.issueRecords(issueCtx, chunk)
 			var ids [][]byte
 			for _, g := range chunk {
-				if rec, found := recs[g]; damaged[g] != nil || (found && expired(rec, nil)) {
+				if damaged[g] != nil {
 					ids = append(ids, []byte(fingerprint(g)))
+				} else if !damagedOnly {
+					if rec, found := recs[g]; found && rec.Last < cutoffNs {
+						ids = append(ids, []byte(fingerprint(g)))
+					}
 				}
 			}
 			if err == nil && len(ids) > 0 {
@@ -336,41 +296,117 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, err
 			s.unlockWrite()
 			if err != nil {
 				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					return append([]uint64(nil), candidates[off:]...), true, nil
+					return append([]uint64(nil), candidates[off:]...), true, false, nil
 				}
-				return nil, false, fmt.Errorf("traces: delete issues: %w", err)
+				return nil, false, false, fmt.Errorf("traces: delete issues: %w", err)
 			}
 			if err := yieldPruneBetweenChunks(issueCtx, &s.writeWaiters, len(ids) > 0); err != nil {
 				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					return append([]uint64(nil), candidates[end:]...), true, nil
+					return append([]uint64(nil), candidates[end:]...), true, false, nil
 				}
-				return nil, false, err
+				return nil, false, false, err
+			}
+		}
+		return nil, false, false, nil
+	}
+
+	// deleteVerifiedMaybe deletes expired non-damaged override candidates after
+	// verifying via liveIssueGroupsSince that none still have a live error span
+	// at or after cutoffNs, re-verifying if a concurrent error-span write races
+	// between liveIssueGroupsSince and lockWrite.
+	deleteVerifiedMaybe := func(maybe []uint64) (remaining []uint64, timedOut bool, err error) {
+		pending := maybe
+		for attempt := 0; len(pending) > 0; attempt++ {
+			genBefore := s.errorSpanWriteGen.Load()
+			live, lErr := s.liveIssueGroupsSince(issueCtx, pending, cutoffNs)
+			if lErr != nil {
+				if errors.Is(lErr, context.DeadlineExceeded) && ctx.Err() == nil {
+					return append([]uint64(nil), pending...), true, nil
+				}
+				return nil, false, lErr
+			}
+			var expired []uint64
+			for _, g := range pending {
+				if !live[g] {
+					expired = append(expired, g)
+				}
+			}
+			if len(expired) == 0 {
+				return nil, false, nil
+			}
+			if s.issuePruneBeforeDeleteHook != nil {
+				s.issuePruneBeforeDeleteHook()
+			}
+			rem, to, needReverify, dErr := deletePendingIssues(expired, false, genBefore, true)
+			if dErr != nil {
+				return nil, false, dErr
+			}
+			if to {
+				return rem, true, nil
+			}
+			if !needReverify {
+				return nil, false, nil
+			}
+			pending = rem
+			if attempt >= 2 {
+				// Persistent concurrent error writes: defer remaining candidates
+				// to the next Prune tick instead of looping indefinitely.
+				return append([]uint64(nil), pending...), true, nil
 			}
 		}
 		return nil, false, nil
 	}
 
-	// First drain any expired issue candidates carried over from a previous
-	// mid-page timeout before scanning further, committing the cursor past them
-	// only after all pending candidates have been handled.
+	// Drain any override candidates carried over from a previous mid-page
+	// timeout before scanning further. Always re-classify and re-verify
+	// non-damaged carried items against live spans before deleting.
 	s.issuePruneMu.Lock()
 	carried := append([]uint64(nil), s.issuePrunePending...)
 	carriedEnd := append([]byte(nil), s.issuePrunePendingEnd...)
 	s.issuePruneMu.Unlock()
 	if len(carried) > 0 {
-		rem, timedOut, err := deletePendingIssues(carried)
-		if err != nil {
-			return false, err
-		}
-		if timedOut {
-			s.issuePruneMu.Lock()
-			s.issuePrunePending = rem
-			if len(rem) == 0 && len(carriedEnd) > 0 {
-				s.issuePruneCursor = append(s.issuePruneCursor[:0], carriedEnd...)
-				s.issuePrunePendingEnd = nil
+		recs, damaged, rErr := s.issueRecords(issueCtx, carried)
+		if rErr != nil {
+			if errors.Is(rErr, context.DeadlineExceeded) && ctx.Err() == nil {
+				return true, nil
 			}
-			s.issuePruneMu.Unlock()
-			return true, nil
+			return false, rErr
+		}
+		var carriedDamaged, carriedMaybe []uint64
+		for _, g := range carried {
+			if damaged[g] != nil {
+				carriedDamaged = append(carriedDamaged, g)
+			} else if rec, found := recs[g]; found && rec.Last < cutoffNs {
+				carriedMaybe = append(carriedMaybe, g)
+			}
+		}
+		if len(carriedDamaged) > 0 {
+			rem, timedOut, _, err := deletePendingIssues(carriedDamaged, true, 0, false)
+			if err != nil {
+				return false, err
+			}
+			if timedOut {
+				s.issuePruneMu.Lock()
+				s.issuePrunePending = append(rem, carriedMaybe...)
+				s.issuePruneMu.Unlock()
+				return true, nil
+			}
+		}
+		if len(carriedMaybe) > 0 {
+			rem, timedOut, err := deleteVerifiedMaybe(carriedMaybe)
+			if err != nil {
+				return false, err
+			}
+			if timedOut {
+				s.issuePruneMu.Lock()
+				s.issuePrunePending = rem
+				if len(rem) == 0 && len(carriedEnd) > 0 {
+					s.issuePruneCursor = append(s.issuePruneCursor[:0], carriedEnd...)
+					s.issuePrunePendingEnd = nil
+				}
+				s.issuePruneMu.Unlock()
+				return true, nil
+			}
 		}
 		s.issuePruneMu.Lock()
 		s.issuePrunePending = nil
@@ -393,19 +429,21 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, err
 		s.issuePruneMu.Unlock()
 
 		var (
-			old         []uint64
-			scanned     int
-			lastID      []byte
-			lastCleanID []byte
-			sawExpired  bool
-			stopped     bool
+			damagedOld   []uint64
+			maybeOld     []uint64
+			scanned      int
+			lastID       []byte
+			lastCleanID  []byte
+			sawCandidate bool
+			stopped      bool
 		)
 		if err := s.withIssues(issueCtx, func(col *collections.Collection) error {
-			old = nil
+			damagedOld = nil
+			maybeOld = nil
 			scanned = 0
 			lastID = nil
 			lastCleanID = nil
-			sawExpired = false
+			sawCandidate = false
 			stopped = false
 			reader, err := doccodec.NewReader(col)
 			if err != nil {
@@ -425,12 +463,21 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, err
 				}
 				scanned++
 				lastID = append(lastID[:0], doc.ID...)
-				if group, ok := ParseFingerprint(string(doc.ID)); ok && expired(readIssueRecord(reader, doc.Document)) {
-					old = append(old, group)
-					sawExpired = true
-				} else if !sawExpired {
-					// Only advance the safe clean prefix before the first expired
-					// issue so a mid-page timeout never skips undeleted issues.
+				group, ok := ParseFingerprint(string(doc.ID))
+				if !ok {
+					if !sawCandidate {
+						lastCleanID = append(lastCleanID[:0], doc.ID...)
+					}
+					return true, nil
+				}
+				rec, rErr := readIssueRecord(reader, doc.Document)
+				if rErr != nil {
+					damagedOld = append(damagedOld, group)
+					sawCandidate = true
+				} else if rec.Last < cutoffNs {
+					maybeOld = append(maybeOld, group)
+					sawCandidate = true
+				} else if !sawCandidate {
 					lastCleanID = append(lastCleanID[:0], doc.ID...)
 				}
 				return true, nil
@@ -439,11 +486,14 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, err
 		}); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 				s.issuePruneMu.Lock()
-				if len(old) > 0 {
-					// Carry collected expired fingerprints and scan position
-					// into the next tick so repeated timeouts still make progress.
-					s.issuePrunePending = append([]uint64(nil), old...)
-					s.issuePrunePendingEnd = append([]byte(nil), lastID...)
+				if len(damagedOld) > 0 || len(maybeOld) > 0 {
+					pending := make([]uint64, 0, len(damagedOld)+len(maybeOld))
+					pending = append(pending, damagedOld...)
+					pending = append(pending, maybeOld...)
+					s.issuePrunePending = pending
+					if len(lastID) > 0 {
+						s.issuePrunePendingEnd = append([]byte(nil), lastID...)
+					}
 				}
 				if len(lastCleanID) > 0 {
 					s.issuePruneCursor = append(s.issuePruneCursor[:0], lastCleanID...)
@@ -453,8 +503,24 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, err
 			}
 			return false, fmt.Errorf("traces: list issues: %w", err)
 		}
-		if len(old) > 0 {
-			rem, timedOut, err := deletePendingIssues(old)
+
+		if len(damagedOld) > 0 {
+			rem, timedOut, _, err := deletePendingIssues(damagedOld, true, 0, false)
+			if err != nil {
+				return false, err
+			}
+			if timedOut {
+				s.issuePruneMu.Lock()
+				s.issuePrunePending = append(rem, maybeOld...)
+				if len(lastID) > 0 {
+					s.issuePrunePendingEnd = append([]byte(nil), lastID...)
+				}
+				s.issuePruneMu.Unlock()
+				return true, nil
+			}
+		}
+		if len(maybeOld) > 0 {
+			rem, timedOut, err := deleteVerifiedMaybe(maybeOld)
 			if err != nil {
 				return false, err
 			}
@@ -470,8 +536,6 @@ func (s *TraceStore) pruneIssues(ctx context.Context, cutoffNs int64) (bool, err
 				return true, nil
 			}
 		}
-		// Only advance cursor past this page once every expired candidate on
-		// the page has been deleted/revalidated.
 		if !stopped && scanned < issuePruneScanPage {
 			s.issuePruneMu.Lock()
 			s.issuePruneCursor = nil
@@ -503,27 +567,45 @@ func (s *TraceStore) seesEverySpan(ctx context.Context, scope *SecurityContext) 
 	return !limited && !s.engineScoped(ctx, compileScope(scope))
 }
 
-// SetIssueResolved resolves or reopens the issue of a group for everybody. An
-// issue without a record must have an error in the period of q.
+// SetIssueResolved resolves or reopens the issue of a group for everybody.
+// Only explicit user overrides are written to trace_issues. An issue without an
+// existing override record must have a matching error span.
 func (s *TraceStore) SetIssueResolved(ctx context.Context, q RollupQuery, group uint64, resolved bool) error {
 	if s == nil {
 		return errors.New("traces: nil TraceStore")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !s.canResolveIssues(ctx, q.Scope) {
 		return ErrIssueForbidden
 	}
-	_, found, err := s.readIssue(ctx, group)
+	if group == 0 {
+		return ErrIssueNotFound
+	}
+	existing, found, damagedErr, err := s.readIssueDetailed(ctx, group)
 	if err != nil {
 		return err
 	}
-	var seen issueRecord
-	if !found {
-		// The builder has not seen it yet.
-		issue, err := s.GetIssue(ctx, IssueQuery{RollupQuery: q}, group)
+	if damagedErr != nil {
+		return fmt.Errorf("traces: issue %s cannot be read: %w", fingerprint(group), damagedErr)
+	}
+	seenLast := existing.Last
+	if !found || resolved {
+		// Query live bounds via computeIssues directly instead of GetIssue so
+		// resolving an override never performs unnecessary sample reads or fails
+		// on a sample decrypt error.
+		_, issues, _, err := s.computeIssues(ctx, &IssueQuery{RollupQuery: q}, group)
 		if err != nil {
 			return err
 		}
-		seen = issue.Issue.times
+		if len(issues) == 0 {
+			if !found {
+				return ErrIssueNotFound
+			}
+		} else if issues[0].times.Last > seenLast {
+			seenLast = issues[0].times.Last
+		}
 	}
 
 	s.mu.RLock()
@@ -545,16 +627,20 @@ func (s *TraceStore) SetIssueResolved(ctx context.Context, q RollupQuery, group 
 	rec, found := recs[group]
 	before := rec
 	rec.V = issueRecordVersion
-	if !found {
-		if seen.Last < time.Now().Add(-s.opts.MetadataTTL).UnixNano() {
-			return ErrIssueNotFound // Prune may have deleted its spans meanwhile
-		}
-		rec.widen(seen.First, seen.Last)
+	if seenLast > rec.Last {
+		rec.Last = seenLast
 	}
-	rec.Resolved = 0
+	if !found && s.opts.MetadataTTL > 0 && rec.Last < time.Now().Add(-s.opts.MetadataTTL).UnixNano() {
+		return ErrIssueNotFound // Prune may have deleted its spans meanwhile
+	}
+	nowNs := time.Now().UnixNano()
 	if resolved {
-		// Also when it is resolved already: the record may not know the newest error.
-		rec.Resolved = max(time.Now().UnixNano(), rec.Last)
+		// Also when already resolved: ensure resolved_at covers the newest error span.
+		rec.Resolved = max(nowNs, rec.Last)
+		rec.Reopened = 0
+	} else {
+		rec.Resolved = 0
+		rec.Reopened = nowNs
 	}
 	if rec == before {
 		return nil
@@ -566,15 +652,29 @@ func (s *TraceStore) SetIssueResolved(ctx context.Context, q RollupQuery, group 
 	return s.putIssues(ctx, recs, nil)
 }
 
-// readIssue returns the record of one group. A damaged record counts as found.
+// readIssue returns the override record of one group. A damaged record counts as found.
 func (s *TraceStore) readIssue(ctx context.Context, group uint64) (rec issueRecord, found bool, err error) {
+	rec, found, damagedErr, err := s.readIssueDetailed(ctx, group)
+	return rec, found || damagedErr != nil, err
+}
+
+func (s *TraceStore) readIssueDetailed(ctx context.Context, group uint64) (rec issueRecord, found bool, damagedErr error, err error) {
 	recs, damaged, err := s.readIssues(ctx, []uint64{group})
+	if err != nil {
+		return issueRecord{}, false, nil, err
+	}
+	if dErr := damaged[group]; dErr != nil {
+		return issueRecord{}, true, dErr, nil
+	}
 	rec, found = recs[group]
-	return rec, found || damaged[group] != nil, err
+	return rec, found, nil, nil
 }
 
 // readIssues is issueRecords for callers without a lock.
 func (s *TraceStore) readIssues(ctx context.Context, groups []uint64) (map[uint64]issueRecord, map[uint64]error, error) {
+	if len(groups) == 0 {
+		return map[uint64]issueRecord{}, map[uint64]error{}, nil
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {

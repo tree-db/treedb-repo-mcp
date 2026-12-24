@@ -91,6 +91,8 @@ type TraceStore struct {
 	issuePruneCursor                 []byte
 	issuePrunePending                []uint64
 	issuePrunePendingEnd             []byte
+	errorSpanWriteGen                atomic.Uint64
+	issuePruneBeforeDeleteHook       func()                         // optional test hook called before pruneIssues deletes expired overrides
 	syncDurableHook                  func() error                   // optional test hook for syncDurable failure injection
 	pruneAfterChunkHook              func(phase string, cursor int) // optional test hook called unlocked after each Prune chunk
 	ownerUnlock                      func()                         // releases per-directory ownership lock after clean-close marker publication
@@ -1151,6 +1153,14 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 			return res, fmt.Errorf("traces: insert_retry (attempt=%d): %w", attempt, cErr)
 		}
 		err = s.insertBatchEncoded(writeCtx, ids, rawJSONDocs)
+		for i := range acceptedSpans {
+			if isErrorSpan(&acceptedSpans[i]) {
+				// Bump before returning any insert error so partial/accepted
+				// commits still force concurrent pruneIssues to re-verify.
+				s.errorSpanWriteGen.Add(1)
+				break
+			}
+		}
 		if err == nil {
 			break
 		}

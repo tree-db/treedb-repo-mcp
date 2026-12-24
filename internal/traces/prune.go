@@ -807,7 +807,8 @@ func (s *TraceStore) findIDsByStartNsRange(ctx context.Context, bypassCtx contex
 //     metadata/error_type/token/cost fields for long-term rollups. A plain error
 //     message leaves its group fingerprint behind in error_group.
 //   - Tier 2 (MetadataTTL, default 90d): deletes expired SpanRecord documents
-//     older than MetadataTTL, and the issue records of errors not seen since.
+//     older than MetadataTTL, and prunes expired user-override records in
+//     trace_issues whose group has no remaining live spans past MetadataTTL.
 //
 // Index scans and the final syncDurable run outside the write lock, and each
 // delete/strip batch acquires writeSem only for a small bounded chunk before
