@@ -575,17 +575,26 @@ func searchTextWithBudgetRetry(col *collections.Collection, opts collections.Tex
 }
 
 func searchHybridWithRetry(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
+	return searchHybridWithRetryFunc(col, opts, func(attemptOpts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
+		return col.SearchHybrid(attemptOpts)
+	})
+}
+
+func searchHybridWithRetryFunc(
+	col *collections.Collection,
+	opts collections.HybridSearchOptions,
+	run func(collections.HybridSearchOptions) (collections.HybridSearchResponse, error),
+) (collections.HybridSearchResponse, error) {
 	const (
 		maxAttempts     = 8
 		maxLateRetryDur = 150 * time.Millisecond
 	)
-	started := time.Now()
-	retryDeadline := started.Add(maxLateRetryDur)
 	baseCtx := opts.Context
 	var (
-		resp    collections.HybridSearchResponse
-		err     error
-		lastErr error
+		retryDeadline time.Time
+		resp          collections.HybridSearchResponse
+		err           error
+		lastErr       error
 	)
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if baseCtx != nil {
@@ -595,30 +604,35 @@ func searchHybridWithRetry(col *collections.Collection, opts collections.HybridS
 		}
 		attemptOpts := opts
 		var cancel context.CancelFunc
-		if attempt > 0 {
+		// Preserve both attempt 0 and an immediate first retry (attempt 1)
+		// under the caller's context so a slow initial query interrupted by a
+		// single concurrent write always gets one fresh retry. Apply the
+		// 150 ms budget to later retries (attempt >= 2).
+		if attempt >= 2 {
+			if retryDeadline.IsZero() {
+				retryDeadline = time.Now().Add(maxLateRetryDur)
+			}
 			remaining := time.Until(retryDeadline)
 			if remaining <= 0 {
 				return resp, lastErr
 			}
-			if attempt >= 2 {
-				delay := time.Duration(attempt-1) * 2 * time.Millisecond
-				if delay > remaining {
-					delay = remaining
+			delay := time.Duration(attempt-1) * 2 * time.Millisecond
+			if delay > remaining {
+				delay = remaining
+			}
+			timer := time.NewTimer(delay)
+			if baseCtx != nil {
+				select {
+				case <-baseCtx.Done():
+					timer.Stop()
+					return collections.HybridSearchResponse{}, baseCtx.Err()
+				case <-timer.C:
 				}
-				timer := time.NewTimer(delay)
-				if baseCtx != nil {
-					select {
-					case <-baseCtx.Done():
-						timer.Stop()
-						return collections.HybridSearchResponse{}, baseCtx.Err()
-					case <-timer.C:
-					}
-				} else {
-					<-timer.C
-				}
-				if time.Until(retryDeadline) <= 0 {
-					return resp, lastErr
-				}
+			} else {
+				<-timer.C
+			}
+			if time.Until(retryDeadline) <= 0 {
+				return resp, lastErr
 			}
 			parent := baseCtx
 			if parent == nil {
@@ -628,15 +642,15 @@ func searchHybridWithRetry(col *collections.Collection, opts collections.HybridS
 			retryCtx, cancel = context.WithDeadline(parent, retryDeadline)
 			attemptOpts.Context = retryCtx
 		}
-		resp, err = col.SearchHybrid(attemptOpts)
+		resp, err = run(attemptOpts)
 		if cancel != nil {
 			cancel()
 		}
 		if err == nil || !errors.Is(err, collections.ErrHybridSearchStaleIndex) {
-			if err != nil && attempt > 0 && errors.Is(err, context.DeadlineExceeded) && (baseCtx == nil || baseCtx.Err() == nil) {
+			if err != nil && attempt >= 2 && errors.Is(err, context.DeadlineExceeded) && (baseCtx == nil || baseCtx.Err() == nil) {
 				return resp, lastErr
 			}
-			if err == nil && opts.IncludeDocuments {
+			if err == nil && opts.IncludeDocuments && col != nil {
 				if mErr := doccodec.MaterializeHybridResults(col, resp.Results); mErr != nil {
 					return resp, mErr
 				}

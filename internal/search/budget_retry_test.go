@@ -3,11 +3,13 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"treedb.dev/collections"
 
@@ -173,4 +175,51 @@ func TestExecuteVectorOrHybridSearch_LexicalBudgetStepUp(t *testing.T) {
 	if !slices.Contains(notes, "lexical_budget_retried_expanded") {
 		t.Fatalf("notes=%v want lexical_budget_retried_expanded", notes)
 	}
+}
+
+func TestSearchHybridWithRetry_SlowFirstAttemptAndLateBudget(t *testing.T) {
+	t.Run("slow_first_attempt_gets_immediate_caller_context_retry", func(t *testing.T) {
+		ctx := context.Background()
+		attempts := 0
+		resp, err := searchHybridWithRetryFunc(nil, collections.HybridSearchOptions{Context: ctx}, func(opts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
+			attempts++
+			if _, hasDeadline := opts.Context.Deadline(); hasDeadline {
+				t.Fatalf("attempt %d unexpectedly received helper deadline", attempts)
+			}
+			if attempts == 1 {
+				time.Sleep(170 * time.Millisecond)
+				return collections.HybridSearchResponse{}, collections.ErrHybridSearchStaleIndex
+			}
+			return collections.HybridSearchResponse{
+				Results: []collections.HybridSearchResult{{ID: []byte("doc-1")}},
+			}, nil
+		})
+		if err != nil {
+			t.Fatalf("expected immediate retry to succeed after slow first attempt, got %v", err)
+		}
+		if attempts != 2 || len(resp.Results) != 1 {
+			t.Fatalf("attempts=%d results=%d want 2, 1", attempts, len(resp.Results))
+		}
+	})
+
+	t.Run("later_retries_bounded_by_retry_deadline", func(t *testing.T) {
+		ctx := context.Background()
+		attempts := 0
+		_, err := searchHybridWithRetryFunc(nil, collections.HybridSearchOptions{Context: ctx}, func(opts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
+			attempts++
+			if attempts >= 3 {
+				if _, hasDeadline := opts.Context.Deadline(); !hasDeadline {
+					t.Fatalf("attempt %d expected helper retry deadline", attempts)
+				}
+				time.Sleep(160 * time.Millisecond)
+			}
+			return collections.HybridSearchResponse{}, collections.ErrHybridSearchStaleIndex
+		})
+		if !errors.Is(err, collections.ErrHybridSearchStaleIndex) {
+			t.Fatalf("expected ErrHybridSearchStaleIndex, got %v", err)
+		}
+		if attempts != 3 {
+			t.Fatalf("expected retry budget to stop after attempt 3 (0, 1, + 1 slow bounded retry), got %d", attempts)
+		}
+	})
 }
