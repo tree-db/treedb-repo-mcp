@@ -5192,6 +5192,9 @@ func TestAutoReview_ProviderQuotaCircuitBreakerPausesSubprocessStormAndSinglePro
 		fxReset := m8NewMultiPRGitFixture(t, 9741, 9742)
 		fxReset.Cands[1].Repo = "tree-db/demo-hold"
 		var (
+			resetHoldCalls    atomic.Int32
+			resetOnce         sync.Once
+			resetQuotaHealthy atomic.Bool
 			resetInResolver   = make(chan struct{})
 			releaseResetSetup = make(chan struct{})
 		)
@@ -5205,8 +5208,8 @@ func TestAutoReview_ProviderQuotaCircuitBreakerPausesSubprocessStormAndSinglePro
 			},
 			NowFn: clock.Now,
 			RepoDirResolver: func(ctx context.Context, repo string) (string, error) {
-				if repo == "tree-db/demo-hold" {
-					close(resetInResolver)
+				if repo == "tree-db/demo-hold" && resetHoldCalls.Add(1) == 1 {
+					resetOnce.Do(func() { close(resetInResolver) })
 					select {
 					case <-releaseResetSetup:
 					case <-ctx.Done():
@@ -5216,7 +5219,7 @@ func TestAutoReview_ProviderQuotaCircuitBreakerPausesSubprocessStormAndSinglePro
 				return fxReset.MirrorDir, nil
 			},
 			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
-				if req.PRNumber == 9741 {
+				if req.PRNumber == 9741 && !resetQuotaHealthy.Load() {
 					return ReviewOutput{}, errors.New("Codex error: The usage limit has been reached")
 				}
 				return ReviewOutput{Summary: "clean after mid-setup reset"}, nil
@@ -5231,14 +5234,18 @@ func TestAutoReview_ProviderQuotaCircuitBreakerPausesSubprocessStormAndSinglePro
 		resetMgr.Start(resetCtx)
 		defer resetMgr.Close()
 
-		// Submit PR 9741 (trips quota) and PR 9742 (holds inside RepoDirResolver).
-		if !resetMgr.Submit(fxReset.Cands[0]) || !resetMgr.Submit(fxReset.Cands[1]) {
-			t.Fatal("submit PR 9741/9742 failed")
+		// Submit PR 9742 FIRST and wait until it holds inside RepoDirResolver,
+		// then submit PR 9741 to trip the quota circuit breaker deterministically.
+		if !resetMgr.Submit(fxReset.Cands[1]) {
+			t.Fatal("submit PR 9742 failed")
 		}
 		select {
 		case <-resetInResolver:
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for PR 9742 worker to enter RepoDirResolver")
+		}
+		if !resetMgr.Submit(fxReset.Cands[0]) {
+			t.Fatal("submit PR 9741 failed")
 		}
 		dl = time.Now().Add(5 * time.Second)
 		for !resetMgr.StatusSnapshot().QuotaPaused {
@@ -5255,6 +5262,7 @@ func TestAutoReview_ProviderQuotaCircuitBreakerPausesSubprocessStormAndSinglePro
 		if res, mode := resetMgr.TrySubmit(forceResetCand); res != SubmitDuplicate || mode != config.AutoReviewModeShadow {
 			t.Fatalf("TrySubmit(forceResetCand) = (%s, %q), want (%s, %q)", res, mode, SubmitDuplicate, config.AutoReviewModeShadow)
 		}
+		resetQuotaHealthy.Store(true)
 		resetMgr.ResetQuotaCircuitBreaker()
 		close(releaseResetSetup)
 
