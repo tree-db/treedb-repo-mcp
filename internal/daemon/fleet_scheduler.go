@@ -323,6 +323,10 @@ func (s *fleetScheduler) step() (time.Time, bool) {
 	)
 
 	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return time.Time{}, false
+	}
 	for seq, mr := range s.order {
 		entry := s.entries[mr]
 		if entry == nil || entry.removed || entry.ctx.Err() != nil {
@@ -360,14 +364,16 @@ func (s *fleetScheduler) step() (time.Time, bool) {
 					if remaining <= 0 {
 						dueGit = append(dueGit, fleetDueCandidate{entry: entry, dueAt: wallNow.Add(remaining), seq: seq})
 					} else {
-						sleepFor := remaining
-						if d.cfg.GitPollInterval > 0 && sleepFor > d.cfg.GitPollInterval {
-							sleepFor = d.cfg.GitPollInterval
-							entry.gitReevalAt = wallNow.Add(sleepFor)
+						if d.cfg.GitPollInterval > 0 && remaining > d.cfg.GitPollInterval {
+							cand := wallNow.Add(d.cfg.GitPollInterval)
+							if entry.gitReevalAt.IsZero() || cand.Before(entry.gitReevalAt) {
+								entry.gitReevalAt = cand
+							}
+							considerWake(entry.gitReevalAt)
 						} else {
 							entry.gitReevalAt = time.Time{}
+							considerWake(wallNow.Add(remaining))
 						}
-						considerWake(wallNow.Add(sleepFor))
 					}
 				}
 			}
@@ -394,14 +400,16 @@ func (s *fleetScheduler) step() (time.Time, bool) {
 				if remaining <= 0 {
 					dueGH = append(dueGH, fleetDueCandidate{entry: entry, dueAt: wallNow.Add(remaining), seq: seq})
 				} else {
-					sleepFor := remaining
-					if d.cfg.GitHubPollInterval > 0 && sleepFor > d.cfg.GitHubPollInterval {
-						sleepFor = d.cfg.GitHubPollInterval
-						entry.ghReevalAt = wallNow.Add(sleepFor)
+					if d.cfg.GitHubPollInterval > 0 && remaining > d.cfg.GitHubPollInterval {
+						cand := wallNow.Add(d.cfg.GitHubPollInterval)
+						if entry.ghReevalAt.IsZero() || cand.Before(entry.ghReevalAt) {
+							entry.ghReevalAt = cand
+						}
+						considerWake(entry.ghReevalAt)
 					} else {
 						entry.ghReevalAt = time.Time{}
+						considerWake(wallNow.Add(remaining))
 					}
-					considerWake(wallNow.Add(sleepFor))
 				}
 			}
 		}

@@ -628,12 +628,14 @@ func (d *Daemon) invalidateStorageCache() {
 }
 
 func (d *Daemon) notifyStoreReopenPending() {
-	if d == nil || d.reopenWakeCh == nil {
+	if d == nil {
 		return
 	}
-	select {
-	case d.reopenWakeCh <- struct{}{}:
-	default:
+	if d.reopenWakeCh != nil {
+		select {
+		case d.reopenWakeCh <- struct{}{}:
+		default:
+		}
 	}
 	if hooks := d.fleetHooks.Load(); hooks != nil && hooks.onReopenWake != nil {
 		hooks.onReopenWake()
