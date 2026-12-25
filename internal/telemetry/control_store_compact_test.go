@@ -937,8 +937,11 @@ func TestOpenControlStore_EnablesTreeDBSelfMaintenance(t *testing.T) {
 	}()
 
 	snap := statsSnap()
-	if runtime.GOOS != "windows" && snap["treedb.bg_vacuum.enabled"] != "true" {
-		t.Fatalf("treedb.bg_vacuum.enabled = %q, want %q", snap["treedb.bg_vacuum.enabled"], "true")
+	// Since treedb#1396 (E3), default BackgroundIndexVacuumInterval == 0
+	// coalesces index vacuum into unified bgStorageMaintainWorker instead of
+	// spawning a standalone 30s bgIndexVacuumWorker ticker goroutine.
+	if runtime.GOOS != "windows" && snap["treedb.bg_vacuum.enabled"] != "false" {
+		t.Fatalf("treedb.bg_vacuum.enabled = %q, want %q (coalesced into bg_storage_compact)", snap["treedb.bg_vacuum.enabled"], "false")
 	}
 	if snap["treedb.bg_storage_compact.enabled"] != "true" {
 		t.Fatalf("treedb.bg_storage_compact.enabled = %q, want %q", snap["treedb.bg_storage_compact.enabled"], "true")
