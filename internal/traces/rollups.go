@@ -108,6 +108,9 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 
 	now := time.Now().UTC()
 	f := q.filter(now)
+	if f.untilNs <= 0 {
+		f.untilNs = now.UnixNano()
+	}
 	res, err := s.computeRollupsScan(ctx, q, f, now.UnixNano())
 	if err != nil {
 		return res, err

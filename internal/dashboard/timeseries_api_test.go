@@ -44,8 +44,9 @@ func TestTimeseriesAndRollupsAPI(t *testing.T) {
 		t.Fatalf("rollups = %v", body)
 	}
 	from, err := time.Parse(time.RFC3339Nano, body["covered_from"].(string))
-	if err != nil {
-		t.Fatalf("covered_from = %v, %v", body["covered_from"], err)
+	wantFrom := now.Add(-7 * 24 * time.Hour)
+	if err != nil || from.Before(wantFrom.Add(-time.Minute)) || from.After(wantFrom.Add(time.Minute)) {
+		t.Fatalf("covered_from = %v, err=%v, want within 1m of %s", body["covered_from"], err, wantFrom.Format(time.RFC3339))
 	}
 	to, err := time.Parse(time.RFC3339Nano, body["covered_to"].(string))
 	if err != nil || to.Before(now.Add(-time.Second)) || !from.Before(to) {
