@@ -322,6 +322,114 @@ func TestPollScheduler_BoundedGitFetchConcurrencyJitterAndMultiDaemonIdleBackoff
 		if delta := tHigh.Sub(tLow); delta < 60*time.Millisecond {
 			t.Fatalf("expected high-jitter repo first periodic tick at least 60ms after low-jitter repo, got delta=%v", delta)
 		}
+
+		// MultiDaemon openMountedRepo calls SetGitHubPollIntervalFn before
+		// StartBackgroundSync; verify pre-buffered ghPollWakeCh does NOT wipe out
+		// runGitHubPoller startup jitter when DisablePollStartupJitter is false.
+		ghLowDir := filepath.Clean(filepath.Join(tmp, "gh-"+filepath.Base(lowDir)))
+		ghHighDir := filepath.Clean(filepath.Join(tmp, "gh-"+filepath.Base(highDir)))
+		var ghLowName, ghHighName string
+		for i := 0; i < 500; i++ {
+			candGH := fmt.Sprintf("acme/gh-jitter-%03d", i)
+			jLowDir := pollStartupJitter(strings.ToLower(candGH)+"|"+ghLowDir, testInterval)
+			if ghLowName == "" && jLowDir <= 20*time.Millisecond {
+				ghLowName = candGH
+			}
+			jHighDir := pollStartupJitter(strings.ToLower(candGH)+"|"+ghHighDir, testInterval)
+			if ghHighName == "" && candGH != ghLowName && jHighDir >= 140*time.Millisecond {
+				ghHighName = candGH
+			}
+			if ghLowName != "" && ghHighName != "" {
+				break
+			}
+		}
+		if ghLowName == "" || ghHighName == "" {
+			t.Fatalf("failed to pick deterministic MultiDaemon GitHub jitter keys")
+		}
+		m3InitGitRepo(t, ghLowDir)
+		m3InitGitRepo(t, ghHighDir)
+		cfgGHLow, err := config.DefaultConfig(ghLowDir)
+		if err != nil {
+			t.Fatalf("DefaultConfig(ghLow): %v", err)
+		}
+		cfgGHLow.DataDir = filepath.Join(tmp, "data-gh-low")
+		cfgGHLow.GitHubRepo = ghLowName
+		cfgGHLow.DisableGitHub = false
+		cfgGHLow.DisableWatch = true
+		cfgGHLow.MaintainInterval = 0
+		cfgGHLow.GitPollInterval = 0
+		cfgGHLow.GitHubPollInterval = testInterval
+
+		cfgGHHigh, err := config.DefaultConfig(ghHighDir)
+		if err != nil {
+			t.Fatalf("DefaultConfig(ghHigh): %v", err)
+		}
+		cfgGHHigh.DataDir = filepath.Join(tmp, "data-gh-high")
+		cfgGHHigh.GitHubRepo = ghHighName
+		cfgGHHigh.DisableGitHub = false
+		cfgGHHigh.DisableWatch = true
+		cfgGHHigh.MaintainInterval = 0
+		cfgGHHigh.GitPollInterval = 0
+		cfgGHHigh.GitHubPollInterval = testInterval
+
+		mdGH, err := NewMultiWithRegistry("", config.RegistryConfig{
+			ControlDBDir:    filepath.Join(tmp, "gh-jitter-control-db"),
+			DisableTracesDB: true,
+		}, []config.NamedRepoConfig{
+			{Name: ghLowName, Config: cfgGHLow, Pinned: true},
+			{Name: ghHighName, Config: cfgGHHigh, Pinned: true},
+		}, config.DefaultSocketPath(tmp, "m3-gh-jitter.sock", "m3-gh-jitter"), "", Options{
+			GitHubClient:             &ingest.GitHubClient{Token: "test-token"},
+			Logf:                     func(string, ...any) {},
+			GitHubPollSem:            make(chan struct{}, 2),
+			DisablePollStartupJitter: false,
+		})
+		if err != nil {
+			t.Fatalf("NewMultiWithRegistry(mdGH): %v", err)
+		}
+		defer func() { _ = mdGH.Close() }()
+
+		var (
+			ghTicksLow, ghTicksHigh atomic.Int32
+			ghFirstMu               sync.Mutex
+			ghFirstLow, ghFirstHigh time.Time
+		)
+		for _, mr := range mdGH.Repos() {
+			repoName := mr.Name
+			mr.Daemon.syncGitHubFn = func(_ context.Context, _ *store.Store, _ *ingest.GitHubClient, _ bool, _ ingest.GitHubSyncOptions) (ingest.GitHubSyncStats, error) {
+				if repoName == ghLowName {
+					if ghTicksLow.Add(1) == 1 {
+						ghFirstMu.Lock()
+						ghFirstLow = time.Now()
+						ghFirstMu.Unlock()
+					}
+				} else {
+					if ghTicksHigh.Add(1) == 1 {
+						ghFirstMu.Lock()
+						ghFirstHigh = time.Now()
+						ghFirstMu.Unlock()
+					}
+				}
+				return ingest.GitHubSyncStats{}, nil
+			}
+		}
+
+		ghCtx, ghCancel := context.WithCancel(context.Background())
+		waitMDGH := mdGH.StartBackgroundSync(ghCtx)
+		defer func() {
+			ghCancel()
+			waitMDGH()
+		}()
+
+		m3WaitUntil(t, 3*time.Second, "first GitHub poll tick on both MultiDaemon repos", func() bool {
+			return ghTicksLow.Load() >= 1 && ghTicksHigh.Load() >= 1
+		})
+		ghFirstMu.Lock()
+		gotGHDelta := ghFirstHigh.Sub(ghFirstLow)
+		ghFirstMu.Unlock()
+		if gotGHDelta < 60*time.Millisecond {
+			t.Fatalf("expected MultiDaemon high-jitter GitHub first tick >= 60ms after low-jitter repo, got delta=%v", gotGHDelta)
+		}
 	})
 
 	t.Run("multidaemon_idle_git_backoff_and_instant_wake_on_touch_or_pin", func(t *testing.T) {
@@ -352,9 +460,11 @@ func TestPollScheduler_BoundedGitFetchConcurrencyJitterAndMultiDaemonIdleBackoff
 			}
 		}
 
+		regPath := filepath.Join(tmp, "repos.toml")
 		reg := config.RegistryConfig{
 			ControlDBDir:    filepath.Join(tmp, "control-db"),
 			DisableTracesDB: true,
+			AllowRepoAdmin:  true,
 		}
 		items := []config.NamedRepoConfig{
 			m3MakeNamedRepo("pinned", 60*time.Second, true, false, now.Add(-72*time.Hour)),
@@ -366,7 +476,7 @@ func TestPollScheduler_BoundedGitFetchConcurrencyJitterAndMultiDaemonIdleBackoff
 			m3MakeNamedRepo("disabled", 0, false, false, now.Add(-4*time.Hour)),
 		}
 		sockPath := config.DefaultSocketPath(tmp, "m3-backoff.sock", "m3-backoff")
-		md, err := NewMultiWithRegistry("", reg, items, sockPath, "", Options{
+		md, err := NewMultiWithRegistry(regPath, reg, items, sockPath, "", Options{
 			Logf:                     func(string, ...any) {},
 			GitPollSem:               make(chan struct{}, 2),
 			DisablePollStartupJitter: true,
@@ -429,9 +539,12 @@ func TestPollScheduler_BoundedGitFetchConcurrencyJitterAndMultiDaemonIdleBackoff
 			waitBG()
 		}()
 
-		// Wait for initial boot poll on unpinned-cold and unpinned-warm.
-		m3WaitUntil(t, 3*time.Second, "initial startup git poll on idle repos", func() bool {
-			return pollCounts["acme/unpinned-cold"].Load() == 1 && pollCounts["acme/unpinned-warm"].Load() == 1
+		// Wait for initial boot poll on pinned, fresh, warm, and cold repos.
+		m3WaitUntil(t, 3*time.Second, "initial startup git poll on repos", func() bool {
+			return pollCounts["acme/pinned"].Load() == 1 &&
+				pollCounts["acme/unpinned-fresh"].Load() == 1 &&
+				pollCounts["acme/unpinned-cold"].Load() == 1 &&
+				pollCounts["acme/unpinned-warm"].Load() == 1
 		})
 
 		time.Sleep(60 * time.Millisecond)
@@ -439,12 +552,33 @@ func TestPollScheduler_BoundedGitFetchConcurrencyJitterAndMultiDaemonIdleBackoff
 			t.Fatalf("idle cold repo polled unexpectedly while parked on 30m backoff: count=%d", got)
 		}
 
-		// 1. TouchRepo must flip unpinned-cold from 30m -> 2m AND wake its git poller immediately.
-		md.TouchRepo("acme/unpinned-cold", "agent-m3", "search_code")
+		// 0. Touching / NoteRepoActivity on an ALREADY-active 2m repo (unpinned-fresh)
+		// or a pinned 60s repo MUST NOT trigger WakeGitPoller() fork storms.
+		md.NoteRepoActivity("acme/unpinned-fresh")
+		md.TouchRepo("acme/unpinned-fresh", "agent-m3", "search_code")
+		md.NoteRepoActivity("acme/pinned")
+		md.TouchRepo("acme/pinned", "agent-m3", "search_code")
+		time.Sleep(60 * time.Millisecond)
+		if got := pollCounts["acme/unpinned-fresh"].Load(); got != 1 {
+			t.Fatalf("touching already-active 2m repo triggered spurious WakeGitPoller: count=%d, want 1", got)
+		}
+		if got := pollCounts["acme/pinned"].Load(); got != 1 {
+			t.Fatalf("touching pinned 60s repo triggered spurious WakeGitPoller: count=%d, want 1", got)
+		}
+
+		// 1. NoteRepoActivity on 30m-idle unpinned-cold must flip 30m -> 2m AND wake
+		// its git poller once; subsequent touches at 2m must NOT re-wake immediately.
+		md.NoteRepoActivity("acme/unpinned-cold")
 		m3MustGitInterval("acme/unpinned-cold", 2*time.Minute)
-		m3WaitUntil(t, 1*time.Second, "instant git poll wake after TouchRepo", func() bool {
+		m3WaitUntil(t, 1*time.Second, "instant git poll wake after NoteRepoActivity on 30m-idle repo", func() bool {
 			return pollCounts["acme/unpinned-cold"].Load() == 2
 		})
+		md.NoteRepoActivity("acme/unpinned-cold")
+		md.TouchRepo("acme/unpinned-cold", "agent-m3", "search_code")
+		time.Sleep(60 * time.Millisecond)
+		if got := pollCounts["acme/unpinned-cold"].Load(); got != 2 {
+			t.Fatalf("repeated activity on now-active 2m repo triggered spurious WakeGitPoller: count=%d, want 2", got)
+		}
 
 		// 2. SetRepoPinned(true) on unpinned-warm (10m backoff) must flip to 60s AND wake its git poller immediately.
 		if err := md.SetRepoPinned("acme/unpinned-warm", true); err != nil {
@@ -463,6 +597,27 @@ func TestPollScheduler_BoundedGitFetchConcurrencyJitterAndMultiDaemonIdleBackoff
 		time.Sleep(60 * time.Millisecond)
 		if got := pollCounts["acme/unpinned-warm"].Load(); got != 2 {
 			t.Fatalf("unexpected extra git poll on unpin: count=%d, want 2", got)
+		}
+
+		// 4. Live RegisterRepo with a checkout inside <registry_dir>/mirrors/* and
+		// ManagedMirrorsDir == "" must auto-default DisableWatch = true via ResolveSingleRepoEntryAt.
+		liveMirrorDir := filepath.Join(tmp, "mirrors", "acme__live-mirror")
+		m3InitGitRepo(t, liveMirrorDir)
+		if _, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+			Name:             "acme/live-mirror",
+			Path:             liveMirrorDir,
+			Pinned:           true,
+			SkipSnapshotPull: true,
+			WaitLexicalSec:   5,
+		}); err != nil {
+			t.Fatalf("RegisterRepo(live-mirror): %v", err)
+		}
+		mrLive, err := md.GetRepo("acme/live-mirror")
+		if err != nil {
+			t.Fatalf("GetRepo(acme/live-mirror): %v", err)
+		}
+		if !mrLive.ActiveConfig().DisableWatch {
+			t.Fatalf("live RegisterRepo under <registry_dir>/mirrors/* got DisableWatch=false, want true")
 		}
 	})
 }

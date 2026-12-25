@@ -1649,6 +1649,15 @@ func (d *Daemon) runGitPoller(ctx context.Context) {
 		return
 	}
 
+	// Drain any pre-start schedule notification buffered by SetGitPollIntervalFn
+	// during mount before reading the initial periodic interval.
+	if d.gitPollSchedCh != nil {
+		select {
+		case <-d.gitPollSchedCh:
+		default:
+		}
+	}
+
 	firstPeriodic := true
 	for {
 		interval := d.effectiveGitPollInterval()
@@ -1802,6 +1811,15 @@ func (d *Daemon) effectiveGitHubPollInterval() time.Duration {
 }
 
 func (d *Daemon) runGitHubPoller(ctx context.Context) {
+	// Drain any pre-start schedule notification buffered by SetGitHubPollIntervalFn
+	// during mount so startup jitter is preserved before the first periodic tick.
+	if d.ghPollWakeCh != nil {
+		select {
+		case <-d.ghPollWakeCh:
+		default:
+		}
+	}
+
 	firstPeriodic := true
 	for {
 		interval := d.effectiveGitHubPollInterval()
@@ -1844,7 +1862,9 @@ func (d *Daemon) runGitHubPoller(ctx context.Context) {
 				if interval <= 0 {
 					return
 				}
-				jitter = 0
+				if jitter > 0 {
+					jitter = d.startupJitterForInterval(interval, true)
+				}
 			}
 		}
 		if ctx.Err() != nil {

@@ -692,10 +692,13 @@ func SaveRegistry(path string, reg RegistryConfig) error {
 
 // ResolveSingleRepoEntry resolves one RepoEntry against reg.Defaults into a validated NamedRepoConfig.
 func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfig, error) {
-	return resolveSingleRepoEntry(reg, entry, "")
+	return ResolveSingleRepoEntryAt(reg, entry, "")
 }
 
-func resolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry, registryPath string) (NamedRepoConfig, error) {
+// ResolveSingleRepoEntryAt resolves one RepoEntry against reg.Defaults and an
+// optional registryPath so paths under <registry_dir>/mirrors/ inherit
+// server-managed mirror defaults even when ManagedMirrorsDir is omitted.
+func ResolveSingleRepoEntryAt(reg RegistryConfig, entry RepoEntry, registryPath string) (NamedRepoConfig, error) {
 	repoPath := expandHomePath(entry.Path)
 	if repoPath == "" {
 		return NamedRepoConfig{}, errors.New("path is required")
@@ -929,7 +932,7 @@ func ResolveRepoConfigs(reg RegistryConfig, registryPath string) ([]NamedRepoCon
 	out := make([]NamedRepoConfig, 0, len(reg.Repos))
 
 	for i, entry := range reg.Repos {
-		item, err := resolveSingleRepoEntry(reg, entry, registryPath)
+		item, err := ResolveSingleRepoEntryAt(reg, entry, registryPath)
 		if err != nil {
 			return nil, "", "", fmt.Errorf("repos[%d]: %w", i, err)
 		}

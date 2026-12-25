@@ -1192,5 +1192,19 @@ func TestRegistry_AutoDisablesWatchOnManagedMirrorsOnly(t *testing.T) {
 		if defaultWatchResolved.Config.DisableWatch {
 			t.Fatalf("explicit defaults.disable_watch=false got DisableWatch=true, want false")
 		}
+
+		// Live ResolveSingleRepoEntryAt with registryPath and empty ManagedMirrorsDir
+		// must also auto-disable fsnotify for repos under <registry_dir>/mirrors/*.
+		liveAtResolved, err := ResolveSingleRepoEntryAt(RegistryConfig{}, RepoEntry{
+			Name:   "snissn/gomap",
+			Path:   mirrorPinned,
+			Pinned: true,
+		}, regPath)
+		if err != nil {
+			t.Fatalf("ResolveSingleRepoEntryAt(mirrorPinned): %v", err)
+		}
+		if !liveAtResolved.Config.DisableWatch {
+			t.Fatalf("ResolveSingleRepoEntryAt(<registry_dir>/mirrors/*) got DisableWatch=false, want true")
+		}
 	})
 }
