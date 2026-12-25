@@ -4268,6 +4268,19 @@ func (c *m8ManualClock) Advance(d time.Duration) time.Time {
 	return t
 }
 
+type m8CountingStaticAnalyzer struct {
+	calls *atomic.Int32
+}
+
+func (a m8CountingStaticAnalyzer) Name() string        { return "m8-counting-go" }
+func (a m8CountingStaticAnalyzer) Languages() []string { return []string{"go"} }
+func (a m8CountingStaticAnalyzer) AnalyzeDiff(context.Context, StaticAnalyzeRequest) (StaticAnalyzeResult, error) {
+	if a.calls != nil {
+		a.calls.Add(1)
+	}
+	return StaticAnalyzeResult{Analyzer: "m8-counting-go", Language: "go"}, nil
+}
+
 func m8UpdateMaxInt32(dst *atomic.Int32, val int32) {
 	for {
 		cur := dst.Load()
@@ -4938,6 +4951,341 @@ func TestAutoReview_ProviderQuotaCircuitBreakerPausesSubprocessStormAndSinglePro
 		panicMgr.mu.Unlock()
 		if wedgedProbe || wedgedInFlight != 0 {
 			t.Fatalf("expected deferred releaseWorkerPermit to clear quotaProbeInFlight (%v) and inFlightRetries (%d)", wedgedProbe, wedgedInFlight)
+		}
+	})
+
+	t.Run("in_flight_winding_down_sibling_dedup_and_early_abort", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		fx := m8NewMultiPRGitFixture(t, 9731, 9732, 9733)
+		st, err := Open(filepath.Join(tmp, "ar-db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		t0 := time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC)
+		clock := m8NewManualClock(t0)
+
+		var (
+			staticCalls        atomic.Int32
+			demoResolverCalls  atomic.Int32
+			errResolverCalls   atomic.Int32
+			runnerCalls        atomic.Int32
+			quotaHealthy       atomic.Bool
+			worker1InRunner    = make(chan struct{})
+			allowWorker1ToTrip = make(chan struct{})
+			siblingsInResolver sync.WaitGroup
+			releaseResolver2   = make(chan struct{})
+			releaseResolver3   = make(chan struct{})
+			completionsMu      sync.Mutex
+			completionsByPR    = make(map[int]int)
+		)
+		siblingsInResolver.Add(2)
+		// Route PR 9733 through a distinct repo slug backed by the same mirror so
+		// RepoDirResolver deterministically injects the setup error on PR 9733
+		// regardless of which idle worker goroutine schedules first.
+		fx.Cands[2].Repo = "tree-db/demo-err"
+
+		saReg := NewAnalyzerRegistry()
+		if rErr := saReg.Register(m8CountingStaticAnalyzer{calls: &staticCalls}); rErr != nil {
+			t.Fatalf("Register static analyzer: %v", rErr)
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:               true,
+				Allowlist:             []string{"tree-db/demo", "tree-db/demo-err"},
+				Mode:                  config.AutoReviewModeShadow,
+				MaxConcurrency:        3,
+				StaticAnalysisEnabled: true,
+			},
+			StaticAnalyzers: saReg,
+			NowFn:           clock.Now,
+			RepoDirResolver: func(ctx context.Context, repo string) (string, error) {
+				if repo == "tree-db/demo-err" {
+					if errResolverCalls.Add(1) == 1 {
+						siblingsInResolver.Done()
+						select {
+						case <-releaseResolver3:
+							return "", errors.New("simulated non-retryable setup error during quota wind-down")
+						case <-ctx.Done():
+							return "", ctx.Err()
+						}
+					}
+					return fx.MirrorDir, nil
+				}
+				switch demoResolverCalls.Add(1) {
+				case 1:
+					return fx.MirrorDir, nil
+				case 2:
+					siblingsInResolver.Done()
+					select {
+					case <-releaseResolver2:
+						return fx.MirrorDir, nil
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				default:
+					return fx.MirrorDir, nil
+				}
+			},
+			Runner: fakeRunnerFunc(func(ctx context.Context, req ReviewRequest) (ReviewOutput, error) {
+				callNum := runnerCalls.Add(1)
+				if callNum == 1 {
+					close(worker1InRunner)
+					select {
+					case <-allowWorker1ToTrip:
+					case <-ctx.Done():
+						return ReviewOutput{}, ctx.Err()
+					}
+				}
+				if !quotaHealthy.Load() {
+					return ReviewOutput{}, errors.New("Codex error: The usage limit has been reached")
+				}
+				completionsMu.Lock()
+				completionsByPR[req.PRNumber]++
+				completionsMu.Unlock()
+				return ReviewOutput{Summary: fmt.Sprintf("PR %d clean", req.PRNumber)}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		// 1. Let Worker 1 (PR 9731) enter Runner.Review first.
+		if !mgr.Submit(fx.Cands[0]) {
+			t.Fatal("submit PR 9731 failed")
+		}
+		select {
+		case <-worker1InRunner:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Worker 1 to enter Runner.Review")
+		}
+		if got := staticCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 static analysis call from Worker 1, got %d", got)
+		}
+
+		// 2. Submit sibling PRs 9732 & 9733 and wait until both workers have popped from
+		// m.queue and blocked mid-setup inside RepoDirResolver.
+		if !mgr.Submit(fx.Cands[1]) || !mgr.Submit(fx.Cands[2]) {
+			t.Fatal("submit sibling PRs 9732/9733 failed")
+		}
+		sibDone := make(chan struct{})
+		go func() {
+			siblingsInResolver.Wait()
+			close(sibDone)
+		}()
+		select {
+		case <-sibDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for sibling workers to block inside RepoDirResolver")
+		}
+
+		// 3. Trip the quota circuit breaker from Worker 1 while Workers 2 & 3 remain held inside RepoDirResolver.
+		close(allowWorker1ToTrip)
+		dl := time.Now().Add(5 * time.Second)
+		for !mgr.StatusSnapshot().QuotaPaused {
+			if time.Now().After(dl) {
+				t.Fatal("timed out waiting for QuotaPaused=true")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// 4. BEFORE releasing RepoDirResolver, TrySubmit on the mid-setup sibling workers MUST
+		// deterministically report SubmitDuplicate (not SubmitQueued!), retain the original
+		// permit's display/execution mode ("shadow") even if resubmitted with a different Mode
+		// ("comment"), and preserve ForceRetryFailed on fallback resubmit if setup fails.
+		if res, mode := mgr.TrySubmit(fx.Cands[1]); res != SubmitDuplicate || mode != config.AutoReviewModeShadow {
+			t.Fatalf("TrySubmit(mid-setup PR 9732) = (%s, %q), want (%s, %q)", res, mode, SubmitDuplicate, config.AutoReviewModeShadow)
+		}
+		forceCand3 := fx.Cands[2]
+		forceCand3.Mode = config.AutoReviewModeComment
+		forceCand3.ForceRetryFailed = true
+		if res, mode := mgr.TrySubmit(forceCand3); res != SubmitDuplicate || mode != config.AutoReviewModeShadow {
+			t.Fatalf("TrySubmit(mid-setup PR 9733 w/ Mode=comment & ForceRetryFailed) = (%s, %q), want (%s, %q)", res, mode, SubmitDuplicate, config.AutoReviewModeShadow)
+		}
+
+		// 5. Release both sibling resolvers: Worker 2 must abort immediately after RepoDirResolver
+		// without running git diff or static analysis, and Worker 3's setup error must fall back
+		// to deferring PR 9733 with its original "shadow" mode + merged ForceRetryFailed flag.
+		close(releaseResolver2)
+		close(releaseResolver3)
+
+		dl = time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			inFlightLeft := len(mgr.inFlightRetries)
+			mgr.mu.Unlock()
+			if inFlightLeft == 0 {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("timed out waiting for winding-down permits to settle; inFlight=%d", inFlightLeft)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := staticCalls.Load(); got != 1 {
+			t.Fatalf("expected early quota abort after RepoDirResolver to skip static analysis (want 1 total call, got %d)", got)
+		}
+		if got := runnerCalls.Load(); got != 1 {
+			t.Fatalf("expected 0 additional runner calls during wind-down, got %d", got)
+		}
+		for _, c := range fx.Cands {
+			if res, mode := mgr.TrySubmit(c); res != SubmitDuplicate || mode != config.AutoReviewModeShadow {
+				t.Fatalf("expected settled deferred PR %d to report (SubmitDuplicate, %q), got (%s, %q)", c.PRNumber, config.AutoReviewModeShadow, res, mode)
+			}
+		}
+
+		// 6. Recover quota and verify all 3 PRs complete with 0 duplicate executions.
+		quotaHealthy.Store(true)
+		clock.Advance(DefaultProviderQuotaCooldown)
+		mgr.WakeQuotaWaiters()
+
+		dl = time.Now().Add(10 * time.Second)
+		for {
+			doneCount := 0
+			for _, c := range fx.Cands {
+				if rec, ok, _ := st.Get(ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)); ok && rec.Status == StatusShadow {
+					doneCount++
+				}
+			}
+			if doneCount == len(fx.Cands) {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("timed out waiting for all 3 PRs to complete after recovery; done=%d/3 calls=%d", doneCount, runnerCalls.Load())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		completionsMu.Lock()
+		defer completionsMu.Unlock()
+		for _, c := range fx.Cands {
+			if got := completionsByPR[c.PRNumber]; got != 1 {
+				t.Fatalf("PR %d completed %d times after recovery, want 1 (0 duplicates)", c.PRNumber, got)
+			}
+			rec, ok, gErr := st.Get(ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA))
+			if gErr != nil || !ok || rec.Status != StatusShadow || rec.Mode != config.AutoReviewModeShadow {
+				t.Fatalf("PR %d record = (%+v, ok=%v, err=%v), want status=%q mode=%q", c.PRNumber, rec, ok, gErr, StatusShadow, config.AutoReviewModeShadow)
+			}
+		}
+		if got := runnerCalls.Load(); got != 4 {
+			t.Fatalf("expected 4 total runner calls (1 trip + 3 completions, 0 duplicates), got %d", got)
+		}
+		mgr.mu.Lock()
+		leakedForceAfterRecovery := len(mgr.inQueuedForce)
+		mgr.mu.Unlock()
+		if leakedForceAfterRecovery != 0 {
+			t.Fatalf("expected len(inQueuedForce)=0 after recovery, got %d", leakedForceAfterRecovery)
+		}
+
+		// 7. Verify ResetQuotaCircuitBreaker() before enterRunnerUnderQuotaGate after a
+		// ForceRetryFailed: true dedup does NOT leave stale m.inQueuedForce[recID] == true.
+		fxReset := m8NewMultiPRGitFixture(t, 9741, 9742)
+		fxReset.Cands[1].Repo = "tree-db/demo-hold"
+		var (
+			resetHoldCalls    atomic.Int32
+			resetOnce         sync.Once
+			resetQuotaHealthy atomic.Bool
+			resetInResolver   = make(chan struct{})
+			releaseResetSetup = make(chan struct{})
+		)
+		resetMgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Allowlist:      []string{"tree-db/demo", "tree-db/demo-hold"},
+				Mode:           config.AutoReviewModeShadow,
+				MaxConcurrency: 2,
+			},
+			NowFn: clock.Now,
+			RepoDirResolver: func(ctx context.Context, repo string) (string, error) {
+				if repo == "tree-db/demo-hold" && resetHoldCalls.Add(1) == 1 {
+					resetOnce.Do(func() { close(resetInResolver) })
+					select {
+					case <-releaseResetSetup:
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				}
+				return fxReset.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+				if req.PRNumber == 9741 && !resetQuotaHealthy.Load() {
+					return ReviewOutput{}, errors.New("Codex error: The usage limit has been reached")
+				}
+				return ReviewOutput{Summary: "clean after mid-setup reset"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager (resetMgr): %v", err)
+		}
+		resetCtx, resetCancel := context.WithCancel(context.Background())
+		defer resetCancel()
+		resetMgr.Start(resetCtx)
+		defer resetMgr.Close()
+
+		// Submit PR 9742 FIRST and wait until it holds inside RepoDirResolver,
+		// then submit PR 9741 to trip the quota circuit breaker deterministically.
+		if !resetMgr.Submit(fxReset.Cands[1]) {
+			t.Fatal("submit PR 9742 failed")
+		}
+		select {
+		case <-resetInResolver:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for PR 9742 worker to enter RepoDirResolver")
+		}
+		if !resetMgr.Submit(fxReset.Cands[0]) {
+			t.Fatal("submit PR 9741 failed")
+		}
+		dl = time.Now().Add(5 * time.Second)
+		for !resetMgr.StatusSnapshot().QuotaPaused {
+			if time.Now().After(dl) {
+				t.Fatal("timed out waiting for resetMgr QuotaPaused=true")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Deduplicate ForceRetryFailed: true while PR 9742 is held mid-setup, then clear
+		// quota BEFORE releasing RepoDirResolver so PR 9742 enters Runner.Review normally.
+		forceResetCand := fxReset.Cands[1]
+		forceResetCand.ForceRetryFailed = true
+		if res, mode := resetMgr.TrySubmit(forceResetCand); res != SubmitDuplicate || mode != config.AutoReviewModeShadow {
+			t.Fatalf("TrySubmit(forceResetCand) = (%s, %q), want (%s, %q)", res, mode, SubmitDuplicate, config.AutoReviewModeShadow)
+		}
+		resetQuotaHealthy.Store(true)
+		resetMgr.ResetQuotaCircuitBreaker()
+		close(releaseResetSetup)
+
+		recID9742 := ReviewRecordID(fxReset.Cands[1].Repo, fxReset.Cands[1].PRNumber, fxReset.Cands[1].HeadSHA)
+		dl = time.Now().Add(5 * time.Second)
+		for {
+			rec, ok, _ := st.Get(recID9742)
+			resetMgr.mu.Lock()
+			inFlight9742 := resetMgr.inFlightRetries[recID9742]
+			resetMgr.mu.Unlock()
+			if ok && rec.Status == StatusShadow && inFlight9742 == 0 {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("timed out waiting for PR 9742 to finish after mid-setup ResetQuotaCircuitBreaker")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		resetMgr.mu.Lock()
+		leakedForce := len(resetMgr.inQueuedForce)
+		resetMgr.mu.Unlock()
+		if leakedForce != 0 {
+			t.Fatalf("expected len(resetMgr.inQueuedForce)=0 after mid-setup ResetQuotaCircuitBreaker completion, got %d", leakedForce)
 		}
 	})
 }
