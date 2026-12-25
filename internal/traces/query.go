@@ -1606,7 +1606,7 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnceLocked(ctx context.Context, f
 	if err := addEqIdx("model", f.model); err != nil {
 		return 0, 0, false, err
 	}
-	if f.scope != nil && f.scope.tenantID != "" {
+	if s.opts.EnableEngineRLS && f.scope != nil && f.scope.tenantID != "" {
 		if err := addEqIdx("tenant_id", f.scope.tenantID); err != nil {
 			return 0, 0, false, err
 		}

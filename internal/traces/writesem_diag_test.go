@@ -60,14 +60,14 @@ func TestTraceStore_LockWriteTimeoutReportsHolderAndPhase(t *testing.T) {
 	}
 }
 
-func TestTraceStore_EncryptedBM25Sets8MiBFlushThreshold(t *testing.T) {
+func TestTraceStore_EncryptedBM25Sets64MiBFlushThreshold(t *testing.T) {
 	cipher := &countingStallCipher{}
 	tdbOpts := buildTraceStoreTreeDBOptions(treedb.ProfileNoWALFast, filepath.Join(t.TempDir(), "db"), TraceStoreOptions{
 		EnableBM25:    true,
 		PayloadCipher: cipher,
 	})
-	if tdbOpts.FlushThreshold != 8<<20 {
-		t.Fatalf("FlushThreshold = %d, want %d", tdbOpts.FlushThreshold, 8<<20)
+	if tdbOpts.FlushThreshold != 64<<20 {
+		t.Fatalf("FlushThreshold = %d, want %d", tdbOpts.FlushThreshold, 64<<20)
 	}
 }
 

@@ -12,9 +12,9 @@ const (
 	// DefaultIngestQueueCapacity is the default bounded span queue capacity.
 	DefaultIngestQueueCapacity = 4096
 	// DefaultIngestBatchSize is the default max spans flushed per TraceStore.WriteSpans call.
-	DefaultIngestBatchSize = 256
+	DefaultIngestBatchSize = 512
 	// DefaultIngestFlushInterval is the default max time buffered spans wait before flushing.
-	DefaultIngestFlushInterval = 250 * time.Millisecond
+	DefaultIngestFlushInterval = 1 * time.Second
 	// DefaultIngestMaxRetries is the default number of retries after an initial
 	// flush failure caused by transient context.DeadlineExceeded.
 	DefaultIngestMaxRetries = 3

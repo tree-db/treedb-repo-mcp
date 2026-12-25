@@ -461,7 +461,22 @@ func TestRollups_AdaptiveSelectivityRouterAndColumnPartCompaction(t *testing.T) 
 		t.Fatalf("SyncDurable: %v", err)
 	}
 
-	// Selective tenant (10 spans <= 512) on a 30d window must route to row_scan automatically.
+	// Selective indexed filter (agent-small: 10 spans <= 512) on a 30d window must route to row_scan automatically.
+	smallAgentRes, err := ts.ComputeRollups(ctx, RollupQuery{
+		Window:  30 * 24 * time.Hour,
+		AgentID: "agent-small",
+	})
+	if err != nil {
+		t.Fatalf("ComputeRollups(agent-small): %v", err)
+	}
+	if smallAgentRes.TotalSpans != 10 {
+		t.Fatalf("agent-small TotalSpans=%d, want 10", smallAgentRes.TotalSpans)
+	}
+	if smallAgentRes.ColumnarAggUsed || smallAgentRes.ExecutionPath != ExecutionPathRowScan {
+		t.Fatalf("agent-small expected adaptive row_scan, got columnar=%v path=%q", smallAgentRes.ColumnarAggUsed, smallAgentRes.ExecutionPath)
+	}
+
+	// Non-RLS store drops the tenant_id B+Tree index, so tenant-scoped rollups route to typed_column_part.
 	smallRes, err := ts.ComputeRollups(ctx, RollupQuery{
 		Window: 30 * 24 * time.Hour,
 		Scope:  &SecurityContext{TenantID: "tenant-small"},
@@ -472,8 +487,8 @@ func TestRollups_AdaptiveSelectivityRouterAndColumnPartCompaction(t *testing.T) 
 	if smallRes.TotalSpans != 10 {
 		t.Fatalf("tenant-small TotalSpans=%d, want 10", smallRes.TotalSpans)
 	}
-	if smallRes.ColumnarAggUsed || smallRes.ExecutionPath != ExecutionPathRowScan {
-		t.Fatalf("tenant-small expected adaptive row_scan, got columnar=%v path=%q", smallRes.ColumnarAggUsed, smallRes.ExecutionPath)
+	if !smallRes.ColumnarAggUsed {
+		t.Fatalf("non-RLS tenant-small expected typed_column_part, got path=%q", smallRes.ExecutionPath)
 	}
 
 	// Broad tenant (600 spans > 512) on a 30d window must route to typed_column_part automatically.

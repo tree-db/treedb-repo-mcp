@@ -1613,7 +1613,7 @@ func (s *TraceStore) CompactColumnParts(ctx context.Context) (collections.Column
 			s.unlockWrite()
 			return stats, nil
 		}
-		err := s.syncDurable()
+		err := s.checkpointDurableContext(ctx)
 		if err == nil {
 			stats, err = col.ColumnStoreCompact(rlsCtx, collections.ColumnStoreCompactOptions{
 				MergeInsertOnlyParts: true,
@@ -1678,7 +1678,7 @@ func (s *TraceStore) MaintainTextIndexes(ctx context.Context) (collections.TextI
 		if err := s.lockWriteOp(ctx, "MaintainTextIndexes"); err != nil {
 			return stats, err
 		}
-		err := s.syncDurable()
+		err := s.checkpointDurableContext(ctx)
 		if err == nil {
 			stats, err = s.manager.MaintainTextIndexes(rlsCtx, opts)
 		}
@@ -1768,7 +1768,7 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 			return stats, err
 		}
 
-		syncErr := s.syncDurable()
+		syncErr := s.checkpointDurableContext(ctx)
 		var plan collections.CompactStorageStats
 		var planErr error
 		if syncErr == nil {
