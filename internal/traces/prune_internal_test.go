@@ -1591,3 +1591,98 @@ func TestTraceStore_PrunePersistedWatermarkAcrossReopenAndRewind(t *testing.T) {
 		t.Fatalf("Prune(5) deleted=%d stripped=%d, want deleted=1 stripped=1", pr5.DeletedSpans, pr5.StrippedPayloads)
 	}
 }
+
+func TestTraceStore_PruneStripBackgroundPacingUsesSmallerChunkLimit(t *testing.T) {
+	prevBudget := pruneStripPrepBudget
+	pruneStripPrepBudget = 30 * time.Second
+	defer func() { pruneStripPrepBudget = prevBudget }()
+
+	runCase := func(t *testing.T, name string, rls bool, paced bool, total int, wantCursors []int) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "traces-db")
+			ts, err := OpenTraceStore(dir, TraceStoreOptions{
+				RawPayloadTTL:   14 * 24 * time.Hour,
+				MetadataTTL:     90 * 24 * time.Hour,
+				EnableEngineRLS: rls,
+			})
+			if err != nil {
+				t.Fatalf("OpenTraceStore: %v", err)
+			}
+			defer ts.Close()
+
+			ctx := context.Background()
+			now := time.Now().UTC()
+			oldTs := now.Add(-20 * 24 * time.Hour).UnixNano()
+			batch := make([]SpanRecord, total)
+			for i := range batch {
+				batch[i] = SpanRecord{
+					TraceID:    fmt.Sprintf("pace-tr-%03d", i),
+					SpanID:     fmt.Sprintf("pace-sp-%03d", i),
+					TenantID:   "tenant-a",
+					StartNs:    oldTs + int64(i),
+					InputText:  fmt.Sprintf("old input %d", i),
+					OutputText: fmt.Sprintf("old output %d", i),
+				}
+			}
+			if _, err := ts.WriteSpans(ctx, batch); err != nil {
+				t.Fatalf("WriteSpans: %v", err)
+			}
+
+			var stripCursors []int
+			var mu sync.Mutex
+			ts.pruneAfterChunkHook = func(phase string, cursor int) {
+				if phase != "strip" {
+					return
+				}
+				mu.Lock()
+				stripCursors = append(stripCursors, cursor)
+				mu.Unlock()
+			}
+
+			pruneCtx := ctx
+			if paced {
+				pruneCtx = WithPruneBackgroundPacing(ctx, time.Millisecond)
+			}
+			pr, err := ts.Prune(pruneCtx, now)
+			if err != nil {
+				t.Fatalf("Prune: %v", err)
+			}
+			if pr.StrippedPayloads != total {
+				t.Fatalf("StrippedPayloads = %d, want %d", pr.StrippedPayloads, total)
+			}
+			mu.Lock()
+			gotCursors := append([]int(nil), stripCursors...)
+			mu.Unlock()
+			if len(gotCursors) != len(wantCursors) {
+				t.Fatalf("strip chunks = %v, want %v", gotCursors, wantCursors)
+			}
+			for i := range wantCursors {
+				if gotCursors[i] != wantCursors[i] {
+					t.Fatalf("strip chunks = %v, want %v", gotCursors, wantCursors)
+				}
+			}
+		})
+	}
+
+	const pacedTotal = pruneStripBackgroundUpdateChunk*2 + 5 // 69 spans -> chunks [32, 64, 69]
+	const unpacedTotal = pruneStripUpdateChunk + 4           // 132 spans -> chunks [128, 132]
+	runCase(t, "paced_non_rls_uses_32", false, true, pacedTotal, []int{
+		pruneStripBackgroundUpdateChunk,
+		pruneStripBackgroundUpdateChunk * 2,
+		pacedTotal,
+	})
+	runCase(t, "paced_rls_uses_32", true, true, pacedTotal, []int{
+		pruneStripBackgroundUpdateChunk,
+		pruneStripBackgroundUpdateChunk * 2,
+		pacedTotal,
+	})
+	runCase(t, "unpaced_non_rls_retains_128", false, false, unpacedTotal, []int{
+		pruneStripUpdateChunk,
+		unpacedTotal,
+	})
+	runCase(t, "unpaced_rls_retains_128", true, false, unpacedTotal, []int{
+		pruneStripRLSUpdateChunk,
+		unpacedTotal,
+	})
+}

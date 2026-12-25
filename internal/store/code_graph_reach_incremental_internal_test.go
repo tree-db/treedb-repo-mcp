@@ -460,9 +460,9 @@ func TestNativeCodeGraph_IncrementalReachSafetyAndBudgets(t *testing.T) {
 			t.Fatalf("MarkNativeCodeGraphReady: %v", err)
 		}
 
-		// Modify the file by adding just 1 new callee while keeping all 296 existing
+		// Modify the file by adding just 1 new callee while keeping all existing
 		// callees byte-identical. Diff-only dirty tracking must mark only the 1 new
-		// callee dirty and complete incrementally instead of overflowing 256 seeds.
+		// callee dirty and complete incrementally instead of overflowing reachIncrementalMaxSeeds.
 		updated := append(append([]NativeCodeGraphEdge(nil), edges...), NativeCodeGraphEdge{
 			CallerName: "BigFileFn", CallerLower: "bigfilefn", CallerQualifiedName: "BigFileFn", CallerKind: "func",
 			CalleeName: "BrandNewCallee", CalleeLower: "brandnewcallee", CalleeQualifiedName: "BrandNewCallee",
@@ -559,6 +559,73 @@ func TestNativeCodeGraph_IncrementalReachSafetyAndBudgets(t *testing.T) {
 		}
 	})
 
+	t.Run("incremental_above_256_changed_seeds", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:base.go": {{
+				CallerName: "BaseCaller", CallerLower: "basecaller", CallerQualifiedName: "BaseCaller", CallerKind: "func",
+				CalleeName: "BaseLeaf", CalleeLower: "baseleaf", CalleeQualifiedName: "BaseLeaf",
+				Lang: "go", Path: "base.go", ParentID: "file:base.go", Line: 1,
+			}},
+		}, nil, nil); err != nil {
+			t.Fatalf("seed base.go: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReady(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+		}
+
+		// Modify 300 distinct callees (>256 previous budget, <=2048 current budget):
+		// must remain incremental with zero fallback.
+		const changedSeeds = 300
+		changedEdges := make([]NativeCodeGraphEdge, 0, changedSeeds)
+		for i := 0; i < changedSeeds; i++ {
+			callee := fmt.Sprintf("PRCallee%04d", i)
+			changedEdges = append(changedEdges, NativeCodeGraphEdge{
+				CallerName: "PRCaller", CallerLower: "prcaller", CallerQualifiedName: "PRCaller", CallerKind: "func",
+				CalleeName: callee, CalleeLower: strings.ToLower(callee), CalleeQualifiedName: callee,
+				Lang: "go", Path: "pr.go", ParentID: "file:pr.go", Line: i + 1,
+			})
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:pr.go": changedEdges,
+		}, nil, nil); err != nil {
+			t.Fatalf("add pr.go: %v", err)
+		}
+		stats, err := st.RebuildCodeGraphReachIndex()
+		if err != nil {
+			t.Fatalf("rebuild: %v", err)
+		}
+		if !stats.Incremental || stats.FallbackReason != "" {
+			t.Fatalf("expected Incremental=true FallbackReason=\"\" for %d changed seeds, got %+v", changedSeeds, stats)
+		}
+		if stats.SymbolsIndexed != changedSeeds {
+			t.Fatalf("expected SymbolsIndexed=%d, got %+v", changedSeeds, stats)
+		}
+		view, err := st.AcquireNativeGraphSnapshot()
+		if err != nil {
+			t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+		}
+		recFirst, okFirst, errFirst := view.GetCodeGraphReach("prcallee0000")
+		recLast, okLast, errLast := view.GetCodeGraphReach("prcallee0299")
+		_ = view.Close()
+		if errFirst != nil || !okFirst || len(recFirst.D1) != 1 || recFirst.D1[0].CallerName != "PRCaller" {
+			t.Fatalf("expected prcallee0000 D1=[PRCaller], got ok=%v err=%v rec=%+v", okFirst, errFirst, recFirst)
+		}
+		if errLast != nil || !okLast || len(recLast.D1) != 1 || recLast.D1[0].CallerName != "PRCaller" {
+			t.Fatalf("expected prcallee0299 D1=[PRCaller], got ok=%v err=%v rec=%+v", okLast, errLast, recLast)
+		}
+	})
+
 	t.Run("seeds_overflow_preserves_fallback_reason", func(t *testing.T) {
 		cfg, err := config.DefaultConfig(t.TempDir())
 		if err != nil {
@@ -620,9 +687,9 @@ func TestNativeCodeGraph_IncrementalReachSafetyAndBudgets(t *testing.T) {
 		}
 		defer func() { _ = st.Close() }()
 
-		// Seed 300 distinct callees (>256 budget), each with 2 call sites from
-		// different callers so an unstable reverse-group sort would scramble
-		// intra-group order and falsely dirty unchanged callees.
+		// Seed 300 distinct callees, each with 2 call sites from different callers
+		// so an unstable reverse-group sort would scramble intra-group order and
+		// falsely dirty unchanged callees (verified via SymbolsIndexed == 1).
 		baseEdges := make([]NativeCodeGraphEdge, 0, 600)
 		for i := 0; i < 300; i++ {
 			callee := fmt.Sprintf("MultiCallee%03d", i)
@@ -661,8 +728,8 @@ func TestNativeCodeGraph_IncrementalReachSafetyAndBudgets(t *testing.T) {
 		if err != nil {
 			t.Fatalf("rebuild: %v", err)
 		}
-		if !stats.Incremental || stats.FallbackReason != "" {
-			t.Fatalf("expected Incremental=true without dirtying unchanged multi-edge groups, got %+v", stats)
+		if !stats.Incremental || stats.FallbackReason != "" || stats.SymbolsIndexed != 1 {
+			t.Fatalf("expected Incremental=true SymbolsIndexed=1 without dirtying unchanged multi-edge groups, got %+v", stats)
 		}
 	})
 }

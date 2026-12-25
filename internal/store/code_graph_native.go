@@ -43,8 +43,8 @@ const (
 	reachEdgeCacheMaxBytes        = 32 << 20
 	reachEdgeCacheMaxEntries      = 16384
 	reachEdgeCacheMaxEdgesPerPart = 2048
-	reachIncrementalMaxSeeds      = 256
-	reachIncrementalMaxAffected   = 2048
+	reachIncrementalMaxSeeds      = 2048
+	reachIncrementalMaxAffected   = 8192
 )
 
 // reachNoOpCheckMaxItems, reachIncrementalMaxStagedBytes, and

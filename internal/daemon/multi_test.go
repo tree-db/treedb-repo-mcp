@@ -521,6 +521,10 @@ func TestMultiDaemon_MaintainTraceStoreAndGlobalMemory(t *testing.T) {
 	}
 
 	// Prune pass runs only app-level TTL Prune without daemon-side compaction.
+	if tracePruneBackgroundBudget != 15*time.Second || tracePruneBackgroundChunkDelay != 100*time.Millisecond {
+		t.Fatalf("background trace prune pacing = (budget=%s, delay=%s), want (15s, 100ms)",
+			tracePruneBackgroundBudget, tracePruneBackgroundChunkDelay)
+	}
 	md.maintainTraceStore(ctx, now, true)
 	logMu.Lock()
 	pruneLogs := strings.Join(logs, "\n")
