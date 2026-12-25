@@ -1298,8 +1298,8 @@ func TestTraceStore_InspectStorageHygiene_MetadataOnlyOnLargeDB(t *testing.T) {
 	if smallSnap.CompactPlanError != "" || !smallSnap.HasCompactPlan {
 		t.Fatalf("small TraceStore.InspectStorageHygiene failed: %+v", smallSnap)
 	}
-	if smallSnap.CompactPlanMetadataFastPath {
-		t.Fatalf("expected small traces-db (< 64 MiB) to use exact plan, got MetadataFastPath=true: %+v", smallSnap)
+	if !smallSnap.CompactPlanMetadataFastPath {
+		t.Fatalf("expected small traces-db (< 64 MiB) to use MetadataFastPath, got %+v", smallSnap)
 	}
 
 	// Sparse-pad dbDir to >= 64 MiB so InspectStorageHygiene takes TreeDB's O(1)

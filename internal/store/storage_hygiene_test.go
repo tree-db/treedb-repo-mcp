@@ -13,14 +13,14 @@ import (
 
 func TestCompactStoragePlanOptionsForHygiene(t *testing.T) {
 	cases := []struct {
-		name      string
-		bytes     int64
-		wantLarge bool
+		name  string
+		bytes int64
 	}{
-		{name: "zero", bytes: 0, wantLarge: false},
-		{name: "below_threshold", bytes: HygieneMetadataOnlyThresholdBytes - 1, wantLarge: false},
-		{name: "at_threshold", bytes: HygieneMetadataOnlyThresholdBytes, wantLarge: true},
-		{name: "multi_gib", bytes: 8 << 30, wantLarge: true},
+		{name: "zero", bytes: 0},
+		{name: "small_10mib", bytes: 10 << 20},
+		{name: "below_threshold", bytes: HygieneMetadataOnlyThresholdBytes - 1},
+		{name: "at_threshold", bytes: HygieneMetadataOnlyThresholdBytes},
+		{name: "multi_gib", bytes: 8 << 30},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -28,11 +28,11 @@ func TestCompactStoragePlanOptionsForHygiene(t *testing.T) {
 			if opts.Mode != backenddb.CompactStorageExhaustive {
 				t.Fatalf("Mode = %v, want CompactStorageExhaustive", opts.Mode)
 			}
-			if opts.AllowStaleAuditSnapshot != tc.wantLarge {
-				t.Fatalf("AllowStaleAuditSnapshot = %v, want %v", opts.AllowStaleAuditSnapshot, tc.wantLarge)
+			if !opts.AllowStaleAuditSnapshot {
+				t.Fatalf("AllowStaleAuditSnapshot = false, want true")
 			}
-			if opts.MetadataOnly != tc.wantLarge {
-				t.Fatalf("MetadataOnly = %v, want %v", opts.MetadataOnly, tc.wantLarge)
+			if !opts.MetadataOnly {
+				t.Fatalf("MetadataOnly = false, want true")
 			}
 		})
 	}
@@ -50,18 +50,18 @@ func TestStore_InspectStorageHygiene_MetadataOnlyOnLargeDB(t *testing.T) {
 	}
 	defer st.Close()
 
-	// Small DB (< 64 MiB) uses exact full plan.
+	// Small DB (< 64 MiB) also uses TreeDB's O(1) MetadataOnly fast path.
 	smallSnap := st.InspectStorageHygiene(ctx)
 	if smallSnap.CompactPlanError != "" || !smallSnap.HasCompactPlan {
 		t.Fatalf("small InspectStorageHygiene failed: %+v", smallSnap)
 	}
-	if smallSnap.CompactPlanMetadataFastPath {
-		t.Fatalf("expected small DB (< 64 MiB) to use exact plan, got MetadataFastPath=true: %+v", smallSnap)
+	if !smallSnap.CompactPlanMetadataFastPath {
+		t.Fatalf("expected small DB (< 64 MiB) to use MetadataFastPath, got %+v", smallSnap)
 	}
 
-	// Sparse-pad dbDir to >= 64 MiB (0 disk blocks) so InspectStorageHygiene
-	// crosses HygieneMetadataOnlyThresholdBytes and exercises TreeDB's O(1)
-	// MetadataOnly fast path.
+	// Sparse-pad dbDir to >= 64 MiB (0 disk blocks) and invalidate the memoized
+	// hygiene snapshot so InspectStorageHygiene re-scans >= 64 MiB even within
+	// the same coarse filesystem mtime tick.
 	padPath := filepath.Join(smallSnap.DBDir, ".test_hygiene_size_pad")
 	f, err := os.Create(padPath)
 	if err != nil {
@@ -75,6 +75,7 @@ func TestStore_InspectStorageHygiene_MetadataOnlyOnLargeDB(t *testing.T) {
 		t.Fatalf("close sparse pad file: %v", err)
 	}
 	t.Cleanup(func() { _ = os.Remove(padPath) })
+	st.InvalidateStorageHygieneCache()
 
 	largeSnap := st.InspectStorageHygiene(ctx)
 	if largeSnap.TotalBytes < HygieneMetadataOnlyThresholdBytes {

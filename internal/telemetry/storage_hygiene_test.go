@@ -682,8 +682,8 @@ func TestControlStore_InspectStorageHygiene_MetadataOnlyOnLargeDB(t *testing.T) 
 	if !smallRep.HasCompactPlan || len(smallRep.Errors) != 0 {
 		t.Fatalf("small ControlStore.InspectStorageHygiene failed: %+v", smallRep)
 	}
-	if smallRep.CompactPlanMetadataFastPath {
-		t.Fatalf("expected small control-db (< 64 MiB) to use exact plan, got MetadataFastPath=true: %+v", smallRep)
+	if !smallRep.CompactPlanMetadataFastPath {
+		t.Fatalf("expected small control-db (< 64 MiB) to use MetadataFastPath, got %+v", smallRep)
 	}
 
 	padPath := filepath.Join(smallRep.DBDir, ".test_hygiene_size_pad")

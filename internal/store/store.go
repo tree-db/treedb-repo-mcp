@@ -9,10 +9,12 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -199,6 +201,13 @@ type Store struct {
 	repoVectorHealthy    atomic.Pointer[repoVectorPolicyStamp]
 	hygieneStampMu       sync.RWMutex
 	colHygieneHealthy    map[*collections.Collection]colHygieneStamp
+	hygieneMemoMu        sync.Mutex
+	hygieneMemo          *storageHygieneMemoEntry
+	hygieneMemoGen       atomic.Uint64
+	hygieneMemoMaxAgeNs  atomic.Int64
+	hygieneCacheHits     atomic.Uint64
+	hygieneFullScans     atomic.Uint64
+	hygieneGCDryRuns     atomic.Uint64
 
 	RepoChunks    *collections.Collection
 	RepoSymbols   *collections.Collection
@@ -932,6 +941,7 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.InvalidateStorageHygieneCache()
 
 	var errs []error
 	if s.manager != nil {
@@ -970,6 +980,10 @@ func (s *Store) Close() error {
 // without forcing a full FlushAll + checkpoint), while under ProfileNoWALFast
 // it flushes all collections and runs a TreeDB backend Checkpoint.
 func (s *Store) SyncDurable() error {
+	if s == nil {
+		return nil
+	}
+	defer s.InvalidateStorageHygieneCache()
 	if s.readOnly {
 		return nil
 	}
@@ -1067,6 +1081,7 @@ func (s *Store) settleRetiringLeafGenerations(ctx context.Context, storage *back
 // fragmented typed-storage parts, and vacuuming index.db slack) without
 // running text-v2 logical rewrites.
 func (s *Store) CompactStorage(ctx context.Context) error {
+	defer s.InvalidateStorageHygieneCache()
 	if s.readOnly {
 		return errors.New("store: cannot compact read-only store")
 	}
@@ -1085,6 +1100,7 @@ func (s *Store) CompactStorage(ctx context.Context) error {
 // compaction (including typed-storage coalescing and index.db online vacuum),
 // and delta-gated vector index maintenance.
 func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collections.TextIndexMaintenanceManagerStats, error) {
+	defer s.InvalidateStorageHygieneCache()
 	if s.readOnly {
 		return collections.TextIndexMaintenanceManagerStats{}, errors.New("store: cannot maintain read-only store")
 	}
@@ -1146,6 +1162,7 @@ func (s *Store) Checkpoint() error {
 	if s == nil {
 		return errors.New("store: cannot checkpoint nil store")
 	}
+	defer s.InvalidateStorageHygieneCache()
 	s.closeMu.RLock()
 	defer s.closeMu.RUnlock()
 	if s.closed {
@@ -2526,6 +2543,7 @@ func (s *Store) MaintainColumnHygieneIfNeeded(ctx context.Context) (bool, error)
 }
 
 func (s *Store) compactCollectionColumnStoreLocked(ctx context.Context, col *collections.Collection, opts collections.ColumnStoreCompactOptions) (collections.ColumnStoreCompactStats, error) {
+	defer s.InvalidateStorageHygieneCache()
 	const maxAttempts = 6
 	var (
 		stats collections.ColumnStoreCompactStats
@@ -2581,6 +2599,7 @@ func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force boo
 }
 
 func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), allowPendingExplicit bool, isolateColErrors bool, cols ...*collections.Collection) (bool, error) {
+	defer s.InvalidateStorageHygieneCache()
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -3627,6 +3646,7 @@ func waitColumnAssetGCRetryBackoff(ctx context.Context, attempt int) error {
 }
 
 func (s *Store) gcColumnAssetsWithRetry(ctx context.Context, col *collections.Collection) (collections.ColumnAssetGCStats, colHygieneProbeSnapshot, error) {
+	defer s.InvalidateStorageHygieneCache()
 	var (
 		lastStats              collections.ColumnAssetGCStats
 		lastSnap               colHygieneProbeSnapshot
@@ -4379,7 +4399,13 @@ func ExtractBGCompactStats(backend *backenddb.DB) map[string]string {
 	if backend == nil {
 		return nil
 	}
-	stats := backend.Stats()
+	return extractBGCompactStatsFromMap(backend.Stats())
+}
+
+func extractBGCompactStatsFromMap(stats map[string]string) map[string]string {
+	if len(stats) == 0 {
+		return nil
+	}
 	if _, ok := stats["treedb.bg_storage_compact.enabled"]; !ok {
 		return nil
 	}
@@ -4393,32 +4419,675 @@ func ExtractBGCompactStats(backend *backenddb.DB) map[string]string {
 	return out
 }
 
-// HygieneMetadataOnlyThresholdBytes is the on-disk DB size threshold at or
-// above which InspectStorageHygiene uses TreeDB's O(1) metadata-only
-// CompactStoragePlan fast path (matching TreeDB's
-// compactStorageAutoMetadataFastPathMinTotalBytes = 64 MiB).
+// HygieneMetadataOnlyThresholdBytes is retained for callers and tests that
+// reference the legacy 64 MiB fast-path constant; InspectStorageHygiene now
+// uses TreeDB's O(1) metadata-only CompactStoragePlan across all DB sizes.
 const HygieneMetadataOnlyThresholdBytes int64 = 64 << 20
+
+// DefaultStorageHygieneCacheMaxAge bounds how long InspectStorageHygiene
+// reuses a memoized clean hygiene snapshot on an unchanged idle Store.
+const DefaultStorageHygieneCacheMaxAge = 10 * time.Minute
+
+// StorageHygieneCacheStats reports InspectStorageHygiene memoization counters.
+type StorageHygieneCacheStats struct {
+	Hits                uint64
+	FullScans           uint64
+	ColumnAssetGCDryRun uint64
+}
+
+type storageHygieneDirStat struct {
+	exists      bool
+	size        int64
+	modUnixNano int64
+}
+
+type storageHygieneColState struct {
+	manifestGen        uint64
+	recoveryGen        uint64
+	recoveryAppliedLSN uint64
+	mutationParts      uint64
+	colSchemaHash      uint64
+	vectorIndexCount   int
+	vectorSchemaDigest uint64
+	dirs               [8]storageHygieneDirStat
+}
+
+type storageHygieneMemoKey struct {
+	commitSeq                      uint64
+	rootPageID                     uint64
+	systemRootPageID               uint64
+	appliedCommandLSN              uint64
+	leafGenerationStateVersion     uint64
+	commandWALNextLSN              uint64
+	commandWALActiveBytes          int64
+	commandWALDurableLSN           string
+	commandWALRemovedBytesTotal    string
+	commandWALRemovedSegmentsTotal string
+	activePins                     string
+	minPinnedSeq                   string
+	minPinnedSnapshotCommitSeq     string
+	oldestRecoverableCommitSeq     string
+	bgCompactRuns                  string
+	bgCompactCompactions           string
+	mgrDomains                     int
+	mgrPendingDocuments            int
+	mgrPendingBytes                int64
+	mgrPendingRootRuns             int
+	mgrPendingIndexedFlushUnits    int
+	mgrOverlayMutableDocuments     int
+	mgrIndexedStageBatches         uint64
+	mgrPrimaryOnlyUpdateCalls      uint64
+	mgrPrimaryOnlyBufferedCalls    uint64
+	mgrUpdateBatchCalls            uint64
+	mgrUpdateBatchBufferedBatches  uint64
+	leafPackUnsupported            bool
+	nestedMainDB                   bool
+	dataDir                        storageHygieneDirStat
+	dbDir                          storageHygieneDirStat
+	storageRootDir                 storageHygieneDirStat
+	indexDB                        storageHygieneDirStat
+	dictDBDir                      storageHygieneDirStat
+	dictIndexDB                    storageHygieneDirStat
+	walDir                         storageHygieneDirStat
+	commandWALDir                  storageHygieneDirStat
+	leafVlogDir                    storageHygieneDirStat
+	valueVlogDir                   storageHygieneDirStat
+	columnAssetsDir                storageHygieneDirStat
+	cols                           [4]storageHygieneColState
+}
+
+type storageHygieneMemoEntry struct {
+	gen        uint64
+	key        storageHygieneMemoKey
+	capturedAt time.Time
+	snap       StorageHygieneSnapshot
+}
+
+func fnvMixUint64(h, v uint64) uint64 {
+	const prime64 = 1099511628211
+	for shift := 0; shift < 64; shift += 8 {
+		h ^= (v >> shift) & 0xff
+		h *= prime64
+	}
+	return h
+}
+
+func fnvMixString(h uint64, s string) uint64 {
+	const prime64 = 1099511628211
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return fnvMixUint64(h, uint64(len(s)))
+}
+
+func digestVectorIndexesMeta(defs []collections.VectorIndexDefinition) uint64 {
+	if len(defs) == 0 {
+		return 0
+	}
+	h := uint64(14695981039346656037)
+	for _, vi := range defs {
+		h = fnvMixString(h, vi.Name)
+		h = fnvMixString(h, vi.Field)
+		h = fnvMixString(h, string(vi.Strategy))
+		h = fnvMixString(h, string(vi.Representation))
+		h = fnvMixUint64(h, uint64(vi.Dimensions))
+		h = fnvMixUint64(h, vi.SchemaGeneration)
+		h = fnvMixUint64(h, uint64(vi.OnlineDeltaMaxVectors))
+		h = fnvMixUint64(h, uint64(len(vi.QuantizedIndexes)))
+		for _, qi := range vi.QuantizedIndexes {
+			h = fnvMixString(h, qi.Name)
+			h = fnvMixString(h, qi.Codec)
+			h = fnvMixUint64(h, uint64(qi.Version))
+		}
+	}
+	return h
+}
+
+func statStorageHygienePath(path string) (storageHygieneDirStat, bool) {
+	clean := filepath.Clean(strings.TrimSpace(path))
+	if clean == "" || clean == "." {
+		return storageHygieneDirStat{}, true
+	}
+	info, err := os.Stat(clean)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return storageHygieneDirStat{}, true
+		}
+		return storageHygieneDirStat{}, false
+	}
+	var sz int64
+	if !info.IsDir() {
+		sz = info.Size()
+	}
+	return storageHygieneDirStat{
+		exists:      true,
+		size:        sz,
+		modUnixNano: info.ModTime().UnixNano(),
+	}, true
+}
+
+func statColumnAssetNamespaceDirs(assetRootDir, colName string) ([8]storageHygieneDirStat, bool) {
+	var dirs [8]storageHygieneDirStat
+	colRoot := filepath.Join(assetRootDir, colName)
+	var ok bool
+	if dirs[0], ok = statStorageHygienePath(colRoot); !ok || !dirs[0].exists {
+		return dirs, ok
+	}
+	nsRoot := filepath.Join(colRoot, "column-assets")
+	if dirs[1], ok = statStorageHygienePath(nsRoot); !ok || !dirs[1].exists {
+		return dirs, ok
+	}
+	assetsDir := filepath.Join(nsRoot, "assets")
+	if dirs[2], ok = statStorageHygienePath(assetsDir); !ok {
+		return dirs, false
+	}
+	if dirs[2].exists {
+		if dirs[3], ok = statStorageHygienePath(filepath.Join(assetsDir, "segments")); !ok {
+			return dirs, false
+		}
+		if dirs[4], ok = statStorageHygienePath(filepath.Join(assetsDir, "indexes")); !ok {
+			return dirs, false
+		}
+	}
+	if dirs[5], ok = statStorageHygienePath(filepath.Join(nsRoot, "prepared")); !ok {
+		return dirs, false
+	}
+	if dirs[6], ok = statStorageHygienePath(filepath.Join(nsRoot, "quarantine")); !ok {
+		return dirs, false
+	}
+	if dirs[7], ok = statStorageHygienePath(filepath.Join(nsRoot, "tmp")); !ok {
+		return dirs, false
+	}
+	return dirs, true
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneStorageHygieneSnapshot(in StorageHygieneSnapshot) StorageHygieneSnapshot {
+	out := in
+	if in.IncompleteColumnDetails != nil {
+		details := make([]IncompleteColumnReachabilityDetail, len(in.IncompleteColumnDetails))
+		for i, d := range in.IncompleteColumnDetails {
+			details[i] = d
+			if d.Segments != nil {
+				details[i].Segments = append([]UnknownColumnSegmentInfo(nil), d.Segments...)
+			}
+		}
+		out.IncompleteColumnDetails = details
+	}
+	if in.TypedStorageDebt != nil {
+		ts := make(map[string]collections.TypedStorageCompactionStats, len(in.TypedStorageDebt))
+		for k, v := range in.TypedStorageDebt {
+			ts[k] = v
+		}
+		out.TypedStorageDebt = ts
+	}
+	if in.BGCompactStats != nil {
+		out.BGCompactStats = cloneStringMap(in.BGCompactStats)
+	}
+	return out
+}
+
+func (snap StorageHygieneSnapshot) isCleanForMemo() bool {
+	return snap.ScanError == "" &&
+		snap.ColumnAssetGCError == "" &&
+		snap.CompactPlanError == "" &&
+		snap.HasCompactPlan &&
+		snap.UnknownColumnSegments == 0 &&
+		snap.IncompleteColumnReachability == 0
+}
+
+type columnAssetByteInterval struct {
+	start int64
+	end   int64
+}
+
+func hasUnconditionalColumnGCMemoVeto(dry collections.ColumnAssetGCStats) bool {
+	src := dry.Plan.Sources
+	mr := dry.Plan.MappedResources
+	return src.PendingRefs > 0 ||
+		src.PreparedRefs > 0 ||
+		mr.UnconvertiblePins > 0 ||
+		dry.SegmentsRetainedByRecoverableRoots > 0 ||
+		dry.SegmentsRetainedByExternalPins > 0
+}
+
+func hasColumnGCQueryOrReaderPins(dry collections.ColumnAssetGCStats) bool {
+	src := dry.Plan.Sources
+	mr := dry.Plan.MappedResources
+	return src.PreparedQueryRefs > 0 ||
+		src.MappedResourcePins > 0 ||
+		src.PinnedRefs > 0 ||
+		mr.ActiveHandles > 0 ||
+		mr.PinnedRefs > 0
+}
+
+func columnPlanPinsCoveredByActiveManifest(plan collections.ColumnAssetReachabilityPlan) bool {
+	if !plan.Complete || plan.Segments.Mixed != 0 || plan.MappedResources.UnconvertiblePins != 0 {
+		return false
+	}
+	if len(plan.Entries) == 0 {
+		return plan.Sources.PreparedQueryRefs == 0 &&
+			plan.Sources.MappedResourcePins == 0 &&
+			plan.Sources.PinnedRefs == 0 &&
+			plan.MappedResources.ActiveHandles == 0 &&
+			plan.MappedResources.PinnedRefs == 0
+	}
+
+	activeByFile := make(map[uint32][]columnAssetByteInterval)
+	var pinnedEntries []collections.ColumnAssetReachabilityRefEntry
+
+	for _, entry := range plan.Entries {
+		var hasActive, hasPin, hasDisallowed bool
+		for _, src := range entry.Sources {
+			switch src {
+			case collections.ColumnAssetReachabilitySourceActiveManifest:
+				hasActive = true
+			case collections.ColumnAssetReachabilitySourceRecoveryManifest,
+				collections.ColumnAssetReachabilitySourceCandidate,
+				collections.ColumnAssetReachabilitySourceQuarantine:
+				// Allowed when unpinned, or when covered by ActiveManifest intervals below.
+			case collections.ColumnAssetReachabilitySourcePreparedQuery,
+				collections.ColumnAssetReachabilitySourceMappedResourcePin,
+				collections.ColumnAssetReachabilitySourcePinnedSnapshot:
+				hasPin = true
+			default:
+				// PendingPublish, PreparedAsset, or unknown sources always veto memoization.
+				hasDisallowed = true
+			}
+		}
+		if hasDisallowed {
+			return false
+		}
+		if hasActive {
+			off := entry.Ref.Offset
+			length := entry.Ref.Length
+			if off < 0 || length < 0 || off > math.MaxInt64-length {
+				return false
+			}
+			activeByFile[entry.Ref.FileID] = append(activeByFile[entry.Ref.FileID], columnAssetByteInterval{
+				start: off,
+				end:   off + length,
+			})
+		}
+		if hasPin && !hasActive {
+			pinnedEntries = append(pinnedEntries, entry)
+		}
+	}
+
+	if len(pinnedEntries) == 0 {
+		return true
+	}
+
+	for fileID, intervals := range activeByFile {
+		sort.Slice(intervals, func(i, j int) bool {
+			if intervals[i].start != intervals[j].start {
+				return intervals[i].start < intervals[j].start
+			}
+			return intervals[i].end < intervals[j].end
+		})
+		merged := intervals[:0]
+		for _, iv := range intervals {
+			if len(merged) == 0 || iv.start > merged[len(merged)-1].end {
+				merged = append(merged, iv)
+			} else if iv.end > merged[len(merged)-1].end {
+				merged[len(merged)-1].end = iv.end
+			}
+		}
+		activeByFile[fileID] = merged
+	}
+
+	for _, entry := range pinnedEntries {
+		off := entry.Ref.Offset
+		length := entry.Ref.Length
+		if off < 0 || length < 0 || off > math.MaxInt64-length {
+			return false
+		}
+		if !intervalsContainSpan(activeByFile[entry.Ref.FileID], off, off+length) {
+			return false
+		}
+	}
+	return true
+}
+
+func intervalsContainSpan(merged []columnAssetByteInterval, start, end int64) bool {
+	if len(merged) == 0 {
+		return false
+	}
+	idx := sort.Search(len(merged), func(i int) bool {
+		return merged[i].start > start
+	}) - 1
+	if idx < 0 {
+		return false
+	}
+	return merged[idx].end >= end
+}
+
+func (s *Store) effectiveStorageHygieneCacheMaxAge() time.Duration {
+	if s == nil {
+		return 0
+	}
+	raw := s.hygieneMemoMaxAgeNs.Load()
+	if raw < 0 {
+		return 0
+	}
+	if raw == 0 {
+		return DefaultStorageHygieneCacheMaxAge
+	}
+	return time.Duration(raw)
+}
+
+func (s *Store) captureStorageHygieneMemoKey(dbDir string) (storageHygieneMemoKey, map[string]string, bool, bool) {
+	var key storageHygieneMemoKey
+	if s == nil || s.closed || s.manager == nil || s.backend == nil {
+		return key, nil, false, false
+	}
+	state := s.backend.State()
+	if state == nil {
+		return key, nil, false, false
+	}
+	rawStats := s.backend.Stats()
+	bgStats := extractBGCompactStatsFromMap(rawStats)
+	activePins := rawStats["treedb.pin.active_pins"]
+	minPinnedSeq := rawStats["treedb.pin.min_pinned_seq"]
+	commitSeqStr := strconv.FormatUint(state.CommitSeq, 10)
+	hasHistoricalPin := activePins != "" && activePins != "0" && minPinnedSeq != commitSeqStr
+
+	mgrStats := s.manager.StatsSnapshot()
+	key.commitSeq = state.CommitSeq
+	key.rootPageID = state.RootPageID
+	key.systemRootPageID = state.SystemRootPageID
+	key.appliedCommandLSN = state.AppliedCommandLSN
+	key.leafGenerationStateVersion = state.LeafGenerationStateVersion
+	key.commandWALNextLSN = s.backend.CommandWALNextLSN()
+	key.commandWALActiveBytes = s.backend.CommandWALActiveBytes()
+	key.commandWALDurableLSN = rawStats["treedb.command_wal.durable_wal_lsn"]
+	key.commandWALRemovedBytesTotal = rawStats["treedb.command_wal.cleanup.removed_bytes_total"]
+	key.commandWALRemovedSegmentsTotal = rawStats["treedb.command_wal.cleanup.removed_segments_total"]
+	key.activePins = activePins
+	key.minPinnedSeq = minPinnedSeq
+	key.minPinnedSnapshotCommitSeq = rawStats["treedb.freelist.min_pinned_snapshot_commit_seq"]
+	key.oldestRecoverableCommitSeq = rawStats["treedb.freelist.oldest_recoverable_commit_seq"]
+	if bgStats != nil {
+		key.bgCompactRuns = bgStats["treedb.bg_storage_compact.runs"]
+		key.bgCompactCompactions = bgStats["treedb.bg_storage_compact.compactions"]
+	}
+	key.mgrDomains = mgrStats.Domains
+	key.mgrPendingDocuments = mgrStats.PendingDocuments
+	key.mgrPendingBytes = mgrStats.PendingBytes
+	key.mgrPendingRootRuns = mgrStats.PendingRootRuns
+	key.mgrPendingIndexedFlushUnits = mgrStats.PendingIndexedFlushUnits
+	key.mgrOverlayMutableDocuments = mgrStats.OverlayMutableDocuments
+	key.mgrIndexedStageBatches = mgrStats.IndexedStageBatches
+	key.mgrPrimaryOnlyUpdateCalls = mgrStats.PrimaryOnlyUpdateCalls
+	key.mgrPrimaryOnlyBufferedCalls = mgrStats.PrimaryOnlyBufferedCalls
+	key.mgrUpdateBatchCalls = mgrStats.UpdateBatchCalls
+	key.mgrUpdateBatchBufferedBatches = mgrStats.UpdateBatchBufferedBatches
+	key.leafPackUnsupported = s.leafPackUnsupported.Load()
+	key.nestedMainDB = IsLiveNestedMainDBLayout(dbDir)
+
+	var ok bool
+	if key.dataDir, ok = statStorageHygienePath(s.cfg.DataDir); !ok {
+		return key, bgStats, hasHistoricalPin, false
+	}
+	if key.dbDir, ok = statStorageHygienePath(dbDir); !ok || !key.dbDir.exists {
+		return key, bgStats, hasHistoricalPin, false
+	}
+	storageRoot := dbDir
+	if key.nestedMainDB {
+		storageRoot = filepath.Join(dbDir, "maindb")
+		if key.dictDBDir, ok = statStorageHygienePath(filepath.Join(dbDir, "dictdb")); !ok {
+			return key, bgStats, hasHistoricalPin, false
+		}
+		if key.dictIndexDB, ok = statStorageHygienePath(filepath.Join(dbDir, "dictdb", "index.db")); !ok {
+			return key, bgStats, hasHistoricalPin, false
+		}
+	}
+	if key.storageRootDir, ok = statStorageHygienePath(storageRoot); !ok {
+		return key, bgStats, hasHistoricalPin, false
+	}
+	if key.indexDB, ok = statStorageHygienePath(filepath.Join(storageRoot, "index.db")); !ok {
+		return key, bgStats, hasHistoricalPin, false
+	}
+	if key.walDir, ok = statStorageHygienePath(filepath.Join(storageRoot, "wal")); !ok {
+		return key, bgStats, hasHistoricalPin, false
+	}
+	if key.commandWALDir, ok = statStorageHygienePath(filepath.Join(storageRoot, "command_wal")); !ok {
+		return key, bgStats, hasHistoricalPin, false
+	}
+	if key.leafVlogDir, ok = statStorageHygienePath(filepath.Join(storageRoot, "leaf_vlog")); !ok {
+		return key, bgStats, hasHistoricalPin, false
+	}
+	if key.valueVlogDir, ok = statStorageHygienePath(filepath.Join(storageRoot, "value_vlog")); !ok {
+		return key, bgStats, hasHistoricalPin, false
+	}
+	assetRootDir := s.columnAssetRootDir()
+	if key.columnAssetsDir, ok = statStorageHygienePath(assetRootDir); !ok {
+		return key, bgStats, hasHistoricalPin, false
+	}
+	cols := [4]*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments, s.AgentMemories}
+	colNames := [4]string{ColRepoChunks, ColGHItems, ColGHComments, ColAgentMemories}
+	for i, col := range cols {
+		var csState storageHygieneColState
+		if col != nil {
+			meta := col.MetaView()
+			csState.vectorIndexCount = len(meta.VectorIndexes)
+			csState.vectorSchemaDigest = digestVectorIndexesMeta(meta.VectorIndexes)
+			if cs := meta.Options.ColumnStore; cs != nil && cs.Enabled {
+				csState.mutationParts = cs.PhysicalMutationParts
+				csState.recoveryAppliedLSN = cs.RecoveryAuthoritativeAppliedCommandLSN
+				csState.colSchemaHash = cs.SchemaHash
+				if cs.ActiveManifest != nil {
+					csState.manifestGen = cs.ActiveManifest.Generation
+				}
+				if cs.RecoveryAuthoritativeManifest != nil {
+					csState.recoveryGen = cs.RecoveryAuthoritativeManifest.Generation
+				}
+			}
+		}
+		if key.columnAssetsDir.exists && assetRootDir != "" {
+			dirs, dirsOK := statColumnAssetNamespaceDirs(assetRootDir, colNames[i])
+			if !dirsOK {
+				return key, bgStats, hasHistoricalPin, false
+			}
+			csState.dirs = dirs
+		}
+		key.cols[i] = csState
+	}
+	return key, bgStats, hasHistoricalPin, true
+}
+
+// StorageHygieneCacheStats returns cumulative InspectStorageHygiene memoization counters.
+func (s *Store) StorageHygieneCacheStats() StorageHygieneCacheStats {
+	if s == nil {
+		return StorageHygieneCacheStats{}
+	}
+	return StorageHygieneCacheStats{
+		Hits:                s.hygieneCacheHits.Load(),
+		FullScans:           s.hygieneFullScans.Load(),
+		ColumnAssetGCDryRun: s.hygieneGCDryRuns.Load(),
+	}
+}
+
+// SetStorageHygieneCacheMaxAge configures the maximum age for memoized
+// InspectStorageHygiene snapshots (0 resets to DefaultStorageHygieneCacheMaxAge;
+// < 0 disables memoization).
+func (s *Store) SetStorageHygieneCacheMaxAge(d time.Duration) {
+	if s == nil {
+		return
+	}
+	s.hygieneMemoMaxAgeNs.Store(int64(d))
+}
+
+// InvalidateStorageHygieneCache discards any memoized InspectStorageHygiene snapshot.
+func (s *Store) InvalidateStorageHygieneCache() {
+	if s == nil {
+		return
+	}
+	s.hygieneMemoGen.Add(1)
+	s.hygieneMemoMu.Lock()
+	s.hygieneMemo = nil
+	s.hygieneMemoMu.Unlock()
+}
+
+// ColumnAssetGC runs ColumnAssetGC across cols (defaulting to all ColumnStore
+// collections on s when cols is empty) and invalidates any memoized hygiene snapshot.
+func (s *Store) ColumnAssetGC(ctx context.Context, cols ...*collections.Collection) error {
+	if s == nil {
+		return nil
+	}
+	defer s.InvalidateStorageHygieneCache()
+	if s.readOnly {
+		return errors.New("store: cannot run ColumnAssetGC on read-only store")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.maintainMu.Lock()
+	defer s.maintainMu.Unlock()
+	s.closeMu.RLock()
+	closed := s.closed || s.manager == nil
+	s.closeMu.RUnlock()
+	if closed {
+		return backenddb.ErrClosed
+	}
+	if len(cols) == 0 {
+		cols = s.allColumnStoreCollections()
+	}
+	for _, col := range cols {
+		if col == nil {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cs := col.Meta().Options.ColumnStore
+		if cs == nil || !cs.Enabled || cs.ActiveManifest == nil {
+			continue
+		}
+		if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+			return err
+		}
+		if err := s.gcColumnAssets(ctx, col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CompactColumnParts merges fragmented insert-only ColumnStore parts across cols
+// (defaulting to all ColumnStore collections on s when cols is empty) and
+// invalidates any memoized hygiene snapshot.
+func (s *Store) CompactColumnParts(ctx context.Context, cols ...*collections.Collection) (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	defer s.InvalidateStorageHygieneCache()
+	if s.readOnly {
+		return false, errors.New("store: cannot compact column parts on read-only store")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	s.maintainMu.Lock()
+	defer s.maintainMu.Unlock()
+	s.closeMu.RLock()
+	closed := s.closed || s.manager == nil
+	s.closeMu.RUnlock()
+	if closed {
+		return false, backenddb.ErrClosed
+	}
+	if err := s.manager.FlushAll(); err != nil {
+		return false, err
+	}
+	if len(cols) == 0 {
+		cols = s.allColumnStoreCollections()
+	}
+	var compactedCols []*collections.Collection
+	for _, col := range cols {
+		if col == nil {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return len(compactedCols) > 0, err
+		}
+		cs := col.Meta().Options.ColumnStore
+		if cs == nil || !cs.Enabled || cs.ActiveManifest == nil {
+			continue
+		}
+		stats, err := s.compactCollectionColumnStoreLocked(ctx, col, collections.ColumnStoreCompactOptions{
+			MergeInsertOnlyParts: true,
+		})
+		if err != nil {
+			return len(compactedCols) > 0, err
+		}
+		if stats.Compacted {
+			compactedCols = append(compactedCols, col)
+			if s.canRebuildVectorIndexForCol(col, false) {
+				liveDocs, definitelyEmpty := CollectionLiveDocsForVectorPolicy(col)
+				if !definitelyEmpty {
+					forceRebuild := shouldForceVectorRebuildAfterCompact(stats, true)
+					if _, err := s.rebuildCollectionVectorIndexLocked(ctx, col, liveDocs, forceRebuild); err != nil {
+						return true, err
+					}
+				}
+			}
+		}
+	}
+	if len(compactedCols) > 0 {
+		if err := compactedCols[0].AdvanceColumnAssetDurableFallback(ctx); err != nil {
+			return true, err
+		}
+		for _, col := range compactedCols {
+			if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+				return true, err
+			}
+			if err := s.gcColumnAssets(ctx, col); err != nil {
+				return true, err
+			}
+		}
+	}
+	return len(compactedCols) > 0, nil
+}
 
 // CompactStoragePlanOptionsForHygiene returns the CompactStorageOptions used by
 // InspectStorageHygiene for a database with the given on-disk byte size.
 //
-// On large DBs (>= 64 MiB), MetadataOnly + AllowStaleAuditSnapshot keep HTTP
-// and watchdog inspection strictly O(1) using TreeDB's warm ref-tracker, cached
-// leaf-generation live stats, and O(1) index-vacuum metadata without multi-GiB
-// index walks or leaf_vlog decrypt scans. On smaller DBs (< 64 MiB), it runs an
-// exact plan so small-DB unit/soak tests and byte-threshold callers retain full
-// reachability checks.
+// MetadataOnly + AllowStaleAuditSnapshot are enabled unconditionally across all
+// DB sizes so HTTP, alert, and watchdog hygiene inspections stay strictly O(1)
+// using TreeDB's warm ref-tracker, cached leaf-generation live stats, and O(1)
+// index-vacuum metadata without index walks or leaf_vlog decrypt scans.
 func CompactStoragePlanOptionsForHygiene(totalBytes int64) collections.CompactStorageOptions {
-	large := totalBytes >= HygieneMetadataOnlyThresholdBytes
+	_ = totalBytes
 	return collections.CompactStorageOptions{
 		Mode:                    backenddb.CompactStorageExhaustive,
-		AllowStaleAuditSnapshot: large,
-		MetadataOnly:            large,
+		AllowStaleAuditSnapshot: true,
+		MetadataOnly:            true,
 	}
 }
 
 // InspectStorageHygiene inspects on-disk footprint, dry-run ColumnAssetGC
 // reachability, and CompactStoragePlan debt for this Store without mutating storage.
+// When the Store is idle and unchanged (matching CommitSeq, LeafGenerationStateVersion,
+// background compaction counters, ColumnStore manifest/segment directory state, and
+// invalidation generation within the bounded max age), it reuses the last clean
+// memoized snapshot in O(1) without WalkDir or dry-run ColumnAssetGC scans.
 func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapshot {
 	if s == nil {
 		return StorageHygieneSnapshot{}
@@ -4427,6 +5096,49 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 		ctx = context.Background()
 	}
 	dbDir := s.cfg.DBDir()
+	if err := ctx.Err(); err != nil {
+		return StorageHygieneSnapshot{
+			DataDir:   s.cfg.DataDir,
+			DBDir:     dbDir,
+			ScanError: err.Error(),
+		}
+	}
+
+	maxAge := s.effectiveStorageHygieneCacheMaxAge()
+	var (
+		genBefore           uint64
+		keyBefore           storageHygieneMemoKey
+		bgStatsBefore       map[string]string
+		historicalPinBefore bool
+		haveBGStats         bool
+		keyOK               bool
+	)
+	if maxAge > 0 {
+		s.closeMu.RLock()
+		if !s.closed && s.manager != nil && s.backend != nil {
+			genBefore = s.hygieneMemoGen.Load()
+			keyBefore, bgStatsBefore, historicalPinBefore, keyOK = s.captureStorageHygieneMemoKey(dbDir)
+			haveBGStats = true
+			if keyOK && !historicalPinBefore {
+				now := time.Now()
+				s.hygieneMemoMu.Lock()
+				memo := s.hygieneMemo
+				if memo != nil && memo.gen == genBefore && memo.key == keyBefore &&
+					!now.Before(memo.capturedAt) && now.Sub(memo.capturedAt) < maxAge {
+					cached := cloneStorageHygieneSnapshot(memo.snap)
+					cached.BGCompactStats = cloneStringMap(bgStatsBefore)
+					s.hygieneMemoMu.Unlock()
+					s.closeMu.RUnlock()
+					s.hygieneCacheHits.Add(1)
+					return cached
+				}
+				s.hygieneMemoMu.Unlock()
+			}
+		}
+		s.closeMu.RUnlock()
+	}
+
+	s.hygieneFullScans.Add(1)
 	usage, walkErr := ScanDBDirStorageUsageContext(ctx, dbDir)
 	snap := StorageHygieneSnapshot{
 		DataDir:                 s.cfg.DataDir,
@@ -4448,7 +5160,14 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 	if s.closed || s.manager == nil || ctx.Err() != nil {
 		return snap
 	}
-	snap.BGCompactStats = ExtractBGCompactStats(s.backend)
+	if haveBGStats {
+		snap.BGCompactStats = cloneStringMap(bgStatsBefore)
+	} else {
+		snap.BGCompactStats = ExtractBGCompactStats(s.backend)
+	}
+
+	canMemo := maxAge > 0 && keyOK && !historicalPinBefore
+	var activeManifestCoversPins map[string]bool
 
 	for _, col := range []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments, s.AgentMemories} {
 		if col == nil || ctx.Err() != nil {
@@ -4458,23 +5177,46 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 		if cs == nil || !cs.Enabled || cs.ActiveManifest == nil {
 			continue
 		}
+		colName := col.Meta().Name
+		s.hygieneGCDryRuns.Add(1)
 		dry, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true})
 		if err != nil {
+			canMemo = false
 			if snap.ColumnAssetGCError == "" {
-				snap.ColumnAssetGCError = fmt.Sprintf("%s: %v", col.Meta().Name, err)
+				snap.ColumnAssetGCError = fmt.Sprintf("%s: %v", colName, err)
 			}
 			continue
+		}
+		if hasUnconditionalColumnGCMemoVeto(dry) {
+			canMemo = false
+		} else if canMemo && dry.Plan.Complete && hasColumnGCQueryOrReaderPins(dry) {
+			if ctx.Err() != nil {
+				canMemo = false
+			} else {
+				s.hygieneGCDryRuns.Add(1)
+				detailed, dErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true, Detailed: true})
+				if dErr != nil || hasUnconditionalColumnGCMemoVeto(detailed) || !columnPlanPinsCoveredByActiveManifest(detailed.Plan) {
+					canMemo = false
+				} else {
+					if activeManifestCoversPins == nil {
+						activeManifestCoversPins = make(map[string]bool, 4)
+					}
+					activeManifestCoversPins[colName] = true
+				}
+			}
 		}
 		snap.ReclaimableColumnSegments += dry.SegmentsEligible
 		snap.ReclaimableColumnBytes += dry.BytesEligible
 		snap.UnknownColumnSegments += dry.Plan.Segments.Unknown
 		if !dry.Plan.Complete {
+			canMemo = false
 			snap.IncompleteColumnReachability++
 			detail := IncompleteColumnReachabilityDetail{
-				Collection:      col.Meta().Name,
+				Collection:      colName,
 				UnknownSegments: dry.Plan.Segments.Unknown,
 			}
 			if dry.Plan.Segments.Unknown > 0 && ctx.Err() == nil {
+				s.hygieneGCDryRuns.Add(1)
 				if detailed, dErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true, SegmentDetails: true}); dErr == nil {
 					const maxUnknownSegmentDetails = 32
 					var segs []UnknownColumnSegmentInfo
@@ -4507,6 +5249,7 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 	if ctx.Err() == nil {
 		plan, err := s.manager.CompactStoragePlan(ctx, CompactStoragePlanOptionsForHygiene(snap.TotalBytes))
 		if err != nil {
+			canMemo = false
 			snap.CompactPlanError = err.Error()
 		} else {
 			snap.HasCompactPlan = true
@@ -4515,6 +5258,12 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 			snap.LeafPackUnsupported = s.leafPackUnsupported.Load()
 			snap.CompactDebt = plan.Storage.RemainingDebt
 			snap.TypedStorageDebt = plan.TypedStorage
+			for colName, ts := range plan.TypedStorage {
+				if ts.HasHiddenPinnedDebt && !activeManifestCoversPins[colName] {
+					canMemo = false
+					break
+				}
+			}
 			reclaimable := CompactStorageDebtBytes(plan.Storage.RemainingDebt)
 			if snap.LeafPackUnsupported && plan.Storage.RemainingDebt.LeafPackBytes > 0 {
 				reclaimable -= plan.Storage.RemainingDebt.LeafPackBytes
@@ -4525,7 +5274,25 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 			snap.CompactReclaimableBytes = reclaimable
 		}
 	}
-	return snap
+
+	if canMemo && ctx.Err() == nil && snap.isCleanForMemo() && s.hygieneMemoGen.Load() == genBefore {
+		if keyAfter, bgStatsAfter, historicalPinAfter, afterOK := s.captureStorageHygieneMemoKey(dbDir); afterOK && !historicalPinAfter && keyAfter == keyBefore {
+			snap.BGCompactStats = cloneStringMap(bgStatsAfter)
+			cloned := cloneStorageHygieneSnapshot(snap)
+			now := time.Now()
+			s.hygieneMemoMu.Lock()
+			if s.hygieneMemoGen.Load() == genBefore {
+				s.hygieneMemo = &storageHygieneMemoEntry{
+					gen:        genBefore,
+					key:        keyBefore,
+					capturedAt: now,
+					snap:       cloned,
+				}
+			}
+			s.hygieneMemoMu.Unlock()
+		}
+	}
+	return cloneStorageHygieneSnapshot(snap)
 }
 
 // EncodeParentID escapes "#" in repo paths so they satisfy TreeDB chunking.ValidateParentID.
