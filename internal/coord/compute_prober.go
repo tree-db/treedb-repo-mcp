@@ -7,11 +7,13 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"weak"
 )
 
 const (
@@ -107,6 +109,153 @@ func (id localHostIdentity) matchesTarget(sshTarget string) bool {
 		return true
 	}
 	return false
+}
+
+func (id localHostIdentity) matchesHost(h ComputeHostRecord) bool {
+	if len(id.hostnames) == 0 && len(id.ips) == 0 {
+		return false
+	}
+	if id.matchesTarget(h.SSHTarget) {
+		return true
+	}
+	hid := normalizeHostID(h.HostID)
+	if hid == "" {
+		return false
+	}
+	if _, ok := id.hostnames[hid]; ok {
+		return true
+	}
+	if _, ok := id.ips[hid]; ok {
+		return true
+	}
+	return false
+}
+
+type serviceSelfHostOverride struct {
+	enabled bool
+	id      localHostIdentity
+}
+
+var (
+	processLocalHostIdentityOnce sync.Once
+	processLocalHostIdentityVal  localHostIdentity
+
+	processIsGoTestBinaryOnce sync.Once
+	processIsGoTestBinaryVal  bool
+
+	serviceSelfHostMu sync.RWMutex
+	serviceSelfHostID = make(map[weak.Pointer[Service]]serviceSelfHostOverride)
+)
+
+func cachedLocalHostIdentity() localHostIdentity {
+	processLocalHostIdentityOnce.Do(func() {
+		processLocalHostIdentityVal = detectLocalHostIdentity()
+	})
+	return processLocalHostIdentityVal
+}
+
+func isGoTestBinary() bool {
+	processIsGoTestBinaryOnce.Do(func() {
+		if len(os.Args) == 0 {
+			return
+		}
+		base := strings.ToLower(filepath.Base(os.Args[0]))
+		if strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe") {
+			processIsGoTestBinaryVal = true
+			return
+		}
+		for _, arg := range os.Args[1:] {
+			if strings.HasPrefix(arg, "-test.") {
+				processIsGoTestBinaryVal = true
+				return
+			}
+		}
+	})
+	return processIsGoTestBinaryVal
+}
+
+func newLocalHostIdentity(goos string, hostnames, ips []string) localHostIdentity {
+	id := localHostIdentity{
+		goos:      strings.ToLower(strings.TrimSpace(goos)),
+		hostnames: make(map[string]struct{}),
+		ips:       make(map[string]struct{}),
+	}
+	addToken := func(raw string, preferIP bool) {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if tok == "" {
+			return
+		}
+		if ip := net.ParseIP(tok); ip != nil {
+			id.ips[strings.ToLower(ip.String())] = struct{}{}
+			return
+		}
+		if preferIP {
+			id.ips[tok] = struct{}{}
+			return
+		}
+		id.hostnames[tok] = struct{}{}
+		if short, _, ok := strings.Cut(tok, "."); ok && short != "" {
+			id.hostnames[short] = struct{}{}
+		}
+	}
+	for _, hn := range hostnames {
+		addToken(hn, false)
+	}
+	for _, ip := range ips {
+		addToken(ip, true)
+	}
+	return id
+}
+
+func setServiceSelfHostOverride(s *Service, ov serviceSelfHostOverride) {
+	if s == nil {
+		return
+	}
+	wp := weak.Make(s)
+	serviceSelfHostMu.Lock()
+	for k := range serviceSelfHostID {
+		if k.Value() == nil {
+			delete(serviceSelfHostID, k)
+		}
+	}
+	serviceSelfHostID[wp] = ov
+	serviceSelfHostMu.Unlock()
+}
+
+// EnableLocalSelfHostProtection explicitly enables daemon self-host compute
+// protection on s using the cached local machine hostname/IP identity.
+func (s *Service) EnableLocalSelfHostProtection() {
+	setServiceSelfHostOverride(s, serviceSelfHostOverride{
+		enabled: true,
+		id:      cachedLocalHostIdentity(),
+	})
+}
+
+// SetLocalHostIdentityForTest overrides the daemon self-host identity on s for
+// unit tests (passing empty slices disables self-host matching on s).
+func (s *Service) SetLocalHostIdentityForTest(hostnames, ips []string) {
+	id := newLocalHostIdentity("linux", hostnames, ips)
+	setServiceSelfHostOverride(s, serviceSelfHostOverride{
+		enabled: len(id.hostnames) > 0 || len(id.ips) > 0,
+		id:      id,
+	})
+}
+
+func (s *Service) localSelfHostIdentity() (localHostIdentity, bool) {
+	if s == nil {
+		return localHostIdentity{}, false
+	}
+	wp := weak.Make(s)
+	serviceSelfHostMu.RLock()
+	ov, ok := serviceSelfHostID[wp]
+	serviceSelfHostMu.RUnlock()
+	if ok {
+		return ov.id, ov.enabled
+	}
+	if isGoTestBinary() {
+		return localHostIdentity{}, false
+	}
+	return cachedLocalHostIdentity(), true
 }
 
 func shouldProbeComputeHost(st ComputeHostStatus, id localHostIdentity) (probe bool, useLocalProc bool) {
@@ -288,7 +437,13 @@ func StartComputePressureProber(ctx context.Context, svc *Service, cfg ComputePr
 		ttlSec = int64(DefaultComputeProberPressureTTL.Seconds())
 	}
 
-	localID := detectLocalHostIdentity()
+	localID := cachedLocalHostIdentity()
+	if cfg.ProbeFn == nil && !isGoTestBinary() {
+		setServiceSelfHostOverride(svc, serviceSelfHostOverride{
+			enabled: true,
+			id:      localID,
+		})
+	}
 
 	var failMu sync.Mutex
 	failedHosts := make(map[string]bool)

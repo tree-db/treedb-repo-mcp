@@ -661,3 +661,206 @@ func TestComputeGoTestUnitFastLaneDefaultsAndSafetyGuards(t *testing.T) {
 		t.Fatalf("expected go-test-unit blocked by static mem_reserve_gb, got err=%v res=%+v", err, blockedStaticMem)
 	}
 }
+
+func m6Float64(v float64) *float64 { return &v }
+
+func m6FindCandidate(t *testing.T, candidates []ComputeHostStatus, hostID string) ComputeHostStatus {
+	t.Helper()
+	for _, c := range candidates {
+		if c.Host.HostID == hostID {
+			return c
+		}
+	}
+	t.Fatalf("candidate %q not found in %+v", hostID, candidates)
+	return ComputeHostStatus{}
+}
+
+func TestAcquireComputeLease_DaemonSelfHostProtectedFromAutoPickRaceAndPrefersDedicatedLAN(t *testing.T) {
+	ctx := context.Background()
+
+	// Part A: Verify RegisterComputeHost defaults on a newly registered daemon self-host
+	// (by both SSHTarget IP and HostID hostname) without explicit overrides.
+	t.Run("registration_defaults_and_host_matching", func(t *testing.T) {
+		var zeroID localHostIdentity
+		if zeroID.matchesHost(ComputeHostRecord{HostID: "host185", SSHTarget: "localhost"}) {
+			t.Fatal("expected zero localHostIdentity not to match any host")
+		}
+		testID := newLocalHostIdentity("linux", []string{"host185.lan"}, []string{"192.168.0.185"})
+		if !testID.matchesHost(ComputeHostRecord{HostID: "box-a", SSHTarget: "mikers@192.168.0.185:22"}) {
+			t.Fatal("expected matchesHost true for matching SSHTarget IP:port")
+		}
+		if !testID.matchesHost(ComputeHostRecord{HostID: "HOST185"}) {
+			t.Fatal("expected matchesHost true for short hostname HostID")
+		}
+		if testID.matchesHost(ComputeHostRecord{HostID: "host111", SSHTarget: "mikers@192.168.0.111"}) {
+			t.Fatal("expected matchesHost false for remote LAN host111")
+		}
+
+		svcDef, closeDef := openTestCoord(t)
+		defer closeDef()
+		svcDef.SetLocalHostIdentityForTest([]string{"host185.lan"}, []string{"192.168.0.185"})
+
+		h185ByIP, err := svcDef.RegisterComputeHost(ctx, RegisterComputeHostInput{
+			HostID: "daemon-box", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.185",
+			Cores: 32, MemTotalGB: 128,
+		})
+		if err != nil {
+			t.Fatalf("register daemon-box by IP: %v", err)
+		}
+		if h185ByIP.InteractiveBias != 2.50 || h185ByIP.MemReserveGB != 12.0 || h185ByIP.MaxSlots != 1 {
+			t.Fatalf("expected self-host registration defaults (bias=2.50, reserve=12.0, max_slots=1), got %+v", h185ByIP)
+		}
+
+		h185ByHostname, err := svcDef.RegisterComputeHost(ctx, RegisterComputeHostInput{
+			HostID: "host185", Kind: "lan", OS: "linux",
+			Cores: 16, MemTotalGB: 64,
+		})
+		if err != nil {
+			t.Fatalf("register host185 by hostname: %v", err)
+		}
+		if h185ByHostname.InteractiveBias != 2.50 || h185ByHostname.MemReserveGB != 12.0 || h185ByHostname.MaxSlots != 1 {
+			t.Fatalf("expected hostname-matched self-host registration defaults, got %+v", h185ByHostname)
+		}
+
+		h111, err := svcDef.RegisterComputeHost(ctx, RegisterComputeHostInput{
+			HostID: "host111", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.111",
+			Cores: 16, MemTotalGB: 64,
+		})
+		if err != nil {
+			t.Fatalf("register host111: %v", err)
+		}
+		if h111.InteractiveBias != 0 || h111.MemReserveGB != 0 || h111.MaxSlots != 6 {
+			t.Fatalf("expected dedicated LAN defaults on host111 (bias=0, reserve=0, max_slots=6), got %+v", h111)
+		}
+	})
+
+	// Part B: Existing persisted host185 record with legacy interactive_bias=0.15, max_slots=4
+	// + dedicated host111 (interactive_bias=0.0, max_slots=4) with injected self-host 192.168.0.185.
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+	svc.SetLocalHostIdentityForTest(nil, []string{"192.168.0.185"})
+
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host185", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.185",
+		Cores: 32, MemTotalGB: 128, MaxSlots: 4, InteractiveBias: m6Float64(0.15),
+		Tags: []string{"linux", "bench"},
+	}); err != nil {
+		t.Fatalf("register host185: %v", err)
+	}
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host111", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.111",
+		Cores: 16, MemTotalGB: 64, MaxSlots: 4, InteractiveBias: m6Float64(0.0),
+		Tags: []string{"linux", "bench"},
+	}); err != nil {
+		t.Fatalf("register host111: %v", err)
+	}
+
+	// 1. auto_pick always picks host111 when free (both single-slot go-build and 2-slot go-test-race).
+	recBuild, err := svc.RecommendComputeHost(ctx, ComputeAcquireInput{
+		AutoPick: true, Workload: "go-build",
+	})
+	if err != nil || recBuild.Recommended == nil || recBuild.Recommended.Host.HostID != "host111" {
+		t.Fatalf("expected auto_pick go-build to recommend host111 over self-host host185, got err=%v rec=%+v", err, recBuild)
+	}
+	c185Build := m6FindCandidate(t, recBuild.Candidates, "host185")
+	c111Build := m6FindCandidate(t, recBuild.Candidates, "host111")
+	if c185Build.Score < 2.50 || c185Build.Score <= c111Build.Score {
+		t.Fatalf("expected host185 effective auto_pick score (%.3f) >= 2.50 and > host111 (%.3f)", c185Build.Score, c111Build.Score)
+	}
+
+	race1, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, AgentID: "m6-race-1", Workload: "go-test-race",
+	})
+	if err != nil || !race1.Acquired || race1.Host == nil || race1.Host.HostID != "host111" {
+		t.Fatalf("expected first auto_pick go-test-race on host111, got err=%v res=%+v", err, race1)
+	}
+	now = now.Add(25 * time.Second)
+	race2, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, AgentID: "m6-race-2", Workload: "go-test-race",
+	})
+	if err != nil || !race2.Acquired || race2.Host == nil || race2.Host.HostID != "host111" {
+		t.Fatalf("expected second auto_pick go-test-race on host111 (4/4 slots), got err=%v res=%+v", err, race2)
+	}
+
+	// 2. When host111 is busy (4/4 used), auto_pick go-test-race with wait_if_busy=true queues
+	//    for host111 rather than spilling onto host185; exclusive bench also refuses to spill.
+	queuedRace, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, AgentID: "m6-race-waiter", Workload: "go-test-race", WaitIfBusy: true,
+	})
+	if err != nil || queuedRace.Acquired || !queuedRace.Queued || queuedRace.QueuePosition != 1 {
+		t.Fatalf("expected auto_pick go-test-race to queue when host111 is busy rather than spilling to host185, got err=%v res=%+v", err, queuedRace)
+	}
+	benchQueued, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, AgentID: "m6-bench-waiter", Workload: "bench", WaitIfBusy: true,
+	})
+	if err != nil || benchQueued.Acquired || !benchQueued.Queued || benchQueued.QueuePosition != 2 {
+		t.Fatalf("expected auto_pick exclusive bench to queue for host111 rather than spilling onto host185, got err=%v res=%+v", err, benchQueued)
+	}
+
+	// 3. Single-slot go-build overflow onto host185 is allowed ONLY when all dedicated LAN hosts are busy,
+	//    respects effectiveMemReserveGB >= 12.0, and clamps effectiveMaxSlots <= 1.
+	tightMem := 13.5 // < 12.0 self-host reserve + 2.5 go-build
+	if _, err := svc.ReportComputePressure(ctx, ComputePressureInput{
+		HostID: "host185", MemAvailGB: &tightMem, SwapPressure: "normal", Load1: 1.0, TTLSec: 60,
+	}); err != nil {
+		t.Fatalf("report tight pressure on host185: %v", err)
+	}
+	blockedByReserve, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, AgentID: "m6-build-memcheck", Workload: "go-build",
+	})
+	if err != nil || blockedByReserve.Acquired {
+		t.Fatalf("expected auto_pick go-build blocked by clamped 12GB self-host reserve, got err=%v res=%+v", err, blockedByReserve)
+	}
+
+	okMem := 32.0
+	if _, err := svc.ReportComputePressure(ctx, ComputePressureInput{
+		HostID: "host185", MemAvailGB: &okMem, SwapPressure: "normal", Load1: 1.0, TTLSec: 60,
+	}); err != nil {
+		t.Fatalf("report healthy pressure on host185: %v", err)
+	}
+	overflowBuild1, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, AgentID: "m6-build-overflow-1", Workload: "go-build",
+	})
+	if err != nil || !overflowBuild1.Acquired || overflowBuild1.Host == nil || overflowBuild1.Host.HostID != "host185" {
+		t.Fatalf("expected single-slot go-build overflow onto host185 when host111 is full, got err=%v res=%+v", err, overflowBuild1)
+	}
+	now = now.Add(25 * time.Second)
+	overflowBuild2, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, AgentID: "m6-build-overflow-2", Workload: "go-build",
+	})
+	if err != nil || overflowBuild2.Acquired {
+		t.Fatalf("expected second concurrent auto_pick go-build blocked by effectiveMaxSlots<=1 on host185, got err=%v res=%+v", err, overflowBuild2)
+	}
+
+	// 4. Releasing overflowBuild1 on host185 does NOT wake queued go-test-race waiter onto host185;
+	//    releasing race1 on host111 DOES offer host111 to m6-race-waiter.
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: overflowBuild1.Lease.LeaseID, AgentID: "m6-build-overflow-1",
+	}); err != nil {
+		t.Fatalf("release overflowBuild1: %v", err)
+	}
+	offersOn185, err := svc.ListComputeLeases(ctx, "host185", "m6-race-waiter", "pending_ack")
+	if err != nil || len(offersOn185) != 0 {
+		t.Fatalf("expected 0 pending_ack offers on host185 for queued go-test-race waiter, got err=%v offers=%+v", err, offersOn185)
+	}
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: race1.Lease.LeaseID, AgentID: "m6-race-1",
+	}); err != nil {
+		t.Fatalf("release race1: %v", err)
+	}
+	offersOn111, err := svc.ListComputeLeases(ctx, "host111", "m6-race-waiter", "pending_ack")
+	if err != nil || len(offersOn111) != 1 {
+		t.Fatalf("expected queued go-test-race waiter offered host111 on release, got err=%v offers=%+v", err, offersOn111)
+	}
+
+	// 5. Explicit host_id="host185" continues to work normally (including multi-slot go-test-race).
+	explicit185, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host185", AgentID: "m6-explicit-185", Workload: "go-test-race",
+	})
+	if err != nil || !explicit185.Acquired || explicit185.Host == nil || explicit185.Host.HostID != "host185" || explicit185.Lease.Slots != 2 {
+		t.Fatalf("expected explicit host_id=host185 go-test-race to succeed, got err=%v res=%+v", err, explicit185)
+	}
+}

@@ -25,6 +25,9 @@ const (
 	computeShadowDecaySec                         = 20.0    // anti-thundering-herd shadow decay
 	defaultCloudBias                              = 0.35    // prefer free LAN/local unless cloud requested
 	defaultLocalBias                              = 5.0     // strictly prefer LAN/remote servers over interactive local laptop unless targeted
+	defaultDaemonSelfHostBias                     = 2.50    // protect live daemon LAN self-host as overflow-only behind dedicated LAN workers
+	defaultDaemonSelfHostMemReserveGB             = 12.0    // reserve >=12 GiB RAM for live MCP daemon on self-host
+	defaultDaemonSelfHostMaxSlots                 = 1       // cap auto_pick on daemon self-host to at most 1 non-exclusive overflow slot
 	defaultCPUOverloadRatio                       = 1.25    // load1/cores threshold marking host overloaded
 	defaultUnleasedLoadWarnRatio                  = 0.75    // load1/cores threshold warning on 0-lease CPU load
 	defaultComputeProbeUnreachableThreshold       = 3       // consecutive probe failures before marking host unreachable
@@ -576,6 +579,26 @@ func (s *Service) isHostExpired(h ComputeHostRecord, nowUnix int64) bool {
 	return h.Ephemeral && h.ExpiresAt > 0 && nowUnix > h.ExpiresAt
 }
 
+func (s *Service) isDaemonSelfHost(h ComputeHostRecord) bool {
+	id, ok := s.localSelfHostIdentity()
+	if !ok {
+		return false
+	}
+	return id.matchesHost(h)
+}
+
+func (s *Service) hasNonSelfActiveLANHost(hosts []ComputeHostRecord, nowUnix int64) bool {
+	for _, h := range hosts {
+		if h.Kind != "lan" || h.Status != "active" || s.isHostExpired(h, nowUnix) {
+			continue
+		}
+		if !s.isDaemonSelfHost(h) {
+			return true
+		}
+	}
+	return false
+}
+
 // RegisterComputeHost creates or updates a compute host in TreeDB (compute_hosts).
 func (s *Service) RegisterComputeHost(_ context.Context, in RegisterComputeHostInput) (ComputeHostRecord, error) {
 	if s == nil {
@@ -667,6 +690,7 @@ func (s *Service) RegisterComputeHost(_ context.Context, in RegisterComputeHostI
 	if in.MemTotalGB > 0 {
 		rec.MemTotalGB = in.MemTotalGB
 	}
+	isNewSelfHost := !existed && rec.Kind == "lan" && s.isDaemonSelfHost(rec)
 	if in.MaxSlots > 0 {
 		rec.MaxSlots = in.MaxSlots
 	} else if rec.MaxSlots <= 0 {
@@ -679,16 +703,23 @@ func (s *Service) RegisterComputeHost(_ context.Context, in RegisterComputeHostI
 		} else {
 			rec.MaxSlots = 2
 		}
+		if isNewSelfHost {
+			rec.MaxSlots = min(rec.MaxSlots, defaultDaemonSelfHostMaxSlots)
+		}
 	}
 	if in.MemReserveGB != nil {
 		rec.MemReserveGB = math.Max(0, *in.MemReserveGB)
 	} else if !existed && rec.Kind == "local" {
 		rec.MemReserveGB = 8.0
+	} else if isNewSelfHost {
+		rec.MemReserveGB = math.Max(rec.MemReserveGB, defaultDaemonSelfHostMemReserveGB)
 	}
 	if in.InteractiveBias != nil {
 		rec.InteractiveBias = *in.InteractiveBias
 	} else if !existed && rec.Kind == "local" {
 		rec.InteractiveBias = 0.25
+	} else if isNewSelfHost {
+		rec.InteractiveBias = math.Max(rec.InteractiveBias, defaultDaemonSelfHostBias)
 	}
 	if in.AllowExclusive != nil {
 		rec.AllowExclusive = *in.AllowExclusive
@@ -1119,7 +1150,7 @@ func waiterSelectorMatchesHost(w ComputeWaiterRecord, h ComputeHostRecord) bool 
 	return true
 }
 
-func staticHostInfeasibilityReason(
+func (s *Service) staticHostInfeasibilityReason(
 	h ComputeHostRecord,
 	explicitHost string,
 	allowHosts, denyHosts, reqTags, reqAnyTags []string,
@@ -1127,6 +1158,7 @@ func staticHostInfeasibilityReason(
 	reqSlots int,
 	reqExclusive bool,
 	reqEstMem float64,
+	hasDedicatedActiveLAN bool,
 ) string {
 	if explicitHost != "" && h.HostID != explicitHost {
 		return "host does not match requested host_id"
@@ -1153,13 +1185,26 @@ func staticHostInfeasibilityReason(
 	if h.ExclusiveOnly && !reqExclusive {
 		return "host is exclusive_only (e.g. isolated benchmark box)"
 	}
-	if !reqExclusive && h.MaxSlots > 0 && reqSlots > h.MaxSlots {
-		return fmt.Sprintf("requested slots=%d exceeds host max_slots=%d", reqSlots, h.MaxSlots)
+	effectiveMaxSlots := h.MaxSlots
+	effectiveMemReserveGB := h.MemReserveGB
+	if explicitHost == "" && h.Kind == "lan" && s.isDaemonSelfHost(h) {
+		if hasDedicatedActiveLAN && (reqExclusive || reqSlots >= 2) {
+			return "daemon self-host reserves auto_pick for single-slot non-exclusive overflow while dedicated LAN hosts are active"
+		}
+		if effectiveMaxSlots <= 0 || effectiveMaxSlots > defaultDaemonSelfHostMaxSlots {
+			effectiveMaxSlots = defaultDaemonSelfHostMaxSlots
+		}
+		if effectiveMemReserveGB < defaultDaemonSelfHostMemReserveGB {
+			effectiveMemReserveGB = defaultDaemonSelfHostMemReserveGB
+		}
 	}
-	if h.MemTotalGB > 0 && reqEstMem > 0 && h.MemReserveGB+reqEstMem > h.MemTotalGB {
-		maxEstMem := math.Max(0, h.MemTotalGB-h.MemReserveGB)
+	if !reqExclusive && effectiveMaxSlots > 0 && reqSlots > effectiveMaxSlots {
+		return fmt.Sprintf("requested slots=%d exceeds host max_slots=%d", reqSlots, effectiveMaxSlots)
+	}
+	if h.MemTotalGB > 0 && reqEstMem > 0 && effectiveMemReserveGB+reqEstMem > h.MemTotalGB {
+		maxEstMem := math.Max(0, h.MemTotalGB-effectiveMemReserveGB)
 		return fmt.Sprintf("requested est_mem_gb=%.1fGB + reserve=%.1fGB (%.1fGB) exceeds host mem_total=%.1fGB (max est_mem_gb=%.1fGB)",
-			reqEstMem, h.MemReserveGB, h.MemReserveGB+reqEstMem, h.MemTotalGB, maxEstMem)
+			reqEstMem, effectiveMemReserveGB, effectiveMemReserveGB+reqEstMem, h.MemTotalGB, maxEstMem)
 	}
 	return ""
 }
@@ -1174,6 +1219,7 @@ func (s *Service) hasStaticallyFeasibleHost(
 	reqEstMem float64,
 	nowUnix int64,
 ) (bool, string) {
+	hasDedicatedActiveLAN := s.hasNonSelfActiveLANHost(hosts, nowUnix)
 	if explicitHost != "" {
 		for _, h := range hosts {
 			if h.HostID != explicitHost {
@@ -1182,7 +1228,7 @@ func (s *Service) hasStaticallyFeasibleHost(
 			if s.isHostExpired(h, nowUnix) {
 				return false, fmt.Sprintf("ephemeral host %q has expired", explicitHost)
 			}
-			if reason := staticHostInfeasibilityReason(h, explicitHost, allowHosts, denyHosts, reqTags, reqAnyTags, allowCloud, reqSlots, reqExclusive, reqEstMem); reason != "" {
+			if reason := s.staticHostInfeasibilityReason(h, explicitHost, allowHosts, denyHosts, reqTags, reqAnyTags, allowCloud, reqSlots, reqExclusive, reqEstMem, hasDedicatedActiveLAN); reason != "" {
 				return false, fmt.Sprintf("host %q cannot satisfy request: %s", explicitHost, reason)
 			}
 			return true, ""
@@ -1202,7 +1248,7 @@ func (s *Service) hasStaticallyFeasibleHost(
 			continue
 		}
 		matchedAllow++
-		reason := staticHostInfeasibilityReason(h, "", allowHosts, denyHosts, reqTags, reqAnyTags, allowCloud, reqSlots, reqExclusive, reqEstMem)
+		reason := s.staticHostInfeasibilityReason(h, "", allowHosts, denyHosts, reqTags, reqAnyTags, allowCloud, reqSlots, reqExclusive, reqEstMem, hasDedicatedActiveLAN)
 		if reason == "" {
 			return true, ""
 		}
@@ -1217,8 +1263,8 @@ func (s *Service) hasStaticallyFeasibleHost(
 	return false, fmt.Sprintf("no registered compute host can satisfy request (%s)", strings.Join(reasons, "; "))
 }
 
-func waiterMatchesHostForDrain(w ComputeWaiterRecord, h ComputeHostRecord) bool {
-	return staticHostInfeasibilityReason(
+func (s *Service) waiterMatchesHostForDrain(w ComputeWaiterRecord, h ComputeHostRecord, hasDedicatedActiveLAN bool) bool {
+	return s.staticHostInfeasibilityReason(
 		h,
 		normalizeHostID(w.HostID),
 		normalizeHostIDs(w.HostIDs),
@@ -1229,10 +1275,11 @@ func waiterMatchesHostForDrain(w ComputeWaiterRecord, h ComputeHostRecord) bool 
 		w.Slots,
 		w.Exclusive,
 		w.EstMemGB,
+		hasDedicatedActiveLAN,
 	) == ""
 }
 
-func exclusiveWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRecord) *ComputeWaiterRecord {
+func (s *Service) exclusiveWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRecord, hasDedicatedActiveLAN bool) *ComputeWaiterRecord {
 	if !h.AllowExclusive || h.Status != "active" {
 		return nil
 	}
@@ -1241,7 +1288,7 @@ func exclusiveWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRec
 		if !w.Exclusive {
 			continue
 		}
-		if waiterMatchesHostForDrain(w, h) {
+		if s.waiterMatchesHostForDrain(w, h, hasDedicatedActiveLAN) {
 			return &w
 		}
 	}
@@ -1253,7 +1300,7 @@ func exclusiveWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRec
 // least DefaultComputeUnitLeaseTTLSec, so 1-slot fast-lane backfill yields and
 // lets h drain/offer without starving or sniping the aged waiter (including when
 // a blocking lease expires between waitlist sweeps).
-func starvedMultiSlotWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRecord, nowUnix int64) *ComputeWaiterRecord {
+func (s *Service) starvedMultiSlotWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRecord, nowUnix int64, hasDedicatedActiveLAN bool) *ComputeWaiterRecord {
 	if h.Status != "active" {
 		return nil
 	}
@@ -1265,7 +1312,7 @@ func starvedMultiSlotWaiterBlockingHost(waiters []ComputeWaiterRecord, h Compute
 		if w.CreatedAt <= 0 || nowUnix-w.CreatedAt < DefaultComputeUnitLeaseTTLSec {
 			continue
 		}
-		if !waiterMatchesHostForDrain(w, h) {
+		if !s.waiterMatchesHostForDrain(w, h, hasDedicatedActiveLAN) {
 			continue
 		}
 		return &w
@@ -1320,8 +1367,25 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 		}
 	}
 
+	hasDedicatedActiveLAN := s.hasNonSelfActiveLANHost(hosts, nowUnix)
 	out := make([]ComputeHostStatus, 0, len(hosts))
 	for _, h := range hosts {
+		protectSelfHost := reqHostID == "" && h.Kind == "lan" && s.isDaemonSelfHost(h)
+		effectiveMaxSlots := h.MaxSlots
+		effectiveMemReserveGB := h.MemReserveGB
+		effectiveInteractiveBias := h.InteractiveBias
+		if protectSelfHost {
+			if effectiveMaxSlots <= 0 || effectiveMaxSlots > defaultDaemonSelfHostMaxSlots {
+				effectiveMaxSlots = defaultDaemonSelfHostMaxSlots
+			}
+			if effectiveMemReserveGB < defaultDaemonSelfHostMemReserveGB {
+				effectiveMemReserveGB = defaultDaemonSelfHostMemReserveGB
+			}
+			if effectiveInteractiveBias < defaultDaemonSelfHostBias {
+				effectiveInteractiveBias = defaultDaemonSelfHostBias
+			}
+		}
+
 		st := ComputeHostStatus{
 			Host:         h,
 			ActiveLeases: activeByHost[h.HostID],
@@ -1377,9 +1441,9 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 			if freshPressure.SwapPressure == "critical" {
 				overloaded = true
 				overloadReason = "swap_pressure=critical"
-			} else if st.EffectiveMemAvailGB != nil && *st.EffectiveMemAvailGB < h.MemReserveGB+reqEstMem {
+			} else if st.EffectiveMemAvailGB != nil && *st.EffectiveMemAvailGB < effectiveMemReserveGB+reqEstMem {
 				overloaded = true
-				overloadReason = fmt.Sprintf("mem_avail=%.1fGB < reserve+need=%.1fGB", *st.EffectiveMemAvailGB, h.MemReserveGB+reqEstMem)
+				overloadReason = fmt.Sprintf("mem_avail=%.1fGB < reserve+need=%.1fGB", *st.EffectiveMemAvailGB, effectiveMemReserveGB+reqEstMem)
 			}
 			if !overloaded && loadRatio >= defaultCPUOverloadRatio {
 				overloaded = true
@@ -1416,9 +1480,9 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 		var blockingExcl *ComputeWaiterRecord
 		var blockingMultiSlot *ComputeWaiterRecord
 		if !reqExclusive && !req.Force {
-			blockingExcl = exclusiveWaiterBlockingHost(waitersAhead, h)
+			blockingExcl = s.exclusiveWaiterBlockingHost(waitersAhead, h, hasDedicatedActiveLAN)
 			if blockingExcl == nil && wd.FastLane && reqSlots == 1 {
-				blockingMultiSlot = starvedMultiSlotWaiterBlockingHost(waitersAhead, h, nowUnix)
+				blockingMultiSlot = s.starvedMultiSlotWaiterBlockingHost(waitersAhead, h, nowUnix, hasDedicatedActiveLAN)
 			}
 		}
 
@@ -1460,14 +1524,17 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 		case h.ExclusiveOnly && !reqExclusive && !req.Force:
 			st.Eligible = false
 			st.SkipReason = "host is exclusive_only (e.g. isolated benchmark box)"
-		case !reqExclusive && h.MaxSlots > 0 && reqSlots > h.MaxSlots && !req.Force:
+		case protectSelfHost && hasDedicatedActiveLAN && (reqExclusive || reqSlots >= 2):
 			st.Eligible = false
-			st.SkipReason = fmt.Sprintf("requested slots=%d exceeds host max_slots=%d", reqSlots, h.MaxSlots)
-		case h.MemTotalGB > 0 && reqEstMem > 0 && h.MemReserveGB+reqEstMem > h.MemTotalGB && !req.Force:
+			st.SkipReason = "daemon self-host reserves auto_pick for single-slot non-exclusive overflow while dedicated LAN hosts are active"
+		case !reqExclusive && effectiveMaxSlots > 0 && reqSlots > effectiveMaxSlots && !req.Force:
 			st.Eligible = false
-			maxEstMem := math.Max(0, h.MemTotalGB-h.MemReserveGB)
+			st.SkipReason = fmt.Sprintf("requested slots=%d exceeds host max_slots=%d", reqSlots, effectiveMaxSlots)
+		case h.MemTotalGB > 0 && reqEstMem > 0 && effectiveMemReserveGB+reqEstMem > h.MemTotalGB && !req.Force:
+			st.Eligible = false
+			maxEstMem := math.Max(0, h.MemTotalGB-effectiveMemReserveGB)
 			st.SkipReason = fmt.Sprintf("requested est_mem_gb=%.1fGB + reserve=%.1fGB (%.1fGB) exceeds host mem_total=%.1fGB (max est_mem_gb=%.1fGB)",
-				reqEstMem, h.MemReserveGB, h.MemReserveGB+reqEstMem, h.MemTotalGB, maxEstMem)
+				reqEstMem, effectiveMemReserveGB, effectiveMemReserveGB+reqEstMem, h.MemTotalGB, maxEstMem)
 		case st.ExclusiveHeld && !req.Force:
 			st.Eligible = false
 			st.SkipReason = "exclusive lease held"
@@ -1480,18 +1547,18 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 		case blockingMultiSlot != nil:
 			st.Eligible = false
 			st.SkipReason = fmt.Sprintf("draining for queued multi-slot waiter %s", blockingMultiSlot.AgentID)
-		case !reqExclusive && st.UsedSlots+reqSlots > h.MaxSlots && !req.Force:
+		case !reqExclusive && st.UsedSlots+reqSlots > effectiveMaxSlots && !req.Force:
 			st.Eligible = false
-			st.SkipReason = fmt.Sprintf("insufficient slots (%d/%d used, need %d)", st.UsedSlots, h.MaxSlots, reqSlots)
+			st.SkipReason = fmt.Sprintf("insufficient slots (%d/%d used, need %d)", st.UsedSlots, effectiveMaxSlots, reqSlots)
 		case overloaded && !req.Force:
 			st.Eligible = false
 			st.SkipReason = "overloaded (" + overloadReason + ")"
 		}
 
 		// Compute score (lower is better).
-		postSlots := float64(st.UsedSlots+reqSlots) / float64(max(1, h.MaxSlots))
+		postSlots := float64(st.UsedSlots+reqSlots) / float64(max(1, effectiveMaxSlots))
 		if reqExclusive {
-			postSlots = float64(st.UsedSlots) / float64(max(1, h.MaxSlots))
+			postSlots = float64(st.UsedSlots) / float64(max(1, effectiveMaxSlots))
 		}
 		var swapPenalty float64
 		if freshPressure != nil {
@@ -1503,7 +1570,7 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 			}
 		}
 		baseScore := math.Max(postSlots, math.Max(loadRatio, swapPenalty))
-		interactiveBias := h.InteractiveBias
+		interactiveBias := effectiveInteractiveBias
 		if h.Kind == "local" && interactiveBias < defaultLocalBias {
 			interactiveBias = defaultLocalBias
 		}
@@ -1515,7 +1582,9 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 		st.Score = math.Round((baseScore+interactiveBias+cloudBias-tagBonus)*1000) / 1000
 
 		// Recommended go test -p parallelism scaled by cores and pressure.
-		st.RecommendedGoP = computeRecommendedGoP(h, st.UsedSlots+reqSlots, freshPressure)
+		effectiveHost := h
+		effectiveHost.MaxSlots = effectiveMaxSlots
+		st.RecommendedGoP = computeRecommendedGoP(effectiveHost, st.UsedSlots+reqSlots, freshPressure)
 
 		out = append(out, st)
 	}
