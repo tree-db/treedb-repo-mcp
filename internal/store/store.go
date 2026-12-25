@@ -184,30 +184,33 @@ type Store struct {
 	queryEmbSem     chan struct{}
 	placeholderVec  []float32
 
-	syncStateMu          sync.RWMutex
-	syncStateGen         uint64
-	syncStateCache       map[string]SyncStateRecord
-	syncStateLoaded      map[string]bool
-	syncStatePersistedAt map[string]time.Time
-	codeGraphMu          sync.RWMutex
-	reachBuildMu         sync.Mutex
-	nativeReachGen       atomic.Uint64
-	reachDirtyBaseValid  bool
-	reachDirtyOverflow   bool
-	reachDirtyCap        int
-	reachDirtyCallees    map[string]struct{}
-	maintainMu           sync.Mutex
-	leafPackUnsupported  atomic.Bool
-	repoVectorHealthy    atomic.Pointer[repoVectorPolicyStamp]
-	hygieneStampMu       sync.RWMutex
-	colHygieneHealthy    map[*collections.Collection]colHygieneStamp
-	hygieneMemoMu        sync.Mutex
-	hygieneMemo          *storageHygieneMemoEntry
-	hygieneMemoGen       atomic.Uint64
-	hygieneMemoMaxAgeNs  atomic.Int64
-	hygieneCacheHits     atomic.Uint64
-	hygieneFullScans     atomic.Uint64
-	hygieneGCDryRuns     atomic.Uint64
+	syncStateMu                 sync.RWMutex
+	syncStateGen                uint64
+	syncStateCache              map[string]SyncStateRecord
+	syncStateLoaded             map[string]bool
+	syncStatePersistedAt        map[string]time.Time
+	codeGraphMu                 sync.RWMutex
+	reachBuildMu                sync.Mutex
+	nativeReachGen              atomic.Uint64
+	reachDirtyBaseValid         bool
+	reachDirtyOverflow          bool
+	reachDirtyCap               int
+	reachDirtyCallees           map[string]struct{}
+	reachFullRebuildRowsWritten atomic.Int64
+	reachFullRebuildRowsSkipped atomic.Int64
+	reachFullRebuildRowsDeleted atomic.Int64
+	maintainMu                  sync.Mutex
+	leafPackUnsupported         atomic.Bool
+	repoVectorHealthy           atomic.Pointer[repoVectorPolicyStamp]
+	hygieneStampMu              sync.RWMutex
+	colHygieneHealthy           map[*collections.Collection]colHygieneStamp
+	hygieneMemoMu               sync.Mutex
+	hygieneMemo                 *storageHygieneMemoEntry
+	hygieneMemoGen              atomic.Uint64
+	hygieneMemoMaxAgeNs         atomic.Int64
+	hygieneCacheHits            atomic.Uint64
+	hygieneFullScans            atomic.Uint64
+	hygieneGCDryRuns            atomic.Uint64
 
 	RepoChunks    *collections.Collection
 	RepoSymbols   *collections.Collection

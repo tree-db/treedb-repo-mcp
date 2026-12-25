@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -63,6 +64,43 @@ const nativeCGReachMetaFlagIncrementalSafe byte = 0x01
 // exceeding this budget fall back seamlessly to the streaming bounded-LRU
 // builder.
 var reachTransientGraphBudget int64 = 192 << 20
+
+var (
+	reachRebuildSemMu sync.Mutex
+	reachRebuildSem   chan struct{}
+)
+
+// reachRebuildConcurrencyLimit bounds concurrent full reachability rebuilds
+// across mounted repositories to at most min(4, max(1, runtime.NumCPU()/2))
+// so multi-repo syncs never saturate all host CPU cores.
+func reachRebuildConcurrencyLimit() int {
+	return min(4, max(1, runtime.NumCPU()/2))
+}
+
+func currentReachRebuildSem() chan struct{} {
+	reachRebuildSemMu.Lock()
+	defer reachRebuildSemMu.Unlock()
+	if reachRebuildSem == nil {
+		reachRebuildSem = make(chan struct{}, reachRebuildConcurrencyLimit())
+	}
+	return reachRebuildSem
+}
+
+func acquireReachRebuildSlot(ctx context.Context) (func(), error) {
+	sem := currentReachRebuildSem()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case sem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-sem })
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
 
 var (
 	nativeCGMetaDocID      = []byte{'m', nativeCGSep, 'r', 'e', 'a', 'd', 'y'}
@@ -1566,7 +1604,7 @@ func scanReachIDsKeyOnly(scan func(int, func([]byte) (bool, error)) (bool, error
 		_, err := scan(math.MaxInt, func(id []byte) (bool, error) {
 			visited = true
 			if bytes.HasPrefix(id, prefix) {
-				ids = append(ids, id)
+				ids = append(ids, bytes.Clone(id))
 				return true, nil
 			}
 			if bytes.Compare(id, prefix) > 0 {
@@ -2302,21 +2340,58 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 	}
 	stats.FallbackReason = fallbackReason
 
-	// Step 1: Hide and purge any stale reach records before streaming fresh
-	// batches so readers never observe partial or stale reach entries.
+	// Bound concurrent full reachability rebuilds across repositories so a
+	// fallback full rebuild never saturates host CPU cores.
+	releaseReachSlot, slotErr := acquireReachRebuildSlot(ctx)
+	if slotErr != nil {
+		return stats, slotErr
+	}
+	defer releaseReachSlot()
+
+	// Step 1: Hide the readiness marker before mutating reach records so
+	// readers fall back to live BFS while the rebuild is in progress, without
+	// purging existing `x\x1f...` rows up front so unchanged rows can be
+	// skipped during diff-before-write.
 	// Recheck ctx.Err() after acquiring both locks so a rebuild canceled while
-	// queued behind another rebuild never wipes a freshly published index.
+	// queued behind another rebuild never hides a freshly published index.
 	s.codeGraphMu.Lock()
 	if err := ctx.Err(); err != nil {
 		s.codeGraphMu.Unlock()
 		return stats, err
 	}
 	startGen = s.nativeReachGen.Load()
-	if err := s.deleteAllReachRecordsLocked(); err != nil {
+	s.resetReachDirtyTrackingLocked()
+	if _, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
 		s.codeGraphMu.Unlock()
-		return stats, err
+		return stats, fmt.Errorf("check native reach readiness marker: %w", err)
+	} else if found {
+		if _, err := s.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
+			s.codeGraphMu.Unlock()
+			return stats, fmt.Errorf("invalidate native reach readiness marker: %w", err)
+		}
 	}
 	s.codeGraphMu.Unlock()
+
+	// Step 1.5: Snapshot existing `x\x1f...` reach record IDs (key-only, zero
+	// value-log reads) so warm rebuilds only rewrite changed/new symbols and
+	// delete truly removed symbols instead of churning all reach records.
+	s.codeGraphMu.RLock()
+	if s.nativeReachGen.Load() != startGen {
+		s.codeGraphMu.RUnlock()
+		return NativeReachStats{}, nil
+	}
+	existingIDs, scanExistingErr := scanReachIDsKeyOnly(s.CodeGraphAdj.ScanDocumentIDsFunc)
+	s.codeGraphMu.RUnlock()
+	if scanExistingErr != nil {
+		return stats, fmt.Errorf("scan existing native reach records: %w", scanExistingErr)
+	}
+	if len(existingIDs) > 1 && !slices.IsSortedFunc(existingIDs, bytes.Compare) {
+		slices.SortFunc(existingIDs, bytes.Compare)
+	}
+	var seenExisting []bool
+	if len(existingIDs) > 0 {
+		seenExisting = make([]bool, len(existingIDs))
+	}
 
 	type kvSpan struct {
 		idOff, idLen   int
@@ -2330,6 +2405,22 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 	idSlab := make([]byte, 0, reachBuildBatchSize*24)
 	docSlab := make([]byte, 0, reachBuildFlushBytes)
 	var payloadScratch []byte
+	var diffReadBuf []byte
+
+	resetBatchBuffers := func() {
+		spans = spans[:0]
+		idSlab = idSlab[:0]
+		docSlab = docSlab[:0]
+		if cap(docSlab) > reachBuildFlushBytes*2 {
+			docSlab = make([]byte, 0, reachBuildFlushBytes)
+		}
+		if cap(payloadScratch) > 1*1024*1024 {
+			payloadScratch = nil
+		}
+		if cap(diffReadBuf) > 1*1024*1024 {
+			diffReadBuf = nil
+		}
+	}
 
 	flushBatch := func() error {
 		if len(spans) == 0 {
@@ -2345,13 +2436,106 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 		sort.Slice(items, func(i, j int) bool {
 			return bytes.Compare(items[i].id, items[j].id) < 0
 		})
-		ids := make([][]byte, len(items))
-		docs := make([][]byte, len(items))
-		for i, it := range items {
-			ids[i] = it.id
-			docs[i] = it.doc
+
+		// Cold build (no pre-existing reach rows): fast pure-insert path.
+		if len(existingIDs) == 0 {
+			ids := make([][]byte, len(items))
+			docs := make([][]byte, len(items))
+			for i, it := range items {
+				ids[i] = it.id
+				docs[i] = it.doc
+			}
+
+			s.codeGraphMu.Lock()
+			if err := ctx.Err(); err != nil {
+				s.codeGraphMu.Unlock()
+				return err
+			}
+			if s.nativeReachGen.Load() != startGen {
+				s.codeGraphMu.Unlock()
+				return errReachBuildAborted
+			}
+			insErr := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(ids, docs)
+			s.codeGraphMu.Unlock()
+			if insErr != nil {
+				return fmt.Errorf("insert native reach records: %w", insErr)
+			}
+			s.reachFullRebuildRowsWritten.Add(int64(len(items)))
+			resetBatchBuffers()
+			return nil
 		}
 
+		// Warm rebuild: diff against existing TreeDB rows under RLock and only
+		// acquire the write lock for changed or newly created symbols.
+		var existingCandidates []kvDoc
+		var insertItems []kvDoc
+		for _, it := range items {
+			if idx, ok := slices.BinarySearchFunc(existingIDs, it.id, bytes.Compare); ok {
+				seenExisting[idx] = true
+				existingCandidates = append(existingCandidates, it)
+			} else {
+				insertItems = append(insertItems, it)
+			}
+		}
+
+		var changedItems []kvDoc
+		var skippedCount int64
+		if len(existingCandidates) > 0 {
+			s.codeGraphMu.RLock()
+			if err := ctx.Err(); err != nil {
+				s.codeGraphMu.RUnlock()
+				return err
+			}
+			if s.nativeReachGen.Load() != startGen {
+				s.codeGraphMu.RUnlock()
+				return errReachBuildAborted
+			}
+			for _, it := range existingCandidates {
+				existing, found, gErr := getIntoWithRetryBuf(s.CodeGraphAdj, it.id, diffReadBuf)
+				if gErr != nil {
+					s.codeGraphMu.RUnlock()
+					return fmt.Errorf("read existing native reach record: %w", gErr)
+				}
+				if !found {
+					insertItems = append(insertItems, it)
+					continue
+				}
+				diffReadBuf = existing
+				if bytes.Equal(existing, it.doc) {
+					skippedCount++
+					continue
+				}
+				changedItems = append(changedItems, it)
+			}
+			s.codeGraphMu.RUnlock()
+		}
+
+		if len(changedItems) == 0 && len(insertItems) == 0 {
+			if skippedCount > 0 {
+				s.reachFullRebuildRowsSkipped.Add(skippedCount)
+			}
+			resetBatchBuffers()
+			return nil
+		}
+
+		var updateItems []collections.UpdateBatchItem
+		if len(changedItems) > 0 {
+			updateItems = make([]collections.UpdateBatchItem, len(changedItems))
+			for i := range changedItems {
+				docCopy := changedItems[i].doc
+				updateItems[i] = collections.UpdateBatchItem{
+					DocumentID: changedItems[i].id,
+					Update: func(existing []byte) ([]byte, bool, error) {
+						if bytes.Equal(existing, docCopy) {
+							return nil, false, nil
+						}
+						return docCopy, true, nil
+					},
+				}
+			}
+		}
+
+		var writtenCount int64
 		s.codeGraphMu.Lock()
 		if err := ctx.Err(); err != nil {
 			s.codeGraphMu.Unlock()
@@ -2361,20 +2545,49 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 			s.codeGraphMu.Unlock()
 			return errReachBuildAborted
 		}
-		insErr := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(ids, docs)
+		if len(updateItems) > 0 {
+			results, upErr := s.CodeGraphAdj.UpdateBatch(updateItems)
+			if upErr != nil {
+				s.codeGraphMu.Unlock()
+				return fmt.Errorf("update native reach records: %w", upErr)
+			}
+			for i, res := range results {
+				if !res.Matched {
+					insertItems = append(insertItems, changedItems[i])
+				} else if res.Modified {
+					writtenCount++
+				} else {
+					skippedCount++
+				}
+			}
+		}
+		if len(insertItems) > 0 {
+			if len(insertItems) > 1 {
+				sort.Slice(insertItems, func(i, j int) bool {
+					return bytes.Compare(insertItems[i].id, insertItems[j].id) < 0
+				})
+			}
+			ids := make([][]byte, len(insertItems))
+			docs := make([][]byte, len(insertItems))
+			for i, it := range insertItems {
+				ids[i] = it.id
+				docs[i] = it.doc
+			}
+			if insErr := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(ids, docs); insErr != nil {
+				s.codeGraphMu.Unlock()
+				return fmt.Errorf("insert native reach records: %w", insErr)
+			}
+			writtenCount += int64(len(insertItems))
+		}
 		s.codeGraphMu.Unlock()
-		if insErr != nil {
-			return fmt.Errorf("insert native reach records: %w", insErr)
+
+		if skippedCount > 0 {
+			s.reachFullRebuildRowsSkipped.Add(skippedCount)
 		}
-		spans = spans[:0]
-		idSlab = idSlab[:0]
-		docSlab = docSlab[:0]
-		if cap(docSlab) > reachBuildFlushBytes*2 {
-			docSlab = make([]byte, 0, reachBuildFlushBytes)
+		if writtenCount > 0 {
+			s.reachFullRebuildRowsWritten.Add(writtenCount)
 		}
-		if cap(payloadScratch) > 1*1024*1024 {
-			payloadScratch = nil
-		}
+		resetBatchBuffers()
 		return nil
 	}
 
@@ -2525,6 +2738,36 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 				}
 				return stats, err
 			}
+		}
+	}
+
+	// Step 3.5: Delete only truly removed reach records (existing symbols that
+	// were not emitted during this rebuild).
+	if len(existingIDs) > 0 {
+		var staleIDs [][]byte
+		for i, id := range existingIDs {
+			if !seenExisting[i] {
+				staleIDs = append(staleIDs, id)
+			}
+		}
+		const deleteBatchSize = 4096
+		for start := 0; start < len(staleIDs); start += deleteBatchSize {
+			end := min(start+deleteBatchSize, len(staleIDs))
+			s.codeGraphMu.Lock()
+			if err := ctx.Err(); err != nil {
+				s.codeGraphMu.Unlock()
+				return stats, err
+			}
+			if s.nativeReachGen.Load() != startGen {
+				s.codeGraphMu.Unlock()
+				return NativeReachStats{}, nil
+			}
+			_, delErr := s.CodeGraphAdj.DeleteBatch(staleIDs[start:end])
+			s.codeGraphMu.Unlock()
+			if delErr != nil {
+				return stats, fmt.Errorf("delete stale native reach records: %w", delErr)
+			}
+			s.reachFullRebuildRowsDeleted.Add(int64(end - start))
 		}
 	}
 
@@ -2724,6 +2967,12 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 			err := view.ScanCallees(caller, nil, func(e NativeCodeGraphEdge) bool {
 				if !budget.charge() {
 					return false
+				}
+				// Both reach builders treat test and file-scope callers as
+				// terminal (never expanded past hop 1), so incoming paths never
+				// traverse forward through a test or file-scope edge.
+				if e.IsTest || e.CallerKind == "file" {
+					return true
 				}
 				addTarget := func(target string) bool {
 					if target == "" {
