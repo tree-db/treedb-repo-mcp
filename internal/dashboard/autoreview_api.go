@@ -24,12 +24,19 @@ func writeAutoReviewError(w http.ResponseWriter, status int, msg string) {
 func (h *Handler) autoReviewSummary() map[string]any {
 	if h == nil || h.md == nil {
 		return map[string]any{
-			"enabled": false,
-			"counts":  autoreview.ReviewCounts{},
-			"rollups": autoreview.ReviewSummary{ByRunnerModel: []autoreview.RunnerModelRollup{}},
+			"enabled":              false,
+			"quota_paused":         false,
+			"quota_cooldown_until": "",
+			"counts":               autoreview.ReviewCounts{},
+			"rollups":              autoreview.ReviewSummary{ByRunnerModel: []autoreview.RunnerModelRollup{}},
 		}
 	}
 	cfg := h.md.AutoReviewConfig()
+	mgr := h.md.AutoReviewManager()
+	var quotaSnap autoreview.ManagerStatusSnapshot
+	if mgr != nil {
+		quotaSnap = mgr.StatusSnapshot()
+	}
 	summary := autoreview.ReviewSummary{
 		ByRunnerModel: []autoreview.RunnerModelRollup{},
 	}
@@ -41,9 +48,11 @@ func (h *Handler) autoReviewSummary() map[string]any {
 			}
 		}
 	}
-	return map[string]any{
+	out := map[string]any{
 		"enabled":              cfg.Enabled,
-		"running_manager":      h.md.AutoReviewManager() != nil,
+		"running_manager":      mgr != nil,
+		"quota_paused":         quotaSnap.QuotaPaused,
+		"quota_cooldown_until": quotaSnap.QuotaCooldownUntil,
 		"mode":                 cfg.EffectiveMode(),
 		"allowlist":            cfg.Allowlist,
 		"denylist":             cfg.Denylist,
@@ -56,6 +65,10 @@ func (h *Handler) autoReviewSummary() map[string]any {
 		"counts":               summary.Counts,
 		"rollups":              summary,
 	}
+	if quotaSnap.LastQuotaError != "" {
+		out["last_quota_error"] = quotaSnap.LastQuotaError
+	}
+	return out
 }
 
 func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +79,8 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 	if h == nil || h.md == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"enabled":              false,
+			"quota_paused":         false,
+			"quota_cooldown_until": "",
 			"mode":                 config.DefaultAutoReviewMode,
 			"allowlist":            []string{},
 			"denylist":             []string{},
@@ -83,6 +98,11 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := h.md.AutoReviewConfig()
+	mgr := h.md.AutoReviewManager()
+	var quotaSnap autoreview.ManagerStatusSnapshot
+	if mgr != nil {
+		quotaSnap = mgr.StatusSnapshot()
+	}
 	q := r.URL.Query()
 	repoFilter := strings.TrimSpace(q.Get("repo"))
 	statusFilter := strings.TrimSpace(q.Get("status"))
@@ -123,9 +143,11 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 	if denylist == nil {
 		denylist = []string{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"enabled":              cfg.Enabled,
-		"running_manager":      h.md.AutoReviewManager() != nil,
+		"running_manager":      mgr != nil,
+		"quota_paused":         quotaSnap.QuotaPaused,
+		"quota_cooldown_until": quotaSnap.QuotaCooldownUntil,
 		"mode":                 cfg.EffectiveMode(),
 		"allowlist":            allowlist,
 		"denylist":             denylist,
@@ -138,7 +160,11 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		"counts":               summary.Counts,
 		"rollups":              summary,
 		"items":                items,
-	})
+	}
+	if quotaSnap.LastQuotaError != "" {
+		resp["last_quota_error"] = quotaSnap.LastQuotaError
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleAutoReviewsRun(w http.ResponseWriter, r *http.Request) {

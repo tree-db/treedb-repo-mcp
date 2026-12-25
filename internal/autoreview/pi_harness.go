@@ -575,6 +575,7 @@ func runPiFollowUpRounds(
 			}
 			canRetry := attempt < maxPiFollowUpInfraRetries &&
 				sessionSnapErr == nil &&
+				!IsProviderQuotaExhaustedError(roundPiErr) &&
 				(IsRetryableInfraError(roundPiErr) || isRefusal) &&
 				ctx.Err() == nil &&
 				runCtx.Err() == nil
@@ -2102,6 +2103,48 @@ func decodePiUsageObject(data []byte) (input, output, cacheRead, cacheWrite, rea
 
 var gitRetryableHTTPRe = regexp.MustCompile(`\bthe requested url returned error:\s*(?:429|500|502|503|504)\b`)
 
+// IsProviderQuotaExhaustedError reports whether err indicates an LLM provider-wide
+// usage limit, billing hard cap, or quota exhaustion window (distinct from GitHub
+// REST rate limiting) that should trip the manager-wide quota circuit breaker.
+func IsProviderQuotaExhaustedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ghErr *GitHubAPIError
+	if errors.As(err, &ghErr) {
+		return false
+	}
+	return isProviderQuotaExhaustedMsg(err.Error())
+}
+
+func isProviderQuotaExhaustedErr(err error) bool {
+	return IsProviderQuotaExhaustedError(err)
+}
+
+func isProviderQuotaExhaustedMsg(msg string) bool {
+	if strings.TrimSpace(msg) == "" {
+		return false
+	}
+	low := strings.ToLower(msg)
+	for _, needle := range []string{
+		"usage limit has been reached",
+		"usage limit reached",
+		"hit your usage limit",
+		"reached your usage limit",
+		"quota exceeded",
+		"exceeded your current quota",
+		"insufficient_quota",
+		"billing hard limit",
+		"billing_hard_limit",
+		"codex_review_unavailable_quota",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsRetryableInfraError reports whether err represents a transient runner,
 // MCP, network, timeout, or missing-binary failure eligible for bounded retry.
 func IsRetryableInfraError(err error) bool {
@@ -2113,6 +2156,9 @@ func IsRetryableInfraError(err error) bool {
 	}
 	var ghErr *GitHubAPIError
 	if errors.As(err, &ghErr) && ghErr.IsRateLimited {
+		return true
+	}
+	if IsProviderQuotaExhaustedError(err) {
 		return true
 	}
 	var pathErr *os.PathError

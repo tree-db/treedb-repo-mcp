@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
@@ -66,7 +67,25 @@ type ManagerConfig struct {
 	RemediationDispatcher  RemediationDispatcher
 	RemediationRecipient   string
 	QueueSize              int
+	QuotaCooldown          time.Duration
+	NowFn                  func() time.Time
 	Logf                   func(string, ...any)
+}
+
+// DefaultProviderQuotaCooldown is the default manager-wide pause window when an
+// LLM runner hits provider-wide usage/quota exhaustion.
+const DefaultProviderQuotaCooldown = 15 * time.Minute
+
+// ErrProviderQuotaPaused indicates auto-review execution is temporarily paused
+// by the manager-wide provider quota circuit breaker.
+var ErrProviderQuotaPaused = errors.New("autoreview: paused by provider quota circuit breaker")
+
+// ManagerStatusSnapshot reports live provider quota circuit-breaker status for
+// operator telemetry and /api/auto-reviews responses.
+type ManagerStatusSnapshot struct {
+	QuotaPaused        bool   `json:"quota_paused"`
+	QuotaCooldownUntil string `json:"quota_cooldown_until"`
+	LastQuotaError     string `json:"last_quota_error,omitempty"`
 }
 
 type pendingReleaseEntry struct {
@@ -82,21 +101,44 @@ type retryTimerEntry struct {
 	timer          *time.Timer
 }
 
+type workerPermit struct {
+	cand    PRCandidate
+	recID   string
+	effMode string
+	isProbe bool
+	epoch   uint64
+}
+
+type workerRunContext struct {
+	fromWorker bool
+	isProbe    bool
+	probeEpoch uint64
+}
+
 // Manager orchestrates bounded concurrent PR auto-review workers backed by Store,
 // safe PR-ref fetching, sandboxed CLI MCP execution, and GitHub posting.
 type Manager struct {
 	store                        *Store
 	cfg                          config.AutoReviewConfig
 	mcpBaseURL                   string
+	skillPrompt                  string
 	repoDirResolver              RepoDirResolver
 	staticAnalyzers              *AnalyzerRegistry
 	runner                       Runner
+	ownsDefaultRunner            bool
+	passRunnerFactory            PassRunnerFactory
+	pass3Defender                Pass3Defender
+	guardMemoryWriter            GuardMemoryWriter
+	invariantMatcher             InvariantMatcher
+	traceStore                   *traces.TraceStore
 	poster                       Poster
 	remediationDispatcher        RemediationDispatcher
 	remediationRecipient         string
 	logf                         func(string, ...any)
 	maxConcurrency               int
 	timeout                      time.Duration
+	nowFn                        atomic.Pointer[func() time.Time]
+	quotaCooldown                time.Duration
 	retryBackoffFn               func(attempt int, err error) time.Duration // optional override for tests
 	retryQueueFullWait           time.Duration                              // optional override for tests
 	retryRefillRetryDelay        time.Duration                              // optional override for tests
@@ -128,6 +170,16 @@ type Manager struct {
 	retryRefillTimerSeq  uint64
 	retryRefillTimer     *time.Timer
 	retryRefillFailures  int
+	quotaTripped         bool
+	quotaCooldownUntil   time.Time
+	quotaProbeInFlight   bool
+	quotaEpoch           uint64
+	lastQuotaError       string
+	quotaTimerSeq        uint64
+	quotaTimer           *time.Timer
+	quotaNotifyCh        chan struct{}
+	quotaDeferred        []PRCandidate
+	quotaDeferredModes   map[string]string
 	wg                   sync.WaitGroup
 }
 
@@ -175,81 +227,20 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		apiBase = DefaultGitHubAPIBase
 	}
 
-	runner := cfg.Runner
-	if cfg.Config.EffectivePipelineMode() == config.AutoReviewPipelineMultipass {
-		pass3 := cfg.Pass3Defender
-		if runner == nil {
-			if pass3 == nil {
-				pass3 = &DefaultDefender{
-					Config:        cfg.Config,
-					SkillPrompt:   cfg.SkillPrompt,
-					MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
-					Timeout:       timeout,
-					RunnerFactory: cfg.PassRunnerFactory,
-					GuardWriter:   cfg.GuardMemoryWriter,
-					TraceStore:    cfg.TraceStore,
-					Logf:          cfg.Logf,
-				}
-			}
-			runner = &MultiPassRunner{
-				Config:           cfg.Config,
-				SkillPrompt:      cfg.SkillPrompt,
-				MCPBaseURL:       strings.TrimSpace(cfg.MCPBaseURL),
-				Timeout:          timeout,
-				RunnerFactory:    cfg.PassRunnerFactory,
-				Pass3:            pass3,
-				InvariantMatcher: cfg.InvariantMatcher,
-				TraceStore:       cfg.TraceStore,
-				Logf:             cfg.Logf,
-			}
-		} else if _, ok := runner.(reviewV2Runner); !ok {
-			supplied := runner
-			suppliedFactory := func(int, config.PassConfig) Runner {
-				return supplied
-			}
-			if pass3 == nil {
-				pass3 = &DefaultDefender{
-					Config:        cfg.Config,
-					SkillPrompt:   cfg.SkillPrompt,
-					MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
-					Timeout:       timeout,
-					RunnerFactory: suppliedFactory,
-					GuardWriter:   cfg.GuardMemoryWriter,
-					TraceStore:    cfg.TraceStore,
-					Logf:          cfg.Logf,
-				}
-			}
-			runner = &MultiPassRunner{
-				Config:           cfg.Config,
-				SkillPrompt:      cfg.SkillPrompt,
-				MCPBaseURL:       strings.TrimSpace(cfg.MCPBaseURL),
-				Timeout:          timeout,
-				RunnerFactory:    suppliedFactory,
-				Pass3:            pass3,
-				InvariantMatcher: cfg.InvariantMatcher,
-				TraceStore:       cfg.TraceStore,
-				Logf:             cfg.Logf,
-			}
-		}
-	} else if runner == nil {
-		runner = &CLIRunner{
-			Runner:            cfg.Config.EffectiveRunner(),
-			Bin:               strings.TrimSpace(cfg.Config.RunnerBin),
-			PrefixArgs:        append([]string(nil), cfg.Config.RunnerPrefixArgs...),
-			Provider:          strings.TrimSpace(cfg.Config.RunnerProvider),
-			Model:             strings.TrimSpace(cfg.Config.RunnerModel),
-			Effort:            strings.TrimSpace(cfg.Config.RunnerEffort),
-			Extension:         strings.TrimSpace(cfg.Config.RunnerExtension),
-			MaxFollowupRounds: cfg.Config.MaxFollowupRounds,
-			Args:              append([]string(nil), cfg.Config.RunnerArgs...),
-			MCPBaseURL:        strings.TrimSpace(cfg.MCPBaseURL),
-			MCPProfile:        cfg.Config.EffectiveMCPProfile(),
-			SkillPrompt:       cfg.SkillPrompt,
-			TraceStore:        cfg.TraceStore,
-			Timeout:           timeout,
-			Logf:              cfg.Logf,
-		}
-	}
+	ownsDefaultRunner := cfg.Runner == nil
+	runner := buildConfiguredRunner(
+		cfg.Config,
+		timeout,
+		cfg.SkillPrompt,
+		cfg.MCPBaseURL,
+		cfg.Runner,
+		cfg.PassRunnerFactory,
+		cfg.Pass3Defender,
+		cfg.GuardMemoryWriter,
+		cfg.InvariantMatcher,
+		cfg.TraceStore,
+		cfg.Logf,
+	)
 
 	poster := cfg.Poster
 	if poster == nil {
@@ -264,19 +255,27 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		}
 	}
 
-	return &Manager{
+	mgr := &Manager{
 		store:                 cfg.Store,
 		cfg:                   cfg.Config,
 		mcpBaseURL:            strings.TrimSpace(cfg.MCPBaseURL),
+		skillPrompt:           cfg.SkillPrompt,
 		repoDirResolver:       cfg.RepoDirResolver,
 		staticAnalyzers:       staticAnalyzers,
 		runner:                runner,
+		ownsDefaultRunner:     ownsDefaultRunner,
+		passRunnerFactory:     cfg.PassRunnerFactory,
+		pass3Defender:         cfg.Pass3Defender,
+		guardMemoryWriter:     cfg.GuardMemoryWriter,
+		invariantMatcher:      cfg.InvariantMatcher,
+		traceStore:            cfg.TraceStore,
 		poster:                poster,
 		remediationDispatcher: cfg.RemediationDispatcher,
 		remediationRecipient:  strings.TrimSpace(cfg.RemediationRecipient),
 		logf:                  cfg.Logf,
 		maxConcurrency:        maxConc,
 		timeout:               timeout,
+		quotaCooldown:         cfg.QuotaCooldown,
 		queue:                 make(chan PRCandidate, queueSize),
 		stopCh:                make(chan struct{}),
 		inQueued:              make(map[string]string),
@@ -284,7 +283,677 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		inFlightRetries:       make(map[string]int),
 		pendingReleases:       make(map[string]pendingReleaseEntry),
 		retryTimers:           make(map[string]*retryTimerEntry),
-	}, nil
+		quotaNotifyCh:         make(chan struct{}),
+		quotaDeferredModes:    make(map[string]string),
+	}
+	if cfg.NowFn != nil {
+		fn := cfg.NowFn
+		mgr.nowFn.Store(&fn)
+	}
+	return mgr, nil
+}
+
+func buildConfiguredRunner(
+	arCfg config.AutoReviewConfig,
+	timeout time.Duration,
+	skillPrompt string,
+	mcpBaseURL string,
+	supplied Runner,
+	passFactory PassRunnerFactory,
+	pass3 Pass3Defender,
+	guardWriter GuardMemoryWriter,
+	invMatcher InvariantMatcher,
+	traceStore *traces.TraceStore,
+	logf func(string, ...any),
+) Runner {
+	runner := supplied
+	if arCfg.EffectivePipelineMode() == config.AutoReviewPipelineMultipass {
+		if runner == nil {
+			if pass3 == nil {
+				pass3 = &DefaultDefender{
+					Config:        arCfg,
+					SkillPrompt:   skillPrompt,
+					MCPBaseURL:    strings.TrimSpace(mcpBaseURL),
+					Timeout:       timeout,
+					RunnerFactory: passFactory,
+					GuardWriter:   guardWriter,
+					TraceStore:    traceStore,
+					Logf:          logf,
+				}
+			}
+			runner = &MultiPassRunner{
+				Config:           arCfg,
+				SkillPrompt:      skillPrompt,
+				MCPBaseURL:       strings.TrimSpace(mcpBaseURL),
+				Timeout:          timeout,
+				RunnerFactory:    passFactory,
+				Pass3:            pass3,
+				InvariantMatcher: invMatcher,
+				TraceStore:       traceStore,
+				Logf:             logf,
+			}
+		} else if _, ok := runner.(reviewV2Runner); !ok {
+			sup := runner
+			suppliedFactory := func(int, config.PassConfig) Runner {
+				return sup
+			}
+			if pass3 == nil {
+				pass3 = &DefaultDefender{
+					Config:        arCfg,
+					SkillPrompt:   skillPrompt,
+					MCPBaseURL:    strings.TrimSpace(mcpBaseURL),
+					Timeout:       timeout,
+					RunnerFactory: suppliedFactory,
+					GuardWriter:   guardWriter,
+					TraceStore:    traceStore,
+					Logf:          logf,
+				}
+			}
+			runner = &MultiPassRunner{
+				Config:           arCfg,
+				SkillPrompt:      skillPrompt,
+				MCPBaseURL:       strings.TrimSpace(mcpBaseURL),
+				Timeout:          timeout,
+				RunnerFactory:    suppliedFactory,
+				Pass3:            pass3,
+				InvariantMatcher: invMatcher,
+				TraceStore:       traceStore,
+				Logf:             logf,
+			}
+		}
+	} else if runner == nil {
+		runner = &CLIRunner{
+			Runner:            arCfg.EffectiveRunner(),
+			Bin:               strings.TrimSpace(arCfg.RunnerBin),
+			PrefixArgs:        append([]string(nil), arCfg.RunnerPrefixArgs...),
+			Provider:          strings.TrimSpace(arCfg.RunnerProvider),
+			Model:             strings.TrimSpace(arCfg.RunnerModel),
+			Effort:            strings.TrimSpace(arCfg.RunnerEffort),
+			Extension:         strings.TrimSpace(arCfg.RunnerExtension),
+			MaxFollowupRounds: arCfg.MaxFollowupRounds,
+			Args:              append([]string(nil), arCfg.RunnerArgs...),
+			MCPBaseURL:        strings.TrimSpace(mcpBaseURL),
+			MCPProfile:        arCfg.EffectiveMCPProfile(),
+			SkillPrompt:       skillPrompt,
+			TraceStore:        traceStore,
+			Timeout:           timeout,
+			Logf:              logf,
+		}
+	}
+	return runner
+}
+
+func (m *Manager) now() time.Time {
+	if m != nil {
+		if fnPtr := m.nowFn.Load(); fnPtr != nil && *fnPtr != nil {
+			return (*fnPtr)().UTC()
+		}
+		if m.store != nil {
+			return m.store.now()
+		}
+	}
+	return time.Now().UTC()
+}
+
+// SetNowFunc overrides the manager clock (intended for deterministic tests)
+// and wakes any quota circuit-breaker waiters if the active cooldown has elapsed.
+func (m *Manager) SetNowFunc(fn func() time.Time) {
+	if m == nil {
+		return
+	}
+	if fn == nil {
+		m.nowFn.Store(nil)
+	} else {
+		f := fn
+		m.nowFn.Store(&f)
+	}
+	m.WakeQuotaWaiters()
+}
+
+// SetQuotaCooldown overrides the provider quota circuit-breaker cooldown duration
+// (<= 0 restores DefaultProviderQuotaCooldown).
+func (m *Manager) SetQuotaCooldown(d time.Duration) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.quotaCooldown = d
+	m.mu.Unlock()
+}
+
+// WakeQuotaWaiters wakes any workers waiting on the provider quota circuit breaker
+// once the active cooldown window has elapsed.
+func (m *Manager) WakeQuotaWaiters() {
+	if m == nil {
+		return
+	}
+	now := m.now()
+	m.mu.Lock()
+	if !m.quotaTripped || (!m.quotaProbeInFlight && !now.Before(m.quotaCooldownUntil)) {
+		m.notifyQuotaWaitersLocked()
+	}
+	m.mu.Unlock()
+}
+
+// ResetQuotaCircuitBreaker clears any active provider quota cooldown and resumes
+// normal parallel review execution immediately.
+func (m *Manager) ResetQuotaCircuitBreaker() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.clearQuotaCircuitBreakerLocked()
+	m.mu.Unlock()
+}
+
+// UpdateConfig validates and applies updated auto-review settings at runtime.
+// If the effective runner, provider, model, binary, extension, or multi-pass
+// model/runner configuration changed, any active provider quota circuit breaker
+// is cleared immediately so queued reviews resume on the new provider/model.
+func (m *Manager) UpdateConfig(newCfg config.AutoReviewConfig) error {
+	if m == nil {
+		return errors.New("autoreview: nil manager")
+	}
+	if err := newCfg.Validate(); err != nil {
+		return fmt.Errorf("autoreview: invalid config: %w", err)
+	}
+	timeout, err := newCfg.EffectiveTimeout()
+	if err != nil {
+		return fmt.Errorf("autoreview: %w", err)
+	}
+	m.mu.Lock()
+	modelChanged := providerModelConfigKey(m.cfg) != providerModelConfigKey(newCfg)
+	m.cfg = newCfg
+	m.timeout = timeout
+	if m.ownsDefaultRunner {
+		m.runner = buildConfiguredRunner(
+			newCfg,
+			timeout,
+			m.skillPrompt,
+			m.mcpBaseURL,
+			nil,
+			m.passRunnerFactory,
+			m.pass3Defender,
+			m.guardMemoryWriter,
+			m.invariantMatcher,
+			m.traceStore,
+			m.logf,
+		)
+	}
+	if modelChanged {
+		m.clearQuotaCircuitBreakerLocked()
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+// StatusSnapshot returns the live provider quota circuit-breaker status for
+// operator dashboards and /api/auto-reviews responses.
+func (m *Manager) StatusSnapshot() ManagerStatusSnapshot {
+	if m == nil {
+		return ManagerStatusSnapshot{}
+	}
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.quotaTripped {
+		return ManagerStatusSnapshot{}
+	}
+	cooling := !m.quotaCooldownUntil.IsZero() && now.Before(m.quotaCooldownUntil)
+	if !cooling && !m.quotaProbeInFlight {
+		if len(m.quotaDeferred) > 0 || len(m.queue) > 0 {
+			m.notifyQuotaWaitersLocked()
+		}
+		return ManagerStatusSnapshot{
+			QuotaPaused:        false,
+			QuotaCooldownUntil: "",
+			LastQuotaError:     m.lastQuotaError,
+		}
+	}
+	untilISO := ""
+	if !m.quotaCooldownUntil.IsZero() {
+		untilISO = m.quotaCooldownUntil.UTC().Format(time.RFC3339)
+	}
+	return ManagerStatusSnapshot{
+		QuotaPaused:        true,
+		QuotaCooldownUntil: untilISO,
+		LastQuotaError:     m.lastQuotaError,
+	}
+}
+
+func providerModelConfigKey(cfg config.AutoReviewConfig) string {
+	p1 := cfg.EffectivePassConfig(1)
+	p2 := cfg.EffectivePassConfig(2)
+	p3 := cfg.EffectivePassConfig(3)
+	return strings.Join([]string{
+		cfg.EffectiveRunner(),
+		strings.TrimSpace(cfg.RunnerBin),
+		strings.ToLower(strings.TrimSpace(cfg.RunnerProvider)),
+		strings.TrimSpace(cfg.RunnerModel),
+		strings.TrimSpace(cfg.RunnerExtension),
+		cfg.EffectivePipelineMode(),
+		p1.Runner, p1.Model,
+		p2.Runner, p2.Model,
+		p3.Runner, p3.Model,
+	}, "\x00")
+}
+
+func (m *Manager) runtimeConfigSnapshot() (config.AutoReviewConfig, time.Duration, Runner) {
+	m.mu.Lock()
+	cfg := m.cfg
+	timeout := m.timeout
+	runner := m.runner
+	m.mu.Unlock()
+	return cfg, timeout, runner
+}
+
+func (m *Manager) effectiveQuotaCooldownLocked() time.Duration {
+	if m.quotaCooldown > 0 {
+		return m.quotaCooldown
+	}
+	return DefaultProviderQuotaCooldown
+}
+
+func (m *Manager) quotaNotifyChanLocked() chan struct{} {
+	if m.quotaNotifyCh == nil {
+		m.quotaNotifyCh = make(chan struct{})
+	}
+	return m.quotaNotifyCh
+}
+
+func (m *Manager) notifyQuotaWaitersLocked() {
+	if m.quotaNotifyCh != nil {
+		close(m.quotaNotifyCh)
+	}
+	m.quotaNotifyCh = make(chan struct{})
+}
+
+func (m *Manager) stopQuotaTimerLocked() {
+	m.quotaTimerSeq++
+	if m.quotaTimer != nil {
+		if m.quotaTimer.Stop() {
+			m.wg.Done()
+		}
+		m.quotaTimer = nil
+	}
+}
+
+func (m *Manager) ensureQuotaTimerLocked(now time.Time) {
+	if !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		return
+	}
+	if !m.quotaTripped || !now.Before(m.quotaCooldownUntil) {
+		return
+	}
+	if m.quotaTimer != nil {
+		return
+	}
+	delay := m.quotaCooldownUntil.Sub(now)
+	if delay < 0 {
+		delay = 0
+	}
+	m.quotaTimerSeq++
+	seq := m.quotaTimerSeq
+	m.wg.Add(1)
+	m.quotaTimer = time.AfterFunc(delay, func() {
+		defer m.wg.Done()
+		nowFire := m.now()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.quotaTimerSeq == seq {
+			m.quotaTimer = nil
+		}
+		if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) || !m.quotaTripped {
+			return
+		}
+		if nowFire.Before(m.quotaCooldownUntil) {
+			if m.nowFn.Load() == nil {
+				m.ensureQuotaTimerLocked(nowFire)
+			}
+			return
+		}
+		if !m.quotaProbeInFlight {
+			m.notifyQuotaWaitersLocked()
+		}
+	})
+}
+
+func (m *Manager) tripQuotaCircuitBreaker(quotaErr error) time.Time {
+	now := m.now()
+	m.mu.Lock()
+	cooldown := m.effectiveQuotaCooldownLocked()
+	until := now.Add(cooldown)
+	if m.quotaTripped && m.quotaCooldownUntil.After(until) {
+		until = m.quotaCooldownUntil
+	}
+	wasCooling := m.quotaTripped && now.Before(m.quotaCooldownUntil)
+	m.quotaTripped = true
+	m.quotaProbeInFlight = false
+	m.quotaEpoch++
+	m.quotaCooldownUntil = until
+	if quotaErr != nil {
+		m.lastQuotaError = strings.TrimSpace(quotaErr.Error())
+	}
+	m.stopQuotaTimerLocked()
+	m.ensureQuotaTimerLocked(now)
+	m.notifyQuotaWaitersLocked()
+	m.mu.Unlock()
+
+	if !wasCooling {
+		m.log("autoreview: provider quota circuit breaker paused reviews until %s (%s): %v",
+			until.UTC().Format(time.RFC3339), cooldown, quotaErr)
+	}
+	return until
+}
+
+func (m *Manager) clearQuotaCircuitBreakerLocked() {
+	if !m.quotaTripped && !m.quotaProbeInFlight && m.quotaCooldownUntil.IsZero() && m.lastQuotaError == "" {
+		return
+	}
+	m.quotaTripped = false
+	m.quotaProbeInFlight = false
+	m.quotaCooldownUntil = time.Time{}
+	m.lastQuotaError = ""
+	m.quotaEpoch++
+	m.stopQuotaTimerLocked()
+	m.notifyQuotaWaitersLocked()
+}
+
+func (m *Manager) clearQuotaCircuitBreakerIfEpoch(probeEpoch uint64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.quotaTripped && m.quotaEpoch == probeEpoch {
+		m.clearQuotaCircuitBreakerLocked()
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) acquireOrVerifyQuotaPermit(fromWorker, isProbe bool, probeEpoch uint64) (allowed, acquiredDirect bool, epoch uint64) {
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.quotaTripped {
+		return true, false, m.quotaEpoch
+	}
+	if isProbe && m.quotaProbeInFlight && m.quotaEpoch == probeEpoch {
+		return true, false, probeEpoch
+	}
+	if !fromWorker && !now.Before(m.quotaCooldownUntil) && !m.quotaProbeInFlight {
+		m.quotaProbeInFlight = true
+		return true, true, m.quotaEpoch
+	}
+	return false, false, 0
+}
+
+func (m *Manager) releaseDirectProbeIfUnresolved(probeEpoch uint64) {
+	m.mu.Lock()
+	if m.quotaProbeInFlight && m.quotaEpoch == probeEpoch {
+		m.quotaProbeInFlight = false
+		m.notifyQuotaWaitersLocked()
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) allowRunnerInvoke(isProbe bool, probeEpoch uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.quotaTripped {
+		return true
+	}
+	return isProbe && m.quotaProbeInFlight && m.quotaEpoch == probeEpoch
+}
+
+func (m *Manager) deferQuotaCandidateLocked(cand PRCandidate, recID, effMode string) {
+	if recID == "" {
+		return
+	}
+	if effMode == "" {
+		effMode = strings.ToLower(strings.TrimSpace(cand.Mode))
+		if effMode == "" {
+			effMode = m.cfg.EffectiveMode()
+		}
+	}
+	if _, inQ := m.inQueued[recID]; inQ {
+		if cand.ForceRetryFailed {
+			m.inQueuedForce[recID] = true
+		}
+		return
+	}
+	if _, inDef := m.quotaDeferredModes[recID]; inDef {
+		if cand.ForceRetryFailed {
+			m.inQueuedForce[recID] = true
+		}
+		return
+	}
+	capLimit := max(cap(m.queue)*2, 256) + max(m.maxConcurrency, 1)
+	if len(m.quotaDeferred) >= capLimit {
+		return
+	}
+	m.quotaDeferred = append(m.quotaDeferred, cand)
+	m.quotaDeferredModes[recID] = effMode
+}
+
+func (m *Manager) popReadyCandidateLocked() (PRCandidate, string, string, bool) {
+	if len(m.quotaDeferred) > 0 {
+		cand := m.quotaDeferred[0]
+		copy(m.quotaDeferred, m.quotaDeferred[1:])
+		m.quotaDeferred[len(m.quotaDeferred)-1] = PRCandidate{}
+		m.quotaDeferred = m.quotaDeferred[:len(m.quotaDeferred)-1]
+
+		normRepo := NormalizeRepoPattern(cand.Repo)
+		if normRepo == "" {
+			normRepo = cand.Repo
+		}
+		recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
+		effMode := m.quotaDeferredModes[recID]
+		delete(m.quotaDeferredModes, recID)
+		if m.inQueuedForce[recID] {
+			cand.ForceRetryFailed = true
+			delete(m.inQueuedForce, recID)
+		}
+		if effMode == "" {
+			effMode = strings.ToLower(strings.TrimSpace(cand.Mode))
+			if effMode == "" {
+				effMode = m.cfg.EffectiveMode()
+			}
+		}
+		return cand, recID, effMode, true
+	}
+	select {
+	case cand := <-m.queue:
+		normRepo := NormalizeRepoPattern(cand.Repo)
+		if normRepo == "" {
+			normRepo = cand.Repo
+		}
+		recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
+		effMode := m.inQueued[recID]
+		delete(m.inQueued, recID)
+		if m.inQueuedForce[recID] {
+			cand.ForceRetryFailed = true
+			delete(m.inQueuedForce, recID)
+		}
+		if effMode == "" {
+			effMode = strings.ToLower(strings.TrimSpace(cand.Mode))
+			if effMode == "" {
+				effMode = m.cfg.EffectiveMode()
+			}
+		}
+		return cand, recID, effMode, true
+	default:
+		return PRCandidate{}, "", "", false
+	}
+}
+
+func (m *Manager) nextWorkerPermit(ctx context.Context) (workerPermit, bool) {
+	for {
+		if ctx.Err() != nil {
+			return workerPermit{}, false
+		}
+		now := m.now()
+
+		m.mu.Lock()
+		if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+			m.mu.Unlock()
+			return workerPermit{}, false
+		}
+		notifyCh := m.quotaNotifyChanLocked()
+
+		if m.quotaTripped {
+			if now.Before(m.quotaCooldownUntil) {
+				m.ensureQuotaTimerLocked(now)
+				m.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return workerPermit{}, false
+				case <-m.stopCh:
+					return workerPermit{}, false
+				case <-notifyCh:
+					continue
+				}
+			}
+			if m.quotaProbeInFlight {
+				m.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return workerPermit{}, false
+				case <-m.stopCh:
+					return workerPermit{}, false
+				case <-notifyCh:
+					continue
+				}
+			}
+			cand, recID, effMode, ok := m.popReadyCandidateLocked()
+			if ok {
+				m.quotaProbeInFlight = true
+				epoch := m.quotaEpoch
+				m.inFlightRetries[recID]++
+				m.mu.Unlock()
+				return workerPermit{
+					cand:    cand,
+					recID:   recID,
+					effMode: effMode,
+					isProbe: true,
+					epoch:   epoch,
+				}, true
+			}
+			m.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return workerPermit{}, false
+			case <-m.stopCh:
+				return workerPermit{}, false
+			case <-notifyCh:
+				continue
+			}
+		}
+
+		if cand, recID, effMode, ok := m.popReadyCandidateLocked(); ok {
+			epoch := m.quotaEpoch
+			m.inFlightRetries[recID]++
+			m.mu.Unlock()
+			return workerPermit{
+				cand:    cand,
+				recID:   recID,
+				effMode: effMode,
+				isProbe: false,
+				epoch:   epoch,
+			}, true
+		}
+		m.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return workerPermit{}, false
+		case <-m.stopCh:
+			return workerPermit{}, false
+		case <-notifyCh:
+			continue
+		case cand := <-m.queue:
+			normRepo := NormalizeRepoPattern(cand.Repo)
+			if normRepo == "" {
+				normRepo = cand.Repo
+			}
+			recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
+			now = m.now()
+			m.mu.Lock()
+			effMode := m.inQueued[recID]
+			delete(m.inQueued, recID)
+			if m.inQueuedForce[recID] {
+				cand.ForceRetryFailed = true
+				delete(m.inQueuedForce, recID)
+			}
+			if effMode == "" {
+				effMode = strings.ToLower(strings.TrimSpace(cand.Mode))
+				if effMode == "" {
+					effMode = m.cfg.EffectiveMode()
+				}
+			}
+			if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+				m.mu.Unlock()
+				return workerPermit{}, false
+			}
+			if m.quotaTripped {
+				if !now.Before(m.quotaCooldownUntil) && !m.quotaProbeInFlight {
+					m.quotaProbeInFlight = true
+					epoch := m.quotaEpoch
+					m.inFlightRetries[recID]++
+					m.mu.Unlock()
+					return workerPermit{
+						cand:    cand,
+						recID:   recID,
+						effMode: effMode,
+						isProbe: true,
+						epoch:   epoch,
+					}, true
+				}
+				m.deferQuotaCandidateLocked(cand, recID, effMode)
+				m.mu.Unlock()
+				continue
+			}
+			epoch := m.quotaEpoch
+			m.inFlightRetries[recID]++
+			m.mu.Unlock()
+			return workerPermit{
+				cand:    cand,
+				recID:   recID,
+				effMode: effMode,
+				isProbe: false,
+				epoch:   epoch,
+			}, true
+		}
+	}
+}
+
+func (m *Manager) releaseWorkerPermit(permit workerPermit, reQueueForQuota, triggerRefill bool) {
+	if m == nil {
+		return
+	}
+	limit := m.effectiveMaxRetryTimers()
+	shouldRefill := false
+	m.mu.Lock()
+	if reQueueForQuota && !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil) {
+		m.deferQuotaCandidateLocked(permit.cand, permit.recID, permit.effMode)
+	}
+	if permit.isProbe && m.quotaProbeInFlight && m.quotaEpoch == permit.epoch {
+		m.quotaProbeInFlight = false
+		m.notifyQuotaWaitersLocked()
+	}
+	if permit.recID != "" {
+		if n := m.inFlightRetries[permit.recID]; n <= 1 {
+			delete(m.inFlightRetries, permit.recID)
+		} else {
+			m.inFlightRetries[permit.recID] = n - 1
+		}
+	}
+	if triggerRefill && m.retryOverflowPending && m.started && !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil) && len(m.retryTimers) < limit {
+		shouldRefill = true
+	}
+	m.mu.Unlock()
+	if shouldRefill {
+		m.refillRetryTimersFromStore()
+	}
 }
 
 func (m *Manager) log(format string, args ...any) {
@@ -313,7 +982,8 @@ func (m *Manager) runStaticAnalysis(
 		return nil
 	}
 
-	saTimeout, err := m.cfg.EffectiveStaticAnalysisTimeout()
+	cfgSnap, _, _ := m.runtimeConfigSnapshot()
+	saTimeout, err := cfgSnap.EffectiveStaticAnalysisTimeout()
 	if err != nil {
 		saTimeout = config.DefaultAutoReviewStaticAnalysisTimeout
 	}
@@ -502,35 +1172,22 @@ func (m *Manager) Start(ctx context.Context) {
 func (m *Manager) workerLoop(ctx context.Context) {
 	defer m.wg.Done()
 	for {
-		select {
-		case <-ctx.Done():
+		permit, ok := m.nextWorkerPermit(ctx)
+		if !ok {
 			return
-		case <-m.stopCh:
+		}
+		if ctx.Err() != nil {
+			m.releaseWorkerPermit(permit, false, false)
 			return
-		case cand := <-m.queue:
-			normRepo := NormalizeRepoPattern(cand.Repo)
-			if normRepo == "" {
-				normRepo = cand.Repo
-			}
-			recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
-			m.mu.Lock()
-			delete(m.inQueued, recID)
-			if m.inQueuedForce[recID] {
-				cand.ForceRetryFailed = true
-				delete(m.inQueuedForce, recID)
-			}
-			m.inFlightRetries[recID]++
-			m.mu.Unlock()
-
-			if ctx.Err() != nil {
-				m.releaseInFlightRetry(recID, false)
-				return
-			}
-			_, err := m.RunOnce(ctx, cand)
-			m.releaseInFlightRetry(recID, true)
-			if err != nil && !errors.Is(err, ErrHeadSHAMismatch) {
-				m.log("autoreview: worker error for %s#%d@%s: %v", cand.Repo, cand.PRNumber, shortSHA(cand.HeadSHA), err)
-			}
+		}
+		_, quotaDeferred, err := m.runOnceInternal(ctx, permit.cand, workerRunContext{
+			fromWorker: true,
+			isProbe:    permit.isProbe,
+			probeEpoch: permit.epoch,
+		})
+		m.releaseWorkerPermit(permit, quotaDeferred && ctx.Err() == nil, true)
+		if err != nil && !errors.Is(err, ErrHeadSHAMismatch) && !errors.Is(err, ErrProviderQuotaPaused) && !quotaDeferred {
+			m.log("autoreview: worker error for %s#%d@%s: %v", permit.cand.Repo, permit.cand.PRNumber, shortSHA(permit.cand.HeadSHA), err)
 		}
 	}
 }
@@ -569,12 +1226,12 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 	if effMode == "" {
 		effMode = strings.ToLower(strings.TrimSpace(cand.Mode))
 	}
-	if effMode == "" {
-		effMode = m.cfg.EffectiveMode()
-	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if effMode == "" {
+		effMode = m.cfg.EffectiveMode()
+	}
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 		return SubmitClosed, ""
 	}
@@ -584,11 +1241,23 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 		}
 		return SubmitDuplicate, existingMode
 	}
+	if existingMode, exists := m.quotaDeferredModes[recID]; exists {
+		if cand.ForceRetryFailed {
+			m.inQueuedForce[recID] = true
+		}
+		return SubmitDuplicate, existingMode
+	}
+	if len(m.queue)+len(m.quotaDeferred) >= cap(m.queue) {
+		return SubmitQueueFull, ""
+	}
 	select {
 	case m.queue <- cand:
 		m.inQueued[recID] = effMode
 		if cand.ForceRetryFailed {
 			m.inQueuedForce[recID] = true
+		}
+		if m.quotaTripped {
+			m.notifyQuotaWaitersLocked()
 		}
 		return SubmitQueued, effMode
 	default:
@@ -638,8 +1307,13 @@ func (m *Manager) Close() {
 // fetch -> bounded diff & hunks -> sandboxed runner -> head_sha citation
 // grounding -> GitHub posting (or shadow/dry_run persistence) -> Store.MarkResult.
 func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, error) {
+	rec, _, err := m.runOnceInternal(ctx, cand, workerRunContext{})
+	return rec, err
+}
+
+func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx workerRunContext) (ReviewRecord, bool, error) {
 	if m == nil {
-		return ReviewRecord{}, errors.New("autoreview: nil manager")
+		return ReviewRecord{}, false, errors.New("autoreview: nil manager")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -647,23 +1321,25 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 
 	normRepo := NormalizeRepoPattern(cand.Repo)
 	if _, err := config.ValidateGitHubRepoSlug(normRepo); err != nil {
-		return ReviewRecord{}, fmt.Errorf("autoreview: %w", err)
+		return ReviewRecord{}, false, fmt.Errorf("autoreview: %w", err)
 	}
 	if cand.PRNumber <= 0 {
-		return ReviewRecord{}, fmt.Errorf("autoreview: pr_number must be > 0, got %d", cand.PRNumber)
+		return ReviewRecord{}, false, fmt.Errorf("autoreview: pr_number must be > 0, got %d", cand.PRNumber)
 	}
 	baseNorm, err := normalizeCommitSHA("base_sha", cand.BaseSHA)
 	if err != nil {
-		return ReviewRecord{}, err
+		return ReviewRecord{}, false, err
 	}
 	headNorm, err := normalizeCommitSHA("head_sha", cand.HeadSHA)
 	if err != nil {
-		return ReviewRecord{}, err
+		return ReviewRecord{}, false, err
 	}
+
+	arCfg, runTimeout, curRunner := m.runtimeConfigSnapshot()
 
 	// Non-persistent pre-claim skips (so a draft PR can still be reviewed once marked ready).
 	if !cand.Force {
-		if cand.IsDraft && m.cfg.EffectiveSkipDrafts() {
+		if cand.IsDraft && arCfg.EffectiveSkipDrafts() {
 			return ReviewRecord{
 				ID:       ReviewRecordID(normRepo, cand.PRNumber, headNorm),
 				Repo:     normRepo,
@@ -672,9 +1348,9 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 				BaseSHA:  baseNorm,
 				Status:   StatusSkipped,
 				Error:    "draft PR skipped",
-			}, nil
+			}, false, nil
 		}
-		if cand.IsBot && m.cfg.EffectiveSkipBots() {
+		if cand.IsBot && arCfg.EffectiveSkipBots() {
 			return ReviewRecord{
 				ID:       ReviewRecordID(normRepo, cand.PRNumber, headNorm),
 				Repo:     normRepo,
@@ -683,10 +1359,10 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 				BaseSHA:  baseNorm,
 				Status:   StatusSkipped,
 				Error:    "bot-authored PR skipped",
-			}, nil
+			}, false, nil
 		}
-		if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&
-			!MatchAllowlist(normRepo, m.cfg.Allowlist, m.cfg.Denylist) {
+		if (len(arCfg.Allowlist) > 0 || len(arCfg.Denylist) > 0) &&
+			!MatchAllowlist(normRepo, arCfg.Allowlist, arCfg.Denylist) {
 			return ReviewRecord{
 				ID:       ReviewRecordID(normRepo, cand.PRNumber, headNorm),
 				Repo:     normRepo,
@@ -695,15 +1371,15 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 				BaseSHA:  baseNorm,
 				Status:   StatusSkipped,
 				Error:    "repo not matched by allowlist/denylist",
-			}, nil
+			}, false, nil
 		}
 	}
 
 	if err := ctx.Err(); err != nil {
-		return ReviewRecord{}, err
+		return ReviewRecord{}, false, err
 	}
 
-	mode := m.cfg.EffectiveMode()
+	mode := arCfg.EffectiveMode()
 	hasExplicitMode := false
 	if ovMode := strings.ToLower(strings.TrimSpace(cand.Mode)); ovMode != "" {
 		switch ovMode {
@@ -711,16 +1387,31 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 			mode = ovMode
 			hasExplicitMode = true
 		default:
-			return ReviewRecord{}, fmt.Errorf("autoreview: invalid mode override %q", cand.Mode)
+			return ReviewRecord{}, false, fmt.Errorf("autoreview: invalid mode override %q", cand.Mode)
 		}
 	}
-	runnerName := m.cfg.EffectiveRunner()
-	providerName := strings.TrimSpace(m.cfg.RunnerProvider)
-	modelName := strings.TrimSpace(m.cfg.RunnerModel)
-	effortName := strings.ToLower(strings.TrimSpace(m.cfg.RunnerEffort))
-	minSev := m.cfg.EffectiveMinSeverity()
-	profile := m.cfg.EffectiveMCPProfile()
-	leaseTimeout, hbInterval := claimLeasePolicy(m.timeout)
+
+	activeProbe := wctx.isProbe
+	probeEpoch := wctx.probeEpoch
+	directAcquiredProbe := false
+	if allowed, acq, ep := m.acquireOrVerifyQuotaPermit(wctx.fromWorker, activeProbe, probeEpoch); !allowed {
+		return ReviewRecord{}, true, ErrProviderQuotaPaused
+	} else if acq {
+		activeProbe = true
+		probeEpoch = ep
+		directAcquiredProbe = true
+	}
+	if directAcquiredProbe {
+		defer m.releaseDirectProbeIfUnresolved(probeEpoch)
+	}
+
+	runnerName := arCfg.EffectiveRunner()
+	providerName := strings.TrimSpace(arCfg.RunnerProvider)
+	modelName := strings.TrimSpace(arCfg.RunnerModel)
+	effortName := strings.ToLower(strings.TrimSpace(arCfg.RunnerEffort))
+	minSev := arCfg.EffectiveMinSeverity()
+	profile := arCfg.EffectiveMCPProfile()
+	leaseTimeout, hbInterval := claimLeasePolicy(runTimeout)
 	staleAfter := staleThreshold(leaseTimeout)
 
 	recKey := ReviewRecordID(normRepo, cand.PRNumber, headNorm)
@@ -729,7 +1420,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	// inspecting or claiming it. releaseRunningClaim only deletes the exact
 	// orphaned running record (matching StatusRunning + CreatedAtISO).
 	if err := m.retryPendingRelease(recKey); err != nil {
-		return ReviewRecord{}, err
+		return ReviewRecord{}, false, err
 	}
 
 	// Fast-path check for existing records before hitting GitHub:
@@ -745,13 +1436,14 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	var dueExisting ReviewRecord
 	if existing, found, gErr := m.store.Get(recKey); gErr == nil && found {
 		hasExistingRecord = true
+		nowRef := m.now()
 		if existing.Status == StatusRunning {
 			refTime := recordReferenceTime(existing)
-			if refTime.IsZero() || m.store.now().Sub(refTime) <= staleAfter {
-				return existing, nil
+			if refTime.IsZero() || nowRef.Sub(refTime) <= staleAfter {
+				return existing, false, nil
 			}
 			isExistingStaleRunning = true
-		} else if IsRetryableFailedRecord(existing, m.store.now()) {
+		} else if IsRetryableFailedRecord(existing, nowRef) {
 			isDueRetryableExisting = true
 			dueExisting = existing
 			// On automatic retries, pick the more restrictive of the persisted and
@@ -775,26 +1467,26 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 				if pErr != nil {
 					if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
 						(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != existing.UpdatedAtISO) {
-						return cur, nil
+						return cur, false, nil
 					}
-					return existing, pErr
+					return existing, false, pErr
 				}
 				if posted {
 					updated, _, mErr := reconcileStaleClaimAsPosted(m.store, existing, mode)
 					if mErr != nil {
-						return existing, mErr
+						return existing, false, mErr
 					}
-					return updated, nil
+					return updated, false, nil
 				}
 				if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
 					(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != existing.UpdatedAtISO) {
-					return cur, nil
+					return cur, false, nil
 				}
 			}
 			if existing.Status == StatusFailed && !existing.StaleReclaimed && existing.RetryAfter > 0 && existing.RetryCount <= maxInfraRetries {
 				m.ensureRetryTimerForRecord(cand, normRepo, baseNorm, headNorm, existing)
 			}
-			return existing, nil
+			return existing, false, nil
 		}
 	}
 
@@ -814,7 +1506,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 					}
 				}
 			}
-			return ReviewRecord{}, pErr
+			return ReviewRecord{}, false, pErr
 		}
 		preAlreadyPosted = posted
 	}
@@ -837,7 +1529,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		if ctx.Err() == nil && IsRetryableInfraError(err) {
 			m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, err)
 		}
-		return ReviewRecord{}, err
+		return ReviewRecord{}, false, err
 	}
 	if !outcome.Claimed {
 		if outcome.StaleReclaimed && mode == config.AutoReviewModeComment {
@@ -845,23 +1537,23 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 			if pErr != nil {
 				if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
 					(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != outcome.Record.UpdatedAtISO) {
-					return cur, nil
+					return cur, false, nil
 				}
-				return outcome.Record, pErr
+				return outcome.Record, false, pErr
 			}
 			if posted {
 				updated, _, mErr := reconcileStaleClaimAsPosted(m.store, outcome.Record, mode)
 				if mErr != nil {
-					return outcome.Record, mErr
+					return outcome.Record, false, mErr
 				}
-				return updated, nil
+				return updated, false, nil
 			}
 			if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
 				(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != outcome.Record.UpdatedAtISO) {
-				return cur, nil
+				return cur, false, nil
 			}
 		}
-		return outcome.Record, nil
+		return outcome.Record, false, nil
 	}
 
 	if outcome.PreviousFailed != nil && !hasExplicitMode && strings.TrimSpace(outcome.PreviousFailed.Mode) != "" {
@@ -880,7 +1572,8 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	// If ctx was canceled while TryClaim waited for the store lock, release the
 	// running claim immediately so a subsequent live call can review this head.
 	if cErr := ctx.Err(); cErr != nil {
-		return releaseCanceledClaim(cErr)
+		rec, rErr := releaseCanceledClaim(cErr)
+		return rec, false, rErr
 	}
 
 	recID := outcome.Record.ID
@@ -905,7 +1598,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		if mErr == nil {
 			m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
 		}
-		return rec, mErr
+		return rec, false, mErr
 	}
 
 	// Keep the running lease fresh across setup (repo resolution, fetch, diffs)
@@ -913,12 +1606,13 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	stopHeartbeat := startRunningClaimHeartbeat(m.store, outcome.Record, hbInterval)
 	defer stopHeartbeat()
 
-	handleStepErr := func(stepErr error, out ReviewOutput, findings []ReviewFinding, reportMD string) (ReviewRecord, error) {
+	handleStepErr := func(stepErr error, out ReviewOutput, findings []ReviewFinding, reportMD string) (ReviewRecord, bool, error) {
 		stopHeartbeat()
 		// Parent context cancellation must release the claim rather than persisting
 		// a permanent StatusFailed record so a subsequent live call can review the head.
 		if cErr := ctx.Err(); cErr != nil {
-			return releaseCanceledClaim(cErr)
+			rec, rErr := releaseCanceledClaim(cErr)
+			return rec, false, rErr
 		}
 		durMs := out.DurationMs
 		if durMs <= 0 {
@@ -978,14 +1672,14 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 			RetryAfter:      retryAfter,
 		})
 		if mErr != nil {
-			return outcome.Record, fmt.Errorf("%w (also failed to persist failure state: %v)", stepErr, mErr)
+			return outcome.Record, false, fmt.Errorf("%w (also failed to persist failure state: %v)", stepErr, mErr)
 		}
 		if rec.RetryAfter > 0 && rec.RetryCount <= maxInfraRetries {
 			m.scheduleRetry(retryCand, rec, retryAt, maxInfraRetries)
 		} else {
 			m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
 		}
-		return rec, stepErr
+		return rec, false, stepErr
 	}
 
 	repoDir, err := m.repoDirResolver(ctx, normRepo)
@@ -996,13 +1690,14 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	if err := fetchPRHeadWithRetry(ctx, repoDir, cand.PRNumber, baseNorm, headNorm, fetchPRHeadRetryDelays, true); err != nil {
 		if cErr := ctx.Err(); cErr != nil {
 			stopHeartbeat()
-			return releaseCanceledClaim(cErr)
+			rec, rErr := releaseCanceledClaim(cErr)
+			return rec, false, rErr
 		}
 		if errors.Is(err, ErrHeadSHAMismatch) {
 			stopHeartbeat()
 			if !errors.Is(err, errHeadSHASuperseded) && outcome.Record.RetryCount < maxHeadSHAMismatchRetries {
 				retryCount := outcome.Record.RetryCount + 1
-				now := m.store.now()
+				now := m.now()
 				retryAt := now.Add(m.effectiveHeadMismatchRetryBackoff(retryCount))
 				retryAfter := retryAt.Unix()
 				rec, mErr := m.store.MarkResult(recID, ResultUpdate{
@@ -1016,13 +1711,13 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 					RetryAfter: retryAfter,
 				})
 				if mErr != nil {
-					return outcome.Record, errors.Join(err, mErr)
+					return outcome.Record, false, errors.Join(err, mErr)
 				}
 				if rec.RetryAfter > 0 && rec.RetryCount <= maxInfraRetries {
 					m.scheduleRetry(retryCand, rec, retryAt, maxHeadSHAMismatchRetries)
 				}
 				m.log("autoreview: PR ref lag for %s#%d@%s (retry %d/%d scheduled): %v", normRepo, cand.PRNumber, shortSHA(headNorm), retryCount, maxHeadSHAMismatchRetries, err)
-				return rec, err
+				return rec, false, err
 			}
 			preMarkSeq := m.currentRetryTimerSeq()
 			rec, mErr := m.store.MarkResult(recID, ResultUpdate{
@@ -1034,10 +1729,10 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 				Error:      fmt.Sprintf("superseded: %v", err),
 			})
 			if mErr != nil {
-				return outcome.Record, errors.Join(err, mErr)
+				return outcome.Record, false, errors.Join(err, mErr)
 			}
 			m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
-			return rec, err
+			return rec, false, err
 		}
 		return handleStepErr(err, ReviewOutput{}, nil, "")
 	}
@@ -1063,14 +1758,21 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	}
 
 	var staticResults []StaticAnalyzeResult
-	if m.cfg.StaticAnalysisEnabled && m.staticAnalyzers != nil {
+	if arCfg.StaticAnalysisEnabled && m.staticAnalyzers != nil {
 		staticResults = m.runStaticAnalysis(ctx, normRepo, repoDir, reviewBase, headNorm, diffText, hunks)
 		if cErr := ctx.Err(); cErr != nil {
-			return releaseCanceledClaim(cErr)
+			rec, rErr := releaseCanceledClaim(cErr)
+			return rec, false, rErr
 		}
 	}
 
-	runCtx, cancel := context.WithTimeout(WithReviewMode(ctx, mode), m.timeout)
+	if !m.allowRunnerInvoke(activeProbe, probeEpoch) {
+		stopHeartbeat()
+		_, relErr := releaseCanceledClaim(ErrProviderQuotaPaused)
+		return ReviewRecord{}, true, relErr
+	}
+
+	runCtx, cancel := context.WithTimeout(WithReviewMode(ctx, mode), runTimeout)
 	defer cancel()
 
 	runReq := ReviewRequest{
@@ -1091,24 +1793,36 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		MCPProfile:     profile,
 		MinSeverity:    minSev,
 		TraceID:        traceID,
-		Timeout:        m.timeout,
+		Timeout:        runTimeout,
 	}
 
 	var (
 		out      ReviewOutput
 		reportV2 *ReviewReportV2
 	)
-	if v2Runner, ok := m.runner.(reviewV2Runner); ok {
+	if v2Runner, ok := curRunner.(reviewV2Runner); ok {
 		r2, o, rErr := v2Runner.ReviewV2(runCtx, runReq)
 		out, err = o, rErr
 		if err == nil {
 			reportV2 = &r2
 		}
 	} else {
-		out, err = m.runner.Review(runCtx, runReq)
+		out, err = curRunner.Review(runCtx, runReq)
 	}
 	if err != nil {
+		if ctx.Err() == nil && IsProviderQuotaExhaustedError(err) {
+			stopHeartbeat()
+			m.tripQuotaCircuitBreaker(err)
+			_, relErr := releaseCanceledClaim(err)
+			return ReviewRecord{}, true, relErr
+		}
+		if activeProbe && ctx.Err() == nil {
+			m.clearQuotaCircuitBreakerIfEpoch(probeEpoch)
+		}
 		return handleStepErr(err, out, nil, "")
+	}
+	if activeProbe {
+		m.clearQuotaCircuitBreakerIfEpoch(probeEpoch)
 	}
 
 	// Enforce citation grounding against head_sha regardless of which Runner was used.
@@ -1189,7 +1903,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		var touched []TouchedInvariant
 		if reportV2 != nil && len(reportV2.MatchedInvariants) > 0 {
 			touched = reportV2.MatchedInvariants
-		} else if mp, ok := m.runner.(*MultiPassRunner); ok && mp.InvariantMatcher == nil {
+		} else if mp, ok := curRunner.(*MultiPassRunner); ok && mp.InvariantMatcher == nil {
 			touched = mp.TouchedInvariants
 		}
 		if pkt, ok := BuildRemediationPacket(RemediationBuildInput{
@@ -1249,10 +1963,10 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		TraceID:         effTraceID,
 	})
 	if err != nil {
-		return rec, err
+		return rec, false, err
 	}
 	m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
-	return rec, nil
+	return rec, false, nil
 }
 
 const (
@@ -1338,6 +2052,8 @@ func (m *Manager) cancelRetryTimersLocked() {
 	m.retryOverflowPending = false
 	m.retryRefillRequested = false
 	m.retryRefillFailures = 0
+	m.stopQuotaTimerLocked()
+	m.notifyQuotaWaitersLocked()
 	if m.retryRefillTimer != nil {
 		if m.retryRefillTimer.Stop() {
 			m.wg.Done()
@@ -1428,7 +2144,7 @@ func (m *Manager) cancelRetryTimerMaxSeq(recID string, maxSeq uint64) {
 }
 
 func (m *Manager) computeNextRetryDeadline(attempt int, stepErr error) (retryAt time.Time, retryAfter int64) {
-	now := m.store.now()
+	now := m.now()
 	retryAt = now.Add(m.effectiveInfraRetryBackoff(attempt, stepErr))
 	retryAfter = retryAt.Unix()
 	var ghErr *GitHubAPIError
@@ -1609,7 +2325,7 @@ func (m *Manager) scheduleRetryAt(cand PRCandidate, recID, expectedHeadSHA strin
 	if m == nil || recID == "" || expectedHeadSHA == "" {
 		return 0, false, false
 	}
-	now := m.store.now()
+	now := m.now()
 	delay := fireAt.Sub(now)
 	if delay < 0 {
 		delay = 0
@@ -1631,6 +2347,10 @@ func (m *Manager) scheduleRetryAt(cand PRCandidate, recID, expectedHeadSHA strin
 			return 0, false, true
 		}
 		if _, queued := m.inQueued[recID]; queued {
+			m.mu.Unlock()
+			return 0, false, true
+		}
+		if _, deferred := m.quotaDeferredModes[recID]; deferred {
 			m.mu.Unlock()
 			return 0, false, true
 		}
@@ -1788,7 +2508,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 			return
 		}
 
-		now := m.store.now()
+		now := m.now()
 		m.mu.Lock()
 		if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 			m.retryRefilling = false
@@ -1823,6 +2543,9 @@ func (m *Manager) refillRetryTimersFromStore() {
 				continue
 			}
 			if _, queued := m.inQueued[rec.ID]; queued {
+				continue
+			}
+			if _, deferred := m.quotaDeferredModes[rec.ID]; deferred {
 				continue
 			}
 			if m.inFlightRetries[rec.ID] > 0 {
@@ -1949,6 +2672,7 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 		m.refillRetryTimersFromStore()
 		return
 	}
+	cfgSnap, _, _ := m.runtimeConfigSnapshot()
 	if !found {
 		if !allowUnclaimed {
 			releaseInFlight()
@@ -1957,14 +2681,14 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 		}
 		displayMode := strings.ToLower(strings.TrimSpace(cand.Mode))
 		if displayMode == "" {
-			displayMode = m.cfg.EffectiveMode()
+			displayMode = cfgSnap.EffectiveMode()
 		}
 		cand.ForceRetryFailed = false
 		subRes, _ := m.TrySubmitWithDisplayMode(cand, displayMode)
 		if subRes == SubmitQueueFull {
 			wait := m.effectiveRetryQueueFullWait(queueFullAttempt)
 			nextAttempt := min(queueFullAttempt+1, 32)
-			m.scheduleRetryAt(cand, recID, expectedHeadSHA, m.store.now().Add(wait), nextAttempt, true, true, false)
+			m.scheduleRetryAt(cand, recID, expectedHeadSHA, m.now().Add(wait), nextAttempt, true, true, false)
 			releaseInFlight()
 			return
 		}
@@ -1982,7 +2706,7 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 		return
 	}
 
-	now := m.store.now()
+	now := m.now()
 	if now.Unix() < cur.RetryAfter {
 		nextAt := time.Unix(cur.RetryAfter, 0).Add(10 * time.Millisecond)
 		if !nextAt.After(now) {
@@ -1997,9 +2721,9 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 	displayMode := strings.ToLower(strings.TrimSpace(cand.Mode))
 	if displayMode == "" {
 		if strings.TrimSpace(cur.Mode) != "" {
-			displayMode = MoreRestrictiveReviewMode(m.cfg.EffectiveMode(), cur.Mode)
+			displayMode = MoreRestrictiveReviewMode(cfgSnap.EffectiveMode(), cur.Mode)
 		} else {
-			displayMode = m.cfg.EffectiveMode()
+			displayMode = cfgSnap.EffectiveMode()
 		}
 	}
 
@@ -2008,7 +2732,7 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 	if subRes == SubmitQueueFull {
 		wait := m.effectiveRetryQueueFullWait(queueFullAttempt)
 		nextAttempt := min(queueFullAttempt+1, 32)
-		m.scheduleRetryAt(cand, recID, expectedHeadSHA, m.store.now().Add(wait), nextAttempt, false, true, false)
+		m.scheduleRetryAt(cand, recID, expectedHeadSHA, m.now().Add(wait), nextAttempt, false, true, false)
 		releaseInFlight()
 		return
 	}
