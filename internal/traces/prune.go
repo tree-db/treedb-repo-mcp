@@ -24,15 +24,17 @@ import (
 )
 
 const (
-	pruneDeleteChunk         = 128
-	pruneStripScanChunk      = 512
-	pruneStripUpdateChunk    = 128
-	pruneStripRLSUpdateChunk = 128
-	pruneStripRLSScanChunk   = 512
-	pruneStripSlowHoldLog    = 2 * time.Second
-	pruneStripScanWindow     = 1 * time.Hour
-	pruneWriterYieldWait     = 5 * time.Millisecond
-	pruneStripWatermarkFile  = ".prune_strip_watermark_v1"
+	pruneDeleteChunk                = 128
+	pruneStripScanChunk             = 512
+	pruneStripUpdateChunk           = 128
+	pruneStripRLSUpdateChunk        = 128
+	pruneStripRLSScanChunk          = 512
+	pruneStripBackgroundScanChunk   = 128
+	pruneStripBackgroundUpdateChunk = 32
+	pruneStripSlowHoldLog           = 2 * time.Second
+	pruneStripScanWindow            = 1 * time.Hour
+	pruneWriterYieldWait            = 5 * time.Millisecond
+	pruneStripWatermarkFile         = ".prune_strip_watermark_v1"
 )
 
 // ErrPruneSync wraps durable sync failures during Prune finalization so
@@ -1174,9 +1176,13 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 				}
 			}
 
-			toStripIDs := make([][]byte, 0, pruneStripUpdateChunk)
-			updIDs := make([][]byte, 0, pruneStripUpdateChunk)
-			updDocs := make([][]byte, 0, pruneStripUpdateChunk)
+			initUpdateCap := pruneStripUpdateChunk
+			if pruneBackgroundChunkDelay(ctx) > 0 {
+				initUpdateCap = pruneStripBackgroundUpdateChunk
+			}
+			toStripIDs := make([][]byte, 0, initUpdateCap)
+			updIDs := make([][]byte, 0, initUpdateCap)
+			updDocs := make([][]byte, 0, initUpdateCap)
 			var rawBuf, scratch, opScratch []byte
 			stripCursorBase := 0
 
@@ -1218,16 +1224,22 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					if col == nil {
 						return res, nil
 					}
-					// UpdateBatchJSONContext now executes all replacements in a single
+					// UpdateBatchJSONContext executes all replacements in a single
 					// atomic Collection.UpdateBatchContext commit (matching non-RLS
-					// UpdateBatch), so RLS pruning uses the same 16-span update chunk
-					// and 64-span scan chunk to cut commit & rootpublication churn 16x.
+					// UpdateBatch). Background-paced daemon sweeps use smaller
+					// chunks (128 scan / 32 update) so each commit stays brief and
+					// yields smoothly to foreground writers; direct unpaced calls
+					// keep the larger 512 / 128 chunk sizes.
 					rlsEnabled := col.RLSEnabled()
 					scanLimit := pruneStripScanChunk
 					updateLimit := pruneStripUpdateChunk
 					if rlsEnabled {
 						scanLimit = pruneStripRLSScanChunk
 						updateLimit = pruneStripRLSUpdateChunk
+					}
+					if pruneBackgroundChunkDelay(ctx) > 0 {
+						scanLimit = pruneStripBackgroundScanChunk
+						updateLimit = pruneStripBackgroundUpdateChunk
 					}
 
 					// Phase 1 (unlocked): scan and filter candidates outside writeSem so

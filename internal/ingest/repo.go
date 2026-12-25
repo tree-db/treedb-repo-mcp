@@ -1432,12 +1432,9 @@ func syncFileList(
 		prevMetaSnap = maps.Clone(existingMeta)
 	}
 
-	maxWorkers := 8
-	switch {
-	case len(paths) < 256:
-		maxWorkers = 2
-	case len(paths) < 2048:
-		maxWorkers = 4
+	maxWorkers := min(4, max(1, runtime.NumCPU()/2))
+	if len(paths) < 256 {
+		maxWorkers = min(maxWorkers, 2)
 	}
 	numWorkers := min(runtime.GOMAXPROCS(0), maxWorkers)
 

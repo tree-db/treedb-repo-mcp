@@ -1605,8 +1605,8 @@ func (m *MultiDaemon) maintainControlStore(ctx context.Context, now time.Time, d
 }
 
 const (
-	tracePruneBackgroundBudget     = 30 * time.Second
-	tracePruneBackgroundChunkDelay = 25 * time.Millisecond
+	tracePruneBackgroundBudget     = 15 * time.Second
+	tracePruneBackgroundChunkDelay = 100 * time.Millisecond
 )
 
 func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doPrune bool) bool {

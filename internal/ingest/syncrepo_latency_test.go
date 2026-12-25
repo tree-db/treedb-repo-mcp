@@ -429,23 +429,25 @@ func TestSyncRepo_LargeFunctionReachIncrementalAndOverflow(t *testing.T) {
 	runGit("config", "user.name", "Test")
 	runGit("config", "user.email", "test@example.com")
 
-	// Build a Go file with one function calling 260 distinct callees (>256 seed budget).
-	buildBigGo := func(replaceLastCallee string, extraNewlineCall string) string {
+	// Build two Go files each calling 1100 distinct callees (2200 total > 2048
+	// seed budget, while staying under the 2000-edge per-file extraction cap).
+	const calleesPerFile = 1100
+	buildBigGo := func(prefix string, replaceLastCallee string, extraNewlineCall string) string {
 		var sb strings.Builder
 		sb.WriteString("package big\n\n")
-		for i := 0; i < 260; i++ {
-			fmt.Fprintf(&sb, "func Callee%03d() {}\n", i)
+		for i := 0; i < calleesPerFile; i++ {
+			fmt.Fprintf(&sb, "func %sCallee%04d() {}\n", prefix, i)
 		}
-		sb.WriteString("func ReplacementCallee() {}\n")
-		sb.WriteString("func ExtraLineCallee() {}\n\n")
-		sb.WriteString("func BigDispatcher() {\n")
-		for i := 0; i < 259; i++ {
-			fmt.Fprintf(&sb, "\tCallee%03d()\n", i)
+		fmt.Fprintf(&sb, "func %sReplacementCallee() {}\n", prefix)
+		fmt.Fprintf(&sb, "func %sExtraLineCallee() {}\n\n", prefix)
+		fmt.Fprintf(&sb, "func %sBigDispatcher() {\n", prefix)
+		for i := 0; i < calleesPerFile-1; i++ {
+			fmt.Fprintf(&sb, "\t%sCallee%04d()\n", prefix, i)
 		}
 		if replaceLastCallee != "" {
 			fmt.Fprintf(&sb, "\t%s()\n", replaceLastCallee)
 		} else {
-			sb.WriteString("\tCallee259()\n")
+			fmt.Fprintf(&sb, "\t%sCallee%04d()\n", prefix, calleesPerFile-1)
 		}
 		if extraNewlineCall != "" {
 			fmt.Fprintf(&sb, "\t%s()\n", extraNewlineCall)
@@ -454,12 +456,16 @@ func TestSyncRepo_LargeFunctionReachIncrementalAndOverflow(t *testing.T) {
 		return sb.String()
 	}
 
-	bigPath := filepath.Join(repoDir, "big.go")
-	if err := os.WriteFile(bigPath, []byte(buildBigGo("", "")), 0o644); err != nil {
+	bigAPath := filepath.Join(repoDir, "big_a.go")
+	bigBPath := filepath.Join(repoDir, "big_b.go")
+	if err := os.WriteFile(bigAPath, []byte(buildBigGo("A", "", "")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bigBPath, []byte(buildBigGo("B", "", "")), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runGit("add", ".")
-	runGit("commit", "-m", "initial big function")
+	runGit("commit", "-m", "initial big functions")
 
 	cfg, err := config.DefaultConfig(repoDir)
 	if err != nil {
@@ -479,10 +485,13 @@ func TestSyncRepo_LargeFunctionReachIncrementalAndOverflow(t *testing.T) {
 		t.Fatalf("initial SyncRepo: %v", err)
 	}
 
-	// Edit 1: same-line call replacement inside the 260-callee function leaves
-	// CallerEndLine and the other 259 call sites byte-identical, so SyncRepo
+	// Edit 1: same-line call replacement inside both 1100-callee functions leaves
+	// CallerEndLine and the other 2198 call sites byte-identical, so SyncRepo
 	// must stay on the incremental reach path!
-	if err := os.WriteFile(bigPath, []byte(buildBigGo("ReplacementCallee", "")), 0o644); err != nil {
+	if err := os.WriteFile(bigAPath, []byte(buildBigGo("A", "AReplacementCallee", "")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bigBPath, []byte(buildBigGo("B", "BReplacementCallee", "")), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runGit("add", ".")
@@ -495,26 +504,29 @@ func TestSyncRepo_LargeFunctionReachIncrementalAndOverflow(t *testing.T) {
 		t.Fatalf("same-line SyncRepo: %v", err)
 	}
 	if !syncStats1.ReachIncremental || syncStats1.ReachFallbackReason != "" {
-		t.Fatalf("expected same-line replacement in 260-callee function to stay incremental, got stats=%+v", syncStats1)
+		t.Fatalf("expected same-line replacement across %d callees to stay incremental, got stats=%+v", calleesPerFile*2, syncStats1)
 	}
 	nv, err := st.AcquireNativeGraphSnapshot()
 	if err != nil {
 		t.Fatalf("AcquireNativeGraphSnapshot 1: %v", err)
 	}
-	repRec, repFound, err := nv.GetCodeGraphReach("replacementcallee")
-	oldRec, oldFound, err2 := nv.GetCodeGraphReach("callee259")
+	repRec, repFound, err := nv.GetCodeGraphReach("areplacementcallee")
+	oldRec, oldFound, err2 := nv.GetCodeGraphReach(fmt.Sprintf("acallee%04d", calleesPerFile-1))
 	_ = nv.Close()
-	if err != nil || !repFound || len(repRec.D1) != 1 || repRec.D1[0].CallerName != "BigDispatcher" {
-		t.Fatalf("expected replacementcallee D1=[BigDispatcher], got found=%v err=%v rec=%+v", repFound, err, repRec)
+	if err != nil || !repFound || len(repRec.D1) != 1 || repRec.D1[0].CallerName != "ABigDispatcher" {
+		t.Fatalf("expected areplacementcallee D1=[ABigDispatcher], got found=%v err=%v rec=%+v", repFound, err, repRec)
 	}
 	if err2 != nil || (oldFound && len(oldRec.D1) != 0) {
-		t.Fatalf("expected callee259 removed from reach, got found=%v err=%v rec=%+v", oldFound, err2, oldRec)
+		t.Fatalf("expected last callee removed from reach, got found=%v err=%v rec=%+v", oldFound, err2, oldRec)
 	}
 
-	// Edit 2: inserting a call on a new line shifts CallerEndLine on all 260
-	// edges in BigDispatcher (>256 seed budget), so SyncRepo must report
+	// Edit 2: inserting a call on a new line in both files shifts CallerEndLine
+	// on all 2200 edges (>2048 seed budget), so SyncRepo must report
 	// ReachFallbackReason="seeds_overflow" and publish accurate reach records.
-	if err := os.WriteFile(bigPath, []byte(buildBigGo("ReplacementCallee", "ExtraLineCallee")), 0o644); err != nil {
+	if err := os.WriteFile(bigAPath, []byte(buildBigGo("A", "AReplacementCallee", "AExtraLineCallee")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bigBPath, []byte(buildBigGo("B", "BReplacementCallee", "BExtraLineCallee")), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runGit("add", ".")
@@ -527,20 +539,20 @@ func TestSyncRepo_LargeFunctionReachIncrementalAndOverflow(t *testing.T) {
 		t.Fatalf("newline-insert SyncRepo: %v", err)
 	}
 	if syncStats2.ReachIncremental || syncStats2.ReachFallbackReason != "seeds_overflow" {
-		t.Fatalf("expected newline insertion in 260-callee function to report ReachFallbackReason=seeds_overflow, got stats=%+v", syncStats2)
+		t.Fatalf("expected newline insertion across %d callees to report ReachFallbackReason=seeds_overflow, got stats=%+v", calleesPerFile*2, syncStats2)
 	}
 	nv2, err := st.AcquireNativeGraphSnapshot()
 	if err != nil {
 		t.Fatalf("AcquireNativeGraphSnapshot 2: %v", err)
 	}
-	extraRec, extraFound, err := nv2.GetCodeGraphReach("extralinecallee")
-	c0Rec, c0Found, err2 := nv2.GetCodeGraphReach("callee000")
+	extraRec, extraFound, err := nv2.GetCodeGraphReach("aextralinecallee")
+	c0Rec, c0Found, err2 := nv2.GetCodeGraphReach("acallee0000")
 	_ = nv2.Close()
-	if err != nil || !extraFound || len(extraRec.D1) != 1 || extraRec.D1[0].CallerName != "BigDispatcher" {
-		t.Fatalf("expected extralinecallee D1=[BigDispatcher], got found=%v err=%v rec=%+v", extraFound, err, extraRec)
+	if err != nil || !extraFound || len(extraRec.D1) != 1 || extraRec.D1[0].CallerName != "ABigDispatcher" {
+		t.Fatalf("expected aextralinecallee D1=[ABigDispatcher], got found=%v err=%v rec=%+v", extraFound, err, extraRec)
 	}
 	if err2 != nil || !c0Found || len(c0Rec.D1) != 1 || c0Rec.D1[0].CallerEndLine != extraRec.D1[0].CallerEndLine {
-		t.Fatalf("expected callee000 CallerEndLine=%d updated after newline insert, got found=%v err=%v rec=%+v",
+		t.Fatalf("expected acallee0000 CallerEndLine=%d updated after newline insert, got found=%v err=%v rec=%+v",
 			extraRec.D1[0].CallerEndLine, c0Found, err2, c0Rec)
 	}
 }
