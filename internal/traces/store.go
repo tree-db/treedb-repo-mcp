@@ -262,6 +262,34 @@ func (s *TraceStore) applyEngineRLSPolicy(col *collections.Collection) {
 	col.SetRLSPolicy(collections.RLSPolicy{
 		Enabled:     true,
 		TenantField: "tenant_id",
+		ReadFilter: func(p collections.Principal) ([]collections.RLSPredicate, bool) {
+			if len(p.ACLGroups) == 0 {
+				return nil, true
+			}
+			trimmed := make([]string, 0, len(p.ACLGroups))
+			for _, g := range p.ACLGroups {
+				if v := strings.TrimSpace(g); v != "" {
+					trimmed = append(trimmed, v)
+				}
+			}
+			if len(trimmed) == 0 {
+				// Fail closed when caller supplies non-empty ACLGroups whose
+				// entries all trim to empty: empty StrVals on ContainsAny
+				// matches 0 rows cleanly on both columnar and document paths.
+				return []collections.RLSPredicate{{
+					Field:           "acl_groups",
+					Op:              collections.RLSPredicateContainsAny,
+					StrVals:         nil,
+					CaseInsensitive: true,
+				}}, true
+			}
+			return []collections.RLSPredicate{{
+				Field:           "acl_groups",
+				Op:              collections.RLSPredicateContainsAny,
+				StrVals:         trimmed,
+				CaseInsensitive: true,
+			}}, true
+		},
 	})
 }
 
@@ -289,7 +317,10 @@ func (s *TraceStore) rlsScopeContext(ctx context.Context, scope *compiledScope) 
 		return ctx
 	}
 	if scope != nil && scope.tenantID != "" {
-		return collections.WithPrincipal(ctx, collections.Principal{TenantID: scope.tenantID})
+		return collections.WithPrincipal(ctx, collections.Principal{
+			TenantID:  scope.tenantID,
+			ACLGroups: scope.aclGroupList,
+		})
 	}
 	return collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true})
 }
@@ -370,7 +401,41 @@ func spanColumnarColumns() []collections.ColumnStoreColumn {
 		{Name: "error_group", Path: "error_group", ValueType: collections.ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
 		{Name: "cost_source", Path: "cost_source", ValueType: collections.ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
 		{Name: "op_name", Path: "op_name", ValueType: collections.ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+		// Online-evolved string_list column (#983). MUST be Nullable: false:
+		// ColumnStoreValueStringList rejects Nullable: true fail-closed and
+		// natively encodes missing, null, or empty arrays as [].
+		{Name: "acl_groups", Path: "acl_groups", ValueType: collections.ColumnStoreValueStringList, Nullable: false, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
 	}
+}
+
+// trimNonEmptyACLGroups trims surrounding whitespace and drops empty entries
+// without mutating the caller's backing slice. Returns in unchanged when no
+// entry requires trimming or removal.
+func trimNonEmptyACLGroups(in []string) []string {
+	if len(in) == 0 {
+		return in
+	}
+	needsCopy := false
+	for _, g := range in {
+		trimmed := strings.TrimSpace(g)
+		if trimmed == "" || trimmed != g {
+			needsCopy = true
+			break
+		}
+	}
+	if !needsCopy {
+		return in
+	}
+	out := make([]string, 0, len(in))
+	for _, g := range in {
+		if trimmed := strings.TrimSpace(g); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func spanBM25TextIndexDef() collections.TextIndexDefinition {
@@ -1027,6 +1092,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 				sp.RepoDerived = true
 			}
 		}
+		sp.ACLGroups = trimNonEmptyACLGroups(sp.ACLGroups)
 
 		setCostSource(&sp)
 		wasRedacted := sanitizeSpanPayloads(&sp, s.opts.MaxPayloadBytes)

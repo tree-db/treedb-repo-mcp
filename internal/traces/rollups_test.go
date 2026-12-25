@@ -259,7 +259,7 @@ func TestRollups_ColumnarParityWithRowScan(t *testing.T) {
 			wantExecutionPath: ExecutionPathTypedColumnPart,
 		},
 		{
-			name: "scope_acl_groups_falls_back_to_row_scan",
+			name: "scope_acl_groups_uses_columnar_pushdown",
 			q: RollupQuery{
 				SinceNs: base.Add(-150 * time.Hour).UnixNano(),
 				UntilNs: base.Add(time.Hour).UnixNano(),
@@ -268,8 +268,7 @@ func TestRollups_ColumnarParityWithRowScan(t *testing.T) {
 					ACLGroups: []string{"team-alpha"},
 				},
 			},
-			wantColumnar:      false,
-			wantExecutionPath: ExecutionPathRowScan,
+			wantColumnar: true,
 		},
 		{
 			name: "explicit_small_max_scan_falls_back_for_truncation_parity",
@@ -2725,18 +2724,19 @@ func TestEnsureCollections_ReconcileColumnSidecarsOnlineUpgrade(t *testing.T) {
 	}
 
 	preSpans := []SpanRecord{
-		// Pre-B4 span omitting error_group, cost_source, op_name entirely (omitempty!).
+		// Pre-evolution span omitting error_group, cost_source, op_name, acl_groups entirely (omitempty!).
 		{
 			TraceID: "tr-pre-1", SpanID: "sp-1", Repo: "org/legacy", Client: "codex", Model: "gpt-5",
 			Status: "ok", StartNs: base.Add(-4 * time.Hour).UnixNano(), StartNsDesc: startNsDesc(base.Add(-4 * time.Hour).UnixNano()),
 			DurationMs: 110, InputTokens: 500, OutputTokens: 100, CostUSD: 0.02,
 		},
-		// Pre-B4 error span with ErrorGroup == "" on disk, CostSource == estimated, OpName == chat.
+		// Pre-evolution error span with ErrorGroup == "" on disk, CostSource == estimated, OpName == chat, and mixed-case ACLGroups.
 		{
 			TraceID: "tr-pre-2", SpanID: "sp-2", Repo: "org/legacy", Client: "codex", Model: "gpt-5",
 			OpName: "chat", Status: "error", ErrorType: "timeout", ErrorMessage: "legacy shard 7 timeout",
 			StartNs: base.Add(-3 * time.Hour).UnixNano(), StartNsDesc: startNsDesc(base.Add(-3 * time.Hour).UnixNano()),
 			DurationMs: 320, InputTokens: 300, OutputTokens: 50, CostUSD: 0.015, CostSource: costEstimated,
+			ACLGroups: []string{"Team-Legacy"},
 		},
 	}
 	preIDs := make([][]byte, len(preSpans))
@@ -2771,7 +2771,7 @@ func TestEnsureCollections_ReconcileColumnSidecarsOnlineUpgrade(t *testing.T) {
 	}
 
 	// Step 2: Reopen via OpenTraceStore -> ensureCollections MUST call ReconcileColumnSidecars
-	// and evolve the populated 18-column collection online to 21 columns (with Nullable: true).
+	// and evolve the populated 18-column collection online to 22 columns (including non-nullable acl_groups string_list).
 	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
 	if err != nil {
 		t.Fatalf("OpenTraceStore online upgrade: %v", err)
@@ -2789,18 +2789,20 @@ func TestEnsureCollections_ReconcileColumnSidecarsOnlineUpgrade(t *testing.T) {
 		t.Fatalf("reconciled column count=%d, want %d", got, len(spanColumnarColumns()))
 	}
 
-	// Write post-B4 spans alongside pre-evolution parts.
+	// Write post-evolution spans alongside pre-evolution parts.
 	postSpans := []SpanRecord{
 		{
 			TraceID: "tr-post-1", SpanID: "sp-3", Repo: "org/legacy", Client: "agy", Model: "claude-sonnet-4-6",
 			OpName: "execute_tool", Status: "error", ErrorType: "timeout", ErrorMessage: "legacy shard 99 timeout",
 			StartNs: base.Add(-2 * time.Hour).UnixNano(), DurationMs: 220, InputTokens: 400, OutputTokens: 80,
 			CostUSD: 0.03, CostSource: costReported,
+			ACLGroups: []string{"Team-Legacy", "Team-Post"},
 		},
 		{
 			TraceID: "tr-post-2", SpanID: "sp-4", Repo: "org/new", Client: "agy", Model: "claude-sonnet-4-6",
 			OpName: "chat", Status: "ok", StartNs: base.Add(-1 * time.Hour).UnixNano(),
 			DurationMs: 90, InputTokens: 600, OutputTokens: 120, CostUSD: 0.04, CostSource: costReported,
+			ACLGroups: []string{"Team-Post"},
 		},
 	}
 	if _, err := ts.WriteSpans(ctx, postSpans); err != nil {
@@ -2863,23 +2865,124 @@ func TestEnsureCollections_ReconcileColumnSidecarsOnlineUpgrade(t *testing.T) {
 			t.Fatalf("%s ts.ComputeTimeseries: %v", phase, err)
 		}
 		assertTimeseriesParity(t, phase+"_timeseries_by_repo", gotTS, wantTS)
+
+		// Pre-evolution + post-evolution Scope.ACLGroups parity across all 4 paths:
+		// ComputeRollups, ComputeTimeseries, ListIssues, and ListTraces.
+		for _, aclCase := range []struct {
+			name      string
+			groups    []string
+			wantSpans int
+		}{
+			{name: "mixed_pre_and_post", groups: []string{"team-legacy"}, wantSpans: 2},
+			{name: "post_only", groups: []string{"team-post"}, wantSpans: 2},
+			{name: "disjoint_miss", groups: []string{"team-none"}, wantSpans: 0},
+		} {
+			aclScope := &SecurityContext{ACLGroups: aclCase.groups}
+			qACL := q
+			qACL.Scope = aclScope
+
+			wantR, err := rowStore.ComputeRollups(ctx, qACL)
+			if err != nil {
+				t.Fatalf("%s_%s rowStore.ComputeRollups: %v", phase, aclCase.name, err)
+			}
+			gotR, err := ts.ComputeRollups(ctx, qACL)
+			if err != nil {
+				t.Fatalf("%s_%s ts.ComputeRollups: %v", phase, aclCase.name, err)
+			}
+			if !gotR.ColumnarAggUsed {
+				t.Fatalf("%s_%s expected ColumnarAggUsed=true, got path=%q", phase, aclCase.name, gotR.ExecutionPath)
+			}
+			if gotR.TotalSpans != aclCase.wantSpans {
+				t.Fatalf("%s_%s rollups TotalSpans=%d, want %d", phase, aclCase.name, gotR.TotalSpans, aclCase.wantSpans)
+			}
+			assertRollupParity(t, phase+"_"+aclCase.name+"_rollups", gotR, wantR)
+
+			tsACL := TimeseriesQuery{RollupQuery: qACL, Step: "hour", GroupBy: "repo"}
+			wantT, err := rowStore.ComputeTimeseries(ctx, tsACL)
+			if err != nil {
+				t.Fatalf("%s_%s rowStore.ComputeTimeseries: %v", phase, aclCase.name, err)
+			}
+			gotT, err := ts.ComputeTimeseries(ctx, tsACL)
+			if err != nil {
+				t.Fatalf("%s_%s ts.ComputeTimeseries: %v", phase, aclCase.name, err)
+			}
+			assertTimeseriesParity(t, phase+"_"+aclCase.name+"_timeseries", gotT, wantT)
+
+			issQ := IssueQuery{
+				RollupQuery: RollupQuery{
+					SinceNs: q.SinceNs,
+					UntilNs: q.UntilNs,
+					Scope:   aclScope,
+				},
+				Step: "hour",
+			}
+			wantIss, err := rowStore.ListIssues(ctx, issQ)
+			if err != nil {
+				t.Fatalf("%s_%s rowStore.ListIssues: %v", phase, aclCase.name, err)
+			}
+			gotIss, err := ts.ListIssues(ctx, issQ)
+			if err != nil {
+				t.Fatalf("%s_%s ts.ListIssues: %v", phase, aclCase.name, err)
+			}
+			if gotIss.Total != wantIss.Total || len(gotIss.Issues) != len(wantIss.Issues) {
+				t.Fatalf("%s_%s ListIssues total=%d/%d len=%d/%d", phase, aclCase.name, gotIss.Total, wantIss.Total, len(gotIss.Issues), len(wantIss.Issues))
+			}
+			for i := range wantIss.Issues {
+				if gotIss.Issues[i].Fingerprint != wantIss.Issues[i].Fingerprint ||
+					gotIss.Issues[i].Count != wantIss.Issues[i].Count ||
+					gotIss.Issues[i].FirstSeen != wantIss.Issues[i].FirstSeen ||
+					gotIss.Issues[i].LastSeen != wantIss.Issues[i].LastSeen {
+					t.Fatalf("%s_%s ListIssues[%d] mismatch:\n got=%+v\nwant=%+v", phase, aclCase.name, i, gotIss.Issues[i], wantIss.Issues[i])
+				}
+			}
+
+			ltQ := ListTracesQuery{
+				SinceNs: q.SinceNs,
+				UntilNs: q.UntilNs,
+				Limit:   20,
+				Scope:   aclScope,
+			}
+			wantLT, err := rowStore.ListTraces(ctx, ltQ)
+			if err != nil {
+				t.Fatalf("%s_%s rowStore.ListTraces: %v", phase, aclCase.name, err)
+			}
+			gotLT, err := ts.ListTraces(ctx, ltQ)
+			if err != nil {
+				t.Fatalf("%s_%s ts.ListTraces: %v", phase, aclCase.name, err)
+			}
+			if gotLT.ExecutionPath != ExecutionPathColumnarTopK {
+				t.Fatalf("%s_%s ListTraces ExecutionPath=%q, want %q", phase, aclCase.name, gotLT.ExecutionPath, ExecutionPathColumnarTopK)
+			}
+			if len(gotLT.Traces) != len(wantLT.Traces) {
+				t.Fatalf("%s_%s ListTraces len=%d, want %d", phase, aclCase.name, len(gotLT.Traces), len(wantLT.Traces))
+			}
+			for i := range wantLT.Traces {
+				if gotLT.Traces[i].TraceID != wantLT.Traces[i].TraceID || gotLT.Traces[i].SpanCount != wantLT.Traces[i].SpanCount {
+					t.Fatalf("%s_%s ListTraces[%d] mismatch:\n got=%+v\nwant=%+v", phase, aclCase.name, i, gotLT.Traces[i], wantLT.Traces[i])
+				}
+			}
+		}
 	}
 
 	// Step 3: Verify mixed pre-evolution + post-evolution parity BEFORE compaction.
 	checkParity("before_compact")
 
-	// Step 4: ColumnStoreCompact MUST succeed on evolved nullable columns and preserve exact parity.
+	// Step 4: ColumnStoreCompact MUST succeed on evolved columns (including non-nullable acl_groups) and preserve exact parity.
 	if _, err := ts.CompactColumnParts(ctx); err != nil {
 		t.Fatalf("CompactColumnParts after online evolution: %v", err)
 	}
-	var compactStats collections.ColumnarBatchScanStats
-	statsHook := func(st collections.ColumnarBatchScanStats) { compactStats = st }
+	var totalDocFallback int64
+	var totalScans int
+	statsHook := func(st collections.ColumnarBatchScanStats) {
+		totalScans++
+		totalDocFallback += st.DocFallbackParts
+	}
 	onColumnarScanStats.Store(&statsHook)
 	t.Cleanup(func() { onColumnarScanStats.Store(nil) })
 	checkParity("after_compact")
 	onColumnarScanStats.Store(nil)
-	if compactStats.DocFallbackParts != 0 {
-		t.Fatalf("expected 0 DocFallbackParts after ColumnStoreCompact, got %d", compactStats.DocFallbackParts)
+	if totalScans == 0 || totalDocFallback != 0 {
+		t.Fatalf("expected >=1 columnar scans with 0 DocFallbackParts after ColumnStoreCompact, got scans=%d fallback=%d", totalScans, totalDocFallback)
 	}
 }
 

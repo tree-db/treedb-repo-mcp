@@ -175,8 +175,8 @@ func (t *topKTraceTracker) finalize() (entries []topKTraceEntry, hasMore bool, e
 // Unfiltered newest-first and time-windowed queries run directly on the
 // start_ns_desc B+Tree index with deterministic early-stop (~2.5-5 ms at 1M
 // spans), while attribute-filtered queries (repo, agent, model, client, status,
-// allowed_repos, tenant) benefit 2x-5x from columnar zone/dictionary pruning +
-// TopKBound unless a selective equality index already fits within 512 spans.
+// allowed_repos, acl_groups, tenant) benefit 2x-5x from columnar zone/dictionary
+// pruning + TopKBound unless a selective equality index already fits within 512 spans.
 func (s *TraceStore) shouldUseColumnarListTraces(ctx context.Context, q ListTracesQuery, f spanScanFilter, offset, limit int) bool {
 	if s == nil || !s.columnarEnabled {
 		return false
@@ -185,9 +185,6 @@ func (s *TraceStore) shouldUseColumnarListTraces(ctx context.Context, q ListTrac
 		return false
 	}
 	if f.toolName != "" {
-		return false
-	}
-	if f.scope != nil && len(f.scope.aclGroups) > 0 {
 		return false
 	}
 	// Keep Top-K heap strictly bounded.
@@ -200,7 +197,7 @@ func (s *TraceStore) shouldUseColumnarListTraces(ctx context.Context, q ListTrac
 		f.client != "" ||
 		f.model != "" ||
 		f.status != "" ||
-		(f.scope != nil && (f.scope.tenantID != "" || len(f.scope.allowedRepos) > 0))
+		(f.scope != nil && (f.scope.tenantID != "" || len(f.scope.allowedRepos) > 0 || len(f.scope.aclGroupList) > 0))
 	if !hasAttrFilter {
 		return false
 	}

@@ -93,7 +93,7 @@ var errColumnarCapExceeded = errors.New("traces: explicit columnar scan cap exce
 //   - Longer windows (> 24h, e.g. 7d/30d, or unbounded lower bounds) and queries
 //     with q.ForceColumnar=true execute through gomap's native
 //     ScanProjectedColumnsParallel path when typed_column_part sidecars are
-//     active and Scope does not require array-valued ACLGroups matching.
+//     active (including native string_list pushdown for Scope.ACLGroups).
 func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRollups, error) {
 	res := TraceRollups{TopErrors: []ErrorGroup{}}
 	if s == nil {
@@ -142,13 +142,13 @@ func (r *TraceRollups) setCovered(f spanScanFilter, now time.Time) {
 // computeRollupsScan answers from the spans, at most f.maxScanSpans of them.
 func (s *TraceStore) computeRollupsScan(ctx context.Context, q RollupQuery, f spanScanFilter, nowNs int64) (TraceRollups, error) {
 	res := TraceRollups{TopErrors: []ErrorGroup{}}
-	cs, sinceNs := f.scope, f.sinceNs
+	sinceNs := f.sinceNs
 
-	// Columnar fast path: eligible when typed_column_part sidecars are active
-	// and Stage 0 RLS Scope does not require array-valued ACLGroups matching.
-	// Never uses unsafe unfiltered metadata-direct shortcuts when Scope != nil:
-	// every row is checked against Scope predicates on projected columns.
-	columnarEligible := s.columnarEnabled && (cs == nil || len(cs.aclGroups) == 0)
+	// Columnar fast path: eligible whenever typed_column_part sidecars are
+	// active. Never uses unsafe unfiltered metadata-direct shortcuts when
+	// Scope != nil: every row is checked against Scope predicates on projected
+	// columns (including dictionary-encoded acl_groups string_list pushdown).
+	columnarEligible := s.columnarEnabled
 	useColumnarFirst := shouldUseColumnarRollups(q, sinceNs, nowNs)
 	if columnarEligible && useColumnarFirst && !q.ForceColumnar && s.isSelectiveEqualityFilter(ctx, f, DefaultAdaptiveSelectiveSpanThreshold) {
 		useColumnarFirst = false
@@ -182,16 +182,25 @@ func (s *TraceStore) computeRollupsScan(ctx context.Context, q RollupQuery, f sp
 	return rowRes, nil
 }
 
+func hasNonEmptyScopeValue(vals []string) bool {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func shouldUseColumnarRollups(q RollupQuery, sinceNs, nowNs int64) bool {
 	if q.ForceColumnar {
 		return true
 	}
-	// Client, Scope.AllowedRepos, and standalone AgentSessions (AgentID == "")
-	// have no single-value B+Tree equality index, so row_scan's 5*maxScanSpans
-	// timestamp inspection budget could miss selective matches in busy short
-	// windows; retain columnar dictionary/zone-IN scanning for those filters.
+	// Client, Scope.AllowedRepos, Scope.ACLGroups, and standalone AgentSessions
+	// (AgentID == "") have no single-value B+Tree equality index, so row_scan's
+	// 5*maxScanSpans timestamp inspection budget could miss selective matches in
+	// busy short windows; retain columnar dictionary/zone-IN scanning for those filters.
 	if strings.TrimSpace(q.Client) != "" ||
-		(q.Scope != nil && len(q.Scope.AllowedRepos) > 0) ||
+		(q.Scope != nil && (len(q.Scope.AllowedRepos) > 0 || hasNonEmptyScopeValue(q.Scope.ACLGroups))) ||
 		(strings.TrimSpace(q.AgentID) == "" && len(q.AgentSessions) > 0) {
 		return true
 	}
@@ -251,12 +260,27 @@ func (s *TraceStore) isSelectiveEqualityFilter(ctx context.Context, f spanScanFi
 		return false
 	}
 	rlsCtx := s.rlsScopeContext(ctx, f.scope)
+	probeCtx := rlsCtx
+	if s.opts.EnableEngineRLS {
+		if p, ok := collections.PrincipalFromContext(rlsCtx); ok && !p.AllowBypass && len(p.ACLGroups) > 0 {
+			if !hasNonEmptyScopeValue(p.ACLGroups) {
+				// Blank-only Principal.ACLGroups fails closed to 0 rows; let columnar
+				// prune all parts in O(1) with 0 doc fetches rather than row-scanning.
+				return false
+			}
+			// Measure indexed posting cardinality (actual row_scan cost) without
+			// evaluating unindexed ACLGroups per document inside the probe, which
+			// would otherwise scan all tenant postings when an ACL group is rare.
+			p.ACLGroups = nil
+			probeCtx = collections.WithPrincipal(rlsCtx, p)
+		}
+	}
 	for i := 0; i < n; i++ {
 		if ctx.Err() != nil {
 			return false
 		}
 		if s.opts.EnableEngineRLS {
-			qRes, err := col.QueryRowsWithIndexes(rlsCtx, collections.IndexedRowQueryRequest{
+			qRes, err := col.QueryRowsWithIndexes(probeCtx, collections.IndexedRowQueryRequest{
 				Predicates: []collections.IndexedScalarPredicate{{
 					IndexName: probes[i].index,
 					Op:        collections.IndexedPredicateEq,
@@ -841,6 +865,15 @@ func newColumnarFilterPlan(f spanScanFilter, colNames *[]string) columnarFilterP
 			StrVal:   f.scope.tenantID,
 		})
 	}
+	if f.scope != nil && len(f.scope.aclGroupList) > 0 {
+		p.zonePreds = append(p.zonePreds, collections.ColumnZonePredicate{
+			Column:          "acl_groups",
+			Op:              collections.ColumnZoneOpContainsAny,
+			IsString:        true,
+			StrSet:          f.scope.aclGroupList,
+			CaseInsensitive: true,
+		})
+	}
 
 	p.repoPred = func(b []byte) bool {
 		if f.repo != "" && string(b) != f.repo {
@@ -878,11 +911,12 @@ func newColumnarFilterPlan(f spanScanFilter, colNames *[]string) columnarFilterP
 
 func (p *columnarFilterPlan) scanOptions(workers int, enforceRLS bool) collections.ColumnarBatchScanOptions {
 	scanOpts := collections.ColumnarBatchScanOptions{
-		Workers:                       workers,
-		ZonePredicates:                p.zonePreds,
-		EnforceRLS:                    enforceRLS,
-		SkipStringDictMaterialization: true,
-		PopulateDictHashes:            true,
+		Workers:                         workers,
+		ZonePredicates:                  p.zonePreds,
+		EnforceRLS:                      enforceRLS,
+		EnforceStringListZonePredicates: true,
+		SkipStringDictMaterialization:   true,
+		PopulateDictHashes:              true,
 	}
 	if p.useAgentSessionsOr {
 		scanOpts.PreFilterColumns = []string{"agent_id", "session_id"}
