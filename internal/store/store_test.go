@@ -1375,9 +1375,17 @@ func TestStorePreservesDefaultVlogGenerationPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	if stacks := allGoroutineStacks(); !strings.Contains(stacks, "vlogGenerationLoop") {
+	// Since treedb#1396 (E3), bgStorageMaintainWorker owns generational
+	// maintenance under a single unified debt-driven scheduler instead of
+	// spawning a separate idle vlogGenerationLoop ticker goroutine.
+	hygiene := st.InspectStorageHygiene(ctx)
+	if hygiene.BGCompactStats["treedb.bg_storage_compact.enabled"] != "true" {
 		_ = st.Close()
-		t.Fatalf("expected default TreeDB generational policy to spawn vlogGenerationLoop goroutine")
+		t.Fatalf("expected default TreeDB generational policy to enable unified bgStorageMaintainWorker, got treedb.bg_storage_compact.enabled=%q", hygiene.BGCompactStats["treedb.bg_storage_compact.enabled"])
+	}
+	if stacks := allGoroutineStacks(); strings.Contains(stacks, "vlogGenerationLoop") {
+		_ = st.Close()
+		t.Fatalf("expected unified bgStorageMaintainWorker to avoid spawning legacy vlogGenerationLoop goroutine")
 	}
 
 	body := strings.Repeat("alpha beta gamma delta epsilon ", 64)
