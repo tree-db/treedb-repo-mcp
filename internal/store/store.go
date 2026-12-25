@@ -3217,9 +3217,11 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 // generation during RebuildVectorIndex's preparePublication lock handoff).
 // Ambiguous commits, recovery-required/closed/read-only errors, context
 // cancellation, and actual schema modifications are never retried.
-func isRetryableVectorIndexRebuildError(err error) bool {
-	if err == nil ||
-		backenddb.CommitPublicationAccepted(err) ||
+func isAllowedVectorIndexRebuildRetryLeaf(err error) (hasRetryable bool, allowed bool) {
+	if err == nil {
+		return false, true
+	}
+	if backenddb.CommitPublicationAccepted(err) ||
 		errors.Is(err, collections.ErrCommitAmbiguous) ||
 		errors.Is(err, collections.ErrColumnAssetReachabilityIncomplete) ||
 		errors.Is(err, backenddb.ErrClosed) ||
@@ -3228,22 +3230,61 @@ func isRetryableVectorIndexRebuildError(err error) bool {
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, os.ErrClosed) {
-		return false
+		return false, false
 	}
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) {
-		return false
+		return false, false
 	}
 	var errno syscall.Errno
 	if errors.As(err, &errno) {
-		return false
+		return false, false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		hasRetry := false
+		for _, child := range joined.Unwrap() {
+			if child == nil {
+				continue
+			}
+			childRetry, childAllowed := isAllowedVectorIndexRebuildRetryLeaf(child)
+			if !childAllowed {
+				return false, false
+			}
+			if childRetry {
+				hasRetry = true
+			}
+		}
+		return hasRetry, true
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		if inner := wrapped.Unwrap(); inner != nil {
+			return isAllowedVectorIndexRebuildRetryLeaf(inner)
+		}
 	}
 	if errors.Is(err, collections.ErrConcurrentMutation) {
-		return true
+		return true, true
 	}
 	msg := err.Error()
-	return strings.Contains(msg, "concurrent schema modification detected") &&
-		strings.Contains(msg, "diff=manifest_progress")
+	if strings.Contains(msg, "concurrent schema modification detected") &&
+		strings.Contains(msg, "diff=manifest_progress") {
+		return true, true
+	}
+	// Ordered root publication and column-asset/compaction preflight join these
+	// pre-apply stage markers alongside ErrConcurrentMutation. Permit them
+	// strictly as companions to a retryable cause (never standalone).
+	if errors.Is(err, backenddb.ErrStorageMaintenancePublishPreApplyFailed) ||
+		msg == "collections: column asset rewrite publish preflight failed" {
+		return false, true
+	}
+	return false, false
+}
+
+func isRetryableVectorIndexRebuildError(err error) bool {
+	if err == nil {
+		return false
+	}
+	hasRetryable, allowed := isAllowedVectorIndexRebuildRetryLeaf(err)
+	return hasRetryable && allowed
 }
 
 func isRetryableOrderedRootPublishConflict(err error) bool {

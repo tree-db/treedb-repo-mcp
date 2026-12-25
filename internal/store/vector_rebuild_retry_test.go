@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -101,6 +102,64 @@ func TestIsRetryableVectorIndexRebuildError(t *testing.T) {
 		{
 			name: "syscall.Errno blocks retry",
 			err:  errors.Join(manifestProgressErr, syscall.EIO),
+			want: false,
+		},
+		{
+			name: "joined unknown error with ErrConcurrentMutation blocks retry",
+			err:  errors.Join(collections.ErrConcurrentMutation, errors.New("unexpected failure")),
+			want: false,
+		},
+		{
+			name: "wrapped joined unknown error with ErrConcurrentMutation blocks retry",
+			err:  fmt.Errorf("rebuild: %w", errors.Join(collections.ErrConcurrentMutation, errors.New("unexpected failure"))),
+			want: false,
+		},
+		{
+			name: "joined io.ErrUnexpectedEOF with ErrConcurrentMutation blocks retry",
+			err:  errors.Join(collections.ErrConcurrentMutation, io.ErrUnexpectedEOF),
+			want: false,
+		},
+		{
+			name: "joined unknown error with manifest progress blocks retry",
+			err:  errors.Join(manifestProgressErr, errors.New("unexpected failure")),
+			want: false,
+		},
+		{
+			name: "cross-child substring collision blocks retry",
+			err:  errors.Join(errors.New(`collections: concurrent schema modification detected for "agent_memories" [diff=indexes]`), errors.New("diff=manifest_progress")),
+			want: false,
+		},
+		{
+			name: "joined ErrConcurrentMutation and manifest progress retries",
+			err:  errors.Join(collections.ErrConcurrentMutation, manifestProgressErr),
+			want: true,
+		},
+		{
+			name: "wrapped manifest progress retries",
+			err:  fmt.Errorf("rebuild: %w", manifestProgressErr),
+			want: true,
+		},
+		{
+			name: "pre-apply and rewrite preflight markers joined with ErrConcurrentMutation retry",
+			err: errors.Join(
+				backenddb.ErrStorageMaintenancePublishPreApplyFailed,
+				errors.New("collections: column asset rewrite publish preflight failed"),
+				collections.ErrConcurrentMutation,
+			),
+			want: true,
+		},
+		{
+			name: "standalone ErrStorageMaintenancePublishPreApplyFailed blocks retry",
+			err:  backenddb.ErrStorageMaintenancePublishPreApplyFailed,
+			want: false,
+		},
+		{
+			name: "pre-apply and preflight markers with unknown error block retry",
+			err: errors.Join(
+				backenddb.ErrStorageMaintenancePublishPreApplyFailed,
+				errors.New("collections: column asset rewrite publish preflight failed"),
+				errors.New("unexpected failure"),
+			),
 			want: false,
 		},
 	}
