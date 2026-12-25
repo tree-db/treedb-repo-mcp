@@ -18,9 +18,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/buger/jsonparser"
 	"treedb.dev/collections"
@@ -36,14 +38,15 @@ import (
 
 const (
 	defaultMaxOverlayFiles      = 500
-	defaultMaxOverlayTotalBytes = 32 << 20         // 32 MiB aggregate eligible delta budget
-	defaultMaxOverlayCacheBytes = 64 << 20         // 64 MiB estimated retained heap budget per repo cache
-	defaultOverlayCacheCap      = 16               // max distinct overlays per repo cache
-	defaultOverlayCacheTTL      = 10 * time.Minute // idle/age eviction for cached commit overlays
+	defaultMaxOverlayTotalBytes = 32 << 20        // 32 MiB aggregate eligible delta budget
+	defaultMaxOverlayCacheBytes = 64 << 20        // 64 MiB estimated retained heap budget across shared process-wide cache
+	defaultOverlayCacheCap      = 128             // max distinct overlays across shared process-wide cache (>= 64)
+	defaultOverlayCacheTTL      = 2 * time.Minute // idle/age eviction for cached commit overlays
 )
 
 type overlayKey struct {
 	repoDir     string
+	repoScope   string
 	baseSHA     string
 	targetSHA   string
 	chunkConfig string
@@ -219,17 +222,32 @@ func (o *commitOverlay) enclosingSpan(path string, line int) (int, int, string, 
 	return s.StartLine, s.EndLine, s.Name, true
 }
 
-// commitOverlayCache is a bounded thread-safe LRU cache of immutable git-diff overlays.
-type commitOverlayCache struct {
+// CommitOverlayCache is a bounded thread-safe LRU cache of immutable git-diff
+// overlays shared across search.Engine instances by default.
+type CommitOverlayCache struct {
 	mu        sync.Mutex
 	maxCap    int
 	maxBytes  int64
 	ttl       time.Duration
 	bytes     int64
+	putSeq    atomic.Uint64
 	now       func() time.Time
 	reapTimer *time.Timer
 	ll        *list.List
 	entries   map[overlayKey]*list.Element
+}
+
+type commitOverlayCache = CommitOverlayCache
+
+var sharedCommitOverlayCache = NewCommitOverlayCache(
+	defaultOverlayCacheCap,
+	defaultMaxOverlayCacheBytes,
+	defaultOverlayCacheTTL,
+)
+
+// SharedCommitOverlayCache returns the process-wide bounded 64 MiB commit overlay cache.
+func SharedCommitOverlayCache() *CommitOverlayCache {
+	return sharedCommitOverlayCache
 }
 
 type overlayCacheItem struct {
@@ -239,52 +257,392 @@ type overlayCacheItem struct {
 	storedAt    time.Time
 }
 
+func canonicalOverlayPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(trimmed)
+	if !filepath.IsAbs(cleaned) {
+		if abs, err := filepath.Abs(cleaned); err == nil {
+			cleaned = filepath.Clean(abs)
+		}
+	}
+	return cleaned
+}
+
+func normalizeOverlayExtList(exts []string) string {
+	if len(exts) == 0 {
+		return ""
+	}
+	norm := make([]string, 0, len(exts))
+	for _, raw := range exts {
+		e := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), ".")
+		if e != "" {
+			norm = append(norm, e)
+		}
+	}
+	if len(norm) == 0 {
+		return ""
+	}
+	sort.Strings(norm)
+	out := norm[:1]
+	for _, e := range norm[1:] {
+		if e != out[len(out)-1] {
+			out = append(out, e)
+		}
+	}
+	return strings.Join(out, ",")
+}
+
+func buildEngineOverlayScope(cfg config.Config) string {
+	var b strings.Builder
+	b.Grow(192)
+	b.WriteString(canonicalOverlayPath(cfg.RepoDir))
+	b.WriteByte(0)
+	b.WriteString(canonicalOverlayPath(cfg.DataDir))
+	b.WriteByte(0)
+	b.WriteString(strings.ToLower(strings.TrimSpace(cfg.GitHubRepo)))
+	b.WriteByte(0)
+	b.WriteString(strings.ToLower(strings.TrimSpace(cfg.SourceKind)))
+	b.WriteByte(0)
+	b.WriteString(strconv.FormatInt(cfg.MaxFileBytes, 10))
+	b.WriteByte(0)
+	if cfg.EffectiveIndexPDFs() {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+	if cfg.EffectiveIndexRichDocs() {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+	if inc := normalizeOverlayExtList(cfg.IncludeExtensions); inc != "" {
+		b.WriteByte(0)
+		b.WriteString("inc:")
+		b.WriteString(inc)
+	}
+	if exc := normalizeOverlayExtList(cfg.ExcludeExtensions); exc != "" {
+		b.WriteByte(0)
+		b.WriteString("exc:")
+		b.WriteString(exc)
+	}
+	return b.String()
+}
+
+type prunedOverlayWatermark struct {
+	baseSHA string
+	putSeq  uint64
+}
+
+type engineOverlayView struct {
+	cache      *CommitOverlayCache
+	store      *store.Store
+	repoDir    string
+	repoScope  string
+	lastPruned atomic.Pointer[prunedOverlayWatermark]
+}
+
+func (v *engineOverlayView) effectiveScope(repoDir string) string {
+	if v == nil {
+		return canonicalOverlayPath(repoDir)
+	}
+	if v.store != nil {
+		cfg := v.store.Config()
+		if repoDir != "" {
+			cfg.RepoDir = repoDir
+		}
+		return buildEngineOverlayScope(cfg)
+	}
+	canonDir := canonicalOverlayPath(repoDir)
+	if v.repoScope != "" && (canonDir == "" || canonDir == v.repoDir) {
+		return v.repoScope
+	}
+	if canonDir != "" {
+		return canonDir
+	}
+	return v.repoScope
+}
+
+func (v *engineOverlayView) get(k overlayKey) (*commitOverlay, bool) {
+	if v == nil || v.cache == nil {
+		return nil, false
+	}
+	k.repoDir = canonicalOverlayPath(k.repoDir)
+	k.repoScope = v.effectiveScope(k.repoDir)
+	return v.cache.get(k)
+}
+
+func (v *engineOverlayView) put(k overlayKey, val *commitOverlay) {
+	if v == nil || v.cache == nil {
+		return
+	}
+	k.repoDir = canonicalOverlayPath(k.repoDir)
+	k.repoScope = v.effectiveScope(k.repoDir)
+	v.cache.put(k, val)
+}
+
+func (v *engineOverlayView) pruneStaleBase(repoDir, currentBaseSHA string, currentBaseSyncedAt time.Time) {
+	if v == nil || v.cache == nil || currentBaseSHA == "" {
+		return
+	}
+	canonDir := canonicalOverlayPath(repoDir)
+	scope := v.effectiveScope(canonDir)
+	seq := v.cache.putSeq.Load()
+	v.cache.pruneStaleBaseScoped(scope, canonDir, currentBaseSHA, currentBaseSyncedAt)
+	v.lastPruned.Store(&prunedOverlayWatermark{baseSHA: currentBaseSHA, putSeq: seq})
+}
+
+func (v *engineOverlayView) maybePruneStaleBase(repoDir, currentBaseSHA string, currentBaseSyncedAt time.Time) {
+	if v == nil || v.cache == nil || currentBaseSHA == "" {
+		return
+	}
+	seq := v.cache.putSeq.Load()
+	if seq == 0 {
+		return
+	}
+	if wm := v.lastPruned.Load(); wm != nil && wm.baseSHA == currentBaseSHA && wm.putSeq == seq {
+		return
+	}
+	v.pruneStaleBase(repoDir, currentBaseSHA, currentBaseSyncedAt)
+}
+
+func (e *Engine) maybePruneStaleOverlays(repoDir string, rec store.SyncStateRecord) {
+	if e == nil || e.overlays == nil || e.overlays.cache == nil {
+		return
+	}
+	if e.overlays.cache.putSeq.Load() == 0 {
+		return
+	}
+	baseSHA := strings.TrimSpace(rec.HeadSHA)
+	if baseSHA == "" {
+		return
+	}
+	e.overlays.maybePruneStaleBase(repoDir, baseSHA, rec.SyncedAt)
+}
+
+func (e *Engine) pruneStaleOverlaysIfNeeded() {
+	if e == nil || e.store == nil || e.overlays == nil || e.overlays.cache == nil {
+		return
+	}
+	if e.overlays.cache.putSeq.Load() == 0 {
+		return
+	}
+	rec, ok, err := e.store.GetSyncState("repo")
+	if err != nil || !ok {
+		return
+	}
+	e.maybePruneStaleOverlays(e.store.Config().RepoDir, rec)
+}
+
+// estimateGoMapBytes returns the estimated Go runtime heap footprint (header +
+// 8-slot SwissTable groups at <= 7/8 load factor) for a map with entries items.
+func estimateGoMapBytes(entries int, keySize, elemSize uintptr) int64 {
+	if entries <= 0 {
+		return 0
+	}
+	const (
+		mapHeaderBytes = 48
+		groupSlots     = 8
+		groupCtrlBytes = 8
+	)
+	groupBytes := int64(groupCtrlBytes) + groupSlots*int64(keySize+elemSize)
+	if entries <= groupSlots {
+		return mapHeaderBytes + groupBytes
+	}
+	minGroups := (entries*8 + 6) / 7 // ceil(entries / 7)
+	groups := int64(1)
+	for groups < int64(minGroups) {
+		groups <<= 1
+	}
+	return mapHeaderBytes + groups*groupBytes
+}
+
 func estimateCommitOverlayBytes(ov *commitOverlay) int64 {
 	if ov == nil {
 		return 0
 	}
-	var total int64 = 128
+	const (
+		strHdrSize      = unsafe.Sizeof("")
+		filePtrSize     = unsafe.Sizeof((*overlayFile)(nil))
+		overlaySize     = int64(unsafe.Sizeof(commitOverlay{}))
+		fileStructSize  = int64(unsafe.Sizeof(overlayFile{}))
+		chunkStructSize = int64(unsafe.Sizeof(overlayChunk{}))
+		symStructSize   = int64(unsafe.Sizeof(storedSymbolDoc{}))
+		edgeStructSize  = int64(unsafe.Sizeof(storedEdgeDoc{}))
+		ctStructSize    = int64(unsafe.Sizeof(ingestcontracts.HTTPContract{}))
+	)
+	total := overlaySize + int64(len(ov.BaseSHA)+len(ov.TargetSHA))
+	total += estimateGoMapBytes(len(ov.MaskedPaths), strHdrSize, 0)
+	total += estimateGoMapBytes(len(ov.Files), strHdrSize, filePtrSize)
+
+	for maskedPath := range ov.MaskedPaths {
+		if _, inFiles := ov.Files[maskedPath]; !inFiles {
+			total += int64(len(maskedPath))
+		}
+	}
+
 	for path, f := range ov.Files {
-		total += int64(len(path)) + 256
+		total += int64(len(path))
 		if f == nil {
 			continue
 		}
-		total += int64(len(f.Path) + len(f.Status) + len(f.SkipReason) + len(f.Detail) + len(f.Ext) + len(f.Lang) + len(f.TopDir) + len(f.SubDir) + len(f.OKFBundle) + len(f.OKFType) + len(f.OKFStatus) + len(f.OKFTrust) + len(f.OKFSupersededBy))
+		total += fileStructSize
+		if f.Path != path {
+			total += int64(len(f.Path))
+		}
+		total += int64(len(f.Status) + len(f.SkipReason) + len(f.Detail) + len(f.Ext) + len(f.Lang) + len(f.TopDir) + len(f.SubDir) + len(f.OKFBundle) + len(f.OKFType) + len(f.OKFStatus) + len(f.OKFTrust) + len(f.OKFSupersededBy))
+
+		total += int64(cap(f.OKFTags)) * int64(strHdrSize)
 		for _, tag := range f.OKFTags {
-			total += int64(len(tag)) + 16
+			total += int64(len(tag))
 		}
-		for _, ch := range f.Chunks {
-			total += int64(len(ch.Body)+len(ch.Heading)+len(ch.Title)+len(ch.ID)) + 160
-		}
-		for _, sym := range f.Symbols {
-			total += int64(len(sym.ID)+len(sym.Name)+len(sym.NameLower)+len(sym.QualifiedName)+len(sym.Kind)+len(sym.Lang)+len(sym.Path)+len(sym.TopDir)+len(sym.Sig)) + 256
-		}
-		for _, e := range f.Edges {
-			total += int64(len(e.ID)+len(e.CallerName)+len(e.CallerLower)+len(e.CallerQualifiedName)+len(e.CallerKind)+len(e.CalleeName)+len(e.CalleeLower)+len(e.CalleeQualifiedName)+len(e.Kind)+len(e.Lang)+len(e.Path)+len(e.TopDir)+len(e.Snippet)) + 256
-		}
-		for _, ct := range f.Contracts {
-			paramBytes := 0
-			for _, pn := range ct.ParamNames {
-				paramBytes += len(pn) + 16
+
+		total += int64(cap(f.Chunks)) * chunkStructSize
+		var sharedChunkTitle string
+		for i, ch := range f.Chunks {
+			total += int64(len(ch.Body) + len(ch.Heading) + len(ch.ID))
+			if ch.Path != f.Path && ch.Path != path {
+				total += int64(len(ch.Path))
 			}
-			total += int64(len(ct.ContractID)+len(ct.Method)+len(ct.Path)+len(ct.WirePath)+len(ct.RawPath)+paramBytes+len(ct.Framework)+len(ct.Lang)+len(ct.FilePath)+len(ct.SymbolName)+len(ct.HandlerName)) + 192
+			if i == 0 {
+				sharedChunkTitle = ch.Title
+				total += int64(len(ch.Title))
+			} else if ch.Title != sharedChunkTitle {
+				total += int64(len(ch.Title))
+			}
+		}
+
+		total += int64(cap(f.Symbols)) * symStructSize
+		for _, sym := range f.Symbols {
+			total += int64(len(sym.ID) + len(sym.Name) + len(sym.NameLower) + len(sym.QualifiedName) + len(sym.Kind) + len(sym.Lang) + len(sym.Sig))
+			if sym.Path != f.Path && sym.Path != path {
+				total += int64(len(sym.Path))
+			}
+			if sym.TopDir != f.TopDir {
+				total += int64(len(sym.TopDir))
+			}
+		}
+
+		total += int64(cap(f.Edges)) * edgeStructSize
+		for _, e := range f.Edges {
+			total += int64(len(e.ID) + len(e.CallerName) + len(e.CallerLower) + len(e.CallerQualifiedName) + len(e.CallerKind) + len(e.CalleeName) + len(e.CalleeLower) + len(e.CalleeQualifiedName) + len(e.Kind) + len(e.Lang) + len(e.Snippet))
+			if e.Path != f.Path && e.Path != path {
+				total += int64(len(e.Path))
+			}
+			if e.TopDir != f.TopDir {
+				total += int64(len(e.TopDir))
+			}
+		}
+
+		total += int64(cap(f.Contracts)) * ctStructSize
+		for _, ct := range f.Contracts {
+			total += int64(cap(ct.ParamNames)) * int64(strHdrSize)
+			for _, pn := range ct.ParamNames {
+				total += int64(len(pn))
+			}
+			total += int64(len(ct.ContractID) + len(ct.Method) + len(ct.Path) + len(ct.WirePath) + len(ct.RawPath) + len(ct.Framework) + len(ct.Lang) + len(ct.SymbolName) + len(ct.HandlerName))
+			if ct.FilePath != f.Path && ct.FilePath != path {
+				total += int64(len(ct.FilePath))
+			}
 		}
 	}
 	return total
 }
 
-func newCommitOverlayCache(maxCap int) *commitOverlayCache {
+// NewCommitOverlayCache constructs an isolated CommitOverlayCache with the
+// given entry cap, byte budget, and TTL (values <= 0 use package defaults).
+func NewCommitOverlayCache(maxCap int, maxBytes int64, ttl time.Duration) *CommitOverlayCache {
 	if maxCap <= 0 {
 		maxCap = defaultOverlayCacheCap
 	}
-	return &commitOverlayCache{
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxOverlayCacheBytes
+	}
+	if ttl <= 0 {
+		ttl = defaultOverlayCacheTTL
+	}
+	return &CommitOverlayCache{
 		maxCap:   maxCap,
-		maxBytes: defaultMaxOverlayCacheBytes,
-		ttl:      defaultOverlayCacheTTL,
+		maxBytes: maxBytes,
+		ttl:      ttl,
 		now:      time.Now,
 		ll:       list.New(),
 		entries:  make(map[overlayKey]*list.Element, maxCap),
 	}
+}
+
+func newCommitOverlayCache(maxCap int) *commitOverlayCache {
+	return NewCommitOverlayCache(maxCap, defaultMaxOverlayCacheBytes, defaultOverlayCacheTTL)
+}
+
+// Bytes returns the estimated retained heap bytes currently held in c.
+func (c *CommitOverlayCache) Bytes() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.evictExpiredLocked(c.now())
+	return c.bytes
+}
+
+// Len returns the number of live cached commit overlays currently held in c.
+func (c *CommitOverlayCache) Len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.evictExpiredLocked(c.now())
+	return c.ll.Len()
+}
+
+// MaxBytes returns the configured byte budget for c.
+func (c *CommitOverlayCache) MaxBytes() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.maxBytes
+}
+
+// MaxCap returns the configured entry capacity for c.
+func (c *CommitOverlayCache) MaxCap() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.maxCap
+}
+
+// TTL returns the configured time-to-live duration for c.
+func (c *CommitOverlayCache) TTL() time.Duration {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ttl
+}
+
+// Clear evicts all cached commit overlays from c and stops any background reap timer.
+func (c *CommitOverlayCache) Clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.reapTimer != nil {
+		c.reapTimer.Stop()
+		c.reapTimer = nil
+	}
+	c.ll.Init()
+	clear(c.entries)
+	c.bytes = 0
 }
 
 func (c *commitOverlayCache) removeLocked(el *list.Element) {
@@ -352,6 +710,10 @@ func (c *commitOverlayCache) evictExpiredLocked(now time.Time) {
 }
 
 func (c *commitOverlayCache) pruneStaleBase(repoDir, currentBaseSHA string, currentBaseSyncedAt time.Time) {
+	c.pruneStaleBaseScoped("", canonicalOverlayPath(repoDir), currentBaseSHA, currentBaseSyncedAt)
+}
+
+func (c *commitOverlayCache) pruneStaleBaseScoped(repoScope, canonRepoDir, currentBaseSHA string, currentBaseSyncedAt time.Time) {
 	if c == nil || currentBaseSHA == "" {
 		return
 	}
@@ -360,7 +722,14 @@ func (c *commitOverlayCache) pruneStaleBase(repoDir, currentBaseSHA string, curr
 	for el := c.ll.Back(); el != nil; {
 		prev := el.Prev()
 		item := el.Value.(*overlayCacheItem)
-		if item.key.repoDir == repoDir && item.key.baseSHA != currentBaseSHA {
+		sameRepo := false
+		switch {
+		case repoScope != "" && item.key.repoScope != "":
+			sameRepo = item.key.repoScope == repoScope
+		case canonRepoDir != "":
+			sameRepo = item.key.repoDir == canonRepoDir
+		}
+		if sameRepo && item.key.baseSHA != currentBaseSHA {
 			// Guard against an older-base request evicting a newer-base overlay
 			// cached concurrently after a sync advanced HEAD.
 			if !currentBaseSyncedAt.IsZero() && item.val != nil && !item.val.BaseSyncedAt.IsZero() && item.val.BaseSyncedAt.After(currentBaseSyncedAt) {
@@ -373,7 +742,19 @@ func (c *commitOverlayCache) pruneStaleBase(repoDir, currentBaseSHA string, curr
 	}
 }
 
+func normalizeDirectOverlayKey(k overlayKey) overlayKey {
+	k.repoDir = canonicalOverlayPath(k.repoDir)
+	if k.repoScope == "" {
+		k.repoScope = k.repoDir
+	}
+	return k
+}
+
 func (c *commitOverlayCache) get(k overlayKey) (*commitOverlay, bool) {
+	if c == nil {
+		return nil, false
+	}
+	k = normalizeDirectOverlayKey(k)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
@@ -387,6 +768,10 @@ func (c *commitOverlayCache) get(k overlayKey) (*commitOverlay, bool) {
 }
 
 func (c *commitOverlayCache) put(k overlayKey, val *commitOverlay) {
+	if c == nil {
+		return
+	}
+	k = normalizeDirectOverlayKey(k)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
@@ -398,6 +783,7 @@ func (c *commitOverlayCache) put(k overlayKey, val *commitOverlay) {
 		}
 		return
 	}
+	c.putSeq.Add(1)
 	if el, ok := c.entries[k]; ok {
 		item := el.Value.(*overlayCacheItem)
 		c.bytes -= item.approxBytes
@@ -639,6 +1025,7 @@ func (e *Engine) resolveCommitOverlay(ctx context.Context, ref string) (*commitO
 		return nil, err
 	}
 	if ref == "" {
+		e.pruneStaleOverlaysIfNeeded()
 		return nil, nil
 	}
 	if e == nil || e.store == nil {
@@ -1739,6 +2126,272 @@ type simpleOverlayChunk struct {
 	endLine   int
 }
 
+// utf8LineCursor is a 24-byte stack cursor tracking simultaneous UTF-8 byte
+// offset, rune index, and 1-based line number while scanning monotonically forward.
+type utf8LineCursor struct {
+	bytePos int
+	runeIdx int
+	line    int
+}
+
+func (c *utf8LineCursor) advanceToRune(text string, targetRune int) {
+	for c.runeIdx < targetRune && c.bytePos < len(text) {
+		b := text[c.bytePos]
+		if b < utf8.RuneSelf {
+			if b == '\n' {
+				c.line++
+			}
+			c.bytePos++
+			c.runeIdx++
+			continue
+		}
+		_, sz := utf8.DecodeRuneInString(text[c.bytePos:])
+		c.bytePos += sz
+		c.runeIdx++
+	}
+}
+
+type overlaySepSpec struct {
+	raw                   string
+	runeLen               int
+	splitBeforeStructural bool
+	keepLeadingNewline    bool
+}
+
+var (
+	overlaySepOnce      sync.Once
+	overlayMarkdownSeps []overlaySepSpec
+	overlayCodeSeps     []overlaySepSpec
+	overlayLaTeXSeps    []overlaySepSpec
+)
+
+func isOverlayDelimiterOnlySep(runes []rune) bool {
+	if len(runes) == 0 {
+		return false
+	}
+	for _, r := range runes {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		switch r {
+		case '.', '!', '?', ';', ',':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func compileOverlaySepSpecs(rawSeps []string) []overlaySepSpec {
+	out := make([]overlaySepSpec, len(rawSeps))
+	for i, sep := range rawSeps {
+		if sep == "" {
+			out[i] = overlaySepSpec{}
+			continue
+		}
+		rs := []rune(sep)
+		structural := !isOverlayDelimiterOnlySep(rs)
+		out[i] = overlaySepSpec{
+			raw:                   sep,
+			runeLen:               len(rs),
+			splitBeforeStructural: structural,
+			keepLeadingNewline:    structural && len(rs) > 1 && rs[0] == '\n',
+		}
+	}
+	return out
+}
+
+func getOverlaySepSpecs(lang string) ([]overlaySepSpec, func() []string) {
+	overlaySepOnce.Do(func() {
+		overlayMarkdownSeps = compileOverlaySepSpecs(chunking.MarkdownSeparators())
+		overlayCodeSeps = compileOverlaySepSpecs(chunking.CodeSeparators())
+		overlayLaTeXSeps = compileOverlaySepSpecs(chunking.LaTeXSeparators())
+	})
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "go", "python", "lean", "coq", "rust", "typescript", "ts", "javascript", "js",
+		"c", "cpp", "java", "kotlin", "ruby", "php", "shell", "sql":
+		return overlayCodeSeps, chunking.CodeSeparators
+	case "tex", "latex":
+		return overlayLaTeXSeps, chunking.LaTeXSeparators
+	default:
+		return overlayMarkdownSeps, chunking.MarkdownSeparators
+	}
+}
+
+// recursiveOverlayChunkEnd finds the recursive split end rune in [startCur, capCur]
+// directly over valid UTF-8 text without allocating []rune or []int tables.
+func recursiveOverlayChunkEnd(text string, startCur, capCur utf8LineCursor, overlap int, seps []overlaySepSpec) int {
+	window := text[startCur.bytePos:capCur.bytePos]
+	windowRunes := capCur.runeIdx - startCur.runeIdx
+	asciiWindow := len(window) == windowRunes
+	minCandidate := startCur.runeIdx + overlap
+
+	for _, sep := range seps {
+		if sep.raw == "" {
+			return capCur.runeIdx
+		}
+		sepByteLen := len(sep.raw)
+		if windowRunes < sep.runeLen || len(window) < sepByteLen {
+			continue
+		}
+		last := 0
+		pos := 0
+		bPos := 0
+		rOff := 0
+		for pos <= len(window)-sepByteLen {
+			rel := strings.Index(window[pos:], sep.raw)
+			if rel < 0 {
+				break
+			}
+			matchByte := pos + rel
+			var matchRune int
+			if asciiWindow {
+				matchRune = startCur.runeIdx + matchByte
+			} else {
+				rOff += utf8.RuneCountInString(window[bPos:matchByte])
+				bPos = matchByte
+				matchRune = startCur.runeIdx + rOff
+			}
+			var cand int
+			if sep.splitBeforeStructural {
+				if sep.keepLeadingNewline {
+					cand = matchRune + 1
+				} else {
+					cand = matchRune
+				}
+			} else {
+				cand = matchRune + sep.runeLen
+			}
+			if cand > minCandidate {
+				last = cand
+			}
+			pos = matchByte + sepByteLen
+			if !asciiWindow {
+				bPos = pos
+				rOff += sep.runeLen
+			}
+		}
+		if last != 0 {
+			return last
+		}
+	}
+	return capCur.runeIdx
+}
+
+// snapOverlayOverlapStart advances startCur from prevStart to the snapped next
+// chunk start cursor in [end-overlap, end), matching chunking.snapOverlapStart.
+func snapOverlayOverlapStart(text string, startCur, endCur utf8LineCursor, overlap int) utf8LineCursor {
+	end := endCur.runeIdx
+	if overlap <= 0 {
+		startCur.advanceToRune(text, end)
+		return startCur
+	}
+	rawStart := end - overlap
+	var prevRune rune
+	rawCur := startCur
+	if rawStart > 0 {
+		rawCur.advanceToRune(text, rawStart-1)
+		b := text[rawCur.bytePos]
+		if b < utf8.RuneSelf {
+			prevRune = rune(b)
+			if b == '\n' {
+				rawCur.line++
+			}
+			rawCur.bytePos++
+			rawCur.runeIdx++
+		} else {
+			r, sz := utf8.DecodeRuneInString(text[rawCur.bytePos:])
+			prevRune = r
+			rawCur.bytePos += sz
+			rawCur.runeIdx++
+		}
+		if prevRune == '\n' {
+			return rawCur
+		}
+	} else {
+		rawCur.advanceToRune(text, 0)
+	}
+
+	cur := rawCur
+	var firstSpaceCur utf8LineCursor
+	hasFirstSpace := false
+	for cur.runeIdx+1 < end && cur.bytePos < endCur.bytePos {
+		b := text[cur.bytePos]
+		var r rune
+		if b < utf8.RuneSelf {
+			r = rune(b)
+			if b == '\n' {
+				cur.line++
+			}
+			cur.bytePos++
+			cur.runeIdx++
+		} else {
+			var sz int
+			r, sz = utf8.DecodeRuneInString(text[cur.bytePos:])
+			cur.bytePos += sz
+			cur.runeIdx++
+		}
+		if r == '\n' {
+			return cur
+		}
+		if !hasFirstSpace && unicode.IsSpace(r) {
+			firstSpaceCur = cur
+			hasFirstSpace = true
+		}
+	}
+	if rawStart > 0 && unicode.IsSpace(prevRune) {
+		return rawCur
+	}
+	if hasFirstSpace {
+		return firstSpaceCur
+	}
+	return rawCur
+}
+
+// mapRawChunksWithCursors maps precomputed rune-offset chunks to 1-based line
+// bounds using two independent monotonic 24-byte stack cursors (startCur and
+// endCur) because overlapping chunks have rc[i].StartOffset < rc[i-1].EndOffset.
+func mapRawChunksWithCursors(text string, rawChunks []chunking.Chunk) []simpleOverlayChunk {
+	startCur := utf8LineCursor{line: 1}
+	endCur := utf8LineCursor{line: 1}
+	out := make([]simpleOverlayChunk, 0, len(rawChunks))
+	for _, rc := range rawChunks {
+		sIdx := rc.StartOffset
+		if sIdx < 0 {
+			sIdx = 0
+		}
+		if sIdx < startCur.runeIdx {
+			startCur = utf8LineCursor{line: 1}
+		}
+		startCur.advanceToRune(text, sIdx)
+
+		eIdx := rc.EndOffset
+		if eIdx < startCur.runeIdx {
+			eIdx = startCur.runeIdx
+		}
+		if eIdx < endCur.runeIdx {
+			endCur = startCur
+		}
+		endCur.advanceToRune(text, eIdx)
+
+		startLine := startCur.line
+		endLine := endCur.line
+		if endCur.bytePos > startCur.bytePos && text[endCur.bytePos-1] == '\n' {
+			endLine--
+		}
+		if endLine < startLine {
+			endLine = startLine
+		}
+		out = append(out, simpleOverlayChunk{
+			text:      rc.Text,
+			startLine: startLine,
+			endLine:   endLine,
+		})
+	}
+	return out
+}
+
 func chunkOverlayText(cfg config.Config, lang, text string) []simpleOverlayChunk {
 	size := cfg.ChunkSizeRunes
 	if size <= 0 {
@@ -1748,69 +2401,60 @@ func chunkOverlayText(cfg config.Config, lang, text string) []simpleOverlayChunk
 	if overlap < 0 || overlap >= size {
 		overlap = size / 10
 	}
-	seps := chunking.MarkdownSeparators()
-	switch strings.ToLower(strings.TrimSpace(lang)) {
-	case "go", "python", "lean", "coq", "rust", "typescript", "ts", "javascript", "js",
-		"c", "cpp", "java", "kotlin", "ruby", "php", "shell", "sql":
-		seps = chunking.CodeSeparators()
-	case "tex", "latex":
-		seps = chunking.LaTeXSeparators()
+	if text == "" {
+		return []simpleOverlayChunk{{text: "", startLine: 1, endLine: 1}}
 	}
-	rawChunks, err := chunking.SplitChunks("overlay", text, chunking.Config{
-		Strategy:              chunking.StrategyRecursive,
-		SizeUnit:              chunking.SizeUnitRunes,
-		Size:                  size,
-		Overlap:               overlap,
-		Separators:            seps,
-		SeparatorPlacement:    chunking.SeparatorPlacementStart,
-		SnapOverlapToBoundary: true,
-	})
-	if err != nil || len(rawChunks) == 0 {
-		lines := strings.Count(text, "\n") + 1
-		return []simpleOverlayChunk{{text: text, startLine: 1, endLine: lines}}
+	seps, rawSepsFn := getOverlaySepSpecs(lang)
+	if !utf8.ValidString(text) {
+		rawChunks, err := chunking.SplitChunks("overlay", text, chunking.Config{
+			Strategy:              chunking.StrategyRecursive,
+			SizeUnit:              chunking.SizeUnitRunes,
+			Size:                  size,
+			Overlap:               overlap,
+			Separators:            rawSepsFn(),
+			SeparatorPlacement:    chunking.SeparatorPlacementStart,
+			SnapOverlapToBoundary: true,
+		})
+		if err != nil || len(rawChunks) == 0 {
+			lines := strings.Count(text, "\n") + 1
+			return []simpleOverlayChunk{{text: text, startLine: 1, endLine: lines}}
+		}
+		return mapRawChunksWithCursors(text, rawChunks)
 	}
 
-	runes := []rune(text)
-	lineAtRune := make([]int, len(runes)+1)
-	line := 1
-	for i, r := range runes {
-		lineAtRune[i] = line
-		if r == '\n' {
-			line++
-		}
-	}
-	lineAtRune[len(runes)] = line
+	step := max(1, (size-overlap)*2/3)
+	estChunks := max(1, len(text)/step+2)
+	out := make([]simpleOverlayChunk, 0, estChunks)
 
-	out := make([]simpleOverlayChunk, 0, len(rawChunks))
-	for _, rc := range rawChunks {
-		sIdx := rc.StartOffset
-		if sIdx < 0 {
-			sIdx = 0
+	// Maintain independent monotonic 24-byte stack cursors: chunk overlap means
+	// next startCur.runeIdx < prev endCur.runeIdx, while startCur and endCur each
+	// advance strictly forward across chunks in O(N) with zero heap allocations.
+	startCur := utf8LineCursor{line: 1}
+	endCur := utf8LineCursor{line: 1}
+	capCur := utf8LineCursor{line: 1}
+
+	for startCur.bytePos < len(text) {
+		capCur.advanceToRune(text, startCur.runeIdx+size)
+		endRune := recursiveOverlayChunkEnd(text, startCur, capCur, overlap, seps)
+		endCur.advanceToRune(text, endRune)
+
+		startLine := startCur.line
+		endLine := endCur.line
+		if endCur.bytePos > startCur.bytePos && text[endCur.bytePos-1] == '\n' {
+			endLine--
 		}
-		if sIdx > len(runes) {
-			sIdx = len(runes)
-		}
-		eIdx := rc.EndOffset
-		if eIdx < sIdx {
-			eIdx = sIdx
-		}
-		if eIdx > len(runes) {
-			eIdx = len(runes)
-		}
-		startLine := lineAtRune[sIdx]
-		endIdx := eIdx
-		if endIdx > sIdx && endIdx > 0 && runes[endIdx-1] == '\n' {
-			endIdx--
-		}
-		endLine := lineAtRune[endIdx]
 		if endLine < startLine {
 			endLine = startLine
 		}
 		out = append(out, simpleOverlayChunk{
-			text:      rc.Text,
+			text:      text[startCur.bytePos:endCur.bytePos],
 			startLine: startLine,
 			endLine:   endLine,
 		})
+		if endCur.bytePos >= len(text) {
+			break
+		}
+		startCur = snapOverlayOverlapStart(text, startCur, endCur, overlap)
 	}
 	return out
 }
@@ -1833,27 +2477,6 @@ func sanitizeOverlayUTF8(s string) string {
 	return strings.ToValidUTF8(s, "?")
 }
 
-func analyzeTermFreqs(spec store.TextAnalyzerSpec, text string) map[string]int {
-	if strings.TrimSpace(text) == "" {
-		return nil
-	}
-	var m map[string]int
-	err := collections.AnalyzeTextToSinkWithOptions(spec.Analyzer, spec.Options, text, collections.TextTokenSinkFunc(func(tok collections.TextToken) error {
-		if tok.Term == "" {
-			return nil
-		}
-		if m == nil {
-			m = make(map[string]int)
-		}
-		m[tok.Term]++
-		return nil
-	}))
-	if err != nil || len(m) == 0 {
-		return nil
-	}
-	return m
-}
-
 func fillTermFreqs(spec store.TextAnalyzerSpec, text string, dst map[string]int) int {
 	if strings.TrimSpace(text) == "" {
 		return 0
@@ -1863,6 +2486,62 @@ func fillTermFreqs(spec store.TextAnalyzerSpec, text string, dst map[string]int)
 		if tok.Term != "" {
 			dst[tok.Term]++
 			total++
+		}
+		return nil
+	})); err != nil {
+		return 0
+	}
+	return total
+}
+
+type overlayFuzzyTermSpec struct {
+	firstRune rune
+	byteLen   int
+}
+
+func isRelevantOverlayToken(term string, exactTerms map[string]struct{}, fuzzySpecs []overlayFuzzyTermSpec) bool {
+	if _, ok := exactTerms[term]; ok {
+		return true
+	}
+	if len(fuzzySpecs) == 0 || term == "" {
+		return false
+	}
+	var firstRune rune
+	if term[0] < utf8.RuneSelf {
+		firstRune = rune(term[0])
+	} else {
+		firstRune, _ = utf8.DecodeRuneInString(term)
+	}
+	tLen := len(term)
+	for _, fs := range fuzzySpecs {
+		if fs.firstRune != firstRune {
+			continue
+		}
+		diff := tLen - fs.byteLen
+		if diff >= -4 && diff <= 4 {
+			return true
+		}
+	}
+	return false
+}
+
+func fillQueryTermFreqs(
+	spec store.TextAnalyzerSpec,
+	text string,
+	exactTerms map[string]struct{},
+	fuzzySpecs []overlayFuzzyTermSpec,
+	dst map[string]int,
+) int {
+	if strings.TrimSpace(text) == "" {
+		return 0
+	}
+	total := 0
+	if err := collections.AnalyzeTextToSinkWithOptions(spec.Analyzer, spec.Options, text, collections.TextTokenSinkFunc(func(tok collections.TextToken) error {
+		if tok.Term != "" {
+			total++
+			if isRelevantOverlayToken(tok.Term, exactTerms, fuzzySpecs) {
+				dst[tok.Term]++
+			}
 		}
 		return nil
 	})); err != nil {
@@ -1977,8 +2656,36 @@ func (e *Engine) searchOverlayCode(
 	}
 
 	nowUnix := time.Now().UTC().Unix()
-	bodyTerms := make(map[string]int)
-	pathTerms := make(map[string]int)
+	exactQueryTerms := make(map[string]struct{}, len(uniqueTerms)+len(notTerms)+len(mustTerms)+len(shouldTerms))
+	for _, t := range uniqueTerms {
+		exactQueryTerms[t] = struct{}{}
+	}
+	for _, t := range notTerms {
+		exactQueryTerms[t] = struct{}{}
+	}
+	for _, t := range mustTerms {
+		exactQueryTerms[t] = struct{}{}
+	}
+	for _, t := range shouldTerms {
+		exactQueryTerms[t] = struct{}{}
+	}
+	var fuzzySpecs []overlayFuzzyTermSpec
+	if fuzzyMode != "off" {
+		for _, term := range uniqueTerms {
+			if len(term) < 5 {
+				continue
+			}
+			firstR, _ := utf8.DecodeRuneInString(term)
+			fuzzySpecs = append(fuzzySpecs, overlayFuzzyTermSpec{
+				firstRune: firstR,
+				byteLen:   len(term),
+			})
+		}
+	}
+	termMapCap := max(8, len(exactQueryTerms)*2)
+	const maxRetainedTermBuckets = 64
+	bodyTerms := make(map[string]int, termMapCap)
+	pathTerms := make(map[string]int, termMapCap)
 	var rawHits []Hit
 	for _, f := range ov.Files {
 		if f == nil || f.Status != "indexed" || len(f.Chunks) == 0 {
@@ -2025,12 +2732,20 @@ func (e *Engine) searchOverlayCode(
 
 		var fileHits []Hit
 		for _, ch := range f.Chunks {
-			clear(bodyTerms)
-			clear(pathTerms)
-			totalTerms := fillTermFreqs(spec, ch.Body, bodyTerms)
-			fillTermFreqs(spec, ch.Path, pathTerms)
+			if len(bodyTerms) > maxRetainedTermBuckets {
+				bodyTerms = make(map[string]int, termMapCap)
+			} else {
+				clear(bodyTerms)
+			}
+			if len(pathTerms) > maxRetainedTermBuckets {
+				pathTerms = make(map[string]int, termMapCap)
+			} else {
+				clear(pathTerms)
+			}
+			totalTerms := fillQueryTermFreqs(spec, ch.Body, exactQueryTerms, fuzzySpecs, bodyTerms)
+			fillQueryTermFreqs(spec, ch.Path, exactQueryTerms, fuzzySpecs, pathTerms)
 			if f.OKFParsed && ch.Title != "" {
-				fillTermFreqs(spec, ch.Title, pathTerms)
+				fillQueryTermFreqs(spec, ch.Title, exactQueryTerms, fuzzySpecs, pathTerms)
 			}
 			excluded := false
 			for _, nt := range notTerms {
@@ -2401,16 +3116,58 @@ func (e *Engine) searchOverlaySymbols(ov *commitOverlay, opts SymbolOptions) []S
 		}
 	}
 
+	var errOverlaySymAllMatched = errors.New("all symbol terms matched")
+	var symScratchTerms map[string]int
 	analyzedSymbolMatch := func(doc storedSymbolDoc) bool {
 		if len(qAnalyzedTerms) == 0 || symSpec.Analyzer == "" {
 			return false
 		}
-		docTerms := analyzeTermFreqs(symSpec, doc.Name+" "+doc.QualifiedName)
-		if len(docTerms) == 0 {
-			return false
+		if len(qAnalyzedTerms) <= 64 {
+			var wantMask uint64
+			if len(qAnalyzedTerms) == 64 {
+				wantMask = ^uint64(0)
+			} else {
+				wantMask = (uint64(1) << len(qAnalyzedTerms)) - 1
+			}
+			var gotMask uint64
+			sink := collections.TextTokenSinkFunc(func(tok collections.TextToken) error {
+				if tok.Term == "" {
+					return nil
+				}
+				for i, qt := range qAnalyzedTerms {
+					if tok.Term == qt {
+						gotMask |= uint64(1) << i
+						if gotMask == wantMask {
+							return errOverlaySymAllMatched
+						}
+						break
+					}
+				}
+				return nil
+			})
+			if doc.Name != "" {
+				if err := collections.AnalyzeTextToSinkWithOptions(symSpec.Analyzer, symSpec.Options, doc.Name, sink); err != nil && !errors.Is(err, errOverlaySymAllMatched) {
+					return false
+				}
+			}
+			if gotMask != wantMask && doc.QualifiedName != "" && doc.QualifiedName != doc.Name {
+				if err := collections.AnalyzeTextToSinkWithOptions(symSpec.Analyzer, symSpec.Options, doc.QualifiedName, sink); err != nil && !errors.Is(err, errOverlaySymAllMatched) {
+					return false
+				}
+			}
+			return gotMask == wantMask
+		}
+		if symScratchTerms == nil {
+			symScratchTerms = make(map[string]int, len(qAnalyzedTerms)*2)
+		} else {
+			clear(symScratchTerms)
+		}
+		fillTermFreqs(symSpec, doc.Name, symScratchTerms)
+		if doc.QualifiedName != "" && doc.QualifiedName != doc.Name {
+			fillTermFreqs(symSpec, doc.QualifiedName, symScratchTerms)
 		}
 		for _, qt := range qAnalyzedTerms {
-			if docTerms[qt] == 0 {
+			if symScratchTerms[qt] == 0 {
 				return false
 			}
 		}

@@ -243,18 +243,58 @@ type UnifiedOptions struct {
 type Engine struct {
 	store         *store.Store
 	enclosingSpan atomic.Pointer[EnclosingSpanFunc]
-	overlays      *commitOverlayCache
+	overlays      *engineOverlayView
 }
 
 func NewEngine(st *store.Store) *Engine {
+	return NewEngineWithOverlayCache(st, SharedCommitOverlayCache())
+}
+
+// NewEngineWithOverlayCache constructs an Engine wired to an explicit commit
+// overlay cache (or nil to disable commit-overlay caching), preserving isolated
+// cache injection for unit tests with custom byte budgets or TTLs.
+func NewEngineWithOverlayCache(st *store.Store, cache *CommitOverlayCache) *Engine {
 	eng := &Engine{
-		store:    st,
-		overlays: newCommitOverlayCache(defaultOverlayCacheCap),
+		store: st,
 	}
+	eng.SetOverlayCache(cache)
 	if st != nil && st.RepoSymbols != nil {
 		eng.SetEnclosingSpanFunc(eng.defaultEnclosingSpan)
 	}
 	return eng
+}
+
+// SetOverlayCache configures the commit overlay cache used by e (or disables
+// caching when cache is nil). Configure before starting concurrent queries.
+func (e *Engine) SetOverlayCache(cache *CommitOverlayCache) {
+	if e == nil {
+		return
+	}
+	if cache == nil {
+		e.overlays = nil
+		return
+	}
+	var repoDir, scope string
+	if e.store != nil {
+		cfg := e.store.Config()
+		repoDir = strings.TrimSpace(cfg.RepoDir)
+		scope = buildEngineOverlayScope(cfg)
+	}
+	e.overlays = &engineOverlayView{
+		cache:     cache,
+		store:     e.store,
+		repoDir:   canonicalOverlayPath(repoDir),
+		repoScope: scope,
+	}
+	e.pruneStaleOverlaysIfNeeded()
+}
+
+// OverlayCache returns the CommitOverlayCache wired to e, or nil if disabled.
+func (e *Engine) OverlayCache() *CommitOverlayCache {
+	if e == nil || e.overlays == nil {
+		return nil
+	}
+	return e.overlays.cache
 }
 
 // SetEnclosingSpanFunc attaches an optional symbol-span resolver used by
@@ -298,6 +338,7 @@ func (e *Engine) currentSnapshot() *SnapshotInfo {
 		if !rec.SyncedAt.IsZero() {
 			snap.RepoSyncedAt = rec.SyncedAt.UTC().Format(time.RFC3339)
 		}
+		e.maybePruneStaleOverlays(cfg.RepoDir, rec)
 	}
 	if rec, ok, err := e.store.GetSyncState("github"); err == nil && ok {
 		ghRec = rec
