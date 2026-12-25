@@ -516,6 +516,7 @@ type MultiDaemon struct {
 
 	bgMu        sync.Mutex
 	bgCtx       context.Context
+	fleetSched  *fleetScheduler
 	maintainSem chan struct{}
 
 	backfillMu           sync.Mutex
@@ -1071,8 +1072,16 @@ func (m *MultiDaemon) Close() error {
 	m.invalidateStatusCache()
 	m.statusRefreshWg.Wait()
 
-	// Phase 1: signal every mounted repo to cancel simultaneously so sync,
-	// backfill, and watch workers begin draining in parallel.
+	// Phase 1: signal every mounted repo and the shared fleet scheduler to
+	// cancel simultaneously so sync, backfill, and watch workers begin draining
+	// in parallel.
+	m.bgMu.Lock()
+	sched := m.fleetSched
+	m.fleetSched = nil
+	m.bgMu.Unlock()
+	if sched != nil {
+		sched.stop()
+	}
 	for _, r := range repos {
 		if r != nil && r.cancel != nil {
 			r.cancel()
@@ -1104,6 +1113,9 @@ func (m *MultiDaemon) Close() error {
 		}(i, r)
 	}
 	wg.Wait()
+	if sched != nil {
+		sched.wait()
+	}
 
 	var errs []error
 	for _, err := range repoErrs {
@@ -1328,13 +1340,32 @@ func (m *MultiDaemon) RepoAliasesFor(raw string) []string {
 	return out
 }
 
-// StartBackgroundSync starts fsnotify watchers, git pollers, GitHub pollers,
-// the serialized GPU backfill worker, and the idle reaper/TTL pruner.
+func (m *MultiDaemon) startRepoBackground(mr *MountedRepo, repoCtx context.Context, sched *fleetScheduler) func() {
+	if mr == nil || mr.Daemon == nil {
+		return func() {}
+	}
+	if sched == nil {
+		return mr.Daemon.StartBackgroundSync(repoCtx)
+	}
+	daemonWait := mr.Daemon.startBackgroundSyncWithOptions(repoCtx, true)
+	unregisterSched := sched.register(mr, repoCtx)
+	return func() {
+		unregisterSched()
+		daemonWait()
+	}
+}
+
+// StartBackgroundSync starts fsnotify watchers, the shared fleet scheduler
+// (consolidating git polling, GitHub polling, store reopen recovery, and
+// incomplete PDF retry across all mounted repos), the serialized GPU backfill
+// worker, and the idle reaper/TTL pruner.
 // TreeDB's built-in background maintainers handle storage compaction, index
 // vacuuming, text_v2 maintenance, and typed-column compaction automatically.
 func (m *MultiDaemon) StartBackgroundSync(ctx context.Context) func() {
+	sched := newFleetScheduler(ctx, m.opts.GitPollSem, m.opts.GitHubPollSem)
 	m.bgMu.Lock()
 	m.bgCtx = ctx
+	m.fleetSched = sched
 	m.bgMu.Unlock()
 
 	repos := m.Repos()
@@ -1342,7 +1373,7 @@ func (m *MultiDaemon) StartBackgroundSync(ctx context.Context) func() {
 		repoCtx, cancel := r.repoContext(ctx)
 		r.lifeMu.Lock()
 		r.cancel = cancel
-		r.wait = r.Daemon.StartBackgroundSync(repoCtx)
+		r.wait = m.startRepoBackground(r, repoCtx, sched)
 		r.lifeMu.Unlock()
 	}
 
@@ -1358,10 +1389,12 @@ func (m *MultiDaemon) StartBackgroundSync(ctx context.Context) func() {
 	}()
 
 	return func() {
+		sched.stop()
 		for _, r := range m.Repos() {
 			r.cancelLifecycle()
 			r.waitBackground()
 		}
+		sched.wait()
 		wg.Wait()
 	}
 }
@@ -3157,6 +3190,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	// Start per-repo background loops using daemon lifetime context.
 	m.bgMu.Lock()
 	parentCtx := m.bgCtx
+	sched := m.fleetSched
 	m.bgMu.Unlock()
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -3164,7 +3198,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	repoCtx, cancel := mr.repoContext(parentCtx)
 	mr.lifeMu.Lock()
 	mr.cancel = cancel
-	mr.wait = mr.Daemon.StartBackgroundSync(repoCtx)
+	mr.wait = m.startRepoBackground(mr, repoCtx, sched)
 	mr.lifeMu.Unlock()
 
 	// Stage 1: fast lexical-first sync, waiting up to wait_lexical_sec (default 15s, max 60s).

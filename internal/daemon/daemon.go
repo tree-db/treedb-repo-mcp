@@ -278,7 +278,23 @@ type Daemon struct {
 	storageCacheDisk   int64
 	storageCacheCorpus corpusCounts
 
-	aliases atomic.Pointer[[]string]
+	fleetHooks atomic.Pointer[daemonFleetHooks]
+	aliases    atomic.Pointer[[]string]
+}
+
+type daemonFleetHooks struct {
+	onGitPollWake     func()
+	onGitPollSched    func()
+	onGitHubPollSched func()
+	onReopenWake      func()
+	onDocRetryWake    func()
+}
+
+func (d *Daemon) setFleetHooks(hooks *daemonFleetHooks) {
+	if d == nil {
+		return
+	}
+	d.fleetHooks.Store(hooks)
 }
 
 // Options configures a Daemon instance.
@@ -612,12 +628,17 @@ func (d *Daemon) invalidateStorageCache() {
 }
 
 func (d *Daemon) notifyStoreReopenPending() {
-	if d == nil || d.reopenWakeCh == nil {
+	if d == nil {
 		return
 	}
-	select {
-	case d.reopenWakeCh <- struct{}{}:
-	default:
+	if d.reopenWakeCh != nil {
+		select {
+		case d.reopenWakeCh <- struct{}{}:
+		default:
+		}
+	}
+	if hooks := d.fleetHooks.Load(); hooks != nil && hooks.onReopenWake != nil {
+		hooks.onReopenWake()
 	}
 }
 
@@ -1571,12 +1592,33 @@ func (d *Daemon) pollGitAndSync(ctx context.Context, syncEvenIfUnchanged bool) (
 	return &pullRes, repoStats, mergeErr, repoErr
 }
 
+func (d *Daemon) gitPollingEligible() bool {
+	if d == nil {
+		return false
+	}
+	return !d.cfg.IsCorpus() && d.cfg.GitPollInterval > 0
+}
+
+func (d *Daemon) githubPollingEligible() bool {
+	if d == nil || !d.githubSyncAllowed() || d.cfg.GitHubPollInterval <= 0 {
+		return false
+	}
+	d.syncMu.Lock()
+	hasGHClient := d.ghClient != nil
+	d.syncMu.Unlock()
+	return hasGHClient
+}
+
 // StartBackgroundSync launches the filesystem watcher, optional remote git
 // mirror poller, GitHub poller, and event-driven store-reopen recovery
 // goroutines. Periodic DB maintenance is delegated to TreeDB's built-in
 // background maintainers. Returns a wait function that blocks until all
 // background loops exit after ctx is canceled.
 func (d *Daemon) StartBackgroundSync(ctx context.Context) func() {
+	return d.startBackgroundSyncWithOptions(ctx, false)
+}
+
+func (d *Daemon) startBackgroundSyncWithOptions(ctx context.Context, fleetManaged bool) func() {
 	var wg sync.WaitGroup
 
 	if !d.cfg.DisableWatch {
@@ -1587,42 +1629,47 @@ func (d *Daemon) StartBackgroundSync(ctx context.Context) func() {
 		}()
 	}
 
-	if !d.cfg.IsCorpus() && d.cfg.GitPollInterval > 0 {
+	if d.gitPollingEligible() {
 		d.stateMu.Lock()
 		d.gitPolling = true
 		d.stateMu.Unlock()
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			d.runGitPoller(ctx)
-		}()
+		if !fleetManaged {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				d.runGitPoller(ctx)
+			}()
+		}
 	}
 
-	d.syncMu.Lock()
-	hasGHClient := d.ghClient != nil
-	d.syncMu.Unlock()
-	if d.githubSyncAllowed() && hasGHClient && d.cfg.GitHubPollInterval > 0 {
+	if d.githubPollingEligible() {
 		d.stateMu.Lock()
 		d.githubPolling = true
 		d.stateMu.Unlock()
+		if !fleetManaged {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				d.runGitHubPoller(ctx)
+			}()
+		}
+	}
+
+	if fleetManaged {
+		d.initDocRetryFromStore()
+	} else {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d.runGitHubPoller(ctx)
+			d.runStoreReopenLoop(ctx)
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.runDocRetryLoop(ctx)
 		}()
 	}
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		d.runStoreReopenLoop(ctx)
-	}()
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		d.runDocRetryLoop(ctx)
-	}()
 
 	warmupDone := d.startVectorWarmup(ctx)
 
@@ -1737,22 +1784,32 @@ func (d *Daemon) SetGitPollIntervalFn(fn func() time.Duration) {
 // WakeGitPoller wakes an active git poller loop so an idle or newly pinned
 // repository polls immediately and transitions to its updated cadence.
 func (d *Daemon) WakeGitPoller() {
-	if d == nil || d.gitPollWakeCh == nil {
+	if d == nil {
 		return
 	}
-	select {
-	case d.gitPollWakeCh <- struct{}{}:
-	default:
+	if d.gitPollWakeCh != nil {
+		select {
+		case d.gitPollWakeCh <- struct{}{}:
+		default:
+		}
+	}
+	if hooks := d.fleetHooks.Load(); hooks != nil && hooks.onGitPollWake != nil {
+		hooks.onGitPollWake()
 	}
 }
 
 func (d *Daemon) notifyGitPollScheduleChanged() {
-	if d == nil || d.gitPollSchedCh == nil {
+	if d == nil {
 		return
 	}
-	select {
-	case d.gitPollSchedCh <- struct{}{}:
-	default:
+	if d.gitPollSchedCh != nil {
+		select {
+		case d.gitPollSchedCh <- struct{}{}:
+		default:
+		}
+	}
+	if hooks := d.fleetHooks.Load(); hooks != nil && hooks.onGitPollSched != nil {
+		hooks.onGitPollSched()
 	}
 }
 
@@ -1786,12 +1843,17 @@ func (d *Daemon) SetGitHubPollIntervalFn(fn func() time.Duration) {
 // NotifyGitHubPollScheduleChanged wakes the GitHub poller loop so it can
 // re-evaluate its effective poll interval immediately (e.g. on pin/unpin).
 func (d *Daemon) NotifyGitHubPollScheduleChanged() {
-	if d == nil || d.ghPollWakeCh == nil {
+	if d == nil {
 		return
 	}
-	select {
-	case d.ghPollWakeCh <- struct{}{}:
-	default:
+	if d.ghPollWakeCh != nil {
+		select {
+		case d.ghPollWakeCh <- struct{}{}:
+		default:
+		}
+	}
+	if hooks := d.fleetHooks.Load(); hooks != nil && hooks.onGitHubPollSched != nil {
+		hooks.onGitHubPollSched()
 	}
 }
 

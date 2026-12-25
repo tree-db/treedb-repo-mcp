@@ -64,9 +64,12 @@ func (d *Daemon) wakeDocRetry() {
 	case d.docRetryWakeCh <- struct{}{}:
 	default:
 	}
+	if hooks := d.fleetHooks.Load(); hooks != nil && hooks.onDocRetryWake != nil {
+		hooks.onDocRetryWake()
+	}
 }
 
-func (d *Daemon) runDocRetryLoop(ctx context.Context) {
+func (d *Daemon) initDocRetryFromStore() {
 	if st := d.Store(); st != nil && d.cfg.EffectiveIndexPDFs() {
 		// A restart without a sync must not forget what was scheduled.
 		if at, err := ingest.NextPDFRetry(st, time.Time{}); err != nil {
@@ -75,10 +78,19 @@ func (d *Daemon) runDocRetryLoop(ctx context.Context) {
 			d.notePartialSync(at)
 		}
 	}
+}
+
+func (d *Daemon) nextDocRetryAt() time.Time {
+	d.docRetryMu.Lock()
+	at := d.docRetryAt
+	d.docRetryMu.Unlock()
+	return at
+}
+
+func (d *Daemon) runDocRetryLoop(ctx context.Context) {
+	d.initDocRetryFromStore()
 	for {
-		d.docRetryMu.Lock()
-		at := d.docRetryAt
-		d.docRetryMu.Unlock()
+		at := d.nextDocRetryAt()
 
 		var fire <-chan time.Time
 		var timer *time.Timer

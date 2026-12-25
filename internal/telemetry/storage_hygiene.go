@@ -67,8 +67,11 @@ const (
 	StorageWarnOpenFDRatio = 0.65
 	StorageCritOpenFDRatio = 0.85
 
-	// StorageWarnSealedLeafLogFiles and StorageCritSealedLeafLogFiles alert
-	// when leaf_vlog/*.log generations accumulate without compaction/GC.
+	// StorageWarnSealedLeafLogFiles and StorageCritSealedLeafLogFiles are the
+	// baseline thresholds for leaf_vlog/*.log generation counts on small DBs;
+	// EffectiveSealedLeafLogThresholds scales them upward with LeafLogBytes so
+	// healthy multi-GiB DBs packed at <= 128 MiB per leaf generation do not
+	// emit false-positive warnings.
 	StorageWarnSealedLeafLogFiles = 40
 	StorageCritSealedLeafLogFiles = 80
 
@@ -658,6 +661,38 @@ func formatIncompleteColumnDetails(details []store.IncompleteColumnReachabilityD
 	return " [" + strings.Join(parts, "; ") + "]"
 }
 
+// EffectiveSealedLeafLogThresholds returns byte-aware (warning, critical)
+// thresholds for sealed leaf_vlog/*.log file counts. With TreeDB's <= 128 MiB
+// packed leaf generation cap, a healthy multi-GiB DB naturally holds ~1 file
+// per 128 MiB of LeafLogBytes; scaling by LeafLogBytes prevents false-positive
+// warnings on clean large DBs while still flagging small-file fragmentation
+// and preserving the exact static 40/80 floor for small or unknown-size DBs.
+func EffectiveSealedLeafLogThresholds(leafLogBytes int64) (warnThresh, critThresh int) {
+	warnThresh = StorageWarnSealedLeafLogFiles
+	critThresh = StorageCritSealedLeafLogFiles
+	if leafLogBytes <= 0 {
+		return warnThresh, critThresh
+	}
+	if scaledWarn := leafLogBytes/(96<<20) + 16; scaledWarn > int64(warnThresh) {
+		if scaledWarn > math.MaxInt {
+			warnThresh = math.MaxInt
+		} else {
+			warnThresh = int(scaledWarn)
+		}
+	}
+	if scaledCrit := leafLogBytes/(64<<20) + 32; scaledCrit > int64(critThresh) {
+		if scaledCrit > math.MaxInt {
+			critThresh = math.MaxInt
+		} else {
+			critThresh = int(scaledCrit)
+		}
+	}
+	if critThresh < warnThresh {
+		critThresh = warnThresh
+	}
+	return warnThresh, critThresh
+}
+
 func evaluateDBStorageWarnings(db *DBStorageHygiene) {
 	if db == nil {
 		return
@@ -691,12 +726,13 @@ func evaluateDBStorageWarnings(db *DBStorageHygiene) {
 	if leafPath == "" {
 		leafPath, _, _ = resolveLeafVlogDir(db.DBDir)
 	}
-	if db.SealedLeafLogFiles >= StorageWarnSealedLeafLogFiles {
+	warnLeafThresh, critLeafThresh := EffectiveSealedLeafLogThresholds(db.LeafLogBytes)
+	if db.SealedLeafLogFiles >= warnLeafThresh {
 		severity := "warning"
-		threshold := StorageWarnSealedLeafLogFiles
-		if db.SealedLeafLogFiles >= StorageCritSealedLeafLogFiles {
+		threshold := warnLeafThresh
+		if db.SealedLeafLogFiles >= critLeafThresh {
 			severity = "critical"
-			threshold = StorageCritSealedLeafLogFiles
+			threshold = critLeafThresh
 		}
 		db.Warnings = append(db.Warnings, StorageWarning{
 			Target:   db.Target,

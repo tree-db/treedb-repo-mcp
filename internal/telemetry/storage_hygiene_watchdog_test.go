@@ -377,6 +377,80 @@ func TestStorageHygiene_SealedLeafLogFilesAndThresholds(t *testing.T) {
 	}
 }
 
+func TestStorageHygiene_SealedLeafLogFilesByteAwareThresholds(t *testing.T) {
+	// 1. Small/zero LeafLogBytes preserve the exact static 40/80 floor.
+	for _, bytes := range []int64{0, -1, 10 << 20, 1 << 30, 2 << 30} {
+		warnT, critT := EffectiveSealedLeafLogThresholds(bytes)
+		if warnT != StorageWarnSealedLeafLogFiles || critT != StorageCritSealedLeafLogFiles {
+			t.Fatalf("EffectiveSealedLeafLogThresholds(%d) = (%d, %d), want (%d, %d)",
+				bytes, warnT, critT, StorageWarnSealedLeafLogFiles, StorageCritSealedLeafLogFiles)
+		}
+	}
+
+	// 2. Healthy 11 GiB DB with 85 x 128 MiB packed leaf generation files must
+	// NOT emit a false-positive sealed_leaf_generations warning.
+	const elevenGiB int64 = 11 << 30
+	healthy := DBStorageHygiene{
+		Target:             "traces-db",
+		DBDir:              "/tmp/traces-db",
+		TotalBytes:         elevenGiB,
+		LeafLogBytes:       elevenGiB,
+		HasLeafVlogCount:   true,
+		SealedLeafLogFiles: 85,
+	}
+	evaluateDBStorageWarnings(&healthy)
+	for _, w := range healthy.Warnings {
+		if w.Kind == "sealed_leaf_generations" {
+			t.Fatalf("unexpected sealed_leaf_generations warning on healthy 11 GiB DB (85 files): %+v", w)
+		}
+	}
+
+	// 3. Fragmented 11 GiB DB with 200 small leaf files MUST emit a warning.
+	fragWarn := DBStorageHygiene{
+		Target:             "traces-db",
+		DBDir:              "/tmp/traces-db",
+		TotalBytes:         elevenGiB,
+		LeafLogBytes:       elevenGiB,
+		HasLeafVlogCount:   true,
+		SealedLeafLogFiles: 200,
+	}
+	evaluateDBStorageWarnings(&fragWarn)
+	var gotWarn bool
+	for _, w := range fragWarn.Warnings {
+		if w.Kind == "sealed_leaf_generations" {
+			gotWarn = true
+			if w.Severity != "warning" || w.Count != 200 {
+				t.Fatalf("expected warning severity for 200 files at 11 GiB, got %+v", w)
+			}
+		}
+	}
+	if !gotWarn {
+		t.Fatalf("expected sealed_leaf_generations warning on fragmented 11 GiB DB (200 files), got %+v", fragWarn.Warnings)
+	}
+
+	// 4. Severely fragmented 11 GiB DB above the scaled critical threshold MUST
+	// escalate to critical.
+	_, critT := EffectiveSealedLeafLogThresholds(elevenGiB)
+	fragCrit := DBStorageHygiene{
+		Target:             "traces-db",
+		DBDir:              "/tmp/traces-db",
+		TotalBytes:         elevenGiB,
+		LeafLogBytes:       elevenGiB,
+		HasLeafVlogCount:   true,
+		SealedLeafLogFiles: critT,
+	}
+	evaluateDBStorageWarnings(&fragCrit)
+	var gotCrit bool
+	for _, w := range fragCrit.Warnings {
+		if w.Kind == "sealed_leaf_generations" && w.Severity == "critical" && w.Count == critT {
+			gotCrit = true
+		}
+	}
+	if !gotCrit {
+		t.Fatalf("expected critical sealed_leaf_generations at %d files for 11 GiB DB, got %+v", critT, fragCrit.Warnings)
+	}
+}
+
 func TestWatchdog_ConsecutivePlanErrorStreakEscalationResetAndNonZeroing(t *testing.T) {
 	tmp := t.TempDir()
 	tracesDir := filepath.Join(tmp, "traces-db")
