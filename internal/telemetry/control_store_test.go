@@ -2,12 +2,21 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	treedb "treedb.dev"
+	backenddb "treedb.dev/engine/db"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
 )
@@ -573,5 +582,314 @@ func TestDoneWindowKeepsNewestMatchingTurns(t *testing.T) {
 		if got[i].ID != want[i].ID {
 			t.Fatalf("turn %d got %s, want %s", i, got[i].ID, want[i].ID)
 		}
+	}
+}
+
+func m1StatUint64(stats map[string]string, key string) uint64 {
+	if len(stats) == 0 {
+		return 0
+	}
+	raw := strings.TrimSpace(stats[key])
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func m1CopyCrashDir(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		name := d.Name()
+		if name == "LOCK" || strings.HasSuffix(name, ".tmp") || strings.Contains(name, ".tmp.") || strings.HasPrefix(name, ".tmp") {
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		defer in.Close()
+		out, err := os.Create(target)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			_ = out.Close()
+			_ = os.Remove(target)
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		return out.Close()
+	})
+	if err != nil {
+		t.Fatalf("m1CopyCrashDir(%q -> %q): %v", src, dst, err)
+	}
+
+	crashDBDir := filepath.Join(dst, "db")
+	for _, marker := range []string{"index.db", "primary.db"} {
+		if _, statErr := os.Stat(filepath.Join(crashDBDir, marker)); statErr == nil {
+			if rebindErr := backenddb.RebindDurableRootSnapshotV1(crashDBDir); rebindErr != nil && !errors.Is(rebindErr, backenddb.ErrNamespacePersistenceUnsupported) {
+				t.Fatalf("RebindDurableRootSnapshotV1(%q): %v", crashDBDir, rebindErr)
+			}
+			break
+		}
+	}
+}
+
+func TestControlStore_SyncDurableUsesWALBarrierWithoutCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	cs, err := OpenControlStore(dir)
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = cs.Close()
+		}
+	}()
+
+	if !cs.durableLog {
+		t.Fatalf("expected cs.durableLog=true under default ProfileCommandWALDurable")
+	}
+
+	ctx := context.Background()
+	const iterations = 30
+	const repo = "tree-db/treedb-repo-mcp"
+
+	beforeBackendStats := cs.backend.Stats()
+	var beforePublicStats map[string]string
+	if cs.dbStats != nil {
+		beforePublicStats = cs.dbStats()
+	}
+	beforeCacheCkpt := m1StatUint64(beforePublicStats, "treedb.cache.checkpoint.count") +
+		m1StatUint64(beforePublicStats, "treedb.cache.checkpoint.runs") +
+		m1StatUint64(beforeBackendStats, "treedb.cache.checkpoint.count") +
+		m1StatUint64(beforeBackendStats, "treedb.cache.checkpoint.runs")
+	beforeWALCkptProofs := m1StatUint64(beforeBackendStats, "treedb.command_wal.cleanup.proof.count_total")
+
+	for i := 0; i < iterations; i++ {
+		if _, err := cs.RecordTurn(ctx, TurnInput{
+			AgentID:   fmt.Sprintf("m1-turn-agent-%02d", i),
+			SessionID: fmt.Sprintf("m1-turn-sess-%02d", i),
+			Repo:      repo,
+			Status:    "working",
+			Summary:   fmt.Sprintf("m1 wal barrier turn %02d", i),
+		}); err != nil {
+			t.Fatalf("RecordTurn(%d): %v", i, err)
+		}
+		if _, err := cs.Coord().SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: fmt.Sprintf("m1-sender-%02d", i),
+			ToAgentID:   "m1-recipient",
+			Repo:        repo,
+			Subject:     fmt.Sprintf("m1-subject-%02d", i),
+			Body:        fmt.Sprintf("m1 wal barrier msg %02d", i),
+		}); err != nil {
+			t.Fatalf("SendMessage(%d): %v", i, err)
+		}
+		if _, err := cs.Coord().TouchPresence(ctx, coord.TouchPresenceInput{
+			AgentID:   fmt.Sprintf("m1-presence-agent-%02d", i),
+			SessionID: fmt.Sprintf("m1-presence-sess-%02d", i),
+			Repo:      repo,
+			Status:    "working",
+			Summary:   fmt.Sprintf("m1 wal barrier presence %02d", i),
+			LastTool:  "agent_activity",
+			IncCalls:  true,
+		}); err != nil {
+			t.Fatalf("TouchPresence(%d): %v", i, err)
+		}
+	}
+	if err := cs.SyncDurable(); err != nil {
+		t.Fatalf("SyncDurable: %v", err)
+	}
+
+	afterBackendStats := cs.backend.Stats()
+	var afterPublicStats map[string]string
+	if cs.dbStats != nil {
+		afterPublicStats = cs.dbStats()
+	}
+	cacheCkptDelta := (m1StatUint64(afterPublicStats, "treedb.cache.checkpoint.count") +
+		m1StatUint64(afterPublicStats, "treedb.cache.checkpoint.runs") +
+		m1StatUint64(afterBackendStats, "treedb.cache.checkpoint.count") +
+		m1StatUint64(afterBackendStats, "treedb.cache.checkpoint.runs")) - beforeCacheCkpt
+	walCkptProofDelta := m1StatUint64(afterBackendStats, "treedb.command_wal.cleanup.proof.count_total") - beforeWALCkptProofs
+	if cacheCkptDelta >= iterations || walCkptProofDelta >= iterations {
+		t.Fatalf("SyncDurable ran per-call Checkpoint under ProfileCommandWALDurable: cache_checkpoint_delta=%d command_wal_checkpoint_proof_delta=%d (want < %d)",
+			cacheCkptDelta, walCkptProofDelta, iterations)
+	}
+	appliedLSN := m1StatUint64(afterBackendStats, "treedb.command_wal.applied_lsn")
+	durableLSN := m1StatUint64(afterBackendStats, "treedb.command_wal.durable_wal_lsn")
+	if appliedLSN == 0 || durableLSN < appliedLSN {
+		t.Fatalf("expected CommandWAL durable_wal_lsn >= applied_lsn > 0 after SyncDurable, got durable=%d applied=%d", durableLSN, appliedLSN)
+	}
+
+	// Verify bounded read-cache ceiling (32 MiB combined instead of 384 MiB default).
+	for _, prof := range []treedb.Profile{treedb.ProfileCommandWALDurable, treedb.ProfileNoWALFast} {
+		opts := buildControlStoreTreeDBOptionsForProfile(prof, filepath.Join(t.TempDir(), "db"))
+		if opts.LeafPageReadCacheEntries != 4096 {
+			t.Fatalf("profile=%s LeafPageReadCacheEntries = %d, want 4096", prof, opts.LeafPageReadCacheEntries)
+		}
+		if opts.ValueLog.GroupedFrameCacheEntries != 512 {
+			t.Fatalf("profile=%s GroupedFrameCacheEntries = %d, want 512", prof, opts.ValueLog.GroupedFrameCacheEntries)
+		}
+		if opts.ValueLog.GroupedFrameCacheMaxBytes != 16<<20 {
+			t.Fatalf("profile=%s GroupedFrameCacheMaxBytes = %d, want %d", prof, opts.ValueLog.GroupedFrameCacheMaxBytes, 16<<20)
+		}
+	}
+
+	// Simulate an unclosed SIGKILL crash right after SyncDurable() returns,
+	// BEFORE calling cs.Close().
+	crashDir := t.TempDir()
+	m1CopyCrashDir(t, dir, crashDir)
+
+	recovered, err := OpenControlStore(crashDir)
+	if err != nil {
+		t.Fatalf("OpenControlStore(crashDir): %v", err)
+	}
+	defer func() {
+		_ = recovered.Close()
+	}()
+
+	// Verify 100% durable recovery of all 30 turns.
+	turns, err := recovered.ListTurns(TurnFilter{Repo: repo, Limit: 100})
+	if err != nil {
+		t.Fatalf("recovered.ListTurns: %v", err)
+	}
+	if len(turns) != iterations {
+		t.Fatalf("recovered turns = %d, want %d", len(turns), iterations)
+	}
+	seenTurns := make(map[string]bool, iterations)
+	for _, tr := range turns {
+		seenTurns[tr.Summary] = true
+	}
+	for i := 0; i < iterations; i++ {
+		want := fmt.Sprintf("m1 wal barrier turn %02d", i)
+		if !seenTurns[want] {
+			t.Fatalf("missing recovered turn %q", want)
+		}
+	}
+
+	// Verify 100% durable recovery of all 30 messages.
+	unreadOnly := false
+	inbox, err := recovered.Coord().Inbox(ctx, coord.InboxOptions{
+		AgentID:    "m1-recipient",
+		Repo:       repo,
+		UnreadOnly: &unreadOnly,
+		Limit:      100,
+	})
+	if err != nil {
+		t.Fatalf("recovered.Coord().Inbox: %v", err)
+	}
+	if len(inbox.Messages) != iterations {
+		t.Fatalf("recovered messages = %d, want %d", len(inbox.Messages), iterations)
+	}
+	seenMsgs := make(map[string]bool, iterations)
+	for _, msg := range inbox.Messages {
+		seenMsgs[msg.Body] = true
+	}
+	for i := 0; i < iterations; i++ {
+		want := fmt.Sprintf("m1 wal barrier msg %02d", i)
+		if !seenMsgs[want] {
+			t.Fatalf("missing recovered message %q", want)
+		}
+	}
+
+	// Verify 100% durable recovery of all 30 presence records.
+	agents, _ := recovered.Coord().ListActiveAgents(ctx, coord.ActiveAgentsOptions{
+		Repo:         repo,
+		PresenceOnly: true,
+		Unlimited:    true,
+	})
+	seenPresence := make(map[string]string, len(agents))
+	for _, ag := range agents {
+		seenPresence[ag.AgentID] = ag.Summary
+	}
+	for i := 0; i < iterations; i++ {
+		aid := fmt.Sprintf("m1-presence-agent-%02d", i)
+		want := fmt.Sprintf("m1 wal barrier presence %02d", i)
+		if got, ok := seenPresence[aid]; !ok || got != want {
+			t.Fatalf("recovered presence[%q] = (%q, %v), want (%q, true)", aid, got, ok, want)
+		}
+	}
+
+	if err := cs.Close(); err != nil {
+		t.Fatalf("cs.Close: %v", err)
+	}
+	closed = true
+
+	// Verify !durableLog (persisted ProfileNoWALFast) preserves full Checkpoint durability.
+	noWALDir := t.TempDir()
+	noWALDBDir := filepath.Join(noWALDir, "db")
+	if err := os.MkdirAll(noWALDBDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(noWALDBDir): %v", err)
+	}
+	noWALOpts := buildControlStoreTreeDBOptionsForProfile(treedb.ProfileNoWALFast, noWALDBDir)
+	_, closeSeed, err := treedb.OpenBackendWithCachedLeafLog(noWALOpts)
+	if err != nil {
+		t.Fatalf("seed ProfileNoWALFast backend: %v", err)
+	}
+	if err := closeSeed(); err != nil {
+		t.Fatalf("closeSeed: %v", err)
+	}
+
+	csNoWAL, err := OpenControlStore(noWALDir)
+	if err != nil {
+		t.Fatalf("OpenControlStore(noWALDir): %v", err)
+	}
+	if csNoWAL.durableLog {
+		_ = csNoWAL.Close()
+		t.Fatalf("expected csNoWAL.durableLog=false for persisted ProfileNoWALFast")
+	}
+	if _, err := csNoWAL.RecordTurn(ctx, TurnInput{
+		AgentID:   "m1-nowal-agent",
+		SessionID: "m1-nowal-sess",
+		Repo:      repo,
+		Status:    "working",
+		Summary:   "m1 nowal checkpoint turn",
+	}); err != nil {
+		_ = csNoWAL.Close()
+		t.Fatalf("csNoWAL.RecordTurn: %v", err)
+	}
+	if err := csNoWAL.SyncDurable(); err != nil {
+		_ = csNoWAL.Close()
+		t.Fatalf("csNoWAL.SyncDurable: %v", err)
+	}
+	noWALCrashDir := t.TempDir()
+	m1CopyCrashDir(t, noWALDir, noWALCrashDir)
+	if err := csNoWAL.Close(); err != nil {
+		t.Fatalf("csNoWAL.Close: %v", err)
+	}
+	csNoWALRecovered, err := OpenControlStore(noWALCrashDir)
+	if err != nil {
+		t.Fatalf("OpenControlStore(noWALCrashDir): %v", err)
+	}
+	defer func() {
+		_ = csNoWALRecovered.Close()
+	}()
+	noWALTurns, err := csNoWALRecovered.ListTurns(TurnFilter{Repo: repo, Limit: 10})
+	if err != nil || len(noWALTurns) != 1 || noWALTurns[0].Summary != "m1 nowal checkpoint turn" {
+		t.Fatalf("noWAL recovered turns = %+v, err=%v", noWALTurns, err)
 	}
 }

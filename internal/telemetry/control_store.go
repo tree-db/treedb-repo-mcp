@@ -220,10 +220,12 @@ type DashboardOverview struct {
 // ControlStore stores agent turns, passive MCP events, and per-repo usage in a
 // dedicated TreeDB database (control.db).
 type ControlStore struct {
-	dir     string
-	backend *backenddb.DB
-	closeDB func() error
-	manager *collections.CollectionManager
+	dir        string
+	backend    *backenddb.DB
+	closeDB    func() error
+	dbStats    func() map[string]string
+	manager    *collections.CollectionManager
+	durableLog bool
 
 	turnsCol  *collections.Collection
 	eventsCol *collections.Collection
@@ -285,16 +287,18 @@ func OpenControlStoreWithNotify(dir string, notifyError func(error)) (*ControlSt
 		}
 	}
 
-	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	backend, closeFn, statsFn, err := treedb.OpenBackendWithCachedLeafLogStats(opts)
 	if err != nil {
 		return nil, fmt.Errorf("telemetry: open treedb %q: %w", dbDir, err)
 	}
 	mgr := collections.NewCollectionManager(backend)
 	cs := &ControlStore{
-		dir:     dir,
-		backend: backend,
-		closeDB: closeFn,
-		manager: mgr,
+		dir:        dir,
+		backend:    backend,
+		closeDB:    closeFn,
+		dbStats:    statsFn,
+		manager:    mgr,
+		durableLog: profile == treedb.ProfileCommandWALDurable,
 	}
 	if err := cs.ensureCollections(); err != nil {
 		_ = cs.Close()
@@ -322,6 +326,12 @@ func buildControlStoreTreeDBOptionsForProfile(profile treedb.Profile, dbDir stri
 	opts := treedb.OptionsForSemantic(profile, dbDir)
 	opts.IndexOuterLeavesInValueLog = true
 	opts.ValueLog.PointerThreshold = 512
+	// Bound per-DB read caches for ~200 MiB control-db to a 32 MiB combined
+	// ceiling (16 MiB leaf pages + 16 MiB grouped value-log frames) instead of
+	// TreeDB's 384 MiB semantic default.
+	opts.LeafPageReadCacheEntries = 4096
+	opts.ValueLog.GroupedFrameCacheEntries = 512
+	opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
 	return opts
 }
 
@@ -662,18 +672,10 @@ func (c *ControlStore) Close() error {
 	var errs []error
 	var syncErrs []error
 	if c.manager != nil {
-		c.syncMu.Lock()
-		if err := c.flushAllWithRetry(); err != nil {
+		if err := c.checkpointDurableOnce(); err != nil {
 			errs = append(errs, err)
 			syncErrs = append(syncErrs, err)
 		}
-		if c.backend != nil {
-			if err := c.backend.Checkpoint(); err != nil {
-				errs = append(errs, err)
-				syncErrs = append(syncErrs, err)
-			}
-		}
-		c.syncMu.Unlock()
 		if err := c.manager.Close(); err != nil {
 			errs = append(errs, err)
 			syncErrs = append(syncErrs, err)
@@ -691,9 +693,11 @@ func (c *ControlStore) Close() error {
 	return errors.Join(errs...)
 }
 
-// SyncDurable flushes collections and checkpoints TreeDB without acquiring
-// c.mu.Lock(), so concurrent dashboard/event readers and writes are never
-// stalled behind disk checkpoints.
+// SyncDurable ensures crash durability for pending control-plane writes without
+// acquiring c.mu.Lock(), so concurrent dashboard/event readers and writes are
+// never stalled. Under ProfileCommandWALDurable it uses a CommandWAL
+// write-concern sync barrier instead of forcing a full multi-file Checkpoint;
+// under ProfileNoWALFast it flushes all collections and runs a backend Checkpoint.
 func (c *ControlStore) SyncDurable() error {
 	if c == nil {
 		return nil
@@ -703,12 +707,12 @@ func (c *ControlStore) SyncDurable() error {
 	return c.syncDurable()
 }
 
-// syncDurable serializes FlushAll + Checkpoint under syncMu while callers hold
+// syncDurable serializes durable sync barriers under syncMu while callers hold
 // c.mu.RLock(), never blocking concurrent readers or fast collection writes.
-// If optimistic FlushAll/Checkpoint still hits a retriable root-publish conflict
-// under heavy concurrent multi-collection writes, it escalates once under the
-// writer-only writeMu fence (strict lock order: mu -> writeMu -> syncMu;
-// dashboard readers remain unblocked).
+// If an optimistic sync hits a retriable root-publish conflict under heavy
+// concurrent multi-collection writes, it escalates once under the writer-only
+// writeMu fence (strict lock order: mu -> writeMu -> syncMu; dashboard readers
+// remain unblocked).
 func (c *ControlStore) syncDurable() error {
 	if c.closed {
 		return c.closeSyncErr
@@ -722,13 +726,63 @@ func (c *ControlStore) syncDurable() error {
 	return err
 }
 
-// syncDurableOnce runs FlushAll + Checkpoint under syncMu. Callers that already
-// hold c.writeMu.Lock() (such as CompactIfNeeded) must call syncDurableOnce
-// directly instead of syncDurable to avoid re-acquiring writeMu.
+// syncDurableOnce runs a CommandWAL write-concern sync barrier under syncMu
+// when c.durableLog is enabled, or falls back to checkpointDurableOnce when
+// opened without a durable command WAL.
+//
+// Note: CollectionManager.SyncForStandaloneWriteConcern returns
+// physicalSync=false, err=nil when the applied CommandWAL prefix is already
+// durable on disk (for example after a synchronous DurabilityDurable flush or
+// when no new commands were appended since the previous sync) and already falls
+// back to Checkpoint internally when CommandWAL is disabled. Do not treat
+// physicalSync=false as a failure to fall back to Checkpoint, or every
+// already-durable write / idle sync would trigger a full Checkpoint storm.
 func (c *ControlStore) syncDurableOnce() error {
 	if c.closed {
 		return c.closeSyncErr
 	}
+	if !c.durableLog || (c.backend != nil && !c.backend.CommandWALEnabled()) {
+		return c.checkpointDurableOnce()
+	}
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	if c.manager == nil {
+		return nil
+	}
+	var err error
+	for attempt := 0; attempt < 32; attempt++ {
+		_, err = c.manager.SyncForStandaloneWriteConcern()
+		if err == nil || !isRetriableRootPublishErr(err) {
+			return err
+		}
+		time.Sleep(time.Duration(1<<min(attempt, 6)) * 50 * time.Microsecond)
+	}
+	return err
+}
+
+// checkpointDurable serializes a full FlushAll + backend.Checkpoint boundary
+// for maintenance callers (such as CompactIfNeeded) that require durable roots
+// to be published to index.db, escalating once under writeMu on a retriable
+// root-publish conflict.
+func (c *ControlStore) checkpointDurable() error {
+	if c.closed {
+		return c.closeSyncErr
+	}
+	err := c.checkpointDurableOnce()
+	if err != nil && isRetriableRootPublishErr(err) {
+		c.writeMu.Lock()
+		err = c.checkpointDurableOnce()
+		c.writeMu.Unlock()
+	}
+	return err
+}
+
+// checkpointDurableOnce runs FlushAll + backend.Checkpoint under syncMu. It
+// intentionally does not short-circuit on c.closed because Close() sets
+// c.closed = true before running its final checkpoint. Callers that already
+// hold c.writeMu.Lock() (such as MaintainTextIndexes) or c.mu.Lock() (Close)
+// must call checkpointDurableOnce directly instead of checkpointDurable.
+func (c *ControlStore) checkpointDurableOnce() error {
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
 	if err := c.flushAllWithRetry(); err != nil {
@@ -937,7 +991,7 @@ func (c *ControlStore) MaintainTextIndexes(ctx context.Context) (collections.Tex
 			return stats, err
 		}
 		c.writeMu.Lock()
-		err := c.syncDurableOnce()
+		err := c.checkpointDurableOnce()
 		if err == nil {
 			stats, err = c.manager.MaintainTextIndexes(ctx, opts)
 		}
@@ -1032,7 +1086,7 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 			return stats, err
 		}
 
-		syncErr := c.syncDurable()
+		syncErr := c.checkpointDurable()
 		var plan collections.CompactStorageStats
 		var planErr error
 		if syncErr == nil {
