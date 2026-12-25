@@ -102,6 +102,7 @@ type retryTimerEntry struct {
 }
 
 type inFlightWorkerPermit struct {
+	cand                PRCandidate
 	recID               string
 	effMode             string
 	isProbe             bool
@@ -745,6 +746,7 @@ func (m *Manager) newWorkerPermitLocked(cand PRCandidate, recID, effMode string,
 	if recID != "" {
 		m.inFlightRetries[recID]++
 		inFlight = &inFlightWorkerPermit{
+			cand:    cand,
 			recID:   recID,
 			effMode: effMode,
 			isProbe: isProbe,
@@ -1353,18 +1355,15 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 			if cand.ForceRetryFailed {
 				m.inQueuedForce[recID] = true
 			}
-			mergedCand := cand
+			fallback := p.cand
 			if p.hasFallbackResubmit {
-				if p.fallbackCand.Force {
-					mergedCand.Force = true
-				}
-				if p.fallbackCand.ForceRetryFailed {
-					mergedCand.ForceRetryFailed = true
-				}
+				fallback = p.fallbackCand
 			}
+			fallback.Force = fallback.Force || cand.Force
+			fallback.ForceRetryFailed = fallback.ForceRetryFailed || cand.ForceRetryFailed
 			p.hasFallbackResubmit = true
-			p.fallbackCand = mergedCand
-			p.fallbackEffMode = effMode
+			p.fallbackCand = fallback
+			p.fallbackEffMode = p.effMode
 			return SubmitDuplicate, p.effMode
 		}
 	}

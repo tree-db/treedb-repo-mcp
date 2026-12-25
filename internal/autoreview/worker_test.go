@@ -5100,20 +5100,22 @@ func TestAutoReview_ProviderQuotaCircuitBreakerPausesSubprocessStormAndSinglePro
 		}
 
 		// 4. BEFORE releasing RepoDirResolver, TrySubmit on the mid-setup sibling workers MUST
-		// deterministically report SubmitDuplicate (not SubmitQueued!) and preserve ForceRetryFailed
-		// fallback resubmit if a winding-down setup call fails with !reQueueForQuota.
+		// deterministically report SubmitDuplicate (not SubmitQueued!), retain the original
+		// permit's display/execution mode ("shadow") even if resubmitted with a different Mode
+		// ("comment"), and preserve ForceRetryFailed on fallback resubmit if setup fails.
 		if res, mode := mgr.TrySubmit(fx.Cands[1]); res != SubmitDuplicate || mode != config.AutoReviewModeShadow {
 			t.Fatalf("TrySubmit(mid-setup PR 9732) = (%s, %q), want (%s, %q)", res, mode, SubmitDuplicate, config.AutoReviewModeShadow)
 		}
 		forceCand3 := fx.Cands[2]
+		forceCand3.Mode = config.AutoReviewModeComment
 		forceCand3.ForceRetryFailed = true
 		if res, mode := mgr.TrySubmit(forceCand3); res != SubmitDuplicate || mode != config.AutoReviewModeShadow {
-			t.Fatalf("TrySubmit(mid-setup PR 9733 w/ ForceRetryFailed) = (%s, %q), want (%s, %q)", res, mode, SubmitDuplicate, config.AutoReviewModeShadow)
+			t.Fatalf("TrySubmit(mid-setup PR 9733 w/ Mode=comment & ForceRetryFailed) = (%s, %q), want (%s, %q)", res, mode, SubmitDuplicate, config.AutoReviewModeShadow)
 		}
 
 		// 5. Release both sibling resolvers: Worker 2 must abort immediately after RepoDirResolver
 		// without running git diff or static analysis, and Worker 3's setup error must fall back
-		// to deferring forceCand3 so no deduplicated submission is ever dropped.
+		// to deferring PR 9733 with its original "shadow" mode + merged ForceRetryFailed flag.
 		close(releaseResolver2)
 		close(releaseResolver3)
 
@@ -5137,8 +5139,8 @@ func TestAutoReview_ProviderQuotaCircuitBreakerPausesSubprocessStormAndSinglePro
 			t.Fatalf("expected 0 additional runner calls during wind-down, got %d", got)
 		}
 		for _, c := range fx.Cands {
-			if res, _ := mgr.TrySubmit(c); res != SubmitDuplicate {
-				t.Fatalf("expected settled deferred PR %d to report SubmitDuplicate, got %s", c.PRNumber, res)
+			if res, mode := mgr.TrySubmit(c); res != SubmitDuplicate || mode != config.AutoReviewModeShadow {
+				t.Fatalf("expected settled deferred PR %d to report (SubmitDuplicate, %q), got (%s, %q)", c.PRNumber, config.AutoReviewModeShadow, res, mode)
 			}
 		}
 
@@ -5169,6 +5171,10 @@ func TestAutoReview_ProviderQuotaCircuitBreakerPausesSubprocessStormAndSinglePro
 		for _, c := range fx.Cands {
 			if got := completionsByPR[c.PRNumber]; got != 1 {
 				t.Fatalf("PR %d completed %d times after recovery, want 1 (0 duplicates)", c.PRNumber, got)
+			}
+			rec, ok, gErr := st.Get(ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA))
+			if gErr != nil || !ok || rec.Status != StatusShadow || rec.Mode != config.AutoReviewModeShadow {
+				t.Fatalf("PR %d record = (%+v, ok=%v, err=%v), want status=%q mode=%q", c.PRNumber, rec, ok, gErr, StatusShadow, config.AutoReviewModeShadow)
 			}
 		}
 		if got := runnerCalls.Load(); got != 4 {
