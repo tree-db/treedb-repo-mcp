@@ -5180,5 +5180,104 @@ func TestAutoReview_ProviderQuotaCircuitBreakerPausesSubprocessStormAndSinglePro
 		if got := runnerCalls.Load(); got != 4 {
 			t.Fatalf("expected 4 total runner calls (1 trip + 3 completions, 0 duplicates), got %d", got)
 		}
+		mgr.mu.Lock()
+		leakedForceAfterRecovery := len(mgr.inQueuedForce)
+		mgr.mu.Unlock()
+		if leakedForceAfterRecovery != 0 {
+			t.Fatalf("expected len(inQueuedForce)=0 after recovery, got %d", leakedForceAfterRecovery)
+		}
+
+		// 7. Verify ResetQuotaCircuitBreaker() before enterRunnerUnderQuotaGate after a
+		// ForceRetryFailed: true dedup does NOT leave stale m.inQueuedForce[recID] == true.
+		fxReset := m8NewMultiPRGitFixture(t, 9741, 9742)
+		fxReset.Cands[1].Repo = "tree-db/demo-hold"
+		var (
+			resetInResolver   = make(chan struct{})
+			releaseResetSetup = make(chan struct{})
+		)
+		resetMgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Allowlist:      []string{"tree-db/demo", "tree-db/demo-hold"},
+				Mode:           config.AutoReviewModeShadow,
+				MaxConcurrency: 2,
+			},
+			NowFn: clock.Now,
+			RepoDirResolver: func(ctx context.Context, repo string) (string, error) {
+				if repo == "tree-db/demo-hold" {
+					close(resetInResolver)
+					select {
+					case <-releaseResetSetup:
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				}
+				return fxReset.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+				if req.PRNumber == 9741 {
+					return ReviewOutput{}, errors.New("Codex error: The usage limit has been reached")
+				}
+				return ReviewOutput{Summary: "clean after mid-setup reset"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager (resetMgr): %v", err)
+		}
+		resetCtx, resetCancel := context.WithCancel(context.Background())
+		defer resetCancel()
+		resetMgr.Start(resetCtx)
+		defer resetMgr.Close()
+
+		// Submit PR 9741 (trips quota) and PR 9742 (holds inside RepoDirResolver).
+		if !resetMgr.Submit(fxReset.Cands[0]) || !resetMgr.Submit(fxReset.Cands[1]) {
+			t.Fatal("submit PR 9741/9742 failed")
+		}
+		select {
+		case <-resetInResolver:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for PR 9742 worker to enter RepoDirResolver")
+		}
+		dl = time.Now().Add(5 * time.Second)
+		for !resetMgr.StatusSnapshot().QuotaPaused {
+			if time.Now().After(dl) {
+				t.Fatal("timed out waiting for resetMgr QuotaPaused=true")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Deduplicate ForceRetryFailed: true while PR 9742 is held mid-setup, then clear
+		// quota BEFORE releasing RepoDirResolver so PR 9742 enters Runner.Review normally.
+		forceResetCand := fxReset.Cands[1]
+		forceResetCand.ForceRetryFailed = true
+		if res, mode := resetMgr.TrySubmit(forceResetCand); res != SubmitDuplicate || mode != config.AutoReviewModeShadow {
+			t.Fatalf("TrySubmit(forceResetCand) = (%s, %q), want (%s, %q)", res, mode, SubmitDuplicate, config.AutoReviewModeShadow)
+		}
+		resetMgr.ResetQuotaCircuitBreaker()
+		close(releaseResetSetup)
+
+		recID9742 := ReviewRecordID(fxReset.Cands[1].Repo, fxReset.Cands[1].PRNumber, fxReset.Cands[1].HeadSHA)
+		dl = time.Now().Add(5 * time.Second)
+		for {
+			rec, ok, _ := st.Get(recID9742)
+			resetMgr.mu.Lock()
+			inFlight9742 := resetMgr.inFlightRetries[recID9742]
+			resetMgr.mu.Unlock()
+			if ok && rec.Status == StatusShadow && inFlight9742 == 0 {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("timed out waiting for PR 9742 to finish after mid-setup ResetQuotaCircuitBreaker")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		resetMgr.mu.Lock()
+		leakedForce := len(resetMgr.inQueuedForce)
+		resetMgr.mu.Unlock()
+		if leakedForce != 0 {
+			t.Fatalf("expected len(resetMgr.inQueuedForce)=0 after mid-setup ResetQuotaCircuitBreaker completion, got %d", leakedForce)
+		}
 	})
 }

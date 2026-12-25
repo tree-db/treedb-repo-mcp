@@ -1352,9 +1352,6 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 	}
 	if m.quotaTripped {
 		if p := m.findWindingDownQuotaPermitLocked(recID); p != nil {
-			if cand.ForceRetryFailed {
-				m.inQueuedForce[recID] = true
-			}
 			fallback := p.cand
 			if p.hasFallbackResubmit {
 				fallback = p.fallbackCand
