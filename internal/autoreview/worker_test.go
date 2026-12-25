@@ -2846,38 +2846,63 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 		runGitTest(t, fix3.WorkDir, "push", fix1.OriginDir, "HEAD:refs/pull/1097/head")
 		runGitTest(t, fix3.WorkDir, "push", fix1.OriginDir, fix3.BaseSHA+":refs/heads/base1097")
 
+		cand1 := PRCandidate{Repo: "tree-db/demo", PRNumber: 1095, BaseSHA: fix1.BaseSHA, HeadSHA: fix1.HeadSHA}
+		rec1ID := ReviewRecordID(cand1.Repo, cand1.PRNumber, cand1.HeadSHA)
+
 		var backoffNs atomic.Int64
-		backoffNs.Store(int64(350 * time.Millisecond))
+		backoffNs.Store(int64(25 * time.Millisecond))
 		mgr.maxRetryTimers = 2
 		mgr.retryBackoffFn = func(_ int, _ error) time.Duration {
 			return time.Duration(backoffNs.Load())
 		}
 
+		// Gate cand1's retry timer callback so the test deterministically marks
+		// cand1 superseded before onRetryTimer inspects Store, eliminating wall-clock
+		// races on loaded CI VMs while still proving the fired timer skips it.
+		cand1TimerReached := make(chan struct{})
+		releaseCand1Timer := make(chan struct{})
+		var reachedOnce sync.Once
+		var releaseOnce sync.Once
+		var rec1SubmitCalls atomic.Int32
+		unblockCand1Timer := func() { releaseOnce.Do(func() { close(releaseCand1Timer) }) }
+		mgr.onSubmitHook = func(recID string) {
+			if recID == rec1ID {
+				rec1SubmitCalls.Add(1)
+			}
+		}
+		mgr.retryTimerBeforeFireHook = func(recID string) {
+			if recID == rec1ID {
+				reachedOnce.Do(func() { close(cand1TimerReached) })
+				<-releaseCand1Timer
+			}
+		}
+
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		mgr.Start(ctx)
+		defer mgr.Close()
+		defer unblockCand1Timer()
 
-		cand1 := PRCandidate{Repo: "tree-db/demo", PRNumber: 1095, BaseSHA: fix1.BaseSHA, HeadSHA: fix1.HeadSHA}
-		rec1ID := ReviewRecordID(cand1.Repo, cand1.PRNumber, cand1.HeadSHA)
 		if !mgr.Submit(cand1) {
 			t.Fatal("submit cand1 failed")
 		}
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			got, ok, _ := st.Get(rec1ID)
-			mgr.mu.Lock()
-			_, armed := mgr.retryTimers[rec1ID]
-			mgr.mu.Unlock()
-			if ok && got.Status == StatusFailed && got.RetryAfter > 0 && armed {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for cand1 initial failure and timer arm")
-			}
-			time.Sleep(10 * time.Millisecond)
+		select {
+		case <-cand1TimerReached:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for cand1 retry timer callback to fire")
+		}
+		got1, ok1, err := st.Get(rec1ID)
+		if err != nil || !ok1 || got1.Status != StatusFailed || got1.RetryAfter <= 0 {
+			t.Fatalf("expected retryable StatusFailed for cand1 before superseding, got rec=%+v ok=%v err=%v", got1, ok1, err)
+		}
+		mgr.mu.Lock()
+		_, armed := mgr.retryTimers[rec1ID]
+		mgr.mu.Unlock()
+		if !armed {
+			t.Fatal("expected cand1 retry timer to be armed before callback proceeds")
 		}
 
-		// Mark cand1 superseded before its 350ms timer fires -> timer must NOT re-enqueue it.
+		// Mark cand1 superseded before onRetryTimer inspects Store -> timer must NOT re-enqueue it.
 		if _, err := st.MarkResult(rec1ID, ResultUpdate{
 			Status: StatusSkipped,
 			Mode:   config.AutoReviewModeShadow,
@@ -2885,9 +2910,31 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("MarkResult superseded: %v", err)
 		}
-		time.Sleep(450 * time.Millisecond)
+		unblockCand1Timer()
+
+		skipDL := time.Now().Add(10 * time.Second)
+		for {
+			mgr.mu.Lock()
+			_, stillArmed := mgr.retryTimers[rec1ID]
+			_, queued := mgr.inQueued[rec1ID]
+			inFlight := mgr.inFlightRetries[rec1ID]
+			mgr.mu.Unlock()
+			if !stillArmed && !queued && inFlight == 0 {
+				break
+			}
+			if time.Now().After(skipDL) {
+				t.Fatalf("timed out waiting for superseded cand1 retry timer to settle; armed=%v queued=%v inFlight=%d", stillArmed, queued, inFlight)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := rec1SubmitCalls.Load(); got != 1 {
+			t.Fatalf("expected superseded record never to be re-enqueued (submit calls=1), got %d", got)
+		}
 		if got := pr1095Calls.Load(); got != 1 {
 			t.Fatalf("expected superseded record not to be retried (calls=1), got %d", got)
+		}
+		if got, ok, err := st.Get(rec1ID); err != nil || !ok || got.Status != StatusSkipped {
+			t.Fatalf("expected cand1 to remain StatusSkipped after retry timer fired, got rec=%+v ok=%v err=%v", got, ok, err)
 		}
 
 		// Now schedule long timers across 3 PRs with maxRetryTimers=2, wait for all 3
@@ -2906,7 +2953,7 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 				t.Fatalf("submit PR %d failed", c.PRNumber)
 			}
 		}
-		capDeadline := time.Now().Add(5 * time.Second)
+		capDeadline := time.Now().Add(10 * time.Second)
 		for {
 			mgr.mu.Lock()
 			schedCalls := mgr.retryScheduleCalls
