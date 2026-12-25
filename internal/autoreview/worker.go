@@ -101,18 +101,32 @@ type retryTimerEntry struct {
 	timer          *time.Timer
 }
 
+type inFlightWorkerPermit struct {
+	recID               string
+	effMode             string
+	isProbe             bool
+	epoch               uint64
+	enteredRunner       bool
+	quotaAborting       bool
+	hasFallbackResubmit bool
+	fallbackCand        PRCandidate
+	fallbackEffMode     string
+}
+
 type workerPermit struct {
-	cand    PRCandidate
-	recID   string
-	effMode string
-	isProbe bool
-	epoch   uint64
+	cand     PRCandidate
+	recID    string
+	effMode  string
+	isProbe  bool
+	epoch    uint64
+	inFlight *inFlightWorkerPermit
 }
 
 type workerRunContext struct {
 	fromWorker bool
 	isProbe    bool
 	probeEpoch uint64
+	inFlight   *inFlightWorkerPermit
 }
 
 // Manager orchestrates bounded concurrent PR auto-review workers backed by Store,
@@ -159,6 +173,7 @@ type Manager struct {
 	inQueued             map[string]string
 	inQueuedForce        map[string]bool
 	inFlightRetries      map[string]int
+	inFlightPermits      map[string][]*inFlightWorkerPermit
 	pendingReleases      map[string]pendingReleaseEntry
 	retryScheduleCalls   uint64
 	retryTimerSeq        uint64
@@ -281,6 +296,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		inQueued:              make(map[string]string),
 		inQueuedForce:         make(map[string]bool),
 		inFlightRetries:       make(map[string]int),
+		inFlightPermits:       make(map[string][]*inFlightWorkerPermit),
 		pendingReleases:       make(map[string]pendingReleaseEntry),
 		retryTimers:           make(map[string]*retryTimerEntry),
 		quotaNotifyCh:         make(chan struct{}),
@@ -619,6 +635,10 @@ func (m *Manager) ensureQuotaTimerLocked(now time.Time) {
 }
 
 func (m *Manager) tripQuotaCircuitBreaker(quotaErr error) time.Time {
+	return m.tripQuotaCircuitBreakerForPermit(quotaErr, nil)
+}
+
+func (m *Manager) tripQuotaCircuitBreakerForPermit(quotaErr error, inFlight *inFlightWorkerPermit) time.Time {
 	now := m.now()
 	m.mu.Lock()
 	cooldown := m.effectiveQuotaCooldownLocked()
@@ -633,6 +653,9 @@ func (m *Manager) tripQuotaCircuitBreaker(quotaErr error) time.Time {
 	m.quotaCooldownUntil = until
 	if quotaErr != nil {
 		m.lastQuotaError = strings.TrimSpace(quotaErr.Error())
+	}
+	if inFlight != nil {
+		inFlight.quotaAborting = true
 	}
 	m.stopQuotaTimerLocked()
 	m.ensureQuotaTimerLocked(now)
@@ -703,6 +726,81 @@ func (m *Manager) allowRunnerInvoke(isProbe bool, probeEpoch uint64) bool {
 		return true
 	}
 	return isProbe && m.quotaProbeInFlight && m.quotaEpoch == probeEpoch
+}
+
+func (m *Manager) enterRunnerUnderQuotaGate(isProbe bool, probeEpoch uint64, inFlight *inFlightWorkerPermit) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.quotaTripped && !(isProbe && m.quotaProbeInFlight && m.quotaEpoch == probeEpoch) {
+		return false
+	}
+	if inFlight != nil {
+		inFlight.enteredRunner = true
+	}
+	return true
+}
+
+func (m *Manager) newWorkerPermitLocked(cand PRCandidate, recID, effMode string, isProbe bool, epoch uint64) workerPermit {
+	var inFlight *inFlightWorkerPermit
+	if recID != "" {
+		m.inFlightRetries[recID]++
+		inFlight = &inFlightWorkerPermit{
+			recID:   recID,
+			effMode: effMode,
+			isProbe: isProbe,
+			epoch:   epoch,
+		}
+		if m.inFlightPermits == nil {
+			m.inFlightPermits = make(map[string][]*inFlightWorkerPermit)
+		}
+		m.inFlightPermits[recID] = append(m.inFlightPermits[recID], inFlight)
+	}
+	return workerPermit{
+		cand:     cand,
+		recID:    recID,
+		effMode:  effMode,
+		isProbe:  isProbe,
+		epoch:    epoch,
+		inFlight: inFlight,
+	}
+}
+
+func (m *Manager) removeInFlightPermitLocked(recID string, target *inFlightWorkerPermit) {
+	if target == nil || recID == "" || len(m.inFlightPermits) == 0 {
+		return
+	}
+	list := m.inFlightPermits[recID]
+	for i, p := range list {
+		if p == target {
+			copy(list[i:], list[i+1:])
+			list[len(list)-1] = nil
+			list = list[:len(list)-1]
+			if len(list) == 0 {
+				delete(m.inFlightPermits, recID)
+			} else {
+				m.inFlightPermits[recID] = list
+			}
+			return
+		}
+	}
+}
+
+func (m *Manager) findWindingDownQuotaPermitLocked(recID string) *inFlightWorkerPermit {
+	if !m.quotaTripped || recID == "" || len(m.inFlightPermits) == 0 {
+		return nil
+	}
+	for _, p := range m.inFlightPermits[recID] {
+		if p == nil {
+			continue
+		}
+		if p.quotaAborting {
+			return p
+		}
+		if !p.enteredRunner && !(p.isProbe && m.quotaProbeInFlight && p.epoch == m.quotaEpoch) {
+			return p
+		}
+	}
+	return nil
 }
 
 func (m *Manager) deferQuotaCandidateLocked(cand PRCandidate, recID, effMode string) {
@@ -828,15 +926,9 @@ func (m *Manager) nextWorkerPermit(ctx context.Context) (workerPermit, bool) {
 			if ok {
 				m.quotaProbeInFlight = true
 				epoch := m.quotaEpoch
-				m.inFlightRetries[recID]++
+				permit := m.newWorkerPermitLocked(cand, recID, effMode, true, epoch)
 				m.mu.Unlock()
-				return workerPermit{
-					cand:    cand,
-					recID:   recID,
-					effMode: effMode,
-					isProbe: true,
-					epoch:   epoch,
-				}, true
+				return permit, true
 			}
 			m.mu.Unlock()
 			select {
@@ -851,15 +943,9 @@ func (m *Manager) nextWorkerPermit(ctx context.Context) (workerPermit, bool) {
 
 		if cand, recID, effMode, ok := m.popReadyCandidateLocked(); ok {
 			epoch := m.quotaEpoch
-			m.inFlightRetries[recID]++
+			permit := m.newWorkerPermitLocked(cand, recID, effMode, false, epoch)
 			m.mu.Unlock()
-			return workerPermit{
-				cand:    cand,
-				recID:   recID,
-				effMode: effMode,
-				isProbe: false,
-				epoch:   epoch,
-			}, true
+			return permit, true
 		}
 		m.mu.Unlock()
 
@@ -898,30 +984,18 @@ func (m *Manager) nextWorkerPermit(ctx context.Context) (workerPermit, bool) {
 				if !now.Before(m.quotaCooldownUntil) && !m.quotaProbeInFlight {
 					m.quotaProbeInFlight = true
 					epoch := m.quotaEpoch
-					m.inFlightRetries[recID]++
+					permit := m.newWorkerPermitLocked(cand, recID, effMode, true, epoch)
 					m.mu.Unlock()
-					return workerPermit{
-						cand:    cand,
-						recID:   recID,
-						effMode: effMode,
-						isProbe: true,
-						epoch:   epoch,
-					}, true
+					return permit, true
 				}
 				m.deferQuotaCandidateLocked(cand, recID, effMode)
 				m.mu.Unlock()
 				continue
 			}
 			epoch := m.quotaEpoch
-			m.inFlightRetries[recID]++
+			permit := m.newWorkerPermitLocked(cand, recID, effMode, false, epoch)
 			m.mu.Unlock()
-			return workerPermit{
-				cand:    cand,
-				recID:   recID,
-				effMode: effMode,
-				isProbe: false,
-				epoch:   epoch,
-			}, true
+			return permit, true
 		}
 	}
 }
@@ -933,9 +1007,23 @@ func (m *Manager) releaseWorkerPermit(permit workerPermit, reQueueForQuota, trig
 	limit := m.effectiveMaxRetryTimers()
 	shouldRefill := false
 	m.mu.Lock()
-	if reQueueForQuota && !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil) {
-		m.deferQuotaCandidateLocked(permit.cand, permit.recID, permit.effMode)
+	p := permit.inFlight
+	if p != nil && p.hasFallbackResubmit {
+		if p.fallbackCand.Force {
+			permit.cand.Force = true
+		}
+		if p.fallbackCand.ForceRetryFailed {
+			permit.cand.ForceRetryFailed = true
+		}
 	}
+	liveMgr := !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil)
+	if reQueueForQuota && liveMgr {
+		m.deferQuotaCandidateLocked(permit.cand, permit.recID, permit.effMode)
+	} else if !reQueueForQuota && p != nil && p.hasFallbackResubmit && (!p.enteredRunner || p.quotaAborting) && liveMgr {
+		m.deferQuotaCandidateLocked(p.fallbackCand, permit.recID, p.fallbackEffMode)
+		m.notifyQuotaWaitersLocked()
+	}
+	m.removeInFlightPermitLocked(permit.recID, p)
 	if permit.isProbe && m.quotaProbeInFlight && m.quotaEpoch == permit.epoch {
 		m.quotaProbeInFlight = false
 		m.notifyQuotaWaitersLocked()
@@ -947,7 +1035,7 @@ func (m *Manager) releaseWorkerPermit(permit workerPermit, reQueueForQuota, trig
 			m.inFlightRetries[permit.recID] = n - 1
 		}
 	}
-	if triggerRefill && m.retryOverflowPending && m.started && !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil) && len(m.retryTimers) < limit {
+	if triggerRefill && m.retryOverflowPending && m.started && liveMgr && len(m.retryTimers) < limit {
 		shouldRefill = true
 	}
 	m.mu.Unlock()
@@ -1196,6 +1284,7 @@ func (m *Manager) runWorkerPermit(ctx context.Context, permit workerPermit) bool
 		fromWorker: true,
 		isProbe:    permit.isProbe,
 		probeEpoch: permit.epoch,
+		inFlight:   permit.inFlight,
 	})
 	quotaDeferred = deferred
 	if err != nil && !errors.Is(err, ErrHeadSHAMismatch) && !errors.Is(err, ErrProviderQuotaPaused) && !quotaDeferred {
@@ -1258,6 +1347,26 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 			m.inQueuedForce[recID] = true
 		}
 		return SubmitDuplicate, existingMode
+	}
+	if m.quotaTripped {
+		if p := m.findWindingDownQuotaPermitLocked(recID); p != nil {
+			if cand.ForceRetryFailed {
+				m.inQueuedForce[recID] = true
+			}
+			mergedCand := cand
+			if p.hasFallbackResubmit {
+				if p.fallbackCand.Force {
+					mergedCand.Force = true
+				}
+				if p.fallbackCand.ForceRetryFailed {
+					mergedCand.ForceRetryFailed = true
+				}
+			}
+			p.hasFallbackResubmit = true
+			p.fallbackCand = mergedCand
+			p.fallbackEffMode = effMode
+			return SubmitDuplicate, p.effMode
+		}
 	}
 	if len(m.queue)+len(m.quotaDeferred) >= cap(m.queue) {
 		return SubmitQueueFull, ""
@@ -1502,6 +1611,10 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		}
 	}
 
+	if !m.allowRunnerInvoke(activeProbe, probeEpoch) {
+		return ReviewRecord{}, true, ErrProviderQuotaPaused
+	}
+
 	// In comment mode for a new claim, resolve trusted GitHub identity and check
 	// for an existing review marker BEFORE claiming the head in Store so transient
 	// GitHub/identity lookup errors (e.g. 502 on GET /user) never poison the head.
@@ -1521,6 +1634,10 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			return ReviewRecord{}, false, pErr
 		}
 		preAlreadyPosted = posted
+	}
+
+	if !m.allowRunnerInvoke(activeProbe, probeEpoch) {
+		return ReviewRecord{}, true, ErrProviderQuotaPaused
 	}
 
 	outcome, err := m.store.TryClaim(normRepo, cand.PRNumber, headNorm, ClaimOptions{
@@ -1694,9 +1811,22 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		return rec, false, stepErr
 	}
 
+	abortForQuota := func() (ReviewRecord, bool, error) {
+		stopHeartbeat()
+		_, relErr := releaseCanceledClaim(ErrProviderQuotaPaused)
+		return ReviewRecord{}, true, relErr
+	}
+
+	if !m.allowRunnerInvoke(activeProbe, probeEpoch) {
+		return abortForQuota()
+	}
+
 	repoDir, err := m.repoDirResolver(ctx, normRepo)
 	if err != nil {
 		return handleStepErr(fmt.Errorf("resolve repo dir: %w", err), ReviewOutput{}, nil, "")
+	}
+	if !m.allowRunnerInvoke(activeProbe, probeEpoch) {
+		return abortForQuota()
 	}
 
 	if err := fetchPRHeadWithRetry(ctx, repoDir, cand.PRNumber, baseNorm, headNorm, fetchPRHeadRetryDelays, true); err != nil {
@@ -1748,6 +1878,9 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		}
 		return handleStepErr(err, ReviewOutput{}, nil, "")
 	}
+	if !m.allowRunnerInvoke(activeProbe, probeEpoch) {
+		return abortForQuota()
+	}
 
 	// The target tip is retained for the record and poster. The reviewer
 	// needs the same unique merge base as the PR diff, including after
@@ -1771,6 +1904,9 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 
 	var staticResults []StaticAnalyzeResult
 	if arCfg.StaticAnalysisEnabled && m.staticAnalyzers != nil {
+		if !m.allowRunnerInvoke(activeProbe, probeEpoch) {
+			return abortForQuota()
+		}
 		staticResults = m.runStaticAnalysis(ctx, normRepo, repoDir, reviewBase, headNorm, diffText, hunks)
 		if cErr := ctx.Err(); cErr != nil {
 			rec, rErr := releaseCanceledClaim(cErr)
@@ -1778,10 +1914,8 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		}
 	}
 
-	if !m.allowRunnerInvoke(activeProbe, probeEpoch) {
-		stopHeartbeat()
-		_, relErr := releaseCanceledClaim(ErrProviderQuotaPaused)
-		return ReviewRecord{}, true, relErr
+	if !m.enterRunnerUnderQuotaGate(activeProbe, probeEpoch, wctx.inFlight) {
+		return abortForQuota()
 	}
 
 	runCtx, cancel := context.WithTimeout(WithReviewMode(ctx, mode), runTimeout)
@@ -1824,7 +1958,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	if err != nil {
 		if ctx.Err() == nil && IsProviderQuotaExhaustedError(err) {
 			stopHeartbeat()
-			m.tripQuotaCircuitBreaker(err)
+			m.tripQuotaCircuitBreakerForPermit(err, wctx.inFlight)
 			_, relErr := releaseCanceledClaim(err)
 			return ReviewRecord{}, true, relErr
 		}
