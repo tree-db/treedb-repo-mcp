@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -739,5 +740,321 @@ func TestGetFilesContextAtRef_ConcurrentChunkReplacementSnapshotConsistency(t *t
 	}
 	if sawIndexed.Load() == 0 {
 		t.Fatal("expected to observe at least one indexed response during concurrent replacements")
+	}
+}
+
+var m5PhoneticRepoTags = [...]string{
+	"alpha", "bravo", "charlie", "delta", "echo",
+	"foxtrot", "golf", "hotel", "india", "juliet",
+	"kilo", "lima", "mike", "november", "oscar",
+	"papa", "quebec", "romeo", "sierra", "tango",
+	"uniform", "victor", "whiskey", "xray", "yankee", "zulu",
+}
+
+func m5BuildMultiByteUTF8GoSource(repoIdx int) (content string, targetToken string, wantLine int) {
+	targetToken = "m5overlayanchor" + m5PhoneticRepoTags[repoIdx%len(m5PhoneticRepoTags)]
+	var sb strings.Builder
+	sb.WriteString("package utf8demo\n\n")
+	// Generate > 4,500 runes with 2-byte (λ, Ω), 3-byte (日本語, ≥, ×), and 4-byte (🦀, 🚀)
+	// UTF-8 sequences so SplitChunks produces overlapping multi-chunk spans where
+	// StartOffset[i] < EndOffset[i-1].
+	for fnIdx := 0; fnIdx < 36; fnIdx++ {
+		fmt.Fprintf(&sb, "// 関数_%02d: λ×Ω ≥ Δ — 🦀🚀 multi-byte UTF-8 comment header for overlap parity\n", fnIdx)
+		fmt.Fprintf(&sb, "func HelperUTF8_%02d_%02d() string {\n", repoIdx, fnIdx)
+		if fnIdx == 25 {
+			wantLine = strings.Count(sb.String(), "\n") + 1
+			fmt.Fprintf(&sb, "\treturn %q // 🦀 exact line anchor 日本語\n", targetToken)
+		} else {
+			fmt.Fprintf(&sb, "\treturn \"値_%02d_αβγ_日本語_🦀🚀_padding_identifier_sequence_for_chunk_window\"\n", fnIdx)
+		}
+		sb.WriteString("}\n\n")
+	}
+	return sb.String(), targetToken, wantLine
+}
+
+func m5BuildLargeMarkdownShard(shardIdx int, approxBytes int) string {
+	var sb strings.Builder
+	sb.Grow(approxBytes + 512)
+	fmt.Fprintf(&sb, "# Overlay Shard %d\n\n", shardIdx)
+	para := "Commit overlay shard line with multi-byte UTF-8 markers (日本語 ≥ λ×Ω 🦀) and structured markdown prose for global 64 MiB cache budget verification.\n"
+	for sb.Len() < approxBytes {
+		sb.WriteString(para)
+	}
+	return sb.String()
+}
+
+func TestSharedCommitOverlayCache_EnforcesGlobal64MiBCapAndRepoIsolation(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	shared := search.SharedCommitOverlayCache()
+	shared.Clear()
+	t.Cleanup(shared.Clear)
+	if shared.MaxBytes() != 64<<20 {
+		t.Fatalf("SharedCommitOverlayCache().MaxBytes() = %d, want %d", shared.MaxBytes(), int64(64<<20))
+	}
+	if shared.MaxCap() < 64 {
+		t.Fatalf("SharedCommitOverlayCache().MaxCap() = %d, want >= 64", shared.MaxCap())
+	}
+	if shared.TTL() != 2*time.Minute {
+		t.Fatalf("SharedCommitOverlayCache().TTL() = %v, want 2m", shared.TTL())
+	}
+
+	// Build 4 × 1.55 MiB markdown shards (~6.2 MiB per repo; each <= 2 MiB MaxFileBytes).
+	const shardBytes = 1550 * 1024
+	shards := [4]string{
+		m5BuildLargeMarkdownShard(0, shardBytes),
+		m5BuildLargeMarkdownShard(1, shardBytes),
+		m5BuildLargeMarkdownShard(2, shardBytes),
+		m5BuildLargeMarkdownShard(3, shardBytes),
+	}
+
+	const numRepos = 20
+	stores := make([]*store.Store, 0, numRepos)
+	defer func() {
+		for _, st := range stores {
+			_ = st.Close()
+		}
+	}()
+	engines := make([]*search.Engine, numRepos)
+	featSHAs := make([]string, numRepos)
+	tokens := make([]string, numRepos)
+	wantLines := make([]int, numRepos)
+
+	for i := 0; i < numRepos; i++ {
+		repoDir := filepath.Join(tmp, fmt.Sprintf("repo-%02d", i))
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, repoDir, "init", "-b", "main")
+		baseContent := fmt.Sprintf("package utf8demo\n\nfunc BaseRepo%02d() string { return \"base_repo_%02d\" }\n", i, i)
+		if err := os.WriteFile(filepath.Join(repoDir, "base.go"), []byte(baseContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, repoDir, "add", ".")
+		runGitCommit(t, repoDir, "commit", "-m", "base")
+
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(tmp, fmt.Sprintf("data-%02d", i))
+		cfg.DisableGitHub = true
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatalf("store.Open(%d): %v", i, err)
+		}
+		stores = append(stores, st)
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo(%d): %v", i, err)
+		}
+
+		// Create unindexed feature commit with ~6.2 MiB of shards + multi-byte UTF-8 Go source.
+		runGitCommit(t, repoDir, "checkout", "-b", "feat/overlay")
+		goSrc, tok, wantLine := m5BuildMultiByteUTF8GoSource(i)
+		tokens[i] = tok
+		wantLines[i] = wantLine
+		if err := os.WriteFile(filepath.Join(repoDir, "utf8_overlap.go"), []byte(goSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for sIdx, shard := range shards {
+			p := filepath.Join(repoDir, fmt.Sprintf("shard_%d.md", sIdx))
+			if err := os.WriteFile(p, []byte(shard), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runGitCommit(t, repoDir, "add", ".")
+		runGitCommit(t, repoDir, "commit", "-m", "feat overlay")
+		featSHAs[i] = runGitCommit(t, repoDir, "rev-parse", "HEAD")
+		runGitCommit(t, repoDir, "checkout", "main")
+
+		engines[i] = search.NewEngine(st)
+	}
+
+	// Drop local setup strings before measuring baseline heap so only live cached
+	// overlays across the 20 Engine instances contribute to retained delta.
+	shards = [4]string{}
+	runtime.GC()
+	runtime.GC()
+	var msBefore runtime.MemStats
+	runtime.ReadMemStats(&msBefore)
+
+	for i := 0; i < numRepos; i++ {
+		res, err := engines[i].SearchCode(ctx, search.CodeOptions{
+			Query:        tokens[i],
+			Ref:          featSHAs[i],
+			ResponseMode: "passage",
+		})
+		if err != nil {
+			t.Fatalf("Engine[%d].SearchCode: %v", i, err)
+		}
+		if len(res.Hits) != 1 || res.Hits[0].Path != "utf8_overlap.go" {
+			t.Fatalf("Engine[%d] expected 1 hit in utf8_overlap.go, got %+v", i, res.Hits)
+		}
+		h := res.Hits[0]
+		if wantLines[i] < h.StartLine || wantLines[i] > h.EndLine {
+			t.Fatalf("Engine[%d] UTF-8 chunk line bounds [%d,%d] do not cover exact line %d",
+				i, h.StartLine, h.EndLine, wantLines[i])
+		}
+		if wantLines[i] < h.PassageStartLine || wantLines[i] > h.PassageEndLine {
+			t.Fatalf("Engine[%d] UTF-8 passage line bounds [%d,%d] (chunk=[%d,%d] sym=%q passage=%q) do not cover exact line %d",
+				i, h.PassageStartLine, h.PassageEndLine, h.StartLine, h.EndLine, h.Symbol, h.Passage, wantLines[i])
+		}
+		// Verify zero cross-repo leakage from another repository's token.
+		otherTok := tokens[(i+1)%numRepos]
+		cross, err := engines[i].SearchCode(ctx, search.CodeOptions{
+			Query: otherTok,
+			Ref:   featSHAs[i],
+		})
+		if err != nil {
+			t.Fatalf("Engine[%d] cross-repo check: %v", i, err)
+		}
+		if len(cross.Hits) != 0 {
+			t.Fatalf("Engine[%d] leaked cross-repo token %q: %+v", i, otherTok, cross.Hits)
+		}
+	}
+
+	runtime.GC()
+	runtime.GC()
+	var msAfter runtime.MemStats
+	runtime.ReadMemStats(&msAfter)
+	runtime.KeepAlive(engines)
+
+	var retainedHeap int64
+	if msAfter.HeapAlloc > msBefore.HeapAlloc {
+		retainedHeap = int64(msAfter.HeapAlloc - msBefore.HeapAlloc)
+	}
+	const globalBudget = 64 << 20 // 64 MiB
+	if gotBytes := shared.Bytes(); gotBytes <= 0 || gotBytes > globalBudget {
+		t.Fatalf("SharedCommitOverlayCache().Bytes() = %d (%.2f MiB), want in (0, %d]",
+			gotBytes, float64(gotBytes)/(1<<20), globalBudget)
+	}
+	if shared.Len() >= numRepos {
+		t.Fatalf("SharedCommitOverlayCache().Len() = %d, expected LRU eviction across %d engines", shared.Len(), numRepos)
+	}
+	if retainedHeap > globalBudget {
+		t.Fatalf("20 engines retained %d bytes (%.2f MiB) of commit overlays on heap; want <= %d bytes (64.00 MiB)",
+			retainedHeap, float64(retainedHeap)/(1<<20), globalBudget)
+	}
+
+	// Verify immediate eviction of superseded baseCommit entries when one repo's
+	// indexed HeadSHA advances (even via a normal unpinned Ref="" query), without
+	// evicting other repos' entries.
+	lastIdx := numRepos - 1
+	prevIdx := numRepos - 2
+	bytesBeforeAdvance := shared.Bytes()
+	lenBeforeAdvance := shared.Len()
+	lastRepoDir := filepath.Join(tmp, fmt.Sprintf("repo-%02d", lastIdx))
+	runGitCommit(t, lastRepoDir, "checkout", "feat/overlay")
+	if _, err := ingest.SyncRepo(ctx, stores[lastIdx], ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo advance HeadSHA(%d): %v", lastIdx, err)
+	}
+	if _, err := engines[lastIdx].SearchCode(ctx, search.CodeOptions{Query: tokens[lastIdx]}); err != nil {
+		t.Fatalf("unpinned SearchCode after HeadSHA advance: %v", err)
+	}
+	if shared.Len() != lenBeforeAdvance-1 || shared.Bytes() >= bytesBeforeAdvance {
+		t.Fatalf("expected advancing repo-%02d HeadSHA to immediately evict its superseded baseCommit overlay: len %d->%d bytes %d->%d",
+			lastIdx, lenBeforeAdvance, shared.Len(), bytesBeforeAdvance, shared.Bytes())
+	}
+	// Sibling repo-(numRepos-2) entry must remain intact and searchable.
+	if prevRes, err := engines[prevIdx].SearchCode(ctx, search.CodeOptions{Query: tokens[prevIdx], Ref: featSHAs[prevIdx]}); err != nil || len(prevRes.Hits) != 1 {
+		t.Fatalf("expected sibling repo-%02d overlay unaffected by repo-%02d HeadSHA advance: hits=%+v err=%v",
+			prevIdx, lastIdx, prevRes.Hits, err)
+	}
+
+	// Verify two distinct repositories cloned with IDENTICAL 40-hex baseSHA and
+	// targetSHA never collide in the shared cache, and verify isolated cache injection.
+	cloneA := filepath.Join(tmp, "identical-sha-clone-a")
+	cloneB := filepath.Join(tmp, "identical-sha-clone-b")
+	srcClone := filepath.Join(tmp, "repo-00")
+	runGitCommit(t, tmp, "clone", "--quiet", srcClone, cloneA)
+	runGitCommit(t, tmp, "clone", "--quiet", srcClone, cloneB)
+	for idx, dir := range []string{cloneA, cloneB} {
+		runGitCommit(t, dir, "checkout", "main")
+		_ = idx
+	}
+	cfgA, err := config.DefaultConfig(cloneA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgA.DataDir = filepath.Join(tmp, "data-clone-a")
+	cfgA.DisableGitHub = true
+	cfgA.ExcludeExtensions = []string{".md"}
+	stA, err := store.Open(cfgA, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stA.Close()
+	if _, err := ingest.SyncRepo(ctx, stA, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgB, err := config.DefaultConfig(cloneB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgB.DataDir = filepath.Join(tmp, "data-clone-b")
+	cfgB.DisableGitHub = true
+	cfgB.ExcludeExtensions = []string{".go"}
+	stB, err := store.Open(cfgB, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stB.Close()
+	if _, err := ingest.SyncRepo(ctx, stB, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also open a second Store/Engine on cloneA's EXACT same RepoDir without
+	// excluding .md to prove engines with different filter configs on the same
+	// checkout + baseSHA + targetSHA never collide in the global overlay cache.
+	cfgSameDirAll, err := config.DefaultConfig(cloneA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgSameDirAll.DataDir = filepath.Join(tmp, "data-clone-a-all")
+	cfgSameDirAll.DisableGitHub = true
+	stSameDirAll, err := store.Open(cfgSameDirAll, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stSameDirAll.Close()
+	if _, err := ingest.SyncRepo(ctx, stSameDirAll, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	engA := search.NewEngine(stA)
+	engB := search.NewEngine(stB)
+	engSameDirAll := search.NewEngine(stSameDirAll)
+	// Warm shared cache with cloneA (.md excluded) at identical featSHAs[0].
+	if resA, err := engA.SearchCode(ctx, search.CodeOptions{Query: "Shard", Ref: featSHAs[0]}); err != nil || len(resA.Hits) != 0 {
+		t.Fatalf("expected cloneA (.md excluded) to exclude .md shards, got hits=%+v err=%v", resA.Hits, err)
+	}
+	// cloneB (.go excluded, .md included) has the exact same baseSHA & featSHAs[0]
+	// and must NOT hit cloneA's cached overlay!
+	if resB, err := engB.SearchCode(ctx, search.CodeOptions{Query: "Shard", Ref: featSHAs[0]}); err != nil || len(resB.Hits) == 0 {
+		t.Fatalf("expected cloneB (.md included) not to collide with cloneA at identical commit SHA, got hits=%+v err=%v", resB.Hits, err)
+	}
+	if resBGo, err := engB.SearchCode(ctx, search.CodeOptions{Query: tokens[0], Ref: featSHAs[0]}); err != nil || len(resBGo.Hits) != 0 {
+		t.Fatalf("expected cloneB (.go excluded) not to return .go hits, got hits=%+v err=%v", resBGo.Hits, err)
+	}
+	// engSameDirAll shares cloneA's exact RepoDir, baseSHA, and featSHAs[0],
+	// and must NOT hit engA's .md-excluded overlay!
+	if resSame, err := engSameDirAll.SearchCode(ctx, search.CodeOptions{Query: "Shard", Ref: featSHAs[0]}); err != nil || len(resSame.Hits) == 0 {
+		t.Fatalf("expected engSameDirAll on identical RepoDir/SHA with different extension filter not to collide with engA, got hits=%+v err=%v", resSame.Hits, err)
+	}
+
+	// Verify isolated cache injection via NewEngineWithOverlayCache.
+	customCache := search.NewCommitOverlayCache(4, 16<<20, 30*time.Second)
+	defer customCache.Clear()
+	isolatedEng := search.NewEngineWithOverlayCache(stA, customCache)
+	if isolatedEng.OverlayCache() != customCache {
+		t.Fatal("expected isolatedEng.OverlayCache() to return injected customCache")
+	}
+	if _, err := isolatedEng.SearchCode(ctx, search.CodeOptions{Query: tokens[0], Ref: featSHAs[0]}); err != nil {
+		t.Fatalf("isolatedEng.SearchCode: %v", err)
+	}
+	if customCache.Len() != 1 || customCache.Bytes() <= 0 {
+		t.Fatalf("expected injected customCache to hold 1 entry, got len=%d bytes=%d", customCache.Len(), customCache.Bytes())
 	}
 }
