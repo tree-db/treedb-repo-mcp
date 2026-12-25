@@ -2181,3 +2181,524 @@ func TestSyncStateRecordMatchesEmbeddingLegacyFingerprintlessProviderCheck(t *te
 		t.Fatal("expected fingerprintless managed_llama Model.gguf to match exact Model.gguf")
 	}
 }
+
+func m2InsertRepoChunkDoc(t *testing.T, ctx context.Context, st *store.Store, idx int) {
+	t.Helper()
+	path := fmt.Sprintf("pkg/m2_hygiene_%03d.go", idx)
+	id := []byte(fmt.Sprintf("%s#0", path))
+	body := fmt.Sprintf("package pkg\nfunc M2Hygiene%03d() int { return %d }\n", idx, idx)
+	raw, err := json.Marshal(map[string]any{
+		"id":            string(id),
+		"path":          path,
+		"title":         path,
+		"heading":       "M2Hygiene",
+		"body":          body,
+		"chunk_parent":  path,
+		"chunk_ordinal": 0,
+		"meta": map[string]any{
+			"top_dir":     "pkg",
+			"sub_dir":     "pkg",
+			"ext":         "go",
+			"lang":        "go",
+			"start_line":  1,
+			"end_line":    2,
+			"chunk_count": 1,
+			"updated_at":  int64(1700000000 + idx),
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal m2 doc %d: %v", idx, err)
+	}
+	vecs, err := st.EmbedTexts(ctx, [][]byte{[]byte(body)})
+	if err != nil {
+		t.Fatalf("EmbedTexts(%d): %v", idx, err)
+	}
+	if err := st.InsertBatchWithVectors(st.RepoChunks, [][]byte{id}, [][]byte{raw}, vecs); err != nil {
+		t.Fatalf("InsertBatchWithVectors(%d): %v", idx, err)
+	}
+}
+
+func TestInspectStorageHygiene_AlwaysMetadataOnlyAndMemoizesUnchangedIdleStore(t *testing.T) {
+	for _, size := range []int64{
+		0,
+		10 << 20,
+		store.HygieneMetadataOnlyThresholdBytes - 1,
+		store.HygieneMetadataOnlyThresholdBytes,
+		8 << 30,
+	} {
+		opts := store.CompactStoragePlanOptionsForHygiene(size)
+		if opts.Mode != backenddb.CompactStorageExhaustive {
+			t.Fatalf("size=%d: Mode = %v, want CompactStorageExhaustive", size, opts.Mode)
+		}
+		if !opts.MetadataOnly || !opts.AllowStaleAuditSnapshot {
+			t.Fatalf("size=%d: expected MetadataOnly=true && AllowStaleAuditSnapshot=true, got %+v", size, opts)
+		}
+	}
+
+	ctx := context.Background()
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "m2-hygiene-data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 16,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	m2InsertRepoChunkDoc(t, ctx, st, 0)
+	if err := st.ForceRebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
+		t.Fatalf("initial ForceRebuildVectorIndexesContext: %v", err)
+	}
+
+	// 1. Small DB (< 64 MiB) must take MetadataFastPath and populate memo cache.
+	snap1 := st.InspectStorageHygiene(ctx)
+	if snap1.ScanError != "" || snap1.ColumnAssetGCError != "" || snap1.CompactPlanError != "" || !snap1.HasCompactPlan {
+		t.Fatalf("initial InspectStorageHygiene failed: %+v", snap1)
+	}
+	if snap1.TotalBytes <= 0 || snap1.TotalBytes >= store.HygieneMetadataOnlyThresholdBytes {
+		t.Fatalf("expected small DB TotalBytes in (0, %d), got %d", store.HygieneMetadataOnlyThresholdBytes, snap1.TotalBytes)
+	}
+	if !snap1.CompactPlanMetadataFastPath {
+		t.Fatalf("expected small DB (< 64 MiB) to use MetadataFastPath=true, got %+v", snap1)
+	}
+	stats1 := st.StorageHygieneCacheStats()
+	if stats1.FullScans != 1 || stats1.Hits != 0 || stats1.ColumnAssetGCDryRun == 0 {
+		t.Fatalf("unexpected cache stats after first scan: %+v", stats1)
+	}
+
+	// 2. Consecutive hygiene checks on an unchanged idle store must return in O(1)
+	// with 0 WalkDir full scans and 0 dry-run ColumnAssetGC scans, and isolate
+	// caller mutations to returned maps.
+	snap2 := st.InspectStorageHygiene(ctx)
+	if snap2.TypedStorageDebt != nil {
+		snap2.TypedStorageDebt["mutated_by_caller"] = collections.TypedStorageCompactionStats{Enabled: true}
+	}
+	if snap2.BGCompactStats != nil {
+		snap2.BGCompactStats["mutated_by_caller"] = "poison"
+	}
+	snap3 := st.InspectStorageHygiene(ctx)
+	stats3 := st.StorageHygieneCacheStats()
+	if stats3.FullScans != 1 || stats3.ColumnAssetGCDryRun != stats1.ColumnAssetGCDryRun || stats3.Hits != 2 {
+		t.Fatalf("expected 0 extra WalkDir scans and 0 extra ColumnAssetGC dry-runs across 2 idle polls, got before=%+v after=%+v", stats1, stats3)
+	}
+	if snap3.TotalBytes != snap1.TotalBytes || !snap3.CompactPlanMetadataFastPath {
+		t.Fatalf("memoized snapshot mismatch: snap1=%+v snap3=%+v", snap1, snap3)
+	}
+	if _, poisoned := snap3.TypedStorageDebt["mutated_by_caller"]; poisoned {
+		t.Fatal("caller mutation to TypedStorageDebt leaked into memoized snapshot")
+	}
+	if _, poisoned := snap3.BGCompactStats["mutated_by_caller"]; poisoned {
+		t.Fatal("caller mutation to BGCompactStats leaked into memoized snapshot")
+	}
+
+	// 3. A write advances CommitSeq and immediately invalidates the memoized snapshot.
+	m2InsertRepoChunkDoc(t, ctx, st, 1)
+	snapWrite := st.InspectStorageHygiene(ctx)
+	statsWrite := st.StorageHygieneCacheStats()
+	if statsWrite.FullScans != 2 || statsWrite.ColumnAssetGCDryRun <= stats3.ColumnAssetGCDryRun {
+		t.Fatalf("expected write to invalidate memoized hygiene snapshot, got before=%+v after=%+v (snap=%+v)", stats3, statsWrite, snapWrite)
+	}
+	// Converge any delta/segment debt if needed and re-warm idle memo cache.
+	if err := st.ForceRebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
+		t.Fatalf("post-write ForceRebuildVectorIndexesContext: %v", err)
+	}
+	_ = st.InspectStorageHygiene(ctx)
+	base := st.StorageHygieneCacheStats()
+	_ = st.InspectStorageHygiene(ctx)
+	if got := st.StorageHygieneCacheStats(); got.FullScans != base.FullScans || got.Hits != base.Hits+1 {
+		t.Fatalf("expected idle memo hit after post-write convergence, got base=%+v got=%+v", base, got)
+	}
+
+	// 4. Explicit invalidation on ColumnAssetGC, CompactColumnParts, Maintain, and CompactStorage.
+	m2AssertInvalidates := func(name string, op func()) {
+		t.Helper()
+		before := st.StorageHygieneCacheStats()
+		op()
+		_ = st.InspectStorageHygiene(ctx)
+		afterScan := st.StorageHygieneCacheStats()
+		if afterScan.FullScans != before.FullScans+1 {
+			t.Fatalf("%s did not invalidate memoized hygiene snapshot: before=%+v after=%+v", name, before, afterScan)
+		}
+		_ = st.InspectStorageHygiene(ctx)
+		afterHit := st.StorageHygieneCacheStats()
+		if afterHit.FullScans != afterScan.FullScans || afterHit.Hits != afterScan.Hits+1 {
+			t.Fatalf("%s clean follow-up did not re-memoize: afterScan=%+v afterHit=%+v", name, afterScan, afterHit)
+		}
+	}
+
+	m2AssertInvalidates("ColumnAssetGC", func() {
+		if err := st.ColumnAssetGC(ctx); err != nil {
+			t.Fatalf("ColumnAssetGC: %v", err)
+		}
+	})
+	m2AssertInvalidates("CompactColumnParts", func() {
+		if _, err := st.CompactColumnParts(ctx); err != nil {
+			t.Fatalf("CompactColumnParts: %v", err)
+		}
+	})
+	m2AssertInvalidates("Maintain", func() {
+		if _, err := st.Maintain(ctx, true, false); err != nil {
+			t.Fatalf("Maintain: %v", err)
+		}
+	})
+	m2AssertInvalidates("CompactStorage", func() {
+		if err := st.CompactStorage(ctx); err != nil {
+			t.Fatalf("CompactStorage: %v", err)
+		}
+	})
+
+	// 5. Directory mtime change (e.g. external pad/orphan file in DBDir) invalidates cache.
+	beforePad := st.InspectStorageHygiene(ctx)
+	statsBeforePad := st.StorageHygieneCacheStats()
+	padPath := filepath.Join(beforePad.DBDir, ".m2_test_pad")
+	if err := os.WriteFile(padPath, make([]byte, 4096), 0o600); err != nil {
+		t.Fatalf("write pad file: %v", err)
+	}
+	bumpTime := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(beforePad.DBDir, bumpTime, bumpTime); err != nil {
+		t.Fatalf("chtimes dbDir: %v", err)
+	}
+	withPad := st.InspectStorageHygiene(ctx)
+	statsWithPad := st.StorageHygieneCacheStats()
+	if statsWithPad.FullScans != statsBeforePad.FullScans+1 || withPad.TotalBytes < beforePad.TotalBytes+4096 {
+		t.Fatalf("expected dbDir mtime bump to trigger fresh scan (+4096B): before=%d (%+v) after=%d (%+v)",
+			beforePad.TotalBytes, statsBeforePad, withPad.TotalBytes, statsWithPad)
+	}
+	if err := os.Remove(padPath); err != nil {
+		t.Fatalf("remove pad file: %v", err)
+	}
+	bumpTime2 := bumpTime.Add(2 * time.Second)
+	if err := os.Chtimes(beforePad.DBDir, bumpTime2, bumpTime2); err != nil {
+		t.Fatalf("chtimes dbDir after remove: %v", err)
+	}
+	_ = st.InspectStorageHygiene(ctx)
+
+	// 6. Bounded max age expires memoized snapshot, and canceled ctx neither
+	// returns stale success nor poisons the memoized clean snapshot.
+	st.SetStorageHygieneCacheMaxAge(15 * time.Millisecond)
+	_ = st.InspectStorageHygiene(ctx) // ensure fresh entry under new TTL
+	beforeTTL := st.StorageHygieneCacheStats()
+	time.Sleep(30 * time.Millisecond)
+	_ = st.InspectStorageHygiene(ctx)
+	afterTTL := st.StorageHygieneCacheStats()
+	if afterTTL.FullScans != beforeTTL.FullScans+1 {
+		t.Fatalf("expected TTL expiry to trigger fresh scan: before=%+v after=%+v", beforeTTL, afterTTL)
+	}
+
+	st.SetStorageHygieneCacheMaxAge(store.DefaultStorageHygieneCacheMaxAge)
+	_ = st.InspectStorageHygiene(ctx) // warm clean entry
+	beforeCancel := st.StorageHygieneCacheStats()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	canceledSnap := st.InspectStorageHygiene(canceledCtx)
+	if canceledSnap.ScanError == "" {
+		t.Fatalf("expected canceled context to report ScanError, got %+v", canceledSnap)
+	}
+	_ = st.InspectStorageHygiene(ctx)
+	afterCancel := st.StorageHygieneCacheStats()
+	if afterCancel.Hits != beforeCancel.Hits+1 {
+		t.Fatalf("expected canceled context not to poison warm clean memo entry: before=%+v after=%+v", beforeCancel, afterCancel)
+	}
+
+	// 7a. Buffered >512B no-index writes (RepoFilesMeta / PutSyncState without FlushAll)
+	// and WAL sync barriers (SyncForStandaloneWriteConcern / SyncDurable) must
+	// invalidate memo even when CommitSeq and directory mtime do not change, and
+	// reflect updated TotalBytes / ValueLogBytes as WAL and value_vlog bytes hit disk.
+	m2Incompressible := func(seed uint64, rawBytes int) string {
+		buf := make([]byte, rawBytes)
+		x := seed | 1
+		for i := range buf {
+			x ^= x << 13
+			x ^= x >> 7
+			x ^= x << 17
+			buf[i] = byte(x)
+		}
+		return base64.StdEncoding.EncodeToString(buf)
+	}
+	snapBeforeBuf := st.InspectStorageHygiene(ctx)
+	_ = st.InspectStorageHygiene(ctx)
+	statsBeforeBuf := st.StorageHygieneCacheStats()
+
+	// Write >256 KiB incompressible doc to RepoFilesMeta without FlushAll or SyncDurable
+	// so command_wal flushes frames to the existing WAL file while CommitSeq and dir
+	// mtime remain unchanged.
+	m2BufferedPayload, err := json.Marshal(map[string]any{
+		"path":    "pkg/m2_buffered_meta.go",
+		"blob":    m2Incompressible(0x963a1, 300<<10),
+		"updated": int64(1700000999),
+	})
+	if err != nil {
+		t.Fatalf("marshal buffered RepoFilesMeta doc: %v", err)
+	}
+	if _, err := doccodec.UpsertJSON(st.RepoFilesMeta, []byte("pkg/m2_buffered_meta.go"), m2BufferedPayload); err != nil {
+		t.Fatalf("UpsertJSON(RepoFilesMeta): %v", err)
+	}
+	snapAfterBuf := st.InspectStorageHygiene(ctx)
+	statsAfterBuf := st.StorageHygieneCacheStats()
+	if statsAfterBuf.FullScans != statsBeforeBuf.FullScans+1 {
+		t.Fatalf("expected buffered >512B RepoFilesMeta write without FlushAll to invalidate memo: before=%+v after=%+v", statsBeforeBuf, statsAfterBuf)
+	}
+	if snapAfterBuf.TotalBytes <= snapBeforeBuf.TotalBytes {
+		t.Fatalf("expected buffered RepoFilesMeta write without FlushAll to grow TotalBytes (%d -> %d)",
+			snapBeforeBuf.TotalBytes, snapAfterBuf.TotalBytes)
+	}
+
+	// Small >512B PutSyncState staged in memory + SyncForStandaloneWriteConcern
+	// (testing key-based durable_wal_lsn / ActiveBytes invalidation directly) +
+	// explicit st.SyncDurable() + FlushAll -> ValueLogBytes update.
+	_ = st.InspectStorageHygiene(ctx)
+	statsBeforeSyncState := st.StorageHygieneCacheStats()
+	if err := st.PutSyncState("repo", store.SyncStateRecord{
+		RepoDir:       m2Incompressible(0x963a2, 8<<10),
+		HeadSHA:       "0123456789abcdef0123456789abcdef01234567",
+		FilesIndexed:  2,
+		EmbedProvider: "hashing",
+		EmbedDims:     16,
+	}); err != nil {
+		t.Fatalf("PutSyncState: %v", err)
+	}
+	_ = st.InspectStorageHygiene(ctx)
+	statsAfterSyncState := st.StorageHygieneCacheStats()
+	if statsAfterSyncState.FullScans != statsBeforeSyncState.FullScans+1 {
+		t.Fatalf("expected PutSyncState (>512B) without FlushAll to invalidate memo: before=%+v after=%+v",
+			statsBeforeSyncState, statsAfterSyncState)
+	}
+	_ = st.InspectStorageHygiene(ctx)
+	statsBeforeWALBarrier := st.StorageHygieneCacheStats()
+	if _, err := st.Manager().SyncForStandaloneWriteConcern(); err != nil {
+		t.Fatalf("SyncForStandaloneWriteConcern: %v", err)
+	}
+	snapAfterWALBarrier := st.InspectStorageHygiene(ctx)
+	statsAfterWALBarrier := st.StorageHygieneCacheStats()
+	if statsAfterWALBarrier.FullScans != statsBeforeWALBarrier.FullScans+1 || snapAfterWALBarrier.TotalBytes <= snapAfterBuf.TotalBytes {
+		t.Fatalf("expected WAL sync barrier to invalidate memo and grow TotalBytes (%d -> %d): before=%+v after=%+v",
+			snapAfterBuf.TotalBytes, snapAfterWALBarrier.TotalBytes, statsBeforeWALBarrier, statsAfterWALBarrier)
+	}
+	_ = st.InspectStorageHygiene(ctx)
+	statsBeforeSyncDurable := st.StorageHygieneCacheStats()
+	if err := st.SyncDurable(); err != nil {
+		t.Fatalf("SyncDurable: %v", err)
+	}
+	_ = st.InspectStorageHygiene(ctx)
+	statsAfterSyncDurable := st.StorageHygieneCacheStats()
+	if statsAfterSyncDurable.FullScans != statsBeforeSyncDurable.FullScans+1 {
+		t.Fatalf("expected SyncDurable to invalidate memo: before=%+v after=%+v", statsBeforeSyncDurable, statsAfterSyncDurable)
+	}
+	if err := st.Manager().FlushAll(); err != nil {
+		t.Fatalf("FlushAll after buffered writes: %v", err)
+	}
+	snapAfterFlush := st.InspectStorageHygiene(ctx)
+	if snapAfterFlush.ValueLogBytes <= snapBeforeBuf.ValueLogBytes {
+		t.Fatalf("expected ValueLogBytes to advance after flushing buffered >512B writes (%d -> %d)",
+			snapBeforeBuf.ValueLogBytes, snapAfterFlush.ValueLogBytes)
+	}
+
+	// 7b. Pinned HNSW generation (PreparedSearchCache open on >=32-doc HNSW graph
+	// during out-of-band RebuildVectorIndex + AdvanceColumnAssetDurableFallback)
+	// must NOT memoize suppressed ReclaimableColumnSegments = 0 across
+	// CloseVectorIndexPreparedSearchCache.
+	for idx := 2; idx < 36; idx++ {
+		m2InsertRepoChunkDoc(t, ctx, st, idx)
+	}
+	if err := st.ForceRebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
+		t.Fatalf("pre-pin ForceRebuildVectorIndexesContext: %v", err)
+	}
+	if cleanBase := st.InspectStorageHygiene(ctx); cleanBase.ReclaimableColumnSegments != 0 {
+		t.Fatalf("expected 0 reclaimable segments before pin test, got %+v", cleanBase)
+	}
+	m2QueryVecs, err := st.EmbedTexts(ctx, [][]byte{[]byte("M2Hygiene000")})
+	if err != nil {
+		t.Fatalf("EmbedTexts(query): %v", err)
+	}
+	var m2SearchBuf collections.VectorIndexSearchBuffer
+	m2Res, err := st.RepoChunks.SearchVectorIndexWithBuffer(collections.VectorIndexSearchOptions{
+		IndexName:                 store.VectorIndexName,
+		Query:                     m2QueryVecs[0],
+		TopK:                      5,
+		EfSearch:                  32,
+		QueryMode:                 collections.VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        store.VectorQuantizedIndexName,
+		QuantizedRerankCandidates: 16,
+	}, &m2SearchBuf)
+	if err != nil || len(m2Res.Results) == 0 {
+		t.Fatalf("SearchVectorIndexWithBuffer warm PreparedSearchCache: results=%d err=%v", len(m2Res.Results), err)
+	}
+	if _, err := st.RepoChunks.RebuildVectorIndex(store.VectorIndexName); err != nil {
+		t.Fatalf("out-of-band RebuildVectorIndex: %v", err)
+	}
+	if err := st.RepoChunks.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
+	}
+	// Superseded HNSW generation is now retained solely by PreparedSearchCache pins.
+	snapPinned := st.InspectStorageHygiene(ctx)
+	statsPinned := st.StorageHygieneCacheStats()
+	if snapPinned.ReclaimableColumnSegments != 0 {
+		t.Fatalf("expected ReclaimableColumnSegments == 0 while old HNSW generation is pinned by PreparedSearchCache, got %+v", snapPinned)
+	}
+	m2SearchBuf.Reset()
+	if err := st.RepoChunks.CloseVectorIndexPreparedSearchCache(); err != nil {
+		t.Fatalf("CloseVectorIndexPreparedSearchCache: %v", err)
+	}
+	snapUnpinned := st.InspectStorageHygiene(ctx)
+	statsUnpinned := st.StorageHygieneCacheStats()
+	if statsUnpinned.FullScans != statsPinned.FullScans+1 {
+		t.Fatalf("expected pinned PreparedSearchCache snapshot not to be memoized: statsPinned=%+v statsUnpinned=%+v (snapPinned=%+v)",
+			statsPinned, statsUnpinned, snapPinned)
+	}
+	if snapUnpinned.ReclaimableColumnSegments <= snapPinned.ReclaimableColumnSegments || snapUnpinned.ReclaimableColumnSegments == 0 {
+		t.Fatalf("expected ReclaimableColumnSegments to increase (>0) immediately after CloseVectorIndexPreparedSearchCache, got pinned=%d unpinned=%d",
+			snapPinned.ReclaimableColumnSegments, snapUnpinned.ReclaimableColumnSegments)
+	}
+	if err := st.ColumnAssetGC(ctx, st.RepoChunks); err != nil {
+		t.Fatalf("ColumnAssetGC after unpin: %v", err)
+	}
+	snapCleaned := st.InspectStorageHygiene(ctx)
+	if snapCleaned.ReclaimableColumnSegments != 0 {
+		t.Fatalf("expected 0 reclaimable segments after ColumnAssetGC, got %+v", snapCleaned)
+	}
+
+	// Also verify exact HNSW pack PreparedSearchCache (QueryMode: "", where no
+	// detached DB reader snapshot is held so active_pins == "0") pinning a
+	// superseded HNSW generation is caught solely by ActiveManifest interval
+	// coverage and NOT memoized across CloseVectorIndexPreparedSearchCache.
+	var m2ExactSupersededBuf collections.VectorIndexSearchBuffer
+	if res, err := st.RepoChunks.SearchVectorIndexWithBuffer(collections.VectorIndexSearchOptions{
+		IndexName: store.VectorIndexName,
+		Query:     m2QueryVecs[0],
+		TopK:      5,
+		EfSearch:  32,
+	}, &m2ExactSupersededBuf); err != nil || len(res.Results) == 0 {
+		t.Fatalf("SearchVectorIndexWithBuffer(exact) warm before rebuild: results=%d err=%v", len(res.Results), err)
+	}
+	if _, err := st.RepoChunks.RebuildVectorIndex(store.VectorIndexName); err != nil {
+		t.Fatalf("out-of-band RebuildVectorIndex (exact pin): %v", err)
+	}
+	if err := st.RepoChunks.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		t.Fatalf("AdvanceColumnAssetDurableFallback (exact pin): %v", err)
+	}
+	snapExactPinned := st.InspectStorageHygiene(ctx)
+	statsExactPinned := st.StorageHygieneCacheStats()
+	m2ExactSupersededBuf.Reset()
+	if err := st.RepoChunks.CloseVectorIndexPreparedSearchCache(); err != nil {
+		t.Fatalf("CloseVectorIndexPreparedSearchCache (exact pin): %v", err)
+	}
+	snapExactUnpinned := st.InspectStorageHygiene(ctx)
+	statsExactUnpinned := st.StorageHygieneCacheStats()
+	if statsExactUnpinned.FullScans != statsExactPinned.FullScans+1 || snapExactUnpinned.ReclaimableColumnSegments == 0 {
+		t.Fatalf("expected exact-mode superseded PreparedSearchCache pin not to memoize: pinned=(%+v, %+v) unpinned=(%+v, %+v)",
+			snapExactPinned, statsExactPinned, snapExactUnpinned, statsExactUnpinned)
+	}
+	if err := st.ColumnAssetGC(ctx, st.RepoChunks); err != nil {
+		t.Fatalf("ColumnAssetGC after exact unpin: %v", err)
+	}
+	if cleanAfterExact := st.InspectStorageHygiene(ctx); cleanAfterExact.ReclaimableColumnSegments != 0 {
+		t.Fatalf("expected 0 reclaimable segments after exact ColumnAssetGC, got %+v", cleanAfterExact)
+	}
+
+	// Steady-state production path: a warm PreparedSearchCache pointing ONLY to
+	// the current ActiveManifest generation MUST memoize and serve O(1) cache hits
+	// (0 WalkDir scans, 0 ColumnAssetGC dry-runs on hit) in BOTH quantized rerank
+	// mode (WarmupVectorIndex, holding a current-commit DB snapshot pin +
+	// HasHiddenPinnedDebt) AND exact HNSW pack mode (QueryMode: "").
+	st.InvalidateStorageHygieneCache()
+	if err := st.WarmupVectorIndex(ctx); err != nil {
+		t.Fatalf("WarmupVectorIndex: %v", err)
+	}
+	snapWarmQuant1 := st.InspectStorageHygiene(ctx)
+	if !snapWarmQuant1.TypedStorageDebt[store.ColRepoChunks].HasHiddenPinnedDebt {
+		t.Fatalf("expected WarmupVectorIndex to keep PreparedSearchCache pinned (HasHiddenPinnedDebt=true), got %+v",
+			snapWarmQuant1.TypedStorageDebt[store.ColRepoChunks])
+	}
+	statsWarmQuant1 := st.StorageHygieneCacheStats()
+	snapWarmQuant2 := st.InspectStorageHygiene(ctx)
+	snapWarmQuant3 := st.InspectStorageHygiene(ctx)
+	statsWarmQuant3 := st.StorageHygieneCacheStats()
+	if statsWarmQuant3.Hits != statsWarmQuant1.Hits+2 ||
+		statsWarmQuant3.FullScans != statsWarmQuant1.FullScans ||
+		statsWarmQuant3.ColumnAssetGCDryRun != statsWarmQuant1.ColumnAssetGCDryRun ||
+		snapWarmQuant2.TotalBytes != snapWarmQuant1.TotalBytes ||
+		snapWarmQuant3.TotalBytes != snapWarmQuant1.TotalBytes {
+		t.Fatalf("expected O(1) cache hits on idle warm quantized PreparedSearchCache: first=%+v third=%+v",
+			statsWarmQuant1, statsWarmQuant3)
+	}
+
+	if err := st.RepoChunks.CloseVectorIndexPreparedSearchCache(); err != nil {
+		t.Fatalf("CloseVectorIndexPreparedSearchCache before exact warm test: %v", err)
+	}
+	st.InvalidateStorageHygieneCache()
+	var m2WarmExactBuf collections.VectorIndexSearchBuffer
+	if res, err := st.RepoChunks.SearchVectorIndexWithBuffer(collections.VectorIndexSearchOptions{
+		IndexName: store.VectorIndexName,
+		Query:     m2QueryVecs[0],
+		TopK:      5,
+		EfSearch:  32,
+	}, &m2WarmExactBuf); err != nil || len(res.Results) == 0 {
+		t.Fatalf("SearchVectorIndexWithBuffer(exact steady-state): results=%d err=%v", len(res.Results), err)
+	}
+	defer m2WarmExactBuf.Reset()
+	snapWarmExact1 := st.InspectStorageHygiene(ctx)
+	if !snapWarmExact1.TypedStorageDebt[store.ColRepoChunks].HasHiddenPinnedDebt {
+		t.Fatalf("expected exact SearchVectorIndexWithBuffer to keep PreparedSearchCache pinned (HasHiddenPinnedDebt=true), got %+v",
+			snapWarmExact1.TypedStorageDebt[store.ColRepoChunks])
+	}
+	statsWarmExact1 := st.StorageHygieneCacheStats()
+	_ = st.InspectStorageHygiene(ctx)
+	_ = st.InspectStorageHygiene(ctx)
+	statsWarmExact3 := st.StorageHygieneCacheStats()
+	if statsWarmExact3.Hits != statsWarmExact1.Hits+2 ||
+		statsWarmExact3.FullScans != statsWarmExact1.FullScans ||
+		statsWarmExact3.ColumnAssetGCDryRun != statsWarmExact1.ColumnAssetGCDryRun {
+		t.Fatalf("expected O(1) cache hits on idle warm exact PreparedSearchCache: first=%+v third=%+v",
+			statsWarmExact1, statsWarmExact3)
+	}
+
+	// 7c. File write inside column_assets/repo_chunks/column-assets/quarantine
+	// must invalidate memoized snapshot and update ColumnAssetsBytes/TotalBytes.
+	quarDir := filepath.Join(snapCleaned.DBDir, "column_assets", store.ColRepoChunks, "column-assets", "quarantine")
+	if err := os.MkdirAll(quarDir, 0o755); err != nil {
+		t.Fatalf("mkdir quarantine dir: %v", err)
+	}
+	beforeQuar := st.InspectStorageHygiene(ctx)
+	_ = st.InspectStorageHygiene(ctx) // confirm idle cache hit with existing empty quarantine dir
+	statsBeforeQuar := st.StorageHygieneCacheStats()
+	quarFile := filepath.Join(quarDir, "quarantined-m2.dat")
+	if err := os.WriteFile(quarFile, make([]byte, 4096), 0o600); err != nil {
+		t.Fatalf("write quarantine file: %v", err)
+	}
+	quarBump := time.Now().Add(4 * time.Second)
+	if err := os.Chtimes(quarDir, quarBump, quarBump); err != nil {
+		t.Fatalf("chtimes quarantine dir: %v", err)
+	}
+	withQuar := st.InspectStorageHygiene(ctx)
+	statsWithQuar := st.StorageHygieneCacheStats()
+	if statsWithQuar.FullScans != statsBeforeQuar.FullScans+1 ||
+		withQuar.ColumnAssetsBytes < beforeQuar.ColumnAssetsBytes+4096 ||
+		withQuar.TotalBytes < beforeQuar.TotalBytes+4096 {
+		t.Fatalf("expected quarantine dir file write to invalidate memo (+4096B): before=(total=%d col=%d %+v) after=(total=%d col=%d %+v)",
+			beforeQuar.TotalBytes, beforeQuar.ColumnAssetsBytes, statsBeforeQuar,
+			withQuar.TotalBytes, withQuar.ColumnAssetsBytes, statsWithQuar)
+	}
+	if err := os.Remove(quarFile); err != nil {
+		t.Fatalf("remove quarantine file: %v", err)
+	}
+	quarBump2 := quarBump.Add(2 * time.Second)
+	if err := os.Chtimes(quarDir, quarBump2, quarBump2); err != nil {
+		t.Fatalf("chtimes quarantine dir after remove: %v", err)
+	}
+	afterQuarRemove := st.InspectStorageHygiene(ctx)
+	statsAfterQuarRemove := st.StorageHygieneCacheStats()
+	_ = st.InspectStorageHygiene(ctx)
+	if got := st.StorageHygieneCacheStats(); got.Hits != statsAfterQuarRemove.Hits+1 || afterQuarRemove.ColumnAssetsBytes != beforeQuar.ColumnAssetsBytes {
+		t.Fatalf("expected clean re-memoization after quarantine file removal: beforeCol=%d afterCol=%d stats=%+v",
+			beforeQuar.ColumnAssetsBytes, afterQuarRemove.ColumnAssetsBytes, got)
+	}
+}
