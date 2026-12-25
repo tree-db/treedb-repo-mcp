@@ -45,13 +45,11 @@ func TestTraceStore_OwnerLockBlocksCompetingOpenAndPreservesMarkers(t *testing.T
 		}
 	}()
 
-	// Seed synthetic clean-close markers while ts1 owns the directory to verify
-	// a competing opener fails before touching either marker.
+	// Seed synthetic clean-close marker while ts1 owns the directory to verify
+	// a competing opener fails before touching it.
 	const sentinel = "sentinel-owner-lock\n"
-	for _, file := range []string{cleanCloseFile, summariesCleanCloseFile} {
-		if err := os.WriteFile(filepath.Join(dir, file), []byte(sentinel), 0o600); err != nil {
-			t.Fatalf("write sentinel %s: %v", file, err)
-		}
+	if err := os.WriteFile(filepath.Join(dir, summariesCleanCloseFile), []byte(sentinel), 0o600); err != nil {
+		t.Fatalf("write sentinel %s: %v", summariesCleanCloseFile, err)
 	}
 
 	competing, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})
@@ -63,14 +61,12 @@ func TestTraceStore_OwnerLockBlocksCompetingOpenAndPreservesMarkers(t *testing.T
 		t.Fatalf("expected errTraceStoreLocked, got: %v", err)
 	}
 
-	for _, file := range []string{cleanCloseFile, summariesCleanCloseFile} {
-		got, err := os.ReadFile(filepath.Join(dir, file))
-		if err != nil {
-			t.Fatalf("expected sentinel %s to remain intact, read err=%v", file, err)
-		}
-		if string(got) != sentinel {
-			t.Fatalf("expected sentinel %s=%q, got %q", file, sentinel, string(got))
-		}
+	got, err := os.ReadFile(filepath.Join(dir, summariesCleanCloseFile))
+	if err != nil {
+		t.Fatalf("expected sentinel %s to remain intact, read err=%v", summariesCleanCloseFile, err)
+	}
+	if string(got) != sentinel {
+		t.Fatalf("expected sentinel %s=%q, got %q", summariesCleanCloseFile, sentinel, string(got))
 	}
 
 	// Start summaries on ts1 before closing so Windows (where OpenTraceStore #2
@@ -92,14 +88,12 @@ func TestTraceStore_OwnerLockBlocksCompetingOpenAndPreservesMarkers(t *testing.T
 	if err != nil {
 		t.Fatalf("indexState: %v", err)
 	}
-	for _, file := range []string{cleanCloseFile, summariesCleanCloseFile} {
-		got, err := os.ReadFile(filepath.Join(dir, file))
-		if err != nil {
-			t.Fatalf("expected clean-close marker %s after Close #2, err=%v", file, err)
-		}
-		if string(got) != wantState {
-			t.Fatalf("expected %s=%q, got %q", file, wantState, string(got))
-		}
+	got, err = os.ReadFile(filepath.Join(dir, summariesCleanCloseFile))
+	if err != nil {
+		t.Fatalf("expected clean-close marker %s after Close #2, err=%v", summariesCleanCloseFile, err)
+	}
+	if string(got) != wantState {
+		t.Fatalf("expected %s=%q, got %q", summariesCleanCloseFile, wantState, string(got))
 	}
 
 	ts2, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})
@@ -181,12 +175,10 @@ func TestTraceStore_CloseHoldsOwnerLockThroughMarkerPublication(t *testing.T) {
 		t.Fatalf("expected errTraceStoreLocked from competing OpenTraceStore, got: %v", openErr)
 	}
 
-	// Markers must not exist yet because Close paused before publishing them.
-	for _, file := range []string{cleanCloseFile, summariesCleanCloseFile} {
-		if _, err := os.Stat(filepath.Join(dir, file)); !errors.Is(err, os.ErrNotExist) {
-			close(release)
-			t.Fatalf("expected %s not yet published while Close is paused, stat err=%v", file, err)
-		}
+	// Marker must not exist yet because Close paused before publishing it.
+	if _, err := os.Stat(filepath.Join(dir, summariesCleanCloseFile)); !errors.Is(err, os.ErrNotExist) {
+		close(release)
+		t.Fatalf("expected %s not yet published while Close is paused, stat err=%v", summariesCleanCloseFile, err)
 	}
 
 	close(release)
@@ -203,14 +195,12 @@ func TestTraceStore_CloseHoldsOwnerLockThroughMarkerPublication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("indexState: %v", err)
 	}
-	for _, file := range []string{cleanCloseFile, summariesCleanCloseFile} {
-		got, err := os.ReadFile(filepath.Join(dir, file))
-		if err != nil {
-			t.Fatalf("expected %s after Close returned, err=%v", file, err)
-		}
-		if string(got) != wantState {
-			t.Fatalf("expected %s=%q, got %q", file, wantState, string(got))
-		}
+	got, err := os.ReadFile(filepath.Join(dir, summariesCleanCloseFile))
+	if err != nil {
+		t.Fatalf("expected %s after Close returned, err=%v", summariesCleanCloseFile, err)
+	}
+	if string(got) != wantState {
+		t.Fatalf("expected %s=%q, got %q", summariesCleanCloseFile, wantState, string(got))
 	}
 
 	ts2, err := OpenTraceStore(dir, TraceStoreOptions{DisableColumnar: true})

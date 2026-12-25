@@ -2837,7 +2837,7 @@ func TestEnsureCollections_ReconcileColumnSidecarsOnlineUpgrade(t *testing.T) {
 			t.Fatalf("%s org/new got spans=%d estimated=%v, want 1/false", phase, gotNew.TotalSpans, gotNew.CostEstimated)
 		}
 
-		// Native columnar ComputeTimeseries parity (without calling StartTotals!).
+		// Native columnar ComputeTimeseries parity.
 		tsQ := TimeseriesQuery{RollupQuery: q, Step: "hour", GroupBy: "repo"}
 		wantTS, err := rowStore.ComputeTimeseries(ctx, tsQ)
 		if err != nil {
@@ -2865,5 +2865,82 @@ func TestEnsureCollections_ReconcileColumnSidecarsOnlineUpgrade(t *testing.T) {
 	onColumnarScanStats.Store(nil)
 	if compactStats.DocFallbackParts != 0 {
 		t.Fatalf("expected 0 DocFallbackParts after ColumnStoreCompact, got %d", compactStats.DocFallbackParts)
+	}
+}
+
+func TestComputeRollups_FutureSpansExcludedWhenUntilUnset(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	for _, tc := range []struct {
+		name            string
+		disableColumnar bool
+		query           RollupQuery
+	}{
+		{
+			name:            "row_scan_short_window",
+			disableColumnar: false,
+			query:           RollupQuery{Window: time.Hour},
+		},
+		{
+			name:            "row_scan_columnar_disabled",
+			disableColumnar: true,
+			query:           RollupQuery{Window: 7 * 24 * time.Hour},
+		},
+		{
+			name:            "columnar_long_window",
+			disableColumnar: false,
+			query:           RollupQuery{Window: 7 * 24 * time.Hour},
+		},
+		{
+			name:            "columnar_forced",
+			disableColumnar: false,
+			query:           RollupQuery{Window: time.Hour, ForceColumnar: true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{
+				DisableColumnar: tc.disableColumnar,
+			})
+			if err != nil {
+				t.Fatalf("OpenTraceStore: %v", err)
+			}
+			defer ts.Close()
+
+			if _, err := ts.WriteSpans(ctx, []SpanRecord{
+				{
+					TraceID: "tr-past", SpanID: "sp-past", OpName: "chat", Model: "gpt-5", Status: "ok",
+					StartNs: now.Add(-10 * time.Minute).UnixNano(), DurationMs: 25, InputTokens: 100,
+				},
+				{
+					TraceID: "tr-future", SpanID: "sp-future", OpName: "chat", Model: "gpt-5", Status: "ok",
+					StartNs: now.Add(10 * time.Minute).UnixNano(), DurationMs: 50, InputTokens: 200,
+				},
+			}); err != nil {
+				t.Fatalf("WriteSpans: %v", err)
+			}
+
+			// UntilNs == 0 defaults upper bound to now, excluding future-dated spans.
+			gotDefault, err := ts.ComputeRollups(ctx, tc.query)
+			if err != nil {
+				t.Fatalf("ComputeRollups(default until): %v", err)
+			}
+			if gotDefault.TotalSpans != 1 || gotDefault.TotalTraces != 1 || gotDefault.InputTokens != 100 {
+				t.Fatalf("default until got spans=%d traces=%d tokens=%d, want 1/1/100",
+					gotDefault.TotalSpans, gotDefault.TotalTraces, gotDefault.InputTokens)
+			}
+
+			// Explicit positive UntilNs includes the future-dated span.
+			qExplicit := tc.query
+			qExplicit.UntilNs = now.Add(20 * time.Minute).UnixNano()
+			gotExplicit, err := ts.ComputeRollups(ctx, qExplicit)
+			if err != nil {
+				t.Fatalf("ComputeRollups(explicit until): %v", err)
+			}
+			if gotExplicit.TotalSpans != 2 || gotExplicit.TotalTraces != 2 || gotExplicit.InputTokens != 300 {
+				t.Fatalf("explicit until got spans=%d traces=%d tokens=%d, want 2/2/300",
+					gotExplicit.TotalSpans, gotExplicit.TotalTraces, gotExplicit.InputTokens)
+			}
+		})
 	}
 }

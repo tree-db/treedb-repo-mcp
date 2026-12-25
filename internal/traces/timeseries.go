@@ -16,6 +16,12 @@ import (
 	"treedb.dev/collections"
 )
 
+const (
+	maxHourlySteps = 8 * 24
+	maxDailySteps  = 366
+	maxSeries      = 12
+)
+
 // TimeseriesQuery asks for totals per step. Its SessionID must be empty.
 type TimeseriesQuery struct {
 	RollupQuery
@@ -115,9 +121,9 @@ func (c *tsBucketCell) point(startNs int64) TimeseriesPoint {
 
 // ComputeTimeseries returns totals per UTC hour or day over the requested
 // window, executed natively on TreeDB typed_column_part columnar sidecars via
-// ScanProjectedColumnsParallel (without requiring StartTotals). It falls back
-// to row scanning only when columnar sidecars are disabled or when Stage 0
-// array-valued ACLGroups scoping is requested.
+// ScanProjectedColumnsParallel. It falls back to row scanning only when
+// columnar sidecars are disabled or when Stage 0 array-valued ACLGroups
+// scoping is requested.
 func (s *TraceStore) ComputeTimeseries(ctx context.Context, q TimeseriesQuery) (Timeseries, error) {
 	res := Timeseries{
 		Step:            q.Step,
@@ -157,9 +163,6 @@ func (s *TraceStore) ComputeTimeseries(ctx context.Context, q TimeseriesQuery) (
 
 	now := time.Now()
 	f := q.filter(now)
-	if q.AlignHour {
-		f.alignSince(q.RollupQuery)
-	}
 	if f.untilNs <= 0 {
 		f.untilNs = now.UnixNano()
 	}
@@ -168,12 +171,6 @@ func (s *TraceStore) ComputeTimeseries(ctx context.Context, q TimeseriesQuery) (
 	}
 	if f.untilNs-f.sinceNs > maxSteps*step {
 		return res, fmt.Errorf("%w: at most %d days with step=%s", ErrInvalidQuery, maxSteps*step/(24*hourNs), q.Step)
-	}
-
-	// Preserve explicit caller-capped legacy hourly-totals truncation behavior
-	// while totals_test.go remains active until B6 retires trace_totals.
-	if q.MaxScanSpans > 0 && !q.ForceColumnar && s.totals.inUse.Load() && !s.engineScoped(ctx, f.scope) && len(f.agentSessions) == 0 {
-		return s.computeTimeseriesViaTotals(ctx, q, f, step)
 	}
 
 	columnarEligible := s.columnarEnabled && (f.scope == nil || len(f.scope.aclGroups) == 0)

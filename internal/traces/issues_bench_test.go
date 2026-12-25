@@ -3,6 +3,7 @@ package traces
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -11,6 +12,23 @@ import (
 	"testing"
 	"time"
 )
+
+// reportQuantiles times fn b.N times and reports the median and p95.
+func reportQuantiles(b *testing.B, fn func()) {
+	times := make([]time.Duration, 0, b.N)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		start := time.Now()
+		fn()
+		times = append(times, time.Since(start))
+	}
+	b.StopTimer()
+	slices.Sort(times)
+	for name, p := range map[string]float64{"p50_ms": 0.50, "p95_ms": 0.95} {
+		at := times[int(math.Ceil(p*float64(len(times))))-1]
+		b.ReportMetric(float64(at)/float64(time.Millisecond), name)
+	}
+}
 
 // issueBenchSpans makes traces of 10 spans over 30 days, from 240 agents in 15 repos
 // with 6 clients, 8 models, 4 tenants and 8 access groups. One span in 20 is an

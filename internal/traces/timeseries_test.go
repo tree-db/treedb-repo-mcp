@@ -191,7 +191,7 @@ func TestComputeTimeseries_NativeColumnarParity(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 
-	// Open BOTH stores WITHOUT calling StartTotals()!
+	// Open both row-scan and native columnar stores.
 	rowStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "row-ts"), TraceStoreOptions{
 		DisableColumnar: true,
 		EnableEngineRLS: true,
@@ -209,10 +209,6 @@ func TestComputeTimeseries_NativeColumnarParity(t *testing.T) {
 		t.Fatalf("OpenTraceStore col: %v", err)
 	}
 	defer colStore.Close()
-
-	if colStore.totals.inUse.Load() {
-		t.Fatalf("expected StartTotals() NOT called (totals.inUse == false)")
-	}
 
 	// Write 4 separate batches across 6 days so multiple columnar parts exist
 	// for zone pruning (start_ns, tenant_id, session_id IN, PreFilter).
@@ -284,7 +280,7 @@ func TestComputeTimeseries_NativeColumnarParity(t *testing.T) {
 	sinceNs := base.Add(-7 * 24 * time.Hour).UnixNano()
 	untilNs := base.Add(time.Hour).UnixNano()
 
-	// 1. Full matrix of step x group_by x top_by without StartTotals().
+	// 1. Full matrix of step x group_by x top_by.
 	for _, step := range []string{"hour", "day"} {
 		for _, groupBy := range []string{"", "client", "model", "repo", "agent"} {
 			for _, topBy := range []string{"", "spans", "cost"} {
@@ -537,4 +533,24 @@ func mustComputeTimeseries(t *testing.T, ts *TraceStore, ctx context.Context, q 
 		t.Fatalf("ComputeTimeseries: %v", err)
 	}
 	return got
+}
+
+func addPoints(series Timeseries) (sum TraceRollups, maxTraces int) {
+	for _, s := range series.Series {
+		for _, p := range s.Points {
+			sum.TotalSpans += int(p.Spans)
+			sum.ErrorSpans += int(p.ErrorSpans)
+			sum.InputTokens += p.InputTokens
+			sum.OutputTokens += p.OutputTokens
+			sum.ReasoningTokens += p.ReasoningTokens
+			sum.CacheReadTokens += p.CacheReadTokens
+			sum.CacheCreateTokens += p.CacheCreateTokens
+			sum.CostUSD += p.CostUSD
+			sum.CostEstimated = sum.CostEstimated || p.CostEstimated
+			sum.LatencySamples += int(p.LatencySamples)
+			maxTraces = max(maxTraces, p.Traces)
+		}
+	}
+	sum.setCacheHitPct()
+	return sum, maxTraces
 }

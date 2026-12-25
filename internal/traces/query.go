@@ -33,7 +33,17 @@ const (
 	DefaultAdaptiveColumnarMinWindow = 24 * time.Hour
 	// maxTopErrorGroups caps the number of error groups returned by ComputeRollups.
 	maxTopErrorGroups = 10
+	hourNs            = int64(time.Hour)
 )
+
+// ErrInvalidQuery is wrapped by errors about the parameters of a query.
+var ErrInvalidQuery = errors.New("traces: invalid query")
+
+func isErrorSpan(rec *SpanRecord) bool {
+	return strings.EqualFold(rec.Status, "error") || rec.ErrorType != ""
+}
+
+func formatNs(ns int64) string { return time.Unix(0, ns).UTC().Format(time.RFC3339Nano) }
 
 // SecurityContext defines optional Stage 0 row-level security (RLS) filtering
 // and payload redaction rules enforced at the TraceStore query boundary.
@@ -258,7 +268,6 @@ type TraceTree struct {
 // RollupQuery configures trace/span KPI aggregations.
 type RollupQuery struct {
 	Window        time.Duration // default 24h when SinceNs == 0
-	AlignHour     bool          // start Window on a full UTC hour when hourly totals are used
 	SinceNs       int64         // optional explicit inclusive lower bound
 	UntilNs       int64         // optional explicit inclusive upper bound
 	Repo          string
@@ -267,9 +276,9 @@ type RollupQuery struct {
 	AgentID       string
 	AgentSessions []string // see ListTracesQuery
 	SessionID     string
-	MaxScanSpans  int // default 20,000; with hourly totals, the limit on spans read next to them
+	MaxScanSpans  int // default 20,000 for row_scan; explicit >0 cap also bounds columnar scans
 	Scope         *SecurityContext
-	ForceColumnar bool // force typed_column_part columnar scan even for windows <= DefaultAdaptiveColumnarMinWindow; never uses hourly totals
+	ForceColumnar bool // force typed_column_part columnar scan even for windows <= DefaultAdaptiveColumnarMinWindow
 }
 
 // ErrorGroup summarizes recurring span errors in a rollup window. Spans group by
@@ -401,14 +410,6 @@ func (res *ListTracesResult) setOlder(q *ListTracesQuery, gapNs int64, gapAfter 
 	}
 	if next > 0 && next >= q.SinceNs {
 		res.OlderUntil, res.OlderAfter = searchCursor(next), after
-	}
-}
-
-// alignSince starts a preset window on a full UTC hour, so that its first hour
-// can be answered from a block.
-func (f *spanScanFilter) alignSince(q RollupQuery) {
-	if alignPresetWindows && q.AlignHour && q.SinceNs == 0 {
-		f.sinceNs -= f.sinceNs % hourNs
 	}
 }
 

@@ -94,10 +94,6 @@ var errColumnarCapExceeded = errors.New("traces: explicit columnar scan cap exce
 //     with q.ForceColumnar=true execute through gomap's native
 //     ScanProjectedColumnsParallel path when typed_column_part sidecars are
 //     active and Scope does not require array-valued ACLGroups matching.
-//
-// After StartTotals, the hourly blocks answer first. The paths above are then
-// used only for ForceColumnar, a session filter, a tenant that the engine has to
-// enforce, and when the newest hour alone exceeds the scan limit.
 func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRollups, error) {
 	res := TraceRollups{TopErrors: []ErrorGroup{}}
 	if s == nil {
@@ -112,34 +108,35 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 
 	now := time.Now().UTC()
 	f := q.filter(now)
-	var hourly *TraceRollups
-	if s.totals.inUse.Load() && !q.ForceColumnar && f.sessionID == "" && len(f.agentSessions) == 0 && f.sinceNs > 0 && !s.engineScoped(ctx, f.scope) {
-		f.alignSince(q)
-		if f.untilNs <= 0 {
-			f.untilNs = now.UnixNano() // like ComputeTimeseries
-		}
-		if totals, ok, err := s.computeRollupsHourly(ctx, f, now); err != nil {
-			return res, err
-		} else if ok {
-			totals.setCovered(f, now)
-			if indexed := f.repo != "" || f.model != "" || f.agentID != "" || f.toolName != ""; totals.Complete || !indexed {
-				return totals, nil
-			}
-			hourly = &totals
-		}
+	if f.untilNs <= 0 {
+		f.untilNs = now.UnixNano()
 	}
-
-	// While blocks are missing, spans of others can use up the limit above. The
-	// index of a filter may still find every match.
 	res, err := s.computeRollupsScan(ctx, q, f, now.UnixNano())
 	if err != nil {
 		return res, err
 	}
 	res.setCovered(f, now)
-	if hourly != nil && !res.Complete {
-		return *hourly, nil
-	}
 	return res, nil
+}
+
+func (r *TraceRollups) setCacheHitPct() {
+	if denom := r.InputTokens + r.CacheReadTokens + r.CacheCreateTokens; denom > 0 {
+		r.CacheHitPct = math.Round(float64(r.CacheReadTokens)*100.0/float64(denom)*10) / 10
+	}
+}
+
+// setCovered describes the period that the rollup covers. When spans were left
+// out, it starts at the oldest one that was counted.
+func (r *TraceRollups) setCovered(f spanScanFilter, now time.Time) {
+	from := f.sinceNs
+	if r.Truncated {
+		from = r.oldestNs
+	}
+	if from > 0 {
+		r.CoveredFrom = formatNs(from)
+	}
+	r.CoveredTo = formatNs(cmp.Or(max(f.untilNs, 0), now.UnixNano()))
+	r.Complete = !r.Truncated
 }
 
 // computeRollupsScan answers from the spans, at most f.maxScanSpans of them.

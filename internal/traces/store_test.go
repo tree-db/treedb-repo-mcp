@@ -14,6 +14,10 @@ import (
 	"testing"
 	"time"
 
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
@@ -1323,5 +1327,189 @@ func TestTraceStore_InspectStorageHygiene_MetadataOnlyOnLargeDB(t *testing.T) {
 	}
 	if !largeSnap.CompactPlanMetadataFastPath {
 		t.Fatalf("expected large traces-db (>= 64 MiB) to use MetadataFastPath, got %+v", largeSnap)
+	}
+}
+
+func TestOpenTraceStore_DropsLegacyTraceTotals(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	for _, tc := range []struct {
+		name            string
+		disableColumnar bool
+		profile         treedb.Profile
+	}{
+		{name: "durable", disableColumnar: false, profile: treedb.ProfileCommandWALDurable},
+		{name: "no_wal_fast", disableColumnar: true, profile: treedb.ProfileNoWALFast},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "traces-db")
+			opts := traces.TraceStoreOptions{DisableColumnar: tc.disableColumnar}
+
+			ts, err := traces.OpenTraceStore(dir, opts)
+			if err != nil {
+				t.Fatalf("OpenTraceStore initial: %v", err)
+			}
+			seed := []traces.SpanRecord{
+				{
+					TraceID: "tr-legacy-1", SpanID: "sp-1", Repo: "org/repo", Client: "codex",
+					Model: "gpt-5", OpName: "chat", Status: "ok",
+					StartNs: now.Add(-2 * time.Hour).UnixNano(), DurationMs: 40,
+					InputTokens: 100, OutputTokens: 25, CostUSD: 0.05,
+				},
+				{
+					TraceID: "tr-legacy-1", SpanID: "sp-2", Repo: "org/repo", Client: "codex",
+					Model: "gpt-5", OpName: "chat", Status: "error", ErrorType: "timeout", ErrorMessage: "upstream timeout",
+					StartNs: now.Add(-time.Hour).UnixNano(), DurationMs: 120,
+					InputTokens: 200, OutputTokens: 10, CostUSD: 0.02,
+				},
+				{
+					TraceID: "tr-legacy-2", SpanID: "sp-3", Repo: "org/repo", Client: "claude",
+					Model: "claude-sonnet-4-6", OpName: "chat", Status: "ok",
+					StartNs: now.Add(-10 * time.Minute).UnixNano(), DurationMs: 80,
+					InputTokens: 300, OutputTokens: 50, CostUSD: 0.08,
+				},
+			}
+			if _, err := ts.WriteSpans(ctx, seed); err != nil {
+				t.Fatalf("WriteSpans: %v", err)
+			}
+			if err := ts.SyncDurable(); err != nil {
+				t.Fatalf("SyncDurable: %v", err)
+			}
+			if err := ts.Close(); err != nil {
+				t.Fatalf("Close initial: %v", err)
+			}
+
+			// Inject a legacy "trace_totals" collection and ".totals_clean_v1" marker
+			// as an older daemon version would have left on disk.
+			dbDir := filepath.Join(dir, "db")
+			tdbOpts := treedb.OptionsForSemantic(tc.profile, dbDir)
+			tdbOpts.IndexOuterLeavesInValueLog = true
+			tdbOpts.ValueLog.PointerThreshold = 512
+			backend, closeDB, err := treedb.OpenBackendWithCachedLeafLog(tdbOpts)
+			if err != nil {
+				t.Fatalf("OpenBackendWithCachedLeafLog seed legacy: %v", err)
+			}
+			mgr := collections.NewCollectionManager(backend)
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    "trace_totals",
+				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+			}); err != nil {
+				_ = mgr.Close()
+				_ = closeDB()
+				t.Fatalf("CreateCollection(trace_totals): %v", err)
+			}
+			legacyCol, err := mgr.OpenCollection("trace_totals")
+			if err != nil {
+				_ = mgr.Close()
+				_ = closeDB()
+				t.Fatalf("OpenCollection(trace_totals): %v", err)
+			}
+			if _, err := doccodec.InsertBatchJSON(
+				legacyCol,
+				[][]byte{[]byte("m:0000499000"), []byte("h:0000499000")},
+				[][]byte{[]byte(`{"v":2,"hour":499000,"until":1796403600000000000}`), []byte(`{"v":2,"hour":499000,"until":1796403600000000000,"spans":1,"data":""}`)},
+			); err != nil {
+				_ = mgr.Close()
+				_ = closeDB()
+				t.Fatalf("InsertBatchJSON legacy trace_totals: %v", err)
+			}
+			if err := mgr.FlushAll(); err != nil {
+				_ = mgr.Close()
+				_ = closeDB()
+				t.Fatalf("FlushAll legacy trace_totals: %v", err)
+			}
+			if err := backend.Checkpoint(); err != nil {
+				_ = mgr.Close()
+				_ = closeDB()
+				t.Fatalf("Checkpoint legacy trace_totals: %v", err)
+			}
+			if err := mgr.Close(); err != nil {
+				_ = closeDB()
+				t.Fatalf("mgr.Close legacy: %v", err)
+			}
+			if err := closeDB(); err != nil {
+				t.Fatalf("closeDB legacy: %v", err)
+			}
+
+			legacyMarker := filepath.Join(dir, ".totals_clean_v1")
+			if err := os.WriteFile(legacyMarker, []byte("legacy-marker\n"), 0o600); err != nil {
+				t.Fatalf("WriteFile legacy marker: %v", err)
+			}
+
+			// Reopen TraceStore: must drop legacy "trace_totals" and delete ".totals_clean_v1".
+			ts, err = traces.OpenTraceStore(dir, opts)
+			if err != nil {
+				t.Fatalf("OpenTraceStore upgrade: %v", err)
+			}
+			if _, err := os.Stat(legacyMarker); !errors.Is(err, os.ErrNotExist) {
+				_ = ts.Close()
+				t.Fatalf("expected %s to be removed on OpenTraceStore, stat err=%v", legacyMarker, err)
+			}
+
+			// Existing spans, rollups, and timeseries must remain completely intact.
+			for _, sp := range seed {
+				got, ok, err := ts.GetSpan(ctx, sp.TraceID, sp.SpanID)
+				if err != nil || !ok || got.InputTokens != sp.InputTokens {
+					_ = ts.Close()
+					t.Fatalf("GetSpan(%s/%s): ok=%v got=%+v err=%v", sp.TraceID, sp.SpanID, ok, got, err)
+				}
+			}
+			roll, err := ts.ComputeRollups(ctx, traces.RollupQuery{Window: 7 * 24 * time.Hour})
+			if err != nil {
+				_ = ts.Close()
+				t.Fatalf("ComputeRollups after upgrade: %v", err)
+			}
+			if !roll.Complete || roll.TotalSpans != 3 || roll.TotalTraces != 2 || roll.ErrorSpans != 1 || roll.InputTokens != 600 {
+				_ = ts.Close()
+				t.Fatalf("ComputeRollups mismatch after upgrade: %+v", roll)
+			}
+			series, err := ts.ComputeTimeseries(ctx, traces.TimeseriesQuery{
+				RollupQuery: traces.RollupQuery{Window: 24 * time.Hour},
+				Step:        "hour",
+			})
+			if err != nil {
+				_ = ts.Close()
+				t.Fatalf("ComputeTimeseries after upgrade: %v", err)
+			}
+			var tsSpans int64
+			for _, s := range series.Series {
+				for _, pt := range s.Points {
+					tsSpans += pt.Spans
+				}
+			}
+			if !series.Complete || tsSpans != 3 {
+				_ = ts.Close()
+				t.Fatalf("ComputeTimeseries mismatch after upgrade: complete=%v spans=%d", series.Complete, tsSpans)
+			}
+			if err := ts.Close(); err != nil {
+				t.Fatalf("Close after upgrade: %v", err)
+			}
+
+			// Confirm the legacy "trace_totals" collection is absent from the catalog.
+			backend, closeDB, err = treedb.OpenBackendWithCachedLeafLog(tdbOpts)
+			if err != nil {
+				t.Fatalf("OpenBackendWithCachedLeafLog verify: %v", err)
+			}
+			mgr = collections.NewCollectionManager(backend)
+			dropped, err := mgr.DropCollection("trace_totals")
+			_ = mgr.Close()
+			_ = closeDB()
+			if err != nil {
+				t.Fatalf("DropCollection(trace_totals) verify: %v", err)
+			}
+			if dropped {
+				t.Fatalf("expected legacy trace_totals collection to have already been dropped during OpenTraceStore")
+			}
+
+			// Idempotent reopen when neither legacy artifact exists.
+			ts2, err := traces.OpenTraceStore(dir, opts)
+			if err != nil {
+				t.Fatalf("OpenTraceStore idempotent reopen: %v", err)
+			}
+			if err := ts2.Close(); err != nil {
+				t.Fatalf("Close idempotent reopen: %v", err)
+			}
+		})
 	}
 }
