@@ -260,13 +260,16 @@ func TestStore_RebuildVectorIndexesContext_ConcurrentAutoCompactionAndMaintain(t
 			default:
 			}
 			if _, err := st.Maintain(ctx, false, true); err != nil {
-				// Column store compaction and asset rewrite release domain.mutationMu
-				// across prepare/copy phases (tree-db/treedb#1249), so continuous
-				// foreground writes + CompactVectorIndex can legitimately exhaust
-				// Maintain's bounded optimistic retry budget with ErrConcurrentMutation.
-				// Any other error must still fail the test, and the final Maintain +
-				// InspectStorageHygiene pass below verifies clean convergence.
-				if errors.Is(err, collections.ErrConcurrentMutation) {
+				// Column store compaction, vector rebuild, and asset GC release
+				// locks across prepare/copy/plan phases (tree-db/treedb#1249), so
+				// continuous foreground writes + CompactVectorIndex can legitimately
+				// exhaust Maintain's bounded optimistic retry budget with a retryable
+				// concurrent-mutation / manifest-progress or column-asset GC stale-plan
+				// error. Any non-retryable error (I/O, closed, ambiguous, incomplete
+				// reachability, or unexpected failure) must still fail the test, and
+				// the final Maintain + InspectStorageHygiene pass below verifies clean
+				// convergence after concurrent writers stop.
+				if isRetryableVectorIndexRebuildError(err) || isRetryableColumnAssetGCError(err) {
 					continue
 				}
 				select {
