@@ -160,6 +160,7 @@ type Manager struct {
 	maxRetryTimers               int                                        // optional override for tests
 	retryRefillAfterScheduleHook func(unscheduled int)                      // optional interleaving hook for tests
 	retryTimerBeforeFireHook     func(recID string)                         // optional interleaving hook for tests
+	onSubmitHook                 func(recID string)                         // optional submission observer hook for tests
 	retryListFailedFn            func(ListFilter) ([]ReviewRecord, error)   // optional store scan hook for tests
 
 	queue  chan PRCandidate
@@ -1325,6 +1326,9 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 		return SubmitInvalid, ""
 	}
 	recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
+	if m.onSubmitHook != nil {
+		m.onSubmitHook(recID)
+	}
 	effMode := strings.ToLower(strings.TrimSpace(displayMode))
 	if effMode == "" {
 		effMode = strings.ToLower(strings.TrimSpace(cand.Mode))

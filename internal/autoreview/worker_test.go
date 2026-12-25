@@ -2863,7 +2863,13 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 		releaseCand1Timer := make(chan struct{})
 		var reachedOnce sync.Once
 		var releaseOnce sync.Once
+		var rec1SubmitCalls atomic.Int32
 		unblockCand1Timer := func() { releaseOnce.Do(func() { close(releaseCand1Timer) }) }
+		mgr.onSubmitHook = func(recID string) {
+			if recID == rec1ID {
+				rec1SubmitCalls.Add(1)
+			}
+		}
 		mgr.retryTimerBeforeFireHook = func(recID string) {
 			if recID == rec1ID {
 				reachedOnce.Do(func() { close(cand1TimerReached) })
@@ -2920,6 +2926,9 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 				t.Fatalf("timed out waiting for superseded cand1 retry timer to settle; armed=%v queued=%v inFlight=%d", stillArmed, queued, inFlight)
 			}
 			time.Sleep(5 * time.Millisecond)
+		}
+		if got := rec1SubmitCalls.Load(); got != 1 {
+			t.Fatalf("expected superseded record never to be re-enqueued (submit calls=1), got %d", got)
 		}
 		if got := pr1095Calls.Load(); got != 1 {
 			t.Fatalf("expected superseded record not to be retried (calls=1), got %d", got)
