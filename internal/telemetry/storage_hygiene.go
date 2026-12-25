@@ -898,23 +898,29 @@ func (c *ControlStore) InspectStorageHygiene(ctx context.Context) DBStorageHygie
 	if !c.closed && c.backend != nil && ctx.Err() == nil {
 		out.BackgroundCompaction = ParseBackgroundCompactionStats(c.backend.Stats())
 	}
-	if !c.closed && c.manager != nil && ctx.Err() == nil {
-		plan, err := c.manager.CompactStoragePlan(ctx, store.CompactStoragePlanOptionsForHygiene(usage.TotalBytes))
-		if err != nil {
-			out.Errors = append(out.Errors, "compact_storage_plan: "+err.Error())
-		} else {
-			out.HasCompactPlan = true
-			out.CompactPlanMetadataFastPath = plan.Storage.Audit.MetadataFastPath
-			out.LeafPackUnsupported = c.leafPackUnsupported.Load()
-			out.CompactDebt = plan.Storage.RemainingDebt
-			reclaimable := store.CompactStorageDebtBytes(plan.Storage.RemainingDebt)
-			if out.LeafPackUnsupported && plan.Storage.RemainingDebt.LeafPackBytes > 0 {
-				reclaimable -= plan.Storage.RemainingDebt.LeafPackBytes
-				if reclaimable < 0 {
-					reclaimable = 0
-				}
+	if !c.closed && c.manager != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if orphErr == nil {
+				out.Errors = append(out.Errors, ctxErr.Error())
 			}
-			out.CompactReclaimableBytes = reclaimable
+		} else {
+			plan, err := c.manager.CompactStoragePlan(ctx, store.CompactStoragePlanOptionsForHygiene(usage.TotalBytes))
+			if err != nil {
+				out.Errors = append(out.Errors, "compact_storage_plan: "+err.Error())
+			} else {
+				out.HasCompactPlan = true
+				out.CompactPlanMetadataFastPath = plan.Storage.Audit.MetadataFastPath
+				out.LeafPackUnsupported = c.leafPackUnsupported.Load()
+				out.CompactDebt = plan.Storage.RemainingDebt
+				reclaimable := store.CompactStorageDebtBytes(plan.Storage.RemainingDebt)
+				if out.LeafPackUnsupported && plan.Storage.RemainingDebt.LeafPackBytes > 0 {
+					reclaimable -= plan.Storage.RemainingDebt.LeafPackBytes
+					if reclaimable < 0 {
+						reclaimable = 0
+					}
+				}
+				out.CompactReclaimableBytes = reclaimable
+			}
 		}
 	}
 	c.mu.RUnlock()
@@ -1411,4 +1417,257 @@ func ApplyConsecutivePlanErrorWarnings(report *StorageHygieneReport, streaks map
 		}
 	}
 	report.WarningCount = len(report.Warnings)
+}
+
+const (
+	// DefaultStorageHygieneMinForceRefreshAge is the default minimum age of a
+	// cached StorageHygieneReport before a force-refresh (refresh=1) triggers a
+	// new fleet scan when the generation counter has not advanced.
+	DefaultStorageHygieneMinForceRefreshAge = 10 * time.Second
+	defaultCoalescedHygieneScanTimeout      = 15 * time.Second
+)
+
+// CoalescedHygieneResult holds the report produced by a singleflight hygiene
+// collection pass along with the TTL for which it should remain cached.
+type CoalescedHygieneResult struct {
+	Report *StorageHygieneReport
+	TTL    time.Duration
+	// SkipForceRefreshCooldown leaves the cached snapshot's computedAt unset so
+	// passive (ForceRefresh=false) callers still honor TTL/retryBackoff while
+	// explicit ForceRefresh=true callers can retry immediately without being
+	// locked out for MinForceRefreshAge after a timed-out scan.
+	SkipForceRefreshCooldown bool
+}
+
+// CoalescedHygieneRequest parameterizes a CoalescedHygieneRunner.Do call.
+type CoalescedHygieneRequest struct {
+	// ForceRefresh requests a fresh scan (refresh=1), subject to
+	// MinForceRefreshAge cooldown unless Generation has advanced past the
+	// cached snapshot's generation.
+	ForceRefresh bool
+	// Generation is the caller's current mutation generation (e.g. repo
+	// add/remove/compact counter). Advancing Generation immediately bypasses
+	// both normal TTL caching and MinForceRefreshAge cooldown.
+	Generation uint64
+	// CurrentGeneration optionally returns the latest live generation when a
+	// scan completes so a scan superseded mid-flight never overwrites the cache.
+	CurrentGeneration func() uint64
+	// ScanTimeout bounds the detached singleflight collection context. Defaults
+	// to 15s when <= 0.
+	ScanTimeout time.Duration
+	// MinForceRefreshAge suppresses repeated ForceRefresh scans when a cached
+	// snapshot for the same Generation is younger than this duration (and not
+	// yet past its TTL). Pass < 0 to explicitly disable cooldown (or 0 on a
+	// zero-value runner).
+	MinForceRefreshAge time.Duration
+	// OnStore is invoked under the runner's lock whenever a completed scan
+	// publishes a new cached snapshot (before waking concurrent waiters).
+	OnStore func(report *StorageHygieneReport, gen uint64, computedAt, expiresAt time.Time)
+}
+
+type coalescedHygieneEntry struct {
+	report     *StorageHygieneReport
+	gen        uint64
+	computedAt time.Time
+	expiresAt  time.Time
+}
+
+type coalescedHygieneFlight struct {
+	gen    uint64
+	done   chan struct{}
+	report *StorageHygieneReport
+}
+
+// CoalescedHygieneRunner deduplicates concurrent storage hygiene fleet scans
+// onto a single detached scan per generation and enforces a configurable
+// force-refresh cooldown (bypassed immediately whenever Generation advances).
+type CoalescedHygieneRunner struct {
+	mu                        sync.Mutex
+	entry                     *coalescedHygieneEntry
+	inflight                  map[uint64]*coalescedHygieneFlight
+	minValidGen               uint64
+	defaultMinForceRefreshAge time.Duration
+	nowFn                     func() time.Time
+}
+
+// NewCoalescedHygieneRunner returns a CoalescedHygieneRunner configured with
+// DefaultStorageHygieneMinForceRefreshAge (10s). A zero-value
+// CoalescedHygieneRunner is also valid and ready for use, but has
+// defaultMinForceRefreshAge == 0 (no default force-refresh cooldown unless
+// CoalescedHygieneRequest.MinForceRefreshAge > 0 is supplied per call).
+func NewCoalescedHygieneRunner() *CoalescedHygieneRunner {
+	return &CoalescedHygieneRunner{
+		defaultMinForceRefreshAge: DefaultStorageHygieneMinForceRefreshAge,
+	}
+}
+
+func (r *CoalescedHygieneRunner) now() time.Time {
+	if r != nil && r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
+func (r *CoalescedHygieneRunner) effectiveMinForceRefreshAge(reqAge time.Duration) time.Duration {
+	if reqAge < 0 {
+		return 0
+	}
+	if reqAge > 0 {
+		return reqAge
+	}
+	if r != nil && r.defaultMinForceRefreshAge > 0 {
+		return r.defaultMinForceRefreshAge
+	}
+	return 0
+}
+
+// Invalidate clears any cached snapshot on the runner. Prefer InvalidateBefore
+// when pairing with a monotonic generation counter so stale in-flight scans
+// cannot repopulate the cache after invalidation.
+func (r *CoalescedHygieneRunner) Invalidate() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.entry = nil
+	r.mu.Unlock()
+}
+
+// InvalidateBefore advances the minimum valid generation fence to at least
+// minValidGen, evicts any cached snapshot with gen < minValidGen, and invokes
+// onInvalidate while holding the runner mutex so external mirror caches can
+// atomically evict stale (< minValidGen) entries without racing OnStore.
+func (r *CoalescedHygieneRunner) InvalidateBefore(minValidGen uint64, onInvalidate func()) {
+	if r == nil {
+		if onInvalidate != nil {
+			onInvalidate()
+		}
+		return
+	}
+	r.mu.Lock()
+	if minValidGen > r.minValidGen {
+		r.minValidGen = minValidGen
+	}
+	if r.entry != nil && r.entry.gen < r.minValidGen {
+		r.entry = nil
+	}
+	if onInvalidate != nil {
+		onInvalidate()
+	}
+	r.mu.Unlock()
+}
+
+// Do returns a cached StorageHygieneReport when valid (including within
+// MinForceRefreshAge for ForceRefresh at the same Generation), or coalesces
+// concurrent callers for the same Generation onto a single detached collection
+// running under context.WithTimeout(context.Background(), ScanTimeout).
+//
+// If ctx is canceled while waiting, Do unblocks immediately and returns the
+// previous cached report (if any) alongside ctx.Err() without canceling the
+// shared in-flight scan for other waiters.
+func (r *CoalescedHygieneRunner) Do(
+	ctx context.Context,
+	req CoalescedHygieneRequest,
+	collect func(scanCtx context.Context) CoalescedHygieneResult,
+) (*StorageHygieneReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	r.mu.Lock()
+	now := r.now()
+	minAge := r.effectiveMinForceRefreshAge(req.MinForceRefreshAge)
+	if e := r.entry; e != nil && e.report != nil && e.gen >= r.minValidGen && e.gen == req.Generation && now.Before(e.expiresAt) {
+		if !req.ForceRefresh {
+			rep := e.report
+			r.mu.Unlock()
+			return rep, nil
+		}
+		if minAge > 0 && !e.computedAt.IsZero() && now.Sub(e.computedAt) < minAge {
+			rep := e.report
+			r.mu.Unlock()
+			return rep, nil
+		}
+	}
+
+	var prevReport *StorageHygieneReport
+	if r.entry != nil {
+		prevReport = r.entry.report
+	}
+	if err := ctx.Err(); err != nil {
+		r.mu.Unlock()
+		return prevReport, err
+	}
+
+	if r.inflight == nil {
+		r.inflight = make(map[uint64]*coalescedHygieneFlight)
+	}
+	flight, joined := r.inflight[req.Generation]
+	if !joined {
+		flight = &coalescedHygieneFlight{
+			gen:  req.Generation,
+			done: make(chan struct{}),
+		}
+		r.inflight[req.Generation] = flight
+
+		scanTimeout := req.ScanTimeout
+		if scanTimeout <= 0 {
+			scanTimeout = defaultCoalescedHygieneScanTimeout
+		}
+		gen := req.Generation
+		currentGenFn := req.CurrentGeneration
+		onStore := req.OnStore
+
+		go func() {
+			scanCtx, cancel := context.WithTimeout(context.Background(), scanTimeout)
+			defer cancel()
+
+			var res CoalescedHygieneResult
+			defer func() {
+				finishedAt := r.now()
+				r.mu.Lock()
+				if r.inflight[gen] == flight {
+					delete(r.inflight, gen)
+				}
+				liveGen := gen
+				if currentGenFn != nil {
+					liveGen = currentGenFn()
+				}
+				if res.Report != nil && gen >= r.minValidGen && liveGen == gen && (r.entry == nil || gen >= r.entry.gen) {
+					var expiresAt time.Time
+					if res.TTL > 0 {
+						expiresAt = finishedAt.Add(res.TTL)
+					}
+					var computedAt time.Time
+					if !res.SkipForceRefreshCooldown {
+						computedAt = finishedAt
+					}
+					r.entry = &coalescedHygieneEntry{
+						report:     res.Report,
+						gen:        gen,
+						computedAt: computedAt,
+						expiresAt:  expiresAt,
+					}
+					if onStore != nil {
+						onStore(res.Report, gen, computedAt, expiresAt)
+					}
+				}
+				flight.report = res.Report
+				close(flight.done)
+				r.mu.Unlock()
+			}()
+
+			if collect != nil {
+				res = collect(scanCtx)
+			}
+		}()
+	}
+	r.mu.Unlock()
+
+	select {
+	case <-flight.done:
+		return flight.report, nil
+	case <-ctx.Done():
+		return prevReport, ctx.Err()
+	}
 }

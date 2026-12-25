@@ -51,9 +51,10 @@ var fontSourceSansProSemibold []byte
 var fontSourceSansProBold []byte
 
 const (
-	defaultStorageHygieneCacheTTL     = 45 * time.Second
-	defaultStorageHygieneScanTimeout  = 15 * time.Second
-	defaultStorageHygieneRetryBackoff = 15 * time.Second
+	defaultStorageHygieneCacheTTL           = 45 * time.Second
+	defaultStorageHygieneScanTimeout        = 15 * time.Second
+	defaultStorageHygieneRetryBackoff       = 15 * time.Second
+	defaultStorageHygieneMinForceRefreshAge = telemetry.DefaultStorageHygieneMinForceRefreshAge
 )
 
 type hygieneScanTask struct {
@@ -63,8 +64,10 @@ type hygieneScanTask struct {
 }
 
 type storageHygieneCacheEntry struct {
-	report    *telemetry.StorageHygieneReport
-	expiresAt time.Time
+	report     *telemetry.StorageHygieneReport
+	gen        uint64
+	computedAt time.Time
+	expiresAt  time.Time
 }
 
 // Handler serves the embedded Owner Activity Dashboard (/dashboard) and JSON
@@ -78,15 +81,16 @@ type Handler struct {
 	traceStore      *traces.TraceStore
 	traceScopeFn    func(*http.Request) *traces.SecurityContext
 
-	hygieneRefreshMu       sync.Mutex
-	hygieneCache           atomic.Pointer[storageHygieneCacheEntry]
-	hygieneGen             atomic.Uint64
-	hygieneTTL             time.Duration
-	hygieneScanTimeout     time.Duration
-	hygieneRetryBackoff    time.Duration
-	hygieneRefreshCount    atomic.Int64 // observability & unit test counter
-	hygieneAsyncRefreshing atomic.Bool
-	hygieneTasksHook       func([]hygieneScanTask) []hygieneScanTask
+	hygieneRunner             telemetry.CoalescedHygieneRunner
+	hygieneCache              atomic.Pointer[storageHygieneCacheEntry]
+	hygieneGen                atomic.Uint64
+	hygieneTTL                time.Duration
+	hygieneScanTimeout        time.Duration
+	hygieneRetryBackoff       time.Duration
+	hygieneMinForceRefreshAge time.Duration
+	hygieneRefreshCount       atomic.Int64 // observability & unit test counter
+	hygieneAsyncRefreshing    atomic.Bool
+	hygieneTasksHook          func([]hygieneScanTask) []hygieneScanTask
 
 	slowHTTPThreshold    time.Duration
 	slowHTTPThresholdSet bool
@@ -197,10 +201,11 @@ func (w *slowHTTPStatusWriter) Unwrap() http.ResponseWriter {
 // New creates a dashboard HTTP handler backed by a multi-repo daemon.
 func New(md *daemon.MultiDaemon) *Handler {
 	return &Handler{
-		md:                  md,
-		hygieneTTL:          defaultStorageHygieneCacheTTL,
-		hygieneScanTimeout:  defaultStorageHygieneScanTimeout,
-		hygieneRetryBackoff: defaultStorageHygieneRetryBackoff,
+		md:                        md,
+		hygieneTTL:                defaultStorageHygieneCacheTTL,
+		hygieneScanTimeout:        defaultStorageHygieneScanTimeout,
+		hygieneRetryBackoff:       defaultStorageHygieneRetryBackoff,
+		hygieneMinForceRefreshAge: defaultStorageHygieneMinForceRefreshAge,
 	}
 }
 
@@ -208,11 +213,12 @@ func New(md *daemon.MultiDaemon) *Handler {
 // memory-serve instance (memory + coordination without mounted repos).
 func NewStandalone(memSvc *memory.Service, coordSvc *coord.Service) *Handler {
 	return &Handler{
-		standaloneMem:       memSvc,
-		standaloneCoord:     coordSvc,
-		hygieneTTL:          defaultStorageHygieneCacheTTL,
-		hygieneScanTimeout:  defaultStorageHygieneScanTimeout,
-		hygieneRetryBackoff: defaultStorageHygieneRetryBackoff,
+		standaloneMem:             memSvc,
+		standaloneCoord:           coordSvc,
+		hygieneTTL:                defaultStorageHygieneCacheTTL,
+		hygieneScanTimeout:        defaultStorageHygieneScanTimeout,
+		hygieneRetryBackoff:       defaultStorageHygieneRetryBackoff,
+		hygieneMinForceRefreshAge: defaultStorageHygieneMinForceRefreshAge,
 	}
 }
 
@@ -255,9 +261,33 @@ func (h *Handler) traceScopeForRequest(r *http.Request) *traces.SecurityContext 
 	return h.traceScopeFn(r)
 }
 
+func (h *Handler) currentStorageHygieneGen() uint64 {
+	if h == nil {
+		return 0
+	}
+	gen := h.hygieneGen.Load()
+	if h.md != nil {
+		gen += h.md.StatusCacheGeneration()
+	}
+	return gen
+}
+
 func (h *Handler) invalidateStorageHygieneCache() {
-	h.hygieneGen.Add(1)
-	h.hygieneCache.Store(nil)
+	newGen := h.hygieneGen.Add(1)
+	if h.md != nil {
+		newGen += h.md.StatusCacheGeneration()
+	}
+	h.hygieneRunner.InvalidateBefore(newGen, func() {
+		for {
+			cur := h.hygieneCache.Load()
+			if cur == nil || cur.gen >= newGen {
+				return
+			}
+			if h.hygieneCache.CompareAndSwap(cur, nil) {
+				return
+			}
+		}
+	})
 }
 
 func (h *Handler) attachWatchdogTelemetry(rep *telemetry.StorageHygieneReport) {
@@ -276,14 +306,21 @@ func (h *Handler) attachWatchdogTelemetry(rep *telemetry.StorageHygieneReport) {
 // while repos are actively indexing) and triggers at most one background
 // refresh goroutine whenever the cache is cold or expired.
 func (h *Handler) cachedStorageHygieneStaleWhileRevalidate() *telemetry.StorageHygieneReport {
+	curGen := h.currentStorageHygieneGen()
 	entry := h.hygieneCache.Load()
-	if entry != nil && time.Now().Before(entry.expiresAt) {
+	if entry != nil && entry.gen == curGen && time.Now().Before(entry.expiresAt) {
 		return entry.report
 	}
 	if h.hygieneAsyncRefreshing.CompareAndSwap(false, true) {
 		go func() {
 			defer h.hygieneAsyncRefreshing.Store(false)
-			_ = h.cachedStorageHygiene(context.Background(), false)
+			for attempt := 0; attempt < 2; attempt++ {
+				startGen := h.currentStorageHygieneGen()
+				_ = h.cachedStorageHygiene(context.Background(), false)
+				if h.currentStorageHygieneGen() == startGen {
+					return
+				}
+			}
 		}()
 	}
 	if entry != nil && entry.report != nil {
@@ -308,37 +345,64 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 		retryBackoff = defaultStorageHygieneRetryBackoff
 	}
 
+	curGen := h.currentStorageHygieneGen()
 	if !forceRefresh {
-		if entry := h.hygieneCache.Load(); entry != nil && time.Now().Before(entry.expiresAt) {
+		if entry := h.hygieneCache.Load(); entry != nil && entry.report != nil && entry.gen == curGen && time.Now().Before(entry.expiresAt) {
 			return entry.report
 		}
 	}
 
-	h.hygieneRefreshMu.Lock()
-	defer h.hygieneRefreshMu.Unlock()
+	minForceAge := h.hygieneMinForceRefreshAge
+	if minForceAge <= 0 {
+		minForceAge = -1
+	}
 
-	prev := h.hygieneCache.Load()
-	if !forceRefresh && prev != nil && time.Now().Before(prev.expiresAt) {
+	rep, err := h.hygieneRunner.Do(ctx, telemetry.CoalescedHygieneRequest{
+		ForceRefresh:       forceRefresh,
+		Generation:         curGen,
+		CurrentGeneration:  h.currentStorageHygieneGen,
+		ScanTimeout:        scanTimeout,
+		MinForceRefreshAge: minForceAge,
+		OnStore: func(report *telemetry.StorageHygieneReport, gen uint64, computedAt, expiresAt time.Time) {
+			next := &storageHygieneCacheEntry{
+				report:     report,
+				gen:        gen,
+				computedAt: computedAt,
+				expiresAt:  expiresAt,
+			}
+			for {
+				cur := h.hygieneCache.Load()
+				if cur != nil && cur.gen > gen {
+					return
+				}
+				if h.hygieneCache.CompareAndSwap(cur, next) {
+					return
+				}
+			}
+		},
+	}, func(scanCtx context.Context) telemetry.CoalescedHygieneResult {
+		return h.collectFleetStorageHygiene(scanCtx, scanTimeout, ttl, retryBackoff)
+	})
+	if err == nil && rep != nil {
+		return rep
+	}
+	if rep != nil {
+		return rep
+	}
+	if prev := h.hygieneCache.Load(); prev != nil && prev.report != nil {
 		return prev.report
 	}
+	empty := telemetry.AggregateStorageHygiene()
+	h.attachWatchdogTelemetry(empty)
+	return empty
+}
 
-	if ctx != nil && ctx.Err() != nil {
-		if prev != nil && prev.report != nil {
-			return prev.report
-		}
-		empty := telemetry.AggregateStorageHygiene()
-		h.attachWatchdogTelemetry(empty)
-		return empty
-	}
-
+func (h *Handler) collectFleetStorageHygiene(
+	scanCtx context.Context,
+	scanTimeout, ttl, retryBackoff time.Duration,
+) telemetry.CoalescedHygieneResult {
+	prev := h.hygieneCache.Load()
 	h.hygieneRefreshCount.Add(1)
-	scanGen := h.hygieneGen.Load()
-
-	// Use an independent bounded context for the shared cache refresh so one
-	// canceled HTTP request cannot populate the fleet cache with a partial scan,
-	// while every filesystem walk and repo iteration stops promptly on deadline.
-	scanCtx, cancel := context.WithTimeout(context.Background(), scanTimeout)
-	defer cancel()
 
 	var tasks []hygieneScanTask
 	if h.md != nil {
@@ -418,6 +482,7 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 	}
 
 	var resultsMu sync.Mutex
+	var perDBTimedOut atomic.Bool
 	dbs := make([]telemetry.DBStorageHygiene, len(tasks))
 	completed := make([]bool, len(tasks))
 	if len(tasks) > 0 {
@@ -451,6 +516,9 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 					}
 					dbCtx, dbCancel := context.WithTimeout(scanCtx, perDBTimeout)
 					res := tasks[idx].run(dbCtx)
+					if errors.Is(dbCtx.Err(), context.DeadlineExceeded) {
+						perDBTimedOut.Store(true)
+					}
 					dbCancel()
 					resultsMu.Lock()
 					dbs[idx] = res
@@ -526,13 +594,11 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 			}
 			partial := telemetry.AggregateStorageHygiene(merged...)
 			h.attachWatchdogTelemetry(partial)
-			if h.hygieneGen.Load() == scanGen {
-				h.hygieneCache.Store(&storageHygieneCacheEntry{
-					report:    partial,
-					expiresAt: time.Now().Add(retryBackoff),
-				})
+			return telemetry.CoalescedHygieneResult{
+				Report:                   partial,
+				TTL:                      retryBackoff,
+				SkipForceRefreshCooldown: true,
 			}
-			return partial
 		}
 
 		// Back off retries after a timed-out scan and preserve any previous
@@ -548,24 +614,34 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 			fallback = telemetry.AggregateStorageHygiene()
 		}
 		h.attachWatchdogTelemetry(fallback)
-		if h.hygieneGen.Load() == scanGen {
-			h.hygieneCache.Store(&storageHygieneCacheEntry{
-				report:    fallback,
-				expiresAt: time.Now().Add(retryBackoff),
-			})
+		return telemetry.CoalescedHygieneResult{
+			Report:                   fallback,
+			TTL:                      retryBackoff,
+			SkipForceRefreshCooldown: true,
 		}
-		return fallback
 	}
 
 	rep := telemetry.AggregateStorageHygiene(snapshotDBs...)
 	h.attachWatchdogTelemetry(rep)
-	if h.hygieneGen.Load() == scanGen {
-		h.hygieneCache.Store(&storageHygieneCacheEntry{
-			report:    rep,
-			expiresAt: time.Now().Add(ttl),
-		})
+	timedOutDB := perDBTimedOut.Load()
+	if !timedOutDB {
+		for _, db := range snapshotDBs {
+			for _, e := range db.Errors {
+				if strings.Contains(e, context.DeadlineExceeded.Error()) {
+					timedOutDB = true
+					break
+				}
+			}
+			if timedOutDB {
+				break
+			}
+		}
 	}
-	return rep
+	return telemetry.CoalescedHygieneResult{
+		Report:                   rep,
+		TTL:                      ttl,
+		SkipForceRefreshCooldown: timedOutDB,
+	}
 }
 
 func (h *Handler) coordService() *coord.Service {
@@ -2288,6 +2364,7 @@ func (h *Handler) handleSyncRepo(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "result": res})
 		return
 	}
+	h.invalidateStorageHygieneCache()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "repo": mr.Name, "result": res})
 }
 
@@ -3095,25 +3172,43 @@ func (h *Handler) handleActivity(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleSchemaHealth(w http.ResponseWriter, r *http.Request) {
-	rawRefresh := strings.TrimSpace(r.URL.Query().Get("refresh"))
+	q := r.URL.Query()
+	rawHygiene := strings.TrimSpace(q.Get("storage_hygiene"))
+	includeHygiene := rawHygiene == "" || (!strings.EqualFold(rawHygiene, "0") && !strings.EqualFold(rawHygiene, "false"))
+	rawRefresh := strings.TrimSpace(q.Get("refresh"))
 	forceRefresh := strings.EqualFold(rawRefresh, "1") || strings.EqualFold(rawRefresh, "true")
+
 	var hygiene *telemetry.StorageHygieneReport
-	if forceRefresh {
-		hygiene = h.cachedStorageHygiene(r.Context(), true)
-	} else {
-		hygiene = h.cachedStorageHygieneStaleWhileRevalidate()
+	if includeHygiene {
+		if forceRefresh {
+			hygiene = h.cachedStorageHygiene(r.Context(), true)
+			if err := r.Context().Err(); err != nil {
+				status := http.StatusRequestTimeout
+				if errors.Is(err, context.DeadlineExceeded) {
+					status = http.StatusGatewayTimeout
+				}
+				writeJSON(w, status, map[string]string{"error": err.Error()})
+				return
+			}
+		} else {
+			hygiene = h.cachedStorageHygieneStaleWhileRevalidate()
+		}
 	}
 
+	var warnings []telemetry.StorageWarning
+	if hygiene != nil {
+		warnings = hygiene.Warnings
+	}
 	if h.md != nil && h.md.ControlStore() != nil {
 		rep := h.md.ControlStore().SchemaHealth()
-		rep.StorageWarnings = hygiene.Warnings
+		rep.StorageWarnings = warnings
 		rep.StorageHygiene = hygiene
 		writeJSON(w, http.StatusOK, rep)
 		return
 	}
 	rep := telemetry.SchemaHealthReport{
 		GeneratedAt:     time.Now().UTC().Format(time.RFC3339),
-		StorageWarnings: hygiene.Warnings,
+		StorageWarnings: warnings,
 		StorageHygiene:  hygiene,
 	}
 	if coordSvc := h.coordService(); coordSvc != nil {

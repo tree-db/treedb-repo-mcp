@@ -3527,6 +3527,16 @@ func (m *MultiDaemon) invalidateStatusCache() {
 	m.statusCache.Store(nil)
 }
 
+// StatusCacheGeneration returns the monotonic status-cache invalidation
+// generation (incremented on repo register/remove and fleet column/storage
+// compaction mutations), or 0 when m is nil.
+func (m *MultiDaemon) StatusCacheGeneration() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.statusCacheGen.Load()
+}
+
 func (m *MultiDaemon) computeMultiStatus() MultiStatusReport {
 	if m.multiStatusFn != nil {
 		return m.multiStatusFn()

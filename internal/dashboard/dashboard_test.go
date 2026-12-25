@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -496,6 +497,9 @@ func TestStorageHygiene_DashboardAndSchemaHealthEndpoints(t *testing.T) {
 	}
 
 	h := New(md)
+	// Disable force-refresh burst cooldown here so this endpoint test can
+	// exercise un-notified external filesystem deletion + immediate ?refresh=1.
+	h.hygieneMinForceRefreshAge = 0
 
 	verifyWarnings := func(endpoint string, warnings []telemetry.StorageWarning, hygiene *telemetry.StorageHygieneReport) {
 		t.Helper()
@@ -1671,6 +1675,7 @@ func TestSchemaHealth_StaleWhileRevalidateAndForceRefresh(t *testing.T) {
 	h := New(nil)
 	h.hygieneTTL = 50 * time.Millisecond
 	h.hygieneScanTimeout = 2 * time.Second
+	h.hygieneMinForceRefreshAge = 0
 
 	bgDone := make(chan struct{})
 	h.hygieneTasksHook = func(_ []hygieneScanTask) []hygieneScanTask {
@@ -1870,5 +1875,646 @@ func TestSlowHTTPLogging(t *testing.T) {
 	h.ServeHTTP(recDisabled, httptest.NewRequest(http.MethodGet, "/api/schema-health", nil))
 	if len(getLogs()) != 0 {
 		t.Fatalf("expected threshold=0 to disable slow-http logging, got %v", getLogs())
+	}
+}
+
+func m4FetchSchemaHealthTotalBytes(t *testing.T, h *Handler, ctx context.Context, path string) (int, int64) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	if ctx != nil {
+		req = req.WithContext(ctx)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		return rec.Code, 0
+	}
+	var sh telemetry.SchemaHealthReport
+	if err := json.Unmarshal(rec.Body.Bytes(), &sh); err != nil {
+		t.Fatalf("decode %s: %v (body=%s)", path, err, rec.Body.String())
+	}
+	if sh.StorageHygiene == nil {
+		t.Fatalf("%s: expected non-nil storage_hygiene", path)
+	}
+	return rec.Code, sh.StorageHygiene.TotalBytes
+}
+
+func TestSchemaHealth_CoalescesConcurrentAndBurstForceRefresh(t *testing.T) {
+	if got := New(nil).hygieneMinForceRefreshAge; got != 10*time.Second {
+		t.Fatalf("New(nil).hygieneMinForceRefreshAge = %v, want 10s", got)
+	}
+	if got := NewStandalone(nil, nil).hygieneMinForceRefreshAge; got != 10*time.Second {
+		t.Fatalf("NewStandalone.hygieneMinForceRefreshAge = %v, want 10s", got)
+	}
+
+	h := New(nil)
+	h.hygieneScanTimeout = 3 * time.Second
+	h.hygieneMinForceRefreshAge = 180 * time.Millisecond
+
+	var collectorRuns atomic.Int64
+	var activeRuns atomic.Int64
+	var maxConcurrent atomic.Int64
+	scanStarted := make(chan struct{})
+	var startedOnce sync.Once
+
+	h.hygieneTasksHook = func(_ []hygieneScanTask) []hygieneScanTask {
+		return []hygieneScanTask{{
+			target: "m4-coalesced-repo",
+			run: func(scanCtx context.Context) telemetry.DBStorageHygiene {
+				cur := activeRuns.Add(1)
+				for {
+					prev := maxConcurrent.Load()
+					if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				defer activeRuns.Add(-1)
+
+				runNum := collectorRuns.Add(1)
+				startedOnce.Do(func() { close(scanStarted) })
+				select {
+				case <-time.After(80 * time.Millisecond):
+				case <-scanCtx.Done():
+					return telemetry.DBStorageHygiene{
+						Target: "m4-coalesced-repo",
+						Errors: []string{scanCtx.Err().Error()},
+					}
+				}
+				return telemetry.DBStorageHygiene{
+					Target:     "m4-coalesced-repo",
+					TotalBytes: runNum * 1000,
+				}
+			},
+		}}
+	}
+
+	// 1. Fire 8 concurrent force-refresh requests plus 1 waiter whose HTTP
+	// request context cancels mid-scan. All 8 live waiters must coalesce onto
+	// a single detached fleet scan while the canceled waiter unblocks promptly.
+	const concurrentCallers = 8
+	startGate := make(chan struct{})
+	codes := make([]int, concurrentCallers)
+	totals := make([]int64, concurrentCallers)
+	var wg sync.WaitGroup
+	wg.Add(concurrentCallers)
+	for i := 0; i < concurrentCallers; i++ {
+		idx := i
+		go func() {
+			defer wg.Done()
+			<-startGate
+			codes[idx], totals[idx] = m4FetchSchemaHealthTotalBytes(
+				t, h, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+			)
+		}()
+	}
+
+	cancelCtx, cancelWaiter := context.WithCancel(context.Background())
+	defer cancelWaiter()
+	type m4CanceledResult struct {
+		code    int
+		elapsed time.Duration
+	}
+	canceledDone := make(chan m4CanceledResult, 1)
+	go func() {
+		<-startGate
+		t0 := time.Now()
+		code, _ := m4FetchSchemaHealthTotalBytes(
+			t, h, cancelCtx, "/api/schema-health?storage_hygiene=1&refresh=1",
+		)
+		canceledDone <- m4CanceledResult{code: code, elapsed: time.Since(t0)}
+	}()
+
+	close(startGate)
+	select {
+	case <-scanStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for hygiene scan to start")
+	}
+	time.Sleep(15 * time.Millisecond)
+	cancelWaiter()
+
+	select {
+	case cancelRes := <-canceledDone:
+		if cancelRes.elapsed >= 75*time.Millisecond {
+			t.Fatalf("canceled waiter blocked for %v instead of honoring r.Context().Done()", cancelRes.elapsed)
+		}
+		if cancelRes.code != http.StatusRequestTimeout {
+			t.Fatalf("canceled waiter status=%d, want %d", cancelRes.code, http.StatusRequestTimeout)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for canceled waiter to return")
+	}
+
+	wg.Wait()
+	for i := 0; i < concurrentCallers; i++ {
+		if codes[i] != http.StatusOK || totals[i] != 1000 {
+			t.Fatalf("caller %d got code=%d total=%d, want 200 and 1000", i, codes[i], totals[i])
+		}
+	}
+	if got := collectorRuns.Load(); got != 1 {
+		t.Fatalf("expected underlying hygiene collector to execute once for 8 concurrent callers, got %d", got)
+	}
+	if got := maxConcurrent.Load(); got != 1 {
+		t.Fatalf("expected max 1 concurrent hygiene collector execution, got %d", got)
+	}
+
+	// 2. Immediate burst force-refresh 50ms later must reuse the fresh snapshot.
+	time.Sleep(50 * time.Millisecond)
+	codeBurst, totalBurst := m4FetchSchemaHealthTotalBytes(
+		t, h, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+	)
+	if codeBurst != http.StatusOK || totalBurst != 1000 {
+		t.Fatalf("burst refresh got code=%d total=%d, want 200 and 1000", codeBurst, totalBurst)
+	}
+	if got := collectorRuns.Load(); got != 1 {
+		t.Fatalf("expected burst refresh within cooldown to reuse snapshot (want 1 run, got %d)", got)
+	}
+
+	// 3. Advancing hygieneGen (repo add/remove/compact mutation) must bypass cooldown immediately.
+	h.hygieneGen.Add(1)
+	codeGenBump, totalGenBump := m4FetchSchemaHealthTotalBytes(
+		t, h, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+	)
+	if codeGenBump != http.StatusOK || totalGenBump != 2000 {
+		t.Fatalf("post-hygieneGen-bump refresh got code=%d total=%d, want 200 and 2000", codeGenBump, totalGenBump)
+	}
+	if got := collectorRuns.Load(); got != 2 {
+		t.Fatalf("expected hygieneGen bump to bypass cooldown immediately (want 2 runs, got %d)", got)
+	}
+
+	// Another immediate burst at the new generation is still suppressed by cooldown.
+	time.Sleep(20 * time.Millisecond)
+	codeBurst2, totalBurst2 := m4FetchSchemaHealthTotalBytes(
+		t, h, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+	)
+	if codeBurst2 != http.StatusOK || totalBurst2 != 2000 || collectorRuns.Load() != 2 {
+		t.Fatalf("second burst got code=%d total=%d runs=%d, want 200, 2000, 2", codeBurst2, totalBurst2, collectorRuns.Load())
+	}
+
+	// Full invalidateStorageHygieneCache also bypasses cooldown immediately.
+	h.invalidateStorageHygieneCache()
+	codeInv, totalInv := m4FetchSchemaHealthTotalBytes(
+		t, h, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+	)
+	if codeInv != http.StatusOK || totalInv != 3000 || collectorRuns.Load() != 3 {
+		t.Fatalf("post-invalidate refresh got code=%d total=%d runs=%d, want 200, 3000, 3", codeInv, totalInv, collectorRuns.Load())
+	}
+
+	// 4. Once minForceRefreshAge elapses, force-refresh executes the collector again.
+	time.Sleep(200 * time.Millisecond)
+	codeAfterCooldown, totalAfterCooldown := m4FetchSchemaHealthTotalBytes(
+		t, h, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+	)
+	if codeAfterCooldown != http.StatusOK || totalAfterCooldown != 4000 {
+		t.Fatalf("post-cooldown refresh got code=%d total=%d, want 200 and 4000", codeAfterCooldown, totalAfterCooldown)
+	}
+	if got := collectorRuns.Load(); got != 4 {
+		t.Fatalf("expected force-refresh after cooldown elapsed to execute collector (want 4 runs, got %d)", got)
+	}
+
+	// 5. Normal refresh=0 continues to serve the cached snapshot immediately without scanning.
+	codeSWR, totalSWR := m4FetchSchemaHealthTotalBytes(
+		t, h, context.Background(), "/api/schema-health",
+	)
+	if codeSWR != http.StatusOK || totalSWR != 4000 || collectorRuns.Load() != 4 {
+		t.Fatalf("refresh=0 got code=%d total=%d runs=%d, want 200, 4000, 4", codeSWR, totalSWR, collectorRuns.Load())
+	}
+}
+
+func TestSchemaHealth_CoalescedHygieneRunnerSupersededGeneration(t *testing.T) {
+	runner := telemetry.NewCoalescedHygieneRunner()
+	var liveGen atomic.Uint64
+
+	gen0Started := make(chan struct{})
+	releaseGen0 := make(chan struct{})
+	gen0Done := make(chan *telemetry.StorageHygieneReport, 1)
+
+	go func() {
+		rep, err := runner.Do(context.Background(), telemetry.CoalescedHygieneRequest{
+			ForceRefresh:      true,
+			Generation:        0,
+			CurrentGeneration: liveGen.Load,
+			ScanTimeout:       3 * time.Second,
+		}, func(context.Context) telemetry.CoalescedHygieneResult {
+			close(gen0Started)
+			<-releaseGen0
+			return telemetry.CoalescedHygieneResult{
+				Report: telemetry.AggregateStorageHygiene(telemetry.DBStorageHygiene{
+					Target:     "stale-gen0",
+					TotalBytes: 111,
+				}),
+				TTL: 30 * time.Second,
+			}
+		})
+		if err != nil {
+			t.Errorf("gen0 Do err: %v", err)
+		}
+		gen0Done <- rep
+	}()
+
+	<-gen0Started
+
+	// Advance live generation while gen 0 is still mid-flight; gen 1 must not
+	// coalesce onto stale gen 0 and gen 0 finishing later must not clobber gen 1.
+	liveGen.Store(1)
+	repGen1, err := runner.Do(context.Background(), telemetry.CoalescedHygieneRequest{
+		ForceRefresh:      true,
+		Generation:        1,
+		CurrentGeneration: liveGen.Load,
+		ScanTimeout:       3 * time.Second,
+	}, func(context.Context) telemetry.CoalescedHygieneResult {
+		return telemetry.CoalescedHygieneResult{
+			Report: telemetry.AggregateStorageHygiene(telemetry.DBStorageHygiene{
+				Target:     "fresh-gen1",
+				TotalBytes: 222,
+			}),
+			TTL: 30 * time.Second,
+		}
+	})
+	if err != nil || repGen1 == nil || repGen1.TotalBytes != 222 {
+		t.Fatalf("gen1 Do got rep=%+v err=%v, want TotalBytes=222", repGen1, err)
+	}
+
+	close(releaseGen0)
+	if rep0 := <-gen0Done; rep0 == nil || rep0.TotalBytes != 111 {
+		t.Fatalf("gen0 waiter got %+v, want TotalBytes=111", rep0)
+	}
+
+	// Subsequent burst force-refresh at gen 1 must hit NewCoalescedHygieneRunner's
+	// default 10s cooldown and return gen 1's snapshot (not stale gen 0).
+	var extraRuns atomic.Int64
+	repAfter, err := runner.Do(context.Background(), telemetry.CoalescedHygieneRequest{
+		ForceRefresh:      true,
+		Generation:        1,
+		CurrentGeneration: liveGen.Load,
+	}, func(context.Context) telemetry.CoalescedHygieneResult {
+		extraRuns.Add(1)
+		return telemetry.CoalescedHygieneResult{}
+	})
+	if err != nil || repAfter == nil || repAfter.TotalBytes != 222 || extraRuns.Load() != 0 {
+		t.Fatalf("post-gen0 cooldown read got rep=%+v err=%v extraRuns=%d, want 222 and 0", repAfter, err, extraRuns.Load())
+	}
+}
+
+func TestSchemaHealth_TimedOutScanDoesNotLockOutForceRefresh(t *testing.T) {
+	h := New(nil)
+	h.hygieneMinForceRefreshAge = 10 * time.Second
+	h.hygieneRetryBackoff = 10 * time.Second
+	h.hygieneScanTimeout = 30 * time.Millisecond
+
+	var collectorRuns atomic.Int64
+	var shouldTimeout atomic.Bool
+	shouldTimeout.Store(true)
+
+	h.hygieneTasksHook = func(_ []hygieneScanTask) []hygieneScanTask {
+		return []hygieneScanTask{{
+			target: "m4-timeout-then-healthy",
+			run: func(scanCtx context.Context) telemetry.DBStorageHygiene {
+				runNum := collectorRuns.Add(1)
+				if shouldTimeout.Load() {
+					<-scanCtx.Done()
+					return telemetry.DBStorageHygiene{
+						Target: "m4-timeout-then-healthy",
+						Errors: []string{scanCtx.Err().Error()},
+					}
+				}
+				return telemetry.DBStorageHygiene{
+					Target:     "m4-timeout-then-healthy",
+					TotalBytes: runNum * 1000,
+				}
+			},
+		}}
+	}
+
+	// 1. First force-refresh times out and stores retryBackoff fallback.
+	code1, total1 := m4FetchSchemaHealthTotalBytes(
+		t, h, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+	)
+	if code1 != http.StatusOK || total1 != 0 || collectorRuns.Load() != 1 {
+		t.Fatalf("timed-out refresh=1 got code=%d total=%d runs=%d, want 200, 0, 1", code1, total1, collectorRuns.Load())
+	}
+
+	// 2. Passive refresh=0 still respects retryBackoff and does not trigger a scan.
+	codePassive, totalPassive := m4FetchSchemaHealthTotalBytes(
+		t, h, context.Background(), "/api/schema-health",
+	)
+	if codePassive != http.StatusOK || totalPassive != 0 || collectorRuns.Load() != 1 {
+		t.Fatalf("passive refresh=0 during retryBackoff got code=%d total=%d runs=%d, want 200, 0, 1",
+			codePassive, totalPassive, collectorRuns.Load())
+	}
+
+	// 3. Explicit refresh=1 immediately after a timed-out scan must NOT be locked
+	// out by the 10s MinForceRefreshAge cooldown.
+	shouldTimeout.Store(false)
+	h.hygieneScanTimeout = 2 * time.Second
+	codeRetry, totalRetry := m4FetchSchemaHealthTotalBytes(
+		t, h, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+	)
+	if codeRetry != http.StatusOK || totalRetry != 2000 || collectorRuns.Load() != 2 {
+		t.Fatalf("immediate refresh=1 after timeout got code=%d total=%d runs=%d, want 200, 2000, 2",
+			codeRetry, totalRetry, collectorRuns.Load())
+	}
+
+	// 4. Once a healthy scan succeeds, subsequent burst refresh=1 within 10s IS
+	// suppressed by MinForceRefreshAge.
+	codeCooldown, totalCooldown := m4FetchSchemaHealthTotalBytes(
+		t, h, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+	)
+	if codeCooldown != http.StatusOK || totalCooldown != 2000 || collectorRuns.Load() != 2 {
+		t.Fatalf("burst refresh=1 after healthy scan got code=%d total=%d runs=%d, want 200, 2000, 2",
+			codeCooldown, totalCooldown, collectorRuns.Load())
+	}
+
+	// 5. A completed fleet scan where one DB recorded a per-DB deadline error
+	// (without scanCtx itself expiring) must also set SkipForceRefreshCooldown so
+	// an immediate refresh=1 can retry while passive refresh=0 keeps the TTL.
+	hPerDB := New(nil)
+	hPerDB.hygieneMinForceRefreshAge = 10 * time.Second
+	hPerDB.hygieneTTL = 10 * time.Second
+	hPerDB.hygieneScanTimeout = 3 * time.Second
+	var perDBRuns atomic.Int64
+	var failPerDB atomic.Bool
+	failPerDB.Store(true)
+	hPerDB.hygieneTasksHook = func(_ []hygieneScanTask) []hygieneScanTask {
+		return []hygieneScanTask{
+			{
+				target: "healthy-peer",
+				run: func(context.Context) telemetry.DBStorageHygiene {
+					return telemetry.DBStorageHygiene{Target: "healthy-peer", TotalBytes: 500}
+				},
+			},
+			{
+				target: "per-db-deadline-repo",
+				run: func(context.Context) telemetry.DBStorageHygiene {
+					n := perDBRuns.Add(1)
+					if failPerDB.Load() {
+						return telemetry.DBStorageHygiene{
+							Target:     "per-db-deadline-repo",
+							TotalBytes: 100,
+							Errors:     []string{"compact_storage_plan: " + context.DeadlineExceeded.Error()},
+						}
+					}
+					return telemetry.DBStorageHygiene{
+						Target:     "per-db-deadline-repo",
+						TotalBytes: n * 1000,
+					}
+				},
+			},
+		}
+	}
+
+	codePerDB1, totalPerDB1 := m4FetchSchemaHealthTotalBytes(
+		t, hPerDB, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+	)
+	if codePerDB1 != http.StatusOK || totalPerDB1 != 600 || perDBRuns.Load() != 1 {
+		t.Fatalf("per-DB deadline scan got code=%d total=%d runs=%d, want 200, 600, 1",
+			codePerDB1, totalPerDB1, perDBRuns.Load())
+	}
+
+	// Passive refresh=0 still serves the cached TTL report without rescanning.
+	codePerDBPassive, totalPerDBPassive := m4FetchSchemaHealthTotalBytes(
+		t, hPerDB, context.Background(), "/api/schema-health",
+	)
+	if codePerDBPassive != http.StatusOK || totalPerDBPassive != 600 || perDBRuns.Load() != 1 {
+		t.Fatalf("passive refresh=0 after per-DB deadline got code=%d total=%d runs=%d, want 200, 600, 1",
+			codePerDBPassive, totalPerDBPassive, perDBRuns.Load())
+	}
+
+	// Immediate refresh=1 bypasses cooldown because a DB recorded DeadlineExceeded.
+	failPerDB.Store(false)
+	codePerDBRetry, totalPerDBRetry := m4FetchSchemaHealthTotalBytes(
+		t, hPerDB, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+	)
+	if codePerDBRetry != http.StatusOK || totalPerDBRetry != 2500 || perDBRuns.Load() != 2 {
+		t.Fatalf("immediate refresh=1 after per-DB deadline got code=%d total=%d runs=%d, want 200, 2500, 2",
+			codePerDBRetry, totalPerDBRetry, perDBRuns.Load())
+	}
+}
+
+func TestSchemaHealth_StatusCacheGenerationAndSyncRepoBypassForceRefreshCooldown(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repoA")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# M4 Gen Sync\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:    "org/alpha",
+		ControlDBDir:   filepath.Join(tmp, "control-db"),
+		AllowRepoAdmin: true,
+		RepoIdleTTL:    "14d",
+		Defaults:       config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{{
+			Name:    "org/alpha",
+			Path:    repoDir,
+			DataDir: filepath.Join(tmp, "data", "alpha-db"),
+			Pinned:  true,
+			RepoSettings: config.RepoSettings{
+				SourceKind: config.SourceKindCorpus,
+			},
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer md.Close()
+
+	h := New(md)
+	h.hygieneMinForceRefreshAge = 10 * time.Second
+	var collectorRuns atomic.Int64
+	h.hygieneTasksHook = func(_ []hygieneScanTask) []hygieneScanTask {
+		return []hygieneScanTask{{
+			target: "m4-daemon-gen-repo",
+			run: func(context.Context) telemetry.DBStorageHygiene {
+				n := collectorRuns.Add(1)
+				return telemetry.DBStorageHygiene{
+					Target:     "m4-daemon-gen-repo",
+					TotalBytes: n * 1000,
+				}
+			},
+		}}
+	}
+
+	// 1. Prime initial snapshot via refresh=1, and verify burst refresh=1 is held by 10s cooldown.
+	code1, total1 := m4FetchSchemaHealthTotalBytes(
+		t, h, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+	)
+	if code1 != http.StatusOK || total1 != 1000 || collectorRuns.Load() != 1 {
+		t.Fatalf("initial refresh=1 got code=%d total=%d runs=%d, want 200, 1000, 1", code1, total1, collectorRuns.Load())
+	}
+	codeBurst, totalBurst := m4FetchSchemaHealthTotalBytes(
+		t, h, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+	)
+	if codeBurst != http.StatusOK || totalBurst != 1000 || collectorRuns.Load() != 1 {
+		t.Fatalf("burst refresh=1 within cooldown got code=%d total=%d runs=%d, want 200, 1000, 1",
+			codeBurst, totalBurst, collectorRuns.Load())
+	}
+
+	// 2. Advancing MultiDaemon.StatusCacheGeneration (called by maintainFleetColumnHygiene
+	// whenever daemon compaction reclaims work) must bypass cooldown immediately
+	// even without touching Handler.hygieneGen.
+	genBefore := md.StatusCacheGeneration()
+	if err := md.SetRepoPinned("org/alpha", true); err != nil {
+		t.Fatalf("SetRepoPinned: %v", err)
+	}
+	if md.StatusCacheGeneration() <= genBefore {
+		t.Fatalf("expected StatusCacheGeneration to advance past %d, got %d", genBefore, md.StatusCacheGeneration())
+	}
+	codeAfterDaemonGen, totalAfterDaemonGen := m4FetchSchemaHealthTotalBytes(
+		t, h, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+	)
+	if codeAfterDaemonGen != http.StatusOK || totalAfterDaemonGen != 2000 || collectorRuns.Load() != 2 {
+		t.Fatalf("refresh=1 after StatusCacheGeneration advance got code=%d total=%d runs=%d, want 200, 2000, 2",
+			codeAfterDaemonGen, totalAfterDaemonGen, collectorRuns.Load())
+	}
+
+	// 3. POST /api/repos/sync must also invalidate the hygiene cache and bypass cooldown immediately.
+	syncRec := httptest.NewRecorder()
+	h.ServeHTTP(syncRec, httptest.NewRequest(http.MethodPost, "/api/repos/sync", strings.NewReader(`{"repo":"org/alpha"}`)))
+	if syncRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/repos/sync status=%d body=%s", syncRec.Code, syncRec.Body.String())
+	}
+	codeAfterSync, totalAfterSync := m4FetchSchemaHealthTotalBytes(
+		t, h, context.Background(), "/api/schema-health?storage_hygiene=1&refresh=1",
+	)
+	if codeAfterSync != http.StatusOK || totalAfterSync != 3000 || collectorRuns.Load() != 3 {
+		t.Fatalf("refresh=1 after /api/repos/sync got code=%d total=%d runs=%d, want 200, 3000, 3",
+			codeAfterSync, totalAfterSync, collectorRuns.Load())
+	}
+}
+
+func TestSchemaHealth_InvalidateBeforeFencesStaleOnStoreAndRewarmsSWR(t *testing.T) {
+	// 1. Direct InvalidateBefore fence check (even when CurrentGeneration is nil):
+	// an in-flight gen=0 scan completing after InvalidateBefore(1) must never
+	// populate r.entry or invoke OnStore, and InvalidateBefore(1) must never
+	// evict an already-stored gen=1 entry.
+	runner := telemetry.NewCoalescedHygieneRunner()
+	var mirroredGen atomic.Uint64
+	var mirroredBytes atomic.Int64
+
+	onStore := func(rep *telemetry.StorageHygieneReport, gen uint64, _, _ time.Time) {
+		mirroredGen.Store(gen)
+		mirroredBytes.Store(rep.TotalBytes)
+	}
+
+	gen0Started := make(chan struct{})
+	releaseGen0 := make(chan struct{})
+	gen0Done := make(chan struct{})
+	go func() {
+		defer close(gen0Done)
+		_, _ = runner.Do(context.Background(), telemetry.CoalescedHygieneRequest{
+			ForceRefresh: true,
+			Generation:   0,
+			ScanTimeout:  3 * time.Second,
+			OnStore:      onStore,
+		}, func(context.Context) telemetry.CoalescedHygieneResult {
+			close(gen0Started)
+			<-releaseGen0
+			return telemetry.CoalescedHygieneResult{
+				Report: telemetry.AggregateStorageHygiene(telemetry.DBStorageHygiene{
+					Target:     "fenced-gen0",
+					TotalBytes: 100,
+				}),
+				TTL: 30 * time.Second,
+			}
+		})
+	}()
+	<-gen0Started
+
+	// Fence < 1 before gen 0 completes, then complete a fast gen 1 scan.
+	runner.InvalidateBefore(1, func() {
+		if mirroredGen.Load() < 1 {
+			mirroredBytes.Store(0)
+		}
+	})
+	rep1, err := runner.Do(context.Background(), telemetry.CoalescedHygieneRequest{
+		ForceRefresh: true,
+		Generation:   1,
+		ScanTimeout:  3 * time.Second,
+		OnStore:      onStore,
+	}, func(context.Context) telemetry.CoalescedHygieneResult {
+		return telemetry.CoalescedHygieneResult{
+			Report: telemetry.AggregateStorageHygiene(telemetry.DBStorageHygiene{
+				Target:     "valid-gen1",
+				TotalBytes: 200,
+			}),
+			TTL: 30 * time.Second,
+		}
+	})
+	if err != nil || rep1 == nil || rep1.TotalBytes != 200 {
+		t.Fatalf("gen1 Do got rep=%+v err=%v", rep1, err)
+	}
+
+	// Re-running InvalidateBefore(1) after gen=1 stored must preserve gen=1.
+	runner.InvalidateBefore(1, func() {
+		if mirroredGen.Load() < 1 {
+			mirroredBytes.Store(0)
+		}
+	})
+	if mirroredGen.Load() != 1 || mirroredBytes.Load() != 200 {
+		t.Fatalf("InvalidateBefore(1) clobbered gen=1 mirror: gen=%d bytes=%d", mirroredGen.Load(), mirroredBytes.Load())
+	}
+
+	// Let stale gen=0 complete; its OnStore must NOT run.
+	close(releaseGen0)
+	<-gen0Done
+	if mirroredGen.Load() != 1 || mirroredBytes.Load() != 200 {
+		t.Fatalf("stale gen=0 overwrote gen=1 mirror: gen=%d bytes=%d", mirroredGen.Load(), mirroredBytes.Load())
+	}
+
+	// 2. Handler SWR async refresh bumped mid-flight must loop once to eagerly
+	// warm the post-bump generation without leaving stale gen=0 in hygieneCache.
+	h := New(nil)
+	h.hygieneScanTimeout = 3 * time.Second
+	swrGen0Started := make(chan struct{})
+	releaseSWRGen0 := make(chan struct{})
+	var swrCalls atomic.Int64
+
+	h.hygieneTasksHook = func(_ []hygieneScanTask) []hygieneScanTask {
+		return []hygieneScanTask{{
+			target: "m4-swr-rewarm",
+			run: func(context.Context) telemetry.DBStorageHygiene {
+				n := swrCalls.Add(1)
+				if n == 1 {
+					close(swrGen0Started)
+					<-releaseSWRGen0
+				}
+				return telemetry.DBStorageHygiene{
+					Target:     "m4-swr-rewarm",
+					TotalBytes: n * 500,
+				}
+			},
+		}}
+	}
+
+	_ = h.cachedStorageHygieneStaleWhileRevalidate()
+	<-swrGen0Started
+	h.invalidateStorageHygieneCache() // advances hygieneGen 0 -> 1 mid-SWR
+	close(releaseSWRGen0)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for h.hygieneAsyncRefreshing.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if h.hygieneAsyncRefreshing.Load() {
+		t.Fatal("timed out waiting for async SWR re-warm goroutine to finish")
+	}
+	cached := h.hygieneCache.Load()
+	if cached == nil || cached.report == nil || cached.gen != 1 || cached.report.TotalBytes != 1000 {
+		t.Fatalf("expected SWR post-bump re-warm to cache gen=1 TotalBytes=1000, got %+v", cached)
 	}
 }
