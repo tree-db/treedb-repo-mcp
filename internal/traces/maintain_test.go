@@ -165,8 +165,8 @@ func TestBuildTraceStoreTreeDBOptions_PreservesProfileMaintenanceDefaults(t *tes
 			if got.ValueLog.PointerThreshold != 512 {
 				t.Fatalf("ValueLog.PointerThreshold = %d, want 512", got.ValueLog.PointerThreshold)
 			}
-			if got.FlushThreshold != 8<<20 {
-				t.Fatalf("FlushThreshold = %d, want %d when EnableBM25 && PayloadCipher == nil", got.FlushThreshold, 8<<20)
+			if got.FlushThreshold != 64<<20 {
+				t.Fatalf("FlushThreshold = %d, want %d (64 MiB)", got.FlushThreshold, 64<<20)
 			}
 		})
 	}

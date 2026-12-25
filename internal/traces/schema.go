@@ -32,9 +32,9 @@ const (
 	DefaultMetadataTTL = 90 * 24 * time.Hour
 
 	// DefaultBM25AutoFlushBytes is the default unflushed span-JSON byte threshold
-	// at which TraceStore flushes & checkpoints when EnableBM25 is active, keeping
+	// at which TraceStore flushes & syncs when EnableBM25 is active, keeping
 	// peak RSS bounded during large bulk ingests.
-	DefaultBM25AutoFlushBytes = 8 << 20
+	DefaultBM25AutoFlushBytes = 32 << 20
 
 	// DefaultAutoFlushBytes is the default unflushed span-JSON byte threshold
 	// when EnableBM25 is disabled.
@@ -87,7 +87,7 @@ type TraceStoreOptions struct {
 	EnableEngineRLS           bool                     // enable native TreeDB engine-level Row-Level Security on spans (tenant_id)
 	DisableColumnar           bool                     // opt-out of typed_column_part columnar sidecars (default false = enabled)
 	EnableBM25                bool                     // opt-in TreeDB text_v2 BM25 index on input_text, output_text, error_message (ignored when PayloadCipher != nil)
-	AutoFlushBytes            int64                    // unflushed span JSON bytes before auto-flush+checkpoint (0 = default 8 MiB w/ BM25 or 32 MiB; < 0 disables)
+	AutoFlushBytes            int64                    // unflushed span JSON bytes before auto-flush+sync (0 = default 32 MiB; < 0 disables)
 	LeafPageReadCacheEntries  int                      // 0 = DefaultLeafPageReadCacheEntries (8192); <0 disables; >0 sets exact entry count
 	GroupedFrameCacheEntries  int                      // 0 = DefaultGroupedFrameCacheEntries (1024); <0 disables; >0 sets exact entry count
 	GroupedFrameCacheMaxBytes int64                    // 0 = DefaultGroupedFrameCacheMaxBytes (16 MiB); <0 disables; >0 sets exact byte budget

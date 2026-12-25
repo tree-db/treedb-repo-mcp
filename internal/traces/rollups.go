@@ -236,7 +236,7 @@ func (s *TraceStore) isSelectiveEqualityFilter(ctx context.Context, f spanScanFi
 		probes[n] = probe{index: "model", val: f.model}
 		n++
 	}
-	if f.scope != nil && f.scope.tenantID != "" {
+	if s.opts.EnableEngineRLS && f.scope != nil && f.scope.tenantID != "" {
 		probes[n] = probe{index: "tenant_id", val: f.scope.tenantID}
 		n++
 	}

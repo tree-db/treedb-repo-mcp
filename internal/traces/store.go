@@ -29,11 +29,12 @@ const startNsDescBackfillMarker = ".start_ns_desc_backfilled_v1"
 // TraceStore persists denormalized LLM/agent observability spans in a dedicated
 // TreeDB database (traces-db) isolated from control-db and repo stores.
 type TraceStore struct {
-	dir     string
-	opts    TraceStoreOptions
-	backend *backenddb.DB
-	closeDB func() error
-	manager *collections.CollectionManager
+	dir        string
+	opts       TraceStoreOptions
+	backend    *backenddb.DB
+	closeDB    func() error
+	manager    *collections.CollectionManager
+	durableLog bool
 
 	spansColPtr     atomic.Pointer[collections.Collection]
 	columnarEnabled bool
@@ -147,6 +148,7 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 		backend:     backend,
 		closeDB:     closeFn,
 		manager:     mgr,
+		durableLog:  profile == treedb.ProfileCommandWALDurable,
 		writeSem:    make(chan struct{}, 1),
 		syncSem:     make(chan struct{}, 1),
 		ownerUnlock: ownerUnlock,
@@ -204,9 +206,7 @@ func buildTraceStoreTreeDBOptions(profile treedb.Profile, dbDir string, opts Tra
 			}
 		}
 	}
-	if opts.EnableBM25 {
-		tdbOpts.FlushThreshold = 8 << 20
-	}
+	tdbOpts.FlushThreshold = 64 << 20
 	if opts.EncryptionKeyRing != nil {
 		tdbOpts.EncryptionKeyRing = opts.EncryptionKeyRing
 	}
@@ -407,10 +407,18 @@ func (s *TraceStore) ensureCollections() error {
 		{Name: "repo", Field: "repo", ValueType: collections.IndexValueString},
 		{Name: "model", Field: "model", ValueType: collections.IndexValueString},
 		{Name: "tool_name", Field: "tool_name", ValueType: collections.IndexValueString},
-		{Name: "status", Field: "status", ValueType: collections.IndexValueString},
 		{Name: "start_ns", Field: "start_ns", ValueType: collections.IndexValueInt64},
 		{Name: "start_ns_desc", Field: "start_ns_desc", ValueType: collections.IndexValueInt64},
-		{Name: "tenant_id", Field: "tenant_id", ValueType: collections.IndexValueString},
+	}
+	dropUnused := []string{"status"}
+	if s.opts.EnableEngineRLS {
+		indexes = append(indexes, collections.IndexDefinition{
+			Name:      "tenant_id",
+			Field:     "tenant_id",
+			ValueType: collections.IndexValueString,
+		})
+	} else {
+		dropUnused = append(dropUnused, "tenant_id")
 	}
 	wantBM25 := s.opts.EnableBM25 && s.opts.PayloadCipher == nil
 	meta := &collections.CollectionMeta{
@@ -442,7 +450,7 @@ func (s *TraceStore) ensureCollections() error {
 	if err != nil {
 		return fmt.Errorf("traces: open collection %q: %w", ColSpans, err)
 	}
-	createdStartNsDesc, err := ensureTraceIndexes(col, indexes)
+	createdStartNsDesc, err := ensureTraceIndexes(col, indexes, dropUnused)
 	if err != nil {
 		return fmt.Errorf("traces: reconcile indexes: %w", err)
 	}
@@ -466,13 +474,34 @@ func (s *TraceStore) ensureCollections() error {
 	return nil
 }
 
-func ensureTraceIndexes(col *collections.Collection, desired []collections.IndexDefinition) (bool, error) {
-	if col == nil || len(desired) == 0 {
+func ensureTraceIndexes(col *collections.Collection, desired []collections.IndexDefinition, dropNames []string) (bool, error) {
+	if col == nil {
 		return false, nil
 	}
 	existing := make(map[string]struct{}, len(col.MetaView().Indexes))
 	for _, idx := range col.MetaView().Indexes {
 		existing[idx.Name] = struct{}{}
+	}
+	for _, name := range dropNames {
+		if _, ok := existing[name]; !ok {
+			continue
+		}
+		var dropErr error
+		for attempt := 0; attempt < 16; attempt++ {
+			_, dropErr = col.DropIndex(name)
+			if dropErr == nil || errors.Is(dropErr, collections.ErrIndexNotFound) {
+				dropErr = nil
+				break
+			}
+			if !isRetriableRootPublishErr(dropErr) {
+				break
+			}
+			time.Sleep(writeSpanRetryBackoff(attempt))
+		}
+		if dropErr != nil {
+			return false, fmt.Errorf("drop unused index %q: %w", name, dropErr)
+		}
+		delete(existing, name)
 	}
 	createdStartNsDesc := false
 	for _, idx := range desired {
@@ -717,8 +746,8 @@ func (s *TraceStore) subtractUnflushedBytes(flushed int64) {
 }
 
 const (
-	defaultAsyncQueueBatchSize     = 64
-	defaultAsyncQueueFlushInterval = 50 * time.Millisecond
+	defaultAsyncQueueBatchSize     = 256
+	defaultAsyncQueueFlushInterval = 500 * time.Millisecond
 	// Keep per-attempt FlushTimeout strictly below asyncShutdownTimeout (5s) so
 	// a single stalled batch times out during Close() without exhausting the
 	// drain window for healthy batches behind it, while MaxRetries sustains ~60s
@@ -1209,7 +1238,7 @@ func (s *TraceStore) writeSpans(ctx context.Context, spans []SpanRecord, isolate
 		totalUnflushed = s.unflushedBytes.Add(batchBytes)
 		needAutoFlush = s.opts.AutoFlushBytes > 0 && totalUnflushed >= s.opts.AutoFlushBytes
 	}
-	// Release writeSem before waiting on syncSem/checkpoint so a concurrent
+	// Release writeSem before waiting on syncSem/durable sync so a concurrent
 	// prune sync cannot stall unrelated foreground writers behind autoflush.
 	s.unlockWrite()
 	// Record accepted and skipped-duplicate counts once insertBatchEncoded has
@@ -1566,7 +1595,10 @@ func (s *TraceStore) ListByTraceID(ctx context.Context, traceID string) ([]SpanR
 	return out, nil
 }
 
-// SyncDurable flushes all collections and checkpoints TreeDB to disk.
+// SyncDurable ensures crash durability for pending trace writes: under
+// ProfileCommandWALDurable it uses a CommandWAL write-concern sync barrier
+// without forcing a full Checkpoint; under ProfileNoWALFast it flushes all
+// collections and runs a backend Checkpoint.
 func (s *TraceStore) SyncDurable() error {
 	if s == nil {
 		return nil
@@ -1602,6 +1634,16 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// syncDurableContext runs a CommandWAL write-concern sync barrier under syncSem
+// when s.durableLog and CommandWAL are enabled, or falls back to a full
+// FlushAll + backend.Checkpoint when opened without a durable CommandWAL.
+//
+// Note: CollectionManager.SyncForStandaloneWriteConcern returns
+// physicalSync=false, err=nil when the applied CommandWAL prefix is already
+// durable on disk (for example after a synchronous DurabilityDurable flush or
+// when no new commands were appended since the prior sync). Never treat
+// physicalSync=false as a failure to fall back to Checkpoint, or every
+// already-durable write / idle sync would trigger a full Checkpoint storm.
 func (s *TraceStore) syncDurableContext(ctx context.Context) error {
 	if s.closed {
 		return nil
@@ -1620,14 +1662,81 @@ func (s *TraceStore) syncDurableContext(ctx context.Context) error {
 			return err
 		}
 	}
+	if s.durableLog && (s.backend == nil || s.backend.CommandWALEnabled()) {
+		if err := s.syncStandaloneWriteConcernWithRetry(); err != nil {
+			return err
+		}
+	} else {
+		if err := s.checkpointLocked(); err != nil {
+			return err
+		}
+	}
+	s.advancePruneSyncedGens(stripGen, mutGen)
+	return nil
+}
+
+// checkpointDurableContext runs a full FlushAll + backend.Checkpoint boundary
+// under syncSem for maintenance callers (such as CompactIfNeeded) that require
+// durable roots to be published to index.db.
+func (s *TraceStore) checkpointDurableContext(ctx context.Context) error {
+	if s.closed {
+		return nil
+	}
+	if err := s.lockSync(ctx); err != nil {
+		return err
+	}
+	defer s.unlockSync()
+	if s.closed {
+		return nil
+	}
+	mutGen := s.pruneMutationGen.Load()
+	stripGen := s.pruneStripGen.Load()
+	if s.syncDurableHook != nil {
+		if err := s.syncDurableHook(); err != nil {
+			return err
+		}
+	}
+	if err := s.checkpointLocked(); err != nil {
+		return err
+	}
+	s.advancePruneSyncedGens(stripGen, mutGen)
+	return nil
+}
+
+func (s *TraceStore) checkpointLocked() error {
 	if err := s.flushAllWithRetry(); err != nil {
 		return err
 	}
 	if s.backend != nil {
-		if err := s.backend.Checkpoint(); err != nil {
+		var err error
+		for attempt := 0; attempt < 16; attempt++ {
+			err = s.backend.Checkpoint()
+			if err == nil || !isRetriableRootPublishErr(err) {
+				return err
+			}
+			time.Sleep(writeSpanRetryBackoff(attempt))
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *TraceStore) syncStandaloneWriteConcernWithRetry() error {
+	if s.manager == nil {
+		return nil
+	}
+	var err error
+	for attempt := 0; attempt < 32; attempt++ {
+		_, err = s.manager.SyncForStandaloneWriteConcern()
+		if err == nil || !isRetriableRootPublishErr(err) {
 			return err
 		}
+		time.Sleep(time.Duration(1<<min(attempt, 6)) * 50 * time.Microsecond)
 	}
+	return err
+}
+
+func (s *TraceStore) advancePruneSyncedGens(stripGen, mutGen uint64) {
 	for {
 		cur := s.pruneStripSyncedGen.Load()
 		if cur >= stripGen || s.pruneStripSyncedGen.CompareAndSwap(cur, stripGen) {
@@ -1640,7 +1749,6 @@ func (s *TraceStore) syncDurableContext(ctx context.Context) error {
 			break
 		}
 	}
-	return nil
 }
 
 func (s *TraceStore) flushAllWithRetry() error {
@@ -1801,13 +1909,8 @@ func (s *TraceStore) Close() error {
 	}
 	if s.manager != nil {
 		_ = s.lockSync(context.Background())
-		if err := s.flushAllWithRetry(); err != nil {
+		if err := s.checkpointLocked(); err != nil {
 			errs = append(errs, err)
-		}
-		if s.backend != nil {
-			if err := s.backend.Checkpoint(); err != nil {
-				errs = append(errs, err)
-			}
 		}
 		s.unlockSync()
 		if err := s.manager.Close(); err != nil {
