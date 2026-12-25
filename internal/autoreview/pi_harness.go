@@ -575,6 +575,7 @@ func runPiFollowUpRounds(
 			}
 			canRetry := attempt < maxPiFollowUpInfraRetries &&
 				sessionSnapErr == nil &&
+				!IsProviderQuotaExhaustedError(roundPiErr) &&
 				(IsRetryableInfraError(roundPiErr) || isRefusal) &&
 				ctx.Err() == nil &&
 				runCtx.Err() == nil
@@ -1689,7 +1690,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 					}
 				}
 				reason := detectPiMCPFailure(resText)
-				if reason == "" && isTreeDBMCPToolName(toolName) && (IsRetryableInfraError(errors.New(resText)) || claimsMCPUnavailable(resText)) {
+				if reason == "" && isTreeDBMCPToolName(toolName) && (isRetryableMCPToolInfraError(resText) || claimsMCPUnavailable(resText)) {
 					reason = strings.TrimSpace(resText)
 				}
 				if reason != "" {
@@ -2102,6 +2103,106 @@ func decodePiUsageObject(data []byte) (input, output, cacheRead, cacheWrite, rea
 
 var gitRetryableHTTPRe = regexp.MustCompile(`\bthe requested url returned error:\s*(?:429|500|502|503|504)\b`)
 
+// IsProviderQuotaExhaustedError reports whether err indicates an LLM provider-wide
+// usage limit, billing hard cap, or quota exhaustion window (distinct from GitHub
+// REST rate limiting, MCP tool failures, and echoed untrusted PR/static-analysis
+// content) that should trip the manager-wide quota circuit breaker.
+func IsProviderQuotaExhaustedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ghErr *GitHubAPIError
+	if errors.As(err, &ghErr) {
+		return false
+	}
+	return isProviderQuotaExhaustedMsg(err.Error())
+}
+
+func isProviderQuotaExhaustedErr(err error) bool {
+	return IsProviderQuotaExhaustedError(err)
+}
+
+func stripUntrustedPromptBlocks(low string) string {
+	for _, tag := range []string{
+		"untrusted_pr_content",
+		"untrusted_static_analysis",
+		"candidate_findings",
+		"touched_invariants",
+		"pass1_decomposition",
+	} {
+		openTag := "<" + tag + ">"
+		closeTag := "</" + tag + ">"
+		for {
+			start := strings.Index(low, openTag)
+			if start < 0 {
+				break
+			}
+			rest := low[start+len(openTag):]
+			if end := strings.Index(rest, closeTag); end >= 0 {
+				low = low[:start] + " " + rest[end+len(closeTag):]
+			} else {
+				// Truncated unclosed untrusted block: strip through EOF.
+				low = low[:start]
+				break
+			}
+		}
+	}
+	return low
+}
+
+func isProviderQuotaExhaustedMsg(msg string) bool {
+	if strings.TrimSpace(msg) == "" {
+		return false
+	}
+	low := strings.ToLower(msg)
+	for _, localPrefix := range []string{
+		"pi mcp tool failed:",
+		"treedb mcp tool call(s) failed",
+		"treedb mcp tool failure",
+		"reported mcp tools unavailable",
+		"summary reported mcp tools unavailable",
+		"verify citations:",
+		"verify claim_audit evidence:",
+		"resolve repo dir:",
+	} {
+		if strings.Contains(low, localPrefix) {
+			return false
+		}
+	}
+	low = stripUntrustedPromptBlocks(low)
+	if strings.TrimSpace(low) == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"usage limit has been reached",
+		"usage limit reached",
+		"hit your usage limit",
+		"reached your usage limit",
+		"quota exceeded",
+		"exceeded your current quota",
+		"insufficient_quota",
+		"billing hard limit",
+		"billing_hard_limit",
+		"codex_review_unavailable_quota",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// isRetryableMCPToolInfraError checks whether a treedb__* MCP tool result string
+// reflects a transient transport, network, HTTP 5xx/429, or git-sync infra fault
+// WITHOUT matching provider-quota phrases that may legitimately appear inside
+// echoed search queries or source snippets.
+func isRetryableMCPToolInfraError(resText string) bool {
+	if strings.TrimSpace(resText) == "" {
+		return false
+	}
+	return isRetryableInfraErrorText(resText)
+}
+
 // IsRetryableInfraError reports whether err represents a transient runner,
 // MCP, network, timeout, or missing-binary failure eligible for bounded retry.
 func IsRetryableInfraError(err error) bool {
@@ -2115,11 +2216,18 @@ func IsRetryableInfraError(err error) bool {
 	if errors.As(err, &ghErr) && ghErr.IsRateLimited {
 		return true
 	}
+	if IsProviderQuotaExhaustedError(err) {
+		return true
+	}
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) && pathErr.Op == "fork/exec" && errors.Is(pathErr.Err, os.ErrNotExist) {
 		return true
 	}
-	low := strings.ToLower(err.Error())
+	return isRetryableInfraErrorText(err.Error())
+}
+
+func isRetryableInfraErrorText(msg string) bool {
+	low := strings.ToLower(msg)
 	if gitRetryableHTTPRe.MatchString(low) {
 		return true
 	}
