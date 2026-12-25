@@ -163,8 +163,6 @@ func (s *fleetScheduler) register(mr *MountedRepo, repoCtx context.Context) func
 	s.mu.Lock()
 	s.entries[mr] = entry
 	s.order = append(s.order, mr)
-	s.mu.Unlock()
-
 	d.setFleetHooks(&daemonFleetHooks{
 		onGitPollWake: func() {
 			s.mu.Lock()
@@ -207,6 +205,7 @@ func (s *fleetScheduler) register(mr *MountedRepo, repoCtx context.Context) func
 			s.wake()
 		},
 	})
+	s.mu.Unlock()
 	s.wake()
 
 	var once sync.Once
