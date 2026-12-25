@@ -321,13 +321,44 @@ func TestListTraces_EarlyStopSkipsListedBeforeOnFinalPage(t *testing.T) {
 	}
 }
 
+func TestListTraces_UnorderedEqualityIndexAfterTraceIDNoDuplicate(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+
+	// Selective SessionID equality scan (< 512 spans) delivers spans in doc-ID
+	// order (orderedByStartDesc == false), so "a-s0" (StartNs=900) arrives before
+	// "a-s1" (StartNs=1000). Page 2 with UntilNs=1000, AfterTraceID="a" must NOT
+	// skip "a-s1" early and leave "a" stuck at 900 as a duplicate.
+	spans := []SpanRecord{
+		{TraceID: "a", SpanID: "a-s0", SessionID: "sess-unordered", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: 900, DurationMs: 10},
+		{TraceID: "a", SpanID: "a-s1", SessionID: "sess-unordered", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: 1000, DurationMs: 10},
+		{TraceID: "b", SpanID: "b-s0", SessionID: "sess-unordered", OpName: "chat", Model: "gpt-5", Status: "ok", StartNs: 1000, DurationMs: 10},
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	p2, err := ts.ListTraces(ctx, ListTracesQuery{
+		SessionID:    "sess-unordered",
+		Limit:        1,
+		UntilNs:      1000,
+		AfterTraceID: "a",
+	})
+	if err != nil {
+		t.Fatalf("page 2: %v", err)
+	}
+	if got := traceIDs(p2.Traces); !reflect.DeepEqual(got, []string{"b"}) || p2.HasMore || p2.OlderUntil != "" || p2.OlderAfter != "" {
+		t.Fatalf("unordered equality page 2 = %+v, want only [b] with hasMore=false olderUntil=\"\" olderAfter=\"\"", p2)
+	}
+}
+
 func TestListTraces_OffsetSkipsPreOffsetTraceShowsWorkBudget(t *testing.T) {
 	ctx := context.Background()
 	ts := openTestTraceStore(t)
 
 	var spans []SpanRecord
 	// 3 newer traces skipped by Offset=3: each matches Status="ok" via 1 plumbing
-	// span and also has 6 error spans that would consume traceShowsWork budget if checked.
+	// span and also has 6 error spans that would burn traceShowsWork budget if checked.
 	for i := 0; i < 3; i++ {
 		tid := fmt.Sprintf("pre-%d", i)
 		base := int64(400 - i*50)
@@ -340,19 +371,17 @@ func TestListTraces_OffsetSkipsPreOffsetTraceShowsWorkBudget(t *testing.T) {
 			})
 		}
 	}
-	// Target trace at Offset=3: matches Status="ok" via 1 plumbing span and has
-	// 1 hidden error span showing real work.
+	// Target trace at Offset=3 is purely internal (only plumbing "ok" span).
+	// If pre-offset traces burn the 3-span traceShowsWork budget, target stays
+	// unchecked (Internal=false, ScannedSpans=7) instead of verified internal
+	// (Internal=true, ScannedSpans=5).
 	spans = append(spans,
 		SpanRecord{TraceID: "target", SpanID: "target-ok", OpName: "fs.read_file", Status: "ok", StartNs: 100, DurationMs: 1},
-		SpanRecord{TraceID: "target", SpanID: "target-err", OpName: "fs.read_file", Status: "error", StartNs: 90, DurationMs: 1},
 	)
 	if _, err := ts.WriteSpans(ctx, spans); err != nil {
 		t.Fatalf("WriteSpans: %v", err)
 	}
 
-	// MaxScanSpans=7: initial Status="ok" scan matches 4 spans, leaving only 3
-	// spans of traceShowsWork budget. Skipping pre-offset traces leaves enough
-	// budget to verify "target" is NOT internal.
 	res, err := ts.ListTraces(ctx, ListTracesQuery{
 		Status:       "ok",
 		Offset:       3,
@@ -365,7 +394,10 @@ func TestListTraces_OffsetSkipsPreOffsetTraceShowsWorkBudget(t *testing.T) {
 	if len(res.Traces) != 1 || res.Traces[0].TraceID != "target" {
 		t.Fatalf("got traces %+v, want [target]", res.Traces)
 	}
-	if res.Traces[0].Internal {
-		t.Fatalf("expected target trace Internal=false (pre-offset traces must not burn traceShowsWork budget), got %+v", res.Traces[0])
+	if !res.Traces[0].Internal {
+		t.Fatalf("expected target trace Internal=true (verified via traceShowsWork after skipping pre-offset rows), got %+v", res.Traces[0])
+	}
+	if res.ScannedSpans != 5 {
+		t.Fatalf("ScannedSpans = %d, want 5 (4 initial + 1 target check, 0 pre-offset checks)", res.ScannedSpans)
 	}
 }
