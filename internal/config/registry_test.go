@@ -1053,3 +1053,144 @@ normalize = true
 		t.Fatalf("JSON Defaults.Embedding.FailoverCooldown = %q, want 20s", regJSON.Defaults.Embedding.FailoverCooldown)
 	}
 }
+
+func m3BoolPtr(v bool) *bool { return &v }
+
+func m3MkRepoDir(t *testing.T, parts ...string) string {
+	t.Helper()
+	dir := filepath.Join(parts...)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", dir, err)
+	}
+	return dir
+}
+
+func TestRegistry_AutoDisablesWatchOnManagedMirrorsOnly(t *testing.T) {
+	tmp := t.TempDir()
+	regPath := filepath.Join(tmp, "repos.toml")
+
+	mirrorPinned := m3MkRepoDir(t, tmp, "mirrors", "snissn__gomap")
+	mirrorManagedCustom := m3MkRepoDir(t, tmp, "custom-mirrors", "tree-db__treedb")
+	autoOutsideMirrors := m3MkRepoDir(t, tmp, "auto-clones", "acme__auto")
+	localWorkspace := m3MkRepoDir(t, tmp, "workspace", "local-checkout")
+	mirrorExplicitWatchOn := m3MkRepoDir(t, tmp, "mirrors", "acme__watched-mirror")
+
+	t.Run("resolve_repo_configs_registry_dir_mirrors_vs_workspace", func(t *testing.T) {
+		reg := RegistryConfig{
+			Defaults: RepoSettings{
+				GitPollInterval: "60s",
+			},
+			Repos: []RepoEntry{
+				{
+					Name:    "snissn/gomap",
+					Path:    mirrorPinned,
+					DataDir: filepath.Join(tmp, "data", "gomap-db"),
+					Pinned:  true,
+					// AutoManaged intentionally false (manual pinned mirror under <registry_dir>/mirrors/*).
+				},
+				{
+					Name:        "acme/auto",
+					Path:        autoOutsideMirrors,
+					DataDir:     filepath.Join(tmp, "data", "auto-db"),
+					AutoManaged: true,
+				},
+				{
+					Name:    "user/local-checkout",
+					Path:    localWorkspace,
+					DataDir: filepath.Join(tmp, "data", "local-db"),
+					Pinned:  true,
+					RepoSettings: RepoSettings{
+						GitPollInterval: "45s",
+					},
+				},
+				{
+					Name:        "acme/watched-mirror",
+					Path:        mirrorExplicitWatchOn,
+					DataDir:     filepath.Join(tmp, "data", "watched-mirror-db"),
+					AutoManaged: true,
+					RepoSettings: RepoSettings{
+						DisableWatch: m3BoolPtr(false),
+					},
+				},
+			},
+		}
+
+		resolved, _, _, err := ResolveRepoConfigs(reg, regPath)
+		if err != nil {
+			t.Fatalf("ResolveRepoConfigs: %v", err)
+		}
+		if len(resolved) != 4 {
+			t.Fatalf("len(resolved) = %d, want 4", len(resolved))
+		}
+
+		if !resolved[0].Config.DisableWatch {
+			t.Fatalf("repo under <registry_dir>/mirrors/* got DisableWatch=false, want true")
+		}
+		if resolved[0].GitPollIntervalExplicit {
+			t.Fatalf("inherited git_poll_interval got GitPollIntervalExplicit=true, want false")
+		}
+
+		if !resolved[1].Config.DisableWatch {
+			t.Fatalf("AutoManaged repo got DisableWatch=false, want true")
+		}
+
+		if resolved[2].Config.DisableWatch {
+			t.Fatalf("local user workspace outside mirrors/ got DisableWatch=true, want false")
+		}
+		if !resolved[2].GitPollIntervalExplicit {
+			t.Fatalf("per-repo git_poll_interval override got GitPollIntervalExplicit=false, want true")
+		}
+
+		if resolved[3].Config.DisableWatch {
+			t.Fatalf("explicit per-repo disable_watch=false on mirror got DisableWatch=true, want false")
+		}
+	})
+
+	t.Run("resolve_single_entry_managed_mirrors_dir_and_defaults_override", func(t *testing.T) {
+		reg := RegistryConfig{
+			ManagedMirrorsDir: filepath.Join(tmp, "custom-mirrors"),
+		}
+		mirrorResolved, err := ResolveSingleRepoEntry(reg, RepoEntry{
+			Name:   "tree-db/treedb",
+			Path:   mirrorManagedCustom,
+			Pinned: true,
+		})
+		if err != nil {
+			t.Fatalf("ResolveSingleRepoEntry(mirror): %v", err)
+		}
+		if !mirrorResolved.Config.DisableWatch {
+			t.Fatalf("repo under ManagedMirrorsDir got DisableWatch=false, want true")
+		}
+
+		wsResolved, err := ResolveSingleRepoEntry(reg, RepoEntry{
+			Name: "user/local-checkout",
+			Path: localWorkspace,
+		})
+		if err != nil {
+			t.Fatalf("ResolveSingleRepoEntry(workspace): %v", err)
+		}
+		if wsResolved.Config.DisableWatch {
+			t.Fatalf("workspace outside ManagedMirrorsDir got DisableWatch=true, want false")
+		}
+
+		// Explicit reg.Defaults.DisableWatch = false must also preserve watching
+		// because auto-disable applies only when BOTH entry and defaults are nil.
+		regExplicitDefaultWatch := RegistryConfig{
+			ManagedMirrorsDir: filepath.Join(tmp, "custom-mirrors"),
+			Defaults: RepoSettings{
+				DisableWatch: m3BoolPtr(false),
+			},
+		}
+		defaultWatchResolved, err := ResolveSingleRepoEntry(regExplicitDefaultWatch, RepoEntry{
+			Name:        "tree-db/treedb",
+			Path:        mirrorManagedCustom,
+			AutoManaged: true,
+		})
+		if err != nil {
+			t.Fatalf("ResolveSingleRepoEntry(defaults disable_watch=false): %v", err)
+		}
+		if defaultWatchResolved.Config.DisableWatch {
+			t.Fatalf("explicit defaults.disable_watch=false got DisableWatch=true, want false")
+		}
+	})
+}

@@ -326,10 +326,12 @@ type MountedRepo struct {
 	Memory                     *memory.Service
 	Pinned                     bool
 	AutoManaged                bool
+	GitPollIntervalExplicit    bool
 	GitHubPollIntervalExplicit bool
 	AddedAt                    time.Time
 	AddedBy                    string
 	EmbedStatus                BackfillStatus
+	lastTouchedUnixNano        atomic.Int64
 
 	mu         *sync.RWMutex
 	lifeMu     sync.Mutex
@@ -581,6 +583,36 @@ func (m *MultiDaemon) now() time.Time {
 		return m.nowFn()
 	}
 	return time.Now().UTC()
+}
+
+// effectiveGitPollInterval computes the adaptive git poll cadence for mr:
+//   - Pinned repos or repos with an explicit per-repo git_poll_interval keep
+//     their configured git_poll_interval (e.g. 60s).
+//   - Unpinned repos back off by idle age since last use:
+//     < 1h: max(base, 2m); 1h..24h: max(base, 10m); >= 24h: max(base, 30m).
+func (m *MultiDaemon) effectiveGitPollInterval(mr *MountedRepo) time.Duration {
+	if mr == nil {
+		return 0
+	}
+	base := mr.ActiveConfig().GitPollInterval
+	if base <= 0 {
+		return 0
+	}
+	now := m.now()
+	lastActivity := mr.AddedAt
+	if ns := mr.lastTouchedUnixNano.Load(); ns > 0 {
+		if touched := time.Unix(0, ns).UTC(); touched.After(lastActivity) {
+			lastActivity = touched
+		}
+	}
+	if m != nil && m.control != nil {
+		if lastUsed := m.control.RepoLastUsedAt(mr.Name); lastUsed.After(lastActivity) {
+			if m.nowFn == nil || mr.lastTouchedUnixNano.Load() == 0 || !lastUsed.After(now.Add(5*time.Second)) {
+				lastActivity = lastUsed
+			}
+		}
+	}
+	return computeAdaptiveGitPollInterval(base, mr.IsPinned(), mr.GitPollIntervalExplicit, lastActivity, now)
 }
 
 // effectiveGitHubPollInterval computes the adaptive GitHub poll cadence for mr:
@@ -908,7 +940,14 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 	if err != nil {
 		return nil, fmt.Errorf("open store for %q: %w", name, err)
 	}
-	d, err := New(st, Options{GitHubClient: m.opts.GitHubClient, Logf: repoLogf, MaintainSem: m.maintainSem})
+	d, err := New(st, Options{
+		GitHubClient:             m.opts.GitHubClient,
+		Logf:                     repoLogf,
+		MaintainSem:              m.maintainSem,
+		GitPollSem:               m.opts.GitPollSem,
+		GitHubPollSem:            m.opts.GitHubPollSem,
+		DisablePollStartupJitter: m.opts.DisablePollStartupJitter,
+	})
 	if err != nil {
 		_ = st.Close()
 		return nil, fmt.Errorf("init daemon for %q: %w", name, err)
@@ -927,6 +966,7 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 		Memory:                     d.Memory(),
 		Pinned:                     item.Pinned,
 		AutoManaged:                item.AutoManaged,
+		GitPollIntervalExplicit:    item.GitPollIntervalExplicit,
 		GitHubPollIntervalExplicit: item.GitHubPollIntervalExplicit,
 		AddedAt:                    addedAt,
 		AddedBy:                    item.AddedBy,
@@ -934,6 +974,9 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 		lifeCtx:                    lifeCtx,
 		lifeCancel:                 lifeCancel,
 	}
+	d.SetGitPollIntervalFn(func() time.Duration {
+		return m.effectiveGitPollInterval(mr)
+	})
 	d.SetGitHubPollIntervalFn(func() time.Duration {
 		return m.effectiveGitHubPollInterval(mr)
 	})
@@ -3206,6 +3249,30 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	}, nil
 }
 
+// TouchRepo records repository activity and wakes git and GitHub pollers so an
+// idle unpinned repository polls immediately upon activity.
+func (m *MultiDaemon) TouchRepo(name, agentID, tool string) {
+	if m == nil {
+		return
+	}
+	now := m.now()
+	mr, err := m.resolveRepoHTTP(name)
+	if err == nil && mr != nil {
+		mr.lastTouchedUnixNano.Store(now.UnixNano())
+		if m.control != nil {
+			m.control.TouchRepo(mr.Name, agentID, tool)
+		}
+		if mr.Daemon != nil {
+			mr.Daemon.WakeGitPoller()
+			mr.Daemon.NotifyGitHubPollScheduleChanged()
+		}
+		return
+	}
+	if m.control != nil {
+		m.control.TouchRepo(name, agentID, tool)
+	}
+}
+
 // SetRepoPinned updates a repository's pinned status live and persists it to repos.toml.
 func (m *MultiDaemon) SetRepoPinned(name string, pinned bool) error {
 	mr, err := m.resolveRepoHTTP(name)
@@ -3217,6 +3284,11 @@ func (m *MultiDaemon) SetRepoPinned(name string, pinned bool) error {
 	mr.Pinned = pinned
 	m.mu.Unlock()
 	if changed && mr.Daemon != nil {
+		if pinned {
+			mr.Daemon.WakeGitPoller()
+		} else {
+			mr.Daemon.notifyGitPollScheduleChanged()
+		}
 		mr.Daemon.NotifyGitHubPollScheduleChanged()
 	}
 	m.invalidateStatusCache()

@@ -284,6 +284,7 @@ type NamedRepoConfig struct {
 	Config                     Config
 	Pinned                     bool
 	AutoManaged                bool
+	GitPollIntervalExplicit    bool
 	GitHubPollIntervalExplicit bool
 	AddedAt                    time.Time
 	AddedBy                    string
@@ -691,6 +692,10 @@ func SaveRegistry(path string, reg RegistryConfig) error {
 
 // ResolveSingleRepoEntry resolves one RepoEntry against reg.Defaults into a validated NamedRepoConfig.
 func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfig, error) {
+	return resolveSingleRepoEntry(reg, entry, "")
+}
+
+func resolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry, registryPath string) (NamedRepoConfig, error) {
 	repoPath := expandHomePath(entry.Path)
 	if repoPath == "" {
 		return NamedRepoConfig{}, errors.New("path is required")
@@ -711,6 +716,9 @@ func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfi
 	}
 	if err := applyRepoSettings(&cfg, entry.RepoSettings); err != nil {
 		return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
+	}
+	if entry.RepoSettings.DisableWatch == nil && reg.Defaults.DisableWatch == nil && isManagedMirrorRepoEntry(reg, entry, cfg.RepoDir, registryPath) {
+		cfg.DisableWatch = true
 	}
 	cfg.SocketPath = ""
 	cfg.HTTPAddr = ""
@@ -792,10 +800,78 @@ func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfi
 		Config:                     cfg,
 		Pinned:                     entry.Pinned,
 		AutoManaged:                entry.AutoManaged,
+		GitPollIntervalExplicit:    strings.TrimSpace(entry.RepoSettings.GitPollInterval) != "",
 		GitHubPollIntervalExplicit: strings.TrimSpace(entry.RepoSettings.GitHubPollInterval) != "",
 		AddedAt:                    addedAt,
 		AddedBy:                    strings.TrimSpace(entry.AddedBy),
 	}, nil
+}
+
+func isManagedMirrorRepoEntry(reg RegistryConfig, entry RepoEntry, repoDir, registryPath string) bool {
+	if entry.AutoManaged {
+		return true
+	}
+	if strings.TrimSpace(repoDir) == "" {
+		return false
+	}
+	if mDir := strings.TrimSpace(reg.ManagedMirrorsDir); mDir != "" && isPathStrictlyInsideDir(repoDir, mDir) {
+		return true
+	}
+	if regPath := strings.TrimSpace(expandHomePath(registryPath)); regPath != "" {
+		if isPathStrictlyInsideDir(repoDir, filepath.Join(filepath.Dir(regPath), "mirrors")) {
+			return true
+		}
+	} else if defReg := strings.TrimSpace(DefaultRegistryPath()); defReg != "" {
+		if isPathStrictlyInsideDir(repoDir, filepath.Join(filepath.Dir(defReg), "mirrors")) {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalPathWithAncestors(p string) string {
+	p = ExpandHomePath(p)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = filepath.Clean(abs)
+	} else {
+		p = filepath.Clean(p)
+	}
+	var tail []string
+	cur := p
+	for {
+		if realCur, err := filepath.EvalSymlinks(cur); err == nil {
+			res := filepath.Clean(realCur)
+			for i := len(tail) - 1; i >= 0; i-- {
+				res = filepath.Join(res, tail[i])
+			}
+			return filepath.Clean(res)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return p
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isPathStrictlyInsideDir(target, baseDir string) bool {
+	if strings.TrimSpace(target) == "" || strings.TrimSpace(baseDir) == "" {
+		return false
+	}
+	t := canonicalPathWithAncestors(target)
+	b := canonicalPathWithAncestors(baseDir)
+	if t == "" || b == "" || t == b {
+		return false
+	}
+	rel, err := filepath.Rel(b, t)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func normalizeRepoAliases(raw []string, name string) []string {
@@ -853,7 +929,7 @@ func ResolveRepoConfigs(reg RegistryConfig, registryPath string) ([]NamedRepoCon
 	out := make([]NamedRepoConfig, 0, len(reg.Repos))
 
 	for i, entry := range reg.Repos {
-		item, err := ResolveSingleRepoEntry(reg, entry)
+		item, err := resolveSingleRepoEntry(reg, entry, registryPath)
 		if err != nil {
 			return nil, "", "", fmt.Errorf("repos[%d]: %w", i, err)
 		}
