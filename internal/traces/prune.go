@@ -1372,7 +1372,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						}
 						// decodeSpanRecordWithScratch renames legacy log_event prompt
 						// rows to user_input; bump pruneMutationGen when stripping
-						// persists such a rewrite so trace_summaries drops log_event.
+						// persists such a rewrite.
 						if !opNameRewritten && rec.OpName == "user_input" {
 							storedOp, opErr := spanOpNameFromJSON(doc, &opScratch)
 							if opErr != nil {
@@ -1424,7 +1424,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 							s.pruneStripGen.Add(1)
 							// Only bump pruneMutationGen when summary metadata
 							// actually changed (error group or normalized op_name changed);
-							// ordinary payload strips leave trace_summaries fields untouched.
+							// ordinary payload strips leave span metadata fields untouched.
 							if errorGroupChanged || opNameRewritten {
 								s.pruneMutationGen.Add(1)
 							}

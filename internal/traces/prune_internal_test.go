@@ -1179,11 +1179,6 @@ func TestTraceStore_PruneStripLegacyPromptBumpsMutationGen(t *testing.T) {
 	if _, err := doccodec.InsertBatchJSON(col, [][]byte{SpanKey(rec.TraceID, rec.SpanID)}, [][]byte{raw}); err != nil {
 		t.Fatalf("InsertBatchJSON legacy span: %v", err)
 	}
-	// Seed a summary with stale RootOpName="log_event" and verify Prune bumps
-	// pruneMutationGen so summaries are reconciled after stripping attributes.
-	if err := ts.backfillAllSummaries(ctx); err != nil {
-		t.Fatalf("backfillAllSummaries: %v", err)
-	}
 	mutBefore := ts.pruneMutationGen.Load()
 
 	pr, err := ts.Prune(ctx, now)
@@ -1200,12 +1195,9 @@ func TestTraceStore_PruneStripLegacyPromptBumpsMutationGen(t *testing.T) {
 	if err != nil || !ok || !got.PayloadStripped || got.OpName != "user_input" {
 		t.Fatalf("after Prune: ok=%v err=%v got=%+v", ok, err, got)
 	}
-	if err := ts.backfillAllSummaries(ctx); err != nil {
-		t.Fatalf("backfillAllSummaries post-prune: %v", err)
-	}
 	listed, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 10})
 	if err != nil || len(listed.Traces) != 1 || listed.Traces[0].RootOpName != "user_input" {
-		t.Fatalf("expected RootOpName=user_input after prune+reconcile, got %+v err=%v", listed.Traces, err)
+		t.Fatalf("expected RootOpName=user_input after prune, got %+v err=%v", listed.Traces, err)
 	}
 }
 
