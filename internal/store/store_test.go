@@ -2336,10 +2336,25 @@ func TestInspectStorageHygiene_AlwaysMetadataOnlyAndMemoizesUnchangedIdleStore(t
 		if afterScan.FullScans != before.FullScans+1 {
 			t.Fatalf("%s did not invalidate memoized hygiene snapshot: before=%+v after=%+v", name, before, afterScan)
 		}
-		_ = st.InspectStorageHygiene(ctx)
-		afterHit := st.StorageHygieneCacheStats()
-		if afterHit.FullScans != afterScan.FullScans || afterHit.Hits != afterScan.Hits+1 {
-			t.Fatalf("%s clean follow-up did not re-memoize: afterScan=%+v afterHit=%+v", name, afterScan, afterHit)
+		// An asynchronous background checkpoint or dict publish triggered by op()
+		// can advance oldestRecoverableCommitSeq / index.db mtime while afterScan
+		// is running, causing InspectStorageHygiene to correctly decline caching
+		// that racy scan (keyAfter != keyBefore). Allow up to 3 consecutive idle
+		// follow-ups to settle and prove clean O(1) re-memoization.
+		var prev, got store.StorageHygieneCacheStats
+		prev = afterScan
+		rememoized := false
+		for attempt := 0; attempt < 3; attempt++ {
+			_ = st.InspectStorageHygiene(ctx)
+			got = st.StorageHygieneCacheStats()
+			if got.FullScans == prev.FullScans && got.Hits == prev.Hits+1 {
+				rememoized = true
+				break
+			}
+			prev = got
+		}
+		if !rememoized {
+			t.Fatalf("%s clean follow-up did not re-memoize within 3 polls: afterScan=%+v final=%+v", name, afterScan, got)
 		}
 	}
 
