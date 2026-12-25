@@ -326,18 +326,21 @@ echo "Harness transcribed page $TREEDB_PDF_OCR_PAGE"
 }
 
 type recordingPageOCR struct {
-	version       string
-	delay         time.Duration
-	failPage      int
-	mu            sync.Mutex
-	pagesCalled   []int
-	inFlight      int
-	maxConcurrent int
+	version          string
+	delay            time.Duration
+	failPage         int
+	mu               sync.Mutex
+	pagesCalled      []int
+	inFlight         int
+	maxConcurrent    int
+	deadlineExceeded int
+	maxCallDuration  time.Duration
 }
 
 func (r *recordingPageOCR) Name() string    { return "recording-ocr" }
 func (r *recordingPageOCR) Version() string { return r.version }
 func (r *recordingPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum int) (string, error) {
+	start := time.Now()
 	if _, err := os.Stat(imagePath); err != nil {
 		return "", fmt.Errorf("missing image %s: %w", imagePath, err)
 	}
@@ -349,14 +352,25 @@ func (r *recordingPageOCR) OCRPage(ctx context.Context, imagePath string, pageNu
 	r.pagesCalled = append(r.pagesCalled, pageNum)
 	r.mu.Unlock()
 	defer func() {
+		elapsed := time.Since(start)
 		r.mu.Lock()
 		r.inFlight--
+		if elapsed > r.maxCallDuration {
+			r.maxCallDuration = elapsed
+		}
 		r.mu.Unlock()
 	}()
 	if r.delay > 0 {
+		timer := time.NewTimer(r.delay)
+		defer timer.Stop()
 		select {
-		case <-time.After(r.delay):
+		case <-timer.C:
 		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				r.mu.Lock()
+				r.deadlineExceeded++
+				r.mu.Unlock()
+			}
 			return "", ctx.Err()
 		}
 	}
@@ -566,8 +580,10 @@ func TestSelectiveOCROrchestrationModesConcurrencyAndCaps(t *testing.T) {
 	}
 
 	// (f) Slow injected PageOCR is stopped by ExtractOptions.OCRTimeout.
-	ocrSlow := &recordingPageOCR{version: "rec-slow", delay: 400 * time.Millisecond}
-	slowStart := time.Now()
+	// Measure OCRPage cancellation directly instead of wall-clocking the
+	// surrounding lit is-complex/parse/screenshot shell subprocesses.
+	const slowDelay = 5 * time.Second
+	ocrSlow := &recordingPageOCR{version: "rec-slow", delay: slowDelay}
 	if docSlow, err := extMixed.Extract(ctx, pdfPath, extract.ExtractOptions{
 		OCRMode:    "auto",
 		OCR:        ocrSlow,
@@ -575,8 +591,15 @@ func TestSelectiveOCROrchestrationModesConcurrencyAndCaps(t *testing.T) {
 	}); err != nil || docSlow.OCRFailedPages != 2 {
 		t.Fatalf("slow injected PageOCR = %+v, %v; want 2 failed pages", docSlow, err)
 	}
-	if elapsed := time.Since(slowStart); elapsed >= 350*time.Millisecond {
-		t.Fatalf("expected OCRTimeout=50ms to cancel slow injected PageOCR promptly, took %v", elapsed)
+	ocrSlow.mu.Lock()
+	gotCanceled := ocrSlow.deadlineExceeded
+	gotMaxCall := ocrSlow.maxCallDuration
+	ocrSlow.mu.Unlock()
+	if gotCanceled != 2 {
+		t.Fatalf("expected both slow OCRPage calls to fail with context.DeadlineExceeded, got %d", gotCanceled)
+	}
+	if gotMaxCall >= 2*time.Second {
+		t.Fatalf("expected OCRTimeout=50ms to cancel slow injected PageOCR well before %v, max call took %v", slowDelay, gotMaxCall)
 	}
 
 	// (g) Harness exiting 0 with empty stdout preserves existing digital text on complex page and continues indexing.
