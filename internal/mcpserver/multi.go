@@ -499,7 +499,33 @@ func (s *Server) repoAliasesFor(raw string) []string {
 	return repoAliasesFromEntries(entries, trimmed)
 }
 
+type repoActivityNoter interface {
+	NoteRepoActivity(name string)
+}
+
+func (s *Server) noteRepoActivity(name string) {
+	if s == nil || s.dynCtrl == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || strings.EqualFold(trimmed, "global") {
+		return
+	}
+	if noter, ok := s.dynCtrl.(repoActivityNoter); ok {
+		noter.NoteRepoActivity(trimmed)
+	}
+}
+
 func (s *Server) resolveOneTarget(requested string) (RepoTarget, error) {
+	t, err := s.resolveOneTargetRaw(requested)
+	if err != nil {
+		return RepoTarget{}, err
+	}
+	s.noteRepoActivity(t.Name)
+	return t, nil
+}
+
+func (s *Server) resolveOneTargetRaw(requested string) (RepoTarget, error) {
 	targets := s.allTargets()
 	req := strings.TrimSpace(requested)
 	if req == "" {
@@ -607,7 +633,7 @@ func (s *Server) resolveSearchTargets(sel repoSelector) ([]RepoTarget, error) {
 		seen := make(map[string]struct{}, len(sel.Repos))
 		out := make([]RepoTarget, 0, len(sel.Repos))
 		for _, r := range sel.Repos {
-			t, err := s.resolveOneTarget(r)
+			t, err := s.resolveOneTargetRaw(r)
 			if err != nil {
 				return nil, err
 			}
@@ -616,6 +642,7 @@ func (s *Server) resolveSearchTargets(sel repoSelector) ([]RepoTarget, error) {
 				continue
 			}
 			seen[key] = struct{}{}
+			s.noteRepoActivity(t.Name)
 			out = append(out, t)
 		}
 		if len(out) == 0 {
@@ -639,6 +666,15 @@ func (s *Server) globalMemoryTarget() (RepoTarget, bool) {
 }
 
 func (s *Server) resolveMemoryTarget(requestedRepo, namespace string) (RepoTarget, error) {
+	t, err := s.resolveMemoryTargetRaw(requestedRepo, namespace)
+	if err != nil {
+		return RepoTarget{}, err
+	}
+	s.noteRepoActivity(t.Name)
+	return t, nil
+}
+
+func (s *Server) resolveMemoryTargetRaw(requestedRepo, namespace string) (RepoTarget, error) {
 	req := strings.TrimSpace(requestedRepo)
 	ns := strings.TrimSpace(namespace)
 	if strings.EqualFold(req, "global") {
@@ -652,7 +688,7 @@ func (s *Server) resolveMemoryTarget(requestedRepo, namespace string) (RepoTarge
 			return gt, nil
 		}
 	}
-	return s.resolveOneTarget(req)
+	return s.resolveOneTargetRaw(req)
 }
 
 func (s *Server) resolveMemorySearchTargets(sel repoSelector, namespace string) ([]RepoTarget, error) {
@@ -670,7 +706,7 @@ func (s *Server) resolveMemorySearchTargets(sel repoSelector, namespace string) 
 		seen := make(map[string]struct{}, len(sel.Repos))
 		out := make([]RepoTarget, 0, len(sel.Repos))
 		for _, r := range sel.Repos {
-			t, err := s.resolveMemoryTarget(r, "")
+			t, err := s.resolveMemoryTargetRaw(r, "")
 			if err != nil {
 				return nil, err
 			}
@@ -679,6 +715,7 @@ func (s *Server) resolveMemorySearchTargets(sel repoSelector, namespace string) 
 				continue
 			}
 			seen[key] = struct{}{}
+			s.noteRepoActivity(t.Name)
 			out = append(out, t)
 		}
 		if len(out) == 0 {

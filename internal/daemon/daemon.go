@@ -213,6 +213,7 @@ type Daemon struct {
 	syncRepoPathsFn func(context.Context, *store.Store, []string, ingest.RepoSyncOptions) (ingest.RepoSyncStats, error)
 	syncGitHubFn    func(context.Context, *store.Store, *ingest.GitHubClient, bool, ingest.GitHubSyncOptions) (ingest.GitHubSyncStats, error)
 	maintainFn      func(context.Context, *store.Store, bool, bool) (collections.TextIndexMaintenanceManagerStats, error)
+	pollGitFn       func(context.Context, bool) (*ingest.GitPullResult, *ingest.RepoSyncStats, error, error)
 
 	reopenCooldown    time.Duration
 	reopenMaxCooldown time.Duration
@@ -232,35 +233,41 @@ type Daemon struct {
 	gitPollMu   sync.Mutex
 	syncMu      sync.Mutex
 	maintainSem chan struct{}
+	gitPollSem  chan struct{}
+	ghPollSem   chan struct{}
 
-	stateMu            sync.Mutex
-	startedAt          time.Time
-	watching           bool
-	watchDegraded      bool
-	watchedDirs        int
-	gitPolling         bool
-	gitPullsApplied    int64
-	gitSyncPending     bool
-	githubPolling      bool
-	repoChangesApplied int64
-	storageGen         uint64
-	initialSyncing     bool
-	lastGitPoll        time.Time
-	lastRepoSync       time.Time
-	lastGitHubSync     time.Time
-	lastMaintain       time.Time
-	lastGitSkip        string
-	lastGitError       string
-	lastRepoError      string
-	lastGitHubError    string
-	ghRateLogUntil     time.Time
-	ghPollIntervalFn   func() time.Duration
+	stateMu                  sync.Mutex
+	startedAt                time.Time
+	watching                 bool
+	watchDegraded            bool
+	watchedDirs              int
+	gitPolling               bool
+	gitPullsApplied          int64
+	gitSyncPending           bool
+	githubPolling            bool
+	repoChangesApplied       int64
+	storageGen               uint64
+	initialSyncing           bool
+	lastGitPoll              time.Time
+	lastRepoSync             time.Time
+	lastGitHubSync           time.Time
+	lastMaintain             time.Time
+	lastGitSkip              string
+	lastGitError             string
+	lastRepoError            string
+	lastGitHubError          string
+	ghRateLogUntil           time.Time
+	gitPollIntervalFn        func() time.Duration
+	ghPollIntervalFn         func() time.Duration
+	disablePollStartupJitter bool
 
 	// Next attempt at PDFs that could not be read completely, see doc_retry.go.
 	docRetryMu       sync.Mutex
 	docRetryAt       time.Time // zero = none
 	docRetryWakeCh   chan struct{}
 	docRetryMinDelay time.Duration
+	gitPollWakeCh    chan struct{}
+	gitPollSchedCh   chan struct{}
 	ghPollWakeCh     chan struct{}
 
 	storageMu          sync.Mutex
@@ -289,11 +296,25 @@ type Options struct {
 	// multiple Daemon instances in a MultiDaemon process. Lock order is always
 	// maintainSem -> syncMu -> stateMu.
 	MaintainSem chan struct{}
+	// GitPollSem optionally overrides the process-wide git poll concurrency
+	// semaphore (default: capacity 2).
+	GitPollSem chan struct{}
+	// GitHubPollSem optionally overrides the process-wide GitHub poll
+	// concurrency semaphore (default: capacity 2).
+	GitHubPollSem chan struct{}
+	// GitPollIntervalFn optionally computes the effective git poll interval
+	// dynamically before each poll wait (e.g. MultiDaemon tiered idle backoff
+	// for unpinned repos). When nil or returning <= 0, Daemon uses
+	// cfg.GitPollInterval.
+	GitPollIntervalFn func() time.Duration
 	// GitHubPollIntervalFn optionally computes the effective GitHub poll
 	// interval dynamically before each poll wait (e.g. MultiDaemon tiered
 	// cadence for unpinned/idle repos). When nil or returning <= 0, Daemon
 	// uses cfg.GitHubPollInterval.
 	GitHubPollIntervalFn func() time.Duration
+	// DisablePollStartupJitter disables deterministic FNV-1a startup jitter
+	// before the first periodic git/GitHub poll tick when true.
+	DisablePollStartupJitter bool
 }
 
 func githubSyncAllowedForConfig(cfg config.Config) bool {
@@ -351,21 +372,27 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 			engine: eng,
 			mem:    memSvc,
 		},
-		ghClient:          ghClient,
-		logf:              logf,
-		enablePprof:       opts.EnablePprof,
-		syncRepoFn:        ingest.SyncRepo,
-		maintainSem:       opts.MaintainSem,
-		reopenCooldown:    defaultReopenCooldown,
-		reopenMaxCooldown: defaultMaxReopenCooldown,
-		nowFn:             time.Now,
-		openStoreFn:       openDaemonStore,
-		reopenWakeCh:      make(chan struct{}, 1),
-		startedAt:         time.Now().UTC(),
-		ghPollIntervalFn:  opts.GitHubPollIntervalFn,
-		ghPollWakeCh:      make(chan struct{}, 1),
-		docRetryWakeCh:    make(chan struct{}, 1),
-		docRetryMinDelay:  docRetryMinDelay,
+		ghClient:                 ghClient,
+		logf:                     logf,
+		enablePprof:              opts.EnablePprof,
+		syncRepoFn:               ingest.SyncRepo,
+		maintainSem:              opts.MaintainSem,
+		gitPollSem:               resolvePollSem(opts.GitPollSem, defaultProcessGitPollSem),
+		ghPollSem:                resolvePollSem(opts.GitHubPollSem, defaultProcessGitHubPollSem),
+		reopenCooldown:           defaultReopenCooldown,
+		reopenMaxCooldown:        defaultMaxReopenCooldown,
+		nowFn:                    time.Now,
+		openStoreFn:              openDaemonStore,
+		reopenWakeCh:             make(chan struct{}, 1),
+		startedAt:                time.Now().UTC(),
+		gitPollIntervalFn:        opts.GitPollIntervalFn,
+		ghPollIntervalFn:         opts.GitHubPollIntervalFn,
+		disablePollStartupJitter: opts.DisablePollStartupJitter,
+		gitPollWakeCh:            make(chan struct{}, 1),
+		gitPollSchedCh:           make(chan struct{}, 1),
+		ghPollWakeCh:             make(chan struct{}, 1),
+		docRetryWakeCh:           make(chan struct{}, 1),
+		docRetryMinDelay:         docRetryMinDelay,
 	}
 	if len(cfg.Aliases) > 0 {
 		cp := append([]string(nil), cfg.Aliases...)
@@ -1606,19 +1633,142 @@ func (d *Daemon) StartBackgroundSync(ctx context.Context) func() {
 }
 
 func (d *Daemon) runGitPoller(ctx context.Context) {
-	// Run an immediate poll on startup so clean mirrors catch up without waiting
-	// a full interval (including when --skip-initial-sync is set).
-	_, _, _, _ = d.pollGitAndSync(ctx, false)
-	ticker := time.NewTicker(d.cfg.GitPollInterval)
-	defer ticker.Stop()
-	for {
+	// Drain any pre-start wake signal since the immediate startup poll below
+	// will synchronize against the remote right away.
+	if d.gitPollWakeCh != nil {
 		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			_, _, _, _ = d.pollGitAndSync(ctx, false)
+		case <-d.gitPollWakeCh:
+		default:
 		}
 	}
+
+	// Run an immediate poll on startup so clean mirrors catch up without waiting
+	// a full interval (including when --skip-initial-sync is set), gated through
+	// gitPollSem so mounted repos never fork unbounded git fetch subprocesses.
+	if !d.runGitPollTickGated(ctx) {
+		return
+	}
+
+	// Drain any pre-start schedule notification buffered by SetGitPollIntervalFn
+	// during mount before reading the initial periodic interval.
+	if d.gitPollSchedCh != nil {
+		select {
+		case <-d.gitPollSchedCh:
+		default:
+		}
+	}
+
+	firstPeriodic := true
+	for {
+		interval := d.effectiveGitPollInterval()
+		if interval <= 0 {
+			return
+		}
+		waitStart := d.now()
+		jitter := d.startupJitterForInterval(interval, firstPeriodic)
+		firstPeriodic = false
+
+		for {
+			targetWait := interval + jitter
+			remaining := targetWait - d.now().Sub(waitStart)
+			if remaining <= 0 {
+				break
+			}
+			sleepFor := remaining
+			if d.cfg.GitPollInterval > 0 && sleepFor > d.cfg.GitPollInterval {
+				// Re-evaluate long adaptive waits (e.g. 30m idle) at the base
+				// cadence (e.g. 60s) while preserving waitStart so passive
+				// telemetry updates also shorten backoff promptly.
+				sleepFor = d.cfg.GitPollInterval
+			}
+			timer := time.NewTimer(sleepFor)
+			wokeImmediate := false
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+				interval = d.effectiveGitPollInterval()
+				if interval <= 0 {
+					return
+				}
+				if jitter > 0 {
+					jitter = d.startupJitterForInterval(interval, true)
+				}
+			case <-d.gitPollSchedCh:
+				timer.Stop()
+				interval = d.effectiveGitPollInterval()
+				if interval <= 0 {
+					return
+				}
+				if jitter > 0 {
+					jitter = d.startupJitterForInterval(interval, true)
+				}
+			case <-d.gitPollWakeCh:
+				timer.Stop()
+				wokeImmediate = true
+			}
+			if wokeImmediate {
+				break
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if !d.runGitPollTickGated(ctx) {
+			return
+		}
+	}
+}
+
+// SetGitPollIntervalFn installs or replaces the dynamic git poll interval
+// resolver and notifies the git poller loop so schedule changes take effect
+// promptly.
+func (d *Daemon) SetGitPollIntervalFn(fn func() time.Duration) {
+	if d == nil {
+		return
+	}
+	d.stateMu.Lock()
+	d.gitPollIntervalFn = fn
+	d.stateMu.Unlock()
+	d.notifyGitPollScheduleChanged()
+}
+
+// WakeGitPoller wakes an active git poller loop so an idle or newly pinned
+// repository polls immediately and transitions to its updated cadence.
+func (d *Daemon) WakeGitPoller() {
+	if d == nil || d.gitPollWakeCh == nil {
+		return
+	}
+	select {
+	case d.gitPollWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Daemon) notifyGitPollScheduleChanged() {
+	if d == nil || d.gitPollSchedCh == nil {
+		return
+	}
+	select {
+	case d.gitPollSchedCh <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Daemon) effectiveGitPollInterval() time.Duration {
+	if d == nil || d.cfg.GitPollInterval <= 0 {
+		return 0
+	}
+	d.stateMu.Lock()
+	fn := d.gitPollIntervalFn
+	d.stateMu.Unlock()
+	if fn != nil {
+		if eff := fn(); eff > 0 {
+			return eff
+		}
+	}
+	return d.cfg.GitPollInterval
 }
 
 // SetGitHubPollIntervalFn installs or replaces the dynamic GitHub poll interval
@@ -1661,14 +1811,27 @@ func (d *Daemon) effectiveGitHubPollInterval() time.Duration {
 }
 
 func (d *Daemon) runGitHubPoller(ctx context.Context) {
+	// Drain any pre-start schedule notification buffered by SetGitHubPollIntervalFn
+	// during mount so startup jitter is preserved before the first periodic tick.
+	if d.ghPollWakeCh != nil {
+		select {
+		case <-d.ghPollWakeCh:
+		default:
+		}
+	}
+
+	firstPeriodic := true
 	for {
 		interval := d.effectiveGitHubPollInterval()
 		if interval <= 0 {
 			return
 		}
 		waitStart := d.now()
+		jitter := d.startupJitterForInterval(interval, firstPeriodic)
+		firstPeriodic = false
 		for {
-			remaining := interval - d.now().Sub(waitStart)
+			targetWait := interval + jitter
+			remaining := targetWait - d.now().Sub(waitStart)
 			if remaining <= 0 {
 				break
 			}
@@ -1690,18 +1853,26 @@ func (d *Daemon) runGitHubPoller(ctx context.Context) {
 				if interval <= 0 {
 					return
 				}
+				if jitter > 0 {
+					jitter = d.startupJitterForInterval(interval, true)
+				}
 			case <-d.ghPollWakeCh:
 				timer.Stop()
 				interval = d.effectiveGitHubPollInterval()
 				if interval <= 0 {
 					return
 				}
+				if jitter > 0 {
+					jitter = d.startupJitterForInterval(interval, true)
+				}
 			}
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		d.runGitHubPollTick(ctx)
+		if !d.runGitHubPollTickGated(ctx) {
+			return
+		}
 	}
 }
 
