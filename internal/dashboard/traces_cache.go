@@ -108,6 +108,8 @@ type tracesCacheKey struct {
 	hasPrincipal         bool
 	principalAllowBypass bool
 	principalTenantID    string
+	principalHasACLs     bool
+	principalACLGroups   string
 }
 
 func encodeScopeList(in []string) string {
@@ -176,6 +178,8 @@ func makeTracesCacheKey(ctx context.Context, store *traces.TraceStore, req trace
 		k.hasPrincipal = true
 		k.principalAllowBypass = p.AllowBypass
 		k.principalTenantID = p.TenantID
+		k.principalHasACLs = len(p.ACLGroups) > 0
+		k.principalACLGroups = encodeScopeList(p.ACLGroups)
 	}
 	return k
 }

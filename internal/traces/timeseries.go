@@ -121,9 +121,9 @@ func (c *tsBucketCell) point(startNs int64) TimeseriesPoint {
 
 // ComputeTimeseries returns totals per UTC hour or day over the requested
 // window, executed natively on TreeDB typed_column_part columnar sidecars via
-// ScanProjectedColumnsParallel. It falls back to row scanning only when
-// columnar sidecars are disabled or when Stage 0 array-valued ACLGroups
-// scoping is requested.
+// ScanProjectedColumnsParallel (including native string_list pushdown for
+// Scope.ACLGroups). It falls back to row scanning only when columnar sidecars
+// are disabled or an explicit MaxScanSpans cap is exceeded.
 func (s *TraceStore) ComputeTimeseries(ctx context.Context, q TimeseriesQuery) (Timeseries, error) {
 	res := Timeseries{
 		Step:            q.Step,
@@ -173,8 +173,7 @@ func (s *TraceStore) ComputeTimeseries(ctx context.Context, q TimeseriesQuery) (
 		return res, fmt.Errorf("%w: at most %d days with step=%s", ErrInvalidQuery, maxSteps*step/(24*hourNs), q.Step)
 	}
 
-	columnarEligible := s.columnarEnabled && (f.scope == nil || len(f.scope.aclGroups) == 0)
-	if columnarEligible {
+	if s.columnarEnabled {
 		colRes, fallback, err := s.computeTimeseriesColumnarWithRetry(ctx, q, f, step, q.MaxScanSpans)
 		if err != nil {
 			return res, err

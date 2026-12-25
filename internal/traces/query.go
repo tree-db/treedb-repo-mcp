@@ -62,6 +62,7 @@ type compiledScope struct {
 	tenantID       string
 	allowedRepos   map[string]struct{}
 	aclGroups      map[string]struct{}
+	aclGroupList   []string
 	redactPayloads bool
 }
 
@@ -88,6 +89,13 @@ func compileScope(sc *SecurityContext) *compiledScope {
 			if low := strings.ToLower(strings.TrimSpace(g)); low != "" {
 				cs.aclGroups[low] = struct{}{}
 			}
+		}
+		if len(cs.aclGroups) > 0 {
+			cs.aclGroupList = make([]string, 0, len(cs.aclGroups))
+			for g := range cs.aclGroups {
+				cs.aclGroupList = append(cs.aclGroupList, g)
+			}
+			slices.Sort(cs.aclGroupList)
 		}
 	}
 	return cs

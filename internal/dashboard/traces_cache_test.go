@@ -234,7 +234,7 @@ func TestTracesListCache_RLSScopeIsolation(t *testing.T) {
 			kEmpty, kBlankTenant, kBlankRepo, kBlankACL)
 	}
 
-	// Engine RLS Principal in request context must partition cache keys.
+	// Engine RLS Principal in request context must partition cache keys, including ACLGroups.
 	kNoPrin := makeTracesCacheKey(context.Background(), ts, traces.ListTracesQuery{Limit: 10}, "24h")
 	kPrinA := makeTracesCacheKey(collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "tenant-a"}), ts, traces.ListTracesQuery{Limit: 10}, "24h")
 	kPrinB := makeTracesCacheKey(collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "tenant-b"}), ts, traces.ListTracesQuery{Limit: 10}, "24h")
@@ -242,6 +242,66 @@ func TestTracesListCache_RLSScopeIsolation(t *testing.T) {
 	if kNoPrin == kPrinA || kPrinA == kPrinB || kPrinA == kBypass || kNoPrin == kBypass {
 		t.Fatalf("expected distinct cache keys for engine RLS principals: none=%+v a=%+v b=%+v bypass=%+v",
 			kNoPrin, kPrinA, kPrinB, kBypass)
+	}
+
+	kPrinABlankACL := makeTracesCacheKey(collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "tenant-a", ACLGroups: []string{" "}}), ts, traces.ListTracesQuery{Limit: 10}, "24h")
+	kPrinAEng := makeTracesCacheKey(collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "tenant-a", ACLGroups: []string{"eng"}}), ts, traces.ListTracesQuery{Limit: 10}, "24h")
+	kPrinASec := makeTracesCacheKey(collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "tenant-a", ACLGroups: []string{"sec"}}), ts, traces.ListTracesQuery{Limit: 10}, "24h")
+	kPrinAEngSec1 := makeTracesCacheKey(collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "tenant-a", ACLGroups: []string{"ENG", " sec "}}), ts, traces.ListTracesQuery{Limit: 10}, "24h")
+	kPrinAEngSec2 := makeTracesCacheKey(collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "tenant-a", ACLGroups: []string{"sec", "eng"}}), ts, traces.ListTracesQuery{Limit: 10}, "24h")
+	if kPrinA == kPrinABlankACL || kPrinA == kPrinAEng || kPrinABlankACL == kPrinAEng || kPrinAEng == kPrinASec || kPrinAEng == kPrinAEngSec1 {
+		t.Fatalf("expected distinct cache keys for distinct Principal.ACLGroups: nil=%+v blank=%+v eng=%+v sec=%+v engsec=%+v",
+			kPrinA, kPrinABlankACL, kPrinAEng, kPrinASec, kPrinAEngSec1)
+	}
+	if kPrinAEngSec1 != kPrinAEngSec2 {
+		t.Fatalf("expected equivalent normalized Principal.ACLGroups to share cache key: %+v != %+v", kPrinAEngSec1, kPrinAEngSec2)
+	}
+
+	// End-to-end HTTP cache isolation under EnableEngineRLS with distinct Principal.ACLGroups on the same TenantID.
+	rlsTS, err := traces.OpenTraceStore(filepath.Join(t.TempDir(), "traces-rls-acl"), traces.TraceStoreOptions{EnableEngineRLS: true})
+	if err != nil {
+		t.Fatalf("OpenTraceStore rls: %v", err)
+	}
+	defer rlsTS.Close()
+	if _, err := rlsTS.WriteSpans(context.Background(), []traces.SpanRecord{
+		{TraceID: "t-eng", SpanID: "s1", TenantID: "tenant-a", ACLGroups: []string{"eng"}, OpName: "chat", Model: "m", StartNs: now},
+		{TraceID: "t-sec", SpanID: "s2", TenantID: "tenant-a", ACLGroups: []string{"sec"}, OpName: "chat", Model: "m", StartNs: now},
+	}); err != nil {
+		t.Fatalf("WriteSpans rls: %v", err)
+	}
+	hRLS := NewStandalone(nil, nil)
+	hRLS.SetTraceStore(rlsTS)
+	getWithPrincipal := func(p collections.Principal) []string {
+		req := httptest.NewRequest(http.MethodGet, "/api/traces?window=24h&limit=10", nil)
+		req = req.WithContext(collections.WithPrincipal(req.Context(), p))
+		rec := httptest.NewRecorder()
+		hRLS.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Traces []traces.TraceSummary `json:"traces"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		ids := make([]string, 0, len(out.Traces))
+		for _, tr := range out.Traces {
+			ids = append(ids, tr.TraceID)
+		}
+		return ids
+	}
+	if got := getWithPrincipal(collections.Principal{TenantID: "tenant-a", ACLGroups: []string{"eng"}}); len(got) != 1 || got[0] != "t-eng" {
+		t.Fatalf("eng principal got %v want [t-eng]", got)
+	}
+	if got := getWithPrincipal(collections.Principal{TenantID: "tenant-a", ACLGroups: []string{"sec"}}); len(got) != 1 || got[0] != "t-sec" {
+		t.Fatalf("sec principal got %v want [t-sec]", got)
+	}
+	if got := getWithPrincipal(collections.Principal{TenantID: "tenant-a", ACLGroups: []string{" "}}); len(got) != 0 {
+		t.Fatalf("blank-only ACL principal got %v want []", got)
+	}
+	if got := getWithPrincipal(collections.Principal{TenantID: "tenant-a", Roles: []string{"admin"}}); len(got) != 2 {
+		t.Fatalf("unrestricted admin principal got %v want 2 traces", got)
 	}
 }
 

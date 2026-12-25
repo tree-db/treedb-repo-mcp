@@ -1466,3 +1466,344 @@ func BenchmarkTraceTimeseriesColumnar(b *testing.B) {
 		})
 	}
 }
+
+func aclBenchSpanCount() int {
+	if raw := strings.TrimSpace(os.Getenv("TREEDB_TRACES_BENCH_SPANS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1000 {
+			return n
+		}
+	}
+	return 250000
+}
+
+func generateACLBenchBatch(base time.Time, startSeq, count, totalSpans int) []SpanRecord {
+	repos := []string{"snissn/gomap", "snissn/treedb-repo-mcp", "snissn/treedb-site", "snissn/treedb-bench"}
+	clients := []string{"agy", "codex", "claude"}
+	models := []string{"claude-sonnet-4-6", "gpt-5", "gemini-2.5-pro"}
+	tenants := []string{"tenant-alpha", "tenant-beta"}
+	errTypes := []string{"timeout", "rate_limit", "context_length", "tool_failure"}
+	ops := []string{"chat", "execute_tool", "agent.turn"}
+
+	// Realistic multi-group ACL distribution:
+	//   - team-rare-sec appears on ~2% of spans (1 in 50)
+	//   - team-eng-core appears on ~10% of spans (1 in 10)
+	//   - remaining spans hold 1-2 department/team groups or no ACL groups
+	baseGroups := []string{
+		"Team-Platform", "Team-Infra", "Team-Data", "Team-Product",
+		"Team-ML", "Team-Growth", "Team-Billing", "Team-Support",
+	}
+
+	const windowSpan = 30 * 24 * time.Hour
+	out := make([]SpanRecord, count)
+	for i := 0; i < count; i++ {
+		seq := startSeq + i
+		frac := float64(seq) / float64(max(totalSpans-1, 1))
+		ts := base.Add(-windowSpan + time.Duration(frac*float64(windowSpan)))
+
+		var acls []string
+		switch {
+		case seq%50 == 0:
+			acls = []string{"Team-Rare-Sec", baseGroups[seq%len(baseGroups)]}
+		case seq%10 == 0:
+			acls = []string{"Team-Eng-Core", baseGroups[(seq/10)%len(baseGroups)]}
+		case seq%7 != 0:
+			acls = []string{baseGroups[seq%len(baseGroups)]}
+		}
+
+		status := "ok"
+		errType := ""
+		errMsg := ""
+		if seq%20 == 0 {
+			status = "error"
+			errType = errTypes[(seq/20)%len(errTypes)]
+			errMsg = fmt.Sprintf("acl bench error kind=%s shard=%d", errType, seq%12)
+		}
+
+		out[i] = SpanRecord{
+			TraceID:           fmt.Sprintf("tr-%07d", seq/3),
+			SpanID:            fmt.Sprintf("sp-%07d", seq),
+			SessionID:         fmt.Sprintf("sess-%05d", seq%500),
+			AgentID:           fmt.Sprintf("agent-%02d", seq%16),
+			Client:            clients[seq%len(clients)],
+			Host:              "bench-host",
+			Repo:              repos[seq%len(repos)],
+			OpName:            ops[seq%len(ops)],
+			Provider:          "anthropic",
+			Model:             models[seq%len(models)],
+			Status:            status,
+			ErrorType:         errType,
+			ErrorMessage:      errMsg,
+			StartNs:           ts.UnixNano(),
+			DurationMs:        int64(20 + (seq*73)%2400),
+			InputTokens:       int64(800 + (seq%40)*50),
+			OutputTokens:      int64(150 + (seq%25)*20),
+			ReasoningTokens:   int64((seq % 6) * 40),
+			CacheReadTokens:   int64(400 + (seq%30)*40),
+			CacheCreateTokens: int64((seq % 5) * 30),
+			CostUSD:           0.002 + float64(seq%20)*0.00075,
+			TenantID:          tenants[seq%len(tenants)],
+			ACLGroups:         acls,
+		}
+	}
+	return out
+}
+
+func openOrBuildACLBenchStore(b *testing.B, label string, disableColumnar bool, totalSpans int, base time.Time) (*TraceStore, func()) {
+	b.Helper()
+	ctx := context.Background()
+	opts := TraceStoreOptions{
+		DisableColumnar: disableColumnar,
+		EnableBM25:      false,
+		EnableEngineRLS: true,
+	}
+
+	cacheRoot := strings.TrimSpace(os.Getenv("TREEDB_TRACES_BENCH_CACHE_DIR"))
+	var dir string
+	if cacheRoot != "" {
+		dir = filepath.Join(cacheRoot, fmt.Sprintf("acl-bench-%s-%d", label, totalSpans))
+		readyMarker := filepath.Join(dir, ".ready")
+		if _, err := os.Stat(readyMarker); err == nil {
+			ts, err := OpenTraceStore(dir, opts)
+			if err != nil {
+				b.Fatalf("OpenTraceStore cached(%s): %v", dir, err)
+			}
+			return ts, func() { _ = ts.Close() }
+		}
+		_ = os.RemoveAll(dir)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			b.Fatalf("MkdirAll(%s): %v", dir, err)
+		}
+	} else {
+		dir = filepath.Join(b.TempDir(), fmt.Sprintf("acl-bench-%s-%d", label, totalSpans))
+	}
+
+	ts, err := OpenTraceStore(dir, opts)
+	if err != nil {
+		b.Fatalf("OpenTraceStore(%s): %v", dir, err)
+	}
+	const batchSize = 2000
+	for off := 0; off < totalSpans; off += batchSize {
+		n := min(batchSize, totalSpans-off)
+		batch := generateACLBenchBatch(base, off, n, totalSpans)
+		if _, err := ts.WriteSpans(ctx, batch); err != nil {
+			_ = ts.Close()
+			b.Fatalf("WriteSpans(off=%d): %v", off, err)
+		}
+	}
+	if err := ts.SyncDurable(); err != nil {
+		_ = ts.Close()
+		b.Fatalf("SyncDurable: %v", err)
+	}
+	if !disableColumnar {
+		if _, err := ts.CompactColumnParts(ctx); err != nil {
+			_ = ts.Close()
+			b.Fatalf("CompactColumnParts: %v", err)
+		}
+		if err := ts.SyncDurable(); err != nil {
+			_ = ts.Close()
+			b.Fatalf("SyncDurable post-compact: %v", err)
+		}
+	}
+	if cacheRoot != "" {
+		_ = os.WriteFile(filepath.Join(dir, ".ready"), []byte("ok\n"), 0o644)
+	}
+	return ts, func() { _ = ts.Close() }
+}
+
+// BenchmarkTraceACLGroupsColumnarVsRowScan compares native dictionary-encoded
+// acl_groups string_list columnar pushdown against DisableColumnar=true
+// row-scan across ComputeRollups, ComputeTimeseries, ListIssues, and ListTraces
+// on 250k spans (override via TREEDB_TRACES_BENCH_SPANS).
+//
+// Run on leased compute (host111/host171):
+//
+//	GOWORK=off go test -run=^$ -bench=BenchmarkTraceACLGroups -benchmem -count=5 -timeout=20m ./internal/traces
+func BenchmarkTraceACLGroupsColumnarVsRowScan(b *testing.B) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	totalSpans := aclBenchSpanCount()
+	since30d := base.Add(-30 * 24 * time.Hour).UnixNano()
+	since24h := base.Add(-24 * time.Hour).UnixNano()
+	untilNs := base.Add(time.Hour).UnixNano()
+
+	modes := []struct {
+		name            string
+		disableColumnar bool
+	}{
+		{name: "row_scan", disableColumnar: true},
+		{name: "columnar", disableColumnar: false},
+	}
+
+	aclScope := &SecurityContext{ACLGroups: []string{"team-rare-sec"}}
+	aclRedactedScope := &SecurityContext{ACLGroups: []string{"team-rare-sec"}, RedactPayloads: true}
+
+	for _, mode := range modes {
+		b.Run(mode.name, func(b *testing.B) {
+			ts, cleanup := openOrBuildACLBenchStore(b, mode.name, mode.disableColumnar, totalSpans, base)
+			defer cleanup()
+
+			b.Run("ComputeRollups/30d", func(b *testing.B) {
+				q := RollupQuery{SinceNs: since30d, UntilNs: untilNs, Scope: aclRedactedScope}
+				var lastStats collections.ColumnarBatchScanStats
+				hook := func(st collections.ColumnarBatchScanStats) { lastStats = st }
+				onColumnarScanStats.Store(&hook)
+				defer onColumnarScanStats.Store(nil)
+
+				warm, err := ts.ComputeRollups(ctx, q)
+				if err != nil {
+					b.Fatalf("warm ComputeRollups: %v", err)
+				}
+				if !mode.disableColumnar && !warm.ColumnarAggUsed {
+					b.Fatalf("expected ColumnarAggUsed=true, got path=%q", warm.ExecutionPath)
+				}
+
+				durs := make([]time.Duration, 0, b.N)
+				var last TraceRollups
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					t0 := time.Now()
+					last, err = ts.ComputeRollups(ctx, q)
+					durs = append(durs, time.Since(t0))
+					if err != nil {
+						b.Fatalf("ComputeRollups: %v", err)
+					}
+				}
+				b.StopTimer()
+				reportBenchLatencyAndStats(b, durs, lastStats, last.DocFetches, last.TotalSpans)
+			})
+
+			b.Run("ComputeRollups/24h", func(b *testing.B) {
+				q := RollupQuery{SinceNs: since24h, UntilNs: untilNs, Scope: aclRedactedScope}
+				var lastStats collections.ColumnarBatchScanStats
+				hook := func(st collections.ColumnarBatchScanStats) { lastStats = st }
+				onColumnarScanStats.Store(&hook)
+				defer onColumnarScanStats.Store(nil)
+
+				warm, err := ts.ComputeRollups(ctx, q)
+				if err != nil {
+					b.Fatalf("warm ComputeRollups(24h): %v", err)
+				}
+				if !mode.disableColumnar && !warm.ColumnarAggUsed {
+					b.Fatalf("expected ColumnarAggUsed=true on 24h ACLGroups, got path=%q", warm.ExecutionPath)
+				}
+
+				durs := make([]time.Duration, 0, b.N)
+				var last TraceRollups
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					t0 := time.Now()
+					last, err = ts.ComputeRollups(ctx, q)
+					durs = append(durs, time.Since(t0))
+					if err != nil {
+						b.Fatalf("ComputeRollups(24h): %v", err)
+					}
+				}
+				b.StopTimer()
+				reportBenchLatencyAndStats(b, durs, lastStats, last.DocFetches, last.TotalSpans)
+			})
+
+			b.Run("ComputeTimeseries/30d_day", func(b *testing.B) {
+				q := TimeseriesQuery{
+					RollupQuery: RollupQuery{SinceNs: since30d, UntilNs: untilNs, Scope: aclScope},
+					Step:        "day",
+				}
+				var lastStats collections.ColumnarBatchScanStats
+				hook := func(st collections.ColumnarBatchScanStats) { lastStats = st }
+				onColumnarScanStats.Store(&hook)
+				defer onColumnarScanStats.Store(nil)
+
+				if _, err := ts.ComputeTimeseries(ctx, q); err != nil {
+					b.Fatalf("warm ComputeTimeseries: %v", err)
+				}
+
+				durs := make([]time.Duration, 0, b.N)
+				var last Timeseries
+				var err error
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					t0 := time.Now()
+					last, err = ts.ComputeTimeseries(ctx, q)
+					durs = append(durs, time.Since(t0))
+					if err != nil {
+						b.Fatalf("ComputeTimeseries: %v", err)
+					}
+				}
+				b.StopTimer()
+				var spans int64
+				for _, ser := range last.Series {
+					for _, pt := range ser.Points {
+						spans += pt.Spans
+					}
+				}
+				reportBenchLatencyAndStats(b, durs, lastStats, 0, int(spans))
+			})
+
+			b.Run("ListIssues/30d", func(b *testing.B) {
+				q := IssueQuery{
+					RollupQuery: RollupQuery{
+						SinceNs: since30d,
+						UntilNs: untilNs,
+						Scope:   aclScope,
+					},
+					Step:  "day",
+					Limit: 20,
+				}
+				var lastStats collections.ColumnarBatchScanStats
+				if _, err := ts.ListIssues(ctx, q); err != nil {
+					b.Fatalf("warm ListIssues: %v", err)
+				}
+
+				durs := make([]time.Duration, 0, b.N)
+				var last IssueList
+				var err error
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					t0 := time.Now()
+					last, err = ts.ListIssues(ctx, q)
+					durs = append(durs, time.Since(t0))
+					if err != nil {
+						b.Fatalf("ListIssues: %v", err)
+					}
+				}
+				b.StopTimer()
+				reportBenchLatencyAndStats(b, durs, lastStats, 0, last.Total)
+			})
+
+			b.Run("ListTraces/limit50", func(b *testing.B) {
+				q := ListTracesQuery{
+					SinceNs: since30d,
+					UntilNs: untilNs,
+					Limit:   50,
+					Scope:   aclScope,
+				}
+				warm, err := ts.ListTraces(ctx, q)
+				if err != nil {
+					b.Fatalf("warm ListTraces: %v", err)
+				}
+				if !mode.disableColumnar && warm.ExecutionPath != ExecutionPathColumnarTopK {
+					b.Fatalf("expected ExecutionPath=%q, got %q", ExecutionPathColumnarTopK, warm.ExecutionPath)
+				}
+
+				durs := make([]time.Duration, 0, b.N)
+				var last ListTracesResult
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					t0 := time.Now()
+					last, err = ts.ListTraces(ctx, q)
+					durs = append(durs, time.Since(t0))
+					if err != nil {
+						b.Fatalf("ListTraces: %v", err)
+					}
+				}
+				b.StopTimer()
+				var emptyStats collections.ColumnarBatchScanStats
+				reportBenchLatencyAndStats(b, durs, emptyStats, last.ScannedSpans, len(last.Traces))
+			})
+		})
+	}
+}

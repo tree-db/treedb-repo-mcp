@@ -1295,8 +1295,8 @@ func projectedCandAt(col *collections.ProjectedColumnSlice, row int, dictCand []
 }
 
 // computeIssuesRowScan is the row-scan fallback used when columnar sidecars are
-// disabled, when Stage 0 ACLGroups scope requires array matching, when an
-// explicit MaxScanSpans cap is requested, or if columnar planning declines.
+// disabled, when an explicit MaxScanSpans cap is requested, or if columnar
+// planning declines.
 func (s *TraceStore) computeIssuesRowScan(ctx context.Context, q *IssueQuery, f spanScanFilter, only uint64, step, nowNs int64, redact bool) (issuePass1Result, map[uint64]issueSpanBounds, error) {
 	res := issuePass1Result{coveredFrom: f.sinceNs}
 	scanF := f
@@ -1707,8 +1707,7 @@ func (s *TraceStore) computeIssues(ctx context.Context, q *IssueQuery, only uint
 		usedRowScan bool
 	)
 
-	columnarEligible := s.columnarEnabled && (f.scope == nil || len(f.scope.aclGroups) == 0)
-	if columnarEligible && q.MaxScanSpans <= 0 {
+	if s.columnarEnabled && q.MaxScanSpans <= 0 {
 		var fallback bool
 		pass1, fallback, err = s.computeIssuesPass1ColumnarWithRetry(ctx, f, only, step, redact)
 		if err != nil {
