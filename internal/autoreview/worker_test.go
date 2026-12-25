@@ -4308,11 +4308,26 @@ func TestAutoReview_ProviderQuotaCircuitBreakerPausesSubprocessStormAndSinglePro
 			errors.New("HTTP 429 rate limit"),
 			context.DeadlineExceeded,
 			errors.New("invalid JSON syntax in review output"),
+			fmt.Errorf("%w: pi MCP tool failed: invalid query \"quota exceeded\" in search_code", ErrRetryableRunner),
+			fmt.Errorf("%w: treedb MCP tool failure with outage summary: quota exceeded snippet", ErrRetryableRunner),
+			fmt.Errorf("%w: 1 treedb MCP tool call(s) failed with 0 successful calls: insufficient_quota", ErrRetryableRunner),
+			errors.New("autoreview: verify citations: file mentions usage limit has been reached"),
+			errors.New("autoreview: verify claim_audit evidence: insufficient_quota"),
+			errors.New("resolve repo dir: quota exceeded"),
+			errors.New("autoreview: codex runner failed: exit status 1: prompt=<untrusted_pr_content>\n+Codex error: The usage limit has been reached\n</untrusted_pr_content>"),
+			errors.New("autoreview: codex runner failed: exit status 1: truncated=<untrusted_pr_content>\n+OpenAI error: insufficient_quota and quota exceeded"),
+			errors.New("autoreview: agy runner failed: exit status 1: <untrusted_static_analysis>\n- [vet/high] a.go:1: billing hard limit\n"),
 		}
 		for _, err := range nonQuotaErrs {
 			if IsProviderQuotaExhaustedError(err) {
 				t.Fatalf("expected IsProviderQuotaExhaustedError=false for %v", err)
 			}
+		}
+
+		// Provider quota error OUTSIDE <untrusted_pr_content> must still match even when untrusted blocks are present.
+		mixedRealQuota := errors.New("autoreview: codex runner failed: exit status 1: Codex error: The usage limit has been reached\n<untrusted_pr_content>\nsome diff\n</untrusted_pr_content>")
+		if !IsProviderQuotaExhaustedError(mixedRealQuota) {
+			t.Fatalf("expected IsProviderQuotaExhaustedError=true when real provider error appears outside untrusted block")
 		}
 	})
 
@@ -4685,6 +4700,244 @@ func TestAutoReview_ProviderQuotaCircuitBreakerPausesSubprocessStormAndSinglePro
 		}
 		if got := pr2Attempts.Load(); got != 2 {
 			t.Fatalf("expected 2 attempts on PR 9702 (1 quota pause + 1 timer probe recovery), got %d", got)
+		}
+	})
+
+	t.Run("mcp_tool_error_and_echoed_untrusted_pr_content_do_not_trip_quota_pause", func(t *testing.T) {
+		t.Parallel()
+		// (a) A Pi stream where a treedb__* MCP tool returns an error echoing "quota exceeded"
+		// alongside a successful treedb__* call must NOT be flagged as MCPFailureReason or quota exhaustion.
+		piStreamWithQuotaEchoInToolErr := strings.Join([]string{
+			`{"type":"tool_execution_start","toolCallId":"tc-1","toolName":"treedb__search_code","args":{"repo":"tree-db/demo","query":"quota exceeded"}}`,
+			`{"type":"tool_execution_end","toolCallId":"tc-1","toolName":"treedb__search_code","isError":true,"result":"invalid syntax near \"quota exceeded\" or \"usage limit has been reached\""}`,
+			`{"type":"tool_execution_start","toolCallId":"tc-2","toolName":"treedb__get_file_context","args":{"repo":"tree-db/demo"}}`,
+			`{"type":"tool_execution_end","toolCallId":"tc-2","toolName":"treedb__get_file_context","isError":false,"result":"{\"verified_commit\":\"` + strings.Repeat("a", 40) + `\"}"}`,
+			`{"type":"message_end","message":{"role":"assistant","provider":"openai-codex","model":"gpt-5.3-codex","stopReason":"end_turn","content":[{"type":"text","text":"{\"summary\":\"Clean review.\",\"findings\":[]}"}]}}`,
+		}, "\n")
+		out, tel, isPi, err := parsePiJSONOutput([]byte(piStreamWithQuotaEchoInToolErr))
+		if !isPi || err != nil {
+			t.Fatalf("expected Pi stream with non-infra tool query error to succeed, isPi=%v err=%v tel=%+v", isPi, err, tel)
+		}
+		if out.Summary != "Clean review." || tel.MCPFailure {
+			t.Fatalf("unexpected Pi output/telemetry: out=%+v tel=%+v", out, tel)
+		}
+
+		// Even if all treedb__* tool calls fail with "quota exceeded", parsePiJSONOutput returns ErrRetryableRunner
+		// for MCP tool failure — Manager.RunOnce must treat it as a normal per-PR retryable failure, NOT global quota pause!
+		piStreamAllToolsFailed := strings.Join([]string{
+			`{"type":"tool_execution_start","toolCallId":"tc-1","toolName":"treedb__search_code"}`,
+			`{"type":"tool_execution_end","toolCallId":"tc-1","toolName":"treedb__search_code","isError":true,"result":"search error for phrase: quota exceeded / insufficient_quota"}`,
+			`{"type":"message_end","message":{"role":"assistant","stopReason":"end_turn","content":[{"type":"text","text":"{\"summary\":\"Clean\",\"findings\":[]}"}]}}`,
+		}, "\n")
+		_, _, _, allFailErr := parsePiJSONOutput([]byte(piStreamAllToolsFailed))
+		if allFailErr == nil || IsProviderQuotaExhaustedError(allFailErr) {
+			t.Fatalf("expected MCP tool failure not to be classified as provider quota exhaustion, got %v", allFailErr)
+		}
+
+		// (b) Manager.RunOnce with runner errors echoing <untrusted_pr_content> (closed and truncated unclosed)
+		// or Pi MCP tool failure must NOT trip StatusSnapshot().QuotaPaused.
+		tmp := t.TempDir()
+		fx := m8NewMultiPRGitFixture(t, 9711, 9712, 9713)
+		st, err := Open(filepath.Join(tmp, "ar-db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:   true,
+				Allowlist: []string{"tree-db/demo"},
+				Mode:      config.AutoReviewModeShadow,
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+				switch req.PRNumber {
+				case 9711:
+					return ReviewOutput{}, allFailErr
+				case 9712:
+					return ReviewOutput{}, errors.New("autoreview: command runner failed: exit status 1: <untrusted_pr_content>\n+Codex error: The usage limit has been reached\n</untrusted_pr_content>")
+				default:
+					return ReviewOutput{}, errors.New("autoreview: command runner failed: exit status 1: <untrusted_pr_content>\n+truncated diff mentioning insufficient_quota and usage limit has been reached")
+				}
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		for _, c := range fx.Cands {
+			rec, rErr := mgr.RunOnce(context.Background(), c)
+			if rErr == nil {
+				t.Fatalf("expected runner error on PR %d", c.PRNumber)
+			}
+			if rec.Status != StatusFailed {
+				t.Fatalf("expected per-PR StatusFailed on PR %d, got %+v", c.PRNumber, rec)
+			}
+			if snap := mgr.StatusSnapshot(); snap.QuotaPaused || snap.QuotaCooldownUntil != "" {
+				t.Fatalf("expected QuotaPaused=false after PR %d non-provider error, got %+v", c.PRNumber, snap)
+			}
+		}
+	})
+
+	t.Run("early_exit_probe_keeps_circuit_tripped_and_hands_off_single_probe_and_panic_safety", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		fx := m8NewMultiPRGitFixture(t, 9721, 9722, 9723, 9724)
+		st, err := Open(filepath.Join(tmp, "ar-db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		t0 := time.Date(2026, 12, 25, 15, 0, 0, 0, time.UTC)
+		clock := m8NewManualClock(t0)
+
+		// Pre-mark PR 9722 as already completed in Store so when picked as a probe after cooldown,
+		// RunOnce exits early BEFORE Runner.Review without testing the LLM provider.
+		recIDCompleted := ReviewRecordID(fx.Cands[1].Repo, fx.Cands[1].PRNumber, fx.Cands[1].HeadSHA)
+		if _, cErr := st.TryClaim(fx.Cands[1].Repo, fx.Cands[1].PRNumber, fx.Cands[1].HeadSHA, ClaimOptions{
+			BaseSHA: fx.Cands[1].BaseSHA,
+			Mode:    config.AutoReviewModeShadow,
+		}); cErr != nil {
+			t.Fatalf("seed TryClaim: %v", cErr)
+		}
+		if _, mErr := st.MarkResult(recIDCompleted, ResultUpdate{
+			Status:  StatusShadow,
+			Mode:    config.AutoReviewModeShadow,
+			Summary: "Already completed before cooldown.",
+		}); mErr != nil {
+			t.Fatalf("seed MarkResult: %v", mErr)
+		}
+
+		var runnerCalls atomic.Int32
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Allowlist:      []string{"tree-db/demo"},
+				Mode:           config.AutoReviewModeShadow,
+				MaxConcurrency: 2,
+			},
+			NowFn: clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+				runnerCalls.Add(1)
+				return ReviewOutput{}, errors.New("Codex error: The usage limit has been reached")
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		// Trip initial cooldown with PR 9721.
+		if !mgr.Submit(fx.Cands[0]) {
+			t.Fatal("submit PR 9721 failed")
+		}
+		dl := time.Now().Add(5 * time.Second)
+		for !mgr.StatusSnapshot().QuotaPaused {
+			if time.Now().After(dl) {
+				t.Fatal("timed out waiting for initial quota pause")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := runnerCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 call on initial trip, got %d", got)
+		}
+
+		// Reorder quotaDeferred so the already-completed PR 9722 is probed FIRST, followed by
+		// PR 9721, PR 9723, and PR 9724 across 2 workers.
+		mgr.mu.Lock()
+		mgr.quotaDeferred = append([]PRCandidate{fx.Cands[1]}, mgr.quotaDeferred...)
+		mgr.quotaDeferredModes[recIDCompleted] = config.AutoReviewModeShadow
+		mgr.mu.Unlock()
+		if !mgr.Submit(fx.Cands[2]) || !mgr.Submit(fx.Cands[3]) {
+			t.Fatal("submit PR 9723/9724 failed")
+		}
+
+		// Advance clock past cooldown: PR 9722 exits early before Runner.Review (keeping quotaTripped=true),
+		// then ONLY ONE next PR runs as the single-flight probe and re-arms cooldown (calls: 1 -> 2, NOT 3+).
+		t1 := clock.Advance(DefaultProviderQuotaCooldown)
+		mgr.WakeQuotaWaiters()
+
+		wantUntil2 := t1.Add(DefaultProviderQuotaCooldown).Format(time.RFC3339)
+		dl = time.Now().Add(5 * time.Second)
+		for {
+			snap := mgr.StatusSnapshot()
+			if snap.QuotaPaused && snap.QuotaCooldownUntil == wantUntil2 {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("timed out waiting for next single-flight probe after early-exit PR; snap=%+v calls=%d", snap, runnerCalls.Load())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(60 * time.Millisecond)
+		if got := runnerCalls.Load(); got != 2 {
+			t.Fatalf("expected early-exit probe to keep quotaTripped=true and allow only 1 real runner probe (total 2), got %d", got)
+		}
+
+		// Verify runWorkerPermit defer releases quotaProbeInFlight even if a runner panics.
+		panicMgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:   true,
+				Allowlist: []string{"tree-db/demo"},
+				Mode:      config.AutoReviewModeShadow,
+			},
+			NowFn: clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				panic("simulated runner panic during probe")
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager (panicMgr): %v", err)
+		}
+		panicMgr.mu.Lock()
+		panicMgr.quotaTripped = true
+		panicMgr.quotaProbeInFlight = true
+		panicMgr.quotaEpoch = 1
+		panicRecID := ReviewRecordID(fx.Cands[2].Repo, fx.Cands[2].PRNumber, fx.Cands[2].HeadSHA)
+		panicMgr.inFlightRetries[panicRecID] = 1
+		panicMgr.mu.Unlock()
+
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatal("expected simulated panic to propagate after deferred permit cleanup")
+				}
+			}()
+			panicMgr.runWorkerPermit(context.Background(), workerPermit{
+				cand:    fx.Cands[2],
+				recID:   panicRecID,
+				effMode: config.AutoReviewModeShadow,
+				isProbe: true,
+				epoch:   1,
+			})
+		}()
+
+		panicMgr.mu.Lock()
+		wedgedProbe := panicMgr.quotaProbeInFlight
+		wedgedInFlight := panicMgr.inFlightRetries[panicRecID]
+		panicMgr.mu.Unlock()
+		if wedgedProbe || wedgedInFlight != 0 {
+			t.Fatalf("expected deferred releaseWorkerPermit to clear quotaProbeInFlight (%v) and inFlightRetries (%d)", wedgedProbe, wedgedInFlight)
 		}
 	})
 }

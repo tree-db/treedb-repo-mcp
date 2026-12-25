@@ -1176,20 +1176,32 @@ func (m *Manager) workerLoop(ctx context.Context) {
 		if !ok {
 			return
 		}
-		if ctx.Err() != nil {
-			m.releaseWorkerPermit(permit, false, false)
+		if !m.runWorkerPermit(ctx, permit) {
 			return
 		}
-		_, quotaDeferred, err := m.runOnceInternal(ctx, permit.cand, workerRunContext{
-			fromWorker: true,
-			isProbe:    permit.isProbe,
-			probeEpoch: permit.epoch,
-		})
-		m.releaseWorkerPermit(permit, quotaDeferred && ctx.Err() == nil, true)
-		if err != nil && !errors.Is(err, ErrHeadSHAMismatch) && !errors.Is(err, ErrProviderQuotaPaused) && !quotaDeferred {
-			m.log("autoreview: worker error for %s#%d@%s: %v", permit.cand.Repo, permit.cand.PRNumber, shortSHA(permit.cand.HeadSHA), err)
-		}
 	}
+}
+
+func (m *Manager) runWorkerPermit(ctx context.Context, permit workerPermit) bool {
+	quotaDeferred := false
+	triggerRefill := false
+	defer func() {
+		m.releaseWorkerPermit(permit, quotaDeferred && ctx.Err() == nil, triggerRefill)
+	}()
+	if ctx.Err() != nil {
+		return false
+	}
+	triggerRefill = true
+	_, deferred, err := m.runOnceInternal(ctx, permit.cand, workerRunContext{
+		fromWorker: true,
+		isProbe:    permit.isProbe,
+		probeEpoch: permit.epoch,
+	})
+	quotaDeferred = deferred
+	if err != nil && !errors.Is(err, ErrHeadSHAMismatch) && !errors.Is(err, ErrProviderQuotaPaused) && !quotaDeferred {
+		m.log("autoreview: worker error for %s#%d@%s: %v", permit.cand.Repo, permit.cand.PRNumber, shortSHA(permit.cand.HeadSHA), err)
+	}
+	return true
 }
 
 // SubmitResult classifies the outcome of a non-blocking Manager.TrySubmit call.
