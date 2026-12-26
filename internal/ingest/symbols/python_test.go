@@ -302,3 +302,80 @@ class DynamicDerived(make_base()):
 		t.Fatalf("expected DynamicDerived -> make_base superclass call edge; got %+v", edges)
 	}
 }
+
+func TestExtractPythonWithEdges_ClassImportScopeDefaultArgScopeAndMultilineDecorators(t *testing.T) {
+	src := `from defaults import build, process
+
+class ShadowBox:
+    from override import reset as process
+    class_attr = process()
+
+    def method(self):
+        return process()
+
+def module_wrapper():
+    return process()
+
+def with_default(x=build()):
+    from runtime import build
+    return build(x)
+
+@dec1
+@dec2
+@dec3
+@dec4(
+    mode="strict",
+)
+def multi_decorated():
+    return 1
+`
+	syms, edges, err := ExtractWithEdges("python", "app/scoping.py", []byte(src))
+	if err != nil {
+		t.Fatalf("ExtractWithEdges: %v", err)
+	}
+
+	hasEdge := func(callerQual, calleeName, calleeQual string) bool {
+		for _, e := range edges {
+			if e.Kind == "calls" &&
+				e.CallerQualifiedName == callerQual &&
+				e.CalleeName == calleeName &&
+				e.CalleeQualifiedName == calleeQual {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Class-body import applies to class-body exprs only; never leaks to module_wrapper or methods.
+	if !hasEdge("ShadowBox", "reset", "override.reset") {
+		t.Fatalf("expected ShadowBox class-body attr to resolve process -> override.reset; got %+v", edges)
+	}
+	if !hasEdge("ShadowBox.method", "process", "defaults.process") {
+		t.Fatalf("expected ShadowBox.method to see enclosing defaults.process (not class-body import); got %+v", edges)
+	}
+	if !hasEdge("module_wrapper", "process", "defaults.process") {
+		t.Fatalf("expected module_wrapper to see defaults.process (not leaked class-body import); got %+v", edges)
+	}
+
+	// 2. Function default argument evaluates in enclosing scope; body sees body-local import.
+	if !hasEdge("with_default", "build", "defaults.build") {
+		t.Fatalf("expected default arg build() to resolve to defaults.build; got %+v", edges)
+	}
+	if !hasEdge("with_default", "build", "runtime.build") {
+		t.Fatalf("expected body call build(x) to resolve to runtime.build; got %+v", edges)
+	}
+
+	// 3. 4th decorator and continuation-line argument must be preserved in Sig.
+	foundMulti := false
+	for _, s := range syms {
+		if s.QualifiedName == "multi_decorated" {
+			foundMulti = true
+			if !strings.Contains(s.Sig, "@dec4") || !strings.Contains(s.Sig, `mode="strict"`) {
+				t.Fatalf("expected 4th decorator and continuation-line arg in Sig, got %q", s.Sig)
+			}
+		}
+	}
+	if !foundMulti {
+		t.Fatalf("missing multi_decorated symbol; got %+v", syms)
+	}
+}

@@ -336,10 +336,12 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 		typ := n.Type(lang)
 		switch typ {
 		case "function_definition":
-			// Collect function-local imports in a fresh lexical alias map layered
-			// over outer aliases so local imports never leak into sibling functions.
+			// Python evaluates function headers (parameter defaults, annotations) in
+			// the enclosing lexical scope, while body-local imports apply only inside
+			// the function body and never leak to sibling functions.
+			body := n.ChildByFieldName("body", lang)
 			fnAliases := localAliases
-			if body := n.ChildByFieldName("body", lang); body != nil {
+			if body != nil {
 				var scoped map[string]pyImportAlias
 				if localAliases != nil {
 					scoped = make(map[string]pyImportAlias, len(localAliases)+4)
@@ -356,8 +358,13 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 			}
 			for i := 0; i < n.ChildCount(); i++ {
 				ch := n.Child(i)
-				if ch != nil && ch.IsNamed() {
+				if ch == nil || !ch.IsNamed() {
+					continue
+				}
+				if ch == body {
 					walkCalls(ch, override, fnAliases)
+				} else {
+					walkCalls(ch, override, localAliases)
 				}
 			}
 			return
@@ -441,7 +448,42 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 				walkCalls(supers, classOverride, localAliases)
 			}
 			if body := n.ChildByFieldName("body", lang); body != nil {
-				walkCalls(body, nil, localAliases)
+				// Class-body imports are visible to direct class-body statements,
+				// but per Python scoping rules they are NOT visible to methods
+				// inside the class nor to module code outside the class.
+				classAliases := localAliases
+				var scoped map[string]pyImportAlias
+				if localAliases != nil {
+					scoped = make(map[string]pyImportAlias, len(localAliases)+4)
+					for k, v := range localAliases {
+						scoped[k] = v
+					}
+				} else {
+					scoped = make(map[string]pyImportAlias, 4)
+				}
+				collectPythonImports(body, lang, src, filePath, fileBase, scoped, false, &edges)
+				if len(scoped) > 0 {
+					classAliases = scoped
+				}
+				for i := 0; i < body.ChildCount(); i++ {
+					ch := body.Child(i)
+					if ch == nil || !ch.IsNamed() {
+						continue
+					}
+					chType := ch.Type(lang)
+					isMethodOrNestedDef := chType == "function_definition" || chType == "class_definition"
+					if chType == "decorated_definition" {
+						if def := ch.ChildByFieldName("definition", lang); def != nil {
+							dt := def.Type(lang)
+							isMethodOrNestedDef = dt == "function_definition" || dt == "class_definition"
+						}
+					}
+					if isMethodOrNestedDef {
+						walkCalls(ch, nil, localAliases)
+					} else {
+						walkCalls(ch, nil, classAliases)
+					}
+				}
 			}
 			return
 
@@ -792,30 +834,16 @@ func isPythonUpperConst(name string) bool {
 }
 
 func compactPythonDecorator(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
 		return ""
 	}
-	if nl := strings.IndexByte(s, '\n'); nl >= 0 {
-		s = strings.TrimSpace(s[:nl])
-	}
-	// Keep decorator concise (e.g. `@pytest.mark.parametrize(...)` -> `@pytest.mark.parametrize(...)` up to 48 runes).
-	runes := []rune(s)
-	if len(runes) > 48 {
-		if idx := strings.IndexByte(s, '('); idx > 0 && idx < 44 {
-			return s[:idx] + "(...)"
-		}
-		return string(runes[:45]) + "..."
-	}
-	return s
+	return strings.Join(fields, " ")
 }
 
 func prependDecorators(decorators []string, baseSig string) string {
 	if len(decorators) == 0 {
 		return baseSig
-	}
-	if len(decorators) > 3 {
-		decorators = decorators[:3]
 	}
 	return strings.Join(decorators, " ") + " " + baseSig
 }
@@ -833,12 +861,9 @@ func collectPythonImports(
 		return
 	}
 	switch n.Type(lang) {
-	case "function_definition":
-		// Do not hoist function-local imports into module-level aliases; function
-		// bodies collect their own lexically scoped imports during walkCalls.
-		if moduleScope {
-			return
-		}
+	case "function_definition", "class_definition":
+		// Do not hoist function- or class-body imports into outer lexical aliases;
+		// each body collects its own lexically scoped imports during walkCalls.
 		return
 
 	case "import_statement":

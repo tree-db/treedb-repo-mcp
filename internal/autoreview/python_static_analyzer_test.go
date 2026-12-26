@@ -288,3 +288,70 @@ exit 2
 		t.Fatalf("expected fail-closed Skipped=true with 0 diagnostics when base ruff fails, got %+v", resFail)
 	}
 }
+
+func TestPythonStaticAnalyzer_BanditRuleClassificationAndNonASCIIRenameAndDiff(t *testing.T) {
+	// 1. Only S+digits (Bandit) codes are high-severity security; SIM/STY are low correctness.
+	if sev, cat := classifyRuffRule("S101"); sev != "high" || cat != "security" {
+		t.Fatalf("classifyRuffRule(S101) = (%q,%q), want (high,security)", sev, cat)
+	}
+	if sev, cat := classifyRuffRule("S602"); sev != "high" || cat != "security" {
+		t.Fatalf("classifyRuffRule(S602) = (%q,%q), want (high,security)", sev, cat)
+	}
+	for _, nonSec := range []string{"SIM102", "STY001", "SLF001"} {
+		if sev, cat := classifyRuffRule(nonSec); sev != "low" || cat != "correctness" {
+			t.Fatalf("classifyRuffRule(%s) = (%q,%q), want (low,correctness)", nonSec, sev, cat)
+		}
+	}
+
+	// 2. Non-ASCII filename (café.py) survives NUL-delimited diff + rename map without Git quoting.
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		out, err := runGitCommand(context.Background(), repoDir, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	runGit("config", "core.quotePath", "true")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "café.py"), []byte("def f():\n    return missing_name\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "base non-ascii")
+	baseSHA := runGit("rev-parse", "HEAD")
+
+	// Modify non-ASCII file and check worker collectChangedFilesFromDiff decodes it cleanly.
+	if err := os.WriteFile(filepath.Join(repoDir, "café.py"), []byte("def f():\n    return missing_name + 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "edit non-ascii")
+	editSHA := runGit("rev-parse", "HEAD")
+
+	changed := collectChangedFilesFromDiff(context.Background(), repoDir, baseSHA, editSHA, nil)
+	if !slices.Equal(changed, []string{"café.py"}) {
+		t.Fatalf("collectChangedFilesFromDiff(non-ASCII) = %v, want [café.py]", changed)
+	}
+	if langs := detectDistinctCodeLanguages(changed); !slices.Equal(langs, []string{"python"}) {
+		t.Fatalf("detectDistinctCodeLanguages([café.py]) = %v, want [python]", langs)
+	}
+
+	// Pure rename café.py -> cafe.py must map old -> new in collectPythonRenameMap.
+	runGit("mv", "café.py", "cafe.py")
+	runGit("commit", "-m", "rename non-ascii")
+	renameSHA := runGit("rev-parse", "HEAD")
+
+	renames := collectPythonRenameMap(context.Background(), repoDir, editSHA, renameSHA)
+	if got := renames["café.py"]; got != "cafe.py" {
+		t.Fatalf("collectPythonRenameMap(café.py -> cafe.py) = %+v", renames)
+	}
+}

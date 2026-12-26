@@ -1155,9 +1155,12 @@ func changedFileLinesFromDiff(diffText string, hunks map[string][]DiffHunk) []Ch
 
 func collectChangedFilesFromDiff(ctx context.Context, repoDir, baseSHA, headSHA string, hunks map[string][]DiffHunk) []string {
 	seen := make(map[string]struct{}, len(hunks))
-	if out, err := runGitCommand(ctx, repoDir, "diff", "--name-only", "--merge-base", baseSHA, headSHA, "--"); err == nil {
-		for _, line := range strings.Split(string(out), "\n") {
-			clean, ok := validateCitedPath(line)
+	if out, err := runGitCommand(ctx, repoDir, "diff", "--name-only", "-z", "--merge-base", baseSHA, headSHA, "--"); err == nil {
+		for _, entry := range strings.Split(string(out), "\x00") {
+			if entry == "" {
+				continue
+			}
+			clean, ok := validateCitedPath(entry)
 			if ok {
 				seen[clean] = struct{}{}
 			}

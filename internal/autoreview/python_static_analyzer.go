@@ -222,25 +222,33 @@ func (a *PythonStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyz
 }
 
 func collectPythonRenameMap(ctx context.Context, repoDir, baseSHA, headSHA string) map[string]string {
-	out, err := runGitCommand(ctx, repoDir, "diff-tree", "-r", "--no-commit-id", "-M", "--name-status", baseSHA, headSHA)
+	out, err := runGitCommand(ctx, repoDir, "diff-tree", "-r", "--no-commit-id", "-M", "--name-status", "-z", baseSHA, headSHA)
 	if err != nil || len(out) == 0 {
 		return nil
 	}
 	res := make(map[string]string)
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "R") {
+	tokens := strings.Split(string(out), "\x00")
+	for i := 0; i < len(tokens); {
+		status := tokens[i]
+		if status == "" {
+			i++
 			continue
 		}
-		parts := strings.Split(line, "\t")
-		if len(parts) < 3 {
+		if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
+			if i+2 >= len(tokens) {
+				break
+			}
+			if strings.HasPrefix(status, "R") {
+				oldPath, ok1 := validateCitedPath(tokens[i+1])
+				newPath, ok2 := validateCitedPath(tokens[i+2])
+				if ok1 && ok2 {
+					res[oldPath] = newPath
+				}
+			}
+			i += 3
 			continue
 		}
-		oldPath, ok1 := validateCitedPath(parts[1])
-		newPath, ok2 := validateCitedPath(parts[2])
-		if ok1 && ok2 {
-			res[oldPath] = newPath
-		}
+		i += 2
 	}
 	return res
 }
@@ -437,11 +445,25 @@ func classifyRuffRule(code string) (severity, category string) {
 	switch {
 	case c == "" || strings.HasPrefix(c, "E9") || c == "F821" || c == "F822" || c == "F823" || strings.HasPrefix(c, "PLE"):
 		return "high", "bug"
-	case strings.HasPrefix(c, "S"):
+	case isBanditSecurityCode(c):
 		return "high", "security"
 	case strings.HasPrefix(c, "B") || strings.HasPrefix(c, "ASYNC") || strings.HasPrefix(c, "F"):
 		return "medium", "bug"
 	default:
 		return "low", "correctness"
 	}
+}
+
+// isBanditSecurityCode matches Ruff's flake8-bandit rules (`S` followed by digits,
+// e.g. S101, S602) without misclassifying unrelated `S*` prefixes like SIM or STY.
+func isBanditSecurityCode(code string) bool {
+	if len(code) < 2 || code[0] != 'S' {
+		return false
+	}
+	for i := 1; i < len(code); i++ {
+		if code[i] < '0' || code[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
