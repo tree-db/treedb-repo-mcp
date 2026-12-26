@@ -1863,4 +1863,43 @@ func newHelper(x int, strict bool) int {
 			t.Fatalf("expected ComputePreparedReviewEvidence to succeed once C1 sync state restored, ev=%+v err=%v", ev, err)
 		}
 	})
+
+	t.Run("RetainedBytesIncludesCommitOverlayEvenOnEmptyDiff", func(t *testing.T) {
+		// Create an unindexed commit with a ~64 KiB file relative to indexedSHA,
+		// then request BaseRef == Ref == bigOverlaySHA (an empty diff whose response
+		// is tiny, while p.ov retains the full 64 KiB commitOverlay).
+		var big strings.Builder
+		big.WriteString("package pkg\n\n")
+		for i := 0; i < 900; i++ {
+			fmt.Fprintf(&big, "func OverlayPayloadFunc%03d(x int) int { return x + %d }\n", i, i)
+		}
+		writeFile("pkg/big_overlay.go", big.String())
+		runGitCommit(t, repoDir, "add", ".")
+		runGitCommit(t, repoDir, "commit", "-m", "large overlay commit")
+		bigOverlaySHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+		emptyFastPrep, err := eng.PrepareReviewContext(ctx, search.ReviewContextOptions{
+			BaseRef: indexedSHA,
+			Ref:     indexedSHA,
+		})
+		if err != nil {
+			t.Fatalf("PrepareReviewContext(fast-path): %v", err)
+		}
+
+		emptyOverlayPrep, err := eng.PrepareReviewContext(ctx, search.ReviewContextOptions{
+			BaseRef: bigOverlaySHA,
+			Ref:     bigOverlaySHA,
+		})
+		if err != nil {
+			t.Fatalf("PrepareReviewContext(bigOverlay empty diff): %v", err)
+		}
+
+		minOverlayDelta := int64(big.Len())
+		if emptyOverlayPrep.RetainedBytes() < emptyFastPrep.RetainedBytes()+minOverlayDelta {
+			t.Fatalf(
+				"expected PreparedReviewContext.RetainedBytes() (%d) to include commitOverlay footprint (>= %d + %d)",
+				emptyOverlayPrep.RetainedBytes(), emptyFastPrep.RetainedBytes(), minOverlayDelta,
+			)
+		}
+	})
 }

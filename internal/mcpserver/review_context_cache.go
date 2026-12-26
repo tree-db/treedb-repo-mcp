@@ -519,17 +519,15 @@ func (c *reviewContextCache) doPreparedWithGen(
 					res = prep.Response
 				}
 				cacheable := err == nil && flightCtx.Err() == nil && shouldCache != nil && shouldCache(res)
-				var toCache search.ReviewContextResponse
-				if cacheable {
-					toCache = cloneReviewContextResponse(res)
-				}
 				c.mu.Lock()
 				if c.inflight[key] == flight {
 					delete(c.inflight, key)
 				}
 				delete(c.running, flight)
 				if cacheable && c.gen == startGen && flightCtx.Err() == nil {
-					c.putEntryLocked(key, toCache, prep, c.now())
+					// Reuse immutable prep.Response directly for ent.res (all cache readers
+					// deep-clone on handoff), avoiding an uncharged second heap copy.
+					c.putEntryLocked(key, res, prep, c.now())
 				}
 				flight.res = res
 				flight.prep = prep
@@ -684,80 +682,99 @@ func (s *Server) getReviewContext(
 		return target.Engine.ReviewContext(callCtx, callOpts)
 	}
 
-	// Fail-closed bypass conditions: nil store, invalid/unclean/missing sync state,
-	// non-SHA symbolic refs, or invalid negative depth bypass cache & singleflight.
-	indexedHead, syncedAt, syncOK := reviewSyncStateCacheable(target.Store)
-	if !syncOK || !isReviewSHA(params.BaseRef) || !isReviewSHA(params.Ref) || params.Depth < 0 {
-		return callEngine(ctx, opts)
-	}
-
 	flightOpts := opts
 	flightOpts.IncludeMemory = nil
 	flightOpts.MaxMemoryTokens = 0
 
-	// Preserve existing s.reviewContextFn test-injection hook dispatch unchanged.
-	if s.reviewContextFn != nil {
-		key := normalizeReviewContextCacheKey(target.Name, indexedHead, syncedAt, params, isEvidence, evOpts)
-		return s.reviewCache.do(
+	// Retry at most once if SyncRepo advances/invalidates sync_state between
+	// base preparation (doPreparedWithGen) and evidence computation (doWithGen),
+	// preserving Engine.ReviewContext's 2-attempt drift-recovery behavior.
+	for attempt := 0; attempt < 2; attempt++ {
+		// Fail-closed bypass conditions: nil store, invalid/unclean/missing sync state,
+		// non-SHA symbolic refs, or invalid negative depth bypass cache & singleflight.
+		indexedHead, syncedAt, syncOK := reviewSyncStateCacheable(target.Store)
+		if !syncOK || !isReviewSHA(params.BaseRef) || !isReviewSHA(params.Ref) || params.Depth < 0 {
+			return callEngine(ctx, opts)
+		}
+
+		// Preserve existing s.reviewContextFn test-injection hook dispatch unchanged.
+		if s.reviewContextFn != nil {
+			key := normalizeReviewContextCacheKey(target.Name, indexedHead, syncedAt, params, isEvidence, evOpts)
+			return s.reviewCache.do(
+				ctx,
+				key,
+				func(flightCtx context.Context) (search.ReviewContextResponse, error) {
+					return callEngine(flightCtx, flightOpts)
+				},
+				func(res search.ReviewContextResponse) bool {
+					return reviewContextResponseCacheable(res, target.Store, indexedHead, syncedAt)
+				},
+			)
+		}
+
+		entryGen := s.reviewCache.currentGen()
+		var evKey reviewContextCacheKey
+		if isEvidence {
+			evKey = normalizeReviewContextCacheKey(target.Name, indexedHead, syncedAt, params, true, evOpts)
+			if cachedOrJoined, handled, err := s.reviewCache.tryGetOrJoin(ctx, true, entryGen, evKey); handled {
+				if err != nil && attempt == 0 && search.IsReviewBaseDriftError(err) {
+					continue
+				}
+				return cachedOrJoined, err
+			}
+		}
+
+		baseKey := normalizeReviewContextCacheKey(target.Name, indexedHead, syncedAt, params, false, nil)
+		baseOpts := flightOpts
+		baseOpts.IncludeEvidence = false
+		baseOpts.Evidence = nil
+
+		baseRes, prep, err := s.reviewCache.doPreparedWithGen(
 			ctx,
-			key,
-			func(flightCtx context.Context) (search.ReviewContextResponse, error) {
-				return callEngine(flightCtx, flightOpts)
+			true,
+			entryGen,
+			baseKey,
+			func(flightCtx context.Context) (*search.PreparedReviewContext, error) {
+				return callPrepare(flightCtx, baseOpts)
 			},
 			func(res search.ReviewContextResponse) bool {
 				return reviewContextResponseCacheable(res, target.Store, indexedHead, syncedAt)
 			},
 		)
-	}
-
-	entryGen := s.reviewCache.currentGen()
-	var evKey reviewContextCacheKey
-	if isEvidence {
-		evKey = normalizeReviewContextCacheKey(target.Name, indexedHead, syncedAt, params, true, evOpts)
-		if cachedOrJoined, handled, err := s.reviewCache.tryGetOrJoin(ctx, true, entryGen, evKey); handled {
-			return cachedOrJoined, err
-		}
-	}
-
-	baseKey := normalizeReviewContextCacheKey(target.Name, indexedHead, syncedAt, params, false, nil)
-	baseOpts := flightOpts
-	baseOpts.IncludeEvidence = false
-	baseOpts.Evidence = nil
-
-	baseRes, prep, err := s.reviewCache.doPreparedWithGen(
-		ctx,
-		true,
-		entryGen,
-		baseKey,
-		func(flightCtx context.Context) (*search.PreparedReviewContext, error) {
-			return callPrepare(flightCtx, baseOpts)
-		},
-		func(res search.ReviewContextResponse) bool {
-			return reviewContextResponseCacheable(res, target.Store, indexedHead, syncedAt)
-		},
-	)
-	if err != nil || !isEvidence {
-		return baseRes, err
-	}
-
-	return s.reviewCache.doWithGen(
-		ctx,
-		true,
-		entryGen,
-		evKey,
-		func(flightCtx context.Context) (search.ReviewContextResponse, error) {
-			ev, evErr := callEvidence(flightCtx, prep, evOpts)
-			if evErr != nil {
-				return search.ReviewContextResponse{}, evErr
+		if err != nil {
+			if attempt == 0 && search.IsReviewBaseDriftError(err) {
+				continue
 			}
-			out := cloneReviewContextResponse(baseRes)
-			out.Evidence = ev
-			return out, nil
-		},
-		func(res search.ReviewContextResponse) bool {
-			return res.Evidence != nil && reviewContextResponseCacheable(res, target.Store, indexedHead, syncedAt)
-		},
-	)
+			return baseRes, err
+		}
+		if !isEvidence {
+			return baseRes, nil
+		}
+
+		evRes, evErr := s.reviewCache.doWithGen(
+			ctx,
+			true,
+			entryGen,
+			evKey,
+			func(flightCtx context.Context) (search.ReviewContextResponse, error) {
+				ev, cErr := callEvidence(flightCtx, prep, evOpts)
+				if cErr != nil {
+					return search.ReviewContextResponse{}, cErr
+				}
+				out := cloneReviewContextResponse(baseRes)
+				out.Evidence = ev
+				return out, nil
+			},
+			func(res search.ReviewContextResponse) bool {
+				return res.Evidence != nil && reviewContextResponseCacheable(res, target.Store, indexedHead, syncedAt)
+			},
+		)
+		if evErr != nil && attempt == 0 && search.IsReviewBaseDriftError(evErr) {
+			continue
+		}
+		return evRes, evErr
+	}
+	return callEngine(ctx, opts)
 }
 
 // cloneReviewContextResponse performs a pure-Go deep copy of every pointer,

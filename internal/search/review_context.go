@@ -178,6 +178,12 @@ type ReviewContextResponse struct {
 
 var errReviewBaseDrift = errors.New("review_context failed closed: base index changed concurrently during query; retry")
 
+// IsReviewBaseDriftError reports whether err is the fail-closed concurrent
+// base-index drift error returned when sync_state shifts during a review query.
+func IsReviewBaseDriftError(err error) bool {
+	return errors.Is(err, errReviewBaseDrift)
+}
+
 // PreparedReviewContext bundles a commit-verified base ReviewContextResponse
 // (with Evidence == nil) alongside the immutable diff/AST prerequisites needed
 // by Engine.ComputePreparedReviewEvidence. It retains zero open Store/TreeDB
@@ -198,7 +204,8 @@ type PreparedReviewContext struct {
 }
 
 // RetainedBytes returns the estimated retained heap bytes of p, including its
-// base ReviewContextResponse and preloaded diff/AST evidence inputs.
+// base ReviewContextResponse, preloaded diff/AST evidence inputs, and any
+// retained commitOverlay.
 func (p *PreparedReviewContext) RetainedBytes() int64 {
 	if p == nil {
 		return 0
@@ -217,6 +224,7 @@ func (p *PreparedReviewContext) computeRetainedBytes() int64 {
 	total += int64(len(p.repoDir) + len(p.subdirPrefix) + len(p.baseSHA) + len(p.headSHA))
 	total += EstimateReviewContextResponseBytes(p.Response)
 	total += estimateReviewEvidenceInputBytes(p.evInput)
+	total += estimateCommitOverlayBytes(p.ov)
 	return total
 }
 

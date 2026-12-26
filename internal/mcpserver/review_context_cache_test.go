@@ -1866,4 +1866,224 @@ func TestReviewContextCache_SwapStoreDrainsBaseAndEvidenceFlightsAndMidEvidenceI
 			t.Fatalf("cached repeat ComputePreparedReviewEvidence calls = %d, want 2", got)
 		}
 	})
+
+	t.Run("LargeCommitOverlayCountedInCacheByteBudget", func(t *testing.T) {
+		tmp := t.TempDir()
+		repoDir := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(filepath.Join(repoDir, "pkg"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGit := func(args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = repoDir
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			out, gErr := cmd.CombinedOutput()
+			if gErr != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, gErr, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+		runGit("init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(repoDir, "pkg", "base.go"), []byte("package pkg\nfunc Base() int { return 1 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".")
+		runGit("commit", "-m", "indexed base")
+
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(tmp, "data")
+		cfg.DisableGitHub = true
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+
+		// Unindexed commit with ~50 KiB Go source so commitOverlay is >> 32 KiB,
+		// while base_ref == ref == overlaySHA1 produces a tiny empty-diff response.
+		var big1 strings.Builder
+		big1.WriteString("package pkg\n\n")
+		for i := 0; i < 700; i++ {
+			fmt.Fprintf(&big1, "func BigOverlayA%03d(x int) int { return x + %d }\n", i, i)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "pkg", "big.go"), []byte(big1.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".")
+		runGit("commit", "-m", "overlay 1")
+		overlaySHA1 := runGit("rev-parse", "HEAD")
+
+		if err := os.WriteFile(filepath.Join(repoDir, "pkg", "extra.go"), []byte("package pkg\nfunc Extra() int { return 2 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".")
+		runGit("commit", "-m", "overlay 2")
+		overlaySHA2 := runGit("rev-parse", "HEAD")
+
+		srv := New(st, nil)
+		// 1. With maxBytes = 16 KiB, the empty-diff response alone (~1 KiB) would fit,
+		// but including p.ov (~50+ KiB) MUST reject admission into reviewCache.
+		srv.reviewCache.maxBytes = 16 << 10
+		res1 := srv.handleReviewContext(ctx, mustReviewArgs(t, map[string]any{
+			"view":     "outline",
+			"base_ref": overlaySHA1,
+			"ref":      overlaySHA1,
+		}))
+		if res1.IsError {
+			t.Fatalf("outline call failed: %+v", res1)
+		}
+		if got := assertReviewCacheByteInvariants(t, &srv.reviewCache); got != 0 {
+			t.Fatalf("expected oversized commitOverlay entry to be rejected by 16 KiB cap, got %d cached bytes", got)
+		}
+
+		// 2. Measure actual retained bytes of overlaySHA1, set maxBytes so 1 fits (not 2),
+		// and verify inserting overlaySHA2 evicts overlaySHA1 under byte budget.
+		prep1, err := srv.engine.PrepareReviewContext(ctx, search.ReviewContextOptions{
+			BaseRef: overlaySHA1,
+			Ref:     overlaySHA1,
+		})
+		if err != nil {
+			t.Fatalf("PrepareReviewContext: %v", err)
+		}
+		oneBytes := prep1.RetainedBytes()
+		if oneBytes <= 16<<10 {
+			t.Fatalf("expected prep1.RetainedBytes() (%d) > 16 KiB", oneBytes)
+		}
+		srv.reviewCache.maxBytes = oneBytes + oneBytes/2
+
+		if r := srv.handleReviewContext(ctx, mustReviewArgs(t, map[string]any{
+			"view":     "outline",
+			"base_ref": overlaySHA1,
+			"ref":      overlaySHA1,
+		})); r.IsError {
+			t.Fatalf("cache fill 1 failed: %+v", r)
+		}
+		if got := assertReviewCacheByteInvariants(t, &srv.reviewCache); got != oneBytes {
+			t.Fatalf("after fill 1 cached bytes = %d, want %d", got, oneBytes)
+		}
+		if r := srv.handleReviewContext(ctx, mustReviewArgs(t, map[string]any{
+			"view":     "outline",
+			"base_ref": overlaySHA2,
+			"ref":      overlaySHA2,
+		})); r.IsError {
+			t.Fatalf("cache fill 2 failed: %+v", r)
+		}
+		afterBytes := assertReviewCacheByteInvariants(t, &srv.reviewCache)
+		srv.reviewCache.mu.Lock()
+		liveEntries := len(srv.reviewCache.entries)
+		srv.reviewCache.mu.Unlock()
+		if liveEntries != 1 || afterBytes <= oneBytes {
+			t.Fatalf("expected overlaySHA1 evicted leaving 1 entry (> %d bytes), got entries=%d bytes=%d", oneBytes, liveEntries, afterBytes)
+		}
+	})
+
+	t.Run("SingleRetryRecoveryWhenSyncAdvancesBetweenBaseAndEvidence", func(t *testing.T) {
+		tmp := t.TempDir()
+		repoDir := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(filepath.Join(repoDir, "pkg"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGit := func(args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = repoDir
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			out, gErr := cmd.CombinedOutput()
+			if gErr != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, gErr, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+		runGit("init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(repoDir, "pkg", "core.go"), []byte("package pkg\nfunc Work(x int) int { return x + 1 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "pkg", "caller.go"), []byte("package pkg\nfunc UseWork(x int) int { return Work(x) }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".")
+		runGit("commit", "-m", "c1")
+		c1SHA := runGit("rev-parse", "HEAD")
+
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(tmp, "data")
+		cfg.DisableGitHub = true
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo c1: %v", err)
+		}
+
+		if err := os.WriteFile(filepath.Join(repoDir, "pkg", "core.go"), []byte("package pkg\nfunc Work(x int) int { return x + 99 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".")
+		runGit("commit", "-m", "c2")
+		c2SHA := runGit("rev-parse", "HEAD")
+
+		srv := New(st, nil)
+		var prepCalls, evCalls atomic.Int32
+		var advanceOnce atomic.Bool
+		advanceOnce.Store(true)
+
+		srv.reviewCache.prepareContextFn = func(flightCtx context.Context, target RepoTarget, opts search.ReviewContextOptions) (*search.PreparedReviewContext, error) {
+			prepCalls.Add(1)
+			return target.Engine.PrepareReviewContext(flightCtx, opts)
+		}
+		srv.reviewCache.computeEvidenceFn = func(flightCtx context.Context, target RepoTarget, prep *search.PreparedReviewContext, evOpts *search.ReviewEvidenceOptions) (*search.ReviewEvidence, error) {
+			evCalls.Add(1)
+			if advanceOnce.CompareAndSwap(true, false) {
+				// Simulate SyncRepo completing and advancing sync_state to C2 right after
+				// PrepareReviewContext finished against C1, triggering errReviewBaseDrift!
+				clean := true
+				if pErr := st.PutSyncState("repo", store.SyncStateRecord{
+					HeadSHA:          c2SHA,
+					WorkingTreeClean: &clean,
+					BaseInvalidated:  false,
+					SyncedAt:         time.Now().UTC().Add(2 * time.Second),
+				}); pErr != nil {
+					return nil, pErr
+				}
+			}
+			return target.Engine.ComputePreparedReviewEvidence(flightCtx, prep, evOpts)
+		}
+
+		res := srv.handleReviewContext(ctx, mustReviewArgs(t, map[string]any{
+			"view":     "evidence",
+			"base_ref": c1SHA,
+			"ref":      c2SHA,
+		}))
+		if res.IsError {
+			t.Fatalf("expected automatic single-retry recovery on cross-stage base drift, got error: %+v", res)
+		}
+		if !strings.Contains(res.Content[0].Text, "UseWork") {
+			t.Fatalf("expected recovered evidence response to include UseWork, got: %s", res.Content[0].Text)
+		}
+		if prepCalls.Load() != 2 || evCalls.Load() != 2 {
+			t.Fatalf("expected exactly 1 retry (prep=%d, ev=%d), want (2, 2)", prepCalls.Load(), evCalls.Load())
+		}
+	})
 }

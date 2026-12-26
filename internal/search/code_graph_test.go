@@ -2443,6 +2443,145 @@ func (h *Hub) StepC(x int) int { return x + 30 }
 	}
 }
 
+func TestLookupCallers_ByteBudgetCapsSingleAndAggregateMemo(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("pkg/targets.go", `package pkg
+
+func MegaTarget(x int) int { return x + 1 }
+func MedA(x int) int       { return x + 2 }
+func MedB(x int) int       { return x + 3 }
+func MedC(x int) int       { return x + 4 }
+func SmallSym(x int) int   { return x + 5 }
+`)
+
+	// 900 callers of MegaTarget (> 256 KiB default per-entry memo cap),
+	// 25 callers each of MedA/MedB/MedC, and 2 callers of SmallSym.
+	var callers strings.Builder
+	callers.WriteString("package pkg\n\n")
+	for i := 0; i < 900; i++ {
+		fmt.Fprintf(&callers, "func MegaCallerWithDescriptiveIdentifier%04d(inputValue int) int { return MegaTarget(inputValue + %d) }\n", i, i)
+	}
+	for i := 0; i < 25; i++ {
+		fmt.Fprintf(&callers, "func MedCaller%02d(v int) int { return MedA(v) + MedB(v) + MedC(v) }\n", i)
+	}
+	callers.WriteString("func SmallCaller1(v int) int { return SmallSym(v) }\n")
+	callers.WriteString("func SmallCaller2(v int) int { return SmallSym(v + 1) }\n")
+	write("pkg/callers.go", callers.String())
+
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "base")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+
+	// 1. Default caps (2 MiB total, 256 KiB per entry): MegaTarget (> 256 KiB) MUST be skipped
+	// from callerMemo while returning all 900 callers, and normal symbols MUST still be memoized.
+	defRep, err := eng.ProbeCallerMemoBudget(ctx, []string{"MegaTarget", "MedA", "SmallSym"}, true, 0, 0)
+	if err != nil {
+		t.Fatalf("ProbeCallerMemoBudget(defaults): %v", err)
+	}
+	if defRep.ReturnedCounts["MegaTarget"] != 900 {
+		t.Fatalf("MegaTarget returned %d callers, want 900", defRep.ReturnedCounts["MegaTarget"])
+	}
+	if defRep.MemoizedSymbols["megatarget"] {
+		t.Fatalf("expected oversized MegaTarget (> 256 KiB) to be skipped from callerMemo, got %+v", defRep)
+	}
+	if !defRep.MemoizedSymbols["meda"] || !defRep.MemoizedSymbols["smallsym"] {
+		t.Fatalf("expected normal-fanout MedA and SmallSym to be memoized, got %+v", defRep)
+	}
+	if defRep.MemoEntries != 2 || defRep.MemoBytes <= 0 || defRep.MemoBytes > 2<<20 {
+		t.Fatalf("unexpected default memo accounting: entries=%d bytes=%d", defRep.MemoEntries, defRep.MemoBytes)
+	}
+
+	// 2. Cumulative multi-symbol byte cap: allow MedA + MedB to fit, force MedC to exceed total cap,
+	// and verify a tiny symbol (SmallSym) that still fits in remaining headroom can memoize cleanly.
+	singleMedRep, err := eng.ProbeCallerMemoBudget(ctx, []string{"MedA"}, true, 0, 0)
+	if err != nil {
+		t.Fatalf("ProbeCallerMemoBudget(MedA): %v", err)
+	}
+	singleSmallRep, err := eng.ProbeCallerMemoBudget(ctx, []string{"SmallSym"}, true, 0, 0)
+	if err != nil {
+		t.Fatalf("ProbeCallerMemoBudget(SmallSym): %v", err)
+	}
+	medBytes := singleMedRep.MemoBytes
+	smallBytes := singleSmallRep.MemoBytes
+	if medBytes <= smallBytes*2 {
+		t.Fatalf("expected MedA (%d B) >> SmallSym (%d B)", medBytes, smallBytes)
+	}
+
+	// Budget fits 2 Med symbols + SmallSym, but NOT 3 Med symbols.
+	aggBudget := medBytes*2 + smallBytes + 128
+	aggRep, err := eng.ProbeCallerMemoBudget(ctx, []string{"MedA", "MedB", "MedC", "SmallSym"}, true, aggBudget, aggBudget)
+	if err != nil {
+		t.Fatalf("ProbeCallerMemoBudget(aggregate cap): %v", err)
+	}
+	if aggRep.ReturnedCounts["MedA"] != 25 || aggRep.ReturnedCounts["MedB"] != 25 || aggRep.ReturnedCounts["MedC"] != 25 || aggRep.ReturnedCounts["SmallSym"] != 2 {
+		t.Fatalf("unexpected returned caller counts when skipping memo: %+v", aggRep.ReturnedCounts)
+	}
+	if !aggRep.MemoizedSymbols["meda"] || !aggRep.MemoizedSymbols["medb"] {
+		t.Fatalf("expected MedA and MedB to fit in aggregate budget, got %+v", aggRep.MemoizedSymbols)
+	}
+	if aggRep.MemoizedSymbols["medc"] {
+		t.Fatalf("expected MedC to be skipped after exhausting aggregate budget (%d), got bytes=%d syms=%+v", aggBudget, aggRep.MemoBytes, aggRep.MemoizedSymbols)
+	}
+	if !aggRep.MemoizedSymbols["smallsym"] {
+		t.Fatalf("expected SmallSym to fit in remaining aggregate headroom, got %+v", aggRep.MemoizedSymbols)
+	}
+	if aggRep.MemoBytes > aggBudget {
+		t.Fatalf("callerMemoBytes (%d) exceeded aggregate cap (%d)", aggRep.MemoBytes, aggBudget)
+	}
+
+	// 3. Unicode EqualFold fidelity: "Store.I" vs "Store.İ" (U+0130) both map to "store.i"
+	// under strings.ToLower, yet strings.EqualFold("I", "İ") is false; equalFoldMemoKey
+	// MUST keep them under distinct memo keys while folding ASCII "Store.I" / "store.i" together.
+	write("pkg/unicode.go", "package pkg\n\ntype UStore struct{}\n\nfunc (u *UStore) I() int  { return 1 }\nfunc (u *UStore) \u0130() int { return 2 }\n\nfunc CallASCII(u *UStore) int   { return u.I() }\nfunc CallTurkish(u *UStore) int { return u.\u0130() }\n")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "unicode methods")
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo unicode: %v", err)
+	}
+	uniRep, err := eng.ProbeCallerMemoBudget(ctx, []string{"UStore.I", "ustore.i", "UStore.\u0130"}, true, 0, 0)
+	if err != nil {
+		t.Fatalf("ProbeCallerMemoBudget(unicode): %v", err)
+	}
+	if uniRep.ReturnedCounts["UStore.I"] != 1 || uniRep.ReturnedCounts["ustore.i"] != 1 || uniRep.ReturnedCounts["UStore.\u0130"] != 1 {
+		t.Fatalf("expected 1 distinct caller each without cross-contamination, got %+v", uniRep.ReturnedCounts)
+	}
+	if uniRep.MemoEntries != 2 || !uniRep.MemoizedSymbols["ustore.i"] || !uniRep.MemoizedSymbols["UStore.\u0130"] {
+		t.Fatalf("expected 2 memo entries ('ustore.i' + 'UStore.İ'), got entries=%d syms=%+v", uniRep.MemoEntries, uniRep.MemoizedSymbols)
+	}
+}
+
 func setupLookupCallersBenchEngine(b *testing.B) (*search.Engine, string, string) {
 	b.Helper()
 	repoDir := b.TempDir()
