@@ -2671,6 +2671,44 @@ func TestParsePiJSONStream_AllTreeDBErrorsClientValidationOrdering(t *testing.T)
 			}
 		})
 	}
+
+	// An unclassified treedb tool error (e.g. "internal error") with 0 successes
+	// followed by a pending tool call or toolUse stopReason MUST preserve
+	// ConfirmedFailure=true so deadline handling never swallows it as benign.
+	t.Run("unclassified_zero_success_error_with_pending_tool_and_toolUse_preserves_confirmed_failure", func(t *testing.T) {
+		stream := strings.Join([]string{
+			`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
+			`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"internal error"}]}}`,
+			`{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__get_file_context"}`,
+			`{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[]}}`,
+		}, "\n")
+		tel, isPi, err := parsePiJSONStream([]byte(stream))
+		if !isPi || !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected ErrRetryableRunner, got isPi=%v err=%v", isPi, err)
+		}
+		if !tel.ConfirmedFailure || !tel.MCPFailure {
+			t.Fatalf("expected ConfirmedFailure=true and MCPFailure=true, got %+v", tel)
+		}
+		if tel.AllTreeDBErrorsClientValidation {
+			t.Fatalf("expected AllTreeDBErrorsClientValidation=false, got true (%+v)", tel)
+		}
+	})
+
+	// Conversely, a pure client-parameter validation error followed by an
+	// in-flight retry tool call before timeout keeps ConfirmedFailure=false and
+	// AllTreeDBErrorsClientValidation=false.
+	t.Run("pure_client_param_error_with_pending_tool_keeps_confirmed_failure_false", func(t *testing.T) {
+		stream := paramErrEvents + "\n" +
+			`{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__get_file_context"}` + "\n" +
+			`{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[]}}`
+		tel, isPi, err := parsePiJSONStream([]byte(stream))
+		if !isPi || !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected ErrRetryableRunner, got isPi=%v err=%v", isPi, err)
+		}
+		if tel.ConfirmedFailure || tel.AllTreeDBErrorsClientValidation {
+			t.Fatalf("expected ConfirmedFailure=false and AllTreeDBErrorsClientValidation=false, got %+v", tel)
+		}
+	})
 }
 
 func TestPiHarness_FollowUpClientParamValidationError(t *testing.T) {
@@ -3028,4 +3066,52 @@ fi
 			}
 		})
 	}
+
+	// (4) Round 0 healthy + Round 1 hits an unclassified treedb tool error ("internal error")
+	// with 0 successes, then starts another tool call / retains stopReason="toolUse" before
+	// hitting the runner deadline timeout: runPiFollowUpRounds MUST propagate ErrRetryableRunner
+	// rather than treating the timeout as benign.
+	t.Run("round0_healthy_round1_unclassified_error_then_pending_tool_timeout_propagates_error", func(t *testing.T) {
+		sub := t.TempDir()
+		cntFile := filepath.Join(sub, "calls.txt")
+		fakePi := filepath.Join(sub, "fake-pi-r1-internal-err-timeout")
+		script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  echo '{"type":"tool_execution_start","toolCallId":"t0","toolName":"mcp__treedb__review_context"}'
+  echo '{"type":"tool_execution_end","toolCallId":"t0","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"{\"changed_files\":[\"added.go\"]}"}]}}'
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"high\",\"title\":\"Bug\",\"body\":\"desc\"}]}"}]}}'
+else
+  echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}'
+  echo '{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"internal error"}]}}'
+  echo '{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__get_file_context"}'
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[]}}'
+  sleep 5
+fi
+`, cntFile, cntFile, cntFile)
+		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fakePi: %v", err)
+		}
+		r := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakePi,
+			MaxFollowupRounds:  1,
+			RealHome:           realHome,
+			Timeout:            350 * time.Millisecond,
+			followUpRetryDelay: -1,
+		}
+		if _, err := r.Review(context.Background(), ReviewRequest{
+			Repo:     "tree-db/demo",
+			RepoDir:  fx.MirrorDir,
+			PRNumber: 834,
+			BaseSHA:  fx.BaseSHA,
+			HeadSHA:  fx.HeadSHA,
+		}); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected unclassified zero-success error before timeout to propagate ErrRetryableRunner, got: %v", err)
+		}
+	})
 }

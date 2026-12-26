@@ -1983,6 +1983,11 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 		}
 		return tel, true, fmt.Errorf("%w: %s", ErrRetryableRunner, truncateErrSnippet(msg, 300))
 	}
+	if tel.TreeDBToolSuccessCount == 0 && treeDBToolErrorCount > 0 && treeDBClientParamValidationErrorCount < treeDBToolErrorCount {
+		tel.MCPFailure = true
+		tel.ConfirmedFailure = true
+		return tel, true, fmt.Errorf("%w: %d treedb MCP tool call(s) failed with 0 successful calls", ErrRetryableRunner, treeDBToolErrorCount)
+	}
 	if tel.PendingToolCalls > 0 {
 		return tel, true, fmt.Errorf("%w: pi stream ended with %d pending tool call(s)", ErrRetryableRunner, tel.PendingToolCalls)
 	}
