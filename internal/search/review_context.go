@@ -14,11 +14,13 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest/symbols"
@@ -174,36 +176,92 @@ type ReviewContextResponse struct {
 	Notes             []string                 `json:"notes,omitempty"`
 }
 
-// ReviewContext computes a single-round-trip, commit-exact diff-aware PR review
-// bundle: changed files and hunks, AST symbol/signature/callee deltas, and
-// bounded 1-2 hop untouched callers and test files anchored to opts.Ref.
-func (e *Engine) ReviewContext(ctx context.Context, opts ReviewContextOptions) (ReviewContextResponse, error) {
-	start := time.Now()
-	if ctx == nil {
-		ctx = context.Background()
+var errReviewBaseDrift = errors.New("review_context failed closed: base index changed concurrently during query; retry")
+
+// IsReviewBaseDriftError reports whether err is the fail-closed concurrent
+// base-index drift error returned when sync_state shifts during a review query.
+func IsReviewBaseDriftError(err error) bool {
+	return errors.Is(err, errReviewBaseDrift)
+}
+
+// PreparedReviewContext bundles a commit-verified base ReviewContextResponse
+// (with Evidence == nil) alongside the immutable diff/AST prerequisites needed
+// by Engine.ComputePreparedReviewEvidence. It retains zero open Store/TreeDB
+// handles and is safe for concurrent ComputePreparedReviewEvidence calls.
+type PreparedReviewContext struct {
+	Response ReviewContextResponse
+
+	cfg          config.Config
+	repoDir      string
+	subdirPrefix string
+	baseSHA      string
+	headSHA      string
+	includeTests bool
+	emptyDiff    bool
+	ov           *commitOverlay
+	evInput      *reviewEvidenceInput
+	retained     int64
+}
+
+// RetainedBytes returns the estimated retained heap bytes of p, including its
+// base ReviewContextResponse, preloaded diff/AST evidence inputs, and any
+// retained commitOverlay.
+func (p *PreparedReviewContext) RetainedBytes() int64 {
+	if p == nil {
+		return 0
 	}
+	if p.retained > 0 {
+		return p.retained
+	}
+	return p.computeRetainedBytes()
+}
+
+func (p *PreparedReviewContext) computeRetainedBytes() int64 {
+	if p == nil {
+		return 0
+	}
+	total := int64(unsafe.Sizeof(*p))
+	total += int64(len(p.repoDir) + len(p.subdirPrefix) + len(p.baseSHA) + len(p.headSHA))
+	total += EstimateReviewContextResponseBytes(p.Response)
+	total += estimateReviewEvidenceInputBytes(p.evInput)
+	total += estimateCommitOverlayBytes(p.ov)
+	return total
+}
+
+type validatedReviewOpts struct {
+	cfg          config.Config
+	repoDir      string
+	headRef      string
+	baseRef      string
+	depth        int
+	maxSymbols   int
+	maxCallers   int
+	includeTests bool
+}
+
+func (e *Engine) validateReviewContextOptions(ctx context.Context, opts ReviewContextOptions) (validatedReviewOpts, error) {
 	if err := ctx.Err(); err != nil {
-		return ReviewContextResponse{}, err
+		return validatedReviewOpts{}, err
 	}
 	if e == nil || e.store == nil {
-		return ReviewContextResponse{}, errors.New("review_context failed closed: store is unavailable")
+		return validatedReviewOpts{}, errors.New("review_context failed closed: store is unavailable")
 	}
 
 	headRef, err := validateCommitRefArg(opts.Ref)
 	if err != nil {
-		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: %w", err)
+		return validatedReviewOpts{}, fmt.Errorf("review_context failed closed: %w", err)
 	}
 	if headRef == "" {
-		return ReviewContextResponse{}, errors.New("review_context failed closed: ref is required")
+		return validatedReviewOpts{}, errors.New("review_context failed closed: ref is required")
 	}
 	baseRef, err := validateCommitRefArg(opts.BaseRef)
 	if err != nil {
-		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: invalid base_ref: %w", err)
+		return validatedReviewOpts{}, fmt.Errorf("review_context failed closed: invalid base_ref: %w", err)
 	}
 
 	depth := opts.Depth
 	if depth < 0 {
-		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: depth must be 1..%d (got %d)", maxReviewDepth, depth)
+		return validatedReviewOpts{}, fmt.Errorf("review_context failed closed: depth must be 1..%d (got %d)", maxReviewDepth, depth)
 	}
 	if depth == 0 {
 		depth = defaultReviewDepth
@@ -236,55 +294,173 @@ func (e *Engine) ReviewContext(ctx context.Context, opts ReviewContextOptions) (
 	cfg := e.store.Config()
 	repoDir := strings.TrimSpace(cfg.RepoDir)
 	if repoDir == "" {
-		return ReviewContextResponse{}, errors.New("review_context failed closed: repository directory is unavailable")
+		return validatedReviewOpts{}, errors.New("review_context failed closed: repository directory is unavailable")
+	}
+
+	return validatedReviewOpts{
+		cfg:          cfg,
+		repoDir:      repoDir,
+		headRef:      headRef,
+		baseRef:      baseRef,
+		depth:        depth,
+		maxSymbols:   maxSymbols,
+		maxCallers:   maxCallers,
+		includeTests: includeTests,
+	}, nil
+}
+
+// PrepareReviewContext executes the base diff, AST symbol/callee delta, package
+// graph delta, semantic clone, blast-radius impact, co-change, test coverage,
+// and CI topology stages of ReviewContext once without running incremental
+// ReviewEvidence traversal. It retries up to 2 attempts on concurrent base-index
+// drift and fails closed if the base index remains unstable.
+func (e *Engine) PrepareReviewContext(ctx context.Context, opts ReviewContextOptions) (*PreparedReviewContext, error) {
+	start := time.Now()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	v, err := e.validateReviewContextOptions(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		prep, prepErr := e.prepareReviewContextOnce(ctx, v, start)
+		if prepErr != nil {
+			if errors.Is(prepErr, errReviewBaseDrift) && attempt == 0 {
+				continue
+			}
+			return nil, prepErr
+		}
+		return prep, nil
+	}
+	return nil, errReviewBaseDrift
+}
+
+func (e *Engine) prepareReviewContextOnce(ctx context.Context, v validatedReviewOpts, start time.Time) (*PreparedReviewContext, error) {
+	ov, ovErr := e.resolveReviewOverlay(ctx, v.cfg, v.repoDir, v.headRef)
+	if ovErr != nil {
+		return nil, ovErr
+	}
+	prep, err := e.prepareReviewContextWithOverlay(ctx, v.cfg, v.repoDir, v.baseRef, v.depth, v.maxSymbols, v.maxCallers, v.includeTests, ov, start)
+	if err != nil {
+		return nil, err
+	}
+	if ciGates, ok, ciErr := e.store.GetCITopology(); ciErr == nil && ok && !ciGates.IsEmpty() {
+		if ov == nil || ov.TargetSHA == "" || ov.TargetSHA == ov.BaseSHA {
+			prep.Response.CIGates = ciGates
+		} else if out, dErr := gitRunStdoutScrubbed(ctx, v.repoDir, nil, "diff", "--name-only", ov.BaseSHA, ov.TargetSHA, "--", ".github/workflows"); dErr == nil && len(bytes.TrimSpace(out)) == 0 {
+			prep.Response.CIGates = ciGates
+		}
+	}
+	if !e.verifyOverlayBaseStable(ov) {
+		return nil, errReviewBaseDrift
+	}
+	prep.Response.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+	prep.retained = prep.computeRetainedBytes()
+	return prep, nil
+}
+
+// ComputePreparedReviewEvidence executes bounded opt-in ReviewEvidence search
+// against a previously verified PreparedReviewContext, failing closed if the
+// underlying base index drifted or invalidated either before or during the
+// evidence query, and preserving zero-diff Backend=="none" parity.
+func (e *Engine) ComputePreparedReviewEvidence(
+	ctx context.Context,
+	prep *PreparedReviewContext,
+	evOpts *ReviewEvidenceOptions,
+) (*ReviewEvidence, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if e == nil || e.store == nil {
+		return nil, errors.New("review_context failed closed: store is unavailable")
+	}
+	if prep == nil {
+		return nil, errors.New("review_context failed closed: prepared review context is nil")
+	}
+	if !e.verifyOverlayBaseStable(prep.ov) {
+		return nil, errReviewBaseDrift
+	}
+	if prep.emptyDiff {
+		return emptyReviewEvidence(evOpts), nil
+	}
+	eqc, closeEQC, err := e.openReviewEdgeQueryCtx(prep.ov)
+	if err != nil {
+		return nil, err
+	}
+	if closeEQC != nil {
+		defer closeEQC()
+	}
+	if !e.verifyOverlayBaseStable(prep.ov) {
+		return nil, errReviewBaseDrift
+	}
+	ev, err := e.computeReviewEvidence(ctx, prep.cfg, prep.repoDir, prep.subdirPrefix, prep.baseSHA, prep.headSHA, evOpts, prep.includeTests, prep.evInput, eqc)
+	if err != nil {
+		return nil, err
+	}
+	if !e.verifyOverlayBaseStable(prep.ov) {
+		return nil, errReviewBaseDrift
+	}
+	return ev, nil
+}
+
+// ReviewContext computes a single-round-trip, commit-exact diff-aware PR review
+// bundle: changed files and hunks, AST symbol/signature/callee deltas, and
+// bounded 1-2 hop untouched callers and test files anchored to opts.Ref.
+func (e *Engine) ReviewContext(ctx context.Context, opts ReviewContextOptions) (ReviewContextResponse, error) {
+	start := time.Now()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	v, err := e.validateReviewContextOptions(ctx, opts)
+	if err != nil {
+		return ReviewContextResponse{}, err
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
-		ov, ovErr := e.resolveReviewOverlay(ctx, cfg, repoDir, headRef)
-		if ovErr != nil {
-			return ReviewContextResponse{}, ovErr
-		}
-		res, err := e.reviewContextWithOverlay(ctx, cfg, repoDir, baseRef, depth, maxSymbols, maxCallers, includeTests, opts.IncludeEvidence, opts.Evidence, ov, start)
-		if err != nil {
-			return ReviewContextResponse{}, err
-		}
-		if !e.verifyOverlayBaseStable(ov) {
-			if attempt == 0 {
+		prep, prepErr := e.prepareReviewContextOnce(ctx, v, start)
+		if prepErr != nil {
+			if errors.Is(prepErr, errReviewBaseDrift) && attempt == 0 {
 				continue
 			}
-			return ReviewContextResponse{}, errors.New("review_context failed closed: base index changed concurrently during query; retry")
+			return ReviewContextResponse{}, prepErr
 		}
-		if ciGates, ok, ciErr := e.store.GetCITopology(); ciErr == nil && ok && !ciGates.IsEmpty() {
-			if ov == nil || ov.TargetSHA == "" || ov.TargetSHA == ov.BaseSHA {
-				res.CIGates = ciGates
-			} else if out, dErr := gitRunStdoutScrubbed(ctx, repoDir, nil, "diff", "--name-only", ov.BaseSHA, ov.TargetSHA, "--", ".github/workflows"); dErr == nil && len(bytes.TrimSpace(out)) == 0 {
-				res.CIGates = ciGates
+		res := prep.Response
+		if opts.IncludeEvidence {
+			ev, evErr := e.ComputePreparedReviewEvidence(ctx, prep, opts.Evidence)
+			if evErr != nil {
+				if errors.Is(evErr, errReviewBaseDrift) && attempt == 0 {
+					continue
+				}
+				return ReviewContextResponse{}, evErr
 			}
+			res.Evidence = ev
 		}
 		res.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return res, nil
 	}
-	return ReviewContextResponse{}, errors.New("review_context failed closed: base index changed concurrently during query; retry")
+	return ReviewContextResponse{}, errReviewBaseDrift
 }
 
-func (e *Engine) reviewContextWithOverlay(
+func (e *Engine) prepareReviewContextWithOverlay(
 	ctx context.Context,
 	cfg config.Config,
 	repoDir, baseRef string,
 	depth, maxSymbols, maxCallers int,
 	includeTests bool,
-	includeEvidence bool,
-	evidenceOpts *ReviewEvidenceOptions,
 	ov *commitOverlay,
 	start time.Time,
-) (ReviewContextResponse, error) {
+) (*PreparedReviewContext, error) {
 	headSHA := ov.TargetSHA
 	indexedSHA := ov.BaseSHA
 	baseSHA := indexedSHA
 	if baseRef != "" {
 		resolvedBase, err := gitResolveCommitSHAScrubbed(ctx, repoDir, baseRef)
 		if err != nil {
-			return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: %w", err)
+			return nil, fmt.Errorf("review_context failed closed: %w", err)
 		}
 		baseSHA = resolvedBase
 	}
@@ -309,16 +485,22 @@ func (e *Engine) reviewContextWithOverlay(
 			Depth:         depth,
 			ByDepthCounts: initDepthCounts(depth),
 		}
-		if includeEvidence {
-			resp.Evidence = emptyReviewEvidence(evidenceOpts)
-		}
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
-		return resp, nil
+		return &PreparedReviewContext{
+			Response:     resp,
+			cfg:          cfg,
+			repoDir:      repoDir,
+			baseSHA:      baseSHA,
+			headSHA:      headSHA,
+			includeTests: includeTests,
+			emptyDiff:    true,
+			ov:           ov,
+		}, nil
 	}
 
 	subdirPrefix, err := gitRepoSubdirPrefixScrubbed(ctx, repoDir)
 	if err != nil {
-		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: git rev-parse --show-prefix: %w", err)
+		return nil, fmt.Errorf("review_context failed closed: git rev-parse --show-prefix: %w", err)
 	}
 
 	// 1. Enumerate changed files with exact git modes and blob OIDs via plumbing diff-tree.
@@ -331,14 +513,14 @@ func (e *Engine) reviewContextWithOverlay(
 	}
 	rawDiffTree, err := gitRunStdoutScrubbed(ctx, repoDir, nil, diffTreeArgs...)
 	if err != nil {
-		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: git diff-tree %s..%s: %w", shortReviewSHA(baseSHA), shortReviewSHA(headSHA), err)
+		return nil, fmt.Errorf("review_context failed closed: git diff-tree %s..%s: %w", shortReviewSHA(baseSHA), shortReviewSHA(headSHA), err)
 	}
 	entries, err := parseReviewDiffTreeRawZ(rawDiffTree, subdirPrefix)
 	if err != nil {
-		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: parse git diff-tree: %w", err)
+		return nil, fmt.Errorf("review_context failed closed: parse git diff-tree: %w", err)
 	}
 	if len(entries) > defaultMaxOverlayFiles {
-		return ReviewContextResponse{}, fmt.Errorf(
+		return nil, fmt.Errorf(
 			"review_context failed closed: diff %s..%s changes %d files (exceeds safety limit %d)",
 			shortReviewSHA(baseSHA), shortReviewSHA(headSHA), len(entries), defaultMaxOverlayFiles,
 		)
@@ -348,11 +530,18 @@ func (e *Engine) reviewContextWithOverlay(
 			Depth:         depth,
 			ByDepthCounts: initDepthCounts(depth),
 		}
-		if includeEvidence {
-			resp.Evidence = emptyReviewEvidence(evidenceOpts)
-		}
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
-		return resp, nil
+		return &PreparedReviewContext{
+			Response:     resp,
+			cfg:          cfg,
+			repoDir:      repoDir,
+			subdirPrefix: subdirPrefix,
+			baseSHA:      baseSHA,
+			headSHA:      headSHA,
+			includeTests: includeTests,
+			emptyDiff:    true,
+			ov:           ov,
+		}, nil
 	}
 
 	// Sort entries deterministically by effective path.
@@ -387,7 +576,7 @@ func (e *Engine) reviewContextWithOverlay(
 	if len(sizeCheckOIDs) > 0 {
 		blobSizes, err = gitBatchCheckBlobSizesScrubbed(ctx, repoDir, sizeCheckOIDs)
 		if err != nil {
-			return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: check diff blob sizes: %w", err)
+			return nil, fmt.Errorf("review_context failed closed: check diff blob sizes: %w", err)
 		}
 		var totalDeltaBytes int64
 		for _, ent := range entries {
@@ -399,7 +588,7 @@ func (e *Engine) reviewContextWithOverlay(
 			}
 		}
 		if totalDeltaBytes > defaultMaxOverlayTotalBytes {
-			return ReviewContextResponse{}, fmt.Errorf(
+			return nil, fmt.Errorf(
 				"review_context failed closed: diff %s..%s combined delta (%d bytes) exceeds %d MiB safety limit",
 				shortReviewSHA(baseSHA), shortReviewSHA(headSHA), totalDeltaBytes, defaultMaxOverlayTotalBytes>>20,
 			)
@@ -418,7 +607,7 @@ func (e *Engine) reviewContextWithOverlay(
 	}
 	rawNumstat, err := gitRunStdoutScrubbed(ctx, repoDir, nil, numstatArgs...)
 	if err != nil {
-		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: git diff --numstat: %w", err)
+		return nil, fmt.Errorf("review_context failed closed: git diff --numstat: %w", err)
 	}
 	numstats := parseGitDiffNumstatZ(rawNumstat, subdirPrefix)
 
@@ -436,7 +625,7 @@ func (e *Engine) reviewContextWithOverlay(
 	}
 	rawUnified, err := gitRunStdoutScrubbedLimit(ctx, repoDir, nil, defaultMaxOverlayTotalBytes, hunkDiffArgs...)
 	if err != nil {
-		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: git diff -U0: %w", err)
+		return nil, fmt.Errorf("review_context failed closed: git diff -U0: %w", err)
 	}
 	hunksByPath := parseUnifiedDiffHunks(rawUnified, subdirPrefix, knownPaths)
 
@@ -549,7 +738,7 @@ func (e *Engine) reviewContextWithOverlay(
 	if len(oidsToRead) > 0 {
 		blobsByOID, err = gitBatchReadBlobsByOIDScrubbed(ctx, repoDir, oidsToRead)
 		if err != nil {
-			return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: read diff blobs: %w", err)
+			return nil, fmt.Errorf("review_context failed closed: read diff blobs: %w", err)
 		}
 	}
 
@@ -558,15 +747,12 @@ func (e *Engine) reviewContextWithOverlay(
 	basePkgEdges := make(map[packageEdgeKey]string)
 	headPkgEdges := make(map[packageEdgeKey]string)
 	pkgEdgesPartial := false
-	var evInput *reviewEvidenceInput
-	if includeEvidence {
-		evInput = &reviewEvidenceInput{
-			entries:         entries,
-			changedFilesSet: changedFilesSet,
-			hunksByPath:     hunksByPath,
-			headSymsByPath:  make(map[string][]reviewSymbol, len(entries)),
-			headBlobsByPath: make(map[string][]byte, len(entries)),
-		}
+	evInput := &reviewEvidenceInput{
+		entries:         entries,
+		changedFilesSet: changedFilesSet,
+		hunksByPath:     hunksByPath,
+		headSymsByPath:  make(map[string][]reviewSymbol, len(entries)),
+		headBlobsByPath: make(map[string][]byte, len(entries)),
 	}
 	var testCovBlobs map[string][]byte
 	if includeTests {
@@ -574,7 +760,7 @@ func (e *Engine) reviewContextWithOverlay(
 	}
 	for i, ent := range entries {
 		if err := ctx.Err(); err != nil {
-			return ReviewContextResponse{}, err
+			return nil, err
 		}
 		basePath := ent.oldPath
 		if basePath == "" {
@@ -754,39 +940,37 @@ func (e *Engine) reviewContextWithOverlay(
 		}
 	}
 	resp.PackageGraphDelta = diffPackageGraphDelta(basePkgEdges, headPkgEdges, siblingPkgEdges, pkgEdgesPartial)
-	if evInput != nil {
-		evInput.allChangedSymbols = allChangedSymbols
-	}
+	evInput.allChangedSymbols = allChangedSymbols
 	var maskedPaths map[string]struct{}
 	if ov != nil {
 		maskedPaths = ov.MaskedPaths
 	}
 	resp.PotentialClones = e.detectReviewSemanticClones(ctx, repoDir, entries, blobsByOID, allChangedSymbols, changedFilesSet, maskedPaths, defaultSemanticCloneMinScore)
 	symbolsTruncated := false
-	if len(allChangedSymbols) > maxSymbols {
-		allChangedSymbols = allChangedSymbols[:maxSymbols]
+	respChangedSymbols := allChangedSymbols
+	if len(respChangedSymbols) > maxSymbols {
+		respChangedSymbols = respChangedSymbols[:maxSymbols]
 		symbolsTruncated = true
 	}
-	resp.ChangedSymbols = allChangedSymbols
+	resp.ChangedSymbols = cloneChangedSymbolDeltas(respChangedSymbols)
 
-	// 6. Compute aggregated 1-2 hop blast radius anchored to headSHA overlay (ov),
-	// sharing snapshot acquisition with opt-in review evidence search when enabled.
+	// 6. Compute aggregated 1-2 hop blast radius anchored to headSHA overlay (ov).
 	var eqc *edgeQueryCtx
 	var closeEQC func()
-	if len(allChangedSymbols) > 0 || includeEvidence {
+	if len(respChangedSymbols) > 0 {
 		var eqcErr error
 		eqc, closeEQC, eqcErr = e.openReviewEdgeQueryCtx(ov)
 		if eqcErr != nil {
-			return ReviewContextResponse{}, eqcErr
+			return nil, eqcErr
 		}
 		if closeEQC != nil {
 			defer closeEQC()
 		}
 	}
 
-	impact, notes, err := e.computeReviewImpactWithEQC(ctx, subdirPrefix, allChangedSymbols, changedFilesSet, depth, maxCallers, includeTests, symbolsTruncated, ov, eqc)
+	impact, notes, err := e.computeReviewImpactWithEQC(ctx, subdirPrefix, respChangedSymbols, changedFilesSet, depth, maxCallers, includeTests, symbolsTruncated, ov, eqc)
 	if err != nil {
-		return ReviewContextResponse{}, err
+		return nil, err
 	}
 	resp.Impact = impact
 	if len(changedFilesSet) > 0 && e.store != nil {
@@ -803,22 +987,233 @@ func (e *Engine) reviewContextWithOverlay(
 	if len(notes) > 0 {
 		resp.Notes = append(resp.Notes, notes...)
 	}
-	if includeTests && len(allChangedSymbols) > 0 {
-		cov, covErr := e.computeReviewTestCoverage(ctx, allChangedSymbols, changedFilesSet, hunksByPath, testCovBlobs, depth, symbolsTruncated, eqc)
+	if includeTests && len(respChangedSymbols) > 0 {
+		cov, covErr := e.computeReviewTestCoverage(ctx, respChangedSymbols, changedFilesSet, hunksByPath, testCovBlobs, depth, symbolsTruncated, eqc)
 		if covErr != nil {
-			return ReviewContextResponse{}, covErr
+			return nil, covErr
 		}
 		resp.TestCoverage = cov
 	}
-	if includeEvidence {
-		ev, evErr := e.computeReviewEvidence(ctx, cfg, repoDir, subdirPrefix, baseSHA, headSHA, evidenceOpts, includeTests, evInput, eqc)
-		if evErr != nil {
-			return ReviewContextResponse{}, evErr
-		}
-		resp.Evidence = ev
-	}
 	resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
-	return resp, nil
+	return &PreparedReviewContext{
+		Response:     resp,
+		cfg:          cfg,
+		repoDir:      repoDir,
+		subdirPrefix: subdirPrefix,
+		baseSHA:      baseSHA,
+		headSHA:      headSHA,
+		includeTests: includeTests,
+		emptyDiff:    false,
+		ov:           ov,
+		evInput:      evInput,
+	}, nil
+}
+
+func cloneChangedSymbolDeltas(in []ChangedSymbolDelta) []ChangedSymbolDelta {
+	if in == nil {
+		return nil
+	}
+	out := make([]ChangedSymbolDelta, len(in))
+	for i, cs := range in {
+		cs.AddedCallees = slices.Clone(cs.AddedCallees)
+		cs.RemovedCallees = slices.Clone(cs.RemovedCallees)
+		out[i] = cs
+	}
+	return out
+}
+
+// EstimateReviewContextResponseBytes estimates the retained Go-heap footprint
+// of a ReviewContextResponse (including optional ReviewEvidence).
+func EstimateReviewContextResponseBytes(res ReviewContextResponse) int64 {
+	total := int64(unsafe.Sizeof(res)) + int64(len(res.Repo))
+	const strHdr = int64(unsafe.Sizeof(""))
+
+	if res.Snapshot != nil {
+		total += int64(unsafe.Sizeof(*res.Snapshot))
+		total += int64(len(res.Snapshot.VerifiedCommit) + len(res.Snapshot.BaseCommit) + len(res.Snapshot.IndexedCommit))
+	}
+
+	total += int64(cap(res.ChangedFiles)) * int64(unsafe.Sizeof(ChangedFileSummary{}))
+	for _, cf := range res.ChangedFiles {
+		total += int64(len(cf.Path) + len(cf.OldPath) + len(cf.Status))
+		total += int64(cap(cf.Hunks)) * int64(unsafe.Sizeof(DiffHunkRange{}))
+	}
+
+	total += estimateChangedSymbolDeltasBytes(res.ChangedSymbols)
+
+	if res.PackageGraphDelta != nil {
+		total += int64(unsafe.Sizeof(*res.PackageGraphDelta))
+		total += int64(cap(res.PackageGraphDelta.AddedEdges)+cap(res.PackageGraphDelta.RemovedEdges)) * int64(unsafe.Sizeof(PackageEdgeDelta{}))
+		for _, e := range res.PackageGraphDelta.AddedEdges {
+			total += int64(len(e.FromPkg) + len(e.ToPkg) + len(e.Kind) + len(e.SampleSymbol))
+		}
+		for _, e := range res.PackageGraphDelta.RemovedEdges {
+			total += int64(len(e.FromPkg) + len(e.ToPkg) + len(e.Kind) + len(e.SampleSymbol))
+		}
+	}
+
+	if res.Impact != nil {
+		total += int64(unsafe.Sizeof(*res.Impact))
+		total += int64(len(res.Impact.ByDepthCounts)) * 32
+		for k := range res.Impact.ByDepthCounts {
+			total += int64(len(k))
+		}
+		total += int64(cap(res.Impact.UntouchedCallers)) * int64(unsafe.Sizeof(UntouchedCallerHit{}))
+		for _, uc := range res.Impact.UntouchedCallers {
+			total += int64(len(uc.CallerName) + len(uc.CallerQualifiedName) + len(uc.CallerKind) + len(uc.Path) + len(uc.Snippet) + len(uc.TargetSymbol) + len(uc.TargetPath) + len(uc.TargetChangeKind))
+		}
+		total += int64(cap(res.Impact.UntouchedTestFiles)) * strHdr
+		for _, tf := range res.Impact.UntouchedTestFiles {
+			total += int64(len(tf))
+		}
+	}
+
+	if res.TestCoverage != nil {
+		total += int64(unsafe.Sizeof(*res.TestCoverage))
+		for _, s := range res.TestCoverage.PRTestCallers {
+			total += strHdr + int64(len(s))
+		}
+		for _, s := range res.TestCoverage.ExistingTestCallers {
+			total += strHdr + int64(len(s))
+		}
+		for _, s := range res.TestCoverage.UntestedChangedSymbols {
+			total += strHdr + int64(len(s))
+		}
+		total += int64(cap(res.TestCoverage.UncoveredBranches)) * int64(unsafe.Sizeof(UncoveredBranchHint{}))
+		for _, ub := range res.TestCoverage.UncoveredBranches {
+			total += int64(len(ub.Path) + len(ub.Symbol) + len(ub.Kind) + len(ub.Snippet))
+		}
+	}
+
+	if res.CIGates != nil {
+		total += int64(unsafe.Sizeof(*res.CIGates))
+		for _, w := range res.CIGates.Warnings {
+			total += strHdr + int64(len(w))
+		}
+		total += int64(cap(res.CIGates.Workflows)) * int64(unsafe.Sizeof(store.CIWorkflowSummary{}))
+		for _, wf := range res.CIGates.Workflows {
+			total += int64(len(wf.WorkflowPath))
+			for _, tr := range wf.Triggers {
+				total += strHdr + int64(len(tr))
+			}
+			for _, cmd := range wf.Commands {
+				total += strHdr + int64(len(cmd))
+			}
+		}
+	}
+
+	total += int64(cap(res.MissingCoChanges)) * int64(unsafe.Sizeof(store.CoChangeHint{}))
+	for _, mc := range res.MissingCoChanges {
+		total += int64(len(mc.File) + len(mc.TriggeredBy))
+	}
+
+	if res.Evidence != nil {
+		ev := res.Evidence
+		total += int64(unsafe.Sizeof(*ev)) + int64(len(ev.OrderedDigest)+len(ev.Work.Backend))
+		total += int64(cap(ev.Seeds)) * int64(unsafe.Sizeof(ReviewEvidenceSeed{}))
+		for _, s := range ev.Seeds {
+			total += int64(len(s.Symbol) + len(s.BareName) + len(s.Kind) + len(s.Path) + len(s.ReplacedBy))
+		}
+		total += int64(cap(ev.Candidates)) * int64(unsafe.Sizeof(ReviewEvidenceCandidate{}))
+		for _, c := range ev.Candidates {
+			total += int64(len(c.Path) + len(c.CallerName) + len(c.CallerQualifiedName) + len(c.CallerKind) + len(c.CalleeName) + len(c.CalleeQualifiedName) + len(c.Relation) + len(c.SeedSymbol) + len(c.SeedKind) + len(c.SeedPath) + len(c.RouteKind) + len(c.SyntaxStatus))
+			total += int64(cap(c.Route)) * int64(unsafe.Sizeof(ReviewEvidenceRouteStep{}))
+			for _, r := range c.Route {
+				total += int64(len(r.CallerName) + len(r.CallerQualifiedName) + len(r.CallerKind) + len(r.CalleeName) + len(r.CalleeQualifiedName) + len(r.Path))
+			}
+			if c.CallSpan != nil {
+				total += int64(unsafe.Sizeof(*c.CallSpan)) + int64(len(c.CallSpan.Path))
+			}
+			total += int64(cap(c.Arguments)) * int64(unsafe.Sizeof(ReviewEvidenceArgExpr{}))
+			for _, a := range c.Arguments {
+				total += int64(len(a.Kind) + len(a.Expr) + len(a.Location.Path))
+			}
+		}
+		total += int64(cap(ev.Frontier)) * int64(unsafe.Sizeof(ReviewEvidenceFrontierEntry{}))
+		for _, f := range ev.Frontier {
+			total += int64(len(f.Symbol) + len(f.Path) + len(f.Reason) + len(f.FollowUp))
+		}
+		total += int64(cap(ev.PartialReasons)) * int64(unsafe.Sizeof(ReviewEvidencePartialReason{}))
+		for _, pr := range ev.PartialReasons {
+			total += int64(len(pr.Code) + len(pr.Message) + len(pr.Path) + len(pr.Symbol) + len(pr.FollowUp))
+		}
+	}
+
+	total += int64(cap(res.PotentialClones)) * int64(unsafe.Sizeof(SemanticCloneHint{}))
+	for _, pc := range res.PotentialClones {
+		total += int64(len(pc.AddedSymbol) + len(pc.AddedQualName) + len(pc.AddedPath) + len(pc.MatchPath) + len(pc.MatchSymbol) + len(pc.MatchSnippet))
+	}
+
+	total += int64(cap(res.Memories)) * int64(unsafe.Sizeof(ReviewMemorySummary{}))
+	for _, m := range res.Memories {
+		total += int64(len(m.ID) + len(m.Repo) + len(m.Kind) + len(m.Tier) + len(m.VerificationStatus) + len(m.Title) + len(m.Body) + len(m.StaleCodeReason) + len(m.CheckedCommitSHA))
+		for _, lp := range m.LinkedPaths {
+			total += strHdr + int64(len(lp))
+		}
+		for _, cp := range m.ChangedPaths {
+			total += strHdr + int64(len(cp))
+		}
+	}
+
+	total += int64(cap(res.Notes)) * strHdr
+	for _, n := range res.Notes {
+		total += int64(len(n))
+	}
+
+	return total
+}
+
+func estimateChangedSymbolDeltasBytes(syms []ChangedSymbolDelta) int64 {
+	const strHdr = int64(unsafe.Sizeof(""))
+	total := int64(cap(syms)) * int64(unsafe.Sizeof(ChangedSymbolDelta{}))
+	for _, cs := range syms {
+		total += int64(len(cs.Name) + len(cs.QualifiedName) + len(cs.Kind) + len(cs.Lang) + len(cs.Path) + len(cs.ChangeKind) + len(cs.BaseSig) + len(cs.HeadSig))
+		total += int64(cap(cs.AddedCallees)+cap(cs.RemovedCallees)) * strHdr
+		for _, c := range cs.AddedCallees {
+			total += int64(len(c))
+		}
+		for _, c := range cs.RemovedCallees {
+			total += int64(len(c))
+		}
+	}
+	return total
+}
+
+func estimateReviewEvidenceInputBytes(in *reviewEvidenceInput) int64 {
+	if in == nil {
+		return 0
+	}
+	total := int64(unsafe.Sizeof(*in))
+	total += int64(cap(in.entries)) * int64(unsafe.Sizeof(reviewDiffEntry{}))
+	for _, ent := range in.entries {
+		total += int64(len(ent.srcMode) + len(ent.dstMode) + len(ent.srcOID) + len(ent.dstOID) + len(ent.status) + len(ent.path) + len(ent.oldPath))
+	}
+	for p := range in.changedFilesSet {
+		total += 24 + int64(len(p))
+	}
+	for p, hi := range in.hunksByPath {
+		total += 32 + int64(len(p))
+		if hi != nil {
+			total += int64(unsafe.Sizeof(*hi))
+			total += int64(cap(hi.headHunks)+cap(hi.baseHunks)+cap(hi.summaryHunks)) * int64(unsafe.Sizeof(DiffHunkRange{}))
+			total += int64(cap(hi.pureDeletes)) * int64(unsafe.Sizeof(pureDeleteAnchor{}))
+		}
+	}
+	total += estimateChangedSymbolDeltasBytes(in.allChangedSymbols)
+	for p, syms := range in.headSymsByPath {
+		total += 32 + int64(len(p)) + int64(cap(syms))*int64(unsafe.Sizeof(reviewSymbol{}))
+		for _, s := range syms {
+			total += int64(len(s.Name) + len(s.QualifiedName) + len(s.Kind) + len(s.Lang) + len(s.Sig))
+		}
+	}
+	for p, raw := range in.headBlobsByPath {
+		total += 32 + int64(len(p)) + int64(cap(raw))
+	}
+	total += int64(cap(in.partialReasons)) * int64(unsafe.Sizeof(ReviewEvidencePartialReason{}))
+	for _, pr := range in.partialReasons {
+		total += int64(len(pr.Code) + len(pr.Message) + len(pr.Path) + len(pr.Symbol) + len(pr.FollowUp))
+	}
+	return total
 }
 
 func (e *Engine) openReviewEdgeQueryCtx(ov *commitOverlay) (*edgeQueryCtx, func(), error) {

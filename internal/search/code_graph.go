@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"treedb.dev/collections"
 
@@ -211,16 +212,151 @@ type storedPackedCall struct {
 	Snippet             string `json:"s"`
 }
 
-type edgeQueryCtx struct {
-	view             *collections.CollectionReadView
-	nativeView       *store.NativeGraphView
-	packedV2         bool
-	masked           map[string]struct{}
-	maskedIDs        map[string]struct{}
-	ov               *commitOverlay
-	docCache         map[string]*storedCallerEdgesDoc
-	calleePathPrefix string
+const (
+	maxCallerMemoEntries    = 256
+	maxCallerMemoBytes      = 2 << 20   // 2 MiB aggregate per-request caller memo cap
+	maxCallerMemoEntryBytes = 256 << 10 // 256 KiB per-symbol caller memo cap
+)
+
+type callerMemoKey struct {
+	symLower         string
+	isQualified      bool
+	includeTests     bool
 	callerPathPrefix string
+}
+
+type edgeQueryCtx struct {
+	view                    *collections.CollectionReadView
+	nativeView              *store.NativeGraphView
+	packedV2                bool
+	masked                  map[string]struct{}
+	maskedIDs               map[string]struct{}
+	ov                      *commitOverlay
+	docCache                map[string]*storedCallerEdgesDoc
+	callerMemo              map[callerMemoKey][]CodeGraphEdgeHit
+	callerMemoBytes         int64
+	maxCallerMemoBytes      int64
+	maxCallerMemoEntryBytes int64
+	calleePathPrefix        string
+	callerPathPrefix        string
+}
+
+func (eqc *edgeQueryCtx) effectiveMaxCallerMemoBytes() int64 {
+	if eqc != nil && eqc.maxCallerMemoBytes > 0 {
+		return eqc.maxCallerMemoBytes
+	}
+	return maxCallerMemoBytes
+}
+
+func (eqc *edgeQueryCtx) effectiveMaxCallerMemoEntryBytes() int64 {
+	if eqc != nil && eqc.maxCallerMemoEntryBytes > 0 {
+		return eqc.maxCallerMemoEntryBytes
+	}
+	return maxCallerMemoEntryBytes
+}
+
+func estimateCallerMemoEntryBytes(key callerMemoKey, hits []CodeGraphEdgeHit) int64 {
+	total := int64(unsafe.Sizeof(key)) + int64(unsafe.Sizeof(hits)) + 32
+	total += int64(len(key.symLower) + len(key.callerPathPrefix))
+	total += int64(cap(hits)) * int64(unsafe.Sizeof(CodeGraphEdgeHit{}))
+	for i := range hits {
+		h := &hits[i]
+		total += int64(len(h.CallerName) +
+			len(h.CallerQualifiedName) +
+			len(h.CallerKind) +
+			len(h.CalleeName) +
+			len(h.CalleeQualifiedName) +
+			len(h.Kind) +
+			len(h.Lang) +
+			len(h.Path) +
+			len(h.Snippet) +
+			len(h.TargetDefSymbol) +
+			len(h.TargetDefPath))
+	}
+	return total
+}
+
+// equalFoldMemoKey canonicalizes pure-ASCII symbol names to lowercase so ASCII
+// case variants (e.g. "Store.Close" and "store.close") share one memo entry,
+// while preserving the exact input string whenever any non-ASCII byte (>= 0x80)
+// is present so distinct Unicode symbols under strings.EqualFold (such as 'I'
+// vs 'İ', both of which strings.ToLower maps to "i") never collide.
+func equalFoldMemoKey(sym string) string {
+	hasUpper := false
+	for i := 0; i < len(sym); i++ {
+		b := sym[i]
+		if b >= 0x80 {
+			return sym
+		}
+		if b >= 'A' && b <= 'Z' {
+			hasUpper = true
+		}
+	}
+	if !hasUpper {
+		return sym
+	}
+	buf := make([]byte, len(sym))
+	for i := 0; i < len(sym); i++ {
+		b := sym[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		buf[i] = b
+	}
+	return string(buf)
+}
+
+// CallerMemoProbeReport summarizes request-scoped callerMemo retention after a
+// sequence of unlimited lookupCallers queries on a single edgeQueryCtx.
+type CallerMemoProbeReport struct {
+	MemoizedSymbols map[string]bool
+	MemoEntries     int
+	MemoBytes       int64
+	ReturnedCounts  map[string]int
+}
+
+// ProbeCallerMemoBudget runs unlimited lookupCallers queries against a single
+// request-scoped edgeQueryCtx configured with optional byte caps (0 uses
+// package defaults) and reports which symbols were retained in callerMemo.
+func (e *Engine) ProbeCallerMemoBudget(
+	ctx context.Context,
+	syms []string,
+	includeTests bool,
+	maxTotalBytes, maxEntryBytes int64,
+) (CallerMemoProbeReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	eqc, closeEQC, err := e.openReviewEdgeQueryCtx(nil)
+	if err != nil {
+		return CallerMemoProbeReport{}, err
+	}
+	if closeEQC != nil {
+		defer closeEQC()
+	}
+	if eqc == nil {
+		eqc = &edgeQueryCtx{}
+	}
+	eqc.maxCallerMemoBytes = maxTotalBytes
+	eqc.maxCallerMemoEntryBytes = maxEntryBytes
+
+	rep := CallerMemoProbeReport{
+		MemoizedSymbols: make(map[string]bool, len(syms)),
+		ReturnedCounts:  make(map[string]int, len(syms)),
+	}
+	for _, sym := range syms {
+		hits, callErr := e.lookupCallers(ctx, sym, includeTests, 0, eqc)
+		if callErr != nil {
+			return CallerMemoProbeReport{}, callErr
+		}
+		rep.ReturnedCounts[sym] = len(hits)
+	}
+	for k := range eqc.callerMemo {
+		rep.MemoizedSymbols[k.symLower] = true
+	}
+	rep.MemoEntries = len(eqc.callerMemo)
+	rep.MemoBytes = eqc.callerMemoBytes
+	return rep, nil
 }
 
 func isPackedEdgesV2(col *collections.Collection) bool {
@@ -1268,10 +1404,29 @@ func (e *Engine) queryEdgesByIndex(ctx context.Context, eqc *edgeQueryCtx, v2Idx
 }
 
 func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests bool, maxResults int, eqc *edgeQueryCtx) ([]CodeGraphEdgeHit, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	bare := bareSymbolName(sym)
-	lowerSym := strings.ToLower(sym)
 	lowerBare := strings.ToLower(bare)
 	isQualified := strings.ContainsAny(sym, ".:")
+
+	var memoKey callerMemoKey
+	useMemo := eqc != nil && maxResults <= 0
+	if useMemo {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		memoKey = callerMemoKey{
+			symLower:         equalFoldMemoKey(sym),
+			isQualified:      isQualified,
+			includeTests:     includeTests,
+			callerPathPrefix: eqc.callerPathPrefix,
+		}
+		if cached, ok := eqc.callerMemo[memoKey]; ok {
+			return cached, nil
+		}
+	}
 
 	type dedupKey struct {
 		callerQual string
@@ -1285,16 +1440,10 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 			if d.Kind != "calls" {
 				continue
 			}
+			// Retains exact qualified matches (e.g. Store.Close) and bare-name calls
+			// (e.g. obj.Close() where receiver type wasn't statically known).
 			if !strings.EqualFold(d.CalleeName, bare) && !strings.EqualFold(d.CalleeQualifiedName, sym) {
 				continue
-			}
-			if isQualified {
-				// When caller asked for a qualified symbol (e.g. Store.Close), keep exact
-				// qualified match or bare-name calls (e.g. obj.Close() where receiver type wasn't known).
-				qLow := strings.ToLower(d.CalleeQualifiedName)
-				if qLow != lowerSym && strings.ToLower(d.CalleeName) != lowerBare {
-					continue
-				}
 			}
 			if eqc != nil && eqc.callerPathPrefix != "" && !strings.HasPrefix(d.Path, eqc.callerPathPrefix) {
 				continue
@@ -1352,12 +1501,6 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 			}
 			if !strings.EqualFold(ed.CalleeName, bare) && !strings.EqualFold(ed.CalleeQualifiedName, sym) {
 				return true
-			}
-			if isQualified {
-				qLow := strings.ToLower(ed.CalleeQualifiedName)
-				if qLow != lowerSym && strings.ToLower(ed.CalleeName) != lowerBare {
-					return true
-				}
 			}
 			if eqc.callerPathPrefix != "" && !strings.HasPrefix(ed.Path, eqc.callerPathPrefix) {
 				return true
@@ -1485,6 +1628,20 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 		}
 		return out[i].Line < out[j].Line
 	})
+	if useMemo && ctx.Err() == nil && len(eqc.callerMemo) < maxCallerMemoEntries {
+		out = out[:len(out):len(out)]
+		entryBytes := estimateCallerMemoEntryBytes(memoKey, out)
+		if entryBytes <= eqc.effectiveMaxCallerMemoEntryBytes() &&
+			eqc.callerMemoBytes+entryBytes <= eqc.effectiveMaxCallerMemoBytes() {
+			if eqc.callerMemo == nil {
+				eqc.callerMemo = make(map[callerMemoKey][]CodeGraphEdgeHit, 32)
+			}
+			if _, exists := eqc.callerMemo[memoKey]; !exists {
+				eqc.callerMemo[memoKey] = out
+				eqc.callerMemoBytes += entryBytes
+			}
+		}
+	}
 	return out, nil
 }
 
