@@ -845,138 +845,6 @@ func isDirEmptyOrMissing(dir string) bool {
 	return len(entries) == 0
 }
 
-// probeJSONLRequiresCommandWAL scans only header/collection metadata lines from
-// a seekable regular JSONL file (skipping doc payloads) and tests collection
-// creation against a throwaway ProfileNoWALFast TreeDB in the OS temp dir,
-// always rewinding inFile to offset 0 before returning.
-func probeJSONLRequiresCommandWAL(
-	inFile *os.File,
-	inComp collections.JSONLCompression,
-	targetFormat collections.DocumentFormat,
-	overrides map[string]collections.DocumentFormat,
-	preserveBSON bool,
-	preserveTypedStorage bool,
-) (requiresCommandWAL bool, probeErr error, retErr error) {
-	defer func() {
-		if _, seekErr := inFile.Seek(0, io.SeekStart); seekErr != nil && retErr == nil {
-			retErr = fmt.Errorf("rewind input after durability probe: %w", seekErr)
-		}
-	}()
-
-	peekBR := bufio.NewReaderSize(inFile, 256*1024)
-	comp, err := detectStreamCompression(peekBR, inComp)
-	if err != nil {
-		return false, nil, err
-	}
-	var lineBR *bufio.Reader
-	switch comp {
-	case collections.JSONLCompressionNone:
-		lineBR = peekBR
-	case collections.JSONLCompressionZstd:
-		zr, zErr := zstd.NewReader(peekBR)
-		if zErr != nil {
-			return false, nil, nil
-		}
-		defer zr.Close()
-		lineBR = bufio.NewReaderSize(zr, 256*1024)
-	case collections.JSONLCompressionGzip:
-		gr, gErr := gzip.NewReader(peekBR)
-		if gErr != nil {
-			return false, nil, nil
-		}
-		defer func() { _ = gr.Close() }()
-		lineBR = bufio.NewReaderSize(gr, 256*1024)
-	default:
-		return false, nil, nil
-	}
-
-	probeSchemaLines := func(header []byte, cols [][]byte) (bool, error, error) {
-		if len(header) == 0 || len(cols) == 0 {
-			return false, nil, nil
-		}
-		probeDir, mkErr := os.MkdirTemp("", "treedb-import-probe-*")
-		if mkErr != nil {
-			return false, nil, fmt.Errorf("create durability probe dir: %w", mkErr)
-		}
-		defer func() { _ = os.RemoveAll(probeDir) }()
-
-		var buf bytes.Buffer
-		h := sha256.New()
-		nl := []byte{'\n'}
-		buf.Write(header)
-		buf.Write(nl)
-		for _, colLine := range cols {
-			buf.Write(colLine)
-			buf.Write(nl)
-			_, _ = h.Write(colLine)
-			_, _ = h.Write(nl)
-		}
-		fmt.Fprintf(&buf, `{"type":"trailer","collections":%d,"documents":0,"sha256":"%s"}`+"\n",
-			len(cols), hex.EncodeToString(h.Sum(nil)))
-
-		backend, cleanup, openErr := openTreeDBRW(probeDir, treedb.ProfileNoWALFast)
-		if openErr != nil {
-			return false, nil, wrapDBOpenError("open durability probe db", probeDir, openErr)
-		}
-		mgr := collections.NewCollectionManager(backend)
-		falseVal := false
-		_, impErr := collections.ImportManagerJSONL(mgr, &buf, collections.ImportJSONLOptions{
-			TargetDocumentFormat:      targetFormat,
-			CollectionFormatOverrides: overrides,
-			PreserveBSON:              &preserveBSON,
-			PreserveTypedStorage:      &preserveTypedStorage,
-			Compression:               collections.JSONLCompressionNone,
-			BatchSize:                 1,
-			RebuildVectorIndexes:      &falseVal,
-			FlushAndCheckpoint:        &falseVal,
-		})
-		_ = errors.Join(mgr.Close(), cleanup())
-		if impErr != nil && isCommandWALRequiredErr(impErr) {
-			return true, impErr, nil
-		}
-		return false, nil, nil
-	}
-
-	var headerLine []byte
-	var colLines [][]byte
-	var scratch []byte
-	for {
-		line, nextScratch, eof, rErr := readFullLineInto(lineBR, scratch)
-		scratch = nextScratch
-		if rErr != nil {
-			return false, nil, nil
-		}
-		if eof {
-			break
-		}
-		trimmed := bytes.TrimSpace(line)
-		recType, typeErr := jsonparser.GetString(trimmed, "type")
-		if typeErr != nil {
-			continue
-		}
-		switch recType {
-		case "header":
-			if len(headerLine) == 0 {
-				headerLine = append([]byte(nil), trimmed...)
-			}
-		case "collection":
-			nextLine, _, rwErr := rewriteCollectionLineForTypedStorage(trimmed, targetFormat, overrides, preserveBSON, preserveTypedStorage)
-			if rwErr != nil {
-				return false, nil, nil
-			}
-			lineCopy := append([]byte(nil), nextLine...)
-			colLines = append(colLines, lineCopy)
-			if enabled, bErr := jsonparser.GetBoolean(lineCopy, "meta", "options", "column_store", "enabled"); bErr == nil && enabled {
-				need, pErr, fatalErr := probeSchemaLines(headerLine, [][]byte{lineCopy})
-				if fatalErr != nil || need {
-					return need, pErr, fatalErr
-				}
-			}
-		}
-	}
-	return probeSchemaLines(headerLine, colLines)
-}
-
 func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("db import-jsonl", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -1022,11 +890,12 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	dstEmpty := dstMissing || isDirEmptyOrMissing(dstDir)
 	// Use sibling staging only when dstDir does not yet exist, publishing via
 	// kernel-atomic renameDirNoReplace so concurrent target creation never gets
-	// overwritten. When dstDir already exists (empty or non-empty), import
-	// directly in place under TreeDB's native INIT.LOCK + LOCK (with a
-	// metadata-only durability probe in OS temp dir for empty targets) so we
-	// work under read-only parents and preserve dstDir's inode, permissions,
-	// ownership, ACLs, and mountpoint.
+	// overwritten. When dstDir already exists and is empty, run a fast full-stream
+	// preflight verification pass in OS temp dir (detecting auto durability
+	// requirements and rejecting truncated/corrupt streams before dstDir is ever
+	// opened), then import once directly in place under TreeDB's native INIT.LOCK
+	// + LOCK so we work under read-only parents and preserve dstDir's inode,
+	// permissions, ownership, ACLs, and mountpoint.
 	useStaging := dstMissing
 
 	profile := treedb.ProfileNoWALFast
@@ -1081,33 +950,37 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		}
 	}
 
-	runOnce := func(targetDir string, p treedb.Profile) (collections.ImportJSONLStats, string, error) {
+	runOnce := func(targetDir string, p treedb.Profile, src io.Reader, waitDone bool, opts collections.ImportJSONLOptions) (collections.ImportJSONLStats, string, error) {
 		wrappedReader, tracker := wrapJSONLImportStreamForTypedStorage(
-			inputReader,
+			src,
 			inComp,
 			targetFormat,
 			overrides,
 			preserveBSONVal,
 			preserveTypedVal,
 		)
+		var impErr error
 		defer func() {
 			_ = wrappedReader.Close()
-			if inputReplayable {
+			if waitDone || impErr == nil {
 				<-tracker.done
 			}
 		}()
 
 		backend, cleanup, err := openTreeDBRW(targetDir, p)
 		if err != nil {
+			impErr = err
 			return collections.ImportJSONLStats{}, "", wrapDBOpenError("open target db", targetDir, err)
 		}
 		mgr := collections.NewCollectionManager(backend)
-		stats, impErr := collections.ImportManagerJSONL(mgr, wrappedReader, importOpts)
+		var stats collections.ImportJSONLStats
+		stats, impErr = collections.ImportManagerJSONL(mgr, wrappedReader, opts)
 		closeErr := errors.Join(mgr.Close(), cleanup())
 		if impErr != nil {
 			return stats, "", impErr
 		}
 		if closeErr != nil {
+			impErr = closeErr
 			return stats, "", closeErr
 		}
 		_, origSHA, _ := tracker.snapshot()
@@ -1138,7 +1011,7 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 			}
 		}()
 
-		stats, verifiedSHA, err = runOnce(stagingDir, profile)
+		stats, verifiedSHA, err = runOnce(stagingDir, profile, inputReader, inputReplayable, importOpts)
 		if err != nil && durMode == config.DurabilityProfileAuto && profile != treedb.ProfileCommandWALDurable && isCommandWALRequiredErr(err) {
 			if !inputReplayable {
 				return fmt.Errorf("%w (hint: input %q is not a seekable regular file and cannot be rewound for auto durability-profile retry; pass --durability-profile command_wal_durable or use a regular file with --in <file>)", err, inPath)
@@ -1156,7 +1029,7 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 			}
 			stagingDir = nextStage
 			profile = treedb.ProfileCommandWALDurable
-			stats, verifiedSHA, err = runOnce(stagingDir, profile)
+			stats, verifiedSHA, err = runOnce(stagingDir, profile, inputReader, inputReplayable, importOpts)
 		}
 		if err != nil {
 			return err
@@ -1168,28 +1041,90 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		}
 		keepStaging = true
 		syncDirBestEffort(parentDir)
-	} else {
-		if dstEmpty && profile != treedb.ProfileCommandWALDurable && inputReplayable {
-			needCommandWAL, probeErr, fatalErr := probeJSONLRequiresCommandWAL(
-				inFile,
-				inComp,
-				targetFormat,
-				overrides,
-				preserveBSONVal,
-				preserveTypedVal,
-			)
-			if fatalErr != nil {
-				return fatalErr
-			}
-			if needCommandWAL {
-				if durMode == config.DurabilityProfileAuto {
-					profile = treedb.ProfileCommandWALDurable
-				} else {
-					return probeErr
-				}
-			}
+	} else if dstEmpty {
+		// Existing empty target directory: verify the full stream (and resolve
+		// auto durability requirements) in a throwaway OS-temp directory before
+		// opening dstDir, so truncated streams, bad checksums, or explicit
+		// no_wal_fast rejections never leave partial state in dstDir.
+		falseVal := false
+		preflightOpts := importOpts
+		preflightOpts.RebuildVectorIndexes = &falseVal
+		preflightOpts.FlushAndCheckpoint = &falseVal
+
+		verifyDir, mkErr := os.MkdirTemp("", "treedb-import-verify-*")
+		if mkErr != nil {
+			return fmt.Errorf("create preflight verify dir: %w", mkErr)
 		}
-		stats, verifiedSHA, err = runOnce(dstDir, profile)
+		defer func() {
+			if verifyDir != "" {
+				_ = os.RemoveAll(verifyDir)
+			}
+		}()
+
+		var finalReader io.Reader = inputReader
+		var spoolFile *os.File
+		if inputReplayable {
+			_, _, err = runOnce(verifyDir, profile, inputReader, true, preflightOpts)
+			if err != nil && durMode == config.DurabilityProfileAuto && profile != treedb.ProfileCommandWALDurable && isCommandWALRequiredErr(err) {
+				if _, seekErr := inFile.Seek(0, io.SeekStart); seekErr != nil {
+					return fmt.Errorf("%w (hint: rewind input %q for auto durability-profile retry failed: %v; pass --durability-profile command_wal_durable)", err, inPath, seekErr)
+				}
+				if rmErr := os.RemoveAll(verifyDir); rmErr != nil {
+					return fmt.Errorf("remove failed preflight verify dir %q before retry: %w", verifyDir, rmErr)
+				}
+				verifyDir = ""
+				nextVerify, mkErr2 := os.MkdirTemp("", "treedb-import-verify-*")
+				if mkErr2 != nil {
+					return fmt.Errorf("create retry preflight verify dir: %w", mkErr2)
+				}
+				verifyDir = nextVerify
+				profile = treedb.ProfileCommandWALDurable
+				_, _, err = runOnce(verifyDir, profile, inputReader, true, preflightOpts)
+			}
+			if err != nil {
+				return err
+			}
+			if _, seekErr := inFile.Seek(0, io.SeekStart); seekErr != nil {
+				return fmt.Errorf("rewind input %q after preflight verification: %w", inPath, seekErr)
+			}
+		} else {
+			sf, sfErr := os.CreateTemp("", "treedb-import-spool-*.jsonl")
+			if sfErr != nil {
+				return fmt.Errorf("create preflight spool file: %w", sfErr)
+			}
+			spoolFile = sf
+			defer func() {
+				_ = spoolFile.Close()
+				_ = os.Remove(spoolFile.Name())
+			}()
+
+			_, _, err = runOnce(verifyDir, profile, io.TeeReader(inputReader, spoolFile), false, preflightOpts)
+			if err != nil {
+				if durMode == config.DurabilityProfileAuto && profile != treedb.ProfileCommandWALDurable && isCommandWALRequiredErr(err) {
+					return fmt.Errorf("%w (hint: input %q is not a seekable regular file and cannot be rewound for auto durability-profile retry; pass --durability-profile command_wal_durable or use a regular file with --in <file>)", err, inPath)
+				}
+				return err
+			}
+			if _, seekErr := spoolFile.Seek(0, io.SeekStart); seekErr != nil {
+				return fmt.Errorf("rewind spooled input after preflight verification: %w", seekErr)
+			}
+			finalReader = spoolFile
+		}
+
+		// Clean up the throwaway verification DB before writing the real DB.
+		_ = os.RemoveAll(verifyDir)
+		verifyDir = ""
+
+		if !*allowOverwrite && !isDirEmptyOrMissing(dstDir) {
+			return fmt.Errorf("target dir %q is no longer empty", dstDir)
+		}
+		stats, verifiedSHA, err = runOnce(dstDir, profile, finalReader, true, importOpts)
+		if err != nil {
+			return err
+		}
+		syncDirBestEffort(dstDir)
+	} else {
+		stats, verifiedSHA, err = runOnce(dstDir, profile, inputReader, inputReplayable, importOpts)
 		if err != nil {
 			if durMode == config.DurabilityProfileAuto && profile != treedb.ProfileCommandWALDurable && !inputReplayable && isCommandWALRequiredErr(err) {
 				return fmt.Errorf("%w (hint: input %q is not a seekable regular file and cannot be rewound for auto durability-profile retry; pass --durability-profile command_wal_durable or use a regular file with --in <file>)", err, inPath)

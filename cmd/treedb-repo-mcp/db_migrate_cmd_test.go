@@ -1473,6 +1473,154 @@ func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
 				}
 				assertNoStrayImportStagingDirs(t, parentDir)
 			})
+
+			// Existing empty target failure isolation (truncated stream and tampered
+			// trailer SHA-256 via both file and stdin, under a 0555 read-only parent):
+			// failed imports must leave 0 entries in dstDir so a subsequent valid
+			// import into the same directory succeeds without --allow-overwrite.
+			if populated {
+				t.Run("existing_empty_dir_failure_isolation", func(t *testing.T) {
+					rawJSONL, err := os.ReadFile(jsonlPath)
+					if err != nil {
+						t.Fatalf("read exported jsonl: %v", err)
+					}
+					lines := strings.Split(strings.TrimSuffix(string(rawJSONL), "\n"), "\n")
+					if len(lines) < 3 {
+						t.Fatalf("expected at least header+collection+doc+trailer lines, got %d", len(lines))
+					}
+					// 1. Truncated stream: drop the trailer line so collections & docs precede EOF.
+					truncatedBytes := []byte(strings.Join(lines[:len(lines)-1], "\n") + "\n")
+					// 2. Tampered trailer SHA-256 checksum.
+					badSHA := "0000000000000000000000000000000000000000000000000000000000000000"
+					if expSum.SHA256 == badSHA {
+						badSHA = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+					}
+					tamperedTrailer := strings.Replace(lines[len(lines)-1], expSum.SHA256, badSHA, 1)
+					if tamperedTrailer == lines[len(lines)-1] {
+						t.Fatalf("failed to tamper trailer sha256 %q in %q", expSum.SHA256, lines[len(lines)-1])
+					}
+					tamperedBytes := []byte(strings.Join(append(append([]string(nil), lines[:len(lines)-1]...), tamperedTrailer), "\n") + "\n")
+
+					for _, tc := range []struct {
+						sub      string
+						useStdin bool
+						payload  []byte
+					}{
+						{sub: "file_truncated", useStdin: false, payload: truncatedBytes},
+						{sub: "file_tampered_sha256", useStdin: false, payload: tamperedBytes},
+						{sub: "stdin_truncated", useStdin: true, payload: truncatedBytes},
+						{sub: "stdin_tampered_sha256", useStdin: true, payload: tamperedBytes},
+					} {
+						t.Run(tc.sub, func(t *testing.T) {
+							parentDir := t.TempDir()
+							dstDataDir := filepath.Join(parentDir, "mem-iso")
+							dstCfg := srcCfg
+							dstCfg.DataDir = dstDataDir
+							dstDBDir := dstCfg.DBDir()
+							if err := os.MkdirAll(dstDBDir, 0o755); err != nil {
+								t.Fatalf("mkdir empty dstDBDir: %v", err)
+							}
+							if err := os.Chmod(dstDBDir, 0o755); err != nil {
+								t.Fatalf("chmod empty dstDBDir: %v", err)
+							}
+							beforeInfo, err := os.Stat(dstDBDir)
+							if err != nil {
+								t.Fatalf("stat empty dstDBDir: %v", err)
+							}
+							roParent := filepath.Dir(dstDBDir)
+							if err := os.Chmod(roParent, 0o555); err != nil {
+								t.Fatalf("chmod readonly parent %q: %v", roParent, err)
+							}
+							t.Cleanup(func() { _ = os.Chmod(roParent, 0o755) })
+
+							var badArgs []string
+							var badStdin bytes.Reader
+							if tc.useStdin {
+								badArgs = []string{
+									"--db", dstDBDir,
+									"--in", "-",
+									"--durability-profile", config.DurabilityProfileCommandWALDurable,
+								}
+								badStdin = *bytes.NewReader(tc.payload)
+							} else {
+								badFile := filepath.Join(t.TempDir(), tc.sub+".jsonl")
+								if err := os.WriteFile(badFile, tc.payload, 0o600); err != nil {
+									t.Fatal(err)
+								}
+								badArgs = []string{
+									"--db", dstDBDir,
+									"--in", badFile,
+								}
+							}
+							var out, errBuf bytes.Buffer
+							if err := execDBImportJSONL(badArgs, &badStdin, &out, &errBuf); err == nil {
+								t.Fatalf("expected %s import into existing empty dir to fail", tc.sub)
+							}
+							entries, err := os.ReadDir(dstDBDir)
+							if err != nil || len(entries) != 0 {
+								t.Fatalf("expected 0 entries left in %q after failed %s import, got %v (err=%v)", dstDBDir, tc.sub, entries, err)
+							}
+							afterFailInfo, err := os.Stat(dstDBDir)
+							if err != nil {
+								t.Fatalf("stat dstDBDir after failed import: %v", err)
+							}
+							if !os.SameFile(beforeInfo, afterFailInfo) || afterFailInfo.Mode().Perm() != 0o755 {
+								t.Fatalf("expected dstDBDir inode and 0755 mode preserved after failure, got mode=%04o", afterFailInfo.Mode().Perm())
+							}
+
+							// Retrying into the exact same dstDBDir without --allow-overwrite
+							// with the valid export must now succeed cleanly.
+							out.Reset()
+							errBuf.Reset()
+							var retryArgs []string
+							var retryStdin bytes.Reader
+							if tc.useStdin {
+								retryArgs = []string{
+									"--db", dstDBDir,
+									"--in", "-",
+									"--durability-profile", config.DurabilityProfileCommandWALDurable,
+								}
+								retryStdin = *bytes.NewReader(rawJSONL)
+							} else {
+								retryArgs = []string{
+									"--db", dstDBDir,
+									"--in", jsonlPath,
+								}
+							}
+							if err := execDBImportJSONL(retryArgs, &retryStdin, &out, &errBuf); err != nil {
+								t.Fatalf("valid retry into previously-failed empty dir (%s): %v (stderr=%s)", tc.sub, err, errBuf.String())
+							}
+							afterRetryInfo, err := os.Stat(dstDBDir)
+							if err != nil {
+								t.Fatalf("stat dstDBDir after retry: %v", err)
+							}
+							if !os.SameFile(beforeInfo, afterRetryInfo) || afterRetryInfo.Mode().Perm() != 0o755 {
+								t.Fatalf("expected dstDBDir inode and 0755 mode preserved after valid retry, got mode=%04o", afterRetryInfo.Mode().Perm())
+							}
+							var impSum dbImportSummary
+							if err := json.Unmarshal(out.Bytes(), &impSum); err != nil {
+								t.Fatalf("unmarshal retry summary: %v (raw=%s)", err, out.String())
+							}
+							if impSum.SHA256 != expSum.SHA256 || impSum.Documents != expSum.Documents {
+								t.Fatalf("retry summary mismatch: exp=%+v imp=%+v", expSum, impSum)
+							}
+							reopened, err := store.OpenForMemory(dstCfg, false, false)
+							if err != nil {
+								t.Fatalf("reopen after retry (%s): %v", tc.sub, err)
+							}
+							defer reopened.Close()
+							rec, err := memory.NewService(reopened).Recall(ctx, memory.RecallOptions{
+								Namespace: "repo:acme/import-929",
+								Query:     "command_wal_durable column_store",
+								TopK:      5,
+							})
+							if err != nil || len(rec.Memories) == 0 || rec.Memories[0].ID != retainedID {
+								t.Fatalf("reopened memory recall after retry (%s): id=%q got=%+v err=%v", tc.sub, retainedID, rec.Memories, err)
+							}
+						})
+					}
+				})
+			}
 		})
 	}
 
