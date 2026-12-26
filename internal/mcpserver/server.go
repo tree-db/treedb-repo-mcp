@@ -119,6 +119,8 @@ type Server struct {
 	slowMCPThreshold    time.Duration
 	slowMCPThresholdSet bool
 	slowLogf            func(string, ...any)
+	reviewCache         reviewContextCache
+	reviewContextFn     func(ctx context.Context, target RepoTarget, opts search.ReviewContextOptions) (search.ReviewContextResponse, error)
 }
 
 const defaultSlowMCPThreshold = 1000 * time.Millisecond
@@ -531,6 +533,7 @@ func (s *Server) SwapStore(newStore *store.Store) error {
 	s.store = newStore
 	s.engine = newEngine
 	s.mem = newMem
+	drainingReviewFlights := s.reviewCache.clear()
 	s.refreshRepoEntriesLocked()
 
 	s.coordMu.Lock()
@@ -540,6 +543,9 @@ func (s *Server) SwapStore(newStore *store.Store) error {
 	s.coordMu.Unlock()
 	s.runtimeMu.Unlock()
 
+	for _, ch := range drainingReviewFlights {
+		<-ch
+	}
 	if oldCoord != nil {
 		oldCoord.Close()
 	}
@@ -3005,7 +3011,7 @@ func (s *Server) handleReviewContext(ctx context.Context, args jsoncodec.RawMess
 	if err != nil {
 		return errToolResult(err.Error())
 	}
-	if target.Engine == nil {
+	if target.Engine == nil && s.reviewContextFn == nil {
 		return errToolResult("repository search engine is temporarily unavailable (reopen pending)")
 	}
 	isEvidence := params.View == "evidence"
@@ -3016,18 +3022,7 @@ func (s *Server) handleReviewContext(ctx context.Context, args jsoncodec.RawMess
 			Offset:   params.Offset,
 		}
 	}
-	res, err := target.Engine.ReviewContext(ctx, search.ReviewContextOptions{
-		BaseRef:         params.BaseRef,
-		Ref:             params.Ref,
-		Depth:           params.Depth,
-		MaxSymbols:      params.MaxSymbols,
-		MaxCallers:      params.MaxCallers,
-		IncludeTests:    params.IncludeTests,
-		IncludeMemory:   params.IncludeMemory,
-		MaxMemoryTokens: params.MaxMemoryTokens,
-		IncludeEvidence: isEvidence,
-		Evidence:        evOpts,
-	})
+	res, err := s.getReviewContext(ctx, target, params, isEvidence, evOpts)
 	if err != nil {
 		return errToolResult(err.Error())
 	}
