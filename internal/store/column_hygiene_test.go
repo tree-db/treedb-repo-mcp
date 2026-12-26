@@ -721,3 +721,158 @@ func TestStore_ColumnHygiene_DetectsInsertOnlyLivePartFragmentation(t *testing.T
 		t.Fatalf("expected LivePartsBefore < %d after compaction, got %d", store.DefaultTypedStorageCompactThreshold, ts.LivePartsBefore)
 	}
 }
+
+func TestStore_ColumnHygiene_HealsCorruptOrMissingAgentMemoriesVectorIndex(t *testing.T) {
+	ctx := context.Background()
+	st := openColumnHygieneTestStore(t)
+
+	makeMemDoc := func(id, title, body string) []byte {
+		raw, err := json.Marshal(map[string]any{
+			"id":                  id,
+			"namespace":           "repo:tree-db/treedb-repo-mcp",
+			"kind":                "invariant",
+			"tier":                "semantic",
+			"verification_status": "test_verified",
+			"title":               title,
+			"tags_text":           "vector hygiene",
+			"linked_text":         "internal/store/store.go",
+			"observations":        body,
+			"body":                body,
+			"active":              true,
+			"valid_from":          int64(1700000000),
+			"updated_at":          int64(1700000000),
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal(mem): %v", err)
+		}
+		return raw
+	}
+
+	// 1. Seed agent_memories documents WITHOUT building the vector index so
+	// ColumnAssetGC has 0 eligible segments while VectorIndexStatus requires a rebuild.
+	const seedCount = 12
+	ids := make([][]byte, seedCount)
+	docs := make([][]byte, seedCount)
+	texts := make([][]byte, seedCount)
+	for i := 0; i < seedCount; i++ {
+		id := fmt.Sprintf("mem-heal-%02d", i+1)
+		title := fmt.Sprintf("Vector hygiene invariant %02d", i+1)
+		body := fmt.Sprintf("Column hygiene must heal missing or invalid agent_memories vector assets %02d", i+1)
+		ids[i] = []byte(id)
+		docs[i] = makeMemDoc(id, title, body)
+		texts[i] = []byte(title + "\n" + body)
+	}
+	vecs, err := st.EmbedTexts(ctx, texts)
+	if err != nil {
+		t.Fatalf("EmbedTexts: %v", err)
+	}
+	if err := st.InsertBatchWithVectors(st.AgentMemories, ids, docs, vecs); err != nil {
+		t.Fatalf("InsertBatchWithVectors: %v", err)
+	}
+	if err := st.Manager().FlushAll(); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+
+	vsBefore, err := st.AgentMemories.VectorIndexStatus(store.VectorIndexName)
+	if err != nil {
+		t.Fatalf("VectorIndexStatus before hygiene: %v", err)
+	}
+	if vsBefore.BaseGraphGeneration != 0 || vsBefore.Loaded {
+		t.Fatalf("expected unbuilt agent_memories vector graph before hygiene, got %+v", vsBefore)
+	}
+	snapBefore := st.InspectStorageHygiene(ctx)
+	if snapBefore.ReclaimableColumnSegments != 0 {
+		t.Fatalf("expected 0 reclaimable column segments before hygiene, got %d", snapBefore.ReclaimableColumnSegments)
+	}
+
+	// NeedsColumnHygiene must detect the unbuilt/unhealthy vector index and must
+	// NOT latch a clean colHygieneStamp across repeated probes.
+	if !st.CollectionNeedsColumnHygiene(ctx, st.AgentMemories) {
+		t.Fatalf("expected CollectionNeedsColumnHygiene(AgentMemories)=true when vector index needs rebuild")
+	}
+	if !st.NeedsColumnHygiene(ctx) {
+		t.Fatalf("expected second NeedsColumnHygiene=true (must not latch clean stamp while vector index is unhealthy)")
+	}
+
+	// 2. A single MaintainColumnHygieneIfNeeded pass must rebuild the vector
+	// index and latch the clean colHygieneStamp on that first pass.
+	didWork, err := st.MaintainColumnHygieneIfNeeded(ctx)
+	if err != nil {
+		t.Fatalf("MaintainColumnHygieneIfNeeded: %v", err)
+	}
+	if !didWork {
+		t.Fatalf("expected MaintainColumnHygieneIfNeeded didWork=true to heal agent_memories vector index")
+	}
+	vsAfter, err := st.AgentMemories.VectorIndexStatus(store.VectorIndexName)
+	if err != nil || !vsAfter.Loaded || vsAfter.BaseGraphGeneration == 0 {
+		t.Fatalf("expected loaded agent_memories vector index after hygiene, got status=%+v err=%v", vsAfter, err)
+	}
+	if len(searchQuantizedVector(t, st, st.AgentMemories, "Vector hygiene invariant 01").Results) == 0 {
+		t.Fatalf("expected quantized vector search hits on healed agent_memories")
+	}
+	if st.NeedsColumnHygiene(ctx) {
+		t.Fatalf("expected immediate NeedsColumnHygiene=false after first MaintainColumnHygieneIfNeeded pass latched clean stamp")
+	}
+	didWork2, err := st.MaintainColumnHygieneIfNeeded(ctx)
+	if err != nil {
+		t.Fatalf("second MaintainColumnHygieneIfNeeded: %v", err)
+	}
+	if didWork2 {
+		t.Fatalf("expected second MaintainColumnHygieneIfNeeded didWork=false on clean store")
+	}
+
+	// 3. When HasMemoryVectors() == false (embedder dimension mismatch against
+	// persisted agent_memories schema on a memory-only store), NeedsColumnHygiene
+	// must return false instead of entering an infinite no-op MaintainColumnHygieneIfNeeded loop.
+	mismatchDir := filepath.Join(t.TempDir(), "mismatch-hygiene-store")
+	st32, err := store.OpenForMemory(config.Config{
+		DataDir: mismatchDir,
+		Embedding: config.EmbeddingConfig{
+			Provider:   "hashing",
+			Dimensions: 32,
+		},
+	}, false, false)
+	if err != nil {
+		t.Fatalf("store.OpenForMemory(32d): %v", err)
+	}
+	vecs32, err := st32.EmbedTexts(ctx, texts[:4])
+	if err != nil {
+		_ = st32.Close()
+		t.Fatalf("st32.EmbedTexts: %v", err)
+	}
+	if err := st32.InsertBatchWithVectors(st32.AgentMemories, ids[:4], docs[:4], vecs32); err != nil {
+		_ = st32.Close()
+		t.Fatalf("st32.InsertBatchWithVectors: %v", err)
+	}
+	if err := st32.Close(); err != nil {
+		t.Fatalf("st32.Close: %v", err)
+	}
+
+	st64, err := store.OpenForMemory(config.Config{
+		DataDir: mismatchDir,
+		Embedding: config.EmbeddingConfig{
+			Provider:   "hashing",
+			Dimensions: 64,
+		},
+	}, false, false)
+	if err != nil {
+		t.Fatalf("store.OpenForMemory(64d): %v", err)
+	}
+	defer st64.Close()
+	if !st64.HasEmbedder() || st64.HasMemoryVectors() {
+		t.Fatalf("expected HasEmbedder()=true and HasMemoryVectors()=false on 32d->64d mismatch")
+	}
+	if st64.CollectionNeedsColumnHygiene(ctx, st64.AgentMemories) {
+		t.Fatalf("expected CollectionNeedsColumnHygiene(AgentMemories)=false when HasMemoryVectors()=false")
+	}
+	if st64.NeedsColumnHygiene(ctx) {
+		t.Fatalf("expected NeedsColumnHygiene=false when HasMemoryVectors()=false")
+	}
+	didWorkMismatch, err := st64.MaintainColumnHygieneIfNeeded(ctx)
+	if err != nil {
+		t.Fatalf("st64.MaintainColumnHygieneIfNeeded: %v", err)
+	}
+	if didWorkMismatch {
+		t.Fatalf("expected didWork=false when HasMemoryVectors()=false")
+	}
+}
