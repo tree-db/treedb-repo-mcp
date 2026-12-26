@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2496,4 +2497,535 @@ esac
 			t.Fatalf("expected pending tool failure followed by empty retry output to fail with ErrRetryableRunner, got: %v", err)
 		}
 	})
+}
+
+func TestIsPureTreeDBClientParamValidationError(t *testing.T) {
+	positives := []struct {
+		name     string
+		toolName string
+		resText  string
+	}{
+		{
+			name:     "review_context missing base_ref",
+			toolName: "mcp__treedb__review_context",
+			resText:  "review_context: views require full base_ref and ref commit SHAs (missing base_ref)",
+		},
+		{
+			name:     "review_context invalid base_ref and missing ref",
+			toolName: "treedb__review_context",
+			resText:  "review_context: views require full base_ref and ref commit SHAs (invalid base_ref (need 40- or 64-char hex SHA); missing ref)",
+		},
+		{
+			name:     "review_context offset requires view",
+			toolName: "treedb_review_context",
+			resText:  "review_context: offset and page_token require a view",
+		},
+		{
+			name:     "review_context unknown view",
+			toolName: "mcp__treedb__review_context",
+			resText:  "review_context: unknown view (valid views: outline, hunks, evidence, symbols, callers, tests, memories)",
+		},
+		{
+			name:     "review_context failed closed ref is required",
+			toolName: "mcp__treedb__review_context",
+			resText:  "review_context failed closed: ref is required",
+		},
+		{
+			name:     "review_context failed closed flag-like ref",
+			toolName: "mcp__treedb__review_context",
+			resText:  `review_context failed closed: invalid base_ref: invalid git ref "-foo": must not start with '-'`,
+		},
+		{
+			name:     "review_context explicit flag-like ref text",
+			toolName: "mcp__treedb__review_context",
+			resText:  "review_context: flag-like ref rejected",
+		},
+		{
+			name:     "get_file_context missing path",
+			toolName: "mcp__treedb__get_file_context",
+			resText:  `path or paths is required (example: paths=[{"path":"pkg/x.go"}])`,
+		},
+		{
+			name:     "get_file_context batch element path required",
+			toolName: "mcp__treedb__get_file_context",
+			resText:  "paths[1].path is required",
+		},
+		{
+			name:     "batch_query invalid arguments",
+			toolName: "mcp__treedb__batch_query",
+			resText:  "invalid arguments for batch_query: queries[0]: missing required parameter",
+		},
+		{
+			name:     "jsonrpc -32602 invalid params",
+			toolName: "mcp__treedb__search_code",
+			resText:  "JSON-RPC error -32602: Invalid params",
+		},
+	}
+	for _, tc := range positives {
+		if !isPureTreeDBClientParamValidationError(tc.toolName, tc.resText) {
+			t.Errorf("%s: expected true for (%q, %q)", tc.name, tc.toolName, tc.resText)
+		}
+	}
+
+	negatives := []struct {
+		name     string
+		toolName string
+		resText  string
+	}{
+		{name: "non-treedb tool", toolName: "read_file", resText: "missing base_ref"},
+		{name: "empty text", toolName: "mcp__treedb__review_context", resText: "   "},
+		{name: "http 502", toolName: "mcp__treedb__review_context", resText: "HTTP 502 Bad Gateway"},
+		{name: "connection refused", toolName: "mcp__treedb__review_context", resText: "dial tcp 127.0.0.1:7337: connection refused"},
+		{name: "timeout", toolName: "mcp__treedb__review_context", resText: "request timed out"},
+		{name: "eof", toolName: "mcp__treedb__review_context", resText: "read tcp: EOF"},
+		{name: "combined param and 503", toolName: "mcp__treedb__review_context", resText: "review_context: missing base_ref (HTTP 503 Service Unavailable)"},
+		{name: "combined failed closed param and mid-sync", toolName: "mcp__treedb__review_context", resText: "review_context failed closed: ref is required; invalidated by an in-progress sync"},
+		{name: "repo not registered", toolName: "mcp__treedb__review_context", resText: "repo not registered: tree-db/demo"},
+		{name: "invalid params repo not registered", toolName: "mcp__treedb__search_code", resText: "Invalid params: repo not registered"},
+		{name: "store unavailable", toolName: "mcp__treedb__review_context", resText: "review_context failed closed: store is unavailable"},
+		{name: "repo dir unavailable", toolName: "mcp__treedb__review_context", resText: "review_context failed closed: repository directory is unavailable"},
+		{name: "store closed", toolName: "mcp__treedb__get_file_context", resText: "store closed"},
+		{name: "mid-sync invalidation", toolName: "mcp__treedb__review_context", resText: "commit-pinned ref failed closed: base index at abc is invalidated by an in-progress sync"},
+		{name: "snapshot mismatch", toolName: "mcp__treedb__review_context", resText: "review_context: snapshot does not match requested commits"},
+		{name: "claims mcp unavailable", toolName: "mcp__treedb__review_context", resText: "MCP tools unavailable: missing base_ref"},
+		{name: "auth required", toolName: "mcp__treedb__search_code", resText: "authentication is required"},
+		{name: "opaque error", toolName: "mcp__treedb__review_context", resText: "unexpected tool failure"},
+	}
+	for _, tc := range negatives {
+		if isPureTreeDBClientParamValidationError(tc.toolName, tc.resText) {
+			t.Errorf("%s: expected false for (%q, %q)", tc.name, tc.toolName, tc.resText)
+		}
+	}
+}
+
+func TestParsePiJSONStream_AllTreeDBErrorsClientValidationOrdering(t *testing.T) {
+	paramErrEvents := strings.Join([]string{
+		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
+		`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"review_context: views require full base_ref and ref commit SHAs (missing base_ref)"}]}}`,
+	}, "\n")
+
+	t.Run("clean_terminal_turn_sets_flag_and_still_returns_retryable_err", func(t *testing.T) {
+		stream := paramErrEvents + "\n" +
+			`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true,\"summary\":\"Confirmed.\"}"}]}}`
+		tel, isPi, err := parsePiJSONStream([]byte(stream))
+		if !isPi || !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected ErrRetryableRunner, got isPi=%v err=%v", isPi, err)
+		}
+		if !tel.AllTreeDBErrorsClientValidation || tel.TreeDBToolErrorCount != 1 || tel.TreeDBToolSuccessCount != 0 {
+			t.Fatalf("expected AllTreeDBErrorsClientValidation=true with 1 err / 0 success, got %+v", tel)
+		}
+	})
+
+	blockedCases := []struct {
+		name   string
+		stream string
+	}{
+		{
+			name: "aborted_stop_reason_not_masked",
+			stream: paramErrEvents + "\n" +
+				`{"type":"message_end","message":{"role":"assistant","stopReason":"aborted","errorMessage":"request aborted","content":[]}}`,
+		},
+		{
+			name: "error_stop_reason_not_masked",
+			stream: paramErrEvents + "\n" +
+				`{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"provider stream error","content":[]}}`,
+		},
+		{
+			name: "pending_tool_call_not_masked",
+			stream: paramErrEvents + "\n" +
+				`{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__get_file_context"}` + "\n" +
+				`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true}"}]}}`,
+		},
+		{
+			name: "non_terminal_stop_reason_not_masked",
+			stream: paramErrEvents + "\n" +
+				`{"type":"message_end","message":{"role":"assistant","stopReason":"length","content":[{"type":"text","text":"{\"review_confirmed\":true}"}]}}`,
+		},
+		{
+			name: "structured_outage_summary_not_masked",
+			stream: paramErrEvents + "\n" +
+				`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true,\"summary\":\"MCP tools were unavailable.\"}"}]}}`,
+		},
+		{
+			name: "unstructured_mcp_outage_report_not_masked",
+			stream: paramErrEvents + "\n" +
+				`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"I had no access to MCP tools.\n{\"review_confirmed\":true}"}]}}`,
+		},
+		{
+			name: "mixed_param_and_unknown_error_not_masked",
+			stream: paramErrEvents + "\n" +
+				`{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__get_file_context"}` + "\n" +
+				`{"type":"tool_execution_end","toolCallId":"t2","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"unclassified tool failure"}]}}` + "\n" +
+				`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true}"}]}}`,
+		},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tel, isPi, err := parsePiJSONStream([]byte(tc.stream))
+			if !isPi || !errors.Is(err, ErrRetryableRunner) {
+				t.Fatalf("expected ErrRetryableRunner, got isPi=%v err=%v", isPi, err)
+			}
+			if tel.AllTreeDBErrorsClientValidation {
+				t.Fatalf("expected AllTreeDBErrorsClientValidation=false for %s, got true (%+v)", tc.name, tel)
+			}
+		})
+	}
+}
+
+func TestPiHarness_FollowUpClientParamValidationError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake pi binary")
+	}
+	fx := newTestGitFixture(t, 834)
+	if err := FetchPRHead(context.Background(), fx.MirrorDir, 834, fx.BaseSHA, fx.HeadSHA); err != nil {
+		t.Fatalf("FetchPRHead: %v", err)
+	}
+
+	realHome := t.TempDir()
+	authDir := filepath.Join(realHome, ".pi", "agent")
+	if err := os.MkdirAll(authDir, 0o700); err != nil {
+		t.Fatalf("mkdir authDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(authDir, "auth.json"), []byte(`{"openai-codex":{"token":"x"}}`), 0o600); err != nil {
+		t.Fatalf("write auth.json: %v", err)
+	}
+
+	// (1) Round 0 with review_context missing base_ref and 0 successes MUST STILL fail closed.
+	t.Run("round0_client_param_error_with_zero_successes_still_fails_closed", func(t *testing.T) {
+		sub := t.TempDir()
+		fakePi := filepath.Join(sub, "fake-pi-r0-param-err")
+		script := `#!/bin/sh
+cat >/dev/null
+echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}'
+echo '{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"review_context: views require full base_ref and ref commit SHAs (missing base_ref)"}]}}'
+echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"high\",\"title\":\"Bug\",\"body\":\"desc\"}]}"}]}}'
+`
+		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fakePi: %v", err)
+		}
+		r := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakePi,
+			Model:              "gpt-5.4",
+			MaxFollowupRounds:  2,
+			RealHome:           realHome,
+			Timeout:            10 * time.Second,
+			followUpRetryDelay: -1,
+		}
+		if _, err := r.Review(context.Background(), ReviewRequest{
+			Repo:     "tree-db/demo",
+			RepoDir:  fx.MirrorDir,
+			PRNumber: 834,
+			BaseSHA:  fx.BaseSHA,
+			HeadSHA:  fx.HeadSHA,
+		}); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected Round 0 client-param error with 0 successes to fail closed with ErrRetryableRunner, got: %v", err)
+		}
+	})
+
+	// (2) Round 0 healthy (>=1 treedb MCP success) + Round 1 (FollowUpConfirm) hits
+	// "review_context: views require full base_ref and ref commit SHAs (missing base_ref)"
+	// with 0 Round-1 successes and returns a valid delta: applies delta cleanly with 0 retries.
+	t.Run("round0_healthy_round1_param_err_with_valid_delta_applies_without_retry", func(t *testing.T) {
+		sub := t.TempDir()
+		cntFile := filepath.Join(sub, "calls.txt")
+		fakePi := filepath.Join(sub, "fake-pi-r1-param-delta")
+		script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  echo '{"type":"tool_execution_start","toolCallId":"t0","toolName":"mcp__treedb__review_context"}'
+  echo '{"type":"tool_execution_end","toolCallId":"t0","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"{\"changed_files\":[\"added.go\"]}"}]}}'
+  echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","usage":{"input":100,"output":20},"content":[{"type":"text","text":"{\"summary\":\"Stage 0 found 2 issues.\",\"findings\":[{\"path\":\"added.go\",\"line\":1,\"severity\":\"low\",\"title\":\"Nit\",\"body\":\"drop me\"},{\"path\":\"added.go\",\"line\":3,\"severity\":\"high\",\"title\":\"Real defect\",\"body\":\"verified\"}]}"}]}}'
+else
+  echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}'
+  echo '{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"review_context: views require full base_ref and ref commit SHAs (missing base_ref)"}]}}'
+  echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","usage":{"input":80,"output":15},"content":[{"type":"text","text":"{\"remove\":[{\"id\":\"f1\",\"reason\":\"false positive\"}],\"review_confirmed\":true,\"summary\":\"Confirmed 1 real defect.\"}"}]}}'
+fi
+`, cntFile, cntFile, cntFile)
+		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fakePi: %v", err)
+		}
+		var logMu sync.Mutex
+		var logs []string
+		r := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakePi,
+			Model:              "gpt-5.4",
+			MaxFollowupRounds:  2,
+			RealHome:           realHome,
+			Timeout:            10 * time.Second,
+			followUpRetryDelay: -1,
+			Logf: func(format string, args ...any) {
+				logMu.Lock()
+				logs = append(logs, fmt.Sprintf(format, args...))
+				logMu.Unlock()
+			},
+		}
+		out, err := r.Review(context.Background(), ReviewRequest{
+			Repo:     "tree-db/demo",
+			RepoDir:  fx.MirrorDir,
+			PRNumber: 834,
+			BaseSHA:  fx.BaseSHA,
+			HeadSHA:  fx.HeadSHA,
+		})
+		if err != nil {
+			t.Fatalf("expected healthy Round 0 + Round 1 client-param error with valid delta to succeed, got: %v", err)
+		}
+		rawCalls, _ := os.ReadFile(cntFile)
+		if strings.TrimSpace(string(rawCalls)) != "2" {
+			t.Fatalf("expected exactly 2 subprocess calls (stage0 + round1 with 0 outage retries), got %q", strings.TrimSpace(string(rawCalls)))
+		}
+		if out.FollowupRounds != 1 || out.RemovedCount != 1 || out.Summary != "Confirmed 1 real defect." {
+			t.Fatalf("unexpected output: %+v", out)
+		}
+		if len(out.Findings) != 1 || out.Findings[0].Line != 3 || out.Findings[0].Title != "Real defect" {
+			t.Fatalf("expected surviving finding at added.go:3, got %+v", out.Findings)
+		}
+		if !strings.Contains(strings.Join(logs, "\n"), "client-parameter MCP validation error") {
+			t.Fatalf("expected diagnostic log noting client-parameter validation error, got:\n%s", strings.Join(logs, "\n"))
+		}
+	})
+
+	// (2b) Round 0 healthy + Round 1 hits client-param error with unusable/empty assistant text:
+	// keeps accumulated Round-0 findings intact without ErrRetryableRunner or outage retry.
+	t.Run("round0_healthy_round1_param_err_without_valid_delta_preserves_round0_findings", func(t *testing.T) {
+		sub := t.TempDir()
+		cntFile := filepath.Join(sub, "calls.txt")
+		fakePi := filepath.Join(sub, "fake-pi-r1-param-nodelta")
+		script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  echo '{"type":"tool_execution_start","toolCallId":"t0","toolName":"mcp__treedb__get_file_context"}'
+  echo '{"type":"tool_execution_end","toolCallId":"t0","toolName":"mcp__treedb__get_file_context","isError":false,"result":{"content":[{"type":"text","text":"package main"}]}}'
+  echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0 kept.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"high\",\"title\":\"Preserved bug\",\"body\":\"grounded\"}]}"}]}}'
+else
+  echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}'
+  echo '{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"review_context: views require full base_ref and ref commit SHAs (missing base_ref)"}]}}'
+  echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","content":[{"type":"text","text":"Unable to query review_context view without base_ref."}]}}'
+fi
+`, cntFile, cntFile, cntFile)
+		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fakePi: %v", err)
+		}
+		var logMu sync.Mutex
+		var logs []string
+		r := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakePi,
+			Model:              "gpt-5.4",
+			MaxFollowupRounds:  2,
+			RealHome:           realHome,
+			Timeout:            10 * time.Second,
+			followUpRetryDelay: -1,
+			Logf: func(format string, args ...any) {
+				logMu.Lock()
+				logs = append(logs, fmt.Sprintf(format, args...))
+				logMu.Unlock()
+			},
+		}
+		out, err := r.Review(context.Background(), ReviewRequest{
+			Repo:     "tree-db/demo",
+			RepoDir:  fx.MirrorDir,
+			PRNumber: 834,
+			BaseSHA:  fx.BaseSHA,
+			HeadSHA:  fx.HeadSHA,
+		})
+		if err != nil {
+			t.Fatalf("expected Round 1 param error without valid delta to preserve Stage-0 findings, got: %v", err)
+		}
+		rawCalls, _ := os.ReadFile(cntFile)
+		if strings.TrimSpace(string(rawCalls)) != "2" {
+			t.Fatalf("expected 2 calls (stage0 + round1, no retry), got %q", strings.TrimSpace(string(rawCalls)))
+		}
+		if out.FollowupRounds != 0 || out.Summary != "Stage 0 kept." {
+			t.Fatalf("unexpected preserved state: %+v", out)
+		}
+		if len(out.Findings) != 1 || out.Findings[0].Title != "Preserved bug" {
+			t.Fatalf("expected preserved finding at added.go:3, got %+v", out.Findings)
+		}
+		joinedLogs := strings.Join(logs, "\n")
+		if !strings.Contains(joinedLogs, "keeping 1 accumulated finding(s)") {
+			t.Fatalf("expected log preserving accumulated findings, got:\n%s", joinedLogs)
+		}
+	})
+
+	// (2b-ii) Round 0 healthy + Round 1 applies delta + Round 2 (FollowUpCrossFile)
+	// hits unknown view client-param error: preserves Round 0 + Round 1 accumulated findings.
+	t.Run("round0_healthy_round2_param_err_preserves_round1_delta", func(t *testing.T) {
+		sub := t.TempDir()
+		cntFile := filepath.Join(sub, "calls.txt")
+		fakePi := filepath.Join(sub, "fake-pi-r2-param-err")
+		script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+case "$n" in
+  1)
+    echo '{"type":"tool_execution_start","toolCallId":"t0","toolName":"mcp__treedb__review_context"}'
+    echo '{"type":"tool_execution_end","toolCallId":"t0","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"{\"changed_files\":[\"added.go\"]}"}]}}'
+    echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0.\",\"findings\":[{\"path\":\"added.go\",\"line\":1,\"severity\":\"low\",\"title\":\"Drop\",\"body\":\"fp\"},{\"path\":\"added.go\",\"line\":3,\"severity\":\"medium\",\"title\":\"Keep\",\"body\":\"real\"}]}"}]}}'
+    ;;
+  2)
+    echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","content":[{"type":"text","text":"{\"remove\":[{\"id\":\"f1\",\"reason\":\"fp\"}],\"update\":[{\"id\":\"f2\",\"severity\":\"high\"}],\"review_confirmed\":false,\"summary\":\"Round 1 refined.\"}"}]}}'
+    ;;
+  *)
+    echo '{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__review_context"}'
+    echo '{"type":"tool_execution_end","toolCallId":"t2","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"review_context: unknown view (valid views: outline, hunks, evidence, symbols, callers, tests, memories)"}]}}'
+    echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true}"}]}}'
+    ;;
+esac
+`, cntFile, cntFile, cntFile)
+		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fakePi: %v", err)
+		}
+		r := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakePi,
+			Model:              "gpt-5.4",
+			MaxFollowupRounds:  2,
+			RealHome:           realHome,
+			Timeout:            10 * time.Second,
+			followUpRetryDelay: -1,
+		}
+		out, err := r.Review(context.Background(), ReviewRequest{
+			Repo:     "tree-db/demo",
+			RepoDir:  fx.MirrorDir,
+			PRNumber: 834,
+			BaseSHA:  fx.BaseSHA,
+			HeadSHA:  fx.HeadSHA,
+		})
+		if err != nil {
+			t.Fatalf("expected Round 2 client-param error to preserve Round 1 delta, got: %v", err)
+		}
+		rawCalls, _ := os.ReadFile(cntFile)
+		if strings.TrimSpace(string(rawCalls)) != "3" {
+			t.Fatalf("expected 3 calls (stage0 + round1 + round2 with 0 outage retries), got %q", strings.TrimSpace(string(rawCalls)))
+		}
+		if out.FollowupRounds != 2 || out.RemovedCount != 1 || out.Summary != "Round 1 refined." {
+			t.Fatalf("unexpected output: %+v", out)
+		}
+		if len(out.Findings) != 1 || out.Findings[0].Severity != "high" || out.Findings[0].Line != 3 {
+			t.Fatalf("expected refined high finding at added.go:3, got %+v", out.Findings)
+		}
+	})
+
+	// (2c) Round 0 had 0 treedb MCP tool successes + Round 1 hits client-param error:
+	// MUST stay fail-closed because Round 0 never proved healthy TreeDB MCP access.
+	t.Run("round0_zero_treedb_successes_round1_param_err_stays_fail_closed", func(t *testing.T) {
+		sub := t.TempDir()
+		cntFile := filepath.Join(sub, "calls.txt")
+		fakePi := filepath.Join(sub, "fake-pi-r0-zero-r1-param")
+		script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0 without MCP.\",\"findings\":[]}"}]}}'
+else
+  echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}'
+  echo '{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"review_context: views require full base_ref and ref commit SHAs (missing base_ref)"}]}}'
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true}"}]}}'
+fi
+`, cntFile, cntFile, cntFile)
+		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fakePi: %v", err)
+		}
+		r := &CLIRunner{
+			Runner:             config.AutoReviewRunnerPi,
+			Bin:                fakePi,
+			MaxFollowupRounds:  1,
+			RealHome:           realHome,
+			Timeout:            10 * time.Second,
+			followUpRetryDelay: -1,
+		}
+		if _, err := r.Review(context.Background(), ReviewRequest{
+			Repo:     "tree-db/demo",
+			RepoDir:  fx.MirrorDir,
+			PRNumber: 834,
+			BaseSHA:  fx.BaseSHA,
+			HeadSHA:  fx.HeadSHA,
+		}); !errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected fail-closed ErrRetryableRunner when Round 0 had 0 treedb successes, got: %v", err)
+		}
+	})
+
+	// (3) Round 0 healthy + Round 1 hits real outage (connection refused, HTTP 502,
+	// or outage summary paired with param error): MUST STILL fail closed with ErrRetryableRunner.
+	outageCases := []struct {
+		name       string
+		round1Body string
+	}{
+		{
+			name: "connection_refused",
+			round1Body: `echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}'
+echo '{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"dial tcp 192.168.0.185:7337: connect: connection refused"}]}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true}"}]}}'`,
+		},
+		{
+			name: "http_502",
+			round1Body: `echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}'
+echo '{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"HTTP 502 Bad Gateway"}]}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true}"}]}}'`,
+		},
+		{
+			name: "param_error_with_outage_summary",
+			round1Body: `echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}'
+echo '{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"review_context: views require full base_ref and ref commit SHAs (missing base_ref)"}]}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true,\"summary\":\"MCP tools were unavailable during follow-up.\"}"}]}}'`,
+		},
+	}
+	for _, tc := range outageCases {
+		t.Run("round0_healthy_round1_real_outage_fails_closed_"+tc.name, func(t *testing.T) {
+			sub := t.TempDir()
+			cntFile := filepath.Join(sub, "calls.txt")
+			fakePi := filepath.Join(sub, "fake-pi-r1-outage-"+tc.name)
+			script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n+1))
+echo "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  echo '{"type":"tool_execution_start","toolCallId":"t0","toolName":"mcp__treedb__review_context"}'
+  echo '{"type":"tool_execution_end","toolCallId":"t0","toolName":"mcp__treedb__review_context","isError":false,"result":{"content":[{"type":"text","text":"{\"changed_files\":[\"added.go\"]}"}]}}'
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"high\",\"title\":\"Bug\",\"body\":\"desc\"}]}"}]}}'
+else
+  %s
+fi
+`, cntFile, cntFile, cntFile, tc.round1Body)
+			if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+				t.Fatalf("write fakePi: %v", err)
+			}
+			r := &CLIRunner{
+				Runner:             config.AutoReviewRunnerPi,
+				Bin:                fakePi,
+				MaxFollowupRounds:  1,
+				RealHome:           realHome,
+				Timeout:            10 * time.Second,
+				followUpRetryDelay: -1,
+			}
+			if _, err := r.Review(context.Background(), ReviewRequest{
+				Repo:     "tree-db/demo",
+				RepoDir:  fx.MirrorDir,
+				PRNumber: 834,
+				BaseSHA:  fx.BaseSHA,
+				HeadSHA:  fx.HeadSHA,
+			}); !errors.Is(err, ErrRetryableRunner) {
+				t.Fatalf("%s: expected fail-closed ErrRetryableRunner, got: %v", tc.name, err)
+			}
+		})
+	}
 }

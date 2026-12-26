@@ -42,27 +42,28 @@ type piMCPConfigFile struct {
 // PiTelemetry captures structured metrics extracted from Pi's --mode json
 // NDJSON event stream.
 type PiTelemetry struct {
-	InputTokens                 int64
-	OutputTokens                int64
-	CacheReadTokens             int64
-	CacheWriteTokens            int64
-	ReasoningTokens             int64
-	DurationMs                  int64
-	Provider                    string
-	Model                       string
-	Turns                       int
-	ToolCallCount               int
-	TreeDBToolCallCount         int
-	TreeDBToolSuccessCount      int
-	TreeDBToolErrorCount        int
-	PendingToolCalls            int
-	LastAssistantText           string
-	LastAssistantTextStopReason string
-	StopReason                  string
-	ErrorMessage                string
-	MCPFailureReason            string
-	MCPFailure                  bool
-	ConfirmedFailure            bool
+	InputTokens                     int64
+	OutputTokens                    int64
+	CacheReadTokens                 int64
+	CacheWriteTokens                int64
+	ReasoningTokens                 int64
+	DurationMs                      int64
+	Provider                        string
+	Model                           string
+	Turns                           int
+	ToolCallCount                   int
+	TreeDBToolCallCount             int
+	TreeDBToolSuccessCount          int
+	TreeDBToolErrorCount            int
+	PendingToolCalls                int
+	LastAssistantText               string
+	LastAssistantTextStopReason     string
+	StopReason                      string
+	ErrorMessage                    string
+	MCPFailureReason                string
+	MCPFailure                      bool
+	ConfirmedFailure                bool
+	AllTreeDBErrorsClientValidation bool
 }
 
 // piHarness adapts the Pi Coding Agent CLI (1.10.0+) to CLIRunner with a fully
@@ -426,6 +427,29 @@ func isFollowUpContentPolicyRefusal(tel PiTelemetry, piErr error, stderr string)
 	return false
 }
 
+func countInitialPiTreeDBSuccesses(rawOutput string) int {
+	trimmed := bytes.TrimSpace([]byte(rawOutput))
+	if len(trimmed) == 0 {
+		return 0
+	}
+	tel, isPi, err := parsePiJSONStream(trimmed)
+	if !isPi || err != nil {
+		return 0
+	}
+	return tel.TreeDBToolSuccessCount
+}
+
+func isFollowUpPureClientParamValidationErr(initialTreeDBSuccesses int, runErr error, ctxErr error, tel PiTelemetry, piErr error) bool {
+	return initialTreeDBSuccesses > 0 &&
+		runErr == nil &&
+		ctxErr == nil &&
+		piErr != nil &&
+		tel.MCPFailureReason == "" &&
+		tel.TreeDBToolSuccessCount == 0 &&
+		tel.TreeDBToolErrorCount > 0 &&
+		tel.AllTreeDBErrorsClientValidation
+}
+
 // runPiFollowUpRounds executes up to 2 bounded delta follow-up rounds
 // (FollowUpConfirm then FollowUpCrossFile — never Stage 3) against the same
 // isolated tempDir and session file, updating out via FindingAccumulator.
@@ -451,6 +475,7 @@ func runPiFollowUpRounds(
 
 	acc := NewFindingAccumulator(out.Findings)
 	totalToolCalls := initialToolCalls
+	initialTreeDBSuccesses := countInitialPiTreeDBSuccesses(out.RawOutput)
 	policy := DefaultFollowUpPolicy()
 	policy.MaxRounds = maxRounds
 	// Preserve caller's existing ReviewOutput fields on empty follow-up or deadline.
@@ -477,10 +502,11 @@ func runPiFollowUpRounds(
 		}
 
 		var (
-			finalTel            PiTelemetry
-			attemptSucceeded    bool
-			stopFollowUps       bool
-			confirmedFailureErr error
+			finalTel               PiTelemetry
+			attemptSucceeded       bool
+			clientParamErrRecovery bool
+			stopFollowUps          bool
+			confirmedFailureErr    error
 		)
 		for attempt := 0; attempt <= maxPiFollowUpInfraRetries; attempt++ {
 			start := time.Now()
@@ -569,6 +595,21 @@ func runPiFollowUpRounds(
 				break
 			}
 
+			if errors.Is(ctx.Err(), context.Canceled) {
+				cleanupBak()
+				return ReviewOutput{}, ctx.Err()
+			}
+			if confirmedFailureErr == nil && isFollowUpPureClientParamValidationErr(initialTreeDBSuccesses, runErr, ctx.Err(), tel, roundPiErr) {
+				if r.Logf != nil {
+					r.Logf("autoreview: pi follow-up round %d (%s) hit %d client-parameter MCP validation error(s) with 0 round successes after %d round-0 treedb success(es); preserving review without outage retry",
+						round, stage, tel.TreeDBToolErrorCount, initialTreeDBSuccesses)
+				}
+				finalTel = tel
+				attemptSucceeded = true
+				clientParamErrRecovery = true
+				break
+			}
+
 			isRefusal := isFollowUpContentPolicyRefusal(tel, roundPiErr, stderr.String())
 			if !isRefusal && confirmedFailureErr == nil {
 				confirmedFailureErr = roundPiErr
@@ -624,6 +665,13 @@ func runPiFollowUpRounds(
 		if dErr != nil {
 			if confirmedFailureErr != nil {
 				return out, fmt.Errorf("autoreview: pi follow-up round %d (%s) failed: %w", round, stage, confirmedFailureErr)
+			}
+			if clientParamErrRecovery {
+				if r.Logf != nil {
+					r.Logf("autoreview: pi follow-up round %d (%s) hit client-parameter MCP validation error(s) with no valid delta (%v); keeping %d accumulated finding(s)",
+						round, stage, dErr, len(out.Findings))
+				}
+				break
 			}
 			out.FollowupRounds++
 			if r.Logf != nil {
@@ -1347,6 +1395,165 @@ func isBadRequestedGitRefError(low string) bool {
 	return false
 }
 
+// isReviewContextParamFailedClosed reports whether low reflects a pure
+// client-parameter validation rejection emitted by review_context's option
+// validator ("review_context failed closed: ...") with no server, store,
+// sync, or transport failure markers combined in the same message.
+func isReviewContextParamFailedClosed(low string) bool {
+	if !strings.Contains(low, "review_context failed closed:") {
+		return false
+	}
+	if strings.Count(low, "failed closed") > 1 {
+		return false
+	}
+	if claimsMCPUnavailable(low) {
+		return false
+	}
+	for _, nonParam := range []string{
+		"store is unavailable",
+		"store unavailable",
+		"store closed",
+		"repository directory is unavailable",
+		"repo not registered",
+		"not registered",
+		"invalidated by an in-progress",
+		"clean git working tree",
+		"base index changed concurrently",
+		"couldn't find remote ref refs/pull/",
+		"timed out",
+		"timeout",
+		"deadline exceeded",
+		"connection refused",
+		"econnrefused",
+		"connection reset",
+		"econnreset",
+		"fetch failed",
+		"http 500", "500 internal server error", "status 500",
+		"http 502", "502 bad gateway", "status 502",
+		"http 503", "503 service unavailable", "status 503",
+		"http 504", "504 gateway timeout", "status 504",
+		"http 429", "rate limit",
+		"unexpected eof", "stream eof", "socket hang up", "transport closed", "stream closed",
+	} {
+		if strings.Contains(low, nonParam) {
+			return false
+		}
+	}
+	for _, paramErr := range []string{
+		"ref is required",
+		"invalid base_ref",
+		"invalid git ref",
+		"flag-like ref",
+		"depth must be ",
+	} {
+		if strings.Contains(low, paramErr) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	treeDBParamRequiredRe = regexp.MustCompile(`(?:\b(?:parameter|param|argument|arg|field)\s+["'` + "`" + `]?[a-z0-9_.\[\]-]+["'` + "`" + `]?|\b(?:path(?:\s+or\s+paths)?|paths(?:\[\d+\]\.path)?|query(?:\s+or\s+queries)?|queries|phrase(?:\s+or\s+phrases)?|phrases|name(?:\s+or\s+names)?|names|symbol(?:\s+or\s+symbols)?|symbols|ref|base_ref|view|number|trace_id|action|id)\b)\s+is\s+required\b`)
+	treeDBEOFWordRe       = regexp.MustCompile(`\beof\b`)
+)
+
+// isPureTreeDBClientParamValidationError reports whether a failed treedb MCP
+// tool result is strictly a client-supplied parameter/argument validation
+// rejection (e.g. review_context called without required base_ref/ref or
+// unknown view, or JSON-RPC -32602 Invalid params) rather than a daemon outage,
+// transport failure, unregistered repo, mid-sync invalidation, or store error.
+func isPureTreeDBClientParamValidationError(toolName, resText string) bool {
+	if !isTreeDBMCPToolName(toolName) {
+		return false
+	}
+	trimmed := strings.TrimSpace(resText)
+	if trimmed == "" {
+		return false
+	}
+	if detectPiMCPFailure(trimmed) != "" || isRetryableMCPToolInfraError(trimmed) || claimsMCPUnavailable(trimmed) {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	for _, nonParam := range []string{
+		"not registered",
+		"unknown repo",
+		"unknown repository",
+		"store is unavailable",
+		"store unavailable",
+		"store closed",
+		"database is closed",
+		"db is closed",
+		"unavailable",
+		"not available",
+		"offline",
+		"unreachable",
+		"disconnected",
+		"shutting down",
+		"restarting",
+		"snapshot does not match requested commits",
+		"permission denied",
+		"unauthorized",
+		"forbidden",
+		"authentication",
+		"auth required",
+		"http 401",
+		"http 403",
+		"internal error",
+		"-32603",
+		"panic",
+		"nil pointer",
+		"context canceled",
+		"context cancelled",
+	} {
+		if strings.Contains(low, nonParam) {
+			return false
+		}
+	}
+	if treeDBEOFWordRe.MatchString(low) {
+		return false
+	}
+
+	if treeDBMCPToolBaseName(toolName) == "review_context" {
+		for _, needle := range []string{
+			"views require full base_ref and ref commit shas",
+			"missing base_ref",
+			"missing ref",
+			"invalid base_ref",
+			"invalid ref (",
+			"ref is required",
+			"offset and page_token require a view",
+			"use next_offset and page_token together",
+			"offset outside view",
+			"unknown view (valid views:",
+			"flag-like ref",
+			"depth must be ",
+		} {
+			if strings.Contains(low, needle) {
+				return true
+			}
+		}
+		if strings.Contains(low, "invalid git ref") &&
+			(strings.Contains(low, "must not start with '-'") || strings.Contains(low, "must not contain whitespace")) {
+			return true
+		}
+	}
+
+	for _, needle := range []string{
+		"-32602",
+		"invalid params",
+		"invalid tools/call params",
+		"invalid arguments for ",
+		"missing required parameter",
+		"missing required argument",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return treeDBParamRequiredRe.MatchString(low)
+}
+
 func detectPiMCPFailure(text string) string {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
@@ -1360,7 +1567,7 @@ func detectPiMCPFailure(text string) string {
 		"clean git working tree",
 		"invalidated by an in-progress",
 	} {
-		if needle == "failed closed" && isBadRequestedGitRefError(low) {
+		if needle == "failed closed" && (isBadRequestedGitRefError(low) || isReviewContextParamFailedClosed(low)) {
 			continue
 		}
 		if strings.Contains(low, needle) {
@@ -1457,6 +1664,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	anonTreeDBExecCount := 0
 	anonTreeDBSuccessCount := 0
 	treeDBToolErrorCount := 0
+	treeDBClientParamValidationErrorCount := 0
 	firstTreeDBError := ""
 	pendingSyncInvalidations := make(map[string]string)
 	anonPendingDelta := 0
@@ -1685,6 +1893,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 			if typ == "tool_execution_end" && isErr {
 				if isTreeDBMCPToolName(toolName) {
 					treeDBToolErrorCount++
+					if isPureTreeDBClientParamValidationError(toolName, resText) {
+						treeDBClientParamValidationErrorCount++
+					}
 					if firstTreeDBError == "" {
 						errMsg := strings.TrimSpace(resText)
 						if errMsg == "" {
@@ -1744,11 +1955,6 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: pi MCP tool failed: %s", ErrRetryableRunner, truncateErrSnippet(tel.MCPFailureReason, 300))
 	}
-	if tel.TreeDBToolSuccessCount == 0 && treeDBToolErrorCount > 0 {
-		tel.MCPFailure = true
-		tel.ConfirmedFailure = true
-		return tel, true, fmt.Errorf("%w: %d treedb MCP tool call(s) failed with 0 successful calls", ErrRetryableRunner, treeDBToolErrorCount)
-	}
 	if treeDBToolErrorCount > 0 && sawStructuredOutageSummary {
 		tel.MCPFailure = true
 		tel.ConfirmedFailure = true
@@ -1788,6 +1994,14 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 		tel.LastAssistantTextStopReason != "stop" &&
 		tel.LastAssistantTextStopReason != "end_turn" {
 		return tel, true, fmt.Errorf("%w: retained assistant output came from non-terminal turn %q", ErrRetryableRunner, tel.LastAssistantTextStopReason)
+	}
+	if treeDBToolErrorCount > 0 && treeDBClientParamValidationErrorCount == treeDBToolErrorCount {
+		tel.AllTreeDBErrorsClientValidation = true
+	}
+	if tel.TreeDBToolSuccessCount == 0 && treeDBToolErrorCount > 0 {
+		tel.MCPFailure = true
+		tel.ConfirmedFailure = true
+		return tel, true, fmt.Errorf("%w: %d treedb MCP tool call(s) failed with 0 successful calls", ErrRetryableRunner, treeDBToolErrorCount)
 	}
 	return tel, true, nil
 }
@@ -2281,7 +2495,7 @@ func isRetryableInfraErrorText(msg string) bool {
 		"transport closed",
 		"stream closed",
 	} {
-		if needle == "failed closed" && isBadRequestedGitRefError(low) {
+		if needle == "failed closed" && (isBadRequestedGitRefError(low) || isReviewContextParamFailedClosed(low)) {
 			continue
 		}
 		if strings.Contains(low, needle) {
