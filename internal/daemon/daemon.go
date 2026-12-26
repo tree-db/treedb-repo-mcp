@@ -259,6 +259,7 @@ type Daemon struct {
 	ghRateLogUntil           time.Time
 	gitPollIntervalFn        func() time.Duration
 	ghPollIntervalFn         func() time.Duration
+	postBackgroundWorkFn     func(context.Context)
 	disablePollStartupJitter bool
 
 	// Next attempt at PDFs that could not be read completely, see doc_retry.go.
@@ -425,6 +426,31 @@ func (d *Daemon) MarkDirtyWrites() {
 	d.stateMu.Lock()
 	d.storageGen++
 	d.stateMu.Unlock()
+}
+
+// SetPostBackgroundWorkFn registers an optional callback invoked after periodic
+// background git or GitHub poll ticks finish while the daemon remains open and
+// ctx is uncanceled. Foreground TriggerSync calls do not invoke this callback.
+func (d *Daemon) SetPostBackgroundWorkFn(fn func(context.Context)) {
+	if d == nil {
+		return
+	}
+	d.stateMu.Lock()
+	d.postBackgroundWorkFn = fn
+	d.stateMu.Unlock()
+}
+
+func (d *Daemon) runPostBackgroundWork(ctx context.Context) {
+	if d == nil || d.IsClosed() || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	d.stateMu.Lock()
+	fn := d.postBackgroundWorkFn
+	d.stateMu.Unlock()
+	if fn == nil || d.IsClosed() || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	fn(ctx)
 }
 
 // acquireMaintainSlot acquires a token from d.maintainSem (if configured).

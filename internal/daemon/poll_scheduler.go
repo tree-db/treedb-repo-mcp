@@ -144,6 +144,7 @@ func (d *Daemon) runGitPollTickGated(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
+	defer d.runPostBackgroundWork(ctx)
 	defer release()
 	if d.pollGitFn != nil {
 		_, _, _, _ = d.pollGitFn(ctx, false)
@@ -158,6 +159,7 @@ func (d *Daemon) runGitHubPollTickGated(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
+	defer d.runPostBackgroundWork(ctx)
 	defer release()
 	d.runGitHubPollTick(ctx)
 	return ctx.Err() == nil
