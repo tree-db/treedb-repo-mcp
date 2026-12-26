@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 func TestLeaseDefaultTTLAndPassiveAutoRenew(t *testing.T) {
@@ -433,5 +435,235 @@ func TestPruneStaleLeasesRetentionWindow(t *testing.T) {
 	}
 	if reacq.TookOverStale {
 		t.Fatalf("expected TookOverStale=false when reacquiring an already-pruned resource")
+	}
+}
+
+func TestPruneStaleLeasesTerminalComputeRetention(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	base := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := base
+	svc.SetNowFunc(func() time.Time { return now })
+
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID:   "host111",
+		Kind:     "lan",
+		Cores:    16,
+		MaxSlots: 8,
+	}); err != nil {
+		t.Fatalf("RegisterComputeHost: %v", err)
+	}
+
+	// 1. Seed old released (>7d) and old expired (>7d) leases at t=0.
+	oldReleased, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-rel-old", Workload: "go-build", TTLSec: 600,
+	})
+	if err != nil || !oldReleased.Acquired {
+		t.Fatalf("acquire oldReleased: err=%v res=%+v", err, oldReleased)
+	}
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: oldReleased.Lease.LeaseID, AgentID: "agy-rel-old",
+	}); err != nil {
+		t.Fatalf("release oldReleased: %v", err)
+	}
+
+	oldExpiredRec := ComputeLeaseRecord{
+		LeaseID:       "clease_expired_old_01",
+		HostID:        "host111",
+		HolderAgentID: "agy-exp-old",
+		HolderLower:   "agy-exp-old",
+		Workload:      "go-build",
+		Slots:         1,
+		State:         "expired",
+		CreatedAt:     now.Unix(),
+		CreatedAtISO:  now.Format(time.RFC3339),
+		UpdatedAt:     now.Unix(),
+		UpdatedAtISO:  now.Format(time.RFC3339),
+		ExpiresAt:     now.Unix() + 60,
+		ExpiresAtISO:  now.Add(60 * time.Second).Format(time.RFC3339),
+		TTLSec:        60,
+	}
+	if raw, err := jsoncodec.Marshal(oldExpiredRec); err != nil {
+		t.Fatalf("marshal oldExpiredRec: %v", err)
+	} else {
+		svc.mu.Lock()
+		err = svc.putDoc(svc.computeLeaseCol, []byte(oldExpiredRec.LeaseID), raw)
+		svc.mu.Unlock()
+		if err != nil {
+			t.Fatalf("put oldExpiredRec: %v", err)
+		}
+	}
+
+	// 2. Advance 3 days -> seed recent released (<7d) and recent expired (<7d) leases.
+	now = base.Add(3 * 24 * time.Hour)
+	recentReleased, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-rel-recent", Workload: "go-build", TTLSec: 600,
+	})
+	if err != nil || !recentReleased.Acquired {
+		t.Fatalf("acquire recentReleased: err=%v res=%+v", err, recentReleased)
+	}
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: recentReleased.Lease.LeaseID, AgentID: "agy-rel-recent",
+	}); err != nil {
+		t.Fatalf("release recentReleased: %v", err)
+	}
+
+	recentExpiredRec := ComputeLeaseRecord{
+		LeaseID:       "clease_expired_recent_01",
+		HostID:        "host111",
+		HolderAgentID: "agy-exp-recent",
+		HolderLower:   "agy-exp-recent",
+		Workload:      "go-build",
+		Slots:         1,
+		State:         "expired",
+		CreatedAt:     now.Unix(),
+		CreatedAtISO:  now.Format(time.RFC3339),
+		UpdatedAt:     now.Unix(),
+		UpdatedAtISO:  now.Format(time.RFC3339),
+		ExpiresAt:     now.Unix() + 60,
+		ExpiresAtISO:  now.Add(60 * time.Second).Format(time.RFC3339),
+		TTLSec:        60,
+	}
+	if raw, err := jsoncodec.Marshal(recentExpiredRec); err != nil {
+		t.Fatalf("marshal recentExpiredRec: %v", err)
+	} else {
+		svc.mu.Lock()
+		err = svc.putDoc(svc.computeLeaseCol, []byte(recentExpiredRec.LeaseID), raw)
+		svc.mu.Unlock()
+		if err != nil {
+			t.Fatalf("put recentExpiredRec: %v", err)
+		}
+	}
+
+	// 3. Advance to 6d (t=6d): acquire old-stale lease (TTL 60s -> stale for ~25h at t=7d+1h).
+	now = base.Add(6 * 24 * time.Hour)
+	oldStale, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-stale-old", Workload: "go-build", TTLSec: 60,
+	})
+	if err != nil || !oldStale.Acquired {
+		t.Fatalf("acquire oldStale: err=%v res=%+v", err, oldStale)
+	}
+
+	// 4. Advance to 7d (t=7d): acquire recent-stale lease (TTL 60s -> stale for 59m at t=7d+1h).
+	now = base.Add(7 * 24 * time.Hour)
+	recentStale, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-stale-recent", Workload: "go-build", TTLSec: 60,
+	})
+	if err != nil || !recentStale.Acquired {
+		t.Fatalf("acquire recentStale: err=%v res=%+v", err, recentStale)
+	}
+
+	// 5. Advance to 7d+1h: create active lease and pending_ack offer.
+	now = base.Add(7*24*time.Hour + time.Hour)
+	activeLease, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-active", Workload: "go-build", TTLSec: 1800,
+	})
+	if err != nil || !activeLease.Acquired {
+		t.Fatalf("acquire activeLease: err=%v res=%+v", err, activeLease)
+	}
+	pendingAckRec := ComputeLeaseRecord{
+		LeaseID:        "clease_pending_ack_keep_01",
+		HostID:         "host111",
+		HolderAgentID:  "agy-pending",
+		HolderLower:    "agy-pending",
+		Workload:       "go-build",
+		Slots:          1,
+		State:          "pending_ack",
+		AckDeadline:    now.Unix() + 60,
+		AckDeadlineISO: now.Add(60 * time.Second).Format(time.RFC3339),
+		CreatedAt:      now.Unix(),
+		CreatedAtISO:   now.Format(time.RFC3339),
+		UpdatedAt:      now.Unix(),
+		UpdatedAtISO:   now.Format(time.RFC3339),
+		ExpiresAt:      now.Unix() + 60,
+		ExpiresAtISO:   now.Add(60 * time.Second).Format(time.RFC3339),
+		TTLSec:         900,
+	}
+	if raw, err := jsoncodec.Marshal(pendingAckRec); err != nil {
+		t.Fatalf("marshal pendingAckRec: %v", err)
+	} else {
+		svc.mu.Lock()
+		err = svc.putDoc(svc.computeLeaseCol, []byte(pendingAckRec.LeaseID), raw)
+		svc.mu.Unlock()
+		if err != nil {
+			t.Fatalf("put pendingAckRec: %v", err)
+		}
+	}
+
+	// Reopen a fresh Service on the same manager so any cache is populated from persisted docs.
+	svc2, err := OpenOnManager(svc.manager, svc.flushFn, false)
+	if err != nil {
+		t.Fatalf("reopen svc2: %v", err)
+	}
+	svc2.SetNowFunc(func() time.Time { return now })
+
+	// PruneStaleLeases must prune:
+	// - oldReleased (>=7d)
+	// - oldExpiredRec (>=7d)
+	// - oldStale (>=24h)
+	// And preserve:
+	// - recentReleased (<7d)
+	// - recentExpiredRec (<7d)
+	// - recentStale (<24h)
+	// - activeLease
+	// - pendingAckRec
+	res, err := svc2.PruneStaleLeases(ctx, 0)
+	if err != nil {
+		t.Fatalf("PruneStaleLeases: %v", err)
+	}
+	if res.ComputeLeasesPruned != 3 {
+		t.Fatalf("expected 3 compute leases pruned (old stale + old released + old expired), got %+v", res)
+	}
+
+	remaining, err := svc2.ListComputeLeases(ctx, "host111", "", "all")
+	if err != nil {
+		t.Fatalf("ListComputeLeases: %v", err)
+	}
+	byID := make(map[string]string, len(remaining))
+	for _, l := range remaining {
+		byID[l.LeaseID] = l.State
+	}
+	for _, prunedID := range []string{oldReleased.Lease.LeaseID, oldExpiredRec.LeaseID, oldStale.Lease.LeaseID} {
+		if _, ok := byID[prunedID]; ok {
+			t.Fatalf("expected %s to be pruned, still present: %+v", prunedID, byID)
+		}
+	}
+	wantPreserved := map[string]string{
+		recentReleased.Lease.LeaseID: "released",
+		recentExpiredRec.LeaseID:     "expired",
+		recentStale.Lease.LeaseID:    "stale",
+		activeLease.Lease.LeaseID:    "active",
+		pendingAckRec.LeaseID:        "pending_ack",
+	}
+	if len(byID) != len(wantPreserved) {
+		t.Fatalf("remaining count=%d want %d: got=%+v", len(byID), len(wantPreserved), byID)
+	}
+	for id, wantState := range wantPreserved {
+		if got := byID[id]; got != wantState {
+			t.Fatalf("lease %s state=%q want %q", id, got, wantState)
+		}
+	}
+
+	// Verify AdvanceComputeWaitlist throttled hourly pruning also reaps recentReleased & recentExpiredRec once >=7d old.
+	// Advance to t=10d+2h (recentReleased/recentExpiredRec at t=3d are now 7d2h old).
+	now = base.Add(10*24*time.Hour + 2*time.Hour)
+	if err := svc2.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatalf("AdvanceComputeWaitlist: %v", err)
+	}
+	afterSweep, err := svc2.ListComputeLeases(ctx, "host111", "", "all")
+	if err != nil {
+		t.Fatalf("ListComputeLeases after sweep: %v", err)
+	}
+	afterByID := make(map[string]string, len(afterSweep))
+	for _, l := range afterSweep {
+		afterByID[l.LeaseID] = l.State
+	}
+	if _, ok := afterByID[recentReleased.Lease.LeaseID]; ok {
+		t.Fatalf("expected AdvanceComputeWaitlist to prune >=7d released lease %s", recentReleased.Lease.LeaseID)
+	}
+	if _, ok := afterByID[recentExpiredRec.LeaseID]; ok {
+		t.Fatalf("expected AdvanceComputeWaitlist to prune >=7d expired lease %s", recentExpiredRec.LeaseID)
 	}
 }

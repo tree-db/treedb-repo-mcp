@@ -2,9 +2,16 @@ package coord
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 func TestComputeWaitlistFIFO_NoSnipe_AcceptAndDecline(t *testing.T) {
@@ -2138,5 +2145,148 @@ func TestComputeCancelWaitSessionIsolation(t *testing.T) {
 	})
 	if err != nil || !resB.Cancelled || len(resB.CancelledIDs) != 1 || resB.CancelledIDs[0] != qB.Waiter.WaiterID {
 		t.Fatalf("expected explicit cancel for session B to succeed, got err=%v res=%+v", err, resB)
+	}
+}
+
+func BenchmarkAdvanceWaitlistAndLoadLeases_WithTerminalHistory(b *testing.B) {
+	ctx := context.Background()
+	dbDir := filepath.Join(b.TempDir(), "db")
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		b.Fatalf("open treedb: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	flushFn := func() error {
+		if err := mgr.FlushAll(); err != nil {
+			return err
+		}
+		return backend.Checkpoint()
+	}
+	defer func() {
+		_ = mgr.FlushAll()
+		_ = backend.Checkpoint()
+		_ = mgr.Close()
+		_ = closeFn()
+	}()
+
+	seedSvc, err := OpenOnManager(mgr, flushFn, false)
+	if err != nil {
+		b.Fatalf("OpenOnManager(seed): %v", err)
+	}
+	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	seedSvc.SetNowFunc(func() time.Time { return now })
+
+	for _, hostID := range []string{"host111", "host171"} {
+		if _, err := seedSvc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+			HostID:     hostID,
+			Kind:       "lan",
+			OS:         "linux",
+			Cores:      16,
+			MemTotalGB: 64,
+			MaxSlots:   8,
+			Tags:       []string{"linux"},
+		}); err != nil {
+			b.Fatalf("register %s: %v", hostID, err)
+		}
+	}
+
+	// Seed 5,000 terminal leases (2,500 released + 2,500 expired) within 7d retention window.
+	histTime := now.Add(-1 * time.Hour)
+	histUnix := histTime.Unix()
+	histISO := histTime.Format(time.RFC3339)
+	seedSvc.mu.Lock()
+	for i := 0; i < 5000; i++ {
+		state := "released"
+		if i%2 == 1 {
+			state = "expired"
+		}
+		hostID := "host111"
+		if i%2 == 1 {
+			hostID = "host171"
+		}
+		rec := ComputeLeaseRecord{
+			LeaseID:       fmt.Sprintf("clease_hist_%05d", i),
+			HostID:        hostID,
+			HolderAgentID: fmt.Sprintf("agy-hist-%03d", i%100),
+			HolderLower:   fmt.Sprintf("agy-hist-%03d", i%100),
+			Repo:          "tree-db/treedb-repo-mcp",
+			TaskRef:       fmt.Sprintf("#%d", 1000+i%500),
+			Workload:      "go-test-race",
+			Slots:         2,
+			EstMemGB:      6,
+			State:         state,
+			CreatedAt:     histUnix - int64(i),
+			CreatedAtISO:  time.Unix(histUnix-int64(i), 0).UTC().Format(time.RFC3339),
+			UpdatedAt:     histUnix,
+			UpdatedAtISO:  histISO,
+			ExpiresAt:     histUnix + 900,
+			ExpiresAtISO:  time.Unix(histUnix+900, 0).UTC().Format(time.RFC3339),
+			TTLSec:        900,
+		}
+		raw, err := jsoncodec.Marshal(rec)
+		if err != nil {
+			seedSvc.mu.Unlock()
+			b.Fatalf("marshal hist lease %d: %v", i, err)
+		}
+		if err := seedSvc.putDoc(seedSvc.computeLeaseCol, []byte(rec.LeaseID), raw); err != nil {
+			seedSvc.mu.Unlock()
+			b.Fatalf("put hist lease %d: %v", i, err)
+		}
+	}
+	seedSvc.mu.Unlock()
+	if err := flushFn(); err != nil {
+		b.Fatalf("flush seeded terminal leases: %v", err)
+	}
+
+	// Reopen Service as on daemon startup so write-through cache eagerly loads all persisted leases.
+	svc, err := OpenOnManager(mgr, flushFn, false)
+	if err != nil {
+		b.Fatalf("OpenOnManager(bench): %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return now })
+
+	// Acquire 10 active compute leases (5 on host111, 5 on host171).
+	for i := 0; i < 10; i++ {
+		hostID := "host111"
+		if i >= 5 {
+			hostID = "host171"
+		}
+		res, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+			HostID:   hostID,
+			AgentID:  fmt.Sprintf("agy-active-%02d", i),
+			Workload: "go-build",
+			Slots:    1,
+			TTLSec:   3600,
+		})
+		if err != nil || !res.Acquired {
+			b.Fatalf("acquire active lease %d: err=%v res=%+v", i, err, res)
+		}
+	}
+
+	// One warm-up iteration before timing.
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		b.Fatalf("warmup AdvanceComputeWaitlist: %v", err)
+	}
+	if got, err := svc.ListComputeLeases(ctx, "", "", "open"); err != nil || len(got) != 10 {
+		b.Fatalf("warmup ListComputeLeases: err=%v len=%d", err, len(got))
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+			b.Fatalf("AdvanceComputeWaitlist: %v", err)
+		}
+		leases, err := svc.ListComputeLeases(ctx, "", "", "open")
+		if err != nil {
+			b.Fatalf("ListComputeLeases: %v", err)
+		}
+		if len(leases) != 10 {
+			b.Fatalf("expected 10 open leases, got %d", len(leases))
+		}
 	}
 }
