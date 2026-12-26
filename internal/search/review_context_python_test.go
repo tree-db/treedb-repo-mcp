@@ -68,15 +68,18 @@ def test_lock_basic():
 	baseSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
 
 	// Index baseSHA in TreeDB.
-	cfg := config.DefaultConfig()
-	cfg.RepoDir = repoDir
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
 	cfg.DataDir = filepath.Join(tmp, "data")
-	st, err := store.Open(cfg.DataDir, false)
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer st.Close()
-	if _, err := ingest.SyncRepo(context.Background(), st, cfg, ingest.SyncRepoOptions{}); err != nil {
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
 		t.Fatalf("SyncRepo: %v", err)
 	}
 
@@ -101,12 +104,13 @@ class BaseCoordinator:
 	runGitCommit(t, repoDir, "commit", "-m", "update python lock and coordinator")
 	headSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
 
-	eng := search.NewEngine(st, cfg)
+	eng := search.NewEngine(st)
+	incTests := true
 	res, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
 		BaseRef:      baseSHA,
 		Ref:          headSHA,
 		Depth:        2,
-		IncludeTests: true,
+		IncludeTests: &incTests,
 	})
 	if err != nil {
 		t.Fatalf("ReviewContext: %v", err)

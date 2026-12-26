@@ -34,7 +34,7 @@ func TestPythonStaticAnalyzer_NetNewRuffDiagnosticsAndReadOnlyGuards(t *testing.
 		if err != nil {
 			t.Fatalf("git %v: %v (%s)", args, err, out)
 		}
-		return strings.TrimSpace(out)
+		return strings.TrimSpace(string(out))
 	}
 	runGit("init", "-b", "main")
 	runGit("config", "user.email", "test@example.com")
@@ -165,10 +165,10 @@ func TestPythonStaticAnalyzer_MissingRuffSkipsGracefullyAndManagerRegistersIt(t 
 	if mgr.staticAnalyzers == nil {
 		t.Fatal("expected non-nil staticAnalyzers registry")
 	}
-	if got := mgr.staticAnalyzers.ForLanguage("python"); len(got) != 1 || got[0].Name() != "python-static" {
+	if got := mgr.staticAnalyzers.LookupByLanguage("python"); len(got) != 1 || got[0].Name() != "python-static" {
 		t.Fatalf("expected python-static registered for python, got %+v", got)
 	}
-	if got := mgr.staticAnalyzers.ForLanguage("go"); len(got) != 1 || got[0].Name() != "go-static" {
+	if got := mgr.staticAnalyzers.LookupByLanguage("go"); len(got) != 1 || got[0].Name() != "go-static" {
 		t.Fatalf("expected go-static registered for go, got %+v", got)
 	}
 }
