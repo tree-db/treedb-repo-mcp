@@ -2850,19 +2850,30 @@ func (m *MultiDaemon) notifyAndPruneLeasesOnce(ctx context.Context) {
 
 func (m *MultiDaemon) runLeaseMonitor(ctx context.Context) {
 	// Check expiring/expired leases every 60s on a dedicated goroutine so
-	// periodic storage maintenance or idle repo eviction never delays the
-	// 5-minute lease warning window, and sweep idle mounted-repo read caches
-	// every 5m.
+	// periodic storage maintenance, vector-cache cleanup, or idle repo eviction
+	// never delays the 5-minute lease warning window.
 	leaseTicker := time.NewTicker(60 * time.Second)
 	defer leaseTicker.Stop()
-	sweepTicker := time.NewTicker(defaultIdleReadCacheSweepInterval)
-	defer sweepTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-leaseTicker.C:
 			m.notifyAndPruneLeasesOnce(ctx)
+		}
+	}
+}
+
+func (m *MultiDaemon) runIdleReadCacheSweeper(ctx context.Context) {
+	// Sweep idle mounted-repo read and prepared vector caches on an isolated
+	// goroutine so waiting for an in-flight vector cache build/close never blocks
+	// runLeaseMonitor's 60s lease-expiry notifications.
+	sweepTicker := time.NewTicker(defaultIdleReadCacheSweepInterval)
+	defer sweepTicker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
 		case <-sweepTicker.C:
 			m.purgeFleetIdleReadCaches(ctx, m.now())
 		}
@@ -2934,10 +2945,14 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 	}
 
 	var subWG sync.WaitGroup
-	subWG.Add(1)
+	subWG.Add(2)
 	go func() {
 		defer subWG.Done()
 		m.runLeaseMonitor(ctx)
+	}()
+	go func() {
+		defer subWG.Done()
+		m.runIdleReadCacheSweeper(ctx)
 	}()
 	defer subWG.Wait()
 
