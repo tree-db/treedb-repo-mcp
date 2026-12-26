@@ -1,6 +1,7 @@
 package search
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -71,6 +72,7 @@ type Hit struct {
 	MatchEndLine           int                           `json:"match_end_line,omitempty"`
 	MatchCount             int                           `json:"match_count,omitempty"`
 	MatchLines             []int                         `json:"match_lines,omitempty"`
+	MoreChunksInFile       int                           `json:"more_chunks_in_file,omitempty"`
 	MatchExcerpt           string                        `json:"match_excerpt,omitempty"`
 	DuplicatePaths         []string                      `json:"duplicate_paths,omitempty"`
 	OKFType                string                        `json:"okf_type,omitempty"`
@@ -88,11 +90,29 @@ type Hit struct {
 	okfStaleMalformed      bool
 	okfDeprecatedPenalized bool
 	exactLiteralMatch      bool
+	chunkKey               string
 }
 
 // ExactLiteralMatch reports whether this phrase_search hit contained the exact
 // query literal substring (used to rank exact matches ahead of token-only hits).
 func (h Hit) ExactLiteralMatch() bool { return h.exactLiteralMatch }
+
+// ChunkIdentity returns the stable internal chunk identifier for this hit,
+// preserved even when response_mode="locations" omits Hit.ID on the wire.
+func (h Hit) ChunkIdentity() string { return hitChunkIdentity(h) }
+
+func hitChunkIdentity(h Hit) string {
+	if h.chunkKey != "" {
+		return h.chunkKey
+	}
+	if h.ID != "" {
+		return h.ID
+	}
+	if h.ChunkOrdinal != nil {
+		return fmt.Sprintf("%s#%d", h.Path, *h.ChunkOrdinal)
+	}
+	return fmt.Sprintf("%s:%d:%d", h.Path, h.StartLine, h.EndLine)
+}
 
 // SnapshotInfo identifies the indexed repository and sync watermarks attached
 // to search and context responses so callers can verify provenance inline.
@@ -122,17 +142,18 @@ type ResultStats struct {
 
 // Response is returned by all search endpoints.
 type Response struct {
-	Query       string                         `json:"query"`
-	Mode        string                         `json:"mode"`
-	ElapsedMs   float64                        `json:"elapsed_ms"`
-	Snapshot    *SnapshotInfo                  `json:"snapshot,omitempty"`
-	Snapshots   []SnapshotInfo                 `json:"snapshots,omitempty"`
-	Stats       *ResultStats                   `json:"stats,omitempty"`
-	Hits        []Hit                          `json:"hits"`
-	Explain     *collections.TextSearchExplain `json:"explain,omitempty"`
-	HybridStats *collections.HybridSearchStats `json:"hybrid_stats,omitempty"`
-	TextStats   *collections.TextSearchStats   `json:"text_stats,omitempty"`
-	Notes       []string                       `json:"notes,omitempty"`
+	Query                       string                         `json:"query"`
+	Mode                        string                         `json:"mode"`
+	ElapsedMs                   float64                        `json:"elapsed_ms"`
+	Snapshot                    *SnapshotInfo                  `json:"snapshot,omitempty"`
+	Snapshots                   []SnapshotInfo                 `json:"snapshots,omitempty"`
+	Stats                       *ResultStats                   `json:"stats,omitempty"`
+	Hits                        []Hit                          `json:"hits"`
+	Explain                     *collections.TextSearchExplain `json:"explain,omitempty"`
+	HybridStats                 *collections.HybridSearchStats `json:"hybrid_stats,omitempty"`
+	TextStats                   *collections.TextSearchStats   `json:"text_stats,omitempty"`
+	Notes                       []string                       `json:"notes,omitempty"`
+	phraseMatchedChunksByParent map[string]map[string]struct{}
 }
 
 // CodeOptions filters repo_chunks search.
@@ -194,26 +215,27 @@ type GitHubOptions struct {
 
 // PhraseOptions configures exact phrase/proximity search over TreeDB text-v2 positions.
 type PhraseOptions struct {
-	Phrase            string   `json:"phrase,omitempty"`
-	Phrases           []string `json:"phrases,omitempty"` // batch exact phrases (up to 6) searched in one call
-	Ref               string   `json:"ref,omitempty"`     // optional git commit SHA/ref for commit-exact fail-closed search (collection=repo)
-	Slop              int      `json:"slop,omitempty"`
-	Collection        string   `json:"collection,omitempty"` // "repo" (default), "gh_items", "gh_comments"
-	TopDir            string   `json:"top_dir,omitempty"`
-	Ext               string   `json:"ext,omitempty"`
-	ExcludeBots       bool     `json:"exclude_bots,omitempty"`
-	ExcludeTests      bool     `json:"exclude_tests,omitempty"`
-	State             string   `json:"state,omitempty"`
-	BodyOnly          bool     `json:"body_only,omitempty"`
-	ExactLiteral      bool     `json:"exact_literal,omitempty"`
-	DedupeContent     bool     `json:"dedupe_content,omitempty"`
-	TopK              int      `json:"top_k,omitempty"`
-	MaxPerParent      int      `json:"max_per_parent,omitempty"`
-	ResponseMode      string   `json:"response_mode,omitempty"`     // "locations", "compact" (default), "passage", "chunk"
-	MaxPassageRunes   int      `json:"max_passage_runes,omitempty"` // default 900 (clamped 120..4000)
-	Explain           bool     `json:"explain,omitempty"`
-	internalFetchTopK int
-	internalOverlay   *commitOverlay
+	Phrase                     string   `json:"phrase,omitempty"`
+	Phrases                    []string `json:"phrases,omitempty"` // batch exact phrases (up to 6) searched in one call
+	Ref                        string   `json:"ref,omitempty"`     // optional git commit SHA/ref for commit-exact fail-closed search (collection=repo)
+	Slop                       int      `json:"slop,omitempty"`
+	Collection                 string   `json:"collection,omitempty"` // "repo" (default), "gh_items", "gh_comments"
+	TopDir                     string   `json:"top_dir,omitempty"`
+	Ext                        string   `json:"ext,omitempty"`
+	ExcludeBots                bool     `json:"exclude_bots,omitempty"`
+	ExcludeTests               bool     `json:"exclude_tests,omitempty"`
+	State                      string   `json:"state,omitempty"`
+	BodyOnly                   bool     `json:"body_only,omitempty"`
+	ExactLiteral               bool     `json:"exact_literal,omitempty"`
+	DedupeContent              bool     `json:"dedupe_content,omitempty"`
+	TopK                       int      `json:"top_k,omitempty"`
+	MaxPerParent               int      `json:"max_per_parent,omitempty"`
+	ResponseMode               string   `json:"response_mode,omitempty"`     // "locations", "compact" (default), "passage", "chunk"
+	MaxPassageRunes            int      `json:"max_passage_runes,omitempty"` // default 900 (clamped 120..4000)
+	Explain                    bool     `json:"explain,omitempty"`
+	internalFetchTopK          int
+	internalOverlay            *commitOverlay
+	internalTrackMatchedChunks bool
 }
 
 // UnifiedOptions searches across repo files, GitHub issues, PRs, and comments concurrently.
@@ -981,6 +1003,13 @@ func chunkParentFromID(docID string) string {
 	return docID
 }
 
+func chunkParentBytesFromID(docID []byte) []byte {
+	if idx := bytes.LastIndexByte(docID, '#'); idx > 0 {
+		return docID[:idx]
+	}
+	return docID
+}
+
 func isRetryablePreparedVectorErr(err error, st collections.VectorIndexSearchStats) bool {
 	return errors.Is(err, collections.ErrVectorIndexSearchUnavailable) &&
 		(st.QuantizedAssetClosed > 0 || st.HNSWSearchPackClosed > 0 ||
@@ -1499,6 +1528,21 @@ func mergeBatchResponses(start time.Time, uniqueQueries []string, mode string, t
 	}
 	byKey := make(map[string]int, topK)
 	entries := make([]mergedHit, 0, topK)
+	var unionByParent map[string]map[string]struct{}
+	addUnionChunk := func(parentID, chunkID string) {
+		if parentID == "" || chunkID == "" {
+			return
+		}
+		if unionByParent == nil {
+			unionByParent = make(map[string]map[string]struct{})
+		}
+		set := unionByParent[parentID]
+		if set == nil {
+			set = make(map[string]struct{})
+			unionByParent[parentID] = set
+		}
+		set[chunkID] = struct{}{}
+	}
 	var snap *SnapshotInfo
 	notes := appendUniqueNotes(nil, baseNotes...)
 	sumCands, sumOmitCap, sumOmitPost := 0, 0, 0
@@ -1519,7 +1563,17 @@ func mergeBatchResponses(start time.Time, uniqueQueries []string, mode string, t
 				anyBudgetHit = true
 			}
 		}
+		if mode == "phrase" && len(subRes.phraseMatchedChunksByParent) > 0 {
+			for parentID, chunkSet := range subRes.phraseMatchedChunksByParent {
+				for ck := range chunkSet {
+					addUnionChunk(parentID, ck)
+				}
+			}
+		}
 		for _, h := range subRes.Hits {
+			if mode == "phrase" && h.Source == "repo" && h.Path != "" {
+				addUnionChunk(store.EncodeParentID(h.Path), hitChunkIdentity(h))
+			}
 			var key string
 			if h.Path != "" {
 				key = h.Path
@@ -1567,10 +1621,34 @@ func mergeBatchResponses(start time.Time, uniqueQueries []string, mode string, t
 		merged[i] = ent.hit
 	}
 	if dedupeContent && len(merged) > 1 {
+		preDedup := merged
 		usePassageHash := strings.EqualFold(strings.TrimSpace(responseMode), ResponseModePassage)
 		var omittedDedup int
 		merged, omittedDedup = dedupeCodeHits(merged, usePassageHash)
 		sumOmitPost += omittedDedup
+		if mode == "phrase" && omittedDedup > 0 && len(unionByParent) > 0 {
+			surviving := make(map[string]map[string]struct{}, len(merged))
+			for _, h := range merged {
+				if h.Source != "repo" || h.Path == "" {
+					continue
+				}
+				p := store.EncodeParentID(h.Path)
+				if surviving[p] == nil {
+					surviving[p] = make(map[string]struct{})
+				}
+				surviving[p][hitChunkIdentity(h)] = struct{}{}
+			}
+			for _, h := range preDedup {
+				if h.Source != "repo" || h.Path == "" {
+					continue
+				}
+				p := store.EncodeParentID(h.Path)
+				ck := hitChunkIdentity(h)
+				if _, kept := surviving[p][ck]; !kept {
+					delete(unionByParent[p], ck)
+				}
+			}
+		}
 	}
 	if maxPerParent > 0 && len(merged) > 0 {
 		parentCounts := make(map[string]int, len(merged))
@@ -1597,6 +1675,36 @@ func mergeBatchResponses(start time.Time, uniqueQueries []string, mode string, t
 	more := totalEntries > topK
 	if more {
 		merged = merged[:topK]
+	}
+	if mode == "phrase" && len(merged) > 0 {
+		retainedByParent := make(map[string]map[string]struct{}, len(merged))
+		for _, h := range merged {
+			if h.Source != "repo" || h.Path == "" {
+				continue
+			}
+			p := store.EncodeParentID(h.Path)
+			set := retainedByParent[p]
+			if set == nil {
+				set = make(map[string]struct{})
+				retainedByParent[p] = set
+			}
+			set[hitChunkIdentity(h)] = struct{}{}
+		}
+		for i := range merged {
+			if merged[i].Source != "repo" || merged[i].Path == "" {
+				merged[i].MoreChunksInFile = 0
+				continue
+			}
+			p := store.EncodeParentID(merged[i].Path)
+			omitted := 0
+			retained := retainedByParent[p]
+			for ck := range unionByParent[p] {
+				if _, kept := retained[ck]; !kept {
+					omitted++
+				}
+			}
+			merged[i].MoreChunksInFile = omitted
+		}
 	}
 	for i := range merged {
 		merged[i].Rank = i + 1
@@ -2639,6 +2747,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 				sub.Phrase = uniqueP[0]
 				sub.Phrases = nil
 				sub.TopK = perPTopK
+				sub.internalTrackMatchedChunks = true
 				subResponses[0], subErrs[0] = e.PhraseSearch(ctx, sub)
 			} else {
 				subCtx, cancel := context.WithCancel(ctx)
@@ -2653,6 +2762,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 						sub.Phrase = phrase
 						sub.Phrases = nil
 						sub.TopK = perPTopK
+						sub.internalTrackMatchedChunks = true
 						res, err := e.PhraseSearch(subCtx, sub)
 						subResponses[idx] = res
 						subErrs[idx] = err
@@ -2746,7 +2856,32 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 				filtered = append(filtered, h)
 			}
 			spec := e.store.TextAnalyzerFor(e.store.RepoChunks)
-			ovHits := e.searchOverlayPhrase(ov, opts, df, spec, maxPerParent)
+			ovHits, ovOmittedCap, ovMatchedChunks := e.searchOverlayPhrase(ov, opts, df, spec, maxPerParent, opts.internalTrackMatchedChunks)
+			var combinedMatchedChunks map[string]map[string]struct{}
+			if opts.internalTrackMatchedChunks {
+				combinedMatchedChunks = make(map[string]map[string]struct{}, len(baseRes.phraseMatchedChunksByParent)+len(ovMatchedChunks))
+				maskedParents := make(map[string]struct{}, len(ov.MaskedPaths))
+				for mp := range ov.MaskedPaths {
+					maskedParents[store.EncodeParentID(mp)] = struct{}{}
+				}
+				for parentID, chunkSet := range baseRes.phraseMatchedChunksByParent {
+					if _, masked := maskedParents[parentID]; masked {
+						continue
+					}
+					cp := make(map[string]struct{}, len(chunkSet))
+					for ck := range chunkSet {
+						cp[ck] = struct{}{}
+					}
+					combinedMatchedChunks[parentID] = cp
+				}
+				for parentID, chunkSet := range ovMatchedChunks {
+					cp := make(map[string]struct{}, len(chunkSet))
+					for ck := range chunkSet {
+						cp[ck] = struct{}{}
+					}
+					combinedMatchedChunks[parentID] = cp
+				}
+			}
 			merged := append(filtered, ovHits...)
 			sort.SliceStable(merged, func(i, j int) bool {
 				if merged[i].exactLiteralMatch != merged[j].exactLiteralMatch {
@@ -2769,6 +2904,9 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 							if h.Path != "" && deduped[prevIdx].Path != h.Path {
 								deduped[prevIdx].DuplicatePaths = appendUniqueString(deduped[prevIdx].DuplicatePaths, h.Path)
 							}
+							if len(combinedMatchedChunks) > 0 && h.Source == "repo" && h.Path != "" {
+								delete(combinedMatchedChunks[store.EncodeParentID(h.Path)], hitChunkIdentity(h))
+							}
 							continue
 						}
 						seen[h.contentHash] = len(deduped)
@@ -2779,12 +2917,47 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			}
 			hasMore := len(merged) > topK
 			if hasMore {
+				retainedByPath := make(map[string]map[string]struct{}, topK)
+				for _, h := range merged[:topK] {
+					if h.Source == "repo" && h.Path != "" {
+						if retainedByPath[h.Path] == nil {
+							retainedByPath[h.Path] = make(map[string]struct{})
+						}
+						retainedByPath[h.Path][hitChunkIdentity(h)] = struct{}{}
+					}
+				}
+				var droppedByPath map[string]map[string]struct{}
+				for _, h := range merged[topK:] {
+					if h.Source == "repo" && h.Path != "" {
+						ck := hitChunkIdentity(h)
+						if _, kept := retainedByPath[h.Path][ck]; kept {
+							continue
+						}
+						if droppedByPath == nil {
+							droppedByPath = make(map[string]map[string]struct{})
+						}
+						if droppedByPath[h.Path] == nil {
+							droppedByPath[h.Path] = make(map[string]struct{})
+						}
+						droppedByPath[h.Path][ck] = struct{}{}
+					}
+				}
 				merged = merged[:topK]
+				if len(droppedByPath) > 0 {
+					for i := range merged {
+						if merged[i].Source == "repo" && merged[i].Path != "" {
+							if extra := len(droppedByPath[merged[i].Path]); extra > 0 {
+								merged[i].MoreChunksInFile += extra
+							}
+						}
+					}
+				}
 			}
 			for i := range merged {
 				merged[i].Rank = i + 1
 			}
 			baseRes.Hits = merged
+			baseRes.phraseMatchedChunksByParent = combinedMatchedChunks
 			projectResponseForMode(&baseRes, df)
 			baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
 			baseRes.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
@@ -2797,7 +2970,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 				omitCap = baseRes.Stats.OmittedByParentCap
 				omitPost = baseRes.Stats.OmittedByPostFilter
 			}
-			baseRes.Stats = buildResultStats(merged, cands+len(ovHits), omitCap, omitPost, hasMore || baseTruncated, budgetHit)
+			baseRes.Stats = buildResultStats(merged, cands+len(ovHits), omitCap+ovOmittedCap, omitPost, hasMore || baseTruncated, budgetHit)
 			return baseRes, nil
 		}
 	}
@@ -2904,8 +3077,9 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		}
 		resp.Explain = tResp.Explain
 		resp.TextStats = &tResp.Stats
-		hits, omittedCap, omittedPost, moreAfterTopK := decodePhraseTextResultsForCollection(e.store.CollectionName(col), e.store.TextAnalyzerFor(col), df, tResp.Results, opts, effSlop, topK, maxPerParent)
+		hits, omittedCap, omittedPost, moreAfterTopK, matchedChunks := decodePhraseTextResultsForCollection(e.store.CollectionName(col), e.store.TextAnalyzerFor(col), df, tResp.Results, opts, effSlop, topK, maxPerParent)
 		resp.Hits = hits
+		resp.phraseMatchedChunksByParent = matchedChunks
 		cands := int(tResp.Stats.TextPhraseCandidatesChecked)
 		if cands == 0 {
 			cands = int(tResp.Stats.CandidatesScored)
@@ -2968,7 +3142,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	if needsPostFilter {
 		applyParentCap = maxPerParent
 	}
-	hits, omittedCap, omittedPost, moreAfterTopK := decodePhraseHybridResultsForCollection(e.store.CollectionName(col), e.store.TextAnalyzerFor(col), df, hResp.Results, opts, effSlop, topK, applyParentCap)
+	hits, omittedCap, omittedPost, moreAfterTopK, matchedChunks := decodePhraseHybridResultsForCollection(e.store.CollectionName(col), e.store.TextAnalyzerFor(col), df, hResp.Results, opts, effSlop, topK, applyParentCap)
 	if df.mode == ResponseModeLocations && colName == "repo" && !opts.ExcludeTests && len(hits) > 1 {
 		// Surface production files ahead of test files while preserving BM25 order within each group.
 		sort.SliceStable(hits, func(i, j int) bool {
@@ -2981,7 +3155,6 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			hits[i].Rank = i + 1
 		}
 	}
-	resp.Hits = hits
 	cands := int(hResp.Stats.TextPhraseCandidatesChecked)
 	if cands == 0 {
 		cands = int(hResp.Stats.TextCandidatesScored)
@@ -2990,6 +3163,28 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		cands = len(hResp.Results)
 	}
 	_, afterFilter, collapseRej, hybridTrunc, hybridBudget := hybridStatsSummary(&hResp.Stats, phraseCandLimit)
+	if !needsPostFilter && col == e.store.RepoChunks && (len(hits) > 0 || opts.internalTrackMatchedChunks) && (collapseRej > 0 || afterFilter > len(hResp.Results)) {
+		if probeChunks, err := populatePhraseMoreChunksInFile(col, hOpts, hits, int(hResp.Stats.CandidatesAfterFusion), afterFilter, reqTopK, phraseCandLimit, opts.internalTrackMatchedChunks); err != nil {
+			return resp, err
+		} else if len(probeChunks) > 0 {
+			if matchedChunks == nil {
+				matchedChunks = probeChunks
+			} else {
+				for parentID, chunkSet := range probeChunks {
+					dst := matchedChunks[parentID]
+					if dst == nil {
+						dst = make(map[string]struct{}, len(chunkSet))
+						matchedChunks[parentID] = dst
+					}
+					for ck := range chunkSet {
+						dst[ck] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	resp.Hits = hits
+	resp.phraseMatchedChunksByParent = matchedChunks
 	totalOmittedCap := omittedCap + collapseRej
 	budgetHit := hybridBudget || hResp.Stats.TextPostingsScanned >= phraseMaxPostings
 	retrievalTruncated := hybridTrunc ||
@@ -5220,6 +5415,7 @@ func decodeRepoHybridResultsWithFormat(spec store.TextAnalyzerSpec, results []co
 		sk, tm := firstScoreKind(r.Sources)
 		h := Hit{
 			ID:           string(r.ID),
+			chunkKey:     string(r.ID),
 			Source:       "repo",
 			Rank:         r.Rank,
 			Score:        r.FusedScore,
@@ -5261,6 +5457,7 @@ func decodeRepoTextResultsWithFormat(spec store.TextAnalyzerSpec, results []coll
 		}
 		h := Hit{
 			ID:           string(r.DocumentID),
+			chunkKey:     string(r.DocumentID),
 			Source:       "repo",
 			Rank:         r.Rank,
 			Score:        r.Score,
@@ -5476,37 +5673,42 @@ type phraseCandidate struct {
 }
 
 type phraseCollector struct {
-	opts          PhraseOptions
-	spec          store.TextAnalyzerSpec
-	df            decodeFormat
-	effSlop       int
-	topK          int
-	maxPerParent  int
-	analyzer      collections.TextAnalyzer
-	analyzerOpts  *collections.TextAnalyzerOptions
-	exactCands    []phraseCandidate
-	tokenCands    []phraseCandidate
-	out           []Hit
-	seenBodies    map[string]int
-	parentCounts  map[string]int
-	omittedCap    int
-	omittedPost   int
-	moreAfterTopK bool
+	opts                  PhraseOptions
+	spec                  store.TextAnalyzerSpec
+	df                    decodeFormat
+	effSlop               int
+	topK                  int
+	maxPerParent          int
+	analyzer              collections.TextAnalyzer
+	analyzerOpts          *collections.TextAnalyzerOptions
+	exactCands            []phraseCandidate
+	tokenCands            []phraseCandidate
+	out                   []Hit
+	seenBodies            map[string]int
+	parentCounts          map[string]int
+	parentOmitted         map[string]int
+	trackChunks           bool
+	matchedChunksByParent map[string]map[string]struct{}
+	omittedCap            int
+	omittedPost           int
+	moreAfterTopK         bool
 }
 
 func newPhraseCollector(spec store.TextAnalyzerSpec, df decodeFormat, opts PhraseOptions, effSlop, topK, maxPerParent int) *phraseCollector {
 	return &phraseCollector{
-		opts:         opts,
-		spec:         spec,
-		df:           df,
-		effSlop:      effSlop,
-		topK:         topK,
-		maxPerParent: maxPerParent,
-		analyzer:     spec.Analyzer,
-		analyzerOpts: spec.Options,
-		out:          make([]Hit, 0, topK),
-		seenBodies:   make(map[string]int),
-		parentCounts: make(map[string]int),
+		opts:          opts,
+		spec:          spec,
+		df:            df,
+		effSlop:       effSlop,
+		topK:          topK,
+		maxPerParent:  maxPerParent,
+		analyzer:      spec.Analyzer,
+		analyzerOpts:  spec.Options,
+		out:           make([]Hit, 0, topK),
+		seenBodies:    make(map[string]int),
+		parentCounts:  make(map[string]int),
+		parentOmitted: make(map[string]int),
+		trackChunks:   opts.internalTrackMatchedChunks,
 	}
 }
 
@@ -5603,20 +5805,44 @@ func (c *phraseCollector) emit(cand phraseCandidate) {
 		}
 	}
 
+	if c.trackChunks && h.Source == "repo" && h.Path != "" {
+		ck := hitChunkIdentity(h)
+		parentID := store.EncodeParentID(h.Path)
+		if c.matchedChunksByParent == nil {
+			c.matchedChunksByParent = make(map[string]map[string]struct{})
+		}
+		set := c.matchedChunksByParent[parentID]
+		if set == nil {
+			set = make(map[string]struct{})
+			c.matchedChunksByParent[parentID] = set
+		}
+		set[ck] = struct{}{}
+	}
+
+	pkey := phraseParentKey(h)
 	if c.maxPerParent > 0 {
-		pkey := phraseParentKey(h)
 		if c.parentCounts[pkey] >= c.maxPerParent {
 			c.omittedCap++
+			c.parentOmitted[pkey]++
 			return
 		}
 		if len(c.out) >= c.topK {
 			c.moreAfterTopK = true
+			if c.parentCounts[pkey] > 0 {
+				c.parentOmitted[pkey]++
+			}
 			return
 		}
 		c.parentCounts[pkey]++
-	} else if len(c.out) >= c.topK {
-		c.moreAfterTopK = true
-		return
+	} else {
+		if len(c.out) >= c.topK {
+			c.moreAfterTopK = true
+			if c.parentCounts[pkey] > 0 {
+				c.parentOmitted[pkey]++
+			}
+			return
+		}
+		c.parentCounts[pkey]++
 	}
 
 	h.exactLiteralMatch = info.exactMatched
@@ -5682,17 +5908,116 @@ func (c *phraseCollector) emit(cand phraseCandidate) {
 	c.out = append(c.out, h)
 }
 
-func (c *phraseCollector) finalize() ([]Hit, int, int, bool) {
+func (c *phraseCollector) finalize() ([]Hit, int, int, bool, map[string]map[string]struct{}) {
 	for _, cand := range c.exactCands {
 		c.emit(cand)
 	}
 	for _, cand := range c.tokenCands {
 		c.emit(cand)
 	}
-	return c.out, c.omittedCap, c.omittedPost, c.moreAfterTopK
+	if len(c.parentOmitted) > 0 {
+		for i := range c.out {
+			if c.out[i].Source == "repo" && c.out[i].Path != "" {
+				if omitted := c.parentOmitted[phraseParentKey(c.out[i])]; omitted > 0 {
+					c.out[i].MoreChunksInFile = omitted
+				}
+			}
+		}
+	}
+	return c.out, c.omittedCap, c.omittedPost, c.moreAfterTopK, c.matchedChunksByParent
 }
 
-func decodePhraseHybridResultsForCollection(colName string, spec store.TextAnalyzerSpec, df decodeFormat, results []collections.HybridSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
+func populatePhraseMoreChunksInFile(
+	col *collections.Collection,
+	baseOpts collections.HybridSearchOptions,
+	hits []Hit,
+	afterFusion, afterFilter, reqTopK, candLimit int,
+	trackMatchedChunks bool,
+) (map[string]map[string]struct{}, error) {
+	if col == nil || (len(hits) == 0 && !trackMatchedChunks) {
+		return nil, nil
+	}
+	type parentCount struct {
+		returned int
+		matched  int
+	}
+	byParent := make(map[string]*parentCount, len(hits))
+	for _, h := range hits {
+		if h.Source != "repo" || h.Path == "" {
+			continue
+		}
+		parent := chunkParentFromID(h.ID)
+		if parent == "" {
+			parent = store.EncodeParentID(h.Path)
+		}
+		pc := byParent[parent]
+		if pc == nil {
+			pc = &parentCount{}
+			byParent[parent] = pc
+		}
+		pc.returned++
+	}
+	if len(byParent) == 0 && !trackMatchedChunks {
+		return nil, nil
+	}
+	idTopK := min(max(max(afterFusion, afterFilter), reqTopK), candLimit)
+	if idTopK < len(hits) {
+		idTopK = len(hits)
+	}
+	idOpts := baseOpts
+	idOpts.TopK = idTopK
+	idOpts.MaxChunksPerParent = 0
+	idOpts.IncludeDocuments = false
+	idOpts.DocumentFetchOptions = collections.DocumentFetchOptions{}
+	if baseOpts.Text != nil {
+		idText := *baseOpts.Text
+		idText.IncludeTextMatches = false
+		idOpts.Text = &idText
+	}
+	idResp, err := searchHybridWithRetry(col, idOpts)
+	if err != nil {
+		if baseOpts.Context != nil && baseOpts.Context.Err() != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	var matchedByParent map[string]map[string]struct{}
+	if trackMatchedChunks {
+		matchedByParent = make(map[string]map[string]struct{}, len(byParent))
+	}
+	for _, r := range idResp.Results {
+		pb := chunkParentBytesFromID(r.ID)
+		if pc := byParent[string(pb)]; pc != nil {
+			pc.matched++
+		}
+		if trackMatchedChunks {
+			parent := string(pb)
+			set := matchedByParent[parent]
+			if set == nil {
+				set = make(map[string]struct{})
+				matchedByParent[parent] = set
+			}
+			set[string(r.ID)] = struct{}{}
+		}
+	}
+	for i := range hits {
+		if hits[i].Source != "repo" || hits[i].Path == "" {
+			continue
+		}
+		parent := chunkParentFromID(hits[i].ID)
+		if parent == "" {
+			parent = store.EncodeParentID(hits[i].Path)
+		}
+		if pc := byParent[parent]; pc != nil {
+			if extra := pc.matched - pc.returned; extra > hits[i].MoreChunksInFile {
+				hits[i].MoreChunksInFile = extra
+			}
+		}
+	}
+	return matchedByParent, nil
+}
+
+func decodePhraseHybridResultsForCollection(colName string, spec store.TextAnalyzerSpec, df decodeFormat, results []collections.HybridSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool, map[string]map[string]struct{}) {
 	c := newPhraseCollector(spec, df, opts, effSlop, topK, maxPerParent)
 	for _, r := range results {
 		if !r.DocumentFound || len(r.Document) == 0 {
@@ -5707,7 +6032,7 @@ func decodePhraseHybridResultsForCollection(colName string, spec store.TextAnaly
 	return c.finalize()
 }
 
-func decodePhraseTextResultsForCollection(colName string, spec store.TextAnalyzerSpec, df decodeFormat, results []collections.TextSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
+func decodePhraseTextResultsForCollection(colName string, spec store.TextAnalyzerSpec, df decodeFormat, results []collections.TextSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool, map[string]map[string]struct{}) {
 	c := newPhraseCollector(spec, df, opts, effSlop, topK, maxPerParent)
 	for _, r := range results {
 		if len(r.Document) == 0 {
@@ -5747,6 +6072,7 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult) 
 		}
 		h := Hit{
 			ID:           string(r.ID),
+			chunkKey:     string(r.ID),
 			Source:       "repo",
 			Rank:         r.Rank,
 			Score:        r.FusedScore,
@@ -5845,6 +6171,7 @@ func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult) (Hit
 		}
 		h := Hit{
 			ID:           string(r.DocumentID),
+			chunkKey:     string(r.DocumentID),
 			Source:       "repo",
 			Rank:         r.Rank,
 			Score:        r.Score,
