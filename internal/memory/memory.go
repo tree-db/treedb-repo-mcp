@@ -645,9 +645,16 @@ type Service struct {
 
 	driftCache *driftCache // defaults to globalDriftCache
 
-	healMu               sync.Mutex
+	healOnce             sync.Once
+	healSem              chan struct{}
+	healBlockHook        atomic.Pointer[func(context.Context)]
+	postFailSearchHook   atomic.Pointer[func(context.Context)]
+	postRetrySearchHook  atomic.Pointer[func(context.Context)]
 	healEpoch            atomic.Uint64
-	lastHealFailUnixNano atomic.Int64
+	healCooldownMu       sync.Mutex
+	healAttemptSeq       uint64
+	lastHealedAttemptSeq uint64
+	lastHealFailUnixNano int64
 
 	nowFn           atomic.Pointer[func() time.Time]
 	mutationTracker atomic.Pointer[func() func()]
@@ -893,32 +900,165 @@ func (s *Service) VectorHealEpoch() uint64 {
 	return s.healEpoch.Load()
 }
 
-func (s *Service) tryHealMemoryVectorIndex(ctx context.Context, failEpoch uint64) bool {
-	if s == nil || s.store == nil || s.store.AgentMemories == nil {
-		return false
-	}
-	s.healMu.Lock()
-	defer s.healMu.Unlock()
-
-	if ctx != nil && ctx.Err() != nil {
-		return false
-	}
-	if s.healEpoch.Load() != failEpoch {
+func (s *Service) acquireHealLock(ctx context.Context) bool {
+	s.healOnce.Do(func() {
+		s.healSem = make(chan struct{}, 1)
+	})
+	if ctx == nil {
+		s.healSem <- struct{}{}
 		return true
 	}
-	now := s.now()
-	if lastFail := s.lastHealFailUnixNano.Load(); lastFail > 0 {
-		if elapsed := now.Sub(time.Unix(0, lastFail)); elapsed >= 0 && elapsed < memoryVectorHealCooldown {
-			return false
-		}
-	}
-	_ = s.store.AgentMemories.CloseVectorIndexPreparedSearchCache()
-	if err := s.store.ForceRebuildVectorIndexesContext(ctx, s.store.AgentMemories); err != nil {
-		s.lastHealFailUnixNano.Store(s.now().UnixNano())
+	if ctx.Err() != nil {
 		return false
 	}
+	select {
+	case s.healSem <- struct{}{}:
+		if ctx.Err() != nil {
+			<-s.healSem
+			return false
+		}
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *Service) releaseHealLock() {
+	<-s.healSem
+}
+
+// SetVectorHealBlockHookForTest installs an optional hook invoked while holding
+// the vector self-heal lock so tests can deterministically exercise concurrent
+// context cancellation and epoch deduplication.
+func (s *Service) SetVectorHealBlockHookForTest(fn func(context.Context)) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.healBlockHook.Store(nil)
+		return
+	}
+	s.healBlockHook.Store(&fn)
+}
+
+// SetVectorPostFailedSearchHookForTest installs an optional hook invoked right
+// after an eligible initial SearchVectorIndex failure and before attempting
+// tryHealMemoryVectorIndex.
+func (s *Service) SetVectorPostFailedSearchHookForTest(fn func(context.Context)) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.postFailSearchHook.Store(nil)
+		return
+	}
+	s.postFailSearchHook.Store(&fn)
+}
+
+// SetVectorPostRetrySearchHookForTest installs an optional hook invoked right
+// after a post-heal retry SearchVectorIndex returns and before updating the
+// attempt-scoped failure cooldown.
+func (s *Service) SetVectorPostRetrySearchHookForTest(fn func(context.Context)) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.postRetrySearchHook.Store(nil)
+		return
+	}
+	s.postRetrySearchHook.Store(&fn)
+}
+
+func isContextCancelOrDeadlineError(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func (s *Service) isHealInCooldown(now time.Time) bool {
+	s.healCooldownMu.Lock()
+	lastFail := s.lastHealFailUnixNano
+	s.healCooldownMu.Unlock()
+	if lastFail <= 0 {
+		return false
+	}
+	elapsed := now.Sub(time.Unix(0, lastFail))
+	return elapsed >= 0 && elapsed < memoryVectorHealCooldown
+}
+
+func (s *Service) recordHealAttemptOutcome(rebuilt bool, failUnixNano int64) uint64 {
+	s.healCooldownMu.Lock()
+	defer s.healCooldownMu.Unlock()
+	s.healAttemptSeq++
+	seq := s.healAttemptSeq
+	if rebuilt {
+		s.lastHealedAttemptSeq = seq
+		s.lastHealFailUnixNano = 0
+	} else if failUnixNano > 0 {
+		s.lastHealFailUnixNano = failUnixNano
+	}
+	return seq
+}
+
+func (s *Service) currentHealedAttemptSeq() uint64 {
+	s.healCooldownMu.Lock()
+	seq := s.lastHealedAttemptSeq
+	s.healCooldownMu.Unlock()
+	return seq
+}
+
+func (s *Service) updateCooldownAfterRetryIfCurrent(attemptSeq uint64, retrySucceeded bool, failUnixNano int64) {
+	if attemptSeq == 0 {
+		return
+	}
+	s.healCooldownMu.Lock()
+	defer s.healCooldownMu.Unlock()
+	if s.healAttemptSeq != attemptSeq {
+		return
+	}
+	if retrySucceeded {
+		s.lastHealFailUnixNano = 0
+	} else if failUnixNano > 0 {
+		s.lastHealFailUnixNano = failUnixNano
+	}
+}
+
+func (s *Service) tryHealMemoryVectorIndex(ctx context.Context, failEpoch uint64) (healed bool, attemptSeq uint64, cleanupNote string) {
+	if s == nil || s.store == nil || s.store.AgentMemories == nil {
+		return false, 0, ""
+	}
+	if !s.acquireHealLock(ctx) {
+		return false, 0, ""
+	}
+	defer s.releaseHealLock()
+
+	if hook := s.healBlockHook.Load(); hook != nil && *hook != nil {
+		(*hook)(ctx)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false, 0, ""
+	}
+	if s.healEpoch.Load() != failEpoch {
+		return true, s.currentHealedAttemptSeq(), ""
+	}
+	if s.isHealInCooldown(s.now()) {
+		return false, 0, ""
+	}
+	_ = s.store.AgentMemories.CloseVectorIndexPreparedSearchCache()
+	rebuilt, err := s.store.ForceRebuildVectorIndexForRecallContext(ctx, s.store.AgentMemories)
+	if err != nil && !rebuilt {
+		if !isContextCancelOrDeadlineError(ctx, err) {
+			s.recordHealAttemptOutcome(false, s.now().UnixNano())
+		}
+		return false, 0, ""
+	}
+	seq := s.recordHealAttemptOutcome(true, 0)
 	s.healEpoch.Add(1)
-	return true
+	if err != nil {
+		cleanupNote = "memory_vector_heal_cleanup_warning: " + err.Error()
+	}
+	return true, seq, cleanupNote
 }
 
 func (s *Service) cachedCommitDrift(ctx context.Context, repoDir, fromSHA, toSHA string) (commitDriftCheck, error) {
@@ -2200,19 +2340,46 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 					vOpts.QuantizedIndexName = store.VectorQuantizedIndexName
 					vOpts.QuantizedRerankCandidates = max(vCandLimit, 128)
 				}
+				preSearchHealEpoch := s.healEpoch.Load()
 				vResp, vErr := s.store.AgentMemories.SearchVectorIndex(vOpts)
 				if vErr != nil && !s.store.ReadOnly() && s.store.HasMemoryVectors() && isHealEligibleMemoryVectorError(ctx, vResp, vErr) {
+					if hook := s.postFailSearchHook.Load(); hook != nil && *hook != nil {
+						(*hook)(ctx)
+					}
+					if err := ctx.Err(); err != nil {
+						return RecallResponse{}, err
+					}
 					if _, empty := store.CollectionLiveDocsForVectorPolicy(s.store.AgentMemories); !empty {
-						failEpoch := s.healEpoch.Load()
-						if s.tryHealMemoryVectorIndex(ctx, failEpoch) {
+						healed, attemptSeq, cleanupNote := s.tryHealMemoryVectorIndex(ctx, preSearchHealEpoch)
+						if cleanupNote != "" {
+							resp.Notes = append(resp.Notes, cleanupNote)
+						}
+						if err := ctx.Err(); err != nil {
+							return RecallResponse{}, err
+						}
+						if healed {
 							vResp, vErr = s.store.AgentMemories.SearchVectorIndex(vOpts)
+							if hook := s.postRetrySearchHook.Load(); hook != nil && *hook != nil {
+								(*hook)(ctx)
+							}
 							if vErr == nil {
-								s.lastHealFailUnixNano.Store(0)
-							} else {
-								s.lastHealFailUnixNano.Store(s.now().UnixNano())
+								s.updateCooldownAfterRetryIfCurrent(attemptSeq, true, 0)
+							} else if isContextCancelOrDeadlineError(ctx, vErr) {
+								if err := ctx.Err(); err != nil {
+									return RecallResponse{}, err
+								}
+								return RecallResponse{}, vErr
+							} else if isHealEligibleMemoryVectorError(ctx, vResp, vErr) {
+								s.updateCooldownAfterRetryIfCurrent(attemptSeq, false, s.now().UnixNano())
 							}
 						}
 					}
+				}
+				if vErr != nil && isContextCancelOrDeadlineError(ctx, vErr) {
+					if err := ctx.Err(); err != nil {
+						return RecallResponse{}, err
+					}
+					return RecallResponse{}, vErr
 				}
 				if vErr != nil {
 					if useMode == "vector" {

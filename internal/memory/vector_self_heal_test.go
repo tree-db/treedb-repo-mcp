@@ -720,4 +720,277 @@ func TestMemoryRecall_ReadOnlyAndFailureCooldownContract(t *testing.T) {
 			t.Fatalf("expected m1 (%s) first after post-cooldown heal, got %+v", m1.ID, hybHealed.Memories)
 		}
 	})
+
+	t.Run("canceled_waiter_unblocks_immediately_and_does_not_arm_cooldown", func(t *testing.T) {
+		st, _ := openTestMemoryStore(t, true)
+		svc := memory.NewService(st)
+		m1, err := svc.Retain(ctx, memory.RetainInput{
+			Namespace: "global",
+			Kind:      "invariant",
+			Title:     "Context-cancellable vector heal lock",
+			Body:      "Canceled Recall waiters unblock immediately without waiting for active vector rebuilds or poisoning cooldown.",
+		})
+		if err != nil {
+			t.Fatalf("Retain: %v", err)
+		}
+		isolateAndCorruptVectorIndexAssets(t, ctx, st)
+
+		leaderEntered := make(chan struct{})
+		releaseLeader := make(chan struct{})
+		svc.SetVectorHealBlockHookForTest(func(_ context.Context) {
+			close(leaderEntered)
+			<-releaseLeader
+		})
+		defer svc.SetVectorHealBlockHookForTest(nil)
+
+		// Cancel leader after it acquires healSem so we also prove leader cancellation
+		// does NOT start the shared 30s failure cooldown.
+		leaderCtx, cancelLeader := context.WithCancel(ctx)
+		defer cancelLeader()
+		leaderDone := make(chan error, 1)
+		go func() {
+			_, lErr := svc.Recall(leaderCtx, memory.RecallOptions{
+				Query:     "Context-cancellable vector heal lock",
+				Namespace: "global",
+				Mode:      "hybrid",
+				TopK:      5,
+			})
+			leaderDone <- lErr
+		}()
+
+		<-leaderEntered
+
+		// Follower arrives while leader holds healSem; canceling followerCtx must
+		// return context.Canceled immediately while leader is still blocked!
+		followerCtx, cancelFollower := context.WithTimeout(ctx, 25*time.Millisecond)
+		defer cancelFollower()
+		_, fErr := svc.Recall(followerCtx, memory.RecallOptions{
+			Query:     "Context-cancellable vector heal lock",
+			Namespace: "global",
+			Mode:      "hybrid",
+			TopK:      5,
+		})
+		if !errors.Is(fErr, context.DeadlineExceeded) && !errors.Is(fErr, context.Canceled) {
+			close(releaseLeader)
+			t.Fatalf("expected follower Recall to fail immediately with context error while heal lock held, got %v", fErr)
+		}
+
+		// Now cancel leader and release hook: leader must return context.Canceled
+		// WITHOUT starting the 30s shared failure cooldown.
+		cancelLeader()
+		close(releaseLeader)
+		if lErr := <-leaderDone; !errors.Is(lErr, context.Canceled) {
+			t.Fatalf("expected canceled leader Recall to return context.Canceled, got %v", lErr)
+		}
+		svc.SetVectorHealBlockHookForTest(nil)
+
+		// Immediate live Recall (0s elapsed, inside any 30s cooldown if one had been
+		// mistakenly armed) must self-heal and succeed with Mode=hybrid.
+		healedResp, err := svc.Recall(ctx, memory.RecallOptions{
+			Query:     "Context-cancellable vector heal lock",
+			Namespace: "global",
+			Mode:      "hybrid",
+			TopK:      5,
+		})
+		if err != nil {
+			t.Fatalf("Recall after canceled leader/follower: %v", err)
+		}
+		if healedResp.Mode != "hybrid" || hasFallbackNote(healedResp.Notes) {
+			t.Fatalf("expected immediate heal (no poisoned cooldown), got mode=%q notes=%v", healedResp.Mode, healedResp.Notes)
+		}
+		if len(healedResp.Memories) == 0 || healedResp.Memories[0].ID != m1.ID {
+			t.Fatalf("expected m1 (%s), got %+v", m1.ID, healedResp.Memories)
+		}
+	})
+
+	t.Run("pre_search_epoch_prevents_duplicate_rebuild_and_stale_retry_cannot_clear_newer_cooldown", func(t *testing.T) {
+		st, _ := openTestMemoryStore(t, true)
+		svc := memory.NewService(st)
+		_, err := svc.Retain(ctx, memory.RetainInput{
+			Namespace: "global",
+			Kind:      "invariant",
+			Title:     "Pre-search heal epoch and attempt-scoped retry cooldown",
+			Body:      "Pausing between failed SearchVectorIndex and tryHealMemoryVectorIndex reuses completed heal without rebuilding twice.",
+		})
+		if err != nil {
+			t.Fatalf("Retain: %v", err)
+		}
+		_, _ = isolateAndCorruptVectorIndexAssets(t, ctx, st)
+
+		// 1. Deterministic interleaving: Caller B fails SearchVectorIndex, pauses
+		// before tryHealMemoryVectorIndex while Caller A completes the rebuild, and
+		// then resumes — healEpoch must advance by exactly 1 (not 2).
+		epochStart := svc.VectorHealEpoch()
+		var hookArmed atomic.Bool
+		hookArmed.Store(true)
+		bPaused := make(chan struct{})
+		allowB := make(chan struct{})
+		svc.SetVectorPostFailedSearchHookForTest(func(_ context.Context) {
+			if hookArmed.CompareAndSwap(true, false) {
+				close(bPaused)
+				<-allowB
+			}
+		})
+		defer svc.SetVectorPostFailedSearchHookForTest(nil)
+
+		bErrCh := make(chan error, 1)
+		go func() {
+			res, bErr := svc.Recall(ctx, memory.RecallOptions{
+				Query:     "Pre-search heal epoch and attempt-scoped retry cooldown",
+				Namespace: "global",
+				Mode:      "vector",
+				TopK:      5,
+			})
+			if bErr == nil && res.Mode != "vector" {
+				bErr = fmt.Errorf("unexpected mode %q", res.Mode)
+			}
+			bErrCh <- bErr
+		}()
+
+		<-bPaused
+		// Caller A runs and heals the index while Caller B is paused post-search.
+		aRes, aErr := svc.Recall(ctx, memory.RecallOptions{
+			Query:     "Pre-search heal epoch and attempt-scoped retry cooldown",
+			Namespace: "global",
+			Mode:      "vector",
+			TopK:      5,
+		})
+		if aErr != nil || aRes.Mode != "vector" {
+			close(allowB)
+			t.Fatalf("Caller A Recall failed: mode=%q err=%v", aRes.Mode, aErr)
+		}
+		if got := svc.VectorHealEpoch(); got != epochStart+1 {
+			close(allowB)
+			t.Fatalf("expected healEpoch=%d after Caller A, got %d", epochStart+1, got)
+		}
+
+		// Resume Caller B: it must reuse Caller A's epoch and NOT trigger a 2nd rebuild.
+		close(allowB)
+		if bErr := <-bErrCh; bErr != nil {
+			t.Fatalf("Caller B Recall failed: %v", bErr)
+		}
+		if got := svc.VectorHealEpoch(); got != epochStart+1 {
+			t.Fatalf("expected healEpoch to remain %d (no duplicate rebuild), got %d", epochStart+1, got)
+		}
+		svc.SetVectorPostFailedSearchHookForTest(nil)
+
+		// 2. Stale retry result cannot clear a newer failed rebuild's cooldown:
+		// Corrupt vector assets again, pause Caller 1 right after its successful
+		// post-heal retry SearchVectorIndex, corrupt base+vector .tca so Caller 2's
+		// subsequent rebuild attempt fails and arms cooldown, then let Caller 1
+		// finish — Caller 2's newer cooldown MUST remain intact!
+		_, _ = isolateAndCorruptVectorIndexAssets(t, ctx, st)
+		var retryHookArmed atomic.Bool
+		retryHookArmed.Store(true)
+		retryPaused := make(chan struct{})
+		releaseRetry := make(chan struct{})
+		svc.SetVectorPostRetrySearchHookForTest(func(_ context.Context) {
+			if retryHookArmed.CompareAndSwap(true, false) {
+				close(retryPaused)
+				<-releaseRetry
+			}
+		})
+		defer svc.SetVectorPostRetrySearchHookForTest(nil)
+
+		c1Done := make(chan error, 1)
+		go func() {
+			_, c1Err := svc.Recall(ctx, memory.RecallOptions{
+				Query:     "Pre-search heal epoch and attempt-scoped retry cooldown",
+				Namespace: "global",
+				Mode:      "vector",
+				TopK:      5,
+			})
+			c1Done <- c1Err
+		}()
+		<-retryPaused
+
+		// Corrupt vector + base .tca so Caller 2 triggers a newer failed heal attempt.
+		baseFiles2, _ := isolateAndCorruptVectorIndexAssets(t, ctx, st)
+		for p, orig := range baseFiles2 {
+			if err := os.WriteFile(p, bytes.Repeat([]byte{0xdd}, len(orig)), 0o644); err != nil {
+				close(releaseRetry)
+				t.Fatalf("corrupt base .tca %s: %v", p, err)
+			}
+		}
+		if _, c2Err := svc.Recall(ctx, memory.RecallOptions{
+			Query:     "Pre-search heal epoch and attempt-scoped retry cooldown",
+			Namespace: "global",
+			Mode:      "vector",
+			TopK:      5,
+		}); c2Err == nil {
+			close(releaseRetry)
+			t.Fatalf("expected Caller 2 rebuild failure when base .tca is corrupt")
+		}
+
+		// Restore base .tca files, then release Caller 1's stale successful retry.
+		for p, orig := range baseFiles2 {
+			if err := os.WriteFile(p, orig, 0o644); err != nil {
+				close(releaseRetry)
+				t.Fatalf("restore base .tca %s: %v", p, err)
+			}
+		}
+		close(releaseRetry)
+		if c1Err := <-c1Done; c1Err != nil {
+			t.Fatalf("Caller 1 Recall failed: %v", c1Err)
+		}
+
+		// Because Caller 2's failed attempt is newer than Caller 1's attempt,
+		// Caller 1's delayed completion must NOT have cleared Caller 2's 30s cooldown!
+		if _, c3Err := svc.Recall(ctx, memory.RecallOptions{
+			Query:     "Pre-search heal epoch and attempt-scoped retry cooldown",
+			Namespace: "global",
+			Mode:      "vector",
+			TopK:      5,
+		}); c3Err == nil {
+			t.Fatalf("expected Caller 2's newer 30s cooldown to remain armed after Caller 1's stale retry finished")
+		}
+	})
+
+	t.Run("post_rebuild_cleanup_error_still_retries_published_vector_graph", func(t *testing.T) {
+		st, _ := openTestMemoryStore(t, true)
+		svc := memory.NewService(st)
+		m1, err := svc.Retain(ctx, memory.RetainInput{
+			Namespace: "global",
+			Kind:      "invariant",
+			Title:     "Post-rebuild cleanup error resilience",
+			Body:      "When RebuildVectorIndex publishes a healthy graph but post-rebuild ColumnAssetGC fails closed, Recall still searches the rebuilt graph.",
+		})
+		if err != nil {
+			t.Fatalf("Retain: %v", err)
+		}
+		isolateAndCorruptVectorIndexAssets(t, ctx, st)
+
+		// Inject a foreign unreferenced .tca file so RebuildVectorIndex succeeds
+		// (publishing a fresh healthy graph!), while post-rebuild ColumnAssetGC
+		// returns ErrColumnAssetReachabilityIncomplete.
+		segDir := agentMemoriesSegmentsDir(st)
+		foreignPath := filepath.Join(segDir, "foreign-cleanup-err.tca")
+		if err := os.WriteFile(foreignPath, []byte("foreign-bytes"), 0o644); err != nil {
+			t.Fatalf("WriteFile(%s): %v", foreignPath, err)
+		}
+		defer os.Remove(foreignPath)
+
+		res, err := svc.Recall(ctx, memory.RecallOptions{
+			Query:     "Post-rebuild cleanup error resilience",
+			Namespace: "global",
+			Mode:      "vector",
+			TopK:      5,
+		})
+		if err != nil {
+			t.Fatalf("expected Recall(vector) to succeed using newly rebuilt graph despite post-rebuild GC error, got %v", err)
+		}
+		if res.Mode != "vector" || len(res.Memories) == 0 || res.Memories[0].ID != m1.ID {
+			t.Fatalf("expected Mode=vector with m1 (%s), got mode=%q memories=%+v", m1.ID, res.Mode, res.Memories)
+		}
+		foundCleanupNote := false
+		for _, n := range res.Notes {
+			if strings.Contains(n, "memory_vector_heal_cleanup_warning") {
+				foundCleanupNote = true
+				break
+			}
+		}
+		if !foundCleanupNote {
+			t.Fatalf("expected memory_vector_heal_cleanup_warning note, got %v", res.Notes)
+		}
+	})
 }
