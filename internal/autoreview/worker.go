@@ -234,6 +234,12 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		}); rErr != nil {
 			return nil, fmt.Errorf("autoreview: register default go static analyzer: %w", rErr)
 		}
+		if rErr := reg.Register(&PythonStaticAnalyzer{
+			Timeout: saTimeout,
+			Logf:    cfg.Logf,
+		}); rErr != nil {
+			return nil, fmt.Errorf("autoreview: register default python static analyzer: %w", rErr)
+		}
 		staticAnalyzers = reg
 	}
 	maxConc := cfg.Config.EffectiveMaxConcurrency()
@@ -1149,9 +1155,12 @@ func changedFileLinesFromDiff(diffText string, hunks map[string][]DiffHunk) []Ch
 
 func collectChangedFilesFromDiff(ctx context.Context, repoDir, baseSHA, headSHA string, hunks map[string][]DiffHunk) []string {
 	seen := make(map[string]struct{}, len(hunks))
-	if out, err := runGitCommand(ctx, repoDir, "diff", "--name-only", "--merge-base", baseSHA, headSHA, "--"); err == nil {
-		for _, line := range strings.Split(string(out), "\n") {
-			clean, ok := validateCitedPath(line)
+	if out, err := runGitCommand(ctx, repoDir, "diff", "--name-only", "-z", "--merge-base", baseSHA, headSHA, "--"); err == nil {
+		for _, entry := range strings.Split(string(out), "\x00") {
+			if entry == "" {
+				continue
+			}
+			clean, ok := validateCitedPath(entry)
 			if ok {
 				seen[clean] = struct{}{}
 			}

@@ -2845,7 +2845,7 @@ func isPublicAPIPathWithPrefix(subdirPrefix, p string, isExported bool) bool {
 	if norm == "" {
 		return false
 	}
-	if strings.HasSuffix(strings.ToLower(norm), "_test.go") {
+	if isTestSourcePath(norm) {
 		return false
 	}
 	full := norm
@@ -2869,10 +2869,18 @@ func isCallerSymbolExported(h CodeGraphEdgeHit) bool {
 	if isGoReviewFile(h.Lang, h.Path) {
 		return ast.IsExported(h.CallerName)
 	}
-	if strings.EqualFold(h.Lang, "python") || strings.HasSuffix(strings.ToLower(h.Path), ".py") {
-		return !strings.HasPrefix(h.CallerName, "_")
+	if isPythonReviewFile(h.Lang, h.Path) {
+		return symbols.IsPythonExported(h.CallerName)
 	}
 	return false
+}
+
+func isPythonReviewFile(lang, filePath string) bool {
+	if strings.EqualFold(lang, "python") {
+		return true
+	}
+	low := strings.ToLower(filePath)
+	return strings.HasSuffix(low, ".py") || strings.HasSuffix(low, ".pyi") || strings.HasSuffix(low, ".pyw")
 }
 
 func crossesPackageBoundary(callerPath, targetPath string) bool {

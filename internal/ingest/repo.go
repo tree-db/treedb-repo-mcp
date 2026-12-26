@@ -253,7 +253,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 			totalIndexed++
 			totalChunks += m.ChunkCount
 			totalSymbols += m.SymbolCount
-			if m.EdgesVersion == symbols.EdgesVersion {
+			if m.EdgesVersion == symbols.EdgesVersionForLang(m.Lang, m.Path) {
 				totalEdges += m.EdgeCount
 			}
 		}
@@ -628,7 +628,7 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 					totalIndexed++
 					totalChunks += m.ChunkCount
 					totalSymbols += m.SymbolCount
-					if m.EdgesVersion == symbols.EdgesVersion {
+					if m.EdgesVersion == symbols.EdgesVersionForLang(m.Lang, m.Path) {
 						totalEdges += m.EdgeCount
 					}
 				}
@@ -2309,8 +2309,10 @@ func syncFileList(
 		embedMatches := !hasEmbedder || (prev.EmbedFingerprint != "" && cfg.Embedding.MatchesFingerprint(prev.EmbedFingerprint))
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
 		richDocCleared := prev.ExtractorVersion == "" && prev.ExtractConfigFingerprint == ""
-		symbolsMatch := !hasSymbols || prev.SymbolsVersion == symbols.SymbolsVersion
-		edgesMatch := !hasEdges || prev.EdgesVersion == symbols.EdgesVersion
+		wantSymVer := symbols.SymbolsVersionForLang(lang, norm)
+		wantEdgeVer := symbols.EdgesVersionForLang(lang, norm)
+		symbolsMatch := !hasSymbols || prev.SymbolsVersion == wantSymVer
+		edgesMatch := !hasEdges || prev.EdgesVersion == wantEdgeVer
 		contractsMatch := prev.ContractsVersion == contracts.ContractsVersion
 		wantDocCitations := hasDocEdges && shouldExtractDocCitationsForTextFile(cfg, ext, lang)
 		docCitationsMatch := !wantDocCitations || prev.DocCitationsVersion == DocCitationsVersion
@@ -2366,7 +2368,7 @@ func syncFileList(
 				updatedMeta.EmbedFingerprint = wantEmbedFP
 			}
 			if wantSym {
-				updatedMeta.SymbolsVersion = symbols.SymbolsVersion
+				updatedMeta.SymbolsVersion = wantSymVer
 				updatedMeta.SymbolCount = len(fileSymbols)
 			}
 			if wantEdg {
@@ -2374,7 +2376,7 @@ func syncFileList(
 				for _, pe := range fileEdges {
 					edgeCount += len(pe.edges)
 				}
-				updatedMeta.EdgesVersion = symbols.EdgesVersion
+				updatedMeta.EdgesVersion = wantEdgeVer
 				updatedMeta.EdgeCount = edgeCount
 			}
 			if wantCtr {
@@ -2648,7 +2650,7 @@ func syncFileList(
 			OKFBundleContext: wantOKFBundleCtx,
 		}
 		if hasSymbols {
-			meta.SymbolsVersion = symbols.SymbolsVersion
+			meta.SymbolsVersion = wantSymVer
 			meta.SymbolCount = len(fileSymbols)
 		}
 		if hasEdges {
@@ -2656,7 +2658,7 @@ func syncFileList(
 			for _, pe := range fileEdges {
 				edgeCount += len(pe.edges)
 			}
-			meta.EdgesVersion = symbols.EdgesVersion
+			meta.EdgesVersion = wantEdgeVer
 			meta.EdgeCount = edgeCount
 		}
 		meta.ContractsVersion = contracts.ContractsVersion
@@ -2846,7 +2848,7 @@ func syncFileList(
 		}
 		if len(res.chunks) == 0 && !res.symbolsOnly && !res.metaOnly {
 			if !res.markStale {
-				if prev, ok := existingMeta[res.norm]; ok && prev.EdgesVersion != symbols.EdgesVersion {
+				if prev, ok := existingMeta[res.norm]; ok && prev.EdgesVersion != symbols.EdgesVersionForLang(prev.Lang, prev.Path) {
 					incompleteNativeBackfill = true
 				}
 			}
@@ -2986,7 +2988,7 @@ func syncFileList(
 	}
 	if hasEdges && !incompleteNativeBackfill && !st.HasNativeCodeGraph() {
 		for _, m := range existingMeta {
-			if m.EdgesVersion != symbols.EdgesVersion {
+			if m.EdgesVersion != symbols.EdgesVersionForLang(m.Lang, m.Path) {
 				incompleteNativeBackfill = true
 				break
 			}

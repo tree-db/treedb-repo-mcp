@@ -15,6 +15,29 @@ const SymbolsVersion = "v1"
 // adjacency edges cleanly.
 const EdgesVersion = "v5"
 
+const (
+	pythonSymbolsVersion = "v2-py"
+	pythonEdgesVersion   = "v6-py"
+)
+
+// SymbolsVersionForLang returns the symbol extractor version for (lang, path),
+// allowing language-specific upgrades to backfill only affected files without
+// triggering full-repo re-extraction for untouched languages.
+func SymbolsVersionForLang(lang, path string) string {
+	if normalizeLang(lang, path) == "python" {
+		return pythonSymbolsVersion
+	}
+	return SymbolsVersion
+}
+
+// EdgesVersionForLang returns the call-graph edge extractor version for (lang, path).
+func EdgesVersionForLang(lang, path string) string {
+	if normalizeLang(lang, path) == "python" {
+		return pythonEdgesVersion
+	}
+	return EdgesVersion
+}
+
 // MaxSourceBytes caps per-file AST parsing to avoid spending excessive CPU or
 // memory on giant generated/minified source blobs.
 const MaxSourceBytes = 1 << 20
@@ -84,7 +107,9 @@ func ExtractWithEdges(lang, path string, src []byte) ([]Symbol, []Edge, error) {
 	switch norm {
 	case "go":
 		syms, edges, err = extractGoWithEdges(path, src)
-	case "c", "cpp", "rust", "python", "typescript", "javascript", "java":
+	case "python":
+		syms, edges, err = extractPythonWithEdges(path, src)
+	case "c", "cpp", "rust", "typescript", "javascript", "java":
 		syms, edges, err = extractTreeSitterWithEdges(norm, path, src)
 	case "vue":
 		syms, edges, err = extractVueWithEdges(path, src)
@@ -107,7 +132,7 @@ func normalizeLang(lang, path string) string {
 		return "cpp"
 	case "rust", "rs":
 		return "rust"
-	case "python", "py":
+	case "python", "py", "pyi", "pyw":
 		return "python"
 	case "typescript", "ts", "tsx":
 		return "typescript"
@@ -127,7 +152,7 @@ func normalizeLang(lang, path string) string {
 		return "cpp"
 	case ".rs":
 		return "rust"
-	case ".py":
+	case ".py", ".pyi", ".pyw":
 		return "python"
 	case ".ts", ".tsx":
 		return "typescript"

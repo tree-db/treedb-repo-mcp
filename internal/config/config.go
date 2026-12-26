@@ -1089,6 +1089,8 @@ var defaultIncludedExts = map[string]string{
 	".tex":        "latex",
 	".bib":        "bibtex",
 	".py":         "python",
+	".pyi":        "python",
+	".pyw":        "python",
 	".pyx":        "python",
 	".pxd":        "python",
 	".pxi":        "python",

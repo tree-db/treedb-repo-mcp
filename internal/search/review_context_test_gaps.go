@@ -627,7 +627,9 @@ func matchesTextSelect(low string) bool {
 	return strings.Contains(low, "select {") ||
 		strings.Contains(low, "select(") ||
 		strings.Contains(low, "select!") ||
-		strings.Contains(low, "promise.race")
+		strings.Contains(low, "promise.race") ||
+		strings.Contains(low, "asyncio.wait(") ||
+		strings.Contains(low, "asyncio.gather(")
 }
 
 func matchesTextDefer(low string) bool {
