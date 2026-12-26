@@ -3771,11 +3771,16 @@ func readSafeRepoFileWithDirCache(repoRoot *os.Root, norm string, maxBytes int64
 	if maxBytes > 0 && finfo.Size() > maxBytes {
 		return finfo, nil, true, true, nil
 	}
+	const maxInt64 = int64(^uint64(0) >> 1)
 	var r io.Reader = f
 	if maxBytes > 0 {
-		r = io.LimitReader(f, maxBytes+1)
+		limit := maxBytes
+		if limit < maxInt64 {
+			limit++
+		}
+		r = io.LimitReader(f, limit)
 	}
-	raw, err := io.ReadAll(r)
+	raw, err := readAllWithSizeHint(r, finfo.Size(), maxBytes)
 	if err != nil {
 		return finfo, nil, true, false, err
 	}
@@ -3783,6 +3788,53 @@ func readSafeRepoFileWithDirCache(repoRoot *os.Root, norm string, maxBytes int64
 		return finfo, nil, true, true, nil
 	}
 	return finfo, raw, true, false, nil
+}
+
+// maxInitialReadHint bounds the initial pre-allocated capacity derived from an
+// untrusted f.Stat() size hint when maxBytes <= 0 or huge, preventing overflow
+// or multi-gibibyte upfront allocations on sparse/bogus metadata while covering
+// normal repository source and document files in a single allocation.
+const maxInitialReadHint = 64 << 20
+
+func readAllWithSizeHint(r io.Reader, sizeHint, maxBytes int64) ([]byte, error) {
+	clamped := sizeHint
+	if clamped < 0 {
+		clamped = 0
+	}
+	if maxBytes > 0 && clamped > maxBytes {
+		clamped = maxBytes
+	}
+	const maxInt = int(^uint(0) >> 1)
+	maxCap := maxInitialReadHint
+	if maxCap > maxInt {
+		maxCap = maxInt
+	}
+	var capHint int
+	if clamped >= int64(maxCap-1) {
+		capHint = maxCap
+	} else {
+		capHint = int(clamped) + 1
+	}
+	buf := make([]byte, 0, capHint)
+	for {
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if err == io.EOF {
+				return buf, nil
+			}
+			return buf, err
+		}
+		if len(buf) == cap(buf) {
+			if cap(buf) < 512 {
+				next := make([]byte, len(buf), 512)
+				copy(next, buf)
+				buf = next
+			} else {
+				buf = append(buf, 0)[:len(buf)]
+			}
+		}
+	}
 }
 
 // isRichDocDispatch reports whether a classified file should be routed through
