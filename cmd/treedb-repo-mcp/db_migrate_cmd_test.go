@@ -1163,16 +1163,20 @@ func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
 				t.Fatalf("expected empty export to have 0 documents, got %+v", expSum)
 			}
 
-			// Sub-cases: fresh target, existing empty dir, and --allow-overwrite on both.
+			// Sub-cases: fresh target, existing empty dir (writable and read-only parent),
+			// and --allow-overwrite on both.
 			cases := []struct {
 				sub            string
 				preCreateEmpty bool
+				readOnlyParent bool
 				allowOverwrite bool
 			}{
 				{sub: "fresh_target", preCreateEmpty: false, allowOverwrite: false},
 				{sub: "existing_empty_dir", preCreateEmpty: true, allowOverwrite: false},
+				{sub: "existing_empty_readonly_parent", preCreateEmpty: true, readOnlyParent: true, allowOverwrite: false},
 				{sub: "fresh_allow_overwrite", preCreateEmpty: false, allowOverwrite: true},
 				{sub: "existing_empty_allow_overwrite", preCreateEmpty: true, allowOverwrite: true},
+				{sub: "existing_empty_readonly_parent_allow_overwrite", preCreateEmpty: true, readOnlyParent: true, allowOverwrite: true},
 			}
 			for _, tc := range cases {
 				t.Run(tc.sub, func(t *testing.T) {
@@ -1181,9 +1185,25 @@ func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
 					dstCfg := srcCfg
 					dstCfg.DataDir = dstDataDir
 					dstDBDir := dstCfg.DBDir()
+					var beforeInfo os.FileInfo
 					if tc.preCreateEmpty {
 						if err := os.MkdirAll(dstDBDir, 0o755); err != nil {
 							t.Fatalf("mkdir empty dstDBDir: %v", err)
+						}
+						if err := os.Chmod(dstDBDir, 0o755); err != nil {
+							t.Fatalf("chmod empty dstDBDir: %v", err)
+						}
+						var err error
+						beforeInfo, err = os.Stat(dstDBDir)
+						if err != nil {
+							t.Fatalf("stat empty dstDBDir: %v", err)
+						}
+						if tc.readOnlyParent {
+							roParent := filepath.Dir(dstDBDir)
+							if err := os.Chmod(roParent, 0o555); err != nil {
+								t.Fatalf("chmod readonly parent %q: %v", roParent, err)
+							}
+							t.Cleanup(func() { _ = os.Chmod(roParent, 0o755) })
 						}
 					}
 
@@ -1199,6 +1219,18 @@ func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
 						t.Fatalf("import-jsonl (%s): %v (stderr=%s)", tc.sub, err, impErr.String())
 					}
 					assertNoStrayImportStagingDirs(t, filepath.Dir(dstDBDir))
+					if tc.preCreateEmpty {
+						afterInfo, err := os.Stat(dstDBDir)
+						if err != nil {
+							t.Fatalf("stat dstDBDir after import: %v", err)
+						}
+						if !os.SameFile(beforeInfo, afterInfo) {
+							t.Fatalf("expected existing empty dstDBDir %q to keep same inode after import", dstDBDir)
+						}
+						if gotPerm := afterInfo.Mode().Perm(); gotPerm != 0o755 {
+							t.Fatalf("existing empty dstDBDir mode=%04o after import, want 0755", gotPerm)
+						}
+					}
 
 					var impSum dbImportSummary
 					if err := json.Unmarshal(impOut.Bytes(), &impSum); err != nil {
@@ -1243,14 +1275,32 @@ func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
 					reopenedClosed = true
 
 					// When --allow-overwrite is set, re-importing into the now non-empty
-					// command_wal_durable target must also succeed cleanly.
+					// command_wal_durable target must succeed cleanly AND preserve its
+					// existing directory inode and custom permissions (0755).
 					if tc.allowOverwrite && tc.sub == "fresh_allow_overwrite" {
+						if err := os.Chmod(dstDBDir, 0o755); err != nil {
+							t.Fatalf("chmod non-empty dstDBDir: %v", err)
+						}
+						beforeOverwriteInfo, err := os.Stat(dstDBDir)
+						if err != nil {
+							t.Fatalf("stat non-empty dstDBDir: %v", err)
+						}
 						impOut.Reset()
 						impErr.Reset()
 						if err := execDBImportJSONL(args, strings.NewReader(""), &impOut, &impErr); err != nil {
 							t.Fatalf("re-import into non-empty durable target (%s): %v (stderr=%s)", tc.sub, err, impErr.String())
 						}
 						assertNoStrayImportStagingDirs(t, filepath.Dir(dstDBDir))
+						afterOverwriteInfo, err := os.Stat(dstDBDir)
+						if err != nil {
+							t.Fatalf("stat non-empty dstDBDir after overwrite: %v", err)
+						}
+						if !os.SameFile(beforeOverwriteInfo, afterOverwriteInfo) {
+							t.Fatalf("expected non-empty dstDBDir %q to keep same inode after --allow-overwrite", dstDBDir)
+						}
+						if gotPerm := afterOverwriteInfo.Mode().Perm(); gotPerm != 0o755 {
+							t.Fatalf("non-empty dstDBDir mode=%04o after --allow-overwrite, want 0755", gotPerm)
+						}
 					}
 				})
 			}
@@ -1273,11 +1323,24 @@ func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
 				}
 				assertNoStrayImportStagingDirs(t, parentDir)
 
-				// Existing empty directory must remain empty on fail-closed no_wal_fast.
-				emptyTarget := filepath.Join(parentDir, "no-wal-empty-dst")
+				// Existing empty directory (even under a read-only parent) must remain
+				// empty with its inode and permissions preserved on fail-closed no_wal_fast.
+				roParent := filepath.Join(parentDir, "ro-parent")
+				emptyTarget := filepath.Join(roParent, "no-wal-empty-dst")
 				if err := os.MkdirAll(emptyTarget, 0o755); err != nil {
 					t.Fatalf("mkdir emptyTarget: %v", err)
 				}
+				if err := os.Chmod(emptyTarget, 0o755); err != nil {
+					t.Fatalf("chmod emptyTarget: %v", err)
+				}
+				beforeEmptyInfo, err := os.Stat(emptyTarget)
+				if err != nil {
+					t.Fatalf("stat emptyTarget: %v", err)
+				}
+				if err := os.Chmod(roParent, 0o555); err != nil {
+					t.Fatalf("chmod roParent: %v", err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(roParent, 0o755) })
 				impOut.Reset()
 				impErr.Reset()
 				if err := execDBImportJSONL([]string{
@@ -1286,6 +1349,13 @@ func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
 					"--durability-profile", config.DurabilityProfileNoWALFast,
 				}, strings.NewReader(""), &impOut, &impErr); err == nil {
 					t.Fatalf("expected explicit --durability-profile no_wal_fast on existing empty dir to fail closed")
+				}
+				afterEmptyInfo, err := os.Stat(emptyTarget)
+				if err != nil {
+					t.Fatalf("stat emptyTarget after failed import: %v", err)
+				}
+				if !os.SameFile(beforeEmptyInfo, afterEmptyInfo) || afterEmptyInfo.Mode().Perm() != 0o755 {
+					t.Fatalf("expected emptyTarget inode and 0755 mode preserved, got mode=%04o", afterEmptyInfo.Mode().Perm())
 				}
 				if entries, err := os.ReadDir(emptyTarget); err != nil || len(entries) != 0 {
 					t.Fatalf("expected existing empty target %q to remain empty after failed import, got %v (err=%v)", emptyTarget, entries, err)

@@ -843,6 +843,20 @@ func isDirEmptyOrMissing(dir string) bool {
 	return len(entries) == 0
 }
 
+func clearDirContents(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, e := range entries {
+		if rmErr := os.RemoveAll(filepath.Join(dir, e.Name())); rmErr != nil && firstErr == nil {
+			firstErr = rmErr
+		}
+	}
+	return firstErr
+}
+
 func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("db import-jsonl", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -883,15 +897,16 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	targetFormat := collections.DocumentFormat(strings.TrimSpace(*targetFormatRaw))
 	overrides := effectiveFormatOverrides(targetFormat, formatOverrides.overrides)
 
-	dstInfo, statErr := os.Stat(dstDir)
+	_, statErr := os.Stat(dstDir)
 	dstMissing := os.IsNotExist(statErr)
 	dstEmpty := dstMissing || isDirEmptyOrMissing(dstDir)
-	// When restoring into a missing or empty destination (regardless of
-	// --allow-overwrite, since there are no existing files to overwrite), stage
-	// into a private sibling directory created by this invocation so failed or
-	// truncated streams never leave a partial DB at dstDir and auto durability
-	// profile retries never touch or remove any user-supplied path.
-	useStaging := dstEmpty
+	// Stage into a sibling temp dir only when dstDir does not yet exist.
+	// When dstDir already exists (empty or non-empty), import in-place so we
+	// work under read-only parent directories (e.g. service-owned target under
+	// root-owned parent) and preserve dstDir's inode, permissions, ownership,
+	// ACLs, and mountpoint. For an existing empty dstDir, contents created by a
+	// failed or retried attempt are cleared in-place without removing dstDir.
+	useStaging := dstMissing
 
 	profile := treedb.ProfileNoWALFast
 	switch durMode {
@@ -924,13 +939,13 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		FlushAndCheckpoint:        flushAndCheckpoint.ptr(),
 	}
 
-	runOnce := func(targetDir string, p treedb.Profile) (collections.ImportJSONLStats, string, error) {
+	runOnce := func(targetDir string, p treedb.Profile) (collections.ImportJSONLStats, string, bool, error) {
 		var reader io.Reader = stdin
 		var inFile *os.File
 		if inPath != "-" {
 			f, err := os.Open(config.ExpandHomePath(inPath))
 			if err != nil {
-				return collections.ImportJSONLStats{}, "", fmt.Errorf("open input %q: %w", inPath, err)
+				return collections.ImportJSONLStats{}, "", false, fmt.Errorf("open input %q: %w", inPath, err)
 			}
 			inFile = f
 			reader = f
@@ -948,22 +963,22 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 
 		backend, cleanup, err := openTreeDBRW(targetDir, p)
 		if err != nil {
-			return collections.ImportJSONLStats{}, "", wrapDBOpenError("open target db", targetDir, err)
+			return collections.ImportJSONLStats{}, "", true, wrapDBOpenError("open target db", targetDir, err)
 		}
 		mgr := collections.NewCollectionManager(backend)
 		stats, impErr := collections.ImportManagerJSONL(mgr, wrappedReader, importOpts)
 		closeErr := errors.Join(mgr.Close(), cleanup())
 		if impErr != nil {
-			return stats, "", impErr
+			return stats, "", true, impErr
 		}
 		if closeErr != nil {
-			return stats, "", closeErr
+			return stats, "", true, closeErr
 		}
 		_, origSHA, _ := tracker.snapshot()
 		if origSHA == "" {
 			origSHA = stats.SHA256
 		}
-		return stats, origSHA, nil
+		return stats, origSHA, true, nil
 	}
 
 	var stats collections.ImportJSONLStats
@@ -987,7 +1002,7 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 			}
 		}()
 
-		stats, verifiedSHA, err = runOnce(stagingDir, profile)
+		stats, verifiedSHA, _, err = runOnce(stagingDir, profile)
 		if err != nil && durMode == config.DurabilityProfileAuto && profile != treedb.ProfileCommandWALDurable && isCommandWALRequiredErr(err) {
 			if inPath == "-" {
 				return fmt.Errorf("%w (hint: stdin cannot be rewound for auto durability-profile retry; pass --durability-profile command_wal_durable or use --in <file>)", err)
@@ -1002,40 +1017,43 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 			}
 			stagingDir = nextStage
 			profile = treedb.ProfileCommandWALDurable
-			stats, verifiedSHA, err = runOnce(stagingDir, profile)
+			stats, verifiedSHA, _, err = runOnce(stagingDir, profile)
 		}
 		if err != nil {
 			return err
 		}
-		// Atomically publish verified staging DB to dstDir. Go's os.Rename
-		// refuses to replace even an empty existing directory (returning
-		// EEXIST), so if dstDir already existed as an empty directory, remove
-		// it via os.Remove (which atomically fails with ENOTEMPTY if another
-		// process concurrently populated dstDir) before renaming stagingDir.
+		// Atomically publish verified staging DB to dstDir. os.Rename fails if
+		// another process concurrently created dstDir.
 		if err := os.Rename(stagingDir, dstDir); err != nil {
-			if errors.Is(err, os.ErrExist) && !dstMissing {
-				if rmErr := os.Remove(dstDir); rmErr == nil {
-					err = os.Rename(stagingDir, dstDir)
-					if err != nil {
-						mode := os.FileMode(0o755)
-						if dstInfo != nil && dstInfo.Mode().Perm() != 0 {
-							mode = dstInfo.Mode().Perm()
-						}
-						_ = os.Mkdir(dstDir, mode)
-					}
-				}
-			}
-			if err != nil {
-				return fmt.Errorf("publish staged import %q -> %q: %w", stagingDir, dstDir, err)
-			}
+			return fmt.Errorf("publish staged import %q -> %q: %w", stagingDir, dstDir, err)
 		}
 		keepStaging = true
 		syncDirBestEffort(parentDir)
 	} else {
-		stats, verifiedSHA, err = runOnce(dstDir, profile)
+		var touched bool
+		stats, verifiedSHA, touched, err = runOnce(dstDir, profile)
+		if err != nil && dstEmpty && durMode == config.DurabilityProfileAuto && profile != treedb.ProfileCommandWALDurable && isCommandWALRequiredErr(err) {
+			if inPath == "-" {
+				if touched {
+					_ = clearDirContents(dstDir)
+				}
+				return fmt.Errorf("%w (hint: stdin cannot be rewound for auto durability-profile retry; pass --durability-profile command_wal_durable or use --in <file>)", err)
+			}
+			if touched {
+				if rmErr := clearDirContents(dstDir); rmErr != nil {
+					return fmt.Errorf("clear failed import contents in %q before retry: %w", dstDir, rmErr)
+				}
+			}
+			profile = treedb.ProfileCommandWALDurable
+			stats, verifiedSHA, touched, err = runOnce(dstDir, profile)
+		}
 		if err != nil {
+			if dstEmpty && touched {
+				_ = clearDirContents(dstDir)
+			}
 			return err
 		}
+		syncDirBestEffort(dstDir)
 	}
 
 	formats := make(map[string]string, len(stats.CollectionFormats))
