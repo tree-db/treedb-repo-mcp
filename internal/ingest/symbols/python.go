@@ -58,6 +58,8 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 	if gp == nil {
 		return nil, nil, nil
 	}
+	doneUse := beginTreeSitterUse()
+	defer doneUse()
 	lang, pool := gp.get()
 	if lang == nil || pool == nil {
 		return nil, nil, nil
