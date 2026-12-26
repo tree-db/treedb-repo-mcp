@@ -10,235 +10,33 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
-func TestParseReviewOutputV2_BackwardsCompatAndEvidence(t *testing.T) {
-	t.Run("v1 payload defaults finding_kind and epistemic", func(t *testing.T) {
-		raw := []byte(`{
-			"summary": "Found one nil dereference risk.",
-			"findings": [
-				{
-					"path": "internal/foo/bar.go",
-					"line": 42,
-					"end_line": 45,
-					"severity": "HIGH",
-					"category": "bug",
-					"title": "Possible nil pointer",
-					"body": "ctx may be nil on retry.",
-					"suggestion": "Guard ctx != nil."
-				}
-			]
-		}`)
-
-		report, err := ParseReviewOutputV2(raw)
-		if err != nil {
-			t.Fatalf("ParseReviewOutputV2 v1 error: %v", err)
+func TestGroundEvidenceRefs_StripsInvalidHopsAndClampsLines(t *testing.T) {
+	valid, notes := GroundEvidenceRefs([]EvidenceRef{
+		{Path: "internal/a.go", StartLine: 2, EndLine: 99, Layer: "api", Role: "clamped"},
+		{Path: "./internal/a.go", StartLine: 5, EndLine: 3, Role: "inverted_end"},
+		{Path: "../etc/passwd", StartLine: 1, Role: "traversal"},
+		{Path: "internal/a.go", StartLine: 0, Role: "zero_line"},
+		{Path: "internal/a.go", StartLine: 50, Role: "out_of_bounds"},
+		{Path: "internal/ghost.go", StartLine: 3, Role: "nonexistent"},
+	}, func(relPath string) (int, bool) {
+		if relPath == "internal/a.go" {
+			return 20, true
 		}
-		if report.SchemaVersion != 1 {
-			t.Fatalf("SchemaVersion = %d, want 1", report.SchemaVersion)
-		}
-		if report.Summary != "Found one nil dereference risk." {
-			t.Fatalf("Summary = %q", report.Summary)
-		}
-		if len(report.Findings) != 1 {
-			t.Fatalf("len(Findings) = %d, want 1", len(report.Findings))
-		}
-		f := report.Findings[0]
-		if f.Severity != config.AutoReviewSeverityHigh {
-			t.Fatalf("Severity = %q, want %q", f.Severity, config.AutoReviewSeverityHigh)
-		}
-		if f.FindingKind != FindingKindDefect {
-			t.Fatalf("FindingKind = %q, want %q", f.FindingKind, FindingKindDefect)
-		}
-		if f.Epistemic != EpistemicInferred {
-			t.Fatalf("Epistemic = %q, want %q", f.Epistemic, EpistemicInferred)
-		}
-		if f.BlastRadius != "" {
-			t.Fatalf("BlastRadius = %q, want empty", f.BlastRadius)
-		}
+		return 0, false
 	})
 
-	t.Run("v2 payload parses structured sections, evidence chain, and test_spec", func(t *testing.T) {
-		raw := []byte(`{
-			"schema_version": 2,
-			"summary": "Recovery loses buffered frames on power loss.",
-			"why_it_matters": "Committed writes can silently disappear after restart.",
-			"operational_recovery_impact": "Requires manual repair or replica rebuild after unclean shutdown.",
-			"claim_audit": [
-				{
-					"claim": "All committed writes survive crash recovery",
-					"status": "broken",
-					"detail": "WAL flush is skipped on fast-path commit.",
-					"evidence": [
-						{"path": "internal/wal/writer.go", "start_line": 120, "end_line": 135, "layer": "wal", "role": "root_cause"}
-					]
-				},
-				{
-					"claim": "Non-overlapping batches remain isolated",
-					"status": "supported",
-					"detail": "Verified lock scope covers batch map."
-				}
-			],
-			"pr_ci_blind_spots": [
-				"CI runs without crash-injection power-loss simulation."
-			],
-			"checked_boundaries": [
-				"Empty batch commit path returns nil cleanly.",
-				"Read-only snapshot iteration does not mutate state."
-			],
-			"findings": [
-				{
-					"path": "internal/wal/writer.go",
-					"line": 125,
-					"end_line": 130,
-					"severity": "critical",
-					"category": "durability",
-					"title": "Crash window before fsync",
-					"body": "ACK returns before durable sync.",
-					"finding_kind": "defect",
-					"epistemic": "verified_static",
-					"blast_radius": "database_wide",
-					"evidence": [
-						{"path": "internal/wal/writer.go", "start_line": 120, "end_line": 135, "layer": "wal", "role": "skip_fsync"},
-						{"path": "internal/db/commit.go", "start_line": 88, "end_line": 94, "layer": "db", "role": "early_ack"}
-					]
-				},
-				{
-					"path": "internal/wal/recovery.go",
-					"line": 55,
-					"severity": "high",
-					"title": "Missing truncated-tail recovery test",
-					"body": "No test injects a partial final frame.",
-					"finding_kind": "missing_test_predicted_fail",
-					"epistemic": "inferred",
-					"blast_radius": "subsystem",
-					"test_spec": {
-						"target_file": "internal/wal/recovery_test.go",
-						"test_name": "TestRecovery_TruncatedTailFrame",
-						"setup_fault": "Append 3 trailing garbage bytes to final WAL segment.",
-						"predicted_failure_mode": "Reopen returns io.ErrUnexpectedEOF instead of truncating cleanly.",
-						"assertion": "Reopen succeeds and preserves prior committed keys."
-					}
-				}
-			]
-		}`)
-
-		report, err := ParseReviewOutputV2(raw)
-		if err != nil {
-			t.Fatalf("ParseReviewOutputV2 v2 error: %v", err)
-		}
-		if report.SchemaVersion != 2 {
-			t.Fatalf("SchemaVersion = %d, want 2", report.SchemaVersion)
-		}
-		if report.WhyItMatters == "" || report.OperationalRecoveryImpact == "" {
-			t.Fatalf("expected why_it_matters and operational_recovery_impact populated")
-		}
-		if len(report.ClaimAudit) != 2 || report.ClaimAudit[0].Status != "broken" {
-			t.Fatalf("unexpected ClaimAudit: %+v", report.ClaimAudit)
-		}
-		if len(report.PRCIBlindSpots) != 1 || len(report.CheckedBoundaries) != 2 {
-			t.Fatalf("unexpected blind spots / checked boundaries: %+v / %+v", report.PRCIBlindSpots, report.CheckedBoundaries)
-		}
-		if len(report.Findings) != 2 {
-			t.Fatalf("len(Findings) = %d, want 2", len(report.Findings))
-		}
-		f0 := report.Findings[0]
-		if f0.FindingKind != FindingKindDefect || f0.Epistemic != EpistemicVerifiedStatic || f0.BlastRadius != BlastRadiusDatabaseWide {
-			t.Fatalf("unexpected f0 taxonomy: %+v", f0)
-		}
-		if len(f0.Evidence) != 2 || f0.Evidence[1].Path != "internal/db/commit.go" || f0.Evidence[1].Role != "early_ack" {
-			t.Fatalf("unexpected f0 evidence: %+v", f0.Evidence)
-		}
-		f1 := report.Findings[1]
-		if f1.FindingKind != FindingKindMissingTestPredictedFail || f1.BlastRadius != BlastRadiusSubsystem {
-			t.Fatalf("unexpected f1 taxonomy: %+v", f1)
-		}
-		if f1.TestSpec == nil || f1.TestSpec.TargetFile != "internal/wal/recovery_test.go" || f1.TestSpec.TestName != "TestRecovery_TruncatedTailFrame" {
-			t.Fatalf("unexpected f1 test_spec: %+v", f1.TestSpec)
-		}
-	})
-
-	t.Run("citation grounding strips invalid evidence hops with diagnostic notes", func(t *testing.T) {
-		report := ReviewReportV2{
-			SchemaVersion: 2,
-			Summary:       "Check evidence grounding.",
-			ClaimAudit: []ClaimAuditItem{
-				{
-					Claim:  "Caller validates bounds",
-					Status: "broken",
-					Evidence: []EvidenceRef{
-						{Path: "internal/a.go", StartLine: 10, EndLine: 25, Role: "valid_clamped"},
-						{Path: "internal/missing.go", StartLine: 1, Role: "missing_file"},
-					},
-				},
-			},
-			Findings: []ReviewFinding{
-				{
-					Path:        "internal/a.go",
-					Line:        5,
-					Severity:    "high",
-					Title:       "Bad hop test",
-					Body:        "Verify invalid hops are stripped.",
-					FindingKind: FindingKindDefect,
-					Epistemic:   EpistemicVerifiedStatic,
-					Evidence: []EvidenceRef{
-						{Path: "internal/a.go", StartLine: 2, EndLine: 99, Layer: "api", Role: "clamped"},
-						{Path: "../etc/passwd", StartLine: 1, Role: "traversal"},
-						{Path: "internal/a.go", StartLine: 0, Role: "zero_line"},
-						{Path: "internal/a.go", StartLine: 50, Role: "out_of_bounds"},
-						{Path: "internal/ghost.go", StartLine: 3, Role: "nonexistent"},
-					},
-				},
-			},
-		}
-
-		notes := GroundReportEvidence(&report, func(relPath string) (int, bool) {
-			if relPath == "internal/a.go" {
-				return 20, true
-			}
-			return 0, false
-		})
-
-		if len(report.Findings[0].Evidence) != 1 {
-			t.Fatalf("expected 1 valid finding evidence hop, got %d: %+v", len(report.Findings[0].Evidence), report.Findings[0].Evidence)
-		}
-		ev := report.Findings[0].Evidence[0]
-		if ev.Path != "internal/a.go" || ev.StartLine != 2 || ev.EndLine != 20 {
-			t.Fatalf("expected clamped valid hop (2..20), got %+v", ev)
-		}
-		if len(report.ClaimAudit[0].Evidence) != 1 || report.ClaimAudit[0].Evidence[0].EndLine != 20 {
-			t.Fatalf("expected 1 clamped claim evidence hop, got %+v", report.ClaimAudit[0].Evidence)
-		}
-		if len(notes) != 5 {
-			t.Fatalf("expected 5 diagnostic notes (4 finding + 1 claim), got %d: %+v", len(notes), notes)
-		}
-		if len(report.DiagnosticNotes) != 5 {
-			t.Fatalf("expected report.DiagnosticNotes to record 5 notes, got %d", len(report.DiagnosticNotes))
-		}
-	})
-
-	t.Run("grounding from line counts map helper", func(t *testing.T) {
-		valid, notes := GroundEvidenceRefsFromLineCounts([]EvidenceRef{
-			{Path: "./internal/b.go", StartLine: 5, EndLine: 3},
-			{Path: "internal/b.go", StartLine: 11},
-		}, map[string]int{"internal/b.go": 10})
-		if len(valid) != 1 || valid[0].Path != "internal/b.go" || valid[0].StartLine != 5 || valid[0].EndLine != 5 {
-			t.Fatalf("unexpected valid hops: %+v", valid)
-		}
-		if len(notes) != 1 {
-			t.Fatalf("expected 1 note, got %+v", notes)
-		}
-	})
-
-	t.Run("invalid json and missing required fields fail", func(t *testing.T) {
-		if _, err := ParseReviewOutputV2([]byte(`not json`)); err == nil {
-			t.Fatal("expected error for invalid JSON")
-		}
-		if _, err := ParseReviewOutputV2([]byte(`{"summary":"only summary"}`)); err == nil {
-			t.Fatal("expected error when findings array missing")
-		}
-		if _, err := ParseReviewOutputV2([]byte(`{"findings":[]}`)); err == nil {
-			t.Fatal("expected error when summary missing")
-		}
-	})
+	if len(valid) != 2 {
+		t.Fatalf("expected 2 valid evidence hops, got %d: %+v", len(valid), valid)
+	}
+	if valid[0].Path != "internal/a.go" || valid[0].StartLine != 2 || valid[0].EndLine != 20 {
+		t.Fatalf("expected clamped valid hop (2..20), got %+v", valid[0])
+	}
+	if valid[1].Path != "internal/a.go" || valid[1].StartLine != 5 || valid[1].EndLine != 5 {
+		t.Fatalf("expected inverted end clamped to start (5..5), got %+v", valid[1])
+	}
+	if len(notes) != 4 {
+		t.Fatalf("expected 4 diagnostic notes, got %d: %+v", len(notes), notes)
+	}
 }
 
 func TestStore_ReviewFindingV2RoundTrip(t *testing.T) {

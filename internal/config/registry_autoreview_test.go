@@ -437,7 +437,7 @@ static_analysis_timeout = "45s"
 	}
 }
 
-func TestAutoReviewConfig_PerPassOverrides(t *testing.T) {
+func TestAutoReviewConfig_PipelineModeSingleOnly(t *testing.T) {
 	var def AutoReviewConfig
 	if def.EffectivePipelineMode() != AutoReviewPipelineSingle {
 		t.Fatalf("EffectivePipelineMode() default = %q, want %q", def.EffectivePipelineMode(), AutoReviewPipelineSingle)
@@ -449,46 +449,22 @@ func TestAutoReviewConfig_PerPassOverrides(t *testing.T) {
 		t.Fatalf("Validate(default) unexpected error: %v", err)
 	}
 
-	// Fallback to top-level Runner/RunnerModel when pass overrides are unset.
-	base := AutoReviewConfig{
-		Runner:      "codex-alpha",
-		RunnerModel: "gpt-6.3-astra",
-	}
-	for _, pass := range []int{1, 2, 99} {
-		got := base.EffectivePassConfig(pass)
-		want := PassConfig{Runner: "codex-alpha", Model: "gpt-6.3-astra"}
-		if got != want {
-			t.Fatalf("EffectivePassConfig(%d) = %+v, want %+v", pass, got, want)
-		}
+	if !(&AutoReviewConfig{PipelineMode: AutoReviewPipelineSingle}).Configured() {
+		t.Fatal("Configured() = false for pipeline_mode=single, want true")
 	}
 
-	// Configured() detects pipeline_mode and any per-pass field.
-	for name, cfg := range map[string]AutoReviewConfig{
-		"pipeline_mode": {PipelineMode: "multipass"},
-		"pass1_runner":  {Pass1Runner: "claude"},
-		"pass1_model":   {Pass1Model: "claude-opus-4-6"},
-		"pass1_effort":  {Pass1Effort: "low"},
-		"pass2_runner":  {Pass2Runner: "codex"},
-		"pass2_model":   {Pass2Model: "gpt-6.3-astra"},
-		"pass2_effort":  {Pass2Effort: "xhigh"},
-	} {
-		if !cfg.Configured() {
-			t.Fatalf("Configured() = false for %s, want true", name)
-		}
-	}
-
-	// TOML and JSON round-trip with mixed overrides and fallbacks.
+	// Explicit pipeline_mode = "single" remains accepted for config compatibility
+	// and round-trips through TOML and JSON.
 	tomlSrc := `
 [auto_review]
 enabled = true
 allowlist = ["github.com/tree-db/*"]
-pipeline_mode = "multipass"
-runner = "codex-alpha"
-runner_model = "gpt-6.3-astra"
-pass1_runner = "claude"
-pass1_model = "claude-sonnet-4-6"
-pass1_effort = "medium"
-pass2_effort = "xhigh"
+pipeline_mode = "single"
+runner = "pi"
+runner_provider = "openai-codex"
+runner_model = "gpt-6.2-sol"
+runner_effort = "medium"
+max_followup_rounds = 2
 `
 	reg, err := ParseRegistryTOML(tomlSrc)
 	if err != nil {
@@ -501,14 +477,8 @@ pass2_effort = "xhigh"
 	if err := ar.Validate(); err != nil {
 		t.Fatalf("Validate() unexpected error: %v", err)
 	}
-	if ar.EffectivePipelineMode() != AutoReviewPipelineMultipass {
-		t.Fatalf("EffectivePipelineMode() = %q, want %q", ar.EffectivePipelineMode(), AutoReviewPipelineMultipass)
-	}
-	if got, want := ar.EffectivePassConfig(1), (PassConfig{Runner: "claude", Model: "claude-sonnet-4-6", Effort: "medium"}); got != want {
-		t.Fatalf("EffectivePassConfig(1) = %+v, want %+v", got, want)
-	}
-	if got, want := ar.EffectivePassConfig(2), (PassConfig{Runner: "codex-alpha", Model: "gpt-6.3-astra", Effort: "xhigh"}); got != want {
-		t.Fatalf("EffectivePassConfig(2) = %+v, want %+v", got, want)
+	if ar.EffectivePipelineMode() != AutoReviewPipelineSingle {
+		t.Fatalf("EffectivePipelineMode() = %q, want %q", ar.EffectivePipelineMode(), AutoReviewPipelineSingle)
 	}
 
 	formatted := FormatRegistryTOML(reg)
@@ -532,23 +502,22 @@ pass2_effort = "xhigh"
 		t.Fatalf("JSON round-trip mismatch:\n got: %#v\nwant: %#v", loadedJSON.AutoReview, ar)
 	}
 
-	// Validation fails closed on invalid pipeline_mode, pass runners, and efforts.
-	invalidCases := []struct {
-		name string
-		cfg  AutoReviewConfig
-	}{
-		{name: "invalid pipeline_mode", cfg: AutoReviewConfig{PipelineMode: "swarm"}},
-		{name: "invalid pass1_runner", cfg: AutoReviewConfig{Pass1Runner: "bogus"}},
-		{name: "pass2_runner command without runner_bin", cfg: AutoReviewConfig{Pass2Runner: "command"}},
-		{name: "invalid pass1_effort", cfg: AutoReviewConfig{Pass1Effort: "turbo"}},
-		{name: "invalid pass2_effort", cfg: AutoReviewConfig{Pass2Effort: "extreme"}},
+	// Validation fails closed on retired multipass and unknown pipeline_mode values.
+	for _, badMode := range []string{"multipass", "swarm"} {
+		if err := (&AutoReviewConfig{PipelineMode: badMode}).Validate(); err == nil {
+			t.Fatalf("Validate(pipeline_mode=%q) succeeded, want error", badMode)
+		}
 	}
-	for _, tc := range invalidCases {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := tc.cfg.Validate(); err == nil {
-				t.Fatalf("Validate(%+v) succeeded, want error", tc.cfg)
-			}
-		})
+
+	// Retired per-pass TOML/JSON keys fail closed as unknown keys.
+	for _, key := range []string{"pass1_model", "pass1_effort", "pass2_model", "pass2_effort"} {
+		if _, err := ParseRegistryTOML("[auto_review]\n" + key + " = \"x\"\n"); err == nil {
+			t.Fatalf("expected ParseRegistryTOML to reject retired key %q", key)
+		}
+		var out RegistryConfig
+		if err := decodeRegistryConfigJSON([]byte(`{"auto_review":{"`+key+`":"x"}}`), &out); err == nil {
+			t.Fatalf("expected decodeRegistryConfigJSON to reject retired key %q", key)
+		}
 	}
 }
 
@@ -600,9 +569,6 @@ max_followup_rounds = 2
 	}
 	if err := (&AutoReviewConfig{Runner: AutoReviewRunnerPi, MaxFollowupRounds: -1}).Validate(); err == nil {
 		t.Fatal("expected error for negative max_followup_rounds")
-	}
-	if err := (&AutoReviewConfig{Runner: AutoReviewRunnerPi, PipelineMode: AutoReviewPipelineMultipass, MaxFollowupRounds: 1}).Validate(); err == nil {
-		t.Fatal("expected error for max_followup_rounds with pipeline_mode=multipass")
 	}
 	if !(&AutoReviewConfig{RunnerProvider: "openrouter"}).Configured() {
 		t.Fatal("expected Configured() = true when runner_provider is set")

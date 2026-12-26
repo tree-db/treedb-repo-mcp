@@ -1,6 +1,6 @@
 # Automated PR Code Review (`review_context` & `[auto_review]`)
 
-`treedb-repo-mcp` includes a self-hosted, model-agnostic PR code-review engine that runs locally in your IDE (`--profile=review`) or autonomously across a GitHub organization (`[auto_review]`). It combines a commit-exact, sub-second structural context-assembly workflow (`review_context` plus a batched `get_file_context` caller-source fetch when caller spans are present: `52.0–253.1 ms` p50 across `treedb-repo-mcp`, `grafana/grafana`, and `sentry`) with single-pass `pi` follow-up rounds, an optional 2-pass review pipeline, and `[STALE CODE]`-checked invariant memory.
+`treedb-repo-mcp` includes a self-hosted, model-agnostic PR code-review engine that runs locally in your IDE (`--profile=review`) or autonomously across a GitHub organization (`[auto_review]`). It combines a commit-exact, sub-second structural context-assembly workflow (`review_context` plus a batched `get_file_context` caller-source fetch when caller spans are present: `52.0–253.1 ms` p50 across `treedb-repo-mcp`, `grafana/grafana`, and `sentry`) with a single canonical review pipeline (`single` + `pi` follow-up rounds `confirm` → `cross_file` + Turn-0 `<treedb-review-dossier>`) and `[STALE CODE]`-checked invariant memory.
 
 For measured benchmarks, billed-USD prefix-cache forensics, and honest negative results across iterations, see **[`benchmarks/code-review/RESULTS.md`](../benchmarks/code-review/RESULTS.md)**. For the website overview, see **[`treedb.ai/code-review`](https://treedb.ai/code-review)**.
 
@@ -8,10 +8,10 @@ For measured benchmarks, billed-USD prefix-cache forensics, and honest negative 
 
 ## Design Principles
 
-1. **Zero test execution (CI-complementary):** TreeDB code review **never executes tests** and **never blocks on CI**. It runs fast, read-only, and simultaneously with CI—complementing CI by auditing cross-file invariants, PR claims, and error paths, and predicting exact missing tests (`MISSING_TEST_PREDICTED_FAIL` / `MISSING_BOUNDARY_TEST`) that CI would otherwise miss.
+1. **Zero test execution (CI-complementary):** TreeDB code review **never executes tests** and **never blocks on CI**. It runs fast, read-only, and simultaneously with CI—complementing CI by auditing cross-file invariants, untouched callers, error/concurrency paths, and edge cases without waiting on test runners.
 2. **Commit-exact, zero-reindex context (`drift: false`):** Instead of re-indexing a repository per PR push, TreeDB overlays `git diff-tree` and `git cat-file` blobs in memory against the indexed base commit, failing closed if the requested `base_ref`/`ref` pair cannot be verified.
 3. **Model- and harness-agnostic:** The same local MCP server powers interactive reviews in Claude Code, Codex, Cursor, Gemini, OpenCode, Pi, and Antigravity, as well as autonomous daemon reviews across **8 CLI harnesses** (`pi`, `codex-alpha`, `codex`, `claude`, `gemini`, `opencode`, `agy`, and custom `command`).
-4. **Go-first deep static analysis, multi-language extensible:** Core AST symbol/callee overlays (`go/parser` + `gotreesitter`) and multi-pass LLM review work across Go, Rust, Python, TypeScript, JavaScript, Java, C, and C++. Deep compile/vet/type-resolution and escape/lifecycle analyzers are Go-first behind a pluggable `StaticAnalyzer` interface (`internal/autoreview/static_analyzer.go`), with explicit Developer Preview capability notices on non-Go PRs (`internal/autoreview/lang_capabilities.go`).
+4. **Go-first deep static analysis, multi-language extensible:** Core AST symbol/callee overlays (`go/parser` + `gotreesitter`) and single-pass LLM review work across Go, Rust, Python, TypeScript, JavaScript, Java, C, and C++. Deep compile/vet/type-resolution and escape/lifecycle analyzers are Go-first behind a pluggable `StaticAnalyzer` interface (`internal/autoreview/static_analyzer.go`), with explicit Developer Preview capability notices on non-Go PRs (`internal/autoreview/lang_capabilities.go`).
 5. **Prefix-cache and turn-count discipline:** Empirical billed-USD forensics (`#556` / `#560`) showed that turn count × growing append-only prompt prefix dominates real LLM review cost. TreeDB therefore bounds review views to `<= 16 KiB` pages, pre-gathers a Turn-0 `<treedb-review-dossier>` for `pi`, and preserves prompt-prefix stability rather than rewriting prior tool turns.
 
 ---
@@ -44,10 +44,10 @@ GitHub PR (Webhook / Org Discovery) or IDE MCP Client (--profile=review)
                          │
                          ▼
 ┌──────────────────────────────────────────────────────────────────────┐
-│ 3. Review Pipeline  (single-pass or Gen-2 2-pass multipass)          │
+│ 3. Canonical Single-Pass Review Pipeline (`single` + `pi`)           │
 │  • Turn-0 <treedb-review-dossier> pre-gather (pi harness, #724)      │
-│  • Pass 1 — Decompose: 3–6 Change Layers + PR Claim Ledger (#543)    │
-│  • Pass 2 — Audit: Failure-mode & conceptual test audit (Schema v2)  │
+│  • Single warm-cached session with bounded follow-up rounds          │
+│    (`max_followup_rounds = 2`: `confirm` → `cross_file`)             │
 └──────────────────────────────────────────────────────────────────────┘
                          │
                          ▼
@@ -81,13 +81,15 @@ Use `--profile=review` (or HTTP `?profile=review` / `X-TreeDB-Profile: review`) 
 
 ---
 
-## Gen-2 Multi-Pass Pipeline (`internal/autoreview/`)
+## Canonical Single-Pass Review Pipeline (`internal/autoreview/`)
 
-Set `pipeline_mode = "multipass"` under `[auto_review]` (default `"single"`) to enable the 2-pass architectural and conceptual-testing pipeline (`#542`–`#543`, `#551`) with per-pass `(runner, model, effort)` routing so faster/cheaper models can decompose while stronger models audit:
+`[auto_review]` runs one canonical single-pass review architecture (`pipeline_mode = "single"`, the default and only supported mode):
 
-- **Pass 1 — Decompose & Claim Ledger (`pipeline.go`):** Groups the PR into 3–6 semantic Change Layers and extracts verifiable claims from the PR title/body against `<untrusted_pr_content>` boundaries.
-- **Pass 2 — Failure-Mode & Conceptual Test Audit (`pipeline.go`, `schema_v2.go`):** Audits cross-file invariants, state-machine/concurrency/failure-containment defects, and PR test gaps. Emits Schema v2 findings with multi-file evidence chains, `epistemic` grounding, `blast_radius`, and explicit missing-test classifications (`MISSING_TEST_PREDICTED_FAIL`, `MISSING_BOUNDARY_TEST`).
-- **Architecture Diff & Agent Remediation Packets (`mermaid_diff.go`, `remediation_packet.go`):** Optionally attaches a collapsible Before/After Mermaid package-boundary diff to the PR summary and dispatches a structured remediation packet to active coding agents via `agent_message`.
+- **Turn-0 `<treedb-review-dossier>` (`pi_dossier.go`):** Before the first LLM turn, the `pi` harness deterministically pre-gathers bounded `review_context` (`outline`, `evidence`, `hunks`) and caller spans at `head_sha` at zero LLM token cost, so the reviewer starts with verified cross-file structure immediately.
+- **Warm-Cached Follow-Up Rounds (`pi_harness.go`, `delta.go`):** With `max_followup_rounds = 2`, the `pi` session executes bounded follow-up rounds (`confirm` → `cross_file`) inside the same warm prompt-cache session—re-verifying candidate defects and auditing untouched cross-file callers while maintaining high prefix-cache hit rates.
+- **Architecture Diff & Agent Remediation Packets (`mermaid_diff.go`, `remediation_packet.go`):** Optionally attaches a collapsible Before/After Mermaid package-boundary diff to the PR summary and dispatches a structured remediation packet (enriched with matched touched invariants) to active coding agents via `agent_message`.
+
+> **Retired experimental mode (`#954` / `#955`):** The earlier multi-pass orchestrator (`pipeline_mode = "multipass"` / `MultiPassRunner`) was retired after empirical head-to-head evaluation (`#954`) showed that single-pass `pi` follow-up rounds with the Turn-0 dossier delivered higher verified defect recall, lower wall time, and zero clean-PR false positives. Setting `pipeline_mode = "multipass"` or legacy `pass1_*` / `pass2_*` keys now fails closed at config validation time.
 
 ---
 
@@ -152,15 +154,16 @@ allowlist = ["github.com/<your-org>/*"]
 poll_interval = "15m" # recurring discovery poll interval (webhooks trigger immediately between polls)
 webhook_secret_env = "TREEDB_GITHUB_WEBHOOK_SECRET"
 max_concurrency = 2
+timeout = "12m"
 runner = "pi" # pi | codex-alpha | codex | claude | gemini | opencode | agy | command
 runner_provider = "openai-codex"
 runner_model = "gpt-6.2-sol"
 runner_effort = "medium"
+max_followup_rounds = 2
 mcp_profile = "review"
 org_discovery = true
 
-# Optional Gen-2 multi-pass pipeline & Go static analyzers:
-# pipeline_mode = "multipass"
+# Optional Go static analyzers (zero test execution):
 # static_analysis_enabled = true
 ```
 
