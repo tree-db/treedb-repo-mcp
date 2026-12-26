@@ -1032,6 +1032,16 @@ func TestMemoryRecall_ReadOnlyAndFailureCooldownContract(t *testing.T) {
 		postFailArmed.Store(true)
 		recallPaused := make(chan struct{})
 		releaseRecall := make(chan struct{})
+		var releaseRecallOnce sync.Once
+		closeReleaseRecall := func() {
+			releaseRecallOnce.Do(func() {
+				close(releaseRecall)
+			})
+		}
+		defer func() {
+			closeReleaseRecall()
+			svc.SetVectorPostFailedSearchHookForTest(nil)
+		}()
 		svc.SetVectorPostFailedSearchHookForTest(func(_ context.Context) {
 			if postFailArmed.CompareAndSwap(true, false) {
 				close(recallPaused)
@@ -1052,16 +1062,26 @@ func TestMemoryRecall_ReadOnlyAndFailureCooldownContract(t *testing.T) {
 			}
 			recallResCh <- rErr
 		}()
-		<-recallPaused
+		select {
+		case <-recallPaused:
+		case rErr := <-recallResCh:
+			t.Fatalf("Recall returned before invoking post-failed-search hook: %v", rErr)
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for Recall to reach post-failed-search hook")
+		}
 
 		if _, err := st.Maintain(ctx, true, false); err != nil {
-			close(releaseRecall)
 			t.Fatalf("scheduled Maintain: %v", err)
 		}
 		rebuildsBefore := st.RecallVectorRebuildCount()
-		close(releaseRecall)
-		if rErr := <-recallResCh; rErr != nil {
-			t.Fatalf("Recall after scheduled Maintain failed: %v", rErr)
+		closeReleaseRecall()
+		select {
+		case rErr := <-recallResCh:
+			if rErr != nil {
+				t.Fatalf("Recall after scheduled Maintain failed: %v", rErr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for Recall after scheduled Maintain")
 		}
 		svc.SetVectorPostFailedSearchHookForTest(nil)
 		if got := st.RecallVectorRebuildCount(); got != rebuildsBefore {
@@ -1069,11 +1089,24 @@ func TestMemoryRecall_ReadOnlyAndFailureCooldownContract(t *testing.T) {
 		}
 
 		// 3. In-flight deduplicated rebuild holding maintainMu must NOT block an
-		// expiring Recall context OR an expiring Store.Maintain / MaintainColumnHygieneIfNeeded
-		// context past their deadlines, and finishes repairing cleanly in the background.
+		// expiring Recall context, Store.Maintain, or RebuildVectorIndexesContext
+		// past their deadlines, and finishes repairing cleanly in the background.
+		// Start a background-context leader Recall and wait for inRebuild before
+		// issuing the short-deadline follower so slow CI runners can never expire
+		// before flight creation.
 		isolateAndCorruptVectorIndexAssets(t, ctx, st)
 		inRebuild := make(chan struct{})
 		releaseRebuild := make(chan struct{})
+		var releaseRebuildOnce sync.Once
+		closeReleaseRebuild := func() {
+			releaseRebuildOnce.Do(func() {
+				close(releaseRebuild)
+			})
+		}
+		defer func() {
+			closeReleaseRebuild()
+			st.SetRecallVectorRepairInRebuildHookForTest(nil)
+		}()
 		var rebuildHookArmed atomic.Bool
 		rebuildHookArmed.Store(true)
 		st.SetRecallVectorRepairInRebuildHookForTest(func(_ context.Context) {
@@ -1082,35 +1115,79 @@ func TestMemoryRecall_ReadOnlyAndFailureCooldownContract(t *testing.T) {
 				<-releaseRebuild
 			}
 		})
-		defer st.SetRecallVectorRepairInRebuildHookForTest(nil)
 
-		shortRecallCtx, cancelShortRecall := context.WithTimeout(ctx, 35*time.Millisecond)
-		defer cancelShortRecall()
-		_, shortErr := svc.Recall(shortRecallCtx, memory.RecallOptions{
-			Query:     "Async deduplicated repair and scheduled maintain recheck",
-			Namespace: "global",
-			Mode:      "vector",
-			TopK:      5,
-		})
-		<-inRebuild
-		if !errors.Is(shortErr, context.DeadlineExceeded) && !errors.Is(shortErr, context.Canceled) {
-			close(releaseRebuild)
-			t.Fatalf("expected Recall deadline to return immediately during in-flight rebuild, got %v", shortErr)
+		leaderErrCh := make(chan error, 1)
+		go func() {
+			res, lErr := svc.Recall(ctx, memory.RecallOptions{
+				Query:     "Async deduplicated repair and scheduled maintain recheck",
+				Namespace: "global",
+				Mode:      "vector",
+				TopK:      5,
+			})
+			if lErr == nil && (res.Mode != "vector" || len(res.Memories) == 0 || res.Memories[0].ID != m1.ID) {
+				lErr = fmt.Errorf("unexpected leader Recall result mode=%q memories=%+v", res.Mode, res.Memories)
+			}
+			leaderErrCh <- lErr
+		}()
+		select {
+		case <-inRebuild:
+		case lErr := <-leaderErrCh:
+			t.Fatalf("leader Recall returned before entering in-rebuild hook: %v", lErr)
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for leader Recall to enter in-rebuild hook")
 		}
 
-		// Fleet sweep callers (Store.Maintain & Store.MaintainColumnHygieneIfNeeded)
-		// must also honor their deadline while Recall repair holds maintainMu.
+		// Joining Recall (even via a second Service sharing the same Store!) must
+		// unblock immediately when its short deadline expires while the leader is
+		// still blocked inside inRebuild.
+		svc2 := memory.NewService(st)
+		shortRecallCtx, cancelShortRecall := context.WithTimeout(ctx, 25*time.Millisecond)
+		defer cancelShortRecall()
+		shortDone := make(chan error, 1)
+		go func() {
+			_, sErr := svc2.Recall(shortRecallCtx, memory.RecallOptions{
+				Query:     "Async deduplicated repair and scheduled maintain recheck",
+				Namespace: "global",
+				Mode:      "vector",
+				TopK:      5,
+			})
+			shortDone <- sErr
+		}()
+		select {
+		case shortErr := <-shortDone:
+			if !errors.Is(shortErr, context.DeadlineExceeded) && !errors.Is(shortErr, context.Canceled) {
+				t.Fatalf("expected joining Recall deadline to return context error during in-flight rebuild, got %v", shortErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("joining Recall blocked past its deadline while rebuild hook was held")
+		}
+
+		// Fleet sweep and explicit vector rebuild callers (Store.Maintain &
+		// Store.RebuildVectorIndexesContext) must also honor their deadline while
+		// Recall repair holds maintainMu.
 		sweepCtx, cancelSweep := context.WithTimeout(ctx, 25*time.Millisecond)
 		defer cancelSweep()
 		if _, mErr := st.Maintain(sweepCtx, false, false); !errors.Is(mErr, context.DeadlineExceeded) {
-			close(releaseRebuild)
 			t.Fatalf("expected Store.Maintain to honor sweep deadline while maintainMu held, got %v", mErr)
 		}
+		rebuildCtx, cancelRebuild := context.WithTimeout(ctx, 25*time.Millisecond)
+		defer cancelRebuild()
+		if rbErr := st.RebuildVectorIndexesContext(rebuildCtx, st.AgentMemories); !errors.Is(rbErr, context.DeadlineExceeded) {
+			t.Fatalf("expected Store.RebuildVectorIndexesContext to honor deadline while maintainMu held, got %v", rbErr)
+		}
 
-		// Let the deduplicated background repair complete; joining Recall must
-		// succeed with only 1 total rebuild.
-		close(releaseRebuild)
-		finalRes, err := svc.Recall(ctx, memory.RecallOptions{
+		// Let the deduplicated background repair complete; both leader and
+		// subsequent callers across Services must succeed with 1 total rebuild.
+		closeReleaseRebuild()
+		select {
+		case lErr := <-leaderErrCh:
+			if lErr != nil {
+				t.Fatalf("leader Recall failed after releasing rebuild hook: %v", lErr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for leader Recall to finish")
+		}
+		finalRes, err := svc2.Recall(ctx, memory.RecallOptions{
 			Query:     "Async deduplicated repair and scheduled maintain recheck",
 			Namespace: "global",
 			Mode:      "vector",
@@ -1124,6 +1201,9 @@ func TestMemoryRecall_ReadOnlyAndFailureCooldownContract(t *testing.T) {
 		}
 		if got := st.RecallVectorRebuildCount() - rebuildsBefore; got != 1 {
 			t.Fatalf("expected exactly 1 deduplicated Recall vector rebuild, got %d", got)
+		}
+		if svc2.VectorHealEpoch() != svc.VectorHealEpoch() {
+			t.Fatalf("expected shared Store VectorHealEpoch across services (%d vs %d)", svc2.VectorHealEpoch(), svc.VectorHealEpoch())
 		}
 	})
 }
