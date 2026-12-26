@@ -20,6 +20,8 @@ const (
 	pythonEdgesVersion   = "v6-py"
 	jstsSymbolsVersion   = "v2-jsts"
 	jstsEdgesVersion     = "v6-jsts"
+	rustSymbolsVersion   = "v2-rs"
+	rustEdgesVersion     = "v6-rs"
 )
 
 // SymbolsVersionForLang returns the symbol extractor version for (lang, path),
@@ -31,6 +33,8 @@ func SymbolsVersionForLang(lang, path string) string {
 		return pythonSymbolsVersion
 	case "typescript", "javascript", "vue":
 		return jstsSymbolsVersion
+	case "rust":
+		return rustSymbolsVersion
 	default:
 		return SymbolsVersion
 	}
@@ -43,6 +47,8 @@ func EdgesVersionForLang(lang, path string) string {
 		return pythonEdgesVersion
 	case "typescript", "javascript", "vue":
 		return jstsEdgesVersion
+	case "rust":
+		return rustEdgesVersion
 	default:
 		return EdgesVersion
 	}
@@ -121,7 +127,9 @@ func ExtractWithEdges(lang, path string, src []byte) ([]Symbol, []Edge, error) {
 		syms, edges, err = extractPythonWithEdges(path, src)
 	case "typescript", "javascript":
 		syms, edges, err = extractJSTSWithEdges(norm, path, src)
-	case "c", "cpp", "rust", "java":
+	case "rust":
+		syms, edges, err = extractRustWithEdges(path, src)
+	case "c", "cpp", "java":
 		syms, edges, err = extractTreeSitterWithEdges(norm, path, src)
 	case "vue":
 		syms, edges, err = extractVueWithEdges(path, src)

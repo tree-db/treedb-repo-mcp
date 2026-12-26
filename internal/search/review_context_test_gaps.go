@@ -619,6 +619,8 @@ func matchesTextErrCheck(low string) bool {
 		strings.Contains(low, "err != null") ||
 		strings.Contains(low, "err !== null") ||
 		strings.Contains(low, "err is not none") ||
+		strings.Contains(low, "is_err()") ||
+		strings.Contains(low, "if let err(") ||
 		hasTokenWord(low, "catch") ||
 		hasTokenWord(low, "except")
 }
