@@ -1,7 +1,6 @@
 package memory
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -11,6 +10,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -223,18 +223,412 @@ type accessStat struct {
 }
 
 const (
-	maxDriftCacheEntries = 256
-	unreachableDriftTTL  = 60 * time.Second
+	maxDriftCacheEntries     = 256
+	maxDriftCacheBytes       = 512 << 10 // 512 KiB per service/repo scope
+	maxDriftCacheEntryBytes  = 256 << 10 // 256 KiB max single cached entry
+	maxGlobalDriftCacheBytes = 8 << 20   // 8 MiB mandatory process-wide cap
+	unreachableDriftTTL      = 60 * time.Second
+
+	// driftCacheNodeOverheadBytes accounts for driftCacheNode fields, intrusive
+	// global/scope LRU pointers, map entry bucket overhead, and slice header on
+	// 64-bit platforms.
+	driftCacheNodeOverheadBytes = 256
+	driftStringHeaderBytes      = 16
 )
 
+// DriftCacheStats reports bounded commit-drift LRU cache usage and limits.
+type DriftCacheStats struct {
+	Entries         int   `json:"entries"`
+	Scopes          int   `json:"scopes"`
+	Bytes           int64 `json:"bytes"`
+	MaxGlobalBytes  int64 `json:"max_global_bytes"`
+	MaxScopeBytes   int64 `json:"max_scope_bytes"`
+	MaxEntryBytes   int64 `json:"max_entry_bytes"`
+	MaxScopeEntries int   `json:"max_scope_entries"`
+	Hits            int64 `json:"hits"`
+	Misses          int64 `json:"misses"`
+	Evictions       int64 `json:"evictions"`
+	OversizedSkips  int64 `json:"oversized_skips"`
+}
+
+// DriftPathSet is a compact, immutable, sorted, deduplicated set of changed
+// repo-relative slash paths backed by a single contiguous string arena.
+type DriftPathSet struct {
+	paths []string
+}
+
+// NewDriftPathSet constructs a compact DriftPathSet without mutating paths.
+func NewDriftPathSet(paths []string) DriftPathSet {
+	if len(paths) == 0 {
+		return DriftPathSet{}
+	}
+	return DriftPathSet{paths: compactSortedDriftPathsInPlace(slices.Clone(paths))}
+}
+
+// Len returns the number of unique paths in the set.
+func (d DriftPathSet) Len() int { return len(d.paths) }
+
+// Contains reports whether path is present in the set via binary search.
+func (d DriftPathSet) Contains(path string) bool {
+	if len(d.paths) == 0 {
+		return false
+	}
+	_, ok := slices.BinarySearch(d.paths, path)
+	return ok
+}
+
+func (d DriftPathSet) approxBytes() int64 {
+	if len(d.paths) == 0 {
+		return 0
+	}
+	size := int64(len(d.paths)) * driftStringHeaderBytes
+	for _, p := range d.paths {
+		size += int64(len(p))
+	}
+	return size
+}
+
+func compactSortedDriftPathsInPlace(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	slices.Sort(paths)
+	paths = slices.Compact(paths)
+	totalBytes := 0
+	for _, p := range paths {
+		totalBytes += len(p)
+	}
+	var arena strings.Builder
+	arena.Grow(totalBytes)
+	for _, p := range paths {
+		arena.WriteString(p)
+	}
+	buf := arena.String()
+	packed := make([]string, len(paths))
+	off := 0
+	for i, p := range paths {
+		next := off + len(p)
+		packed[i] = buf[off:next]
+		off = next
+	}
+	return packed
+}
+
+type driftScopeKey struct {
+	repoDir string
+	subdir  string
+}
+
 type driftCacheKey struct {
+	repoDir string
+	subdir  string
 	fromSHA string
 	toSHA   string
 }
 
-type driftCacheEntry struct {
-	check     commitDriftCheck
-	expiresAt time.Time // zero means never expires (reachable commit pairs are immutable)
+type driftCacheNode struct {
+	key        driftCacheKey
+	scope      *driftCacheScope
+	globalPrev *driftCacheNode
+	globalNext *driftCacheNode
+	scopePrev  *driftCacheNode
+	scopeNext  *driftCacheNode
+	check      commitDriftCheck
+	expiresAt  time.Time // zero means never expires (reachable commit pairs are immutable)
+	bytes      int64
+}
+
+type driftCacheScope struct {
+	key   driftScopeKey
+	head  *driftCacheNode // most recently used in this scope
+	tail  *driftCacheNode // least recently used in this scope
+	bytes int64
+	count int
+}
+
+type driftCache struct {
+	mu sync.Mutex
+
+	maxScopeEntries int
+	maxScopeBytes   int64
+	maxEntryBytes   int64
+	maxGlobalBytes  int64
+
+	entries    map[driftCacheKey]*driftCacheNode
+	scopes     map[driftScopeKey]*driftCacheScope
+	globalHead *driftCacheNode // most recently used across all services
+	globalTail *driftCacheNode // least recently used across all services
+	totalBytes int64
+
+	hits           int64
+	misses         int64
+	evictions      int64
+	oversizedSkips int64
+}
+
+func newDriftCache(maxScopeEntries int, maxScopeBytes, maxEntryBytes, maxGlobalBytes int64) *driftCache {
+	return &driftCache{
+		maxScopeEntries: maxScopeEntries,
+		maxScopeBytes:   maxScopeBytes,
+		maxEntryBytes:   maxEntryBytes,
+		maxGlobalBytes:  maxGlobalBytes,
+		entries:         make(map[driftCacheKey]*driftCacheNode),
+		scopes:          make(map[driftScopeKey]*driftCacheScope),
+	}
+}
+
+var globalDriftCache = newDriftCache(
+	maxDriftCacheEntries,
+	maxDriftCacheBytes,
+	maxDriftCacheEntryBytes,
+	maxGlobalDriftCacheBytes,
+)
+
+func cleanDriftRepoDir(repoDir string) string {
+	repoDir = strings.TrimSpace(repoDir)
+	if repoDir == "" {
+		return ""
+	}
+	return filepath.Clean(repoDir)
+}
+
+func driftEntryBytes(key driftCacheKey, check commitDriftCheck) int64 {
+	size := int64(driftCacheNodeOverheadBytes)
+	size += int64(len(key.repoDir) + len(key.subdir) + len(key.fromSHA) + len(key.toSHA))
+	size += check.changed.approxBytes()
+	return size
+}
+
+func (c *driftCache) pushFrontGlobalLocked(n *driftCacheNode) {
+	n.globalPrev = nil
+	n.globalNext = c.globalHead
+	if c.globalHead != nil {
+		c.globalHead.globalPrev = n
+	} else {
+		c.globalTail = n
+	}
+	c.globalHead = n
+}
+
+func (c *driftCache) unlinkGlobalLocked(n *driftCacheNode) {
+	if n.globalPrev != nil {
+		n.globalPrev.globalNext = n.globalNext
+	} else {
+		c.globalHead = n.globalNext
+	}
+	if n.globalNext != nil {
+		n.globalNext.globalPrev = n.globalPrev
+	} else {
+		c.globalTail = n.globalPrev
+	}
+	n.globalPrev = nil
+	n.globalNext = nil
+}
+
+func (c *driftCache) moveToFrontGlobalLocked(n *driftCacheNode) {
+	if c.globalHead == n {
+		return
+	}
+	c.unlinkGlobalLocked(n)
+	c.pushFrontGlobalLocked(n)
+}
+
+func (c *driftCache) pushFrontScopeLocked(sc *driftCacheScope, n *driftCacheNode) {
+	n.scopePrev = nil
+	n.scopeNext = sc.head
+	if sc.head != nil {
+		sc.head.scopePrev = n
+	} else {
+		sc.tail = n
+	}
+	sc.head = n
+}
+
+func (c *driftCache) unlinkScopeLocked(sc *driftCacheScope, n *driftCacheNode) {
+	if n.scopePrev != nil {
+		n.scopePrev.scopeNext = n.scopeNext
+	} else {
+		sc.head = n.scopeNext
+	}
+	if n.scopeNext != nil {
+		n.scopeNext.scopePrev = n.scopePrev
+	} else {
+		sc.tail = n.scopePrev
+	}
+	n.scopePrev = nil
+	n.scopeNext = nil
+}
+
+func (c *driftCache) moveToFrontScopeLocked(sc *driftCacheScope, n *driftCacheNode) {
+	if sc.head == n {
+		return
+	}
+	c.unlinkScopeLocked(sc, n)
+	c.pushFrontScopeLocked(sc, n)
+}
+
+func (c *driftCache) removeNodeLocked(n *driftCacheNode) {
+	if n == nil {
+		return
+	}
+	c.unlinkGlobalLocked(n)
+	if sc := n.scope; sc != nil {
+		c.unlinkScopeLocked(sc, n)
+		sc.bytes -= n.bytes
+		sc.count--
+		if sc.count <= 0 {
+			delete(c.scopes, sc.key)
+		}
+		n.scope = nil
+	}
+	delete(c.entries, n.key)
+	c.totalBytes -= n.bytes
+}
+
+func (c *driftCache) get(key driftCacheKey, now time.Time) (commitDriftCheck, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.misses++
+		return commitDriftCheck{}, false
+	}
+	n, ok := c.entries[key]
+	if !ok {
+		c.misses++
+		return commitDriftCheck{}, false
+	}
+	if n.check.unreachable && !now.Before(n.expiresAt) {
+		c.removeNodeLocked(n)
+		c.misses++
+		return commitDriftCheck{}, false
+	}
+	c.moveToFrontGlobalLocked(n)
+	if n.scope != nil {
+		c.moveToFrontScopeLocked(n.scope, n)
+	}
+	c.hits++
+	return n.check, true
+}
+
+func (c *driftCache) put(key driftCacheKey, check commitDriftCheck, expiresAt time.Time) {
+	key = driftCacheKey{
+		repoDir: strings.Clone(key.repoDir),
+		subdir:  strings.Clone(key.subdir),
+		fromSHA: strings.Clone(key.fromSHA),
+		toSHA:   strings.Clone(key.toSHA),
+	}
+	entryBytes := driftEntryBytes(key, check)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[driftCacheKey]*driftCacheNode)
+	}
+	if c.scopes == nil {
+		c.scopes = make(map[driftScopeKey]*driftCacheScope)
+	}
+	if existing, ok := c.entries[key]; ok {
+		c.removeNodeLocked(existing)
+	}
+	if c.maxScopeEntries <= 0 || entryBytes > c.maxEntryBytes || entryBytes > c.maxScopeBytes || entryBytes > c.maxGlobalBytes {
+		c.oversizedSkips++
+		return
+	}
+	sk := driftScopeKey{repoDir: key.repoDir, subdir: key.subdir}
+	sc := c.scopes[sk]
+	if sc == nil {
+		sc = &driftCacheScope{key: sk}
+		c.scopes[sk] = sc
+	}
+	n := &driftCacheNode{
+		key:       key,
+		scope:     sc,
+		check:     check,
+		expiresAt: expiresAt,
+		bytes:     entryBytes,
+	}
+	c.entries[key] = n
+	c.pushFrontGlobalLocked(n)
+	c.pushFrontScopeLocked(sc, n)
+	sc.bytes += entryBytes
+	sc.count++
+	c.totalBytes += entryBytes
+
+	for sc.count > c.maxScopeEntries || sc.bytes > c.maxScopeBytes {
+		victim := sc.tail
+		if victim == nil || victim == n {
+			break
+		}
+		c.removeNodeLocked(victim)
+		c.evictions++
+	}
+	for c.totalBytes > c.maxGlobalBytes {
+		victim := c.globalTail
+		if victim == nil || victim == n {
+			break
+		}
+		c.removeNodeLocked(victim)
+		c.evictions++
+	}
+}
+
+func (c *driftCache) clearRepo(repoDir string) {
+	repoDir = cleanDriftRepoDir(repoDir)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for sk, sc := range c.scopes {
+		if sk.repoDir != repoDir {
+			continue
+		}
+		for sc.tail != nil {
+			c.removeNodeLocked(sc.tail)
+		}
+	}
+}
+
+func (c *driftCache) stats() DriftCacheStats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return DriftCacheStats{
+		Entries:         len(c.entries),
+		Scopes:          len(c.scopes),
+		Bytes:           c.totalBytes,
+		MaxGlobalBytes:  c.maxGlobalBytes,
+		MaxScopeBytes:   c.maxScopeBytes,
+		MaxEntryBytes:   c.maxEntryBytes,
+		MaxScopeEntries: c.maxScopeEntries,
+		Hits:            c.hits,
+		Misses:          c.misses,
+		Evictions:       c.evictions,
+		OversizedSkips:  c.oversizedSkips,
+	}
+}
+
+func (c *driftCache) repoStats(repoDir string) DriftCacheStats {
+	repoDir = cleanDriftRepoDir(repoDir)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := DriftCacheStats{
+		MaxGlobalBytes:  c.maxGlobalBytes,
+		MaxScopeBytes:   c.maxScopeBytes,
+		MaxEntryBytes:   c.maxEntryBytes,
+		MaxScopeEntries: c.maxScopeEntries,
+	}
+	for sk, sc := range c.scopes {
+		if sk.repoDir != repoDir {
+			continue
+		}
+		st.Scopes++
+		st.Entries += sc.count
+		st.Bytes += sc.bytes
+	}
+	return st
+}
+
+// GlobalDriftCacheStats returns a point-in-time snapshot of the process-wide
+// commit-drift LRU cache shared across all Service instances.
+func GlobalDriftCacheStats() DriftCacheStats {
+	return globalDriftCache.stats()
 }
 
 // Service manages code-linked and global agent memories backed by a Store's agent_memories collection.
@@ -248,10 +642,64 @@ type Service struct {
 	subdirOnce   sync.Once
 	subdirPrefix string
 
-	driftMu    sync.RWMutex
-	driftCache map[driftCacheKey]driftCacheEntry
+	driftCache *driftCache // defaults to globalDriftCache
 
+	nowFn           atomic.Pointer[func() time.Time]
 	mutationTracker atomic.Pointer[func() func()]
+}
+
+// SetNowFunc overrides the clock used for drift cache TTL checks (intended for
+// deterministic tests). Passing nil restores time.Now.
+func (s *Service) SetNowFunc(fn func() time.Time) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.nowFn.Store(nil)
+		return
+	}
+	s.nowFn.Store(&fn)
+}
+
+func (s *Service) now() time.Time {
+	if s != nil {
+		if fn := s.nowFn.Load(); fn != nil && *fn != nil {
+			return (*fn)()
+		}
+	}
+	return time.Now()
+}
+
+func (s *Service) driftCacheRef() *driftCache {
+	if s != nil && s.driftCache != nil {
+		return s.driftCache
+	}
+	return globalDriftCache
+}
+
+// DriftCacheStats returns a point-in-time snapshot of cached commit-drift
+// entries currently retained for repoDir in the shared process-wide cache.
+func (s *Service) DriftCacheStats(repoDir string) DriftCacheStats {
+	return s.driftCacheRef().repoStats(repoDir)
+}
+
+// ClearDriftCache removes all cached commit-drift entries for repoDir from the
+// shared process-wide cache and reclaims their global byte accounting.
+func (s *Service) ClearDriftCache(repoDir string) {
+	s.driftCacheRef().clearRepo(repoDir)
+}
+
+// Close releases cached commit-drift entries associated with this Service's
+// configured repository from the shared process-wide drift cache. Close does
+// not close the underlying Store.
+func (s *Service) Close() error {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	if repoDir := strings.TrimSpace(s.store.Config().RepoDir); repoDir != "" {
+		s.driftCacheRef().clearRepo(repoDir)
+	}
+	return nil
 }
 
 // SetMutationTracker registers an optional begin/end tracker invoked around
@@ -286,7 +734,7 @@ func NewService(st *store.Store) *Service {
 	return &Service{
 		store:      st,
 		access:     make(map[string]accessStat),
-		driftCache: make(map[driftCacheKey]driftCacheEntry),
+		driftCache: globalDriftCache,
 	}
 }
 
@@ -412,15 +860,18 @@ func (s *Service) cachedSubdirPrefix(ctx context.Context, repoDir string) string
 }
 
 func (s *Service) cachedCommitDrift(ctx context.Context, repoDir, fromSHA, toSHA string) (commitDriftCheck, error) {
-	key := driftCacheKey{fromSHA: fromSHA, toSHA: toSHA}
-	now := time.Now()
-	s.driftMu.RLock()
-	entry, ok := s.driftCache[key]
-	s.driftMu.RUnlock()
-	if ok && (!entry.check.unreachable || now.Before(entry.expiresAt)) {
-		return entry.check, nil
-	}
+	cleanDir := cleanDriftRepoDir(repoDir)
 	subdir := s.cachedSubdirPrefix(ctx, repoDir)
+	key := driftCacheKey{
+		repoDir: cleanDir,
+		subdir:  subdir,
+		fromSHA: fromSHA,
+		toSHA:   toSHA,
+	}
+	cache := s.driftCacheRef()
+	if dc, ok := cache.get(key, s.now()); ok {
+		return dc, nil
+	}
 	dc, err := computeCommitDrift(ctx, repoDir, subdir, fromSHA, toSHA)
 	if err != nil {
 		return commitDriftCheck{}, err
@@ -430,19 +881,11 @@ func (s *Service) cachedCommitDrift(ctx context.Context, repoDir, fromSHA, toSHA
 	// for unreachableDriftTTL (60s) and automatically invalidated when toSHA
 	// (headSHA) advances, avoiding repeated git diff-tree spawns while still
 	// self-healing after git fetches.
-	newEntry := driftCacheEntry{check: dc}
+	var expiresAt time.Time
 	if dc.unreachable {
-		newEntry.expiresAt = time.Now().Add(unreachableDriftTTL)
+		expiresAt = s.now().Add(unreachableDriftTTL)
 	}
-	s.driftMu.Lock()
-	if s.driftCache == nil {
-		s.driftCache = make(map[driftCacheKey]driftCacheEntry)
-	}
-	if len(s.driftCache) >= maxDriftCacheEntries {
-		clear(s.driftCache)
-	}
-	s.driftCache[key] = newEntry
-	s.driftMu.Unlock()
+	cache.put(key, dc, expiresAt)
 	return dc, nil
 }
 
@@ -2146,7 +2589,47 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 
 type commitDriftCheck struct {
 	unreachable bool
-	changed     map[string]struct{}
+	changed     DriftPathSet
+}
+
+func (c commitDriftCheck) contains(path string) bool {
+	return c.changed.Contains(path)
+}
+
+func parseCommitDriftPaths(out []byte, subdirPrefix string) DriftPathSet {
+	if len(out) == 0 {
+		return DriftPathSet{}
+	}
+	raw := string(out)
+	if filepath.Separator != '/' {
+		raw = filepath.ToSlash(raw)
+	}
+	n := strings.Count(raw, "\x00")
+	if !strings.HasSuffix(raw, "\x00") {
+		n++
+	}
+	paths := make([]string, 0, n)
+	for len(raw) > 0 {
+		var tok string
+		if idx := strings.IndexByte(raw, 0); idx >= 0 {
+			tok = raw[:idx]
+			raw = raw[idx+1:]
+		} else {
+			tok = raw
+			raw = ""
+		}
+		if len(tok) == 0 {
+			continue
+		}
+		if subdirPrefix != "" {
+			if !strings.HasPrefix(tok, subdirPrefix) {
+				continue
+			}
+			tok = strings.TrimPrefix(tok, subdirPrefix)
+		}
+		paths = append(paths, tok)
+	}
+	return DriftPathSet{paths: compactSortedDriftPathsInPlace(paths)}
 }
 
 func computeCommitDrift(ctx context.Context, repoDir, subdirPrefix, fromSHA, toSHA string) (commitDriftCheck, error) {
@@ -2166,21 +2649,7 @@ func computeCommitDrift(ctx context.Context, repoDir, subdirPrefix, fromSHA, toS
 		}
 		return commitDriftCheck{unreachable: true}, nil
 	}
-	changed := make(map[string]struct{})
-	for _, tok := range bytes.Split(out, []byte{0}) {
-		if len(tok) == 0 {
-			continue
-		}
-		p := filepath.ToSlash(string(tok))
-		if subdirPrefix != "" {
-			if !strings.HasPrefix(p, subdirPrefix) {
-				continue
-			}
-			p = strings.TrimPrefix(p, subdirPrefix)
-		}
-		changed[p] = struct{}{}
-	}
-	return commitDriftCheck{changed: changed}, nil
+	return commitDriftCheck{changed: parseCommitDriftPaths(out, subdirPrefix)}, nil
 }
 
 func isStrictHexSHA(s string) bool {
@@ -2271,7 +2740,7 @@ func (s *Service) applyDriftCheck(
 				seenChanged := make(map[string]struct{})
 				for _, lp := range rec.displayLinkedPaths() {
 					lpBase, _ := SplitPathPageAnchor(lp)
-					if _, hit := dc.changed[lpBase]; hit {
+					if dc.contains(lpBase) {
 						if _, dup := seenChanged[lp]; !dup {
 							seenChanged[lp] = struct{}{}
 							changed = append(changed, lp)
