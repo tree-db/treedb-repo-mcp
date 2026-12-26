@@ -234,6 +234,12 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		}); rErr != nil {
 			return nil, fmt.Errorf("autoreview: register default go static analyzer: %w", rErr)
 		}
+		if rErr := reg.Register(&PythonStaticAnalyzer{
+			Timeout: saTimeout,
+			Logf:    cfg.Logf,
+		}); rErr != nil {
+			return nil, fmt.Errorf("autoreview: register default python static analyzer: %w", rErr)
+		}
 		staticAnalyzers = reg
 	}
 	maxConc := cfg.Config.EffectiveMaxConcurrency()

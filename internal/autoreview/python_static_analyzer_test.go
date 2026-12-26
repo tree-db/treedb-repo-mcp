@@ -1,0 +1,174 @@
+package autoreview
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+)
+
+func TestPythonStaticAnalyzer_NetNewRuffDiagnosticsAndReadOnlyGuards(t *testing.T) {
+	if err := validateRuffSubcommand("check"); err != nil {
+		t.Fatalf("expected check subcommand allowed, got %v", err)
+	}
+	for _, bad := range []string{"format", "fix", "server", ""} {
+		if err := validateRuffSubcommand(bad); err == nil {
+			t.Fatalf("expected subcommand %q to be rejected", bad)
+		}
+	}
+
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		out, err := runGitCommand(context.Background(), repoDir, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+		return strings.TrimSpace(out)
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Base commit: has pre-existing F401 unused import on line 1.
+	writeFile("pkg/app.py", "import os\n\ndef ok():\n    return 1\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+	baseSHA := runGit("rev-parse", "HEAD")
+
+	// Head commit: retains pre-existing F401 on line 1, adds net-new F821 undefined name on line 5.
+	writeFile("pkg/app.py", "import os\n\ndef ok():\n    return 1\n\ndef broken():\n    return undefined_var\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "head")
+	headSHA := runGit("rev-parse", "HEAD")
+
+	// Fake ruff binary that records args + scrubbed env and returns realistic Ruff JSON.
+	argsLog := filepath.Join(tmp, "ruff_args.log")
+	envLog := filepath.Join(tmp, "ruff_env.log")
+	fakeRuff := filepath.Join(tmp, "fake-ruff")
+	script := fmt.Sprintf(`#!/bin/sh
+echo "$@" >> %q
+echo "GITHUB_TOKEN=${GITHUB_TOKEN:-<unset>}" > %q
+PWD_DIR="$(pwd)"
+if grep -q "undefined_var" "$PWD_DIR/pkg/app.py" 2>/dev/null; then
+  printf '[{"code":"F401","filename":"%%s/pkg/app.py","message":"os imported but unused","location":{"row":1,"column":8},"end_location":{"row":1,"column":10}},{"code":"F821","filename":"%%s/pkg/app.py","message":"Undefined name undefined_var","location":{"row":7,"column":12},"end_location":{"row":7,"column":25}}]\n' "$PWD_DIR" "$PWD_DIR"
+  exit 1
+else
+  printf '[{"code":"F401","filename":"%%s/pkg/app.py","message":"os imported but unused","location":{"row":1,"column":8},"end_location":{"row":1,"column":10}}]\n' "$PWD_DIR"
+  exit 1
+fi
+`, argsLog, envLog)
+	if err := os.WriteFile(fakeRuff, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	analyzer := &PythonStaticAnalyzer{
+		Timeout: 30 * time.Second,
+		RuffBin: fakeRuff,
+		Env: []string{
+			"PATH=/usr/bin:/bin",
+			"GITHUB_TOKEN=ghp_secret_must_be_scrubbed",
+		},
+	}
+	if analyzer.Name() != "python-static" {
+		t.Fatalf("Name() = %q, want python-static", analyzer.Name())
+	}
+	if got := analyzer.Languages(); !slices.Equal(got, []string{"python"}) {
+		t.Fatalf("Languages() = %v, want [python]", got)
+	}
+
+	res, err := analyzer.AnalyzeDiff(context.Background(), StaticAnalyzeRequest{
+		Repo:         "tree-db/demo",
+		RepoDir:      repoDir,
+		BaseSHA:      baseSHA,
+		HeadSHA:      headSHA,
+		Language:     "python",
+		ChangedFiles: []string{"pkg/app.py"},
+		DiffHunks: map[string][]DiffHunk{
+			"pkg/app.py": {{NewStart: 6, NewCount: 2}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AnalyzeDiff: %v", err)
+	}
+	if res.Skipped {
+		t.Fatalf("expected non-skipped result, got skip=%q", res.SkipReason)
+	}
+	if len(res.Diagnostics) != 1 {
+		t.Fatalf("expected 1 net-new diagnostic (F821, filtering pre-existing F401), got %+v", res.Diagnostics)
+	}
+	d := res.Diagnostics[0]
+	if d.Rule != "F821" || d.Path != "pkg/app.py" || d.Line != 7 || d.Severity != "high" || !d.InDiffHunk {
+		t.Fatalf("unexpected diagnostic: %+v", d)
+	}
+
+	// Verify read-only flags (--no-cache --no-fix) and scrubbed env.
+	argsRaw, _ := os.ReadFile(argsLog)
+	if !strings.Contains(string(argsRaw), "check --output-format json --no-cache --no-fix -- pkg/app.py") {
+		t.Fatalf("unexpected ruff args:\n%s", argsRaw)
+	}
+	envRaw, _ := os.ReadFile(envLog)
+	if !strings.Contains(string(envRaw), "GITHUB_TOKEN=<unset>") {
+		t.Fatalf("expected GITHUB_TOKEN scrubbed, got:\n%s", envRaw)
+	}
+}
+
+func TestPythonStaticAnalyzer_MissingRuffSkipsGracefullyAndManagerRegistersIt(t *testing.T) {
+	analyzer := &PythonStaticAnalyzer{
+		RuffBin: "/nonexistent/path/to/ruff-definitely-missing",
+	}
+	res, err := analyzer.AnalyzeDiff(context.Background(), StaticAnalyzeRequest{
+		RepoDir:      t.TempDir(),
+		HeadSHA:      strings.Repeat("a", 40),
+		ChangedFiles: []string{"a.py"},
+	})
+	if err != nil {
+		t.Fatalf("expected nil error on missing ruff, got %v", err)
+	}
+	if !res.Skipped || !strings.Contains(res.SkipReason, "ruff not found") {
+		t.Fatalf("expected skipped missing-ruff result, got %+v", res)
+	}
+
+	// Confirm NewManager registers both go-static and python-static when StaticAnalysisEnabled=true.
+	mgr, err := NewManager(ManagerConfig{
+		Config: config.AutoReviewConfig{
+			Enabled:               true,
+			Mode:                  config.AutoReviewModeDryRun,
+			StaticAnalysisEnabled: true,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return "", nil },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if mgr.staticAnalyzers == nil {
+		t.Fatal("expected non-nil staticAnalyzers registry")
+	}
+	if got := mgr.staticAnalyzers.ForLanguage("python"); len(got) != 1 || got[0].Name() != "python-static" {
+		t.Fatalf("expected python-static registered for python, got %+v", got)
+	}
+	if got := mgr.staticAnalyzers.ForLanguage("go"); len(got) != 1 || got[0].Name() != "go-static" {
+		t.Fatalf("expected go-static registered for go, got %+v", got)
+	}
+}

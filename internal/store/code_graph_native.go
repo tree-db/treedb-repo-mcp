@@ -164,6 +164,7 @@ func IsTestSourcePath(path string) bool {
 		strings.HasSuffix(base, "_test.rs") ||
 		strings.HasSuffix(base, "_test.py") ||
 		strings.HasPrefix(base, "test_") ||
+		base == "conftest.py" ||
 		strings.Contains(base, ".test.") ||
 		strings.Contains(base, ".spec.") {
 		return true
