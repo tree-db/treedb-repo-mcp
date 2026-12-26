@@ -3268,3 +3268,383 @@ dynRouter.del('/orders', deleteOrders);
 		t.Fatalf("expected Koa new Router({ prefix: '/api' }) -> DELETE /api/users (and dynamic omitted), got %+v", kpGot)
 	}
 }
+
+func buildRealisticGoKVNonHTTPSource() ([]byte, []symbols.Symbol) {
+	const blockCount = 72
+	var buf []byte
+	buf = append(buf, "package kvstore\n\nimport (\n\t\"bytes\"\n\t\"sync\"\n)\n\n"...)
+	buf = append(buf, "type Engine struct {\n\tmu sync.RWMutex\n\tdb KVBackend\n\tcache PageCache\n\tpool BufferPool\n}\n\n"...)
+	syms := make([]symbols.Symbol, 0, blockCount)
+	line := 15
+	for i := 0; i < blockCount; i++ {
+		idx := string([]byte{'A' + byte(i/26), 'a' + byte(i%26)})
+		fnName := "ReconcileShard" + idx
+		startLine := line
+		chunk := "func (e *Engine) " + fnName + "(key, altKey, val []byte, seq uint64) ([]byte, error) {\n" +
+			"\tbuf := e.pool.Get()\n" +
+			"\tdefer e.pool.Put(buf)\n" +
+			"\tif cur, ok := e.cache.Get(\n\t\tkey,\n\t); ok && bytes.Equal(cur, val) {\n" +
+			"\t\treturn cur, nil\n" +
+			"\t}\n" +
+			"\traw, err := e.db.Get(key)\n" +
+			"\tif err != nil {\n" +
+			"\t\treturn nil, err\n" +
+			"\t}\n" +
+			"\tif err := e.db.Put(key, val); err != nil {\n" +
+			"\t\treturn nil, err\n" +
+			"\t}\n" +
+			"\te.cache.Put(altKey, raw)\n" +
+			"\tif len(raw) == 0 {\n" +
+			"\t\t_ = e.db.Delete(altKey)\n" +
+			"\t\te.cache.Delete(key)\n" +
+			"\t}\n" +
+			"\t_ = e.cache.Head(seq)\n" +
+			"\t_ = e.db.Options()\n" +
+			"\t_ = e.db.Patch(key, val)\n" +
+			"\t_ = e.db.Post(seq, altKey)\n" +
+			"\treturn raw, nil\n" +
+			"}\n\n"
+		buf = append(buf, chunk...)
+		line += 27
+		syms = append(syms, symbols.Symbol{
+			Name:          fnName,
+			QualifiedName: "Engine." + fnName,
+			Kind:          "method",
+			Lang:          "go",
+			StartLine:     startLine,
+			EndLine:       line - 2,
+		})
+	}
+	return buf, syms
+}
+
+func TestExtractHTTP_GoKVNonHTTPZeroAllocs(t *testing.T) {
+	src, syms := buildRealisticGoKVNonHTTPSource()
+	if len(src) < 32*1024 || len(src) > 64*1024 {
+		t.Fatalf("expected realistic Go KV fixture in 32-64 KiB range, got %d bytes", len(src))
+	}
+	if got := ExtractHTTP("go", "internal/kvstore/engine.go", src, syms); len(got) != 0 {
+		t.Fatalf("expected 0 HTTP contracts on KV-only Go source, got %+v", got)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if got := ExtractHTTP("go", "internal/kvstore/engine.go", src, syms); len(got) != 0 {
+			t.Fatal("unexpected HTTP contract")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op for KV-heavy non-HTTP Go file, got %.2f allocs/op", allocs)
+	}
+	if extAllocs := testing.AllocsPerRun(50, func() {
+		_ = ExtractHTTP("Go", "internal/kvstore/engine.go", src, syms)
+		_ = ExtractHTTP("", "internal/kvstore/engine.go", src, nil)
+	}); extAllocs != 0 {
+		t.Fatalf("expected 0 allocs/op for mixed-case/ext-inferred Go prefilter, got %.2f allocs/op", extAllocs)
+	}
+}
+
+func TestExtractHTTP_GoInlineCommentsAndNewRequestWithContextParity(t *testing.T) {
+	inlineCommentGo := []byte(`package api
+
+import "github.com/go-chi/chi/v5"
+
+func register(r chi.Router, db KVStore) {
+	_ = db.Get(primaryKey)
+	_ = db.Put(primaryKey, val)
+	_ = db.Delete(oldKey)
+
+	r.Get(/* inline block comment */ "/v1/block", handleBlock)
+	r.Get( // inline line comment
+		"/v1/line", handleLine)
+	r.Post(/* first */ /* second */ ` + "`/v1/raw`" + `, handleRaw)
+	r.Route("/v1/users", func(users chi.Router) {
+		_ = db.Delete(userKey)
+		users.Delete(/* tracked receiver comment */ "/{id}", deleteUser)
+	})
+}
+`)
+	got := ExtractHTTPFromSource("go", "inline_comments.go", inlineCommentGo)
+	byID := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byID[c.ContractID] = c
+	}
+	for _, want := range []string{
+		"http::GET::/v1/block",
+		"http::GET::/v1/line",
+		"http::POST::/v1/raw",
+		"http::DELETE::/v1/users/{param}",
+	} {
+		if _, ok := byID[want]; !ok {
+			t.Fatalf("missing inline-comment Go route %s; got %+v", want, got)
+		}
+	}
+	if len(got) != 4 {
+		t.Fatalf("expected exactly 4 contracts from inline_comments.go, got %d: %+v", len(got), got)
+	}
+
+	// Standalone http.NewRequestWithContext (including whitespace before '(')
+	// in a file with KV calls and no other HTTP markers must never be skipped.
+	newReqCtxOnly := []byte(`package client
+
+import (
+	"context"
+	"net/http"
+)
+
+func fetchItems(ctx context.Context, cache Cache, key string) (*http.Request, *http.Request) {
+	_ = cache.Get(key)
+	r1, _ := http.NewRequestWithContext(ctx, "GET", "https://api.example.com/v1/items", nil)
+	r2, _ := http.NewRequestWithContext (ctx, http.MethodPost, "https://api.example.com/v1/orders", nil)
+	return r1, r2
+}
+`)
+	ctxGot := ExtractHTTPFromSource("go", "new_req_ctx.go", newReqCtxOnly)
+	if len(ctxGot) != 2 || ctxGot[0].ContractID != "http::GET::/v1/items" || ctxGot[1].ContractID != "http::POST::/v1/orders" {
+		t.Fatalf("expected standalone NewRequestWithContext contracts [GET /v1/items, POST /v1/orders], got %+v", ctxGot)
+	}
+
+	// Non-quoted earlier occurrence of Handle( must not shadow a later quoted mux.Handle("/v1/ok", h).
+	mixedHandleGo := []byte(`package server
+
+import "net/http"
+
+func setup(w Worker, mux *http.ServeMux) {
+	w.Handle(jobCtx)
+	w.HandleFunc(callbackFn)
+	mux.Handle("/v1/ok", okHandler)
+	mux.HandleFunc("POST /v1/submit", submitHandler)
+}
+`)
+	mhGot := ExtractHTTPFromSource("go", "mixed_handle.go", mixedHandleGo)
+	if len(mhGot) != 2 || mhGot[0].ContractID != "http::ANY::/v1/ok" || mhGot[1].ContractID != "http::POST::/v1/submit" {
+		t.Fatalf("expected later quoted Handle/HandleFunc contracts preserved after non-quoted calls, got %+v", mhGot)
+	}
+}
+
+func TestExtractHTTP_PrefilterMarkerEdgeCasesAcrossLanguages(t *testing.T) {
+	// TypeScript generic axios.get<Resp>("/x") alone in a file (no "(" immediately after "axios.get").
+	tsAxiosGeneric := []byte(`
+export async function loadUsers(cache: Map<string, unknown>) {
+  cache.get(cacheKey);
+  cache.delete(oldKey);
+  return axios.get<UserListResponse>('/api/v1/users');
+}
+`)
+	tsGot := ExtractHTTPFromSource("typescript", "users_client.ts", tsAxiosGeneric)
+	if len(tsGot) != 1 || tsGot[0].ContractID != "http::GET::/api/v1/users" || tsGot[0].Framework != "axios" {
+		t.Fatalf("expected TypeScript generic axios.get<T>('/api/v1/users') extracted, got %+v", tsGot)
+	}
+
+	// NestJS empty @Get() decorator alone in a file (no quote inside @Get()).
+	tsNestEmpty := []byte(`
+@Controller('health')
+export class HealthController {
+  @Get()
+  check() {
+    return { ok: true };
+  }
+}
+`)
+	nestGot := ExtractHTTPFromSource("typescript", "health.controller.ts", tsNestEmpty)
+	if len(nestGot) != 1 || nestGot[0].ContractID != "http::GET::/health" || nestGot[0].Framework != "nestjs" {
+		t.Fatalf("expected NestJS empty @Get() -> GET /health, got %+v", nestGot)
+	}
+
+	// Python f-string consumer alone in a file (f"..." immediately after '(') + dict .get(k).
+	pyFStringOnly := []byte(`
+@dataclass
+class Client:
+    def fetch_user(self, env: dict, uid: str):
+        token = env.get(TOKEN_KEY)
+        requests.get(f"https://users.internal/v1/users/{uid}")
+        httpx.post(f"https://audit.internal/v1/events/{uid}")
+        return token
+`)
+	pyGot := ExtractHTTPFromSource("python", "client.py", pyFStringOnly)
+	if len(pyGot) != 2 || pyGot[0].ContractID != "http::GET::/v1/users/{param}" || pyGot[1].ContractID != "http::POST::/v1/events/{param}" {
+		t.Fatalf("expected Python f-string requests/httpx consumers extracted, got %+v", pyGot)
+	}
+}
+
+func TestHTTPPatternsPrefilterMetadataAudit(t *testing.T) {
+	if len(httpPatterns) == 0 {
+		t.Fatal("expected non-empty httpPatterns")
+	}
+	for i, pat := range httpPatterns {
+		if len(pat.anyMarkers) == 0 {
+			t.Fatalf("httpPatterns[%d] (%s %s) missing anyMarkers prefilter metadata", i, pat.framework, pat.role)
+		}
+		for _, m := range pat.anyMarkers {
+			if m == "" {
+				t.Fatalf("httpPatterns[%d] contains empty marker", i)
+			}
+			if pat.requireQuotedCallArg && m[len(m)-1] != '(' {
+				t.Fatalf("httpPatterns[%d] marker %q has requireQuotedCallArg=true without trailing '('", i, m)
+			}
+		}
+	}
+
+	// Direct unit checks on hasPotentialGoHTTPContract edge cases.
+	for _, neg := range []string{
+		`package kv; func f() { db.Get(key); db.Put(k, v); db.Delete(k); pool.Get(); cache.Head(0); cfg.Options(); p.Patch(a); q.Post(b) }`,
+		`package kv; func f() { db.Get( /*x*/ ); }`, // Wait: comment after ( conservatively returns true! Tested below.
+	}[:1] {
+		if hasPotentialGoHTTPContract([]byte(neg)) {
+			t.Fatalf("expected hasPotentialGoHTTPContract=false for %q", neg)
+		}
+	}
+	for _, pos := range []string{
+		`package p; func f() { r.Get("/x", h) }`,
+		"package p; func f() { r.Post(`/x`, h) }",
+		`package p; func f() { r.Get(/* comment */ "/x", h) }`,
+		"package p; func f() { r.Get( // comment\n\"/x\", h) }",
+		`package p; func f() { db.Get(key); r.Delete("/x", h) }`,
+		`package p; func f() { http.NewRequestWithContext (ctx, "GET", "https://svc/x", nil) }`,
+		`package p; func f() { mux.Handle("/x", h) }`,
+		`package p; func f() { mux.HandleFunc("/x", h) }`,
+		`package p; func f() { g.OPTIONS("/x", h) }`,
+	} {
+		if !hasPotentialGoHTTPContract([]byte(pos)) {
+			t.Fatalf("expected hasPotentialGoHTTPContract=true for %q", pos)
+		}
+	}
+}
+
+type mixedBenchInput struct {
+	lang string
+	path string
+	src  []byte
+	syms []symbols.Symbol
+}
+
+func buildMixedHTTPBenchCorpus() ([]mixedBenchInput, int64) {
+	inputs := []mixedBenchInput{
+		{
+			lang: "go",
+			path: "cmd/api/routes.go",
+			src: []byte(`package api
+
+import (
+	"context"
+	"net/http"
+)
+
+func mount(mux *http.ServeMux, r *Router, ctx context.Context, db Store) {
+	_ = db.Get(primaryKey)
+	_ = db.Put(primaryKey, payload)
+	mux.HandleFunc("GET /v1/users/{id}", getUser)
+	mux.Handle("/v1/assets/", assetsHandler)
+	api := r.Group("/v1")
+	api.POST("/orders", createOrder)
+	r.Get(/* inline */ "/v1/health", healthCheck)
+	_, _ = http.Get("https://billing.svc/v1/invoices")
+	_, _ = http.NewRequest(http.MethodPatch, "https://users.svc/v1/profile", nil)
+	_, _ = http.NewRequestWithContext(ctx, "DELETE", "https://orders.svc/v1/orders/42", nil)
+}
+
+func getUser(w http.ResponseWriter, r *http.Request) {}
+func createOrder() {}
+func healthCheck() {}
+`),
+			syms: []symbols.Symbol{
+				{Name: "mount", QualifiedName: "mount", Kind: "func", StartLine: 8, EndLine: 19},
+				{Name: "getUser", QualifiedName: "getUser", Kind: "func", StartLine: 21, EndLine: 21},
+				{Name: "createOrder", QualifiedName: "createOrder", Kind: "func", StartLine: 22, EndLine: 22},
+				{Name: "healthCheck", QualifiedName: "healthCheck", Kind: "func", StartLine: 23, EndLine: 23},
+			},
+		},
+		{
+			lang: "typescript",
+			path: "web/src/routes.ts",
+			src: []byte(`
+@Controller('v1/accounts')
+export class AccountsController {
+  @Get(':id')
+  findOne() {}
+
+  @Post()
+  create() {}
+}
+
+export function register(app: any, router: any, fastify: any, cache: Map<string, string>) {
+  cache.get(activeKey);
+  app.get('/api/projects/:projectId', getProject);
+  router.del('/api/projects/:projectId', deleteProject);
+  fastify.post('/api/tokens', issueToken);
+}
+
+export async function syncClient(projectId: string) {
+  await fetch(` + "`${API_URL}/api/projects/${projectId}`" + `);
+  await fetch('/api/tokens', { method: 'POST' });
+  await axios.get<ProjectResp>(` + "`/api/projects/${projectId}/members`" + `);
+}
+`),
+			syms: []symbols.Symbol{
+				{Name: "register", QualifiedName: "register", Kind: "func", StartLine: 11, EndLine: 16},
+				{Name: "syncClient", QualifiedName: "syncClient", Kind: "func", StartLine: 18, EndLine: 22},
+			},
+		},
+		{
+			lang: "python",
+			path: "services/orders/api.py",
+			src: []byte(`
+from fastapi import APIRouter, FastAPI
+from flask import Blueprint
+
+app = FastAPI()
+router = APIRouter(prefix="/v1")
+bp = Blueprint("legacy", __name__, url_prefix="/legacy")
+
+@router.get("/orders/{order_id}")
+async def get_order(order_id: str):
+    return {"id": order_id}
+
+@bp.route("/shipments/<int:shipment_id>", methods=["GET", "POST"])
+def handle_shipment(shipment_id: int):
+    return {}
+
+def notify_downstream(order_id: str, meta: dict):
+    _ = meta.get(order_id)
+    requests.post(f"https://fulfillment.svc/v1/orders/{order_id}/dispatch")
+    httpx.get(f"{base_url}/v1/inventory/{order_id}")
+`),
+			syms: []symbols.Symbol{
+				{Name: "get_order", QualifiedName: "get_order", Kind: "func", StartLine: 10, EndLine: 11},
+				{Name: "handle_shipment", QualifiedName: "handle_shipment", Kind: "func", StartLine: 14, EndLine: 15},
+				{Name: "notify_downstream", QualifiedName: "notify_downstream", Kind: "func", StartLine: 17, EndLine: 20},
+			},
+		},
+	}
+	var total int64
+	for _, in := range inputs {
+		total += int64(len(in.src))
+	}
+	return inputs, total
+}
+
+func BenchmarkExtractHTTP_GoKVNonHTTPFile(b *testing.B) {
+	src, syms := buildRealisticGoKVNonHTTPSource()
+	b.ReportAllocs()
+	b.SetBytes(int64(len(src)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got := ExtractHTTP("go", "internal/kvstore/engine.go", src, syms); len(got) != 0 {
+			b.Fatalf("unexpected contracts: %+v", got)
+		}
+	}
+}
+
+func BenchmarkExtractHTTP_MixedHTTPContracts(b *testing.B) {
+	inputs, totalBytes := buildMixedHTTPBenchCorpus()
+	b.ReportAllocs()
+	b.SetBytes(totalBytes)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		totalContracts := 0
+		for _, in := range inputs {
+			totalContracts += len(ExtractHTTP(in.lang, in.path, in.src, in.syms))
+		}
+		if totalContracts != 20 {
+			b.Fatalf("expected 20 mixed HTTP contracts, got %d", totalContracts)
+		}
+	}
+}

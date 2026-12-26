@@ -37,18 +37,18 @@ const (
 // HTTPContract represents a single detected HTTP route provider or consumer
 // extracted from source code.
 type HTTPContract struct {
-	ContractID  string   `json:"contract_id"` // canonical "http::METHOD::/normalized/path"
-	Method      string   `json:"method"`      // GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS, ANY
-	Path        string   `json:"path"`        // normalized path, e.g. "/users/{param}"
-	WirePath    string   `json:"wire_path,omitempty"`
-	RawPath     string   `json:"raw_path,omitempty"`
-	ParamNames  []string `json:"param_names,omitempty"`
-	Role        Role     `json:"role"`
-	Framework   string   `json:"framework"`
-	Lang        string   `json:"lang"`
-	FilePath    string   `json:"file_path"`
-	Line        int      `json:"line"` // 1-based inclusive
-	SymbolName  string   `json:"symbol_name,omitempty"`
+	ContractID          string   `json:"contract_id"` // canonical "http::METHOD::/normalized/path"
+	Method              string   `json:"method"`      // GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS, ANY
+	Path                string   `json:"path"`        // normalized path, e.g. "/users/{param}"
+	WirePath            string   `json:"wire_path,omitempty"`
+	RawPath             string   `json:"raw_path,omitempty"`
+	ParamNames          []string `json:"param_names,omitempty"`
+	Role                Role     `json:"role"`
+	Framework           string   `json:"framework"`
+	Lang                string   `json:"lang"`
+	FilePath            string   `json:"file_path"`
+	Line                int      `json:"line"` // 1-based inclusive
+	SymbolName          string   `json:"symbol_name,omitempty"`
 	HandlerName         string   `json:"handler_name,omitempty"`
 	Confidence          float64  `json:"confidence"` // 0.0 - 1.0
 	Subtree             bool     `json:"subtree,omitempty"`
@@ -212,7 +212,7 @@ func NormalizeHTTPWireLookupPath(raw string, concreteURL bool) (string, []string
 
 // percentEncodeWirePath percent-encodes characters in the WHATWG URL path
 // percent-encode set (spaces, controls, non-ASCII bytes, `"`, `#`, `<`, `>`,
-// `?`, `` ` ``, `{`, `}`) while preserving `{param}` placeholders and existing
+// `?`, “ ` “, `{`, `}`) while preserving `{param}` placeholders and existing
 // `%XX` sequences.
 func percentEncodeWirePath(p string) string {
 	const hexDigits = "0123456789ABCDEF"
@@ -1119,7 +1119,8 @@ func SupportedLang(lang, filePath string) bool {
 }
 
 func normalizeLang(lang, filePath string) string {
-	switch strings.ToLower(strings.TrimSpace(lang)) {
+	trimmed := strings.TrimSpace(lang)
+	switch trimmed {
 	case "go", "golang":
 		return "go"
 	case "typescript", "ts", "tsx":
@@ -1129,7 +1130,20 @@ func normalizeLang(lang, filePath string) string {
 	case "python", "py":
 		return "python"
 	}
-	switch strings.ToLower(filepath.Ext(filePath)) {
+	if trimmed != "" {
+		switch {
+		case strings.EqualFold(trimmed, "go"), strings.EqualFold(trimmed, "golang"):
+			return "go"
+		case strings.EqualFold(trimmed, "typescript"), strings.EqualFold(trimmed, "ts"), strings.EqualFold(trimmed, "tsx"):
+			return "typescript"
+		case strings.EqualFold(trimmed, "javascript"), strings.EqualFold(trimmed, "js"), strings.EqualFold(trimmed, "jsx"), strings.EqualFold(trimmed, "mjs"), strings.EqualFold(trimmed, "cjs"):
+			return "javascript"
+		case strings.EqualFold(trimmed, "python"), strings.EqualFold(trimmed, "py"):
+			return "python"
+		}
+	}
+	ext := filepath.Ext(filePath)
+	switch ext {
 	case ".go":
 		return "go"
 	case ".ts", ".tsx":
@@ -1138,9 +1152,20 @@ func normalizeLang(lang, filePath string) string {
 		return "javascript"
 	case ".py":
 		return "python"
-	default:
-		return ""
 	}
+	if ext != "" {
+		switch {
+		case strings.EqualFold(ext, ".go"):
+			return "go"
+		case strings.EqualFold(ext, ".ts"), strings.EqualFold(ext, ".tsx"):
+			return "typescript"
+		case strings.EqualFold(ext, ".js"), strings.EqualFold(ext, ".jsx"), strings.EqualFold(ext, ".mjs"), strings.EqualFold(ext, ".cjs"):
+			return "javascript"
+		case strings.EqualFold(ext, ".py"):
+			return "python"
+		}
+	}
+	return ""
 }
 
 type httpPattern struct {
@@ -1154,6 +1179,15 @@ type httpPattern struct {
 	framework   string
 	confidence  float64
 	languages   []string
+	// mustContain is an optional fast literal substring required in text.
+	mustContain string
+	// anyMarkers lists literal substrings at least one of which must appear in
+	// text (post-maskComments) for re to match.
+	anyMarkers []string
+	// requireQuotedCallArg requires at least one matching marker occurrence in
+	// text to be immediately followed by optional ASCII regex whitespace and a
+	// language-valid opening quote delimiter.
+	requireQuotedCallArg bool
 	// isFlaskRoute flags Flask @app.route(...) so balanced arg scanning extracts methods=.
 	isFlaskRoute bool
 	// isNetHTTP flags net/http providers so trailing slashes / catch-alls mark Subtree=true.
@@ -1165,53 +1199,99 @@ type httpPattern struct {
 	requireTrackedGoReceiver bool
 }
 
+var (
+	goUpperRouterVerbMarkers = []string{
+		".GET(", ".POST(", ".PUT(", ".DELETE(", ".PATCH(", ".HEAD(", ".OPTIONS(",
+	}
+	goTitleRouterVerbMarkers = []string{
+		".Get(", ".Post(", ".Put(", ".Delete(", ".Patch(", ".Head(", ".Options(",
+	}
+	goAllRouterVerbMarkers = []string{
+		".Get(", ".Post(", ".Put(", ".Delete(", ".Patch(", ".Head(", ".Options(",
+		".GET(", ".POST(", ".PUT(", ".DELETE(", ".PATCH(", ".HEAD(", ".OPTIONS(",
+	}
+	tsJsFastifyVerbMarkers = []string{
+		"fastify.get(", "fastify.post(", "fastify.put(", "fastify.delete(",
+		"fastify.patch(", "fastify.head(", "fastify.options(", "fastify.all(",
+	}
+	tsJsLowerVerbMarkers = []string{
+		".get(", ".post(", ".put(", ".delete(",
+		".patch(", ".head(", ".options(", ".all(",
+	}
+	tsJsNestDecoratorMarkers = []string{
+		"@Get(", "@Post(", "@Put(", "@Delete(",
+		"@Patch(", "@Head(", "@Options(", "@All(",
+	}
+	pyLowerVerbMarkers = []string{
+		".get(", ".post(", ".put(", ".delete(", ".patch(", ".head(", ".options(",
+	}
+	pyRequestsVerbMarkers = []string{
+		"requests.get(", "requests.post(", "requests.put(", "requests.delete(",
+		"requests.patch(", "requests.head(", "requests.options(",
+	}
+	pyHTTPXVerbMarkers = []string{
+		"httpx.get(", "httpx.post(", "httpx.put(", "httpx.delete(",
+		"httpx.patch(", "httpx.head(", "httpx.options(",
+	}
+)
+
 var httpPatterns = []httpPattern{
 	// ---- Go providers ----
 	// Go 1.22+ net/http stdlib mux: HandleFunc("METHOD /path", h) / Handle("METHOD /path", h)
 	{
-		re:         regexp.MustCompile(`(?:Handle|HandleFunc)\(\s*["` + "`" + `](GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+(/[^"` + "`" + `]*)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
-		role:       RoleProvider,
-		methodGrp:  1,
-		pathGrp:    2,
-		handlerGrp: 3,
-		framework:  "net/http",
-		confidence: 0.95,
-		languages:  []string{"go"},
-		isNetHTTP:  true,
+		re:                   regexp.MustCompile(`(?:Handle|HandleFunc)\(\s*["` + "`" + `](GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+(/[^"` + "`" + `]*)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
+		role:                 RoleProvider,
+		methodGrp:            1,
+		pathGrp:              2,
+		handlerGrp:           3,
+		framework:            "net/http",
+		confidence:           0.95,
+		languages:            []string{"go"},
+		mustContain:          "Handle",
+		anyMarkers:           []string{"Handle(", "HandleFunc("},
+		requireQuotedCallArg: true,
+		isNetHTTP:            true,
 	},
 	// Legacy net/http HandleFunc("/path", h) / Handle("/path", h) -> ANY
 	{
-		re:         regexp.MustCompile(`(?:Handle|HandleFunc)\(\s*["` + "`" + `](/[^"` + "`" + `]*)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
-		role:       RoleProvider,
-		method:     "ANY",
-		pathGrp:    1,
-		handlerGrp: 2,
-		framework:  "net/http",
-		confidence: 0.90,
-		languages:  []string{"go"},
-		isNetHTTP:  true,
+		re:                   regexp.MustCompile(`(?:Handle|HandleFunc)\(\s*["` + "`" + `](/[^"` + "`" + `]*)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
+		role:                 RoleProvider,
+		method:               "ANY",
+		pathGrp:              1,
+		handlerGrp:           2,
+		framework:            "net/http",
+		confidence:           0.90,
+		languages:            []string{"go"},
+		mustContain:          "Handle",
+		anyMarkers:           []string{"Handle(", "HandleFunc("},
+		requireQuotedCallArg: true,
+		isNetHTTP:            true,
 	},
 	// Gin / Echo / Chi router verb methods (both TitleCase and UPPERCASE on common router names)
 	{
-		re:         regexp.MustCompile(`(?:^|[^/])\b(?:r|g|e|router|group|api|v\d+|mux|app|srv|server)\.(Get|Post|Put|Delete|Patch|Head|Options|GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\(\s*["` + "`" + `]([^"` + "`" + `]*)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
-		role:       RoleProvider,
-		methodGrp:  1,
-		pathGrp:    2,
-		handlerGrp: 3,
-		framework:  "gin/echo/chi",
-		confidence: 0.90,
-		languages:  []string{"go"},
+		re:                   regexp.MustCompile(`(?:^|[^/])\b(?:r|g|e|router|group|api|v\d+|mux|app|srv|server)\.(Get|Post|Put|Delete|Patch|Head|Options|GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\(\s*["` + "`" + `]([^"` + "`" + `]*)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
+		role:                 RoleProvider,
+		methodGrp:            1,
+		pathGrp:              2,
+		handlerGrp:           3,
+		framework:            "gin/echo/chi",
+		confidence:           0.90,
+		languages:            []string{"go"},
+		anyMarkers:           goAllRouterVerbMarkers,
+		requireQuotedCallArg: true,
 	},
 	// Arbitrary receiver uppercase verb (Gin/Echo/Fiber: usersGroup.GET("/...", h))
 	{
-		re:         regexp.MustCompile(`\.(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\(\s*["` + "`" + `]([^"` + "`" + `]*)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
-		role:       RoleProvider,
-		methodGrp:  1,
-		pathGrp:    2,
-		handlerGrp: 3,
-		framework:  "gin/echo/chi",
-		confidence: 0.88,
-		languages:  []string{"go"},
+		re:                   regexp.MustCompile(`\.(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\(\s*["` + "`" + `]([^"` + "`" + `]*)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
+		role:                 RoleProvider,
+		methodGrp:            1,
+		pathGrp:              2,
+		handlerGrp:           3,
+		framework:            "gin/echo/chi",
+		confidence:           0.88,
+		languages:            []string{"go"},
+		anyMarkers:           goUpperRouterVerbMarkers,
+		requireQuotedCallArg: true,
 	},
 	// Tracked Go router/group/Chi callback receiver TitleCase verb (e.g. users.Get("/...", h))
 	{
@@ -1223,27 +1303,34 @@ var httpPatterns = []httpPattern{
 		framework:                "gin/echo/chi",
 		confidence:               0.88,
 		languages:                []string{"go"},
+		anyMarkers:               goTitleRouterVerbMarkers,
+		requireQuotedCallArg:     true,
 		requireTrackedGoReceiver: true,
 	},
 
 	// ---- Go consumers ----
 	{
-		re:         regexp.MustCompile(`\bhttp\.(Get|Post|Head)\(\s*["` + "`" + `]([^"` + "`" + `]+)["` + "`" + `]`),
-		role:       RoleConsumer,
-		methodGrp:  1,
-		pathGrp:    2,
-		framework:  "net/http",
-		confidence: 0.90,
-		languages:  []string{"go"},
+		re:                   regexp.MustCompile(`\bhttp\.(Get|Post|Head)\(\s*["` + "`" + `]([^"` + "`" + `]+)["` + "`" + `]`),
+		role:                 RoleConsumer,
+		methodGrp:            1,
+		pathGrp:              2,
+		framework:            "net/http",
+		confidence:           0.90,
+		languages:            []string{"go"},
+		mustContain:          "http.",
+		anyMarkers:           []string{"http.Get(", "http.Post(", "http.Head("},
+		requireQuotedCallArg: true,
 	},
 	{
-		re:         regexp.MustCompile(`\bhttp\.PostForm\(\s*["` + "`" + `]([^"` + "`" + `]+)["` + "`" + `]`),
-		role:       RoleConsumer,
-		method:     "POST",
-		pathGrp:    1,
-		framework:  "net/http",
-		confidence: 0.90,
-		languages:  []string{"go"},
+		re:                   regexp.MustCompile(`\bhttp\.PostForm\(\s*["` + "`" + `]([^"` + "`" + `]+)["` + "`" + `]`),
+		role:                 RoleConsumer,
+		method:               "POST",
+		pathGrp:              1,
+		framework:            "net/http",
+		confidence:           0.90,
+		languages:            []string{"go"},
+		anyMarkers:           []string{"http.PostForm("},
+		requireQuotedCallArg: true,
 	},
 	{
 		re:         regexp.MustCompile(`\bhttp\.NewRequest\(\s*(?:["` + "`" + `](GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)["` + "`" + `]|(http\.Method(?:Get|Post|Put|Delete|Patch|Head|Options)))\s*,\s*["` + "`" + `]([^"` + "`" + `]+)["` + "`" + `]`),
@@ -1253,62 +1340,74 @@ var httpPatterns = []httpPattern{
 		framework:  "net/http",
 		confidence: 0.90,
 		languages:  []string{"go"},
+		anyMarkers: []string{"http.NewRequest("},
 	},
 
 	// ---- TS/JS providers ----
 	{
-		re:         regexp.MustCompile(`\bfastify\.(get|post|put|delete|patch|head|options|all)\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]\s*(?:,\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?))?`),
-		role:       RoleProvider,
-		methodGrp:  1,
-		pathGrp:    2,
-		handlerGrp: 3,
-		framework:  "fastify",
-		confidence: 0.90,
-		languages:  []string{"typescript", "javascript"},
+		re:                   regexp.MustCompile(`\bfastify\.(get|post|put|delete|patch|head|options|all)\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]\s*(?:,\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?))?`),
+		role:                 RoleProvider,
+		methodGrp:            1,
+		pathGrp:              2,
+		handlerGrp:           3,
+		framework:            "fastify",
+		confidence:           0.90,
+		languages:            []string{"typescript", "javascript"},
+		mustContain:          "fastify.",
+		anyMarkers:           tsJsFastifyVerbMarkers,
+		requireQuotedCallArg: true,
 	},
 	{
-		re:          regexp.MustCompile(`\b([A-Za-z_$][\w$]*)\.(get|post|put|delete|patch|head|options|all)\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]\s*(?:,\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?))?`),
+		re:                   regexp.MustCompile(`\b([A-Za-z_$][\w$]*)\.(get|post|put|delete|patch|head|options|all)\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]\s*(?:,\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?))?`),
+		role:                 RoleProvider,
+		receiverGrp:          1,
+		methodGrp:            2,
+		pathGrp:              3,
+		handlerGrp:           4,
+		framework:            "express",
+		confidence:           0.90,
+		languages:            []string{"typescript", "javascript"},
+		anyMarkers:           tsJsLowerVerbMarkers,
+		requireQuotedCallArg: true,
+	},
+	{
+		re:                   regexp.MustCompile(`\b([A-Za-z_$][\w$]*)\.del\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]\s*(?:,\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?))?`),
+		role:                 RoleProvider,
+		method:               "DELETE",
+		receiverGrp:          1,
+		pathGrp:              2,
+		handlerGrp:           3,
+		framework:            "koa",
+		confidence:           0.85,
+		languages:            []string{"typescript", "javascript"},
+		anyMarkers:           []string{".del("},
+		requireQuotedCallArg: true,
+	},
+	{
+		re:          regexp.MustCompile(`@(Get|Post|Put|Delete|Patch|Head|Options|All)\(\s*(?:["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `])?\s*\)`),
 		role:        RoleProvider,
-		receiverGrp: 1,
-		methodGrp:   2,
-		pathGrp:     3,
-		handlerGrp:  4,
-		framework:   "express",
+		methodGrp:   1,
+		pathGrp:     2,
+		framework:   "nestjs",
 		confidence:  0.90,
 		languages:   []string{"typescript", "javascript"},
-	},
-	{
-		re:          regexp.MustCompile(`\b([A-Za-z_$][\w$]*)\.del\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]\s*(?:,\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?))?`),
-		role:        RoleProvider,
-		method:      "DELETE",
-		receiverGrp: 1,
-		pathGrp:     2,
-		handlerGrp:  3,
-		framework:   "koa",
-		confidence:  0.85,
-		languages:   []string{"typescript", "javascript"},
-	},
-	{
-		re:         regexp.MustCompile(`@(Get|Post|Put|Delete|Patch|Head|Options|All)\(\s*(?:["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `])?\s*\)`),
-		role:       RoleProvider,
-		methodGrp:  1,
-		pathGrp:    2,
-		framework:  "nestjs",
-		confidence: 0.90,
-		languages:  []string{"typescript", "javascript"},
+		mustContain: "@",
+		anyMarkers:  tsJsNestDecoratorMarkers,
 	},
 
 	// ---- TS/JS consumers ----
 	// fetch(url, opts?) uses balanced top-level options scanning for method.
 	{
-		re:          regexp.MustCompile(`\bfetch\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]`),
-		role:        RoleConsumer,
-		method:      "GET",
-		pathGrp:     1,
-		framework:   "fetch",
-		confidence:  0.70,
-		languages:   []string{"typescript", "javascript"},
-		isFetchCall: true,
+		re:                   regexp.MustCompile(`\bfetch\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]`),
+		role:                 RoleConsumer,
+		method:               "GET",
+		pathGrp:              1,
+		framework:            "fetch",
+		confidence:           0.70,
+		languages:            []string{"typescript", "javascript"},
+		anyMarkers:           []string{"fetch("},
+		requireQuotedCallArg: true,
+		isFetchCall:          true,
 	},
 	{
 		re:         regexp.MustCompile(`\baxios\.(get|post|put|delete|patch|head|options)(?:<[^<>()]*>)?\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]`),
@@ -1318,40 +1417,49 @@ var httpPatterns = []httpPattern{
 		framework:  "axios",
 		confidence: 0.90,
 		languages:  []string{"typescript", "javascript"},
+		anyMarkers: []string{"axios."},
 	},
 
 	// ---- Python providers ----
 	// FastAPI / Flask 2.x verb decorators: @app.get("/users/{id}") or @router.get("")
 	{
-		re:         regexp.MustCompile(`@[A-Za-z_]\w*\.(get|post|put|delete|patch|head|options)\(\s*["']([^"']*)["']`),
-		role:       RoleProvider,
-		methodGrp:  1,
-		pathGrp:    2,
-		framework:  "fastapi/flask",
-		confidence: 0.90,
-		languages:  []string{"python"},
+		re:                   regexp.MustCompile(`@[A-Za-z_]\w*\.(get|post|put|delete|patch|head|options)\(\s*["']([^"']*)["']`),
+		role:                 RoleProvider,
+		methodGrp:            1,
+		pathGrp:              2,
+		framework:            "fastapi/flask",
+		confidence:           0.90,
+		languages:            []string{"python"},
+		mustContain:          "@",
+		anyMarkers:           pyLowerVerbMarkers,
+		requireQuotedCallArg: true,
 	},
 	// Flask / Blueprint @app.route("/users/<int:id>", ..., methods=["GET", "POST"])
 	{
-		re:           regexp.MustCompile(`@[A-Za-z_]\w*\.route\(\s*["']([^"']*)["']`),
-		role:         RoleProvider,
-		method:       "GET",
-		pathGrp:      1,
-		isFlaskRoute: true,
-		framework:    "flask",
-		confidence:   0.90,
-		languages:    []string{"python"},
+		re:                   regexp.MustCompile(`@[A-Za-z_]\w*\.route\(\s*["']([^"']*)["']`),
+		role:                 RoleProvider,
+		method:               "GET",
+		pathGrp:              1,
+		isFlaskRoute:         true,
+		framework:            "flask",
+		confidence:           0.90,
+		languages:            []string{"python"},
+		mustContain:          "@",
+		anyMarkers:           []string{".route("},
+		requireQuotedCallArg: true,
 	},
 
 	// ---- Python consumers ----
 	{
-		re:         regexp.MustCompile(`\brequests\.(get|post|put|delete|patch|head|options)\(\s*f?["']([^"']+)["']`),
-		role:       RoleConsumer,
-		methodGrp:  1,
-		pathGrp:    2,
-		framework:  "requests",
-		confidence: 0.85,
-		languages:  []string{"python"},
+		re:          regexp.MustCompile(`\brequests\.(get|post|put|delete|patch|head|options)\(\s*f?["']([^"']+)["']`),
+		role:        RoleConsumer,
+		methodGrp:   1,
+		pathGrp:     2,
+		framework:   "requests",
+		confidence:  0.85,
+		languages:   []string{"python"},
+		mustContain: "requests.",
+		anyMarkers:  pyRequestsVerbMarkers,
 	},
 	{
 		re:         regexp.MustCompile(`\brequests\.request\(\s*["'](\w+)["']\s*,\s*f?["']([^"']+)["']`),
@@ -1361,15 +1469,18 @@ var httpPatterns = []httpPattern{
 		framework:  "requests",
 		confidence: 0.85,
 		languages:  []string{"python"},
+		anyMarkers: []string{"requests.request("},
 	},
 	{
-		re:         regexp.MustCompile(`\bhttpx\.(get|post|put|delete|patch|head|options)\(\s*f?["']([^"']+)["']`),
-		role:       RoleConsumer,
-		methodGrp:  1,
-		pathGrp:    2,
-		framework:  "httpx",
-		confidence: 0.85,
-		languages:  []string{"python"},
+		re:          regexp.MustCompile(`\bhttpx\.(get|post|put|delete|patch|head|options)\(\s*f?["']([^"']+)["']`),
+		role:        RoleConsumer,
+		methodGrp:   1,
+		pathGrp:     2,
+		framework:   "httpx",
+		confidence:  0.85,
+		languages:   []string{"python"},
+		mustContain: "httpx.",
+		anyMarkers:  pyHTTPXVerbMarkers,
 	},
 	{
 		re:         regexp.MustCompile(`\bhttpx\.request\(\s*["'](\w+)["']\s*,\s*f?["']([^"']+)["']`),
@@ -1379,6 +1490,7 @@ var httpPatterns = []httpPattern{
 		framework:  "httpx",
 		confidence: 0.85,
 		languages:  []string{"python"},
+		anyMarkers: []string{"httpx.request("},
 	},
 }
 
@@ -1397,6 +1509,38 @@ var (
 	expressRouterAssignRE = regexp.MustCompile(`(?m)^[ \t]*(?:(?:export\s+)?(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)(?:\s*:\s*[^=\n]+)?\s*=\s*(?:[A-Za-z_$][\w$]*\.)*Router\s*\(`)
 	expressUseRE          = regexp.MustCompile(`\b([A-Za-z_$][\w$]*)\.use\s*\(`)
 	expressRouteRecvRE    = regexp.MustCompile(`\b([A-Za-z_$][\w$]*)\.(?:get|post|put|delete|patch|head|options|all|del)\(\s*["'` + "`" + `]`)
+)
+
+var (
+	goBytesHandlePrefix = []byte("Handle")
+	goBytesHandleCall   = []byte("Handle(")
+	goBytesHandleFunc   = []byte("HandleFunc(")
+	goBytesHTTPDot      = []byte("http.")
+	goHTTPPkgMarkers    = [][]byte{
+		[]byte("http.Get("),
+		[]byte("http.Post("),
+		[]byte("http.PostForm("),
+		[]byte("http.Head("),
+		[]byte("http.NewRequest"),
+	}
+	goUpperVerbByteMarkers = [][]byte{
+		[]byte(".GET("),
+		[]byte(".POST("),
+		[]byte(".PUT("),
+		[]byte(".DELETE("),
+		[]byte(".PATCH("),
+		[]byte(".HEAD("),
+		[]byte(".OPTIONS("),
+	}
+	goTitleVerbByteMarkers = [][]byte{
+		[]byte(".Get("),
+		[]byte(".Post("),
+		[]byte(".Put("),
+		[]byte(".Delete("),
+		[]byte(".Patch("),
+		[]byte(".Head("),
+		[]byte(".Options("),
+	}
 )
 
 var prefilterMarkers = map[string][][]byte{
@@ -1454,6 +1598,113 @@ var tsJsMarkers = [][]byte{
 	[]byte("@All("),
 }
 
+func isASCIIRegexSpace(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '\f':
+		return true
+	default:
+		return false
+	}
+}
+
+// hasPotentialGoHTTPContract performs a zero-allocation prefilter on Go source
+// bytes before maskComments, rejecting files whose only matches are non-HTTP
+// TitleCase calls such as db.Get(key), m.Put(k, v), tree.Delete(k), or pool.Get().
+func hasPotentialGoHTTPContract(src []byte) bool {
+	if bytes.Contains(src, goBytesHandlePrefix) {
+		if bytes.Contains(src, goBytesHandleCall) || bytes.Contains(src, goBytesHandleFunc) {
+			return true
+		}
+	}
+	if bytes.Contains(src, goBytesHTTPDot) {
+		for _, m := range goHTTPPkgMarkers {
+			if bytes.Contains(src, m) {
+				return true
+			}
+		}
+	}
+	for _, m := range goUpperVerbByteMarkers {
+		if bytes.Contains(src, m) {
+			return true
+		}
+	}
+	for _, m := range goTitleVerbByteMarkers {
+		rem := src
+		for {
+			idx := bytes.Index(rem, m)
+			if idx < 0 {
+				break
+			}
+			after := idx + len(m)
+			k := after
+			for k < len(rem) && isASCIIRegexSpace(rem[k]) {
+				k++
+			}
+			if k < len(rem) {
+				c := rem[k]
+				if c == '"' || c == '`' {
+					return true
+				}
+				if c == '/' && k+1 < len(rem) && (rem[k+1] == '/' || rem[k+1] == '*') {
+					return true
+				}
+			}
+			rem = rem[after:]
+		}
+	}
+	return false
+}
+
+func quoteCharsForLang(normLang string) string {
+	switch normLang {
+	case "go":
+		return "\"`"
+	case "python":
+		return "\"'"
+	default:
+		return "\"'`"
+	}
+}
+
+func isQuoteChar(b byte, quoteChars string) bool {
+	for i := 0; i < len(quoteChars); i++ {
+		if b == quoteChars[i] {
+			return true
+		}
+	}
+	return false
+}
+
+func textHasAnyPatternMarker(text string, markers []string, requireQuotedCallArg bool, quoteChars string) bool {
+	if !requireQuotedCallArg {
+		for _, m := range markers {
+			if strings.Contains(text, m) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, m := range markers {
+		rem := text
+		for {
+			idx := strings.Index(rem, m)
+			if idx < 0 {
+				break
+			}
+			after := idx + len(m)
+			k := after
+			for k < len(rem) && isASCIIRegexSpace(rem[k]) {
+				k++
+			}
+			if k < len(rem) && isQuoteChar(rem[k], quoteChars) {
+				return true
+			}
+			rem = rem[after:]
+		}
+	}
+	return false
+}
+
 // ExtractHTTPFromSource extracts HTTP contracts from src without pre-extracted
 // symbols. It is a convenience wrapper around ExtractHTTP.
 func ExtractHTTPFromSource(lang, filePath string, src []byte) []HTTPContract {
@@ -1472,7 +1723,11 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 	if normLang == "" {
 		return nil
 	}
-	if markers, ok := prefilterMarkers[normLang]; ok && !hasAnyMarker(src, markers) {
+	if normLang == "go" {
+		if !hasPotentialGoHTTPContract(src) {
+			return nil
+		}
+	} else if markers, ok := prefilterMarkers[normLang]; ok && !hasAnyMarker(src, markers) {
 		return nil
 	}
 
@@ -1527,9 +1782,19 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 		sitePos    int
 	}
 	bestByKey := make(map[dedupKey]HTTPContract)
+	quoteChars := quoteCharsForLang(normLang)
 
 	for _, pat := range httpPatterns {
 		if !patternMatchesLang(pat.languages, normLang) {
+			continue
+		}
+		if pat.requireTrackedGoReceiver && len(goGroupBindings) == 0 {
+			continue
+		}
+		if pat.mustContain != "" && !strings.Contains(text, pat.mustContain) {
+			continue
+		}
+		if len(pat.anyMarkers) > 0 && !textHasAnyPatternMarker(text, pat.anyMarkers, pat.requireQuotedCallArg, quoteChars) {
 			continue
 		}
 		matches := pat.re.FindAllStringSubmatchIndex(text, -1)
@@ -1911,19 +2176,19 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				method = NormalizeHTTPMethod(method)
 				cid := CanonicalContractID(method, normPath)
 				c := HTTPContract{
-					ContractID:     cid,
-					Method:         method,
-					Path:           normPath,
-					WirePath:       wirePath,
-					RawPath:        rawPath,
-					ParamNames:     paramNames,
-					Role:           pat.role,
-					Framework:      framework,
-					Lang:           normLang,
-					FilePath:       filePath,
-					Line:           lineNum,
-					SymbolName:     symName,
-					HandlerName:    handlerName,
+					ContractID:          cid,
+					Method:              method,
+					Path:                normPath,
+					WirePath:            wirePath,
+					RawPath:             rawPath,
+					ParamNames:          paramNames,
+					Role:                pat.role,
+					Framework:           framework,
+					Lang:                normLang,
+					FilePath:            filePath,
+					Line:                lineNum,
+					SymbolName:          symName,
+					HandlerName:         handlerName,
 					Confidence:          confidence,
 					Subtree:             subtree,
 					NoImplicitHead:      noImplicitHead,
