@@ -361,7 +361,39 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 	}
 	rawExtEnv, _ := os.ReadFile(envDump)
 	if !strings.Contains(string(rawExtEnv), "TREEDB_REVIEW_PREGATHER=0") {
-		t.Fatalf("expected TREEDB_REVIEW_PREGATHER=0 when pi-treedb extension is attached, got:\n%s", rawExtEnv)
+		t.Fatalf("expected TREEDB_REVIEW_PREGATHER=0 when Go supplies dossier with pi-treedb attached, got:\n%s", rawExtEnv)
+	}
+
+	// 3. When Go obtains no usable dossier (e.g. MCP unavailable/empty) or when
+	//    BuildCommand is called directly (raw launcher path), do NOT force
+	//    TREEDB_REVIEW_PREGATHER=0 so an attached extension is not suppressed.
+	rNoDossier := &CLIRunner{
+		Runner:    config.AutoReviewRunnerPi,
+		Bin:       fakePi,
+		Extension: "/opt/packages/pi-treedb/dist/index.js",
+		RealHome:  realHome,
+		Timeout:   5 * time.Second,
+	}
+	if _, err := rNoDossier.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 722, BaseSHA: baseSHA, HeadSHA: headSHA}); err != nil {
+		t.Fatalf("empty-dossier pi-treedb Review failed: %v", err)
+	}
+	rawNoDossierEnv, _ := os.ReadFile(envDump)
+	if !strings.Contains(string(rawNoDossierEnv), "TREEDB_REVIEW_PREGATHER=<unset>") {
+		t.Fatalf("did not expect TREEDB_REVIEW_PREGATHER=0 when Go supplies no dossier, got:\n%s", rawNoDossierEnv)
+	}
+	h, ok := LookupHarness(config.AutoReviewRunnerPi)
+	if !ok {
+		t.Fatal("pi harness missing")
+	}
+	rawCmd, err := h.BuildCommand(rExt, ReviewRequest{Repo: "tree-db/demo", PRNumber: 723, BaseSHA: baseSHA, HeadSHA: headSHA}, "raw prompt", mcpSrv.URL)
+	if err != nil {
+		t.Fatalf("BuildCommand failed: %v", err)
+	}
+	if rawCmd.CleanupDir != "" {
+		defer os.RemoveAll(rawCmd.CleanupDir)
+	}
+	if _, forced := rawCmd.ExtraEnv["TREEDB_REVIEW_PREGATHER"]; forced {
+		t.Fatalf("did not expect raw BuildCommand ExtraEnv to force TREEDB_REVIEW_PREGATHER, got %+v", rawCmd.ExtraEnv)
 	}
 }
 

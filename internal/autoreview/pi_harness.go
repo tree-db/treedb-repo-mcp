@@ -141,7 +141,6 @@ func (piHarness) BuildCommand(r *CLIRunner, req ReviewRequest, prompt, mcpURL st
 			"TREEDB_PI_AUTO_MEMORY":   "0",
 			"TREEDB_PI_AUTO_PRESENCE": "0",
 			"TREEDB_PI_PUSH":          "0",
-			"TREEDB_REVIEW_PREGATHER": "0",
 		},
 		CleanupDir: tempDir,
 	}, nil
@@ -190,7 +189,6 @@ func (piHarness) buildFollowUpCommand(r *CLIRunner, tempDir, prompt string) harn
 			"TREEDB_PI_AUTO_MEMORY":   "0",
 			"TREEDB_PI_AUTO_PRESENCE": "0",
 			"TREEDB_PI_PUSH":          "0",
-			"TREEDB_REVIEW_PREGATHER": "0",
 		},
 	}
 }
