@@ -1391,6 +1391,24 @@ func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
 					t.Fatalf("expected no partial target dir %q after failed stdin import", dstDBDir)
 				}
 				assertNoStrayImportStagingDirs(t, parentDir)
+
+				// Stdin into an existing empty dir also emits the actionable hint.
+				existingEmpty := filepath.Join(parentDir, "stdin-existing-empty")
+				if err := os.MkdirAll(existingEmpty, 0o755); err != nil {
+					t.Fatalf("mkdir existingEmpty: %v", err)
+				}
+				impOut.Reset()
+				impErr.Reset()
+				err = execDBImportJSONL([]string{
+					"--db", existingEmpty,
+					"--in", "-",
+				}, bytes.NewReader(rawJSONL), &impOut, &impErr)
+				if err == nil {
+					t.Fatalf("expected stdin auto import into existing empty dir to fail without rewind")
+				}
+				if !strings.Contains(err.Error(), "--durability-profile command_wal_durable") {
+					t.Fatalf("expected actionable stdin hint for existing empty dir, got: %v", err)
+				}
 			})
 
 			// Non-regular FIFO input cannot be rewound on retry and must fail fast
@@ -1576,158 +1594,89 @@ func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
 		})
 	}
 
-	// 3. Sub-staged publish isolation: concurrent entries in dstDir (whether
-	// non-colliding or colliding mid-publish at file or directory level) are
-	// never overwritten or deleted on publish conflict or cleanup.
-	t.Run("sub_staged_publish_fails_closed_on_concurrent_entry", func(t *testing.T) {
-		t.Run("unexpected_non_colliding_entry", func(t *testing.T) {
-			dstDir := t.TempDir()
-			subStageDir, err := os.MkdirTemp(dstDir, ".treedb-import-stage-*")
-			if err != nil {
-				t.Fatalf("MkdirTemp subStageDir: %v", err)
-			}
-			if err := os.WriteFile(filepath.Join(subStageDir, "durability_profile.json"), []byte(`{"profile":"command_wal_durable"}`), 0o600); err != nil {
+	// 3. renameDirNoReplace must fail closed with os.ErrExist against both an
+	// existing regular file and an existing empty directory without replacing
+	// either, and succeed when dst does not exist.
+	t.Run("rename_dir_no_replace_fails_closed", func(t *testing.T) {
+		t.Run("existing_file", func(t *testing.T) {
+			root := t.TempDir()
+			srcDir := filepath.Join(root, "staged")
+			if err := os.MkdirAll(srcDir, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			// Simulate another process concurrently creating a file in dstDir.
-			foreignPath := filepath.Join(dstDir, "concurrent-foreign-file.txt")
-			if err := os.WriteFile(foreignPath, []byte("do-not-delete"), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(srcDir, "marker"), []byte("staged"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := publishSubStagedDir(subStageDir, dstDir); err == nil {
-				t.Fatalf("expected publishSubStagedDir to fail closed when concurrent entry exists")
+			dstFile := filepath.Join(root, "existing-file")
+			if err := os.WriteFile(dstFile, []byte("do-not-overwrite"), 0o600); err != nil {
+				t.Fatal(err)
 			}
-			// Cleanup removes only our private subStageDir.
-			if err := os.RemoveAll(subStageDir); err != nil {
-				t.Fatalf("remove subStageDir: %v", err)
+			if err := renameDirNoReplace(srcDir, dstFile); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("renameDirNoReplace(dir, existingFile) = %v, want os.ErrExist", err)
 			}
-			got, err := os.ReadFile(foreignPath)
-			if err != nil || string(got) != "do-not-delete" {
-				t.Fatalf("concurrent foreign file was damaged or removed: data=%q err=%v", string(got), err)
+			got, err := os.ReadFile(dstFile)
+			if err != nil || string(got) != "do-not-overwrite" {
+				t.Fatalf("existing file damaged: data=%q err=%v", string(got), err)
 			}
-			if _, err := os.Stat(filepath.Join(dstDir, "durability_profile.json")); !os.IsNotExist(err) {
-				t.Fatalf("expected staged entry not to be published on conflict (err=%v)", err)
+			if _, err := os.Stat(filepath.Join(srcDir, "marker")); err != nil {
+				t.Fatalf("expected srcDir to remain intact after rejected rename: %v", err)
 			}
 		})
 
-		t.Run("mid_publish_colliding_file_never_overwritten_and_rolls_back", func(t *testing.T) {
-			dstDir := t.TempDir()
-			subStageDir, err := os.MkdirTemp(dstDir, ".treedb-import-stage-*")
+		t.Run("existing_empty_dir", func(t *testing.T) {
+			root := t.TempDir()
+			srcDir := filepath.Join(root, "staged")
+			if err := os.MkdirAll(srcDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(srcDir, "marker"), []byte("staged"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dstDir := filepath.Join(root, "existing-empty-dir")
+			if err := os.MkdirAll(dstDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			beforeInfo, err := os.Stat(dstDir)
 			if err != nil {
-				t.Fatalf("MkdirTemp subStageDir: %v", err)
-			}
-			// Stage an earlier file, a colliding file, and a subdirectory.
-			if err := os.WriteFile(filepath.Join(subStageDir, "aaa_first.bin"), []byte("staged-first"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(subStageDir, "durability_profile.json"), []byte("staged-overwrite"), 0o600); err != nil {
+			if err := renameDirNoReplace(srcDir, dstDir); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("renameDirNoReplace(dir, existingEmptyDir) = %v, want os.ErrExist", err)
+			}
+			afterInfo, err := os.Stat(dstDir)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.MkdirAll(filepath.Join(subStageDir, "maindb"), 0o755); err != nil {
-				t.Fatal(err)
+			if !os.SameFile(beforeInfo, afterInfo) {
+				t.Fatalf("existing empty dir inode changed after rejected rename")
 			}
-			if err := os.WriteFile(filepath.Join(subStageDir, "maindb", "index.db"), []byte("staged-index"), 0o600); err != nil {
-				t.Fatal(err)
+			if entries, err := os.ReadDir(dstDir); err != nil || len(entries) != 0 {
+				t.Fatalf("existing empty dir should remain empty, got %v (err=%v)", entries, err)
 			}
-
-			// Simulate a file appearing at the exact colliding path after the initial
-			// directory check by calling publishSubStagedTree directly.
-			collidingPath := filepath.Join(dstDir, "durability_profile.json")
-			if err := os.WriteFile(collidingPath, []byte("existing-do-not-overwrite"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			err = publishSubStagedTree(subStageDir, dstDir)
-			if !errors.Is(err, os.ErrExist) {
-				t.Fatalf("expected os.ErrExist on colliding file, got %v", err)
-			}
-			if err := os.RemoveAll(subStageDir); err != nil {
-				t.Fatalf("remove subStageDir: %v", err)
-			}
-			got, err := os.ReadFile(collidingPath)
-			if err != nil || string(got) != "existing-do-not-overwrite" {
-				t.Fatalf("colliding file was overwritten or removed: data=%q err=%v", string(got), err)
-			}
-			if _, err := os.Stat(filepath.Join(dstDir, "aaa_first.bin")); !os.IsNotExist(err) {
-				t.Fatalf("expected earlier linked file aaa_first.bin to be rolled back (err=%v)", err)
-			}
-			if _, err := os.Stat(filepath.Join(dstDir, "maindb")); !os.IsNotExist(err) {
-				t.Fatalf("expected maindb not to exist after rollback (err=%v)", err)
+			if _, err := os.Stat(filepath.Join(srcDir, "marker")); err != nil {
+				t.Fatalf("expected srcDir to remain intact after rejected rename: %v", err)
 			}
 		})
 
-		t.Run("mid_publish_colliding_dir_never_overwritten_and_rolls_back", func(t *testing.T) {
-			dstDir := t.TempDir()
-			subStageDir, err := os.MkdirTemp(dstDir, ".treedb-import-stage-*")
-			if err != nil {
-				t.Fatalf("MkdirTemp subStageDir: %v", err)
-			}
-			if err := os.WriteFile(filepath.Join(subStageDir, "aaa_first.bin"), []byte("staged-first"), 0o600); err != nil {
+		t.Run("missing_target_succeeds", func(t *testing.T) {
+			root := t.TempDir()
+			srcDir := filepath.Join(root, "staged")
+			if err := os.MkdirAll(srcDir, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.MkdirAll(filepath.Join(subStageDir, "maindb"), 0o755); err != nil {
+			if err := os.WriteFile(filepath.Join(srcDir, "marker"), []byte("published"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(subStageDir, "maindb", "index.db"), []byte("staged-index"), 0o600); err != nil {
-				t.Fatal(err)
+			dstDir := filepath.Join(root, "published-db")
+			if err := renameDirNoReplace(srcDir, dstDir); err != nil {
+				t.Fatalf("renameDirNoReplace(dir, missingDst): %v", err)
 			}
-
-			// Simulate concurrent maindb directory + file appearing mid-publish.
-			keepPath := filepath.Join(dstDir, "maindb", "keep.txt")
-			if err := os.MkdirAll(filepath.Dir(keepPath), 0o755); err != nil {
-				t.Fatal(err)
+			got, err := os.ReadFile(filepath.Join(dstDir, "marker"))
+			if err != nil || string(got) != "published" {
+				t.Fatalf("published marker mismatch: data=%q err=%v", string(got), err)
 			}
-			if err := os.WriteFile(keepPath, []byte("existing-dir-content"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			err = publishSubStagedTree(subStageDir, dstDir)
-			if !errors.Is(err, os.ErrExist) {
-				t.Fatalf("expected os.ErrExist on colliding dir, got %v", err)
-			}
-			if err := os.RemoveAll(subStageDir); err != nil {
-				t.Fatalf("remove subStageDir: %v", err)
-			}
-			got, err := os.ReadFile(keepPath)
-			if err != nil || string(got) != "existing-dir-content" {
-				t.Fatalf("colliding dir file was damaged or removed: data=%q err=%v", string(got), err)
-			}
-			if _, err := os.Stat(filepath.Join(dstDir, "aaa_first.bin")); !os.IsNotExist(err) {
-				t.Fatalf("expected earlier linked file aaa_first.bin to be rolled back (err=%v)", err)
-			}
-		})
-
-		t.Run("mid_publish_file_colliding_with_staged_dir_never_overwritten", func(t *testing.T) {
-			dstDir := t.TempDir()
-			subStageDir, err := os.MkdirTemp(dstDir, ".treedb-import-stage-*")
-			if err != nil {
-				t.Fatalf("MkdirTemp subStageDir: %v", err)
-			}
-			if err := os.WriteFile(filepath.Join(subStageDir, "aaa_first.bin"), []byte("staged-first"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.MkdirAll(filepath.Join(subStageDir, "maindb"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(subStageDir, "maindb", "index.db"), []byte("staged-index"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-
-			// Simulate a concurrent regular file at dstDir/maindb colliding with staged dir maindb/.
-			collidingFile := filepath.Join(dstDir, "maindb")
-			if err := os.WriteFile(collidingFile, []byte("existing-file-at-dir-path"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := publishSubStagedTree(subStageDir, dstDir); err == nil {
-				t.Fatalf("expected publishSubStagedTree to fail when staged dir collides with existing regular file")
-			}
-			if err := os.RemoveAll(subStageDir); err != nil {
-				t.Fatalf("remove subStageDir: %v", err)
-			}
-			got, err := os.ReadFile(collidingFile)
-			if err != nil || string(got) != "existing-file-at-dir-path" {
-				t.Fatalf("colliding file at dir path was overwritten or removed: data=%q err=%v", string(got), err)
-			}
-			if _, err := os.Stat(filepath.Join(dstDir, "aaa_first.bin")); !os.IsNotExist(err) {
-				t.Fatalf("expected earlier linked file aaa_first.bin to be rolled back (err=%v)", err)
+			if _, err := os.Stat(srcDir); !os.IsNotExist(err) {
+				t.Fatalf("expected srcDir to be moved away, stat err=%v", err)
 			}
 		})
 	})

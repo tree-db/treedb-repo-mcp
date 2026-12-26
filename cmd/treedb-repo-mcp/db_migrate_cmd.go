@@ -845,119 +845,136 @@ func isDirEmptyOrMissing(dir string) bool {
 	return len(entries) == 0
 }
 
-func assertOnlyStageEntry(dstDir, subStageDir string) error {
-	stageBase := filepath.Base(subStageDir)
-	entries, err := os.ReadDir(dstDir)
+// probeJSONLRequiresCommandWAL scans only header/collection metadata lines from
+// a seekable regular JSONL file (skipping doc payloads) and tests collection
+// creation against a throwaway ProfileNoWALFast TreeDB in the OS temp dir,
+// always rewinding inFile to offset 0 before returning.
+func probeJSONLRequiresCommandWAL(
+	inFile *os.File,
+	inComp collections.JSONLCompression,
+	targetFormat collections.DocumentFormat,
+	overrides map[string]collections.DocumentFormat,
+	preserveBSON bool,
+	preserveTypedStorage bool,
+) (requiresCommandWAL bool, probeErr error, retErr error) {
+	defer func() {
+		if _, seekErr := inFile.Seek(0, io.SeekStart); seekErr != nil && retErr == nil {
+			retErr = fmt.Errorf("rewind input after durability probe: %w", seekErr)
+		}
+	}()
+
+	peekBR := bufio.NewReaderSize(inFile, 256*1024)
+	comp, err := detectStreamCompression(peekBR, inComp)
 	if err != nil {
-		return fmt.Errorf("inspect target dir %q: %w", dstDir, err)
+		return false, nil, err
 	}
-	for _, e := range entries {
-		if e.Name() != stageBase {
-			return fmt.Errorf("target dir %q was concurrently populated (unexpected entry %q)", dstDir, e.Name())
+	var lineBR *bufio.Reader
+	switch comp {
+	case collections.JSONLCompressionNone:
+		lineBR = peekBR
+	case collections.JSONLCompressionZstd:
+		zr, zErr := zstd.NewReader(peekBR)
+		if zErr != nil {
+			return false, nil, nil
 		}
-	}
-	return nil
-}
-
-func publishSubStagedDir(subStageDir, dstDir string) error {
-	if err := assertOnlyStageEntry(dstDir, subStageDir); err != nil {
-		return err
-	}
-	return publishSubStagedTree(subStageDir, dstDir)
-}
-
-// publishSubStagedTree publishes top-level entries from subStageDir into dstDir
-// without replacing any concurrent entry and while preserving directory and file
-// inodes (required by TreeDB's durable dependency manifest namespace parent
-// identity checks):
-//   - Regular files are published via kernel-atomic os.Link (fails with
-//     os.ErrExist if any entry already exists at dstPath; never overwrites).
-//   - Subdirectories are published via os.Rename (preserves the exact directory
-//     and descendant inodes; kernel rename fails with ENOTDIR against an
-//     existing file and ENOTEMPTY/EEXIST against a non-empty directory, and Go's
-//     os.Rename returns os.ErrExist against an existing directory).
-//
-// On any error, only entries created/moved by this invocation are rolled back.
-func publishSubStagedTree(subStageDir, dstDir string) error {
-	entries, err := os.ReadDir(subStageDir)
-	if err != nil {
-		return fmt.Errorf("read staged import dir %q: %w", subStageDir, err)
-	}
-	// Link "LOCK" first when present so any concurrent opener observes the lock
-	// file immediately, then publish remaining entries deterministically.
-	sort.Slice(entries, func(i, j int) bool {
-		ni, nj := entries[i].Name(), entries[j].Name()
-		if ni == "LOCK" && nj != "LOCK" {
-			return true
+		defer zr.Close()
+		lineBR = bufio.NewReaderSize(zr, 256*1024)
+	case collections.JSONLCompressionGzip:
+		gr, gErr := gzip.NewReader(peekBR)
+		if gErr != nil {
+			return false, nil, nil
 		}
-		if nj == "LOCK" && ni != "LOCK" {
-			return false
-		}
-		return ni < nj
-	})
-
-	var linkedFiles []string
-	var movedDirs []string
-	topLevel := map[string]struct{}{
-		filepath.Base(subStageDir): {},
-	}
-	rollback := func() {
-		for i := len(linkedFiles) - 1; i >= 0; i-- {
-			_ = os.Remove(filepath.Join(dstDir, linkedFiles[i]))
-		}
-		for i := len(movedDirs) - 1; i >= 0; i-- {
-			name := movedDirs[i]
-			_ = os.Rename(filepath.Join(dstDir, name), filepath.Join(subStageDir, name))
-		}
+		defer func() { _ = gr.Close() }()
+		lineBR = bufio.NewReaderSize(gr, 256*1024)
+	default:
+		return false, nil, nil
 	}
 
-	for _, e := range entries {
-		name := e.Name()
-		srcPath := filepath.Join(subStageDir, name)
-		dstPath := filepath.Join(dstDir, name)
-		info, lstatErr := os.Lstat(srcPath)
-		if lstatErr != nil {
-			rollback()
-			return fmt.Errorf("stat staged entry %q: %w", srcPath, lstatErr)
+	probeSchemaLines := func(header []byte, cols [][]byte) (bool, error, error) {
+		if len(header) == 0 || len(cols) == 0 {
+			return false, nil, nil
 		}
-		switch {
-		case info.IsDir():
-			if mvErr := os.Rename(srcPath, dstPath); mvErr != nil {
-				rollback()
-				return fmt.Errorf("publish staged dir %q -> %q: %w", srcPath, dstPath, mvErr)
+		probeDir, mkErr := os.MkdirTemp("", "treedb-import-probe-*")
+		if mkErr != nil {
+			return false, nil, fmt.Errorf("create durability probe dir: %w", mkErr)
+		}
+		defer func() { _ = os.RemoveAll(probeDir) }()
+
+		var buf bytes.Buffer
+		h := sha256.New()
+		nl := []byte{'\n'}
+		buf.Write(header)
+		buf.Write(nl)
+		for _, colLine := range cols {
+			buf.Write(colLine)
+			buf.Write(nl)
+			_, _ = h.Write(colLine)
+			_, _ = h.Write(nl)
+		}
+		fmt.Fprintf(&buf, `{"type":"trailer","collections":%d,"documents":0,"sha256":"%s"}`+"\n",
+			len(cols), hex.EncodeToString(h.Sum(nil)))
+
+		backend, cleanup, openErr := openTreeDBRW(probeDir, treedb.ProfileNoWALFast)
+		if openErr != nil {
+			return false, nil, wrapDBOpenError("open durability probe db", probeDir, openErr)
+		}
+		mgr := collections.NewCollectionManager(backend)
+		falseVal := false
+		_, impErr := collections.ImportManagerJSONL(mgr, &buf, collections.ImportJSONLOptions{
+			TargetDocumentFormat:      targetFormat,
+			CollectionFormatOverrides: overrides,
+			PreserveBSON:              &preserveBSON,
+			PreserveTypedStorage:      &preserveTypedStorage,
+			Compression:               collections.JSONLCompressionNone,
+			BatchSize:                 1,
+			RebuildVectorIndexes:      &falseVal,
+			FlushAndCheckpoint:        &falseVal,
+		})
+		_ = errors.Join(mgr.Close(), cleanup())
+		if impErr != nil && isCommandWALRequiredErr(impErr) {
+			return true, impErr, nil
+		}
+		return false, nil, nil
+	}
+
+	var headerLine []byte
+	var colLines [][]byte
+	var scratch []byte
+	for {
+		line, nextScratch, eof, rErr := readFullLineInto(lineBR, scratch)
+		scratch = nextScratch
+		if rErr != nil {
+			return false, nil, nil
+		}
+		if eof {
+			break
+		}
+		trimmed := bytes.TrimSpace(line)
+		recType, typeErr := jsonparser.GetString(trimmed, "type")
+		if typeErr != nil {
+			continue
+		}
+		switch recType {
+		case "header":
+			if len(headerLine) == 0 {
+				headerLine = append([]byte(nil), trimmed...)
 			}
-			movedDirs = append(movedDirs, name)
-			topLevel[name] = struct{}{}
-		case info.Mode().IsRegular():
-			if linkErr := os.Link(srcPath, dstPath); linkErr != nil {
-				rollback()
-				return fmt.Errorf("link staged file %q -> %q: %w", srcPath, dstPath, linkErr)
+		case "collection":
+			nextLine, _, rwErr := rewriteCollectionLineForTypedStorage(trimmed, targetFormat, overrides, preserveBSON, preserveTypedStorage)
+			if rwErr != nil {
+				return false, nil, nil
 			}
-			linkedFiles = append(linkedFiles, name)
-			topLevel[name] = struct{}{}
-		default:
-			rollback()
-			return fmt.Errorf("unexpected non-regular entry %q (mode %s) in staged import", srcPath, info.Mode())
+			lineCopy := append([]byte(nil), nextLine...)
+			colLines = append(colLines, lineCopy)
+			if enabled, bErr := jsonparser.GetBoolean(lineCopy, "meta", "options", "column_store", "enabled"); bErr == nil && enabled {
+				need, pErr, fatalErr := probeSchemaLines(headerLine, [][]byte{lineCopy})
+				if fatalErr != nil || need {
+					return need, pErr, fatalErr
+				}
+			}
 		}
 	}
-
-	dstEntries, err := os.ReadDir(dstDir)
-	if err != nil {
-		rollback()
-		return fmt.Errorf("verify target dir %q after publish: %w", dstDir, err)
-	}
-	for _, e := range dstEntries {
-		if _, ok := topLevel[e.Name()]; !ok {
-			rollback()
-			return fmt.Errorf("target dir %q was concurrently populated during publish (unexpected entry %q)", dstDir, e.Name())
-		}
-	}
-	if rmErr := os.RemoveAll(subStageDir); rmErr != nil {
-		rollback()
-		return fmt.Errorf("remove published import staging subdir %q: %w", subStageDir, rmErr)
-	}
-	syncDirBestEffort(dstDir)
-	return nil
+	return probeSchemaLines(headerLine, colLines)
 }
 
 func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -1003,13 +1020,14 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	_, statErr := os.Stat(dstDir)
 	dstMissing := os.IsNotExist(statErr)
 	dstEmpty := dstMissing || isDirEmptyOrMissing(dstDir)
-	// When dstDir is missing, stage in a private sibling dir under parentDir and
-	// publish atomically via os.Rename. When dstDir already exists and is empty,
-	// stage in a private subdir inside dstDir so imports work under read-only
-	// parent directories, preserve dstDir's inode/mode/ownership/ACLs/mountpoint,
-	// and confine all retry/failure cleanup strictly to our own staging subdir.
-	// Existing non-empty targets import directly in-place.
-	useStaging := dstEmpty
+	// Use sibling staging only when dstDir does not yet exist, publishing via
+	// kernel-atomic renameDirNoReplace so concurrent target creation never gets
+	// overwritten. When dstDir already exists (empty or non-empty), import
+	// directly in place under TreeDB's native INIT.LOCK + LOCK (with a
+	// metadata-only durability probe in OS temp dir for empty targets) so we
+	// work under read-only parents and preserve dstDir's inode, permissions,
+	// ownership, ACLs, and mountpoint.
+	useStaging := dstMissing
 
 	profile := treedb.ProfileNoWALFast
 	switch durMode {
@@ -1102,29 +1120,12 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	var stats collections.ImportJSONLStats
 	var verifiedSHA string
 	if useStaging {
-		var stageParent, stagePattern string
-		if dstMissing {
-			stageParent = filepath.Dir(dstDir)
-			if err := os.MkdirAll(stageParent, 0o755); err != nil {
-				return fmt.Errorf("create target parent dir %q: %w", stageParent, err)
-			}
-			stagePattern = ".treedb-import-*"
-		} else {
-			stageParent = dstDir
-			stagePattern = ".treedb-import-stage-*"
+		parentDir := filepath.Dir(dstDir)
+		if err := os.MkdirAll(parentDir, 0o755); err != nil {
+			return fmt.Errorf("create target parent dir %q: %w", parentDir, err)
 		}
 		makeStage := func() (string, error) {
-			dir, mkErr := os.MkdirTemp(stageParent, stagePattern)
-			if mkErr != nil {
-				return "", mkErr
-			}
-			if !dstMissing {
-				if chkErr := assertOnlyStageEntry(dstDir, dir); chkErr != nil {
-					_ = os.RemoveAll(dir)
-					return "", chkErr
-				}
-			}
-			return dir, nil
+			return os.MkdirTemp(parentDir, ".treedb-import-*")
 		}
 		stagingDir, mkErr := makeStage()
 		if mkErr != nil {
@@ -1160,23 +1161,39 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		if err != nil {
 			return err
 		}
-		if dstMissing {
-			// Atomically publish verified staging DB to dstDir. os.Rename fails
-			// if another process concurrently created dstDir.
-			if err := os.Rename(stagingDir, dstDir); err != nil {
-				return fmt.Errorf("publish staged import %q -> %q: %w", stagingDir, dstDir, err)
-			}
-			keepStaging = true
-			syncDirBestEffort(stageParent)
-		} else {
-			if err := publishSubStagedDir(stagingDir, dstDir); err != nil {
-				return err
-			}
-			keepStaging = true
+		// Atomically publish verified staging DB to dstDir without replacing any
+		// concurrently created file or directory at dstDir.
+		if err := renameDirNoReplace(stagingDir, dstDir); err != nil {
+			return fmt.Errorf("publish staged import %q -> %q: %w", stagingDir, dstDir, err)
 		}
+		keepStaging = true
+		syncDirBestEffort(parentDir)
 	} else {
+		if dstEmpty && profile != treedb.ProfileCommandWALDurable && inputReplayable {
+			needCommandWAL, probeErr, fatalErr := probeJSONLRequiresCommandWAL(
+				inFile,
+				inComp,
+				targetFormat,
+				overrides,
+				preserveBSONVal,
+				preserveTypedVal,
+			)
+			if fatalErr != nil {
+				return fatalErr
+			}
+			if needCommandWAL {
+				if durMode == config.DurabilityProfileAuto {
+					profile = treedb.ProfileCommandWALDurable
+				} else {
+					return probeErr
+				}
+			}
+		}
 		stats, verifiedSHA, err = runOnce(dstDir, profile)
 		if err != nil {
+			if durMode == config.DurabilityProfileAuto && profile != treedb.ProfileCommandWALDurable && !inputReplayable && isCommandWALRequiredErr(err) {
+				return fmt.Errorf("%w (hint: input %q is not a seekable regular file and cannot be rewound for auto durability-profile retry; pass --durability-profile command_wal_durable or use a regular file with --in <file>)", err, inPath)
+			}
 			return err
 		}
 		syncDirBestEffort(dstDir)
