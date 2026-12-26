@@ -334,6 +334,7 @@ type MountedRepo struct {
 	AddedBy                    string
 	EmbedStatus                BackfillStatus
 	lastTouchedUnixNano        atomic.Int64
+	purgedAtActivityNano       atomic.Int64
 
 	mu         *sync.RWMutex
 	lifeMu     sync.Mutex
@@ -520,6 +521,7 @@ type MultiDaemon struct {
 	bgCtx       context.Context
 	fleetSched  *fleetScheduler
 	maintainSem chan struct{}
+	warmupSem   chan struct{}
 
 	backfillMu           sync.Mutex
 	backfillCh           chan string
@@ -569,10 +571,12 @@ type MultiDaemon struct {
 	githubAppProvider    *githubauth.AppTokenProvider
 	autoReviewHydrated   map[string]autoReviewHydratedEntry
 
-	nowFn func() time.Time // optional test hook; defaults to time.Now().UTC()
+	initialSyncConcurrency int              // optional test override; defaults to defaultInitialSyncConcurrency
+	nowFn                  func() time.Time // optional test hook; defaults to time.Now().UTC()
 }
 
 const (
+	defaultInitialSyncConcurrency = 4
 	// Tiered minimum GitHub poll intervals for unpinned repos without an
 	// explicit per-repo github_poll_interval override. Pinned repos and
 	// explicitly overridden repos keep their configured github_poll_interval.
@@ -661,13 +665,24 @@ func (m *MultiDaemon) purgeMountedRepoReadCachesIfIdle(mr *MountedRepo, now time
 		return false
 	}
 	st := mr.ActiveStore()
-	if st == nil || !st.HasRetainedReadCaches() {
+	if st == nil {
+		return false
+	}
+	var activityNano int64
+	if lastAct := m.repoQueryLastActivityAt(mr, now); !lastAct.IsZero() {
+		activityNano = lastAct.UnixNano()
+	}
+	needVectorTransitionPurge := activityNano > 0 && activityNano != mr.purgedAtActivityNano.Load()
+	if !st.HasRetainedReadCaches() && !needVectorTransitionPurge {
 		return false
 	}
 	if (mr.Daemon != nil && mr.Daemon.IsClosed()) || !m.isMountedRepoQueryIdle(mr, now) {
 		return false
 	}
 	st.PurgeReadCaches()
+	if activityNano > 0 {
+		mr.purgedAtActivityNano.Store(activityNano)
+	}
 	return true
 }
 
@@ -792,6 +807,7 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 		registryPath:   strings.TrimSpace(registryPath),
 		regConfig:      reg,
 		maintainSem:    make(chan struct{}, reg.EffectiveMaxConcurrentMaintenance()),
+		warmupSem:      make(chan struct{}, defaultInitialSyncConcurrency),
 		backfillCh:     make(chan string, 128),
 		backfillQueued: make(map[string]bool),
 	}
@@ -1074,6 +1090,10 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 		}
 		m.purgeMountedRepoReadCachesIfIdle(mr, m.now())
 	})
+	d.SetShouldWarmupVectorFn(func() bool {
+		return !m.isMountedRepoQueryIdle(mr, m.now())
+	})
+	d.SetVectorWarmupSem(m.warmupSem)
 	if !st.HasEmbedder() {
 		mr.EmbedStatus.SetState("disabled", "")
 	} else if st.NeedsEmbeddingBackfill() {
@@ -1490,43 +1510,209 @@ func (m *MultiDaemon) StartBackgroundSync(ctx context.Context) func() {
 	}
 }
 
-// StartInitialSync launches asynchronous startup synchronization for every mounted repository.
-// Embedding-enabled repos that have not yet been embedded run fast Stage 1 lexical-first
-// sync first and enqueue Stage 2 onto the serialized GPU backfill worker.
-func (m *MultiDaemon) StartInitialSync(ctx context.Context) func() {
-	repos := m.Repos()
-	lexicalFirst := m.RegistryConfigSnapshot().EffectiveLexicalFirstBackfill()
-	var wg sync.WaitGroup
-	for _, r := range repos {
-		mr := r
-		st := mr.ActiveStore()
-		if lexicalFirst && st != nil && st.HasEmbedder() && st.NeedsEmbeddingBackfill() {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				repoCtx, cancel := mr.repoContext(ctx)
-				defer cancel()
-				mr.EmbedStatus.SetState("pending", "")
-				if err := mr.Daemon.RunLexicalFirstSync(repoCtx); err != nil && repoCtx.Err() == nil {
-					m.logf("[%s] startup lexical-first sync warning: %v", mr.Name, err)
-				}
-				if repoCtx.Err() == nil {
-					m.enqueueBackfill(mr.Name)
-				}
-			}()
+// orderReposForInitialSync returns a priority-ordered copy of repos so pinned
+// and recently queried repositories synchronize first on startup while cold
+// unpinned mirrors drain behind them.
+func (m *MultiDaemon) orderReposForInitialSync(repos []*MountedRepo, now time.Time) []*MountedRepo {
+	if len(repos) <= 1 {
+		return append([]*MountedRepo(nil), repos...)
+	}
+	type rankedRepo struct {
+		mr           *MountedRepo
+		pinned       bool
+		lastActivity time.Time
+		lowerName    string
+	}
+	ranked := make([]rankedRepo, 0, len(repos))
+	for _, mr := range repos {
+		if mr == nil {
 			continue
 		}
-		repoCtx, cancel := mr.repoContext(ctx)
-		waitFn := mr.Daemon.StartInitialSync(repoCtx)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer cancel()
-			if waitFn != nil {
-				waitFn()
-			}
-		}()
+		ranked = append(ranked, rankedRepo{
+			mr:           mr,
+			pinned:       mr.IsPinned(),
+			lastActivity: m.repoQueryLastActivityAt(mr, now),
+			lowerName:    strings.ToLower(mr.Name),
+		})
 	}
+	slices.SortStableFunc(ranked, func(a, b rankedRepo) int {
+		if a.pinned != b.pinned {
+			if a.pinned {
+				return -1
+			}
+			return 1
+		}
+		if !a.lastActivity.Equal(b.lastActivity) {
+			if a.lastActivity.After(b.lastActivity) {
+				return -1
+			}
+			return 1
+		}
+		if a.lowerName != b.lowerName {
+			return strings.Compare(a.lowerName, b.lowerName)
+		}
+		return strings.Compare(a.mr.Name, b.mr.Name)
+	})
+	out := make([]*MountedRepo, len(ranked))
+	for i := range ranked {
+		out[i] = ranked[i].mr
+	}
+	return out
+}
+
+// StartInitialSync launches bounded asynchronous startup synchronization across
+// all mounted repositories (pinned and recently queried repos first).
+// Embedding-enabled repos that have not yet been embedded run fast Stage 1
+// lexical-first sync first and enqueue Stage 2 onto the serialized GPU backfill
+// worker; cold query-idle repos immediately release startup-paged read caches
+// once their startup sync completes.
+func (m *MultiDaemon) StartInitialSync(ctx context.Context) func() {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := m.now()
+	repos := m.orderReposForInitialSync(m.Repos(), now)
+	if len(repos) == 0 {
+		return func() {}
+	}
+	lexicalFirst := m.RegistryConfigSnapshot().EffectiveLexicalFirstBackfill()
+	limit := m.initialSyncConcurrency
+	if limit <= 0 {
+		limit = defaultInitialSyncConcurrency
+	}
+	if limit > len(repos) {
+		limit = len(repos)
+	}
+	sem := make(chan struct{}, limit)
+
+	for _, mr := range repos {
+		if st := mr.ActiveStore(); lexicalFirst && st != nil && st.HasEmbedder() && st.NeedsEmbeddingBackfill() {
+			mr.EmbedStatus.SetState("pending", "")
+		}
+	}
+
+	type syncJob struct {
+		mr     *MountedRepo
+		ctx    context.Context
+		cancel context.CancelFunc
+	}
+	jobs := make([]syncJob, 0, len(repos))
+	for _, mr := range repos {
+		repoCtx, cancel := mr.repoContext(ctx)
+		jobs = append(jobs, syncJob{mr: mr, ctx: repoCtx, cancel: cancel})
+	}
+
+	var wg sync.WaitGroup
+	initialWaveDispatched := make(chan struct{})
+	// Dispatch in priority order from a single coordinator goroutine so worker
+	// slots are granted strictly in pinned -> most-recently-queried -> name
+	// order, while any canceled repoCtx (e.g. RemoveRepo) skips queued slots
+	// without blocking behind busy workers. Retrying failed repos wait for
+	// initialWaveDispatched so untried repositories always receive their first
+	// startup attempt ahead of retries.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(initialWaveDispatched)
+		for _, job := range jobs {
+			if job.ctx.Err() != nil {
+				job.cancel()
+				continue
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-job.ctx.Done():
+				job.cancel()
+				continue
+			case <-ctx.Done():
+				job.cancel()
+				continue
+			}
+			if job.ctx.Err() != nil {
+				<-sem
+				job.cancel()
+				continue
+			}
+			wg.Add(1)
+			go func(j syncJob) {
+				defer wg.Done()
+				holdingSlot := true
+				acquireSlot := func(waitCtx context.Context) bool {
+					if holdingSlot {
+						return true
+					}
+					select {
+					case <-initialWaveDispatched:
+					case <-waitCtx.Done():
+						return false
+					case <-j.ctx.Done():
+						return false
+					case <-ctx.Done():
+						return false
+					}
+					select {
+					case sem <- struct{}{}:
+						if waitCtx.Err() != nil || j.ctx.Err() != nil {
+							<-sem
+							return false
+						}
+						holdingSlot = true
+						return true
+					case <-waitCtx.Done():
+						return false
+					case <-j.ctx.Done():
+						return false
+					case <-ctx.Done():
+						return false
+					}
+				}
+				releaseSlot := func() {
+					if holdingSlot {
+						holdingSlot = false
+						<-sem
+					}
+				}
+				defer releaseSlot()
+
+				var warmupDone <-chan struct{}
+				defer func() {
+					if warmupDone != nil {
+						select {
+						case <-warmupDone:
+							j.cancel()
+						default:
+							go func(ch <-chan struct{}, cancel context.CancelFunc) {
+								<-ch
+								cancel()
+							}(warmupDone, j.cancel)
+						}
+					} else {
+						j.cancel()
+					}
+				}()
+
+				mr := j.mr
+				if j.ctx.Err() != nil || mr.Daemon == nil || mr.Daemon.IsClosed() {
+					return
+				}
+				st := mr.ActiveStore()
+				if lexicalFirst && st != nil && st.HasEmbedder() && st.NeedsEmbeddingBackfill() {
+					mr.EmbedStatus.SetState("pending", "")
+					if err := mr.Daemon.RunLexicalFirstSync(j.ctx); err != nil && j.ctx.Err() == nil {
+						m.logf("[%s] startup lexical-first sync warning: %v", mr.Name, err)
+					}
+					if j.ctx.Err() == nil {
+						m.enqueueBackfill(mr.Name)
+					}
+				} else {
+					warmupDone = mr.Daemon.runInitialSyncWithSlot(j.ctx, acquireSlot, releaseSlot)
+				}
+				if j.ctx.Err() == nil {
+					m.purgeMountedRepoReadCachesIfIdle(mr, m.now())
+				}
+			}(job)
+		}
+	}()
 	return wg.Wait
 }
 
@@ -2664,19 +2850,30 @@ func (m *MultiDaemon) notifyAndPruneLeasesOnce(ctx context.Context) {
 
 func (m *MultiDaemon) runLeaseMonitor(ctx context.Context) {
 	// Check expiring/expired leases every 60s on a dedicated goroutine so
-	// periodic storage maintenance or idle repo eviction never delays the
-	// 5-minute lease warning window, and sweep idle mounted-repo read caches
-	// every 5m.
+	// periodic storage maintenance, vector-cache cleanup, or idle repo eviction
+	// never delays the 5-minute lease warning window.
 	leaseTicker := time.NewTicker(60 * time.Second)
 	defer leaseTicker.Stop()
-	sweepTicker := time.NewTicker(defaultIdleReadCacheSweepInterval)
-	defer sweepTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-leaseTicker.C:
 			m.notifyAndPruneLeasesOnce(ctx)
+		}
+	}
+}
+
+func (m *MultiDaemon) runIdleReadCacheSweeper(ctx context.Context) {
+	// Sweep idle mounted-repo read and prepared vector caches on an isolated
+	// goroutine so waiting for an in-flight vector cache build/close never blocks
+	// runLeaseMonitor's 60s lease-expiry notifications.
+	sweepTicker := time.NewTicker(defaultIdleReadCacheSweepInterval)
+	defer sweepTicker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
 		case <-sweepTicker.C:
 			m.purgeFleetIdleReadCaches(ctx, m.now())
 		}
@@ -2748,10 +2945,14 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 	}
 
 	var subWG sync.WaitGroup
-	subWG.Add(1)
+	subWG.Add(2)
 	go func() {
 		defer subWG.Done()
 		m.runLeaseMonitor(ctx)
+	}()
+	go func() {
+		defer subWG.Done()
+		m.runIdleReadCacheSweeper(ctx)
 	}()
 	defer subWG.Wait()
 

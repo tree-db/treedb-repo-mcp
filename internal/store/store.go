@@ -1201,7 +1201,18 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 		if flushErr := s.manager.FlushAll(); flushErr != nil {
 			return collections.TextIndexMaintenanceManagerStats{}, flushErr
 		}
+		var policy collections.TextIndexMaintenancePolicy
+		if !force {
+			policy = collections.TextIndexMaintenancePolicy{
+				MinDeletedDocuments:     1,
+				MinMicroPostingBlocks:   1,
+				MinDeltaPostingBlocks:   1,
+				MinStalePostings:        1,
+				MinRewritePostingBlocks: 1,
+			}
+		}
 		opts := collections.TextIndexMaintenanceOptions{
+			Policy:                            policy,
 			Force:                             force,
 			RunStorageCompaction:              compact,
 			RunStorageCompactionOnStorageDebt: compact,
