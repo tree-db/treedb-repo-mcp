@@ -231,13 +231,16 @@ func TestDashboardReadsDoNotBlockDuringSyncDurableOrRecordEvent(t *testing.T) {
 		readDuringSync <- nil
 	}()
 
+	// cs.syncMu is held by this goroutine until after select exits, so any actual
+	// stall behind SyncDurable deadlocks indefinitely; 5s avoids -race CPU jitter
+	// flakes on 2-vCPU CI runners without weakening the non-blocking invariant.
 	select {
 	case err := <-readDuringSync:
 		if err != nil {
 			cs.syncMu.Unlock()
 			t.Fatalf("operations blocked or failed during SyncDurable: %v", err)
 		}
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(5 * time.Second):
 		cs.syncMu.Unlock()
 		t.Fatal("DashboardSnapshotFiltered / RecentEvents / RecordEvent stalled behind SyncDurable")
 	}
@@ -248,7 +251,7 @@ func TestDashboardReadsDoNotBlockDuringSyncDurableOrRecordEvent(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SyncDurable failed after releasing syncMu: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("SyncDurable did not finish after releasing syncMu")
 	}
 
