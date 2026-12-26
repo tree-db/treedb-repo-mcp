@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -16,6 +17,7 @@ import (
 
 const (
 	defaultReviewContextCacheMaxEntries = 16
+	defaultReviewContextCacheMaxBytes   = 16 << 20 // 16 MiB total retained budget across base + evidence entries
 	defaultReviewContextCacheTTL        = 60 * time.Second
 
 	reviewCacheDefaultDepth      = 2
@@ -25,6 +27,8 @@ const (
 	reviewCacheDefaultMaxCallers = 40
 	reviewCacheMaxCallers        = 100
 )
+
+var errReviewCacheStoreSwapped = errors.New("review_context store swapped concurrently; retry")
 
 type reviewContextCacheKey struct {
 	repoName         string
@@ -44,6 +48,8 @@ type reviewContextCacheKey struct {
 type reviewContextCacheEntry struct {
 	key       reviewContextCacheKey
 	res       search.ReviewContextResponse
+	prep      *search.PreparedReviewContext
+	bytes     int64
 	expiresAt time.Time
 }
 
@@ -51,24 +57,34 @@ type reviewContextFlight struct {
 	done    chan struct{}
 	cancel  context.CancelFunc
 	waiters int
+	hasPrep bool
 	res     search.ReviewContextResponse
+	prep    *search.PreparedReviewContext
 	err     error
 }
 
 // reviewContextCache provides singleflight request coalescing with detached
 // waiter-refcounted cancellation and a strictly bounded short-TTL LRU cache
-// for commit-exact Engine.ReviewContext results. Zero value is ready to use.
+// (capped by both entry count and 16 MiB total retained bytes) for commit-exact
+// base PreparedReviewContext and incremental ReviewEvidence pages. Zero value is
+// ready to use.
 type reviewContextCache struct {
 	mu         sync.Mutex
 	maxEntries int
+	maxBytes   int64
 	ttl        time.Duration
 	nowFn      func() time.Time
 
-	gen      uint64
-	entries  map[reviewContextCacheKey]*list.Element
-	order    *list.List
-	inflight map[reviewContextCacheKey]*reviewContextFlight
-	running  map[*reviewContextFlight]struct{}
+	// Optional package-internal hooks for deterministic singleflight/drain tests.
+	prepareContextFn  func(ctx context.Context, target RepoTarget, opts search.ReviewContextOptions) (*search.PreparedReviewContext, error)
+	computeEvidenceFn func(ctx context.Context, target RepoTarget, prep *search.PreparedReviewContext, evOpts *search.ReviewEvidenceOptions) (*search.ReviewEvidence, error)
+
+	gen        uint64
+	totalBytes int64
+	entries    map[reviewContextCacheKey]*list.Element
+	order      *list.List
+	inflight   map[reviewContextCacheKey]*reviewContextFlight
+	running    map[*reviewContextFlight]struct{}
 }
 
 func (c *reviewContextCache) effectiveMaxEntries() int {
@@ -76,6 +92,13 @@ func (c *reviewContextCache) effectiveMaxEntries() int {
 		return c.maxEntries
 	}
 	return defaultReviewContextCacheMaxEntries
+}
+
+func (c *reviewContextCache) effectiveMaxBytes() int64 {
+	if c.maxBytes > 0 {
+		return c.maxBytes
+	}
+	return defaultReviewContextCacheMaxBytes
 }
 
 func (c *reviewContextCache) effectiveTTL() time.Duration {
@@ -92,65 +115,156 @@ func (c *reviewContextCache) now() time.Time {
 	return time.Now()
 }
 
-func (c *reviewContextCache) getLocked(key reviewContextCacheKey, now time.Time) (search.ReviewContextResponse, bool) {
+func (c *reviewContextCache) currentGen() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gen
+}
+
+func estimateReviewContextResponseBytes(res search.ReviewContextResponse) int64 {
+	return search.EstimateReviewContextResponseBytes(res)
+}
+
+func reviewCacheEntryBytes(res search.ReviewContextResponse, prep *search.PreparedReviewContext) int64 {
+	if prep != nil {
+		if b := prep.RetainedBytes(); b > 0 {
+			return b
+		}
+	}
+	return estimateReviewContextResponseBytes(res)
+}
+
+func (c *reviewContextCache) getEntryLocked(key reviewContextCacheKey, now time.Time) (search.ReviewContextResponse, *search.PreparedReviewContext, bool) {
 	if c.entries == nil || c.order == nil {
-		return search.ReviewContextResponse{}, false
+		return search.ReviewContextResponse{}, nil, false
 	}
 	elem, ok := c.entries[key]
 	if !ok {
-		return search.ReviewContextResponse{}, false
+		return search.ReviewContextResponse{}, nil, false
 	}
 	ent := elem.Value.(*reviewContextCacheEntry)
 	if !now.Before(ent.expiresAt) {
 		c.order.Remove(elem)
 		delete(c.entries, key)
-		return search.ReviewContextResponse{}, false
+		c.totalBytes -= ent.bytes
+		if c.totalBytes < 0 {
+			c.totalBytes = 0
+		}
+		return search.ReviewContextResponse{}, nil, false
 	}
 	c.order.MoveToFront(elem)
-	return cloneReviewContextResponse(ent.res), true
+	return cloneReviewContextResponse(ent.res), ent.prep, true
+}
+
+func (c *reviewContextCache) getLocked(key reviewContextCacheKey, now time.Time) (search.ReviewContextResponse, bool) {
+	res, _, ok := c.getEntryLocked(key, now)
+	return res, ok
 }
 
 func (c *reviewContextCache) putLocked(key reviewContextCacheKey, res search.ReviewContextResponse, now time.Time) {
+	c.putEntryLocked(key, res, nil, now)
+}
+
+func (c *reviewContextCache) putEntryLocked(
+	key reviewContextCacheKey,
+	res search.ReviewContextResponse,
+	prep *search.PreparedReviewContext,
+	now time.Time,
+) {
+	maxEntries := c.effectiveMaxEntries()
+	maxBytes := c.effectiveMaxBytes()
+	entryBytes := reviewCacheEntryBytes(res, prep)
+	expiresAt := now.Add(c.effectiveTTL())
+
+	if c.entries != nil && c.order != nil {
+		if elem, ok := c.entries[key]; ok {
+			oldEnt := elem.Value.(*reviewContextCacheEntry)
+			c.totalBytes -= oldEnt.bytes
+			if c.totalBytes < 0 {
+				c.totalBytes = 0
+			}
+			if entryBytes > maxBytes {
+				c.order.Remove(elem)
+				delete(c.entries, key)
+				return
+			}
+			oldEnt.res = res
+			oldEnt.prep = prep
+			oldEnt.bytes = entryBytes
+			oldEnt.expiresAt = expiresAt
+			c.totalBytes += entryBytes
+			c.order.MoveToFront(elem)
+			c.evictToBudgetLocked(maxEntries, maxBytes, elem)
+			return
+		}
+	}
+
+	// Skip caching single entries that exceed the total cache byte budget.
+	if entryBytes > maxBytes {
+		return
+	}
+
 	if c.entries == nil {
-		c.entries = make(map[reviewContextCacheKey]*list.Element, c.effectiveMaxEntries())
+		c.entries = make(map[reviewContextCacheKey]*list.Element, maxEntries)
 	}
 	if c.order == nil {
 		c.order = list.New()
 	}
-	expiresAt := now.Add(c.effectiveTTL())
-	if elem, ok := c.entries[key]; ok {
-		ent := elem.Value.(*reviewContextCacheEntry)
-		ent.res = res
-		ent.expiresAt = expiresAt
-		c.order.MoveToFront(elem)
-		return
-	}
-	maxEntries := c.effectiveMaxEntries()
-	for c.order.Len() >= maxEntries {
+
+	for c.order.Len() > 0 && (c.order.Len() >= maxEntries || c.totalBytes+entryBytes > maxBytes) {
 		back := c.order.Back()
 		if back == nil {
 			break
 		}
-		ent := back.Value.(*reviewContextCacheEntry)
+		victim := back.Value.(*reviewContextCacheEntry)
 		c.order.Remove(back)
-		delete(c.entries, ent.key)
+		delete(c.entries, victim.key)
+		c.totalBytes -= victim.bytes
+		if c.totalBytes < 0 {
+			c.totalBytes = 0
+		}
 	}
+
 	ent := &reviewContextCacheEntry{
 		key:       key,
 		res:       res,
+		prep:      prep,
+		bytes:     entryBytes,
 		expiresAt: expiresAt,
 	}
 	c.entries[key] = c.order.PushFront(ent)
+	c.totalBytes += entryBytes
 }
 
-// clear empties the LRU cache, bumps the generation so in-flight pre-swap
-// computations cannot repopulate the cache, cancels any remaining flights, and
-// returns done channels for all currently running flight goroutines so callers
-// (e.g. SwapStore) can drain them before closing an old Store.
+func (c *reviewContextCache) evictToBudgetLocked(maxEntries int, maxBytes int64, keep *list.Element) {
+	if c.order == nil {
+		return
+	}
+	for c.order.Len() > 0 && (c.order.Len() > maxEntries || c.totalBytes > maxBytes) {
+		back := c.order.Back()
+		if back == nil || back == keep {
+			break
+		}
+		victim := back.Value.(*reviewContextCacheEntry)
+		c.order.Remove(back)
+		delete(c.entries, victim.key)
+		c.totalBytes -= victim.bytes
+		if c.totalBytes < 0 {
+			c.totalBytes = 0
+		}
+	}
+}
+
+// clear empties the LRU cache, resets totalBytes to 0, bumps the generation so
+// in-flight pre-swap computations cannot repopulate the cache, cancels any
+// remaining flights, and returns done channels for all currently running flight
+// goroutines (both base and evidence flights) so callers (e.g. SwapStore) can
+// drain them before closing an old Store.
 func (c *reviewContextCache) clear() []<-chan struct{} {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.gen++
+	c.totalBytes = 0
 	c.entries = nil
 	c.order = nil
 	for k, f := range c.inflight {
@@ -168,8 +282,75 @@ func (c *reviewContextCache) clear() []<-chan struct{} {
 	return draining
 }
 
+func (c *reviewContextCache) waitFlight(
+	ctx context.Context,
+	key reviewContextCacheKey,
+	flight *reviewContextFlight,
+) (search.ReviewContextResponse, *search.PreparedReviewContext, error) {
+	select {
+	case <-flight.done:
+		if flight.err != nil {
+			return search.ReviewContextResponse{}, nil, flight.err
+		}
+		return cloneReviewContextResponse(flight.res), flight.prep, nil
+	case <-ctx.Done():
+		c.mu.Lock()
+		flight.waiters--
+		if flight.waiters == 0 {
+			flight.cancel()
+			if c.inflight[key] == flight {
+				delete(c.inflight, key)
+			}
+		}
+		c.mu.Unlock()
+		return search.ReviewContextResponse{}, nil, ctx.Err()
+	}
+}
+
+func (c *reviewContextCache) tryGetOrJoin(
+	ctx context.Context,
+	enforceGen bool,
+	expectedGen uint64,
+	key reviewContextCacheKey,
+) (search.ReviewContextResponse, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return search.ReviewContextResponse{}, true, err
+	}
+	c.mu.Lock()
+	if enforceGen && c.gen != expectedGen {
+		c.mu.Unlock()
+		return search.ReviewContextResponse{}, true, errReviewCacheStoreSwapped
+	}
+	if cached, ok := c.getLocked(key, c.now()); ok {
+		c.mu.Unlock()
+		return cached, true, nil
+	}
+	if flight, ok := c.inflight[key]; ok {
+		flight.waiters++
+		c.mu.Unlock()
+		res, _, err := c.waitFlight(ctx, key, flight)
+		return res, true, err
+	}
+	c.mu.Unlock()
+	return search.ReviewContextResponse{}, false, nil
+}
+
 func (c *reviewContextCache) do(
 	ctx context.Context,
+	key reviewContextCacheKey,
+	compute func(context.Context) (search.ReviewContextResponse, error),
+	shouldCache func(search.ReviewContextResponse) bool,
+) (search.ReviewContextResponse, error) {
+	return c.doWithGen(ctx, false, 0, key, compute, shouldCache)
+}
+
+func (c *reviewContextCache) doWithGen(
+	ctx context.Context,
+	enforceGen bool,
+	expectedGen uint64,
 	key reviewContextCacheKey,
 	compute func(context.Context) (search.ReviewContextResponse, error),
 	shouldCache func(search.ReviewContextResponse) bool,
@@ -182,6 +363,10 @@ func (c *reviewContextCache) do(
 	}
 
 	c.mu.Lock()
+	if enforceGen && c.gen != expectedGen {
+		c.mu.Unlock()
+		return search.ReviewContextResponse{}, errReviewCacheStoreSwapped
+	}
 	if cached, ok := c.getLocked(key, c.now()); ok {
 		c.mu.Unlock()
 		return cached, nil
@@ -230,7 +415,7 @@ func (c *reviewContextCache) do(
 				}
 				delete(c.running, flight)
 				if cacheable && c.gen == startGen && flightCtx.Err() == nil {
-					c.putLocked(key, toCache, c.now())
+					c.putEntryLocked(key, toCache, nil, c.now())
 				}
 				flight.res = res
 				flight.err = err
@@ -241,23 +426,121 @@ func (c *reviewContextCache) do(
 		}()
 	}
 
-	select {
-	case <-flight.done:
-		if flight.err != nil {
-			return search.ReviewContextResponse{}, flight.err
-		}
-		return cloneReviewContextResponse(flight.res), nil
-	case <-ctx.Done():
+	res, _, err := c.waitFlight(ctx, key, flight)
+	return res, err
+}
+
+func (c *reviewContextCache) doPrepared(
+	ctx context.Context,
+	key reviewContextCacheKey,
+	compute func(context.Context) (*search.PreparedReviewContext, error),
+	shouldCache func(search.ReviewContextResponse) bool,
+) (search.ReviewContextResponse, *search.PreparedReviewContext, error) {
+	return c.doPreparedWithGen(ctx, false, 0, key, compute, shouldCache)
+}
+
+func (c *reviewContextCache) doPreparedWithGen(
+	ctx context.Context,
+	enforceGen bool,
+	expectedGen uint64,
+	key reviewContextCacheKey,
+	compute func(context.Context) (*search.PreparedReviewContext, error),
+	shouldCache func(search.ReviewContextResponse) bool,
+) (search.ReviewContextResponse, *search.PreparedReviewContext, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return search.ReviewContextResponse{}, nil, err
+	}
+
+	for {
 		c.mu.Lock()
-		flight.waiters--
-		if flight.waiters == 0 {
-			flight.cancel()
-			if c.inflight[key] == flight {
-				delete(c.inflight, key)
-			}
+		if enforceGen && c.gen != expectedGen {
+			c.mu.Unlock()
+			return search.ReviewContextResponse{}, nil, errReviewCacheStoreSwapped
 		}
+		if cachedRes, cachedPrep, ok := c.getEntryLocked(key, c.now()); ok && cachedPrep != nil {
+			c.mu.Unlock()
+			return cachedRes, cachedPrep, nil
+		}
+
+		existing, hasInflight := c.inflight[key]
+		if hasInflight && !existing.hasPrep {
+			// Wait for a non-prepared flight on the same key to finish before starting a prepared flight.
+			existing.waiters++
+			c.mu.Unlock()
+			if _, _, err := c.waitFlight(ctx, key, existing); err != nil && ctx.Err() != nil {
+				return search.ReviewContextResponse{}, nil, ctx.Err()
+			}
+			continue
+		}
+
+		flight := existing
+		if hasInflight {
+			flight.waiters++
+			c.mu.Unlock()
+			return c.waitFlight(ctx, key, flight)
+		}
+
+		flightCtx, flightCancel := context.WithCancel(context.WithoutCancel(ctx))
+		flight = &reviewContextFlight{
+			done:    make(chan struct{}),
+			cancel:  flightCancel,
+			waiters: 1,
+			hasPrep: true,
+		}
+		if c.inflight == nil {
+			c.inflight = make(map[reviewContextCacheKey]*reviewContextFlight)
+		}
+		if c.running == nil {
+			c.running = make(map[*reviewContextFlight]struct{})
+		}
+		c.inflight[key] = flight
+		c.running[flight] = struct{}{}
+		startGen := c.gen
 		c.mu.Unlock()
-		return search.ReviewContextResponse{}, ctx.Err()
+
+		go func() {
+			defer flightCancel()
+			var (
+				prep *search.PreparedReviewContext
+				res  search.ReviewContextResponse
+				err  error
+			)
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("review_context singleflight panic: %v", r)
+				}
+				if err == nil && prep == nil {
+					err = errors.New("review_context failed closed: prepared review context is nil")
+				}
+				if err == nil {
+					res = prep.Response
+				}
+				cacheable := err == nil && flightCtx.Err() == nil && shouldCache != nil && shouldCache(res)
+				var toCache search.ReviewContextResponse
+				if cacheable {
+					toCache = cloneReviewContextResponse(res)
+				}
+				c.mu.Lock()
+				if c.inflight[key] == flight {
+					delete(c.inflight, key)
+				}
+				delete(c.running, flight)
+				if cacheable && c.gen == startGen && flightCtx.Err() == nil {
+					c.putEntryLocked(key, toCache, prep, c.now())
+				}
+				flight.res = res
+				flight.prep = prep
+				flight.err = err
+				close(flight.done)
+				c.mu.Unlock()
+			}()
+			prep, err = compute(flightCtx)
+		}()
+
+		return c.waitFlight(ctx, key, flight)
 	}
 }
 
@@ -367,9 +650,36 @@ func (s *Server) getReviewContext(
 		IncludeEvidence: isEvidence,
 		Evidence:        evOpts,
 	}
+	callPrepare := func(callCtx context.Context, callOpts search.ReviewContextOptions) (*search.PreparedReviewContext, error) {
+		if s.reviewCache.prepareContextFn != nil {
+			return s.reviewCache.prepareContextFn(callCtx, target, callOpts)
+		}
+		return target.Engine.PrepareReviewContext(callCtx, callOpts)
+	}
+	callEvidence := func(callCtx context.Context, prep *search.PreparedReviewContext, callEvOpts *search.ReviewEvidenceOptions) (*search.ReviewEvidence, error) {
+		if s.reviewCache.computeEvidenceFn != nil {
+			return s.reviewCache.computeEvidenceFn(callCtx, target, prep, callEvOpts)
+		}
+		return target.Engine.ComputePreparedReviewEvidence(callCtx, prep, callEvOpts)
+	}
 	callEngine := func(callCtx context.Context, callOpts search.ReviewContextOptions) (search.ReviewContextResponse, error) {
 		if s.reviewContextFn != nil {
 			return s.reviewContextFn(callCtx, target, callOpts)
+		}
+		if s.reviewCache.prepareContextFn != nil || s.reviewCache.computeEvidenceFn != nil {
+			prep, err := callPrepare(callCtx, callOpts)
+			if err != nil {
+				return search.ReviewContextResponse{}, err
+			}
+			res := cloneReviewContextResponse(prep.Response)
+			if callOpts.IncludeEvidence {
+				ev, evErr := callEvidence(callCtx, prep, callOpts.Evidence)
+				if evErr != nil {
+					return search.ReviewContextResponse{}, evErr
+				}
+				res.Evidence = ev
+			}
+			return res, nil
 		}
 		return target.Engine.ReviewContext(callCtx, callOpts)
 	}
@@ -381,19 +691,71 @@ func (s *Server) getReviewContext(
 		return callEngine(ctx, opts)
 	}
 
-	key := normalizeReviewContextCacheKey(target.Name, indexedHead, syncedAt, params, isEvidence, evOpts)
 	flightOpts := opts
 	flightOpts.IncludeMemory = nil
 	flightOpts.MaxMemoryTokens = 0
 
-	return s.reviewCache.do(
+	// Preserve existing s.reviewContextFn test-injection hook dispatch unchanged.
+	if s.reviewContextFn != nil {
+		key := normalizeReviewContextCacheKey(target.Name, indexedHead, syncedAt, params, isEvidence, evOpts)
+		return s.reviewCache.do(
+			ctx,
+			key,
+			func(flightCtx context.Context) (search.ReviewContextResponse, error) {
+				return callEngine(flightCtx, flightOpts)
+			},
+			func(res search.ReviewContextResponse) bool {
+				return reviewContextResponseCacheable(res, target.Store, indexedHead, syncedAt)
+			},
+		)
+	}
+
+	entryGen := s.reviewCache.currentGen()
+	var evKey reviewContextCacheKey
+	if isEvidence {
+		evKey = normalizeReviewContextCacheKey(target.Name, indexedHead, syncedAt, params, true, evOpts)
+		if cachedOrJoined, handled, err := s.reviewCache.tryGetOrJoin(ctx, true, entryGen, evKey); handled {
+			return cachedOrJoined, err
+		}
+	}
+
+	baseKey := normalizeReviewContextCacheKey(target.Name, indexedHead, syncedAt, params, false, nil)
+	baseOpts := flightOpts
+	baseOpts.IncludeEvidence = false
+	baseOpts.Evidence = nil
+
+	baseRes, prep, err := s.reviewCache.doPreparedWithGen(
 		ctx,
-		key,
-		func(flightCtx context.Context) (search.ReviewContextResponse, error) {
-			return callEngine(flightCtx, flightOpts)
+		true,
+		entryGen,
+		baseKey,
+		func(flightCtx context.Context) (*search.PreparedReviewContext, error) {
+			return callPrepare(flightCtx, baseOpts)
 		},
 		func(res search.ReviewContextResponse) bool {
 			return reviewContextResponseCacheable(res, target.Store, indexedHead, syncedAt)
+		},
+	)
+	if err != nil || !isEvidence {
+		return baseRes, err
+	}
+
+	return s.reviewCache.doWithGen(
+		ctx,
+		true,
+		entryGen,
+		evKey,
+		func(flightCtx context.Context) (search.ReviewContextResponse, error) {
+			ev, evErr := callEvidence(flightCtx, prep, evOpts)
+			if evErr != nil {
+				return search.ReviewContextResponse{}, evErr
+			}
+			out := cloneReviewContextResponse(baseRes)
+			out.Evidence = ev
+			return out, nil
+		},
+		func(res search.ReviewContextResponse) bool {
+			return res.Evidence != nil && reviewContextResponseCacheable(res, target.Store, indexedHead, syncedAt)
 		},
 	)
 }

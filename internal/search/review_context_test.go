@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
@@ -1548,4 +1551,316 @@ func KeptAlias(x int) int {
 			t.Fatalf("added_edges not deterministically sorted at %d: %+v > %+v", i, prev, cur)
 		}
 	}
+}
+
+func TestPrepareReviewContext_EvidenceParityAndOverlayStability(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("pkg/core.go", `package pkg
+
+func Compute(x int) int {
+	return oldHelper(x)
+}
+
+func oldHelper(x int) int {
+	return x + 1
+}
+
+func newHelper(x int, strict bool) int {
+	if strict && x < 0 {
+		return 0
+	}
+	return x + 2
+}
+`)
+	writeFile("pkg/callers.go", `package pkg
+
+func DirectCallerA(x int) int {
+	return Compute(x)
+}
+
+func DirectCallerB(x int) int {
+	return oldHelper(x)
+}
+
+func TopCaller(x int) int {
+	return DirectCallerA(x) + DirectCallerB(x)
+}
+`)
+	writeFile("pkg/core_test.go", `package pkg
+
+import "testing"
+
+func TestCompute(t *testing.T) {
+	if Compute(1) == 0 {
+		t.Fatal("unexpected")
+	}
+}
+`)
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base")
+	baseSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	// Intermediate indexed commit so baseSHA != indexedSHA != headSHA.
+	writeFile("pkg/mid.go", `package pkg
+
+func Mid() int { return 7 }
+`)
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "indexed mid")
+	indexedSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Head commit modifying Compute to call newHelper(x, false) instead of oldHelper(x).
+	writeFile("pkg/core.go", `package pkg
+
+func Compute(x int, strict bool) int {
+	return newHelper(x, strict)
+}
+
+func oldHelper(x int) int {
+	return x + 1
+}
+
+func newHelper(x int, strict bool) int {
+	if strict && x < 0 {
+		return 0
+	}
+	return x + 2
+}
+`)
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "head")
+	headSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	// Empty-tree commit on top of headSHA for zero-diff len(entries)==0 parity check.
+	runGitCommit(t, repoDir, "commit", "--allow-empty", "-m", "empty diff commit")
+	emptyCommitSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	eng := search.NewEngine(st)
+
+	t.Run("BitForBitParityAndConcurrentEvidenceSafety", func(t *testing.T) {
+		baseOpts := search.ReviewContextOptions{
+			BaseRef: baseSHA,
+			Ref:     headSHA,
+		}
+		standaloneBase, err := eng.ReviewContext(ctx, baseOpts)
+		if err != nil {
+			t.Fatalf("ReviewContext(base): %v", err)
+		}
+		prep, err := eng.PrepareReviewContext(ctx, baseOpts)
+		if err != nil {
+			t.Fatalf("PrepareReviewContext: %v", err)
+		}
+		if prep.Response.Evidence != nil {
+			t.Fatalf("expected PreparedReviewContext.Response.Evidence == nil, got %+v", prep.Response.Evidence)
+		}
+		respBytes := search.EstimateReviewContextResponseBytes(prep.Response)
+		if respBytes <= 0 || prep.RetainedBytes() <= respBytes {
+			t.Fatalf("expected prep.RetainedBytes() (%d) > EstimateReviewContextResponseBytes (%d) > 0", prep.RetainedBytes(), respBytes)
+		}
+
+		normBase1 := standaloneBase
+		normBase2 := prep.Response
+		normBase1.ElapsedMs = 0
+		normBase2.ElapsedMs = 0
+		if !reflect.DeepEqual(normBase1, normBase2) {
+			t.Fatalf("PrepareReviewContext.Response differs from standalone ReviewContext:\nwant=%+v\ngot=%+v", normBase1, normBase2)
+		}
+
+		// Compare evidence pages 0 and 1 against standalone ReviewContext, including concurrent execution on shared prep.
+		evOpts0 := &search.ReviewEvidenceOptions{PageSize: 1, Offset: 0}
+		evOpts1 := &search.ReviewEvidenceOptions{PageSize: 1, Offset: 1}
+		standaloneEv0, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+			BaseRef:         baseSHA,
+			Ref:             headSHA,
+			IncludeEvidence: true,
+			Evidence:        evOpts0,
+		})
+		if err != nil {
+			t.Fatalf("standalone ReviewContext(ev0): %v", err)
+		}
+		standaloneEv1, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+			BaseRef:         baseSHA,
+			Ref:             headSHA,
+			IncludeEvidence: true,
+			Evidence:        evOpts1,
+		})
+		if err != nil {
+			t.Fatalf("standalone ReviewContext(ev1): %v", err)
+		}
+		if standaloneEv0.Evidence == nil || len(standaloneEv0.Evidence.Candidates) == 0 {
+			t.Fatalf("expected non-empty standalone evidence candidates, got %+v", standaloneEv0.Evidence)
+		}
+
+		const workers = 8
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(id int) {
+				defer wg.Done()
+				opts := evOpts0
+				want := standaloneEv0.Evidence
+				if id%2 == 1 {
+					opts = evOpts1
+					want = standaloneEv1.Evidence
+				}
+				got, cErr := eng.ComputePreparedReviewEvidence(ctx, prep, opts)
+				if cErr != nil {
+					t.Errorf("worker %d ComputePreparedReviewEvidence: %v", id, cErr)
+					return
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("worker %d evidence mismatch:\ngot=%+v\nwant=%+v", id, got, want)
+				}
+			}(w)
+		}
+		wg.Wait()
+	})
+
+	t.Run("ZeroDiffParityEvenWithoutGraphIndex", func(t *testing.T) {
+		// Open a separate store with sync_state set but ZERO graph edges ingested to verify
+		// empty diffs return Status=="complete" & Work.Backend=="none" (not "unavailable").
+		noIdxCfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		noIdxCfg.DataDir = filepath.Join(t.TempDir(), "data-noidx")
+		noIdxCfg.DisableGitHub = true
+		noIdxStore, err := store.Open(noIdxCfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer noIdxStore.Close()
+		clean := true
+		syncedAt := time.Unix(1700000123, 0).UTC()
+		if err := noIdxStore.PutSyncState("repo", store.SyncStateRecord{
+			HeadSHA:          indexedSHA,
+			WorkingTreeClean: &clean,
+			BaseInvalidated:  false,
+			SyncedAt:         syncedAt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		noIdxEng := search.NewEngine(noIdxStore)
+		evOpts := &search.ReviewEvidenceOptions{PageSize: 8, Offset: 2}
+
+		for _, tc := range []struct {
+			name string
+			base string
+			head string
+		}{
+			{name: "SameCommit", base: headSHA, head: headSHA},
+			{name: "EmptyTreeDiff", base: headSHA, head: emptyCommitSHA},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prep, err := noIdxEng.PrepareReviewContext(ctx, search.ReviewContextOptions{
+					BaseRef: tc.base,
+					Ref:     tc.head,
+				})
+				if err != nil {
+					t.Fatalf("PrepareReviewContext: %v", err)
+				}
+				ev, err := noIdxEng.ComputePreparedReviewEvidence(ctx, prep, evOpts)
+				if err != nil {
+					t.Fatalf("ComputePreparedReviewEvidence: %v", err)
+				}
+				if ev.Status != search.ReviewEvidenceStatusComplete || ev.Work.Backend != "none" || ev.PageSize != 8 || ev.Offset != 2 {
+					t.Fatalf("expected complete empty evidence with backend=none, got %+v", ev)
+				}
+				standalone, err := noIdxEng.ReviewContext(ctx, search.ReviewContextOptions{
+					BaseRef:         tc.base,
+					Ref:             tc.head,
+					IncludeEvidence: true,
+					Evidence:        evOpts,
+				})
+				if err != nil {
+					t.Fatalf("standalone ReviewContext: %v", err)
+				}
+				if !reflect.DeepEqual(ev, standalone.Evidence) {
+					t.Fatalf("zero-diff parity mismatch:\ntwo-stage=%+v\nstandalone=%+v", ev, standalone.Evidence)
+				}
+			})
+		}
+	})
+
+	t.Run("CrossStageOverlayDriftFailsClosed", func(t *testing.T) {
+		origRec, ok, err := st.GetSyncState("repo")
+		if err != nil || !ok {
+			t.Fatalf("GetSyncState: ok=%v err=%v", ok, err)
+		}
+		t.Cleanup(func() {
+			_ = st.PutSyncState("repo", origRec)
+		})
+
+		prep, err := eng.PrepareReviewContext(ctx, search.ReviewContextOptions{
+			BaseRef: baseSHA,
+			Ref:     headSHA,
+		})
+		if err != nil {
+			t.Fatalf("PrepareReviewContext: %v", err)
+		}
+
+		// Case 1: BaseInvalidated flips true between PrepareReviewContext and ComputePreparedReviewEvidence.
+		invRec := origRec
+		invRec.BaseInvalidated = true
+		if err := st.PutSyncState("repo", invRec); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.ComputePreparedReviewEvidence(ctx, prep, nil); err == nil || !strings.Contains(err.Error(), "base index changed concurrently during query; retry") {
+			t.Fatalf("expected fail-closed base-index drift error on BaseInvalidated, got %v", err)
+		}
+
+		// Case 2: Base index advances cleanly to headSHA (C2) while prep.ov was built against indexedSHA (C1).
+		advRec := origRec
+		advRec.HeadSHA = headSHA
+		advRec.SyncedAt = origRec.SyncedAt.Add(time.Second)
+		if err := st.PutSyncState("repo", advRec); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.ComputePreparedReviewEvidence(ctx, prep, nil); err == nil || !strings.Contains(err.Error(), "base index changed concurrently during query; retry") {
+			t.Fatalf("expected fail-closed base-index drift error on advanced HeadSHA, got %v", err)
+		}
+
+		// Restore original C1 sync state -> prep becomes valid again.
+		if err := st.PutSyncState("repo", origRec); err != nil {
+			t.Fatal(err)
+		}
+		ev, err := eng.ComputePreparedReviewEvidence(ctx, prep, nil)
+		if err != nil || ev == nil || len(ev.Candidates) == 0 {
+			t.Fatalf("expected ComputePreparedReviewEvidence to succeed once C1 sync state restored, ev=%+v err=%v", ev, err)
+		}
+	})
 }

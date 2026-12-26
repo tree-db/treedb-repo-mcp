@@ -211,6 +211,15 @@ type storedPackedCall struct {
 	Snippet             string `json:"s"`
 }
 
+const maxCallerMemoEntries = 256
+
+type callerMemoKey struct {
+	symLower         string
+	isQualified      bool
+	includeTests     bool
+	callerPathPrefix string
+}
+
 type edgeQueryCtx struct {
 	view             *collections.CollectionReadView
 	nativeView       *store.NativeGraphView
@@ -219,6 +228,7 @@ type edgeQueryCtx struct {
 	maskedIDs        map[string]struct{}
 	ov               *commitOverlay
 	docCache         map[string]*storedCallerEdgesDoc
+	callerMemo       map[callerMemoKey][]CodeGraphEdgeHit
 	calleePathPrefix string
 	callerPathPrefix string
 }
@@ -1268,10 +1278,30 @@ func (e *Engine) queryEdgesByIndex(ctx context.Context, eqc *edgeQueryCtx, v2Idx
 }
 
 func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests bool, maxResults int, eqc *edgeQueryCtx) ([]CodeGraphEdgeHit, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	bare := bareSymbolName(sym)
 	lowerSym := strings.ToLower(sym)
 	lowerBare := strings.ToLower(bare)
 	isQualified := strings.ContainsAny(sym, ".:")
+
+	var memoKey callerMemoKey
+	useMemo := eqc != nil && maxResults <= 0
+	if useMemo {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		memoKey = callerMemoKey{
+			symLower:         lowerSym,
+			isQualified:      isQualified,
+			includeTests:     includeTests,
+			callerPathPrefix: eqc.callerPathPrefix,
+		}
+		if cached, ok := eqc.callerMemo[memoKey]; ok {
+			return cached, nil
+		}
+	}
 
 	type dedupKey struct {
 		callerQual string
@@ -1285,16 +1315,10 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 			if d.Kind != "calls" {
 				continue
 			}
+			// Retains exact qualified matches (e.g. Store.Close) and bare-name calls
+			// (e.g. obj.Close() where receiver type wasn't statically known).
 			if !strings.EqualFold(d.CalleeName, bare) && !strings.EqualFold(d.CalleeQualifiedName, sym) {
 				continue
-			}
-			if isQualified {
-				// When caller asked for a qualified symbol (e.g. Store.Close), keep exact
-				// qualified match or bare-name calls (e.g. obj.Close() where receiver type wasn't known).
-				qLow := strings.ToLower(d.CalleeQualifiedName)
-				if qLow != lowerSym && strings.ToLower(d.CalleeName) != lowerBare {
-					continue
-				}
 			}
 			if eqc != nil && eqc.callerPathPrefix != "" && !strings.HasPrefix(d.Path, eqc.callerPathPrefix) {
 				continue
@@ -1352,12 +1376,6 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 			}
 			if !strings.EqualFold(ed.CalleeName, bare) && !strings.EqualFold(ed.CalleeQualifiedName, sym) {
 				return true
-			}
-			if isQualified {
-				qLow := strings.ToLower(ed.CalleeQualifiedName)
-				if qLow != lowerSym && strings.ToLower(ed.CalleeName) != lowerBare {
-					return true
-				}
 			}
 			if eqc.callerPathPrefix != "" && !strings.HasPrefix(ed.Path, eqc.callerPathPrefix) {
 				return true
@@ -1485,6 +1503,15 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 		}
 		return out[i].Line < out[j].Line
 	})
+	if useMemo && ctx.Err() == nil {
+		out = out[:len(out):len(out)]
+		if eqc.callerMemo == nil {
+			eqc.callerMemo = make(map[callerMemoKey][]CodeGraphEdgeHit, 32)
+		}
+		if len(eqc.callerMemo) < maxCallerMemoEntries {
+			eqc.callerMemo[memoKey] = out
+		}
+	}
 	return out, nil
 }
 

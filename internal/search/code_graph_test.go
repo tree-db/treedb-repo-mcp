@@ -2169,3 +2169,455 @@ export function inspectGuardType(g: AuthGuard): AuthGuard {
 		t.Errorf("expected phrase_search hint in notes for empty blast_radius, got notes=%v", emptyBR.Notes)
 	}
 }
+
+func TestLookupCallers_MemoizationAndQualifiedParity(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("pkg/store.go", `package pkg
+
+type Closer interface {
+	Close() error
+}
+
+type Store struct{}
+
+func (s *Store) Close() error { return nil }
+func (s *Store) Open() error  { return nil }
+
+type Other struct{}
+
+func (o *Other) Open() error { return nil }
+
+type Hub struct{}
+
+func (h *Hub) StepA(x int) int { return x + 1 }
+func (h *Hub) StepB(x int) int { return x + 2 }
+func (h *Hub) StepC(x int) int { return x + 3 }
+`)
+	write("alpha/callers.go", `package alpha
+
+import "example.com/demo/pkg"
+
+func UseStoreExact(s *pkg.Store) error {
+	return s.Close()
+}
+
+func UseCloserBare(c pkg.Closer) error {
+	return c.Close()
+}
+
+func UseOtherOpen(o *pkg.Other) error {
+	return o.Open()
+}
+
+func HubRouter(h *pkg.Hub, x int) int {
+	return h.StepA(x) + h.StepB(x) + h.StepC(x)
+}
+
+func AlphaTop(h *pkg.Hub, x int) int {
+	return HubRouter(h, x)
+}
+`)
+	write("beta/callers.go", `package beta
+
+import (
+	"example.com/demo/alpha"
+	"example.com/demo/pkg"
+)
+
+func BetaStoreExact(s *pkg.Store) error {
+	return s.Close()
+}
+
+func BetaTop(h *pkg.Hub, x int) int {
+	return alpha.HubRouter(h, x)
+}
+`)
+	write("alpha/callers_test.go", `package alpha
+
+import (
+	"testing"
+
+	"example.com/demo/pkg"
+)
+
+func TestStoreCloseAndHub(t *testing.T) {
+	s := &pkg.Store{}
+	_ = s.Close()
+	_ = HubRouter(&pkg.Hub{}, 1)
+}
+`)
+
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "base")
+	baseCmd := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD")
+	baseOut, err := baseCmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseSHA := strings.TrimSpace(string(baseOut))
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Unindexed PR head commit modifying Hub methods + adding >260 leaf symbols to test maxCallerMemoEntries cap.
+	var many strings.Builder
+	many.WriteString("package pkg\n\n")
+	for i := 0; i < 270; i++ {
+		fmt.Fprintf(&many, "func CapLeaf%03d(x int) int { return x + %d }\n", i, i)
+	}
+	many.WriteString("func CapAggregator(x int) int {\n\ts := 0\n")
+	for i := 0; i < 270; i++ {
+		fmt.Fprintf(&many, "\ts += CapLeaf%03d(x)\n", i)
+	}
+	many.WriteString("\treturn s\n}\n")
+	write("pkg/many.go", many.String())
+	write("pkg/store.go", `package pkg
+
+type Closer interface {
+	Close() error
+}
+
+type Store struct{}
+
+func (s *Store) Close() error { return nil }
+func (s *Store) Open() error  { return nil }
+
+type Other struct{}
+
+func (o *Other) Open() error { return nil }
+
+type Hub struct{}
+
+func (h *Hub) StepA(x int) int { return x + 10 }
+func (h *Hub) StepB(x int) int { return x + 20 }
+func (h *Hub) StepC(x int) int { return x + 30 }
+`)
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "head")
+	headCmd := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD")
+	headOut, err := headCmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	headSHA := strings.TrimSpace(string(headOut))
+
+	eng := search.NewEngine(st)
+
+	// 1. Qualified + bare parity, case-insensitivity, ordering (non-test before test, exact qualified before bare), and include_tests=false isolation.
+	for _, symQuery := range []string{"Store.Close", "store.close"} {
+		resAll, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+			Symbol: symQuery,
+			Mode:   "callers",
+			TopK:   20,
+		})
+		if err != nil {
+			t.Fatalf("CodeGraph(%s): %v", symQuery, err)
+		}
+		if len(resAll.Callers) != 4 {
+			t.Fatalf("CodeGraph(%s) callers = %d, want 4 (UseStoreExact, BetaStoreExact, UseCloserBare, TestStoreCloseAndHub): %+v", symQuery, len(resAll.Callers), resAll.Callers)
+		}
+		// Non-test callers must precede test callers, and UseOtherOpen must never appear.
+		for i, c := range resAll.Callers {
+			if c.CallerName == "UseOtherOpen" {
+				t.Fatalf("unexpected non-matching caller UseOtherOpen in %+v", resAll.Callers)
+			}
+			if i < 3 && c.IsTest {
+				t.Fatalf("expected non-test caller at index %d, got %+v", i, c)
+			}
+		}
+		if !resAll.Callers[3].IsTest || resAll.Callers[3].CallerName != "TestStoreCloseAndHub" {
+			t.Fatalf("expected TestStoreCloseAndHub last, got %+v", resAll.Callers[3])
+		}
+	}
+
+	noTests := false
+	resProdOnly, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol:       "Store.Close",
+		Mode:         "callers",
+		IncludeTests: &noTests,
+		TopK:         20,
+	})
+	if err != nil {
+		t.Fatalf("CodeGraph(include_tests=false): %v", err)
+	}
+	if len(resProdOnly.Callers) != 3 {
+		t.Fatalf("expected 3 non-test callers, got %d: %+v", len(resProdOnly.Callers), resProdOnly.Callers)
+	}
+
+	// 2. PathPrefix isolation + call_tree multi-method shared-hub memoization at unindexed Ref: headSHA.
+	treeAll, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "Hub",
+		Mode:   "call_tree",
+		Depth:  2,
+		Ref:    headSHA,
+	})
+	if err != nil {
+		t.Fatalf("call_tree(all): %v", err)
+	}
+	foundAlphaTop, foundBetaTop := false, false
+	for _, c := range treeAll.Callers {
+		if c.CallerName == "AlphaTop" {
+			foundAlphaTop = true
+		}
+		if c.CallerName == "BetaTop" {
+			foundBetaTop = true
+		}
+	}
+	if !foundAlphaTop || !foundBetaTop {
+		t.Fatalf("expected both AlphaTop and BetaTop in call_tree callers, got %+v", treeAll.Callers)
+	}
+
+	treeAlphaOnly, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol:     "Hub",
+		Mode:       "call_tree",
+		Depth:      2,
+		PathPrefix: "alpha/",
+		Ref:        headSHA,
+	})
+	if err != nil {
+		t.Fatalf("call_tree(alpha/): %v", err)
+	}
+	for _, c := range treeAlphaOnly.Callers {
+		if !strings.HasPrefix(c.Path, "alpha/") {
+			t.Fatalf("expected only alpha/ callers with path_prefix=alpha/, got %+v", c)
+		}
+	}
+
+	// 3. Verify PrepareReviewContext across >256 changed symbols (exceeding maxCallerMemoEntries=256)
+	// and diamond Hub callers succeeds with accurate untouched callers & test coverage.
+	prep, err := eng.PrepareReviewContext(ctx, search.ReviewContextOptions{
+		BaseRef:    baseSHA,
+		Ref:        headSHA,
+		MaxSymbols: 50,
+	})
+	if err != nil {
+		t.Fatalf("PrepareReviewContext(>256 symbols): %v", err)
+	}
+	if prep.Response.Impact == nil || prep.Response.Impact.TotalUntouched == 0 {
+		t.Fatalf("expected untouched callers in Impact, got %+v", prep.Response.Impact)
+	}
+	if prep.Response.TestCoverage == nil || len(prep.Response.TestCoverage.ExistingTestCallers) == 0 {
+		t.Fatalf("expected ExistingTestCallers in TestCoverage, got %+v", prep.Response.TestCoverage)
+	}
+
+	// Also verify CapLeaf265 (well past the 256-entry memo cap) resolves CapAggregator cleanly at Ref: headSHA.
+	capRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "CapLeaf265",
+		Mode:   "blast_radius",
+		Depth:  2,
+		Ref:    headSHA,
+	})
+	if err != nil {
+		t.Fatalf("CodeGraph(CapLeaf265): %v", err)
+	}
+	if capRes.Impact == nil || capRes.Impact.TotalImpactedSymbols == 0 {
+		t.Fatalf("expected CapAggregator in blast_radius of CapLeaf265, got %+v", capRes.Impact)
+	}
+}
+
+func setupLookupCallersBenchEngine(b *testing.B) (*search.Engine, string, string) {
+	b.Helper()
+	repoDir := b.TempDir()
+	dataDir := b.TempDir()
+
+	write := func(rel, content string) {
+		b.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	var core strings.Builder
+	core.WriteString("package benchpkg\n\ntype Closer interface { Close() error }\n\ntype Store struct{}\n\nfunc (s *Store) Close() error { return nil }\n\ntype HubService struct{}\n\n")
+	for i := 0; i < 8; i++ {
+		fmt.Fprintf(&core, "func (h *HubService) Method%02d(x int) int { return x + %d }\n", i, i)
+	}
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&core, "func Leaf%02d(x int) int { return x + %d }\n", i, i)
+	}
+	core.WriteString("\nfunc SharedHub(h *HubService, x int) int {\n\tsum := 0\n")
+	for i := 0; i < 8; i++ {
+		fmt.Fprintf(&core, "\tsum += h.Method%02d(x)\n", i)
+	}
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&core, "\tsum += Leaf%02d(x)\n", i)
+	}
+	core.WriteString("\treturn sum\n}\n")
+	write("pkg/core.go", core.String())
+
+	var callers strings.Builder
+	callers.WriteString("package benchpkg\n\n")
+	for i := 0; i < 120; i++ {
+		if i%2 == 0 {
+			fmt.Fprintf(&callers, "func ProdCaller%03d(s *Store, h *HubService, x int) int {\n\t_ = s.Close()\n\treturn SharedHub(h, x+%d)\n}\n", i, i)
+		} else {
+			fmt.Fprintf(&callers, "func ProdCaller%03d(c Closer, h *HubService, x int) int {\n\t_ = c.Close()\n\treturn SharedHub(h, x+%d)\n}\n", i, i)
+		}
+	}
+	write("pkg/callers.go", callers.String())
+
+	var testCallers strings.Builder
+	testCallers.WriteString("package benchpkg\n\nimport \"testing\"\n\n")
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&testCallers, "func TestCaller%02d(t *testing.T) {\n\ts := &Store{}\n\t_ = s.Close()\n\t_ = SharedHub(&HubService{}, %d)\n}\n", i, i)
+	}
+	write("pkg/callers_test.go", testCallers.String())
+
+	runGitB := func(args ...string) string {
+		b.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Bench",
+			"GIT_AUTHOR_EMAIL=bench@example.com",
+			"GIT_COMMITTER_NAME=Bench",
+			"GIT_COMMITTER_EMAIL=bench@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			b.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGitB("init", "-b", "main")
+	runGitB("add", ".")
+	runGitB("commit", "-m", "indexed base")
+	indexedSHA := runGitB("rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = st.Close() })
+
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		b.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Unindexed PR head commit modifying all 8 HubService methods and all 20 Leaf functions
+	// so ref=headSHA exercises non-fast-path overlay caller traversal + memoization.
+	var headCore strings.Builder
+	headCore.WriteString("package benchpkg\n\ntype Closer interface { Close() error }\n\ntype Store struct{}\n\nfunc (s *Store) Close() error { return nil }\n\ntype HubService struct{}\n\n")
+	for i := 0; i < 8; i++ {
+		fmt.Fprintf(&headCore, "func (h *HubService) Method%02d(x int) int { return x + %d + 100 }\n", i, i)
+	}
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&headCore, "func Leaf%02d(x int) int { return x + %d + 100 }\n", i, i)
+	}
+	headCore.WriteString("\nfunc SharedHub(h *HubService, x int) int {\n\tsum := 0\n")
+	for i := 0; i < 8; i++ {
+		fmt.Fprintf(&headCore, "\tsum += h.Method%02d(x)\n", i)
+	}
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&headCore, "\tsum += Leaf%02d(x)\n", i)
+	}
+	headCore.WriteString("\treturn sum\n}\n")
+	write("pkg/core.go", headCore.String())
+	runGitB("add", ".")
+	runGitB("commit", "-m", "pr head")
+	headSHA := runGitB("rev-parse", "HEAD")
+
+	return search.NewEngine(st), indexedSHA, headSHA
+}
+
+func BenchmarkLookupCallers(b *testing.B) {
+	eng, indexedSHA, headSHA := setupLookupCallersBenchEngine(b)
+	ctx := context.Background()
+
+	// Warm commit overlay cache once outside timed loops.
+	if _, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "Store.Close",
+		Mode:   "callers",
+		TopK:   100,
+		Ref:    headSHA,
+	}); err != nil {
+		b.Fatalf("warmup CodeGraph: %v", err)
+	}
+
+	b.Run("QualifiedDirectCallers", func(b *testing.B) {
+		opts := search.CodeGraphOptions{
+			Symbol: "Store.Close",
+			Mode:   "callers",
+			TopK:   100,
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := eng.CodeGraph(ctx, opts)
+			if err != nil || len(res.Callers) == 0 {
+				b.Fatalf("CodeGraph callers: len=%d err=%v", len(res.Callers), err)
+			}
+		}
+	})
+
+	b.Run("CallTreeMultiMethodMemo", func(b *testing.B) {
+		opts := search.CodeGraphOptions{
+			Symbol: "HubService",
+			Mode:   "call_tree",
+			Depth:  2,
+			TopK:   32,
+			Ref:    headSHA,
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := eng.CodeGraph(ctx, opts)
+			if err != nil || len(res.Callers) == 0 {
+				b.Fatalf("CodeGraph call_tree: len=%d err=%v", len(res.Callers), err)
+			}
+		}
+	})
+
+	b.Run("ReviewContextDiamondMemo", func(b *testing.B) {
+		opts := search.ReviewContextOptions{
+			BaseRef: indexedSHA,
+			Ref:     headSHA,
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := eng.ReviewContext(ctx, opts)
+			if err != nil || res.Impact == nil || res.Impact.TotalUntouched == 0 {
+				b.Fatalf("ReviewContext: impact=%+v err=%v", res.Impact, err)
+			}
+		}
+	})
+}
