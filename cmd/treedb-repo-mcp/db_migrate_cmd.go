@@ -863,37 +863,98 @@ func publishSubStagedDir(subStageDir, dstDir string) error {
 	if err := assertOnlyStageEntry(dstDir, subStageDir); err != nil {
 		return err
 	}
-	stagedEntries, err := os.ReadDir(subStageDir)
+	return publishSubStagedTree(subStageDir, dstDir)
+}
+
+// publishSubStagedTree publishes top-level entries from subStageDir into dstDir
+// without replacing any concurrent entry and while preserving directory and file
+// inodes (required by TreeDB's durable dependency manifest namespace parent
+// identity checks):
+//   - Regular files are published via kernel-atomic os.Link (fails with
+//     os.ErrExist if any entry already exists at dstPath; never overwrites).
+//   - Subdirectories are published via os.Rename (preserves the exact directory
+//     and descendant inodes; kernel rename fails with ENOTDIR against an
+//     existing file and ENOTEMPTY/EEXIST against a non-empty directory, and Go's
+//     os.Rename returns os.ErrExist against an existing directory).
+//
+// On any error, only entries created/moved by this invocation are rolled back.
+func publishSubStagedTree(subStageDir, dstDir string) error {
+	entries, err := os.ReadDir(subStageDir)
 	if err != nil {
 		return fmt.Errorf("read staged import dir %q: %w", subStageDir, err)
 	}
-	moved := make([]string, 0, len(stagedEntries))
+	// Link "LOCK" first when present so any concurrent opener observes the lock
+	// file immediately, then publish remaining entries deterministically.
+	sort.Slice(entries, func(i, j int) bool {
+		ni, nj := entries[i].Name(), entries[j].Name()
+		if ni == "LOCK" && nj != "LOCK" {
+			return true
+		}
+		if nj == "LOCK" && ni != "LOCK" {
+			return false
+		}
+		return ni < nj
+	})
+
+	var linkedFiles []string
+	var movedDirs []string
+	topLevel := map[string]struct{}{
+		filepath.Base(subStageDir): {},
+	}
 	rollback := func() {
-		for i := len(moved) - 1; i >= 0; i-- {
-			name := moved[i]
+		for i := len(linkedFiles) - 1; i >= 0; i-- {
+			_ = os.Remove(filepath.Join(dstDir, linkedFiles[i]))
+		}
+		for i := len(movedDirs) - 1; i >= 0; i-- {
+			name := movedDirs[i]
 			_ = os.Rename(filepath.Join(dstDir, name), filepath.Join(subStageDir, name))
 		}
 	}
-	for _, e := range stagedEntries {
+
+	for _, e := range entries {
 		name := e.Name()
 		srcPath := filepath.Join(subStageDir, name)
 		dstPath := filepath.Join(dstDir, name)
-		if _, lstatErr := os.Lstat(dstPath); lstatErr == nil {
+		info, lstatErr := os.Lstat(srcPath)
+		if lstatErr != nil {
 			rollback()
-			return fmt.Errorf("target entry %q appeared concurrently during publish", dstPath)
-		} else if !os.IsNotExist(lstatErr) {
-			rollback()
-			return fmt.Errorf("stat target entry %q before publish: %w", dstPath, lstatErr)
+			return fmt.Errorf("stat staged entry %q: %w", srcPath, lstatErr)
 		}
-		if mvErr := os.Rename(srcPath, dstPath); mvErr != nil {
+		switch {
+		case info.IsDir():
+			if mvErr := os.Rename(srcPath, dstPath); mvErr != nil {
+				rollback()
+				return fmt.Errorf("publish staged dir %q -> %q: %w", srcPath, dstPath, mvErr)
+			}
+			movedDirs = append(movedDirs, name)
+			topLevel[name] = struct{}{}
+		case info.Mode().IsRegular():
+			if linkErr := os.Link(srcPath, dstPath); linkErr != nil {
+				rollback()
+				return fmt.Errorf("link staged file %q -> %q: %w", srcPath, dstPath, linkErr)
+			}
+			linkedFiles = append(linkedFiles, name)
+			topLevel[name] = struct{}{}
+		default:
 			rollback()
-			return fmt.Errorf("publish staged entry %q -> %q: %w", srcPath, dstPath, mvErr)
+			return fmt.Errorf("unexpected non-regular entry %q (mode %s) in staged import", srcPath, info.Mode())
 		}
-		moved = append(moved, name)
 	}
-	if rmErr := os.Remove(subStageDir); rmErr != nil {
+
+	dstEntries, err := os.ReadDir(dstDir)
+	if err != nil {
 		rollback()
-		return fmt.Errorf("remove empty import staging subdir %q: %w", subStageDir, rmErr)
+		return fmt.Errorf("verify target dir %q after publish: %w", dstDir, err)
+	}
+	for _, e := range dstEntries {
+		if _, ok := topLevel[e.Name()]; !ok {
+			rollback()
+			return fmt.Errorf("target dir %q was concurrently populated during publish (unexpected entry %q)", dstDir, e.Name())
+		}
+	}
+	if rmErr := os.RemoveAll(subStageDir); rmErr != nil {
+		rollback()
+		return fmt.Errorf("remove published import staging subdir %q: %w", subStageDir, rmErr)
 	}
 	syncDirBestEffort(dstDir)
 	return nil
