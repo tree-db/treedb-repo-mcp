@@ -2,6 +2,8 @@ package autoreview
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -11,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/buger/jsonparser"
@@ -39,9 +42,21 @@ const (
 )
 
 var (
-	ErrStoreClosed    = errors.New("autoreview: store is closed")
-	ErrReviewNotFound = errors.New("autoreview: review record not found")
+	ErrStoreClosed     = errors.New("autoreview: store is closed")
+	ErrReviewNotFound  = errors.New("autoreview: review record not found")
+	ErrClaimSuperseded = errors.New("autoreview: review claim superseded")
 )
+
+var claimTokenSeq atomic.Uint64
+
+func newClaimToken(now time.Time) string {
+	seq := claimTokenSeq.Add(1)
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%016x-%016x", uint64(now.UnixNano()), seq)
+	}
+	return fmt.Sprintf("%s-%016x", hex.EncodeToString(b[:]), seq)
+}
 
 // ReviewFinding captures one grounded review finding persisted in ReviewRecord.
 type ReviewFinding struct {
@@ -74,6 +89,7 @@ type ReviewRecord struct {
 	PRURL           string          `json:"pr_url,omitempty"`
 	Mode            string          `json:"mode,omitempty"`
 	Status          string          `json:"status"`
+	ClaimToken      string          `json:"claim_token,omitempty"`
 	Runner          string          `json:"runner,omitempty"`
 	Provider        string          `json:"provider,omitempty"`
 	Model           string          `json:"model,omitempty"`
@@ -123,7 +139,7 @@ type ClaimOptions struct {
 	Timeout          time.Duration // defaults to config.DefaultAutoReviewTimeout (8m) if <= 0
 	Now              time.Time     // defaults to current UTC time if zero
 	AllowRetryFailed bool
-	ForceRetryFailed bool // manually re-claim non-stale-reclaimed StatusFailed (even exhausted/future-backoff) or StatusSkipped; never steals active StatusRunning or overwrites completed/shadow/dry_run/skipped_already_posted
+	ForceRetryFailed bool // manually re-claim StatusFailed (including exhausted/future-backoff/stale-reclaimed) or StatusSkipped; never steals active StatusRunning or overwrites completed/shadow/dry_run/skipped_already_posted
 }
 
 // ClaimOutcome reports the result of an atomic TryClaim call.
@@ -136,35 +152,36 @@ type ClaimOutcome struct {
 
 // ResultUpdate supplies terminal or progress updates for MarkResult.
 type ResultUpdate struct {
-	Status          string
-	Mode            string
-	Runner          string
-	Provider        string
-	Model           string
-	Effort          string
-	FollowupRounds  int
-	Turns           int
-	ToolCalls       int
-	FindingsCount   int
-	InlineCount     int
-	RemovedCount    int
-	Findings        []ReviewFinding
-	Summary         string
-	ReportMarkdown  string
-	PostedURL       string
-	GitHubReviewID  int64
-	GitHubCommentID int64
-	InputTokens     int64
-	OutputTokens    int64
-	CacheReadTokens int64
-	ReasoningTokens int64
-	DurationMs      int64
-	TraceID         string
-	Error           string
-	StaleReclaimed  bool
-	RetryCount      int
-	RetryAfter      int64
-	Now             time.Time
+	ExpectedClaimToken string
+	Status             string
+	Mode               string
+	Runner             string
+	Provider           string
+	Model              string
+	Effort             string
+	FollowupRounds     int
+	Turns              int
+	ToolCalls          int
+	FindingsCount      int
+	InlineCount        int
+	RemovedCount       int
+	Findings           []ReviewFinding
+	Summary            string
+	ReportMarkdown     string
+	PostedURL          string
+	GitHubReviewID     int64
+	GitHubCommentID    int64
+	InputTokens        int64
+	OutputTokens       int64
+	CacheReadTokens    int64
+	ReasoningTokens    int64
+	DurationMs         int64
+	TraceID            string
+	Error              string
+	StaleReclaimed     bool
+	RetryCount         int
+	RetryAfter         int64
+	Now                time.Time
 }
 
 // ListFilter filters List queries using TreeDB secondary indexes where available.
@@ -657,6 +674,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 			if !refTime.IsZero() && now.Sub(refTime) > staleAfter {
 				prevRunningPayload = append([]byte(nil), raw...)
 				existing.Status = StatusFailed
+				existing.ClaimToken = newClaimToken(now)
 				existing.StaleReclaimed = true
 				existing.Error = fmt.Sprintf("stale running review reclaimed after %s (threshold %s)", now.Sub(refTime).Truncate(time.Millisecond), staleAfter)
 				existing.UpdatedAt = nowUnix
@@ -681,12 +699,13 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 				return nil
 			}
 		}
-		canRetryFailed := existing.Status == StatusFailed && !existing.StaleReclaimed && (opts.ForceRetryFailed || (opts.AllowRetryFailed && IsRetryableFailedRecord(existing, now)))
+		canRetryFailed := existing.Status == StatusFailed && (opts.ForceRetryFailed || (!existing.StaleReclaimed && opts.AllowRetryFailed && IsRetryableFailedRecord(existing, now)))
 		canRetrySkipped := existing.Status == StatusSkipped && opts.ForceRetryFailed
 		if canRetryFailed || canRetrySkipped {
 			prevCopy := existing
 			prevRunningPayload = append([]byte(nil), raw...)
 			existing.Status = StatusRunning
+			existing.ClaimToken = newClaimToken(now)
 			existing.BaseSHA = strings.ToLower(strings.TrimSpace(opts.BaseSHA))
 			if m := strings.ToLower(strings.TrimSpace(opts.Mode)); m != "" {
 				existing.Mode = m
@@ -781,6 +800,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 				PRURL:        strings.TrimSpace(opts.PRURL),
 				Mode:         strings.ToLower(strings.TrimSpace(opts.Mode)),
 				Status:       StatusRunning,
+				ClaimToken:   newClaimToken(now),
 				Runner:       strings.ToLower(strings.TrimSpace(opts.Runner)),
 				Provider:     strings.TrimSpace(opts.Provider),
 				Model:        strings.TrimSpace(opts.Model),
@@ -830,6 +850,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 						var cur ReviewRecord
 						if decodeReviewRecordJSON(raw, &cur) == nil &&
 							cur.Status == StatusRunning &&
+							cur.ClaimToken == claimedRec.ClaimToken &&
 							cur.CreatedAtISO == claimedRec.CreatedAtISO &&
 							cur.UpdatedAtISO == claimedRec.UpdatedAtISO {
 							_ = deleteDocumentWithRetry(s.reviewsCol, []byte(id))
@@ -844,6 +865,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 						var cur ReviewRecord
 						if decodeReviewRecordJSON(raw, &cur) == nil &&
 							cur.Status == StatusRunning &&
+							cur.ClaimToken == reclaimedRec.ClaimToken &&
 							cur.UpdatedAtISO == reclaimedRec.UpdatedAtISO {
 							_ = upsertJSONWithRetry(s.reviewsCol, []byte(id), prevRunningPayload)
 						}
@@ -861,6 +883,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 						if decodeReviewRecordJSON(raw, &cur) == nil &&
 							cur.Status == StatusFailed &&
 							cur.StaleReclaimed &&
+							cur.ClaimToken == reclaimedRec.ClaimToken &&
 							cur.UpdatedAtISO == reclaimedRec.UpdatedAtISO {
 							_ = upsertJSONWithRetry(s.reviewsCol, []byte(id), prevRunningPayload)
 						}
@@ -929,6 +952,10 @@ func (s *Store) MarkResult(id string, update ResultUpdate) (ReviewRecord, error)
 		}
 		if dErr := decodeReviewRecordJSON(raw, &rec); dErr != nil {
 			err = fmt.Errorf("autoreview: decode record %q: %w", id, dErr)
+			return
+		}
+		if wantToken := strings.TrimSpace(update.ExpectedClaimToken); wantToken != "" && rec.ClaimToken != wantToken {
+			err = fmt.Errorf("%w: id=%s got=%q want=%q", ErrClaimSuperseded, id, rec.ClaimToken, wantToken)
 			return
 		}
 		rec.Status = status
@@ -1003,6 +1030,49 @@ func (s *Store) MarkResult(id string, update ResultUpdate) (ReviewRecord, error)
 		return rec, fmt.Errorf("autoreview: flush result %q: %w", id, fErr)
 	}
 	return rec, nil
+}
+
+// VerifyActiveClaim returns nil only if review record id exists, is currently
+// StatusRunning, and still holds claimToken. Otherwise it returns
+// ErrReviewNotFound or ErrClaimSuperseded (or ErrStoreClosed / read error).
+func (s *Store) VerifyActiveClaim(id, claimToken string) error {
+	if s == nil {
+		return ErrStoreClosed
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return errors.New("autoreview: record id is required")
+	}
+	wantToken := strings.TrimSpace(claimToken)
+	if wantToken == "" {
+		return fmt.Errorf("%w: id=%s empty expected claim token", ErrClaimSuperseded, id)
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.mgrMu != nil {
+		s.mgrMu.RLock()
+		defer s.mgrMu.RUnlock()
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return ErrStoreClosed
+	}
+	raw, err := doccodec.GetJSON(s.reviewsCol, []byte(id))
+	if err != nil {
+		return fmt.Errorf("autoreview: verify claim %q: %w", id, err)
+	}
+	if len(raw) == 0 {
+		return ErrReviewNotFound
+	}
+	var rec ReviewRecord
+	if err := decodeReviewRecordJSON(raw, &rec); err != nil {
+		return fmt.Errorf("autoreview: decode %q: %w", id, err)
+	}
+	if rec.Status != StatusRunning || rec.ClaimToken != wantToken {
+		return fmt.Errorf("%w: id=%s status=%q got=%q want=%q", ErrClaimSuperseded, id, rec.Status, rec.ClaimToken, wantToken)
+	}
+	return nil
 }
 
 // Get retrieves a single ReviewRecord by its deterministic ID.
@@ -1771,6 +1841,8 @@ func decodeReviewRecordJSON(data []byte, out *ReviewRecord) error {
 			out.Mode, err = jsoncodec.String(val, dt, &scratch)
 		case "status":
 			out.Status, err = jsoncodec.String(val, dt, &scratch)
+		case "claim_token":
+			out.ClaimToken, err = jsoncodec.String(val, dt, &scratch)
 		case "runner":
 			out.Runner, err = jsoncodec.String(val, dt, &scratch)
 		case "provider":

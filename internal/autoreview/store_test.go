@@ -899,19 +899,24 @@ func TestStore_TryClaim_ForceRetryFailed(t *testing.T) {
 		Now:              t0.Add(time.Hour),
 	}); err != nil || !out.Claimed || out.Record.Status != autoreview.StatusRunning || out.Record.RetryCount != 3 || out.PreviousFailed == nil {
 		t.Fatalf("expected ForceRetryFailed to reclaim exhausted failure preserving RetryCount=3, out=%+v err=%v", out, err)
+	} else if out.Record.ClaimToken == "" || out.Record.ClaimToken == c1.Record.ClaimToken {
+		t.Fatalf("expected fresh ClaimToken on ForceRetryFailed reclaim: old=%q new=%q", c1.Record.ClaimToken, out.Record.ClaimToken)
 	}
 
-	// 2. StaleReclaimed failed record is NOT force-reclaimed (original worker may still be running without claim-token fencing).
+	// 2. StaleReclaimed failed record stays blocked when ForceRetryFailed=false,
+	//    and is safely reclaimed with a fresh ClaimToken when ForceRetryFailed=true.
 	head2 := strings.Repeat("2", 40)
 	c2, err := st.TryClaim("tree-db/demo", 2, head2, autoreview.ClaimOptions{BaseSHA: baseSHA, Mode: "comment", Now: t0})
-	if err != nil || !c2.Claimed {
-		t.Fatalf("seed c2: claimed=%v err=%v", c2.Claimed, err)
+	if err != nil || !c2.Claimed || c2.Record.ClaimToken == "" {
+		t.Fatalf("seed c2: claimed=%v token=%q err=%v", c2.Claimed, c2.Record.ClaimToken, err)
 	}
 	if _, err := st.MarkResult(c2.Record.ID, autoreview.ResultUpdate{
 		Status:         autoreview.StatusFailed,
 		Mode:           "comment",
 		StaleReclaimed: true,
 		Error:          "stale",
+		RetryCount:     1,
+		RetryAfter:     t0.Unix(),
 		Now:            t0,
 	}); err != nil {
 		t.Fatalf("MarkResult c2: %v", err)
@@ -919,10 +924,23 @@ func TestStore_TryClaim_ForceRetryFailed(t *testing.T) {
 	if out, err := st.TryClaim("tree-db/demo", 2, head2, autoreview.ClaimOptions{
 		BaseSHA:          baseSHA,
 		Mode:             "comment",
-		ForceRetryFailed: true,
+		AllowRetryFailed: true,
+		ForceRetryFailed: false,
 		Now:              t0.Add(time.Minute),
 	}); err != nil || out.Claimed || !out.Record.StaleReclaimed {
-		t.Fatalf("expected ForceRetryFailed not to bypass StaleReclaimed failure, out=%+v err=%v", out, err)
+		t.Fatalf("expected non-forced retry to remain blocked on StaleReclaimed failure, out=%+v err=%v", out, err)
+	}
+	// Preserve ForceRetryFailed: true, AllowRetryFailed: false behavior on StaleReclaimed records.
+	if out, err := st.TryClaim("tree-db/demo", 2, head2, autoreview.ClaimOptions{
+		BaseSHA:          baseSHA,
+		Mode:             "comment",
+		AllowRetryFailed: false,
+		ForceRetryFailed: true,
+		Now:              t0, // identical timestamp must still mint a distinct ClaimToken
+	}); err != nil || !out.Claimed || out.Record.Status != autoreview.StatusRunning || out.Record.StaleReclaimed || out.PreviousFailed == nil || !out.PreviousFailed.StaleReclaimed {
+		t.Fatalf("expected ForceRetryFailed=true to reclaim StaleReclaimed failure, out=%+v err=%v", out, err)
+	} else if out.Record.ClaimToken == "" || out.Record.ClaimToken == c2.Record.ClaimToken {
+		t.Fatalf("expected distinct ClaimToken on StaleReclaimed force-retry: old=%q new=%q", c2.Record.ClaimToken, out.Record.ClaimToken)
 	}
 
 	// 3. StatusSkipped can be force-reclaimed, but non-forced stays blocked.
@@ -991,5 +1009,170 @@ func TestStore_TryClaim_ForceRetryFailed(t *testing.T) {
 		}); err != nil || out.Claimed || out.Record.Status != status {
 			t.Fatalf("expected ForceRetryFailed not to overwrite %s, out=%+v err=%v", status, out, err)
 		}
+	}
+}
+
+func TestStore_MarkResult_ClaimTokenFence(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	st, err := autoreview.Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	t0 := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+	baseSHA := strings.Repeat("b", 40)
+	headSHA := strings.Repeat("c", 40)
+
+	// 1. Initial claim mints a non-empty ClaimToken and VerifyActiveClaim succeeds.
+	c1, err := st.TryClaim("tree-db/demo", 845, headSHA, autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    "comment",
+		Timeout: time.Minute,
+		Now:     t0,
+	})
+	if err != nil || !c1.Claimed || c1.Record.ClaimToken == "" {
+		t.Fatalf("initial TryClaim: claimed=%v token=%q err=%v", c1.Claimed, c1.Record.ClaimToken, err)
+	}
+	tok1 := c1.Record.ClaimToken
+	recID := c1.Record.ID
+
+	if err := st.VerifyActiveClaim(recID, tok1); err != nil {
+		t.Fatalf("VerifyActiveClaim(tok1) = %v, want nil", err)
+	}
+	if err := st.VerifyActiveClaim(recID, "wrong-token"); !errors.Is(err, autoreview.ErrClaimSuperseded) {
+		t.Fatalf("VerifyActiveClaim(wrong) = %v, want ErrClaimSuperseded", err)
+	}
+	if err := st.VerifyActiveClaim(recID, ""); !errors.Is(err, autoreview.ErrClaimSuperseded) {
+		t.Fatalf("VerifyActiveClaim(empty) = %v, want ErrClaimSuperseded", err)
+	}
+	if err := st.VerifyActiveClaim("tree-db/demo#999@"+headSHA, tok1); !errors.Is(err, autoreview.ErrReviewNotFound) {
+		t.Fatalf("VerifyActiveClaim(missing) = %v, want ErrReviewNotFound", err)
+	}
+
+	// Mismatched ExpectedClaimToken must abort without mutating the record.
+	if _, err := st.MarkResult(recID, autoreview.ResultUpdate{
+		ExpectedClaimToken: "wrong-token",
+		Status:             autoreview.StatusCompleted,
+		Summary:            "should not apply",
+		Now:                t0.Add(time.Second),
+	}); !errors.Is(err, autoreview.ErrClaimSuperseded) {
+		t.Fatalf("MarkResult(wrong-token) = %v, want ErrClaimSuperseded", err)
+	}
+	got, found, err := st.Get(recID)
+	if err != nil || !found || got.Status != autoreview.StatusRunning || got.ClaimToken != tok1 || got.Summary != "" {
+		t.Fatalf("record mutated after ErrClaimSuperseded: found=%v rec=%+v err=%v", found, got, err)
+	}
+
+	// 2. Stale reclaim transitions running -> failed (StaleReclaimed=true) and mints a fresh ClaimToken.
+	staleTime := t0.Add(3 * time.Minute)
+	staleOut, err := st.TryClaim("tree-db/demo", 845, headSHA, autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    "comment",
+		Timeout: time.Minute,
+		Now:     staleTime,
+	})
+	if err != nil || staleOut.Claimed || !staleOut.StaleReclaimed {
+		t.Fatalf("stale TryClaim: out=%+v err=%v", staleOut, err)
+	}
+	tok2 := staleOut.Record.ClaimToken
+	if tok2 == "" || tok2 == tok1 {
+		t.Fatalf("expected fresh ClaimToken on stale reclaim: tok1=%q tok2=%q", tok1, tok2)
+	}
+	if err := st.VerifyActiveClaim(recID, tok1); !errors.Is(err, autoreview.ErrClaimSuperseded) {
+		t.Fatalf("VerifyActiveClaim(tok1) after stale reclaim = %v, want ErrClaimSuperseded", err)
+	}
+	if err := st.VerifyActiveClaim(recID, tok2); !errors.Is(err, autoreview.ErrClaimSuperseded) {
+		t.Fatalf("VerifyActiveClaim(tok2) on StatusFailed = %v, want ErrClaimSuperseded", err)
+	}
+	if _, err := st.MarkResult(recID, autoreview.ResultUpdate{
+		ExpectedClaimToken: tok1,
+		Status:             autoreview.StatusCompleted,
+		Summary:            "zombie after stale reclaim",
+		Now:                staleTime,
+	}); !errors.Is(err, autoreview.ErrClaimSuperseded) {
+		t.Fatalf("zombie MarkResult(tok1) after stale reclaim = %v, want ErrClaimSuperseded", err)
+	}
+
+	// 3. ForceRetryFailed reclaims StaleReclaimed with identical Now and mints a third distinct ClaimToken.
+	c3, err := st.TryClaim("tree-db/demo", 845, headSHA, autoreview.ClaimOptions{
+		BaseSHA:          baseSHA,
+		Mode:             "comment",
+		Timeout:          time.Minute,
+		ForceRetryFailed: true,
+		Now:              staleTime,
+	})
+	if err != nil || !c3.Claimed || c3.Record.Status != autoreview.StatusRunning || c3.Record.StaleReclaimed {
+		t.Fatalf("ForceRetryFailed TryClaim: out=%+v err=%v", c3, err)
+	}
+	tok3 := c3.Record.ClaimToken
+	if tok3 == "" || tok3 == tok1 || tok3 == tok2 {
+		t.Fatalf("expected distinct ClaimToken on force reclaim: tok1=%q tok2=%q tok3=%q", tok1, tok2, tok3)
+	}
+	if err := st.VerifyActiveClaim(recID, tok3); err != nil {
+		t.Fatalf("VerifyActiveClaim(tok3) = %v, want nil", err)
+	}
+
+	// Superseded tokens (tok1, tok2) cannot overwrite attempt 3.
+	for _, oldTok := range []string{tok1, tok2} {
+		if _, err := st.MarkResult(recID, autoreview.ResultUpdate{
+			ExpectedClaimToken: oldTok,
+			Status:             autoreview.StatusFailed,
+			Summary:            "zombie overwrite",
+			Error:              "stale error",
+			Now:                staleTime.Add(time.Second),
+		}); !errors.Is(err, autoreview.ErrClaimSuperseded) {
+			t.Fatalf("MarkResult(oldTok=%q) = %v, want ErrClaimSuperseded", oldTok, err)
+		}
+	}
+
+	// Active token tok3 succeeds and preserves ClaimToken across MarkResult + reopen.
+	doneRec, err := st.MarkResult(recID, autoreview.ResultUpdate{
+		ExpectedClaimToken: tok3,
+		Status:             autoreview.StatusCompleted,
+		Summary:            "attempt 3 completed",
+		GitHubReviewID:     84501,
+		Now:                staleTime.Add(2 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("MarkResult(tok3): %v", err)
+	}
+	if doneRec.Status != autoreview.StatusCompleted || doneRec.ClaimToken != tok3 || doneRec.Summary != "attempt 3 completed" {
+		t.Fatalf("unexpected completed record: %+v", doneRec)
+	}
+	if err := st.VerifyActiveClaim(recID, tok3); !errors.Is(err, autoreview.ErrClaimSuperseded) {
+		t.Fatalf("VerifyActiveClaim(tok3) after completion = %v, want ErrClaimSuperseded", err)
+	}
+
+	// Legacy unfenced MarkResult (ExpectedClaimToken == "") remains backward-compatible and preserves ClaimToken.
+	legacyRec, err := st.MarkResult(recID, autoreview.ResultUpdate{
+		Status:         autoreview.StatusCompleted,
+		Summary:        "legacy unfenced update",
+		GitHubReviewID: 84502,
+		Now:            staleTime.Add(3 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("legacy unfenced MarkResult: %v", err)
+	}
+	if legacyRec.ClaimToken != tok3 || legacyRec.Summary != "legacy unfenced update" || legacyRec.GitHubReviewID != 84502 {
+		t.Fatalf("legacy unfenced MarkResult mismatch: %+v", legacyRec)
+	}
+
+	// Reopen store and verify claim_token persisted cleanly via jsoncodec/jsonparser.
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	st2, err := autoreview.Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+	reopened, found, err := st2.Get(recID)
+	if err != nil || !found {
+		t.Fatalf("Get after reopen: found=%v err=%v", found, err)
+	}
+	if reopened.ClaimToken != tok3 || reopened.Summary != "legacy unfenced update" || reopened.GitHubReviewID != 84502 {
+		t.Fatalf("reopened record mismatch: %+v", reopened)
 	}
 }

@@ -38,7 +38,7 @@ type PRCandidate struct {
 	UpdatedAt        time.Time
 	Mode             string // optional override ("dry_run", "shadow", "comment"); defaults to Config.EffectiveMode()
 	Force            bool
-	ForceRetryFailed bool // manually re-claim terminal non-stale-reclaimed StatusFailed or StatusSkipped records via TryClaim
+	ForceRetryFailed bool // manually re-claim terminal StatusFailed (including stale-reclaimed) or StatusSkipped records via TryClaim
 	preClaimRetries  int  // bounded in-memory counter for unclaimed preflight retries
 }
 
@@ -129,6 +129,11 @@ type workerRunContext struct {
 	inFlight   *inFlightWorkerPermit
 }
 
+type recordLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Manager orchestrates bounded concurrent PR auto-review workers backed by Store,
 // safe PR-ref fetching, sandboxed CLI MCP execution, and GitHub posting.
 type Manager struct {
@@ -195,6 +200,12 @@ type Manager struct {
 	quotaDeferred        []PRCandidate
 	quotaDeferredModes   map[string]string
 	wg                   sync.WaitGroup
+
+	// claimPostMu / recordLocks serialize per-record Store.TryClaim against
+	// VerifyActiveClaim + Poster.PostReview + final Store.MarkResult so a
+	// superseded zombie worker never calls PostReview or clobbers a newer claim.
+	recordLocksMu sync.Mutex
+	recordLocks   map[string]*recordLockEntry
 }
 
 // NewManager validates cfg and constructs a ready-to-start Manager.
@@ -296,6 +307,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		retryTimers:           make(map[string]*retryTimerEntry),
 		quotaNotifyCh:         make(chan struct{}),
 		quotaDeferredModes:    make(map[string]string),
+		recordLocks:           make(map[string]*recordLockEntry),
 	}
 	if cfg.NowFn != nil {
 		fn := cfg.NowFn
@@ -1016,6 +1028,44 @@ func (m *Manager) log(format string, args ...any) {
 	}
 }
 
+func (m *Manager) lockRecord(recID string) func() {
+	if m == nil || recID == "" {
+		return func() {}
+	}
+	m.recordLocksMu.Lock()
+	if m.recordLocks == nil {
+		m.recordLocks = make(map[string]*recordLockEntry)
+	}
+	entry, ok := m.recordLocks[recID]
+	if !ok {
+		entry = &recordLockEntry{}
+		m.recordLocks[recID] = entry
+	}
+	entry.refs++
+	m.recordLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		m.recordLocksMu.Lock()
+		entry.refs--
+		if entry.refs <= 0 && m.recordLocks[recID] == entry {
+			delete(m.recordLocks, recID)
+		}
+		m.recordLocksMu.Unlock()
+	}
+}
+
+func (m *Manager) handleSupersededClaim(recID string, fallback ReviewRecord, cause error) (ReviewRecord, bool, error) {
+	m.log("autoreview: claim superseded for %s; exiting stale attempt without overwriting: %v", recID, cause)
+	if m != nil && m.store != nil {
+		if cur, ok, gErr := m.store.Get(recID); gErr == nil && ok {
+			return cur, false, cause
+		}
+	}
+	return fallback, false, cause
+}
+
 // runStaticAnalysis executes registered static analyzers for changed languages
 // in fail-open mode so missing toolchains, errors, or timeouts surface as
 // warning notes without aborting the review.
@@ -1253,7 +1303,7 @@ func (m *Manager) runWorkerPermit(ctx context.Context, permit workerPermit) bool
 		inFlight:   permit.inFlight,
 	})
 	quotaDeferred = deferred
-	if err != nil && !errors.Is(err, ErrHeadSHAMismatch) && !errors.Is(err, ErrProviderQuotaPaused) && !quotaDeferred {
+	if err != nil && !errors.Is(err, ErrHeadSHAMismatch) && !errors.Is(err, ErrProviderQuotaPaused) && !errors.Is(err, ErrClaimSuperseded) && !quotaDeferred {
 		m.log("autoreview: worker error for %s#%d@%s: %v", permit.cand.Repo, permit.cand.PRNumber, shortSHA(permit.cand.HeadSHA), err)
 	}
 	return true
@@ -1537,7 +1587,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				mode = MoreRestrictiveReviewMode(mode, existing.Mode)
 			}
 			// Fall through to preflight marker check and TryClaim(AllowRetryFailed: true).
-		} else if cand.ForceRetryFailed && ((existing.Status == StatusFailed && !existing.StaleReclaimed) || existing.Status == StatusSkipped) {
+		} else if cand.ForceRetryFailed && (existing.Status == StatusFailed || existing.Status == StatusSkipped) {
 			// Apply the stored restrictive mode before any comment-mode GitHub marker
 			// check so dry_run/shadow retries never fail on unnecessary GitHub lookups
 			// or get finalized as skipped_already_posted.
@@ -1603,6 +1653,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		return ReviewRecord{}, true, ErrProviderQuotaPaused
 	}
 
+	unlockClaim := m.lockRecord(recKey)
 	outcome, err := m.store.TryClaim(normRepo, cand.PRNumber, headNorm, ClaimOptions{
 		BaseSHA:          baseNorm,
 		PRTitle:          cand.PRTitle,
@@ -1617,6 +1668,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		AllowRetryFailed: true,
 		ForceRetryFailed: cand.ForceRetryFailed,
 	})
+	unlockClaim()
 	if err != nil {
 		if ctx.Err() == nil && IsRetryableInfraError(err) {
 			m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, err)
@@ -1669,6 +1721,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	}
 
 	recID := outcome.Record.ID
+	claimToken := outcome.Record.ClaimToken
 	traceID := newRandomTraceID()
 	start := time.Now()
 	retryCand := cand
@@ -1681,12 +1734,16 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	if preAlreadyPosted {
 		preMarkSeq := m.currentRetryTimerSeq()
 		rec, mErr := m.store.MarkResult(recID, ResultUpdate{
-			Status:     StatusSkippedAlreadyPosted,
-			Mode:       mode,
-			Runner:     runnerName,
-			Model:      modelName,
-			DurationMs: time.Since(start).Milliseconds(),
+			ExpectedClaimToken: claimToken,
+			Status:             StatusSkippedAlreadyPosted,
+			Mode:               mode,
+			Runner:             runnerName,
+			Model:              modelName,
+			DurationMs:         time.Since(start).Milliseconds(),
 		})
+		if errors.Is(mErr, ErrClaimSuperseded) {
+			return m.handleSupersededClaim(recID, outcome.Record, mErr)
+		}
 		if mErr == nil {
 			m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
 		}
@@ -1739,31 +1796,35 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		}
 		preMarkSeq := m.currentRetryTimerSeq()
 		rec, mErr := m.store.MarkResult(recID, ResultUpdate{
-			Status:          StatusFailed,
-			Mode:            mode,
-			Runner:          rName,
-			Provider:        prov,
-			Model:           mdl,
-			Effort:          eff,
-			FollowupRounds:  out.FollowupRounds,
-			Turns:           out.Turns,
-			ToolCalls:       out.ToolCalls,
-			RemovedCount:    out.RemovedCount,
-			FindingsCount:   len(findings),
-			Findings:        findings,
-			Summary:         out.Summary,
-			ReportMarkdown:  reportMD,
-			InputTokens:     out.InputTokens,
-			OutputTokens:    out.OutputTokens,
-			CacheReadTokens: out.CacheReadTokens,
-			ReasoningTokens: out.ReasoningTokens,
-			DurationMs:      durMs,
-			TraceID:         tid,
-			Error:           stepErr.Error(),
-			RetryCount:      retryCount,
-			RetryAfter:      retryAfter,
+			ExpectedClaimToken: claimToken,
+			Status:             StatusFailed,
+			Mode:               mode,
+			Runner:             rName,
+			Provider:           prov,
+			Model:              mdl,
+			Effort:             eff,
+			FollowupRounds:     out.FollowupRounds,
+			Turns:              out.Turns,
+			ToolCalls:          out.ToolCalls,
+			RemovedCount:       out.RemovedCount,
+			FindingsCount:      len(findings),
+			Findings:           findings,
+			Summary:            out.Summary,
+			ReportMarkdown:     reportMD,
+			InputTokens:        out.InputTokens,
+			OutputTokens:       out.OutputTokens,
+			CacheReadTokens:    out.CacheReadTokens,
+			ReasoningTokens:    out.ReasoningTokens,
+			DurationMs:         durMs,
+			TraceID:            tid,
+			Error:              stepErr.Error(),
+			RetryCount:         retryCount,
+			RetryAfter:         retryAfter,
 		})
 		if mErr != nil {
+			if errors.Is(mErr, ErrClaimSuperseded) {
+				return m.handleSupersededClaim(recID, outcome.Record, mErr)
+			}
 			return outcome.Record, false, fmt.Errorf("%w (also failed to persist failure state: %v)", stepErr, mErr)
 		}
 		if rec.RetryAfter > 0 && rec.RetryCount <= maxInfraRetries {
@@ -1806,16 +1867,20 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				retryAt := now.Add(m.effectiveHeadMismatchRetryBackoff(retryCount))
 				retryAfter := retryAt.Unix()
 				rec, mErr := m.store.MarkResult(recID, ResultUpdate{
-					Status:     StatusFailed,
-					Mode:       mode,
-					Runner:     runnerName,
-					Model:      modelName,
-					DurationMs: time.Since(start).Milliseconds(),
-					Error:      err.Error(),
-					RetryCount: retryCount,
-					RetryAfter: retryAfter,
+					ExpectedClaimToken: claimToken,
+					Status:             StatusFailed,
+					Mode:               mode,
+					Runner:             runnerName,
+					Model:              modelName,
+					DurationMs:         time.Since(start).Milliseconds(),
+					Error:              err.Error(),
+					RetryCount:         retryCount,
+					RetryAfter:         retryAfter,
 				})
 				if mErr != nil {
+					if errors.Is(mErr, ErrClaimSuperseded) {
+						return m.handleSupersededClaim(recID, outcome.Record, mErr)
+					}
 					return outcome.Record, false, errors.Join(err, mErr)
 				}
 				if rec.RetryAfter > 0 && rec.RetryCount <= maxInfraRetries {
@@ -1826,14 +1891,18 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			}
 			preMarkSeq := m.currentRetryTimerSeq()
 			rec, mErr := m.store.MarkResult(recID, ResultUpdate{
-				Status:     StatusSkipped,
-				Mode:       mode,
-				Runner:     runnerName,
-				Model:      modelName,
-				DurationMs: time.Since(start).Milliseconds(),
-				Error:      fmt.Sprintf("superseded: %v", err),
+				ExpectedClaimToken: claimToken,
+				Status:             StatusSkipped,
+				Mode:               mode,
+				Runner:             runnerName,
+				Model:              modelName,
+				DurationMs:         time.Since(start).Milliseconds(),
+				Error:              fmt.Sprintf("superseded: %v", err),
 			})
 			if mErr != nil {
+				if errors.Is(mErr, ErrClaimSuperseded) {
+					return m.handleSupersededClaim(recID, outcome.Record, mErr)
+				}
 				return outcome.Record, false, errors.Join(err, mErr)
 			}
 			m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
@@ -1988,25 +2057,109 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	pkgGraphDiff := computeGoPackageGraphDiff(ctx, repoDir, reviewBase, headNorm, hunks)
 	primaryLang := DetectPrimaryPRLanguage(changedFileLinesFromDiff(diffText, hunks))
 
-	postRes, err := m.poster.PostReview(ctx, PostRequest{
-		Repo:             normRepo,
-		PRNumber:         cand.PRNumber,
-		HeadSHA:          headNorm,
-		BaseSHA:          baseNorm,
-		Mode:             mode,
-		MinSeverity:      minSev,
-		Runner:           effRunner,
-		Model:            effModel,
-		Summary:          out.Summary,
-		Findings:         filtered,
-		DiffHunks:        hunks,
-		ReportV2:         reportV2,
-		PackageGraphDiff: pkgGraphDiff,
-		PrimaryLanguage:  primaryLang,
-	})
-	if err != nil {
-		return handleStepErr(err, out, filtered, postRes.ReportMarkdown)
+	var (
+		postRes    PostResult
+		rec        ReviewRecord
+		verifyErr  error
+		postErr    error
+		markErr    error
+		preMarkSeq uint64
+	)
+	func() {
+		unlockPost := m.lockRecord(recID)
+		defer unlockPost()
+
+		if verifyErr = m.store.VerifyActiveClaim(recID, claimToken); verifyErr != nil {
+			return
+		}
+
+		postRes, postErr = m.poster.PostReview(ctx, PostRequest{
+			Repo:             normRepo,
+			PRNumber:         cand.PRNumber,
+			HeadSHA:          headNorm,
+			BaseSHA:          baseNorm,
+			Mode:             mode,
+			MinSeverity:      minSev,
+			Runner:           effRunner,
+			Model:            effModel,
+			Summary:          out.Summary,
+			Findings:         filtered,
+			DiffHunks:        hunks,
+			ReportV2:         reportV2,
+			PackageGraphDiff: pkgGraphDiff,
+			PrimaryLanguage:  primaryLang,
+		})
+		if postErr != nil {
+			return
+		}
+
+		status := StatusCompleted
+		switch {
+		case postRes.AlreadyPosted:
+			status = StatusSkippedAlreadyPosted
+		case mode == config.AutoReviewModeShadow:
+			status = StatusShadow
+		case mode == config.AutoReviewModeDryRun:
+			status = StatusDryRun
+		}
+
+		durMs := out.DurationMs
+		if durMs <= 0 {
+			durMs = time.Since(start).Milliseconds()
+		}
+
+		stopHeartbeat()
+		preMarkSeq = m.currentRetryTimerSeq()
+		rec, markErr = m.store.MarkResult(recID, ResultUpdate{
+			ExpectedClaimToken: claimToken,
+			Status:             status,
+			Mode:               mode,
+			Runner:             effRunner,
+			Provider:           effProvider,
+			Model:              effModel,
+			Effort:             effEffort,
+			FollowupRounds:     out.FollowupRounds,
+			Turns:              out.Turns,
+			ToolCalls:          out.ToolCalls,
+			RemovedCount:       out.RemovedCount,
+			FindingsCount:      postRes.FindingsCount,
+			InlineCount:        postRes.InlineCount,
+			Findings:           filtered,
+			Summary:            out.Summary,
+			ReportMarkdown:     postRes.ReportMarkdown,
+			PostedURL:          postRes.PostedURL,
+			GitHubReviewID:     postRes.GitHubReviewID,
+			GitHubCommentID:    postRes.GitHubCommentID,
+			InputTokens:        out.InputTokens,
+			OutputTokens:       out.OutputTokens,
+			CacheReadTokens:    out.CacheReadTokens,
+			ReasoningTokens:    out.ReasoningTokens,
+			DurationMs:         durMs,
+			TraceID:            effTraceID,
+		})
+	}()
+
+	if verifyErr != nil {
+		stopHeartbeat()
+		if errors.Is(verifyErr, ErrClaimSuperseded) {
+			return m.handleSupersededClaim(recID, outcome.Record, verifyErr)
+		}
+		if errors.Is(verifyErr, ErrReviewNotFound) {
+			m.log("autoreview: claim record missing for %s before PostReview; exiting attempt: %v", recID, verifyErr)
+			return outcome.Record, false, verifyErr
+		}
+		return handleStepErr(verifyErr, out, filtered, "")
 	}
+	if postErr != nil {
+		return handleStepErr(postErr, out, filtered, postRes.ReportMarkdown)
+	}
+	if markErr != nil {
+		if errors.Is(markErr, ErrClaimSuperseded) {
+			return m.handleSupersededClaim(recID, outcome.Record, markErr)
+		}
+		return rec, false, markErr
+	}
+	m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
 
 	if m.remediationDispatcher != nil && m.remediationRecipient != "" && mode != config.AutoReviewModeDryRun && !postRes.AlreadyPosted {
 		var touched []TouchedInvariant
@@ -2027,54 +2180,6 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			_, _ = DispatchRemediationPacket(ctx, m.remediationDispatcher, m.remediationRecipient, mode, pkt, m.log)
 		}
 	}
-
-	status := StatusCompleted
-	switch {
-	case postRes.AlreadyPosted:
-		status = StatusSkippedAlreadyPosted
-	case mode == config.AutoReviewModeShadow:
-		status = StatusShadow
-	case mode == config.AutoReviewModeDryRun:
-		status = StatusDryRun
-	}
-
-	durMs := out.DurationMs
-	if durMs <= 0 {
-		durMs = time.Since(start).Milliseconds()
-	}
-
-	stopHeartbeat()
-	preMarkSeq := m.currentRetryTimerSeq()
-	rec, err := m.store.MarkResult(recID, ResultUpdate{
-		Status:          status,
-		Mode:            mode,
-		Runner:          effRunner,
-		Provider:        effProvider,
-		Model:           effModel,
-		Effort:          effEffort,
-		FollowupRounds:  out.FollowupRounds,
-		Turns:           out.Turns,
-		ToolCalls:       out.ToolCalls,
-		RemovedCount:    out.RemovedCount,
-		FindingsCount:   postRes.FindingsCount,
-		InlineCount:     postRes.InlineCount,
-		Findings:        filtered,
-		Summary:         out.Summary,
-		ReportMarkdown:  postRes.ReportMarkdown,
-		PostedURL:       postRes.PostedURL,
-		GitHubReviewID:  postRes.GitHubReviewID,
-		GitHubCommentID: postRes.GitHubCommentID,
-		InputTokens:     out.InputTokens,
-		OutputTokens:    out.OutputTokens,
-		CacheReadTokens: out.CacheReadTokens,
-		ReasoningTokens: out.ReasoningTokens,
-		DurationMs:      durMs,
-		TraceID:         effTraceID,
-	})
-	if err != nil {
-		return rec, false, err
-	}
-	m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
 	return rec, false, nil
 }
 
@@ -2380,7 +2485,8 @@ func advanceDuePreClaimRetry(s *Store, expected ReviewRecord, mode string, retry
 			opErr = fmt.Errorf("autoreview: decode record %q for pre-claim retry: %w", expected.ID, dErr)
 			return
 		}
-		if cur.Status != StatusFailed || cur.StaleReclaimed || cur.UpdatedAtISO != expected.UpdatedAtISO {
+		if cur.Status != StatusFailed || cur.StaleReclaimed || cur.UpdatedAtISO != expected.UpdatedAtISO ||
+			(expected.ClaimToken != "" && cur.ClaimToken != expected.ClaimToken) {
 			result = cur
 			return
 		}
@@ -2969,7 +3075,9 @@ func (m *Manager) retryPendingRelease(recKey string) error {
 	} else if acted, err := releaseOrRestoreRunningClaim(m.store, pending.record, pending.restore); err != nil {
 		if acted {
 			m.mu.Lock()
-			if cur, exists := m.pendingReleases[recKey]; exists && cur.record.CreatedAtISO == pending.record.CreatedAtISO {
+			if cur, exists := m.pendingReleases[recKey]; exists &&
+				cur.record.CreatedAtISO == pending.record.CreatedAtISO &&
+				cur.record.ClaimToken == pending.record.ClaimToken {
 				cur.flushOnly = true
 				m.pendingReleases[recKey] = cur
 			}
@@ -2978,7 +3086,9 @@ func (m *Manager) retryPendingRelease(recKey string) error {
 		return fmt.Errorf("autoreview: retry release of canceled claim %s: %w", recKey, err)
 	}
 	m.mu.Lock()
-	if cur, exists := m.pendingReleases[recKey]; exists && cur.record.CreatedAtISO == pending.record.CreatedAtISO {
+	if cur, exists := m.pendingReleases[recKey]; exists &&
+		cur.record.CreatedAtISO == pending.record.CreatedAtISO &&
+		cur.record.ClaimToken == pending.record.ClaimToken {
 		delete(m.pendingReleases, recKey)
 	}
 	m.mu.Unlock()
@@ -3063,7 +3173,8 @@ func touchRunningClaim(s *Store, claimed ReviewRecord) error {
 		if decodeReviewRecordJSON(raw, &cur) != nil {
 			return
 		}
-		if cur.Status != StatusRunning || cur.CreatedAtISO != claimed.CreatedAtISO {
+		if cur.Status != StatusRunning || cur.CreatedAtISO != claimed.CreatedAtISO ||
+			(claimed.ClaimToken != "" && cur.ClaimToken != claimed.ClaimToken) {
 			return
 		}
 		now := s.now()
@@ -3125,7 +3236,8 @@ func reconcileStaleClaimAsPosted(s *Store, expected ReviewRecord, mode string) (
 			opErr = fmt.Errorf("autoreview: decode record %q for stale reconcile: %w", expected.ID, dErr)
 			return
 		}
-		if cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != expected.UpdatedAtISO {
+		if cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != expected.UpdatedAtISO ||
+			(expected.ClaimToken != "" && cur.ClaimToken != expected.ClaimToken) {
 			result = cur
 			return
 		}
@@ -3221,7 +3333,8 @@ func releaseOrRestoreRunningClaim(s *Store, claimed ReviewRecord, restore *Revie
 			opErr = fmt.Errorf("autoreview: decode claim %q for release: %w", claimed.ID, dErr)
 			return
 		}
-		if cur.Status != StatusRunning || cur.CreatedAtISO != claimed.CreatedAtISO {
+		if cur.Status != StatusRunning || cur.CreatedAtISO != claimed.CreatedAtISO ||
+			(claimed.ClaimToken != "" && cur.ClaimToken != claimed.ClaimToken) {
 			return
 		}
 		if restore != nil {

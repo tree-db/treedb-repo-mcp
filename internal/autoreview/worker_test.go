@@ -5336,3 +5336,427 @@ func TestAutoReview_ProviderQuotaCircuitBreakerPausesSubprocessStormAndSinglePro
 		}
 	})
 }
+
+type fenceTestPoster struct {
+	mu          sync.Mutex
+	posted      []PostRequest
+	onPost      func(ctx context.Context, req PostRequest) (PostResult, error)
+	hasPostedFn func(ctx context.Context, repo string, prNumber int, headSHA string) (bool, error)
+}
+
+func (p *fenceTestPoster) HasPostedReview(ctx context.Context, repo string, prNumber int, headSHA string) (bool, error) {
+	if p.hasPostedFn != nil {
+		return p.hasPostedFn(ctx, repo, prNumber, headSHA)
+	}
+	return false, nil
+}
+
+func (p *fenceTestPoster) PostReview(ctx context.Context, req PostRequest) (PostResult, error) {
+	p.mu.Lock()
+	p.posted = append(p.posted, req)
+	p.mu.Unlock()
+	if p.onPost != nil {
+		return p.onPost(ctx, req)
+	}
+	return PostResult{
+		PostedURL:      fmt.Sprintf("https://github.com/%s/pull/%d#pullrequestreview-202", req.Repo, req.PRNumber),
+		GitHubReviewID: 202,
+		FindingsCount:  len(req.Findings),
+		ReportMarkdown: "review:" + req.Summary,
+	}, nil
+}
+
+func (p *fenceTestPoster) snapshotPosted() []PostRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]PostRequest, len(p.posted))
+	copy(out, p.posted)
+	return out
+}
+
+func TestManager_ZombieWorkerBlockedFromPostingAndOverwritingAfterTakeover(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("TakeoverBlocksZombiePostReviewAndMarkResult", func(t *testing.T) {
+		fx := newTestGitFixture(t, 8451)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		var nowNano atomic.Int64
+		nowNano.Store(time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC).UnixNano())
+		clockFn := func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }
+		st.nowFn = clockFn
+
+		runner1Entered := make(chan struct{})
+		releaseRunner1 := make(chan struct{})
+		var runnerCalls atomic.Int32
+
+		poster := &fenceTestPoster{}
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:   true,
+				Mode:      config.AutoReviewModeComment,
+				Allowlist: []string{"tree-db/*"},
+				Timeout:   "1m",
+			},
+			NowFn: clockFn,
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(runCtx context.Context, _ ReviewRequest) (ReviewOutput, error) {
+				call := runnerCalls.Add(1)
+				if call == 1 {
+					close(runner1Entered)
+					select {
+					case <-releaseRunner1:
+					case <-runCtx.Done():
+						return ReviewOutput{}, runCtx.Err()
+					}
+					return ReviewOutput{Summary: "zombie-runner-1-summary"}, nil
+				}
+				return ReviewOutput{Summary: "runner-2-summary"}, nil
+			}),
+			Poster: poster,
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		cand := PRCandidate{
+			Repo:     "tree-db/demo",
+			PRNumber: 8451,
+			BaseSHA:  fx.BaseSHA,
+			HeadSHA:  fx.HeadSHA,
+		}
+		recID := ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
+
+		type runRes struct {
+			rec ReviewRecord
+			err error
+		}
+		worker1Done := make(chan runRes, 1)
+		go func() {
+			rec, rErr := mgr.RunOnce(ctx, cand)
+			worker1Done <- runRes{rec: rec, err: rErr}
+		}()
+
+		select {
+		case <-runner1Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for runner 1 to enter Review")
+		}
+
+		// Advance past 2*timeout so worker 1's claim becomes stale.
+		nowNano.Add(int64(3 * time.Minute))
+
+		// Step 1: non-forced RunOnce reclaims stale running -> failed (StaleReclaimed=true).
+		staleRec, err := mgr.RunOnce(ctx, cand)
+		if err != nil {
+			t.Fatalf("stale reclaim RunOnce: %v", err)
+		}
+		if staleRec.Status != StatusFailed || !staleRec.StaleReclaimed {
+			t.Fatalf("expected StatusFailed + StaleReclaimed=true, got %+v", staleRec)
+		}
+
+		// Step 2: ForceRetryFailed takeover by runner 2 succeeds and posts to GitHub.
+		forceCand := cand
+		forceCand.ForceRetryFailed = true
+		rec2, err := mgr.RunOnce(ctx, forceCand)
+		if err != nil {
+			t.Fatalf("ForceRetryFailed takeover RunOnce: %v", err)
+		}
+		if rec2.Status != StatusCompleted || rec2.Summary != "runner-2-summary" || rec2.GitHubReviewID != 202 || rec2.StaleReclaimed {
+			t.Fatalf("unexpected runner 2 record: %+v", rec2)
+		}
+		if rec2.ClaimToken == "" || rec2.ClaimToken == staleRec.ClaimToken {
+			t.Fatalf("expected fresh ClaimToken for runner 2: stale=%q rec2=%q", staleRec.ClaimToken, rec2.ClaimToken)
+		}
+
+		// Step 3: Release zombie runner 1 and verify it is fenced before PostReview and MarkResult.
+		close(releaseRunner1)
+		var res1 runRes
+		select {
+		case res1 = <-worker1Done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for zombie worker 1 to exit")
+		}
+		if !errors.Is(res1.err, ErrClaimSuperseded) {
+			t.Fatalf("zombie worker 1 err = %v, want ErrClaimSuperseded", res1.err)
+		}
+
+		posted := poster.snapshotPosted()
+		if len(posted) != 1 || posted[0].Summary != "runner-2-summary" {
+			t.Fatalf("expected Poster.PostReview called only for runner 2, got %d call(s): %+v", len(posted), posted)
+		}
+		persisted, found, err := st.Get(recID)
+		if err != nil || !found {
+			t.Fatalf("Store.Get(%q): found=%v err=%v", recID, found, err)
+		}
+		if persisted.Status != StatusCompleted || persisted.Summary != "runner-2-summary" || persisted.GitHubReviewID != 202 || persisted.ClaimToken != rec2.ClaimToken {
+			t.Fatalf("stored record did not retain runner 2 completed state: %+v", persisted)
+		}
+		mgr.recordLocksMu.Lock()
+		leakedLocks := len(mgr.recordLocks)
+		mgr.recordLocksMu.Unlock()
+		if leakedLocks != 0 {
+			t.Fatalf("expected 0 leaked recordLocks, got %d", leakedLocks)
+		}
+	})
+
+	t.Run("ZombieWorkerFailureCannotClobberActiveTakeover", func(t *testing.T) {
+		fx := newTestGitFixture(t, 8452)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		var nowNano atomic.Int64
+		nowNano.Store(time.Date(2026, 12, 26, 16, 10, 0, 0, time.UTC).UnixNano())
+		clockFn := func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }
+		st.nowFn = clockFn
+
+		runner1Entered := make(chan struct{})
+		releaseRunner1 := make(chan struct{})
+		runner2Entered := make(chan struct{})
+		releaseRunner2 := make(chan struct{})
+		var runnerCalls atomic.Int32
+
+		poster := &fenceTestPoster{}
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:   true,
+				Mode:      config.AutoReviewModeComment,
+				Allowlist: []string{"tree-db/*"},
+				Timeout:   "1m",
+			},
+			NowFn: clockFn,
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(runCtx context.Context, _ ReviewRequest) (ReviewOutput, error) {
+				call := runnerCalls.Add(1)
+				if call == 1 {
+					close(runner1Entered)
+					select {
+					case <-releaseRunner1:
+					case <-runCtx.Done():
+						return ReviewOutput{}, runCtx.Err()
+					}
+					return ReviewOutput{}, errors.New("502 Bad Gateway from zombie worker 1")
+				}
+				close(runner2Entered)
+				select {
+				case <-releaseRunner2:
+				case <-runCtx.Done():
+					return ReviewOutput{}, runCtx.Err()
+				}
+				return ReviewOutput{Summary: "runner-2-after-zombie-fail"}, nil
+			}),
+			Poster: poster,
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		cand := PRCandidate{
+			Repo:     "tree-db/demo",
+			PRNumber: 8452,
+			BaseSHA:  fx.BaseSHA,
+			HeadSHA:  fx.HeadSHA,
+		}
+		recID := ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
+
+		worker1Err := make(chan error, 1)
+		go func() {
+			_, rErr := mgr.RunOnce(ctx, cand)
+			worker1Err <- rErr
+		}()
+		select {
+		case <-runner1Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for runner 1")
+		}
+
+		nowNano.Add(int64(3 * time.Minute))
+		if staleRec, err := mgr.RunOnce(ctx, cand); err != nil || !staleRec.StaleReclaimed {
+			t.Fatalf("stale reclaim failed: rec=%+v err=%v", staleRec, err)
+		}
+
+		forceCand := cand
+		forceCand.ForceRetryFailed = true
+		type runRes struct {
+			rec ReviewRecord
+			err error
+		}
+		worker2Done := make(chan runRes, 1)
+		go func() {
+			rec, rErr := mgr.RunOnce(ctx, forceCand)
+			worker2Done <- runRes{rec: rec, err: rErr}
+		}()
+		select {
+		case <-runner2Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for runner 2")
+		}
+
+		// Release zombie worker 1 with a retryable error while worker 2 is actively running.
+		close(releaseRunner1)
+		select {
+		case err1 := <-worker1Err:
+			if !errors.Is(err1, ErrClaimSuperseded) {
+				t.Fatalf("zombie worker 1 failure err = %v, want ErrClaimSuperseded", err1)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for zombie worker 1 failure exit")
+		}
+
+		// Worker 2's active StatusRunning claim must remain untouched.
+		midRec, found, err := st.Get(recID)
+		if err != nil || !found || midRec.Status != StatusRunning || midRec.Error != "" {
+			t.Fatalf("zombie worker 1 clobbered active worker 2 claim: found=%v rec=%+v err=%v", found, midRec, err)
+		}
+
+		// Release worker 2 and verify clean completion.
+		close(releaseRunner2)
+		var res2 runRes
+		select {
+		case res2 = <-worker2Done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for worker 2 completion")
+		}
+		if res2.err != nil || res2.rec.Status != StatusCompleted || res2.rec.Summary != "runner-2-after-zombie-fail" {
+			t.Fatalf("worker 2 failed: rec=%+v err=%v", res2.rec, res2.err)
+		}
+		posted := poster.snapshotPosted()
+		if len(posted) != 1 || posted[0].Summary != "runner-2-after-zombie-fail" {
+			t.Fatalf("expected 1 post from runner 2, got %+v", posted)
+		}
+	})
+
+	t.Run("ConcurrentTryClaimWaitsForActivePostReview", func(t *testing.T) {
+		fx := newTestGitFixture(t, 8453)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		var nowNano atomic.Int64
+		nowNano.Store(time.Date(2026, 12, 26, 16, 20, 0, 0, time.UTC).UnixNano())
+		clockFn := func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }
+		st.nowFn = clockFn
+
+		posterEntered := make(chan struct{})
+		releasePoster := make(chan struct{})
+		poster := &fenceTestPoster{
+			onPost: func(pCtx context.Context, req PostRequest) (PostResult, error) {
+				close(posterEntered)
+				select {
+				case <-releasePoster:
+				case <-pCtx.Done():
+					return PostResult{}, pCtx.Err()
+				}
+				return PostResult{
+					PostedURL:      fmt.Sprintf("https://github.com/%s/pull/%d#pullrequestreview-303", req.Repo, req.PRNumber),
+					GitHubReviewID: 303,
+					ReportMarkdown: "review:" + req.Summary,
+				}, nil
+			},
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:   true,
+				Mode:      config.AutoReviewModeComment,
+				Allowlist: []string{"tree-db/*"},
+				Timeout:   "1m",
+			},
+			NowFn: clockFn,
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+				return ReviewOutput{Summary: "worker-1-mid-post"}, nil
+			}),
+			Poster: poster,
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		cand := PRCandidate{
+			Repo:     "tree-db/demo",
+			PRNumber: 8453,
+			BaseSHA:  fx.BaseSHA,
+			HeadSHA:  fx.HeadSHA,
+		}
+		type runRes struct {
+			rec ReviewRecord
+			err error
+		}
+		worker1Done := make(chan runRes, 1)
+		go func() {
+			rec, rErr := mgr.RunOnce(ctx, cand)
+			worker1Done <- runRes{rec: rec, err: rErr}
+		}()
+
+		select {
+		case <-posterEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for worker 1 to enter PostReview")
+		}
+
+		// Advance clock past stale threshold while worker 1 is mid-PostReview.
+		nowNano.Add(int64(3 * time.Minute))
+
+		// Concurrent reclaim attempt must block on the per-record mutex until
+		// PostReview + MarkResult finish, then observe StatusCompleted.
+		reclaimDone := make(chan runRes, 1)
+		go func() {
+			rec, rErr := mgr.RunOnce(ctx, cand)
+			reclaimDone <- runRes{rec: rec, err: rErr}
+		}()
+
+		select {
+		case early := <-reclaimDone:
+			t.Fatalf("concurrent TryClaim did not wait for in-flight PostReview: rec=%+v err=%v", early.rec, early.err)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(releasePoster)
+		var res1, res2 runRes
+		select {
+		case res1 = <-worker1Done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for worker 1")
+		}
+		select {
+		case res2 = <-reclaimDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for concurrent reclaim")
+		}
+		if res1.err != nil || res1.rec.Status != StatusCompleted || res1.rec.GitHubReviewID != 303 {
+			t.Fatalf("worker 1 failed: rec=%+v err=%v", res1.rec, res1.err)
+		}
+		if res2.err != nil || res2.rec.Status != StatusCompleted || res2.rec.StaleReclaimed || res2.rec.GitHubReviewID != 303 {
+			t.Fatalf("concurrent reclaim should observe StatusCompleted without reclaiming: rec=%+v err=%v", res2.rec, res2.err)
+		}
+		posted := poster.snapshotPosted()
+		if len(posted) != 1 {
+			t.Fatalf("expected exactly 1 PostReview call, got %d", len(posted))
+		}
+		mgr.recordLocksMu.Lock()
+		leakedLocks := len(mgr.recordLocks)
+		mgr.recordLocksMu.Unlock()
+		if leakedLocks != 0 {
+			t.Fatalf("expected 0 leaked recordLocks, got %d", leakedLocks)
+		}
+	})
+}
