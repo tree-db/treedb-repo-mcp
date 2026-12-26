@@ -48,14 +48,6 @@ DEFAULT_THRESHOLDS: dict[str, dict[str, float]] = {
         "borderline_cross_file_recall": 0.50,
         "borderline_missing_test_recall": 0.33,
     },
-    "pass3": {
-        "qualified_clean_pr_fp_rate": 0.0,
-        "qualified_fp_suppression_rate": 0.60,
-        "qualified_tp_preservation_rate": 0.90,
-        "borderline_clean_pr_fp_rate": 0.34,
-        "borderline_fp_suppression_rate": 0.40,
-        "borderline_tp_preservation_rate": 0.75,
-    },
 }
 
 
@@ -80,80 +72,6 @@ def _is_valid_nonneg_int(val: Any) -> bool:
     if isinstance(val, float):
         return math.isfinite(val) and val >= 0.0 and val.is_integer()
     return False
-
-
-def _extract_valid_defender_counts(
-    p3: dict[str, Any],
-    *,
-    is_clean: bool,
-    findings_count: int,
-) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
-    """Validate Pass 3 Defender draft/kept telemetry before aggregation.
-
-    Returns `((fp_drafts, fp_kept) | None, (tp_drafts, tp_kept) | None)`.
-    Returns `(None, None)` if any present count is malformed or contradicts
-    `draft_findings`, `is_clean`, or `len(findings)`.
-    """
-    if "defender_skipped" in p3 and not isinstance(p3["defender_skipped"], bool):
-        return None, None
-    if p3.get("defender_skipped") is True:
-        # Defender was skipped: reject any contradictory draft/count telemetry;
-        # valid zero-draft skips are credited separately by _is_valid_defender_skip.
-        return None, None
-
-    draft_findings: int | None = None
-    if "draft_findings" in p3 and p3.get("draft_findings") is not None:
-        raw_drafts = p3.get("draft_findings")
-        if not _is_valid_nonneg_int(raw_drafts):
-            return None, None
-        draft_findings = int(raw_drafts)
-
-    fp_pair: tuple[int, int] | None = None
-    raw_fp_d = p3.get("false_positive_drafts")
-    raw_fp_k = p3.get("false_positive_kept")
-    if raw_fp_d is not None or raw_fp_k is not None:
-        if not (_is_valid_nonneg_int(raw_fp_d) and _is_valid_nonneg_int(raw_fp_k)):
-            return None, None
-        fp_d, fp_k = int(raw_fp_d), int(raw_fp_k)
-        if fp_k > fp_d:
-            return None, None
-        fp_pair = (fp_d, fp_k)
-
-    tp_pair: tuple[int, int] | None = None
-    raw_tp_d = p3.get("true_positive_drafts")
-    raw_tp_k = p3.get("true_positive_kept")
-    if raw_tp_d is not None or raw_tp_k is not None:
-        if not (_is_valid_nonneg_int(raw_tp_d) and _is_valid_nonneg_int(raw_tp_k)):
-            return None, None
-        tp_d, tp_k = int(raw_tp_d), int(raw_tp_k)
-        if tp_k > tp_d:
-            return None, None
-        tp_pair = (tp_d, tp_k)
-
-    if fp_pair is None and tp_pair is None:
-        return None, None
-
-    if draft_findings is not None:
-        if fp_pair is not None and tp_pair is not None:
-            if fp_pair[0] + tp_pair[0] > draft_findings:
-                return None, None
-        elif fp_pair is not None and fp_pair[0] > draft_findings:
-            return None, None
-        elif tp_pair is not None and tp_pair[0] > draft_findings:
-            return None, None
-
-    if is_clean and tp_pair is not None and (tp_pair[0] != 0 or tp_pair[1] != 0):
-        return None, None
-
-    if fp_pair is not None and tp_pair is not None:
-        if fp_pair[1] + tp_pair[1] != findings_count:
-            return None, None
-    elif fp_pair is not None and fp_pair[1] > findings_count:
-        return None, None
-    elif tp_pair is not None and tp_pair[1] > findings_count:
-        return None, None
-
-    return fp_pair, tp_pair
 
 
 def _is_nonempty_structured_entry(entry: Any) -> bool:
@@ -219,31 +137,6 @@ def _compute_pass1_coverage(
     else:
         return None
     return max(0.0, min(1.0, cov / task_total))
-
-
-def _is_valid_defender_skip(p3: dict[str, Any] | None, *, findings_count: int = 0) -> bool:
-    """Credit a zero-cost Defender skip only when explicitly skipped with zero drafts and findings."""
-    if not isinstance(p3, dict):
-        return False
-    if p3.get("defender_skipped") is not True:
-        return False
-    if findings_count != 0:
-        return False
-    drafts = p3.get("draft_findings")
-    if not (_is_valid_nonneg_int(drafts) and int(drafts) == 0):
-        return False
-    for key in (
-        "kept_findings",
-        "disproved_findings",
-        "false_positive_drafts",
-        "false_positive_kept",
-        "true_positive_drafts",
-        "true_positive_kept",
-    ):
-        val = p3.get(key)
-        if val is not None and not (_is_valid_nonneg_int(val) and int(val) == 0):
-            return False
-    return True
 
 
 def _fmt_rate(val: float | None) -> str:
@@ -496,47 +389,6 @@ def _classify_pass2(
         and has_mtest
         and cross_file_recall >= thresholds["qualified_cross_file_recall"]
         and missing_test_recall >= thresholds["qualified_missing_test_recall"]
-    ):
-        return STATUS_QUALIFIED, notes
-    return STATUS_BORDERLINE, notes
-
-
-def _classify_pass3(
-    *,
-    clean_pr_fp_rate: float | None,
-    fp_suppression_rate: float | None,
-    tp_preservation_rate: float | None,
-    thresholds: dict[str, float],
-) -> tuple[str, list[str]]:
-    notes: list[str] = []
-    has_fp = fp_suppression_rate is not None
-    has_tp = tp_preservation_rate is not None
-    if not has_fp and not has_tp:
-        notes.append("missing pass3 defender draft/kept telemetry")
-    elif not has_fp:
-        notes.append("missing pass3 fp_suppression_rate telemetry")
-    elif not has_tp:
-        notes.append("missing pass3 tp_preservation_rate telemetry")
-    if clean_pr_fp_rate is None:
-        notes.append("no clean control PRs evaluated")
-
-    if clean_pr_fp_rate is not None and clean_pr_fp_rate > thresholds["borderline_clean_pr_fp_rate"]:
-        notes.append("clean_pr_fp_rate exceeds borderline ceiling")
-        return STATUS_NOT_QUALIFIED, notes
-    if fp_suppression_rate is not None and fp_suppression_rate < thresholds["borderline_fp_suppression_rate"]:
-        notes.append("fp_suppression_rate below borderline floor")
-        return STATUS_NOT_QUALIFIED, notes
-    if tp_preservation_rate is not None and tp_preservation_rate < thresholds["borderline_tp_preservation_rate"]:
-        notes.append("tp_preservation_rate below borderline floor")
-        return STATUS_NOT_QUALIFIED, notes
-
-    if (
-        has_fp
-        and has_tp
-        and clean_pr_fp_rate is not None
-        and clean_pr_fp_rate <= thresholds["qualified_clean_pr_fp_rate"]
-        and fp_suppression_rate >= thresholds["qualified_fp_suppression_rate"]
-        and tp_preservation_rate >= thresholds["qualified_tp_preservation_rate"]
     ):
         return STATUS_QUALIFIED, notes
     return STATUS_BORDERLINE, notes
@@ -834,10 +686,10 @@ def score_qualification_trials(
     thresholds: dict[str, dict[str, float]] | None = None,
     prior_budget_charges: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Deterministically score trials per `(model, effort)` across Pass 1, Pass 2, and Pass 3."""
+    """Deterministically score trials per `(model, effort)` across Pass 1 and Pass 2."""
     eff_thresholds = {
         k: dict(DEFAULT_THRESHOLDS[k]) | dict((thresholds or {}).get(k) or {})
-        for k in ("pass1", "pass2", "pass3")
+        for k in ("pass1", "pass2")
     }
     has_manifest = isinstance(manifest, dict) and isinstance(manifest.get("tasks"), list)
     manifest_tasks: dict[str, dict[str, Any]] = {}
@@ -898,7 +750,6 @@ def score_qualification_trials(
     total_tokens_all = prior_charged_tokens
     total_cost_all = prior_charged_cost
     total_trials_all = 0
-    total_clean_skipped = 0
     total_clean_prs = 0
 
     for (model, effort) in sorted(grouped.keys()):
@@ -925,20 +776,12 @@ def score_qualification_trials(
         clean_total = 0
         clean_failed = 0
         clean_fp_prs = 0
-        clean_skipped = 0
         saw_layer_telemetry = False
         saw_claim_telemetry = False
-        draft_fps_total = 0
-        kept_fps_total = 0
-        draft_tps_total = 0
-        kept_tps_total = 0
-        saw_p3_fp_counts = False
-        saw_p3_tp_counts = False
         group_tokens_total = 0
         row_mismatches: list[dict[str, Any]] = []
         row_out_of_manifest: list[dict[str, Any]] = []
         observed_task_ids: set[str] = set()
-        observed_clean_ok_task_ids: set[str] = set()
         scored_trials = 0
 
         for tr in group:
@@ -1051,8 +894,6 @@ def score_qualification_trials(
                 if bool(tr.get("ok", False)):
                     clean_total += 1
                     total_clean_prs += 1
-                    if tid:
-                        observed_clean_ok_task_ids.add(tid)
                     if findings:
                         clean_fp_prs += 1
                 else:
@@ -1098,31 +939,6 @@ def score_qualification_trials(
                     }
                 )
 
-            p3 = tr.get("pass3") if isinstance(tr.get("pass3"), dict) else None
-            is_defender_skip = bool(tr.get("ok", False)) and _is_valid_defender_skip(
-                p3, findings_count=len(findings)
-            )
-            if p3 is not None and bool(tr.get("ok", False)):
-                if is_clean and is_defender_skip:
-                    clean_skipped += 1
-                    total_clean_skipped += 1
-                fp_pair, tp_pair = _extract_valid_defender_counts(
-                    p3,
-                    is_clean=is_clean,
-                    findings_count=len(findings),
-                )
-                if fp_pair is not None:
-                    saw_p3_fp_counts = True
-                    draft_fps_total += fp_pair[0]
-                    kept_fps_total += fp_pair[1]
-                if tp_pair is not None:
-                    saw_p3_tp_counts = True
-                    draft_tps_total += tp_pair[0]
-                    kept_tps_total += tp_pair[1]
-            elif is_clean and not findings:
-                # Without explicit Pass 3 telemetry we do not assume Defender skip.
-                pass
-
             if is_clean:
                 per_task.append(
                     {
@@ -1133,7 +949,6 @@ def score_qualification_trials(
                         "is_clean": True,
                         "ok": bool(tr.get("ok", False)),
                         "findings_count": len(findings),
-                        "defender_skipped": is_defender_skip,
                     }
                 )
 
@@ -1163,23 +978,6 @@ def score_qualification_trials(
         )
 
         clean_fp_rate = (clean_fp_prs / clean_total) if clean_total else None
-        clean_skip_rate = (clean_skipped / clean_total) if clean_total else None
-        fp_supp_rate = (
-            ((draft_fps_total - kept_fps_total) / draft_fps_total)
-            if (saw_p3_fp_counts and draft_fps_total > 0)
-            else None
-        )
-        tp_pres_rate = (
-            (kept_tps_total / draft_tps_total)
-            if (saw_p3_tp_counts and draft_tps_total > 0)
-            else None
-        )
-        p3_status, p3_notes = _classify_pass3(
-            clean_pr_fp_rate=clean_fp_rate,
-            fp_suppression_rate=fp_supp_rate,
-            tp_preservation_rate=tp_pres_rate,
-            thresholds=eff_thresholds["pass3"],
-        )
 
         expected_task_ids = sorted(manifest_tasks.keys())
         missing_task_ids = [t for t in expected_task_ids if t not in observed_task_ids]
@@ -1192,25 +990,8 @@ def score_qualification_trials(
                 p1_status = STATUS_BORDERLINE
             if p2_status == STATUS_QUALIFIED:
                 p2_status = STATUS_BORDERLINE
-            if p3_status == STATUS_QUALIFIED:
-                p3_status = STATUS_BORDERLINE
             p1_notes.append(incomplete_note)
             p2_notes.append(incomplete_note)
-            p3_notes.append(incomplete_note)
-
-        expected_clean_task_ids = sorted(
-            t_id for t_id, t_obj in manifest_tasks.items() if bool(t_obj.get("is_clean", False))
-        )
-        missing_clean_ok_task_ids = [
-            t_id for t_id in expected_clean_task_ids if t_id not in observed_clean_ok_task_ids
-        ]
-        if missing_clean_ok_task_ids:
-            if p3_status == STATUS_QUALIFIED:
-                p3_status = STATUS_BORDERLINE
-            p3_notes.append(
-                f"missing successful clean-control results for "
-                f"{len(missing_clean_ok_task_ids)}/{len(expected_clean_task_ids)} planned clean controls"
-            )
 
         if scored_trials > 0 and len(pass2_tokens_list) < scored_trials:
             p2_notes.append(
@@ -1225,7 +1006,6 @@ def score_qualification_trials(
             )
             p1_notes.append(oom_note)
             p2_notes.append(oom_note)
-            p3_notes.append(oom_note)
 
         if row_mismatches:
             mm_note = (
@@ -1234,7 +1014,6 @@ def score_qualification_trials(
             )
             p1_notes.append(mm_note)
             p2_notes.append(mm_note)
-            p3_notes.append(mm_note)
 
         scorecard.append(
             {
@@ -1249,6 +1028,10 @@ def score_qualification_trials(
                 "out_of_manifest": row_out_of_manifest,
                 "total_tokens": group_tokens_total,
                 "estimated_cost_usd": round(group_cost, 4),
+                "clean_pr_fp_rate": round(clean_fp_rate, 4) if clean_fp_rate is not None else None,
+                "clean_pr_fp_count": clean_fp_prs,
+                "clean_pr_total": clean_total,
+                "clean_pr_failed_count": clean_failed,
                 "pass1": {
                     "status": p1_status,
                     "valid_json_rate": round(valid_json_rate, 4),
@@ -1275,17 +1058,6 @@ def score_qualification_trials(
                     "match_modes": sorted(match_modes),
                     "notes": p2_notes,
                 },
-                "pass3": {
-                    "status": p3_status,
-                    "fp_suppression_rate": round(fp_supp_rate, 4) if fp_supp_rate is not None else None,
-                    "clean_pr_fp_rate": round(clean_fp_rate, 4) if clean_fp_rate is not None else None,
-                    "clean_pr_fp_count": clean_fp_prs,
-                    "clean_pr_total": clean_total,
-                    "clean_pr_failed_count": clean_failed,
-                    "clean_pr_zero_cost_skip_rate": round(clean_skip_rate, 4) if clean_skip_rate is not None else None,
-                    "tp_preservation_rate": round(tp_pres_rate, 4) if tp_pres_rate is not None else None,
-                    "notes": p3_notes,
-                },
             }
         )
 
@@ -1303,7 +1075,6 @@ def score_qualification_trials(
             "revision_mismatches_count": len(mismatched_evidence),
             "out_of_manifest_count": len(out_of_manifest_evidence),
             "clean_prs_evaluated": total_clean_prs,
-            "clean_prs_defender_skipped": total_clean_skipped,
         },
         "scorecard": scorecard,
         "per_task": per_task,
@@ -1319,13 +1090,12 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "",
         f"Manifest: `{report.get('manifest') or 'unspecified'}`",
         "",
-        "| Model | Effort | Trials | Pass 1 (Decompose) | Pass 2 (Audit) | Pass 3 (Defender) | Tokens | Est. USD |",
+        "| Model | Effort | Trials | Pass 1 (Decompose) | Pass 2 (Audit) | Clean-PR FP | Tokens | Est. USD |",
         "| --- | --- | ---: | --- | --- | --- | ---: | ---: |",
     ]
     for row in report.get("scorecard") or []:
         p1 = row["pass1"]
         p2 = row["pass2"]
-        p3 = row["pass3"]
         p1_cell = (
             f"**{p1['status']}** (json={_fmt_rate(p1['valid_json_rate'])}, "
             f"layer={_fmt_rate(p1['layer_coverage'])}, claim={_fmt_rate(p1['claim_coverage'])}, "
@@ -1335,12 +1105,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"**{p2['status']}** (cross={_fmt_rate(p2['cross_file_recall'])}, "
             f"miss_test={_fmt_rate(p2['missing_test_recall'])})"
         )
-        p3_cell = (
-            f"**{p3['status']}** (fp_supp={_fmt_rate(p3['fp_suppression_rate'])}, "
-            f"clean_fp={_fmt_rate(p3['clean_pr_fp_rate'])}, "
-            f"tp_keep={_fmt_rate(p3['tp_preservation_rate'])}, "
-            f"skip={_fmt_rate(p3['clean_pr_zero_cost_skip_rate'])})"
-        )
+        clean_cell = _fmt_rate(row.get("clean_pr_fp_rate"))
         row_trials_cell = (
             f"{row['trials']}"
             if row.get("complete", True)
@@ -1348,7 +1113,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         )
         lines.append(
             f"| `{row['model']}` | `{row['effort']}` | {row_trials_cell} | "
-            f"{p1_cell} | {p2_cell} | {p3_cell} | {row['total_tokens']:,} | "
+            f"{p1_cell} | {p2_cell} | {clean_cell} | {row['total_tokens']:,} | "
             f"${row['estimated_cost_usd']:.4f} |"
         )
 
@@ -1360,7 +1125,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"- Total trials: **{b.get('total_trials', 0)}**",
             f"- Total tokens: **{b.get('total_tokens', 0):,}**",
             f"- Estimated cost (USD): **${float(b.get('estimated_cost_usd', 0.0)):.4f}**",
-            f"- Clean-PR Defender zero-cost skips: **{b.get('clean_prs_defender_skipped', 0)} / {b.get('clean_prs_evaluated', 0)}**",
+            f"- Clean PRs evaluated: **{b.get('clean_prs_evaluated', 0)}**",
         ]
     )
     if (
@@ -1377,7 +1142,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
 
     notes_lines: list[str] = []
     for row in report.get("scorecard") or []:
-        for pkey in ("pass1", "pass2", "pass3"):
+        for pkey in ("pass1", "pass2"):
             for note in row[pkey].get("notes") or []:
                 notes_lines.append(f"- `{row['model']}` / `{row['effort']}` `{pkey}`: {note}")
     if notes_lines:

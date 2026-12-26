@@ -45,7 +45,7 @@ func setupFakePiHome(t *testing.T, tmp string) string {
 	return realHome
 }
 
-func TestMultiPassAndDefender_TracePersistenceAndHierarchy(t *testing.T) {
+func TestMultiPass_TracePersistenceAndHierarchy(t *testing.T) {
 	t.Parallel()
 
 	tmp := t.TempDir()
@@ -81,14 +81,10 @@ fi
 cat >/dev/null
 if [ $n -eq 1 ]; then
   echo '{"type":"message_end","timestamp":"2026-12-22T02:00:01Z","message":{"role":"assistant","provider":"openai-codex","model":"gpt-6.2-sol","stopReason":"stop","durationMs":300,"usage":{"input":200,"output":50,"cacheRead":100,"reasoning":10},"content":[{"type":"text","text":"{\"change_layers\":[{\"name\":\"Demo\",\"summary\":\"Updates Hello.\",\"files\":[\"added.go\"],\"symbols\":[\"Hello\"]}],\"before_boundary_summary\":\"v1\",\"after_boundary_summary\":\"v2-bug\",\"claim_ledger\":[\"returns v2-bug\"]}"}]}}'
-elif [ $n -eq 2 ]; then
+else
   echo '{"type":"tool_execution_start","toolCallId":"p2-t1","toolName":"mcp__treedb__get_file_context"}'
   echo '{"type":"tool_execution_end","toolCallId":"p2-t1","toolName":"mcp__treedb__get_file_context","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}'
   echo '{"type":"message_end","timestamp":"2026-12-22T02:00:02Z","message":{"role":"assistant","provider":"openai-codex","model":"gpt-6.2-sol","stopReason":"stop","durationMs":500,"usage":{"input":400,"output":90,"cacheRead":200,"reasoning":20},"content":[{"type":"toolCall","id":"p2-t1","name":"mcp__treedb__get_file_context","arguments":{}},{"type":"text","text":"{\"schema_version\":2,\"summary\":\"Found bug.\",\"findings\":[{\"path\":\"added.go\",\"line\":5,\"severity\":\"high\",\"category\":\"bug\",\"finding_kind\":\"defect\",\"epistemic\":\"verified_static\",\"title\":\"Buggy return\",\"body\":\"Returns v2-bug.\"}]}"}]}}'
-else
-  echo '{"type":"tool_execution_start","toolCallId":"p3-t1","toolName":"mcp__treedb__code_graph"}'
-  echo '{"type":"tool_execution_end","toolCallId":"p3-t1","toolName":"mcp__treedb__code_graph","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}'
-  echo '{"type":"message_end","timestamp":"2026-12-22T02:00:03Z","message":{"role":"assistant","provider":"openai-codex","model":"gpt-6.2-sol","stopReason":"stop","durationMs":400,"usage":{"input":300,"output":60,"cacheRead":150,"reasoning":15},"content":[{"type":"toolCall","id":"p3-t1","name":"mcp__treedb__code_graph","arguments":{}},{"type":"text","text":"{\"summary\":\"Upheld bug.\",\"verdicts\":[{\"finding_index\":0,\"verdict\":\"UPHOLD_VERIFIED_STATIC\",\"reason\":\"Confirmed v2-bug.\"}]}"}]}}'
 fi
 `, counterPath, counterPath, counterPath, mcpDumpDir)
 	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
@@ -131,20 +127,13 @@ fi
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	// Verify ManagerConfig.TraceStore was threaded into both defaults.
+	// Verify ManagerConfig.TraceStore was threaded into MultiPassRunner.
 	mp, ok := mgr.runner.(*MultiPassRunner)
 	if !ok {
 		t.Fatalf("expected *MultiPassRunner, got %T", mgr.runner)
 	}
 	if mp.TraceStore != ts {
 		t.Fatal("expected MultiPassRunner.TraceStore to equal ManagerConfig.TraceStore")
-	}
-	def, ok := mp.Pass3.(*DefaultDefender)
-	if !ok {
-		t.Fatalf("expected *DefaultDefender, got %T", mp.Pass3)
-	}
-	if def.TraceStore != ts {
-		t.Fatal("expected DefaultDefender.TraceStore to equal ManagerConfig.TraceStore")
 	}
 
 	rec, err := mgr.RunOnce(context.Background(), PRCandidate{
@@ -163,8 +152,8 @@ fi
 	traceID := traces.DeriveTraceID(rec.TraceID)
 	wantRootID := traces.DeriveRootSpanID("autoreview:" + traceID)
 
-	// Verify all 3 passes emitted identical correlation headers pointing to the single review root.
-	for pass := 1; pass <= 3; pass++ {
+	// Verify both passes emitted identical correlation headers pointing to the single review root.
+	for pass := 1; pass <= 2; pass++ {
 		rawMCP, err := os.ReadFile(filepath.Join(mcpDumpDir, fmt.Sprintf("pass-%d.json", pass)))
 		if err != nil {
 			t.Fatalf("read pass-%d mcp.json: %v", pass, err)
@@ -205,15 +194,14 @@ fi
 	//   1 synthetic autoreview root
 	//   + Pass 1: 1 chat
 	//   + Pass 2: 1 chat + 1 tool
-	//   + Pass 3: 1 chat + 1 tool
 	//   + 1 correlated server-side mcp span
-	//   = 7 distinct spans
+	//   = 5 distinct spans
 	spans, err := ts.ListByTraceID(context.Background(), traceID)
 	if err != nil {
 		t.Fatalf("ListByTraceID: %v", err)
 	}
-	if len(spans) != 7 {
-		t.Fatalf("expected 7 distinct persisted spans, got %d", len(spans))
+	if len(spans) != 5 {
+		t.Fatalf("expected 5 distinct persisted spans, got %d", len(spans))
 	}
 	seenIDs := make(map[string]struct{}, len(spans))
 	for _, sp := range spans {
@@ -230,16 +218,16 @@ fi
 	if len(tree.Roots) != 1 || tree.Roots[0].Span.SpanID != wantRootID || tree.Roots[0].Span.OpName != "autoreview" {
 		t.Fatalf("expected 1 autoreview root span %s, got %d roots: %+v", wantRootID, len(tree.Roots), tree.Roots)
 	}
-	if len(tree.Roots[0].Children) != 4 {
-		t.Fatalf("expected 4 direct children under root (3 pass chats + 1 mcp span), got %d", len(tree.Roots[0].Children))
+	if len(tree.Roots[0].Children) != 3 {
+		t.Fatalf("expected 3 direct children under root (2 pass chats + 1 mcp span), got %d", len(tree.Roots[0].Children))
 	}
 	rootSp := tree.Roots[0].Span
 	if rootSp.InputTokens != 0 || rootSp.OutputTokens != 0 || rootSp.CacheReadTokens != 0 || rootSp.ReasoningTokens != 0 {
 		t.Fatalf("expected zero tokens on synthetic autoreview root span, got in=%d out=%d cache=%d rsn=%d",
 			rootSp.InputTokens, rootSp.OutputTokens, rootSp.CacheReadTokens, rootSp.ReasoningTokens)
 	}
-	if tree.InputTokens != 900 || tree.OutputTokens != 200 || tree.CacheReadTokens != 450 || tree.ReasoningTokens != 45 {
-		t.Fatalf("expected tree token rollup from child chat turns only (in=900 out=200 cache=450 rsn=45), got in=%d out=%d cache=%d rsn=%d",
+	if tree.InputTokens != 600 || tree.OutputTokens != 140 || tree.CacheReadTokens != 300 || tree.ReasoningTokens != 30 {
+		t.Fatalf("expected tree token rollup from child chat turns only (in=600 out=140 cache=300 rsn=30), got in=%d out=%d cache=%d rsn=%d",
 			tree.InputTokens, tree.OutputTokens, tree.CacheReadTokens, tree.ReasoningTokens)
 	}
 }

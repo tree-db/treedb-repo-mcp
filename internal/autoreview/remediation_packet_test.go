@@ -939,20 +939,6 @@ func TestComputeGoPackageGraphDiff_ModuleRenameHasNoSpuriousEdgeDiff(t *testing.
 	}
 }
 
-type passthroughTestDefender struct{}
-
-func (passthroughTestDefender) Defend(_ context.Context, req Pass3DefendRequest) (Pass3DefendResult, error) {
-	// Deliberately construct a fresh ReviewReportV2 without MatchedInvariants to
-	// ensure ReviewV2 preserves request-local matched invariants across Pass 3.
-	return Pass3DefendResult{
-		Report: ReviewReportV2{
-			SchemaVersion: req.Pass2.SchemaVersion,
-			Summary:       req.Pass2.Summary,
-			Findings:      req.Pass2.Findings,
-		},
-	}, nil
-}
-
 func TestManager_RunOnce_InvariantMatcherFlowsToRemediationPacket(t *testing.T) {
 	headSHA := strings.Repeat("c", 40)
 	baseSHA := strings.Repeat("d", 40)
@@ -972,7 +958,7 @@ func TestManager_RunOnce_InvariantMatcherFlowsToRemediationPacket(t *testing.T) 
 		}
 	}
 
-	t.Run("matched invariants flow through Pass3 into remediation packet", func(t *testing.T) {
+	t.Run("matched invariants flow through multipass into remediation packet", func(t *testing.T) {
 		tmp := t.TempDir()
 		st, err := Open(tmp)
 		if err != nil {
@@ -1013,7 +999,6 @@ func TestManager_RunOnce_InvariantMatcherFlowsToRemediationPacket(t *testing.T) 
 				MinSeverity: "medium",
 			},
 			RunnerFactory:     makePassRunner(),
-			Pass3:             passthroughTestDefender{},
 			TouchedInvariants: nil, // static fallback intentionally nil
 			InvariantMatcher: func(_ context.Context, _ ReviewRequest) ([]TouchedInvariant, error) {
 				return matched, nil

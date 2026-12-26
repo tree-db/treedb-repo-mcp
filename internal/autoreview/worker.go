@@ -58,8 +58,7 @@ type ManagerConfig struct {
 	StaticAnalyzers        *AnalyzerRegistry
 	Runner                 Runner
 	PassRunnerFactory      PassRunnerFactory
-	Pass3Defender          Pass3Defender
-	GuardMemoryWriter      GuardMemoryWriter
+	GuardMemoryWriter      GuardMemoryWriter // retained for caller compatibility; unused after Pass 3 removal
 	InvariantMatcher       InvariantMatcher
 	TraceStore             *traces.TraceStore
 	Poster                 Poster
@@ -142,8 +141,6 @@ type Manager struct {
 	runner                       Runner
 	ownsDefaultRunner            bool
 	passRunnerFactory            PassRunnerFactory
-	pass3Defender                Pass3Defender
-	guardMemoryWriter            GuardMemoryWriter
 	invariantMatcher             InvariantMatcher
 	traceStore                   *traces.TraceStore
 	poster                       Poster
@@ -252,8 +249,6 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		cfg.MCPBaseURL,
 		cfg.Runner,
 		cfg.PassRunnerFactory,
-		cfg.Pass3Defender,
-		cfg.GuardMemoryWriter,
 		cfg.InvariantMatcher,
 		cfg.TraceStore,
 		cfg.Logf,
@@ -282,8 +277,6 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		runner:                runner,
 		ownsDefaultRunner:     ownsDefaultRunner,
 		passRunnerFactory:     cfg.PassRunnerFactory,
-		pass3Defender:         cfg.Pass3Defender,
-		guardMemoryWriter:     cfg.GuardMemoryWriter,
 		invariantMatcher:      cfg.InvariantMatcher,
 		traceStore:            cfg.TraceStore,
 		poster:                poster,
@@ -318,8 +311,6 @@ func buildConfiguredRunner(
 	mcpBaseURL string,
 	supplied Runner,
 	passFactory PassRunnerFactory,
-	pass3 Pass3Defender,
-	guardWriter GuardMemoryWriter,
 	invMatcher InvariantMatcher,
 	traceStore *traces.TraceStore,
 	logf func(string, ...any),
@@ -327,25 +318,12 @@ func buildConfiguredRunner(
 	runner := supplied
 	if arCfg.EffectivePipelineMode() == config.AutoReviewPipelineMultipass {
 		if runner == nil {
-			if pass3 == nil {
-				pass3 = &DefaultDefender{
-					Config:        arCfg,
-					SkillPrompt:   skillPrompt,
-					MCPBaseURL:    strings.TrimSpace(mcpBaseURL),
-					Timeout:       timeout,
-					RunnerFactory: passFactory,
-					GuardWriter:   guardWriter,
-					TraceStore:    traceStore,
-					Logf:          logf,
-				}
-			}
 			runner = &MultiPassRunner{
 				Config:           arCfg,
 				SkillPrompt:      skillPrompt,
 				MCPBaseURL:       strings.TrimSpace(mcpBaseURL),
 				Timeout:          timeout,
 				RunnerFactory:    passFactory,
-				Pass3:            pass3,
 				InvariantMatcher: invMatcher,
 				TraceStore:       traceStore,
 				Logf:             logf,
@@ -355,25 +333,12 @@ func buildConfiguredRunner(
 			suppliedFactory := func(int, config.PassConfig) Runner {
 				return sup
 			}
-			if pass3 == nil {
-				pass3 = &DefaultDefender{
-					Config:        arCfg,
-					SkillPrompt:   skillPrompt,
-					MCPBaseURL:    strings.TrimSpace(mcpBaseURL),
-					Timeout:       timeout,
-					RunnerFactory: suppliedFactory,
-					GuardWriter:   guardWriter,
-					TraceStore:    traceStore,
-					Logf:          logf,
-				}
-			}
 			runner = &MultiPassRunner{
 				Config:           arCfg,
 				SkillPrompt:      skillPrompt,
 				MCPBaseURL:       strings.TrimSpace(mcpBaseURL),
 				Timeout:          timeout,
 				RunnerFactory:    suppliedFactory,
-				Pass3:            pass3,
 				InvariantMatcher: invMatcher,
 				TraceStore:       traceStore,
 				Logf:             logf,
@@ -491,8 +456,6 @@ func (m *Manager) UpdateConfig(newCfg config.AutoReviewConfig) error {
 			m.mcpBaseURL,
 			nil,
 			m.passRunnerFactory,
-			m.pass3Defender,
-			m.guardMemoryWriter,
 			m.invariantMatcher,
 			m.traceStore,
 			m.logf,
@@ -1918,7 +1881,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		return abortForQuota()
 	}
 
-	runCtx, cancel := context.WithTimeout(WithReviewMode(ctx, mode), runTimeout)
+	runCtx, cancel := context.WithTimeout(ctx, runTimeout)
 	defer cancel()
 
 	runReq := ReviewRequest{

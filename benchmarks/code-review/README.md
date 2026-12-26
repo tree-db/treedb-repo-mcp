@@ -130,19 +130,19 @@ See [`review_turns_synthetic.jsonl`](review_turns_synthetic.jsonl) for a complet
 
 ## Quota-Bounded Per-Pass Model & Effort Qualification (`qualify_models.py`, #545)
 
-Evaluate whether any candidate `(model, effort)` is fit for **Pass 1 (Decompose & Claim Ledger)**, **Pass 2 (Failure-Mode Audit & Conceptual Test Audit)**, and **Pass 3 (Adversarial Static Defender)** without burning unbounded API credits.
+Evaluate whether any candidate `(model, effort)` is fit for **Pass 1 (Decompose & Claim Ledger)** and **Pass 2 (Failure-Mode Audit & Conceptual Test Audit)** without burning unbounded API credits.
 
 ### Compact Pinned Manifest (`manifests/qualify_n8.json`)
 
 - **3 `hard_multifile` PRs** (all pinned with `fix_commit_shas` for zero-leakage validation): `qual_hard__treedb__462` (`tree-db/treedb#462`, F1 rollover fence + F2 read-view fence + `MISSING_TEST_PREDICTED_FAIL` regression test gap at pre-fix `8acf188fab2f`), `fresh_bug__treedb-repo-mcp__416`, and `fresh_bug__treedb-repo-mcp__410`.
-- **3 `clean_control` PRs** (`changed_lines >= 20`, empty `golden_comments`): `clean_ctrl__treedb-repo-mcp__414`, `clean_ctrl__treedb-repo-mcp__368`, and `clean_ctrl__treedb__100` (measures Clean-PR FP% and Defender zero-cost skip rate).
+- **3 `clean_control` PRs** (`changed_lines >= 20`, empty `golden_comments`): `clean_ctrl__treedb-repo-mcp__414`, `clean_ctrl__treedb-repo-mcp__368`, and `clean_ctrl__treedb__100` (measures Clean-PR FP%).
 - **2 `claim_or_test_gap` PRs**: `martian__grafana__grafana__79265` (Go concurrency + error-message mismatch) and `martian__sentry__sentry__80168` (Python abstract API + docstring-vs-code mismatch + test fixture gap).
 
 ### Layered Evaluation Arms
 
 In addition to `arm0..arm5` (unchanged), `run_review_eval.py` supports:
 
-- **`arm6_layered_ci_complement`**: `--profile=review` + `review_context` + Pass 1/2/3 layered review playbook with conceptual test audit (`MISSING_TEST_PREDICTED_FAIL`) and zero test execution. For `claude` layered trials, Bash commands are restricted by `--allowedTools` (omitting test commands); for `codex`/`codex-alpha` and `agy`, the zero-test rule is a **prompt instruction only** because those CLI invocations do not configure a command allowlist.
+- **`arm6_layered_ci_complement`**: `--profile=review` + `review_context` + Pass 1/2 layered review playbook with conceptual test audit (`MISSING_TEST_PREDICTED_FAIL`) and zero test execution. For `claude` layered trials, Bash commands are restricted by `--allowedTools` (omitting test commands); for `codex`/`codex-alpha` and `agy`, the zero-test rule is a **prompt instruction only** because those CLI invocations do not configure a command allowlist.
 - **`arm7_with_go_vet`**: `arm6_layered_ci_complement` plus opt-in read-only `go vet ./...` / `StaticAnalyzer` diagnostics (same zero-test enforcement scope as `arm6_layered_ci_complement`).
 
 ### Quota Guardrails (`run_review_eval.py`)
@@ -205,7 +205,6 @@ python3 benchmarks/code-review/qualify_models.py \
 
 - **Pass 1 (Decompose):** `QUALIFIED` requires valid JSON `>= 95%`, layer coverage `>= 85%`, claim coverage `>= 80%`, and mean trial tokens `<= 25,000` (`BORDERLINE` down to `80%` / `60%` / `40,000`, or when structured `pass1` layer/claim telemetry is absent). Because the combined layered prompt does not yet expose independently measured per-pass token counts, `pass1.mean_tokens` is evaluated as a **whole-trial proxy** (`pass1.tokens_basis = "whole_trial_proxy"`).
 - **Pass 2 (Audit):** `QUALIFIED` requires cross-file recall `>= 75%` and `MISSING_TEST_PREDICTED_FAIL` / `test_gap` recall `>= 67%` (`BORDERLINE` down to `50%` / `33%`). `pass2.pass2_tokens` sums positive whole-token `pass2.tokens` measurements across trials (so it may be a partial sum when some trials omit or report invalid/zero counts), is reported as `null` when no trial had a positive whole-token measurement, and should be read alongside `pass2.pass2_tokens_measured_trials` to assess coverage (whole-trial usage remains in `budget_summary` only).
-- **Pass 3 (Defender):** `QUALIFIED` requires Clean-PR FP% `= 0%`, FP suppression `>= 60%`, and TP preservation `>= 90%` (`BORDERLINE` up to `34%` Clean-PR FP%, `>= 40%` FP suppression, `>= 75%` TP preservation, or when Defender draft/kept telemetry is absent).
 
 ### Adding New Models, Effort Levels, or PRs
 

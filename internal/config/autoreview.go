@@ -85,14 +85,10 @@ type AutoReviewConfig struct {
 	Pass2Runner           string   `json:"pass2_runner,omitempty"`
 	Pass2Model            string   `json:"pass2_model,omitempty"`
 	Pass2Effort           string   `json:"pass2_effort,omitempty"`
-	Pass3Runner           string   `json:"pass3_runner,omitempty"`
-	Pass3Model            string   `json:"pass3_model,omitempty"`
-	Pass3Effort           string   `json:"pass3_effort,omitempty"`
 	MCPProfile            string   `json:"mcp_profile,omitempty"`
 	OrgDiscovery          *bool    `json:"org_discovery,omitempty"`
 	StaticAnalysisEnabled bool     `json:"static_analysis_enabled,omitempty"`
 	StaticAnalysisTimeout string   `json:"static_analysis_timeout,omitempty"`
-	RetainDefenderGuards  *bool    `json:"retain_defender_guards,omitempty"`
 	WebhookSecretEnv      string   `json:"webhook_secret_env,omitempty"`
 }
 
@@ -128,14 +124,10 @@ func (a *AutoReviewConfig) Configured() bool {
 		strings.TrimSpace(a.Pass2Runner) != "" ||
 		strings.TrimSpace(a.Pass2Model) != "" ||
 		strings.TrimSpace(a.Pass2Effort) != "" ||
-		strings.TrimSpace(a.Pass3Runner) != "" ||
-		strings.TrimSpace(a.Pass3Model) != "" ||
-		strings.TrimSpace(a.Pass3Effort) != "" ||
 		strings.TrimSpace(a.MCPProfile) != "" ||
 		a.OrgDiscovery != nil ||
 		a.StaticAnalysisEnabled ||
 		strings.TrimSpace(a.StaticAnalysisTimeout) != "" ||
-		a.RetainDefenderGuards != nil ||
 		strings.TrimSpace(a.WebhookSecretEnv) != ""
 }
 
@@ -152,7 +144,7 @@ func (a *AutoReviewConfig) EffectivePipelineMode() string {
 }
 
 // EffectivePassConfig returns the effective (runner, model, effort) settings
-// for the requested pass (1, 2, or 3), falling back to top-level Runner and
+// for the requested pass (1 or 2), falling back to top-level Runner and
 // RunnerModel when per-pass overrides are unset.
 func (a *AutoReviewConfig) EffectivePassConfig(pass int) PassConfig {
 	cfg := PassConfig{
@@ -169,8 +161,6 @@ func (a *AutoReviewConfig) EffectivePassConfig(pass int) PassConfig {
 		runner, model, effort = a.Pass1Runner, a.Pass1Model, a.Pass1Effort
 	case 2:
 		runner, model, effort = a.Pass2Runner, a.Pass2Model, a.Pass2Effort
-	case 3:
-		runner, model, effort = a.Pass3Runner, a.Pass3Model, a.Pass3Effort
 	default:
 		return cfg
 	}
@@ -344,19 +334,6 @@ func (a *AutoReviewConfig) EffectiveStaticAnalysisTimeout() (time.Duration, erro
 	return d, nil
 }
 
-// EffectiveRetainDefenderGuards reports whether Pass 3 Defender persists
-// GuardMemoryCandidate invariants for disproved findings. Defaults to true in
-// shadow and comment modes, and false in dry_run mode.
-func (a *AutoReviewConfig) EffectiveRetainDefenderGuards() bool {
-	if a == nil {
-		return true
-	}
-	if a.RetainDefenderGuards != nil {
-		return *a.RetainDefenderGuards
-	}
-	return a.EffectiveMode() != AutoReviewModeDryRun
-}
-
 // Validate enforces fail-closed validation on all [auto_review] fields.
 func (a *AutoReviewConfig) Validate() error {
 	if a == nil {
@@ -395,7 +372,6 @@ func (a *AutoReviewConfig) Validate() error {
 	}{
 		{pass: 1, runner: a.Pass1Runner, effort: a.Pass1Effort},
 		{pass: 2, runner: a.Pass2Runner, effort: a.Pass2Effort},
-		{pass: 3, runner: a.Pass3Runner, effort: a.Pass3Effort},
 	}
 	for _, po := range passOverrides {
 		if r := strings.ToLower(strings.TrimSpace(po.runner)); r != "" {
@@ -605,12 +581,6 @@ func decodeAutoReviewConfigJSON(data []byte) (*AutoReviewConfig, error) {
 			a.Pass2Model, fErr = jsoncodec.String(val, dt, &scratch)
 		case "pass2_effort":
 			a.Pass2Effort, fErr = jsoncodec.String(val, dt, &scratch)
-		case "pass3_runner":
-			a.Pass3Runner, fErr = jsoncodec.String(val, dt, &scratch)
-		case "pass3_model":
-			a.Pass3Model, fErr = jsoncodec.String(val, dt, &scratch)
-		case "pass3_effort":
-			a.Pass3Effort, fErr = jsoncodec.String(val, dt, &scratch)
 		case "mcp_profile":
 			a.MCPProfile, fErr = jsoncodec.String(val, dt, &scratch)
 		case "org_discovery":
@@ -619,8 +589,6 @@ func decodeAutoReviewConfigJSON(data []byte) (*AutoReviewConfig, error) {
 			a.StaticAnalysisEnabled, fErr = jsoncodec.Bool(val, dt)
 		case "static_analysis_timeout":
 			a.StaticAnalysisTimeout, fErr = jsoncodec.String(val, dt, &scratch)
-		case "retain_defender_guards":
-			a.RetainDefenderGuards, fErr = jsoncodec.BoolPtr(val, dt)
 		case "webhook_secret_env":
 			a.WebhookSecretEnv, fErr = jsoncodec.String(val, dt, &scratch)
 		default:
@@ -798,24 +766,6 @@ func setAutoReviewTOMLKey(a *AutoReviewConfig, key, valRaw string) error {
 			return fmt.Errorf("auto_review.pass2_effort: %w", err)
 		}
 		a.Pass2Effort = v
-	case "pass3_runner":
-		v, err := parseTOMLString(valRaw)
-		if err != nil {
-			return fmt.Errorf("auto_review.pass3_runner: %w", err)
-		}
-		a.Pass3Runner = v
-	case "pass3_model":
-		v, err := parseTOMLString(valRaw)
-		if err != nil {
-			return fmt.Errorf("auto_review.pass3_model: %w", err)
-		}
-		a.Pass3Model = v
-	case "pass3_effort":
-		v, err := parseTOMLString(valRaw)
-		if err != nil {
-			return fmt.Errorf("auto_review.pass3_effort: %w", err)
-		}
-		a.Pass3Effort = v
 	case "mcp_profile":
 		v, err := parseTOMLString(valRaw)
 		if err != nil {
@@ -840,12 +790,6 @@ func setAutoReviewTOMLKey(a *AutoReviewConfig, key, valRaw string) error {
 			return fmt.Errorf("auto_review.static_analysis_timeout: %w", err)
 		}
 		a.StaticAnalysisTimeout = v
-	case "retain_defender_guards":
-		v, err := parseTOMLBool(valRaw)
-		if err != nil {
-			return fmt.Errorf("auto_review.retain_defender_guards: %w", err)
-		}
-		a.RetainDefenderGuards = &v
 	case "webhook_secret_env":
 		v, err := parseTOMLString(valRaw)
 		if err != nil {
@@ -938,15 +882,6 @@ func writeAutoReviewTOML(b *strings.Builder, a AutoReviewConfig) {
 	if strings.TrimSpace(a.Pass2Effort) != "" {
 		fmt.Fprintf(b, "pass2_effort = %s\n", strconv.Quote(a.Pass2Effort))
 	}
-	if strings.TrimSpace(a.Pass3Runner) != "" {
-		fmt.Fprintf(b, "pass3_runner = %s\n", strconv.Quote(a.Pass3Runner))
-	}
-	if strings.TrimSpace(a.Pass3Model) != "" {
-		fmt.Fprintf(b, "pass3_model = %s\n", strconv.Quote(a.Pass3Model))
-	}
-	if strings.TrimSpace(a.Pass3Effort) != "" {
-		fmt.Fprintf(b, "pass3_effort = %s\n", strconv.Quote(a.Pass3Effort))
-	}
 	if strings.TrimSpace(a.MCPProfile) != "" {
 		fmt.Fprintf(b, "mcp_profile = %s\n", strconv.Quote(a.MCPProfile))
 	}
@@ -958,9 +893,6 @@ func writeAutoReviewTOML(b *strings.Builder, a AutoReviewConfig) {
 	}
 	if strings.TrimSpace(a.StaticAnalysisTimeout) != "" {
 		fmt.Fprintf(b, "static_analysis_timeout = %s\n", strconv.Quote(a.StaticAnalysisTimeout))
-	}
-	if a.RetainDefenderGuards != nil {
-		fmt.Fprintf(b, "retain_defender_guards = %t\n", *a.RetainDefenderGuards)
 	}
 	if strings.TrimSpace(a.WebhookSecretEnv) != "" {
 		fmt.Fprintf(b, "webhook_secret_env = %s\n", strconv.Quote(strings.TrimSpace(a.WebhookSecretEnv)))
