@@ -260,6 +260,7 @@ type Daemon struct {
 	gitPollIntervalFn        func() time.Duration
 	ghPollIntervalFn         func() time.Duration
 	postBackgroundWorkFn     func(context.Context)
+	shouldWarmupVectorFn     func() bool
 	disablePollStartupJitter bool
 
 	// Next attempt at PDFs that could not be read completely, see doc_retry.go.
@@ -438,6 +439,29 @@ func (d *Daemon) SetPostBackgroundWorkFn(fn func(context.Context)) {
 	d.stateMu.Lock()
 	d.postBackgroundWorkFn = fn
 	d.stateMu.Unlock()
+}
+
+// SetShouldWarmupVectorFn registers an optional predicate checked before
+// spawning background startup vector-index warmups. When fn returns false (for
+// example on a cold query-idle repository in MultiDaemon mode), startVectorWarmup
+// cancels any prior warmup and skips warming cold .tca / prepared search caches.
+func (d *Daemon) SetShouldWarmupVectorFn(fn func() bool) {
+	if d == nil {
+		return
+	}
+	d.stateMu.Lock()
+	d.shouldWarmupVectorFn = fn
+	d.stateMu.Unlock()
+}
+
+func (d *Daemon) shouldWarmupVector() bool {
+	if d == nil {
+		return false
+	}
+	d.stateMu.Lock()
+	fn := d.shouldWarmupVectorFn
+	d.stateMu.Unlock()
+	return fn == nil || fn()
 }
 
 func (d *Daemon) runPostBackgroundWork(ctx context.Context) {
@@ -853,7 +877,7 @@ func (d *Daemon) startVectorWarmup(parentCtx context.Context) <-chan struct{} {
 	}
 	d.warmupWG.Wait()
 
-	if parentCtx.Err() != nil {
+	if parentCtx.Err() != nil || !d.shouldWarmupVector() {
 		return closedCh
 	}
 
@@ -883,6 +907,9 @@ func (d *Daemon) startVectorWarmup(parentCtx context.Context) <-chan struct{} {
 			d.warmupWG.Done()
 		}()
 		_ = d.runVectorWarmup(c, s)
+		if c.Err() == nil {
+			d.runPostBackgroundWork(c)
+		}
 	}(st, warmCtx, cancel, done)
 	return done
 }
@@ -1194,7 +1221,7 @@ func (d *Daemon) triggerSync(ctx context.Context, doRepo, doGitHub, doMaintain, 
 		if !ok {
 			res.Errors = append(res.Errors, fmt.Sprintf("maintain: %v", ctx.Err()))
 		} else {
-			mStats, err := d.maintainLocked(ctx, true, true)
+			mStats, err := d.maintainLocked(ctx, false, true)
 			release()
 			if err != nil {
 				d.stateMu.Lock()
@@ -1284,7 +1311,7 @@ func (d *Daemon) RunLexicalFirstSync(ctx context.Context) error {
 	// lexical queries never hit bounded-candidate limits while waiting for GPU backfill.
 	// Store.Maintain skips vector rebuilds while EmbeddingPending(scope) is true.
 	if release, ok := d.acquireMaintainSlotAndSyncMu(ctx, false); ok {
-		_, mErr := d.maintainLocked(ctx, true, false)
+		_, mErr := d.maintainLocked(ctx, false, false)
 		release()
 		if mErr != nil && ctx.Err() == nil {
 			d.logf("[daemon] post-lexical-first maintain warning: %v", mErr)
@@ -2516,88 +2543,102 @@ func (d *Daemon) StartInitialSync(ctx context.Context) func() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		var hasRepo bool
-		var needMaintain bool
-		if st := d.Store(); st != nil {
-			_, hasRepo, _ = st.GetSyncState("repo")
-			needMaintain = !hasRepo || st.NeedsEmbeddingResync()
-		} else {
-			needMaintain = true
-		}
-		d.syncMu.Lock()
-		hasGHClient := d.ghClient != nil
-		d.syncMu.Unlock()
-		needRepo := true
-		needGitHub := d.githubSyncAllowed() && hasGHClient
-
-		d.stateMu.Lock()
-		d.initialSyncing = true
-		d.stateMu.Unlock()
-		defer func() {
-			d.stateMu.Lock()
-			d.initialSyncing = false
-			d.stateMu.Unlock()
-			d.startVectorWarmup(ctx)
-		}()
-		if !hasRepo {
-			d.logf("[daemon] initial repository sync starting in background...")
-		}
-
-		baseDelay := d.cfg.WatchDebounce
-		if baseDelay < 100*time.Millisecond {
-			baseDelay = 100 * time.Millisecond
-		}
-		retryAttempt := 0
-		for ctx.Err() == nil && (needRepo || needGitHub || needMaintain) {
-			// Only run maintenance on the same pass if repo/github aren't failing first.
-			// Local startup indexing is intentionally decoupled from remote git polling
-			// (runGitPoller handles asynchronous remote catch-up) so offline/slow remotes
-			// never stall initial local searchability or trigger duplicate fetches.
-			runMaintNow := needMaintain && !needRepo && !needGitHub
-			res, err := d.triggerSync(ctx, needRepo, needGitHub, runMaintNow, false)
-			if needRepo && res.Repo != nil {
-				needRepo = false
-			}
-			if needGitHub && res.GitHub != nil {
-				needGitHub = false
-			} else if needGitHub && d.cfg.GitHubPollInterval > 0 {
-				// Periodic GitHub poller handles subsequent GitHub retries when enabled.
-				needGitHub = false
-			}
-			if runMaintNow && res.Maintain != nil {
-				needMaintain = false
-			}
-			if err == nil {
-				if needMaintain && !needRepo && !needGitHub {
-					// Repo/GitHub just finished cleanly; run initial maintain immediately.
-					continue
-				}
-				return
-			}
-			if ctx.Err() != nil {
-				return
-			}
-			if !needRepo && !needGitHub && !needMaintain {
-				d.logf("[daemon] startup sync finished with warnings: %v", err)
-				return
-			}
-			shift := min(retryAttempt, 6)
-			delay := baseDelay << shift
-			if delay > 30*time.Second {
-				delay = 30 * time.Second
-			}
-			retryAttempt++
-			d.logf("[daemon] startup sync error: %v (retrying in %s)", err, delay)
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		}
+		_ = d.runInitialSync(ctx)
 	}()
 	return wg.Wait
+}
+
+func (d *Daemon) runInitialSync(ctx context.Context) (warmupDone <-chan struct{}) {
+	closedCh := make(chan struct{})
+	close(closedCh)
+	warmupDone = closedCh
+	if d == nil || (ctx != nil && ctx.Err() != nil) {
+		return warmupDone
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var hasRepo bool
+	var needMaintain bool
+	if st := d.Store(); st != nil {
+		_, hasRepo, _ = st.GetSyncState("repo")
+		needMaintain = !hasRepo || st.NeedsEmbeddingResync()
+	} else {
+		needMaintain = true
+	}
+	d.syncMu.Lock()
+	hasGHClient := d.ghClient != nil
+	d.syncMu.Unlock()
+	needRepo := true
+	needGitHub := d.githubSyncAllowed() && hasGHClient
+
+	d.stateMu.Lock()
+	d.initialSyncing = true
+	d.stateMu.Unlock()
+	defer func() {
+		d.stateMu.Lock()
+		d.initialSyncing = false
+		d.stateMu.Unlock()
+		warmupDone = d.startVectorWarmup(ctx)
+	}()
+	if !hasRepo {
+		d.logf("[daemon] initial repository sync starting in background...")
+	}
+
+	baseDelay := d.cfg.WatchDebounce
+	if baseDelay < 100*time.Millisecond {
+		baseDelay = 100 * time.Millisecond
+	}
+	retryAttempt := 0
+	for ctx.Err() == nil && (needRepo || needGitHub || needMaintain) {
+		// Only run maintenance on the same pass if repo/github aren't failing first.
+		// Local startup indexing is intentionally decoupled from remote git polling
+		// (runGitPoller handles asynchronous remote catch-up) so offline/slow remotes
+		// never stall initial local searchability or trigger duplicate fetches.
+		runMaintNow := needMaintain && !needRepo && !needGitHub
+		res, err := d.triggerSync(ctx, needRepo, needGitHub, runMaintNow, false)
+		if needRepo && res.Repo != nil {
+			needRepo = false
+		}
+		if needGitHub && res.GitHub != nil {
+			needGitHub = false
+		} else if needGitHub && d.cfg.GitHubPollInterval > 0 {
+			// Periodic GitHub poller handles subsequent GitHub retries when enabled.
+			needGitHub = false
+		}
+		if runMaintNow && res.Maintain != nil {
+			needMaintain = false
+		}
+		if err == nil {
+			if needMaintain && !needRepo && !needGitHub {
+				// Repo/GitHub just finished cleanly; run initial maintain immediately.
+				continue
+			}
+			return warmupDone
+		}
+		if ctx.Err() != nil {
+			return warmupDone
+		}
+		if !needRepo && !needGitHub && !needMaintain {
+			d.logf("[daemon] startup sync finished with warnings: %v", err)
+			return warmupDone
+		}
+		shift := min(retryAttempt, 6)
+		delay := baseDelay << shift
+		if delay > 30*time.Second {
+			delay = 30 * time.Second
+		}
+		retryAttempt++
+		d.logf("[daemon] startup sync error: %v (retrying in %s)", err, delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return warmupDone
+		case <-timer.C:
+		}
+	}
+	return warmupDone
 }
 
 func prepareUnixSocket(sockPath string) error {
