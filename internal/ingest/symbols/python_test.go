@@ -177,8 +177,8 @@ HANDLERS = {"default": dispatch_email}
 	if !hasEdge("VizioCoordinator.create", "_from_defaults", "VizioCoordinator._from_defaults", "calls") {
 		t.Fatalf("missing resolved cls._from_defaults edge; got %+v", edges)
 	}
-	if !hasEdge("VizioCoordinator._async_update_data", "_async_update_data", "products.warehouse.vizio.hooks.BaseCoordinator._async_update_data", "calls") {
-		t.Fatalf("missing resolved super()._async_update_data -> products.warehouse.vizio.hooks.BaseCoordinator._async_update_data edge; got %+v", edges)
+	if !hasEdge("VizioCoordinator._async_update_data", "_async_update_data", "BaseCoordinator._async_update_data", "calls") {
+		t.Fatalf("missing resolved super()._async_update_data -> BaseCoordinator._async_update_data edge; got %+v", edges)
 	}
 
 	// 6. Aliased function & module calls resolved to canonical targets
@@ -239,5 +239,66 @@ func TestExtractPythonWithEdges_PyiStubAndVersionForLang(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected Client.fetch symbol from .pyi stub; got %+v", syms)
+	}
+}
+
+func TestExtractPythonWithEdges_DottedImportsScopedLocalImportsDynamicBasesAndBuiltinShadow(t *testing.T) {
+	src := `import pkg.jobs
+
+def open(path):
+    return path
+
+def target():
+    return 1
+
+def caller():
+    pkg.jobs.run()
+    return target()
+
+def boot():
+    return open("x")
+
+def other():
+    from otherpkg import unrelated as target
+    return target()
+
+class DynamicDerived(make_base()):
+    pass
+`
+	_, edges, err := ExtractWithEdges("python", "app/edge_cases.py", []byte(src))
+	if err != nil {
+		t.Fatalf("ExtractWithEdges: %v", err)
+	}
+
+	hasEdge := func(callerQual, calleeName, calleeQual, kind string) bool {
+		for _, e := range edges {
+			if e.CallerQualifiedName == callerQual &&
+				e.CalleeName == calleeName &&
+				e.CalleeQualifiedName == calleeQual &&
+				e.Kind == kind {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Unaliased dotted import preserves pkg.jobs.run (NOT pkg.jobs.jobs.run).
+	if !hasEdge("caller", "run", "pkg.jobs.run", "calls") {
+		t.Fatalf("expected caller -> pkg.jobs.run for unaliased dotted import; got %+v", edges)
+	}
+	// 2. Function-local import in other() must NOT hijack sibling caller() -> target().
+	if !hasEdge("caller", "target", "target", "calls") {
+		t.Fatalf("expected caller -> target (unaffected by local import in other); got %+v", edges)
+	}
+	if !hasEdge("other", "unrelated", "otherpkg.unrelated", "calls") {
+		t.Fatalf("expected other -> otherpkg.unrelated via function-local import; got %+v", edges)
+	}
+	// 3. Same-file def open() must not be filtered as builtin noise.
+	if !hasEdge("boot", "open", "open", "calls") {
+		t.Fatalf("expected boot -> open preserved when open is defined in module; got %+v", edges)
+	}
+	// 4. Dynamic superclass call class DynamicDerived(make_base()) must emit edge.
+	if !hasEdge("DynamicDerived", "make_base", "make_base", "calls") {
+		t.Fatalf("expected DynamicDerived -> make_base superclass call edge; got %+v", edges)
 	}
 }

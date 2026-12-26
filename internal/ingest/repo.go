@@ -628,7 +628,7 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 					totalIndexed++
 					totalChunks += m.ChunkCount
 					totalSymbols += m.SymbolCount
-					if m.EdgesVersion == symbols.EdgesVersion {
+					if m.EdgesVersion == symbols.EdgesVersionForLang(m.Lang, m.Path) {
 						totalEdges += m.EdgeCount
 					}
 				}

@@ -150,21 +150,56 @@ func (a *PythonStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyz
 	}
 
 	netNew := headDiags
-	var warnings []string
-	if len(headDiags) > 0 && baseNorm != "" && runCtx.Err() == nil {
+	if len(headDiags) > 0 && baseNorm != "" {
+		if runCtx.Err() != nil {
+			return skippedPythonResult(start, fmt.Sprintf("baseline comparison skipped: %v", runCtx.Err())), nil
+		}
 		baseDir, baseCleanup, bErr := createTempWorktree(runCtx, repoDir, baseNorm, "treedb-py-base-*")
 		if bErr != nil {
-			warnings = append(warnings, fmt.Sprintf("prepare base worktree failed: %v", bErr))
-		} else {
-			defer baseCleanup()
-			baseFiles := filterExistingWorktreeFiles(baseDir, changedPyFiles)
-			if len(baseFiles) > 0 {
-				baseDiags, rErr := runRuffCheckJSON(runCtx, ruffBin, env, baseDir, baseFiles)
-				if rErr != nil {
-					warnings = append(warnings, fmt.Sprintf("ruff check (base): %v", rErr))
-				} else if len(baseDiags) > 0 {
-					netNew = filterNetNewDiagnostics(headDiags, baseDiags, req.DiffHunks)
+			return skippedPythonResult(start, fmt.Sprintf("prepare base worktree failed: %v", bErr)), nil
+		}
+		defer baseCleanup()
+
+		// Map renamed head paths back to their base paths so pure renames do not
+		// surface pre-existing findings as net-new diagnostics.
+		renameOldToNew := collectPythonRenameMap(runCtx, repoDir, baseNorm, headNorm)
+		baseCandidates := make([]string, 0, len(changedPyFiles))
+		baseSeen := make(map[string]struct{}, len(changedPyFiles))
+		addBase := func(p string) {
+			if p == "" {
+				return
+			}
+			if _, ok := baseSeen[p]; !ok {
+				baseSeen[p] = struct{}{}
+				baseCandidates = append(baseCandidates, p)
+			}
+		}
+		for _, f := range changedPyFiles {
+			addBase(f)
+		}
+		for oldPath, newPath := range renameOldToNew {
+			for _, f := range changedPyFiles {
+				if f == newPath {
+					addBase(oldPath)
+					break
 				}
+			}
+		}
+		sort.Strings(baseCandidates)
+
+		baseFiles := filterExistingWorktreeFiles(baseDir, baseCandidates)
+		if len(baseFiles) > 0 {
+			baseDiags, rErr := runRuffCheckJSON(runCtx, ruffBin, env, baseDir, baseFiles)
+			if rErr != nil {
+				return skippedPythonResult(start, fmt.Sprintf("ruff check (base): %v", rErr)), nil
+			}
+			for i := range baseDiags {
+				if newPath, renamed := renameOldToNew[baseDiags[i].Path]; renamed {
+					baseDiags[i].Path = newPath
+				}
+			}
+			if len(baseDiags) > 0 {
+				netNew = filterNetNewDiagnostics(headDiags, baseDiags, req.DiffHunks)
 			}
 		}
 	}
@@ -178,16 +213,36 @@ func (a *PythonStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyz
 	}
 	sortStaticDiagnostics(combined)
 
-	res := StaticAnalyzeResult{
+	return StaticAnalyzeResult{
 		Analyzer:    pythonStaticAnalyzerName,
 		Language:    "python",
 		Diagnostics: combined,
 		DurationMs:  time.Since(start).Milliseconds(),
+	}, nil
+}
+
+func collectPythonRenameMap(ctx context.Context, repoDir, baseSHA, headSHA string) map[string]string {
+	out, err := runGitCommand(ctx, repoDir, "diff-tree", "-r", "--no-commit-id", "-M", "--name-status", baseSHA, headSHA)
+	if err != nil || len(out) == 0 {
+		return nil
 	}
-	if len(warnings) > 0 {
-		res.SkipReason = strings.Join(warnings, "; ")
+	res := make(map[string]string)
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "R") {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		if len(parts) < 3 {
+			continue
+		}
+		oldPath, ok1 := validateCitedPath(parts[1])
+		newPath, ok2 := validateCitedPath(parts[2])
+		if ok1 && ok2 {
+			res[oldPath] = newPath
+		}
 	}
-	return res, nil
+	return res
 }
 
 func collectChangedPythonFiles(changedFiles []string, diffHunks map[string][]DiffHunk) []string {
@@ -218,12 +273,29 @@ func collectChangedPythonFiles(changedFiles []string, diffHunks map[string][]Dif
 }
 
 func filterExistingWorktreeFiles(worktreeDir string, relFiles []string) []string {
+	resolvedRoot, err := filepath.EvalSymlinks(worktreeDir)
+	if err != nil {
+		return nil
+	}
+	resolvedRoot = filepath.Clean(resolvedRoot)
+	rootPrefix := resolvedRoot + string(filepath.Separator)
+
 	out := make([]string, 0, len(relFiles))
 	for _, rel := range relFiles {
 		full := filepath.Join(worktreeDir, filepath.FromSlash(rel))
-		if fileExists(full) {
-			out = append(out, rel)
+		if !fileExists(full) {
+			continue
 		}
+		// Reject symlinks (or symlinked parent directories) resolving outside the worktree.
+		resolvedFile, err := filepath.EvalSymlinks(full)
+		if err != nil {
+			continue
+		}
+		resolvedFile = filepath.Clean(resolvedFile)
+		if !strings.HasPrefix(resolvedFile, rootPrefix) {
+			continue
+		}
+		out = append(out, rel)
 	}
 	return out
 }
@@ -232,8 +304,8 @@ func runRuffCheckJSON(ctx context.Context, ruffBin string, env []string, worktre
 	if err := validateRuffSubcommand("check"); err != nil {
 		return nil, err
 	}
-	args := make([]string, 0, len(relFiles)+7)
-	args = append(args, "check", "--output-format", "json", "--no-cache", "--no-fix", "--")
+	args := make([]string, 0, len(relFiles)+8)
+	args = append(args, "check", "--output-format", "json", "--no-cache", "--no-fix", "--no-fix-only", "--")
 	args = append(args, relFiles...)
 
 	cmd := exec.CommandContext(ctx, ruffBin, args...)

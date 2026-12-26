@@ -81,13 +81,13 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 
 	var edges []Edge
 	fileBase := filepath.Base(filePath)
-	aliases := make(map[string]pyImportAlias, 32)
-	collectPythonImports(root, lang, src, filePath, fileBase, aliases, &edges)
+	moduleAliases := make(map[string]pyImportAlias, 32)
+	collectPythonImports(root, lang, src, filePath, fileBase, moduleAliases, true, &edges)
 
-	// Resolve primaryBase for each class using collected import aliases.
+	// Resolve primaryBase for each class using module-level import aliases.
 	for i := range classes {
 		if classes[i].primaryBase != "" {
-			if al, ok := aliases[classes[i].primaryBase]; ok && al.origName != "" {
+			if al, ok := moduleAliases[classes[i].primaryBase]; ok && al.origName != "" {
 				classes[i].primaryBase = al.origName
 			}
 		}
@@ -160,8 +160,29 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 		}
 	}
 
-	emitCallEdge := func(calleeName, calleeQual string, line int, snippet string, override *pyCallerSpan) {
-		if len(edges) >= maxEdgesPerFile || calleeName == "" || pyNoiseCall(calleeName, calleeQual) {
+	lookupAlias := func(name string, localAliases map[string]pyImportAlias) (pyImportAlias, bool) {
+		if localAliases != nil {
+			if al, ok := localAliases[name]; ok {
+				return al, true
+			}
+		}
+		al, ok := moduleAliases[name]
+		return al, ok
+	}
+
+	isKnownLocalOrImported := func(name string, localAliases map[string]pyImportAlias) bool {
+		if _, ok := definedNames[name]; ok {
+			return true
+		}
+		_, ok := lookupAlias(name, localAliases)
+		return ok
+	}
+
+	emitCallEdge := func(calleeName, calleeQual string, line int, snippet string, override *pyCallerSpan, localAliases map[string]pyImportAlias) {
+		if len(edges) >= maxEdgesPerFile || calleeName == "" {
+			return
+		}
+		if pyNoiseCall(calleeName, calleeQual) && !isKnownLocalOrImported(calleeName, localAliases) {
 			return
 		}
 		caller := enclosingCaller(line, override)
@@ -180,11 +201,11 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 		})
 	}
 
-	resolveCallee := func(rawName, rawQual string, caller pyCallerSpan) (string, string) {
+	resolveCallee := func(rawName, rawQual string, caller pyCallerSpan, localAliases map[string]pyImportAlias) (string, string) {
 		if rawName == "" {
 			return "", ""
 		}
-		// Resolve self.method / cls.method inside class methods.
+		// Resolve self.method / cls.method / receiver.method calls.
 		if rawQual != rawName {
 			if dot := strings.IndexByte(rawQual, '.'); dot > 0 {
 				recv := rawQual[:dot]
@@ -192,14 +213,20 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 				if (recv == "self" || recv == "cls") && caller.classQual != "" {
 					return rawName, caller.classQual + "." + rest
 				}
-				if al, ok := aliases[recv]; ok && al.qualified != "" {
+				if al, ok := lookupAlias(recv, localAliases); ok && al.qualified != "" {
+					// For symbol imports (`from pkg.base import Base as B; B.work()`),
+					// preserve `Base.work` so code_graph receiver matching aligns with
+					// stored class method definitions (`Base.work`).
+					if !al.isModule && al.origName != "" {
+						return rawName, al.origName + "." + rest
+					}
 					return rawName, al.qualified + "." + rest
 				}
 			}
 			return rawName, rawQual
 		}
 		// Bare identifier call: check imported symbol alias (e.g. `from pkg import fn as alias`).
-		if al, ok := aliases[rawName]; ok && al.qualified != "" {
+		if al, ok := lookupAlias(rawName, localAliases); ok && al.qualified != "" {
 			if !al.isModule && al.origName != "" {
 				return al.origName, al.qualified
 			}
@@ -208,7 +235,7 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 		return rawName, rawQual
 	}
 
-	extractPyValueRef := func(n *gotreesitter.Node, caller pyCallerSpan) (string, string) {
+	extractPyValueRef := func(n *gotreesitter.Node, caller pyCallerSpan, localAliases map[string]pyImportAlias) (string, string) {
 		if n == nil {
 			return "", ""
 		}
@@ -218,16 +245,16 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 			if name == "" || name == "_" || name == "self" || name == "cls" {
 				return "", ""
 			}
-			if pyBuiltinNoise[name] || pyTypingNoise[name] {
-				return "", ""
-			}
-			// Known imported symbol (including snake_case functions like Temporal/Airflow/FastAPI callables).
-			if al, ok := aliases[name]; ok && !al.isModule && al.origName != "" {
+			// Honor known imported symbols and same-file definitions BEFORE builtin noise
+			// so repository-defined functions sharing builtin names (e.g. `def open()`) are preserved.
+			if al, ok := lookupAlias(name, localAliases); ok && !al.isModule && al.origName != "" {
 				return al.origName, al.qualified
 			}
-			// Known same-file defined function or class.
 			if qual, ok := definedNames[name]; ok {
 				return name, qual
+			}
+			if pyBuiltinNoise[name] || pyTypingNoise[name] {
+				return "", ""
 			}
 			// PascalCase class-like reference not in builtin/typing noise.
 			if isPyClassLikeIdent(name) {
@@ -235,20 +262,27 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 			}
 		case "attribute":
 			nm, qual := pyExtractAttrExpr(n, lang, src, caller)
-			if nm == "" || pyBuiltinNoise[nm] || pyTypingNoise[nm] {
+			if nm == "" {
 				return "", ""
 			}
 			// Include module.func / self.method / cls.method / Class.method references.
 			if dot := strings.IndexByte(qual, '.'); dot > 0 {
 				recv := qual[:dot]
+				rest := qual[dot+1:]
 				if recv == "self" || recv == "cls" {
 					if caller.classQual != "" {
-						return nm, caller.classQual + "." + qual[dot+1:]
+						return nm, caller.classQual + "." + rest
 					}
 					return "", ""
 				}
-				if al, ok := aliases[recv]; ok && al.qualified != "" {
-					return nm, al.qualified + "." + qual[dot+1:]
+				if al, ok := lookupAlias(recv, localAliases); ok && al.qualified != "" {
+					if !al.isModule && al.origName != "" {
+						return nm, al.origName + "." + rest
+					}
+					return nm, al.qualified + "." + rest
+				}
+				if pyBuiltinNoise[nm] || pyTypingNoise[nm] {
+					return "", ""
 				}
 				if _, ok := definedNames[recv]; ok || isPyClassLikeIdent(recv) || isPyClassLikeIdent(nm) {
 					return nm, qual
@@ -258,25 +292,25 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 		return "", ""
 	}
 
-	var collectValueRefs func(n *gotreesitter.Node, caller pyCallerSpan, fn func(name, qual string, refNode *gotreesitter.Node))
-	collectValueRefs = func(n *gotreesitter.Node, caller pyCallerSpan, fn func(name, qual string, refNode *gotreesitter.Node)) {
+	var collectValueRefs func(n *gotreesitter.Node, caller pyCallerSpan, localAliases map[string]pyImportAlias, fn func(name, qual string, refNode *gotreesitter.Node))
+	collectValueRefs = func(n *gotreesitter.Node, caller pyCallerSpan, localAliases map[string]pyImportAlias, fn func(name, qual string, refNode *gotreesitter.Node)) {
 		if n == nil {
 			return
 		}
 		switch n.Type(lang) {
 		case "identifier", "attribute":
-			if nm, qual := extractPyValueRef(n, caller); nm != "" {
+			if nm, qual := extractPyValueRef(n, caller, localAliases); nm != "" {
 				fn(nm, qual, n)
 			}
 			return
 		case "keyword_argument":
 			if val := n.ChildByFieldName("value", lang); val != nil {
-				collectValueRefs(val, caller, fn)
+				collectValueRefs(val, caller, localAliases, fn)
 			}
 			return
 		case "pair":
 			if val := n.ChildByFieldName("value", lang); val != nil {
-				collectValueRefs(val, caller, fn)
+				collectValueRefs(val, caller, localAliases, fn)
 			}
 			return
 		case "call", "lambda", "function_definition", "class_definition",
@@ -288,19 +322,46 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 			for i := 0; i < n.ChildCount(); i++ {
 				ch := n.Child(i)
 				if ch != nil && ch.IsNamed() {
-					collectValueRefs(ch, caller, fn)
+					collectValueRefs(ch, caller, localAliases, fn)
 				}
 			}
 		}
 	}
 
-	var walkCalls func(n *gotreesitter.Node, override *pyCallerSpan)
-	walkCalls = func(n *gotreesitter.Node, override *pyCallerSpan) {
+	var walkCalls func(n *gotreesitter.Node, override *pyCallerSpan, localAliases map[string]pyImportAlias)
+	walkCalls = func(n *gotreesitter.Node, override *pyCallerSpan, localAliases map[string]pyImportAlias) {
 		if n == nil || len(edges) >= maxEdgesPerFile {
 			return
 		}
 		typ := n.Type(lang)
 		switch typ {
+		case "function_definition":
+			// Collect function-local imports in a fresh lexical alias map layered
+			// over outer aliases so local imports never leak into sibling functions.
+			fnAliases := localAliases
+			if body := n.ChildByFieldName("body", lang); body != nil {
+				var scoped map[string]pyImportAlias
+				if localAliases != nil {
+					scoped = make(map[string]pyImportAlias, len(localAliases)+4)
+					for k, v := range localAliases {
+						scoped[k] = v
+					}
+				} else {
+					scoped = make(map[string]pyImportAlias, 4)
+				}
+				collectPythonImports(body, lang, src, filePath, fileBase, scoped, false, &edges)
+				if len(scoped) > 0 {
+					fnAliases = scoped
+				}
+			}
+			for i := 0; i < n.ChildCount(); i++ {
+				ch := n.Child(i)
+				if ch != nil && ch.IsNamed() {
+					walkCalls(ch, override, fnAliases)
+				}
+			}
+			return
+
 		case "decorated_definition":
 			// Attribute all decorators directly to the decorated class or function.
 			var targetOverride *pyCallerSpan
@@ -316,9 +377,9 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 					continue
 				}
 				if ch.Type(lang) == "decorator" {
-					walkCalls(ch, targetOverride)
+					walkCalls(ch, targetOverride, localAliases)
 				} else {
-					walkCalls(ch, override)
+					walkCalls(ch, override, localAliases)
 				}
 			}
 			return
@@ -336,12 +397,12 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 					line, _ := nodeLineRange(n)
 					caller := enclosingCaller(line, override)
 					rawName, rawQual := pyExtractAttrExpr(ch, lang, src, caller)
-					nm, qual := resolveCallee(rawName, rawQual, caller)
+					nm, qual := resolveCallee(rawName, rawQual, caller, localAliases)
 					if nm != "" {
-						emitCallEdge(nm, qual, line, firstLineOfNode(n, src), override)
+						emitCallEdge(nm, qual, line, firstLineOfNode(n, src), override, localAliases)
 					}
 				} else {
-					walkCalls(ch, override)
+					walkCalls(ch, override, localAliases)
 				}
 			}
 			return
@@ -360,13 +421,14 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 					}
 				}
 			}
-			// Emit inheritance edges for concrete base classes (`class Child(Base, Mixin):`).
+			// Emit inheritance edges for concrete base classes (`class Child(Base, Mixin):`)
+			// AND walk superclass expressions for dynamic base calls (`class Child(make_base()):`).
 			if supers := n.ChildByFieldName("superclasses", lang); supers != nil {
 				caller := enclosingCaller(sLine, classOverride)
 				seen := map[string]struct{}{}
 				for _, ref := range extractPythonBaseRefs(supers, lang, src) {
-					nm, qual := resolveCallee(ref.name, ref.qual, caller)
-					if nm == "" || pyBuiltinNoise[nm] || pyTypingNoise[nm] {
+					nm, qual := resolveCallee(ref.name, ref.qual, caller, localAliases)
+					if nm == "" || (pyBuiltinNoise[nm] && !isKnownLocalOrImported(nm, localAliases)) || pyTypingNoise[nm] {
 						continue
 					}
 					key := nm + "\x00" + qual
@@ -374,11 +436,12 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 						continue
 					}
 					seen[key] = struct{}{}
-					emitCallEdge(nm, qual, ref.line, firstLineOfNode(n, src), classOverride)
+					emitCallEdge(nm, qual, ref.line, firstLineOfNode(n, src), classOverride, localAliases)
 				}
+				walkCalls(supers, classOverride, localAliases)
 			}
 			if body := n.ChildByFieldName("body", lang); body != nil {
-				walkCalls(body, nil)
+				walkCalls(body, nil, localAliases)
 			}
 			return
 
@@ -388,9 +451,9 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 			snippet := firstLineOfNode(n, src)
 			fnNode := n.ChildByFieldName("function", lang)
 			rawName, rawQual := pyExtractAttrExpr(fnNode, lang, src, caller)
-			calleeName, calleeQual := resolveCallee(rawName, rawQual, caller)
+			calleeName, calleeQual := resolveCallee(rawName, rawQual, caller, localAliases)
 			if calleeName != "" {
-				emitCallEdge(calleeName, calleeQual, line, snippet, override)
+				emitCallEdge(calleeName, calleeQual, line, snippet, override, localAliases)
 			}
 			// Extract callable/class value references passed in arguments
 			// (e.g. execute_activity(acquire_v3_lock), Depends(get_user), Field(default_factory=make_id)).
@@ -399,7 +462,7 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 				if calleeName != "" {
 					seen[calleeName+"\x00"+calleeQual] = struct{}{}
 				}
-				collectValueRefs(argsNode, caller, func(refName, refQual string, refNode *gotreesitter.Node) {
+				collectValueRefs(argsNode, caller, localAliases, func(refName, refQual string, refNode *gotreesitter.Node) {
 					key := refName + "\x00" + refQual
 					if _, dup := seen[key]; dup {
 						return
@@ -410,7 +473,7 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 					if refLine != line {
 						refSnip = firstLineOfNode(refNode, src)
 					}
-					emitCallEdge(refName, refQual, refLine, refSnip, override)
+					emitCallEdge(refName, refQual, refLine, refSnip, override, localAliases)
 				})
 			}
 
@@ -423,14 +486,14 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 					line, _ := nodeLineRange(n)
 					caller := enclosingCaller(line, override)
 					seen := map[string]struct{}{}
-					collectValueRefs(val, caller, func(refName, refQual string, refNode *gotreesitter.Node) {
+					collectValueRefs(val, caller, localAliases, func(refName, refQual string, refNode *gotreesitter.Node) {
 						key := refName + "\x00" + refQual
 						if _, dup := seen[key]; dup {
 							return
 						}
 						seen[key] = struct{}{}
 						refLine, _ := nodeLineRange(refNode)
-						emitCallEdge(refName, refQual, refLine, firstLineOfNode(refNode, src), override)
+						emitCallEdge(refName, refQual, refLine, firstLineOfNode(refNode, src), override, localAliases)
 					})
 				}
 			}
@@ -441,11 +504,11 @@ func extractPythonWithEdges(filePath string, src []byte) ([]Symbol, []Edge, erro
 			if ch == nil || !ch.IsNamed() {
 				continue
 			}
-			walkCalls(ch, override)
+			walkCalls(ch, override, localAliases)
 		}
 	}
 
-	walkCalls(root, nil)
+	walkCalls(root, nil, nil)
 	return syms, edges, nil
 }
 
@@ -763,12 +826,21 @@ func collectPythonImports(
 	src []byte,
 	filePath, fileBase string,
 	aliases map[string]pyImportAlias,
+	moduleScope bool,
 	edges *[]Edge,
 ) {
 	if n == nil || len(*edges) >= maxEdgesPerFile {
 		return
 	}
 	switch n.Type(lang) {
+	case "function_definition":
+		// Do not hoist function-local imports into module-level aliases; function
+		// bodies collect their own lexically scoped imports during walkCalls.
+		if moduleScope {
+			return
+		}
+		return
+
 	case "import_statement":
 		line, _ := nodeLineRange(n)
 		snippet := firstLineOfNode(n, src)
@@ -777,14 +849,18 @@ func collectPythonImports(
 			if ch == nil || !ch.IsNamed() {
 				continue
 			}
-			var modName, localAlias string
+			var modName, localAlias, bindingTarget string
 			switch ch.Type(lang) {
 			case "dotted_name":
 				modName = strings.TrimSpace(ch.Text(src))
 				if dot := strings.IndexByte(modName, '.'); dot > 0 {
 					localAlias = modName[:dot]
+					// Unaliased `import pkg.jobs` binds `pkg` -> `pkg` in Python,
+					// so `pkg.jobs.run()` resolves to `pkg.jobs.run` (not `pkg.jobs.jobs.run`).
+					bindingTarget = localAlias
 				} else {
 					localAlias = modName
+					bindingTarget = modName
 				}
 			case "aliased_import":
 				if nm := ch.ChildByFieldName("name", lang); nm != nil {
@@ -793,6 +869,7 @@ func collectPythonImports(
 				if al := ch.ChildByFieldName("alias", lang); al != nil {
 					localAlias = strings.TrimSpace(al.Text(src))
 				}
+				bindingTarget = modName
 			}
 			if modName == "" {
 				continue
@@ -800,8 +877,11 @@ func collectPythonImports(
 			if localAlias == "" {
 				localAlias = modName
 			}
+			if bindingTarget == "" {
+				bindingTarget = modName
+			}
 			aliases[localAlias] = pyImportAlias{
-				qualified: modName,
+				qualified: bindingTarget,
 				isModule:  true,
 			}
 			if len(*edges) < maxEdgesPerFile {
@@ -946,7 +1026,7 @@ func collectPythonImports(
 	for i := 0; i < n.ChildCount(); i++ {
 		ch := n.Child(i)
 		if ch != nil && ch.IsNamed() {
-			collectPythonImports(ch, lang, src, filePath, fileBase, aliases, edges)
+			collectPythonImports(ch, lang, src, filePath, fileBase, aliases, moduleScope, edges)
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
@@ -119,15 +120,18 @@ class BaseCoordinator:
 		t.Fatalf("expected verified drift=false snapshot, got %+v", res.Snapshot)
 	}
 
-	// 1. Decorator change must be reflected in changed symbol signature.
+	// 1. Decorator change must be preserved in HeadSig independently of parameter changes.
 	foundLockSig := false
 	for _, sym := range res.ChangedSymbols {
-		if sym.QualifiedName == "acquire_v3_lock" && sym.SignatureChanged {
+		if sym.QualifiedName == "acquire_v3_lock" &&
+			sym.SignatureChanged &&
+			strings.Contains(sym.HeadSig, "@traced") &&
+			!strings.Contains(sym.BaseSig, "@traced") {
 			foundLockSig = true
 		}
 	}
 	if !foundLockSig {
-		t.Fatalf("expected acquire_v3_lock SignatureChanged=true (decorator + param), got %+v", res.ChangedSymbols)
+		t.Fatalf("expected acquire_v3_lock SignatureChanged=true with @traced in HeadSig (not BaseSig), got %+v", res.ChangedSymbols)
 	}
 
 	// 2. Untouched callers must include BOTH Temporal-style callable value-ref

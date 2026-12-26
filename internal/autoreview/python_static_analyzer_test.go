@@ -123,9 +123,9 @@ fi
 		t.Fatalf("unexpected diagnostic: %+v", d)
 	}
 
-	// Verify read-only flags (--no-cache --no-fix) and scrubbed env.
+	// Verify read-only flags (--no-cache --no-fix --no-fix-only) and scrubbed env.
 	argsRaw, _ := os.ReadFile(argsLog)
-	if !strings.Contains(string(argsRaw), "check --output-format json --no-cache --no-fix -- pkg/app.py") {
+	if !strings.Contains(string(argsRaw), "check --output-format json --no-cache --no-fix --no-fix-only -- pkg/app.py") {
 		t.Fatalf("unexpected ruff args:\n%s", argsRaw)
 	}
 	envRaw, _ := os.ReadFile(envLog)
@@ -177,5 +177,114 @@ func TestPythonStaticAnalyzer_MissingRuffSkipsGracefullyAndManagerRegistersIt(t 
 	}
 	if got := mgr.staticAnalyzers.LookupByLanguage("go"); len(got) != 1 || got[0].Name() != "go-static" {
 		t.Fatalf("expected go-static registered for go, got %+v", got)
+	}
+}
+
+func TestPythonStaticAnalyzer_RejectsEscapingSymlinksFailClosedBaseAndHandlesRenames(t *testing.T) {
+	// 1. Symlink escaping worktree must be excluded before invoking ruff.
+	tmp := t.TempDir()
+	outsideFile := filepath.Join(tmp, "outside_secret.py")
+	if err := os.WriteFile(outsideFile, []byte("SECRET = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wtDir := filepath.Join(tmp, "wt")
+	if err := os.MkdirAll(wtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, "safe.py"), []byte("x = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(wtDir, "leak.py")); err != nil {
+		t.Fatal(err)
+	}
+	kept := filterExistingWorktreeFiles(wtDir, []string{"safe.py", "leak.py"})
+	if !slices.Equal(kept, []string{"safe.py"}) {
+		t.Fatalf("expected only safe.py retained (escaping symlink rejected), got %v", kept)
+	}
+
+	// 2. Pure rename maps base diagnostic path old.py -> new.py so existing finding is filtered out.
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		out, err := runGitCommand(context.Background(), repoDir, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repoDir, "old.py"), []byte("def f():\n    return missing_name\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+	baseSHA := runGit("rev-parse", "HEAD")
+
+	runGit("mv", "old.py", "new.py")
+	runGit("commit", "-m", "rename old.py to new.py")
+	headSHA := runGit("rev-parse", "HEAD")
+
+	fakeRuff := filepath.Join(tmp, "fake-ruff-rename")
+	renameScript := `#!/bin/sh
+PWD_DIR="$(pwd)"
+if [ -f "$PWD_DIR/new.py" ]; then
+  printf '[{"code":"F821","filename":"%s/new.py","message":"Undefined name missing_name","location":{"row":2,"column":12}}]\n' "$PWD_DIR"
+  exit 1
+elif [ -f "$PWD_DIR/old.py" ]; then
+  printf '[{"code":"F821","filename":"%s/old.py","message":"Undefined name missing_name","location":{"row":2,"column":12}}]\n' "$PWD_DIR"
+  exit 1
+fi
+printf '[]\n'
+`
+	if err := os.WriteFile(fakeRuff, []byte(renameScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	analyzer := &PythonStaticAnalyzer{Timeout: 30 * time.Second, RuffBin: fakeRuff}
+	res, err := analyzer.AnalyzeDiff(context.Background(), StaticAnalyzeRequest{
+		RepoDir:      repoDir,
+		BaseSHA:      baseSHA,
+		HeadSHA:      headSHA,
+		Language:     "python",
+		ChangedFiles: []string{"new.py"},
+	})
+	if err != nil {
+		t.Fatalf("AnalyzeDiff rename: %v", err)
+	}
+	if res.Skipped || len(res.Diagnostics) != 0 {
+		t.Fatalf("expected 0 net-new diagnostics on pure rename, got skipped=%v diags=%+v", res.Skipped, res.Diagnostics)
+	}
+
+	// 3. Base ruff failure fails closed (Skipped=true, 0 unfiltered diagnostics).
+	fakeFailBase := filepath.Join(tmp, "fake-ruff-failbase")
+	failBaseScript := `#!/bin/sh
+PWD_DIR="$(pwd)"
+if [ -f "$PWD_DIR/new.py" ]; then
+  printf '[{"code":"F821","filename":"%s/new.py","message":"Undefined name missing_name","location":{"row":2,"column":12}}]\n' "$PWD_DIR"
+  exit 1
+fi
+echo "invalid ruff.toml" >&2
+exit 2
+`
+	if err := os.WriteFile(fakeFailBase, []byte(failBaseScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	analyzerFailBase := &PythonStaticAnalyzer{Timeout: 30 * time.Second, RuffBin: fakeFailBase}
+	resFail, err := analyzerFailBase.AnalyzeDiff(context.Background(), StaticAnalyzeRequest{
+		RepoDir:      repoDir,
+		BaseSHA:      baseSHA,
+		HeadSHA:      headSHA,
+		Language:     "python",
+		ChangedFiles: []string{"new.py"},
+	})
+	if err != nil {
+		t.Fatalf("AnalyzeDiff failbase: %v", err)
+	}
+	if !resFail.Skipped || len(resFail.Diagnostics) != 0 {
+		t.Fatalf("expected fail-closed Skipped=true with 0 diagnostics when base ruff fails, got %+v", resFail)
 	}
 }
