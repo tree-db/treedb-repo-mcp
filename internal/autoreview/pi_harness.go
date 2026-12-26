@@ -644,7 +644,11 @@ func runPiFollowUpRounds(
 				out.Summary = fmt.Sprintf("Review found %d actionable finding(s).", len(out.Findings))
 			}
 		}
-		if policy.ShouldStop(round, delta, totalToolCalls) {
+		var nextStage FollowUpStage
+		if round < maxRounds {
+			nextStage = stages[round]
+		}
+		if policy.ShouldStopAfterStage(round, stage, nextStage, delta, totalToolCalls) {
 			break
 		}
 	}

@@ -1217,7 +1217,7 @@ func BuildDeltaFollowUpPrompt(stage FollowUpStage, repo, ref, index string) stri
 		b.WriteString("Remove disproved or unsupported findings with a concise reason. ")
 		b.WriteString("Update severity, line range, body, or suggestion only where verified evidence refines a finding. ")
 		b.WriteString("Add any concrete defect discovered during verification that is not already listed. ")
-		b.WriteString("Set review_confirmed to true when verification is complete.\n\n")
+		b.WriteString("Set review_confirmed to false if cross-file callers, callees, or boundary contracts still need a dedicated cross_file pass; set review_confirmed to true ONLY if the entire review (including cross-file impact) is already complete and no cross_file pass is needed (for example, a trivial or fully verified clean PR).\n\n")
 	case FollowUpCrossFile:
 		b.WriteString("Stage: cross_file\n")
 		b.WriteString("Inspect callers, callees, and adjacent boundary contracts at the pinned ref for the reviewed changes. ")
@@ -1244,7 +1244,11 @@ func BuildDeltaFollowUpPrompt(stage FollowUpStage, repo, ref, index string) stri
 	b.WriteString(`  "add": [{"path": "...", "line": 1, "end_line": 1, "severity": "critical|high|medium|low", "category": "...", "title": "...", "body": "...", "suggestion": "..."}],` + "\n")
 	b.WriteString(`  "update": [{"id": "f1", "severity": "critical|high|medium|low", "line": 1, "end_line": 1, "title": "...", "body": "...", "suggestion": "..."}],` + "\n")
 	b.WriteString(`  "remove": [{"id": "f1", "reason": "..."}],` + "\n")
-	b.WriteString(`  "review_confirmed": true,` + "\n")
+	if stage == FollowUpConfirm {
+		b.WriteString(`  "review_confirmed": false,` + "\n")
+	} else {
+		b.WriteString(`  "review_confirmed": true,` + "\n")
+	}
 	b.WriteString(`  "summary": "optional updated summary"` + "\n")
 	b.WriteString("}\n")
 	b.WriteString("Omit empty add/update/remove/summary fields when not needed. Always include review_confirmed.")
@@ -1274,6 +1278,16 @@ func DefaultFollowUpPolicy() FollowUpPolicy {
 // (1-based; pass 0 before the first follow-up runs) given the parsed delta and
 // cumulative tool call count.
 func (p FollowUpPolicy) ShouldStop(round int, delta FindingDelta, toolCalls int) bool {
+	return p.ShouldStopAfterStage(round, "", "", delta, toolCalls)
+}
+
+// ShouldStopAfterStage reports whether a follow-up loop should stop after
+// completing currentStage before advancing to nextStage. Unlike ShouldStop,
+// an empty delta does not short-circuit advancing into a distinct follow-up
+// stage (for example confirm -> cross_file): verifying existing findings
+// unchanged does not mean cross-file callers and boundary contracts have been
+// audited. An explicit review_confirmed=true still stops early.
+func (p FollowUpPolicy) ShouldStopAfterStage(round int, currentStage, nextStage FollowUpStage, delta FindingDelta, toolCalls int) bool {
 	if p.MaxRounds <= 0 || round >= p.MaxRounds {
 		return true
 	}
@@ -1283,7 +1297,7 @@ func (p FollowUpPolicy) ShouldStop(round int, delta FindingDelta, toolCalls int)
 	if round > 0 && p.StopOnConfirmed && delta.ReviewConfirmed {
 		return true
 	}
-	if round > 0 && p.StopOnEmptyDelta && delta.IsEmpty() {
+	if round > 0 && p.StopOnEmptyDelta && delta.IsEmpty() && (nextStage == "" || nextStage == currentStage) {
 		return true
 	}
 	return false

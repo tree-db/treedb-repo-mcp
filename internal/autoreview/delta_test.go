@@ -577,14 +577,14 @@ func TestBuildDeltaFollowUpPrompt(t *testing.T) {
 	if got := strings.Count(confirm, `"severity": "critical|high|medium|low"`); got != 2 {
 		t.Fatalf("expected critical|high|medium|low severity schema for both add and update (count=2), got %d:\n%s", got, confirm)
 	}
-	for _, want := range []string{"owner/repo", "abc123", "Stage: confirm", "f1: a.go:10 [high] Bug", `"add"`, `"update"`, `"remove"`, `"review_confirmed"`} {
+	for _, want := range []string{"owner/repo", "abc123", "Stage: confirm", "f1: a.go:10 [high] Bug", `"add"`, `"update"`, `"remove"`, `"review_confirmed": false`, "cross_file"} {
 		if !strings.Contains(confirm, want) {
 			t.Fatalf("confirm prompt missing %q:\n%s", want, confirm)
 		}
 	}
 
 	cross := BuildDeltaFollowUpPrompt(FollowUpCrossFile, "owner/repo", "def456", "")
-	for _, want := range []string{"owner/repo", "def456", "Stage: cross_file", "(none)", `"review_confirmed"`} {
+	for _, want := range []string{"owner/repo", "def456", "Stage: cross_file", "(none)", `"review_confirmed": true`} {
 		if !strings.Contains(cross, want) {
 			t.Fatalf("cross_file prompt missing %q:\n%s", want, cross)
 		}
@@ -635,5 +635,23 @@ func TestShouldStopFollowUp(t *testing.T) {
 	}
 	if p.ShouldStop(1, nonEmpty, 9) {
 		t.Fatalf("expected custom policy to continue below MaxToolCalls")
+	}
+
+	// Stage-aware stopping: an empty unconfirmed delta on confirm must advance
+	// to the distinct cross_file stage, while explicit review_confirmed=true or
+	// same-stage/final-stage empty deltas still stop.
+	stagePolicy := DefaultFollowUpPolicy()
+	stagePolicy.MaxRounds = 2
+	if stagePolicy.ShouldStopAfterStage(1, FollowUpConfirm, FollowUpCrossFile, empty, 2) {
+		t.Fatalf("empty unconfirmed confirm delta must not skip distinct cross_file stage")
+	}
+	if !stagePolicy.ShouldStopAfterStage(1, FollowUpConfirm, FollowUpCrossFile, confirmed, 2) {
+		t.Fatalf("explicit review_confirmed=true on confirm must still stop early")
+	}
+	if !stagePolicy.ShouldStopAfterStage(1, FollowUpConfirm, FollowUpConfirm, empty, 2) {
+		t.Fatalf("empty delta repeating the same stage should still stop")
+	}
+	if !stagePolicy.ShouldStopAfterStage(1, FollowUpConfirm, "", empty, 2) {
+		t.Fatalf("empty delta with no next stage should still stop")
 	}
 }

@@ -710,6 +710,57 @@ esac
 		t.Fatalf("expected early stop after 2 calls (initial + confirm), got %q", strings.TrimSpace(string(rawCalls2)))
 	}
 
+	// Verify an empty unconfirmed confirm delta (all existing findings verified
+	// unchanged, review_confirmed=false) still advances to Stage 2 (cross_file).
+	counterEmpty := filepath.Join(tmp, "calls_empty_confirm.txt")
+	logEmpty := filepath.Join(tmp, "log_empty_confirm.txt")
+	fakePiEmptyConfirm := filepath.Join(tmp, "fake-pi-empty-confirm")
+	emptyConfirmScript := fmt.Sprintf(`#!/bin/sh
+n=0
+if [ -f %q ]; then
+  n=$(cat %q)
+fi
+n=$((n + 1))
+echo "$n" > %q
+cat >> %q
+case "$n" in
+  1)
+    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Initial.\",\"findings\":[{\"path\":\"real.go\",\"line\":10,\"severity\":\"medium\",\"title\":\"Real bug\",\"body\":\"needs fix\"}]}"}],"stopReason":"stop"}}'
+    ;;
+  2)
+    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"review_confirmed\":false}"}],"stopReason":"stop"}}'
+    ;;
+  3)
+    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"add\":[{\"path\":\"caller.go\",\"line\":22,\"severity\":\"high\",\"title\":\"Cross-file bug\",\"body\":\"caller broke\"}],\"review_confirmed\":true,\"summary\":\"Cross-file checked.\"}"}],"stopReason":"stop"}}'
+    ;;
+esac
+`, counterEmpty, counterEmpty, counterEmpty, logEmpty)
+	if err := os.WriteFile(fakePiEmptyConfirm, []byte(emptyConfirmScript), 0o755); err != nil {
+		t.Fatalf("write fake-pi-empty-confirm: %v", err)
+	}
+	rEmptyConfirm := &CLIRunner{
+		Runner:            config.AutoReviewRunnerPi,
+		Bin:               fakePiEmptyConfirm,
+		MaxFollowupRounds: 2,
+		RealHome:          realHome,
+		Timeout:           10 * time.Second,
+	}
+	emptyConfirmOut, err := rEmptyConfirm.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 695})
+	if err != nil {
+		t.Fatalf("empty-confirm pi Review failed: %v", err)
+	}
+	if emptyConfirmOut.FollowupRounds != 2 || len(emptyConfirmOut.Findings) != 2 {
+		t.Fatalf("expected confirm(empty, unconfirmed) -> cross_file to run 2 followup rounds and yield 2 findings, got rounds=%d findings=%+v", emptyConfirmOut.FollowupRounds, emptyConfirmOut.Findings)
+	}
+	rawCallsEmpty, _ := os.ReadFile(counterEmpty)
+	if strings.TrimSpace(string(rawCallsEmpty)) != "3" {
+		t.Fatalf("expected 3 calls (initial + confirm + cross_file), got %q", strings.TrimSpace(string(rawCallsEmpty)))
+	}
+	rawLogEmpty, _ := os.ReadFile(logEmpty)
+	if !strings.Contains(string(rawLogEmpty), "Stage: cross_file") {
+		t.Fatalf("expected Stage: cross_file prompt after empty unconfirmed confirm delta")
+	}
+
 	// Verify follow-up deadline preserves and verifies accumulated findings using a live bounded context.
 	fx := newTestGitFixture(t, 46)
 	if err := FetchPRHead(context.Background(), fx.MirrorDir, 46, fx.BaseSHA, fx.HeadSHA); err != nil {
