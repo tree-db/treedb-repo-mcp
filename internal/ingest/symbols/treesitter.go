@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/odvcencio/gotreesitter"
 	tsc "github.com/odvcencio/gotreesitter/grammars/c"
@@ -20,11 +22,26 @@ const (
 	tsParseMemoryBudget  = 32 << 20  // 32 MiB per parse cap
 )
 
+var (
+	tsUseMu            sync.RWMutex
+	tsLastUsedUnixNano atomic.Int64
+	tsAllocatedPools   atomic.Int32
+)
+
+func beginTreeSitterUse() func() {
+	tsUseMu.RLock()
+	return func() {
+		tsLastUsedUnixNano.Store(time.Now().UnixNano())
+		tsUseMu.RUnlock()
+	}
+}
+
 type tsGrammarPool struct {
-	mu     sync.Mutex
-	loader func() *gotreesitter.Language
-	lang   *gotreesitter.Language
-	pool   *gotreesitter.ParserPool
+	mu      sync.Mutex
+	loader  func() *gotreesitter.Language
+	lang    *gotreesitter.Language
+	pool    *gotreesitter.ParserPool
+	counted bool
 }
 
 func (g *tsGrammarPool) get() (*gotreesitter.Language, *gotreesitter.ParserPool) {
@@ -40,25 +57,85 @@ func (g *tsGrammarPool) get() (*gotreesitter.Language, *gotreesitter.ParserPool)
 			gotreesitter.WithParserPoolMemoryBudgetBytes(tsParseMemoryBudget),
 		)
 	}
+	if !g.counted && (g.lang != nil || g.pool != nil) {
+		g.counted = true
+		tsAllocatedPools.Add(1)
+	}
 	return g.lang, g.pool
 }
 
-func (g *tsGrammarPool) release() {
+func (g *tsGrammarPool) release() bool {
 	g.mu.Lock()
+	hadAny := g.pool != nil || g.lang != nil
+	wasCounted := g.counted
 	g.pool = nil
 	g.lang = nil
+	g.counted = false
+	if wasCounted {
+		tsAllocatedPools.Add(-1)
+	}
 	g.mu.Unlock()
+	return hadAny
+}
+
+// HasRetainedIdlePools reports whether any tree-sitter grammar parser pool is
+// currently allocated in memory.
+func HasRetainedIdlePools() bool {
+	return tsAllocatedPools.Load() > 0
 }
 
 // ReleaseIdlePools drops cached tree-sitter grammar tables and parser pools
 // after a bulk sync so idle daemons do not retain multi-MiB parser arenas.
+// If another goroutine is actively parsing with tree-sitter, it returns without
+// blocking so in-flight parses complete undisturbed.
 // Subsequent incremental parses lazily re-initialize only the needed grammar.
 func ReleaseIdlePools() {
+	if !tsUseMu.TryLock() {
+		return
+	}
+	defer tsUseMu.Unlock()
 	for _, gp := range tsPools {
 		if gp != nil {
 			gp.release()
 		}
 	}
+}
+
+// ReleaseIdlePoolsIfUnusedFor drops cached tree-sitter grammar tables and
+// parser pools when at least one pool is allocated, no tree-sitter parse is
+// currently in flight, and at least minIdle has elapsed since the last
+// completed tree-sitter parse.
+func ReleaseIdlePoolsIfUnusedFor(now time.Time, minIdle time.Duration) bool {
+	if tsAllocatedPools.Load() <= 0 {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if minIdle > 0 {
+		if last := tsLastUsedUnixNano.Load(); last > 0 && now.UnixNano()-last < minIdle.Nanoseconds() {
+			return false
+		}
+	}
+	if !tsUseMu.TryLock() {
+		return false
+	}
+	defer tsUseMu.Unlock()
+	if tsAllocatedPools.Load() <= 0 {
+		return false
+	}
+	if minIdle > 0 {
+		if last := tsLastUsedUnixNano.Load(); last > 0 && now.UnixNano()-last < minIdle.Nanoseconds() {
+			return false
+		}
+	}
+	released := false
+	for _, gp := range tsPools {
+		if gp != nil && gp.release() {
+			released = true
+		}
+	}
+	return released
 }
 
 var tsPools = map[string]*tsGrammarPool{
@@ -76,6 +153,8 @@ func extractTreeSitter(langName, _ string, src []byte) ([]Symbol, error) {
 	if gp == nil {
 		return nil, nil
 	}
+	endUse := beginTreeSitterUse()
+	defer endUse()
 	lang, pool := gp.get()
 	if lang == nil || pool == nil {
 		return nil, nil

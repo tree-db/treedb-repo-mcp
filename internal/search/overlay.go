@@ -1973,76 +1973,81 @@ func buildOverlayFileWithOKFAndChunks(cfg config.Config, spec store.TextAnalyzer
 		return f
 	}
 
-	text := sanitizeOverlayUTF8(string(raw))
-	var parsedOKF *okf.ParsedDocument
-	if lang == "markdown" && (inBundle || okf.HasLeadingFrontmatterDelimiter(raw)) {
-		parsedOKF = okf.ParseDocument(normPath, bundleInfo.Root, []byte(text))
-	}
-
-	chunkText := text
-	bodyLineOffset := 0
-	if parsedOKF != nil && parsedOKF.HasFrontmatter && parsedOKF.FrontmatterErr == nil {
-		off := parsedOKF.BodyByteOffset
-		if off > len(text) {
-			off = len(text)
-		}
-		bodyLineOffset = strings.Count(text[:off], "\n")
-		chunkText = text[off:]
-	}
-
-	var chunks []simpleOverlayChunk
-	if parsedOKF != nil && parsedOKF.HasFrontmatter && parsedOKF.FrontmatterErr == nil &&
-		(parsedOKF.Role == okf.RoleConcept || parsedOKF.Role == okf.RoleBundleIndex) &&
-		strings.TrimSpace(chunkText) == "" {
-		line := max(1, bodyLineOffset)
-		chunks = []simpleOverlayChunk{{
-			text:      "",
-			startLine: line,
-			endLine:   line,
-		}}
-	} else {
-		chunks = chunkOverlayText(cfg, lang, chunkText)
-		if bodyLineOffset > 0 {
-			for i := range chunks {
-				chunks[i].startLine += bodyLineOffset
-				chunks[i].endLine += bodyLineOffset
-			}
-		}
-	}
-	if len(chunks) == 0 {
-		f.Status = "excluded"
-		f.SkipReason = "empty_or_binary"
-		return f
-	}
-
+	needsOKF := lang == "markdown" && (inBundle || okf.HasLeadingFrontmatterDelimiter(raw))
 	chunkTitle := filepath.Base(normPath)
-	if parsedOKF != nil {
-		f.OKFParsed = true
-		if inBundle || parsedOKF.Role == okf.RoleConcept {
-			f.OKFBundle = bundleInfo.CanonicalBundleKey()
+	var chunks []simpleOverlayChunk
+	if includeChunks || needsOKF {
+		text := sanitizeOverlayUTF8(string(raw))
+		var parsedOKF *okf.ParsedDocument
+		if needsOKF {
+			parsedOKF = okf.ParseDocument(normPath, bundleInfo.Root, []byte(text))
 		}
-		if parsedOKF.Role == okf.RoleConcept {
-			f.OKFIsConcept = true
-			f.OKFType = parsedOKF.Type
-			f.OKFTags = parsedOKF.Tags
-			f.OKFStatus = parsedOKF.Status
-			f.OKFTrust = string(parsedOKF.TrustTier)
-			f.OKFStaleAfter = parsedOKF.StaleAfterUnix
-			f.OKFHasStaleAfter = parsedOKF.HasStaleAfter
-			f.OKFStaleMalformed = parsedOKF.MalformedStaleAfter
-			f.OKFAttested = parsedOKF.AttestedDefined
-			if parsedOKF.SupersededBy != "" {
-				f.OKFSupersededBy = parsedOKF.SupersededBy
-				res := okf.ResolveInBundleTarget(bundleInfo.Root, normPath, parsedOKF.SupersededBy, bundleInfo.AllowV02RootFallback(), existsInRepo)
-				if res.Kind == okf.TargetInBundle && res.RepoRelPath != "" {
-					f.OKFSupersededBy = res.RepoRelPath
+
+		chunkText := text
+		bodyLineOffset := 0
+		if parsedOKF != nil && parsedOKF.HasFrontmatter && parsedOKF.FrontmatterErr == nil {
+			off := parsedOKF.BodyByteOffset
+			if off > len(text) {
+				off = len(text)
+			}
+			bodyLineOffset = strings.Count(text[:off], "\n")
+			chunkText = text[off:]
+		}
+
+		if includeChunks {
+			if parsedOKF != nil && parsedOKF.HasFrontmatter && parsedOKF.FrontmatterErr == nil &&
+				(parsedOKF.Role == okf.RoleConcept || parsedOKF.Role == okf.RoleBundleIndex) &&
+				strings.TrimSpace(chunkText) == "" {
+				line := max(1, bodyLineOffset)
+				chunks = []simpleOverlayChunk{{
+					text:      "",
+					startLine: line,
+					endLine:   line,
+				}}
+			} else {
+				chunks = chunkOverlayText(cfg, lang, chunkText)
+				if bodyLineOffset > 0 {
+					for i := range chunks {
+						chunks[i].startLine += bodyLineOffset
+						chunks[i].endLine += bodyLineOffset
+					}
 				}
 			}
-			if parsedOKF.EffectiveTitle != "" {
+			if len(chunks) == 0 {
+				f.Status = "excluded"
+				f.SkipReason = "empty_or_binary"
+				return f
+			}
+		}
+
+		if parsedOKF != nil {
+			f.OKFParsed = true
+			if inBundle || parsedOKF.Role == okf.RoleConcept {
+				f.OKFBundle = bundleInfo.CanonicalBundleKey()
+			}
+			if parsedOKF.Role == okf.RoleConcept {
+				f.OKFIsConcept = true
+				f.OKFType = parsedOKF.Type
+				f.OKFTags = parsedOKF.Tags
+				f.OKFStatus = parsedOKF.Status
+				f.OKFTrust = string(parsedOKF.TrustTier)
+				f.OKFStaleAfter = parsedOKF.StaleAfterUnix
+				f.OKFHasStaleAfter = parsedOKF.HasStaleAfter
+				f.OKFStaleMalformed = parsedOKF.MalformedStaleAfter
+				f.OKFAttested = parsedOKF.AttestedDefined
+				if parsedOKF.SupersededBy != "" {
+					f.OKFSupersededBy = parsedOKF.SupersededBy
+					res := okf.ResolveInBundleTarget(bundleInfo.Root, normPath, parsedOKF.SupersededBy, bundleInfo.AllowV02RootFallback(), existsInRepo)
+					if res.Kind == okf.TargetInBundle && res.RepoRelPath != "" {
+						f.OKFSupersededBy = res.RepoRelPath
+					}
+				}
+				if parsedOKF.EffectiveTitle != "" {
+					chunkTitle = sanitizeOverlayUTF8(parsedOKF.EffectiveTitle)
+				}
+			} else if parsedOKF.Role == okf.RoleBundleIndex && parsedOKF.EffectiveTitle != "" {
 				chunkTitle = sanitizeOverlayUTF8(parsedOKF.EffectiveTitle)
 			}
-		} else if parsedOKF.Role == okf.RoleBundleIndex && parsedOKF.EffectiveTitle != "" {
-			chunkTitle = sanitizeOverlayUTF8(parsedOKF.EffectiveTitle)
 		}
 	}
 

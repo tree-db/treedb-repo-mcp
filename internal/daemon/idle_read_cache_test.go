@@ -12,6 +12,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest/symbols"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
@@ -213,5 +214,75 @@ func TestMultiDaemon_IdleReadCachePurge_HotVsIdleAndBackgroundPolls(t *testing.T
 	}
 	if !mrIdle.ActiveStore().HasRetainedReadCaches() {
 		t.Fatalf("expected mrIdle (6m since TouchRepo) read caches to remain warm at t+16m")
+	}
+}
+
+func TestMultiDaemon_IdleSweepReleasesTreeSitterPools(t *testing.T) {
+	symbols.ReleaseIdlePools()
+	t.Cleanup(symbols.ReleaseIdlePools)
+
+	tmp := t.TempDir()
+	baseNow := time.Now().UTC()
+	curNow := baseNow
+
+	repoDir := filepath.Join(tmp, "mirrors", "ts-idle")
+	m3InitGitRepo(t, repoDir)
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data", "ts-idle-db")
+	cfg.GitHubRepo = "acme/ts-idle"
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+	cfg.MaintainInterval = 0
+	cfg.GitPollInterval = 0
+	cfg.GitHubPollInterval = 0
+
+	reg := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "control-db"),
+		DisableTracesDB: true,
+	}
+	sockPath := config.DefaultSocketPath(tmp, "w16-ts-idle.sock", "w16-ts-idle")
+	md, err := NewMultiWithRegistry("", reg, []config.NamedRepoConfig{{
+		Name:    "acme/ts-idle",
+		Config:  cfg,
+		Pinned:  false,
+		AddedAt: baseNow,
+	}}, sockPath, "", Options{
+		Logf:                     func(string, ...any) {},
+		DisablePollStartupJitter: true,
+	})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+	md.nowFn = func() time.Time { return curNow }
+
+	// Simulate an overlay / review_context tree-sitter parse that leaves a pool allocated.
+	beforeParse := time.Now().UTC()
+	if _, _, err := symbols.ExtractWithEdges("python", "service/app.py", []byte("def f():\n    return 42\n")); err != nil {
+		t.Fatalf("ExtractWithEdges(python): %v", err)
+	}
+	if !symbols.HasRetainedIdlePools() {
+		t.Fatal("expected tree-sitter pool to be retained after parse")
+	}
+
+	// Sweep at +30s (< 2m defaultTreeSitterPoolIdleTTL): anchor to beforeParse so runner stalls cannot flake.
+	curNow = beforeParse.Add(30 * time.Second)
+	if got := md.purgeFleetIdleReadCaches(context.Background(), curNow); got != 0 {
+		t.Fatalf("purgeFleetIdleReadCaches at +30s = %d, want 0", got)
+	}
+	if !symbols.HasRetainedIdlePools() {
+		t.Fatal("expected tree-sitter pool to remain warm before 2m idle TTL")
+	}
+
+	// Sweep at +3m (>= 2m defaultTreeSitterPoolIdleTTL): pool is released without inflating the purged-repo count.
+	curNow = time.Now().UTC().Add(3 * time.Minute)
+	if got := md.purgeFleetIdleReadCaches(context.Background(), curNow); got != 0 {
+		t.Fatalf("purgeFleetIdleReadCaches at +3m = %d, want 0 mounted repos purged", got)
+	}
+	if symbols.HasRetainedIdlePools() {
+		t.Fatal("expected idle sweep to release tree-sitter pools after 2m inactivity")
 	}
 }

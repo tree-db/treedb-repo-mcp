@@ -1,6 +1,10 @@
 package symbols
 
-import "testing"
+import (
+	"sync"
+	"testing"
+	"time"
+)
 
 func TestExtractWithEdges_GoCallsAndImports(t *testing.T) {
 	src := []byte(`package demo
@@ -361,5 +365,90 @@ func TestExtractWithEdges_TypeScriptSingleLineClassExtendsAndDecorator(t *testin
 	}
 	if !hasCall("ExportedGuard", "class", "AuditGuard") {
 		t.Errorf("expected single-line exported class decorator to attribute to ExportedGuard (class); edges=%+v", edges)
+	}
+}
+
+func TestReleaseIdlePoolsIfUnusedFor_RespectsIdleWindowAndConcurrentParses(t *testing.T) {
+	ReleaseIdlePools()
+	if HasRetainedIdlePools() {
+		t.Fatal("expected 0 allocated tree-sitter pools after ReleaseIdlePools")
+	}
+	if ReleaseIdlePoolsIfUnusedFor(time.Now().Add(10*time.Minute), 2*time.Minute) {
+		t.Fatal("expected ReleaseIdlePoolsIfUnusedFor to return false when no pools are allocated")
+	}
+
+	beforeParse := time.Now()
+	pySrc := []byte("def helper():\n    return 1\n\ndef run():\n    return helper()\n")
+	syms, edges, err := ExtractWithEdges("python", "app/mod.py", pySrc)
+	if err != nil || len(syms) < 2 || len(edges) == 0 {
+		t.Fatalf("ExtractWithEdges(python): syms=%d edges=%d err=%v", len(syms), len(edges), err)
+	}
+	if !HasRetainedIdlePools() {
+		t.Fatal("expected python tree-sitter pool to be retained immediately after parse")
+	}
+
+	// Within idle TTL (< 2m): anchor to beforeParse so scheduler stalls after ExtractWithEdges cannot push elapsed >= 2m.
+	if ReleaseIdlePoolsIfUnusedFor(beforeParse.Add(30*time.Second), 2*time.Minute) {
+		t.Fatal("expected ReleaseIdlePoolsIfUnusedFor to preserve pool before minIdle elapses")
+	}
+	if !HasRetainedIdlePools() {
+		t.Fatal("expected HasRetainedIdlePools() == true before minIdle elapses")
+	}
+
+	// Past idle TTL (>= 2m): must release pool and report true once.
+	if !ReleaseIdlePoolsIfUnusedFor(time.Now().Add(3*time.Minute), 2*time.Minute) {
+		t.Fatal("expected ReleaseIdlePoolsIfUnusedFor to release pool once minIdle elapsed")
+	}
+	if HasRetainedIdlePools() {
+		t.Fatal("expected HasRetainedIdlePools() == false after idle release")
+	}
+	if ReleaseIdlePoolsIfUnusedFor(time.Now().Add(4*time.Minute), 2*time.Minute) {
+		t.Fatal("expected repeat ReleaseIdlePoolsIfUnusedFor on empty pools to return false")
+	}
+
+	// Active parse guard: holding tsUseMu.RLock() simulates an in-flight parse and must
+	// prevent both ReleaseIdlePoolsIfUnusedFor and ReleaseIdlePools from dropping pools.
+	if _, _, err := ExtractWithEdges("typescript", "src/a.ts", []byte("export function f() { return g(); }\n")); err != nil {
+		t.Fatalf("ExtractWithEdges(typescript): %v", err)
+	}
+	tsUseMu.RLock()
+	releasedDuringActive := ReleaseIdlePoolsIfUnusedFor(time.Now().Add(10*time.Minute), 2*time.Minute)
+	ReleaseIdlePools()
+	stillRetained := HasRetainedIdlePools()
+	tsUseMu.RUnlock()
+	if releasedDuringActive || !stillRetained {
+		t.Fatalf("expected active parse RLock to prevent pool drop: releasedDuringActive=%v stillRetained=%v", releasedDuringActive, stillRetained)
+	}
+
+	// Concurrent stress under -race: multi-language parses + concurrent idle sweeps.
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 12; i++ {
+				if id%2 == 0 {
+					s, e, parseErr := ExtractWithEdges("python", "app/mod.py", pySrc)
+					if parseErr != nil || len(s) < 2 || len(e) == 0 {
+						t.Errorf("concurrent python parse failed: s=%d e=%d err=%v", len(s), len(e), parseErr)
+						return
+					}
+				} else {
+					s, parseErr := Extract("rust", "src/lib.rs", []byte("pub fn compute(x: i32) -> i32 { x + 1 }\n"))
+					if parseErr != nil || len(s) == 0 {
+						t.Errorf("concurrent rust parse failed: s=%d err=%v", len(s), parseErr)
+						return
+					}
+				}
+				if i%3 == 0 {
+					ReleaseIdlePoolsIfUnusedFor(time.Now().Add(5*time.Minute), time.Minute)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	ReleaseIdlePools()
+	if HasRetainedIdlePools() {
+		t.Fatal("expected clean ReleaseIdlePools after concurrent stress")
 	}
 }
