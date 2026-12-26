@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
@@ -1059,5 +1061,406 @@ func TestBuildMigrationRWOptions_DisablesBackgroundStorageCompaction(t *testing.
 	}
 	if opts.BackgroundIndexVacuumInterval >= 0 {
 		t.Fatalf("BackgroundIndexVacuumInterval=%v want < 0", opts.BackgroundIndexVacuumInterval)
+	}
+}
+
+func assertNoStrayImportStagingDirs(t *testing.T, parentDir string) {
+	t.Helper()
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		t.Fatalf("readdir %q: %v", parentDir, err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".treedb-import-") {
+			t.Fatalf("stray import staging dir left behind in %q: %s", parentDir, e.Name())
+		}
+	}
+}
+
+func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
+	ctx := context.Background()
+
+	exportDB := func(t *testing.T, srcDir, outPath string) dbExportSummary {
+		t.Helper()
+		var expOut, expErr bytes.Buffer
+		if err := execDBExportJSONL([]string{
+			"--db", srcDir,
+			"--out", outPath,
+		}, &expOut, &expErr); err != nil {
+			t.Fatalf("export-jsonl %q: %v (stderr=%s)", srcDir, err, expErr.String())
+		}
+		var sum dbExportSummary
+		if err := json.Unmarshal(expOut.Bytes(), &sum); err != nil {
+			t.Fatalf("unmarshal export summary: %v (raw=%s)", err, expOut.String())
+		}
+		return sum
+	}
+
+	assertPersistedDurable := func(t *testing.T, dbDir string) {
+		t.Helper()
+		persisted, hasPersisted, err := backenddb.LoadPersistedDurabilityProfile(dbDir)
+		if err != nil {
+			t.Fatalf("LoadPersistedDurabilityProfile(%q): %v", dbDir, err)
+		}
+		if !hasPersisted || string(persisted) != string(treedb.ProfileCommandWALDurable) {
+			t.Fatalf("persisted durability profile=%q (has=%v), want %q", persisted, hasPersisted, treedb.ProfileCommandWALDurable)
+		}
+	}
+
+	// 1. Memory DB (agent_memories with column_store): both 0-doc empty and populated.
+	for _, populated := range []bool{false, true} {
+		name := "memory_empty_0doc"
+		if populated {
+			name = "memory_populated"
+		}
+		t.Run(name, func(t *testing.T) {
+			srcDataDir := filepath.Join(t.TempDir(), "mem-src")
+			srcCfg := config.Config{
+				DataDir:       srcDataDir,
+				DisableGitHub: true,
+				DisableWatch:  true,
+				Embedding: config.EmbeddingConfig{
+					Provider:   "hashing",
+					Model:      "hashing-test",
+					Dimensions: 32,
+				},
+			}
+			st, err := store.OpenForMemory(srcCfg, false, false)
+			if err != nil {
+				t.Fatalf("OpenForMemory src: %v", err)
+			}
+			if cs := st.AgentMemories.Meta().Options.ColumnStore; cs == nil || !cs.Enabled {
+				_ = st.Close()
+				t.Fatalf("expected agent_memories to have column_store enabled, got %+v", cs)
+			}
+			var retainedID string
+			if populated {
+				memSvc := memory.NewService(st)
+				rec, err := memSvc.Retain(ctx, memory.RetainInput{
+					Namespace:     "repo:acme/import-929",
+					Kind:          "decision",
+					Title:         "ColumnStore auto-retry invariant",
+					Body:          "Auto durability profile must retry with command_wal_durable for column_store exports.",
+					LinkedPaths:   []string{"cmd/treedb-repo-mcp/db_migrate_cmd.go"},
+					LinkedSymbols: []string{"execDBImportJSONL"},
+				})
+				if err != nil {
+					_ = st.Close()
+					t.Fatalf("memory Retain: %v", err)
+				}
+				retainedID = rec.ID
+			}
+			if err := st.Close(); err != nil {
+				t.Fatalf("Close src memory store: %v", err)
+			}
+
+			jsonlPath := filepath.Join(t.TempDir(), name+".jsonl")
+			expSum := exportDB(t, srcCfg.DBDir(), jsonlPath)
+			if populated && expSum.Documents == 0 {
+				t.Fatalf("expected populated export to have documents, got %+v", expSum)
+			}
+			if !populated && expSum.Documents != 0 {
+				t.Fatalf("expected empty export to have 0 documents, got %+v", expSum)
+			}
+
+			// Sub-cases: fresh target, existing empty dir, and --allow-overwrite on both.
+			cases := []struct {
+				sub            string
+				preCreateEmpty bool
+				allowOverwrite bool
+			}{
+				{sub: "fresh_target", preCreateEmpty: false, allowOverwrite: false},
+				{sub: "existing_empty_dir", preCreateEmpty: true, allowOverwrite: false},
+				{sub: "fresh_allow_overwrite", preCreateEmpty: false, allowOverwrite: true},
+				{sub: "existing_empty_allow_overwrite", preCreateEmpty: true, allowOverwrite: true},
+			}
+			for _, tc := range cases {
+				t.Run(tc.sub, func(t *testing.T) {
+					parentDir := t.TempDir()
+					dstDataDir := filepath.Join(parentDir, "mem-dst")
+					dstCfg := srcCfg
+					dstCfg.DataDir = dstDataDir
+					dstDBDir := dstCfg.DBDir()
+					if tc.preCreateEmpty {
+						if err := os.MkdirAll(dstDBDir, 0o755); err != nil {
+							t.Fatalf("mkdir empty dstDBDir: %v", err)
+						}
+					}
+
+					args := []string{
+						"--db", dstDBDir,
+						"--in", jsonlPath,
+					}
+					if tc.allowOverwrite {
+						args = append(args, "--allow-overwrite")
+					}
+					var impOut, impErr bytes.Buffer
+					if err := execDBImportJSONL(args, strings.NewReader(""), &impOut, &impErr); err != nil {
+						t.Fatalf("import-jsonl (%s): %v (stderr=%s)", tc.sub, err, impErr.String())
+					}
+					assertNoStrayImportStagingDirs(t, filepath.Dir(dstDBDir))
+
+					var impSum dbImportSummary
+					if err := json.Unmarshal(impOut.Bytes(), &impSum); err != nil {
+						t.Fatalf("unmarshal import summary: %v (raw=%s)", err, impOut.String())
+					}
+					if impSum.DurabilityProfile != string(treedb.ProfileCommandWALDurable) {
+						t.Fatalf("durability_profile=%q, want %q", impSum.DurabilityProfile, treedb.ProfileCommandWALDurable)
+					}
+					if impSum.SHA256 != expSum.SHA256 || impSum.Collections != expSum.Collections || impSum.Documents != expSum.Documents {
+						t.Fatalf("summary mismatch: exp=%+v imp=%+v", expSum, impSum)
+					}
+					assertPersistedDurable(t, dstDBDir)
+
+					// Reopen under store.OpenForMemory and verify schema + docs preserved.
+					reopened, err := store.OpenForMemory(dstCfg, false, false)
+					if err != nil {
+						t.Fatalf("reopen imported memory store: %v", err)
+					}
+					reopenedClosed := false
+					defer func() {
+						if !reopenedClosed {
+							_ = reopened.Close()
+						}
+					}()
+					if cs := reopened.AgentMemories.Meta().Options.ColumnStore; cs == nil || !cs.Enabled {
+						t.Fatalf("reopened agent_memories lost column_store metadata: %+v", cs)
+					}
+					if populated {
+						memAfter := memory.NewService(reopened)
+						rec, err := memAfter.Recall(ctx, memory.RecallOptions{
+							Namespace: "repo:acme/import-929",
+							Query:     "command_wal_durable column_store",
+							TopK:      5,
+						})
+						if err != nil || len(rec.Memories) == 0 || rec.Memories[0].ID != retainedID {
+							t.Fatalf("reopened memory recall mismatch: id=%q got=%+v err=%v", retainedID, rec.Memories, err)
+						}
+					}
+					if err := reopened.Close(); err != nil {
+						t.Fatalf("close reopened memory store: %v", err)
+					}
+					reopenedClosed = true
+
+					// When --allow-overwrite is set, re-importing into the now non-empty
+					// command_wal_durable target must also succeed cleanly.
+					if tc.allowOverwrite && tc.sub == "fresh_allow_overwrite" {
+						impOut.Reset()
+						impErr.Reset()
+						if err := execDBImportJSONL(args, strings.NewReader(""), &impOut, &impErr); err != nil {
+							t.Fatalf("re-import into non-empty durable target (%s): %v (stderr=%s)", tc.sub, err, impErr.String())
+						}
+						assertNoStrayImportStagingDirs(t, filepath.Dir(dstDBDir))
+					}
+				})
+			}
+
+			// Explicit --durability-profile no_wal_fast must fail closed with zero partial artifacts.
+			t.Run("explicit_no_wal_fast_fails_closed", func(t *testing.T) {
+				parentDir := t.TempDir()
+				dstDBDir := filepath.Join(parentDir, "no-wal-dst")
+				var impOut, impErr bytes.Buffer
+				err := execDBImportJSONL([]string{
+					"--db", dstDBDir,
+					"--in", jsonlPath,
+					"--durability-profile", config.DurabilityProfileNoWALFast,
+				}, strings.NewReader(""), &impOut, &impErr)
+				if err == nil {
+					t.Fatalf("expected explicit --durability-profile no_wal_fast to fail closed on column_store export")
+				}
+				if _, statErr := os.Stat(dstDBDir); !os.IsNotExist(statErr) {
+					t.Fatalf("expected no partial target dir %q after failed no_wal_fast import (statErr=%v)", dstDBDir, statErr)
+				}
+				assertNoStrayImportStagingDirs(t, parentDir)
+
+				// Existing empty directory must remain empty on fail-closed no_wal_fast.
+				emptyTarget := filepath.Join(parentDir, "no-wal-empty-dst")
+				if err := os.MkdirAll(emptyTarget, 0o755); err != nil {
+					t.Fatalf("mkdir emptyTarget: %v", err)
+				}
+				impOut.Reset()
+				impErr.Reset()
+				if err := execDBImportJSONL([]string{
+					"--db", emptyTarget,
+					"--in", jsonlPath,
+					"--durability-profile", config.DurabilityProfileNoWALFast,
+				}, strings.NewReader(""), &impOut, &impErr); err == nil {
+					t.Fatalf("expected explicit --durability-profile no_wal_fast on existing empty dir to fail closed")
+				}
+				if entries, err := os.ReadDir(emptyTarget); err != nil || len(entries) != 0 {
+					t.Fatalf("expected existing empty target %q to remain empty after failed import, got %v (err=%v)", emptyTarget, entries, err)
+				}
+				assertNoStrayImportStagingDirs(t, parentDir)
+			})
+
+			// Stdin with auto durability profile cannot rewind on retry and emits an actionable hint.
+			t.Run("stdin_auto_emits_actionable_hint", func(t *testing.T) {
+				rawJSONL, err := os.ReadFile(jsonlPath)
+				if err != nil {
+					t.Fatalf("read exported jsonl: %v", err)
+				}
+				parentDir := t.TempDir()
+				dstDBDir := filepath.Join(parentDir, "stdin-dst")
+				var impOut, impErr bytes.Buffer
+				err = execDBImportJSONL([]string{
+					"--db", dstDBDir,
+					"--in", "-",
+				}, bytes.NewReader(rawJSONL), &impOut, &impErr)
+				if err == nil {
+					t.Fatalf("expected stdin auto import of column_store to fail without rewind")
+				}
+				if !strings.Contains(err.Error(), "--durability-profile command_wal_durable") {
+					t.Fatalf("expected actionable stdin hint in error, got: %v", err)
+				}
+				if _, statErr := os.Stat(dstDBDir); !os.IsNotExist(statErr) {
+					t.Fatalf("expected no partial target dir %q after failed stdin import", dstDBDir)
+				}
+				assertNoStrayImportStagingDirs(t, parentDir)
+			})
+		})
+	}
+
+	// 2. Traces DB (spans with column_store): both 0-doc empty and populated.
+	for _, populated := range []bool{false, true} {
+		name := "traces_spans_empty_0doc"
+		if populated {
+			name = "traces_spans_populated"
+		}
+		t.Run(name, func(t *testing.T) {
+			srcTracesDir := filepath.Join(t.TempDir(), "traces-src")
+			ts, err := traces.OpenTraceStore(srcTracesDir, traces.TraceStoreOptions{EnableBM25: false})
+			if err != nil {
+				t.Fatalf("OpenTraceStore src: %v", err)
+			}
+			now := time.Now().UTC().UnixNano()
+			if populated {
+				if _, err := ts.WriteSpans(ctx, []traces.SpanRecord{
+					{
+						TraceID:    "trace-929-a",
+						SpanID:     "span-929-1",
+						AgentID:    "w1-mcp-929",
+						OpName:     "chat",
+						StartNs:    now,
+						InputText:  "test column_store span input",
+						OutputText: "test column_store span output",
+					},
+				}); err != nil {
+					_ = ts.Close()
+					t.Fatalf("WriteSpans: %v", err)
+				}
+			}
+			if err := ts.Close(); err != nil {
+				t.Fatalf("Close src traces store: %v", err)
+			}
+
+			jsonlPath := filepath.Join(t.TempDir(), name+".jsonl.zst")
+			expSum := exportDB(t, srcTracesDir, jsonlPath)
+
+			parentDir := t.TempDir()
+			dstTracesDir := filepath.Join(parentDir, "traces-dst")
+			dstTracesDBDir := filepath.Join(dstTracesDir, "db")
+			var impOut, impErr bytes.Buffer
+			if err := execDBImportJSONL([]string{
+				"--db", dstTracesDBDir,
+				"--in", jsonlPath,
+			}, strings.NewReader(""), &impOut, &impErr); err != nil {
+				t.Fatalf("import-jsonl traces (%s): %v (stderr=%s)", name, err, impErr.String())
+			}
+			assertNoStrayImportStagingDirs(t, dstTracesDir)
+
+			var impSum dbImportSummary
+			if err := json.Unmarshal(impOut.Bytes(), &impSum); err != nil {
+				t.Fatalf("unmarshal import summary: %v (raw=%s)", err, impOut.String())
+			}
+			if impSum.DurabilityProfile != string(treedb.ProfileCommandWALDurable) {
+				t.Fatalf("durability_profile=%q, want %q", impSum.DurabilityProfile, treedb.ProfileCommandWALDurable)
+			}
+			if impSum.SHA256 != expSum.SHA256 || impSum.Collections != expSum.Collections || impSum.Documents != expSum.Documents {
+				t.Fatalf("traces summary mismatch: exp=%+v imp=%+v", expSum, impSum)
+			}
+			assertPersistedDurable(t, dstTracesDBDir)
+
+			reopened, err := traces.OpenTraceStore(dstTracesDir, traces.TraceStoreOptions{EnableBM25: false})
+			if err != nil {
+				t.Fatalf("reopen imported traces store: %v", err)
+			}
+			defer reopened.Close()
+			if populated {
+				span, ok, err := reopened.GetSpan(ctx, "trace-929-a", "span-929-1")
+				if err != nil || !ok {
+					t.Fatalf("GetSpan after import: ok=%v err=%v", ok, err)
+				}
+				if span.AgentID != "w1-mcp-929" || span.OpName != "chat" || span.OutputText != "test column_store span output" {
+					t.Fatalf("reopened span data mismatch: %+v", span)
+				}
+			}
+		})
+	}
+
+	// 3. Unit coverage of isCommandWALRequiredErr.
+	t.Run("predicate_matches_durable_backend_errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			err  error
+			want bool
+		}{
+			{nil, false},
+			{errors.New("unrelated io error"), false},
+			{errors.New(`collections: unsupported column profile support "bogus"`), false},
+			{errors.New(`collections: typed-column benchmark codec/granule policy requires column_store profile_support="benchmark-relaxed" (got "durable-only")`), false},
+			{errors.New("column-store writes require command WAL"), true},
+			{errors.New("commandwal required"), true},
+			{errors.New("command_wal_v1 required"), true},
+			{errors.New(`collections: JSONL line 2 collection "agent_memories": create collection: treedb: command kind has no native semantic preparation: collections: column_store profile support "durable-only" requires durable backend for create (durability=fast)`), true},
+			{errors.New("column-store writes require durable DB durability mode with command WAL enabled"), true},
+			{errors.New("collections: unsupported backend durability mode fast for column_store create"), true},
+		} {
+			if got := isCommandWALRequiredErr(tc.err); got != tc.want {
+				t.Fatalf("isCommandWALRequiredErr(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		}
+	})
+}
+
+func TestWrapDBOpenError_StableResourceConflictHint(t *testing.T) {
+	sentinel := errors.New(`treedb: no recoverable durable meta: slot 0: dependency metadata: admit durable dependency manifest: stable resource conflict: dependency kind="value-log" path="value_vlog/value-l0-000001.log" physical identity`)
+	wrapped := wrapDBOpenError("open db", "/tmp/pre-v02310.db", sentinel)
+	if wrapped == nil {
+		t.Fatal("expected non-nil wrapped error")
+	}
+	if !errors.Is(wrapped, sentinel) {
+		t.Fatalf("wrapDBOpenError broke errors.Is unwrapping: %v", wrapped)
+	}
+	msg := wrapped.Error()
+	for _, want := range []string{
+		`open db "/tmp/pre-v02310.db"`,
+		"stable resource conflict",
+		"pre-v0.23.10",
+		"db export-jsonl",
+		"db import-jsonl",
+		"treedb-repo-mcp sync",
+		"#441",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected wrapped open error to contain %q, got:\n%s", want, msg)
+		}
+	}
+
+	// Case-insensitive match.
+	upperErr := errors.New("STABLE RESOURCE CONFLICT on value-log")
+	if !isStableResourceConflictErr(upperErr) {
+		t.Fatal("expected case-insensitive match for stable resource conflict")
+	}
+
+	// Unrelated errors must not receive the #441 hint and must keep errors.Is wrapping.
+	unrelated := errors.New("permission denied")
+	wrappedUnrelated := wrapDBOpenError("open source db", "/tmp/other.db", unrelated)
+	if !errors.Is(wrappedUnrelated, unrelated) {
+		t.Fatalf("unrelated wrapDBOpenError broke errors.Is: %v", wrappedUnrelated)
+	}
+	if strings.Contains(wrappedUnrelated.Error(), "hint:") || strings.Contains(wrappedUnrelated.Error(), "#441") {
+		t.Fatalf("unexpected #441 hint on unrelated error: %v", wrappedUnrelated)
+	}
+	if wrapDBOpenError("open db", "/tmp/nil.db", nil) != nil {
+		t.Fatal("expected nil error to remain nil")
 	}
 }

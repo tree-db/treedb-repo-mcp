@@ -729,7 +729,7 @@ func execDBExportJSONL(args []string, stdout, stderr io.Writer) error {
 		backend, cleanup, err = openTreeDBRO(srcDir)
 	}
 	if err != nil {
-		return fmt.Errorf("open db %q: %w", srcDir, err)
+		return wrapDBOpenError("open db", srcDir, err)
 	}
 	defer func() { _ = cleanup() }()
 
@@ -800,12 +800,39 @@ func detectPersistedProfile(dbDir string) treedb.Profile {
 	return treedb.ProfileNoWALFast
 }
 
+func isStableResourceConflictErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "stable resource conflict")
+}
+
+func wrapDBOpenError(op, dbDir string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if isStableResourceConflictErr(err) {
+		return fmt.Errorf(
+			"%s %q: %w\nhint: stable resource conflict can occur on pre-v0.23.10 macOS DBs after a reboot changes volume device numbers or when opening them with v0.23.10+ (APFS volume UUID identity, #441). For non-rebuildable DBs (memory/control/traces), run `db export-jsonl` with the prior treedb-repo-mcp binary and `db import-jsonl` into a fresh directory with this binary; for repo indexes, remove the index directory and rebuild with `treedb-repo-mcp sync`.",
+			op, dbDir, err,
+		)
+	}
+	return fmt.Errorf("%s %q: %w", op, dbDir, err)
+}
+
 func isCommandWALRequiredErr(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "command wal") || strings.Contains(msg, "commandwal") || strings.Contains(msg, "command_wal")
+	return strings.Contains(msg, "command wal") ||
+		strings.Contains(msg, "commandwal") ||
+		strings.Contains(msg, "command_wal") ||
+		strings.Contains(msg, "requires durable backend") ||
+		strings.Contains(msg, "require durable db") ||
+		strings.Contains(msg, "unsupported backend durability mode") ||
+		(strings.Contains(msg, "column_store profile support") && strings.Contains(msg, "durable")) ||
+		(strings.Contains(msg, "durable-only") && (strings.Contains(msg, "durability") || strings.Contains(msg, "backend")))
 }
 
 func isDirEmptyOrMissing(dir string) bool {
@@ -856,14 +883,15 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	targetFormat := collections.DocumentFormat(strings.TrimSpace(*targetFormatRaw))
 	overrides := effectiveFormatOverrides(targetFormat, formatOverrides.overrides)
 
-	_, statErr := os.Stat(dstDir)
+	dstInfo, statErr := os.Stat(dstDir)
 	dstMissing := os.IsNotExist(statErr)
 	dstEmpty := dstMissing || isDirEmptyOrMissing(dstDir)
-	// When restoring into a fresh/empty destination (!allowOverwrite), stage into
-	// a private sibling directory created by this invocation so failed/truncated
-	// streams never leave a partial DB at dstDir and profile auto-retries never
-	// touch or remove any user-supplied path.
-	useStaging := !*allowOverwrite && dstEmpty
+	// When restoring into a missing or empty destination (regardless of
+	// --allow-overwrite, since there are no existing files to overwrite), stage
+	// into a private sibling directory created by this invocation so failed or
+	// truncated streams never leave a partial DB at dstDir and auto durability
+	// profile retries never touch or remove any user-supplied path.
+	useStaging := dstEmpty
 
 	profile := treedb.ProfileNoWALFast
 	switch durMode {
@@ -920,7 +948,7 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 
 		backend, cleanup, err := openTreeDBRW(targetDir, p)
 		if err != nil {
-			return collections.ImportJSONLStats{}, "", fmt.Errorf("open target db %q: %w", targetDir, err)
+			return collections.ImportJSONLStats{}, "", wrapDBOpenError("open target db", targetDir, err)
 		}
 		mgr := collections.NewCollectionManager(backend)
 		stats, impErr := collections.ImportManagerJSONL(mgr, wrappedReader, importOpts)
@@ -960,8 +988,13 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		}()
 
 		stats, verifiedSHA, err = runOnce(stagingDir, profile)
-		if err != nil && durMode == config.DurabilityProfileAuto && inPath != "-" && profile != treedb.ProfileCommandWALDurable && isCommandWALRequiredErr(err) {
-			_ = os.RemoveAll(stagingDir)
+		if err != nil && durMode == config.DurabilityProfileAuto && profile != treedb.ProfileCommandWALDurable && isCommandWALRequiredErr(err) {
+			if inPath == "-" {
+				return fmt.Errorf("%w (hint: stdin cannot be rewound for auto durability-profile retry; pass --durability-profile command_wal_durable or use --in <file>)", err)
+			}
+			if rmErr := os.RemoveAll(stagingDir); rmErr != nil {
+				return fmt.Errorf("remove failed import staging dir %q before retry: %w", stagingDir, rmErr)
+			}
 			stagingDir = ""
 			nextStage, mkErr2 := makeStage()
 			if mkErr2 != nil {
@@ -974,10 +1007,27 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		if err != nil {
 			return err
 		}
-		// Atomically publish verified staging DB to dstDir. os.Rename fails if
-		// another process concurrently populated dstDir with non-empty data.
+		// Atomically publish verified staging DB to dstDir. Go's os.Rename
+		// refuses to replace even an empty existing directory (returning
+		// EEXIST), so if dstDir already existed as an empty directory, remove
+		// it via os.Remove (which atomically fails with ENOTEMPTY if another
+		// process concurrently populated dstDir) before renaming stagingDir.
 		if err := os.Rename(stagingDir, dstDir); err != nil {
-			return fmt.Errorf("publish staged import %q -> %q: %w", stagingDir, dstDir, err)
+			if errors.Is(err, os.ErrExist) && !dstMissing {
+				if rmErr := os.Remove(dstDir); rmErr == nil {
+					err = os.Rename(stagingDir, dstDir)
+					if err != nil {
+						mode := os.FileMode(0o755)
+						if dstInfo != nil && dstInfo.Mode().Perm() != 0 {
+							mode = dstInfo.Mode().Perm()
+						}
+						_ = os.Mkdir(dstDir, mode)
+					}
+				}
+			}
+			if err != nil {
+				return fmt.Errorf("publish staged import %q -> %q: %w", stagingDir, dstDir, err)
+			}
 		}
 		keepStaging = true
 		syncDirBestEffort(parentDir)
@@ -1127,7 +1177,7 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 			backend, cleanup, openErr = openTreeDBRO(srcDir)
 		}
 		if openErr != nil {
-			return fmt.Errorf("open source db %q: %w", srcDir, openErr)
+			return wrapDBOpenError("open source db", srcDir, openErr)
 		}
 		mgr := collections.NewCollectionManager(backend)
 		defer func() {
@@ -1233,7 +1283,7 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 
 		backend, cleanup, openErr := openTreeDBRW(stagingDir, targetProfile)
 		if openErr != nil {
-			return fmt.Errorf("open staging db %q: %w", stagingDir, openErr)
+			return wrapDBOpenError("open staging db", stagingDir, openErr)
 		}
 		mgr := collections.NewCollectionManager(backend)
 		var impErr error
@@ -1282,7 +1332,7 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 	if err := func() error {
 		backend, cleanup, openErr := openTreeDBRO(stagingDir)
 		if openErr != nil {
-			return fmt.Errorf("reopen staging db %q for verification: %w", stagingDir, openErr)
+			return wrapDBOpenError("reopen staging db for verification", stagingDir, openErr)
 		}
 		mgr := collections.NewCollectionManager(backend)
 		defer func() {
@@ -1582,7 +1632,7 @@ func execDBCompact(args []string, stdout, stderr io.Writer) error {
 		profile := detectPersistedProfile(srcDir)
 		backend, cleanup, openErr := openTreeDBRWWithKeyRing(srcDir, profile, keyRing)
 		if openErr != nil {
-			return fmt.Errorf("open db %q: %w", srcDir, openErr)
+			return wrapDBOpenError("open db", srcDir, openErr)
 		}
 		mgr := collections.NewCollectionManager(backend)
 
