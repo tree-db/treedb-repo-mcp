@@ -869,14 +869,32 @@ func (s *Server) runFanOutResponse(
 			repo string
 			path string
 		}
-		var droppedByFile map[repoPathKey]int
+		var droppedByFile map[repoPathKey]map[string]struct{}
 		if merged.Mode == "phrase" {
+			retainedByFile := make(map[repoPathKey]map[string]struct{}, topK)
+			for _, h := range allHits[:topK] {
+				if h.Source == "repo" && h.Path != "" {
+					k := repoPathKey{repo: h.Repo, path: h.Path}
+					if retainedByFile[k] == nil {
+						retainedByFile[k] = make(map[string]struct{})
+					}
+					retainedByFile[k][h.ChunkIdentity()] = struct{}{}
+				}
+			}
 			for _, h := range allHits[topK:] {
 				if h.Source == "repo" && h.Path != "" {
-					if droppedByFile == nil {
-						droppedByFile = make(map[repoPathKey]int)
+					k := repoPathKey{repo: h.Repo, path: h.Path}
+					ck := h.ChunkIdentity()
+					if _, kept := retainedByFile[k][ck]; kept {
+						continue
 					}
-					droppedByFile[repoPathKey{repo: h.Repo, path: h.Path}]++
+					if droppedByFile == nil {
+						droppedByFile = make(map[repoPathKey]map[string]struct{})
+					}
+					if droppedByFile[k] == nil {
+						droppedByFile[k] = make(map[string]struct{})
+					}
+					droppedByFile[k][ck] = struct{}{}
 				}
 			}
 		}
@@ -884,7 +902,7 @@ func (s *Server) runFanOutResponse(
 		if len(droppedByFile) > 0 {
 			for i := range allHits {
 				if allHits[i].Source == "repo" && allHits[i].Path != "" {
-					if extra := droppedByFile[repoPathKey{repo: allHits[i].Repo, path: allHits[i].Path}]; extra > 0 {
+					if extra := len(droppedByFile[repoPathKey{repo: allHits[i].Repo, path: allHits[i].Path}]); extra > 0 {
 						allHits[i].MoreChunksInFile += extra
 					}
 				}

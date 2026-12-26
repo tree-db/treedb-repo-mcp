@@ -559,4 +559,222 @@ func TestPhraseSearchMoreChunksInFile_CommitOverlay_930(t *testing.T) {
 			t.Fatalf("overlay exact=%v maxPerParent=5: expected 3 hits for overlay_long.go, got %d", exact, longCount)
 		}
 	}
+
+	// Commit 3 (unindexed): add batch union (3 alpha + 3 beta chunks) and same-chunk two-line files.
+	overlayDisjointSix := "package p\n\n" +
+		"const ovA1 = \"OV_PHRASE_ALPHA_930\"\n\n" +
+		makeMultiChunkPadding("ovDisjA", 35) +
+		"const ovA2 = \"OV_PHRASE_ALPHA_930\"\n\n" +
+		makeMultiChunkPadding("ovDisjB", 35) +
+		"const ovA3 = \"OV_PHRASE_ALPHA_930\"\n\n" +
+		makeMultiChunkPadding("ovDisjC", 35) +
+		"const ovB1 = \"OV_PHRASE_BETA_930\"\n\n" +
+		makeMultiChunkPadding("ovDisjD", 35) +
+		"const ovB2 = \"OV_PHRASE_BETA_930\"\n\n" +
+		makeMultiChunkPadding("ovDisjE", 35) +
+		"const ovB3 = \"OV_PHRASE_BETA_930\"\n"
+	overlaySameChunk := "package p\n\n" +
+		"const ovSameAlpha = \"OV_PHRASE_ALPHA_930\"\n" +
+		"const pad1 = 1\n" +
+		"const pad2 = 2\n" +
+		"const pad3 = 3\n" +
+		"const pad4 = 4\n" +
+		"const pad5 = 5\n" +
+		"const pad6 = 6\n" +
+		"const pad7 = 7\n" +
+		"const ovSameBeta = \"OV_PHRASE_BETA_930\"\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "overlay_disjoint_six.go"), []byte(overlayDisjointSix), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "overlay_same_chunk.go"), []byte(overlaySameChunk), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runPhraseGit(t, repoDir, "add", ".")
+	runPhraseGit(t, repoDir, "commit", "-m", "add overlay batch union and same-chunk files")
+	commit3 := runPhraseGit(t, repoDir, "rev-parse", "HEAD")
+
+	for _, exact := range []bool{true, false} {
+		for _, mode := range []string{ResponseModeLocations, ResponseModeCompact, ResponseModePassage, ResponseModeChunk} {
+			resp, err := eng.PhraseSearch(ctx, PhraseOptions{
+				Phrases:      []string{"OV_PHRASE_ALPHA_930", "OV_PHRASE_BETA_930"},
+				Ref:          commit3,
+				ExactLiteral: exact,
+				MaxPerParent: 1,
+				TopK:         20,
+				ResponseMode: mode,
+			})
+			if err != nil {
+				t.Fatalf("overlay batch exact=%v mode=%s failed: %v", exact, mode, err)
+			}
+			byPath := make(map[string][]Hit)
+			for _, h := range resp.Hits {
+				byPath[h.Path] = append(byPath[h.Path], h)
+			}
+			if len(byPath["overlay_disjoint_six.go"]) != 1 || byPath["overlay_disjoint_six.go"][0].MoreChunksInFile != 5 {
+				t.Fatalf("overlay batch exact=%v mode=%s: expected overlay_disjoint_six.go MoreChunksInFile=5, got %+v", exact, mode, byPath["overlay_disjoint_six.go"])
+			}
+			if len(byPath["overlay_same_chunk.go"]) != 1 || byPath["overlay_same_chunk.go"][0].MoreChunksInFile != 0 {
+				t.Fatalf("overlay batch exact=%v mode=%s: expected overlay_same_chunk.go MoreChunksInFile=0, got %+v", exact, mode, byPath["overlay_same_chunk.go"])
+			}
+		}
+	}
+}
+
+func TestPhraseSearchBatchMoreChunksUnionAndSameChunkDedup_930(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+
+	// 1. disjoint_six.go: 3 chunks matching ONLY PHRASE_ALPHA_930 and 3 OTHER chunks matching ONLY PHRASE_BETA_930.
+	// Place each const well away from 300-rune chunk overlap boundaries so exactly 3 chunks match alpha
+	// and 3 completely separate chunks match beta (union = 6 chunks).
+	disjointSix := "package p\n\n" +
+		makeMultiChunkPadding("disjA0", 12) +
+		"const a1 = \"PHRASE_ALPHA_930\"\n\n" +
+		makeMultiChunkPadding("disjA1", 28) +
+		"const a2 = \"PHRASE_ALPHA_930\"\n\n" +
+		makeMultiChunkPadding("disjA2", 28) +
+		"const a3 = \"PHRASE_ALPHA_930\"\n\n" +
+		makeMultiChunkPadding("disjB1", 28) +
+		"const b1 = \"PHRASE_BETA_930\"\n\n" +
+		makeMultiChunkPadding("disjB2", 28) +
+		"const b2 = \"PHRASE_BETA_930\"\n\n" +
+		makeMultiChunkPadding("disjB3", 28) +
+		"const b3 = \"PHRASE_BETA_930\"\n\n" +
+		makeMultiChunkPadding("disjTail", 12)
+
+	// 2. same_chunk_two_lines.go: single chunk containing PHRASE_ALPHA_930 on line 3
+	// and PHRASE_BETA_930 on line 11.
+	sameChunk := "package p\n\n" +
+		"const sameAlpha = \"PHRASE_ALPHA_930\"\n" +
+		"const filler1 = 1\n" +
+		"const filler2 = 2\n" +
+		"const filler3 = 3\n" +
+		"const filler4 = 4\n" +
+		"const filler5 = 5\n" +
+		"const filler6 = 6\n" +
+		"const filler7 = 7\n" +
+		"const sameBeta = \"PHRASE_BETA_930\"\n"
+
+	if err := os.WriteFile(filepath.Join(repoDir, "disjoint_six.go"), []byte(disjointSix), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "same_chunk_two_lines.go"), []byte(sameChunk), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := openPhraseTestEngine(t, repoDir)
+
+	disjCtx, err := eng.GetFileContext("disjoint_six.go", -1, 0, 0)
+	if err != nil || len(disjCtx) < 6 {
+		t.Fatalf("expected disjoint_six.go to split into >=6 chunks, got %d (err=%v)", len(disjCtx), err)
+	}
+	alphaChunks, betaChunks, unionChunks := 0, 0, 0
+	for _, ch := range disjCtx {
+		hasA := strings.Contains(ch.Body, "PHRASE_ALPHA_930")
+		hasB := strings.Contains(ch.Body, "PHRASE_BETA_930")
+		if hasA && hasB {
+			t.Fatalf("fixture chunk %d matched both alpha and beta; expected disjoint chunks", ch.ChunkOrdinal)
+		}
+		if hasA {
+			alphaChunks++
+		}
+		if hasB {
+			betaChunks++
+		}
+		if hasA || hasB {
+			unionChunks++
+		}
+	}
+	if alphaChunks < 3 || betaChunks < 3 || unionChunks != alphaChunks+betaChunks {
+		t.Fatalf("unexpected fixture chunk distribution: alpha=%d beta=%d union=%d", alphaChunks, betaChunks, unionChunks)
+	}
+	wantMoreAtCap1 := unionChunks - 1
+	wantMoreAtCap2 := unionChunks - 2
+	sameCtx, err := eng.GetFileContext("same_chunk_two_lines.go", -1, 0, 0)
+	if err != nil || len(sameCtx) != 1 {
+		t.Fatalf("expected same_chunk_two_lines.go to have 1 chunk, got %d (err=%v)", len(sameCtx), err)
+	}
+
+	modes := []string{ResponseModeLocations, ResponseModeCompact, ResponseModePassage, ResponseModeChunk}
+	for _, exact := range []bool{true, false} {
+		for _, mode := range modes {
+			resp, err := eng.PhraseSearch(ctx, PhraseOptions{
+				Phrases:      []string{"PHRASE_ALPHA_930", "PHRASE_BETA_930"},
+				ExactLiteral: exact,
+				MaxPerParent: 1,
+				TopK:         20,
+				ResponseMode: mode,
+			})
+			if err != nil {
+				t.Fatalf("batch PhraseSearch(exact=%v, mode=%s) failed: %v", exact, mode, err)
+			}
+			byPath := make(map[string][]Hit)
+			for _, h := range resp.Hits {
+				byPath[h.Path] = append(byPath[h.Path], h)
+			}
+			if len(byPath["disjoint_six.go"]) != 1 || byPath["disjoint_six.go"][0].MoreChunksInFile != wantMoreAtCap1 {
+				t.Fatalf("exact=%v mode=%s: disjoint_six.go expected 1 hit with MoreChunksInFile=%d (alpha=%d beta=%d union=%d), got %+v",
+					exact, mode, wantMoreAtCap1, alphaChunks, betaChunks, unionChunks, byPath["disjoint_six.go"])
+			}
+			if len(byPath["same_chunk_two_lines.go"]) != 1 || byPath["same_chunk_two_lines.go"][0].MoreChunksInFile != 0 {
+				t.Fatalf("exact=%v mode=%s: same_chunk_two_lines.go expected 1 hit with MoreChunksInFile=0, got %+v", exact, mode, byPath["same_chunk_two_lines.go"])
+			}
+			sameJSON, err := json.Marshal(byPath["same_chunk_two_lines.go"][0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(sameJSON), "more_chunks_in_file") {
+				t.Fatalf("exact=%v mode=%s: expected same_chunk_two_lines.go JSON to omit more_chunks_in_file, got %s", exact, mode, sameJSON)
+			}
+		}
+
+		// MaxPerParent=2 -> 2 distinct chunks returned for disjoint_six.go, unionChunks-2 omitted.
+		resp2, err := eng.PhraseSearch(ctx, PhraseOptions{
+			Phrases:      []string{"PHRASE_ALPHA_930", "PHRASE_BETA_930"},
+			ExactLiteral: exact,
+			MaxPerParent: 2,
+			TopK:         20,
+			ResponseMode: ResponseModeCompact,
+		})
+		if err != nil {
+			t.Fatalf("batch PhraseSearch(exact=%v, maxPerParent=2) failed: %v", exact, err)
+		}
+		disjHits := 0
+		for _, h := range resp2.Hits {
+			if h.Path == "disjoint_six.go" {
+				disjHits++
+				if h.MoreChunksInFile != wantMoreAtCap2 {
+					t.Fatalf("exact=%v maxPerParent=2: expected disjoint_six.go MoreChunksInFile=%d, got %+v", exact, wantMoreAtCap2, h)
+				}
+			}
+			if h.Path == "same_chunk_two_lines.go" && h.MoreChunksInFile != 0 {
+				t.Fatalf("exact=%v maxPerParent=2: expected same_chunk_two_lines.go MoreChunksInFile=0, got %+v", exact, h)
+			}
+		}
+		if disjHits != 2 {
+			t.Fatalf("exact=%v maxPerParent=2: expected 2 disjoint_six.go hits, got %d", exact, disjHits)
+		}
+
+		// Explain=true batch (SearchText fast path).
+		expResp, err := eng.PhraseSearch(ctx, PhraseOptions{
+			Phrases:      []string{"PHRASE_ALPHA_930", "PHRASE_BETA_930"},
+			ExactLiteral: exact,
+			MaxPerParent: 1,
+			TopK:         20,
+			Explain:      true,
+		})
+		if err != nil {
+			t.Fatalf("batch PhraseSearch(exact=%v, explain=true) failed: %v", exact, err)
+		}
+		expByPath := make(map[string]Hit)
+		for _, h := range expResp.Hits {
+			expByPath[h.Path] = h
+		}
+		if expByPath["disjoint_six.go"].MoreChunksInFile != wantMoreAtCap1 {
+			t.Fatalf("exact=%v explain=true: expected disjoint_six.go MoreChunksInFile=%d, got %+v", exact, wantMoreAtCap1, expByPath["disjoint_six.go"])
+		}
+		if expByPath["same_chunk_two_lines.go"].MoreChunksInFile != 0 {
+			t.Fatalf("exact=%v explain=true: expected same_chunk_two_lines.go MoreChunksInFile=0, got %+v", exact, expByPath["same_chunk_two_lines.go"])
+		}
+	}
 }

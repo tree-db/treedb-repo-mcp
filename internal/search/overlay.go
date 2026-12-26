@@ -2915,22 +2915,24 @@ func (e *Engine) searchOverlayPhrase(
 	df decodeFormat,
 	spec store.TextAnalyzerSpec,
 	maxPerParent int,
-) ([]Hit, int) {
+	trackMatchedChunks bool,
+) ([]Hit, int, map[string]map[string]struct{}) {
 	if ov == nil || len(ov.Files) == 0 {
-		return nil, 0
+		return nil, 0, nil
 	}
 	ovDF := df
 	ovDF.enclosing = ov.enclosingSpan
 	phrase := strings.TrimSpace(opts.Phrase)
 	qToks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, phrase)
 	if err != nil || len(qToks) == 0 {
-		return nil, 0
+		return nil, 0, nil
 	}
 	topDirFilter := normalizeTopDirFilter(opts.TopDir)
 	extFilter := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opts.Ext), "."))
 
 	var out []Hit
 	omittedCap := 0
+	var matchedByParent map[string]map[string]struct{}
 	for _, f := range ov.Files {
 		if f == nil || f.Status != "indexed" || len(f.Chunks) == 0 {
 			continue
@@ -2969,10 +2971,23 @@ func (e *Engine) searchOverlayPhrase(
 			if !matched {
 				continue
 			}
+			if trackMatchedChunks {
+				if matchedByParent == nil {
+					matchedByParent = make(map[string]map[string]struct{})
+				}
+				parentID := store.EncodeParentID(f.Path)
+				set := matchedByParent[parentID]
+				if set == nil {
+					set = make(map[string]struct{})
+					matchedByParent[parentID] = set
+				}
+				set[ch.ID] = struct{}{}
+			}
 			snip, matchedTerms := extractSnippet(ch.Body, phrase, spec.Analyzer, spec.Options)
 			ord := ch.ChunkOrdinal
 			h := Hit{
 				ID:                ch.ID,
+				chunkKey:          ch.ID,
 				Source:            "repo",
 				Score:             10.0 + float64(len(qToks)),
 				ScoreKind:         "overlay_phrase",
@@ -3030,7 +3045,7 @@ func (e *Engine) searchOverlayPhrase(
 		}
 		out = append(out, fileHits...)
 	}
-	return out, omittedCap
+	return out, omittedCap, matchedByParent
 }
 
 func truncateUTF8Runes(s string, maxRunes int) string {
