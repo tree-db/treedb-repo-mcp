@@ -177,8 +177,8 @@ HANDLERS = {"default": dispatch_email}
 	if !hasEdge("VizioCoordinator.create", "_from_defaults", "VizioCoordinator._from_defaults", "calls") {
 		t.Fatalf("missing resolved cls._from_defaults edge; got %+v", edges)
 	}
-	if !hasEdge("VizioCoordinator._async_update_data", "_async_update_data", "BaseCoordinator._async_update_data", "calls") {
-		t.Fatalf("missing resolved super()._async_update_data -> BaseCoordinator._async_update_data edge; got %+v", edges)
+	if !hasEdge("VizioCoordinator._async_update_data", "_async_update_data", "products.warehouse.vizio.hooks.BaseCoordinator._async_update_data", "calls") {
+		t.Fatalf("missing resolved super()._async_update_data -> products.warehouse.vizio.hooks.BaseCoordinator._async_update_data edge; got %+v", edges)
 	}
 
 	// 6. Aliased function & module calls resolved to canonical targets

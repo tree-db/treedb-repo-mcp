@@ -601,11 +601,23 @@ func walkPythonSymbols(
 				}
 			}
 
+		case "assignment":
+			if scope != "" {
+				continue
+			}
+			extractPythonAssignmentNode(target, lang, src, out, definedNames)
+
 		case "expression_statement":
 			if scope != "" {
 				continue
 			}
-			extractPythonTopLevelAssignment(target, lang, src, out, definedNames)
+			for j := 0; j < target.ChildCount(); j++ {
+				ec := target.Child(j)
+				if ec != nil && ec.IsNamed() && ec.Type(lang) == "assignment" {
+					extractPythonAssignmentNode(ec, lang, src, out, definedNames)
+					break
+				}
+			}
 		}
 	}
 }
@@ -634,17 +646,13 @@ func extractPythonTypeAliasName(n *gotreesitter.Node, lang *gotreesitter.Languag
 	return ""
 }
 
-func extractPythonTopLevelAssignment(
-	exprStmt *gotreesitter.Node,
+func extractPythonAssignmentNode(
+	assign *gotreesitter.Node,
 	lang *gotreesitter.Language,
 	src []byte,
 	out *[]Symbol,
 	definedNames map[string]string,
 ) {
-	if exprStmt.ChildCount() == 0 {
-		return
-	}
-	assign := exprStmt.Child(0)
 	if assign == nil || assign.Type(lang) != "assignment" {
 		return
 	}

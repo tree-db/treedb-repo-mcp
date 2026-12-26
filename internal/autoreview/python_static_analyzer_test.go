@@ -151,7 +151,13 @@ func TestPythonStaticAnalyzer_MissingRuffSkipsGracefullyAndManagerRegistersIt(t 
 	}
 
 	// Confirm NewManager registers both go-static and python-static when StaticAnalysisEnabled=true.
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
 	mgr, err := NewManager(ManagerConfig{
+		Store: st,
 		Config: config.AutoReviewConfig{
 			Enabled:               true,
 			Mode:                  config.AutoReviewModeDryRun,
