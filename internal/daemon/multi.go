@@ -521,6 +521,7 @@ type MultiDaemon struct {
 	bgCtx       context.Context
 	fleetSched  *fleetScheduler
 	maintainSem chan struct{}
+	warmupSem   chan struct{}
 
 	backfillMu           sync.Mutex
 	backfillCh           chan string
@@ -806,6 +807,7 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 		registryPath:   strings.TrimSpace(registryPath),
 		regConfig:      reg,
 		maintainSem:    make(chan struct{}, reg.EffectiveMaxConcurrentMaintenance()),
+		warmupSem:      make(chan struct{}, defaultInitialSyncConcurrency),
 		backfillCh:     make(chan string, 128),
 		backfillQueued: make(map[string]bool),
 	}
@@ -1091,6 +1093,7 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 	d.SetShouldWarmupVectorFn(func() bool {
 		return !m.isMountedRepoQueryIdle(mr, m.now())
 	})
+	d.SetVectorWarmupSem(m.warmupSem)
 	if !st.HasEmbedder() {
 		mr.EmbedStatus.SetState("disabled", "")
 	} else if st.NeedsEmbeddingBackfill() {
@@ -1600,13 +1603,17 @@ func (m *MultiDaemon) StartInitialSync(ctx context.Context) func() {
 	}
 
 	var wg sync.WaitGroup
+	initialWaveDispatched := make(chan struct{})
 	// Dispatch in priority order from a single coordinator goroutine so worker
 	// slots are granted strictly in pinned -> most-recently-queried -> name
 	// order, while any canceled repoCtx (e.g. RemoveRepo) skips queued slots
-	// without blocking behind busy workers.
+	// without blocking behind busy workers. Retrying failed repos wait for
+	// initialWaveDispatched so untried repositories always receive their first
+	// startup attempt ahead of retries.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer close(initialWaveDispatched)
 		for _, job := range jobs {
 			if job.ctx.Err() != nil {
 				job.cancel()
@@ -1629,7 +1636,43 @@ func (m *MultiDaemon) StartInitialSync(ctx context.Context) func() {
 			wg.Add(1)
 			go func(j syncJob) {
 				defer wg.Done()
-				defer func() { <-sem }()
+				holdingSlot := true
+				acquireSlot := func(waitCtx context.Context) bool {
+					if holdingSlot {
+						return true
+					}
+					select {
+					case <-initialWaveDispatched:
+					case <-waitCtx.Done():
+						return false
+					case <-j.ctx.Done():
+						return false
+					case <-ctx.Done():
+						return false
+					}
+					select {
+					case sem <- struct{}{}:
+						if waitCtx.Err() != nil || j.ctx.Err() != nil {
+							<-sem
+							return false
+						}
+						holdingSlot = true
+						return true
+					case <-waitCtx.Done():
+						return false
+					case <-j.ctx.Done():
+						return false
+					case <-ctx.Done():
+						return false
+					}
+				}
+				releaseSlot := func() {
+					if holdingSlot {
+						holdingSlot = false
+						<-sem
+					}
+				}
+				defer releaseSlot()
 
 				var warmupDone <-chan struct{}
 				defer func() {
@@ -1662,7 +1705,7 @@ func (m *MultiDaemon) StartInitialSync(ctx context.Context) func() {
 						m.enqueueBackfill(mr.Name)
 					}
 				} else {
-					warmupDone = mr.Daemon.runInitialSync(j.ctx)
+					warmupDone = mr.Daemon.runInitialSyncWithSlot(j.ctx, acquireSlot, releaseSlot)
 				}
 				if j.ctx.Err() == nil {
 					m.purgeMountedRepoReadCachesIfIdle(mr, m.now())

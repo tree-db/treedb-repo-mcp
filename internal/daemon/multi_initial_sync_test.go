@@ -400,3 +400,100 @@ func TestDaemonTriggerSync_DebtDrivenMaintainSkipsCompactedRewrite(t *testing.T)
 		t.Fatalf("observed Maintain force args = %v, want [false false]", observedForces)
 	}
 }
+
+func TestMultiDaemonStartInitialSync_ReleasesWorkerSlotsDuringRetryBackoff(t *testing.T) {
+	tmp := t.TempDir()
+	var named []config.NamedRepoConfig
+	for i := 0; i < 6; i++ {
+		name := fmt.Sprintf("acme/repo-%d", i)
+		repoDir := filepath.Join(tmp, "repos", fmt.Sprintf("repo-%d", i))
+		m3InitGitRepo(t, repoDir)
+		src := fmt.Sprintf("package p%d\n\nfunc R%d() int { return %d }\n", i, i, i)
+		if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte(src), 0o644); err != nil {
+			t.Fatalf("WriteFile(%s): %v", name, err)
+		}
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatalf("DefaultConfig(%s): %v", name, err)
+		}
+		cfg.DataDir = filepath.Join(tmp, "data", fmt.Sprintf("repo-%d", i))
+		cfg.DisableGitHub = true
+		cfg.DisableWatch = true
+		cfg.GitPollInterval = 0
+		cfg.MaintainInterval = 0
+		// Noticeable retry backoff on failing repos: queued healthy repos MUST NOT
+		// wait for this 1.5s retry sleep before acquiring freed worker slots.
+		cfg.WatchDebounce = 1500 * time.Millisecond
+		pinned := i < 4 // first 4 pinned repos will fail initially
+		named = append(named, config.NamedRepoConfig{
+			Name:   name,
+			Pinned: pinned,
+			Config: cfg,
+		})
+	}
+
+	reg := config.RegistryConfig{
+		ControlDBDir:         filepath.Join(tmp, "control-db"),
+		DisableTracesDB:      true,
+		AllowRepoAdmin:       true,
+		LexicalFirstBackfill: new(false),
+	}
+	sockPath := config.DefaultSocketPath(tmp, "w17-retry.sock", "w17-retry")
+	md, err := NewMultiWithRegistry("", reg, named, sockPath, "", Options{
+		Logf:                     func(string, ...any) {},
+		DisablePollStartupJitter: true,
+	})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+
+	healthyDone := make(chan string, 2)
+	var failPinned atomic.Bool
+	failPinned.Store(true)
+
+	start := time.Now()
+	for _, mr := range md.Repos() {
+		repoName := mr.Name
+		isPinned := mr.IsPinned()
+		mr.Daemon.syncRepoFn = func(ctx context.Context, st *store.Store, opts ingest.RepoSyncOptions) (ingest.RepoSyncStats, error) {
+			if isPinned && failPinned.Load() {
+				return ingest.RepoSyncStats{}, fmt.Errorf("simulated transient startup failure")
+			}
+			stats, err := ingest.SyncRepo(ctx, st, opts)
+			if err == nil && !isPinned {
+				healthyDone <- repoName
+			}
+			return stats, err
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	waitInit := md.StartInitialSync(ctx)
+
+	// Even though all 4 initial worker slots start on pinned repos that fail and
+	// enter a 1.5s retry backoff, both queued healthy unpinned repos MUST run and
+	// finish well before the 1.5s retry timer fires.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-healthyDone:
+		case <-time.After(1200 * time.Millisecond):
+			t.Fatalf("queued healthy repo %d starved behind failing repos' 1.5s retry backoff (elapsed=%s)", i, time.Since(start))
+		}
+	}
+
+	// Clear the transient failure and verify the 4 retrying pinned repos re-acquire
+	// slots after their backoff and complete StartInitialSync cleanly.
+	failPinned.Store(false)
+	initDone := make(chan struct{})
+	go func() {
+		waitInit()
+		close(initDone)
+	}()
+	select {
+	case <-initDone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("retrying pinned repos did not re-acquire slots and complete StartInitialSync")
+	}
+}

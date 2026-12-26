@@ -261,6 +261,7 @@ type Daemon struct {
 	ghPollIntervalFn         func() time.Duration
 	postBackgroundWorkFn     func(context.Context)
 	shouldWarmupVectorFn     func() bool
+	vectorWarmupSem          chan struct{}
 	disablePollStartupJitter bool
 
 	// Next attempt at PDFs that could not be read completely, see doc_retry.go.
@@ -451,6 +452,17 @@ func (d *Daemon) SetShouldWarmupVectorFn(fn func() bool) {
 	}
 	d.stateMu.Lock()
 	d.shouldWarmupVectorFn = fn
+	d.stateMu.Unlock()
+}
+
+// SetVectorWarmupSem bounds concurrent background startup/backfill vector-index
+// warmups across a MultiDaemon fleet while keeping initial sync slots unblocked.
+func (d *Daemon) SetVectorWarmupSem(sem chan struct{}) {
+	if d == nil {
+		return
+	}
+	d.stateMu.Lock()
+	d.vectorWarmupSem = sem
 	d.stateMu.Unlock()
 }
 
@@ -896,21 +908,33 @@ func (d *Daemon) startVectorWarmup(parentCtx context.Context) <-chan struct{} {
 		return closedCh
 	}
 
+	d.stateMu.Lock()
+	warmSem := d.vectorWarmupSem
+	d.stateMu.Unlock()
+
 	warmCtx, cancel := context.WithCancel(parentCtx)
 	done := make(chan struct{})
 	d.warmupCancel = cancel
 	d.warmupWG.Add(1)
-	go func(s *store.Store, c context.Context, stop context.CancelFunc, finished chan struct{}) {
+	go func(s *store.Store, c context.Context, stop context.CancelFunc, finished chan struct{}, sem chan struct{}) {
 		defer func() {
 			stop()
 			close(finished)
 			d.warmupWG.Done()
 		}()
+		if sem != nil {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-c.Done():
+				return
+			}
+		}
 		_ = d.runVectorWarmup(c, s)
 		if c.Err() == nil {
 			d.runPostBackgroundWork(c)
 		}
-	}(st, warmCtx, cancel, done)
+	}(st, warmCtx, cancel, done, warmSem)
 	return done
 }
 
@@ -2548,7 +2572,15 @@ func (d *Daemon) StartInitialSync(ctx context.Context) func() {
 	return wg.Wait
 }
 
-func (d *Daemon) runInitialSync(ctx context.Context) (warmupDone <-chan struct{}) {
+func (d *Daemon) runInitialSync(ctx context.Context) <-chan struct{} {
+	return d.runInitialSyncWithSlot(ctx, nil, nil)
+}
+
+func (d *Daemon) runInitialSyncWithSlot(
+	ctx context.Context,
+	acquireSlot func(context.Context) bool,
+	releaseSlot func(),
+) (warmupDone <-chan struct{}) {
 	closedCh := make(chan struct{})
 	close(closedCh)
 	warmupDone = closedCh
@@ -2591,6 +2623,9 @@ func (d *Daemon) runInitialSync(ctx context.Context) (warmupDone <-chan struct{}
 	}
 	retryAttempt := 0
 	for ctx.Err() == nil && (needRepo || needGitHub || needMaintain) {
+		if acquireSlot != nil && !acquireSlot(ctx) {
+			return warmupDone
+		}
 		// Only run maintenance on the same pass if repo/github aren't failing first.
 		// Local startup indexing is intentionally decoupled from remote git polling
 		// (runGitPoller handles asynchronous remote catch-up) so offline/slow remotes
@@ -2630,6 +2665,9 @@ func (d *Daemon) runInitialSync(ctx context.Context) (warmupDone <-chan struct{}
 		}
 		retryAttempt++
 		d.logf("[daemon] startup sync error: %v (retrying in %s)", err, delay)
+		if releaseSlot != nil {
+			releaseSlot()
+		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
