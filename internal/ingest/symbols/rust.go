@@ -14,13 +14,9 @@ type rustImportAlias struct {
 	isModule  bool   // true when imported item is a module or `self`
 }
 
-type rustImplSpan struct {
+type rustAttrTargetKey struct {
+	qual      string
 	startLine int
-	endLine   int
-	typeName  string // bare implementing type name e.g. Engine
-	typeQual  string // scoped implementing type e.g. storage::Engine
-	traitName string // bare trait name if `impl Trait for Type`
-	traitQual string // full trait path as written
 }
 
 type rustCallerSpan struct {
@@ -55,14 +51,13 @@ func extractRustWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 	}
 
 	var syms []Symbol
-	var impls []rustImplSpan
 	definedNames := make(map[string]string, 32)
 	typeCallerByQual := make(map[string]int, 16)
-	attrTargetStartByAttrLine := make(map[int]string, 32) // attribute_item start line -> annotated symbol qual
+	attrTargetByAttrLine := make(map[int]rustAttrTargetKey, 32) // attribute_item start line -> (qual, symStartLine)
 
 	walkRustSymbols(
 		root, lang, src, "", false, false,
-		&syms, &impls, definedNames, attrTargetStartByAttrLine,
+		&syms, definedNames, attrTargetByAttrLine,
 	)
 
 	var edges []Edge
@@ -71,6 +66,7 @@ func extractRustWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 
 	// Build enclosing caller spans (functions, methods, structs, enums, traits).
 	callers := make([]rustCallerSpan, 0, len(syms))
+	callerByKey := make(map[rustAttrTargetKey]int, len(syms))
 	callerByQual := make(map[string]int, len(syms))
 	for _, s := range syms {
 		if !s.IsDef {
@@ -93,6 +89,7 @@ func extractRustWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 				endLine:   s.EndLine,
 				implType:  implType,
 			})
+			callerByKey[rustAttrTargetKey{qual: s.QualifiedName, startLine: s.StartLine}] = idx
 			if _, exists := callerByQual[s.QualifiedName]; !exists {
 				callerByQual[s.QualifiedName] = idx
 			}
@@ -184,53 +181,46 @@ func extractRustWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 			}
 			return rawName, rawQual
 		}
-		// Method call via `.`: `self.validate()` or `obj.method()`
+		// Method call via `.`: resolve only direct `self.method()`; leave delegated
+		// field chains like `self.wal.flush()` untouched so attachCalleeDefs does
+		// not see a false `Store::wal.flush` receiver.
 		if dot := strings.IndexByte(rawQual, '.'); dot > 0 && !strings.Contains(rawQual[:dot], "::") {
 			rootObj := rawQual[:dot]
 			rest := rawQual[dot+1:]
-			if rootObj == "self" && caller.implType != "" {
+			if rootObj == "self" && caller.implType != "" && !strings.Contains(rest, ".") {
 				return rawName, caller.implType + "::" + rest
 			}
 			return rawName, rawQual
 		}
-		// Scoped path via `::`: `Self::new()`, `Alias::open()`, `mod_alias::run()`
+		// Scoped path via `::`: `Self::new()`, `Alias::open()`, `crate::db::Engine::open()`
 		if sep := strings.Index(rawQual, "::"); sep > 0 {
 			head := rawQual[:sep]
 			rest := rawQual[sep+2:]
-			if head == "Self" && caller.implType != "" {
+			if head == "Self" && caller.implType != "" && !strings.Contains(rest, "::") {
 				return rawName, caller.implType + "::" + rest
 			}
+			resolvedQual := rawQual
 			if al, ok := aliases[head]; ok {
 				if al.isModule && al.qualified != "" {
-					return rawName, al.qualified + "::" + rest
-				}
-				// Receiver-compatible associated function/method (`OrigType::method`).
-				if al.origName != "" {
+					resolvedQual = al.qualified + "::" + rest
+				} else if al.origName != "" {
+					// Receiver-compatible associated function/method (`OrigType::method`).
 					return rawName, al.origName + "::" + rest
 				}
 			}
+			// Keep module-qualified associated calls (`crate::db::Engine::open` or
+			// `storage::Engine::open`) receiver-compatible (`Engine::open`) with
+			// Symbol.QualifiedName so attachCalleeDefs and code_graph match cleanly.
+			if compact := rustCompactTypeMethodQual(resolvedQual); compact != "" {
+				return rawName, compact
+			}
+			return rawName, resolvedQual
 		}
 		return rawName, rawQual
 	}
 
-	// Emit `impl Trait for Type` edges so trait modifications surface all implementors.
-	for _, imp := range impls {
-		if imp.traitName == "" {
-			continue
-		}
-		var override *rustCallerSpan
-		if idx, ok := typeCallerByQual[imp.typeQual]; ok {
-			override = &callers[idx]
-		} else if idx, ok := typeCallerByQual[imp.typeName]; ok {
-			override = &callers[idx]
-		}
-		tName, tQual := resolveRustCallee(imp.traitName, imp.traitQual, rustCallerSpan{}, moduleAliases)
-		snippet := "impl " + imp.traitQual + " for " + imp.typeName
-		emitCallEdge(tName, tQual, imp.startLine, snippet, override, moduleAliases)
-	}
-
-	var walkCalls func(n *gotreesitter.Node, override *rustCallerSpan, aliases map[string]rustImportAlias)
-	walkCalls = func(n *gotreesitter.Node, override *rustCallerSpan, aliases map[string]rustImportAlias) {
+	var walkCalls func(n *gotreesitter.Node, scope string, override *rustCallerSpan, aliases map[string]rustImportAlias)
+	walkCalls = func(n *gotreesitter.Node, scope string, override *rustCallerSpan, aliases map[string]rustImportAlias) {
 		if n == nil || len(edges) >= maxEdgesPerFile {
 			return
 		}
@@ -238,6 +228,58 @@ func extractRustWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 		switch typ {
 		case "use_declaration":
 			// Handled at block/module scope; skip descending into use trees.
+			return
+
+		case "impl_item":
+			// Emit `impl Trait for Type` edge using the active lexical aliases so
+			// inline `mod` `use` aliases are respected cleanly.
+			traitNode := n.ChildByFieldName("trait", lang)
+			if traitNode != nil {
+				traitName, traitQual := rustTraitTarget(traitNode, lang, src)
+				if traitName != "" {
+					typeNode := n.ChildByFieldName("type", lang)
+					base := rustBaseTypeName(typeNode, lang, src)
+					typeQual := base
+					if scope != "" && base != "" {
+						typeQual = scope + "::" + base
+					}
+					var implOverride *rustCallerSpan
+					if idx, ok := typeCallerByQual[typeQual]; ok {
+						implOverride = &callers[idx]
+					} else if idx, ok := typeCallerByQual[base]; ok {
+						implOverride = &callers[idx]
+					}
+					sLine, _ := nodeLineRange(n)
+					tName, tQual := resolveRustCallee(traitName, traitQual, rustCallerSpan{}, aliases)
+					emitCallEdge(tName, tQual, sLine, "impl "+traitQual+" for "+base, implOverride, aliases)
+				}
+			}
+
+		case "mod_item":
+			body := n.ChildByFieldName("body", lang)
+			if body == nil {
+				return
+			}
+			modScope := scope
+			if nameNode := n.ChildByFieldName("name", lang); nameNode != nil {
+				if mn := strings.TrimSpace(nameNode.Text(src)); mn != "" {
+					if modScope != "" {
+						modScope = modScope + "::" + mn
+					} else {
+						modScope = mn
+					}
+				}
+			}
+			// In Rust, inline `mod inner { ... }` bodies do NOT inherit outer `use`
+			// imports; start with a fresh empty alias map for the inline module.
+			modAliases := make(map[string]rustImportAlias, 8)
+			collectRustScopeUsesAndMods(body, lang, src, filePath, fileBase, modAliases, true, &edges)
+			for i := 0; i < body.ChildCount(); i++ {
+				ch := body.Child(i)
+				if ch != nil && ch.IsNamed() {
+					walkCalls(ch, modScope, nil, modAliases)
+				}
+			}
 			return
 
 		case "call_expression":
@@ -275,8 +317,12 @@ func extractRustWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 			line, _ := nodeLineRange(n)
 			attrOverride := override
 			if attrOverride == nil {
-				if targetQual, ok := attrTargetStartByAttrLine[line]; ok {
-					if idx, ok := callerByQual[targetQual]; ok {
+				if key, ok := attrTargetByAttrLine[line]; ok {
+					if idx, ok := callerByKey[key]; ok {
+						attrOverride = &callers[idx]
+					} else if idx, ok := typeCallerByQual[key.qual]; ok {
+						attrOverride = &callers[idx]
+					} else if idx, ok := callerByQual[key.qual]; ok {
 						attrOverride = &callers[idx]
 					}
 				}
@@ -290,7 +336,8 @@ func extractRustWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 			return
 		}
 
-		// Lexical scope isolation for function/block/inline-mod `use` declarations.
+		// Lexical scope isolation for block/impl/trait-local `use` declarations
+		// (inline `mod_item` bodies are isolated above with a fresh alias map).
 		childAliases := aliases
 		if typ == "block" || typ == "declaration_list" {
 			childAliases = rustBindLocalUsesInScope(n, lang, src, filePath, fileBase, aliases, &edges)
@@ -301,12 +348,25 @@ func extractRustWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 			if ch == nil || !ch.IsNamed() {
 				continue
 			}
-			walkCalls(ch, override, childAliases)
+			walkCalls(ch, scope, override, childAliases)
 		}
 	}
 
-	walkCalls(root, nil, moduleAliases)
+	walkCalls(root, "", nil, moduleAliases)
 	return syms, edges, nil
+}
+
+func rustCompactTypeMethodQual(full string) string {
+	parts := strings.Split(full, "::")
+	if len(parts) < 3 {
+		return ""
+	}
+	typeSeg := parts[len(parts)-2]
+	methodSeg := parts[len(parts)-1]
+	if len(typeSeg) == 0 || typeSeg[0] < 'A' || typeSeg[0] > 'Z' || methodSeg == "" {
+		return ""
+	}
+	return typeSeg + "::" + methodSeg
 }
 
 func walkRustSymbols(
@@ -317,9 +377,8 @@ func walkRustSymbols(
 	inImplOrTrait bool,
 	inTraitImpl bool,
 	out *[]Symbol,
-	impls *[]rustImplSpan,
 	definedNames map[string]string,
-	attrTargetStartByAttrLine map[int]string,
+	attrTargetByAttrLine map[int]rustAttrTargetKey,
 ) {
 	if n == nil {
 		return
@@ -370,7 +429,7 @@ func walkRustSymbols(
 				}
 				for _, a := range attrs {
 					aLine, _ := nodeLineRange(a)
-					attrTargetStartByAttrLine[aLine] = qual
+					attrTargetByAttrLine[aLine] = rustAttrTargetKey{qual: qual, startLine: sLine}
 				}
 			}
 			headerSig := sliceBetween(src, ch.StartByte(), sigEnd)
@@ -417,7 +476,7 @@ func walkRustSymbols(
 				}
 				for _, a := range attrs {
 					aLine, _ := nodeLineRange(a)
-					attrTargetStartByAttrLine[aLine] = qual
+					attrTargetByAttrLine[aLine] = rustAttrTargetKey{qual: qual, startLine: sLine}
 				}
 			}
 			headerSig := sliceBetween(src, ch.StartByte(), ch.EndByte())
@@ -430,7 +489,7 @@ func walkRustSymbols(
 				EndLine:       eLine,
 				Sig:           formatRustAttributedSig(attrs, headerSig, src),
 				IsDef:         false,
-				IsExported:    true,
+				IsExported:    rustIsExported(ch, lang, src) || inTraitImpl,
 			})
 
 		case "struct_item", "enum_item", "trait_item", "type_item", "const_item", "static_item", "macro_definition":
@@ -464,7 +523,7 @@ func walkRustSymbols(
 				}
 				for _, a := range attrs {
 					aLine, _ := nodeLineRange(a)
-					attrTargetStartByAttrLine[aLine] = qual
+					attrTargetByAttrLine[aLine] = rustAttrTargetKey{qual: qual, startLine: sLine}
 				}
 			}
 			isExp := rustIsExported(ch, lang, src)
@@ -487,11 +546,12 @@ func walkRustSymbols(
 			}
 			if typ == "trait_item" {
 				if body := ch.ChildByFieldName("body", lang); body != nil {
-					walkRustSymbols(body, lang, src, qual, true, isExp, out, impls, definedNames, attrTargetStartByAttrLine)
+					walkRustSymbols(body, lang, src, qual, true, isExp, out, definedNames, attrTargetByAttrLine)
 				}
 			}
 
 		case "impl_item":
+			attrs := pendingAttrs
 			pendingAttrs = nil
 			typeNode := ch.ChildByFieldName("type", lang)
 			body := ch.ChildByFieldName("body", lang)
@@ -505,18 +565,15 @@ func walkRustSymbols(
 					implScope = base
 				}
 			}
-			sLine, eLine := nodeLineRange(ch)
-			traitName, traitQual := rustTraitTarget(traitNode, lang, src)
-			*impls = append(*impls, rustImplSpan{
-				startLine: sLine,
-				endLine:   eLine,
-				typeName:  base,
-				typeQual:  implScope,
-				traitName: traitName,
-				traitQual: traitQual,
-			})
+			if len(attrs) > 0 && implScope != "" {
+				for _, a := range attrs {
+					aLine, _ := nodeLineRange(a)
+					attrTargetByAttrLine[aLine] = rustAttrTargetKey{qual: implScope}
+				}
+			}
+			traitName, _ := rustTraitTarget(traitNode, lang, src)
 			if body != nil {
-				walkRustSymbols(body, lang, src, implScope, true, traitName != "", out, impls, definedNames, attrTargetStartByAttrLine)
+				walkRustSymbols(body, lang, src, implScope, true, traitName != "", out, definedNames, attrTargetByAttrLine)
 			}
 
 		case "mod_item":
@@ -535,7 +592,7 @@ func walkRustSymbols(
 					}
 				}
 			}
-			walkRustSymbols(body, lang, src, modScope, false, false, out, impls, definedNames, attrTargetStartByAttrLine)
+			walkRustSymbols(body, lang, src, modScope, false, false, out, definedNames, attrTargetByAttrLine)
 
 		default:
 			pendingAttrs = nil

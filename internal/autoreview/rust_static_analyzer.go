@@ -35,21 +35,25 @@ var rustToolAllowedEnvKeys = []string{
 	"LC_ALL",
 }
 
-// RustStaticAnalyzer implements an opt-in, strictly read-only StaticAnalyzer
+// RustStaticAnalyzer implements an opt-in, explicitly sandboxed StaticAnalyzer
 // for Rust Cargo repositories. It runs `cargo check --message-format=json
-// --offline` into a short-lived temporary CARGO_TARGET_DIR against detached
-// git worktrees at head_sha and (when diagnostics exist) base_sha, filtering
-// strictly to net-new compiler diagnostics in changed `.rs` files.
+// --offline --locked` into a short-lived temporary CARGO_TARGET_DIR against
+// detached git worktrees at head_sha and (when diagnostics exist) base_sha,
+// filtering strictly to net-new compiler diagnostics in changed `.rs` files.
 //
-// Hard guard: RustStaticAnalyzer NEVER executes `cargo test`, `cargo run`,
-// `cargo fix`, or any mutating subcommand, and never writes build artifacts
-// into the repository worktree.
+// Security note: because `cargo check` / `rustc` can execute build scripts,
+// proc-macros, or compile-time file reads (`include_str!`), RustStaticAnalyzer
+// is NOT auto-registered by NewManager on untrusted PRs. Register it explicitly
+// via ManagerConfig.StaticAnalyzers only inside an OS/container sandbox. By
+// default (AllowUntrustedCargo=false) it also refuses worktrees containing
+// `.cargo/config*`, `build.rs`, or `proc-macro` crates.
 type RustStaticAnalyzer struct {
-	Timeout    time.Duration
-	CargoBin   string
-	Subcommand string   // "check" (default) or "clippy"
-	Env        []string // optional override for tests; defaults to os.Environ()
-	Logf       func(string, ...any)
+	Timeout             time.Duration
+	CargoBin            string
+	Subcommand          string   // "check" (default) or "clippy"
+	AllowUntrustedCargo bool     // default false: refuse .cargo/config*, build.rs, proc-macro crates
+	Env                 []string // optional override for tests; defaults to os.Environ()
+	Logf                func(string, ...any)
 }
 
 func (a *RustStaticAnalyzer) Name() string {
@@ -137,7 +141,11 @@ func (a *RustStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeR
 	}
 	var baseNorm string
 	if strings.TrimSpace(req.BaseSHA) != "" {
-		if bn, bErr := normalizeCommitSHA("base_sha", req.BaseSHA); bErr == nil && bn != headNorm {
+		bn, bErr := normalizeCommitSHA("base_sha", req.BaseSHA)
+		if bErr != nil {
+			return skippedRustResult(start, bErr.Error()), nil
+		}
+		if bn != headNorm {
 			baseNorm = bn
 		}
 	}
@@ -156,6 +164,11 @@ func (a *RustStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeR
 	if len(filterExistingWorktreeFiles(headDir, []string{"Cargo.toml"})) == 0 {
 		return skippedRustResult(start, "Cargo.toml not found at repo root"), nil
 	}
+	if a == nil || !a.AllowUntrustedCargo {
+		if guardErr := checkCargoWorktreeSafe(headDir); guardErr != nil {
+			return skippedRustResult(start, guardErr.Error()), nil
+		}
+	}
 	headFiles := filterExistingWorktreeFiles(headDir, changedRsFiles)
 	if len(headFiles) == 0 {
 		return skippedRustResult(start, "no changed Rust files exist at head_sha"), nil
@@ -173,7 +186,12 @@ func (a *RustStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeR
 	defer os.RemoveAll(targetDir)
 
 	env := BuildSubprocessEnv("", a.baseEnv(), rustToolAllowedEnvKeys)
-	env = append(env, "CARGO_TARGET_DIR="+targetDir, "CARGO_TERM_COLOR=never")
+	env = append(env,
+		"CARGO_TARGET_DIR="+targetDir,
+		"CARGO_TERM_COLOR=never",
+		"CARGO_BUILD_RUSTC_WRAPPER=",
+		"CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=",
+	)
 
 	headDiags, headErr := runCargoCheckJSON(runCtx, cargoBin, sub, env, headDir, headFileSet)
 	if headErr != nil {
@@ -192,7 +210,15 @@ func (a *RustStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeR
 		defer baseCleanup()
 
 		if len(filterExistingWorktreeFiles(baseDir, []string{"Cargo.toml"})) > 0 {
-			renameOldToNew := collectPythonRenameMap(runCtx, repoDir, baseNorm, headNorm)
+			if a == nil || !a.AllowUntrustedCargo {
+				if guardErr := checkCargoWorktreeSafe(baseDir); guardErr != nil {
+					return skippedRustResult(start, fmt.Sprintf("base worktree blocked: %v", guardErr)), nil
+				}
+			}
+			renameOldToNew, renameErr := collectGitRenameMapStrict(runCtx, repoDir, baseNorm, headNorm)
+			if renameErr != nil {
+				return skippedRustResult(start, fmt.Sprintf("baseline rename lookup failed: %v", renameErr)), nil
+			}
 			baseAllowed := make(map[string]struct{}, len(changedRsFiles)*2)
 			for _, f := range changedRsFiles {
 				baseAllowed[f] = struct{}{}
@@ -209,7 +235,12 @@ func (a *RustStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeR
 			}
 			defer os.RemoveAll(baseTargetDir)
 			baseEnv := BuildSubprocessEnv("", a.baseEnv(), rustToolAllowedEnvKeys)
-			baseEnv = append(baseEnv, "CARGO_TARGET_DIR="+baseTargetDir, "CARGO_TERM_COLOR=never")
+			baseEnv = append(baseEnv,
+				"CARGO_TARGET_DIR="+baseTargetDir,
+				"CARGO_TERM_COLOR=never",
+				"CARGO_BUILD_RUSTC_WRAPPER=",
+				"CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=",
+			)
 
 			baseDiags, rErr := runCargoCheckJSON(runCtx, cargoBin, sub, baseEnv, baseDir, baseAllowed)
 			if rErr != nil {
@@ -269,6 +300,25 @@ func collectChangedRustFiles(changedFiles []string, diffHunks map[string][]DiffH
 	return out
 }
 
+func checkCargoWorktreeSafe(worktreeDir string) error {
+	// Refuse untrusted .cargo/config* files (which can set rustc-wrapper or linker)
+	// and top-level build.rs build scripts.
+	for _, forbidden := range []string{".cargo/config", ".cargo/config.toml", "build.rs"} {
+		if fileExists(worktreeDir + "/" + forbidden) {
+			return fmt.Errorf("skipped untrusted cargo worktree containing %s", forbidden)
+		}
+	}
+	cargoToml, err := os.ReadFile(worktreeDir + "/Cargo.toml")
+	if err != nil {
+		return fmt.Errorf("read Cargo.toml: %w", err)
+	}
+	lowToml := strings.ToLower(string(cargoToml))
+	if strings.Contains(lowToml, "proc-macro") {
+		return fmt.Errorf("skipped untrusted cargo worktree declaring proc-macro")
+	}
+	return nil
+}
+
 func runCargoCheckJSON(
 	ctx context.Context,
 	cargoBin, subcommand string,
@@ -279,7 +329,7 @@ func runCargoCheckJSON(
 	if err := validateCargoSubcommand(subcommand); err != nil {
 		return nil, err
 	}
-	args := []string{subcommand, "--message-format=json", "--offline", "--quiet"}
+	args := []string{subcommand, "--message-format=json", "--offline", "--locked", "--quiet"}
 	cmd := exec.CommandContext(ctx, cargoBin, args...)
 	cmd.Dir = worktreeRoot
 	cmd.Env = env
@@ -294,16 +344,20 @@ func runCargoCheckJSON(
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	if stdout.truncated {
+		return nil, fmt.Errorf("cargo %s json output exceeded %d byte limit", subcommand, maxRustStaticOutBytes)
+	}
 
 	rawOut := []byte(stdout.String())
-	diags, sawCompilerJSON, parseErr := parseCargoJSONLines(rawOut, worktreeRoot, allowedFiles)
+	diags, sawCompilerErr, parseErr := parseCargoJSONLines(rawOut, worktreeRoot, allowedFiles)
 	if parseErr != nil {
 		return nil, parseErr
 	}
-	// Cargo exits non-zero when compiler errors exist (with valid JSON compiler-message
-	// lines on stdout). Only fail if cargo errored without emitting valid cargo JSON
-	// (e.g., offline crate missing, bad Cargo.toml, or binary crash).
-	if runErr != nil && !sawCompilerJSON {
+	// Cargo exits non-zero when compiler errors exist. Only treat a non-zero exit
+	// as a valid diagnostic run if we actually parsed a compiler-message error;
+	// partial compiler-artifact JSON followed by an offline/build failure must
+	// fail closed rather than returning 0 diagnostics.
+	if runErr != nil && !sawCompilerErr {
 		errMsg := strings.TrimSpace(stderr.String())
 		if errMsg != "" {
 			return nil, fmt.Errorf("%w: %s", runErr, errMsg)
@@ -319,7 +373,7 @@ func parseCargoJSONLines(data []byte, worktreeRoot string, allowedFiles map[stri
 	}
 	var diags []StaticDiagnostic
 	var scratch []byte
-	sawCargoJSON := false
+	sawCompilerErr := false
 
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -332,7 +386,6 @@ func parseCargoJSONLines(data []byte, worktreeRoot string, allowedFiles map[stri
 		if rErr != nil {
 			continue
 		}
-		sawCargoJSON = true
 		if reason != "compiler-message" {
 			continue
 		}
@@ -388,6 +441,9 @@ func parseCargoJSONLines(data []byte, worktreeRoot string, allowedFiles map[stri
 		})
 
 		lowLevel := strings.ToLower(strings.TrimSpace(level))
+		if lowLevel == "error" {
+			sawCompilerErr = true
+		}
 		if lowLevel != "error" && lowLevel != "warning" {
 			continue
 		}
@@ -434,9 +490,9 @@ func parseCargoJSONLines(data []byte, worktreeRoot string, allowedFiles map[stri
 		})
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, sawCargoJSON, err
+		return nil, sawCompilerErr, err
 	}
-	return diags, sawCargoJSON, nil
+	return diags, sawCompilerErr, nil
 }
 
 func classifyRustDiagnostic(code, level string) (severity, category string) {

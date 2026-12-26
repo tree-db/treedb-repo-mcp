@@ -154,3 +154,71 @@ pub fn scoped_b() {
 		t.Fatalf("EdgesVersionForLang(rust) = %q, want %q", got, rustEdgesVersion)
 	}
 }
+
+func TestExtractWithEdges_RustFieldDelegationModuleIsolationAndImplAttrs(t *testing.T) {
+	src := []byte(`use crate::outer::foo as shadowed_fn;
+use crate::db::storage;
+
+pub struct Service {
+    wal: Wal,
+}
+
+#[async_trait]
+impl Service {
+    pub fn commit(&self) {
+        self.wal.flush();
+        let _ = crate::db::Engine::open();
+        let _ = storage::Engine::open();
+    }
+}
+
+mod inner {
+    use crate::inner_traits::Runner as LocalRunner;
+
+    pub struct Worker;
+
+    impl LocalRunner for Worker {
+        fn run(&self) {
+            shadowed_fn();
+        }
+    }
+
+    fn shadowed_fn() {}
+}
+`)
+	_, edges, err := ExtractWithEdges("rust", "src/svc.rs", src)
+	if err != nil {
+		t.Fatalf("ExtractWithEdges(rust): %v", err)
+	}
+	hasCall := func(caller, callee, qual string) bool {
+		for _, e := range edges {
+			if e.Kind == "calls" && e.CallerQualifiedName == caller && e.CalleeName == callee && (qual == "" || e.CalleeQualifiedName == qual) {
+				return true
+			}
+		}
+		return false
+	}
+	// 1. Delegated field call self.wal.flush() must NOT be rewritten to Service::wal.flush.
+	if !hasCall("Service::commit", "flush", "self.wal.flush") {
+		t.Fatalf("expected delegated field call self.wal.flush untouched; edges=%+v", edges)
+	}
+	// 2. Module-qualified Engine::open() calls must normalize to receiver-compatible Engine::open.
+	if !hasCall("Service::commit", "open", "Engine::open") {
+		t.Fatalf("expected module-qualified Engine::open normalized to Engine::open; edges=%+v", edges)
+	}
+	// 3. #[async_trait] on impl Service attributes to Service, not file.
+	if !hasCall("Service", "async_trait", "async_trait") {
+		t.Fatalf("expected #[async_trait] on impl Service attributed to Service; edges=%+v", edges)
+	}
+	// 4. Inline mod must NOT inherit outer `use crate::outer::foo as shadowed_fn`,
+	//    and impl LocalRunner for Worker must resolve LocalRunner from inner's `use`.
+	if hasCall("inner::Worker::run", "foo", "") {
+		t.Fatalf("outer use alias leaked into inline mod inner; edges=%+v", edges)
+	}
+	if !hasCall("inner::Worker::run", "shadowed_fn", "shadowed_fn") {
+		t.Fatalf("expected inner::Worker::run -> shadowed_fn unaliased; edges=%+v", edges)
+	}
+	if !hasCall("inner::Worker", "Runner", "crate::inner_traits::Runner") {
+		t.Fatalf("expected inline mod impl trait edge inner::Worker -> Runner; edges=%+v", edges)
+	}
+}

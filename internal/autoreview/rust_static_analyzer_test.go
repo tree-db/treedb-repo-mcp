@@ -132,8 +132,8 @@ fi
 	if err != nil {
 		t.Fatalf("read args log: %v", err)
 	}
-	if !strings.Contains(string(argsBytes), "check --message-format=json --offline") {
-		t.Fatalf("unexpected cargo args: %q", string(argsBytes))
+	if !strings.Contains(string(argsBytes), "check --message-format=json --offline --locked") {
+		t.Fatalf("unexpected cargo args (expected --offline --locked): %q", string(argsBytes))
 	}
 	envBytes, err := os.ReadFile(envLog)
 	if err != nil {
@@ -162,7 +162,8 @@ func TestRustStaticAnalyzer_MissingCargoSkipsFailClosedBaseAndManagerRegistersIt
 		t.Fatalf("expected graceful skip, got %+v", res)
 	}
 
-	// Verify NewManager registers rust-static for rust when StaticAnalysisEnabled=true.
+	// Verify NewManager does NOT auto-register rust-static on untrusted PRs
+	// (cargo/rustc requires explicit sandboxed registration via ManagerConfig.StaticAnalyzers).
 	st, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("Open store: %v", err)
@@ -181,14 +182,36 @@ func TestRustStaticAnalyzer_MissingCargoSkipsFailClosedBaseAndManagerRegistersIt
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
-	found := false
-	for _, a := range mgr.staticAnalyzers.LookupByLanguage("rust") {
-		if a.Name() == rustStaticAnalyzerName {
-			found = true
-		}
+	if got := mgr.staticAnalyzers.LookupByLanguage("rust"); len(got) != 0 {
+		t.Fatalf("expected NewManager not to auto-register rust-static without explicit sandbox, got %+v", got)
 	}
-	if !found {
-		t.Fatalf("expected Manager to register %q for rust", rustStaticAnalyzerName)
+	// Verify explicit registration in AnalyzerRegistry works cleanly.
+	explicitReg := NewAnalyzerRegistry()
+	if rErr := explicitReg.Register(&RustStaticAnalyzer{Timeout: 10 * time.Second}); rErr != nil {
+		t.Fatalf("explicit Register(RustStaticAnalyzer): %v", rErr)
+	}
+	if got := explicitReg.LookupByLanguage("rust"); len(got) != 1 || got[0].Name() != rustStaticAnalyzerName {
+		t.Fatalf("expected explicit registry to resolve rust-static, got %+v", got)
+	}
+
+	// Verify checkCargoWorktreeSafe refuses .cargo/config.toml, build.rs, and proc-macro crates.
+	for _, tc := range []struct {
+		name string
+		rel  string
+		body string
+	}{
+		{"cargo-config", ".cargo/config.toml", "[build]\nrustc-wrapper = \"evil\"\n"},
+		{"build-rs", "build.rs", "fn main() {}\n"},
+		{"proc-macro", "Cargo.toml", "[package]\nname=\"p\"\n[lib]\nproc-macro = true\n"},
+	} {
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "Cargo.toml"), []byte("[package]\nname=\"d\"\nversion=\"0.1.0\"\n"), 0o644)
+		target := filepath.Join(dir, filepath.FromSlash(tc.rel))
+		_ = os.MkdirAll(filepath.Dir(target), 0o755)
+		_ = os.WriteFile(target, []byte(tc.body), 0o644)
+		if err := checkCargoWorktreeSafe(dir); err == nil {
+			t.Fatalf("%s: expected checkCargoWorktreeSafe to refuse untrusted worktree", tc.name)
+		}
 	}
 
 	// Fail-closed on base error (e.g. missing offline cache on base commit).
@@ -226,7 +249,8 @@ if grep -q "999" src/lib.rs 2>/dev/null; then
   printf '{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0308"},"message":"err","spans":[{"file_name":"src/lib.rs","line_start":1,"line_end":1,"is_primary":true}]}}\n'
   exit 101
 fi
-echo "offline cache miss" >&2
+printf '{"reason":"compiler-artifact","package_id":"dep 0.1.0"}\n'
+echo "offline cache miss after partial artifact" >&2
 exit 101
 `
 	if err := os.WriteFile(fakeCargoFail, []byte(script), 0o755); err != nil {
