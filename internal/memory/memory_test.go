@@ -1,12 +1,15 @@
 package memory_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -881,4 +884,756 @@ func BenchmarkRecall_UnreachableDriftAndHandoffs(b *testing.B) {
 			}
 		}
 	})
+}
+
+type driftBranchSpec struct {
+	name      string
+	fileCount int
+}
+
+type driftFixture struct {
+	repoDir     string
+	baseSHA     string
+	branchSHAs  map[string]string
+	branchFirst map[string]string
+}
+
+func makeDriftFixtureRepo(t *testing.T, repoDir string, branches []driftBranchSpec) driftFixture {
+	t.Helper()
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "init", "-b", "main")
+
+	var stream bytes.Buffer
+	stream.WriteString("blob\nmark :1\ndata 2\nx\n\n")
+	stream.WriteString("commit refs/heads/main\nmark :2\n")
+	stream.WriteString("author Test <test@example.com> 1700000000 +0000\n")
+	stream.WriteString("committer Test <test@example.com> 1700000000 +0000\n")
+	stream.WriteString("data 4\nbase\n")
+	stream.WriteString("M 100644 :1 anchor.go\n\n")
+
+	longSeg := strings.Repeat("segment_", 20)
+	firstPaths := make(map[string]string, len(branches))
+	for bi, br := range branches {
+		mark := 3 + bi
+		fmt.Fprintf(&stream, "commit refs/heads/%s\nmark :%d\n", br.name, mark)
+		fmt.Fprintf(&stream, "author Test <test@example.com> %d +0000\n", 1700000001+bi)
+		fmt.Fprintf(&stream, "committer Test <test@example.com> %d +0000\n", 1700000001+bi)
+		fmt.Fprintf(&stream, "data %d\n%s\n", len(br.name), br.name)
+		fmt.Fprintf(&stream, "from :2\n")
+		for i := 0; i < br.fileCount; i++ {
+			p := fmt.Sprintf("pkg/drift_cache_%s/%s/file_%04d.go", br.name, longSeg, i)
+			if i == 0 {
+				firstPaths[br.name] = p
+			}
+			fmt.Fprintf(&stream, "M 100644 :1 %s\n", p)
+		}
+		stream.WriteByte('\n')
+	}
+
+	cmd := exec.Command("git", "-C", repoDir, "fast-import", "--quiet")
+	cmd.Stdin = &stream
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git fast-import: %v\n%s", err, string(out))
+	}
+
+	fx := driftFixture{
+		repoDir:     repoDir,
+		baseSHA:     runGit(t, repoDir, "rev-parse", "refs/heads/main"),
+		branchSHAs:  make(map[string]string, len(branches)),
+		branchFirst: firstPaths,
+	}
+	for _, br := range branches {
+		fx.branchSHAs[br.name] = runGit(t, repoDir, "rev-parse", "refs/heads/"+br.name)
+	}
+	return fx
+}
+
+func installGitDiffTreeCounter(t *testing.T, tmp string) func() int {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("LookPath(git): %v", err)
+	}
+	binDir := filepath.Join(tmp, "git-counter-bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(tmp, "diff_tree_calls.log")
+	wrapper := fmt.Sprintf("#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"diff-tree\" ]; then\n    echo 1 >> %q\n    break\n  fi\ndone\nexec %q \"$@\"\n", logFile, realGit)
+	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() int {
+		b, err := os.ReadFile(logFile)
+		if err != nil {
+			return 0
+		}
+		n := 0
+		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+			if strings.TrimSpace(line) != "" {
+				n++
+			}
+		}
+		return n
+	}
+}
+
+func TestDriftCache_OversizedNotRetained(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	// 1350 files * ~215 bytes/file ~= 290 KiB > 256 KiB single-entry cap.
+	fx := makeDriftFixtureRepo(t, filepath.Join(tmp, "repo"), []driftBranchSpec{
+		{name: "big", fileCount: 1350},
+	})
+
+	cfg, err := config.DefaultConfig(fx.repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := memory.NewService(st)
+
+	targetPath := fx.branchFirst["big"]
+	if _, err := svc.Retain(ctx, memory.RetainInput{
+		Kind:            "fact",
+		Title:           "Oversized drift check",
+		Body:            "Linked to file in mega-diff",
+		LinkedPaths:     []string{targetPath, "anchor.go"},
+		LinkedCommitSHA: fx.baseSHA,
+		DedupeMode:      "off",
+	}); err != nil {
+		t.Fatalf("Retain: %v", err)
+	}
+
+	beforeGlobal := memory.GlobalDriftCacheStats()
+	countDiffTree := installGitDiffTreeCounter(t, tmp)
+
+	for call := 1; call <= 2; call++ {
+		res, err := svc.Recall(ctx, memory.RecallOptions{Ref: fx.branchSHAs["big"], TopK: 5})
+		if err != nil {
+			t.Fatalf("Recall %d: %v", call, err)
+		}
+		if len(res.Memories) != 1 || !res.Memories[0].StaleCodeWarning {
+			t.Fatalf("Recall %d expected StaleCodeWarning=true, got %+v", call, res.Memories)
+		}
+		if len(res.Memories[0].ChangedPaths) != 1 || res.Memories[0].ChangedPaths[0] != targetPath {
+			t.Fatalf("Recall %d ChangedPaths=%v, want [%s]", call, res.Memories[0].ChangedPaths, targetPath)
+		}
+		if got := countDiffTree(); got != call {
+			t.Fatalf("Recall %d: expected %d git diff-tree calls (oversized entry must not be cached), got %d", call, call, got)
+		}
+		rs := svc.DriftCacheStats(fx.repoDir)
+		if rs.Entries != 0 || rs.Bytes != 0 {
+			t.Fatalf("Recall %d: expected 0 retained bytes/entries for oversized diff, got %+v", call, rs)
+		}
+	}
+	afterGlobal := memory.GlobalDriftCacheStats()
+	if afterGlobal.OversizedSkips < beforeGlobal.OversizedSkips+2 {
+		t.Fatalf("expected OversizedSkips to increment by >=2 (before=%d after=%d)", beforeGlobal.OversizedSkips, afterGlobal.OversizedSkips)
+	}
+}
+
+func TestDriftCache_PerServiceByteCapAndLRUPromotion(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	// Each branch diff has 850 files * ~215 bytes ~= 183 KiB (< 256 KiB entry cap).
+	// Two entries ~= 366 KiB (< 512 KiB per-service cap); three entries ~= 549 KiB (> 512 KiB).
+	fx := makeDriftFixtureRepo(t, filepath.Join(tmp, "repo"), []driftBranchSpec{
+		{name: "b0", fileCount: 850},
+		{name: "b1", fileCount: 850},
+		{name: "b2", fileCount: 850},
+	})
+
+	cfg, err := config.DefaultConfig(fx.repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := memory.NewService(st)
+
+	if _, err := svc.Retain(ctx, memory.RetainInput{
+		Kind:            "fact",
+		Title:           "Per-service LRU test",
+		Body:            "Linked to files across three branches",
+		LinkedPaths:     []string{fx.branchFirst["b0"], fx.branchFirst["b1"], fx.branchFirst["b2"], "anchor.go"},
+		LinkedCommitSHA: fx.baseSHA,
+		DedupeMode:      "off",
+	}); err != nil {
+		t.Fatalf("Retain: %v", err)
+	}
+
+	countDiffTree := installGitDiffTreeCounter(t, tmp)
+
+	recallBranch := func(name string) {
+		t.Helper()
+		res, err := svc.Recall(ctx, memory.RecallOptions{Ref: fx.branchSHAs[name], TopK: 5})
+		if err != nil {
+			t.Fatalf("Recall %s: %v", name, err)
+		}
+		want := fx.branchFirst[name]
+		if len(res.Memories) != 1 || !res.Memories[0].StaleCodeWarning || len(res.Memories[0].ChangedPaths) != 1 || res.Memories[0].ChangedPaths[0] != want {
+			t.Fatalf("Recall %s unexpected view: %+v", name, res.Memories)
+		}
+	}
+
+	// 1. Insert b0 (miss #1) and b1 (miss #2); both fit in 512 KiB.
+	recallBranch("b0")
+	if got := countDiffTree(); got != 1 {
+		t.Fatalf("after b0: got %d diff-tree calls, want 1", got)
+	}
+	recallBranch("b1")
+	if got := countDiffTree(); got != 2 {
+		t.Fatalf("after b1: got %d diff-tree calls, want 2", got)
+	}
+
+	// 2. Hit b0 to promote b0 to MRU (making b1 the LRU victim).
+	recallBranch("b0")
+	if got := countDiffTree(); got != 2 {
+		t.Fatalf("after b0 hit: got %d diff-tree calls, want 2", got)
+	}
+
+	// 3. Insert b2 (miss #3): exceeds 512 KiB per-service cap -> must evict b1, keep b0 & b2.
+	recallBranch("b2")
+	if got := countDiffTree(); got != 3 {
+		t.Fatalf("after b2: got %d diff-tree calls, want 3", got)
+	}
+	rs := svc.DriftCacheStats(fx.repoDir)
+	if rs.Entries != 2 || rs.Bytes <= 0 || rs.Bytes > rs.MaxScopeBytes {
+		t.Fatalf("unexpected per-service stats after eviction: %+v", rs)
+	}
+
+	// 4. b0 must still be cached (hit), while b1 must have been evicted (miss #4).
+	recallBranch("b0")
+	if got := countDiffTree(); got != 3 {
+		t.Fatalf("expected promoted b0 to remain cached (want 3 calls), got %d", got)
+	}
+	recallBranch("b1")
+	if got := countDiffTree(); got != 4 {
+		t.Fatalf("expected LRU b1 to be evicted by 512 KiB cap (want 4 calls), got %d", got)
+	}
+
+	// 5. Close releases this service's cached entries cleanly without leaking global bytes.
+	beforeClose := memory.GlobalDriftCacheStats()
+	if err := svc.Close(); err != nil {
+		t.Fatalf("svc.Close: %v", err)
+	}
+	afterCloseRepo := svc.DriftCacheStats(fx.repoDir)
+	if afterCloseRepo.Entries != 0 || afterCloseRepo.Bytes != 0 {
+		t.Fatalf("expected 0 repo drift cache entries after Close, got %+v", afterCloseRepo)
+	}
+	afterCloseGlobal := memory.GlobalDriftCacheStats()
+	if afterCloseGlobal.Bytes > beforeClose.Bytes {
+		t.Fatalf("expected global bytes not to grow after Close (before=%d after=%d)", beforeClose.Bytes, afterCloseGlobal.Bytes)
+	}
+}
+
+func TestDriftPathSet_ContainsAndArenaParity(t *testing.T) {
+	// Empty cases
+	var zero memory.DriftPathSet
+	if zero.Len() != 0 || zero.Contains("a.go") || zero.Contains("") {
+		t.Fatalf("unexpected zero DriftPathSet: len=%d", zero.Len())
+	}
+	empty := memory.NewDriftPathSet([]string{})
+	if empty.Len() != 0 || empty.Contains("a.go") {
+		t.Fatalf("unexpected empty DriftPathSet: len=%d", empty.Len())
+	}
+
+	// Single file
+	single := memory.NewDriftPathSet([]string{"pkg/wal.go"})
+	if single.Len() != 1 || !single.Contains("pkg/wal.go") || single.Contains("pkg/wal.go2") || single.Contains("pkg/wal") {
+		t.Fatalf("unexpected single DriftPathSet behavior")
+	}
+
+	// Unsorted multi-file with duplicates; must not mutate input slice.
+	raw := []string{"z/last.go", "a/first.go", "m/mid.go", "a/first.go", "m/mid.go", "b/second.go"}
+	origOrder := append([]string(nil), raw...)
+	set := memory.NewDriftPathSet(raw)
+	for i := range raw {
+		if raw[i] != origOrder[i] {
+			t.Fatalf("NewDriftPathSet mutated caller slice: got %v, want %v", raw, origOrder)
+		}
+	}
+	if set.Len() != 4 {
+		t.Fatalf("set.Len() = %d, want 4", set.Len())
+	}
+	for _, want := range []string{"a/first.go", "b/second.go", "m/mid.go", "z/last.go"} {
+		if !set.Contains(want) {
+			t.Fatalf("expected set.Contains(%q) = true", want)
+		}
+	}
+	for _, missing := range []string{"", "a/first", "a/first.go/", "c/missing.go", "zz/after.go"} {
+		if set.Contains(missing) {
+			t.Fatalf("expected set.Contains(%q) = false", missing)
+		}
+	}
+}
+
+func TestDriftCache_StaleCodeParityAndSubdirFilter(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "monorepo")
+	subDir := filepath.Join(rootDir, "sub", "pkg")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, rootDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(rootDir, "outside.go"), []byte("package out\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"spec.pdf", "b.go", "c.go"} {
+		if err := os.WriteFile(filepath.Join(subDir, f), []byte("package pkg\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit(t, rootDir, "add", ".")
+	runGit(t, rootDir, "commit", "-m", "initial")
+	baseSHA := runGit(t, rootDir, "rev-parse", "HEAD")
+
+	// Empty diff commit
+	runGit(t, rootDir, "commit", "--allow-empty", "-m", "empty")
+	emptySHA := runGit(t, rootDir, "rev-parse", "HEAD")
+
+	// Single-file change outside subdir only
+	if err := os.WriteFile(filepath.Join(rootDir, "outside.go"), []byte("package out\n// changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, rootDir, "add", "outside.go")
+	runGit(t, rootDir, "commit", "-m", "outside only")
+	outsideSHA := runGit(t, rootDir, "rev-parse", "HEAD")
+
+	// Multi-file change touching outside.go + sub/pkg/b.go + sub/pkg/spec.pdf (leaving c.go untouched)
+	if err := os.WriteFile(filepath.Join(rootDir, "outside.go"), []byte("package out\n// changed 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "b.go"), []byte("package pkg\n// b changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "spec.pdf"), []byte("pdf v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, rootDir, "add", ".")
+	runGit(t, rootDir, "commit", "-m", "subdir multi change")
+	multiSHA := runGit(t, rootDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(subDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := memory.NewService(st)
+	defer svc.Close()
+
+	if _, err := svc.Retain(ctx, memory.RetainInput{
+		Kind:            "invariant",
+		Title:           "Subdir linked memory",
+		Body:            "Covers spec.pdf, b.go, c.go inside sub/pkg",
+		Tags:            []string{"subdir-reachable"},
+		LinkedPaths:     []string{"b.go", "spec.pdf#page=2", "c.go"},
+		LinkedCommitSHA: baseSHA,
+		DedupeMode:      "off",
+	}); err != nil {
+		t.Fatalf("Retain reachable: %v", err)
+	}
+	// Create a real commit on a temporary branch, retain a memory against it, then
+	// delete & prune the branch so the commit becomes genuinely unreachable.
+	runGit(t, rootDir, "checkout", "-b", "tmp-unreach")
+	if err := os.WriteFile(filepath.Join(subDir, "c.go"), []byte("package pkg\n// temp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, rootDir, "add", ".")
+	runGit(t, rootDir, "commit", "-m", "temp unreachable")
+	unreachableSHA := runGit(t, rootDir, "rev-parse", "HEAD")
+
+	if _, err := svc.Retain(ctx, memory.RetainInput{
+		Kind:            "invariant",
+		Title:           "Unreachable linked memory",
+		Body:            "Covers missing commit",
+		Tags:            []string{"subdir-unreachable"},
+		LinkedPaths:     []string{"c.go"},
+		LinkedCommitSHA: unreachableSHA,
+		DedupeMode:      "off",
+	}); err != nil {
+		t.Fatalf("Retain unreachable: %v", err)
+	}
+	runGit(t, rootDir, "checkout", "main")
+	runGit(t, rootDir, "branch", "-D", "tmp-unreach")
+	runGit(t, rootDir, "reflog", "expire", "--expire=now", "--all")
+	runGit(t, rootDir, "gc", "--prune=now")
+
+	// 1. Empty commit -> reachable memory is fresh, unreachable memory is flagged.
+	rEmpty, err := svc.Recall(ctx, memory.RecallOptions{Ref: emptySHA, Tag: "subdir-reachable", TopK: 5})
+	if err != nil {
+		t.Fatalf("Recall emptySHA: %v", err)
+	}
+	if len(rEmpty.Memories) != 1 || rEmpty.Memories[0].StaleCodeWarning {
+		t.Fatalf("empty commit should not trigger stale warning: %+v", rEmpty.Memories)
+	}
+
+	// 2. Outside-only commit -> subdir filter excludes outside.go, so no stale warning.
+	rOut, err := svc.Recall(ctx, memory.RecallOptions{Ref: outsideSHA, Tag: "subdir-reachable", TopK: 5})
+	if err != nil {
+		t.Fatalf("Recall outsideSHA: %v", err)
+	}
+	if len(rOut.Memories) != 1 || rOut.Memories[0].StaleCodeWarning {
+		t.Fatalf("outside-only commit should not trigger stale warning: %+v", rOut.Memories)
+	}
+
+	// 3. Multi-file subdir commit -> exact sorted ChangedPaths [b.go, spec.pdf#page=2], c.go excluded.
+	rMulti, err := svc.Recall(ctx, memory.RecallOptions{Ref: multiSHA, Tag: "subdir-reachable", TopK: 5})
+	if err != nil {
+		t.Fatalf("Recall multiSHA: %v", err)
+	}
+	if len(rMulti.Memories) != 1 || !rMulti.Memories[0].StaleCodeWarning {
+		t.Fatalf("multi commit should trigger stale warning: %+v", rMulti.Memories)
+	}
+	wantChanged := []string{"b.go", "spec.pdf#page=2"}
+	gotChanged := rMulti.Memories[0].ChangedPaths
+	if len(gotChanged) != len(wantChanged) || gotChanged[0] != wantChanged[0] || gotChanged[1] != wantChanged[1] {
+		t.Fatalf("ChangedPaths = %v, want %v", gotChanged, wantChanged)
+	}
+
+	// 4. Unreachable pair -> StaleCodeWarning with unreachable reason.
+	rUnreach, err := svc.Recall(ctx, memory.RecallOptions{Ref: multiSHA, Tag: "subdir-unreachable", TopK: 5})
+	if err != nil {
+		t.Fatalf("Recall unreachable: %v", err)
+	}
+	if len(rUnreach.Memories) != 1 || !rUnreach.Memories[0].StaleCodeWarning || !strings.Contains(rUnreach.Memories[0].StaleCodeReason, "unreachable") {
+		t.Fatalf("expected unreachable stale warning, got %+v", rUnreach.Memories)
+	}
+}
+
+func TestDriftCache_UnreachableTTLExpiration(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	fx := makeDriftFixtureRepo(t, filepath.Join(tmp, "repo"), []driftBranchSpec{
+		{name: "tmp-unreach", fileCount: 1},
+	})
+	unreachableSHA := fx.branchSHAs["tmp-unreach"]
+
+	cfg, err := config.DefaultConfig(fx.repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := memory.NewService(st)
+	defer svc.Close()
+
+	var nowNano atomic.Int64
+	baseTime := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
+	nowNano.Store(baseTime.UnixNano())
+	svc.SetNowFunc(func() time.Time {
+		return time.Unix(0, nowNano.Load()).UTC()
+	})
+
+	if _, err := svc.Retain(ctx, memory.RetainInput{
+		Kind:            "fact",
+		Title:           "TTL unreachable note",
+		Body:            "Linked to missing SHA",
+		LinkedPaths:     []string{"anchor.go"},
+		LinkedCommitSHA: unreachableSHA,
+		DedupeMode:      "off",
+	}); err != nil {
+		t.Fatalf("Retain: %v", err)
+	}
+
+	// Delete & prune tmp-unreach so unreachableSHA is gone from git.
+	runGit(t, fx.repoDir, "branch", "-D", "tmp-unreach")
+	runGit(t, fx.repoDir, "reflog", "expire", "--expire=now", "--all")
+	runGit(t, fx.repoDir, "gc", "--prune=now")
+
+	countDiffTree := installGitDiffTreeCounter(t, tmp)
+
+	// t = 0s: miss #1 -> caches unreachable entry for 60s.
+	r1, err := svc.Recall(ctx, memory.RecallOptions{Ref: fx.baseSHA, TopK: 5})
+	if err != nil || len(r1.Memories) != 1 || !r1.Memories[0].StaleCodeWarning {
+		t.Fatalf("Recall t=0s failed: err=%v mems=%+v", err, r1.Memories)
+	}
+	if got := countDiffTree(); got != 1 {
+		t.Fatalf("t=0s: got %d diff-tree calls, want 1", got)
+	}
+
+	// t = 59s: still within 60s TTL -> negative cache HIT.
+	nowNano.Store(baseTime.Add(59 * time.Second).UnixNano())
+	r2, err := svc.Recall(ctx, memory.RecallOptions{Ref: fx.baseSHA, TopK: 5})
+	if err != nil || len(r2.Memories) != 1 || !r2.Memories[0].StaleCodeWarning {
+		t.Fatalf("Recall t=59s failed: err=%v mems=%+v", err, r2.Memories)
+	}
+	if got := countDiffTree(); got != 1 {
+		t.Fatalf("t=59s: expected negative cache hit (1 call), got %d", got)
+	}
+
+	// t = 61s: TTL expired -> evicts expired entry and recomputes (miss #2).
+	nowNano.Store(baseTime.Add(61 * time.Second).UnixNano())
+	r3, err := svc.Recall(ctx, memory.RecallOptions{Ref: fx.baseSHA, TopK: 5})
+	if err != nil || len(r3.Memories) != 1 || !r3.Memories[0].StaleCodeWarning {
+		t.Fatalf("Recall t=61s failed: err=%v mems=%+v", err, r3.Memories)
+	}
+	if got := countDiffTree(); got != 2 {
+		t.Fatalf("t=61s: expected TTL expiration recompute (2 calls), got %d", got)
+	}
+
+	// t = 120s (59s after refresh): refreshed negative entry HIT.
+	nowNano.Store(baseTime.Add(120 * time.Second).UnixNano())
+	r4, err := svc.Recall(ctx, memory.RecallOptions{Ref: fx.baseSHA, TopK: 5})
+	if err != nil || len(r4.Memories) != 1 || !r4.Memories[0].StaleCodeWarning {
+		t.Fatalf("Recall t=120s failed: err=%v mems=%+v", err, r4.Memories)
+	}
+	if got := countDiffTree(); got != 2 {
+		t.Fatalf("t=120s: expected refreshed negative cache hit (2 calls), got %d", got)
+	}
+}
+
+func TestDriftCache_ConcurrentLRURace(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	// 5 branches * ~183 KiB each forces continuous LRU promotion & eviction under concurrency.
+	branches := []driftBranchSpec{
+		{name: "c0", fileCount: 850},
+		{name: "c1", fileCount: 850},
+		{name: "c2", fileCount: 850},
+		{name: "c3", fileCount: 850},
+		{name: "c4", fileCount: 850},
+	}
+	fx := makeDriftFixtureRepo(t, filepath.Join(tmp, "repo"), branches)
+
+	cfg, err := config.DefaultConfig(fx.repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := memory.NewService(st)
+	defer svc.Close()
+
+	linked := make([]string, 0, len(branches)+1)
+	for _, br := range branches {
+		linked = append(linked, fx.branchFirst[br.name])
+	}
+	linked = append(linked, "anchor.go")
+	if _, err := svc.Retain(ctx, memory.RetainInput{
+		Kind:            "fact",
+		Title:           "Concurrent LRU race test",
+		Body:            "Linked across five branches",
+		LinkedPaths:     linked,
+		LinkedCommitSHA: fx.baseSHA,
+		DedupeMode:      "off",
+	}); err != nil {
+		t.Fatalf("Retain: %v", err)
+	}
+
+	const workers = 12
+	const iters = 15
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				br := branches[(id+i)%len(branches)].name
+				res, err := svc.Recall(ctx, memory.RecallOptions{Ref: fx.branchSHAs[br], TopK: 5})
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d: %w", id, i, err)
+					return
+				}
+				want := fx.branchFirst[br]
+				if len(res.Memories) != 1 || !res.Memories[0].StaleCodeWarning || len(res.Memories[0].ChangedPaths) != 1 || res.Memories[0].ChangedPaths[0] != want {
+					errCh <- fmt.Errorf("worker %d iter %d branch %s: unexpected view %+v", id, i, br, res.Memories)
+					return
+				}
+				gs := memory.GlobalDriftCacheStats()
+				if gs.Bytes < 0 || gs.Bytes > gs.MaxGlobalBytes {
+					errCh <- fmt.Errorf("global bytes out of bounds: %+v", gs)
+					return
+				}
+				rs := svc.DriftCacheStats(fx.repoDir)
+				if rs.Bytes < 0 || rs.Bytes > rs.MaxScopeBytes || rs.Entries > rs.MaxScopeEntries {
+					errCh <- fmt.Errorf("scope stats out of bounds: %+v", rs)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func TestDriftCache_Global8MiBCapAcross35Services(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// Build one template git repo (~60 KiB .git) with two ~183 KiB branches (< 256 KiB each;
+	// 2 * ~183 KiB ~= 366 KiB per service < 512 KiB per-service cap).
+	// Across 36 distinct Service instances: 36 * ~366 KiB ~= 12.9 MiB > 8 MiB global cap.
+	const numServices = 36
+	templateRepo := filepath.Join(tmp, "template-repo")
+	fxTemplate := makeDriftFixtureRepo(t, templateRepo, []driftBranchSpec{
+		{name: "g0", fileCount: 850},
+		{name: "g1", fileCount: 850},
+	})
+
+	beforeGlobal := memory.GlobalDriftCacheStats()
+	if beforeGlobal.MaxGlobalBytes != 8<<20 {
+		t.Fatalf("MaxGlobalBytes = %d, want %d", beforeGlobal.MaxGlobalBytes, int64(8<<20))
+	}
+
+	type svcHandle struct {
+		svc     *memory.Service
+		st      *store.Store
+		repoDir string
+	}
+	handles := make([]svcHandle, 0, numServices)
+	defer func() {
+		for _, h := range handles {
+			_ = h.svc.Close()
+			_ = h.st.Close()
+		}
+	}()
+
+	var maxObservedGlobal int64
+	for i := 0; i < numServices; i++ {
+		repoDir := filepath.Join(tmp, fmt.Sprintf("repo-%02d", i))
+		// Fast local git clone sharing objects from templateRepo gives a distinct repoDir scope.
+		runGit(t, tmp, "clone", "--quiet", "--shared", templateRepo, repoDir)
+		// Ensure both branch refs exist locally in the clone.
+		runGit(t, repoDir, "branch", "-f", "g0", fxTemplate.branchSHAs["g0"])
+		runGit(t, repoDir, "branch", "-f", "g1", fxTemplate.branchSHAs["g1"])
+
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatalf("DefaultConfig %d: %v", i, err)
+		}
+		cfg.DataDir = filepath.Join(tmp, fmt.Sprintf("data-%02d", i))
+		cfg.DisableGitHub = true
+		cfg.DisableWatch = true
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatalf("store.Open %d: %v", i, err)
+		}
+		svc := memory.NewService(st)
+		handles = append(handles, svcHandle{svc: svc, st: st, repoDir: repoDir})
+
+		if _, err := svc.Retain(ctx, memory.RetainInput{
+			Kind:            "fact",
+			Title:           fmt.Sprintf("Repo %02d drift entry", i),
+			Body:            "Multi-service global cap check",
+			LinkedPaths:     []string{fxTemplate.branchFirst["g0"], fxTemplate.branchFirst["g1"], "anchor.go"},
+			LinkedCommitSHA: fxTemplate.baseSHA,
+			DedupeMode:      "off",
+		}); err != nil {
+			t.Fatalf("Retain %d: %v", i, err)
+		}
+
+		for _, br := range []string{"g0", "g1"} {
+			res, err := svc.Recall(ctx, memory.RecallOptions{Ref: fxTemplate.branchSHAs[br], TopK: 5})
+			if err != nil {
+				t.Fatalf("svc %d Recall %s: %v", i, br, err)
+			}
+			want := fxTemplate.branchFirst[br]
+			if len(res.Memories) != 1 || !res.Memories[0].StaleCodeWarning || len(res.Memories[0].ChangedPaths) != 1 || res.Memories[0].ChangedPaths[0] != want {
+				t.Fatalf("svc %d Recall %s unexpected view: %+v", i, br, res.Memories)
+			}
+			gs := memory.GlobalDriftCacheStats()
+			if gs.Bytes > gs.MaxGlobalBytes {
+				t.Fatalf("svc %d (%s): global retained bytes %d exceeded cap %d", i, br, gs.Bytes, gs.MaxGlobalBytes)
+			}
+			if gs.Bytes > maxObservedGlobal {
+				maxObservedGlobal = gs.Bytes
+			}
+			rs := svc.DriftCacheStats(repoDir)
+			if rs.Bytes > rs.MaxScopeBytes || rs.Entries > rs.MaxScopeEntries {
+				t.Fatalf("svc %d (%s): per-service stats exceeded cap: %+v", i, br, rs)
+			}
+		}
+	}
+
+	afterGlobal := memory.GlobalDriftCacheStats()
+	if afterGlobal.Bytes > 8<<20 {
+		t.Fatalf("final global retained bytes %d exceeded 8 MiB (%d)", afterGlobal.Bytes, int64(8<<20))
+	}
+	if maxObservedGlobal < 6<<20 {
+		t.Fatalf("expected global cache to fill near 8 MiB ceiling across 36 services, peak was only %d bytes", maxObservedGlobal)
+	}
+	if afterGlobal.Evictions <= beforeGlobal.Evictions {
+		t.Fatalf("expected global cross-service LRU evictions across 36 services (before=%d after=%d)", beforeGlobal.Evictions, afterGlobal.Evictions)
+	}
+
+	// Verify Close() across all 36 services cleanly reclaims every scope's bytes.
+	for _, h := range handles {
+		if err := h.svc.Close(); err != nil {
+			t.Fatalf("Close %s: %v", h.repoDir, err)
+		}
+		if rs := h.svc.DriftCacheStats(h.repoDir); rs.Entries != 0 || rs.Bytes != 0 {
+			t.Fatalf("repo %s retained %+v after Close", h.repoDir, rs)
+		}
+	}
+}
+
+func BenchmarkDriftPathSetContains(b *testing.B) {
+	for _, n := range []int{16, 256, 1024, 4096} {
+		paths := make([]string, n)
+		for i := 0; i < n; i++ {
+			paths[i] = fmt.Sprintf("internal/pkg_%02d/sub_%02d/file_%04d.go", i%32, (i/32)%32, i)
+		}
+		set := memory.NewDriftPathSet(paths)
+		hitKey := paths[n/2]
+		missKey := "internal/pkg_99/sub_99/nonexistent.go"
+
+		b.Run(fmt.Sprintf("Hit/N=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if !set.Contains(hitKey) {
+					b.Fatal("expected hit")
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("Miss/N=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if set.Contains(missKey) {
+					b.Fatal("expected miss")
+				}
+			}
+		})
+	}
 }
