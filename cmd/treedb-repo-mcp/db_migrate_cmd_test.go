@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1219,6 +1221,7 @@ func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
 						t.Fatalf("import-jsonl (%s): %v (stderr=%s)", tc.sub, err, impErr.String())
 					}
 					assertNoStrayImportStagingDirs(t, filepath.Dir(dstDBDir))
+					assertNoStrayImportStagingDirs(t, dstDBDir)
 					if tc.preCreateEmpty {
 						afterInfo, err := os.Stat(dstDBDir)
 						if err != nil {
@@ -1275,9 +1278,10 @@ func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
 					reopenedClosed = true
 
 					// When --allow-overwrite is set, re-importing into the now non-empty
-					// command_wal_durable target must succeed cleanly AND preserve its
-					// existing directory inode and custom permissions (0755).
-					if tc.allowOverwrite && tc.sub == "fresh_allow_overwrite" {
+					// command_wal_durable target must succeed cleanly (including under a
+					// 0555 read-only parent) AND preserve its existing directory inode
+					// and custom permissions (0755).
+					if tc.allowOverwrite && (tc.sub == "fresh_allow_overwrite" || tc.sub == "existing_empty_readonly_parent_allow_overwrite") {
 						if err := os.Chmod(dstDBDir, 0o755); err != nil {
 							t.Fatalf("chmod non-empty dstDBDir: %v", err)
 						}
@@ -1291,6 +1295,7 @@ func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
 							t.Fatalf("re-import into non-empty durable target (%s): %v (stderr=%s)", tc.sub, err, impErr.String())
 						}
 						assertNoStrayImportStagingDirs(t, filepath.Dir(dstDBDir))
+						assertNoStrayImportStagingDirs(t, dstDBDir)
 						afterOverwriteInfo, err := os.Stat(dstDBDir)
 						if err != nil {
 							t.Fatalf("stat non-empty dstDBDir after overwrite: %v", err)
@@ -1387,6 +1392,69 @@ func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
 				}
 				assertNoStrayImportStagingDirs(t, parentDir)
 			})
+
+			// Non-regular FIFO input cannot be rewound on retry and must fail fast
+			// with an actionable hint instead of blocking/reopening the FIFO.
+			t.Run("fifo_non_replayable_auto_fails_fast_with_hint", func(t *testing.T) {
+				if runtime.GOOS == "windows" {
+					t.Skip("mkfifo not available on windows")
+				}
+				if _, err := exec.LookPath("mkfifo"); err != nil {
+					t.Skip("mkfifo command unavailable")
+				}
+				rawJSONL, err := os.ReadFile(jsonlPath)
+				if err != nil {
+					t.Fatalf("read exported jsonl: %v", err)
+				}
+				fifoDir := t.TempDir()
+				fifoPath := filepath.Join(fifoDir, "import.fifo")
+				if out, err := exec.Command("mkfifo", fifoPath).CombinedOutput(); err != nil {
+					t.Fatalf("mkfifo %q: %v (%s)", fifoPath, err, string(out))
+				}
+
+				writerDone := make(chan struct{})
+				go func() {
+					defer close(writerDone)
+					wf, wErr := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+					if wErr != nil {
+						return
+					}
+					_, _ = wf.Write(rawJSONL)
+					_ = wf.Close()
+				}()
+
+				parentDir := t.TempDir()
+				dstDBDir := filepath.Join(parentDir, "fifo-dst")
+				impRes := make(chan error, 1)
+				go func() {
+					var impOut, impErr bytes.Buffer
+					impRes <- execDBImportJSONL([]string{
+						"--db", dstDBDir,
+						"--in", fifoPath,
+					}, strings.NewReader(""), &impOut, &impErr)
+				}()
+
+				select {
+				case err := <-impRes:
+					if err == nil {
+						t.Fatalf("expected FIFO auto import of column_store to fail fast without retry")
+					}
+					if !strings.Contains(err.Error(), "--durability-profile command_wal_durable") {
+						t.Fatalf("expected actionable hint in FIFO error, got: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("FIFO auto import hung (attempted to reopen/block on non-replayable FIFO)")
+				}
+				select {
+				case <-writerDone:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("FIFO writer goroutine did not unblock after import returned")
+				}
+				if _, statErr := os.Stat(dstDBDir); !os.IsNotExist(statErr) {
+					t.Fatalf("expected no partial target dir %q after failed FIFO import", dstDBDir)
+				}
+				assertNoStrayImportStagingDirs(t, parentDir)
+			})
 		})
 	}
 
@@ -1426,46 +1494,119 @@ func TestDBImportJSONL_AutoDurabilityRetriesColumnStore(t *testing.T) {
 			jsonlPath := filepath.Join(t.TempDir(), name+".jsonl.zst")
 			expSum := exportDB(t, srcTracesDir, jsonlPath)
 
-			parentDir := t.TempDir()
-			dstTracesDir := filepath.Join(parentDir, "traces-dst")
-			dstTracesDBDir := filepath.Join(dstTracesDir, "db")
-			var impOut, impErr bytes.Buffer
-			if err := execDBImportJSONL([]string{
-				"--db", dstTracesDBDir,
-				"--in", jsonlPath,
-			}, strings.NewReader(""), &impOut, &impErr); err != nil {
-				t.Fatalf("import-jsonl traces (%s): %v (stderr=%s)", name, err, impErr.String())
-			}
-			assertNoStrayImportStagingDirs(t, dstTracesDir)
-
-			var impSum dbImportSummary
-			if err := json.Unmarshal(impOut.Bytes(), &impSum); err != nil {
-				t.Fatalf("unmarshal import summary: %v (raw=%s)", err, impOut.String())
-			}
-			if impSum.DurabilityProfile != string(treedb.ProfileCommandWALDurable) {
-				t.Fatalf("durability_profile=%q, want %q", impSum.DurabilityProfile, treedb.ProfileCommandWALDurable)
-			}
-			if impSum.SHA256 != expSum.SHA256 || impSum.Collections != expSum.Collections || impSum.Documents != expSum.Documents {
-				t.Fatalf("traces summary mismatch: exp=%+v imp=%+v", expSum, impSum)
-			}
-			assertPersistedDurable(t, dstTracesDBDir)
-
-			reopened, err := traces.OpenTraceStore(dstTracesDir, traces.TraceStoreOptions{EnableBM25: false})
-			if err != nil {
-				t.Fatalf("reopen imported traces store: %v", err)
-			}
-			defer reopened.Close()
-			if populated {
-				span, ok, err := reopened.GetSpan(ctx, "trace-929-a", "span-929-1")
-				if err != nil || !ok {
-					t.Fatalf("GetSpan after import: ok=%v err=%v", ok, err)
+			for _, preCreateEmpty := range []bool{false, true} {
+				subName := "fresh"
+				if preCreateEmpty {
+					subName = "existing_empty_readonly_parent"
 				}
-				if span.AgentID != "w1-mcp-929" || span.OpName != "chat" || span.OutputText != "test column_store span output" {
-					t.Fatalf("reopened span data mismatch: %+v", span)
-				}
+				t.Run(subName, func(t *testing.T) {
+					parentDir := t.TempDir()
+					dstTracesDir := filepath.Join(parentDir, "traces-dst")
+					dstTracesDBDir := filepath.Join(dstTracesDir, "db")
+					var beforeInfo os.FileInfo
+					if preCreateEmpty {
+						if err := os.MkdirAll(dstTracesDBDir, 0o755); err != nil {
+							t.Fatalf("mkdir empty dstTracesDBDir: %v", err)
+						}
+						if err := os.Chmod(dstTracesDBDir, 0o755); err != nil {
+							t.Fatalf("chmod dstTracesDBDir: %v", err)
+						}
+						var err error
+						beforeInfo, err = os.Stat(dstTracesDBDir)
+						if err != nil {
+							t.Fatalf("stat dstTracesDBDir: %v", err)
+						}
+						if err := os.Chmod(dstTracesDir, 0o555); err != nil {
+							t.Fatalf("chmod readonly dstTracesDir: %v", err)
+						}
+						t.Cleanup(func() { _ = os.Chmod(dstTracesDir, 0o755) })
+					}
+
+					var impOut, impErr bytes.Buffer
+					if err := execDBImportJSONL([]string{
+						"--db", dstTracesDBDir,
+						"--in", jsonlPath,
+					}, strings.NewReader(""), &impOut, &impErr); err != nil {
+						t.Fatalf("import-jsonl traces (%s/%s): %v (stderr=%s)", name, subName, err, impErr.String())
+					}
+					assertNoStrayImportStagingDirs(t, dstTracesDir)
+					assertNoStrayImportStagingDirs(t, dstTracesDBDir)
+					if preCreateEmpty {
+						afterInfo, err := os.Stat(dstTracesDBDir)
+						if err != nil {
+							t.Fatalf("stat dstTracesDBDir after import: %v", err)
+						}
+						if !os.SameFile(beforeInfo, afterInfo) || afterInfo.Mode().Perm() != 0o755 {
+							t.Fatalf("traces dstTracesDBDir inode/mode changed: mode=%04o", afterInfo.Mode().Perm())
+						}
+						// Restore parent write bit before OpenTraceStore creates its dir lockfile.
+						if err := os.Chmod(dstTracesDir, 0o755); err != nil {
+							t.Fatalf("restore dstTracesDir mode: %v", err)
+						}
+					}
+
+					var impSum dbImportSummary
+					if err := json.Unmarshal(impOut.Bytes(), &impSum); err != nil {
+						t.Fatalf("unmarshal import summary: %v (raw=%s)", err, impOut.String())
+					}
+					if impSum.DurabilityProfile != string(treedb.ProfileCommandWALDurable) {
+						t.Fatalf("durability_profile=%q, want %q", impSum.DurabilityProfile, treedb.ProfileCommandWALDurable)
+					}
+					if impSum.SHA256 != expSum.SHA256 || impSum.Collections != expSum.Collections || impSum.Documents != expSum.Documents {
+						t.Fatalf("traces summary mismatch: exp=%+v imp=%+v", expSum, impSum)
+					}
+					assertPersistedDurable(t, dstTracesDBDir)
+
+					reopened, err := traces.OpenTraceStore(dstTracesDir, traces.TraceStoreOptions{EnableBM25: false})
+					if err != nil {
+						t.Fatalf("reopen imported traces store: %v", err)
+					}
+					defer reopened.Close()
+					if populated {
+						span, ok, err := reopened.GetSpan(ctx, "trace-929-a", "span-929-1")
+						if err != nil || !ok {
+							t.Fatalf("GetSpan after import: ok=%v err=%v", ok, err)
+						}
+						if span.AgentID != "w1-mcp-929" || span.OpName != "chat" || span.OutputText != "test column_store span output" {
+							t.Fatalf("reopened span data mismatch: %+v", span)
+						}
+					}
+				})
 			}
 		})
 	}
+
+	// 3. Sub-staged publish isolation: concurrent entries in dstDir are never
+	// overwritten or deleted on publish conflict or cleanup.
+	t.Run("sub_staged_publish_fails_closed_on_concurrent_entry", func(t *testing.T) {
+		dstDir := t.TempDir()
+		subStageDir, err := os.MkdirTemp(dstDir, ".treedb-import-stage-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp subStageDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(subStageDir, "durability_profile.json"), []byte(`{"profile":"command_wal_durable"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate another process concurrently creating a file in dstDir.
+		foreignPath := filepath.Join(dstDir, "concurrent-foreign-file.txt")
+		if err := os.WriteFile(foreignPath, []byte("do-not-delete"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := publishSubStagedDir(subStageDir, dstDir); err == nil {
+			t.Fatalf("expected publishSubStagedDir to fail closed when concurrent entry exists")
+		}
+		// Cleanup removes only our private subStageDir.
+		if err := os.RemoveAll(subStageDir); err != nil {
+			t.Fatalf("remove subStageDir: %v", err)
+		}
+		got, err := os.ReadFile(foreignPath)
+		if err != nil || string(got) != "do-not-delete" {
+			t.Fatalf("concurrent foreign file was damaged or removed: data=%q err=%v", string(got), err)
+		}
+		if _, err := os.Stat(filepath.Join(dstDir, "durability_profile.json")); !os.IsNotExist(err) {
+			t.Fatalf("expected staged entry not to be published on conflict (err=%v)", err)
+		}
+	})
 
 	// 3. Unit coverage of isCommandWALRequiredErr.
 	t.Run("predicate_matches_durable_backend_errors", func(t *testing.T) {
@@ -1505,6 +1646,9 @@ func TestWrapDBOpenError_StableResourceConflictHint(t *testing.T) {
 		`open db "/tmp/pre-v02310.db"`,
 		"stable resource conflict",
 		"pre-v0.23.10",
+		"Preserve or move the original directory aside first",
+		"agent_memories",
+		"If the prior treedb-repo-mcp binary can still open the store",
 		"db export-jsonl",
 		"db import-jsonl",
 		"treedb-repo-mcp sync",
@@ -1513,6 +1657,9 @@ func TestWrapDBOpenError_StableResourceConflictHint(t *testing.T) {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("expected wrapped open error to contain %q, got:\n%s", want, msg)
 		}
+	}
+	if strings.Contains(msg, "remove the index directory") {
+		t.Fatalf("hint must not advise deleting repo directories that may hold agent_memories:\n%s", msg)
 	}
 
 	// Case-insensitive match.
