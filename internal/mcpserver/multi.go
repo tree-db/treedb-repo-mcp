@@ -865,7 +865,31 @@ func (s *Server) runFanOutResponse(
 	})
 	truncated := len(allHits) > topK || anyChildTruncated
 	if len(allHits) > topK {
+		type repoPathKey struct {
+			repo string
+			path string
+		}
+		var droppedByFile map[repoPathKey]int
+		if merged.Mode == "phrase" {
+			for _, h := range allHits[topK:] {
+				if h.Source == "repo" && h.Path != "" {
+					if droppedByFile == nil {
+						droppedByFile = make(map[repoPathKey]int)
+					}
+					droppedByFile[repoPathKey{repo: h.Repo, path: h.Path}]++
+				}
+			}
+		}
 		allHits = allHits[:topK]
+		if len(droppedByFile) > 0 {
+			for i := range allHits {
+				if allHits[i].Source == "repo" && allHits[i].Path != "" {
+					if extra := droppedByFile[repoPathKey{repo: allHits[i].Repo, path: allHits[i].Path}]; extra > 0 {
+						allHits[i].MoreChunksInFile += extra
+					}
+				}
+			}
+		}
 	}
 	for i := range allHits {
 		allHits[i].Rank = i + 1

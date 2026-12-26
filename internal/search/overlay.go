@@ -2915,21 +2915,22 @@ func (e *Engine) searchOverlayPhrase(
 	df decodeFormat,
 	spec store.TextAnalyzerSpec,
 	maxPerParent int,
-) []Hit {
+) ([]Hit, int) {
 	if ov == nil || len(ov.Files) == 0 {
-		return nil
+		return nil, 0
 	}
 	ovDF := df
 	ovDF.enclosing = ov.enclosingSpan
 	phrase := strings.TrimSpace(opts.Phrase)
 	qToks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, phrase)
 	if err != nil || len(qToks) == 0 {
-		return nil
+		return nil, 0
 	}
 	topDirFilter := normalizeTopDirFilter(opts.TopDir)
 	extFilter := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opts.Ext), "."))
 
 	var out []Hit
+	omittedCap := 0
 	for _, f := range ov.Files {
 		if f == nil || f.Status != "indexed" || len(f.Chunks) == 0 {
 			continue
@@ -3014,12 +3015,22 @@ func (e *Engine) searchOverlayPhrase(
 			applyHitBodyFormat(&h, ch.Body, ch.StartLine, ch.Path, phrase, spec, ovDF)
 			fileHits = append(fileHits, h)
 		}
+		if len(fileHits) > 1 {
+			sort.SliceStable(fileHits, func(i, j int) bool {
+				return fileHits[i].exactLiteralMatch && !fileHits[j].exactLiteralMatch
+			})
+		}
 		if maxPerParent > 0 && len(fileHits) > maxPerParent {
+			omitted := len(fileHits) - maxPerParent
+			omittedCap += omitted
 			fileHits = fileHits[:maxPerParent]
+			for i := range fileHits {
+				fileHits[i].MoreChunksInFile = omitted
+			}
 		}
 		out = append(out, fileHits...)
 	}
-	return out
+	return out, omittedCap
 }
 
 func truncateUTF8Runes(s string, maxRunes int) string {
