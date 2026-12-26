@@ -175,13 +175,8 @@ func (s *Service) hasWaitersOrPendingAcksLocked() bool {
 		}
 	}
 	if s.computeLeaseCol != nil {
-		if !s.readOnly && s.computeLeaseCacheLoaded {
-			for id := range s.computeOpenLeaseIDs {
-				if l, ok := s.computeLeaseCache[id]; ok && l.State == "pending_ack" {
-					return true
-				}
-			}
-			return false
+		if ids, ok := s.findComputeLeaseIDsByStatesLocked("pending_ack"); ok {
+			return len(ids) > 0
 		}
 		found := false
 		_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
@@ -320,7 +315,7 @@ func formatSessionHintFields(sessionID string) (meta, arg string) {
 // Caller must hold s.mu.Lock() or s.mu.RLock().
 func (s *Service) findMatchingPendingOfferLocked(agentID, sessionID, workload, explicitHost string, allowHosts, denyHosts, reqTags, reqAnyTags []string, allowCloud bool, reqSlots int, reqExclusive bool, now time.Time) *ComputeLeaseRecord {
 	nowUnix := now.Unix()
-	leases := s.loadOpenComputeLeasesLocked(now)
+	leases := s.loadComputeLeasesByStatesLocked(now, "pending_ack")
 	hosts := s.loadComputeHostsLocked()
 	hostsByID := make(map[string]ComputeHostRecord, len(hosts))
 	for _, h := range hosts {
@@ -389,7 +384,7 @@ func (s *Service) removeExpiredMatchingOffersForSelectorLocked(agentID, sessionI
 		return
 	}
 	nowUnix := now.Unix()
-	leases := s.loadOpenComputeLeasesLocked(now)
+	leases := s.loadComputeLeasesByStatesLocked(now, "pending_ack")
 	for _, l := range leases {
 		if l.State != "pending_ack" || l.AckDeadline <= 0 || nowUnix <= l.AckDeadline {
 			continue
@@ -445,7 +440,7 @@ func (s *Service) removeMatchingWaitersForGrantLocked(agentID, sessionID, worklo
 	}
 	if s.computeLeaseCol != nil {
 		nowUnix := now.Unix()
-		leases := s.loadOpenComputeLeasesLocked(now)
+		leases := s.loadComputeLeasesByStatesLocked(now, "pending_ack")
 		for _, l := range leases {
 			if l.State != "pending_ack" || l.AckDeadline <= 0 || nowUnix <= l.AckDeadline {
 				continue
@@ -577,11 +572,11 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]computeWaitlistNotific
 	var msgs []computeWaitlistNotification
 
 	// 0. Collect active leases needing 20-minute affirmation action AND expired
-	// pending_ack offers in a single pass over open leases (zero terminal history
-	// scan and zero duplicate scan).
+	// pending_ack offers in a single pass via TreeDB's native "state" secondary
+	// index (zero terminal history scan, zero duplicate scan, zero heap sidecar).
 	var activeCandidates []ComputeLeaseRecord
 	var expiredPending []ComputeLeaseRecord
-	inspectOpenLease := func(l ComputeLeaseRecord, needClone bool) {
+	inspectOpenLease := func(l ComputeLeaseRecord) {
 		switch l.State {
 		case "active":
 			if l.ExpiresAt > 0 && nowUnix > l.ExpiresAt {
@@ -599,31 +594,22 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]computeWaitlistNotific
 				return
 			}
 			if (l.AffirmDeadline > 0 && nowUnix > l.AffirmDeadline) || (nowUnix >= nextAff && l.AffirmReminderSentAt < lastAff) {
-				if needClone {
-					l = cloneComputeLeaseRecord(l)
-				}
 				activeCandidates = append(activeCandidates, l)
 			}
 		case "pending_ack":
 			if l.AckDeadline > 0 && nowUnix > l.AckDeadline {
-				if needClone {
-					l = cloneComputeLeaseRecord(l)
-				}
 				expiredPending = append(expiredPending, l)
 			}
 		}
 	}
-	if !s.readOnly && s.computeLeaseCacheLoaded {
-		for id := range s.computeOpenLeaseIDs {
-			if l, ok := s.computeLeaseCache[id]; ok {
-				inspectOpenLease(l, true)
-			}
-		}
+	if ids, ok := s.findComputeLeaseIDsByStatesLocked("active", "pending_ack"); ok {
+		s.forEachComputeLeaseByIDsLocked(ids, inspectOpenLease)
 	} else {
+		s.stats.recordFullScan()
 		_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
 			var l ComputeLeaseRecord
 			if DecodeComputeLeaseRecord(doc, &l) == nil && l.LeaseID != "" {
-				inspectOpenLease(l, false)
+				inspectOpenLease(l)
 			}
 			return nil
 		})

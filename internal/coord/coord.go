@@ -405,9 +405,6 @@ type Service struct {
 	computePressure                 map[string]ComputePressureSnapshot
 	computeShadows                  map[string][]computeShadowEntry
 	computeProbeHealth              map[string]computeProbeHealthState
-	computeLeaseCache               map[string]ComputeLeaseRecord
-	computeOpenLeaseIDs             map[string]struct{}
-	computeLeaseCacheLoaded         bool
 	lastTerminalComputeLeasePruneAt int64
 	waiterSeq                       int64
 
@@ -812,9 +809,6 @@ func (s *Service) ensureCollections() error {
 		s.leaseCount.Store(countColDocs(s.leaseCol))
 		s.turnCount.Store(countColDocs(s.turnCol))
 		s.presenceCount.Store(countColDocs(s.presenceCol))
-		if err := s.loadComputeLeaseCacheLocked(); err != nil {
-			return fmt.Errorf("coord: load compute lease cache: %w", err)
-		}
 	}
 	return nil
 }
@@ -1143,9 +1137,6 @@ func (s *Service) reopenCollectionLocked(col *collections.Collection) *collectio
 		s.computeHostCol = reopened
 	case ColComputeLeases:
 		s.computeLeaseCol = reopened
-		if !s.readOnly {
-			_ = s.loadComputeLeaseCacheLocked()
-		}
 	case ColComputeWaiters:
 		s.computeWaiterCol = reopened
 	case ColRunRatings:

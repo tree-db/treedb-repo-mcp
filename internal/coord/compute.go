@@ -1124,83 +1124,12 @@ func isTerminalComputeLeaseState(state string) bool {
 	return state == "released" || state == "expired"
 }
 
-func cloneStringSlice(in []string) []string {
-	if in == nil {
-		return nil
-	}
-	out := make([]string, len(in))
-	copy(out, in)
-	return out
-}
-
-func cloneComputeWaiterRecord(w *ComputeWaiterRecord) *ComputeWaiterRecord {
-	if w == nil {
-		return nil
-	}
-	cp := *w
-	cp.HostIDs = cloneStringSlice(w.HostIDs)
-	cp.ExcludeHosts = cloneStringSlice(w.ExcludeHosts)
-	cp.RequireTags = cloneStringSlice(w.RequireTags)
-	cp.RequireAnyTags = cloneStringSlice(w.RequireAnyTags)
-	cp.PreferTags = cloneStringSlice(w.PreferTags)
-	return &cp
-}
-
-func cloneComputeLeaseRecord(rec ComputeLeaseRecord) ComputeLeaseRecord {
-	rec.WaiterMeta = cloneComputeWaiterRecord(rec.WaiterMeta)
-	if rec.Overrides != nil {
-		ov := make([]LeaseOverrideEvent, len(rec.Overrides))
-		copy(ov, rec.Overrides)
-		rec.Overrides = ov
-	}
-	return rec
-}
-
-// loadComputeLeaseCacheLocked eagerly populates the write-through compute lease
-// cache from s.computeLeaseCol. Caller must hold s.mu.Lock() (or be in single-
-// threaded initialization inside ensureCollections). Never called when s.readOnly.
-func (s *Service) loadComputeLeaseCacheLocked() error {
-	if s == nil || s.readOnly {
-		return nil
-	}
-	cache := make(map[string]ComputeLeaseRecord)
-	openIDs := make(map[string]struct{})
-	if s.computeLeaseCol != nil {
-		if err := forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
-			var l ComputeLeaseRecord
-			if DecodeComputeLeaseRecord(doc, &l) == nil && l.LeaseID != "" {
-				cache[l.LeaseID] = cloneComputeLeaseRecord(l)
-				if !isTerminalComputeLeaseState(l.State) {
-					openIDs[l.LeaseID] = struct{}{}
-				}
-			}
-			return nil
-		}); err != nil {
-			s.computeLeaseCache = nil
-			s.computeOpenLeaseIDs = nil
-			s.computeLeaseCacheLoaded = false
-			return err
-		}
-	}
-	s.computeLeaseCache = cache
-	s.computeOpenLeaseIDs = openIDs
-	s.computeLeaseCacheLoaded = true
-	return nil
-}
-
-// getComputeLeaseLocked reads a single unhydrated ComputeLeaseRecord by ID from
-// the write-through cache (when !s.readOnly && loaded) or directly from TreeDB.
+// getComputeLeaseLocked reads a single unhydrated ComputeLeaseRecord by ID
+// directly from TreeDB (compute_leases).
 // Caller must hold s.mu.RLock() or s.mu.Lock().
 func (s *Service) getComputeLeaseLocked(leaseID string) (ComputeLeaseRecord, bool, error) {
 	if s == nil || s.computeLeaseCol == nil {
 		return ComputeLeaseRecord{}, false, errors.New("coord: compute lease collection not initialized")
-	}
-	if !s.readOnly && s.computeLeaseCacheLoaded {
-		rec, ok := s.computeLeaseCache[leaseID]
-		if !ok {
-			return ComputeLeaseRecord{}, false, nil
-		}
-		return cloneComputeLeaseRecord(rec), true, nil
 	}
 	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(leaseID))
 	if err != nil || len(raw) == 0 {
@@ -1213,9 +1142,9 @@ func (s *Service) getComputeLeaseLocked(leaseID string) (ComputeLeaseRecord, boo
 	return rec, true, nil
 }
 
-// putComputeLeaseLocked marshals and persists rec to s.computeLeaseCol, updating
-// the write-through cache only after persistence succeeds.
-// Caller must hold s.mu.Lock().
+// putComputeLeaseLocked marshals and upserts rec into s.computeLeaseCol
+// (TreeDB atomically maintains the native state/host_id/holder_lower/expires_at
+// secondary indexes). Caller must hold s.mu.Lock().
 func (s *Service) putComputeLeaseLocked(rec ComputeLeaseRecord) error {
 	if s == nil || s.computeLeaseCol == nil {
 		return errors.New("coord: compute lease collection not initialized")
@@ -1227,46 +1156,16 @@ func (s *Service) putComputeLeaseLocked(rec ComputeLeaseRecord) error {
 	if err != nil {
 		return err
 	}
-	if err := s.putDoc(s.computeLeaseCol, []byte(rec.LeaseID), raw); err != nil {
-		return err
-	}
-	if !s.readOnly {
-		if s.computeLeaseCacheLoaded {
-			if s.computeLeaseCache == nil {
-				s.computeLeaseCache = make(map[string]ComputeLeaseRecord)
-			}
-			if s.computeOpenLeaseIDs == nil {
-				s.computeOpenLeaseIDs = make(map[string]struct{})
-			}
-			s.computeLeaseCache[rec.LeaseID] = cloneComputeLeaseRecord(rec)
-			if isTerminalComputeLeaseState(rec.State) {
-				delete(s.computeOpenLeaseIDs, rec.LeaseID)
-			} else {
-				s.computeOpenLeaseIDs[rec.LeaseID] = struct{}{}
-			}
-		} else {
-			_ = s.loadComputeLeaseCacheLocked()
-		}
-	}
-	return nil
+	return s.putDoc(s.computeLeaseCol, []byte(rec.LeaseID), raw)
 }
 
-// deleteComputeLeaseLocked deletes leaseID from s.computeLeaseCol, removing it
-// from the write-through cache only after persistence succeeds.
-// Caller must hold s.mu.Lock().
+// deleteComputeLeaseLocked deletes leaseID from s.computeLeaseCol (TreeDB
+// atomically removes its secondary index entries). Caller must hold s.mu.Lock().
 func (s *Service) deleteComputeLeaseLocked(leaseID string) (bool, error) {
 	if s == nil || s.computeLeaseCol == nil {
 		return false, errors.New("coord: compute lease collection not initialized")
 	}
-	deleted, err := s.deleteDoc(s.computeLeaseCol, []byte(leaseID))
-	if err != nil {
-		return false, err
-	}
-	if !s.readOnly && s.computeLeaseCacheLoaded {
-		delete(s.computeLeaseCache, leaseID)
-		delete(s.computeOpenLeaseIDs, leaseID)
-	}
-	return deleted, nil
+	return s.deleteDoc(s.computeLeaseCol, []byte(leaseID))
 }
 
 func sortComputeLeasesDesc(leases []ComputeLeaseRecord) {
@@ -1278,31 +1177,94 @@ func sortComputeLeasesDesc(leases []ComputeLeaseRecord) {
 	})
 }
 
-// loadOpenComputeLeasesLocked returns all hydrated non-terminal compute leases
-// (active, pending_ack, stale), bypassing terminal released/expired history.
-// Safe under s.mu.RLock() (never mutates cache state).
-func (s *Service) loadOpenComputeLeasesLocked(now time.Time) []ComputeLeaseRecord {
-	if s.computeLeaseCol == nil {
+// findComputeLeaseIDsByStatesLocked queries TreeDB's native compute_leases.state
+// secondary index for the union of states. Returns (ids, true) on index hit or
+// (nil, false) when an unmigrated read-only database lacks the index.
+// Safe under s.mu.RLock() or s.mu.Lock().
+func (s *Service) findComputeLeaseIDsByStatesLocked(states ...string) ([][]byte, bool) {
+	if s == nil || s.computeLeaseCol == nil || len(states) == 0 {
+		return nil, false
+	}
+	if s.readOnly && !collectionHasIndex(s.computeLeaseCol, "state") {
+		return nil, false
+	}
+	var sets [][][]byte
+	for _, st := range states {
+		ids, err := s.computeLeaseCol.FindByIndexValue("state", st)
+		if err != nil {
+			return nil, false
+		}
+		if len(ids) > 0 {
+			sets = append(sets, ids)
+		}
+	}
+	s.stats.recordIndexed(ColComputeLeases, "state")
+	if len(sets) == 0 {
+		return nil, true
+	}
+	if len(sets) == 1 {
+		return sets[0], true
+	}
+	return unionIDSets(sets...), true
+}
+
+// forEachComputeLeaseByIDsLocked reads and decodes each lease ID using a single
+// reusable doccodec.Reader and scratch buffer, avoiding per-doc reader allocations.
+func (s *Service) forEachComputeLeaseByIDsLocked(ids [][]byte, fn func(ComputeLeaseRecord)) {
+	if len(ids) == 0 || s == nil || s.computeLeaseCol == nil {
+		return
+	}
+	reader, err := doccodec.NewReader(s.computeLeaseCol)
+	if err != nil {
+		return
+	}
+	defer reader.Close()
+
+	var buf []byte
+	for _, id := range ids {
+		raw, nextBuf, found, err := reader.GetIntoJSON(id, buf)
+		buf = nextBuf
+		if err != nil || !found || len(raw) == 0 {
+			continue
+		}
+		var rec ComputeLeaseRecord
+		if DecodeComputeLeaseRecord(raw, &rec) == nil && rec.LeaseID != "" {
+			fn(rec)
+		}
+	}
+}
+
+// loadComputeLeasesByStatesLocked loads and hydrates compute leases matching
+// any of the persisted states via TreeDB's native "state" secondary index,
+// falling back to a collection scan only if the index is unavailable.
+// Safe under s.mu.RLock() or s.mu.Lock().
+func (s *Service) loadComputeLeasesByStatesLocked(now time.Time, states ...string) []ComputeLeaseRecord {
+	if s == nil || s.computeLeaseCol == nil || len(states) == 0 {
 		return nil
 	}
-	if !s.readOnly && s.computeLeaseCacheLoaded {
-		if len(s.computeOpenLeaseIDs) == 0 {
+	if ids, ok := s.findComputeLeaseIDsByStatesLocked(states...); ok {
+		if len(ids) == 0 {
 			return nil
 		}
-		leases := make([]ComputeLeaseRecord, 0, len(s.computeOpenLeaseIDs))
-		for id := range s.computeOpenLeaseIDs {
-			if raw, ok := s.computeLeaseCache[id]; ok {
-				leases = append(leases, hydrateComputeLease(cloneComputeLeaseRecord(raw), now))
-			}
-		}
+		leases := make([]ComputeLeaseRecord, 0, len(ids))
+		s.forEachComputeLeaseByIDsLocked(ids, func(rec ComputeLeaseRecord) {
+			leases = append(leases, hydrateComputeLease(rec, now))
+		})
 		sortComputeLeasesDesc(leases)
 		return leases
 	}
+	s.stats.recordFullScan()
 	var leases []ComputeLeaseRecord
 	_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
 		var l ComputeLeaseRecord
-		if DecodeComputeLeaseRecord(doc, &l) == nil && l.LeaseID != "" && !isTerminalComputeLeaseState(l.State) {
-			leases = append(leases, hydrateComputeLease(l, now))
+		if DecodeComputeLeaseRecord(doc, &l) != nil || l.LeaseID == "" {
+			return nil
+		}
+		for _, want := range states {
+			if l.State == want {
+				leases = append(leases, hydrateComputeLease(l, now))
+				break
+			}
 		}
 		return nil
 	})
@@ -1310,23 +1272,21 @@ func (s *Service) loadOpenComputeLeasesLocked(now time.Time) []ComputeLeaseRecor
 	return leases
 }
 
-// loadComputeLeasesLocked returns all hydrated compute leases (open + terminal).
-// Safe under s.mu.RLock() (never mutates cache state).
+// loadOpenComputeLeasesLocked returns all hydrated non-terminal compute leases
+// (active, pending_ack, stale) via TreeDB's native "state" secondary index,
+// never scanning terminal released/expired history.
+// Safe under s.mu.RLock() or s.mu.Lock().
+func (s *Service) loadOpenComputeLeasesLocked(now time.Time) []ComputeLeaseRecord {
+	return s.loadComputeLeasesByStatesLocked(now, "active", "pending_ack", "stale")
+}
+
+// loadComputeLeasesLocked returns all hydrated compute leases (open + terminal)
+// directly from TreeDB. Safe under s.mu.RLock() or s.mu.Lock().
 func (s *Service) loadComputeLeasesLocked(now time.Time) []ComputeLeaseRecord {
 	if s.computeLeaseCol == nil {
 		return nil
 	}
-	if !s.readOnly && s.computeLeaseCacheLoaded {
-		if len(s.computeLeaseCache) == 0 {
-			return nil
-		}
-		leases := make([]ComputeLeaseRecord, 0, len(s.computeLeaseCache))
-		for _, raw := range s.computeLeaseCache {
-			leases = append(leases, hydrateComputeLease(cloneComputeLeaseRecord(raw), now))
-		}
-		sortComputeLeasesDesc(leases)
-		return leases
-	}
+	s.stats.recordFullScan()
 	var leases []ComputeLeaseRecord
 	_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
 		var l ComputeLeaseRecord
@@ -2476,12 +2436,22 @@ func (s *Service) ListComputeLeases(_ context.Context, hostID, agentID, status s
 	}
 
 	s.mu.RLock()
+	now := s.nowFn()
 	var all []ComputeLeaseRecord
 	switch st {
-	case "open", "active", "pending_ack", "stale":
-		all = s.loadOpenComputeLeasesLocked(s.nowFn())
+	case "open":
+		all = s.loadOpenComputeLeasesLocked(now)
+	case "active":
+		all = s.loadComputeLeasesByStatesLocked(now, "active")
+	case "pending_ack":
+		all = s.loadComputeLeasesByStatesLocked(now, "pending_ack")
+	case "stale":
+		// Active leases may hydrate to stale once past expires_at/affirm_deadline.
+		all = s.loadComputeLeasesByStatesLocked(now, "active", "stale")
+	case "released", "expired":
+		all = s.loadComputeLeasesByStatesLocked(now, st)
 	default:
-		all = s.loadComputeLeasesLocked(s.nowFn())
+		all = s.loadComputeLeasesLocked(now)
 	}
 	s.mu.RUnlock()
 

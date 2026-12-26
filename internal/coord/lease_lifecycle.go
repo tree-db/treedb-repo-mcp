@@ -93,15 +93,12 @@ func (s *Service) pruneTerminalComputeLeasesLocked(nowUnix int64, retention time
 		retentionSec = 1
 	}
 	var toDelete []string
-	if s.computeLeaseCacheLoaded {
-		for id, rec := range s.computeLeaseCache {
-			if !isTerminalComputeLeaseState(rec.State) {
-				continue
+	if ids, ok := s.findComputeLeaseIDsByStatesLocked("released", "expired"); ok {
+		s.forEachComputeLeaseByIDsLocked(ids, func(rec ComputeLeaseRecord) {
+			if isTerminalComputeLeaseState(rec.State) && computeLeaseTerminalAgeSec(rec, nowUnix) >= retentionSec {
+				toDelete = append(toDelete, rec.LeaseID)
 			}
-			if computeLeaseTerminalAgeSec(rec, nowUnix) >= retentionSec {
-				toDelete = append(toDelete, id)
-			}
-		}
+		})
 	} else {
 		_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
 			var rec ComputeLeaseRecord
@@ -178,28 +175,20 @@ func (s *Service) PruneStaleLeases(_ context.Context, retention time.Duration) (
 		})
 	}
 	if s.computeLeaseCol != nil {
-		if s.computeLeaseCacheLoaded {
-			for id, rec := range s.computeLeaseCache {
-				if shouldPruneComputeLease(rec, now, retentionSec, terminalRetentionSec) {
-					pruneComputeIDs = append(pruneComputeIDs, id)
-				}
-			}
-		} else {
-			_ = doccodec.ForEachJSON(s.computeLeaseCol, 0, func(id, raw []byte) error {
-				var rec ComputeLeaseRecord
-				if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
-					return nil
-				}
-				if shouldPruneComputeLease(rec, now, retentionSec, terminalRetentionSec) {
-					lid := rec.LeaseID
-					if lid == "" {
-						lid = string(id)
-					}
-					pruneComputeIDs = append(pruneComputeIDs, lid)
-				}
+		_ = doccodec.ForEachJSON(s.computeLeaseCol, 0, func(id, raw []byte) error {
+			var rec ComputeLeaseRecord
+			if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
 				return nil
-			})
-		}
+			}
+			if shouldPruneComputeLease(rec, now, retentionSec, terminalRetentionSec) {
+				lid := rec.LeaseID
+				if lid == "" {
+					lid = string(id)
+				}
+				pruneComputeIDs = append(pruneComputeIDs, lid)
+			}
+			return nil
+		})
 	}
 	s.mu.RUnlock()
 

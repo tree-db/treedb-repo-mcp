@@ -892,9 +892,6 @@ func TestComputeLeaseReadOnlyObservesExternalWrites(t *testing.T) {
 		t.Fatalf("OpenOnManager(readOnly): %v", err)
 	}
 	roSvc.SetNowFunc(func() time.Time { return now })
-	if roSvc.computeLeaseCacheLoaded || roSvc.computeLeaseCache != nil || roSvc.computeOpenLeaseIDs != nil {
-		t.Fatalf("readOnly service must never populate computeLeaseCache")
-	}
 
 	// Initially 0 leases visible from readOnly.
 	if leases, err := roSvc.ListComputeLeases(ctx, "host111", "", "all"); err != nil || len(leases) != 0 {
@@ -935,60 +932,44 @@ func TestComputeLeaseReadOnlyObservesExternalWrites(t *testing.T) {
 	if err != nil || len(allAfter) != 1 || allAfter[0].State != "released" {
 		t.Fatalf("expected released lease in readOnly after release, err=%v leases=%+v", err, allAfter)
 	}
-	if roSvc.computeLeaseCacheLoaded || roSvc.computeLeaseCache != nil || roSvc.computeOpenLeaseIDs != nil {
-		t.Fatalf("readOnly service must remain cache-free after reads")
-	}
 }
 
-func assertComputeLeaseCacheMatchesStore(t *testing.T, svc *Service) {
+func assertComputeLeaseNativeStateIndexMatchesStore(t *testing.T, svc *Service) {
 	t.Helper()
 	svc.mu.RLock()
 	defer svc.mu.RUnlock()
-	if !svc.computeLeaseCacheLoaded {
-		t.Fatalf("expected computeLeaseCacheLoaded=true on RW service")
-	}
-	disk := make(map[string]ComputeLeaseRecord)
+	diskByState := make(map[string]map[string]struct{})
 	if err := forEachDoc(svc.computeLeaseCol, func(_, doc []byte) error {
 		var l ComputeLeaseRecord
 		if err := DecodeComputeLeaseRecord(doc, &l); err != nil {
 			return err
 		}
-		disk[l.LeaseID] = l
+		if diskByState[l.State] == nil {
+			diskByState[l.State] = make(map[string]struct{})
+		}
+		diskByState[l.State][l.LeaseID] = struct{}{}
 		return nil
 	}); err != nil {
 		t.Fatalf("scan computeLeaseCol: %v", err)
 	}
-	if len(svc.computeLeaseCache) != len(disk) {
-		t.Fatalf("cache len=%d != disk len=%d", len(svc.computeLeaseCache), len(disk))
-	}
-	wantOpen := 0
-	for id, dRec := range disk {
-		cRec, ok := svc.computeLeaseCache[id]
+	for _, st := range []string{"active", "pending_ack", "stale", "released", "expired"} {
+		ids, ok := svc.findComputeLeaseIDsByStatesLocked(st)
 		if !ok {
-			t.Fatalf("lease %s present on disk but missing from cache", id)
+			t.Fatalf("expected native state index hit for state=%q", st)
 		}
-		if cRec.State != dRec.State || cRec.UpdatedAt != dRec.UpdatedAt || cRec.ExpiresAt != dRec.ExpiresAt ||
-			cRec.AffirmCount != dRec.AffirmCount || len(cRec.Overrides) != len(dRec.Overrides) {
-			t.Fatalf("cache drift for %s: cache=%+v disk=%+v", id, cRec, dRec)
+		want := diskByState[st]
+		if len(ids) != len(want) {
+			t.Fatalf("state index %q len=%d != disk len=%d", st, len(ids), len(want))
 		}
-		_, inOpen := svc.computeOpenLeaseIDs[id]
-		if isTerminalComputeLeaseState(dRec.State) {
-			if inOpen {
-				t.Fatalf("terminal lease %s (state=%s) should not be in computeOpenLeaseIDs", id, dRec.State)
-			}
-		} else {
-			wantOpen++
-			if !inOpen {
-				t.Fatalf("non-terminal lease %s (state=%s) missing from computeOpenLeaseIDs", id, dRec.State)
+		for _, id := range ids {
+			if _, exists := want[string(id)]; !exists {
+				t.Fatalf("state index %q returned unexpected lease %q", st, string(id))
 			}
 		}
-	}
-	if len(svc.computeOpenLeaseIDs) != wantOpen {
-		t.Fatalf("computeOpenLeaseIDs len=%d want %d", len(svc.computeOpenLeaseIDs), wantOpen)
 	}
 }
 
-func TestComputeLeaseCacheCoherenceAndReopen(t *testing.T) {
+func TestComputeLeaseNativeStateIndexCoherenceAndReopen(t *testing.T) {
 	ctx := context.Background()
 	svc, closeFn := openTestCoord(t)
 	defer closeFn()
@@ -1007,7 +988,7 @@ func TestComputeLeaseCacheCoherenceAndReopen(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("register host111: %v", err)
 	}
-	assertComputeLeaseCacheMatchesStore(t, svc)
+	assertComputeLeaseNativeStateIndexMatchesStore(t, svc)
 
 	// 1. Acquire -> Heartbeat -> Affirm -> Release.
 	acq1, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
@@ -1016,7 +997,7 @@ func TestComputeLeaseCacheCoherenceAndReopen(t *testing.T) {
 	if err != nil || !acq1.Acquired {
 		t.Fatalf("acquire 1: err=%v res=%+v", err, acq1)
 	}
-	assertComputeLeaseCacheMatchesStore(t, svc)
+	assertComputeLeaseNativeStateIndexMatchesStore(t, svc)
 
 	now = now.Add(2 * time.Minute)
 	if _, err := svc.HeartbeatComputeLease(ctx, ComputeHeartbeatInput{
@@ -1024,16 +1005,16 @@ func TestComputeLeaseCacheCoherenceAndReopen(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("heartbeat 1: %v", err)
 	}
-	assertComputeLeaseCacheMatchesStore(t, svc)
+	assertComputeLeaseNativeStateIndexMatchesStore(t, svc)
 
 	if _, err := svc.AffirmComputeLease(ctx, ComputeAffirmInput{
 		LeaseID: acq1.Lease.LeaseID, AgentID: "agy-1", Reason: "steady progress",
 	}); err != nil {
 		t.Fatalf("affirm 1: %v", err)
 	}
-	assertComputeLeaseCacheMatchesStore(t, svc)
+	assertComputeLeaseNativeStateIndexMatchesStore(t, svc)
 
-	// Queue two waiters so releasing/declining tests pending_ack + decline + accept!
+	// Queue two waiters so releasing/declining tests pending_ack + decline + accept.
 	wA, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
 		HostID: "host111", AgentID: "agy-a", Workload: "go-test-race", Slots: 2, WaitIfBusy: true, TTLSec: 600,
 	})
@@ -1053,7 +1034,7 @@ func TestComputeLeaseCacheCoherenceAndReopen(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("release 1: %v", err)
 	}
-	assertComputeLeaseCacheMatchesStore(t, svc)
+	assertComputeLeaseNativeStateIndexMatchesStore(t, svc)
 
 	offersA, err := svc.ListComputeLeases(ctx, "host111", "agy-a", "pending_ack")
 	if err != nil || len(offersA) != 1 {
@@ -1066,7 +1047,7 @@ func TestComputeLeaseCacheCoherenceAndReopen(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("decline A: %v", err)
 	}
-	assertComputeLeaseCacheMatchesStore(t, svc)
+	assertComputeLeaseNativeStateIndexMatchesStore(t, svc)
 
 	offersB, err := svc.ListComputeLeases(ctx, "host111", "agy-b", "pending_ack")
 	if err != nil || len(offersB) != 1 {
@@ -1079,7 +1060,7 @@ func TestComputeLeaseCacheCoherenceAndReopen(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("accept B: %v", err)
 	}
-	assertComputeLeaseCacheMatchesStore(t, svc)
+	assertComputeLeaseNativeStateIndexMatchesStore(t, svc)
 
 	// Override agy-b -> transitions active -> released with Overrides audit entry.
 	if _, err := svc.OverrideComputeLease(ctx, ComputeOverrideInput{
@@ -1087,7 +1068,7 @@ func TestComputeLeaseCacheCoherenceAndReopen(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("override B: %v", err)
 	}
-	assertComputeLeaseCacheMatchesStore(t, svc)
+	assertComputeLeaseNativeStateIndexMatchesStore(t, svc)
 
 	// Acquire a short lease -> let it expire -> PruneStaleLeases after 25h.
 	shortLease, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
@@ -1096,21 +1077,38 @@ func TestComputeLeaseCacheCoherenceAndReopen(t *testing.T) {
 	if err != nil || !shortLease.Acquired {
 		t.Fatalf("acquire shortLease: err=%v res=%+v", err, shortLease)
 	}
-	assertComputeLeaseCacheMatchesStore(t, svc)
+	assertComputeLeaseNativeStateIndexMatchesStore(t, svc)
 
-	// Test reopenCollectionLocked reloads cache cleanly.
-	svc.mu.Lock()
-	svc.reopenCollectionLocked(svc.computeLeaseCol)
-	svc.mu.Unlock()
-	assertComputeLeaseCacheMatchesStore(t, svc)
+	// Verify hot-path reads use native TreeDB compute_leases.state index with zero full scans.
+	beforeSnap := svc.stats.snapshot()
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatalf("AdvanceComputeWaitlist: %v", err)
+	}
+	if _, err := svc.ListComputeLeases(ctx, "host111", "", "open"); err != nil {
+		t.Fatalf("ListComputeLeases(open): %v", err)
+	}
+	if _, err := svc.ListComputeHosts(ctx); err != nil {
+		t.Fatalf("ListComputeHosts: %v", err)
+	}
+	if _, err := svc.ComputePoolSnapshot(ctx); err != nil {
+		t.Fatalf("ComputePoolSnapshot: %v", err)
+	}
+	afterSnap := svc.stats.snapshot()
+	if afterSnap.FullScanQueries != beforeSnap.FullScanQueries {
+		t.Fatalf("expected 0 full scans on hot-path compute reads, delta=%d", afterSnap.FullScanQueries-beforeSnap.FullScanQueries)
+	}
+	if afterSnap.PerIndexHits[ColComputeLeases+".state"] <= beforeSnap.PerIndexHits[ColComputeLeases+".state"] {
+		t.Fatalf("expected compute_leases.state native index hits to increase, before=%d after=%d",
+			beforeSnap.PerIndexHits[ColComputeLeases+".state"], afterSnap.PerIndexHits[ColComputeLeases+".state"])
+	}
 
-	// Advance 25h and prune stale lease -> verify cache + disk agree.
+	// Advance 25h and prune stale lease -> verify index + disk agree.
 	now = now.Add(25 * time.Hour)
 	pruneRes, err := svc.PruneStaleLeases(ctx, 0)
 	if err != nil || pruneRes.ComputeLeasesPruned != 1 {
 		t.Fatalf("PruneStaleLeases: err=%v res=%+v", err, pruneRes)
 	}
-	assertComputeLeaseCacheMatchesStore(t, svc)
+	assertComputeLeaseNativeStateIndexMatchesStore(t, svc)
 
 	// Reopen a brand new Service on the same manager (simulating daemon restart).
 	reopened, err := OpenOnManager(svc.manager, svc.flushFn, false)
@@ -1118,7 +1116,7 @@ func TestComputeLeaseCacheCoherenceAndReopen(t *testing.T) {
 		t.Fatalf("OpenOnManager(reopened): %v", err)
 	}
 	reopened.SetNowFunc(func() time.Time { return now })
-	assertComputeLeaseCacheMatchesStore(t, reopened)
+	assertComputeLeaseNativeStateIndexMatchesStore(t, reopened)
 }
 
 func TestComputeLeaseConcurrentReadsMutationsAndCloneIsolation(t *testing.T) {
