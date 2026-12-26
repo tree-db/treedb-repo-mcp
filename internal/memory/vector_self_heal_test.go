@@ -993,4 +993,137 @@ func TestMemoryRecall_ReadOnlyAndFailureCooldownContract(t *testing.T) {
 			t.Fatalf("expected memory_vector_heal_cleanup_warning note, got %v", res.Notes)
 		}
 	})
+
+	t.Run("deduplicated_async_rebuild_honors_recall_and_maintain_deadlines_and_rechecks_after_scheduled_maintain", func(t *testing.T) {
+		st, _ := openTestMemoryStore(t, true)
+		svc := memory.NewService(st)
+		m1, err := svc.Retain(ctx, memory.RetainInput{
+			Namespace: "global",
+			Kind:      "invariant",
+			Title:     "Async deduplicated repair and scheduled maintain recheck",
+			Body:      "Recall honors deadlines during in-flight vector rebuilds, avoids duplicate rebuilds after Maintain, and skips foreign-file GC alerts.",
+		})
+		if err != nil {
+			t.Fatalf("Retain: %v", err)
+		}
+
+		// 1. Healthy graph + foreign .tca file must stay alert-only in TryMaintainIfNeeded
+		// (Compacted=false) rather than scheduling futile maintenance on every sweep.
+		if _, err := st.Maintain(ctx, true, true); err != nil {
+			t.Fatalf("initial Maintain: %v", err)
+		}
+		segDir := agentMemoriesSegmentsDir(st)
+		foreignPath := filepath.Join(segDir, "foreign-alert-only.tca")
+		if err := os.WriteFile(foreignPath, []byte("foreign-alert"), 0o644); err != nil {
+			t.Fatalf("WriteFile(%s): %v", foreignPath, err)
+		}
+		mStats, acquired, err := svc.TryMaintainIfNeeded(ctx)
+		if err != nil || !acquired || mStats.Compacted {
+			_ = os.Remove(foreignPath)
+			t.Fatalf("expected TryMaintainIfNeeded to ignore unrepairable foreign-file GC alert (acquired=%v compacted=%v err=%v)", acquired, mStats.Compacted, err)
+		}
+		_ = os.Remove(foreignPath)
+
+		// 2. Scheduled Store.Maintain repairs a broken vector graph while Recall
+		// is paused post-failed-search: Recall must recheck SearchVectorIndex after
+		// acquiring maintainMu and succeed with 0 Recall-triggered forced rebuilds.
+		isolateAndCorruptVectorIndexAssets(t, ctx, st)
+		var postFailArmed atomic.Bool
+		postFailArmed.Store(true)
+		recallPaused := make(chan struct{})
+		releaseRecall := make(chan struct{})
+		svc.SetVectorPostFailedSearchHookForTest(func(_ context.Context) {
+			if postFailArmed.CompareAndSwap(true, false) {
+				close(recallPaused)
+				<-releaseRecall
+			}
+		})
+
+		recallResCh := make(chan error, 1)
+		go func() {
+			res, rErr := svc.Recall(ctx, memory.RecallOptions{
+				Query:     "Async deduplicated repair and scheduled maintain recheck",
+				Namespace: "global",
+				Mode:      "vector",
+				TopK:      5,
+			})
+			if rErr == nil && (res.Mode != "vector" || len(res.Memories) == 0 || res.Memories[0].ID != m1.ID) {
+				rErr = fmt.Errorf("unexpected Recall result mode=%q memories=%+v", res.Mode, res.Memories)
+			}
+			recallResCh <- rErr
+		}()
+		<-recallPaused
+
+		if _, err := st.Maintain(ctx, true, false); err != nil {
+			close(releaseRecall)
+			t.Fatalf("scheduled Maintain: %v", err)
+		}
+		rebuildsBefore := st.RecallVectorRebuildCount()
+		close(releaseRecall)
+		if rErr := <-recallResCh; rErr != nil {
+			t.Fatalf("Recall after scheduled Maintain failed: %v", rErr)
+		}
+		svc.SetVectorPostFailedSearchHookForTest(nil)
+		if got := st.RecallVectorRebuildCount(); got != rebuildsBefore {
+			t.Fatalf("expected 0 redundant Recall vector rebuilds after scheduled Maintain repaired graph, got delta=%d", got-rebuildsBefore)
+		}
+
+		// 3. In-flight deduplicated rebuild holding maintainMu must NOT block an
+		// expiring Recall context OR an expiring Store.Maintain / MaintainColumnHygieneIfNeeded
+		// context past their deadlines, and finishes repairing cleanly in the background.
+		isolateAndCorruptVectorIndexAssets(t, ctx, st)
+		inRebuild := make(chan struct{})
+		releaseRebuild := make(chan struct{})
+		var rebuildHookArmed atomic.Bool
+		rebuildHookArmed.Store(true)
+		st.SetRecallVectorRepairInRebuildHookForTest(func(_ context.Context) {
+			if rebuildHookArmed.CompareAndSwap(true, false) {
+				close(inRebuild)
+				<-releaseRebuild
+			}
+		})
+		defer st.SetRecallVectorRepairInRebuildHookForTest(nil)
+
+		shortRecallCtx, cancelShortRecall := context.WithTimeout(ctx, 35*time.Millisecond)
+		defer cancelShortRecall()
+		_, shortErr := svc.Recall(shortRecallCtx, memory.RecallOptions{
+			Query:     "Async deduplicated repair and scheduled maintain recheck",
+			Namespace: "global",
+			Mode:      "vector",
+			TopK:      5,
+		})
+		<-inRebuild
+		if !errors.Is(shortErr, context.DeadlineExceeded) && !errors.Is(shortErr, context.Canceled) {
+			close(releaseRebuild)
+			t.Fatalf("expected Recall deadline to return immediately during in-flight rebuild, got %v", shortErr)
+		}
+
+		// Fleet sweep callers (Store.Maintain & Store.MaintainColumnHygieneIfNeeded)
+		// must also honor their deadline while Recall repair holds maintainMu.
+		sweepCtx, cancelSweep := context.WithTimeout(ctx, 25*time.Millisecond)
+		defer cancelSweep()
+		if _, mErr := st.Maintain(sweepCtx, false, false); !errors.Is(mErr, context.DeadlineExceeded) {
+			close(releaseRebuild)
+			t.Fatalf("expected Store.Maintain to honor sweep deadline while maintainMu held, got %v", mErr)
+		}
+
+		// Let the deduplicated background repair complete; joining Recall must
+		// succeed with only 1 total rebuild.
+		close(releaseRebuild)
+		finalRes, err := svc.Recall(ctx, memory.RecallOptions{
+			Query:     "Async deduplicated repair and scheduled maintain recheck",
+			Namespace: "global",
+			Mode:      "vector",
+			TopK:      5,
+		})
+		if err != nil {
+			t.Fatalf("Recall after async repair completed: %v", err)
+		}
+		if finalRes.Mode != "vector" || len(finalRes.Memories) == 0 || finalRes.Memories[0].ID != m1.ID {
+			t.Fatalf("expected Mode=vector with m1, got mode=%q memories=%+v", finalRes.Mode, finalRes.Memories)
+		}
+		if got := st.RecallVectorRebuildCount() - rebuildsBefore; got != 1 {
+			t.Fatalf("expected exactly 1 deduplicated Recall vector rebuild, got %d", got)
+		}
+	})
 }

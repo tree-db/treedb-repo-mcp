@@ -824,7 +824,7 @@ func (s *Service) maintainIfNeeded(ctx context.Context, tryOnly bool) (MaintainS
 			needsMaintain = true
 		}
 	}
-	if !needsMaintain && s.store.NeedsColumnHygiene(ctx) {
+	if !needsMaintain && s.store.NeedsMemoryVectorIndexMaintenance() {
 		needsMaintain = true
 	}
 	if !needsMaintain {
@@ -1024,7 +1024,7 @@ func (s *Service) updateCooldownAfterRetryIfCurrent(attemptSeq uint64, retrySucc
 	}
 }
 
-func (s *Service) tryHealMemoryVectorIndex(ctx context.Context, failEpoch uint64) (healed bool, attemptSeq uint64, cleanupNote string) {
+func (s *Service) tryHealMemoryVectorIndex(ctx context.Context, failEpoch uint64, vOpts collections.VectorIndexSearchOptions) (healed bool, attemptSeq uint64, cleanupNote string) {
 	if s == nil || s.store == nil || s.store.AgentMemories == nil {
 		return false, 0, ""
 	}
@@ -1045,16 +1045,31 @@ func (s *Service) tryHealMemoryVectorIndex(ctx context.Context, failEpoch uint64
 	if s.isHealInCooldown(s.now()) {
 		return false, 0, ""
 	}
-	_ = s.store.AgentMemories.CloseVectorIndexPreparedSearchCache()
-	rebuilt, err := s.store.ForceRebuildVectorIndexForRecallContext(ctx, s.store.AgentMemories)
-	if err != nil && !rebuilt {
-		if !isContextCancelOrDeadlineError(ctx, err) {
-			s.recordHealAttemptOutcome(false, s.now().UnixNano())
-		}
+	col := s.store.AgentMemories
+	rebuilt, alreadyHealthy, seq, err := s.store.RunDeduplicatedRecallVectorRepair(
+		ctx,
+		col,
+		func(repairCtx context.Context) bool {
+			probeOpts := vOpts
+			probeOpts.Context = repairCtx
+			_, probeErr := col.SearchVectorIndex(probeOpts)
+			return probeErr == nil
+		},
+		func(repairCtx context.Context, rebuilt, alreadyHealthy bool, err error) uint64 {
+			if err != nil && !rebuilt && !alreadyHealthy {
+				if !isContextCancelOrDeadlineError(repairCtx, err) {
+					s.recordHealAttemptOutcome(false, s.now().UnixNano())
+				}
+				return 0
+			}
+			outSeq := s.recordHealAttemptOutcome(true, 0)
+			s.healEpoch.Add(1)
+			return outSeq
+		},
+	)
+	if err != nil && !rebuilt && !alreadyHealthy {
 		return false, 0, ""
 	}
-	seq := s.recordHealAttemptOutcome(true, 0)
-	s.healEpoch.Add(1)
 	if err != nil {
 		cleanupNote = "memory_vector_heal_cleanup_warning: " + err.Error()
 	}
@@ -2350,7 +2365,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 						return RecallResponse{}, err
 					}
 					if _, empty := store.CollectionLiveDocsForVectorPolicy(s.store.AgentMemories); !empty {
-						healed, attemptSeq, cleanupNote := s.tryHealMemoryVectorIndex(ctx, preSearchHealEpoch)
+						healed, attemptSeq, cleanupNote := s.tryHealMemoryVectorIndex(ctx, preSearchHealEpoch, vOpts)
 						if cleanupNote != "" {
 							resp.Notes = append(resp.Notes, cleanupNote)
 						}

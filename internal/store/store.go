@@ -212,11 +212,15 @@ type Store struct {
 	serverMemoryCompat bool
 	durabilityProfile  treedb.Profile
 
-	backend *backenddb.DB
-	closeDB func() error
-	closeMu sync.RWMutex
-	closed  bool
-	manager *collections.CollectionManager
+	backend       *backenddb.DB
+	closeDB       func() error
+	closeMu       sync.RWMutex
+	closingAtomic atomic.Bool
+	closed        bool
+	closeCancelMu sync.Mutex
+	closeCtx      context.Context
+	closeCancel   context.CancelFunc
+	manager       *collections.CollectionManager
 
 	// Optional test seam for gcColumnAssetsWithRetry; nil in production.
 	columnAssetGCFn func(ctx context.Context, col *collections.Collection, opts collections.ColumnAssetGCOptions) (collections.ColumnAssetGCStats, error)
@@ -243,6 +247,10 @@ type Store struct {
 	reachFullRebuildRowsSkipped atomic.Int64
 	reachFullRebuildRowsDeleted atomic.Int64
 	maintainMu                  contextMutex
+	recallRepairMu              sync.Mutex
+	recallRepairFlights         map[*collections.Collection]*recallVectorRepairFlight
+	recallRepairHook            atomic.Pointer[func(context.Context)]
+	recallRebuildCount          atomic.Uint64
 	leafPackUnsupported         atomic.Bool
 	repoVectorHealthy           atomic.Pointer[repoVectorPolicyStamp]
 	hygieneStampMu              sync.RWMutex
@@ -977,12 +985,38 @@ func (s *Store) InsertBatchWithVectors(col *collections.Collection, ids, retaine
 	return err
 }
 
+func (s *Store) backgroundRepairContext() context.Context {
+	s.closeCancelMu.Lock()
+	defer s.closeCancelMu.Unlock()
+	if s.closingAtomic.Load() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}
+	if s.closeCtx == nil {
+		s.closeCtx, s.closeCancel = context.WithCancel(context.Background())
+	}
+	return s.closeCtx
+}
+
+func (s *Store) cancelBackgroundRepairContext() {
+	s.closeCancelMu.Lock()
+	cancel := s.closeCancel
+	s.closeCancel = nil
+	s.closeCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // Close flushes, closes the collection manager, and cleanly closes TreeDB.
 // Close is idempotent and safe to call more than once.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.closingAtomic.Store(true)
+	s.cancelBackgroundRepairContext()
 	s.closeMu.Lock()
 	defer s.closeMu.Unlock()
 	if s.closed {
@@ -1158,11 +1192,10 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 	if err := ctx.Err(); err != nil {
 		return collections.TextIndexMaintenanceManagerStats{}, err
 	}
-	s.maintainMu.Lock()
-	defer s.maintainMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return collections.TextIndexMaintenanceManagerStats{}, err
+	if !s.maintainMu.LockContext(ctx) {
+		return collections.TextIndexMaintenanceManagerStats{}, ctx.Err()
 	}
+	defer s.maintainMu.Unlock()
 	stats, err := runMaintainRetryLoop(ctx, func(ctx context.Context) (collections.TextIndexMaintenanceManagerStats, error) {
 		if flushErr := s.manager.FlushAll(); flushErr != nil {
 			return collections.TextIndexMaintenanceManagerStats{}, flushErr
@@ -2177,32 +2210,152 @@ func (s *Store) ForceRebuildVectorIndexesContext(ctx context.Context, cols ...*c
 	return s.rebuildVectorIndexesContextWithOptions(ctx, true, true, true, nil, cols...)
 }
 
+type recallVectorRepairFlight struct {
+	done           chan struct{}
+	rebuilt        bool
+	alreadyHealthy bool
+	attemptSeq     uint64
+	err            error
+}
+
+// SetRecallVectorRepairInRebuildHookForTest installs an optional hook invoked
+// inside the deduplicated Recall vector repair worker after acquiring maintainMu
+// and before tearing down prepared search caches / rebuilding the vector graph.
+func (s *Store) SetRecallVectorRepairInRebuildHookForTest(fn func(context.Context)) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.recallRepairHook.Store(nil)
+		return
+	}
+	s.recallRepairHook.Store(&fn)
+}
+
+// RecallVectorRebuildCount reports how many Recall-triggered forced vector
+// rebuild passes were executed on s.
+func (s *Store) RecallVectorRebuildCount() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.recallRebuildCount.Load()
+}
+
+// NeedsMemoryVectorIndexMaintenance reports whether AgentMemories requires a
+// vector graph rebuild without treating unrepairable fail-closed column_assets
+// reachability states (such as foreign asset files) as actionable maintenance
+// triggers.
+func (s *Store) NeedsMemoryVectorIndexMaintenance() bool {
+	if s == nil || s.readOnly || !s.HasMemoryVectors() {
+		return false
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed || s.closingAtomic.Load() || s.manager == nil || s.AgentMemories == nil {
+		return false
+	}
+	liveDocs, definitelyEmpty := CollectionLiveDocsForVectorPolicy(s.AgentMemories)
+	if definitelyEmpty {
+		return false
+	}
+	vs, vsErr := s.AgentMemories.VectorIndexStatus(VectorIndexName)
+	return vsErr != nil || ShouldRebuildVectorIndex(vs, liveDocs, false)
+}
+
+// RunDeduplicatedRecallVectorRepair executes or joins a single store-owned
+// background vector-index repair flight for col so canceled Recall callers and
+// MCP fan-out deadlines return immediately when waitCtx expires, even while
+// prepared-cache teardown or RebuildVectorIndex is in flight. After acquiring
+// maintainMu, recheckLocked (if non-nil) re-runs the failed search so a
+// concurrent scheduled maintenance pass that just repaired col avoids a second
+// redundant rebuild.
+func (s *Store) RunDeduplicatedRecallVectorRepair(
+	waitCtx context.Context,
+	col *collections.Collection,
+	recheckLocked func(context.Context) bool,
+	onComplete func(repairCtx context.Context, rebuilt, alreadyHealthy bool, err error) uint64,
+) (rebuilt bool, alreadyHealthy bool, attemptSeq uint64, err error) {
+	if s == nil || s.readOnly || !s.HasEmbedder() || col == nil {
+		return false, false, 0, nil
+	}
+	if waitCtx == nil {
+		waitCtx = context.Background()
+	}
+	if err := waitCtx.Err(); err != nil {
+		return false, false, 0, err
+	}
+
+	s.recallRepairMu.Lock()
+	flight := s.recallRepairFlights[col]
+	if flight == nil {
+		s.closeMu.RLock()
+		if s.closed || s.closingAtomic.Load() || s.manager == nil {
+			s.closeMu.RUnlock()
+			s.recallRepairMu.Unlock()
+			return false, false, 0, backenddb.ErrClosed
+		}
+		repairCtx := s.backgroundRepairContext()
+		flight = &recallVectorRepairFlight{done: make(chan struct{})}
+		if s.recallRepairFlights == nil {
+			s.recallRepairFlights = make(map[*collections.Collection]*recallVectorRepairFlight, 1)
+		}
+		s.recallRepairFlights[col] = flight
+		go func(f *recallVectorRepairFlight) {
+			defer func() {
+				if onComplete != nil {
+					f.attemptSeq = onComplete(repairCtx, f.rebuilt, f.alreadyHealthy, f.err)
+				}
+				s.recallRepairMu.Lock()
+				if s.recallRepairFlights[col] == f {
+					delete(s.recallRepairFlights, col)
+				}
+				s.recallRepairMu.Unlock()
+				close(f.done)
+				s.closeMu.RUnlock()
+			}()
+			if !s.maintainMu.LockContext(repairCtx) {
+				f.err = repairCtx.Err()
+				return
+			}
+			defer s.maintainMu.Unlock()
+			if s.closingAtomic.Load() {
+				f.err = backenddb.ErrClosed
+				return
+			}
+			if recheckLocked != nil && recheckLocked(repairCtx) {
+				f.alreadyHealthy = true
+				return
+			}
+			if hook := s.recallRepairHook.Load(); hook != nil && *hook != nil {
+				(*hook)(repairCtx)
+			}
+			if err := repairCtx.Err(); err != nil {
+				f.err = err
+				return
+			}
+			_ = col.CloseVectorIndexPreparedSearchCache()
+			s.recallRebuildCount.Add(1)
+			f.rebuilt, f.err = s.rebuildVectorIndexesContextLockedWithWork(repairCtx, true, true, true, nil, true, false, col)
+		}(flight)
+	}
+	s.recallRepairMu.Unlock()
+
+	select {
+	case <-flight.done:
+		if err := waitCtx.Err(); err != nil {
+			return false, false, 0, err
+		}
+		return flight.rebuilt, flight.alreadyHealthy, flight.attemptSeq, flight.err
+	case <-waitCtx.Done():
+		return false, false, 0, waitCtx.Err()
+	}
+}
+
 // ForceRebuildVectorIndexForRecallContext performs a context-cancellable forced
 // vector graph rebuild for a single collection on the live Recall self-heal path.
-// It uses context-aware maintenance lock admission so expired Recall contexts
-// stop waiting immediately, and reports rebuilt=true whenever a new vector graph
-// was published even if post-rebuild fallback/GC cleanup returned an error.
 func (s *Store) ForceRebuildVectorIndexForRecallContext(ctx context.Context, col *collections.Collection) (bool, error) {
-	if s == nil || s.readOnly || !s.HasEmbedder() || col == nil {
-		return false, nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	if !s.maintainMu.LockContext(ctx) {
-		return false, ctx.Err()
-	}
-	defer s.maintainMu.Unlock()
-	s.closeMu.RLock()
-	closed := s.closed || s.manager == nil
-	s.closeMu.RUnlock()
-	if closed {
-		return false, backenddb.ErrClosed
-	}
-	return s.rebuildVectorIndexesContextLockedWithWork(ctx, true, true, true, nil, true, false, col)
+	rebuilt, alreadyHealthy, _, err := s.RunDeduplicatedRecallVectorRepair(ctx, col, nil, nil)
+	return rebuilt || alreadyHealthy, err
 }
 
 type colHygieneProbeSnapshot struct {
@@ -2763,7 +2916,9 @@ func (s *Store) MaintainColumnHygieneIfNeeded(ctx context.Context) (bool, error)
 	if !s.NeedsColumnHygiene(ctx) {
 		return false, nil
 	}
-	s.maintainMu.Lock()
+	if !s.maintainMu.LockContext(ctx) {
+		return false, ctx.Err()
+	}
 	defer s.maintainMu.Unlock()
 	s.closeMu.RLock()
 	skip = s.closed || s.readOnly || s.manager == nil || !s.HasEmbedder()
