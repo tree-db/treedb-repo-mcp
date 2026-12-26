@@ -628,6 +628,8 @@ func matchesTextSelect(low string) bool {
 		strings.Contains(low, "select(") ||
 		strings.Contains(low, "select!") ||
 		strings.Contains(low, "promise.race") ||
+		strings.Contains(low, "promise.allsettled") ||
+		strings.Contains(low, "promise.any") ||
 		strings.Contains(low, "asyncio.wait(") ||
 		strings.Contains(low, "asyncio.gather(")
 }

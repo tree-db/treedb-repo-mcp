@@ -29,7 +29,7 @@ func extractVueWithEdges(path string, src []byte) ([]Symbol, []Edge, error) {
 		if len(bytes.TrimSpace(body)) == 0 {
 			continue
 		}
-		syms, edges, err := extractTreeSitterWithEdges(blk.lang, path, body)
+		syms, edges, err := extractJSTSWithEdges(blk.lang, path, body)
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -60,7 +60,9 @@ func resolveVueScriptLang(rawLang string) string {
 	switch strings.ToLower(strings.TrimSpace(rawLang)) {
 	case "", "js", "jsx", "mjs", "cjs", "javascript":
 		return "javascript"
-	case "ts", "tsx", "mts", "cts", "typescript":
+	case "tsx":
+		return "tsx"
+	case "ts", "mts", "cts", "typescript":
 		return "typescript"
 	default:
 		return ""
