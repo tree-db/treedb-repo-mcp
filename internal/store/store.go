@@ -2053,6 +2053,11 @@ func ShouldRebuildVectorIndexReason(status collections.VectorIndexStatus, liveDo
 	if status.BaseGraphGeneration == 0 {
 		return true, "no_base_graph"
 	}
+	if status.State == collections.VectorIndexStateColumnGraphUnavailable ||
+		(status.RebuildNeeded && status.Reason != collections.VectorIndexReasonColumnGraphUnsupportedVisibility) {
+		return true, fmt.Sprintf("unhealthy_base_graph(online_delta=%t,loaded=%t,rebuild=%t,state=%s,reason=%s)",
+			status.OnlineDeltaActive, status.Loaded, status.RebuildNeeded, status.State, status.Reason)
+	}
 	if !status.OnlineDeltaActive {
 		if !status.Loaded || status.RebuildNeeded {
 			return true, fmt.Sprintf("online_delta_inactive(loaded=%t,rebuild=%t,state=%s,reason=%s)", status.Loaded, status.RebuildNeeded, status.State, status.Reason)
@@ -2119,10 +2124,12 @@ func (s *Store) RebuildVectorIndexesContextWithLogf(ctx context.Context, logf fu
 }
 
 // ForceRebuildVectorIndexesContext flushes pending collection writes and forces
-// a full vector graph rebuild (folding any active online_delta) plus
-// single-generation ColumnAssetGC for every non-clean collection in cols.
+// a full vector graph rebuild (folding any active online_delta and regenerating
+// base/quantized/search-pack assets even when VectorIndexStatus reported
+// Loaded: true) plus single-generation ColumnAssetGC for every non-empty
+// rebuild-eligible collection in cols.
 func (s *Store) ForceRebuildVectorIndexesContext(ctx context.Context, cols ...*collections.Collection) error {
-	return s.rebuildVectorIndexesContext(ctx, true, true, nil, cols...)
+	return s.rebuildVectorIndexesContextWithOptions(ctx, true, true, true, nil, cols...)
 }
 
 type colHygieneProbeSnapshot struct {
@@ -2131,9 +2138,10 @@ type colHygieneProbeSnapshot struct {
 	mutationParts     uint64
 	baseGraphGen      uint64
 	baseGraphGenKnown bool
+	vectorHealthy     bool
 }
 
-func snapshotColHygieneState(col *collections.Collection) colHygieneProbeSnapshot {
+func (s *Store) snapshotColHygieneState(col *collections.Collection) colHygieneProbeSnapshot {
 	if col == nil {
 		return colHygieneProbeSnapshot{}
 	}
@@ -2146,12 +2154,36 @@ func snapshotColHygieneState(col *collections.Collection) colHygieneProbeSnapsho
 		manifestGen:   cs.ActiveManifest.Generation,
 		mutationParts: cs.PhysicalMutationParts,
 	}
+	var (
+		vs       collections.VectorIndexStatus
+		vsErr    error
+		probedVS bool
+	)
 	if len(col.Meta().VectorIndexes) > 0 {
-		if vs, err := col.VectorIndexStatus(VectorIndexName); err == nil {
+		vs, vsErr = col.VectorIndexStatus(VectorIndexName)
+		probedVS = true
+		if vsErr == nil {
 			snap.baseGraphGen = vs.BaseGraphGeneration
 			snap.baseGraphGenKnown = true
 		}
 	}
+	if !s.canRebuildVectorIndexForCol(col, false) {
+		snap.vectorHealthy = true
+		return snap
+	}
+	liveDocs, definitelyEmpty := CollectionLiveDocsForVectorPolicy(col)
+	if definitelyEmpty {
+		snap.vectorHealthy = true
+		return snap
+	}
+	if !probedVS {
+		vs, vsErr = col.VectorIndexStatus(VectorIndexName)
+		if vsErr == nil {
+			snap.baseGraphGen = vs.BaseGraphGeneration
+			snap.baseGraphGenKnown = true
+		}
+	}
+	snap.vectorHealthy = vsErr == nil && !ShouldRebuildVectorIndex(vs, liveDocs, false)
 	return snap
 }
 
@@ -2407,6 +2439,13 @@ func (s *Store) collectionNeedsColumnHygieneAtSnapshot(ctx context.Context, col 
 	if closeErr != nil || dryErr != nil || dry.SegmentsEligible > 0 || !dry.Plan.Complete {
 		return true
 	}
+	if s.canRebuildVectorIndexForCol(col, false) {
+		if liveDocs, definitelyEmpty := CollectionLiveDocsForVectorPolicy(col); !definitelyEmpty {
+			if vs, vsErr := col.VectorIndexStatus(VectorIndexName); vsErr != nil || ShouldRebuildVectorIndex(vs, liveDocs, false) {
+				return true
+			}
+		}
+	}
 	pendingScope := s.scopeEmbeddingPendingForCol(col)
 	if !pendingScope && !isPartCompactionUnmergeableAtCurrentGen(cs, hasStamp, stamp) {
 		partUB := reachabilityLivePartUpperBound(dry.Plan)
@@ -2435,15 +2474,16 @@ func (s *Store) collectionNeedsColumnHygieneAtSnapshot(ctx context.Context, col 
 			}
 		}
 	}
-	// Latch clean stamp only when 0 debt and 0 snapshot pins were confirmed,
-	// scope embeddings are not pending backfill, and no concurrent commit
-	// mutated the collection's manifest during the probe.
+	// Latch clean stamp only when 0 debt, healthy vector state, and 0 snapshot
+	// pins were confirmed, scope embeddings are not pending backfill, and no
+	// concurrent commit mutated the collection's manifest during the probe.
 	if !pendingScope && colSegsOK && dry.Plan.Sources.PinnedRefs == 0 {
-		csNow := col.Meta().Options.ColumnStore
 		colSegsNow, segOKNow, _ := countColumnAssetSegmentsInDir(ctx, colDir)
-		if segOKNow && colSegsNow == colSegs && csNow != nil && csNow.ActiveManifest != nil &&
-			csNow.ActiveManifest.Generation == manifestGenBefore &&
-			csNow.PhysicalMutationParts == mutationPartsBefore {
+		afterSnap := s.snapshotColHygieneState(col)
+		if segOKNow && colSegsNow == colSegs && afterSnap.valid && afterSnap.vectorHealthy &&
+			afterSnap.manifestGen == manifestGenBefore &&
+			afterSnap.mutationParts == mutationPartsBefore &&
+			(!baseGraphGenKnown || (afterSnap.baseGraphGenKnown && afterSnap.baseGraphGen == baseGraphGen)) {
 			unmergeableGen := uint64(0)
 			if hasStamp && stamp.unmergeableAtGen == manifestGenBefore && mutationPartsBefore == 0 {
 				unmergeableGen = stamp.unmergeableAtGen
@@ -2451,10 +2491,10 @@ func (s *Store) collectionNeedsColumnHygieneAtSnapshot(ctx context.Context, col 
 			s.setColHygieneStamp(col, colHygieneStamp{
 				manifestGen:       manifestGenBefore,
 				mutationParts:     mutationPartsBefore,
-				baseGraphGen:      baseGraphGen,
+				baseGraphGen:      afterSnap.baseGraphGen,
 				colSegmentFiles:   colSegsNow,
 				unmergeableAtGen:  unmergeableGen,
-				baseGraphGenKnown: baseGraphGenKnown,
+				baseGraphGenKnown: afterSnap.baseGraphGenKnown,
 			})
 		}
 	}
@@ -2542,7 +2582,7 @@ func (s *Store) MaintainColumnHygieneIfNeeded(ctx context.Context) (bool, error)
 	if skip {
 		return false, nil
 	}
-	return s.rebuildVectorIndexesContextLockedWithWork(ctx, false, false, nil, false, true, s.allColumnStoreCollections()...)
+	return s.rebuildVectorIndexesContextLockedWithWork(ctx, false, false, false, nil, false, true, s.allColumnStoreCollections()...)
 }
 
 func (s *Store) compactCollectionColumnStoreLocked(ctx context.Context, col *collections.Collection, opts collections.ColumnStoreCompactOptions) (collections.ColumnStoreCompactStats, error) {
@@ -2581,6 +2621,10 @@ func (s *Store) compactCollectionColumnStoreLocked(ctx context.Context, col *col
 }
 
 func (s *Store) rebuildVectorIndexesContext(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), cols ...*collections.Collection) error {
+	return s.rebuildVectorIndexesContextWithOptions(ctx, force, false, gcAll, logf, cols...)
+}
+
+func (s *Store) rebuildVectorIndexesContextWithOptions(ctx context.Context, force bool, forceEvenIfClean bool, gcAll bool, logf func(format string, args ...any), cols ...*collections.Collection) error {
 	if s.readOnly || !s.HasEmbedder() {
 		return nil
 	}
@@ -2592,16 +2636,16 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, force bool, gcA
 	}
 	s.maintainMu.Lock()
 	defer s.maintainMu.Unlock()
-	_, err := s.rebuildVectorIndexesContextLockedWithWork(ctx, force, gcAll, logf, true, false, cols...)
+	_, err := s.rebuildVectorIndexesContextLockedWithWork(ctx, force, forceEvenIfClean, gcAll, logf, true, false, cols...)
 	return err
 }
 
 func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), cols ...*collections.Collection) error {
-	_, err := s.rebuildVectorIndexesContextLockedWithWork(ctx, force, gcAll, logf, true, false, cols...)
+	_, err := s.rebuildVectorIndexesContextLockedWithWork(ctx, force, false, gcAll, logf, true, false, cols...)
 	return err
 }
 
-func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, force bool, gcAll bool, logf func(format string, args ...any), allowPendingExplicit bool, isolateColErrors bool, cols ...*collections.Collection) (bool, error) {
+func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, force bool, forceEvenIfClean bool, gcAll bool, logf func(format string, args ...any), allowPendingExplicit bool, isolateColErrors bool, cols ...*collections.Collection) (bool, error) {
 	defer s.InvalidateStorageHygieneCache()
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -2934,6 +2978,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		}
 
 		forceColRebuild := force && !it.softBudgetOnly
+		forceColEvenIfClean := forceEvenIfClean && !it.softBudgetOnly
 		didColCompact := false
 		if it.compactParts {
 			cStart := time.Now()
@@ -2960,7 +3005,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 				it.unmergeableAtGen = 0
 				it.partCleanGen = 0
 				if cStats.PartsAfter < DefaultTypedStorageCompactThreshold && cStats.MutationPartsAfter < DefaultTypedStorageCompactThreshold {
-					if postSnap := snapshotColHygieneState(it.col); postSnap.valid {
+					if postSnap := s.snapshotColHygieneState(it.col); postSnap.valid {
 						it.partCleanGen = postSnap.manifestGen
 					}
 				}
@@ -2986,7 +3031,7 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 				cRebuildDur time.Duration
 				err         error
 			)
-			rebuilt, cStatusDur, cRebuildDur, reason, err = s.rebuildCollectionVectorIndexLockedDetailed(ctx, it.col, it.liveDocs, forceColRebuild)
+			rebuilt, cStatusDur, cRebuildDur, reason, err = s.rebuildCollectionVectorIndexLockedDetailed(ctx, it.col, it.liveDocs, forceColRebuild, forceColEvenIfClean)
 			statusDur += cStatusDur
 			rebuildDur += cRebuildDur
 			if reason != "" {
@@ -3011,6 +3056,15 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 				emitLog(err)
 				return false, fmt.Errorf("rebuild vector index on %s: %w", it.colName, err)
 			}
+			if rebuilt && !didColCompact && it.partCleanGen == it.manifestGen {
+				if postSnap := s.snapshotColHygieneState(it.col); postSnap.valid {
+					it.partCleanGen = postSnap.manifestGen
+				}
+			} else if rebuilt && didColCompact && it.partCleanGen != 0 {
+				if postSnap := s.snapshotColHygieneState(it.col); postSnap.valid && postSnap.mutationParts < DefaultTypedStorageCompactThreshold {
+					it.partCleanGen = postSnap.manifestGen
+				}
+			}
 		}
 
 		if it.col == s.RepoChunks && (!it.softBudgetOnly || didColCompact || rebuilt) {
@@ -3028,9 +3082,9 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 				it.probedGC && it.dryErr == nil && it.dry.Plan.Complete &&
 				it.dry.SegmentsEligible == 0 && it.dry.Plan.Sources.PinnedRefs == 0 {
 				colSegsNow, segOKNow, _ := countColumnAssetSegmentsInDir(ctx, filepath.Join(assetRootDir, it.colName))
-				afterSnap := snapshotColHygieneState(it.col)
+				afterSnap := s.snapshotColHygieneState(it.col)
 				if it.hasActiveManifest && it.colSegsOK && segOKNow && colSegsNow == it.colSegs &&
-					afterSnap.valid &&
+					afterSnap.valid && afterSnap.vectorHealthy &&
 					afterSnap.manifestGen == it.manifestGen &&
 					afterSnap.mutationParts == it.mutationParts &&
 					(!it.baseGraphGenKnown || (afterSnap.baseGraphGenKnown && afterSnap.baseGraphGen == it.baseGraphGen)) {
@@ -3176,11 +3230,11 @@ func (s *Store) rebuildVectorIndexesContextLockedWithWork(ctx context.Context, f
 		if evacuatedCleanGen != 0 {
 			assessedPartGen = evacuatedCleanGen
 		}
-		if gcClean && gcSnap.valid && assessedPartGen != 0 && gcSnap.manifestGen == assessedPartGen &&
+		if gcClean && gcSnap.valid && gcSnap.vectorHealthy && assessedPartGen != 0 && gcSnap.manifestGen == assessedPartGen &&
 			(allowPendingByCol[col] || !s.scopeEmbeddingPendingForCol(col)) {
 			colSegsNow, segOKNow, _ := countColumnAssetSegmentsInDir(ctx, filepath.Join(assetRootDir, col.Meta().Name))
-			afterSnap := snapshotColHygieneState(col)
-			if segOKNow && afterSnap.valid &&
+			afterSnap := s.snapshotColHygieneState(col)
+			if segOKNow && afterSnap.valid && afterSnap.vectorHealthy &&
 				afterSnap.manifestGen == gcSnap.manifestGen &&
 				afterSnap.mutationParts == gcSnap.mutationParts &&
 				afterSnap.baseGraphGenKnown == gcSnap.baseGraphGenKnown &&
@@ -3434,11 +3488,11 @@ func selectSoftBudgetCompactionIndexes(cands []softBudgetCompactionCandidate, pr
 }
 
 func (s *Store) rebuildCollectionVectorIndexLocked(ctx context.Context, col *collections.Collection, liveDocs uint64, force bool) (bool, error) {
-	rebuilt, _, _, _, err := s.rebuildCollectionVectorIndexLockedDetailed(ctx, col, liveDocs, force)
+	rebuilt, _, _, _, err := s.rebuildCollectionVectorIndexLockedDetailed(ctx, col, liveDocs, force, false)
 	return rebuilt, err
 }
 
-func (s *Store) rebuildCollectionVectorIndexLockedDetailed(ctx context.Context, col *collections.Collection, liveDocs uint64, force bool) (bool, time.Duration, time.Duration, string, error) {
+func (s *Store) rebuildCollectionVectorIndexLockedDetailed(ctx context.Context, col *collections.Collection, liveDocs uint64, force bool, forceEvenIfClean bool) (bool, time.Duration, time.Duration, string, error) {
 	const maxAttempts = 6
 	sawConcurrentProgress := false
 	var (
@@ -3470,6 +3524,10 @@ func (s *Store) rebuildCollectionVectorIndexLockedDetailed(ctx context.Context, 
 		if statusErr == nil {
 			shouldRebuild, reason := ShouldRebuildVectorIndexReason(status, liveDocs, force)
 			lastReason = reason
+			if !shouldRebuild && forceEvenIfClean {
+				shouldRebuild = true
+				lastReason = "force_rebuild"
+			}
 			if !shouldRebuild {
 				return sawConcurrentProgress, statusDur, rebuildDur, lastReason, nil
 			}
@@ -3708,7 +3766,7 @@ func (s *Store) gcColumnAssetsWithRetry(ctx context.Context, col *collections.Co
 		if err := ctx.Err(); err != nil {
 			return lastStats, lastSnap, err
 		}
-		snapBefore := snapshotColHygieneState(col)
+		snapBefore := s.snapshotColHygieneState(col)
 		var (
 			stats collections.ColumnAssetGCStats
 			err   error
@@ -3830,15 +3888,21 @@ func (s *Store) gcColumnAssetsDetailed(ctx context.Context, col *collections.Col
 	}
 	deletedAny = true
 	if cStats.PartsAfter < DefaultTypedStorageCompactThreshold && cStats.MutationPartsAfter < DefaultTypedStorageCompactThreshold {
-		if postEvacSnap := snapshotColHygieneState(col); postEvacSnap.valid {
+		if postEvacSnap := s.snapshotColHygieneState(col); postEvacSnap.valid {
 			evacuatedCleanGen = postEvacSnap.manifestGen
 		}
 	}
 	if s.canRebuildVectorIndexForCol(col, allowPendingScope) {
 		liveDocs, definitelyEmpty := CollectionLiveDocsForVectorPolicy(col)
 		if !definitelyEmpty {
-			if _, rebuildErr := s.rebuildCollectionVectorIndexLocked(ctx, col, liveDocs, true); rebuildErr != nil {
+			rebuiltAfterEvac, rebuildErr := s.rebuildCollectionVectorIndexLocked(ctx, col, liveDocs, true)
+			if rebuildErr != nil {
 				return false, deletedAny, colHygieneProbeSnapshot{}, 0, fmt.Errorf("rebuild vector index after unknown segment evacuation: %w", rebuildErr)
+			}
+			if rebuiltAfterEvac && evacuatedCleanGen != 0 {
+				if postRebuildSnap := s.snapshotColHygieneState(col); postRebuildSnap.valid && postRebuildSnap.mutationParts < DefaultTypedStorageCompactThreshold {
+					evacuatedCleanGen = postRebuildSnap.manifestGen
+				}
 			}
 		}
 	}

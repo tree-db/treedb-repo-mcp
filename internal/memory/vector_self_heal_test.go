@@ -1,0 +1,723 @@
+package memory_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"treedb.dev/collections"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/memory"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
+)
+
+func agentMemoriesSegmentsDir(st *store.Store) string {
+	dbDir := st.Config().DBDir()
+	root := filepath.Join(dbDir, "column_assets")
+	if store.IsLiveNestedMainDBLayout(dbDir) {
+		root = filepath.Join(dbDir, "maindb", "column_assets")
+	}
+	return filepath.Join(root, store.ColAgentMemories, "column-assets", "assets", "segments")
+}
+
+func snapshotTCASegmentBytes(t *testing.T, segDir string) map[string][]byte {
+	t.Helper()
+	entries, err := os.ReadDir(segDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", segDir, err)
+	}
+	out := make(map[string][]byte, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".tca") {
+			continue
+		}
+		p := filepath.Join(segDir, e.Name())
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", p, err)
+		}
+		out[p] = raw
+	}
+	return out
+}
+
+// isolateAndCorruptVectorIndexAssets forces a fresh out-of-band vector index
+// generation, reclaims prior generations, and overwrites ONLY the newly
+// written vector-index .tca bytes in-place (keeping exact file lengths and
+// leaving base typed-column data bytes intact). It returns a map of original
+// base .tca file contents prior to corruption so callers can also simulate
+// transient base-part corruption for failure-cooldown tests.
+func isolateAndCorruptVectorIndexAssets(t *testing.T, ctx context.Context, st *store.Store) (map[string][]byte, uint64) {
+	t.Helper()
+	if err := st.Manager().FlushAll(); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+	segDir := agentMemoriesSegmentsDir(st)
+	before := snapshotTCASegmentBytes(t, segDir)
+
+	rbStatus, err := st.AgentMemories.RebuildVectorIndex(store.VectorIndexName)
+	if err != nil {
+		t.Fatalf("out-of-band RebuildVectorIndex: %v", err)
+	}
+	genBeforeCorrupt := rbStatus.BaseGraphGeneration
+	if err := st.AgentMemories.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
+	}
+	if err := st.AgentMemories.CloseVectorIndexPreparedSearchCache(); err != nil {
+		t.Fatalf("CloseVectorIndexPreparedSearchCache: %v", err)
+	}
+	if _, err := st.AgentMemories.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{
+		TruncateUnpublishedTails: true,
+	}); err != nil {
+		t.Fatalf("ColumnAssetGC: %v", err)
+	}
+
+	after := snapshotTCASegmentBytes(t, segDir)
+	corruptedAny := false
+	baseFiles := make(map[string][]byte, len(after))
+	for p, rawAfter := range after {
+		rawBefore, existed := before[p]
+		if !existed {
+			corrupted := bytes.Repeat([]byte{0xff}, len(rawAfter))
+			if err := os.WriteFile(p, corrupted, 0o644); err != nil {
+				t.Fatalf("WriteFile(%s): %v", p, err)
+			}
+			corruptedAny = true
+			continue
+		}
+		baseFiles[p] = append([]byte(nil), rawAfter...)
+		if len(rawAfter) > len(rawBefore) {
+			mut := append([]byte(nil), rawAfter...)
+			for i := len(rawBefore); i < len(mut); i++ {
+				mut[i] = 0xff
+			}
+			if err := os.WriteFile(p, mut, 0o644); err != nil {
+				t.Fatalf("WriteFile(%s): %v", p, err)
+			}
+			corruptedAny = true
+		}
+	}
+	if !corruptedAny {
+		t.Fatalf("expected RebuildVectorIndex to write vector-index .tca bytes in %s", segDir)
+	}
+	if err := st.AgentMemories.CloseVectorIndexPreparedSearchCache(); err != nil {
+		t.Fatalf("CloseVectorIndexPreparedSearchCache post-corrupt: %v", err)
+	}
+
+	// Sanity-check that SearchVectorIndex now fails with ErrVectorIndexSearchUnavailable.
+	qVec, err := st.EmbedQuery(ctx, "CommandWAL durability invariant")
+	if err != nil {
+		t.Fatalf("EmbedQuery: %v", err)
+	}
+	sResp, sErr := st.AgentMemories.SearchVectorIndex(collections.VectorIndexSearchOptions{
+		Context:                   ctx,
+		IndexName:                 store.VectorIndexName,
+		Query:                     qVec,
+		TopK:                      5,
+		EfSearch:                  32,
+		QueryMode:                 collections.VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        store.VectorQuantizedIndexName,
+		QuantizedRerankCandidates: 16,
+	})
+	if sErr == nil || (!errors.Is(sErr, collections.ErrVectorIndexSearchUnavailable) && sResp.Status.State != collections.VectorIndexStateColumnGraphUnavailable) {
+		t.Fatalf("expected SearchVectorIndex unavailable/corrupt failure after corruption, got status=%+v err=%v", sResp.Status, sErr)
+	}
+	return baseFiles, genBeforeCorrupt
+}
+
+func hasFallbackNote(notes []string) bool {
+	for _, n := range notes {
+		if strings.Contains(n, "memory_vector_unavailable_fallback") {
+			return true
+		}
+	}
+	return false
+}
+
+func TestMemoryRecall_SelfHealsUnavailableVectorIndexOnFirstQuery(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestMemoryStore(t, true)
+	svc := memory.NewService(st)
+
+	m1, err := svc.Retain(ctx, memory.RetainInput{
+		Namespace:          "global",
+		Kind:               "invariant",
+		Tier:               "semantic",
+		Title:              "TreeDB quantized HNSW vector self-heal",
+		Body:               "ColumnStore vector indexes automatically self-heal corrupted or mismatched schema_hash assets on first Recall.",
+		Tags:               []string{"treedb", "vector"},
+		VerificationStatus: "test_verified",
+	})
+	if err != nil {
+		t.Fatalf("Retain m1: %v", err)
+	}
+	_, err = svc.Retain(ctx, memory.RetainInput{
+		Namespace: "global",
+		Kind:      "fact",
+		Title:     "Unrelated UI theme note",
+		Body:      "Dashboard uses warm cream background palette.",
+		Tags:      []string{"ui"},
+	})
+	if err != nil {
+		t.Fatalf("Retain m2: %v", err)
+	}
+
+	// 1. Hybrid mode self-heals on first query with 0 fallback notes.
+	isolateAndCorruptVectorIndexAssets(t, ctx, st)
+	hybResp, err := svc.Recall(ctx, memory.RecallOptions{
+		Query:     "quantized HNSW vector self-heal schema_hash",
+		Namespace: "global",
+		Mode:      "hybrid",
+		TopK:      5,
+	})
+	if err != nil {
+		t.Fatalf("Recall(hybrid) on corrupted vector index: %v", err)
+	}
+	if hybResp.Mode != "hybrid" {
+		t.Fatalf("expected Mode=hybrid after self-heal, got %q (notes=%v)", hybResp.Mode, hybResp.Notes)
+	}
+	if hasFallbackNote(hybResp.Notes) {
+		t.Fatalf("expected 0 memory_vector_unavailable_fallback notes after self-heal, got %v", hybResp.Notes)
+	}
+	if len(hybResp.Memories) == 0 || hybResp.Memories[0].ID != m1.ID {
+		t.Fatalf("expected m1 (%s) first in hybrid recall, got %+v", m1.ID, hybResp.Memories)
+	}
+
+	// 2. Pure vector mode self-heals on first query without returning an error.
+	isolateAndCorruptVectorIndexAssets(t, ctx, st)
+	vecResp, err := svc.Recall(ctx, memory.RecallOptions{
+		Query:     "quantized HNSW vector self-heal schema_hash",
+		Namespace: "global",
+		Mode:      "vector",
+		TopK:      5,
+	})
+	if err != nil {
+		t.Fatalf("Recall(vector) on corrupted vector index: %v", err)
+	}
+	if vecResp.Mode != "vector" {
+		t.Fatalf("expected Mode=vector after self-heal, got %q (notes=%v)", vecResp.Mode, vecResp.Notes)
+	}
+	if hasFallbackNote(vecResp.Notes) {
+		t.Fatalf("expected 0 fallback notes in vector mode, got %v", vecResp.Notes)
+	}
+	if len(vecResp.Memories) == 0 || vecResp.Memories[0].ID != m1.ID {
+		t.Fatalf("expected m1 (%s) first in vector recall, got %+v", m1.ID, vecResp.Memories)
+	}
+
+	// 3. OnlineDeltaActive == true path (where a live 1-row online delta sits
+	// atop an active BaseGraphGeneration > 0 whose .tca assets then become
+	// corrupt/unavailable on disk, causing SearchVectorIndex to wrap
+	// collections.ErrVectorIndexSearchUnavailable) also self-heals on first query.
+	seedBaseDoc, err := json.Marshal(map[string]any{
+		"id":                  "mem_online_base_seed",
+		"namespace":           "global",
+		"kind":                "fact",
+		"tier":                "semantic",
+		"verification_status": "test_verified",
+		"title":               "Seed base part before isolating base graph TCA range",
+		"tags_text":           "seed",
+		"linked_text":         "",
+		"observations":        "Advances ColumnStore manifest so RebuildVectorIndex emits isolated vector-only TCA bytes.",
+		"body":                "Advances ColumnStore manifest so RebuildVectorIndex emits isolated vector-only TCA bytes.",
+		"active":              true,
+		"valid_from":          int64(1700000000),
+		"updated_at":          int64(1700000000),
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal(seedBaseDoc): %v", err)
+	}
+	seedBaseVecs, err := st.EmbedTexts(ctx, [][]byte{[]byte("Seed base part before isolating base graph TCA range")})
+	if err != nil {
+		t.Fatalf("EmbedTexts(seedBase): %v", err)
+	}
+	if err := st.InsertBatchWithVectors(st.AgentMemories, [][]byte{[]byte("mem_online_base_seed")}, [][]byte{seedBaseDoc}, seedBaseVecs); err != nil {
+		t.Fatalf("InsertBatchWithVectors(seedBase): %v", err)
+	}
+	if err := st.Manager().FlushAll(); err != nil {
+		t.Fatalf("FlushAll(seedBase): %v", err)
+	}
+	segDir := agentMemoriesSegmentsDir(st)
+	beforeBaseGraph := snapshotTCASegmentBytes(t, segDir)
+	if _, err := st.AgentMemories.RebuildVectorIndex(store.VectorIndexName); err != nil {
+		t.Fatalf("RebuildVectorIndex(seedBase): %v", err)
+	}
+	if err := st.AgentMemories.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		t.Fatalf("AdvanceColumnAssetDurableFallback(seedBase): %v", err)
+	}
+	if err := st.AgentMemories.CloseVectorIndexPreparedSearchCache(); err != nil {
+		t.Fatalf("CloseVectorIndexPreparedSearchCache(seedBase): %v", err)
+	}
+	if _, err := st.AgentMemories.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{
+		TruncateUnpublishedTails: true,
+	}); err != nil {
+		t.Fatalf("ColumnAssetGC(seedBase): %v", err)
+	}
+	afterBaseGraph := snapshotTCASegmentBytes(t, segDir)
+
+	// Insert 1 online-delta row while the base graph is still clean so
+	// OnlineDeltaActive=true with BaseGraphGeneration > 0 and OnlineDeltaVectors=1.
+	deltaDoc, err := json.Marshal(map[string]any{
+		"id":                  "mem_online_delta_01",
+		"namespace":           "global",
+		"kind":                "fact",
+		"tier":                "semantic",
+		"verification_status": "test_verified",
+		"title":               "Online delta entry atop invalid base graph",
+		"tags_text":           "delta",
+		"linked_text":         "",
+		"observations":        "Online delta mutation while base graph assets are corrupt.",
+		"body":                "Online delta mutation while base graph assets are corrupt.",
+		"active":              true,
+		"valid_from":          int64(1700000000),
+		"updated_at":          int64(1700000000),
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal(deltaDoc): %v", err)
+	}
+	deltaVecs, err := st.EmbedTexts(ctx, [][]byte{[]byte("Online delta entry atop invalid base graph")})
+	if err != nil {
+		t.Fatalf("EmbedTexts(delta): %v", err)
+	}
+	if err := st.InsertBatchWithVectors(st.AgentMemories, [][]byte{[]byte("mem_online_delta_01")}, [][]byte{deltaDoc}, deltaVecs); err != nil {
+		t.Fatalf("InsertBatchWithVectors(delta): %v", err)
+	}
+	qVec, err := st.EmbedQuery(ctx, "quantized HNSW vector self-heal")
+	if err != nil {
+		t.Fatalf("EmbedQuery: %v", err)
+	}
+	// Warm the online-delta snapshot once while the base graph is clean so
+	// onlineSnap pins baseGraphGeneration > 0 (matching live daemon steady state)
+	// rather than falling back to delta-only full rehydration on first open.
+	if _, warmErr := st.AgentMemories.SearchVectorIndex(collections.VectorIndexSearchOptions{
+		Context:                   ctx,
+		IndexName:                 store.VectorIndexName,
+		Query:                     qVec,
+		TopK:                      5,
+		EfSearch:                  32,
+		QueryMode:                 collections.VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        store.VectorQuantizedIndexName,
+		QuantizedRerankCandidates: 16,
+	}); warmErr != nil {
+		t.Fatalf("warm online-hybrid SearchVectorIndex: %v", warmErr)
+	}
+
+	// Now corrupt ONLY the isolated base-graph vector-index bytes recorded between
+	// beforeBaseGraph and afterBaseGraph, leaving all typed-column data parts and
+	// the live online-delta buffer intact.
+	curSegs := snapshotTCASegmentBytes(t, segDir)
+	corruptedBaseGraph := false
+	for p, rawAfter := range afterBaseGraph {
+		curRaw, ok := curSegs[p]
+		if !ok {
+			continue
+		}
+		rawBefore, existed := beforeBaseGraph[p]
+		startOff := 0
+		if existed {
+			startOff = len(rawBefore)
+		}
+		endOff := len(rawAfter)
+		if endOff > startOff && endOff <= len(curRaw) {
+			mut := append([]byte(nil), curRaw...)
+			for i := startOff; i < endOff; i++ {
+				mut[i] = 0xff
+			}
+			if err := os.WriteFile(p, mut, 0o644); err != nil {
+				t.Fatalf("WriteFile(%s): %v", p, err)
+			}
+			corruptedBaseGraph = true
+		}
+	}
+	if !corruptedBaseGraph {
+		t.Fatalf("expected isolated base-graph .tca bytes to corrupt")
+	}
+	if err := st.AgentMemories.CloseVectorIndexPreparedSearchCache(); err != nil {
+		t.Fatalf("CloseVectorIndexPreparedSearchCache(delta): %v", err)
+	}
+	vsDelta, vsDeltaErr := st.AgentMemories.VectorIndexStatus(store.VectorIndexName)
+	if vsDeltaErr != nil || !vsDelta.OnlineDeltaActive || vsDelta.BaseGraphGeneration == 0 {
+		t.Fatalf("expected OnlineDeltaActive=true and BaseGraphGeneration>0 before Recall, got status=%+v err=%v", vsDelta, vsDeltaErr)
+	}
+	deltaResp, deltaSearchErr := st.AgentMemories.SearchVectorIndex(collections.VectorIndexSearchOptions{
+		Context:                   ctx,
+		IndexName:                 store.VectorIndexName,
+		Query:                     qVec,
+		TopK:                      5,
+		EfSearch:                  32,
+		QueryMode:                 collections.VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        store.VectorQuantizedIndexName,
+		QuantizedRerankCandidates: 16,
+	})
+	if deltaSearchErr == nil || (!errors.Is(deltaSearchErr, collections.ErrVectorIndexSearchUnavailable) && deltaResp.Status.State != collections.VectorIndexStateColumnGraphUnavailable) {
+		t.Fatalf("expected online-delta SearchVectorIndex unavailable/corrupt error, got status=%+v err=%v", deltaResp.Status, deltaSearchErr)
+	}
+	deltaHealResp, err := svc.Recall(ctx, memory.RecallOptions{
+		Query:     "quantized HNSW vector self-heal schema_hash",
+		Namespace: "global",
+		Mode:      "hybrid",
+		TopK:      5,
+	})
+	if err != nil {
+		t.Fatalf("Recall(hybrid) on online-delta unavailable base graph: %v", err)
+	}
+	if deltaHealResp.Mode != "hybrid" || hasFallbackNote(deltaHealResp.Notes) {
+		t.Fatalf("expected Mode=hybrid with 0 fallback notes on online-delta heal, got mode=%q notes=%v", deltaHealResp.Mode, deltaHealResp.Notes)
+	}
+}
+
+func TestMemoryRecall_ConcurrentWaitersDeduplicateViaHealEpoch(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestMemoryStore(t, true)
+	svc := memory.NewService(st)
+
+	for i := 0; i < 8; i++ {
+		_, err := svc.Retain(ctx, memory.RetainInput{
+			Namespace: "global",
+			Kind:      "architecture",
+			Title:     fmt.Sprintf("Concurrent vector recall invariant %d", i),
+			Body:      fmt.Sprintf("Epoch-deduplicated vector index rebuild ensures single HNSW construction under parallel queries %d.", i),
+			Tags:      []string{"concurrency"},
+		})
+		if err != nil {
+			t.Fatalf("Retain(%d): %v", i, err)
+		}
+	}
+
+	_, genBefore := isolateAndCorruptVectorIndexAssets(t, ctx, st)
+	epochBefore := svc.VectorHealEpoch()
+
+	const workers = 12
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		mode := "hybrid"
+		if w%2 == 1 {
+			mode = "vector"
+		}
+		go func(workerID int, recallMode string) {
+			defer wg.Done()
+			<-startCh
+			res, rErr := svc.Recall(ctx, memory.RecallOptions{
+				Query:     "Epoch-deduplicated vector index rebuild single HNSW construction",
+				Namespace: "global",
+				Mode:      recallMode,
+				TopK:      5,
+			})
+			if rErr != nil {
+				errCh <- fmt.Errorf("worker %d (%s): %w", workerID, recallMode, rErr)
+				return
+			}
+			if res.Mode != recallMode {
+				errCh <- fmt.Errorf("worker %d: mode=%q want %q (notes=%v)", workerID, res.Mode, recallMode, res.Notes)
+				return
+			}
+			if hasFallbackNote(res.Notes) {
+				errCh <- fmt.Errorf("worker %d: unexpected fallback notes %v", workerID, res.Notes)
+				return
+			}
+			if len(res.Memories) == 0 {
+				errCh <- fmt.Errorf("worker %d: expected non-empty memories", workerID)
+			}
+		}(w, mode)
+	}
+	close(startCh)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	vsAfter, err := st.AgentMemories.VectorIndexStatus(store.VectorIndexName)
+	if err != nil || !vsAfter.Loaded || vsAfter.RebuildNeeded {
+		t.Fatalf("VectorIndexStatus after concurrent heal: status=%+v err=%v", vsAfter, err)
+	}
+	if vsAfter.BaseGraphGeneration < genBefore {
+		t.Fatalf("expected BaseGraphGeneration >= %d after heal, got %d", genBefore, vsAfter.BaseGraphGeneration)
+	}
+	if gotEpoch := svc.VectorHealEpoch(); gotEpoch != epochBefore+1 {
+		t.Fatalf("expected exactly 1 deduplicated vector rebuild (healEpoch %d -> %d), got %d",
+			epochBefore, epochBefore+1, gotEpoch)
+	}
+}
+
+func TestMemoryMaintain_HealsCorruptAgentMemoriesVectorIndex(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestMemoryStore(t, true)
+	svc := memory.NewService(st)
+
+	// Seed agent_memories documents directly via InsertBatchWithVectors without
+	// building the vector index so InspectStorageHygiene and NeedsStorageCompaction
+	// have 0 debt, isolating s.store.NeedsColumnHygiene(ctx) in maintainIfNeeded.
+	const count = 6
+	ids := make([][]byte, count)
+	docs := make([][]byte, count)
+	texts := make([][]byte, count)
+	for i := 0; i < count; i++ {
+		id := fmt.Sprintf("mem_maint_%02d", i+1)
+		title := fmt.Sprintf("Global memory maintenance heal %02d", i+1)
+		body := fmt.Sprintf("TryMaintainIfNeeded checks store.NeedsColumnHygiene to heal global-memory vector indexes %02d.", i+1)
+		raw, err := json.Marshal(map[string]any{
+			"id":                  id,
+			"namespace":           "global",
+			"kind":                "invariant",
+			"tier":                "semantic",
+			"verification_status": "test_verified",
+			"title":               title,
+			"tags_text":           "maintenance",
+			"linked_text":         "",
+			"observations":        body,
+			"body":                body,
+			"active":              true,
+			"valid_from":          int64(1700000000),
+			"updated_at":          int64(1700000000),
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		ids[i] = []byte(id)
+		docs[i] = raw
+		texts[i] = []byte(title + "\n" + body)
+	}
+	vecs, err := st.EmbedTexts(ctx, texts)
+	if err != nil {
+		t.Fatalf("EmbedTexts: %v", err)
+	}
+	if err := st.InsertBatchWithVectors(st.AgentMemories, ids, docs, vecs); err != nil {
+		t.Fatalf("InsertBatchWithVectors: %v", err)
+	}
+	if err := st.Manager().FlushAll(); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+
+	snap := st.InspectStorageHygiene(ctx)
+	if snap.ReclaimableColumnSegments != 0 || snap.CompactReclaimableBytes >= 256<<10 {
+		t.Fatalf("expected 0 storage compaction/GC debt before TryMaintainIfNeeded, got %+v", snap)
+	}
+	if textNeeds, err := st.NeedsStorageCompaction(); err != nil || textNeeds {
+		t.Fatalf("expected NeedsStorageCompaction=false, got (%v, %v)", textNeeds, err)
+	}
+
+	stats, acquired, err := svc.TryMaintainIfNeeded(ctx)
+	if err != nil {
+		t.Fatalf("TryMaintainIfNeeded: %v", err)
+	}
+	if !acquired || !stats.Compacted {
+		t.Fatalf("expected TryMaintainIfNeeded acquired=true Compacted=true via NeedsColumnHygiene, got acquired=%v stats=%+v", acquired, stats)
+	}
+
+	vs, err := st.AgentMemories.VectorIndexStatus(store.VectorIndexName)
+	if err != nil || !vs.Loaded || vs.BaseGraphGeneration == 0 {
+		t.Fatalf("expected loaded vector index after TryMaintainIfNeeded, got status=%+v err=%v", vs, err)
+	}
+
+	// Second call must be a clean no-op.
+	stats2, acquired2, err := svc.TryMaintainIfNeeded(ctx)
+	if err != nil {
+		t.Fatalf("second TryMaintainIfNeeded: %v", err)
+	}
+	if !acquired2 || stats2.Compacted {
+		t.Fatalf("expected second TryMaintainIfNeeded to be a no-op, got acquired=%v stats=%+v", acquired2, stats2)
+	}
+}
+
+func TestMemoryRecall_ReadOnlyAndFailureCooldownContract(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("read_only_store_does_not_heal", func(t *testing.T) {
+		st, cfg := openTestMemoryStore(t, true)
+		svc := memory.NewService(st)
+		m1, err := svc.Retain(ctx, memory.RetainInput{
+			Namespace: "global",
+			Kind:      "fact",
+			Title:     "ReadOnly vector fallback contract",
+			Body:      "ReadOnly stores never mutate disk to self-heal corrupted vector indexes.",
+		})
+		if err != nil {
+			t.Fatalf("Retain: %v", err)
+		}
+		// Prepare a clean isolated vector-index .tca generation on the writable
+		// store, close cleanly so store.Open(cfg, true) passes durable dependency
+		// admission, and then corrupt the vector-index .tca bytes while roSt is
+		// open read-only.
+		segDir := agentMemoriesSegmentsDir(st)
+		before := snapshotTCASegmentBytes(t, segDir)
+		if _, err := st.AgentMemories.RebuildVectorIndex(store.VectorIndexName); err != nil {
+			t.Fatalf("RebuildVectorIndex: %v", err)
+		}
+		if err := st.AgentMemories.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+			t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
+		}
+		if err := st.AgentMemories.CloseVectorIndexPreparedSearchCache(); err != nil {
+			t.Fatalf("CloseVectorIndexPreparedSearchCache: %v", err)
+		}
+		if _, err := st.AgentMemories.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{
+			TruncateUnpublishedTails: true,
+		}); err != nil {
+			t.Fatalf("ColumnAssetGC: %v", err)
+		}
+		after := snapshotTCASegmentBytes(t, segDir)
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close writable store: %v", err)
+		}
+
+		roSt, err := store.Open(cfg, true)
+		if err != nil {
+			t.Fatalf("store.Open(readOnly=true): %v", err)
+		}
+		defer roSt.Close()
+
+		corruptedAny := false
+		for p, rawAfter := range after {
+			rawBefore, existed := before[p]
+			if !existed {
+				if err := os.WriteFile(p, bytes.Repeat([]byte{0xff}, len(rawAfter)), 0o644); err != nil {
+					t.Fatalf("WriteFile(%s): %v", p, err)
+				}
+				corruptedAny = true
+			} else if len(rawAfter) > len(rawBefore) {
+				mut := append([]byte(nil), rawAfter...)
+				for i := len(rawBefore); i < len(mut); i++ {
+					mut[i] = 0xff
+				}
+				if err := os.WriteFile(p, mut, 0o644); err != nil {
+					t.Fatalf("WriteFile(%s): %v", p, err)
+				}
+				corruptedAny = true
+			}
+		}
+		if !corruptedAny {
+			t.Fatalf("expected vector-index .tca bytes to corrupt for read-only test")
+		}
+		_ = roSt.AgentMemories.CloseVectorIndexPreparedSearchCache()
+		roSvc := memory.NewService(roSt)
+
+		if _, err := roSvc.Recall(ctx, memory.RecallOptions{
+			Query:     "ReadOnly vector fallback contract",
+			Namespace: "global",
+			Mode:      "vector",
+			TopK:      5,
+		}); err == nil {
+			t.Fatalf("expected mode=vector error on read-only store with corrupted vector index, got nil")
+		}
+
+		hyb, err := roSvc.Recall(ctx, memory.RecallOptions{
+			Query:     "ReadOnly vector fallback contract",
+			Namespace: "global",
+			Mode:      "hybrid",
+			TopK:      5,
+		})
+		if err != nil {
+			t.Fatalf("Recall(hybrid) on read-only store: %v", err)
+		}
+		if hyb.Mode != "lexical" || !hasFallbackNote(hyb.Notes) {
+			t.Fatalf("expected lexical fallback with memory_vector_unavailable_fallback note on read-only store, got mode=%q notes=%v", hyb.Mode, hyb.Notes)
+		}
+		if len(hyb.Memories) == 0 || hyb.Memories[0].ID != m1.ID {
+			t.Fatalf("expected lexical fallback to return m1 (%s), got %+v", m1.ID, hyb.Memories)
+		}
+	})
+
+	t.Run("failure_cooldown_30s_via_SetNowFunc", func(t *testing.T) {
+		st, _ := openTestMemoryStore(t, true)
+		svc := memory.NewService(st)
+		m1, err := svc.Retain(ctx, memory.RetainInput{
+			Namespace: "global",
+			Kind:      "invariant",
+			Title:     "Thirty second vector heal cooldown",
+			Body:      "Failed vector rebuilds arm a 30s clock-injectable cooldown before retrying ForceRebuildVectorIndexesContext.",
+		})
+		if err != nil {
+			t.Fatalf("Retain: %v", err)
+		}
+
+		baseFiles, _ := isolateAndCorruptVectorIndexAssets(t, ctx, st)
+		if len(baseFiles) == 0 {
+			t.Fatalf("expected at least one base typed-column .tca segment")
+		}
+		// Corrupt the base typed-column .tca file(s) in-place too so that the
+		// initial ForceRebuildVectorIndexesContext attempt at t0 fails.
+		for p, orig := range baseFiles {
+			if err := os.WriteFile(p, bytes.Repeat([]byte{0xee}, len(orig)), 0o644); err != nil {
+				t.Fatalf("corrupt base .tca %s: %v", p, err)
+			}
+		}
+
+		var nowNano atomic.Int64
+		t0 := time.Date(2026, 12, 26, 9, 30, 0, 0, time.UTC)
+		nowNano.Store(t0.UnixNano())
+		svc.SetNowFunc(func() time.Time {
+			return time.Unix(0, nowNano.Load())
+		})
+
+		// At t0, rebuild fails and arms the 30s cooldown.
+		if _, err := svc.Recall(ctx, memory.RecallOptions{
+			Query:     "Thirty second vector heal cooldown",
+			Namespace: "global",
+			Mode:      "vector",
+			TopK:      5,
+		}); err == nil {
+			t.Fatalf("expected mode=vector failure at t0 when base .tca is unreadable, got nil")
+		}
+
+		// Restore base typed-column .tca file(s) immediately so a rebuild WOULD
+		// succeed if attempted, proving queries inside [t0, t0+30s) skip rebuild.
+		for p, orig := range baseFiles {
+			if err := os.WriteFile(p, orig, 0o644); err != nil {
+				t.Fatalf("restore base .tca %s: %v", p, err)
+			}
+		}
+
+		// At t0 + 15s (< 30s cooldown), both vector and hybrid modes must skip rebuild.
+		nowNano.Store(t0.Add(15 * time.Second).UnixNano())
+		if _, err := svc.Recall(ctx, memory.RecallOptions{
+			Query:     "Thirty second vector heal cooldown",
+			Namespace: "global",
+			Mode:      "vector",
+			TopK:      5,
+		}); err == nil {
+			t.Fatalf("expected mode=vector to remain in cooldown at t0+15s, got nil")
+		}
+		hybCooldown, err := svc.Recall(ctx, memory.RecallOptions{
+			Query:     "Thirty second vector heal cooldown",
+			Namespace: "global",
+			Mode:      "hybrid",
+			TopK:      5,
+		})
+		if err != nil {
+			t.Fatalf("Recall(hybrid) during cooldown at t0+15s: %v", err)
+		}
+		if hybCooldown.Mode != "lexical" || !hasFallbackNote(hybCooldown.Notes) {
+			t.Fatalf("expected lexical fallback during cooldown at t0+15s, got mode=%q notes=%v", hybCooldown.Mode, hybCooldown.Notes)
+		}
+
+		// At t0 + 31s (>= 30s cooldown), self-heal runs, rebuilds cleanly, and
+		// returns full hybrid + vector results with 0 fallback notes.
+		nowNano.Store(t0.Add(31 * time.Second).UnixNano())
+		hybHealed, err := svc.Recall(ctx, memory.RecallOptions{
+			Query:     "Thirty second vector heal cooldown",
+			Namespace: "global",
+			Mode:      "hybrid",
+			TopK:      5,
+		})
+		if err != nil {
+			t.Fatalf("Recall(hybrid) post-cooldown at t0+31s: %v", err)
+		}
+		if hybHealed.Mode != "hybrid" || hasFallbackNote(hybHealed.Notes) {
+			t.Fatalf("expected self-healed Mode=hybrid with 0 fallback notes at t0+31s, got mode=%q notes=%v", hybHealed.Mode, hybHealed.Notes)
+		}
+		if len(hybHealed.Memories) == 0 || hybHealed.Memories[0].ID != m1.ID {
+			t.Fatalf("expected m1 (%s) first after post-cooldown heal, got %+v", m1.ID, hybHealed.Memories)
+		}
+	})
+}
