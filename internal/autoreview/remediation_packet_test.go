@@ -943,22 +943,25 @@ func TestManager_RunOnce_InvariantMatcherFlowsToRemediationPacket(t *testing.T) 
 	headSHA := strings.Repeat("c", 40)
 	baseSHA := strings.Repeat("d", 40)
 
-	makePassRunner := func() func(pass int, _ config.PassConfig) Runner {
-		return func(pass int, _ config.PassConfig) Runner {
-			return fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
-				if pass == 1 {
-					return ReviewOutput{
-						RawOutput: `{"change_layers":[{"name":"store","summary":"claim update","files":["internal/store/claim.go"],"symbols":["claim"]}],"before_boundary_summary":"before","after_boundary_summary":"after","claim_ledger":["holds lock"]}`,
-					}, nil
-				}
-				return ReviewOutput{
-					RawOutput: `{"schema_version":2,"summary":"lock issue","findings":[{"path":"internal/store/claim.go","line":2,"severity":"high","finding_kind":"defect","title":"Missing lock","body":"Violates inv-lock-001 while updating claim state"}]}`,
-				}, nil
-			})
-		}
+	makeSingleRunner := func() Runner {
+		return fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			return ReviewOutput{
+				Summary: "lock issue",
+				Findings: []ReviewFinding{
+					{
+						Path:        "internal/store/claim.go",
+						Line:        2,
+						Severity:    "high",
+						FindingKind: FindingKindDefect,
+						Title:       "Missing lock",
+						Body:        "Violates inv-lock-001 while updating claim state",
+					},
+				},
+			}, nil
+		})
 	}
 
-	t.Run("matched invariants flow through multipass into remediation packet", func(t *testing.T) {
+	t.Run("matched invariants flow into remediation packet", func(t *testing.T) {
 		tmp := t.TempDir()
 		st, err := Open(tmp)
 		if err != nil {
@@ -991,25 +994,20 @@ func TestManager_RunOnce_InvariantMatcherFlowsToRemediationPacket(t *testing.T) 
 		}
 
 		var dispatched []RemediationDispatchRequest
-		mp := &MultiPassRunner{
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
 			Config: config.AutoReviewConfig{
 				Enabled:     true,
 				Allowlist:   []string{"snissn/*"},
 				Mode:        config.AutoReviewModeComment,
 				MinSeverity: "medium",
 			},
-			RunnerFactory:     makePassRunner(),
-			TouchedInvariants: nil, // static fallback intentionally nil
+			RepoDirResolver: func(_ context.Context, _ string) (string, error) { return repoDir, nil },
+			Runner:          makeSingleRunner(),
 			InvariantMatcher: func(_ context.Context, _ ReviewRequest) ([]TouchedInvariant, error) {
 				return matched, nil
 			},
-		}
-		mgr, err := NewManager(ManagerConfig{
-			Store:           st,
-			Config:          mp.Config,
-			RepoDirResolver: func(_ context.Context, _ string) (string, error) { return repoDir, nil },
-			Runner:          mp,
-			Poster:          &remediationNoopPoster{},
+			Poster: &remediationNoopPoster{},
 			RemediationDispatcher: RemediationDispatcherFunc(func(_ context.Context, req RemediationDispatchRequest) error {
 				dispatched = append(dispatched, req)
 				return nil
@@ -1047,7 +1045,7 @@ func TestManager_RunOnce_InvariantMatcherFlowsToRemediationPacket(t *testing.T) 
 		}
 	})
 
-	t.Run("empty matcher result does not leak static fallback invariants", func(t *testing.T) {
+	t.Run("empty matcher result produces no violated invariants or constraints", func(t *testing.T) {
 		tmp := t.TempDir()
 		st, err := Open(tmp)
 		if err != nil {
@@ -1059,32 +1057,20 @@ func TestManager_RunOnce_InvariantMatcherFlowsToRemediationPacket(t *testing.T) 
 		realBase, realHead := remediationRepoSHAs(t, repoDir)
 
 		var dispatched []RemediationDispatchRequest
-		mp := &MultiPassRunner{
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
 			Config: config.AutoReviewConfig{
 				Enabled:     true,
 				Allowlist:   []string{"snissn/*"},
 				Mode:        config.AutoReviewModeComment,
 				MinSeverity: "medium",
 			},
-			RunnerFactory: makePassRunner(),
-			TouchedInvariants: []TouchedInvariant{
-				{
-					ID:           "inv-lock-001",
-					Title:        "Stale static fallback invariant",
-					Body:         "Must not leak when matcher returned empty.",
-					MatchedPaths: []string{"internal/store/claim.go"},
-				},
-			},
+			RepoDirResolver: func(_ context.Context, _ string) (string, error) { return repoDir, nil },
+			Runner:          makeSingleRunner(),
 			InvariantMatcher: func(_ context.Context, _ ReviewRequest) ([]TouchedInvariant, error) {
 				return nil, nil
 			},
-		}
-		mgr, err := NewManager(ManagerConfig{
-			Store:           st,
-			Config:          mp.Config,
-			RepoDirResolver: func(_ context.Context, _ string) (string, error) { return repoDir, nil },
-			Runner:          mp,
-			Poster:          &remediationNoopPoster{},
+			Poster: &remediationNoopPoster{},
 			RemediationDispatcher: RemediationDispatcherFunc(func(_ context.Context, req RemediationDispatchRequest) error {
 				dispatched = append(dispatched, req)
 				return nil
@@ -1111,7 +1097,7 @@ func TestManager_RunOnce_InvariantMatcherFlowsToRemediationPacket(t *testing.T) 
 			t.Fatalf("unmarshal packet: %v", err)
 		}
 		if len(pkt.ViolatedInvariantIDs) != 0 || len(pkt.FixConstraints) != 0 {
-			t.Fatalf("expected no leaked fallback invariants, got violated=%v constraints=%v", pkt.ViolatedInvariantIDs, pkt.FixConstraints)
+			t.Fatalf("expected no leaked invariants, got violated=%v constraints=%v", pkt.ViolatedInvariantIDs, pkt.FixConstraints)
 		}
 	})
 }

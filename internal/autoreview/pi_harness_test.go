@@ -422,9 +422,6 @@ func TestParseRunnerOutput_PiJSON_TokensAndMCPFailures(t *testing.T) {
 		if _, err := ParseRunnerOutput([]byte(unavailStream)); !errors.Is(err, ErrRetryableRunner) {
 			t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for %q, got: %v", outageSummary, err)
 		}
-		if _, err := extractRawRunnerEnvelope([]byte(unavailStream)); !errors.Is(err, ErrRetryableRunner) {
-			t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for %q, got: %v", outageSummary, err)
-		}
 		if _, ok := extractGracefulPiPartialOutput([]byte(unavailStream), context.DeadlineExceeded); ok {
 			t.Fatalf("expected deadline recovery to reject outage summary %q", outageSummary)
 		}
@@ -438,9 +435,6 @@ func TestParseRunnerOutput_PiJSON_TokensAndMCPFailures(t *testing.T) {
 	}, "\n")
 	if _, err := ParseRunnerOutput([]byte(http503Stream)); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected ErrRetryableRunner on TreeDB HTTP 503 tool error, got: %v", err)
-	}
-	if _, err := extractRawRunnerEnvelope([]byte(http503Stream)); !errors.Is(err, ErrRetryableRunner) {
-		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner on TreeDB HTTP 503 tool error, got: %v", err)
 	}
 
 	// Non-retryable TreeDB error with assistant claiming MCP unavailable still fails (0 successful calls).
@@ -466,9 +460,6 @@ func TestParseRunnerOutput_PiJSON_TokensAndMCPFailures(t *testing.T) {
 		}, "\n")
 		if _, err := ParseRunnerOutput([]byte(trStream)); !errors.Is(err, ErrRetryableRunner) {
 			t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for %q, got: %v", transportErr, err)
-		}
-		if _, err := extractRawRunnerEnvelope([]byte(trStream)); !errors.Is(err, ErrRetryableRunner) {
-			t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for %q, got: %v", transportErr, err)
 		}
 	}
 }
@@ -503,9 +494,6 @@ exit 1
 	}
 	if _, err := r.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 2}); !errors.Is(err, ErrRetryableRunner) || !strings.Contains(err.Error(), "upstream socket reset") {
 		t.Fatalf("expected Review ErrRetryableRunner with upstream socket reset, got: %v", err)
-	}
-	if _, err := runRawCLIPrompt(context.Background(), r, ReviewRequest{Repo: "tree-db/demo", PRNumber: 2}, "prompt"); !errors.Is(err, ErrRetryableRunner) || !strings.Contains(err.Error(), "upstream socket reset") {
-		t.Fatalf("expected runRawCLIPrompt ErrRetryableRunner with upstream socket reset, got: %v", err)
 	}
 }
 
@@ -1049,7 +1037,7 @@ sleep 5
 	}
 
 	// Provisional JSON emitted with stopReason="toolUse" followed by an unfinished tool call MUST NOT recover
-	// or be accepted as a completed review by either ParseRunnerOutput or extractRawRunnerEnvelope.
+	// or be accepted as a completed review by ParseRunnerOutput.
 	provisionalRaw := []byte(strings.Join([]string{
 		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Provisional clean\",\"findings\":[]}"}],"stopReason":"toolUse"}}`,
 		`{"type":"tool_execution_start","toolCallId":"t_hang","toolName":"mcp__treedb__get_file_context"}`,
@@ -1059,9 +1047,6 @@ sleep 5
 	}
 	if _, err := ParseRunnerOutput(provisionalRaw); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected ParseRunnerOutput to reject provisional toolUse/pending stream, got: %v", err)
-	}
-	if _, err := extractRawRunnerEnvelope(provisionalRaw); !errors.Is(err, ErrRetryableRunner) {
-		t.Fatalf("expected extractRawRunnerEnvelope to reject provisional toolUse/pending stream, got: %v", err)
 	}
 
 	// Verify limitedBuffer flags stdout overflow explicitly and extractPiStdoutOverflowError
@@ -1085,10 +1070,6 @@ sleep 5
 	if err != nil || genOut.Summary != "Generic ok." {
 		t.Fatalf("expected generic session+result stream to parse via generic envelope, got out=%+v err=%v", genOut, err)
 	}
-	genEnv, err := extractRawRunnerEnvelope(genericSessionResult)
-	if err != nil || !strings.Contains(genEnv.rawText, "Generic ok.") {
-		t.Fatalf("expected extractRawRunnerEnvelope to accept generic session+result stream, got env=%+v err=%v", genEnv, err)
-	}
 
 	// Assistant toolCall block with NO tool_execution_end result and an outage summary
 	// must NOT count as a successful TreeDB call.
@@ -1098,9 +1079,6 @@ sleep 5
 	}, "\n"))
 	if _, err := ParseRunnerOutput(unexecutedToolCall); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for unexecuted toolCall + outage summary, got: %v", err)
-	}
-	if _, err := extractRawRunnerEnvelope(unexecutedToolCall); !errors.Is(err, ErrRetryableRunner) {
-		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for unexecuted toolCall + outage summary, got: %v", err)
 	}
 
 	// Generic lifecycle events (e.g. turn_start) followed by a conventional type="result"
@@ -1113,10 +1091,6 @@ sleep 5
 	if err != nil || lifeOut.Summary != "Generic lifecycle ok." {
 		t.Fatalf("expected generic turn_start+result stream to parse via generic envelope, got out=%+v err=%v", lifeOut, err)
 	}
-	lifeEnv, err := extractRawRunnerEnvelope(genericLifecycleResult)
-	if err != nil || !strings.Contains(lifeEnv.rawText, "Generic lifecycle ok.") {
-		t.Fatalf("expected extractRawRunnerEnvelope to accept generic turn_start+result stream, got env=%+v err=%v", lifeEnv, err)
-	}
 
 	// Generic bare message_end/tool_execution_end records followed by a conventional
 	// type="result" envelope must NOT be hijacked as Pi streams.
@@ -1125,10 +1099,6 @@ sleep 5
 		gOut, err := ParseRunnerOutput(genericStream)
 		if err != nil || gOut.Summary != "Generic overlap ok." {
 			t.Fatalf("expected generic %s+result to parse via generic envelope, got out=%+v err=%v", genericLine, gOut, err)
-		}
-		gEnv, err := extractRawRunnerEnvelope(genericStream)
-		if err != nil || !strings.Contains(gEnv.rawText, "Generic overlap ok.") {
-			t.Fatalf("expected extractRawRunnerEnvelope to accept %s+result, got env=%+v err=%v", genericLine, gEnv, err)
 		}
 	}
 
@@ -1142,9 +1112,6 @@ sleep 5
 		}, "\n"))
 		if _, err := ParseRunnerOutput(stream); !errors.Is(err, ErrRetryableRunner) {
 			t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for %q with 0 successes, got: %v", unknownErr, err)
-		}
-		if _, err := extractRawRunnerEnvelope(stream); !errors.Is(err, ErrRetryableRunner) {
-			t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for %q with 0 successes, got: %v", unknownErr, err)
 		}
 	}
 
@@ -1179,9 +1146,6 @@ sleep 5
 		if _, err := ParseRunnerOutput(raw); !errors.Is(err, ErrRetryableRunner) {
 			t.Fatalf("%s: expected ParseRunnerOutput ErrRetryableRunner, got: %v", tc.name, err)
 		}
-		if _, err := extractRawRunnerEnvelope(raw); !errors.Is(err, ErrRetryableRunner) {
-			t.Fatalf("%s: expected extractRawRunnerEnvelope ErrRetryableRunner, got: %v", tc.name, err)
-		}
 	}
 
 	// Affirmative availability prose surrounding valid review JSON must NOT trigger outage detection.
@@ -1206,9 +1170,6 @@ sleep 5
 	if _, err := ParseRunnerOutput(sameToolMixed); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for same-tool mixed result, got: %v", err)
 	}
-	if _, err := extractRawRunnerEnvelope(sameToolMixed); !errors.Is(err, ErrRetryableRunner) {
-		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for same-tool mixed result, got: %v", err)
-	}
 
 	// Earlier successful TreeDB call (no tool error) followed by an explicit outage summary
 	// must fail loudly unless a subsequent TreeDB call establishes recovery.
@@ -1219,9 +1180,6 @@ sleep 5
 	}, "\n"))
 	if _, err := ParseRunnerOutput(outageAfterSuccess); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for outage summary after earlier success, got: %v", err)
-	}
-	if _, err := extractRawRunnerEnvelope(outageAfterSuccess); !errors.Is(err, ErrRetryableRunner) {
-		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for outage summary after earlier success, got: %v", err)
 	}
 
 	// Legitimate zero-tool review summaries describing code or stating tools weren't needed must pass.
@@ -1250,9 +1208,6 @@ sleep 5
 		if _, err := ParseRunnerOutput(mixedStream); !errors.Is(err, ErrRetryableRunner) {
 			t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for mixed success + %q, got: %v", laterErr, err)
 		}
-		if _, err := extractRawRunnerEnvelope(mixedStream); !errors.Is(err, ErrRetryableRunner) {
-			t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for mixed success + %q, got: %v", laterErr, err)
-		}
 	}
 
 	// Failed TreeDB tool result with explicit "MCP server is unavailable" followed by
@@ -1265,9 +1220,6 @@ sleep 5
 	if _, err := ParseRunnerOutput(mcpServerUnavailTool); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for explicit MCP server outage tool result, got: %v", err)
 	}
-	if _, err := extractRawRunnerEnvelope(mcpServerUnavailTool); !errors.Is(err, ErrRetryableRunner) {
-		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for explicit MCP server outage tool result, got: %v", err)
-	}
 
 	// Valid summary mentioning "no MCP tools" AFTER a successful TreeDB tool call must succeed.
 	validSummaryAfterSuccess := []byte(strings.Join([]string{
@@ -1277,9 +1229,6 @@ sleep 5
 	}, "\n"))
 	if sOut, err := ParseRunnerOutput(validSummaryAfterSuccess); err != nil || !strings.Contains(sOut.Summary, "no MCP tools") {
 		t.Fatalf("expected valid summary after successful tool call to pass, got out=%+v err=%v", sOut, err)
-	}
-	if _, err := extractRawRunnerEnvelope(validSummaryAfterSuccess); err != nil {
-		t.Fatalf("expected extractRawRunnerEnvelope to accept valid summary after successful tool call, got: %v", err)
 	}
 
 	// Mixed stream containing a message_end followed by an authoritative generic
@@ -1291,9 +1240,6 @@ sleep 5
 	if _, err := ParseRunnerOutput(mixedResultStream); err == nil || !strings.Contains(err.Error(), "authoritative failure") {
 		t.Fatalf("expected ParseRunnerOutput to honor authoritative result envelope, got: %v", err)
 	}
-	if _, err := extractRawRunnerEnvelope(mixedResultStream); err == nil || !strings.Contains(err.Error(), "authoritative failure") {
-		t.Fatalf("expected extractRawRunnerEnvelope to honor authoritative result envelope, got: %v", err)
-	}
 
 	// Two structured assistant messages where the first reports MCP outage and the
 	// second returns a clean review with 0 successful TreeDB calls must fail loudly.
@@ -1303,9 +1249,6 @@ sleep 5
 	}, "\n"))
 	if _, err := ParseRunnerOutput(twoStructuredOutage); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for earlier structured outage summary, got: %v", err)
-	}
-	if _, err := extractRawRunnerEnvelope(twoStructuredOutage); !errors.Is(err, ErrRetryableRunner) {
-		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for earlier structured outage summary, got: %v", err)
 	}
 
 	// Outage reported in an earlier assistant message followed by a clean JSON review
@@ -1317,9 +1260,6 @@ sleep 5
 	if _, err := ParseRunnerOutput(earlierOutage); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for earlier outage report, got: %v", err)
 	}
-	if _, err := extractRawRunnerEnvelope(earlierOutage); !errors.Is(err, ErrRetryableRunner) {
-		t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for earlier outage report, got: %v", err)
-	}
 
 	// Outage warning in prose surrounding raw or fenced review JSON must fail loudly.
 	for _, assistantText := range []string{
@@ -1330,9 +1270,6 @@ sleep 5
 		if _, err := ParseRunnerOutput(rawStream); !errors.Is(err, ErrRetryableRunner) {
 			t.Fatalf("expected ParseRunnerOutput ErrRetryableRunner for surrounding outage prose %q, got: %v", assistantText, err)
 		}
-		if _, err := extractRawRunnerEnvelope(rawStream); !errors.Is(err, ErrRetryableRunner) {
-			t.Fatalf("expected extractRawRunnerEnvelope ErrRetryableRunner for surrounding outage prose %q, got: %v", assistantText, err)
-		}
 	}
 
 	// Valid zero-tool review whose finding body literally says "no MCP tools" must NOT
@@ -1341,9 +1278,6 @@ sleep 5
 	noMCPOut, err := ParseRunnerOutput(noMCPToolsFinding)
 	if err != nil || len(noMCPOut.Findings) != 1 {
 		t.Fatalf("expected finding mentioning 'no MCP tools' to pass ParseRunnerOutput, got out=%+v err=%v", noMCPOut, err)
-	}
-	if _, err := extractRawRunnerEnvelope(noMCPToolsFinding); err != nil {
-		t.Fatalf("expected finding mentioning 'no MCP tools' to pass extractRawRunnerEnvelope, got: %v", err)
 	}
 
 	// Provisional JSON from a toolUse turn followed by a completed tool call and an
@@ -1357,9 +1291,6 @@ sleep 5
 	if _, err := ParseRunnerOutput(mismatchedTurnRaw); !errors.Is(err, ErrRetryableRunner) {
 		t.Fatalf("expected ParseRunnerOutput to reject mismatched text/stopReason turns, got: %v", err)
 	}
-	if _, err := extractRawRunnerEnvelope(mismatchedTurnRaw); !errors.Is(err, ErrRetryableRunner) {
-		t.Fatalf("expected extractRawRunnerEnvelope to reject mismatched text/stopReason turns, got: %v", err)
-	}
 	if _, ok := extractGracefulPiPartialOutput(mismatchedTurnRaw, context.DeadlineExceeded); ok {
 		t.Fatal("must not recover provisional output followed by empty terminal stop turn")
 	}
@@ -1369,17 +1300,6 @@ sleep 5
 	missingOut, err := ParseRunnerOutput(validMissingFinding)
 	if err != nil || len(missingOut.Findings) != 1 {
 		t.Fatalf("expected valid missing-validation finding to pass, got out=%+v err=%v", missingOut, err)
-	}
-
-	// Single-event Pi message_end streams must be unwrapped in extractRawRunnerEnvelope (both success and error).
-	singleOK := []byte(`{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","content":[{"type":"text","text":"{\"findings\":[]}"}],"stopReason":"stop"}}`)
-	envOK, err := extractRawRunnerEnvelope(singleOK)
-	if err != nil || envOK.rawText != `{"findings":[]}` || envOK.model != "gpt-5.4" {
-		t.Fatalf("unexpected single-event extractRawRunnerEnvelope ok: res=%+v err=%v", envOK, err)
-	}
-	singleErr := []byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"provider reset"}}`)
-	if _, err := extractRawRunnerEnvelope(singleErr); !errors.Is(err, ErrRetryableRunner) || !strings.Contains(err.Error(), "provider reset") {
-		t.Fatalf("expected ErrRetryableRunner for single-event error in extractRawRunnerEnvelope, got: %v", err)
 	}
 }
 
@@ -1767,9 +1687,6 @@ func TestPiHarness_MidSyncInvalidationRecoveryAndFailClosed(t *testing.T) {
 	if out, err := ParseRunnerOutput(recovered); err != nil || out.Summary != "Clean after post-sync verification." {
 		t.Fatalf("expected recovered ParseRunnerOutput success, got out=%+v err=%v", out, err)
 	}
-	if _, err := extractRawRunnerEnvelope(recovered); err != nil {
-		t.Fatalf("expected recovered extractRawRunnerEnvelope success, got: %v", err)
-	}
 
 	// 2. tool_execution_end omitting toolName inherits toolName & repo from message_end / tool_execution_start.
 	inheritedName := buildStream(
@@ -1950,9 +1867,6 @@ func TestPiHarness_MidSyncInvalidationRecoveryAndFailClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := ParseRunnerOutput(tc.raw); !errors.Is(err, ErrRetryableRunner) {
 				t.Fatalf("%s: expected ParseRunnerOutput ErrRetryableRunner, got: %v", tc.name, err)
-			}
-			if _, err := extractRawRunnerEnvelope(tc.raw); !errors.Is(err, ErrRetryableRunner) {
-				t.Fatalf("%s: expected extractRawRunnerEnvelope ErrRetryableRunner, got: %v", tc.name, err)
 			}
 		})
 	}

@@ -57,7 +57,6 @@ type ManagerConfig struct {
 	RepoDirResolver        RepoDirResolver
 	StaticAnalyzers        *AnalyzerRegistry
 	Runner                 Runner
-	PassRunnerFactory      PassRunnerFactory
 	GuardMemoryWriter      GuardMemoryWriter // retained for caller compatibility; unused after Pass 3 removal
 	InvariantMatcher       InvariantMatcher
 	TraceStore             *traces.TraceStore
@@ -145,7 +144,6 @@ type Manager struct {
 	staticAnalyzers              *AnalyzerRegistry
 	runner                       Runner
 	ownsDefaultRunner            bool
-	passRunnerFactory            PassRunnerFactory
 	invariantMatcher             InvariantMatcher
 	traceStore                   *traces.TraceStore
 	poster                       Poster
@@ -259,8 +257,6 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		cfg.SkillPrompt,
 		cfg.MCPBaseURL,
 		cfg.Runner,
-		cfg.PassRunnerFactory,
-		cfg.InvariantMatcher,
 		cfg.TraceStore,
 		cfg.Logf,
 	)
@@ -287,7 +283,6 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		staticAnalyzers:       staticAnalyzers,
 		runner:                runner,
 		ownsDefaultRunner:     ownsDefaultRunner,
-		passRunnerFactory:     cfg.PassRunnerFactory,
 		invariantMatcher:      cfg.InvariantMatcher,
 		traceStore:            cfg.TraceStore,
 		poster:                poster,
@@ -322,60 +317,29 @@ func buildConfiguredRunner(
 	skillPrompt string,
 	mcpBaseURL string,
 	supplied Runner,
-	passFactory PassRunnerFactory,
-	invMatcher InvariantMatcher,
 	traceStore *traces.TraceStore,
 	logf func(string, ...any),
 ) Runner {
-	runner := supplied
-	if arCfg.EffectivePipelineMode() == config.AutoReviewPipelineMultipass {
-		if runner == nil {
-			runner = &MultiPassRunner{
-				Config:           arCfg,
-				SkillPrompt:      skillPrompt,
-				MCPBaseURL:       strings.TrimSpace(mcpBaseURL),
-				Timeout:          timeout,
-				RunnerFactory:    passFactory,
-				InvariantMatcher: invMatcher,
-				TraceStore:       traceStore,
-				Logf:             logf,
-			}
-		} else if _, ok := runner.(reviewV2Runner); !ok {
-			sup := runner
-			suppliedFactory := func(int, config.PassConfig) Runner {
-				return sup
-			}
-			runner = &MultiPassRunner{
-				Config:           arCfg,
-				SkillPrompt:      skillPrompt,
-				MCPBaseURL:       strings.TrimSpace(mcpBaseURL),
-				Timeout:          timeout,
-				RunnerFactory:    suppliedFactory,
-				InvariantMatcher: invMatcher,
-				TraceStore:       traceStore,
-				Logf:             logf,
-			}
-		}
-	} else if runner == nil {
-		runner = &CLIRunner{
-			Runner:            arCfg.EffectiveRunner(),
-			Bin:               strings.TrimSpace(arCfg.RunnerBin),
-			PrefixArgs:        append([]string(nil), arCfg.RunnerPrefixArgs...),
-			Provider:          strings.TrimSpace(arCfg.RunnerProvider),
-			Model:             strings.TrimSpace(arCfg.RunnerModel),
-			Effort:            strings.TrimSpace(arCfg.RunnerEffort),
-			Extension:         strings.TrimSpace(arCfg.RunnerExtension),
-			MaxFollowupRounds: arCfg.MaxFollowupRounds,
-			Args:              append([]string(nil), arCfg.RunnerArgs...),
-			MCPBaseURL:        strings.TrimSpace(mcpBaseURL),
-			MCPProfile:        arCfg.EffectiveMCPProfile(),
-			SkillPrompt:       skillPrompt,
-			TraceStore:        traceStore,
-			Timeout:           timeout,
-			Logf:              logf,
-		}
+	if supplied != nil {
+		return supplied
 	}
-	return runner
+	return &CLIRunner{
+		Runner:            arCfg.EffectiveRunner(),
+		Bin:               strings.TrimSpace(arCfg.RunnerBin),
+		PrefixArgs:        append([]string(nil), arCfg.RunnerPrefixArgs...),
+		Provider:          strings.TrimSpace(arCfg.RunnerProvider),
+		Model:             strings.TrimSpace(arCfg.RunnerModel),
+		Effort:            strings.TrimSpace(arCfg.RunnerEffort),
+		Extension:         strings.TrimSpace(arCfg.RunnerExtension),
+		MaxFollowupRounds: arCfg.MaxFollowupRounds,
+		Args:              append([]string(nil), arCfg.RunnerArgs...),
+		MCPBaseURL:        strings.TrimSpace(mcpBaseURL),
+		MCPProfile:        arCfg.EffectiveMCPProfile(),
+		SkillPrompt:       skillPrompt,
+		TraceStore:        traceStore,
+		Timeout:           timeout,
+		Logf:              logf,
+	}
 }
 
 func (m *Manager) now() time.Time {
@@ -442,9 +406,9 @@ func (m *Manager) ResetQuotaCircuitBreaker() {
 }
 
 // UpdateConfig validates and applies updated auto-review settings at runtime.
-// If the effective runner, provider, model, binary, extension, or multi-pass
-// model/runner configuration changed, any active provider quota circuit breaker
-// is cleared immediately so queued reviews resume on the new provider/model.
+// If the effective runner, provider, model, binary, or extension configuration
+// changed, any active provider quota circuit breaker is cleared immediately so
+// queued reviews resume on the new provider/model.
 func (m *Manager) UpdateConfig(newCfg config.AutoReviewConfig) error {
 	if m == nil {
 		return errors.New("autoreview: nil manager")
@@ -467,8 +431,6 @@ func (m *Manager) UpdateConfig(newCfg config.AutoReviewConfig) error {
 			m.skillPrompt,
 			m.mcpBaseURL,
 			nil,
-			m.passRunnerFactory,
-			m.invariantMatcher,
 			m.traceStore,
 			m.logf,
 		)
@@ -515,19 +477,12 @@ func (m *Manager) StatusSnapshot() ManagerStatusSnapshot {
 }
 
 func providerModelConfigKey(cfg config.AutoReviewConfig) string {
-	p1 := cfg.EffectivePassConfig(1)
-	p2 := cfg.EffectivePassConfig(2)
-	p3 := cfg.EffectivePassConfig(3)
 	return strings.Join([]string{
 		cfg.EffectiveRunner(),
 		strings.TrimSpace(cfg.RunnerBin),
 		strings.ToLower(strings.TrimSpace(cfg.RunnerProvider)),
 		strings.TrimSpace(cfg.RunnerModel),
 		strings.TrimSpace(cfg.RunnerExtension),
-		cfg.EffectivePipelineMode(),
-		p1.Runner, p1.Model,
-		p2.Runner, p2.Model,
-		p3.Runner, p3.Model,
 	}, "\x00")
 }
 
@@ -1974,19 +1929,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		Timeout:        runTimeout,
 	}
 
-	var (
-		out      ReviewOutput
-		reportV2 *ReviewReportV2
-	)
-	if v2Runner, ok := curRunner.(reviewV2Runner); ok {
-		r2, o, rErr := v2Runner.ReviewV2(runCtx, runReq)
-		out, err = o, rErr
-		if err == nil {
-			reportV2 = &r2
-		}
-	} else {
-		out, err = curRunner.Review(runCtx, runReq)
-	}
+	out, err := curRunner.Review(runCtx, runReq)
 	if err != nil {
 		if ctx.Err() == nil && IsProviderQuotaExhaustedError(err) {
 			stopHeartbeat()
@@ -2004,19 +1947,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	}
 
 	// Enforce citation grounding against head_sha regardless of which Runner was used.
-	var (
-		verified []ReviewFinding
-		dropped  int
-	)
-	if reportV2 != nil {
-		var evNotes []string
-		verified, dropped, evNotes, err = VerifyFindingCitationsWithNotes(ctx, repoDir, headNorm, out.Findings, hunks)
-		if err == nil {
-			appendUniqueNotes(&reportV2.DiagnosticNotes, evNotes)
-		}
-	} else {
-		verified, dropped, err = VerifyFindingCitations(ctx, repoDir, headNorm, out.Findings, hunks)
-	}
+	verified, dropped, err := VerifyFindingCitations(ctx, repoDir, headNorm, out.Findings, hunks)
 	if err != nil {
 		return handleStepErr(err, out, nil, "")
 	}
@@ -2025,16 +1956,6 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	}
 
 	filtered := FilterFindingsBySeverity(verified, minSev)
-	if reportV2 != nil {
-		var droppedBoundary int
-		filtered, droppedBoundary = capMissingBoundaryTests(filtered, MaxMissingBoundaryTestFindings)
-		if droppedBoundary > 0 {
-			appendUniqueNotes(&reportV2.DiagnosticNotes, []string{
-				fmt.Sprintf("capped %d missing_boundary_test finding(s) to max %d", droppedBoundary, MaxMissingBoundaryTestFindings),
-			})
-		}
-		reportV2.Findings = filtered
-	}
 	effRunner := strings.TrimSpace(out.Runner)
 	if effRunner == "" {
 		effRunner = runnerName
@@ -2085,7 +2006,6 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			Summary:          out.Summary,
 			Findings:         filtered,
 			DiffHunks:        hunks,
-			ReportV2:         reportV2,
 			PackageGraphDiff: pkgGraphDiff,
 			PrimaryLanguage:  primaryLang,
 		})
@@ -2163,10 +2083,13 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 
 	if m.remediationDispatcher != nil && m.remediationRecipient != "" && mode != config.AutoReviewModeDryRun && !postRes.AlreadyPosted {
 		var touched []TouchedInvariant
-		if reportV2 != nil && len(reportV2.MatchedInvariants) > 0 {
-			touched = reportV2.MatchedInvariants
-		} else if mp, ok := curRunner.(*MultiPassRunner); ok && mp.InvariantMatcher == nil {
-			touched = mp.TouchedInvariants
+		if m.invariantMatcher != nil {
+			matched, mErr := m.invariantMatcher(ctx, runReq)
+			if mErr != nil {
+				m.log("autoreview: warning: match touched invariants for %s#%d failed: %v", normRepo, cand.PRNumber, mErr)
+			} else {
+				touched = matched
+			}
 		}
 		if pkt, ok := BuildRemediationPacket(RemediationBuildInput{
 			Repo:              normRepo,
@@ -3018,10 +2941,6 @@ func IsRetryableFailedRecord(rec ReviewRecord, now time.Time) bool {
 		rec.RetryCount <= maxInfraRetries &&
 		rec.RetryAfter > 0 &&
 		now.Unix() >= rec.RetryAfter
-}
-
-type reviewV2Runner interface {
-	ReviewV2(ctx context.Context, req ReviewRequest) (ReviewReportV2, ReviewOutput, error)
 }
 
 // claimLeasePolicy derives a compatible store claim lease timeout and heartbeat

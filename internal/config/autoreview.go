@@ -33,8 +33,7 @@ const (
 	AutoReviewRunnerPi         = "pi"
 	AutoReviewRunnerCommand    = "command"
 
-	AutoReviewPipelineSingle    = "single"
-	AutoReviewPipelineMultipass = "multipass"
+	AutoReviewPipelineSingle = "single"
 
 	DefaultAutoReviewMode                  = AutoReviewModeShadow
 	DefaultAutoReviewPipelineMode          = AutoReviewPipelineSingle
@@ -46,14 +45,6 @@ const (
 	DefaultAutoReviewRunner                = AutoReviewRunnerAgy
 	DefaultAutoReviewMCPProfile            = "review"
 )
-
-// PassConfig holds the effective (runner, model, effort) settings for one pass
-// of the multi-pass review pipeline.
-type PassConfig struct {
-	Runner string `json:"runner,omitempty"`
-	Model  string `json:"model,omitempty"`
-	Effort string `json:"effort,omitempty"`
-}
 
 // AutoReviewConfig configures the optional allowlisted GitHub PR auto-review
 // subsystem in repos.toml ([auto_review]) or repos.json ("auto_review").
@@ -79,12 +70,6 @@ type AutoReviewConfig struct {
 	RunnerExtension       string   `json:"runner_extension,omitempty"`
 	RunnerArgs            []string `json:"runner_args,omitempty"`
 	MaxFollowupRounds     int      `json:"max_followup_rounds,omitempty"`
-	Pass1Runner           string   `json:"pass1_runner,omitempty"`
-	Pass1Model            string   `json:"pass1_model,omitempty"`
-	Pass1Effort           string   `json:"pass1_effort,omitempty"`
-	Pass2Runner           string   `json:"pass2_runner,omitempty"`
-	Pass2Model            string   `json:"pass2_model,omitempty"`
-	Pass2Effort           string   `json:"pass2_effort,omitempty"`
 	MCPProfile            string   `json:"mcp_profile,omitempty"`
 	OrgDiscovery          *bool    `json:"org_discovery,omitempty"`
 	StaticAnalysisEnabled bool     `json:"static_analysis_enabled,omitempty"`
@@ -118,12 +103,6 @@ func (a *AutoReviewConfig) Configured() bool {
 		strings.TrimSpace(a.RunnerExtension) != "" ||
 		len(a.RunnerArgs) > 0 ||
 		a.MaxFollowupRounds != 0 ||
-		strings.TrimSpace(a.Pass1Runner) != "" ||
-		strings.TrimSpace(a.Pass1Model) != "" ||
-		strings.TrimSpace(a.Pass1Effort) != "" ||
-		strings.TrimSpace(a.Pass2Runner) != "" ||
-		strings.TrimSpace(a.Pass2Model) != "" ||
-		strings.TrimSpace(a.Pass2Effort) != "" ||
 		strings.TrimSpace(a.MCPProfile) != "" ||
 		a.OrgDiscovery != nil ||
 		a.StaticAnalysisEnabled ||
@@ -141,39 +120,6 @@ func (a *AutoReviewConfig) EffectivePipelineMode() string {
 		return DefaultAutoReviewPipelineMode
 	}
 	return m
-}
-
-// EffectivePassConfig returns the effective (runner, model, effort) settings
-// for the requested pass (1 or 2), falling back to top-level Runner and
-// RunnerModel when per-pass overrides are unset.
-func (a *AutoReviewConfig) EffectivePassConfig(pass int) PassConfig {
-	cfg := PassConfig{
-		Runner: a.EffectiveRunner(),
-	}
-	if a == nil {
-		return cfg
-	}
-	cfg.Model = strings.TrimSpace(a.RunnerModel)
-
-	var runner, model, effort string
-	switch pass {
-	case 1:
-		runner, model, effort = a.Pass1Runner, a.Pass1Model, a.Pass1Effort
-	case 2:
-		runner, model, effort = a.Pass2Runner, a.Pass2Model, a.Pass2Effort
-	default:
-		return cfg
-	}
-	if r := strings.ToLower(strings.TrimSpace(runner)); r != "" {
-		cfg.Runner = r
-	}
-	if m := strings.TrimSpace(model); m != "" {
-		cfg.Model = m
-	}
-	if e := strings.ToLower(strings.TrimSpace(effort)); e != "" {
-		cfg.Effort = e
-	}
-	return cfg
 }
 
 // EffectiveMode returns the normalized auto-review mode (default "shadow").
@@ -346,9 +292,9 @@ func (a *AutoReviewConfig) Validate() error {
 	}
 
 	switch a.EffectivePipelineMode() {
-	case AutoReviewPipelineSingle, AutoReviewPipelineMultipass:
+	case AutoReviewPipelineSingle:
 	default:
-		return fmt.Errorf("invalid pipeline_mode %q (supported: %q, %q)", a.PipelineMode, AutoReviewPipelineSingle, AutoReviewPipelineMultipass)
+		return fmt.Errorf("invalid pipeline_mode %q (supported: %q)", a.PipelineMode, AutoReviewPipelineSingle)
 	}
 
 	if err := validateAutoReviewRunner(a.EffectiveRunner(), a.RunnerBin); err != nil {
@@ -361,29 +307,6 @@ func (a *AutoReviewConfig) Validate() error {
 	}
 	if a.MaxFollowupRounds < 0 {
 		return fmt.Errorf("max_followup_rounds must be >= 0, got %d", a.MaxFollowupRounds)
-	}
-	if a.MaxFollowupRounds > 0 && a.EffectivePipelineMode() == AutoReviewPipelineMultipass {
-		return errors.New("max_followup_rounds is only supported when pipeline_mode = \"single\"")
-	}
-	passOverrides := []struct {
-		pass   int
-		runner string
-		effort string
-	}{
-		{pass: 1, runner: a.Pass1Runner, effort: a.Pass1Effort},
-		{pass: 2, runner: a.Pass2Runner, effort: a.Pass2Effort},
-	}
-	for _, po := range passOverrides {
-		if r := strings.ToLower(strings.TrimSpace(po.runner)); r != "" {
-			if err := validateAutoReviewRunner(r, a.RunnerBin); err != nil {
-				return fmt.Errorf("pass%d_runner: %w", po.pass, err)
-			}
-		}
-		if e := strings.ToLower(strings.TrimSpace(po.effort)); e != "" {
-			if err := validateAutoReviewEffort(fmt.Sprintf("pass%d_effort", po.pass), e); err != nil {
-				return err
-			}
-		}
 	}
 
 	switch a.EffectiveMinSeverity() {
@@ -569,18 +492,6 @@ func decodeAutoReviewConfigJSON(data []byte) (*AutoReviewConfig, error) {
 			a.RunnerArgs, fErr = jsoncodec.StringSlice(val, dt, &scratch)
 		case "max_followup_rounds":
 			a.MaxFollowupRounds, fErr = jsoncodec.Int(val, dt)
-		case "pass1_runner":
-			a.Pass1Runner, fErr = jsoncodec.String(val, dt, &scratch)
-		case "pass1_model":
-			a.Pass1Model, fErr = jsoncodec.String(val, dt, &scratch)
-		case "pass1_effort":
-			a.Pass1Effort, fErr = jsoncodec.String(val, dt, &scratch)
-		case "pass2_runner":
-			a.Pass2Runner, fErr = jsoncodec.String(val, dt, &scratch)
-		case "pass2_model":
-			a.Pass2Model, fErr = jsoncodec.String(val, dt, &scratch)
-		case "pass2_effort":
-			a.Pass2Effort, fErr = jsoncodec.String(val, dt, &scratch)
 		case "mcp_profile":
 			a.MCPProfile, fErr = jsoncodec.String(val, dt, &scratch)
 		case "org_discovery":
@@ -730,42 +641,6 @@ func setAutoReviewTOMLKey(a *AutoReviewConfig, key, valRaw string) error {
 			return fmt.Errorf("auto_review.max_followup_rounds: %w", err)
 		}
 		a.MaxFollowupRounds = int(v)
-	case "pass1_runner":
-		v, err := parseTOMLString(valRaw)
-		if err != nil {
-			return fmt.Errorf("auto_review.pass1_runner: %w", err)
-		}
-		a.Pass1Runner = v
-	case "pass1_model":
-		v, err := parseTOMLString(valRaw)
-		if err != nil {
-			return fmt.Errorf("auto_review.pass1_model: %w", err)
-		}
-		a.Pass1Model = v
-	case "pass1_effort":
-		v, err := parseTOMLString(valRaw)
-		if err != nil {
-			return fmt.Errorf("auto_review.pass1_effort: %w", err)
-		}
-		a.Pass1Effort = v
-	case "pass2_runner":
-		v, err := parseTOMLString(valRaw)
-		if err != nil {
-			return fmt.Errorf("auto_review.pass2_runner: %w", err)
-		}
-		a.Pass2Runner = v
-	case "pass2_model":
-		v, err := parseTOMLString(valRaw)
-		if err != nil {
-			return fmt.Errorf("auto_review.pass2_model: %w", err)
-		}
-		a.Pass2Model = v
-	case "pass2_effort":
-		v, err := parseTOMLString(valRaw)
-		if err != nil {
-			return fmt.Errorf("auto_review.pass2_effort: %w", err)
-		}
-		a.Pass2Effort = v
 	case "mcp_profile":
 		v, err := parseTOMLString(valRaw)
 		if err != nil {
@@ -863,24 +738,6 @@ func writeAutoReviewTOML(b *strings.Builder, a AutoReviewConfig) {
 	}
 	if a.MaxFollowupRounds > 0 {
 		fmt.Fprintf(b, "max_followup_rounds = %d\n", a.MaxFollowupRounds)
-	}
-	if strings.TrimSpace(a.Pass1Runner) != "" {
-		fmt.Fprintf(b, "pass1_runner = %s\n", strconv.Quote(a.Pass1Runner))
-	}
-	if strings.TrimSpace(a.Pass1Model) != "" {
-		fmt.Fprintf(b, "pass1_model = %s\n", strconv.Quote(a.Pass1Model))
-	}
-	if strings.TrimSpace(a.Pass1Effort) != "" {
-		fmt.Fprintf(b, "pass1_effort = %s\n", strconv.Quote(a.Pass1Effort))
-	}
-	if strings.TrimSpace(a.Pass2Runner) != "" {
-		fmt.Fprintf(b, "pass2_runner = %s\n", strconv.Quote(a.Pass2Runner))
-	}
-	if strings.TrimSpace(a.Pass2Model) != "" {
-		fmt.Fprintf(b, "pass2_model = %s\n", strconv.Quote(a.Pass2Model))
-	}
-	if strings.TrimSpace(a.Pass2Effort) != "" {
-		fmt.Fprintf(b, "pass2_effort = %s\n", strconv.Quote(a.Pass2Effort))
 	}
 	if strings.TrimSpace(a.MCPProfile) != "" {
 		fmt.Fprintf(b, "mcp_profile = %s\n", strconv.Quote(a.MCPProfile))

@@ -128,9 +128,11 @@ Each JSONL line is one sanitized record:
 
 See [`review_turns_synthetic.jsonl`](review_turns_synthetic.jsonl) for a complete two-request, interleaved multi-tool (`call_a` `[1300, 1500]` + `call_b` `[1350, 1450]` -> `elapsed_tool_union_ms: 200`) fixture that reconciles directly against `review_cost.summarize()`.
 
-## Quota-Bounded Per-Pass Model & Effort Qualification (`qualify_models.py`, #545)
+## Quota-Bounded Historical Layered Qualification Harness (`qualify_models.py`, #545)
 
-Evaluate whether any candidate `(model, effort)` is fit for **Pass 1 (Decompose & Claim Ledger)** and **Pass 2 (Failure-Mode Audit & Conceptual Test Audit)** without burning unbounded API credits.
+> **Production architecture note (`#954` / `#955`):** The live `[auto_review]` daemon uses one canonical single-pass review architecture (`pipeline_mode = "single"` + `pi` follow-up rounds `confirm` → `cross_file` + Turn-0 `<treedb-review-dossier>`). The offline 2-pass layered evaluation arms (`arm6_layered_ci_complement`, `arm7_with_go_vet`) and `qualify_models.py` below are retained strictly for reproducible historical benchmark comparisons (`#545` / `#954`); the runtime `MultiPassRunner` / `pipeline_mode = "multipass"` orchestrator has been retired.
+
+Evaluate whether any candidate `(model, effort)` is fit for offline layered decomposition and failure-mode / conceptual test audit trials without burning unbounded API credits.
 
 ### Compact Pinned Manifest (`manifests/qualify_n8.json`)
 

@@ -1,8 +1,6 @@
 package autoreview
 
 import (
-	"bytes"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -64,8 +62,8 @@ type ClaimAuditItem struct {
 	Evidence []EvidenceRef `json:"evidence,omitempty"`
 }
 
-// ReviewReportV2 is the Schema v2 structured review output produced by single-
-// or multi-pass review runs and consumed by FormatReviewComment / GitHubPoster.
+// ReviewReportV2 is the structured review report format consumed by
+// FormatReviewComment / GitHubPoster when rich summary sections are provided.
 type ReviewReportV2 struct {
 	SchemaVersion             int                `json:"schema_version,omitempty"`
 	Summary                   string             `json:"summary"`
@@ -95,36 +93,6 @@ func normalizeFindingKind(raw string) string {
 		return FindingKindMissingBoundaryTest
 	default:
 		return FindingKindDefect
-	}
-}
-
-// normalizeEpistemic returns the canonical Schema v2 epistemic tag, defaulting
-// empty or unrecognized values to EpistemicInferred.
-func normalizeEpistemic(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case EpistemicVerifiedStatic:
-		return EpistemicVerifiedStatic
-	case EpistemicInferred:
-		return EpistemicInferred
-	default:
-		return EpistemicInferred
-	}
-}
-
-// normalizeBlastRadius returns the canonical Schema v2 blast_radius tag, or ""
-// if empty or unrecognized.
-func normalizeBlastRadius(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case BlastRadiusLocal:
-		return BlastRadiusLocal
-	case BlastRadiusSubsystem:
-		return BlastRadiusSubsystem
-	case BlastRadiusDatabaseWide:
-		return BlastRadiusDatabaseWide
-	case BlastRadiusPublicAPI:
-		return BlastRadiusPublicAPI
-	default:
-		return ""
 	}
 }
 
@@ -168,44 +136,6 @@ func decodeMissingTestSpecJSON(data []byte, out *MissingTestSpec) error {
 	})
 }
 
-func decodeClaimAuditItemJSON(data []byte, out *ClaimAuditItem) error {
-	var scratch []byte
-	return jsoncodec.DecodeObject(data, func(key, val []byte, dt jsonparser.ValueType) error {
-		var err error
-		switch string(key) {
-		case "claim":
-			out.Claim, err = jsoncodec.String(val, dt, &scratch)
-		case "status":
-			out.Status, err = jsoncodec.String(val, dt, &scratch)
-		case "detail":
-			out.Detail, err = jsoncodec.String(val, dt, &scratch)
-		case "evidence":
-			if dt == jsonparser.Null {
-				out.Evidence = nil
-			} else if dt == jsonparser.Array {
-				var refs []EvidenceRef
-				err = jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
-					if edt != jsonparser.Object {
-						return fmt.Errorf("expected evidence object, got %s", edt)
-					}
-					var ref EvidenceRef
-					if rErr := decodeEvidenceRefJSON(elem, &ref); rErr != nil {
-						return rErr
-					}
-					refs = append(refs, ref)
-					return nil
-				})
-				if err == nil {
-					out.Evidence = refs
-				}
-			} else {
-				err = fmt.Errorf("expected claim evidence array, got %s", dt)
-			}
-		}
-		return err
-	})
-}
-
 func trimNonEmptyStrings(items []string) []string {
 	if len(items) == 0 {
 		return nil
@@ -244,156 +174,6 @@ func normalizeMissingTestSpec(spec *MissingTestSpec) *MissingTestSpec {
 		return nil
 	}
 	return &s
-}
-
-// ParseReviewOutputV2 decodes either a Schema v1 or Schema v2 JSON review
-// payload using github.com/buger/jsonparser (via internal/jsoncodec).
-// V1 payloads (summary + flat findings) parse cleanly with finding_kind
-// defaulting to "defect" and epistemic defaulting to "inferred".
-func ParseReviewOutputV2(data []byte) (ReviewReportV2, error) {
-	trimmed := bytes.TrimSpace(data)
-	if !jsoncodec.Valid(trimmed) || len(trimmed) == 0 || trimmed[0] != '{' {
-		return ReviewReportV2{}, errors.New("review payload is not a valid JSON object")
-	}
-
-	var (
-		out              ReviewReportV2
-		scratch          []byte
-		hasSummary       bool
-		hasFindingsArray bool
-		hasV2Fields      bool
-	)
-
-	err := jsoncodec.DecodeObject(trimmed, func(key, val []byte, dt jsonparser.ValueType) error {
-		var fErr error
-		switch string(key) {
-		case "schema_version":
-			if dt == jsonparser.Null {
-				return nil
-			}
-			out.SchemaVersion, fErr = jsoncodec.Int(val, dt)
-			if out.SchemaVersion >= 2 {
-				hasV2Fields = true
-			}
-		case "summary":
-			if dt != jsonparser.String {
-				return fmt.Errorf("expected summary string, got %s", dt)
-			}
-			hasSummary = true
-			out.Summary, fErr = jsoncodec.String(val, dt, &scratch)
-		case "why_it_matters":
-			hasV2Fields = true
-			out.WhyItMatters, fErr = jsoncodec.String(val, dt, &scratch)
-		case "operational_recovery_impact":
-			hasV2Fields = true
-			out.OperationalRecoveryImpact, fErr = jsoncodec.String(val, dt, &scratch)
-		case "claim_audit":
-			hasV2Fields = true
-			if dt == jsonparser.Null {
-				out.ClaimAudit = nil
-			} else if dt == jsonparser.Array {
-				var claims []ClaimAuditItem
-				fErr = jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
-					if edt != jsonparser.Object {
-						return fmt.Errorf("expected claim_audit object, got %s", edt)
-					}
-					var item ClaimAuditItem
-					if cErr := decodeClaimAuditItemJSON(elem, &item); cErr != nil {
-						return cErr
-					}
-					item.Claim = strings.TrimSpace(item.Claim)
-					item.Status = strings.ToLower(strings.TrimSpace(item.Status))
-					item.Detail = strings.TrimSpace(item.Detail)
-					for i := range item.Evidence {
-						item.Evidence[i] = normalizeEvidenceRef(item.Evidence[i])
-					}
-					claims = append(claims, item)
-					return nil
-				})
-				if fErr == nil {
-					out.ClaimAudit = claims
-				}
-			} else {
-				fErr = fmt.Errorf("expected claim_audit array, got %s", dt)
-			}
-		case "pr_ci_blind_spots":
-			hasV2Fields = true
-			var items []string
-			items, fErr = jsoncodec.StringSlice(val, dt, &scratch)
-			if fErr == nil {
-				out.PRCIBlindSpots = trimNonEmptyStrings(items)
-			}
-		case "checked_boundaries":
-			hasV2Fields = true
-			var items []string
-			items, fErr = jsoncodec.StringSlice(val, dt, &scratch)
-			if fErr == nil {
-				out.CheckedBoundaries = trimNonEmptyStrings(items)
-			}
-		case "diagnostic_notes":
-			hasV2Fields = true
-			var items []string
-			items, fErr = jsoncodec.StringSlice(val, dt, &scratch)
-			if fErr == nil {
-				out.DiagnosticNotes = trimNonEmptyStrings(items)
-			}
-		case "findings":
-			if dt != jsonparser.Array {
-				return fmt.Errorf("expected findings array, got %s", dt)
-			}
-			hasFindingsArray = true
-			var findings []ReviewFinding
-			fErr = jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
-				if edt != jsonparser.Object {
-					return fmt.Errorf("expected finding object, got %s", edt)
-				}
-				var f ReviewFinding
-				if err := decodeReviewFindingJSON(elem, &f); err != nil {
-					return err
-				}
-				if f.FindingKind != "" || f.Epistemic != "" || f.BlastRadius != "" || len(f.Evidence) > 0 || f.TestSpec != nil {
-					hasV2Fields = true
-				}
-				f.Path = strings.TrimSpace(f.Path)
-				f.Title = strings.TrimSpace(f.Title)
-				f.Body = strings.TrimSpace(f.Body)
-				f.Category = strings.TrimSpace(f.Category)
-				f.Suggestion = strings.TrimSpace(f.Suggestion)
-				f.Severity = normalizeFindingSeverity(f.Severity)
-				f.FindingKind = normalizeFindingKind(f.FindingKind)
-				f.Epistemic = normalizeEpistemic(f.Epistemic)
-				f.BlastRadius = normalizeBlastRadius(f.BlastRadius)
-				for i := range f.Evidence {
-					f.Evidence[i] = normalizeEvidenceRef(f.Evidence[i])
-				}
-				f.TestSpec = normalizeMissingTestSpec(f.TestSpec)
-				findings = append(findings, f)
-				return nil
-			})
-			if fErr == nil {
-				out.Findings = findings
-			}
-		}
-		return fErr
-	})
-	if err != nil {
-		return ReviewReportV2{}, err
-	}
-	if !hasSummary || !hasFindingsArray {
-		return ReviewReportV2{}, errors.New(`review JSON object must include both "summary" (string) and "findings" (array)`)
-	}
-
-	out.Summary = strings.TrimSpace(out.Summary)
-	out.WhyItMatters = strings.TrimSpace(out.WhyItMatters)
-	out.OperationalRecoveryImpact = strings.TrimSpace(out.OperationalRecoveryImpact)
-	if out.SchemaVersion == 0 {
-		if hasV2Fields {
-			out.SchemaVersion = 2
-		} else {
-			out.SchemaVersion = 1
-		}
-	}
-	return out, nil
 }
 
 // GroundEvidenceRefs validates each EvidenceRef against repo-relative path
@@ -441,66 +221,6 @@ func GroundEvidenceRefs(evidence []EvidenceRef, lookup FileLineCountLookup) ([]E
 		return nil, notes
 	}
 	return valid, notes
-}
-
-// GroundEvidenceRefsFromLineCounts validates evidence hops against a map of
-// repo-relative file paths to 1-based line counts at head_sha.
-func GroundEvidenceRefsFromLineCounts(evidence []EvidenceRef, fileLineCounts map[string]int) ([]EvidenceRef, []string) {
-	normalized := make(map[string]int, len(fileLineCounts))
-	for k, v := range fileLineCounts {
-		if clean, ok := validateCitedPath(k); ok {
-			normalized[clean] = v
-		}
-	}
-	return GroundEvidenceRefs(evidence, func(relPath string) (int, bool) {
-		lc, ok := normalized[relPath]
-		return lc, ok
-	})
-}
-
-// GroundFindingEvidence validates and strips invalid evidence hops from a copy
-// of findings, returning updated findings and diagnostic notes.
-func GroundFindingEvidence(findings []ReviewFinding, lookup FileLineCountLookup) ([]ReviewFinding, []string) {
-	if len(findings) == 0 {
-		return nil, nil
-	}
-	out := make([]ReviewFinding, len(findings))
-	var notes []string
-	for i, f := range findings {
-		if len(f.Evidence) > 0 {
-			valid, fNotes := GroundEvidenceRefs(f.Evidence, lookup)
-			f.Evidence = valid
-			notes = append(notes, fNotes...)
-		}
-		out[i] = f
-	}
-	return out, notes
-}
-
-// GroundReportEvidence validates and strips invalid evidence hops across both
-// report.Findings and report.ClaimAudit, appending diagnostic notes to
-// report.DiagnosticNotes and returning the newly added notes.
-func GroundReportEvidence(report *ReviewReportV2, lookup FileLineCountLookup) []string {
-	if report == nil {
-		return nil
-	}
-	var notes []string
-	if len(report.Findings) > 0 {
-		grounded, fNotes := GroundFindingEvidence(report.Findings, lookup)
-		report.Findings = grounded
-		notes = append(notes, fNotes...)
-	}
-	for i := range report.ClaimAudit {
-		if len(report.ClaimAudit[i].Evidence) > 0 {
-			valid, cNotes := GroundEvidenceRefs(report.ClaimAudit[i].Evidence, lookup)
-			report.ClaimAudit[i].Evidence = valid
-			notes = append(notes, cNotes...)
-		}
-	}
-	if len(notes) > 0 {
-		report.DiagnosticNotes = append(report.DiagnosticNotes, notes...)
-	}
-	return notes
 }
 
 // capMissingBoundaryTests limits missing_boundary_test findings to maxCount
