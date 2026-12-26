@@ -99,12 +99,12 @@ type MessageRecord struct {
 
 // InboxOptions filters agent_message(action="inbox").
 type InboxOptions struct {
-	AgentID         string `json:"agent_id"`
-	SessionID       string `json:"session_id,omitempty"`
-	Repo            string `json:"repo,omitempty"`
-	TaskRef         string `json:"task_ref,omitempty"`
-	ThreadID        string `json:"thread_id,omitempty"`
-	Priority        string `json:"priority,omitempty"`
+	AgentID          string `json:"agent_id"`
+	SessionID        string `json:"session_id,omitempty"`
+	Repo             string `json:"repo,omitempty"`
+	TaskRef          string `json:"task_ref,omitempty"`
+	ThreadID         string `json:"thread_id,omitempty"`
+	Priority         string `json:"priority,omitempty"`
 	AfterID          string `json:"after_id,omitempty"`
 	OldestFirst      bool   `json:"oldest_first,omitempty"`
 	UnreadOnly       *bool  `json:"unread_only,omitempty"` // default true
@@ -368,44 +368,48 @@ type liveDeliveryMarker struct {
 // Service implements durable agent messaging, cooperative heartbeat leases,
 // override auditing, and standalone activity tracking on top of TreeDB collections.
 type Service struct {
-	manager              *collections.CollectionManager
-	flushFn              func() error
-	prGatePutMarkerFn    func(key, raw []byte) error
-	markDeliveredPutFn   func(key, raw []byte) error
-	rollbackPutFn        func(key, raw []byte) error
-	flushManagerFn         func() error
-	inboxDecodedCount      atomic.Int64
-	inboxIndexVisitedCount atomic.Int64
-	waitBeforeClaimFn     func()
-	waitBeforeClaimMsgsFn func([]MessageRecord)
-	waitBeforeLiveRecvFn  func()
-	waitAfterInboxFn     func()
-	deliveryRollbackCh          chan struct{}
-	deliveryRollbackGen         uint64
-	deliveryRollbackEvictedGen  uint64
-	deliveryRollbackGenByTarget map[claimedDeliveryTarget]uint64
-	inFlightClaims              map[claimedDeliveryTarget]map[string]inFlightClaimEntry
-	inFlightWaitCh              map[claimedDeliveryTarget]chan struct{}
-	pendingClaimRollbacks       map[claimedDeliveryTarget]map[string]struct{}
-	activeSSEClaims             int
+	manager                        *collections.CollectionManager
+	flushFn                        func() error
+	prGatePutMarkerFn              func(key, raw []byte) error
+	markDeliveredPutFn             func(key, raw []byte) error
+	rollbackPutFn                  func(key, raw []byte) error
+	flushManagerFn                 func() error
+	inboxDecodedCount              atomic.Int64
+	inboxIndexVisitedCount         atomic.Int64
+	waitBeforeClaimFn              func()
+	waitBeforeClaimMsgsFn          func([]MessageRecord)
+	waitBeforeLiveRecvFn           func()
+	waitAfterInboxFn               func()
+	deliveryRollbackCh             chan struct{}
+	deliveryRollbackGen            uint64
+	deliveryRollbackEvictedGen     uint64
+	deliveryRollbackGenByTarget    map[claimedDeliveryTarget]uint64
+	inFlightClaims                 map[claimedDeliveryTarget]map[string]inFlightClaimEntry
+	inFlightWaitCh                 map[claimedDeliveryTarget]chan struct{}
+	pendingClaimRollbacks          map[claimedDeliveryTarget]map[string]struct{}
+	activeSSEClaims                int
 	pendingLiveDelivered           map[string]liveDeliveryMarker
 	pendingLiveDeliveredRecipients int
-	readOnly             bool
+	readOnly                       bool
 
 	msgCol                            *collections.Collection
 	recipientIDKeysBackfillIncomplete atomic.Bool
 	leaseCol                          *collections.Collection
-	turnCol          *collections.Collection
-	presenceCol      *collections.Collection
-	computeHostCol   *collections.Collection
-	computeLeaseCol  *collections.Collection
-	computeWaiterCol *collections.Collection
-	ratingCol        *collections.Collection // nil until the first rating
+	turnCol                           *collections.Collection
+	presenceCol                       *collections.Collection
+	computeHostCol                    *collections.Collection
+	computeLeaseCol                   *collections.Collection
+	computeWaiterCol                  *collections.Collection
+	ratingCol                         *collections.Collection // nil until the first rating
 
-	computePressure    map[string]ComputePressureSnapshot
-	computeShadows     map[string][]computeShadowEntry
-	computeProbeHealth map[string]computeProbeHealthState
-	waiterSeq          int64
+	computePressure                 map[string]ComputePressureSnapshot
+	computeShadows                  map[string][]computeShadowEntry
+	computeProbeHealth              map[string]computeProbeHealthState
+	computeLeaseCache               map[string]ComputeLeaseRecord
+	computeOpenLeaseIDs             map[string]struct{}
+	computeLeaseCacheLoaded         bool
+	lastTerminalComputeLeasePruneAt int64
+	waiterSeq                       int64
 
 	broker   *pushBroker
 	presence *presenceState
@@ -808,6 +812,9 @@ func (s *Service) ensureCollections() error {
 		s.leaseCount.Store(countColDocs(s.leaseCol))
 		s.turnCount.Store(countColDocs(s.turnCol))
 		s.presenceCount.Store(countColDocs(s.presenceCol))
+		if err := s.loadComputeLeaseCacheLocked(); err != nil {
+			return fmt.Errorf("coord: load compute lease cache: %w", err)
+		}
 	}
 	return nil
 }
@@ -1136,6 +1143,9 @@ func (s *Service) reopenCollectionLocked(col *collections.Collection) *collectio
 		s.computeHostCol = reopened
 	case ColComputeLeases:
 		s.computeLeaseCol = reopened
+		if !s.readOnly {
+			_ = s.loadComputeLeaseCacheLocked()
+		}
 	case ColComputeWaiters:
 		s.computeWaiterCol = reopened
 	case ColRunRatings:

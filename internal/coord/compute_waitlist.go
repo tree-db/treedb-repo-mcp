@@ -175,6 +175,14 @@ func (s *Service) hasWaitersOrPendingAcksLocked() bool {
 		}
 	}
 	if s.computeLeaseCol != nil {
+		if !s.readOnly && s.computeLeaseCacheLoaded {
+			for id := range s.computeOpenLeaseIDs {
+				if l, ok := s.computeLeaseCache[id]; ok && l.State == "pending_ack" {
+					return true
+				}
+			}
+			return false
+		}
 		found := false
 		_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
 			var l ComputeLeaseRecord
@@ -312,7 +320,7 @@ func formatSessionHintFields(sessionID string) (meta, arg string) {
 // Caller must hold s.mu.Lock() or s.mu.RLock().
 func (s *Service) findMatchingPendingOfferLocked(agentID, sessionID, workload, explicitHost string, allowHosts, denyHosts, reqTags, reqAnyTags []string, allowCloud bool, reqSlots int, reqExclusive bool, now time.Time) *ComputeLeaseRecord {
 	nowUnix := now.Unix()
-	leases := s.loadComputeLeasesLocked(now)
+	leases := s.loadOpenComputeLeasesLocked(now)
 	hosts := s.loadComputeHostsLocked()
 	hostsByID := make(map[string]ComputeHostRecord, len(hosts))
 	for _, h := range hosts {
@@ -381,7 +389,7 @@ func (s *Service) removeExpiredMatchingOffersForSelectorLocked(agentID, sessionI
 		return
 	}
 	nowUnix := now.Unix()
-	leases := s.loadComputeLeasesLocked(now)
+	leases := s.loadOpenComputeLeasesLocked(now)
 	for _, l := range leases {
 		if l.State != "pending_ack" || l.AckDeadline <= 0 || nowUnix <= l.AckDeadline {
 			continue
@@ -399,7 +407,7 @@ func (s *Service) removeExpiredMatchingOffersForSelectorLocked(agentID, sessionI
 		} else if explicitHost != "" && l.HostID != explicitHost {
 			continue
 		}
-		_, _ = s.deleteDoc(s.computeLeaseCol, []byte(l.LeaseID))
+		_, _ = s.deleteComputeLeaseLocked(l.LeaseID)
 	}
 }
 
@@ -437,7 +445,7 @@ func (s *Service) removeMatchingWaitersForGrantLocked(agentID, sessionID, worklo
 	}
 	if s.computeLeaseCol != nil {
 		nowUnix := now.Unix()
-		leases := s.loadComputeLeasesLocked(now)
+		leases := s.loadOpenComputeLeasesLocked(now)
 		for _, l := range leases {
 			if l.State != "pending_ack" || l.AckDeadline <= 0 || nowUnix <= l.AckDeadline {
 				continue
@@ -455,7 +463,7 @@ func (s *Service) removeMatchingWaitersForGrantLocked(agentID, sessionID, worklo
 			} else if l.HostID != chosenHost.HostID || (l.Exclusive && !grantedExclusive) || (!grantedExclusive && l.Slots > grantedSlots) {
 				continue
 			}
-			_, _ = s.deleteDoc(s.computeLeaseCol, []byte(l.LeaseID))
+			_, _ = s.deleteComputeLeaseLocked(l.LeaseID)
 		}
 	}
 }
@@ -568,23 +576,69 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]computeWaitlistNotific
 	mutated := false
 	var msgs []computeWaitlistNotification
 
-	// 0. Enforce 20-minute compute lease affirmation check-ins and auto-stale past grace deadline.
-	var rawLeases []ComputeLeaseRecord
-	_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
-		var l ComputeLeaseRecord
-		if DecodeComputeLeaseRecord(doc, &l) == nil && l.LeaseID != "" {
-			rawLeases = append(rawLeases, l)
+	// 0. Collect active leases needing 20-minute affirmation action AND expired
+	// pending_ack offers in a single pass over open leases (zero terminal history
+	// scan and zero duplicate scan).
+	var activeCandidates []ComputeLeaseRecord
+	var expiredPending []ComputeLeaseRecord
+	inspectOpenLease := func(l ComputeLeaseRecord, needClone bool) {
+		switch l.State {
+		case "active":
+			if l.ExpiresAt > 0 && nowUnix > l.ExpiresAt {
+				return
+			}
+			lastAff := l.LastAffirmedAt
+			if lastAff == 0 {
+				lastAff = l.CreatedAt
+			}
+			nextAff := l.NextAffirmAt
+			if nextAff == 0 && lastAff > 0 {
+				nextAff = lastAff + DefaultComputeAffirmIntervalSec
+			}
+			if nextAff <= 0 {
+				return
+			}
+			if (l.AffirmDeadline > 0 && nowUnix > l.AffirmDeadline) || (nowUnix >= nextAff && l.AffirmReminderSentAt < lastAff) {
+				if needClone {
+					l = cloneComputeLeaseRecord(l)
+				}
+				activeCandidates = append(activeCandidates, l)
+			}
+		case "pending_ack":
+			if l.AckDeadline > 0 && nowUnix > l.AckDeadline {
+				if needClone {
+					l = cloneComputeLeaseRecord(l)
+				}
+				expiredPending = append(expiredPending, l)
+			}
 		}
-		return nil
-	})
+	}
+	if !s.readOnly && s.computeLeaseCacheLoaded {
+		for id := range s.computeOpenLeaseIDs {
+			if l, ok := s.computeLeaseCache[id]; ok {
+				inspectOpenLease(l, true)
+			}
+		}
+	} else {
+		_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
+			var l ComputeLeaseRecord
+			if DecodeComputeLeaseRecord(doc, &l) == nil && l.LeaseID != "" {
+				inspectOpenLease(l, false)
+			}
+			return nil
+		})
+	}
+	if len(activeCandidates) > 1 {
+		sort.Slice(activeCandidates, func(i, j int) bool {
+			return activeCandidates[i].LeaseID < activeCandidates[j].LeaseID
+		})
+	}
+	if len(expiredPending) > 1 {
+		sortComputeLeasesDesc(expiredPending)
+	}
+
 	waiterCount := -1
-	for _, l := range rawLeases {
-		if l.State != "active" {
-			continue
-		}
-		if l.ExpiresAt > 0 && nowUnix > l.ExpiresAt {
-			continue
-		}
+	for _, l := range activeCandidates {
 		lastAff := l.LastAffirmedAt
 		if lastAff == 0 {
 			lastAff = l.CreatedAt
@@ -593,19 +647,14 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]computeWaitlistNotific
 		if nextAff == 0 && lastAff > 0 {
 			nextAff = lastAff + DefaultComputeAffirmIntervalSec
 		}
-		if nextAff <= 0 {
-			continue
-		}
 
 		// Case A: past grace deadline -> persist stale and notify holder.
 		if l.AffirmDeadline > 0 && nowUnix > l.AffirmDeadline {
 			l.State = "stale"
 			l.UpdatedAt = nowUnix
 			l.UpdatedAtISO = nowISO
-			if raw, err := jsoncodec.Marshal(l); err == nil {
-				if err := s.putDoc(s.computeLeaseCol, []byte(l.LeaseID), raw); err == nil {
-					mutated = true
-				}
+			if err := s.putComputeLeaseLocked(l); err == nil {
+				mutated = true
 			}
 			msgs = append(msgs, newComputeWaitlistNotification(
 				l.HolderAgentID,
@@ -632,10 +681,8 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]computeWaitlistNotific
 			l.NextAffirmISO = time.Unix(nextAff, 0).UTC().Format(time.RFC3339)
 			l.UpdatedAt = nowUnix
 			l.UpdatedAtISO = nowISO
-			if raw, err := jsoncodec.Marshal(l); err == nil {
-				if err := s.putDoc(s.computeLeaseCol, []byte(l.LeaseID), raw); err == nil {
-					mutated = true
-				}
+			if err := s.putComputeLeaseLocked(l); err == nil {
+				mutated = true
 			}
 			if waiterCount < 0 {
 				waiterCount = len(s.loadComputeWaitersLocked(now))
@@ -666,22 +713,21 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]computeWaitlistNotific
 
 	// 1. Expire any waiter with now > waiter.ExpiresAt.
 	rawWaiters := s.loadAllComputeWaitersRawLocked()
+	survivingWaiters := 0
 	for _, w := range rawWaiters {
 		if w.ExpiresAt > 0 && nowUnix > w.ExpiresAt {
 			if deleted, err := s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID)); err == nil && deleted {
 				mutated = true
 			}
-		}
-	}
-
-	// 2. Check every pending_ack lease with now > AckDeadline.
-	justRequeued := make(map[string]struct{})
-	leases := s.loadComputeLeasesLocked(now)
-	for _, l := range leases {
-		if l.State != "pending_ack" || l.AckDeadline <= 0 || nowUnix <= l.AckDeadline {
 			continue
 		}
-		if deleted, err := s.deleteDoc(s.computeLeaseCol, []byte(l.LeaseID)); err == nil && deleted {
+		survivingWaiters++
+	}
+
+	// 2. Check every pending_ack lease with now > AckDeadline (collected in Step 0).
+	var justRequeued map[string]struct{}
+	for _, l := range expiredPending {
+		if deleted, err := s.deleteComputeLeaseLocked(l.LeaseID); err == nil && deleted {
 			mutated = true
 		}
 
@@ -738,6 +784,9 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]computeWaitlistNotific
 				if raw, err := jsoncodec.Marshal(reqW); err == nil {
 					if err := s.putDoc(s.computeWaiterCol, []byte(reqW.WaiterID), raw); err == nil {
 						mutated = true
+						if justRequeued == nil {
+							justRequeued = make(map[string]struct{})
+						}
 						justRequeued[reqW.WaiterID] = struct{}{}
 					}
 				}
@@ -773,139 +822,147 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]computeWaitlistNotific
 	}
 
 	// 3. Scan active FIFO waitlist, evict statically unfillable waiters, and offer eligible hosts.
-	hosts, hostsErr := s.loadComputeHostsStrictLocked()
-	waiters := s.loadComputeWaitersLocked(now)
-	var waitersAhead []ComputeWaiterRecord
-	for _, w := range waiters {
-		if _, skip := justRequeued[w.WaiterID]; skip {
-			continue
-		}
-		if hostsErr == nil {
-			if feasible, infeasibleReason := s.hasStaticallyFeasibleHost(
-				hosts,
-				normalizeHostID(w.HostID),
-				normalizeHostIDs(w.HostIDs),
-				normalizeHostIDs(w.ExcludeHosts),
-				normalizeTags(w.RequireTags),
-				normalizeTags(w.RequireAnyTags),
-				w.AllowCloud,
-				w.Slots,
-				w.Exclusive,
-				w.EstMemGB,
-				nowUnix,
-			); !feasible {
-				if deleted, err := s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID)); err == nil && deleted {
-					mutated = true
-					targetLabel := normalizeHostID(w.HostID)
-					if targetLabel == "" {
-						targetLabel = "compute pool"
-					}
-					msgs = append(msgs, newComputeWaitlistNotification(
-						w.AgentID,
-						w.SessionID,
-						"high",
-						w.Repo,
-						w.TaskRef,
-						fmt.Sprintf("Compute waitlist entry removed — unfillable request (%s)", targetLabel),
-						fmt.Sprintf("Your compute waitlist entry %s was removed because no registered compute host can satisfy it: %s. "+
-							"Re-acquire with adjusted est_mem_gb, slots, or host selectors.",
-							w.WaiterID, infeasibleReason),
-					))
+	if survivingWaiters > 0 {
+		waiters := s.loadComputeWaitersLocked(now)
+		if len(waiters) > 0 {
+			hosts, hostsErr := s.loadComputeHostsStrictLocked()
+			var waitersAhead []ComputeWaiterRecord
+			for _, w := range waiters {
+				if _, skip := justRequeued[w.WaiterID]; skip {
+					continue
 				}
-				continue
+				if hostsErr == nil {
+					if feasible, infeasibleReason := s.hasStaticallyFeasibleHost(
+						hosts,
+						normalizeHostID(w.HostID),
+						normalizeHostIDs(w.HostIDs),
+						normalizeHostIDs(w.ExcludeHosts),
+						normalizeTags(w.RequireTags),
+						normalizeTags(w.RequireAnyTags),
+						w.AllowCloud,
+						w.Slots,
+						w.Exclusive,
+						w.EstMemGB,
+						nowUnix,
+					); !feasible {
+						if deleted, err := s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID)); err == nil && deleted {
+							mutated = true
+							targetLabel := normalizeHostID(w.HostID)
+							if targetLabel == "" {
+								targetLabel = "compute pool"
+							}
+							msgs = append(msgs, newComputeWaitlistNotification(
+								w.AgentID,
+								w.SessionID,
+								"high",
+								w.Repo,
+								w.TaskRef,
+								fmt.Sprintf("Compute waitlist entry removed — unfillable request (%s)", targetLabel),
+								fmt.Sprintf("Your compute waitlist entry %s was removed because no registered compute host can satisfy it: %s. "+
+									"Re-acquire with adjusted est_mem_gb, slots, or host selectors.",
+									w.WaiterID, infeasibleReason),
+							))
+						}
+						continue
+					}
+				}
+				excl := w.Exclusive
+				req := ComputeAcquireInput{
+					HostID:         w.HostID,
+					HostIDs:        w.HostIDs,
+					ExcludeHosts:   w.ExcludeHosts,
+					AutoPick:       w.HostID == "",
+					AgentID:        w.AgentID,
+					SessionID:      w.SessionID,
+					Repo:           w.Repo,
+					TaskRef:        w.TaskRef,
+					Workload:       w.Workload,
+					Slots:          w.Slots,
+					Exclusive:      &excl,
+					EstMemGB:       w.EstMemGB,
+					AllowCloud:     w.AllowCloud,
+					PreferTags:     w.PreferTags,
+					RequireTags:    w.RequireTags,
+					RequireAnyTags: w.RequireAnyTags,
+					TTLSec:         w.TTLSec,
+				}
+				candidates := s.evaluateHostsWithWaitersLocked(req, now, waitersAhead)
+				chosen := pickBestCandidate(candidates, normalizeHostID(w.HostID))
+				if chosen == nil {
+					waitersAhead = append(waitersAhead, w)
+					continue
+				}
+
+				ackDeadline := nowUnix + DefaultComputeAckTimeoutSec
+				ackDeadlineISO := time.Unix(ackDeadline, 0).UTC().Format(time.RFC3339)
+				leaseTTL := w.TTLSec
+				if leaseTTL <= 0 {
+					leaseTTL = DefaultComputeLeaseTTLSec
+				}
+				wCopy := w
+				wCopy.QueuePosition = 0
+				rec := ComputeLeaseRecord{
+					LeaseID:         newComputeLeaseID(),
+					HostID:          chosen.Host.HostID,
+					HolderAgentID:   w.AgentID,
+					HolderLower:     strings.ToLower(w.AgentID),
+					HolderSessionID: w.SessionID,
+					Repo:            w.Repo,
+					TaskRef:         w.TaskRef,
+					Workload:        w.Workload,
+					Slots:           w.Slots,
+					Exclusive:       w.Exclusive,
+					EstMemGB:        w.EstMemGB,
+					State:           "pending_ack",
+					AckDeadline:     ackDeadline,
+					AckDeadlineISO:  ackDeadlineISO,
+					AckInSec:        DefaultComputeAckTimeoutSec,
+					PendingWaiterID: w.WaiterID,
+					WaiterMeta:      &wCopy,
+					ExpiresInSec:    DefaultComputeAckTimeoutSec,
+					CreatedAt:       nowUnix,
+					CreatedAtISO:    nowISO,
+					UpdatedAt:       nowUnix,
+					UpdatedAtISO:    nowISO,
+					ExpiresAt:       ackDeadline,
+					ExpiresAtISO:    ackDeadlineISO,
+					TTLSec:          leaseTTL,
+				}
+				if err := s.putComputeLeaseLocked(rec); err != nil {
+					waitersAhead = append(waitersAhead, w)
+					continue
+				}
+				_, _ = s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID))
+				mutated = true
+
+				sessMeta, sessArg := formatSessionHintFields(w.SessionID)
+				msgs = append(msgs, newComputeWaitlistNotification(
+					w.AgentID,
+					w.SessionID,
+					"high",
+					w.Repo,
+					w.TaskRef,
+					fmt.Sprintf("Compute lease offer ready on %s (accept within %ds)", chosen.Host.HostID, DefaultComputeAckTimeoutSec),
+					fmt.Sprintf("A compute slot is reserved for you until %s.\n"+
+						"lease_id=%s host_id=%s ssh_target=%s recommended_go_p=%d workload=%s slots=%d ack_deadline_iso=%s agent_id=%s%s\n"+
+						"Accept within %ds: compute_lease(action=\"accept\", lease_id=%q, agent_id=%q%s)\n"+
+						"Or decline immediately: compute_lease(action=\"decline\", lease_id=%q, agent_id=%q%s)",
+						ackDeadlineISO,
+						rec.LeaseID, chosen.Host.HostID, chosen.Host.SSHTarget, chosen.RecommendedGoP, w.Workload, w.Slots, ackDeadlineISO, w.AgentID, sessMeta,
+						DefaultComputeAckTimeoutSec, rec.LeaseID, w.AgentID, sessArg,
+						rec.LeaseID, w.AgentID, sessArg),
+				))
 			}
 		}
-		excl := w.Exclusive
-		req := ComputeAcquireInput{
-			HostID:         w.HostID,
-			HostIDs:        w.HostIDs,
-			ExcludeHosts:   w.ExcludeHosts,
-			AutoPick:       w.HostID == "",
-			AgentID:        w.AgentID,
-			SessionID:      w.SessionID,
-			Repo:           w.Repo,
-			TaskRef:        w.TaskRef,
-			Workload:       w.Workload,
-			Slots:          w.Slots,
-			Exclusive:      &excl,
-			EstMemGB:       w.EstMemGB,
-			AllowCloud:     w.AllowCloud,
-			PreferTags:     w.PreferTags,
-			RequireTags:    w.RequireTags,
-			RequireAnyTags: w.RequireAnyTags,
-			TTLSec:         w.TTLSec,
-		}
-		candidates := s.evaluateHostsWithWaitersLocked(req, now, waitersAhead)
-		chosen := pickBestCandidate(candidates, normalizeHostID(w.HostID))
-		if chosen == nil {
-			waitersAhead = append(waitersAhead, w)
-			continue
-		}
+	}
 
-		ackDeadline := nowUnix + DefaultComputeAckTimeoutSec
-		ackDeadlineISO := time.Unix(ackDeadline, 0).UTC().Format(time.RFC3339)
-		leaseTTL := w.TTLSec
-		if leaseTTL <= 0 {
-			leaseTTL = DefaultComputeLeaseTTLSec
+	// 4. Periodically (at most once per hour) reap terminal released/expired
+	// compute leases older than DefaultTerminalComputeLeaseRetention (7d).
+	if s.shouldPruneTerminalComputeLeasesLocked(nowUnix) {
+		if pruned := s.pruneTerminalComputeLeasesLocked(nowUnix, DefaultTerminalComputeLeaseRetention); pruned > 0 {
+			mutated = true
 		}
-		wCopy := w
-		wCopy.QueuePosition = 0
-		rec := ComputeLeaseRecord{
-			LeaseID:         newComputeLeaseID(),
-			HostID:          chosen.Host.HostID,
-			HolderAgentID:   w.AgentID,
-			HolderLower:     strings.ToLower(w.AgentID),
-			HolderSessionID: w.SessionID,
-			Repo:            w.Repo,
-			TaskRef:         w.TaskRef,
-			Workload:        w.Workload,
-			Slots:           w.Slots,
-			Exclusive:       w.Exclusive,
-			EstMemGB:        w.EstMemGB,
-			State:           "pending_ack",
-			AckDeadline:     ackDeadline,
-			AckDeadlineISO:  ackDeadlineISO,
-			AckInSec:        DefaultComputeAckTimeoutSec,
-			PendingWaiterID: w.WaiterID,
-			WaiterMeta:      &wCopy,
-			ExpiresInSec:    DefaultComputeAckTimeoutSec,
-			CreatedAt:       nowUnix,
-			CreatedAtISO:    nowISO,
-			UpdatedAt:       nowUnix,
-			UpdatedAtISO:    nowISO,
-			ExpiresAt:       ackDeadline,
-			ExpiresAtISO:    ackDeadlineISO,
-			TTLSec:          leaseTTL,
-		}
-		raw, err := jsoncodec.Marshal(rec)
-		if err != nil {
-			waitersAhead = append(waitersAhead, w)
-			continue
-		}
-		if err := s.putDoc(s.computeLeaseCol, []byte(rec.LeaseID), raw); err != nil {
-			waitersAhead = append(waitersAhead, w)
-			continue
-		}
-		_, _ = s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID))
-		mutated = true
-
-		sessMeta, sessArg := formatSessionHintFields(w.SessionID)
-		msgs = append(msgs, newComputeWaitlistNotification(
-			w.AgentID,
-			w.SessionID,
-			"high",
-			w.Repo,
-			w.TaskRef,
-			fmt.Sprintf("Compute lease offer ready on %s (accept within %ds)", chosen.Host.HostID, DefaultComputeAckTimeoutSec),
-			fmt.Sprintf("A compute slot is reserved for you until %s.\n"+
-				"lease_id=%s host_id=%s ssh_target=%s recommended_go_p=%d workload=%s slots=%d ack_deadline_iso=%s agent_id=%s%s\n"+
-				"Accept within %ds: compute_lease(action=\"accept\", lease_id=%q, agent_id=%q%s)\n"+
-				"Or decline immediately: compute_lease(action=\"decline\", lease_id=%q, agent_id=%q%s)",
-				ackDeadlineISO,
-				rec.LeaseID, chosen.Host.HostID, chosen.Host.SSHTarget, chosen.RecommendedGoP, w.Workload, w.Slots, ackDeadlineISO, w.AgentID, sessMeta,
-				DefaultComputeAckTimeoutSec, rec.LeaseID, w.AgentID, sessArg,
-				rec.LeaseID, w.AgentID, sessArg),
-		))
+		s.lastTerminalComputeLeasePruneAt = nowUnix
 	}
 
 	return msgs, mutated
@@ -1090,15 +1147,14 @@ func (s *Service) AcceptComputeLease(_ context.Context, in ComputeAcceptInput) (
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, errors.New("coord: compute collections not initialized")
 	}
-	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
-	if err != nil || len(raw) == 0 {
-		s.mu.Unlock()
-		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
-	}
-	var rec ComputeLeaseRecord
-	if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+	rec, found, err := s.getComputeLeaseLocked(lid)
+	if err != nil {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
+	}
+	if !found {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
 	}
 	if rec.State != "pending_ack" {
 		s.mu.Unlock()
@@ -1145,23 +1201,12 @@ func (s *Service) AcceptComputeLease(_ context.Context, in ComputeAcceptInput) (
 		rec.HolderSessionID = strings.TrimSpace(in.SessionID)
 	}
 
-	updated, err := jsoncodec.Marshal(rec)
-	if err != nil {
-		s.mu.Unlock()
-		return ComputeLeaseResult{}, err
-	}
-	if err := s.putDoc(s.computeLeaseCol, []byte(lid), updated); err != nil {
+	if err := s.putComputeLeaseLocked(rec); err != nil {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
 	}
 	// Record 20s pending-reservation shadow in memory to prevent thundering herds.
-	if s.computeShadows == nil {
-		s.computeShadows = make(map[string][]computeShadowEntry)
-	}
-	s.computeShadows[rec.HostID] = append(s.computeShadows[rec.HostID], computeShadowEntry{
-		EstMemGB:  rec.EstMemGB,
-		GrantedAt: nowUnix,
-	})
+	s.recordComputeShadowLocked(rec.HostID, rec.EstMemGB, nowUnix)
 
 	var hostPtr *ComputeHostRecord
 	recGoP := 2
@@ -1176,7 +1221,7 @@ func (s *Service) AcceptComputeLease(_ context.Context, in ComputeAcceptInput) (
 			}
 			// Compute used slots on this host to scale RecommendedGoP accurately.
 			usedSlots := 0
-			for _, l := range s.loadComputeLeasesLocked(now) {
+			for _, l := range s.loadOpenComputeLeasesLocked(now) {
 				if l.HostID != h.HostID {
 					continue
 				}
@@ -1225,15 +1270,14 @@ func (s *Service) DeclineComputeLease(ctx context.Context, in ComputeDeclineInpu
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
 	}
-	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
-	if err != nil || len(raw) == 0 {
-		s.mu.Unlock()
-		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
-	}
-	var rec ComputeLeaseRecord
-	if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+	rec, found, err := s.getComputeLeaseLocked(lid)
+	if err != nil {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
+	}
+	if !found {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
 	}
 	if rec.State != "pending_ack" {
 		s.mu.Unlock()
@@ -1244,7 +1288,7 @@ func (s *Service) DeclineComputeLease(ctx context.Context, in ComputeDeclineInpu
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, fmt.Errorf("NOT_LEASE_HOLDER: compute lease offer %q belongs to %q, not %q", lid, rec.HolderAgentID, aid)
 	}
-	if _, err := s.deleteDoc(s.computeLeaseCol, []byte(lid)); err != nil {
+	if _, err := s.deleteComputeLeaseLocked(lid); err != nil {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
 	}

@@ -16,6 +16,12 @@ const (
 	// unreferenced stale agent and compute leases are automatically reaped
 	// during maintenance.
 	DefaultStaleLeaseRetention = 24 * time.Hour
+	// DefaultTerminalComputeLeaseRetention is the default age after completion
+	// before terminal ("released" or "expired") compute leases are pruned.
+	DefaultTerminalComputeLeaseRetention = 7 * 24 * time.Hour
+	// terminalComputeLeasePruneIntervalSec throttles automatic terminal compute
+	// lease pruning inside advanceWaitlistLocked to at most once per hour.
+	terminalComputeLeasePruneIntervalSec int64 = 3600
 )
 
 // PruneStaleLeasesResult summarizes expired stale lease rows deleted by PruneStaleLeases.
@@ -35,10 +41,97 @@ func leaseStaleAgeSec(expiresAt, fallbackAt, nowUnix int64) int64 {
 	return nowUnix - ref
 }
 
+func computeLeaseTerminalAgeSec(rec ComputeLeaseRecord, nowUnix int64) int64 {
+	ref := rec.UpdatedAt
+	if ref <= 0 {
+		ref = rec.ExpiresAt
+	}
+	if ref <= 0 {
+		ref = rec.CreatedAt
+	}
+	if ref <= 0 || nowUnix <= ref {
+		return 0
+	}
+	return nowUnix - ref
+}
+
+func shouldPruneComputeLease(rec ComputeLeaseRecord, now time.Time, staleRetentionSec, terminalRetentionSec int64) bool {
+	nowUnix := now.Unix()
+	if isTerminalComputeLeaseState(rec.State) {
+		return computeLeaseTerminalAgeSec(rec, nowUnix) >= terminalRetentionSec
+	}
+	rec = hydrateComputeLease(rec, now)
+	if rec.State != "stale" {
+		return false
+	}
+	fallback := rec.UpdatedAt
+	if rec.CreatedAt > fallback {
+		fallback = rec.CreatedAt
+	}
+	return leaseStaleAgeSec(rec.ExpiresAt, fallback, nowUnix) >= staleRetentionSec
+}
+
+func (s *Service) shouldPruneTerminalComputeLeasesLocked(nowUnix int64) bool {
+	if s == nil || s.readOnly || s.computeLeaseCol == nil {
+		return false
+	}
+	if s.lastTerminalComputeLeasePruneAt == 0 {
+		return true
+	}
+	return nowUnix-s.lastTerminalComputeLeasePruneAt >= terminalComputeLeasePruneIntervalSec
+}
+
+func (s *Service) pruneTerminalComputeLeasesLocked(nowUnix int64, retention time.Duration) int {
+	if s == nil || s.readOnly || s.computeLeaseCol == nil {
+		return 0
+	}
+	if retention <= 0 {
+		retention = DefaultTerminalComputeLeaseRetention
+	}
+	retentionSec := int64(retention.Seconds())
+	if retentionSec < 1 {
+		retentionSec = 1
+	}
+	var toDelete []string
+	if s.computeLeaseCacheLoaded {
+		for id, rec := range s.computeLeaseCache {
+			if !isTerminalComputeLeaseState(rec.State) {
+				continue
+			}
+			if computeLeaseTerminalAgeSec(rec, nowUnix) >= retentionSec {
+				toDelete = append(toDelete, id)
+			}
+		}
+	} else {
+		_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
+			var rec ComputeLeaseRecord
+			if DecodeComputeLeaseRecord(doc, &rec) != nil || rec.LeaseID == "" {
+				return nil
+			}
+			if !isTerminalComputeLeaseState(rec.State) {
+				return nil
+			}
+			if computeLeaseTerminalAgeSec(rec, nowUnix) >= retentionSec {
+				toDelete = append(toDelete, rec.LeaseID)
+			}
+			return nil
+		})
+	}
+	pruned := 0
+	for _, id := range toDelete {
+		if deleted, err := s.deleteComputeLeaseLocked(id); err == nil && deleted {
+			pruned++
+		}
+	}
+	return pruned
+}
+
 // PruneStaleLeases deletes expired stale agent leases and expired stale compute
-// leases that have been stale for at least retention (default 24h when <= 0).
-// Active, pending_ack, and recently-stale leases within retention are preserved
-// for explicit override/inspect and /dashboard visibility.
+// leases that have been stale for at least retention (default 24h when <= 0),
+// as well as terminal ("released" or "expired") compute leases older than
+// DefaultTerminalComputeLeaseRetention (7 days). Active, pending_ack, and
+// recently-stale leases within retention are preserved for explicit
+// override/inspect and /dashboard visibility.
 func (s *Service) PruneStaleLeases(_ context.Context, retention time.Duration) (PruneStaleLeasesResult, error) {
 	var res PruneStaleLeasesResult
 	if s == nil || s.readOnly {
@@ -51,11 +144,12 @@ func (s *Service) PruneStaleLeases(_ context.Context, retention time.Duration) (
 	if retentionSec < 1 {
 		retentionSec = 1
 	}
+	terminalRetentionSec := int64(DefaultTerminalComputeLeaseRetention.Seconds())
 
 	// Fast read-only scan under RLock so idle maintenance ticks with nothing to
 	// prune never acquire the write lock or trigger disk flushes.
 	var staleAgentIDs [][]byte
-	var staleComputeIDs [][]byte
+	var pruneComputeIDs []string
 	s.mu.RLock()
 	if s.closed {
 		s.mu.RUnlock()
@@ -84,28 +178,32 @@ func (s *Service) PruneStaleLeases(_ context.Context, retention time.Duration) (
 		})
 	}
 	if s.computeLeaseCol != nil {
-		_ = doccodec.ForEachJSON(s.computeLeaseCol, 0, func(id, raw []byte) error {
-			var rec ComputeLeaseRecord
-			if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+		if s.computeLeaseCacheLoaded {
+			for id, rec := range s.computeLeaseCache {
+				if shouldPruneComputeLease(rec, now, retentionSec, terminalRetentionSec) {
+					pruneComputeIDs = append(pruneComputeIDs, id)
+				}
+			}
+		} else {
+			_ = doccodec.ForEachJSON(s.computeLeaseCol, 0, func(id, raw []byte) error {
+				var rec ComputeLeaseRecord
+				if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+					return nil
+				}
+				if shouldPruneComputeLease(rec, now, retentionSec, terminalRetentionSec) {
+					lid := rec.LeaseID
+					if lid == "" {
+						lid = string(id)
+					}
+					pruneComputeIDs = append(pruneComputeIDs, lid)
+				}
 				return nil
-			}
-			rec = hydrateComputeLease(rec, now)
-			if rec.State != "stale" {
-				return nil
-			}
-			fallback := rec.UpdatedAt
-			if rec.CreatedAt > fallback {
-				fallback = rec.CreatedAt
-			}
-			if leaseStaleAgeSec(rec.ExpiresAt, fallback, nowUnix) >= retentionSec {
-				staleComputeIDs = append(staleComputeIDs, append([]byte(nil), id...))
-			}
-			return nil
-		})
+			})
+		}
 	}
 	s.mu.RUnlock()
 
-	if len(staleAgentIDs) == 0 && len(staleComputeIDs) == 0 {
+	if len(staleAgentIDs) == 0 && len(pruneComputeIDs) == 0 {
 		return res, nil
 	}
 
@@ -162,27 +260,15 @@ func (s *Service) PruneStaleLeases(_ context.Context, retention time.Duration) (
 			}
 		}
 		if s.computeLeaseCol != nil {
-			for _, id := range staleComputeIDs {
-				raw, err := doccodec.GetJSON(s.computeLeaseCol, id)
-				if err != nil || len(raw) == 0 {
+			for _, id := range pruneComputeIDs {
+				rec, found, err := s.getComputeLeaseLocked(id)
+				if err != nil || !found {
 					continue
 				}
-				var rec ComputeLeaseRecord
-				if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+				if !shouldPruneComputeLease(rec, now, retentionSec, terminalRetentionSec) {
 					continue
 				}
-				rec = hydrateComputeLease(rec, now)
-				if rec.State != "stale" {
-					continue
-				}
-				fallback := rec.UpdatedAt
-				if rec.CreatedAt > fallback {
-					fallback = rec.CreatedAt
-				}
-				if leaseStaleAgeSec(rec.ExpiresAt, fallback, nowUnix) < retentionSec {
-					continue
-				}
-				if deleted, err := s.deleteDoc(s.computeLeaseCol, id); err == nil && deleted {
+				if deleted, err := s.deleteComputeLeaseLocked(id); err == nil && deleted {
 					res.ComputeLeasesPruned++
 					needFlush = true
 				}

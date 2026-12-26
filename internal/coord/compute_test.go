@@ -2,7 +2,9 @@ package coord
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -863,4 +865,411 @@ func TestAcquireComputeLease_DaemonSelfHostProtectedFromAutoPickRaceAndPrefersDe
 	if err != nil || !explicit185.Acquired || explicit185.Host == nil || explicit185.Host.HostID != "host185" || explicit185.Lease.Slots != 2 {
 		t.Fatalf("expected explicit host_id=host185 go-test-race to succeed, got err=%v res=%+v", err, explicit185)
 	}
+}
+
+func TestComputeLeaseReadOnlyObservesExternalWrites(t *testing.T) {
+	ctx := context.Background()
+	rwSvc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
+	rwSvc.SetNowFunc(func() time.Time { return now })
+
+	if _, err := rwSvc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID:     "host111",
+		Kind:       "lan",
+		OS:         "linux",
+		Cores:      16,
+		MemTotalGB: 64,
+		MaxSlots:   4,
+		Tags:       []string{"linux"},
+	}); err != nil {
+		t.Fatalf("register host111: %v", err)
+	}
+
+	roSvc, err := OpenOnManager(rwSvc.manager, nil, true)
+	if err != nil {
+		t.Fatalf("OpenOnManager(readOnly): %v", err)
+	}
+	roSvc.SetNowFunc(func() time.Time { return now })
+	if roSvc.computeLeaseCacheLoaded || roSvc.computeLeaseCache != nil || roSvc.computeOpenLeaseIDs != nil {
+		t.Fatalf("readOnly service must never populate computeLeaseCache")
+	}
+
+	// Initially 0 leases visible from readOnly.
+	if leases, err := roSvc.ListComputeLeases(ctx, "host111", "", "all"); err != nil || len(leases) != 0 {
+		t.Fatalf("expected 0 initial leases from readOnly, err=%v len=%d", err, len(leases))
+	}
+
+	// Acquire on RW service -> readOnly MUST immediately observe it without stale cache.
+	acq, err := rwSvc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID:   "host111",
+		AgentID:  "agy-rw",
+		Workload: "go-build",
+		TTLSec:   600,
+	})
+	if err != nil || !acq.Acquired {
+		t.Fatalf("acquire on RW: err=%v res=%+v", err, acq)
+	}
+
+	openLeases, err := roSvc.ListComputeLeases(ctx, "host111", "", "open")
+	if err != nil || len(openLeases) != 1 || openLeases[0].LeaseID != acq.Lease.LeaseID {
+		t.Fatalf("readOnly failed to observe external RW acquire: err=%v leases=%+v", err, openLeases)
+	}
+	snap, err := roSvc.ComputePoolSnapshot(ctx)
+	if err != nil || snap.ActiveLeases != 1 || snap.UsedSlots != 1 {
+		t.Fatalf("readOnly ComputePoolSnapshot mismatch: err=%v snap=%+v", err, snap)
+	}
+
+	// Release on RW service -> readOnly MUST observe state="released" and 0 open leases.
+	if _, err := rwSvc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: acq.Lease.LeaseID,
+		AgentID: "agy-rw",
+	}); err != nil {
+		t.Fatalf("release on RW: %v", err)
+	}
+	if openAfter, err := roSvc.ListComputeLeases(ctx, "host111", "", "open"); err != nil || len(openAfter) != 0 {
+		t.Fatalf("expected 0 open leases in readOnly after release, err=%v leases=%+v", err, openAfter)
+	}
+	allAfter, err := roSvc.ListComputeLeases(ctx, "host111", "", "all")
+	if err != nil || len(allAfter) != 1 || allAfter[0].State != "released" {
+		t.Fatalf("expected released lease in readOnly after release, err=%v leases=%+v", err, allAfter)
+	}
+	if roSvc.computeLeaseCacheLoaded || roSvc.computeLeaseCache != nil || roSvc.computeOpenLeaseIDs != nil {
+		t.Fatalf("readOnly service must remain cache-free after reads")
+	}
+}
+
+func assertComputeLeaseCacheMatchesStore(t *testing.T, svc *Service) {
+	t.Helper()
+	svc.mu.RLock()
+	defer svc.mu.RUnlock()
+	if !svc.computeLeaseCacheLoaded {
+		t.Fatalf("expected computeLeaseCacheLoaded=true on RW service")
+	}
+	disk := make(map[string]ComputeLeaseRecord)
+	if err := forEachDoc(svc.computeLeaseCol, func(_, doc []byte) error {
+		var l ComputeLeaseRecord
+		if err := DecodeComputeLeaseRecord(doc, &l); err != nil {
+			return err
+		}
+		disk[l.LeaseID] = l
+		return nil
+	}); err != nil {
+		t.Fatalf("scan computeLeaseCol: %v", err)
+	}
+	if len(svc.computeLeaseCache) != len(disk) {
+		t.Fatalf("cache len=%d != disk len=%d", len(svc.computeLeaseCache), len(disk))
+	}
+	wantOpen := 0
+	for id, dRec := range disk {
+		cRec, ok := svc.computeLeaseCache[id]
+		if !ok {
+			t.Fatalf("lease %s present on disk but missing from cache", id)
+		}
+		if cRec.State != dRec.State || cRec.UpdatedAt != dRec.UpdatedAt || cRec.ExpiresAt != dRec.ExpiresAt ||
+			cRec.AffirmCount != dRec.AffirmCount || len(cRec.Overrides) != len(dRec.Overrides) {
+			t.Fatalf("cache drift for %s: cache=%+v disk=%+v", id, cRec, dRec)
+		}
+		_, inOpen := svc.computeOpenLeaseIDs[id]
+		if isTerminalComputeLeaseState(dRec.State) {
+			if inOpen {
+				t.Fatalf("terminal lease %s (state=%s) should not be in computeOpenLeaseIDs", id, dRec.State)
+			}
+		} else {
+			wantOpen++
+			if !inOpen {
+				t.Fatalf("non-terminal lease %s (state=%s) missing from computeOpenLeaseIDs", id, dRec.State)
+			}
+		}
+	}
+	if len(svc.computeOpenLeaseIDs) != wantOpen {
+		t.Fatalf("computeOpenLeaseIDs len=%d want %d", len(svc.computeOpenLeaseIDs), wantOpen)
+	}
+}
+
+func TestComputeLeaseCacheCoherenceAndReopen(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 26, 4, 0, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time { return now })
+
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID:     "host111",
+		Kind:       "lan",
+		OS:         "linux",
+		Cores:      16,
+		MemTotalGB: 64,
+		MaxSlots:   2,
+		Tags:       []string{"linux"},
+	}); err != nil {
+		t.Fatalf("register host111: %v", err)
+	}
+	assertComputeLeaseCacheMatchesStore(t, svc)
+
+	// 1. Acquire -> Heartbeat -> Affirm -> Release.
+	acq1, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-1", Workload: "go-test-race", Slots: 2, TTLSec: 600,
+	})
+	if err != nil || !acq1.Acquired {
+		t.Fatalf("acquire 1: err=%v res=%+v", err, acq1)
+	}
+	assertComputeLeaseCacheMatchesStore(t, svc)
+
+	now = now.Add(2 * time.Minute)
+	if _, err := svc.HeartbeatComputeLease(ctx, ComputeHeartbeatInput{
+		LeaseID: acq1.Lease.LeaseID, AgentID: "agy-1", TTLSec: 900,
+	}); err != nil {
+		t.Fatalf("heartbeat 1: %v", err)
+	}
+	assertComputeLeaseCacheMatchesStore(t, svc)
+
+	if _, err := svc.AffirmComputeLease(ctx, ComputeAffirmInput{
+		LeaseID: acq1.Lease.LeaseID, AgentID: "agy-1", Reason: "steady progress",
+	}); err != nil {
+		t.Fatalf("affirm 1: %v", err)
+	}
+	assertComputeLeaseCacheMatchesStore(t, svc)
+
+	// Queue two waiters so releasing/declining tests pending_ack + decline + accept!
+	wA, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-a", Workload: "go-test-race", Slots: 2, WaitIfBusy: true, TTLSec: 600,
+	})
+	if err != nil || !wA.Queued {
+		t.Fatalf("queue wA: err=%v res=%+v", err, wA)
+	}
+	wB, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-b", Workload: "go-test-race", Slots: 2, WaitIfBusy: true, TTLSec: 600,
+	})
+	if err != nil || !wB.Queued {
+		t.Fatalf("queue wB: err=%v res=%+v", err, wB)
+	}
+
+	// Release acq1 -> creates pending_ack offer for agy-a.
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: acq1.Lease.LeaseID, AgentID: "agy-1",
+	}); err != nil {
+		t.Fatalf("release 1: %v", err)
+	}
+	assertComputeLeaseCacheMatchesStore(t, svc)
+
+	offersA, err := svc.ListComputeLeases(ctx, "host111", "agy-a", "pending_ack")
+	if err != nil || len(offersA) != 1 {
+		t.Fatalf("expected offer for agy-a, err=%v offers=%+v", err, offersA)
+	}
+
+	// Decline agy-a -> deletes agy-a offer and creates pending_ack offer for agy-b.
+	if _, err := svc.DeclineComputeLease(ctx, ComputeDeclineInput{
+		LeaseID: offersA[0].LeaseID, AgentID: "agy-a",
+	}); err != nil {
+		t.Fatalf("decline A: %v", err)
+	}
+	assertComputeLeaseCacheMatchesStore(t, svc)
+
+	offersB, err := svc.ListComputeLeases(ctx, "host111", "agy-b", "pending_ack")
+	if err != nil || len(offersB) != 1 {
+		t.Fatalf("expected offer for agy-b, err=%v offers=%+v", err, offersB)
+	}
+
+	// Accept agy-b -> transitions pending_ack -> active.
+	if _, err := svc.AcceptComputeLease(ctx, ComputeAcceptInput{
+		LeaseID: offersB[0].LeaseID, AgentID: "agy-b",
+	}); err != nil {
+		t.Fatalf("accept B: %v", err)
+	}
+	assertComputeLeaseCacheMatchesStore(t, svc)
+
+	// Override agy-b -> transitions active -> released with Overrides audit entry.
+	if _, err := svc.OverrideComputeLease(ctx, ComputeOverrideInput{
+		LeaseID: offersB[0].LeaseID, AgentID: "owner", Reason: "manual override",
+	}); err != nil {
+		t.Fatalf("override B: %v", err)
+	}
+	assertComputeLeaseCacheMatchesStore(t, svc)
+
+	// Acquire a short lease -> let it expire -> PruneStaleLeases after 25h.
+	shortLease, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-short", Workload: "go-build", Slots: 1, TTLSec: 60,
+	})
+	if err != nil || !shortLease.Acquired {
+		t.Fatalf("acquire shortLease: err=%v res=%+v", err, shortLease)
+	}
+	assertComputeLeaseCacheMatchesStore(t, svc)
+
+	// Test reopenCollectionLocked reloads cache cleanly.
+	svc.mu.Lock()
+	svc.reopenCollectionLocked(svc.computeLeaseCol)
+	svc.mu.Unlock()
+	assertComputeLeaseCacheMatchesStore(t, svc)
+
+	// Advance 25h and prune stale lease -> verify cache + disk agree.
+	now = now.Add(25 * time.Hour)
+	pruneRes, err := svc.PruneStaleLeases(ctx, 0)
+	if err != nil || pruneRes.ComputeLeasesPruned != 1 {
+		t.Fatalf("PruneStaleLeases: err=%v res=%+v", err, pruneRes)
+	}
+	assertComputeLeaseCacheMatchesStore(t, svc)
+
+	// Reopen a brand new Service on the same manager (simulating daemon restart).
+	reopened, err := OpenOnManager(svc.manager, svc.flushFn, false)
+	if err != nil {
+		t.Fatalf("OpenOnManager(reopened): %v", err)
+	}
+	reopened.SetNowFunc(func() time.Time { return now })
+	assertComputeLeaseCacheMatchesStore(t, reopened)
+}
+
+func TestComputeLeaseConcurrentReadsMutationsAndCloneIsolation(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 26, 2, 0, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time { return now })
+
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID:     "host111",
+		Kind:       "lan",
+		OS:         "linux",
+		Cores:      16,
+		MemTotalGB: 64,
+		MaxSlots:   2,
+		Tags:       []string{"linux", "bench"},
+	}); err != nil {
+		t.Fatalf("register host111: %v", err)
+	}
+
+	// 1. Verify clone isolation for WaiterMeta (including nested slices) and Overrides.
+	held, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-holder", Workload: "go-test-race", Slots: 2, TTLSec: 600,
+	})
+	if err != nil || !held.Acquired {
+		t.Fatalf("acquire holder: err=%v res=%+v", err, held)
+	}
+	queued, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick:       true,
+		HostIDs:        []string{"host111"},
+		ExcludeHosts:   []string{"laptop"},
+		RequireTags:    []string{"linux"},
+		RequireAnyTags: []string{"bench"},
+		PreferTags:     []string{"linux"},
+		AgentID:        "agy-waiter",
+		Workload:       "go-test-race",
+		WaitIfBusy:     true,
+		TTLSec:         600,
+	})
+	if err != nil || !queued.Queued {
+		t.Fatalf("enqueue waiter: err=%v res=%+v", err, queued)
+	}
+	// Override holder -> produces Overrides slice AND triggers pending_ack offer with WaiterMeta for agy-waiter.
+	ov, err := svc.OverrideComputeLease(ctx, ComputeOverrideInput{
+		LeaseID: held.Lease.LeaseID, AgentID: "owner", Reason: "test override",
+	})
+	if err != nil || !ov.Overridden || len(ov.Lease.Overrides) != 1 {
+		t.Fatalf("override holder: err=%v res=%+v", err, ov)
+	}
+	// Mutate returned Overrides slice and verify cached record is unaffected.
+	ov.Lease.Overrides[0].Reason = "CORRUPTED"
+	allLeases, err := svc.ListComputeLeases(ctx, "host111", "", "all")
+	if err != nil {
+		t.Fatalf("ListComputeLeases(all): %v", err)
+	}
+	for i := range allLeases {
+		if allLeases[i].LeaseID == held.Lease.LeaseID {
+			if len(allLeases[i].Overrides) != 1 || allLeases[i].Overrides[0].Reason != "test override" {
+				t.Fatalf("override slice mutated cached entry: %+v", allLeases[i].Overrides)
+			}
+			allLeases[i].Overrides[0].Reason = "CORRUPTED_READ"
+		}
+		if allLeases[i].State == "pending_ack" {
+			if allLeases[i].WaiterMeta == nil || len(allLeases[i].WaiterMeta.HostIDs) != 1 || allLeases[i].WaiterMeta.HostIDs[0] != "host111" {
+				t.Fatalf("unexpected pending_ack WaiterMeta: %+v", allLeases[i].WaiterMeta)
+			}
+			allLeases[i].WaiterMeta.AgentID = "CORRUPTED_AGENT"
+			allLeases[i].WaiterMeta.HostIDs[0] = "CORRUPTED_HOST"
+			allLeases[i].WaiterMeta.ExcludeHosts[0] = "CORRUPTED_EXCL"
+			allLeases[i].WaiterMeta.RequireTags[0] = "CORRUPTED_REQ"
+			allLeases[i].WaiterMeta.RequireAnyTags[0] = "CORRUPTED_ANY"
+			allLeases[i].WaiterMeta.PreferTags[0] = "CORRUPTED_PREF"
+		}
+	}
+	// Re-read and verify none of the mutations leaked into cache.
+	allLeases2, err := svc.ListComputeLeases(ctx, "host111", "", "all")
+	if err != nil {
+		t.Fatalf("ListComputeLeases(all 2): %v", err)
+	}
+	for _, l := range allLeases2 {
+		if l.LeaseID == held.Lease.LeaseID && l.Overrides[0].Reason != "test override" {
+			t.Fatalf("read mutation leaked into cached Overrides: %+v", l.Overrides)
+		}
+		if l.State == "pending_ack" {
+			wm := l.WaiterMeta
+			if wm == nil || wm.AgentID != "agy-waiter" || wm.HostIDs[0] != "host111" ||
+				wm.ExcludeHosts[0] != "laptop" || wm.RequireTags[0] != "linux" ||
+				wm.RequireAnyTags[0] != "bench" || wm.PreferTags[0] != "linux" {
+				t.Fatalf("read mutation leaked into cached WaiterMeta: %+v", wm)
+			}
+		}
+	}
+
+	// Clean up pending_ack before concurrent stress.
+	pending, _ := svc.ListComputeLeases(ctx, "host111", "agy-waiter", "pending_ack")
+	for _, p := range pending {
+		_, _ = svc.DeclineComputeLease(ctx, ComputeDeclineInput{LeaseID: p.LeaseID, AgentID: "agy-waiter"})
+	}
+
+	// 2. Concurrent RLock readers + RW mutations under -race.
+	var wg sync.WaitGroup
+	stopCh := make(chan struct{})
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				hosts, err := svc.ListComputeHosts(ctx)
+				if err == nil {
+					for i := range hosts {
+						for j := range hosts[i].ActiveLeases {
+							if hosts[i].ActiveLeases[j].WaiterMeta != nil {
+								hosts[i].ActiveLeases[j].WaiterMeta.AgentID = "mutated"
+							}
+						}
+					}
+				}
+				_, _ = svc.ComputePoolSnapshot(ctx)
+				_, _ = svc.ListComputeLeases(ctx, "host111", "", "open")
+				_, _ = svc.ListComputeLeases(ctx, "host111", "", "all")
+			}
+		}()
+	}
+
+	for i := 0; i < 20; i++ {
+		agent := fmt.Sprintf("agy-race-%02d", i)
+		acq, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+			HostID: "host111", AgentID: agent, Workload: "go-build", Slots: 1, TTLSec: 600,
+		})
+		if err != nil || !acq.Acquired {
+			close(stopCh)
+			wg.Wait()
+			t.Fatalf("concurrent acquire %d: err=%v res=%+v", i, err, acq)
+		}
+		_, _ = svc.HeartbeatComputeLease(ctx, ComputeHeartbeatInput{LeaseID: acq.Lease.LeaseID, AgentID: agent})
+		_, _ = svc.AffirmComputeLease(ctx, ComputeAffirmInput{LeaseID: acq.Lease.LeaseID, AgentID: agent, Reason: "progress ok"})
+		_ = svc.AdvanceComputeWaitlist(ctx)
+		if i%2 == 0 {
+			_, _ = svc.ReleaseComputeLease(ctx, ComputeReleaseInput{LeaseID: acq.Lease.LeaseID, AgentID: agent})
+		} else {
+			_, _ = svc.OverrideComputeLease(ctx, ComputeOverrideInput{LeaseID: acq.Lease.LeaseID, AgentID: "owner", Reason: "override test"})
+		}
+		_, _ = svc.PruneStaleLeases(ctx, 0)
+	}
+	close(stopCh)
+	wg.Wait()
 }

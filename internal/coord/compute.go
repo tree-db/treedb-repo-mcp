@@ -1024,7 +1024,6 @@ func (s *Service) shadowMemGBLocked(hostID string, nowUnix int64) float64 {
 	if len(entries) == 0 {
 		return 0
 	}
-	kept := entries[:0]
 	var total float64
 	for _, e := range entries {
 		age := float64(nowUnix - e.GrantedAt)
@@ -1036,14 +1035,27 @@ func (s *Service) shadowMemGBLocked(hostID string, nowUnix int64) float64 {
 		}
 		weight := 1.0 - (age / computeShadowDecaySec)
 		total += e.EstMemGB * weight
-		kept = append(kept, e)
-	}
-	if len(kept) == 0 {
-		delete(s.computeShadows, hostID)
-	} else {
-		s.computeShadows[hostID] = kept
 	}
 	return math.Round(total*100) / 100
+}
+
+func (s *Service) recordComputeShadowLocked(hostID string, estMemGB float64, nowUnix int64) {
+	if s.computeShadows == nil {
+		s.computeShadows = make(map[string][]computeShadowEntry)
+	}
+	entries := s.computeShadows[hostID]
+	kept := make([]computeShadowEntry, 0, len(entries)+1)
+	for _, e := range entries {
+		age := float64(nowUnix - e.GrantedAt)
+		if age < computeShadowDecaySec {
+			kept = append(kept, e)
+		}
+	}
+	kept = append(kept, computeShadowEntry{
+		EstMemGB:  estMemGB,
+		GrantedAt: nowUnix,
+	})
+	s.computeShadows[hostID] = kept
 }
 
 func (s *Service) loadComputeHostsStrictLocked() ([]ComputeHostRecord, error) {
@@ -1108,9 +1120,212 @@ func kindOrder(kind string) int {
 	}
 }
 
+func isTerminalComputeLeaseState(state string) bool {
+	return state == "released" || state == "expired"
+}
+
+func cloneStringSlice(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneComputeWaiterRecord(w *ComputeWaiterRecord) *ComputeWaiterRecord {
+	if w == nil {
+		return nil
+	}
+	cp := *w
+	cp.HostIDs = cloneStringSlice(w.HostIDs)
+	cp.ExcludeHosts = cloneStringSlice(w.ExcludeHosts)
+	cp.RequireTags = cloneStringSlice(w.RequireTags)
+	cp.RequireAnyTags = cloneStringSlice(w.RequireAnyTags)
+	cp.PreferTags = cloneStringSlice(w.PreferTags)
+	return &cp
+}
+
+func cloneComputeLeaseRecord(rec ComputeLeaseRecord) ComputeLeaseRecord {
+	rec.WaiterMeta = cloneComputeWaiterRecord(rec.WaiterMeta)
+	if rec.Overrides != nil {
+		ov := make([]LeaseOverrideEvent, len(rec.Overrides))
+		copy(ov, rec.Overrides)
+		rec.Overrides = ov
+	}
+	return rec
+}
+
+// loadComputeLeaseCacheLocked eagerly populates the write-through compute lease
+// cache from s.computeLeaseCol. Caller must hold s.mu.Lock() (or be in single-
+// threaded initialization inside ensureCollections). Never called when s.readOnly.
+func (s *Service) loadComputeLeaseCacheLocked() error {
+	if s == nil || s.readOnly {
+		return nil
+	}
+	cache := make(map[string]ComputeLeaseRecord)
+	openIDs := make(map[string]struct{})
+	if s.computeLeaseCol != nil {
+		if err := forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
+			var l ComputeLeaseRecord
+			if DecodeComputeLeaseRecord(doc, &l) == nil && l.LeaseID != "" {
+				cache[l.LeaseID] = cloneComputeLeaseRecord(l)
+				if !isTerminalComputeLeaseState(l.State) {
+					openIDs[l.LeaseID] = struct{}{}
+				}
+			}
+			return nil
+		}); err != nil {
+			s.computeLeaseCache = nil
+			s.computeOpenLeaseIDs = nil
+			s.computeLeaseCacheLoaded = false
+			return err
+		}
+	}
+	s.computeLeaseCache = cache
+	s.computeOpenLeaseIDs = openIDs
+	s.computeLeaseCacheLoaded = true
+	return nil
+}
+
+// getComputeLeaseLocked reads a single unhydrated ComputeLeaseRecord by ID from
+// the write-through cache (when !s.readOnly && loaded) or directly from TreeDB.
+// Caller must hold s.mu.RLock() or s.mu.Lock().
+func (s *Service) getComputeLeaseLocked(leaseID string) (ComputeLeaseRecord, bool, error) {
+	if s == nil || s.computeLeaseCol == nil {
+		return ComputeLeaseRecord{}, false, errors.New("coord: compute lease collection not initialized")
+	}
+	if !s.readOnly && s.computeLeaseCacheLoaded {
+		rec, ok := s.computeLeaseCache[leaseID]
+		if !ok {
+			return ComputeLeaseRecord{}, false, nil
+		}
+		return cloneComputeLeaseRecord(rec), true, nil
+	}
+	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(leaseID))
+	if err != nil || len(raw) == 0 {
+		return ComputeLeaseRecord{}, false, nil
+	}
+	var rec ComputeLeaseRecord
+	if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+		return ComputeLeaseRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+// putComputeLeaseLocked marshals and persists rec to s.computeLeaseCol, updating
+// the write-through cache only after persistence succeeds.
+// Caller must hold s.mu.Lock().
+func (s *Service) putComputeLeaseLocked(rec ComputeLeaseRecord) error {
+	if s == nil || s.computeLeaseCol == nil {
+		return errors.New("coord: compute lease collection not initialized")
+	}
+	if rec.LeaseID == "" {
+		return errors.New("coord: compute lease_id is required")
+	}
+	raw, err := jsoncodec.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	if err := s.putDoc(s.computeLeaseCol, []byte(rec.LeaseID), raw); err != nil {
+		return err
+	}
+	if !s.readOnly {
+		if s.computeLeaseCacheLoaded {
+			if s.computeLeaseCache == nil {
+				s.computeLeaseCache = make(map[string]ComputeLeaseRecord)
+			}
+			if s.computeOpenLeaseIDs == nil {
+				s.computeOpenLeaseIDs = make(map[string]struct{})
+			}
+			s.computeLeaseCache[rec.LeaseID] = cloneComputeLeaseRecord(rec)
+			if isTerminalComputeLeaseState(rec.State) {
+				delete(s.computeOpenLeaseIDs, rec.LeaseID)
+			} else {
+				s.computeOpenLeaseIDs[rec.LeaseID] = struct{}{}
+			}
+		} else {
+			_ = s.loadComputeLeaseCacheLocked()
+		}
+	}
+	return nil
+}
+
+// deleteComputeLeaseLocked deletes leaseID from s.computeLeaseCol, removing it
+// from the write-through cache only after persistence succeeds.
+// Caller must hold s.mu.Lock().
+func (s *Service) deleteComputeLeaseLocked(leaseID string) (bool, error) {
+	if s == nil || s.computeLeaseCol == nil {
+		return false, errors.New("coord: compute lease collection not initialized")
+	}
+	deleted, err := s.deleteDoc(s.computeLeaseCol, []byte(leaseID))
+	if err != nil {
+		return false, err
+	}
+	if !s.readOnly && s.computeLeaseCacheLoaded {
+		delete(s.computeLeaseCache, leaseID)
+		delete(s.computeOpenLeaseIDs, leaseID)
+	}
+	return deleted, nil
+}
+
+func sortComputeLeasesDesc(leases []ComputeLeaseRecord) {
+	sort.Slice(leases, func(i, j int) bool {
+		if leases[i].CreatedAt != leases[j].CreatedAt {
+			return leases[i].CreatedAt > leases[j].CreatedAt
+		}
+		return leases[i].LeaseID < leases[j].LeaseID
+	})
+}
+
+// loadOpenComputeLeasesLocked returns all hydrated non-terminal compute leases
+// (active, pending_ack, stale), bypassing terminal released/expired history.
+// Safe under s.mu.RLock() (never mutates cache state).
+func (s *Service) loadOpenComputeLeasesLocked(now time.Time) []ComputeLeaseRecord {
+	if s.computeLeaseCol == nil {
+		return nil
+	}
+	if !s.readOnly && s.computeLeaseCacheLoaded {
+		if len(s.computeOpenLeaseIDs) == 0 {
+			return nil
+		}
+		leases := make([]ComputeLeaseRecord, 0, len(s.computeOpenLeaseIDs))
+		for id := range s.computeOpenLeaseIDs {
+			if raw, ok := s.computeLeaseCache[id]; ok {
+				leases = append(leases, hydrateComputeLease(cloneComputeLeaseRecord(raw), now))
+			}
+		}
+		sortComputeLeasesDesc(leases)
+		return leases
+	}
+	var leases []ComputeLeaseRecord
+	_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
+		var l ComputeLeaseRecord
+		if DecodeComputeLeaseRecord(doc, &l) == nil && l.LeaseID != "" && !isTerminalComputeLeaseState(l.State) {
+			leases = append(leases, hydrateComputeLease(l, now))
+		}
+		return nil
+	})
+	sortComputeLeasesDesc(leases)
+	return leases
+}
+
+// loadComputeLeasesLocked returns all hydrated compute leases (open + terminal).
+// Safe under s.mu.RLock() (never mutates cache state).
 func (s *Service) loadComputeLeasesLocked(now time.Time) []ComputeLeaseRecord {
 	if s.computeLeaseCol == nil {
 		return nil
+	}
+	if !s.readOnly && s.computeLeaseCacheLoaded {
+		if len(s.computeLeaseCache) == 0 {
+			return nil
+		}
+		leases := make([]ComputeLeaseRecord, 0, len(s.computeLeaseCache))
+		for _, raw := range s.computeLeaseCache {
+			leases = append(leases, hydrateComputeLease(cloneComputeLeaseRecord(raw), now))
+		}
+		sortComputeLeasesDesc(leases)
+		return leases
 	}
 	var leases []ComputeLeaseRecord
 	_ = forEachDoc(s.computeLeaseCol, func(_, doc []byte) error {
@@ -1120,9 +1335,7 @@ func (s *Service) loadComputeLeasesLocked(now time.Time) []ComputeLeaseRecord {
 		}
 		return nil
 	})
-	sort.Slice(leases, func(i, j int) bool {
-		return leases[i].CreatedAt > leases[j].CreatedAt
-	})
+	sortComputeLeasesDesc(leases)
 	return leases
 }
 
@@ -1327,7 +1540,7 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now time.Time, waitersAhead []ComputeWaiterRecord) []ComputeHostStatus {
 	nowUnix := now.Unix()
 	hosts := s.loadComputeHostsLocked()
-	leases := s.loadComputeLeasesLocked(now)
+	leases := s.loadOpenComputeLeasesLocked(now)
 
 	wd := resolveWorkloadDefaults(req.Workload)
 	reqSlots := req.Slots
@@ -1916,12 +2129,7 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 		NextAffirmISO:   time.Unix(nextAffirmAt, 0).UTC().Format(time.RFC3339),
 		AffirmInSec:     DefaultComputeAffirmIntervalSec,
 	}
-	raw, err := jsoncodec.Marshal(rec)
-	if err != nil {
-		s.mu.Unlock()
-		return ComputeLeaseResult{}, err
-	}
-	if err := s.putDoc(s.computeLeaseCol, []byte(rec.LeaseID), raw); err != nil {
+	if err := s.putComputeLeaseLocked(rec); err != nil {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
 	}
@@ -1929,13 +2137,7 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 	// now fulfilled by this direct grant.
 	s.removeMatchingWaitersForGrantLocked(agentID, in.SessionID, wd.Name, chosen.Host, reqSlots, reqExclusive, now)
 	// Record 20s pending-reservation shadow in memory to prevent thundering herds.
-	if s.computeShadows == nil {
-		s.computeShadows = make(map[string][]computeShadowEntry)
-	}
-	s.computeShadows[chosen.Host.HostID] = append(s.computeShadows[chosen.Host.HostID], computeShadowEntry{
-		EstMemGB:  reqEstMem,
-		GrantedAt: nowUnix,
-	})
+	s.recordComputeShadowLocked(chosen.Host.HostID, reqEstMem, nowUnix)
 	hostCopy := chosen.Host
 	reason := formatSelectionReason(*chosen, candidates)
 	recGoP := chosen.RecommendedGoP
@@ -1971,15 +2173,14 @@ func (s *Service) HeartbeatComputeLease(_ context.Context, in ComputeHeartbeatIn
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
 	}
-	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
-	if err != nil || len(raw) == 0 {
-		s.mu.Unlock()
-		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
-	}
-	var rec ComputeLeaseRecord
-	if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+	rec, found, err := s.getComputeLeaseLocked(lid)
+	if err != nil {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
+	}
+	if !found {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
 	}
 	if in.HostPressure != nil {
 		s.recordPressureLocked(in.HostPressure, rec.HostID, firstNonEmpty(in.AgentID, rec.HolderAgentID), now)
@@ -2024,12 +2225,7 @@ func (s *Service) HeartbeatComputeLease(_ context.Context, in ComputeHeartbeatIn
 	if strings.TrimSpace(in.TaskRef) != "" {
 		rec.TaskRef = strings.TrimSpace(in.TaskRef)
 	}
-	updated, err := jsoncodec.Marshal(rec)
-	if err != nil {
-		s.mu.Unlock()
-		return ComputeLeaseResult{}, err
-	}
-	if err := s.putDoc(s.computeLeaseCol, []byte(lid), updated); err != nil {
+	if err := s.putComputeLeaseLocked(rec); err != nil {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
 	}
@@ -2067,15 +2263,14 @@ func (s *Service) AffirmComputeLease(_ context.Context, in ComputeAffirmInput) (
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
 	}
-	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
-	if err != nil || len(raw) == 0 {
-		s.mu.Unlock()
-		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
-	}
-	var rec ComputeLeaseRecord
-	if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+	rec, found, err := s.getComputeLeaseLocked(lid)
+	if err != nil {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
+	}
+	if !found {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
 	}
 	if in.HostPressure != nil {
 		s.recordPressureLocked(in.HostPressure, rec.HostID, firstNonEmpty(in.AgentID, rec.HolderAgentID), now)
@@ -2128,12 +2323,7 @@ func (s *Service) AffirmComputeLease(_ context.Context, in ComputeAffirmInput) (
 	if strings.TrimSpace(in.SessionID) != "" {
 		rec.HolderSessionID = strings.TrimSpace(in.SessionID)
 	}
-	updated, err := jsoncodec.Marshal(rec)
-	if err != nil {
-		s.mu.Unlock()
-		return ComputeLeaseResult{}, err
-	}
-	if err := s.putDoc(s.computeLeaseCol, []byte(lid), updated); err != nil {
+	if err := s.putComputeLeaseLocked(rec); err != nil {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
 	}
@@ -2167,15 +2357,14 @@ func (s *Service) ReleaseComputeLease(_ context.Context, in ComputeReleaseInput)
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
 	}
-	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
-	if err != nil || len(raw) == 0 {
-		s.mu.Unlock()
-		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
-	}
-	var rec ComputeLeaseRecord
-	if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+	rec, found, err := s.getComputeLeaseLocked(lid)
+	if err != nil {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
+	}
+	if !found {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
 	}
 	rec = hydrateComputeLease(rec, now)
 	aid := strings.TrimSpace(in.AgentID)
@@ -2196,12 +2385,7 @@ func (s *Service) ReleaseComputeLease(_ context.Context, in ComputeReleaseInput)
 	rec.WaiterMeta = nil
 	rec.UpdatedAt = now.Unix()
 	rec.UpdatedAtISO = now.Format(time.RFC3339)
-	updated, err := jsoncodec.Marshal(rec)
-	if err != nil {
-		s.mu.Unlock()
-		return ComputeLeaseResult{}, err
-	}
-	if err := s.putDoc(s.computeLeaseCol, []byte(lid), updated); err != nil {
+	if err := s.putComputeLeaseLocked(rec); err != nil {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
 	}
@@ -2237,15 +2421,14 @@ func (s *Service) OverrideComputeLease(_ context.Context, in ComputeOverrideInpu
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
 	}
-	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
-	if err != nil || len(raw) == 0 {
-		s.mu.Unlock()
-		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
-	}
-	var rec ComputeLeaseRecord
-	if err := DecodeComputeLeaseRecord(raw, &rec); err != nil {
+	rec, found, err := s.getComputeLeaseLocked(lid)
+	if err != nil {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
+	}
+	if !found {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, fmt.Errorf("compute lease %q not found", lid)
 	}
 	rec = hydrateComputeLease(rec, now)
 	rec.Overrides = append(rec.Overrides, LeaseOverrideEvent{
@@ -2268,12 +2451,7 @@ func (s *Service) OverrideComputeLease(_ context.Context, in ComputeOverrideInpu
 	rec.WaiterMeta = nil
 	rec.UpdatedAt = nowUnix
 	rec.UpdatedAtISO = nowISO
-	updated, err := jsoncodec.Marshal(rec)
-	if err != nil {
-		s.mu.Unlock()
-		return ComputeLeaseResult{}, err
-	}
-	if err := s.putDoc(s.computeLeaseCol, []byte(lid), updated); err != nil {
+	if err := s.putComputeLeaseLocked(rec); err != nil {
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
 	}
@@ -2298,7 +2476,13 @@ func (s *Service) ListComputeLeases(_ context.Context, hostID, agentID, status s
 	}
 
 	s.mu.RLock()
-	all := s.loadComputeLeasesLocked(s.nowFn())
+	var all []ComputeLeaseRecord
+	switch st {
+	case "open", "active", "pending_ack", "stale":
+		all = s.loadOpenComputeLeasesLocked(s.nowFn())
+	default:
+		all = s.loadComputeLeasesLocked(s.nowFn())
+	}
 	s.mu.RUnlock()
 
 	var out []ComputeLeaseRecord
