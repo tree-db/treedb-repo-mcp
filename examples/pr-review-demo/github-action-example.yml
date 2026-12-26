@@ -21,7 +21,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Run Single-Call review_context against treedb-repo-mcp (--profile=review)
+      - name: Run Paged review_context (outline + callers + memories) against treedb-repo-mcp (--profile=review)
         env:
           # Point at a shared fleet treedb-repo-mcp Streamable HTTP server (e.g. https://.../mcp)
           TREEDB_MCP_URL: ${{ vars.TREEDB_MCP_URL }}
@@ -34,6 +34,7 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import sys
           import urllib.request
 
           base_url = os.environ["TREEDB_MCP_URL"].rstrip("/")
@@ -43,50 +44,98 @@ jobs:
           base_sha = os.environ["MERGE_BASE"]
           repo_name = os.environ["REPO_NAME"]
 
-          body = json.dumps({
-              "jsonrpc": "2.0",
-              "id": 1,
-              "method": "tools/call",
-              "params": {
-                  "name": "review_context",
-                  "arguments": {
-                      "repo": repo_name,
-                      "base_ref": base_sha,
-                      "ref": pr_sha,
-                      "depth": 2,
-                      "include_tests": True,
-                      "include_memory": True,
-                      "max_memory_tokens": 1500,
-                  },
-              },
-          }).encode("utf-8")
-          req = urllib.request.Request(
-              mcp_url,
-              data=body,
-              headers={
-                  "Content-Type": "application/json",
-                  "Accept": "application/json",
-                  "X-TreeDB-Profile": "review",
-              },
-          )
-          with urllib.request.urlopen(req, timeout=30) as resp:
-              payload = json.loads(resp.read().decode("utf-8"))
-          text = "\n".join(
-              c.get("text", "")
-              for c in payload.get("result", {}).get("content", [])
-              if c.get("type") == "text"
-          )
-          rc = json.loads(text)
+          req_seq = 0
 
-          changed_files = rc.get("changed_files") or []
-          changed_syms = rc.get("changed_symbols") or []
-          impact = rc.get("impact") or {}
-          untouched = sorted({c.get("path", "") for c in (impact.get("untouched_callers") or []) if c.get("path")})
-          memories = rc.get("memories") or []
+          def call_review_context(view: str, extra_args: dict | None = None) -> dict:
+              global req_seq
+              req_seq += 1
+              args = {
+                  "repo": repo_name,
+                  "base_ref": base_sha,
+                  "ref": pr_sha,
+                  "view": view,
+              }
+              if extra_args:
+                  args.update(extra_args)
+              body = json.dumps({
+                  "jsonrpc": "2.0",
+                  "id": req_seq,
+                  "method": "tools/call",
+                  "params": {
+                      "name": "review_context",
+                      "arguments": args,
+                  },
+              }).encode("utf-8")
+              req = urllib.request.Request(
+                  mcp_url,
+                  data=body,
+                  headers={
+                      "Content-Type": "application/json",
+                      "Accept": "application/json",
+                      "X-TreeDB-Profile": "review",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  payload = json.loads(resp.read().decode("utf-8"))
+              res = payload.get("result") or {}
+              text = "\n".join(
+                  c.get("text", "")
+                  for c in res.get("content", [])
+                  if c.get("type") == "text"
+              )
+              if res.get("isError"):
+                  sys.exit(f"review_context(view={view}) failed: {text}")
+              parsed = json.loads(text)
+              snap = parsed.get("snapshot") or {}
+              if (
+                  snap.get("drift") is not False
+                  or (snap.get("base_commit") or "").lower() != base_sha.lower()
+                  or (snap.get("verified_commit") or "").lower() != pr_sha.lower()
+              ):
+                  sys.exit(f"review_context(view={view}) snapshot drift/mismatch: {snap}")
+              return parsed
+
+          outline = call_review_context("outline", {"depth": 2, "max_memory_tokens": 1500})
+          counts = outline.get("counts") or {}
+
+          # Paginate dedicated callers view so untouched callers never depend on outline page 1.
+          untouched_set: set[str] = set()
+          if counts.get("callers", 0) > 0:
+              offset, page_token = 0, ""
+              while len(untouched_set) < 12:
+                  extra = {"depth": 2}
+                  if offset > 0:
+                      extra.update({"offset": offset, "page_token": page_token})
+                  page = call_review_context("callers", extra)
+                  for c in ((page.get("impact") or {}).get("untouched_callers") or []):
+                      if c.get("path"):
+                          untouched_set.add(c["path"])
+                  next_offset = page.get("next_offset")
+                  next_token = page.get("page_token") or ""
+                  if not next_offset or not next_token:
+                      break
+                  offset, page_token = next_offset, next_token
+          untouched = sorted(untouched_set)
+
+          # Paginate dedicated memories view to completion with explicit 1500-token budget.
+          memories: list[dict] = []
+          if counts.get("memories", 0) > 0:
+              offset, page_token = 0, ""
+              while True:
+                  extra = {"include_memory": True, "max_memory_tokens": 1500}
+                  if offset > 0:
+                      extra.update({"offset": offset, "page_token": page_token})
+                  page = call_review_context("memories", extra)
+                  memories.extend(page.get("memories") or [])
+                  next_offset = page.get("next_offset")
+                  next_token = page.get("page_token") or ""
+                  if not next_offset or not next_token:
+                      break
+                  offset, page_token = next_offset, next_token
 
           lines = [
               "## Automated PR Review Context (`treedb-repo-mcp` `--profile=review`)",
-              f"- **PR Head:** `{pr_sha[:12]}` vs `{base_sha[:12]}` (`{len(changed_files)}` changed files, `{len(changed_syms)}` changed symbols)",
+              f"- **PR Head:** `{pr_sha[:12]}` vs `{base_sha[:12]}` (`{counts.get('files', 0)}` changed files, `{counts.get('symbols', 0)}` changed symbols, `{counts.get('callers', 0)}` untouched callers)",
           ]
           if untouched:
               lines.append("- **Untouched Downstream Callers:** " + ", ".join(f"`{f}`" for f in untouched[:12]))

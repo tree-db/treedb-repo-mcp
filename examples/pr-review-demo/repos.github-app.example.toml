@@ -22,12 +22,15 @@ allowlist = ["github.com/your-org/*"]
 poll_interval = "15m" # slow safety-net fallback; webhooks deliver immediately
 webhook_secret_env = "TREEDB_GITHUB_WEBHOOK_SECRET"
 max_concurrency = 2
-timeout = "8m"
+timeout = "12m"
 min_severity = "medium"
 # Explicit runner CLI (must be installed & authenticated on the daemon host).
-# Supported: agy (default), claude, codex, codex-alpha, gemini, opencode, command.
-runner = "codex-alpha"
-runner_model = "gpt-6.3-astra"
+# Supported: pi (recommended), agy (default), claude, codex, codex-alpha, gemini, opencode, command.
+runner = "pi"
+runner_provider = "openai-codex"
+runner_model = "gpt-6.2-sol"
+runner_effort = "medium"
+max_followup_rounds = 2
 mcp_profile = "review"
 org_discovery = true
 

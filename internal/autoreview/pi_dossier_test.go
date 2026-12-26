@@ -262,7 +262,7 @@ func TestFormatPiReviewDossier_MaxCharsEnforced(t *testing.T) {
 	}
 }
 
-func TestCLIRunnerPi_InjectsDossierAndBatchGuidance_SkipsWhenPiTreeDBExtension(t *testing.T) {
+func TestCLIRunnerPi_InjectsDossierAndBatchGuidance_EvenWithPiTreeDBExtension(t *testing.T) {
 	t.Parallel()
 
 	baseSHA := strings.Repeat("a", 40)
@@ -291,11 +291,13 @@ func TestCLIRunnerPi_InjectsDossierAndBatchGuidance_SkipsWhenPiTreeDBExtension(t
 	}
 
 	stdinDump := filepath.Join(tmp, "stdin.txt")
+	envDump := filepath.Join(tmp, "env.txt")
 	fakePi := filepath.Join(tmp, "fake-pi")
 	script := fmt.Sprintf(`#!/bin/sh
 cat > %q
+echo "TREEDB_REVIEW_PREGATHER=${TREEDB_REVIEW_PREGATHER:-<unset>}" > %q
 echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Clean.\",\"findings\":[]}"}],"stopReason":"stop"}}'
-`, stdinDump)
+`, stdinDump, envDump)
 	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -332,8 +334,9 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 		t.Fatal("expected pre-gather MCP calls on standard pi run")
 	}
 
-	// 2. When pi-treedb extension is attached, skip Go-side pre-gather to avoid duplication
-	//    while still including parallel/batch guidance.
+	// 2. When pi-treedb extension is attached, Go still pre-gathers the turn-0
+	//    dossier (so stale or default-off pi-treedb builds never lose it) and sets
+	//    TREEDB_REVIEW_PREGATHER=0 so pi-treedb never duplicates it.
 	atomic.StoreInt32(&mcpCalls, 0)
 	rExt := &CLIRunner{
 		Runner:     config.AutoReviewRunnerPi,
@@ -346,15 +349,51 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 	if _, err := rExt.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 721, BaseSHA: baseSHA, HeadSHA: headSHA}); err != nil {
 		t.Fatalf("pi-treedb Review failed: %v", err)
 	}
-	if atomic.LoadInt32(&mcpCalls) != 0 {
-		t.Fatalf("expected 0 Go pre-gather MCP calls when pi-treedb extension attached, got %d", mcpCalls)
+	if atomic.LoadInt32(&mcpCalls) == 0 {
+		t.Fatal("expected Go pre-gather MCP calls even when pi-treedb extension is attached")
 	}
 	rawExtStdin, _ := os.ReadFile(stdinDump)
-	if strings.Contains(string(rawExtStdin), "<treedb-review-dossier ") {
-		t.Fatal("did not expect duplicate dossier injection when pi-treedb extension is attached")
+	if !strings.Contains(string(rawExtStdin), "<treedb-review-dossier ") {
+		t.Fatalf("expected Go turn-0 dossier injection when pi-treedb extension is attached:\n%s", rawExtStdin)
 	}
 	if !strings.Contains(string(rawExtStdin), "Execution Efficiency (Parallel & Batched Tool Calls)") {
 		t.Fatal("expected parallel/batch guidance even when pi-treedb extension is attached")
+	}
+	rawExtEnv, _ := os.ReadFile(envDump)
+	if !strings.Contains(string(rawExtEnv), "TREEDB_REVIEW_PREGATHER=0") {
+		t.Fatalf("expected TREEDB_REVIEW_PREGATHER=0 when Go supplies dossier with pi-treedb attached, got:\n%s", rawExtEnv)
+	}
+
+	// 3. When Go obtains no usable dossier (e.g. MCP unavailable/empty) or when
+	//    BuildCommand is called directly (raw launcher path), do NOT force
+	//    TREEDB_REVIEW_PREGATHER=0 so an attached extension is not suppressed.
+	rNoDossier := &CLIRunner{
+		Runner:    config.AutoReviewRunnerPi,
+		Bin:       fakePi,
+		Extension: "/opt/packages/pi-treedb/dist/index.js",
+		RealHome:  realHome,
+		Timeout:   5 * time.Second,
+	}
+	if _, err := rNoDossier.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 722, BaseSHA: baseSHA, HeadSHA: headSHA}); err != nil {
+		t.Fatalf("empty-dossier pi-treedb Review failed: %v", err)
+	}
+	rawNoDossierEnv, _ := os.ReadFile(envDump)
+	if !strings.Contains(string(rawNoDossierEnv), "TREEDB_REVIEW_PREGATHER=<unset>") {
+		t.Fatalf("did not expect TREEDB_REVIEW_PREGATHER=0 when Go supplies no dossier, got:\n%s", rawNoDossierEnv)
+	}
+	h, ok := LookupHarness(config.AutoReviewRunnerPi)
+	if !ok {
+		t.Fatal("pi harness missing")
+	}
+	rawCmd, err := h.BuildCommand(rExt, ReviewRequest{Repo: "tree-db/demo", PRNumber: 723, BaseSHA: baseSHA, HeadSHA: headSHA}, "raw prompt", mcpSrv.URL)
+	if err != nil {
+		t.Fatalf("BuildCommand failed: %v", err)
+	}
+	if rawCmd.CleanupDir != "" {
+		defer os.RemoveAll(rawCmd.CleanupDir)
+	}
+	if _, forced := rawCmd.ExtraEnv["TREEDB_REVIEW_PREGATHER"]; forced {
+		t.Fatalf("did not expect raw BuildCommand ExtraEnv to force TREEDB_REVIEW_PREGATHER, got %+v", rawCmd.ExtraEnv)
 	}
 }
 

@@ -561,12 +561,15 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// For pi runs without pi-treedb attached, deterministically pre-gather a
-	// bounded turn-0 <treedb-review-dossier> over MCP and always append generic
-	// parallel/batch tool-call guidance (even when SkillPrompt is overridden).
+	// For every pi run with MCP configured, deterministically pre-gather a
+	// bounded turn-0 <treedb-review-dossier> in Go (with mid-sync wait/retry)
+	// and always append generic parallel/batch tool-call guidance (even when
+	// SkillPrompt is overridden). When Go supplies a non-empty dossier, set
+	// TREEDB_REVIEW_PREGATHER=0 on the launch env (inherited by follow-ups) so
+	// attached pi-treedb extensions neither duplicate nor silently disable it.
 	if kind == config.AutoReviewRunnerPi {
 		dossier := ""
-		if mcpURL != "" && !strings.Contains(strings.ToLower(r.Extension), "pi-treedb") {
+		if mcpURL != "" {
 			var syncErr error
 			dossier, syncErr = pregatherPiReviewDossierWithWait(runCtx, mcpURL, r.MCPAuthHeader, traceID, req, piDossierSyncWaitMax, r.Logf)
 			if syncErr != nil {
@@ -580,8 +583,11 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 					Effort:   strings.ToLower(strings.TrimSpace(r.Effort)),
 				}, syncErr
 			}
-			if dossier != "" && r.Logf != nil {
-				r.Logf("autoreview: injected pi turn-0 dossier for %s#%d@%s (%d bytes)", req.Repo, req.PRNumber, shortSHA(req.HeadSHA), len(dossier))
+			if dossier != "" {
+				env = setEnvKey(env, "TREEDB_REVIEW_PREGATHER", "0")
+				if r.Logf != nil {
+					r.Logf("autoreview: injected pi turn-0 dossier for %s#%d@%s (%d bytes)", req.Repo, req.PRNumber, shortSHA(req.HeadSHA), len(dossier))
+				}
 			}
 		}
 		prompt = augmentPiPrompt(prompt, dossier)
