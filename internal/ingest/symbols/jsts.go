@@ -36,16 +36,21 @@ type jstsCallerSpan struct {
 
 func extractJSTSWithEdges(langName, filePath string, src []byte) ([]Symbol, []Edge, error) {
 	poolKey := langName
-	if langName == "typescript" && strings.HasSuffix(strings.ToLower(filePath), ".tsx") {
+	emitLang := langName
+	if langName == "tsx" {
+		poolKey = "tsx"
+		emitLang = "typescript"
+	} else if langName == "typescript" && strings.HasSuffix(strings.ToLower(filePath), ".tsx") {
 		poolKey = "tsx"
 	}
 	gp := tsPools[poolKey]
 	if gp == nil {
-		gp = tsPools[langName]
+		gp = tsPools[emitLang]
 	}
 	if gp == nil {
 		return nil, nil, nil
 	}
+	langName = emitLang
 	doneUse := beginTreeSitterUse()
 	defer doneUse()
 	lang, pool := gp.get()
@@ -289,18 +294,26 @@ func extractJSTSWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 		rest := rawQual[dot+1:]
 		switch rootObj {
 		case "this":
-			if caller.classQual != "" {
+			// Only resolve direct `this.method()` calls; leave delegated field
+			// chains like `this.authService.verify()` untouched so attachCalleeDefs
+			// does not see a false `EnclosingClass.authService.verify` receiver.
+			if caller.classQual != "" && !strings.Contains(rest, ".") {
 				return rawName, caller.classQual + "." + rest
 			}
 			return rawName, rawQual
 		case "super":
-			if caller.classBase != "" {
+			if caller.classBase != "" && !strings.Contains(rest, ".") {
 				return rawName, caller.classBase + "." + rest
 			}
 			return rawName, rawQual
 		}
 		if al, ok := aliases[rootObj]; ok && !al.isTypeOnly {
 			if al.isNamespace {
+				// Keep `ns.ClassName.method()` receiver-compatible (`ClassName.method`)
+				// with attachCalleeDefs instead of `path/to/mod.ClassName.method`.
+				if dot2 := strings.IndexByte(rest, '.'); dot2 > 0 && isTSValueClassLikeIdent(rest[:dot2]) {
+					return rawName, rest
+				}
 				if al.qualified != "" {
 					return rawName, al.qualified + "." + rest
 				}
@@ -424,6 +437,28 @@ func extractJSTSWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 				}
 			}
 
+		case "class_heritage":
+			// In tree-sitter-javascript, `class Child extends Base` places the base
+			// expression directly under `class_heritage` without an `extends_clause`.
+			hasExtendsClause := false
+			for i := 0; i < n.ChildCount(); i++ {
+				if ch := n.Child(i); ch != nil && ch.IsNamed() && ch.Type(lang) == "extends_clause" {
+					hasExtendsClause = true
+					break
+				}
+			}
+			if !hasExtendsClause {
+				if valNode := jstsExtendsValueNode(n, lang); valNode != nil {
+					rawName, rawQual := tsExtractCalleeExpr(valNode, lang, src)
+					line, _ := nodeLineRange(n)
+					caller := enclosingCaller(line, override)
+					calleeName, calleeQual := resolveCallee(rawName, rawQual, caller, aliases)
+					if isTSValueClassLikeIdent(calleeName) {
+						emitCallEdge(calleeName, calleeQual, line, firstLineOfNode(n, src), override, aliases)
+					}
+				}
+			}
+
 		case "jsx_opening_element", "jsx_self_closing_element":
 			if nameNode := n.ChildByFieldName("name", lang); nameNode != nil {
 				line, _ := nodeLineRange(n)
@@ -452,7 +487,7 @@ func extractJSTSWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 				}
 			}
 
-		case "variable_declarator", "public_field_definition":
+		case "variable_declarator", "public_field_definition", "field_definition":
 			if val := n.ChildByFieldName("value", lang); val != nil {
 				vt := val.Type(lang)
 				if vt == "array" || vt == "object" {
@@ -553,7 +588,7 @@ func jstsFindDecoratedSiblingCaller(
 			if idx, ok := classCallerByStartLine[sLine]; ok {
 				return &callers[idx]
 			}
-		case "method_definition", "public_field_definition":
+		case "method_definition", "public_field_definition", "field_definition":
 			if idx, ok := methodCallerByStartLine[sLine]; ok {
 				return &callers[idx]
 			}
@@ -814,13 +849,16 @@ func walkJSTSSymbols(
 				methodSpanByDeclStart[declStartLine] = qual
 			}
 
-		case "public_field_definition":
+		case "public_field_definition", "field_definition":
 			decs := appendJSTSDirectDecorators(pendingDecorators, ch, lang)
 			pendingDecorators = nil
 			if scope == "" {
 				continue
 			}
 			nameNode := ch.ChildByFieldName("name", lang)
+			if nameNode == nil {
+				nameNode = ch.ChildByFieldName("property", lang)
+			}
 			valNode := ch.ChildByFieldName("value", lang)
 			if nameNode == nil || valNode == nil {
 				continue
@@ -1105,11 +1143,15 @@ func extractJSTSPrimaryBase(classNode *gotreesitter.Node, lang *gotreesitter.Lan
 			if clause == nil || !clause.IsNamed() || clause.Type(lang) != "extends_clause" {
 				continue
 			}
-			valNode := jstsExtendsValueNode(clause, lang)
-			if valNode != nil {
+			if valNode := jstsExtendsValueNode(clause, lang); valNode != nil {
 				nm, _ := tsExtractCalleeExpr(valNode, lang, src)
 				return nm
 			}
+		}
+		// tree-sitter-javascript puts the superclass expression directly under class_heritage.
+		if valNode := jstsExtendsValueNode(ch, lang); valNode != nil {
+			nm, _ := tsExtractCalleeExpr(valNode, lang, src)
+			return nm
 		}
 	}
 	return ""

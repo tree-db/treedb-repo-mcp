@@ -14,12 +14,12 @@ import (
 )
 
 func TestTSStaticAnalyzer_NetNewOxlintDiagnosticsAndReadOnlyGuards(t *testing.T) {
-	if err := validateOxlintArgs([]string{"--format", "json", "--", "src/app.ts"}); err != nil {
+	if err := validateOxlintArgs([]string{"--no-config", "--format", "json", "--", "src/app.ts"}); err != nil {
 		t.Fatalf("expected read-only oxlint args allowed, got %v", err)
 	}
-	for _, bad := range [][]string{{"--fix", "a.ts"}, {"--fix-suggestions", "a.ts"}, {"--fix-dangerously", "a.ts"}} {
+	for _, bad := range [][]string{{"--fix", "a.ts"}, {"--fix-suggestions", "a.ts"}, {"--fix-dangerously", "a.ts"}, {"--config", "bad.json", "a.ts"}, {"-c", "bad.json", "a.ts"}} {
 		if err := validateOxlintArgs(bad); err == nil {
-			t.Fatalf("expected mutating args %v to be rejected", bad)
+			t.Fatalf("expected mutating/untrusted-config args %v to be rejected", bad)
 		}
 	}
 
@@ -131,6 +131,9 @@ fi
 		t.Fatalf("read args log: %v", err)
 	}
 	argsStr := string(argsBytes)
+	if !strings.Contains(argsStr, "--no-config") {
+		t.Fatalf("oxlint must pass --no-config to block untrusted PR configs/plugins, got %q", argsStr)
+	}
 	if strings.Contains(argsStr, "--fix") {
 		t.Fatalf("oxlint must never receive --fix, got %q", argsStr)
 	}
@@ -293,5 +296,28 @@ exit 2
 	}
 	if !res.Skipped || len(res.Diagnostics) != 0 {
 		t.Fatalf("expected fail-closed Skipped=true with 0 diagnostics on base error, got %+v", res)
+	}
+
+	// Invalid non-empty base_sha must fail closed instead of silently skipping baseline.
+	badBaseRes, err := analyzer.AnalyzeDiff(context.Background(), StaticAnalyzeRequest{
+		Repo:         "tree-db/demo",
+		RepoDir:      repoDir,
+		BaseSHA:      "not-a-valid-sha!!",
+		HeadSHA:      headSHA,
+		Language:     "typescript",
+		ChangedFiles: []string{"a.ts"},
+	})
+	if err != nil {
+		t.Fatalf("AnalyzeDiff(bad base): %v", err)
+	}
+	if !badBaseRes.Skipped || len(badBaseRes.Diagnostics) != 0 {
+		t.Fatalf("expected fail-closed skip on invalid BaseSHA, got %+v", badBaseRes)
+	}
+
+	// Out-of-scope diagnostics for files not in the invoked list must be filtered out.
+	outOfScope := `{"diagnostics":[{"code":"eslint(no-eval)","severity":"error","message":"bad","filename":"other.js","labels":[{"span":{"line":1}}]},{"code":"eslint(no-eval)","severity":"error","message":"bad","filename":"a.ts","labels":[{"span":{"line":1}}]}]}`
+	filteredDiags, _, err := parseOxlintJSONOutputWithAllowlist([]byte(outOfScope), repoDir, map[string]struct{}{"a.ts": {}})
+	if err != nil || len(filteredDiags) != 1 || filteredDiags[0].Path != "a.ts" {
+		t.Fatalf("expected only a.ts diagnostic after allowlist filter, got %+v err=%v", filteredDiags, err)
 	}
 }

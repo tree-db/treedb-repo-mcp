@@ -78,6 +78,9 @@ func validateOxlintArgs(args []string) error {
 		if low == "--fix" || strings.HasPrefix(low, "--fix-") || strings.HasPrefix(low, "--fix=") {
 			return fmt.Errorf("autoreview: disallowed mutating oxlint flag %q (read-only lint only)", arg)
 		}
+		if low == "-c" || low == "--config" || strings.HasPrefix(low, "--config=") || strings.HasPrefix(low, "--import-plugin") {
+			return fmt.Errorf("autoreview: disallowed untrusted oxlint config flag %q", arg)
+		}
 	}
 	return nil
 }
@@ -131,7 +134,11 @@ func (a *TSStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeReq
 	}
 	var baseNorm string
 	if strings.TrimSpace(req.BaseSHA) != "" {
-		if bn, bErr := normalizeCommitSHA("base_sha", req.BaseSHA); bErr == nil && bn != headNorm {
+		bn, bErr := normalizeCommitSHA("base_sha", req.BaseSHA)
+		if bErr != nil {
+			return skippedTSResult(start, effLang, bErr.Error()), nil
+		}
+		if bn != headNorm {
 			baseNorm = bn
 		}
 	}
@@ -173,8 +180,11 @@ func (a *TSStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeReq
 		defer baseCleanup()
 
 		// Map renamed head paths back to their base paths so pure renames do not
-		// surface pre-existing findings as net-new diagnostics.
-		renameOldToNew := collectPythonRenameMap(runCtx, repoDir, baseNorm, headNorm)
+		// surface pre-existing findings as net-new diagnostics. Fail closed on error.
+		renameOldToNew, renameErr := collectGitRenameMapStrict(runCtx, repoDir, baseNorm, headNorm)
+		if renameErr != nil {
+			return skippedTSResult(start, effLang, fmt.Sprintf("baseline rename lookup failed: %v", renameErr)), nil
+		}
 		baseCandidates := make([]string, 0, len(changedFiles))
 		baseSeen := make(map[string]struct{}, len(changedFiles))
 		addBase := func(p string) {
@@ -275,9 +285,44 @@ func collectChangedTSJSFiles(reqLang string, changedFiles []string, diffHunks ma
 	return out
 }
 
+func collectGitRenameMapStrict(ctx context.Context, repoDir, baseSHA, headSHA string) (map[string]string, error) {
+	out, err := runGitCommand(ctx, repoDir, "diff-tree", "-r", "--no-commit-id", "-M", "--name-status", "-z", baseSHA, headSHA)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	res := make(map[string]string)
+	tokens := strings.Split(string(out), "\x00")
+	for i := 0; i < len(tokens); {
+		status := tokens[i]
+		if status == "" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
+			if i+2 >= len(tokens) {
+				break
+			}
+			oldClean, okOld := validateCitedPath(tokens[i+1])
+			newClean, okNew := validateCitedPath(tokens[i+2])
+			if okOld && okNew && oldClean != newClean {
+				res[oldClean] = newClean
+			}
+			i += 3
+			continue
+		}
+		i += 2
+	}
+	return res, nil
+}
+
 func runOxlintJSON(ctx context.Context, oxlintBin string, env []string, worktreeRoot string, relFiles []string) ([]StaticDiagnostic, error) {
-	args := make([]string, 0, len(relFiles)+4)
-	args = append(args, "--format", "json", "--")
+	// Always pass --no-config so untrusted PR .oxlintrc.json / oxlint.config.js /
+	// jsPlugins are never discovered or executed.
+	args := make([]string, 0, len(relFiles)+5)
+	args = append(args, "--no-config", "--format", "json", "--")
 	args = append(args, relFiles...)
 	if err := validateOxlintArgs(args); err != nil {
 		return nil, err
@@ -297,6 +342,9 @@ func runOxlintJSON(ctx context.Context, oxlintBin string, env []string, worktree
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	if stdout.truncated {
+		return nil, fmt.Errorf("oxlint json output exceeded %d byte limit", maxTSStaticOutBytes)
+	}
 
 	rawOut := strings.TrimSpace(stdout.String())
 	if rawOut == "" {
@@ -310,7 +358,11 @@ func runOxlintJSON(ctx context.Context, oxlintBin string, env []string, worktree
 		return nil, nil
 	}
 
-	diags, err := parseOxlintJSONOutput([]byte(rawOut), worktreeRoot)
+	allowed := make(map[string]struct{}, len(relFiles))
+	for _, f := range relFiles {
+		allowed[f] = struct{}{}
+	}
+	diags, totalParsed, err := parseOxlintJSONOutputWithAllowlist([]byte(rawOut), worktreeRoot, allowed)
 	if err != nil {
 		if runErr != nil {
 			errMsg := strings.TrimSpace(stderr.String())
@@ -321,36 +373,49 @@ func runOxlintJSON(ctx context.Context, oxlintBin string, env []string, worktree
 		}
 		return nil, err
 	}
+	// If oxlint exited non-zero without emitting any diagnostics at all, treat it
+	// as a CLI/runtime error rather than a clean 0-diagnostic result so baseline
+	// comparison fails closed.
+	if runErr != nil && totalParsed == 0 {
+		errMsg := strings.TrimSpace(stderr.String())
+		if errMsg != "" {
+			return nil, fmt.Errorf("%w: %s", runErr, errMsg)
+		}
+		return nil, runErr
+	}
 	return diags, nil
 }
 
 func parseOxlintJSONOutput(data []byte, worktreeRoot string) ([]StaticDiagnostic, error) {
+	diags, _, err := parseOxlintJSONOutputWithAllowlist(data, worktreeRoot, nil)
+	return diags, err
+}
+
+func parseOxlintJSONOutputWithAllowlist(data []byte, worktreeRoot string, allowedFiles map[string]struct{}) ([]StaticDiagnostic, int, error) {
 	trimmed := strings.TrimSpace(string(data))
 	if trimmed == "" {
-		return nil, nil
+		return nil, 0, nil
 	}
 	rawBytes := []byte(trimmed)
 	var arrBytes []byte
 	if rawBytes[0] == '{' {
 		val, dt, _, err := jsonparser.Get(rawBytes, "diagnostics")
 		if err != nil {
-			if err == jsonparser.KeyPathNotFoundError {
-				return nil, nil
-			}
-			return nil, err
+			return nil, 0, fmt.Errorf("missing diagnostics field in oxlint json: %w", err)
 		}
 		if dt != jsonparser.Array {
-			return nil, fmt.Errorf("expected diagnostics array, got %s", dt)
+			return nil, 0, fmt.Errorf("expected diagnostics array, got %s", dt)
 		}
 		arrBytes = val
 	} else if rawBytes[0] == '[' {
 		arrBytes = rawBytes
 	} else {
-		return nil, fmt.Errorf("unexpected oxlint json root %q", string(rawBytes[:min(16, len(rawBytes))]))
+		return nil, 0, fmt.Errorf("unexpected oxlint json root %q", string(rawBytes[:min(16, len(rawBytes))]))
 	}
 
 	fileBytesCache := make(map[string][]byte)
 	var diags []StaticDiagnostic
+	totalParsed := 0
 	var scratch []byte
 	err := jsoncodec.DecodeArray(arrBytes, func(item []byte, dt jsonparser.ValueType) error {
 		if dt != jsonparser.Object {
@@ -397,9 +462,15 @@ func parseOxlintJSONOutput(data []byte, worktreeRoot string) ([]StaticDiagnostic
 			return dErr
 		}
 
+		totalParsed++
 		relPath := relWorktreePath(filename, worktreeRoot)
 		if relPath == "" {
 			return nil
+		}
+		if len(allowedFiles) > 0 {
+			if _, ok := allowedFiles[relPath]; !ok {
+				return nil
+			}
 		}
 		if line <= 0 && offset > 0 {
 			line = lineNumberFromOffset(worktreeRoot, relPath, offset, fileBytesCache)
@@ -436,9 +507,9 @@ func parseOxlintJSONOutput(data []byte, worktreeRoot string) ([]StaticDiagnostic
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, totalParsed, err
 	}
-	return diags, nil
+	return diags, totalParsed, nil
 }
 
 func lineNumberFromOffset(worktreeRoot, relPath string, offset int, cache map[string][]byte) int {

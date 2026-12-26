@@ -60,7 +60,9 @@ func resolveVueScriptLang(rawLang string) string {
 	switch strings.ToLower(strings.TrimSpace(rawLang)) {
 	case "", "js", "jsx", "mjs", "cjs", "javascript":
 		return "javascript"
-	case "ts", "tsx", "mts", "cts", "typescript":
+	case "tsx":
+		return "tsx"
+	case "ts", "mts", "cts", "typescript":
 		return "typescript"
 	default:
 		return ""

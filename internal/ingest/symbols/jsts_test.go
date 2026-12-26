@@ -284,3 +284,77 @@ function entry() {
 		t.Fatalf("EdgesVersionForLang(vue) = %q, want %q", got, jstsEdgesVersion)
 	}
 }
+
+func TestExtractWithEdges_JSClassHeritageFieldsAndReceiverCompatibility(t *testing.T) {
+	// Verify JavaScript grammar class_heritage + field_definition + chained this.field.method()
+	// + namespace Class.method receiver compatibility.
+	jsSrc := []byte(`import * as auth from "./auth";
+import { BaseService } from "./base";
+
+export class UserService extends BaseService {
+  onInit = () => {
+    this.repo.save();
+    return super.start();
+  };
+
+  check() {
+    return auth.AuthService.verify();
+  }
+}
+`)
+	syms, edges, err := ExtractWithEdges("javascript", "src/user.js", jsSrc)
+	if err != nil {
+		t.Fatalf("ExtractWithEdges(js): %v", err)
+	}
+	foundOnInit := false
+	for _, s := range syms {
+		if s.QualifiedName == "UserService.onInit" && s.Kind == "method" {
+			foundOnInit = true
+		}
+	}
+	if !foundOnInit {
+		t.Fatalf("expected JS class arrow field UserService.onInit as kind=method; syms=%+v", syms)
+	}
+	hasCall := func(caller, callee, qual string) bool {
+		for _, e := range edges {
+			if e.Kind == "calls" && e.CallerQualifiedName == caller && e.CalleeName == callee && (qual == "" || e.CalleeQualifiedName == qual) {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasCall("UserService", "BaseService", "src/base.BaseService") {
+		t.Fatalf("expected JS class_heritage edge UserService -> BaseService; edges=%+v", edges)
+	}
+	if !hasCall("UserService.onInit", "start", "BaseService.start") {
+		t.Fatalf("expected JS super.start() -> BaseService.start; edges=%+v", edges)
+	}
+	if !hasCall("UserService.onInit", "save", "this.repo.save") {
+		t.Fatalf("chained this.repo.save() must not be rewritten as UserService.repo.save; edges=%+v", edges)
+	}
+	if !hasCall("UserService.check", "verify", "AuthService.verify") {
+		t.Fatalf("namespace class call auth.AuthService.verify() must keep receiver-compatible AuthService.verify; edges=%+v", edges)
+	}
+
+	// Verify Vue <script lang="tsx"> parses JSX component tags cleanly.
+	vueTSX := []byte(`<script lang="tsx">
+import { Badge } from "./Badge";
+export function renderBadge() {
+  return <Badge />;
+}
+</script>
+`)
+	_, vueEdges, err := ExtractWithEdges("vue", "src/App.vue", vueTSX)
+	if err != nil {
+		t.Fatalf("ExtractWithEdges(vue tsx): %v", err)
+	}
+	foundBadge := false
+	for _, e := range vueEdges {
+		if e.Kind == "calls" && e.CallerQualifiedName == "renderBadge" && e.CalleeName == "Badge" {
+			foundBadge = true
+		}
+	}
+	if !foundBadge {
+		t.Fatalf("expected Vue <script lang=tsx> JSX edge renderBadge -> Badge; edges=%+v", vueEdges)
+	}
+}
