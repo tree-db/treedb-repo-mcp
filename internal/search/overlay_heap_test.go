@@ -2,11 +2,13 @@ package search
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/okf"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 	"treedb.dev/collections"
 	"treedb.dev/collections/chunking"
@@ -388,4 +390,179 @@ func BenchmarkSearchOverlayCode_1MiBFile(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		m5BenchSinkHits = eng.searchOverlayCode(ov, opts, okfQ, df, spec, 3)
 	}
+}
+
+func TestBuildOverlayFileReviewOnly_ParityAndZeroChunkAlloc(t *testing.T) {
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.MaxFileBytes = 512 << 10
+	spec := store.TextAnalyzerSpec{Analyzer: collections.TextAnalyzerCode}
+
+	cases := []struct {
+		name     string
+		path     string
+		raw      []byte
+		bundle   okf.BundleInfo
+		inBundle bool
+	}{
+		{
+			name: "go_with_symbols_edges_and_http_contract",
+			path: "internal/api/server.go",
+			raw: []byte(`package api
+
+import "net/http"
+
+func Register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /v1/items", handleItems)
+}
+
+func handleItems(w http.ResponseWriter, r *http.Request) {}
+`),
+		},
+		{
+			name: "python_with_functions",
+			path: "service/worker.py",
+			raw:  []byte("def helper(x):\n    return x + 1\n\ndef run(v):\n    return helper(v)\n"),
+		},
+		{
+			name: "plain_markdown_no_okf_frontmatter",
+			path: "docs/architecture.md",
+			raw:  []byte("# Architecture\n\nPlain markdown body without frontmatter.\n\n## Details\nMore prose.\n"),
+		},
+		{
+			name: "okf_concept_markdown_with_frontmatter",
+			path: "docs/concepts/storage.md",
+			raw: []byte(`---
+okf_version: "0.2"
+role: concept
+id: storage-engine
+type: architecture
+status: active
+trust: high
+tags: [treedb, vlog]
+superseded_by: next-storage.md
+title: Storage Engine Concept
+---
+
+# Storage Engine
+
+Detailed body text for OKF concept verification.
+`),
+			bundle:   okf.BundleInfo{Root: "docs/concepts", OKFVersion: "0.2"},
+			inBundle: true,
+		},
+		{
+			name: "okf_non_concept_frontmatter_only_markdown",
+			path: "docs/notes/empty.md",
+			raw: []byte(`---
+title: Empty Note
+---
+   
+`),
+			bundle:   okf.BundleInfo{Root: "docs/notes", OKFVersion: "0.2"},
+			inBundle: true,
+		},
+		{
+			name: "whitespace_only_go",
+			path: "internal/empty/blank.go",
+			raw:  []byte("   \n\t  \n\n"),
+		},
+		{
+			name: "invalid_utf8_code",
+			path: "internal/raw/bad_utf8.py",
+			raw:  []byte("def f():\n    # \xff\xfe invalid utf8 comment\n    return 1\n"),
+		},
+		{
+			name: "empty_file",
+			path: "internal/empty/zero.go",
+			raw:  nil,
+		},
+		{
+			name: "binary_nul_file",
+			path: "internal/bin/blob.go",
+			raw:  []byte("package bin\x00binary"),
+		},
+		{
+			name: "excluded_extension",
+			path: "assets/logo.png",
+			raw:  []byte("not-actually-indexed"),
+		},
+		{
+			name: "oversized_file",
+			path: "internal/huge/big.go",
+			raw:  []byte(strings.Repeat("a", int(cfg.MaxFileBytes)+16)),
+		},
+	}
+
+	existsFn := func(p string) bool { return p == "docs/concepts/next-storage.md" }
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			full := buildOverlayFileWithOKFAndChunks(cfg, spec, tc.path, tc.raw, tc.bundle, tc.inBundle, existsFn, true)
+			rev := buildOverlayFileWithOKFAndChunks(cfg, spec, tc.path, tc.raw, tc.bundle, tc.inBundle, existsFn, false)
+			if rev.Chunks != nil {
+				t.Fatalf("expected review-only overlay Chunks == nil, got %d chunks", len(rev.Chunks))
+			}
+			want := *full
+			want.Chunks = nil
+			if !reflect.DeepEqual(*rev, want) {
+				t.Fatalf("review-only overlay mismatch:\ngot:  %+v\nwant: %+v", *rev, want)
+			}
+		})
+	}
+}
+
+var m16BenchSinkOverlayFile *overlayFile
+
+func BenchmarkBuildOverlayFileReviewOnly_256KiBPlainMarkdown(b *testing.B) {
+	cfg, err := config.DefaultConfig(b.TempDir())
+	if err != nil {
+		b.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.MaxFileBytes = 2 << 20
+	spec := store.TextAnalyzerSpec{Analyzer: collections.TextAnalyzerCode}
+	raw := []byte(strings.Repeat("# Section Heading αβγ\n\nParagraph text for review-only commit overlay benchmarking without OKF frontmatter.\n\n", 2400))
+	b.Run("before_with_chunks", func(b *testing.B) {
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			m16BenchSinkOverlayFile = buildOverlayFile(cfg, spec, "docs/large_guide.md", raw)
+		}
+	})
+	b.Run("after_review_only", func(b *testing.B) {
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			m16BenchSinkOverlayFile = buildOverlayFileReviewOnly(cfg, spec, "docs/large_guide.md", raw)
+		}
+	})
+}
+
+func BenchmarkBuildOverlayFileReviewOnly_256KiBGo(b *testing.B) {
+	cfg, err := config.DefaultConfig(b.TempDir())
+	if err != nil {
+		b.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.MaxFileBytes = 2 << 20
+	spec := store.TextAnalyzerSpec{Analyzer: collections.TextAnalyzerCode}
+	raw := []byte(m5Build1MiBOverlaySource(true)[:256<<10])
+	b.Run("before_with_chunks", func(b *testing.B) {
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			m16BenchSinkOverlayFile = buildOverlayFile(cfg, spec, "internal/bench/handler.go", raw)
+		}
+	})
+	b.Run("after_review_only", func(b *testing.B) {
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			m16BenchSinkOverlayFile = buildOverlayFileReviewOnly(cfg, spec, "internal/bench/handler.go", raw)
+		}
+	})
 }

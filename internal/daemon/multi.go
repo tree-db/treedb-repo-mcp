@@ -25,6 +25,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
 	"github.com/tree-db/treedb-repo-mcp/internal/githubauth"
+	"github.com/tree-db/treedb-repo-mcp/internal/ingest/symbols"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/releasepack"
@@ -586,6 +587,7 @@ const (
 	// staying mounted and open.
 	defaultMountedRepoReadCacheIdleTTL = 15 * time.Minute
 	defaultIdleReadCacheSweepInterval  = 5 * time.Minute
+	defaultTreeSitterPoolIdleTTL       = 2 * time.Minute
 )
 
 func (m *MultiDaemon) now() time.Time {
@@ -673,6 +675,7 @@ func (m *MultiDaemon) purgeFleetIdleReadCaches(ctx context.Context, now time.Tim
 	if m == nil || (ctx != nil && ctx.Err() != nil) {
 		return 0
 	}
+	symbols.ReleaseIdlePoolsIfUnusedFor(now, defaultTreeSitterPoolIdleTTL)
 	purged := 0
 	for _, mr := range m.Repos() {
 		if ctx != nil && ctx.Err() != nil {

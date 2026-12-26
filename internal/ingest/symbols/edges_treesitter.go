@@ -12,6 +12,8 @@ func extractTreeSitterWithEdges(langName, path string, src []byte) ([]Symbol, []
 	if gp == nil {
 		return nil, nil, nil
 	}
+	endUse := beginTreeSitterUse()
+	defer endUse()
 	lang, pool := gp.get()
 	if lang == nil || pool == nil {
 		return nil, nil, nil
