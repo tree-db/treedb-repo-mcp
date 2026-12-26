@@ -14,6 +14,7 @@ import (
 	tsjs "github.com/odvcencio/gotreesitter/grammars/javascript"
 	tspython "github.com/odvcencio/gotreesitter/grammars/python"
 	tsrust "github.com/odvcencio/gotreesitter/grammars/rust"
+	tstsx "github.com/odvcencio/gotreesitter/grammars/tsx"
 	tsts "github.com/odvcencio/gotreesitter/grammars/typescript"
 )
 
@@ -144,6 +145,7 @@ var tsPools = map[string]*tsGrammarPool{
 	"rust":       {loader: tsrust.Language},
 	"python":     {loader: tspython.Language},
 	"typescript": {loader: tsts.Language},
+	"tsx":        {loader: tstsx.Language},
 	"javascript": {loader: tsjs.Language},
 	"java":       {loader: tsjava.Language},
 }

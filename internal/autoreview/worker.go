@@ -240,6 +240,12 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		}); rErr != nil {
 			return nil, fmt.Errorf("autoreview: register default python static analyzer: %w", rErr)
 		}
+		if rErr := reg.Register(&TSStaticAnalyzer{
+			Timeout: saTimeout,
+			Logf:    cfg.Logf,
+		}); rErr != nil {
+			return nil, fmt.Errorf("autoreview: register default ts/js static analyzer: %w", rErr)
+		}
 		staticAnalyzers = reg
 	}
 	maxConc := cfg.Config.EffectiveMaxConcurrency()

@@ -29,7 +29,7 @@ func extractVueWithEdges(path string, src []byte) ([]Symbol, []Edge, error) {
 		if len(bytes.TrimSpace(body)) == 0 {
 			continue
 		}
-		syms, edges, err := extractTreeSitterWithEdges(blk.lang, path, body)
+		syms, edges, err := extractJSTSWithEdges(blk.lang, path, body)
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}

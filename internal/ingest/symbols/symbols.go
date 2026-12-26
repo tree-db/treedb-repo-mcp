@@ -18,24 +18,34 @@ const EdgesVersion = "v5"
 const (
 	pythonSymbolsVersion = "v2-py"
 	pythonEdgesVersion   = "v6-py"
+	jstsSymbolsVersion   = "v2-jsts"
+	jstsEdgesVersion     = "v6-jsts"
 )
 
 // SymbolsVersionForLang returns the symbol extractor version for (lang, path),
 // allowing language-specific upgrades to backfill only affected files without
 // triggering full-repo re-extraction for untouched languages.
 func SymbolsVersionForLang(lang, path string) string {
-	if normalizeLang(lang, path) == "python" {
+	switch normalizeLang(lang, path) {
+	case "python":
 		return pythonSymbolsVersion
+	case "typescript", "javascript", "vue":
+		return jstsSymbolsVersion
+	default:
+		return SymbolsVersion
 	}
-	return SymbolsVersion
 }
 
 // EdgesVersionForLang returns the call-graph edge extractor version for (lang, path).
 func EdgesVersionForLang(lang, path string) string {
-	if normalizeLang(lang, path) == "python" {
+	switch normalizeLang(lang, path) {
+	case "python":
 		return pythonEdgesVersion
+	case "typescript", "javascript", "vue":
+		return jstsEdgesVersion
+	default:
+		return EdgesVersion
 	}
-	return EdgesVersion
 }
 
 // MaxSourceBytes caps per-file AST parsing to avoid spending excessive CPU or
@@ -109,7 +119,9 @@ func ExtractWithEdges(lang, path string, src []byte) ([]Symbol, []Edge, error) {
 		syms, edges, err = extractGoWithEdges(path, src)
 	case "python":
 		syms, edges, err = extractPythonWithEdges(path, src)
-	case "c", "cpp", "rust", "typescript", "javascript", "java":
+	case "typescript", "javascript":
+		syms, edges, err = extractJSTSWithEdges(norm, path, src)
+	case "c", "cpp", "rust", "java":
 		syms, edges, err = extractTreeSitterWithEdges(norm, path, src)
 	case "vue":
 		syms, edges, err = extractVueWithEdges(path, src)
@@ -134,7 +146,7 @@ func normalizeLang(lang, path string) string {
 		return "rust"
 	case "python", "py", "pyi", "pyw":
 		return "python"
-	case "typescript", "ts", "tsx":
+	case "typescript", "ts", "tsx", "mts", "cts":
 		return "typescript"
 	case "javascript", "js", "jsx", "mjs", "cjs":
 		return "javascript"
@@ -154,7 +166,7 @@ func normalizeLang(lang, path string) string {
 		return "rust"
 	case ".py", ".pyi", ".pyw":
 		return "python"
-	case ".ts", ".tsx":
+	case ".ts", ".tsx", ".mts", ".cts":
 		return "typescript"
 	case ".js", ".jsx", ".mjs", ".cjs":
 		return "javascript"
