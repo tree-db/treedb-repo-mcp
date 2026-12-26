@@ -329,6 +329,7 @@ type MountedRepo struct {
 	GitPollIntervalExplicit    bool
 	GitHubPollIntervalExplicit bool
 	AddedAt                    time.Time
+	addedAtExplicit            bool
 	AddedBy                    string
 	EmbedStatus                BackfillStatus
 	lastTouchedUnixNano        atomic.Int64
@@ -577,6 +578,14 @@ const (
 	defaultUnpinnedGitHubPollMinInterval     = 5 * time.Minute
 	defaultIdleUnpinnedGitHubPollMinInterval = 15 * time.Minute
 	defaultGitHubPollIdleThreshold           = 1 * time.Hour
+
+	// Idle mounted-repo TreeDB read/frame cache reclamation window and periodic
+	// sweep cadence. Repos explicitly queried (or explicitly RegisterRepo-added)
+	// within defaultMountedRepoReadCacheIdleTTL keep full warm caches; query-idle
+	// repos release outer-leaf and grouped-frame read caches back to 0 B while
+	// staying mounted and open.
+	defaultMountedRepoReadCacheIdleTTL = 15 * time.Minute
+	defaultIdleReadCacheSweepInterval  = 5 * time.Minute
 )
 
 func (m *MultiDaemon) now() time.Time {
@@ -598,12 +607,82 @@ func (m *MultiDaemon) repoLastActivityAt(mr *MountedRepo, now time.Time) time.Ti
 	}
 	if m != nil && m.control != nil {
 		if lastUsed := m.control.RepoLastUsedAt(mr.Name); lastUsed.After(lastActivity) {
-			if m.nowFn == nil || mr.lastTouchedUnixNano.Load() == 0 || !lastUsed.After(now.Add(5*time.Second)) {
+			if m.nowFn == nil || !lastUsed.After(now.Add(5*time.Second)) {
 				lastActivity = lastUsed
 			}
 		}
 	}
 	return lastActivity
+}
+
+// repoQueryLastActivityAt returns the latest explicit user/agent query or
+// explicit dynamic-mount timestamp for mr. Unlike repoLastActivityAt, static
+// repos.toml entries without an explicit AddedAt do not synthesize boot time as
+// query activity, so never-queried or long-idle pinned repos can release cold
+// startup/poll read caches immediately.
+func (m *MultiDaemon) repoQueryLastActivityAt(mr *MountedRepo, now time.Time) time.Time {
+	if mr == nil {
+		return time.Time{}
+	}
+	var lastActivity time.Time
+	if mr.addedAtExplicit {
+		lastActivity = mr.AddedAt
+	}
+	if ns := mr.lastTouchedUnixNano.Load(); ns > 0 {
+		if touched := time.Unix(0, ns).UTC(); touched.After(lastActivity) {
+			lastActivity = touched
+		}
+	}
+	if m != nil && m.control != nil {
+		if lastUsed := m.control.RepoLastUsedAt(mr.Name); lastUsed.After(lastActivity) {
+			if m.nowFn == nil || !lastUsed.After(now.Add(5*time.Second)) {
+				lastActivity = lastUsed
+			}
+		}
+	}
+	return lastActivity
+}
+
+func (m *MultiDaemon) isMountedRepoQueryIdle(mr *MountedRepo, now time.Time) bool {
+	if mr == nil {
+		return false
+	}
+	lastActivity := m.repoQueryLastActivityAt(mr, now)
+	if lastActivity.IsZero() {
+		return true
+	}
+	return now.Sub(lastActivity) >= defaultMountedRepoReadCacheIdleTTL
+}
+
+func (m *MultiDaemon) purgeMountedRepoReadCachesIfIdle(mr *MountedRepo, now time.Time) bool {
+	if m == nil || mr == nil || (mr.Daemon != nil && mr.Daemon.IsClosed()) || !m.isMountedRepoQueryIdle(mr, now) {
+		return false
+	}
+	st := mr.ActiveStore()
+	if st == nil || !st.HasRetainedReadCaches() {
+		return false
+	}
+	if (mr.Daemon != nil && mr.Daemon.IsClosed()) || !m.isMountedRepoQueryIdle(mr, now) {
+		return false
+	}
+	st.PurgeReadCaches()
+	return true
+}
+
+func (m *MultiDaemon) purgeFleetIdleReadCaches(ctx context.Context, now time.Time) int {
+	if m == nil || (ctx != nil && ctx.Err() != nil) {
+		return 0
+	}
+	purged := 0
+	for _, mr := range m.Repos() {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		if m.purgeMountedRepoReadCachesIfIdle(mr, now) {
+			purged++
+		}
+	}
+	return purged
 }
 
 // effectiveGitPollInterval computes the adaptive git poll cadence for mr:
@@ -956,8 +1035,9 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 		_ = st.Close()
 		return nil, fmt.Errorf("init daemon for %q: %w", name, err)
 	}
+	addedAtExplicit := !item.AddedAt.IsZero()
 	addedAt := item.AddedAt
-	if addedAt.IsZero() {
+	if !addedAtExplicit {
 		addedAt = m.now()
 	}
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
@@ -973,6 +1053,7 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 		GitPollIntervalExplicit:    item.GitPollIntervalExplicit,
 		GitHubPollIntervalExplicit: item.GitHubPollIntervalExplicit,
 		AddedAt:                    addedAt,
+		addedAtExplicit:            addedAtExplicit,
 		AddedBy:                    item.AddedBy,
 		mu:                         &m.mu,
 		lifeCtx:                    lifeCtx,
@@ -984,6 +1065,12 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 	d.SetGitHubPollIntervalFn(func() time.Duration {
 		return m.effectiveGitHubPollInterval(mr)
 	})
+	d.SetPostBackgroundWorkFn(func(bgCtx context.Context) {
+		if bgCtx != nil && bgCtx.Err() != nil {
+			return
+		}
+		m.purgeMountedRepoReadCachesIfIdle(mr, m.now())
+	})
 	if !st.HasEmbedder() {
 		mr.EmbedStatus.SetState("disabled", "")
 	} else if st.NeedsEmbeddingBackfill() {
@@ -991,6 +1078,7 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 	} else {
 		mr.EmbedStatus.SetState("ready", "")
 	}
+	m.purgeMountedRepoReadCachesIfIdle(mr, m.now())
 	return mr, nil
 }
 
@@ -2544,6 +2632,9 @@ func (m *MultiDaemon) maintainFleetColumnHygiene(ctx context.Context) {
 		})
 		release()
 		cancel()
+		if passCtx.Err() == nil && !mr.Daemon.IsClosed() {
+			m.purgeMountedRepoReadCachesIfIdle(mr, m.now())
+		}
 		if didWork {
 			anyDidWork = true
 			mr.Daemon.invalidateStorageCache()
@@ -2571,15 +2662,20 @@ func (m *MultiDaemon) notifyAndPruneLeasesOnce(ctx context.Context) {
 func (m *MultiDaemon) runLeaseMonitor(ctx context.Context) {
 	// Check expiring/expired leases every 60s on a dedicated goroutine so
 	// periodic storage maintenance or idle repo eviction never delays the
-	// 5-minute lease warning window.
+	// 5-minute lease warning window, and sweep idle mounted-repo read caches
+	// every 5m.
 	leaseTicker := time.NewTicker(60 * time.Second)
 	defer leaseTicker.Stop()
+	sweepTicker := time.NewTicker(defaultIdleReadCacheSweepInterval)
+	defer sweepTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-leaseTicker.C:
 			m.notifyAndPruneLeasesOnce(ctx)
+		case <-sweepTicker.C:
+			m.purgeFleetIdleReadCaches(ctx, m.now())
 		}
 	}
 }
