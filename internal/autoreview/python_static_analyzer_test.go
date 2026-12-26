@@ -161,6 +161,7 @@ func TestPythonStaticAnalyzer_MissingRuffSkipsGracefullyAndManagerRegistersIt(t 
 		Config: config.AutoReviewConfig{
 			Enabled:               true,
 			Mode:                  config.AutoReviewModeDryRun,
+			Allowlist:             []string{"org/repo"},
 			StaticAnalysisEnabled: true,
 		},
 		RepoDirResolver: func(context.Context, string) (string, error) { return "", nil },
