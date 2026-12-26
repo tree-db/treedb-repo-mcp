@@ -336,19 +336,30 @@ func extractRustWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 			return
 		}
 
-		// Lexical scope isolation for block/impl/trait-local `use` declarations
-		// (inline `mod_item` bodies are isolated above with a fresh alias map).
+		// Lexical scope isolation:
+		// 1. Function/closure parameters shadow outer `use` aliases inside the body.
+		// 2. Blocks/impl/trait scopes bind local `use` declarations and mask shadowed
+		//    local `let` bindings and nested `fn` declarations.
 		childAliases := aliases
 		if typ == "block" || typ == "declaration_list" {
-			childAliases = rustBindLocalUsesInScope(n, lang, src, filePath, fileBase, aliases, &edges)
+			childAliases = rustScopeBlockAliases(n, lang, src, filePath, fileBase, aliases, &edges)
 		}
+		var fnBodyAliases map[string]rustImportAlias
+		if typ == "function_item" || typ == "closure_expression" {
+			fnBodyAliases = rustMaskFunctionParamAliases(n, lang, src, aliases)
+		}
+		bodyNode := n.ChildByFieldName("body", lang)
 
 		for i := 0; i < n.ChildCount(); i++ {
 			ch := n.Child(i)
 			if ch == nil || !ch.IsNamed() {
 				continue
 			}
-			walkCalls(ch, scope, override, childAliases)
+			effAliases := childAliases
+			if fnBodyAliases != nil && bodyNode != nil && ch == bodyNode {
+				effAliases = fnBodyAliases
+			}
+			walkCalls(ch, scope, override, effAliases)
 		}
 	}
 
@@ -704,15 +715,19 @@ func collectRustScopeUsesAndMods(
 			Snippet:             snippet,
 		})
 	}
-	emitReexport := func(short, full string, line int, snippet string) {
+	emitReexport := func(callerName, callerQual, callerKind, short, full string, line int, snippet string) {
 		if len(*edges) >= maxEdgesPerFile || short == "" || short == "*" {
 			return
 		}
+		cStart := 1
+		if callerKind != "file" {
+			cStart = line
+		}
 		*edges = append(*edges, Edge{
-			CallerName:          fileBase,
-			CallerQualifiedName: filePath,
-			CallerKind:          "file",
-			CallerStartLine:     1,
+			CallerName:          callerName,
+			CallerQualifiedName: callerQual,
+			CallerKind:          callerKind,
+			CallerStartLine:     cStart,
 			CallerEndLine:       line,
 			CalleeName:          short,
 			CalleeQualifiedName: full,
@@ -755,7 +770,11 @@ func collectRustScopeUsesAndMods(
 					}
 				}
 				if isPubUse {
-					emitReexport(origName, fullPath, line, snippet)
+					if localName != "" && localName != "_" && localName != origName {
+						emitReexport(localName, localName, "reexport", origName, fullPath, line, snippet)
+					} else {
+						emitReexport(fileBase, filePath, "file", origName, fullPath, line, snippet)
+					}
 				}
 			})
 
@@ -782,7 +801,45 @@ func collectRustScopeUsesAndMods(
 	}
 }
 
-func rustBindLocalUsesInScope(
+func rustMaskFunctionParamAliases(
+	fnNode *gotreesitter.Node,
+	lang *gotreesitter.Language,
+	src []byte,
+	parentAliases map[string]rustImportAlias,
+) map[string]rustImportAlias {
+	if len(parentAliases) == 0 {
+		return nil
+	}
+	params := fnNode.ChildByFieldName("parameters", lang)
+	if params == nil {
+		return nil
+	}
+	var shadowed []string
+	rustCollectBoundIdentNames(params, lang, src, &shadowed)
+	if len(shadowed) == 0 {
+		return nil
+	}
+	hasOverlap := false
+	for _, nm := range shadowed {
+		if _, ok := parentAliases[nm]; ok {
+			hasOverlap = true
+			break
+		}
+	}
+	if !hasOverlap {
+		return nil
+	}
+	child := make(map[string]rustImportAlias, len(parentAliases))
+	for k, v := range parentAliases {
+		child[k] = v
+	}
+	for _, nm := range shadowed {
+		delete(child, nm)
+	}
+	return child
+}
+
+func rustScopeBlockAliases(
 	block *gotreesitter.Node,
 	lang *gotreesitter.Language,
 	src []byte,
@@ -790,23 +847,84 @@ func rustBindLocalUsesInScope(
 	parentAliases map[string]rustImportAlias,
 	edges *[]Edge,
 ) map[string]rustImportAlias {
+	var local map[string]rustImportAlias
+	ensureCloned := func() {
+		if local == nil {
+			local = make(map[string]rustImportAlias, len(parentAliases)+4)
+			for k, v := range parentAliases {
+				local[k] = v
+			}
+		}
+	}
 	hasUse := false
 	for i := 0; i < block.ChildCount(); i++ {
 		ch := block.Child(i)
-		if ch != nil && ch.IsNamed() && (ch.Type(lang) == "use_declaration" || (ch.Type(lang) == "mod_item" && ch.ChildByFieldName("body", lang) == nil)) {
+		if ch == nil || !ch.IsNamed() {
+			continue
+		}
+		switch ch.Type(lang) {
+		case "use_declaration":
 			hasUse = true
-			break
+		case "mod_item":
+			if ch.ChildByFieldName("body", lang) == nil {
+				hasUse = true
+			}
+		case "let_declaration":
+			if len(parentAliases) > 0 {
+				if pat := ch.ChildByFieldName("pattern", lang); pat != nil {
+					var names []string
+					rustCollectBoundIdentNames(pat, lang, src, &names)
+					for _, nm := range names {
+						if _, ok := parentAliases[nm]; ok {
+							ensureCloned()
+							delete(local, nm)
+						}
+					}
+				}
+			}
+		case "function_item":
+			if len(parentAliases) > 0 {
+				if nmNode := ch.ChildByFieldName("name", lang); nmNode != nil {
+					nm := strings.TrimSpace(nmNode.Text(src))
+					if _, ok := parentAliases[nm]; ok {
+						ensureCloned()
+						delete(local, nm)
+					}
+				}
+			}
 		}
 	}
-	if !hasUse {
-		return parentAliases
+	if hasUse {
+		ensureCloned()
+		collectRustScopeUsesAndMods(block, lang, src, filePath, fileBase, local, false, edges)
 	}
-	local := make(map[string]rustImportAlias, len(parentAliases)+4)
-	for k, v := range parentAliases {
-		local[k] = v
+	if local != nil {
+		return local
 	}
-	collectRustScopeUsesAndMods(block, lang, src, filePath, fileBase, local, false, edges)
-	return local
+	return parentAliases
+}
+
+func rustCollectBoundIdentNames(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, out *[]string) {
+	if n == nil {
+		return
+	}
+	switch n.Type(lang) {
+	case "identifier":
+		if nm := strings.TrimSpace(n.Text(src)); nm != "" && nm != "_" {
+			*out = append(*out, nm)
+		}
+	case "parameter":
+		if pat := n.ChildByFieldName("pattern", lang); pat != nil {
+			rustCollectBoundIdentNames(pat, lang, src, out)
+		}
+	case "parameters", "closure_parameters", "tuple_pattern", "slice_pattern", "reference_pattern", "mut_pattern":
+		for i := 0; i < n.ChildCount(); i++ {
+			ch := n.Child(i)
+			if ch != nil && ch.IsNamed() {
+				rustCollectBoundIdentNames(ch, lang, src, out)
+			}
+		}
+	}
 }
 
 func rustJoinPath(prefix, seg string) string {

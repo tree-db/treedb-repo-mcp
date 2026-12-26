@@ -45,7 +45,14 @@ pub fn open_engine() -> usize {
 `)
 	writeFile("src/lib.rs", `pub mod engine;
 pub mod wal;
-pub use crate::engine::open_engine;
+pub mod consumer;
+pub use crate::engine::open_engine as boot_api;
+`)
+	writeFile("src/consumer.rs", `use crate::boot_api;
+
+pub fn start_app() -> usize {
+    boot_api()
+}
 `)
 	writeFile("src/wal.rs", `use crate::engine::{StorageEngine, open_engine as boot_engine};
 
@@ -129,12 +136,13 @@ pub fn open_engine() -> usize {
 		t.Fatalf("expected open_engine HeadSig to include #[must_use], got %+v", res.ChangedSymbols)
 	}
 
-	// 2. Impact must find untouched callers in src/lib.rs (pub use) and src/wal.rs (impl StorageEngine & boot_engine alias).
+	// 2. Impact must find untouched callers in src/lib.rs (renamed pub use),
+	//    src/consumer.rs (2-hop consumer via renamed pub use), and src/wal.rs (impl StorageEngine & alias).
 	callerPaths := make(map[string]bool)
 	for _, c := range res.Impact.UntouchedCallers {
 		callerPaths[c.Path] = true
 	}
-	for _, want := range []string{"src/lib.rs", "src/wal.rs"} {
+	for _, want := range []string{"src/lib.rs", "src/consumer.rs", "src/wal.rs"} {
 		if !callerPaths[want] {
 			t.Errorf("missing untouched Rust caller %q; got callers=%+v", want, res.Impact.UntouchedCallers)
 		}

@@ -221,4 +221,42 @@ mod inner {
 	if !hasCall("inner::Worker", "Runner", "crate::inner_traits::Runner") {
 		t.Fatalf("expected inline mod impl trait edge inner::Worker -> Runner; edges=%+v", edges)
 	}
+
+	// 5. Parameter and local `let` shadowing must mask outer `use` aliases.
+	shadowSrc := []byte(`use crate::jobs::run as exec;
+
+pub fn invoke_param(exec: fn()) {
+    exec();
+}
+
+pub fn invoke_let() {
+    let exec = || {};
+    exec();
+}
+
+pub fn invoke_imported() {
+    exec();
+}
+`)
+	_, shadowEdges, err := ExtractWithEdges("rust", "src/shadow.rs", shadowSrc)
+	if err != nil {
+		t.Fatalf("ExtractWithEdges(shadow): %v", err)
+	}
+	hasShadow := func(caller, callee, qual string) bool {
+		for _, e := range shadowEdges {
+			if e.Kind == "calls" && e.CallerQualifiedName == caller && e.CalleeName == callee && (qual == "" || e.CalleeQualifiedName == qual) {
+				return true
+			}
+		}
+		return false
+	}
+	if hasShadow("invoke_param", "run", "") {
+		t.Fatalf("parameter exec must shadow outer use alias run; edges=%+v", shadowEdges)
+	}
+	if hasShadow("invoke_let", "run", "") {
+		t.Fatalf("local let exec must shadow outer use alias run; edges=%+v", shadowEdges)
+	}
+	if !hasShadow("invoke_imported", "run", "crate::jobs::run") {
+		t.Fatalf("unshadowed invoke_imported must resolve to crate::jobs::run; edges=%+v", shadowEdges)
+	}
 }
