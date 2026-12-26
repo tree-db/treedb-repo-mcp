@@ -76,6 +76,11 @@ func extractJSTSWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 	classSpanByDeclStart := make(map[int]string, 16)  // decl node start line -> class qual
 	methodSpanByDeclStart := make(map[int]string, 32) // decl node start line -> method qual
 
+	// Pre-scan top-level `export { foo }` / `export default foo` so post-declaration
+	// exported constants (e.g. `const timeoutMs = 500; export { timeoutMs };`) are
+	// indexed during symbol extraction rather than dropped as non-exported lowercase.
+	collectJSTSRootExportedIdents(root, lang, src, exportedIdents)
+
 	walkJSTSSymbols(
 		root, lang, src, langName, "", false, false, nil,
 		&syms, &classes, definedNames, exportedIdents, privateMembers,
@@ -350,19 +355,21 @@ func extractJSTSWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 			snippet := firstLineOfNode(n, src)
 
 			// Detect dynamic `import("./mod")` and CommonJS `require("./mod")`.
+			// Suppress only the synthetic `import`/`require` callee while continuing
+			// to walk arguments so dynamic expressions like `import(chooseModule())`
+			// still emit calls to `chooseModule`.
 			skipDirectCallee := false
 			if typ == "call_expression" {
 				if fnNode := n.ChildByFieldName("function", lang); fnNode != nil {
 					fnType := fnNode.Type(lang)
 					fnText := strings.TrimSpace(fnNode.Text(src))
 					if fnType == "import" || (fnType == "identifier" && fnText == "require") {
+						skipDirectCallee = true
 						if spec := extractFirstStringArg(n.ChildByFieldName("arguments", lang), lang, src); spec != "" {
 							emitImportEdge(resolveJSTSModulePath(filePath, spec), line, snippet)
 						}
-						return
-					}
-					// `super(...)` constructor invocation inside a subclass.
-					if fnType == "super" || (fnType == "identifier" && fnText == "super") {
+					} else if fnType == "super" || (fnType == "identifier" && fnText == "super") {
+						// `super(...)` constructor invocation inside a subclass.
 						skipDirectCallee = true
 						caller := enclosingCaller(line, override)
 						if caller.classBase != "" {
@@ -508,11 +515,20 @@ func extractJSTSWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 			}
 		}
 
-		// Lexical scope isolation for block-local `require()` bindings so default
-		// parameters stay in the enclosing scope and sibling functions never leak.
+		// Lexical scope isolation:
+		// 1. Function/method/arrow parameters shadow outer import aliases inside
+		//    the function body (while parameter defaults still see outer aliases).
+		// 2. Statement blocks mask outer import aliases for local variable/function/class
+		//    declarations and bind block-local `require()` aliases without leaking.
 		childAliases := aliases
 		if typ == "statement_block" {
-			childAliases = jstsBindLocalRequiresInBlock(n, lang, src, filePath, aliases)
+			childAliases = jstsScopeBlockAliases(n, lang, src, filePath, aliases)
+		}
+		var fnBodyAliases map[string]jstsImportAlias
+		if typ == "function_declaration" || typ == "generator_function_declaration" ||
+			typ == "method_definition" || typ == "arrow_function" ||
+			typ == "function_expression" || typ == "generator_function" {
+			fnBodyAliases = jstsMaskFunctionParamAliases(n, lang, src, aliases)
 		}
 
 		var classSelfOverride *jstsCallerSpan
@@ -523,6 +539,7 @@ func extractJSTSWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 			}
 		}
 
+		bodyNode := n.ChildByFieldName("body", lang)
 		for i := 0; i < n.ChildCount(); i++ {
 			ch := n.Child(i)
 			if ch == nil || !ch.IsNamed() {
@@ -540,7 +557,11 @@ func extractJSTSWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 					childOverride = target
 				}
 			}
-			walkCalls(ch, childOverride, childAliases)
+			effAliases := childAliases
+			if fnBodyAliases != nil && bodyNode != nil && ch == bodyNode {
+				effAliases = fnBodyAliases
+			}
+			walkCalls(ch, childOverride, effAliases)
 		}
 	}
 
@@ -1003,12 +1024,15 @@ func walkJSTSSymbols(
 						definedNames[name] = qual
 					}
 				default:
-					// Emit exported const bindings and top-level UPPER_SNAKE constants,
-					// excluding plain CommonJS `const x = require(...)` bindings.
+					// Emit exported const bindings (including post-declaration exports like
+					// `const timeoutMs = 500; export { timeoutMs };`) and top-level UPPER_SNAKE
+					// constants, excluding plain CommonJS `const x = require(...)` bindings.
 					if !isConst || isJSTSRequireCall(valNode, lang, src) {
 						continue
 					}
-					if !exported && !isJSTSUpperSnakeConst(name) {
+					_, postExported := exportedIdents[name]
+					effExported := exported || (scope == "" && postExported)
+					if !effExported && !isJSTSUpperSnakeConst(name) {
 						continue
 					}
 					sLine, eLine := nodeLineRange(decl)
@@ -1021,7 +1045,7 @@ func walkJSTSSymbols(
 						EndLine:       eLine,
 						Sig:           firstLineOfNode(ch, src),
 						IsDef:         true,
-						IsExported:    exported,
+						IsExported:    effExported,
 					})
 					if scope == "" {
 						definedNames[name] = qual
@@ -1101,6 +1125,23 @@ func jstsNodeHasKeyword(n *gotreesitter.Node, src []byte, kw string) bool {
 		}
 	}
 	return false
+}
+
+func collectJSTSRootExportedIdents(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, out map[string]struct{}) {
+	if root == nil {
+		return
+	}
+	for i := 0; i < root.ChildCount(); i++ {
+		ch := root.Child(i)
+		if ch == nil || !ch.IsNamed() || ch.Type(lang) != "export_statement" {
+			continue
+		}
+		if ch.ChildByFieldName("source", lang) != nil {
+			continue
+		}
+		hasDefault := jstsNodeHasKeyword(ch, src, "default")
+		jstsCollectExportedIdents(ch, lang, src, hasDefault, out)
+	}
 }
 
 func jstsCollectExportedIdents(exportStmt *gotreesitter.Node, lang *gotreesitter.Language, src []byte, hasDefault bool, out map[string]struct{}) {
@@ -1281,15 +1322,19 @@ func collectJSTSModuleImportsAndReexports(
 			Snippet:             snippet,
 		})
 	}
-	emitReexportCall := func(calleeName, calleeQual string, line int, snippet string) {
+	emitReexportCall := func(callerName, callerQual, callerKind, calleeName, calleeQual string, line int, snippet string) {
 		if len(*edges) >= maxEdgesPerFile || calleeName == "" {
 			return
 		}
+		cStart := 1
+		if callerKind != "file" {
+			cStart = line
+		}
 		*edges = append(*edges, Edge{
-			CallerName:          fileBase,
-			CallerQualifiedName: filePath,
-			CallerKind:          "file",
-			CallerStartLine:     1,
+			CallerName:          callerName,
+			CallerQualifiedName: callerQual,
+			CallerKind:          callerKind,
+			CallerStartLine:     cStart,
 			CallerEndLine:       line,
 			CalleeName:          calleeName,
 			CalleeQualifiedName: calleeQual,
@@ -1364,11 +1409,24 @@ func collectJSTSModuleImportsAndReexports(
 					if orig == "" || orig == "default" {
 						continue
 					}
+					exportedAlias := orig
+					if aliasNode := spec.ChildByFieldName("alias", lang); aliasNode != nil {
+						if a := strings.TrimSpace(aliasNode.Text(src)); a != "" {
+							exportedAlias = a
+						}
+					}
 					qual := orig
 					if resolvedMod != "" {
 						qual = resolvedMod + "." + orig
 					}
-					emitReexportCall(orig, qual, line, snippet)
+					if exportedAlias != orig {
+						// Use a non-file caller kind (`reexport`) with the exported alias name
+						// so multi-hop review_context / native reach continues from the barrel
+						// alias to downstream consumers importing `exportedAlias`.
+						emitReexportCall(exportedAlias, exportedAlias, "reexport", orig, qual, line, snippet)
+					} else {
+						emitReexportCall(fileBase, filePath, "file", orig, qual, line, snippet)
+					}
 				}
 			}
 
@@ -1534,7 +1592,49 @@ func jstsBindRequireDecl(
 	return bound
 }
 
-func jstsBindLocalRequiresInBlock(
+func jstsMaskFunctionParamAliases(
+	fnNode *gotreesitter.Node,
+	lang *gotreesitter.Language,
+	src []byte,
+	parentAliases map[string]jstsImportAlias,
+) map[string]jstsImportAlias {
+	if len(parentAliases) == 0 {
+		return nil
+	}
+	var shadowed []string
+	collectPat := func(pat *gotreesitter.Node) {
+		jstsCollectBoundIdentNames(pat, lang, src, &shadowed)
+	}
+	if params := fnNode.ChildByFieldName("parameters", lang); params != nil {
+		collectPat(params)
+	}
+	if param := fnNode.ChildByFieldName("parameter", lang); param != nil {
+		collectPat(param)
+	}
+	if len(shadowed) == 0 {
+		return nil
+	}
+	hasOverlap := false
+	for _, nm := range shadowed {
+		if _, ok := parentAliases[nm]; ok {
+			hasOverlap = true
+			break
+		}
+	}
+	if !hasOverlap {
+		return nil
+	}
+	child := make(map[string]jstsImportAlias, len(parentAliases))
+	for k, v := range parentAliases {
+		child[k] = v
+	}
+	for _, nm := range shadowed {
+		delete(child, nm)
+	}
+	return child
+}
+
+func jstsScopeBlockAliases(
 	block *gotreesitter.Node,
 	lang *gotreesitter.Language,
 	src []byte,
@@ -1542,39 +1642,87 @@ func jstsBindLocalRequiresInBlock(
 	parentAliases map[string]jstsImportAlias,
 ) map[string]jstsImportAlias {
 	var local map[string]jstsImportAlias
-	for i := 0; i < block.ChildCount(); i++ {
-		ch := block.Child(i)
-		if ch == nil || !ch.IsNamed() {
-			continue
-		}
-		ct := ch.Type(lang)
-		if ct != "lexical_declaration" && ct != "variable_declaration" {
-			continue
-		}
-		// Quick check if any declarator is a require() call before cloning.
-		hasReq := false
-		for j := 0; j < ch.ChildCount(); j++ {
-			decl := ch.Child(j)
-			if decl != nil && decl.Type(lang) == "variable_declarator" && isJSTSRequireCall(decl.ChildByFieldName("value", lang), lang, src) {
-				hasReq = true
-				break
-			}
-		}
-		if !hasReq {
-			continue
-		}
+	ensureCloned := func() {
 		if local == nil {
 			local = make(map[string]jstsImportAlias, len(parentAliases)+4)
 			for k, v := range parentAliases {
 				local[k] = v
 			}
 		}
-		jstsBindRequireDecl(ch, lang, src, filePath, local)
+	}
+	for i := 0; i < block.ChildCount(); i++ {
+		ch := block.Child(i)
+		if ch == nil || !ch.IsNamed() {
+			continue
+		}
+		switch ch.Type(lang) {
+		case "lexical_declaration", "variable_declaration":
+			for j := 0; j < ch.ChildCount(); j++ {
+				decl := ch.Child(j)
+				if decl == nil || decl.Type(lang) != "variable_declarator" {
+					continue
+				}
+				if isJSTSRequireCall(decl.ChildByFieldName("value", lang), lang, src) {
+					ensureCloned()
+					jstsBindRequireDecl(ch, lang, src, filePath, local)
+					continue
+				}
+				if nameNode := decl.ChildByFieldName("name", lang); nameNode != nil && len(parentAliases) > 0 {
+					var names []string
+					jstsCollectBoundIdentNames(nameNode, lang, src, &names)
+					for _, nm := range names {
+						if _, ok := parentAliases[nm]; ok {
+							ensureCloned()
+							delete(local, nm)
+						}
+					}
+				}
+			}
+		case "function_declaration", "generator_function_declaration", "class_declaration", "abstract_class_declaration":
+			if nameNode := ch.ChildByFieldName("name", lang); nameNode != nil && len(parentAliases) > 0 {
+				nm := strings.TrimSpace(nameNode.Text(src))
+				if _, ok := parentAliases[nm]; ok {
+					ensureCloned()
+					delete(local, nm)
+				}
+			}
+		}
 	}
 	if local != nil {
 		return local
 	}
 	return parentAliases
+}
+
+func jstsCollectBoundIdentNames(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, out *[]string) {
+	if n == nil {
+		return
+	}
+	switch n.Type(lang) {
+	case "identifier", "shorthand_property_identifier_pattern":
+		if nm := strings.TrimSpace(n.Text(src)); nm != "" {
+			*out = append(*out, nm)
+		}
+	case "required_parameter", "optional_parameter":
+		if pat := n.ChildByFieldName("pattern", lang); pat != nil {
+			jstsCollectBoundIdentNames(pat, lang, src, out)
+		}
+	case "assignment_pattern":
+		if left := n.ChildByFieldName("left", lang); left != nil {
+			jstsCollectBoundIdentNames(left, lang, src, out)
+		}
+	case "pair_pattern":
+		if val := n.ChildByFieldName("value", lang); val != nil {
+			jstsCollectBoundIdentNames(val, lang, src, out)
+		}
+	case "formal_parameters", "rest_pattern", "rest_parameter", "object_pattern", "array_pattern":
+		for i := 0; i < n.ChildCount(); i++ {
+			ch := n.Child(i)
+			if ch != nil && ch.IsNamed() {
+				jstsCollectBoundIdentNames(ch, lang, src, out)
+			}
+		}
+	}
 }
 
 func jstsIsJSXComponentIdent(name string, definedNames map[string]string, aliases map[string]jstsImportAlias) bool {

@@ -358,3 +358,74 @@ export function renderBadge() {
 		t.Fatalf("expected Vue <script lang=tsx> JSX edge renderBadge -> Badge; edges=%+v", vueEdges)
 	}
 }
+
+func TestExtractWithEdges_JSTSShadowingDynamicImportArgsAndPostExportConst(t *testing.T) {
+	src := []byte(`import { run as exec } from "./jobs";
+
+const timeoutMs = 500;
+const defaultRetries = 3;
+
+export { timeoutMs };
+export default defaultRetries;
+
+export function invokeParam(exec: () => void) {
+  return exec();
+}
+
+export function invokeLocal() {
+  const exec = () => 1;
+  return exec();
+}
+
+export function invokeImported() {
+  return exec();
+}
+
+export async function loadDynamic() {
+  const a = await import(chooseModule());
+  const b = require(resolvePath());
+  return [a, b];
+}
+`)
+	syms, edges, err := ExtractWithEdges("typescript", "src/shadow.ts", src)
+	if err != nil {
+		t.Fatalf("ExtractWithEdges: %v", err)
+	}
+	byName := make(map[string]Symbol, len(syms))
+	for _, s := range syms {
+		byName[s.Name] = s
+	}
+	if c, ok := byName["timeoutMs"]; !ok || c.Kind != "const" || !c.IsExported {
+		t.Fatalf("expected post-exported const timeoutMs indexed with IsExported=true, got %+v", c)
+	}
+	if c, ok := byName["defaultRetries"]; !ok || c.Kind != "const" || !c.IsExported {
+		t.Fatalf("expected default-exported const defaultRetries indexed with IsExported=true, got %+v", c)
+	}
+
+	hasCall := func(caller, callee, qual string) bool {
+		for _, e := range edges {
+			if e.Kind == "calls" && e.CallerQualifiedName == caller && e.CalleeName == callee && (qual == "" || e.CalleeQualifiedName == qual) {
+				return true
+			}
+		}
+		return false
+	}
+	if hasCall("invokeParam", "run", "") {
+		t.Fatalf("parameter exec must shadow imported alias run; edges=%+v", edges)
+	}
+	if !hasCall("invokeParam", "exec", "exec") {
+		t.Fatalf("expected invokeParam -> exec; edges=%+v", edges)
+	}
+	if hasCall("invokeLocal", "run", "") {
+		t.Fatalf("local const exec must shadow imported alias run; edges=%+v", edges)
+	}
+	if !hasCall("invokeImported", "run", "src/jobs.run") {
+		t.Fatalf("expected unshadowed invokeImported -> src/jobs.run; edges=%+v", edges)
+	}
+	if !hasCall("loadDynamic", "chooseModule", "chooseModule") {
+		t.Fatalf("expected import(chooseModule()) to preserve chooseModule call; edges=%+v", edges)
+	}
+	if !hasCall("loadDynamic", "resolvePath", "resolvePath") {
+		t.Fatalf("expected require(resolvePath()) to preserve resolvePath call; edges=%+v", edges)
+	}
+}

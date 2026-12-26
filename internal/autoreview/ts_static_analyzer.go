@@ -69,8 +69,9 @@ func (a *TSStaticAnalyzer) baseEnv() []string {
 	return os.Environ()
 }
 
-func validateOxlintArgs(args []string) error {
-	for _, arg := range args {
+func validateOxlintArgs(args []string, trustedConfigPath string) error {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		low := strings.ToLower(strings.TrimSpace(arg))
 		if low == "--" {
 			break
@@ -78,11 +79,42 @@ func validateOxlintArgs(args []string) error {
 		if low == "--fix" || strings.HasPrefix(low, "--fix-") || strings.HasPrefix(low, "--fix=") {
 			return fmt.Errorf("autoreview: disallowed mutating oxlint flag %q (read-only lint only)", arg)
 		}
-		if low == "-c" || low == "--config" || strings.HasPrefix(low, "--config=") || strings.HasPrefix(low, "--import-plugin") {
-			return fmt.Errorf("autoreview: disallowed untrusted oxlint config flag %q", arg)
+		if low == "--import-plugin" {
+			return fmt.Errorf("autoreview: disallowed oxlint flag %q", arg)
+		}
+		if low == "-c" || low == "--config" {
+			if trustedConfigPath == "" || i+1 >= len(args) || args[i+1] != trustedConfigPath {
+				return fmt.Errorf("autoreview: disallowed untrusted oxlint config flag %q", arg)
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(low, "--config=") {
+			val := strings.TrimSpace(arg[len("--config="):])
+			if trustedConfigPath == "" || val != trustedConfigPath {
+				return fmt.Errorf("autoreview: disallowed untrusted oxlint config flag %q", arg)
+			}
 		}
 	}
 	return nil
+}
+
+func writeTrustedOxlintConfig() (string, func(), error) {
+	f, err := os.CreateTemp("", "treedb-oxlint-config-*.json")
+	if err != nil {
+		return "", nil, err
+	}
+	path := f.Name()
+	if _, err := f.WriteString("{}\n"); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", nil, err
+	}
+	return path, func() { _ = os.Remove(path) }, nil
 }
 
 func skippedTSResult(start time.Time, lang, reason string) StaticAnalyzeResult {
@@ -162,8 +194,14 @@ func (a *TSStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeReq
 		return skippedTSResult(start, effLang, fmt.Sprintf("no changed %s files exist at head_sha", effLang)), nil
 	}
 
+	trustedCfgPath, cleanupCfg, cfgErr := writeTrustedOxlintConfig()
+	if cfgErr != nil {
+		return skippedTSResult(start, effLang, fmt.Sprintf("prepare trusted oxlint config failed: %v", cfgErr)), nil
+	}
+	defer cleanupCfg()
+
 	env := BuildSubprocessEnv("", a.baseEnv(), tsToolAllowedEnvKeys)
-	headDiags, headErr := runOxlintJSON(runCtx, oxlintBin, env, headDir, headFiles)
+	headDiags, headErr := runOxlintJSON(runCtx, oxlintBin, trustedCfgPath, env, headDir, headFiles)
 	if headErr != nil {
 		return skippedTSResult(start, effLang, fmt.Sprintf("oxlint (head): %v", headErr)), nil
 	}
@@ -211,7 +249,7 @@ func (a *TSStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeReq
 
 		baseFiles := filterExistingWorktreeFiles(baseDir, baseCandidates)
 		if len(baseFiles) > 0 {
-			baseDiags, rErr := runOxlintJSON(runCtx, oxlintBin, env, baseDir, baseFiles)
+			baseDiags, rErr := runOxlintJSON(runCtx, oxlintBin, trustedCfgPath, env, baseDir, baseFiles)
 			if rErr != nil {
 				return skippedTSResult(start, effLang, fmt.Sprintf("oxlint (base): %v", rErr)), nil
 			}
@@ -318,13 +356,14 @@ func collectGitRenameMapStrict(ctx context.Context, repoDir, baseSHA, headSHA st
 	return res, nil
 }
 
-func runOxlintJSON(ctx context.Context, oxlintBin string, env []string, worktreeRoot string, relFiles []string) ([]StaticDiagnostic, error) {
-	// Always pass --no-config so untrusted PR .oxlintrc.json / oxlint.config.js /
-	// jsPlugins are never discovered or executed.
-	args := make([]string, 0, len(relFiles)+5)
-	args = append(args, "--no-config", "--format", "json", "--")
+func runOxlintJSON(ctx context.Context, oxlintBin, trustedConfigPath string, env []string, worktreeRoot string, relFiles []string) ([]StaticDiagnostic, error) {
+	// Always pass an explicit trusted empty JSON config outside the worktree plus
+	// --disable-nested-config so PR-controlled .oxlintrc.json, oxlint.config.*,
+	// jsPlugins, and nested subdirectory configs are never discovered or executed.
+	args := make([]string, 0, len(relFiles)+7)
+	args = append(args, "--config", trustedConfigPath, "--disable-nested-config", "--format", "json", "--")
 	args = append(args, relFiles...)
-	if err := validateOxlintArgs(args); err != nil {
+	if err := validateOxlintArgs(args, trustedConfigPath); err != nil {
 		return nil, err
 	}
 

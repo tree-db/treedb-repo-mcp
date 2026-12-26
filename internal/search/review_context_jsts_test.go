@@ -44,7 +44,13 @@ export function AuthBanner() {
   return null;
 }
 `)
-	writeFile("src/index.ts", `export { BaseGuard, AuthBanner } from "./core/auth";
+	writeFile("src/index.ts", `export { BaseGuard as PublicGuard, AuthBanner } from "./core/auth";
+`)
+	writeFile("src/app/BarrelConsumer.ts", `import { PublicGuard } from "../index";
+
+export function checkViaBarrel(token: string): boolean {
+  return new PublicGuard().verify(token);
+}
 `)
 	writeFile("src/app/AdminGuard.ts", `import { BaseGuard as CoreGuard } from "../core/auth";
 
@@ -132,12 +138,13 @@ export function AuthBanner(props?: { title?: string }) {
 		t.Fatalf("expected BaseGuard HeadSig to include @Injectable(), got %+v", res.ChangedSymbols)
 	}
 
-	// 2. Impact must find untouched callers across barrel (src/index.ts), subclass (AdminGuard.ts), and TSX (LoginPage.tsx).
+	// 2. Impact must find untouched callers across barrel (src/index.ts), 2-hop
+	//    renamed-barrel consumer (BarrelConsumer.ts), subclass (AdminGuard.ts), and TSX (LoginPage.tsx).
 	callerPaths := make(map[string]bool)
 	for _, c := range res.Impact.UntouchedCallers {
 		callerPaths[c.Path] = true
 	}
-	for _, want := range []string{"src/index.ts", "src/app/AdminGuard.ts", "src/ui/LoginPage.tsx"} {
+	for _, want := range []string{"src/index.ts", "src/app/BarrelConsumer.ts", "src/app/AdminGuard.ts", "src/ui/LoginPage.tsx"} {
 		if !callerPaths[want] {
 			t.Errorf("missing untouched TS/TSX caller %q; got callers=%+v", want, res.Impact.UntouchedCallers)
 		}

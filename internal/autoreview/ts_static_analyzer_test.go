@@ -14,11 +14,11 @@ import (
 )
 
 func TestTSStaticAnalyzer_NetNewOxlintDiagnosticsAndReadOnlyGuards(t *testing.T) {
-	if err := validateOxlintArgs([]string{"--no-config", "--format", "json", "--", "src/app.ts"}); err != nil {
+	if err := validateOxlintArgs([]string{"--config", "/tmp/trusted.json", "--disable-nested-config", "--format", "json", "--", "src/app.ts"}, "/tmp/trusted.json"); err != nil {
 		t.Fatalf("expected read-only oxlint args allowed, got %v", err)
 	}
 	for _, bad := range [][]string{{"--fix", "a.ts"}, {"--fix-suggestions", "a.ts"}, {"--fix-dangerously", "a.ts"}, {"--config", "bad.json", "a.ts"}, {"-c", "bad.json", "a.ts"}} {
-		if err := validateOxlintArgs(bad); err == nil {
+		if err := validateOxlintArgs(bad, "/tmp/trusted.json"); err == nil {
 			t.Fatalf("expected mutating/untrusted-config args %v to be rejected", bad)
 		}
 	}
@@ -131,8 +131,8 @@ fi
 		t.Fatalf("read args log: %v", err)
 	}
 	argsStr := string(argsBytes)
-	if !strings.Contains(argsStr, "--no-config") {
-		t.Fatalf("oxlint must pass --no-config to block untrusted PR configs/plugins, got %q", argsStr)
+	if !strings.Contains(argsStr, "--disable-nested-config") || !strings.Contains(argsStr, "--config ") {
+		t.Fatalf("oxlint must pass trusted --config and --disable-nested-config, got %q", argsStr)
 	}
 	if strings.Contains(argsStr, "--fix") {
 		t.Fatalf("oxlint must never receive --fix, got %q", argsStr)
