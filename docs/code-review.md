@@ -1,6 +1,6 @@
 # Automated PR Code Review (`review_context` & `[auto_review]`)
 
-`treedb-repo-mcp` includes a self-hosted, model-agnostic PR code-review engine that runs locally in your IDE (`--profile=review`) or autonomously across a GitHub organization (`[auto_review]`). It combines a commit-exact, sub-second structural context-assembly workflow (`review_context` plus a batched `get_file_context` caller-source fetch when caller spans are present: `52.0–253.1 ms` p50 across `treedb-repo-mcp`, `grafana/grafana`, and `sentry`) with a multi-pass review pipeline, an adversarial false-positive defender, and `[STALE CODE]`-checked invariant memory.
+`treedb-repo-mcp` includes a self-hosted, model-agnostic PR code-review engine that runs locally in your IDE (`--profile=review`) or autonomously across a GitHub organization (`[auto_review]`). It combines a commit-exact, sub-second structural context-assembly workflow (`review_context` plus a batched `get_file_context` caller-source fetch when caller spans are present: `52.0–253.1 ms` p50 across `treedb-repo-mcp`, `grafana/grafana`, and `sentry`) with single-pass `pi` follow-up rounds, an optional 2-pass review pipeline, and `[STALE CODE]`-checked invariant memory.
 
 For measured benchmarks, billed-USD prefix-cache forensics, and honest negative results across iterations, see **[`benchmarks/code-review/RESULTS.md`](../benchmarks/code-review/RESULTS.md)**. For the website overview, see **[`treedb.ai/code-review`](https://treedb.ai/code-review)**.
 
@@ -44,14 +44,10 @@ GitHub PR (Webhook / Org Discovery) or IDE MCP Client (--profile=review)
                          │
                          ▼
 ┌──────────────────────────────────────────────────────────────────────┐
-│ 3. Review Pipeline  (single-pass or Gen-2 3-pass multipass)          │
+│ 3. Review Pipeline  (single-pass or Gen-2 2-pass multipass)          │
 │  • Turn-0 <treedb-review-dossier> pre-gather (pi harness, #724)      │
 │  • Pass 1 — Decompose: 3–6 Change Layers + PR Claim Ledger (#543)    │
 │  • Pass 2 — Audit: Failure-mode & conceptual test audit (Schema v2)  │
-│  • Pass 3 — Adversarial Static Defender (#544):                      │
-│      Attempts to disprove every candidate at head_sha (citation,     │
-│      caller guards, test coverage, CI redundancy); suppresses FPs    │
-│      and retains disproved guard patterns in agent_memories          │
 └──────────────────────────────────────────────────────────────────────┘
                          │
                          ▼
@@ -85,17 +81,12 @@ Use `--profile=review` (or HTTP `?profile=review` / `X-TreeDB-Profile: review`) 
 
 ---
 
-## Gen-2 Multi-Pass Pipeline & Adversarial Defender (`internal/autoreview/`)
+## Gen-2 Multi-Pass Pipeline (`internal/autoreview/`)
 
-Set `pipeline_mode = "multipass"` under `[auto_review]` (default `"single"`) to enable the 3-pass architectural and conceptual-testing pipeline (`#542`–`#544`, `#551`) with per-pass `(runner, model, effort)` routing so faster/cheaper models can decompose while stronger models audit or defend:
+Set `pipeline_mode = "multipass"` under `[auto_review]` (default `"single"`) to enable the 2-pass architectural and conceptual-testing pipeline (`#542`–`#543`, `#551`) with per-pass `(runner, model, effort)` routing so faster/cheaper models can decompose while stronger models audit:
 
 - **Pass 1 — Decompose & Claim Ledger (`pipeline.go`):** Groups the PR into 3–6 semantic Change Layers and extracts verifiable claims from the PR title/body against `<untrusted_pr_content>` boundaries.
 - **Pass 2 — Failure-Mode & Conceptual Test Audit (`pipeline.go`, `schema_v2.go`):** Audits cross-file invariants, state-machine/concurrency/failure-containment defects, and PR test gaps. Emits Schema v2 findings with multi-file evidence chains, `epistemic` grounding, `blast_radius`, and explicit missing-test classifications (`MISSING_TEST_PREDICTED_FAIL`, `MISSING_BOUNDARY_TEST`).
-- **Pass 3 — Adversarial Static Defender (`defender.go`):** Skips automatically at zero cost when Pass 2 emits 0 findings. Otherwise, inspects every candidate finding against `code_graph`, `get_file_context`, `find_symbol`, and cached `ci_gates` at `head_sha` (zero test execution) to check whether:
-  1. An upstream caller or guard already prevents the defect,
-  2. Existing PR tests already cover the exact scenario, or
-  3. A PR-gated CI workflow already catches it.
-  Verdicts either uphold (`UPHOLD_VERIFIED_STATIC` or `UPHOLD_INFERRED`) or disprove (`DISPROVED`) candidates; disproved false-positive patterns can be retained as code-linked guard memories (`retain_defender_guards = true`) so future PRs avoid repeating the same noise.
 - **Architecture Diff & Agent Remediation Packets (`mermaid_diff.go`, `remediation_packet.go`):** Optionally attaches a collapsible Before/After Mermaid package-boundary diff to the PR summary and dispatches a structured remediation packet to active coding agents via `agent_message`.
 
 ---
@@ -170,7 +161,6 @@ org_discovery = true
 
 # Optional Gen-2 multi-pass pipeline & Go static analyzers:
 # pipeline_mode = "multipass"
-# retain_defender_guards = true
 # static_analysis_enabled = true
 ```
 

@@ -146,9 +146,6 @@ func TestMultiPassRunner_Pass1AndPass2Flow(t *testing.T) {
 		Pass1Effort:  "medium",
 		// Pass 2 intentionally falls back to top-level Runner/RunnerModel with custom effort.
 		Pass2Effort: "xhigh",
-		Pass3Runner: config.AutoReviewRunnerGemini,
-		Pass3Model:  "gemini-3-pro",
-		Pass3Effort: "high",
 	}
 
 	mp := &MultiPassRunner{
@@ -333,41 +330,6 @@ func TestMultiPassRunner_Pass1AndPass2Flow(t *testing.T) {
 	if out.Runner != "codex-alpha" || out.Model != "gpt-6.3-astra" {
 		t.Fatalf("unexpected effective runner/model: %q/%q", out.Runner, out.Model)
 	}
-
-	// Verify optional Pass 3 Defender hook seam (#544) aggregates cleanly.
-	var gotPass3Cfg config.PassConfig
-	mp.Pass3 = Pass3DefenderFunc(func(_ context.Context, dreq Pass3DefendRequest) (Pass3DefendResult, error) {
-		gotPass3Cfg = dreq.PassConfig
-		// Pass 3 receives Pass 2's raw findings (before final boundary-test capping)
-		// so the Defender can suppress false positives before the <= 2 cap applies.
-		if len(dreq.Pass1.ChangeLayers) != 3 || len(dreq.Pass2.Findings) != 4 {
-			t.Fatalf("unexpected Pass3 inputs: layers=%d findings=%d", len(dreq.Pass1.ChangeLayers), len(dreq.Pass2.Findings))
-		}
-		rep := dreq.Pass2
-		rep.Summary = "defended summary"
-		rep.Findings = rep.Findings[:1]
-		return Pass3DefendResult{
-			Report:       rep,
-			InputTokens:  500,
-			OutputTokens: 150,
-			DurationMs:   200,
-			Runner:       dreq.PassConfig.Runner,
-			Model:        dreq.PassConfig.Model,
-		}, nil
-	})
-	rep3, out3, err := mp.ReviewV2(context.Background(), req)
-	if err != nil {
-		t.Fatalf("ReviewV2 with Pass3: %v", err)
-	}
-	if gotPass3Cfg != (config.PassConfig{Runner: "gemini", Model: "gemini-3-pro", Effort: "high"}) {
-		t.Fatalf("Pass3 config = %+v", gotPass3Cfg)
-	}
-	if rep3.Summary != "defended summary" || len(rep3.Findings) != 1 {
-		t.Fatalf("Pass3 report not propagated: %+v", rep3)
-	}
-	if out3.InputTokens != 4500 || out3.OutputTokens != 1450 || out3.DurationMs != 1400 {
-		t.Fatalf("Pass3 telemetry not aggregated: in=%d out=%d dur=%d", out3.InputTokens, out3.OutputTokens, out3.DurationMs)
-	}
 }
 
 func TestMultiPassRunner_ManagerDispatchAndSingleDefault(t *testing.T) {
@@ -441,19 +403,12 @@ func TestMultiPassRunner_ManagerDispatchAndSingleDefault(t *testing.T) {
 						InputTokens:  100,
 						OutputTokens: 50,
 					}, nil
-				case 2:
+				default:
 					return ReviewOutput{
 						RawOutput:    `{"schema_version":2,"summary":"mp ok","why_it_matters":"matters","claim_audit":[{"claim":"safe","status":"verified","evidence":[{"path":"no_such_file.go","start_line":5}]}],"findings":[{"path":"added.go","line":1,"severity":"high","category":"bug","finding_kind":"defect","title":"real","body":"body","evidence":[{"path":"added.go","start_line":1},{"path":"ghost.go","start_line":99}]}]}`,
 						DurationMs:   250,
 						InputTokens:  300,
 						OutputTokens: 120,
-					}, nil
-				default:
-					return ReviewOutput{
-						RawOutput:    `{"verdicts":[{"finding_index":0,"verdict":"UPHOLD_VERIFIED_STATIC","reason":"verified real"}]}`,
-						DurationMs:   50,
-						InputTokens:  60,
-						OutputTokens: 20,
 					}, nil
 				}
 			})
@@ -469,11 +424,11 @@ func TestMultiPassRunner_ManagerDispatchAndSingleDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunOnce multipass: %v", err)
 	}
-	if !reflect.DeepEqual(passes, []int{1, 2, 3}) {
-		t.Fatalf("multipass passes = %v, want [1 2 3]", passes)
+	if !reflect.DeepEqual(passes, []int{1, 2}) {
+		t.Fatalf("multipass passes = %v, want [1 2]", passes)
 	}
-	if rec.InputTokens != 460 || rec.OutputTokens != 190 || rec.DurationMs != 400 {
-		t.Fatalf("record telemetry = (%d,%d,%d), want (460,190,400)", rec.InputTokens, rec.OutputTokens, rec.DurationMs)
+	if rec.InputTokens != 400 || rec.OutputTokens != 170 || rec.DurationMs != 350 {
+		t.Fatalf("record telemetry = (%d,%d,%d), want (400,170,350)", rec.InputTokens, rec.OutputTokens, rec.DurationMs)
 	}
 	if len(mpPoster.reqs) != 1 || mpPoster.reqs[0].ReportV2 == nil {
 		t.Fatalf("expected ReportV2 attached to PostRequest")
@@ -501,7 +456,6 @@ func TestMultiPassRunner_NewPassCLIRunnerAndParsePass1(t *testing.T) {
 		Pass1Model:       "claude-sonnet-4-6",
 		Pass1Effort:      "low",
 		Pass2Effort:      "xhigh",
-		Pass3Runner:      config.AutoReviewRunnerCommand,
 	}
 
 	p1 := NewPassCLIRunner(base, 1, "", "http://127.0.0.1:7337/mcp", time.Minute, nil)
@@ -523,9 +477,11 @@ func TestMultiPassRunner_NewPassCLIRunnerAndParsePass1(t *testing.T) {
 		t.Fatalf("p2.Args = %v, want effort overridden to xhigh", p2.Args)
 	}
 
-	p3 := NewPassCLIRunner(base, 3, "", "http://127.0.0.1:7337/mcp", time.Minute, nil)
-	if p3.Runner != "command" || p3.Bin != "/usr/local/bin/npx" {
-		t.Fatalf("command pass should inherit RunnerBin: runner=%q bin=%q", p3.Runner, p3.Bin)
+	cmdBase := base
+	cmdBase.Pass2Runner = config.AutoReviewRunnerCommand
+	pCmd := NewPassCLIRunner(cmdBase, 2, "", "http://127.0.0.1:7337/mcp", time.Minute, nil)
+	if pCmd.Runner != "command" || pCmd.Bin != "/usr/local/bin/npx" {
+		t.Fatalf("command pass should inherit RunnerBin: runner=%q bin=%q", pCmd.Runner, pCmd.Bin)
 	}
 
 	// Verify fenced markdown Pass 1 parsing and invalid-input rejection.

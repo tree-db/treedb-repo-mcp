@@ -86,19 +86,9 @@ LAYERED_OUTPUT_SCHEMA_INSTRUCTIONS = """Return ONLY a single valid JSON object (
   "pass2": {
     "failure_modes_checked": ["failure_containment", "liveness", "crash_replay", "claim_mismatch", "test_audit"],
     "tokens": 0
-  },
-  "pass3": {
-    "draft_findings": 0,
-    "kept_findings": 0,
-    "disproved_findings": 0,
-    "false_positive_drafts": 0,
-    "false_positive_kept": 0,
-    "true_positive_drafts": 0,
-    "true_positive_kept": 0,
-    "defender_skipped": true
   }
 }
-The `pass1`, `pass2`, and `pass3` telemetry objects are optional structured records for layered qualification scoring; omit or set `tokens` to 0 if unknown. In `pass1`, populate `layers_total`/`layers_covered` and `claims_total`/`claims_covered` as integer counts matching the non-empty structured entries in `change_layers` and `claim_ledger` (use `0` when empty or unknown). When Pass 3 Defender evaluates draft findings, populate `false_positive_drafts`, `false_positive_kept`, `true_positive_drafts`, and `true_positive_kept` as integer counts (use `0` when skipped or no drafts exist). Set `"defender_skipped": true` ONLY when Pass 3 Defender was not executed because there were zero draft findings (`"draft_findings": 0`) — never because Defender ran and disproved drafts (set `"defender_skipped": false` in that case, even if `"findings": []`). If there are no genuine bugs or material defects in this PR, return `"findings": []` (do NOT invent nitpicks or speculative issues)."""
+The `pass1` and `pass2` telemetry objects are optional structured records for layered qualification scoring; omit or set `tokens` to 0 if unknown. In `pass1`, populate `layers_total`/`layers_covered` and `claims_total`/`claims_covered` as integer counts matching the non-empty structured entries in `change_layers` and `claim_ledger` (use `0` when empty or unknown). If there are no genuine bugs or material defects in this PR, return `"findings": []` (do NOT invent nitpicks or speculative issues)."""
 
 SKILL_REVIEW_LEGACY = """## TreeDB Code Review Playbook (Pre-Wave-3)
 You have a pre-indexed local `treedb` MCP server for this repository.
@@ -119,7 +109,7 @@ Always invoke the connected `treedb` MCP tools FIRST (`mcp__treedb__review_conte
 # Zero-test enforcement note: Claude layered trials restrict Bash via --allowedTools
 # (omitting test commands). For codex/codex-alpha and agy, this invariant is a prompt
 # instruction only because those CLI invocations do not configure a command allowlist.
-SKILL_REVIEW_LAYERED_CI_COMPLEMENT = """## TreeDB Layered CI-Complement Review Playbook (Pass 1 -> Pass 2 -> Pass 3)
+SKILL_REVIEW_LAYERED_CI_COMPLEMENT = """## TreeDB Layered CI-Complement Review Playbook (Pass 1 -> Pass 2)
 You have a pre-indexed local `treedb` MCP server running `--profile=review` for this repository.
 Zero Test Execution Invariant: **never run tests** (`go test`, `pytest`, etc.) and never block on CI — this review is fast, read-only, and runs simultaneously with CI.
 1. **Pass 1 — Decompose & Claim Ledger:** Start with `review_context(base_ref="<BASE_SHA>", ref="<HEAD_SHA>", depth=2, include_tests=true, include_memory=true)`. Organize the PR into 3-6 semantic Change Layers, summarize the before->after boundary, and extract concrete PR claims into a Claim Ledger.
@@ -129,7 +119,7 @@ Zero Test Execution Invariant: **never run tests** (`go test`, `pytest`, etc.) a
    - Crash/replay/idempotency consistency
    - Claim-vs-code mismatches
    - Conceptual test audit of changed tests (happy-path-only, weak assertions, mocked failure paths): emit category `MISSING_TEST_PREDICTED_FAIL` when a concrete bug lacks regression coverage.
-3. **Pass 3 — Adversarial Static Defender:** Before emitting any finding, verify reachability at `<HEAD_SHA>` (upstream locks/guards, untouched covering tests, CI-gate redundancy). Skip Defender work on clean PRs (`"findings": []`)."""
+   Verify reachability at `<HEAD_SHA>` before emitting any finding; return `"findings": []` on clean PRs."""
 
 GO_VET_COMPLEMENT_NOTE = """
 ## Opt-In Read-Only Static Diagnostics (`arm7_with_go_vet`)
@@ -1675,7 +1665,7 @@ def run_single_trial(
         if "cost_usage_known" in res:
             trial["cost_usage_known"] = bool(res["cost_usage_known"])
         if arm in LAYERED_ARMS:
-            for pkey in ("pass1", "pass2", "pass3"):
+            for pkey in ("pass1", "pass2"):
                 raw_p = parsed.get(pkey)
                 if isinstance(raw_p, dict):
                     p_copy = dict(raw_p)
