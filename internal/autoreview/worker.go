@@ -246,8 +246,15 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		}); rErr != nil {
 			return nil, fmt.Errorf("autoreview: register default ts/js static analyzer: %w", rErr)
 		}
-		// Note: RustStaticAnalyzer invokes cargo/rustc (which can compile build.rs,
-		// proc-macros, or include_str!), so it is intentionally opt-in via explicit
+		if rErr := reg.Register(&JavaStaticAnalyzer{
+			Timeout: saTimeout,
+			Logf:    cfg.Logf,
+		}); rErr != nil {
+			return nil, fmt.Errorf("autoreview: register default java static analyzer: %w", rErr)
+		}
+		// Note: RustStaticAnalyzer (cargo/rustc), CCppStaticAnalyzer (cppcheck #include
+		// reads), and CSharpStaticAnalyzer (dotnet/MSBuild) can read host files or
+		// execute build scripts/tasks, so they are intentionally opt-in via explicit
 		// ManagerConfig.StaticAnalyzers registration inside a sandboxed runner.
 		staticAnalyzers = reg
 	}
