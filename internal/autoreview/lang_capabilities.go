@@ -136,6 +136,8 @@ func normalizeLanguage(lang string) string {
 		return "swift"
 	case "kotlin", "kt", "kts":
 		return "kotlin"
+	case "scala", "sc":
+		return "scala"
 	case "shell", "sh", "bash", "zsh", "fish":
 		return "shell"
 	case "c#", "cs", "csharp":
@@ -256,7 +258,8 @@ func LookupLanguageCapability(lang string) LanguageCapability {
 			DisplayName:        display,
 			ActiveCapabilities: slices.Clone(tier1FullActive),
 		}
-	case "c", "cpp", "rust", "typescript", "javascript", "python", "java":
+	case "c", "cpp", "rust", "typescript", "javascript", "python", "java",
+		"csharp", "kotlin", "swift", "ruby", "php", "scala":
 		return LanguageCapability{
 			Language:                norm,
 			Tier:                    LanguageTier0AST,

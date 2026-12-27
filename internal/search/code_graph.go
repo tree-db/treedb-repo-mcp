@@ -410,14 +410,13 @@ func isTestSourcePath(p string) bool {
 	return store.IsTestSourcePath(p)
 }
 
+func hasSymQual(sym string) bool {
+	_, _, ok := store.SplitQualifiedSymbolName(sym)
+	return ok
+}
+
 func bareSymbolName(sym string) string {
-	sym = strings.TrimSpace(sym)
-	for _, sep := range []string{"::", "."} {
-		if idx := strings.LastIndex(sym, sep); idx >= 0 && idx+len(sep) < len(sym) {
-			return sym[idx+len(sep):]
-		}
-	}
-	return sym
+	return store.BareSymbolName(sym)
 }
 
 func forEachEdgeDocWithView(ctx context.Context, col *collections.Collection, view *collections.CollectionReadView, ids [][]byte, fn func(storedEdgeDoc)) error {
@@ -1075,7 +1074,7 @@ func (e *Engine) codeGraphWithOverlay(
 							continue
 						}
 						seenCalleePair[pk] = struct{}{}
-						if !strings.ContainsAny(c.CalleeQualifiedName, ".:") && isTrivialLanguageBuiltin(c.Lang, c.CalleeName) {
+						if !hasSymQual(c.CalleeQualifiedName) && isTrivialLanguageBuiltin(c.Lang, c.CalleeName) {
 							if len(builtinCallees) < 48 {
 								builtinCallees = append(builtinCallees, c)
 							}
@@ -1409,7 +1408,7 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 	}
 	bare := bareSymbolName(sym)
 	lowerBare := strings.ToLower(bare)
-	isQualified := strings.ContainsAny(sym, ".:")
+	isQualified := hasSymQual(sym)
 
 	var memoKey callerMemoKey
 	useMemo := eqc != nil && maxResults <= 0
@@ -1443,6 +1442,9 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 			// Retains exact qualified matches (e.g. Store.Close) and bare-name calls
 			// (e.g. obj.Close() where receiver type wasn't statically known).
 			if !strings.EqualFold(d.CalleeName, bare) && !strings.EqualFold(d.CalleeQualifiedName, sym) {
+				continue
+			}
+			if isQualified && hasSymQual(d.CalleeQualifiedName) && !qualReceiversCompatible(sym, d.CalleeQualifiedName) {
 				continue
 			}
 			if eqc != nil && eqc.callerPathPrefix != "" && !strings.HasPrefix(d.Path, eqc.callerPathPrefix) {
@@ -1500,6 +1502,9 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 				return false
 			}
 			if !strings.EqualFold(ed.CalleeName, bare) && !strings.EqualFold(ed.CalleeQualifiedName, sym) {
+				return true
+			}
+			if isQualified && hasSymQual(ed.CalleeQualifiedName) && !qualReceiversCompatible(sym, ed.CalleeQualifiedName) {
 				return true
 			}
 			if eqc.callerPathPrefix != "" && !strings.HasPrefix(ed.Path, eqc.callerPathPrefix) {
@@ -1648,7 +1653,7 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, eqc *edgeQueryCtx) ([]CodeGraphEdgeHit, error) {
 	bare := bareSymbolName(sym)
 	lowerBare := strings.ToLower(bare)
-	isQualified := strings.ContainsAny(sym, ".:")
+	isQualified := hasSymQual(sym)
 
 	type dedupKey struct {
 		calleeQual string
@@ -1844,7 +1849,7 @@ func (e *Engine) attachCalleeDefs(ctx context.Context, callees []CodeGraphEdgeHi
 			}
 			continue
 		}
-		calleeHasQual := strings.ContainsAny(callees[i].CalleeQualifiedName, ".:")
+		calleeHasQual := hasSymQual(callees[i].CalleeQualifiedName)
 		var res SymbolResponse
 		var err error
 		if calleeHasQual {
@@ -1870,7 +1875,7 @@ func (e *Engine) attachCalleeDefs(ctx context.Context, callees []CodeGraphEdgeHi
 				if !strings.EqualFold(h.Name, callees[i].CalleeName) {
 					continue
 				}
-				candHasQual := strings.Contains(h.QualifiedName, ".") || strings.Contains(h.QualifiedName, "::")
+				_, _, candHasQual := store.SplitQualifiedSymbolName(h.QualifiedName)
 				if calleeHasQual && candHasQual && !qualReceiversCompatible(callees[i].CalleeQualifiedName, h.QualifiedName) {
 					continue
 				}
@@ -2169,13 +2174,7 @@ func (e *Engine) computeBlastRadiusBFS(
 }
 
 func splitSymQualifier(sym string) (qual, bare string, hasQual bool) {
-	sym = strings.TrimSpace(sym)
-	for _, sep := range []string{"::", "."} {
-		if idx := strings.LastIndex(sym, sep); idx >= 0 && idx+len(sep) < len(sym) {
-			return sym[:idx], sym[idx+len(sep):], true
-		}
-	}
-	return "", sym, false
+	return store.SplitQualifiedSymbolName(sym)
 }
 
 func isDistinctTypeQualifier(q string) bool {
@@ -2186,7 +2185,7 @@ func isDistinctTypeQualifier(q string) bool {
 	if q == "" {
 		return false
 	}
-	if strings.Contains(q, "::") {
+	if strings.Contains(q, "::") || strings.Contains(q, "\\") {
 		return true
 	}
 	last := q
@@ -2213,8 +2212,8 @@ func qualReceiversCompatible(a, b string) bool {
 	if strings.EqualFold(na, nb) {
 		return true
 	}
-	if (isDistinctTypeQualifier(na) || strings.Contains(a, "::")) &&
-		(isDistinctTypeQualifier(nb) || strings.Contains(b, "::")) {
+	if (isDistinctTypeQualifier(na) || strings.Contains(a, "::") || strings.Contains(a, "\\")) &&
+		(isDistinctTypeQualifier(nb) || strings.Contains(b, "::") || strings.Contains(b, "\\")) {
 		return false
 	}
 	return true
@@ -2244,7 +2243,7 @@ func (e *Engine) computeCallPath(
 	fromBare := bareSymbolName(fromSym)
 	fromLower := strings.ToLower(fromSym)
 	fromBareLower := strings.ToLower(fromBare)
-	fromIsQualified := strings.ContainsAny(fromSym, ".:")
+	fromIsQualified := hasSymQual(fromSym)
 
 	targetBareLower := strings.ToLower(bareSymbolName(toSym))
 	targetLower := strings.ToLower(toSym)
@@ -2319,7 +2318,7 @@ func (e *Engine) computeCallPath(
 					return nil, false, err
 				}
 				usedBareFallback := false
-				if len(callees) == 0 && fwdDepth > 0 && strings.ContainsAny(cur.sym, ".:") {
+				if len(callees) == 0 && fwdDepth > 0 && hasSymQual(cur.sym) {
 					callees, err = e.lookupCallees(ctx, bareSymbolName(cur.sym), "", eqc)
 					if err != nil {
 						return nil, false, err

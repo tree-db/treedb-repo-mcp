@@ -694,7 +694,7 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 	if err := fetchScalar("name", query, "exact", 100.0); err != nil {
 		return resp, err
 	}
-	if strings.Contains(query, ".") || strings.Contains(query, "::") {
+	if _, _, hasQual := store.SplitQualifiedSymbolName(query); hasQual {
 		if err := fetchScalar("qualified_name", query, "qualified", 105.0); err != nil {
 			return resp, err
 		}
@@ -958,14 +958,37 @@ func isTestPath(p string) bool {
 		strings.HasSuffix(origBase, "Test.java") ||
 		strings.HasSuffix(origBase, "Tests.java") ||
 		strings.HasSuffix(origBase, "TestCase.java") ||
+		(len(origBase) > len("Tests.cs") && strings.HasSuffix(origBase, "Tests.cs")) ||
+		(len(origBase) > len("Test.cs") && strings.HasSuffix(origBase, "Test.cs")) ||
+		(len(origBase) > len("Test.kt") && strings.HasSuffix(origBase, "Test.kt")) ||
+		(len(origBase) > len("Tests.kt") && strings.HasSuffix(origBase, "Tests.kt")) ||
+		(len(origBase) > len("Test.swift") && strings.HasSuffix(origBase, "Test.swift")) ||
+		(len(origBase) > len("Tests.swift") && strings.HasSuffix(origBase, "Tests.swift")) ||
+		strings.HasSuffix(base, "_spec.rb") ||
+		strings.HasSuffix(base, "_test.rb") ||
+		(len(origBase) > len("Test.php") && strings.HasSuffix(origBase, "Test.php")) ||
+		(len(origBase) > len("Test.scala") && strings.HasSuffix(origBase, "Test.scala")) ||
+		(len(origBase) > len("Tests.scala") && strings.HasSuffix(origBase, "Tests.scala")) ||
+		(len(origBase) > len("Spec.scala") && strings.HasSuffix(origBase, "Spec.scala")) ||
+		(len(origBase) > len("Suite.scala") && strings.HasSuffix(origBase, "Suite.scala")) ||
 		strings.Contains(base, ".test.") ||
 		strings.Contains(base, ".spec.") {
 		return true
 	}
+	isRuby := strings.HasSuffix(base, ".rb") || strings.HasSuffix(base, ".rake") || strings.HasSuffix(base, ".gemspec")
+	isKotlinOrJava := strings.HasSuffix(base, ".kt") || strings.HasSuffix(base, ".kts") || strings.HasSuffix(base, ".java")
 	for _, seg := range strings.Split(lower, "/") {
 		switch seg {
 		case "test", "tests", "testdata", "__tests__":
 			return true
+		case "spec":
+			if isRuby {
+				return true
+			}
+		case "androidtest", "commontest", "jvmtest", "iostest":
+			if isKotlinOrJava {
+				return true
+			}
 		}
 	}
 	return false

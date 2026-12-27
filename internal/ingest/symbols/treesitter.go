@@ -9,11 +9,17 @@ import (
 
 	"github.com/odvcencio/gotreesitter"
 	tsc "github.com/odvcencio/gotreesitter/grammars/c"
+	tscsharp "github.com/odvcencio/gotreesitter/grammars/c_sharp"
 	tscpp "github.com/odvcencio/gotreesitter/grammars/cpp"
 	tsjava "github.com/odvcencio/gotreesitter/grammars/java"
 	tsjs "github.com/odvcencio/gotreesitter/grammars/javascript"
+	tskotlin "github.com/odvcencio/gotreesitter/grammars/kotlin"
+	tsphp "github.com/odvcencio/gotreesitter/grammars/php"
 	tspython "github.com/odvcencio/gotreesitter/grammars/python"
+	tsruby "github.com/odvcencio/gotreesitter/grammars/ruby"
 	tsrust "github.com/odvcencio/gotreesitter/grammars/rust"
+	tsscala "github.com/odvcencio/gotreesitter/grammars/scala"
+	tsswift "github.com/odvcencio/gotreesitter/grammars/swift"
 	tstsx "github.com/odvcencio/gotreesitter/grammars/tsx"
 	tsts "github.com/odvcencio/gotreesitter/grammars/typescript"
 )
@@ -148,6 +154,12 @@ var tsPools = map[string]*tsGrammarPool{
 	"tsx":        {loader: tstsx.Language},
 	"javascript": {loader: tsjs.Language},
 	"java":       {loader: tsjava.Language},
+	"csharp":     {loader: tscsharp.Language},
+	"kotlin":     {loader: tskotlin.Language},
+	"swift":      {loader: tsswift.Language},
+	"ruby":       {loader: tsruby.Language},
+	"php":        {loader: tsphp.Language},
+	"scala":      {loader: tsscala.Language},
 }
 
 func extractTreeSitter(langName, _ string, src []byte) ([]Symbol, error) {
