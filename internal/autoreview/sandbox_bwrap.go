@@ -80,11 +80,13 @@ func buildBwrapCommand(
 	for _, sysDir := range []string{"/usr", "/lib", "/lib64", "/bin", "/sbin", "/snap"} {
 		addRO(sysDir)
 	}
-	// Minimal /etc files needed by Java/TLS/DNS/locale/glibc without exposing host secrets.
+	// Minimal /etc files needed by Java/TLS/DNS/locale/glibc without exposing host secrets
+	// (specifically NEVER bind /etc/ssl as a whole because it contains /etc/ssl/private).
 	for _, etcPath := range []string{
 		"/etc/alternatives",
 		"/etc/ca-certificates",
-		"/etc/ssl",
+		"/etc/ssl/certs",
+		"/etc/ssl/openssl.cnf",
 		"/etc/java-11-openjdk",
 		"/etc/java-8-openjdk",
 		"/etc/php",
@@ -97,17 +99,19 @@ func buildBwrapCommand(
 		addRO(etcPath)
 	}
 
-	// Bind the tool binary's tree read-only if it lives outside /usr (e.g., user-space tools dir).
+	// Bind only the tool binary, its immediate directory, and a sibling `opt/`
+	// directory (never the parent directory itself, which could be $HOME or
+	// $HOME/.cargo containing SSH keys or registry credentials).
 	if absBin, err := filepath.Abs(binPath); err == nil {
 		addRO(absBin)
 		binDir := filepath.Dir(absBin)
 		if !strings.HasPrefix(binDir, "/usr/") && binDir != "/usr" && binDir != "/bin" {
-			// Also expose sibling ../opt when installed under .../tools/bin -> .../tools/opt.
-			parent := filepath.Dir(binDir)
-			if filepath.Base(binDir) == "bin" && parent != "/" && parent != "/home" && parent != "/tmp" {
-				addRO(parent)
-			} else {
-				addRO(binDir)
+			addRO(binDir)
+			if filepath.Base(binDir) == "bin" {
+				optDir := filepath.Join(filepath.Dir(binDir), "opt")
+				if info, sErr := os.Stat(optDir); sErr == nil && info.IsDir() {
+					addRO(optDir)
+				}
 			}
 		}
 		if resolved, rErr := filepath.EvalSymlinks(absBin); rErr == nil && resolved != absBin {

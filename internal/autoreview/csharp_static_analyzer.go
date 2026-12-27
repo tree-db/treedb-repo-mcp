@@ -389,10 +389,33 @@ func runDotnetBuildDiagnostics(
 		"-p:UseArtifactsOutput=true",
 		"-p:ArtifactsPath=" + artifactsDir,
 	}
+	var roExtra []string
+	if sandbox.enabled() {
+		var nugetDir, homeDir string
+		for _, kv := range env {
+			switch {
+			case strings.HasPrefix(kv, "NUGET_PACKAGES="):
+				nugetDir = strings.TrimSpace(kv[len("NUGET_PACKAGES="):])
+			case strings.HasPrefix(kv, "HOME="):
+				homeDir = strings.TrimSpace(kv[len("HOME="):])
+			}
+		}
+		if nugetDir == "" {
+			if homeDir == "" {
+				homeDir, _ = os.UserHomeDir()
+			}
+			if homeDir != "" {
+				nugetDir = filepath.Join(homeDir, ".nuget", "packages")
+			}
+		}
+		if nugetDir != "" {
+			roExtra = append(roExtra, nugetDir)
+		}
+	}
 	if allowRestore {
 		restoreArgs := append([]string{"restore", projectRel, "--locked-mode", "--nologo", "--verbosity", "quiet"}, sharedProps...)
 		_, rStderr, _, _, rErr := execReadOnlyToolWithSandbox(
-			ctx, sandbox, dotnetBin, restoreArgs, env, worktreeRoot, nil, []string{artifactsDir}, defaultWave4MaxOutBytes, maxGoStaticStderrBytes,
+			ctx, sandbox, dotnetBin, restoreArgs, env, worktreeRoot, roExtra, []string{artifactsDir}, defaultWave4MaxOutBytes, maxGoStaticStderrBytes,
 		)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -406,7 +429,7 @@ func runDotnetBuildDiagnostics(
 	}
 	args := append([]string{"build", projectRel, "--no-restore", "--nologo", "--verbosity", "quiet"}, sharedProps...)
 	stdoutStr, stderrStr, stdoutTrunc, stderrTrunc, runErr := execReadOnlyToolWithSandbox(
-		ctx, sandbox, dotnetBin, args, env, worktreeRoot, nil, []string{artifactsDir}, defaultWave4MaxOutBytes, maxGoStaticStderrBytes,
+		ctx, sandbox, dotnetBin, args, env, worktreeRoot, roExtra, []string{artifactsDir}, defaultWave4MaxOutBytes, maxGoStaticStderrBytes,
 	)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()

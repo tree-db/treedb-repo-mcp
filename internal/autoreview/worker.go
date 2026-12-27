@@ -296,9 +296,10 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 				return nil, fmt.Errorf("autoreview: register sandboxed c/cpp static analyzer: %w", rErr)
 			}
 			if rErr := reg.Register(&CSharpStaticAnalyzer{
-				Timeout: saTimeout,
-				Sandbox: sb,
-				Logf:    cfg.Logf,
+				Timeout:      saTimeout,
+				AllowRestore: true, // offline --locked-mode restore inside --unshare-net bwrap sandbox
+				Sandbox:      sb,
+				Logf:         cfg.Logf,
 			}); rErr != nil {
 				return nil, fmt.Errorf("autoreview: register sandboxed csharp static analyzer: %w", rErr)
 			}

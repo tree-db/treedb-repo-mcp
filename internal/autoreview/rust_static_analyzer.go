@@ -324,6 +324,39 @@ func checkCargoWorktreeSafe(worktreeDir string) error {
 	return nil
 }
 
+func resolveRustSandboxROBinds(env []string) []string {
+	var cargoHome, rustupHome, homeDir string
+	for _, kv := range env {
+		switch {
+		case strings.HasPrefix(kv, "CARGO_HOME="):
+			cargoHome = strings.TrimSpace(kv[len("CARGO_HOME="):])
+		case strings.HasPrefix(kv, "RUSTUP_HOME="):
+			rustupHome = strings.TrimSpace(kv[len("RUSTUP_HOME="):])
+		case strings.HasPrefix(kv, "HOME="):
+			homeDir = strings.TrimSpace(kv[len("HOME="):])
+		}
+	}
+	if homeDir == "" {
+		homeDir, _ = os.UserHomeDir()
+	}
+	if cargoHome == "" && homeDir != "" {
+		cargoHome = homeDir + "/.cargo"
+	}
+	if rustupHome == "" && homeDir != "" {
+		rustupHome = homeDir + "/.rustup"
+	}
+	var ro []string
+	// Bind ONLY non-credential Cargo cache subdirs (never CARGO_HOME root, which
+	// can contain credentials.toml or credentials).
+	if cargoHome != "" {
+		ro = append(ro, cargoHome+"/registry", cargoHome+"/git")
+	}
+	if rustupHome != "" {
+		ro = append(ro, rustupHome+"/toolchains", rustupHome+"/settings.toml")
+	}
+	return ro
+}
+
 func runCargoCheckJSON(
 	ctx context.Context,
 	sandbox StaticSandboxConfig,
@@ -339,16 +372,7 @@ func runCargoCheckJSON(
 	args := []string{subcommand, "--message-format=json", "--offline", "--locked", "--quiet"}
 	binPath := cargoBin
 	if sandbox.enabled() {
-		var roExtra []string
-		for _, kv := range env {
-			for _, key := range []string{"CARGO_HOME=", "RUSTUP_HOME="} {
-				if strings.HasPrefix(kv, key) {
-					if v := strings.TrimSpace(kv[len(key):]); v != "" {
-						roExtra = append(roExtra, v)
-					}
-				}
-			}
-		}
+		roExtra := resolveRustSandboxROBinds(env)
 		bBin, bArgs, bErr := buildBwrapCommand(sandbox, cargoBin, args, worktreeRoot, roExtra, []string{targetDir})
 		if bErr != nil {
 			return nil, bErr

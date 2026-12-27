@@ -326,6 +326,11 @@ func (a *AutoReviewConfig) Validate() error {
 	if _, err := a.EffectiveStaticAnalysisTimeout(); err != nil {
 		return err
 	}
+	switch strings.ToLower(strings.TrimSpace(a.StaticAnalysisSandbox)) {
+	case "", "none", "bwrap":
+	default:
+		return fmt.Errorf("invalid static_analysis_sandbox %q (supported: \"\", \"none\", \"bwrap\")", a.StaticAnalysisSandbox)
+	}
 	if a.MaxConcurrency < 0 {
 		return fmt.Errorf("max_concurrency must be >= 0, got %d", a.MaxConcurrency)
 	}

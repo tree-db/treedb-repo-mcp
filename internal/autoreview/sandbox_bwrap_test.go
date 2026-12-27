@@ -54,8 +54,14 @@ func TestBuildBwrapCommand_IsolatesAndBinds(t *testing.T) {
 		}
 	}
 	joined := strings.Join(bArgs, " ")
-	if strings.Contains(joined, "--ro-bind /home /home") || strings.Contains(joined, "--ro-bind /etc/shadow") {
-		t.Fatalf("sandbox must never mount /home or /etc/shadow: %s", joined)
+	if strings.Contains(joined, "--ro-bind /home /home") ||
+		strings.Contains(joined, "--ro-bind /etc/shadow") ||
+		strings.Contains(joined, "--ro-bind /etc/ssl /etc/ssl") ||
+		strings.Contains(joined, "--ro-bind /etc/ssl/private") {
+		t.Fatalf("sandbox must never mount /home, /etc/shadow, or /etc/ssl (private): %s", joined)
+	}
+	if strings.Contains(joined, "--ro-bind "+filepath.Join(tmp, "tools")+" ") {
+		t.Fatalf("sandbox must not bind parent dir of bin/ directly: %s", joined)
 	}
 	if !strings.Contains(joined, "--ro-bind "+wt+" "+wt) {
 		t.Fatalf("missing read-only worktree bind: %s", joined)
@@ -65,6 +71,30 @@ func TestBuildBwrapCommand_IsolatesAndBinds(t *testing.T) {
 	}
 	if !strings.Contains(joined, "--bind "+rwOut+" "+rwOut) {
 		t.Fatalf("missing read-write output bind: %s", joined)
+	}
+
+	// Verify Cargo/Rustup RO binds never mount CARGO_HOME root (credentials.toml)
+	// and still resolve default $HOME/.rustup when RUSTUP_HOME is unset.
+	fakeHome := t.TempDir()
+	roBinds := resolveRustSandboxROBinds([]string{"HOME=" + fakeHome})
+	for _, b := range roBinds {
+		if b == fakeHome+"/.cargo" || strings.HasSuffix(b, "credentials.toml") {
+			t.Fatalf("must not bind CARGO_HOME root or credentials.toml: %v", roBinds)
+		}
+	}
+	if !slices.Contains(roBinds, fakeHome+"/.rustup/toolchains") {
+		t.Fatalf("expected default $HOME/.rustup/toolchains bind, got %v", roBinds)
+	}
+
+	// Verify JSON/programmatic Validate() rejects unsupported sandbox mode.
+	badCfg := config.AutoReviewConfig{
+		Enabled:               true,
+		Allowlist:             []string{"org/repo"},
+		StaticAnalysisEnabled: true,
+		StaticAnalysisSandbox: "bwarp",
+	}
+	if err := badCfg.Validate(); err == nil {
+		t.Fatal("expected Validate() to reject unsupported static_analysis_sandbox \"bwarp\"")
 	}
 }
 
