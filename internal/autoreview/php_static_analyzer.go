@@ -2,7 +2,6 @@ package autoreview
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -143,38 +142,40 @@ func checkPHPWorktreeSafe(worktreeDir string) error {
 }
 
 func checkComposerJSONSafe(data []byte) string {
-	var doc map[string]any
-	if err := json.Unmarshal(data, &doc); err != nil {
+	var unsafeReason string
+	err := jsoncodec.DecodeObject(data, func(k, v []byte, dt jsonparser.ValueType) error {
+		if unsafeReason != "" {
+			return nil
+		}
+		key := strings.ToLower(strings.TrimSpace(string(k)))
+		switch key {
+		case "scripts":
+			unsafeReason = "skipped untrusted php composer.json containing scripts"
+		case "autoload", "autoload-dev":
+			if dt == jsonparser.Object {
+				return jsoncodec.DecodeObject(v, func(ak, _ []byte, _ jsonparser.ValueType) error {
+					if unsafeReason == "" && strings.EqualFold(strings.TrimSpace(string(ak)), "files") {
+						unsafeReason = "skipped untrusted php composer.json containing file autoloaders"
+					}
+					return nil
+				})
+			}
+		case "config":
+			if dt == jsonparser.Object {
+				return jsoncodec.DecodeObject(v, func(ck, _ []byte, _ jsonparser.ValueType) error {
+					if unsafeReason == "" && strings.EqualFold(strings.TrimSpace(string(ck)), "allow-plugins") {
+						unsafeReason = "skipped untrusted php composer.json containing allow-plugins"
+					}
+					return nil
+				})
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return fmt.Sprintf("skipped unparseable composer.json: %v", err)
 	}
-	hasKeyCI := func(m map[string]any, key string) (any, bool) {
-		for k, v := range m {
-			if strings.EqualFold(k, key) {
-				return v, true
-			}
-		}
-		return nil, false
-	}
-	if _, ok := hasKeyCI(doc, "scripts"); ok {
-		return "skipped untrusted php composer.json containing scripts"
-	}
-	for _, alKey := range []string{"autoload", "autoload-dev"} {
-		if raw, ok := hasKeyCI(doc, alKey); ok {
-			if m, ok := raw.(map[string]any); ok {
-				if _, hasFiles := hasKeyCI(m, "files"); hasFiles {
-					return "skipped untrusted php composer.json containing file autoloaders"
-				}
-			}
-		}
-	}
-	if rawCfg, ok := hasKeyCI(doc, "config"); ok {
-		if m, ok := rawCfg.(map[string]any); ok {
-			if _, hasPlugins := hasKeyCI(m, "allow-plugins"); hasPlugins {
-				return "skipped untrusted php composer.json containing allow-plugins"
-			}
-		}
-	}
-	return ""
+	return unsafeReason
 }
 
 func validatePHPStanArgs(args []string, trustedCfgPath string) error {
