@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	tsParseTimeoutMicros = 2_000_000 // 2s per file cap
+	tsParseTimeoutMicros = 5_000_000 // 5s per file cap (prevents Kotlin/GLR timeouts under -race CI load)
 	tsParseMemoryBudget  = 32 << 20  // 32 MiB per parse cap
 )
 
