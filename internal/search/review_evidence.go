@@ -432,7 +432,7 @@ func (e *Engine) boundedLookupCallers(
 	bare := bareSymbolName(sym)
 	lowerSym := strings.ToLower(sym)
 	lowerBare := strings.ToLower(bare)
-	isQualified := strings.ContainsAny(sym, ".:")
+	isQualified := hasSymQual(sym)
 	if lowerBare == "" {
 		return res, nil
 	}
@@ -470,6 +470,10 @@ func (e *Engine) boundedLookupCallers(
 			return true
 		}
 		if isQualified {
+			if hasSymQual(calleeQual) && !qualReceiversCompatible(sym, calleeQual) {
+				b.edgesRejected++
+				return true
+			}
 			qLow := strings.ToLower(calleeQual)
 			if qLow != lowerSym && strings.ToLower(calleeName) != lowerBare {
 				b.edgesRejected++
@@ -1166,7 +1170,7 @@ func (e *Engine) computeReviewEvidence(
 								if qn == "" {
 									qn = sdoc.Name
 								}
-								if strings.ContainsAny(sym, ".:") && !strings.EqualFold(qn, sym) && !strings.EqualFold(sdoc.Name, bare) {
+								if hasSymQual(sym) && !strings.EqualFold(qn, sym) && !strings.EqualFold(sdoc.Name, bare) {
 									continue
 								}
 								found[strings.ToLower(qn)+"@"+sdoc.Path] = struct{}{}

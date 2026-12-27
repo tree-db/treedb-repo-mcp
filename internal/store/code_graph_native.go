@@ -194,7 +194,7 @@ func IsTestSourcePath(path string) bool {
 	isKotlinOrJava := strings.HasSuffix(base, ".kt") || strings.HasSuffix(base, ".kts") || strings.HasSuffix(base, ".java")
 	for _, seg := range strings.Split(strings.ToLower(normPath), "/") {
 		switch seg {
-		case "test", "tests", "testdata", "__tests__":
+		case "test", "tests", "__tests__":
 			return true
 		case "spec":
 			if isRuby {

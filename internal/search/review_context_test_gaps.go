@@ -236,7 +236,7 @@ func (e *Engine) collectSymbolTestCallers(
 	changedFilesSet map[string]struct{},
 	eqc *edgeQueryCtx,
 ) (prTests, existingTests []string, truncated bool, err error) {
-	isQualified := strings.ContainsAny(targetSym, ".:")
+	isQualified := hasSymQual(targetSym)
 	seedLower := strings.ToLower(targetSym)
 	seedBareLower := strings.ToLower(bareSymbolName(targetSym))
 	visitedSym := map[string]struct{}{

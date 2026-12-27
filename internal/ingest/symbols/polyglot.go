@@ -557,7 +557,7 @@ func polyglotIsExported(n *gotreesitter.Node, lang *gotreesitter.Language, src [
 				return !(r >= 'a' && r <= 'z')
 			}) {
 				switch tok {
-				case "private", "protected", "fileprivate":
+				case "private", "protected", "fileprivate", "internal":
 					sawPrivate = true
 				case "public", "open":
 					sawPublic = true
@@ -580,8 +580,9 @@ func polyglotIsExported(n *gotreesitter.Node, lang *gotreesitter.Language, src [
 	if sawPrivate {
 		return false
 	}
-	// C# defaults to private (except interface members); PHP, Kotlin, Swift, and Scala default to public/internal.
-	if langName == "csharp" {
+	// C# and Swift default to private/internal (not public API unless explicit public/open,
+	// except interface/protocol members). PHP, Kotlin, and Scala default to public.
+	if langName == "csharp" || langName == "swift" {
 		return inInterface
 	}
 	return true
@@ -791,6 +792,9 @@ func polyglotCallTarget(n *gotreesitter.Node, typ string, lang *gotreesitter.Lan
 			switch ch.Type(lang) {
 			case "qualified_name", "name", "generic_name", "type_identifier":
 				raw := stripPolyglotTypeArgs(strings.TrimSpace(ch.Text(src)))
+				if langName == "php" {
+					raw = strings.TrimPrefix(raw, "\\")
+				}
 				if raw != "" && !strings.HasPrefix(raw, "$") {
 					return polyglotShortName(raw), raw
 				}
@@ -828,8 +832,15 @@ func polyglotCallTarget(n *gotreesitter.Node, typ string, lang *gotreesitter.Lan
 			}
 			if sc := n.ChildByFieldName("scope", lang); sc != nil {
 				st := strings.TrimSpace(sc.Text(src))
+				if langName == "php" {
+					st = strings.TrimPrefix(st, "\\")
+				}
 				if st != "" && len(st) <= 64 && !strings.ContainsAny(st, " \t\n()") {
-					return s, resolveSelf(st, s, "::")
+					callSep := "::"
+					if langName == "php" {
+						callSep = sep
+					}
+					return s, resolveSelf(st, s, callSep)
 				}
 			}
 			return s, s
@@ -861,7 +872,21 @@ func polyglotCallTarget(n *gotreesitter.Node, typ string, lang *gotreesitter.Lan
 		txt := stripPolyglotTypeArgs(strings.TrimSpace(fn.Text(src)))
 		txt = strings.ReplaceAll(txt, "?.", ".")
 		txt = strings.TrimPrefix(txt, ".")
-		if txt == "" || len(txt) > 96 || strings.ContainsAny(txt, " \t\n{}()") {
+		if txt == "" || len(txt) > 256 || strings.ContainsAny(txt, " \t\n{}") {
+			return "", ""
+		}
+		if strings.ContainsAny(txt, "()") {
+			// Receiver is a call expression (e.g. `Make().Run()`): keep the bare terminal
+			// method name without attaching the chained call as its qualifier.
+			if idx := strings.LastIndexByte(txt, '.'); idx >= 0 && idx+1 < len(txt) {
+				mn := txt[idx+1:]
+				if mn != "" && !strings.ContainsAny(mn, " \t\n{}()") {
+					return mn, mn
+				}
+			}
+			return "", ""
+		}
+		if len(txt) > 96 {
 			return "", ""
 		}
 		if idx := strings.LastIndexAny(txt, "."); idx >= 0 && idx+1 < len(txt) {

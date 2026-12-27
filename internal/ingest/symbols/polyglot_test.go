@@ -568,4 +568,82 @@ use App\A as A1, App\B;
 			t.Fatalf("php multi-clause use bug: a=%v b=%v edges=%+v", sawA, sawB, edges)
 		}
 	})
+
+	t.Run("round2_chained_bare_php_abs_static_and_internal_visibility", func(t *testing.T) {
+		csSrc := `class C { void RunAll() { Make().Run(); } }`
+		_, csEdges, err := ExtractWithEdges("csharp", "C.cs", []byte(csSrc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sawBareRun, sawChainedRun bool
+		for _, e := range csEdges {
+			if e.Kind == "calls" && e.CalleeName == "Run" && e.CalleeQualifiedName == "Run" {
+				sawBareRun = true
+			}
+			if e.Kind == "calls" && e.CalleeQualifiedName == "Make().Run" {
+				sawChainedRun = true
+			}
+		}
+		if !sawBareRun || sawChainedRun {
+			t.Fatalf("csharp chained bare call bug: bare=%v chained=%v edges=%+v", sawBareRun, sawChainedRun, csEdges)
+		}
+
+		phpSrc := `<?php
+namespace App\Caller;
+class Entry {
+    public function go() {
+        \App\Tools\Worker::run();
+    }
+}
+`
+		_, phpEdges, err := ExtractWithEdges("php", "Entry.php", []byte(phpSrc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sawWorkerRun := false
+		for _, e := range phpEdges {
+			if e.Kind == "calls" && e.CalleeName == "run" && e.CalleeQualifiedName == `App\Tools\Worker\run` {
+				sawWorkerRun = true
+			}
+		}
+		if !sawWorkerRun {
+			t.Fatalf("php abs static call normalization bug: edges=%+v", phpEdges)
+		}
+
+		ktSrc := `class Svc { internal fun helper() {} public fun api() {} }`
+		ktSyms, _, err := ExtractWithEdges("kotlin", "Svc.kt", []byte(ktSrc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ktHelperPriv, ktAPIPub bool
+		for _, s := range ktSyms {
+			if s.Name == "helper" && !s.IsExported {
+				ktHelperPriv = true
+			}
+			if s.Name == "api" && s.IsExported {
+				ktAPIPub = true
+			}
+		}
+		if !ktHelperPriv || !ktAPIPub {
+			t.Fatalf("kotlin internal visibility bug: helperPriv=%v apiPub=%v syms=%+v", ktHelperPriv, ktAPIPub, ktSyms)
+		}
+
+		swSrc := "class Svc {\n    func internalHelper() {}\n    public func api() {}\n}\n"
+		swSyms, _, err := ExtractWithEdges("swift", "Svc.swift", []byte(swSrc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var swHelperPriv, swAPIPub bool
+		for _, s := range swSyms {
+			if s.Name == "internalHelper" && !s.IsExported {
+				swHelperPriv = true
+			}
+			if s.Name == "api" && s.IsExported {
+				swAPIPub = true
+			}
+		}
+		if !swHelperPriv || !swAPIPub {
+			t.Fatalf("swift default internal visibility bug: helperPriv=%v apiPub=%v syms=%+v", swHelperPriv, swAPIPub, swSyms)
+		}
+	})
 }

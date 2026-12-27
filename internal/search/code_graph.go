@@ -1074,7 +1074,7 @@ func (e *Engine) codeGraphWithOverlay(
 							continue
 						}
 						seenCalleePair[pk] = struct{}{}
-						if !strings.ContainsAny(c.CalleeQualifiedName, ".:") && isTrivialLanguageBuiltin(c.Lang, c.CalleeName) {
+						if !hasSymQual(c.CalleeQualifiedName) && isTrivialLanguageBuiltin(c.Lang, c.CalleeName) {
 							if len(builtinCallees) < 48 {
 								builtinCallees = append(builtinCallees, c)
 							}
@@ -1408,7 +1408,7 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 	}
 	bare := bareSymbolName(sym)
 	lowerBare := strings.ToLower(bare)
-	isQualified := strings.ContainsAny(sym, ".:")
+	isQualified := hasSymQual(sym)
 
 	var memoKey callerMemoKey
 	useMemo := eqc != nil && maxResults <= 0
@@ -1442,6 +1442,9 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 			// Retains exact qualified matches (e.g. Store.Close) and bare-name calls
 			// (e.g. obj.Close() where receiver type wasn't statically known).
 			if !strings.EqualFold(d.CalleeName, bare) && !strings.EqualFold(d.CalleeQualifiedName, sym) {
+				continue
+			}
+			if isQualified && hasSymQual(d.CalleeQualifiedName) && !qualReceiversCompatible(sym, d.CalleeQualifiedName) {
 				continue
 			}
 			if eqc != nil && eqc.callerPathPrefix != "" && !strings.HasPrefix(d.Path, eqc.callerPathPrefix) {
@@ -1499,6 +1502,9 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 				return false
 			}
 			if !strings.EqualFold(ed.CalleeName, bare) && !strings.EqualFold(ed.CalleeQualifiedName, sym) {
+				return true
+			}
+			if isQualified && hasSymQual(ed.CalleeQualifiedName) && !qualReceiversCompatible(sym, ed.CalleeQualifiedName) {
 				return true
 			}
 			if eqc.callerPathPrefix != "" && !strings.HasPrefix(ed.Path, eqc.callerPathPrefix) {
@@ -1647,7 +1653,7 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, eqc *edgeQueryCtx) ([]CodeGraphEdgeHit, error) {
 	bare := bareSymbolName(sym)
 	lowerBare := strings.ToLower(bare)
-	isQualified := strings.ContainsAny(sym, ".:")
+	isQualified := hasSymQual(sym)
 
 	type dedupKey struct {
 		calleeQual string
@@ -1843,7 +1849,7 @@ func (e *Engine) attachCalleeDefs(ctx context.Context, callees []CodeGraphEdgeHi
 			}
 			continue
 		}
-		calleeHasQual := strings.ContainsAny(callees[i].CalleeQualifiedName, ".:")
+		calleeHasQual := hasSymQual(callees[i].CalleeQualifiedName)
 		var res SymbolResponse
 		var err error
 		if calleeHasQual {
@@ -2237,7 +2243,7 @@ func (e *Engine) computeCallPath(
 	fromBare := bareSymbolName(fromSym)
 	fromLower := strings.ToLower(fromSym)
 	fromBareLower := strings.ToLower(fromBare)
-	fromIsQualified := strings.ContainsAny(fromSym, ".:")
+	fromIsQualified := hasSymQual(fromSym)
 
 	targetBareLower := strings.ToLower(bareSymbolName(toSym))
 	targetLower := strings.ToLower(toSym)
@@ -2312,7 +2318,7 @@ func (e *Engine) computeCallPath(
 					return nil, false, err
 				}
 				usedBareFallback := false
-				if len(callees) == 0 && fwdDepth > 0 && strings.ContainsAny(cur.sym, ".:") {
+				if len(callees) == 0 && fwdDepth > 0 && hasSymQual(cur.sym) {
 					callees, err = e.lookupCallees(ctx, bareSymbolName(cur.sym), "", eqc)
 					if err != nil {
 						return nil, false, err

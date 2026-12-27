@@ -1412,7 +1412,7 @@ func (e *Engine) computeReviewBlastRadius(
 	changedFilesSet map[string]struct{},
 	eqc *edgeQueryCtx,
 ) ([]CodeGraphEdgeHit, []string, bool, error) {
-	isQualified := strings.ContainsAny(sym, ".:")
+	isQualified := hasSymQual(sym)
 	canUsePrecomputed := !isQualified &&
 		eqc != nil &&
 		eqc.nativeView != nil &&
@@ -1422,15 +1422,13 @@ func (e *Engine) computeReviewBlastRadius(
 		len(eqc.maskedIDs) == 0 &&
 		eqc.nativeView.HasReachIndex()
 	if canUsePrecomputed {
-		rec, _, err := eqc.nativeView.GetCodeGraphReach(strings.ToLower(strings.TrimSpace(sym)))
+		rec, found, err := eqc.nativeView.GetCodeGraphReach(strings.ToLower(strings.TrimSpace(sym)))
 		if err != nil {
 			return nil, nil, false, err
 		}
-		// Only use the precomputed reach record when it is complete at the
-		// requested depth; if truncated, changed-file callers could have filled
-		// the cap and evicted untouched callers/tests, so fall through to the
-		// exact filtered traversal below.
-		if !rec.Truncated || (rec.TruncatedDepth > 0 && maxDepth < int(rec.TruncatedDepth)) {
+		// Only use the precomputed reach record when it exists and is complete at the
+		// requested depth; if missing or truncated, fall through to exact traversal.
+		if found && (!rec.Truncated || (rec.TruncatedDepth > 0 && maxDepth < int(rec.TruncatedDepth))) {
 			tiers := [3][]store.NativeReachEntry{rec.D1, rec.D2, rec.D3}
 			truncated := false
 			prodHits := make([]CodeGraphEdgeHit, 0, min(prodCap, len(rec.D1)+len(rec.D2)))
