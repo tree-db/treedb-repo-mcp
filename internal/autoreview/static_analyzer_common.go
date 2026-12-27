@@ -161,15 +161,9 @@ func runWave4StaticAnalyzer(ctx context.Context, req StaticAnalyzeRequest, spec 
 		}
 		defer baseCleanup()
 
-		if spec.ExtraWorktreeGuard != nil {
-			if guardErr := spec.ExtraWorktreeGuard(baseDir); guardErr != nil {
-				return skippedStaticResult(spec.Name, effLang, start, fmt.Sprintf("base worktree blocked: %v", guardErr)), nil
-			}
-		}
-
-		// Map renamed AND copied head paths back to their base sources (including
-		// unchanged copy sources via -C --find-copies-harder), preserving multiple
-		// destinations per source. Fail closed on error.
+		// Resolve and filter baseline inputs BEFORE running the baseline worktree guard
+		// so adding a repo's first project file (e.g. .csproj) does not discard valid
+		// head diagnostics when there are zero base files to analyze.
 		copyOldToNews, renameErr := collectGitRenameCopyMapStrict(runCtx, repoDir, baseNorm, headNorm)
 		if renameErr != nil {
 			return skippedStaticResult(spec.Name, effLang, start, fmt.Sprintf("baseline rename lookup failed: %v", renameErr)), nil
@@ -203,6 +197,11 @@ func runWave4StaticAnalyzer(ctx context.Context, req StaticAnalyzeRequest, spec 
 
 		baseFiles := filterExistingWorktreeFiles(baseDir, baseCandidates)
 		if len(baseFiles) > 0 {
+			if spec.ExtraWorktreeGuard != nil {
+				if guardErr := spec.ExtraWorktreeGuard(baseDir); guardErr != nil {
+					return skippedStaticResult(spec.Name, effLang, start, fmt.Sprintf("base worktree blocked: %v", guardErr)), nil
+				}
+			}
 			baseAllowed := makePathSet(baseFiles)
 			baseDiags, rErr := runFn(runCtx, binPath, baseDir, baseFiles, baseAllowed)
 			if rErr != nil {

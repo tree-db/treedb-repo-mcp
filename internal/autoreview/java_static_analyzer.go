@@ -133,7 +133,18 @@ func runPMDJSON(
 	relFiles []string,
 	allowed map[string]struct{},
 ) ([]StaticDiagnostic, error) {
-	listPath, cleanupList, err := writeTempFileList("treedb-pmd-files-*.txt", relFiles)
+	// PMD 7 splits --file-list entries on commas, so exclude comma-containing
+	// filenames instead of corrupting the entire run.
+	safeFiles := make([]string, 0, len(relFiles))
+	for _, f := range relFiles {
+		if !strings.ContainsRune(f, ',') {
+			safeFiles = append(safeFiles, f)
+		}
+	}
+	if len(safeFiles) == 0 {
+		return nil, fmt.Errorf("pmd file-list cannot represent filenames containing commas")
+	}
+	listPath, cleanupList, err := writeTempFileList("treedb-pmd-files-*.txt", safeFiles)
 	if err != nil {
 		return nil, err
 	}

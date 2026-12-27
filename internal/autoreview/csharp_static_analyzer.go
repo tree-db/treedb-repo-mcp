@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -64,6 +66,7 @@ type CSharpStaticAnalyzer struct {
 	DotnetBin             string
 	AllowUntrustedMSBuild bool
 	AllowRestore          bool
+	ArtifactsDir          string // optional pre-seeded ArtifactsPath when AllowRestore is false
 	Env                   []string
 	Logf                  func(string, ...any)
 }
@@ -81,12 +84,14 @@ func (a *CSharpStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyz
 	var binOverride string
 	var env []string
 	var allowUntrusted, allowRestore bool
+	var artifactsDirOverride string
 	if a != nil {
 		timeout = a.Timeout
 		binOverride = a.DotnetBin
 		env = a.Env
 		allowUntrusted = a.AllowUntrustedMSBuild
 		allowRestore = a.AllowRestore
+		artifactsDirOverride = strings.TrimSpace(a.ArtifactsDir)
 	}
 	var guard func(string) error
 	if !allowUntrusted {
@@ -109,30 +114,60 @@ func (a *CSharpStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyz
 				"MSBUILDDISABLENODEREUSE=1",
 			)
 			run := func(rctx context.Context, binPath, worktreeDir string, relFiles []string, allowed map[string]struct{}) ([]StaticDiagnostic, error) {
+				if !allowRestore && artifactsDirOverride == "" {
+					return nil, fmt.Errorf("AllowRestore=false and no pre-seeded ArtifactsDir provided for fresh worktree")
+				}
 				projects := findCoveringCSProjects(worktreeDir, relFiles)
 				if len(projects) == 0 {
 					return nil, fmt.Errorf("no covering .csproj found for changed C# files")
 				}
 				var allDiags []StaticDiagnostic
 				for _, proj := range projects {
-					// Distinct ArtifactsPath per project+invocation so multi-project builds
-					// and head/base runs never overwrite each other's project.assets.json.
-					artifactsDir, err := os.MkdirTemp("", "treedb-dotnet-artifacts-*")
-					if err != nil {
-						return nil, err
+					artifactsDir := artifactsDirOverride
+					cleanupArtifacts := func() {}
+					if artifactsDir == "" {
+						// Distinct ArtifactsPath per project+invocation so multi-project builds
+						// and head/base runs never overwrite each other's project.assets.json.
+						tmpDir, err := os.MkdirTemp("", "treedb-dotnet-artifacts-*")
+						if err != nil {
+							return nil, err
+						}
+						artifactsDir = tmpDir
+						cleanupArtifacts = func() { _ = os.RemoveAll(tmpDir) }
 					}
 					diags, bErr := runDotnetBuildDiagnostics(rctx, binPath, runEnv, worktreeDir, proj, artifactsDir, allowRestore, allowed)
-					_ = os.RemoveAll(artifactsDir)
+					cleanupArtifacts()
 					if bErr != nil {
 						return nil, bErr
 					}
 					allDiags = append(allDiags, diags...)
 				}
-				return allDiags, nil
+				return deduplicateStaticDiagnostics(allDiags), nil
 			}
 			return run, nil, nil
 		},
 	})
+}
+
+func deduplicateStaticDiagnostics(diags []StaticDiagnostic) []StaticDiagnostic {
+	if len(diags) <= 1 {
+		return diags
+	}
+	type key struct {
+		path, rule, msg string
+		line, endLine   int
+	}
+	seen := make(map[key]struct{}, len(diags))
+	out := make([]StaticDiagnostic, 0, len(diags))
+	for _, d := range diags {
+		k := key{path: d.Path, line: d.Line, endLine: d.EndLine, rule: d.Rule, msg: d.Message}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, d)
+	}
+	return out
 }
 
 func findCoveringCSProjects(worktreeDir string, relFiles []string) []string {
@@ -144,21 +179,21 @@ func findCoveringCSProjects(worktreeDir string, relFiles []string) []string {
 			absDir := filepath.Join(worktreeDir, dir)
 			entries, err := os.ReadDir(absDir)
 			if err == nil {
-				var foundInDir string
+				// Collect ALL .csproj files in the nearest directory containing any, so a
+				// sibling project excluding the changed file does not hide the owning project.
+				foundAny := false
 				for _, e := range entries {
 					if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".csproj") {
-						foundInDir = filepath.ToSlash(filepath.Join(dir, e.Name()))
-						if strings.HasPrefix(foundInDir, "./") {
-							foundInDir = strings.TrimPrefix(foundInDir, "./")
+						foundAny = true
+						p := filepath.ToSlash(filepath.Join(dir, e.Name()))
+						p = strings.TrimPrefix(p, "./")
+						if _, ok := seen[p]; !ok {
+							seen[p] = struct{}{}
+							projects = append(projects, p)
 						}
-						break
 					}
 				}
-				if foundInDir != "" {
-					if _, ok := seen[foundInDir]; !ok {
-						seen[foundInDir] = struct{}{}
-						projects = append(projects, foundInDir)
-					}
+				if foundAny {
 					break
 				}
 			}
@@ -216,15 +251,8 @@ func checkCSharpWorktreeSafe(worktreeDir string) error {
 			return fs.SkipAll
 		}
 		if isSln {
-			data, rErr := readFileCapped(path, maxCSharpProjFileBytes)
-			if rErr != nil {
-				return fmt.Errorf("read %s: %w", d.Name(), rErr)
-			}
-			txt := string(decodePossibleUTF16(data))
-			if strings.Contains(txt, "..") || strings.Contains(strings.ToLower(txt), ".proj") {
-				unsafeReason = fmt.Sprintf("skipped untrusted solution file %s", d.Name())
-				return fs.SkipAll
-			}
+			// We invoke dotnet build on explicit .csproj targets rather than .sln files,
+			// so do not reject ordinary solutions referencing .csproj entries.
 			return nil
 		}
 		if strings.HasSuffix(low, ".csproj") {
@@ -318,6 +346,7 @@ func validateMSBuildXMLSafe(fileName string, data []byte) string {
 		case "target", "usingtask", "exec", "prebuildevent", "postbuildevent",
 			"import", "sdk", "analyzer",
 			"custombeforemicrosoftcommontargets", "customaftermicrosoftcommontargets",
+			"custombeforemicrosoftcommoncrosstargetingtargets", "customaftermicrosoftcommoncrosstargetingtargets",
 			"custombeforemicrosoftcsharptargets", "customaftermicrosoftcsharptargets",
 			"msbuildprojectextensionspath":
 			return fmt.Sprintf("skipped untrusted msbuild file %s containing <%s>", fileName, start.Name.Local)
@@ -385,16 +414,20 @@ func runDotnetBuildDiagnostics(
 	if scanErr != nil {
 		return nil, fmt.Errorf("parse dotnet diagnostics: %w", scanErr)
 	}
-	// Fail closed if any project-level/locationless or out-of-scope error occurred,
-	// or if a non-zero exit did not correspond to parsed in-scope compiler errors.
-	if runErr != nil && (!sawInScopeErr || sawUnscopedOrOtherErr) {
-		if msg := strings.TrimSpace(stderrStr); msg != "" {
-			return nil, fmt.Errorf("%w: %s", runErr, msg)
+	// Accept normal compiler-error exit code 1 ONLY when all errors are in-scope.
+	// Propagate abnormal terminations (e.g. SIGKILL exit -1) and unexpected codes.
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		isExpectedCompileExit := errors.As(runErr, &exitErr) && exitErr.ExitCode() == 1
+		if !isExpectedCompileExit || !sawInScopeErr || sawUnscopedOrOtherErr {
+			if msg := strings.TrimSpace(stderrStr); msg != "" {
+				return nil, fmt.Errorf("%w: %s", runErr, msg)
+			}
+			if msg := strings.TrimSpace(stdoutStr); msg != "" {
+				return nil, fmt.Errorf("%w: %s", runErr, msg)
+			}
+			return nil, runErr
 		}
-		if msg := strings.TrimSpace(stdoutStr); msg != "" {
-			return nil, fmt.Errorf("%w: %s", runErr, msg)
-		}
-		return nil, runErr
 	}
 	return diags, nil
 }

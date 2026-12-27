@@ -47,6 +47,14 @@ func TestCSharpStaticAnalyzer_RefusesUntrustedMSBuildByDefault(t *testing.T) {
 			want: "<analyzer>",
 		},
 		{
+			name: "crosstargeting_hook",
+			files: map[string]string{
+				"App.csproj": `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><CustomBeforeMicrosoftCommonCrossTargetingTargets>payload.txt</CustomBeforeMicrosoftCommonCrossTargetingTargets></PropertyGroup></Project>`,
+				"Program.cs": "class Program {}\n",
+			},
+			want: "custombeforemicrosoftcommoncrosstargetingtargets",
+		},
+		{
 			name: "subdir_directory_build_props",
 			files: map[string]string{
 				"src/Directory.Build.props": `<Project></Project>`,
@@ -90,6 +98,9 @@ func TestCSharpStaticAnalyzer_ParsesMSBuildDiagnostics(t *testing.T) {
 		},
 	)
 	fakeDotnet := writeFakeTool(t, `
+if [ "$1" = "restore" ]; then
+  exit 0
+fi
 cwd=$(pwd)
 case "$cwd" in
   *head*)
@@ -102,7 +113,7 @@ case "$cwd" in
     ;;
 esac
 `)
-	a := &CSharpStaticAnalyzer{DotnetBin: fakeDotnet}
+	a := &CSharpStaticAnalyzer{DotnetBin: fakeDotnet, AllowRestore: true}
 	res, err := a.AnalyzeDiff(context.Background(), StaticAnalyzeRequest{
 		RepoDir:      repoDir,
 		BaseSHA:      baseSHA,
@@ -152,5 +163,29 @@ func TestFindCoveringCSProjects_Nested(t *testing.T) {
 	projs := findCoveringCSProjects(root, []string{"src/App/Auth.cs", "src/App/Sub/Util.cs"})
 	if len(projs) != 1 || projs[0] != "src/App/App.csproj" {
 		t.Fatalf("expected [src/App/App.csproj], got %v", projs)
+	}
+	if err := os.WriteFile(projDir+"/AppB.csproj", []byte(`<Project Sdk="Microsoft.NET.Sdk"></Project>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	both := findCoveringCSProjects(root, []string{"src/App/Auth.cs"})
+	if len(both) != 2 {
+		t.Fatalf("expected both sibling .csproj files, got %v", both)
+	}
+}
+
+func TestCSharpStaticAnalyzer_OrdinarySolutionAndDedup(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/App.sln", []byte(`Project("{FAE04EC0}") = "App", "App.csproj", "{1}"`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/App.csproj", []byte(`<Project Sdk="Microsoft.NET.Sdk"></Project>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCSharpWorktreeSafe(dir); err != nil {
+		t.Fatalf("ordinary .sln should be allowed: %v", err)
+	}
+	d := StaticDiagnostic{Path: "A.cs", Line: 3, EndLine: 3, Rule: "roslyn/CS0168", Message: "unused"}
+	if got := deduplicateStaticDiagnostics([]StaticDiagnostic{d, d}); len(got) != 1 {
+		t.Fatalf("expected deduped slice len 1, got %d", len(got))
 	}
 }
