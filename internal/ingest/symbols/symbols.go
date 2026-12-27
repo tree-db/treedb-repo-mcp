@@ -24,8 +24,10 @@ const (
 	rustEdgesVersion     = "v6-rs"
 	javaSymbolsVersion   = "v2-java"
 	javaEdgesVersion     = "v6-java"
-	ccppSymbolsVersion   = "v2-ccpp"
-	ccppEdgesVersion     = "v6-ccpp"
+	ccppSymbolsVersion     = "v2-ccpp"
+	ccppEdgesVersion       = "v6-ccpp"
+	polyglotSymbolsVersion = "v2-poly"
+	polyglotEdgesVersion   = "v6-poly"
 )
 
 // SymbolsVersionForLang returns the symbol extractor version for (lang, path),
@@ -43,6 +45,8 @@ func SymbolsVersionForLang(lang, path string) string {
 		return javaSymbolsVersion
 	case "c", "cpp":
 		return ccppSymbolsVersion
+	case "csharp", "kotlin", "swift", "ruby", "php", "scala":
+		return polyglotSymbolsVersion
 	default:
 		return SymbolsVersion
 	}
@@ -61,6 +65,8 @@ func EdgesVersionForLang(lang, path string) string {
 		return javaEdgesVersion
 	case "c", "cpp":
 		return ccppEdgesVersion
+	case "csharp", "kotlin", "swift", "ruby", "php", "scala":
+		return polyglotEdgesVersion
 	default:
 		return EdgesVersion
 	}
@@ -145,6 +151,8 @@ func ExtractWithEdges(lang, path string, src []byte) ([]Symbol, []Edge, error) {
 		syms, edges, err = extractJavaWithEdges(path, src)
 	case "c", "cpp":
 		syms, edges, err = extractCCppWithEdges(norm, path, src)
+	case "csharp", "kotlin", "swift", "ruby", "php", "scala":
+		syms, edges, err = extractPolyglotWithEdges(norm, path, src)
 	case "vue":
 		syms, edges, err = extractVueWithEdges(path, src)
 	default:
@@ -174,6 +182,18 @@ func normalizeLang(lang, path string) string {
 		return "javascript"
 	case "java":
 		return "java"
+	case "csharp", "c#", "cs":
+		return "csharp"
+	case "kotlin", "kt", "kts":
+		return "kotlin"
+	case "swift":
+		return "swift"
+	case "ruby", "rb":
+		return "ruby"
+	case "php":
+		return "php"
+	case "scala", "sc":
+		return "scala"
 	case "vue":
 		return "vue"
 	}
@@ -194,6 +214,18 @@ func normalizeLang(lang, path string) string {
 		return "javascript"
 	case ".java":
 		return "java"
+	case ".cs":
+		return "csharp"
+	case ".kt", ".kts":
+		return "kotlin"
+	case ".swift":
+		return "swift"
+	case ".rb", ".rake", ".gemspec":
+		return "ruby"
+	case ".php":
+		return "php"
+	case ".scala", ".sc":
+		return "scala"
 	case ".vue":
 		return "vue"
 	default:

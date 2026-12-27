@@ -159,7 +159,8 @@ func (v *NativeGraphView) Close() error {
 
 // IsTestSourcePath reports whether a repo-relative source path is a test file.
 func IsTestSourcePath(path string) bool {
-	origBase := filepath.Base(path)
+	normPath := filepath.ToSlash(path)
+	origBase := filepath.Base(normPath)
 	base := strings.ToLower(origBase)
 	if strings.HasSuffix(base, "_test.go") ||
 		strings.HasSuffix(base, "_test.c") ||
@@ -172,12 +173,30 @@ func IsTestSourcePath(path string) bool {
 		strings.HasSuffix(origBase, "Test.java") ||
 		strings.HasSuffix(origBase, "Tests.java") ||
 		strings.HasSuffix(origBase, "TestCase.java") ||
+		(len(origBase) > len("Tests.cs") && strings.HasSuffix(origBase, "Tests.cs")) ||
+		(len(origBase) > len("Test.cs") && strings.HasSuffix(origBase, "Test.cs")) ||
+		(len(origBase) > len("Test.kt") && strings.HasSuffix(origBase, "Test.kt")) ||
+		(len(origBase) > len("Tests.kt") && strings.HasSuffix(origBase, "Tests.kt")) ||
+		(len(origBase) > len("Test.swift") && strings.HasSuffix(origBase, "Test.swift")) ||
+		(len(origBase) > len("Tests.swift") && strings.HasSuffix(origBase, "Tests.swift")) ||
+		strings.HasSuffix(base, "_spec.rb") ||
+		strings.HasSuffix(base, "_test.rb") ||
+		(len(origBase) > len("Test.php") && strings.HasSuffix(origBase, "Test.php")) ||
+		(len(origBase) > len("Test.scala") && strings.HasSuffix(origBase, "Test.scala")) ||
+		(len(origBase) > len("Tests.scala") && strings.HasSuffix(origBase, "Tests.scala")) ||
+		(len(origBase) > len("Spec.scala") && strings.HasSuffix(origBase, "Spec.scala")) ||
+		(len(origBase) > len("Suite.scala") && strings.HasSuffix(origBase, "Suite.scala")) ||
 		strings.Contains(base, ".test.") ||
 		strings.Contains(base, ".spec.") {
 		return true
 	}
-	norm := "/" + strings.ToLower(filepath.ToSlash(path)) + "/"
-	return strings.Contains(norm, "/test/") || strings.Contains(norm, "/tests/") || strings.Contains(norm, "/__tests__/")
+	for _, seg := range strings.Split(strings.ToLower(normPath), "/") {
+		switch seg {
+		case "test", "tests", "testdata", "__tests__", "spec", "androidtest", "commontest", "jvmtest", "iostest":
+			return true
+		}
+	}
+	return false
 }
 
 // HasNativeCodeGraph reports whether this TreeDB store has the native
