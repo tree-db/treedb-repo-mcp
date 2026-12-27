@@ -16,8 +16,7 @@ type javaImportAlias struct {
 type javaClassInfo struct {
 	name        string
 	qual        string
-	startLine   int
-	endLine     int
+	startByte   uint32
 	primaryBase string // resolved superclass name for super.method() / super()
 }
 
@@ -27,6 +26,8 @@ type javaCallerSpan struct {
 	kind      string
 	startLine int
 	endLine   int
+	startByte uint32
+	endByte   uint32
 	classQual string
 	classBase string
 }
@@ -56,10 +57,12 @@ func extractJavaWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 	var syms []Symbol
 	var classes []javaClassInfo
 	definedNames := make(map[string]string, 32)
-	classCallerByDeclStart := make(map[int]string, 16)
-	methodCallerByDeclStart := make(map[int]string, 32)
+	var symMeta []struct {
+		startByte uint32
+		endByte   uint32
+	}
 
-	walkJavaSymbols(root, lang, src, "", false, &syms, &classes, definedNames, classCallerByDeclStart, methodCallerByDeclStart)
+	walkJavaSymbols(root, lang, src, "", false, &syms, &symMeta, &classes, definedNames)
 
 	var edges []Edge
 	fileBase := filepath.Base(filePath)
@@ -74,20 +77,22 @@ func extractJavaWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 			}
 		}
 	}
+	classBaseByStartByte := make(map[uint32]string, len(classes))
 	classBaseByQual := make(map[string]string, len(classes))
 	for _, ci := range classes {
 		if ci.primaryBase != "" {
+			classBaseByStartByte[ci.startByte] = ci.primaryBase
 			classBaseByQual[ci.qual] = ci.primaryBase
 		}
 	}
 
 	callers := make([]javaCallerSpan, 0, len(syms))
-	classCallerIdxByQual := make(map[string]int, len(classes))
-	methodCallerIdxByQual := make(map[string]int, len(syms))
-	for _, s := range syms {
+	callerIdxByStartByte := make(map[uint32]int, len(syms))
+	for i, s := range syms {
 		if !s.IsDef {
 			continue
 		}
+		meta := symMeta[i]
 		switch s.Kind {
 		case "class", "interface", "enum", "method":
 			cQual := ""
@@ -98,6 +103,10 @@ func extractJavaWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 			} else {
 				cQual = s.QualifiedName
 			}
+			cBase := classBaseByStartByte[meta.startByte]
+			if cBase == "" {
+				cBase = classBaseByQual[cQual]
+			}
 			idx := len(callers)
 			callers = append(callers, javaCallerSpan{
 				name:      s.Name,
@@ -105,46 +114,27 @@ func extractJavaWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 				kind:      s.Kind,
 				startLine: s.StartLine,
 				endLine:   s.EndLine,
+				startByte: meta.startByte,
+				endByte:   meta.endByte,
 				classQual: cQual,
-				classBase: classBaseByQual[cQual],
+				classBase: cBase,
 			})
-			if s.Kind == "method" {
-				if _, exists := methodCallerIdxByQual[s.QualifiedName]; !exists {
-					methodCallerIdxByQual[s.QualifiedName] = idx
-				}
-			} else {
-				if _, exists := classCallerIdxByQual[s.QualifiedName]; !exists {
-					classCallerIdxByQual[s.QualifiedName] = idx
-				}
-			}
+			callerIdxByStartByte[meta.startByte] = idx
 		}
 	}
 
-	classCallerByLine := make(map[int]int, len(classCallerByDeclStart))
-	for line, qual := range classCallerByDeclStart {
-		if idx, ok := classCallerIdxByQual[qual]; ok {
-			classCallerByLine[line] = idx
-		}
-	}
-	methodCallerByLine := make(map[int]int, len(methodCallerByDeclStart))
-	for line, qual := range methodCallerByDeclStart {
-		if idx, ok := methodCallerIdxByQual[qual]; ok {
-			methodCallerByLine[line] = idx
-		}
-	}
-
-	enclosingCaller := func(line int, override *javaCallerSpan) javaCallerSpan {
+	enclosingCaller := func(line int, nodeStartByte uint32, override *javaCallerSpan) javaCallerSpan {
 		if override != nil {
 			return *override
 		}
 		bestIdx := -1
-		bestSpan := int(1<<31 - 1)
+		bestSpan := uint32(1<<32 - 1)
 		isType := func(k string) bool { return k == "class" || k == "interface" || k == "enum" }
 		for i, c := range callers {
-			if line < c.startLine || line > c.endLine {
+			if nodeStartByte < c.startByte || nodeStartByte > c.endByte {
 				continue
 			}
-			span := c.endLine - c.startLine
+			span := c.endByte - c.startByte
 			if bestIdx < 0 || span < bestSpan || (span == bestSpan && isType(callers[bestIdx].kind) && !isType(c.kind)) {
 				bestIdx = i
 				bestSpan = span
@@ -162,7 +152,7 @@ func extractJavaWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 		}
 	}
 
-	emitCallEdge := func(calleeName, calleeQual string, line int, snippet string, override *javaCallerSpan, aliases map[string]javaImportAlias) {
+	emitCallEdge := func(calleeName, calleeQual string, line int, nodeStartByte uint32, snippet string, override *javaCallerSpan, aliases map[string]javaImportAlias) {
 		if len(edges) >= maxEdgesPerFile || calleeName == "" || calleeName == "_" {
 			return
 		}
@@ -175,7 +165,7 @@ func extractJavaWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 		if !isShadowed && javaNoiseCall(calleeName, calleeQual) {
 			return
 		}
-		caller := enclosingCaller(line, override)
+		caller := enclosingCaller(line, nodeStartByte, override)
 		edges = append(edges, Edge{
 			CallerName:          caller.name,
 			CallerQualifiedName: caller.qual,
@@ -260,18 +250,18 @@ func extractJavaWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 					}
 				}
 				line, _ := nodeLineRange(n)
-				caller := enclosingCaller(line, override)
+				caller := enclosingCaller(line, n.StartByte(), override)
 				cName, cQual := resolveJavaCallee(nm, qual, caller, aliases)
-				emitCallEdge(cName, cQual, line, firstLineOfNode(n, src), override, aliases)
+				emitCallEdge(cName, cQual, line, n.StartByte(), firstLineOfNode(n, src), override, aliases)
 			}
 
 		case "explicit_constructor_invocation":
 			// `super(...)` inside a constructor.
 			if strings.HasPrefix(strings.TrimSpace(n.Text(src)), "super") {
 				line, _ := nodeLineRange(n)
-				caller := enclosingCaller(line, override)
+				caller := enclosingCaller(line, n.StartByte(), override)
 				if caller.classBase != "" {
-					emitCallEdge(caller.classBase, caller.classBase, line, firstLineOfNode(n, src), override, aliases)
+					emitCallEdge(caller.classBase, caller.classBase, line, n.StartByte(), firstLineOfNode(n, src), override, aliases)
 				}
 			}
 
@@ -280,14 +270,14 @@ func extractJavaWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 				tName := javaBaseTypeName(typeNode, lang, src)
 				if tName != "" && !javaBuiltinTypeNoise(tName) {
 					line, _ := nodeLineRange(n)
-					caller := enclosingCaller(line, override)
+					caller := enclosingCaller(line, n.StartByte(), override)
 					cName, cQual := resolveJavaCallee(tName, tName, caller, aliases)
-					emitCallEdge(cName, cQual, line, firstLineOfNode(n, src), override, aliases)
+					emitCallEdge(cName, cQual, line, n.StartByte(), firstLineOfNode(n, src), override, aliases)
 				}
 			}
 
 		case "method_reference":
-			// `Foo::bar`, `this::handle`, `super::run`
+			// `Foo::bar`, `pkg.Helper::format`, `Foo<T>::bar`, `this::handle`, `super::run`, `Foo::new`
 			parts := make([]*gotreesitter.Node, 0, 3)
 			for i := 0; i < n.ChildCount(); i++ {
 				ch := n.Child(i)
@@ -295,20 +285,27 @@ func extractJavaWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 					parts = append(parts, ch)
 				}
 			}
-			if len(parts) >= 2 {
-				recv := strings.TrimSpace(parts[0].Text(src))
+			line, _ := nodeLineRange(n)
+			caller := enclosingCaller(line, n.StartByte(), override)
+			rawRef := strings.TrimSpace(n.Text(src))
+			if len(parts) >= 1 && strings.HasSuffix(rawRef, "::new") {
+				tName := javaBaseTypeName(parts[0], lang, src)
+				if tName != "" && !javaBuiltinTypeNoise(tName) {
+					cName, cQual := resolveJavaCallee(tName, tName, caller, aliases)
+					emitCallEdge(cName, cQual, line, n.StartByte(), firstLineOfNode(n, src), override, aliases)
+				}
+			} else if len(parts) >= 2 {
 				meth := strings.TrimSpace(parts[len(parts)-1].Text(src))
-				if meth != "" && meth != "new" && !strings.ContainsAny(recv, " \t\n()") {
-					line, _ := nodeLineRange(n)
-					caller := enclosingCaller(line, override)
-					cName, cQual := resolveJavaCallee(meth, recv+"."+meth, caller, aliases)
-					emitCallEdge(cName, cQual, line, firstLineOfNode(n, src), override, aliases)
-				} else if meth == "new" {
-					tName := javaBaseTypeName(parts[0], lang, src)
-					if tName != "" && !javaBuiltinTypeNoise(tName) {
-						line, _ := nodeLineRange(n)
-						emitCallEdge(tName, tName, line, firstLineOfNode(n, src), override, aliases)
+				recvRaw := strings.TrimSpace(parts[0].Text(src))
+				recv := recvRaw
+				if recv != "this" && recv != "super" {
+					if bt := javaBaseTypeName(parts[0], lang, src); bt != "" {
+						recv = bt
 					}
+				}
+				if meth != "" && meth != "new" && !strings.ContainsAny(recv, " \t\n()<>") {
+					cName, cQual := resolveJavaCallee(meth, recv+"."+meth, caller, aliases)
+					emitCallEdge(cName, cQual, line, n.StartByte(), firstLineOfNode(n, src), override, aliases)
 				}
 			}
 
@@ -317,7 +314,7 @@ func extractJavaWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 				aName := javaLastDotSeg(strings.TrimSpace(nameNode.Text(src)))
 				if aName != "" && !javaBuiltinAnnotationNoise(aName) {
 					line, _ := nodeLineRange(n)
-					emitCallEdge(aName, aName, line, firstLineOfNode(n, src), override, aliases)
+					emitCallEdge(aName, aName, line, n.StartByte(), firstLineOfNode(n, src), override, aliases)
 				}
 			}
 
@@ -329,7 +326,7 @@ func extractJavaWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 				}
 				if bName := javaBaseTypeName(ch, lang, src); bName != "" && !javaBuiltinTypeNoise(bName) {
 					line, _ := nodeLineRange(n)
-					emitCallEdge(bName, bName, line, firstLineOfNode(n, src), override, aliases)
+					emitCallEdge(bName, bName, line, n.StartByte(), firstLineOfNode(n, src), override, aliases)
 				}
 			}
 
@@ -344,7 +341,7 @@ func extractJavaWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 					if ti != nil && ti.IsNamed() {
 						if iName := javaBaseTypeName(ti, lang, src); iName != "" && !javaBuiltinTypeNoise(iName) {
 							line, _ := nodeLineRange(n)
-							emitCallEdge(iName, iName, line, firstLineOfNode(n, src), override, aliases)
+							emitCallEdge(iName, iName, line, n.StartByte(), firstLineOfNode(n, src), override, aliases)
 						}
 					}
 				}
@@ -352,28 +349,25 @@ func extractJavaWithEdges(filePath string, src []byte) ([]Symbol, []Edge, error)
 		}
 
 		// Attribute class/method modifiers (annotations), superclass, and super_interfaces
-		// strictly to the owning class/method caller span.
+		// strictly to the owning class/method caller span (keyed by StartByte so
+		// overloaded methods and same-line nested types never collide).
 		var declOverride *javaCallerSpan
-		if typ == "class_declaration" || typ == "interface_declaration" || typ == "enum_declaration" || typ == "record_declaration" {
-			dLine, _ := nodeLineRange(n)
-			if idx, ok := classCallerByLine[dLine]; ok {
-				declOverride = &callers[idx]
-			}
-		} else if typ == "method_declaration" || typ == "constructor_declaration" {
-			dLine, _ := nodeLineRange(n)
-			if idx, ok := methodCallerByLine[dLine]; ok {
-				declOverride = &callers[idx]
-			}
+		if idx, ok := callerIdxByStartByte[n.StartByte()]; ok {
+			declOverride = &callers[idx]
 		}
 
-		// Lexical shadowing: mask static/type import aliases overridden by method
-		// parameters or block-local variable declarations.
+		// Lexical shadowing: mask static/type import aliases overridden by method/
+		// constructor/lambda parameters, block/constructor-body locals, for/enhanced-for
+		// variables, catch parameters, or try-with-resources variables.
 		childAliases := aliases
-		if typ == "block" {
+		switch typ {
+		case "block", "constructor_body", "class_body":
 			childAliases = javaMaskBlockLocalAliases(n, lang, src, aliases)
+		case "for_statement", "enhanced_for_statement", "catch_clause", "try_with_resources_statement":
+			childAliases = javaMaskHeaderVarAliases(n, lang, src, aliases)
 		}
 		var fnBodyAliases map[string]javaImportAlias
-		if typ == "method_declaration" || typ == "constructor_declaration" {
+		if typ == "method_declaration" || typ == "constructor_declaration" || typ == "lambda_expression" {
 			fnBodyAliases = javaMaskParamAliases(n, lang, src, aliases)
 		}
 		bodyNode := n.ChildByFieldName("body", lang)
@@ -407,10 +401,12 @@ func walkJavaSymbols(
 	scope string,
 	inInterface bool,
 	out *[]Symbol,
+	symMeta *[]struct {
+		startByte uint32
+		endByte   uint32
+	},
 	classes *[]javaClassInfo,
 	definedNames map[string]string,
-	classCallerByDeclStart map[int]string,
-	methodCallerByDeclStart map[int]string,
 ) {
 	if n == nil {
 		return
@@ -459,19 +455,21 @@ func walkJavaSymbols(
 				IsDef:         true,
 				IsExported:    javaHasPublicModifier(ch, lang, src),
 			})
+			*symMeta = append(*symMeta, struct {
+				startByte uint32
+				endByte   uint32
+			}{startByte: ch.StartByte(), endByte: ch.EndByte()})
 			if scope == "" {
 				definedNames[name] = qual
 			}
-			classCallerByDeclStart[sLine] = qual
 			*classes = append(*classes, javaClassInfo{
 				name:        name,
 				qual:        qual,
-				startLine:   sLine,
-				endLine:     eLine,
+				startByte:   ch.StartByte(),
 				primaryBase: extractJavaPrimaryBase(ch, lang, src),
 			})
 			if body != nil {
-				walkJavaSymbols(body, lang, src, qual, typ == "interface_declaration", out, classes, definedNames, classCallerByDeclStart, methodCallerByDeclStart)
+				walkJavaSymbols(body, lang, src, qual, typ == "interface_declaration", out, symMeta, classes, definedNames)
 			}
 
 		case "method_declaration", "constructor_declaration":
@@ -508,9 +506,10 @@ func walkJavaSymbols(
 				IsDef:         body != nil,
 				IsExported:    isPub,
 			})
-			if body != nil {
-				methodCallerByDeclStart[sLine] = qual
-			}
+			*symMeta = append(*symMeta, struct {
+				startByte uint32
+				endByte   uint32
+			}{startByte: ch.StartByte(), endByte: ch.EndByte()})
 		}
 	}
 }
@@ -563,7 +562,7 @@ func collectJavaImports(
 		if ch == nil || !ch.IsNamed() || ch.Type(lang) != "import_declaration" {
 			continue
 		}
-		raw := strings.TrimSpace(firstLineOfNode(ch, src))
+		raw := stripInlineComment(strings.TrimSpace(firstLineOfNode(ch, src)))
 		raw = strings.TrimPrefix(raw, "import ")
 		isStatic := false
 		if strings.HasPrefix(raw, "static ") {
@@ -652,17 +651,30 @@ func javaLastDotSeg(s string) string {
 	return s
 }
 
+func stripInlineComment(line string) string {
+	if idx := strings.Index(line, "//"); idx >= 0 {
+		line = line[:idx]
+	}
+	if idx := strings.Index(line, "/*"); idx >= 0 {
+		line = line[:idx]
+	}
+	return strings.TrimSpace(line)
+}
+
 func javaCompactStaticQual(full string) string {
 	parts := strings.Split(full, ".")
 	if len(parts) < 2 {
 		return ""
 	}
-	cls := parts[len(parts)-2]
-	mem := parts[len(parts)-1]
-	if len(cls) == 0 || cls[0] < 'A' || cls[0] > 'Z' || mem == "" {
+	// Preserve nested enclosing uppercase class segments (e.g. Outer.Inner.verifyToken).
+	start := len(parts) - 2
+	if len(parts[start]) == 0 || parts[start][0] < 'A' || parts[start][0] > 'Z' || parts[len(parts)-1] == "" {
 		return ""
 	}
-	return cls + "." + mem
+	for start > 0 && len(parts[start-1]) > 0 && parts[start-1][0] >= 'A' && parts[start-1][0] <= 'Z' {
+		start--
+	}
+	return strings.Join(parts[start:], ".")
 }
 
 func javaMaskParamAliases(fnNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte, parent map[string]javaImportAlias) map[string]javaImportAlias {
@@ -674,15 +686,47 @@ func javaMaskParamAliases(fnNode *gotreesitter.Node, lang *gotreesitter.Language
 		return nil
 	}
 	var shadowed []string
-	for i := 0; i < params.ChildCount(); i++ {
-		p := params.Child(i)
-		if p == nil || !p.IsNamed() {
-			continue
+	if params.Type(lang) == "identifier" {
+		if nm := strings.TrimSpace(params.Text(src)); nm != "" {
+			if _, ok := parent[nm]; ok {
+				shadowed = append(shadowed, nm)
+			}
 		}
-		if nmNode := p.ChildByFieldName("name", lang); nmNode != nil {
-			if nm := strings.TrimSpace(nmNode.Text(src)); nm != "" {
-				if _, ok := parent[nm]; ok {
-					shadowed = append(shadowed, nm)
+	} else {
+		for i := 0; i < params.ChildCount(); i++ {
+			p := params.Child(i)
+			if p == nil || !p.IsNamed() {
+				continue
+			}
+			pt := p.Type(lang)
+			if pt == "identifier" {
+				if nm := strings.TrimSpace(p.Text(src)); nm != "" {
+					if _, ok := parent[nm]; ok {
+						shadowed = append(shadowed, nm)
+					}
+				}
+				continue
+			}
+			if pt == "spread_parameter" {
+				for j := 0; j < p.ChildCount(); j++ {
+					vd := p.Child(j)
+					if vd != nil && vd.IsNamed() && vd.Type(lang) == "variable_declarator" {
+						if nmNode := vd.ChildByFieldName("name", lang); nmNode != nil {
+							if nm := strings.TrimSpace(nmNode.Text(src)); nm != "" {
+								if _, ok := parent[nm]; ok {
+									shadowed = append(shadowed, nm)
+								}
+							}
+						}
+					}
+				}
+				continue
+			}
+			if nmNode := p.ChildByFieldName("name", lang); nmNode != nil {
+				if nm := strings.TrimSpace(nmNode.Text(src)); nm != "" {
+					if _, ok := parent[nm]; ok {
+						shadowed = append(shadowed, nm)
+					}
 				}
 			}
 		}
@@ -700,6 +744,71 @@ func javaMaskParamAliases(fnNode *gotreesitter.Node, lang *gotreesitter.Language
 	return child
 }
 
+func javaMaskHeaderVarAliases(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, parent map[string]javaImportAlias) map[string]javaImportAlias {
+	if len(parent) == 0 {
+		return parent
+	}
+	var local map[string]javaImportAlias
+	mask := func(nm string) {
+		nm = strings.TrimSpace(nm)
+		if nm == "" {
+			return
+		}
+		if _, ok := parent[nm]; ok {
+			if local == nil {
+				local = make(map[string]javaImportAlias, len(parent))
+				for k, v := range parent {
+					local[k] = v
+				}
+			}
+			delete(local, nm)
+		}
+	}
+	var scan func(node *gotreesitter.Node)
+	scan = func(node *gotreesitter.Node) {
+		if node == nil {
+			return
+		}
+		switch node.Type(lang) {
+		case "variable_declarator", "resource", "catch_formal_parameter":
+			if nmNode := node.ChildByFieldName("name", lang); nmNode != nil {
+				mask(nmNode.Text(src))
+			}
+		case "enhanced_for_statement":
+			if nmNode := node.ChildByFieldName("name", lang); nmNode != nil {
+				mask(nmNode.Text(src))
+			}
+		case "for_statement":
+			if initNode := node.ChildByFieldName("init", lang); initNode != nil {
+				scan(initNode)
+			}
+		case "local_variable_declaration", "resource_specification":
+			for i := 0; i < node.ChildCount(); i++ {
+				ch := node.Child(i)
+				if ch != nil && ch.IsNamed() {
+					scan(ch)
+				}
+			}
+		case "catch_clause":
+			for i := 0; i < node.ChildCount(); i++ {
+				ch := node.Child(i)
+				if ch != nil && ch.IsNamed() && ch.Type(lang) == "catch_formal_parameter" {
+					scan(ch)
+				}
+			}
+		case "try_with_resources_statement":
+			if res := node.ChildByFieldName("resources", lang); res != nil {
+				scan(res)
+			}
+		}
+	}
+	scan(n)
+	if local != nil {
+		return local
+	}
+	return parent
+}
+
 func javaMaskBlockLocalAliases(block *gotreesitter.Node, lang *gotreesitter.Language, src []byte, parent map[string]javaImportAlias) map[string]javaImportAlias {
 	if len(parent) == 0 {
 		return parent
@@ -707,7 +816,11 @@ func javaMaskBlockLocalAliases(block *gotreesitter.Node, lang *gotreesitter.Lang
 	var local map[string]javaImportAlias
 	for i := 0; i < block.ChildCount(); i++ {
 		ch := block.Child(i)
-		if ch == nil || !ch.IsNamed() || ch.Type(lang) != "local_variable_declaration" {
+		if ch == nil || !ch.IsNamed() {
+			continue
+		}
+		ct := ch.Type(lang)
+		if ct != "local_variable_declaration" && ct != "field_declaration" {
 			continue
 		}
 		for j := 0; j < ch.ChildCount(); j++ {

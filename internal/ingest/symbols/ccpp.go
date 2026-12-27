@@ -8,13 +8,14 @@ import (
 )
 
 type ccppCallerSpan struct {
-	name       string
-	qual       string
-	kind       string
-	startLine  int
-	endLine    int
-	classQual  string
-	classBase  string
+	name      string
+	qual      string
+	kind      string
+	startLine int
+	endLine   int
+	startByte uint32
+	endByte   uint32
+	classQual string
 }
 
 func extractCCppWithEdges(langName, filePath string, src []byte) ([]Symbol, []Edge, error) {
@@ -40,19 +41,22 @@ func extractCCppWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 	}
 
 	var syms []Symbol
-	classBaseByQual := make(map[string]string, 16)
-	classCallerByDeclLine := make(map[int]string, 16)
-	walkCCppSymbols(root, lang, src, langName, nil, false, &syms, classBaseByQual, classCallerByDeclLine)
+	var symMeta []struct {
+		startByte uint32
+		endByte   uint32
+	}
+	walkCCppSymbols(root, lang, src, langName, nil, false, &syms, &symMeta)
 
 	var edges []Edge
 	fileBase := filepath.Base(filePath)
 
 	callers := make([]ccppCallerSpan, 0, len(syms))
-	classIdxByQual := make(map[string]int, len(classBaseByQual))
-	for _, s := range syms {
+	callerIdxByStartByte := make(map[uint32]int, len(syms))
+	for i, s := range syms {
 		if !s.IsDef {
 			continue
 		}
+		meta := symMeta[i]
 		switch s.Kind {
 		case "func", "method", "class", "struct":
 			cQual := ""
@@ -70,36 +74,26 @@ func extractCCppWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 				kind:      s.Kind,
 				startLine: s.StartLine,
 				endLine:   s.EndLine,
+				startByte: meta.startByte,
+				endByte:   meta.endByte,
 				classQual: cQual,
-				classBase: classBaseByQual[cQual],
 			})
-			if s.Kind == "class" || s.Kind == "struct" {
-				if _, exists := classIdxByQual[s.QualifiedName]; !exists {
-					classIdxByQual[s.QualifiedName] = idx
-				}
-			}
+			callerIdxByStartByte[meta.startByte] = idx
 		}
 	}
 
-	classCallerByLine := make(map[int]int, len(classCallerByDeclLine))
-	for line, qual := range classCallerByDeclLine {
-		if idx, ok := classIdxByQual[qual]; ok {
-			classCallerByLine[line] = idx
-		}
-	}
-
-	enclosingCaller := func(line int, override *ccppCallerSpan) ccppCallerSpan {
+	enclosingCaller := func(line int, nodeStartByte uint32, override *ccppCallerSpan) ccppCallerSpan {
 		if override != nil {
 			return *override
 		}
 		bestIdx := -1
-		bestSpan := int(1<<31 - 1)
+		bestSpan := uint32(1<<32 - 1)
 		isType := func(k string) bool { return k == "class" || k == "struct" }
 		for i, c := range callers {
-			if line < c.startLine || line > c.endLine {
+			if nodeStartByte < c.startByte || nodeStartByte > c.endByte {
 				continue
 			}
-			span := c.endLine - c.startLine
+			span := c.endByte - c.startByte
 			if bestIdx < 0 || span < bestSpan || (span == bestSpan && isType(callers[bestIdx].kind) && !isType(c.kind)) {
 				bestIdx = i
 				bestSpan = span
@@ -117,11 +111,11 @@ func extractCCppWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 		}
 	}
 
-	emitCallEdge := func(calleeName, calleeQual string, line int, snippet string, override *ccppCallerSpan) {
+	emitCallEdge := func(calleeName, calleeQual string, line int, nodeStartByte uint32, snippet string, override *ccppCallerSpan) {
 		if len(edges) >= maxEdgesPerFile || calleeName == "" || calleeName == "_" {
 			return
 		}
-		caller := enclosingCaller(line, override)
+		caller := enclosingCaller(line, nodeStartByte, override)
 		edges = append(edges, Edge{
 			CallerName:          caller.name,
 			CallerQualifiedName: caller.qual,
@@ -176,7 +170,7 @@ func extractCCppWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 
 		case "using_declaration":
 			if langName == "cpp" {
-				txt := strings.TrimSpace(firstLineOfNode(n, src))
+				txt := stripInlineComment(strings.TrimSpace(firstLineOfNode(n, src)))
 				txt = strings.TrimPrefix(txt, "using ")
 				txt = strings.TrimPrefix(txt, "namespace ")
 				txt = strings.TrimSpace(strings.TrimRight(txt, ";"))
@@ -196,7 +190,7 @@ func extractCCppWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 						continue
 					}
 					if bName, bQual := ccppBaseClassName(ch, lang, src); bName != "" {
-						emitCallEdge(bName, bQual, line, firstLineOfNode(n, src), override)
+						emitCallEdge(bName, bQual, line, n.StartByte(), firstLineOfNode(n, src), override)
 					}
 				}
 			}
@@ -204,10 +198,10 @@ func extractCCppWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 
 		case "call_expression":
 			line, _ := nodeLineRange(n)
-			caller := enclosingCaller(line, override)
+			caller := enclosingCaller(line, n.StartByte(), override)
 			calleeName, calleeQual := ccppCallTarget(n, lang, src, caller)
 			if calleeName != "" {
-				emitCallEdge(calleeName, calleeQual, line, firstLineOfNode(n, src), override)
+				emitCallEdge(calleeName, calleeQual, line, n.StartByte(), firstLineOfNode(n, src), override)
 			}
 
 		case "new_expression":
@@ -215,7 +209,7 @@ func extractCCppWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 				if tNode := n.ChildByFieldName("type", lang); tNode != nil {
 					if tName, tQual := ccppBaseClassName(tNode, lang, src); tName != "" {
 						line, _ := nodeLineRange(n)
-						emitCallEdge(tName, tQual, line, firstLineOfNode(n, src), override)
+						emitCallEdge(tName, tQual, line, n.StartByte(), firstLineOfNode(n, src), override)
 					}
 				}
 			}
@@ -223,8 +217,7 @@ func extractCCppWithEdges(langName, filePath string, src []byte) ([]Symbol, []Ed
 
 		var classOverride *ccppCallerSpan
 		if langName == "cpp" && (typ == "class_specifier" || typ == "struct_specifier") {
-			cLine, _ := nodeLineRange(n)
-			if idx, ok := classCallerByLine[cLine]; ok {
+			if idx, ok := callerIdxByStartByte[n.StartByte()]; ok {
 				classOverride = &callers[idx]
 			}
 		}
@@ -253,11 +246,19 @@ func walkCCppSymbols(
 	scope []string,
 	inClass bool,
 	out *[]Symbol,
-	classBaseByQual map[string]string,
-	classCallerByDeclLine map[int]string,
+	symMeta *[]struct {
+		startByte uint32
+		endByte   uint32
+	},
 ) {
 	if n == nil {
 		return
+	}
+	pushMeta := func(node *gotreesitter.Node) {
+		*symMeta = append(*symMeta, struct {
+			startByte uint32
+			endByte   uint32
+		}{startByte: node.StartByte(), endByte: node.EndByte()})
 	}
 	for i := 0; i < n.ChildCount(); i++ {
 		ch := n.Child(i)
@@ -269,7 +270,7 @@ func walkCCppSymbols(
 		case "translation_unit", "declaration_list", "linkage_specification",
 			"preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif",
 			"template_declaration":
-			walkCCppSymbols(ch, lang, src, langName, scope, inClass, out, classBaseByQual, classCallerByDeclLine)
+			walkCCppSymbols(ch, lang, src, langName, scope, inClass, out, symMeta)
 
 		case "namespace_definition":
 			nextScope := scope
@@ -279,23 +280,39 @@ func walkCCppSymbols(
 				}
 			}
 			if body := ch.ChildByFieldName("body", lang); body != nil {
-				walkCCppSymbols(body, lang, src, langName, nextScope, false, out, classBaseByQual, classCallerByDeclLine)
+				walkCCppSymbols(body, lang, src, langName, nextScope, false, out, symMeta)
 			}
 
 		case "function_definition":
+			prev := len(*out)
 			emitCCppFunctionDef(ch, lang, src, langName, scope, inClass, out)
+			for len(*symMeta) < len(*out) && len(*out) > prev {
+				pushMeta(ch)
+			}
 
 		case "declaration", "field_declaration":
-			emitCCppDeclarationWithBases(ch, lang, src, langName, scope, inClass, out, classBaseByQual, classCallerByDeclLine)
+			prev := len(*out)
+			emitCCppDeclarationWithMeta(ch, lang, src, langName, scope, inClass, out, symMeta)
+			for len(*symMeta) < len(*out) && len(*out) > prev {
+				pushMeta(ch)
+			}
 
 		case "struct_specifier", "union_specifier", "class_specifier":
-			emitCCppAggregateWithBases(ch, lang, src, langName, scope, out, classBaseByQual, classCallerByDeclLine)
+			emitCCppAggregateWithMeta(ch, lang, src, langName, scope, out, symMeta)
 
 		case "enum_specifier":
+			prev := len(*out)
 			emitCCppEnum(ch, lang, src, langName, scope, out)
+			for len(*symMeta) < len(*out) && len(*out) > prev {
+				pushMeta(ch)
+			}
 
 		case "type_definition":
+			prev := len(*out)
 			emitCCppTypedef(ch, lang, src, langName, scope, out)
+			for len(*symMeta) < len(*out) && len(*out) > prev {
+				pushMeta(ch)
+			}
 
 		case "preproc_function_def":
 			if nameNode := ch.ChildByFieldName("name", lang); nameNode != nil {
@@ -313,6 +330,7 @@ func walkCCppSymbols(
 						IsDef:         true,
 						IsExported:    true,
 					})
+					pushMeta(ch)
 				}
 			}
 
@@ -334,13 +352,14 @@ func walkCCppSymbols(
 						IsDef:         true,
 						IsExported:    true,
 					})
+					pushMeta(ch)
 				}
 			}
 		}
 	}
 }
 
-func emitCCppDeclarationWithBases(
+func emitCCppDeclarationWithMeta(
 	n *gotreesitter.Node,
 	lang *gotreesitter.Language,
 	src []byte,
@@ -348,9 +367,17 @@ func emitCCppDeclarationWithBases(
 	scope []string,
 	inClass bool,
 	out *[]Symbol,
-	classBaseByQual map[string]string,
-	classCallerByDeclLine map[int]string,
+	symMeta *[]struct {
+		startByte uint32
+		endByte   uint32
+	},
 ) {
+	pushMeta := func(node *gotreesitter.Node) {
+		*symMeta = append(*symMeta, struct {
+			startByte uint32
+			endByte   uint32
+		}{startByte: node.StartByte(), endByte: node.EndByte()})
+	}
 	for i := 0; i < n.ChildCount(); i++ {
 		ch := n.Child(i)
 		if ch == nil || !ch.IsNamed() {
@@ -358,9 +385,13 @@ func emitCCppDeclarationWithBases(
 		}
 		switch ch.Type(lang) {
 		case "struct_specifier", "union_specifier", "class_specifier":
-			emitCCppAggregateWithBases(ch, lang, src, langName, scope, out, classBaseByQual, classCallerByDeclLine)
+			emitCCppAggregateWithMeta(ch, lang, src, langName, scope, out, symMeta)
 		case "enum_specifier":
+			prev := len(*out)
 			emitCCppEnum(ch, lang, src, langName, scope, out)
+			for len(*symMeta) < len(*out) && len(*out) > prev {
+				pushMeta(ch)
+			}
 		}
 	}
 	for i := 0; i < n.ChildCount(); i++ {
@@ -398,18 +429,21 @@ func emitCCppDeclarationWithBases(
 			IsDef:         false,
 			IsExported:    !cHasStaticKeyword(n, lang, src),
 		})
+		pushMeta(n)
 	}
 }
 
-func emitCCppAggregateWithBases(
+func emitCCppAggregateWithMeta(
 	n *gotreesitter.Node,
 	lang *gotreesitter.Language,
 	src []byte,
 	langName string,
 	scope []string,
 	out *[]Symbol,
-	classBaseByQual map[string]string,
-	classCallerByDeclLine map[int]string,
+	symMeta *[]struct {
+		startByte uint32
+		endByte   uint32
+	},
 ) {
 	body := n.ChildByFieldName("body", lang)
 	if body == nil {
@@ -424,9 +458,8 @@ func emitCCppAggregateWithBases(
 	if n.Type(lang) == "class_specifier" {
 		kind = "class"
 	}
-	qual := ""
 	if name != "" {
-		qual = joinScope("::", scope, name)
+		qual := joinScope("::", scope, name)
 		sLine, eLine := nodeLineRange(n)
 		*out = append(*out, Symbol{
 			Name:          name,
@@ -439,39 +472,18 @@ func emitCCppAggregateWithBases(
 			IsDef:         true,
 			IsExported:    true,
 		})
-		if langName == "cpp" {
-			classCallerByDeclLine[sLine] = qual
-			if base := extractCppPrimaryBase(n, lang, src); base != "" {
-				classBaseByQual[qual] = base
-			}
-		}
+		*symMeta = append(*symMeta, struct {
+			startByte uint32
+			endByte   uint32
+		}{startByte: n.StartByte(), endByte: n.EndByte()})
 	}
 	if langName == "cpp" {
 		nextScope := scope
 		if name != "" {
 			nextScope = append(append([]string(nil), scope...), name)
 		}
-		walkCCppSymbols(body, lang, src, langName, nextScope, true, out, classBaseByQual, classCallerByDeclLine)
+		walkCCppSymbols(body, lang, src, langName, nextScope, true, out, symMeta)
 	}
-}
-
-func extractCppPrimaryBase(classNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
-	for i := 0; i < classNode.ChildCount(); i++ {
-		ch := classNode.Child(i)
-		if ch == nil || !ch.IsNamed() || ch.Type(lang) != "base_class_clause" {
-			continue
-		}
-		for j := 0; j < ch.ChildCount(); j++ {
-			b := ch.Child(j)
-			if b == nil || !b.IsNamed() {
-				continue
-			}
-			if nm, _ := ccppBaseClassName(b, lang, src); nm != "" {
-				return nm
-			}
-		}
-	}
-	return ""
 }
 
 func ccppBaseClassName(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (name, qual string) {
@@ -522,25 +534,16 @@ func ccppCallTarget(n *gotreesitter.Node, lang *gotreesitter.Language, src []byt
 			if at == "this" && caller.classQual != "" {
 				return nm, caller.classQual + "::" + nm
 			}
-			if at != "" && len(at) <= 64 && !strings.ContainsAny(at, " \t\n()") {
+			if at != "" && len(at) <= 64 && !strings.ContainsAny(at, " \t\n().->") {
 				return nm, at + "." + nm
 			}
 		}
 		return nm, nm
 
 	case "qualified_identifier":
-		raw := strings.TrimSpace(fnNode.Text(src))
-		if idx := strings.IndexByte(raw, '<'); idx >= 0 {
-			// Handle template helpers like `std::make_unique<T>(...)` / `foo<int>(...)`.
-			raw = strings.TrimSpace(raw[:idx])
-		}
+		raw := stripCppTemplateArgs(strings.TrimSpace(fnNode.Text(src)))
 		if sep := strings.LastIndex(raw, "::"); sep >= 0 && sep+2 < len(raw) {
-			nm := raw[sep+2:]
-			// Keep `ns::Class::method` receiver-compatible (`Class::method`).
-			if compact := rustCompactTypeMethodQual(raw); compact != "" {
-				return nm, compact
-			}
-			return nm, raw
+			return raw[sep+2:], raw
 		}
 		return raw, raw
 
@@ -557,4 +560,31 @@ func ccppCallTarget(n *gotreesitter.Node, lang *gotreesitter.Language, src []byt
 		return tsExtractCalleeExpr(fnNode, lang, src)
 	}
 	return "", ""
+}
+
+// stripCppTemplateArgs removes balanced `<...>` template argument spans while
+// preserving qualified `::` segments (e.g. `std::vector<int>::push_back` ->
+// `std::vector::push_back`).
+func stripCppTemplateArgs(s string) string {
+	if !strings.ContainsRune(s, '<') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '<':
+			depth++
+		case '>':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 {
+				b.WriteByte(s[i])
+			}
+		}
+	}
+	return strings.TrimSpace(b.String())
 }

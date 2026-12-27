@@ -115,3 +115,75 @@ interface Auditable {
 		t.Fatalf("EdgesVersionForLang(java) = %q, want %q", got, javaEdgesVersion)
 	}
 }
+
+func TestExtractWithEdges_JavaReviewFixes(t *testing.T) {
+	src := []byte(`package com.example;
+
+import com.example.core.Helper; // trailing comment must not corrupt import
+import static com.example.Outer.Inner.verifyToken;
+
+public class Service {
+    public Service(String verifyToken) {
+        verifyToken();
+    }
+
+    @Transactional
+    public void run(int x) {
+        Runnable r = Helper::new;
+        Runnable r2 = com.example.pkg.Helper::format;
+        for (int verifyToken = 0; verifyToken < x; verifyToken++) {
+            verifyToken();
+        }
+    }
+
+    @Secured("ADMIN")
+    public void run(String s) {
+        try {
+            verifyToken();
+        } catch (RuntimeException verifyToken) {
+            verifyToken();
+        }
+    }
+}
+`)
+	_, edges, err := ExtractWithEdges("java", "src/Service.java", src)
+	if err != nil {
+		t.Fatalf("ExtractWithEdges: %v", err)
+	}
+	hasEdge := func(kind, caller, callee, qual string) bool {
+		for _, e := range edges {
+			if e.Kind == kind && e.CallerQualifiedName == caller && e.CalleeName == callee && (qual == "" || e.CalleeQualifiedName == qual) {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasEdge("imports", "src/Service.java", "Helper", "com.example.core.Helper") {
+		t.Fatalf("trailing comment corrupted Java import; edges=%+v", edges)
+	}
+	if !hasEdge("imports", "src/Service.java", "verifyToken", "com.example.Outer.Inner.verifyToken") {
+		t.Fatalf("nested static import missing; edges=%+v", edges)
+	}
+	if !hasEdge("calls", "Service.run", "Helper", "Helper") {
+		t.Fatalf("missing Helper::new constructor ref edge; edges=%+v", edges)
+	}
+	if !hasEdge("calls", "Service.run", "format", "Helper.format") {
+		t.Fatalf("expected pkg.Helper::format normalized to Helper.format; edges=%+v", edges)
+	}
+	// @Secured must attribute to the second overload's line span, not the first.
+	for _, e := range edges {
+		if e.Kind == "calls" && e.CalleeName == "Secured" {
+			if e.CallerStartLine < 18 {
+				t.Fatalf("expected @Secured attributed to second run() overload (line>=18), got callerStartLine=%d edge=%+v", e.CallerStartLine, e)
+			}
+		}
+	}
+	// Constructor param shadowing must suppress static import resolution.
+	if hasEdge("calls", "Service.Service", "verifyToken", "Outer.Inner.verifyToken") {
+		t.Fatalf("constructor param verifyToken must shadow static import; edges=%+v", edges)
+	}
+	// Nested static import resolution must preserve Outer.Inner.verifyToken inside try block.
+	if !hasEdge("calls", "Service.run", "verifyToken", "Outer.Inner.verifyToken") {
+		t.Fatalf("expected unshadowed nested static import Outer.Inner.verifyToken; edges=%+v", edges)
+	}
+}

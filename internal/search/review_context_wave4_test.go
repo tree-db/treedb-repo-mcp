@@ -122,4 +122,16 @@ public class BaseGuard {
 	if res.TestCoverage == nil || !slices.Contains(res.TestCoverage.ExistingTestCallers, "src/test/java/com/acme/BaseGuardTest.java") {
 		t.Fatalf("expected BaseGuardTest.java in ExistingTestCallers, got %+v", res.TestCoverage)
 	}
+
+	// Production files ending in lowercase "test.java" / "tests.java" must NOT be classified as test files.
+	for _, prod := range []string{"src/Contest.java", "src/Latest.java", "src/Attests.java"} {
+		if store.IsTestSourcePath(prod) {
+			t.Errorf("expected production file %q NOT classified as test file", prod)
+		}
+	}
+	for _, tst := range []string{"src/AuthTest.java", "src/AuthTests.java", "src/AuthTestCase.java", "src/foo_test.cpp"} {
+		if !store.IsTestSourcePath(tst) {
+			t.Errorf("expected test file %q classified as test file", tst)
+		}
+	}
 }

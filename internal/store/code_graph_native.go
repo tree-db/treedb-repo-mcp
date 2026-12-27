@@ -159,7 +159,8 @@ func (v *NativeGraphView) Close() error {
 
 // IsTestSourcePath reports whether a repo-relative source path is a test file.
 func IsTestSourcePath(path string) bool {
-	base := strings.ToLower(filepath.Base(path))
+	origBase := filepath.Base(path)
+	base := strings.ToLower(origBase)
 	if strings.HasSuffix(base, "_test.go") ||
 		strings.HasSuffix(base, "_test.c") ||
 		strings.HasSuffix(base, "_test.cc") ||
@@ -168,9 +169,9 @@ func IsTestSourcePath(path string) bool {
 		strings.HasSuffix(base, "_test.py") ||
 		strings.HasPrefix(base, "test_") ||
 		base == "conftest.py" ||
-		strings.HasSuffix(base, "test.java") ||
-		strings.HasSuffix(base, "tests.java") ||
-		strings.HasSuffix(base, "testcase.java") ||
+		strings.HasSuffix(origBase, "Test.java") ||
+		strings.HasSuffix(origBase, "Tests.java") ||
+		strings.HasSuffix(origBase, "TestCase.java") ||
 		strings.Contains(base, ".test.") ||
 		strings.Contains(base, ".spec.") {
 		return true
