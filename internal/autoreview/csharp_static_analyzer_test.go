@@ -2,6 +2,7 @@ package autoreview
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 )
@@ -122,5 +123,34 @@ esac
 	d := res.Diagnostics[0]
 	if d.Rule != "roslyn/SCS0005" || d.Severity != "high" || d.Category != "security" || !d.InDiffHunk {
 		t.Fatalf("unexpected diagnostic: %+v", d)
+	}
+}
+
+func TestCSharpStaticAnalyzer_UnscopedMSBuildErrorFailsClosed(t *testing.T) {
+	_, sawIn, sawOther, err := parseMSBuildDiagnostics(
+		"Auth.cs(1,1): error CS0103: Missing\nMSBUILD : error MSB1009: Project file does not exist.\n",
+		"/tmp/wt",
+		map[string]struct{}{"Auth.cs": {}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawIn || !sawOther {
+		t.Fatalf("expected sawIn=true sawOther=true, got %v %v", sawIn, sawOther)
+	}
+}
+
+func TestFindCoveringCSProjects_Nested(t *testing.T) {
+	root := t.TempDir()
+	projDir := root + "/src/App"
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(projDir+"/App.csproj", []byte(`<Project Sdk="Microsoft.NET.Sdk"></Project>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	projs := findCoveringCSProjects(root, []string{"src/App/Auth.cs", "src/App/Sub/Util.cs"})
+	if len(projs) != 1 || projs[0] != "src/App/App.csproj" {
+		t.Fatalf("expected [src/App/App.csproj], got %v", projs)
 	}
 }

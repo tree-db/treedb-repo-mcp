@@ -37,9 +37,14 @@ var csharpToolAllowedEnvKeys = []string{
 // `Services/Auth.cs(12,5): warning CS0168: The variable 'x' is declared... [src/App/App.csproj]`
 var msbuildDiagRe = regexp.MustCompile(`^(.+?)\((\d+)(?:,\d+)?\):\s+(error|warning)\s+([A-Za-z]+\d+):\s*(.+?)(?:\s+\[([^\]]+)\])?$`)
 
+// msbuildAnyErrorRe catches project-level / locationless MSBuild failures so a
+// partial build failure is never mistaken for a completed source analysis.
+var msbuildAnyErrorRe = regexp.MustCompile(`(?i)\berror\s+[A-Za-z]+\d+\s*:`)
+
 // CSharpStaticAnalyzer implements an opt-in, explicitly sandboxed StaticAnalyzer
-// for C# .NET repositories. It runs `dotnet build --no-restore --nologo` with
-// per-invocation temporary output directories and disabled auto-import props.
+// for C# .NET repositories. It runs `dotnet build --nologo` on the explicit
+// covering `.csproj` targets using per-project isolated ArtifactsPath output
+// directories and disabled MSBuild auto-imports.
 //
 // Security note: because MSBuild projects and Roslyn analyzers can execute
 // arbitrary build tasks and code generators, CSharpStaticAnalyzer is NOT
@@ -49,10 +54,16 @@ var msbuildDiagRe = regexp.MustCompile(`^(.+?)\((\d+)(?:,\d+)?\):\s+(error|warni
 // across all directories (rejecting symlinks, UTF-16/oversized project files,
 // Directory.Build.*, custom SDKs, <Analyzer>, <Import>, <Sdk>, <Target>,
 // <UsingTask>, <Exec>, build events, and Custom*Targets).
+//
+// Restore policy: fresh detached worktrees have no `project.assets.json`. Set
+// AllowRestore=true inside an offline/sandboxed runner (with NuGetPackages
+// pre-seeded) to run `dotnet restore --locked-mode` into the same isolated
+// ArtifactsPath before `dotnet build --no-restore`.
 type CSharpStaticAnalyzer struct {
 	Timeout               time.Duration
 	DotnetBin             string
 	AllowUntrustedMSBuild bool
+	AllowRestore          bool
 	Env                   []string
 	Logf                  func(string, ...any)
 }
@@ -69,12 +80,13 @@ func (a *CSharpStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyz
 	var timeout time.Duration
 	var binOverride string
 	var env []string
-	var allowUntrusted bool
+	var allowUntrusted, allowRestore bool
 	if a != nil {
 		timeout = a.Timeout
 		binOverride = a.DotnetBin
 		env = a.Env
 		allowUntrusted = a.AllowUntrustedMSBuild
+		allowRestore = a.AllowRestore
 	}
 	var guard func(string) error
 	if !allowUntrusted {
@@ -97,17 +109,70 @@ func (a *CSharpStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyz
 				"MSBUILDDISABLENODEREUSE=1",
 			)
 			run := func(rctx context.Context, binPath, worktreeDir string, relFiles []string, allowed map[string]struct{}) ([]StaticDiagnostic, error) {
-				// Distinct obj/bin temp dir per invocation so head never pollutes base.
-				outDir, err := os.MkdirTemp("", "treedb-dotnet-out-*")
-				if err != nil {
-					return nil, err
+				projects := findCoveringCSProjects(worktreeDir, relFiles)
+				if len(projects) == 0 {
+					return nil, fmt.Errorf("no covering .csproj found for changed C# files")
 				}
-				defer os.RemoveAll(outDir)
-				return runDotnetBuildDiagnostics(rctx, binPath, runEnv, worktreeDir, outDir, allowed)
+				var allDiags []StaticDiagnostic
+				for _, proj := range projects {
+					// Distinct ArtifactsPath per project+invocation so multi-project builds
+					// and head/base runs never overwrite each other's project.assets.json.
+					artifactsDir, err := os.MkdirTemp("", "treedb-dotnet-artifacts-*")
+					if err != nil {
+						return nil, err
+					}
+					diags, bErr := runDotnetBuildDiagnostics(rctx, binPath, runEnv, worktreeDir, proj, artifactsDir, allowRestore, allowed)
+					_ = os.RemoveAll(artifactsDir)
+					if bErr != nil {
+						return nil, bErr
+					}
+					allDiags = append(allDiags, diags...)
+				}
+				return allDiags, nil
 			}
 			return run, nil, nil
 		},
 	})
+}
+
+func findCoveringCSProjects(worktreeDir string, relFiles []string) []string {
+	seen := make(map[string]struct{})
+	var projects []string
+	for _, rel := range relFiles {
+		dir := filepath.Dir(filepath.FromSlash(rel))
+		for {
+			absDir := filepath.Join(worktreeDir, dir)
+			entries, err := os.ReadDir(absDir)
+			if err == nil {
+				var foundInDir string
+				for _, e := range entries {
+					if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".csproj") {
+						foundInDir = filepath.ToSlash(filepath.Join(dir, e.Name()))
+						if strings.HasPrefix(foundInDir, "./") {
+							foundInDir = strings.TrimPrefix(foundInDir, "./")
+						}
+						break
+					}
+				}
+				if foundInDir != "" {
+					if _, ok := seen[foundInDir]; !ok {
+						seen[foundInDir] = struct{}{}
+						projects = append(projects, foundInDir)
+					}
+					break
+				}
+			}
+			if dir == "." || dir == "" || dir == string(filepath.Separator) {
+				break
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return projects
 }
 
 func checkCSharpWorktreeSafe(worktreeDir string) error {
@@ -276,23 +341,37 @@ func runDotnetBuildDiagnostics(
 	dotnetBin string,
 	env []string,
 	worktreeRoot string,
-	outDir string,
+	projectRel string,
+	artifactsDir string,
+	allowRestore bool,
 	allowed map[string]struct{},
 ) ([]StaticDiagnostic, error) {
-	args := []string{
-		"build",
-		"--no-restore",
-		"--nologo",
-		"--verbosity", "quiet",
+	sharedProps := []string{
 		"-p:UseSharedCompilation=false",
 		"-p:MSBuildEnableWorkloadResolver=false",
 		"-p:ImportDirectoryBuildProps=false",
 		"-p:ImportDirectoryBuildTargets=false",
 		"-p:ImportProjectExtensionProps=false",
 		"-p:ImportProjectExtensionTargets=false",
-		"-p:BaseIntermediateOutputPath=" + filepath.Join(outDir, "obj") + string(filepath.Separator),
-		"-p:OutputPath=" + filepath.Join(outDir, "bin") + string(filepath.Separator),
+		"-p:UseArtifactsOutput=true",
+		"-p:ArtifactsPath=" + artifactsDir,
 	}
+	if allowRestore {
+		restoreArgs := append([]string{"restore", projectRel, "--locked-mode", "--nologo", "--verbosity", "quiet"}, sharedProps...)
+		_, rStderr, _, _, rErr := execReadOnlyTool(
+			ctx, dotnetBin, restoreArgs, env, worktreeRoot, defaultWave4MaxOutBytes, maxGoStaticStderrBytes,
+		)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if rErr != nil {
+			if msg := strings.TrimSpace(rStderr); msg != "" {
+				return nil, fmt.Errorf("dotnet restore: %w: %s", rErr, msg)
+			}
+			return nil, fmt.Errorf("dotnet restore: %w", rErr)
+		}
+	}
+	args := append([]string{"build", projectRel, "--no-restore", "--nologo", "--verbosity", "quiet"}, sharedProps...)
 	stdoutStr, stderrStr, stdoutTrunc, stderrTrunc, runErr := execReadOnlyTool(
 		ctx, dotnetBin, args, env, worktreeRoot, defaultWave4MaxOutBytes, maxGoStaticStderrBytes,
 	)
@@ -302,13 +381,13 @@ func runDotnetBuildDiagnostics(
 	if stdoutTrunc || stderrTrunc {
 		return nil, fmt.Errorf("dotnet build output exceeded limit")
 	}
-	diags, sawInScopeErr, sawOutOfScopeErr, scanErr := parseMSBuildDiagnostics(stdoutStr+"\n"+stderrStr, worktreeRoot, allowed)
+	diags, sawInScopeErr, sawUnscopedOrOtherErr, scanErr := parseMSBuildDiagnostics(stdoutStr+"\n"+stderrStr, worktreeRoot, allowed)
 	if scanErr != nil {
 		return nil, fmt.Errorf("parse dotnet diagnostics: %w", scanErr)
 	}
-	// Fail closed if an out-of-scope compile error aborted the build or if the
-	// non-zero exit did not correspond to parsed in-scope compiler errors.
-	if runErr != nil && (!sawInScopeErr || sawOutOfScopeErr) {
+	// Fail closed if any project-level/locationless or out-of-scope error occurred,
+	// or if a non-zero exit did not correspond to parsed in-scope compiler errors.
+	if runErr != nil && (!sawInScopeErr || sawUnscopedOrOtherErr) {
 		if msg := strings.TrimSpace(stderrStr); msg != "" {
 			return nil, fmt.Errorf("%w: %s", runErr, msg)
 		}
@@ -323,13 +402,16 @@ func runDotnetBuildDiagnostics(
 func parseMSBuildDiagnostics(output, worktreeRoot string, allowed map[string]struct{}) ([]StaticDiagnostic, bool, bool, error) {
 	var diags []StaticDiagnostic
 	sawInScopeErr := false
-	sawOutOfScopeErr := false
+	sawOtherErr := false
 	scanner := bufio.NewScanner(strings.NewReader(output))
 	scanner.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		m := msbuildDiagRe.FindStringSubmatch(line)
 		if m == nil {
+			if msbuildAnyErrorRe.MatchString(line) {
+				sawOtherErr = true
+			}
 			continue
 		}
 		rawPath, lineStr, level, code, msg, projPath := strings.TrimSpace(m[1]), m[2], strings.ToLower(m[3]), strings.ToUpper(m[4]), strings.TrimSpace(m[5]), strings.TrimSpace(m[6])
@@ -343,14 +425,14 @@ func parseMSBuildDiagnostics(output, worktreeRoot string, allowed map[string]str
 		relPath := relWorktreePath(basePath, worktreeRoot)
 		if relPath == "" || msg == "" {
 			if level == "error" {
-				sawOutOfScopeErr = true
+				sawOtherErr = true
 			}
 			continue
 		}
 		if len(allowed) > 0 {
 			if _, ok := allowed[relPath]; !ok {
 				if level == "error" {
-					sawOutOfScopeErr = true
+					sawOtherErr = true
 				}
 				continue
 			}
@@ -375,7 +457,7 @@ func parseMSBuildDiagnostics(output, worktreeRoot string, allowed map[string]str
 			Message:  msg,
 		})
 	}
-	return diags, sawInScopeErr, sawOutOfScopeErr, scanner.Err()
+	return diags, sawInScopeErr, sawOtherErr, scanner.Err()
 }
 
 func classifyMSBuildDiagnostic(level, code string) (severity, category string) {

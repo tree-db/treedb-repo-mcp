@@ -105,13 +105,6 @@ func runWave4StaticAnalyzer(ctx context.Context, req StaticAnalyzeRequest, spec 
 	if len(changedFiles) == 0 {
 		return skippedStaticResult(spec.Name, effLang, start, fmt.Sprintf("no changed %s files", effLang)), nil
 	}
-	maxFiles := spec.MaxFiles
-	if maxFiles <= 0 {
-		maxFiles = defaultWave4MaxFiles
-	}
-	if len(changedFiles) > maxFiles {
-		changedFiles = changedFiles[:maxFiles]
-	}
 
 	headDir, headCleanup, err := createTempWorktree(runCtx, repoDir, headNorm, "treedb-"+spec.Name+"-head-*")
 	if err != nil {
@@ -124,9 +117,18 @@ func runWave4StaticAnalyzer(ctx context.Context, req StaticAnalyzeRequest, spec 
 			return skippedStaticResult(spec.Name, effLang, start, guardErr.Error()), nil
 		}
 	}
+	// Filter existing head files BEFORE applying the file cap so deletions do not
+	// consume the analysis budget.
 	headFiles := filterExistingWorktreeFiles(headDir, changedFiles)
 	if len(headFiles) == 0 {
 		return skippedStaticResult(spec.Name, effLang, start, fmt.Sprintf("no changed %s files exist at head_sha", effLang)), nil
+	}
+	maxFiles := spec.MaxFiles
+	if maxFiles <= 0 {
+		maxFiles = defaultWave4MaxFiles
+	}
+	if len(headFiles) > maxFiles {
+		headFiles = headFiles[:maxFiles]
 	}
 	headAllowed := makePathSet(headFiles)
 
@@ -165,14 +167,15 @@ func runWave4StaticAnalyzer(ctx context.Context, req StaticAnalyzeRequest, spec 
 			}
 		}
 
-		// Map renamed head paths back to their base paths so pure renames do not
-		// surface pre-existing findings as net-new diagnostics. Fail closed on error.
-		renameOldToNew, renameErr := collectGitRenameMapStrict(runCtx, repoDir, baseNorm, headNorm)
+		// Map renamed AND copied head paths back to their base sources (including
+		// unchanged copy sources via -C --find-copies-harder), preserving multiple
+		// destinations per source. Fail closed on error.
+		copyOldToNews, renameErr := collectGitRenameCopyMapStrict(runCtx, repoDir, baseNorm, headNorm)
 		if renameErr != nil {
 			return skippedStaticResult(spec.Name, effLang, start, fmt.Sprintf("baseline rename lookup failed: %v", renameErr)), nil
 		}
-		baseCandidates := make([]string, 0, len(changedFiles))
-		baseSeen := make(map[string]struct{}, len(changedFiles))
+		baseCandidates := make([]string, 0, len(headFiles))
+		baseSeen := make(map[string]struct{}, len(headFiles))
 		addBase := func(p string) {
 			if p == "" {
 				return
@@ -182,12 +185,18 @@ func runWave4StaticAnalyzer(ctx context.Context, req StaticAnalyzeRequest, spec 
 				baseCandidates = append(baseCandidates, p)
 			}
 		}
-		for _, f := range changedFiles {
+		for _, f := range headFiles {
 			addBase(f)
 		}
-		for oldPath, newPath := range renameOldToNew {
-			if _, ok := headAllowed[newPath]; ok && matchesAnyExt(oldPath, spec.Extensions) {
-				addBase(oldPath)
+		for oldPath, newPaths := range copyOldToNews {
+			if !matchesAnyExt(oldPath, spec.Extensions) {
+				continue
+			}
+			for _, np := range newPaths {
+				if _, ok := headAllowed[np]; ok {
+					addBase(oldPath)
+					break
+				}
 			}
 		}
 		sort.Strings(baseCandidates)
@@ -199,17 +208,20 @@ func runWave4StaticAnalyzer(ctx context.Context, req StaticAnalyzeRequest, spec 
 			if rErr != nil {
 				return skippedStaticResult(spec.Name, effLang, start, fmt.Sprintf("%s (base): %v", spec.DefaultBin, rErr)), nil
 			}
-			// Preserve baseline entries for oldPath when oldPath still exists at head
-			// (copy or rename+add) while also mapping renamed/copied targets.
+			// Keep oldPath's own baseline entry when it still exists at head, and emit
+			// mapped entries for every renamed/copied destination present in headAllowed.
 			expandedBase := make([]StaticDiagnostic, 0, len(baseDiags))
 			for _, bd := range baseDiags {
-				if newPath, renamed := renameOldToNew[bd.Path]; renamed {
-					if _, stillInHead := headAllowed[bd.Path]; stillInHead {
-						expandedBase = append(expandedBase, bd)
-					}
-					bd.Path = newPath
+				if _, stillInHead := headAllowed[bd.Path]; stillInHead || len(copyOldToNews[bd.Path]) == 0 {
+					expandedBase = append(expandedBase, bd)
 				}
-				expandedBase = append(expandedBase, bd)
+				for _, np := range copyOldToNews[bd.Path] {
+					if _, ok := headAllowed[np]; ok {
+						mapped := bd
+						mapped.Path = np
+						expandedBase = append(expandedBase, mapped)
+					}
+				}
 			}
 			if len(expandedBase) > 0 {
 				netNew = filterNetNewDiagnostics(headDiags, expandedBase, req.DiffHunks)
@@ -232,6 +244,39 @@ func runWave4StaticAnalyzer(ctx context.Context, req StaticAnalyzeRequest, spec 
 		Diagnostics: combined,
 		DurationMs:  time.Since(start).Milliseconds(),
 	}, nil
+}
+
+func collectGitRenameCopyMapStrict(ctx context.Context, repoDir, baseSHA, headSHA string) (map[string][]string, error) {
+	out, err := runGitCommand(ctx, repoDir, "diff-tree", "-r", "--no-commit-id", "-M", "-C", "--find-copies-harder", "--name-status", "-z", baseSHA, headSHA)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	res := make(map[string][]string)
+	tokens := strings.Split(string(out), "\x00")
+	for i := 0; i < len(tokens); {
+		status := tokens[i]
+		if status == "" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
+			if i+2 >= len(tokens) {
+				break
+			}
+			oldClean, okOld := validateCitedPath(tokens[i+1])
+			newClean, okNew := validateCitedPath(tokens[i+2])
+			if okOld && okNew && oldClean != newClean {
+				res[oldClean] = append(res[oldClean], newClean)
+			}
+			i += 3
+			continue
+		}
+		i += 2
+	}
+	return res, nil
 }
 
 func makePathSet(files []string) map[string]struct{} {

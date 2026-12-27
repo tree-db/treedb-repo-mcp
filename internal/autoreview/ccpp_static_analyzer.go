@@ -53,7 +53,9 @@ func (a *CCppStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeR
 	if norm != "c" && norm != "cpp" {
 		norm = "cpp"
 	}
-	exts := []string{".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx"}
+	// Give each changed path one owner across C and C++ dispatches so mixed
+	// C/C++ reviews never run cppcheck twice on `.c`/`.h` files.
+	exts := []string{".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx"}
 	if norm == "c" {
 		exts = []string{".c", ".h"}
 	}

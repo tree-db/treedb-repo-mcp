@@ -191,3 +191,23 @@ func TestJavaStaticAnalyzer_NonZeroEmptyFailClosed(t *testing.T) {
 		t.Fatalf("expected fail-closed skip on exit 2, got %+v", res)
 	}
 }
+
+func TestCollectGitRenameCopyMapStrict_UnchangedSourceMultiDest(t *testing.T) {
+	body := "class Base {\n    void a() {}\n    void b() {}\n    void c() {}\n    void d() {}\n}\n"
+	repoDir, baseSHA, headSHA := initAnalyzerTestGitRepo(t,
+		map[string]string{"src/Base.java": body},
+		map[string]string{
+			"src/Base.java":  body,
+			"src/Copy1.java": body,
+			"src/Copy2.java": body,
+		},
+	)
+	m, err := collectGitRenameCopyMapStrict(context.Background(), repoDir, baseSHA, headSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dests := m["src/Base.java"]
+	if len(dests) != 2 {
+		t.Fatalf("expected 2 copy destinations for src/Base.java, got %v", m)
+	}
+}
