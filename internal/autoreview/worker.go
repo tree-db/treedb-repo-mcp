@@ -276,11 +276,40 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		}); rErr != nil {
 			return nil, fmt.Errorf("autoreview: register default scala static analyzer: %w", rErr)
 		}
-		// Note: RustStaticAnalyzer (cargo/rustc), CCppStaticAnalyzer (cppcheck #include
-		// reads), CSharpStaticAnalyzer (dotnet/MSBuild), and PHPStaticAnalyzer (phpstan)
-		// can read host files or execute build scripts/tasks/autoloaders, so they are
-		// intentionally opt-in via explicit ManagerConfig.StaticAnalyzers registration
-		// inside a sandboxed runner.
+		// When static_analysis_sandbox = "bwrap" is explicitly configured, also
+		// register the sandboxed Rust, C/C++, C#, and PHP analyzers wrapped in
+		// Linux bubblewrap (--unshare-net --unshare-pid --ro-bind worktree).
+		if strings.EqualFold(strings.TrimSpace(cfg.Config.StaticAnalysisSandbox), "bwrap") {
+			sb := StaticSandboxConfig{Mode: "bwrap"}
+			if rErr := reg.Register(&RustStaticAnalyzer{
+				Timeout: saTimeout,
+				Sandbox: sb,
+				Logf:    cfg.Logf,
+			}); rErr != nil {
+				return nil, fmt.Errorf("autoreview: register sandboxed rust static analyzer: %w", rErr)
+			}
+			if rErr := reg.Register(&CCppStaticAnalyzer{
+				Timeout: saTimeout,
+				Sandbox: sb,
+				Logf:    cfg.Logf,
+			}); rErr != nil {
+				return nil, fmt.Errorf("autoreview: register sandboxed c/cpp static analyzer: %w", rErr)
+			}
+			if rErr := reg.Register(&CSharpStaticAnalyzer{
+				Timeout: saTimeout,
+				Sandbox: sb,
+				Logf:    cfg.Logf,
+			}); rErr != nil {
+				return nil, fmt.Errorf("autoreview: register sandboxed csharp static analyzer: %w", rErr)
+			}
+			if rErr := reg.Register(&PHPStaticAnalyzer{
+				Timeout: saTimeout,
+				Sandbox: sb,
+				Logf:    cfg.Logf,
+			}); rErr != nil {
+				return nil, fmt.Errorf("autoreview: register sandboxed php static analyzer: %w", rErr)
+			}
+		}
 		staticAnalyzers = reg
 	}
 	maxConc := cfg.Config.EffectiveMaxConcurrency()

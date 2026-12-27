@@ -50,9 +50,10 @@ var rustToolAllowedEnvKeys = []string{
 type RustStaticAnalyzer struct {
 	Timeout             time.Duration
 	CargoBin            string
-	Subcommand          string   // "check" (default) or "clippy"
-	AllowUntrustedCargo bool     // default false: refuse .cargo/config*, build.rs, proc-macro crates
-	Env                 []string // optional override for tests; defaults to os.Environ()
+	Subcommand          string              // "check" (default) or "clippy"
+	AllowUntrustedCargo bool                // default false: refuse .cargo/config*, build.rs, proc-macro crates
+	Sandbox             StaticSandboxConfig // optional bwrap OS sandbox
+	Env                 []string            // optional override for tests; defaults to os.Environ()
 	Logf                func(string, ...any)
 }
 
@@ -193,7 +194,11 @@ func (a *RustStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeR
 		"CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=",
 	)
 
-	headDiags, headErr := runCargoCheckJSON(runCtx, cargoBin, sub, env, headDir, headFileSet)
+	var sandbox StaticSandboxConfig
+	if a != nil {
+		sandbox = a.Sandbox
+	}
+	headDiags, headErr := runCargoCheckJSON(runCtx, sandbox, cargoBin, sub, env, headDir, targetDir, headFileSet)
 	if headErr != nil {
 		return skippedRustResult(start, fmt.Sprintf("cargo %s (head): %v", sub, headErr)), nil
 	}
@@ -242,7 +247,7 @@ func (a *RustStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeR
 				"CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=",
 			)
 
-			baseDiags, rErr := runCargoCheckJSON(runCtx, cargoBin, sub, baseEnv, baseDir, baseAllowed)
+			baseDiags, rErr := runCargoCheckJSON(runCtx, sandbox, cargoBin, sub, baseEnv, baseDir, baseTargetDir, baseAllowed)
 			if rErr != nil {
 				return skippedRustResult(start, fmt.Sprintf("cargo %s (base): %v", sub, rErr)), nil
 			}
@@ -321,16 +326,37 @@ func checkCargoWorktreeSafe(worktreeDir string) error {
 
 func runCargoCheckJSON(
 	ctx context.Context,
+	sandbox StaticSandboxConfig,
 	cargoBin, subcommand string,
 	env []string,
 	worktreeRoot string,
+	targetDir string,
 	allowedFiles map[string]struct{},
 ) ([]StaticDiagnostic, error) {
 	if err := validateCargoSubcommand(subcommand); err != nil {
 		return nil, err
 	}
 	args := []string{subcommand, "--message-format=json", "--offline", "--locked", "--quiet"}
-	cmd := exec.CommandContext(ctx, cargoBin, args...)
+	binPath := cargoBin
+	if sandbox.enabled() {
+		var roExtra []string
+		for _, kv := range env {
+			for _, key := range []string{"CARGO_HOME=", "RUSTUP_HOME="} {
+				if strings.HasPrefix(kv, key) {
+					if v := strings.TrimSpace(kv[len(key):]); v != "" {
+						roExtra = append(roExtra, v)
+					}
+				}
+			}
+		}
+		bBin, bArgs, bErr := buildBwrapCommand(sandbox, cargoBin, args, worktreeRoot, roExtra, []string{targetDir})
+		if bErr != nil {
+			return nil, bErr
+		}
+		binPath = bBin
+		args = bArgs
+	}
+	cmd := exec.CommandContext(ctx, binPath, args...)
 	cmd.Dir = worktreeRoot
 	cmd.Env = env
 	configureProcessGroup(cmd)

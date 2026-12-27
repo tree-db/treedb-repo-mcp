@@ -74,6 +74,7 @@ type AutoReviewConfig struct {
 	OrgDiscovery          *bool    `json:"org_discovery,omitempty"`
 	StaticAnalysisEnabled bool     `json:"static_analysis_enabled,omitempty"`
 	StaticAnalysisTimeout string   `json:"static_analysis_timeout,omitempty"`
+	StaticAnalysisSandbox string   `json:"static_analysis_sandbox,omitempty"`
 	WebhookSecretEnv      string   `json:"webhook_secret_env,omitempty"`
 }
 
@@ -107,6 +108,7 @@ func (a *AutoReviewConfig) Configured() bool {
 		a.OrgDiscovery != nil ||
 		a.StaticAnalysisEnabled ||
 		strings.TrimSpace(a.StaticAnalysisTimeout) != "" ||
+		strings.TrimSpace(a.StaticAnalysisSandbox) != "" ||
 		strings.TrimSpace(a.WebhookSecretEnv) != ""
 }
 
@@ -500,6 +502,8 @@ func decodeAutoReviewConfigJSON(data []byte) (*AutoReviewConfig, error) {
 			a.StaticAnalysisEnabled, fErr = jsoncodec.Bool(val, dt)
 		case "static_analysis_timeout":
 			a.StaticAnalysisTimeout, fErr = jsoncodec.String(val, dt, &scratch)
+		case "static_analysis_sandbox":
+			a.StaticAnalysisSandbox, fErr = jsoncodec.String(val, dt, &scratch)
 		case "webhook_secret_env":
 			a.WebhookSecretEnv, fErr = jsoncodec.String(val, dt, &scratch)
 		default:
@@ -665,6 +669,18 @@ func setAutoReviewTOMLKey(a *AutoReviewConfig, key, valRaw string) error {
 			return fmt.Errorf("auto_review.static_analysis_timeout: %w", err)
 		}
 		a.StaticAnalysisTimeout = v
+	case "static_analysis_sandbox":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.static_analysis_sandbox: %w", err)
+		}
+		norm := strings.ToLower(strings.TrimSpace(v))
+		switch norm {
+		case "", "none", "bwrap":
+			a.StaticAnalysisSandbox = norm
+		default:
+			return fmt.Errorf("auto_review.static_analysis_sandbox: unsupported mode %q (want \"\"|\"none\"|\"bwrap\")", v)
+		}
 	case "webhook_secret_env":
 		v, err := parseTOMLString(valRaw)
 		if err != nil {
@@ -750,6 +766,9 @@ func writeAutoReviewTOML(b *strings.Builder, a AutoReviewConfig) {
 	}
 	if strings.TrimSpace(a.StaticAnalysisTimeout) != "" {
 		fmt.Fprintf(b, "static_analysis_timeout = %s\n", strconv.Quote(a.StaticAnalysisTimeout))
+	}
+	if strings.TrimSpace(a.StaticAnalysisSandbox) != "" {
+		fmt.Fprintf(b, "static_analysis_sandbox = %s\n", strconv.Quote(strings.TrimSpace(a.StaticAnalysisSandbox)))
 	}
 	if strings.TrimSpace(a.WebhookSecretEnv) != "" {
 		fmt.Fprintf(b, "webhook_secret_env = %s\n", strconv.Quote(strings.TrimSpace(a.WebhookSecretEnv)))

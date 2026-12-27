@@ -40,6 +40,7 @@ type PHPStaticAnalyzer struct {
 	Timeout           time.Duration
 	PHPStanBin        string
 	AllowUntrustedPHP bool
+	Sandbox           StaticSandboxConfig
 	Env               []string
 	Logf              func(string, ...any)
 }
@@ -57,11 +58,13 @@ func (a *PHPStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeRe
 	var binOverride string
 	var env []string
 	var allowUntrusted bool
+	var sandbox StaticSandboxConfig
 	if a != nil {
 		timeout = a.Timeout
 		binOverride = a.PHPStanBin
 		env = a.Env
 		allowUntrusted = a.AllowUntrustedPHP
+		sandbox = a.Sandbox
 	}
 	var guard func(string) error
 	if !allowUntrusted {
@@ -83,7 +86,7 @@ func (a *PHPStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeRe
 				return nil, nil, err
 			}
 			run := func(rctx context.Context, binPath, worktreeDir string, relFiles []string, allowed map[string]struct{}) ([]StaticDiagnostic, error) {
-				return runPHPStanJSON(rctx, binPath, cfgPath, procEnv, worktreeDir, relFiles, allowed)
+				return runPHPStanJSON(rctx, sandbox, binPath, cfgPath, procEnv, worktreeDir, relFiles, allowed)
 			}
 			return run, cleanupCfg, nil
 		},
@@ -187,6 +190,7 @@ func validatePHPStanArgs(args []string, trustedCfgPath string) error {
 
 func runPHPStanJSON(
 	ctx context.Context,
+	sandbox StaticSandboxConfig,
 	phpstanBin, cfgPath string,
 	env []string,
 	worktreeRoot string,
@@ -207,8 +211,8 @@ func runPHPStanJSON(
 		return nil, err
 	}
 
-	stdoutStr, stderrStr, stdoutTrunc, stderrTrunc, runErr := execReadOnlyTool(
-		ctx, phpstanBin, args, env, worktreeRoot, defaultWave4MaxOutBytes, maxGoStaticStderrBytes,
+	stdoutStr, stderrStr, stdoutTrunc, stderrTrunc, runErr := execReadOnlyToolWithSandbox(
+		ctx, sandbox, phpstanBin, args, env, worktreeRoot, []string{cfgPath}, nil, defaultWave4MaxOutBytes, maxGoStaticStderrBytes,
 	)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()

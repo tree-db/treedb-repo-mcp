@@ -346,6 +346,29 @@ func writeTempFileList(pattern string, relFiles []string) (string, func(), error
 	return writeTempFileWithContent(pattern, b.String())
 }
 
+func execReadOnlyToolWithSandbox(
+	ctx context.Context,
+	sandbox StaticSandboxConfig,
+	binPath string,
+	args []string,
+	env []string,
+	worktreeRoot string,
+	roExtra []string,
+	rwExtra []string,
+	maxStdoutBytes int,
+	maxStderrBytes int,
+) (stdoutStr, stderrStr string, stdoutTrunc, stderrTrunc bool, runErr error) {
+	if sandbox.enabled() {
+		bBin, bArgs, err := buildBwrapCommand(sandbox, binPath, args, worktreeRoot, roExtra, rwExtra)
+		if err != nil {
+			return "", "", false, false, err
+		}
+		binPath = bBin
+		args = bArgs
+	}
+	return execReadOnlyTool(ctx, binPath, args, env, worktreeRoot, maxStdoutBytes, maxStderrBytes)
+}
+
 func execReadOnlyTool(
 	ctx context.Context,
 	binPath string,

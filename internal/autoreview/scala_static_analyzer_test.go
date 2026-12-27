@@ -73,4 +73,9 @@ esac
 	if res.Skipped || len(res.Diagnostics) != 1 || res.Diagnostics[0].Rule != "scalastyle/NullChecker" || !res.Diagnostics[0].InDiffHunk {
 		t.Fatalf("unexpected result: %+v", res)
 	}
+
+	// Filenames starting with '-' must be refused since scalastyle 1.0.0 does not accept '--'.
+	if _, err := runScalastyleXML(context.Background(), fake, trusted, nil, repoDir, []string{"-evil.scala"}, nil); err == nil {
+		t.Fatal("expected error for filename starting with '-'")
+	}
 }
