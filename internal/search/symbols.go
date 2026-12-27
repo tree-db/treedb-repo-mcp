@@ -943,7 +943,9 @@ func isHeaderPath(p string) bool {
 }
 
 func isTestPath(p string) bool {
-	lower := strings.ToLower(filepath.ToSlash(p))
+	norm := filepath.ToSlash(p)
+	origBase := filepath.Base(norm)
+	lower := strings.ToLower(norm)
 	base := filepath.Base(lower)
 	if strings.HasSuffix(base, "_test.go") ||
 		strings.HasSuffix(base, "_test.c") ||
@@ -953,6 +955,9 @@ func isTestPath(p string) bool {
 		strings.HasSuffix(base, "_test.py") ||
 		strings.HasPrefix(base, "test_") ||
 		base == "conftest.py" ||
+		strings.HasSuffix(origBase, "Test.java") ||
+		strings.HasSuffix(origBase, "Tests.java") ||
+		strings.HasSuffix(origBase, "TestCase.java") ||
 		strings.Contains(base, ".test.") ||
 		strings.Contains(base, ".spec.") {
 		return true
