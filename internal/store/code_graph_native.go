@@ -161,10 +161,16 @@ func (v *NativeGraphView) Close() error {
 func IsTestSourcePath(path string) bool {
 	base := strings.ToLower(filepath.Base(path))
 	if strings.HasSuffix(base, "_test.go") ||
+		strings.HasSuffix(base, "_test.c") ||
+		strings.HasSuffix(base, "_test.cc") ||
+		strings.HasSuffix(base, "_test.cpp") ||
 		strings.HasSuffix(base, "_test.rs") ||
 		strings.HasSuffix(base, "_test.py") ||
 		strings.HasPrefix(base, "test_") ||
 		base == "conftest.py" ||
+		strings.HasSuffix(base, "test.java") ||
+		strings.HasSuffix(base, "tests.java") ||
+		strings.HasSuffix(base, "testcase.java") ||
 		strings.Contains(base, ".test.") ||
 		strings.Contains(base, ".spec.") {
 		return true

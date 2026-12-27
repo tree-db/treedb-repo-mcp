@@ -953,6 +953,9 @@ func isTestPath(p string) bool {
 		strings.HasSuffix(base, "_test.py") ||
 		strings.HasPrefix(base, "test_") ||
 		base == "conftest.py" ||
+		strings.HasSuffix(base, "test.java") ||
+		strings.HasSuffix(base, "tests.java") ||
+		strings.HasSuffix(base, "testcase.java") ||
 		strings.Contains(base, ".test.") ||
 		strings.Contains(base, ".spec.") {
 		return true
