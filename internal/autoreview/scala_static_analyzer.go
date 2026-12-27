@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 )
 
@@ -110,12 +111,18 @@ func runScalastyleXML(
 	_ = reportFile.Close()
 	defer os.Remove(reportPath)
 
-	args := make([]string, 0, len(relFiles)+8)
+	// For scalastyle 1.0.0 CLI: positional paths cannot be preceded by `--`,
+	// so explicitly reject any path starting with `-` to prevent flag injection.
+	for _, f := range relFiles {
+		if strings.HasPrefix(f, "-") {
+			return nil, fmt.Errorf("scalastyle refuses filename starting with '-': %q", f)
+		}
+	}
+	args := make([]string, 0, len(relFiles)+6)
 	args = append(args,
 		"--config", cfgPath,
 		"--xmlOutput", reportPath,
 		"--quiet", "true",
-		"--",
 	)
 	args = append(args, relFiles...)
 	if err := validateScalastyleArgs(args, cfgPath); err != nil {

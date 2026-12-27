@@ -28,6 +28,7 @@ var ccppToolAllowedEnvKeys = []string{
 type CCppStaticAnalyzer struct {
 	Timeout     time.Duration
 	CppcheckBin string
+	Sandbox     StaticSandboxConfig
 	Env         []string
 	Logf        func(string, ...any)
 }
@@ -44,10 +45,12 @@ func (a *CCppStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeR
 	var timeout time.Duration
 	var binOverride string
 	var env []string
+	var sandbox StaticSandboxConfig
 	if a != nil {
 		timeout = a.Timeout
 		binOverride = a.CppcheckBin
 		env = a.Env
+		sandbox = a.Sandbox
 	}
 	norm := normalizeLanguage(req.Language)
 	if norm != "c" && norm != "cpp" {
@@ -70,7 +73,7 @@ func (a *CCppStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyzeR
 		BaseEnv:        env,
 		BuildRunner: func(procEnv []string) (wave4RunFunc, func(), error) {
 			run := func(rctx context.Context, binPath, worktreeDir string, relFiles []string, allowed map[string]struct{}) ([]StaticDiagnostic, error) {
-				return runCppcheckXML(rctx, binPath, procEnv, worktreeDir, relFiles, allowed)
+				return runCppcheckXML(rctx, sandbox, binPath, procEnv, worktreeDir, relFiles, allowed)
 			}
 			return run, nil, nil
 		},
@@ -87,6 +90,7 @@ func validateCppcheckArgs(args []string) error {
 
 func runCppcheckXML(
 	ctx context.Context,
+	sandbox StaticSandboxConfig,
 	cppcheckBin string,
 	env []string,
 	worktreeRoot string,
@@ -115,8 +119,8 @@ func runCppcheckXML(
 
 	// cppcheck writes XML diagnostics to stderr by default and exits 0 even with
 	// findings (without --error-exitcode). Fail closed on any non-zero exit.
-	stdoutStr, stderrStr, _, stderrTrunc, runErr := execReadOnlyTool(
-		ctx, cppcheckBin, args, env, worktreeRoot, maxGoStaticStderrBytes, defaultWave4MaxOutBytes,
+	stdoutStr, stderrStr, _, stderrTrunc, runErr := execReadOnlyToolWithSandbox(
+		ctx, sandbox, cppcheckBin, args, env, worktreeRoot, []string{listPath}, nil, maxGoStaticStderrBytes, defaultWave4MaxOutBytes,
 	)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()

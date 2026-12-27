@@ -67,6 +67,7 @@ type CSharpStaticAnalyzer struct {
 	AllowUntrustedMSBuild bool
 	AllowRestore          bool
 	ArtifactsDir          string // optional pre-seeded ArtifactsPath when AllowRestore is false
+	Sandbox               StaticSandboxConfig
 	Env                   []string
 	Logf                  func(string, ...any)
 }
@@ -85,6 +86,7 @@ func (a *CSharpStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyz
 	var env []string
 	var allowUntrusted, allowRestore bool
 	var artifactsDirOverride string
+	var sandbox StaticSandboxConfig
 	if a != nil {
 		timeout = a.Timeout
 		binOverride = a.DotnetBin
@@ -92,6 +94,7 @@ func (a *CSharpStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyz
 		allowUntrusted = a.AllowUntrustedMSBuild
 		allowRestore = a.AllowRestore
 		artifactsDirOverride = strings.TrimSpace(a.ArtifactsDir)
+		sandbox = a.Sandbox
 	}
 	var guard func(string) error
 	if !allowUntrusted {
@@ -135,7 +138,7 @@ func (a *CSharpStaticAnalyzer) AnalyzeDiff(ctx context.Context, req StaticAnalyz
 						artifactsDir = tmpDir
 						cleanupArtifacts = func() { _ = os.RemoveAll(tmpDir) }
 					}
-					diags, bErr := runDotnetBuildDiagnostics(rctx, binPath, runEnv, worktreeDir, proj, artifactsDir, allowRestore, allowed)
+					diags, bErr := runDotnetBuildDiagnostics(rctx, sandbox, binPath, runEnv, worktreeDir, proj, artifactsDir, allowRestore, allowed)
 					cleanupArtifacts()
 					if bErr != nil {
 						return nil, bErr
@@ -367,6 +370,7 @@ func validateMSBuildXMLSafe(fileName string, data []byte) string {
 
 func runDotnetBuildDiagnostics(
 	ctx context.Context,
+	sandbox StaticSandboxConfig,
 	dotnetBin string,
 	env []string,
 	worktreeRoot string,
@@ -385,10 +389,33 @@ func runDotnetBuildDiagnostics(
 		"-p:UseArtifactsOutput=true",
 		"-p:ArtifactsPath=" + artifactsDir,
 	}
+	var roExtra []string
+	if sandbox.enabled() {
+		var nugetDir, homeDir string
+		for _, kv := range env {
+			switch {
+			case strings.HasPrefix(kv, "NUGET_PACKAGES="):
+				nugetDir = strings.TrimSpace(kv[len("NUGET_PACKAGES="):])
+			case strings.HasPrefix(kv, "HOME="):
+				homeDir = strings.TrimSpace(kv[len("HOME="):])
+			}
+		}
+		if nugetDir == "" {
+			if homeDir == "" {
+				homeDir, _ = os.UserHomeDir()
+			}
+			if homeDir != "" {
+				nugetDir = filepath.Join(homeDir, ".nuget", "packages")
+			}
+		}
+		if nugetDir != "" {
+			roExtra = append(roExtra, nugetDir)
+		}
+	}
 	if allowRestore {
 		restoreArgs := append([]string{"restore", projectRel, "--locked-mode", "--nologo", "--verbosity", "quiet"}, sharedProps...)
-		_, rStderr, _, _, rErr := execReadOnlyTool(
-			ctx, dotnetBin, restoreArgs, env, worktreeRoot, defaultWave4MaxOutBytes, maxGoStaticStderrBytes,
+		_, rStderr, _, _, rErr := execReadOnlyToolWithSandbox(
+			ctx, sandbox, dotnetBin, restoreArgs, env, worktreeRoot, roExtra, []string{artifactsDir}, defaultWave4MaxOutBytes, maxGoStaticStderrBytes,
 		)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -401,8 +428,8 @@ func runDotnetBuildDiagnostics(
 		}
 	}
 	args := append([]string{"build", projectRel, "--no-restore", "--nologo", "--verbosity", "quiet"}, sharedProps...)
-	stdoutStr, stderrStr, stdoutTrunc, stderrTrunc, runErr := execReadOnlyTool(
-		ctx, dotnetBin, args, env, worktreeRoot, defaultWave4MaxOutBytes, maxGoStaticStderrBytes,
+	stdoutStr, stderrStr, stdoutTrunc, stderrTrunc, runErr := execReadOnlyToolWithSandbox(
+		ctx, sandbox, dotnetBin, args, env, worktreeRoot, roExtra, []string{artifactsDir}, defaultWave4MaxOutBytes, maxGoStaticStderrBytes,
 	)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
