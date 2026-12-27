@@ -252,10 +252,35 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		}); rErr != nil {
 			return nil, fmt.Errorf("autoreview: register default java static analyzer: %w", rErr)
 		}
+		if rErr := reg.Register(&KotlinStaticAnalyzer{
+			Timeout: saTimeout,
+			Logf:    cfg.Logf,
+		}); rErr != nil {
+			return nil, fmt.Errorf("autoreview: register default kotlin static analyzer: %w", rErr)
+		}
+		if rErr := reg.Register(&SwiftStaticAnalyzer{
+			Timeout: saTimeout,
+			Logf:    cfg.Logf,
+		}); rErr != nil {
+			return nil, fmt.Errorf("autoreview: register default swift static analyzer: %w", rErr)
+		}
+		if rErr := reg.Register(&RubyStaticAnalyzer{
+			Timeout: saTimeout,
+			Logf:    cfg.Logf,
+		}); rErr != nil {
+			return nil, fmt.Errorf("autoreview: register default ruby static analyzer: %w", rErr)
+		}
+		if rErr := reg.Register(&ScalaStaticAnalyzer{
+			Timeout: saTimeout,
+			Logf:    cfg.Logf,
+		}); rErr != nil {
+			return nil, fmt.Errorf("autoreview: register default scala static analyzer: %w", rErr)
+		}
 		// Note: RustStaticAnalyzer (cargo/rustc), CCppStaticAnalyzer (cppcheck #include
-		// reads), and CSharpStaticAnalyzer (dotnet/MSBuild) can read host files or
-		// execute build scripts/tasks, so they are intentionally opt-in via explicit
-		// ManagerConfig.StaticAnalyzers registration inside a sandboxed runner.
+		// reads), CSharpStaticAnalyzer (dotnet/MSBuild), and PHPStaticAnalyzer (phpstan)
+		// can read host files or execute build scripts/tasks/autoloaders, so they are
+		// intentionally opt-in via explicit ManagerConfig.StaticAnalyzers registration
+		// inside a sandboxed runner.
 		staticAnalyzers = reg
 	}
 	maxConc := cfg.Config.EffectiveMaxConcurrency()

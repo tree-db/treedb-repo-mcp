@@ -944,14 +944,24 @@ func relWorktreePath(filePath, worktreeRoot string) string {
 	}
 	if filepath.IsAbs(p) && worktreeRoot != "" {
 		rel, err := filepath.Rel(worktreeRoot, p)
-		if err != nil {
-			return ""
+		if err == nil {
+			if clean, ok := validateCitedPath(filepath.ToSlash(rel)); ok {
+				return clean
+			}
 		}
-		p = filepath.ToSlash(rel)
-	} else {
-		p = filepath.ToSlash(p)
+		// Fallback for symlinked TMPDIR (e.g. macOS /var/folders -> /private/var/folders).
+		if resolvedRoot, rErr := filepath.EvalSymlinks(worktreeRoot); rErr == nil {
+			if resolvedFile, fErr := filepath.EvalSymlinks(p); fErr == nil {
+				if rRel, relErr := filepath.Rel(resolvedRoot, resolvedFile); relErr == nil {
+					if clean, ok := validateCitedPath(filepath.ToSlash(rRel)); ok {
+						return clean
+					}
+				}
+			}
+		}
+		return ""
 	}
-	clean, ok := validateCitedPath(p)
+	clean, ok := validateCitedPath(filepath.ToSlash(p))
 	if !ok {
 		return ""
 	}
