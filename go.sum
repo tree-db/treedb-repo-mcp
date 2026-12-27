@@ -96,5 +96,5 @@ gopkg.in/check.v1 v1.0.0-20180628173108-788fd7840127 h1:qIbj1fsPNlZgppZ+VLlY7N33
 gopkg.in/check.v1 v1.0.0-20180628173108-788fd7840127/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
 gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
-treedb.dev v0.1.26-0.20261227064533-b71f094f4d45 h1:Lcn3qPd4XgKUfxYfWxT4mTh3+HS0/2V5ScRF3/3T9T8=
-treedb.dev v0.1.26-0.20261227064533-b71f094f4d45/go.mod h1:UUt+lSH92w94oJt/Le3fESphLgOj97RBQ4T9lDdOFws=
+treedb.dev v0.1.26-0.20261227091314-0c096d1a3096 h1:kBzGgVpVkUTI4e578q3XLTkQDnPAW5pzdMQ0OiZht+Q=
+treedb.dev v0.1.26-0.20261227091314-0c096d1a3096/go.mod h1:UUt+lSH92w94oJt/Le3fESphLgOj97RBQ4T9lDdOFws=
