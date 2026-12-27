@@ -377,13 +377,20 @@ func execReadOnlyTool(
 
 func validateNoDisallowedFlags(tool string, args []string, forbidden ...string) error {
 	for _, arg := range args {
-		low := strings.ToLower(strings.TrimSpace(arg))
+		trimmed := strings.TrimSpace(arg)
+		low := strings.ToLower(trimmed)
 		if low == "--" {
 			break
 		}
 		for _, bad := range forbidden {
 			if low == bad || strings.HasPrefix(low, bad+"=") {
 				return fmt.Errorf("autoreview: disallowed %s flag %q (read-only analysis only)", tool, arg)
+			}
+			// Reject attached or bundled single-dash short flags (e.g. `-revil.rb`, `-nA`).
+			if len(bad) == 2 && bad[0] == '-' && len(trimmed) > 2 && trimmed[0] == '-' && trimmed[1] != '-' {
+				if strings.HasPrefix(trimmed, bad) || strings.ContainsRune(trimmed[1:], rune(bad[1])) {
+					return fmt.Errorf("autoreview: disallowed %s short flag in %q (read-only analysis only)", tool, arg)
+				}
 			}
 		}
 	}
