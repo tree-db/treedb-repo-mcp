@@ -190,10 +190,20 @@ func IsTestSourcePath(path string) bool {
 		strings.Contains(base, ".spec.") {
 		return true
 	}
+	isRuby := strings.HasSuffix(base, ".rb") || strings.HasSuffix(base, ".rake") || strings.HasSuffix(base, ".gemspec")
+	isKotlinOrJava := strings.HasSuffix(base, ".kt") || strings.HasSuffix(base, ".kts") || strings.HasSuffix(base, ".java")
 	for _, seg := range strings.Split(strings.ToLower(normPath), "/") {
 		switch seg {
-		case "test", "tests", "testdata", "__tests__", "spec", "androidtest", "commontest", "jvmtest", "iostest":
+		case "test", "tests", "testdata", "__tests__":
 			return true
+		case "spec":
+			if isRuby {
+				return true
+			}
+		case "androidtest", "commontest", "jvmtest", "iostest":
+			if isKotlinOrJava {
+				return true
+			}
 		}
 	}
 	return false
@@ -1531,14 +1541,33 @@ func decodeNativeReachRecord(raw []byte) (NativeReachRecord, error) {
 	return rec, nil
 }
 
-func nativeBareSymbolName(sym string) string {
+// SplitQualifiedSymbolName splits a symbol name on its rightmost qualification
+// separator (`::`, `.`, or PHP `\`).
+func SplitQualifiedSymbolName(sym string) (qual, bare string, hasQual bool) {
 	sym = strings.TrimSpace(sym)
-	for _, sep := range []string{"::", "."} {
-		if idx := strings.LastIndex(sym, sep); idx >= 0 && idx+len(sep) < len(sym) {
-			return sym[idx+len(sep):]
+	bestIdx := -1
+	bestLen := 0
+	for _, sep := range []string{"::", ".", "\\"} {
+		if idx := strings.LastIndex(sym, sep); idx >= 0 && idx+len(sep) < len(sym) && idx > bestIdx {
+			bestIdx = idx
+			bestLen = len(sep)
 		}
 	}
-	return sym
+	if bestIdx >= 0 {
+		return sym[:bestIdx], sym[bestIdx+bestLen:], true
+	}
+	return "", sym, false
+}
+
+// BareSymbolName returns the trailing bare identifier after any `::`, `.`, or
+// PHP `\` qualification separator.
+func BareSymbolName(sym string) string {
+	_, bare, _ := SplitQualifiedSymbolName(sym)
+	return bare
+}
+
+func nativeBareSymbolName(sym string) string {
+	return BareSymbolName(sym)
 }
 
 // HasCodeGraphReachIndex reports whether the precomputed depth-3 incoming

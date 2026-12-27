@@ -410,14 +410,13 @@ func isTestSourcePath(p string) bool {
 	return store.IsTestSourcePath(p)
 }
 
+func hasSymQual(sym string) bool {
+	_, _, ok := store.SplitQualifiedSymbolName(sym)
+	return ok
+}
+
 func bareSymbolName(sym string) string {
-	sym = strings.TrimSpace(sym)
-	for _, sep := range []string{"::", "."} {
-		if idx := strings.LastIndex(sym, sep); idx >= 0 && idx+len(sep) < len(sym) {
-			return sym[idx+len(sep):]
-		}
-	}
-	return sym
+	return store.BareSymbolName(sym)
 }
 
 func forEachEdgeDocWithView(ctx context.Context, col *collections.Collection, view *collections.CollectionReadView, ids [][]byte, fn func(storedEdgeDoc)) error {
@@ -1870,7 +1869,7 @@ func (e *Engine) attachCalleeDefs(ctx context.Context, callees []CodeGraphEdgeHi
 				if !strings.EqualFold(h.Name, callees[i].CalleeName) {
 					continue
 				}
-				candHasQual := strings.Contains(h.QualifiedName, ".") || strings.Contains(h.QualifiedName, "::")
+				_, _, candHasQual := store.SplitQualifiedSymbolName(h.QualifiedName)
 				if calleeHasQual && candHasQual && !qualReceiversCompatible(callees[i].CalleeQualifiedName, h.QualifiedName) {
 					continue
 				}
@@ -2169,13 +2168,7 @@ func (e *Engine) computeBlastRadiusBFS(
 }
 
 func splitSymQualifier(sym string) (qual, bare string, hasQual bool) {
-	sym = strings.TrimSpace(sym)
-	for _, sep := range []string{"::", "."} {
-		if idx := strings.LastIndex(sym, sep); idx >= 0 && idx+len(sep) < len(sym) {
-			return sym[:idx], sym[idx+len(sep):], true
-		}
-	}
-	return "", sym, false
+	return store.SplitQualifiedSymbolName(sym)
 }
 
 func isDistinctTypeQualifier(q string) bool {
@@ -2186,7 +2179,7 @@ func isDistinctTypeQualifier(q string) bool {
 	if q == "" {
 		return false
 	}
-	if strings.Contains(q, "::") {
+	if strings.Contains(q, "::") || strings.Contains(q, "\\") {
 		return true
 	}
 	last := q
@@ -2213,8 +2206,8 @@ func qualReceiversCompatible(a, b string) bool {
 	if strings.EqualFold(na, nb) {
 		return true
 	}
-	if (isDistinctTypeQualifier(na) || strings.Contains(a, "::")) &&
-		(isDistinctTypeQualifier(nb) || strings.Contains(b, "::")) {
+	if (isDistinctTypeQualifier(na) || strings.Contains(a, "::") || strings.Contains(a, "\\")) &&
+		(isDistinctTypeQualifier(nb) || strings.Contains(b, "::") || strings.Contains(b, "\\")) {
 		return false
 	}
 	return true

@@ -694,7 +694,7 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 	if err := fetchScalar("name", query, "exact", 100.0); err != nil {
 		return resp, err
 	}
-	if strings.Contains(query, ".") || strings.Contains(query, "::") {
+	if _, _, hasQual := store.SplitQualifiedSymbolName(query); hasQual {
 		if err := fetchScalar("qualified_name", query, "qualified", 105.0); err != nil {
 			return resp, err
 		}
@@ -975,10 +975,20 @@ func isTestPath(p string) bool {
 		strings.Contains(base, ".spec.") {
 		return true
 	}
+	isRuby := strings.HasSuffix(base, ".rb") || strings.HasSuffix(base, ".rake") || strings.HasSuffix(base, ".gemspec")
+	isKotlinOrJava := strings.HasSuffix(base, ".kt") || strings.HasSuffix(base, ".kts") || strings.HasSuffix(base, ".java")
 	for _, seg := range strings.Split(lower, "/") {
 		switch seg {
-		case "test", "tests", "testdata", "__tests__", "spec", "androidtest", "commontest", "jvmtest", "iostest":
+		case "test", "tests", "testdata", "__tests__":
 			return true
+		case "spec":
+			if isRuby {
+				return true
+			}
+		case "androidtest", "commontest", "jvmtest", "iostest":
+			if isKotlinOrJava {
+				return true
+			}
 		}
 	}
 	return false

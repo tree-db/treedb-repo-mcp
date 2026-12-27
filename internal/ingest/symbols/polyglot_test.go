@@ -468,4 +468,104 @@ public class Auth {
 				verifyExported, sawLinq, sawJson, sawDeser, sawChained, csSyms, csEdges)
 		}
 	})
+
+	t.Run("same_line_byte_range_caller_attribution", func(t *testing.T) {
+		src := `class C { public void A() { X(); } public void B() { Y(); } }`
+		_, edges, err := ExtractWithEdges("csharp", "C.cs", []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sawAX, sawBY bool
+		for _, e := range edges {
+			if e.Kind == "calls" && e.CalleeName == "X" && e.CallerQualifiedName == "C.A" {
+				sawAX = true
+			}
+			if e.Kind == "calls" && e.CalleeName == "Y" && e.CallerQualifiedName == "C.B" {
+				sawBY = true
+			}
+		}
+		if !sawAX || !sawBY {
+			t.Fatalf("same-line attribution bug: ax=%v by=%v edges=%+v", sawAX, sawBY, edges)
+		}
+	})
+
+	t.Run("scala_braced_and_chained_packages_and_multi_imports", func(t *testing.T) {
+		src := `import foo.A, bar.{B, C as C1}
+package foo {
+  class Inside {}
+}
+class Outside {}
+`
+		syms, edges, err := ExtractWithEdges("scala", "Pkg.scala", []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sawInside, sawOutside, sawLeak bool
+		for _, s := range syms {
+			if s.QualifiedName == "foo.Inside" {
+				sawInside = true
+			}
+			if s.QualifiedName == "Outside" {
+				sawOutside = true
+			}
+			if s.QualifiedName == "foo.Outside" {
+				sawLeak = true
+			}
+		}
+		if !sawInside || !sawOutside || sawLeak {
+			t.Fatalf("scala package block bug: inside=%v outside=%v leak=%v syms=%+v", sawInside, sawOutside, sawLeak, syms)
+		}
+		var sawA, sawB, sawC bool
+		for _, e := range edges {
+			if e.Kind == "imports" && e.CalleeQualifiedName == "foo.A" {
+				sawA = true
+			}
+			if e.Kind == "imports" && e.CalleeQualifiedName == "bar.B" {
+				sawB = true
+			}
+			if e.Kind == "imports" && e.CalleeQualifiedName == "bar.C" {
+				sawC = true
+			}
+		}
+		if !sawA || !sawB || !sawC {
+			t.Fatalf("scala multi-import bug: a=%v b=%v c=%v edges=%+v", sawA, sawB, sawC, edges)
+		}
+
+		chainSrc := "package foo\npackage bar\nclass Nested {}\n"
+		chainSyms, _, err := ExtractWithEdges("scala", "Chain.scala", []byte(chainSrc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sawNested := false
+		for _, s := range chainSyms {
+			if s.QualifiedName == "foo.bar.Nested" {
+				sawNested = true
+			}
+		}
+		if !sawNested {
+			t.Fatalf("scala consecutive package prefix bug: syms=%+v", chainSyms)
+		}
+	})
+
+	t.Run("php_multi_clause_use", func(t *testing.T) {
+		src := `<?php
+use App\A as A1, App\B;
+`
+		_, edges, err := ExtractWithEdges("php", "uses.php", []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sawA, sawB bool
+		for _, e := range edges {
+			if e.Kind == "imports" && e.CalleeQualifiedName == `App\A` {
+				sawA = true
+			}
+			if e.Kind == "imports" && e.CalleeQualifiedName == `App\B` {
+				sawB = true
+			}
+		}
+		if !sawA || !sawB {
+			t.Fatalf("php multi-clause use bug: a=%v b=%v edges=%+v", sawA, sawB, edges)
+		}
+	})
 }

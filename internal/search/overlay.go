@@ -3249,7 +3249,7 @@ func (e *Engine) searchOverlaySymbols(ov *commitOverlay, opts SymbolOptions) []S
 				}
 			}
 			switch {
-			case doc.QualifiedName == query && (strings.Contains(query, ".") || strings.Contains(query, "::")):
+			case doc.QualifiedName == query && hasSymQual(query):
 				tier1 = append(tier1, mkHit("qualified", 105.0))
 			case doc.Name == query:
 				tier1 = append(tier1, mkHit("exact", 100.0))

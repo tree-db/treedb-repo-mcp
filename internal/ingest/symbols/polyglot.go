@@ -35,33 +35,42 @@ func extractPolyglotWithEdges(langName, filePath string, src []byte) ([]Symbol, 
 	}
 
 	var syms []Symbol
-	sep := "."
-	if langName == "ruby" {
-		sep = "::"
-	} else if langName == "php" {
-		sep = "\\"
-	}
-	walkPolyglotSymbols(root, lang, src, langName, sep, "", false, false, 0, &syms)
-
 	type pCaller struct {
 		name      string
 		qual      string
 		kind      string
 		startLine int
 		endLine   int
+		startByte uint32
+		endByte   uint32
 	}
+	var symSpans [][2]uint32
+	sep := "."
+	if langName == "ruby" {
+		sep = "::"
+	} else if langName == "php" {
+		sep = "\\"
+	}
+	walkPolyglotSymbols(root, lang, src, langName, sep, "", false, false, 0, &syms, &symSpans)
+
 	callers := make([]pCaller, 0, len(syms))
-	for _, s := range syms {
+	for i, s := range syms {
 		if !s.IsDef {
 			continue
 		}
 		if s.Kind == "func" || s.Kind == "method" || s.Kind == "class" || s.Kind == "struct" || s.Kind == "interface" || s.Kind == "trait" || s.Kind == "enum" {
+			var sb, eb uint32
+			if i < len(symSpans) {
+				sb, eb = symSpans[i][0], symSpans[i][1]
+			}
 			callers = append(callers, pCaller{
 				name:      s.Name,
 				qual:      s.QualifiedName,
 				kind:      s.Kind,
 				startLine: s.StartLine,
 				endLine:   s.EndLine,
+				startByte: sb,
+				endByte:   eb,
 			})
 		}
 	}
@@ -70,14 +79,14 @@ func extractPolyglotWithEdges(langName, filePath string, src []byte) ([]Symbol, 
 	isTypeKind := func(k string) bool {
 		return k == "class" || k == "struct" || k == "interface" || k == "trait" || k == "enum"
 	}
-	enclosing := func(line int) pCaller {
+	enclosing := func(bytePos uint32, line int) pCaller {
 		best := -1
-		bestSpan := int(1<<31 - 1)
+		bestSpan := uint64(^uint32(0)) + 1
 		for i, c := range callers {
-			if line < c.startLine || line > c.endLine {
+			if bytePos < c.startByte || bytePos > c.endByte {
 				continue
 			}
-			span := c.endLine - c.startLine
+			span := uint64(c.endByte - c.startByte)
 			if best < 0 || span < bestSpan || (span == bestSpan && isTypeKind(callers[best].kind) && !isTypeKind(c.kind)) {
 				best = i
 				bestSpan = span
@@ -88,14 +97,14 @@ func extractPolyglotWithEdges(langName, filePath string, src []byte) ([]Symbol, 
 		}
 		return pCaller{name: fileBase, qual: filePath, kind: "file", startLine: 1, endLine: line}
 	}
-	enclosingTypeQual := func(line int) string {
+	enclosingTypeQual := func(bytePos uint32) string {
 		best := -1
-		bestSpan := int(1<<31 - 1)
+		bestSpan := uint64(^uint32(0)) + 1
 		for i, c := range callers {
-			if !isTypeKind(c.kind) || line < c.startLine || line > c.endLine {
+			if !isTypeKind(c.kind) || bytePos < c.startByte || bytePos > c.endByte {
 				continue
 			}
-			span := c.endLine - c.startLine
+			span := uint64(c.endByte - c.startByte)
 			if best < 0 || span < bestSpan {
 				best = i
 				bestSpan = span
@@ -108,7 +117,7 @@ func extractPolyglotWithEdges(langName, filePath string, src []byte) ([]Symbol, 
 	}
 
 	var edges []Edge
-	emitEdge := func(kind, calleeName, calleeQual string, line int, snippet string, fileScope bool) {
+	emitEdge := func(kind, calleeName, calleeQual string, bytePos uint32, line int, snippet string, fileScope bool) {
 		if len(edges) >= maxEdgesPerFile || calleeName == "" || calleeName == "_" {
 			return
 		}
@@ -128,7 +137,7 @@ func extractPolyglotWithEdges(langName, filePath string, src []byte) ([]Symbol, 
 			})
 			return
 		}
-		c := enclosing(line)
+		c := enclosing(bytePos, line)
 		edges = append(edges, Edge{
 			CallerName:          c.name,
 			CallerQualifiedName: c.qual,
@@ -153,14 +162,14 @@ func extractPolyglotWithEdges(langName, filePath string, src []byte) ([]Symbol, 
 		switch typ {
 		case "using_directive", "import_header", "import_declaration", "namespace_use_declaration":
 			raw := n.Text(src)
-			if len(raw) > 512 {
+			if len(raw) > 1024 {
 				raw = firstLineOfNode(n, src)
 			}
 			snip := firstLineOfNode(n, src)
 			line, _ := nodeLineRange(n)
 			for _, target := range polyglotCleanImports(langName, raw) {
 				if target != "" {
-					emitEdge("imports", polyglotShortName(target), target, line, snip, true)
+					emitEdge("imports", polyglotShortName(target), target, n.StartByte(), line, snip, true)
 				}
 			}
 			return
@@ -183,7 +192,7 @@ func extractPolyglotWithEdges(langName, filePath string, src []byte) ([]Symbol, 
 					if isBareRequire {
 						if args := n.ChildByFieldName("arguments", lang); args != nil {
 							if spec := extractFirstStringArg(args, lang, src); spec != "" {
-								emitEdge("imports", polyglotShortName(spec), spec, line, snip, true)
+								emitEdge("imports", polyglotShortName(spec), spec, n.StartByte(), line, snip, true)
 								return
 							}
 						}
@@ -191,7 +200,7 @@ func extractPolyglotWithEdges(langName, filePath string, src []byte) ([]Symbol, 
 					qual := mn
 					if recvText != "" && len(recvText) <= 64 && !strings.ContainsAny(recvText, " \t\n()") {
 						if recvText == "self" {
-							if tq := enclosingTypeQual(line); tq != "" {
+							if tq := enclosingTypeQual(n.StartByte()); tq != "" {
 								qual = tq + sep + mn
 							} else {
 								qual = "self." + mn
@@ -200,7 +209,7 @@ func extractPolyglotWithEdges(langName, filePath string, src []byte) ([]Symbol, 
 							qual = recvText + "." + mn
 						}
 					}
-					emitEdge("calls", mn, qual, line, snip, false)
+					emitEdge("calls", mn, qual, n.StartByte(), line, snip, false)
 				}
 			}
 
@@ -209,9 +218,9 @@ func extractPolyglotWithEdges(langName, filePath string, src []byte) ([]Symbol, 
 			"scoped_call_expression", "object_creation_expression",
 			"instance_expression":
 			line, _ := nodeLineRange(n)
-			name, qual := polyglotCallTarget(n, typ, lang, src, langName, sep, enclosingTypeQual(line))
+			name, qual := polyglotCallTarget(n, typ, lang, src, langName, sep, enclosingTypeQual(n.StartByte()))
 			if name != "" {
-				emitEdge("calls", name, qual, line, firstLineOfNode(n, src), false)
+				emitEdge("calls", name, qual, n.StartByte(), line, firstLineOfNode(n, src), false)
 			}
 		}
 
@@ -235,6 +244,7 @@ func walkPolyglotSymbols(
 	inType, inInterface bool,
 	depth int,
 	out *[]Symbol,
+	spans *[][2]uint32,
 ) {
 	if n == nil || depth > maxPolyglotWalkDepth {
 		return
@@ -250,11 +260,25 @@ func walkPolyglotSymbols(
 		case "program", "compilation_unit", "source_file", "declaration_list", "class_body",
 			"enum_class_body", "protocol_body", "template_body", "body_statement",
 			"statement_block", "compound_statement", "indented_block":
-			walkPolyglotSymbols(ch, lang, src, langName, sep, curScope, inType, inInterface, depth+1, out)
+			walkPolyglotSymbols(ch, lang, src, langName, sep, curScope, inType, inInterface, depth+1, out, spans)
 
-		case "package_header", "package_clause":
+		case "package_header":
 			if pkg := polyglotPackageName(ch, lang, src); pkg != "" {
 				curScope = polyglotJoinScope(sep, scope, pkg)
+			}
+
+		case "package_clause":
+			pkg := polyglotPackageName(ch, lang, src)
+			body := polyglotBodyChild(ch, lang)
+			if body != nil {
+				childScope := curScope
+				if pkg != "" {
+					childScope = polyglotJoinScope(sep, curScope, pkg)
+				}
+				walkPolyglotSymbols(body, lang, src, langName, sep, childScope, false, false, depth+1, out, spans)
+			} else if pkg != "" {
+				// Consecutive unbraced Scala package clauses extend the active prefix.
+				curScope = polyglotJoinScope(sep, curScope, pkg)
 			}
 
 		case "file_scoped_namespace_declaration":
@@ -281,6 +305,7 @@ func walkPolyglotSymbols(
 						IsDef:         true,
 						IsExported:    polyglotIsExported(ch, lang, src, langName, name, false),
 					})
+					*spans = append(*spans, [2]uint32{ch.StartByte(), ch.EndByte()})
 					nextScope = qual
 				} else if body != nil {
 					nextScope = polyglotJoinScope(sep, curScope, name)
@@ -291,12 +316,12 @@ func walkPolyglotSymbols(
 				}
 			}
 			if body != nil {
-				walkPolyglotSymbols(body, lang, src, langName, sep, nextScope, typ == "module", false, depth+1, out)
+				walkPolyglotSymbols(body, lang, src, langName, sep, nextScope, typ == "module", false, depth+1, out, spans)
 			}
 
 		case "companion_object", "singleton_class":
 			if body := polyglotBodyChild(ch, lang); body != nil {
-				walkPolyglotSymbols(body, lang, src, langName, sep, curScope, true, false, depth+1, out)
+				walkPolyglotSymbols(body, lang, src, langName, sep, curScope, true, false, depth+1, out, spans)
 			}
 
 		case "class_declaration", "struct_declaration", "interface_declaration",
@@ -329,8 +354,9 @@ func walkPolyglotSymbols(
 				IsDef:         true,
 				IsExported:    polyglotIsExported(ch, lang, src, langName, name, inInterface),
 			})
+			*spans = append(*spans, [2]uint32{ch.StartByte(), ch.EndByte()})
 			if body != nil {
-				walkPolyglotSymbols(body, lang, src, langName, sep, qual, true, kind == "interface", depth+1, out)
+				walkPolyglotSymbols(body, lang, src, langName, sep, qual, true, kind == "interface", depth+1, out, spans)
 			}
 
 		case "method_declaration", "constructor_declaration", "secondary_constructor",
@@ -378,6 +404,7 @@ func walkPolyglotSymbols(
 				IsDef:         body != nil || typ == "method" || typ == "singleton_method",
 				IsExported:    polyglotIsExported(ch, lang, src, langName, name, inInterface),
 			})
+			*spans = append(*spans, [2]uint32{ch.StartByte(), ch.EndByte()})
 		}
 	}
 }
@@ -618,33 +645,75 @@ func polyglotCleanImports(langName, raw string) []string {
 			s = strings.TrimSpace(s[idx+1:])
 		}
 	}
-	// Grouped imports: `App\Services\{AuthService, UserService}` or `scala.util.{Try, Success}`
-	if open := strings.Index(s, "{"); open >= 0 {
-		if closeIdx := strings.Index(s[open+1:], "}"); closeIdx >= 0 {
-			prefix := strings.TrimSpace(s[:open])
-			inner := s[open+1 : open+1+closeIdx]
-			var out []string
-			for _, part := range strings.Split(inner, ",") {
-				item := polyglotStripImportAlias(strings.TrimSpace(part))
-				if item == "" || item == "_" || item == "*" {
-					continue
-				}
-				out = append(out, prefix+item)
+	// Split top-level comma-separated clauses outside {...} so PHP multi-clause `use A as A1, B;`
+	// and Scala multi-expression `import foo.A, bar.{B, C as C1}` emit one edge per target.
+	var out []string
+	for _, clause := range splitPolyglotTopLevelCommas(s) {
+		c := strings.TrimSpace(clause)
+		for _, kind := range []string{"function ", "const ", "class ", "struct ", "enum ", "protocol ", "func ", "typealias ", "var ", "let "} {
+			if strings.HasPrefix(c, kind) {
+				c = strings.TrimSpace(strings.TrimPrefix(c, kind))
+				break
 			}
-			return out
 		}
-		// Unclosed brace (truncated long multiline import) — emit prefix only if non-empty.
-		prefix := strings.TrimRight(strings.TrimSpace(s[:open]), `.:\ `)
-		if prefix == "" {
-			return nil
+		if c == "" {
+			continue
 		}
-		return []string{prefix}
+		if open := strings.Index(c, "{"); open >= 0 {
+			if closeIdx := strings.Index(c[open+1:], "}"); closeIdx >= 0 {
+				prefix := strings.TrimSpace(c[:open])
+				inner := c[open+1 : open+1+closeIdx]
+				for _, part := range strings.Split(inner, ",") {
+					item := strings.TrimSpace(part)
+					for _, kind := range []string{"function ", "const "} {
+						if strings.HasPrefix(item, kind) {
+							item = strings.TrimSpace(strings.TrimPrefix(item, kind))
+							break
+						}
+					}
+					item = polyglotStripImportAlias(item)
+					if item == "" || item == "_" || item == "*" {
+						continue
+					}
+					out = append(out, prefix+item)
+				}
+				continue
+			}
+			// Unclosed brace (truncated long multiline import) — emit prefix only if non-empty.
+			prefix := strings.TrimRight(strings.TrimSpace(c[:open]), `.:\ `)
+			if prefix != "" {
+				out = append(out, prefix)
+			}
+			continue
+		}
+		if item := polyglotStripImportAlias(c); item != "" {
+			out = append(out, item)
+		}
 	}
-	s = polyglotStripImportAlias(s)
-	if s == "" {
-		return nil
+	return out
+}
+
+func splitPolyglotTopLevelCommas(s string) []string {
+	var parts []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '{':
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
 	}
-	return []string{s}
+	parts = append(parts, s[start:])
+	return parts
 }
 
 func polyglotStripImportAlias(s string) string {
