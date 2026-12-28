@@ -2,7 +2,6 @@ package autoreview
 
 import (
 	"bytes"
-	"container/heap"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -1289,22 +1288,6 @@ func reviewRecordBetter(a, b sortableReviewRecord) bool {
 	return a.rec.ID > b.rec.ID
 }
 
-// worstFirstReviewHeap puts the lowest-ranked retained record at index 0
-// so bounded top-K pagination can replace it in O(log K).
-type worstFirstReviewHeap []sortableReviewRecord
-
-func (h worstFirstReviewHeap) Len() int           { return len(h) }
-func (h worstFirstReviewHeap) Less(i, j int) bool { return reviewRecordBetter(h[j], h[i]) }
-func (h worstFirstReviewHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *worstFirstReviewHeap) Push(x any)        { *h = append(*h, x.(sortableReviewRecord)) }
-func (h *worstFirstReviewHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	*h = old[:n-1]
-	return item
-}
-
 const MaxListPageOffset = 10000
 
 var ErrOffsetTooLarge = errors.New("autoreview: offset exceeds maximum supported bound")
@@ -1337,40 +1320,16 @@ func (s *Store) ListPage(filter ListFilter) ([]ReviewRecord, int, error) {
 	if offset > MaxListPageOffset {
 		return nil, 0, fmt.Errorf("%w (%d > %d)", ErrOffsetTooLarge, offset, MaxListPageOffset)
 	}
-	keep := 0
-	if filter.Limit > 0 && offset <= math.MaxInt-filter.Limit {
-		keep = offset + filter.Limit
-	}
 
-	total := 0
 	var items []sortableReviewRecord
-	var top worstFirstReviewHeap
-	if keep > 0 && keep <= 1024 {
-		top = make(worstFirstReviewHeap, 0, keep)
-	}
 	if err := s.forEachMatchingLocked(cf, func(rec ReviewRecord) {
-		total++
-		cand := sortableReviewRecord{rec: rec, createdAt: recordCreatedTime(rec)}
-		if keep == 0 {
-			items = append(items, cand)
-			return
-		}
-		if len(top) < keep {
-			heap.Push(&top, cand)
-			return
-		}
-		if reviewRecordBetter(cand, top[0]) {
-			top[0] = cand
-			heap.Fix(&top, 0)
-		}
+		items = append(items, sortableReviewRecord{rec: rec, createdAt: recordCreatedTime(rec)})
 	}); err != nil {
 		return nil, 0, err
 	}
 
-	if keep > 0 {
-		items = top
-	}
-	if offset >= total || offset >= len(items) {
+	total := len(items)
+	if offset >= total {
 		return nil, total, nil
 	}
 	if len(items) > 1 {
