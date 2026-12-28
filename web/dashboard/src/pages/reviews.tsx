@@ -129,14 +129,16 @@ function ReviewsContent({
   const sending = busy.has('review');
   const retryInFlight = busy.has('review-retry');
 
-  useLayoutEffect(() => {
+  const syncTargetRepo = () => {
     if (sending || !target.current || document.activeElement === target.current || number.current?.value.trim()) return;
     // Preserve manually typed repositories and drafts with a PR number; only follow filter updates when unchanged.
     if (target.current.value === offeredSlug.current) {
       target.current.value = defaultSlug;
       offeredSlug.current = defaultSlug;
     }
-  }, [defaultSlug, sending]);
+  };
+
+  useLayoutEffect(syncTargetRepo, [defaultSlug, sending]);
 
   useLayoutEffect(() => {
     if (!retryInFlight && retryingId) setRetryingId('');
@@ -307,8 +309,8 @@ function ReviewsContent({
         below={<Feedback id="reviewsTriggerMsg" said={said} />}
       >
         <span className="badge badge-info">Manual Review</span>
-        <input ref={target} id="reviewsTriggerRepo" type="text" placeholder="owner/repo" defaultValue={defaultSlug} required />
-        <input ref={number} id="reviewsTriggerPR" type="number" min="1" placeholder="PR #" required />
+        <input ref={target} id="reviewsTriggerRepo" type="text" placeholder="owner/repo" defaultValue={defaultSlug} onBlur={syncTargetRepo} required />
+        <input ref={number} id="reviewsTriggerPR" type="number" min="1" placeholder="PR #" onInput={syncTargetRepo} required />
         <select id="reviewsTriggerMode">
           <option value="">Default mode</option>
           {['shadow', 'comment', 'dry_run'].map((mode) => <option key={mode} value={mode}>{mode}</option>)}

@@ -267,6 +267,11 @@ describe('top-level Reviews page', () => {
 
     await show({ items: [review('r1')], total: 1 }, { overview: { allow_repo_admin: true }, repo: 'tree-db/other', params: {} });
     expect(repoInput.value).toBe('tree-db/treedb');
+
+    // Clearing the PR draft resumes following the active repository filter when repo wasn't manually edited.
+    prInput.value = '';
+    prInput.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(repoInput.value).toBe('tree-db/other');
   });
 
   test('skips API requests in standalone memory-serve mode', async () => {
