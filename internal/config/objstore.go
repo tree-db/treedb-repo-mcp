@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
 
@@ -324,64 +325,80 @@ func isValidDNSLabel(label string) bool {
 	return true
 }
 
-// validateExcludeRepoPattern checks the path.Match grammar directly because
-// path.Match(pat, "") stops early and misses malformed brackets later in pat.
+// validateExcludeRepoPattern checks the exact path.Match chunk/getEsc grammar
+// directly because path.Match(pat, "") stops early and misses malformed
+// brackets or escapes later in pat.
 func validateExcludeRepoPattern(pat string) error {
-	for i := 0; i < len(pat); i++ {
-		switch pat[i] {
+	for len(pat) > 0 {
+		switch pat[0] {
 		case '\\':
-			if i+1 >= len(pat) {
+			pat = pat[1:]
+			if len(pat) == 0 {
 				return path.ErrBadPattern
 			}
-			i++
+			pat = pat[1:]
 		case '[':
-			i++
-			if i < len(pat) && pat[i] == '^' {
-				i++
+			var err error
+			pat, err = skipValidCharClass(pat[1:])
+			if err != nil {
+				return err
 			}
-			if i >= len(pat) {
-				return path.ErrBadPattern
-			}
-			nrange := 0
-			closed := false
-			for ; i < len(pat); i++ {
-				if pat[i] == ']' && nrange > 0 {
-					closed = true
-					break
-				}
-				lo := pat[i]
-				if lo == '\\' {
-					i++
-					if i >= len(pat) {
-						return path.ErrBadPattern
-					}
-					lo = pat[i]
-				}
-				nrange++
-				if i+1 < len(pat) && pat[i+1] == '-' {
-					i += 2
-					if i >= len(pat) {
-						return path.ErrBadPattern
-					}
-					hi := pat[i]
-					if hi == '\\' {
-						i++
-						if i >= len(pat) {
-							return path.ErrBadPattern
-						}
-						hi = pat[i]
-					}
-					if hi < lo {
-						return path.ErrBadPattern
-					}
-				}
-			}
-			if !closed {
-				return path.ErrBadPattern
-			}
+		default:
+			pat = pat[1:]
 		}
 	}
 	return nil
+}
+
+// skipValidCharClass mirrors Go stdlib path.Match's character-class parsing
+// (including its restrictions on unescaped '-', ']', and range bounds).
+func skipValidCharClass(chunk string) (string, error) {
+	if len(chunk) > 0 && chunk[0] == '^' {
+		chunk = chunk[1:]
+	}
+	nrange := 0
+	for {
+		if len(chunk) > 0 && chunk[0] == ']' && nrange > 0 {
+			return chunk[1:], nil
+		}
+		lo, rest, err := pathMatchGetEsc(chunk)
+		if err != nil {
+			return "", err
+		}
+		chunk = rest
+		if chunk[0] == '-' {
+			hi, rest, err := pathMatchGetEsc(chunk[1:])
+			if err != nil {
+				return "", err
+			}
+			if hi < lo {
+				return "", path.ErrBadPattern
+			}
+			chunk = rest
+		}
+		nrange++
+	}
+}
+
+func pathMatchGetEsc(chunk string) (rune, string, error) {
+	if len(chunk) == 0 || chunk[0] == '-' || chunk[0] == ']' {
+		return 0, "", path.ErrBadPattern
+	}
+	if chunk[0] == '\\' {
+		chunk = chunk[1:]
+		if len(chunk) == 0 {
+			return 0, "", path.ErrBadPattern
+		}
+	}
+	r, n := utf8.DecodeRuneInString(chunk)
+	if r == utf8.RuneError && n == 1 {
+		return 0, "", path.ErrBadPattern
+	}
+	nchunk := chunk[n:]
+	if len(nchunk) == 0 {
+		return 0, "", path.ErrBadPattern
+	}
+	return r, nchunk, nil
 }
 
 // ResolveCredentials reads object-storage credentials strictly from environment

@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -321,7 +322,7 @@ func TestObjStoreConfig_Validate(t *testing.T) {
 		{"day durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "1d", MinObjectAge: "7d"}},
 		{"zero durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "0s", MinObjectAge: "0s"}},
 		{"zero day durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "0d", MinObjectAge: "0D"}},
-		{"valid exclude_repos exact and glob", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"Snissn/Legacy", "tmp/*", "repo-[0-9]"}}},
+		{"valid exclude_repos exact and glob", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"Snissn/Legacy", "tmp/*", "org/[a-z]", "org/[^a-z]", `org/[a\-z]`, `org/[a\]b]`}}},
 	}
 	for _, tc := range validCases {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
@@ -372,6 +373,13 @@ func TestObjStoreConfig_Validate(t *testing.T) {
 		{"prefix backslash", ObjStoreConfig{Enabled: true, Bucket: "bkt", Prefix: `host185\sub`}},
 		{"exclude_repos unclosed bracket", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/sec[ret"}}},
 		{"exclude_repos empty class", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/[]"}}},
+		{"exclude_repos negated empty class", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/[^]"}}},
+		{"exclude_repos leading hyphen in class", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/[-a]"}}},
+		{"exclude_repos leading rbracket in class", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/[]a]"}}},
+		{"exclude_repos negated leading hyphen in class", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/[^-a]"}}},
+		{"exclude_repos negated leading rbracket in class", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/[^]a]"}}},
+		{"exclude_repos trailing hyphen range", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/[a-]"}}},
+		{"exclude_repos double hyphen range", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/[a--z]"}}},
 		{"exclude_repos trailing escape", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{`org/bad\`}}},
 		{"exclude_repos reversed range", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/[z-a]"}}},
 	}
@@ -438,6 +446,46 @@ func TestObjStoreConfig_IsRepoExcluded(t *testing.T) {
 	var nilCfg *ObjStoreConfig
 	if nilCfg.IsRepoExcluded("anything") {
 		t.Fatalf("nil config should not exclude any repo")
+	}
+}
+
+func TestValidateExcludeRepoPattern_MatchesStdlibPathMatch(t *testing.T) {
+	cases := []struct {
+		pat        string
+		sample     string
+		wantErr    bool
+		wantStdErr bool
+	}{
+		{"org/[-a]", "org/a", true, true},
+		{"org/[]a]", "org/a", true, true},
+		{"org/[^-a]", "org/b", true, true},
+		{"org/[^]a]", "org/b", true, true},
+		{"org/[a-]", "org/a", true, true},
+		{"org/[a--z]", "org/b", true, true},
+		// path.Match treats [z-a] as an empty range (err==nil), while Validate
+		// additionally rejects reversed ranges as malformed config.
+		{"org/[z-a]", "org/b", true, false},
+		{"org/[]", "org/a", true, true},
+		{"org/[^]", "org/a", true, true},
+		{"org/sec[ret", "org/secret", true, true},
+		{`org/bad\`, "org/bad", true, true},
+		{`org/[a\`, "org/a", true, true},
+		{"org/[a-z]", "org/b", false, false},
+		{"org/[^a-z]", "org/1", false, false},
+		{`org/[a\-z]`, "org/-", false, false},
+		{`org/[a\]b]`, "org/]", false, false},
+		{"org/*", "org/foo", false, false},
+		{"snissn/legacy", "snissn/legacy", false, false},
+	}
+	for _, tc := range cases {
+		_, stdErr := path.Match(tc.pat, tc.sample)
+		gotErr := validateExcludeRepoPattern(tc.pat)
+		if (stdErr != nil) != tc.wantStdErr {
+			t.Errorf("path.Match(%q, %q) err=%v, wantStdErr=%v", tc.pat, tc.sample, stdErr, tc.wantStdErr)
+		}
+		if (gotErr != nil) != tc.wantErr {
+			t.Errorf("validateExcludeRepoPattern(%q) err=%v, wantErr=%v", tc.pat, gotErr, tc.wantErr)
+		}
 	}
 }
 
