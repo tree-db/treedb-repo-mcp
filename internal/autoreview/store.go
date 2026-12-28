@@ -2,6 +2,7 @@ package autoreview
 
 import (
 	"bytes"
+	"container/heap"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -1273,6 +1274,37 @@ func (s *Store) forEachMatchingLocked(cf compiledListFilter, fn func(ReviewRecor
 // sorted newest first, along with the total count of matching records before
 // offset and limit are applied.
 // Uses TreeDB secondary indexes on repo, status, and created_at when provided.
+type sortableReviewRecord struct {
+	rec       ReviewRecord
+	createdAt time.Time
+}
+
+func reviewRecordBetter(a, b sortableReviewRecord) bool {
+	if !a.createdAt.Equal(b.createdAt) {
+		return a.createdAt.After(b.createdAt)
+	}
+	if a.rec.CreatedAt != b.rec.CreatedAt {
+		return a.rec.CreatedAt > b.rec.CreatedAt
+	}
+	return a.rec.ID > b.rec.ID
+}
+
+// worstFirstReviewHeap puts the lowest-ranked retained record at index 0
+// so bounded top-K pagination can replace it in O(log K).
+type worstFirstReviewHeap []sortableReviewRecord
+
+func (h worstFirstReviewHeap) Len() int           { return len(h) }
+func (h worstFirstReviewHeap) Less(i, j int) bool { return reviewRecordBetter(h[j], h[i]) }
+func (h worstFirstReviewHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *worstFirstReviewHeap) Push(x any)        { *h = append(*h, x.(sortableReviewRecord)) }
+func (h *worstFirstReviewHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
 func (s *Store) ListPage(filter ListFilter) ([]ReviewRecord, int, error) {
 	if s == nil {
 		return nil, 0, ErrStoreClosed
@@ -1294,33 +1326,48 @@ func (s *Store) ListPage(filter ListFilter) ([]ReviewRecord, int, error) {
 		return nil, 0, err
 	}
 
-	type sortableRecord struct {
-		rec       ReviewRecord
-		createdAt time.Time
-	}
-	var items []sortableRecord
-	if err := s.forEachMatchingLocked(cf, func(rec ReviewRecord) {
-		items = append(items, sortableRecord{rec: rec, createdAt: recordCreatedTime(rec)})
-	}); err != nil {
-		return nil, 0, err
-	}
-
-	sort.Slice(items, func(i, j int) bool {
-		if !items[i].createdAt.Equal(items[j].createdAt) {
-			return items[i].createdAt.After(items[j].createdAt)
-		}
-		if items[i].rec.CreatedAt != items[j].rec.CreatedAt {
-			return items[i].rec.CreatedAt > items[j].rec.CreatedAt
-		}
-		return items[i].rec.ID > items[j].rec.ID
-	})
-
-	total := len(items)
 	offset := filter.Offset
 	if offset < 0 {
 		offset = 0
 	}
-	if offset >= total {
+	keep := 0
+	if filter.Limit > 0 && offset <= math.MaxInt-filter.Limit {
+		keep = offset + filter.Limit
+	}
+
+	total := 0
+	var items []sortableReviewRecord
+	var top worstFirstReviewHeap
+	if keep > 0 && keep <= 1024 {
+		top = make(worstFirstReviewHeap, 0, keep)
+	}
+	if err := s.forEachMatchingLocked(cf, func(rec ReviewRecord) {
+		total++
+		cand := sortableReviewRecord{rec: rec, createdAt: recordCreatedTime(rec)}
+		if keep == 0 {
+			items = append(items, cand)
+			return
+		}
+		if len(top) < keep {
+			heap.Push(&top, cand)
+			return
+		}
+		if reviewRecordBetter(cand, top[0]) {
+			top[0] = cand
+			heap.Fix(&top, 0)
+		}
+	}); err != nil {
+		return nil, 0, err
+	}
+
+	if keep > 0 {
+		items = top
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return reviewRecordBetter(items[i], items[j])
+	})
+
+	if offset >= total || offset >= len(items) {
 		return nil, total, nil
 	}
 	items = items[offset:]
