@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -181,36 +183,46 @@ func (m *MultiDaemon) s3Targets() []s3backup.Target {
 	return targets
 }
 
-// sanitizeS3Prefix normalizes a target name into a safe relative S3 key prefix.
+// sanitizeS3Prefix maps a target name deterministically to a collision-resistant,
+// flat single-segment S3 key prefix (<slug>__<sha256[:12]>). Keeping repository
+// prefixes single-segment prevents distinct repo names from colliding on
+// sanitized characters (e.g. "team/a+b" vs "team/a_b") or nesting inside another
+// repository's snapshots/ namespace (e.g. "repo" vs "repo/snapshots/child").
 func sanitizeS3Prefix(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	hashSuffix := hex.EncodeToString(sum[:6])
+
 	norm := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
-	rawParts := strings.Split(norm, "/")
-	parts := make([]string, 0, len(rawParts))
-	for _, seg := range rawParts {
-		seg = strings.TrimSpace(seg)
-		if seg == "" || seg == "." || seg == ".." {
-			continue
-		}
-		var b strings.Builder
-		b.Grow(len(seg))
-		for i := 0; i < len(seg); i++ {
-			c := seg[i]
-			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
-				b.WriteByte(c)
-			} else {
-				b.WriteByte('_')
+	var b strings.Builder
+	b.Grow(len(norm))
+	prevSep := false
+	for i := 0; i < len(norm); i++ {
+		c := norm[i]
+		switch {
+		case c == '/':
+			if b.Len() > 0 && !prevSep {
+				b.WriteString("__")
+				prevSep = true
 			}
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-':
+			b.WriteByte(c)
+			prevSep = false
+		case c == '.':
+			// Collapse consecutive dots so segments never resemble traversal.
+			if b.Len() == 0 || norm[i-1] != '.' {
+				b.WriteByte('.')
+			}
+			prevSep = false
+		default:
+			b.WriteByte('_')
+			prevSep = false
 		}
-		cleaned := b.String()
-		if cleaned == "" || cleaned == "." || cleaned == ".." {
-			continue
-		}
-		parts = append(parts, cleaned)
 	}
-	if len(parts) == 0 {
-		return "repo"
+	slug := strings.Trim(b.String(), "._")
+	if slug == "" {
+		slug = "repo"
 	}
-	return strings.Join(parts, "/")
+	return slug + "__" + hashSuffix
 }
 
 // S3ConfigSummary returns non-secret [objstore] metadata for dashboard APIs.

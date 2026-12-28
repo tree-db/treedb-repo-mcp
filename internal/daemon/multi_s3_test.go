@@ -457,6 +457,7 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 		t.Fatal("expected uploaded S3 objects, got 0")
 	}
 	var sawControl, sawTraces, sawRepo bool
+	wantRepoPrefix := keyPrefix + "/repos/" + sanitizeS3Prefix("tree-db/demo") + "/"
 	for k, data := range objs {
 		if strings.HasPrefix(k, keyPrefix+"/control-db/") {
 			sawControl = true
@@ -464,7 +465,7 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 		if strings.HasPrefix(k, keyPrefix+"/traces-db/") {
 			sawTraces = true
 		}
-		if strings.HasPrefix(k, keyPrefix+"/repos/tree-db/demo/") {
+		if strings.HasPrefix(k, wantRepoPrefix) {
 			sawRepo = true
 		}
 		if strings.Contains(k, "gh-cache") || strings.Contains(k, "should-not-upload") {
@@ -624,16 +625,53 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 }
 
 func TestSanitizeS3Prefix(t *testing.T) {
-	cases := map[string]string{
-		"tree-db/treedb-repo-mcp": "tree-db/treedb-repo-mcp",
-		"/../a\\b c/../d/":        "a/b_c/d",
-		"   ":                     "repo",
-		"../..":                   "repo",
+	// Deterministic, flat single-segment, safe characters, readable slug + 12-hex hash.
+	samples := []string{
+		"tree-db/treedb-repo-mcp",
+		"team/a+b",
+		"team/a_b",
+		"team/a",
+		"team/a__1234567890ab",
+		"repo",
+		"repo/snapshots/child",
+		"/../a\\b c/../d/",
+		"   ",
+		"../..",
 	}
-	for in, want := range cases {
-		if got := sanitizeS3Prefix(in); got != want {
-			t.Fatalf("sanitizeS3Prefix(%q) = %q, want %q", in, got, want)
+	seen := make(map[string]string, len(samples))
+	for _, in := range samples {
+		got := sanitizeS3Prefix(in)
+		if got != sanitizeS3Prefix(in) {
+			t.Fatalf("sanitizeS3Prefix(%q) not deterministic", in)
 		}
+		if got == "" || strings.Contains(got, "/") || strings.Contains(got, "\\") || strings.Contains(got, "..") {
+			t.Fatalf("sanitizeS3Prefix(%q) = %q is not a safe flat single segment", in, got)
+		}
+		idx := strings.LastIndex(got, "__")
+		if idx <= 0 || len(got)-idx-2 != 12 {
+			t.Fatalf("sanitizeS3Prefix(%q) = %q missing __<12hex> suffix", in, got)
+		}
+		if prev, dup := seen[got]; dup {
+			t.Fatalf("sanitizeS3Prefix collision: %q and %q both produced %q", prev, in, got)
+		}
+		seen[got] = in
+	}
+
+	// Explicit regression checks for Codex P2 (#1054 comment 5072175649).
+	if p1, p2 := sanitizeS3Prefix("team/a+b"), sanitizeS3Prefix("team/a_b"); p1 == p2 {
+		t.Fatalf("expected distinct prefixes for team/a+b and team/a_b, both got %q", p1)
+	}
+	if p1, p2 := sanitizeS3Prefix("repo"), sanitizeS3Prefix("repo/snapshots/child"); p1 == p2 || strings.HasPrefix(p2, p1+"/") || strings.HasPrefix(p1, p2+"/") {
+		t.Fatalf("expected non-overlapping namespaces for repo and repo/snapshots/child, got %q and %q", p1, p2)
+	}
+	if !strings.HasPrefix(sanitizeS3Prefix("tree-db/treedb-repo-mcp"), "tree-db__treedb-repo-mcp__") {
+		t.Fatalf("expected readable slug prefix, got %q", sanitizeS3Prefix("tree-db/treedb-repo-mcp"))
+	}
+	if !strings.HasPrefix(sanitizeS3Prefix("   "), "repo__") {
+		t.Fatalf("expected fallback repo slug for blank input, got %q", sanitizeS3Prefix("   "))
+	}
+	if !strings.HasPrefix(sanitizeS3Prefix("../.."), "repo__") {
+		t.Fatalf("expected fallback repo slug for traversal input, got %q", sanitizeS3Prefix("../.."))
 	}
 }
 
