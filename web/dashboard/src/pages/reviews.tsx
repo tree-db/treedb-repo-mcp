@@ -130,8 +130,8 @@ function ReviewsContent({
   const retryInFlight = busy.has('review-retry');
 
   useLayoutEffect(() => {
-    if (sending || !target.current || document.activeElement === target.current) return;
-    // Preserve manually typed repositories; only follow filter updates when unchanged.
+    if (sending || !target.current || document.activeElement === target.current || number.current?.value.trim()) return;
+    // Preserve manually typed repositories and drafts with a PR number; only follow filter updates when unchanged.
     if (target.current.value === offeredSlug.current) {
       target.current.value = defaultSlug;
       offeredSlug.current = defaultSlug;

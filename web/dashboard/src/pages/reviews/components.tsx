@@ -82,13 +82,21 @@ export function ReviewSetup({
           <span key={`-${name}`} className="badge badge-danger">{`deny: ${name}`}</span>
         ))}
       </div>
+      {data.rollups_available === false && (
+        <div className="repos-hint-banner" role="status">
+          <strong>Review rollup counts unavailable.</strong>{' '}
+          {data.rollups_error || 'Showing matching review rows without summary totals.'}
+        </div>
+      )}
       {onStatus ? (
         <div className="repos-counters-bar reviews-status-chips" role="group" aria-label="Filter reviews by status">
           {REVIEW_COUNTERS.map(([label, name, tone]) => {
-            const count = data.counts?.[name] ?? 0;
+            const unavailable = data.rollups_available === false;
+            const count = unavailable ? '—' : (data.counts?.[name] ?? 0);
+            const countTitle = unavailable ? (data.rollups_error || 'Counts unavailable') : undefined;
             if (name === 'total_findings') {
               return (
-                <div key={name} className={`repos-counter tone-${tone}`}>
+                <div key={name} className={`repos-counter tone-${tone}`} title={countTitle}>
                   <span className="repos-counter-label">{label}</span>
                   <strong className="repos-counter-val tabular">{count}</strong>
                 </div>
@@ -103,6 +111,7 @@ export function ReviewSetup({
                 className={`reviews-status-chip tone-${tone}${selected ? ' is-active' : ''}`}
                 data-status-chip={name === 'total' ? 'all' : name}
                 aria-pressed={selected}
+                title={countTitle}
                 onClick={() => onStatus(chipValue)}
               >
                 <span className="repos-counter-label">{label === 'Total' ? 'All' : label}</span>
@@ -113,12 +122,16 @@ export function ReviewSetup({
         </div>
       ) : (
         <div className="repos-counters-bar">
-          {REVIEW_COUNTERS.map(([label, name, tone]) => (
-            <div key={name} className={`repos-counter tone-${tone}`}>
-              <span className="repos-counter-label">{label}</span>
-              <strong className="repos-counter-val tabular">{data.counts?.[name] ?? 0}</strong>
-            </div>
-          ))}
+          {REVIEW_COUNTERS.map(([label, name, tone]) => {
+            const unavailable = data.rollups_available === false;
+            const count = unavailable ? '—' : (data.counts?.[name] ?? 0);
+            return (
+              <div key={name} className={`repos-counter tone-${tone}`} title={unavailable ? (data.rollups_error || 'Counts unavailable') : undefined}>
+                <span className="repos-counter-label">{label}</span>
+                <strong className="repos-counter-val tabular">{count}</strong>
+              </div>
+            );
+          })}
         </div>
       )}
     </>

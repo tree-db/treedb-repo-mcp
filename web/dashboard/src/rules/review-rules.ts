@@ -98,6 +98,8 @@ export interface AutoReviewsResponse {
   skip_existing_before?: string;
   counts?: Record<string, number>;
   rollups?: { by_runner_model?: ReviewRollup[] };
+  rollups_available?: boolean;
+  rollups_error?: string;
   items?: ReviewItem[];
   total?: number;
   offset?: number;

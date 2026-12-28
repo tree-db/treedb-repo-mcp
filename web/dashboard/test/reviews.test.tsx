@@ -237,6 +237,38 @@ describe('top-level Reviews page', () => {
     expect(retryBtn.title).toContain('allow_repo_admin = true');
   });
 
+  test('shows unavailable state for rollup counts when rollups_available is false', async () => {
+    await show({
+      rollups_available: false,
+      rollups_error: 'rollup decode failed',
+      counts: { total: 0, completed: 0, failed: 0 },
+      items: [review('r1', { status: 'completed' })],
+      total: 1,
+      offset: 0,
+      limit: 50,
+      has_more: false,
+    }, { overview: { allow_repo_admin: true }, params: {} });
+
+    expect(t.root().textContent).toContain('Review rollup counts unavailable.');
+    expect(t.root().textContent).toContain('rollup decode failed');
+    const allChip = $('[data-status-chip="all"]');
+    expect(allChip.textContent).toContain('—');
+    expect(allChip.textContent).not.toContain('0');
+  });
+
+  test('preserves draft repository after a PR number is entered when filter changes', async () => {
+    await show({ items: [review('r1')], total: 1 }, { overview: { allow_repo_admin: true }, repo: 'tree-db/treedb', params: {} });
+    await press($('[data-action="toggle-trigger-review"]'));
+    const repoInput = $<HTMLInputElement>('#reviewsTriggerRepo');
+    const prInput = $<HTMLInputElement>('#reviewsTriggerPR');
+    expect(repoInput.value).toBe('tree-db/treedb');
+    prInput.value = '42';
+    prInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+    await show({ items: [review('r1')], total: 1 }, { overview: { allow_repo_admin: true }, repo: 'tree-db/other', params: {} });
+    expect(repoInput.value).toBe('tree-db/treedb');
+  });
+
   test('skips API requests in standalone memory-serve mode', async () => {
     api.get.mockClear();
     await show({}, { overview: { mode: 'memory-serve' } });
