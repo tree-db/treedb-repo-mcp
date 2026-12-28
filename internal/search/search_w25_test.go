@@ -297,6 +297,68 @@ func TestW25FindTokenizedPhraseSpanParity(t *testing.T) {
 	}
 }
 
+func TestW25FindTokenizedPhraseSpanBudgetParity(t *testing.T) {
+	// Exercise phrasePositionMatchBudget accounting with filtered-out tokens
+	// on BOTH the linear filter branch (<=8 query tokens) and map branch (>8).
+	cases := []struct {
+		name   string
+		text   string
+		phrase string
+		slop   int
+	}{
+		{
+			name:   "linear_coderabbit_repro",
+			text:   strings.Repeat("a x ", 374) + "a\na\nb",
+			phrase: "a a b",
+			slop:   3,
+		},
+		{
+			name:   "linear_just_under_budget",
+			text:   strings.Repeat("a x ", 340) + "a\na\nb",
+			phrase: "a a b",
+			slop:   3,
+		},
+		{
+			name:   "linear_trailing_filtered_tokens",
+			text:   strings.Repeat("a x y ", 300) + "a\na\nb",
+			phrase: "a a b",
+			slop:   3,
+		},
+		{
+			name:   "map_branch_exhausts_budget",
+			text:   strings.Repeat("a x ", 380) + "a a b c d e f g h",
+			phrase: "a a b c d e f g h",
+			slop:   3,
+		},
+		{
+			name:   "map_branch_just_under_budget",
+			text:   strings.Repeat("a x ", 300) + "a a b c d e f g h",
+			phrase: "a a b c d e f g h",
+			slop:   3,
+		},
+		{
+			name:   "large_gap_does_not_overcharge",
+			text:   strings.Repeat("a ", 1) + strings.Repeat("x ", 5000) + "a a b",
+			phrase: "a a b",
+			slop:   3,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			qToks, err := collections.AnalyzeTextWithOptions(collections.TextAnalyzerCode, nil, tc.phrase)
+			if err != nil {
+				t.Fatalf("analyze query %q: %v", tc.phrase, err)
+			}
+			gotS, gotE, gotOK := findTokenizedPhraseSpan(tc.text, qToks, tc.slop, collections.TextAnalyzerCode, nil)
+			wantS, wantE, wantOK := w25ReferenceFindTokenizedPhraseSpan(tc.text, qToks, tc.slop, collections.TextAnalyzerCode, nil)
+			if gotS != wantS || gotE != wantE || gotOK != wantOK {
+				t.Fatalf("budget parity mismatch %s:\ngot:  (%d, %d, %v)\nwant: (%d, %d, %v)",
+					tc.name, gotS, gotE, gotOK, wantS, wantE, wantOK)
+			}
+		})
+	}
+}
+
 func w25SetupNativeCallerStore(tb testing.TB, numNonTest, numTest int) (*store.Store, *Engine) {
 	tb.Helper()
 	repoDir := tb.TempDir()

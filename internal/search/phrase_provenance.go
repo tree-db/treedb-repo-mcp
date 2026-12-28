@@ -64,7 +64,15 @@ func findTokenizedPhraseSpan(text string, queryTokens []collections.TextToken, s
 		}
 	}
 	var docTokens []collections.TextToken
+	// Track each original token index (including filtered-out non-query tokens)
+	// so matchPhraseFrom preserves exact pre-W25 phrasePositionMatchBudget
+	// accounting: skipped non-query tokens inside a candidate slop window still
+	// consume steps against the 4,096-step budget.
+	var docTokenIdx []int
+	rawIdx := 0
 	err := collections.AnalyzeTextToSinkWithOptions(analyzer, analyzerOpts, text, collections.TextTokenSinkFunc(func(dt collections.TextToken) error {
+		idx := rawIdx
+		rawIdx++
 		if want != nil {
 			if _, ok := want[dt.Term]; !ok {
 				return nil
@@ -82,9 +90,10 @@ func findTokenizedPhraseSpan(text string, queryTokens []collections.TextToken, s
 			}
 		}
 		docTokens = append(docTokens, dt)
+		docTokenIdx = append(docTokenIdx, idx)
 		return nil
 	}))
-	if err != nil || len(docTokens) < len(queryTokens) {
+	if err != nil || rawIdx < len(queryTokens) || len(docTokens) < len(queryTokens) {
 		return 0, 0, false
 	}
 	first := queryTokens[0].Term
@@ -96,11 +105,90 @@ func findTokenizedPhraseSpan(text string, queryTokens []collections.TextToken, s
 		if docTokens[i].Term != first {
 			continue
 		}
-		if endOffset, matched := matchPhraseFrom(docTokens, i, queryTokens, 1, 0, slop, &steps); matched {
+		if endOffset, matched := matchPhraseFromFiltered(docTokens, docTokenIdx, rawIdx, i, queryTokens, 1, 0, slop, &steps); matched {
 			return docTokens[i].StartOffset, endOffset, true
 		}
 	}
 	return 0, 0, false
+}
+
+// matchPhraseFromFiltered matches queryTokens[qi:] over filtered docTokens
+// while accounting for every original token index (including filtered-out
+// non-query tokens) against phrasePositionMatchBudget.
+func matchPhraseFromFiltered(docTokens []collections.TextToken, docTokenIdx []int, totalRawTokens int, prevIdx int, queryTokens []collections.TextToken, qi int, usedSlop int, maxSlop int, steps *int) (int, bool) {
+	if qi >= len(queryTokens) {
+		return docTokens[prevIdx].EndOffset, true
+	}
+	wantGap := queryTokens[qi].Position - queryTokens[qi-1].Position
+	if wantGap < 1 {
+		wantGap = 1
+	}
+	prevPos := docTokens[prevIdx].Position
+	prevRaw := docTokenIdx[prevIdx]
+	wantTerm := queryTokens[qi].Term
+	maxAllowed := wantGap + (maxSlop - usedSlop)
+	for j := prevIdx + 1; j < len(docTokens); j++ {
+		gap := docTokens[j].Position - prevPos
+		// Account for filtered-out tokens strictly between prevRaw and docTokenIdx[j].
+		// When gap <= maxAllowed+1, every skipped token has position <= prevPos+maxAllowed
+		// and was visited by the reference loop before reaching docTokens[j]. When
+		// gap > maxAllowed+1, the reference loop breaks as soon as a token exceeds
+		// maxAllowed, so cap the skipped charge at maxAllowed+1.
+		skipped := docTokenIdx[j] - prevRaw - 1
+		if skipped > 0 {
+			charge := skipped
+			if gap > maxAllowed+1 && charge > maxAllowed+1 {
+				charge = maxAllowed + 1
+			}
+			if *steps+charge >= phrasePositionMatchBudget {
+				*steps = phrasePositionMatchBudget
+				return 0, false
+			}
+			*steps += charge
+		}
+		prevRaw = docTokenIdx[j]
+		if gap > maxAllowed {
+			// When we already charged a capped skipped break above, only charge
+			// this token itself if skipped wasn't already capped past the break.
+			if skipped <= maxAllowed+1 {
+				if *steps >= phrasePositionMatchBudget {
+					return 0, false
+				}
+				*steps++
+			}
+			break
+		}
+		if *steps >= phrasePositionMatchBudget {
+			return 0, false
+		}
+		*steps++
+		if gap < wantGap {
+			continue
+		}
+		if docTokens[j].Term != wantTerm {
+			continue
+		}
+		stepSlop := gap - wantGap
+		if endOffset, ok := matchPhraseFromFiltered(docTokens, docTokenIdx, totalRawTokens, j, queryTokens, qi+1, usedSlop+stepSlop, maxSlop, steps); ok {
+			return endOffset, true
+		}
+	}
+	// If the loop reached the end of docTokens without breaking on maxSlop,
+	// charge trailing filtered-out tokens bounded by maxAllowed+1 so a long
+	// non-matching suffix cannot over-charge past the slop break point.
+	if prevIdx+1 == len(docTokens) || (len(docTokens) > 0 && docTokens[len(docTokens)-1].Position-prevPos <= maxAllowed) {
+		if trailing := totalRawTokens - 1 - prevRaw; trailing > 0 {
+			if trailing > maxAllowed+1 {
+				trailing = maxAllowed + 1
+			}
+			if *steps+trailing >= phrasePositionMatchBudget {
+				*steps = phrasePositionMatchBudget
+			} else {
+				*steps += trailing
+			}
+		}
+	}
+	return 0, false
 }
 
 // matchPhraseFrom recursively searches docTokens starting after prevIdx for
