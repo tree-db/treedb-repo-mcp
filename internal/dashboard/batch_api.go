@@ -38,6 +38,7 @@ var batchAllowedPaths = map[string]struct{}{
 	"/api/sessions/calls":    {},
 	"/api/memories":          {},
 	"/api/runs":              {},
+	"/api/s3":                {},
 	"/api/schema-health":     {},
 	"/api/traces":            {},
 	"/api/traces/find":       {},

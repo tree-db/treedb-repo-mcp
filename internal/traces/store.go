@@ -221,6 +221,14 @@ func (s *TraceStore) Dir() string {
 	return s.dir
 }
 
+// DBDir returns the physical TreeDB storage directory (<dir>/db).
+func (s *TraceStore) DBDir() string {
+	if s == nil || strings.TrimSpace(s.dir) == "" {
+		return ""
+	}
+	return filepath.Join(s.dir, "db")
+}
+
 // Options returns the resolved TraceStoreOptions.
 func (s *TraceStore) Options() TraceStoreOptions {
 	if s == nil {
@@ -1739,6 +1747,24 @@ func (s *TraceStore) syncDurableContext(ctx context.Context) error {
 	}
 	s.advancePruneSyncedGens(stripGen, mutGen)
 	return nil
+}
+
+// Checkpoint flushes all pending span writes and commits an explicit TreeDB
+// backend checkpoint barrier under syncSem. It rejects nil or closed stores so
+// callers cannot silently treat a skipped checkpoint as durable.
+func (s *TraceStore) Checkpoint(ctx context.Context) error {
+	if s == nil {
+		return errors.New("traces: cannot checkpoint nil trace store")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return errors.New("traces: cannot checkpoint closed trace store")
+	}
+	return s.checkpointDurableContext(ctx)
 }
 
 // checkpointDurableContext runs a full FlushAll + backend.Checkpoint boundary

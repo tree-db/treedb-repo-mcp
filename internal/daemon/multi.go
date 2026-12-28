@@ -29,6 +29,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/releasepack"
+	"github.com/tree-db/treedb-repo-mcp/internal/s3backup"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/internal/snapshot"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
@@ -89,6 +90,7 @@ type MultiStatusReport struct {
 	OverallHealth string                          `json:"overall_health"` // "green", "syncing", "stale", "error"
 	BackfillQueue []string                        `json:"backfill_queue,omitempty"`
 	GitHubQuota   *autoreview.GitHubQuotaSnapshot `json:"github_quota,omitempty"`
+	ObjStore      *s3backup.Status                `json:"objstore,omitempty"`
 	Summaries     []RepoSummary                   `json:"summaries"`
 	Repos         map[string]StatusReport         `json:"repos"`
 }
@@ -571,6 +573,9 @@ type MultiDaemon struct {
 	githubAppProvider    *githubauth.AppTokenProvider
 	autoReviewHydrated   map[string]autoReviewHydratedEntry
 
+	s3Mu  sync.RWMutex
+	s3Mgr *s3backup.Manager
+
 	initialSyncConcurrency int              // optional test override; defaults to defaultInitialSyncConcurrency
 	nowFn                  func() time.Time // optional test hook; defaults to time.Now().UTC()
 }
@@ -938,6 +943,10 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 		md.registerAliasesLocked(mr)
 		md.mu.Unlock()
 	}
+	if err := md.initS3Backup(md.regConfig.ObjStore); err != nil {
+		_ = md.Close()
+		return nil, err
+	}
 	return md, nil
 }
 
@@ -1162,6 +1171,7 @@ func (m *MultiDaemon) RegistryConfigSnapshot() config.RegistryConfig {
 
 // Close stops dynamic repos and closes every mounted repository's TreeDB store + ControlStore.
 func (m *MultiDaemon) Close() error {
+	m.stopS3Backup()
 	m.StopAutoReview()
 	m.autoReviewMu.Lock()
 	arStore := m.autoReviewStore
@@ -4018,9 +4028,15 @@ func (m *MultiDaemon) MultiStatusWithQueries24h(q24Map map[string]int) MultiStat
 	if snap, ok := m.autoReviewQuotaGovernor().Snapshot(); ok {
 		ghQuota = &snap
 	}
+	var objStoreStatus *s3backup.Status
+	if mgr := m.s3MgrRef(); mgr != nil {
+		st := mgr.Status()
+		objStoreStatus = &st
+	}
 	return MultiStatusReport{
 		MultiRepo:     true,
 		GitHubQuota:   ghQuota,
+		ObjStore:      objStoreStatus,
 		SocketPath:    m.socketPath,
 		HTTPAddr:      m.httpAddr,
 		DefaultRepo:   m.DefaultRepo(),
