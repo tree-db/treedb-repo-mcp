@@ -2512,6 +2512,65 @@ func TestIsPureTreeDBClientParamValidationError(t *testing.T) {
 	}
 }
 
+func TestDeterministicCommitPinnedLimitOrOutlineErrors_NonRetryable(t *testing.T) {
+	deterministicCases := []struct {
+		name string
+		msg  string
+	}{
+		{
+			name: "overlay_file_limit",
+			msg:  `commit-pinned ref "997e4aef3948ea9b2054dbb481fd1ab10422cfbe" differs from indexed base b38dd60761 by 529 files (exceeds overlay limit 500); run sync first`,
+		},
+		{
+			name: "review_context_diff_safety_limit",
+			msg:  `review_context failed closed: diff afbd9e7910c9..487361c2417f changes 507 files (exceeds safety limit 500)`,
+		},
+		{
+			name: "commit_pinned_outline_unavailable_1059",
+			msg:  `commit-pinned ref "fed773623f72d5bb63a950254f9cabdb0c605faf" failed closed: document outline/page context is unavailable because "objstore/remote_manifest_test.go" differs from indexed HEAD 9ecfea57ce062e6fbcd722c4b7f30706db30caec`,
+		},
+	}
+
+	for _, tc := range deterministicCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := detectPiMCPFailure(tc.msg); got != "" {
+				t.Fatalf("expected detectPiMCPFailure to ignore deterministic error, got %q", got)
+			}
+			if IsRetryableInfraError(errors.New(tc.msg)) {
+				t.Fatalf("expected IsRetryableInfraError=false for deterministic error %q", tc.msg)
+			}
+			stream := strings.Join([]string{
+				`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
+				`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":` + `"` + strings.ReplaceAll(tc.msg, `"`, `\"`) + `"` + `}]}}`,
+				`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"blocked\",\"findings\":[]}"}]}}`,
+			}, "\n")
+			tel, isPi, err := parsePiJSONStream([]byte(stream))
+			if !isPi || err == nil {
+				t.Fatalf("expected non-nil error for deterministic 0-success stream, isPi=%v err=%v", isPi, err)
+			}
+			if errors.Is(err, ErrRetryableRunner) {
+				t.Fatalf("expected non-retryable error, got ErrRetryableRunner: %v", err)
+			}
+			if tel.MCPFailure {
+				t.Fatalf("expected MCPFailure=false, got %+v", tel)
+			}
+		})
+	}
+
+	// Guard: combining a deterministic limit/outline phrase with an outage marker must stay retryable.
+	transientCases := []string{
+		`review_context failed closed: diff abc..def changes 507 files (exceeds safety limit 500); store unavailable`,
+		`commit-pinned ref "abc" failed closed: document outline/page context is unavailable because base index is invalidated by an in-progress sync`,
+		`commit-pinned ref "abc" differs from indexed base def by 529 files (exceeds overlay limit 500); HTTP 503`,
+	}
+	for _, msg := range transientCases {
+		if !isDeterministicCommitPinnedLimitOrOutlineError(strings.ToLower(msg)) {
+			continue
+		}
+		t.Fatalf("expected transient/outage marker to prevent deterministic classification for %q", msg)
+	}
+}
+
 func TestParsePiJSONStream_AllTreeDBErrorsClientValidationOrdering(t *testing.T) {
 	paramErrEvents := strings.Join([]string{
 		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
