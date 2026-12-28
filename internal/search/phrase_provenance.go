@@ -13,8 +13,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
-	"treedb.dev/collections"
 	"github.com/zeebo/xxh3"
+	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
@@ -23,6 +23,8 @@ import (
 )
 
 const phrasePositionMatchBudget = 4096
+
+var errPhraseSpanFound = errors.New("phrase span found")
 
 // findTokenizedPhraseSpan matches queryTokens in order against text using
 // the collection's persisted analyzer tokenization and cumulative slop semantics
@@ -34,17 +36,64 @@ func findTokenizedPhraseSpan(text string, queryTokens []collections.TextToken, s
 	if slop < 0 {
 		slop = 0
 	}
-	docTokens, err := collections.AnalyzeTextWithOptions(analyzer, analyzerOpts, text)
-	if err != nil || len(docTokens) < len(queryTokens) {
-		return 0, 0, false
-	}
 	if len(queryTokens) == 1 {
 		want := queryTokens[0].Term
-		for _, dt := range docTokens {
+		var found bool
+		err := collections.AnalyzeTextToSinkWithOptions(analyzer, analyzerOpts, text, collections.TextTokenSinkFunc(func(dt collections.TextToken) error {
 			if dt.Term == want {
-				return dt.StartOffset, dt.EndOffset, true
+				startByte = dt.StartOffset
+				endByte = dt.EndOffset
+				found = true
+				return errPhraseSpanFound
+			}
+			return nil
+		}))
+		if err != nil && !errors.Is(err, errPhraseSpanFound) {
+			return 0, 0, false
+		}
+		if found {
+			return startByte, endByte, true
+		}
+		return 0, 0, false
+	}
+	var want map[string]struct{}
+	if len(queryTokens) > 8 {
+		want = make(map[string]struct{}, len(queryTokens))
+		for _, qt := range queryTokens {
+			want[qt.Term] = struct{}{}
+		}
+	}
+	var docTokens []collections.TextToken
+	// Track each original token index (including filtered-out non-query tokens)
+	// so matchPhraseFrom preserves exact pre-W25 phrasePositionMatchBudget
+	// accounting: skipped non-query tokens inside a candidate slop window still
+	// consume steps against the 4,096-step budget.
+	var docTokenIdx []int
+	rawIdx := 0
+	err := collections.AnalyzeTextToSinkWithOptions(analyzer, analyzerOpts, text, collections.TextTokenSinkFunc(func(dt collections.TextToken) error {
+		idx := rawIdx
+		rawIdx++
+		if want != nil {
+			if _, ok := want[dt.Term]; !ok {
+				return nil
+			}
+		} else {
+			matched := false
+			for _, qt := range queryTokens {
+				if dt.Term == qt.Term {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return nil
 			}
 		}
+		docTokens = append(docTokens, dt)
+		docTokenIdx = append(docTokenIdx, idx)
+		return nil
+	}))
+	if err != nil || rawIdx < len(queryTokens) || len(docTokens) < len(queryTokens) {
 		return 0, 0, false
 	}
 	first := queryTokens[0].Term
@@ -56,11 +105,96 @@ func findTokenizedPhraseSpan(text string, queryTokens []collections.TextToken, s
 		if docTokens[i].Term != first {
 			continue
 		}
-		if endOffset, matched := matchPhraseFrom(docTokens, i, queryTokens, 1, 0, slop, &steps); matched {
+		if endOffset, matched := matchPhraseFromFiltered(docTokens, docTokenIdx, rawIdx, i, queryTokens, 1, 0, slop, &steps); matched {
 			return docTokens[i].StartOffset, endOffset, true
 		}
 	}
 	return 0, 0, false
+}
+
+// matchPhraseFromFiltered matches queryTokens[qi:] over filtered docTokens
+// while accounting for every original token index (including filtered-out
+// non-query tokens) against phrasePositionMatchBudget.
+func matchPhraseFromFiltered(docTokens []collections.TextToken, docTokenIdx []int, totalRawTokens int, prevIdx int, queryTokens []collections.TextToken, qi int, usedSlop int, maxSlop int, steps *int) (int, bool) {
+	if qi >= len(queryTokens) {
+		return docTokens[prevIdx].EndOffset, true
+	}
+	wantGap := queryTokens[qi].Position - queryTokens[qi-1].Position
+	if wantGap < 1 {
+		wantGap = 1
+	}
+	prevPos := docTokens[prevIdx].Position
+	prevRaw := docTokenIdx[prevIdx]
+	lastPos := prevPos
+	wantTerm := queryTokens[qi].Term
+	maxAllowed := wantGap + (maxSlop - usedSlop)
+	for j := prevIdx + 1; j < len(docTokens); j++ {
+		gap := docTokens[j].Position - prevPos
+		skipped := docTokenIdx[j] - prevRaw - 1
+		if skipped < 0 {
+			skipped = 0
+		}
+		if gap > maxAllowed {
+			// Account for skipped tokens still inside the remaining slop window
+			// (prevPos+maxAllowed - lastPos) plus the single slop-breaking token.
+			remAllowed := (prevPos + maxAllowed) - lastPos
+			if remAllowed < 0 {
+				remAllowed = 0
+			}
+			charge := skipped + 1
+			if capSteps := remAllowed + 1; charge > capSteps {
+				charge = capSteps
+			}
+			if *steps+charge >= phrasePositionMatchBudget {
+				*steps = phrasePositionMatchBudget
+				return 0, false
+			}
+			*steps += charge
+			break
+		}
+		if skipped > 0 {
+			if *steps+skipped >= phrasePositionMatchBudget {
+				*steps = phrasePositionMatchBudget
+				return 0, false
+			}
+			*steps += skipped
+		}
+		prevRaw = docTokenIdx[j]
+		lastPos = docTokens[j].Position
+		if *steps >= phrasePositionMatchBudget {
+			return 0, false
+		}
+		*steps++
+		if gap < wantGap {
+			continue
+		}
+		if docTokens[j].Term != wantTerm {
+			continue
+		}
+		stepSlop := gap - wantGap
+		if endOffset, ok := matchPhraseFromFiltered(docTokens, docTokenIdx, totalRawTokens, j, queryTokens, qi+1, usedSlop+stepSlop, maxSlop, steps); ok {
+			return endOffset, true
+		}
+	}
+	// If the loop reached the end of docTokens without breaking on maxSlop,
+	// charge trailing filtered-out tokens bounded by the remaining slop window + 1.
+	if prevIdx+1 == len(docTokens) || (len(docTokens) > 0 && docTokens[len(docTokens)-1].Position-prevPos <= maxAllowed) {
+		if trailing := totalRawTokens - 1 - prevRaw; trailing > 0 {
+			remAllowed := (prevPos + maxAllowed) - lastPos
+			if remAllowed < 0 {
+				remAllowed = 0
+			}
+			if capSteps := remAllowed + 1; trailing > capSteps {
+				trailing = capSteps
+			}
+			if *steps+trailing >= phrasePositionMatchBudget {
+				*steps = phrasePositionMatchBudget
+			} else {
+				*steps += trailing
+			}
+		}
+	}
+	return 0, false
 }
 
 // matchPhraseFrom recursively searches docTokens starting after prevIdx for
