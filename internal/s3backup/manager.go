@@ -137,17 +137,33 @@ type targetState struct {
 	lastAttemptSeq uint64
 }
 
+var prefixLocks sync.Map // map[string]*sync.Mutex
+
+func lockPrefix(fullPrefix string) func() {
+	muAny, _ := prefixLocks.LoadOrStore(fullPrefix, &sync.Mutex{})
+	mu := muAny.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 // Manager runs periodic and on-demand incremental S3 snapshot backups and GC.
+// Staging, publication, and GC are serialized in-process per canonical prefix
+// and, when the backend implements ConditionalBackend and GetWithETagBackend,
+// published via StageIncrementalSnapshot + PublishManifestConditional so
+// remote GC leases are honored across processes as well.
 type Manager struct {
 	opts       Options
 	basePrefix string
 
 	runMu sync.Mutex // non-blocking TryLock serializes RunOnce cycles
 
-	lifeMu  sync.Mutex
-	started bool
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	lifeMu          sync.Mutex
+	started         bool
+	loopGen         uint64
+	cancel          context.CancelFunc
+	loopDone        chan struct{}
+	activeRunCancel context.CancelFunc
+	activeRunDone   chan struct{}
 
 	mu           sync.Mutex
 	running      bool
@@ -202,48 +218,67 @@ func (m *Manager) Start(ctx context.Context) {
 		return
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	m.loopGen++
+	gen := m.loopGen
 	m.started = true
 	m.cancel = cancel
+	m.loopDone = done
 
 	m.mu.Lock()
 	m.nextRunAt = time.Now().UTC().Add(m.opts.Interval)
 	m.mu.Unlock()
 
-	m.wg.Add(1)
-	go m.runLoop(runCtx)
+	go m.runLoop(runCtx, done, gen)
 	m.lifeMu.Unlock()
 }
 
-// Stop cancels the background scheduler context and waits for any in-flight
-// backup cycle to exit cleanly.
+// Stop cancels the active scheduler generation and any in-flight RunOnce cycle,
+// then waits for both to exit cleanly. Each Start generation owns its own done
+// channel so Stop never blocks on a concurrently restarted scheduler.
 func (m *Manager) Stop() {
 	if m == nil {
 		return
 	}
 	m.lifeMu.Lock()
 	cancel := m.cancel
+	loopDone := m.loopDone
+	m.started = false
 	m.cancel = nil
+	m.loopDone = nil
+	runCancel := m.activeRunCancel
+	runDone := m.activeRunDone
 	m.lifeMu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
-	m.wg.Wait()
+	if runCancel != nil {
+		runCancel()
+	}
+	if loopDone != nil {
+		<-loopDone
+	}
+	if runDone != nil {
+		<-runDone
+	}
 }
 
-func (m *Manager) runLoop(ctx context.Context) {
-	defer m.wg.Done()
+func (m *Manager) runLoop(ctx context.Context, done chan struct{}, gen uint64) {
+	defer close(done)
 	defer func() {
 		if r := recover(); r != nil {
 			m.logf("s3backup: scheduler loop recovered from panic: %v", r)
 		}
-		m.mu.Lock()
-		m.nextRunAt = time.Time{}
-		m.mu.Unlock()
-
 		m.lifeMu.Lock()
-		m.started = false
-		m.cancel = nil
+		if m.loopGen == gen {
+			m.started = false
+			m.cancel = nil
+			m.loopDone = nil
+			m.mu.Lock()
+			m.nextRunAt = time.Time{}
+			m.mu.Unlock()
+		}
 		m.lifeMu.Unlock()
 	}()
 
@@ -288,6 +323,21 @@ func (m *Manager) RunOnce(ctx context.Context, onlyTarget string) (summary RunSu
 	}
 	defer m.runMu.Unlock()
 
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	m.lifeMu.Lock()
+	m.activeRunCancel = runCancel
+	m.activeRunDone = runDone
+	m.lifeMu.Unlock()
+	defer func() {
+		runCancel()
+		m.lifeMu.Lock()
+		m.activeRunCancel = nil
+		m.activeRunDone = nil
+		close(runDone)
+		m.lifeMu.Unlock()
+	}()
+
 	startedAt := time.Now().UTC()
 	m.mu.Lock()
 	m.running = true
@@ -304,15 +354,23 @@ func (m *Manager) RunOnce(ctx context.Context, onlyTarget string) (summary RunSu
 		m.mu.Unlock()
 	}()
 
-	targets := m.selectTargets(onlyTarget)
+	var allTargets []Target
+	if m.opts.TargetsFn != nil {
+		allTargets = m.opts.TargetsFn()
+	}
+	if err := validateTargetInventory(m.basePrefix, allTargets); err != nil {
+		return summary, err
+	}
+
+	targets := m.selectTargets(allTargets, onlyTarget)
 	summary.Results = make([]TargetStatus, 0, len(targets))
 
 	for _, target := range targets {
-		if err := ctx.Err(); err != nil {
+		if err := runCtx.Err(); err != nil {
 			runErr = err
 			break
 		}
-		st, backupOK, gcDeleted, gcFailed := m.runTarget(ctx, target)
+		st, backupOK, gcDeleted, gcFailed := m.runTarget(runCtx, target)
 		summary.TargetsRun++
 		summary.Results = append(summary.Results, st)
 		if backupOK {
@@ -325,14 +383,67 @@ func (m *Manager) RunOnce(ctx context.Context, onlyTarget string) (summary RunSu
 			summary.GCErrors++
 		}
 	}
+	if runErr == nil && runCtx.Err() != nil {
+		runErr = runCtx.Err()
+	}
 	return summary, runErr
 }
 
-func (m *Manager) selectTargets(onlyTarget string) []Target {
-	if m.opts.TargetsFn == nil {
-		return nil
+func validateTargetInventory(basePrefix string, targets []Target) error {
+	seenNames := make(map[string]struct{}, len(targets))
+	seenPrefixes := make(map[string]string, len(targets))
+	type validPrefix struct {
+		name   string
+		prefix string
 	}
-	all := m.opts.TargetsFn()
+	validPrefixes := make([]validPrefix, 0, len(targets))
+
+	for _, t := range targets {
+		name := strings.TrimSpace(t.Name)
+		if name != "" {
+			if _, dup := seenNames[name]; dup {
+				return fmt.Errorf("s3backup: duplicate target name %q", name)
+			}
+			seenNames[name] = struct{}{}
+		}
+		normPrefix, err := validateAndNormalizePrefix(t.Prefix)
+		if err != nil {
+			continue
+		}
+		fullPrefix := joinPrefix(basePrefix, normPrefix)
+		if prevName, dup := seenPrefixes[fullPrefix]; dup {
+			return fmt.Errorf("s3backup: duplicate resolved prefix %q for targets %q and %q", fullPrefix, prevName, name)
+		}
+		seenPrefixes[fullPrefix] = name
+		validPrefixes = append(validPrefixes, validPrefix{name: name, prefix: fullPrefix})
+	}
+
+	for i := 0; i < len(validPrefixes); i++ {
+		for j := i + 1; j < len(validPrefixes); j++ {
+			a, b := validPrefixes[i], validPrefixes[j]
+			if prefixInSnapshotsNamespace(a.prefix, b.prefix) {
+				return fmt.Errorf("s3backup: target %q prefix %q overlaps target %q snapshots namespace", b.name, b.prefix, a.name)
+			}
+			if prefixInSnapshotsNamespace(b.prefix, a.prefix) {
+				return fmt.Errorf("s3backup: target %q prefix %q overlaps target %q snapshots namespace", a.name, a.prefix, b.name)
+			}
+		}
+	}
+	return nil
+}
+
+func prefixInSnapshotsNamespace(parent, child string) bool {
+	if parent == child {
+		return false
+	}
+	snapsPrefix := "snapshots"
+	if parent != "" {
+		snapsPrefix = parent + "/snapshots"
+	}
+	return child == snapsPrefix || strings.HasPrefix(child, snapsPrefix+"/")
+}
+
+func (m *Manager) selectTargets(all []Target, onlyTarget string) []Target {
 	if len(all) == 0 {
 		return nil
 	}
@@ -380,28 +491,6 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 	started := time.Now().UTC()
 	name := strings.TrimSpace(target.Name)
 
-	defer func() {
-		if r := recover(); r != nil {
-			msg := fmt.Sprintf("panic: %v", r)
-			m.logf("s3backup: target %q recovered from %s", name, msg)
-			result.Name = name
-			result.LocalDir = target.LocalDir
-			result.LastAttemptAt = started
-			result.LastDurationMs = time.Since(started).Milliseconds()
-			result.LastError = msg
-			result.RunsFailed++
-			backupOK = false
-			gcDeleted = 0
-			gcFailed = false
-			if name != "" {
-				m.mu.Lock()
-				ts := m.ensureTargetStateLocked(name)
-				ts.status = result
-				m.mu.Unlock()
-			}
-		}
-	}()
-
 	var prevManifest *objstore.SnapshotManifest
 	var prevStatus TargetStatus
 	if name != "" {
@@ -421,6 +510,35 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 	st.LastError = ""
 	st.LastGCError = ""
 	st.LastGCDeleted = 0
+	published := false
+
+	defer func() {
+		if r := recover(); r != nil {
+			msg := fmt.Sprintf("panic: %v", r)
+			st.LastDurationMs = time.Since(started).Milliseconds()
+			if published {
+				st.LastGCError = msg
+				backupOK = true
+				gcDeleted = 0
+				gcFailed = true
+				m.logf("s3backup: target %q GC recovered from %s (backup succeeded)", name, msg)
+			} else {
+				st.LastError = msg
+				st.RunsFailed++
+				backupOK = false
+				gcDeleted = 0
+				gcFailed = false
+				m.logf("s3backup: target %q backup recovered from %s", name, msg)
+			}
+			result = st
+			if name != "" {
+				m.mu.Lock()
+				ts := m.ensureTargetStateLocked(name)
+				ts.status = st
+				m.mu.Unlock()
+			}
+		}
+	}()
 
 	fail := func(err error) (TargetStatus, bool, int, bool) {
 		st.LastDurationMs = time.Since(started).Milliseconds()
@@ -452,12 +570,12 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 
 	// Reset cached prevManifest if the target moved to a different prefix or DB directory.
 	m.mu.Lock()
-	ts := m.ensureTargetStateLocked(name)
-	if ts.fullPrefix != fullPrefix || ts.localDir != target.LocalDir {
+	resetTS := m.ensureTargetStateLocked(name)
+	if resetTS.fullPrefix != fullPrefix || resetTS.localDir != target.LocalDir {
 		prevManifest = nil
-		ts.prevManifest = nil
-		ts.fullPrefix = fullPrefix
-		ts.localDir = target.LocalDir
+		resetTS.prevManifest = nil
+		resetTS.fullPrefix = fullPrefix
+		resetTS.localDir = target.LocalDir
 	}
 	m.mu.Unlock()
 
@@ -469,10 +587,15 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 		}
 	}
 
+	// Serialize staging, publication, and GC for this canonical prefix across
+	// in-process managers (and honor remote GC leases via CAS when supported).
+	unlockPrefix := lockPrefix(fullPrefix)
+	defer unlockPrefix()
+
 	pubOpts := objstore.PublishOptions{
 		VerifyPriorObjects: m.opts.VerifyPriorObjects,
 	}
-	manifest, err := objstore.PublishIncrementalSnapshot(ctx, nil, target.LocalDir, m.opts.Backend, fullPrefix, prevManifest, pubOpts)
+	manifest, err := m.publishSnapshot(ctx, target.LocalDir, fullPrefix, prevManifest, pubOpts)
 	if err != nil {
 		if errors.Is(err, objstore.ErrNotFound) {
 			m.mu.Lock()
@@ -484,6 +607,7 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 		return fail(fmt.Errorf("publish snapshot: %w", err))
 	}
 
+	published = true
 	totalBytes := snapshotLogicalBytes(manifest)
 	st.LastSuccessAt = time.Now().UTC()
 	st.LastSnapshotID = manifest.SnapshotID
@@ -494,7 +618,7 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 	st.RunsOK++
 
 	m.mu.Lock()
-	ts = m.ensureTargetStateLocked(name)
+	ts := m.ensureTargetStateLocked(name)
 	ts.prevManifest = manifest
 	ts.fullPrefix = fullPrefix
 	ts.localDir = target.LocalDir
@@ -625,6 +749,34 @@ func supportsGC(b objstore.Backend) bool {
 	return okList && okDel && okCond && okGetETag
 }
 
+func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix string, prev *objstore.SnapshotManifest, opts objstore.PublishOptions) (*objstore.SnapshotManifest, error) {
+	cb, okCond := m.opts.Backend.(objstore.ConditionalBackend)
+	gwe, okGWE := m.opts.Backend.(objstore.GetWithETagBackend)
+	if !okCond || !okGWE {
+		return objstore.PublishIncrementalSnapshot(ctx, nil, localDir, m.opts.Backend, fullPrefix, prev, opts)
+	}
+
+	pointerKey := objstore.DefaultManifestFileName
+	if fullPrefix != "" {
+		pointerKey = fullPrefix + "/" + objstore.DefaultManifestFileName
+	}
+	var expectedETag string
+	if _, etag, err := gwe.GetWithETag(ctx, pointerKey); err == nil {
+		expectedETag = etag
+	} else if !errors.Is(err, objstore.ErrNotFound) {
+		return nil, fmt.Errorf("read current manifest etag %q: %w", pointerKey, err)
+	}
+
+	manifest, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, m.opts.Backend, fullPrefix, prev, opts)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := objstore.PublishManifestConditional(ctx, cb, fullPrefix, manifest, expectedETag); err != nil {
+		return nil, err
+	}
+	return manifest, nil
+}
+
 func validateAndNormalizePrefix(raw string) (string, error) {
 	if strings.Contains(raw, "\\") {
 		return "", fmt.Errorf("prefix %q must not contain backslash", raw)
@@ -639,6 +791,7 @@ func validateAndNormalizePrefix(raw string) (string, error) {
 	rawParts := strings.Split(trimmed, "/")
 	parts := make([]string, 0, len(rawParts))
 	for _, seg := range rawParts {
+		seg = strings.TrimSpace(seg)
 		if seg == ".." {
 			return "", fmt.Errorf("prefix %q must not contain '..'", raw)
 		}

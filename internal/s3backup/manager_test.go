@@ -716,3 +716,296 @@ func TestMaxTargetsPerRunRotatesAcrossCycles(t *testing.T) {
 		t.Fatalf("expected A=2 OK and B=1 OK, got %+v", st.Targets)
 	}
 }
+
+func TestStopWaitsForInFlightManualRunAndRestart(t *testing.T) {
+	db, dbDir := openTestDB(t)
+	writeWaveAndCheckpoint(t, db, "stop-manual", 20)
+
+	backend, _, _, _ := newMeteredFS(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	canceledObserved := make(chan bool, 1)
+
+	mgr, err := NewManager(Options{
+		Backend:  backend,
+		Interval: 0, // manual-only manager
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "manual",
+				Prefix:   "manual",
+				LocalDir: dbDir,
+				Checkpoint: func(ctx context.Context) error {
+					close(entered)
+					<-release
+					canceledObserved <- ctx.Err() != nil
+					return ctx.Err()
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		_, runErr := mgr.RunOnce(context.Background(), "")
+		runErrCh <- runErr
+	}()
+
+	<-entered
+	stopDone := make(chan struct{})
+	go func() {
+		mgr.Stop()
+		close(stopDone)
+	}()
+
+	// Stop must NOT return while manual RunOnce is still executing.
+	select {
+	case <-stopDone:
+		t.Fatalf("Stop returned before in-flight manual RunOnce completed")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Stop timed out waiting for manual RunOnce")
+	}
+
+	if got := <-canceledObserved; !got {
+		t.Fatalf("expected Stop to cancel in-flight manual RunOnce context")
+	}
+	if err := <-runErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from stopped RunOnce, got %v", err)
+	}
+
+	// Verify per-generation Stop/Start restart works cleanly.
+	mgr2, err := NewManager(Options{
+		Backend:  backend,
+		Interval: 50 * time.Millisecond,
+		TargetsFn: func() []Target {
+			return []Target{{Name: "r", Prefix: "r", LocalDir: dbDir}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager restart: %v", err)
+	}
+	ctx := context.Background()
+	mgr2.Start(ctx)
+	mgr2.Stop()
+	mgr2.Start(ctx)
+	mgr2.Stop()
+}
+
+func TestPanicRecoveryPreservesHistoryAndPostPublishGC(t *testing.T) {
+	ctx := context.Background()
+	db, dbDir := openTestDB(t)
+	writeWaveAndCheckpoint(t, db, "panic-rec", 40)
+
+	fs, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	var panicList atomic.Bool
+	panicking := &panicListBackend{trackingFullBackend: &trackingFullBackend{inner: fs, tracker: &uploadTracker{}}, panicOnList: &panicList}
+	wrapped, _ := s3mon.WrapBackend(panicking, s3mon.Meta{Provider: "test"})
+
+	var panicCheckpoint atomic.Bool
+	mgr, err := NewManager(Options{
+		Backend:             wrapped,
+		KeepRecentSnapshots: 1,
+		MinObjectAge:        0,
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "t",
+				Prefix:   "t",
+				LocalDir: dbDir,
+				Checkpoint: func(ctx context.Context) error {
+					if panicCheckpoint.Load() {
+						panic("checkpoint explosion")
+					}
+					return nil
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Run 1: establish successful history.
+	sum1, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum1.TargetsOK != 1 {
+		t.Fatalf("RunOnce 1 failed: sum=%+v err=%v", sum1, err)
+	}
+	r1 := sum1.Results[0]
+
+	// Run 2: pre-publish panic in Checkpoint preserves RunsOK and last snapshot metadata.
+	panicCheckpoint.Store(true)
+	sum2, err := mgr.RunOnce(ctx, "")
+	if err != nil {
+		t.Fatalf("RunOnce 2 returned run error: %v", err)
+	}
+	r2 := sum2.Results[0]
+	if sum2.TargetsFailed != 1 || r2.RunsOK != 1 || r2.RunsFailed != 1 {
+		t.Fatalf("expected RunsOK=1 RunsFailed=1 after checkpoint panic, got %+v", r2)
+	}
+	if r2.LastSnapshotID != r1.LastSnapshotID || r2.LastTotalBytes != r1.LastTotalBytes || r2.LastSuccessAt.IsZero() {
+		t.Fatalf("expected preserved snapshot history, got r1=%+v r2=%+v", r1, r2)
+	}
+	if !strings.Contains(r2.LastError, "checkpoint explosion") {
+		t.Fatalf("expected checkpoint panic in LastError, got %+v", r2)
+	}
+
+	// Run 3: post-publish panic inside GC (List) keeps backup success and records LastGCError.
+	panicCheckpoint.Store(false)
+	writeWaveAndCheckpoint(t, db, "panic-rec-w2", 40)
+	panicList.Store(true)
+	sum3, err := mgr.RunOnce(ctx, "")
+	if err != nil {
+		t.Fatalf("RunOnce 3 returned run error: %v", err)
+	}
+	r3 := sum3.Results[0]
+	if sum3.TargetsOK != 1 || sum3.TargetsFailed != 0 || sum3.GCErrors != 1 {
+		t.Fatalf("expected backup OK with GC error, got sum=%+v", sum3)
+	}
+	if r3.RunsOK != 2 || r3.RunsFailed != 1 || r3.LastError != "" {
+		t.Fatalf("expected RunsOK=2 RunsFailed=1 empty LastError, got %+v", r3)
+	}
+	if r3.LastSnapshotID == r1.LastSnapshotID || r3.LastSnapshotID == "" {
+		t.Fatalf("expected new published snapshot ID preserved after GC panic, got %+v", r3)
+	}
+	if !strings.Contains(r3.LastGCError, "list explosion") {
+		t.Fatalf("expected GC panic in LastGCError, got %+v", r3)
+	}
+}
+
+type panicListBackend struct {
+	*trackingFullBackend
+	panicOnList *atomic.Bool
+}
+
+func (b *panicListBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {
+	if b.panicOnList.Load() {
+		panic("list explosion")
+	}
+	return b.trackingFullBackend.List(ctx, prefix, cursor, maxKeys)
+}
+
+func TestValidateTargetInventoryRejectsCollisions(t *testing.T) {
+	ctx := context.Background()
+	db, dbDir := openTestDB(t)
+	writeWaveAndCheckpoint(t, db, "inv", 10)
+	backend, _, _, _ := newMeteredFS(t)
+
+	cases := []struct {
+		name    string
+		targets []Target
+		only    string
+		maxRun  int
+		wantSub string
+	}{
+		{
+			name: "duplicate trimmed names different prefixes",
+			targets: []Target{
+				{Name: "repo", Prefix: "a", LocalDir: dbDir},
+				{Name: " repo ", Prefix: "b", LocalDir: dbDir},
+			},
+			only:    "repo",
+			maxRun:  1,
+			wantSub: "duplicate target name",
+		},
+		{
+			name: "duplicate canonical prefix",
+			targets: []Target{
+				{Name: "t1", Prefix: "repo /.", LocalDir: dbDir},
+				{Name: "t2", Prefix: "repo", LocalDir: dbDir},
+			},
+			only:    "t1",
+			maxRun:  1,
+			wantSub: "duplicate resolved prefix",
+		},
+		{
+			name: "prefix inside parent snapshots namespace",
+			targets: []Target{
+				{Name: "parent", Prefix: "repo", LocalDir: dbDir},
+				{Name: "child", Prefix: "repo/snapshots/child", LocalDir: dbDir},
+			},
+			only:    "parent",
+			maxRun:  1,
+			wantSub: "snapshots namespace",
+		},
+		{
+			name: "prefix equals parent snapshots dir",
+			targets: []Target{
+				{Name: "parent", Prefix: "repo", LocalDir: dbDir},
+				{Name: "child", Prefix: "repo/snapshots", LocalDir: dbDir},
+			},
+			wantSub: "snapshots namespace",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var ran atomic.Bool
+			targets := make([]Target, len(tc.targets))
+			copy(targets, tc.targets)
+			for i := range targets {
+				targets[i].Checkpoint = func(ctx context.Context) error {
+					ran.Store(true)
+					return nil
+				}
+			}
+			mgr, err := NewManager(Options{
+				Backend:          backend,
+				MaxTargetsPerRun: tc.maxRun,
+				TargetsFn:        func() []Target { return targets },
+			})
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			_, err = mgr.RunOnce(ctx, tc.only)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantSub, err)
+			}
+			if ran.Load() {
+				t.Fatalf("expected zero targets to run when inventory validation fails")
+			}
+		})
+	}
+}
+
+func TestRunOncePropagatesCancellationOnFinalTarget(t *testing.T) {
+	db, dbDir := openTestDB(t)
+	writeWaveAndCheckpoint(t, db, "cancel-final", 10)
+	backend, _, _, _ := newMeteredFS(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	mgr, err := NewManager(Options{
+		Backend: backend,
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "only",
+				Prefix:   "only",
+				LocalDir: dbDir,
+				Checkpoint: func(c context.Context) error {
+					cancel()
+					return c.Err()
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	sum, err := mgr.RunOnce(ctx, "")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from RunOnce, got %v", err)
+	}
+	if sum.TargetsRun != 1 || sum.TargetsFailed != 1 || sum.CompletedAt.IsZero() {
+		t.Fatalf("expected accumulated summary preserved, got %+v", sum)
+	}
+}
