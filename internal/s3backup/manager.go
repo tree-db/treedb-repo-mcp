@@ -130,10 +130,11 @@ type Status struct {
 }
 
 type targetState struct {
-	status       TargetStatus
-	prevManifest *objstore.SnapshotManifest
-	fullPrefix   string
-	localDir     string
+	status         TargetStatus
+	prevManifest   *objstore.SnapshotManifest
+	fullPrefix     string
+	localDir       string
+	lastAttemptSeq uint64
 }
 
 // Manager runs periodic and on-demand incremental S3 snapshot backups and GC.
@@ -153,6 +154,7 @@ type Manager struct {
 	lastRunAt    time.Time
 	nextRunAt    time.Time
 	gcSkipLogged bool
+	attemptSeq   uint64
 	targets      map[string]*targetState
 }
 
@@ -271,7 +273,7 @@ func (m *Manager) runLoop(ctx context.Context) {
 
 // RunOnce executes one incremental backup (and optional GC) cycle across
 // selected targets. Overlapping calls return ErrRunInProgress immediately.
-func (m *Manager) RunOnce(ctx context.Context, onlyTarget string) (RunSummary, error) {
+func (m *Manager) RunOnce(ctx context.Context, onlyTarget string) (summary RunSummary, runErr error) {
 	if m == nil {
 		return RunSummary{}, errors.New("s3backup: manager is nil")
 	}
@@ -291,7 +293,6 @@ func (m *Manager) RunOnce(ctx context.Context, onlyTarget string) (RunSummary, e
 	m.running = true
 	m.mu.Unlock()
 
-	var summary RunSummary
 	summary.StartedAt = startedAt
 	defer func() {
 		completedAt := time.Now().UTC()
@@ -306,7 +307,6 @@ func (m *Manager) RunOnce(ctx context.Context, onlyTarget string) (RunSummary, e
 	targets := m.selectTargets(onlyTarget)
 	summary.Results = make([]TargetStatus, 0, len(targets))
 
-	var runErr error
 	for _, target := range targets {
 		if err := ctx.Err(); err != nil {
 			runErr = err
@@ -343,11 +343,37 @@ func (m *Manager) selectTargets(onlyTarget string) []Target {
 			continue
 		}
 		selected = append(selected, t)
-		if m.opts.MaxTargetsPerRun > 0 && len(selected) >= m.opts.MaxTargetsPerRun {
-			break
-		}
 	}
-	return selected
+	if m.opts.MaxTargetsPerRun <= 0 || len(selected) <= m.opts.MaxTargetsPerRun {
+		return selected
+	}
+
+	// Prioritize least-recently-attempted targets (using a monotonic attempt
+	// sequence so rotation is deterministic even on coarse clocks and handles
+	// dynamic target lists or mid-run cancellations without starvation).
+	type candidate struct {
+		target Target
+		seq    uint64
+	}
+	ranked := make([]candidate, len(selected))
+	m.mu.Lock()
+	for i, t := range selected {
+		var seq uint64
+		if ts, ok := m.targets[strings.TrimSpace(t.Name)]; ok {
+			seq = ts.lastAttemptSeq
+		}
+		ranked[i] = candidate{target: t, seq: seq}
+	}
+	m.mu.Unlock()
+
+	sort.SliceStable(ranked, func(i, j int) bool {
+		return ranked[i].seq < ranked[j].seq
+	})
+	capped := make([]Target, m.opts.MaxTargetsPerRun)
+	for i := range capped {
+		capped[i] = ranked[i].target
+	}
+	return capped
 }
 
 func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetStatus, backupOK bool, gcDeleted int, gcFailed bool) {
@@ -380,7 +406,9 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 	var prevStatus TargetStatus
 	if name != "" {
 		m.mu.Lock()
+		m.attemptSeq++
 		ts := m.ensureTargetStateLocked(name)
+		ts.lastAttemptSeq = m.attemptSeq
 		prevStatus = ts.status
 		prevManifest = ts.prevManifest
 		m.mu.Unlock()

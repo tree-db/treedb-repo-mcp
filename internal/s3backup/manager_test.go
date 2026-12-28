@@ -279,12 +279,20 @@ func TestIncrementalReuseDeltaAndGC(t *testing.T) {
 	}
 
 	// Run 1: full snapshot uploads >= 1 segment object.
+	wallStart1 := time.Now().UTC()
 	sum1, err := mgr.RunOnce(ctx, "")
+	wallElapsed1 := time.Since(wallStart1)
 	if err != nil {
 		t.Fatalf("RunOnce 1: %v", err)
 	}
 	if sum1.TargetsRun != 1 || sum1.TargetsOK != 1 || sum1.TargetsFailed != 0 {
 		t.Fatalf("unexpected sum1: %+v", sum1)
+	}
+	if sum1.CompletedAt.IsZero() || sum1.CompletedAt.Before(sum1.StartedAt) {
+		t.Fatalf("expected populated CompletedAt >= StartedAt, got started=%v completed=%v", sum1.StartedAt, sum1.CompletedAt)
+	}
+	if sum1.DurationMs < 0 || sum1.DurationMs > wallElapsed1.Milliseconds()+50 {
+		t.Fatalf("unexpected DurationMs=%d (wallElapsed=%v)", sum1.DurationMs, wallElapsed1)
 	}
 	firstSegUploads := tracker.segmentUploads()
 	if len(firstSegUploads) == 0 {
@@ -642,5 +650,69 @@ func TestStartStopCleanShutdown(t *testing.T) {
 	}
 	if !mgr.Status().NextRunAt.IsZero() {
 		t.Fatalf("expected NextRunAt cleared after Stop, got %v", mgr.Status().NextRunAt)
+	}
+}
+
+func TestMaxTargetsPerRunRotatesAcrossCycles(t *testing.T) {
+	ctx := context.Background()
+	dbA, dirA := openTestDB(t)
+	dbB, dirB := openTestDB(t)
+	writeWaveAndCheckpoint(t, dbA, "rot-a", 20)
+	writeWaveAndCheckpoint(t, dbB, "rot-b", 20)
+
+	backend, _, _, _ := newMeteredFS(t)
+	mgr, err := NewManager(Options{
+		Backend:          backend,
+		MaxTargetsPerRun: 1,
+		TargetsFn: func() []Target {
+			return []Target{
+				{Name: "A", Prefix: "a", LocalDir: dirA},
+				{Name: "B", Prefix: "b", LocalDir: dirB},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	wall1 := time.Now()
+	sum1, err := mgr.RunOnce(ctx, "")
+	elapsed1 := time.Since(wall1)
+	if err != nil {
+		t.Fatalf("RunOnce 1: %v", err)
+	}
+	if sum1.TargetsRun != 1 || sum1.TargetsOK != 1 || sum1.Results[0].Name != "A" {
+		t.Fatalf("expected cycle 1 to run only A, got %+v", sum1)
+	}
+	if sum1.CompletedAt.IsZero() || sum1.CompletedAt.Before(sum1.StartedAt) || sum1.DurationMs < 0 || sum1.DurationMs > elapsed1.Milliseconds()+50 {
+		t.Fatalf("invalid cycle 1 timing: started=%v completed=%v duration_ms=%d elapsed=%v", sum1.StartedAt, sum1.CompletedAt, sum1.DurationMs, elapsed1)
+	}
+
+	wall2 := time.Now()
+	sum2, err := mgr.RunOnce(ctx, "")
+	elapsed2 := time.Since(wall2)
+	if err != nil {
+		t.Fatalf("RunOnce 2: %v", err)
+	}
+	if sum2.TargetsRun != 1 || sum2.TargetsOK != 1 || sum2.Results[0].Name != "B" {
+		t.Fatalf("expected cycle 2 to rotate to B, got %+v", sum2)
+	}
+	if sum2.CompletedAt.IsZero() || sum2.CompletedAt.Before(sum2.StartedAt) || sum2.DurationMs < 0 || sum2.DurationMs > elapsed2.Milliseconds()+50 {
+		t.Fatalf("invalid cycle 2 timing: started=%v completed=%v duration_ms=%d elapsed=%v", sum2.StartedAt, sum2.CompletedAt, sum2.DurationMs, elapsed2)
+	}
+
+	// Cycle 3 wraps back to A.
+	sum3, err := mgr.RunOnce(ctx, "")
+	if err != nil {
+		t.Fatalf("RunOnce 3: %v", err)
+	}
+	if sum3.TargetsRun != 1 || sum3.TargetsOK != 1 || sum3.Results[0].Name != "A" {
+		t.Fatalf("expected cycle 3 to rotate back to A, got %+v", sum3)
+	}
+
+	// Confirm both targets have recorded successful backups.
+	st := mgr.Status()
+	if len(st.Targets) != 2 || st.Targets[0].RunsOK != 2 || st.Targets[1].RunsOK != 1 {
+		t.Fatalf("expected A=2 OK and B=1 OK, got %+v", st.Targets)
 	}
 }
