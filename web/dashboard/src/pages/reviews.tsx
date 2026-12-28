@@ -130,7 +130,7 @@ function ReviewsContent({
   const retryInFlight = busy.has('review-retry');
 
   useLayoutEffect(() => {
-    if (sending || !target.current || number.current?.value || document.activeElement === target.current) return;
+    if (sending || !target.current || document.activeElement === target.current) return;
     // Preserve manually typed repositories; only follow filter updates when unchanged.
     if (target.current.value === offeredSlug.current) {
       target.current.value = defaultSlug;
@@ -173,7 +173,10 @@ function ReviewsContent({
         ui.emitToast(out.text, out.tone);
         if (out.resetForm && unchanged()) {
           form.reset();
-          if (target.current) target.current.value = defaultSlug;
+          if (target.current) {
+            target.current.value = defaultSlug;
+            offeredSlug.current = defaultSlug;
+          }
         }
       },
       onError: (reason) => setSaid({ tone: 'danger', text: reason }),

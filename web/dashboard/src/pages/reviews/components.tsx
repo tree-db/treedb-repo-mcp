@@ -242,10 +242,10 @@ export function ReviewDetail({
             data-action="retry-review"
             data-review-id={r.id}
             disabled={!admin || retrying || retryDisabled}
-            title={admin ? `Force retry / re-run review for ${label}` : ADMIN_DISABLED_TIP}
+            title={admin ? `Force retry the current PR head for ${label}` : ADMIN_DISABLED_TIP}
             onClick={() => onRetry?.(r)}
           >
-            {retrying ? 'Queueing…' : 'Force Retry / Re-run'}
+            {retrying ? 'Queueing…' : 'Force Retry PR Head'}
           </button>
         )}
       </div>
