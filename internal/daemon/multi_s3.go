@@ -29,7 +29,13 @@ import (
 // ErrS3BackupDisabled indicates [objstore] backups are disabled or not initialized.
 var ErrS3BackupDisabled = errors.New("objstore backup is disabled")
 
-const maxLiveSnapshotStageAttempts = 5
+// ErrStagingBudgetExceeded indicates snapshot staging exceeded objstore.staging_max_bytes.
+var ErrStagingBudgetExceeded = errors.New("snapshot staging exceeded max bytes budget")
+
+const (
+	maxLiveSnapshotStageAttempts = 5
+	snapshotStageDirPrefix       = "treedb-s3-snap-"
+)
 
 // S3ConfigSummary exposes non-secret [objstore] configuration metadata for HTTP status APIs.
 // Raw credentials and secret environment variable values are never included.
@@ -112,6 +118,13 @@ func (m *MultiDaemon) initS3Backup(cfg *config.ObjStoreConfig) error {
 	bucket := strings.TrimSpace(cfg.Bucket)
 	region := cfg.EffectiveRegion()
 	prefix := cfg.EffectivePrefix()
+	stagingDir := cfg.EffectiveStagingDir()
+	if stagingDir != "" {
+		if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+			return fmt.Errorf("multi-daemon: objstore staging_dir %q: %w", stagingDir, err)
+		}
+		sweepStaleSnapshotStageDirs(stagingDir, m.logf)
+	}
 
 	backend, meter, err := s3mon.NewProviderMeteredBackend(s3mon.ProviderOptions{
 		Provider:        provider,
@@ -157,11 +170,69 @@ func (m *MultiDaemon) initS3Backup(cfg *config.ObjStoreConfig) error {
 	m.bgMu.Lock()
 	bgCtx := m.bgCtx
 	m.bgMu.Unlock()
-	mgr.Start(bgCtx)
+	if bgCtx != nil && bgCtx.Err() == nil {
+		m.s3Mu.RLock()
+		if m.s3Mgr == mgr {
+			mgr.Start(bgCtx)
+		}
+		m.s3Mu.RUnlock()
+	}
 
 	m.logf("[s3backup] enabled provider=%s bucket=%s region=%s prefix=%s interval=%s keep_recent=%d",
 		provider, bucket, region, prefix, interval, cfg.EffectiveKeepRecentSnapshots())
 	return nil
+}
+
+func (m *MultiDaemon) startS3Backup(ctx context.Context) {
+	if m == nil || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	m.s3Mu.RLock()
+	mgr := m.s3Mgr
+	if mgr != nil {
+		mgr.Start(ctx)
+	}
+	m.s3Mu.RUnlock()
+}
+
+// sweepStaleSnapshotStageDirs performs a best-effort removal of orphaned
+// treedb-s3-snap-* directories left inside an explicit dedicated staging root
+// by a prior crashed daemon. It refuses to run on an empty path so OS temp dirs
+// shared with other processes are never touched.
+func sweepStaleSnapshotStageDirs(stagingDir string, logf func(string, ...any)) {
+	stagingDir = strings.TrimSpace(stagingDir)
+	if stagingDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(stagingDir)
+	if err != nil {
+		if logf != nil {
+			logf("[s3backup] staging_dir sweep read failed (%s): %v", stagingDir, err)
+		}
+		return
+	}
+	removed := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, snapshotStageDirPrefix) {
+			continue
+		}
+		// Only remove real direct subdirectories; skip regular files and symlinks.
+		if !entry.Type().IsDir() {
+			continue
+		}
+		p := filepath.Join(stagingDir, name)
+		if err := os.RemoveAll(p); err != nil {
+			if logf != nil {
+				logf("[s3backup] staging_dir sweep failed for %s: %v", p, err)
+			}
+			continue
+		}
+		removed++
+	}
+	if removed > 0 && logf != nil {
+		logf("[s3backup] removed %d stale snapshot staging dir(s) from %s", removed, stagingDir)
+	}
 }
 
 func (m *MultiDaemon) s3MgrRef() *s3backup.Manager {
@@ -196,6 +267,9 @@ func (m *MultiDaemon) s3Targets() []s3backup.Target {
 		return nil
 	}
 
+	stagingDir := cfg.EffectiveStagingDir()
+	stagingMaxBytes := cfg.EffectiveStagingMaxBytes()
+
 	var targets []s3backup.Target
 	if cfg.EffectiveIncludeControlDB() && m.control != nil && !cfg.IsRepoExcluded("control-db") {
 		cs := m.control
@@ -205,7 +279,7 @@ func (m *MultiDaemon) s3Targets() []s3backup.Target {
 				Prefix:   "control-db",
 				LocalDir: dbDir,
 				StageDir: func(ctx context.Context) (string, func(), error) {
-					return stageSnapshotDir(ctx, dbDir, func(context.Context) error { return cs.Checkpoint() })
+					return stageSnapshotDirWithOptions(ctx, dbDir, stagingDir, stagingMaxBytes, func(context.Context) error { return cs.Checkpoint() })
 				},
 			})
 		}
@@ -218,7 +292,7 @@ func (m *MultiDaemon) s3Targets() []s3backup.Target {
 				Prefix:   "traces-db",
 				LocalDir: dbDir,
 				StageDir: func(ctx context.Context) (string, func(), error) {
-					return stageSnapshotDir(ctx, dbDir, ts.Checkpoint)
+					return stageSnapshotDirWithOptions(ctx, dbDir, stagingDir, stagingMaxBytes, ts.Checkpoint)
 				},
 			})
 		}
@@ -242,7 +316,7 @@ func (m *MultiDaemon) s3Targets() []s3backup.Target {
 				Prefix:   "repos/" + sanitizeS3Prefix(mr.Name),
 				LocalDir: dbDir,
 				StageDir: func(ctx context.Context) (string, func(), error) {
-					return stageSnapshotDir(ctx, dbDir, func(context.Context) error { return storeRef.Checkpoint() })
+					return stageSnapshotDirWithOptions(ctx, dbDir, stagingDir, stagingMaxBytes, func(context.Context) error { return storeRef.Checkpoint() })
 				},
 			})
 		}
@@ -251,17 +325,30 @@ func (m *MultiDaemon) s3Targets() []s3backup.Target {
 }
 
 // stageSnapshotDir checkpoints the store and materializes an isolated physical
-// snapshot directory (copying mutable metadata files and live-appendable .log
-// segments bounded to their initial size, and hardlinking write-once .tca
-// assets with copy fallback on EXDEV/EMLINK) so S3 uploads never read a
-// mutating live DB directory. Any PrepareSnapshot lock is released before
-// returning so no store lock is ever held across S3 network I/O.
+// snapshot directory in the OS temp directory with no staging byte cap.
 func stageSnapshotDir(ctx context.Context, dbDir string, checkpointFn func(context.Context) error) (string, func(), error) {
+	return stageSnapshotDirWithOptions(ctx, dbDir, "", 0, checkpointFn)
+}
+
+// stageSnapshotDirWithOptions checkpoints the store and materializes an
+// isolated physical snapshot directory (copying mutable metadata files and
+// live-appendable .log segments bounded to their initial size, and hardlinking
+// write-once .tca assets with copy fallback on EXDEV/EMLINK) so S3 uploads
+// never read a mutating live DB directory. When stagingDir is non-empty, temp
+// subdirectories are created inside it instead of OS temp. When maxBytes > 0,
+// copied metadata and .log bytes (plus any .tca copy fallback) are bounded to
+// maxBytes and the staging dir is cleaned up on overflow. Any PrepareSnapshot
+// lock is released before returning so no store lock is ever held across S3
+// network I/O.
+func stageSnapshotDirWithOptions(ctx context.Context, dbDir, stagingDir string, maxBytes int64, checkpointFn func(context.Context) error) (string, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
+	}
+	if maxBytes < 0 {
+		return "", nil, fmt.Errorf("staging_max_bytes must be >= 0, got %d", maxBytes)
 	}
 	if checkpointFn != nil {
 		if err := checkpointFn(ctx); err != nil {
@@ -273,7 +360,14 @@ func stageSnapshotDir(ctx context.Context, dbDir string, checkpointFn func(conte
 		return "", nil, fmt.Errorf("resolve snapshot source %q: %w", dbDir, err)
 	}
 
-	stageDir, err := os.MkdirTemp("", "treedb-s3-snap-*")
+	stagingRoot := strings.TrimSpace(stagingDir)
+	if stagingRoot != "" {
+		stagingRoot = filepath.Clean(stagingRoot)
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			return "", nil, fmt.Errorf("create snapshot staging root %q: %w", stagingRoot, err)
+		}
+	}
+	stageDir, err := os.MkdirTemp(stagingRoot, snapshotStageDirPrefix+"*")
 	if err != nil {
 		return "", nil, fmt.Errorf("create snapshot stage dir: %w", err)
 	}
@@ -285,7 +379,7 @@ func stageSnapshotDir(ctx context.Context, dbDir string, checkpointFn func(conte
 		VerifyOnly:     true,
 		ReadOnlySource: true,
 		Stage: func(stageCtx context.Context, _ backenddb.SnapshotPreparation) error {
-			return populateSnapshotStageOnce(stageCtx, resolvedDir, stageDir)
+			return populateSnapshotStageOnceWithHookAndBudget(stageCtx, resolvedDir, stageDir, maxBytes, nil)
 		},
 	})
 	if prepErr == nil {
@@ -311,9 +405,13 @@ func stageSnapshotDir(ctx context.Context, dbDir string, checkpointFn func(conte
 				return "", nil, err
 			}
 		}
-		if err := populateSnapshotStageOnce(ctx, resolvedDir, stageDir); err == nil {
+		if err := populateSnapshotStageOnceWithHookAndBudget(ctx, resolvedDir, stageDir, maxBytes, nil); err == nil {
 			return stageDir, cleanup, nil
 		} else {
+			if errors.Is(err, ErrStagingBudgetExceeded) {
+				cleanup()
+				return "", nil, err
+			}
 			lastErr = err
 		}
 	}
@@ -326,11 +424,41 @@ type metaDigest struct {
 	sha256 string
 }
 
+type stagingByteBudget struct {
+	max  int64
+	used int64
+}
+
+func (b *stagingByteBudget) checkRemaining(n int64, rel string) error {
+	if b == nil || b.max <= 0 {
+		return nil
+	}
+	if n > b.max-b.used {
+		return fmt.Errorf("%w: limit %d bytes exceeded while copying %q", ErrStagingBudgetExceeded, b.max, rel)
+	}
+	return nil
+}
+
+func (b *stagingByteBudget) add(n int64, rel string) error {
+	if b == nil || b.max <= 0 {
+		return nil
+	}
+	if err := b.checkRemaining(n, rel); err != nil {
+		return err
+	}
+	b.used += n
+	return nil
+}
+
 func populateSnapshotStageOnce(ctx context.Context, srcDir, dstDir string) error {
-	return populateSnapshotStageOnceWithHook(ctx, srcDir, dstDir, nil)
+	return populateSnapshotStageOnceWithHookAndBudget(ctx, srcDir, dstDir, 0, nil)
 }
 
 func populateSnapshotStageOnceWithHook(ctx context.Context, srcDir, dstDir string, beforeCopyMeta func()) error {
+	return populateSnapshotStageOnceWithHookAndBudget(ctx, srcDir, dstDir, 0, beforeCopyMeta)
+}
+
+func populateSnapshotStageOnceWithHookAndBudget(ctx context.Context, srcDir, dstDir string, maxBytes int64, beforeCopyMeta func()) error {
 	metaFiles, immutableFiles, err := walkSnapshotFiles(ctx, srcDir)
 	if err != nil {
 		return err
@@ -338,6 +466,39 @@ func populateSnapshotStageOnceWithHook(ctx context.Context, srcDir, dstDir strin
 	if len(metaFiles) == 0 {
 		return errors.New("snapshot source has no metadata files")
 	}
+
+	var budget *stagingByteBudget
+	if maxBytes > 0 {
+		var estimated int64
+		for _, rel := range metaFiles {
+			info, err := os.Stat(filepath.Join(srcDir, filepath.FromSlash(rel)))
+			if err != nil {
+				return fmt.Errorf("stat metadata %q: %w", rel, err)
+			}
+			sz := info.Size()
+			if sz > maxBytes-estimated {
+				return fmt.Errorf("%w: estimated >= %d bytes exceeds limit %d bytes (at %q)", ErrStagingBudgetExceeded, estimated+sz, maxBytes, rel)
+			}
+			estimated += sz
+		}
+		for _, rel := range immutableFiles {
+			if strings.HasSuffix(rel, ".tca") {
+				// Write-once .tca assets are hardlinked when possible (0 copied bytes).
+				continue
+			}
+			info, err := os.Stat(filepath.Join(srcDir, filepath.FromSlash(rel)))
+			if err != nil {
+				return fmt.Errorf("stat immutable %q: %w", rel, err)
+			}
+			sz := info.Size()
+			if sz > maxBytes-estimated {
+				return fmt.Errorf("%w: estimated >= %d bytes exceeds limit %d bytes (at %q)", ErrStagingBudgetExceeded, estimated+sz, maxBytes, rel)
+			}
+			estimated += sz
+		}
+		budget = &stagingByteBudget{max: maxBytes}
+	}
+
 	if beforeCopyMeta != nil {
 		beforeCopyMeta()
 	}
@@ -359,7 +520,7 @@ func populateSnapshotStageOnceWithHook(ctx context.Context, srcDir, dstDir strin
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		d, err := copyFileWithDigest(ctx, filepath.Join(srcDir, filepath.FromSlash(rel)), filepath.Join(dstDir, filepath.FromSlash(rel)), buf)
+		d, err := copyFileWithDigest(ctx, rel, filepath.Join(srcDir, filepath.FromSlash(rel)), filepath.Join(dstDir, filepath.FromSlash(rel)), buf, budget)
 		if err != nil {
 			return fmt.Errorf("copy metadata %q: %w", rel, err)
 		}
@@ -373,7 +534,7 @@ func populateSnapshotStageOnceWithHook(ctx context.Context, srcDir, dstDir strin
 		}
 		src := filepath.Join(srcDir, filepath.FromSlash(rel))
 		dst := filepath.Join(dstDir, filepath.FromSlash(rel))
-		info, err := stageImmutableFile(ctx, rel, src, dst, buf)
+		info, err := stageImmutableFile(ctx, rel, src, dst, buf, budget)
 		if err != nil {
 			return fmt.Errorf("stage immutable %q: %w", rel, err)
 		}
@@ -476,7 +637,7 @@ func isSnapshotImmutableRelPath(relSlash string) bool {
 	return false
 }
 
-func copyFileWithDigest(ctx context.Context, src, dst string, buf []byte) (metaDigest, error) {
+func copyFileWithDigest(ctx context.Context, rel, src, dst string, buf []byte, budget *stagingByteBudget) (metaDigest, error) {
 	in, err := os.Open(src)
 	if err != nil {
 		return metaDigest{}, err
@@ -498,12 +659,19 @@ func copyFileWithDigest(ctx context.Context, src, dst string, buf []byte) (metaD
 	for {
 		if err := ctx.Err(); err != nil {
 			_ = out.Close()
+			_ = os.Remove(dst)
 			return metaDigest{}, err
 		}
 		n, rErr := in.Read(buf)
 		if n > 0 {
+			if err := budget.add(int64(n), rel); err != nil {
+				_ = out.Close()
+				_ = os.Remove(dst)
+				return metaDigest{}, err
+			}
 			if _, wErr := out.Write(buf[:n]); wErr != nil {
 				_ = out.Close()
+				_ = os.Remove(dst)
 				return metaDigest{}, wErr
 			}
 			_, _ = h.Write(buf[:n])
@@ -514,10 +682,12 @@ func copyFileWithDigest(ctx context.Context, src, dst string, buf []byte) (metaD
 		}
 		if rErr != nil {
 			_ = out.Close()
+			_ = os.Remove(dst)
 			return metaDigest{}, rErr
 		}
 	}
 	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
 		return metaDigest{}, err
 	}
 	_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
@@ -551,7 +721,7 @@ func digestFile(ctx context.Context, src string, buf []byte) (metaDigest, error)
 	return metaDigest{size: size, sha256: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
-func stageImmutableFile(ctx context.Context, rel, src, dst string, buf []byte) (os.FileInfo, error) {
+func stageImmutableFile(ctx context.Context, rel, src, dst string, buf []byte, budget *stagingByteBudget) (os.FileInfo, error) {
 	preInfo, err := os.Stat(src)
 	if err != nil {
 		return nil, err
@@ -579,7 +749,7 @@ func stageImmutableFile(ctx context.Context, rel, src, dst string, buf []byte) (
 			return nil, linkErr
 		}
 	}
-	if err := copyFileBounded(ctx, src, dst, preInfo, buf); err != nil {
+	if err := copyFileBounded(ctx, rel, src, dst, preInfo, buf, budget); err != nil {
 		_ = os.Remove(dst)
 		return nil, err
 	}
@@ -595,7 +765,11 @@ func stageImmutableFile(ctx context.Context, rel, src, dst string, buf []byte) (
 	return preInfo, nil
 }
 
-func copyFileBounded(ctx context.Context, src, dst string, preInfo os.FileInfo, buf []byte) error {
+func copyFileBounded(ctx context.Context, rel, src, dst string, preInfo os.FileInfo, buf []byte, budget *stagingByteBudget) error {
+	expected := preInfo.Size()
+	if err := budget.checkRemaining(expected, rel); err != nil {
+		return err
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -605,7 +779,6 @@ func copyFileBounded(ctx context.Context, src, dst string, preInfo os.FileInfo, 
 	if err != nil {
 		return err
 	}
-	expected := preInfo.Size()
 	lr := io.LimitReader(in, expected)
 	var written int64
 	for {
@@ -615,6 +788,10 @@ func copyFileBounded(ctx context.Context, src, dst string, preInfo os.FileInfo, 
 		}
 		n, rErr := lr.Read(buf)
 		if n > 0 {
+			if err := budget.add(int64(n), rel); err != nil {
+				_ = out.Close()
+				return err
+			}
 			if _, wErr := out.Write(buf[:n]); wErr != nil {
 				_ = out.Close()
 				return wErr

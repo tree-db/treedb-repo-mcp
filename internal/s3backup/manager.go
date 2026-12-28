@@ -609,32 +609,14 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 	unlockPrefix := lockPrefix(fullPrefix)
 	defer unlockPrefix()
 
-	// Capture a consistent snapshot directory (or checkpoint-only when StageDir
-	// is unset) strictly BEFORE upload so no store write lock is ever held
-	// across S3 network calls and uploads never read a mutating live DB dir.
-	sourceDir := target.LocalDir
-	if target.StageDir != nil {
-		stagedDir, cleanup, stageErr := target.StageDir(ctx)
-		if stageErr != nil {
-			return fail(fmt.Errorf("stage snapshot: %w", stageErr))
-		}
-		if cleanup != nil {
-			defer cleanup()
-		}
-		if strings.TrimSpace(stagedDir) == "" {
-			return fail(errors.New("stage snapshot: returned empty directory"))
-		}
-		sourceDir = stagedDir
-	} else if target.Checkpoint != nil {
-		if err := target.Checkpoint(ctx); err != nil {
-			return fail(fmt.Errorf("checkpoint: %w", err))
-		}
-	}
-
+	// Capture the pre-staging pointer ETag (when supported), stage a consistent
+	// snapshot directory, upload, and conditionally publish with bounded retries
+	// on concurrent pointer updates. Any DB lock is released before S3 I/O and
+	// each attempt's staged directory is cleaned up before retrying.
 	pubOpts := objstore.PublishOptions{
 		VerifyPriorObjects: m.opts.VerifyPriorObjects,
 	}
-	manifest, err := m.publishSnapshot(ctx, sourceDir, fullPrefix, prevManifest, pubOpts)
+	manifest, err := m.captureAndPublishTarget(ctx, target, fullPrefix, prevManifest, pubOpts)
 	if err != nil {
 		if errors.Is(err, objstore.ErrNotFound) {
 			m.mu.Lock()
@@ -643,7 +625,7 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 			}
 			m.mu.Unlock()
 		}
-		return fail(fmt.Errorf("publish snapshot: %w", err))
+		return fail(err)
 	}
 
 	published = true
@@ -788,32 +770,108 @@ func supportsGC(b objstore.Backend) bool {
 	return okList && okDel && okCond && okGetETag
 }
 
-func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix string, prev *objstore.SnapshotManifest, opts objstore.PublishOptions) (*objstore.SnapshotManifest, error) {
+const maxPublishCASRetries = 3
+
+func prepareTargetSource(ctx context.Context, target Target) (string, func(), error) {
+	if target.StageDir != nil {
+		stagedDir, cleanup, err := target.StageDir(ctx)
+		if err != nil {
+			return "", nil, fmt.Errorf("stage snapshot: %w", err)
+		}
+		if strings.TrimSpace(stagedDir) == "" {
+			if cleanup != nil {
+				cleanup()
+			}
+			return "", nil, errors.New("stage snapshot: returned empty directory")
+		}
+		return stagedDir, cleanup, nil
+	}
+	if target.Checkpoint != nil {
+		if err := target.Checkpoint(ctx); err != nil {
+			return "", nil, fmt.Errorf("checkpoint: %w", err)
+		}
+	}
+	return target.LocalDir, nil, nil
+}
+
+func readPointerETag(ctx context.Context, gwe objstore.GetWithETagBackend, pointerKey string) (string, error) {
+	if _, etag, err := gwe.GetWithETag(ctx, pointerKey); err == nil {
+		return etag, nil
+	} else if !errors.Is(err, objstore.ErrNotFound) {
+		return "", fmt.Errorf("read current manifest etag %q: %w", pointerKey, err)
+	}
+	return "", nil
+}
+
+func (m *Manager) captureAndPublishTarget(ctx context.Context, target Target, fullPrefix string, prev *objstore.SnapshotManifest, opts objstore.PublishOptions) (*objstore.SnapshotManifest, error) {
 	cb, okCond := m.opts.Backend.(objstore.ConditionalBackend)
 	gwe, okGWE := m.opts.Backend.(objstore.GetWithETagBackend)
 	if !okCond || !okGWE {
-		return objstore.PublishIncrementalSnapshot(ctx, nil, localDir, m.opts.Backend, fullPrefix, prev, opts)
+		sourceDir, cleanup, err := prepareTargetSource(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		if cleanup != nil {
+			defer cleanup()
+		}
+		manifest, err := objstore.PublishIncrementalSnapshot(ctx, nil, sourceDir, m.opts.Backend, fullPrefix, prev, opts)
+		if err != nil {
+			return nil, fmt.Errorf("publish snapshot: %w", err)
+		}
+		return manifest, nil
 	}
 
 	pointerKey := objstore.DefaultManifestFileName
 	if fullPrefix != "" {
 		pointerKey = fullPrefix + "/" + objstore.DefaultManifestFileName
 	}
-	var expectedETag string
-	if _, etag, err := gwe.GetWithETag(ctx, pointerKey); err == nil {
-		expectedETag = etag
-	} else if !errors.Is(err, objstore.ErrNotFound) {
-		return nil, fmt.Errorf("read current manifest etag %q: %w", pointerKey, err)
-	}
 
-	manifest, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, m.opts.Backend, fullPrefix, prev, opts)
+	var lastErr error
+	for attempt := 1; attempt <= maxPublishCASRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("publish snapshot: %w", err)
+		}
+		// Read pointer ETag strictly before staging so concurrent updates
+		// during capture/upload are detected via PublishManifestConditional.
+		expectedETag, err := readPointerETag(ctx, gwe, pointerKey)
+		if err != nil {
+			return nil, fmt.Errorf("publish snapshot: %w", err)
+		}
+
+		manifest, casConflict, err := m.stageAndPublishAttempt(ctx, target, cb, fullPrefix, prev, opts, expectedETag)
+		if err == nil {
+			return manifest, nil
+		}
+		if !casConflict {
+			return nil, err
+		}
+		lastErr = err
+		if attempt < maxPublishCASRetries {
+			m.logf("s3backup: target %q manifest pointer changed during capture/upload (attempt %d/%d); retrying", strings.TrimSpace(target.Name), attempt, maxPublishCASRetries)
+		}
+	}
+	return nil, fmt.Errorf("publish snapshot: manifest CAS conflict after %d attempts: %w", maxPublishCASRetries, lastErr)
+}
+
+func (m *Manager) stageAndPublishAttempt(ctx context.Context, target Target, cb objstore.ConditionalBackend, fullPrefix string, prev *objstore.SnapshotManifest, opts objstore.PublishOptions, expectedETag string) (*objstore.SnapshotManifest, bool, error) {
+	sourceDir, cleanup, err := prepareTargetSource(ctx, target)
 	if err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	manifest, err := objstore.StageIncrementalSnapshot(ctx, nil, sourceDir, m.opts.Backend, fullPrefix, prev, opts)
+	if err != nil {
+		return nil, false, fmt.Errorf("publish snapshot: %w", err)
 	}
 	if _, err := objstore.PublishManifestConditional(ctx, cb, fullPrefix, manifest, expectedETag); err != nil {
-		return nil, err
+		if errors.Is(err, objstore.ErrPreconditionFailed) {
+			return nil, true, fmt.Errorf("publish snapshot: %w", err)
+		}
+		return nil, false, fmt.Errorf("publish snapshot: %w", err)
 	}
-	return manifest, nil
+	return manifest, false, nil
 }
 
 func validateAndNormalizePrefix(raw string) (string, error) {

@@ -1054,3 +1054,310 @@ func (noopBackend) GetRange(context.Context, string, int64, int64) ([]byte, erro
 func (noopBackend) Stat(context.Context, string) (objstore.ObjectMeta, error) {
 	return objstore.ObjectMeta{}, objstore.ErrNotFound
 }
+
+func TestMultiDaemonS3_StartBackgroundSyncCancelsPeriodicRun(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	initTestGitRepoForS3(t, repoDir)
+	cfg := config.NamedRepoConfig{
+		Name: "tree-db/demo",
+		Config: config.Config{
+			RepoDir:       repoDir,
+			DataDir:       filepath.Join(tmp, "repo-data"),
+			DisableGitHub: true,
+			DisableWatch:  true,
+		},
+	}
+	reg := config.RegistryConfig{
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		TracesDBDir:  filepath.Join(tmp, "traces-db"),
+	}
+	md, err := NewMultiWithRegistry("", reg, []config.NamedRepoConfig{cfg}, "", "", Options{})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() {
+		if err := md.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	entered := make(chan struct{})
+	canceled := make(chan struct{})
+	var enterOnce sync.Once
+	var cancelOnce sync.Once
+
+	mgr, err := s3backup.NewManager(s3backup.Options{
+		Backend:  newNoopBackend(),
+		Interval: 15 * time.Millisecond,
+		TargetsFn: func() []s3backup.Target {
+			return []s3backup.Target{{
+				Name:     "bg-test",
+				Prefix:   "bg-test",
+				LocalDir: md.ControlStore().DBDir(),
+				StageDir: func(ctx context.Context) (string, func(), error) {
+					enterOnce.Do(func() { close(entered) })
+					<-ctx.Done()
+					cancelOnce.Do(func() { close(canceled) })
+					return "", nil, ctx.Err()
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("s3backup.NewManager: %v", err)
+	}
+	md.s3Mu.Lock()
+	md.s3Mgr = mgr
+	md.s3Mu.Unlock()
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	waitBG := md.StartBackgroundSync(bgCtx)
+	// Calling StartBackgroundSync again must be safe and not double-start.
+	waitBG2 := md.StartBackgroundSync(bgCtx)
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		bgCancel()
+		waitBG()
+		waitBG2()
+		t.Fatal("periodic S3 backup was not started by StartBackgroundSync(bgCtx)")
+	}
+
+	// Cancel bgCtx BEFORE calling Close(): in-flight periodic backup must cancel promptly.
+	bgCancel()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		waitBG()
+		waitBG2()
+		t.Fatal("in-flight periodic S3 backup did not observe bgCtx cancellation")
+	}
+
+	waitBG()
+	waitBG2()
+
+	// Reverse order: initS3Backup called after StartBackgroundSync(bgCtx) must
+	// tie the newly created manager to bgCtx and leave it inactive once bgCtx is canceled.
+	const (
+		akEnv = "TREEDB_TEST_S3_AK_REV_1055"
+		skEnv = "TREEDB_TEST_S3_SK_REV_1055"
+	)
+	t.Setenv(akEnv, "AKIA_REV_1055")
+	t.Setenv(skEnv, "SECRET_REV_1055")
+	stub := newMockS3Stub(t)
+	tmp2 := t.TempDir()
+	repoDir2 := filepath.Join(tmp2, "repo")
+	initTestGitRepoForS3(t, repoDir2)
+	md2, err := NewMultiWithRegistry("", config.RegistryConfig{
+		ControlDBDir: filepath.Join(tmp2, "control-db"),
+		TracesDBDir:  filepath.Join(tmp2, "traces-db"),
+	}, []config.NamedRepoConfig{{
+		Name: "tree-db/rev",
+		Config: config.Config{
+			RepoDir:       repoDir2,
+			DataDir:       filepath.Join(tmp2, "repo-data"),
+			DisableGitHub: true,
+			DisableWatch:  true,
+		},
+	}}, "", "", Options{})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry md2: %v", err)
+	}
+	defer md2.Close()
+
+	bgCtx2, bgCancel2 := context.WithCancel(context.Background())
+	waitBGRev := md2.StartBackgroundSync(bgCtx2)
+	if err := md2.initS3Backup(&config.ObjStoreConfig{
+		Enabled:            true,
+		Provider:           "s3",
+		Bucket:             "treedb-rev-test",
+		Region:             "us-west-2",
+		EndpointURL:        stub.srv.URL,
+		Prefix:             "rev-1055",
+		UsePathStyle:       true,
+		AccessKeyIDEnv:     akEnv,
+		SecretAccessKeyEnv: skEnv,
+		BackupInterval:     "1h",
+	}); err != nil {
+		bgCancel2()
+		waitBGRev()
+		t.Fatalf("initS3Backup after StartBackgroundSync: %v", err)
+	}
+	if next := md2.S3Status().NextRunAt; next.IsZero() {
+		bgCancel2()
+		waitBGRev()
+		t.Fatal("expected initS3Backup after StartBackgroundSync to start scheduler with active bgCtx")
+	}
+	bgCancel2()
+	waitBGRev()
+	if next := md2.S3Status().NextRunAt; !next.IsZero() {
+		t.Fatalf("expected NextRunAt cleared after bgCtx cancel + waitBG, got %v", next)
+	}
+}
+
+func TestMultiDaemonS3_StagingDirBudgetAndSweep(t *testing.T) {
+	ctx := context.Background()
+	stagingRoot := filepath.Join(t.TempDir(), "s3-stage")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant stale treedb-s3-snap-* dirs, an unrelated dir, an unrelated file,
+	// a regular file with the snap prefix, and a symlink with the snap prefix.
+	stale1 := filepath.Join(stagingRoot, "treedb-s3-snap-stale1")
+	stale2 := filepath.Join(stagingRoot, "treedb-s3-snap-stale2")
+	unrelatedDir := filepath.Join(stagingRoot, "keep-dir")
+	unrelatedFile := filepath.Join(stagingRoot, "keep.txt")
+	prefixedFile := filepath.Join(stagingRoot, "treedb-s3-snap-file")
+	targetOutside := filepath.Join(t.TempDir(), "outside-dir")
+	symlinkSnap := filepath.Join(stagingRoot, "treedb-s3-snap-symlink")
+	for _, d := range []string{stale1, stale2, unrelatedDir, targetOutside} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(stale1, "partial.log"), []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unrelatedFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prefixedFile, []byte("keep-file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetOutside, symlinkSnap); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sweep removes only real treedb-s3-snap-* subdirectories.
+	sweepStaleSnapshotStageDirs(stagingRoot, nil)
+	for _, gone := range []string{stale1, stale2} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected stale dir %q removed, stat err=%v", gone, err)
+		}
+	}
+	for _, kept := range []string{unrelatedDir, unrelatedFile, prefixedFile, targetOutside, symlinkSnap} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("expected %q preserved, lstat err=%v", kept, err)
+		}
+	}
+
+	// Empty stagingRoot is a safe no-op (must never touch OS temp dir).
+	sweepStaleSnapshotStageDirs("", nil)
+
+	// Verify explicit staging_dir placement and cleanup via initS3Backup + stageSnapshotDirWithOptions.
+	const (
+		akEnv = "TREEDB_TEST_S3_AK_STAGE_1055"
+		skEnv = "TREEDB_TEST_S3_SK_STAGE_1055"
+	)
+	t.Setenv(akEnv, "AKIA_STAGE_1055")
+	t.Setenv(skEnv, "SECRET_STAGE_1055")
+	stub := newMockS3Stub(t)
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	initTestGitRepoForS3(t, repoDir)
+
+	// Re-plant a stale dir to verify initS3Backup triggers the sweep.
+	staleInit := filepath.Join(stagingRoot, "treedb-s3-snap-from-crash")
+	if err := os.MkdirAll(staleInit, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := config.RegistryConfig{
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		TracesDBDir:  filepath.Join(tmp, "traces-db"),
+		ObjStore: &config.ObjStoreConfig{
+			Enabled:            true,
+			Provider:           "s3",
+			Bucket:             "treedb-stage-test",
+			Region:             "us-west-2",
+			EndpointURL:        stub.srv.URL,
+			Prefix:             "stage-1055",
+			UsePathStyle:       true,
+			AccessKeyIDEnv:     akEnv,
+			SecretAccessKeyEnv: skEnv,
+			StagingDir:         stagingRoot,
+		},
+	}
+	cfg := config.NamedRepoConfig{
+		Name: "tree-db/demo",
+		Config: config.Config{
+			RepoDir:       repoDir,
+			DataDir:       filepath.Join(tmp, "repo-data"),
+			DisableGitHub: true,
+			DisableWatch:  true,
+		},
+	}
+	md, err := NewMultiWithRegistry("", reg, []config.NamedRepoConfig{cfg}, "", "", Options{})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	if _, err := os.Stat(staleInit); !os.IsNotExist(err) {
+		t.Fatalf("expected initS3Backup to sweep %q, stat err=%v", staleInit, err)
+	}
+	if _, err := os.Stat(unrelatedFile); err != nil {
+		t.Fatalf("expected unrelated file preserved after initS3Backup: %v", err)
+	}
+
+	cs := md.ControlStore()
+	staged, cleanup, err := stageSnapshotDirWithOptions(ctx, cs.DBDir(), stagingRoot, 0, func(context.Context) error {
+		return cs.Checkpoint()
+	})
+	if err != nil {
+		t.Fatalf("stageSnapshotDirWithOptions: %v", err)
+	}
+	if filepath.Dir(staged) != filepath.Clean(stagingRoot) {
+		cleanup()
+		t.Fatalf("staged dir %q not created inside stagingRoot %q", staged, stagingRoot)
+	}
+	if !strings.HasPrefix(filepath.Base(staged), snapshotStageDirPrefix) {
+		cleanup()
+		t.Fatalf("staged dir %q missing prefix %q", staged, snapshotStageDirPrefix)
+	}
+	cleanup()
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatalf("expected staged dir %q removed on cleanup, err=%v", staged, err)
+	}
+
+	// Enforce staging_max_bytes: tiny budget must fail with ErrStagingBudgetExceeded
+	// and remove the temporary staging subdirectory.
+	beforeEntries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stagedOver, cleanupOver, err := stageSnapshotDirWithOptions(ctx, cs.DBDir(), stagingRoot, 8, func(context.Context) error {
+		return cs.Checkpoint()
+	}); err == nil {
+		cleanupOver()
+		t.Fatalf("expected ErrStagingBudgetExceeded for 8-byte cap, got dir=%q", stagedOver)
+	} else if !errors.Is(err, ErrStagingBudgetExceeded) {
+		t.Fatalf("expected ErrStagingBudgetExceeded, got %v", err)
+	}
+	afterEntries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterEntries) != len(beforeEntries) {
+		t.Fatalf("stagingRoot leaked temp dir on budget failure: before=%d after=%d", len(beforeEntries), len(afterEntries))
+	}
+
+	// Verify streaming byte budget also fails cleanly when copying a file whose
+	// size exceeds the budget during copyFileWithDigest (not only pre-check).
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "index.db"), bytes.Repeat([]byte("a"), 64), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	budget := &stagingByteBudget{max: 32}
+	buf := make([]byte, 16)
+	if _, err := copyFileWithDigest(ctx, "index.db", filepath.Join(srcDir, "index.db"), filepath.Join(dstDir, "index.db"), buf, budget); !errors.Is(err, ErrStagingBudgetExceeded) {
+		t.Fatalf("expected streaming copy ErrStagingBudgetExceeded, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "index.db")); !os.IsNotExist(err) {
+		t.Fatalf("expected partial dst file removed on budget error, stat err=%v", err)
+	}
+}

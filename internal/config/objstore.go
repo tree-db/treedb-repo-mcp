@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -59,6 +60,8 @@ type ObjStoreConfig struct {
 	VerifyPriorObjects  bool     `json:"verify_prior_objects,omitempty"`  // default false
 	MaxTargetsPerRun    int      `json:"max_targets_per_run,omitempty"`   // default 0 (all)
 	ExcludeRepos        []string `json:"exclude_repos,omitempty"`         // exact case-insensitive match or path.Match glob patterns (must be valid glob syntax)
+	StagingDir          string   `toml:"staging_dir" json:"staging_dir,omitempty"`
+	StagingMaxBytes     int64    `toml:"staging_max_bytes" json:"staging_max_bytes,omitempty"`
 }
 
 // EffectiveProvider returns the normalized provider name (default "s3").
@@ -202,6 +205,28 @@ func (o *ObjStoreConfig) EffectiveMaxTargetsPerRun() int {
 	return o.MaxTargetsPerRun
 }
 
+// EffectiveStagingDir returns the cleaned configured staging root directory, or
+// "" to use the OS temp directory.
+func (o *ObjStoreConfig) EffectiveStagingDir() string {
+	if o == nil {
+		return ""
+	}
+	d := strings.TrimSpace(o.StagingDir)
+	if d == "" {
+		return ""
+	}
+	return filepath.Clean(d)
+}
+
+// EffectiveStagingMaxBytes returns the per-snapshot staging copy budget in
+// bytes (0 = unbounded).
+func (o *ObjStoreConfig) EffectiveStagingMaxBytes() int64 {
+	if o == nil || o.StagingMaxBytes <= 0 {
+		return 0
+	}
+	return o.StagingMaxBytes
+}
+
 // IsRepoExcluded reports whether name matches any pattern in ExcludeRepos via
 // exact case-insensitive comparison or path.Match on lowercased strings.
 // Validate requires every non-empty pattern to be valid path.Match syntax so
@@ -281,6 +306,18 @@ func (o *ObjStoreConfig) Validate() error {
 	}
 	if o.MaxTargetsPerRun < 0 {
 		return fmt.Errorf("objstore.max_targets_per_run: must be >= 0, got %d", o.MaxTargetsPerRun)
+	}
+	if strings.ContainsRune(o.StagingDir, 0) {
+		return fmt.Errorf("objstore.staging_dir: must not contain NUL bytes")
+	}
+	if stagingDir := strings.TrimSpace(o.StagingDir); stagingDir != "" {
+		cleaned := filepath.Clean(stagingDir)
+		if !filepath.IsAbs(cleaned) {
+			return fmt.Errorf("objstore.staging_dir: must be an absolute path, got %q", o.StagingDir)
+		}
+	}
+	if o.StagingMaxBytes < 0 {
+		return fmt.Errorf("objstore.staging_max_bytes: must be >= 0, got %d", o.StagingMaxBytes)
 	}
 	for _, raw := range o.ExcludeRepos {
 		pat := strings.ToLower(strings.TrimSpace(raw))
@@ -481,6 +518,10 @@ func decodeObjStoreConfigJSON(data []byte) (*ObjStoreConfig, error) {
 			o.MaxTargetsPerRun, fErr = jsoncodec.Int(val, dt)
 		case "exclude_repos":
 			o.ExcludeRepos, fErr = jsoncodec.StringSlice(val, dt, &scratch)
+		case "staging_dir":
+			o.StagingDir, fErr = jsoncodec.String(val, dt, &scratch)
+		case "staging_max_bytes":
+			o.StagingMaxBytes, fErr = jsoncodec.Int64(val, dt)
 		default:
 			fErr = fmt.Errorf("unknown objstore key %q", string(key))
 		}
@@ -614,6 +655,18 @@ func setObjStoreTOMLKey(o *ObjStoreConfig, key, valRaw string) error {
 			return fmt.Errorf("objstore.exclude_repos: %w", err)
 		}
 		o.ExcludeRepos = v
+	case "staging_dir":
+		v, err := parseTOMLString(valRaw)
+		if err != nil {
+			return fmt.Errorf("objstore.staging_dir: %w", err)
+		}
+		o.StagingDir = v
+	case "staging_max_bytes":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("objstore.staging_max_bytes: %w", err)
+		}
+		o.StagingMaxBytes = v
 	default:
 		return fmt.Errorf("unknown objstore key %q", key)
 	}
@@ -680,5 +733,11 @@ func writeObjStoreTOML(b *strings.Builder, o ObjStoreConfig) {
 	}
 	if len(o.ExcludeRepos) > 0 {
 		fmt.Fprintf(b, "exclude_repos = %s\n", formatTOMLOrderedStringArray(o.ExcludeRepos))
+	}
+	if strings.TrimSpace(o.StagingDir) != "" {
+		fmt.Fprintf(b, "staging_dir = %s\n", strconv.Quote(o.StagingDir))
+	}
+	if o.StagingMaxBytes != 0 {
+		fmt.Fprintf(b, "staging_max_bytes = %d\n", o.StagingMaxBytes)
 	}
 }

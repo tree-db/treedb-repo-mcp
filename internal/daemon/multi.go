@@ -1488,6 +1488,7 @@ func (m *MultiDaemon) StartBackgroundSync(ctx context.Context) func() {
 	m.bgCtx = ctx
 	m.fleetSched = sched
 	m.bgMu.Unlock()
+	m.startS3Backup(ctx)
 
 	repos := m.Repos()
 	for _, r := range repos {
@@ -1510,6 +1511,9 @@ func (m *MultiDaemon) StartBackgroundSync(ctx context.Context) func() {
 	}()
 
 	return func() {
+		if mgr := m.s3MgrRef(); mgr != nil {
+			mgr.Stop()
+		}
 		sched.stop()
 		for _, r := range m.Repos() {
 			r.cancelLifecycle()

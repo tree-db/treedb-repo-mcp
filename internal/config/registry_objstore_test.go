@@ -46,6 +46,8 @@ include_repos = true
 verify_prior_objects = true
 max_targets_per_run = 4
 exclude_repos = ["scratch/*", "Temp-Repo", "archive-*"]
+staging_dir = "/var/tmp/treedb-s3-stage"
+staging_max_bytes = 536870912
 
 [[repos]]
 name = "snissn/gomap"
@@ -82,6 +84,8 @@ path = "/tmp/gomap"
 		VerifyPriorObjects:  true,
 		MaxTargetsPerRun:    4,
 		ExcludeRepos:        []string{"scratch/*", "Temp-Repo", "archive-*"},
+		StagingDir:          "/var/tmp/treedb-s3-stage",
+		StagingMaxBytes:     536870912,
 	}
 	if !equalObjStoreConfig(reg.ObjStore, want) {
 		t.Fatalf("TOML parse mismatch:\n got: %+v\nwant: %+v", reg.ObjStore, want)
@@ -282,6 +286,12 @@ path = "/tmp/treedb"
 		if got := tc.cfg.EffectiveMaxTargetsPerRun(); got != 0 {
 			t.Fatalf("%s EffectiveMaxTargetsPerRun = %d, want 0", tc.name, got)
 		}
+		if got := tc.cfg.EffectiveStagingDir(); got != "" {
+			t.Fatalf("%s EffectiveStagingDir = %q, want empty", tc.name, got)
+		}
+		if got := tc.cfg.EffectiveStagingMaxBytes(); got != 0 {
+			t.Fatalf("%s EffectiveStagingMaxBytes = %d, want 0", tc.name, got)
+		}
 	}
 
 	// Provider-specific region & endpoint derivation.
@@ -323,6 +333,8 @@ func TestObjStoreConfig_Validate(t *testing.T) {
 		{"zero durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "0s", MinObjectAge: "0s"}},
 		{"zero day durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "0d", MinObjectAge: "0D"}},
 		{"valid exclude_repos exact and glob", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"Snissn/Legacy", "tmp/*", "org/[a-z]", "org/[^a-z]", `org/[a\-z]`, `org/[a\]b]`}}},
+		{"valid staging_dir and staging_max_bytes", ObjStoreConfig{Enabled: true, Bucket: "bkt", StagingDir: "/var/tmp/treedb-stage", StagingMaxBytes: 1024}},
+		{"valid staging_max_bytes zero", ObjStoreConfig{Enabled: true, Bucket: "bkt", StagingMaxBytes: 0}},
 	}
 	for _, tc := range validCases {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
@@ -382,6 +394,10 @@ func TestObjStoreConfig_Validate(t *testing.T) {
 		{"exclude_repos double hyphen range", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/[a--z]"}}},
 		{"exclude_repos trailing escape", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{`org/bad\`}}},
 		{"exclude_repos reversed range", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/[z-a]"}}},
+		{"staging_dir relative", ObjStoreConfig{Enabled: true, Bucket: "bkt", StagingDir: "relative/stage"}},
+		{"staging_dir dot relative", ObjStoreConfig{Enabled: true, Bucket: "bkt", StagingDir: "./stage"}},
+		{"staging_dir nul byte", ObjStoreConfig{Enabled: true, Bucket: "bkt", StagingDir: "/tmp/bad\x00dir"}},
+		{"staging_max_bytes negative", ObjStoreConfig{Enabled: true, Bucket: "bkt", StagingMaxBytes: -1}},
 	}
 	for _, tc := range invalidCases {
 		t.Run("invalid/"+tc.name, func(t *testing.T) {

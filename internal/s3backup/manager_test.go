@@ -1219,3 +1219,202 @@ func copyDirRecursive(srcDir, dstDir string) error {
 		return os.WriteFile(dst, data, 0o600)
 	})
 }
+
+type casOrderBackend struct {
+	*trackingFullBackend
+	pointerKey string
+	eventsMu   *sync.Mutex
+	events     *[]string
+	getETagN   atomic.Int32
+}
+
+func (b *casOrderBackend) recordEvent(ev string) {
+	b.eventsMu.Lock()
+	*b.events = append(*b.events, ev)
+	b.eventsMu.Unlock()
+}
+
+func (b *casOrderBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	if key == b.pointerKey {
+		b.getETagN.Add(1)
+		b.recordEvent("get-etag")
+	}
+	return b.trackingFullBackend.GetWithETag(ctx, key)
+}
+
+func (b *casOrderBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	etag, err := b.trackingFullBackend.PutIfMatch(ctx, key, data, contentType, expectedETag)
+	if key == b.pointerKey {
+		if errors.Is(err, objstore.ErrPreconditionFailed) {
+			b.recordEvent("put-pointer-conflict")
+		} else if err == nil {
+			b.recordEvent("put-pointer-ok")
+		}
+	}
+	return etag, err
+}
+
+func (b *casOrderBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	etag, err := b.trackingFullBackend.PutIfAbsent(ctx, key, data, contentType)
+	if key == b.pointerKey {
+		if errors.Is(err, objstore.ErrPreconditionFailed) {
+			b.recordEvent("put-pointer-conflict")
+		} else if err == nil {
+			b.recordEvent("put-pointer-ok")
+		}
+	}
+	return etag, err
+}
+
+func TestPublishPreCaptureETagCASRetry(t *testing.T) {
+	ctx := context.Background()
+	db, dbDir := openTestDB(t)
+	writeWaveAndCheckpoint(t, db, "cas-w1", 20)
+
+	fs, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	var eventsMu sync.Mutex
+	var events []string
+	pointerKey := "cas-test/db1/" + objstore.DefaultManifestFileName
+	casB := &casOrderBackend{
+		trackingFullBackend: &trackingFullBackend{inner: fs, tracker: &uploadTracker{}},
+		pointerKey:          pointerKey,
+		eventsMu:            &eventsMu,
+		events:              &events,
+	}
+
+	var stageCalls, cleanupCalls atomic.Int32
+	var bumpOnStage atomic.Int32 // bump pointer on first N stage calls
+	bumpPointer := func() {
+		raw, etag, err := fs.GetWithETag(ctx, pointerKey)
+		if err != nil {
+			t.Errorf("bumpPointer GetWithETag: %v", err)
+			return
+		}
+		// FSBackend derives ETags from content SHA-256, so append whitespace
+		// (still valid JSON) to ensure the pointer ETag actually changes.
+		updated := append(append([]byte(nil), raw...), ' ')
+		newETag, err := fs.PutIfMatch(ctx, pointerKey, updated, "application/json", etag)
+		if err != nil {
+			t.Errorf("bumpPointer PutIfMatch: %v", err)
+			return
+		}
+		if newETag == etag {
+			t.Errorf("bumpPointer did not change ETag (%s)", etag)
+		}
+	}
+
+	mgr, err := NewManager(Options{
+		Backend:    casB,
+		BasePrefix: "cas-test",
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "db1",
+				Prefix:   "db1",
+				LocalDir: dbDir,
+				StageDir: func(ctx context.Context) (string, func(), error) {
+					attempt := stageCalls.Add(1)
+					casB.recordEvent("stage-dir")
+					stageDir := t.TempDir()
+					if err := copyDirRecursive(dbDir, stageDir); err != nil {
+						return "", nil, err
+					}
+					if attempt <= bumpOnStage.Load() {
+						bumpPointer()
+					}
+					return stageDir, func() {
+						cleanupCalls.Add(1)
+						casB.recordEvent("cleanup")
+					}, nil
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Baseline run establishes pointer ETag E1.
+	sum0, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum0.TargetsOK != 1 {
+		t.Fatalf("baseline RunOnce: sum=%+v err=%v", sum0, err)
+	}
+
+	// Retry succeeds on 2nd attempt when pointer changes during 1st capture.
+	writeWaveAndCheckpoint(t, db, "cas-w2", 20)
+	eventsMu.Lock()
+	events = nil
+	eventsMu.Unlock()
+	casB.getETagN.Store(0)
+	stageCalls.Store(0)
+	cleanupCalls.Store(0)
+	bumpOnStage.Store(1)
+
+	sum1, err := mgr.RunOnce(ctx, "")
+	if err != nil {
+		t.Fatalf("retry RunOnce err: %v", err)
+	}
+	if sum1.TargetsOK != 1 || sum1.TargetsFailed != 0 {
+		t.Fatalf("expected retry to succeed on 2nd attempt, got %+v", sum1)
+	}
+	if stageCalls.Load() != 2 || cleanupCalls.Load() != 2 {
+		t.Fatalf("expected 2 attempts (stage=%d getETag=%d cleanup=%d)", stageCalls.Load(), casB.getETagN.Load(), cleanupCalls.Load())
+	}
+	// Each attempt issues one pre-capture GetWithETag before StageDir, plus
+	// PublishManifestConditional's internal GC-lease GetWithETag check.
+	if casB.getETagN.Load() != 4 {
+		t.Fatalf("expected 4 GetWithETag calls across 2 attempts, got %d", casB.getETagN.Load())
+	}
+	// Attempt 2 acquires the fenced publish lease via PutIfMatch and commits
+	// the new pointer manifest via a second PutIfMatch.
+	wantEvents := []string{
+		"get-etag", "stage-dir", "get-etag", "cleanup",
+		"get-etag", "stage-dir", "get-etag", "put-pointer-ok", "put-pointer-ok", "cleanup",
+	}
+	eventsMu.Lock()
+	gotEvents := append([]string(nil), events...)
+	eventsMu.Unlock()
+	if strings.Join(gotEvents, ",") != strings.Join(wantEvents, ",") {
+		t.Fatalf("event order mismatch:\n got: %v\nwant: %v", gotEvents, wantEvents)
+	}
+
+	// Bounded failure after max attempts (3) when pointer changes every time.
+	writeWaveAndCheckpoint(t, db, "cas-w3", 20)
+	eventsMu.Lock()
+	events = nil
+	eventsMu.Unlock()
+	casB.getETagN.Store(0)
+	stageCalls.Store(0)
+	cleanupCalls.Store(0)
+	bumpOnStage.Store(10)
+
+	sum2, err := mgr.RunOnce(ctx, "")
+	if err != nil {
+		t.Fatalf("bounded-fail RunOnce returned run error: %v", err)
+	}
+	if sum2.TargetsOK != 0 || sum2.TargetsFailed != 1 {
+		t.Fatalf("expected bounded failure after 3 attempts, got %+v", sum2)
+	}
+	if stageCalls.Load() != 3 || cleanupCalls.Load() != 3 {
+		t.Fatalf("expected exactly 3 attempts (stage=%d getETag=%d cleanup=%d)", stageCalls.Load(), casB.getETagN.Load(), cleanupCalls.Load())
+	}
+	if casB.getETagN.Load() != 6 {
+		t.Fatalf("expected 6 GetWithETag calls across 3 attempts, got %d", casB.getETagN.Load())
+	}
+	if !strings.Contains(strings.ToLower(sum2.Results[0].LastError), "precondition") && !strings.Contains(strings.ToLower(sum2.Results[0].LastError), "conflict") {
+		t.Fatalf("expected precondition/conflict error, got %q", sum2.Results[0].LastError)
+	}
+	wantFailEvents := []string{
+		"get-etag", "stage-dir", "get-etag", "cleanup",
+		"get-etag", "stage-dir", "get-etag", "cleanup",
+		"get-etag", "stage-dir", "get-etag", "cleanup",
+	}
+	eventsMu.Lock()
+	gotFailEvents := append([]string(nil), events...)
+	eventsMu.Unlock()
+	if strings.Join(gotFailEvents, ",") != strings.Join(wantFailEvents, ",") {
+		t.Fatalf("fail event order mismatch:\n got: %v\nwant: %v", gotFailEvents, wantFailEvents)
+	}
+}
