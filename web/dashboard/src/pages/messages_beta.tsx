@@ -366,11 +366,13 @@ function ThreadPanel({
   const [sending, setSending] = useState(false);
   const busy = useRef(false);
   const here = useRef(true);
+  const activeThreadIdRef = useRef(threadId);
   const replyInputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => () => { here.current = false; }, []);
 
   useEffect(() => {
+    activeThreadIdRef.current = threadId;
     setReplyBody('');
     setReplyPriority('normal');
     setReplyStatus({ text: '', tone: 'neutral' });
@@ -384,7 +386,9 @@ function ThreadPanel({
   const submitReply = async (ev?: FormEvent) => {
     ev?.preventDefault();
     if (!thread || busy.current) return;
-    const text = replyBody.trim();
+    const submittedThreadId = threadId;
+    const submittedBody = replyBody;
+    const text = submittedBody.trim();
     if (!text) {
       setReplyStatus({ text: 'Reply body is required.', tone: 'danger' });
       replyInputRef.current?.focus();
@@ -407,12 +411,16 @@ function ThreadPanel({
       if (thread.root.task_ref) payload.task_ref = thread.root.task_ref;
       const receipt = formatSendReceipt(await api.post('/api/messages', payload));
       if (!here.current) return;
-      setReplyBody('');
-      setReplyStatus({ text: receipt, tone: 'ok' });
+      if (activeThreadIdRef.current === submittedThreadId) {
+        setReplyBody((cur) => (cur === submittedBody ? '' : cur));
+        setReplyStatus({ text: receipt, tone: 'ok' });
+      }
       ui.emitToast(receipt, 'ok');
       await onReplySent();
     } catch (err) {
-      if (here.current) setReplyStatus({ text: (err as Error)?.message || 'Reply failed', tone: 'danger' });
+      if (here.current && activeThreadIdRef.current === submittedThreadId) {
+        setReplyStatus({ text: (err as Error)?.message || 'Reply failed', tone: 'danger' });
+      }
     } finally {
       busy.current = false;
       setSending(false);
@@ -668,34 +676,46 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     return null;
   }, [activeThreadId, threadsById, fetchedThreadMsgs]);
 
-  // Fetch thread detail if opened directly and absent from the feed window.
+  // Always fetch full thread history (replies + root message, which may lack thread_id)
+  // and merge with any partial fragment present in the current feed window.
   useEffect(() => {
     if (!activeThreadId) {
-      setThreadFetchError('');
-      return;
-    }
-    if (threadsById.has(activeThreadId)) {
       setThreadFetchError('');
       return;
     }
     let cancelled = false;
     setThreadFetchBusy(true);
     setThreadFetchError('');
-    api.get(`/api/messages?thread_id=${encodeURIComponent(activeThreadId)}&limit=100`)
-      .then((res) => {
+    const encoded = encodeURIComponent(activeThreadId);
+    Promise.allSettled([
+      api.get(`/api/messages?thread_id=${encoded}&include_expired=true&limit=100`),
+      api.get(`/api/messages?q=${encoded}&include_expired=true&limit=50`),
+    ])
+      .then(([byThread, byQuery]) => {
         if (cancelled || !here.current) return;
-        const list = Array.isArray(res?.messages) ? res.messages : [];
-        setFetchedThreadMsgs((prev) => ({ ...prev, [activeThreadId]: list }));
-      })
-      .catch((err) => {
-        if (cancelled || !here.current) return;
-        setThreadFetchError((err as Error)?.message || 'Unable to load thread');
+        const merged = new Map<string, BoardMessage>();
+        const add = (res: PromiseSettledResult<any>, exactOnly: boolean) => {
+          if (res.status !== 'fulfilled') return;
+          const list: BoardMessage[] = Array.isArray(res.value?.messages) ? res.value.messages : [];
+          for (const m of list) {
+            if (!m?.id) continue;
+            if (exactOnly && m.id !== activeThreadId && m.thread_id !== activeThreadId) continue;
+            merged.set(m.id, m);
+          }
+        };
+        add(byThread, false);
+        add(byQuery, true);
+        if (byThread.status === 'rejected' && byQuery.status === 'rejected') {
+          setThreadFetchError((byThread.reason as Error)?.message || 'Unable to load thread');
+          return;
+        }
+        setFetchedThreadMsgs((prev) => ({ ...prev, [activeThreadId]: [...merged.values()] }));
       })
       .finally(() => {
         if (!cancelled && here.current) setThreadFetchBusy(false);
       });
     return () => { cancelled = true; };
-  }, [activeThreadId, threadsById, api]);
+  }, [activeThreadId, api]);
 
   const savedThreads = useMemo(
     () => sortPinnedThreads(pinnedIds, threadsById, pinnedMeta),
