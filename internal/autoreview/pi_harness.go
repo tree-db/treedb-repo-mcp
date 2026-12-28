@@ -1554,6 +1554,76 @@ func isPureTreeDBClientParamValidationError(toolName, resText string) bool {
 	return treeDBParamRequiredRe.MatchString(low)
 }
 
+var (
+	quotedSegmentRe            = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
+	combinedDeltaSafetyLimit   = regexp.MustCompile(`combined delta \(\d+ bytes\) exceeds \d+ mib safety limit`)
+	eligibleOverlayDeltaBudget = regexp.MustCompile(`eligible overlay delta exceeds \d+ mib budget`)
+)
+
+func isDeterministicCommitPinnedLimitOrOutlineError(low string) bool {
+	if claimsMCPUnavailable(low) || gitRetryableHTTPRe.MatchString(low) {
+		return false
+	}
+	// Strip double-quoted identifiers/paths so filenames like
+	// "docs/exceeds safety limit.pdf" or "pkg/timeout_test.go" cannot trigger
+	// false positives or mask genuine deterministic rejections.
+	unquoted := quotedSegmentRe.ReplaceAllString(low, `""`)
+	for _, transient := range []string{
+		"retryable runner error",
+		"mcp tools unavailable",
+		"store is unavailable",
+		"store unavailable",
+		"store closed",
+		"database is closed",
+		"db is closed",
+		"repository directory is unavailable",
+		"repo not registered",
+		"not registered",
+		"invalidated by an in-progress",
+		"clean git working tree",
+		"base index changed concurrently",
+		"couldn't find remote ref refs/pull/",
+		"timed out",
+		"timeout",
+		"deadline exceeded",
+		"connection refused",
+		"econnrefused",
+		"connection reset",
+		"econnreset",
+		"epipe",
+		"broken pipe",
+		"ehostunreach",
+		"enetunreach",
+		"network is unreachable",
+		"etimedout",
+		"eai_again",
+		"fetch failed",
+		"http 500", "500 internal server error", "status 500",
+		"http 502", "502 bad gateway", "status 502",
+		"http 503", "503 service unavailable", "status 503",
+		"http 504", "504 gateway timeout", "status 504",
+		"http 429", "rate limit",
+		"unexpected eof", "stream eof", "socket hang up", "transport closed", "stream closed",
+	} {
+		if strings.Contains(unquoted, transient) {
+			return false
+		}
+	}
+	if combinedDeltaSafetyLimit.MatchString(unquoted) || eligibleOverlayDeltaBudget.MatchString(unquoted) {
+		return true
+	}
+	for _, needle := range []string{
+		"exceeds overlay limit",
+		"exceeds safety limit",
+		"document outline/page context is unavailable",
+	} {
+		if strings.Contains(unquoted, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func detectPiMCPFailure(text string) string {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
@@ -1567,7 +1637,7 @@ func detectPiMCPFailure(text string) string {
 		"clean git working tree",
 		"invalidated by an in-progress",
 	} {
-		if needle == "failed closed" && (isBadRequestedGitRefError(low) || isReviewContextParamFailedClosed(low)) {
+		if needle == "failed closed" && (isBadRequestedGitRefError(low) || isReviewContextParamFailedClosed(low) || isDeterministicCommitPinnedLimitOrOutlineError(low)) {
 			continue
 		}
 		if strings.Contains(low, needle) {
@@ -1665,7 +1735,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	anonTreeDBSuccessCount := 0
 	treeDBToolErrorCount := 0
 	treeDBClientParamValidationErrorCount := 0
+	treeDBDeterministicLimitErrorCount := 0
 	firstTreeDBError := ""
+	firstDeterministicLimitError := ""
 	pendingSyncInvalidations := make(map[string]string)
 	anonPendingDelta := 0
 	msgToolCallCount := 0
@@ -1895,6 +1967,11 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 					treeDBToolErrorCount++
 					if isPureTreeDBClientParamValidationError(toolName, resText) {
 						treeDBClientParamValidationErrorCount++
+					} else if isDeterministicCommitPinnedLimitOrOutlineError(strings.ToLower(resText)) {
+						treeDBDeterministicLimitErrorCount++
+						if firstDeterministicLimitError == "" {
+							firstDeterministicLimitError = strings.TrimSpace(resText)
+						}
 					}
 					if firstTreeDBError == "" {
 						errMsg := strings.TrimSpace(resText)
@@ -1983,7 +2060,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 		}
 		return tel, true, fmt.Errorf("%w: %s", ErrRetryableRunner, truncateErrSnippet(msg, 300))
 	}
-	if tel.TreeDBToolSuccessCount == 0 && treeDBToolErrorCount > 0 && treeDBClientParamValidationErrorCount < treeDBToolErrorCount {
+	if tel.TreeDBToolSuccessCount == 0 && treeDBToolErrorCount > 0 && (treeDBClientParamValidationErrorCount+treeDBDeterministicLimitErrorCount) < treeDBToolErrorCount {
 		tel.MCPFailure = true
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: %d treedb MCP tool call(s) failed with 0 successful calls", ErrRetryableRunner, treeDBToolErrorCount)
@@ -1999,6 +2076,14 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 		tel.LastAssistantTextStopReason != "stop" &&
 		tel.LastAssistantTextStopReason != "end_turn" {
 		return tel, true, fmt.Errorf("%w: retained assistant output came from non-terminal turn %q", ErrRetryableRunner, tel.LastAssistantTextStopReason)
+	}
+	if tel.TreeDBToolSuccessCount == 0 && treeDBDeterministicLimitErrorCount > 0 && (treeDBClientParamValidationErrorCount+treeDBDeterministicLimitErrorCount) == treeDBToolErrorCount {
+		tel.ConfirmedFailure = true
+		errMsg := firstDeterministicLimitError
+		if errMsg == "" {
+			errMsg = firstTreeDBError
+		}
+		return tel, true, fmt.Errorf("treedb MCP tool call(s) hit deterministic limit/outline error (%d/%d): %s", treeDBDeterministicLimitErrorCount, treeDBToolErrorCount, truncateErrSnippet(errMsg, 300))
 	}
 	if treeDBToolErrorCount > 0 && treeDBClientParamValidationErrorCount == treeDBToolErrorCount {
 		tel.AllTreeDBErrorsClientValidation = true
@@ -2457,6 +2542,9 @@ func isRetryableInfraErrorText(msg string) bool {
 	if strings.Contains(low, "fork/exec ") && strings.Contains(low, "no such file or directory") {
 		return true
 	}
+	if isDeterministicCommitPinnedLimitOrOutlineError(low) {
+		return false
+	}
 	for _, needle := range []string{
 		"couldn't find remote ref refs/pull/",
 		"retryable runner error",
@@ -2500,7 +2588,7 @@ func isRetryableInfraErrorText(msg string) bool {
 		"transport closed",
 		"stream closed",
 	} {
-		if needle == "failed closed" && (isBadRequestedGitRefError(low) || isReviewContextParamFailedClosed(low)) {
+		if needle == "failed closed" && (isBadRequestedGitRefError(low) || isReviewContextParamFailedClosed(low) || isDeterministicCommitPinnedLimitOrOutlineError(low)) {
 			continue
 		}
 		if strings.Contains(low, needle) {
