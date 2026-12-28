@@ -342,6 +342,18 @@ func TestW25FindTokenizedPhraseSpanBudgetParity(t *testing.T) {
 			phrase: "a a b",
 			slop:   3,
 		},
+		{
+			name:   "codex_remaining_slop_window_after_retained_token",
+			text:   strings.Repeat("a a "+strings.Repeat("x ", 20), 170) + "a\nb",
+			phrase: "a b",
+			slop:   10,
+		},
+		{
+			name:   "codex_remaining_slop_window_exhausts_budget",
+			text:   strings.Repeat("a a "+strings.Repeat("x ", 20), 172) + "a\nb",
+			phrase: "a b",
+			slop:   10,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
