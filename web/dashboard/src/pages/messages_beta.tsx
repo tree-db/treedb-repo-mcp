@@ -386,6 +386,7 @@ function ThreadPanel({
 
   const defaultReplyTo = thread ? replyRecipientFor(thread) : '';
   const replyTo = replyToOverride !== null ? replyToOverride : defaultReplyTo;
+  const hasRoot = Boolean(thread && thread.all.some((m) => threadKeyOf(m.id) === threadKeyOf(threadId)));
 
   const submitReply = async (ev?: FormEvent) => {
     ev?.preventDefault();
@@ -408,11 +409,13 @@ function ThreadPanel({
         to_agent_id: target,
         priority: replyPriority,
         body: text,
-        subject: replySubject(thread.root),
-        thread_id: thread.id,
+        thread_id: hasRoot ? thread.id : threadId,
       };
-      if (thread.root.repo) payload.repo = thread.root.repo;
-      if (thread.root.task_ref) payload.task_ref = thread.root.task_ref;
+      if (hasRoot) {
+        payload.subject = replySubject(thread.root);
+        if (thread.root.repo) payload.repo = thread.root.repo;
+        if (thread.root.task_ref) payload.task_ref = thread.root.task_ref;
+      }
       const receipt = formatSendReceipt(await api.post('/api/messages', payload));
       if (!here.current) return;
       if (activeThreadIdRef.current === submittedThreadId) {
@@ -491,7 +494,7 @@ function ThreadPanel({
             Showing the 200 most recent messages returned by <code>/api/messages</code>; older replies may be omitted.
           </div>
         )}
-        {thread && thread.all.length > 0 && !thread.all.some((m) => threadKeyOf(m.id) === threadKeyOf(threadId)) && (
+        {thread && thread.all.length > 0 && !hasRoot && (
           <div className="msgb-notice" role="status">
             Root message not included in the current <code>/api/messages</code> response; showing matching replies.
           </div>
@@ -568,7 +571,13 @@ function ThreadPanel({
             rows={2}
             placeholder="Reply to thread… (Ctrl/Cmd+Enter to send)"
             value={replyBody}
-            onChange={(ev) => setReplyBody(ev.target.value)}
+            onChange={(ev) => {
+              const next = ev.target.value;
+              if (!replyBody && next && replyToOverride === null && defaultReplyTo) {
+                setReplyToOverride(defaultReplyTo);
+              }
+              setReplyBody(next);
+            }}
             onKeyDown={onKeyDown}
           />
           <div className="msgb-composer-foot">
@@ -599,8 +608,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [initialPins] = useState(() => loadPinnedEntries());
   const [pinnedIds, setPinnedIds] = useState<string[]>(initialPins.ids);
   const [pinnedMeta, setPinnedMeta] = useState<Record<string, PinnedThreadMeta>>(initialPins.meta);
-  const [fetchedThreadMsgs, setFetchedThreadMsgs] = useState<Record<string, BoardMessage[]>>({});
-  const [threadTruncatedById, setThreadTruncatedById] = useState<Record<string, boolean>>({});
+  const [fetchedThreadMsgs, setFetchedThreadMsgs] = useState<Map<string, BoardMessage[]>>(() => new Map());
+  const [threadTruncatedById, setThreadTruncatedById] = useState<Map<string, boolean>>(() => new Map());
   const [threadFetchRev, setThreadFetchRev] = useState(0);
   const [threadFetchBusy, setThreadFetchBusy] = useState(false);
   const [threadFetchError, setThreadFetchError] = useState('');
@@ -655,25 +664,62 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     return map;
   }, [allThreads]);
 
-  // Keep saved-thread metadata fresh (and persisted) whenever pinned threads appear in feed.
+  // Merge live feed threads with any cached thread-history responses (keyed safely by Map).
+  const mergedThreadsById = useMemo(() => {
+    const map = new Map<string, BoardThread>(threadsById);
+    for (const [key, extra] of fetchedThreadMsgs.entries()) {
+      const fromFeed = threadsById.get(key);
+      if (fromFeed && extra.length) {
+        const merged = new Map<string, BoardMessage>();
+        const put = (m: BoardMessage) => {
+          const cur = merged.get(m.id);
+          if (!cur) {
+            merged.set(m.id, m);
+            return;
+          }
+          const ackCount = Math.max(cur.ack_count ?? 0, m.ack_count ?? 0);
+          merged.set(m.id, { ...cur, ...m, ack_count: ackCount });
+        };
+        for (const m of extra) put(m);
+        for (const m of fromFeed.all) put(m);
+        const combined = groupThreads([...merged.values()]).find((t) => threadKeyOf(t.id) === key);
+        if (combined) map.set(key, combined);
+      } else if (!fromFeed && extra.length) {
+        const fetched = groupThreads(extra).find((t) => threadKeyOf(t.id) === key);
+        if (fetched) map.set(key, fetched);
+      }
+    }
+    return map;
+  }, [threadsById, fetchedThreadMsgs]);
+
+  // Keep saved-thread metadata fresh (and persisted) using merged feed + fetched history,
+  // never overwriting richer metadata with a partial feed snapshot.
   useEffect(() => {
     setPinnedMeta((prev) => {
       let changed = false;
       const next = { ...prev };
       for (const id of pinnedIds) {
-        const live = threadsById.get(threadKeyOf(id));
+        const live = mergedThreadsById.get(threadKeyOf(id));
         if (!live) continue;
         const meta = pinnedMetaOf(live);
-        const old = prev[id];
-        if (!old || old.lastAt !== meta.lastAt || old.replyCount !== meta.replyCount || old.subject !== meta.subject) {
-          next[id] = meta;
+        const old = Object.prototype.hasOwnProperty.call(prev, id) ? prev[id] : undefined;
+        const mergedMeta = old
+          ? {
+              ...meta,
+              replyCount: Math.max(old.replyCount, meta.replyCount),
+              lastAt: Math.max(old.lastAt, meta.lastAt),
+              subject: meta.subject || old.subject,
+            }
+          : meta;
+        if (!old || old.lastAt !== mergedMeta.lastAt || old.replyCount !== mergedMeta.replyCount || old.subject !== mergedMeta.subject) {
+          next[id] = mergedMeta;
           changed = true;
         }
       }
       if (changed) savePinnedEntries(pinnedIds, next);
       return changed ? next : prev;
     });
-  }, [pinnedIds, threadsById]);
+  }, [pinnedIds, mergedThreadsById]);
 
   const globalQuery = (state.search || '').trim();
   const quickQuery = inlineQuery.trim();
@@ -700,33 +746,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     else if (error) ui.setSearchSummary(0, null);
   });
 
-  // Resolve active thread case-insensitively (prefer live feed merged with on-demand thread history).
+  // Resolve active thread case-insensitively from merged feed + fetched history.
   const activeThreadKey = threadKeyOf(activeThreadId);
   const activeThread = useMemo<BoardThread | null>(() => {
     if (!activeThreadKey) return null;
-    const fromFeed = threadsById.get(activeThreadKey);
-    const extra = fetchedThreadMsgs[activeThreadKey];
-    if (fromFeed && extra) {
-      const merged = new Map<string, BoardMessage>();
-      const put = (m: BoardMessage) => {
-        const cur = merged.get(m.id);
-        if (!cur) {
-          merged.set(m.id, m);
-          return;
-        }
-        const ackCount = Math.max(cur.ack_count ?? 0, m.ack_count ?? 0);
-        merged.set(m.id, { ...cur, ...m, ack_count: ackCount });
-      };
-      for (const m of extra) put(m);
-      for (const m of fromFeed.all) put(m);
-      return groupThreads([...merged.values()]).find((t) => threadKeyOf(t.id) === activeThreadKey) || fromFeed;
-    }
-    if (fromFeed) return fromFeed;
-    if (extra && extra.length) {
-      return groupThreads(extra).find((t) => threadKeyOf(t.id) === activeThreadKey) || null;
-    }
-    return null;
-  }, [activeThreadKey, threadsById, fetchedThreadMsgs]);
+    return mergedThreadsById.get(activeThreadKey) || null;
+  }, [activeThreadKey, mergedThreadsById]);
 
   // Always fetch thread replies via /api/messages?thread_id=... (clamped to 200 by Service.ListMessages)
   // and merge with any root/fragment present in the current feed window.
@@ -744,8 +769,16 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         if (cancelled || !here.current) return;
         const list: BoardMessage[] = Array.isArray(res?.messages) ? res.messages : [];
         const clean = list.filter((m) => m && m.id);
-        setThreadTruncatedById((prev) => ({ ...prev, [activeThreadKey]: clean.length >= 200 }));
-        setFetchedThreadMsgs((prev) => ({ ...prev, [activeThreadKey]: clean }));
+        setThreadTruncatedById((prev) => {
+          const next = new Map(prev);
+          next.set(activeThreadKey, clean.length >= 200);
+          return next;
+        });
+        setFetchedThreadMsgs((prev) => {
+          const next = new Map(prev);
+          next.set(activeThreadKey, clean);
+          return next;
+        });
       })
       .catch((err) => {
         if (cancelled || !here.current) return;
@@ -758,8 +791,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   }, [activeThreadId, activeThreadKey, api, threadFetchRev]);
 
   const savedThreads = useMemo(
-    () => sortPinnedThreads(pinnedIds, threadsById, pinnedMeta),
-    [pinnedIds, threadsById, pinnedMeta],
+    () => sortPinnedThreads(pinnedIds, mergedThreadsById, pinnedMeta),
+    [pinnedIds, mergedThreadsById, pinnedMeta],
   );
 
   const togglePin = (threadId: string, meta?: PinnedThreadMeta) => {
@@ -1249,7 +1282,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             threadId={activeThreadId}
             loading={threadFetchBusy}
             error={threadFetchError}
-            truncated={Boolean(threadTruncatedById[activeThreadKey])}
+            truncated={Boolean(threadTruncatedById.get(activeThreadKey))}
             pinned={pinnedIds.some((id) => threadKeyOf(id) === activeThreadKey)}
             agentMap={agentMap}
             agents={agents}

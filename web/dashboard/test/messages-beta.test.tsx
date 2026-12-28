@@ -349,3 +349,26 @@ test('copy ID action writes message ID to clipboard and emits toast', async () =
   expect(writeText).toHaveBeenCalledWith('msg-copy-1');
   expect(ui.emitToast).toHaveBeenCalledWith('Copied msg-copy-1', 'ok');
 });
+
+test('handles inherited Object property thread IDs and keeps reply recipient stable during fetch', async () => {
+  let resolveHistory!: (val: unknown) => void;
+  api.get.mockImplementationOnce(() => new Promise((res) => { resolveHistory = res; }));
+  await show(answer([
+    message('constructor', { from_agent_id: 'agent-a', to_agent_id: 'owner', subject: 'Reserved key', created_at: NOW - 40 }),
+  ]), {});
+
+  $('[data-open-thread="constructor"]').click();
+  await tick();
+  expect($('#msgBetaThread')).toBeTruthy();
+  expect($<HTMLInputElement>('#msgBetaReplyTo').value).toBe('agent-a');
+
+  // Begin drafting before deferred history arrives with a newer reply from agent-b.
+  await setVal('msgBetaReplyBody', 'Drafting to agent-a');
+  resolveHistory({
+    messages: [
+      message('rep-b', { thread_id: 'constructor', from_agent_id: 'agent-b', to_agent_id: 'owner', created_at: NOW - 5 }),
+    ],
+  });
+  await tick();
+  expect($<HTMLInputElement>('#msgBetaReplyTo').value).toBe('agent-a');
+});
