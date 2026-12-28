@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 
@@ -70,8 +71,8 @@ func (h *Handler) handleS3Backup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "manual S3 backup requires allow_repo_admin = true in repos.toml"})
 		return
 	}
-	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-	if !strings.HasPrefix(ct, "application/json") {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
 		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type must be application/json"})
 		return
 	}
@@ -91,20 +92,22 @@ func (h *Handler) handleS3Backup(w http.ResponseWriter, r *http.Request) {
 		scratch []byte
 	)
 	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) > 0 {
-		if err := jsoncodec.DecodeObjectStrict(trimmed, func(key, val []byte, dt jsonparser.ValueType) error {
-			var dErr error
-			switch string(key) {
-			case "target":
-				target, dErr = jsoncodec.String(val, dt, &scratch)
-			default:
-				return errors.New("unknown field " + string(key))
-			}
-			return dErr
-		}); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload: " + err.Error()})
-			return
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request body must be a JSON object"})
+		return
+	}
+	if err := jsoncodec.DecodeObjectStrict(trimmed, func(key, val []byte, dt jsonparser.ValueType) error {
+		var dErr error
+		switch string(key) {
+		case "target":
+			target, dErr = jsoncodec.String(val, dt, &scratch)
+		default:
+			return errors.New("unknown field " + string(key))
 		}
+		return dErr
+	}); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload: " + err.Error()})
+		return
 	}
 
 	summary, status, err := h.md.TriggerS3Backup(r.Context(), strings.TrimSpace(target))

@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tree-db/compress/zstd"
+
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/s3backup"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
@@ -219,14 +221,28 @@ func tarEntries(data []byte) ([]string, bool) {
 	if len(data) == 0 {
 		return nil, false
 	}
-	var r io.Reader = bytes.NewReader(data)
-	if len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b {
+	var (
+		r      io.Reader = bytes.NewReader(data)
+		closer func()
+	)
+	switch {
+	case len(data) >= 4 && data[0] == 0x28 && data[1] == 0xb5 && data[2] == 0x2f && data[3] == 0xfd:
+		zr, err := zstd.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return nil, false
+		}
+		closer = zr.Close
+		r = zr
+	case len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b:
 		gz, err := gzip.NewReader(bytes.NewReader(data))
 		if err != nil {
 			return nil, false
 		}
-		defer gz.Close()
+		closer = func() { _ = gz.Close() }
 		r = gz
+	}
+	if closer != nil {
+		defer closer()
 	}
 	tr := tar.NewReader(r)
 	var names []string
@@ -344,6 +360,43 @@ func TestMultiDaemonS3_FailClosedOnInvalidConfigOrMissingCreds(t *testing.T) {
 		_ = md.Close()
 		t.Fatal("expected error for missing objstore credential env vars")
 	}
+
+	// Non-loopback HTTP endpoint rejected before passing credentials.
+	t.Setenv("TREEDB_TEST_HTTP_AK_1050", "AKIA_HTTP_TEST")
+	t.Setenv("TREEDB_TEST_HTTP_SK_1050", "SECRET_HTTP_TEST")
+	cfg.Config.DataDir = filepath.Join(tmp, "data3")
+	regHTTP := config.RegistryConfig{
+		ObjStore: &config.ObjStoreConfig{
+			Enabled:            true,
+			Provider:           "minio",
+			Bucket:             "test-bucket",
+			EndpointURL:        "http://example.com:9000",
+			AccessKeyIDEnv:     "TREEDB_TEST_HTTP_AK_1050",
+			SecretAccessKeyEnv: "TREEDB_TEST_HTTP_SK_1050",
+		},
+	}
+	if md, err := NewMultiWithRegistry("", regHTTP, []config.NamedRepoConfig{cfg}, "", "", Options{}); err == nil {
+		_ = md.Close()
+		t.Fatal("expected error for non-loopback http:// endpoint")
+	} else if !strings.Contains(err.Error(), "https://") {
+		t.Fatalf("expected https:// error for non-loopback http endpoint, got: %v", err)
+	}
+
+	for _, okEP := range []string{"http://127.0.0.1:9000", "http://localhost:9000", "http://[::1]:9000", "https://example.com:9000", ""} {
+		if err := validateObjStoreEndpointScheme(okEP); err != nil {
+			t.Fatalf("validateObjStoreEndpointScheme(%q) unexpected error: %v", okEP, err)
+		}
+	}
+	if err := validateObjStoreEndpointScheme("http://192.168.1.50:9000"); err == nil {
+		t.Fatal("expected error for non-loopback IPv4 http:// endpoint")
+	}
+	c := newS3HTTPClient()
+	if c == nil || c.Timeout <= 0 {
+		t.Fatalf("expected bounded HTTP client timeout, got %+v", c)
+	}
+	if tr, ok := c.Transport.(*http.Transport); !ok || tr.ResponseHeaderTimeout <= 0 || tr.TLSHandshakeTimeout <= 0 {
+		t.Fatalf("expected bounded transport timeouts, got %#v", c.Transport)
+	}
 }
 
 func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
@@ -456,7 +509,7 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 		_ = md.Close()
 		t.Fatal("expected uploaded S3 objects, got 0")
 	}
-	var sawControl, sawTraces, sawRepo bool
+	var sawControl, sawTraces, sawRepo, sawRepoMeta, sawRepoIndex bool
 	wantRepoPrefix := keyPrefix + "/repos/" + sanitizeS3Prefix("tree-db/demo") + "/"
 	for k, data := range objs {
 		if strings.HasPrefix(k, keyPrefix+"/control-db/") {
@@ -472,7 +525,25 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 			_ = md.Close()
 			t.Fatalf("unexpected parent sibling file uploaded to S3 key %q", k)
 		}
-		if entries, ok := tarEntries(data); ok {
+		if strings.HasSuffix(k, "/meta.tar.zst") {
+			entries, ok := tarEntries(data)
+			if !ok {
+				_ = md.Close()
+				t.Fatalf("failed to decode zstd tar archive %q", k)
+			}
+			for _, name := range entries {
+				if strings.Contains(name, "gh-cache") || strings.Contains(name, "should-not-upload") {
+					_ = md.Close()
+					t.Fatalf("archive %q unexpectedly contains parent sibling entry %q", k, name)
+				}
+				if strings.HasPrefix(k, wantRepoPrefix) && (name == "index.db" || name == "./index.db") {
+					sawRepoIndex = true
+				}
+			}
+			if strings.HasPrefix(k, wantRepoPrefix) {
+				sawRepoMeta = true
+			}
+		} else if entries, ok := tarEntries(data); ok {
 			for _, name := range entries {
 				if strings.Contains(name, "gh-cache") || strings.Contains(name, "should-not-upload") {
 					_ = md.Close()
@@ -488,6 +559,16 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 	if !sawControl || !sawTraces || !sawRepo {
 		_ = md.Close()
 		t.Fatalf("missing expected remote target prefixes: control=%t traces=%t repo=%t", sawControl, sawTraces, sawRepo)
+	}
+	if !sawRepoMeta || !sawRepoIndex {
+		_ = md.Close()
+		t.Fatalf("expected repo meta.tar.zst with index.db entry: sawRepoMeta=%t sawRepoIndex=%t", sawRepoMeta, sawRepoIndex)
+	}
+
+	// Unmatched non-empty target returns 404 ErrTargetNotFound.
+	if _, nfStatus, nfErr := md.TriggerS3Backup(context.Background(), "repo:does-not-exist"); nfStatus != http.StatusNotFound || !errors.Is(nfErr, s3backup.ErrTargetNotFound) {
+		_ = md.Close()
+		t.Fatalf("TriggerS3Backup unknown target = (status=%d, err=%v), want (404, ErrTargetNotFound)", nfStatus, nfErr)
 	}
 
 	// Verify S3Status and MultiStatusReport.ObjStore counters and zero secret leakage.
@@ -600,13 +681,20 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 	md.s3Mgr = origMgr
 	md.s3Mu.Unlock()
 
-	// Save refs to verify Checkpoint fails closed after Close().
+	// Save refs to verify Close stops s3Mgr against retained pointers and
+	// Checkpoint fails closed after Close().
 	cs := md.ControlStore()
 	ts := md.TraceStore()
 	stRef := mr.ActiveStore()
+	retainedMgr := md.s3MgrRef()
 
 	if err := md.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+	if retainedMgr != nil {
+		if _, err := retainedMgr.RunOnce(context.Background(), ""); !errors.Is(err, s3backup.ErrManagerStopped) {
+			t.Fatalf("expected ErrManagerStopped on retained manager after Close, got %v", err)
+		}
 	}
 
 	if err := cs.Checkpoint(); err == nil {

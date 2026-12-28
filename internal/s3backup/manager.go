@@ -30,12 +30,25 @@ const (
 // executing so HTTP handlers can respond with 409 Conflict without blocking.
 var ErrRunInProgress = errors.New("s3backup: backup run already in progress")
 
+// ErrManagerStopped is returned by RunOnce when Stop has been called on the
+// manager so shutdown can never race with newly admitted backup cycles.
+var ErrManagerStopped = errors.New("s3backup: manager stopped")
+
+// ErrTargetNotFound is returned by RunOnce when a non-empty target filter
+// matches no target in the validated inventory.
+var ErrTargetNotFound = errors.New("s3backup: target not found")
+
 // Target describes a single local TreeDB database directory to back up.
 type Target struct {
 	Name       string
 	Prefix     string
 	LocalDir   string // exact TreeDB physical DBDir (e.g. <data_dir>/treedb or <dir>/db), NOT parent dir
 	Checkpoint func(ctx context.Context) error
+	// StageDir, when non-nil, checkpoints and captures an isolated consistent
+	// physical snapshot directory for upload (releasing any store lock before
+	// returning) so S3 uploads never read a mutating live DB directory. When
+	// set, StageDir supersedes Checkpoint.
+	StageDir func(ctx context.Context) (dir string, cleanup func(), err error)
 }
 
 // Options configures a Manager.
@@ -159,6 +172,7 @@ type Manager struct {
 
 	lifeMu          sync.Mutex
 	started         bool
+	stopped         bool
 	loopGen         uint64
 	cancel          context.CancelFunc
 	loopDone        chan struct{}
@@ -221,6 +235,7 @@ func (m *Manager) Start(ctx context.Context) {
 	done := make(chan struct{})
 	m.loopGen++
 	gen := m.loopGen
+	m.stopped = false
 	m.started = true
 	m.cancel = cancel
 	m.loopDone = done
@@ -243,6 +258,7 @@ func (m *Manager) Stop() {
 	m.lifeMu.Lock()
 	cancel := m.cancel
 	loopDone := m.loopDone
+	m.stopped = true
 	m.started = false
 	m.cancel = nil
 	m.loopDone = nil
@@ -318,14 +334,17 @@ func (m *Manager) RunOnce(ctx context.Context, onlyTarget string) (summary RunSu
 	if err := ctx.Err(); err != nil {
 		return RunSummary{}, err
 	}
+	m.lifeMu.Lock()
+	if m.stopped {
+		m.lifeMu.Unlock()
+		return RunSummary{}, ErrManagerStopped
+	}
 	if !m.runMu.TryLock() {
+		m.lifeMu.Unlock()
 		return RunSummary{}, ErrRunInProgress
 	}
-	defer m.runMu.Unlock()
-
 	runCtx, runCancel := context.WithCancel(ctx)
 	runDone := make(chan struct{})
-	m.lifeMu.Lock()
 	m.activeRunCancel = runCancel
 	m.activeRunDone = runDone
 	m.lifeMu.Unlock()
@@ -334,6 +353,7 @@ func (m *Manager) RunOnce(ctx context.Context, onlyTarget string) (summary RunSu
 		m.lifeMu.Lock()
 		m.activeRunCancel = nil
 		m.activeRunDone = nil
+		m.runMu.Unlock()
 		close(runDone)
 		m.lifeMu.Unlock()
 	}()
@@ -363,6 +383,9 @@ func (m *Manager) RunOnce(ctx context.Context, onlyTarget string) (summary RunSu
 	}
 
 	targets := m.selectTargets(allTargets, onlyTarget)
+	if filter := strings.TrimSpace(onlyTarget); filter != "" && len(targets) == 0 {
+		return summary, fmt.Errorf("%w: %q", ErrTargetNotFound, filter)
+	}
 	summary.Results = make([]TargetStatus, 0, len(targets))
 
 	for _, target := range targets {
@@ -579,9 +602,23 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 	}
 	m.mu.Unlock()
 
-	// Checkpoint runs strictly BEFORE PublishIncrementalSnapshot so no store
-	// write lock is ever held across S3 uploads.
-	if target.Checkpoint != nil {
+	// Capture a consistent snapshot directory (or checkpoint-only when StageDir
+	// is unset) strictly BEFORE upload so no store write lock is ever held
+	// across S3 network calls and uploads never read a mutating live DB dir.
+	sourceDir := target.LocalDir
+	if target.StageDir != nil {
+		stagedDir, cleanup, stageErr := target.StageDir(ctx)
+		if stageErr != nil {
+			return fail(fmt.Errorf("stage snapshot: %w", stageErr))
+		}
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if strings.TrimSpace(stagedDir) == "" {
+			return fail(errors.New("stage snapshot: returned empty directory"))
+		}
+		sourceDir = stagedDir
+	} else if target.Checkpoint != nil {
 		if err := target.Checkpoint(ctx); err != nil {
 			return fail(fmt.Errorf("checkpoint: %w", err))
 		}
@@ -595,7 +632,7 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 	pubOpts := objstore.PublishOptions{
 		VerifyPriorObjects: m.opts.VerifyPriorObjects,
 	}
-	manifest, err := m.publishSnapshot(ctx, target.LocalDir, fullPrefix, prevManifest, pubOpts)
+	manifest, err := m.publishSnapshot(ctx, sourceDir, fullPrefix, prevManifest, pubOpts)
 	if err != nil {
 		if errors.Is(err, objstore.ErrNotFound) {
 			m.mu.Lock()

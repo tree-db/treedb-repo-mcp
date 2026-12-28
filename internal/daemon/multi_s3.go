@@ -6,8 +6,20 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
 	"strings"
+	"syscall"
+	"time"
+
+	backenddb "treedb.dev/engine/db"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/s3backup"
@@ -16,6 +28,8 @@ import (
 
 // ErrS3BackupDisabled indicates [objstore] backups are disabled or not initialized.
 var ErrS3BackupDisabled = errors.New("objstore backup is disabled")
+
+const maxLiveSnapshotStageAttempts = 5
 
 // S3ConfigSummary exposes non-secret [objstore] configuration metadata for HTTP status APIs.
 // Raw credentials and secret environment variable values are never included.
@@ -28,12 +42,58 @@ type S3ConfigSummary struct {
 	Prefix     string `json:"prefix,omitempty"`
 }
 
+func validateObjStoreEndpointScheme(rawEndpoint string) error {
+	endpoint := strings.TrimSpace(rawEndpoint)
+	if endpoint == "" {
+		return nil
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("objstore.endpoint_url: invalid URL %q: %w", rawEndpoint, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		host := strings.TrimSpace(u.Hostname())
+		if strings.EqualFold(host, "localhost") {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+		return fmt.Errorf("objstore.endpoint_url: non-loopback http:// endpoint %q is not allowed; use https://", rawEndpoint)
+	default:
+		return fmt.Errorf("objstore.endpoint_url: unsupported scheme %q (want https://)", u.Scheme)
+	}
+}
+
+func newS3HTTPClient() *http.Client {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.TLSHandshakeTimeout = 15 * time.Second
+	transport.ResponseHeaderTimeout = 60 * time.Second
+	transport.IdleConnTimeout = 90 * time.Second
+	return &http.Client{
+		Timeout:   10 * time.Minute,
+		Transport: transport,
+	}
+}
+
 func (m *MultiDaemon) initS3Backup(cfg *config.ObjStoreConfig) error {
 	if m == nil || cfg == nil || !cfg.Enabled {
 		return nil
 	}
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("multi-daemon: objstore config: %w", err)
+	}
+	endpointURL := cfg.EffectiveEndpointURL()
+	if err := validateObjStoreEndpointScheme(endpointURL); err != nil {
+		return fmt.Errorf("multi-daemon: %w", err)
 	}
 	accessKeyID, secretAccessKey, sessionToken, err := cfg.ResolveCredentials()
 	if err != nil {
@@ -57,13 +117,14 @@ func (m *MultiDaemon) initS3Backup(cfg *config.ObjStoreConfig) error {
 		Provider:        provider,
 		Bucket:          bucket,
 		Region:          region,
-		EndpointURL:     cfg.EffectiveEndpointURL(),
+		EndpointURL:     endpointURL,
 		AccountID:       strings.TrimSpace(cfg.AccountID),
 		AccessKeyID:     accessKeyID,
 		SecretAccessKey: secretAccessKey,
 		SessionToken:    sessionToken,
 		UsePathStyle:    cfg.UsePathStyle,
 		Prefix:          prefix,
+		HTTPClient:      newS3HTTPClient(),
 	})
 	if err != nil {
 		return fmt.Errorf("multi-daemon: objstore backend: %w", err)
@@ -140,10 +201,12 @@ func (m *MultiDaemon) s3Targets() []s3backup.Target {
 		cs := m.control
 		if dbDir := cs.DBDir(); dbDir != "" {
 			targets = append(targets, s3backup.Target{
-				Name:       "control-db",
-				Prefix:     "control-db",
-				LocalDir:   dbDir,
-				Checkpoint: func(context.Context) error { return cs.Checkpoint() },
+				Name:     "control-db",
+				Prefix:   "control-db",
+				LocalDir: dbDir,
+				StageDir: func(ctx context.Context) (string, func(), error) {
+					return stageSnapshotDir(ctx, dbDir, func(context.Context) error { return cs.Checkpoint() })
+				},
 			})
 		}
 	}
@@ -151,10 +214,12 @@ func (m *MultiDaemon) s3Targets() []s3backup.Target {
 		ts := m.traces
 		if dbDir := ts.DBDir(); dbDir != "" {
 			targets = append(targets, s3backup.Target{
-				Name:       "traces-db",
-				Prefix:     "traces-db",
-				LocalDir:   dbDir,
-				Checkpoint: ts.Checkpoint,
+				Name:     "traces-db",
+				Prefix:   "traces-db",
+				LocalDir: dbDir,
+				StageDir: func(ctx context.Context) (string, func(), error) {
+					return stageSnapshotDir(ctx, dbDir, ts.Checkpoint)
+				},
 			})
 		}
 	}
@@ -173,14 +238,324 @@ func (m *MultiDaemon) s3Targets() []s3backup.Target {
 			}
 			storeRef := st
 			targets = append(targets, s3backup.Target{
-				Name:       "repo:" + mr.Name,
-				Prefix:     "repos/" + sanitizeS3Prefix(mr.Name),
-				LocalDir:   dbDir,
-				Checkpoint: func(context.Context) error { return storeRef.Checkpoint() },
+				Name:     "repo:" + mr.Name,
+				Prefix:   "repos/" + sanitizeS3Prefix(mr.Name),
+				LocalDir: dbDir,
+				StageDir: func(ctx context.Context) (string, func(), error) {
+					return stageSnapshotDir(ctx, dbDir, func(context.Context) error { return storeRef.Checkpoint() })
+				},
 			})
 		}
 	}
 	return targets
+}
+
+// stageSnapshotDir checkpoints the store and materializes an isolated physical
+// snapshot directory (copying mutable metadata files and hardlinking immutable
+// .log/.tca segments with copy fallback on EXDEV/EMLINK) so S3 uploads never
+// read a mutating live DB directory. Any PrepareSnapshot lock is released
+// before returning so no store lock is ever held across S3 network I/O.
+func stageSnapshotDir(ctx context.Context, dbDir string, checkpointFn func(context.Context) error) (string, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	if checkpointFn != nil {
+		if err := checkpointFn(ctx); err != nil {
+			return "", nil, fmt.Errorf("checkpoint: %w", err)
+		}
+	}
+
+	stageDir, err := os.MkdirTemp("", "treedb-s3-snap-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("create snapshot stage dir: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(stageDir) }
+
+	// Fast/verified path when the source LOCK can be acquired shared (closed or
+	// externally read-only stores).
+	_, prepErr := backenddb.PrepareSnapshot(ctx, dbDir, backenddb.SnapshotPolicy{
+		VerifyOnly:     true,
+		ReadOnlySource: true,
+		Stage: func(stageCtx context.Context, _ backenddb.SnapshotPreparation) error {
+			return populateSnapshotStageOnce(stageCtx, dbDir, stageDir)
+		},
+	})
+	if prepErr == nil {
+		return stageDir, cleanup, nil
+	}
+	if !strings.Contains(prepErr.Error(), "lock already held") {
+		cleanup()
+		return "", nil, prepErr
+	}
+
+	// Live RW stores opened by this process hold LOCK_EX via flock, so retry
+	// metadata-verified staging until all metadata files (including index.db)
+	// match before and after hardlinking immutable segments/assets.
+	var lastErr error
+	for attempt := 0; attempt < maxLiveSnapshotStageAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			cleanup()
+			return "", nil, err
+		}
+		if attempt > 0 {
+			if err := clearDirContents(stageDir); err != nil {
+				cleanup()
+				return "", nil, err
+			}
+		}
+		if err := populateSnapshotStageOnce(ctx, dbDir, stageDir); err == nil {
+			return stageDir, cleanup, nil
+		} else {
+			lastErr = err
+		}
+	}
+	cleanup()
+	return "", nil, fmt.Errorf("stage live snapshot after %d attempts: %w", maxLiveSnapshotStageAttempts, lastErr)
+}
+
+type metaDigest struct {
+	size   int64
+	sha256 string
+}
+
+func populateSnapshotStageOnce(ctx context.Context, srcDir, dstDir string) error {
+	metaFiles, immutableFiles, err := walkSnapshotFiles(ctx, srcDir)
+	if err != nil {
+		return err
+	}
+	if len(metaFiles) == 0 {
+		return errors.New("snapshot source has no metadata files")
+	}
+	// Copy index.db first so any concurrent root publication after this copy is
+	// guaranteed to be detected by the post-link metadata re-hash below.
+	sort.Slice(metaFiles, func(i, j int) bool {
+		if metaFiles[i] == "index.db" {
+			return true
+		}
+		if metaFiles[j] == "index.db" {
+			return false
+		}
+		return metaFiles[i] < metaFiles[j]
+	})
+
+	preMeta := make(map[string]metaDigest, len(metaFiles))
+	buf := make([]byte, 256<<10)
+	for _, rel := range metaFiles {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		d, err := copyFileWithDigest(ctx, filepath.Join(srcDir, filepath.FromSlash(rel)), filepath.Join(dstDir, filepath.FromSlash(rel)), buf)
+		if err != nil {
+			return fmt.Errorf("copy metadata %q: %w", rel, err)
+		}
+		preMeta[rel] = d
+	}
+
+	for _, rel := range immutableFiles {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		src := filepath.Join(srcDir, filepath.FromSlash(rel))
+		dst := filepath.Join(dstDir, filepath.FromSlash(rel))
+		if err := hardlinkOrCopyImmutable(ctx, src, dst, buf); err != nil {
+			return fmt.Errorf("stage immutable %q: %w", rel, err)
+		}
+	}
+
+	// Re-walk metadata files and re-hash index.db + every metadata file to
+	// confirm no root publication or metadata rewrite raced with staging.
+	postMetaFiles, _, err := walkSnapshotFiles(ctx, srcDir)
+	if err != nil {
+		return err
+	}
+	if len(postMetaFiles) != len(preMeta) {
+		return errors.New("metadata file list changed during snapshot staging")
+	}
+	for _, rel := range postMetaFiles {
+		want, ok := preMeta[rel]
+		if !ok {
+			return fmt.Errorf("metadata file %q appeared during snapshot staging", rel)
+		}
+		got, err := digestFile(ctx, filepath.Join(srcDir, filepath.FromSlash(rel)), buf)
+		if err != nil {
+			return fmt.Errorf("re-hash metadata %q: %w", rel, err)
+		}
+		if got != want {
+			return fmt.Errorf("metadata file %q changed during snapshot staging", rel)
+		}
+	}
+	return nil
+}
+
+func walkSnapshotFiles(ctx context.Context, root string) (metaFiles, immutableFiles []string, err error) {
+	err = filepath.WalkDir(root, func(absPath string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if absPath == root {
+			return nil
+		}
+		rel, err := filepath.Rel(root, absPath)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		if entry.IsDir() {
+			if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		base := path.Base(relSlash)
+		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".tmp") || strings.HasSuffix(base, ".lock") {
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		if isSnapshotImmutableRelPath(relSlash) {
+			immutableFiles = append(immutableFiles, relSlash)
+		} else {
+			metaFiles = append(metaFiles, relSlash)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	sort.Strings(metaFiles)
+	sort.Strings(immutableFiles)
+	return metaFiles, immutableFiles, nil
+}
+
+func isSnapshotImmutableRelPath(relSlash string) bool {
+	if strings.HasSuffix(relSlash, ".log") && (strings.HasPrefix(relSlash, "leaf_vlog/") || strings.HasPrefix(relSlash, "value_vlog/")) {
+		return true
+	}
+	if strings.HasSuffix(relSlash, ".tca") && strings.HasPrefix(relSlash, "column_assets/") {
+		return true
+	}
+	return false
+}
+
+func copyFileWithDigest(ctx context.Context, src, dst string, buf []byte) (metaDigest, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return metaDigest{}, err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return metaDigest{}, err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return metaDigest{}, err
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return metaDigest{}, err
+	}
+	h := sha256.New()
+	var size int64
+	for {
+		if err := ctx.Err(); err != nil {
+			_ = out.Close()
+			return metaDigest{}, err
+		}
+		n, rErr := in.Read(buf)
+		if n > 0 {
+			if _, wErr := out.Write(buf[:n]); wErr != nil {
+				_ = out.Close()
+				return metaDigest{}, wErr
+			}
+			_, _ = h.Write(buf[:n])
+			size += int64(n)
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			_ = out.Close()
+			return metaDigest{}, rErr
+		}
+	}
+	if err := out.Close(); err != nil {
+		return metaDigest{}, err
+	}
+	_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
+	return metaDigest{size: size, sha256: hex.EncodeToString(h.Sum(nil))}, nil
+}
+
+func digestFile(ctx context.Context, src string, buf []byte) (metaDigest, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return metaDigest{}, err
+	}
+	defer in.Close()
+	h := sha256.New()
+	var size int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return metaDigest{}, err
+		}
+		n, rErr := in.Read(buf)
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+			size += int64(n)
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			return metaDigest{}, rErr
+		}
+	}
+	return metaDigest{size: size, sha256: hex.EncodeToString(h.Sum(nil))}, nil
+}
+
+func hardlinkOrCopyImmutable(ctx context.Context, src, dst string, buf []byte) error {
+	preInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	if linkErr := os.Link(src, dst); linkErr == nil {
+		postInfo, err := os.Stat(src)
+		if err != nil {
+			_ = os.Remove(dst)
+			return err
+		}
+		if postInfo.Size() != preInfo.Size() {
+			_ = os.Remove(dst)
+			return fmt.Errorf("immutable segment grew during staging (%d -> %d)", preInfo.Size(), postInfo.Size())
+		}
+		return nil
+	} else if !errors.Is(linkErr, syscall.EXDEV) && !errors.Is(linkErr, syscall.EMLINK) {
+		return linkErr
+	}
+	_, err = copyFileWithDigest(ctx, src, dst, buf)
+	return err
+}
+
+func clearDirContents(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // sanitizeS3Prefix maps a target name deterministically to a collision-resistant,
@@ -257,8 +632,9 @@ func (m *MultiDaemon) S3Status() s3backup.Status {
 }
 
 // TriggerS3Backup executes a manual incremental backup cycle across all targets
-// (when target is empty) or the named target. It returns 503 when disabled,
-// 409 when another backup run is already active, and 200 on completion.
+// (when target is empty) or the named target. It returns 503 when disabled or
+// stopped, 404 when a non-empty target matches nothing, 409 when another backup
+// run is already active, and 200 on completion.
 func (m *MultiDaemon) TriggerS3Backup(ctx context.Context, target string) (s3backup.RunSummary, int, error) {
 	mgr := m.s3MgrRef()
 	if mgr == nil {
@@ -266,10 +642,16 @@ func (m *MultiDaemon) TriggerS3Backup(ctx context.Context, target string) (s3bac
 	}
 	summary, err := mgr.RunOnce(ctx, strings.TrimSpace(target))
 	if err != nil {
-		if errors.Is(err, s3backup.ErrRunInProgress) {
+		switch {
+		case errors.Is(err, s3backup.ErrRunInProgress):
 			return s3backup.RunSummary{}, http.StatusConflict, err
+		case errors.Is(err, s3backup.ErrManagerStopped):
+			return s3backup.RunSummary{}, http.StatusServiceUnavailable, err
+		case errors.Is(err, s3backup.ErrTargetNotFound):
+			return s3backup.RunSummary{}, http.StatusNotFound, err
+		default:
+			return summary, http.StatusInternalServerError, err
 		}
-		return summary, http.StatusInternalServerError, err
 	}
 	return summary, http.StatusOK, nil
 }
