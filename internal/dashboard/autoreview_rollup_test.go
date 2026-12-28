@@ -1,0 +1,104 @@
+package dashboard
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
+)
+
+func TestDashboardAutoReviewsRollupFailureReturnsValidPage(t *testing.T) {
+	tmp := t.TempDir()
+	cfg, err := config.DefaultConfig(filepath.Join(tmp, "repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+
+	reg := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl"),
+		DisableTracesDB: true,
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeShadow,
+			Allowlist: []string{"tree-db/*"},
+		},
+	}
+	md, err := daemon.NewMultiWithRegistry("", reg, []config.NamedRepoConfig{{Name: "tree-db/alpha", Config: cfg}}, "", "", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+
+	st := md.AutoReviewStore()
+	out, err := st.TryClaim("tree-db/alpha", 11, strings.Repeat("1", 40), autoreview.ClaimOptions{
+		PRTitle: "Valid completed review",
+		Mode:    "shadow",
+		Runner:  "codex",
+		Model:   "gpt-5",
+		Now:     time.Now().UTC(),
+	})
+	if err != nil || !out.Claimed {
+		t.Fatalf("TryClaim: claimed=%v err=%v", out.Claimed, err)
+	}
+	if _, err := st.MarkResult(out.Record.ID, autoreview.ResultUpdate{
+		Status:  autoreview.StatusCompleted,
+		Summary: "Clean",
+		Now:     time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("MarkResult: %v", err)
+	}
+
+	orig := summarizeAutoReviews
+	summarizeAutoReviews = func(*autoreview.Store, autoreview.ListFilter) (autoreview.ReviewSummary, error) {
+		return autoreview.ReviewSummary{}, errors.New("boom: corrupt record outside filter")
+	}
+	t.Cleanup(func() { summarizeAutoReviews = orig })
+
+	h := New(md)
+	req := httptest.NewRequest(http.MethodGet, "/api/auto-reviews?status=completed&limit=10", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+
+	var got struct {
+		Items            []autoreview.ReviewRecord `json:"items"`
+		Total            int                       `json:"total"`
+		Offset           int                       `json:"offset"`
+		Limit            int                       `json:"limit"`
+		HasMore          bool                      `json:"has_more"`
+		RollupsAvailable *bool                     `json:"rollups_available"`
+		RollupsError     string                    `json:"rollups_error"`
+		Rollups          autoreview.ReviewSummary  `json:"rollups"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(got.Items) != 1 || got.Items[0].PRNumber != 11 {
+		t.Fatalf("items unexpected: %+v", got.Items)
+	}
+	if got.Total != 1 || got.Offset != 0 || got.Limit != 10 || got.HasMore {
+		t.Fatalf("pagination unexpected: total=%d offset=%d limit=%d has_more=%v", got.Total, got.Offset, got.Limit, got.HasMore)
+	}
+	if got.RollupsAvailable == nil || *got.RollupsAvailable {
+		t.Fatalf("rollups_available=%v, want false", got.RollupsAvailable)
+	}
+	if !strings.Contains(got.RollupsError, "corrupt record outside filter") {
+		t.Fatalf("rollups_error=%q, want substring", got.RollupsError)
+	}
+	if got.Rollups.ByRunnerModel == nil {
+		t.Fatalf("rollups.by_runner_model should be non-nil empty slice")
+	}
+}

@@ -18,6 +18,10 @@ import (
 
 const maxAutoReviewRunBodyBytes = 64 * 1024
 
+var summarizeAutoReviews = func(st *autoreview.Store, filter autoreview.ListFilter) (autoreview.ReviewSummary, error) {
+	return st.Summarize(filter)
+}
+
 func writeAutoReviewError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
 }
@@ -182,6 +186,8 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 
 	items := []autoreview.ReviewRecord{}
 	total := 0
+	rollupsAvailable := true
+	rollupsError := ""
 	summary := autoreview.ReviewSummary{
 		ByRunnerModel: []autoreview.RunnerModelRollup{},
 	}
@@ -218,18 +224,19 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			Query:     queryFilter,
 			SinceUnix: sinceUnix,
 		}
-		s, err := st.Summarize(summaryFilter)
+		s, err := summarizeAutoReviews(st, summaryFilter)
 		if err != nil {
-			status := http.StatusInternalServerError
 			if strings.Contains(strings.ToLower(err.Error()), "invalid repo filter") {
-				status = http.StatusBadRequest
+				writeAutoReviewError(w, http.StatusBadRequest, err.Error())
+				return
 			}
-			writeAutoReviewError(w, status, err.Error())
-			return
-		}
-		summary = s
-		if summary.ByRunnerModel == nil {
-			summary.ByRunnerModel = []autoreview.RunnerModelRollup{}
+			rollupsAvailable = false
+			rollupsError = err.Error()
+		} else {
+			summary = s
+			if summary.ByRunnerModel == nil {
+				summary.ByRunnerModel = []autoreview.RunnerModelRollup{}
+			}
 		}
 	}
 	hasMore := offset+len(items) < total
@@ -257,11 +264,15 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		"skip_existing_before": cfg.SkipExistingBefore,
 		"counts":               summary.Counts,
 		"rollups":              summary,
+		"rollups_available":    rollupsAvailable,
 		"items":                items,
 		"total":                total,
 		"offset":               offset,
 		"limit":                limit,
 		"has_more":             hasMore,
+	}
+	if !rollupsAvailable && rollupsError != "" {
+		resp["rollups_error"] = rollupsError
 	}
 	if quotaSnap.LastQuotaError != "" {
 		resp["last_quota_error"] = quotaSnap.LastQuotaError
