@@ -500,10 +500,18 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 		_ = md.Close()
 		t.Fatalf("expected 3 target statuses, got %d", len(st.Targets))
 	}
+	gotNames := make(map[string]bool, len(st.Targets))
 	for _, ts := range st.Targets {
+		gotNames[ts.Name] = true
 		if ts.RunsOK < 1 {
 			_ = md.Close()
 			t.Fatalf("target %q runs_ok = %d, want >= 1", ts.Name, ts.RunsOK)
+		}
+	}
+	for _, wantName := range []string{"control-db", "traces-db", "repo:tree-db/demo"} {
+		if !gotNames[wantName] {
+			_ = md.Close()
+			t.Fatalf("expected target %q in status targets, got %+v", wantName, st.Targets)
 		}
 	}
 
@@ -621,6 +629,90 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 	}
 	if err := nilSt.Checkpoint(); err == nil {
 		t.Fatal("expected nil Store.Checkpoint to return error")
+	}
+}
+
+func TestMultiDaemonS3_RepoNamedControlDBDoesNotCollide(t *testing.T) {
+	const (
+		akEnv     = "TREEDB_TEST_S3_AK_COLLIDE_1050"
+		skEnv     = "TREEDB_TEST_S3_SK_COLLIDE_1050"
+		bucket    = "treedb-test-collide"
+		keyPrefix = "host-collide"
+	)
+	t.Setenv(akEnv, "AKIA_TEST_COLLIDE")
+	t.Setenv(skEnv, "SECRET_TEST_COLLIDE")
+
+	stub := newMockS3Stub(t)
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	initTestGitRepoForS3(t, repoDir)
+	includeTrue := true
+
+	reg := config.RegistryConfig{
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		TracesDBDir:  filepath.Join(tmp, "traces-db"),
+		ObjStore: &config.ObjStoreConfig{
+			Enabled:             true,
+			Provider:            "s3",
+			Bucket:              bucket,
+			Region:              "us-west-2",
+			EndpointURL:         stub.srv.URL,
+			Prefix:              keyPrefix,
+			UsePathStyle:        true,
+			AccessKeyIDEnv:      akEnv,
+			SecretAccessKeyEnv:  skEnv,
+			BackupInterval:      "1h",
+			KeepRecentSnapshots: 2,
+			MinObjectAge:        "0s",
+			IncludeControlDB:    &includeTrue,
+			IncludeTracesDB:     &includeTrue,
+			IncludeRepos:        &includeTrue,
+		},
+	}
+	cfg := config.NamedRepoConfig{
+		Name: "control-db",
+		Config: config.Config{
+			RepoDir:       repoDir,
+			DataDir:       filepath.Join(tmp, "repo-data"),
+			DisableGitHub: true,
+			DisableWatch:  true,
+		},
+	}
+	md, err := NewMultiWithRegistry("", reg, []config.NamedRepoConfig{cfg}, "", "", Options{})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() {
+		if err := md.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	sum, status, err := md.TriggerS3Backup(context.Background(), "")
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("TriggerS3Backup = (status=%d, err=%v)", status, err)
+	}
+	if sum.TargetsRun != 3 || sum.TargetsOK != 3 || sum.TargetsFailed != 0 {
+		t.Fatalf("unexpected RunSummary: %+v", sum)
+	}
+	gotNames := make(map[string]bool, len(sum.Results))
+	for _, r := range sum.Results {
+		gotNames[r.Name] = true
+	}
+	for _, want := range []string{"control-db", "traces-db", "repo:control-db"} {
+		if !gotNames[want] {
+			t.Fatalf("missing target %q in RunSummary results: %+v", want, sum.Results)
+		}
+	}
+
+	// ExcludeRepos must continue matching the raw repository name ("control-db"),
+	// not the namespaced target name ("repo:control-db").
+	md.regMu.Lock()
+	md.regConfig.ObjStore.ExcludeRepos = []string{"control-db"}
+	md.regMu.Unlock()
+	filtered := md.s3Targets()
+	if len(filtered) != 1 || filtered[0].Name != "traces-db" {
+		t.Fatalf("expected only traces-db after ExcludeRepos=[control-db], got %+v", filtered)
 	}
 }
 

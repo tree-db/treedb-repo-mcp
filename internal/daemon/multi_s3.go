@@ -173,7 +173,7 @@ func (m *MultiDaemon) s3Targets() []s3backup.Target {
 			}
 			storeRef := st
 			targets = append(targets, s3backup.Target{
-				Name:       mr.Name,
+				Name:       "repo:" + mr.Name,
 				Prefix:     "repos/" + sanitizeS3Prefix(mr.Name),
 				LocalDir:   dbDir,
 				Checkpoint: func(context.Context) error { return storeRef.Checkpoint() },
