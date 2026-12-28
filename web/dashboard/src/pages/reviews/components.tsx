@@ -205,7 +205,14 @@ export function ReviewDetail({
     ].filter(Boolean).join(' · ')
     : '';
   const updatedIso = r.updated_at_iso || r.updated_at;
-  const canRetry = Boolean(onRetry && r.repo && Number.isInteger(r.pr_number) && r.pr_number > 0);
+  const statusLow = String(r.status || '').toLowerCase();
+  const canRetry = Boolean(
+    onRetry
+    && r.repo
+    && Number.isInteger(r.pr_number)
+    && r.pr_number > 0
+    && (statusLow === 'failed' || statusLow === 'skipped'),
+  );
 
   return (
     <div className="review-detail-panel" id={`review-detail-${r.id}`}>

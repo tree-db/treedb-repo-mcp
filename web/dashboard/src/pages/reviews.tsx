@@ -105,11 +105,13 @@ function Standalone() {
 function ReviewsContent({
   part,
   admin,
+  stale = false,
   filters,
   onUpdate,
 }: {
   part?: Part<AutoReviewsResponse>;
   admin: boolean;
+  stale?: boolean;
   filters: FilterValues;
   onUpdate: (patch: Partial<FilterValues>, resetOffset?: boolean) => void;
 }) {
@@ -123,13 +125,22 @@ function ReviewsContent({
   const target = useRef<HTMLInputElement>(null);
   const number = useRef<HTMLInputElement>(null);
   const defaultSlug = slugOf(frame, filters.repo);
+  const offeredSlug = useRef(defaultSlug);
   const sending = busy.has('review');
+  const retryInFlight = busy.has('review-retry');
 
   useLayoutEffect(() => {
-    if (!sending && target.current && !number.current?.value && document.activeElement !== target.current) {
+    if (sending || !target.current || number.current?.value || document.activeElement === target.current) return;
+    // Preserve manually typed repositories; only follow filter updates when unchanged.
+    if (target.current.value === offeredSlug.current) {
       target.current.value = defaultSlug;
+      offeredSlug.current = defaultSlug;
     }
   }, [defaultSlug, sending]);
+
+  useLayoutEffect(() => {
+    if (!retryInFlight && retryingId) setRetryingId('');
+  }, [retryInFlight, retryingId]);
 
   const data = part?.data || undefined;
   const items = data?.items || [];
@@ -170,17 +181,15 @@ function ReviewsContent({
   };
 
   const retryReview = (review: ReviewItem) => {
-    if (!admin || retryingId || !review.repo || !Number.isInteger(review.pr_number) || review.pr_number <= 0) return;
+    if (!admin || retryInFlight || retryingId || !review.repo || !Number.isInteger(review.pr_number) || review.pr_number <= 0) return;
     setRetryingId(review.id);
-    const mode = review.mode && review.mode !== 'default' ? review.mode : '';
     void act({
       about: 'review-retry',
       path: '/api/auto-reviews/run',
-      body: { repo: review.repo, pr: review.pr_number, force: true, ...(mode && { mode }) },
+      body: { repo: review.repo, pr: review.pr_number, force: true },
       failed: formatApiErr,
       after: (answer) => {
-        setRetryingId('');
-        const out = describeAutoReviewRunResult(answer, review.repo, review.pr_number, mode, true);
+        const out = describeAutoReviewRunResult(answer, review.repo, review.pr_number, '', true);
         setSaid({ tone: out.tone, text: out.text });
         ui.emitToast(out.text, out.tone);
       },
@@ -338,7 +347,7 @@ function ReviewsContent({
                   onToggleExpand={(id) => setExpandedId((prev) => (prev === id ? '' : id))}
                   onRetry={retryReview}
                   retryingId={retryingId}
-                  retryBusy={Boolean(retryingId)}
+                  retryBusy={retryInFlight || Boolean(retryingId) || stale}
                 />
               )}
               <ReviewPager
@@ -387,7 +396,7 @@ function ReviewsPage({ loaded }: PageProps<Part<AutoReviewsResponse>>) {
   return (
     <div className="reviews-view" data-view="reviews" onKeyDown={onlyOnce}>
       <ActsProvider value={acts}>
-        <ReviewsContent part={loaded?.data} admin={admin} filters={filters} onUpdate={onUpdate} />
+        <ReviewsContent part={loaded?.data} admin={admin} stale={Boolean(loaded && loaded.key !== pathOf(frame))} filters={filters} onUpdate={onUpdate} />
       </ActsProvider>
     </div>
   );
