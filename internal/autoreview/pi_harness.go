@@ -1554,10 +1554,19 @@ func isPureTreeDBClientParamValidationError(toolName, resText string) bool {
 	return treeDBParamRequiredRe.MatchString(low)
 }
 
+var (
+	quotedSegmentRe          = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
+	combinedDeltaSafetyLimit = regexp.MustCompile(`combined delta \(\d+ bytes\) exceeds \d+ mib safety limit`)
+)
+
 func isDeterministicCommitPinnedLimitOrOutlineError(low string) bool {
 	if claimsMCPUnavailable(low) || gitRetryableHTTPRe.MatchString(low) {
 		return false
 	}
+	// Strip double-quoted identifiers/paths so filenames like
+	// "docs/exceeds safety limit.pdf" or "pkg/timeout_test.go" cannot trigger
+	// false positives or mask genuine deterministic rejections.
+	unquoted := quotedSegmentRe.ReplaceAllString(low, `""`)
 	for _, transient := range []string{
 		"retryable runner error",
 		"mcp tools unavailable",
@@ -1595,16 +1604,19 @@ func isDeterministicCommitPinnedLimitOrOutlineError(low string) bool {
 		"http 429", "rate limit",
 		"unexpected eof", "stream eof", "socket hang up", "transport closed", "stream closed",
 	} {
-		if strings.Contains(low, transient) {
+		if strings.Contains(unquoted, transient) {
 			return false
 		}
+	}
+	if combinedDeltaSafetyLimit.MatchString(unquoted) {
+		return true
 	}
 	for _, needle := range []string{
 		"exceeds overlay limit",
 		"exceeds safety limit",
 		"document outline/page context is unavailable",
 	} {
-		if strings.Contains(low, needle) {
+		if strings.Contains(unquoted, needle) {
 			return true
 		}
 	}
@@ -1724,6 +1736,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 	treeDBClientParamValidationErrorCount := 0
 	treeDBDeterministicLimitErrorCount := 0
 	firstTreeDBError := ""
+	firstDeterministicLimitError := ""
 	pendingSyncInvalidations := make(map[string]string)
 	anonPendingDelta := 0
 	msgToolCallCount := 0
@@ -1955,6 +1968,9 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 						treeDBClientParamValidationErrorCount++
 					} else if isDeterministicCommitPinnedLimitOrOutlineError(strings.ToLower(resText)) {
 						treeDBDeterministicLimitErrorCount++
+						if firstDeterministicLimitError == "" {
+							firstDeterministicLimitError = strings.TrimSpace(resText)
+						}
 					}
 					if firstTreeDBError == "" {
 						errMsg := strings.TrimSpace(resText)
@@ -2048,10 +2064,6 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 		tel.ConfirmedFailure = true
 		return tel, true, fmt.Errorf("%w: %d treedb MCP tool call(s) failed with 0 successful calls", ErrRetryableRunner, treeDBToolErrorCount)
 	}
-	if tel.TreeDBToolSuccessCount == 0 && treeDBDeterministicLimitErrorCount > 0 && (treeDBClientParamValidationErrorCount+treeDBDeterministicLimitErrorCount) == treeDBToolErrorCount {
-		tel.ConfirmedFailure = true
-		return tel, true, fmt.Errorf("treedb MCP tool call(s) hit deterministic limit/outline error (%d/%d): %s", treeDBDeterministicLimitErrorCount, treeDBToolErrorCount, truncateErrSnippet(firstTreeDBError, 300))
-	}
 	if tel.PendingToolCalls > 0 {
 		return tel, true, fmt.Errorf("%w: pi stream ended with %d pending tool call(s)", ErrRetryableRunner, tel.PendingToolCalls)
 	}
@@ -2063,6 +2075,14 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 		tel.LastAssistantTextStopReason != "stop" &&
 		tel.LastAssistantTextStopReason != "end_turn" {
 		return tel, true, fmt.Errorf("%w: retained assistant output came from non-terminal turn %q", ErrRetryableRunner, tel.LastAssistantTextStopReason)
+	}
+	if tel.TreeDBToolSuccessCount == 0 && treeDBDeterministicLimitErrorCount > 0 && (treeDBClientParamValidationErrorCount+treeDBDeterministicLimitErrorCount) == treeDBToolErrorCount {
+		tel.ConfirmedFailure = true
+		errMsg := firstDeterministicLimitError
+		if errMsg == "" {
+			errMsg = firstTreeDBError
+		}
+		return tel, true, fmt.Errorf("treedb MCP tool call(s) hit deterministic limit/outline error (%d/%d): %s", treeDBDeterministicLimitErrorCount, treeDBToolErrorCount, truncateErrSnippet(errMsg, 300))
 	}
 	if treeDBToolErrorCount > 0 && treeDBClientParamValidationErrorCount == treeDBToolErrorCount {
 		tel.AllTreeDBErrorsClientValidation = true
@@ -2520,6 +2540,9 @@ func isRetryableInfraErrorText(msg string) bool {
 	}
 	if strings.Contains(low, "fork/exec ") && strings.Contains(low, "no such file or directory") {
 		return true
+	}
+	if isDeterministicCommitPinnedLimitOrOutlineError(low) {
+		return false
 	}
 	for _, needle := range []string{
 		"couldn't find remote ref refs/pull/",

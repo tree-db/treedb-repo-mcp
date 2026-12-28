@@ -2529,6 +2529,14 @@ func TestDeterministicCommitPinnedLimitOrOutlineErrors_NonRetryable(t *testing.T
 			name: "commit_pinned_outline_unavailable_1059",
 			msg:  `commit-pinned ref "fed773623f72d5bb63a950254f9cabdb0c605faf" failed closed: document outline/page context is unavailable because "objstore/remote_manifest_test.go" differs from indexed HEAD 9ecfea57ce062e6fbcd722c4b7f30706db30caec`,
 		},
+		{
+			name: "review_context_combined_delta_safety_limit",
+			msg:  `review_context failed closed: combined delta (12582912 bytes) exceeds 10 MiB safety limit`,
+		},
+		{
+			name: "quoted_timeout_filename_does_not_mask_outline_rejection",
+			msg:  `commit-pinned ref "fed773623f72d5bb63a950254f9cabdb0c605faf" failed closed: document outline/page context is unavailable because "pkg/timeout_test.go" differs from indexed HEAD 9ecfea57ce062e6fbcd722c4b7f30706db30caec`,
+		},
 	}
 
 	for _, tc := range deterministicCases {
@@ -2557,17 +2565,75 @@ func TestDeterministicCommitPinnedLimitOrOutlineErrors_NonRetryable(t *testing.T
 		})
 	}
 
-	// Guard: combining a deterministic limit/outline phrase with an outage marker must stay retryable.
+	// Guard: combining a deterministic limit/outline phrase with an outage marker
+	// or matching a phrase solely inside a quoted filename must stay retryable.
 	transientCases := []string{
 		`review_context failed closed: diff abc..def changes 507 files (exceeds safety limit 500); store unavailable`,
 		`commit-pinned ref "abc" failed closed: document outline/page context is unavailable because base index is invalidated by an in-progress sync`,
 		`commit-pinned ref "abc" differs from indexed base def by 529 files (exceeds overlay limit 500); HTTP 503`,
+		`commit-pinned ref "abc" failed closed: indexed PDF "docs/exceeds safety limit.pdf" has no recorded SHA-256 in repo_files_meta`,
 	}
 	for _, msg := range transientCases {
-		if !isDeterministicCommitPinnedLimitOrOutlineError(strings.ToLower(msg)) {
-			continue
+		if isDeterministicCommitPinnedLimitOrOutlineError(strings.ToLower(msg)) {
+			t.Fatalf("expected non-deterministic classification for %q", msg)
 		}
-		t.Fatalf("expected transient/outage marker to prevent deterministic classification for %q", msg)
+		if !IsRetryableInfraError(errors.New(msg)) {
+			t.Fatalf("expected IsRetryableInfraError=true for %q", msg)
+		}
+	}
+
+	// Guard: when a client-validation error precedes a deterministic limit
+	// rejection, the returned error message must report the deterministic rejection.
+	t.Run("mixed_validation_then_deterministic_reports_deterministic", func(t *testing.T) {
+		limitErr := `review_context failed closed: combined delta (12582912 bytes) exceeds 10 MiB safety limit`
+		stream := strings.Join([]string{
+			`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__review_context"}`,
+			`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"review_context: views require full base_ref and ref commit SHAs (missing base_ref)"}]}}`,
+			`{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__review_context"}`,
+			`{"type":"tool_execution_end","toolCallId":"t2","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"` + limitErr + `"}]}}`,
+			`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"blocked\",\"findings\":[]}"}]}}`,
+		}, "\n")
+		_, isPi, err := parsePiJSONStream([]byte(stream))
+		if !isPi || err == nil || errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected non-retryable error, got isPi=%v err=%v", isPi, err)
+		}
+		if !strings.Contains(err.Error(), "combined delta (12582912 bytes) exceeds 10 MiB safety limit") {
+			t.Fatalf("expected deterministic error message in %q", err.Error())
+		}
+	})
+
+	// Guard: a deterministic error followed by an unfinished recovery call or
+	// non-terminal stop reason must stay retryable (Codex P2 on PR #1060).
+	outlineErr := `commit-pinned ref \"fed773623f72d5bb63a950254f9cabdb0c605faf\" failed closed: document outline/page context is unavailable because \"objstore/remote_manifest_test.go\" differs from indexed HEAD 9ecfea57ce062e6fbcd722c4b7f30706db30caec`
+	unfinishedCases := []struct {
+		name   string
+		stream string
+	}{
+		{
+			name: "pending_recovery_tool_call",
+			stream: strings.Join([]string{
+				`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__get_file_context"}`,
+				`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"` + outlineErr + `"}]}}`,
+				`{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__get_file_context"}`,
+				`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"blocked\",\"findings\":[]}"}]}}`,
+			}, "\n"),
+		},
+		{
+			name: "non_terminal_stop_reason",
+			stream: strings.Join([]string{
+				`{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__get_file_context"}`,
+				`{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"` + outlineErr + `"}]}}`,
+				`{"type":"message_end","message":{"role":"assistant","stopReason":"length","content":[{"type":"text","text":"{\"summary\":\"blocked\",\"findings\":[]}"}]}}`,
+			}, "\n"),
+		},
+	}
+	for _, tc := range unfinishedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tel, isPi, err := parsePiJSONStream([]byte(tc.stream))
+			if !isPi || !errors.Is(err, ErrRetryableRunner) {
+				t.Fatalf("expected ErrRetryableRunner for %s, got isPi=%v err=%v tel=%+v", tc.name, isPi, err, tel)
+			}
+		})
 	}
 }
 
