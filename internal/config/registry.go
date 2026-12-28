@@ -123,6 +123,7 @@ type RegistryConfig struct {
 	MaxConcurrentMaintenance int               `json:"max_concurrent_maintenance,omitempty"`
 	LexicalFirstBackfill     *bool             `json:"lexical_first_backfill,omitempty"`
 	TLS                      *TLSConfig        `json:"tls,omitempty"`
+	ObjStore                 *ObjStoreConfig   `json:"objstore,omitempty"`
 	GitHubAuth               *GitHubAuthConfig `json:"github_auth,omitempty"`
 	AutoReview               *AutoReviewConfig `json:"auto_review,omitempty"`
 	Alerts                   *AlertsConfig     `json:"alerts,omitempty"`
@@ -593,6 +594,14 @@ func decodeRegistryConfigJSON(raw []byte, reg *RegistryConfig) error {
 				reg.TLS, err = decodeTLSConfigJSON(val)
 			} else {
 				err = fmt.Errorf("expected tls object, got %s", dt)
+			}
+		case "objstore":
+			if dt == jsonparser.Null {
+				reg.ObjStore = nil
+			} else if dt == jsonparser.Object {
+				reg.ObjStore, err = decodeObjStoreConfigJSON(val)
+			} else {
+				err = fmt.Errorf("expected objstore object, got %s", dt)
 			}
 		case "github_auth":
 			if dt == jsonparser.Null {
@@ -1430,6 +1439,11 @@ func ParseRegistryTOML(src string) (RegistryConfig, error) {
 				if reg.TLS == nil {
 					reg.TLS = &TLSConfig{}
 				}
+			case "objstore":
+				section = "objstore"
+				if reg.ObjStore == nil {
+					reg.ObjStore = &ObjStoreConfig{}
+				}
 			case "github_auth":
 				section = "github_auth"
 				if reg.GitHubAuth == nil {
@@ -1502,6 +1516,10 @@ func ParseRegistryTOML(src string) (RegistryConfig, error) {
 			}
 		case "tls":
 			if err := setTLSTOMLKey(reg.TLS, key, valRaw); err != nil {
+				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+		case "objstore":
+			if err := setObjStoreTOMLKey(reg.ObjStore, key, valRaw); err != nil {
 				return RegistryConfig{}, fmt.Errorf("line %d: %w", lineNo, err)
 			}
 		case "github_auth":
@@ -2212,6 +2230,13 @@ func FormatRegistryTOML(reg RegistryConfig) string {
 		}
 		b.WriteString("[tls]\n")
 		writeTLSTOML(&b, *reg.TLS)
+	}
+	if reg.ObjStore != nil {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString("[objstore]\n")
+		writeObjStoreTOML(&b, *reg.ObjStore)
 	}
 	if reg.GitHubAuth != nil {
 		if b.Len() > 0 {
