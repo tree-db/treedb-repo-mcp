@@ -120,11 +120,23 @@ func TestDashboardAutoReviewsRollupFailureReturnsValidPage(t *testing.T) {
 		t.Fatalf("nil-daemon rollups_available=%v, want false", gotNil.RollupsAvailable)
 	}
 
-	// Offset above MaxListPageOffset must return HTTP 400.
+	// Large offsets past total must succeed with HTTP 200 and an empty page (no hard offset cap).
 	reqDeep := httptest.NewRequest(http.MethodGet, "/api/auto-reviews?offset=10001", nil)
 	recDeep := httptest.NewRecorder()
 	h.ServeHTTP(recDeep, reqDeep)
-	if recDeep.Code != http.StatusBadRequest {
-		t.Fatalf("deep offset status=%d body=%s, want 400", recDeep.Code, recDeep.Body.String())
+	if recDeep.Code != http.StatusOK {
+		t.Fatalf("deep offset status=%d body=%s, want 200", recDeep.Code, recDeep.Body.String())
+	}
+	var gotDeep struct {
+		Items   []autoreview.ReviewRecord `json:"items"`
+		Total   int                       `json:"total"`
+		Offset  int                       `json:"offset"`
+		HasMore bool                      `json:"has_more"`
+	}
+	if err := json.Unmarshal(recDeep.Body.Bytes(), &gotDeep); err != nil {
+		t.Fatalf("decode deep offset: %v", err)
+	}
+	if len(gotDeep.Items) != 0 || gotDeep.Total != 1 || gotDeep.Offset != 10001 || gotDeep.HasMore {
+		t.Fatalf("deep offset unexpected: %+v", gotDeep)
 	}
 }

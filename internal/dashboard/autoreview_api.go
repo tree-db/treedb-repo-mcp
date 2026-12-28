@@ -184,10 +184,6 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			offset = v
 		}
 	}
-	if offset > autoreview.MaxListPageOffset {
-		writeAutoReviewError(w, http.StatusBadRequest, "offset exceeds maximum supported bound ("+strconv.Itoa(autoreview.MaxListPageOffset)+")")
-		return
-	}
 
 	items := []autoreview.ReviewRecord{}
 	total := 0
@@ -212,7 +208,7 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		list, tot, err := st.ListPage(listFilter)
 		if err != nil {
 			status := http.StatusInternalServerError
-			if strings.Contains(strings.ToLower(err.Error()), "invalid repo filter") || errors.Is(err, autoreview.ErrOffsetTooLarge) {
+			if strings.Contains(strings.ToLower(err.Error()), "invalid repo filter") {
 				status = http.StatusBadRequest
 			}
 			writeAutoReviewError(w, status, err.Error())

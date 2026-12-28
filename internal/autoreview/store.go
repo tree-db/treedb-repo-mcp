@@ -1288,10 +1288,6 @@ func reviewRecordBetter(a, b sortableReviewRecord) bool {
 	return a.rec.ID > b.rec.ID
 }
 
-const MaxListPageOffset = 10000
-
-var ErrOffsetTooLarge = errors.New("autoreview: offset exceeds maximum supported bound")
-
 func (s *Store) ListPage(filter ListFilter) ([]ReviewRecord, int, error) {
 	if s == nil {
 		return nil, 0, ErrStoreClosed
@@ -1316,9 +1312,6 @@ func (s *Store) ListPage(filter ListFilter) ([]ReviewRecord, int, error) {
 	offset := filter.Offset
 	if offset < 0 {
 		offset = 0
-	}
-	if offset > MaxListPageOffset {
-		return nil, 0, fmt.Errorf("%w (%d > %d)", ErrOffsetTooLarge, offset, MaxListPageOffset)
 	}
 
 	var items []sortableReviewRecord
