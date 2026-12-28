@@ -334,6 +334,7 @@ interface ThreadPanelProps {
   threadId: string;
   loading: boolean;
   error: string;
+  truncated: boolean;
   pinned: boolean;
   agentMap: Map<string, BoardAgent>;
   agents: BoardAgent[];
@@ -350,6 +351,7 @@ function ThreadPanel({
   threadId,
   loading,
   error,
+  truncated,
   pinned,
   agentMap,
   agents,
@@ -478,6 +480,11 @@ function ThreadPanel({
       <div className="msgb-thread-timeline">
         {loading && !thread && <Skeleton rows={3} />}
         {error && !thread && <ErrorState message={error} retry={onRetry} />}
+        {truncated && (
+          <div className="msgb-notice" role="status">
+            Showing the 500 most recent messages returned by <code>/api/messages</code>; older replies may be omitted.
+          </div>
+        )}
         {thread && thread.all.map((m, idx) => {
           const sender = String(m.from_agent_id || 'unknown');
           const agent = agentMap.get(sender);
@@ -581,6 +588,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => loadPinnedIds());
   const [pinnedMeta, setPinnedMeta] = useState<Record<string, PinnedThreadMeta>>({});
   const [fetchedThreadMsgs, setFetchedThreadMsgs] = useState<Record<string, BoardMessage[]>>({});
+  const [threadTruncatedById, setThreadTruncatedById] = useState<Record<string, boolean>>({});
   const [threadFetchRev, setThreadFetchRev] = useState(0);
   const [threadFetchBusy, setThreadFetchBusy] = useState(false);
   const [threadFetchError, setThreadFetchError] = useState('');
@@ -718,12 +726,14 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     setThreadFetchError('');
     const encoded = encodeURIComponent(activeThreadId);
     Promise.allSettled([
-      api.get(`/api/messages?thread_id=${encoded}&include_expired=true&limit=100`),
-      api.get(`/api/messages?q=${encoded}&include_expired=true&limit=50`),
+      api.get(`/api/messages?thread_id=${encoded}&include_expired=true&limit=500`),
+      api.get(`/api/messages?q=${encoded}&include_expired=true&limit=500`),
     ])
       .then(([byThread, byQuery]) => {
         if (cancelled || !here.current) return;
         const merged = new Map<string, BoardMessage>();
+        const countOf = (res: PromiseSettledResult<any>) =>
+          res.status === 'fulfilled' && Array.isArray(res.value?.messages) ? res.value.messages.length : 0;
         const add = (res: PromiseSettledResult<any>, exactOnly: boolean) => {
           if (res.status !== 'fulfilled') return;
           const list: BoardMessage[] = Array.isArray(res.value?.messages) ? res.value.messages : [];
@@ -739,6 +749,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           setThreadFetchError((byThread.reason as Error)?.message || 'Unable to load thread');
           return;
         }
+        const truncated = countOf(byThread) >= 500 || (countOf(byQuery) >= 500 && !merged.has(activeThreadId));
+        setThreadTruncatedById((prev) => ({ ...prev, [activeThreadId]: truncated }));
         setFetchedThreadMsgs((prev) => ({ ...prev, [activeThreadId]: [...merged.values()] }));
       })
       .finally(() => {
@@ -1231,6 +1243,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             threadId={activeThreadId}
             loading={threadFetchBusy}
             error={threadFetchError}
+            truncated={Boolean(threadTruncatedById[activeThreadId])}
             pinned={pinnedIds.includes(activeThreadId)}
             agentMap={agentMap}
             agents={agents}
