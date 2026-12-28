@@ -413,12 +413,19 @@ func TestDashboardAutoReviewsPaginationAndFilters(t *testing.T) {
 		t.Fatalf("limit cap / empty query unexpected: %+v", empty)
 	}
 
-	// Invalid repo filter must return HTTP 400 (not 200 empty page).
-	reqBad := httptest.NewRequest(http.MethodGet, "/api/auto-reviews?repo=https://", nil)
-	recBad := httptest.NewRecorder()
-	h.ServeHTTP(recBad, reqBad)
-	if recBad.Code != http.StatusBadRequest {
-		t.Fatalf("invalid repo filter status=%d body=%s, want 400", recBad.Code, recBad.Body.String())
+	// Invalid repo, pr, and since filters must return HTTP 400 (not 200 broadened/empty page).
+	for _, badPath := range []string{
+		"/api/auto-reviews?repo=https://",
+		"/api/auto-reviews?pr=abc",
+		"/api/auto-reviews?pr=0",
+		"/api/auto-reviews?since=not-a-duration",
+	} {
+		reqBad := httptest.NewRequest(http.MethodGet, badPath, nil)
+		recBad := httptest.NewRecorder()
+		h.ServeHTTP(recBad, reqBad)
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s status=%d body=%s, want 400", badPath, recBad.Code, recBad.Body.String())
+		}
 	}
 
 	// Store failure (closed store) must return HTTP 500 (not 200 empty page).

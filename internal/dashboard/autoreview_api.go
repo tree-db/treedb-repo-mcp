@@ -148,15 +148,21 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 	queryFilter := strings.TrimSpace(q.Get("q"))
 	var prFilter int
 	if rawPR := strings.TrimSpace(q.Get("pr")); rawPR != "" {
-		if v, err := strconv.Atoi(rawPR); err == nil && v > 0 {
-			prFilter = v
+		v, err := strconv.Atoi(rawPR)
+		if err != nil || v <= 0 {
+			writeAutoReviewError(w, http.StatusBadRequest, "pr must be a positive integer")
+			return
 		}
+		prFilter = v
 	}
 	var sinceUnix int64
 	if rawSince := strings.TrimSpace(q.Get("since")); rawSince != "" {
-		if v, ok := parseSinceParam(rawSince, time.Now().UTC()); ok {
-			sinceUnix = v
+		v, ok := parseSinceParam(rawSince, time.Now().UTC())
+		if !ok {
+			writeAutoReviewError(w, http.StatusBadRequest, "invalid since parameter (want unix seconds or duration like 24h, 7d, 30d)")
+			return
 		}
+		sinceUnix = v
 	}
 	limit := 50
 	if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
@@ -212,11 +218,18 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			Query:     queryFilter,
 			SinceUnix: sinceUnix,
 		}
-		if s, err := st.Summarize(summaryFilter); err == nil {
-			summary = s
-			if summary.ByRunnerModel == nil {
-				summary.ByRunnerModel = []autoreview.RunnerModelRollup{}
+		s, err := st.Summarize(summaryFilter)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if strings.Contains(strings.ToLower(err.Error()), "invalid repo filter") {
+				status = http.StatusBadRequest
 			}
+			writeAutoReviewError(w, status, err.Error())
+			return
+		}
+		summary = s
+		if summary.ByRunnerModel == nil {
+			summary.ByRunnerModel = []autoreview.RunnerModelRollup{}
 		}
 	}
 	hasMore := offset+len(items) < total
