@@ -650,17 +650,25 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     });
   }, [pinnedIds, threadsById]);
 
-  const combinedQuery = [state.search || '', inlineQuery].filter(Boolean).join(' ').trim();
-  const visibleThreads = useMemo(
-    () => filterThreads(allThreads, {
+  const globalQuery = (state.search || '').trim();
+  const quickQuery = inlineQuery.trim();
+  const visibleThreads = useMemo(() => {
+    const base = filterThreads(allThreads, {
       channel: activeChannel,
       dmAgent,
       sender: senderFilter,
       priority: filters.priority,
-      query: combinedQuery,
-    }),
-    [allThreads, activeChannel, dmAgent, senderFilter, combinedQuery],
-  );
+      query: globalQuery,
+    });
+    if (!quickQuery) return base;
+    return filterThreads(base, {
+      channel: '#all',
+      dmAgent: '',
+      sender: '',
+      priority: 'all',
+      query: quickQuery,
+    });
+  }, [allThreads, activeChannel, dmAgent, senderFilter, filters.priority, globalQuery, quickQuery]);
 
   useLayoutEffect(() => {
     if (messages) ui.setSearchSummary(visibleThreads.length, allThreads.length, 'threads');
