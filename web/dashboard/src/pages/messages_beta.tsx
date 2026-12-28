@@ -40,7 +40,7 @@ import {
   groupThreads,
   isBroadcastMessage,
   loadDensity,
-  loadPinnedIds,
+  loadPinnedEntries,
   pinnedMetaOf,
   type PinnedThreadMeta,
   presenceDotClass,
@@ -48,11 +48,12 @@ import {
   presenceOf,
   replyRecipientFor,
   saveDensity,
-  savePinnedIds,
+  savePinnedEntries,
   senderKind,
   senderMonogram,
   sortAgentsByPresence,
   sortPinnedThreads,
+  threadKeyOf,
 } from '../rules/messages-beta-rules';
 import { renderRich } from '../rules/rich-text';
 import { copyToClipboard, fmtLocalTime, relTime } from '../shared/format';
@@ -364,7 +365,7 @@ function ThreadPanel({
 }: ThreadPanelProps) {
   const { api, ui } = useFrame();
   const [replyBody, setReplyBody] = useState('');
-  const [replyTo, setReplyTo] = useState('');
+  const [replyToOverride, setReplyToOverride] = useState<string | null>(null);
   const [replyPriority, setReplyPriority] = useState('normal');
   const [replyStatus, setReplyStatus] = useState<{ text: string; tone: string }>({ text: '', tone: 'neutral' });
   const [sending, setSending] = useState(false);
@@ -380,12 +381,11 @@ function ThreadPanel({
     setReplyBody('');
     setReplyPriority('normal');
     setReplyStatus({ text: '', tone: 'neutral' });
-    setReplyTo(thread ? replyRecipientFor(thread) : '');
+    setReplyToOverride(null);
   }, [threadId]);
 
-  useEffect(() => {
-    if (thread && !replyTo) setReplyTo(replyRecipientFor(thread));
-  }, [thread, replyTo]);
+  const defaultReplyTo = thread ? replyRecipientFor(thread) : '';
+  const replyTo = replyToOverride !== null ? replyToOverride : defaultReplyTo;
 
   const submitReply = async (ev?: FormEvent) => {
     ev?.preventDefault();
@@ -398,7 +398,7 @@ function ThreadPanel({
       replyInputRef.current?.focus();
       return;
     }
-    const target = replyTo.trim() || replyRecipientFor(thread);
+    const target = replyTo.trim() || defaultReplyTo;
     busy.current = true;
     setSending(true);
     setReplyStatus({ text: 'Sending…', tone: 'neutral' });
@@ -480,9 +480,20 @@ function ThreadPanel({
       <div className="msgb-thread-timeline">
         {loading && !thread && <Skeleton rows={3} />}
         {error && !thread && <ErrorState message={error} retry={onRetry} />}
+        {error && thread && (
+          <div className="msgb-notice" role="alert">
+            <span>Thread history may be incomplete: {error}</span>{' '}
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onRetry}>Retry</button>
+          </div>
+        )}
         {truncated && (
           <div className="msgb-notice" role="status">
-            Showing the 500 most recent messages returned by <code>/api/messages</code>; older replies may be omitted.
+            Showing the 200 most recent messages returned by <code>/api/messages</code>; older replies may be omitted.
+          </div>
+        )}
+        {thread && thread.all.length > 0 && !thread.all.some((m) => threadKeyOf(m.id) === threadKeyOf(threadId)) && (
+          <div className="msgb-notice" role="status">
+            Root message not included in the current <code>/api/messages</code> response; showing matching replies.
           </div>
         )}
         {thread && thread.all.map((m, idx) => {
@@ -533,7 +544,7 @@ function ThreadPanel({
               aria-label="Reply recipient"
               placeholder="Recipient (* or agent_id)"
               value={replyTo}
-              onChange={(ev) => setReplyTo(ev.target.value)}
+              onChange={(ev) => setReplyToOverride(ev.target.value)}
             />
             <select
               id="msgBetaReplyPriority"
@@ -585,8 +596,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [inlineQuery, setInlineQuery] = useState('');
   const [activeThreadId, setActiveThreadId] = useState(pendingOpenThread);
   const [density, setDensity] = useState<DensityMode>(() => loadDensity());
-  const [pinnedIds, setPinnedIds] = useState<string[]>(() => loadPinnedIds());
-  const [pinnedMeta, setPinnedMeta] = useState<Record<string, PinnedThreadMeta>>({});
+  const [initialPins] = useState(() => loadPinnedEntries());
+  const [pinnedIds, setPinnedIds] = useState<string[]>(initialPins.ids);
+  const [pinnedMeta, setPinnedMeta] = useState<Record<string, PinnedThreadMeta>>(initialPins.meta);
   const [fetchedThreadMsgs, setFetchedThreadMsgs] = useState<Record<string, BoardMessage[]>>({});
   const [threadTruncatedById, setThreadTruncatedById] = useState<Record<string, boolean>>({});
   const [threadFetchRev, setThreadFetchRev] = useState(0);
@@ -639,17 +651,17 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
 
   const threadsById = useMemo(() => {
     const map = new Map<string, BoardThread>();
-    for (const t of allThreads) map.set(t.id, t);
+    for (const t of allThreads) map.set(threadKeyOf(t.id), t);
     return map;
   }, [allThreads]);
 
-  // Keep saved-thread metadata fresh whenever pinned threads appear in feed.
+  // Keep saved-thread metadata fresh (and persisted) whenever pinned threads appear in feed.
   useEffect(() => {
     setPinnedMeta((prev) => {
       let changed = false;
       const next = { ...prev };
       for (const id of pinnedIds) {
-        const live = threadsById.get(id);
+        const live = threadsById.get(threadKeyOf(id));
         if (!live) continue;
         const meta = pinnedMetaOf(live);
         const old = prev[id];
@@ -658,6 +670,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           changed = true;
         }
       }
+      if (changed) savePinnedEntries(pinnedIds, next);
       return changed ? next : prev;
     });
   }, [pinnedIds, threadsById]);
@@ -687,11 +700,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     else if (error) ui.setSearchSummary(0, null);
   });
 
-  // Resolve active thread (prefer live feed, fallback to on-demand thread fetch for pinned/deep-linked threads).
+  // Resolve active thread case-insensitively (prefer live feed merged with on-demand thread history).
+  const activeThreadKey = threadKeyOf(activeThreadId);
   const activeThread = useMemo<BoardThread | null>(() => {
-    if (!activeThreadId) return null;
-    const fromFeed = threadsById.get(activeThreadId);
-    const extra = fetchedThreadMsgs[activeThreadId];
+    if (!activeThreadKey) return null;
+    const fromFeed = threadsById.get(activeThreadKey);
+    const extra = fetchedThreadMsgs[activeThreadKey];
     if (fromFeed && extra) {
       const merged = new Map<string, BoardMessage>();
       const put = (m: BoardMessage) => {
@@ -705,19 +719,19 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       };
       for (const m of extra) put(m);
       for (const m of fromFeed.all) put(m);
-      return groupThreads([...merged.values()]).find((t) => t.id === activeThreadId) || fromFeed;
+      return groupThreads([...merged.values()]).find((t) => threadKeyOf(t.id) === activeThreadKey) || fromFeed;
     }
     if (fromFeed) return fromFeed;
     if (extra && extra.length) {
-      return groupThreads(extra).find((t) => t.id === activeThreadId) || null;
+      return groupThreads(extra).find((t) => threadKeyOf(t.id) === activeThreadKey) || null;
     }
     return null;
-  }, [activeThreadId, threadsById, fetchedThreadMsgs]);
+  }, [activeThreadKey, threadsById, fetchedThreadMsgs]);
 
-  // Always fetch full thread history (replies + root message, which may lack thread_id)
-  // and merge with any partial fragment present in the current feed window.
+  // Always fetch thread replies via /api/messages?thread_id=... (clamped to 200 by Service.ListMessages)
+  // and merge with any root/fragment present in the current feed window.
   useEffect(() => {
-    if (!activeThreadId) {
+    if (!activeThreadKey) {
       setThreadFetchError('');
       return;
     }
@@ -725,39 +739,23 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     setThreadFetchBusy(true);
     setThreadFetchError('');
     const encoded = encodeURIComponent(activeThreadId);
-    Promise.allSettled([
-      api.get(`/api/messages?thread_id=${encoded}&include_expired=true&limit=500`),
-      api.get(`/api/messages?q=${encoded}&include_expired=true&limit=500`),
-    ])
-      .then(([byThread, byQuery]) => {
+    Promise.resolve(api.get(`/api/messages?thread_id=${encoded}&include_expired=true&limit=200`))
+      .then((res) => {
         if (cancelled || !here.current) return;
-        const merged = new Map<string, BoardMessage>();
-        const countOf = (res: PromiseSettledResult<any>) =>
-          res.status === 'fulfilled' && Array.isArray(res.value?.messages) ? res.value.messages.length : 0;
-        const add = (res: PromiseSettledResult<any>, exactOnly: boolean) => {
-          if (res.status !== 'fulfilled') return;
-          const list: BoardMessage[] = Array.isArray(res.value?.messages) ? res.value.messages : [];
-          for (const m of list) {
-            if (!m?.id) continue;
-            if (exactOnly && m.id !== activeThreadId && m.thread_id !== activeThreadId) continue;
-            merged.set(m.id, m);
-          }
-        };
-        add(byThread, false);
-        add(byQuery, true);
-        if (byThread.status === 'rejected' && byQuery.status === 'rejected') {
-          setThreadFetchError((byThread.reason as Error)?.message || 'Unable to load thread');
-          return;
-        }
-        const truncated = countOf(byThread) >= 500 || (countOf(byQuery) >= 500 && !merged.has(activeThreadId));
-        setThreadTruncatedById((prev) => ({ ...prev, [activeThreadId]: truncated }));
-        setFetchedThreadMsgs((prev) => ({ ...prev, [activeThreadId]: [...merged.values()] }));
+        const list: BoardMessage[] = Array.isArray(res?.messages) ? res.messages : [];
+        const clean = list.filter((m) => m && m.id);
+        setThreadTruncatedById((prev) => ({ ...prev, [activeThreadKey]: clean.length >= 200 }));
+        setFetchedThreadMsgs((prev) => ({ ...prev, [activeThreadKey]: clean }));
+      })
+      .catch((err) => {
+        if (cancelled || !here.current) return;
+        setThreadFetchError((err as Error)?.message || 'Unable to load thread');
       })
       .finally(() => {
         if (!cancelled && here.current) setThreadFetchBusy(false);
       });
     return () => { cancelled = true; };
-  }, [activeThreadId, api, threadFetchRev]);
+  }, [activeThreadId, activeThreadKey, api, threadFetchRev]);
 
   const savedThreads = useMemo(
     () => sortPinnedThreads(pinnedIds, threadsById, pinnedMeta),
@@ -765,14 +763,16 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   );
 
   const togglePin = (threadId: string, meta?: PinnedThreadMeta) => {
+    const key = threadKeyOf(threadId);
+    const nextMeta = meta ? { ...pinnedMeta, [threadId]: meta } : pinnedMeta;
     setPinnedIds((prev) => {
-      const exists = prev.includes(threadId);
-      const next = exists ? prev.filter((id) => id !== threadId) : [threadId, ...prev];
-      savePinnedIds(next);
+      const exists = prev.some((id) => threadKeyOf(id) === key);
+      const next = exists ? prev.filter((id) => threadKeyOf(id) !== key) : [threadId, ...prev];
+      savePinnedEntries(next, nextMeta);
       return next;
     });
     if (meta) {
-      setPinnedMeta((prev) => ({ ...prev, [threadId]: meta }));
+      setPinnedMeta(nextMeta);
     }
   };
 
@@ -793,14 +793,20 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
 
   const ack = async (m: BoardMessage) => {
     const agent = ackAgent(m);
+    let res: any;
     try {
-      await currentFrame.api.post('/api/messages/ack', { agent_id: agent, message_id: m.id });
+      res = await currentFrame.api.post('/api/messages/ack', { agent_id: agent, message_id: m.id });
     } catch (err) {
       if (!here.current) return;
       ui.emitToast((err as Error)?.message || 'Ack failed', 'danger');
       return;
     }
     if (!here.current) return;
+    const ackedList = Array.isArray(res?.acked) ? res.acked : [];
+    if (!ackedList.includes(m.id)) {
+      ui.emitToast(`Could not acknowledge ${m.id} (missing or session-pinned).`, 'warn');
+      return;
+    }
     ui.emitToast(`Acknowledged message as ${agent}`, 'ok');
     refreshActiveThread();
     await everything();
@@ -1243,8 +1249,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             threadId={activeThreadId}
             loading={threadFetchBusy}
             error={threadFetchError}
-            truncated={Boolean(threadTruncatedById[activeThreadId])}
-            pinned={pinnedIds.includes(activeThreadId)}
+            truncated={Boolean(threadTruncatedById[activeThreadKey])}
+            pinned={pinnedIds.some((id) => threadKeyOf(id) === activeThreadKey)}
             agentMap={agentMap}
             agents={agents}
             onClose={() => setActiveThreadId('')}

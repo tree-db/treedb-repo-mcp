@@ -102,6 +102,10 @@ export function threadIdOf(msg: Partial<BoardMessage>): string {
   return tid || String(msg.id || '').trim();
 }
 
+export function threadKeyOf(id: string | undefined): string {
+  return String(id || '').trim().toLowerCase();
+}
+
 export function isBroadcastMessage(msg: Partial<BoardMessage>): boolean {
   return Boolean(msg.broadcast || msg.to_agent_id === '*');
 }
@@ -163,8 +167,6 @@ export function buildBetaMessagesPath(
   const params = new URLSearchParams();
   params.set('limit', BETA_FETCH_LIMIT);
   if (st.repo) params.set('repo', st.repo);
-  if (filters.priority && filters.priority !== 'all') params.set('priority', filters.priority);
-  if (st.search && st.search.trim()) params.set('q', st.search.trim());
   if (st.window && st.window !== 'all') params.set('window', st.window);
   if (filters.includeExpired) params.set('include_expired', 'true');
   return '/api/messages?' + params.toString();
@@ -203,23 +205,37 @@ export function buildChannels(messages: BoardMessage[], scopeRepo = ''): BoardCh
 }
 
 export function groupThreads(messages: BoardMessage[]): BoardThread[] {
-  const buckets = new Map<string, BoardMessage[]>();
+  const buckets = new Map<string, { displayId: string; hasExactRoot: boolean; list: BoardMessage[] }>();
   for (const m of messages) {
     if (!m || !m.id) continue;
     const tid = threadIdOf(m);
-    const list = buckets.get(tid);
-    if (list) list.push(m);
-    else buckets.set(tid, [m]);
+    const key = threadKeyOf(tid);
+    const isRoot = threadKeyOf(m.id) === key;
+    const bucket = buckets.get(key);
+    if (bucket) {
+      bucket.list.push(m);
+      if (isRoot && !bucket.hasExactRoot) {
+        bucket.displayId = String(m.id).trim();
+        bucket.hasExactRoot = true;
+      }
+    } else {
+      buckets.set(key, {
+        displayId: isRoot ? String(m.id).trim() : tid,
+        hasExactRoot: isRoot,
+        list: [m],
+      });
+    }
   }
 
   const threads: BoardThread[] = [];
-  for (const [id, list] of buckets.entries()) {
-    const sorted = [...list].sort((a, b) => {
+  for (const [key, bucket] of buckets.entries()) {
+    const id = bucket.displayId;
+    const sorted = [...bucket.list].sort((a, b) => {
       const diff = msgTimestampMs(a) - msgTimestampMs(b);
       if (diff !== 0) return diff;
       return String(a.id).localeCompare(String(b.id));
     });
-    const rootIdx = sorted.findIndex((m) => m.id === id);
+    const rootIdx = sorted.findIndex((m) => threadKeyOf(m.id) === key);
     const root = rootIdx >= 0 ? sorted[rootIdx] : sorted[0];
     const replies = sorted.filter((m) => m !== root);
     const participantsSet = new Set<string>();
@@ -314,13 +330,18 @@ export function sortPinnedThreads(
   threadsById: Map<string, BoardThread>,
   metaById: Record<string, PinnedThreadMeta>,
 ): PinnedThreadMeta[] {
+  const byKey = new Map<string, BoardThread>();
+  for (const [k, v] of threadsById.entries()) byKey.set(threadKeyOf(k), v);
+  const metaByKey = new Map<string, PinnedThreadMeta>();
+  for (const [k, v] of Object.entries(metaById)) metaByKey.set(threadKeyOf(k), v);
   const items: PinnedThreadMeta[] = [];
   for (const id of pinnedIds) {
-    const live = threadsById.get(id);
+    const key = threadKeyOf(id);
+    const live = byKey.get(key);
     if (live) {
       items.push(pinnedMetaOf(live));
-    } else if (metaById[id]) {
-      items.push(metaById[id]);
+    } else if (metaByKey.has(key)) {
+      items.push(metaByKey.get(key)!);
     } else {
       items.push({ id, subject: id, channel: '#all', replyCount: 0, lastAt: 0 });
     }
@@ -366,24 +387,70 @@ export function sortAgentsByPresence(agents: BoardAgent[]): BoardAgent[] {
   });
 }
 
-export function loadPinnedIds(): string[] {
+export function loadPinnedEntries(): { ids: string[]; meta: Record<string, PinnedThreadMeta> } {
   try {
     const raw = localStorage.getItem(PINNED_STORAGE_KEY);
-    if (!raw) return [];
+    if (!raw) return { ids: [], meta: {} };
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return [...new Set(parsed.map((v) => String(v || '').trim()).filter(Boolean))];
+    if (!Array.isArray(parsed)) return { ids: [], meta: {} };
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    const meta: Record<string, PinnedThreadMeta> = {};
+    for (const entry of parsed) {
+      if (typeof entry === 'string') {
+        const id = entry.trim();
+        const key = threadKeyOf(id);
+        if (!id || seen.has(key)) continue;
+        seen.add(key);
+        ids.push(id);
+      } else if (entry && typeof entry === 'object' && typeof (entry as PinnedThreadMeta).id === 'string') {
+        const m = entry as PinnedThreadMeta;
+        const id = m.id.trim();
+        const key = threadKeyOf(id);
+        if (!id || seen.has(key)) continue;
+        seen.add(key);
+        ids.push(id);
+        meta[id] = {
+          id,
+          subject: String(m.subject || id),
+          channel: String(m.channel || '#all'),
+          replyCount: Number.isFinite(Number(m.replyCount)) ? Number(m.replyCount) : 0,
+          lastAt: Number.isFinite(Number(m.lastAt)) ? Number(m.lastAt) : 0,
+        };
+      }
+    }
+    return { ids, meta };
   } catch {
-    return [];
+    return { ids: [], meta: {} };
   }
 }
 
-export function savePinnedIds(ids: string[]): void {
+export function savePinnedEntries(ids: string[], meta: Record<string, PinnedThreadMeta>): void {
   try {
-    localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([...new Set(ids)]));
+    const seen = new Set<string>();
+    const out: PinnedThreadMeta[] = [];
+    const metaByKey = new Map<string, PinnedThreadMeta>();
+    for (const [k, v] of Object.entries(meta)) metaByKey.set(threadKeyOf(k), v);
+    for (const rawId of ids) {
+      const id = String(rawId || '').trim();
+      const key = threadKeyOf(id);
+      if (!id || seen.has(key)) continue;
+      seen.add(key);
+      out.push(metaByKey.get(key) || { id, subject: id, channel: '#all', replyCount: 0, lastAt: 0 });
+    }
+    localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(out));
   } catch {
     // Ignore storage errors (private mode / quota).
   }
+}
+
+export function loadPinnedIds(): string[] {
+  return loadPinnedEntries().ids;
+}
+
+export function savePinnedIds(ids: string[]): void {
+  const existing = loadPinnedEntries().meta;
+  savePinnedEntries(ids, existing);
 }
 
 export function loadDensity(): DensityMode {

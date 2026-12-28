@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import page from '../src/pages/messages_beta';
 import {
+  buildBetaMessagesPath,
   buildChannels,
   composerTargetFor,
   DENSITY_STORAGE_KEY,
   draftKeyFor,
   filterThreads,
   groupThreads,
+  loadPinnedEntries,
   PINNED_STORAGE_KEY,
   presenceOf,
   replyRecipientFor,
@@ -57,6 +59,7 @@ const setVal = async (id: string, value: string, event = 'input') => {
 
 beforeEach(() => {
   localStorage.clear();
+  api.get.mockResolvedValue({ messages: [] });
 });
 
 afterEach(() => {
@@ -108,6 +111,26 @@ test('pure rules build channels, group threads, classify presence, and sort pins
   const threadMap = new Map(threads.map((th) => [th.id, th]));
   const sortedPins = sortPinnedThreads(['m1', 'm3'], threadMap, {});
   expect(sortedPins.map((p) => p.id)).toEqual(['m3', 'm1']);
+
+  // Case-insensitive thread grouping merges mixed-case thread IDs into one conversation.
+  const mixed = groupThreads([
+    message('Build-CI', { subject: 'CI issue', created_at: NOW - 20 }),
+    message('rep-ci', { thread_id: 'build-ci', from_agent_id: 'worker-1', created_at: NOW - 10 }),
+  ]);
+  expect(mixed).toHaveLength(1);
+  expect(mixed[0].id).toBe('Build-CI');
+  expect(mixed[0].replyCount).toBe(1);
+
+  // buildBetaMessagesPath keeps priority/search client-side so full conversations stay intact.
+  expect(buildBetaMessagesPath({ state: { repo: 'org/a', search: 'urgent-word', window: '24h' } }, { priority: 'urgent', includeExpired: false }))
+    .toBe('/api/messages?limit=200&repo=org%2Fa&window=24h');
+
+  // Legacy string-only pin storage migrates cleanly alongside metadata entries.
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(['legacy-id', { id: 'saved-1', subject: 'Saved', channel: '#all', replyCount: 2, lastAt: 100 }]));
+  expect(loadPinnedEntries()).toEqual({
+    ids: ['legacy-id', 'saved-1'],
+    meta: { 'saved-1': { id: 'saved-1', subject: 'Saved', channel: '#all', replyCount: 2, lastAt: 100 } },
+  });
 });
 
 test('messages_beta is registered in shell state with unique heading', () => {
@@ -222,10 +245,12 @@ test('supports channel switching, DM scoping, sender filter, pin persistence, an
   await tick();
   expect($$('[data-thread-card]').map((el) => el.dataset.threadCard)).toEqual(['t2']);
 
-  // Pin thread t2 and verify localStorage persistence + Saved Threads rail
+  // Pin thread t2 and verify persisted metadata + Saved Threads rail
   $('[data-pin-thread="t2"]').click();
   await tick();
-  expect(JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]')).toEqual(['t2']);
+  const savedPins = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(savedPins).toHaveLength(1);
+  expect(savedPins[0]).toMatchObject({ id: 't2', subject: 'Beta DM', channel: 'org/b', replyCount: 0 });
   expect($('[data-saved-thread="t2"]')).toBeTruthy();
 
   // Unpin via Saved Threads rail remove button
