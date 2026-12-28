@@ -653,6 +653,15 @@ func (s *Store) Config() config.Config {
 	return cfg
 }
 
+// DBDir returns the physical TreeDB storage directory (<data_dir>/treedb),
+// excluding sibling directories such as gh-cache/.
+func (s *Store) DBDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.cfg.DBDir()
+}
+
 // SetAliases atomically updates the configured repository aliases visible via
 // Config() so aliases added after mount take effect for subsequent operations
 // such as alias-aware GitHub repo-rename migration.

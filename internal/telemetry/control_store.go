@@ -760,6 +760,29 @@ func (c *ControlStore) syncDurableOnce() error {
 	return err
 }
 
+// DBDir returns the physical TreeDB storage directory (<dir>/db).
+func (c *ControlStore) DBDir() string {
+	if c == nil || strings.TrimSpace(c.dir) == "" {
+		return ""
+	}
+	return filepath.Join(c.dir, "db")
+}
+
+// Checkpoint flushes all pending collection writes and commits an explicit
+// TreeDB backend checkpoint barrier. It rejects nil or closed stores so
+// callers cannot silently treat a skipped checkpoint as durable.
+func (c *ControlStore) Checkpoint() error {
+	if c == nil {
+		return errors.New("telemetry: cannot checkpoint nil control store")
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return errors.New("telemetry: cannot checkpoint closed control store")
+	}
+	return c.checkpointDurable()
+}
+
 // checkpointDurable serializes a full FlushAll + backend.Checkpoint boundary
 // for maintenance callers (such as CompactIfNeeded) that require durable roots
 // to be published to index.db, escalating once under writeMu on a retriable

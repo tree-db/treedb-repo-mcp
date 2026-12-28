@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -1008,4 +1010,212 @@ func TestRunOncePropagatesCancellationOnFinalTarget(t *testing.T) {
 	if sum.TargetsRun != 1 || sum.TargetsFailed != 1 || sum.CompletedAt.IsZero() {
 		t.Fatalf("expected accumulated summary preserved, got %+v", sum)
 	}
+}
+
+func TestRunOnceAfterStopAndRestart(t *testing.T) {
+	db, dbDir := openTestDB(t)
+	writeWaveAndCheckpoint(t, db, "stop-restart", 10)
+	backend, _, _, _ := newMeteredFS(t)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	mgr, err := NewManager(Options{
+		Backend:  backend,
+		Interval: time.Hour,
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "t",
+				Prefix:   "t",
+				LocalDir: dbDir,
+				Checkpoint: func(ctx context.Context) error {
+					select {
+					case <-entered:
+					default:
+						close(entered)
+					}
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					return nil
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Start a run, call Stop() concurrently, and verify Stop() cancels/waits cleanly
+	// and subsequent retained-pointer RunOnce calls fail closed with ErrManagerStopped.
+	ctx := context.Background()
+	runErrCh := make(chan error, 1)
+	go func() {
+		_, err := mgr.RunOnce(ctx, "")
+		runErrCh <- err
+	}()
+	<-entered
+
+	mgr.Stop()
+	close(release)
+	if err := <-runErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected in-flight RunOnce canceled by Stop, got %v", err)
+	}
+
+	if _, err := mgr.RunOnce(ctx, ""); !errors.Is(err, ErrManagerStopped) {
+		t.Fatalf("expected ErrManagerStopped after Stop, got %v", err)
+	}
+
+	// Start clears stopped flag cleanly so restarts work.
+	mgr.Start(ctx)
+	defer mgr.Stop()
+	sum, err := mgr.RunOnce(ctx, "")
+	if err != nil {
+		t.Fatalf("expected RunOnce after restart to succeed, got %v", err)
+	}
+	if sum.TargetsOK != 1 {
+		t.Fatalf("expected 1 target OK after restart, got %+v", sum)
+	}
+}
+
+func TestRunOnceTargetNotFound(t *testing.T) {
+	_, dbDir := openTestDB(t)
+	backend, _, _, _ := newMeteredFS(t)
+
+	mgr, err := NewManager(Options{
+		Backend: backend,
+		TargetsFn: func() []Target {
+			return []Target{{Name: "alpha", Prefix: "alpha", LocalDir: dbDir}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if _, err := mgr.RunOnce(context.Background(), "missing"); !errors.Is(err, ErrTargetNotFound) {
+		t.Fatalf("expected ErrTargetNotFound for unmatched non-empty filter, got %v", err)
+	}
+
+	// Empty filter on empty inventory retains nil-error no-op behavior.
+	emptyMgr, err := NewManager(Options{
+		Backend:   backend,
+		TargetsFn: func() []Target { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	sum, err := emptyMgr.RunOnce(context.Background(), "")
+	if err != nil {
+		t.Fatalf("expected nil error for empty target filter on empty inventory, got %v", err)
+	}
+	if sum.TargetsRun != 0 {
+		t.Fatalf("expected 0 targets run, got %+v", sum)
+	}
+	if _, err := emptyMgr.RunOnce(context.Background(), "missing"); !errors.Is(err, ErrTargetNotFound) {
+		t.Fatalf("expected ErrTargetNotFound for unmatched filter on empty inventory, got %v", err)
+	}
+}
+
+func TestStageDirIsolatesSegmentRolloverAndRestores(t *testing.T) {
+	db, dbDir := openTestDB(t)
+	writeWaveAndCheckpoint(t, db, "wave1", 25)
+	backend, _, _, _ := newMeteredFS(t)
+
+	var cleanupCalled atomic.Bool
+	mgr, err := NewManager(Options{
+		Backend:    backend,
+		BasePrefix: "stage-test",
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "db1",
+				Prefix:   "db1",
+				LocalDir: dbDir,
+				StageDir: func(ctx context.Context) (string, func(), error) {
+					if err := db.Checkpoint(); err != nil {
+						return "", nil, err
+					}
+					stageDir := t.TempDir()
+					if err := copyDirRecursive(dbDir, stageDir); err != nil {
+						return "", nil, err
+					}
+					// Force a segment rollover + new checkpoint on the live DB right
+					// after staging returns, simulating rollover before upload walks.
+					writeWaveAndCheckpoint(t, db, "wave2", 30)
+					return stageDir, func() { cleanupCalled.Store(true) }, nil
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	sum, err := mgr.RunOnce(context.Background(), "")
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if sum.TargetsOK != 1 || sum.TargetsFailed != 0 {
+		t.Fatalf("expected 1 target OK, got %+v", sum)
+	}
+	if !cleanupCalled.Load() {
+		t.Fatal("expected StageDir cleanup callback to be invoked")
+	}
+
+	// Restore snapshot into a fresh directory and verify wave1 is intact and
+	// wave2 (committed after StageDir cut) is NOT partially referenced.
+	restoreDir := filepath.Join(t.TempDir(), "restored")
+	if _, _, err := objstore.RestoreSnapshot(context.Background(), backend, "stage-test/db1", restoreDir); err != nil {
+		t.Fatalf("RestoreSnapshot: %v", err)
+	}
+	rDB, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, restoreDir))
+	if err != nil {
+		t.Fatalf("open restored DB: %v", err)
+	}
+	defer rDB.Close()
+
+	val, err := rDB.Get([]byte("k/wave1/00000"))
+	if err != nil || len(val) == 0 {
+		t.Fatalf("expected k/wave1/00000 in restored DB, got val=%q err=%v", val, err)
+	}
+	if val2, err2 := rDB.Get([]byte("k/wave2/00000")); err2 == nil && len(val2) > 0 {
+		t.Fatalf("expected k/wave2/00000 absent from staged wave1 snapshot, got %q", val2)
+	}
+}
+
+func copyDirRecursive(srcDir, dstDir string) error {
+	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if info.IsDir() {
+			if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
+				return filepath.SkipDir
+			}
+			return os.MkdirAll(filepath.Join(dstDir, rel), 0o700)
+		}
+		base := filepath.Base(path)
+		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".tmp") || strings.HasSuffix(base, ".lock") {
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(dstDir, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return err
+		}
+		return os.WriteFile(dst, data, 0o600)
+	})
 }

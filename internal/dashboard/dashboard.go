@@ -857,6 +857,12 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 	case "/api/auto-reviews/run":
 		h.handleAutoReviewsRun(w, r)
 
+	case "/api/s3":
+		h.handleS3Status(w, r)
+
+	case "/api/s3/backup":
+		h.handleS3Backup(w, r)
+
 	case "/api/overview":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
