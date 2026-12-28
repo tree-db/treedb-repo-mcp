@@ -342,6 +342,7 @@ interface ThreadPanelProps {
   onCopyId: (id: string) => void;
   onAck: (m: BoardMessage) => Promise<void>;
   onReplySent: () => Promise<void>;
+  onRetry: () => void;
 }
 
 function ThreadPanel({
@@ -357,6 +358,7 @@ function ThreadPanel({
   onCopyId,
   onAck,
   onReplySent,
+  onRetry,
 }: ThreadPanelProps) {
   const { api, ui } = useFrame();
   const [replyBody, setReplyBody] = useState('');
@@ -475,7 +477,7 @@ function ThreadPanel({
 
       <div className="msgb-thread-timeline">
         {loading && !thread && <Skeleton rows={3} />}
-        {error && !thread && <ErrorState message={error} retry={() => void onReplySent()} />}
+        {error && !thread && <ErrorState message={error} retry={onRetry} />}
         {thread && thread.all.map((m, idx) => {
           const sender = String(m.from_agent_id || 'unknown');
           const agent = agentMap.get(sender);
@@ -579,8 +581,10 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => loadPinnedIds());
   const [pinnedMeta, setPinnedMeta] = useState<Record<string, PinnedThreadMeta>>({});
   const [fetchedThreadMsgs, setFetchedThreadMsgs] = useState<Record<string, BoardMessage[]>>({});
+  const [threadFetchRev, setThreadFetchRev] = useState(0);
   const [threadFetchBusy, setThreadFetchBusy] = useState(false);
   const [threadFetchError, setThreadFetchError] = useState('');
+  const refreshActiveThread = () => setThreadFetchRev((n) => n + 1);
   const [draftsByKey, setDraftsByKey] = useState<Record<string, DraftState>>({});
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [composerStatus, setComposerStatus] = useState<{ text: string; tone: string }>({ text: '', tone: 'neutral' });
@@ -682,8 +686,17 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     const extra = fetchedThreadMsgs[activeThreadId];
     if (fromFeed && extra) {
       const merged = new Map<string, BoardMessage>();
-      for (const m of fromFeed.all) merged.set(m.id, m);
-      for (const m of extra) merged.set(m.id, m);
+      const put = (m: BoardMessage) => {
+        const cur = merged.get(m.id);
+        if (!cur) {
+          merged.set(m.id, m);
+          return;
+        }
+        const ackCount = Math.max(cur.ack_count ?? 0, m.ack_count ?? 0);
+        merged.set(m.id, { ...cur, ...m, ack_count: ackCount });
+      };
+      for (const m of extra) put(m);
+      for (const m of fromFeed.all) put(m);
       return groupThreads([...merged.values()]).find((t) => t.id === activeThreadId) || fromFeed;
     }
     if (fromFeed) return fromFeed;
@@ -732,7 +745,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         if (!cancelled && here.current) setThreadFetchBusy(false);
       });
     return () => { cancelled = true; };
-  }, [activeThreadId, api]);
+  }, [activeThreadId, api, threadFetchRev]);
 
   const savedThreads = useMemo(
     () => sortPinnedThreads(pinnedIds, threadsById, pinnedMeta),
@@ -777,6 +790,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     }
     if (!here.current) return;
     ui.emitToast(`Acknowledged message as ${agent}`, 'ok');
+    refreshActiveThread();
     await everything();
   };
 
@@ -1224,7 +1238,14 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             onTogglePin={() => togglePin(activeThreadId, activeThread ? pinnedMetaOf(activeThread) : undefined)}
             onCopyId={(id) => void copyId(id)}
             onAck={ack}
-            onReplySent={everything}
+            onReplySent={() => {
+              refreshActiveThread();
+              return everything();
+            }}
+            onRetry={() => {
+              refreshActiveThread();
+              void everything();
+            }}
           />
         )}
       </div>
