@@ -1176,3 +1176,204 @@ func TestStore_MarkResult_ClaimTokenFence(t *testing.T) {
 		t.Fatalf("reopened record mismatch: %+v", reopened)
 	}
 }
+
+func TestStore_ListPagePaginationAndFilters(t *testing.T) {
+	t.Parallel()
+
+	st, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	type seed struct {
+		repo     string
+		pr       int
+		headSHA  string
+		baseSHA  string
+		title    string
+		runner   string
+		model    string
+		status   string
+		summary  string
+		errMsg   string
+		created  time.Time
+		findings int
+	}
+	seeds := []seed{
+		{
+			repo: "tree-db/alpha", pr: 11,
+			headSHA: "aaaa1111" + strings.Repeat("0", 32),
+			baseSHA: "bbbb1111" + strings.Repeat("0", 32),
+			title:   "Fix compaction race", runner: "agy", model: "gemini-2.5-pro",
+			status: autoreview.StatusCompleted, summary: "Clean compaction fix",
+			created: t0.Add(1 * time.Minute), findings: 1,
+		},
+		{
+			repo: "tree-db/alpha", pr: 22,
+			headSHA: "aaaa2222" + strings.Repeat("0", 32),
+			baseSHA: "bbbb2222" + strings.Repeat("0", 32),
+			title:   "Add pagination API", runner: "claude", model: "claude-sonnet-4",
+			status: autoreview.StatusShadow, summary: "Looks solid",
+			created: t0.Add(2 * time.Minute), findings: 0,
+		},
+		{
+			repo: "tree-db/beta", pr: 33,
+			headSHA: "cccc3333" + strings.Repeat("0", 32),
+			baseSHA: "dddd3333" + strings.Repeat("0", 32),
+			title:   "Refactor WAL replay", runner: "agy", model: "gemini-2.5-flash",
+			status: autoreview.StatusFailed, errMsg: "upstream quota exhausted",
+			created: t0.Add(3 * time.Minute),
+		},
+		{
+			repo: "tree-db/beta", pr: 44,
+			headSHA: "cccc4444" + strings.Repeat("0", 32),
+			baseSHA: "dddd4444" + strings.Repeat("0", 32),
+			title:   "Tune cache threshold", runner: "claude", model: "claude-sonnet-4",
+			status: autoreview.StatusCompleted, summary: "Minor doc nit",
+			created: t0.Add(4 * time.Minute), findings: 2,
+		},
+		{
+			repo: "tree-db/alpha", pr: 55,
+			headSHA: "eeee5555" + strings.Repeat("0", 32),
+			baseSHA: "ffff5555" + strings.Repeat("0", 32),
+			title:   "Remove legacy slab", runner: "codex", model: "gpt-5",
+			status: autoreview.StatusDryRun, summary: "Verified removal",
+			created: t0.Add(5 * time.Minute),
+		},
+	}
+
+	ids := make([]string, len(seeds))
+	for i, sd := range seeds {
+		out, err := st.TryClaim(sd.repo, sd.pr, sd.headSHA, autoreview.ClaimOptions{
+			BaseSHA: sd.baseSHA,
+			PRTitle: sd.title,
+			Mode:    "shadow",
+			Runner:  sd.runner,
+			Model:   sd.model,
+			Now:     sd.created,
+		})
+		if err != nil || !out.Claimed {
+			t.Fatalf("seed %d TryClaim: claimed=%v err=%v", i, out.Claimed, err)
+		}
+		if _, err := st.MarkResult(out.Record.ID, autoreview.ResultUpdate{
+			Status:        sd.status,
+			FindingsCount: sd.findings,
+			Summary:       sd.summary,
+			Error:         sd.errMsg,
+			Now:           sd.created.Add(time.Second),
+		}); err != nil {
+			t.Fatalf("seed %d MarkResult: %v", i, err)
+		}
+		ids[i] = out.Record.ID
+	}
+
+	// Pagination: newest first is [4, 3, 2, 1, 0].
+	p1, tot1, err := st.ListPage(autoreview.ListFilter{Limit: 2, Offset: 0})
+	if err != nil || tot1 != 5 || len(p1) != 2 || p1[0].ID != ids[4] || p1[1].ID != ids[3] {
+		t.Fatalf("page 1 = len=%d total=%d ids=%v err=%v", len(p1), tot1, []string{p1[0].ID, p1[1].ID}, err)
+	}
+	p2, tot2, err := st.ListPage(autoreview.ListFilter{Limit: 2, Offset: 2})
+	if err != nil || tot2 != 5 || len(p2) != 2 || p2[0].ID != ids[2] || p2[1].ID != ids[1] {
+		t.Fatalf("page 2 = len=%d total=%d err=%v", len(p2), tot2, err)
+	}
+	p3, tot3, err := st.ListPage(autoreview.ListFilter{Limit: 2, Offset: 4})
+	if err != nil || tot3 != 5 || len(p3) != 1 || p3[0].ID != ids[0] {
+		t.Fatalf("page 3 = len=%d total=%d err=%v", len(p3), tot3, err)
+	}
+	pEmpty, totEmpty, err := st.ListPage(autoreview.ListFilter{Limit: 2, Offset: 10})
+	if err != nil || totEmpty != 5 || len(pEmpty) != 0 {
+		t.Fatalf("page past end = len=%d total=%d err=%v", len(pEmpty), totEmpty, err)
+	}
+	// Negative offset clamps to 0.
+	pNeg, totNeg, err := st.ListPage(autoreview.ListFilter{Limit: 1, Offset: -5})
+	if err != nil || totNeg != 5 || len(pNeg) != 1 || pNeg[0].ID != ids[4] {
+		t.Fatalf("negative offset = len=%d total=%d err=%v", len(pNeg), totNeg, err)
+	}
+	// List delegates cleanly to ListPage.
+	delegated, err := st.List(autoreview.ListFilter{Limit: 2, Offset: 2})
+	if err != nil || len(delegated) != 2 || delegated[0].ID != p2[0].ID || delegated[1].ID != p2[1].ID {
+		t.Fatalf("List delegation mismatch: %+v vs %+v (err=%v)", delegated, p2, err)
+	}
+
+	// HeadSHA prefix vs exact match.
+	shaPref, totPref, err := st.ListPage(autoreview.ListFilter{HeadSHA: "AAAA"})
+	if err != nil || totPref != 2 || len(shaPref) != 2 || shaPref[0].ID != ids[1] || shaPref[1].ID != ids[0] {
+		t.Fatalf("HeadSHA prefix AAAA = len=%d total=%d err=%v", len(shaPref), totPref, err)
+	}
+	shaExact, totExact, err := st.ListPage(autoreview.ListFilter{HeadSHA: seeds[2].headSHA})
+	if err != nil || totExact != 1 || len(shaExact) != 1 || shaExact[0].ID != ids[2] {
+		t.Fatalf("HeadSHA exact = len=%d total=%d err=%v", len(shaExact), totExact, err)
+	}
+
+	// Runner & Model filters (case-insensitive).
+	byRunner, totRunner, err := st.ListPage(autoreview.ListFilter{Runner: "CLAUDE"})
+	if err != nil || totRunner != 2 || len(byRunner) != 2 {
+		t.Fatalf("Runner=CLAUDE = len=%d total=%d err=%v", len(byRunner), totRunner, err)
+	}
+	byModel, totModel, err := st.ListPage(autoreview.ListFilter{Model: "Gemini-2.5-Flash"})
+	if err != nil || totModel != 1 || byModel[0].ID != ids[2] {
+		t.Fatalf("Model=Gemini-2.5-Flash = len=%d total=%d err=%v", len(byModel), totModel, err)
+	}
+
+	// PR filter.
+	byPR, totPR, err := st.ListPage(autoreview.ListFilter{PRNumber: 33})
+	if err != nil || totPR != 1 || byPR[0].ID != ids[2] {
+		t.Fatalf("PRNumber=33 = len=%d total=%d err=%v", len(byPR), totPR, err)
+	}
+
+	// Query substring matching across fields.
+	queryCases := []struct {
+		q      string
+		wantID string
+	}{
+		{"tree-db/beta", ""}, // matches 2 records
+		{"#33", ids[2]},
+		{"44", ids[3]},
+		{"compaction race", ids[0]},
+		{"dddd4444", ids[3]}, // base SHA
+		{"eeee5555", ids[4]}, // head SHA
+		{"minor doc nit", ids[3]},
+		{"quota exhausted", ids[2]},
+		{"codex", ids[4]},
+		{"gpt-5", ids[4]},
+	}
+	for _, tc := range queryCases {
+		got, tot, err := st.ListPage(autoreview.ListFilter{Query: tc.q})
+		if err != nil {
+			t.Fatalf("ListPage(Query=%q): %v", tc.q, err)
+		}
+		if tc.wantID == "" {
+			if tot != 2 {
+				t.Fatalf("Query=%q total=%d, want 2", tc.q, tot)
+			}
+			continue
+		}
+		if tot != 1 || len(got) != 1 || got[0].ID != tc.wantID {
+			t.Fatalf("Query=%q got total=%d len=%d (want %s)", tc.q, tot, len(got), tc.wantID)
+		}
+	}
+
+	// SinceUnix filter.
+	bySince, totSince, err := st.ListPage(autoreview.ListFilter{SinceUnix: t0.Add(4 * time.Minute).Unix()})
+	if err != nil || totSince != 2 || len(bySince) != 2 || bySince[0].ID != ids[4] || bySince[1].ID != ids[3] {
+		t.Fatalf("SinceUnix filter = len=%d total=%d err=%v", len(bySince), totSince, err)
+	}
+
+	// Summarize respects shared filters and keeps ByRunnerModel non-nil when empty.
+	sumFiltered, err := st.Summarize(autoreview.ListFilter{Runner: "agy", Query: "quota"})
+	if err != nil {
+		t.Fatalf("Summarize filtered: %v", err)
+	}
+	if sumFiltered.Counts.Total != 1 || sumFiltered.Counts.Failed != 1 || len(sumFiltered.ByRunnerModel) != 1 {
+		t.Fatalf("Summarize filtered mismatch: %+v", sumFiltered)
+	}
+	sumEmpty, err := st.Summarize(autoreview.ListFilter{Query: "does-not-exist-xyz"})
+	if err != nil {
+		t.Fatalf("Summarize empty: %v", err)
+	}
+	if sumEmpty.Counts.Total != 0 || sumEmpty.ByRunnerModel == nil || len(sumEmpty.ByRunnerModel) != 0 {
+		t.Fatalf("Summarize empty must have non-nil empty ByRunnerModel: %+v", sumEmpty)
+	}
+}

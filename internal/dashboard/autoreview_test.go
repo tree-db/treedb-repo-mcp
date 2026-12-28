@@ -241,3 +241,175 @@ func TestDashboardAutoReviewsAPIAndHTMLSafety(t *testing.T) {
 		t.Fatalf("expected 202 on exhausted failed record with force=true, got %d: %s", recForce.Code, recForce.Body.String())
 	}
 }
+
+func TestDashboardAutoReviewsPaginationAndFilters(t *testing.T) {
+	tmp := t.TempDir()
+	rdir := filepath.Join(tmp, "repo")
+	cfg, err := config.DefaultConfig(rdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+
+	reg := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl"),
+		DisableTracesDB: true,
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeShadow,
+			Allowlist: []string{"tree-db/*"},
+		},
+	}
+	md, err := daemon.NewMultiWithRegistry("", reg, []config.NamedRepoConfig{{Name: "tree-db/alpha", Config: cfg}}, "", "", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+	h := dashboard.New(md)
+
+	st := md.AutoReviewStore()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	type seed struct {
+		repo    string
+		pr      int
+		sha     string
+		title   string
+		runner  string
+		model   string
+		status  string
+		summary string
+		created time.Time
+	}
+	seeds := []seed{
+		{
+			repo: "tree-db/alpha", pr: 1, sha: "1111aaaa" + strings.Repeat("0", 32),
+			title: "Old PR", runner: "agy", model: "gemini-2.5-pro",
+			status: autoreview.StatusCompleted, summary: "Old summary",
+			created: now.Add(-10 * 24 * time.Hour),
+		},
+		{
+			repo: "tree-db/alpha", pr: 2, sha: "2222aaaa" + strings.Repeat("0", 32),
+			title: "Week PR", runner: "claude", model: "claude-sonnet-4",
+			status: autoreview.StatusFailed, summary: "Timeout error",
+			created: now.Add(-3 * 24 * time.Hour),
+		},
+		{
+			repo: "tree-db/beta", pr: 3, sha: "3333bbbb" + strings.Repeat("0", 32),
+			title: "Recent search target", runner: "agy", model: "gemini-2.5-flash",
+			status: autoreview.StatusShadow, summary: "Shadow ok",
+			created: now.Add(-2 * time.Hour),
+		},
+		{
+			repo: "tree-db/alpha", pr: 4, sha: "4444bbbb" + strings.Repeat("0", 32),
+			title: "Latest PR", runner: "claude", model: "claude-sonnet-4",
+			status: autoreview.StatusCompleted, summary: "All clean",
+			created: now.Add(-10 * time.Minute),
+		},
+	}
+	for i, sd := range seeds {
+		out, err := st.TryClaim(sd.repo, sd.pr, sd.sha, autoreview.ClaimOptions{
+			PRTitle: sd.title,
+			Mode:    "shadow",
+			Runner:  sd.runner,
+			Model:   sd.model,
+			Now:     sd.created,
+		})
+		if err != nil || !out.Claimed {
+			t.Fatalf("seed %d TryClaim: claimed=%v err=%v", i, out.Claimed, err)
+		}
+		if _, err := st.MarkResult(out.Record.ID, autoreview.ResultUpdate{
+			Status:  sd.status,
+			Summary: sd.summary,
+			Now:     sd.created.Add(time.Second),
+		}); err != nil {
+			t.Fatalf("seed %d MarkResult: %v", i, err)
+		}
+	}
+
+	type apiResp struct {
+		Total   int                       `json:"total"`
+		Offset  int                       `json:"offset"`
+		Limit   int                       `json:"limit"`
+		HasMore bool                      `json:"has_more"`
+		Counts  autoreview.ReviewCounts   `json:"counts"`
+		Rollups autoreview.ReviewSummary  `json:"rollups"`
+		Items   []autoreview.ReviewRecord `json:"items"`
+	}
+	get := func(path string) apiResp {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		var resp apiResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal %s: %v", path, err)
+		}
+		if resp.Rollups.ByRunnerModel == nil {
+			t.Fatalf("GET %s returned nil rollups.by_runner_model", path)
+		}
+		return resp
+	}
+
+	// Default pagination metadata.
+	def := get("/api/auto-reviews")
+	if def.Total != 4 || def.Offset != 0 || def.Limit != 50 || def.HasMore || len(def.Items) != 4 {
+		t.Fatalf("default GET unexpected: %+v", def)
+	}
+
+	// Limit + offset + has_more.
+	p1 := get("/api/auto-reviews?limit=2&offset=0")
+	if p1.Total != 4 || p1.Offset != 0 || p1.Limit != 2 || !p1.HasMore || len(p1.Items) != 2 || p1.Items[0].PRNumber != 4 || p1.Items[1].PRNumber != 3 {
+		t.Fatalf("page 1 unexpected: %+v", p1)
+	}
+	p2 := get("/api/auto-reviews?limit=2&offset=2")
+	if p2.Total != 4 || p2.Offset != 2 || p2.Limit != 2 || p2.HasMore || len(p2.Items) != 2 || p2.Items[0].PRNumber != 2 || p2.Items[1].PRNumber != 1 {
+		t.Fatalf("page 2 unexpected: %+v", p2)
+	}
+
+	// Status filters items & total, NOT counts (so status chips keep showing all statuses).
+	byStatus := get("/api/auto-reviews?repo=tree-db/alpha&status=failed")
+	if byStatus.Total != 1 || len(byStatus.Items) != 1 || byStatus.Items[0].PRNumber != 2 {
+		t.Fatalf("status=failed unexpected: %+v", byStatus)
+	}
+	if byStatus.Counts.Total != 3 || byStatus.Counts.Completed != 2 || byStatus.Counts.Failed != 1 {
+		t.Fatalf("counts should ignore status filter: %+v", byStatus.Counts)
+	}
+
+	// PR, SHA prefix, runner, model, and q filters.
+	if r := get("/api/auto-reviews?pr=3"); r.Total != 1 || r.Items[0].PRNumber != 3 {
+		t.Fatalf("pr=3 unexpected: %+v", r)
+	}
+	if r := get("/api/auto-reviews?sha=2222aa"); r.Total != 1 || r.Items[0].PRNumber != 2 {
+		t.Fatalf("sha prefix unexpected: %+v", r)
+	}
+	if r := get("/api/auto-reviews?runner=claude&model=claude-sonnet-4"); r.Total != 2 || r.Counts.Total != 2 {
+		t.Fatalf("runner+model unexpected: %+v", r)
+	}
+	if r := get("/api/auto-reviews?q=search+target"); r.Total != 1 || r.Items[0].PRNumber != 3 || r.Counts.Total != 1 {
+		t.Fatalf("q search unexpected: %+v", r)
+	}
+
+	// Since filter: duration (24h, 7d) and unix timestamp.
+	if r := get("/api/auto-reviews?since=24h"); r.Total != 2 || r.Counts.Total != 2 {
+		t.Fatalf("since=24h unexpected: total=%d counts=%d", r.Total, r.Counts.Total)
+	}
+	if r := get("/api/auto-reviews?since=7d"); r.Total != 3 || r.Counts.Total != 3 {
+		t.Fatalf("since=7d unexpected: total=%d counts=%d", r.Total, r.Counts.Total)
+	}
+	unixCutoff := now.Add(-1 * time.Hour).Unix()
+	if r := get(fmt.Sprintf("/api/auto-reviews?since=%d", unixCutoff)); r.Total != 1 || r.Items[0].PRNumber != 4 {
+		t.Fatalf("since=%d unexpected: %+v", unixCutoff, r)
+	}
+
+	// Limit capped at 200; empty query keeps by_runner_model non-nil.
+	empty := get("/api/auto-reviews?limit=999&q=no-such-match")
+	if empty.Limit != 200 || empty.Total != 0 || len(empty.Items) != 0 || empty.HasMore {
+		t.Fatalf("limit cap / empty query unexpected: %+v", empty)
+	}
+}

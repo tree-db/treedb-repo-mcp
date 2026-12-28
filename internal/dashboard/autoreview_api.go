@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/buger/jsonparser"
 
@@ -71,6 +72,37 @@ func (h *Handler) autoReviewSummary() map[string]any {
 	return out
 }
 
+func parseSinceParam(raw string, now time.Time) (int64, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if v > 0 {
+			return v, true
+		}
+		return 0, false
+	}
+	lower := strings.ToLower(raw)
+	var dur time.Duration
+	if strings.HasSuffix(lower, "d") {
+		numStr := strings.TrimSpace(lower[:len(lower)-1])
+		if days, err := strconv.ParseFloat(numStr, 64); err == nil && days > 0 {
+			dur = time.Duration(days * float64(24*time.Hour))
+		}
+	} else if d, err := time.ParseDuration(lower); err == nil && d > 0 {
+		dur = d
+	}
+	if dur <= 0 {
+		return 0, false
+	}
+	since := now.Add(-dur).Unix()
+	if since < 0 {
+		since = 0
+	}
+	return since, true
+}
+
 func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeAutoReviewError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -93,6 +125,10 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			"counts":               autoreview.ReviewCounts{},
 			"rollups":              autoreview.ReviewSummary{ByRunnerModel: []autoreview.RunnerModelRollup{}},
 			"items":                []autoreview.ReviewRecord{},
+			"total":                0,
+			"offset":               0,
+			"limit":                50,
+			"has_more":             false,
 		})
 		return
 	}
@@ -106,6 +142,22 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	repoFilter := strings.TrimSpace(q.Get("repo"))
 	statusFilter := strings.TrimSpace(q.Get("status"))
+	shaFilter := strings.TrimSpace(q.Get("sha"))
+	runnerFilter := strings.TrimSpace(q.Get("runner"))
+	modelFilter := strings.TrimSpace(q.Get("model"))
+	queryFilter := strings.TrimSpace(q.Get("q"))
+	var prFilter int
+	if rawPR := strings.TrimSpace(q.Get("pr")); rawPR != "" {
+		if v, err := strconv.Atoi(rawPR); err == nil && v > 0 {
+			prFilter = v
+		}
+	}
+	var sinceUnix int64
+	if rawSince := strings.TrimSpace(q.Get("since")); rawSince != "" {
+		if v, ok := parseSinceParam(rawSince, time.Now().UTC()); ok {
+			sinceUnix = v
+		}
+	}
 	limit := 50
 	if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
 		if v, err := strconv.Atoi(rawLim); err == nil && v > 0 {
@@ -115,26 +167,52 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 	if limit > 200 {
 		limit = 200
 	}
+	offset := 0
+	if rawOff := strings.TrimSpace(q.Get("offset")); rawOff != "" {
+		if v, err := strconv.Atoi(rawOff); err == nil && v >= 0 {
+			offset = v
+		}
+	}
 
 	items := []autoreview.ReviewRecord{}
+	total := 0
 	summary := autoreview.ReviewSummary{
 		ByRunnerModel: []autoreview.RunnerModelRollup{},
 	}
 	if st := h.md.AutoReviewStore(); st != nil {
-		if list, err := st.List(autoreview.ListFilter{
-			Repo:   repoFilter,
-			Status: statusFilter,
-			Limit:  limit,
-		}); err == nil && list != nil {
-			items = list
+		listFilter := autoreview.ListFilter{
+			Repo:      repoFilter,
+			PRNumber:  prFilter,
+			HeadSHA:   shaFilter,
+			Status:    statusFilter,
+			Runner:    runnerFilter,
+			Model:     modelFilter,
+			Query:     queryFilter,
+			SinceUnix: sinceUnix,
+			Offset:    offset,
+			Limit:     limit,
 		}
-		if s, err := st.Summarize(autoreview.ListFilter{Repo: repoFilter}); err == nil {
+		if list, tot, err := st.ListPage(listFilter); err == nil {
+			total = tot
+			if list != nil {
+				items = list
+			}
+		}
+		summaryFilter := autoreview.ListFilter{
+			Repo:      repoFilter,
+			Runner:    runnerFilter,
+			Model:     modelFilter,
+			Query:     queryFilter,
+			SinceUnix: sinceUnix,
+		}
+		if s, err := st.Summarize(summaryFilter); err == nil {
 			summary = s
 			if summary.ByRunnerModel == nil {
 				summary.ByRunnerModel = []autoreview.RunnerModelRollup{}
 			}
 		}
 	}
+	hasMore := offset+len(items) < total
 	allowlist := cfg.Allowlist
 	if allowlist == nil {
 		allowlist = []string{}
@@ -160,6 +238,10 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		"counts":               summary.Counts,
 		"rollups":              summary,
 		"items":                items,
+		"total":                total,
+		"offset":               offset,
+		"limit":                limit,
+		"has_more":             hasMore,
 	}
 	if quotaSnap.LastQuotaError != "" {
 		resp["last_quota_error"] = quotaSnap.LastQuotaError
