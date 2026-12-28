@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -182,10 +183,19 @@ func ParseExtendedDuration(raw string) (time.Duration, error) {
 		if err != nil {
 			return 0, fmt.Errorf("invalid duration %q: %w", raw, err)
 		}
+		if math.IsNaN(days) || math.IsInf(days, 0) {
+			return 0, fmt.Errorf("invalid duration %q: must be finite", raw)
+		}
 		if days < 0 {
 			return 0, fmt.Errorf("duration %q must be >= 0", raw)
 		}
-		return time.Duration(days * float64(24*time.Hour)), nil
+		ns := days * float64(24*time.Hour)
+		// float64(math.MaxInt64) rounds up to 0x1p63, so reject ns >= 0x1p63
+		// to prevent int64 wraparound to negative durations.
+		if math.IsNaN(ns) || math.IsInf(ns, 0) || ns >= 0x1p63 {
+			return 0, fmt.Errorf("duration %q overflows time.Duration", raw)
+		}
+		return time.Duration(ns), nil
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil {

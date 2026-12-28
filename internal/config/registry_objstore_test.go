@@ -312,13 +312,16 @@ func TestObjStoreConfig_Validate(t *testing.T) {
 		cfg  ObjStoreConfig
 	}{
 		{"s3 minimal", ObjStoreConfig{Enabled: true, Bucket: "bkt"}},
-		{"r2 with account_id", ObjStoreConfig{Enabled: true, Provider: "r2", Bucket: "bkt", AccountID: "acct1"}},
+		{"r2 with account_id", ObjStoreConfig{Enabled: true, Provider: "r2", Bucket: "bkt", AccountID: "acct-1"}},
+		{"r2 with endpoint_url overriding non-label account_id", ObjStoreConfig{Enabled: true, Provider: "r2", Bucket: "bkt", AccountID: "not used", EndpointURL: "https://r2.example.com"}},
 		{"r2 with endpoint_url", ObjStoreConfig{Enabled: true, Provider: "r2", Bucket: "bkt", EndpointURL: "https://r2.example.com"}},
 		{"minio with endpoint_url", ObjStoreConfig{Enabled: true, Provider: "minio", Bucket: "bkt", EndpointURL: "http://127.0.0.1:9000", UsePathStyle: true}},
 		{"custom with endpoint_url", ObjStoreConfig{Enabled: true, Provider: "custom", Bucket: "bkt", EndpointURL: "https://obj.internal"}},
 		{"gcs minimal", ObjStoreConfig{Enabled: true, Provider: "gcs", Bucket: "bkt"}},
 		{"day durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "1d", MinObjectAge: "7d"}},
 		{"zero durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "0s", MinObjectAge: "0s"}},
+		{"zero day durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "0d", MinObjectAge: "0D"}},
+		{"valid exclude_repos exact and glob", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"Snissn/Legacy", "tmp/*", "repo-[0-9]"}}},
 	}
 	for _, tc := range validCases {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
@@ -335,28 +338,78 @@ func TestObjStoreConfig_Validate(t *testing.T) {
 		{"empty bucket", ObjStoreConfig{Enabled: true, Provider: "s3"}},
 		{"invalid provider", ObjStoreConfig{Enabled: true, Provider: "azure", Bucket: "bkt"}},
 		{"r2 missing account_id and endpoint_url", ObjStoreConfig{Enabled: true, Provider: "r2", Bucket: "bkt"}},
+		{"r2 account_id with space", ObjStoreConfig{Enabled: true, Provider: "r2", Bucket: "bkt", AccountID: "bad account"}},
+		{"r2 account_id with slash", ObjStoreConfig{Enabled: true, Provider: "r2", Bucket: "bkt", AccountID: "bad/account"}},
+		{"r2 account_id with at sign", ObjStoreConfig{Enabled: true, Provider: "r2", Bucket: "bkt", AccountID: "bad@account"}},
+		{"r2 account_id leading hyphen", ObjStoreConfig{Enabled: true, Provider: "r2", Bucket: "bkt", AccountID: "-bad"}},
+		{"r2 account_id trailing hyphen", ObjStoreConfig{Enabled: true, Provider: "r2", Bucket: "bkt", AccountID: "bad-"}},
+		{"r2 account_id too long", ObjStoreConfig{Enabled: true, Provider: "r2", Bucket: "bkt", AccountID: strings.Repeat("a", 64)}},
 		{"minio missing endpoint_url", ObjStoreConfig{Enabled: true, Provider: "minio", Bucket: "bkt"}},
 		{"custom missing endpoint_url", ObjStoreConfig{Enabled: true, Provider: "custom", Bucket: "bkt"}},
 		{"endpoint bad scheme", ObjStoreConfig{Enabled: true, Bucket: "bkt", EndpointURL: "ftp://example.com"}},
+		{"endpoint embedded user and pass", ObjStoreConfig{Enabled: true, Bucket: "bkt", EndpointURL: "https://myuser:s3cr3t@example.com"}},
+		{"endpoint embedded user only", ObjStoreConfig{Enabled: true, Bucket: "bkt", EndpointURL: "https://myuser@example.com"}},
+		{"endpoint embedded empty userinfo", ObjStoreConfig{Enabled: true, Bucket: "bkt", EndpointURL: "https://@example.com"}},
 		{"endpoint missing host", ObjStoreConfig{Enabled: true, Bucket: "bkt", EndpointURL: "https:///path"}},
 		{"endpoint missing hostname", ObjStoreConfig{Enabled: true, Bucket: "bkt", EndpointURL: "http://:9000"}},
 		{"endpoint malformed", ObjStoreConfig{Enabled: true, Bucket: "bkt", EndpointURL: "://bad"}},
 		{"backup_interval invalid", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "notaduration"}},
 		{"backup_interval negative", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "-5m"}},
+		{"backup_interval NaNd", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "NaNd"}},
+		{"backup_interval +Infd", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "+Infd"}},
+		{"backup_interval 106752d", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "106752d"}},
+		{"backup_interval 1000000d", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "1000000d"}},
 		{"min_object_age invalid", ObjStoreConfig{Enabled: true, Bucket: "bkt", MinObjectAge: "soon"}},
 		{"min_object_age negative", ObjStoreConfig{Enabled: true, Bucket: "bkt", MinObjectAge: "-1h"}},
+		{"min_object_age NaNd", ObjStoreConfig{Enabled: true, Bucket: "bkt", MinObjectAge: "NaNd"}},
+		{"min_object_age +Infd", ObjStoreConfig{Enabled: true, Bucket: "bkt", MinObjectAge: "+Infd"}},
+		{"min_object_age 106752d", ObjStoreConfig{Enabled: true, Bucket: "bkt", MinObjectAge: "106752d"}},
+		{"min_object_age 1000000d", ObjStoreConfig{Enabled: true, Bucket: "bkt", MinObjectAge: "1000000d"}},
 		{"keep_recent_snapshots negative", ObjStoreConfig{Enabled: true, Bucket: "bkt", KeepRecentSnapshots: -1}},
 		{"max_targets_per_run negative", ObjStoreConfig{Enabled: true, Bucket: "bkt", MaxTargetsPerRun: -2}},
 		{"prefix dotdot", ObjStoreConfig{Enabled: true, Bucket: "bkt", Prefix: "host/../other"}},
 		{"prefix leading slash", ObjStoreConfig{Enabled: true, Bucket: "bkt", Prefix: "/host185"}},
 		{"prefix backslash", ObjStoreConfig{Enabled: true, Bucket: "bkt", Prefix: `host185\sub`}},
+		{"exclude_repos unclosed bracket", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/sec[ret"}}},
+		{"exclude_repos empty class", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/[]"}}},
+		{"exclude_repos trailing escape", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{`org/bad\`}}},
+		{"exclude_repos reversed range", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"org/[z-a]"}}},
 	}
 	for _, tc := range invalidCases {
 		t.Run("invalid/"+tc.name, func(t *testing.T) {
-			if err := tc.cfg.Validate(); err == nil {
+			err := tc.cfg.Validate()
+			if err == nil {
 				t.Fatalf("expected error for %+v", tc.cfg)
 			}
+			if tc.name == "endpoint embedded user and pass" && (strings.Contains(err.Error(), "myuser") || strings.Contains(err.Error(), "s3cr3t")) {
+				t.Fatalf("endpoint validation error leaked embedded credentials: %v", err)
+			}
 		})
+	}
+}
+
+func TestParseExtendedDuration_AndRepoIdleTTL_EdgeCases(t *testing.T) {
+	for _, raw := range []string{"NaNd", "+Infd", "-Infd", "106752d", "1000000d", "-1d"} {
+		if d, err := ParseExtendedDuration(raw); err == nil {
+			t.Errorf("ParseExtendedDuration(%q) = %v, want error", raw, d)
+		}
+		if d, err := (RegistryConfig{RepoIdleTTL: raw}).EffectiveRepoIdleTTL(); err == nil {
+			t.Errorf("EffectiveRepoIdleTTL(%q) = %v, want error", raw, d)
+		}
+	}
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+	}{
+		{"0d", 0},
+		{"0D", 0},
+		{"0s", 0},
+		{"14d", 14 * 24 * time.Hour},
+	} {
+		got, err := ParseExtendedDuration(tc.raw)
+		if err != nil || got != tc.want {
+			t.Errorf("ParseExtendedDuration(%q) = %v, %v; want %v, nil", tc.raw, got, err, tc.want)
+		}
 	}
 }
 

@@ -57,7 +57,7 @@ type ObjStoreConfig struct {
 	IncludeRepos        *bool    `json:"include_repos,omitempty"`         // default true
 	VerifyPriorObjects  bool     `json:"verify_prior_objects,omitempty"`  // default false
 	MaxTargetsPerRun    int      `json:"max_targets_per_run,omitempty"`   // default 0 (all)
-	ExcludeRepos        []string `json:"exclude_repos,omitempty"`         // exact case-insensitive or path.Match glob patterns
+	ExcludeRepos        []string `json:"exclude_repos,omitempty"`         // exact case-insensitive match or path.Match glob patterns (must be valid glob syntax)
 }
 
 // EffectiveProvider returns the normalized provider name (default "s3").
@@ -203,6 +203,8 @@ func (o *ObjStoreConfig) EffectiveMaxTargetsPerRun() int {
 
 // IsRepoExcluded reports whether name matches any pattern in ExcludeRepos via
 // exact case-insensitive comparison or path.Match on lowercased strings.
+// Validate requires every non-empty pattern to be valid path.Match syntax so
+// malformed globs fail closed instead of silently returning false here.
 func (o *ObjStoreConfig) IsRepoExcluded(name string) bool {
 	if o == nil || len(o.ExcludeRepos) == 0 {
 		return false
@@ -251,9 +253,15 @@ func (o *ObjStoreConfig) Validate() error {
 		return fmt.Errorf("objstore: %s provider requires endpoint_url", provider)
 	}
 	if endpoint != "" {
-		u, err := url.Parse(endpoint)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
-			return fmt.Errorf("objstore.endpoint_url: must be an http or https URL with a host, got %q", o.EndpointURL)
+		if err := validateObjStoreEndpointURL(endpoint, "objstore.endpoint_url"); err != nil {
+			return err
+		}
+	} else if provider == ObjStoreProviderR2 {
+		if !isValidDNSLabel(accountID) {
+			return fmt.Errorf("objstore.account_id: must be a valid DNS hostname label when endpoint_url is empty, got %q", o.AccountID)
+		}
+		if err := validateObjStoreEndpointURL(o.EffectiveEndpointURL(), "objstore.endpoint_url"); err != nil {
+			return err
 		}
 	}
 	if prefix := strings.TrimSpace(o.Prefix); prefix != "" {
@@ -272,6 +280,106 @@ func (o *ObjStoreConfig) Validate() error {
 	}
 	if o.MaxTargetsPerRun < 0 {
 		return fmt.Errorf("objstore.max_targets_per_run: must be >= 0, got %d", o.MaxTargetsPerRun)
+	}
+	for _, raw := range o.ExcludeRepos {
+		pat := strings.ToLower(strings.TrimSpace(raw))
+		if pat == "" {
+			continue
+		}
+		if err := validateExcludeRepoPattern(pat); err != nil {
+			return fmt.Errorf("objstore.exclude_repos: invalid glob pattern %q: %w", raw, err)
+		}
+	}
+	return nil
+}
+
+func validateObjStoreEndpointURL(raw, field string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%s: invalid http or https URL", field)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%s: must not embed credentials (use credential env vars instead)", field)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("%s: must be an http or https URL with a host", field)
+	}
+	return nil
+}
+
+func isValidDNSLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	if label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// validateExcludeRepoPattern checks the path.Match grammar directly because
+// path.Match(pat, "") stops early and misses malformed brackets later in pat.
+func validateExcludeRepoPattern(pat string) error {
+	for i := 0; i < len(pat); i++ {
+		switch pat[i] {
+		case '\\':
+			if i+1 >= len(pat) {
+				return path.ErrBadPattern
+			}
+			i++
+		case '[':
+			i++
+			if i < len(pat) && pat[i] == '^' {
+				i++
+			}
+			if i >= len(pat) {
+				return path.ErrBadPattern
+			}
+			nrange := 0
+			closed := false
+			for ; i < len(pat); i++ {
+				if pat[i] == ']' && nrange > 0 {
+					closed = true
+					break
+				}
+				lo := pat[i]
+				if lo == '\\' {
+					i++
+					if i >= len(pat) {
+						return path.ErrBadPattern
+					}
+					lo = pat[i]
+				}
+				nrange++
+				if i+1 < len(pat) && pat[i+1] == '-' {
+					i += 2
+					if i >= len(pat) {
+						return path.ErrBadPattern
+					}
+					hi := pat[i]
+					if hi == '\\' {
+						i++
+						if i >= len(pat) {
+							return path.ErrBadPattern
+						}
+						hi = pat[i]
+					}
+					if hi < lo {
+						return path.ErrBadPattern
+					}
+				}
+			}
+			if !closed {
+				return path.ErrBadPattern
+			}
+		}
 	}
 	return nil
 }
