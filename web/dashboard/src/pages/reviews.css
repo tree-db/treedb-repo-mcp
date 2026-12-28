@@ -1,3 +1,4 @@
+@import './repos.css';
 /* Top-level Reviews history page styles (extends repos.css shared classes). */
 
 .reviews-view {
@@ -27,7 +28,6 @@
   color: var(--text);
   cursor: pointer;
   font: inherit;
-  transition: border-color 0.12s ease, background 0.12s ease;
 }
 
 .reviews-status-chip:hover {
@@ -44,6 +44,11 @@
 .reviews-status-chip.tone-info .repos-counter-val { color: var(--accent-secondary); }
 .reviews-status-chip.tone-warn .repos-counter-val { color: var(--warn-text); }
 .reviews-status-chip.tone-danger .repos-counter-val { color: var(--danger-text); }
+.repos-feedback.tone-warn {
+  border-color: var(--warn);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
 
 .reviews-filter-bar {
   display: flex;

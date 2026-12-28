@@ -1,5 +1,4 @@
 // Top-level Reviews history view with server-backed pagination, filters, and expandable detail drawer.
-import './repos.css';
 import './reviews.css';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { ADMIN_DISABLED_TIP, adminAllowed, formatApiErr, githubSlug, isStandalone } from '../rules/repos-rules';
