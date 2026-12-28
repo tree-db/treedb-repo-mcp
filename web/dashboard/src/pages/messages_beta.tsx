@@ -588,9 +588,18 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
 
   const composerBusy = useRef(false);
   const here = useRef(true);
+  const prevRepoRef = useRef(state.repo || '');
   const composerBodyRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => () => { here.current = false; }, []);
+
+  // Reconcile the active channel when the shell repository scope changes.
+  useEffect(() => {
+    const nextRepo = state.repo || '';
+    if (prevRepoRef.current === nextRepo) return;
+    prevRepoRef.current = nextRepo;
+    setActiveChannel((cur) => (cur.startsWith('#') ? cur : (nextRepo || '#all')));
+  }, [state.repo]);
 
   // Follow deep-link params when refreshed.
   useEffect(() => {
