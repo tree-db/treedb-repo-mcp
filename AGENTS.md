@@ -1,5 +1,12 @@
 # Repository Agent Notes (`snissn/treedb-repo-mcp`)
 
+## Thin Example Consumer / Upstream-First Rule (Mandatory)
+
+- **`treedb-repo-mcp` is an example consumer and thin wrapper over `tree-db/treedb`** (`treedb.dev`). Keep reusable database, indexing, object-store, backup, metering, snapshot-staging, and storage-config machinery **upstream in `tree-db/treedb`**, never duplicated or grown inside this repo.
+- **Before adding or expanding any non-trivial storage/objstore/backup/staging/telemetry/query code here**, ask: *"Would another TreeDB consumer (Geth, Postgres/PGWire, Frontier Math, CLI, etc.) benefit from this?"* If yes, implement and test it upstream in `tree-db/treedb` first, bump `treedb.dev`, and keep only the thin wiring here (repo-mcp target selection, MCP tool schemas, HTTP/dashboard routes, and repo-specific config flags).
+- **Bug fixes & performance wins go upstream too:** When profiling `treedb-repo-mcp` reveals a slow path, memory leak, serialization bottleneck, or missing API in TreeDB or `treedb.dev/objstore`, fix it upstream in `tree-db/treedb` with defaults enabled — do not add compensating wrappers, retry loops, or sidecar subsystems in `treedb-repo-mcp`.
+- **What stays in `treedb-repo-mcp`:** Git/GitHub ingestion, AST/symbol extraction, MCP protocol & tools, fleet/repo registry lifecycle, target selection (`control-db`, `traces-db`, repos), and `/dashboard` + HTTP/API route glue.
+
 ## TreeDB-Native Storage Rule (No Sidecar Indexes)
 
 - **All persistent search, symbol, call-graph, GitHub, and memory indexes MUST live natively inside TreeDB** (B+Tree roots, `collections`, `text_v2`, `vector`/`column_store`) and rely on TreeDB's own bounded `LeafPageReadCache` and `GroupedFrameCache`.
